@@ -3,6 +3,7 @@
 
 #include <functional>  // obsolete since <napi.h> include it
 #include <iostream>
+#include <memory>
 #include <sstream>
 
 #define SKCONTEXT void*
@@ -357,6 +358,56 @@ Napi::Value RunWithGC(const Napi::CallbackInfo& info) {
   } catch (...) {
     SKIP_destroy_Obstack(obstack);
     throw;
+  }
+}
+
+Napi::Value UnsafeAsyncRunWithGC(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() != 1) {
+    throw Napi::TypeError::New(env, "Must have one parameter.");
+  }
+  if (!info[0].IsFunction()) {
+    throw Napi::TypeError::New(env, "The parameter must be a function.");
+  }
+  SKObstack obstack = SKIP_new_Obstack();
+  Napi::Function fn = info[0].As<Napi::Function>();
+  Napi::Value result;
+  try {
+    result = fn.Call(env.Null(), {});
+  } catch (...) {
+    SKIP_destroy_Obstack(obstack);
+    throw;
+  }
+
+  if (result.IsPromise()) {
+    Napi::Promise promise = result.As<Napi::Promise>();
+    auto deferred = std::make_shared<Napi::Promise::Deferred>(
+        Napi::Promise::Deferred::New(env));
+
+    Napi::Function onFulfilled = Napi::Function::New(
+        env, [obstack, deferred](const Napi::CallbackInfo& cbInfo) {
+          SKIP_destroy_Obstack(obstack);
+          Napi::Value value =
+              cbInfo.Length() > 0 ? cbInfo[0] : cbInfo.Env().Undefined();
+          deferred->Resolve(value);
+          return cbInfo.Env().Undefined();
+        });
+
+    Napi::Function onRejected = Napi::Function::New(
+        env, [obstack, deferred](const Napi::CallbackInfo& cbInfo) {
+          SKIP_destroy_Obstack(obstack);
+          Napi::Value error =
+              cbInfo.Length() > 0 ? cbInfo[0] : cbInfo.Env().Undefined();
+          deferred->Reject(error);
+          return cbInfo.Env().Undefined();
+        });
+
+    promise.Get("then").As<Napi::Function>().Call(promise,
+                                                  {onFulfilled, onRejected});
+    return deferred->Promise();
+  } else {
+    SKIP_destroy_Obstack(obstack);
+    return result;
   }
 }
 

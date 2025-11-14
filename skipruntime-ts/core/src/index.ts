@@ -45,6 +45,7 @@ import {
   AbstractEagerCollection,
   AbstractLazyCollection,
   type SharedCollections,
+  type Store,
 } from "./api.js";
 import { eagerCollectionBrand, lazyCollectionBrand } from "./brands.js";
 
@@ -156,11 +157,26 @@ export class ServiceDefinition {
     // have been built against another copy of @skipruntime/core than the one
     // running the service, in which case `instanceof` would spuriously fail.
     const initial = (inputDef as InputDefinition<Json, Json>).initial;
-    if (!Array.isArray(initial))
-      throw new Error(
-        `Input definition '${name}' must be an \`InputDefinition\`.`,
-      );
-    return initial.slice();
+    if (Array.isArray(initial)) {
+      return initial.slice();
+    }
+    if (
+      typeof initial === "object" &&
+      "load" in initial &&
+      "save" in initial
+    ) {
+      return Array.of();
+    }
+    throw new Error(
+      `Input definition '${name}' must be an \`InputDefinition\`.`,
+    );
+  }
+
+  getStore(name: string): Nullable<Store<Json, Json>> {
+    const inputDef = this.service.inputs[name];
+    if (!inputDef) throw new Error(`Input definition '${name}' not exist.`);
+    const initial = (inputDef as InputDefinition<Json, Json>).initial;
+    return !Array.isArray(initial) ? initial : null;
   }
 
   createGraph(
@@ -929,8 +945,25 @@ export class ServiceInstanceImpl implements ServiceInstance {
     const uuid = crypto.randomUUID();
     const fork = this.fork(uuid);
     try {
+      const normalized = entries;
       await fork.update_(collection, entries);
-      fork.merge([]);
+      if (!this.forkName) {
+        const store = this.definition.getStore(collection);
+        if (store) {
+          await this.refs.unsafeAsyncRunWithGC(async () => {
+            const state = this.refs.binding.SkipRuntime_Runtime__startMerge(
+              this.refs.json().exportJSON([]),
+            );
+            try {
+              await store.save(normalized);
+              this.refs.binding.SkipRuntime_Runtime__endMerge(state);
+            } catch (ex: unknown) {
+              this.refs.binding.SkipRuntime_Runtime__abortMerge(state);
+              throw ex;
+            }
+          });
+        } else fork.merge([]);
+      } else fork.merge([]);
     } catch (ex: unknown) {
       try {
         fork.abortFork();
@@ -1039,7 +1072,6 @@ export class ServiceInstanceImpl implements ServiceInstance {
   }
 
   private fork(name: string): ServiceInstanceImpl {
-    if (this.forkName) throw new Error(`Unable to fork ${this.forkName}.`);
     this.refs.setFork(this.forkName);
     this.refs.fork(name);
     return new ServiceInstanceImpl(this.refs, name, this.definition);
@@ -1171,6 +1203,7 @@ export class ToBinding {
   constructor(
     public binding: FromBinding,
     public runWithGC: <T>(fn: () => T) => T,
+    public unsafeAsyncRunWithGC: <T>(fn: () => Promise<T>) => Promise<T>,
     private getConverter: () => JsonConverter,
     private getError: (skExc: Pointer<Internal.Exception>) => Error,
   ) {
@@ -1587,6 +1620,13 @@ export class ToBinding {
         const skservice = this.binding.SkipRuntime_createService(skservicehHdl);
         return this.binding.SkipRuntime_initService(skservice);
       });
+      const instance = new ServiceInstanceImpl(this, uuid, definition);
+      for (const name of definition.inputs()) {
+        const store = definition.getStore(name);
+        if (store) {
+          await instance.update(name, await store.load());
+        }
+      }
       this.setFork(uuid);
       this.merge();
       return new ServiceInstanceImpl(this, null, definition);

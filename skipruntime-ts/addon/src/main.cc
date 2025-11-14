@@ -23,6 +23,8 @@ Napi::Value InitToBinding(const Napi::CallbackInfo& info) {
 
 Napi::Object Initialize(Napi::Env env, Napi::Object exports) {
   skbinding::AddFunction(env, exports, "runWithGC", skbinding::RunWithGC);
+  skbinding::AddFunction(env, exports, "unsafeAsyncRunWithGC",
+                         skbinding::UnsafeAsyncRunWithGC);
   skbinding::AddFunction(env, exports, "getErrorObject",
                          skbinding::GetErrorObject);
   skbinding::AddFunction(env, exports, "getJsonBinding", skjson::GetBinding);

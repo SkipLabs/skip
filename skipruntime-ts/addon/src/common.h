@@ -36,6 +36,7 @@ char* CallJSNullableStringFunction(Napi::Env, Napi::Object, const char*,
                                    const std::vector<napi_value>&);
 void NatTryCatch(Napi::Env, std::function<void(Napi::Env)>);
 Napi::Value RunWithGC(const Napi::CallbackInfo&);
+Napi::Value UnsafeAsyncRunWithGC(const Napi::CallbackInfo&);
 Napi::Value GetErrorObject(const Napi::CallbackInfo&);
 char* ToSKString(Napi::Value);
 void Print(Napi::Env, const char*, Napi::Value);
@@ -71,5 +72,6 @@ struct SkipException : std::exception {
 #define SKNotifier void*
 #define SKReducer void*
 #define SKMapper void*
+#define SKMergeState void*
 
 #endif  // SKCOMMON_H
