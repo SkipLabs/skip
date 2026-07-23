@@ -20,6 +20,7 @@ import {
 import { sknative } from "../skiplang-std/index.js";
 
 import type * as Internal from "./internal.js";
+import { type AnySkipService } from "./internal.js";
 import {
   type AllInputDefs,
   type AllSharedCollections,
@@ -37,7 +38,6 @@ import {
   type DepSafe,
   type Reducer,
   type Resource,
-  type AnySkipService,
   type SkipService,
   Watermark,
   type ExternalService,
