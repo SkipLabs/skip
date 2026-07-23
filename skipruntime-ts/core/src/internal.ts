@@ -4,7 +4,7 @@ export type { Exception } from "../skiplang-std/internal.js";
 import type {
   SkipService,
   NamedInputDefinitions,
-  NamedEagerCollections,
+  SharedCollections,
 } from "./api.js";
 
 /**
@@ -12,13 +12,12 @@ import type {
  * that don't need specific type parameters. Not part of the public
  * `@skipruntime/core` surface: assigning a concrete SkipService<...> to it
  * is unsound (Resource<C>.instantiate is contravariant in C), so user code
- * should use a generic function parameterized over InputDefs/Inputs/
+ * should use a generic function parameterized over InputDefs/
  * ResourceInputs instead of erasing to this type.
  */
 export type AnySkipService = SkipService<
   NamedInputDefinitions,
-  NamedEagerCollections,
-  NamedEagerCollections
+  SharedCollections
 >;
 
 /* eslint-disable @typescript-eslint/no-unused-vars */
