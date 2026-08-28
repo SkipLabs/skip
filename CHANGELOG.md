@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    (`PollingInterval`) on `PolledHTTPResource`, accepting either a fixed
    millisecond number or a `(params, lastData) => number | null` callback
    (#497, #1854)
+ - `ServiceInstance.updateAll` and `SkipServiceBroker.updateAll` to write to
+   several input collections atomically, along with the `PATCH /v1/inputs`
+   control route backing them
 
 ### Fixed
  - `@skip-adapter/postgres`: normalize `TIMESTAMP` and `TIMESTAMPTZ` columns to
