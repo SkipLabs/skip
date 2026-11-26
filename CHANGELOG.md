@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    `PolledExternalService.shutdown()` (#1854)
 
 ### Changed
+ - `@skipruntime/core`: automatically clone and deep-freeze plain JSON objects
+   and arrays passed as `Mapper`/`Reducer`/`LazyCompute` constructor parameters
+   so callers do not need to freeze them manually (#1151, #1806)
  - `@skipruntime/core`, `@skipruntime/helpers`: include missing vs. multiple
    reason, key, and collection/resource name in `SkipNonUniqueValueError`
    messages, and set `SkipError.name` to the concrete subclass name (#563,
