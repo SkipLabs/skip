@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    (#497, #1854)
 
 ### Fixed
+ - `@skip-adapter/postgres`: normalize `TIMESTAMP` and `TIMESTAMPTZ` columns to
+   ISO 8601 UTC strings on both initial loads and `NOTIFY` updates (#1152, #1801)
  - `@skip-adapter/postgres`: handle `TRUNCATE` statements on watched tables via
    a statement-level `AFTER TRUNCATE` trigger and serialize queued updates
    (#784, #1805)
