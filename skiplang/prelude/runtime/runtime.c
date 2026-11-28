@@ -104,11 +104,9 @@ void SKIP_global_unlock() {
 #endif
 }
 
-ContextsWithActions SKIP_context_sync_no_lock(uint64_t txTime,
-                                              Contexts old_contexts,
-                                              Context delta, char* synchronizer,
-                                              uint32_t sync, char* lockF,
-                                              Fork fork) {
+Contexts sk_context_sync_prepare(uint64_t txTime, Contexts old_contexts,
+                                 Context delta, char* synchronizer, char* lockF,
+                                 Fork fork, char** out_rtmp) {
   Contexts contexts = SKIP_contexts_get_unsafe();
   if (contexts == NULL) {
 #ifdef SKIP64
@@ -126,10 +124,13 @@ ContextsWithActions SKIP_context_sync_no_lock(uint64_t txTime,
 #endif
     SKIP_throw_cruntime(ERROR_SYNC_SAME_CONTEXT);
   }
-  char* rtmp = SKIP_resolve_context(txTime, root, delta, synchronizer, lockF);
-  ContextsWithActions res = SKIP_check_fork_context(contexts, fork, rtmp);
-  Contexts new_contexts =
-      SKIP_intern_shared(SKIP_contexts_with_actions_get_contexts(res));
+  *out_rtmp = SKIP_resolve_context(txTime, root, delta, synchronizer, lockF);
+  return contexts;
+}
+
+Contexts sk_context_sync_commit(Contexts contexts, Contexts old_contexts,
+                                Contexts resolved_contexts, uint32_t sync) {
+  Contexts new_contexts = SKIP_intern_shared(resolved_contexts);
   sk_commit(new_contexts, sync);
   sk_free_root(old_contexts);
   // free current reference
@@ -141,18 +142,7 @@ ContextsWithActions SKIP_context_sync_no_lock(uint64_t txTime,
   sk_print_ctx_table();
 #endif
   sk_incr_ref_count(new_contexts);
-  return SKIP_contexts_with_actions_with_contexts(res, new_contexts);
-}
-
-ContextsWithActions SKIP_context_sync(uint64_t txTime, Contexts old_contexts,
-                                      Context delta, char* synchronizer,
-                                      uint32_t sync, char* lockF, Fork fork) {
-  sk_global_lock();
-  ContextsWithActions new_root = SKIP_context_sync_no_lock(
-      txTime, old_contexts, delta, synchronizer, sync, lockF, fork);
-  sk_global_unlock();
-  SKIP_call_after_unlock(synchronizer, delta);
-  return new_root;
+  return new_contexts;
 }
 
 int64_t SKIP_Unsafe_Ptr__toInt(char* ptr) {

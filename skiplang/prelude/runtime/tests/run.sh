@@ -40,9 +40,9 @@ clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
 # functions (#1389): `skc` lowers multi-field value classes to multi-value LLVM
 # returns, while Clang on wasm32 lowers C struct returns to an `sret` parameter.
 for runtime_src in \
-  copy.c free.c hash.c hashtable.c intern.c memory.c obstack.c runtime.c \
-  stdlib.c stack.c string.c native_eq.c splitmix64.c xoroshiro128plus.c \
-  xxhash64.c runtime32_specific.c; do
+  context_sync.c copy.c free.c hash.c hashtable.c intern.c memory.c obstack.c \
+  runtime.c stdlib.c stack.c string.c native_eq.c splitmix64.c \
+  xoroshiro128plus.c xxhash64.c runtime32_specific.c; do
   clang -DSKIP32 --target=wasm32 -S -emit-llvm -nostdlibinc \
     -Wall -Wextra -Werror -Wno-sign-conversion -Wno-sometimes-uninitialized \
     -Wno-c2x-extensions -Wsign-compare -Wextra-semi-stmt -fstrict-flex-arrays=3 \
