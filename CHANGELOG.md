@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+ - `@skipruntime/helpers`: support variable polling intervals
+   (`PollingInterval`) on `PolledHTTPResource`, accepting either a fixed
+   millisecond number or a `(params, lastData) => number | null` callback
+   (#497, #1854)
+
+### Fixed
+ - `@skipruntime/helpers`: clear all active polling timers on
+   `PolledExternalService.shutdown()` (#1854)
+
 ### Changed
  - `SkipService` now takes two type parameters (`<InputDefs, ResourceInputs>`)
    and derives `createGraph`'s input collection types via
