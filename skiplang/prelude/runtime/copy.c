@@ -58,18 +58,47 @@ static char* SKIP_copy_obj(sk_stack_t* st, char* obj, sk_cell_t* large_page,
     void** ohead = (void**)obj;
     void** rhead = (void**)result;
     size_t e;
-    for (e = 0; e < len; e++, ohead += words, rhead += words) {
-      size_t w;
-      for (w = 0; w * 64 < words; w++) {
-        uint64_t bits = (uint64_t)ty->m_refMask[w];
-        size_t rest = words - w * 64;
-        if (rest < 64) bits &= ((uint64_t)1 << rest) - 1;
+    if (words <= 64) {
+      uint64_t mask = (uint64_t)ty->m_refMask[0];
+      if (words < 64) mask &= ((uint64_t)1 << words) - 1;
+      for (e = 0; e < len; e++, ohead += words, rhead += words) {
+        uint64_t bits = mask;
         while (bits != 0) {
-          size_t k = w * 64 + (size_t)__builtin_ctzll(bits);
+          size_t k = (size_t)__builtin_ctzll(bits);
           bits &= bits - 1;
           char* child = (char*)ohead[k];
           if (child >= low && child < high) {
-            copy_push(st, ohead + k, rhead + k);
+            // Fast path: if `child` is already copied (forwarding pointer bit 0
+            // set in vtable, and not a string bit 1), resolve immediately without
+            // pushing onto the work stack or doing a page-table lookup!
+            uintptr_t cv = (uintptr_t)(container_of(child, sk_class_inst_t, data)->vtable);
+            if ((cv & 3) == 1) {
+              rhead[k] = (void*)(cv & ~(uintptr_t)1);
+            } else {
+              copy_push(st, ohead + k, rhead + k);
+            }
+          }
+        }
+      }
+    } else {
+      for (e = 0; e < len; e++, ohead += words, rhead += words) {
+        size_t w;
+        for (w = 0; w * 64 < words; w++) {
+          uint64_t bits = (uint64_t)ty->m_refMask[w];
+          size_t rest = words - w * 64;
+          if (rest < 64) bits &= ((uint64_t)1 << rest) - 1;
+          while (bits != 0) {
+            size_t k = w * 64 + (size_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            char* child = (char*)ohead[k];
+            if (child >= low && child < high) {
+              uintptr_t cv = (uintptr_t)(container_of(child, sk_class_inst_t, data)->vtable);
+              if ((cv & 3) == 1) {
+                rhead[k] = (void*)(cv & ~(uintptr_t)1);
+              } else {
+                copy_push(st, ohead + k, rhead + k);
+              }
+            }
           }
         }
       }
@@ -106,22 +135,35 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
   char* high = nbr_pages == 0 ? NULL : (char*)pages[nbr_pages - 1].value;
   copy_push(st, &obj, &result);
   sk_cell_t* large_page = NULL;
-  size_t last_idx = (size_t)-1;
+  // 4-slot recent-page cache to cut `sk_get_obstack_idx` binary searches
+  // when traversing objects spread across several obstack pages.
+  char* c_low[4] = {NULL, NULL, NULL, NULL};
+  char* c_high[4] = {NULL, NULL, NULL, NULL};
+  size_t c_idx[4] = {(size_t)-1, (size_t)-1, (size_t)-1, (size_t)-1};
+  unsigned c_next = 0;
 
   while (st->head > 0) {
     sk_value_t delayed = copy_pop(st);
     void* toCopy = *delayed.value;
 
-    // Consecutive objects are usually on the same page: try the last one hit
-    // before searching.
-    size_t obstack_idx = last_idx;
-    if (last_idx >= nbr_pages || (char*)toCopy < (char*)pages[last_idx].key ||
-        (char*)toCopy >= (char*)pages[last_idx].value) {
+    size_t obstack_idx;
+    if ((char*)toCopy >= c_low[0] && (char*)toCopy < c_high[0]) {
+      obstack_idx = c_idx[0];
+    } else if ((char*)toCopy >= c_low[1] && (char*)toCopy < c_high[1]) {
+      obstack_idx = c_idx[1];
+    } else if ((char*)toCopy >= c_low[2] && (char*)toCopy < c_high[2]) {
+      obstack_idx = c_idx[2];
+    } else if ((char*)toCopy >= c_low[3] && (char*)toCopy < c_high[3]) {
+      obstack_idx = c_idx[3];
+    } else {
       obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
       if (obstack_idx >= nbr_pages) {
         continue;
       }
-      last_idx = obstack_idx;
+      c_low[c_next] = (char*)pages[obstack_idx].key;
+      c_high[c_next] = (char*)pages[obstack_idx].value;
+      c_idx[c_next] = obstack_idx;
+      c_next = (c_next + 1) & 3;
     }
 
     large_page = NULL;
@@ -130,6 +172,14 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
       large_page = &pages[obstack_idx];
       sk_obstack_unlink_page(large_page, pages, nbr_pages);
       pages[obstack_idx].value = (uint64_t)pages[obstack_idx].key;
+      // Invalidate any cached entry for this unlinked large page.
+      for (unsigned ci = 0; ci < 4; ci++) {
+        if (c_idx[ci] == obstack_idx) {
+          c_low[ci] = NULL;
+          c_high[ci] = NULL;
+          c_idx[ci] = (size_t)-1;
+        }
+      }
     }
 
     void* copied_ptr;
