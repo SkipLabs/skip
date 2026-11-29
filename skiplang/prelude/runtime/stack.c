@@ -7,24 +7,39 @@
 void sk_stack_init(sk_stack_t* st, size_t capacity) {
   st->head = 0;
   st->capacity = capacity;
+  st->is_inline = 0;
   st->values = (sk_value_t*)sk_malloc(sizeof(sk_value_t) * capacity);
 }
 
+void sk_stack_init_inline(sk_stack_t* st, sk_value_t* buf, size_t capacity) {
+  st->head = 0;
+  st->capacity = capacity;
+  st->is_inline = 1;
+  st->values = buf;
+}
+
 void sk_stack_free(sk_stack_t* st) {
-  sk_free_size(st->values, sizeof(sk_value_t) * st->capacity);
+  if (!st->is_inline) {
+    sk_free_size(st->values, sizeof(sk_value_t) * st->capacity);
+  }
 }
 
 void sk_stack_grow(sk_stack_t* st) {
+  size_t cap = st->capacity;
   sk_stack_t new_st;
   new_st.head = 0;
-  new_st.capacity = st->capacity * 2;
+  new_st.capacity = cap * 2;
+  new_st.is_inline = 0;
   new_st.values = (sk_value_t*)sk_malloc(sizeof(sk_value_t) * new_st.capacity);
-  for (; new_st.head < st->capacity; new_st.head++) {
+  for (; new_st.head < cap; new_st.head++) {
     new_st.values[new_st.head] = st->values[new_st.head];
   }
-  sk_free_size(st->values, sizeof(sk_value_t) * st->capacity);
+  if (!st->is_inline) {
+    sk_free_size(st->values, sizeof(sk_value_t) * cap);
+  }
   st->head = new_st.head;
   st->capacity = new_st.capacity;
+  st->is_inline = 0;
   st->values = new_st.values;
 }
 

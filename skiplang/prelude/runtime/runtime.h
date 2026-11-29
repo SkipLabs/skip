@@ -123,11 +123,16 @@ typedef struct {
 
 typedef struct {
   size_t head;
-  size_t capacity;
+  size_t capacity : sizeof(size_t) * 8 - 1;
+  size_t is_inline : 1;
   sk_value_t* values;
 } sk_stack_t;
 
+_Static_assert(sizeof(sk_stack_t) == 3 * sizeof(size_t),
+               "sk_stack_t should stay 3 words");
+
 void sk_stack_init(sk_stack_t* st, size_t capacity);
+void sk_stack_init_inline(sk_stack_t* st, sk_value_t* buf, size_t capacity);
 void sk_stack_free(sk_stack_t* st);
 void sk_stack_push(sk_stack_t* st, void** value, void** slot);
 sk_value_t sk_stack_pop(sk_stack_t* st);
@@ -169,7 +174,9 @@ typedef struct {
   uint16_t m_uninternedMetadataByteSize;
   uint16_t m_unused_internedMetadataByteSize;
   SkipInt m_userByteSize;
-  SkipInt m_unused_padding;
+  // Nominal type identity assigned by createVTableBuilders in vtable.sk
+  // (1-based; 0 only for synthetic test structs).
+  SkipInt m_typeIdentity;
   SkipInt m_refMask[0];
   // a 0-terminated name follows if m_hasName is true
 } SKIP_gc_type_t;
