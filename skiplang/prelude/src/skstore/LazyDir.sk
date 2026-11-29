@@ -176,6 +176,36 @@ class TLazyDir{
     this with {data}
   }
 
+  // Evicts a batch of keys from this lazy directory AND removes their reverse
+  // dependency edges from `context`, reclaiming both the cached `File` values
+  // and their `deps` entries immediately.
+  fun evictKeys(context: mutable Context, keys: Array<Key>): Int {
+    if (keys.isEmpty()) return 0;
+    dir = this;
+    evicted = 0;
+    for (key in keys) {
+      dir.data.maybeGet(key) match {
+      | Some(oldValue) ->
+        !dir = dir with {data => dir.data.remove(key)};
+        !evicted = evicted + 1;
+        oldValue match {
+        | LDefined(_, reads)
+        | LRemoved(reads) ->
+          arrow = TArrowKey::create{
+            parentName => dir.dirName,
+            childName => dir.dirName,
+            key,
+          };
+          context.removeDeps(arrow, reads.iterator())
+        | _ -> void
+        }
+      | None() -> void
+      }
+    };
+    if (evicted > 0) context.setDir(dir);
+    evicted
+  }
+
   fun keys(): SortedSet<Key> {
     keys = SortedSet[];
     for (newKey => value in this.data) {
