@@ -664,6 +664,9 @@ const kByteConstants: Array<ConstantInt> = Array::fillBy(256, i -> {
   ConstantInt{id => InstrID::none, typ => tInt8, value => sext(i, 8)}
 });
 
+// Integer constant. For tInt128, `value` holds the sign-extended 64-bit
+// integer value (all compiler-synthesized Int128 constants fit in signed i64;
+// full 128-bit values are constructed via Int128::fromHalves or shifts).
 class ConstantInt{value: Int} extends SimpleConstantBase {
   fun constantInteger(): ?Int {
     Some(this.value)
@@ -1179,7 +1182,7 @@ base class BinOp final {lhs: InstrID, rhs: InstrID} extends Stmt {
 }
 
 base class IntBinOp extends BinOp {
-  // NOTE: IntDiv and IntRem are guaranteed the second operand is nonzero.
+  // NOTE: IntDiv, IntRem, IntUDiv, and IntURem are guaranteed the second operand is nonzero.
   // If it might be zero an external "If" needs to check it first.
   children =
   | IntAdd
@@ -1198,6 +1201,8 @@ base class IntBinOp extends BinOp {
   | IntSra
   | IntSrl
   | IntSub
+  | IntUDiv
+  | IntURem
   | IntXor
 
   fun isCommutative(): Bool
@@ -1218,7 +1223,9 @@ base class IntBinOp extends BinOp {
   | IntSll _
   | IntSra _
   | IntSrl _
-  | IntSub _ ->
+  | IntSub _
+  | IntUDiv _
+  | IntURem _ ->
     false
 }
 
