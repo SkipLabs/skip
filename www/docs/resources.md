@@ -90,6 +90,109 @@ class ExternalResourceProxy implements Resource<ResourceInputs> {
 
 This allows reactive computation to propagate seamlessly across multiple services.
 
+## Exposing a `LazyCollection`
+
+A [`LazyCollection`](api/core/interfaces/LazyCollection) computes entries on demand when specific keys are queried (via `getArray` or `getUnique`) and memoizes them until their dependencies change.
+Because a `LazyCollection` does not maintain a materialized set of keys to iterate or stream, it cannot be returned directly from [`Resource#instantiate`](api/core/interfaces/Resource#instantiate), which must return an [`EagerCollection`](api/core/interfaces/EagerCollection).
+
+You can still expose a lazy collection as a resource by pairing it with two auxiliary eager collections:
+
+1. An **input eager collection** (`requested`) holding the keys that should be evaluated. Writing a key to `requested` (via `PATCH /v1/inputs/requested` or [`SkipServiceBroker#update`](api/helpers/classes/SkipServiceBroker#update)) requests that key; deleting it (writing `[]`) stops maintaining it.
+2. An **output eager collection** produced by mapping over `requested` and looking up each key in the `LazyCollection`.
+
+Because `createGraph` can return both eager and lazy collections in `ResourceInputs`, you can define the `LazyCollection` once in `createGraph` and materialize the output eager collection either in `createGraph` or inside `Resource#instantiate`:
+
+```typescript
+import {
+  type Context,
+  type EagerCollection,
+  type Json,
+  type LazyCollection,
+  type LazyCompute,
+  type Mapper,
+  type Resource,
+  type Values,
+  InputDefinition,
+} from "@skipruntime/core";
+import { runService } from "@skipruntime/server";
+
+// Define the lazy computation: compute and memoize values on demand for each key
+class FibCompute implements LazyCompute<number, number> {
+  compute(self: LazyCollection<number, number>, n: number): Iterable<number> {
+    if (n <= 1) return [n];
+    return [self.getUnique(n - 1) + self.getUnique(n - 2)];
+  }
+}
+
+// Mapper over the auxiliary eager collection of requested keys that queries the LazyCollection
+class LookupLazy<K extends Json, V extends Json>
+  implements Mapper<K, boolean, K, V>
+{
+  constructor(private readonly lazy: LazyCollection<K, V>) {}
+
+  mapEntry(key: K, _values: Values<boolean>): Iterable<[K, V]> {
+    return this.lazy.getArray(key).map((v) => [key, v]);
+  }
+}
+
+type ServiceInputs = {
+  readonly requested: EagerCollection<number, boolean>;
+};
+
+type ResourceInputs = {
+  readonly requested: EagerCollection<number, boolean>;
+  readonly fib: LazyCollection<number, number>;
+};
+
+class FibResource implements Resource<ResourceInputs> {
+  instantiate(collections: ResourceInputs): EagerCollection<number, number> {
+    // Auxiliary output eager collection mapping requested keys to their lazily-computed values
+    return collections.requested.map(LookupLazy, collections.fib);
+  }
+}
+
+const service = {
+  inputs: {
+    // Auxiliary input eager collection holding keys to compute and expose
+    requested: new InputDefinition<number, boolean>(),
+  },
+  resources: { fib: FibResource },
+  createGraph: (inputs: ServiceInputs, context: Context): ResourceInputs => {
+    const fib = context.createLazyCollection(FibCompute);
+    return { requested: inputs.requested, fib };
+  },
+};
+
+await runService(service);
+```
+
+Clients can then subscribe to or snapshot the `fib` resource and control which keys are materialized by updating the `requested` input collection:
+
+```typescript
+import { SkipServiceBroker } from "@skipruntime/helpers";
+
+const broker = new SkipServiceBroker({
+  host: "localhost",
+  streaming_port: 8080,
+  control_port: 8081,
+});
+
+// Request computation of keys 10 and 20
+await broker.update<number, boolean>("requested", [
+  [10, [true]],
+  [20, [true]],
+]);
+
+// Read the computed results from the `fib` resource
+const values = await broker.getAll<number, number>("fib", {});
+// -> [[10, [55]], [20, [6765]]]
+
+// Stop exposing key 10 by removing it from `requested`
+await broker.deleteKey("requested", 10);
+```
+
+Because `LookupLazy` maps over `requested` and queries `collections.fib`, the Skip runtime automatically tracks the dependency between each requested key and any inputs read by `LazyCompute#compute`: if those upstream inputs change, the exposed output entries update reactively for all currently requested keys, while unrequested keys are never materialized in the resource.
+
 ## Resource HTTP API
 
 Skip reactive services expose a REST API across two separate ports: a *streaming* port for public-facing data streaming, and a *control* port for stream creation/deletion and synchronous reads/writes.
