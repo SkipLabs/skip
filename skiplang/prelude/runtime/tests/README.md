@@ -290,3 +290,29 @@ wasm-ld --no-entry --export-memory --export=run_hash_tests \
   /tmp/hash-test.o -o /tmp/hash-test.wasm
 node skiplang/prelude/runtime/tests/hash.mjs /tmp/hash-test.wasm
 ```
+
+# Runtime SKIP_genSym (native and Wasm)
+
+`gensym.c` exercises `SKIP_genSym` on both native (`palloc.c`) and Wasm
+(`runtime32_specific.c`). It checks monotonic progression starting at 1,
+ignoring lower bounds below the counter, jumping strictly above `largerThan`
+(returning `largerThan + 1` and advancing monotonically thereafter), and
+rejecting bounds above 1 GiB.
+
+```sh
+clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -pthread \
+  skiplang/prelude/runtime/tests/gensym.c -o /tmp/gensym
+/tmp/gensym
+clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
+  -Wall -Wextra -Werror -Wno-c2x-extensions \
+  -Iskiplang/prelude/runtime -c skiplang/prelude/runtime/runtime32_specific.c \
+  -o /tmp/runtime32-specific.o
+clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
+  -Wall -Wextra -Werror -Wno-c2x-extensions \
+  -Iskiplang/prelude/runtime -c skiplang/prelude/runtime/tests/gensym.c \
+  -o /tmp/gensym.o
+wasm-ld --no-entry --gc-sections --export=test_gensym \
+  /tmp/gensym.o /tmp/runtime32-specific.o -o /tmp/gensym.wasm
+node skiplang/prelude/runtime/tests/gensym.mjs /tmp/gensym.wasm
+```
