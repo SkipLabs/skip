@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    `PolledExternalService.shutdown()` (#1854)
 
 ### Changed
+ - `@skipruntime/core`, `@skipruntime/helpers`: include missing vs. multiple
+   reason, key, and collection/resource name in `SkipNonUniqueValueError`
+   messages, and set `SkipError.name` to the concrete subclass name (#563,
+   #1855)
  - `SkipService` now takes two type parameters (`<InputDefs, ResourceInputs>`)
    and derives `createGraph`'s input collection types via
    `InputCollections<InputDefs>`, replacing `initialData` with `inputs`
