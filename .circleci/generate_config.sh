@@ -96,19 +96,32 @@ examples=$?
 
 shopt -s globstar
 
-# Test-only paths are read by a single package's job and are not part of what
-# its dependents compile against, so a change confined to them schedules that
-# job alone: no reverse dependencies, no TS jobs. Each package's own tests/ is
-# one: skargo compiles tests/*.sk only into the test target of the package it
-# builds (manifest_targets in skiplang/skargo/src/manifest.sk), never into the
-# library a dependent links, and no package, Makefile or script reads another
-# package's tests/. A `tests = [...]` key in any Skargo.toml could point a test
-# target elsewhere, so that disables the rule. TEST_ONLY_PATHS adds other such
-# paths, mapped to the package whose job reads them.
+# Test-only paths are read only by the jobs that run them and are not part of
+# what any package's dependents compile against, so a change confined to them
+# schedules just those jobs: no reverse dependencies, no TS jobs, and no other
+# test job of the same package. Each package's own tests/ is one: skargo
+# compiles tests/*.sk only into the test target of the package it builds
+# (manifest_targets in skiplang/skargo/src/manifest.sk), never into the library
+# a dependent links, and no package, Makefile or script reads another package's
+# tests/. A `tests = [...]` key in any Skargo.toml could point a test target
+# elsewhere, so that disables the rule. TEST_ONLY_PATHS adds other such paths
+# and overrides the tests/ default, each mapped to the jobs that read it: a
+# Skargo package directory stands for that package's job, and the compiler
+# package's three jobs (COMPILER_JOBS below) are named individually.
 declare -A TEST_ONLY_PATHS=(
   # C regression tests run by the compiler job's "Run runtime regressions"
   # step only; prelude's build.sk and runtime/Makefile do not compile them.
-  [skiplang/prelude/runtime/tests]=skiplang/compiler
+  [skiplang/prelude/runtime/tests]=compiler
+  # The language suite: tests/tests.sk also reads invalid_tests/, and only the
+  # compiler-tests job runs it. `make STAGE=1` builds the binaries alone.
+  [skiplang/compiler/tests]=compiler-tests
+  [skiplang/compiler/invalid_tests]=compiler-tests
+  # The backend regression runner, its test modules and the helpers they
+  # import or compile, run only by backend-regressions -- except
+  # incremental_profile.py, which wraps the build, language-suite and backend
+  # steps of all three compiler jobs (and is self-contained).
+  [skiplang/compiler/tools]=backend-regressions
+  [skiplang/compiler/tools/incremental_profile.py]="compiler compiler-tests backend-regressions"
   # skdb's native test driver and data, read only by the skdb job's
   # `make test-native` (test_sql.sh and the scripts/SQL it runs) and by the
   # local-only `make test-replication`/`test-tpc` targets. The skdb binary
@@ -128,8 +141,27 @@ narrow_tests=true
 grep -qE '^tests *=' -- **/Skargo.toml && narrow_tests=false
 
 # SK_LIB_CHANGED: the package's library or binaries changed, which its
-# dependents and the TS jobs see. SK_CHANGED: the package's own job must run.
+# dependents and the TS jobs see. SK_CHANGED: the package's own job must run;
+# for skiplang/compiler, all three of its jobs.
 declare -A SK_CHANGED SK_LIB_CHANGED
+# The compiler package is the one package with several jobs: `compiler` builds
+# stage0/stage1 (and runs the runtime regressions), and compiler-tests and
+# backend-regressions test that build. Every job that needs the build (those
+# two, skargo's, and candidate-toolchain jobs) requires `compiler`, so a job
+# that only consumes the build schedules `compiler` alone, not the compiler's
+# own test jobs.
+declare -A COMPILER_JOBS=([compiler]=false [compiler-tests]=false [backend-regressions]=false)
+# Schedule the jobs named by a TEST_ONLY_PATHS value.
+schedule() {
+  local job
+  for job in "$@"; do
+    if [ -n "${COMPILER_JOBS[$job]+set}" ]; then
+      COMPILER_JOBS["$job"]=true
+    else
+      SK_CHANGED["$job"]=true
+    fi
+  done
+}
 for skargo_toml in **/Skargo.toml; do
   dir=$(dirname "$skargo_toml")
   test_only=()
@@ -140,11 +172,15 @@ for skargo_toml in **/Skargo.toml; do
   changed "$dir" :^"$dir/ts" "${test_only[@]}" \
     && SK_LIB_CHANGED["$dir"]=false || SK_LIB_CHANGED["$dir"]=true
   SK_CHANGED["$dir"]=${SK_LIB_CHANGED["$dir"]}
-  $narrow_tests && ! changed "$dir/tests" && SK_CHANGED["$dir"]=true
+  if $narrow_tests && [ -z "${TEST_ONLY_PATHS[$dir/tests]+set}" ] \
+     && ! changed "$dir/tests"; then
+    SK_CHANGED["$dir"]=true
+  fi
 done
 if $narrow_tests; then
   for path in "${!TEST_ONLY_PATHS[@]}"; do
-    changed "$path" || SK_CHANGED["${TEST_ONLY_PATHS[$path]}"]=true
+    # shellcheck disable=SC2086 # a value lists one or more jobs
+    changed "$path" || schedule ${TEST_ONLY_PATHS[$path]}
   done
 fi
 
@@ -220,8 +256,12 @@ done
 # Skargo's incremental integration tests exercise the compiler from this checkout.
 # Schedule its producer even when only the driver changed, and rerun them when
 # the compiler itself changes: skargo does not depend on the skc package, so the
-# reverse-dependency walk above does not reach it (#1631).
-if ${SK_CHANGED[skiplang/skargo]:-false}; then
+# reverse-dependency walk above does not reach it (#1631). The compiler job also
+# builds stage1/bin/skargo from skiplang/skargo, and compiler-tests runs
+# `skargo test` with it, so a change to skargo's library or binaries reruns the
+# compiler's test jobs too; a change confined to skargo's tests (#1864) needs
+# only the build, which the producer step before the job list adds.
+if ${SK_LIB_CHANGED[skiplang/skargo]:-false}; then
   SK_CHANGED[skiplang/compiler]=true
 fi
 if ${SK_LIB_CHANGED[skiplang/compiler]:-false}; then
@@ -290,7 +330,10 @@ fi
 # steps. Any other bin/ change (e.g. bin/merge-bot.sh, #1752) triggers no job
 # beyond fast-checks.
 if ! changed "${BIN_PACKAGE_TEST_SCRIPTS[@]}"; then
-  for dir in "${!SK_CHANGED[@]}"; do SK_CHANGED["$dir"]=true; done
+  for dir in "${!SK_CHANGED[@]}"; do
+    [ "$dir" = skiplang/compiler ] || SK_CHANGED["$dir"]=true
+  done
+  COMPILER_JOBS[compiler-tests]=true
 fi
 if ! changed "${BIN_SKDB_SCRIPTS[@]}"; then
   SK_CHANGED[sql]=true
@@ -345,7 +388,7 @@ if ! changed .circleci/base.yml; then
       compiler)
         SK_CHANGED[skiplang/compiler]=true
         SK_CHANGED[skiplang/skargo]=true ;;
-      compiler-tests | backend-regressions) SK_CHANGED[skiplang/compiler]=true ;;
+      compiler-tests | backend-regressions) COMPILER_JOBS["$section"]=true ;;
       skdb) SK_CHANGED[sql]=true ;;
       skdb-wasm) TS_CHANGED[sql]=true ;;
       check-ts) check_ts=true ;;
@@ -353,12 +396,12 @@ if ! changed .circleci/base.yml; then
       skipruntime | skipruntime-bun | native-addon-unreleased) TS_CHANGED[skipruntime-ts]=true ;;
       check-examples) examples=1 ;;
       all-checks) ;;
-      # Every Skargo package except these three gets a skip-package-* job below.
-      # skargo's job needs compiler, which is therefore scheduled too.
+      # Every Skargo package except these gets a skip-package-* job below.
+      # skargo's job needs compiler, which the producer step below schedules.
       skip-package-build | skip-package-tests)
         for dir in "${!SK_CHANGED[@]}"; do
           case "$dir" in
-            sql | skipruntime-ts/*) ;;
+            sql | skipruntime-ts/* | skiplang/compiler) ;;
             *) SK_CHANGED["$dir"]=true ;;
           esac
         done ;;
@@ -374,6 +417,18 @@ if ! changed .circleci/base.yml; then
         ;;
     esac
   done < <(changed_base_yml_sections)
+fi
+
+# Resolve the compiler's jobs: a change to the package (or its library) runs all
+# of them, and every job that consumes the compiler job's workspace needs that
+# job: its own two test jobs, skargo's job (candidate_compiler) and, under a
+# candidate toolchain, every image-toolchain job (candidate_params).
+if ${SK_CHANGED[skiplang/compiler]:-false}; then
+  for job in "${!COMPILER_JOBS[@]}"; do COMPILER_JOBS["$job"]=true; done
+fi
+if ${COMPILER_JOBS[compiler-tests]} || ${COMPILER_JOBS[backend-regressions]} \
+   || ${SK_CHANGED[skiplang/skargo]:-false} || $candidate; then
+  COMPILER_JOBS[compiler]=true
 fi
 
 cat .circleci/base.yml
@@ -414,18 +469,8 @@ for dir in "${!SK_CHANGED[@]}"; do
         fi
         NAMES+=(skdb)
         ;;
-      skiplang/compiler)
-        echo "      - compiler"
-        # These run on the compiler job's stage1 build, beside the other jobs
-        # that wait for it, instead of extending the compiler job itself.
-        echo "      - compiler-tests:"
-        echo "          requires:"
-        echo "            - compiler"
-        echo "      - backend-regressions:"
-        echo "          requires:"
-        echo "            - compiler"
-        NAMES+=(compiler compiler-tests backend-regressions)
-        ;;
+      # Emitted from COMPILER_JOBS below.
+      skiplang/compiler) ;;
       skiplang/skargo)
         echo "      - skip-package-tests:"
         echo "          dir: $dir"
@@ -453,6 +498,22 @@ for dir in "${!SK_CHANGED[@]}"; do
         NAMES+=("$name")
     esac
   fi
+done
+
+if ${COMPILER_JOBS[compiler]}
+then
+    echo "      - compiler"
+    NAMES+=(compiler)
+fi
+# These run on the compiler job's stage1 build, beside the other jobs that wait
+# for it, instead of extending the compiler job itself.
+for job in compiler-tests backend-regressions; do
+    if ${COMPILER_JOBS[$job]}; then
+        echo "      - $job:"
+        echo "          requires:"
+        echo "            - compiler"
+        NAMES+=("$job")
+    fi
 done
 
 if ${TS_CHANGED[sql]}
