@@ -41,8 +41,11 @@ async function withAlternateConsoleError(
 ): Promise<void> {
   const systemConsoleError = console.error;
   console.error = altConsoleError;
-  await f();
-  console.error = systemConsoleError;
+  try {
+    await f();
+  } finally {
+    console.error = systemConsoleError;
+  }
 }
 
 async function withRetries(
@@ -128,21 +131,27 @@ class Notifier {
   async waitNotification(
     checker: (updates: CollectionUpdate<Json, Json>[]) => boolean,
     timeout: number = 1000,
+    clear: boolean = true,
   ) {
-    if (checker(this.updates)) return;
+    if (checker(this.updates)) {
+      if (clear) this.updates = [];
+      return;
+    }
     return new Promise<void>((resolve, reject) => {
       try {
         let rejected = false;
         const timeoutHdl = setTimeout(() => {
           rejected = true;
+          this.resolver = null;
           reject(new Error("Timeout"));
         }, timeout);
         this.resolver = () => {
           if (rejected) return;
           if (checker(this.updates)) {
             clearTimeout(timeoutHdl);
+            this.resolver = null;
+            if (clear) this.updates = [];
             resolve();
-            this.updates = [];
           }
         };
       } catch (e: unknown) {
@@ -817,19 +826,27 @@ const multipleResourcesService: SkipService<
 
 //// testPostgres
 
-type PostgresRow = { id: number; x: number; createdAt: string };
+type PostgresRow = {
+  id: number;
+  x: number;
+  createdAt: string;
+  updatedAt: string;
+};
 
-// The last number has not always 6 digits
-const pgDateFmt = /\d\d\d\d-\d\d-\d\d \d\d:\d\d:\d\d.\d/;
+const isoDateFmt = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 class PostgresRowExtract
   implements Mapper<number, PostgresRow, number, number>
 {
   mapEntry(key: number, rows: Values<PostgresRow>): Iterable<[number, number]> {
     return rows.toArray().map((row) => {
-      if (!pgDateFmt.test(row.createdAt))
+      if (!isoDateFmt.test(row.createdAt))
         throw new Error(
           "Malformed timestamp string from postgres: " + row.createdAt,
+        );
+      if (!isoDateFmt.test(row.updatedAt))
+        throw new Error(
+          "Malformed timestamptz string from postgres: " + row.updatedAt,
         );
       return [key, row.x];
     });
@@ -941,10 +958,10 @@ async function trySetupDB(
   if (!pgIsSetup) {
     await pgSetupClient.query(`
 DROP TABLE IF EXISTS skip_test;
-CREATE TABLE skip_test (id INTEGER PRIMARY KEY, x INTEGER, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE skip_test (id INTEGER PRIMARY KEY, x INTEGER, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
 INSERT INTO skip_test (id, x) VALUES (1, 1), (2, 2), (3, 3);
 DROP TABLE IF EXISTS skip_test2;
-CREATE TABLE skip_test2 (id INTEGER, x INTEGER, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE skip_test2 (id INTEGER, x INTEGER, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
 INSERT INTO skip_test2 (id, x) VALUES (1, 100), (2, 100), (2, 100), (3, 100), (3, 100), (3, 100);`);
     await pgSetupClient.end();
     pgIsSetup = true;
@@ -1907,7 +1924,11 @@ export function initTests(
       const instanceId = "boolObj.1";
       await service.instantiateResource(instanceId, "boolObj", {});
       const notifier = new Notifier(service, instanceId);
-      await notifier.waitNotification((updates) => updates.length > 0);
+      await notifier.waitNotification(
+        (updates) => updates.length > 0,
+        1000,
+        false,
+      );
       notifier.check((updates) => {
         for (const update of updates) {
           for (const [, values] of update.values as [Json, Json[]][]) {
@@ -1941,7 +1962,11 @@ export function initTests(
       const instanceId = "boolSpread.1";
       await service.instantiateResource(instanceId, "boolSpread", {});
       const notifier = new Notifier(service, instanceId);
-      await notifier.waitNotification((updates) => updates.length > 0);
+      await notifier.waitNotification(
+        (updates) => updates.length > 0,
+        1000,
+        false,
+      );
       notifier.check((updates) => {
         for (const update of updates) {
           for (const [, values] of update.values as [Json, Json[]][]) {
@@ -2208,8 +2233,14 @@ export function initTests(
           await pgClient.query(
             "INSERT INTO skip_test (id, x) VALUES (42, 42);",
           );
-          await timeout(10);
-          expect(errorMessages).toHaveLength(2);
+          await withRetries(
+            () => {
+              expect(errorMessages).toHaveLength(2);
+              return Promise.resolve();
+            },
+            5,
+            20,
+          );
           expect(errorMessages[0]).toEqual(
             "Uncaught error triggered by Postgres adapter update (key 42, table skip_test):",
           );
@@ -2222,7 +2253,7 @@ export function initTests(
     } finally {
       await pgClient.query(`
 DROP TABLE IF EXISTS skip_test;
-CREATE TABLE skip_test (id INTEGER PRIMARY KEY, x INTEGER, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE skip_test (id INTEGER PRIMARY KEY, x INTEGER, "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
 INSERT INTO skip_test (id, x) VALUES (1, 1), (2, 2), (3, 3);`);
       await pgClient.end();
       await service.close();
