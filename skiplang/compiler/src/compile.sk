@@ -88,31 +88,30 @@ fun getLinkArgs(
       ],
       config.verbose,
     );
-    // TODO: Proper mechanism to select exports.
+    // C runtime, compiler-synthesized, and linker-provided symbols that cannot
+    // carry a Skip `@wasm_export` annotation and are called by the JS/Wasm host
+    // runtime (`skiplang/prelude/ts/wasm/src/sk_types.ts`,
+    // `sql/ts/src/skdb_skdb.ts`), plus `skip_main`.
     exportJs = exports
       .concat(
         Array[
-          "getCompositeName",
-          "getCompositeSize",
-          "getCompositeAt",
-          "SKIP_String_byteSize",
-          "getLeafValue",
-          "objectKind",
-          "SKIP_call0",
-          "SKIP_Obstack_alloc",
-          "skip_main",
-          "sk_string_create",
+          // Linker-provided linear memory boundary
+          "__heap_base",
+          // Compiler-synthesized global constant initializer
           "SKIP_initializeSkip",
+          // Entry point emitted via `--export-function-as=main=skip_main`
+          "skip_main",
+          // C runtime (skiplang/prelude/runtime/)
+          "SKIP_Obstack_alloc",
+          "SKIP_new_Obstack",
+          "SKIP_destroy_Obstack",
+          "sk_string_create",
+          "SKIP_String_byteSize",
           "SKIP_skstore_init",
           "SKIP_skstore_end_of_init",
           "SKIP_get_persistent_size",
-          "sk_pop_dirty_page",
           "SKIP_get_version",
-          "SKIP_throw_EndOfFile",
-          "SKIP_new_Obstack",
-          "SKIP_destroy_Obstack",
-          "getVersion",
-          "__heap_base",
+          "sk_pop_dirty_page",
         ],
       )
       .map(x -> `-export=${x}`);
