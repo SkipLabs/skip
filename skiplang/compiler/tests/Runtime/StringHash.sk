@@ -1,0 +1,320 @@
+module Runtime_StringHash;
+// Verify v2 rapidhash string hashing consistency across:
+//   1. peephole constant-folded static literal .hash()
+//   2. opaque runtime header load of compiler-emitted static strings
+//   3. dynamically constructed strings (String::fromUtf8, concat, sub)
+//   4. StringSwitch jump tables (static + dynamic scrutinees)
+//   5. Map / UnorderedMap cross-lookup between static and dynamic strings
+//   6. Hash quality (avalanche / distinctness on near-identical keys)
+
+@no_inline
+fun opaqueHash(s: String): Int {
+  s.hash()
+}
+
+@no_inline
+fun opaqueId(s: String): String {
+  s
+}
+
+@no_inline
+fun makeDynamicUtf8(s: String): String {
+  String::fromUtf8(s.utf8())
+}
+
+@no_inline
+fun makeDynamicConcat(s: String): String {
+  if (s.isEmpty()) {
+    opaqueId("") + opaqueId("")
+  } else {
+    mid = s.length() / 2;
+    iter = s.getIter();
+    lhs = s.sub(iter, mid);
+    _ = iter.drop(mid);
+    rhs = s.substring(iter);
+    opaqueId(lhs) + opaqueId(rhs)
+  }
+}
+
+@no_inline
+fun makeDynamicSlice(s: String): String {
+  wrapped = opaqueId("XX") + opaqueId(s) + opaqueId("YY");
+  iter = wrapped.getIter();
+  _ = iter.drop(2);
+  wrapped.sub(iter, s.length())
+}
+
+fun checkStaticAndDynamic(
+  label: String,
+  literal: String,
+  foldedHash: Int,
+): void {
+  hRuntimeStatic = opaqueHash(literal);
+  hUtf8 = makeDynamicUtf8(literal).hash();
+  hConcat = makeDynamicConcat(literal).hash();
+  hSlice = makeDynamicSlice(literal).hash();
+
+  invariant(
+    foldedHash.and(2) == 2,
+    `${label}: tag bit missing on folded hash ${foldedHash}`,
+  );
+  invariant(
+    foldedHash == hRuntimeStatic,
+    `${label}: folded (${foldedHash}) != static header (${hRuntimeStatic})`,
+  );
+  invariant(
+    foldedHash == hUtf8,
+    `${label}: folded (${foldedHash}) != fromUtf8 (${hUtf8})`,
+  );
+  invariant(
+    foldedHash == hConcat,
+    `${label}: folded (${foldedHash}) != concat (${hConcat})`,
+  );
+  invariant(
+    foldedHash == hSlice,
+    `${label}: folded (${foldedHash}) != slice (${hSlice})`,
+  );
+}
+
+@no_inline
+fun classifyString(s: String): Int {
+  s match {
+  | "" -> 1
+  | "a" -> 2
+  | "ab" -> 3
+  | "abc" -> 4
+  | "abcd" -> 5
+  | "hello" -> 6
+  | "0123456" -> 7
+  | "01234567" -> 8
+  | "012345678" -> 9
+  | "0123456789ab" -> 10
+  | "0123456789abcde" -> 11
+  | "0123456789abcdef" -> 12
+  | "0123456789abcdef0" -> 13
+  | "0123456789abcdef01234567" -> 14
+  | "0123456789abcdef0123456789abcde" -> 15
+  | "0123456789abcdef0123456789abcdef" -> 16
+  | "0123456789abcdef0123456789abcdef0" -> 17
+  | "0123456789abcdef0123456789abcdef01234567" -> 18
+  | "0123456789abcdef0123456789abcdef0123456789abcde" -> 19
+  | "0123456789abcdef0123456789abcdef0123456789abcdef" -> 20
+  | "0123456789abcdef0123456789abcdef0123456789abcdef0" -> 21
+  | "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" -> 22
+  | "café € 🚀" -> 23
+  | "日本語テスト文字列" -> 24
+  | _ -> 0
+  }
+}
+
+@exptest
+fun main(): void {
+  // Confirm v2 rapidhash is active (not silently falling back to legacy v1).
+  invariant("abc".hash() != 96354, "abc still using v1 hash");
+  invariant("hello".hash() != 99162322, "hello still using v1 hash");
+
+  // Pinned v2 rapidhash vectors (must match runtime/tests/string_hash.c).
+  invariant("".hash() == 0x2e853f3b, "v2 vector mismatch for len=0");
+  invariant("a".hash() == 0xbad3dd96, "v2 vector mismatch for len=1");
+  invariant("ab".hash() == 0x0804796a, "v2 vector mismatch for len=2");
+  invariant("abc".hash() == 0xbc18c58e, "v2 vector mismatch for len=3");
+  invariant("abcd".hash() == 0xd9eb4d76, "v2 vector mismatch for len=4");
+  invariant("hello".hash() == 0x98ab705f, "v2 vector mismatch for len=5");
+  invariant(
+    "0123456789abcdef".hash() == 0xdbb928a3,
+    "v2 vector mismatch for len=16",
+  );
+  invariant(
+    "0123456789abcdef0".hash() == 0x2c3fc98f,
+    "v2 vector mismatch for len=17",
+  );
+  invariant(
+    "0123456789abcdef0123456789abcdef".hash() == 0x5b6368ff,
+    "v2 vector mismatch for len=32",
+  );
+  invariant(
+    "0123456789abcdef0123456789abcdef0".hash() == 0xbf6c0e1a,
+    "v2 vector mismatch for len=33",
+  );
+  invariant(
+    "0123456789abcdef0123456789abcdef0123456789abcdef".hash() == 0x8c6b917b,
+    "v2 vector mismatch for len=48",
+  );
+  invariant(
+    "0123456789abcdef0123456789abcdef0123456789abcdef0".hash() == 0x04b7d893,
+    "v2 vector mismatch for len=49",
+  );
+  invariant(
+    "café € 🚀".hash() == 0x20414fc7,
+    "v2 vector mismatch for UTF-8 sample",
+  );
+
+  // Check static folded, static header, and dynamic hashes across every
+  // rapidhash length regime (0..200) and multi-byte UTF-8.
+  checkStaticAndDynamic("len0", "", "".hash());
+  checkStaticAndDynamic("len1", "a", "a".hash());
+  checkStaticAndDynamic("len2", "ab", "ab".hash());
+  checkStaticAndDynamic("len3", "abc", "abc".hash());
+  checkStaticAndDynamic("len4", "abcd", "abcd".hash());
+  checkStaticAndDynamic("len5", "hello", "hello".hash());
+  checkStaticAndDynamic("len7", "0123456", "0123456".hash());
+  checkStaticAndDynamic("len8", "01234567", "01234567".hash());
+  checkStaticAndDynamic("len9", "012345678", "012345678".hash());
+  checkStaticAndDynamic("len12", "0123456789ab", "0123456789ab".hash());
+  checkStaticAndDynamic("len15", "0123456789abcde", "0123456789abcde".hash());
+  checkStaticAndDynamic("len16", "0123456789abcdef", "0123456789abcdef".hash());
+  checkStaticAndDynamic(
+    "len17",
+    "0123456789abcdef0",
+    "0123456789abcdef0".hash(),
+  );
+  checkStaticAndDynamic(
+    "len24",
+    "0123456789abcdef01234567",
+    "0123456789abcdef01234567".hash(),
+  );
+  checkStaticAndDynamic(
+    "len31",
+    "0123456789abcdef0123456789abcde",
+    "0123456789abcdef0123456789abcde".hash(),
+  );
+  checkStaticAndDynamic(
+    "len32",
+    "0123456789abcdef0123456789abcdef",
+    "0123456789abcdef0123456789abcdef".hash(),
+  );
+  checkStaticAndDynamic(
+    "len33",
+    "0123456789abcdef0123456789abcdef0",
+    "0123456789abcdef0123456789abcdef0".hash(),
+  );
+  checkStaticAndDynamic(
+    "len40",
+    "0123456789abcdef0123456789abcdef01234567",
+    "0123456789abcdef0123456789abcdef01234567".hash(),
+  );
+  checkStaticAndDynamic(
+    "len47",
+    "0123456789abcdef0123456789abcdef0123456789abcde",
+    "0123456789abcdef0123456789abcdef0123456789abcde".hash(),
+  );
+  checkStaticAndDynamic(
+    "len48",
+    "0123456789abcdef0123456789abcdef0123456789abcdef",
+    "0123456789abcdef0123456789abcdef0123456789abcdef".hash(),
+  );
+  checkStaticAndDynamic(
+    "len49",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0".hash(),
+  );
+  checkStaticAndDynamic(
+    "len64",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".hash(),
+  );
+  checkStaticAndDynamic(
+    "len95",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde".hash(),
+  );
+  checkStaticAndDynamic(
+    "len96",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".hash(),
+  );
+  checkStaticAndDynamic(
+    "len97",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0".hash(),
+  );
+  checkStaticAndDynamic(
+    "len144",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".hash(),
+  );
+  checkStaticAndDynamic(
+    "len200",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567".hash(),
+  );
+  checkStaticAndDynamic("utf8-mixed", "café € 🚀", "café € 🚀".hash());
+  checkStaticAndDynamic("utf8-cjk", "日本語テスト文字列", "日本語テスト文字列".hash());
+
+  // StringSwitch with both static literals and dynamically constructed strings.
+  switchCases = Array[
+    ("", 1),
+    ("a", 2),
+    ("ab", 3),
+    ("abc", 4),
+    ("abcd", 5),
+    ("hello", 6),
+    ("0123456", 7),
+    ("01234567", 8),
+    ("012345678", 9),
+    ("0123456789ab", 10),
+    ("0123456789abcde", 11),
+    ("0123456789abcdef", 12),
+    ("0123456789abcdef0", 13),
+    ("0123456789abcdef01234567", 14),
+    ("0123456789abcdef0123456789abcde", 15),
+    ("0123456789abcdef0123456789abcdef", 16),
+    ("0123456789abcdef0123456789abcdef0", 17),
+    ("0123456789abcdef0123456789abcdef01234567", 18),
+    ("0123456789abcdef0123456789abcdef0123456789abcde", 19),
+    ("0123456789abcdef0123456789abcdef0123456789abcdef", 20),
+    ("0123456789abcdef0123456789abcdef0123456789abcdef0", 21),
+    ("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 22),
+    ("café € 🚀", 23),
+    ("日本語テスト文字列", 24),
+    ("not-in-switch", 0),
+  ];
+  for ((s, expected) in switchCases) {
+    invariant(classifyString(s) == expected, `switch static failed for ${s}`);
+    invariant(
+      classifyString(makeDynamicUtf8(s)) == expected,
+      `switch fromUtf8 failed for ${s}`,
+    );
+    invariant(
+      classifyString(makeDynamicConcat(s)) == expected,
+      `switch concat failed for ${s}`,
+    );
+    invariant(
+      classifyString(makeDynamicSlice(s)) == expected,
+      `switch slice failed for ${s}`,
+    );
+  };
+
+  // Map and UnorderedMap cross-lookup between static literals and dynamic strings.
+  staticMap = mutable Map<String, Int>[];
+  staticUMap = mutable UnorderedMap<String, Int>[];
+  dynMap = mutable Map<String, Int>[];
+  dynUMap = mutable UnorderedMap<String, Int>[];
+  for ((s, v) in switchCases) {
+    staticMap.set(s, v);
+    staticUMap.set(s, v);
+    dynMap.set(makeDynamicUtf8(s), v);
+    dynUMap.set(makeDynamicConcat(s), v);
+  };
+  for ((s, v) in switchCases) {
+    invariant(staticMap[makeDynamicUtf8(s)] == v, `Map static->dyn ${s}`);
+    invariant(staticMap[makeDynamicConcat(s)] == v, `Map static->concat ${s}`);
+    invariant(staticUMap[makeDynamicSlice(s)] == v, `UMap static->slice ${s}`);
+    invariant(dynMap[s] == v, `Map dyn->static ${s}`);
+    invariant(dynUMap[s] == v, `UMap dyn->static ${s}`);
+  };
+
+  // Hash quality sanity check: 1-character differences must avalanche rather
+  // than producing adjacent hashes (as the legacy `* 31` hash did).
+  seen = mutable UnorderedSet<Int>[];
+  for (i in Range(0, 100)) {
+    h = (`a${i}`).hash();
+    invariant(h.and(2) == 2, `a${i} missing tag bit`);
+    invariant(seen.maybeInsert(h), `unexpected collision at a${i}`);
+  };
+  diff = "aaaa".hash().xor("aaab".hash()).popcount();
+  invariant(diff >= 8, `poor avalanche between aaaa and aaab: ${diff} bits`);
+
+  print_string("Pass")
+}
+module end;
