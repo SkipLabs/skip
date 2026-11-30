@@ -1428,11 +1428,12 @@ base class EagerDir protected {
 
     writes = writer.writes;
     newDirs = context.newDirs;
-    reads = context.getReads();
+    reads = context.getReads().toArray();
     context.!newDirs = newDirsCopy;
     context.!reads = readsCopy;
 
-    context.updateNewDeps(arrow, reads);
+    // The row is new: its reads are added to the reverse index in batches.
+    context.deferNewDeps(arrow, reads);
 
     source = Path::create(parentName, key);
 
@@ -1444,7 +1445,7 @@ base class EagerDir protected {
       minfo = if (newDirs.isEmpty() && reads.isEmpty()) {
         MInfoSingle(k)
       } else {
-        MInfo::create(Array[k], newDirs.toArray(), reads.toArray())
+        MInfo::create(Array[k], newDirs.toArray(), reads)
       };
       oldVec.push((source, minfo));
     } else {
@@ -1458,7 +1459,7 @@ base class EagerDir protected {
             MInfo::create(
               writes.keys().collect(Array),
               newDirs.toArray(),
-              reads.toArray(),
+              reads,
             ),
           ),
         );
@@ -2812,6 +2813,7 @@ class TEagerDir extends EagerDir, TDir {
           }
         }
       };
+      context.flushDepsAfterInitialization();
 
       fixedData = FixedDataMap::create(acc);
       totalSize = acc.size();
