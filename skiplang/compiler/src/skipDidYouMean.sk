@@ -94,8 +94,16 @@ fun findTypos(potentials: Map<String, String>, source: String): Array<String> {
         false
       }
     })
+    .foldl(
+      (best, e) -> {
+        (suggestion, _, dist) = e;
+        best.setWith(suggestion, dist, min)
+      },
+      (SortedMap[] : SortedMap<String, Int>),
+    )
+    .items()
     .collect(Array)
-    .sortedBy(e ~> e.i2)
+    .sortedBy(e ~> e.i1)
     .slice(0, 3)
     .map(e -> e.i0)
 }
