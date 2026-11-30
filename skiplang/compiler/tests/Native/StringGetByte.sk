@@ -1,0 +1,72 @@
+module Native_StringGetByte;
+
+// String.getByte is an intrinsic lowered to a StringGetByte load: verify
+// UTF-8 byte reads on constant literals, runtime-built strings, across a
+// localGC() safepoint (relocating the String operand while preserving CSE),
+// inside try/catch, and through String.chars() iteration.
+
+class GetByteBoom() extends Exception {
+  fun getMessage(): String {
+    "boom"
+  }
+}
+
+@no_inline
+fun byteAt(s: String, i: Int): Int {
+  String.getByte(s, i).toInt()
+}
+
+// Direct ConstantString literal operand (tests llvmWriteNameConstantString).
+@no_inline
+fun constLiteralByte(i: Int): Int {
+  String.getByte("h\u00e9llo", i).toInt()
+}
+
+// Live String across localGC(): StringGetByte must keep `s` GC-tracked while
+// allowing CSE of repeated reads of the same byte index.
+@no_inline
+fun byteAcrossLocalGC(s: String, i: Int): (Int, Int, Int) {
+  b0 = String.getByte(s, i).toInt();
+  localGC();
+  b1 = String.getByte(s, i).toInt();
+  b2 = String.getByte(s, i + 1).toInt();
+  (b0, b1, b2)
+}
+
+@no_inline
+fun byteInTry(s: String, i: Int, shouldThrow: Bool): Int {
+  try {
+    if (shouldThrow) throw GetByteBoom();
+    String.getByte(s, i).toInt()
+  } catch {
+  | GetByteBoom _ -> -1
+  | exn -> throw exn
+  }
+}
+
+@exptest
+fun main(): void {
+  s = "h\u00e9llo \u65e5\u672c";
+  bytes = Array[104, 195, 169, 108, 108, 111, 32, 230, 151, 165, 230, 156, 172];
+  long = "";
+  for (_ in Range(0, 500)) !long = long + "ab";
+  (g0, g1, g2) = byteAcrossLocalGC(long, 500);
+  ok =
+    String.byteSize(s).toInt() == bytes.size() &&
+    Range(0, bytes.size()).all(i -> byteAt(s, i) == bytes[i]) &&
+    constLiteralByte(0) == 104 &&
+    constLiteralByte(1) == 195 &&
+    constLiteralByte(2) == 169 &&
+    byteAt(long, 0) == 97 &&
+    byteAt(long, 999) == 98 &&
+    g0 == 97 &&
+    g1 == 97 &&
+    g2 == 98 &&
+    byteInTry(long, 999, false) == 98 &&
+    byteInTry(long, 999, true) == -1 &&
+    s.chars().map(c -> c.code()).collect(Array) ==
+      Array[104, 233, 108, 108, 111, 32, 0x65e5, 0x672c];
+  print_raw(if (ok) "pass" else "fail")
+}
+
+module end;
