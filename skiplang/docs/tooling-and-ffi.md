@@ -217,7 +217,7 @@ Place `build.sk` at the package root (compiled host/dev with `[build-dependencie
   - `skargo build --target wasm32-unknown-unknown`
   - `skargo test --target wasm32-unknown-unknown` (builds `.wasm` test binary; does not execute it)
 - **Pipeline (`compile.sk`)**: `llvm-link` (merges LLVM IR + `libskip_runtime32.bc`) -> `opt -O<N>` -> `llc -mtriple=wasm32-unknown-unknown -filetype=obj` -> `wasm-ld --initial-memory=1073741824 --no-entry -allow-undefined`.
-- **Exports**: every `@wasm_export` / `@export` function plus runtime symbols (`__heap_base`, `skip_main`, `SKIP_initializeSkip`, `SKIP_new_Obstack`, `SKIP_destroy_Obstack`, `SKIP_Obstack_alloc`, `sk_string_create`, `SKIP_String_byteSize`, `SKIP_call0`, `sk_pop_dirty_page`, …).
+- **Exports**: every `@wasm_export` / `@export` function and `--export-function-as` target (e.g. `skip_main` for `--emit=link`), plus the C runtime, compiler-synthesized, and linker symbols required by the JS/Wasm host (`__heap_base`, `SKIP_initializeSkip`, `SKIP_Obstack_alloc`, `SKIP_new_Obstack`, `SKIP_destroy_Obstack`, `sk_string_create`, `SKIP_String_byteSize`, `SKIP_skstore_init`, `SKIP_skstore_end_of_init`, `SKIP_get_persistent_size`, `SKIP_get_version`, `sk_pop_dirty_page`).
 - **TS/JS runtime (`skiplang/prelude/ts/`)**:
   - Bootstrap via `loadWasm` / `run` (`sk_node.ts`, `sk_browser.ts`) + `Utils.init()`.
   - Wrap JS->Wasm calls in `Utils.runWithGc(fn)` (`SKIP_new_Obstack` -> run -> clone proxy handles -> `SKIP_destroy_Obstack`).
