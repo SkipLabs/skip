@@ -1,0 +1,99 @@
+module alias T = SKTest;
+
+module SKStoreTest;
+
+// Point reads of an EagerDir (getArrayRaw) avoid iterators in their common
+// cases. They must return the values of the key in source order whatever
+// mix of fixed rows and modified sources it has.
+
+private fun pointReadsValues(): SKStore.EHandle<SKStore.IID, SKStore.IntFile> {
+  SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/point-reads/values/"),
+  )
+}
+
+private fun pointReadsOutput(
+  name: String,
+): SKStore.EHandle<SKStore.IID, SKStore.IntFile> {
+  SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create(`/point-reads/${name}/`),
+  )
+}
+
+@test
+fun testPointReadsAcrossFixedAndModifiedRows(): void {
+  n = 12;
+  context = SKStore.run(context ~> {
+    values = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/point-reads/values/"),
+      Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    // One source per key: compact fixed storage.
+    _ = values.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      SKStore.DirName::create("/point-reads/single/"),
+      (_context, writer, key, files) ~> writer.set(key, files.first),
+    );
+    // Sources 0, 3, 6 and 9 write key 0, and so on.
+    _ = values.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      SKStore.DirName::create("/point-reads/multi/"),
+      (_context, writer, key, files) ~>
+        writer.set(SKStore.IID(key.value % 3), files.first)
+      ,
+    );
+  });
+  values = pointReadsValues();
+  single = pointReadsOutput("single");
+  multi = pointReadsOutput("multi");
+  read = (handle: SKStore.EHandle<SKStore.IID, SKStore.IntFile>, key: Int) ->
+    handle.unsafeGetArray(context, SKStore.IID(key)).map(f -> f.value);
+
+  // Fixed rows only: an absent key, one source, several sources.
+  T.expectEq(read(single, n), Array[]);
+  T.expectEq(read(multi, 3), Array[]);
+  T.expectEq(read(single, 4), Array[4]);
+  T.expectEq(read(multi, 1), Array[1, 4, 7, 10]);
+
+  // A modified source that replaces its fixed row.
+  values.writeArray(context, SKStore.IID(4), Array[SKStore.IntFile(40)]);
+  context.update();
+  T.expectEq(read(single, 4), Array[40]);
+  // A modified source next to other fixed sources.
+  T.expectEq(read(multi, 1), Array[1, 40, 7, 10]);
+
+  // A removed source: its fixed row is masked.
+  values.writeArray(context, SKStore.IID(5), Array[]);
+  context.update();
+  T.expectEq(read(single, 5), Array[]);
+  T.expectEq(read(multi, 2), Array[2, 8, 11]);
+
+  // A source that only exists in the modifications.
+  values.writeArray(context, SKStore.IID(n), Array[SKStore.IntFile(120)]);
+  context.update();
+  T.expectEq(read(single, n), Array[120]);
+  T.expectEq(read(multi, 0), Array[0, 3, 6, 9, 120]);
+
+  // Every source of a key modified.
+  for (source in Array[1, 4, 7, 10]) {
+    values.writeArray(
+      context,
+      SKStore.IID(source),
+      Array[SKStore.IntFile(source * 100)],
+    )
+  };
+  context.update();
+  T.expectEq(read(multi, 1), Array[100, 400, 700, 1000])
+}
+
+module end;
