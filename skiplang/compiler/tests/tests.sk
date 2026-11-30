@@ -1049,6 +1049,53 @@ private fun incrementalClassContinuations(): void {
   )
 }
 
+// mtimes have a one-second granularity: a source edited again within the
+// second its mtime was recorded keeps the same mtime. The incremental frontend
+// must not keep the previous contents of such a recently modified file.
+private fun incrementalRacyMtime(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/input.sk";
+  output = dir + "/program";
+  data = dir + "/data";
+  program = (text: String) ->
+    `untracked fun main(): void { print_raw("${text}") }\n`;
+  try {
+    // A freshly written file: its mtime is the current second.
+    FileSystem.writeTextFile(source, program("first"));
+    mtime = FileSystem.getLastModificationTime(source);
+    for ((text, initialize) in Array[("first", true), ("again", false)]) {
+      if (!initialize) {
+        // Edit the file without changing its mtime, as a second write within
+        // the same second would.
+        FileSystem.writeTextFile(source, program(text));
+        touched = System.subprocess(
+          Array["touch", "-d", `@${mtime}`, source],
+        ).fromSuccess();
+        T.expectTrue(touched.success(), touched.stderr);
+        T.expectEq(FileSystem.getLastModificationTime(source), mtime);
+      };
+      compiled = System.subprocess(
+        compile_cmd(Array[source], output).concat(
+          Array[if (initialize) "--init" else "--data", data],
+        ),
+      ).fromSuccess();
+      T.expectTrue(compiled.success(), compiled.stderr);
+      result = System.subprocess(Array[output]).fromSuccess();
+      T.expectTrue(result.success(), result.stderr);
+      T.expectEq(result.stdout, text)
+    }
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    throw exn
+  };
+  T.expectTrue(
+    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+  )
+}
+
 // Exercise persisted relationships through generic variance, removals, and
 // changes to inheritance, method bodies, methods, and layouts.
 private fun incrementalRelationships(): void {
@@ -4234,6 +4281,7 @@ untracked fun main(): void {
         func => () ~> incrementalConstructorPositions(),
       },
       T.Test{name => "relationships", func => () ~> incrementalRelationships()},
+      T.Test{name => "racy_mtime", func => () ~> incrementalRacyMtime()},
       T.Test{
         name => "class_continuations",
         func => () ~> incrementalClassContinuations(),
