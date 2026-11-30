@@ -265,14 +265,15 @@ fun test_parallel_discards_foreign_state_db(): void {
       (f.contains("/pa-") || f.contains("/app-"))
   ).toArray();
   T.expectTrue(databases.size() >= 3, databases.join(" "));
-  // Corrupt one header byte inside each build-id, then dirty the units.
+  // Flip one header byte inside each build-id (toggling between 0xff and 0x00
+  // so it cannot be a no-op if byte 20 is already 0xff), then dirty the units.
   for (database in databases) {
     T.expectTrue(
       System.subprocess(
         Array[
           "sh",
           "-c",
-          "printf '\\377' | dd of=\"$0\" bs=1 seek=20 conv=notrunc 2>/dev/null",
+          "if [ \"$(od -An -tu1 -j20 -N1 \"$0\" | tr -d ' \\n')\" = 255 ]; then printf '\\000'; else printf '\\377'; fi | dd of=\"$0\" bs=1 seek=20 conv=notrunc 2>/dev/null",
           database,
         ],
       )

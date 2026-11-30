@@ -192,7 +192,7 @@ fun test_switching_compiler_rebuilds_and_recovers_foreign_state_db(): void {
         Array[
           "sh",
           "-c",
-          "printf '\\377' | dd of=\"$0\" bs=1 seek=20 conv=notrunc 2>/dev/null",
+          "if [ \"$(od -An -tu1 -j20 -N1 \"$0\" | tr -d ' \\n')\" = 255 ]; then printf '\\000'; else printf '\\377'; fi | dd of=\"$0\" bs=1 seek=20 conv=notrunc 2>/dev/null",
           db,
         ],
       )
