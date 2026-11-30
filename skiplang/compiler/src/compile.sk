@@ -45,6 +45,39 @@ fun finishOptimizedFunctions(
   env
 }
 
+// C runtime, compiler-synthesized, and linker-provided symbols that cannot
+// carry a Skip `@wasm_export` annotation and are called by the JS/Wasm host
+// runtime (`skiplang/prelude/ts/wasm/src/sk_types.ts`,
+// `sql/ts/src/skdb_skdb.ts`), plus `skip_main`.
+const wasmRuntimeExports: Array<String> = Array[
+  // Linker-provided linear memory boundary
+  "__heap_base",
+  // Compiler-synthesized global constant initializer
+  "SKIP_initializeSkip",
+  // Entry point emitted via `--export-function-as=main=skip_main`
+  "skip_main",
+  // C runtime (skiplang/prelude/runtime/)
+  "SKIP_Obstack_alloc",
+  "SKIP_new_Obstack",
+  "SKIP_destroy_Obstack",
+  "sk_string_create",
+  "SKIP_String_byteSize",
+  "SKIP_skstore_init",
+  "SKIP_skstore_end_of_init",
+  "SKIP_get_persistent_size",
+  "SKIP_get_version",
+  "sk_pop_dirty_page",
+];
+
+// Build deduplicated `-export=<sym>` flags for `wasm-ld`:
+// Skip functions annotated with `@wasm_export` / `@export` (`exports`)
+// plus the fixed C runtime / linker symbols (`wasmRuntimeExports`).
+fun wasmExportArgs(exports: Array<String>): Array<String> {
+  SortedSet::createFromItems(exports.concat(wasmRuntimeExports))
+    .toArray()
+    .map(x -> `-export=${x}`)
+}
+
 // Returns the link command for the native (non-WASM) case.
 // For WASM, runs the multi-step toolchain directly and returns None().
 fun getLinkArgs(
@@ -88,33 +121,7 @@ fun getLinkArgs(
       ],
       config.verbose,
     );
-    // C runtime, compiler-synthesized, and linker-provided symbols that cannot
-    // carry a Skip `@wasm_export` annotation and are called by the JS/Wasm host
-    // runtime (`skiplang/prelude/ts/wasm/src/sk_types.ts`,
-    // `sql/ts/src/skdb_skdb.ts`), plus `skip_main`.
-    exportJs = exports
-      .concat(
-        Array[
-          // Linker-provided linear memory boundary
-          "__heap_base",
-          // Compiler-synthesized global constant initializer
-          "SKIP_initializeSkip",
-          // Entry point emitted via `--export-function-as=main=skip_main`
-          "skip_main",
-          // C runtime (skiplang/prelude/runtime/)
-          "SKIP_Obstack_alloc",
-          "SKIP_new_Obstack",
-          "SKIP_destroy_Obstack",
-          "sk_string_create",
-          "SKIP_String_byteSize",
-          "SKIP_skstore_init",
-          "SKIP_skstore_end_of_init",
-          "SKIP_get_persistent_size",
-          "SKIP_get_version",
-          "sk_pop_dirty_page",
-        ],
-      )
-      .map(x -> `-export=${x}`);
+    exportArgs = wasmExportArgs(exports);
     // Strip DWARF from release wasm (the browser bundle). `-S` (not `-s`)
     // keeps the `name` section, so JS stack traces still resolve Skip
     // function names; `--debug` builds keep full debug info.
@@ -129,7 +136,7 @@ fun getLinkArgs(
         "--no-entry",
         "-allow-undefined",
       ].concat(stripArgs)
-        .concat(exportJs)
+        .concat(exportArgs)
         .concat(linker_args)
         .concat(static_libs),
       config.verbose,
