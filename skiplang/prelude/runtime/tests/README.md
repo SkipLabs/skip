@@ -326,3 +326,39 @@ ABI. On `wasm32-unknown-unknown`, Clang lowers multi-field C struct returns to
 `sret`, whereas `skc` declares multi-field value class returns directly as
 multi-value LLVM structs (`{ ptr, ptr }`), which would silently misalign
 parameters and corrupt memory at runtime (#1389).
+
+# Runtime sk_string_set_hash versioning (native and Wasm)
+
+`string_hash.c` exercises `sk_string_set_hash` (`string.c`) on both native
+(under UBSan at `-O0` and `-O2`) and Wasm (`--target=wasm32 -DSKIP32
+-nostdlibinc`). It links in two configurations: standalone (using `string.c`'s
+weak `SKIP_string_hash_version = 1` legacy hash) and paired with
+`string_hash_v2.c` (supplying a strong `SKIP_string_hash_version = 2` override
+to select rapidhash). Both targets check pinned v2 vectors across every
+rapidhash length regime, multi-byte UTF-8, embedded NUL bytes, and tag bit 1.
+
+```sh
+clang -std=c2x -O2 -g -Wall -Wextra -Werror -Iskiplang/prelude/runtime \
+  -fsanitize=undefined -fsanitize-trap=all \
+  skiplang/prelude/runtime/tests/string_hash.c -o /tmp/string-hash-v1
+/tmp/string-hash-v1 v1
+clang -std=c2x -O2 -g -Wall -Wextra -Werror -Iskiplang/prelude/runtime \
+  -fsanitize=undefined -fsanitize-trap=all \
+  skiplang/prelude/runtime/tests/string_hash.c \
+  skiplang/prelude/runtime/tests/string_hash_v2.c -o /tmp/string-hash-v2
+/tmp/string-hash-v2 v2
+clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
+  -Wall -Wextra -Werror -Wno-c2x-extensions \
+  -Iskiplang/prelude/runtime -c skiplang/prelude/runtime/tests/string_hash.c \
+  -o /tmp/string-hash.o
+clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
+  -Wall -Wextra -Werror -Wno-c2x-extensions \
+  -Iskiplang/prelude/runtime -c skiplang/prelude/runtime/tests/string_hash_v2.c \
+  -o /tmp/string-hash-v2-override.o
+wasm-ld --no-entry --export-memory --gc-sections --export=run_string_hash_tests \
+  /tmp/string-hash.o -o /tmp/string-hash-v1.wasm
+node skiplang/prelude/runtime/tests/string_hash.mjs /tmp/string-hash-v1.wasm 1
+wasm-ld --no-entry --export-memory --gc-sections --export=run_string_hash_tests \
+  /tmp/string-hash.o /tmp/string-hash-v2-override.o -o /tmp/string-hash-v2.wasm
+node skiplang/prelude/runtime/tests/string_hash.mjs /tmp/string-hash-v2.wasm 2
+```

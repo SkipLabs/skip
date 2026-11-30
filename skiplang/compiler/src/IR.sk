@@ -185,7 +185,134 @@ class UTF8String{
   // sk_string_set_hash in the runtime when staging a compiler bootstrap
   // involving a change to the hash function
   fun hashToEmit(): UInt32 {
-    UInt32::truncate(this.string.hash())
+    h = UTF8String::rapidHashBytes(this.utf8, UTF8String::kRapidHashSeed);
+    UInt32::truncate(h.xor(h.ushr(32)).or(0x2))
+  }
+
+  // Pure 64-bit Skip implementation of sk_rapidhash_bytes (runtime/rapidhash.h)
+  // so stage1 compiled by stage0 (without Int128) emits bit-exact v2 string
+  // header hashes and StringSwitch tables matching runtime/string.c.
+  private const kRapidHashSeed: Int = 0xbdd89aa982704029;
+  private const kRapidSecret0: Int = 0x2d358dccaa6c78a5;
+  private const kRapidSecret1: Int = 0x8bb84b93962eacc9;
+  private const kRapidSecret2: Int = 0x4b33a62ed433d4a3;
+
+  private static fun rapidMum(a: Int, b: Int): (Int, Int) {
+    ha = a.ushr(32);
+    hb = b.ushr(32);
+    la = a.and(0xFFFFFFFF);
+    lb = b.and(0xFFFFFFFF);
+    rh = ha * hb;
+    rm0 = ha * lb;
+    rm1 = hb * la;
+    rl = la * lb;
+    t = rl + rm0.shl(32);
+    c = if (t.ult(rl)) 1 else 0;
+    lo = t + rm1.shl(32);
+    !c = c + (if (lo.ult(t)) 1 else 0);
+    hi = rh + rm0.ushr(32) + rm1.ushr(32) + c;
+    (lo, hi)
+  }
+
+  private static fun rapidMix(a: Int, b: Int): Int {
+    (lo, hi) = static::rapidMum(a, b);
+    lo.xor(hi)
+  }
+
+  private static fun rapidRead32(bytes: Array<UInt8>, offset: Int): Int {
+    bytes[offset]
+      .toInt()
+      .or(bytes[offset + 1].toInt().shl(8))
+      .or(bytes[offset + 2].toInt().shl(16))
+      .or(bytes[offset + 3].toInt().shl(24))
+  }
+
+  private static fun rapidRead64(bytes: Array<UInt8>, offset: Int): Int {
+    static::rapidRead32(bytes, offset).or(
+      static::rapidRead32(bytes, offset + 4).shl(32),
+    )
+  }
+
+  private static fun rapidReadSmall(bytes: Array<UInt8>, len: Int): Int {
+    bytes[0]
+      .toInt()
+      .shl(56)
+      .or(bytes[len.ushr(1)].toInt().shl(32))
+      .or(bytes[len - 1].toInt())
+  }
+
+  private static fun rapidHashBytes(bytes: Array<UInt8>, seed0: Int): Int {
+    len = bytes.size();
+    seed = seed0.xor(
+      static::rapidMix(
+        seed0.xor(static::kRapidSecret0),
+        static::kRapidSecret1,
+      ).xor(len),
+    );
+    (a, b) = if (len <= 16) {
+      if (len >= 4) {
+        plast = len - 4;
+        a0 = static::rapidRead32(bytes, 0)
+          .shl(32)
+          .or(static::rapidRead32(bytes, plast));
+        delta = len.and(24).ushr(len.ushr(3));
+        b0 = static::rapidRead32(bytes, delta)
+          .shl(32)
+          .or(static::rapidRead32(bytes, plast - delta));
+        (a0, b0)
+      } else if (len > 0) {
+        (static::rapidReadSmall(bytes, len), 0)
+      } else {
+        (0, 0)
+      }
+    } else {
+      p = 0;
+      i = len;
+      if (i > 48) {
+        see1 = seed;
+        see2 = seed;
+        while (i >= 48) {
+          !seed = static::rapidMix(
+            static::rapidRead64(bytes, p).xor(static::kRapidSecret0),
+            static::rapidRead64(bytes, p + 8).xor(seed),
+          );
+          !see1 = static::rapidMix(
+            static::rapidRead64(bytes, p + 16).xor(static::kRapidSecret1),
+            static::rapidRead64(bytes, p + 24).xor(see1),
+          );
+          !see2 = static::rapidMix(
+            static::rapidRead64(bytes, p + 32).xor(static::kRapidSecret2),
+            static::rapidRead64(bytes, p + 40).xor(see2),
+          );
+          !p = p + 48;
+          !i = i - 48;
+        };
+        !seed = seed.xor(see1).xor(see2);
+      };
+      if (i > 16) {
+        !seed = static::rapidMix(
+          static::rapidRead64(bytes, p).xor(static::kRapidSecret2),
+          static::rapidRead64(bytes, p + 8)
+            .xor(seed)
+            .xor(static::kRapidSecret1),
+        );
+        if (i > 32) {
+          !seed = static::rapidMix(
+            static::rapidRead64(bytes, p + 16).xor(static::kRapidSecret2),
+            static::rapidRead64(bytes, p + 24).xor(seed),
+          );
+        }
+      };
+      (
+        static::rapidRead64(bytes, p + i - 16),
+        static::rapidRead64(bytes, p + i - 8),
+      )
+    };
+    (a1, b1) = static::rapidMum(a.xor(static::kRapidSecret1), b.xor(seed));
+    static::rapidMix(
+      a1.xor(static::kRapidSecret0).xor(len),
+      b1.xor(static::kRapidSecret1),
+    )
   }
 }
 

@@ -1179,7 +1179,11 @@ private fun writeOutputFile(
             sstr,
             metadata,
             !d.forceExternal && !external,
-            if (d.forceExternal) "external " else "hidden ",
+            if (d.forceExternal) {
+              if (d.isFunction()) "external " else ""
+            } else {
+              "hidden "
+            },
           )
         }
       }
@@ -2567,8 +2571,35 @@ mutable class .AsmOutput{
     _ = asm.finish()
   }
 
+  private mutable fun writeStringHashVersion(): void {
+    versionID = this.defs.allocID();
+    if (this.fragment) {
+      this.graphKeys.set(versionID, GraphStringHashVersionKey());
+    };
+    asm = mutable StructAsmDefBuilder{
+      id => versionID,
+      canShare => false,
+      forceExternal => true,
+      symbol => "SKIP_string_hash_version",
+      common => this,
+      typeString => Some("i32"),
+      typeRef => None(),
+    };
+
+    asm.declarationText.writeChar('@');
+    asm.writeDeclarationRef(asm.id);
+    asm.declarationText.write(" = external global i32, align 4\n");
+
+    asm.print("%n = " % asm);
+    asm.writeLinkage();
+    asm.print("global i32 2, align 4\n");
+
+    _ = asm.finish()
+  }
+
   mutable fun writeStaticData(): void {
     this.writeInitializer();
+    this.writeStringHashVersion();
   }
 }
 
