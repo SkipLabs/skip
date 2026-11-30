@@ -169,6 +169,10 @@ mutable class .IntrinsicsInliner{
     | "Float::toInt" -> this.makeUnaryOp(FloatToInt, call, a[0])
     | "Float::toString" -> this.makeUnaryOp(FloatToString, call, a[0])
     | "Float::nextAfter" -> this.makeBinOp(FloatNextAfter, call, a[0], a[1])
+    // Lowers to LLVM fneg, which flips the sign bit like the C fallback
+    // (SKIP_Float_negate), kept for compilers that don't know this intrinsic
+    // (e.g. the pinned stage0).
+    | "Float::negate" -> this.makeUnaryOp(FloatNeg, call, a[0])
 
     | "Int::eqImpl" -> this.makeBinOp(IntCmpEq, call, a[0], a[1])
     | "Int::neImpl" -> this.makeBinOp(IntCmpNe, call, a[0], a[1])
