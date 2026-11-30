@@ -2349,12 +2349,25 @@ fun link_incremental_objects(
 
 fun compile_sklib(context: mutable SKStore.Context, conf: Config.Config): void {
   runCompilerPhase("native/write_sklib", () -> {
-    // Archive emission reads native files below. Track the package input so
-    // source edits also rerun this mapper when its configuration is unchanged.
-    _ = FileCache.packageDir.getArray(
+    // Archive emission reads native files below. Track both the package file
+    // list and each source's cached contents so source edits rerun this mapper
+    // even when a file's recorded mtime stays kRacyMtime (-1).
+    pkgs = FileCache.packageDir.getArray(
       context,
       FileCache.InputPackageName(conf.lib_name),
     );
+    for (pkg in pkgs) {
+      for ((src_path, _) in pkg.srcs) {
+        path = Path.join(pkg.base_dir, src_path);
+        if (conf.canonize_paths) {
+          !path = conf.cwd.makeRelative(path)
+        };
+        _ = FileCache.fileDir.getArray(
+          context,
+          FileCache.InputSource(conf.lib_name, path),
+        )
+      }
+    };
     accessed_env_vars = SortedSet::createFromItems(
       FileCache.packageEnvAccessDir.getArray(
         context,
