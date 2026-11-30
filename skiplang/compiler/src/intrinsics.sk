@@ -346,7 +346,13 @@ mutable class .IntrinsicsInliner{
       // Read the size from the string header instead of calling the C
       // fallback (SKIP_String_byteSize), kept for compilers that don't know
       // this intrinsic (e.g. the pinned stage0).
-      _ = this.emitStringByteSize(a[0], call.typ, pos, call.id);
+      _ = this.emitStringByteSize(
+        a[0],
+        call.typ,
+        pos,
+        call.id,
+        call.prettyName,
+      );
       this.jumpIfInvoke(call)
     | "String.getByte" ->
       // Unchecked byte read, lowered to a load instead of a call to the C
@@ -576,11 +582,14 @@ mutable class .IntrinsicsInliner{
   // first UTF-8 byte) as a 32-bit integer of type `typ`. The sk_string_t
   // header stores the size as a u32 just before the data: at -4 on 64-bit
   // (hash at -8), at -8 on wasm32 (size before hash).
+  // Keep `invariant` false: heap/obstack strings are initialized at runtime
+  // and memory may be reused across localGC() (see IR.sk Load.invariant).
   private mutable fun emitStringByteSize(
     str: InstrID,
     typ: Type,
     pos: Pos,
     id: InstrID = this.iid(),
+    prettyName: String = "",
   ): Load {
     sizeByteOffset = if (this.config.isWasm()) -8 else -4;
     this.emitLoad{
@@ -588,10 +597,10 @@ mutable class .IntrinsicsInliner{
       bitOffset => 8 * sizeByteOffset,
       addrByteAlignment => 4,
       canCSE => true,
-      invariant => true, // The size of a string never changes.
       typ,
       pos,
       id,
+      prettyName,
     }
   }
 
