@@ -188,3 +188,209 @@ If more control is required or your external system does not fit this form, then
 For example, your service can keep track of open resources and combine requests to the external service if it supports batched requests, reducing request load and potentially allowing more optimized execution in the non-reactive system.
 Similarly, an external relational database may support some limited form of reactivity/listening, such as PostgreSQL's `pg_notify`; in that case, a custom Skip `ExternalService` can interpret those updates into a form suitable for use within the Skip framework.
 The [`PostgresExternalService` implementation](https://github.com/SkipLabs/skip/blob/main/skipruntime-ts/adapters/postgres/src/index.ts) is an example of how to approach this.
+
+To implement a custom [`ExternalService`](api/core/interfaces/ExternalService), provide three methods:
+
+- `subscribe(instance, resource, params, callbacks)`: register a subscription for the runtime-assigned `instance` identifier. Deliver the initial state with `await callbacks.update(entries, true)` (`isInit = true` replaces the entire collection, removing any key omitted from `entries`), then push subsequent incremental changes with `callbacks.update(entries, false)` (`isInit = false` updates only the listed keys, and an empty value array `[key, []]` deletes `key`). Report asynchronous failures through `callbacks.error(err)`.
+- `unsubscribe(instance)`: stop delivering updates for `instance` and release per-subscription listeners, timers, or streams.
+- `shutdown()`: tear down all active subscriptions and close any shared connections when the Skip service shuts down.
+
+The example below implements a custom `ExternalService` for an event-driven key-value store that supports fetching an initial snapshot and watching incremental changes (with an optional `prefix` parameter and an `isConnected()` helper for monitoring):
+
+```typescript
+import type { Entry, ExternalService, Json } from "@skipruntime/core";
+
+export type KvChangeEvent = {
+  key: string;
+  // `null` indicates that the key was deleted
+  value: Json | null;
+};
+
+export interface KvStoreClient {
+  isConnected(): boolean;
+  snapshot(namespace: string): Promise<Array<[string, Json]>>;
+  watch(
+    namespace: string,
+    onChange: (event: KvChangeEvent) => void,
+    onError: (error: unknown) => void,
+  ): () => void;
+  close(): Promise<void>;
+}
+
+function extractPrefix(params: Json): string | undefined {
+  if (
+    typeof params === "object" &&
+    params !== null &&
+    !Array.isArray(params) &&
+    typeof params["prefix"] === "string"
+  ) {
+    return params["prefix"];
+  }
+  return undefined;
+}
+
+export class KvExternalService implements ExternalService {
+  private readonly subscriptions = new Map<string, () => void>();
+  private closing = false;
+
+  constructor(private readonly client: KvStoreClient) {}
+
+  isConnected(): boolean {
+    return !this.closing && this.client.isConnected();
+  }
+
+  async subscribe(
+    instance: string,
+    resource: string,
+    params: Json,
+    callbacks: {
+      update: (updates: Entry<Json, Json>[], isInit: boolean) => Promise<void>;
+      error: (error: unknown) => void;
+    },
+  ): Promise<void> {
+    if (this.closing) {
+      throw new Error(
+        `Cannot subscribe to instance '${instance}': service is shutting down`,
+      );
+    }
+
+    const prefix = extractPrefix(params);
+    const matches = (key: string) =>
+      prefix === undefined || key.startsWith(prefix);
+
+    this.unsubscribe(instance);
+    const state = { active: true, stop: () => {} };
+    const cleanup = () => {
+      state.active = false;
+      state.stop();
+    };
+    this.subscriptions.set(instance, cleanup);
+
+    try {
+      // Load initial state and replace the collection contents (`isInit = true`)
+      const snapshot = await this.client.snapshot(resource);
+      if (!state.active) return;
+
+      const initialEntries: Entry<Json, Json>[] = snapshot
+        .filter(([key]) => matches(key))
+        .map(([key, value]) => [key, [value]]);
+      await callbacks.update(initialEntries, true);
+      if (!state.active) return;
+
+      // Push incremental updates and deletions (`isInit = false`)
+      state.stop = this.client.watch(
+        resource,
+        (event) => {
+          if (!state.active || !matches(event.key)) return;
+          const values: Json[] = event.value === null ? [] : [event.value];
+          callbacks
+            .update([[event.key, values]], false)
+            .catch((err: unknown) => {
+              if (state.active) callbacks.error(err);
+            });
+        },
+        (err) => {
+          if (state.active) callbacks.error(err);
+        },
+      );
+    } catch (err: unknown) {
+      if (this.subscriptions.get(instance) === cleanup) {
+        this.subscriptions.delete(instance);
+      }
+      cleanup();
+      throw err;
+    }
+  }
+
+  unsubscribe(instance: string): void {
+    const cleanup = this.subscriptions.get(instance);
+    if (cleanup) {
+      this.subscriptions.delete(instance);
+      cleanup();
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    this.closing = true;
+    for (const cleanup of this.subscriptions.values()) {
+      cleanup();
+    }
+    this.subscriptions.clear();
+    await this.client.close();
+  }
+}
+```
+
+Once implemented, register the custom service under `externalServices` in your [`SkipService`](api/core/interfaces/SkipService) and consume its resources via [`Context#useExternalResource`](api/core/interfaces/Context#useexternalresource) just like any built-in external service:
+
+```typescript
+import type {
+  Context,
+  EagerCollection,
+  Mapper,
+  Resource,
+  Values,
+} from "@skipruntime/core";
+import { runService } from "@skipruntime/server";
+import {
+  KvExternalService,
+  type KvStoreClient,
+} from "./kv-external-service.js";
+
+type FlagConfig = {
+  enabled: boolean;
+  rollout: number;
+};
+
+class ActiveFlagMapper
+  implements Mapper<string, FlagConfig, string, number>
+{
+  mapEntry(
+    key: string,
+    values: Values<FlagConfig>,
+  ): Iterable<[string, number]> {
+    const flag = values.getUnique();
+    return flag.enabled ? [[key, flag.rollout]] : [];
+  }
+}
+
+type ResourceInputs = {
+  readonly activeFlags: EagerCollection<string, number>;
+};
+
+class ActiveFlagsResource implements Resource<ResourceInputs> {
+  instantiate(collections: ResourceInputs): EagerCollection<string, number> {
+    return collections.activeFlags;
+  }
+}
+
+export async function startFlagService(kvClient: KvStoreClient): Promise<void> {
+  const service = {
+    inputs: {},
+    externalServices: {
+      kv: new KvExternalService(kvClient),
+    },
+    resources: {
+      activeFlags: ActiveFlagsResource,
+    },
+    createGraph: (
+      _inputs: Record<string, never>,
+      context: Context,
+    ): ResourceInputs => {
+      const flags = context.useExternalResource<string, FlagConfig>({
+        service: "kv",
+        identifier: "flags",
+        params: { prefix: "feature:" },
+      });
+      return {
+        activeFlags: flags.map(ActiveFlagMapper),
+      };
+    },
+  };
+
+  await runService(service);
+}
+```
+
+`context.useExternalResource` can be called in `createGraph` for shared external collections (as above) or inside `Resource#instantiate` when the external resource `identifier` or `params` depend on per-request resource parameters.
+Note that because `unsubscribe` may be called while an asynchronous `subscribe` is still awaiting its initial snapshot, guarding callbacks with a per-instance `active` flag ensures that unsubscribed instances do not push stale updates or leak watchers.
