@@ -94,7 +94,12 @@ case "$version" in
 esac
 
 # 3. Full compiler test suite against the newly bootstrapped compiler.
-make test
+# Use the release profile (matching CI): the dev profile merges skc, skfmt,
+# and every test into one incremental binary ([__merged]) that exceeds the
+# 16 GiB GitHub Actions runner's memory budget.
+PATH="$(realpath stage1/bin):$PATH" \
+    GIT_COMMIT_HASH="$commit" \
+    skargo test --profile release --jobs "${SKARGO_JOBS:-4}"
 
 echo ""
 echo "==> Bootstrap rebuilt and verified for $commit."
