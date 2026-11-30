@@ -29,6 +29,81 @@ private const kSimpleCaller: Array<FunSuperpositionID> = Array[
   FunSuperpositionID::empty,
 ];
 
+private const kFfiBoundaryAnnotations: Array<String> = Array[
+  "@cpp_extern",
+  "@cpp_runtime",
+  "@export",
+  "@cpp_export",
+  "@wasm_export",
+];
+
+// Reject multi-scalar returns and parameters across C/Wasm FFI boundaries.
+// skc lowers multi-field value classes / tuples / flag-represented Options to
+// multi-value LLVM aggregates or flattened scalar arguments, which silently
+// disagree with C/Wasm ABI conventions (e.g. wasm32 `sret` or x86_64/arm64
+// 3+-field `sret`). Single-scalar value classes (e.g. Int, Float, sentinel
+// Options, single-field newtypes) lower to 1 scalar and remain allowed.
+private fun checkFfiMultiScalar(
+  context: mutable SKStore.Context,
+  gfunction: GFunction,
+  name: String,
+  paramTypes: readonly Vector<Type>,
+  paramTrees: Array<(String, TypeTree)>,
+  returnType: Type,
+  returnScalars: Array<Type>,
+): void {
+  gfi = gfunction.funInfo;
+  // Synthesized coroutine `next` methods inherit their enclosing function's
+  // annotations in OuterIstToIR and return Option<T> internally.
+  if (gfunction.coroutineInfo.isSome()) {
+    return void
+  };
+  // Compiler-internal intrinsics (including `intern`, lowered slot-by-slot by
+  // IntrinsicsInliner, and `FastOption.SentinelOption::isSome`, lowered inline
+  // by emitGCallToIsSome) never cross C/Wasm as calls and are exempt.
+  if (
+    annotationsContain(gfi.annotations, "@intrinsic", gfi.pos) ||
+    gfi.gfunction.id == "intern" ||
+    gfi.gfunction.id == "FastOption.SentinelOption::isSome"
+  ) {
+    return void
+  };
+  kFfiBoundaryAnnotations.find(ann ->
+    annotationsContainParam(gfi.annotations, ann, gfi.pos).isSome()
+  ) match {
+  | None() -> void
+  | Some(ann) ->
+    report = (pos: Pos, msg: String) -> {
+      pos match {
+      | fr @ FileRange _ -> SkipError.fatalError(context, fr, msg)
+      | _ -> pos.die(msg)
+      }
+    };
+    if (returnScalars.size() > 1) {
+      report(
+        gfi.pos,
+        `FFI function '${name}' (${ann}) cannot return multi-scalar type ` +
+          `'${returnType}' (${returnScalars.size()} scalars) across the ` +
+          `C/Wasm boundary; return a heap-allocated class or pass ` +
+          `separate scalar out-parameters instead.`,
+      )
+    };
+    paramTrees.eachWithIndex((i, param) -> {
+      scalarCount = param.i1.flattened().size();
+      if (scalarCount > 1) {
+        gparam = gfunction.params[i];
+        report(
+          gparam.pos,
+          `FFI function '${name}' (${ann}) cannot take multi-scalar ` +
+            `parameter '${gparam.prettyName}' of type '${paramTypes[i]}' ` +
+            `(${scalarCount} scalars) across the C/Wasm boundary; pass a ` +
+            `heap-allocated class or separate scalar parameters instead.`,
+        )
+      }
+    })
+  }
+}
+
 // Singletons just to cut down on allocation. TODO: Someday the compiler
 // should be able to construct images of these at compile time.
 private const kEmptyTypeMap: UnorderedMap<GTparam, Tclass> = UnorderedMap[];
@@ -4241,6 +4316,7 @@ mutable class FunSpecializer{
     cannotInstantiateParam = (None() : ?(String, Type));
 
     // Leverage CompoundType to scalarize both parameters and return values.
+    paramTypes = mutable Vector<Type>[];
     params = NamedInner(
       gfunction.params.map(p -> {
         t = specializer.specializeType(
@@ -4253,6 +4329,7 @@ mutable class FunSpecializer{
         if (!specializer.canInstantiate(t)) {
           !cannotInstantiateParam = Some((p.prettyName, t))
         };
+        paramTypes.push(t);
         (p.prettyName, specializer.scalarize(t, callers, p.pos))
       }),
     );
@@ -4268,6 +4345,17 @@ mutable class FunSpecializer{
     returnType = NamedInner(
       Array[("", specializer.scalarize(specReturnType, callers, gfi.pos))],
     );
+    returnScalars = returnType.flattened().map(p -> p.i1);
+
+    checkFfiMultiScalar(
+      context,
+      gfunction,
+      name,
+      paramTypes,
+      params.children_,
+      specReturnType,
+      returnScalars,
+    );
 
     funInfo = FunInfo{
       id => fid,
@@ -4280,7 +4368,7 @@ mutable class FunSpecializer{
         isMutable => gfi.funType.isMutable,
         isTracked => gfi.funType.isTracked,
         params => flatParams.map(p -> p.i1),
-        returnType => returnType.flattened().map(p -> p.i1),
+        returnType => returnScalars,
         aggregateReturnType => specializer.getReturnType(
           context,
           specReturnType,

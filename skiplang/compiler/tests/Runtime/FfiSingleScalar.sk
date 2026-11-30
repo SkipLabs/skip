@@ -1,0 +1,35 @@
+module Runtime_FfiSingleScalar;
+
+value class MyUInt32(v: UInt32)
+value class MyString(s: String)
+class HeapPair(a: Int, b: Int)
+
+@cpp_extern("SKIP_String_byteSize")
+@no_alloc
+native fun externByteSize(s: MyString): MyUInt32;
+
+@export("test_ffi_single_scalar_identity")
+fun exportedIdentity(x: MyUInt32): MyUInt32 {
+  x
+}
+
+@export("test_ffi_opt_string_identity")
+fun exportedOptString(x: ?String): ?String {
+  x
+}
+
+@export("test_ffi_heap_pair")
+fun exportedHeapPair(a: Int, b: Int): HeapPair {
+  HeapPair(a, b)
+}
+
+@exptest
+fun main(): void {
+  n = externByteSize(MyString("hello"));
+  m = exportedIdentity(n);
+  s = exportedOptString(Some("ok")).fromSome();
+  p = exportedHeapPair(3, 4);
+  print_string(`${m.v} ${s} ${p.a + p.b}`)
+}
+
+module end;

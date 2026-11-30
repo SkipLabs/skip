@@ -169,7 +169,24 @@ fun throwRenderedErrors<T>(
   errors: Array<SkipErrorException>,
 ): T {
   get_file = file -> {
-    FileCache.fileDir.unsafeGetArray(context, file)[0].value
+    context.unsafeMaybeGetEagerDir(FileCache.fileDirName) match {
+    | Some(_) ->
+      arr = FileCache.fileDir.unsafeGetArray(context, file);
+      if (!arr.isEmpty()) arr[0].value else ""
+    | None() ->
+      // In --one-shot release builds, the frontend FileCache is discarded
+      // before specialization; fall back to disk so backend fatalErrors still
+      // render source snippets.
+      if (FileSystem.exists(file.path)) {
+        try {
+          FileSystem.readTextFile(file.path)
+        } catch {
+        | _ -> ""
+        }
+      } else {
+        ""
+      }
+    }
   };
   throw CompileFailureException{
     message => errorsToString(
