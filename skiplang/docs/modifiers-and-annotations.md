@@ -370,6 +370,13 @@ Both `@cpp_extern` and `@cpp_runtime` mark the function native **even without th
 relies on this deliberately, keeping a body as a readable fallback for other back
 ends.
 
+FFI boundary functions (`@cpp_extern`, `@cpp_runtime`, `@export`, `@cpp_export`,
+and `@wasm_export`) cannot return or accept types that lower to more than one
+scalar (such as multi-field `value class`es, tuples, or flag-represented
+`Option`s like `?Int`); `skc` rejects them at compile time to prevent C/Wasm
+ABI mismatches. Single-scalar `value class` newtypes and sentinel-represented
+`Option`s (like `?String`) lower to a single scalar and remain allowed.
+
 `@intrinsic` does not itself trigger any expansion — it only satisfies the rule
 that a `native` declaration must carry one of the three. The actual intrinsic
 expansion is keyed off the function's *name*.
