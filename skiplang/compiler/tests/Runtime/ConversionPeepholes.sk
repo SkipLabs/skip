@@ -1,0 +1,399 @@
+module Runtime_ConversionPeepholes;
+
+// Runtime correctness tests for conversion peephole optimizations:
+// - Truncate(SignExtend/ZeroExtend) round-trips and cross-width folds
+// - SignExtend(ZeroExtend) -> ZeroExtend
+// - IntAnd(SignExtend, mask) -> ZeroExtend (UInt8/UInt16/UInt32::toInt)
+// - Truncate(IntAnd(x, mask)) -> Truncate(x) (UInt8/16/32::truncate/create)
+// - ZeroExtend range comparison folds (UInt64::create, UInt8::chr, UInt8::create)
+// - Int128 / UInt128 fromInt / fromUInt64 / fromHalves <-> lo / hi / toInt / toUInt64
+// - Char <-> Int round-trips and UInt8 -> Char
+// Tested with both runtime (@no_inline) and compile-time constant arguments.
+
+fun check(label: String, cond: Bool): void {
+  if (!cond) {
+    print_string("FAIL: " + label)
+  }
+}
+
+@no_inline
+fun idInt(x: Int): Int {
+  x
+}
+
+@no_inline
+fun idU64(x: UInt64): UInt64 {
+  x
+}
+
+@no_inline
+fun idI8(x: Int8): Int8 {
+  x
+}
+
+@no_inline
+fun idI16(x: Int16): Int16 {
+  x
+}
+
+@no_inline
+fun idI32(x: Int32): Int32 {
+  x
+}
+
+@no_inline
+fun idU8(x: UInt8): UInt8 {
+  x
+}
+
+@no_inline
+fun idU16(x: UInt16): UInt16 {
+  x
+}
+
+@no_inline
+fun idU32(x: UInt32): UInt32 {
+  x
+}
+
+@no_inline
+fun idChar(c: Char): Char {
+  c
+}
+
+// --- Round-trip & cross-width helpers ---
+
+@no_inline
+fun i128FromIntToInt(x: Int): Int {
+  Int128::fromInt(x).toInt()
+}
+
+@no_inline
+fun i128FromIntHi(x: Int): Int {
+  Int128::fromInt(x).hi()
+}
+
+@no_inline
+fun i128FromU64ToU64(u: UInt64): UInt64 {
+  Int128::fromUInt64(u).toUInt64()
+}
+
+@no_inline
+fun i128FromU64Lo(u: UInt64): UInt64 {
+  Int128::fromUInt64(u).lo()
+}
+
+@no_inline
+fun i128FromU64Hi(u: UInt64): Int {
+  Int128::fromUInt64(u).hi()
+}
+
+@no_inline
+fun i128FromHalvesLo(lo: UInt64, hi: Int): UInt64 {
+  Int128::fromHalves(lo, hi).lo()
+}
+
+@no_inline
+fun i128FromHalvesHi(lo: UInt64, hi: Int): Int {
+  Int128::fromHalves(lo, hi).hi()
+}
+
+@no_inline
+fun u128FromU64Lo(u: UInt64): UInt64 {
+  UInt128::fromUInt64(u).lo()
+}
+
+@no_inline
+fun u128FromU64Hi(u: UInt64): UInt64 {
+  UInt128::fromUInt64(u).hi()
+}
+
+@no_inline
+fun u128FromHalvesLo(lo: UInt64, hi: UInt64): UInt64 {
+  UInt128::fromHalves(lo, hi).lo()
+}
+
+@no_inline
+fun u128FromHalvesHi(lo: UInt64, hi: UInt64): UInt64 {
+  UInt128::fromHalves(lo, hi).hi()
+}
+
+@no_inline
+fun i8RoundTripTrunc(x: Int8): Int8 {
+  Int8::truncate(x.toInt())
+}
+
+@no_inline
+fun i8RoundTripCreate(x: Int8): Int8 {
+  Int8::create(x.toInt())
+}
+
+@no_inline
+fun i16RoundTripTrunc(x: Int16): Int16 {
+  Int16::truncate(x.toInt())
+}
+
+@no_inline
+fun i16RoundTripCreate(x: Int16): Int16 {
+  Int16::create(x.toInt())
+}
+
+@no_inline
+fun i32RoundTripTrunc(x: Int32): Int32 {
+  Int32::truncate(x.toInt())
+}
+
+@no_inline
+fun i32RoundTripCreate(x: Int32): Int32 {
+  Int32::create(x.toInt())
+}
+
+@no_inline
+fun u8ToInt(u: UInt8): Int {
+  u.toInt()
+}
+
+@no_inline
+fun u16ToInt(u: UInt16): Int {
+  u.toInt()
+}
+
+@no_inline
+fun u32ToInt(u: UInt32): Int {
+  u.toInt()
+}
+
+@no_inline
+fun u8RoundTripTrunc(u: UInt8): UInt8 {
+  UInt8::truncate(u.toInt())
+}
+
+@no_inline
+fun u8RoundTripCreate(u: UInt8): UInt8 {
+  UInt8::create(u.toInt())
+}
+
+@no_inline
+fun u16RoundTripTrunc(u: UInt16): UInt16 {
+  UInt16::truncate(u.toInt())
+}
+
+@no_inline
+fun u16RoundTripCreate(u: UInt16): UInt16 {
+  UInt16::create(u.toInt())
+}
+
+@no_inline
+fun u32RoundTripTrunc(u: UInt32): UInt32 {
+  UInt32::truncate(u.toInt())
+}
+
+@no_inline
+fun u32RoundTripCreate(u: UInt32): UInt32 {
+  UInt32::create(u.toInt())
+}
+
+@no_inline
+fun u8ToU64Create(u: UInt8): UInt64 {
+  UInt64::create(u.toInt())
+}
+
+@no_inline
+fun u32ToU64Create(u: UInt32): UInt64 {
+  UInt64::create(u.toInt())
+}
+
+@no_inline
+fun u8ToChar(u: UInt8): Char {
+  u.chr()
+}
+
+@no_inline
+fun charRoundTrip(c: Char): Char {
+  Char::fromCode(c.code())
+}
+
+@no_inline
+fun i32ToI8Trunc(x: Int32): Int8 {
+  Int8::truncate(x.toInt())
+}
+
+@no_inline
+fun i128FromU8ViaInt(u: UInt8): Int128 {
+  Int128::fromInt(u.toInt())
+}
+
+@no_inline
+fun i128FromI16ViaIntToInt(x: Int16): Int {
+  Int128::fromInt(x.toInt()).toInt()
+}
+
+@no_inline
+fun i128FromCharToInt(c: Char): Int {
+  Int128::fromInt(c.code()).toInt()
+}
+
+@no_inline
+fun u8Ushr8(u: UInt8): Int {
+  u.toInt().ushr(8)
+}
+
+@no_inline
+fun u8AndMask(u: UInt8): Int {
+  u.toInt().and(0xFF)
+}
+
+@no_inline
+fun u8AndWiderMask(u: UInt8): Int {
+  u.toInt().and(0xFFFF)
+}
+
+@no_inline
+fun u8AndNarrowerMask(u: UInt8): Int {
+  u.toInt().and(0x0F)
+}
+
+@no_inline
+fun u8RangeChecks(u: UInt8): Bool {
+  n = u.toInt();
+  !(n < 0) &&
+    n >= 0 &&
+    n <= 255 &&
+    !(n > 255) &&
+    n.ule(255) &&
+    n != -1 &&
+    n != 256 &&
+    !(n == -1) &&
+    !(n == 256)
+}
+
+fun testInt128AndUInt128(): void {
+  for (x in Array[0, 1, -1, 42, -42, Int::min, Int::max]) {
+    rx = idInt(x);
+    check("i128FromIntToInt", i128FromIntToInt(rx) == x);
+    expectedHi = if (x < 0) -1 else 0;
+    check("i128FromIntHi", i128FromIntHi(rx) == expectedHi);
+
+    u = UInt64::fromInt(x);
+    ru = idU64(u);
+    check("i128FromU64ToU64", i128FromU64ToU64(ru) == u);
+    check("i128FromU64Lo", i128FromU64Lo(ru) == u);
+    check("i128FromU64Hi", i128FromU64Hi(ru) == 0);
+    check("u128FromU64Lo", u128FromU64Lo(ru) == u);
+    check("u128FromU64Hi", u128FromU64Hi(ru) == UInt64::zero);
+  };
+
+  for (loInt in Array[0, 1, -1, 0x123456789ABCDEF0, Int::min, Int::max]) {
+    for (hiInt in Array[0, 1, -1, 0x0FEDCBA987654321, Int::min, Int::max]) {
+      lo = UInt64::fromInt(loInt);
+      hiU = UInt64::fromInt(hiInt);
+      rlo = idU64(lo);
+      rhi = idInt(hiInt);
+      rhiU = idU64(hiU);
+      check("i128FromHalvesLo", i128FromHalvesLo(rlo, rhi) == lo);
+      check("i128FromHalvesHi", i128FromHalvesHi(rlo, rhi) == hiInt);
+      check("u128FromHalvesLo", u128FromHalvesLo(rlo, rhiU) == lo);
+      check("u128FromHalvesHi", u128FromHalvesHi(rlo, rhiU) == hiU);
+    }
+  };
+
+  // Constant-folded cases
+  check("const fromInt->toInt", Int128::fromInt(-99).toInt() == -99);
+  check("const fromInt->hi neg", Int128::fromInt(-99).hi() == -1);
+  check("const fromInt->hi pos", Int128::fromInt(99).hi() == 0);
+  check("const fromU64->hi max", Int128::fromUInt64(UInt64::max).hi() == 0);
+  check(
+    "const fromHalves->lo",
+    Int128::fromHalves(UInt64::max, -7).lo() == UInt64::max,
+  );
+  check("const fromHalves->hi", Int128::fromHalves(UInt64::max, -7).hi() == -7);
+  check(
+    "const fromHalves hi=0",
+    Int128::fromHalves(UInt64::fromInt(123), 0) ==
+      Int128::fromUInt64(UInt64::fromInt(123)),
+  );
+}
+
+fun testNarrowSignedAndUnsigned(): void {
+  for (v in Array[-128, -1, 0, 1, 42, 127]) {
+    x = idI8(Int8::create(v));
+    check("i8 trunc", i8RoundTripTrunc(x) == x);
+    check("i8 create", i8RoundTripCreate(x) == x);
+  };
+  for (v in Array[-32768, -1, 0, 1, 1234, 32767]) {
+    x = idI16(Int16::create(v));
+    check("i16 trunc", i16RoundTripTrunc(x) == x);
+    check("i16 create", i16RoundTripCreate(x) == x);
+    check("i128FromI16ViaIntToInt", i128FromI16ViaIntToInt(x) == v);
+  };
+  for (v in Array[-2147483648, -1, 0, 1, 0x123456, 2147483647]) {
+    x = idI32(Int32::create(v));
+    check("i32 trunc", i32RoundTripTrunc(x) == x);
+    check("i32 create", i32RoundTripCreate(x) == x);
+    check("i32ToI8Trunc", i32ToI8Trunc(x) == Int8::truncate(v));
+  };
+
+  for (v in Array[0, 1, 0x7F, 0x80, 0xFE, 0xFF]) {
+    u = idU8(UInt8::create(v));
+    check("u8ToInt", u8ToInt(u) == v);
+    check("u8 trunc", u8RoundTripTrunc(u) == u);
+    check("u8 create", u8RoundTripCreate(u) == u);
+    check("u8ToU64Create", u8ToU64Create(u) == UInt64::fromInt(v));
+    check("u8ToChar", u8ToChar(u).code() == v);
+    check("i128FromU8ViaInt", i128FromU8ViaInt(u) == Int128::fromInt(v));
+    check("u8Ushr8", u8Ushr8(u) == 0);
+    check("u8AndMask", u8AndMask(u) == v);
+    check("u8AndWiderMask", u8AndWiderMask(u) == v);
+    check("u8AndNarrowerMask", u8AndNarrowerMask(u) == v.and(0x0F));
+    check("u8RangeChecks", u8RangeChecks(u));
+  };
+
+  for (v in Array[0, 1, 0x7FFF, 0x8000, 0xFFFF]) {
+    u = idU16(UInt16::create(v));
+    check("u16ToInt", u16ToInt(u) == v);
+    check("u16 trunc", u16RoundTripTrunc(u) == u);
+    check("u16 create", u16RoundTripCreate(u) == u);
+  };
+
+  for (v in Array[0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF]) {
+    u = idU32(UInt32::create(v));
+    check("u32ToInt", u32ToInt(u) == v);
+    check("u32 trunc", u32RoundTripTrunc(u) == u);
+    check("u32 create", u32RoundTripCreate(u) == u);
+    check("u32ToU64Create", u32ToU64Create(u) == UInt64::fromInt(v));
+  };
+
+  for (c in Array['\x00', 'A', '\x7F', 'é', '🌍']) {
+    rc = idChar(c);
+    check("charRoundTrip", charRoundTrip(rc) == c);
+    check("i128FromCharToInt", i128FromCharToInt(rc) == c.code());
+  };
+
+  // Ensure non-redundant range checks still throw on out-of-range inputs.
+  threw = try {
+    _ = UInt64::create(idInt(-1));
+    false
+  } catch {
+  | InvalidIntegralCastError _ -> true
+  | e -> throw e
+  };
+  check("UInt64::create(-1) throws", threw);
+
+  threw2 = try {
+    _ = UInt8::create(idInt(256));
+    false
+  } catch {
+  | InvalidIntegralCastError _ -> true
+  | e -> throw e
+  };
+  check("UInt8::create(256) throws", threw2);
+}
+
+@exptest
+fun main(): void {
+  testInt128AndUInt128();
+  testNarrowSignedAndUnsigned();
+  print_string("PASS")
+}
+
+module end;
