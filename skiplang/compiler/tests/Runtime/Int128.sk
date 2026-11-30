@@ -60,32 +60,36 @@ class StaticPair(a: Int128, b: Int128, c: Int128) uses Equality
 const kStaticPair: StaticPair = StaticPair(
   Int128::fromInt(-7),
   Int128::fromInt(42),
-  Int128::fromUInt64(99),
+  Int128::fromUInt64(UInt64::fromInt(99)),
 );
 const kStaticArr: Array<Int128> = Array[
   Int128::fromInt(-7),
   Int128::fromInt(0),
   Int128::fromInt(42),
-  Int128::fromUInt64(99),
+  Int128::fromUInt64(UInt64::fromInt(99)),
 ];
 
 const kConstZero: Int128 = Int128::zero();
 const kConstNeg: Int128 = Int128::fromInt(-42);
 const kConstBig: Int128 = Int128::fromHalves(
-  0x123456789ABCDEF0,
+  UInt64::fromInt(0x123456789ABCDEF0),
   0x0FEDCBA987654321,
 );
 const kConstBox: MixedLayout = MixedLayout(
   true,
   Int8::truncate(7),
-  Int128::fromHalves(-1, 1),
+  Int128::fromHalves(UInt64::max, 1),
   Int32::truncate(99),
   Int128::fromInt(-7),
   "const-ok",
 );
 const kConstLargeArr: Array<Int128> = Array::fillBy(512, i ->
-  Int128::fromHalves(i * 17 + 3, -i)
+  Int128::fromHalves(UInt64::fromInt(i * 17 + 3), -i)
 );
+
+fun u64(n: Int): UInt64 {
+  UInt64::fromInt(n)
+}
 
 fun check(label: String, cond: Bool): void {
   if (!cond) {
@@ -95,27 +99,121 @@ fun check(label: String, cond: Bool): void {
 
 fun testConstructionAndHalves(): void {
   z = Int128::zero();
-  check("zero lo/hi", z.lo() == 0 && z.hi() == 0 && z.toInt() == 0);
+  check(
+    "zero lo/hi/toUInt64/toInt",
+    z.lo() == UInt64::zero &&
+      z.hi() == 0 &&
+      z.toUInt64() == UInt64::zero &&
+      z.toInt() == 0,
+  );
 
   p = Int128::fromInt(42);
-  check("fromInt pos", p.lo() == 42 && p.hi() == 0 && p.toInt() == 42);
+  check(
+    "fromInt pos",
+    p.lo() == u64(42) &&
+      p.hi() == 0 &&
+      p.toUInt64() == u64(42) &&
+      p.toInt() == 42,
+  );
 
   n = Int128::fromInt(-1);
-  check("fromInt -1 sign-ext", n.lo() == -1 && n.hi() == -1 && n.toInt() == -1);
+  check(
+    "fromInt -1 sign-ext",
+    n.lo() == UInt64::max &&
+      n.hi() == -1 &&
+      n.toUInt64() == UInt64::max &&
+      n.toInt() == -1,
+  );
 
   n2 = Int128::fromInt(Int::min);
-  check("fromInt Int::min sign-ext", n2.lo() == Int::min && n2.hi() == -1);
+  check(
+    "fromInt Int::min sign-ext",
+    n2.lo() == u64(Int::min) &&
+      n2.hi() == -1 &&
+      n2.toUInt64() == u64(Int::min) &&
+      n2.toInt() == Int::min,
+  );
 
-  u = Int128::fromUInt64(-1);
-  check("fromUInt64 -1 zero-ext", u.lo() == -1 && u.hi() == 0);
+  // Explicit Int128::fromUInt64 checks: zero, Int::max, UInt64::max
+  uZero = Int128::fromUInt64(UInt64::zero);
+  check(
+    "fromUInt64 zero",
+    uZero == Int128::zero() &&
+      uZero.lo() == UInt64::zero &&
+      uZero.hi() == 0 &&
+      uZero.toUInt64() == UInt64::zero &&
+      uZero.toInt() == 0,
+  );
 
-  u2 = Int128::fromUInt64(Int::min);
-  check("fromUInt64 Int::min zero-ext", u2.lo() == Int::min && u2.hi() == 0);
+  uIntMax = Int128::fromUInt64(UInt64::fromInt(Int::max));
+  check(
+    "fromUInt64 Int::max",
+    uIntMax == Int128::fromInt(Int::max) &&
+      uIntMax.lo() == u64(Int::max) &&
+      uIntMax.hi() == 0 &&
+      uIntMax.toUInt64() == u64(Int::max) &&
+      uIntMax.toInt() == Int::max,
+  );
 
-  h = Int128::fromHalves(0x1122334455667788, 0x99AABBCCDDEEFF00);
+  uMax = Int128::fromUInt64(UInt64::max);
+  check(
+    "fromUInt64 UInt64::max zero-ext",
+    uMax > Int128::fromInt(Int::max) &&
+      uMax.lo() == UInt64::max &&
+      uMax.hi() == 0 &&
+      uMax.toUInt64() == UInt64::max &&
+      uMax.toInt() == -1,
+  );
+
+  u2 = Int128::fromUInt64(u64(Int::min));
+  check(
+    "fromUInt64 2^63 zero-ext",
+    u2 > Int128::fromInt(Int::max) &&
+      u2.lo() == u64(Int::min) &&
+      u2.hi() == 0 &&
+      u2.toUInt64() == u64(Int::min) &&
+      u2.toInt() == Int::min,
+  );
+
+  // min / max / negative round-trips on Int128
+  iMin = Int128::min();
+  check(
+    "Int128::min halves",
+    iMin.lo() == UInt64::zero &&
+      iMin.hi() == Int::min &&
+      iMin.toUInt64() == UInt64::zero &&
+      iMin.toInt() == 0 &&
+      Int128::fromHalves(iMin.lo(), iMin.hi()) == iMin,
+  );
+  iMax = Int128::max();
+  check(
+    "Int128::max halves",
+    iMax.lo() == UInt64::max &&
+      iMax.hi() == Int::max &&
+      iMax.toUInt64() == UInt64::max &&
+      iMax.toInt() == -1 &&
+      Int128::fromHalves(iMax.lo(), iMax.hi()) == iMax,
+  );
+
+  h = Int128::fromHalves(u64(0x1122334455667788), 0x99AABBCCDDEEFF00);
   check(
     "fromHalves roundtrip",
-    h.lo() == 0x1122334455667788 && h.hi() == 0x99AABBCCDDEEFF00,
+    h.lo() == u64(0x1122334455667788) &&
+      h.hi() == 0x99AABBCCDDEEFF00 &&
+      h.toUInt64() == u64(0x1122334455667788) &&
+      h.toInt() == 0x1122334455667788 &&
+      Int128::fromHalves(h.lo(), h.hi()) == h,
+  );
+
+  negH = Int128::fromHalves(u64(0xFEDCBA9876543210), -12345);
+  check(
+    "fromHalves negative roundtrip",
+    negH < Int128::zero() &&
+      negH.lo() == u64(0xFEDCBA9876543210) &&
+      negH.hi() == -12345 &&
+      negH.toUInt64() == u64(0xFEDCBA9876543210) &&
+      negH.toInt() == 0xFEDCBA9876543210 &&
+      Int128::fromHalves(negH.lo(), negH.hi()) == negH,
   );
   check("toUInt128/fromUInt128", Int128::fromUInt128(h.toUInt128()) == h);
 }
@@ -127,13 +225,13 @@ fun opaqueInt128(x: Int128): Int128 {
 
 fun testArithmetic(): void {
   // Carry across 64-bit boundary: (2^64 - 1) + 1 = 2^64
-  maxU64 = Int128::fromUInt64(-1);
+  maxU64 = Int128::fromUInt64(UInt64::max);
   two64 = maxU64 + Int128::one();
-  check("carry 64->65", two64.lo() == 0 && two64.hi() == 1);
+  check("carry 64->65", two64.lo() == UInt64::zero && two64.hi() == 1);
 
   // Borrow across 64-bit boundary: 2^64 - 1 = (0xFFFF..FFFF, 0)
   back = two64 - Int128::one();
-  check("borrow 65->64", back.lo() == -1 && back.hi() == 0);
+  check("borrow 65->64", back.lo() == UInt64::max && back.hi() == 0);
 
   // Wrap around min/max
   check("max + 1 == min", Int128::max() + Int128::one() == Int128::min());
@@ -142,34 +240,34 @@ fun testArithmetic(): void {
   check("negate min wraps", -Int128::min() == Int128::min());
 
   // 64x64 -> 128 multiplication across boundary
-  a = Int128::fromUInt64(0x100000000); // 2^32
-  b = Int128::fromUInt64(0x100000000); // 2^32
+  a = Int128::fromUInt64(u64(0x100000000)); // 2^32
+  b = Int128::fromUInt64(u64(0x100000000)); // 2^32
   check("2^32 * 2^32 == 2^64", a * b == two64);
 
   // (2^64 - 1) * (2^64 - 1) = 2^128 - 2^65 + 1 -> lo = 1, hi = -2
   sq = maxU64 * maxU64;
-  check("(2^64-1)^2", sq.lo() == 1 && sq.hi() == -2);
+  check("(2^64-1)^2", sq.lo() == UInt64::one && sq.hi() == -2);
 
   // Signed multiplication
   check(
     "signed mul",
-    Int128::fromInt(-7) * Int128::fromHalves(0, 3) ==
-      Int128::fromHalves(0, -21),
+    Int128::fromInt(-7) * Int128::fromHalves(UInt64::zero, 3) ==
+      Int128::fromHalves(UInt64::zero, -21),
   );
 
   // Signed & unsigned division and remainder
-  big = Int128::fromHalves(0, 100) + Int128::fromInt(7); // 100 * 2^64 + 7
+  big = Int128::fromHalves(UInt64::zero, 100) + Int128::fromInt(7); // 100 * 2^64 + 7
   ten = Int128::fromInt(10);
-  check("sdiv", big / ten == Int128::fromHalves(0, 10));
+  check("sdiv", big / ten == Int128::fromHalves(UInt64::zero, 10));
   check("srem", big % ten == Int128::fromInt(7));
 
   negBig = -big;
-  check("sdiv neg", negBig / ten == Int128::fromHalves(0, -10));
+  check("sdiv neg", negBig / ten == Int128::fromHalves(UInt64::zero, -10));
   check("srem neg", negBig % ten == Int128::fromInt(-7));
 
   // Unsigned division of value with bit 127 set: 2^127 / 2 = 2^126
   two127 = Int128::min();
-  two126 = Int128::fromHalves(0, 0x4000000000000000);
+  two126 = Int128::fromHalves(UInt64::zero, 0x4000000000000000);
   check("udiv 2^127 / 2", two127.udiv(Int128::fromInt(2)) == two126);
   check(
     "urem 2^127 % 3",
@@ -188,25 +286,25 @@ fun testArithmetic(): void {
   check("min % -1 runtime", rtMin % rtNeg1 == Int128::zero());
 
   // Full 128-bit divisors (b.hi() != 0): b > a, clz(b) == clz(a), large quotients
-  dLarge = opaqueInt128(Int128::fromHalves(0x123456789ABCDEF0, 0x5));
-  dBigger = opaqueInt128(Int128::fromHalves(0x123456789ABCDEF1, 0x5));
+  dLarge = opaqueInt128(Int128::fromHalves(u64(0x123456789ABCDEF0), 0x5));
+  dBigger = opaqueInt128(Int128::fromHalves(u64(0x123456789ABCDEF1), 0x5));
   check("udiv b > a", dLarge.udiv(dBigger) == Int128::zero());
   check("urem b > a", dLarge.urem(dBigger) == dLarge);
   check("sdiv b > a", dLarge / dBigger == Int128::zero());
   check("srem b > a", dLarge % dBigger == dLarge);
 
   // Same clz(a) == clz(b) with b <= a
-  sameClzA = opaqueInt128(Int128::fromHalves(0xFFFFFFFFFFFFFFFF, 0x7));
-  sameClzB = opaqueInt128(Int128::fromHalves(0x0000000000000001, 0x4));
+  sameClzA = opaqueInt128(Int128::fromHalves(UInt64::max, 0x7));
+  sameClzB = opaqueInt128(Int128::fromHalves(UInt64::one, 0x4));
   check("udiv same clz", sameClzA.udiv(sameClzB) == Int128::one());
   check("urem same clz", sameClzA.urem(sameClzB) == sameClzA - sameClzB);
   check("sdiv same clz", sameClzA / sameClzB == Int128::one());
   check("srem same clz", sameClzA % sameClzB == sameClzA - sameClzB);
 
   // Large quotient with b.hi() != 0: (b * q + r) / b == q, % b == r
-  wideB = opaqueInt128(Int128::fromHalves(0x0000000000000003, 0x1));
+  wideB = opaqueInt128(Int128::fromHalves(u64(0x0000000000000003), 0x1));
   wideQ = opaqueInt128(Int128::fromInt(0x123456));
-  wideR = opaqueInt128(Int128::fromHalves(0xCAFEBABE, 0));
+  wideR = opaqueInt128(Int128::fromHalves(u64(0xCAFEBABE), 0));
   wideA = wideB * wideQ + wideR;
   check("udiv wide", wideA.udiv(wideB) == wideQ);
   check("urem wide", wideA.urem(wideB) == wideR);
@@ -256,42 +354,48 @@ fun testArithmetic(): void {
 }
 
 fun testBitwiseAndShifts(): void {
-  x = Int128::fromHalves(0x00FF00FF00FF00FF, 0xFF00FF00FF00FF00);
-  y = Int128::fromHalves(0x0F0F0F0F0F0F0F0F, 0xF0F0F0F0F0F0F0F0);
+  x = Int128::fromHalves(u64(0x00FF00FF00FF00FF), 0xFF00FF00FF00FF00);
+  y = Int128::fromHalves(u64(0x0F0F0F0F0F0F0F0F), 0xF0F0F0F0F0F0F0F0);
   check(
     "and",
-    x.and(y) == Int128::fromHalves(0x000F000F000F000F, 0xF000F000F000F000),
+    x.and(y) == Int128::fromHalves(u64(0x000F000F000F000F), 0xF000F000F000F000),
   );
   check(
     "or",
-    x.or(y) == Int128::fromHalves(0x0FFF0FFF0FFF0FFF, 0xFFF0FFF0FFF0FFF0),
+    x.or(y) == Int128::fromHalves(u64(0x0FFF0FFF0FFF0FFF), 0xFFF0FFF0FFF0FFF0),
   );
   check(
     "xor",
-    x.xor(y) == Int128::fromHalves(0x0FF00FF00FF00FF0, 0x0FF00FF00FF00FF0),
+    x.xor(y) == Int128::fromHalves(u64(0x0FF00FF00FF00FF0), 0x0FF00FF00FF00FF0),
   );
   check(
     "not",
-    x.not() == Int128::fromHalves(0xFF00FF00FF00FF00, 0x00FF00FF00FF00FF),
+    x.not() == Int128::fromHalves(u64(0xFF00FF00FF00FF00), 0x00FF00FF00FF00FF),
   );
 
   // Constant shifts
   one = Int128::one();
   check("shl 0", one.shl(0) == one);
-  check("shl 63", one.shl(63) == Int128::fromHalves(Int::min, 0));
-  check("shl 64", one.shl(64) == Int128::fromHalves(0, 1));
+  check("shl 63", one.shl(63) == Int128::fromHalves(u64(Int::min), 0));
+  check("shl 64", one.shl(64) == Int128::fromHalves(UInt64::zero, 1));
   check("shl 127", one.shl(127) == Int128::min());
   check("shl 128 wraps mod 128", one.shl(128) == one);
 
   top = Int128::min();
-  check("ushr 1", top.ushr(1) == Int128::fromHalves(0, 0x4000000000000000));
-  check("ushr 64", top.ushr(64) == Int128::fromHalves(Int::min, 0));
+  check(
+    "ushr 1",
+    top.ushr(1) == Int128::fromHalves(UInt64::zero, 0x4000000000000000),
+  );
+  check("ushr 64", top.ushr(64) == Int128::fromHalves(u64(Int::min), 0));
   check("ushr 127", top.ushr(127) == one);
   check(
     "shr 1 sign-ext",
-    top.shr(1) == Int128::fromHalves(0, 0xC000000000000000),
+    top.shr(1) == Int128::fromHalves(UInt64::zero, 0xC000000000000000),
   );
-  check("shr 64 sign-ext", top.shr(64) == Int128::fromHalves(Int::min, -1));
+  check(
+    "shr 64 sign-ext",
+    top.shr(64) == Int128::fromHalves(u64(Int::min), -1),
+  );
   check("shr 127 sign-ext", top.shr(127) == Int128::fromInt(-1));
 
   // Variable shifts (runtime shift counts including negative & non-Int Integral)
@@ -300,9 +404,12 @@ fun testBitwiseAndShifts(): void {
     s = c.and(127);
     shifted = one.shl(c);
     if (s < 64) {
-      check("var shl <64", shifted.lo() == 1.shl(s) && shifted.hi() == 0)
+      check("var shl <64", shifted.lo() == u64(1.shl(s)) && shifted.hi() == 0)
     } else {
-      check("var shl >=64", shifted.lo() == 0 && shifted.hi() == 1.shl(s - 64))
+      check(
+        "var shl >=64",
+        shifted.lo() == UInt64::zero && shifted.hi() == 1.shl(s - 64),
+      )
     };
     check("var ushr inverse", shifted.ushr(c) == one);
   };
@@ -311,15 +418,15 @@ fun testBitwiseAndShifts(): void {
   };
   check(
     "shl Int32 count",
-    one.shl(Int32::truncate(64)) == Int128::fromHalves(0, 1),
+    one.shl(Int32::truncate(64)) == Int128::fromHalves(UInt64::zero, 1),
   );
   check(
     "ushr Int32 count",
-    top.ushr(Int32::truncate(64)) == Int128::fromHalves(Int::min, 0),
+    top.ushr(Int32::truncate(64)) == Int128::fromHalves(u64(Int::min), 0),
   );
   check(
     "shr Int32 count",
-    top.shr(Int32::truncate(64)) == Int128::fromHalves(Int::min, -1),
+    top.shr(Int32::truncate(64)) == Int128::fromHalves(u64(Int::min), -1),
   );
 
   // clz / ctz / popcount
@@ -334,7 +441,10 @@ fun testBitwiseAndShifts(): void {
   check("clz min", Int128::min().clz() == 0);
   check("ctz min", Int128::min().ctz() == 127);
   check("popcount -1", Int128::fromInt(-1).popcount() == 128);
-  check("popcount mixed", Int128::fromHalves(0xFF, 0xF0F0).popcount() == 16);
+  check(
+    "popcount mixed",
+    Int128::fromHalves(u64(0xFF), 0xF0F0).popcount() == 16,
+  );
 }
 
 fun testComparisonsAndOrder(): void {
@@ -363,15 +473,59 @@ fun testUInt128(): void {
   z = UInt128::zero();
   o = UInt128::one();
   m = UInt128::max();
-  check("u128 min/max", UInt128::min() == z && m.lo() == -1 && m.hi() == -1);
+  check(
+    "u128 min/max",
+    UInt128::min() == z &&
+      z.lo() == UInt64::zero &&
+      z.hi() == UInt64::zero &&
+      z.toUInt64() == UInt64::zero &&
+      z.toInt() == 0 &&
+      m.lo() == UInt64::max &&
+      m.hi() == UInt64::max &&
+      m.toUInt64() == UInt64::max &&
+      m.toInt() == -1,
+  );
+  check(
+    "u128 fromHalves(max, max) == max",
+    UInt128::fromHalves(UInt64::max, UInt64::max) == m,
+  );
+  uFromMax = UInt128::fromUInt64(UInt64::max);
+  check(
+    "u128 fromUInt64(max)",
+    uFromMax.lo() == UInt64::max &&
+      uFromMax.hi() == UInt64::zero &&
+      uFromMax.toUInt64() == UInt64::max &&
+      uFromMax.toInt() == -1 &&
+      uFromMax == UInt128::fromHalves(UInt64::max, UInt64::zero),
+  );
+  uRound = UInt128::fromHalves(
+    u64(0xFEDCBA9876543210),
+    u64(0x8000000000000001),
+  );
+  check(
+    "u128 lo/hi/toUInt64/toInt roundtrip",
+    uRound.lo() == u64(0xFEDCBA9876543210) &&
+      uRound.hi() == u64(0x8000000000000001) &&
+      uRound.toUInt64() == u64(0xFEDCBA9876543210) &&
+      uRound.toInt() == 0xFEDCBA9876543210 &&
+      UInt128::fromHalves(uRound.lo(), uRound.hi()) == uRound,
+  );
+
   check("u128 wrap", m + o == z && z - o == m);
   check("u128 order", z < o && o < m && m > z);
-  check("u128 shr is logical", m.shr(1) == UInt128::fromHalves(-1, Int::max));
+  check(
+    "u128 shr is logical",
+    m.shr(1) == UInt128::fromHalves(UInt64::max, u64(Int::max)),
+  );
   check(
     "u128 div/rem",
-    m / UInt128::fromUInt64(2) == UInt128::fromHalves(-1, Int::max),
+    m / UInt128::fromUInt64(u64(2)) ==
+      UInt128::fromHalves(UInt64::max, u64(Int::max)),
   );
-  check("u128 rem", m % UInt128::fromUInt64(10) == UInt128::fromUInt64(5));
+  check(
+    "u128 rem",
+    m % UInt128::fromUInt64(u64(10)) == UInt128::fromUInt64(u64(5)),
+  );
   check("u128 toString 0", z.toString() == "0");
   check(
     "u128 toString max",
@@ -387,14 +541,23 @@ fun testUInt128(): void {
       "0000000000000000000000000000000000000000000000000000000000000000" +
         "0000000000000000000000000000000000000000000000000000000000000001",
   );
-  check("u128 inspect", inspect(UInt128::fromUInt64(42)).toString() == "42");
+  check(
+    "u128 inspect",
+    inspect(UInt128::fromUInt64(u64(42))).toString() == "42",
+  );
 
   // UInt128 bitwise, shifts, bit counts
-  uA = UInt128::fromHalves(0x00FF, 0xFF00);
-  uB = UInt128::fromHalves(0x0F0F, 0xF0F0);
-  check("u128 and", uA.and(uB) == UInt128::fromHalves(0x000F, 0xF000));
-  check("u128 or", uA.or(uB) == UInt128::fromHalves(0x0FFF, 0xFFF0));
-  check("u128 xor", uA.xor(uB) == UInt128::fromHalves(0x0FF0, 0x0FF0));
+  uA = UInt128::fromHalves(u64(0x00FF), u64(0xFF00));
+  uB = UInt128::fromHalves(u64(0x0F0F), u64(0xF0F0));
+  check(
+    "u128 and",
+    uA.and(uB) == UInt128::fromHalves(u64(0x000F), u64(0xF000)),
+  );
+  check("u128 or", uA.or(uB) == UInt128::fromHalves(u64(0x0FFF), u64(0xFFF0)));
+  check(
+    "u128 xor",
+    uA.xor(uB) == UInt128::fromHalves(u64(0x0FF0), u64(0x0FF0)),
+  );
   check("u128 not", z.not() == m);
   check("u128 shl/ushr", o.shl(Int32::truncate(64)).ushr(64) == o);
   check(
@@ -436,8 +599,55 @@ fun testFormatting(): void {
   );
   check(
     "i128 toStringHex",
-    Int128::fromHalves(0x0123456789ABCDEF, 0xFEDCBA9876543210).toStringHex() ==
-      "fedcba98765432100123456789abcdef",
+    Int128::fromHalves(
+      u64(0x0123456789ABCDEF),
+      0xFEDCBA9876543210,
+    ).toStringHex() == "fedcba98765432100123456789abcdef",
+  );
+  // toStringHex and toStringBinary with lo having bit 63 set
+  check(
+    "i128 toStringHex lo=UInt64::max",
+    Int128::fromUInt64(UInt64::max).toStringHex() ==
+      "0000000000000000ffffffffffffffff",
+  );
+  check(
+    "i128 toStringHex lo=0x8000...",
+    Int128::fromHalves(u64(Int::min), 1).toStringHex() ==
+      "00000000000000018000000000000000",
+  );
+  check(
+    "i128 toStringBinary lo=UInt64::max",
+    Int128::fromUInt64(UInt64::max).toStringBinary() ==
+      "0000000000000000000000000000000000000000000000000000000000000000" +
+        "1111111111111111111111111111111111111111111111111111111111111111",
+  );
+  check(
+    "i128 toStringBinary lo=0x8000...",
+    Int128::fromHalves(u64(Int::min), 1).toStringBinary() ==
+      "0000000000000000000000000000000000000000000000000000000000000001" +
+        "1000000000000000000000000000000000000000000000000000000000000000",
+  );
+  check(
+    "u128 toStringHex lo=UInt64::max",
+    UInt128::fromUInt64(UInt64::max).toStringHex() ==
+      "0000000000000000ffffffffffffffff",
+  );
+  check(
+    "u128 toStringHex lo=0x8000...",
+    UInt128::fromHalves(u64(Int::min), UInt64::one).toStringHex() ==
+      "00000000000000018000000000000000",
+  );
+  check(
+    "u128 toStringBinary lo=UInt64::max",
+    UInt128::fromUInt64(UInt64::max).toStringBinary() ==
+      "0000000000000000000000000000000000000000000000000000000000000000" +
+        "1111111111111111111111111111111111111111111111111111111111111111",
+  );
+  check(
+    "u128 toStringBinary lo=0x8000...",
+    UInt128::fromHalves(u64(Int::min), UInt64::one).toStringBinary() ==
+      "0000000000000000000000000000000000000000000000000000000000000001" +
+        "1000000000000000000000000000000000000000000000000000000000000000",
   );
 }
 
@@ -449,7 +659,7 @@ fun testStorageAndRuntime(): void {
       StaticPair(
         Int128::fromInt(-7),
         Int128::fromInt(42),
-        Int128::fromUInt64(99),
+        Int128::fromUInt64(u64(99)),
       ),
   );
   check(
@@ -458,7 +668,7 @@ fun testStorageAndRuntime(): void {
       kStaticArr[0] == Int128::fromInt(-7) &&
       kStaticArr[1] == Int128::zero() &&
       kStaticArr[2] == Int128::fromInt(42) &&
-      kStaticArr[3] == Int128::fromUInt64(99),
+      kStaticArr[3] == Int128::fromUInt64(u64(99)),
   );
 
   // VTable-stored Int128 constants (virtual dispatch & TypeSwitch)
@@ -492,14 +702,14 @@ fun testStorageAndRuntime(): void {
   check("const neg", kConstNeg == Int128::fromInt(-42));
   check(
     "const big",
-    kConstBig.lo() == 0x123456789ABCDEF0 &&
+    kConstBig.lo() == u64(0x123456789ABCDEF0) &&
       kConstBig.hi() == 0x0FEDCBA987654321,
   );
   check(
     "const box",
     kConstBox.flag &&
       kConstBox.byte == Int8::truncate(7) &&
-      kConstBox.a == Int128::fromHalves(-1, 1) &&
+      kConstBox.a == Int128::fromHalves(UInt64::max, 1) &&
       kConstBox.small == Int32::truncate(99) &&
       kConstBox.b == Int128::fromInt(-7) &&
       kConstBox.tag == "const-ok",
@@ -509,74 +719,75 @@ fun testStorageAndRuntime(): void {
   obj = MixedLayout(
     false,
     Int8::truncate(-5),
-    Int128::fromHalves(0x1111, 0x2222),
+    Int128::fromHalves(u64(0x1111), 0x2222),
     Int32::truncate(123456),
-    Int128::fromHalves(0x3333, 0x4444),
+    Int128::fromHalves(u64(0x3333), 0x4444),
     "heap-ok",
   );
   objCopy = MixedLayout(
     false,
     Int8::truncate(-5),
-    Int128::fromHalves(0x1111, 0x2222),
+    Int128::fromHalves(u64(0x1111), 0x2222),
     Int32::truncate(123456),
-    Int128::fromHalves(0x3333, 0x4444),
+    Int128::fromHalves(u64(0x3333), 0x4444),
     "heap-ok",
   );
   check("mixed eq", objCopy == obj);
   check(
     "mixed fields",
-    obj.a.lo() == 0x1111 &&
+    obj.a.lo() == u64(0x1111) &&
       obj.a.hi() == 0x2222 &&
-      obj.b.lo() == 0x3333 &&
+      obj.b.lo() == u64(0x3333) &&
       obj.b.hi() == 0x4444,
   );
 
   // Arrays of Int128 and UInt128 (including large obstack & interned const
   // arrays for wasm32 4-byte-aligned large-page/interned allocation coverage)
-  arr = Array::fillBy(16, i -> Int128::fromHalves(i, i * 100));
+  arr = Array::fillBy(16, i -> Int128::fromHalves(u64(i), i * 100));
   for (i in Range(0, 16)) {
-    check("arr elem", arr[i] == Int128::fromHalves(i, i * 100))
+    check("arr elem", arr[i] == Int128::fromHalves(u64(i), i * 100))
   };
-  bigArr = Array::fillBy(512, i -> Int128::fromHalves(i * 17 + 3, -i));
+  bigArr = Array::fillBy(512, i -> Int128::fromHalves(u64(i * 17 + 3), -i));
   check("const large arr eq", kConstLargeArr == bigArr);
   check(
     "const large arr ends",
-    kConstLargeArr[0] == Int128::fromHalves(3, 0) &&
-      kConstLargeArr[511] == Int128::fromHalves(511 * 17 + 3, -511),
+    kConstLargeArr[0] == Int128::fromHalves(u64(3), 0) &&
+      kConstLargeArr[511] == Int128::fromHalves(u64(511 * 17 + 3), -511),
   );
   marr = Array<Int128>::mfill(4, Int128::zero());
-  marr.set(2, Int128::fromHalves(0xAAAA, 0xBBBB));
+  marr.set(2, Int128::fromHalves(u64(0xAAAA), 0xBBBB));
   check(
     "marr set/get",
-    marr[2] == Int128::fromHalves(0xAAAA, 0xBBBB) && marr[1] == Int128::zero(),
+    marr[2] == Int128::fromHalves(u64(0xAAAA), 0xBBBB) &&
+      marr[1] == Int128::zero(),
   );
 
   // Mutable Int128 field + freeze via immutable copy
-  holder = mutable MutHolder(Int128::fromHalves(1, 2), "mut");
-  holder.!v = Int128::fromHalves(0xDEAD, 0xBEEF);
+  holder = mutable MutHolder(Int128::fromHalves(UInt64::one, 2), "mut");
+  holder.!v = Int128::fromHalves(u64(0xDEAD), 0xBEEF);
   check(
     "mut field write/read",
-    holder.v == Int128::fromHalves(0xDEAD, 0xBEEF) && holder.tag == "mut",
+    holder.v == Int128::fromHalves(u64(0xDEAD), 0xBEEF) && holder.tag == "mut",
   );
   frozenHolder: MutHolder = MutHolder(holder.v, holder.tag);
   check(
     "mut field frozen copy",
-    frozenHolder.v == Int128::fromHalves(0xDEAD, 0xBEEF) &&
+    frozenHolder.v == Int128::fromHalves(u64(0xDEAD), 0xBEEF) &&
       frozenHolder.tag == "mut",
   );
 
   // Option<Int128>, nested ??Int128, Tuples, Value classes & Lambda capture
-  optSome: ?Int128 = Some(Int128::fromHalves(1, 2));
+  optSome: ?Int128 = Some(Int128::fromHalves(UInt64::one, 2));
   optNone: ?Int128 = None();
-  check("optSome", optSome == Some(Int128::fromHalves(1, 2)));
+  check("optSome", optSome == Some(Int128::fromHalves(UInt64::one, 2)));
   check("optNone", optNone is None());
-  nestedSome: ??Int128 = Some(Some(Int128::fromHalves(7, 8)));
+  nestedSome: ??Int128 = Some(Some(Int128::fromHalves(u64(7), 8)));
   nestedInnerNone: ??Int128 = Some(None());
   nestedOuterNone: ??Int128 = None();
   check(
     "nested opt some",
     nestedSome match {
-    | Some(Some(x)) -> x == Int128::fromHalves(7, 8)
+    | Some(Some(x)) -> x == Int128::fromHalves(u64(7), 8)
     | _ -> false
     },
   );
@@ -589,25 +800,25 @@ fun testStorageAndRuntime(): void {
   );
   check("nested opt outer none", nestedOuterNone is None());
 
-  captured = Int128::fromHalves(0x1111222233334444, 0x5555666677778888);
+  captured = Int128::fromHalves(u64(0x1111222233334444), 0x5555666677778888);
   adder: Int128 -> Int128 = x -> x + captured;
   check(
     "lambda capture i128",
     adder(Int128::fromInt(1)) ==
-      Int128::fromHalves(0x1111222233334445, 0x5555666677778888),
+      Int128::fromHalves(u64(0x1111222233334445), 0x5555666677778888),
   );
 
-  pair = Pair128(Int128::fromInt(-5), UInt128::fromUInt64(99));
+  pair = Pair128(Int128::fromInt(-5), UInt128::fromUInt64(u64(99)));
   check(
     "value class pair",
-    pair.x == Int128::fromInt(-5) && pair.y == UInt128::fromUInt64(99),
+    pair.x == Int128::fromInt(-5) && pair.y == UInt128::fromUInt64(u64(99)),
   );
 
   // UnorderedMap & SortedMap keyed by Int128 / UInt128 (including hash avalanche)
   umap = mutable UnorderedMap<Int128, String>[];
-  k1 = Int128::fromHalves(1, 0);
-  k2 = Int128::fromHalves(1, 1);
-  k3 = Int128::fromHalves(0, 1);
+  k1 = Int128::fromHalves(UInt64::one, 0);
+  k2 = Int128::fromHalves(UInt64::one, 1);
+  k3 = Int128::fromHalves(UInt64::zero, 1);
   umap.set(k1, "k1");
   umap.set(k2, "k2");
   umap.set(k3, "k3");
@@ -617,14 +828,15 @@ fun testStorageAndRuntime(): void {
   );
   check(
     "hash avalanche",
-    Int128::fromHalves(0, 1).hash() != Int128::fromHalves(0, 2).hash() &&
-      Int128::fromInt(-1).hash() != Int128::fromUInt64(-1).hash(),
+    Int128::fromHalves(UInt64::zero, 1).hash() !=
+      Int128::fromHalves(UInt64::zero, 2).hash() &&
+      Int128::fromInt(-1).hash() != Int128::fromUInt64(UInt64::max).hash(),
   );
 
   smap = SortedMap<UInt128, Int>[
     UInt128::max() => 3,
     UInt128::zero() => 1,
-    UInt128::fromHalves(0, 1) => 2,
+    UInt128::fromHalves(UInt64::zero, UInt64::one) => 2,
   ];
   check("smap order", smap.values().collect(Array) == Array[1, 2, 3]);
 
@@ -640,20 +852,23 @@ fun testStorageAndRuntime(): void {
   );
 
   // phys_eq on Int128 & Pair128
-  check("phys_eq equal", Runtime.phys_eq(k1, Int128::fromHalves(1, 0)));
+  check(
+    "phys_eq equal",
+    Runtime.phys_eq(k1, Int128::fromHalves(UInt64::one, 0)),
+  );
   check("phys_eq unequal", !Runtime.phys_eq(k1, k2));
   check(
     "phys_eq pair",
     Runtime.phys_eq(
       pair,
-      Pair128(Int128::fromInt(-5), UInt128::fromUInt64(99)),
+      Pair128(Int128::fromInt(-5), UInt128::fromUInt64(u64(99))),
     ),
   );
   check(
     "phys_eq pair diff",
     !Runtime.phys_eq(
       pair,
-      Pair128(Int128::fromInt(-5), UInt128::fromUInt64(100)),
+      Pair128(Int128::fromInt(-5), UInt128::fromUInt64(u64(100))),
     ),
   );
 }

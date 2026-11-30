@@ -9,25 +9,33 @@ native value class Int128 uses Orderable, Show, Hashable {
   @intrinsic
   native static fun fromInt(n: Int): Int128;
 
+  static fun fromUInt64(n: UInt64): Int128 {
+    static::fromUInt64Impl(n.toInt())
+  }
   @intrinsic
-  native static fun fromUInt64(n: Int): Int128;
+  private native static fun fromUInt64Impl(n: Int): Int128;
 
   static fun fromUInt128(n: UInt128): Int128 {
     n.toInt128()
   }
 
-  static fun fromHalves(lo: Int, hi: Int): Int128 {
-    static::fromUInt64(lo).or(static::fromUInt64(hi).shl(64))
+  static fun fromHalves(lo: UInt64, hi: Int): Int128 {
+    static::fromUInt64(lo).or(static::fromUInt64Impl(hi).shl(64))
   }
 
-  @intrinsic
-  native fun lo(): Int;
+  fun lo(): UInt64 {
+    UInt64::fromInt(this.toInt())
+  }
 
   @intrinsic
   native fun hi(): Int;
 
   @intrinsic
   native fun toInt(): Int;
+
+  fun toUInt64(): UInt64 {
+    UInt64::fromInt(this.toInt())
+  }
 
   fun toUInt128(): UInt128 {
     UInt128::fromInt128(this)
@@ -44,11 +52,11 @@ native value class Int128 uses Orderable, Show, Hashable {
   }
 
   static fun min(): Int128 {
-    static::fromHalves(0, Int::min)
+    static::fromHalves(UInt64::zero, Int::min)
   }
 
   static fun max(): Int128 {
-    static::fromHalves(-1, Int::max)
+    static::fromHalves(UInt64::max, Int::max)
   }
 
   fun ==(other: Int128): Bool {
@@ -254,18 +262,18 @@ native value class Int128 uses Orderable, Show, Hashable {
 
   fun hash(): Int {
     // Combine lo and hi with SplitMix64 finalizer for full 64-bit avalanche.
-    x = this.lo().xor(this.hi() * -7046029254386353131);
+    x = this.toInt().xor(this.hi() * -7046029254386353131);
     !x = x.xor(x.ushr(30)) * -4658895280553007687;
     !x = x.xor(x.ushr(27)) * -7723592293110705685;
     x.xor(x.ushr(31))
   }
 
-  // Relies on Int::toStringHex returning a fixed-width zero-padded 16-char string.
+  // Relies on Int/UInt64::toStringHex returning a fixed-width zero-padded 16-char string.
   fun toStringHex(): String {
     this.hi().toStringHex() + this.lo().toStringHex()
   }
 
-  // Relies on Int::toStringBinary returning a fixed-width zero-padded 64-char string.
+  // Relies on Int/UInt64::toStringBinary returning a fixed-width zero-padded 64-char string.
   fun toStringBinary(): String {
     this.hi().toStringBinary() + this.lo().toStringBinary()
   }
