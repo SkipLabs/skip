@@ -348,6 +348,11 @@ mutable class .IntrinsicsInliner{
       // this intrinsic (e.g. the pinned stage0).
       _ = this.emitStringByteSize(a[0], call.typ, pos, call.id);
       this.jumpIfInvoke(call)
+    | "String.getByte" ->
+      // Unchecked byte read, lowered to a load instead of a call to the C
+      // fallback (SKIP_String_getByte), kept for compilers that don't know
+      // this intrinsic (e.g. the pinned stage0).
+      this.makeBinOp(StringGetByte, call, a[0], a[1])
     | "String::compare_raw" -> this.makeBinOp(StringCmp, call, a[0], a[1])
     | "String::==" -> this.makeBinOp(StringCmpEq, call, a[0], a[1])
     | "String::!=" ->

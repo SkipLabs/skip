@@ -305,6 +305,15 @@ mutable private class Verifier(
     this.verifyInstrType(this.getInstr(add.offset), tInt);
   }
 
+  private mutable fun verifyStringGetByte(gb: StringGetByte): void {
+    this.verifyInstrType(this.getInstr(gb.lhs), tString);
+    this.verifyInstrType(this.getInstr(gb.rhs), tInt);
+    ClassInputs.maybeGetScalarType(gb.typ, this.env, this.classReader) match {
+    | Some(s) if (s.kind == IntegerScalarKind() && s.bitSize == 8) -> void
+    | _ -> this.die(`Expected ${gb} to have an 8-bit integer type`)
+    }
+  }
+
   private mutable fun verifyCallFunction(cf: CallFunctionBase): void {
     subf = this.env.getFunction(cf.name, cf.pos);
 
@@ -709,6 +718,7 @@ mutable private class Verifier(
     | StringHash _ ->
       this.verifySimple(instr, tString, tInt)
     | StringCmpEq _ -> this.verifySimple(instr, tString, tBool)
+    | gb @ StringGetByte _ -> this.verifyStringGetByte(gb)
     | StringConcat _ -> this.verifySimple(instr, tString, tString)
     | StringSwitch _ -> this.verifySimple(instr, tString, tVoid)
 

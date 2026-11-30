@@ -484,6 +484,7 @@ private fun canModifyExistingMemory(
   | SignExtend _
   | StringCmp _
   | StringCmpEq _
+  | StringGetByte _
   | StringConcat _
   | StringHash _
   | StringSwitch _
@@ -583,6 +584,7 @@ private fun canCSE(
   | SignExtend _
   | StringCmp _
   | StringCmpEq _
+  | StringGetByte _
   | StringConcat _
   | StringHash _
   | Truncate _
@@ -1286,7 +1288,8 @@ private fun peepholeBinOpSame(peep: BinOp, s: mutable Peephole): Instr {
   | IntMul _
   | IntSll _
   | IntSra _
-  | IntSrl _ ->
+  | IntSrl _
+  | StringGetByte _ ->
     peep
   }
 }
@@ -1790,6 +1793,8 @@ private fun peepholeStringBinOp(peep: StringBinOp, s: mutable Peephole): Instr {
           },
         )
       | StringCmpEq _ -> s.constantBool(lhsValue == rhsValue)
+      // The offset of a StringGetByte is an Int, never a ConstantString.
+      | StringGetByte _ -> peep
       }
     | _ -> peep
     }
