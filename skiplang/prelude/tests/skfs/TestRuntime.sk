@@ -74,7 +74,18 @@ fun testRuntime(): void {
   );
   arr = Array[Array[1], Array[2], Array[3]];
   SKTest.expectEq(3, getArraySize(arr).toInt(), "getArraySize");
-  SKTest.expectEq(96354, str.hash(), "hash = " + str.hash().toString());
+  // Accept both legacy v1 (96354) and rapidhash v2 (0xbc18c58e) across the
+  // bootstrap transition (#989 / #1879); PR A2 will tighten this to v2 only.
+  strHash = str.hash();
+  SKTest.expectTrue(
+    strHash == 96354 || strHash == 0xbc18c58e,
+    "hash = " + strHash.toString(),
+  );
+  SKTest.expectEq(
+    strHash,
+    String::fromUtf8(str.utf8()).hash(),
+    "dynamic hash matches literal",
+  );
   SKTest.expectEq('b'.code(), String.getByte(str, 1).toInt(), "String.getByte");
   SKTest.expectEq(
     "c",
