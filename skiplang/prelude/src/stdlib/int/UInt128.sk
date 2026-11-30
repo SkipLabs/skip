@@ -12,24 +12,28 @@ value class UInt128 private (
     UInt128(n)
   }
 
-  static fun fromUInt64(n: Int): UInt128 {
+  static fun fromUInt64(n: UInt64): UInt128 {
     UInt128(Int128::fromUInt64(n))
   }
 
-  static fun fromHalves(lo: Int, hi: Int): UInt128 {
-    UInt128(Int128::fromHalves(lo, hi))
+  static fun fromHalves(lo: UInt64, hi: UInt64): UInt128 {
+    UInt128(Int128::fromHalves(lo, hi.toInt()))
   }
 
   fun toInt128(): Int128 {
     this.value
   }
 
-  fun lo(): Int {
+  fun lo(): UInt64 {
     this.value.lo()
   }
 
-  fun hi(): Int {
-    this.value.hi()
+  fun hi(): UInt64 {
+    UInt64::fromInt(this.value.hi())
+  }
+
+  fun toUInt64(): UInt64 {
+    this.value.toUInt64()
   }
 
   fun toInt(): Int {
@@ -160,7 +164,7 @@ value class UInt128 private (
     digits = mutable Vector<Char>[];
     cur = this.value;
     while (cur != Int128::zero()) {
-      rem = cur.urem(ten).lo();
+      rem = cur.urem(ten).toInt();
       digits.push(Char::fromCode('0'.code() + rem));
       !cur = cur.udiv(ten);
     };

@@ -209,9 +209,9 @@ mutable class .IntrinsicsInliner{
       this.makeUnaryOp(Truncate, call, a[1])
     | "Int128::.ConcreteMetaImpl::fromInt" ->
       this.makeUnaryOp(SignExtend, call, a[1])
-    | "Int128::.ConcreteMetaImpl::fromUInt64" ->
+    | "Int128::.ConcreteMetaImpl::fromUInt64Impl" ->
       this.makeUnaryOp(ZeroExtend, call, a[1])
-    | "Int128::lo" | "Int128::toInt" -> this.makeUnaryOp(Truncate, call, a[0])
+    | "Int128::toInt" -> this.makeUnaryOp(Truncate, call, a[0])
     | "Int128::hi" ->
       shifted = this.emitInstr(
         IntSrl{
