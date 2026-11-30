@@ -1,0 +1,126 @@
+module alias T = SKTest;
+
+module SKStoreTest;
+
+// The reads of rows computed while an EagerDir is initialized are added to the
+// reverse index in batches (Context.deferNewDeps). They must invalidate rows
+// exactly as reads added one by one would.
+
+@test
+fun testDeferredReadsInvalidateInitialRows(): void {
+  n = 100;
+  context = SKStore.run(context ~> {
+    values = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/deferred/values/"),
+      Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    rows = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/deferred/rows/"),
+      Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = rows.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      SKStore.DirName::create("/deferred/sums/"),
+      (context, writer, key, _values) ~> {
+        // Reads two present keys and one absent key.
+        sum = 0;
+        for (offset in Array[0, 1, n]) {
+          values.maybeGet(context, SKStore.IID(key.value + offset)).each(f ->
+            !sum = sum + f.value
+          )
+        };
+        writer.set(key, SKStore.IntFile(sum))
+      },
+    );
+  });
+  values = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/deferred/values/"),
+  );
+  sums = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/deferred/sums/"),
+  );
+  sum = i -> sums.unsafeGet(context, SKStore.IID(i)).value;
+  T.expectEq(sum(5), 11);
+  T.expectEq(sum(n - 1), n - 1);
+
+  // A present key read by rows 4 and 5.
+  values.writeArray(context, SKStore.IID(5), Array[SKStore.IntFile(1000)]);
+  // A key absent when read by row 7 (7 + n).
+  values.writeArray(context, SKStore.IID(n + 7), Array[SKStore.IntFile(50)]);
+  context.update();
+  T.expectEq(sum(4), 4 + 1000);
+  T.expectEq(sum(5), 1000 + 6);
+  T.expectEq(sum(6), 13);
+  T.expectEq(sum(7), 7 + 8 + 50);
+}
+
+@test
+fun testReadsOfEarlierRowsVisibleDuringInitialization(): void {
+  sourceName = SKStore.DirName::create("/deferred/source/");
+  seenName = SKStore.DirName::create("/deferred/seen/");
+  context = SKStore.run(context ~> {
+    values = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/deferred/read/"),
+      Array[(SKStore.IID(0), SKStore.IntFile(0))],
+    );
+    source = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      sourceName,
+      Array[
+        (SKStore.IID(0), SKStore.IntFile(0)),
+        (SKStore.IID(1), SKStore.IntFile(1)),
+      ],
+    );
+    _ = source.map(
+      SKStore.IID::keyType,
+      SKStore.BoolFile::type,
+      context,
+      seenName,
+      (context, writer, key, _values) ~> {
+        if (key.value == 0) {
+          // Row 0 runs first and reads one key.
+          _ = values.maybeGet(context, SKStore.IID(0));
+          writer.set(key, SKStore.BoolFile(true))
+        } else {
+          // Row 1 observes the reads recorded for row 0, which are still
+          // queued while the directory is initialized.
+          reads = context.maybeGetReads(sourceName, seenName);
+          writer.set(
+            key,
+            SKStore.BoolFile(
+              reads.size() == 1 &&
+                reads.values().any(paths ->
+                  paths.contains(
+                    SKStore.Path::create(values.dirName, SKStore.IID(0)),
+                  )
+                ),
+            ),
+          )
+        }
+      },
+    );
+  });
+  seen = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.BoolFile::type,
+    seenName,
+  );
+  T.expectTrue(seen.unsafeGet(context, SKStore.IID(1)).value);
+  // Once initialized, row 0's reads are in the reverse index (row 1 has none).
+  T.expectEq(context.maybeGetReads(sourceName, seenName).size(), 1);
+}
+
+module end;
