@@ -492,6 +492,304 @@ private fun allowModulePrivateAccess(): void {
   T.expectTrue(removed.success(), removed.stderr);
 }
 
+private fun llvmTypeBytes(llvmType: String, ptrBytes: Int): Int {
+  llvmType match {
+  | "ptr" -> ptrBytes
+  | "double" -> 8
+  | "float" -> 4
+  | _ if (llvmType.startsWith("i")) ->
+    llvmType.stripPrefix("i").toIntOption() match {
+    | Some(bits) -> (bits + 7) / 8
+    | None() -> ptrBytes
+    }
+  | _ -> ptrBytes
+  }
+}
+
+private fun extractLLVMFunction(llText: String, symbol: String): ?String {
+  chunks = llText.split("\ndefine ");
+  for (i in Range(1, chunks.size())) {
+    chunk = chunks[i];
+    header = chunk.splitFirst("\n").i0;
+    if (header.contains(symbol)) {
+      body = chunk.splitFirst("\n}\n").i0;
+      break Some("define " + body + "\n}\n")
+    }
+  } else {
+    None()
+  }
+}
+
+private fun findOobObstackAccesses(
+  llText: String,
+  ptrBytes: Int,
+): Array<String> {
+  oob = mutable Vector<String>[];
+  chunks = llText.split("\ndefine ");
+  for (i in Range(1, chunks.size())) {
+    func = chunks[i];
+    header = func.splitFirst("(").i0;
+    headerParts = header.split(" ");
+    fname = headerParts[headerParts.size() - 1];
+    allocs = mutable Map<String, (Int, Int)>[];
+    for (line in func.split("\n")) {
+      trimmed = line.trim();
+      if (
+        trimmed.contains(" = ") &&
+        (trimmed.contains("@SKIP_Obstack_alloc(") ||
+          trimmed.contains("@SKIP_Obstack_calloc("))
+      ) {
+        lhs = trimmed.splitFirst(" = ").i0.trim();
+        afterCall = if (trimmed.contains("@SKIP_Obstack_calloc(")) {
+          trimmed.splitFirst("@SKIP_Obstack_calloc(").i1
+        } else {
+          trimmed.splitFirst("@SKIP_Obstack_alloc(").i1
+        };
+        argStr = afterCall.splitFirst(")").i0.trim();
+        argParts = argStr.split(" ");
+        argParts[argParts.size() - 1].toIntOption().each(sz ->
+          allocs.set(lhs, (0, sz))
+        );
+        continue
+      };
+      if (
+        trimmed.contains(" = getelementptr") &&
+        trimmed.contains("i8, ptr ")
+      ) {
+        lhs = trimmed.splitFirst(" = ").i0.trim();
+        rest = trimmed.splitFirst("i8, ptr ").i1;
+        (baseStr, offPart) = rest.splitFirst(",");
+        base = baseStr.trim();
+        allocs.maybeGet(base).each(info -> {
+          offTokens = offPart.splitFirst(",").i0.trim().split(" ");
+          offTokens[offTokens.size() - 1].toIntOption().each(delta ->
+            allocs.set(lhs, (info.i0 + delta, info.i1))
+          )
+        });
+        continue
+      };
+      if (trimmed.contains(" = bitcast ptr ") && trimmed.contains(" to ptr")) {
+        lhs = trimmed.splitFirst(" = ").i0.trim();
+        base = trimmed
+          .splitFirst(" = bitcast ptr ")
+          .i1.splitFirst(" to ptr")
+          .i0.trim();
+        allocs.maybeGet(base).each(info -> allocs.set(lhs, info));
+        continue
+      };
+      if (trimmed.startsWith("store ") && trimmed.contains(", ptr ")) {
+        afterStore = trimmed.stripPrefix("store ").trim();
+        tyPart = if (afterStore.startsWith("volatile ")) {
+          afterStore.stripPrefix("volatile ").trim()
+        } else {
+          afterStore
+        };
+        ty = tyPart.splitFirst(" ").i0;
+        ptrName = trimmed
+          .splitFirst(", ptr ")
+          .i1.splitFirst(",")
+          .i0.splitFirst(" ")
+          .i0.trim();
+        allocs.maybeGet(ptrName).each(info -> {
+          width = llvmTypeBytes(ty, ptrBytes);
+          if (info.i0 < 0 || info.i0 + width > info.i1) {
+            oob.push(
+              `${fname}: store ${ty} at [${info.i0}, ${info.i0 +
+                width}) in alloc(${info.i1})`,
+            )
+          }
+        });
+        continue
+      };
+      if (trimmed.contains(" = load ") && trimmed.contains(", ptr ")) {
+        afterLoad = trimmed.splitFirst(" = load ").i1.trim();
+        tyPart = if (afterLoad.startsWith("volatile ")) {
+          afterLoad.stripPrefix("volatile ").trim()
+        } else {
+          afterLoad
+        };
+        ty = tyPart.splitFirst(",").i0.trim();
+        ptrName = trimmed
+          .splitFirst(", ptr ")
+          .i1.splitFirst(",")
+          .i0.splitFirst(" ")
+          .i0.trim();
+        allocs.maybeGet(ptrName).each(info -> {
+          width = llvmTypeBytes(ty, ptrBytes);
+          if (info.i0 < 0 || info.i0 + width > info.i1) {
+            oob.push(
+              `${fname}: load ${ty} at [${info.i0}, ${info.i0 +
+                width}) in alloc(${info.i1})`,
+            )
+          }
+        })
+      }
+    }
+  };
+  oob.collect(Array)
+}
+
+// Verify wasm32 object allocation sizes cover vtable (4B) + 8B-padded fields,
+// with zero out-of-bounds obstack accesses and vtable store preservation under
+// LLVM -O2 when `allocsize(0)` is on SKIP_Obstack_alloc.
+private fun wasm32ObjectAllocSizes(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/alloc_sizes.sk";
+  llPath = dir + "/alloc_sizes.ll";
+  patchedPath = dir + "/alloc_sizes_allocsize.ll";
+  FileSystem.writeTextFile(
+    source,
+    "base class AllocCell {\n" +
+      "  fun read(): Int;\n" +
+      "}\n" +
+      "class CellEmpty() extends AllocCell {\n" +
+      "  fun read(): Int { 0 }\n" +
+      "}\n" +
+      "class CellI32(x: Int32) extends AllocCell {\n" +
+      "  fun read(): Int { this.x.toInt() }\n" +
+      "}\n" +
+      "class TripleI32(a: Int32, b: Int32, c: Int32) extends AllocCell {\n" +
+      "  fun read(): Int { this.a.toInt() + this.b.toInt() + this.c.toInt() }\n" +
+      "}\n" +
+      "@no_inline\n" +
+      "fun makeCellEmpty(): AllocCell { CellEmpty() }\n" +
+      "@no_inline\n" +
+      "fun makeCellI32(x: Int32): AllocCell { CellI32(x) }\n" +
+      "@no_inline\n" +
+      "fun makeTripleI32(a: Int32, b: Int32, c: Int32): TripleI32 {\n" +
+      "  TripleI32(a, b, c)\n" +
+      "}\n" +
+      "@no_inline\n" +
+      "fun makeTwoCellI32(a: Int32, b: Int32): (AllocCell, AllocCell) {\n" +
+      "  (CellI32(a), CellI32(b))\n" +
+      "}\n" +
+      "@no_inline\n" +
+      "fun cloneTripleI32(t: TripleI32, d: Int32): TripleI32 {\n" +
+      "  t with {a => d}\n" +
+      "}\n" +
+      "untracked fun main(): void {\n" +
+      "  e = makeCellEmpty();\n" +
+      "  b = makeCellI32(Int32::truncate(1));\n" +
+      "  t = makeTripleI32(Int32::truncate(2), Int32::truncate(3), Int32::truncate(4));\n" +
+      "  t2 = cloneTripleI32(t, Int32::truncate(5));\n" +
+      "  (p, q) = makeTwoCellI32(Int32::truncate(6), Int32::truncate(7));\n" +
+      "  print_raw((e.read() + b.read() + t2.read() + p.read() + q.read()).toString())\n" +
+      "}\n",
+  );
+  try {
+    preludeFiles = FileSystem.readFilesRecursive("../prelude/src", fn ->
+      fn.endsWith(".sk")
+    )
+      .sorted()
+      .collect(Array);
+    compiled = System.subprocess(
+      Array[
+        "env",
+        "SKARGO_BIN=skc",
+        "SKC_PREAMBLE=../prelude/preamble/preamble32.ll",
+        "skc",
+        "--no-std",
+        "--target=wasm32-unknown-unknown",
+        "--emit=llvm-ir",
+        "--one-shot",
+        "--no-inline",
+        "--no-ipa",
+        "-O0",
+        "--export-function-as",
+        "main=skip_main",
+        "-o",
+        llPath,
+      ].concat(preludeFiles).concat(Array[source]),
+    ).fromSuccess();
+    T.expectTrue(
+      compiled.success(),
+      "wasm32 compile failed: " + compiled.stderr,
+    );
+    llText = FileSystem.readTextFile(llPath);
+
+    // 1. Exact wasm32 allocation sizes (vtable = 4B + 8B-padded fields).
+    fnCellI32 = extractLLVMFunction(llText, "@sk.makeCellI32").fromSome(
+      "missing @sk.makeCellI32",
+    );
+    T.expectTrue(fnCellI32.contains("@SKIP_Obstack_alloc(i32 12)"), fnCellI32);
+
+    fnTriple = extractLLVMFunction(llText, "@sk.makeTripleI32").fromSome(
+      "missing @sk.makeTripleI32",
+    );
+    T.expectTrue(fnTriple.contains("@SKIP_Obstack_alloc(i32 20)"), fnTriple);
+
+    // Coalesced 12B objects round to 16B each (32B total, second at offset 16).
+    fnTwo = extractLLVMFunction(llText, "@sk.makeTwoCellI32").fromSome(
+      "missing @sk.makeTwoCellI32",
+    );
+    T.expectTrue(fnTwo.contains("@SKIP_Obstack_alloc(i32 32)"), fnTwo);
+    T.expectTrue(fnTwo.contains("getelementptr inbounds i8, ptr %"), fnTwo);
+    T.expectTrue(
+      fnTwo.contains(", i64 16,") || fnTwo.contains(", i64 16\n"),
+      fnTwo,
+    );
+
+    // `with` shallowClone uses the same 20B size (not 16B).
+    fnClone = extractLLVMFunction(llText, "@sk.cloneTripleI32").fromSome(
+      "missing @sk.cloneTripleI32",
+    );
+    T.expectTrue(
+      fnClone.contains("@SKIP_Obstack_shallowClone(i32 20,"),
+      fnClone,
+    );
+
+    // 2. Zero out-of-bounds accesses across the entire emitted wasm32 module.
+    oob = findOobObstackAccesses(llText, 4);
+    T.expectEq(
+      oob.size(),
+      0,
+      "Out-of-bounds obstack accesses:\n" + oob.slice(0, 10).join("\n"),
+    );
+
+    // 3. With allocsize(0) on SKIP_Obstack_alloc, LLVM -O2 DSE must preserve
+    // the vtable store (previously deleted as UB from the OOB i64 zero store).
+    patchedText = llText
+      .split("\n")
+      .map(line ->
+        if (
+          line.startsWith("declare ") &&
+          line.contains("@SKIP_Obstack_alloc(i32)") &&
+          !line.contains("allocsize(")
+        ) {
+          line.replace(
+            "@SKIP_Obstack_alloc(i32)",
+            "@SKIP_Obstack_alloc(i32) allocsize(0)",
+          )
+        } else {
+          line
+        }
+      )
+      .join("\n");
+    FileSystem.writeTextFile(patchedPath, patchedText);
+    optRes = System.subprocess(
+      Array["opt", "-O2", "-S", patchedPath],
+    ).fromSuccess();
+    T.expectTrue(optRes.success(), "opt -O2 failed: " + optRes.stderr);
+    for (sym in Array["@sk.makeCellI32", "@sk.makeTripleI32"]) {
+      optFn = extractLLVMFunction(optRes.stdout, sym).fromSome(
+        `missing ${sym} after opt -O2`,
+      );
+      T.expectTrue(
+        optFn.contains("@.allVTables"),
+        `LLVM -O2 deleted vtable store in ${sym}:\n${optFn}`,
+      )
+    }
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    throw exn
+  };
+  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+  T.expectTrue(removed.success(), removed.stderr);
+}
+
 // A field chain and an unfinished parent cross generic-name work rows.
 private fun incrementalClassContinuations(): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
@@ -3791,6 +4089,10 @@ untracked fun main(): void {
         func => () ~> allowModulePrivateAccess(),
       },
       T.Test{name => "wasm_export_args", func => () ~> wasmExportArgsTest()},
+      T.Test{
+        name => "wasm32_object_alloc_sizes",
+        func => () ~> wasm32ObjectAllocSizes(),
+      },
     ],
   );
 
