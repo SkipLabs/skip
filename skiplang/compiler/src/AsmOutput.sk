@@ -1701,6 +1701,16 @@ fun prettyText(s: String): String {
   )
 }
 
+// Whether `t` needs zero extension in the calling convention.
+// TODO: On x86-64 clang does not emit a zeroext for uint32_t,
+// but does for smaller types. Is that an x86-specific decision?
+fun llvmNeedsZeroExt(asm: mutable AsmDefBuilder, t: Type): Bool {
+  asm.maybeGetScalarType(t) match {
+  | Some(p) -> p.kind == IntegerScalarKind() && p.bitSize < 32
+  | None() -> false
+  }
+}
+
 // Emits "zeroext" for types that need zero extension in the calling
 // convention. Someday we will probably need "signext" too.
 fun llvmWriteTypeCallAttribute(
@@ -1709,16 +1719,10 @@ fun llvmWriteTypeCallAttribute(
   spaceBefore: Bool,
   spaceAfter: Bool,
 ): void {
-  asm.maybeGetScalarType(t) match {
-  | Some(p) if (p.kind == IntegerScalarKind() && p.bitSize < 32) ->
+  if (llvmNeedsZeroExt(asm, t)) {
     if (spaceBefore) asm.print(' ');
-
-    // TODO: On x86-64 clang does not emit a zeroext for uint32_t,
-    // but does for smaller types. Is that an x86-specific decision?
     asm.print("zeroext");
-
     if (spaceAfter) asm.print(' ')
-  | _ -> void
   }
 }
 
@@ -2604,15 +2608,28 @@ mutable class .AsmOutput{
 }
 
 // Write a parenthesized, comma-separated list of arguments.
+//
+// With `callAttributes`, narrow integer arguments carry the same `zeroext`
+// as the callee's parameters (see `writeFunParams`). A direct call inherits
+// the attribute from the callee declaration, but an indirect call (virtual
+// method, closure) has no declaration to inherit from: without it LLVM passes
+// e.g. a truncated i8 with garbage upper register bits, which the callee
+// reads as already extended.
 private fun llvmWriteArgs(
   asm: mutable AsmDefBuilder,
   args: Array<InstrID>,
+  callAttributes: Bool = false,
 ): void {
   asm.print("(");
 
   sep = "";
   for (input in args) {
-    asm.print("%s%N" % sep % input);
+    instr = asm.optinfo().getInstr(input);
+    if (callAttributes && llvmNeedsZeroExt(asm, instr.typ)) {
+      asm.print("%s%t %A%n" % sep % instr % instr % instr)
+    } else {
+      asm.print("%s%N" % sep % instr)
+    };
     !sep = ", "
   };
 
@@ -2655,7 +2672,7 @@ private fun llvmWriteCall(
     // Write function.
     asm.print(" %t " % call);
     asm.print("%n" % code);
-    llvmWriteArgs(asm, call.args);
+    llvmWriteArgs(asm, call.args, true);
 
     if (!call.returns) {
       asm.print(" noreturn")
