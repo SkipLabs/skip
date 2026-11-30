@@ -10,6 +10,7 @@ CC32FLAGS=-DSKIP32 --target=wasm32 -emit-llvm -nostdlibinc $(CFLAGS)
 CC64FLAGS=-DSKIP64 $(CFLAGS)
 
 CFILES=\
+	context_sync.c \
 	copy.c \
 	free.c \
 	hash.c \
