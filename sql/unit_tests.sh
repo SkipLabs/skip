@@ -153,7 +153,7 @@ else
     fail "LOCAL SEQUENCE NUMBER"
 fi
 
-if cat test/unit/test_seqnum2.sql | $SKDB | tr '\n' S | grep -q "8S13S17S22"; then
+if cat test/unit/test_seqnum2.sql | $SKDB | tr '\n' S | grep -q "15S21S26S32"; then
     pass "LOCAL SEQUENCE NUMBER 2"
 else
     fail "LOCAL SEQUENCE NUMBER 2"

@@ -104,10 +104,21 @@ void sk_contexts_set_unsafe(Contexts obj) {
   contexts = obj;
 }
 
-SkipInt SKIP_genSym(SkipInt /* n */) {
-  static SkipInt x = 1;
-  x++;
-  return x;
+// Allocate a strictly increasing symbol ID that is strictly greater than
+// `largerThan` (matching `palloc.c`'s contract for callers such as
+// `Time::next`, `ReadFilter` IDs, and SQL primary keys/versions).
+SkipInt SKIP_genSym(SkipInt largerThan) {
+  static SkipInt gid = 1;
+
+  if (largerThan > 1024ULL * 1024ULL * 1024ULL) {
+    SKIP_throw_cruntime(2);
+  }
+
+  if (largerThan >= gid) {
+    gid = largerThan + 1;
+  }
+
+  return gid++;
 }
 
 char* sk_new_const(char* cst) {

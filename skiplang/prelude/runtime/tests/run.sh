@@ -26,6 +26,16 @@ clang -std=c2x -O2 -g -Wall -Wextra -Werror \
   "$runtime_test_sources/xxhash64_native.c" -o "$runtime_test_dir/xxhash64-native"
 "$runtime_test_dir/xxhash64-native"
 
+if [ "$(uname -s)" = Darwin ]; then
+  gensym_gc_flag="-Wl,-dead_strip"
+else
+  gensym_gc_flag="-Wl,--gc-sections"
+fi
+clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  "$gensym_gc_flag" -pthread \
+  "$runtime_test_sources/gensym.c" -o "$runtime_test_dir/gensym"
+"$runtime_test_dir/gensym"
+
 # The checks below are Linux-specific (glibc mutex internals, GNU ld flags).
 if [ "$(uname -s)" = Darwin ]; then
   clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
@@ -167,3 +177,13 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   "$runtime_test_dir/int128-helpers.o" "$runtime_test_dir/runtime32-specific.o" \
   -o "$runtime_test_dir/int128-helpers.wasm"
 node "$runtime_test_sources/int128_helpers.mjs" "$runtime_test_dir/int128-helpers.wasm"
+
+clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
+  -Wall -Wextra -Werror -Wno-c2x-extensions \
+  -I"$runtime_test_sources/.." -c "$runtime_test_sources/gensym.c" \
+  -o "$runtime_test_dir/gensym.o"
+"$runtime_test_linker" --no-entry --gc-sections \
+  --export=test_gensym \
+  "$runtime_test_dir/gensym.o" "$runtime_test_dir/runtime32-specific.o" \
+  -o "$runtime_test_dir/gensym.wasm"
+node "$runtime_test_sources/gensym.mjs" "$runtime_test_dir/gensym.wasm"

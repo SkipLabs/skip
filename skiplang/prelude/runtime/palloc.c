@@ -72,19 +72,20 @@ static int sk_data_fd = -1;
 uint64_t* gid;
 
 uint64_t SKIP_genSym(uint64_t largerThan) {
-  uint64_t n = 1;
-  uint64_t gid_value = __atomic_load_n(gid, __ATOMIC_RELAXED);
-
   if (largerThan > 1024L * 1024L * 1024L) {
     fprintf(stderr, "ID too large: %" PRIu64 "\n", largerThan);
     exit(2);
   }
 
-  if (largerThan > gid_value) {
-    n += largerThan - gid_value;
+  uint64_t cur = __atomic_load_n(gid, __ATOMIC_RELAXED);
+  for (;;) {
+    uint64_t result = largerThan >= cur ? largerThan + 1 : cur;
+    uint64_t next = result + 1;
+    if (__atomic_compare_exchange_n(gid, &cur, next, 1, __ATOMIC_RELAXED,
+                                    __ATOMIC_RELAXED)) {
+      return result;
+    }
   }
-
-  return __atomic_fetch_add(gid, n, __ATOMIC_RELAXED);
 }
 
 /*****************************************************************************/
