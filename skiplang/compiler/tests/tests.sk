@@ -1699,6 +1699,59 @@ private fun floatNegateIntrinsic(): void {
   );
 }
 
+// String.byteSize is an intrinsic that reads the size from the string header:
+// it must return the UTF-8 byte size of constant and runtime-built strings
+// and never call the C fallback SKIP_String_byteSize.
+private fun stringByteSizeIntrinsic(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/main.sk";
+  output = dir + "/program";
+  try {
+    FileSystem.writeTextFile(
+      source,
+      "@no_inline fun size(s: String): Int { String.byteSize(s).toInt() }\n" +
+        "untracked fun main(): void {\n" +
+        "  long = \"\";\n" +
+        "  for (_ in Range(0, 1000)) !long = long + \"x\\u00e9\";\n" +
+        "  ok = size(\"\") == 0 && size(\"a\") == 1 && size(\"h\\u00e9llo\") == 6 &&\n" +
+        "    size(\"\\u65e5\\u672c\") == 6 && size(long) == 3000 &&\n" +
+        "    size(long + \"!\") == 3001;\n" +
+        "  print_raw(if (ok) \"pass\" else \"fail\")\n" +
+        "}\n",
+    );
+    for (release in Array[false, true]) {
+      compiled = System.subprocess(
+        compile_cmd(Array[source], output).concat(
+          if (release) Array["--release"] else Array[],
+        ),
+      ).fromSuccess();
+      T.expectTrue(compiled.success(), compiled.stderr);
+      run = System.subprocess(Array[output]).fromSuccess();
+      T.expectTrue(run.success(), run.stderr);
+      T.expectEq(run.stdout, "pass");
+      T.expectEq(
+        FileSystem.readTextFile(output + ".ll")
+          .split("\n")
+          .filter(line ->
+            line.contains("call") && line.contains("@SKIP_String_byteSize(")
+          )
+          .collect(Array)
+          .join("\n"),
+        "",
+      );
+    }
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    throw exn
+  };
+  T.expectTrue(
+    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+  );
+}
+
 // Verify selective optimizer work inputs and native results.
 // A body edit should visit its caller and reuse the independent function.
 private fun incrementalOptimization(): void {
@@ -3660,6 +3713,10 @@ untracked fun main(): void {
       T.Test{
         name => "float_negate_intrinsic",
         func => () ~> floatNegateIntrinsic(),
+      },
+      T.Test{
+        name => "string_bytesize_intrinsic",
+        func => () ~> stringByteSizeIntrinsic(),
       },
       T.Test{
         name => "frontend_errors",
