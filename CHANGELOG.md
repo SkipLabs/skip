@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    (#497, #1854)
 
 ### Fixed
+ - `@skip-adapter/postgres`: handle `TRUNCATE` statements on watched tables via
+   a statement-level `AFTER TRUNCATE` trigger and serialize queued updates
+   (#784, #1805)
  - `@skipruntime/helpers`: clear all active polling timers on
    `PolledExternalService.shutdown()` (#1854)
 
