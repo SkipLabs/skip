@@ -2431,11 +2431,6 @@ fun destroyObstackWithValue<T>(obstack: Obstack, value: T): T {
 }
 
 @debug
-@cpp_extern("SKIP_copy_value_to_Obstack")
-@may_alloc
-private native fun copyValueToObstack<T>(Page, List<T>): List<T>;
-
-@debug
 @cpp_extern("SKIP_switch_to_parent")
 @no_alloc
 private native fun switchToParent(Obstack): Page;
@@ -3231,14 +3226,6 @@ fun withRegionFoldRecHelp<K, T>(
     | None() -> throw exn
     }
   }
-}
-
-@debug
-fun copyValueToParentObstack<T>(saved: Obstack, value: List<T>): List<T> {
-  fromPage = switchToParent(saved);
-  res = copyValueToObstack(fromPage, value);
-  restoreFromParent(saved, fromPage);
-  res
 }
 
 fun runWithResult<T>(
