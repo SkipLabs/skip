@@ -25,7 +25,7 @@ Run `make fmt` then `make check-fmt` locally before pushing, or install the git 
 
 ### Continuous integration
 
-Pull requests are gated by CircleCI (`.circleci/`): `generate_config.sh` dynamically schedules only the jobs affected by the diff (plus reverse dependencies), and `ci/circleci: ci/all-checks` aggregates them as the single required check.
+Pull requests are gated by CircleCI (`.circleci/`): `generate_config.sh` dynamically schedules only the jobs affected by the diff (plus reverse dependencies), and `ci/circleci: ci/all-checks` aggregates them as the single required check. A change confined to test-only paths (each package's `tests/`, plus the paths in its `TEST_ONLY_PATHS`) schedules only the jobs that read them, plus any job that builds what those jobs consume (e.g. `compiler` for skargo's tests). `.circleci/test_generate_config.sh` (run by `make check-sh`) checks the scheduling for a set of example diffs; add a case when you change a routing rule.
 
 GitHub Actions (`.github/workflows/`) complements CircleCI but does not gate
 PRs. Only `actionlint`, `docs` and the docker `check-images` job run on pull
