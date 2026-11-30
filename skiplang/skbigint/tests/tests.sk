@@ -467,4 +467,151 @@ fun ubigintMatchesBigInt(): void {
   };
 }
 
+@test
+fun uint64RoundtripAndBoundaries(): void {
+  boundaryU64s = Array[
+    UInt64::zero,
+    UInt64::one,
+    UInt64::fromInt(2147483647), // 2^31 - 1
+    UInt64::fromInt(2147483648), // 2^31
+    UInt64::fromInt(4294967295), // 2^32 - 1
+    UInt64::fromInt(4294967296), // 2^32
+    UInt64::fromInt(4611686018427387903), // 2^62 - 1
+    UInt64::fromInt(4611686018427387904), // 2^62
+    UInt64::fromInt(Int::max), // 2^63 - 1
+    UInt64::fromInt(Int::min), // 2^63
+    UInt64::max - UInt64::one, // 2^64 - 2
+    UInt64::max, // 2^64 - 1
+  ];
+  boundaryU64s.each(v -> {
+    u = SKBigInt.UBigInt::fromUInt64(v);
+    b = SKBigInt.BigInt::fromUInt64(v);
+    s = v.toString();
+    T.expectEq(u.toString(), s);
+    T.expectEq(b.toString(), s);
+    // Structural equality & hash verify canonical limb representation
+    T.expectEq(u, ubi(s));
+    T.expectEq(u.hash(), ubi(s).hash());
+    T.expectEq(b, bi(s));
+    T.expectEq(b.hash(), bi(s).hash());
+    T.expectEq(b.magnitude(), u);
+    // Round-trip back to UInt64
+    T.expectEq(u.toUInt64(), Some(v));
+    T.expectEq(b.toUInt64(), Some(v));
+    // toInt succeeds iff v <= Int::max (i.e. raw signed Int >= 0)
+    expectedInt = if (v.toInt() >= 0) Some(v.toInt()) else None();
+    T.expectEq(u.toInt(), expectedInt);
+    T.expectEq(b.toInt(), expectedInt);
+  });
+  T.expectEq(
+    SKBigInt.BigInt::fromUInt64(UInt64::max).toString(),
+    "18446744073709551615",
+  );
+  T.expectEq(
+    SKBigInt.UBigInt::fromUInt64(UInt64::max).toString(),
+    "18446744073709551615",
+  );
+}
+
+@test
+fun uint64OverflowAndNegative(): void {
+  // 2^64 = 3 limbs [0, 0, 4] (exercises top-limb > 3 check)
+  pow64 = ubi("18446744073709551616");
+  pow64Plus1 = ubi("18446744073709551617");
+  pow65 = ubi("36893488147419103232");
+  // 2^93 - 1 (max 3-limb value) and 2^93 (4 limbs, exercises size > 3 check)
+  max3Limbs = ubi("2").pow(93).sub(SKBigInt.UBigInt::fromInt(1));
+  pow93 = ubi("2").pow(93);
+  huge = ubi("2").pow(200);
+  Array[pow64, pow64Plus1, pow65, max3Limbs, pow93, huge].each(u -> {
+    T.expectEq(u.toUInt64(), None());
+    T.expectEq(u.toInt(), None());
+  });
+  Array[
+    bi("18446744073709551616"),
+    bi("18446744073709551617"),
+    bi("36893488147419103232"),
+    bi("2").pow(93).sub(SKBigInt.BigInt::fromInt(1)),
+    bi("2").pow(93),
+    bi("2").pow(200),
+  ].each(b -> {
+    T.expectEq(b.toUInt64(), None());
+    T.expectEq(b.toInt(), None());
+  });
+  // Negative BigInts never convert to UInt64
+  Array[
+    bi("-1"),
+    bi("-42"),
+    SKBigInt.BigInt::fromInt(Int::min),
+    bi("-18446744073709551615"),
+    bi("-18446744073709551616"),
+    bi("-2").pow(101),
+  ].each(b -> T.expectEq(b.toUInt64(), None()));
+}
+
+@test
+fun bigIntToIntBoundaries(): void {
+  // Valid signed Int values round-trip cleanly
+  validInts = Array[
+    0,
+    1,
+    -1,
+    42,
+    -42,
+    2147483647, // 2^31 - 1
+    -2147483647,
+    2147483648, // 2^31
+    -2147483648,
+    4611686018427387903, // 2^62 - 1
+    -4611686018427387903,
+    4611686018427387904, // 2^62
+    -4611686018427387904,
+    Int::max - 1,
+    Int::max,
+    Int::min + 1,
+    Int::min,
+  ];
+  validInts.each(n -> {
+    T.expectEq(SKBigInt.BigInt::fromInt(n).toInt(), Some(n));
+    if (n >= 0) {
+      T.expectEq(SKBigInt.UBigInt::fromInt(n).toInt(), Some(n));
+    };
+  });
+  // Exact boundary checks from decimal strings as well
+  T.expectEq(bi("-9223372036854775808").toInt(), Some(Int::min));
+  T.expectEq(bi("-9223372036854775807").toInt(), Some(Int::min + 1));
+  T.expectEq(bi("9223372036854775807").toInt(), Some(Int::max));
+  // Out-of-range boundaries
+  T.expectEq(bi("-9223372036854775809").toInt(), None()); // Int::min - 1
+  T.expectEq(bi("9223372036854775808").toInt(), None()); // Int::max + 1
+  T.expectEq(bi("-18446744073709551615").toInt(), None()); // -(2^64 - 1)
+  T.expectEq(bi("-18446744073709551616").toInt(), None()); // -2^64
+  T.expectEq(bi("18446744073709551615").toInt(), None()); // 2^64 - 1
+  T.expectEq(bi("18446744073709551616").toInt(), None()); // 2^64
+  T.expectEq(bi("-1").mul(bi("2").pow(100)).toInt(), None());
+  // UBigInt::toInt boundary around Int::max / 2^63
+  T.expectEq(ubi("9223372036854775807").toInt(), Some(Int::max));
+  T.expectEq(ubi("9223372036854775808").toInt(), None());
+}
+
+@test
+fun uint64ArithmeticInterop(): void {
+  uMax = SKBigInt.UBigInt::fromUInt64(UInt64::max);
+  uOne = SKBigInt.UBigInt::fromInt(1);
+  uPow64 = uMax.add(uOne);
+  T.expectEq(uPow64, ubi("2").pow(64));
+  T.expectEq(uPow64.toString(), "18446744073709551616");
+  T.expectEq(uPow64.toUInt64(), None());
+  T.expectEq(uPow64.sub(uOne).toUInt64(), Some(UInt64::max));
+
+  bMax = SKBigInt.BigInt::fromUInt64(UInt64::max);
+  bOne = SKBigInt.BigInt::fromInt(1);
+  bPow64 = bMax.add(bOne);
+  T.expectEq(bPow64, bi("2").pow(64));
+  T.expectEq(bPow64.toUInt64(), None());
+  T.expectEq(bPow64.sub(bOne).toUInt64(), Some(UInt64::max));
+  T.expectEq(bMax.neg().toUInt64(), None());
+  T.expectEq(bMax.neg().abs().toUInt64(), Some(UInt64::max));
+}
+
 module end;

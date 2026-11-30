@@ -57,6 +57,15 @@ value class BigInt private (
     }
   }
 
+  /** The BigInt equal to the unsigned 64-bit integer v. */
+  static fun fromUInt64(v: UInt64): BigInt {
+    if (v == UInt64::zero) {
+      static::zero
+    } else {
+      static::make(false, UBigInt::fromUInt64(v))
+    }
+  }
+
   /**
    * Parses "-?[0-9]+" into a BigInt. Returns None() if s is invalid.
    * The result is normalized ("007" -> 7, "-0" -> 0).
@@ -84,6 +93,40 @@ value class BigInt private (
       parse(bs, 0, n, base) match {
       | Some(limbs) -> Some(static::make(false, UBigInt::make(limbs)))
       | None() -> None()
+      }
+    }
+  }
+
+  /**
+   * Converts this BigInt to a UInt64, or None() if it is negative or exceeds
+   * UInt64::max (2^64 - 1).
+   */
+  fun toUInt64(): ?UInt64 {
+    if (this.negative) {
+      None()
+    } else {
+      this.mag.toUInt64()
+    }
+  }
+
+  /**
+   * Converts this BigInt to a signed Int, or None() if it is outside
+   * [Int::min, Int::max].
+   */
+  fun toInt(): ?Int {
+    this.mag.toUInt64() match {
+    | None() -> None()
+    | Some(u) ->
+      n = u.toInt();
+      if (!this.negative) {
+        if (n >= 0) Some(n) else None()
+      } else if (n == Int::min) {
+        // -2^63 == Int::min (magnitude 2^63 cannot be negated as signed Int)
+        Some(Int::min)
+      } else if (n > 0) {
+        Some(-n)
+      } else {
+        None()
       }
     }
   }

@@ -194,7 +194,7 @@ Add to `Skargo.toml` via `{ path = "../<pkg>" }`:
 | --- | --- | --- |
 | `sktest` | `SKTest` | Standard unit test harness (`@test`, `expectEq`/`expectNe`/`expectTrue`/`expectFalse`/`expectThrow`, parallel runner, JUnit XML). |
 | `skjson` | `SKJSON` | Compact, `Orderable`, schema-typed `CJSON` for SKStore/SQL (`SKJSON.decode(s, internFields)`, `toJSON()`, `toType()`, `flatten`, `pathMatch`). |
-| `skbigint` | `SKBigInt` | Pure-Skip arbitrary-precision `BigInt` / `UBigInt` (`fromInt`, `fromString`, `fromStringRadix`, `add`, `sub`, `mul`, `div`, `mod`, `divMod`, `pow`, `gcd`). **Uses named methods (`add`/`sub`/…), not `+`/`-` operators.** |
+| `skbigint` | `SKBigInt` | Pure-Skip arbitrary-precision `BigInt` / `UBigInt` (`fromInt`, `fromUInt64`, `fromString`, `fromStringRadix`, `toInt`, `toUInt64`, `add`, `sub`, `mul`, `div`, `mod`, `divMod`, `pow`, `gcd`). **Uses named methods (`add`/`sub`/…), not `+`/`-` operators.** |
 | `skdate` | `SKDate` | Calendar/date/time/timezone (`Date`, `Time`, `Calendar`, `TimeZone`, `SKDate.utc`, `format`, `parseFullDate`). |
 | `cli` | `Cli` | Builder CLI parser (`Cli.Command`, `Cli.Arg::string/int/bool`, `.help()`, `.runtimeArgs()`, `.parseArgs()`). |
 | `toml` | `TOML` | TOML v1.0.0 decoder (`TOML.decode(s): TOML.Table`, `expect*`, `get*`/`maybeGet*`). Decoder-only. |

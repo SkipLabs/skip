@@ -31,6 +31,11 @@ value class UBigInt private (
     static::make(limbsOfInt(v))
   }
 
+  /** The UBigInt equal to the unsigned 64-bit integer v. */
+  static fun fromUInt64(v: UInt64): UBigInt {
+    static::make(limbsOfUInt64(v))
+  }
+
   /**
    * Parses "[0-9]+" into a UBigInt. Returns None() if s is empty or contains a
    * non-digit. The result is normalized ("007" -> 7).
@@ -48,6 +53,27 @@ value class UBigInt private (
   static fun fromStringRadix(s: String, base: Int): ?UBigInt {
     parse(s.bytes(), 0, s.length(), base) match {
     | Some(limbs) -> Some(static::make(limbs))
+    | None() -> None()
+    }
+  }
+
+  /**
+   * Converts this UBigInt to a UInt64, or None() if it exceeds UInt64::max
+   * (2^64 - 1).
+   */
+  fun toUInt64(): ?UInt64 {
+    limbsToUInt64(this.limbs)
+  }
+
+  /**
+   * Converts this UBigInt to a signed Int, or None() if it exceeds Int::max
+   * (2^63 - 1).
+   */
+  fun toInt(): ?Int {
+    this.toUInt64() match {
+    | Some(u) ->
+      n = u.toInt();
+      if (n >= 0) Some(n) else None()
     | None() -> None()
     }
   }

@@ -67,6 +67,51 @@ fun limbsOfInt(v: Int): Array<UInt32> {
 }
 
 /**
+ * Magnitude limbs of an unsigned 64-bit integer v. v < 2^64 fits in at most
+ * 3 limbs of 31 bits (bits 0..30, 31..61, 62..63; top limb in 0..3).
+ */
+fun limbsOfUInt64(v: UInt64): Array<UInt32> {
+  x = v.toInt();
+  if (x == 0) {
+    Array[]
+  } else {
+    l0 = x.and(kLimbMask);
+    l1 = x.ushr(kLimbBits).and(kLimbMask);
+    l2 = x.ushr(2 * kLimbBits); // 0..3
+    if (l2 != 0) {
+      Array[UInt32::truncate(l0), UInt32::truncate(l1), UInt32::truncate(l2)]
+    } else if (l1 != 0) {
+      Array[UInt32::truncate(l0), UInt32::truncate(l1)]
+    } else {
+      Array[UInt32::truncate(l0)]
+    }
+  }
+}
+
+/**
+ * Converts a canonical magnitude to a UInt64, or None() if it exceeds
+ * UInt64::max (2^64 - 1).
+ */
+fun limbsToUInt64(limbs: Array<UInt32>): ?UInt64 {
+  limbs.size() match {
+  | 0 -> Some(UInt64::zero)
+  | 1 -> Some(UInt64::fromInt(limbs[0].toInt()))
+  | 2 ->
+    Some(UInt64::fromInt(limbs[0].toInt().or(limbs[1].toInt().shl(kLimbBits))))
+  | 3 ->
+    hi = limbs[2].toInt();
+    if (hi > 3) {
+      None()
+    } else {
+      lo = limbs[0].toInt();
+      mid = limbs[1].toInt();
+      Some(UInt64::fromInt(lo.or(mid.shl(kLimbBits)).or(hi.shl(2 * kLimbBits))))
+    }
+  | _ -> None()
+  }
+}
+
+/**
  * Returns `a` without trailing zero limbs (the canonical form). If nothing
  * changes, returns `a` itself.
  */
