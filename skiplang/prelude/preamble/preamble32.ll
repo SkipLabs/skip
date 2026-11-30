@@ -31,8 +31,15 @@ declare void @__cxa_end_catch()
 
 ; Obstack
 
-declare noalias align 8 ptr @SKIP_Obstack_alloc(i32) nofree
-declare noalias align 8 ptr @SKIP_Obstack_calloc(i32) nofree
+; Note: allocsize(0) on wasm32 requires the 32-bit lowerObject allocation-size
+; fix (#1876) to land in the bootstrap compiler first (otherwise old stage0 skc
+; under-allocates objects with numFieldBits in (64k, 64k+32] by 4 bytes and
+; LLVM DSE deletes the vtable store when the 64-bit gap-zeroing store goes OOB;
+; see #1450).
+; On 32-bit, offsetof(sk_obstack_t, user_data) == 20 (4 mod 8) and sk_malloc
+; uses 4-byte minimum alignment, so returned pointers are align 4 (not align 8).
+declare noalias align 4 ptr @SKIP_Obstack_alloc(i32) memory(inaccessiblemem: readwrite) nofree
+declare noalias align 4 ptr @SKIP_Obstack_calloc(i32) memory(inaccessiblemem: readwrite) nofree
 define linkonce_odr void @SKIP_Obstack_vectorUnsafeSet(ptr %arr, ptr %x) alwaysinline nounwind uwtable {
   store ptr %x, ptr %arr
   ret void
