@@ -3345,6 +3345,42 @@ private fun incrementalBodyCapture(): void {
   }
 }
 
+private fun wasmExportArgsTest(): void {
+  // Deduplicates across @wasm_export/@export and runtime symbols, and omits
+  // dead/Skip-annotated symbols from the hardcoded runtime list.
+  args = wasmExportArgs(
+    Array["SKIP_call0", "SKIP_initializeSkip", "SKIP_call0", "my_custom"],
+  );
+  T.expectEq(args.size(), SortedSet::createFromItems(args).size());
+  argSet = SortedSet::createFromItems(args);
+  T.expectTrue(argSet.contains("-export=__heap_base"));
+  T.expectTrue(argSet.contains("-export=SKIP_initializeSkip"));
+  T.expectTrue(argSet.contains("-export=skip_main"));
+  T.expectTrue(argSet.contains("-export=SKIP_Obstack_alloc"));
+  T.expectTrue(argSet.contains("-export=SKIP_new_Obstack"));
+  T.expectTrue(argSet.contains("-export=SKIP_destroy_Obstack"));
+  T.expectTrue(argSet.contains("-export=sk_string_create"));
+  T.expectTrue(argSet.contains("-export=SKIP_String_byteSize"));
+  T.expectTrue(argSet.contains("-export=SKIP_skstore_init"));
+  T.expectTrue(argSet.contains("-export=SKIP_skstore_end_of_init"));
+  T.expectTrue(argSet.contains("-export=SKIP_get_persistent_size"));
+  T.expectTrue(argSet.contains("-export=SKIP_get_version"));
+  T.expectTrue(argSet.contains("-export=sk_pop_dirty_page"));
+  T.expectTrue(argSet.contains("-export=SKIP_call0"));
+  T.expectTrue(argSet.contains("-export=my_custom"));
+
+  // Without Skip-provided exports, only the runtime symbols (plus skip_main)
+  // are exported (no dead JS roots or hardcoded Skip functions).
+  runtimeOnly = SortedSet::createFromItems(wasmExportArgs(Array[]));
+  T.expectTrue(runtimeOnly.contains("-export=skip_main"));
+  T.expectFalse(runtimeOnly.contains("-export=getVersion"));
+  T.expectFalse(runtimeOnly.contains("-export=SKIP_call0"));
+  T.expectFalse(runtimeOnly.contains("-export=SKIP_throw_EndOfFile"));
+  T.expectFalse(runtimeOnly.contains("-export=getCompositeName"));
+  T.expectFalse(runtimeOnly.contains("-export=SKIP_init_jsroots"));
+  T.expectFalse(runtimeOnly.contains("-export=SKIP_tracked_call"));
+}
+
 untracked fun main(): void {
   tests = mutable Map[];
   tests.set(
@@ -3446,6 +3482,7 @@ untracked fun main(): void {
         name => "allow_module_private_access",
         func => () ~> allowModulePrivateAccess(),
       },
+      T.Test{name => "wasm_export_args", func => () ~> wasmExportArgsTest()},
     ],
   );
 
