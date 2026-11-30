@@ -320,16 +320,6 @@ typedef char* Contexts;
 typedef char* ContextsWithActions;
 typedef char* Fork;
 
-#ifdef SKIP64
-// Legacy two-pointer return type kept only for stage0 bootstrap IR compiled
-// before #1389 (`SKIP_context_sync`, `SKIP_context_sync_no_lock`,
-// `SKIP_check_fork_context`). Remove after the next bootstrap bump.
-typedef struct {
-  Contexts contexts;
-  void* actions;
-} sk_contexts_with_actions_t;
-#endif
-
 #ifndef __cplusplus
 int(memcmp)(const void* ptr1, const void* ptr2, size_t num);
 void*(memcpy)(void* restrict dst, const void* restrict src, size_t n);
@@ -376,9 +366,6 @@ Contexts sk_context_sync_prepare(uint64_t txTime, Contexts old_contexts,
                                  Fork fork, char** out_rtmp);
 Contexts sk_context_sync_commit(Contexts contexts, Contexts old_contexts,
                                 Contexts resolved_contexts, uint32_t sync);
-#ifdef SKIP64
-sk_contexts_with_actions_t SKIP_check_fork_context(Contexts, Fork, Context);
-#endif
 uint32_t SKIP_has_fork_context(Contexts, Fork);
 
 #ifdef SKIP64

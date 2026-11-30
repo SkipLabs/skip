@@ -31,7 +31,6 @@ CFILES=\
 
 NATIVE_FILES=\
 	consts.c \
-	context_sync_legacy.c \
 	palloc.c \
 	posix.c
 
