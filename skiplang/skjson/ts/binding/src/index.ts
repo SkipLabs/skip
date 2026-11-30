@@ -80,7 +80,7 @@ export type DepSafe =
   | symbol
   | Managed
   | readonly (DepSafe | Json | null)[]
-  | { readonly [key: string]: DepSafe | Json | null };
+  | { readonly [key: string]: DepSafe | Json | null | undefined };
 
 function isSkManagedDeepFrozen(
   value: unknown,
@@ -148,7 +148,12 @@ function cloneJsonValue<T>(value: T, seen = new Set<object>()): T {
       ) as Record<string, unknown>;
       for (const [k, v] of Object.entries(value)) {
         if (v !== undefined) {
-          copy[k] = cloneJsonValue(v, seen);
+          Object.defineProperty(copy, k, {
+            value: cloneJsonValue(v, seen),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
       }
       return copy as T;

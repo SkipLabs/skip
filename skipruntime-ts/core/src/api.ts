@@ -387,6 +387,10 @@ export interface Context {
   /**
    * Create a lazy reactive collection.
    *
+   * @remarks
+   * As with {@link EagerCollection.map} and {@link EagerCollection.reduce}, `params` must be {@link DepSafe}: primitive values, Skip-managed collections, or plain JSON objects/arrays (which are automatically deep-cloned and deep-frozen when captured).
+   * For non-plain objects (such as class instances), call {@link deepFreeze} before passing them.
+   *
    * @typeParam K - Type of keys / inputs.
    * @typeParam V - Type of values / outputs.
    * @typeParam Params - Types of additional parameters passed to `compute`.

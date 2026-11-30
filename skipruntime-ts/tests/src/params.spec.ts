@@ -127,6 +127,21 @@ class ParamReducer implements Reducer<string, string> {
   }
 }
 
+class OptionalConfigMapper implements Mapper<string, string, string, string> {
+  constructor(
+    readonly config: {
+      readonly groupIds: readonly string[];
+      readonly prefix?: string;
+    },
+  ) {}
+
+  mapEntry(key: string, values: Values<string>): Iterable<[string, string]> {
+    const v = values.getUnique();
+    const p = this.config.prefix ?? "";
+    return this.config.groupIds.includes(v) ? [[key, `${p}${v}`]] : [];
+  }
+}
+
 describe("Mapper and Reducer parameter cloning/freezing", () => {
   it("auto-clones and deep-freezes mutable array parameters passed to map()", () => {
     const { collection, registeredMappers, toBinding } = makeCollection();
@@ -278,5 +293,123 @@ describe("Mapper and Reducer parameter cloning/freezing", () => {
         registeredMappers[1]!,
       ),
     ).toEqual(1);
+  });
+
+  it("auto-clones and deep-freezes mutable parameters passed to reduce()", () => {
+    const { collection, registeredReducers, toBinding } = makeCollection();
+    const prefixes = ["p1"];
+    const meta = { sep: "|" };
+
+    collection.reduce(ParamReducer, prefixes, meta);
+
+    prefixes.push("p2");
+    meta.sep = "!";
+
+    const reducer = toBinding.handles.get(registeredReducers[0]!)
+      .object as ParamReducer;
+    expect(reducer.prefixes).toEqual(["p1"]);
+    expect(Object.isFrozen(reducer.prefixes)).toEqual(true);
+    expect(reducer.meta).toEqual({ sep: "|" });
+    expect(Object.isFrozen(reducer.meta)).toEqual(true);
+  });
+
+  it("accepts plain object params with optional/undefined properties", () => {
+    const { collection, registeredMappers, toBinding } = makeCollection();
+    const groupIds = ["g1"];
+
+    collection.map(OptionalConfigMapper, { groupIds, prefix: undefined });
+    groupIds.push("g2");
+
+    const mapper = toBinding.handles.get(registeredMappers[0]!)
+      .object as OptionalConfigMapper;
+    expect(mapper.config).toEqual({ groupIds: ["g1"] });
+    expect("prefix" in mapper.config).toEqual(false);
+    expect(Object.isFrozen(mapper.config)).toEqual(true);
+  });
+
+  it("preserves own __proto__ keys without prototype pollution and handles null-prototype objects", () => {
+    const withProto = JSON.parse(
+      '{"__proto__": {"admin": true}, "ok": 1}',
+    ) as Record<string, unknown>;
+    const cloned = checkOrCloneParam(withProto);
+
+    expect(Object.getPrototypeOf(cloned)).toEqual(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(cloned, "__proto__")).toEqual(
+      true,
+    );
+    expect(cloned["__proto__"]).toEqual({ admin: true });
+    expect(cloned["admin"]).toEqual(undefined);
+    expect(Object.isFrozen(cloned)).toEqual(true);
+    expect(Object.isFrozen(cloned["__proto__"])).toEqual(true);
+
+    const nullProto = Object.create(null) as Record<string, unknown>;
+    nullProto["a"] = [1, 2];
+    const clonedNullProto = checkOrCloneParam(nullProto);
+    expect(Object.getPrototypeOf(clonedNullProto)).toEqual(null);
+    expect(clonedNullProto["a"]).toEqual([1, 2]);
+    expect(Object.isFrozen(clonedNullProto)).toEqual(true);
+    expect(Object.isFrozen(clonedNullProto["a"])).toEqual(true);
+  });
+
+  it("snapshots getter properties and isolates from subsequent state changes", () => {
+    let current = "initial";
+    const obj = {
+      get label() {
+        return current;
+      },
+    };
+    const cloned = checkOrCloneParam(obj);
+    current = "mutated";
+
+    expect(cloned.label).toEqual("initial");
+    expect(Object.isFrozen(cloned)).toEqual(true);
+  });
+
+  it("rejects built-in non-plain objects (Date, Map, Set, Uint8Array) top-level and nested", () => {
+    for (const nonPlain of [
+      new Date(),
+      new Map([["a", 1]]),
+      new Set([1, 2]),
+      new Uint8Array([1, 2]),
+    ]) {
+      expect(() => checkOrCloneParam(nonPlain)).toThrow(/deepFreeze/);
+      expect(() => checkOrCloneParam({ nested: nonPlain })).toThrow(
+        /deepFreeze/,
+      );
+    }
+  });
+
+  it("rejects functions, undefined, and circular arrays while accepting primitives and DAGs", () => {
+    expect(() => checkOrCloneParam(undefined)).toThrow(/cannot be deep-frozen/);
+    expect(() => checkOrCloneParam(() => 1)).toThrow(/cannot be deep-frozen/);
+    expect(() => checkOrCloneParam([1, undefined])).toThrow(
+      /cannot be deep-frozen/,
+    );
+    expect(() => checkOrCloneParam({ fn: () => 1 })).toThrow(
+      /cannot be deep-frozen/,
+    );
+
+    const cyclicArr: unknown[] = [];
+    cyclicArr.push(cyclicArr);
+    expect(() => checkOrCloneParam(cyclicArr)).toThrow(/circular/i);
+
+    const shared = { x: 1 };
+    const dag = checkOrCloneParam({ a: shared, b: shared });
+    shared.x = 2;
+    expect(dag).toEqual({ a: { x: 1 }, b: { x: 1 } });
+
+    const sym = Symbol("k");
+    expect(checkOrCloneParam(42n)).toEqual(42n);
+    expect(checkOrCloneParam(sym)).toEqual(sym);
+    expect(checkOrCloneParam(null)).toEqual(null);
+  });
+
+  it("keeps Skip-managed collections by reference when passed directly or nested", () => {
+    const { collection } = makeCollection();
+    expect(checkOrCloneParam(collection) === collection).toEqual(true);
+    const wrapped = checkOrCloneParam({ coll: collection, ids: ["a"] });
+    expect(wrapped.coll === collection).toEqual(true);
+    expect(Object.isFrozen(wrapped)).toEqual(true);
+    expect(Object.isFrozen(wrapped.ids)).toEqual(true);
   });
 });
