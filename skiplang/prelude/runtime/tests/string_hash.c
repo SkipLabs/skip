@@ -79,8 +79,11 @@ enum Status s2d_n(const char* buffer, const int len, double* result) {
   __builtin_trap();
 }
 
+// Skip strings allocated by the obstack or emitted statically are always
+// aligned to at least sk_class_inst_t (8 bytes on 64-bit) so SKIP_is_string's
+// vtable-slot load is aligned under UBSan.
 typedef struct {
-  sk_string_t header;
+  _Alignas(sk_class_inst_t) sk_string_t header;
   char data[256];
 } test_string_t;
 
