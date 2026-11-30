@@ -826,17 +826,26 @@ fun expr(o: mutable BufferedPrinter.Out, e: SkipAst.Expr): void {
     o.out("(");
     array(expr, o, el);
     o.out(")")
-  | SkipAst.Try(e2, mbl) ->
+  | SkipAst.Try(e2, mbl_opt, fin_opt) ->
     o.out("try {");
     expr(o, e2);
     o.newline();
     o.out("}");
     o.newline();
-    o.out("catch {");
-    for (mb in mbl) match_branch(o, mb);
-    o.newline();
-    o.out("}");
-    o.newline()
+    mbl_opt.each(mbl -> {
+      o.out("catch {");
+      for (mb in mbl) match_branch(o, mb);
+      o.newline();
+      o.out("}");
+      o.newline()
+    });
+    fin_opt.each(fin -> {
+      o.out("finally {");
+      expr(o, fin);
+      o.newline();
+      o.out("}");
+      o.newline()
+    })
   | SkipAst.Bind(lv, rvalue, e2) ->
     lvalue(o, lv);
     o.out(" = ");

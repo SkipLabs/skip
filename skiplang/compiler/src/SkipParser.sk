@@ -3151,18 +3151,70 @@ mutable class SkipParser{
     }
   }
 
+  // finally-clause:
+  //    finally  block
+  mutable fun parseFinallyClause(): ParseTree {
+    start = this.mark();
+    invariant(
+      this.peekPredefinedName(PredefinedName.finally),
+      "Expected 'finally'",
+    );
+    finallyKeyword = this.eatTree(TokenKind.NONTYPE_IDENTIFIER());
+    body = this.parseBlock();
+    ParseTree.FinallyClauseTree{
+      range => this.createRange(start),
+      finallyKeyword,
+      body,
+    };
+  }
+
   // try-expression:
-  //    try  block  catch  pattern-branch-block
+  //    try  block  catch  pattern-branch-block  finally-clause-opt
+  //    try  block  finally-clause
   mutable fun parseTryExpression(): ParseTree {
     start = this.mark();
     tryKeyword = this.eatTree(TokenKind.TRY());
     body = this.parseBlock();
-    catchClause = this.parseCatchClause();
+    (catchClause, finallyClause) = if (this.peekKind(TokenKind.CATCH())) {
+      catchClause = this.parseCatchClause();
+      finallyClause = if (this.peekPredefinedName(PredefinedName.finally)) {
+        this.parseFinallyClause()
+      } else {
+        this.createEmptyTreeBefore()
+      };
+      (catchClause, finallyClause)
+    } else if (this.peekPredefinedName(PredefinedName.finally)) {
+      (this.createEmptyTreeBefore(), this.parseFinallyClause())
+    } else {
+      (
+        this.errorResult(
+          errorExpectedCatchOrFinally,
+          "Expected 'catch' or 'finally'",
+        ),
+        this.createEmptyTreeBefore(),
+      )
+    };
+    if (!finallyClause.isEmpty()) {
+      if (this.peekKind(TokenKind.CATCH())) {
+        this.addErrorAtCurrent(
+          errorCatchAfterFinally,
+          "'catch' clause must come before 'finally' clause",
+        );
+        _ = this.parseCatchClause();
+      } else if (this.peekPredefinedName(PredefinedName.finally)) {
+        this.addErrorAtCurrent(
+          errorDuplicateFinally,
+          "Duplicate 'finally' clause",
+        );
+        _ = this.parseFinallyClause();
+      }
+    };
     ParseTree.TryExpressionTree{
       range => this.createRange(start),
       tryKeyword,
       body,
       catchClause,
+      finallyClause,
     };
   }
 
@@ -5745,5 +5797,8 @@ const errorExpectedLogArguments: Int = 194;
 const errorTooManyLogArguments: Int = 195;
 const errorInvalidEnvMacroArgument: Int = 196;
 const errorIsAsOrPatternRequiresParens: Int = 197;
+const errorExpectedCatchOrFinally: Int = 198;
+const errorCatchAfterFinally: Int = 199;
+const errorDuplicateFinally: Int = 200;
 
 module end;

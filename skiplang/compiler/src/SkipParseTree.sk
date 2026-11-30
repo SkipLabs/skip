@@ -758,6 +758,43 @@ class CatchClauseTree{
   }
 }
 
+class FinallyClauseTree{
+  finallyKeyword: ParseTree.ParseTree,
+  body: ParseTree.ParseTree,
+} extends ParseTree.ParseTree {
+  fun getNamedFields(): List<(String, ParseTree.ParseTree)> {
+    List<(String, ParseTree.ParseTree)>[
+      ("finallyKeyword", this.finallyKeyword),
+      ("body", this.body),
+    ];
+  }
+
+  fun getKind(): String {
+    "FinallyClause";
+  }
+
+  fun getChildren(): mutable Iterator<ParseTree.ParseTree> {
+    yield this.finallyKeyword;
+    yield this.body;
+    yield break;
+  }
+
+  fun transform(
+    codemod: mutable CodeMod,
+  ): (ParseTree.ParseTree, Vector<Subst>) {
+    tx_finallyKeyword = codemod.transform(this.finallyKeyword);
+    tx_body = codemod.transform(this.body);
+    (
+      FinallyClauseTree{
+        range => this.range,
+        finallyKeyword => tx_finallyKeyword.i0,
+        body => tx_body.i0,
+      },
+      Vector[tx_finallyKeyword.i1, tx_body.i1].flatten(),
+    );
+  }
+}
+
 class ChildClassTree{
   extension: ParseTree.ParseTree,
   annotations: ParseTree.ParseTree,
@@ -4262,12 +4299,14 @@ class TryExpressionTree{
   tryKeyword: ParseTree.ParseTree,
   body: ParseTree.ParseTree,
   catchClause: ParseTree.ParseTree,
+  finallyClause: ParseTree.ParseTree,
 } extends ParseTree.ParseTree {
   fun getNamedFields(): List<(String, ParseTree.ParseTree)> {
     List<(String, ParseTree.ParseTree)>[
       ("tryKeyword", this.tryKeyword),
       ("body", this.body),
       ("catchClause", this.catchClause),
+      ("finallyClause", this.finallyClause),
     ];
   }
 
@@ -4279,6 +4318,7 @@ class TryExpressionTree{
     yield this.tryKeyword;
     yield this.body;
     yield this.catchClause;
+    yield this.finallyClause;
     yield break;
   }
 
@@ -4288,14 +4328,21 @@ class TryExpressionTree{
     tx_tryKeyword = codemod.transform(this.tryKeyword);
     tx_body = codemod.transform(this.body);
     tx_catchClause = codemod.transform(this.catchClause);
+    tx_finallyClause = codemod.transform(this.finallyClause);
     (
       TryExpressionTree{
         range => this.range,
         tryKeyword => tx_tryKeyword.i0,
         body => tx_body.i0,
         catchClause => tx_catchClause.i0,
+        finallyClause => tx_finallyClause.i0,
       },
-      Vector[tx_tryKeyword.i1, tx_body.i1, tx_catchClause.i1].flatten(),
+      Vector[
+        tx_tryKeyword.i1,
+        tx_body.i1,
+        tx_catchClause.i1,
+        tx_finallyClause.i1,
+      ].flatten(),
     );
   }
 }

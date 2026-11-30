@@ -2865,6 +2865,92 @@ fun annotate_lambda_return(l: N.Expr, t: N.Type_): N.Expr {
   }
 }
 
+fun lambda_captured(l: N.Expr): SMap<FileRange> {
+  l match {
+  | (_, N.Lambda(_, _, captured, _, _)) -> captured
+  | _ -> invariant_violation("Invalid lambda in try/catch implementation.")
+  }
+}
+
+fun make_vtry_call(pos: FileRange, f: N.Expr, on_error: N.Expr): N.Expr {
+  (
+    pos,
+    N.Call(
+      None(),
+      (pos, N.Var((pos, "vtry"))),
+      Array[],
+      Positional(Array[(0, f), (1, on_error)]),
+    ),
+  )
+}
+
+fun make_try_finally(
+  next_id: () -> Int,
+  pos: FileRange,
+  body_lam: N.Expr,
+  fin_lam: N.Expr,
+): N.Expr {
+  fin_pos = fin_lam.i0;
+  fin_var = sk_new_var_name(next_id, fin_pos);
+  exn_var = sk_new_var_name(next_id, fin_pos);
+  res_var = sk_new_var_name(next_id, pos);
+  mods = N.Tfun_modifiers{purity => N.Fmutable(), tracking => N.Ftracked()};
+  call_fin = (
+    fin_pos,
+    N.Call(None(), (fin_pos, N.Var(fin_var)), Array[], Positional(Array[])),
+  );
+  on_error = (
+    fin_pos,
+    N.Lambda(
+      mods,
+      Positional(Array[(exn_var, None())]),
+      SortedMap[fin_var.i1 => fin_pos],
+      (fin_pos, N.Seq(call_fin, (fin_pos, N.Throw((fin_pos, N.Var(exn_var)))))),
+      None(),
+    ),
+  );
+  vtry_call = make_vtry_call(pos, body_lam, on_error);
+  (
+    pos,
+    N.Bind(
+      fin_var,
+      fin_lam,
+      (
+        pos,
+        N.Bind(
+          res_var,
+          vtry_call,
+          (fin_pos, N.Seq(call_fin, (pos, N.Var(res_var)))),
+        ),
+      ),
+    ),
+  )
+}
+
+fun can_annotate_try_type(ty: N.Type_): Bool {
+  ty.i1 match {
+  | N.Tanything()
+  | N.Tfrozen _
+  | N.TnonNullable _
+  | N.Tparam _ ->
+    true
+  | N.Tvar _
+  | N.Tlambda _ ->
+    false
+  | N.Tapply(_, _, tyl)
+  | N.Tpromoted(_, _, _, _, _, tyl) ->
+    tyl.all(can_annotate_try_type)
+  | N.Tawaitable(_, inner)
+  | N.Tdefault(inner)
+  | N.Tnamed(_, inner) ->
+    can_annotate_try_type(inner)
+  | N.Tfun(_, _, _, params, rty) ->
+    params.all(can_annotate_try_type) && can_annotate_try_type(rty)
+  | N.Tset(_, _, _, inter) ->
+    inter.all(elt -> elt.targs.all(can_annotate_try_type))
+  }
+}
+
 fun expr_try(
   context: mutable SKStore.Context,
   next_id: () -> Int,
@@ -2872,33 +2958,44 @@ fun expr_try(
   acc: TUtils.Acc,
   pos: FileRange,
   l1: N.Expr,
-  l2: N.Expr,
+  l2_opt: ?N.Expr,
+  l3_opt: ?N.Expr,
   e_ty: N.Type_,
 ): (TUtils.Acc, TAst.Expr) {
-  // If the computed type for the try { ... } catch { ... } expression is not an
-  // unconstrained type var, annotate the type of the lambda bodies to help the
-  // typing of the replacement `vtry(l1, l2)`.
-  e_ty match {
-  | (_, N.Tvar _) -> void
-  | _ ->
+  // If the computed type for the try expression contains no unresolved tvars
+  // or internal Tlambda nodes, annotate the lambda bodies to help typing the
+  // replacement `vtry(...)` call(s).
+  should_annotate = can_annotate_try_type(e_ty);
+  if (should_annotate) {
     !l1 = annotate_lambda_return(l1, e_ty);
-    !l2 = annotate_lambda_return(l2, e_ty)
+    !l2_opt = l2_opt.map(l2 -> annotate_lambda_return(l2, e_ty))
   };
-  expr(
-    context,
-    next_id,
-    env,
-    acc,
-    (
+  desugared = (l2_opt, l3_opt) match {
+  | (Some(l2), None()) -> make_vtry_call(pos, l1, l2)
+  | (None(), Some(l3)) -> make_try_finally(next_id, pos, l1, l3)
+  | (Some(l2), Some(l3)) ->
+    mods = N.Tfun_modifiers{purity => N.Fmutable(), tracking => N.Ftracked()};
+    inner_vtry = make_vtry_call(pos, l1, l2);
+    inner_body = if (should_annotate) {
+      (pos, N.Annotated(inner_vtry, e_ty))
+    } else {
+      inner_vtry
+    };
+    inner_lam = (
       pos,
-      N.Call(
+      N.Lambda(
+        mods,
+        Positional(Array[]),
+        lambda_captured(l1).merge(lambda_captured(l2)),
+        inner_body,
         None(),
-        (pos, N.Var((pos, "vtry"))),
-        Array[],
-        Positional(Array[(0, l1), (1, l2)]),
       ),
-    ),
-  )
+    );
+    make_try_finally(next_id, pos, inner_lam, l3)
+  | (None(), None()) ->
+    invariant_violation("Try expression must have catch or finally.")
+  };
+  expr(context, next_id, env, acc, desugared)
 }
 
 fun expr_(
@@ -3501,26 +3598,53 @@ fun expr_(
       check_exhaustive_match(context, next_id, env, acc2, pos, e_ty, mbl1)
     };
     (acc2, (rty1, e2))
-  | N.Try(match_expr, mbl, l1, l2) ->
-    // First, type the actual `try { ... } catch { ... }`.
+  | N.Try(match_expr, mbl_opt, fin_opt, l1, l2_opt, l3_opt) ->
+    // First, type the actual `try { ... } [catch { ... }] [finally { ... }]`.
     (acc1, e1) = expr(context, next_id, env, acc, match_expr);
     e_ty = TAstUtils.get_type(e1);
-    pat_ty = TUtils.make_texn(pos, Ast.Vplus());
-    (acc2, mbl1, e_ty1) = match_branch_list(
-      context,
-      next_id,
-      pat_ty,
-      e_ty,
-      env,
-      acc1,
-      mbl,
-    );
-    if (env.check_exhaustive_match) {
-      check_exhaustive_try(context, next_id, env, acc2, pos, mbl1)
+    (acc2, e_ty1) = mbl_opt match {
+    | None() -> (acc1, e_ty)
+    | Some(mbl) ->
+      pat_ty = TUtils.make_texn(pos, Ast.Vplus());
+      (acc_m, mbl1, e_ty_m) = match_branch_list(
+        context,
+        next_id,
+        pat_ty,
+        e_ty,
+        env,
+        acc1,
+        mbl,
+      );
+      if (env.check_exhaustive_match) {
+        check_exhaustive_try(context, next_id, env, acc_m, pos, mbl1)
+      };
+      (acc_m, e_ty_m)
+    };
+    acc3 = fin_opt match {
+    | None() -> acc2
+    | Some(fin) ->
+      (acc_f, fin1) = expr(context, next_id, env, acc2, fin);
+      fin_pos = TAstUtils.expr_pos(fin1);
+      fin_ty = TAstUtils.get_type(fin1);
+      void_ty = TUtils.make_tvoid(fin_pos, Ast.Vminus());
+      (acc_f2, _) = TUtils.join(
+        context,
+        next_id,
+        env,
+        fin_pos,
+        "The 'finally' block must have type 'void'",
+        acc_f,
+        fin_ty,
+        void_ty,
+      );
+      acc_f2
     };
 
-    // Then, if it succeeded, use the inferred expression type to construct the call to vtry.
-    expr_try(context, next_id, env, acc2, pos, l1, l2, e_ty1)
+    // Then, if it succeeded, use the inferred expression type to construct
+    // the desugared call(s) to vtry, starting from the original `acc` so no
+    // throwaway lambdas from the check above leak into `acc.lambdas`.
+    filled_ty = Types.fill_vars(acc3.subst, e_ty1);
+    expr_try(context, next_id, env, acc, pos, l1, l2_opt, l3_opt, filled_ty)
   | N.Concurrent _ -> invariant_violation("TODO concurrent")
   | N.Array(mut, tyl, el) ->
     mode = mut match {

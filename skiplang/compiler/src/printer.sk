@@ -1819,13 +1819,19 @@ fun printTree(ctx: Context, t: ParseTree): Doc {
     ]
   | ParseTree.CatchClauseTree{catchKeyword, branches} ->
     Doc.Concat[print(ctx, catchKeyword), print(ctx, branches)]
-  | ParseTree.TryExpressionTree{tryKeyword, body, catchClause} ->
+  | ParseTree.FinallyClauseTree{finallyKeyword, body} ->
+    Doc.Concat[print(ctx, finallyKeyword), Doc.space, print(ctx, body)]
+  | ParseTree.TryExpressionTree{tryKeyword, body, catchClause, finallyClause} ->
     Doc.Concat[
       print(ctx, tryKeyword),
       Doc.space,
       print(ctx, body),
-      Doc.space,
-      print(ctx, catchClause),
+      if (catchClause.isEmpty()) Doc.Empty() else {
+        Doc.Concat[Doc.space, print(ctx, catchClause)]
+      },
+      if (finallyClause.isEmpty()) Doc.Empty() else {
+        Doc.Concat[Doc.space, print(ctx, finallyClause)]
+      },
     ]
   | ParseTree.CallMapExpressionTree{func, typeArguments, bang, arguments} ->
     Doc.Concat[

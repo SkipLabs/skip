@@ -1,0 +1,150 @@
+module Runtime_TryFinally;
+
+class Ex1(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+class Ex2(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+class Ex3(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+@no_inline
+fun throwEx1(msg: String): Int {
+  throw Ex1(msg)
+}
+
+@exptest
+fun main(): void {
+  log = mutable Vector<String>[];
+
+  // 1. try ... finally: normal completion
+  r1 = try {
+    log.push("1:try");
+    10
+  } finally {
+    log.push("1:finally")
+  };
+  log.push(`1:res=${r1}`);
+
+  // 2. try ... finally: body throws -> finally runs, exception propagates
+  try {
+    _ = try {
+      log.push("2:try");
+      throwEx1("boom2")
+    } finally {
+      log.push("2:finally")
+    }
+  } catch {
+  | Ex1(m) -> log.push(`2:outer=${m}`)
+  | _ -> log.push("2:wrong")
+  };
+
+  // 3. try ... catch ... finally: normal completion (catch skipped, finally runs)
+  r3 = try {
+    log.push("3:try");
+    30
+  } catch {
+  | _ ->
+    log.push("3:catch");
+    -1
+  } finally {
+    log.push("3:finally")
+  };
+  log.push(`3:res=${r3}`);
+
+  // 4. try ... catch ... finally: body throws, catch handles it, finally runs
+  r4 = try {
+    log.push("4:try");
+    throwEx1("boom4")
+  } catch {
+  | Ex1(m) ->
+    log.push(`4:catch=${m}`);
+    40
+  | _ -> -1
+  } finally {
+    log.push("4:finally")
+  };
+  log.push(`4:res=${r4}`);
+
+  // 5. try ... catch ... finally: catch rethrows -> finally still runs
+  try {
+    _ = try {
+      log.push("5:try");
+      throwEx1("boom5")
+    } catch {
+    | Ex1(m) ->
+      log.push(`5:catch=${m}`);
+      throw Ex2("from-catch5")
+    | e -> throw e
+    } finally {
+      log.push("5:finally")
+    }
+  } catch {
+  | Ex2(m) -> log.push(`5:outer=${m}`)
+  | _ -> log.push("5:wrong")
+  };
+
+  // 6. try ... finally: body succeeds, finally throws -> finally exception propagates
+  try {
+    _ = try {
+      log.push("6:try");
+      60
+    } finally {
+      log.push("6:finally");
+      throw Ex2("from-finally6")
+    };
+    log.push("6:unreachable")
+  } catch {
+  | Ex2(m) -> log.push(`6:outer=${m}`)
+  | _ -> log.push("6:wrong")
+  };
+
+  // 7. try ... finally: body throws AND finally throws -> finally exception replaces original
+  try {
+    _ = try {
+      log.push("7:try");
+      throwEx1("boom7")
+    } finally {
+      log.push("7:finally");
+      throw Ex2("from-finally7")
+    }
+  } catch {
+  | Ex2(m) -> log.push(`7:outer=${m}`)
+  | _ -> log.push("7:wrong")
+  };
+
+  // 8. try ... catch ... finally: catch throws AND finally throws -> finally exception wins
+  try {
+    _ = try {
+      log.push("8:try");
+      throwEx1("boom8")
+    } catch {
+    | Ex1 _ ->
+      log.push("8:catch");
+      throw Ex2("from-catch8")
+    | e -> throw e
+    } finally {
+      log.push("8:finally");
+      throw Ex3("from-finally8")
+    }
+  } catch {
+  | Ex3(m) -> log.push(`8:outer=${m}`)
+  | _ -> log.push("8:wrong")
+  };
+
+  for (entry in log) {
+    print_string(entry)
+  }
+}
+
+module end;

@@ -1937,7 +1937,12 @@ fun malias_expr_(
   | A.Tuple(el) -> A.Tuple(el.map(k))
   | A.TemplateLiteral(ep) ->
     A.TemplateLiteral(malias_call_args(context, env, ep))
-  | A.Try(e1, mbl) -> A.Try(k(e1), malias_match_branches(context, env, mbl))
+  | A.Try(e1, mbl_opt, fin_opt) ->
+    A.Try(
+      k(e1),
+      mbl_opt.map(mbl -> malias_match_branches(context, env, mbl)),
+      fin_opt.map(k),
+    )
   | A.Await(e1) -> A.Await(k(e1))
   | A.Return(e1) -> A.Return(k(e1))
   | A.Yield(e1) -> A.Yield(k(e1))
@@ -2419,7 +2424,12 @@ fun ext_class_tparams_expr_(
   | A.Tuple(el) -> A.Tuple(el.map(k))
   | A.TemplateLiteral(ep) ->
     A.TemplateLiteral(ext_class_tparams_call_args(subst, ep))
-  | A.Try(e1, mbl) -> A.Try(k(e1), ext_class_tparams_match_branches(subst, mbl))
+  | A.Try(e1, mbl_opt, fin_opt) ->
+    A.Try(
+      k(e1),
+      mbl_opt.map(mbl -> ext_class_tparams_match_branches(subst, mbl)),
+      fin_opt.map(k),
+    )
   | A.Await(e1) -> A.Await(k(e1))
   | A.Return(e1) -> A.Return(k(e1))
   | A.Yield(e1) -> A.Yield(k(e1))
@@ -3561,10 +3571,11 @@ fun expr_(
   | A.Tuple(el) -> A.Tuple(el.map(cur1 -> expr(context, env, cur1)))
   | A.TemplateLiteral(params) ->
     A.TemplateLiteral(call_args(context, env, params))
-  | A.Try(e, mbl) ->
+  | A.Try(e, mbl_opt, fin_opt) ->
     A.Try(
       expr(context, env, e),
-      mbl.map(cur1 -> match_branch(context, env, cur1)),
+      mbl_opt.map(mbl -> mbl.map(cur1 -> match_branch(context, env, cur1))),
+      fin_opt.map(fin -> expr(context, env, fin)),
     )
   | A.Await(e) -> A.Await(expr(context, env, e))
   | A.Return(e) -> A.Return(expr(context, env, e))

@@ -609,8 +609,13 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       )
     | ParseTree.ThrowExpressionTree{range, value} ->
       this.convertThrowExpression(this.convertRange(range), value)
-    | ParseTree.TryExpressionTree{range, body, catchClause} ->
-      this.convertTryExpression(this.convertRange(range), body, catchClause)
+    | ParseTree.TryExpressionTree{range, body, catchClause, finallyClause} ->
+      this.convertTryExpression(
+        this.convertRange(range),
+        body,
+        catchClause,
+        finallyClause,
+      )
     | ParseTree.TokenTree{token} -> this.convertTokenExpression(tree, token)
     | ParseTree.GenericTypeNameTree{range, name, arguments} ->
       this.convertTypeNameExpression(this.convertRange(range), name, arguments)
@@ -1076,11 +1081,20 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     SkipAst.Throw(this.convertExpression(value))
   }
 
-  fun convertCatchClause(tree: ParseTree): List<SkipAst.Match_branch> {
+  fun convertCatchClause(tree: ParseTree): ?List<SkipAst.Match_branch> {
     tree match {
+    | ParseTree.EmptyTree _ -> None()
     | ParseTree.CatchClauseTree{branches} ->
-      this.convertPatternBranchBlock(branches)
+      Some(this.convertPatternBranchBlock(branches))
     | _ -> invariant_violation("Unexpected catch clause")
+    }
+  }
+
+  fun convertFinallyClause(tree: ParseTree): ?SkipAst.Expr {
+    tree match {
+    | ParseTree.EmptyTree _ -> None()
+    | ParseTree.FinallyClauseTree{body} -> Some(this.convertExpression(body))
+    | _ -> invariant_violation("Unexpected finally clause")
     }
   }
 
@@ -1088,10 +1102,12 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     _range: FileRange,
     body: ParseTree,
     catchClause: ParseTree,
+    finallyClause: ParseTree,
   ): SkipAst.Expr_ {
     SkipAst.Try(
       this.convertExpression(body),
       this.convertCatchClause(catchClause),
+      this.convertFinallyClause(finallyClause),
     )
   }
 

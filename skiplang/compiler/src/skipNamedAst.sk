@@ -656,7 +656,14 @@ base class Expr_ {
     body: Expr,
     yields: ?FileRange,
   )
-  | Try(expr: Expr, branches: List<Match_branch>, l1: Expr, l2: Expr)
+  | Try(
+    expr: Expr,
+    branches: ?List<Match_branch>,
+    finally_: ?Expr,
+    l1: Expr,
+    l2: ?Expr,
+    l3: ?Expr,
+  )
   | Await(expr: Expr)
   | Return(expr: Expr)
   | Yield(expr: Expr)
@@ -1234,15 +1241,37 @@ fun expr_<TEnv, TAcc>(
   | Lambda(ml, params, locals, e, yields) ->
     (acc1, e1) = expr(f, env, acc, e);
     (acc1, Lambda(ml, params, locals, e1, yields))
-  | Try(e, mbl, l1, l2) ->
+  | Try(e, mbl_opt, fin_opt, l1, l2_opt, l3_opt) ->
     (acc1, e1) = expr(f, env, acc, e);
-    (acc2, mbl1) = mbl.map_foldl(
-      ((acc3, ex) -> match_branch(f, env, acc3, ex)),
-      acc1,
-    );
-    (acc4, l11) = expr(f, env, acc2, l1);
-    (acc5, l12) = expr(f, env, acc4, l2);
-    (acc5, Try(e1, mbl1, l11, l12))
+    (acc2, mbl1) = mbl_opt match {
+    | None() -> (acc1, None())
+    | Some(mbl) ->
+      (acc_m, mbl_m) = mbl.map_foldl(
+        ((acc3, ex) -> match_branch(f, env, acc3, ex)),
+        acc1,
+      );
+      (acc_m, Some(mbl_m))
+    };
+    (acc3, fin1) = fin_opt match {
+    | None() -> (acc2, None())
+    | Some(fin) ->
+      (acc_f, fin_f) = expr(f, env, acc2, fin);
+      (acc_f, Some(fin_f))
+    };
+    (acc4, l11) = expr(f, env, acc3, l1);
+    (acc5, l21) = l2_opt match {
+    | None() -> (acc4, None())
+    | Some(l2) ->
+      (acc_l2, l2_n) = expr(f, env, acc4, l2);
+      (acc_l2, Some(l2_n))
+    };
+    (acc6, l31) = l3_opt match {
+    | None() -> (acc5, None())
+    | Some(l3) ->
+      (acc_l3, l3_n) = expr(f, env, acc5, l3);
+      (acc_l3, Some(l3_n))
+    };
+    (acc6, Try(e1, mbl1, fin1, l11, l21, l31))
   | Await(e) ->
     (acc1, e1) = expr(f, env, acc, e);
     (acc1, Await(e1))
