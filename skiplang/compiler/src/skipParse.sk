@@ -208,9 +208,18 @@ fun writeFiles(
   // currently recorded ones for that package.
   for (dep_name => dep in dependencies) {
     (_, dep_meta) = dep;
+    // Dependency sources are already in memory from lib.skmeta; key pkgDelta
+    // on each source's content hash rather than its mtime so same-second or
+    // backdated edits are always detected without baking kRacyMtime into the
+    // archive permanently.
     pkg = InputPackageFiles(
       dep_meta.pkg_dir,
-      dep_meta.sources.map(s -> (s.i0, s.i1)).collect(Array),
+      dep_meta.sources
+        .map(s -> {
+          h = s.i2.hash();
+          (s.i0, if (h == kRacyMtime) 0 else h)
+        })
+        .collect(Array),
     );
     updatePackageFiles(
       context,

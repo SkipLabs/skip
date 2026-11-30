@@ -436,12 +436,10 @@ mutable class .SklibBuilder(
   }
 
   mutable fun add_source(path: String): void {
-    // Recorded for the dependents' frontends (see FileCache.recordedMtime).
-    now = Time.time();
     this.sources.push(
       (
         path,
-        FileCache.recordedMtime(FileSystem.getLastModificationTime(path), now),
+        FileSystem.getLastModificationTime(path),
         FileSystem.readTextFile(path),
       ),
     )
