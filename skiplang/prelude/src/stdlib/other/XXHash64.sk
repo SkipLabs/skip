@@ -3,7 +3,23 @@
 /***************************************************************************/
 
 // Introducing a value class to make sure we never mix Hashable and XXHashable
-value class XXHash(value: Int) uses Orderable
+value class XXHash(value: UInt64) uses Orderable, Show, Hashable {
+  fun toInt(): Int {
+    this.value.toInt()
+  }
+
+  fun toString(): String {
+    this.value.toString()
+  }
+
+  fun toStringHex(): String {
+    this.value.toStringHex()
+  }
+
+  fun hash(): Int {
+    this.value.hash()
+  }
+}
 
 module FastOption;
 extension class SentinelOption uses XXHashable[T: XXHashable] {
@@ -40,22 +56,22 @@ module end;
 
 module XXHash64;
 
-const optionNoneHash: Int = 1027410261;
-const optionSomeSeed: Int = 0x536F6D6520546167;
+const optionNoneHash: UInt64 = UInt64::fromInt(1027410261);
+const optionSomeSeed: UInt64 = UInt64::fromInt(0x536F6D6520546167);
 
 extension class .Int uses XXHashable {
   fun xxhash(): XXHash {
-    XXHash(this)
+    XXHash(UInt64::fromInt(this))
   }
 }
 extension class .UInt64 uses XXHashable {
   fun xxhash(): XXHash {
-    XXHash(this.toInt())
+    XXHash(this)
   }
 }
 extension class .Bool uses XXHashable {
   fun xxhash(): XXHash {
-    XXHash(this.hash())
+    XXHash(UInt64::fromInt(this.hash()))
   }
 }
 extension class .String uses XXHashable {
@@ -65,7 +81,7 @@ extension class .String uses XXHashable {
 }
 extension class .Void uses XXHashable {
   fun xxhash(): XXHash {
-    XXHash(this.hash())
+    XXHash(UInt64::fromInt(this.hash()))
   }
 }
 extension base class .Option uses XXHashable[T: XXHashable] {
@@ -80,23 +96,27 @@ extension base class .Option uses XXHashable[T: XXHashable] {
 }
 extension class .Vector uses XXHashable[T: XXHashable] {
   readonly fun xxhash[T: XXHashable](): XXHash {
-    XXHash(this.foldl((seed, v) -> combine(seed, v.xxhash().value), -1))
+    XXHash(
+      this.foldl((seed, v) -> combine(seed, v.xxhash().value), UInt64::max),
+    )
   }
 }
 extension class .Array uses XXHashable[T: XXHashable] {
   readonly fun xxhash[T: XXHashable](): XXHash {
-    XXHash(this.foldl((seed, v) -> combine(seed, v.xxhash().value), -1))
+    XXHash(
+      this.foldl((seed, v) -> combine(seed, v.xxhash().value), UInt64::max),
+    )
   }
 }
 
 extension class .Map uses XXHashable[K: XXHashable, V: XXHashable] {
   readonly fun xxhash[K: XXHashable, V: XXHashable](): XXHash {
-    acc = 0;
-    count = 0;
+    acc = UInt64::zero;
+    count = UInt64::zero;
     for (k => v in this) {
       pairHash = combine(k.xxhash().value, v.xxhash().value);
       !acc = acc + pairHash;
-      !count = count + 1;
+      !count = count + UInt64::one;
     };
     XXHash(xxHash64(acc, count))
   }
@@ -199,28 +219,28 @@ trait .XXHashable {
   }
 }
 
-const prime1: Int = 0x9E3779B185EBCA87; // -7046029288634856825
-const prime2: Int = 0xC2B2AE3D27D4EB4F; // -4417276706812531889
-const prime3: Int = 0x165667B19E3779F9; //  1609587929392839161
-const prime4: Int = 0x85EBCA77C2B2AE63; // -8796714831421723037
-const prime5: Int = 0x27D4EB2F165667C5; //  2870177450012600261
+const prime1: UInt64 = UInt64::fromInt(0x9E3779B185EBCA87);
+const prime2: UInt64 = UInt64::fromInt(0xC2B2AE3D27D4EB4F);
+const prime3: UInt64 = UInt64::fromInt(0x165667B19E3779F9);
+const prime4: UInt64 = UInt64::fromInt(0x85EBCA77C2B2AE63);
+const prime5: UInt64 = UInt64::fromInt(0x27D4EB2F165667C5);
 
 // Combine an accumulated hash seed with a new 64-bit value.
 // Unlike xxHash64(data, seed), the accumulator comes first so fold/combine
 // call sites match Hashable.combine(seed, value).
-fun combine(seed: Int, value: Int): Int {
+fun combine(seed: UInt64, value: UInt64): UInt64 {
   xxHash64(value, seed)
 }
 
-fun xxHash64(data: Int, seed: Int = 0): Int {
-  // For a single Int (8 bytes), we don't have enough data for a full block
-  // So we use the simplified path for small inputs
-  length = 8;
+fun xxHash64(data: UInt64, seed: UInt64 = UInt64::zero): UInt64 {
+  // For a single 64-bit integer (8 bytes), we don't have enough data for a full
+  // block, so we use the simplified path for small inputs.
+  length = UInt64::fromInt(8);
   hash = seed + prime5;
   !hash = hash + length;
 
   // Process the single 8-byte integer
-  !hash = hash.xor(round(0, data));
+  !hash = hash.xor(round(UInt64::zero, data));
   !hash = rotateLeft(hash, 27) * prime1 + prime4;
 
   // Final mix
@@ -238,16 +258,16 @@ fun xxHash64(data: Int, seed: Int = 0): Int {
 @no_throw
 private native fun xxHash64StringRaw(data: String, seed: Int): Int;
 
-fun xxHash64String(data: String, seed: Int = 0): Int {
-  xxHash64StringRaw(data, seed)
+fun xxHash64String(data: String, seed: UInt64 = UInt64::zero): UInt64 {
+  UInt64::fromInt(xxHash64StringRaw(data, seed.toInt()))
 }
 
 // Helper functions for xxHash64
-private fun rotateLeft(value: Int, bits: Int): Int {
+private fun rotateLeft(value: UInt64, bits: Int): UInt64 {
   (value.shl(bits)).or(value.ushr(64 - bits))
 }
 
-private fun round(acc: Int, value: Int): Int {
+private fun round(acc: UInt64, value: UInt64): UInt64 {
   acc2 = acc + value * prime2;
   acc3 = rotateLeft(acc2, 31);
   acc3 * prime1

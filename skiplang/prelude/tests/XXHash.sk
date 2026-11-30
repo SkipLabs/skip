@@ -14,7 +14,7 @@ private base class DerivedVariant uses XXHashable {
 
 @test
 fun testXXHash64StringVectors(): void {
-  seedP = 2654435761;
+  seedP = UInt64::fromInt(2654435761);
   s31 = "abcdefghijklmnopqrstuvwxyz01234";
   s32 = "abcdefghijklmnopqrstuvwxyz012345";
   s33 = "abcdefghijklmnopqrstuvwxyz0123456";
@@ -24,67 +24,170 @@ fun testXXHash64StringVectors(): void {
 
   // Reference XXH64 vectors (verified against standard xxh64sum), seed = 0
   // Lengths: 0, 1, 3, 4, 7, 8, 12, 14, 31, 32, 33, 64, 100, plus multi-byte UTF-8
-  T.expectEq(XXHash64.xxHash64String(""), -1205034819632174695);
-  T.expectEq(XXHash64.xxHash64String("a"), -3292477735350538661);
-  T.expectEq(XXHash64.xxHash64String("abc"), 4952883123889572249);
-  T.expectEq(XXHash64.xxHash64String("abcd"), -2449070131962342708);
-  T.expectEq(XXHash64.xxHash64String("abcdefg"), 1756566643212976685);
-  T.expectEq(XXHash64.xxHash64String("abcdefgh"), 4238821247360054455);
-  T.expectEq(XXHash64.xxHash64String("abcdefghijkl"), 5407054947222279347);
-  T.expectEq(XXHash64.xxHash64String("message digest"), 463544382707905470);
-  T.expectEq(XXHash64.xxHash64String(s31), 1586828906118095159);
-  T.expectEq(XXHash64.xxHash64String(s32), -4671123170167342208);
-  T.expectEq(XXHash64.xxHash64String(s33), 5731362724551325299);
-  T.expectEq(XXHash64.xxHash64String(s64), 1942085286896742277);
-  T.expectEq(XXHash64.xxHash64String(s100), -572384217626116102);
-  T.expectEq(XXHash64.xxHash64String(sUtf8), -7561331605950182110);
+  T.expectEq(XXHash64.xxHash64String(""), UInt64::fromInt(0xef46db3751d8e999));
+  T.expectEq(XXHash64.xxHash64String("a"), UInt64::fromInt(0xd24ec4f1a98c6e5b));
+  T.expectEq(
+    XXHash64.xxHash64String("abc"),
+    UInt64::fromInt(0x44bc2cf5ad770999),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String("abcd"),
+    UInt64::fromInt(0xde0327b0d25d92cc),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String("abcdefg"),
+    UInt64::fromInt(0x1860940e2902822d),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String("abcdefgh"),
+    UInt64::fromInt(0x3ad351775b4634b7),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String("abcdefghijkl"),
+    UInt64::fromInt(0x4b09b7d3a233d4b3),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String("message digest"),
+    UInt64::fromInt(0x066ed728fceeb3be),
+  );
+  T.expectEq(XXHash64.xxHash64String(s31), UInt64::fromInt(0x16058c7b947da137));
+  T.expectEq(XXHash64.xxHash64String(s32), UInt64::fromInt(0xbf2cd639b4143b80));
+  T.expectEq(XXHash64.xxHash64String(s33), UInt64::fromInt(0x4f89e4082bcbf673));
+  T.expectEq(XXHash64.xxHash64String(s64), UInt64::fromInt(0x1af3ac4760fe2f85));
+  T.expectEq(
+    XXHash64.xxHash64String(s100),
+    UInt64::fromInt(0xf80e7b96315afffa),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String(sUtf8),
+    UInt64::fromInt(0x9710c0f74e67cd22),
+  );
 
   // Reference XXH64 vectors, non-zero seed = 2654435761 (PRIME32)
-  T.expectEq(XXHash64.xxHash64String("", seedP), -6019626452224632849);
-  T.expectEq(XXHash64.xxHash64String("a", seedP), 4124638339981780891);
-  T.expectEq(XXHash64.xxHash64String("abc", seedP), 1376095083568989693);
-  T.expectEq(XXHash64.xxHash64String("abcd", seedP), 7355800205615274222);
-  T.expectEq(XXHash64.xxHash64String("abcdefg", seedP), -1421117559939584836);
-  T.expectEq(XXHash64.xxHash64String("abcdefgh", seedP), -2524615127430724081);
+  T.expectEq(
+    XXHash64.xxHash64String("", seedP),
+    UInt64::fromInt(0xac75fda2929b17ef),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String("a", seedP),
+    UInt64::fromInt(0x393da8b78992279b),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String("abc", seedP),
+    UInt64::fromInt(0x1318df30094a85fd),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String("abcd", seedP),
+    UInt64::fromInt(0x66150d50767198ee),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String("abcdefg", seedP),
+    UInt64::fromInt(0xec472d1bcfbb2cbc),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String("abcdefgh", seedP),
+    UInt64::fromInt(0xdcf6c3eae6ea060f),
+  );
   T.expectEq(
     XXHash64.xxHash64String("abcdefghijkl", seedP),
-    -601332047403710956,
+    UInt64::fromInt(0xf7a7a3b05a718614),
   );
   T.expectEq(
     XXHash64.xxHash64String("message digest", seedP),
-    -6832327093462858866,
+    UInt64::fromInt(0xa12eb2b52cde838e),
   );
-  T.expectEq(XXHash64.xxHash64String(s31, seedP), 7634951903958437544);
-  T.expectEq(XXHash64.xxHash64String(s32, seedP), 6428530720109514939);
-  T.expectEq(XXHash64.xxHash64String(s33, seedP), 6144357945595174288);
-  T.expectEq(XXHash64.xxHash64String(s64, seedP), 4778403215664779183);
-  T.expectEq(XXHash64.xxHash64String(s100, seedP), -8142644455156642533);
-  T.expectEq(XXHash64.xxHash64String(sUtf8, seedP), -3041882020298601403);
+  T.expectEq(
+    XXHash64.xxHash64String(s31, seedP),
+    UInt64::fromInt(0x69f4cc4e10a28ea8),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String(s32, seedP),
+    UInt64::fromInt(0x5936baa14fd050bb),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String(s33, seedP),
+    UInt64::fromInt(0x554524ff500c9d90),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String(s64, seedP),
+    UInt64::fromInt(0x42504c6857488faf),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String(s100, seedP),
+    UInt64::fromInt(0x8eff840276158d1b),
+  );
+  T.expectEq(
+    XXHash64.xxHash64String(sUtf8, seedP),
+    UInt64::fromInt(0xd5c9106b4b744c45),
+  );
 
   // String.xxhash() agrees with xxHash64String(s, 0)
-  T.expectEq("message digest".xxhash(), XXHash(463544382707905470));
-  T.expectEq(s100.xxhash(), XXHash(-572384217626116102));
+  T.expectEq(
+    "message digest".xxhash(),
+    XXHash(UInt64::fromInt(0x066ed728fceeb3be)),
+  );
+  T.expectEq(s100.xxhash(), XXHash(UInt64::fromInt(0xf80e7b96315afffa)));
 }
 
 @test
 fun testXXHash64IntAndCombine(): void {
-  seedP = 2654435761;
-  T.expectEq(XXHash64.xxHash64(0), 3803688792395291579);
-  T.expectEq(XXHash64.xxHash64(0, seedP), -2731806756500811730);
-  T.expectEq(XXHash64.xxHash64(42), -5379971487550586029);
-  T.expectEq(XXHash64.xxHash64(42, seedP), -7074050055986655714);
-  T.expectEq(XXHash64.xxHash64(-1, -1), 1879562989665167537);
+  seedP = UInt64::fromInt(2654435761);
+  u0 = UInt64::zero;
+  u1 = UInt64::one;
+  u2 = UInt64::fromInt(2);
+  u10 = UInt64::fromInt(10);
+  u20 = UInt64::fromInt(20);
+  u42 = UInt64::fromInt(42);
+
+  T.expectEq(XXHash64.xxHash64(u0), UInt64::fromInt(0x34c96acdcadb1bbb));
+  T.expectEq(XXHash64.xxHash64(u0, seedP), UInt64::fromInt(0xda16ac3a8bc1d02e));
+  T.expectEq(XXHash64.xxHash64(u42), UInt64::fromInt(0xb556806fb6d14353));
+  T.expectEq(
+    XXHash64.xxHash64(u42, seedP),
+    UInt64::fromInt(0x9dd3ecf439954e1e),
+  );
+  T.expectEq(
+    XXHash64.xxHash64(UInt64::max, UInt64::max),
+    UInt64::fromInt(0x1a158c94abf6a8b1),
+  );
 
   // combine(seed, value) passes value as data and seed as seed
-  T.expectEq(XXHash64.combine(seedP, 42), XXHash64.xxHash64(42, seedP));
-  T.expectEq(XXHash64.combine(-1, 0), XXHash64.xxHash64(0, -1));
-  T.expectTrue(XXHash64.combine(1, 2) != XXHash64.combine(2, 1));
+  T.expectEq(XXHash64.combine(seedP, u42), XXHash64.xxHash64(u42, seedP));
+  T.expectEq(
+    XXHash64.combine(UInt64::max, u0),
+    XXHash64.xxHash64(u0, UInt64::max),
+  );
+  T.expectTrue(XXHash64.combine(u1, u2) != XXHash64.combine(u2, u1));
 
   // Array and Vector hash sequences identically using combine(seed, elem)
-  expectedArr = XXHash64.combine(XXHash64.combine(-1, 10), 20);
+  expectedArr = XXHash64.combine(XXHash64.combine(UInt64::max, u10), u20);
   T.expectEq(Array[10, 20].xxhash(), XXHash(expectedArr));
   T.expectEq(Vector[10, 20].xxhash(), XXHash(expectedArr));
   T.expectTrue(Array[10, 20].xxhash() != Array[20, 10].xxhash());
+}
+
+@test
+fun testXXHashMethodsAndTraits(): void {
+  hEmpty = "".xxhash();
+  hMsg = "message digest".xxhash();
+
+  // toInt / toString / toStringHex / Show interpolation
+  T.expectEq(hEmpty.value, UInt64::fromInt(0xef46db3751d8e999));
+  T.expectEq(hEmpty.toInt(), -1205034819632174695);
+  T.expectEq(hEmpty.toString(), "17241709254077376921");
+  T.expectEq(`${hEmpty}`, "17241709254077376921");
+  T.expectEq(hEmpty.toStringHex(), "ef46db3751d8e999");
+  T.expectEq(hMsg.toStringHex(), "066ed728fceeb3be");
+
+  // Orderable uses unsigned UInt64 ordering (0x066e... < 0xef46..., unlike signed Int)
+  T.expectTrue(hMsg < hEmpty);
+  T.expectTrue(XXHash(UInt64::zero) < XXHash(UInt64::max));
+
+  // Hashable: usable as Map/Set key
+  m = UnorderedMap::createFromItems(Array[(hEmpty, "empty"), (hMsg, "msg")]);
+  T.expectEq(m.size(), 2);
+  T.expectEq(m.get(hEmpty), "empty");
+  T.expectEq(m.get(hMsg), "msg");
 }
 
 @test
