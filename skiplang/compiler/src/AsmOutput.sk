@@ -2866,6 +2866,7 @@ private fun llvmWriteName(instr: Instr, asm: mutable AsmDefBuilder): void {
   | Store _
   | StringCmp _
   | StringCmpEq _
+  | StringGetByte _
   | StringConcat _
   | StringHash _
   | StringSwitch _
@@ -3713,6 +3714,23 @@ private fun llvmWrite(instr: Stmt, asm: mutable FunAsmDefBuilder): void {
     llvmWriteIntrinsicCall(asm, instr, "SKIP_String_cmp", Array[lhs, rhs])
   | StringCmpEq{lhs, rhs} ->
     llvmWriteIntrinsicCall(asm, instr, "SKIP_String_eq", Array[lhs, rhs])
+  | StringGetByte{lhs, rhs} ->
+    // A String value points at its first UTF-8 byte.
+    addr = asm.llvmIdentifier();
+    asm.print(
+      "  %%%s = getelementptr inbounds i8, ptr %n, %N, %D\n" %
+        addr %
+        lhs %
+        rhs %
+        instr,
+    );
+    asm.print(
+      "  %n = load %s, ptr %%%s, align 1, %D\n" %
+        instr %
+        asm.getScalarType(instr.typ).llvmTypeName %
+        addr %
+        instr,
+    )
   | v @ StringConcat{args} ->
     // The runtime provides a special version for 2 arguments.
     varargs = v.args.size() != 2;

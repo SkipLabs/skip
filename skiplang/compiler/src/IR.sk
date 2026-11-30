@@ -1404,10 +1404,16 @@ base class StringBinOp extends BinOp {
   children =
   | StringCmp
   | StringCmpEq
+  // Reads the byte at Int offset rhs of string lhs (unchecked), as an
+  // 8-bit integer. Kept as a single instruction until code generation, so
+  // no derived pointer into the string ever lives across a GC.
+  | StringGetByte
 
   fun isCommutative(): Bool
   | StringCmpEq _ -> true
-  | StringCmp _ -> false
+  | StringCmp _
+  | StringGetByte _ ->
+    false
 }
 
 value class BlockSuccessor(
