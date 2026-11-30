@@ -48,14 +48,12 @@ fun finishOptimizedFunctions(
 // C runtime, compiler-synthesized, and linker-provided symbols that cannot
 // carry a Skip `@wasm_export` annotation and are called by the JS/Wasm host
 // runtime (`skiplang/prelude/ts/wasm/src/sk_types.ts`,
-// `sql/ts/src/skdb_skdb.ts`), plus `skip_main`.
+// `sql/ts/src/skdb_skdb.ts`).
 const wasmRuntimeExports: Array<String> = Array[
   // Linker-provided linear memory boundary
   "__heap_base",
   // Compiler-synthesized global constant initializer
   "SKIP_initializeSkip",
-  // Entry point emitted via `--export-function-as=main=skip_main`
-  "skip_main",
   // C runtime (skiplang/prelude/runtime/)
   "SKIP_Obstack_alloc",
   "SKIP_new_Obstack",
@@ -70,10 +68,18 @@ const wasmRuntimeExports: Array<String> = Array[
 ];
 
 // Build deduplicated `-export=<sym>` flags for `wasm-ld`:
-// Skip functions annotated with `@wasm_export` / `@export` (`exports`)
-// plus the fixed C runtime / linker symbols (`wasmRuntimeExports`).
-fun wasmExportArgs(exports: Array<String>): Array<String> {
-  SortedSet::createFromItems(exports.concat(wasmRuntimeExports))
+// Skip functions annotated with `@wasm_export` / `@export` (`exports`),
+// `--export-function-as` targets (such as `main=skip_main` for `--emit=link`),
+// and the fixed C runtime / linker symbols (`wasmRuntimeExports`).
+fun wasmExportArgs(
+  exports: Array<String>,
+  exportedAsFunctions: UnorderedMap<String, String>,
+): Array<String> {
+  SortedSet::createFromItems(
+    exports
+      .concat(exportedAsFunctions.values().collect(Array))
+      .concat(wasmRuntimeExports),
+  )
     .toArray()
     .map(x -> `-export=${x}`)
 }
@@ -121,7 +127,7 @@ fun getLinkArgs(
       ],
       config.verbose,
     );
-    exportArgs = wasmExportArgs(exports);
+    exportArgs = wasmExportArgs(exports, config.exportedAsFunctions);
     // Strip DWARF from release wasm (the browser bundle). `-S` (not `-s`)
     // keeps the `name` section, so JS stack traces still resolve Skip
     // function names; `--debug` builds keep full debug info.
