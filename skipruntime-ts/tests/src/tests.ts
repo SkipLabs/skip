@@ -41,8 +41,11 @@ async function withAlternateConsoleError(
 ): Promise<void> {
   const systemConsoleError = console.error;
   console.error = altConsoleError;
-  await f();
-  console.error = systemConsoleError;
+  try {
+    await f();
+  } finally {
+    console.error = systemConsoleError;
+  }
 }
 
 async function withRetries(
@@ -128,21 +131,27 @@ class Notifier {
   async waitNotification(
     checker: (updates: CollectionUpdate<Json, Json>[]) => boolean,
     timeout: number = 1000,
+    clear: boolean = true,
   ) {
-    if (checker(this.updates)) return;
+    if (checker(this.updates)) {
+      if (clear) this.updates = [];
+      return;
+    }
     return new Promise<void>((resolve, reject) => {
       try {
         let rejected = false;
         const timeoutHdl = setTimeout(() => {
           rejected = true;
+          this.resolver = null;
           reject(new Error("Timeout"));
         }, timeout);
         this.resolver = () => {
           if (rejected) return;
           if (checker(this.updates)) {
             clearTimeout(timeoutHdl);
+            this.resolver = null;
+            if (clear) this.updates = [];
             resolve();
-            this.updates = [];
           }
         };
       } catch (e: unknown) {
@@ -1915,7 +1924,11 @@ export function initTests(
       const instanceId = "boolObj.1";
       await service.instantiateResource(instanceId, "boolObj", {});
       const notifier = new Notifier(service, instanceId);
-      await notifier.waitNotification((updates) => updates.length > 0);
+      await notifier.waitNotification(
+        (updates) => updates.length > 0,
+        1000,
+        false,
+      );
       notifier.check((updates) => {
         for (const update of updates) {
           for (const [, values] of update.values as [Json, Json[]][]) {
@@ -1949,7 +1962,11 @@ export function initTests(
       const instanceId = "boolSpread.1";
       await service.instantiateResource(instanceId, "boolSpread", {});
       const notifier = new Notifier(service, instanceId);
-      await notifier.waitNotification((updates) => updates.length > 0);
+      await notifier.waitNotification(
+        (updates) => updates.length > 0,
+        1000,
+        false,
+      );
       notifier.check((updates) => {
         for (const update of updates) {
           for (const [, values] of update.values as [Json, Json[]][]) {
@@ -2216,8 +2233,14 @@ export function initTests(
           await pgClient.query(
             "INSERT INTO skip_test (id, x) VALUES (42, 42);",
           );
-          await timeout(10);
-          expect(errorMessages).toHaveLength(2);
+          await withRetries(
+            () => {
+              expect(errorMessages).toHaveLength(2);
+              return Promise.resolve();
+            },
+            5,
+            20,
+          );
           expect(errorMessages[0]).toEqual(
             "Uncaught error triggered by Postgres adapter update (key 42, table skip_test):",
           );
