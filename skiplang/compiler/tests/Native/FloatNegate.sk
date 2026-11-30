@@ -1,0 +1,88 @@
+module Native_FloatNegate;
+
+// Float.negate is an intrinsic lowered to LLVM fneg: it must flip only the
+// sign bit (0.0 <-> -0.0, NaN keeps its payload), fold constant and double
+// negations cleanly in peepholeFloatNeg, and never call SKIP_Float_negate.
+
+class NegBoom() extends Exception {
+  fun getMessage(): String {
+    "boom"
+  }
+}
+
+@no_inline
+fun neg(x: Float): Float {
+  -x
+}
+
+@no_inline
+fun negate(x: Float): Float {
+  x.negate()
+}
+
+// Inlinable helpers so `--release` exercises peepholeFloatNeg's
+// `FloatNeg(FloatNeg(x)) -> x` and `FloatNeg(ConstantFloat) -> ConstantFloat`
+// rules (parser folds literal `-1.5` before IR, so wrap the constant in a fun).
+@always_inline
+fun constZero(): Float {
+  0.0
+}
+
+@always_inline
+fun constVal(): Float {
+  3.25
+}
+
+@no_inline
+fun foldedConstNeg(): (Float, Float) {
+  (constZero().negate(), -constVal())
+}
+
+@no_inline
+fun doubleNeg(x: Float): Float {
+  x.negate().negate()
+}
+
+@no_inline
+fun negInTry(x: Float, shouldThrow: Bool): Float {
+  try {
+    if (shouldThrow) throw NegBoom();
+    x.negate()
+  } catch {
+  | NegBoom _ -> -0.0
+  | exn -> throw exn
+  }
+}
+
+fun flipped(x: Float, y: Float): Bool {
+  y.toBits() == x.toBits().xor(0x8000000000000000)
+}
+
+@exptest
+fun main(): void {
+  values = Array[
+    0.0,
+    -0.0,
+    1.5,
+    -2.25,
+    Float::inf,
+    -Float::inf,
+    Float::nan,
+    -Float::nan,
+  ];
+  (nz, nv) = foldedConstNeg();
+  ok =
+    values.all(v ->
+      flipped(v, neg(v)) &&
+        flipped(v, negate(v)) &&
+        neg(neg(v)).toBits() == v.toBits() &&
+        doubleNeg(v).toBits() == v.toBits() &&
+        flipped(v, negInTry(v, false))
+    ) &&
+    nz.toBits() == (-0.0).toBits() &&
+    nv.toBits() == (-3.25).toBits() &&
+    negInTry(1.0, true).toBits() == (-0.0).toBits();
+  print_raw(if (ok) "pass" else "fail")
+}
+
+module end;
