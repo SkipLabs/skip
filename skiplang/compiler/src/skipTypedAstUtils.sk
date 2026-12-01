@@ -54,12 +54,7 @@ fun pattern_pos(p: T.Pattern): FileRange {
 }
 
 fun patterns_of_mbl(mbl: List<T.Match_branch>): List<T.Pattern> {
-  mbl
-    .map((p) -> {
-      (pat, _, _) = p;
-      pat
-    })
-    .flatten()
+  mbl.map(p -> p.i0)
 }
 
 fun pattern_of__(param: T.Pattern): T.Pattern__ {
@@ -437,7 +432,7 @@ mutable class Visitor<State>{
 
   mutable fun visitMatch_branch(obj: Match_branch): Match_branch {
     (
-      visitList(this.visitPattern, obj.i0),
+      this.visitPattern(obj.i0),
       visitOption(this.visitExpr, obj.i1),
       this.visitExpr(obj.i2),
     )

@@ -3511,8 +3511,8 @@ fun expr_(
     (acc2, (lamty, (pos, TAst.LazyLambda(lambda_id))))
   | N.Is(lhs_expr, pat) ->
     ebool = b -> (pat.i0, N.Literal(SkipAst.BoolLiteral(b)));
-    branch1 = (List[pat], None(), ebool(true));
-    branch2 = (List[(pat.i0, N.Pat_var((pat.i0, "_")))], None(), ebool(false));
+    branch1 = (pat, None(), ebool(true));
+    branch2 = ((pat.i0, N.Pat_var((pat.i0, "_"))), None(), ebool(false));
     mbl = List[branch1, branch2];
     (!acc, lhs) = expr(context, next_id, env, acc, lhs_expr);
     e_ty = TAstUtils.get_type(lhs);
@@ -3537,7 +3537,7 @@ fun expr_(
     rty = TUtils.fresh(next_id, (pos, void));
     identifier = sk_new_var_name(next_id, pat.i0);
     matches_branch = (
-      List[(pat.i0, N.Pat_as(pat, identifier))],
+      (pat.i0, N.Pat_as(pat, identifier)),
       None(),
       (pat.i0, N.Var(identifier)),
     );
@@ -3560,11 +3560,7 @@ fun expr_(
       obj_call_args,
     );
     throw_expr = (pat.i0, N.Throw((pat.i0, obj_expr)));
-    throw_branch = (
-      List[(pat.i0, N.Pat_var((pat.i0, "_")))],
-      None(),
-      throw_expr,
-    );
+    throw_branch = ((pat.i0, N.Pat_var((pat.i0, "_"))), None(), throw_expr);
     mbl = List[matches_branch, throw_branch];
     (!acc, mbl1, !rty) = match_branch_list(
       context,
@@ -4411,9 +4407,17 @@ fun patterns_action(
   acc: TUtils.Acc,
   branch: N.Match_branch,
 ): (TUtils.Acc, TAst.Match_branch, TAst.Type_) {
-  (pats, maybe_guard, action) = branch;
+  (pat, maybe_guard, action) = branch;
   prev_upper_bounds = acc.tparam_constraints;
-  ((!env, !acc), pats1) = patterns(context, next_id, env, acc, ety, pats);
+  ((!env, !acc), pat1) = pattern(
+    context,
+    next_id,
+    env,
+    acc,
+    acc.level,
+    TUtils.InitPat(ety),
+    pat,
+  );
   (!acc, maybe_guard1) = maybe_guard match {
   | None() -> (acc, None())
   | Some(x) ->
@@ -4436,40 +4440,7 @@ fun patterns_action(
     !prev_upper_bounds.hasTparam(id)
   );
   tparam_constraints = prev_upper_bounds.merge(new_existential_upper_bounds);
-  (acc with {tparam_constraints}, (pats1, maybe_guard1, action1), rty1)
-}
-
-fun patterns(
-  context: mutable SKStore.Context,
-  next_id: () -> Int,
-  env: TUtils.Env,
-  acc: TUtils.Acc,
-  ety: TAst.Type_,
-  pats: List<N.Pattern>,
-): ((TUtils.Env, TUtils.Acc), List<TAst.Pattern>) {
-  einfo = TUtils.InitPat(ety);
-  pat_level = acc.level;
-  base_tc = acc.tparam_constraints;
-  branch_tcs = mutable Vector[];
-  ((env1, acc1), pats1) = pats.map_foldl(
-    ((env_acc, pat) -> {
-      (env_cur, acc_cur) = env_acc;
-      ((env_next, acc_next), pat_typed) = pattern(
-        context,
-        next_id,
-        env_cur,
-        acc_cur with {tparam_constraints => base_tc},
-        pat_level,
-        einfo,
-        pat,
-      );
-      branch_tcs.push(acc_next.tparam_constraints);
-      ((env_next, acc_next), pat_typed)
-    }),
-    (env, acc),
-  );
-  merged_tc = base_tc.intersectOrBranches(branch_tcs.collect(Array));
-  ((env1, acc1 with {tparam_constraints => merged_tc}), pats1)
+  (acc with {tparam_constraints}, (pat1, maybe_guard1, action1), rty1)
 }
 
 fun pattern(

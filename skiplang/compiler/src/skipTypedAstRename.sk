@@ -281,10 +281,10 @@ fun pl_match_branch(
   names: SMap<String>,
   mb: T.Match_branch,
 ): T.Match_branch {
-  (pats, maybe_guard, e) = mb;
-  (names1, pats1) = pl_patterns(env, next_id, names, pats);
+  (pat, maybe_guard, e) = mb;
+  ((names1, _), pat1) = pl_pattern(env, next_id, (names, SSet[]), pat);
   (
-    pats1,
+    pat1,
     maybe_guard.map(p -> pl_expr(env, next_id, names1, p)),
     pl_expr(env, next_id, names1, e),
   )
@@ -562,19 +562,12 @@ fun sbr_match_branch(
   env: mutable LocalsInfo,
   mb: T.Match_branch,
 ): T.Match_branch {
-  (pats, maybe_guard, e) = mb;
+  (pat, maybe_guard, e) = mb;
   (
-    sbr_patterns(env, pats),
+    sbr_pattern(env, pat),
     maybe_guard.map(p -> sbr_expr(env, p)),
     sbr_expr(env, e),
   )
-}
-
-fun sbr_patterns(
-  env: mutable LocalsInfo,
-  pats: List<T.Pattern>,
-): List<T.Pattern> {
-  pats.map(cur1 -> sbr_pattern(env, cur1))
 }
 
 fun sbr_pattern(env: mutable LocalsInfo, pat: T.Pattern): T.Pattern {

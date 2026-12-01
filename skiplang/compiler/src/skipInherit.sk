@@ -111,16 +111,8 @@ fun bnone_body(x: A.Inherited_body): Bool {
 fun empty_algebraic(child_str: String): ((List<A.Match_branch>) -> Bool) {
   mbl ->
     mbl.all(p -> {
-      (pats, _, _) = p;
-      empty_algebraic_pats(child_str)(pats)
-    })
-}
-
-fun empty_algebraic_pats(child_str: String): ((List<A.Pattern>) -> Bool) {
-  pl ->
-    pl.all(p -> {
-      (_, p1) = p;
-      empty_algebraic_(child_str, p1)
+      (pat, _, _) = p;
+      empty_algebraic_(child_str, pat.i1)
     })
 }
 
@@ -132,7 +124,7 @@ fun empty_algebraic_(child_str: String, x: A.Pattern_): Bool {
   | A.Pat_type(tid, _, _) -> empty_algebraic_type_identifier(child_str, tid)
   | A.Pat_as((_, p), _) -> empty_algebraic_(child_str, p)
   | A.Pat_tuple(_) -> invariant_violation("ICE tuple in algebraic")
-  | A.Pat_or(_) -> invariant_violation("ICE or-pattern in algebraic")
+  | A.Pat_or(pats) -> pats.all(p -> empty_algebraic_(child_str, p.i1))
   }
 }
 
@@ -241,15 +233,18 @@ fun same_source(
   | A.Inherited(A.InheritedKind{from_ => p_from, source => p_source}) ->
     same_source_(p_from) || same_source_(p_source)
   | A.Body(A.BAlgebraic(branches)) ->
+    pat_is_same_source = pat ->
+      pat.i1 match {
+      | A.Pat_type(A.Tid_object(A.Tclass(branch_name)), _, _) ->
+        same_source_(branch_name)
+      | A.Pat_type _ -> invariant_violation("ICE bad pat_type in same_source")
+      | _ -> false
+      };
     branches.any(branch ->
-      branch.i0.any(pat ->
-        pat.i1 match {
-        | A.Pat_type(A.Tid_object(A.Tclass(branch_name)), _, _) ->
-          same_source_(branch_name)
-        | A.Pat_type _ -> invariant_violation("ICE bad pat_type in same_source")
-        | _ -> false
-        }
-      )
+      branch.i0.i1 match {
+      | A.Pat_or(pats) -> pats.any(pat_is_same_source)
+      | _ -> pat_is_same_source(branch.i0)
+      }
     )
   | A.Body(A.BFrom(_)) -> invariant_violation("ICE from in same source")
   | _ -> false
@@ -624,10 +619,14 @@ fun find_matching_pattern_in_mbl(
   mbl: List<A.Match_branch>,
 ): ?(A.Pattern, ?A.Expr, A.Expr) {
   mbl match {
-  | List.Cons((pats, mg, ex), tl) ->
-    pats.find(pat -> pat_matches(context, self, pat)) match {
+  | List.Cons((pat, mg, ex), tl) ->
+    matched = pat.i1 match {
+    | A.Pat_or(pats) -> pats.find(p -> pat_matches(context, self, p))
+    | _ -> if (pat_matches(context, self, pat)) Some(pat) else None()
+    };
+    matched match {
     | None() -> find_matching_pattern_in_mbl(context, self, tl)
-    | Some(pat) -> Some((pat, mg, ex))
+    | Some(p) -> Some((p, mg, ex))
     }
   | List.Nil() -> None()
   }
@@ -1498,9 +1497,9 @@ fun replace_inst_match_branch(
   cd: A.Class_def,
   p: A.Match_branch,
 ): A.Match_branch {
-  (ps, maybe_guard, e) = p;
+  (pat, maybe_guard, e) = p;
   (
-    ps.map(pat -> replace_inst_pattern(cd, pat)),
+    replace_inst_pattern(cd, pat),
     maybe_guard.map(ex -> replace_inst_expr(cd, ex)),
     replace_inst_expr(cd, e),
   )

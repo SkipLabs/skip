@@ -546,8 +546,14 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   fun convertPatternBranch(tree: ParseTree): SkipAst.Match_branch {
     tree match {
     | ParseTree.PatternBranchTree{patterns, ifClause, value} ->
+      pats = this.convertList(patterns, this.convertPattern);
+      pat = if (pats.size() == 1) {
+        pats[0]
+      } else {
+        (this.convertPos(patterns), SkipAst.Pat_or(pats))
+      };
       (
-        List::createFromItems(this.convertList(patterns, this.convertPattern)),
+        pat,
         this.convertIfClause(ifClause),
         this.convertExpressionSequence(value),
       )
@@ -1445,30 +1451,26 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       Positional(Array[]),
     );
     success_branch = (
-      List[
-        (
-          range,
-          SkipAst.Pat_type(
-            SkipAst.Tid_object(SkipAst.Tclass((range, "Success"))),
-            Some(Positional(Array[(range, SkipAst.Pat_var((range, "!x")))])),
-            SkipAst.Complete(),
-          ),
+      (
+        range,
+        SkipAst.Pat_type(
+          SkipAst.Tid_object(SkipAst.Tclass((range, "Success"))),
+          Some(Positional(Array[(range, SkipAst.Pat_var((range, "!x")))])),
+          SkipAst.Complete(),
         ),
-      ],
+      ),
       None(),
       (range, SkipAst.Var((range, "!x"))),
     );
     early_return_branch = (
-      List[
-        (
-          range,
-          SkipAst.Pat_type(
-            SkipAst.Tid_object(SkipAst.Tclass((range, "Failure"))),
-            Some(Positional(Array[(range, SkipAst.Pat_var((range, "!x")))])),
-            SkipAst.Complete(),
-          ),
+      (
+        range,
+        SkipAst.Pat_type(
+          SkipAst.Tid_object(SkipAst.Tclass((range, "Failure"))),
+          Some(Positional(Array[(range, SkipAst.Pat_var((range, "!x")))])),
+          SkipAst.Complete(),
         ),
-      ],
+      ),
       None(),
       (range, SkipAst.Return((range, SkipAst.Var((range, "!x"))))),
     );

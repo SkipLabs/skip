@@ -630,21 +630,12 @@ fun match_branch(
   subst: IMap<N.Type_>,
   p: T.Match_branch,
 ): T.Match_branch {
-  (pats, maybe_guard, e) = p;
+  (pat, maybe_guard, e) = p;
   (
-    patterns(context, env, subst, pats),
+    pattern(context, env, subst, pat),
     maybe_guard.map((ex -> expr(context, env, lambdas, subst, ex))),
     expr(context, env, lambdas, subst, e),
   )
-}
-
-fun patterns(
-  context: mutable SKStore.Context,
-  env: Env,
-  subst: IMap<N.Type_>,
-  pats: List<T.Pattern>,
-): List<T.Pattern> {
-  pats.map(pat -> pattern(context, env, subst, pat))
 }
 
 fun pattern(

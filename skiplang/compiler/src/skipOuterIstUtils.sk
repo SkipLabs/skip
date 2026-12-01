@@ -406,7 +406,7 @@ mutable base class Visitor {
   mutable fun match_branch(b: O.MatchBranch): (Bool, O.MatchBranch) {
     (this.stmt_opt(b.guard), this.stmt(b.action)) match {
     | ((false, _), (false, _)) -> (false, b)
-    | ((_, guard), (_, action)) -> (true, O.MatchBranch(b.pats, guard, action))
+    | ((_, guard), (_, action)) -> (true, O.MatchBranch(b.pat, guard, action))
     }
   }
 
@@ -891,7 +891,7 @@ fun transform_stmt_children(
 ): O.Stmt {
   map_match_branch_list = mbl ->
     mbl.map(mb ->
-      O.MatchBranch(mb.pats, mb.guard.map(map_stmt), map_stmt(mb.action))
+      O.MatchBranch(mb.pat, mb.guard.map(map_stmt), map_stmt(mb.action))
     );
   map_switch_branch_list = sbl ->
     sbl.map(sb -> O.SwitchBranch(sb.cases, map_stmt(sb.action)));
@@ -1008,7 +1008,7 @@ fun map_match_branch_list(
 ): List<O.MatchBranch> {
   mbl.map(mb ->
     O.MatchBranch(
-      mb.pats,
+      mb.pat,
       mb.guard.map(p -> map_stmt(map_expr, p)),
       map_stmt(map_expr, mb.action),
     )
@@ -1257,7 +1257,7 @@ fun set_return_branches(
   ret: (O.Expr) -> O.Stmt,
   bs: List<O.MatchBranch>,
 ): List<O.MatchBranch> {
-  bs.map(mb -> O.MatchBranch(mb.pats, mb.guard, set_return(ret, mb.action)))
+  bs.map(mb -> O.MatchBranch(mb.pat, mb.guard, set_return(ret, mb.action)))
 }
 
 fun return_void(pos: FileRange): O.Stmt {
@@ -1398,7 +1398,7 @@ fun rename_binds_match_branch_list(
 ): List<O.MatchBranch> {
   mbl.map(mb ->
     O.MatchBranch(
-      mb.pats,
+      mb.pat,
       mb.guard.map(g -> rename_binds_stmt(new_id, names, g)),
       rename_binds_stmt(new_id, names, mb.action),
     )

@@ -2050,9 +2050,9 @@ fun malias_match_branch(
   env: Env,
   mb: A.Match_branch,
 ): A.Match_branch {
-  (pats, maybe_guard, e) = mb;
+  (pat, maybe_guard, e) = mb;
   (
-    pats.map(cur1 -> malias_pattern(context, env, cur1)),
+    malias_pattern(context, env, pat),
     maybe_guard.map(ex -> malias_expr(context, env, ex)),
     malias_expr(context, env, e),
   )
@@ -2527,9 +2527,9 @@ fun ext_class_tparams_match_branch(
   subst: SMap<A.Tparam>,
   mb: A.Match_branch,
 ): A.Match_branch {
-  (pats, maybe_guard, e) = mb;
+  (pat, maybe_guard, e) = mb;
   (
-    pats.map(cur1 -> ext_class_tparams_pattern(subst, cur1)),
+    ext_class_tparams_pattern(subst, pat),
     maybe_guard.map(ex -> ext_class_tparams_expr(subst, ex)),
     ext_class_tparams_expr(subst, e),
   )
@@ -2941,9 +2941,13 @@ fun check_valid_algebraic_met(
   met.body match {
   | (_, A.Body(A.BAlgebraic(mbl))) ->
     for (mb in mbl) {
-      (pats, _, _) = mb;
-      for (cur1 in pats) {
-        check_valid_algebraic_branch(classes, parent_name, cur1)
+      (pat, _, _) = mb;
+      pat.i1 match {
+      | A.Pat_or(pats) ->
+        for (cur1 in pats) {
+          check_valid_algebraic_branch(classes, parent_name, cur1)
+        }
+      | _ -> check_valid_algebraic_branch(classes, parent_name, pat)
       }
     }
   | _ -> void
@@ -3706,13 +3710,9 @@ fun match_branch(
   env: Env,
   mb: A.Match_branch,
 ): A.Match_branch {
-  (pats, maybe_guard, e) = mb;
-  (env1, pats1) = pats.map_foldl((x, y) -> pattern(context, x, y), env);
-  (
-    pats1,
-    maybe_guard.map(ex -> expr(context, env1, ex)),
-    expr(context, env1, e),
-  )
+  (pat, maybe_guard, e) = mb;
+  (env1, pat1) = pattern(context, env, pat);
+  (pat1, maybe_guard.map(ex -> expr(context, env1, ex)), expr(context, env1, e))
 }
 
 fun pattern(

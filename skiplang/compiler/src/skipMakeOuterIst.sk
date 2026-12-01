@@ -1499,9 +1499,9 @@ fun toplevel_match_branch(
   env: Env,
   x: TAst.Match_branch,
 ): O.MatchBranch {
-  (pats, maybe_guard, e) = x;
+  (pat, maybe_guard, e) = x;
   O.MatchBranch(
-    patterns(pats),
+    pattern(pat),
     maybe_guard.map(x -> toplevel_block(new_id, env, x)),
     toplevel_block(new_id, env, e),
   )
@@ -1513,16 +1513,12 @@ fun match_branch(
   tmp: O.LocalVar,
   x: TAst.Match_branch,
 ): O.MatchBranch {
-  (pats, maybe_guard, e) = x;
+  (pat, maybe_guard, e) = x;
   O.MatchBranch(
-    patterns(pats),
+    pattern(pat),
     maybe_guard.map((x -> fun_body(new_id, x))),
     block(new_id, env, tmp, e),
   )
-}
-
-fun patterns(pats: List<TAst.Pattern>): List<O.Pattern> {
-  pats.map(pattern)
 }
 
 fun pattern(pat: TAst.Pattern): O.Pattern {
