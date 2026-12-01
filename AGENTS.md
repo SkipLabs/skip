@@ -57,8 +57,9 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 
 ## Commits
 
-- **Split work into small, reviewable, single-purpose commits** — never dump a multi-part change into one catch-all commit. One logical change per commit; an `"and"`, `"also"`, or `";"` in the subject is a red flag.
-- **Separate mechanical from behavioral changes**: put renames, formatting/refactors, and dead-code removals in their own commits apart from functional changes.
+- **Split work into small, reviewable, single-purpose commits** — if a commit is splittable, split it; never dump a multi-part change into one catch-all commit. One logical change per commit; red flags include `"and"`, `"also"`, or `";"` in the subject, or a bullet list in the commit description.
+- **Separate mechanical from behavioral changes**: put renames, formatting/refactors, and dead-code removals in their own commits, usually *before* behavioral changes.
+- **Pin behavior with tests first**: for a bug fix or behavior change, ideally add tests in an earlier commit to pin current behavior, then apply the fix and update test expectations in a later commit so the impact is directly visible in the diff.
 - **Separate distinct fixes, guardrails, and sub-features**: each independent fix, validation, or sub-feature gets its own commit.
 - **Keep unrelated docs or version bumps separate** when they are not strictly part of a single tiny fix, and keep every commit self-contained (compiles and passes formatting).
 - **Prefer multiple logical commits in one PR** over stacked PRs, unless a stack is genuinely warranted (e.g., independent merge order or cross-cutting size).
