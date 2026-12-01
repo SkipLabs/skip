@@ -404,8 +404,7 @@ fun printComment(comment: Token.Comment): Doc {
         starIndex = index;
         loop {
           pos.current() match {
-          | Some(' ')
-          | Some('\t') ->
+          | Some(' ' | '\t') ->
             _ = pos.next();
             !starIndex = starIndex + 1
           | Some('*') ->
@@ -626,8 +625,8 @@ fun printBinaryExpression(
 }
 
 fun isMemberish(t: ParseTree): Bool {
-  t is ParseTree.MemberSelectionExpressionTree _ ||
-    t is ParseTree.CallArrayExpressionTree _
+  t is (ParseTree.MemberSelectionExpressionTree _
+  | ParseTree.CallArrayExpressionTree _)
 }
 
 fun isCallArrayInteger(t: ParseTree): Bool {
@@ -663,13 +662,14 @@ fun printMemberNode(ctx: Context, t: ParseTree): Doc {
 }
 
 fun isFactory(t: ParseTree): Bool {
-  t is ParseTree.GenericTypeNameTree{
+  t is (ParseTree.GenericTypeNameTree{
     name => ParseTree.TokenTree{
       token => Token.Token{kind => TokenKind.TYPE_IDENTIFIER()},
     },
-  } ||
-    t is ParseTree.TokenTree{token => Token.Token{kind => TokenKind.THIS()}} ||
-    t is ParseTree.TokenTree{token => Token.Token{kind => TokenKind.STATIC()}}
+  }
+  | ParseTree.TokenTree{
+    token => Token.Token{kind => TokenKind.THIS() | TokenKind.STATIC()},
+  })
 }
 
 fun printMemberChain(ctx: Context, t: ParseTree): Doc {
@@ -848,12 +848,13 @@ fun printMemberChain(ctx: Context, t: ParseTree): Doc {
 }
 
 fun shouldExpandBinary(ctx: Context, n: Int = 0): Bool {
-  ctx.getParent(n + 1) is ParseTree.IfExpressionTree _ ||
-    ctx.getParent(n + 1) is ParseTree.WhileLoopExpressionTree _ ||
-    ctx.getParent(n + 1) is ParseTree.InfiniteLoopExpressionTree _ ||
-    ctx.getParent(n + 1) is ParseTree.IfClauseTree _ ||
-    ctx.getParent(n + 1) is ParseTree.SimpleBindingExpressionTree _ ||
-    (ctx.getParent(n + 1) is ParseTree.UnaryExpressionTree _ &&
+  parent = ctx.getParent(n + 1);
+  parent is (ParseTree.IfExpressionTree _
+  | ParseTree.WhileLoopExpressionTree _
+  | ParseTree.InfiniteLoopExpressionTree _
+  | ParseTree.IfClauseTree _
+  | ParseTree.SimpleBindingExpressionTree _) ||
+    (parent is ParseTree.UnaryExpressionTree _ &&
       ctx.getParent(n + 2) is ParseTree.SimpleBindingExpressionTree _)
 }
 
@@ -1187,9 +1188,9 @@ fun printTree(ctx: Context, t: ParseTree): Doc {
     };
 
     shouldInline =
-      firstNonMemberParent is ParseTree.SimpleBindingExpressionTree _ ||
-      firstNonMemberParent is ParseTree.InitializerTree _ ||
-      firstNonMemberParent is ParseTree.NamedArgumentValueTree _ ||
+      firstNonMemberParent is (ParseTree.SimpleBindingExpressionTree _
+      | ParseTree.InitializerTree _
+      | ParseTree.NamedArgumentValueTree _) ||
       (member.matchTreeKind(TokenKind.NONTYPE_IDENTIFIER()) &&
         object.matchTreeKind(TokenKind.NONTYPE_IDENTIFIER()) &&
         !(parent is ParseTree.MemberSelectionExpressionTree _));

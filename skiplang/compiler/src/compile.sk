@@ -327,19 +327,13 @@ fun mergeSpecializerFiles(
 ): SKStore.File {
   (key, left, right) match {
   | (
-    O.GClassNameKey _,
+    O.GClassNameKey _
+    | O.GClassArgumentKey _
+    | O.SupertypesKey _
+    | O.SubtypesKey _,
     O.SortedSetSClassIDFile(x),
     O.SortedSetSClassIDFile(y),
   ) ->
-    O.SortedSetSClassIDFile(x.union(y))
-  | (
-    O.GClassArgumentKey _,
-    O.SortedSetSClassIDFile(x),
-    O.SortedSetSClassIDFile(y),
-  ) ->
-    O.SortedSetSClassIDFile(x.union(y))
-  | (O.SupertypesKey _, O.SortedSetSClassIDFile(x), O.SortedSetSClassIDFile(y))
-  | (O.SubtypesKey _, O.SortedSetSClassIDFile(x), O.SortedSetSClassIDFile(y)) ->
     O.SortedSetSClassIDFile(x.union(y))
   | (O.HalfSClassKey _, O.SClassIDFile(x), O.SClassIDFile(y)) ->
     if (x != y) {

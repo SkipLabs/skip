@@ -3385,20 +3385,12 @@ fun check_late_static_body(
 // on long chains of A.Bind and A.Seq
 //
 fun expr(context: mutable SKStore.Context, env_: Env, ex_: A.Expr): A.Expr {
-  kids = e ->
-    e match {
-    | (_, A.Bind _)
-    | (_, A.Seq _) ->
-      true
-    | _ -> false
-    };
+  kids = e -> e is (_, A.Bind _ | A.Seq _);
   init = ExprState{env => env_, stack => List[], expr => ex_, child => false};
   cycle(init, state -> {
     if (state.child == kids(state.expr)) {
       f = state.expr match {
-      | (_, A.Bind _)
-      | (_, A.Seq _) ->
-        state.expr
+      | (_, A.Bind _ | A.Seq _) -> state.expr
       | (pos, e_) -> (pos, expr_(context, state.env, pos, e_))
       };
       state.stack match {
