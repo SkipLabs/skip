@@ -1,5 +1,56 @@
 module SKTest;
 
+value class Shard{index: Int, count: Int} uses Equality, Show {
+  fun toString(): String {
+    `${this.index}/${this.count}`
+  }
+
+  // Deterministic modulo slice: returns items whose 0-based index satisfies
+  // `i % count == index`. Callers should pass a deterministically ordered
+  // sequence (e.g. `.sorted()`) so shards partition the input without gaps or
+  // duplicates.
+  fun slice<T>(items: readonly Sequence<T>): Array<T> {
+    if (this.count <= 1) {
+      return items.collect(Array)
+    };
+    items
+      .values()
+      .enumerated()
+      .filterMap(p ->
+        if (p.i0 % this.count == this.index) Some(p.i1) else None()
+      )
+      .collect(Array)
+  }
+
+  // Deterministic group-preserving slice: items with the same `key(item)`
+  // always land in the same shard, and distinct groups are assigned round-robin
+  // in order of first appearance.
+  fun sliceBy<T, K: Hashable & Equality>(
+    items: readonly Sequence<T>,
+    key: T -> K,
+  ): Array<T> {
+    if (this.count <= 1) {
+      return items.collect(Array)
+    };
+    groupIdx = mutable Map<K, Int>[];
+    result = mutable Vector<T>[];
+    for (item in items) {
+      k = key(item);
+      idx = groupIdx.maybeGet(k) match {
+      | Some(i) -> i
+      | None() ->
+        i = groupIdx.size();
+        groupIdx.set(k, i);
+        i
+      };
+      if (idx % this.count == this.index) {
+        result.push(item)
+      }
+    };
+    result.toArray()
+  }
+}
+
 class Test{
   name: String,
   func: untracked () ~> void,
