@@ -7,7 +7,9 @@ untracked fun test_harness(
   // predicate — no wasm harness prepares artifacts through this hook).
   parent_setup: untracked (Int, (String, String) ~> Bool) ~> void = (_, _) ~>
     void,
+  sharded_tests: readonly Map<String, readonly Sequence<ShardedTest>> = Map[],
 ): void {
+  all_tests = mergeShardedTests(tests, sharded_tests, 1);
   args = Cli.Command("tests")
     .about("Run tests")
     .arg(
@@ -36,8 +38,8 @@ untracked fun test_harness(
     .help()
     .parseArgs();
   if (args.getBool("list")) {
-    for (testSuite in tests.keys()) {
-      for (test in tests[testSuite]) {
+    for (testSuite in all_tests.keys()) {
+      for (test in all_tests[testSuite]) {
         print_string(testSuite + "." + test.name)
       }
     };
@@ -53,8 +55,8 @@ untracked fun test_harness(
   valid = (name, filter) ->
     if (strict) name == filter else name.contains(filter);
   success = true;
-  for (testSuite in tests.keys()) {
-    for (test in tests[testSuite]) {
+  for (testSuite in all_tests.keys()) {
+    for (test in all_tests[testSuite]) {
       if (!valid(testSuite + "." + test.name, filter)) {
         continue
       };

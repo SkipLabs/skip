@@ -1,11 +1,115 @@
 module SKTest;
 
+value class Shard{index: Int, count: Int} uses Equality, Show {
+  fun toString(): String {
+    `${this.index}/${this.count}`
+  }
+
+  // Deterministic modulo slice: returns items whose 0-based index satisfies
+  // `i % count == index`. Callers should pass a deterministically ordered
+  // sequence (e.g. `.sorted()`) so shards partition the input without gaps or
+  // duplicates.
+  fun slice<T>(items: readonly Sequence<T>): Array<T> {
+    if (this.count <= 1) {
+      return items.collect(Array)
+    };
+    items
+      .values()
+      .enumerated()
+      .filterMap(p ->
+        if (p.i0 % this.count == this.index) Some(p.i1) else None()
+      )
+      .collect(Array)
+  }
+
+  // Deterministic group-preserving slice: items with the same `key(item)`
+  // always land in the same shard, and distinct groups are assigned round-robin
+  // in order of first appearance.
+  fun sliceBy<T, K: Hashable & Equality>(
+    items: readonly Sequence<T>,
+    key: T -> K,
+  ): Array<T> {
+    if (this.count <= 1) {
+      return items.collect(Array)
+    };
+    groupIdx = mutable Map<K, Int>[];
+    result = mutable Vector<T>[];
+    for (item in items) {
+      k = key(item);
+      idx = groupIdx.maybeGet(k) match {
+      | Some(i) -> i
+      | None() ->
+        i = groupIdx.size();
+        groupIdx.set(k, i);
+        i
+      };
+      if (idx % this.count == this.index) {
+        result.push(item)
+      }
+    };
+    result.toArray()
+  }
+}
+
 class Test{
   name: String,
   func: untracked () ~> void,
   file: String = "unknown",
   lineno: Int = -1,
 } {}
+
+class ShardedTest{
+  name: String,
+  func: untracked Shard ~> void,
+  file: String = "unknown",
+  lineno: Int = -1,
+} {
+  fun expand(nshards: Int): Array<Test> {
+    count = max(1, nshards);
+    if (count == 1) {
+      return Array[
+        Test{
+          name => this.name,
+          func => untracked () ~> this.func(Shard{index => 0, count => 1}),
+          file => this.file,
+          lineno => this.lineno,
+        },
+      ]
+    };
+    Array::fillBy(count, index ->
+      Test{
+        name => `${this.name}_${index}`,
+        func => untracked () ~> this.func(Shard{index, count}),
+        file => this.file,
+        lineno => this.lineno,
+      }
+    )
+  }
+}
+
+fun defaultShards(njobs: Int): Int {
+  max(1, min(njobs, 8))
+}
+
+fun mergeShardedTests(
+  tests: readonly Map<String, readonly Sequence<Test>>,
+  sharded_tests: readonly Map<String, readonly Sequence<ShardedTest>>,
+  nshards: Int,
+): Map<String, Array<Test>> {
+  merged = mutable Map<String, mutable Vector<Test>>[];
+  for ((suite, suiteTests) in tests.items()) {
+    merged.set(suite, Vector::mcreateFromItems(suiteTests))
+  };
+  for ((suite, suiteSharded) in sharded_tests.items()) {
+    vec = merged.getOrAdd(suite, () -> mutable Vector[]);
+    for (st in suiteSharded) {
+      for (t in st.expand(nshards)) {
+        vec.push(t)
+      }
+    }
+  };
+  merged.map((_, v) -> v.toArray())
+}
 
 untracked fun run_test(test: Test, res: TestResult): TestResult {
   time = () ~> Time.time_ms().toFloat() / 1000.0;
@@ -41,7 +145,17 @@ untracked fun main(): void {
     };
     tests[testSuite].push(Test{name => testName, func => #function})
   };
-  test_harness(tests)
+  sharded_tests = mutable Map[];
+  #forEachFunction (@test_sharded, #function, #functionName) {
+    (testSuite, testName) = #functionName.splitFirst(".");
+    if (!sharded_tests.containsKey(testSuite)) {
+      sharded_tests.set(testSuite, mutable Vector[])
+    };
+    sharded_tests[testSuite].push(
+      ShardedTest{name => testName, func => #function},
+    )
+  };
+  test_harness(tests, (_, _) ~> void, sharded_tests)
 }
 
 module end;

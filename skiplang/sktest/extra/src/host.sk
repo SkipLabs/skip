@@ -169,6 +169,7 @@ untracked fun test_harness(
   // workers apply), so the preparation covers exactly the tests that will run.
   parent_setup: untracked (Int, (String, String) ~> Bool) ~> void = (_, _) ~>
     void,
+  sharded_tests: readonly Map<String, readonly Sequence<ShardedTest>> = Map[],
 ): void {
   args = Cli.Command("tests")
     .about("Run tests")
@@ -186,6 +187,13 @@ untracked fun test_harness(
         .short("j")
         .about("Number of parallel jobs, defaults to # of CPUs")
         .default(8), // TODO: Properly determine available cores.
+    )
+    .arg(
+      Cli.Arg::int("shards")
+        .long("shards")
+        .about(
+          "Number of shards for @test_sharded tests (defaults to min(jobs, 8))",
+        ),
     )
     .arg(Cli.Arg::string("junitxml").about("Generate a JUnit XML report"))
     .arg(
@@ -207,23 +215,40 @@ untracked fun test_harness(
   // filter is a substring convenience. Both empty = run everything.
   suiteFilters = parseSuiteFilters(Environ.varOpt("SKTEST_FILTERS"));
 
-  if (args.getBool("list")) {
-    tests.keys().each(print_string);
-    skipExit(0)
-  };
-
   // Subprocesses receive both filters via the environment (they are re-exec'd
   // with no argv), so read the positional filter from SKTEST_FILTER there.
   Environ.varOpt("SKTEST_RANK") match {
   | Some(rank) ->
+    worker_njobs = Environ.var("SKTEST_JOBS").toInt();
+    worker_nshards = Environ.varOpt("SKTEST_SHARDS") match {
+    | Some(s) -> max(1, s.toInt())
+    | None() -> defaultShards(worker_njobs)
+    };
+    worker_tests = mergeShardedTests(tests, sharded_tests, worker_nshards);
     test_job(
-      tests,
+      worker_tests,
       suiteFilters,
       Environ.var("SKTEST_FILTER"),
-      Environ.var("SKTEST_JOBS").toInt(),
+      worker_njobs,
       rank.toInt(),
     )
   | None() -> void
+  };
+
+  njobs = args.getInt("jobs");
+  nshards = args.maybeGetInt("shards") match {
+  | Some(s) -> max(1, s)
+  | None() ->
+    Environ.varOpt("SKTEST_SHARDS") match {
+    | Some(s) -> max(1, s.toInt())
+    | None() -> defaultShards(njobs)
+    }
+  };
+  all_tests = mergeShardedTests(tests, sharded_tests, nshards);
+
+  if (args.getBool("list")) {
+    all_tests.keys().each(print_string);
+    skipExit(0)
   };
 
   reporters = mutable Vector<mutable TestReporter>[
@@ -234,7 +259,6 @@ untracked fun test_harness(
   );
 
   nameFilter = args.maybeGetString("filter").default("");
-  njobs = args.getInt("jobs");
 
   // Parent-only, before forking: give the harness a chance to prepare shared
   // artifacts for the workers to read (only for the tests that will run).
@@ -242,7 +266,7 @@ untracked fun test_harness(
     matchesFilters(suite, name, suiteFilters, nameFilter)
   );
 
-  expected_tests = assign_all_tests(tests, suiteFilters, nameFilter, njobs);
+  expected_tests = assign_all_tests(all_tests, suiteFilters, nameFilter, njobs);
 
   procs = Array::fillBy(njobs, rank -> {
     Posix.Popen::create{
@@ -250,6 +274,7 @@ untracked fun test_harness(
       env => Map[
         "SKTEST_RANK" => rank.toString(),
         "SKTEST_JOBS" => njobs.toString(),
+        "SKTEST_SHARDS" => nshards.toString(),
         "SKTEST_FILTERS" => suiteFilters.join("\n"),
         "SKTEST_FILTER" => nameFilter,
       ],

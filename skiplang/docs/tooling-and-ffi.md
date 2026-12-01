@@ -101,7 +101,8 @@ module end;
 ```
 
 - **Assertions (`module SKTest`)**: `expectEq<T: frozen & Equality>`, `expectNe`, `expectCmp(actual, expected, cmpFn, msg?)`, `expectTrue`, `expectFalse`, `expectThrow(f, msg?)`, `fail(msg?)`, and host-only `expectStdout(f, expectedFile)`.
-- **Host runner flags**: `[filter]` (substring on suite name), `-j`/`--jobs <N>` (default `8`), `--list`, `--junitxml <PATH>`, `-v`/`--verbose`. Env `SKTEST_FILTERS` takes whitespace/newline-separated exact suite names.
+- **Sharded tests (`@test_sharded`)**: annotate `untracked Shard ~> void` (or `Shard -> void`) functions inside a `module` with `@test_sharded`. Each expands into `name_0`..`name_{nshards-1}` (or `name` when `nshards == 1`; wasm32 always uses `1`). `SKTest.Shard{index, count}` provides `slice(items)` (modulo partitioning) and `sliceBy(items, key)` (group-preserving partitioning).
+- **Host runner flags**: `[filter]` (substring on suite name), `-j`/`--jobs <N>` (default `8`), `--shards <N>` (overrides `SKTEST_SHARDS`, default `min(jobs, 8)`), `--list`, `--junitxml <PATH>`, `-v`/`--verbose`. Env `SKTEST_FILTERS` takes whitespace/newline-separated exact suite names; `SKTEST_SHARDS` sets the default shard count.
 - **`bin/run-sktest.sh` env vars**: `SKTEST_JOBS`, `SKTEST_PROFILE`, `SKTEST_SKCOPT`, `SKTEST_JUNIT`. Locally invokes `skargo test`; under `CIRCLECI`, splits suites across CI nodes via `skargo test --list` + `SKTEST_FILTERS`.
 
 ---
