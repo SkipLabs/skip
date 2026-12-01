@@ -1,0 +1,37 @@
+module Runtime_TryMutableReturn;
+
+@no_inline
+fun runFn(g: () -> void): void {
+  g()
+}
+
+fun idOptCap<T>(f: () -> T): T {
+  r: ?T = None();
+  runFn(() -> {
+    !r = Some(f())
+  });
+  r.fromSome()
+}
+
+@exptest
+fun main(): void {
+  v = mutable Vector[1];
+  v1 = try {
+    v.push(2);
+    v
+  } catch {
+  | _ -> v
+  };
+  v1.push(3);
+  v2 = idOptCap(() -> {
+    v1.push(4);
+    v1
+  });
+  v2.push(5);
+  print_string(v2.collect(Array).toString());
+
+  f: Int -> Int = idOptCap(() -> (n: Int) -> n + 5);
+  print_string(f(37).toString())
+}
+
+module end;
