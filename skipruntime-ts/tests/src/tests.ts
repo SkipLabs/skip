@@ -465,8 +465,8 @@ class BuggyUserMapReduceResource implements Resource<Input_NN> {
   }
 }
 
-const buggyUserMapReduceService: AnySkipService = {
-  inputs: { input: new InputDefinition() },
+const buggyUserMapReduceService = {
+  inputs: { input: new InputDefinition<number, number>() },
   resources: { buggyUserMapReduce: BuggyUserMapReduceResource },
 
   createGraph(inputCollections: Input_NN) {
@@ -492,8 +492,8 @@ class FallbackUserMapReduceResource implements Resource<Input_NN> {
   }
 }
 
-const fallbackUserMapReduceService: AnySkipService = {
-  inputs: { input: new InputDefinition() },
+const fallbackUserMapReduceService = {
+  inputs: { input: new InputDefinition<number, number>() },
   resources: { fallbackUserMapReduce: FallbackUserMapReduceResource },
 
   createGraph(inputCollections: Input_NN) {
