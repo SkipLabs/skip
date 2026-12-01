@@ -31,7 +31,7 @@ fi
 check-file () {
     file=$1
     # select formatter based on filename extension, must transform stdin to stdout
-    if [[ "$file" == *.sk && "$file" != skiplang/tree-sitter-skip/test/* ]]; then # keep in sync with fmt-sk in Makefile
+    if [[ "$file" == *.sk ]]; then # keep in sync with fmt-sk in Makefile
         fmt="skfmt --assume-filename=$file"
     elif [[ "$file" =~ .*\.(c|cc|cpp|h|hh|hpp)$ ]]; then # keep in sync with fmt-c in Makefile
         fmt="clang-format --assume-filename=$file"

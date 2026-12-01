@@ -2,6 +2,8 @@
 
 [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) grammar for the [Skip](https://skiplabs.io) programming language, with syntax highlighting (`queries/highlights.scm`) and code navigation (`queries/tags.scm`) queries.
 
+Generated files (`src/`, `bindings/`, `Cargo.toml`) are not tracked in git; regenerate them on demand with `tree-sitter-cli`.
+
 ## Usage & development
 
 Install `tree-sitter-cli` (from `skiplang/tree-sitter-skip/`):
@@ -35,6 +37,13 @@ printf '{"parser-directories":["%s"]}\n' "$(dirname "$PWD")" > /tmp/ts-config.js
 npx tree-sitter tags --config-path /tmp/ts-config.json ../arparser/src/error.sk
 ```
 
-## GitHub code navigation
+## Publishing for GitHub code navigation
 
-`queries/tags.scm` follows [GitHub code navigation](https://github.com/github/code-navigation) conventions (`@definition.{module,class,trait,type,function,method,constant,field}` and `@reference.call`), and `Cargo.toml` + `bindings/rust/` expose the `tree-sitter-skip` Rust crate (`LANGUAGE`, `NODE_TYPES`, `HIGHLIGHTS_QUERY`, `TAGS_QUERY`) ready for publishing to [crates.io](https://crates.io).
+`queries/tags.scm` follows [GitHub code navigation](https://github.com/github/code-navigation) conventions (`@definition.{module,class,trait,type,function,method,constant,field}` and `@reference.call`). To generate the Rust crate bindings from `tree-sitter.json` and publish `tree-sitter-skip` to [crates.io](https://crates.io):
+
+```bash
+npx tree-sitter init --update
+npx tree-sitter generate
+cargo test
+cargo publish
+```
