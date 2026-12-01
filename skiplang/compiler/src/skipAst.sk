@@ -257,13 +257,37 @@ base class Callable_def{
     this.native_.isSome() || this.isLoweredNatively()
   }
 
-  /* A `native` declaration must say how it is lowered. */
+  /* A `native` declaration must say how it is lowered, and external C/C++
+   * bindings (@cpp_extern / @cpp_runtime) cannot declare default parameter
+   * values because skc lowers optional arguments by prepending a hidden
+   * `optional.supplied` parameter to the ABI. */
   fun checkNativeDecl(): void {
     if (this.native_.isSome() && !this.isLoweredNatively()) {
       SkipError.error(
         this.name.i0,
         `Native ${this.what()} must be declared with @cpp_extern, @cpp_runtime, or @intrinsic`,
       )
+    };
+    if (
+      annotationsContainParam(
+        this.annotations,
+        "@cpp_extern",
+        this.name.i0,
+      ).isSome() ||
+      annotationsContainParam(
+        this.annotations,
+        "@cpp_runtime",
+        this.name.i0,
+      ).isSome()
+    ) {
+      this.params.each(param -> {
+        if (param.value.isSome()) {
+          SkipError.error(
+            param.name.i0,
+            `External native ${this.what()} (@cpp_extern/@cpp_runtime) cannot have default parameter values; wrap the native call in a regular Skip function instead`,
+          )
+        }
+      })
     }
   }
 
