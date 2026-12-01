@@ -50,6 +50,38 @@ fun sumPair(p: (Val, Val)): Int {
   }
 }
 
+class Grid10Val(
+  v0: Val,
+  v1: Val,
+  v2: Val,
+  v3: Val,
+  v4: Val,
+  v5: Val,
+  v6: Val,
+  v7: Val,
+  v8: Val,
+  v9: Val,
+)
+
+fun sumGrid10(g: Grid10Val): Int {
+  g match {
+  | Grid10Val(
+    A(x0) | B(x0),
+    A(x1) | B(x1),
+    A(x2) | B(x2),
+    A(x3) | B(x3),
+    A(x4) | B(x4),
+    A(x5) | B(x5),
+    A(x6) | B(x6),
+    A(x7) | B(x7),
+    A(x8) | B(x8),
+    A(x9) | B(x9),
+  ) ->
+    x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9
+  | _ -> -1
+  }
+}
+
 @exptest
 fun main(): void {
   ok1 = inUnitHyperCube(Grid12(0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0));
@@ -57,7 +89,13 @@ fun main(): void {
   s1 = sumPair((A(10), B(20)));
   s2 = sumPair((B(3), A(4)));
   s3 = sumPair((A(1), C()));
-  print_string(`${ok1} ${ok2} ${s1} ${s2} ${s3}`)
+  g1 = sumGrid10(
+    Grid10Val(A(1), B(2), A(3), B(4), A(5), B(6), A(7), B(8), A(9), B(10)),
+  );
+  g2 = sumGrid10(
+    Grid10Val(A(1), B(2), A(3), B(4), C(), B(6), A(7), B(8), A(9), B(10)),
+  );
+  print_string(`${ok1} ${ok2} ${s1} ${s2} ${s3} ${g1} ${g2}`)
 }
 
 module end;
