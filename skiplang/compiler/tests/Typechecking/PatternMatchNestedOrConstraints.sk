@@ -1,0 +1,87 @@
+module Typechecking_PatternMatchNestedOrConstraints;
+
+trait HasScore {
+  fun score(): Int;
+}
+
+class Alpha(n: Int) uses HasScore {
+  fun score(): Int {
+    this.n
+  }
+}
+
+class Beta(n: Int) uses HasScore {
+  fun score(): Int {
+    this.n * 2
+  }
+}
+
+base class Box<+T>
+class Left<+T: HasScore>(v: T) extends Box<T>
+class Right<+T: HasScore>(v: T) extends Box<T>
+class Plain<+T>(v: T) extends Box<T>
+
+fun sharedConstraint<T>(x: ?Box<T>): Int {
+  x match {
+  | Some(Left(v) | Right(v)) -> v.score()
+  | Some(Plain _) -> -1
+  | None() -> 0
+  }
+}
+
+trait TagA {
+  fun tagA(): String;
+}
+
+trait TagB {
+  fun tagB(): String;
+}
+
+class C1() uses TagA {
+  fun tagA(): String {
+    "c1"
+  }
+}
+
+class C2() uses TagB {
+  fun tagB(): String {
+    "c2"
+  }
+}
+
+base class DisjointBox<T>
+class Box1<T: TagA>(v: T) extends DisjointBox<T>
+class Box2<T: TagB>(v: T) extends DisjointBox<T>
+
+fun disjointConstraints<T>(x: ?DisjointBox<T>): ?T {
+  x match {
+  | Some(Box1(v) | Box2(v)) -> Some(v)
+  | None() -> None()
+  }
+}
+
+base class Gadt<+T>
+class GInt(Int) extends Gadt<Int>
+class GStr(String) extends Gadt<String>
+
+fun gadtNestedOr<T>(x: ?Gadt<T>): String {
+  x match {
+  | Some(GInt _ | GStr _) -> "some"
+  | None() -> "none"
+  }
+}
+
+@exptest
+fun main(): void {
+  d1 = disjointConstraints(Some(Box1(C1()))).fromSome().tagA();
+  d2 = disjointConstraints(Some(Box2(C2()))).fromSome().tagB();
+  print_string(
+    `${sharedConstraint(Some(Left(Alpha(3))))} ${sharedConstraint(
+      Some(Right(Beta(4))),
+    )} ${sharedConstraint(Some(Plain(Alpha(0))))} ${d1} ${d2} ${gadtNestedOr(
+      Some(GInt(1)),
+    )} ${gadtNestedOr(Some(GStr("a")))}`,
+  )
+}
+
+module end;

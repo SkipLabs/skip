@@ -125,16 +125,16 @@ class Build(
   }
 
   private fun get_ar(): Result<mutable ProcessBuilder, Error> {
+    // Always use llvm-ar so archive symbol indices stay valid when objects
+    // contain LLVM bitcode (e.g., wasm32 runtime or native LTO).
+    cmd = mutable ProcessBuilder("llvm-ar");
     if (this.get_target()?.contains("apple")) {
       // skc bundles these archives into .sklib files, and skc builds that
       // predate the arparser fix for BSD-format member names (such as the
       // bootstrap compiler) would drop every object from Apple's archives.
-      cmd = mutable ProcessBuilder("llvm-ar");
-      cmd.arg("--format=gnu");
-      Success(cmd)
-    } else {
-      Success(mutable ProcessBuilder("ar"))
-    }
+      cmd.arg("--format=gnu")
+    };
+    Success(cmd)
   }
 
   private fun getenv(v: String): Result<String, Error> {

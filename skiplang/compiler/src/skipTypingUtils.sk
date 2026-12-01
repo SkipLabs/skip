@@ -2447,6 +2447,42 @@ value class TparamConstraints private {
     )
   }
 
+  /* Combine tparam constraints from the alternatives of an or-pattern that each
+   * started from `this` (the base constraints).
+   * - Existing tparams keep their base bounds plus any new upper bound added by
+   *   every alternative.
+   * - Freshly introduced existential tparams (not present in `this`) keep their
+   *   bounds from the alternative that introduced them. */
+  fun intersectOrBranches(branches: Array<this>): this {
+    if (branches.isEmpty()) {
+      return this
+    };
+    if (branches.size() == 1) {
+      return branches[0]
+    };
+    first = branches[0];
+    rest = branches.drop(1);
+    uppers = this.uppers;
+    for (id => base_bounds in this.uppers) {
+      first_bounds = first.findUppers(id);
+      common_new = first_bounds.filter(t ->
+        !base_bounds.any(b -> b.i1 == t.i1) &&
+          rest.all(br -> br.findUppers(id).any(b -> b.i1 == t.i1))
+      );
+      if (!common_new.isEmpty()) {
+        !uppers = static::appendUppers(id, common_new, uppers);
+      };
+    };
+    for (br in branches) {
+      for (id => b_bounds in br.uppers) {
+        if (!this.hasTparam(id)) {
+          !uppers = static::appendUppers(id, b_bounds, uppers);
+        };
+      };
+    };
+    TparamConstraints{uppers}
+  }
+
   fun debug(_acc: Acc): void {
     print_error_ln("bounds: ");
     if (!this.uppers.isEmpty()) {

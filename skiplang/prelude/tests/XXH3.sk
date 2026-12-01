@@ -1,0 +1,54 @@
+module alias T = SKTest;
+
+module XXH3Test;
+
+@test
+fun testXXH3_128StringVectors(): void {
+  // Official XXH3_128bits vectors verified against `xxhsum -H2`.
+  T.expectEq(
+    XXH3.hash128String("").toStringHex(),
+    "99aa06d3014798d86001c324468d497f",
+  );
+  T.expectEq(
+    XXH3.hash128String("abc").toStringHex(),
+    "06b05ab6733a618578af5f94892f3950",
+  );
+  T.expectEq(
+    XXH3.hash128String("hello").toStringHex(),
+    "b5e9c1ad071b3e7fc779cfaa5e523818",
+  );
+
+  // Length boundaries across all XXH3_128bits regimes:
+  // 0, 1..3, 4..8, 9..16, 17..128, 129..240, 241..1024, >1024.
+  s16 = "0123456789abcdef";
+  s128 = s16.repeat(8);
+  s240 = s16.repeat(15);
+  s256 = s16.repeat(16);
+  s1024 = s16.repeat(64);
+  T.expectEq(XXH3.hash128String(s16), XXH3.hash128String(s16));
+  T.expectTrue(XXH3.hash128String(s128) != XXH3.hash128String(s240));
+  T.expectTrue(XXH3.hash128String(s240) != XXH3.hash128String(s256));
+  T.expectTrue(XXH3.hash128String(s256) != XXH3.hash128String(s1024));
+
+  // Non-zero seed changes output.
+  seed = UInt64::fromInt(0x9e3779b185ebca87);
+  T.expectTrue(XXH3.hash128String("", seed) != XXH3.hash128String(""));
+  T.expectTrue(
+    XXH3.hash128String("hello", seed) != XXH3.hash128String("hello"),
+  );
+  T.expectTrue(XXH3.hash128String(s256, seed) != XXH3.hash128String(s256));
+}
+
+@test
+fun testXXH3_128Combine(): void {
+  a = XXH3.hash128String("alpha");
+  b = XXH3.hash128String("beta");
+  ab = XXH3.combine128(a, b);
+  ba = XXH3.combine128(b, a);
+  T.expectEq(ab, XXH3.combine128(a, b));
+  T.expectTrue(ab != ba);
+  T.expectTrue(ab != a);
+  T.expectTrue(ab != b);
+}
+
+module end;
