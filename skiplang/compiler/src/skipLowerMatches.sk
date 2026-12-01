@@ -44,13 +44,19 @@ value class IdExpr(id: String, e: O.Expr) uses Hashable, Equality {
   }
 }
 
-value class StrippedPattern(
+value class PatternNode<+T: StrippedPattern_>(
   ty: O.Type,
   pos: FileRange,
-  pat: StrippedPattern_,
+  pat: T,
 ) uses Hashable, Equality {
   fun hash(): Int {
     this.pat.hash()
+  }
+  fun ==(other: PatternNode<StrippedPattern_>): Bool {
+    this.ty == other.ty && this.pos == other.pos && this.pat == other.pat
+  }
+  fun !=(other: PatternNode<StrippedPattern_>): Bool {
+    !(this == other)
   }
   fun isWildcard(): Bool {
     this.pat.isWildcard()
@@ -60,15 +66,11 @@ value class StrippedPattern(
   }
 }
 
+type StrippedPattern = PatternNode<StrippedPattern_>;
+type AtomicPattern = PatternNode<AtomicPattern_>;
+
 base class StrippedPattern_ uses Hashable, Equality {
   children =
-  | PatAll()
-  | PatLiteral(lit: O.Literal)
-  | PatType(
-    matchClass: O.TypeIdentifier,
-    castType: O.Type,
-    params: UMap<StrippedParamPattern>,
-  )
   | PatOr(alts: Array<(StrippedPattern, Array<O.Stmt>)>)
 
   fun isWildcard(): Bool
@@ -82,6 +84,17 @@ base class StrippedPattern_ uses Hashable, Equality {
   | PatAll() -> true
   | PatType(tid, _, _) -> literalClassNames.contains(tid.name.id)
   | _ -> false
+}
+
+base class AtomicPattern_ extends StrippedPattern_ {
+  children =
+  | PatAll()
+  | PatLiteral(lit: O.Literal)
+  | PatType(
+    matchClass: O.TypeIdentifier,
+    castType: O.Type,
+    params: UMap<StrippedParamPattern>,
+  )
 }
 
 value class StrippedParamPattern(
@@ -100,6 +113,38 @@ class Row{
       this.actionId.id.hash(),
       Hashable.combine(this.patterns.hash(), this.guard.hash()),
     )
+  }
+}
+
+/* A Row whose leftmost column has been head-expanded into an AtomicPattern
+ * (guaranteed not PatOr), while tail columns may still contain PatOr. */
+class ExpandedRow{
+  actionId: O.Name,
+  inits: Array<O.Stmt>,
+  head: AtomicPattern,
+  tail: Array<StrippedPattern>,
+  guard: ?O.Stmt,
+} {
+  fun toRow(): Row {
+    Row{
+      actionId => this.actionId,
+      inits => this.inits,
+      patterns => Array[(this.head : StrippedPattern)].concat(this.tail),
+      guard => this.guard,
+    }
+  }
+
+  fun toTailRow(): Row {
+    Row{
+      actionId => this.actionId,
+      inits => this.inits,
+      patterns => this.tail,
+      guard => this.guard,
+    }
+  }
+
+  fun isAllWildcards(): Bool {
+    this.head.isWildcard() && this.tail.all(p ~> p.isWildcard())
   }
 }
 
@@ -149,8 +194,8 @@ fun from_block_stmt(bstmt: BlockStmt): O.Stmt {
 
 /* These shouldn't be making it to the backend, and all we need them for is to
  * act at buffers that keep the pattern matrix in sync. */
-fun makeWildcardPat(pat: StrippedPattern): StrippedPattern {
-  StrippedPattern(pat.ty, pat.pos, PatAll())
+fun makeWildcardPat(pat: StrippedPattern): AtomicPattern {
+  PatternNode(pat.ty, pat.pos, PatAll())
 }
 
 // TODO integrate with other caching
@@ -177,14 +222,14 @@ value class WeakKeyPat(pat: StrippedPattern) uses Hashable, Equality {
 
 fun add_typing_info(
   typing_info: SMap<UMap<StrippedParamPattern>>,
-  ppat: StrippedPattern,
-): StrippedPattern {
+  ppat: AtomicPattern,
+): AtomicPattern {
   (ty, pos, pat) = (ppat.ty, ppat.pos, ppat.pat);
   pat match {
   | PatType(tid, castType, _) ->
     tid_str = tid.name.id;
     new_params = typing_info[tid_str];
-    StrippedPattern(ty, pos, PatType(tid, castType, new_params))
+    PatternNode(ty, pos, PatType(tid, castType, new_params))
   | _ -> ppat
   }
 }
@@ -340,8 +385,8 @@ fun concretize_class(
 
 fun build_seen(
   typing_info: SMap<UMap<StrippedParamPattern>>,
-  pats: List<StrippedPattern>,
-): List<StrippedPattern> {
+  pats: List<AtomicPattern>,
+): List<AtomicPattern> {
   // correctness depends on scanning the list in reverse,
   // picking up the last instance of each unique pattern.
   // unclear why.
@@ -360,43 +405,61 @@ fun build_seen(
 /* Create a default matrix for P:
  * - cols 1..n of all rows whose col 0 is a WC,
  * - all other rows discarded */
-fun defaultMatrix(rows: List<Row>): List<Row> {
-  is_wc_row = r ~> !r.patterns.isEmpty() && r.patterns[0].isDefault();
-  rows.filter(is_wc_row).map(r ~> r with {patterns => r.patterns.drop(1)})
+fun defaultMatrix(rows: List<ExpandedRow>): List<Row> {
+  rows.filter(r ~> r.head.isDefault()).map(r ~> r.toTailRow())
 }
 
-/* Expand any PatOr in column 0 of @rows into one row per alternative,
+/* Expand any PatOr in column 0 of @rows into one ExpandedRow per alternative,
  * appending each alternative's binding initializers to the row's inits.
  * PatOr nodes in other columns remain unexpanded until those columns are
  * selected, avoiding Cartesian blowup. */
-fun expandOrRow(r: Row): List<Row> {
-  if (r.patterns.isEmpty()) return List[r];
-  r.patterns[0].pat match {
+fun expandOrHead(
+  actionId: O.Name,
+  inits: Array<O.Stmt>,
+  head: StrippedPattern,
+  tail: Array<StrippedPattern>,
+  guard: ?O.Stmt,
+): List<ExpandedRow> {
+  head.pat match {
   | PatOr(alts) ->
     List::createFromItems(alts)
       .map(alt -> {
         (altPat, altInits) = alt;
-        newPats = Array::fillBy(r.patterns.size(), idx ->
-          if (idx == 0) altPat else r.patterns[idx]
-        );
-        expandOrRow(
-          r with {
-            patterns => newPats,
-            inits => if (altInits.isEmpty()) {
-              r.inits
-            } else {
-              r.inits.concat(altInits)
-            },
-          },
+        expandOrHead(
+          actionId,
+          if (altInits.isEmpty()) inits else inits.concat(altInits),
+          altPat,
+          tail,
+          guard,
         )
       })
       .flatten()
-  | _ -> List[r]
+  | atomic @ AtomicPattern_ _ ->
+    List[
+      ExpandedRow{
+        actionId,
+        inits,
+        head => PatternNode(head.ty, head.pos, atomic),
+        tail,
+        guard,
+      },
+    ]
   }
 }
 
-fun expandOrRows(rows: List<Row>): List<Row> {
-  rows.map(expandOrRow).flatten()
+fun expandOrRows(rows: List<Row>): List<ExpandedRow> {
+  rows
+    .map(r -> {
+      invariant(!r.patterns.isEmpty(), "expandOrRows: empty pattern row");
+      expandOrHead(
+        r.actionId,
+        r.inits,
+        r.patterns[0],
+        r.patterns.drop(1),
+        r.guard,
+      )
+    })
+    .flatten()
 }
 
 fun swapCol<T>(c: Int, a: Array<T>): Array<T> {
@@ -482,9 +545,9 @@ mutable class MatchCompiler(
    * through this give ourselves all the typing information for the parameters of
    * B that we could ever need during the rest of the algorithm. */
   readonly fun dedupConstructors(
-    orig: List<StrippedPattern>,
-    expanded: List<StrippedPattern>,
-  ): List<StrippedPattern> {
+    orig: List<AtomicPattern>,
+    expanded: List<AtomicPattern>,
+  ): List<AtomicPattern> {
     build_typing_info = (acc, pat) -> {
       pat.pat match {
       | PatType(tid, _castType, params) ->
@@ -517,8 +580,8 @@ mutable class MatchCompiler(
 
   readonly fun concretizePatterns(
     context: mutable SKStore.Context,
-    patterns: List<StrippedPattern>,
-  ): (List<StrippedPattern>, List<StrippedPattern>) {
+    patterns: List<AtomicPattern>,
+  ): (List<AtomicPattern>, List<AtomicPattern>) {
     patterns match {
     | List.Nil() -> (List[], List[])
     | List.Cons(pat, rest) ->
@@ -530,7 +593,7 @@ mutable class MatchCompiler(
       | PatType(tid, castType, params) ->
         (ty, pos) = (pat.ty, pat.pos);
         update_pat = new_tid ->
-          StrippedPattern(ty, pos, PatType(new_tid, castType, params));
+          PatternNode(ty, pos, PatType(new_tid, castType, params));
         concrete_subs = concretize_class(context, this.program, tid);
         concrete_subs.foldl(
           (acc, sub_tid) -> {
@@ -552,8 +615,8 @@ mutable class MatchCompiler(
      with the constructors concretized and deduped. */
   readonly fun getRootConstructors(
     context: mutable SKStore.Context,
-    col: List<StrippedPattern>,
-  ): (List<StrippedPattern>, List<StrippedPattern>) {
+    col: List<AtomicPattern>,
+  ): (List<AtomicPattern>, List<AtomicPattern>) {
     (wildcards, ctors) = col.partition(p ~> p.isDefault());
     (orig, expanded) = this.concretizePatterns(context, ctors);
     deduped = this.dedupConstructors(orig, expanded);
@@ -632,12 +695,11 @@ mutable class MatchCompiler(
    * for the arguments to that pattern. */
   readonly fun buildOccurrences(
     expr: IdExpr,
-    pat: StrippedPattern,
+    pat: AtomicPattern,
   ): mutable Iterator<IdExpr> {
     pat.pat match {
     | PatAll()
-    | PatLiteral _
-    | PatOr _ ->
+    | PatLiteral _ ->
       Array[].iterator()
     | PatType(tid, castType, params) ->
       // Use castType not ty here as ty may be a more specific generic
@@ -673,13 +735,14 @@ mutable class MatchCompiler(
    */
   readonly fun specializeRow(
     context: mutable SKStore.Context,
-    con: StrippedPattern,
-    r: Row,
+    con: AtomicPattern,
+    r: ExpandedRow,
   ): ?Row {
-    invariant(!r.patterns.isEmpty(), "specialize_row: empty pattern row");
-    restPatsIter = () ~> r.patterns.iterator().drop(1);
-    restRow = () ~> r with {patterns => r.patterns.drop(1)};
-    (con.pat, r.patterns[0].pat) match {
+    restPatsIter = () ~> r.tail.iterator();
+    restRow = () ~> r.toTailRow();
+    makeRow = patterns ->
+      Row{actionId => r.actionId, inits => r.inits, patterns, guard => r.guard};
+    (con.pat, r.head.pat) match {
     // incoming wildcard
     | (PatAll(), PatAll()) -> Some(restRow())
     | (PatAll(), _) -> None()
@@ -695,26 +758,25 @@ mutable class MatchCompiler(
     | (PatLiteral _, PatType _) -> None()
     // incoming type constructor
     | (PatType(_, _, params), PatAll()) ->
-      wildcards = params.values().map(p -> makeWildcardPat(p.pat));
+      wildcards = params.values().map(p ->
+        (makeWildcardPat(p.pat) : StrippedPattern)
+      );
       patterns = wildcards.concat(restPatsIter()).collect(Array);
-      Some(r with {patterns})
+      Some(makeRow(patterns))
     | (PatType _, PatLiteral _) -> None()
     | (PatType(conTid, _, conParams), PatType(patTid, _, patParams)) ->
       if (this.isSubtype(context, conTid, patTid)) {
         patterns = this.normalizeParams(conParams, patParams, restPatsIter());
-        Some(r with {patterns})
+        Some(makeRow(patterns))
       } else {
         None()
       }
-    | (PatOr _, _)
-    | (_, PatOr _) ->
-      invariant_violation("Internal error: unexpanded PatOr in specializeRow")
     }
   }
 
   readonly fun generateBoolTest(
     expr: O.Expr,
-    compiledPats: List<(StrippedPattern, O.Stmt)>,
+    compiledPats: List<(AtomicPattern, O.Stmt)>,
     defaultBranch: ?O.Stmt,
   ): O.Stmt {
     pat_bool = p ~>
@@ -742,7 +804,7 @@ mutable class MatchCompiler(
   /* Given a set of compiled patterns generate a switch expression for those patterns. */
   readonly fun generateSwitch(
     expr: O.Expr,
-    compiledPats: List<(StrippedPattern, O.Stmt)>,
+    compiledPats: List<(AtomicPattern, O.Stmt)>,
     defaultBranch: ?O.Stmt,
   ): O.Stmt {
     /* We don't handle boolean switches in the native backend. So we need to
@@ -775,7 +837,7 @@ mutable class MatchCompiler(
   readonly fun isSaturated(
     context: mutable SKStore.Context,
     expr: O.Expr,
-    pats: List<StrippedPattern>,
+    pats: List<AtomicPattern>,
   ): Bool {
     expr.ty match {
     | O.Type(_, O.Tapply(name, _)) ->
@@ -810,7 +872,7 @@ mutable class MatchCompiler(
   readonly fun generateTypeSwitch(
     context: mutable SKStore.Context,
     expr: O.Expr,
-    compiledPats: List<(StrippedPattern, O.Stmt)>,
+    compiledPats: List<(AtomicPattern, O.Stmt)>,
     defaultBranch: ?O.Stmt,
   ): O.Stmt {
     pat_to_tid_list = pat ->
@@ -868,11 +930,11 @@ mutable class MatchCompiler(
 
   // compile (or retrieve) the subproblem induced by a root constructor
   mutable fun compileSub(
-    ctor: StrippedPattern,
+    ctor: AtomicPattern,
     exprs: Array<IdExpr>,
-    rows: List<Row>,
+    rows: List<ExpandedRow>,
     default: ?O.Stmt,
-  ): (StrippedPattern, O.Stmt) {
+  ): (AtomicPattern, O.Stmt) {
     /* Specializing a matrix w.r.t a constructor is just specializing each row
      * of the matrix based on that constructor. Note that specialization of a matrix
      * may very well remove some rows from the matrix. */
@@ -933,17 +995,23 @@ mutable class MatchCompiler(
       // Select the column to look at, swap it to position 0
       i = select_match_column(rows);
       (!rows, !exprs) = swapCols(rows, exprs, i);
-      !rows = expandOrRows(rows);
-      rows match {
-      | List.Cons(top, rest) if (top.patterns.all(p ~> p.isWildcard())) ->
-        return this.compileAction(pos, top, rest, exprs, default)
+      expandedRows = expandOrRows(rows);
+      expandedRows match {
+      | List.Cons(top, rest) if (top.isAllWildcards()) ->
+        return this.compileAction(
+          pos,
+          top.toRow(),
+          rest.map(r -> r.toRow()),
+          exprs,
+          default,
+        )
       | _ -> void
       };
-      col0 = get_nth_column_pats(rows, 0);
+      col0 = expandedRows.map(r ~> r.head);
       // Grab the constructors in the column, remove wildcards, and setify
       (wildcards, rootCtors) = this.getRootConstructors(this.context, col0);
       compiledPats = rootCtors.map(c ->
-        this.compileSub(c, exprs, rows, default)
+        this.compileSub(c, exprs, expandedRows, default)
       );
       // if this is a saturated column, we can dispense with WCs
       if (this.isSaturated(this.context, exprs[0].e, rootCtors)) {
@@ -959,7 +1027,7 @@ mutable class MatchCompiler(
           !exprs.isEmpty(),
           "clause matrix and exprs are out of sync",
         );
-        defaultMat = defaultMatrix(rows);
+        defaultMat = defaultMatrix(expandedRows);
         dmat = MemoKey(exprs, defaultMat);
         this.acc.memoTable.maybeGet(dmat) match {
         | Some(lab) -> Some(O.JumpTo(lab))
@@ -1040,8 +1108,8 @@ mutable class MatchCompiler(
   ): StrippedPattern {
     typedAliasExpr = () ~> OIU.make_expr(p.ty.ty, p.pos, O.Cast(p.ty, expr));
     p.pat match {
-    | O.Pat_all() -> StrippedPattern(p.ty, p.pos, PatAll())
-    | O.Pat_literal(lit) -> StrippedPattern(p.ty, p.pos, PatLiteral(lit))
+    | O.Pat_all() -> PatternNode(p.ty, p.pos, PatAll())
+    | O.Pat_literal(lit) -> PatternNode(p.ty, p.pos, PatLiteral(lit))
     | O.Pat_var(b) ->
       patAs = O.Pat_as(O.Pattern(p.ty, p.pos, O.Pat_all()), b);
       this.convertPat(expr, binds, inits, O.Pattern(p.ty, p.pos, patAs))
@@ -1064,7 +1132,7 @@ mutable class MatchCompiler(
           StrippedParamPattern(param.ty, paramPat)
         },
       );
-      StrippedPattern(p.ty, p.pos, PatType(tid, castType, pmap))
+      PatternNode(p.ty, p.pos, PatType(tid, castType, pmap))
     | O.Pat_as(pat, b) ->
       if (!OIU.is_underscore_binding(b)) {
         !b = O.Binding(b.ty, b.name, b.info with {updated => true});
@@ -1079,7 +1147,7 @@ mutable class MatchCompiler(
         altPat = this.convertPat(expr, binds, altInits, alt);
         (altPat, altInits.collect(Array))
       });
-      StrippedPattern(p.ty, p.pos, PatOr(alts))
+      PatternNode(p.ty, p.pos, PatOr(alts))
     }
   }
 
