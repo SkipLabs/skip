@@ -77,9 +77,9 @@ class ExternMapper(eptr: SKStore.ExternalPointer) extends Mapper {
   }
 
   fun getName(): String {
-    `xx_${XXHash64.xxHash64String(
+    `b3_${Blake3.hash128String(
       getInfoOfMapper(this.eptr.value).prettyPrint(),
-    )}`
+    ).toStringHex()}`
   }
 }
 
@@ -133,9 +133,9 @@ class ExternLazyCompute(eptr: SKStore.ExternalPointer) extends LazyCompute {
   }
 
   fun getName(): String {
-    `xx_${XXHash64.xxHash64String(
+    `b3_${Blake3.hash128String(
       getInfoOfLazyCompute(this.eptr.value).prettyPrint(),
-    )}`
+    ).toStringHex()}`
   }
 }
 
@@ -636,9 +636,9 @@ class JSONReducer(
   }
 
   fun getName(): String {
-    `xx_${XXHash64.xxHash64String(
+    `b3_${Blake3.hash128String(
       getInfoOfReducer(this.eptr.value).prettyPrint(),
-    )}`
+    ).toStringHex()}`
   }
 }
 
