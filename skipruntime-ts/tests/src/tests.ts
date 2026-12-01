@@ -1845,8 +1845,9 @@ export function initTests(
   it("testCheckReducersEnvVar", async () => {
     const prev = process.env["SKIP_CHECK_REDUCERS"];
     process.env["SKIP_CHECK_REDUCERS"] = "1";
-    const service = await initService(buggyUserMapReduceService);
+    let service: ServiceInstance | undefined;
     try {
+      service = await initService(buggyUserMapReduceService);
       const resource = "buggyUserMapReduce";
       await service.update("input", [
         [0, [10]],
@@ -1868,7 +1869,34 @@ export function initTests(
       } else {
         process.env["SKIP_CHECK_REDUCERS"] = prev;
       }
-      await service.close();
+      await service?.close();
+    }
+  });
+
+  it("testCheckReducersOptionOverridesEnvVar", async () => {
+    const prev = process.env["SKIP_CHECK_REDUCERS"];
+    process.env["SKIP_CHECK_REDUCERS"] = "1";
+    let service: ServiceInstance | undefined;
+    try {
+      service = await initService(buggyUserMapReduceService, {
+        checkReducers: false,
+      });
+      const resource = "buggyUserMapReduce";
+      await service.update("input", [
+        [0, [10]],
+        [2, [20]],
+      ]);
+      expect(await service.getAll(resource)).toEqual([[0, [30]]]);
+      await service.update("input", [[0, [5]]]);
+      // Explicit checkReducers: false overrides SKIP_CHECK_REDUCERS=1.
+      expect(await service.getAll(resource)).toEqual([[0, [24]]]);
+    } finally {
+      if (prev === undefined) {
+        delete process.env["SKIP_CHECK_REDUCERS"];
+      } else {
+        process.env["SKIP_CHECK_REDUCERS"] = prev;
+      }
+      await service?.close();
     }
   });
 
