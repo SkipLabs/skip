@@ -1,0 +1,263 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { stripCommentsAndStrings } from "./check-runtime-semantics.mjs";
+
+const dir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(dir, "../..");
+
+/**
+ * Soundness-critical declarations that must carry an inline `INVARIANT:`
+ * comment immediately preceding the declaration so future edits and automated
+ * review passes preserve their rationale.
+ *
+ * Entries are either top-level declaration names (`"AllInputDefs"`) or
+ * `"InterfaceName.memberName"` for interface members (`"Mapper.mapEntry"`).
+ */
+export const REQUIRED_INVARIANTS = [
+  {
+    relPath: "skipruntime-ts/core/src/brands.ts",
+    declarations: [
+      "eagerCollectionBrand",
+      "lazyCollectionBrand",
+      "inputDefinitionBrand",
+    ],
+  },
+  {
+    relPath: "skipruntime-ts/core/src/api.ts",
+    declarations: [
+      "AbstractEagerCollection",
+      "AbstractLazyCollection",
+      "Mapper.mapEntry",
+      "Reducer.add",
+      "Reducer.remove",
+      "LazyCompute.compute",
+      "NamedEagerCollections",
+      "InputCollections",
+      "AllInputDefs",
+      "AllSharedCollections",
+      "Resource.instantiate",
+      "ResourceClass",
+      "AbstractInputDefinition",
+    ],
+  },
+  {
+    relPath: "skipruntime-ts/helpers/src/remote.ts",
+    declarations: [
+      "EagerKeys",
+      "LazyKeys",
+      "_missingEagerCollectionsBrand",
+      "FollowerCoverage",
+      "asFollower",
+    ],
+  },
+];
+
+function findMatchingBrace(text, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function lineNumberAt(text, index) {
+  let line = 1;
+  for (let i = 0; i < index && i < text.length; i++) {
+    if (text[i] === "\n") line++;
+  }
+  return line;
+}
+
+/**
+ * Extract the contiguous comment block(s) immediately preceding `declIndex` in
+ * `sourceText` (walking backward across blank lines, `// ...` lines, and
+ * `/* ... *\/` blocks; stopping as soon as any non-comment code is reached).
+ */
+function leadingCommentText(sourceText, declIndex) {
+  // Move to the start of the declaration's line.
+  const lineStart = sourceText.lastIndexOf("\n", declIndex - 1) + 1;
+  let pos = lineStart;
+  const chunks = [];
+
+  while (pos > 0) {
+    // Skip trailing whitespace/newlines before `pos`.
+    let end = pos;
+    while (end > 0 && /\s/.test(sourceText[end - 1])) {
+      end--;
+    }
+    if (end === 0) break;
+
+    // Case 1: ends with `*/` (block comment).
+    if (
+      end >= 2 &&
+      sourceText[end - 2] === "*" &&
+      sourceText[end - 1] === "/"
+    ) {
+      const start = sourceText.lastIndexOf("/*", end - 2);
+      if (start === -1) break;
+      chunks.unshift(sourceText.slice(start, end));
+      pos = start;
+      continue;
+    }
+
+    // Case 2: line comment `// ...` occupying the whole line (after leading spaces).
+    const prevLineStart = sourceText.lastIndexOf("\n", end - 1) + 1;
+    const lineText = sourceText.slice(prevLineStart, end);
+    if (/^\s*\/\//.test(lineText)) {
+      chunks.unshift(lineText);
+      pos = prevLineStart;
+      continue;
+    }
+
+    // Reached non-comment code.
+    break;
+  }
+
+  return chunks.join("\n");
+}
+
+function findTopLevelDeclarationOffset(stripped, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(
+    `\\b(?:export\\s+)?(?:declare\\s+)?(?:abstract\\s+class|class|interface|type|const|function)\\s+${escaped}\\b`,
+    "g",
+  );
+  let match;
+  while ((match = re.exec(stripped)) !== null) {
+    // Must be at brace depth 0 (top-level).
+    let depth = 0;
+    for (let i = 0; i < match.index; i++) {
+      if (stripped[i] === "{") depth++;
+      else if (stripped[i] === "}") depth--;
+    }
+    if (depth === 0) return match.index;
+  }
+  return -1;
+}
+
+function findInterfaceMemberOffset(stripped, ifaceName, memberName) {
+  const escapedIface = ifaceName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const ifaceRe = new RegExp(
+    `\\b(?:export\\s+)?(?:declare\\s+)?interface\\s+${escapedIface}\\b`,
+    "g",
+  );
+  let match;
+  while ((match = ifaceRe.exec(stripped)) !== null) {
+    let depth = 0;
+    for (let i = 0; i < match.index; i++) {
+      if (stripped[i] === "{") depth++;
+      else if (stripped[i] === "}") depth--;
+    }
+    if (depth !== 0) continue;
+
+    let idx = ifaceRe.lastIndex;
+    let angle = 0;
+    let openBrace = -1;
+    while (idx < stripped.length) {
+      const c = stripped[idx];
+      if (c === "<") angle++;
+      else if (c === ">" && stripped[idx - 1] !== "=") {
+        if (angle > 0) angle--;
+      } else if (c === "{" && angle === 0) {
+        openBrace = idx;
+        break;
+      }
+      idx++;
+    }
+    if (openBrace === -1) continue;
+    const closeBrace = findMatchingBrace(stripped, openBrace);
+    if (closeBrace === -1) continue;
+
+    const body = stripped.slice(openBrace + 1, closeBrace);
+    const escapedMember = memberName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const memberRe = new RegExp(
+      `(?:^|[;\\n])\\s*(?:readonly\\s+)?${escapedMember}\\s*(?:[<(]|\\??\\s*:)`,
+      "g",
+    );
+    let m;
+    while ((m = memberRe.exec(body)) !== null) {
+      // Ensure member is at depth 0 inside the interface body.
+      let b = 0;
+      let p = 0;
+      for (let i = 0; i < m.index; i++) {
+        if (body[i] === "{") b++;
+        else if (body[i] === "}") b--;
+        else if (body[i] === "(") p++;
+        else if (body[i] === ")") p--;
+      }
+      if (b === 0 && p === 0) {
+        // Point to the start of the member name (or leading `readonly`).
+        const innerOffset = m[0].search(/[^\s;\n]/);
+        return openBrace + 1 + m.index + (innerOffset === -1 ? 0 : innerOffset);
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Audit `sourceText` to verify that every declaration listed in `declarations`
+ * exists and has an immediately preceding comment block containing `INVARIANT:`.
+ * Returns an array of error messages (empty when clean).
+ */
+export function auditInvariants(filePath, sourceText, declarations) {
+  const errors = [];
+  const stripped = stripCommentsAndStrings(sourceText);
+
+  for (const decl of declarations) {
+    const offset = decl.includes(".")
+      ? findInterfaceMemberOffset(stripped, ...decl.split("."))
+      : findTopLevelDeclarationOffset(stripped, decl);
+
+    if (offset === -1) {
+      errors.push(
+        `${filePath}: soundness-critical declaration \`${decl}\` was not found (update REQUIRED_INVARIANTS if intentionally renamed)`,
+      );
+      continue;
+    }
+
+    const comment = leadingCommentText(sourceText, offset);
+    if (!/\bINVARIANT:/.test(comment)) {
+      const line = lineNumberAt(sourceText, offset);
+      errors.push(
+        `${filePath}:${line}: soundness-critical declaration \`${decl}\` is missing an inline \`INVARIANT:\` comment`,
+      );
+    }
+  }
+
+  return errors;
+}
+
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  const allErrors = [];
+  let totalDeclarations = 0;
+
+  for (const entry of REQUIRED_INVARIANTS) {
+    const absPath = path.join(repoRoot, entry.relPath);
+    const sourceText = readFileSync(absPath, "utf8");
+    totalDeclarations += entry.declarations.length;
+    allErrors.push(
+      ...auditInvariants(entry.relPath, sourceText, entry.declarations),
+    );
+  }
+
+  if (allErrors.length > 0) {
+    console.error("FAIL soundness INVARIANT comment check:");
+    for (const err of allErrors) {
+      console.error(`  - ${err}`);
+    }
+    process.exit(1);
+  }
+
+  console.log(
+    `soundness invariants OK (${REQUIRED_INVARIANTS.length} files, ${totalDeclarations} documented declarations)`,
+  );
+}

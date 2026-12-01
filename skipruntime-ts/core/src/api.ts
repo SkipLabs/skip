@@ -35,6 +35,11 @@ import {
  * so only subclasses (such as runtime-created `EagerCollection` instances)
  * inhabit this type; object literals and other structural look-alikes are
  * rejected.
+ *
+ * INVARIANT: Keep the brand as a real initialized `Symbol` property (never a
+ * phantom `declare readonly [brand]: never`) and keep the sealed
+ * `protected constructor(_seal: typeof eagerCollectionBrand)` so external
+ * subclasses cannot instantiate fake collections without casts.
  */
 export abstract class AbstractEagerCollection {
   readonly [eagerCollectionBrand]: typeof eagerCollectionBrand =
@@ -49,6 +54,9 @@ export abstract class AbstractEagerCollection {
  * Nominally branded and sealed with a `unique symbol` private to
  * `@skipruntime/core`, so only runtime-created `LazyCollection` instances
  * inhabit this type; object literals and external subclasses are rejected.
+ *
+ * INVARIANT: Real initialized `Symbol` brand + sealed `protected constructor`
+ * (see `AbstractEagerCollection`).
  */
 export abstract class AbstractLazyCollection {
   readonly [lazyCollectionBrand]: typeof lazyCollectionBrand =
@@ -533,8 +541,8 @@ export type NamedCollections = { [name: string]: EagerCollection<Json, Json> };
 /**
  * Association of names to type-erased eager collections.
  *
- * Uses `readonly` fields to enable covariant checking under sound subtyping,
- * allowing concrete collection maps to be assignable to this type.
+ * INVARIANT: Uses `readonly` fields to enable covariant checking under sound
+ * subtyping, allowing concrete collection maps to be assignable to this type.
  */
 export type NamedEagerCollections = {
   readonly [name: string]: AbstractEagerCollection;
@@ -555,6 +563,10 @@ export type SharedCollections = {
 /**
  * Map a record of `InputDefinition`s to the corresponding record of
  * `EagerCollection`s passed to `SkipService.createGraph`.
+ *
+ * INVARIANT: The fallback branch must be `AbstractEagerCollection` (never
+ * `never`), so unknown or erased `AbstractInputDefinition` values do not
+ * unsafely fabricate `never` inside `createGraph`.
  */
 export type InputCollections<Defs> = {
   readonly [K in keyof Defs]: Defs[K] extends InputDefinition<
@@ -619,10 +631,10 @@ export interface Resource<
 /**
  * Constructor type for a `Resource`.
  *
- * `Params` defaults to `Json` so resource constructors accept arbitrary JSON
- * request parameters and validate them at runtime before narrowing. Constructors
- * that require a narrower parameter type (such as `JsonObject`) are rejected by
- * `SkipService.resources` unless they accept `Json` and narrow at runtime.
+ * INVARIANT: `Params` defaults to `Json` (and `SkipService.resources` requires
+ * `ResourceClass<ResourceInputs, Json>`) so resource constructors accept
+ * arbitrary JSON request parameters and validate them at runtime before
+ * narrowing.
  *
  * @typeParam Collections - Collections provided to the resource computation.
  * @typeParam Params - Type of the constructor parameter.
@@ -652,6 +664,9 @@ export type InitialData<Inputs extends NamedEagerCollections> = {
  * Nominally branded with a `unique symbol` key private to `@skipruntime/core`,
  * so only subclasses (such as `InputDefinition`) inhabit this type; object
  * literals and other structural look-alikes are rejected.
+ *
+ * INVARIANT: Real initialized `Symbol` brand + sealed `protected constructor`
+ * (see `AbstractEagerCollection`).
  */
 export abstract class AbstractInputDefinition {
   readonly [inputDefinitionBrand]: typeof inputDefinitionBrand =
