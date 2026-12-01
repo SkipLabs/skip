@@ -345,6 +345,29 @@ def path_est:
 def ci_est:
   (pipeline_wall as $w |
    if ($w // 0) > 0 then (if $w < 60 then 60 else $w end) else path_est end);
+def stacked_info($by_num; $by_branch; $base):
+  . as $pr |
+  ($pr.baseRefName // $base) as $b |
+  if $b != $base then
+    ($by_branch[$b] // null) as $p |
+    {
+      stacked: true,
+      parent: $p,
+      reason: (if $p != null then "base=#\($p)" else "base=\($b)" end)
+    }
+  else
+    ([ ($pr.body // "")
+       | scan("(?i)(?:^|[^a-z])(?:(?:stacked|based)\\s+on\\s+(?:a\\s+rebase\\s+of\\s+)?(?:PR\\s+)?#([0-9]+)|depends\\s+on\\s+(?:PR\\s+)?#([0-9]+))")
+       | (.[0] // .[1])
+       | select($by_num[.] != null)
+       | tonumber
+       | select(. != $pr.number) ] | first // null) as $p |
+    if $p != null then
+      {stacked: true, parent: $p, reason: "stacked-on=#\($p)"}
+    else
+      {stacked: false, parent: null, reason: null}
+    end
+  end;
 '
 }
 
@@ -369,16 +392,19 @@ JQ_CLASSIFY="$JQ_DEFS"'
 # shellcheck disable=SC2016
 JQ_EST="$JQ_DEFS"'ci_est'
 
-# Input: array of PR objects; args: --arg owner, --argjson skip.
-# Output: ready PRs (auto-merge + green CI), up-to-date first, then fastest
-# expected CI first, ties by PR number.
+# Input: array of PR objects; args: --arg owner, --arg base, --argjson skip.
+# Output: ready PRs (auto-merge + green CI, not stacked on an unmerged parent),
+# up-to-date first, then fastest expected CI first, ties by PR number.
 # shellcheck disable=SC2016
 JQ_SCAN="$JQ_DEFS"'
+([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
+([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
 [ .[]
   | select(.autoMergeRequest != null and (.isDraft | not))
   | select((.headRepositoryOwner.login // "") == $owner or (.maintainerCanModify == true))
   | select(($skip | length) == 0
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
+  | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
   | . as $pr
   | ($pr | ci_state) as $cs
   | select($cs == "green")
@@ -399,18 +425,21 @@ JQ_SCAN="$JQ_DEFS"'
     }
 ] | sort_by(if .upToDate then 0 else 1 end, .expectedCiSeconds, .number)'
 
-# Input: array of PR objects; args: --arg owner, --argjson skip.
+# Input: array of PR objects; args: --arg owner, --arg base, --argjson skip.
 # Output: red-CI auto-merge PRs (retry-red candidates), fastest expected CI
 # first. Same eligibility filters as JQ_SCAN, but selects red instead of
 # green — retry-red is the explicit override of the "red CI -> never
 # considered" rule.
 # shellcheck disable=SC2016
 JQ_SCAN_RED="$JQ_DEFS"'
+([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
+([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
 [ .[]
   | select(.autoMergeRequest != null and (.isDraft | not))
   | select((.headRepositoryOwner.login // "") == $owner or (.maintainerCanModify == true))
   | select(($skip | length) == 0
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
+  | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
   | . as $pr
   | ($pr | ci_state) as $cs
   | select($cs == "red")
@@ -428,17 +457,20 @@ JQ_SCAN_RED="$JQ_DEFS"'
     }
 ] | sort_by(.expectedCiSeconds, .number)'
 
-# Input: array of PR objects; args: --arg owner, --argjson skip.
+# Input: array of PR objects; args: --arg owner, --arg base, --argjson skip.
 # Output: red-CI PRs WITHOUT auto-merge (retry-red --include-unautod
 # candidates: PRs the bot itself disabled auto-merge on). Same filters as
 # JQ_SCAN_RED minus the autoMergeRequest requirement.
 # shellcheck disable=SC2016
 JQ_SCAN_RED_NOAUTO="$JQ_DEFS"'
+([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
+([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
 [ .[]
   | select((.isDraft | not))
   | select((.headRepositoryOwner.login // "") == $owner or (.maintainerCanModify == true))
   | select(($skip | length) == 0
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
+  | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
   | select(.autoMergeRequest == null)
   | . as $pr
   | ($pr | ci_state) as $cs
@@ -525,15 +557,19 @@ def wait_failed:
   rollup_len: $rlen
 }'
 
-# Input: array of PR objects (gh pr list). Output: dashboard rows for all
-# auto-merge PRs: bucket = rebase | wait-merge | ci-running | ignored-red.
+# Input: array of PR objects (gh pr list); args: --arg base.
+# Output: dashboard rows for all auto-merge PRs:
+# bucket = rebase | wait-merge | ci-running | stacked | ignored-red.
 # shellcheck disable=SC2016
 JQ_DASH="$JQ_DEFS"'
+([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
+([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
 [ .[]
   | select(.autoMergeRequest != null and (.isDraft | not))
   | . as $pr
   | (ci_state) as $cs
   | (needs_rebase) as $nr
+  | (stacked_info($by_num; $by_branch; $base)) as $st
   | {
       number, title,
       branch: .headRefName,
@@ -541,12 +577,15 @@ JQ_DASH="$JQ_DEFS"'
       ci: $cs,
       failed: failed_checks,
       est: ci_est,
-      bucket: (if $cs == "red" then "ignored-red"
+      stackedOn: $st.parent,
+      stackedReason: $st.reason,
+      bucket: (if $st.stacked then "stacked"
+               elif $cs == "red" then "ignored-red"
                elif $cs == "pending" then "ci-running"
                elif ($nr | not) then "wait-merge"
                else "rebase" end)
     }
-] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "ci-running": 2, "ignored-red": 3}[$b]), .est, .number)'
+] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "ci-running": 2, "stacked": 3, "ignored-red": 4}[$b]), .est, .number)'
 }
 
 build_jq_programs
@@ -564,8 +603,8 @@ scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes 
         skip_json='[]'
     fi
     prs=$(ghw pr list --state open --limit 100 \
-        --json number,title,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels)
-    printf '%s' "$prs" | jq --arg owner "$owner" --argjson skip "$skip_json" "$jqprog"
+        --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
+    printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --argjson skip "$skip_json" "$jqprog"
 }
 
 cmd_scan() {
@@ -612,10 +651,10 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         skip_json='[]'
     fi
     prs=$(ghw pr list --state open --limit 100 \
-        --json number,title,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels)
-    scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
+        --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
+    scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     dec=$(printf '%s' "$scan" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
-    dash=$(printf '%s' "$prs" | jq "$JQ_DASH" 2>/dev/null || echo '[]')
+    dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" "$JQ_DASH" 2>/dev/null || echo '[]')
     works='[]'
     if [ -d "$STATE_DIR/work" ]; then
         for w in "$STATE_DIR/work"/*/; do
@@ -651,6 +690,7 @@ cmd_board() {
         jq -r '(.dash // [])[] |
             "  #\(.number)  \(.bucket)\t" +
             (if .bucket == "ignored-red" then "failed: \(.failed | join(","))"
+             elif .bucket == "stacked" then (.stackedReason // "stacked")
              else "est-CI=\(.est)s" end) +
             "\t\(.mss)\t\(.title)"' <<<"$d"
     fi
@@ -724,21 +764,25 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     esac
     frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge) ' '┤' "$W")")
     local -a rows=()
-    while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, .title] | @tsv' <<<"$d")
+    local sreason
+    while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // ""), .title] | @tsv' <<<"$d")
     if [ "${#rows[@]}" = "0" ]; then
         frame+=("│ $(tui_fit '  (none)' "$cw") │")
     else
         for line in ${rows[@]+"${rows[@]}"}; do
-            IFS=$'\t' read -r bucket num est mss title <<<"$line"
+            IFS=$'\t' read -r bucket num est mss sreason title <<<"$line"
             local col="$C_RESET"
             case "$bucket" in
                 rebase) col="$C_YELLOW" ;;
                 wait-merge) col="$C_GREEN" ;;
                 ci-running) col="$C_BLUE" ;;
+                stacked) col="$C_CYAN" ;;
                 ignored-red) col="$C_RED" ;;
             esac
             if [ "$bucket" = "ignored-red" ]; then
                 plain="  #$num  $bucket  mss=$mss  $title"
+            elif [ "$bucket" = "stacked" ]; then
+                plain="  #$num  $bucket  ${sreason:-stacked}  $title"
             else
                 plain="  #$num  $bucket  est=${est}s  mss=$mss  $title"
             fi
@@ -961,6 +1005,10 @@ pr_guard() { # $1 = pr json; sets PR_BRANCH/PR_BASE/PR_FORK/PR_HEAD_URL; exits N
     draft=$(jq -r .isDraft <<<"$j")
     auto=$(jq -r '.autoMergeRequest != null' <<<"$j")
     if [ "$st" != "OPEN" ]; then log "PR $n: state=$st, skipping"; exit "$EXIT_NOT_READY"; fi
+    if [ "$PR_BASE" != "$BASE_BRANCH" ]; then
+        log "PR $n: base branch is '$PR_BASE' (expected '$BASE_BRANCH'); stacked PR — skipping until parent merges"
+        exit "$EXIT_NOT_READY"
+    fi
     if [ "$draft" = "true" ]; then log "PR $n: draft, skipping"; exit "$EXIT_NOT_READY"; fi
     if [ "$auto" != "true" ]; then log "PR $n: auto-merge not enabled, skipping"; exit "$EXIT_NOT_READY"; fi
 }
@@ -1082,8 +1130,55 @@ skargo_version_resolve() { # $1 = worktree ("-" = no git, no base version) $2 = 
     mv "$tmp" "$target"
 }
 
+rebase_in_progress() { # $1 = worktree/repo dir
+    local gd
+    gd=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+    [ -d "$gd/rebase-merge" ] || [ -d "$gd/rebase-apply" ]
+}
+
+is_skargo_toml() {
+    case "$1" in
+        Skargo.toml | */Skargo.toml) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_already_landed_skargo_only_commit() { # $1 = worktree stopped mid-rebase on Skargo.toml-only conflicts
+    # When a stacked PR is rebased after its parent PR landed (and the parent
+    # was rebased onto a newer main, giving its Skargo.toml a different version),
+    # git rebase cannot skip the parent's commit by patch-id: all its real code
+    # changes are already in HEAD, leaving only a Skargo.toml conflict. Resolving
+    # that conflict would create a phantom 1-line version-bump commit with the
+    # parent's commit message. Detect that case (commit originally touched
+    # non-Skargo.toml files, yet zero non-Skargo.toml files differ from HEAD) so
+    # the caller can `git rebase --skip` it instead.
+    local work=$1 rh orig_non_skargo=0 f
+    rh=$(git -C "$work" rev-parse --verify -q REBASE_HEAD 2>/dev/null) || return 1
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! is_skargo_toml "$f"; then
+            orig_non_skargo=1
+            break
+        fi
+    done < <(git -C "$work" diff-tree --no-commit-id --name-only -r "$rh" 2>/dev/null)
+    [ "$orig_non_skargo" = 1 ] || return 1
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! is_skargo_toml "$f"; then
+            return 1
+        fi
+    done < <(git -C "$work" diff --cached --name-only --diff-filter=ACDMRTUXB 2>/dev/null)
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! is_skargo_toml "$f"; then
+            return 1
+        fi
+    done < <(git -C "$work" diff --name-only 2>/dev/null)
+    return 0
+}
+
 try_skargo_version_fastpath() { # $1 = worktree stopped mid-rebase; rc 0 = rebase completed
-    local work=$1 round=0 conflicted f bad
+    local work=$1 round=0 conflicted f bad rh subj
     while :; do
         round=$((round + 1))
         [ "$round" -gt 100 ] && return 1
@@ -1093,12 +1188,24 @@ try_skargo_version_fastpath() { # $1 = worktree stopped mid-rebase; rc 0 = rebas
         # so we never mutate one file before bailing out on a non-Skargo file.
         bad=0
         while IFS= read -r f; do
-            case "$f" in
-                Skargo.toml | */Skargo.toml) ;;
-                *) bad=1; break ;;
-            esac
+            if ! is_skargo_toml "$f"; then
+                bad=1
+                break
+            fi
         done <<<"$conflicted"
         [ "$bad" = 1 ] && return 1
+        if is_already_landed_skargo_only_commit "$work"; then
+            rh=$(git -C "$work" rev-parse --short REBASE_HEAD 2>/dev/null || echo "?")
+            subj=$(git -C "$work" log -1 --format=%s REBASE_HEAD 2>/dev/null || true)
+            log "fast-path: skipping already-landed commit $rh ($subj) — only Skargo.toml version differed"
+            if git -C "$work" rebase --skip >>"$LOG_FILE" 2>&1; then
+                return 0
+            fi
+            if rebase_in_progress "$work"; then
+                continue
+            fi
+            return 1
+        fi
         while IFS= read -r f; do
             skargo_version_resolve "$work" "$f" || { bad=1; break; }
         done <<<"$conflicted"
@@ -1107,8 +1214,7 @@ try_skargo_version_fastpath() { # $1 = worktree stopped mid-rebase; rc 0 = rebas
         if GIT_EDITOR=true git "${GIT_SIGN_OPTS[@]}" -C "$work" rebase --continue >>"$LOG_FILE" 2>&1; then
             return 0
         fi
-        if [ -d "$(git -C "$work" rev-parse --git-path rebase-merge)" ] ||
-            [ -d "$(git -C "$work" rev-parse --git-path rebase-apply)" ]; then
+        if rebase_in_progress "$work"; then
             continue # stopped on a later commit's conflicts; re-validate those
         fi
         return 1
@@ -1963,7 +2069,7 @@ cmd_selftest() {
         "1500" "$(jq "$JQ_EST" <<<"$(jq '.[11]' <<<"$fx")")"
 
     local scan
-    scan=$(jq --arg owner SkipLabs --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx")
+    scan=$(jq --arg owner SkipLabs --arg base main --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx")
     check "scan keeps green+auto-merge PRs incl. forks with maintainer edits (red/no-auto/draft/labelled/pending/fork-no-mcm dropped)" \
         "[1,6,2,8,7]" "$(jq -c '[.[].number]' <<<"$scan")"
     check "scan sorts up-to-date first, then fastest expected CI (300s #6, 600s #2, 900s fork #8, 1500s #7)" \
@@ -1974,7 +2080,32 @@ cmd_selftest() {
         "true|https://github.com/someone-else/skip.git" \
         "$(jq -r '[.[] | select(.number == 8) | (.fork|tostring) + "|" + .headRepoUrl] | .[0]' <<<"$scan")"
     check "fork PR without maintainer edits is never considered" \
-        "[]" "$(jq --arg owner SkipLabs --argjson skip '[]' "$JQ_SCAN" <<<"$(jq '[.[12]]' <<<"$fx")" | jq -c .)"
+        "[]" "$(jq --arg owner SkipLabs --arg base main --argjson skip '[]' "$JQ_SCAN" <<<"$(jq '[.[12]]' <<<"$fx")" | jq -c .)"
+
+    # stacked PR detection: non-main base or "Stacked on #N" where #N is open -> deferred;
+    # "Stacked on #999" where #999 is not open (already merged) -> eligible
+    local fx_stacked
+    fx_stacked=$(jq '. + [
+      {number: 20, title: "stacked by base", baseRefName: "b", headRefName: "s1", author: {login: "x"},
+       headRepositoryOwner: {login: "SkipLabs"}, headRepository: {name: "skip"}, labels: [], isDraft: false,
+       autoMergeRequest: {mergeMethod: "MERGE"}, maintainerCanModify: true,
+       mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", headRefOid: "s20",
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: setup", state: "SUCCESS"}], files: []},
+      {number: 21, title: "stacked on open #2", baseRefName: "main", headRefName: "s2", author: {login: "x"},
+       headRepositoryOwner: {login: "SkipLabs"}, headRepository: {name: "skip"}, labels: [], isDraft: false,
+       autoMergeRequest: {mergeMethod: "MERGE"}, maintainerCanModify: true,
+       mergeStateStatus: "BEHIND", mergeable: "MERGEABLE", headRefOid: "s21",
+       body: "Stacked on #2 (parent still open).",
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: setup", state: "SUCCESS"}], files: []},
+      {number: 22, title: "stacked on merged #999", baseRefName: "main", headRefName: "s3", author: {login: "x"},
+       headRepositoryOwner: {login: "SkipLabs"}, headRepository: {name: "skip"}, labels: [], isDraft: false,
+       autoMergeRequest: {mergeMethod: "MERGE"}, maintainerCanModify: true,
+       mergeStateStatus: "BEHIND", mergeable: "MERGEABLE", headRefOid: "s22",
+       body: "Stacked on #999 (already merged).",
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: setup", state: "SUCCESS"}], files: []}
+    ]' <<<"$fx")
+    check "scan defers stacked PRs (non-main base #20 and open parent #21) but keeps #22 whose parent #999 merged" \
+        "[1,6,2,22,8,7]" "$(jq --arg owner SkipLabs --arg base main --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx_stacked" | jq -c '[.[].number]')"
 
     check "pick: up-to-date green PR wins (wait for merge before any rebase)" \
         '{"action":"wait","pr":1}' "$(jq -c "$JQ_PICK" <<<"$scan")"
@@ -2011,15 +2142,18 @@ cmd_selftest() {
         "stale" "$(jq -r --arg head newsha --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_old_dirty")"
 
     check "scan-red keeps only red-CI auto-merge PRs (fixture #3)" \
-        "[3]" "$(jq --arg owner SkipLabs --argjson skip '["do-not-merge"]' "$JQ_SCAN_RED" <<<"$fx" | jq -c '[.[].number]')"
+        "[3]" "$(jq --arg owner SkipLabs --arg base main --argjson skip '["do-not-merge"]' "$JQ_SCAN_RED" <<<"$fx" | jq -c '[.[].number]')"
     check "scan-red marks the failing checks" \
-        '["ci/circleci: compiler","actionlint"]' "$(jq --arg owner SkipLabs --argjson skip '[]' "$JQ_SCAN_RED" <<<"$fx" | jq -c '.[0].failed_checks')"
+        '["ci/circleci: compiler","actionlint"]' "$(jq --arg owner SkipLabs --arg base main --argjson skip '[]' "$JQ_SCAN_RED" <<<"$fx" | jq -c '.[0].failed_checks')"
     check "scan-red-noauto also selects red PRs without auto-merge" \
-        "[99]" "$(jq --arg owner SkipLabs --argjson skip '[]' "$JQ_SCAN_RED_NOAUTO" <<<"$(jq '. + [{number: 99, title: "red no-auto", headRefName: "x", headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false, autoMergeRequest: null, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE", statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "FAILURE"}], files: []}]' <<<"$fx")" | jq -c '[.[].number]')"
+        "[99]" "$(jq --arg owner SkipLabs --arg base main --argjson skip '[]' "$JQ_SCAN_RED_NOAUTO" <<<"$(jq '. + [{number: 99, title: "red no-auto", headRefName: "x", headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false, autoMergeRequest: null, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE", statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "FAILURE"}], files: []}]' <<<"$fx")" | jq -c '[.[].number]')"
 
     check "board: buckets (rebase first by est, then wait-merge, ci-running, ignored-red)" \
         "6,13,2,9,8,7,1,11,10,12,3|rebase,rebase,rebase,rebase,rebase,rebase,wait-merge,ci-running,ci-running,ci-running,ignored-red" \
-        "$(jq "$JQ_DASH" <<<"$fx" | jq -r '[.[] | {n: .number, b: .bucket}] | ([.[].n] | join(",")) + "|" + ([.[].b] | join(","))')"
+        "$(jq --arg base main "$JQ_DASH" <<<"$fx" | jq -r '[.[] | {n: .number, b: .bucket}] | ([.[].n] | join(",")) + "|" + ([.[].b] | join(","))')"
+    check "board: stacked PRs land in dedicated stacked bucket with parent reason" \
+        "20:stacked:base=#2,21:stacked:stacked-on=#2,22:rebase:" \
+        "$(jq --arg base main "$JQ_DASH" <<<"$fx_stacked" | jq -r '[.[] | select(.number >= 20) | "\(.number):\(.bucket):\(.stackedReason // "")"] | sort | join(",")')"
 
     # MERGE_BOT_PATH_EST override: rebuild with a custom path_est body, check
     # it is honored, then restore the environment-derived defs.
@@ -2137,8 +2271,48 @@ EOF
     if try_skargo_version_fastpath "$tdir/repo2"; then
         check "fastpath: PR's bump kind applied on top of main's version (patch over minor -> 1.1.1)" \
             "1.1.1" "$(sed -n 's/^version = "\(.*\)"/\1/p' "$tdir/repo2/Skargo.toml")"
+        check "fastpath: version-bump-only commit is preserved (not skipped)" \
+            "1" "$(git -C "$tdir/repo2" rev-list --count main..HEAD)"
     else
         check "fastpath: PR's bump kind applied on top of main's version (patch over minor -> 1.1.1)" "completed" "failed"
+    fi
+    # end-to-end stacked PR after parent merged with bumped Skargo.toml (#1911 scenario):
+    # parent added a.sk + bumped 1.0.0->1.0.1; child stacked on parent added b.sk + 1.0.1->1.0.2;
+    # main moved to 1.0.1, then parent was rebased onto main (a.sk + 1.0.1->1.0.2) and merged;
+    # rebasing child onto main must skip parent's already-landed commit instead of creating a
+    # phantom 1-line Skargo.toml bump commit, leaving 1 commit and version 1.0.3 (not 1.0.4).
+    mkdir -p "$tdir/repo3"
+    git -C "$tdir/repo3" init -q -b main
+    printf '[package]\nname = "x"\nversion = "1.0.0"\n' >"$tdir/repo3/Skargo.toml"
+    $g -C "$tdir/repo3" add . && $g -C "$tdir/repo3" commit -qm base
+    $g -C "$tdir/repo3" checkout -qb parent
+    printf 'a\n' >"$tdir/repo3/a.sk"
+    printf '[package]\nname = "x"\nversion = "1.0.1"\n' >"$tdir/repo3/Skargo.toml"
+    $g -C "$tdir/repo3" add . && $g -C "$tdir/repo3" commit -qm parent-commit
+    $g -C "$tdir/repo3" checkout -qb child
+    printf 'b\n' >"$tdir/repo3/b.sk"
+    printf '[package]\nname = "x"\nversion = "1.0.2"\n' >"$tdir/repo3/Skargo.toml"
+    $g -C "$tdir/repo3" add . && $g -C "$tdir/repo3" commit -qm child-commit
+    # main advances to 1.0.2, and parent is rebased onto main (1.0.2->1.0.3) + merged
+    $g -C "$tdir/repo3" checkout -q main
+    printf 'other\n' >"$tdir/repo3/other.sk"
+    printf '[package]\nname = "x"\nversion = "1.0.2"\n' >"$tdir/repo3/Skargo.toml"
+    $g -C "$tdir/repo3" add . && $g -C "$tdir/repo3" commit -qm other-pr
+    printf 'a\n' >"$tdir/repo3/a.sk"
+    printf '[package]\nname = "x"\nversion = "1.0.3"\n' >"$tdir/repo3/Skargo.toml"
+    $g -C "$tdir/repo3" add . && $g -C "$tdir/repo3" commit -qm parent-commit-rebased
+    # now rebase child onto main
+    $g -C "$tdir/repo3" checkout -q child
+    $g -C "$tdir/repo3" rebase main >/dev/null 2>&1 || true
+    if try_skargo_version_fastpath "$tdir/repo3"; then
+        check "fastpath: stacked PR skips already-landed parent commit (1 commit, not 2)" \
+            "1" "$(git -C "$tdir/repo3" rev-list --count main..HEAD)"
+        check "fastpath: stacked PR bumps Skargo.toml once (1.0.4, not 1.0.5)" \
+            "1.0.4" "$(sed -n 's/^version = "\(.*\)"/\1/p' "$tdir/repo3/Skargo.toml")"
+        check "fastpath: stacked PR keeps parent+child files intact" \
+            "a/b" "$(cat "$tdir/repo3/a.sk")/$(cat "$tdir/repo3/b.sk")"
+    else
+        check "fastpath: stacked PR skips already-landed parent commit (1 commit, not 2)" "completed" "failed"
     fi
     # end-to-end negative: conflict on a non-Skargo.toml file -> not touched
     git -C "$tdir/repo" rebase --abort 2>/dev/null || true
