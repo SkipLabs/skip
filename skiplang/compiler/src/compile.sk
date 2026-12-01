@@ -84,6 +84,38 @@ fun wasmExportArgs(
     .map(x -> `-export=${x}`)
 }
 
+// Build the `wasm-ld` command line that links Skip's LLVM bitcode directly
+// alongside C runtime bitcode archives (e.g. `libstd.sklib`) in a single
+// cross-language LTO pass.
+fun wasmLinkArgs(
+  bcFile: String,
+  output: String,
+  optLevel: Int,
+  debug: Bool,
+  exportArgs: Array<String>,
+  linkerArgs: Array<String>,
+  staticLibs: Array<String>,
+): Array<String> {
+  // Strip DWARF from release wasm (the browser bundle). `-S` (not `-s`)
+  // keeps the `name` section, so JS stack traces still resolve Skip
+  // function names; `--debug` builds keep full debug info.
+  stripArgs = if (debug) Array<String>[] else Array["-S"];
+  Array[
+    "wasm-ld",
+    "--initial-memory=1073741824",
+    `--lto-O${optLevel}`,
+    `--lto-CGO${optLevel}`,
+    bcFile,
+    "-o",
+    output,
+    "--no-entry",
+    "-allow-undefined",
+  ].concat(stripArgs)
+    .concat(exportArgs)
+    .concat(linkerArgs)
+    .concat(staticLibs)
+}
+
 // Returns the link command for the native (non-WASM) case.
 // For WASM, runs the multi-step toolchain directly and returns None().
 fun getLinkArgs(
@@ -105,46 +137,18 @@ fun getLinkArgs(
   if (config.isWasm()) {
     output = config.output;
     bcFile = output + ".bc";
-    runShell(
-      Array["llvm-link", llFile].concat(Array["-o", bcFile]),
-      config.verbose,
-    );
-    bcOptFile = output + ".opt.bc";
-    runShell(
-      Array["opt", `-O${config.optLevel}`, bcFile, "-o", bcOptFile],
-      config.verbose,
-    );
-    oFile = output + ".o";
-    runShell(
-      Array[
-        "llc",
-        "-mtriple=wasm32-unknown-unknown",
-        `-O${config.optLevel}`,
-        "-filetype=obj",
-        bcOptFile,
-        "-o",
-        oFile,
-      ],
-      config.verbose,
-    );
+    runShell(Array["llvm-link", llFile, "-o", bcFile], config.verbose);
     exportArgs = wasmExportArgs(exports, config.exportedAsFunctions);
-    // Strip DWARF from release wasm (the browser bundle). `-S` (not `-s`)
-    // keeps the `name` section, so JS stack traces still resolve Skip
-    // function names; `--debug` builds keep full debug info.
-    stripArgs = if (config.debug) Array<String>[] else Array["-S"];
     runShell(
-      Array[
-        "wasm-ld",
-        "--initial-memory=1073741824",
-        oFile,
-        "-o",
+      wasmLinkArgs(
+        bcFile,
         output,
-        "--no-entry",
-        "-allow-undefined",
-      ].concat(stripArgs)
-        .concat(exportArgs)
-        .concat(linker_args)
-        .concat(static_libs),
+        config.optLevel,
+        config.debug,
+        exportArgs,
+        linker_args,
+        static_libs,
+      ),
       config.verbose,
     );
     None()
