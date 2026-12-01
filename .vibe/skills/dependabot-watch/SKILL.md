@@ -22,10 +22,24 @@ Scheduled via the `cron` tool, every **12h** (interval 43200s). The cron prompt
 is exactly the two jobs below. Run the same two jobs manually whenever the user
 fires the watch. After each run, report briefly what was found and done.
 
+## Scripts (mechanical steps are scripted, not prompt prose)
+
+All under `.vibe/skills/dependabot-watch/scripts/`:
+
+| Script | Does |
+|---|---|
+| `watch.sh [--json]` | Read-only report of both queues (wraps `scan.py`) |
+| `scan.py [--json] [--new-only\|--retry-only]` | Lists open `app/dependabot` PRs, split into NEW (no review comment yet) and RETRY (reviewed + auto-merge + BEHIND) |
+| `post_review.py N body.md` | Posts the review comment, backtick-safe (`gh api --input -` JSON), appends the signature if missing |
+| `auto_merge.sh N` | `gh pr merge N --auto --rebase` — arms auto-merge, never merges |
+| `nudge_rebase.sh N` | Posts `@dependabot rebase` on a reviewed BEHIND PR (true rebase, not `update-branch`) |
+| `check_lockfile.py [--fix] [--expect-name NAME] LOCK...` | Verifies/fixes lockfile hygiene: top-level `name` and `registry.npmjs.org`-only `resolved` URLs |
+
 ## Job A — NEW Dependabot PRs
 
-List open PRs authored by `app/dependabot` that do **not** yet have a comment
-containing `AI-generated review by Mistral Vibe`. For each:
+List them with `scripts/scan.py --new-only` (open PRs authored by
+`app/dependabot` without a comment containing
+`AI-generated review by Mistral Vibe`). For each:
 
 1. **Triage** (read-only helper:
    `python3 ~/.vibe/skills/dependabot-review/scripts/triage.py SkipLabs/skip [PRs...] --json`):
@@ -38,20 +52,23 @@ containing `AI-generated review by Mistral Vibe`. For each:
    and check how the repo uses the package (`git grep` + lockfile parent
    analysis). Confirm the bumped version actually fixes the advisory it closes.
    Pre-1.0 packages: minor = breaking.
-3. **Post one review comment** on the PR: risk level, releases read + findings,
-   advisory confirmation, CI coverage of the changed manifest, usage check,
-   verdict (`merge` / `hold: reason`). Sign it exactly:
+3. **Post one review comment** with `scripts/post_review.py N review.md`:
+   risk level, releases read + findings, advisory confirmation, CI coverage of
+   the changed manifest, usage check, verdict (`merge` / `hold: reason`). The
+   script appends the signature
    `-- AI-generated review by Mistral Vibe; model version not pinned in this session.`
+   if missing.
 4. **If verdict OK AND trivial** (single-package patch/minor security fix, clean
    lockfile delta, no new install scripts, green required checks, no breaking
-   changes): set auto-merge with `gh pr merge N --repo SkipLabs/skip --auto --rebase`.
-   Otherwise leave the PR open for the user.
+   changes): run `scripts/auto_merge.sh N`. Otherwise leave the PR open for the
+   user.
 
 ## Job B — RETRY reviewed PRs
 
-Open Dependabot PRs that DO have the review comment AND have auto-merge enabled
-but are still OPEN with `mergeStateStatus` BEHIND: nudge a rebase with a
-`@dependabot rebase` comment so auto-merge can proceed once checks pass.
+`scripts/scan.py --retry-only` lists open Dependabot PRs that DO have the
+review comment AND have auto-merge enabled but are still OPEN with
+`mergeStateStatus` BEHIND. For each, run `scripts/nudge_rebase.sh N`
+(`@dependabot rebase`) so auto-merge can proceed once checks pass.
 **Do not** rebase by hand and **do not** use `update-branch` — it creates a
 merge commit; merge-bot handles rebasing queued PRs on its own.
 
@@ -70,13 +87,22 @@ merge commit; merge-bot handles rebasing queued PRs on its own.
 
 ## Lockfile hygiene (when regenerating locks)
 
+Enforced by `scripts/check_lockfile.py`:
+
+```bash
+# check mode (CI-style, exit 1 on violation):
+scripts/check_lockfile.py --expect-name skip package-lock.json
+# fix mode after regenerating in a worktree:
+scripts/check_lockfile.py --fix --expect-name skip package-lock.json
+```
+
 - Never rename a lockfile, and never change its top-level `name` field: npm
   leaks the worktree dir name into it. Root lockfile `name` must stay `"skip"` —
-  either name worktrees `.../<id>/skip` or restore the field after regenerating.
+  either name worktrees `.../<id>/skip` or let `--fix` restore the field.
 - `resolved` URLs must stay `https://registry.npmjs.org/...`. The local mirror
-  leaks `packages.brightwind.net` URLs in — restore them to `registry.npmjs.org`
-  (integrity hashes are unchanged; the mirror serves identical tarballs), or
-  CI `npm ci` fails.
+  leaks `packages.brightwind.net` URLs in — `--fix` restores them to
+  `registry.npmjs.org` (integrity hashes are unchanged; the mirror serves
+  identical tarballs), or CI `npm ci` fails.
 
 ## Tooling gotchas
 
