@@ -1049,6 +1049,160 @@ private fun incrementalClassContinuations(): void {
   )
 }
 
+// mtimes have a one-second granularity: a source edited again within the
+// second its mtime was recorded keeps the same mtime. The incremental frontend
+// must not keep the previous contents of such a recently modified file, both
+// for direct builds and for `--emit=sklib` archives plus their dependents.
+private fun incrementalRacyMtime(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/input.sk";
+  ref = dir + "/ref";
+  output = dir + "/program";
+  data = dir + "/data";
+  libSrc = dir + "/lib.sk";
+  libRef = dir + "/lib.ref";
+  libOut = dir + "/libracy_lib.sklib";
+  libData = dir + "/lib.data";
+  appSrc = dir + "/app.sk";
+  appOut = dir + "/app";
+  appData = dir + "/app.data";
+  program = (text: String) ->
+    `untracked fun main(): void { print_raw("${text}") }\n`;
+  libProgram = (text: String) ->
+    `module RacyLib; fun label(): String { "${text}" } module end;\n`;
+  try {
+    // A freshly written file: its mtime is the current second.
+    FileSystem.writeTextFile(source, program("first"));
+    // Save the exact timestamp on a reference file using POSIX `touch -r`
+    // (portable across GNU and macOS BSD touch).
+    savedRef = System.subprocess(
+      Array["touch", "-r", source, ref],
+    ).fromSuccess();
+    T.expectTrue(savedRef.success(), savedRef.stderr);
+    mtime = FileSystem.getLastModificationTime(source);
+    for ((text, initialize) in Array[("first", true), ("again", false)]) {
+      if (!initialize) {
+        // Edit the file without changing its mtime, as a second write within
+        // the same second would.
+        FileSystem.writeTextFile(source, program(text));
+        touched = System.subprocess(
+          Array["touch", "-r", ref, source],
+        ).fromSuccess();
+        T.expectTrue(touched.success(), touched.stderr);
+        T.expectEq(FileSystem.getLastModificationTime(source), mtime);
+      };
+      compiled = System.subprocess(
+        compile_cmd(Array[source], output).concat(
+          Array[if (initialize) "--init" else "--data", data],
+        ),
+      ).fromSuccess();
+      T.expectTrue(compiled.success(), compiled.stderr);
+      result = System.subprocess(Array[output]).fromSuccess();
+      T.expectTrue(result.success(), result.stderr);
+      T.expectEq(result.stdout, text)
+    };
+
+    // Exercise incremental `--emit=sklib` across two back-to-back racy edits
+    // (where `packageDir` stays at `kRacyMtime`, requiring `compile_sklib` to
+    // track `FileCache.fileDir`), plus a same-mtime edit read by a dependent.
+    FileSystem.writeTextFile(libSrc, libProgram("lib-first"));
+    savedLibRef = System.subprocess(
+      Array["touch", "-r", libSrc, libRef],
+    ).fromSuccess();
+    T.expectTrue(savedLibRef.success(), savedLibRef.stderr);
+    libMtime = FileSystem.getLastModificationTime(libSrc);
+    builtLib1 = System.subprocess(
+      kSkcDispatch.concat(
+        Array[
+          "skc",
+          "--sklib-name",
+          "racy_lib",
+          "-o",
+          libOut,
+          libSrc,
+          "--init",
+          libData,
+        ],
+      ),
+    ).fromSuccess();
+    T.expectTrue(builtLib1.success(), builtLib1.stderr);
+
+    // Edit immediately (still within the racy window) and rebuild the sklib.
+    FileSystem.writeTextFile(libSrc, libProgram("lib-second"));
+    builtLib2 = System.subprocess(
+      kSkcDispatch.concat(
+        Array[
+          "skc",
+          "--sklib-name",
+          "racy_lib",
+          "-o",
+          libOut,
+          libSrc,
+          "--data",
+          libData,
+        ],
+      ),
+    ).fromSuccess();
+    T.expectTrue(builtLib2.success(), builtLib2.stderr);
+
+    FileSystem.writeTextFile(
+      appSrc,
+      "untracked fun main(): void { print_raw(RacyLib.label()) }\n",
+    );
+    builtApp1 = System.subprocess(
+      compile_cmd(Array[appSrc], appOut).concat(
+        Array["-L", dir, "-l", "racy_lib", "--init", appData],
+      ),
+    ).fromSuccess();
+    T.expectTrue(builtApp1.success(), builtApp1.stderr);
+    resApp1 = System.subprocess(Array[appOut]).fromSuccess();
+    T.expectTrue(resApp1.success(), resApp1.stderr);
+    T.expectEq(resApp1.stdout, "lib-second");
+
+    // Now edit the library while preserving its original mtime, rebuild the
+    // sklib, and ensure the dependent's incremental `--data` build picks it up.
+    FileSystem.writeTextFile(libSrc, libProgram("lib-third"));
+    touchedLib = System.subprocess(
+      Array["touch", "-r", libRef, libSrc],
+    ).fromSuccess();
+    T.expectTrue(touchedLib.success(), touchedLib.stderr);
+    T.expectEq(FileSystem.getLastModificationTime(libSrc), libMtime);
+    builtLib3 = System.subprocess(
+      kSkcDispatch.concat(
+        Array[
+          "skc",
+          "--sklib-name",
+          "racy_lib",
+          "-o",
+          libOut,
+          libSrc,
+          "--data",
+          libData,
+        ],
+      ),
+    ).fromSuccess();
+    T.expectTrue(builtLib3.success(), builtLib3.stderr);
+    builtApp2 = System.subprocess(
+      compile_cmd(Array[appSrc], appOut).concat(
+        Array["-L", dir, "-l", "racy_lib", "--data", appData],
+      ),
+    ).fromSuccess();
+    T.expectTrue(builtApp2.success(), builtApp2.stderr);
+    resApp2 = System.subprocess(Array[appOut]).fromSuccess();
+    T.expectTrue(resApp2.success(), resApp2.stderr);
+    T.expectEq(resApp2.stdout, "lib-third")
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    throw exn
+  };
+  T.expectTrue(
+    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+  )
+}
+
 // Exercise persisted relationships through generic variance, removals, and
 // changes to inheritance, method bodies, methods, and layouts.
 private fun incrementalRelationships(): void {
@@ -4234,6 +4388,7 @@ untracked fun main(): void {
         func => () ~> incrementalConstructorPositions(),
       },
       T.Test{name => "relationships", func => () ~> incrementalRelationships()},
+      T.Test{name => "racy_mtime", func => () ~> incrementalRacyMtime()},
       T.Test{
         name => "class_continuations",
         func => () ~> incrementalClassContinuations(),

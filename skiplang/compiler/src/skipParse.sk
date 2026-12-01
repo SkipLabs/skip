@@ -80,6 +80,22 @@ const packageEnvAccessDir: SKStore.EHandle<
   packageEnvAccessDirName,
 );
 
+// Modification times have a one-second granularity, so a file written in the
+// same second as its mtime is recorded can change again without its mtime
+// changing (e.g. fast automated edits). Such a recent mtime is recorded as
+// kRacyMtime instead, which pkgDelta always treats as modified: the file is
+// re-read until its mtime is old enough to be trusted. Re-reading an
+// unchanged file is cheap, since SKStore only invalidates what changed.
+const kRacyMtime: Int = -1;
+// How close to the current time (in seconds) an mtime must be to be racy.
+const kRacyMtimeWindow: Int = 2;
+
+// The mtime to record for a file, given the current time `now` read before
+// its mtime.
+fun recordedMtime(mtime: Int, now: Int): Int {
+  if (mtime >= now - kRacyMtimeWindow) kRacyMtime else mtime
+}
+
 fun pkgDelta(
   old_pkg: InputPackageFiles,
   new_pkg: InputPackageFiles,
@@ -98,7 +114,7 @@ fun pkgDelta(
   for ((src, mtime) in new_pkg.srcs) {
     old_pkg.srcs.find(s -> s.i0 == src) match {
     | Some((_, old_mtime)) ->
-      if (mtime != old_mtime) {
+      if (mtime != old_mtime || mtime == kRacyMtime) {
         modified_files.push(src)
       }
     | None() -> modified_files.push(src)
@@ -161,10 +177,13 @@ fun writeFiles(
 
   // Adding current (possibly anonymous) package to `fileDir`.
   {
+    now = Time.time();
     pkg = InputPackageFiles(
       getcwd(),
       file_names
-        .map(fn -> (fn, FileSystem.getLastModificationTime(fn)))
+        .map(fn ->
+          (fn, recordedMtime(FileSystem.getLastModificationTime(fn), now))
+        )
         .collect(Array),
     );
     updatePackageFiles(
@@ -189,9 +208,16 @@ fun writeFiles(
   // currently recorded ones for that package.
   for (dep_name => dep in dependencies) {
     (_, dep_meta) = dep;
+    // Key pkgDelta on the archive hash (which covers every source path and
+    // contents) rather than per-file mtimes, so same-second or backdated edits
+    // are detected without hashing every dependency source on each build. An
+    // archive change marks all its sources as modified; fileDir only
+    // invalidates the ones whose contents actually differ.
+    archive_key = dep_meta.hash.hash();
+    !archive_key = if (archive_key == kRacyMtime) 0 else archive_key;
     pkg = InputPackageFiles(
       dep_meta.pkg_dir,
-      dep_meta.sources.map(s -> (s.i0, s.i1)).collect(Array),
+      dep_meta.sources.map(s -> (s.i0, archive_key)).collect(Array),
     );
     updatePackageFiles(
       context,
