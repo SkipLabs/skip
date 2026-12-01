@@ -674,7 +674,7 @@ base class Expr_ {
   | Await(expr: Expr)
   | Return(expr: Expr)
   | Yield(expr: Expr)
-  | YieldBreak()
+  | YieldBreak(implicit: Bool = false)
   | Async(captured: SMap<FileRange>, expr: Expr)
   | Throw(expr: Expr)
   | Concurrent(exprs: List<Expr>)
@@ -1290,7 +1290,7 @@ fun expr_<TEnv, TAcc>(
   | Yield(e) ->
     (acc1, e1) = expr(f, env, acc, e);
     (acc1, Yield(e1))
-  | YieldBreak() -> (acc, x)
+  | YieldBreak _ -> (acc, x)
   | Async(fv, e) ->
     (acc1, e1) = expr(f, env, acc, e);
     (acc1, Async(fv, e1))

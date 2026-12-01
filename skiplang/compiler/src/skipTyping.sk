@@ -2366,6 +2366,21 @@ fun coerce_never_expr(
   }
 }
 
+fun is_never_type(acc: TUtils.Acc, ty: N.Type_): Bool {
+  ty match {
+  | (_, N.Tnever _) -> true
+  | (_, N.Tvar(id)) ->
+    acc.subst.maybeGet(id) match {
+    | None() -> acc.diverging_tvars.contains(id)
+    | Some(inner) -> is_never_type(acc, inner)
+    }
+  | (_, N.Tnamed(_, inner))
+  | (_, N.Tdefault(inner)) ->
+    is_never_type(acc, inner)
+  | _ -> false
+  }
+}
+
 fun expr(
   context: mutable SKStore.Context,
   next_id: () -> Int,
@@ -2386,6 +2401,14 @@ fun expr(
         } else {
           (!acc, value) = expr(context, next_id, env, acc, rvalue);
           ty = TAstUtils.get_type(value);
+          if (env.check_unreachable && is_never_type(acc, ty)) {
+            SkipError.errorl(
+              List[
+                (e.i0, "Unreachable code"),
+                (TAstUtils.expr_pos(value), "This expression never returns"),
+              ],
+            )
+          };
           (!env, !acc) = TUtils.bind_local_var(env, acc, ty, var_name);
           binding = (ty, var_name, TAstUtils.default_binding_info);
           stack.push(BindState{pos, binding, value});
@@ -2395,19 +2418,39 @@ fun expr(
         (!acc, e11) = expr(context, next_id, env, acc, e1);
         e1_pos = TAstUtils.expr_pos(e11);
         ty1 = TAstUtils.get_type(e11);
-        ty2 = TUtils.make_tvoid(e1_pos, Ast.Vminus());
-        (!acc, _) = TUtils.join(
-          context,
-          next_id,
-          env,
-          e1_pos,
-          "Non-void expressions must be the last expression in an expression sequence. Either use the expression result, or bind it to a variable whose name starts with '_'.",
-          acc,
-          ty1,
-          ty2,
-        );
-        stack.push(SeqState{left => e11});
-        stack.push(NExpr{expr => e2})
+        if (is_never_type(acc, ty1)) {
+          e2 match {
+          | (_, N.YieldBreak(true)) ->
+            // Compiler-synthesized trailing `yield break` at the end of a generator
+            stack.push(SeqState{left => e11});
+            stack.push(NExpr{expr => e2})
+          | _ if (!env.check_unreachable) ->
+            // Compiler-synthesized wrapper (e.g. try/finally desugaring)
+            stack.push(SeqState{left => e11});
+            stack.push(NExpr{expr => e2})
+          | _ ->
+            SkipError.errorl(
+              List[
+                (e2.i0, "Unreachable code"),
+                (e1_pos, "This expression never returns"),
+              ],
+            )
+          }
+        } else {
+          ty2 = TUtils.make_tvoid(e1_pos, Ast.Vminus());
+          (!acc, _) = TUtils.join(
+            context,
+            next_id,
+            env,
+            e1_pos,
+            "Non-void expressions must be the last expression in an expression sequence. Either use the expression result, or bind it to a variable whose name starts with '_'.",
+            acc,
+            ty1,
+            ty2,
+          );
+          stack.push(SeqState{left => e11});
+          stack.push(NExpr{expr => e2})
+        }
       | (
         pos,
         N.Binop((bpos, bop), e1, e2),
@@ -3030,7 +3073,7 @@ fun expr_try(
   | (None(), None()) ->
     invariant_violation("Try expression must have catch or finally.")
   };
-  expr(context, next_id, env, acc, desugared)
+  expr(context, next_id, env with {check_unreachable => false}, acc, desugared)
 }
 
 fun expr_(
@@ -3284,7 +3327,7 @@ fun expr_(
     );
     tvoid = TUtils.make_tvoid(pos, Ast.Vplus());
     (acc, (tvoid, (pos, TAst.Yield(typed_yield_expr))))
-  | N.YieldBreak() ->
+  | N.YieldBreak _ ->
     // Use this just for error checking.
     _ = env.yield_type.getType(pos);
     (!acc, yb_dty) = make_diverging_tvar(next_id, acc, pos);

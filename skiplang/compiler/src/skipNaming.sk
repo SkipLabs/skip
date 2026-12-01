@@ -778,7 +778,7 @@ fun check_locals_(bound: Bound, ex: N.Expr): (Free, Bool, N.Expr) {
   | N.Yield(e1) ->
     (f1, c1, !e1) = check_locals(bound, e1);
     (f1, c1, if (c1) (fr, N.Yield(e1)) else ex)
-  | N.YieldBreak() -> (empty_free, false, ex)
+  | N.YieldBreak _ -> (empty_free, false, ex)
   | N.Async(_, e1) ->
     (f1, c1, !e1) = check_locals(bound, e1);
     fv = f1.m;
@@ -4503,7 +4503,7 @@ fun lambda_modifiers(mods: A.Lam_modifier): N.Tfun_modifiers {
 // Every generator ends with an implicit "yield break"; this appends one.
 private fun appendYieldBreak(e: N.Expr): N.Expr {
   (pos, _) = e;
-  (pos, N.Seq(e, (pos, N.YieldBreak())))
+  (pos, N.Seq(e, (pos, N.YieldBreak(true))))
 }
 
 fun lambda(
