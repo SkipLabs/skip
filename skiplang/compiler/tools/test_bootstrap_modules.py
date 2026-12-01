@@ -1,6 +1,7 @@
 """Bootstrap promotion must preserve paired LLVM modules and old bootstraps."""
 
 import gzip
+import os
 from pathlib import Path
 import re
 import shutil
@@ -112,15 +113,32 @@ class BootstrapModuleTests(unittest.TestCase):
         self.assertIn(
             "--target-dir stage1/target ", recipe("stage1/bin/skargo")
         )
+        self.assertNotIn("target-lib", recipe("stage1/lib/libstd.sklib"))
         self.assertIn(
-            "--target-dir stage1/target-lib", recipe("stage1/lib/libstd.sklib")
+            "copy_stage_libstd,stage1", recipe("stage1/lib/libstd.sklib")
         )
         for target in (
             "stage1/bin/skc",
             "stage1/bin/skargo",
-            "stage1/lib/libstd.sklib",
         ):
             self.assertIn("--jobs", recipe(target))
+
+    def test_stage_libstd_copies_newest_dep_archive(self):
+        old_sklib = self.deps / "libstd-old.sklib"
+        new_sklib = self.deps / "libstd-new.sklib"
+        old_sklib.write_bytes(b"old-std")
+        new_sklib.write_bytes(b"new-std")
+        os.utime(old_sklib, (1000, 1000))
+        os.utime(new_sklib, (2000, 2000))
+        result = self.make("-o", "stage1/bin/skc", "stage1/lib/libstd.sklib")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.root / "stage1/lib/libstd.sklib").read_bytes(), b"new-std"
+        )
+
+    def test_stage_libstd_fails_when_missing_from_deps(self):
+        result = self.make("-o", "stage1/bin/skc", "stage1/lib/libstd.sklib")
+        self.assertNotEqual(result.returncode, 0)
 
     def test_stage0_links_optional_table_and_preserves_legacy_build(self):
         build = self.root / "build"
