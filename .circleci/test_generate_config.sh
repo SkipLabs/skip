@@ -104,24 +104,14 @@ check "skargo source" \
   "backend-regressions compiler compiler-tests fast-checks skargo" \
   skiplang/skargo/src/case.sk
 
-# TScert runs on PRs touching skipruntime-ts/{core,helpers,server,wasm},
-# skipruntime-ts/typesafety, or bin/check-tscert.sh, and not on unrelated TS
-# packages (e.g. adapters).
-check "skipruntime-ts core triggers check-tscert" \
-  "check-ts check-tscert fast-checks native-addon-unreleased skipruntime skipruntime-bun" \
-  skipruntime-ts/core/src/case.ts
-check "skipruntime-ts helpers triggers check-tscert" \
-  "check-ts check-tscert fast-checks native-addon-unreleased skipruntime skipruntime-bun" \
-  skipruntime-ts/helpers/src/case.ts
+# skipruntime-ts/typesafety (excluded from npm workspaces) and
+# bin/check-tscert.sh run inside check-ts without triggering runtime jobs.
 check "skipruntime-ts typesafety probes only" \
-  "check-ts check-tscert fast-checks" \
+  "check-ts fast-checks" \
   skipruntime-ts/typesafety/p99-case.ts
 check "bin/check-tscert.sh only" \
-  "check-tscert fast-checks" \
+  "check-ts fast-checks" \
   bin/check-tscert.sh
-check "unrelated skipruntime adapter skips check-tscert" \
-  "check-ts fast-checks native-addon-unreleased skipruntime skipruntime-bun" \
-  skipruntime-ts/adapters/postgres/src/case.ts
 
 # Editing one compiler test job's definition runs that job and its producer.
 git checkout -q -B case main
@@ -133,20 +123,6 @@ if [ "$got" = "backend-regressions compiler" ]; then
 else
   echo "FAIL backend-regressions job definition"
   echo "       expected: backend-regressions compiler"
-  echo "       got:      $got"
-  failures=$((failures + 1))
-fi
-
-# Editing check-tscert's job definition runs check-tscert alone.
-git checkout -q -B case main
-sed -i 's/^  check-tscert:$/&\n    working_directory: ~\/project/' .circleci/base.yml
-git commit -q -am "edit check-tscert job"
-got=$(scheduled_jobs)
-if [ "$got" = "check-tscert" ]; then
-  echo "ok   check-tscert job definition"
-else
-  echo "FAIL check-tscert job definition"
-  echo "       expected: check-tscert"
   echo "       got:      $got"
   failures=$((failures + 1))
 fi

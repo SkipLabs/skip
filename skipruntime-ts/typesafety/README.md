@@ -4,7 +4,7 @@ Positive and negative TypeScript probes exercising the `SkipService<InputDefs, R
 
 This directory is excluded from npm workspaces because the negative probes intentionally violate type safety:
 - `bin/check-ts.sh` runs `npm run typecheck` and `npm run lint` (`tsc -p scripts/tsconfig.json`, `scripts/check.ts`, `scripts/check-runtime-semantics.ts`, `scripts/check-invariants.ts`, their unit tests, and ESLint over `scripts/`) to verify that all positive probes compile cleanly, all `tsc`-enforced negative probes fail type-checking, JS runtime-semantics invariants hold on type-level encodings, and inline `INVARIANT:` comments remain intact.
-- `bin/check-tscert.sh` (`make check-tscert`, run by the CircleCI `check-tscert` job on PRs touching `skipruntime-ts/{core,helpers,server,wasm,typesafety}`) runs `npm run typecheck:tscert` (`node scripts/check-tscert.ts`) with a commit-pinned `@cristianoc/tscert` CLI package to verify all positive probes and confirm all negative probes are refused.
+- `bin/check-tscert.sh` (`make check-tscert`, run by the CircleCI `check-ts` job) installs the commit-pinned `@cristianoc/tscert` CLI from the isolated lockfile in `skipruntime-ts/typesafety/tscert/` and runs `npm run typecheck:tscert` (`node scripts/check-tscert.ts`) to verify all positive probes and confirm all negative probes are refused.
 
 ## Positive Probes
 
