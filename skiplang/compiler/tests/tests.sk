@@ -2264,38 +2264,34 @@ private fun narrowIntIndirectCalls(): void {
   );
 }
 
-// Float.negate is an intrinsic lowered to LLVM fneg: it must flip only the
-// sign bit (0.0 <-> -0.0, NaN keeps its payload) and never call the C
-// fallback SKIP_Float_negate.
+// IR check for `tests/Native/FloatNegate.sk` (whose runtime behavior is
+// exercised by the `@exptest` itself): both unoptimized (`-O0 --no-inline`)
+// and optimized (`--release`) builds must emit `fneg double` and never call
+// or invoke the C fallback `SKIP_Float_negate`.
 private fun floatNegateIntrinsic(): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
   dir = temp.stdout.trim();
-  source = dir + "/main.sk";
-  output = dir + "/program";
+  output = dir + "/out.ll";
   try {
-    FileSystem.writeTextFile(
-      source,
-      "@no_inline fun neg(x: Float): Float { -x }\n" +
-        "@no_inline fun negate(x: Float): Float { x.negate() }\n" +
-        "fun flipped(x: Float, y: Float): Bool { y.toBits() == x.toBits().xor(0x8000000000000000) }\n" +
-        "untracked fun main(): void {\n" +
-        "  values = Array[0.0, -0.0, 1.5, -2.25, Float::inf, -Float::inf, Float::nan, -Float::nan];\n" +
-        "  ok = values.all(v -> flipped(v, neg(v)) && flipped(v, negate(v)) && neg(neg(v)).toBits() == v.toBits());\n" +
-        "  print_raw(if (ok) \"pass\" else \"fail\")\n" +
-        "}\n",
-    );
-    for (release in Array[false, true]) {
+    for (flags in Array[Array["-O0", "--no-inline"], Array["--release"]]) {
       compiled = System.subprocess(
-        compile_cmd(Array[source], output).concat(
-          if (release) Array["--release"] else Array[],
-        ),
+        kSkcDispatch
+          .concat(
+            Array[
+              "skc",
+              "--emit=llvm-ir",
+              "--export-function-as",
+              "Native_FloatNegate.main=skip_main",
+              "-o",
+              output,
+            ],
+          )
+          .concat(flags)
+          .concat(Array["tests/Native/FloatNegate.sk"]),
       ).fromSuccess();
       T.expectTrue(compiled.success(), compiled.stderr);
-      run = System.subprocess(Array[output]).fromSuccess();
-      T.expectTrue(run.success(), run.stderr);
-      T.expectEq(run.stdout, "pass");
-      ir = FileSystem.readTextFile(output + ".ll").split("\n");
+      ir = FileSystem.readTextFile(output).split("\n");
       T.expectTrue(
         ir.any(line -> line.contains("fneg double")),
         "expected an fneg instruction",
@@ -2303,7 +2299,8 @@ private fun floatNegateIntrinsic(): void {
       T.expectEq(
         ir
           .filter(line ->
-            line.contains("call") && line.contains("@SKIP_Float_negate(")
+            (line.contains("call") || line.contains("invoke")) &&
+              line.contains("@SKIP_Float_negate(")
           )
           .collect(Array)
           .join("\n"),
