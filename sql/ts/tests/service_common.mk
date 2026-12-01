@@ -6,6 +6,7 @@ $(error ROOT_DIR must be defined.)
 endif
 
 SDKMAN_DIR?=$(HOME)/.sdkman
+SKARGO_JOBS?=4
 MAKEFLAGS += --no-print-directory
 
 REAL_DIR=$(shell realpath $(ROOT_DIR))
@@ -35,4 +36,4 @@ $(SKDB_DATABASES):
 	@mkdir -p $(SKDB_DATABASES)
 
 $(SKDB_CMD): $(SKDB_SRCS)
-	@cd $(REAL_DIR);skargo b --release --bin skdb
+	@cd $(REAL_DIR);skargo b --jobs $(SKARGO_JOBS) --release --bin skdb

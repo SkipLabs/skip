@@ -1,7 +1,9 @@
-"""Checks for run_backend_tests.py's --shard partition (no compiler needed)."""
+"""Checks for run_backend_tests.py's sharding and unit discovery (no compiler needed)."""
 
 import argparse
 from pathlib import Path
+import sys
+import tempfile
 import unittest
 
 import run_backend_tests as runner
@@ -73,6 +75,183 @@ class ShardTests(unittest.TestCase):
         for bad in ("2/2", "-1/2", "0/0", "1", "a/b", "1/2/3"):
             with self.assertRaises(argparse.ArgumentTypeError, msg=bad):
                 runner.parse_shard(bad)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def _discover_temp_module(self, name, source, split_methods=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / f"{name}.py").write_text(source)
+            sys.modules.pop(name, None)
+            try:
+                return runner.discover_module_units(
+                    name, tmp_path, split_methods=split_methods
+                )
+            finally:
+                sys.modules.pop(name, None)
+
+    def test_splits_plain_test_case_methods(self):
+        units = self._discover_temp_module(
+            "tmp_plain_split_mod",
+            """
+import unittest
+
+class PlainTests(unittest.TestCase):
+    def test_a(self):
+        pass
+    def test_b(self):
+        pass
+""",
+        )
+        self.assertEqual(
+            units,
+            [
+                (
+                    "tmp_plain_split_mod",
+                    "tmp_plain_split_mod.PlainTests.test_a",
+                ),
+                (
+                    "tmp_plain_split_mod",
+                    "tmp_plain_split_mod.PlainTests.test_b",
+                ),
+            ],
+        )
+
+    def test_preserves_setup_class_and_splits_sibling_class(self):
+        units = self._discover_temp_module(
+            "tmp_mixed_fixture_mod",
+            """
+import unittest
+
+class SharedFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        pass
+    def test_one(self):
+        pass
+    def test_two(self):
+        pass
+
+class IndependentTests(unittest.TestCase):
+    def test_alpha(self):
+        pass
+    def test_beta(self):
+        pass
+""",
+        )
+        self.assertEqual(
+            units,
+            [
+                (
+                    "tmp_mixed_fixture_mod",
+                    "tmp_mixed_fixture_mod.IndependentTests.test_alpha",
+                ),
+                (
+                    "tmp_mixed_fixture_mod",
+                    "tmp_mixed_fixture_mod.IndependentTests.test_beta",
+                ),
+                (
+                    "tmp_mixed_fixture_mod",
+                    "tmp_mixed_fixture_mod.SharedFixture",
+                ),
+            ],
+        )
+
+    def test_preserves_setup_module(self):
+        units = self._discover_temp_module(
+            "tmp_setup_module_mod",
+            """
+import unittest
+
+def setUpModule():
+    pass
+
+class ModTests(unittest.TestCase):
+    def test_a(self):
+        pass
+    def test_b(self):
+        pass
+""",
+        )
+        self.assertEqual(
+            units, [("tmp_setup_module_mod", "tmp_setup_module_mod")]
+        )
+
+    def test_split_disabled_returns_single_module_unit(self):
+        units = self._discover_temp_module(
+            "tmp_no_split_mod",
+            """
+import unittest
+
+class PlainTests(unittest.TestCase):
+    def test_a(self):
+        pass
+    def test_b(self):
+        pass
+""",
+            split_methods=False,
+        )
+        self.assertEqual(units, [("tmp_no_split_mod", "tmp_no_split_mod")])
+
+    def test_import_failure_falls_back_to_module(self):
+        units = self._discover_temp_module(
+            "tmp_broken_import_mod",
+            "raise RuntimeError('boom')\n",
+        )
+        self.assertEqual(
+            units, [("tmp_broken_import_mod", "tmp_broken_import_mod")]
+        )
+
+    def test_real_slow_module_splits_into_methods(self):
+        units = runner.discover_module_units(
+            "test_archive_metadata_cache", TOOLS
+        )
+        self.assertGreater(len(units), 1)
+        for mod, target in units:
+            self.assertEqual(mod, "test_archive_metadata_cache")
+            self.assertTrue(
+                target.startswith(
+                    "test_archive_metadata_cache.ArchiveMetadataCacheTests.test_"
+                ),
+                target,
+            )
+
+    def test_real_setup_class_module_stays_grouped(self):
+        units = runner.discover_module_units("test_persistent_census", TOOLS)
+        self.assertEqual(
+            units,
+            [
+                (
+                    "test_persistent_census",
+                    "test_persistent_census.PersistentCensusTests",
+                )
+            ],
+        )
+
+    def test_run_unit_executes_single_method_in_isolated_tmpdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools_dir = tmp_path / "tools"
+            tools_dir.mkdir()
+            (tools_dir / "tmp_run_unit_mod.py").write_text("""
+import os, unittest
+
+class RunTests(unittest.TestCase):
+    def test_ok(self):
+        self.assertTrue(os.path.isdir(os.environ["TMPDIR"]))
+""")
+            mod, target, rc, out, elapsed = runner.run_unit(
+                0,
+                "tmp_run_unit_mod",
+                "tmp_run_unit_mod.RunTests.test_ok",
+                tools_dir,
+                dict(PYTHONDONTWRITEBYTECODE="1"),
+                tmp_path,
+            )
+            self.assertEqual(mod, "tmp_run_unit_mod")
+            self.assertEqual(target, "tmp_run_unit_mod.RunTests.test_ok")
+            self.assertEqual(rc, 0, out)
+            self.assertGreaterEqual(elapsed, 0.0)
 
 
 if __name__ == "__main__":
