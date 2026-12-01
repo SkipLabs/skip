@@ -408,13 +408,24 @@ mutable class BuildRunner(
           completed.set(unit, true);
           !next = next + 1
         } else {
-          heavy_in_flight = false;
+          // Heavy units never overlap another unit's `skc` compile phase,
+          // which is where peak RSS occurs. Once a unit enters its external
+          // link step (`inf.linking`), its `skc` process has exited and the
+          // linker uses much less memory, so other units can start compiling
+          // concurrently.
+          compiling_in_flight = false;
+          heavy_compiling_in_flight = false;
           for (inf in in_flight) {
-            if (this.unit_is_heavy(inf.unit)) !heavy_in_flight = true
+            if (!inf.linking) {
+              !compiling_in_flight = true;
+              if (this.unit_is_heavy(inf.unit)) {
+                !heavy_compiling_in_flight = true
+              }
+            }
           };
           if (
-            heavy_in_flight ||
-            (this.unit_is_heavy(unit) && !in_flight.isEmpty())
+            heavy_compiling_in_flight ||
+            (this.unit_is_heavy(unit) && compiling_in_flight)
           ) {
             break void
           };

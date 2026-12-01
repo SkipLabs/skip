@@ -76,7 +76,7 @@ cc = { path = "../cc" }
 - **Incremental `state.db` & parallelism**:
   - Stored per unit at `<target_dir>/.fingerprints/<pkg>-<hash>/state.db`.
   - On `skc` exit code `43` (compiler build-id / `LC_UUID` mismatch), `skargo` automatically deletes `state.db` and retries with `--init`.
-  - Units with `>= 100` source files build serially ("heavy unit") even under `-j N` to cap peak RSS.
+  - Units with `>= 100` source files compile serially ("heavy unit") even under `-j N` to cap peak RSS, releasing the lock once they enter their external `clang++` link step.
 
 ---
 
