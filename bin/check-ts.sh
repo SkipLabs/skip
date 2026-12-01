@@ -30,4 +30,4 @@ do
     fi
 done
 
-"$SCRIPT_DIR"/cd_sh "skipruntime-ts/typesafety" "npm run typecheck"
+"$SCRIPT_DIR"/cd_sh "skipruntime-ts/typesafety" "npm run typecheck$LINT"

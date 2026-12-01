@@ -104,6 +104,15 @@ check "skargo source" \
   "backend-regressions compiler compiler-tests fast-checks skargo" \
   skiplang/skargo/src/case.sk
 
+# skipruntime-ts/typesafety (excluded from npm workspaces) and
+# bin/check-tscert.sh run inside check-ts without triggering runtime jobs.
+check "skipruntime-ts typesafety probes only" \
+  "check-ts fast-checks" \
+  skipruntime-ts/typesafety/p99-case.ts
+check "bin/check-tscert.sh only" \
+  "check-ts fast-checks" \
+  bin/check-tscert.sh
+
 # Editing one compiler test job's definition runs that job and its producer.
 git checkout -q -B case main
 sed -i 's/^  backend-regressions:$/&\n    working_directory: ~\/project/' .circleci/base.yml
