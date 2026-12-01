@@ -66,6 +66,13 @@ mutable class ProcessBuilder(
       stderr,
     }.fromSuccess()
   }
+
+  readonly fun spawn(): mutable Posix.Popen {
+    Posix.Popen::create{
+      args => this.get_argv(),
+      env => this.get_env(),
+    }.fromSuccess()
+  }
 }
 
 module end;

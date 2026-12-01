@@ -32,6 +32,7 @@ class Build(
   static_flag_: ?Bool = None(),
   skargo_metadata_: Bool = true,
   skargo_warnings_: Bool = true,
+  jobs_: ?Int = None(),
   // warnings: ?Bool = None(),
   // extra_warnings: ?Bool = None(),
 ) {
@@ -115,6 +116,10 @@ class Build(
     this with {pic_ => Some(pic)}
   }
 
+  fun jobs(jobs: Int): this {
+    this with {jobs_ => Some(jobs)}
+  }
+
   fun compile(output: String): void {
     this.try_compile(output) match {
     | Success _ -> void
@@ -170,6 +175,13 @@ class Build(
     this.out_dir_ match {
     | Some(p) -> Success(p)
     | None() -> this.getenv("OUT_DIR")
+    }
+  }
+
+  private fun get_jobs(): Int {
+    this.jobs_ match {
+    | Some(n) -> max(1, n)
+    | None() -> default_jobs()
     }
   }
 
@@ -238,20 +250,85 @@ class Build(
   }
 
   fun compile_objects(objects: Array<Object>): Result<void, Error> {
-    for (obj in objects) {
-      cmd = this.get_compiler()?;
-      cmd.args(Array["-c", obj.src]);
-      cmd.args(Array["-o", obj.dst]);
-      // TODO: Only print logs if required.
-      print_error(cmd.get_argv().join(" "));
-      // TODO: Properly handle error.
-      p = cmd.run(print_raw, print_error_raw);
-      if (!p.success()) {
-        skipExit(2)
+    jobs = this.get_jobs();
+    if (jobs <= 1 || objects.size() <= 1) {
+      for (obj in objects) {
+        cmd = this.get_compiler()?;
+        cmd.args(Array["-c", obj.src]);
+        cmd.args(Array["-o", obj.dst]);
+        // TODO: Only print logs if required.
+        print_error(cmd.get_argv().join(" "));
+        // TODO: Properly handle error.
+        p = cmd.run(print_raw, print_error_raw);
+        if (!p.success()) {
+          skipExit(2)
+        }
+      };
+      return Success(void)
+    };
+
+    next = 0;
+    in_flight: mutable Vector<mutable Posix.Popen> = mutable Vector[];
+    while (next < objects.size() || !in_flight.isEmpty()) {
+      while (next < objects.size() && in_flight.size() < jobs) {
+        obj = objects[next];
+        !next = next + 1;
+        cmd = this.get_compiler()?;
+        cmd.args(Array["-c", obj.src]);
+        cmd.args(Array["-o", obj.dst]);
+        // TODO: Only print logs if required.
+        print_error(cmd.get_argv().join(" "));
+        in_flight.push(cmd.spawn())
+      };
+
+      progressed = false;
+      remaining: mutable Vector<mutable Posix.Popen> = mutable Vector[];
+      for (i in Range(0, in_flight.size())) {
+        p = in_flight[i];
+        p.poll() match {
+        | Some(status) ->
+          !progressed = true;
+          if (!status.success()) {
+            // Kill remaining in-flight compilers; `poll()` guards against
+            // killing an already-exited process (native kill exits on ESRCH).
+            for (j in Range(0, in_flight.size())) {
+              if (j != i && in_flight[j].poll().isNone()) {
+                in_flight[j].kill()
+              }
+            };
+            skipExit(2)
+          }
+        | None() -> remaining.push(p)
+        }
+      };
+      !in_flight = remaining;
+      if (!progressed && !in_flight.isEmpty()) {
+        Time.sleep_ms(10)
       }
     };
 
     Success(void)
+  }
+}
+
+private fun default_jobs(): Int {
+  Environ.varOpt("NUM_JOBS").flatMap(s -> s.toIntOption()) match {
+  | Some(n) if (n > 0) -> return n
+  | Some _
+  | None() ->
+    void
+  };
+  System.subprocess(Array["nproc"]) match {
+  | Success(p) if (p.success()) ->
+    p.stdout.trim().toIntOption() match {
+    | Some(n) if (n > 0) -> min(n, 8)
+    | Some _
+    | None() ->
+      4
+    }
+  | Success _
+  | Failure _ ->
+    4
   }
 }
 

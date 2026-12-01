@@ -1,0 +1,76 @@
+module alias T = SKTest;
+
+module CcTests;
+
+private fun makeTempDir(tag: String): String {
+  dir = Path.join(
+    Environ.varOpt("TMPDIR").default("/tmp"),
+    `skip-cc-test-${tag}-${Time.time_ms()}`,
+  );
+  _ = System.subprocess(Array["mkdir", "-p", dir]).fromSuccess();
+  dir
+}
+
+private fun removeDir(dir: String): void {
+  _ = System.subprocess(Array["rm", "-rf", dir]).fromSuccess();
+}
+
+private fun hostTarget(): String {
+  p = System.subprocess(Array["llvm-config", "--host-target"]).fromSuccess();
+  invariant(p.success());
+  p.stdout.trim()
+}
+
+private fun testCompileWithJobs(tag: String, jobs: Int): void {
+  dir = makeTempDir(tag);
+  try {
+    srcDir = Path.join(dir, "src");
+    outDir = Path.join(dir, "out");
+    _ = System.subprocess(Array["mkdir", "-p", srcDir, outDir]).fromSuccess();
+
+    srcs = Range(0, 6).map(i -> {
+      p = Path.join(srcDir, `f${i}.c`);
+      FileSystem.writeTextFile(
+        p,
+        `int cc_test_fn_${i}(void) { return ${i}; }\n`,
+      );
+      p
+    }).collect(Array);
+
+    Cc.Build()
+      .target(hostTarget())
+      .opt_level("0")
+      .debug(false)
+      .out_dir(outDir)
+      .skargo_metadata(false)
+      .jobs(jobs)
+      .files(srcs)
+      .compile("cctest");
+
+    archive = Path.join(outDir, "libcctest.a");
+    T.expectTrue(FileSystem.exists(archive));
+
+    // Verify all 6 object files are present in the archive.
+    p = System.subprocess(Array["llvm-ar", "t", archive]).fromSuccess();
+    T.expectTrue(p.success());
+    members = p.stdout.trim().split("\n").filter(s -> !s.isEmpty());
+    T.expectEq(members.size(), 6);
+  } catch {
+  | exn ->
+    removeDir(dir);
+    throw exn
+  };
+  removeDir(dir)
+}
+
+@test
+fun test_compile_serial(): void {
+  testCompileWithJobs("serial", 1)
+}
+
+@test
+fun test_compile_parallel(): void {
+  testCompileWithJobs("parallel", 4)
+}
+
+module end;
