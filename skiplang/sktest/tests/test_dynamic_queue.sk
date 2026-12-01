@@ -15,16 +15,25 @@ fun test_lb_worker(shard: T.Shard): void {
 
 @test_sharded
 fun test_crash_worker(shard: T.Shard): void {
+  if (shard.index != 0) {
+    return void
+  };
   if (Environ.varOpt("SKTEST_DYN_CRASH").isSome()) {
-    if (shard.index == 0) {
-      exit(1)
-    }
+    exit(1)
+  };
+  if (Environ.varOpt("SKTEST_DYN_EXIT0").isSome()) {
+    exit(0)
+  };
+  if (Environ.varOpt("SKTEST_DYN_FAIL").isSome()) {
+    T.expectEq(1, 2)
   }
 }
 
 fun isSubproc(): Bool {
   Environ.varOpt("SKTEST_LB_TEST").isSome() ||
-    Environ.varOpt("SKTEST_DYN_CRASH").isSome()
+    Environ.varOpt("SKTEST_DYN_CRASH").isSome() ||
+    Environ.varOpt("SKTEST_DYN_EXIT0").isSome() ||
+    Environ.varOpt("SKTEST_DYN_FAIL").isSome()
 }
 
 fun lineIndexContaining(lines: Vector<String>, needle: String): Int {
@@ -125,6 +134,136 @@ fun test_crash_attribution(): void {
     lines.any(l -> l.contains("[OK]") && l.contains("test_crash_worker_2")),
   );
   T.expectTrue(output.contains("Failures: 1, successes: 2 (total: 3)"))
+}
+
+@test
+fun test_crash_attribution_parallel_junit(): void {
+  if (isSubproc()) {
+    return void
+  };
+  junitPath = Path.join(
+    Environ.temp_dir(),
+    `sktest_dyn_junit_${Time.time_ns()}.xml`,
+  );
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_crash_worker",
+      "--shards",
+      "4",
+      "-j",
+      "2",
+      "--junitxml",
+      junitPath,
+    ],
+    env => Map["SKTEST_DYN_CRASH" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  xml = try {
+    FileSystem.readTextFile(junitPath)
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-f", junitPath]);
+    throw exn
+  };
+  _ = System.subprocess(Array["rm", "-f", junitPath]);
+
+  T.expectFalse(exitstatus.success());
+  T.expectTrue(output.contains("Failures: 1, successes: 3 (total: 4)"));
+  T.expectTrue(xml.contains("tests=\"4\" failures=\"0\" errors=\"1\""));
+  T.expectTrue(xml.contains("name=\"test_crash_worker_0\""));
+  T.expectTrue(xml.contains("type=\"SubprocessCrash\""));
+  T.expectTrue(xml.contains("name=\"test_crash_worker_1\""));
+  T.expectTrue(xml.contains("name=\"test_crash_worker_2\""));
+  T.expectTrue(xml.contains("name=\"test_crash_worker_3\""))
+}
+
+@test
+fun test_premature_exit_zero_is_detected(): void {
+  if (isSubproc()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_crash_worker",
+      "--shards",
+      "2",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_DYN_EXIT0" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectFalse(exitstatus.success());
+  T.expectTrue(output.contains("SubprocessCrash"));
+  T.expectTrue(output.contains("without reporting test result"));
+  T.expectTrue(output.contains("Failures: 1, successes: 1 (total: 2)"))
+}
+
+@test
+fun test_failure_continues_queue(): void {
+  if (isSubproc()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_crash_worker",
+      "--shards",
+      "3",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_DYN_FAIL" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectFalse(exitstatus.success());
+  T.expectTrue(output.contains("ExpectationError"));
+  T.expectTrue(output.contains("Failures: 1, successes: 2 (total: 3)"))
+}
+
+@test
+fun test_empty_filter_runs_zero_tests(): void {
+  if (isSubproc()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.no_such_test_name_xyz",
+      "-j",
+      "4",
+    ],
+    env => Map[],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectTrue(exitstatus.success());
+  T.expectTrue(output.contains("Failures: 0, successes: 0 (total: 0)"))
 }
 
 module end;
