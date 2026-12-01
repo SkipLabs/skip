@@ -1,0 +1,53 @@
+// printer-ignore
+module alias Alias = Nav;
+//           ^^^^^ definition.module
+
+// printer-ignore
+module Nav;
+//     ^^^ definition.module
+
+const kMax: Int = 10;
+//    ^^^^ definition.constant
+
+type Item = String;
+//   ^^^^ definition.type
+
+trait Printable {
+//    ^^^^^^^^^ definition.trait
+  type Output = String;
+  //   ^^^^^^ definition.type
+  fun render(): this::Output;
+  //  ^^^^^^ definition.method
+}
+
+base class Node(value: Int) uses Printable {
+//         ^^^^ definition.class
+//              ^^^^^ definition.field
+  children =
+  | Leaf(label: String)
+  //^^^^ definition.class
+  //     ^^^^^ definition.field
+
+  fun render(): String {
+  //  ^^^^^^ definition.method
+    this.value.toString()
+    //         ^^^^^^^^ reference.call
+  }
+}
+
+fun build(label: String): Node {
+//  ^^^^^ definition.function
+  Leaf(label)
+  // <- reference.call
+}
+
+fun main(): void {
+//  ^^^^ definition.function
+  n = build("ok");
+  //  ^^^^^ reference.call
+  _ = n.render();
+  //    ^^^^^^ reference.call
+  _ = Node::render
+}
+
+module end;
