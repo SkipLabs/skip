@@ -230,6 +230,14 @@ mutable class Env{
   >,
   // How many, and how deeply should we generate counterexamples?
   counterexample_depth: Int,
+  // True once an earlier column specialized a GADT constructor and refined
+  // type-parameter constraints. Earlier matrix rows whose constructors are
+  // uninhabited under the refined constraints are skipped rather than treated
+  // as invalid overlaps.
+  gadt_refined: Bool = false,
+  // Depth budget for on-demand GADT wildcard splitting (Garrigue & Le Normand
+  // 2015) so recursive GADTs always terminate.
+  gadt_split_budget: Int = 4,
   sk_this: ?TAst.Name,
   sort_named_params: Bool,
   typing_acc: SkipTypingUtils.Acc,
@@ -241,6 +249,8 @@ mutable class Env{
       generating_counterexamples => this.generating_counterexamples,
       class_sets,
       counterexample_depth => this.counterexample_depth,
+      gadt_refined => this.gadt_refined,
+      gadt_split_budget => this.gadt_split_budget,
       sk_this => this.sk_this,
       sort_named_params => this.sort_named_params,
       typing_acc => this.typing_acc,
@@ -1264,6 +1274,98 @@ fun specialize_vector(
 /* Take a type and specialize it based on the constructor that we are
  * specializing our vectors/matrices on. We only need to worry about Pat_type since
  * it is the only non-zero-arity constructors. */
+private fun type_contains_tparam(subst: IMap<N.Type_>, ty: N.Type_): Bool {
+  Types.unfold_type(subst, ty).i1 match {
+  | N.Tparam _
+  | N.Tvar _ ->
+    true
+  | N.Tapply(_, _, targs)
+  | N.Tpromoted(_, _, _, _, _, targs) ->
+    targs.any(ta -> type_contains_tparam(subst, ta))
+  | N.Tset(_, _, _, elts) ->
+    elts.any(elt -> elt.targs.any(ta -> type_contains_tparam(subst, ta)))
+  | N.Tnamed(_, inner)
+  | N.Tdefault(inner)
+  | N.Tlambda(_, _, _, inner)
+  | N.Tawaitable(_, inner) ->
+    type_contains_tparam(subst, inner)
+  | N.Tfun(_, _, _, params, rty) ->
+    params.any(p -> type_contains_tparam(subst, p)) ||
+      type_contains_tparam(subst, rty)
+  | N.Tanything()
+  | N.Tfrozen _
+  | N.TnonNullable _ ->
+    false
+  }
+}
+
+private fun is_parameterized_base_class(
+  context: mutable SKStore.Context,
+  env: mutable Env,
+  ty: TAst.Type_,
+): Bool {
+  unfolded = Types.unfold_type(env.typing_acc.subst, promote(context, env, ty));
+  unfolded.i1 match {
+  | N.Tapply(_, name, targs)
+  | N.Tpromoted(_, _, _, _, name, targs) ->
+    !targs.isEmpty() && SkipNaming.getClass(context, name).kind == A.KBase()
+  | _ -> false
+  }
+}
+
+/* True if @ty is a parameterized base class with at least one type-parameter
+ * argument and at least one concrete child in @class_set that can refine
+ * type-parameter constraints (a GADT or constrained child). Used to decide
+ * when on-demand wildcard splitting across columns can filter uninhabited
+ * cross-column combinations without affecting ordinary ADTs. */
+private fun should_split_gadt_wildcard(
+  context: mutable SKStore.Context,
+  env: mutable Env,
+  ty: TAst.Type_,
+  rest_tys: List<TAst.Type_>,
+  class_set: ClassSet,
+): Bool {
+  if (env.gadt_split_budget <= 0 || rest_tys.isEmpty() || class_set.isEmpty()) {
+    return false
+  };
+  unfolded = Types.unfold_type(env.typing_acc.subst, promote(context, env, ty));
+  unfolded.i1 match {
+  | N.Tapply(_, name, targs)
+  | N.Tpromoted(
+    _,
+    _,
+    _,
+    _,
+    name,
+    targs,
+  ) if (!targs.isEmpty()) ->
+    cd = SkipNaming.getClass(context, name);
+    if (cd.kind != A.KBase()) return false;
+    if (!targs.any(ta -> type_contains_tparam(env.typing_acc.subst, ta))) {
+      return false
+    };
+    class_set.toList().any(child_name -> {
+      child_cd = SkipNaming.getClass(context, (ty.i0, child_name));
+      child_cd.tparams.any(tp -> !tp.i3.isEmpty()) ||
+        child_cd.extends_.any((par_name, ext_targs, par) ->
+          par_name.i1 == name.i1 &&
+            (!par.conditions.isEmpty() ||
+              {
+                seen_tparams = mutable UnorderedSet[];
+                ext_targs.any(ext_arg ->
+                  ext_arg.i1 match {
+                  | N.Tanything() -> false
+                  | N.Tparam(_, _, tp_id, _) -> !seen_tparams.maybeInsert(tp_id)
+                  | _ -> true
+                  }
+                )
+              })
+        )
+    })
+  | _ -> false
+  }
+}
+
 fun specialize_type(
   context: mutable SKStore.Context,
   next_id: () -> Int,
@@ -1287,7 +1389,14 @@ fun specialize_type(
       prom_ty,
       name,
     );
-    env1 = env with {typing_env => ty_env, typing_acc => ty_acc};
+    refined =
+      env.gadt_refined ||
+      ty_acc.tparam_constraints != env.typing_acc.tparam_constraints;
+    env1 = env with {
+      typing_env => ty_env,
+      typing_acc => ty_acc,
+      gadt_refined => refined,
+    };
     param_tys match {
     | None() -> (rest_tys, env1)
     | Some(param_tys1) ->
@@ -1300,6 +1409,45 @@ fun specialize_type(
         param_tys1.map(p -> p.ty),
       );
       (List::createFromItems(params), env1)
+    }
+  | TAst.Pat_type(tid, _castType, None()) ->
+    (is_abstract_ty, _) = class_def_of_tid(context, env, tid);
+    name = resolve_tid(tid);
+    if (
+      is_abstract_ty ||
+      SkipNaming.getClass(context, name).kind == A.KTrait()
+    ) {
+      (rest_tys, env)
+    } else {
+      try {
+        (
+          ty_env,
+          ty_acc,
+          _,
+          _,
+          _,
+        ) = TUtils.instantiate_pattern_object_no_params_exn(
+          context,
+          next_id,
+          pos,
+          env.typing_env,
+          env.typing_acc,
+          prom_ty,
+          name,
+        );
+        refined =
+          env.gadt_refined ||
+          ty_acc.tparam_constraints != env.typing_acc.tparam_constraints;
+        env1 = env with {
+          typing_env => ty_env,
+          typing_acc => ty_acc,
+          gadt_refined => refined,
+        };
+        (rest_tys, env1)
+      } catch {
+      | TUtils.InvalidPattern _ -> (rest_tys, env)
+      | exn -> throw exn
+      }
     }
   | _ -> (rest_tys, env)
   }
@@ -1676,6 +1824,11 @@ fun remove_exhausted(
           rest,
           seen_classes.union(new_seen),
         )
+      } else if (env.gadt_refined) {
+        /* Under GADT constraints refined by an earlier column, a constructor
+         * from an earlier arm that is uninhabited at the narrowed type simply
+         * cannot match here; skip it rather than reporting a false overlap. */
+        remove_exhausted(context, env, class_set, rest, seen_classes)
       } else {
         /* We have encountered a class that is not a subtype of the thing we
          * are matching on. */
@@ -1743,7 +1896,19 @@ fun is_complete_data_sig(
   classes_left = remove_seen_classes(seen_classes, class_set);
   overlap match {
   | Some((ipat, class_set1)) -> Overlapping(ipat, class_set1)
-  | None() if (classes_left.isEmpty()) -> Complete(pats)
+  | None() if (classes_left.isEmpty()) ->
+    valid_pats = if (env.gadt_refined) {
+      pats.filter(ipat ->
+        TAstUtils.pattern_of__(ipat.i0) match {
+        | TAst.Pat_type(TAst.Tid_object(name), _, _) ->
+          class_set.containsCd(SkipNaming.getClass(context, name))
+        | _ -> true
+        }
+      )
+    } else {
+      pats
+    };
+    Complete(valid_pats)
   | None() ->
     skeleton_patterns = skel_patterns_of_class_set(
       context,
@@ -1813,14 +1978,10 @@ fun is_complete_sig(
       if (is_literal_constraint) {
         Complete(ctors)
       } else {
-        update_complete(
-          is_complete_data_sig(context, env, class_set, ctor, ctors),
-        )
+        is_complete_data_sig(context, env, class_set, ctor, ctors)
       }
     | TAst.Pat_type _ ->
-      update_complete(
-        is_complete_data_sig(context, env, class_set, ctor, ctors),
-      )
+      is_complete_data_sig(context, env, class_set, ctor, ctors)
     | TAst.Pat_as _
     | TAst.Pat_or _
     | TAst.Pat_var _ ->
@@ -1878,6 +2039,13 @@ fun is_useful_helper(
       /* Grab the type for this column in our pattern match */
       (top_ty, rest_tys) = ty_pop(curr_ty);
       class_set = build_class_set(context, next_id, env, top_ty);
+      if (
+        env.gadt_refined &&
+        class_set.isEmpty() &&
+        is_parameterized_base_class(context, env, top_ty)
+      ) {
+        return (false, env)
+      };
       /* and determine if the set of patterns in this column is complete or not. */
       is_complete_sig(context, env, class_set, pos, p) match {
       | Overlapping(ipat, cls_mp) ->
@@ -1910,7 +2078,7 @@ fun is_useful_helper(
         dflt_matrix = default_matrix(p);
         /* We are popping a constructor off, so we also need to pop a type
          * off of our "type stack" in order to keep the mapping invariant. */
-        is_useful_helper(
+        (dflt_useful, dflt_env) = is_useful_helper(
           context,
           next_id,
           env,
@@ -1919,7 +2087,39 @@ fun is_useful_helper(
           rest_tys,
           dflt_matrix,
           qs,
-        )
+        );
+        if (
+          dflt_useful &&
+          should_split_gadt_wildcard(context, env, top_ty, rest_tys, class_set)
+        ) {
+          /* On-demand GADT wildcard splitting (Garrigue & Le Normand 2015):
+           * check whether any concrete constructor of this GADT actually
+           * admits a useful completion once its type constraints are applied
+           * to the remaining columns. */
+          split_env = env with {gadt_split_budget => env.gadt_split_budget - 1};
+          split_ctors = skel_patterns_of_class_set(
+            context,
+            true,
+            split_env,
+            pos,
+            class_set,
+          ).map(c -> (c, 0));
+          useful_pat_exists(
+            context,
+            next_id,
+            split_env,
+            orig_pat_matrix,
+            orig_pat,
+            class_set,
+            p,
+            pat,
+            qvec,
+            curr_ty,
+            split_ctors,
+          )
+        } else {
+          (dflt_useful, dflt_env)
+        }
       }
     | pat ->
       (top_ty, _) = ty_pop(curr_ty);
@@ -2159,7 +2359,7 @@ fun find_non_matching(
       (num_pat_args + n) - 1,
     ) match {
     | None() ->
-      find_non_matching(context, next_id, env1, ty, pos, p, n, class_set, rest)
+      find_non_matching(context, next_id, env, ty, pos, p, n, class_set, rest)
     | Some(pats) ->
       new_pats = pats.map(p1 -> {
         /* Grab only what we need to fill in the constructor */
@@ -2198,6 +2398,13 @@ fun generate_non_matching(
   | n1 ->
     (top_ty, rest_tys) = ty_pop(ty);
     class_set = build_class_set(context, next_id, env, top_ty);
+    if (
+      env.gadt_refined &&
+      class_set.isEmpty() &&
+      is_parameterized_base_class(context, env, top_ty)
+    ) {
+      return None()
+    };
     is_complete_sig(context, env, class_set, pos, p) match {
     | Complete(seen_ctors @ List.Cons(_, _)) ->
       find_non_matching(
@@ -2215,36 +2422,63 @@ fun generate_non_matching(
       | Some(p1) -> Some(p1)
       }
     | Incomplete(missing_ctors) ->
-      (
-        generate_non_matching(
+      if (
+        should_split_gadt_wildcard(context, env, top_ty, rest_tys, class_set)
+      ) {
+        split_env = env with {gadt_split_budget => env.gadt_split_budget - 1};
+        split_ctors = skel_patterns_of_class_set(
+          context,
+          true,
+          split_env,
+          pos,
+          class_set,
+        );
+        find_non_matching(
           context,
           next_id,
-          env,
-          rest_tys,
+          split_env,
+          ty,
           pos,
-          default_matrix(p),
-          n1 - 1,
-        ),
-        missing_ctors,
-      ) match {
-      | (Some(pats), missing_ctors1 @ List.Cons(_, _)) ->
-        rebuild = ctor -> {
-          ctor_arity = constructor_arity(context, TAstUtils.pattern_of__(ctor));
-          pos1 = TAstUtils.pattern_pos(ctor);
-          wildcards = make_wildcards_array(pos1, ctor_arity);
-          rebuilt_pat = rebuild_constr(context, env, ctor, wildcards);
-          combine(rebuilt_pat, pats)
-        };
-        counterexamples = missing_ctors1.map(rebuild);
-        (pruned_counterexamples, _) = counterexamples.takeAndDrop(
-          env.counterexample_depth,
-        );
-        Some(pruned_counterexamples.flatten())
-      | (None(), _) -> None()
-      | (Some _, List.Nil()) ->
-        invariant_violation(
-          "Internal error: generated counterexample for complete pattern column",
+          p,
+          n1,
+          class_set,
+          split_ctors,
         )
+      } else {
+        (
+          generate_non_matching(
+            context,
+            next_id,
+            env,
+            rest_tys,
+            pos,
+            default_matrix(p),
+            n1 - 1,
+          ),
+          missing_ctors,
+        ) match {
+        | (Some(pats), missing_ctors1 @ List.Cons(_, _)) ->
+          rebuild = ctor -> {
+            ctor_arity = constructor_arity(
+              context,
+              TAstUtils.pattern_of__(ctor),
+            );
+            pos1 = TAstUtils.pattern_pos(ctor);
+            wildcards = make_wildcards_array(pos1, ctor_arity);
+            rebuilt_pat = rebuild_constr(context, env, ctor, wildcards);
+            combine(rebuilt_pat, pats)
+          };
+          counterexamples = missing_ctors1.map(rebuild);
+          (pruned_counterexamples, _) = counterexamples.takeAndDrop(
+            env.counterexample_depth,
+          );
+          Some(pruned_counterexamples.flatten())
+        | (None(), _) -> None()
+        | (Some _, List.Nil()) ->
+          invariant_violation(
+            "Internal error: generated counterexample for complete pattern column",
+          )
+        }
       }
     | Overlapping _ ->
       invariant_violation(
