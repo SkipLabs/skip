@@ -464,6 +464,7 @@ fun pattern_bindings(acc: UMap<void>, pat: A.Pattern): UMap<void> {
       _ = pattern_bindings(acc, pats[i])
     };
     res
+  | A.Pat_module(_, _) -> invariant_violation("ICE unexpanded Pat_module")
   }
 }
 
@@ -4716,6 +4717,7 @@ fun translate_pattern(
     (pos, N.Pat_as(translate_pattern(context, acc, env, p), n))
   | (pos, A.Pat_or(pats)) ->
     (pos, N.Pat_or(pats.map(p -> translate_pattern(context, acc, env, p))))
+  | (_, A.Pat_module(_, _)) -> invariant_violation("ICE unexpanded Pat_module")
   }
 }
 

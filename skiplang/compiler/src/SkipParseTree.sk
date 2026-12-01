@@ -3536,6 +3536,48 @@ class ParenExpressionTree{
   }
 }
 
+class QualifiedPatternTree{
+  moduleName: ParseTree.ParseTree,
+  period: ParseTree.ParseTree,
+  pattern: ParseTree.ParseTree,
+} extends ParseTree.ParseTree {
+  fun getNamedFields(): List<(String, ParseTree.ParseTree)> {
+    List<(String, ParseTree.ParseTree)>[
+      ("moduleName", this.moduleName),
+      ("period", this.period),
+      ("pattern", this.pattern),
+    ];
+  }
+
+  fun getKind(): String {
+    "QualifiedPattern";
+  }
+
+  fun getChildren(): mutable Iterator<ParseTree.ParseTree> {
+    yield this.moduleName;
+    yield this.period;
+    yield this.pattern;
+    yield break;
+  }
+
+  fun transform(
+    codemod: mutable CodeMod,
+  ): (ParseTree.ParseTree, Vector<Subst>) {
+    tx_moduleName = codemod.transform(this.moduleName);
+    tx_period = codemod.transform(this.period);
+    tx_pattern = codemod.transform(this.pattern);
+    (
+      QualifiedPatternTree{
+        range => this.range,
+        moduleName => tx_moduleName.i0,
+        period => tx_period.i0,
+        pattern => tx_pattern.i0,
+      },
+      tx_moduleName.i1.concat(tx_period.i1).concat(tx_pattern.i1),
+    );
+  }
+}
+
 class OrPatternTree{patterns: ParseTree.ParseTree} extends ParseTree.ParseTree {
   fun getNamedFields(): List<(String, ParseTree.ParseTree)> {
     List<(String, ParseTree.ParseTree)>[("patterns", this.patterns)];
