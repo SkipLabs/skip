@@ -3681,6 +3681,8 @@ mutable class SkipParser{
       )
     | ParseTree.ParenPatternTree{pattern} ->
       this.reportBindingsInIsAsPattern(pattern, action)
+    | ParseTree.QualifiedPatternTree{pattern} ->
+      this.reportBindingsInIsAsPattern(pattern, action)
     | ParseTree.OrPatternTree{patterns} ->
       patterns.getList().each((x) ->
         this.reportBindingsInIsAsPattern(x, action)
@@ -4767,6 +4769,22 @@ mutable class SkipParser{
   }
 
   mutable fun parseConstOrClassPattern(): ParseTree {
+    if (
+      this.peekKind(TokenKind.TYPE_IDENTIFIER()) &&
+      this.peekKindOffset(TokenKind.PERIOD(), 1) &&
+      this.peekKindOffset(TokenKind.OPEN_PAREN(), 2)
+    ) {
+      start = this.mark();
+      moduleName = this.eatTree(TokenKind.TYPE_IDENTIFIER());
+      period = this.eatTree(TokenKind.PERIOD());
+      pattern = this.parseTuplePattern();
+      return ParseTree.QualifiedPatternTree{
+        range => this.createRange(start),
+        moduleName,
+        period,
+        pattern,
+      }
+    };
     peekParser = this.createPeekParser();
     _ = peekParser.parseClassSpecifier();
     peekParser.peek() match {

@@ -1,0 +1,83 @@
+module alias M = PMQMod;
+
+module PMQInner;
+
+base class Leaf {
+  children =
+  | X(n: Int)
+  | Y(n: Int)
+  | Z()
+}
+
+module end;
+
+module PMQMod;
+
+base class Node {
+  children =
+  | A(v: Int)
+  | B(v: Int)
+  | C(opt: ?Int)
+  | Wrap(leaf: PMQInner.Leaf)
+  | Other()
+}
+
+module end;
+
+module Runtime_PatternMatchModuleQualified;
+
+fun testIs(x: PMQMod.Node): Bool {
+  x is PMQMod.(A _ | B _)
+}
+
+fun testAliasIs(x: PMQMod.Node): Bool {
+  x is M.(A _ | B _)
+}
+
+fun testMatchBindings(x: PMQMod.Node): Int {
+  x match {
+  | PMQMod.(A(v) | B(v)) -> v
+  | PMQMod.(C(Some(v))) -> v * 10
+  | PMQMod.(C(None())) -> -1
+  | PMQMod.(Wrap(PMQInner.(X(n) | Y(n)))) -> n + 100
+  | PMQMod.(Wrap(PMQInner.Z())) -> 200
+  | PMQMod.Other() -> 0
+  }
+}
+
+fun testAtAndAs(x: PMQMod.Node): Int {
+  x match {
+  | w @ M.(A _ | B _) ->
+    _ = w as M.(A _ | B _ | C _);
+    1
+  | _ -> 0
+  }
+}
+
+fun testTuple(p: (PMQMod.Node, PMQMod.Node)): Bool {
+  p match {
+  | PMQMod.(A _, B _) -> true
+  | _ -> false
+  }
+}
+
+@exptest
+fun main(): void {
+  print_string(
+    `${testIs(PMQMod.A(1))} ${testIs(PMQMod.Other())} ${testAliasIs(
+      PMQMod.B(2),
+    )} ${testMatchBindings(PMQMod.A(3))} ${testMatchBindings(
+      PMQMod.B(4),
+    )} ${testMatchBindings(PMQMod.C(Some(5)))} ${testMatchBindings(
+      PMQMod.C(None()),
+    )} ${testMatchBindings(PMQMod.Wrap(PMQInner.X(6)))} ${testMatchBindings(
+      PMQMod.Wrap(PMQInner.Y(7)),
+    )} ${testMatchBindings(PMQMod.Wrap(PMQInner.Z()))} ${testAtAndAs(
+      PMQMod.A(1),
+    )} ${testTuple((PMQMod.A(1), PMQMod.B(2)))} ${testTuple(
+      (PMQMod.B(2), PMQMod.A(1)),
+    )}`,
+  )
+}
+
+module end;
