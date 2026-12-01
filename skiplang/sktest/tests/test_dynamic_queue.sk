@@ -80,9 +80,9 @@ fun test_load_balancing(): void {
       !medBeforeSlow = medBeforeSlow + 1
     }
   };
-  // Static round-robin pins shards 2 and 4 onto shard 0's worker rank, so they
-  // cannot complete until after the slow shard 0 finishes.
-  T.expectEq(medBeforeSlow, 2)
+  // Dynamic dispatch feeds all 4 medium shards to the free worker while the
+  // slow shard 0 is running, so all 4 complete before shard 0 finishes.
+  T.expectEq(medBeforeSlow, medNames.size())
 }
 
 @test
@@ -109,9 +109,22 @@ fun test_crash_attribution(): void {
   exitstatus = proc.wait();
 
   T.expectFalse(exitstatus.success());
-  // Static round-robin assigns all 3 shards to rank 0, so a crash in shard 0
-  // marks all 3 shards on that rank as SubprocessCrash.
-  T.expectTrue(output.contains("Failures: 3, successes: 0 (total: 3)"))
+  // Dynamic dispatch attributes the crash only to the in-flight shard 0 and
+  // respawns a worker to execute shards 1 and 2 cleanly.
+  lines = output.split("\n");
+  T.expectTrue(
+    lines.any(l ->
+      l.contains("[FAILURE]") && l.contains("test_crash_worker_0")
+    ),
+  );
+  T.expectTrue(output.contains("SubprocessCrash"));
+  T.expectTrue(
+    lines.any(l -> l.contains("[OK]") && l.contains("test_crash_worker_1")),
+  );
+  T.expectTrue(
+    lines.any(l -> l.contains("[OK]") && l.contains("test_crash_worker_2")),
+  );
+  T.expectTrue(output.contains("Failures: 1, successes: 2 (total: 3)"))
 }
 
 module end;
