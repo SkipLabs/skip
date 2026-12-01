@@ -369,23 +369,6 @@ untracked fun test_harness(
     void,
   sharded_tests: readonly Map<String, readonly Sequence<ShardedTest>> = Map[],
 ): void {
-  // Worker subprocesses are re-exec'd with SKTEST_RANK set and read test
-  // indices from stdin instead of parsing CLI arguments.
-  Environ.varOpt("SKTEST_RANK") match {
-  | Some(_) ->
-    worker_njobs = Environ.varOpt("SKTEST_JOBS") match {
-    | Some(s) -> max(1, s.toInt())
-    | None() -> 1
-    };
-    worker_nshards = Environ.varOpt("SKTEST_SHARDS") match {
-    | Some(s) -> max(1, s.toInt())
-    | None() -> defaultShards(worker_njobs)
-    };
-    worker_tests = mergeShardedTests(tests, sharded_tests, worker_nshards);
-    run_worker(flatten_tests(worker_tests))
-  | None() -> void
-  };
-
   args = Cli.Command("tests")
     .about("Run tests")
     .arg(
@@ -424,6 +407,25 @@ untracked fun test_harness(
     )
     .help()
     .parseArgs();
+
+  // Worker subprocesses are re-exec'd with SKTEST_RANK set and read test
+  // indices from stdin. Clear SKTEST_RANK before running tests so nested
+  // sktest invocations spawned by a test without clear_env run as harnesses.
+  Environ.varOpt("SKTEST_RANK") match {
+  | Some(_) ->
+    Environ.remove_var("SKTEST_RANK");
+    worker_njobs = Environ.varOpt("SKTEST_JOBS") match {
+    | Some(s) -> max(1, s.toInt())
+    | None() -> 1
+    };
+    worker_nshards = Environ.varOpt("SKTEST_SHARDS") match {
+    | Some(s) -> max(1, s.toInt())
+    | None() -> defaultShards(worker_njobs)
+    };
+    worker_tests = mergeShardedTests(tests, sharded_tests, worker_nshards);
+    run_worker(flatten_tests(worker_tests))
+  | None() -> void
+  };
 
   // Suite filters come from SKTEST_FILTERS (the suite names `circleci tests run`
   // feeds back on a rerun) and select whole suites by exact name; the positional

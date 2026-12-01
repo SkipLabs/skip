@@ -266,4 +266,41 @@ fun test_empty_filter_runs_zero_tests(): void {
   T.expectTrue(output.contains("Failures: 0, successes: 0 (total: 0)"))
 }
 
+@test
+fun test_nested_harness_without_clear_env(): void {
+  if (isSubproc() || Environ.varOpt("SKTEST_NESTED_SUBPROC").isSome()) {
+    return void
+  };
+  // Without clear_env, the child inherits the worker's environment. Because the
+  // worker clears SKTEST_RANK before running tests, the child must run as a
+  // full harness: rejecting unknown flags and executing filtered tests.
+  badFlagProc = Posix.Popen::create{
+    args => Array[Environ.current_exe(), "--not-a-real-flag"],
+    env => Map["SKTEST_NESTED_SUBPROC" => "1"],
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  _ = badFlagProc.stdout.fromSome().read_to_string().fromSuccess();
+  badFlagStatus = badFlagProc.wait();
+  T.expectFalse(badFlagStatus.success());
+
+  runProc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_crash_worker",
+      "--shards",
+      "2",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_NESTED_SUBPROC" => "1", "SKTEST_FILTERS" => ""],
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  output = runProc.stdout.fromSome().read_to_string().fromSuccess();
+  runStatus = runProc.wait();
+  T.expectTrue(runStatus.success());
+  T.expectTrue(output.contains("Failures: 0, successes: 2 (total: 2)"))
+}
+
 module end;
