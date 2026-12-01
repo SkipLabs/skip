@@ -176,6 +176,29 @@ export interface Memory {
   buffer: ArrayBuffer;
 }
 
+interface WasmTag {
+  readonly __wasmTagBrand?: never;
+}
+
+interface WasmException {
+  is(tag: WasmTag): boolean;
+  getArg(tag: WasmTag, index: number): unknown;
+}
+
+type WasmExceptionCtor = new (...args: unknown[]) => WasmException;
+type WasmTagCtor = new (...args: unknown[]) => WasmTag;
+
+function isWasmException(exn: unknown): exn is WasmException {
+  const Ctor = (WebAssembly as unknown as { Exception?: WasmExceptionCtor })
+    .Exception;
+  return typeof Ctor === "function" && exn instanceof Ctor;
+}
+
+function isWasmTag(tag: unknown): tag is WasmTag {
+  const Ctor = (WebAssembly as unknown as { Tag?: WasmTagCtor }).Tag;
+  return typeof Ctor === "function" && tag instanceof Ctor;
+}
+
 interface Exported {
   SKIP_throw_EndOfFile: () => void;
   SKIP_String_byteSize: (strPtr: ptr<Internal.String>) => int;
@@ -202,6 +225,7 @@ interface Exported {
     fnc: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
     exc: int,
   ) => ptr<Internal.T<Ret>>;
+  SKIP_throwExternalException?: (exc: int) => void;
   SKIP_getExceptionMessage: (
     skExc: ptr<Internal.Exception>,
   ) => ptr<Internal.String>;
@@ -214,6 +238,7 @@ interface Exported {
   skip_main: () => void;
   memory: Memory;
   __heap_base: number;
+  __cpp_exception?: WasmTag;
 }
 
 export interface WasmSupplier {
@@ -345,12 +370,13 @@ export class Utils {
       if (savedGCFrame !== undefined) {
         this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
       }
-      if (exn instanceof SkRuntimeExit) {
-        exitCode = exn.code;
+      const unwrapped = this.unwrapWasmException(exn);
+      if (unwrapped instanceof SkRuntimeExit) {
+        exitCode = unwrapped.code;
       } else {
-        if (this.exception && this.exception != exn)
-          (exn as any).cause = this.exception;
-        throw exn;
+        if (this.exception && this.exception != unwrapped)
+          (unwrapped as any).cause = this.exception;
+        throw unwrapped;
       }
     }
     if (this.stddebug.length > 0) {
@@ -735,6 +761,49 @@ export class Utils {
     return lineBuffer;
   };
 
+  unwrapWasmException = (exn: unknown): unknown => {
+    const tag = this.exports.__cpp_exception;
+    if (isWasmException(exn) && isWasmTag(tag) && exn.is(tag)) {
+      const skExc = exn.getArg(tag, 0) as ptr<Internal.Exception>;
+      if (skExc == 0) {
+        return new SkError("SKStore Internal error");
+      }
+      const skMessage = this.exports.SKIP_getExceptionMessage(skExc);
+      let message =
+        skMessage != 0
+          ? this.importString(skMessage)
+          : "SKStore Internal error";
+      const lines = message.split("\n");
+      if (lines[0]!.startsWith("external:")) {
+        const external = lines.shift()!;
+        message = lines.join("\n");
+        const id = parseInt(external.substring(9));
+        if (this.state.exceptions.has(id)) {
+          return this.state.exceptions.get(id)!.err;
+        } else if (message.trim() == "") {
+          message = "SKStore Internal error";
+        }
+      }
+      const err = new SkError(message);
+      const savedStack = this.stacks.get(skExc);
+      if (savedStack) err.stack = savedStack;
+      return err;
+    }
+    return exn;
+  };
+
+  throwExternalException = (err: unknown): never => {
+    if (isWasmException(err)) {
+      // eslint-disable-next-line @typescript-eslint/only-throw-error
+      throw err;
+    }
+    if (this.exports.SKIP_throwExternalException) {
+      const exception = new Exception(err as Error, this.state);
+      this.exports.SKIP_throwExternalException(exception.id);
+    }
+    throw err;
+  };
+
   runWithGc = <T>(fn: () => T) => {
     this.stddebug = [];
     const obsPos = this.exports.SKIP_new_Obstack();
@@ -749,8 +818,10 @@ export class Utils {
       if (savedGCFrame !== undefined) {
         this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
       }
+      // Unwrap before destroying the obstack while skExc is still live.
+      const unwrapped = this.unwrapWasmException(ex);
       this.exports.SKIP_destroy_Obstack(obsPos);
-      throw ex;
+      throw unwrapped;
     } finally {
       this.runWithGcDepth--;
       if (this.runWithGcDepth === 0) {
