@@ -1,0 +1,157 @@
+module alias T = SKTest;
+
+module ShardingTests;
+
+@test
+fun test_shard_slice_partitions(): void {
+  items = Array["a", "b", "c", "d", "e", "f", "g"];
+  s0 = T.Shard{index => 0, count => 3}.slice(items);
+  s1 = T.Shard{index => 1, count => 3}.slice(items);
+  s2 = T.Shard{index => 2, count => 3}.slice(items);
+  T.expectEq(s0, Array["a", "d", "g"]);
+  T.expectEq(s1, Array["b", "e"]);
+  T.expectEq(s2, Array["c", "f"]);
+}
+
+@test
+fun test_shard_slice_single(): void {
+  items = Array[1, 2, 3];
+  T.expectEq(T.Shard{index => 0, count => 1}.slice(items), items);
+}
+
+@test
+fun test_shard_slice_fewer_items_than_shards(): void {
+  items = Array["only"];
+  T.expectEq(T.Shard{index => 0, count => 4}.slice(items), Array["only"]);
+  T.expectEq(T.Shard{index => 1, count => 4}.slice(items), Array[]);
+  T.expectEq(T.Shard{index => 2, count => 4}.slice(items), Array[]);
+  T.expectEq(T.Shard{index => 3, count => 4}.slice(items), Array[]);
+}
+
+@test
+fun test_shard_slice_by_preserves_groups(): void {
+  items = Array[
+    "alpha.ts",
+    "beta-1.ts",
+    "beta-2.ts",
+    "beta.ts",
+    "gamma.ts",
+    "symbols-export.ts",
+    "symbols.ts",
+  ];
+  key = (s: String) -> s.splitFirst(".").i0.splitFirst("-").i0;
+  // Groups in order of first appearance: alpha (0), beta (1), gamma (2), symbols (3).
+  s0 = T.Shard{index => 0, count => 2}.sliceBy(items, key);
+  s1 = T.Shard{index => 1, count => 2}.sliceBy(items, key);
+  T.expectEq(s0, Array["alpha.ts", "gamma.ts"]);
+  T.expectEq(
+    s1,
+    Array[
+      "beta-1.ts",
+      "beta-2.ts",
+      "beta.ts",
+      "symbols-export.ts",
+      "symbols.ts",
+    ],
+  );
+}
+
+@test
+fun test_shard_slice_by_single(): void {
+  items = Array["a-1", "a-2", "b-1"];
+  key = (s: String) -> s.splitFirst("-").i0;
+  T.expectEq(T.Shard{index => 0, count => 1}.sliceBy(items, key), items);
+}
+
+@test_sharded
+fun test_sharded_sample(shard: T.Shard): void {
+  T.expectTrue(shard.index >= 0 && shard.index < shard.count);
+  items = Array[0, 1, 2, 3, 4, 5, 6, 7];
+  sliced = shard.slice(items);
+  T.expectTrue(sliced.size() <= items.size());
+}
+
+@test
+fun test_sharded_harness_runs_all_shards(): void {
+  if (Environ.varOpt("SKTEST_SHARDING_SUBPROC").isSome()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ShardingTests.test_sharded_sample",
+      "--shards",
+      "3",
+      "-j",
+      "2",
+    ],
+    env => Map["SKTEST_SHARDING_SUBPROC" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectTrue(exitstatus.success());
+  T.expectTrue(output.contains("ShardingTests test_sharded_sample_0"));
+  T.expectTrue(output.contains("ShardingTests test_sharded_sample_1"));
+  T.expectTrue(output.contains("ShardingTests test_sharded_sample_2"));
+  T.expectTrue(output.contains("Failures: 0, successes: 3 (total: 3)"));
+}
+
+@test
+fun test_sharded_harness_single_shard_omits_suffix(): void {
+  if (Environ.varOpt("SKTEST_SHARDING_SUBPROC").isSome()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ShardingTests.test_sharded_sample",
+      "--shards",
+      "1",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_SHARDING_SUBPROC" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectTrue(exitstatus.success());
+  T.expectTrue(output.contains("ShardingTests test_sharded_sample\n"));
+  T.expectTrue(output.contains("Failures: 0, successes: 1 (total: 1)"));
+}
+
+@test
+fun test_sharded_harness_env_override(): void {
+  if (Environ.varOpt("SKTEST_SHARDING_SUBPROC").isSome()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ShardingTests.test_sharded_sample",
+      "-j",
+      "2",
+    ],
+    env => Map["SKTEST_SHARDING_SUBPROC" => "1", "SKTEST_SHARDS" => "4"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectTrue(exitstatus.success());
+  T.expectTrue(output.contains("Failures: 0, successes: 4 (total: 4)"));
+}
+
+module end;
