@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { evaluateBatchResults } from "./check-tscert.ts";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  evaluateBatchResults,
+  VERIFIED_SOURCE_BATCHES,
+} from "./check-tscert.ts";
 
 void describe("evaluateBatchResults", () => {
   void it("passes when all positives verify and all negatives are refused at search or source", () => {
@@ -96,5 +102,40 @@ void describe("evaluateBatchResults", () => {
     assert.equal(failures.length, 2);
     assert.match(failures[0]!, /Malformed TScert record/);
     assert.match(failures[1]!, /positive probe missing.*p01\.ts/);
+  });
+});
+
+void describe("VERIFIED_SOURCE_BATCHES", () => {
+  void it("references existing repository modules and evaluates subdirectory paths cleanly", () => {
+    const repoRoot = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../..",
+    );
+    assert.ok(VERIFIED_SOURCE_BATCHES.length >= 2);
+    for (const batch of VERIFIED_SOURCE_BATCHES) {
+      const batchDir = path.join(repoRoot, batch.cwdRel);
+      assert.ok(
+        existsSync(path.join(batchDir, batch.project)),
+        `missing project ${batch.cwdRel}/${batch.project}`,
+      );
+      for (const relFile of batch.files) {
+        assert.ok(
+          existsSync(path.join(batchDir, relFile)),
+          `missing source ${batch.cwdRel}/${relFile}`,
+        );
+      }
+    }
+    const { failures } = evaluateBatchResults(
+      ["src/brands.ts"],
+      [],
+      [
+        {
+          source: "/repo/skipruntime-ts/core/src/brands.ts",
+          status: "verified",
+          phase: "check",
+        },
+      ],
+    );
+    assert.deepEqual(failures, []);
   });
 });

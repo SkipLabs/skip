@@ -7,6 +7,7 @@ import { verifyReadmeTscertClaims } from "./check-readme.ts";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const probesDir = path.resolve(scriptsDir, "..");
+const repoRoot = path.resolve(scriptsDir, "../../..");
 
 export interface TscertBatchRecord {
   readonly source: string;
@@ -20,6 +21,33 @@ export interface BatchEvaluation {
   readonly phaseCounts: Map<string, number>;
   readonly recordsByName: Map<string, TscertBatchRecord>;
 }
+
+export interface SourceBatchSpec {
+  readonly label: string;
+  readonly cwdRel: string;
+  readonly project: string;
+  readonly files: readonly string[];
+}
+
+/**
+ * Real repository source modules verified directly by TScert alongside the
+ * `skipruntime-ts/typesafety/` probe suite. Every file listed here must return
+ * `status === "verified"` at `phase === "check"`.
+ */
+export const VERIFIED_SOURCE_BATCHES: readonly SourceBatchSpec[] = [
+  {
+    label: "skipruntime-ts/examples",
+    cwdRel: "skipruntime-ts/examples",
+    project: "tsconfig.json",
+    files: ["sum-service.ts", "groups-service.ts", "database-service.ts"],
+  },
+  {
+    label: "skipruntime-ts/core",
+    cwdRel: "skipruntime-ts/core",
+    project: "tsconfig.json",
+    files: ["src/brands.ts"],
+  },
+];
 
 interface ExecError {
   readonly code?: string;
@@ -81,7 +109,8 @@ export function evaluateBatchResults(
   }
 
   for (const p of positives) {
-    const rec = byName.get(p);
+    const key = path.basename(p);
+    const rec = byName.get(key);
     if (!rec) {
       failures.push(`FAIL positive probe missing from TScert output: ${p}`);
       continue;
@@ -96,7 +125,8 @@ export function evaluateBatchResults(
 
   const phaseCounts = new Map<string, number>();
   for (const n of negatives) {
-    const rec = byName.get(n);
+    const key = path.basename(n);
+    const rec = byName.get(key);
     if (!rec) {
       failures.push(`FAIL negative probe missing from TScert output: ${n}`);
       continue;
@@ -119,6 +149,70 @@ function firstLines(detail: string | undefined, maxLines = 3): string {
   return detail.trim().split(/\r?\n/).slice(0, maxLines).join(" | ");
 }
 
+function runTscertBatch(
+  tscertBin: string,
+  runRoot: string,
+  cwd: string,
+  files: readonly string[],
+  project: string,
+  allowExitOne: boolean,
+): unknown[] {
+  let stdout: string;
+  try {
+    stdout = execFileSync(
+      tscertBin,
+      ["--batch", ...files, "--project", project],
+      {
+        cwd,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+        env: {
+          ...process.env,
+          TSCERT_RUN_ROOT: runRoot,
+        },
+      },
+    );
+  } catch (err: unknown) {
+    const execErr = err as ExecError;
+    // `tscert --batch` exits 1 whenever any file in the batch is not
+    // verified, which is expected when negative probes are included (and
+    // still produces JSONL records on stdout so failures report clearly).
+    if (execErr.status !== 1 || !allowExitOne) {
+      if (execErr.status === 1 && asText(execErr.stdout).trim().length > 0) {
+        stdout = asText(execErr.stdout);
+      } else if (execErr.code === "ENOENT") {
+        console.error(
+          `FAIL TScert binary not found (${tscertBin}). Run via \`make check-tscert\` or \`bin/check-tscert.sh\`, or set TSCERT_BIN.`,
+        );
+        process.exit(1);
+      } else {
+        console.error(
+          `FAIL TScert exited unexpectedly (status=${execErr.status}, signal=${execErr.signal}):\n${asText(execErr.stderr)}${asText(execErr.stdout)}`,
+        );
+        process.exit(execErr.status ?? 1);
+      }
+    } else {
+      stdout = asText(execErr.stdout);
+    }
+  }
+
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  return lines.map((line, idx) => {
+    try {
+      return JSON.parse(line) as unknown;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(
+        `FAIL invalid JSON on TScert output line ${idx + 1}: ${msg}\n${line}`,
+      );
+      process.exit(1);
+    }
+  });
+}
+
 if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
@@ -138,57 +232,15 @@ if (
   const tscertBin = process.env["TSCERT_BIN"] ?? "tscert";
   const runRoot = mkdtempSync(path.join(tmpdir(), "skip-tscert-runs-"));
 
-  let stdout: string;
   try {
-    try {
-      stdout = execFileSync(
-        tscertBin,
-        ["--batch", ...probes, "--project", "tsconfig.json"],
-        {
-          cwd: probesDir,
-          encoding: "utf8",
-          maxBuffer: 64 * 1024 * 1024,
-          env: {
-            ...process.env,
-            TSCERT_RUN_ROOT: runRoot,
-          },
-        },
-      );
-    } catch (err: unknown) {
-      const execErr = err as ExecError;
-      // `tscert --batch` exits 1 whenever any file in the batch is not
-      // verified, which is expected whenever negative probes are included.
-      // Any other status (e.g. ENOENT, usage error 2, or signal) is a failure.
-      if (execErr.status !== 1) {
-        if (execErr.code === "ENOENT") {
-          console.error(
-            `FAIL TScert binary not found (${tscertBin}). Run via \`make check-tscert\` or \`bin/check-tscert.sh\`, or set TSCERT_BIN.`,
-          );
-        } else {
-          console.error(
-            `FAIL TScert exited unexpectedly (status=${execErr.status}, signal=${execErr.signal}):\n${asText(execErr.stderr)}${asText(execErr.stdout)}`,
-          );
-        }
-        process.exit(execErr.status ?? 1);
-      }
-      stdout = asText(execErr.stdout);
-    }
-
-    const lines = stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
-    const records: unknown[] = lines.map((line, idx) => {
-      try {
-        return JSON.parse(line) as unknown;
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(
-          `FAIL invalid JSON on TScert output line ${idx + 1}: ${msg}\n${line}`,
-        );
-        process.exit(1);
-      }
-    });
+    const records = runTscertBatch(
+      tscertBin,
+      runRoot,
+      probesDir,
+      probes,
+      "tsconfig.json",
+      true,
+    );
 
     const { failures, phaseCounts, recordsByName } = evaluateBatchResults(
       positives,
@@ -203,9 +255,30 @@ if (
       negatives,
       recordsByName,
     );
+
+    const sourceFailures: string[] = [];
+    let verifiedModules = 0;
+    for (const batch of VERIFIED_SOURCE_BATCHES) {
+      const batchCwd = path.join(repoRoot, batch.cwdRel);
+      const batchRecords = runTscertBatch(
+        tscertBin,
+        runRoot,
+        batchCwd,
+        batch.files,
+        batch.project,
+        false,
+      );
+      const batchResult = evaluateBatchResults(batch.files, [], batchRecords);
+      for (const f of batchResult.failures) {
+        sourceFailures.push(`[${batch.label}] ${f}`);
+      }
+      verifiedModules += batch.files.length;
+    }
+
     const allFailures = [
       ...failures,
       ...readmeErrors.map((err) => `FAIL ${err}`),
+      ...sourceFailures,
     ];
 
     if (allFailures.length > 0) {
@@ -220,7 +293,7 @@ if (
       .map(([phase, count]) => `${count} ${phase}`)
       .join(", ");
     console.log(
-      `typesafety TScert OK (${positives.length}/${positives.length} positives verified, ${negatives.length}/${negatives.length} negatives refused: ${breakdown}; README verified)`,
+      `typesafety TScert OK (${positives.length}/${positives.length} positives verified, ${negatives.length}/${negatives.length} negatives refused: ${breakdown}; ${verifiedModules}/${verifiedModules} repository modules verified; README verified)`,
     );
   } finally {
     rmSync(runRoot, { recursive: true, force: true });
