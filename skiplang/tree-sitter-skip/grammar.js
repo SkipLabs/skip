@@ -31,7 +31,7 @@ const sep1 = (rule, separator) => seq(rule, repeat(seq(separator, rule)));
 const commaSep = (rule) => optional(commaSep1(rule));
 const commaSep1 = (rule) => seq(rule, repeat(seq(",", rule)), optional(","));
 
-module.exports = grammar({
+export default grammar({
   name: "skip",
 
   extras: ($) => [/\s/, $.line_comment, $.block_comment],
