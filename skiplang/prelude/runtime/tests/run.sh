@@ -22,16 +22,8 @@ for runtime_test_opt in -O0 -O2; do
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -I"$runtime_test_sources/.." \
     -fsanitize=undefined -fsanitize-trap=all \
-    "$runtime_test_sources/string_hash.c" -o "$runtime_test_dir/string-hash-v1"
-  "$runtime_test_dir/string-hash-v1" v1
-
-  clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
-    -I"$runtime_test_sources/.." \
-    -fsanitize=undefined -fsanitize-trap=all \
-    "$runtime_test_sources/string_hash.c" \
-    "$runtime_test_sources/string_hash_v2.c" \
-    -o "$runtime_test_dir/string-hash-v2"
-  "$runtime_test_dir/string-hash-v2" v2
+    "$runtime_test_sources/string_hash.c" -o "$runtime_test_dir/string-hash"
+  "$runtime_test_dir/string-hash"
 done
 
 clang -std=c2x -O2 -g -Wall -Wextra -Werror \
@@ -199,19 +191,10 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -Wall -Wextra -Werror -Wno-c2x-extensions \
   -I"$runtime_test_sources/.." -c "$runtime_test_sources/string_hash.c" \
   -o "$runtime_test_dir/string-hash.o"
-clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
-  -Wall -Wextra -Werror -Wno-c2x-extensions \
-  -I"$runtime_test_sources/.." -c "$runtime_test_sources/string_hash_v2.c" \
-  -o "$runtime_test_dir/string-hash-v2-override.o"
 "$runtime_test_linker" --no-entry --export-memory --gc-sections \
   --export=run_string_hash_tests \
-  "$runtime_test_dir/string-hash.o" -o "$runtime_test_dir/string-hash-v1.wasm"
-node "$runtime_test_sources/string_hash.mjs" "$runtime_test_dir/string-hash-v1.wasm" 1
-"$runtime_test_linker" --no-entry --export-memory --gc-sections \
-  --export=run_string_hash_tests \
-  "$runtime_test_dir/string-hash.o" "$runtime_test_dir/string-hash-v2-override.o" \
-  -o "$runtime_test_dir/string-hash-v2.wasm"
-node "$runtime_test_sources/string_hash.mjs" "$runtime_test_dir/string-hash-v2.wasm" 2
+  "$runtime_test_dir/string-hash.o" -o "$runtime_test_dir/string-hash.wasm"
+node "$runtime_test_sources/string_hash.mjs" "$runtime_test_dir/string-hash.wasm"
 
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -Wall -Wextra -Werror -Wno-c2x-extensions \

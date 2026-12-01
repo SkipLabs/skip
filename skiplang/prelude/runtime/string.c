@@ -18,37 +18,11 @@ uint32_t SKIP_is_string(char* obj) {
   return (uintptr_t)vtable_ptr & 0x2;
 }
 
-// Overridden to 2 by compilers emitting v2 (rapidhash) static string
-// headers and StringSwitch tables. Defaults to 1 so binaries built by
-// older stage0 compilers keep using the legacy hash until bootstrap bumps.
-// Kept non-const so Clang/LLVM does not constant-fold it under -O3 or LTO.
-__attribute__((weak)) uint32_t SKIP_string_hash_version = 1;
-
-static uint32_t sk_string_hash_v1(const char* data, uint32_t size) {
-  SkipInt acc = 0;
-
-  for (uint32_t i = 0; i < size; i++) {
-    acc = acc * 31 + data[i];
-  }
-
-  // This tag is used by SKIP_is_string to recognize strings.
-  acc |= 0x2;
-  return (uint32_t)acc;
-}
-
-static uint32_t sk_string_hash_v2(const char* data, uint32_t size) {
-  uint64_t h = sk_rapidhash_bytes(data, size, SK_HASH_SEED);
-  // Fold all 64 bits into 32 bits and set bit 1 (SKIP_is_string tag).
-  return ((uint32_t)(h ^ (h >> 32))) | 0x2u;
-}
-
 void sk_string_set_hash(char* obj) {
   sk_string_t* str = get_sk_string(obj);
-  if (SKIP_string_hash_version >= 2) {
-    str->hash = sk_string_hash_v2(str->data, str->size);
-  } else {
-    str->hash = sk_string_hash_v1(str->data, str->size);
-  }
+  uint64_t h = sk_rapidhash_bytes(str->data, str->size, SK_HASH_SEED);
+  // Fold all 64 bits into 32 bits and set bit 1 (SKIP_is_string tag).
+  str->hash = ((uint32_t)(h ^ (h >> 32))) | 0x2u;
 }
 
 // The size of the represented string, in bytes, excludes nul terminator.
