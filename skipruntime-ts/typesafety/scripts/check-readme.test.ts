@@ -15,16 +15,16 @@ const SAMPLE_README = `# Probes
 
 ## Negative Probes
 
-| Probe | \`tsc --strict\` (5.7 / 5.8) | TScert | Fault |
+| Probe | \`tsc --strict\` | TScert | Fault |
 | --- | --- | --- | --- |
 | \`n01.ts\` | reject | refused (\`search\`) | bad input |
 | \`n02.ts\` | pass (method bivariance) | refused (\`search\`) | bivariance |
 | \`n06.ts\` | reject | refused (\`source\`) | source gate |
-| \`n10.ts\` | pass (TS 5.7/5.8; reject 6.0+) | refused (\`search\`) | open record |
+| \`n10.ts\` | pass (implicit index signature) | refused (\`search\`) | open record |
 `;
 
 void describe("verifyReadmeTscClaims", () => {
-  void it("passes when every probe and verdict matches on TS 5.x and TS 6.x+", () => {
+  void it("passes when every probe and verdict matches across TS versions", () => {
     const positives = ["p01.ts"];
     const negatives = ["n01.ts", "n02.ts", "n06.ts", "n10.ts"];
 
@@ -44,8 +44,8 @@ void describe("verifyReadmeTscClaims", () => {
         SAMPLE_README,
         positives,
         negatives,
-        new Set(["n01.ts", "n06.ts", "n10.ts"]),
-        6,
+        new Set(["n01.ts", "n06.ts"]),
+        7,
       ),
       [],
     );
@@ -56,7 +56,7 @@ void describe("verifyReadmeTscClaims", () => {
       SAMPLE_README,
       ["p01.ts", "p02.ts"],
       ["n01.ts", "n02.ts", "n10.ts"],
-      new Set(["n02.ts"]),
+      new Set(["n02.ts", "n10.ts"]),
       6,
     );
     assert.ok(errors.some((e) => e.includes("`p02.ts` is missing")));
@@ -71,7 +71,11 @@ void describe("verifyReadmeTscClaims", () => {
         e.includes("`n02.ts` claims `pass (method bivariance)`"),
       ),
     );
-    assert.ok(errors.some((e) => e.includes("`n10.ts` claims `reject 6.0+`")));
+    assert.ok(
+      errors.some((e) =>
+        e.includes("`n10.ts` claims `pass (implicit index signature)`"),
+      ),
+    );
   });
 });
 

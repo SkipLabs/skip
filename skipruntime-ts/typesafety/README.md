@@ -27,12 +27,12 @@ Note on `p05`/`p05b`/`p06`: when defining a service as a standalone unannotated 
 
 ## Negative Probes
 
-Every negative probe is refused under TScert (either in Lean proof `search` or at the `source` gate). Under `tsc --strict`:
-- Probes marked `reject` fail type-checking across TypeScript 5.7+ (enforced by `scripts/check.ts`).
+Every negative probe is refused under TScert (either in Lean proof `search` or at the `source` gate). Under `tsc --strict` (verified across TS 5.7–7.0):
+- Probes marked `reject` fail type-checking across TypeScript 5.7–7.0 (enforced by `scripts/check.ts`).
 - Probes marked `pass (method bivariance)` pass plain `tsc` because `Mapper`, `Reducer`, `LazyCompute`, and `Resource` keep method syntax for `this`-receiver soundness (and `tsc` checks interface methods bivariantly); TScert refuses all of them in Lean.
-- Probes marked `pass (TS 5.7/5.8; reject 6.0+)` pass TS 5.7/5.8 due to open-record implicit index signatures and are refused by TS 6.0+ and TScert.
+- Probes marked `pass (implicit index signature)` pass plain `tsc` because TypeScript grants implicit index signatures to object type aliases; TScert refuses them in Lean.
 
-| Probe | `tsc --strict` (5.7 / 5.8) | TScert | Fault |
+| Probe | `tsc --strict` | TScert | Fault |
 | --- | --- | --- | --- |
 | `n01a-input-type-mismatch-annotated.ts` | reject | refused (`search`) | `InputDefinition<string, number>` into annotated `EagerCollection<string, string>` `createGraph` |
 | `n01b-input-type-mismatch-inferred.ts` | reject | refused (`search`) | `InputDefinition<string, number>` flowing via `(ic) => ic` into `Resource<{ names: EagerCollection<string, string> }>` |
@@ -51,7 +51,7 @@ Every negative probe is refused under TScert (either in Lean proof `search` or a
 | `n08f-asfollower-sentinel-bypass.ts` | reject | refused (`search`) | Passing `missingEagerCollections: "ages"` cannot bypass the uninhabited branded `FollowerCoverage` sentinel |
 | `n09-default-inputdef-to-narrow.ts` | pass (method bivariance) | refused (`search`) | Default `new InputDefinition()` (`Json`) flowing into narrow `Resource` |
 | `n09b-explicit-json-inputdef-to-narrow.ts` | pass (method bivariance) | refused (`search`) | Explicit `new InputDefinition<Json, Json>()` flowing into narrow `Resource` |
-| `n10-open-resources-param.ts` | pass (TS 5.7/5.8; reject 6.0+) | refused (`search`) | Open record parameter passed as `resources` (may hold extra non-`ResourceClass` keys at runtime) |
+| `n10-open-resources-param.ts` | pass (implicit index signature) | refused (`search`) | Open record parameter passed as `resources` (may hold extra non-`ResourceClass` keys at runtime) |
 | `n11-custom-abstract-inputdef.ts` | reject | refused (`search`) | Non-`InputDefinition` `AbstractInputDefinition` maps to `AbstractEagerCollection` (not `never`) in `InputCollections` |
 | `n12-brand-fake.ts` | reject | refused (`search`) | Structural look-alike objects assigned to the nominal `AbstractInputDefinition` / `AbstractEagerCollection` / `AbstractLazyCollection` |
 | `n12b-brand-subclass.ts` | reject | refused (`source`) | External subclasses of `AbstractEagerCollection` / `AbstractLazyCollection` / `AbstractInputDefinition` rejected via sealed protected constructors |

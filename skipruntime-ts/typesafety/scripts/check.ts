@@ -16,8 +16,8 @@ const negatives = files.filter((f) => f.startsWith("n"));
 
 // Negative probes that pass under plain `tsc` due to TypeScript's bivariant
 // interface method checking (Mapper/Reducer/LazyCompute/Resource are kept as
-// methods for `this`-receiver soundness) or TS 5.7/5.8 open-record rules; all
-// of them are refused by TScert.
+// methods for `this`-receiver soundness) or implicit index signatures on
+// object type aliases; all of them are refused by TScert.
 const tscAllowedNegatives = new Set([
   "n02-extra-resource-field.ts",
   "n03-narrow-mapper-on-json.ts",

@@ -155,21 +155,13 @@ export function verifyReadmeTscClaims(
           `README.md:${row.line}: negative probe \`${n}\` claims \`reject\` under tsc but passed on TS ${tsMajor}.x`,
         );
       }
-    } else if (row.tscClaim === "pass (method bivariance)") {
+    } else if (
+      row.tscClaim === "pass (method bivariance)" ||
+      row.tscClaim === "pass (implicit index signature)"
+    ) {
       if (hadError) {
         errors.push(
-          `README.md:${row.line}: negative probe \`${n}\` claims \`pass (method bivariance)\` but failed tsc on TS ${tsMajor}.x`,
-        );
-      }
-    } else if (row.tscClaim === "pass (TS 5.7/5.8; reject 6.0+)") {
-      const expectReject = tsMajor >= 6;
-      if (expectReject && !hadError) {
-        errors.push(
-          `README.md:${row.line}: negative probe \`${n}\` claims \`reject 6.0+\` but passed tsc on TS ${tsMajor}.x`,
-        );
-      } else if (!expectReject && hadError) {
-        errors.push(
-          `README.md:${row.line}: negative probe \`${n}\` claims \`pass (TS 5.7/5.8)\` but failed tsc on TS ${tsMajor}.x`,
+          `README.md:${row.line}: negative probe \`${n}\` claims \`${row.tscClaim}\` but failed tsc on TS ${tsMajor}.x`,
         );
       }
     } else {
