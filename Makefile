@@ -10,6 +10,7 @@ BLACK_VERSION:=$(shell grep '^black==' requirements-dev.txt | cut -d'=' -f3)
 
 PLAYWRIGHT_REPORTER?="line"
 SKARGO_PROFILE?=release
+SKARGO_JOBS?=4
 SKDB_WASM=sql/target/wasm32-unknown-unknown/$(SKARGO_PROFILE)/skdb.wasm
 SKDB_BIN=sql/target/host/$(SKARGO_PROFILE)/skdb
 SDKMAN_DIR?=$(HOME)/.sdkman
@@ -48,10 +49,10 @@ build/package/package.json:
 	@echo "}" >> build/package/package.json
 
 sql/target/wasm32-unknown-unknown/dev/skdb.wasm: sql/src/* $(SKDB_CROSS_SRCS)
-	cd sql && skargo build --target wasm32-unknown-unknown --bin skdb
+	cd sql && skargo build --jobs $(SKARGO_JOBS) --target wasm32-unknown-unknown --bin skdb
 
 sql/target/wasm32-unknown-unknown/release/skdb.wasm: sql/src/* $(SKDB_CROSS_SRCS)
-	cd sql && skargo build --release --target wasm32-unknown-unknown --bin skdb
+	cd sql && skargo build --jobs $(SKARGO_JOBS) --release --target wasm32-unknown-unknown --bin skdb
 
 $(SDKMAN_DIR):
 	cd $(dir $(SDKMAN_DIR)) && sh -c 'wget -q -O- "https://get.sdkman.io?rcupdate=false" | bash'
@@ -61,10 +62,10 @@ $(SDKMAN_DIR):
 ################################################################################
 
 sql/target/host/dev/skdb: sql/src/* $(SKDB_CROSS_SRCS)
-	cd sql && skargo build
+	cd sql && skargo build --jobs $(SKARGO_JOBS)
 
 sql/target/host/release/skdb: sql/src/* $(SKDB_CROSS_SRCS)
-	cd sql && skargo build --release --bin skdb
+	cd sql && skargo build --jobs $(SKARGO_JOBS) --release --bin skdb
 
 # TODO: keeping this for now as nearly all test scripts refer to build/skdb
 build/skdb: $(SKDB_BIN)
