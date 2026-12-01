@@ -910,6 +910,13 @@ fun match_pattern_(o: mutable BufferedPrinter.Out, x: O.Pattern_): void {
     binding(o, y);
     o.out(" @ ");
     match_pattern(o, pat)
+  | O.Pat_or(pats) ->
+    o.out("(");
+    for (i in Range(0, pats.size())) {
+      if (i > 0) o.out(" | ");
+      match_pattern(o, pats[i])
+    };
+    o.out(")")
   }
 }
 
