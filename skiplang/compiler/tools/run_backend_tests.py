@@ -4,16 +4,18 @@
 Each fixture deletes its cache on completion. Run this command inside
 incremental_profile.py to bound aggregate memory, disk use and elapsed time.
 
-Test modules run concurrently (--jobs), each in its own unittest process with
-its own TMPDIR. Tests within a module stay serial. A module's output is printed
-as one block when it finishes, followed by the slowest tests overall.
+Individual test methods (or whole classes when a class defines setUpClass /
+tearDownClass) run concurrently (--jobs), each in its own unittest process with
+its own TMPDIR. A module's output is printed as one block once all of its units
+finish, followed by the slowest tests overall.
 
 --shard INDEX/TOTAL runs one of TOTAL disjoint subsets of the modules, balanced
 by EXPECTED_SECONDS, so CI can split the suite across containers.
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import importlib
 import os
 from pathlib import Path
 import re
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 
 COMPILER_SELECTORS = (
     "SKC_ARCHIVE_TEST_COMPILER",
@@ -41,42 +44,48 @@ COMPILER_SELECTORS = (
 DURATION = re.compile(r"^(?P<seconds>\d+(?:\.\d+)?)s\s+(?P<test>\S.*)$")
 
 
-# Elapsed seconds per module in CircleCI's backend-regressions job (xlarge.gen2,
-# --jobs 8, all 28 modules in one container; job 21025, #1598), plus this
-# runner's own pure-Python tests. Only --shard uses them, to balance shards.
-# Refresh from the "Modules by elapsed time" block of each shard's log when a
-# module's time changes a lot or a module is added.
+# Summed test seconds per module in CircleCI's backend-regressions job
+# (xlarge.gen2, --jobs 8, 2 shards; job 31541, #1960), plus this runner's own
+# pure-Python tests. Used by --shard to balance shards and by the local pool to
+# start heavy modules' tests first. Refresh from the "Modules by elapsed time"
+# block of each shard's log when a module's time changes a lot or a module is
+# added.
 EXPECTED_SECONDS = {
-    "test_archive_metadata_cache": 178.6,
-    "test_native_artifact_workers": 153.0,
-    "test_shared_class_view": 148.3,
-    "test_shared_callee_views": 138.4,
-    "test_variance_index": 135.1,
-    "test_class_headers": 132.7,
-    "test_optimizer_policy": 120.4,
-    "test_collection_graph": 116.3,
-    "test_closure_bodies": 99.7,
-    "test_optimizer_callee_summaries": 88.7,
-    "test_archive_index": 82.0,
-    "test_class_collections": 76.6,
-    "test_discovery_state": 74.8,
-    "test_array_slot_reads": 70.9,
-    "test_class_groups": 69.6,
-    "test_sequential_checkpoints": 52.8,
-    "test_lambda_anchors": 44.5,
-    "test_function_collections": 39.4,
-    "test_emission_text": 34.5,
-    "test_vtable_receiver_hints": 23.5,
-    "test_subprocess_capture_pipes": 16.5,
-    "test_vtable_slots": 13.0,
+    "test_archive_metadata_cache": 174.6,
+    "test_shared_class_view": 159.3,
+    "test_native_artifact_workers": 157.4,
+    "test_optimizer_policy": 140.7,
+    "test_variance_index": 121.1,
+    "test_class_headers": 117.1,
+    "test_collection_graph": 107.5,
+    "test_shared_callee_views": 104.8,
+    "test_closure_bodies": 104.5,
+    "test_archive_index": 94.5,
+    "test_class_collections": 85.3,
+    "test_optimizer_callee_summaries": 81.6,
+    "test_discovery_state": 80.5,
+    "test_release_pipeline": 79.8,
+    "test_array_slot_reads": 67.8,
+    "test_sequential_checkpoints": 49.6,
+    "test_class_groups": 46.5,
+    "test_lambda_anchors": 46.0,
+    "test_function_collections": 43.6,
+    "test_emission_text": 30.0,
+    "test_vtable_receiver_hints": 24.1,
+    "test_subprocess_capture_pipes": 14.7,
+    "test_vtable_slots": 11.9,
     "test_persistent_census": 0.3,
-    "test_branch_replay": 0.2,
-    "test_incremental_profile": 0.2,
+    "test_incremental_profile": 0.3,
+    "test_branch_replay": 0.3,
     "test_bootstrap_modules": 0.1,
-    "test_parallel_clang_accounting": 0.1,
-    "test_llvm_artifact_diff": 0.0,
     "test_run_backend_tests": 0.1,
+    "test_parallel_clang_accounting": 0.1,
+    "test_llvm_artifact_diff": 0.1,
 }
+
+# Modules below this threshold run in a single unittest subprocess rather than
+# paying per-method Python startup overhead.
+MIN_SPLIT_SECONDS = 5.0
 
 # Modules missing from the table (e.g. a new test file) still run, in exactly
 # one shard, weighted as a typical module.
@@ -128,9 +137,72 @@ def parse_shard(value):
     return index, total
 
 
-def run_module(module, tools, env, root):
-    module_tmp = root / module
-    module_tmp.mkdir()
+def _iter_test_cases(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _iter_test_cases(item)
+        else:
+            yield item
+
+
+def discover_module_units(module, tools, split_methods=True):
+    """Return `(module, unittest_target)` work units for `module`.
+
+    When `split_methods` is true, each test method in a `TestCase` that does
+    not override `setUpClass` / `tearDownClass` becomes its own unit so slow
+    modules (e.g. `test_archive_metadata_cache`, 8 serial tests) fan out across
+    workers instead of setting a single-module wall-clock floor. Classes with
+    `setUpClass` / `tearDownClass` stay intact, as do modules with
+    `setUpModule` / `tearDownModule`. Any import or discovery failure falls
+    back to running the whole module so unittest reports the real error.
+    """
+    if not split_methods:
+        return [(module, module)]
+    tools_str = str(Path(tools).resolve())
+    added = False
+    if tools_str not in sys.path:
+        sys.path.insert(0, tools_str)
+        added = True
+    try:
+        mod = importlib.import_module(module)
+        if hasattr(mod, "setUpModule") or hasattr(mod, "tearDownModule"):
+            return [(module, module)]
+        suite = unittest.TestLoader().loadTestsFromModule(mod)
+        cases = list(_iter_test_cases(suite))
+        if not cases:
+            return [(module, module)]
+        by_class = {}
+        for case in cases:
+            by_class.setdefault(type(case), []).append(case)
+        units = []
+        for cls, class_cases in by_class.items():
+            if not issubclass(cls, unittest.TestCase) or (
+                cls.__module__ != mod.__name__
+                and cls.__module__.startswith("unittest.")
+            ):
+                return [(module, module)]
+            has_class_fixture = (
+                cls.setUpClass.__func__
+                is not unittest.TestCase.setUpClass.__func__
+                or cls.tearDownClass.__func__
+                is not unittest.TestCase.tearDownClass.__func__
+            )
+            if has_class_fixture:
+                units.append((module, f"{module}.{cls.__name__}"))
+            else:
+                for case in class_cases:
+                    units.append((module, case.id()))
+        return units or [(module, module)]
+    except Exception:
+        return [(module, module)]
+    finally:
+        if added and tools_str in sys.path:
+            sys.path.remove(tools_str)
+
+
+def run_unit(index, module, target, tools, env, root):
+    unit_tmp = root / f"{index:04d}-{target}"
+    unit_tmp.mkdir()
     started = time.monotonic()
     result = subprocess.run(
         [
@@ -140,15 +212,21 @@ def run_module(module, tools, env, root):
             "--durations",
             "0",
             "-v",
-            module,
+            target,
         ],
         cwd=tools,
-        env=dict(env, TMPDIR=str(module_tmp)),
+        env=dict(env, TMPDIR=str(unit_tmp)),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
-    return module, result.returncode, result.stdout, time.monotonic() - started
+    return (
+        module,
+        target,
+        result.returncode,
+        result.stdout,
+        time.monotonic() - started,
+    )
 
 
 def parse_durations(output):
@@ -259,24 +337,49 @@ def main():
             )
         started = time.monotonic()
         failed, durations, summary = [], [], []
+        ordered_modules = sorted(
+            modules, key=lambda m: (-expected_seconds(m), m)
+        )
+        units = []
+        module_expected_counts = {}
+        for module in ordered_modules:
+            mod_units = discover_module_units(
+                module,
+                tools,
+                split_methods=expected_seconds(module) >= MIN_SPLIT_SECONDS,
+            )
+            module_expected_counts[module] = len(mod_units)
+            units.extend(mod_units)
         print(
-            f"Running {len(modules)} test modules, {args.jobs} at a time",
+            f"Running {len(units)} test units across {len(modules)} modules, "
+            f"{args.jobs} at a time",
             flush=True,
         )
+        results_by_module = {module: [] for module in modules}
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            jobs = [
-                pool.submit(run_module, module, tools, env, root)
-                for module in modules
+            futures = [
+                pool.submit(run_unit, index, module, target, tools, env, root)
+                for index, (module, target) in enumerate(units)
             ]
-            for job in jobs:
-                module, returncode, output, elapsed = job.result()
-                status = "ok" if returncode == 0 else "FAILED"
-                print(f"===== {module}: {status} in {elapsed:.0f}s =====")
-                print(output, end="", flush=True)
-                summary.append((elapsed, module, status))
-                durations.extend(parse_durations(output))
-                if returncode:
-                    failed.append(module)
+            for future in as_completed(futures):
+                module, target, returncode, output, elapsed = future.result()
+                bucket = results_by_module[module]
+                bucket.append((target, returncode, output, elapsed))
+                if len(bucket) == module_expected_counts[module]:
+                    bucket.sort(key=lambda item: item[0])
+                    mod_rc = max(item[1] for item in bucket)
+                    mod_elapsed = sum(item[3] for item in bucket)
+                    status = "ok" if mod_rc == 0 else "FAILED"
+                    print(
+                        f"===== {module}: {status} in {mod_elapsed:.0f}s "
+                        f"({len(bucket)} unit{'s' if len(bucket) != 1 else ''}) ====="
+                    )
+                    for _, _, unit_output, _ in bucket:
+                        print(unit_output, end="", flush=True)
+                        durations.extend(parse_durations(unit_output))
+                    summary.append((mod_elapsed, module, status))
+                    if mod_rc:
+                        failed.append(module)
         total = time.monotonic() - started
         print(f"\nModules by elapsed time ({total:.0f}s total):")
         for elapsed, module, status in sorted(summary, reverse=True):
@@ -287,7 +390,7 @@ def main():
             for seconds, test in slowest:
                 print(f"  {seconds:7.1f}s  {test}")
         if failed:
-            print(f"\nFAILED modules: {' '.join(failed)}")
+            print(f"\nFAILED modules: {' '.join(sorted(failed))}")
             return 1
         print(f"\nAll {len(modules)} test modules passed.")
         return 0
