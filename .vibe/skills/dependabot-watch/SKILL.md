@@ -22,9 +22,25 @@ Scheduled via the `cron` tool, every **12h** (interval 43200s). The cron prompt
 is exactly the two jobs below. Run the same two jobs manually whenever the user
 fires the watch. After each run, report briefly what was found and done.
 
+## CLI entry point
+
+`bin/dependabot-watch.sh` (repo root) is the command-line wrapper, like
+`bin/merge-bot.sh`:
+
+```bash
+bin/dependabot-watch.sh                  # scan: print NEW / RETRY queues
+bin/dependabot-watch.sh new|retry        # one queue
+bin/dependabot-watch.sh triage [N...]    # triage PRs (default: all NEW)
+bin/dependabot-watch.sh review N file.md # post review comment (+signature)
+bin/dependabot-watch.sh auto-merge N     # arm auto-merge, REBASE only
+bin/dependabot-watch.sh nudge N          # @dependabot rebase a stuck PR
+bin/dependabot-watch.sh locks [--fix]    # lockfile hygiene over all locks
+bin/dependabot-watch.sh run              # headless full watch (LLM review)
+```
+
 ## Scripts (mechanical steps are scripted, not prompt prose)
 
-All under `.vibe/skills/dependabot-watch/scripts/`:
+All under `.vibe/skills/dependabot-watch/scripts/` (what the wrapper calls):
 
 | Script | Does |
 |---|---|
