@@ -217,6 +217,85 @@ base class RestPatUsefulResult {
   | Useful()
 }
 
+mutable class OrReachability private (
+  total_alts: Int,
+  reached: mutable UnorderedSet<
+    (FileRange, FileRange, Int),
+  > = mutable UnorderedSet[],
+) {
+  static fun create(pat: TAst.Pattern): mutable this {
+    keys = mutable UnorderedSet[];
+    collect_or_alt_keys(pat, keys);
+    mutable static(keys.size())
+  }
+
+  readonly fun allReached(): Bool {
+    this.reached.size() == this.total_alts
+  }
+
+  mutable fun markReached(
+    or_pos: FileRange,
+    alt_pos: FileRange,
+    alt_idx: Int,
+  ): void {
+    _ = this.reached.maybeInsert((or_pos, alt_pos, alt_idx))
+  }
+
+  readonly fun isReached(
+    or_pos: FileRange,
+    alt_pos: FileRange,
+    alt_idx: Int,
+  ): Bool {
+    this.reached.contains((or_pos, alt_pos, alt_idx))
+  }
+}
+
+private fun has_unreached_or_alt(
+  tracker: readonly OrReachability,
+  pat: TAst.Pattern,
+): Bool {
+  if (!has_pat_or(pat)) return false;
+  pat.i1 match {
+  | (or_pos, TAst.Pat_or(alts)) ->
+    for (alt_idx => alt in alts) {
+      if (!tracker.isReached(or_pos, TAstUtils.pattern_pos(alt), alt_idx)) {
+        return true
+      };
+      if (has_unreached_or_alt(tracker, alt)) {
+        return true
+      }
+    };
+    false
+  | (_, TAst.Pat_as(inner, _)) -> has_unreached_or_alt(tracker, inner)
+  | (_, TAst.Pat_type(_, _, Some(params))) ->
+    params.any(p -> has_unreached_or_alt(tracker, p.i1))
+  | (_, TAst.Pat_literal _)
+  | (_, TAst.Pat_var _)
+  | (_, TAst.Pat_type(_, _, None())) ->
+    false
+  }
+}
+
+private fun collect_or_alt_keys(
+  pat: TAst.Pattern,
+  keys: mutable UnorderedSet<(FileRange, FileRange, Int)>,
+): void {
+  pat.i1 match {
+  | (or_pos, TAst.Pat_or(alts)) ->
+    alts.eachWithIndex((alt_idx, alt) -> {
+      _ = keys.maybeInsert((or_pos, TAstUtils.pattern_pos(alt), alt_idx));
+      collect_or_alt_keys(alt, keys)
+    })
+  | (_, TAst.Pat_as(inner, _)) -> collect_or_alt_keys(inner, keys)
+  | (_, TAst.Pat_type(_, _, Some(params))) ->
+    params.each(p -> collect_or_alt_keys(p.i1, keys))
+  | (_, TAst.Pat_literal _)
+  | (_, TAst.Pat_var _)
+  | (_, TAst.Pat_type(_, _, None())) ->
+    void
+  }
+}
+
 mutable class Env{
   /* Don't try and simplify the class map (etc.) when we're not in
    * counterexample generation mode. */
@@ -230,6 +309,10 @@ mutable class Env{
   >,
   // How many, and how deeply should we generate counterexamples?
   counterexample_depth: Int,
+  // Single-pass reachability tracker for Pat_or alternatives in the arm
+  // currently being checked for usefulness (None when checking arms without
+  // Pat_or or during final exhaustiveness / counterexample generation).
+  or_reach: ?mutable OrReachability = None(),
   sk_this: ?TAst.Name,
   sort_named_params: Bool,
   typing_acc: SkipTypingUtils.Acc,
@@ -241,6 +324,7 @@ mutable class Env{
       generating_counterexamples => this.generating_counterexamples,
       class_sets,
       counterexample_depth => this.counterexample_depth,
+      or_reach => None(),
       sk_this => this.sk_this,
       sort_named_params => this.sort_named_params,
       typing_acc => this.typing_acc,
@@ -1315,6 +1399,7 @@ fun specialize_matrix(
   base_pcon: TAst.Pattern__,
   pmatrix: Pattern_matrix,
 ): Pattern_matrix {
+  arity = constructor_arity(context, base_pcon);
   pmatrix match {
   | List.Nil() -> List[]
   | List.Cons((row, idx), rest) ->
@@ -1324,8 +1409,32 @@ fun specialize_matrix(
       pat_con,
       rest_pat,
     ) if (TAstUtils.pattern_of__(pat_con) is TAst.Pat_or _) ->
-      expand_or_head(pat_con).foldr(
-        (alt, acc) ->
+      alts = expand_or_head(pat_con);
+      if (arity == 0) {
+        // Every matching alternative produces the identical `rest_pat` tail;
+        // keep at most one factored row instead of duplicating `rest_pat`.
+        if (
+          alts.any(alt ->
+            specialize_vector(
+              context,
+              env,
+              class_set,
+              base_pcon,
+              List.Cons(alt, rest_pat),
+            ).isSome()
+          )
+        ) {
+          List.Cons((rest_pat, idx), rest_spec)
+        } else {
+          rest_spec
+        }
+      } else if (arity == 1) {
+        // Every matching alternative produces `List.Cons(arg_i, rest_pat)` with
+        // the same `rest_pat`; keep the row factored as a single `Pat_or`
+        // column (à la rustc_pattern_analysis) to avoid row multiplication
+        // across stacked single-argument constructors like `Some(1) | Some(2)`.
+        matched_args = mutable Vector[];
+        for (alt in alts) {
           specialize_vector(
             context,
             env,
@@ -1333,11 +1442,39 @@ fun specialize_matrix(
             base_pcon,
             List.Cons(alt, rest_pat),
           ) match {
-          | None() -> acc
-          | Some(spec_row) -> List.Cons((spec_row, idx), acc)
-          },
-        rest_spec,
-      )
+          | Some(List.Cons(arg, _)) -> matched_args.push(arg)
+          | _ -> void
+          }
+        };
+        matched_args.size() match {
+        | 0 -> rest_spec
+        | 1 -> List.Cons((List.Cons(matched_args[0], rest_pat), idx), rest_spec)
+        | _ ->
+          factored: TAst.Pattern = (
+            matched_args[0].i0,
+            (
+              TAstUtils.pattern_pos(pat_con),
+              TAst.Pat_or(matched_args.toArray()),
+            ),
+          );
+          List.Cons((List.Cons(factored, rest_pat), idx), rest_spec)
+        }
+      } else {
+        alts.foldr(
+          (alt, acc) ->
+            specialize_vector(
+              context,
+              env,
+              class_set,
+              base_pcon,
+              List.Cons(alt, rest_pat),
+            ) match {
+            | None() -> acc
+            | Some(spec_row) -> List.Cons((spec_row, idx), acc)
+            },
+          rest_spec,
+        )
+      }
     | _ ->
       specialize_vector(context, env, class_set, base_pcon, row) match {
       | None() -> rest_spec
@@ -1856,23 +1993,72 @@ fun is_useful_helper(
     (p.isEmpty(), env)
   | List.Cons(q, qs) ->
     q match {
-    | (_, (_, TAst.Pat_or(alts))) ->
-      for (alt in alts) {
-        (res, ret_env) = is_useful_helper(
-          context,
-          next_id,
-          env,
-          orig_pat_matrix,
-          orig_pat,
-          curr_ty,
-          p,
-          List.Cons(alt, qs),
-        );
-        if (res) {
-          return (true, ret_env)
-        }
-      };
-      (false, env)
+    | (_, (or_pos, TAst.Pat_or(alts))) ->
+      env.or_reach match {
+      | None() ->
+        for (alt in alts) {
+          (res, ret_env) = is_useful_helper(
+            context,
+            next_id,
+            env,
+            orig_pat_matrix,
+            orig_pat,
+            curr_ty,
+            p,
+            List.Cons(alt, qs),
+          );
+          if (res) {
+            return (true, ret_env)
+          }
+        };
+        (false, env)
+      | Some(tracker) ->
+        // Single-pass reachability tracking (GHC Lower Your Guards /
+        // rustc_pattern_analysis): evaluate alternatives against `p_local`
+        // (accumulating earlier alternatives of this Pat_or) and record which
+        // alternatives are reached, avoiding O(alts) top-level re-traversals.
+        // Once this Pat_or is already known useful, skip re-exploring any
+        // alternative whose subpatterns and remaining columns `qs` already
+        // have all Pat_or alternatives reached (keeps K sibling Pat_or columns
+        // linear rather than exponential).
+        p_local = p;
+        any_useful = false;
+        first_env = env;
+        for (alt_idx => alt in alts) {
+          if (any_useful && tracker.allReached()) {
+            break void
+          };
+          alt_pos = TAstUtils.pattern_pos(alt);
+          if (
+            any_useful &&
+            tracker.isReached(or_pos, alt_pos, alt_idx) &&
+            !has_unreached_or_alt(tracker, alt) &&
+            !qs.any(q_rem -> has_unreached_or_alt(tracker, q_rem))
+          ) {
+            !p_local = List.Cons((List.Cons(alt, qs), 0), p_local);
+            continue
+          };
+          (res, ret_env) = is_useful_helper(
+            context,
+            next_id,
+            env,
+            orig_pat_matrix,
+            orig_pat,
+            curr_ty,
+            p_local,
+            List.Cons(alt, qs),
+          );
+          if (res) {
+            tracker.markReached(or_pos, alt_pos, alt_idx);
+            if (!any_useful) {
+              !any_useful = true;
+              !first_env = ret_env
+            }
+          };
+          !p_local = List.Cons((List.Cons(alt, qs), 0), p_local)
+        };
+        (any_useful, first_env)
+      }
     | pat if (is_variable_pat(pat)) ->
       pos = TAstUtils.pattern_pos(pat);
       /* Grab the type for this column in our pattern match */
@@ -2080,8 +2266,12 @@ fun useful_pat_exists_result(
       curr_ty,
       pat,
     );
+    should_short_circuit = env.or_reach match {
+    | None() -> true
+    | Some(tracker) -> tracker.allReached()
+    };
     is_rest_useful match {
-    | Useful() -> (Useful(), new_env)
+    | Useful() if (should_short_circuit) -> (Useful(), new_env)
     | _ ->
       (next_result, final_env) = useful_pat_exists_result(
         context,
@@ -2095,7 +2285,7 @@ fun useful_pat_exists_result(
         rest,
       );
       (is_rest_useful, next_result) match {
-      | (Useful(), _) -> invariant_violation("ICE covered above")
+      | (Useful(), _) -> (Useful(), new_env)
       | (_, Useful()) -> (Useful(), final_env)
       | (NotUseful(), _)
       | (_, NotUseful()) ->
@@ -2263,37 +2453,24 @@ fun generate_non_matching(
    - phase 2: Determing if the patterns in @mbl are exhaustive
    - phase 3: If the patterns are not exhaustive, generate a counterexample.
 */
-/* Verify that every alternative inside any nested Pat_or of @pat is useful in
- * its own right (relative to @pm and any preceding alternatives of the same
- * Pat_or), without Cartesian-expanding unrelated Pat_or siblings. */
-fun check_or_alternatives_useful(
-  context: mutable SKStore.Context,
-  next_id: () -> Int,
-  env: mutable Env,
-  ety: TAst.Type_,
-  pm: Pattern_matrix,
-  idx: Int,
+/* Locate the first Pat_or alternative in @pat that was never reached during
+ * the single usefulness pass, returning its source range and the surrounding
+ * pattern reconstructed with that alternative substituted in place. Only
+ * called on the error path when !tracker.allReached(). */
+private fun find_first_unreached_or_alt(
+  tracker: readonly OrReachability,
   pat: TAst.Pattern,
   rebuild: TAst.Pattern -> TAst.Pattern,
-): void {
-  if (!has_pat_or(pat)) return void;
-  TAstUtils.pattern_of__(pat) match {
-  | TAst.Pat_literal _
-  | TAst.Pat_var _
-  | TAst.Pat_type(_, _, None()) ->
-    void
-  | TAst.Pat_as(inner, _) ->
-    check_or_alternatives_useful(
-      context,
-      next_id,
-      env,
-      ety,
-      pm,
-      idx,
-      inner,
-      rebuild,
-    )
-  | TAst.Pat_type(tid, castType, Some(params)) ->
+): ?(FileRange, TAst.Pattern) {
+  if (!has_pat_or(pat)) return None();
+  pat.i1 match {
+  | (_, TAst.Pat_literal _)
+  | (_, TAst.Pat_var _)
+  | (_, TAst.Pat_type(_, _, None())) ->
+    None()
+  | (_, TAst.Pat_as(inner, _)) ->
+    find_first_unreached_or_alt(tracker, inner, rebuild)
+  | (_, TAst.Pat_type(tid, castType, Some(params))) ->
     params match {
     | Positional(arr) ->
       for (i in Range(0, arr.size())) {
@@ -2310,18 +2487,13 @@ fun check_or_alternatives_useful(
               ),
             )
           };
-          check_or_alternatives_useful(
-            context,
-            next_id,
-            env,
-            ety,
-            pm,
-            idx,
-            slot_pat,
-            rebuild_slot,
-          )
+          find_first_unreached_or_alt(tracker, slot_pat, rebuild_slot) match {
+          | res @ Some _ -> return res
+          | None() -> void
+          }
         }
-      }
+      };
+      None()
     | Named(umap) ->
       for (k => pty_slot in umap) {
         (pty, slot_pat) = pty_slot;
@@ -2335,18 +2507,13 @@ fun check_or_alternatives_useful(
               ),
             )
           };
-          check_or_alternatives_useful(
-            context,
-            next_id,
-            env,
-            ety,
-            pm,
-            idx,
-            slot_pat,
-            rebuild_slot,
-          )
+          find_first_unreached_or_alt(tracker, slot_pat, rebuild_slot) match {
+          | res @ Some _ -> return res
+          | None() -> void
+          }
         }
-      }
+      };
+      None()
     | Mixed(arr, umap, nf) ->
       for (i in Range(0, arr.size())) {
         (pty, slot_pat) = arr[i];
@@ -2362,16 +2529,10 @@ fun check_or_alternatives_useful(
               ),
             )
           };
-          check_or_alternatives_useful(
-            context,
-            next_id,
-            env,
-            ety,
-            pm,
-            idx,
-            slot_pat,
-            rebuild_slot,
-          )
+          find_first_unreached_or_alt(tracker, slot_pat, rebuild_slot) match {
+          | res @ Some _ -> return res
+          | None() -> void
+          }
         }
       };
       for (k => pty_slot in umap) {
@@ -2386,51 +2547,26 @@ fun check_or_alternatives_useful(
               ),
             )
           };
-          check_or_alternatives_useful(
-            context,
-            next_id,
-            env,
-            ety,
-            pm,
-            idx,
-            slot_pat,
-            rebuild_slot,
-          )
+          find_first_unreached_or_alt(tracker, slot_pat, rebuild_slot) match {
+          | res @ Some _ -> return res
+          | None() -> void
+          }
         }
-      }
-    }
-  | TAst.Pat_or(alts) ->
-    pm_local = pm;
-    for (alt in alts) {
-      candidate = rebuild(alt);
-      (useful, ret_env) = is_useful(
-        context,
-        next_id,
-        env,
-        candidate,
-        ety,
-        pm_local,
-        List[candidate],
-      );
-      if (!useful) {
-        throw Unused_pattern(
-          TAstUtils.pattern_pos(alt),
-          ret_env.chill(),
-          List[candidate],
-        )
       };
-      check_or_alternatives_useful(
-        context,
-        next_id,
-        env,
-        ety,
-        pm_local,
-        idx,
-        alt,
-        rebuild,
-      );
-      !pm_local = List.Cons((List[candidate], idx), pm_local);
+      None()
     }
+  | (or_pos, TAst.Pat_or(alts)) ->
+    for (alt_idx => alt in alts) {
+      alt_pos = TAstUtils.pattern_pos(alt);
+      if (!tracker.isReached(or_pos, alt_pos, alt_idx)) {
+        return Some((alt_pos, rebuild(alt)))
+      };
+      find_first_unreached_or_alt(tracker, alt, rebuild) match {
+      | res @ Some _ -> return res
+      | None() -> void
+      }
+    };
+    None()
   }
 }
 
@@ -2451,10 +2587,16 @@ fun check_useful(
 
     inner_pat = prep_pattern(context, env, orig_pat);
     pat1 = List[inner_pat];
+    tracker = if (has_pat_or(inner_pat)) {
+      Some(OrReachability::create(inner_pat))
+    } else {
+      None()
+    };
+    check_env = env with {or_reach => tracker};
     (is_useful_res, ret_env) = is_useful(
       context,
       next_id,
-      env,
+      check_env,
       inner_pat,
       ety,
       pm,
@@ -2468,16 +2610,15 @@ fun check_useful(
       npos = TAstUtils.pattern_pos(inner_pat);
       throw Unused_pattern(npos, ret_env.chill(), List[orig_pat])
     };
-    check_or_alternatives_useful(
-      context,
-      next_id,
-      env,
-      ety,
-      pm,
-      idx,
-      inner_pat,
-      p -> p,
-    );
+    tracker match {
+    | Some(t) if (!t.allReached()) ->
+      find_first_unreached_or_alt(t, inner_pat, p -> p) match {
+      | Some((alt_pos, candidate)) ->
+        throw Unused_pattern(alt_pos, ret_env.chill(), List[candidate])
+      | None() -> void
+      }
+    | _ -> void
+    };
     if (!is_when_pat) {
       /* We don't put in the when patterns for exhaustiveness checking. */
 

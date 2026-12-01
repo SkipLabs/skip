@@ -58,6 +58,69 @@ fun partialOverlap(p: (Int, Int)): Int {
   }
 }
 
+// Exercises factored arity-1 Pat_or matrix specialization across 10 columns
+// (`Some(0) | Some(1)` repeated 10 times without 2^10 matrix row blowup).
+class OptGrid10(
+  o0: ?Int,
+  o1: ?Int,
+  o2: ?Int,
+  o3: ?Int,
+  o4: ?Int,
+  o5: ?Int,
+  o6: ?Int,
+  o7: ?Int,
+  o8: ?Int,
+  o9: ?Int,
+)
+
+fun factoredOptions(g: OptGrid10): Int {
+  g match {
+  | OptGrid10(
+    Some(0) | Some(1),
+    Some(0) | Some(1),
+    Some(0) | Some(1),
+    Some(0) | Some(1),
+    Some(0) | Some(1),
+    Some(0) | Some(1),
+    Some(0) | Some(1),
+    Some(0) | Some(1),
+    Some(0) | Some(1),
+    Some(0) | Some(1),
+  ) ->
+    1
+  | OptGrid10(
+    Some(0),
+    Some(0),
+    Some(0),
+    Some(0),
+    Some(0),
+    Some(0),
+    Some(0),
+    Some(0),
+    Some(0),
+    Some(2),
+  ) ->
+    2
+  | _ -> 0
+  }
+}
+
+base class Boxed(n: Int) {
+  children =
+  | BoxA
+  | BoxB
+}
+
+// Exercises single-pass reachability across concrete subclasses of a base
+// class pattern: `1` is shadowed on `BoxA`, but still reachable via `BoxB`.
+fun basePartialReach(b: Boxed): Int {
+  b match {
+  | BoxA(1) -> 10
+  | Boxed(1 | 2) -> 20
+  | _ -> 30
+  }
+}
+
 @exptest
 fun main(): void {
   ok1 = inUnitHyperCube(Grid12(0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0));
@@ -68,7 +131,40 @@ fun main(): void {
   p1 = partialOverlap((1, 1));
   p2 = partialOverlap((1, 2));
   p3 = partialOverlap((2, 1));
-  print_string(`${ok1} ${ok2} ${s1} ${s2} ${s3} ${p1} ${p2} ${p3}`)
+  f1 = factoredOptions(
+    OptGrid10(
+      Some(0),
+      Some(1),
+      Some(0),
+      Some(1),
+      Some(0),
+      Some(1),
+      Some(0),
+      Some(1),
+      Some(0),
+      Some(1),
+    ),
+  );
+  f2 = factoredOptions(
+    OptGrid10(
+      Some(0),
+      Some(0),
+      Some(0),
+      Some(0),
+      Some(0),
+      Some(0),
+      Some(0),
+      Some(0),
+      Some(0),
+      Some(2),
+    ),
+  );
+  b1 = basePartialReach(BoxA(1));
+  b2 = basePartialReach(BoxB(1));
+  b3 = basePartialReach(BoxA(2));
+  print_string(
+    `${ok1} ${ok2} ${s1} ${s2} ${s3} ${p1} ${p2} ${p3} ${f1} ${f2} ${b1} ${b2} ${b3}`,
+  )
 }
 
 module end;
