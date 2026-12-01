@@ -37,13 +37,17 @@ printf '{"parser-directories":["%s"]}\n' "$(dirname "$PWD")" > /tmp/ts-config.js
 npx tree-sitter tags --config-path /tmp/ts-config.json ../arparser/src/error.sk
 ```
 
-## Publishing for GitHub code navigation
+## Publishing to crates.io (GitHub code navigation)
 
-`queries/tags.scm` follows [GitHub code navigation](https://github.com/github/code-navigation) conventions (`@definition.{module,class,trait,type,function,method,constant,field}` and `@reference.call`). To generate the Rust crate bindings from `tree-sitter.json` and publish `tree-sitter-skip` to [crates.io](https://crates.io):
+`queries/tags.scm` follows [GitHub code navigation](https://github.com/github/code-navigation) conventions (`@definition.{module,class,trait,type,function,method,constant,field}` and `@reference.call`).
 
-```bash
-npx tree-sitter init --update
-npx tree-sitter generate
-cargo test
-cargo publish
-```
+Publishing is automated by [`.github/workflows/tree-sitter-skip.yml`](../../.github/workflows/tree-sitter-skip.yml):
+
+1. **First-time release (`0.1.0`)**: crates.io requires an API token before Trusted Publishing can be configured on a new crate:
+   - Sign in to [crates.io](https://crates.io) with your GitHub account, verify your email, and create a `publish-new` + `publish-update` token under **Account Settings → API Tokens**.
+   - Add it as a GitHub Actions secret named `CARGO_REGISTRY_TOKEN` in `SkipLabs/skip` (Settings → Secrets and variables → Actions).
+   - Push the release tag `git tag tree-sitter-skip-v0.1.0 && git push origin tree-sitter-skip-v0.1.0` (or trigger the `tree-sitter-skip` workflow manually with `publish: true`).
+2. **Switch to tokenless Trusted Publishing (recommended after `0.1.0`)**:
+   - On `https://crates.io/crates/tree-sitter-skip/settings`, add a **Trusted Publisher** for GitHub Actions: owner `SkipLabs`, repository `skip`, workflow `tree-sitter-skip.yml`.
+   - Delete the `CARGO_REGISTRY_TOKEN` secret from GitHub Actions and revoke the static token on crates.io — all future `tree-sitter-skip-v*` releases authenticate automatically via OIDC.
+3. **Future releases**: bump `metadata.version` in `tree-sitter.json` (and `version` in `package.json`), merge to `main`, and push tag `tree-sitter-skip-vX.Y.Z`.

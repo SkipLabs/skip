@@ -1,0 +1,124 @@
+name: tree-sitter-skip
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish tree-sitter-skip to crates.io (leave unchecked for dry-run)'
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - 'skiplang/tree-sitter-skip/**'
+      - 'skiplang/compiler/src/SkipParser.sk'
+      - 'skiplang/compiler/src/SkipLexer.sk'
+      - '.github/workflows/tree-sitter-skip.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'skiplang/tree-sitter-skip/**'
+      - 'skiplang/compiler/src/SkipParser.sk'
+      - 'skiplang/compiler/src/SkipLexer.sk'
+      - '.github/workflows/tree-sitter-skip.yml'
+    tags:
+      - 'tree-sitter-skip-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tree-sitter-skip-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Generate parser and Rust bindings
+        working-directory: skiplang/tree-sitter-skip
+        run: |
+          npm install --no-audit --no-fund
+          npx tree-sitter init --update
+          npx tree-sitter generate
+
+      - name: Run tree-sitter corpus, highlight, and tag tests
+        working-directory: skiplang/tree-sitter-skip
+        run: npx tree-sitter test
+
+      - name: Parse all valid .sk files in repository
+        working-directory: skiplang/tree-sitter-skip
+        run: |
+          git ls-files '../../*.sk' | grep -v 'invalid_tests/' | xargs npx tree-sitter parse --quiet --stat
+
+      - name: Test Rust crate and dry-run crates.io package
+        working-directory: skiplang/tree-sitter-skip
+        run: |
+          cargo test
+          cargo package --list --allow-dirty
+          cargo publish --dry-run --allow-dirty
+
+  publish:
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/tree-sitter-skip-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish)
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify tag matches tree-sitter.json version
+        if: startsWith(github.ref, 'refs/tags/tree-sitter-skip-v')
+        working-directory: skiplang/tree-sitter-skip
+        run: |
+          tag_version="${GITHUB_REF_NAME#tree-sitter-skip-v}"
+          json_version="$(jq -r '.metadata.version' tree-sitter.json)"
+          if [ "$tag_version" != "$json_version" ]; then
+            echo "Tag version ($tag_version) does not match tree-sitter.json version ($json_version)" >&2
+            exit 1
+          fi
+
+      - name: Generate parser and Rust bindings
+        working-directory: skiplang/tree-sitter-skip
+        run: |
+          npm install --no-audit --no-fund
+          npx tree-sitter init --update
+          npx tree-sitter generate
+
+      - name: Check crates.io authentication method
+        id: auth_mode
+        env:
+          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "use_oidc=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_oidc=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate via crates.io Trusted Publishing (OIDC)
+        id: auth
+        if: steps.auth_mode.outputs.use_oidc == 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish tree-sitter-skip to crates.io
+        working-directory: skiplang/tree-sitter-skip
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: cargo publish --allow-dirty
