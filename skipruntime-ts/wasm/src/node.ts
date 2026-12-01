@@ -5,18 +5,10 @@ import type {
   ServiceOptions,
   SkipService,
 } from "@skipruntime/core";
+import { isEnvEnabled } from "@skipruntime/core/binding.js";
 
 import { initServiceFor } from "./skipruntime_init.js";
 import { environment as createEnvironment } from "../skipwasm-std/sk_node.js";
-
-function isEnvEnabled(value: string | undefined): boolean {
-  return (
-    value !== undefined &&
-    value !== "" &&
-    value !== "0" &&
-    value.toLowerCase() !== "false"
-  );
-}
 
 export async function initService<
   InputDefs extends AllInputDefs<InputDefs>,

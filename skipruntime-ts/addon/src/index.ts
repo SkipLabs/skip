@@ -9,6 +9,7 @@ import {
 } from "@skipruntime/core";
 import {
   eraseService,
+  isEnvEnabled,
   type FromBinding as SkipRuntimeFromBinding,
 } from "@skipruntime/core/binding.js";
 import {
@@ -38,15 +39,6 @@ const tobinding = new ToBinding(
   () => jsonConverter,
   skip_runtime.getErrorObject,
 );
-
-function isEnvEnabled(value: string | undefined): boolean {
-  return (
-    value !== undefined &&
-    value !== "" &&
-    value !== "0" &&
-    value.toLowerCase() !== "false"
-  );
-}
 
 export function initService<
   InputDefs extends AllInputDefs<InputDefs>,
