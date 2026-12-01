@@ -129,6 +129,11 @@ fun callWithException(f: () -> void, exc: UInt32): void {
   f();
 }
 
+@wasm_export("SKIP_throwExternalException")
+fun throwExternalException(exc: UInt32): void {
+  throw ExternalException::make(exc)
+}
+
 // TODO: Deprecate vtry/etry once they are not used downstream anymore.
 @cpp_runtime
 @may_alloc
