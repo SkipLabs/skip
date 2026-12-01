@@ -26,6 +26,9 @@ declare i128 @llvm.ctpop.i128(i128)
 declare double @nextafter(double, double)
 
 declare i32 @__gxx_personality_v0(...)
+declare i32 @__gxx_wasm_personality_v0(...)
+declare ptr @llvm.wasm.get.exception(token)
+declare void @llvm.wasm.throw(i32, ptr) noreturn
 declare ptr @__cxa_begin_catch(ptr)
 declare void @__cxa_end_catch()
 
