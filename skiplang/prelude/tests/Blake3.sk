@@ -1,0 +1,42 @@
+module alias T = SKTest;
+
+module Blake3Test;
+
+@test
+fun testBlake3_128StringVectors(): void {
+  // Official BLAKE3 v1.0 128-bit prefix vectors.
+  T.expectEq(
+    Blake3.hash128String("").toStringHex(),
+    "af1349b9f5f9a1a6a0404dea36dcc949",
+  );
+  T.expectEq(
+    Blake3.hash128String("abc").toStringHex(),
+    "6437b3ac38465133ffb63b75273a8db5",
+  );
+  T.expectEq(
+    Blake3.hash128String("hello").toStringHex(),
+    "ea8f163db38682925e4491c5e58d4bb3",
+  );
+
+  // Block (64 B) and chunk (1024 B) Merkle-tree boundaries.
+  s64 = "0123456789abcdef".repeat(4);
+  s1024 = s64.repeat(16);
+  s2049 = s1024 + s1024 + "x";
+  T.expectEq(Blake3.hash128String(s64), Blake3.hash128String(s64));
+  T.expectTrue(Blake3.hash128String(s64) != Blake3.hash128String(s1024));
+  T.expectTrue(Blake3.hash128String(s1024) != Blake3.hash128String(s2049));
+}
+
+@test
+fun testBlake3_128Combine(): void {
+  a = Blake3.hash128String("alpha");
+  b = Blake3.hash128String("beta");
+  ab = Blake3.combine128(a, b);
+  ba = Blake3.combine128(b, a);
+  T.expectEq(ab, Blake3.combine128(a, b));
+  T.expectTrue(ab != ba);
+  T.expectTrue(ab != a);
+  T.expectTrue(ab != b);
+}
+
+module end;

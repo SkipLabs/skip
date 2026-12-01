@@ -10,6 +10,7 @@ CC32FLAGS=-DSKIP32 --target=wasm32 -emit-llvm -nostdlibinc $(CFLAGS)
 CC64FLAGS=-DSKIP64 $(CFLAGS)
 
 CFILES=\
+	blake3.c \
 	context_sync.c \
 	copy.c \
 	free.c \
@@ -27,6 +28,7 @@ CFILES=\
 	native_eq.c \
 	splitmix64.c \
 	xoroshiro128plus.c \
+	xxh3.c \
 	xxhash64.c
 
 NATIVE_FILES=\

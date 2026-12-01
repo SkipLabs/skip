@@ -297,9 +297,9 @@ fun method_def(met: TAst.Method_def, cd: TAst.Class_def): O.MethodDef {
       tparam_map.map((_, ty) -> type(true, ty))
     ),
     yields => met.yields,
-    xhash => 0,
+    xhash => UInt128::zero(),
   };
-  !m.xhash = hash(m);
+  !m.xhash = hash128(m);
   m
 }
 
@@ -360,9 +360,9 @@ fun fun_def(fd: TAst.Fun_def): O.FunDef {
     return_ => sig_type_(fd.return_),
     body => lazy_function_body(fd.body),
     yields => fd.yields,
-    xhash => 0,
+    xhash => UInt128::zero(),
   };
-  !f.xhash = hash(f);
+  !f.xhash = hash128(f);
   f
 }
 
