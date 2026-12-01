@@ -34,11 +34,14 @@ RUN --mount=type=bind,source=./bin/llvm-snapshot.gpg.key,target=/tmp/llvm-snapsh
     update-alternatives \
       --install /usr/bin/clang clang /usr/bin/clang-${LLVM_VERSION} 101 \
       --slave /usr/bin/clang++ clang++ /usr/bin/clang++-${LLVM_VERSION} \
+      --slave /usr/bin/ld.lld ld.lld /usr/bin/ld.lld-${LLVM_VERSION} \
       --slave /usr/bin/llc llc /usr/bin/llc-${LLVM_VERSION} \
+      --slave /usr/bin/lld lld /usr/bin/lld-${LLVM_VERSION} \
       --slave /usr/bin/llvm-ar llvm-ar /usr/bin/llvm-ar-${LLVM_VERSION} \
       --slave /usr/bin/llvm-config llvm-config /usr/bin/llvm-config-${LLVM_VERSION} \
       --slave /usr/bin/llvm-link llvm-link /usr/bin/llvm-link-${LLVM_VERSION} \
-      --slave /usr/bin/opt opt /usr/bin/opt-${LLVM_VERSION}
+      --slave /usr/bin/opt opt /usr/bin/opt-${LLVM_VERSION} \
+      --slave /usr/bin/wasm-ld wasm-ld /usr/bin/wasm-ld-${LLVM_VERSION}
 
 ENV CC=clang
 ENV CXX=clang++

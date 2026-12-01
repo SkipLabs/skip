@@ -34,15 +34,13 @@ WITH_RUNTIME_LOCK = flock $(RUNTIME_LOCK)
 endif
 
 # On macOS, the bootstrap skc needs GNU-format archives (it predates the
-# arparser fix for the member names of Apple's BSD-format ones), and
-# executables must link with lld: ld64 rejects the non-object members
-# (metadata, sources) of .sklib archives.
+# arparser fix for the member names of Apple's BSD-format ones). Link with
+# lld on all native targets: ld64 rejects non-object members of .sklib
+# archives on macOS, and lld supports LLVM bitcode members (LTO) on Linux.
 ifeq ($(shell uname -s),Darwin)
 TO_GNU_AR = llvm-ar --format=gnu qcL
-STD_LINK_ARGS = -lpthread -fuse-ld=lld
-else
-STD_LINK_ARGS = -lpthread
 endif
+STD_LINK_ARGS = -lpthread -fuse-ld=lld
 
 .PHONY: default
 default: $(OUT_DIR)/libbacktrace.a $(OUT_DIR)/libskip_runtime64.a preamble/preamble64.ll
