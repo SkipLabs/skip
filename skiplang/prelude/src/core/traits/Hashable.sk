@@ -41,3 +41,11 @@ native fun unsafe_hash_native<T>(T): Int;
 fun hash<T>(v: T): Int {
   unsafe_hash_native(List[v])
 }
+
+@cpp_extern("SKIP_hash128")
+@no_alloc
+native fun unsafe_hash128_native<T>(T): Int128;
+
+fun hash128<T>(v: T): UInt128 {
+  UInt128::fromInt128(unsafe_hash128_native(List[v]))
+}

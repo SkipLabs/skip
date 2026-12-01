@@ -1,0 +1,46 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// BLAKE3 128-bit cryptographic hashing (backed by runtime/blake3.c).
+// Deterministic and bit-for-bit identical across native64 and wasm32;
+// UInt128.toStringHex() matches the first 32 hex chars of the official
+// BLAKE3 digest. Suitable for untrusted external inputs and persisted
+// content IDs (e.g. skipruntime-ts resource IDs, skargo build fingerprints).
+
+module Blake3;
+
+@cpp_extern("SKIP_blake3_128_string")
+@no_alloc
+@no_throw
+private native fun hash128StringRaw(data: String): Int128;
+
+@cpp_extern("SKIP_blake3_128_combine")
+@no_alloc
+@no_throw
+private native fun combine128Raw(
+  aLo: Int,
+  aHi: Int,
+  bLo: Int,
+  bHi: Int,
+): Int128;
+
+fun hash128String(data: String): UInt128 {
+  UInt128::fromInt128(hash128StringRaw(data))
+}
+
+fun combine128(a: UInt128, b: UInt128): UInt128 {
+  UInt128::fromInt128(
+    combine128Raw(
+      a.lo().toInt(),
+      a.hi().toInt(),
+      b.lo().toInt(),
+      b.hi().toInt(),
+    ),
+  )
+}
+
+module end;

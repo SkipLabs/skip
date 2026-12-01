@@ -96,7 +96,9 @@ for step in "${steps[@]}"; do
             update-alternatives --install /usr/bin/clang clang /usr/bin/clang-$LLVM_VERSION $PRIORITY \
                 --slave /usr/bin/clang++ clang++ /usr/bin/clang++-$LLVM_VERSION \
                 --slave /usr/bin/clang-format clang-format /usr/bin/clang-format-$LLVM_VERSION \
+                --slave /usr/bin/ld.lld ld.lld /usr/bin/ld.lld-$LLVM_VERSION \
                 --slave /usr/bin/llc llc /usr/bin/llc-$LLVM_VERSION \
+                --slave /usr/bin/lld lld /usr/bin/lld-$LLVM_VERSION \
                 --slave /usr/bin/llvm-ar llvm-ar /usr/bin/llvm-ar-$LLVM_VERSION \
                 --slave /usr/bin/llvm-config llvm-config /usr/bin/llvm-config-$LLVM_VERSION \
                 --slave /usr/bin/llvm-link llvm-link /usr/bin/llvm-link-$LLVM_VERSION \

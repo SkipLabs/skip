@@ -1,0 +1,269 @@
+================================================================================
+Module and declarations
+================================================================================
+
+module alias S = String;
+
+module Example;
+
+const kAnswer: Int = 42;
+
+type Pair<A, B> = (A, B);
+
+trait Greetable extends Show {
+  type Output: Show = String;
+  fun greet(name: String): this::Output;
+}
+
+@debug
+base class Animal(name: String) uses Greetable {
+  children =
+  | Dog{breed: String}
+  | Cat(indoor: Bool)
+
+  fun greet(other: String): String
+  | Dog{breed} -> `Woof ${other} from ${breed}`
+  | Cat _ -> `Meow ${other}`
+}
+
+module end;
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (module_alias_declaration
+    name: (type_identifier)
+    target: (type_identifier))
+  (module_declaration
+    name: (type_identifier)
+    (const_declaration
+      name: (identifier)
+      type: (qualified_type_name
+        (type_identifier))
+      value: (literal
+        (integer_literal)))
+    (type_alias_declaration
+      name: (type_identifier)
+      type_parameters: (type_parameters
+        (type_parameter
+          name: (type_identifier))
+        (type_parameter
+          name: (type_identifier)))
+      type: (tuple_type
+        (qualified_type_name
+          (type_identifier))
+        (qualified_type_name
+          (type_identifier))))
+    (trait_declaration
+      name: (global_type_name
+        (type_identifier))
+      (extends_clause
+        (conditional_class_specifier
+          (qualified_type_name
+            (type_identifier))))
+      body: (class_body
+        (type_declaration
+          name: (type_identifier)
+          constraint: (type_constraint
+            (qualified_type_name
+              (type_identifier)))
+          type: (qualified_type_name
+            (type_identifier)))
+        (method_declaration
+          name: (identifier)
+          parameters: (parameters
+            (positional_parameters
+              (positional_parameter
+                name: (identifier)
+                type: (qualified_type_name
+                  (type_identifier)))))
+          return_type: (qualified_type_name
+            (type_identifier)))))
+    (class_declaration
+      (annotation
+        name: (identifier))
+      (modifier)
+      name: (global_type_name
+        (type_identifier))
+      constructor: (class_constructor
+        (positional_parameters
+          (positional_parameter
+            name: (identifier)
+            type: (qualified_type_name
+              (type_identifier)))))
+      (uses_clause
+        (conditional_class_specifier
+          (qualified_type_name
+            (type_identifier))))
+      body: (class_body
+        (children_declaration
+          (child_class
+            name: (global_type_name
+              (type_identifier))
+            constructor: (class_constructor
+              (named_parameters
+                (named_parameter
+                  name: (identifier)
+                  type: (qualified_type_name
+                    (type_identifier))))))
+          (child_class
+            name: (global_type_name
+              (type_identifier))
+            constructor: (class_constructor
+              (positional_parameters
+                (positional_parameter
+                  name: (identifier)
+                  type: (qualified_type_name
+                    (type_identifier)))))))
+        (method_declaration
+          name: (identifier)
+          parameters: (parameters
+            (positional_parameters
+              (positional_parameter
+                name: (identifier)
+                type: (qualified_type_name
+                  (type_identifier)))))
+          return_type: (qualified_type_name
+            (type_identifier))
+          body: (pattern_branch_list
+            (pattern_branch
+              pattern: (class_pattern
+                type: (qualified_type_name
+                  (type_identifier))
+                (named_arguments_pattern
+                  (named_argument_pattern
+                    name: (identifier))))
+              body: (expression_sequence
+                (literal
+                  (template_literal
+                    (template_content)
+                    (template_substitution
+                      (expression_sequence
+                        (identifier)))
+                    (template_content)
+                    (template_substitution
+                      (expression_sequence
+                        (identifier)))))))
+            (pattern_branch
+              pattern: (class_pattern
+                type: (qualified_type_name
+                  (type_identifier)))
+              body: (expression_sequence
+                (literal
+                  (template_literal
+                    (template_content)
+                    (template_substitution
+                      (expression_sequence
+                        (identifier)))))))))))))
+
+================================================================================
+Mixed parameters, when clauses, and native annotations
+================================================================================
+
+@cpp_extern("SKIP_foo")
+@alloc("bounded")
+native fun foo<T: Hashable & Orderable>[T: Show](a: Int){b: String = ""}: ?T;
+
+fun mixed(a: Int){b: String}: (Int){c: String} -> String {
+  (x: Int){c: String} -> `${a}${b}${x}${c}`
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    (annotation
+      name: (identifier)
+      arguments: (annotation_arguments
+        (literal
+          (string_literal
+            (string_content)))))
+    (annotation
+      name: (identifier)
+      arguments: (annotation_arguments
+        (literal
+          (string_literal
+            (string_content)))))
+    (modifier)
+    name: (identifier)
+    type_parameters: (type_parameters
+      (type_parameter
+        name: (type_identifier)
+        constraint: (type_constraint
+          (qualified_type_name
+            (type_identifier))
+          (qualified_type_name
+            (type_identifier)))))
+    when_clauses: (when_clauses
+      (when_clause
+        type: (qualified_type_name
+          (type_identifier))
+        constraint: (type_constraint
+          (qualified_type_name
+            (type_identifier)))))
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier))))
+      (named_parameters
+        (named_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier))
+          default: (literal
+            (string_literal)))))
+    return_type: (option_type
+      (qualified_type_name
+        (type_identifier))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier))))
+      (named_parameters
+        (named_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier)))))
+    return_type: (function_type
+      (positional_lambda_type_parameter
+        type: (qualified_type_name
+          (type_identifier)))
+      (named_lambda_type_parameters
+        name: (identifier)
+        type: (qualified_type_name
+          (type_identifier)))
+      return_type: (qualified_type_name
+        (type_identifier)))
+    body: (block
+      (expression_sequence
+        (lambda_expression
+          parameters: (positional_lambda_parameters
+            (lambda_parameter
+              name: (identifier)
+              type: (qualified_type_name
+                (type_identifier))))
+          parameters: (named_lambda_parameters
+            (lambda_parameter
+              name: (identifier)
+              type: (qualified_type_name
+                (type_identifier))))
+          body: (literal
+            (template_literal
+              (template_substitution
+                (expression_sequence
+                  (identifier)))
+              (template_substitution
+                (expression_sequence
+                  (identifier)))
+              (template_substitution
+                (expression_sequence
+                  (identifier)))
+              (template_substitution
+                (expression_sequence
+                  (identifier))))))))))
