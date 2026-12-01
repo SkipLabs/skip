@@ -308,12 +308,9 @@ fun user_chill(
   ty: N.Type_,
 ): N.Type_ {
   Types.unfold_type(acc.subst, ty) match {
-  | (
-    _,
-    N.Tapply(N.Mchilled(), _, _)
-    | N.Tpromoted(_, N.Mchilled(), _, _, _, _)
-    | N.Tset(_, N.Mchilled(), _, _),
-  ) ->
+  | (_, N.Tapply(N.Mchilled(), _, _))
+  | (_, N.Tpromoted(_, N.Mchilled(), _, _, _, _))
+  | (_, N.Tset(_, N.Mchilled(), _, _)) ->
     ty
   | (fr, N.Tapply(_, n, tyl)) -> (fr, N.Tapply(N.Mchilled(), n, tyl))
   | (fr, tp @ N.Tpromoted _) -> (fr, tp with {mode => N.Mchilled()})
@@ -1146,7 +1143,9 @@ value class Constraints(
       }
     | (_, N.Tfun(_, _, targs, ptypes, rtype)) ->
       targs.all(child) && ptypes.all(child) && child(rtype)
-    | (_, N.Tlambda(_, _, _, t) | N.Tdefault(t)) -> child(t)
+    | (_, N.Tlambda(_, _, _, t))
+    | (_, N.Tdefault(t)) ->
+      child(t)
     | _ -> false
     }
   }
@@ -1701,7 +1700,8 @@ fun suggested_join_fix(
   | (Some(Ast.Vplus()), Some(Ast.Vplus())) ->
     List.Nil()
   // Annotate the minus or none type
-  | (Some(Ast.Vplus()), Some(Ast.Vminus() | Ast.Vnone())) ->
+  | (Some(Ast.Vplus()), Some(Ast.Vminus()))
+  | (Some(Ast.Vplus()), Some(Ast.Vnone())) ->
     try {
       prom_ty2 = promote(context, env, acc, ty2);
       (!acc, new_ty) = join_exn_(
@@ -1737,7 +1737,8 @@ fun suggested_join_fix(
     | exn -> throw exn
     }
   // Annotate both types
-  | (Some(Ast.Vnone() | Ast.Vminus()), Some(Ast.Vnone())) ->
+  | (Some(Ast.Vnone()), Some(Ast.Vnone()))
+  | (Some(Ast.Vminus()), Some(Ast.Vnone())) ->
     try {
       prom_ty1 = promote(context, env, acc, ty1);
       prom_ty2 = promote(context, env, acc, ty2);
@@ -2102,7 +2103,10 @@ fun reset_tparam_bounds_for_tset_tpromoted(
     (pos, N.Tpromoted(var, mode, prom, tparams, n, tyl))
   | (pos, N.Tset(var, mode, _old_bounds, elts)) ->
     (pos, N.Tset(var, mode, tparams, elts))
-  | (_, N.Tapply _ | N.Tanything() | N.Tdefault _ | N.Tvar _) ->
+  | (_, N.Tapply _)
+  | (_, N.Tanything())
+  | (_, N.Tdefault _)
+  | (_, N.Tvar _) ->
     invariant_violation("ICE bad type for tset tpromoted")
   | ty -> ty
   }
@@ -2343,7 +2347,9 @@ value class TparamConstraints private {
         ty,
       );
     bound_ty match {
-    | (_, N.Tdefault(inner) | N.Tnamed(_, inner)) -> next(inner)
+    | (_, N.Tdefault(inner))
+    | (_, N.Tnamed(_, inner)) ->
+      next(inner)
     | (_, N.Tvar(id)) ->
       if (tvars_to_tparams.containsKey(id)) {
         constraint(tvars_to_tparams[id])
@@ -3564,7 +3570,9 @@ fun reconstrain_child(
 
 fun build_parents(env: Env, acc: Acc, obj_ty: N.Type_): SSet {
   Types.unfold_type(acc.subst, obj_ty) match {
-  | (_, N.Tpromoted(_, _, _, _, (_, n), _) | N.Tapply(_, (_, n), _)) -> SSet[n]
+  | (_, N.Tpromoted(_, _, _, _, (_, n), _))
+  | (_, N.Tapply(_, (_, n), _)) ->
+    SSet[n]
   | (_, N.Tset(_, _, _, elts)) ->
     elts.foldl(((s, p) -> s.set(p.name.i1)), SSet[])
   | (_, N.Tparam(_, _, i, _)) ->
@@ -3999,7 +4007,8 @@ fun build_match_class_set(
   sk_children = unfolded_ty match {
   | (_, N.Tdefault(ty1)) ->
     build_match_class_set(context, next_id, env, acc, ty1)
-  | (_, N.Tapply(_, n, tyl) | N.Tpromoted(_, _, _, _, n, tyl)) ->
+  | (_, N.Tapply(_, n, tyl))
+  | (_, N.Tpromoted(_, _, _, _, n, tyl)) ->
     handle_tapply(n, tyl)
   | (_, N.Tset(_, _, _, elts)) ->
     parents = SSet[];
