@@ -939,6 +939,14 @@ fun setReturnType(
   // codegen a subclass of Iterator for the generator's implementation.
   yields match {
   | Some(yieldPos) ->
+    N.unfold_tnamed(ty) match {
+    | (_, N.Tnever _) ->
+      SkipError.error(
+        yieldPos,
+        "Generators must return 'mutable Iterator<_>'\nThis function is a generator because of 'yield'",
+      )
+    | _ -> void
+    };
     var = TUtils.fresh(next_id, (yieldPos, void));
     iterTy = TUtils.make_tapply(
       context,
@@ -1561,6 +1569,7 @@ fun inner_type_for_class_opt(acc: TUtils.Acc, ty: N.Type_): ?N.Type_ {
     }
   | N.Tfrozen _
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tanything()
   | N.Tfun _
   | N.Tawaitable _
@@ -1597,6 +1606,7 @@ fun inner_type_for_class_add_outer_frozen(
   | (_, N.Tparam _)
   | (_, N.Tfrozen _)
   | (_, N.TnonNullable _)
+  | (_, N.Tnever _)
   | (_, N.Tanything())
   | (_, N.Tawaitable _)
   | (_, N.Tfun _)
@@ -2332,6 +2342,30 @@ private base class ExprState {
   }
 }
 
+fun make_diverging_tvar(
+  next_id: () -> Int,
+  acc: TUtils.Acc,
+  pos: FileRange,
+): (TUtils.Acc, N.Type_) {
+  id = next_id();
+  !acc.diverging_tvars = acc.diverging_tvars.set(id);
+  (acc, (pos, N.Tvar(id)))
+}
+
+fun coerce_never_expr(
+  next_id: () -> Int,
+  acc: TUtils.Acc,
+  e: TAst.Expr,
+): (TUtils.Acc, TAst.Expr) {
+  (ty, (pos, _)) = e;
+  Types.unfold_type(acc.subst, ty) match {
+  | (_, N.Tnever _) ->
+    (!acc, dty) = make_diverging_tvar(next_id, acc, pos);
+    (acc, (dty, (pos, TAst.Annotated(e, dty))))
+  | _ -> (acc, e)
+  }
+}
+
 fun expr(
   context: mutable SKStore.Context,
   next_id: () -> Int,
@@ -2525,7 +2559,7 @@ fun expr(
       !res = Some((ty, call.i1))
     }
   };
-  (acc, res.fromSome())
+  coerce_never_expr(next_id, acc, res.fromSome())
 }
 
 fun finish_call(
@@ -2932,6 +2966,7 @@ fun can_annotate_try_type(ty: N.Type_): Bool {
   | N.Tanything()
   | N.Tfrozen _
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tparam _ ->
     true
   | N.Tvar _
@@ -4056,7 +4091,10 @@ fun lam_parameter(
   (_, acc) = bacc;
   (n, tyopt) = n_ty;
   tyopt match {
-  | None() -> ((false, acc), (n, TUtils.fresh(next_id, n)))
+  | None() ->
+    tvar_id = next_id();
+    !acc.non_diverging_tvars = acc.non_diverging_tvars.set(tvar_id);
+    ((false, acc), (n, (n.i0, N.Tvar(tvar_id))))
   | Some(ty) ->
     (!acc, !ty) = TUtils.instantiate(context, next_id, env, acc, ty);
     ((true, acc), (n, ty))
@@ -5063,6 +5101,7 @@ fun check_concrete_pat_type(
   // Nonsense types that will be covered elsewhere
   | N.Tfrozen _
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tanything()
   | N.Tlambda _
   | N.Tfun _
@@ -6339,6 +6378,7 @@ fun check_fields(
           parent_class.name.i1 +
           "'";
         msg = "Invalid override" + root_msg;
+        is_method = child_field.eltk is N.EMethod();
         (!acc, _) = TUtils.join(
           context,
           next_id,
@@ -6348,6 +6388,8 @@ fun check_fields(
           acc,
           child_ty3,
           parent_ty3,
+          !is_method,
+          is_method,
         );
         child_fdtsubst_expanded = child_fdtsubst.map((_, x) ->
           TUtils.expand_type(context, env, acc, x)

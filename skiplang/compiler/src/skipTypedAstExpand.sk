@@ -54,7 +54,9 @@ fun type__(
 ): N.Type__ {
   inner = ty -> type(context, env, subst, ty);
   ty_ match {
-  | N.Tanything() -> ty_
+  | N.Tanything()
+  | N.Tnever _ ->
+    ty_
   | N.Tfrozen _
   | N.TnonNullable _ ->
     N.Tanything()

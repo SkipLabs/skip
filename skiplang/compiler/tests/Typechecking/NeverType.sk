@@ -1,0 +1,245 @@
+module Typechecking_NeverType;
+
+class MyExn(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+fun die(msg: String): never {
+  throw MyExn(msg)
+}
+
+fun infiniteLoop(): never {
+  loop {
+    void
+  }
+}
+
+fun whileElseDiverges(b: Bool): never {
+  while (b) {
+    void
+  } else {
+    throw MyExn("while-else")
+  }
+}
+
+fun breaklessLoopInGeneric(): never {
+  callGeneric(() ->
+    loop {
+      void
+    }
+  )
+}
+
+fun infiniteRec(): never {
+  infiniteRec()
+}
+
+fun bothBranchesDiverge(b: Bool): never {
+  if (b) die("left") else die("right")
+}
+
+fun tryDiverges(): never {
+  try {
+    die("try")
+  } catch {
+  | _ -> die("catch")
+  }
+}
+
+// never is a subtype of any return / expression type
+fun choose(b: Bool): Int {
+  if (b) 42 else die("choose")
+}
+
+// Covariant method override: never overrides Int
+base class Base {
+  overridable fun get(): Int {
+    1
+  }
+}
+
+class AlwaysFails() extends Base {
+  fun get(): never {
+    die("AlwaysFails")
+  }
+}
+
+// Function / lambda subtyping: () -> never <: () -> Int
+fun callInt(f: () -> Int): Int {
+  f()
+}
+
+fun callGeneric<T>(f: () -> T): T {
+  f()
+}
+
+fun testGenericPropagation(): never {
+  callGeneric(() -> die("generic"))
+}
+
+// First-class bottom type in generic data types: Result<Int, never>, ?never
+fun unwrapInfallible(r: Result<Int, never>): Int {
+  r match {
+  | Success(x) -> x
+  | Failure(e) -> e
+  }
+}
+
+fun unwrapOptNever(o: ?never): Int {
+  o match {
+  | None() -> 7
+  | Some(n) -> n
+  }
+}
+
+// Diverging coercion infers T = Int from expected Result<Int, Exception>
+fun runResult<T>(f: () ~> T): Result<T, Exception> {
+  try {
+    Success(f())
+  } catch {
+  | e -> Failure(e)
+  }
+}
+
+fun applyInt(f: Int -> Int, x: Int): Int {
+  f(x)
+}
+
+// Frozen and nonNullable constraints are vacuously satisfied by never
+fun requireFrozen<T: frozen>(_x: ?T): Int {
+  1
+}
+
+fun requireNonNullable<T: nonNullable>(_x: ?T): Int {
+  2
+}
+
+// Async function returning ^never
+async fun asyncDie(): ^never {
+  die("async")
+}
+
+// Native function returning never without @no_return
+@cpp_extern("SKIP_exit")
+@no_alloc
+native fun nativeExit(Int): never;
+
+fun callNativeExit(): Int {
+  nativeExit(0)
+}
+
+@exptest
+fun main(): void {
+  print_string(choose(true).toString());
+
+  caught1 = try {
+    _ = choose(false);
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught1);
+
+  b: Base = AlwaysFails();
+  caught2 = try {
+    _ = b.get();
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught2);
+
+  caught3 = try {
+    _ = callInt(() -> die("lambda"));
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught3);
+
+  caught4 = try {
+    testGenericPropagation()
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught4);
+
+  caught5 = try {
+    bothBranchesDiverge(true)
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught5);
+
+  caught6 = try {
+    tryDiverges()
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught6);
+
+  caught7 = try {
+    whileElseDiverges(false)
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught7);
+
+  r: Result<Int, never> = Success(99);
+  print_string(unwrapInfallible(r).toString());
+  o: ?never = None();
+  print_string(unwrapOptNever(o).toString());
+  print_string(requireFrozen(o).toString());
+  print_string(requireNonNullable(o).toString());
+
+  // Diverging coercion inside generic Result<T, Exception>
+  res1: Result<Int, Exception> = runResult(() ~> throw MyExn("res-throw"));
+  print_string(res1.maybeSuccess().isSome().toString());
+  print_string(res1.fromFailure().getMessage());
+
+  res2: Result<Int, Exception> = runResult(() ~> die("res-die"));
+  print_string(res2.maybeSuccess().isSome().toString());
+  print_string(res2.fromFailure().getMessage());
+
+  // Explicit conversion of Result<never, Exception> / ?never via .map(x -> x)
+  rNever: Result<never, Exception> = Failure(MyExn("mapped-res"));
+  rInt: Result<Int, Exception> = rNever.map(x -> x);
+  print_string(rInt.fromFailure().getMessage());
+
+  oInt: ?Int = o.map(x -> x);
+  oStr: ?String = o.map(x -> x);
+  print_string(oInt.isSome().toString());
+  print_string(oStr.isSome().toString());
+
+  // Explicit closure wrapper for a (() -> never) variable
+  neverFn: () -> never = () -> die("wrapped-fn");
+  caught8 = try {
+    _ = callInt(() -> neverFn());
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught8);
+
+  // Unannotated lambda param joined with diverging branch must remain reachable
+  print_string(
+    applyInt(
+      x -> {
+        y = if (true) x else die("dead-branch");
+        y + 1
+      },
+      41,
+    ).toString(),
+  );
+}
+module end;

@@ -564,6 +564,7 @@ fun tunder_type_(
   | A.Tany()
   | A.Tfrozen()
   | A.TnonNullable()
+  | A.Tnever()
   | A.Tinst() ->
     (params, ty)
   | A.Tthis() ->
@@ -2608,7 +2609,9 @@ fun enforce_no_this(ty_: A.Type_): void {
       pos,
       "Cannot use 'this/inst' as a constraint: it introduces a recursive type",
     )
-  | A.TnonNullable() -> void
+  | A.TnonNullable()
+  | A.Tnever() ->
+    void
   | A.Tapply(_, tyl)
   | A.Ttuple(tyl) ->
     tyl.each(enforce_no_this)
@@ -2785,6 +2788,7 @@ fun check_class_parameter_type(
   // fine in non mutable classes
   | N.Tfrozen _
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tanything()
   | N.Tfun _
   | N.Tparam _ ->
@@ -2936,6 +2940,7 @@ fun type(
     } else {
       SkipError.error(fr, "nonNullable can only be used as a constraint")
     }
+  | A.Tnever() -> (fr, N.Tnever(A.Vnone()))
   | A.Tinst() -> (fr, get_inst_type(fr, env))
   | A.Tthis() ->
     acc.!seen_this_type = true;
@@ -3424,6 +3429,7 @@ fun infer_frozen_type_(
   // Arrises from type constants
   | N.Tanything()
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tfrozen _
   | N.Tfun _ ->
     frozen_map
