@@ -38,10 +38,7 @@ mutable class Lexer(
         this.!pos = this.pos + 1;
         c match {
         | None() -> return None()
-        | Some(' ')
-        | Some('\t')
-        | Some('\n') ->
-          continue
+        | Some(' ' | '\t' | '\n') -> continue
         | Some(_) -> return c
         }
       }
@@ -371,9 +368,7 @@ mutable class PatternParser(lex: mutable Lexer) {
         ty = typeParser.type();
         this.expect('>');
         PVar(this.lex.pos, Some(ty), varName)
-      | Some(c2 @ ']')
-      | Some(c2 @ '}')
-      | Some(c2 @ ',') ->
+      | Some(c2 @ (']' | '}' | ',')) ->
         this.lex.back(c2);
         PVar(this.lex.pos, None(), varName)
       | Some(c2) ->
@@ -428,9 +423,7 @@ mutable class PatternParser(lex: mutable Lexer) {
     };
     pat = this.lex.next() match {
     | Some(':') -> this.pattern()
-    | Some(c @ ',')
-    | Some(c @ '<')
-    | Some(c @ '}') ->
+    | Some(c @ (',' | '<' | '}')) ->
       if (!static::isValidColumnName(fieldName)) {
         this.error(
           "The field name " +
@@ -564,15 +557,7 @@ mutable class PatternParser(lex: mutable Lexer) {
             this.error("Unexpected index: " + String::fromChars(Array[x]))
           }
         }
-      | Some(c @ ':')
-      | Some(c @ ',')
-      | Some(c @ '"')
-      | Some(c @ '<')
-      | Some(c @ '>')
-      | Some(c @ '?')
-      | Some(c @ ']')
-      | Some(c @ '{')
-      | Some(c @ '}') ->
+      | Some(c @ (':' | ',' | '"' | '<' | '>' | '?' | ']' | '{' | '}')) ->
         this.lex.back(c);
         return String::fromChars(buffer.toArray())
       | Some(c) -> buffer.push(c)
