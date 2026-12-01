@@ -102,6 +102,10 @@ check-ts:
 #	delegate to pick up build-time config for libskipruntime
 	${MAKE} -C skipruntime-ts check-ts
 
+.PHONY: check-tscert
+check-tscert:
+	${MAKE} -C skipruntime-ts check-tscert
+
 .PHONY: check-sh
 check-sh:
 	find . -name node_modules -not -prune -or \

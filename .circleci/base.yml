@@ -223,8 +223,6 @@ jobs:
     docker:
       - image: skiplabs/skip:latest
     resource_class: medium.gen2
-    environment:
-      SKIP_CAPACITY: 3G
     steps:
       - custom-checkout:
           submodules: true
@@ -232,6 +230,9 @@ jobs:
       - run:
           name: Typecheck and lint typescript sources
           command: make check-ts
+      - run:
+          name: Verify skipruntime-ts type-safety probes with TScert
+          command: SKIP_TS_BUILD=1 bin/check-tscert.sh
       - run:
           name: Check locked TypeScript version
           command: |

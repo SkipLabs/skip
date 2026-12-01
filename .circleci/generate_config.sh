@@ -339,6 +339,12 @@ if ! changed "${BIN_SKDB_SCRIPTS[@]}"; then
   SK_CHANGED[sql]=true
 fi
 
+# skipruntime-ts/typesafety is excluded from npm workspaces, and
+# bin/check-tscert.sh runs inside the check-ts job only.
+if ! changed skipruntime-ts/typesafety bin/check-tscert.sh; then
+  check_ts=true
+fi
+
 # The native-addon-unreleased job's test builds libskipruntime in Docker
 # (skipruntime-ts/tests/native_addon_unreleased/run.sh -> bin/build_runtime.sh
 # -> the `skipruntime` bake target), which builds skiplang/Dockerfile and
