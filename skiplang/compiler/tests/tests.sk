@@ -4280,6 +4280,62 @@ private fun wasmExportArgsTest(): void {
   T.expectFalse(runtimeOnly.contains("-export=SKIP_tracked_call"));
 }
 
+private fun wasmLinkArgsTest(): void {
+  release = wasmLinkArgs(
+    "out.wasm.bc",
+    "out.wasm",
+    3,
+    false,
+    Array["-export=skip_main"],
+    Array["--max-memory=2147483648"],
+    Array["libstd.sklib"],
+  );
+  T.expectEq(
+    release,
+    Array[
+      "wasm-ld",
+      "--initial-memory=1073741824",
+      "--lto-O3",
+      "--lto-CGO3",
+      "out.wasm.bc",
+      "-o",
+      "out.wasm",
+      "--no-entry",
+      "-allow-undefined",
+      "-S",
+      "-export=skip_main",
+      "--max-memory=2147483648",
+      "libstd.sklib",
+    ],
+  );
+
+  debug = wasmLinkArgs(
+    "dev.wasm.bc",
+    "dev.wasm",
+    0,
+    true,
+    Array["-export=skip_main"],
+    Array[],
+    Array["libstd.sklib"],
+  );
+  T.expectEq(
+    debug,
+    Array[
+      "wasm-ld",
+      "--initial-memory=1073741824",
+      "--lto-O0",
+      "--lto-CGO0",
+      "dev.wasm.bc",
+      "-o",
+      "dev.wasm",
+      "--no-entry",
+      "-allow-undefined",
+      "-export=skip_main",
+      "libstd.sklib",
+    ],
+  );
+}
+
 untracked fun main(): void {
   tests = mutable Map[];
   tests.set(
@@ -4403,6 +4459,7 @@ untracked fun main(): void {
         func => () ~> allowModulePrivateAccess(),
       },
       T.Test{name => "wasm_export_args", func => () ~> wasmExportArgsTest()},
+      T.Test{name => "wasm_link_args", func => () ~> wasmLinkArgsTest()},
       T.Test{
         name => "wasm32_object_alloc_sizes",
         func => () ~> wasm32ObjectAllocSizes(),
