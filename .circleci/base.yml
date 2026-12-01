@@ -304,6 +304,13 @@ jobs:
             if [ -d build ]; then
               find build -type f -exec touch {} +
               find build -maxdepth 1 -name '*.a' -exec touch {} +
+              # Mirror the compiler Makefile's staging so a stage0 cache hit
+              # still gives prelude/build.sk (in stage1 and downstream jobs)
+              # the prebuilt libbacktrace archive without running configure.
+              if [ -f build/libbacktrace.a ]; then
+                mkdir -p ../prelude/build
+                cp -p build/libbacktrace.a ../prelude/build/libbacktrace.a
+              fi
             fi
             if [ -f stage0/bin/skc ]; then touch stage0/bin/skc; fi
             if [ -d stage0/lib ]; then
@@ -346,7 +353,9 @@ jobs:
       - store_artifacts:
           path: skiplang/compiler/runs
           destination: compiler-resources
-      # compiler-tests and skargo's tests use stage1/{bin,lib}.
+      # compiler-tests and skargo's tests use stage1/{bin,lib}, and reuse
+      # skiplang/prelude/build/libbacktrace.a via prelude/build.sk so they skip
+      # running libbacktrace's configure+make from scratch.
       # backend-regressions also needs the matching .sklib archives (not the
       # much larger .ll intermediates in the same directory) and the stage0
       # compiler for archive compatibility.
@@ -361,6 +370,7 @@ jobs:
             - skiplang/compiler/stage0/bin
             - skiplang/compiler/stage0/lib/*.a
             - skiplang/compiler/stage0/lib/*.sklib
+            - skiplang/prelude/build/libbacktrace.a
 
   # The language suite, on the compiler job's stage1 build. It runs beside the
   # other jobs that wait for that build (skargo, backend-regressions) instead
