@@ -99,7 +99,12 @@ untracked native fun kill(pid: Int, sig: Int): void;
 @allow_tracked_call
 @cpp_extern("SKIP_posix_waitpid")
 @no_alloc
-untracked native fun waitpid(pid: Int, nohang: Bool = false): Int;
+private untracked native fun rawWaitpid(pid: Int, nohang: Bool): Int;
+
+@allow_tracked_call
+untracked fun waitpid(pid: Int, nohang: Bool = false): Int {
+  rawWaitpid(pid, nohang)
+}
 
 @allow_tracked_call
 @cpp_extern("SKIP_posix_execvp")
