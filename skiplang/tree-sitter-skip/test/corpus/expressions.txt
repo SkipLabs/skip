@@ -1,0 +1,193 @@
+================================================================================
+Control flow, bindings, match, try/catch/finally, and macros
+================================================================================
+
+fun compute(xs: Array<Int>): Int {
+  sum = 0;
+  for (i => x in xs) {
+    if (x > 0) !sum = sum + x + i
+  };
+  try {
+    xs.maybeGet(0) match {
+    | Some(v) if (v > 0) -> v + sum
+    | _ -> sum
+    }
+  } catch {
+  | _ -> 0
+  } finally {
+    #log(sum)
+  }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier)
+            type_arguments: (type_arguments
+              (qualified_type_name
+                (type_identifier)))))))
+    return_type: (qualified_type_name
+      (type_identifier))
+    body: (block
+      (expression_sequence
+        (binding_expression
+          left: (identifier)
+          right: (literal
+            (integer_literal)))
+        (for_expression
+          binding: (for_binding
+            key: (name_pattern
+              (identifier))
+            value: (name_pattern
+              (identifier)))
+          iterable: (identifier)
+          body: (block
+            (expression_sequence
+              (if_expression
+                condition: (binary_expression
+                  left: (identifier)
+                  right: (literal
+                    (integer_literal)))
+                consequence: (binding_expression
+                  left: (identifier)
+                  right: (binary_expression
+                    left: (binary_expression
+                      left: (identifier)
+                      right: (identifier))
+                    right: (identifier)))))))
+        (try_expression
+          body: (block
+            (expression_sequence
+              (match_expression
+                value: (call_expression
+                  function: (member_expression
+                    object: (identifier)
+                    property: (identifier))
+                  arguments: (arguments
+                    (literal
+                      (integer_literal))))
+                body: (pattern_branch_block
+                  (pattern_branch_list
+                    (pattern_branch
+                      pattern: (class_pattern
+                        type: (qualified_type_name
+                          (type_identifier))
+                        (positional_arguments_pattern
+                          (name_pattern
+                            (identifier))))
+                      guard: (binary_expression
+                        left: (identifier)
+                        right: (literal
+                          (integer_literal)))
+                      body: (expression_sequence
+                        (binary_expression
+                          left: (identifier)
+                          right: (identifier))))
+                    (pattern_branch
+                      pattern: (name_pattern)
+                      body: (expression_sequence
+                        (identifier))))))))
+          catch: (pattern_branch_block
+            (pattern_branch_list
+              (pattern_branch
+                pattern: (name_pattern)
+                body: (expression_sequence
+                  (literal
+                    (integer_literal))))))
+          finally: (block
+            (expression_sequence
+              (log_macro
+                (identifier)))))))))
+
+================================================================================
+Operators, with, is, as, optional chaining, and pipe
+================================================================================
+
+fun transform(v: ?Foo): String {
+  x = v?.bar() match {
+  | Some(y) if (y is Bar _) -> (y as Bar _).name
+  | None() -> ""
+  };
+  Foo{name => x} with {name => x} |> helper<String>
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (option_type
+            (qualified_type_name
+              (type_identifier))))))
+    return_type: (qualified_type_name
+      (type_identifier))
+    body: (block
+      (expression_sequence
+        (binding_expression
+          left: (identifier)
+          right: (match_expression
+            value: (call_expression
+              function: (member_expression
+                object: (postfix_question_expression
+                  operand: (identifier))
+                property: (identifier))
+              arguments: (arguments))
+            body: (pattern_branch_block
+              (pattern_branch_list
+                (pattern_branch
+                  pattern: (class_pattern
+                    type: (qualified_type_name
+                      (type_identifier))
+                    (positional_arguments_pattern
+                      (name_pattern
+                        (identifier))))
+                  guard: (is_expression
+                    value: (identifier)
+                    pattern: (class_pattern
+                      type: (qualified_type_name
+                        (type_identifier))))
+                  body: (expression_sequence
+                    (member_expression
+                      object: (parenthesized_expression
+                        (as_expression
+                          value: (identifier)
+                          pattern: (class_pattern
+                            type: (qualified_type_name
+                              (type_identifier)))))
+                      property: (identifier))))
+                (pattern_branch
+                  pattern: (class_pattern
+                    type: (qualified_type_name
+                      (type_identifier)))
+                  body: (expression_sequence
+                    (literal
+                      (string_literal))))))))
+        (binary_expression
+          left: (with_expression
+            value: (named_call_expression
+              function: (type_expression
+                (type_identifier))
+              arguments: (named_arguments
+                (named_argument
+                  name: (identifier)
+                  value: (identifier))))
+            updates: (named_arguments
+              (named_argument
+                name: (identifier)
+                value: (identifier))))
+          right: (generic_expression
+            value: (identifier)
+            type_arguments: (type_arguments
+              (qualified_type_name
+                (type_identifier)))))))))
