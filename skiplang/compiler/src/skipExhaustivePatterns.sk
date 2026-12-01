@@ -1271,9 +1271,6 @@ fun specialize_vector(
   }
 }
 
-/* Take a type and specialize it based on the constructor that we are
- * specializing our vectors/matrices on. We only need to worry about Pat_type since
- * it is the only non-zero-arity constructors. */
 private fun type_contains_tparam(subst: IMap<N.Type_>, ty: N.Type_): Bool {
   Types.unfold_type(subst, ty).i1 match {
   | N.Tparam _
@@ -1366,6 +1363,9 @@ private fun should_split_gadt_wildcard(
   }
 }
 
+/* Take a type and specialize it based on the constructor that we are
+ * specializing our vectors/matrices on. We only need to worry about Pat_type since
+ * it is the only non-zero-arity constructors. */
 fun specialize_type(
   context: mutable SKStore.Context,
   next_id: () -> Int,
