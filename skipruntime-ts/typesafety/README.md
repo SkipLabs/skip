@@ -3,8 +3,8 @@
 Positive and negative TypeScript probes exercising the `SkipService<InputDefs, ResourceInputs>` API (`InputCollections`, `AllInputDefs`, `AllSharedCollections`, `ResourceClass<ResourceInputs, Json>`, `asLeader`, `asFollower`, `initService`, `ServiceInstance`, `Watermark`, `SubscriptionID`, and sealed nominal abstract bases).
 
 This directory is excluded from npm workspaces because the negative probes intentionally violate type safety:
-- `bin/check-ts.sh` runs `npm run typecheck` (`check.mjs`, `check-runtime-semantics.mjs`, `check-invariants.mjs`, and their unit tests) to verify that all positive probes compile cleanly, all `tsc`-enforced negative probes fail type-checking, JS runtime-semantics invariants hold on type-level encodings, and inline `INVARIANT:` comments remain intact.
-- `bin/check-tscert.sh` (`make check-tscert`, run by the CircleCI `check-tscert` job on PRs touching `skipruntime-ts/{core,helpers,server,wasm,typesafety}`) runs `npm run typecheck:tscert` (`node check-tscert.mjs`) with a commit-pinned `@cristianoc/tscert` CLI package to verify all positive probes and confirm all negative probes are refused.
+- `bin/check-ts.sh` runs `npm run typecheck` and `npm run lint` (`tsc -p scripts/tsconfig.json`, `scripts/check.ts`, `scripts/check-runtime-semantics.ts`, `scripts/check-invariants.ts`, their unit tests, and ESLint over `scripts/`) to verify that all positive probes compile cleanly, all `tsc`-enforced negative probes fail type-checking, JS runtime-semantics invariants hold on type-level encodings, and inline `INVARIANT:` comments remain intact.
+- `bin/check-tscert.sh` (`make check-tscert`, run by the CircleCI `check-tscert` job on PRs touching `skipruntime-ts/{core,helpers,server,wasm,typesafety}`) runs `npm run typecheck:tscert` (`node scripts/check-tscert.ts`) with a commit-pinned `@cristianoc/tscert` CLI package to verify all positive probes and confirm all negative probes are refused.
 
 ## Positive Probes
 
@@ -26,7 +26,7 @@ Note on `p05`/`p05b`/`p06`: when defining a service as a standalone unannotated 
 ## Negative Probes
 
 All 23 negative probes are refused under TScert (19 in Lean proof search, 4 at the source gate). Under `tsc --strict`:
-- 17 of 23 are rejected across TypeScript 5.7+ (enforced by `check.mjs` in `bin/check-ts.sh`).
+- 17 of 23 are rejected across TypeScript 5.7+ (enforced by `scripts/check.ts` in `bin/check-ts.sh`).
 - 5 (`n02`, `n03`, `n04`, `n09`, `n09b`) pass plain `tsc` because `Mapper`, `Reducer`, `LazyCompute`, and `Resource` keep method syntax for `this`-receiver soundness (and `tsc` checks interface methods bivariantly); TScert refuses all 5 in Lean.
 - 1 (`n10`) passes TS 5.7/5.8 due to open-record implicit index signatures and is refused by TS 6.0+ and TScert.
 

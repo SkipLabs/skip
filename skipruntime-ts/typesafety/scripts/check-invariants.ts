@@ -1,10 +1,15 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { stripCommentsAndStrings } from "./check-runtime-semantics.mjs";
+import { stripCommentsAndStrings } from "./check-runtime-semantics.ts";
 
-const dir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(dir, "../..");
+const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(scriptsDir, "../../..");
+
+export interface RequiredInvariantsEntry {
+  readonly relPath: string;
+  readonly declarations: readonly string[];
+}
 
 /**
  * Soundness-critical declarations that must carry an inline `INVARIANT:`
@@ -14,7 +19,7 @@ const repoRoot = path.resolve(dir, "../..");
  * Entries are either top-level declaration names (`"AllInputDefs"`) or
  * `"InterfaceName.memberName"` for interface members (`"Mapper.mapEntry"`).
  */
-export const REQUIRED_INVARIANTS = [
+export const REQUIRED_INVARIANTS: readonly RequiredInvariantsEntry[] = [
   {
     relPath: "skipruntime-ts/core/src/brands.ts",
     declarations: [
@@ -53,7 +58,7 @@ export const REQUIRED_INVARIANTS = [
   },
 ];
 
-function findMatchingBrace(text, openIdx) {
+function findMatchingBrace(text: string, openIdx: number): number {
   let depth = 0;
   for (let i = openIdx; i < text.length; i++) {
     if (text[i] === "{") depth++;
@@ -65,7 +70,7 @@ function findMatchingBrace(text, openIdx) {
   return -1;
 }
 
-function lineNumberAt(text, index) {
+function lineNumberAt(text: string, index: number): number {
   let line = 1;
   for (let i = 0; i < index && i < text.length; i++) {
     if (text[i] === "\n") line++;
@@ -76,18 +81,19 @@ function lineNumberAt(text, index) {
 /**
  * Extract the contiguous comment block(s) immediately preceding `declIndex` in
  * `sourceText` (walking backward across blank lines, `// ...` lines, and
- * `/* ... *\/` blocks; stopping as soon as any non-comment code is reached).
+ * block comments; stopping as soon as any non-comment code is reached).
+ * @returns The concatenated leading comment text.
  */
-function leadingCommentText(sourceText, declIndex) {
+function leadingCommentText(sourceText: string, declIndex: number): string {
   // Move to the start of the declaration's line.
   const lineStart = sourceText.lastIndexOf("\n", declIndex - 1) + 1;
   let pos = lineStart;
-  const chunks = [];
+  const chunks: string[] = [];
 
   while (pos > 0) {
     // Skip trailing whitespace/newlines before `pos`.
     let end = pos;
-    while (end > 0 && /\s/.test(sourceText[end - 1])) {
+    while (end > 0 && /\s/.test(sourceText[end - 1]!)) {
       end--;
     }
     if (end === 0) break;
@@ -121,13 +127,13 @@ function leadingCommentText(sourceText, declIndex) {
   return chunks.join("\n");
 }
 
-function findTopLevelDeclarationOffset(stripped, name) {
+function findTopLevelDeclarationOffset(stripped: string, name: string): number {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(
     `\\b(?:export\\s+)?(?:declare\\s+)?(?:abstract\\s+class|class|interface|type|const|function)\\s+${escaped}\\b`,
     "g",
   );
-  let match;
+  let match: RegExpExecArray | null;
   while ((match = re.exec(stripped)) !== null) {
     // Must be at brace depth 0 (top-level).
     let depth = 0;
@@ -140,13 +146,17 @@ function findTopLevelDeclarationOffset(stripped, name) {
   return -1;
 }
 
-function findInterfaceMemberOffset(stripped, ifaceName, memberName) {
+function findInterfaceMemberOffset(
+  stripped: string,
+  ifaceName: string,
+  memberName: string,
+): number {
   const escapedIface = ifaceName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const ifaceRe = new RegExp(
     `\\b(?:export\\s+)?(?:declare\\s+)?interface\\s+${escapedIface}\\b`,
     "g",
   );
-  let match;
+  let match: RegExpExecArray | null;
   while ((match = ifaceRe.exec(stripped)) !== null) {
     let depth = 0;
     for (let i = 0; i < match.index; i++) {
@@ -179,7 +189,7 @@ function findInterfaceMemberOffset(stripped, ifaceName, memberName) {
       `(?:^|[;\\n])\\s*(?:readonly\\s+)?${escapedMember}\\s*(?:[<(]|\\??\\s*:)`,
       "g",
     );
-    let m;
+    let m: RegExpExecArray | null;
     while ((m = memberRe.exec(body)) !== null) {
       // Ensure member is at depth 0 inside the interface body.
       let b = 0;
@@ -203,16 +213,28 @@ function findInterfaceMemberOffset(stripped, ifaceName, memberName) {
 /**
  * Audit `sourceText` to verify that every declaration listed in `declarations`
  * exists and has an immediately preceding comment block containing `INVARIANT:`.
- * Returns an array of error messages (empty when clean).
+ * @returns Error messages (empty when all invariants are documented).
  */
-export function auditInvariants(filePath, sourceText, declarations) {
-  const errors = [];
+export function auditInvariants(
+  filePath: string,
+  sourceText: string,
+  declarations: readonly string[],
+): string[] {
+  const errors: string[] = [];
   const stripped = stripCommentsAndStrings(sourceText);
 
   for (const decl of declarations) {
-    const offset = decl.includes(".")
-      ? findInterfaceMemberOffset(stripped, ...decl.split("."))
-      : findTopLevelDeclarationOffset(stripped, decl);
+    let offset: number;
+    const dotIdx = decl.indexOf(".");
+    if (dotIdx !== -1) {
+      offset = findInterfaceMemberOffset(
+        stripped,
+        decl.slice(0, dotIdx),
+        decl.slice(dotIdx + 1),
+      );
+    } else {
+      offset = findTopLevelDeclarationOffset(stripped, decl);
+    }
 
     if (offset === -1) {
       errors.push(
@@ -237,7 +259,7 @@ if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  const allErrors = [];
+  const allErrors: string[] = [];
   let totalDeclarations = 0;
 
   for (const entry of REQUIRED_INVARIANTS) {

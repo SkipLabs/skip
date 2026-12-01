@@ -2,15 +2,15 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const dir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(dir, "../..");
+const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(scriptsDir, "../../..");
 
 /**
  * Interfaces whose reactive callbacks must stay method signatures (not
  * function-typed properties) because implementing classes define prototype
  * methods that read `this`.
  */
-export const REQUIRED_METHODS = {
+export const REQUIRED_METHODS: Readonly<Record<string, readonly string[]>> = {
   Mapper: ["mapEntry"],
   Reducer: ["add", "remove"],
   LazyCompute: ["compute"],
@@ -22,23 +22,42 @@ export const REQUIRED_METHODS = {
  * runtime symbol brand property (never a phantom `declare ...: never`) and a
  * sealed (`protected`/`private`) constructor requiring a non-optional token.
  */
-export const SEALED_ABSTRACT_BASES = [
+export const SEALED_ABSTRACT_BASES: readonly string[] = [
   "AbstractEagerCollection",
   "AbstractLazyCollection",
   "AbstractInputDefinition",
 ];
 
+export interface AuditRuntimeOptions {
+  readonly requireInterfaces?: Readonly<Record<string, readonly string[]>>;
+  readonly requireSealedBases?: readonly string[];
+}
+
+interface DeclarationBlock {
+  readonly kind: string;
+  readonly name: string;
+  readonly line: number;
+  readonly bodyStart: number;
+  readonly body: string;
+}
+
+interface MemberSlice {
+  readonly text: string;
+  readonly offset: number;
+}
+
 /**
  * Strip comments and string/template literal contents while preserving line
  * breaks so line numbers stay accurate and regex/token scans never match text
  * inside comments or strings.
+ * @returns Source text with comments and string contents replaced by spaces.
  */
-export function stripCommentsAndStrings(src) {
+export function stripCommentsAndStrings(src: string): string {
   let out = "";
   let i = 0;
   const n = src.length;
   while (i < n) {
-    const ch = src[i];
+    const ch = src[i]!;
     const next = src[i + 1];
 
     // Single-line comment
@@ -124,7 +143,7 @@ export function stripCommentsAndStrings(src) {
   return out;
 }
 
-function lineNumberAt(text, index) {
+function lineNumberAt(text: string, index: number): number {
   let line = 1;
   for (let i = 0; i < index && i < text.length; i++) {
     if (text[i] === "\n") line++;
@@ -134,8 +153,9 @@ function lineNumberAt(text, index) {
 
 /**
  * Find the matching closing brace index for the `{` at `openIdx`, or -1.
+ * @returns Closing brace index, or -1 if unmatched.
  */
-function findMatchingBrace(text, openIdx) {
+function findMatchingBrace(text: string, openIdx: number): number {
   let depth = 0;
   for (let i = openIdx; i < text.length; i++) {
     if (text[i] === "{") depth++;
@@ -150,13 +170,18 @@ function findMatchingBrace(text, openIdx) {
 /**
  * Extract top-level `interface`, `abstract class`, and `class` declarations
  * (with their bodies) from comment/string-stripped TypeScript source.
+ * @returns Top-level declaration blocks in source order.
  */
-function extractBlocks(stripped) {
-  const blocks = [];
+function extractBlocks(stripped: string): DeclarationBlock[] {
+  const blocks: DeclarationBlock[] = [];
   const headerRe =
     /\b(?:export\s+)?(?:declare\s+)?(abstract\s+class|class|interface)\s+([A-Za-z_$][\w$]*)\b/g;
-  let match;
+  let match: RegExpExecArray | null;
   while ((match = headerRe.exec(stripped)) !== null) {
+    const rawKind = match[1];
+    const name = match[2];
+    if (!rawKind || !name) continue;
+
     // Only consider top-level declarations (brace depth 0 before match).
     let depth = 0;
     for (let i = 0; i < match.index; i++) {
@@ -166,8 +191,7 @@ function extractBlocks(stripped) {
     if (depth !== 0) continue;
 
     // Scan forward from header end to the opening `{` of the declaration body,
-    // skipping any `{ ... }` inside generic constraints (`extends { ... }`)?
-    // Wait: generic `<...>` can contain `{ ... }`, so track `< >` depth too.
+    // tracking `< >` depth so `{ ... }` inside generic constraints is skipped.
     let idx = headerRe.lastIndex;
     let angleDepth = 0;
     let openBrace = -1;
@@ -189,8 +213,8 @@ function extractBlocks(stripped) {
     if (closeBrace === -1) continue;
 
     blocks.push({
-      kind: match[1].replace(/\s+/g, " "),
-      name: match[2],
+      kind: rawKind.replace(/\s+/g, " "),
+      name,
       line: lineNumberAt(stripped, match.index),
       bodyStart: openBrace + 1,
       body: stripped.slice(openBrace + 1, closeBrace),
@@ -203,9 +227,10 @@ function extractBlocks(stripped) {
  * Split a class or interface body into top-level member statements (depth 0
  * for `{}`, `()`, `[]`, `<>`), returning `{ text, offset }` slices relative to
  * the body start.
+ * @returns Member slices in source order.
  */
-function splitMembers(body) {
-  const members = [];
+function splitMembers(body: string): MemberSlice[] {
+  const members: MemberSlice[] = [];
   let brace = 0;
   let paren = 0;
   let bracket = 0;
@@ -254,9 +279,10 @@ function splitMembers(body) {
 
 /**
  * Split a parameter list string at top-level commas.
+ * @returns Trimmed parameter strings.
  */
-function splitParams(paramList) {
-  const params = [];
+function splitParams(paramList: string): string[] {
+  const params: string[] = [];
   let brace = 0;
   let paren = 0;
   let bracket = 0;
@@ -291,20 +317,16 @@ function splitParams(paramList) {
 
 /**
  * Audit a TypeScript source file for JS runtime-semantics violations in
- * type-level encodings. Returns an array of error messages (empty when clean).
- *
- * Options:
- * - `requireInterfaces`: map of interface name -> required method names that
- *   must be declared in this file (default: only check interfaces present).
- * - `requireSealedBases`: list of abstract base class names that must be
- *   declared in this file (default: only check bases present).
+ * type-level encodings.
+ * @returns Error messages (empty when clean).
  */
 export function auditRuntimeSemantics(
-  filePath,
-  sourceText,
-  { requireInterfaces = {}, requireSealedBases = [] } = {},
-) {
-  const errors = [];
+  filePath: string,
+  sourceText: string,
+  options: AuditRuntimeOptions = {},
+): string[] {
+  const { requireInterfaces = {}, requireSealedBases = [] } = options;
+  const errors: string[] = [];
   const stripped = stripCommentsAndStrings(sourceText);
   const blocks = extractBlocks(stripped);
 
@@ -312,7 +334,7 @@ export function auditRuntimeSemantics(
   //    `readonly [Symbol.iterator]?: never`).
   const optNeverSymbolRe =
     /\[\s*Symbol\s*\.\s*([A-Za-z_$][\w$]*)\s*\]\s*\?\s*:\s*never\b/g;
-  let symMatch;
+  let symMatch: RegExpExecArray | null;
   while ((symMatch = optNeverSymbolRe.exec(stripped)) !== null) {
     const line = lineNumberAt(stripped, symMatch.index);
     errors.push(
@@ -320,8 +342,8 @@ export function auditRuntimeSemantics(
     );
   }
 
-  const seenInterfaces = new Set();
-  const seenSealedBases = new Set();
+  const seenInterfaces = new Set<string>();
+  const seenSealedBases = new Set<string>();
 
   for (const block of blocks) {
     const members = splitMembers(block.body);
@@ -329,7 +351,7 @@ export function auditRuntimeSemantics(
     // 2. No phantom `never`-typed properties on classes or interfaces (e.g.
     //    `declare readonly [brand]: never`).
     for (const member of members) {
-      // Skip methods/constructors/getters/setters (only check property declarations).
+      // Skip constructors (only check property declarations).
       if (
         /^(?:public|protected|private|static|abstract|readonly|declare|override|\s)*constructor\b/.test(
           member.text,
@@ -350,12 +372,10 @@ export function auditRuntimeSemantics(
     }
 
     // 3. Required method syntax (`this`-receiver soundness) on reactive interfaces.
-    if (
-      block.kind === "interface" &&
-      Object.prototype.hasOwnProperty.call(REQUIRED_METHODS, block.name)
-    ) {
+    const requiredMethods = REQUIRED_METHODS[block.name];
+    if (block.kind === "interface" && requiredMethods !== undefined) {
       seenInterfaces.add(block.name);
-      for (const methodName of REQUIRED_METHODS[block.name]) {
+      for (const methodName of requiredMethods) {
         const methodRe = new RegExp(`^${methodName}\\s*[<(]`);
         const propRe = new RegExp(
           `^(?:readonly\\s+)?${methodName}\\s*\\??\\s*:`,
@@ -477,7 +497,11 @@ export function auditRuntimeSemantics(
   return errors;
 }
 
-const AUDITED_FILES = [
+interface AuditedFileEntry extends AuditRuntimeOptions {
+  readonly relPath: string;
+}
+
+const AUDITED_FILES: readonly AuditedFileEntry[] = [
   {
     relPath: "skipruntime-ts/core/src/api.ts",
     requireInterfaces: REQUIRED_METHODS,
@@ -498,7 +522,7 @@ if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  const allErrors = [];
+  const allErrors: string[] = [];
   for (const entry of AUDITED_FILES) {
     const absPath = path.join(repoRoot, entry.relPath);
     const sourceText = readFileSync(absPath, "utf8");

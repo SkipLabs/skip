@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { evaluateBatchResults } from "./check-tscert.mjs";
+import { evaluateBatchResults } from "./check-tscert.ts";
 
-describe("evaluateBatchResults", () => {
-  it("passes when all positives verify and all negatives are refused at search or source", () => {
+void describe("evaluateBatchResults", () => {
+  void it("passes when all positives verify and all negatives are refused at search or source", () => {
     const { failures, phaseCounts } = evaluateBatchResults(
       ["p01.ts", "p02.ts"],
       ["n01.ts", "n02.ts"],
@@ -35,7 +35,7 @@ describe("evaluateBatchResults", () => {
     assert.equal(phaseCounts.get("source"), 1);
   });
 
-  it("fails when a positive probe is unverified or errors", () => {
+  void it("fails when a positive probe is unverified or errors", () => {
     const { failures } = evaluateBatchResults(
       ["p01.ts"],
       [],
@@ -49,10 +49,13 @@ describe("evaluateBatchResults", () => {
       ],
     );
     assert.equal(failures.length, 1);
-    assert.match(failures[0], /FAIL positive probe p01\.ts: status=unverified/);
+    assert.match(
+      failures[0]!,
+      /FAIL positive probe p01\.ts: status=unverified/,
+    );
   });
 
-  it("fails when a negative probe verifies, errors, or is exhausted", () => {
+  void it("fails when a negative probe verifies, errors, or is exhausted", () => {
     const { failures } = evaluateBatchResults(
       [],
       ["n01.ts", "n02.ts", "n03.ts"],
@@ -73,18 +76,25 @@ describe("evaluateBatchResults", () => {
       ],
     );
     assert.equal(failures.length, 3);
-    assert.match(failures[0], /n01\.ts.*status=verified/);
-    assert.match(failures[1], /n02\.ts.*status=error/);
-    assert.match(failures[2], /n03\.ts.*status=exhausted/);
+    assert.match(failures[0]!, /n01\.ts.*status=verified/);
+    assert.match(failures[1]!, /n02\.ts.*status=error/);
+    assert.match(failures[2]!, /n03\.ts.*status=exhausted/);
   });
 
-  it("fails when a probe is missing from batch output", () => {
+  void it("fails when a probe is missing from batch output", () => {
     const { failures } = evaluateBatchResults(
       ["p01.ts"],
       ["n01.ts"],
       [{ source: "p01.ts", status: "verified", phase: "check" }],
     );
     assert.equal(failures.length, 1);
-    assert.match(failures[0], /negative probe missing.*n01\.ts/);
+    assert.match(failures[0]!, /negative probe missing.*n01\.ts/);
+  });
+
+  void it("fails on malformed records missing required fields", () => {
+    const { failures } = evaluateBatchResults(["p01.ts"], [], [{ foo: 1 }]);
+    assert.equal(failures.length, 2);
+    assert.match(failures[0]!, /Malformed TScert record/);
+    assert.match(failures[1]!, /positive probe missing.*p01\.ts/);
   });
 });

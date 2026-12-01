@@ -3,8 +3,10 @@ import { readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const dir = path.dirname(fileURLToPath(import.meta.url));
-const files = readdirSync(dir)
+const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+const probesDir = path.resolve(scriptsDir, "..");
+
+const files = readdirSync(probesDir)
   .filter((f) => f.endsWith(".ts"))
   .sort();
 
@@ -24,7 +26,19 @@ const tscAllowedNegatives = new Set([
   "n10-open-resources-param.ts",
 ]);
 
-let stdout = "";
+interface ExecError {
+  status?: number | null;
+  stdout?: string | Buffer | null;
+  stderr?: string | Buffer | null;
+}
+
+function asText(value: string | Buffer | null | undefined): string {
+  if (typeof value === "string") return value;
+  if (Buffer.isBuffer(value)) return value.toString("utf8");
+  return "";
+}
+
+let stdout: string;
 try {
   stdout = execFileSync(
     "npx",
@@ -38,23 +52,24 @@ try {
       "false",
     ],
     {
-      cwd: dir,
+      cwd: probesDir,
       encoding: "utf8",
     },
   );
-} catch (err) {
-  stdout = (err.stdout ?? "") + (err.stderr ?? "");
+} catch (err: unknown) {
+  const execErr = err as ExecError;
+  stdout = asText(execErr.stdout) + asText(execErr.stderr);
   // tsc exits 1 (diagnostics with outputs skipped) or 2 (diagnostics with no outputs)
-  if (err.status !== 1 && err.status !== 2) {
+  if (execErr.status !== 1 && execErr.status !== 2) {
     console.error(stdout);
-    process.exit(err.status ?? 1);
+    process.exit(execErr.status ?? 1);
   }
 }
 
-const errorFiles = new Set();
+const errorFiles = new Set<string>();
 for (const line of stdout.split(/\r?\n/)) {
   const m = /^([^(\s]+\.ts)\(\d+,\d+\): error TS\d+:/.exec(line);
-  if (m && m[1]) {
+  if (m?.[1]) {
     errorFiles.add(path.basename(m[1]));
   }
 }

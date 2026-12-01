@@ -4,7 +4,45 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const dir = path.dirname(fileURLToPath(import.meta.url));
+const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+const probesDir = path.resolve(scriptsDir, "..");
+
+export interface TscertBatchRecord {
+  readonly source: string;
+  readonly status: string;
+  readonly phase: string;
+  readonly detail?: string;
+}
+
+export interface BatchEvaluation {
+  readonly failures: string[];
+  readonly phaseCounts: Map<string, number>;
+}
+
+interface ExecError {
+  readonly code?: string;
+  readonly status?: number | null;
+  readonly signal?: NodeJS.Signals | null;
+  readonly stdout?: string | Buffer | null;
+  readonly stderr?: string | Buffer | null;
+}
+
+function asText(value: string | Buffer | null | undefined): string {
+  if (typeof value === "string") return value;
+  if (Buffer.isBuffer(value)) return value.toString("utf8");
+  return "";
+}
+
+function isBatchRecord(value: unknown): value is TscertBatchRecord {
+  if (typeof value !== "object" || value === null) return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj["source"] === "string" &&
+    typeof obj["status"] === "string" &&
+    typeof obj["phase"] === "string" &&
+    (obj["detail"] === undefined || typeof obj["detail"] === "string")
+  );
+}
 
 /**
  * Evaluate parsed JSONL records returned by `tscert --batch` against the
@@ -15,15 +53,20 @@ const dir = path.dirname(fileURLToPath(import.meta.url));
  *   `status === "unsupported"`); tool errors (`"error"`) and timeouts
  *   (`"exhausted"`) are failures, not valid refusals.
  * - Every probe file must have a corresponding record.
+ * @returns Failure messages and negative-probe refusal phase counts.
  */
-export function evaluateBatchResults(positives, negatives, records) {
-  const byName = new Map();
-  const failures = [];
+export function evaluateBatchResults(
+  positives: readonly string[],
+  negatives: readonly string[],
+  records: readonly unknown[],
+): BatchEvaluation {
+  const byName = new Map<string, TscertBatchRecord>();
+  const failures: string[] = [];
 
   for (const record of records) {
-    if (!record || typeof record.source !== "string") {
+    if (!isBatchRecord(record)) {
       failures.push(
-        `Malformed TScert record (missing source): ${JSON.stringify(record)}`,
+        `Malformed TScert record (missing source/status/phase): ${JSON.stringify(record)}`,
       );
       continue;
     }
@@ -49,7 +92,7 @@ export function evaluateBatchResults(positives, negatives, records) {
     }
   }
 
-  const phaseCounts = new Map();
+  const phaseCounts = new Map<string, number>();
   for (const n of negatives) {
     const rec = byName.get(n);
     if (!rec) {
@@ -69,7 +112,7 @@ export function evaluateBatchResults(positives, negatives, records) {
   return { failures, phaseCounts };
 }
 
-function firstLines(detail, maxLines = 3) {
+function firstLines(detail: string | undefined, maxLines = 3): string {
   if (typeof detail !== "string" || !detail.trim()) return "";
   return detail.trim().split(/\r?\n/).slice(0, maxLines).join(" | ");
 }
@@ -78,7 +121,7 @@ if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  const files = readdirSync(dir)
+  const files = readdirSync(probesDir)
     .filter((f) => f.endsWith(".ts"))
     .sort();
   const positives = files.filter((f) => f.startsWith("p"));
@@ -86,21 +129,21 @@ if (
   const probes = [...positives, ...negatives];
 
   if (probes.length === 0) {
-    console.error("FAIL no type-safety probes found in " + dir);
+    console.error("FAIL no type-safety probes found in " + probesDir);
     process.exit(1);
   }
 
-  const tscertBin = process.env.TSCERT_BIN || "tscert";
+  const tscertBin = process.env["TSCERT_BIN"] ?? "tscert";
   const runRoot = mkdtempSync(path.join(tmpdir(), "skip-tscert-runs-"));
 
-  let stdout = "";
+  let stdout: string;
   try {
     try {
       stdout = execFileSync(
         tscertBin,
         ["--batch", ...probes, "--project", "tsconfig.json"],
         {
-          cwd: dir,
+          cwd: probesDir,
           encoding: "utf8",
           maxBuffer: 64 * 1024 * 1024,
           env: {
@@ -109,35 +152,37 @@ if (
           },
         },
       );
-    } catch (err) {
+    } catch (err: unknown) {
+      const execErr = err as ExecError;
       // `tscert --batch` exits 1 whenever any file in the batch is not
       // verified, which is expected whenever negative probes are included.
       // Any other status (e.g. ENOENT, usage error 2, or signal) is a failure.
-      if (err.status !== 1) {
-        if (err.code === "ENOENT") {
+      if (execErr.status !== 1) {
+        if (execErr.code === "ENOENT") {
           console.error(
             `FAIL TScert binary not found (${tscertBin}). Run via \`make check-tscert\` or \`bin/check-tscert.sh\`, or set TSCERT_BIN.`,
           );
         } else {
           console.error(
-            `FAIL TScert exited unexpectedly (status=${err.status}, signal=${err.signal}):\n${err.stderr ?? ""}${err.stdout ?? ""}`,
+            `FAIL TScert exited unexpectedly (status=${execErr.status}, signal=${execErr.signal}):\n${asText(execErr.stderr)}${asText(execErr.stdout)}`,
           );
         }
-        process.exit(err.status ?? 1);
+        process.exit(execErr.status ?? 1);
       }
-      stdout = err.stdout ?? "";
+      stdout = asText(execErr.stdout);
     }
 
     const lines = stdout
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => l.length > 0);
-    const records = lines.map((line, idx) => {
+    const records: unknown[] = lines.map((line, idx) => {
       try {
-        return JSON.parse(line);
-      } catch (err) {
+        return JSON.parse(line) as unknown;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
         console.error(
-          `FAIL invalid JSON on TScert output line ${idx + 1}: ${err.message}\n${line}`,
+          `FAIL invalid JSON on TScert output line ${idx + 1}: ${msg}\n${line}`,
         );
         process.exit(1);
       }

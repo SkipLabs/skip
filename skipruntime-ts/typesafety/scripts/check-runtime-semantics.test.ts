@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { auditRuntimeSemantics } from "./check-runtime-semantics.mjs";
+import { auditRuntimeSemantics } from "./check-runtime-semantics.ts";
 
-describe("auditRuntimeSemantics", () => {
-  it("accepts method syntax, real symbol brands, and sealed constructors", () => {
+void describe("auditRuntimeSemantics", () => {
+  void it("accepts method syntax, real symbol brands, and sealed constructors", () => {
     const src = `
       export abstract class AbstractEagerCollection {
         readonly [eagerCollectionBrand]: typeof eagerCollectionBrand = eagerCollectionBrand;
@@ -33,7 +33,7 @@ describe("auditRuntimeSemantics", () => {
     assert.deepEqual(errors, []);
   });
 
-  it("rejects function-typed property rewrites on reactive callback interfaces", () => {
+  void it("rejects function-typed property rewrites on reactive callback interfaces", () => {
     const src = `
       export interface Mapper<K1, V1, K2, V2> {
         readonly mapEntry: (key: K1, values: Values<V1>, context: Context) => Iterable<[K2, V2]>;
@@ -49,12 +49,12 @@ describe("auditRuntimeSemantics", () => {
     `;
     const errors = auditRuntimeSemantics("api.ts", src);
     assert.equal(errors.length, 3);
-    assert.match(errors[0], /Mapper\.mapEntry.*method/);
-    assert.match(errors[1], /Reducer\.add.*method/);
-    assert.match(errors[2], /Resource\.instantiate.*method/);
+    assert.match(errors[0]!, /Mapper\.mapEntry.*method/);
+    assert.match(errors[1]!, /Reducer\.add.*method/);
+    assert.match(errors[2]!, /Resource\.instantiate.*method/);
   });
 
-  it("rejects optional-never symbol exclusions on open records", () => {
+  void it("rejects optional-never symbol exclusions on open records", () => {
     const src = `
       export type AllInputDefs<T> = {
         readonly [K in keyof T]: AbstractInputDefinition;
@@ -62,10 +62,10 @@ describe("auditRuntimeSemantics", () => {
     `;
     const errors = auditRuntimeSemantics("api.ts", src);
     assert.equal(errors.length, 1);
-    assert.match(errors[0], /Symbol\.iterator/);
+    assert.match(errors[0]!, /Symbol\.iterator/);
   });
 
-  it("rejects phantom never properties on classes and interfaces", () => {
+  void it("rejects phantom never properties on classes and interfaces", () => {
     const src = `
       export abstract class AbstractEagerCollection {
         declare readonly [eagerCollectionBrand]: never;
@@ -73,11 +73,11 @@ describe("auditRuntimeSemantics", () => {
       }
     `;
     const errors = auditRuntimeSemantics("api.ts", src);
-    assert.ok(errors.some((e) => /uninhabited `never` property/.test(e)));
-    assert.ok(errors.some((e) => /real runtime symbol brand/.test(e)));
+    assert.ok(errors.some((e) => e.includes("uninhabited `never` property")));
+    assert.ok(errors.some((e) => e.includes("real runtime symbol brand")));
   });
 
-  it("rejects unsealed or zero-arg constructors on nominal abstract bases", () => {
+  void it("rejects unsealed or zero-arg constructors on nominal abstract bases", () => {
     const missingCtor = `
       export abstract class AbstractEagerCollection {
         readonly [eagerCollectionBrand]: typeof eagerCollectionBrand = eagerCollectionBrand;
@@ -85,7 +85,7 @@ describe("auditRuntimeSemantics", () => {
     `;
     assert.ok(
       auditRuntimeSemantics("api.ts", missingCtor).some((e) =>
-        /explicit sealed/.test(e),
+        e.includes("explicit sealed"),
       ),
     );
 
@@ -97,7 +97,7 @@ describe("auditRuntimeSemantics", () => {
     `;
     assert.ok(
       auditRuntimeSemantics("api.ts", publicCtor).some((e) =>
-        /must be `protected` or `private`/.test(e),
+        e.includes("must be `protected` or `private`"),
       ),
     );
 
@@ -109,7 +109,7 @@ describe("auditRuntimeSemantics", () => {
     `;
     assert.ok(
       auditRuntimeSemantics("api.ts", zeroArgProtectedCtor).some((e) =>
-        /non-optional seal parameter/.test(e),
+        e.includes("non-optional seal parameter"),
       ),
     );
 
@@ -121,12 +121,12 @@ describe("auditRuntimeSemantics", () => {
     `;
     assert.ok(
       auditRuntimeSemantics("api.ts", optionalSealCtor).some((e) =>
-        /non-optional seal parameter/.test(e),
+        e.includes("non-optional seal parameter"),
       ),
     );
   });
 
-  it("ignores forbidden patterns inside strings and comments", () => {
+  void it("ignores forbidden patterns inside strings and comments", () => {
     const src = `
       /*
        * [Symbol.iterator]?: never

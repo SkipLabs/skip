@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { auditInvariants } from "./check-invariants.mjs";
+import { auditInvariants } from "./check-invariants.ts";
 
-describe("auditInvariants", () => {
-  it("accepts JSDoc and line-comment INVARIANT annotations on top-level and interface declarations", () => {
+void describe("auditInvariants", () => {
+  void it("accepts JSDoc and line-comment INVARIANT annotations on top-level and interface declarations", () => {
     const src = `
       /**
        * Nominal base.
@@ -32,7 +32,7 @@ describe("auditInvariants", () => {
     );
   });
 
-  it("rejects declarations whose INVARIANT comment was removed", () => {
+  void it("rejects declarations whose INVARIANT comment was removed", () => {
     const src = `
       /** Nominal base without invariant tag. */
       export abstract class AbstractEagerCollection {}
@@ -47,13 +47,16 @@ describe("auditInvariants", () => {
     ]);
     assert.equal(errors.length, 2);
     assert.match(
-      errors[0],
+      errors[0]!,
       /AbstractEagerCollection.*missing an inline `INVARIANT:`/,
     );
-    assert.match(errors[1], /Mapper\.mapEntry.*missing an inline `INVARIANT:`/);
+    assert.match(
+      errors[1]!,
+      /Mapper\.mapEntry.*missing an inline `INVARIANT:`/,
+    );
   });
 
-  it("does not accept an INVARIANT comment separated by unrelated code", () => {
+  void it("does not accept an INVARIANT comment separated by unrelated code", () => {
     const src = `
       // INVARIANT: Only applies to foo.
       export type Foo = string;
@@ -62,17 +65,17 @@ describe("auditInvariants", () => {
     `;
     const errors = auditInvariants("api.ts", src, ["Foo", "Bar"]);
     assert.equal(errors.length, 1);
-    assert.match(errors[0], /Bar.*missing an inline `INVARIANT:`/);
+    assert.match(errors[0]!, /Bar.*missing an inline `INVARIANT:`/);
   });
 
-  it("reports missing declarations explicitly", () => {
+  void it("reports missing declarations explicitly", () => {
     const src = `export type SomethingElse = string;`;
     const errors = auditInvariants("api.ts", src, [
       "AllInputDefs",
       "Mapper.mapEntry",
     ]);
     assert.equal(errors.length, 2);
-    assert.match(errors[0], /AllInputDefs.*not found/);
-    assert.match(errors[1], /Mapper\.mapEntry.*not found/);
+    assert.match(errors[0]!, /AllInputDefs.*not found/);
+    assert.match(errors[1]!, /Mapper\.mapEntry.*not found/);
   });
 });
