@@ -114,7 +114,7 @@ $(OUT_DIR)/libskip_runtime32.bc: $(RUNTIME32_SRCS)
 
 $(OUT_DIR)/libskip_runtime32.o: $(OUT_DIR)/libskip_runtime32.bc
 	@[ -d $(OUT_DIR) ] || mkdir -p $(OUT_DIR)
-	llc -mtriple=wasm32-unknown-unknown -O2 -filetype=obj $^ -o $@
+	llc -mtriple=wasm32-unknown-unknown -wasm-enable-eh -wasm-use-legacy-eh=false -exception-model=wasm -mattr=+exception-handling -O2 -filetype=obj $^ -o $@
 
 $(OUT_DIR)/libskip_runtime32.a: $(OUT_DIR)/libskip_runtime32.o
 	@[ -d $(OUT_DIR) ] || mkdir -p $(OUT_DIR)

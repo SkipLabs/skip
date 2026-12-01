@@ -119,6 +119,10 @@ fun getLinkArgs(
       Array[
         "llc",
         "-mtriple=wasm32-unknown-unknown",
+        "-wasm-enable-eh",
+        "-wasm-use-legacy-eh=false",
+        "-exception-model=wasm",
+        "-mattr=+exception-handling",
         `-O${config.optLevel}`,
         "-filetype=obj",
         bcOptFile,
@@ -141,6 +145,11 @@ fun getLinkArgs(
         output,
         "--no-entry",
         "-allow-undefined",
+        "--export-if-defined=__cpp_exception",
+        "-mllvm",
+        "-wasm-enable-eh",
+        "-mllvm",
+        "-wasm-use-legacy-eh=false",
       ].concat(stripArgs)
         .concat(exportArgs)
         .concat(linker_args)

@@ -233,3 +233,20 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   "$runtime_test_dir/gensym.o" "$runtime_test_dir/runtime32-specific.o" \
   -o "$runtime_test_dir/gensym.wasm"
 node "$runtime_test_sources/gensym.mjs" "$runtime_test_dir/gensym.wasm"
+
+runtime_test_llc=$(command -v llc || command -v llc-20 || true)
+if [ -z "$runtime_test_llc" ]; then
+  echo "llc not found" >&2
+  exit 1
+fi
+"$runtime_test_llc" -mtriple=wasm32-unknown-unknown \
+  -wasm-enable-eh -wasm-use-legacy-eh=false \
+  -exception-model=wasm -mattr=+exception-handling \
+  -O2 -filetype=obj "$runtime_test_sources/wasm_eh.ll" \
+  -o "$runtime_test_dir/wasm-eh.o"
+"$runtime_test_linker" --no-entry --gc-sections \
+  --export=wasm_eh_throw --export=wasm_eh_try_catch \
+  --export=wasm_eh_nested_rethrow --export-if-defined=__cpp_exception \
+  "$runtime_test_dir/wasm-eh.o" \
+  -o "$runtime_test_dir/wasm-eh.wasm"
+node "$runtime_test_sources/wasm_eh.mjs" "$runtime_test_dir/wasm-eh.wasm"
