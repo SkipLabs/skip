@@ -3461,19 +3461,47 @@ private fun llvmWriteLandingPad(
   land: LandingPad,
   asm: mutable FunAsmDefBuilder,
 ): void {
-  llvmWriteSkipLandingPad(
-    asm,
-    land.pos,
-    () -> {
-      void
-    },
-    () -> {
-      asm.print("%n" % land)
-    },
-  );
+  if (asm.common.config.isWasm()) {
+    cs = asm.llvmIdentifier("catchswitch");
+    catchLabel = asm.llvmIdentifier("catch");
+    cp = asm.llvmIdentifier("catchpad");
+    asm.print(
+      "  %%%s = catchswitch within none [label %%%s] unwind to caller, %D\n" %
+        cs %
+        catchLabel %
+        land.pos,
+    );
+    asm.print("%s:\n" % catchLabel);
+    asm.print(
+      "  %%%s = catchpad within %%%s [ptr null], %D\n" % cp % cs % land.pos,
+    );
+    asm.print(
+      "  %n = call ptr @llvm.wasm.get.exception(token %%%s), %D\n" %
+        land %
+        cp %
+        land.pos,
+    );
+    asm.print(
+      "  catchret from %%%s to %N, %D\n" %
+        cp %
+        land.successors[0].target %
+        land,
+    )
+  } else {
+    llvmWriteSkipLandingPad(
+      asm,
+      land.pos,
+      () -> {
+        void
+      },
+      () -> {
+        asm.print("%n" % land)
+      },
+    );
 
-  // Emit a jump to the catch block.
-  asm.print("  br %N, %D\n" % land.successors[0].target % land)
+    // Emit a jump to the catch block.
+    asm.print("  br %N, %D\n" % land.successors[0].target % land)
+  }
 }
 
 private fun llvmWriteReturn(
@@ -4380,7 +4408,12 @@ fun llvmWriteFunctionDefinition(
   };
   asm.declarationText.writeChar('\n');
 
-  asm.print((" uwtable personality ptr @__gxx_personality_v0 %D {\n") % f);
+  personality = if (common.config.isWasm()) {
+    "@__gxx_wasm_personality_v0"
+  } else {
+    "@__gxx_personality_v0"
+  };
+  asm.print((" uwtable personality ptr %s %D {\n") % personality % f);
 
   for (b in f.blocks) llvmWriteBlock(b, asm);
   asm.print("}\n");
