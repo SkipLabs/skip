@@ -1072,11 +1072,20 @@ fun printTree(ctx: Context, t: ParseTree): Doc {
   | ParseTree.OrPatternTree{patterns} ->
     Doc.Group[printBarList(ctx, None(), patterns, Doc.Line())]
   | ParseTree.ParenPatternTree{openParen, pattern, closeParen} ->
-    Doc.Concat[
-      print(ctx, openParen),
-      print(ctx, pattern),
-      print(ctx, closeParen),
-    ]
+    if (pattern is ParseTree.OrPatternTree _) {
+      Doc.Group[
+        print(ctx, openParen),
+        Doc.Indent[Doc.SoftLine(), print(ctx, pattern)],
+        Doc.SoftLine(),
+        print(ctx, closeParen),
+      ]
+    } else {
+      Doc.Concat[
+        print(ctx, openParen),
+        print(ctx, pattern),
+        print(ctx, closeParen),
+      ]
+    }
   | ParseTree.ParameterNameColonTree{name, colon} ->
     Doc.Concat[print(ctx, name), print(ctx, colon), Doc.space]
   | ParseTree.ColonTypeSpecifierTree{colon, typeSpecifier} ->
@@ -1453,7 +1462,20 @@ fun printTree(ctx: Context, t: ParseTree): Doc {
   | ParseTree.NamedArgumentPatternTree{name, pattern} ->
     Doc.Concat[print(ctx, name), print(ctx, pattern)]
   | ParseTree.NamedArgumentValuePatternTree{fatArrow, pattern} ->
-    Doc.Concat[Doc.space, print(ctx, fatArrow), Doc.space, print(ctx, pattern)]
+    if (pattern is ParseTree.OrPatternTree _) {
+      Doc.Group[
+        Doc.space,
+        print(ctx, fatArrow),
+        Doc.Indent[Doc.Line(), print(ctx, pattern)],
+      ]
+    } else {
+      Doc.Concat[
+        Doc.space,
+        print(ctx, fatArrow),
+        Doc.space,
+        print(ctx, pattern),
+      ]
+    }
   | ParseTree.IfClauseTree{ifKeyword, expression} ->
     Doc.Concat[
       Doc.space,
