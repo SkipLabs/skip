@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -185,7 +186,7 @@ void SKIP_posix_kill(int64_t pid, int64_t sig) {
   }
 }
 
-int64_t SKIP_posix_waitpid(int64_t pid, char nohang) {
+int64_t SKIP_posix_waitpid(int64_t pid, bool nohang) {
   int stat_loc;
   int opts = 0;
   if (nohang) {
@@ -202,16 +203,16 @@ int64_t SKIP_posix_waitpid(int64_t pid, char nohang) {
   return (int64_t)stat_loc;
 }
 
-char SKIP_posix_wifexited(int64_t stat_loc) {
-  return (char)WIFEXITED(stat_loc);
+bool SKIP_posix_wifexited(int64_t stat_loc) {
+  return WIFEXITED(stat_loc) != 0;
 }
 
-char SKIP_posix_wifsignaled(int64_t stat_loc) {
-  return (char)WIFSIGNALED(stat_loc);
+bool SKIP_posix_wifsignaled(int64_t stat_loc) {
+  return WIFSIGNALED(stat_loc) != 0;
 }
 
-char SKIP_posix_wifstopped(int64_t stat_loc) {
-  return (char)WIFSTOPPED(stat_loc);
+bool SKIP_posix_wifstopped(int64_t stat_loc) {
+  return WIFSTOPPED(stat_loc) != 0;
 }
 
 int64_t SKIP_posix_wexitstatus(int64_t stat_loc) {
@@ -243,7 +244,8 @@ int64_t SKIP_posix_poll(char* pollfds) {
   }
 }
 
-void* SKIP_posix_spawn_file_actions_init() {
+void* SKIP_posix_spawn_file_actions_init(void* cls) {
+  (void)cls;
   posix_spawn_file_actions_t* file_actionsp =
       malloc(sizeof(posix_spawn_file_actions_t));
   if (file_actionsp == NULL) {
