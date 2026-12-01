@@ -1,0 +1,45 @@
+module Native_StringByteSizeIntrinsic;
+
+// String.byteSize is an intrinsic that reads the UTF-8 byte size directly from
+// the string header: verify constant and runtime-built strings (including a
+// try/catch call site) and never fall back to SKIP_String_byteSize.
+
+class SizeBoom() extends Exception {
+  fun getMessage(): String {
+    "boom"
+  }
+}
+
+@no_inline
+fun size(s: String): Int {
+  String.byteSize(s).toInt()
+}
+
+@no_inline
+fun sizeInTry(s: String, shouldThrow: Bool): Int {
+  try {
+    if (shouldThrow) throw SizeBoom();
+    String.byteSize(s).toInt()
+  } catch {
+  | SizeBoom _ -> -1
+  | exn -> throw exn
+  }
+}
+
+@exptest
+fun main(): void {
+  long = "";
+  for (_ in Range(0, 1000)) !long = long + "x\u00e9";
+  ok =
+    size("") == 0 &&
+    size("a") == 1 &&
+    size("h\u00e9llo") == 6 &&
+    size("\u65e5\u672c") == 6 &&
+    size(long) == 3000 &&
+    size(long + "!") == 3001 &&
+    sizeInTry(long, false) == 3000 &&
+    sizeInTry(long, true) == -1;
+  print_raw(if (ok) "pass" else "fail")
+}
+
+module end;
