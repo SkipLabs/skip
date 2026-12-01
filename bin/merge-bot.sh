@@ -169,6 +169,7 @@ REBASE_ATTEMPTS=${MERGE_BOT_REBASE_ATTEMPTS:-3} # re-rebase when staled while wa
 AGENT_CMD=${MERGE_BOT_AGENT_CMD:-}
 DRY_RUN=${MERGE_BOT_DRY_RUN:-0}
 SKIP_LABELS=${MERGE_BOT_SKIP_LABELS:-}
+QUEUE_LABEL=${MERGE_BOT_QUEUE_LABEL:-merge-queue}
 BASE_BRANCH=main
 PUSH_SETTLE_SECONDS=${MERGE_BOT_PUSH_SETTLE_SECONDS:-15} # grace window for GitHub to recompute mergeability after a push
 # Branch protection on main requires the `ci/circleci: setup` and
@@ -345,6 +346,10 @@ def path_est:
 def ci_est:
   (pipeline_wall as $w |
    if ($w // 0) > 0 then (if $w < 60 then 60 else $w end) else path_est end);
+def has_queue_label($ql):
+  ($ql != "") and (([.labels[]?.name // ""] | index($ql)) != null);
+def is_queued($ql):
+  (.autoMergeRequest != null) or has_queue_label($ql);
 def stacked_info($by_num; $by_branch; $base):
   . as $pr |
   ($pr.baseRefName // $base) as $b |
@@ -392,15 +397,16 @@ JQ_CLASSIFY="$JQ_DEFS"'
 # shellcheck disable=SC2016
 JQ_EST="$JQ_DEFS"'ci_est'
 
-# Input: array of PR objects; args: --arg owner, --arg base, --argjson skip.
-# Output: ready PRs (auto-merge + green CI, not stacked on an unmerged parent),
-# up-to-date first, then fastest expected CI first, ties by PR number.
+# Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
+# Output: ready PRs (auto-merge or queue label + green CI, not stacked on an
+# unmerged parent), up-to-date first, then fastest expected CI first, ties by
+# PR number.
 # shellcheck disable=SC2016
 JQ_SCAN="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
 ([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
 [ .[]
-  | select(.autoMergeRequest != null and (.isDraft | not))
+  | select(is_queued($qlabel) and (.isDraft | not))
   | select((.headRepositoryOwner.login // "") == $owner or (.maintainerCanModify == true))
   | select(($skip | length) == 0
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
@@ -417,6 +423,7 @@ JQ_SCAN="$JQ_DEFS"'
       ciState: $cs,
       needsRebase: $nr,
       upToDate: ($nr | not),
+      viaLabel: ((.autoMergeRequest == null) and has_queue_label($qlabel)),
       failed_checks: ($pr | failed_checks),
       expectedCiSeconds: ($pr | ci_est),
       headOwner: .headRepositoryOwner.login,
@@ -425,17 +432,16 @@ JQ_SCAN="$JQ_DEFS"'
     }
 ] | sort_by(if .upToDate then 0 else 1 end, .expectedCiSeconds, .number)'
 
-# Input: array of PR objects; args: --arg owner, --arg base, --argjson skip.
-# Output: red-CI auto-merge PRs (retry-red candidates), fastest expected CI
-# first. Same eligibility filters as JQ_SCAN, but selects red instead of
-# green — retry-red is the explicit override of the "red CI -> never
-# considered" rule.
+# Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
+# Output: red-CI queued PRs (retry-red candidates), fastest expected CI first.
+# Same eligibility filters as JQ_SCAN, but selects red instead of green —
+# retry-red is the explicit override of the "red CI -> never considered" rule.
 # shellcheck disable=SC2016
 JQ_SCAN_RED="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
 ([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
 [ .[]
-  | select(.autoMergeRequest != null and (.isDraft | not))
+  | select(is_queued($qlabel) and (.isDraft | not))
   | select((.headRepositoryOwner.login // "") == $owner or (.maintainerCanModify == true))
   | select(($skip | length) == 0
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
@@ -457,10 +463,10 @@ JQ_SCAN_RED="$JQ_DEFS"'
     }
 ] | sort_by(.expectedCiSeconds, .number)'
 
-# Input: array of PR objects; args: --arg owner, --arg base, --argjson skip.
-# Output: red-CI PRs WITHOUT auto-merge (retry-red --include-unautod
-# candidates: PRs the bot itself disabled auto-merge on). Same filters as
-# JQ_SCAN_RED minus the autoMergeRequest requirement.
+# Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
+# Output: red-CI PRs WITHOUT auto-merge or queue label (retry-red
+# --include-unautod candidates: PRs the bot itself disabled auto-merge on).
+# Same filters as JQ_SCAN_RED minus the queued requirement.
 # shellcheck disable=SC2016
 JQ_SCAN_RED_NOAUTO="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
@@ -471,7 +477,7 @@ JQ_SCAN_RED_NOAUTO="$JQ_DEFS"'
   | select(($skip | length) == 0
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
   | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
-  | select(.autoMergeRequest == null)
+  | select(is_queued($qlabel) | not)
   | . as $pr
   | ($pr | ci_state) as $cs
   | select($cs == "red")
@@ -481,8 +487,8 @@ JQ_SCAN_RED_NOAUTO="$JQ_DEFS"'
       failed_checks: ($pr | failed_checks), expectedCiSeconds: ($pr | ci_est) }
 ] | sort_by(.expectedCiSeconds, .number)'
 
-# Input: array of PR objects; args: --arg owner, --arg base, --argjson skip.
-# Output: auto-merge PRs that are NOT behind and currently have CI running
+# Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
+# Output: queued PRs that are NOT behind and currently have CI running
 # (possibly about to merge). Checked once on startup in cmd_run so we don't
 # immediately rebase another PR into a race with an already in-flight merge.
 # shellcheck disable=SC2016
@@ -490,7 +496,7 @@ JQ_INFLIGHT="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
 ([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
 [ .[]
-  | select(.autoMergeRequest != null and (.isDraft | not))
+  | select(is_queued($qlabel) and (.isDraft | not))
   | select(($skip | length) == 0
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
   | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
@@ -502,10 +508,13 @@ JQ_INFLIGHT="$JQ_DEFS"'
 # shellcheck disable=SC2016
 JQ_PICK="$JQ_DEFS"'
 if ([.[] | select(.upToDate)] | length) > 0 then
-  {action: "wait", pr: ([.[] | select(.upToDate)] | min_by(.number) | .number)}
+  ([.[] | select(.upToDate)] | min_by(.number)) as $p |
+  (if ($p.viaLabel // false) then {action: "wait", pr: $p.number, viaLabel: true}
+   else {action: "wait", pr: $p.number} end)
 elif ([.[] | select(.needsRebase)] | length) > 0 then
   ([.[] | select(.needsRebase)] | sort_by(.expectedCiSeconds, .number) | .[0]) as $p |
-  {action: "rebase", pr: $p.number, est: $p.expectedCiSeconds}
+  (if ($p.viaLabel // false) then {action: "rebase", pr: $p.number, est: $p.expectedCiSeconds, viaLabel: true}
+   else {action: "rebase", pr: $p.number, est: $p.expectedCiSeconds} end)
 else
   {action: "idle"}
 end'
@@ -574,15 +583,15 @@ def wait_failed:
   rollup_len: $rlen
 }'
 
-# Input: array of PR objects (gh pr list); args: --arg base.
-# Output: dashboard rows for all auto-merge PRs:
+# Input: array of PR objects (gh pr list); args: --arg base, --arg qlabel.
+# Output: dashboard rows for all queued PRs (auto-merge or queue label):
 # bucket = rebase | wait-merge | ci-running | stacked | ignored-red.
 # shellcheck disable=SC2016
 JQ_DASH="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
 ([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
 [ .[]
-  | select(.autoMergeRequest != null and (.isDraft | not))
+  | select(is_queued($qlabel) and (.isDraft | not))
   | . as $pr
   | (ci_state) as $cs
   | (needs_rebase) as $nr
@@ -594,6 +603,7 @@ JQ_DASH="$JQ_DEFS"'
       ci: $cs,
       failed: failed_checks,
       est: ci_est,
+      viaLabel: ((.autoMergeRequest == null) and has_queue_label($qlabel)),
       stackedOn: $st.parent,
       stackedReason: $st.reason,
       bucket: (if $st.stacked then "stacked"
@@ -621,7 +631,7 @@ scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes 
     fi
     prs=$(ghw pr list --state open --limit 100 \
         --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
-    printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --argjson skip "$skip_json" "$jqprog"
+    printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$jqprog"
 }
 
 cmd_scan() {
@@ -669,9 +679,9 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     fi
     prs=$(ghw pr list --state open --limit 100 \
         --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
-    scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
+    scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     dec=$(printf '%s' "$scan" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
-    dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" "$JQ_DASH" 2>/dev/null || echo '[]')
+    dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" "$JQ_DASH" 2>/dev/null || echo '[]')
     works='[]'
     if [ -d "$STATE_DIR/work" ]; then
         for w in "$STATE_DIR/work"/*/; do
@@ -2098,7 +2108,7 @@ cmd_selftest() {
         "1500" "$(jq "$JQ_EST" <<<"$(jq '.[11]' <<<"$fx")")"
 
     local scan
-    scan=$(jq --arg owner SkipLabs --arg base main --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx")
+    scan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx")
     check "scan keeps green+auto-merge PRs incl. forks with maintainer edits (red/no-auto/draft/labelled/pending/fork-no-mcm dropped)" \
         "[1,6,2,8,7]" "$(jq -c '[.[].number]' <<<"$scan")"
     check "scan sorts up-to-date first, then fastest expected CI (300s #6, 600s #2, 900s fork #8, 1500s #7)" \
@@ -2109,7 +2119,7 @@ cmd_selftest() {
         "true|https://github.com/someone-else/skip.git" \
         "$(jq -r '[.[] | select(.number == 8) | (.fork|tostring) + "|" + .headRepoUrl] | .[0]' <<<"$scan")"
     check "fork PR without maintainer edits is never considered" \
-        "[]" "$(jq --arg owner SkipLabs --arg base main --argjson skip '[]' "$JQ_SCAN" <<<"$(jq '[.[12]]' <<<"$fx")" | jq -c .)"
+        "[]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$(jq '[.[12]]' <<<"$fx")" | jq -c .)"
 
     # stacked PR detection: non-main base or "Stacked on #N" where #N is open -> deferred;
     # "Stacked on #999" where #999 is not open (already merged) -> eligible
@@ -2134,7 +2144,36 @@ cmd_selftest() {
        statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: setup", state: "SUCCESS"}], files: []}
     ]' <<<"$fx")
     check "scan defers stacked PRs (non-main base #20 and open parent #21) but keeps #22 whose parent #999 merged" \
-        "[1,6,2,22,8,7]" "$(jq --arg owner SkipLabs --arg base main --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx_stacked" | jq -c '[.[].number]')"
+        "[1,6,2,22,8,7]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx_stacked" | jq -c '[.[].number]')"
+
+    # merge-queue label: PRs without autoMergeRequest but with merge-queue label are considered
+    local fx_qlabel qscan
+    fx_qlabel='[
+      {"number": 40, "title": "label clean", "baseRefName": "main", "headRefName": "q40",
+       "author": {"login": "x"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [{"name": "merge-queue"}], "isDraft": false, "autoMergeRequest": null, "maintainerCanModify": true,
+       "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "headRefOid": "q40",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}], "files": []},
+      {"number": 41, "title": "label behind", "baseRefName": "main", "headRefName": "q41",
+       "author": {"login": "x"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [{"name": "merge-queue"}], "isDraft": false, "autoMergeRequest": null, "maintainerCanModify": true,
+       "mergeStateStatus": "BEHIND", "mergeable": "MERGEABLE", "headRefOid": "q41",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}], "files": []},
+      {"number": 42, "title": "label stacked on #40", "baseRefName": "q40", "headRefName": "q42",
+       "author": {"login": "x"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [{"name": "merge-queue"}], "isDraft": false, "autoMergeRequest": null, "maintainerCanModify": true,
+       "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "headRefOid": "q42",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}], "files": []}
+    ]'
+    qscan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$fx_qlabel")
+    check "queue label: scan includes clean #40 and behind #41, defers stacked #42" \
+        "[40,41]" "$(jq -c '[.[].number]' <<<"$qscan")"
+    check "queue label: pick flags viaLabel on up-to-date PR (#40)" \
+        '{"action":"wait","pr":40,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$qscan")"
+    check "queue label: pick flags viaLabel on behind PR (#41)" \
+        '{"action":"rebase","pr":41,"est":600,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$(jq 'map(select(.number != 40))' <<<"$qscan")")"
+    check "queue label: board shows clean #40, behind #41, and stacked #42" \
+        "40:wait-merge,41:rebase,42:stacked" "$(jq --arg base main --arg qlabel merge-queue "$JQ_DASH" <<<"$fx_qlabel" | jq -r '[.[] | "\(.number):\(.bucket)"] | sort | join(",")')"
 
     check "pick: up-to-date green PR wins (wait for merge before any rebase)" \
         '{"action":"wait","pr":1}' "$(jq -c "$JQ_PICK" <<<"$scan")"
@@ -2160,7 +2199,7 @@ cmd_selftest() {
        statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}], files: []}
     ]' <<<"$fx")
     check "startup inflight: selects only auto-merge + up-to-date + pending CI PR (#30, ignoring BEHIND #10 / no-auto #31 / non-main #32)" \
-        "[30]" "$(jq --arg owner SkipLabs --arg base main --argjson skip '["do-not-merge"]' "$JQ_INFLIGHT" <<<"$fx_inflight" | jq -c '[.[].number]')"
+        "[30]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_INFLIGHT" <<<"$fx_inflight" | jq -c '[.[].number]')"
 
     # wait evaluation: post-push lag guards against stale DIRTY / stale CI failure
     local w_old_dirty w_new_dirty w_old_fail w_new_fail w_new_behind w_merged
@@ -2190,18 +2229,18 @@ cmd_selftest() {
         "stale" "$(jq -r --arg head newsha --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_old_dirty")"
 
     check "scan-red keeps only red-CI auto-merge PRs (fixture #3)" \
-        "[3]" "$(jq --arg owner SkipLabs --arg base main --argjson skip '["do-not-merge"]' "$JQ_SCAN_RED" <<<"$fx" | jq -c '[.[].number]')"
+        "[3]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN_RED" <<<"$fx" | jq -c '[.[].number]')"
     check "scan-red marks the failing checks" \
-        '["ci/circleci: compiler","actionlint"]' "$(jq --arg owner SkipLabs --arg base main --argjson skip '[]' "$JQ_SCAN_RED" <<<"$fx" | jq -c '.[0].failed_checks')"
+        '["ci/circleci: compiler","actionlint"]' "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN_RED" <<<"$fx" | jq -c '.[0].failed_checks')"
     check "scan-red-noauto also selects red PRs without auto-merge" \
-        "[99]" "$(jq --arg owner SkipLabs --arg base main --argjson skip '[]' "$JQ_SCAN_RED_NOAUTO" <<<"$(jq '. + [{number: 99, title: "red no-auto", headRefName: "x", headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false, autoMergeRequest: null, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE", statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "FAILURE"}], files: []}]' <<<"$fx")" | jq -c '[.[].number]')"
+        "[99]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN_RED_NOAUTO" <<<"$(jq '. + [{number: 99, title: "red no-auto", headRefName: "x", headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false, autoMergeRequest: null, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE", statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "FAILURE"}], files: []}]' <<<"$fx")" | jq -c '[.[].number]')"
 
     check "board: buckets (rebase first by est, then wait-merge, ci-running, ignored-red)" \
         "6,13,2,9,8,7,1,11,10,12,3|rebase,rebase,rebase,rebase,rebase,rebase,wait-merge,ci-running,ci-running,ci-running,ignored-red" \
-        "$(jq --arg base main "$JQ_DASH" <<<"$fx" | jq -r '[.[] | {n: .number, b: .bucket}] | ([.[].n] | join(",")) + "|" + ([.[].b] | join(","))')"
+        "$(jq --arg base main --arg qlabel merge-queue "$JQ_DASH" <<<"$fx" | jq -r '[.[] | {n: .number, b: .bucket}] | ([.[].n] | join(",")) + "|" + ([.[].b] | join(","))')"
     check "board: stacked PRs land in dedicated stacked bucket with parent reason" \
         "20:stacked:base=#2,21:stacked:stacked-on=#2,22:rebase:" \
-        "$(jq --arg base main "$JQ_DASH" <<<"$fx_stacked" | jq -r '[.[] | select(.number >= 20) | "\(.number):\(.bucket):\(.stackedReason // "")"] | sort | join(",")')"
+        "$(jq --arg base main --arg qlabel merge-queue "$JQ_DASH" <<<"$fx_stacked" | jq -r '[.[] | select(.number >= 20) | "\(.number):\(.bucket):\(.stackedReason // "")"] | sort | join(",")')"
 
     # MERGE_BOT_PATH_EST override: rebuild with a custom path_est body, check
     # it is honored, then restore the environment-derived defs.
