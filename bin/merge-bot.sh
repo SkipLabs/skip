@@ -116,6 +116,11 @@
 #                        references/*.md briefs (MERGE_BOT_AGENT_CMD)
 #   --skip-labels A,B    Ignore PRs carrying any of these labels
 #                        (MERGE_BOT_SKIP_LABELS)
+#   MERGE_BOT_QUEUE_LABEL    Opt-in label that queues a PR without GitHub
+#                            auto-merge (default: merge-queue; maintainers only).
+#                            Green+up-to-date labeled PRs are merged directly;
+#                            behind labeled PRs are promoted to auto-merge and
+#                            unlabeled before rebasing.
 #   MERGE_BOT_PATH_EST       jq body overriding the changed-paths CI heuristic
 #                            (path_est; $p = changed file paths -> seconds),
 #                            for repos reusing this script
