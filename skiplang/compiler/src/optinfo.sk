@@ -224,7 +224,6 @@ mutable class .OptimizerInfo{
     func: (SClass, SFunctionID, FunSuperpositionID, FunSuperpositionID) -> Bool,
     classReader: ?mutable ClassInputs.Reader = None(),
   ): Bool {
-    pos = call.pos;
     objType = this.getInstr(call.obj()).typ;
 
     this.f.superpositions.all(sposn -> {
@@ -234,9 +233,14 @@ mutable class .OptimizerInfo{
         objType.typeInSuperposition(sposn),
         env,
         sc -> {
-          code = sc.getMethod(call.method, methodSuperposition, pos);
-          callee = FunSuperpositionID(sc.superposition, methodSuperposition);
-          func(sc, code, sposn, callee)
+          sc.methods.maybeGet(
+            MethodKey(call.method, methodSuperposition),
+          ) match {
+          | Some(code) ->
+            callee = FunSuperpositionID(sc.superposition, methodSuperposition);
+            func(sc, code, sposn, callee)
+          | None() -> true
+          }
         },
         classReader,
       )
