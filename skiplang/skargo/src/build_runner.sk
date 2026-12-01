@@ -106,9 +106,9 @@ mutable class BuildRunner(
   host_layout: Layout,
   target_layout: Layout,
   fingerprint_dir: String,
-  hashes: Map<Unit, Int>,
+  hashes: Map<Unit, UInt128>,
   skc_identity: String,
-  fingerprints: mutable Map<Unit, Int> = mutable Map[],
+  fingerprints: mutable Map<Unit, UInt128> = mutable Map[],
   build_script_outputs: mutable Map<Unit, BuildScriptOutput> = mutable Map[],
   mutable checking: Bool = false,
   // Lib units whose .sklib at least one compiled unit links against via
@@ -176,14 +176,12 @@ mutable class BuildRunner(
     if (!FileSystem.exists(fingerprint_file)) {
       return true
     };
-    old_fingerprint = Chars.hexDigitsToInt(
-      FileSystem.readTextFile(fingerprint_file),
-    );
+    old_fingerprint = FileSystem.readTextFile(fingerprint_file).trim();
 
-    (this.fingerprint_for(unit) != old_fingerprint)
+    (this.fingerprint_for(unit).toStringHex() != old_fingerprint)
   }
 
-  private mutable fun fingerprint_for(unit: Unit): Int {
+  private mutable fun fingerprint_for(unit: Unit): UInt128 {
     if (!this.fingerprints.containsKey(unit)) {
       srcs = unit.target.srcs;
       run_build_script =
@@ -197,52 +195,19 @@ mutable class BuildRunner(
       if (merged_lib) {
         unit.pkg.manifest.test_target().each(t -> !srcs = srcs.concat(t.srcs));
       };
-      this.fingerprints![unit] = (
-        // Default compiler flags can change without a source or profile edit.
-        // Rebuild artifacts produced with the previous profile policy too.
-        skc_profile_options(unit.profile),
-        // Explicit options must invalidate artifacts even when every source
-        // timestamp is unchanged. They are applied to every compiler command.
-        this.bctx.build_config.skc_extra_options,
-        // The compiler's own identity, so pointing a different skc at an
-        // existing target dir rebuilds instead of silently reusing artifacts
-        // produced by another compiler (#1500).
-        this.skc_identity,
-        srcs
-          .map(f ->
-            (
-              f,
-              FileSystem.getLastModificationTime(Path.join(unit.pkg.root(), f)),
-            )
-          )
-          .collect(Array),
-        this.bctx.unit_graph[unit].map(dep -> this.fingerprint_for(dep)),
-        // In merged mode, the generated dispatcher is derived from the
-        // manifest's bin/test target list, so a manifest edit must rebuild the
-        // lib even when no source file changed.
-        if (merged_lib) {
-          Some(FileSystem.getLastModificationTime(unit.pkg.manifest_path))
-        } else {
-          None()
-        },
-        if (run_build_script) {
-          dep_file = this.fingerprint_dep_file_for(unit);
-          declared = if (FileSystem.exists(dep_file)) {
-            FileSystem.readTextFile(dep_file)
-              .split("\n")
-              .filter(f -> !f.isEmpty())
-              .collect(Array)
-          } else {
-            Array[]
-          };
-          watched = if (declared.isEmpty()) {
-            // With no explicit dependencies, a build script may read any
-            // source in its package.
-            unit.pkg.manifest.targets.flatMap(t -> t.srcs)
-          } else {
-            declared
-          };
-          watched
+      this.fingerprints![unit] = hash128(
+        (
+          // Default compiler flags can change without a source or profile edit.
+          // Rebuild artifacts produced with the previous profile policy too.
+          skc_profile_options(unit.profile),
+          // Explicit options must invalidate artifacts even when every source
+          // timestamp is unchanged. They are applied to every compiler command.
+          this.bctx.build_config.skc_extra_options,
+          // The compiler's own identity, so pointing a different skc at an
+          // existing target dir rebuilds instead of silently reusing artifacts
+          // produced by another compiler (#1500).
+          this.skc_identity,
+          srcs
             .map(f ->
               (
                 f,
@@ -251,23 +216,60 @@ mutable class BuildRunner(
                 ),
               )
             )
-            .collect(Array)
-        } else {
-          Array[]
-        },
-        if (run_build_script && unit.pkg == this.bctx.ws.package) {
-          // Root build scripts commonly embed the repository revision.
-          // HEAD can change even when no package source file does.
-          System.subprocess(
-            Array["git", "-C", unit.pkg.root(), "rev-parse", "HEAD"],
-          ) match {
-          | Success(p) -> Some(p.stdout.trim())
-          | Failure(_) -> None()
-          }
-        } else {
-          None()
-        },
-      ).hash()
+            .collect(Array),
+          this.bctx.unit_graph[unit].map(dep -> this.fingerprint_for(dep)),
+          // In merged mode, the generated dispatcher is derived from the
+          // manifest's bin/test target list, so a manifest edit must rebuild the
+          // lib even when no source file changed.
+          if (merged_lib) {
+            Some(FileSystem.getLastModificationTime(unit.pkg.manifest_path))
+          } else {
+            None()
+          },
+          if (run_build_script) {
+            dep_file = this.fingerprint_dep_file_for(unit);
+            declared = if (FileSystem.exists(dep_file)) {
+              FileSystem.readTextFile(dep_file)
+                .split("\n")
+                .filter(f -> !f.isEmpty())
+                .collect(Array)
+            } else {
+              Array[]
+            };
+            watched = if (declared.isEmpty()) {
+              // With no explicit dependencies, a build script may read any
+              // source in its package.
+              unit.pkg.manifest.targets.flatMap(t -> t.srcs)
+            } else {
+              declared
+            };
+            watched
+              .map(f ->
+                (
+                  f,
+                  FileSystem.getLastModificationTime(
+                    Path.join(unit.pkg.root(), f),
+                  ),
+                )
+              )
+              .collect(Array)
+          } else {
+            Array[]
+          },
+          if (run_build_script && unit.pkg == this.bctx.ws.package) {
+            // Root build scripts commonly embed the repository revision.
+            // HEAD can change even when no package source file does.
+            System.subprocess(
+              Array["git", "-C", unit.pkg.root(), "rev-parse", "HEAD"],
+            ) match {
+            | Success(p) -> Some(p.stdout.trim())
+            | Failure(_) -> None()
+            }
+          } else {
+            None()
+          },
+        ),
+      )
     };
 
     this.fingerprints[unit]
@@ -1350,8 +1352,8 @@ private fun skc_profile_options(
 private fun hash_of(
   unit: Unit,
   bctx: BuildContext,
-  out: mutable Map<Unit, Int>,
-): Int {
+  out: mutable Map<Unit, UInt128>,
+): UInt128 {
   if (!out.containsKey(unit)) {
     dep_hashes = mutable Vector[];
     for (dep in bctx.unit_graph[unit]) {
@@ -1377,20 +1379,22 @@ private fun hash_of(
 // package and as a dependency must not share an `.sklib`.
 private fun compute_hash(
   unit: Unit,
-  dep_hashes: Array<Int>,
+  dep_hashes: Array<UInt128>,
   merged: Bool,
-): Int {
-  (
-    unit.pkg.manifest.package_id,
-    dep_hashes,
-    unit.profile,
-    unit.arch,
-    unit.mode,
-    unit.target.name,
-    unit.target.kind,
-    unit.build_opts,
-    merged,
-  ).hash()
+): UInt128 {
+  hash128(
+    (
+      unit.pkg.manifest.package_id,
+      dep_hashes,
+      unit.profile,
+      unit.arch,
+      unit.mode,
+      unit.target.name,
+      unit.target.kind,
+      unit.build_opts,
+      merged,
+    ),
+  )
 }
 
 private fun dirname(path: String): String {
