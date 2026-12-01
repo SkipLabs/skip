@@ -78,17 +78,26 @@ function lineNumberAt(text: string, index: number): number {
   return line;
 }
 
+interface LeadingComments {
+  readonly internal: string;
+  readonly jsdoc: string;
+}
+
 /**
- * Extract the contiguous comment block(s) immediately preceding `declIndex` in
- * `sourceText` (walking backward across blank lines, `// ...` lines, and
- * block comments; stopping as soon as any non-comment code is reached).
- * @returns The concatenated leading comment text.
+ * Extract the contiguous comment blocks immediately preceding `declIndex` in
+ * `sourceText`, separating internal comments (`// ...` and non-JSDoc
+ * `/* ... *\/`) from user-visible JSDoc (`/** ... *\/`) docstrings.
+ * @returns Separate internal-comment and JSDoc strings.
  */
-function leadingCommentText(sourceText: string, declIndex: number): string {
+function leadingComments(
+  sourceText: string,
+  declIndex: number,
+): LeadingComments {
   // Move to the start of the declaration's line.
   const lineStart = sourceText.lastIndexOf("\n", declIndex - 1) + 1;
   let pos = lineStart;
-  const chunks: string[] = [];
+  const internalChunks: string[] = [];
+  const jsdocChunks: string[] = [];
 
   while (pos > 0) {
     // Skip trailing whitespace/newlines before `pos`.
@@ -106,7 +115,12 @@ function leadingCommentText(sourceText: string, declIndex: number): string {
     ) {
       const start = sourceText.lastIndexOf("/*", end - 2);
       if (start === -1) break;
-      chunks.unshift(sourceText.slice(start, end));
+      const block = sourceText.slice(start, end);
+      if (block.startsWith("/**") && !block.startsWith("/***")) {
+        jsdocChunks.unshift(block);
+      } else {
+        internalChunks.unshift(block);
+      }
       pos = start;
       continue;
     }
@@ -115,7 +129,7 @@ function leadingCommentText(sourceText: string, declIndex: number): string {
     const prevLineStart = sourceText.lastIndexOf("\n", end - 1) + 1;
     const lineText = sourceText.slice(prevLineStart, end);
     if (/^\s*\/\//.test(lineText)) {
-      chunks.unshift(lineText);
+      internalChunks.unshift(lineText);
       pos = prevLineStart;
       continue;
     }
@@ -124,7 +138,10 @@ function leadingCommentText(sourceText: string, declIndex: number): string {
     break;
   }
 
-  return chunks.join("\n");
+  return {
+    internal: internalChunks.join("\n"),
+    jsdoc: jsdocChunks.join("\n"),
+  };
 }
 
 function findTopLevelDeclarationOffset(stripped: string, name: string): number {
@@ -212,8 +229,10 @@ function findInterfaceMemberOffset(
 
 /**
  * Audit `sourceText` to verify that every declaration listed in `declarations`
- * exists and has an immediately preceding comment block containing `INVARIANT:`.
- * @returns Error messages (empty when all invariants are documented).
+ * exists, carries an internal `// INVARIANT:` comment immediately preceding
+ * it, and does not place `INVARIANT:` inside a user-visible `/** ... *\/`
+ * JSDoc docstring (which would leak into emitted `.d.ts` and TypeDoc API docs).
+ * @returns Error messages (empty when all invariants are documented properly).
  */
 export function auditInvariants(
   filePath: string,
@@ -222,6 +241,18 @@ export function auditInvariants(
 ): string[] {
   const errors: string[] = [];
   const stripped = stripCommentsAndStrings(sourceText);
+
+  // Reject any `INVARIANT:` leaking into user-visible `/** ... */` JSDoc blocks.
+  const jsdocRe = /\/\*\*(?!\*)[\s\S]*?\*\//g;
+  let jsdocMatch: RegExpExecArray | null;
+  while ((jsdocMatch = jsdocRe.exec(sourceText)) !== null) {
+    if (/\bINVARIANT:/.test(jsdocMatch[0])) {
+      const line = lineNumberAt(sourceText, jsdocMatch.index);
+      errors.push(
+        `${filePath}:${line}: \`INVARIANT:\` must be an internal \`//\` comment, not inside a user-visible \`/** ... */\` JSDoc docstring`,
+      );
+    }
+  }
 
   for (const decl of declarations) {
     let offset: number;
@@ -243,11 +274,11 @@ export function auditInvariants(
       continue;
     }
 
-    const comment = leadingCommentText(sourceText, offset);
-    if (!/\bINVARIANT:/.test(comment)) {
+    const { internal } = leadingComments(sourceText, offset);
+    if (!/\bINVARIANT:/.test(internal)) {
       const line = lineNumberAt(sourceText, offset);
       errors.push(
-        `${filePath}:${line}: soundness-critical declaration \`${decl}\` is missing an inline \`INVARIANT:\` comment`,
+        `${filePath}:${line}: soundness-critical declaration \`${decl}\` is missing an internal \`// INVARIANT:\` comment`,
       );
     }
   }

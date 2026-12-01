@@ -166,18 +166,14 @@ export function asLeader<
   };
 }
 
-/**
- * Keys of `T` whose values are definitely eager collections.
- *
- * INVARIANT: The `[T[K]] extends [never]` guard prevents `never`-valued index
- * signatures (such as `Record<string, never>`) from classifying `string` as an
- * eager key, since `never extends AbstractEagerCollection` holds vacuously.
- *
- * Keys whose value type is a union of eager and lazy collections (e.g.
- * `SharedCollections`) or optional (`| undefined`) do not satisfy
- * `extends AbstractEagerCollection` and are excluded from both `EagerKeys` and
- * `LazyKeys`.
- */
+// Keys of `T` whose values are definitely eager collections.
+// INVARIANT: The `[T[K]] extends [never]` guard prevents `never`-valued index
+// signatures (such as `Record<string, never>`) from classifying `string` as an
+// eager key, since `never extends AbstractEagerCollection` holds vacuously.
+// Keys whose value type is a union of eager and lazy collections (e.g.
+// `SharedCollections`) or optional (`| undefined`) do not satisfy
+// `extends AbstractEagerCollection` and are excluded from both `EagerKeys` and
+// `LazyKeys`.
 type EagerKeys<T> = {
   [K in keyof T & string]: [T[K]] extends [never]
     ? never
@@ -186,13 +182,10 @@ type EagerKeys<T> = {
       : never;
 }[keyof T & string];
 
-/**
- * Keys of `T` whose values are definitely lazy collections.
- *
- * INVARIANT: Guarded against `never` (e.g. `Record<string, never>`) for the
- * same reason as `EagerKeys`; union eager/lazy or optional keys are similarly
- * excluded.
- */
+// Keys of `T` whose values are definitely lazy collections.
+// INVARIANT: Guarded against `never` (e.g. `Record<string, never>`) for the
+// same reason as `EagerKeys`; union eager/lazy or optional keys are similarly
+// excluded.
 type LazyKeys<T> = {
   [K in keyof T & string]: [T[K]] extends [never]
     ? never
@@ -213,22 +206,17 @@ type FollowerLazies<ResourceInputs> = [LazyKeys<ResourceInputs>] extends [never]
       };
     };
 
-/**
- * INVARIANT: Module-private uninhabited `unique symbol` attached to
- * `FollowerCoverage`'s error sentinel so callers cannot bypass the
- * missing-collections check by supplying a dummy `missingEagerCollections`
- * property.
- */
+// INVARIANT: Module-private uninhabited `unique symbol` attached to
+// `FollowerCoverage`'s error sentinel so callers cannot bypass the
+// missing-collections check by supplying a dummy `missingEagerCollections`
+// property.
 declare const _missingEagerCollectionsBrand: unique symbol;
 
-/**
- * Static exhaustiveness check for `asFollower`'s `collections`.
- *
- * INVARIANT: When some eager key of `ResourceInputs` is missing from `Eager`,
- * requires a property whose type names the missing keys inside an uninhabited
- * branded tuple (`_missingEagerCollectionsBrand`), so the call fails to
- * type-check with an error listing them and no cast-free value can satisfy it.
- */
+// Static exhaustiveness check for `asFollower`'s `collections`.
+// INVARIANT: When some eager key of `ResourceInputs` is missing from `Eager`,
+// requires a property whose type names the missing keys inside an uninhabited
+// branded tuple (`_missingEagerCollectionsBrand`), so the call fails to
+// type-check with an error listing them and no cast-free value can satisfy it.
 type FollowerCoverage<ResourceInputs, Eager extends readonly string[]> = [
   Exclude<EagerKeys<ResourceInputs>, Eager[number]>,
 ] extends [never]

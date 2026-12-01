@@ -3,12 +3,12 @@ import { describe, it } from "node:test";
 import { auditInvariants } from "./check-invariants.ts";
 
 void describe("auditInvariants", () => {
-  void it("accepts JSDoc and line-comment INVARIANT annotations on top-level and interface declarations", () => {
+  void it("accepts internal // INVARIANT: comments on top-level and interface declarations", () => {
     const src = `
       /**
-       * Nominal base.
-       * INVARIANT: Real Symbol brand + sealed constructor.
+       * Nominal base (user-facing JSDoc).
        */
+      // INVARIANT: Real Symbol brand + sealed constructor.
       export abstract class AbstractEagerCollection {}
 
       export interface Mapper<K1, V1, K2, V2> {
@@ -32,6 +32,23 @@ void describe("auditInvariants", () => {
     );
   });
 
+  void it("rejects INVARIANT placed inside user-visible JSDoc docstrings", () => {
+    const src = `
+      /**
+       * Nominal base.
+       * INVARIANT: Should not leak into TypeDoc or emitted .d.ts.
+       */
+      export abstract class AbstractEagerCollection {}
+    `;
+    const errors = auditInvariants("api.ts", src, ["AbstractEagerCollection"]);
+    assert.equal(errors.length, 2);
+    assert.match(errors[0]!, /must be an internal `\/\/` comment/);
+    assert.match(
+      errors[1]!,
+      /AbstractEagerCollection.*missing an internal `\/\/ INVARIANT:`/,
+    );
+  });
+
   void it("rejects declarations whose INVARIANT comment was removed", () => {
     const src = `
       /** Nominal base without invariant tag. */
@@ -48,11 +65,11 @@ void describe("auditInvariants", () => {
     assert.equal(errors.length, 2);
     assert.match(
       errors[0]!,
-      /AbstractEagerCollection.*missing an inline `INVARIANT:`/,
+      /AbstractEagerCollection.*missing an internal `\/\/ INVARIANT:`/,
     );
     assert.match(
       errors[1]!,
-      /Mapper\.mapEntry.*missing an inline `INVARIANT:`/,
+      /Mapper\.mapEntry.*missing an internal `\/\/ INVARIANT:`/,
     );
   });
 
@@ -65,7 +82,7 @@ void describe("auditInvariants", () => {
     `;
     const errors = auditInvariants("api.ts", src, ["Foo", "Bar"]);
     assert.equal(errors.length, 1);
-    assert.match(errors[0]!, /Bar.*missing an inline `INVARIANT:`/);
+    assert.match(errors[0]!, /Bar.*missing an internal `\/\/ INVARIANT:`/);
   });
 
   void it("reports missing declarations explicitly", () => {
