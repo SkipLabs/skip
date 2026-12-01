@@ -305,6 +305,13 @@ jobs:
               find build -type f -exec touch {} +
               find build -maxdepth 1 -name '*.a' -exec touch {} +
             fi
+            # On a stage0 cache hit, Makefile's build/libbacktrace.a rule does
+            # not run, so re-stage it where prelude/build.sk expects it (for
+            # stage1 and for downstream workspace consumers).
+            if [ -f build/libbacktrace.a ]; then
+              mkdir -p ../prelude/build
+              cp -p build/libbacktrace.a ../prelude/build/libbacktrace.a
+            fi
             if [ -f stage0/bin/skc ]; then touch stage0/bin/skc; fi
             if [ -d stage0/lib ]; then
               find stage0/lib -type f -exec touch {} +
@@ -352,6 +359,9 @@ jobs:
       # compiler for archive compatibility.
       # stage0/{bin,lib} is the toolchain the images ship; jobs with
       # candidate_toolchain install it (see use-candidate-toolchain).
+      # prelude/build/libbacktrace.a lets compiler-tests and skargo (which attach
+      # at `.` and build non-PIC host binaries) skip re-running libbacktrace's
+      # configure+make in prelude/build.sk (#1955, #1961).
       - persist_to_workspace:
           root: .
           paths:
@@ -361,6 +371,7 @@ jobs:
             - skiplang/compiler/stage0/bin
             - skiplang/compiler/stage0/lib/*.a
             - skiplang/compiler/stage0/lib/*.sklib
+            - skiplang/prelude/build/libbacktrace.a
 
   # The language suite, on the compiler job's stage1 build. It runs beside the
   # other jobs that wait for that build (skargo, backend-regressions) instead
