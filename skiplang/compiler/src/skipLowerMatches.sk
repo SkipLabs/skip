@@ -117,18 +117,32 @@ class Row{
 }
 
 /* A Row whose leftmost column has been head-expanded into an AtomicPattern
- * (guaranteed not PatOr), while tail columns may still contain PatOr. */
+ * (guaranteed not PatOr), while tail columns may still contain PatOr.
+ * `headInits` holds binding initializers peeled from PatOr alternatives in
+ * column 0 so `compileSub` can emit them eagerly on the constructor branch
+ * (preserving DAG sharing in `memoTable` across binding alternatives). */
 class ExpandedRow{
   actionId: O.Name,
   inits: Array<O.Stmt>,
+  headInits: Array<O.Stmt>,
   head: AtomicPattern,
   tail: Array<StrippedPattern>,
   guard: ?O.Stmt,
 } {
+  fun mergedInits(): Array<O.Stmt> {
+    if (this.headInits.isEmpty()) {
+      this.inits
+    } else if (this.inits.isEmpty()) {
+      this.headInits
+    } else {
+      this.inits.concat(this.headInits)
+    }
+  }
+
   fun toRow(): Row {
     Row{
       actionId => this.actionId,
-      inits => this.inits,
+      inits => this.mergedInits(),
       patterns => Array[(this.head : StrippedPattern)].concat(this.tail),
       guard => this.guard,
     }
@@ -137,7 +151,7 @@ class ExpandedRow{
   fun toTailRow(): Row {
     Row{
       actionId => this.actionId,
-      inits => this.inits,
+      inits => this.mergedInits(),
       patterns => this.tail,
       guard => this.guard,
     }
@@ -145,6 +159,17 @@ class ExpandedRow{
 
   fun isAllWildcards(): Bool {
     this.head.isWildcard() && this.tail.all(p ~> p.isWildcard())
+  }
+}
+
+/* True iff matching `p`'s top constructor guarantees all casts in `headInits`
+ * are safe without testing nested sub-patterns first. */
+fun isFlatAtomic(p: AtomicPattern): Bool {
+  p.pat match {
+  | PatAll()
+  | PatLiteral _ ->
+    true
+  | PatType(_, _, params) -> params.values().all(pp -> pp.pat.isWildcard())
   }
 }
 
@@ -416,6 +441,7 @@ fun defaultMatrix(rows: List<ExpandedRow>): List<Row> {
 fun expandOrHead(
   actionId: O.Name,
   inits: Array<O.Stmt>,
+  headInits: Array<O.Stmt>,
   head: StrippedPattern,
   tail: Array<StrippedPattern>,
   guard: ?O.Stmt,
@@ -425,13 +451,14 @@ fun expandOrHead(
     List::createFromItems(alts)
       .map(alt -> {
         (altPat, altInits) = alt;
-        expandOrHead(
-          actionId,
-          if (altInits.isEmpty()) inits else inits.concat(altInits),
-          altPat,
-          tail,
-          guard,
-        )
+        nextHeadInits = if (altInits.isEmpty()) {
+          headInits
+        } else if (headInits.isEmpty()) {
+          altInits
+        } else {
+          headInits.concat(altInits)
+        };
+        expandOrHead(actionId, inits, nextHeadInits, altPat, tail, guard)
       })
       .flatten()
   | atomic @ AtomicPattern_ _ ->
@@ -439,6 +466,7 @@ fun expandOrHead(
       ExpandedRow{
         actionId,
         inits,
+        headInits,
         head => PatternNode(head.ty, head.pos, atomic),
         tail,
         guard,
@@ -454,6 +482,7 @@ fun expandOrRows(rows: List<Row>): List<ExpandedRow> {
       expandOrHead(
         r.actionId,
         r.inits,
+        Array[],
         r.patterns[0],
         r.patterns.drop(1),
         r.guard,
@@ -737,24 +766,40 @@ mutable class MatchCompiler(
     context: mutable SKStore.Context,
     con: AtomicPattern,
     r: ExpandedRow,
-  ): ?Row {
+  ): ?(Row, Array<O.Stmt>) {
     restPatsIter = () ~> r.tail.iterator();
-    restRow = () ~> r.toTailRow();
+    (rowInits, eagerInits) = if (
+      !r.headInits.isEmpty() &&
+      isFlatAtomic(r.head)
+    ) {
+      (r.inits, r.headInits)
+    } else {
+      (r.mergedInits(), Array[])
+    };
     makeRow = patterns ->
-      Row{actionId => r.actionId, inits => r.inits, patterns, guard => r.guard};
+      (
+        Row{
+          actionId => r.actionId,
+          inits => rowInits,
+          patterns,
+          guard => r.guard,
+        },
+        eagerInits,
+      );
     (con.pat, r.head.pat) match {
     // incoming wildcard
-    | (PatAll(), PatAll()) -> Some(restRow())
+    | (PatAll(), PatAll()) -> Some(makeRow(r.tail))
     | (PatAll(), _) -> None()
     // incoming literal
-    | (PatLiteral _, PatAll()) -> Some(restRow())
-    | (PatLiteral(lit), PatLiteral(lit2)) if (lit == lit2) -> Some(restRow())
+    | (PatLiteral _, PatAll()) -> Some(makeRow(r.tail))
+    | (PatLiteral(lit), PatLiteral(lit2)) if (lit == lit2) ->
+      Some(makeRow(r.tail))
     | (PatLiteral _, PatLiteral _) -> None()
     | (
       PatLiteral(lit),
       PatType(tid, _, _),
     ) if (tid.name.id == literalType(lit)) ->
-      Some(restRow())
+      Some(makeRow(r.tail))
     | (PatLiteral _, PatType _) -> None()
     // incoming type constructor
     | (PatType(_, _, params), PatAll()) ->
@@ -938,14 +983,46 @@ mutable class MatchCompiler(
     /* Specializing a matrix w.r.t a constructor is just specializing each row
      * of the matrix based on that constructor. Note that specialization of a matrix
      * may very well remove some rows from the matrix. */
-    specRows = rows
+    specPairs = rows
       .map(r -> this.specializeRow(this.context, ctor, r))
       .filterNone();
+    // Eagerly emit headInits for an actionId only when at most one surviving
+    // row in this subproblem carries eager inits for that actionId.
+    eagerCounts = mutable UnorderedMap<String, Int>[];
+    specPairs.each(pair -> {
+      (row, eager) = pair;
+      if (!eager.isEmpty()) {
+        key = row.actionId.id;
+        eagerCounts.set(key, eagerCounts.maybeGet(key).default(0) + 1)
+      }
+    });
+    emittedInits = mutable Vector<O.Stmt>[];
+    specRows = specPairs.map(pair -> {
+      (row, eager) = pair;
+      if (eager.isEmpty()) {
+        row
+      } else if (eagerCounts[row.actionId.id] == 1) {
+        for (st in eager) emittedInits.push(st);
+        row
+      } else {
+        row with {inits => row.inits.concat(eager)}
+      }
+    });
+    wrapEager = (subStmt: O.Stmt) ->
+      if (emittedInits.isEmpty()) {
+        subStmt
+      } else {
+        O.Seq(
+          List::createFromIterator(
+            emittedInits.iterator().concat(Array[subStmt].iterator()),
+          ),
+        )
+      };
     cmat = MemoKey(exprs, specRows);
     this.acc.memoTable.maybeGet(cmat) match {
     | Some(lab) ->
       // If we've already generated that sub-problem, simply jump to it
-      (ctor, O.JumpTo(lab))
+      (ctor, wrapEager(O.JumpTo(lab)))
     | None() ->
       // specRows has replaced leftmost column with 0 or more new
       // columns for subpatterns. Same expansion here in specExprs
@@ -957,7 +1034,7 @@ mutable class MatchCompiler(
        * the label for the sub-problem that we just generated is at the top
        * of current stack of block ids after generation of the sub-problem. */
       this.updateMemoTable(cmat, st);
-      (ctor, from_block_stmt(st))
+      (ctor, wrapEager(from_block_stmt(st)))
     }
   }
 
