@@ -721,8 +721,8 @@ fun param_pattern_fields(
 }
 
 fun match_branch(o: mutable BufferedPrinter.Out, mb: T.Match_branch): void {
-  (pats, maybe_guard, action) = mb;
-  match_patterns(o, pats);
+  (pat, maybe_guard, action) = mb;
+  match_pattern(o, pat);
   maybe_guard.each(
     (e -> {
       o.out(" when {");
@@ -732,14 +732,6 @@ fun match_branch(o: mutable BufferedPrinter.Out, mb: T.Match_branch): void {
   );
   o.out(" => ");
   expr(o, action)
-}
-
-fun match_patterns(
-  o: mutable BufferedPrinter.Out,
-  pats: List<T.Pattern>,
-): void {
-  // sk_list_iter(pats, pat -> match_pattern(o, pat))
-  BufferedPrinter.list_sep(" | ", (o, pat) -> match_pattern(o, pat), o, pats);
 }
 
 fun match_pattern(o: mutable BufferedPrinter.Out, p: T.Pattern): void {

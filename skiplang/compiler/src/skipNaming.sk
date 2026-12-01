@@ -982,12 +982,9 @@ fun check_locals_match_branch(
   bound: Bound,
   mb: N.Match_branch,
 ): (Free, Bool, N.Match_branch) {
-  (pats, maybe_guard, e) = mb;
-  (pathd, pattl) = pats match {
-  | List.Nil() -> invariant_violation("empty match branch")
-  | List.Cons(x, xs) -> (x, xs)
-  };
-  (!bound, patbound) = check_or_pattern_locals(bound, pathd, pattl);
+  (pat, maybe_guard, e) = mb;
+  patbound = check_locals_pattern(empty_bound, pat);
+  !bound = patbound.m.reduce((b, var, fr) -> b.bind((fr, var)), bound);
   (f1, c1, !maybe_guard) = maybe_guard match {
   | None() -> (empty_free, false, None())
   | Some(mg) ->
@@ -997,7 +994,7 @@ fun check_locals_match_branch(
   (f2, c2, !e) = check_locals(bound, e);
   f = patbound.m.reduce((f, var, fr) -> f.close((fr, var), true), f1.union(f2));
   changed = c1 || c2;
-  (f, changed, if (changed) (pats, maybe_guard, e) else mb)
+  (f, changed, if (changed) (pat, maybe_guard, e) else mb)
 }
 
 fun check_locals_pattern(bound: Bound, pat: N.Pattern): Bound {
@@ -3571,9 +3568,7 @@ fun desugar_bind(
     });
     N.Match(
       rvalue1,
-      List[
-        (List[(pos, N.tuple_pattern(context, pos, pat_vars))], None(), action),
-      ],
+      List[((pos, N.tuple_pattern(context, pos, pat_vars)), None(), action)],
     )
   /*
     name = rv
@@ -3953,7 +3948,7 @@ fun expandForEachMacro(
   nfalse = (nfr, N.Literal(A.BoolLiteral(false)));
   assignFlag = (nfr, N.Assign(flagn, nfalse));
   noneAction = (nfr, N.Seq(assignFlag, (nfr, N.Continue())));
-  noneBranch = (List[nonePat], None(), noneAction);
+  noneBranch = (nonePat, None(), noneAction);
   fspats = binding match {
   | A.FEKeyed(k, v, _) ->
     lk = (k.i0, N.Pat_var(k));
@@ -3966,7 +3961,7 @@ fun expandForEachMacro(
   };
   // On Some keep looping
   somePat = pat_type(binFr, N.FOR_SOME, Some(Positional(Array[fspats])));
-  someBranch = (List[somePat], None(), body);
+  someBranch = (somePat, None(), body);
   matchedBody = (body.i0, N.Match(callNext, List[noneBranch, someBranch]));
 
   // main loop body
@@ -4647,9 +4642,9 @@ fun match_branch(
   env: Env,
   mb: A.Match_branch,
 ): N.Match_branch {
-  (pats, maybe_guard, e) = mb;
+  (pat, maybe_guard, e) = mb;
   (
-    patterns(context, acc, env, pats),
+    pattern(context, acc, env, pat),
     maybe_guard.map(ex -> expr(context, acc, env, ex)),
     expr(context, acc, env, e),
   )

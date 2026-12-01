@@ -504,9 +504,9 @@ fun marked_patterns_of_mbl(
 ): (List<(TAst.Pattern, Bool)>, Bool) {
   (has_whens, pats) = mbl.map_foldl(
     ((has_when, acc) -> {
-      (pats, when_expr, _) = acc;
+      (pat, when_expr, _) = acc;
       is_when = when_expr.isSome();
-      ((has_when || is_when), pats.map(pat -> (pat, is_when)))
+      ((has_when || is_when), expand_or_head(pat).map(p -> (p, is_when)))
     }),
     false,
   );
@@ -2693,7 +2693,7 @@ fun check_exhaustive_match_as(
   | e @ Non_exhaustive_match _ ->
     exhaustiveness_err(context, e)
   | Unused_pattern(pos1, _, _) ->
-    pat_ty = mbl.getHead().i0.getHead().i1.i1 match {
+    pat_ty = mbl.getHead().i0.i1.i1 match {
     | TAst.Pat_as((_, (_, t @ TAst.Pat_type _)), _) -> t.castType
     | TAst.Pat_as(inner_pat, _) -> TAstUtils.get_type_of_pattern(inner_pat)
     | _ ->

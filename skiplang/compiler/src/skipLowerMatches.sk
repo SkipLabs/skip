@@ -1097,18 +1097,15 @@ mutable class MatchCompiler(
     actions = Array::fillBy(branches.size(), i -> {
       b = branches[i];
       actionId = this.makeJumpLabel(expr.pos);
-      b.pats.each(p -> {
-        inits = Vector::mcreate();
-        // NOTE: important that we choose the final binding for each name. Why?
-        pat = this.convertPat(expr, bindings, inits, p);
-        r = Row{
-          patterns => Array[pat],
-          inits => Array::createFromItems(inits),
-          guard => b.guard,
-          actionId,
-        };
-        rows.push(r)
-      });
+      inits = Vector::mcreate();
+      pat = this.convertPat(expr, bindings, inits, b.pat);
+      r = Row{
+        patterns => Array[pat],
+        inits => Array::createFromItems(inits),
+        guard => b.guard,
+        actionId,
+      };
+      rows.push(r);
       O.LabeledStmt(actionId, b.action)
     });
     (
