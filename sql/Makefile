@@ -30,7 +30,7 @@ clean:
 
 .PHONY: install-test
 install-test: build
-	cd ts/tests && npx playwright install
+	cd ts/tests && npx playwright install chromium firefox
 
 
 .PHONY: run-test

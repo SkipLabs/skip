@@ -130,6 +130,33 @@ commands:
           paths:
             - sql/target/host/release/skdb
 
+  # Cache Playwright's browser binaries (~/.cache/ms-playwright) across
+  # skdb-wasm runs so `npx playwright install chromium firefox` becomes a
+  # no-op instead of downloading ~375 MiB on every run (#1959). Keyed on the
+  # locked Playwright version and machine arch (not the whole lockfile), so
+  # unrelated npm bumps do not bust it.
+  playwright-cache-restore:
+    description: "Restore Playwright browser binaries (~/.cache/ms-playwright)"
+    steps:
+      - run:
+          name: Snapshot Playwright version for the browser cache key
+          command: |
+            {
+              uname -m
+              jq -er '.packages["node_modules/playwright"].version' package-lock.json
+            } > /tmp/playwright-cache-key
+      - restore_cache:
+          keys:
+            - playwright-v1-{{ checksum "/tmp/playwright-cache-key" }}
+
+  playwright-cache-save:
+    description: "Save Playwright browser binaries; pairs with playwright-cache-restore"
+    steps:
+      - save_cache:
+          key: playwright-v1-{{ checksum "/tmp/playwright-cache-key" }}
+          paths:
+            - ~/.cache/ms-playwright
+
   # Cache the native build products of the skipruntime jobs, so a PR that only
   # changes TypeScript (e.g. #1482) does not rebuild them from scratch:
   #   kind native     build/skipruntime/libskipruntime.so (host build),
@@ -507,12 +534,14 @@ jobs:
       # (sql/ts/tests/service_common.mk), so it shares the skdb job's cache.
       - skdb-bin-cache-restore
       - npm-cache-restore
+      - playwright-cache-restore
       - run:
           name: Run wasm skdb tests
           no_output_timeout: 15m
           command: make test-wasm
       - skdb-bin-cache-save
       - npm-cache-save
+      - playwright-cache-save
       - store_test_results:
           path: ~/test-results
 
