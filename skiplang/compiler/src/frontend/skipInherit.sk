@@ -125,6 +125,7 @@ fun empty_algebraic_(child_str: String, x: A.Pattern_): Bool {
   | A.Pat_as((_, p), _) -> empty_algebraic_(child_str, p)
   | A.Pat_tuple(_) -> invariant_violation("ICE tuple in algebraic")
   | A.Pat_or(pats) -> pats.all(p -> empty_algebraic_(child_str, p.i1))
+  | A.Pat_module(_, _) -> invariant_violation("ICE unexpanded Pat_module")
   }
 }
 
@@ -1527,6 +1528,7 @@ fun replace_inst_pattern(cd: A.Class_def, p: A.Pattern): A.Pattern {
     | A.Pat_tuple(pats) -> A.Pat_tuple(pats.map(kpat))
     | A.Pat_as(pat, n) -> A.Pat_as(kpat(pat), n)
     | A.Pat_or(pats) -> A.Pat_or(pats.map(kpat))
+    | A.Pat_module(m, inner) -> A.Pat_module(m, kpat(inner))
     | A.Pat_var _
     | A.Pat_literal _ ->
       p.i1
@@ -2411,6 +2413,7 @@ fun pattern(subst: SMap<A.Type_>, p: A.Pattern): A.Pattern {
   | A.Pat_tuple(pats) -> A.Pat_tuple(pats.map(pat -> pattern(subst, pat)))
   | A.Pat_as(pat, n) -> A.Pat_as(pattern(subst, pat), n)
   | A.Pat_or(pats) -> A.Pat_or(pats.map(pat -> pattern(subst, pat)))
+  | A.Pat_module(m, inner) -> A.Pat_module(m, pattern(subst, inner))
   | A.Pat_var _
   | A.Pat_literal _ ->
     pat_
