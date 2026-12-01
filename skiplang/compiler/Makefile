@@ -153,25 +153,26 @@ define copy_stage_libstd
 	cp "$$sklib" "$@"
 endef
 
-# skc+skfmt are one grouped (&:) target: a single `skargo build --bins` run.
-# The bins build runs first and alone: its self-compile peaks near the CI
-# job's memory guard, so it must not overlap the other builds, and the skargo
-# build shares its target dir, where concurrent skargo processes would race
-# on the per-unit state.db files (#1581). Once the bins build is done,
-# libstd.sklib is copied from stageN/target and skargo builds in stageN/target.
+# skc+skfmt are one grouped (&:) target: a single `skargo build --bins` run in
+# `stageN/target`, and `stageN/lib/libstd.sklib` copies the `libstd-*.sklib`
+# already compiled there. `stageN/bin/skargo` only needs `stage(N-1)` and gets
+# its own target dir (`stageN/target-skargo`) so it runs concurrently with
+# `stageN/bin/skc` without racing on `state.db` (#1581). It finishes in ~45s
+# while `skc` is still in its early phase, well before `skc` peaks near CI's
+# 14 GiB RSS guard.
 stage1/bin/skc stage1/bin/skfmt &: stage0
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target
 stage1/lib/libstd.sklib: stage1/bin/skc
 	$(call copy_stage_libstd,stage1)
-stage1/bin/skargo: stage0 stage1/bin/skc
-	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target --manifest-path ../skargo/Skargo.toml
+stage1/bin/skargo: stage0
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target-skargo --manifest-path ../skargo/Skargo.toml
 
 stage2/bin/skc stage2/bin/skfmt &: stage1
 	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage2/bin --target-dir stage2/target
 stage2/lib/libstd.sklib: stage2/bin/skc
 	$(call copy_stage_libstd,stage2)
-stage2/bin/skargo: stage1 stage2/bin/skc
-	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage2/bin --target-dir stage2/target --manifest-path ../skargo/Skargo.toml
+stage2/bin/skargo: stage1
+	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage2/bin --target-dir stage2/target-skargo --manifest-path ../skargo/Skargo.toml
 
 # skargo writes the self-hosted IR to stageN/target/host/$(SKARGO_PROFILE)/deps/skc-*.ll,
 # not to stageN/bin/skc.ll, so the old `-diff stage2/bin/skc.ll stage3/bin/skc.ll` silently
@@ -189,8 +190,8 @@ stage3/bin/skc stage3/bin/skfmt &: stage2
 	 fi
 stage3/lib/libstd.sklib: stage3/bin/skc
 	$(call copy_stage_libstd,stage3)
-stage3/bin/skargo: stage2 stage3/bin/skc
-	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage3/bin --target-dir stage3/target --manifest-path ../skargo/Skargo.toml
+stage3/bin/skargo: stage2
+	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage3/bin --target-dir stage3/target-skargo --manifest-path ../skargo/Skargo.toml
 
 # stageD is a "direct" build mode, where skc is built from current compiler
 # and runtime sources using the skc found in PATH, without using skargo or
@@ -221,7 +222,9 @@ stageD/bin/skfmt: stageD/bin/skc stageD/lib/libstd.sklib
 .PHONY: promote
 promote: stage$(STAGE)
 	@set -eu; for name in skc skargo skfmt; do \
-	  main=; for file in stage$(STAGE)/target/host/$(SKARGO_PROFILE)/deps/$$name-*.ll; do \
+	  target_dir=target; \
+	  if [ "$$name" = skargo ] && [ -d "stage$(STAGE)/target-skargo" ]; then target_dir=target-skargo; fi; \
+	  main=; for file in stage$(STAGE)/$$target_dir/host/$(SKARGO_PROFILE)/deps/$$name-*.ll; do \
 	    case "$$file" in *.vtables.ll) continue;; esac; \
 	    test -f "$$file" && test -z "$$main"; main=$$file; \
 	  done; \
