@@ -1,8 +1,10 @@
-// Portable scalar implementation of BLAKE3 (128-bit output = first 16 bytes
-// of the standard BLAKE3 digest), following the official BLAKE3 v1.0 spec
-// (CC0-1.0 / Apache-2.0). Zero libc dependencies so the same code compiles
-// cleanly for native SKIP64 and freestanding Wasm32 SKIP32, producing
-// bit-for-bit identical digests.
+/*
+ * Portable scalar implementation of BLAKE3 (128-bit output = first 16 bytes
+ * of the standard BLAKE3 digest), implemented from the official BLAKE3 v1.0
+ * specification (https://github.com/BLAKE3-team/BLAKE3-specs, CC0-1.0).
+ * Zero libc dependencies so the same code compiles cleanly for native SKIP64
+ * and freestanding Wasm32 SKIP32, producing bit-for-bit identical digests.
+ */
 
 #include "runtime.h"
 
