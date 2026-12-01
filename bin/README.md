@@ -31,8 +31,8 @@ Convenience wrappers are provided for common workflows:
 
 The images in the `ci` group of `docker-bake.hcl` are published to Docker Hub by
 `.github/workflows/docker-publish.yml` — on every push to `main` that touches an
-image input (see the `push.paths` filter in that workflow), weekly on Monday,
-and on demand (`workflow_dispatch`, or by labeling a PR `docker-publish`). See
+image input (see the `push.paths` filter in that workflow), and on demand
+(`workflow_dispatch`, or by labeling a PR `docker-publish`). See
 [HACKING.md](../HACKING.md#publishing-ci-docker-images) for the full input list
 and manual-trigger criteria.
 

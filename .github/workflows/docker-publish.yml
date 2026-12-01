@@ -14,13 +14,13 @@ on:
     paths:
       # Republish as soon as a merge changes what goes into an image, so
       # PRs whose jobs use the image's toolchain (candidate=false) never
-      # compile against a stale image. Without this, an image-breaking
-      # merge lands green and every such PR fails until the weekly run
-      # (#1373, #1749). The image's stage0 toolchain is built by
-      # `make STAGE=0` in the root Dockerfile from skiplang/compiler and
-      # the prelude it builds, so all of skiplang/prelude is an input.
+      # compile against a stale image (#1373, #1749). The image's stage0
+      # toolchain is built by `make STAGE=0` in the root Dockerfile from
+      # skiplang/compiler and the prelude it builds, so all of skiplang/prelude
+      # is an input. `skiplang/compiler/bootstrap` is a submodule gitlink
+      # (mode 160000), so match the path itself rather than `bootstrap/**`.
       - 'skiplang/prelude/**'
-      - 'skiplang/compiler/bootstrap/**'
+      - 'skiplang/compiler/bootstrap'
       - 'skiplang/compiler/Makefile'
       - 'Dockerfile'
       - 'skiplang/Dockerfile'
@@ -38,18 +38,15 @@ on:
       - '.github/workflows/docker-publish-on-label.yml'
       - '.github/workflows/docker-publish-skdb.yml'
       - '.github/workflows/docker-retag-latest.yml'
-  schedule:
-    # Weekly, so base image security updates land without anyone remembering.
-    - cron: '17 6 * * 1'
 
 permissions:
   contents: read
 
 concurrency:
-  # Scoped per ref, not one global group. Every publish trigger (workflow_dispatch,
-  # push to main, schedule) runs on refs/heads/main, so publishes still serialize
-  # against each other; a pull_request check-images run gets its own lane and is
-  # never cancelled by a contending publish.
+  # Scoped per ref, not one global group. Every publish trigger
+  # (workflow_dispatch, push to main) runs on refs/heads/main, so publishes
+  # still serialize against each other; a pull_request check-images run gets
+  # its own lane and is never cancelled by a contending publish.
   group: docker-publish-${{ github.ref }}
   # Publishing is not latency sensitive, and cancelling midway through the merge
   # would leave some images' :latest updated and others not.
@@ -94,7 +91,7 @@ jobs:
 
   build:
     needs: [check-images, check-push-access]
-    # Fork PRs get no secrets, so they would only fail; forks get no schedule.
+    # Fork PRs get no secrets, so they would only fail.
     if: github.repository == 'SkipLabs/skip' && github.event_name != 'pull_request'
     strategy:
       fail-fast: false
@@ -153,8 +150,8 @@ jobs:
           files: ./docker-bake.hcl
           targets: ci
           # No cache backend is configured, so every layer is rebuilt; pull
-          # re-resolves the FROM refs, which is what makes a scheduled run
-          # actually pick up base image updates.
+          # re-resolves the FROM refs, so each publish picks up base image
+          # updates.
           pull: true
           # Matches bin/docker_build.sh, so images published either way carry
           # the same attestations. mode=max records build args: do not pass
