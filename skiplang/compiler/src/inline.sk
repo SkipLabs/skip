@@ -347,6 +347,30 @@ mutable class .Inline{
         | Return{values} ->
           // A "return" becomes a jump to the return block.
           !sawReturn = true;
+          remappedValues = values.map(remap);
+          // Cast a single return value to the call's expected type (mirroring
+          // parameter casting above). Peephole removes true upcasts while
+          // preserving mutability casts introduced by devirtualizing across
+          // no-op-freeze-compatible subtypes (e.g. mutable T -> T).
+          jumpArgs = if (remappedValues.size() == 1) {
+            retVal = this.getInstr(remappedValues[0]);
+            if (retVal.typ == call.typ) {
+              remappedValues
+            } else {
+              Array[
+                this.emitInstr(
+                  Cast{
+                    id => this.iid(),
+                    typ => call.typ,
+                    pos => instr.pos,
+                    value => retVal.id,
+                  },
+                ).id,
+              ]
+            }
+          } else {
+            remappedValues
+          };
           subIDToInstr.set(
             instr.id,
             this.emitInstr(
@@ -355,9 +379,7 @@ mutable class .Inline{
                 typ => tVoid,
                 pos => instr.pos,
                 prettyName => instr.prettyName,
-                successors => Array[
-                  BlockSuccessor(returnBlockID, values.map(remap)),
-                ],
+                successors => Array[BlockSuccessor(returnBlockID, jumpArgs)],
               },
             ),
           );
