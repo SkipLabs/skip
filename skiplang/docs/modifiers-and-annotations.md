@@ -429,7 +429,7 @@ it means the body you see is not the code that runs.
 | `@alloc("bounded")` | The function allocates **one value per call, of fixed shape** — its *length* may depend on the input, its *structure* may not (a built string, an option, a small struct). The caller skips the GC safepoint after the call. | (as above) |
 | `@may_alloc` / `@alloc("unbounded")` | The function may allocate **repeatedly or input-proportionally** per call (a collection, a copied graph, a loop inside the native). The caller keeps the GC safepoint. | (as above) |
 | `@no_throw` | The function cannot throw. | May throw |
-| `@no_return` | The function never returns. | Returns |
+| `@no_return` | The function never returns (superseded by return type `: never`, which sets the same non-returning contract automatically on native declarations). | Returns (unless return type is `never`) |
 
 These are **only read for native functions** — `native`, `@cpp_extern` or
 `@cpp_runtime` declarations (a `@cpp_extern`/`@cpp_runtime` function with a
