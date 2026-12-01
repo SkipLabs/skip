@@ -514,6 +514,7 @@ export class Utils {
     f: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
     exn_handler: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
   ): ptr<Internal.T<Ret>> => {
+    const prevException = this.exception;
     let err: Error | null = null;
     try {
       return this.call(f);
@@ -527,8 +528,8 @@ export class Utils {
       }
       return this.callWithException(exn_handler, exception);
     } finally {
-      if (this.exception == err) {
-        this.exception = undefined;
+      if (this.exception === err) {
+        this.exception = prevException;
       }
     }
   };
@@ -556,7 +557,14 @@ export class Utils {
         }
       }
       const err = new SkError(message);
-      if (err.stack) this.stacks.set(skExc, err.stack);
+      if (skExc != 0) {
+        const savedStack = this.stacks.get(skExc);
+        if (savedStack) {
+          err.stack = savedStack;
+        } else if (err.stack) {
+          this.stacks.set(skExc, err.stack);
+        }
+      }
       throw err;
     }
   };
