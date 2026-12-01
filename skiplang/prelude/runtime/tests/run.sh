@@ -32,6 +32,12 @@ clang -std=c2x -O2 -g -Wall -Wextra -Werror \
   "$runtime_test_sources/xxhash64_native.c" -o "$runtime_test_dir/xxhash64-native"
 "$runtime_test_dir/xxhash64-native"
 
+clang -std=c2x -O2 -g -Wall -Wextra -Werror \
+  -I"$runtime_test_sources/.." \
+  -fsanitize=undefined -fsanitize-trap=all \
+  "$runtime_test_sources/xxh3_native.c" -o "$runtime_test_dir/xxh3-native"
+"$runtime_test_dir/xxh3-native"
+
 if [ "$(uname -s)" = Darwin ]; then
   gensym_gc_flag="-Wl,-dead_strip"
 else
@@ -48,7 +54,7 @@ clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
 for runtime_src in \
   context_sync.c copy.c free.c hash.c hashtable.c intern.c memory.c obstack.c \
   runtime.c stdlib.c stack.c string.c native_eq.c splitmix64.c \
-  xoroshiro128plus.c xxhash64.c runtime32_specific.c; do
+  xoroshiro128plus.c xxh3.c xxhash64.c runtime32_specific.c; do
   clang -DSKIP32 --target=wasm32 -S -emit-llvm -nostdlibinc \
     -Wall -Wextra -Werror -Wno-sign-conversion -Wno-sometimes-uninitialized \
     -Wno-c2x-extensions -Wsign-compare -Wextra-semi-stmt -fstrict-flex-arrays=3 \

@@ -27,6 +27,7 @@ CFILES=\
 	native_eq.c \
 	splitmix64.c \
 	xoroshiro128plus.c \
+	xxh3.c \
 	xxhash64.c
 
 NATIVE_FILES=\

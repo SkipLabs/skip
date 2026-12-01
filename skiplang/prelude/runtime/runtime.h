@@ -18,6 +18,7 @@
 #define STACK_INIT_CAPACITY (1024)
 
 typedef uint64_t SkipInt;
+__extension__ typedef unsigned __int128 SkipUInt128;
 
 #ifdef SKIP32
 #ifndef WASM_HEAP_SIZE
@@ -108,6 +109,9 @@ int sk_htbl_mem(sk_htbl_t* table, void* key);
 void sk_htbl_remove(sk_htbl_t* table, void* key);
 SkipInt SKIP_String_cmp(unsigned char* str1, unsigned char* str2);
 SkipInt SKIP_xxhash64_string(char* obj, SkipInt seed);
+SkipUInt128 SKIP_xxh3_128_string(char* obj, SkipInt seed);
+SkipUInt128 SKIP_xxh3_128_combine(SkipInt a_lo, SkipInt a_hi, SkipInt b_lo,
+                                  SkipInt b_hi);
 size_t sk_get_nbr_pages(sk_obstack_t* from_page, sk_obstack_t* to_page);
 sk_cell_t* sk_get_pages(sk_obstack_t* from_page, size_t size);
 size_t sk_get_obstack_idx(char* ptr, sk_cell_t* pages, size_t size);
