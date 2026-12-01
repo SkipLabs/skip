@@ -589,14 +589,20 @@ void sk_commit(Contexts new_root, uint32_t sync) {
     return;
   }
 
-  size_t len = (size_t)(ginfo->end - (char*)BOTTOM_ADDR);
+  // First flush the allocated prefix [BOTTOM_ADDR, ginfo->head) so all newly
+  // written persistent objects and metadata hit disk before the root pointer
+  // is updated, without scanning unused pages in [ginfo->head, ginfo->end).
+  // Then update ginfo->contexts and flush only through it.
+  size_t used_len = (size_t)(ginfo->head - (char*)BOTTOM_ADDR);
+  size_t root_len =
+      (size_t)((char*)(&ginfo->contexts + 1) - (char*)BOTTOM_ADDR);
   __sync_synchronize();
   if (sync) {
-    msync(BOTTOM_ADDR, len, MS_SYNC);
+    msync(BOTTOM_ADDR, used_len, MS_SYNC);
   }
   sk_contexts_set_unsafe(new_root);
   if (sync) {
-    msync(BOTTOM_ADDR, len, MS_SYNC);
+    msync(BOTTOM_ADDR, root_len, MS_SYNC);
   }
 }
 

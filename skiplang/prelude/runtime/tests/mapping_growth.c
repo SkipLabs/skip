@@ -121,8 +121,20 @@ int main(void) {
     return 25;
   unsigned char* from_child = (unsigned char*)ginfo->contexts;
   if (from_child[0] != 0xA5 || from_child[64 * 1024 - 1] != 0xA5) return 26;
-  // Also verify sk_commit (msync over the grown length) succeeds.
+  // Also verify sk_commit (msync over the allocated prefix and root pointer)
+  // succeeds and persists the new root.
   sk_global_lock();
+  size_t used_len = (size_t)(ginfo->head - base);
+  size_t root_len = (size_t)((char*)(&ginfo->contexts + 1) - base);
+  if (used_len > parent_seen || root_len > used_len) {
+    sk_global_unlock();
+    return 27;
+  }
+  if (msync(BOTTOM_ADDR, used_len, MS_SYNC) != 0 ||
+      msync(BOTTOM_ADDR, root_len, MS_SYNC) != 0) {
+    sk_global_unlock();
+    return 32;
+  }
   sk_commit(ginfo->contexts, 1);
   sk_global_unlock();
 
