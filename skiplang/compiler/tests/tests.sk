@@ -4336,6 +4336,87 @@ private fun wasmLinkArgsTest(): void {
   );
 }
 
+fun formatNestedOrPatternsTest(): void {
+  fmt = (src: String) ~> {
+    (parsed, _) = SkipParser.parseSource(src, false);
+    T.expectEq(parsed.errors.size(), 0, "parse errors in skfmt test");
+    SkipPrinter.printTreeToString(parsed.tree, src) + "\n"
+  };
+
+  // Short nested or-patterns stay on one line.
+  shortSrc =
+    "fun f(x: Any): Bool {\n" +
+    "  _ = x match {\n" +
+    "  | Some(1 | 2) -> true\n" +
+    "  | Some((A _ | B _) | C _) -> true\n" +
+    "  | w @ (A _ | B _) -> false\n" +
+    "  | Foo{a => 1 | 2} -> true\n" +
+    "  | _ -> false\n" +
+    "  };\n" +
+    "  x is (A() | B())\n" +
+    "}\n";
+  T.expectEq(fmt(shortSrc), shortSrc, "short nested or-patterns");
+
+  // Long parenthesized or-patterns in `is`, `@`, constructors, and named fields
+  // wrap with indentation rather than colliding with outer `|` bars.
+  longIn =
+    "fun g(x: Any): Int {\n" +
+    "  _ = x is (VeryLongConstructorNameOne _ | VeryLongConstructorNameTwo _ | VeryLongConstructorNameThree _);\n" +
+    "  x match {\n" +
+    "  | w @ (VeryLongConstructorNameOne _ | VeryLongConstructorNameTwo _ | VeryLongConstructorNameThree _) -> 1\n" +
+    "  | Some(VeryLongConstructorNameOne(alpha, beta) | VeryLongConstructorNameTwo(alpha, beta) | VeryLongConstructorNameThree(alpha, beta)) -> 2\n" +
+    "  | Foo{field => VeryLongConstructorNameOne _ | VeryLongConstructorNameTwo _ | VeryLongConstructorNameThree _} -> 3\n" +
+    "  | Some(\n" +
+    "      // before A\n" +
+    "      A(1)\n" +
+    "      // before B\n" +
+    "      | B(2),\n" +
+    "    ) -> 4\n" +
+    "  | _ -> 0\n" +
+    "  }\n" +
+    "}\n";
+  expectedLong =
+    "fun g(x: Any): Int {\n" +
+    "  _ = x is (\n" +
+    "    VeryLongConstructorNameOne _\n" +
+    "    | VeryLongConstructorNameTwo _\n" +
+    "    | VeryLongConstructorNameThree _\n" +
+    "  );\n" +
+    "  x match {\n" +
+    "  | w @ (\n" +
+    "    VeryLongConstructorNameOne _\n" +
+    "    | VeryLongConstructorNameTwo _\n" +
+    "    | VeryLongConstructorNameThree _\n" +
+    "  ) ->\n" +
+    "    1\n" +
+    "  | Some(\n" +
+    "    VeryLongConstructorNameOne(alpha, beta)\n" +
+    "    | VeryLongConstructorNameTwo(alpha, beta)\n" +
+    "    | VeryLongConstructorNameThree(alpha, beta),\n" +
+    "  ) ->\n" +
+    "    2\n" +
+    "  | Foo{\n" +
+    "    field =>\n" +
+    "      VeryLongConstructorNameOne _\n" +
+    "      | VeryLongConstructorNameTwo _\n" +
+    "      | VeryLongConstructorNameThree _,\n" +
+    "  } ->\n" +
+    "    3\n" +
+    "  | Some(\n" +
+    "    // before A\n" +
+    "    A(1)\n" +
+    "    // before B\n" +
+    "    | B(2),\n" +
+    "  ) ->\n" +
+    "    4\n" +
+    "  | _ -> 0\n" +
+    "  }\n" +
+    "}\n";
+  out = fmt(longIn);
+  T.expectEq(out, expectedLong, "wrapped nested or-patterns");
+  T.expectEq(fmt(out), out, "nested or-pattern formatting must be idempotent");
+}
+
 untracked fun main(): void {
   tests = mutable Map[];
   tests.set(
@@ -4463,6 +4544,10 @@ untracked fun main(): void {
       T.Test{
         name => "wasm32_object_alloc_sizes",
         func => () ~> wasm32ObjectAllocSizes(),
+      },
+      T.Test{
+        name => "skfmt_nested_or_patterns",
+        func => () ~> formatNestedOrPatternsTest(),
       },
     ],
   );
