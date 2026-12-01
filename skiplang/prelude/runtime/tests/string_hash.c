@@ -1,5 +1,4 @@
-// Standalone native and Wasm regression tests for versioned sk_string_set_hash
-// (weak SKIP_string_hash_version = 1 default vs strong override to 2).
+// Standalone native and Wasm regression tests for rapidhash sk_string_set_hash.
 #ifdef SKIP32
 #define STRING_HASH_TEST_WASM 1
 #else
@@ -98,34 +97,20 @@ static uint32_t hash_bytes(const void* bytes, uint32_t len) {
   return (uint32_t)SKIP_String_hash(s.data);
 }
 
-static uint32_t expected_v2(const void* bytes, uint32_t len) {
+static uint32_t expected_hash(const void* bytes, uint32_t len) {
   uint64_t h = sk_rapidhash_bytes(bytes, len, SK_HASH_SEED);
   return ((uint32_t)(h ^ (h >> 32))) | 0x2u;
 }
 
-int run_string_hash_tests(uint32_t expected_version) {
-  check(SKIP_string_hash_version == expected_version);
-
-  if (expected_version == 1) {
-    // Legacy v1 hashes: acc = acc * 31 + byte; acc |= 0x2.
-    check(hash_bytes("", 0) == 2u);
-    check(hash_bytes("abc", 3) == 96354u);
-    check(hash_bytes("hello", 5) == 99162322u);
-    return 0;
-  }
-
-  check(expected_version >= 2);
-
-  // Pinned v2 rapidhash vectors (verified identical on 128-bit native and
+int run_string_hash_tests(void) {
+  // Pinned rapidhash vectors (verified identical on 128-bit native and
   // 32-bit-limb Wasm).
   check(hash_bytes("", 0) == 0x2e853f3bu);
   check(hash_bytes("a", 1) == 0xbad3dd96u);
   check(hash_bytes("ab", 2) == 0x0804796au);
   check(hash_bytes("abc", 3) == 0xbc18c58eu);
-  check(hash_bytes("abc", 3) != 96354u);
   check(hash_bytes("abcd", 4) == 0xd9eb4d76u);
   check(hash_bytes("hello", 5) == 0x98ab705fu);
-  check(hash_bytes("hello", 5) != 99162322u);
   check(hash_bytes("0123456789abcdef", 16) == 0xdbb928a3u);
   check(hash_bytes("0123456789abcdef0", 17) == 0x2c3fc98fu);
   check(hash_bytes("0123456789abcdef0123456789abcdef", 32) == 0x5b6368ffu);
@@ -155,7 +140,7 @@ int run_string_hash_tests(uint32_t expected_version) {
     uint32_t len = lengths[i];
     uint32_t got = hash_bytes(buf, len);
     check((got & 0x2u) == 0x2u);
-    check(got == expected_v2(buf, len));
+    check(got == expected_hash(buf, len));
   }
   check(hash_bytes(buf, 200) == 0x2af9ef62u);
 
@@ -168,12 +153,10 @@ int run_string_hash_tests(uint32_t expected_version) {
 }
 
 #ifndef STRING_HASH_TEST_WASM
-int main(int argc, char** argv) {
-  uint32_t expected_version =
-      (argc > 1 && strcmp(argv[1], "v2") == 0) ? 2u : 1u;
-  int rc = run_string_hash_tests(expected_version);
+int main(void) {
+  int rc = run_string_hash_tests();
   assert(rc == 0);
-  printf("sk_string_set_hash v%u checks: OK\n", expected_version);
+  printf("sk_string_set_hash checks: OK\n");
   return 0;
 }
 #endif
