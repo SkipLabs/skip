@@ -3435,14 +3435,12 @@ mutable class Specializer{
     info.gclass.methods.maybeGet(name) match {
     | Some(gmethod) -> Some((sc.id, gmethod))
     | None() ->
-      source = info.gclass.methodSources.maybeGet(name) match {
-      | Some(src) -> src
-      | None() -> sc.pos.die(`No source entry for method ${name} on ${sc}`)
-      };
-      info.extends_.maybeGet(source).map(superID -> {
-        scinfo = this.trackedSClassGet(superID);
-        (scinfo.sclass.id, scinfo.gclass.methods[name])
-      })
+      info.gclass.methodSources.maybeGet(name).flatMap(source ->
+        info.extends_.maybeGet(source).map(superID -> {
+          scinfo = this.trackedSClassGet(superID);
+          (scinfo.sclass.id, scinfo.gclass.methods[name])
+        })
+      )
     }
   }
 
@@ -3454,31 +3452,38 @@ mutable class Specializer{
     m: MethodKey,
     requestImpl: Bool,
   ): SClassInfo {
-    receiver = info.sclass;
-    (hostID, gmethod) = this.findMethod(info, m.name) match {
-    | Some((hostID, gmethod)) -> (hostID, gmethod)
-    | _ ->
-      receiver.pos.die(
-        `Method ${m.name} not found on ${receiver} or its ancestors`,
-      )
-    };
-    // add mapping from method name to host sclass id
-    !info = info.setMethods(this, info.methods.set(m, hostID));
-    // optionally request implementation
-    if (requestImpl) {
-      gmethod.function match {
-      | Some(getLazyGFun) ->
-        hostInfo = this.trackedSClassGet(hostID);
-        host = hostInfo.sclass;
-        this.requestFunction(
-          getLazyGFun(context, hostInfo.lazyGClass),
-          m.targs.id,
-          host.superposition.id,
-        )
-      | None() -> void
+    this.findMethod(info, m.name) match {
+    | Some((hostID, gmethod)) ->
+      // add mapping from method name to host sclass id
+      !info = info.setMethods(this, info.methods.set(m, hostID));
+      // optionally request implementation
+      if (requestImpl) {
+        gmethod.function match {
+        | Some(getLazyGFun) ->
+          hostInfo = this.trackedSClassGet(hostID);
+          host = hostInfo.sclass;
+          this.requestFunction(
+            getLazyGFun(context, hostInfo.lazyGClass),
+            m.targs.id,
+            host.superposition.id,
+          )
+        | None() -> void
+        }
+      };
+      info
+    | None() ->
+      // A covariant GADT or constrained pattern arm can call a trait method on
+      // a generic receiver whose concrete instantiation (or one of a base
+      // class's subclasses) does not implement that trait because that arm is
+      // unreachable for that class. For a base class, still record the method
+      // with SClassID::none so concrete subclasses discovered later via
+      // `inherit` still receive the method request.
+      if (!info.sclass.kind.isFinal()) {
+        info.setMethods(this, info.methods.set(m, SClassID::none))
+      } else {
+        info
       }
-    };
-    info
+    }
   }
 
   private mutable fun noteCalledMethod(
@@ -3773,6 +3778,7 @@ mutable class Specializer{
     if (!info.methods.isEmpty()) {
       newMethods = UnorderedMap::mcreate(info.methods.size());
       for (mkey => hostID in info.methods) {
+        if (hostID == SClassID::none) continue;
         host = this.trackedSClassGet(hostID).sclass;
         methodFunName = FrontEndLazyGFun{
           frontEndName => host.gclassName.id + "::" + mkey.name,
@@ -4837,7 +4843,20 @@ mutable class FunSpecializer{
       info = this.specializer.trackedSClassGet(tc.sclassID);
       msposn = msmap[c];
       methodKey = MethodKey(method, msposn);
-      sclassID = info.methods[methodKey];
+      sclassID = info.methods.maybeGet(methodKey) match {
+      | Some(id) if (id != SClassID::none) -> id
+      | _ ->
+        // Unreachable GADT / constrained branch: this final class does not
+        // implement `method`.
+        this.setValueFromID(
+          callID,
+          this.unreachable(
+            pos,
+            `Method ${method} does not exist on ${info.sclass}`,
+          ),
+        );
+        return void
+      };
       hostInfo = this.specializer.trackedSClassGet(sclassID);
       hostName match {
       | Some(name) ->

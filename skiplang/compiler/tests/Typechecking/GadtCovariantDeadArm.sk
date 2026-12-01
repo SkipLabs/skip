@@ -1,0 +1,66 @@
+module Typechecking_GadtCovariantDeadArm;
+
+trait HasScore {
+  fun score(): Int;
+}
+
+class Alpha(n: Int) uses HasScore {
+  fun score(): Int {
+    this.n
+  }
+}
+
+base class Animal
+class Dog(n: Int) extends Animal uses HasScore {
+  fun score(): Int {
+    this.n * 10
+  }
+}
+class Cat() extends Animal
+
+base class PlainBase
+class PlainChild() extends PlainBase
+
+base class MyBox<+T>
+class MyLeft<+T: HasScore>(v: T) extends MyBox<T>
+class MyRight<+T: HasScore>(v: T) extends MyBox<T>
+class Plain<+T>(v: T) extends MyBox<T>
+
+fun f<T>(x: ?MyBox<T>): Int {
+  x match {
+  | Some(MyLeft(v)) -> v.score()
+  | Some(MyRight(v)) ->
+    try {
+      v.score() + 1
+    } catch {
+    | _ -> -2
+    }
+  | Some(Plain _) -> -1
+  | None() -> 0
+  }
+}
+
+fun fOr<T>(x: ?MyBox<T>): Int {
+  x match {
+  | Some(MyLeft(v) | MyRight(v)) -> v.score()
+  | Some(Plain _) -> -1
+  | None() -> 0
+  }
+}
+
+@exptest
+fun main(): void {
+  a1: MyBox<Animal> = MyLeft(Dog(7));
+  a2: MyBox<Animal> = MyRight(Dog(7));
+  a3: MyBox<Animal> = Plain(Cat());
+  p: MyBox<PlainBase> = Plain(PlainChild());
+  print_string(
+    `${f(Some(MyLeft(Alpha(3))))} ${f(Some(Plain("x")))} ${f(
+      Some(Plain(42)),
+    )} ${f(Some(a1))} ${f(Some(a2))} ${f(Some(a3))} ${f(Some(p))} ${fOr(
+      Some(Plain("y")),
+    )} ${fOr(Some(a1))}`,
+  )
+}
+
+module end;
