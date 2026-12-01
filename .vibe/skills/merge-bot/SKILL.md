@@ -28,6 +28,15 @@ operator manual that drives it.
 - **Red CI → do not consider the PR at all** (no rebase, no comment, no
   un-auto-merge). Pending CI → not ready yet; it will be reconsidered on a
   later scan.
+- **Stacked PRs → deferred until their parent merges.** A PR whose
+  `baseRefName` is not the target branch (`main`), or whose body declares
+  `Stacked on #N` / `Based on #N` / `Depends on #N` while `#N` is still open,
+  is excluded from `scan`/`pick`/`retry-red` and shown in the `stacked` bucket
+  on `board`/`watch`. Once the parent PR merges (and, for non-`main` bases,
+  GitHub retargets the child to `main`), the child becomes eligible on the next
+  scan. When rebasing a formerly stacked PR, any already-landed parent commit
+  whose only remaining conflict is a `Skargo.toml` version bump is skipped
+  automatically rather than re-committed as a duplicate version bump.
 - Among ready PRs, exactly **one is acted on at a time**:
   - **green + up-to-date** → nothing to do but wait: GitHub auto-merge lands
     it. The bot waits until it is actually MERGED before scheduling any rebase

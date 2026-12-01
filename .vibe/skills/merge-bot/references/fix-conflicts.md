@@ -19,17 +19,23 @@ rebase conflicts. Read `AGENTS.md` at the repo root first and follow it.
 ## Task
 
 1. `cd __WORKTREE__` and inspect `git status`, `git diff`, and the rebase todo.
-2. Resolve every conflict, preserving both sides' intent: the PR's change and
-   whatever landed on `__BASE__`. Read the surrounding code and both versions
-   (`git log -p` on the PR's commits and on `origin/__BASE__`) before choosing.
-3. If a resolution needs to build or test, run only the narrowest relevant
+2. Check if the paused commit (`REBASE_HEAD`) came from an already-merged
+   parent PR of a stacked PR (all of its substantive changes are already in
+   `origin/__BASE__`, leaving only a duplicate hunk or `Skargo.toml` version
+   conflict). If so, run `git rebase --skip` instead of re-applying it or
+   bumping `Skargo.toml` again.
+3. Otherwise, resolve every conflict, preserving both sides' intent: the PR's
+   change and whatever landed on `__BASE__`. Read the surrounding code and both
+   versions (`git log -p` on the PR's commits and on `origin/__BASE__`) before
+   choosing.
+4. If a resolution needs to build or test, run only the narrowest relevant
    check (e.g. `make check-sh`, the formatter on touched files, the matching
    test suite — see this repo's contributor docs). Do not run full CI locally.
-4. `git add` the resolved files, then `GIT_EDITOR=true git rebase --continue`
+5. `git add` the resolved files, then `GIT_EDITOR=true git rebase --continue`
    (repeat for each paused commit).
-5. When the rebase completes, verify `git status` is clean and
+6. When the rebase completes, verify `git status` is clean and
    `git log --oneline origin/__BASE__..HEAD` shows exactly the PR's commits.
-6. Write the verdict file `__VERDICT_FILE__` whose FIRST LINE is exactly one
+7. Write the verdict file `__VERDICT_FILE__` whose FIRST LINE is exactly one
    of:
    - `OK` — conflicts resolved, rebase complete, worktree clean.
    - `NONTRIVIAL: <one-paragraph reason a human must decide>` — in this case
