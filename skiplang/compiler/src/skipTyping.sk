@@ -3264,7 +3264,8 @@ fun expr_(
         expected_ty,
         ret_ty,
       );
-      (acc, ((pos, N.Tanything()), (pos, TAst.Return(typed_ret_expr))))
+      (!acc, ret_dty) = make_diverging_tvar(next_id, acc, pos);
+      (acc, (ret_dty, (pos, TAst.Return(typed_ret_expr))))
     }
   | N.Yield(yield_expr) ->
     expected_ty = env.yield_type.getType(pos);
@@ -3286,7 +3287,8 @@ fun expr_(
   | N.YieldBreak() ->
     // Use this just for error checking.
     _ = env.yield_type.getType(pos);
-    (acc, ((pos, N.Tanything()), (pos, TAst.YieldBreak())))
+    (!acc, yb_dty) = make_diverging_tvar(next_id, acc, pos);
+    (acc, (yb_dty, (pos, TAst.YieldBreak())))
   | N.Classname(name, tyl) ->
     (acc1, cd, oty) = TUtils.instantiate_object_type(
       context,
@@ -3464,8 +3466,8 @@ fun expr_(
       TUtils.make_texn(e_pos, Ast.Vminus()),
       e_ty,
     );
-    ret_ty = (pos, N.Tanything());
-    (acc2, (ret_ty, (pos, TAst.Throw(e2))))
+    (acc3, ret_ty) = make_diverging_tvar(next_id, acc2, pos);
+    (acc3, (ret_ty, (pos, TAst.Throw(e2))))
   | N.Async(fvs, async_block) ->
     block_type = TUtils.fresh(next_id, (pos, void));
     !env = env with {
@@ -3895,7 +3897,8 @@ fun expr_(
     if (env.break_type is None()) {
       SkipError.error(pos, "Unexpected 'continue' found outside a loop")
     };
-    (acc, ((pos, N.Tanything()), (pos, TAst.Continue())))
+    (!acc, cont_dty) = make_diverging_tvar(next_id, acc, pos);
+    (acc, (cont_dty, (pos, TAst.Continue())))
   | N.Break(neb) ->
     env.break_type match {
     | None() -> SkipError.error(pos, "Unexpected 'break' found outside a loop")
@@ -3912,7 +3915,8 @@ fun expr_(
         ty,
         break_type,
       );
-      (acc, ((pos, N.Tanything()), (pos, TAst.Break(eb))))
+      (!acc, brk_dty) = make_diverging_tvar(next_id, acc, pos);
+      (acc, (brk_dty, (pos, TAst.Break(eb))))
     }
   | N.Loop(nbody) ->
     (!acc, break_type, body) = loop_body(
@@ -3923,7 +3927,12 @@ fun expr_(
       acc,
       nbody,
     );
-    (acc, (break_type, (pos, TAst.Loop(body))))
+    (!acc, loop_type) = break_type match {
+    | (_, N.Tvar(id)) if (!acc.subst.containsKey(id)) ->
+      make_diverging_tvar(next_id, acc, pos)
+    | _ -> (acc, break_type)
+    };
+    (acc, (loop_type, (pos, TAst.Loop(body))))
   | N.DoWhile(nbody, ncondition, nwoBreak) ->
     (!acc, break_type, body) = loop_body(
       context,
