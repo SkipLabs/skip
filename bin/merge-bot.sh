@@ -1082,8 +1082,55 @@ skargo_version_resolve() { # $1 = worktree ("-" = no git, no base version) $2 = 
     mv "$tmp" "$target"
 }
 
+rebase_in_progress() { # $1 = worktree/repo dir
+    local gd
+    gd=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+    [ -d "$gd/rebase-merge" ] || [ -d "$gd/rebase-apply" ]
+}
+
+is_skargo_toml() {
+    case "$1" in
+        Skargo.toml | */Skargo.toml) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_already_landed_skargo_only_commit() { # $1 = worktree stopped mid-rebase on Skargo.toml-only conflicts
+    # When a stacked PR is rebased after its parent PR landed (and the parent
+    # was rebased onto a newer main, giving its Skargo.toml a different version),
+    # git rebase cannot skip the parent's commit by patch-id: all its real code
+    # changes are already in HEAD, leaving only a Skargo.toml conflict. Resolving
+    # that conflict would create a phantom 1-line version-bump commit with the
+    # parent's commit message. Detect that case (commit originally touched
+    # non-Skargo.toml files, yet zero non-Skargo.toml files differ from HEAD) so
+    # the caller can `git rebase --skip` it instead.
+    local work=$1 rh orig_non_skargo=0 f
+    rh=$(git -C "$work" rev-parse --verify -q REBASE_HEAD 2>/dev/null) || return 1
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! is_skargo_toml "$f"; then
+            orig_non_skargo=1
+            break
+        fi
+    done < <(git -C "$work" diff-tree --no-commit-id --name-only -r "$rh" 2>/dev/null)
+    [ "$orig_non_skargo" = 1 ] || return 1
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! is_skargo_toml "$f"; then
+            return 1
+        fi
+    done < <(git -C "$work" diff --cached --name-only --diff-filter=ACDMRTUXB 2>/dev/null)
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if ! is_skargo_toml "$f"; then
+            return 1
+        fi
+    done < <(git -C "$work" diff --name-only 2>/dev/null)
+    return 0
+}
+
 try_skargo_version_fastpath() { # $1 = worktree stopped mid-rebase; rc 0 = rebase completed
-    local work=$1 round=0 conflicted f bad
+    local work=$1 round=0 conflicted f bad rh subj
     while :; do
         round=$((round + 1))
         [ "$round" -gt 100 ] && return 1
@@ -1093,12 +1140,24 @@ try_skargo_version_fastpath() { # $1 = worktree stopped mid-rebase; rc 0 = rebas
         # so we never mutate one file before bailing out on a non-Skargo file.
         bad=0
         while IFS= read -r f; do
-            case "$f" in
-                Skargo.toml | */Skargo.toml) ;;
-                *) bad=1; break ;;
-            esac
+            if ! is_skargo_toml "$f"; then
+                bad=1
+                break
+            fi
         done <<<"$conflicted"
         [ "$bad" = 1 ] && return 1
+        if is_already_landed_skargo_only_commit "$work"; then
+            rh=$(git -C "$work" rev-parse --short REBASE_HEAD 2>/dev/null || echo "?")
+            subj=$(git -C "$work" log -1 --format=%s REBASE_HEAD 2>/dev/null || true)
+            log "fast-path: skipping already-landed commit $rh ($subj) — only Skargo.toml version differed"
+            if git -C "$work" rebase --skip >>"$LOG_FILE" 2>&1; then
+                return 0
+            fi
+            if rebase_in_progress "$work"; then
+                continue
+            fi
+            return 1
+        fi
         while IFS= read -r f; do
             skargo_version_resolve "$work" "$f" || { bad=1; break; }
         done <<<"$conflicted"
@@ -1107,8 +1166,7 @@ try_skargo_version_fastpath() { # $1 = worktree stopped mid-rebase; rc 0 = rebas
         if GIT_EDITOR=true git "${GIT_SIGN_OPTS[@]}" -C "$work" rebase --continue >>"$LOG_FILE" 2>&1; then
             return 0
         fi
-        if [ -d "$(git -C "$work" rev-parse --git-path rebase-merge)" ] ||
-            [ -d "$(git -C "$work" rev-parse --git-path rebase-apply)" ]; then
+        if rebase_in_progress "$work"; then
             continue # stopped on a later commit's conflicts; re-validate those
         fi
         return 1
@@ -2137,8 +2195,48 @@ EOF
     if try_skargo_version_fastpath "$tdir/repo2"; then
         check "fastpath: PR's bump kind applied on top of main's version (patch over minor -> 1.1.1)" \
             "1.1.1" "$(sed -n 's/^version = "\(.*\)"/\1/p' "$tdir/repo2/Skargo.toml")"
+        check "fastpath: version-bump-only commit is preserved (not skipped)" \
+            "1" "$(git -C "$tdir/repo2" rev-list --count main..HEAD)"
     else
         check "fastpath: PR's bump kind applied on top of main's version (patch over minor -> 1.1.1)" "completed" "failed"
+    fi
+    # end-to-end stacked PR after parent merged with bumped Skargo.toml (#1911 scenario):
+    # parent added a.sk + bumped 1.0.0->1.0.1; child stacked on parent added b.sk + 1.0.1->1.0.2;
+    # main moved to 1.0.1, then parent was rebased onto main (a.sk + 1.0.1->1.0.2) and merged;
+    # rebasing child onto main must skip parent's already-landed commit instead of creating a
+    # phantom 1-line Skargo.toml bump commit, leaving 1 commit and version 1.0.3 (not 1.0.4).
+    mkdir -p "$tdir/repo3"
+    git -C "$tdir/repo3" init -q -b main
+    printf '[package]\nname = "x"\nversion = "1.0.0"\n' >"$tdir/repo3/Skargo.toml"
+    $g -C "$tdir/repo3" add . && $g -C "$tdir/repo3" commit -qm base
+    $g -C "$tdir/repo3" checkout -qb parent
+    printf 'a\n' >"$tdir/repo3/a.sk"
+    printf '[package]\nname = "x"\nversion = "1.0.1"\n' >"$tdir/repo3/Skargo.toml"
+    $g -C "$tdir/repo3" add . && $g -C "$tdir/repo3" commit -qm parent-commit
+    $g -C "$tdir/repo3" checkout -qb child
+    printf 'b\n' >"$tdir/repo3/b.sk"
+    printf '[package]\nname = "x"\nversion = "1.0.2"\n' >"$tdir/repo3/Skargo.toml"
+    $g -C "$tdir/repo3" add . && $g -C "$tdir/repo3" commit -qm child-commit
+    # main advances to 1.0.2, and parent is rebased onto main (1.0.2->1.0.3) + merged
+    $g -C "$tdir/repo3" checkout -q main
+    printf 'other\n' >"$tdir/repo3/other.sk"
+    printf '[package]\nname = "x"\nversion = "1.0.2"\n' >"$tdir/repo3/Skargo.toml"
+    $g -C "$tdir/repo3" add . && $g -C "$tdir/repo3" commit -qm other-pr
+    printf 'a\n' >"$tdir/repo3/a.sk"
+    printf '[package]\nname = "x"\nversion = "1.0.3"\n' >"$tdir/repo3/Skargo.toml"
+    $g -C "$tdir/repo3" add . && $g -C "$tdir/repo3" commit -qm parent-commit-rebased
+    # now rebase child onto main
+    $g -C "$tdir/repo3" checkout -q child
+    $g -C "$tdir/repo3" rebase main >/dev/null 2>&1 || true
+    if try_skargo_version_fastpath "$tdir/repo3"; then
+        check "fastpath: stacked PR skips already-landed parent commit (1 commit, not 2)" \
+            "1" "$(git -C "$tdir/repo3" rev-list --count main..HEAD)"
+        check "fastpath: stacked PR bumps Skargo.toml once (1.0.4, not 1.0.5)" \
+            "1.0.4" "$(sed -n 's/^version = "\(.*\)"/\1/p' "$tdir/repo3/Skargo.toml")"
+        check "fastpath: stacked PR keeps parent+child files intact" \
+            "a/b" "$(cat "$tdir/repo3/a.sk")/$(cat "$tdir/repo3/b.sk")"
+    else
+        check "fastpath: stacked PR skips already-landed parent commit (1 commit, not 2)" "completed" "failed"
     fi
     # end-to-end negative: conflict on a non-Skargo.toml file -> not touched
     git -C "$tdir/repo" rebase --abort 2>/dev/null || true
