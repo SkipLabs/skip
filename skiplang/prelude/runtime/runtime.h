@@ -112,6 +112,9 @@ SkipInt SKIP_xxhash64_string(char* obj, SkipInt seed);
 SkipUInt128 SKIP_xxh3_128_string(char* obj, SkipInt seed);
 SkipUInt128 SKIP_xxh3_128_combine(SkipInt a_lo, SkipInt a_hi, SkipInt b_lo,
                                   SkipInt b_hi);
+SkipUInt128 SKIP_blake3_128_string(char* obj);
+SkipUInt128 SKIP_blake3_128_combine(SkipInt a_lo, SkipInt a_hi, SkipInt b_lo,
+                                    SkipInt b_hi);
 size_t sk_get_nbr_pages(sk_obstack_t* from_page, sk_obstack_t* to_page);
 sk_cell_t* sk_get_pages(sk_obstack_t* from_page, size_t size);
 size_t sk_get_obstack_idx(char* ptr, sk_cell_t* pages, size_t size);
