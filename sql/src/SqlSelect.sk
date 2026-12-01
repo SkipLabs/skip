@@ -1646,10 +1646,7 @@ fun makeJoinReducer(
     };
     for (kv in leftRows) {
       (_, left) = kv;
-      if (
-        rightRows.isEmpty() &&
-        (joinKind is P.JLeft _ || joinKind is P.JFull _)
-      ) {
+      if (rightRows.isEmpty() && joinKind is (P.JLeft _ | P.JFull _)) {
         values = if (onlyLeftValues) left.values else {
           right = Array::fill(kinds.size() - left.size(), None<CValue>());
           left.values.concat(right);
@@ -1667,7 +1664,7 @@ fun makeJoinReducer(
       }
     };
     if (
-      (joinKind is P.JRight _ || joinKind is P.JFull _) &&
+      joinKind is (P.JRight _ | P.JFull _) &&
       !onlyLeftValues &&
       leftRows.size() == 0
     ) {

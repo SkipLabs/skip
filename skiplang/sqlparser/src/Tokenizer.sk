@@ -64,9 +64,7 @@ mutable class Tokenizer(
     loop {
       token_pos = this.pos.getPosition();
       next_token(this.pos) match {
-      | Success(TWhitespace _)
-      | Success(TSingleLineComment _)
-      | Success(TMultiLineComment _) ->
+      | Success(TWhitespace _ | TSingleLineComment _ | TMultiLineComment _) ->
         continue
       | Success(token) ->
         this.tokens.push(TokenWithPosition(token, token_pos));
