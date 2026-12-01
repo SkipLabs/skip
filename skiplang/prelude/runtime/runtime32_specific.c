@@ -3,14 +3,11 @@
 #include "runtime.h"
 #include "xoroshiro128plus.h"
 
-void js_throw(void*, uint32_t);
-
 void* exn = (void*)0;
 
-void SKIP_throw(void* exc) {
-  uint32_t rethow = exn == exc;
+__attribute__((noreturn)) void SKIP_throw(void* exc) {
   exn = exc;
-  js_throw(exc, rethow);
+  __builtin_wasm_throw(0, exc);
 }
 
 void SKIP_saveExn(void* exc) {

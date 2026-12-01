@@ -95,4 +95,28 @@ define i1 @SKIP_String_eq(ptr captures(none) %0, ptr captures(none) %1) nounwind
 @_ZTIN4skip13SkipExceptionE = external constant { ptr, ptr, ptr }, align 8
 
 declare void @SKIP_saveExn(ptr) nounwind willreturn memory(write, argmem: none) nofree
-declare void @SKIP_etry(ptr, ptr)
+
+define void @SKIP_etry(ptr %f.0, ptr %onError.1) unnamed_addr uwtable personality ptr @__gxx_wasm_personality_v0 {
+b0.entry:
+  %r20 = getelementptr inbounds i8, ptr %f.0, i32 -4
+  %r2 = load ptr, ptr %r20, align 4
+  %r22 = getelementptr inbounds i8, ptr %r2, i32 0
+  %r3 = load ptr, ptr %r22, align 4
+  invoke void %r3(ptr %f.0) to label %b6.exit unwind label %b1.rawcatch
+b1.rawcatch:
+  %cs = catchswitch within none [label %catch] unwind to caller
+catch:
+  %cp = catchpad within %cs [ptr null]
+  %r8 = call ptr @llvm.wasm.get.exception(token %cp)
+  catchret from %cp to label %b2.record_exc
+b2.record_exc:
+  tail call void @SKIP_saveExn(ptr %r8)
+  %r35 = getelementptr inbounds i8, ptr %onError.1, i32 -4
+  %r6 = load ptr, ptr %r35, align 4
+  %r37 = getelementptr inbounds i8, ptr %r6, i32 0
+  %r9 = load ptr, ptr %r37, align 4
+  tail call void %r9(ptr %onError.1)
+  ret void
+b6.exit:
+  ret void
+}

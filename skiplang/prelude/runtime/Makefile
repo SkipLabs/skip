@@ -6,7 +6,7 @@ CFLAGS += -I. -Werror -Wall -Wextra -Wno-sign-conversion -Wno-sometimes-uninitia
 # To add: -Wcast-align -Wcast-qual -Wimplicit-int-conversion -Wmissing-noreturn -Wpadded -Wreserved-identifier -Wshorten-64-to-32 -Wtautological-unsigned-zero-compare
 # -Watomic-implicit-seq-cst ?
 # If using -Weverything, you may want to add -Wno-declaration-after-statement -Wno-missing-prototypes -Wno-missing-variable-declarations -Wno-shadow -Wno-strict-prototypes -Wno-zero-length-array -Wno-unreachable-code-break -Wno-unreachable-code-return
-CC32FLAGS=-DSKIP32 --target=wasm32 -emit-llvm -nostdlibinc $(CFLAGS)
+CC32FLAGS=-DSKIP32 --target=wasm32 -emit-llvm -nostdlibinc -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false $(CFLAGS)
 CC64FLAGS=-DSKIP64 $(CFLAGS)
 
 CFILES=\

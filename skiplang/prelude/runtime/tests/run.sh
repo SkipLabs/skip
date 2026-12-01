@@ -62,6 +62,7 @@ for runtime_src in \
   runtime.c stdlib.c stack.c string.c native_eq.c splitmix64.c \
   xoroshiro128plus.c xxh3.c xxhash64.c runtime32_specific.c; do
   clang -DSKIP32 --target=wasm32 -S -emit-llvm -nostdlibinc \
+    -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
     -Wall -Wextra -Werror -Wno-sign-conversion -Wno-sometimes-uninitialized \
     -Wno-c2x-extensions -Wsign-compare -Wextra-semi-stmt -fstrict-flex-arrays=3 \
     -I"$runtime_test_sources/.." \
@@ -209,6 +210,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
 node "$runtime_test_sources/string_hash.mjs" "$runtime_test_dir/string-hash.wasm"
 
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
+  -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
   -Wall -Wextra -Werror -Wno-c2x-extensions \
   -I"$runtime_test_sources/.." -c "$runtime_test_sources/../runtime32_specific.c" \
   -o "$runtime_test_dir/runtime32-specific.o"
