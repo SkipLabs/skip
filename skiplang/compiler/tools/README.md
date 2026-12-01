@@ -40,9 +40,10 @@ deterministic and every module runs in exactly one shard. A module missing from
 the table, such as a new test file, still runs: it is weighted as a median
 module and the shard's log names it. To refresh the table, copy the times from
 the "Modules by elapsed time" block at the end of each shard's `command.log`
-artifact. A shard takes at least as long as its slowest module (about 180 s
-today), so more shards stop helping once each shard's expected total divided by
-`--jobs` falls below that.
+artifact. Within a shard, individual `unittest` test methods run concurrently
+across `--jobs` workers (each in its own subprocess and `TMPDIR`, scheduled
+longest estimated test first), so a shard is bounded by its slowest single test
+(about 60 s today) rather than its slowest module.
 
 The runner supplies compiler wrappers with explicit library paths for all
 executable tests. Individual modules can also be run with `python3 -m unittest`;
