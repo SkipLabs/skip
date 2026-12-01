@@ -557,15 +557,19 @@ def wait_failed:
   rollup_len: $rlen
 }'
 
-# Input: array of PR objects (gh pr list). Output: dashboard rows for all
-# auto-merge PRs: bucket = rebase | wait-merge | ci-running | ignored-red.
+# Input: array of PR objects (gh pr list); args: --arg base.
+# Output: dashboard rows for all auto-merge PRs:
+# bucket = rebase | wait-merge | ci-running | stacked | ignored-red.
 # shellcheck disable=SC2016
 JQ_DASH="$JQ_DEFS"'
+([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
+([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
 [ .[]
   | select(.autoMergeRequest != null and (.isDraft | not))
   | . as $pr
   | (ci_state) as $cs
   | (needs_rebase) as $nr
+  | (stacked_info($by_num; $by_branch; $base)) as $st
   | {
       number, title,
       branch: .headRefName,
@@ -573,12 +577,15 @@ JQ_DASH="$JQ_DEFS"'
       ci: $cs,
       failed: failed_checks,
       est: ci_est,
-      bucket: (if $cs == "red" then "ignored-red"
+      stackedOn: $st.parent,
+      stackedReason: $st.reason,
+      bucket: (if $st.stacked then "stacked"
+               elif $cs == "red" then "ignored-red"
                elif $cs == "pending" then "ci-running"
                elif ($nr | not) then "wait-merge"
                else "rebase" end)
     }
-] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "ci-running": 2, "ignored-red": 3}[$b]), .est, .number)'
+] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "ci-running": 2, "stacked": 3, "ignored-red": 4}[$b]), .est, .number)'
 }
 
 build_jq_programs
@@ -647,7 +654,7 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
     scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     dec=$(printf '%s' "$scan" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
-    dash=$(printf '%s' "$prs" | jq "$JQ_DASH" 2>/dev/null || echo '[]')
+    dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" "$JQ_DASH" 2>/dev/null || echo '[]')
     works='[]'
     if [ -d "$STATE_DIR/work" ]; then
         for w in "$STATE_DIR/work"/*/; do
@@ -683,6 +690,7 @@ cmd_board() {
         jq -r '(.dash // [])[] |
             "  #\(.number)  \(.bucket)\t" +
             (if .bucket == "ignored-red" then "failed: \(.failed | join(","))"
+             elif .bucket == "stacked" then (.stackedReason // "stacked")
              else "est-CI=\(.est)s" end) +
             "\t\(.mss)\t\(.title)"' <<<"$d"
     fi
@@ -756,21 +764,25 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     esac
     frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge) ' '┤' "$W")")
     local -a rows=()
-    while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, .title] | @tsv' <<<"$d")
+    local sreason
+    while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // ""), .title] | @tsv' <<<"$d")
     if [ "${#rows[@]}" = "0" ]; then
         frame+=("│ $(tui_fit '  (none)' "$cw") │")
     else
         for line in ${rows[@]+"${rows[@]}"}; do
-            IFS=$'\t' read -r bucket num est mss title <<<"$line"
+            IFS=$'\t' read -r bucket num est mss sreason title <<<"$line"
             local col="$C_RESET"
             case "$bucket" in
                 rebase) col="$C_YELLOW" ;;
                 wait-merge) col="$C_GREEN" ;;
                 ci-running) col="$C_BLUE" ;;
+                stacked) col="$C_CYAN" ;;
                 ignored-red) col="$C_RED" ;;
             esac
             if [ "$bucket" = "ignored-red" ]; then
                 plain="  #$num  $bucket  mss=$mss  $title"
+            elif [ "$bucket" = "stacked" ]; then
+                plain="  #$num  $bucket  ${sreason:-stacked}  $title"
             else
                 plain="  #$num  $bucket  est=${est}s  mss=$mss  $title"
             fi
@@ -2138,7 +2150,10 @@ cmd_selftest() {
 
     check "board: buckets (rebase first by est, then wait-merge, ci-running, ignored-red)" \
         "6,13,2,9,8,7,1,11,10,12,3|rebase,rebase,rebase,rebase,rebase,rebase,wait-merge,ci-running,ci-running,ci-running,ignored-red" \
-        "$(jq "$JQ_DASH" <<<"$fx" | jq -r '[.[] | {n: .number, b: .bucket}] | ([.[].n] | join(",")) + "|" + ([.[].b] | join(","))')"
+        "$(jq --arg base main "$JQ_DASH" <<<"$fx" | jq -r '[.[] | {n: .number, b: .bucket}] | ([.[].n] | join(",")) + "|" + ([.[].b] | join(","))')"
+    check "board: stacked PRs land in dedicated stacked bucket with parent reason" \
+        "20:stacked:base=#2,21:stacked:stacked-on=#2,22:rebase:" \
+        "$(jq --arg base main "$JQ_DASH" <<<"$fx_stacked" | jq -r '[.[] | select(.number >= 20) | "\(.number):\(.bucket):\(.stackedReason // "")"] | sort | join(",")')"
 
     # MERGE_BOT_PATH_EST override: rebuild with a custom path_est body, check
     # it is honored, then restore the environment-derived defs.
