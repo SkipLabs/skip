@@ -60,6 +60,10 @@ install-all-no-native:
 check-ts: install-all-no-native
 	../bin/check-ts.sh
 
+.PHONY: check-tscert
+check-tscert: install-all-no-native
+	../bin/check-tscert.sh
+
 .PHONY: build
 build: install
 	../bin/cd_sh .. "npm run build $(NPM_WORKSPACES) --if-present"

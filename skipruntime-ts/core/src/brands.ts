@@ -16,10 +16,16 @@
  * @packageDocumentation
  */
 
+// INVARIANT: Real runtime `unique symbol` values, intentionally NOT tagged
+// `@internal` (`stripInternal` would corrupt public `.d.ts`) and NOT listed in
+// package `exports` so external code cannot forge nominal brands or call
+// sealed `protected constructor(_seal: typeof ...)` on abstract bases.
 export const eagerCollectionBrand: unique symbol = Symbol(
   "Skip.eagerCollection",
 );
+// INVARIANT: See `eagerCollectionBrand`.
 export const lazyCollectionBrand: unique symbol = Symbol("Skip.lazyCollection");
+// INVARIANT: See `eagerCollectionBrand`.
 export const inputDefinitionBrand: unique symbol = Symbol(
   "Skip.inputDefinition",
 );
