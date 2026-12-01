@@ -15,7 +15,7 @@ Companion docs:
 - **No `UMap` / `USet` in `std`**: the unordered hash collections are **`UnorderedMap`** and **`UnorderedSet`** (`UMap` is compiler-internal).
 - **Never build an `Array` with `.append()` in a loop** (O(n²)): push into a `mutable Vector` and finish with `.collect(Array)` (or `.toArray()`).
 - **`uses Orderable, Equality` conflicts on `==`**: both traits define `==`. Override `fun ==(other: MyClass): Bool` explicitly; `!=` is inherited from `Equality`.
-- **`Hashable.hash()` is NOT `readonly`**: it requires an immutable receiver. Global `hash<T>(v: T): Int` works on any value via runtime `SKIP_hash`.
+- **`Hashable.hash()` is NOT `readonly`**: it requires an immutable receiver. Global `hash<T>(v: T): Int` (64-bit `SKIP_hash`) and `hash128<T>(v: T): UInt128` (128-bit `SKIP_hash128`) work on any value. For 128-bit byte/string hashing identical across `native64` and `wasm32`, use `XXH3` (fast non-cryptographic `XXH3_128bits`: `hash128String`, `combine128`) for internal identity or `Blake3` (cryptographic BLAKE3-128: `hash128String`, `combine128`) for untrusted external inputs and persisted content IDs.
 - **`String` has no `[]` indexing**: `s.length()` is O(n) Unicode scalar count; byte size is `String.byteSize(s): UInt32` or `s.bytes().size()`. `toInt()`/`toFloat()` crash on invalid input — use `toIntOption()` / `toFloatOption()`.
 - **Iterator consumption**: `.values()`/`.items()`/`.keys()` return a single-use `mutable Iterator`. Materialize with `.collect(Array)`, `.collect(Vector)`, `.collect(Map)`, or `.toArray()`.
 - **`List` and `SortedMap` do not declare `uses FromIterator`**: `iter.collect(List)` and `iter.collect(SortedMap)` fail typechecking — use `List::createFromIterator(iter)` / `SortedMap::createFromIterator(iter)` instead.
