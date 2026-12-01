@@ -4449,13 +4449,27 @@ fun patterns(
 ): ((TUtils.Env, TUtils.Acc), List<TAst.Pattern>) {
   einfo = TUtils.InitPat(ety);
   pat_level = acc.level;
-  pats.map_foldl(
+  base_tc = acc.tparam_constraints;
+  branch_tcs = mutable Vector[];
+  ((env1, acc1), pats1) = pats.map_foldl(
     ((env_acc, pat) -> {
-      (env1, acc1) = env_acc;
-      pattern(context, next_id, env1, acc1, pat_level, einfo, pat)
+      (env_cur, acc_cur) = env_acc;
+      ((env_next, acc_next), pat_typed) = pattern(
+        context,
+        next_id,
+        env_cur,
+        acc_cur with {tparam_constraints => base_tc},
+        pat_level,
+        einfo,
+        pat,
+      );
+      branch_tcs.push(acc_next.tparam_constraints);
+      ((env_next, acc_next), pat_typed)
     }),
     (env, acc),
-  )
+  );
+  merged_tc = base_tc.intersectOrBranches(branch_tcs.collect(Array));
+  ((env1, acc1 with {tparam_constraints => merged_tc}), pats1)
 }
 
 fun pattern(
@@ -4653,30 +4667,43 @@ fun pattern_(
     ((env2, acc2), (final_ty, pat_as))
   | N.Pat_or(pats) ->
     invariant(!pats.isEmpty(), "ICE empty or-pattern");
+    base_tc = acc.tparam_constraints;
+    branch_tcs = mutable Vector[];
     ((env1, acc1), pats1) = pats.mapAcc(
       (env_acc, pat) -> {
         (e, a) = env_acc;
-        pattern(context, next_id, e, a, pat_level, einfo, pat)
+        ((e1, a1), p1) = pattern(
+          context,
+          next_id,
+          e,
+          a with {tparam_constraints => base_tc},
+          pat_level,
+          einfo,
+          pat,
+        );
+        branch_tcs.push(a1.tparam_constraints);
+        ((e1, a1), p1)
       },
       (env, acc),
     );
-    (acc2, joined_ty) = pats1.foldl(
-      (acc_ty, pat) -> {
-        (a, ty) = acc_ty;
-        pat_ty = TAstUtils.get_type_of_pattern(pat);
-        TUtils.join(
-          context,
-          next_id,
-          env1,
-          pos,
-          "Invalid or-pattern",
-          a,
-          ty,
-          pat_ty,
-        )
-      },
-      (acc1, ((pos, N.Tanything()) : N.Type_)),
-    );
+    !acc1 = acc1 with {
+      tparam_constraints => base_tc.intersectOrBranches(
+        branch_tcs.collect(Array),
+      ),
+    };
+    (acc2, joined_ty) = try {
+      pats1.foldl(
+        (acc_ty, pat) -> {
+          (a, ty) = acc_ty;
+          pat_ty = TAstUtils.get_type_of_pattern(pat);
+          TUtils.join_exn(context, next_id, env1, a, ty, pat_ty)
+        },
+        (acc1, ((pos, N.Tanything()) : N.Type_)),
+      )
+    } catch {
+    | Types.Exception _ -> (acc1, ety)
+    | exn -> throw exn
+    };
     ((env1, acc2), (joined_ty, (pos, TAst.Pat_or(pats1))))
   }
 }
