@@ -481,6 +481,23 @@ JQ_SCAN_RED_NOAUTO="$JQ_DEFS"'
       failed_checks: ($pr | failed_checks), expectedCiSeconds: ($pr | ci_est) }
 ] | sort_by(.expectedCiSeconds, .number)'
 
+# Input: array of PR objects; args: --arg owner, --arg base, --argjson skip.
+# Output: auto-merge PRs that are NOT behind and currently have CI running
+# (possibly about to merge). Checked once on startup in cmd_run so we don't
+# immediately rebase another PR into a race with an already in-flight merge.
+# shellcheck disable=SC2016
+JQ_INFLIGHT="$JQ_DEFS"'
+([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
+([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
+[ .[]
+  | select(.autoMergeRequest != null and (.isDraft | not))
+  | select(($skip | length) == 0
+           or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
+  | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
+  | select((needs_rebase | not) and (ci_state == "pending"))
+  | { number, title, branch: .headRefName, mergeStateStatus }
+] | sort_by(.number)'
+
 # Input: scan output array. Output: scheduling decision.
 # shellcheck disable=SC2016
 JQ_PICK="$JQ_DEFS"'
@@ -1817,6 +1834,18 @@ cmd_run() {
     acquire_lock
     ensure_clone
     log "merge-bot run: repo=$REPO poll=${POLL_SECONDS}s ci-timeout=${CI_TIMEOUT}s ci-fix-attempts=$CI_FIX_ATTEMPTS dry-run=$DRY_RUN agent=${AGENT_CMD:-<default vibe>}"
+    # Startup guard (only on start): if an up-to-date auto-merge PR already has
+    # CI running, wait for it to settle before picking another PR to rebase.
+    local inflight ipr irc
+    if inflight=$(scan_json "$JQ_INFLIGHT"); then
+        ipr=$(jq -r '.[0].number // empty' <<<"$inflight")
+        if [ -n "$ipr" ]; then
+            log "startup: PR $ipr is auto-merge + up-to-date with CI running; waiting up to ${CI_TIMEOUT}s before picking another PR"
+            irc=0
+            cmd_wait "$ipr" "$CI_TIMEOUT" || irc=$?
+            log "startup: finished waiting on PR $ipr (rc=$irc); entering normal loop"
+        fi
+    fi
     while :; do
         local dec action pr rc
         rotate_log_if_large
@@ -2113,6 +2142,25 @@ cmd_selftest() {
         '{"action":"rebase","pr":6,"est":300}' "$(jq -c "$JQ_PICK" <<<"$(jq 'map(select(.number != 1))' <<<"$scan")")"
     check "pick: nothing ready -> idle" \
         '{"action":"idle"}' "$(jq -c "$JQ_PICK" <<<"[]")"
+
+    # startup in-flight guard: only auto-merge + up-to-date + pending CI PRs
+    local fx_inflight
+    fx_inflight=$(jq '. + [
+      {number: 30, title: "in-flight up-to-date pending", baseRefName: "main", headRefName: "f30",
+       headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false,
+       autoMergeRequest: {mergeMethod: "MERGE"}, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE",
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}], files: []},
+      {number: 31, title: "pending without auto-merge", baseRefName: "main", headRefName: "f31",
+       headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false,
+       autoMergeRequest: null, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE",
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}], files: []},
+      {number: 32, title: "pending on non-main base", baseRefName: "feat/other", headRefName: "f32",
+       headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false,
+       autoMergeRequest: {mergeMethod: "MERGE"}, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE",
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}], files: []}
+    ]' <<<"$fx")
+    check "startup inflight: selects only auto-merge + up-to-date + pending CI PR (#30, ignoring BEHIND #10 / no-auto #31 / non-main #32)" \
+        "[30]" "$(jq --arg owner SkipLabs --arg base main --argjson skip '["do-not-merge"]' "$JQ_INFLIGHT" <<<"$fx_inflight" | jq -c '[.[].number]')"
 
     # wait evaluation: post-push lag guards against stale DIRTY / stale CI failure
     local w_old_dirty w_new_dirty w_old_fail w_new_fail w_new_behind w_merged
