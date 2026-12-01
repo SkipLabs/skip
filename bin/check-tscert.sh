@@ -28,7 +28,8 @@ if [ -z "${SKIP_TS_BUILD:-}" ]; then
     skiplang/skjson/ts/binding \
     skiplang/skjson/ts/wasm \
     skipruntime-ts/core \
-    skipruntime-ts/helpers; do
+    skipruntime-ts/helpers \
+    skipruntime-ts/addon; do
     "$SCRIPT_DIR/cd_sh" "$dir" "npm run build"
   done
   "$SCRIPT_DIR/cd_sh" "skipruntime-ts/wasm" "npm run typecheck"
