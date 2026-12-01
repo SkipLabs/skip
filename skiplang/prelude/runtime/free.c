@@ -14,11 +14,12 @@ extern sk_list_t* sk_external_pointers;
 
 static SkipInt test_counter = 0;
 
-void SKIP_test_free_external_pointer(SkipInt /* n */) {
+void SKIP_test_free_external_pointer(uint32_t n) {
+  (void)n;
   test_counter++;
 }
 
-SkipInt SKIP_get_free_test_counter() {
+SkipInt SKIP_get_free_test_counter(void) {
   return test_counter;
 }
 
