@@ -11,10 +11,6 @@ static inline uint64_t sk_hash_word(uint64_t state, const void* p) {
   return sk_hash_u64(state, (uint64_t)w);
 }
 
-SkipInt SKIP_hash_combine(SkipInt h1, SkipInt h2) {
-  return (SkipInt)sk_hash_u64((uint64_t)h1, (uint64_t)h2);
-}
-
 /*****************************************************************************/
 /* Hashing of SKIP objects. */
 /*****************************************************************************/

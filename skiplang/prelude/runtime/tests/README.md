@@ -270,7 +270,7 @@ node skiplang/prelude/runtime/tests/float_to_string.mjs /tmp/float-to-string.was
 
 # Runtime SKIP_hash (native and Wasm)
 
-`hash.c` exercises `SKIP_hash` and `SKIP_hash_combine` on both native (under
+`hash.c` exercises `SKIP_hash` on both native (under
 UBSan at `-O0` and `-O2`) and Wasm (`--target=wasm32 -DSKIP32 -nostdlibinc`,
 checking that no `__multi3` import is emitted). It covers rapidhash across all
 length branches, zero-allocation inline stack traversal and heap spill (> 64
