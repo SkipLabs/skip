@@ -64,7 +64,16 @@ fun main(): void {
       .define("SKIP32")
       .files(wasm_srcs)
       .file(magic_c)
-      .flags(Array["--target=wasm32", "-emit-llvm", "-nostdlibinc"])
+      .flags(
+        Array[
+          "--target=wasm32",
+          "-emit-llvm",
+          "-nostdlibinc",
+          "-fwasm-exceptions",
+          "-mllvm",
+          "-wasm-use-legacy-eh=false",
+        ],
+      )
       .compile("skip_runtime");
     print_string("skargo:skc-preamble=preamble/preamble32.ll");
     print_string("skargo:rerun-if-changed=preamble/preamble32.ll")

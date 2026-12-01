@@ -780,6 +780,10 @@ class LinksImpl implements Links {
     );
   }
 
+  throwExternalException(err: unknown): never {
+    return this.utils.throwExternalException(err);
+  }
+
   //
   getErrorHdl(exn: ptr<Internal.Exception>): Handle<Error> {
     return this.tobinding.SkipRuntime_getErrorHdl(exn);
@@ -1116,84 +1120,131 @@ class Manager implements ToWasmManager {
   prepare(wasm: object) {
     const links = new LinksImpl(this.env);
     const toWasm = wasm as ToWasm;
+    const wrap = <Args extends unknown[], R>(
+      fn: (...args: Args) => R,
+    ): ((...args: Args) => R) => {
+      return (...args: Args): R => {
+        try {
+          return fn(...args);
+        } catch (exn) {
+          return links.throwExternalException(exn);
+        }
+      };
+    };
 
     //
 
-    toWasm.SkipRuntime_getErrorHdl = links.getErrorHdl.bind(links);
-    toWasm.SkipRuntime_pushContext = links.pushContext.bind(links);
-    toWasm.SkipRuntime_popContext = links.popContext.bind(links);
-    toWasm.SkipRuntime_getContext = links.getContext.bind(links);
-    toWasm.SkipRuntime_getFork = links.getFork.bind(links);
-    toWasm.SkipRuntime_getChangeManager = links.getChangeManager.bind(links);
+    toWasm.SkipRuntime_getErrorHdl = wrap(links.getErrorHdl.bind(links));
+    toWasm.SkipRuntime_pushContext = wrap(links.pushContext.bind(links));
+    toWasm.SkipRuntime_popContext = wrap(links.popContext.bind(links));
+    toWasm.SkipRuntime_getContext = wrap(links.getContext.bind(links));
+    toWasm.SkipRuntime_getFork = wrap(links.getFork.bind(links));
+    toWasm.SkipRuntime_getChangeManager = wrap(
+      links.getChangeManager.bind(links),
+    );
 
     // Mapper
 
-    toWasm.SkipRuntime_Mapper__mapEntry = links.mapEntryOfMapper.bind(links);
-    toWasm.SkipRuntime_Mapper__getInfo = links.getInfoOfMapper.bind(links);
-    toWasm.SkipRuntime_Mapper__isEquals = links.isEqualsOfMapper.bind(links);
-    toWasm.SkipRuntime_deleteMapper = links.deleteMapper.bind(links);
+    toWasm.SkipRuntime_Mapper__mapEntry = wrap(
+      links.mapEntryOfMapper.bind(links),
+    );
+    toWasm.SkipRuntime_Mapper__getInfo = wrap(
+      links.getInfoOfMapper.bind(links),
+    );
+    toWasm.SkipRuntime_Mapper__isEquals = wrap(
+      links.isEqualsOfMapper.bind(links),
+    );
+    toWasm.SkipRuntime_deleteMapper = wrap(links.deleteMapper.bind(links));
 
     // LazyCompute
 
-    toWasm.SkipRuntime_LazyCompute__compute =
-      links.computeOfLazyCompute.bind(links);
-    toWasm.SkipRuntime_LazyCompute__getInfo =
-      links.getInfoOfLazyCompute.bind(links);
-    toWasm.SkipRuntime_LazyCompute__isEquals =
-      links.isEqualsOfLazyCompute.bind(links);
-    toWasm.SkipRuntime_deleteLazyCompute = links.deleteLazyCompute.bind(links);
+    toWasm.SkipRuntime_LazyCompute__compute = wrap(
+      links.computeOfLazyCompute.bind(links),
+    );
+    toWasm.SkipRuntime_LazyCompute__getInfo = wrap(
+      links.getInfoOfLazyCompute.bind(links),
+    );
+    toWasm.SkipRuntime_LazyCompute__isEquals = wrap(
+      links.isEqualsOfLazyCompute.bind(links),
+    );
+    toWasm.SkipRuntime_deleteLazyCompute = wrap(
+      links.deleteLazyCompute.bind(links),
+    );
 
     // Resource
 
-    toWasm.SkipRuntime_Resource__instantiate =
-      links.instantiateOfResource.bind(links);
-    toWasm.SkipRuntime_deleteResource = links.deleteResource.bind(links);
+    toWasm.SkipRuntime_Resource__instantiate = wrap(
+      links.instantiateOfResource.bind(links),
+    );
+    toWasm.SkipRuntime_deleteResource = wrap(links.deleteResource.bind(links));
 
     // ServiceDefinition
 
-    toWasm.SkipRuntime_ServiceDefinition__createGraph =
-      links.createGraphOfServiceDefinition.bind(links);
-    toWasm.SkipRuntime_ServiceDefinition__inputs =
-      links.inputsOfServiceDefinition.bind(links);
-    toWasm.SkipRuntime_ServiceDefinition__resources =
-      links.resourcesOfServiceDefinition.bind(links);
-    toWasm.SkipRuntime_ServiceDefinition__initialData =
-      links.initialDataOfServiceDefinition.bind(links);
-    toWasm.SkipRuntime_ServiceDefinition__buildResource =
-      links.buildResourceOfServiceDefinition.bind(links);
-    toWasm.SkipRuntime_ServiceDefinition__subscribe =
-      links.subscribeOfServiceDefinition.bind(links);
-    toWasm.SkipRuntime_ServiceDefinition__unsubscribe =
-      links.unsubscribeOfServiceDefinition.bind(links);
-    toWasm.SkipRuntime_ServiceDefinition__shutdown =
-      links.shutdownOfServiceDefinition.bind(links);
-    toWasm.SkipRuntime_deleteService = links.deleteService.bind(links);
+    toWasm.SkipRuntime_ServiceDefinition__createGraph = wrap(
+      links.createGraphOfServiceDefinition.bind(links),
+    );
+    toWasm.SkipRuntime_ServiceDefinition__inputs = wrap(
+      links.inputsOfServiceDefinition.bind(links),
+    );
+    toWasm.SkipRuntime_ServiceDefinition__resources = wrap(
+      links.resourcesOfServiceDefinition.bind(links),
+    );
+    toWasm.SkipRuntime_ServiceDefinition__initialData = wrap(
+      links.initialDataOfServiceDefinition.bind(links),
+    );
+    toWasm.SkipRuntime_ServiceDefinition__buildResource = wrap(
+      links.buildResourceOfServiceDefinition.bind(links),
+    );
+    toWasm.SkipRuntime_ServiceDefinition__subscribe = wrap(
+      links.subscribeOfServiceDefinition.bind(links),
+    );
+    toWasm.SkipRuntime_ServiceDefinition__unsubscribe = wrap(
+      links.unsubscribeOfServiceDefinition.bind(links),
+    );
+    toWasm.SkipRuntime_ServiceDefinition__shutdown = wrap(
+      links.shutdownOfServiceDefinition.bind(links),
+    );
+    toWasm.SkipRuntime_deleteService = wrap(links.deleteService.bind(links));
 
     // ChangeManager
 
-    toWasm.SkipRuntime_ChangeManager__needInputReload =
-      links.needInputReloadOfChangeManager.bind(links);
-    toWasm.SkipRuntime_ChangeManager__needResourceReload =
-      links.needResourceReloadOfChangeManager.bind(links);
-    toWasm.SkipRuntime_ChangeManager__needExternalServiceReload =
-      links.needExternalServiceReloadOfChangeManager.bind(links);
+    toWasm.SkipRuntime_ChangeManager__needInputReload = wrap(
+      links.needInputReloadOfChangeManager.bind(links),
+    );
+    toWasm.SkipRuntime_ChangeManager__needResourceReload = wrap(
+      links.needResourceReloadOfChangeManager.bind(links),
+    );
+    toWasm.SkipRuntime_ChangeManager__needExternalServiceReload = wrap(
+      links.needExternalServiceReloadOfChangeManager.bind(links),
+    );
 
     // Notifier
 
-    toWasm.SkipRuntime_Notifier__subscribed =
-      links.subscribedOfNotifier.bind(links);
-    toWasm.SkipRuntime_Notifier__notify = links.notifyOfNotifier.bind(links);
-    toWasm.SkipRuntime_Notifier__close = links.closeOfNotifier.bind(links);
-    toWasm.SkipRuntime_deleteNotifier = links.deleteNotifier.bind(links);
+    toWasm.SkipRuntime_Notifier__subscribed = wrap(
+      links.subscribedOfNotifier.bind(links),
+    );
+    toWasm.SkipRuntime_Notifier__notify = wrap(
+      links.notifyOfNotifier.bind(links),
+    );
+    toWasm.SkipRuntime_Notifier__close = wrap(
+      links.closeOfNotifier.bind(links),
+    );
+    toWasm.SkipRuntime_deleteNotifier = wrap(links.deleteNotifier.bind(links));
 
     // Reducer
 
-    toWasm.SkipRuntime_Reducer__init = links.initOfReducer.bind(links);
-    toWasm.SkipRuntime_Reducer__add = links.addOfReducer.bind(links);
-    toWasm.SkipRuntime_Reducer__remove = links.removeOfReducer.bind(links);
-    toWasm.SkipRuntime_Reducer__isEquals = links.isEqualsOfReducer.bind(links);
-    toWasm.SkipRuntime_Reducer__getInfo = links.getInfoOfReducer.bind(links);
-    toWasm.SkipRuntime_deleteReducer = links.deleteReducer.bind(links);
+    toWasm.SkipRuntime_Reducer__init = wrap(links.initOfReducer.bind(links));
+    toWasm.SkipRuntime_Reducer__add = wrap(links.addOfReducer.bind(links));
+    toWasm.SkipRuntime_Reducer__remove = wrap(
+      links.removeOfReducer.bind(links),
+    );
+    toWasm.SkipRuntime_Reducer__isEquals = wrap(
+      links.isEqualsOfReducer.bind(links),
+    );
+    toWasm.SkipRuntime_Reducer__getInfo = wrap(
+      links.getInfoOfReducer.bind(links),
+    );
+    toWasm.SkipRuntime_deleteReducer = wrap(links.deleteReducer.bind(links));
 
     return links;
   }
