@@ -1,6 +1,6 @@
-// Standalone native and Wasm regression tests for SKIP_hash and
-// SKIP_hash_combine (rapidhash primitive, stack-local inline traversal buffer
-// and heap spill, NULL ref-slot disambiguation, array length and nominal type
+// Standalone native and Wasm regression tests for SKIP_hash (rapidhash
+// primitive, stack-local inline traversal buffer and heap spill, NULL ref-slot
+// disambiguation, array length and nominal type
 // identity, and string hashing across all rapidhash length branches).
 #ifdef SKIP32
 #define HASH_TEST_WASM 1
@@ -301,14 +301,6 @@ int run_hash_tests(void) {
   memcpy(elems_storage[SPILL_LEN - 1].payload, &mutated, sizeof(mutated));
   uint64_t h_big3 = SKIP_hash(make_ref_array(&big_arr, SPILL_LEN));
   check(h_big1 != h_big3);
-
-  // 7. SKIP_hash_combine: non-commutative, deterministic, distinct from inputs.
-  SkipInt c12 = SKIP_hash_combine(1, 2);
-  SkipInt c21 = SKIP_hash_combine(2, 1);
-  SkipInt c12_again = SKIP_hash_combine(1, 2);
-  check(c12 == c12_again);
-  check(c12 != c21);
-  check(c12 != 1 && c12 != 2);
 
   return 0;
 }
