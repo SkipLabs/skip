@@ -4,16 +4,18 @@
 Each fixture deletes its cache on completion. Run this command inside
 incremental_profile.py to bound aggregate memory, disk use and elapsed time.
 
-Test modules run concurrently (--jobs), each in its own unittest process with
-its own TMPDIR. Tests within a module stay serial. A module's output is printed
-as one block when it finishes, followed by the slowest tests overall.
+Individual unittest test methods run concurrently (--jobs), each in its own
+unittest process with its own TMPDIR, scheduled longest estimated test first.
+A test's output is printed as one block when it finishes, followed by per-module
+elapsed totals and the slowest tests overall.
 
 --shard INDEX/TOTAL runs one of TOTAL disjoint subsets of the modules, balanced
 by EXPECTED_SECONDS, so CI can split the suite across containers.
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
 import re
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 
 COMPILER_SELECTORS = (
     "SKC_ARCHIVE_TEST_COMPILER",
@@ -42,7 +45,8 @@ DURATION = re.compile(r"^(?P<seconds>\d+(?:\.\d+)?)s\s+(?P<test>\S.*)$")
 
 
 # Elapsed seconds per module in CircleCI's backend-regressions job (xlarge.gen2,
-# 2 shards, --jobs 8; build 31541). Only --shard uses them, to balance shards.
+# 2 shards, --jobs 8; build 31541). --shard uses them to balance shards, and
+# order_tests uses them to start slow tests first.
 # Refresh from the "Modules by elapsed time" block of each shard's log when a
 # module's time changes a lot or a module is added.
 EXPECTED_SECONDS = {
@@ -128,9 +132,67 @@ def parse_shard(value):
     return index, total
 
 
-def run_module(module, tools, env, root):
-    module_tmp = root / module
-    module_tmp.mkdir()
+def _iter_tests(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _iter_tests(item)
+        else:
+            yield item
+
+
+def discover_tests(targets, tools):
+    """Expand module/class/method targets into individual unittest test IDs.
+
+    If a target fails to import or yields a unittest _FailedTest placeholder,
+    keep the raw target so the worker subprocess reports the error cleanly.
+    """
+    tools_str = str(tools)
+    added_path = tools_str not in sys.path
+    if added_path:
+        sys.path.insert(0, tools_str)
+    try:
+        loader = unittest.TestLoader()
+        discovered = []
+        seen = set()
+        for target in targets:
+            try:
+                suite = loader.loadTestsFromName(target)
+                cases = list(_iter_tests(suite))
+            except Exception:
+                cases = []
+            if not cases or any(
+                type(case).__name__ == "_FailedTest" for case in cases
+            ):
+                ids = [target]
+            else:
+                ids = [case.id() for case in cases]
+            for test_id in ids:
+                if test_id not in seen:
+                    seen.add(test_id)
+                    discovered.append(test_id)
+        return discovered
+    finally:
+        if added_path and tools_str in sys.path:
+            sys.path.remove(tools_str)
+
+
+def order_tests(tests, expected=None):
+    """Order tests longest estimated duration first to avoid straggler tails.
+
+    A test's estimated duration is its module's expected seconds divided by the
+    number of tests in that module. Ties break by test ID.
+    """
+    counts = Counter(test.split(".", 1)[0] for test in tests)
+
+    def key(test):
+        module = test.split(".", 1)[0]
+        return (-expected_seconds(module, expected) / counts[module], test)
+
+    return sorted(tests, key=key)
+
+
+def run_test(test, tmp_dir, tools, env):
+    tmp_dir.mkdir()
     started = time.monotonic()
     result = subprocess.run(
         [
@@ -140,15 +202,15 @@ def run_module(module, tools, env, root):
             "--durations",
             "0",
             "-v",
-            module,
+            test,
         ],
         cwd=tools,
-        env=dict(env, TMPDIR=str(module_tmp)),
+        env=dict(env, TMPDIR=str(tmp_dir)),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
-    return module, result.returncode, result.stdout, time.monotonic() - started
+    return test, result.returncode, result.stdout, time.monotonic() - started
 
 
 def parse_durations(output):
@@ -186,7 +248,7 @@ def main():
         "--jobs",
         type=int,
         default=default_jobs(),
-        help="Test modules to run concurrently (default: %(default)s)",
+        help="Test methods to run concurrently (default: %(default)s)",
     )
     parser.add_argument(
         "--slowest",
@@ -203,7 +265,7 @@ def main():
     parser.add_argument(
         "modules",
         nargs="*",
-        help="Test modules to run, e.g. test_vtable_slots (default: all)",
+        help="Test modules or unittest targets to run (default: all)",
     )
     args = parser.parse_args()
     if args.jobs < 1:
@@ -257,39 +319,48 @@ def main():
             env["SKC_ARCHIVE_LEGACY_COMPILER"] = wrapper(
                 "legacy-skc", args.legacy_compiler
             )
+        tests = order_tests(discover_tests(modules, tools))
         started = time.monotonic()
-        failed, durations, summary = [], [], []
+        failed, durations = [], []
+        module_elapsed = defaultdict(float)
+        module_failed = defaultdict(bool)
         print(
-            f"Running {len(modules)} test modules, {args.jobs} at a time",
+            f"Running {len(tests)} tests from {len(modules)} modules, "
+            f"{args.jobs} at a time",
             flush=True,
         )
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             jobs = [
-                pool.submit(run_module, module, tools, env, root)
-                for module in modules
+                pool.submit(run_test, test, root / f"t{i}", tools, env)
+                for i, test in enumerate(tests)
             ]
-            for job in jobs:
-                module, returncode, output, elapsed = job.result()
+            for job in as_completed(jobs):
+                test, returncode, output, elapsed = job.result()
+                module = test.split(".", 1)[0]
                 status = "ok" if returncode == 0 else "FAILED"
-                print(f"===== {module}: {status} in {elapsed:.0f}s =====")
+                print(f"===== {test}: {status} in {elapsed:.1f}s =====")
                 print(output, end="", flush=True)
-                summary.append((elapsed, module, status))
-                durations.extend(parse_durations(output))
+                module_elapsed[module] += elapsed
                 if returncode:
-                    failed.append(module)
+                    module_failed[module] = True
+                    failed.append(test)
+                durations.extend(parse_durations(output))
         total = time.monotonic() - started
-        print(f"\nModules by elapsed time ({total:.0f}s total):")
-        for elapsed, module, status in sorted(summary, reverse=True):
-            print(f"  {elapsed:7.1f}s  {module}  {status}")
+        print(f"\nModules by elapsed time ({total:.0f}s wall):")
+        for module in sorted(
+            module_elapsed, key=lambda m: module_elapsed[m], reverse=True
+        ):
+            status = "FAILED" if module_failed[module] else "ok"
+            print(f"  {module_elapsed[module]:7.1f}s  {module}  {status}")
         if args.slowest and durations:
             slowest = sorted(durations, reverse=True)[: args.slowest]
             print(f"\nSlowest {len(slowest)} tests:")
             for seconds, test in slowest:
                 print(f"  {seconds:7.1f}s  {test}")
         if failed:
-            print(f"\nFAILED modules: {' '.join(failed)}")
+            print(f"\nFAILED tests ({len(failed)}): {' '.join(sorted(failed))}")
             return 1
-        print(f"\nAll {len(modules)} test modules passed.")
+        print(f"\nAll {len(tests)} tests ({len(modules)} modules) passed.")
         return 0
 
 
