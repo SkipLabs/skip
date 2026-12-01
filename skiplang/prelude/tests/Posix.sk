@@ -1,0 +1,32 @@
+module alias T = SKTest;
+
+module PosixTest;
+
+@test
+fun testWaitpidExplicitNohangFalseBlocks(): void {
+  p = Posix.Popen::create{
+    args => Array["sh", "-c", "sleep 0.1; exit 7"],
+  }.fromSuccess();
+  // Explicit nohang = false must block until exit rather than returning -1.
+  // Regression test: previously waitpid was @cpp_extern with a default
+  // argument, so passing explicit `false` passed optional.supplied = 1 in the
+  // second ABI register, which C read as nohang = true (WNOHANG).
+  stat = Posix.waitpid(p.process.pid, false);
+  T.expectTrue(stat != -1);
+  T.expectTrue(Posix.wifexited(stat));
+  T.expectFalse(Posix.wifsignaled(stat));
+  T.expectFalse(Posix.wifstopped(stat));
+  T.expectEq(Posix.wexitstatus(stat), 7);
+}
+
+@test
+fun testWaitpidNohangTrueReturnsMinusOneWhileRunning(): void {
+  p = Posix.Popen::create{
+    args => Array["sh", "-c", "sleep 0.2; exit 0"],
+  }.fromSuccess();
+  T.expectEq(Posix.waitpid(p.process.pid, true), -1);
+  status = p.wait();
+  T.expectTrue(status.success());
+}
+
+module end;

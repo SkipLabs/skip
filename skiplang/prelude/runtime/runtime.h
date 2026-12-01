@@ -35,8 +35,8 @@ typedef uint64_t SkipInt;
 
 #ifdef CTX_TABLE
 #define CTX_TABLE_CAPACITY 256
-void sk_clean_ctx_table();
-void sk_print_ctx_table();
+void sk_clean_ctx_table(void);
+void sk_print_ctx_table(void);
 #endif
 
 /*****************************************************************************/
@@ -334,12 +334,12 @@ uint32_t SKIP_getArraySize(char*);
 char* SKIP_get_free_slot(uint32_t);
 void* SKIP_intern(void* obj);
 void* SKIP_intern_shared(void* obj);
-void SKIP_invalid_utf8();
+void SKIP_invalid_utf8(void);
 SkipInt SKIP_isEq(char* obj1, char* obj2);
 uint32_t SKIP_is_string(char* obj);
 void SKIP_print_char(uint32_t);
-int32_t SKIP_read_line_fill();
-int32_t SKIP_read_to_end_fill();
+int32_t SKIP_read_line_fill(void);
+int32_t SKIP_read_to_end_fill(void);
 uint32_t SKIP_read_line_get(uint32_t);
 Context SKIP_resolve_context(uint64_t, Context context, Context obj,
                              char* synchronizer, char* lockedF);
@@ -349,8 +349,8 @@ void SKIP_throw(void*);
 __attribute__((noreturn)) void SKIP_throw_cruntime(int32_t);
 
 void sk_commit(Contexts, uint32_t);
-Contexts SKIP_contexts_get_unsafe();
-Contexts SKIP_contexts_get();
+Contexts SKIP_contexts_get_unsafe(void);
+Contexts SKIP_contexts_get(void);
 void sk_contexts_set(Contexts);
 void sk_contexts_set_unsafe(Contexts);
 uintptr_t sk_decr_ref_count(void*);
@@ -372,8 +372,8 @@ uint32_t SKIP_has_fork_context(Contexts, Fork);
 void sk_add_ftable(void* ptr, size_t size);
 void* sk_get_ftable(size_t size);
 #endif
-void sk_global_lock();
-void sk_global_unlock();
+void sk_global_lock(void);
+void sk_global_unlock(void);
 void sk_incr_ref_count(void*);
 int sk_is_const(void*);
 int sk_is_large_page(sk_obstack_t* page);
@@ -383,30 +383,30 @@ char* sk_new_const(char* cst);
 void sk_obstack_attach_page(sk_obstack_t* lpage, sk_obstack_t* next);
 size_t sk_page_size(sk_obstack_t* page);
 void* sk_palloc(size_t size);
-void sk_persist_consts();
+void sk_persist_consts(void);
 void sk_pfree_size(void*, size_t);
 void sk_print_int(SkipInt);
-void sk_staging();
+void sk_staging(void);
 char* sk_string_create(const char* buffer, uint32_t size);
 void sk_string_check_c_safe(char* str);
-void throw_Invalid_utf8();
+void throw_Invalid_utf8(void);
 void todo(char* err, char* msg);
-char* sk_get_external_pointer();
+char* sk_get_external_pointer(void);
 char* sk_get_external_pointer_destructor(char* obj);
 uint32_t sk_get_external_pointer_value(char* obj);
 uint32_t sk_get_magic_number(char* obj);
 void sk_call_external_pointer_destructor(char*, uint32_t);
-int sk_is_nofile_mode();
-void sk_check_has_lock();
+int sk_is_nofile_mode(void);
+void sk_check_has_lock(void);
 void sk_free_obj(sk_stack_t* st, char* obj);
-void sk_free_external_pointers();
+void sk_free_external_pointers(void);
 uintptr_t sk_get_ref_count(void* obj);
-void SKIP_throwInvalidSynchronization();
+void SKIP_throwInvalidSynchronization(void);
 void SKIP_call_finalize(char*, char*);
 void SKIP_exit(SkipInt);
 void sk_heap_sort(sk_cell_t* arr, size_t n);
 #ifdef SKIP32
-int SKIP_get_version();
+int SKIP_get_version(void);
 #endif
 
 #endif
