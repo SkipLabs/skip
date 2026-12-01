@@ -1,0 +1,304 @@
+module Runtime_TryFinallyEdgeCases;
+
+class E1() extends Exception
+class E2() extends Exception
+
+mutable class Counter(mutable value: Int) {
+  mutable fun bumpInFinally(doThrow: Bool): Int {
+    try {
+      this.!value = this.value + 1;
+      if (doThrow) throw E1();
+      this.value
+    } finally {
+      this.!value = this.value + 10
+    }
+  }
+
+  readonly fun readInFinally(): Int {
+    seen = 0;
+    r = try {
+      this.value
+    } finally {
+      !seen = this.value
+    };
+    r + seen
+  }
+}
+
+trait CopyBox {
+  fun copyInFinally(): inst {
+    ran = false;
+    res = try {
+      this
+    } finally {
+      !ran = true
+    };
+    if (ran) res else res
+  }
+}
+
+class SubBox<T>(x: T) uses CopyBox
+
+class Box<T>(x: T)
+
+extension class Box {
+  fun extInFinally(): T {
+    try {
+      this.x
+    } finally {
+      void
+    }
+  }
+}
+
+class HasFinallyField(finally: Int)
+
+class HasFinallyMethod(v: Int) {
+  fun finally(): Int {
+    this.v
+  }
+}
+
+@no_inline
+fun diverge<T>(): T {
+  throw E1()
+}
+
+fun optReturn(): ?Int {
+  try {
+    None()
+  } finally {
+    void
+  }
+}
+
+fun arrReturn(): Array<Int> {
+  try {
+    Array[]
+  } finally {
+    void
+  }
+}
+
+fun divergeReturn(log: mutable Vector<String>): Int {
+  try {
+    throw E1()
+  } finally {
+    log.push("diverge:finally")
+  }
+}
+
+fun polyDivergeReturn(log: mutable Vector<String>): String {
+  try {
+    diverge()
+  } finally {
+    log.push("poly-diverge:finally")
+  }
+}
+
+untracked fun untrackedInFinally(log: mutable Vector<String>): Int {
+  try {
+    7
+  } finally {
+    print_raw("");
+    log.push("untracked:finally")
+  }
+}
+
+@exptest
+fun main(): void {
+  log = mutable Vector<String>[];
+
+  // 1. Return value captured BEFORE finally mutates local variable
+  x = 1;
+  r1 = try {
+    !x = 2;
+    x
+  } finally {
+    !x = 3
+  };
+  log.push(`eval-order:r=${r1},x=${x}`);
+
+  // 2. Local mutation across try -> catch -> finally
+  y = 0;
+  try {
+    !y = 1;
+    throw E1()
+  } catch {
+  | E1() -> !y = y + 2
+  | e -> throw e
+  } finally {
+    !y = y + 10
+  };
+  log.push(`mut-chain:y=${y}`);
+
+  // 3. Mutable object mutated in try and finally
+  v = mutable Vector[1];
+  n3 = try {
+    v.push(2);
+    v.size()
+  } finally {
+    v.push(3)
+  };
+  log.push(`mut-vec:n=${n3},${v.collect(Array).toString()}`);
+
+  // 4. Nested try/finally + try/catch inside finally does not swallow outer exception
+  try {
+    try {
+      log.push("nested:try");
+      throw E1()
+    } finally {
+      try {
+        throw E2()
+      } catch {
+      | E2() -> log.push("nested:finally-caught-E2")
+      | e -> throw e
+      };
+      log.push("nested:finally-done")
+    }
+  } catch {
+  | E1() -> log.push("nested:outer-caught-E1")
+  | _ -> log.push("nested:wrong")
+  };
+
+  // 5. Diverging try body (Tanything) and polymorphic diverge (Tvar)
+  try {
+    _ = divergeReturn(log)
+  } catch {
+  | E1() -> log.push("diverge:caught")
+  | _ -> void
+  };
+  try {
+    _ = polyDivergeReturn(log)
+  } catch {
+  | E1() -> log.push("poly-diverge:caught")
+  | _ -> void
+  };
+
+  // 6. Unconstrained polymorphic None() / Array[] return
+  log.push(`opt:${optReturn().isNone()}`);
+  log.push(`arr:${arrReturn().size()}`);
+
+  // 7. Returning a lambda from try ... finally
+  f: Int ~> Int = try {
+    n ~> n + 5
+  } finally {
+    log.push("lambda:finally")
+  };
+  log.push(`lambda:${f(37)}`);
+
+  // 8. Pure (~>) lambda containing try ... finally
+  pureFn = (a: Int) ~> {
+    z = a;
+    res = try {
+      !z = z + 1;
+      z
+    } finally {
+      !z = z + 100
+    };
+    (res, z)
+  };
+  (pr, pz) = pureFn(5);
+  log.push(`pure:r=${pr},z=${pz}`);
+
+  // 9. mutable / readonly methods capturing `this`
+  c = mutable Counter(0);
+  cr = c.bumpInFinally(false);
+  log.push(`counter-ok:r=${cr},v=${c.value}`);
+  try {
+    _ = c.bumpInFinally(true)
+  } catch {
+  | E1() -> log.push(`counter-throw:v=${c.value}`)
+  | _ -> void
+  };
+  log.push(`counter-ro:${c.readInFinally()}`);
+
+  // 10. inst & extension class
+  sb = SubBox(99).copyInFinally();
+  log.push(`inst:${sb.x}`);
+  log.push(`ext:${Box(88).extInFinally()}`);
+
+  // 11. Loop (break/continue), lambda (return), and generator (yield) inside finally
+  sum = 0;
+  try {
+    void
+  } finally {
+    i = 0;
+    while (i < 5) {
+      !i = i + 1;
+      if (i == 2) continue;
+      if (i == 4) break void;
+      !sum = sum + i
+    };
+    helper = (n: Int) -> {
+      if (n > 0) return n * 2;
+      0
+    };
+    !sum = sum + helper(10);
+    gen: () -> mutable Iterator<Int> = () -> {
+      yield 100;
+      yield break
+    };
+    for (g in gen()) !sum = sum + g
+  };
+  log.push(`nested-cf:${sum}`);
+
+  // 13. Contextual keyword `finally` usable as variable, field, and method name
+  finally = 42;
+  rCtx = try {
+    finally
+  } finally {
+    !finally = 99
+  };
+  hff = HasFinallyField(7);
+  hfm = HasFinallyMethod(8);
+  log.push(`ctx-kw:r=${rCtx},v=${finally},f=${hff.finally},m=${hfm.finally()}`);
+
+  // 14. Grammar/precedence: binary op, postfix member, match, if/else, match guard
+  nAdd =
+    try {
+      10
+    } finally {
+      void
+    } + 5;
+  nLen = try {
+    "hello"
+  } finally {
+    void
+  }.length();
+  nMatch = try {
+    1
+  } finally {
+    void
+  } match {
+  | 1 -> "one"
+  | _ -> "other"
+  };
+  nIf = if (true) {
+    try {
+      2
+    } finally {
+      void
+    }
+  } else {
+    3
+  };
+  nGuard = 1 match {
+  | k if (
+    try {
+      k == 1
+    } finally {
+      void
+    }
+  ) ->
+    "guarded"
+  | _ -> "nope"
+  };
+  log.push(`syntax:${nAdd},${nLen},${nMatch},${nIf},${nGuard}`);
+
+  for (entry in log) {
+    print_string(entry)
+  }
+}
+
+module end;

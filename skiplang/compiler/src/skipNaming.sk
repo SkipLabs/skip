@@ -269,12 +269,14 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.Binop _
   | N.Unop _ ->
     void
-  | N.Try(e, branches, _l1, _l2) ->
+  | N.Try(e, branches_opt, _fin_opt, _l1, _l2, _l3) ->
     checkNoReturn(e);
-    for (branch in branches) {
-      (_, _, action) = branch;
-      checkNoReturn(action)
-    }
+    branches_opt.each(branches -> {
+      for (branch in branches) {
+        (_, _, action) = branch;
+        checkNoReturn(action)
+      }
+    })
   | N.Is _
   | N.As _ ->
     void
@@ -805,19 +807,48 @@ fun check_locals_(bound: Bound, ex: N.Expr): (Free, Bool, N.Expr) {
     f = f1.union(f2);
     changed = c1 || c2;
     (f, changed, if (changed) (fr, N.Binop(op, e1, e2)) else ex)
-  | N.Try(e1, mbl, l1, l2) ->
+  | N.Try(e1, mbl_opt, fin_opt, l1, l2_opt, l3_opt) ->
     (f1, c1, !e1) = check_locals(bound, e1);
-    (f2, c2, !mbl) = check_locals_match_branches(bound, mbl);
-    // The lambdas l1 and l2 correspond to the same code as e1 and mbl respectively,
-    // so we discard the computed free variables/errors as they would have been found
-    // already by the above calls. However, we still need to call check_locals on them
-    // to compute the correct captured variables.
-    (f3, c3, !l1) = check_locals(bound, l1);
-    (f4, c4, !l2) = check_locals(bound, l2);
-    invariant((f1.m == f3.m) && (f2.m == f4.m));
-    f = f1.union(f2);
-    changed = c1 || c2 || c3 || c4;
-    (f, changed, if (changed) (fr, N.Try(e1, mbl, l1, l2)) else ex)
+    (f2, c2, !mbl_opt) = mbl_opt match {
+    | None() -> (empty_free, false, None())
+    | Some(mbl) ->
+      (fm, cm, !mbl) = check_locals_match_branches(bound, mbl);
+      (fm, cm, Some(mbl))
+    };
+    (f3, c3, !fin_opt) = fin_opt match {
+    | None() -> (empty_free, false, None())
+    | Some(fin) ->
+      (ff, cf, !fin) = check_locals(bound, fin);
+      (ff, cf, Some(fin))
+    };
+    // The lambdas l1, l2, and l3 correspond to the same code as e1, mbl, and
+    // fin respectively, so we discard the computed free variables/errors as
+    // they would have been found already by the above calls. However, we still
+    // need to call check_locals on them to compute the correct captured
+    // variables.
+    (f4, c4, !l1) = check_locals(bound, l1);
+    (f5, c5, !l2_opt) = l2_opt match {
+    | None() -> (empty_free, false, None())
+    | Some(l2) ->
+      (fl2, cl2, !l2) = check_locals(bound, l2);
+      (fl2, cl2, Some(l2))
+    };
+    (f6, c6, !l3_opt) = l3_opt match {
+    | None() -> (empty_free, false, None())
+    | Some(l3) ->
+      (fl3, cl3, !l3) = check_locals(bound, l3);
+      (fl3, cl3, Some(l3))
+    };
+    invariant((f1.m == f4.m) && (f2.m == f5.m) && (f3.m == f6.m));
+    f = f1.union(f2.union(f3));
+    changed = c1 || c2 || c3 || c4 || c5 || c6;
+    (
+      f,
+      changed,
+      if (changed) (fr, N.Try(e1, mbl_opt, fin_opt, l1, l2_opt, l3_opt)) else {
+        ex
+      },
+    )
   | N.Is(e1, pat) ->
     (f1, changed, !e1) = check_locals(bound, e1);
     (f1, changed, if (changed) (fr, N.Is(e1, pat)) else ex)
@@ -4270,14 +4301,30 @@ fun expr_(
   | A.Tuple(el) ->
     N.tuple_expr(context, pos, el.map(ex -> expr(context, acc, env, ex)))
   | A.TemplateLiteral(ep) -> N.TemplateLiteral(call_args(context, acc, env, ep))
-  | A.Try(e, mbl) ->
+  | A.Try(e, mbl_opt, fin_opt) ->
     env2 = env with {
       return_forbidden => true,
       break_continue_forbidden => true,
     };
-    N.Try(
-      expr(context, acc, env2, e),
-      mbl.map(mb -> match_branch(context, acc, env2, mb)),
+    e1 = expr(context, acc, env2, e);
+    mbl1 = mbl_opt.map(mbl ->
+      mbl.map(mb -> match_branch(context, acc, env2, mb))
+    );
+    fin1 = fin_opt.map(fin -> expr(context, acc, env2, fin));
+    l1 = (
+      pos,
+      lambda(
+        context,
+        acc,
+        env2,
+        pos,
+        A.Lam_modifier{is_mutable => true, is_untracked => false},
+        Positional(Array[]),
+        e,
+      ),
+    );
+    l2 = mbl_opt.map(mbl -> {
+      exn_var = sk_new_var_name(acc.classAcc.next_id, pos);
       (
         pos,
         lambda(
@@ -4285,24 +4332,27 @@ fun expr_(
           acc,
           env2,
           pos,
+          A.Lam_modifier{is_mutable => true, is_untracked => false},
+          Positional(Array[(exn_var, None())]),
+          (pos, A.Match((pos, A.Var(exn_var)), mbl)),
+        ),
+      )
+    });
+    l3 = fin_opt.map(fin ->
+      (
+        fin.i0,
+        lambda(
+          context,
+          acc,
+          env2,
+          fin.i0,
           A.Lam_modifier{is_mutable => true, is_untracked => false},
           Positional(Array[]),
-          e,
+          fin,
         ),
-      ),
-      (
-        pos,
-        lambda(
-          context,
-          acc,
-          env2,
-          pos,
-          A.Lam_modifier{is_mutable => true, is_untracked => false},
-          Positional(Array[((pos, "_exn"), None())]),
-          (pos, A.Match((pos, A.Var((pos, "_exn"))), mbl)),
-        ),
-      ),
-    )
+      )
+    );
+    N.Try(e1, mbl1, fin1, l1, l2, l3)
   | A.Await(e) -> sk_await(context, acc, env, pos, e)
   | A.Return(e) ->
     if (env.return_forbidden) {
@@ -4316,12 +4366,27 @@ fun expr_(
       N.Return(expr(context, acc, env, e))
     }
   | A.Yield(e) ->
-    // TODO: Is 'yield' forbidden as well?
-    acc.setYields(pos);
-    N.Yield(expr(context, acc, env, e))
+    if (env.return_forbidden) {
+      SkipError.error(
+        pos,
+        "Forbidden use of 'yield' inside a 'try' expression.",
+        None(),
+      )
+    } else {
+      acc.setYields(pos);
+      N.Yield(expr(context, acc, env, e))
+    }
   | A.YieldBreak() ->
-    acc.setYields(pos);
-    N.YieldBreak()
+    if (env.return_forbidden) {
+      SkipError.error(
+        pos,
+        "Forbidden use of 'yield break' inside a 'try' expression.",
+        None(),
+      )
+    } else {
+      acc.setYields(pos);
+      N.YieldBreak()
+    }
   | A.Async(e) -> sk_async(context, acc, env, pos, e)
   | A.Throw(e) -> N.Throw(expr(context, acc, env, e))
   | A.With(e, updates) ->

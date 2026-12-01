@@ -271,13 +271,24 @@ fun expr_<Tenv: frozen, Tacc>(
     );
     (acc2, Ast.TemplateLiteral(params2))
 
-  | Ast.Try(e, mbl) ->
+  | Ast.Try(e, mbl_opt, fin_opt) ->
     (acc2, e2) = k(f, env, acc, e);
-    (acc3, mbl2) = mbl.map_foldl(
-      (acc_p, br) ~> match_branch(k, f, env, acc_p, br),
-      acc2,
-    );
-    (acc3, Ast.Try(e2, mbl2))
+    (acc3, mbl2) = mbl_opt match {
+    | None() -> (acc2, None())
+    | Some(mbl) ->
+      (acc_m, mbl_m) = mbl.map_foldl(
+        (acc_p, br) ~> match_branch(k, f, env, acc_p, br),
+        acc2,
+      );
+      (acc_m, Some(mbl_m))
+    };
+    (acc4, fin2) = fin_opt match {
+    | None() -> (acc3, None())
+    | Some(fin) ->
+      (acc_f, fin_f) = k(f, env, acc3, fin);
+      (acc_f, Some(fin_f))
+    };
+    (acc4, Ast.Try(e2, mbl2, fin2))
 
   | Ast.Await(e) ->
     (acc2, e2) = expr(f, env, acc, e);

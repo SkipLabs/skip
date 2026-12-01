@@ -1450,7 +1450,12 @@ fun replace_inst_expr__(cd: A.Class_def, e_: A.Expr_): A.Expr_ {
   | A.Lambda(mods, nparams, e) -> A.Lambda(mods, nparams, k(e))
   | A.Tuple(el) -> A.Tuple(el.map(k))
   | A.TemplateLiteral(ep) -> A.TemplateLiteral(k_params(ep))
-  | A.Try(e, mbl) -> A.Try(k(e), replace_inst_match_branches(cd, mbl))
+  | A.Try(e, mbl_opt, fin_opt) ->
+    A.Try(
+      k(e),
+      mbl_opt.map(mbl -> replace_inst_match_branches(cd, mbl)),
+      fin_opt.map(k),
+    )
   | A.Await(e) -> A.Await(k(e))
   | A.Return(e) -> A.Return(k(e))
   | A.Yield(e) -> A.Yield(k(e))

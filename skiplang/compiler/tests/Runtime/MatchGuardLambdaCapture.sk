@@ -1,0 +1,19 @@
+module Runtime_MatchGuardLambdaCapture;
+
+// Regression test: rename_binds_expr must rename captured bindings on O.Lambda
+// when cloning match guard / or-pattern branches.
+@exptest
+fun main(): void {
+  res = 1 match {
+  | k if ({
+    f = () -> k == 1;
+    g = () -> f();
+    g()
+  }) ->
+    "Pass\n"
+  | _ -> "Fail\n"
+  };
+  print_raw(res)
+}
+
+module end;

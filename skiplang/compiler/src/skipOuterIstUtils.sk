@@ -1463,7 +1463,13 @@ fun rename_binds_expr(
   | O.Dot(di) -> O.Dot(map_di(di))
   | O.StaticDot(di) -> O.StaticDot(map_di(di))
   | O.Lambda(params, ty, bindings, s, yields) ->
-    O.Lambda(params, ty, bindings, map_stmt(s), yields)
+    bindings1 =
+      bindings.items().map(item -> {
+        (_, b) = item;
+        n1 = rename_name(names, b.name);
+        (n1.id, O.Binding(b.ty, n1, b.info))
+      }) |> SortedMap::createFromIterator;
+    O.Lambda(params, ty, bindings1, map_stmt(s), yields)
   | O.EArray(es) -> O.EArray(es.map(map_expr))
   | O.Await(e) -> O.Await(map_expr(e))
   | O.Async(s, e) -> O.Async(map_stmt(s), map_expr(e))
