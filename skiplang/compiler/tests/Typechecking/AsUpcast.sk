@@ -1,0 +1,42 @@
+module Typechecking_AsUpcast;
+
+base class Foo {
+  children =
+  | A(n: Int)
+  | B(s: String)
+
+  fun describe(): String {
+    this match {
+    | A(n) -> `A(${n})`
+    | B(s) -> `B(${s})`
+    }
+  }
+}
+
+fun upcastSingle(a: A): Foo {
+  a as Foo _
+}
+
+fun identityInt(x: Int): Int {
+  x as Int _
+}
+
+fun exhaustiveOr(x: Foo): Foo {
+  x as (A _ | B _)
+}
+
+@exptest
+fun main(): void {
+  // Upcast via `as` works seamlessly in polymorphic contexts (e.g. Array).
+  arr = Array[A(1) as Foo _, B("hi")];
+  u = upcastSingle(A(2));
+  i = identityInt(42);
+  e = exhaustiveOr(B("ok"));
+  print_string(
+    `${arr
+      .map(x -> x.describe())
+      .join(",")} ${u.describe()} ${i} ${e.describe()}`,
+  )
+}
+
+module end;

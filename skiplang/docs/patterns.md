@@ -86,7 +86,13 @@ patterns, including across nested or-patterns. If an alternative inside a
 nested or-pattern is redundant (e.g. `Some(1 | 1)`), the compiler points
 directly at the unused alternative.
 
-`is` and `as` expressions also check that the pattern can actually fail: if the
-value will always match the pattern (including an exhaustive nested or-pattern
-like `x as (A() | B())` when `A` and `B` are the only children of `x`'s type),
-the compiler reports an unnecessary `is` / `as` error.
+`is` expressions also check that the pattern can actually fail: if the value
+will always match the pattern (including an exhaustive nested or-pattern like
+`x is (A() | B())` when `A` and `B` are the only children of `x`'s type), the
+compiler reports an unnecessary `is` error.
+
+`as` expressions allow patterns that always match — such as upcasts
+(`a as Foo _`), identity casts (`4 as Int _`), and exhaustive or-patterns
+(`x as (A() | B())`) — automatically upcasting to the pattern's type, while
+still rejecting incompatible casts and redundant alternatives inside the
+pattern itself (e.g. `x as (A() | A())`).
