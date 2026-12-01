@@ -1,0 +1,117 @@
+module alias T = SKTest;
+
+module DynamicQueueTests;
+
+@test_sharded
+fun test_lb_worker(shard: T.Shard): void {
+  if (Environ.varOpt("SKTEST_LB_TEST").isSome()) {
+    if (shard.index == 0) {
+      Time.sleep_ms(900)
+    } else {
+      Time.sleep_ms(100)
+    }
+  }
+}
+
+@test_sharded
+fun test_crash_worker(shard: T.Shard): void {
+  if (Environ.varOpt("SKTEST_DYN_CRASH").isSome()) {
+    if (shard.index == 0) {
+      exit(1)
+    }
+  }
+}
+
+fun isSubproc(): Bool {
+  Environ.varOpt("SKTEST_LB_TEST").isSome() ||
+    Environ.varOpt("SKTEST_DYN_CRASH").isSome()
+}
+
+fun lineIndexContaining(lines: Vector<String>, needle: String): Int {
+  for ((idx, line) in lines.items()) {
+    if (line.contains(needle)) {
+      return idx
+    }
+  };
+  -1
+}
+
+@test
+fun test_load_balancing(): void {
+  if (isSubproc()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_lb_worker",
+      "--shards",
+      "5",
+      "-j",
+      "2",
+    ],
+    env => Map["SKTEST_LB_TEST" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectTrue(exitstatus.success());
+  T.expectTrue(output.contains("Failures: 0, successes: 5 (total: 5)"));
+
+  lines = output.split("\n");
+  slowIdx = lineIndexContaining(lines, "test_lb_worker_0");
+  T.expectTrue(slowIdx >= 0);
+
+  medNames = Array[
+    "test_lb_worker_1",
+    "test_lb_worker_2",
+    "test_lb_worker_3",
+    "test_lb_worker_4",
+  ];
+  medBeforeSlow = 0;
+  for (name in medNames) {
+    idx = lineIndexContaining(lines, name);
+    T.expectTrue(idx >= 0);
+    if (idx < slowIdx) {
+      !medBeforeSlow = medBeforeSlow + 1
+    }
+  };
+  // Static round-robin pins shards 2 and 4 onto shard 0's worker rank, so they
+  // cannot complete until after the slow shard 0 finishes.
+  T.expectEq(medBeforeSlow, 2)
+}
+
+@test
+fun test_crash_attribution(): void {
+  if (isSubproc()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_crash_worker",
+      "--shards",
+      "3",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_DYN_CRASH" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectFalse(exitstatus.success());
+  // Static round-robin assigns all 3 shards to rank 0, so a crash in shard 0
+  // marks all 3 shards on that rank as SubprocessCrash.
+  T.expectTrue(output.contains("Failures: 3, successes: 0 (total: 3)"))
+}
+
+module end;
