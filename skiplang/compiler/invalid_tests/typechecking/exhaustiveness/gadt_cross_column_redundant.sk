@@ -1,0 +1,11 @@
+base class Gadt<T>
+class GInt(n: Int) extends Gadt<Int>
+class GStr(s: String) extends Gadt<String>
+
+fun redundantWildcardCrossColumn<T>(a: Gadt<T>, b: Gadt<T>): Int {
+  (a, b) match {
+  | (_, GInt(n)) -> n
+  | (GStr(s), _) -> s.length()
+  | _ -> 0
+  }
+}
