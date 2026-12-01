@@ -23,6 +23,7 @@ Always use `make` targets rather than bare `npm` commands — `Makefile` exports
 | Task | Command (from repo root unless noted) |
 | --- | --- |
 | Typecheck & lint TS (fast, no native build) | `make check-ts` |
+| Verify type-safety probes with TScert (fast, no native build) | `make check-tscert` |
 | Full Node test suite (unit + Wasm/native examples + error-type check) | `make test-skipruntime-ts` |
 | Unit tests only (Mocha, after `make -C skipruntime-ts build`) | `make -C skipruntime-ts test` (single spec: `cd skipruntime-ts/tests && npx mocha dist/src/<name>.spec.js`) |
 | Bun tests (unit + examples) | `make test-skipruntime-ts-bun` |

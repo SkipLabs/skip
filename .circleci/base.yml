@@ -252,6 +252,20 @@ jobs:
           command: npm install --save-dev typescript@~7.0.0 --ignore-scripts && SKIP_LINT=1 bin/check-ts.sh
       - npm-cache-save
 
+  check-tscert:
+    docker:
+      - image: skiplabs/skip:latest
+    resource_class: medium.gen2
+    environment:
+      SKIP_CAPACITY: 3G
+    steps:
+      - custom-checkout
+      - npm-cache-restore
+      - run:
+          name: Verify skipruntime-ts type-safety probes with TScert
+          command: make check-tscert
+      - npm-cache-save
+
   compiler:
     docker:
       # Includes Python and Node for the backend and Wasm regression checks.

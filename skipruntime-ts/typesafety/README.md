@@ -2,7 +2,9 @@
 
 Positive and negative TypeScript probes exercising the `SkipService<InputDefs, ResourceInputs>` API (`InputCollections`, `AllInputDefs`, `AllSharedCollections`, `ResourceClass<ResourceInputs, Json>`, `asLeader`, `asFollower`, `initService`, `ServiceInstance`, `Watermark`, `SubscriptionID`, and sealed nominal abstract bases).
 
-This directory is excluded from npm workspaces because the negative probes intentionally violate type safety; `bin/check-ts.sh` runs `npm run typecheck` (`node check.mjs`) here to verify that all positive probes compile cleanly and all `tsc`-enforced negative probes fail type-checking.
+This directory is excluded from npm workspaces because the negative probes intentionally violate type safety:
+- `bin/check-ts.sh` runs `npm run typecheck` (`check.mjs`, `check-runtime-semantics.mjs`, `check-invariants.mjs`, and their unit tests) to verify that all positive probes compile cleanly, all `tsc`-enforced negative probes fail type-checking, JS runtime-semantics invariants hold on type-level encodings, and inline `INVARIANT:` comments remain intact.
+- `bin/check-tscert.sh` (`make check-tscert`, run by the CircleCI `check-tscert` job on PRs touching `skipruntime-ts/{core,helpers,server,wasm,typesafety}`) runs `npm run typecheck:tscert` (`node check-tscert.mjs`) with a commit-pinned `@cristianoc/tscert` CLI package to verify all positive probes and confirm all negative probes are refused.
 
 ## Positive Probes
 

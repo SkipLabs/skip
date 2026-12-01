@@ -38,6 +38,7 @@ follow it.
      `sktest` / `arparser` → `cd skiplang/<pkg> && SKTEST_JOBS=8 ../../bin/run-sktest.sh`
    - `cc` / `pkg-config` / `sqlparser` → `cd skiplang/<pkg> && skargo build --all-targets`
    - `check-ts` → `make check-ts`
+   - `check-tscert` → `make check-tscert`
    - `skipruntime` / `skipruntime-bun` → `make test-skipruntime-ts` / `make test-skipruntime-ts-bun`
    - `native-addon-unreleased` → `cd skipruntime-ts/tests/native_addon_unreleased && ./run.sh`
    - `skdb` / `skdb-wasm` → `make test-native` / `make test-wasm`

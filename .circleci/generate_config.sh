@@ -84,6 +84,10 @@ BIN_PACKAGE_TEST_SCRIPTS=(
 BIN_SKDB_SCRIPTS=(
   bin/ci_skdb_bin_cache.sh
 )
+# Runs TScert over skipruntime-ts/typesafety/ in the check-tscert job.
+BIN_TSCERT_SCRIPTS=(
+  bin/check-tscert.sh
+)
 
 # Exit 0 when the diff restricted to the given paths has no build-relevant change.
 changed() {
@@ -269,6 +273,7 @@ if ${SK_LIB_CHANGED[skiplang/compiler]:-false}; then
 fi
 
 check_ts=false
+check_tscert=false
 declare -A TS_CHANGED
 # shellcheck disable=SC2046 # We actually want splitting in jq command output
 for dir in $(jq --raw-output ".workspaces[]" package.json); do
@@ -339,6 +344,20 @@ if ! changed "${BIN_SKDB_SCRIPTS[@]}"; then
   SK_CHANGED[sql]=true
 fi
 
+# TScert verifies skipruntime-ts/typesafety/ against the public API declarations
+# of @skipruntime/core, @skipruntime/helpers, @skipruntime/server, and
+# @skipruntime/wasm. skipruntime-ts/typesafety is excluded from npm workspaces,
+# so also trigger check-ts when the probes or check scripts themselves change.
+if ! changed \
+     skipruntime-ts/core skipruntime-ts/helpers \
+     skipruntime-ts/server skipruntime-ts/wasm \
+     skipruntime-ts/typesafety "${BIN_TSCERT_SCRIPTS[@]}"; then
+  check_tscert=true
+fi
+if ! changed skipruntime-ts/typesafety; then
+  check_ts=true
+fi
+
 # The native-addon-unreleased job's test builds libskipruntime in Docker
 # (skipruntime-ts/tests/native_addon_unreleased/run.sh -> bin/build_runtime.sh
 # -> the `skipruntime` bake target), which builds skiplang/Dockerfile and
@@ -392,6 +411,7 @@ if ! changed .circleci/base.yml; then
       skdb) SK_CHANGED[sql]=true ;;
       skdb-wasm) TS_CHANGED[sql]=true ;;
       check-ts) check_ts=true ;;
+      check-tscert) check_tscert=true ;;
       fast-checks) fast_checks=true ;;
       skipruntime | skipruntime-bun | native-addon-unreleased) TS_CHANGED[skipruntime-ts]=true ;;
       check-examples) examples=1 ;;
@@ -410,6 +430,7 @@ if ! changed .circleci/base.yml; then
       *)
         for dir in "${!SK_CHANGED[@]}"; do SK_CHANGED["$dir"]=true; done
         check_ts=true
+        check_tscert=true
         fast_checks=true
         TS_CHANGED[sql]=true
         TS_CHANGED[skipruntime-ts]=true
@@ -452,6 +473,12 @@ if $check_ts
 then
     echo "      - check-ts"
     NAMES+=(check-ts)
+fi
+
+if $check_tscert
+then
+    echo "      - check-tscert"
+    NAMES+=(check-tscert)
 fi
 
 for dir in "${!SK_CHANGED[@]}"; do
