@@ -41,20 +41,50 @@ fun refreshEmissionPreamble(
   )
 }
 
+// Map a target triple to its LLVM 20 datalayout string for supported targets.
+// Returns None() for unrecognized targets so LLVM derives its own default
+// datalayout from `target triple` instead of risking a mismatch.
+fun targetDataLayout(target: String): ?String {
+  if (target.startsWith("wasm32")) {
+    Some("e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20")
+  } else if (
+    (target.startsWith("arm64-") || target.startsWith("aarch64-")) &&
+    target.contains("apple")
+  ) {
+    Some(
+      "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32",
+    )
+  } else if (target.startsWith("x86_64-") && target.contains("apple")) {
+    Some(
+      "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+    )
+  } else if (
+    (target.startsWith("aarch64-") || target.startsWith("arm64-")) &&
+    target.contains("linux")
+  ) {
+    Some(
+      "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+    )
+  } else if (target.startsWith("x86_64-") && target.contains("linux")) {
+    Some(
+      "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+    )
+  } else {
+    None()
+  }
+}
+
 // LLVM module headers must precede definitions. A user preamble can contain a
-// global definition before the standard library's target headers. Keep leading
-// comments (and ordinary preambles' bytes) in place while hoisting those headers.
-private fun nativePreamble(config: Config.Config): String {
-  preamble = mutable TextOutputStream.StringTextOutputStream{};
-  for (p in config.preambles) preamble.write(FileSystem.readTextFile(p));
-  for (dep in config.dependencies.values()) {
-    for (p in dep.i1.preambles) preamble.write(p)
-  };
+// global definition before the standard library's target headers, and
+// preamble64.ll carries a hardcoded Linux x86_64 fallback for bootstrap skc.
+// Keep leading comments in place, emit target-accurate datalayout/triple
+// headers for `target`, and hoist any `source_filename` header above definitions.
+fun rewritePreambleTarget(preambleText: String, target: String): String {
   prefix = mutable Vector[];
   headers = mutable Vector[];
   body = mutable Vector[];
   inPrefix = true;
-  for (line in preamble.toString().split("\n")) {
+  for (line in preambleText.split("\n")) {
     trimmed = line.trimLeft();
     if (inPrefix && (trimmed.isEmpty() || trimmed.startsWith(";"))) {
       prefix.push(line)
@@ -62,16 +92,37 @@ private fun nativePreamble(config: Config.Config): String {
       !inPrefix = false;
       if (
         trimmed.startsWith("target datalayout =") ||
-        trimmed.startsWith("target triple =") ||
-        trimmed.startsWith("source_filename =")
+        trimmed.startsWith("target triple =")
       ) {
+        // Replaced below with target-accurate headers for `target`.
+        void
+      } else if (trimmed.startsWith("source_filename =")) {
         headers.push(line)
       } else {
         body.push(line)
       }
     }
   };
-  prefix.toArray().concat(headers.toArray()).concat(body.toArray()).join("\n")
+  targetHeaders = mutable Vector[];
+  targetDataLayout(target).each(layout ->
+    targetHeaders.push(`target datalayout = "${layout}"`)
+  );
+  targetHeaders.push(`target triple = "${target}"`);
+  prefix
+    .toArray()
+    .concat(headers.toArray())
+    .concat(targetHeaders.toArray())
+    .concat(body.toArray())
+    .join("\n")
+}
+
+private fun nativePreamble(config: Config.Config): String {
+  preamble = mutable TextOutputStream.StringTextOutputStream{};
+  for (p in config.preambles) preamble.write(FileSystem.readTextFile(p));
+  for (dep in config.dependencies.values()) {
+    for (p in dep.i1.preambles) preamble.write(p)
+  };
+  rewritePreambleTarget(preamble.toString(), config.target)
 }
 
 private class EmitBatchKey(index: Int) extends SKStore.Key

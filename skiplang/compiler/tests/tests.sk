@@ -4417,6 +4417,66 @@ fun formatNestedOrPatternsTest(): void {
   T.expectEq(fmt(out), out, "nested or-pattern formatting must be idempotent");
 }
 
+private fun rewritePreambleTargetTest(): void {
+  sample =
+    "; leading comment\n" +
+    "\n" +
+    "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n" +
+    "target triple = \"x86_64-pc-linux-gnu\"\n" +
+    "declare void @foo()\n" +
+    "source_filename = \"user.ll\"\n";
+
+  // macOS arm64 replaces Linux x86_64 headers and hoists source_filename above
+  // definitions while keeping leading comments intact.
+  arm64Mac = AsmOutput.rewritePreambleTarget(
+    sample,
+    "arm64-apple-darwin25.6.0",
+  );
+  T.expectEq(
+    arm64Mac,
+    "; leading comment\n" +
+      "\n" +
+      "source_filename = \"user.ll\"\n" +
+      "target datalayout = \"e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32\"\n" +
+      "target triple = \"arm64-apple-darwin25.6.0\"\n" +
+      "declare void @foo()\n",
+  );
+
+  // Linux aarch64 uses ELF datalayout with i8/i16 32-bit preferred alignment.
+  arm64Linux = AsmOutput.rewritePreambleTarget(
+    sample,
+    "aarch64-unknown-linux-gnu",
+  );
+  T.expectTrue(
+    arm64Linux.contains(
+      "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32\"\n",
+    ),
+  );
+  T.expectTrue(
+    arm64Linux.contains("target triple = \"aarch64-unknown-linux-gnu\"\n"),
+  );
+
+  // Wasm32 uses 32-bit pointer datalayout.
+  wasm = AsmOutput.rewritePreambleTarget(sample, "wasm32-unknown-unknown");
+  T.expectTrue(
+    wasm.contains(
+      "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\n",
+    ),
+  );
+  T.expectTrue(wasm.contains("target triple = \"wasm32-unknown-unknown\"\n"));
+
+  // Unrecognized targets omit `target datalayout` so LLVM derives its own
+  // default from `target triple` without a mismatch.
+  unknown = AsmOutput.rewritePreambleTarget(
+    sample,
+    "riscv64-unknown-linux-gnu",
+  );
+  T.expectFalse(unknown.contains("target datalayout ="));
+  T.expectTrue(
+    unknown.contains("target triple = \"riscv64-unknown-linux-gnu\"\n"),
+  );
+}
+
 untracked fun main(): void {
   tests = mutable Map[];
   tests.set(
@@ -4541,6 +4601,10 @@ untracked fun main(): void {
       },
       T.Test{name => "wasm_export_args", func => () ~> wasmExportArgsTest()},
       T.Test{name => "wasm_link_args", func => () ~> wasmLinkArgsTest()},
+      T.Test{
+        name => "rewrite_preamble_target",
+        func => () ~> rewritePreambleTargetTest(),
+      },
       T.Test{
         name => "wasm32_object_alloc_sizes",
         func => () ~> wasm32ObjectAllocSizes(),
