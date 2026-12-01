@@ -3,12 +3,14 @@
 Positive and negative TypeScript probes exercising the `SkipService<InputDefs, ResourceInputs>` API (`InputCollections`, `AllInputDefs`, `AllSharedCollections`, `ResourceClass<ResourceInputs, Json>`, `asLeader`, `asFollower`, `initService`, `ServiceInstance`, `Watermark`, `SubscriptionID`, and sealed nominal abstract bases).
 
 This directory is excluded from npm workspaces because the negative probes intentionally violate type safety:
-- `bin/check-ts.sh` runs `npm run typecheck` and `npm run lint` (`tsc -p scripts/tsconfig.json`, `scripts/check.ts`, `scripts/check-runtime-semantics.ts`, `scripts/check-invariants.ts`, their unit tests, and ESLint over `scripts/`) to verify that all positive probes compile cleanly, all `tsc`-enforced negative probes fail type-checking, JS runtime-semantics invariants hold on type-level encodings, and inline `INVARIANT:` comments remain intact.
-- `bin/check-tscert.sh` (`make check-tscert`, run by the CircleCI `check-ts` job) installs the commit-pinned `@cristianoc/tscert` CLI from the isolated lockfile in `skipruntime-ts/typesafety/tscert/` and runs `npm run typecheck:tscert` (`node scripts/check-tscert.ts`) to verify all positive probes and confirm all negative probes are refused.
+- `bin/check-ts.sh` runs `npm run typecheck` and `npm run lint` (`tsc -p scripts/tsconfig.json`, `scripts/check.ts`, `scripts/check-runtime-semantics.ts`, `scripts/check-invariants.ts`, their unit tests, and ESLint over `scripts/`) to verify that all positive probes compile cleanly, all `tsc`-enforced negative probes fail type-checking, JS runtime-semantics invariants hold on type-level encodings, inline `// INVARIANT:` comments remain intact, and the `tsc` column in the tables below matches the live `tsc` run.
+- `bin/check-tscert.sh` (`make check-tscert`, run by the CircleCI `check-ts` job) installs the commit-pinned `@cristianoc/tscert` CLI from the isolated lockfile in `skipruntime-ts/typesafety/tscert/` and runs `npm run typecheck:tscert` (`node scripts/check-tscert.ts`) to verify all positive probes, confirm all negative probes are refused, and drift-check the TScert column in the tables below against the live run.
+
+The CI `check-ts` job (`make check-ts` + `make check-tscert`) is the live source of truth for the tables below; `scripts/check.ts` and `scripts/check-tscert.ts` fail CI if any probe is missing or if any verdict disagrees with the actual run.
 
 ## Positive Probes
 
-All 8 positive probes pass `tsc --strict` and verify (`check`) under [TScert](https://github.com/cristianoc/TScert/pull/439).
+Every positive probe passes `tsc --strict` and verifies (`check`) under [TScert](https://github.com/cristianoc/TScert/pull/439).
 
 Note on `p05`/`p05b`/`p06`: when defining a service as a standalone unannotated `const service = { ... }` (rather than inline in `runService({ ... })`), TypeScript has no contextual type for `createGraph`, so `createGraph`'s parameter and return types must be annotated explicitly.
 
@@ -25,10 +27,10 @@ Note on `p05`/`p05b`/`p06`: when defining a service as a standalone unannotated 
 
 ## Negative Probes
 
-All 23 negative probes are refused under TScert (19 in Lean proof search, 4 at the source gate). Under `tsc --strict`:
-- 17 of 23 are rejected across TypeScript 5.7+ (enforced by `scripts/check.ts` in `bin/check-ts.sh`).
-- 5 (`n02`, `n03`, `n04`, `n09`, `n09b`) pass plain `tsc` because `Mapper`, `Reducer`, `LazyCompute`, and `Resource` keep method syntax for `this`-receiver soundness (and `tsc` checks interface methods bivariantly); TScert refuses all 5 in Lean.
-- 1 (`n10`) passes TS 5.7/5.8 due to open-record implicit index signatures and is refused by TS 6.0+ and TScert.
+Every negative probe is refused under TScert (either in Lean proof `search` or at the `source` gate). Under `tsc --strict`:
+- Probes marked `reject` fail type-checking across TypeScript 5.7+ (enforced by `scripts/check.ts`).
+- Probes marked `pass (method bivariance)` pass plain `tsc` because `Mapper`, `Reducer`, `LazyCompute`, and `Resource` keep method syntax for `this`-receiver soundness (and `tsc` checks interface methods bivariantly); TScert refuses all of them in Lean.
+- Probes marked `pass (TS 5.7/5.8; reject 6.0+)` pass TS 5.7/5.8 due to open-record implicit index signatures and are refused by TS 6.0+ and TScert.
 
 | Probe | `tsc --strict` (5.7 / 5.8) | TScert | Fault |
 | --- | --- | --- | --- |

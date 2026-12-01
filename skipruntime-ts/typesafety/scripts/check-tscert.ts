@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyReadmeTscertClaims } from "./check-readme.ts";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const probesDir = path.resolve(scriptsDir, "..");
@@ -17,6 +18,7 @@ export interface TscertBatchRecord {
 export interface BatchEvaluation {
   readonly failures: string[];
   readonly phaseCounts: Map<string, number>;
+  readonly recordsByName: Map<string, TscertBatchRecord>;
 }
 
 interface ExecError {
@@ -109,7 +111,7 @@ export function evaluateBatchResults(
     phaseCounts.set(rec.phase, (phaseCounts.get(rec.phase) ?? 0) + 1);
   }
 
-  return { failures, phaseCounts };
+  return { failures, phaseCounts, recordsByName: byName };
 }
 
 function firstLines(detail: string | undefined, maxLines = 3): string {
@@ -188,14 +190,26 @@ if (
       }
     });
 
-    const { failures, phaseCounts } = evaluateBatchResults(
+    const { failures, phaseCounts, recordsByName } = evaluateBatchResults(
       positives,
       negatives,
       records,
     );
 
-    if (failures.length > 0) {
-      for (const failure of failures) {
+    const readmeText = readFileSync(path.join(probesDir, "README.md"), "utf8");
+    const readmeErrors = verifyReadmeTscertClaims(
+      readmeText,
+      positives,
+      negatives,
+      recordsByName,
+    );
+    const allFailures = [
+      ...failures,
+      ...readmeErrors.map((err) => `FAIL ${err}`),
+    ];
+
+    if (allFailures.length > 0) {
+      for (const failure of allFailures) {
         console.error(failure);
       }
       process.exit(1);
@@ -206,7 +220,7 @@ if (
       .map(([phase, count]) => `${count} ${phase}`)
       .join(", ");
     console.log(
-      `typesafety TScert OK (${positives.length}/${positives.length} positives verified, ${negatives.length}/${negatives.length} negatives refused: ${breakdown})`,
+      `typesafety TScert OK (${positives.length}/${positives.length} positives verified, ${negatives.length}/${negatives.length} negatives refused: ${breakdown}; README verified)`,
     );
   } finally {
     rmSync(runRoot, { recursive: true, force: true });

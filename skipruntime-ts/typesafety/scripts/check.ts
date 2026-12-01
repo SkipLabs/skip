@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyReadmeTscClaims } from "./check-readme.ts";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const probesDir = path.resolve(scriptsDir, "..");
@@ -37,6 +38,20 @@ function asText(value: string | Buffer | null | undefined): string {
   if (Buffer.isBuffer(value)) return value.toString("utf8");
   return "";
 }
+
+function detectTsMajor(cwd: string): number {
+  const versionOutput = execFileSync("npx", ["tsc", "--version"], {
+    cwd,
+    encoding: "utf8",
+  }).trim();
+  const m = /Version\s+(\d+)\./.exec(versionOutput);
+  if (!m?.[1]) {
+    throw new Error(`Could not parse tsc version: ${versionOutput}`);
+  }
+  return Number(m[1]);
+}
+
+const tsMajor = detectTsMajor(probesDir);
 
 let stdout: string;
 try {
@@ -91,11 +106,24 @@ for (const n of negatives) {
   }
 }
 
+const readmeText = readFileSync(path.join(probesDir, "README.md"), "utf8");
+const readmeErrors = verifyReadmeTscClaims(
+  readmeText,
+  positives,
+  negatives,
+  errorFiles,
+  tsMajor,
+);
+for (const err of readmeErrors) {
+  console.error(`FAIL ${err}`);
+  failed = true;
+}
+
 if (failed) {
   console.error("\n--- tsc output ---\n" + stdout);
   process.exit(1);
 }
 
 console.log(
-  `typesafety probes OK (${positives.length} positives passed, ${negatives.length - tscAllowedNegatives.size} required tsc negatives rejected; ${tscAllowedNegatives.size} TScert-enforced negatives)`,
+  `typesafety probes OK (${positives.length} positives passed, ${negatives.length - tscAllowedNegatives.size} required tsc negatives rejected; ${tscAllowedNegatives.size} TScert-enforced negatives; README verified for TS ${tsMajor}.x)`,
 );
