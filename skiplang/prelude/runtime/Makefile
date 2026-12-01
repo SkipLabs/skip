@@ -68,14 +68,16 @@ palloc.o: alloc_size_classes.h
 
 # skc bundles this archive into libstd.sklib, and the bootstrap skc predates
 # the arparser fix for the member names of Apple's BSD-format archives, so
-# build a GNU-format one on macOS.
+# build a GNU-format one on macOS. Use llvm-ar on all platforms so the symbol
+# index stays valid if objects contain LLVM bitcode (LTO).
 ifeq ($(shell uname -s),Darwin)
 libskip_runtime64.a: $(OFILES) runtime64_specific.o parallel_map.o $(ONATIVE_FILES)
 	rm -f $@
 	llvm-ar --format=gnu rcs $@ $^
 else
 libskip_runtime64.a: $(OFILES) runtime64_specific.o parallel_map.o $(ONATIVE_FILES)
-	$(AR) rcs $@ $^
+	rm -f $@
+	llvm-ar rcs $@ $^
 endif
 
 runtime64_specific.o parallel_map.o: %.o: %.cpp runtime64_support.h
