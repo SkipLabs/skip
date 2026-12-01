@@ -842,10 +842,39 @@ private fun peepholeCast(peep: Cast, s: mutable Peephole): Instr {
 }
 
 private fun peepholeReinterpret(peep: Reinterpret, s: mutable Peephole): Instr {
-  s.getInstr(peep.value) match {
+  input = s.getInstr(peep.value);
+  if (input.typ == peep.typ) {
+    // Reinterpret to the same type is a no-op.
+    return input
+  };
+  input match {
   | Reinterpret{value => value2} ->
     // reinterpret<T1>(reinterpret<T2>(a)) -> reinterpret<T1>(a)
     peep with {id => s.iid(), value => value2}
+  | ConstantInt{value} ->
+    if (peep.typ == tBool) {
+      s.constantBool(value != 0)
+    } else if (peep.typ == tChar) {
+      code = value.and(0xFFFFFFFF);
+      if (Char::isValidCharCodePoint(code)) {
+        s.constantChar(Char::fromCode(code))
+      } else {
+        peep
+      }
+    } else {
+      dstPrim = ClassInputs.getScalarType(peep.typ, s.env, s.classReader);
+      if (dstPrim.kind == IntegerScalarKind()) {
+        s.constantTypedInt(peep.typ, value)
+      } else {
+        peep
+      }
+    }
+  | ConstantFloat{value} ->
+    if (peep.typ == tInt) {
+      s.constantInt(value.toBits())
+    } else {
+      peep
+    }
   | _ -> peep
   }
 }
@@ -1185,6 +1214,10 @@ private fun peepholeSignExtend(peep: SignExtend, s: mutable Peephole): Instr {
   | SignExtend{value} ->
     // Flatten chain of sign extends.
     SignExtend{id => s.iid(), typ => peep.typ, pos => peep.pos, value}
+  | ZeroExtend{value} ->
+    // ZeroExtend strictly increases bit width, so its sign bit is 0;
+    // sign-extending a zero-extended value is just a wider ZeroExtend.
+    ZeroExtend{id => s.iid(), typ => peep.typ, pos => peep.pos, value}
   | obj ->
     obj.constantInteger() match {
     | Some(value) ->
@@ -1217,11 +1250,98 @@ private fun peepholeTupleExtract(
   }
 }
 
+// True if `id` is a left shift by a constant count >= `outSize` (and within
+// the operand's bit width), so its low `outSize` bits are guaranteed zero.
+private fun isShiftedOutLowBits(
+  id: InstrID,
+  outSize: Int,
+  s: mutable Peephole,
+): Bool {
+  s.getInstr(id) match {
+  | sll @ IntSll{rhs} ->
+    s.getInstr(rhs) match {
+    | ConstantInt{value => k} ->
+      width = ClassInputs.getScalarType(sll.typ, s.env, s.classReader).bitSize;
+      k >= outSize && k < width
+    | _ -> false
+    }
+  | _ -> false
+  }
+}
+
 private fun peepholeTruncate(peep: Truncate, s: mutable Peephole): Instr {
+  outSize = ClassInputs.getScalarType(peep.typ, s.env, s.classReader).bitSize;
   s.getInstr(peep.value) match {
   | Truncate{value} ->
     // Flatten chain of truncates.
     Truncate{id => s.iid(), typ => peep.typ, pos => peep.pos, value}
+  | ext @ ExtendBase{value} ->
+    // Simplify Truncate of SignExtend / ZeroExtend:
+    // - exact same type -> identity (eliminates extend+truncate round-trips)
+    // - same width, different type (e.g. Int32 <-> Char) -> Reinterpret
+    // - narrower than original -> direct Truncate
+    // - wider than original -> direct SignExtend / ZeroExtend
+    inner = s.getInstr(value);
+    if (inner.typ == peep.typ) {
+      inner
+    } else {
+      inSize = ClassInputs.getScalarType(
+        inner.typ,
+        s.env,
+        s.classReader,
+      ).bitSize;
+      if (outSize == inSize) {
+        Reinterpret{id => s.iid(), typ => peep.typ, pos => peep.pos, value}
+      } else if (outSize < inSize) {
+        Truncate{id => s.iid(), typ => peep.typ, pos => peep.pos, value}
+      } else {
+        ext match {
+        | SignExtend _ ->
+          SignExtend{id => s.iid(), typ => peep.typ, pos => peep.pos, value}
+        | ZeroExtend _ ->
+          ZeroExtend{id => s.iid(), typ => peep.typ, pos => peep.pos, value}
+        }
+      }
+    }
+  | IntAnd{lhs, rhs} if (outSize < 64) ->
+    // Drop a mask whose low `outSize` bits are all 1 before truncating.
+    lowMask = (1.shl(outSize)) - 1;
+    s.getInstr(rhs) match {
+    | ConstantInt{value => mask} if (mask.and(lowMask) == lowMask) ->
+      Truncate{id => s.iid(), typ => peep.typ, pos => peep.pos, value => lhs}
+    | _ ->
+      s.getInstr(lhs) match {
+      | ConstantInt{value => mask} if (mask.and(lowMask) == lowMask) ->
+        Truncate{id => s.iid(), typ => peep.typ, pos => peep.pos, value => rhs}
+      | _ -> peep
+      }
+    }
+  | IntOr{lhs, rhs} ->
+    // Drop a high-shifted term whose low `outSize` bits are guaranteed zero
+    // (e.g. Int128::fromHalves(lo, hi).lo() -> lo).
+    if (isShiftedOutLowBits(rhs, outSize, s)) {
+      Truncate{id => s.iid(), typ => peep.typ, pos => peep.pos, value => lhs}
+    } else if (isShiftedOutLowBits(lhs, outSize, s)) {
+      Truncate{id => s.iid(), typ => peep.typ, pos => peep.pos, value => rhs}
+    } else {
+      peep
+    }
+  | srl @ IntSrl{lhs, rhs} if (peep.typ == tInt && srl.typ == tInt128) ->
+    // Int128::fromInt(x).hi() = trunc<i64>(lshr(sext<i128>(x), 64)) -> ashr(x, 63).
+    (s.getInstr(lhs), s.getInstr(rhs)) match {
+    | (
+      SignExtend{value},
+      ConstantInt{value => 64},
+    ) if (s.getInstr(value).typ == tInt) ->
+      IntSra{
+        id => s.iid(),
+        typ => tInt,
+        pos => peep.pos,
+        lhs => value,
+        rhs => s.constantInt(63).id,
+      }
+    | _ -> peep
+    }
   | obj ->
     obj.constantInteger() match {
     | Some(value) -> s.constantTypedInt(peep.typ, value)
@@ -1409,15 +1529,112 @@ private fun peepholeIntBinOpConstConst(
   }
 }
 
+// If `id` is a ZeroExtend to 64-bit Int, returns the maximum unsigned value
+// representable by its source width: (1 << inSize) - 1.
+private fun zeroExtendIntMax(id: InstrID, s: mutable Peephole): ?Int {
+  s.getInstr(id) match {
+  | ze @ ZeroExtend{value} if (ze.typ == tInt) ->
+    inSize = ClassInputs.getScalarType(
+      s.getInstr(value).typ,
+      s.env,
+      s.classReader,
+    ).bitSize;
+    if (inSize < 64) {
+      Some((1.shl(inSize)) - 1)
+    } else {
+      None()
+    }
+  | _ -> None()
+  }
+}
+
+// True if shifting `id` right logically by `shift` bits always produces 0.
+private fun isZeroAfterSrl(id: InstrID, shift: Int, s: mutable Peephole): Bool {
+  s.getInstr(id) match {
+  | ConstantInt{value => 0} -> true
+  | ZeroExtend{value} ->
+    inSize = ClassInputs.getScalarType(
+      s.getInstr(value).typ,
+      s.env,
+      s.classReader,
+    ).bitSize;
+    shift >= inSize
+  | _ -> false
+  }
+}
+
+// Width-generic logical right shift simplifications (shared by Int and Int128)
+// for a constant shift count `shift` in [0, width - 1].
+private fun peepholeIntSrlConst(
+  peep: IntSrl,
+  s: mutable Peephole,
+  shift: Int,
+  width: Int,
+): Instr {
+  if (shift == 0) {
+    return s.getInstr(peep.lhs)
+  };
+  s.getInstr(peep.lhs) match {
+  | ZeroExtend{value} ->
+    inSize = ClassInputs.getScalarType(
+      s.getInstr(value).typ,
+      s.env,
+      s.classReader,
+    ).bitSize;
+    if (shift >= inSize) {
+      s.constantTypedInt(peep.typ, 0)
+    } else {
+      peep
+    }
+  | IntSll{lhs => sllLhs, rhs => sllRhs} ->
+    s.getInstr(sllRhs) match {
+    | ConstantInt{value => r2} if (r2.and(width - 1) == shift) ->
+      s.getInstr(sllLhs) match {
+      | ze @ ZeroExtend{value} ->
+        inSize = ClassInputs.getScalarType(
+          s.getInstr(value).typ,
+          s.env,
+          s.classReader,
+        ).bitSize;
+        if (inSize + shift <= width) {
+          ze
+        } else {
+          peep
+        }
+      | _ -> peep
+      }
+    | _ -> peep
+    }
+  | IntOr{lhs => orA, rhs => orB} ->
+    // Drop a low-bit operand that shifts completely to zero
+    // (e.g. Int128::fromHalves(lo, hi).hi() -> hi).
+    if (isZeroAfterSrl(orA, shift, s)) {
+      semiclone(peep, s, IntSrl, orB, peep.rhs)
+    } else if (isZeroAfterSrl(orB, shift, s)) {
+      semiclone(peep, s, IntSrl, orA, peep.rhs)
+    } else {
+      peep
+    }
+  | _ -> peep
+  }
+}
+
 private fun peepholeIntBinOpVarConst(
   peep: IntBinOp,
   s: mutable Peephole,
   r: Int,
 ): Instr {
   peep match {
-  | IntCmpEq _
+  | IntCmpEq _ ->
+    zeroExtendIntMax(peep.lhs, s) match {
+    | Some(maxVal) if (r.ugt(maxVal)) -> s.constantBool(false)
+    | _ -> peep
+    }
   | IntCmpNe _ ->
-    peep
+    zeroExtendIntMax(peep.lhs, s) match {
+    | Some(maxVal) if (r.ugt(maxVal)) -> s.constantBool(true)
+    | _ -> peep
+    }
   | IntCmpLt _ ->
     if (r == Int::min) {
       s.constantBool(false)
@@ -1431,7 +1648,11 @@ private fun peepholeIntBinOpVarConst(
     } else if (r == Int::min) {
       semiclone(peep, s, IntCmpEq, peep.lhs, peep.rhs)
     } else {
-      peep
+      zeroExtendIntMax(peep.lhs, s) match {
+      | Some(_) if (r < 0) -> s.constantBool(false)
+      | Some(maxVal) if (r >= maxVal) -> s.constantBool(true)
+      | _ -> peep
+      }
     }
   | IntCmpUlt _ ->
     if (r == 0) {
@@ -1446,7 +1667,10 @@ private fun peepholeIntBinOpVarConst(
     } else if (r == 0) {
       semiclone(peep, s, IntCmpEq, peep.lhs, peep.rhs)
     } else {
-      peep
+      zeroExtendIntMax(peep.lhs, s) match {
+      | Some(maxVal) if (r.uge(maxVal)) -> s.constantBool(true)
+      | _ -> peep
+      }
     }
   | IntSub _ -> semiclone(peep, s, IntAdd, peep.lhs, s.constantInt(-r).id)
   | IntAdd _
@@ -1456,8 +1680,17 @@ private fun peepholeIntBinOpVarConst(
     } else {
       s.getInstr(peep.lhs)
     }
+  | srl @ IntSrl _ ->
+    shift = r.and(63);
+    if (shift == 0) {
+      s.getInstr(peep.lhs)
+    } else if (shift != r) {
+      // Mask constant shift count to 6 bits.
+      peep with {id => s.iid(), rhs => s.constantInt(shift).id}
+    } else {
+      peepholeIntSrlConst(srl, s, shift, 64)
+    }
   | IntSra _
-  | IntSrl _
   | IntSll _ ->
     shift = r.and(63);
     if (shift == 0) {
@@ -1507,6 +1740,35 @@ private fun peepholeIntBinOpVarConst(
       s.getInstr(peep.rhs)
     } else if (r == -1) {
       s.getInstr(peep.lhs)
+    } else if (peep.typ == tInt) {
+      s.getInstr(peep.lhs) match {
+      | SignExtend{value} ->
+        inSize = ClassInputs.getScalarType(
+          s.getInstr(value).typ,
+          s.env,
+          s.classReader,
+        ).bitSize;
+        if (inSize < 64 && r == (1.shl(inSize)) - 1) {
+          // (sext<i64>(x : iN)) & ((1 << N) - 1) == zext<i64>(x : iN).
+          // Simplifies UInt8/UInt16/UInt32::toInt() to a single ZeroExtend.
+          ZeroExtend{id => s.iid(), typ => peep.typ, pos => peep.pos, value}
+        } else {
+          peep
+        }
+      | ze @ ZeroExtend{value} ->
+        inSize = ClassInputs.getScalarType(
+          s.getInstr(value).typ,
+          s.env,
+          s.classReader,
+        ).bitSize;
+        lowMask = (1.shl(inSize)) - 1;
+        if (inSize < 64 && r.and(lowMask) == lowMask) {
+          ze
+        } else {
+          peep
+        }
+      | _ -> peep
+      }
     } else {
       peep
     }
@@ -1539,7 +1801,11 @@ private fun peepholeIntBinOpConstVar(
     } else if (l == Int::max) {
       semiclone(peep, s, IntCmpEq, peep.rhs, peep.lhs)
     } else {
-      peep
+      zeroExtendIntMax(peep.rhs, s) match {
+      | Some(_) if (l <= 0) -> s.constantBool(true)
+      | Some(maxVal) if (l > maxVal) -> s.constantBool(false)
+      | _ -> peep
+      }
     }
   | IntCmpUlt _ ->
     if (l == -1) {
@@ -1553,7 +1819,10 @@ private fun peepholeIntBinOpConstVar(
     } else if (l == -1) {
       semiclone(peep, s, IntCmpEq, peep.rhs, peep.lhs)
     } else {
-      peep
+      zeroExtendIntMax(peep.rhs, s) match {
+      | Some(maxVal) if (l.ugt(maxVal)) -> s.constantBool(false)
+      | _ -> peep
+      }
     }
   | IntDiv _
   | IntRem _
@@ -1584,15 +1853,67 @@ private fun peepholeIntBinOpConstVar(
   }
 }
 
+// Width-independent algebraic identities for 128-bit integer ops (does not
+// depend on 64-bit wraparound or Int::min/Int::max).
+private fun peepholeInt128BinOp(
+  peep: IntBinOp,
+  s: mutable Peephole,
+  lhs: Instr,
+  rhs: Instr,
+): Instr {
+  (lhs, rhs) match {
+  | (_, ConstantInt{value => r}) ->
+    peep match {
+    | IntAdd _
+    | IntSub _
+    | IntXor _ ->
+      if (r == 0) lhs else peep
+    | IntMul _ -> if (r == 0) rhs else if (r == 1) lhs else peep
+    | IntAnd _ -> if (r == 0) rhs else if (r == -1) lhs else peep
+    | IntOr _ -> if (r == 0) lhs else if (r == -1) rhs else peep
+    | srl @ IntSrl _ ->
+      shift = r.and(127);
+      if (shift == 0) {
+        lhs
+      } else if (shift != r) {
+        peep with {id => s.iid(), rhs => s.constantTypedInt(tInt128, shift).id}
+      } else {
+        peepholeIntSrlConst(srl, s, shift, 128)
+      }
+    | IntSll _
+    | IntSra _ ->
+      shift = r.and(127);
+      if (shift == 0) {
+        lhs
+      } else if (shift != r) {
+        peep with {id => s.iid(), rhs => s.constantTypedInt(tInt128, shift).id}
+      } else {
+        peep
+      }
+    | _ -> peep
+    }
+  | (ConstantInt{value => l}, _) ->
+    peep match {
+    | IntSll _
+    | IntSrl _ ->
+      if (l == 0) lhs else peep
+    | IntSra _ -> if (l == 0 || l == -1) lhs else peep
+    | _ -> peep
+    }
+  | _ -> peep
+  }
+}
+
 private fun peepholeIntBinOp(peep: IntBinOp, s: mutable Peephole): Instr {
   lhs = s.getInstr(peep.lhs);
   rhs = s.getInstr(peep.rhs);
 
   // Constant folding helpers above assume <=64-bit Int semantics (wraparound,
-  // shift mask 63, Int::min/Int::max, constantInt results). Skip them for
-  // Int128 (bitSize > 64) and let LLVM fold those instead.
+  // shift mask 63, Int::min/Int::max, constantInt results). Use only
+  // width-independent algebraic identities for Int128 (bitSize > 64) and let
+  // LLVM fold full 128-bit arithmetic.
   val = if (lhs.typ == tInt128) {
-    peep
+    peepholeInt128BinOp(peep, s, lhs, rhs)
   } else {
     lhs match {
     | ConstantInt{value => lhsValue} ->

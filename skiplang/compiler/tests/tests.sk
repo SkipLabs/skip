@@ -398,6 +398,225 @@ private fun boundsPassEliminatesCheck(): void {
   T.expectTrue(removed.success(), removed.stderr);
 }
 
+private fun extractLLVMFunctionInstrs(
+  ir: String,
+  symbol: String,
+): Array<String> {
+  marker = `@${symbol}(`;
+  lines = ir.split("\n");
+  inFunc = false;
+  found = false;
+  instrs = mutable Vector<String>[];
+  for (raw in lines) {
+    if (!inFunc) {
+      if (raw.startsWith("define ") && raw.contains(marker)) {
+        !inFunc = true;
+        !found = true;
+      }
+    } else if (raw == "}") {
+      break void;
+    } else {
+      line = raw.trim();
+      if (!line.isEmpty() && !line.endsWith(":")) {
+        clean = line.split(", !dbg !")[0];
+        instrs.push(clean);
+      }
+    }
+  };
+  T.expectTrue(found, `Function @${symbol} not found in emitted LLVM IR`);
+  instrs.toArray()
+}
+
+private fun conversionPeepholesEmitOptimizedIR(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/conv.sk";
+  irPath = dir + "/conv.ll";
+  FileSystem.writeTextFile(
+    source,
+    "@export(\"conv_i128_from_int_to_int\")\n" +
+      "fun conv_i128_from_int_to_int(x: Int): Int {\n" +
+      "  Int128::fromInt(x).toInt()\n" +
+      "}\n" +
+      "@export(\"conv_i128_from_int_hi\")\n" +
+      "fun conv_i128_from_int_hi(x: Int): Int {\n" +
+      "  Int128::fromInt(x).hi()\n" +
+      "}\n" +
+      "@export(\"conv_i128_from_u64_to_u64\")\n" +
+      "fun conv_i128_from_u64_to_u64(u: UInt64): UInt64 {\n" +
+      "  Int128::fromUInt64(u).toUInt64()\n" +
+      "}\n" +
+      "@export(\"conv_i128_from_u64_hi\")\n" +
+      "fun conv_i128_from_u64_hi(u: UInt64): Int {\n" +
+      "  Int128::fromUInt64(u).hi()\n" +
+      "}\n" +
+      "@export(\"conv_i128_from_halves_lo\")\n" +
+      "fun conv_i128_from_halves_lo(lo: UInt64, hi: Int): UInt64 {\n" +
+      "  Int128::fromHalves(lo, hi).lo()\n" +
+      "}\n" +
+      "@export(\"conv_i128_from_halves_hi\")\n" +
+      "fun conv_i128_from_halves_hi(lo: UInt64, hi: Int): Int {\n" +
+      "  Int128::fromHalves(lo, hi).hi()\n" +
+      "}\n" +
+      "@export(\"conv_u128_from_halves_lo\")\n" +
+      "fun conv_u128_from_halves_lo(lo: UInt64, hi: UInt64): UInt64 {\n" +
+      "  UInt128::fromHalves(lo, hi).lo()\n" +
+      "}\n" +
+      "@export(\"conv_u128_from_halves_hi\")\n" +
+      "fun conv_u128_from_halves_hi(lo: UInt64, hi: UInt64): UInt64 {\n" +
+      "  UInt128::fromHalves(lo, hi).hi()\n" +
+      "}\n" +
+      "@export(\"conv_u8_to_int\")\n" +
+      "fun conv_u8_to_int(u: UInt8): Int {\n" +
+      "  u.toInt()\n" +
+      "}\n" +
+      "@export(\"conv_u16_to_int\")\n" +
+      "fun conv_u16_to_int(u: UInt16): Int {\n" +
+      "  u.toInt()\n" +
+      "}\n" +
+      "@export(\"conv_u32_to_int\")\n" +
+      "fun conv_u32_to_int(u: UInt32): Int {\n" +
+      "  u.toInt()\n" +
+      "}\n" +
+      "@export(\"conv_i8_round_trip_create\")\n" +
+      "fun conv_i8_round_trip_create(x: Int8): Int8 {\n" +
+      "  Int8::create(x.toInt())\n" +
+      "}\n" +
+      "@export(\"conv_u8_round_trip_create\")\n" +
+      "fun conv_u8_round_trip_create(u: UInt8): UInt8 {\n" +
+      "  UInt8::create(u.toInt())\n" +
+      "}\n" +
+      "@export(\"conv_u32_round_trip_create\")\n" +
+      "fun conv_u32_round_trip_create(u: UInt32): UInt32 {\n" +
+      "  UInt32::create(u.toInt())\n" +
+      "}\n" +
+      "@export(\"conv_u32_to_u64_create\")\n" +
+      "fun conv_u32_to_u64_create(u: UInt32): UInt64 {\n" +
+      "  UInt64::create(u.toInt())\n" +
+      "}\n" +
+      "@export(\"conv_i32_to_i8_trunc\")\n" +
+      "fun conv_i32_to_i8_trunc(x: Int32): Int8 {\n" +
+      "  Int8::truncate(x.toInt())\n" +
+      "}\n" +
+      "@export(\"conv_i128_from_u8_via_int\")\n" +
+      "fun conv_i128_from_u8_via_int(u: UInt8): Int128 {\n" +
+      "  Int128::fromInt(u.toInt())\n" +
+      "}\n" +
+      "@export(\"conv_i128_from_i16_to_int\")\n" +
+      "fun conv_i128_from_i16_to_int(x: Int16): Int {\n" +
+      "  Int128::fromInt(x.toInt()).toInt()\n" +
+      "}\n" +
+      "@export(\"conv_u8_ushr8\")\n" +
+      "fun conv_u8_ushr8(u: UInt8): Int {\n" +
+      "  u.toInt().ushr(8)\n" +
+      "}\n" +
+      "@export(\"conv_u8_and_mask\")\n" +
+      "fun conv_u8_and_mask(u: UInt8): Int {\n" +
+      "  u.toInt().and(0xFF)\n" +
+      "}\n" +
+      "@export(\"conv_u8_range_checks\")\n" +
+      "fun conv_u8_range_checks(u: UInt8): Bool {\n" +
+      "  n = u.toInt();\n" +
+      "  !(n < 0) && n >= 0 && n <= 255 && n.ule(255) && n != -1 && n != 256\n" +
+      "}\n" +
+      "fun main(): void { void }\n",
+  );
+  try {
+    compiled = System.subprocess(
+      kSkcDispatch.concat(
+        Array[
+          "skc",
+          "--verify",
+          "-O",
+          "0",
+          "--emit=llvm-ir",
+          "--export-function-as",
+          "main=skip_main",
+          "-o",
+          irPath,
+          source,
+        ],
+      ),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), "compile conv.sk: " + compiled.stderr);
+    ir = FileSystem.readTextFile(irPath);
+
+    // Pure identity round-trips: single `ret` with no extend/trunc/throw.
+    for (sym in Array[
+      "conv_i128_from_int_to_int",
+      "conv_i128_from_u64_to_u64",
+      "conv_i128_from_halves_lo",
+      "conv_i128_from_halves_hi",
+      "conv_u128_from_halves_lo",
+      "conv_u128_from_halves_hi",
+      "conv_i8_round_trip_create",
+      "conv_u8_round_trip_create",
+      "conv_u32_round_trip_create",
+    ]) {
+      instrs = extractLLVMFunctionInstrs(ir, sym);
+      T.expectEq(
+        instrs.size(),
+        1,
+        `${sym} should collapse to a single ret, got: ${instrs.join("; ")}`,
+      );
+      T.expectTrue(
+        instrs[0].startsWith("ret "),
+        `${sym} expected ret, got: ${instrs[0]}`,
+      );
+    };
+
+    // Constant-folded results: single `ret <type> <const>`.
+    for ((sym, expected) in Array[
+      ("conv_i128_from_u64_hi", "ret i64 0"),
+      ("conv_u8_ushr8", "ret i64 0"),
+      ("conv_u8_range_checks", "ret i1 1"),
+    ]) {
+      instrs = extractLLVMFunctionInstrs(ir, sym);
+      T.expectEq(
+        instrs.size(),
+        1,
+        `${sym} should fold to a constant ret, got: ${instrs.join("; ")}`,
+      );
+      T.expectEq(instrs[0], expected, sym);
+    };
+
+    // Single-instruction conversions (no redundant sext/and/throw/intermediate).
+    for ((sym, expectedOp) in Array[
+      ("conv_i128_from_int_hi", "ashr i64 "),
+      ("conv_u8_to_int", "zext i8 "),
+      ("conv_u16_to_int", "zext i16 "),
+      ("conv_u32_to_int", "zext i32 "),
+      ("conv_u32_to_u64_create", "zext i32 "),
+      ("conv_i32_to_i8_trunc", "trunc i32 "),
+      ("conv_i128_from_u8_via_int", "zext i8 "),
+      ("conv_i128_from_i16_to_int", "sext i16 "),
+      ("conv_u8_and_mask", "zext i8 "),
+    ]) {
+      instrs = extractLLVMFunctionInstrs(ir, sym);
+      T.expectEq(
+        instrs.size(),
+        2,
+        `${sym} should be 1 op + ret, got: ${instrs.join("; ")}`,
+      );
+      T.expectTrue(
+        instrs[0].contains(expectedOp),
+        `${sym} expected ${expectedOp}, got: ${instrs[0]}`,
+      );
+      T.expectTrue(
+        instrs[1].startsWith("ret "),
+        `${sym} expected ret, got: ${instrs[1]}`,
+      );
+    };
+  } catch {
+  | e ->
+    _ = System.subprocess(Array["rm", "-r", dir]);
+    throw e
+  };
+  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+  T.expectTrue(removed.success(), removed.stderr);
+}
+
 // Verify --allow-module-private-access bypasses module-level private
 // enforcement (functions, classes, consts, type aliases) while keeping default
 // enforcement intact when the flag is omitted.
@@ -4083,6 +4302,10 @@ untracked fun main(): void {
       T.Test{
         name => "bounds_pass_eliminates_check",
         func => () ~> boundsPassEliminatesCheck(),
+      },
+      T.Test{
+        name => "conversion_peepholes_emit_optimized_ir",
+        func => () ~> conversionPeepholesEmitOptimizedIR(),
       },
       T.Test{
         name => "allow_module_private_access",
