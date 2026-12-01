@@ -684,6 +684,7 @@ base class Expr_ {
   | TemplateLiteral(args: Call_args)
 
   | Continue()
+  | Never()
   | Break(Expr)
   | Loop(body: Expr)
   // dowhile/while is kept for ease of translating break and continue
@@ -1324,6 +1325,7 @@ fun expr_<TEnv, TAcc>(
     (acc1, TemplateLiteral(args1))
 
   | Continue() -> (acc, Continue())
+  | Never() -> (acc, Never())
   | Break(eb) ->
     (!acc, !eb) = expr(f, env, acc, eb);
     (acc, Break(eb))

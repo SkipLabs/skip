@@ -917,6 +917,7 @@ fun expr_(
   | TAst.Continue() ->
     !acc = List.Cons(O.JumpTo(env.continueLabel.fromSome()), acc);
     (acc, O.Expr(ty, pos, O.Unreachable()))
+  | TAst.Never() -> (acc, O.Expr(ty, pos, O.Unreachable()))
   | TAst.Break(eb) ->
     (!acc, breakResult) = expr(new_id, env, acc, eb);
     !acc = List.Cons(O.Assign(env.breakTmp.fromSome(), breakResult), acc);

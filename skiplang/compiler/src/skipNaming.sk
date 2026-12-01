@@ -303,6 +303,7 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.AssignField _
   | N.TemplateLiteral _
   | N.Continue _
+  | N.Never()
   | N.Break _
   | N.Loop _ ->
     void
@@ -715,6 +716,7 @@ fun check_locals_(bound: Bound, ex: N.Expr): (Free, Bool, N.Expr) {
   (fr, e) = ex;
   e match {
   | N.Continue()
+  | N.Never()
   | N.Classname _
   | N.Literal _ ->
     (empty_free, false, ex)
@@ -4407,6 +4409,7 @@ fun expr_(
     } else {
       N.Continue()
     }
+  | A.Never() -> N.Never()
   | A.Break(eb) ->
     if (env.break_continue_forbidden) {
       SkipError.error(

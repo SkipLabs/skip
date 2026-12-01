@@ -1,0 +1,138 @@
+module Typechecking_NeverStatement;
+
+class MyExn(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+fun die(msg: String): never {
+  throw MyExn(msg)
+}
+
+fun afterNeverCall(): Int {
+  die("call");
+  never
+}
+
+fun afterThrow(): Int {
+  throw MyExn("throw");
+  never
+}
+
+fun afterInfiniteLoop(): Int {
+  loop {
+    void
+  };
+  never
+}
+
+fun afterDivergingIf(b: Bool): Int {
+  if (b) die("a") else die("b");
+  never
+}
+
+fun afterDivergingTry(): Int {
+  try {
+    die("try")
+  } catch {
+  | _ -> die("catch")
+  };
+  never
+}
+
+fun afterReturn(b: Bool): Int {
+  if (b) {
+    return 10;
+    never
+  };
+  20
+}
+
+fun afterBreakAndContinue(): Int {
+  i = 0;
+  loop {
+    !i = i + 1;
+    if (i < 3) {
+      continue;
+      never
+    } else {
+      break i;
+      never
+    }
+  }
+}
+
+fun genEndingWithNever(): mutable Iterator<Int> {
+  yield 1;
+  die("gen");
+  never
+}
+
+@exptest
+fun main(): void {
+  print_string(afterReturn(true).toString());
+  print_string(afterReturn(false).toString());
+  print_string(afterBreakAndContinue().toString());
+
+  c1 = try {
+    _ = afterNeverCall();
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c1);
+
+  c2 = try {
+    _ = afterThrow();
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c2);
+
+  c3 = try {
+    _ = afterDivergingIf(true);
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c3);
+
+  c4 = try {
+    _ = afterDivergingTry();
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c4);
+
+  c5 = try {
+    for (v in genEndingWithNever()) {
+      print_string(v.toString())
+    };
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c5);
+
+  c6 = try {
+    try {
+      die("try-finally");
+      never
+    } finally {
+      print_string("finally-ran")
+    }
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c6);
+}
+module end;

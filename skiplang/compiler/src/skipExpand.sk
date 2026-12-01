@@ -1957,6 +1957,7 @@ fun malias_expr_(
   | A.Bind(lv, e1, e2) -> A.Bind(malias_lvalue(context, env, lv), k(e1), k(e2))
   | A.Mutable(e1) -> A.Mutable(k(e1))
   | A.Continue() -> A.Continue()
+  | A.Never() -> A.Never()
   | A.Break(eb) -> A.Break(k(eb))
   | A.Loop(eb) -> A.Loop(k(eb))
   | A.DoWhile(body, condition, withoutBreak) ->
@@ -2445,6 +2446,7 @@ fun ext_class_tparams_expr_(
     A.Bind(ext_class_tparams_lvalue(subst, lv), k(e1), k(e2))
   | A.Mutable(e1) -> A.Mutable(k(e1))
   | A.Continue() -> A.Continue()
+  | A.Never() -> A.Never()
   | A.Break(eb) -> A.Break(k(eb))
   | A.Loop(eb) -> A.Loop(k(eb))
   | A.DoWhile(body, condition, withoutBreak) ->
@@ -3594,6 +3596,7 @@ fun expr_(
     )
   | A.Mutable(e) -> A.Mutable(expr(context, env, e))
   | A.Continue() -> A.Continue()
+  | A.Never() -> A.Never()
   | A.Break(eb) -> A.Break(expr(context, env, eb))
   | A.Loop(eb) -> A.Loop(expr(context, env, eb))
   | A.DoWhile(body, condition, withoutBreak) ->

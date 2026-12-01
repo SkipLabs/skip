@@ -2420,6 +2420,25 @@ fun expr(
         ty1 = TAstUtils.get_type(e11);
         if (is_never_type(acc, ty1)) {
           e2 match {
+          | (never_pos, N.Never()) ->
+            (!acc, seq_ty) = make_diverging_tvar(next_id, acc, never_pos);
+            never_ty = (never_pos, N.Tnever(Ast.Vplus()));
+            !res = Some(
+              (
+                seq_ty,
+                (
+                  never_pos,
+                  TAst.Seq(e11, (never_ty, (never_pos, TAst.Never()))),
+                ),
+              ),
+            )
+          | (_, N.Seq((_, N.Never()), e3)) if (env.check_unreachable) ->
+            SkipError.errorl(
+              List[
+                (e3.i0, "Unreachable code"),
+                (e1_pos, "This expression never returns"),
+              ],
+            )
           | (_, N.YieldBreak(true)) ->
             // Compiler-synthesized trailing `yield break` at the end of a generator
             stack.push(SeqState{left => e11});
@@ -3942,6 +3961,11 @@ fun expr_(
     };
     (!acc, cont_dty) = make_diverging_tvar(next_id, acc, pos);
     (acc, (cont_dty, (pos, TAst.Continue())))
+  | N.Never() ->
+    SkipError.error(
+      pos,
+      "Reachable 'never' statement. Control flow can reach this point; 'never' is only allowed immediately after an expression that never returns.",
+    )
   | N.Break(neb) ->
     env.break_type match {
     | None() -> SkipError.error(pos, "Unexpected 'break' found outside a loop")
