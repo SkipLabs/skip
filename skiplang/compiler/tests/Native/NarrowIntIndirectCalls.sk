@@ -1,0 +1,119 @@
+module Native_NarrowIntIndirectCalls;
+
+// Narrow integers (Bool, Int8/UInt8, Int16/UInt16) are `zeroext` parameters,
+// so an optimized callee assumes the upper bits of the argument register are
+// zero. A direct call inherits the attribute from the callee, but a virtual
+// method or closure call site (both `call` and `invoke`) does not: without
+// `zeroext` there, a truncated value (or one extracted from a `{i64, i8}`
+// return) reaches the callee with garbage upper bits.
+
+class NarrowBoom() extends Exception {
+  fun getMessage(): String {
+    "boom"
+  }
+}
+
+base class Sink {
+  fun takeBool(b: Bool): Int;
+  fun takeU8(x: UInt8): Int;
+  fun takeU16(x: UInt16): Int;
+  fun takeU8OrThrow(x: UInt8): Int;
+}
+
+class SinkA() extends Sink {
+  fun takeBool(b: Bool): Int {
+    if (b) 1 else 0
+  }
+  fun takeU8(x: UInt8): Int {
+    x.toInt()
+  }
+  fun takeU16(x: UInt16): Int {
+    x.toInt()
+  }
+  fun takeU8OrThrow(x: UInt8): Int {
+    if (x == 0) throw NarrowBoom();
+    x.toInt()
+  }
+}
+
+class SinkB() extends Sink {
+  fun takeBool(b: Bool): Int {
+    if (b) 3 else 2
+  }
+  fun takeU8(x: UInt8): Int {
+    x.toInt() + 1
+  }
+  fun takeU16(x: UInt16): Int {
+    x.toInt() + 1
+  }
+  fun takeU8OrThrow(x: UInt8): Int {
+    if (x == 255) throw NarrowBoom();
+    x.toInt() + 1
+  }
+}
+
+@no_inline
+fun narrowPair(n: Int): (Int, UInt8) {
+  (n, UInt8::truncate(n))
+}
+
+fun check(
+  errors: mutable Vector<String>,
+  what: String,
+  actual: Int,
+  expected: Int,
+): void {
+  if (actual != expected) errors.push(`${what}: ${actual} != ${expected}`)
+}
+
+@exptest
+fun main(): void {
+  // Values loaded from memory: LLVM cannot narrow their computation, so
+  // the argument registers really carry non-zero upper bits.
+  vals = mutable Vector[];
+  seed = 0x123456789;
+  for (_ in Range(0, 32)) {
+    !seed = seed * 6364136223846793005 + 1442695040888963407;
+    vals.push(seed)
+  };
+  sinks = mutable Vector<Sink>[SinkA(), SinkB()];
+  fs = mutable Vector<UInt8 ~> Int>[x ~> x.toInt(), x ~> x.toInt() + 1];
+  errors = mutable Vector[];
+  for (i in Range(0, 32)) {
+    n = vals[i];
+    k = (i / 3) % 2;
+    s = sinks[k];
+    f = fs[k];
+    (_, p) = narrowPair(n);
+    bit = n.and(1);
+    u8 = UInt8::truncate(n);
+    check(errors, `virtual u8 #${i}`, s.takeU8(u8), n.and(0xFF) + k);
+    check(
+      errors,
+      `virtual u16 #${i}`,
+      s.takeU16(UInt16::truncate(n)),
+      n.and(0xFFFF) + k,
+    );
+    check(
+      errors,
+      `virtual bool #${i}`,
+      s.takeBool(bit == 1),
+      if (k == 0) bit else 2 + bit,
+    );
+    check(errors, `closure u8 #${i}`, f(u8), n.and(0xFF) + k);
+    check(errors, `tuple u8 #${i}`, f(p), n.and(0xFF) + k);
+    invoked = try {
+      s.takeU8OrThrow(u8)
+    } catch {
+    | NarrowBoom _ -> -1
+    | exn -> throw exn
+    };
+    expectedInvoke = if ((k == 0 && u8 == 0) || (k == 1 && u8 == 255)) -1 else {
+      n.and(0xFF) + k
+    };
+    check(errors, `invoke u8 #${i}`, invoked, expectedInvoke)
+  };
+  print_raw(if (errors.isEmpty()) "pass" else errors.join("\n"))
+}
+
+module end;

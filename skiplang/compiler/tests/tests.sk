@@ -2192,94 +2192,44 @@ private fun nativeTypeIdentity(): void {
   );
 }
 
-// Narrow integers (Bool, Int8/UInt8, Int16/UInt16) are `zeroext` parameters,
-// so an optimized callee assumes the upper bits of the argument register are
-// zero. A direct call inherits the attribute from the callee, but a virtual
-// method or closure call site does not: without `zeroext` there, a truncated
-// value (or one extracted from a `{i64, i8}` return) reaches the callee with
-// garbage upper bits. Only optimized builds show it, hence `--release`.
+// Architecture-independent IR check for `tests/Native/NarrowIntIndirectCalls.sk`
+// (whose runtime behavior is exercised by the `@exptest` itself): every
+// indirect `call` or `invoke` passing an i1/i8/i16 argument must carry the
+// extension attribute, since only the runtime test depends on how the target
+// ABI uses upper register bits.
 private fun narrowIntIndirectCalls(): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
   dir = temp.stdout.trim();
-  source = dir + "/main.sk";
-  output = dir + "/program";
+  output = dir + "/out.ll";
   try {
-    FileSystem.writeTextFile(
-      source,
-      "base class Sink {\n" +
-        "  fun takeBool(b: Bool): Int;\n" +
-        "  fun takeU8(x: UInt8): Int;\n" +
-        "  fun takeU16(x: UInt16): Int;\n" +
-        "}\n" +
-        "class SinkA() extends Sink {\n" +
-        "  fun takeBool(b: Bool): Int { if (b) 1 else 0 }\n" +
-        "  fun takeU8(x: UInt8): Int { x.toInt() }\n" +
-        "  fun takeU16(x: UInt16): Int { x.toInt() }\n" +
-        "}\n" +
-        "class SinkB() extends Sink {\n" +
-        "  fun takeBool(b: Bool): Int { if (b) 3 else 2 }\n" +
-        "  fun takeU8(x: UInt8): Int { x.toInt() + 1 }\n" +
-        "  fun takeU16(x: UInt16): Int { x.toInt() + 1 }\n" +
-        "}\n" +
-        "@no_inline fun narrowPair(n: Int): (Int, UInt8) { (n, UInt8::truncate(n)) }\n" +
-        "fun check(errors: mutable Vector<String>, what: String, actual: Int, expected: Int): void {\n" +
-        "  if (actual != expected) errors.push(`${what}: ${actual} != ${expected}`)\n" +
-        "}\n" +
-        "untracked fun main(): void {\n" +
-        // Values loaded from memory: LLVM cannot narrow their computation, so
-        // the argument registers really carry non-zero upper bits.
-        "  vals = mutable Vector[];\n" +
-        "  seed = 0x123456789;\n" +
-        "  for (_ in Range(0, 32)) {\n" +
-        "    !seed = seed * 6364136223846793005 + 1442695040888963407;\n" +
-        "    vals.push(seed)\n" +
-        "  };\n" +
-        "  sinks = mutable Vector<Sink>[SinkA(), SinkB()];\n" +
-        "  fs = mutable Vector<UInt8 ~> Int>[x ~> x.toInt(), x ~> x.toInt() + 1];\n" +
-        "  errors = mutable Vector[];\n" +
-        "  for (i in Range(0, 32)) {\n" +
-        "    n = vals[i];\n" +
-        "    k = (i / 3) % 2;\n" +
-        "    s = sinks[k];\n" +
-        "    f = fs[k];\n" +
-        "    (_, p) = narrowPair(n);\n" +
-        "    bit = n.and(1);\n" +
-        "    check(errors, `virtual u8 #${i}`, s.takeU8(UInt8::truncate(n)), n.and(0xFF) + k);\n" +
-        "    check(errors, `virtual u16 #${i}`, s.takeU16(UInt16::truncate(n)), n.and(0xFFFF) + k);\n" +
-        "    check(errors, `virtual bool #${i}`, s.takeBool(bit == 1), if (k == 0) bit else 2 + bit);\n" +
-        "    check(errors, `closure u8 #${i}`, f(UInt8::truncate(n)), n.and(0xFF) + k);\n" +
-        "    check(errors, `tuple u8 #${i}`, f(p), n.and(0xFF) + k)\n" +
-        "  };\n" +
-        "  print_raw(if (errors.isEmpty()) \"pass\" else errors.join(\"\\n\"))\n" +
-        "}\n",
-    );
     compiled = System.subprocess(
-      Array[
-        "skc",
-        "--release",
-        "--export-function-as",
-        "main=skip_main",
-        "-o",
-        output,
-        source,
-      ],
+      kSkcDispatch.concat(
+        Array[
+          "skc",
+          "--emit=llvm-ir",
+          "--release",
+          "--export-function-as",
+          "Native_NarrowIntIndirectCalls.main=skip_main",
+          "-o",
+          output,
+          "tests/Native/NarrowIntIndirectCalls.sk",
+        ],
+      ),
     ).fromSuccess();
     T.expectTrue(compiled.success(), compiled.stderr);
-    run = System.subprocess(Array[output]).fromSuccess();
-    T.expectTrue(run.success(), run.stderr);
-    T.expectEq(run.stdout, "pass");
 
-    // Architecture-independent check: every indirect call passing an
-    // i1/i8/i16 argument must carry the extension attribute, since only the
-    // runtime check above depends on how the target uses the upper bits.
     narrow = 0;
     missing = mutable Vector[];
-    for (line in FileSystem.readTextFile(output + ".ll").split("\n")) {
+    for (line in FileSystem.readTextFile(output).split("\n")) {
       words = line.trim().split(" ");
-      words.indexOf("call") match {
+      idxOpt = words.indexOf("call") match {
+      | some @ Some _ -> some
+      | None() -> words.indexOf("invoke")
+      };
+      idxOpt match {
       | Some(c) ->
-        // `call [zeroext] <type> %callee(args...)`: skip the return type.
+        // `call|invoke [zeroext] <type> %callee(args...)`: skip the return type.
         start = if (words.size() > c + 1 && words[c + 1] == "zeroext") {
           c + 3
         } else {
@@ -2300,7 +2250,7 @@ private fun narrowIntIndirectCalls(): void {
       }
     };
     T.expectTrue(
-      narrow >= 4,
+      narrow >= 5,
       "Fixture no longer passes narrow ints indirectly",
     );
     T.expectEq(missing.collect(Array).join("\n"), "");
