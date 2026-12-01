@@ -69,6 +69,7 @@ base class StrippedPattern_ uses Hashable, Equality {
     castType: O.Type,
     params: UMap<StrippedParamPattern>,
   )
+  | PatOr(alts: Array<(StrippedPattern, Array<O.Stmt>)>)
 
   fun isWildcard(): Bool
   | PatAll() -> true
@@ -159,6 +160,7 @@ value class WeakKeyPat(pat: StrippedPattern) uses Hashable, Equality {
     | PatAll() -> 0
     | PatLiteral(lit) -> lit.hash()
     | PatType(tid, _, _) -> tid.name.id.hash()
+    | PatOr(alts) -> alts.hash()
     }
   }
 
@@ -167,6 +169,7 @@ value class WeakKeyPat(pat: StrippedPattern) uses Hashable, Equality {
     | (PatAll(), PatAll()) -> true
     | (PatLiteral(lit1), PatLiteral(lit2)) -> lit1 == lit2
     | (PatType(tid1, _, _), PatType(tid2, _, _)) -> tid1.name.id == tid2.name.id
+    | (PatOr(alts1), PatOr(alts2)) -> alts1 == alts2
     | _ -> false
     }
   }
@@ -242,6 +245,7 @@ fun ctor_arity(pat: StrippedPattern): Int {
   | PatType(_, _, ps) ->
     n = ps.size();
     ps.reduce((n, _, p) ~> n + ctor_arity(p.pat), n)
+  | PatOr(alts) -> alts.foldl((n, alt) ~> n + ctor_arity(alt.i0), 0)
   }
 }
 
@@ -359,6 +363,40 @@ fun build_seen(
 fun defaultMatrix(rows: List<Row>): List<Row> {
   is_wc_row = r ~> !r.patterns.isEmpty() && r.patterns[0].isDefault();
   rows.filter(is_wc_row).map(r ~> r with {patterns => r.patterns.drop(1)})
+}
+
+/* Expand any PatOr in column 0 of @rows into one row per alternative,
+ * appending each alternative's binding initializers to the row's inits.
+ * PatOr nodes in other columns remain unexpanded until those columns are
+ * selected, avoiding Cartesian blowup. */
+fun expandOrRow(r: Row): List<Row> {
+  if (r.patterns.isEmpty()) return List[r];
+  r.patterns[0].pat match {
+  | PatOr(alts) ->
+    List::createFromItems(alts)
+      .map(alt -> {
+        (altPat, altInits) = alt;
+        newPats = Array::fillBy(r.patterns.size(), idx ->
+          if (idx == 0) altPat else r.patterns[idx]
+        );
+        expandOrRow(
+          r with {
+            patterns => newPats,
+            inits => if (altInits.isEmpty()) {
+              r.inits
+            } else {
+              r.inits.concat(altInits)
+            },
+          },
+        )
+      })
+      .flatten()
+  | _ -> List[r]
+  }
+}
+
+fun expandOrRows(rows: List<Row>): List<Row> {
+  rows.map(expandOrRow).flatten()
 }
 
 fun swapCol<T>(c: Int, a: Array<T>): Array<T> {
@@ -598,7 +636,8 @@ mutable class MatchCompiler(
   ): mutable Iterator<IdExpr> {
     pat.pat match {
     | PatAll()
-    | PatLiteral _ ->
+    | PatLiteral _
+    | PatOr _ ->
       Array[].iterator()
     | PatType(tid, castType, params) ->
       // Use castType not ty here as ty may be a more specific generic
@@ -667,6 +706,9 @@ mutable class MatchCompiler(
       } else {
         None()
       }
+    | (PatOr _, _)
+    | (_, PatOr _) ->
+      invariant_violation("Internal error: unexpanded PatOr in specializeRow")
     }
   }
 
@@ -891,6 +933,12 @@ mutable class MatchCompiler(
       // Select the column to look at, swap it to position 0
       i = select_match_column(rows);
       (!rows, !exprs) = swapCols(rows, exprs, i);
+      !rows = expandOrRows(rows);
+      rows match {
+      | List.Cons(top, rest) if (top.patterns.all(p ~> p.isWildcard())) ->
+        return this.compileAction(pos, top, rest, exprs, default)
+      | _ -> void
+      };
       col0 = get_nth_column_pats(rows, 0);
       // Grab the constructors in the column, remove wildcards, and setify
       (wildcards, rootCtors) = this.getRootConstructors(this.context, col0);
@@ -1025,6 +1073,13 @@ mutable class MatchCompiler(
         inits.push(init);
       };
       this.convertPat(expr, binds, inits, pat)
+    | O.Pat_or(pats) ->
+      alts = pats.map(alt -> {
+        altInits = Vector::mcreate();
+        altPat = this.convertPat(expr, binds, altInits, alt);
+        (altPat, altInits.collect(Array))
+      });
+      StrippedPattern(p.ty, p.pos, PatOr(alts))
     }
   }
 
