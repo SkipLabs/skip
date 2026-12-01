@@ -42,6 +42,10 @@ before/after snippet when it helps.
 
 <!-- Newest entries first. Add yours at the top of this section. -->
 
+### Use the author's affiliation in new file copyright headers
+
+Do not copy `Copyright (c) Facebook, Inc.` headers from legacy files when creating new `.sk` or C files — use the author's affiliation (e.g. `Copyright (c) Mistral AI.` or `Copyright (c) SkipLabs, Inc.`) under the repo's MIT license. When adapting or vendoring third-party algorithms (e.g. BSD-2-Clause, MIT, CC0-1.0), verify license compatibility with MIT and include the full required upstream license notice in the file header.
+
 ### Express variant subsets with multiple inheritance instead of runtime `invariant` checks
 
 Skip supports **multiple inheritance** of `base class`es (and `extension class Child extends SubsetBase`), so when a field or parameter only accepts a subset of a sum type's variants, introduce a narrower `base class` for that subset instead of typing it with the full base class and guarding with `invariant(!(k is Excluded()))` plus dead match arms. Pattern matches on the narrower base class stay exhaustive without unreachable arms, and the compiler rejects excluded variants statically at every construction site.
