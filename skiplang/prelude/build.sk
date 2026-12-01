@@ -8,6 +8,7 @@ fun main(): void {
   print_string("skargo:rerun-if-changed=runtime/rapidhash.h");
 
   srcs = Array[
+    "runtime/blake3.c",
     "runtime/context_sync.c",
     "runtime/copy.c",
     "runtime/free.c",
@@ -25,6 +26,7 @@ fun main(): void {
     "runtime/native_eq.c",
     "runtime/splitmix64.c",
     "runtime/xoroshiro128plus.c",
+    "runtime/xxh3.c",
     "runtime/xxhash64.c",
   ];
 
@@ -98,11 +100,11 @@ fun main(): void {
       .compile("skip_runtime64");
     print_string("skargo:skc-preamble=preamble/preamble64.ll");
     print_string("skargo:rerun-if-changed=preamble/preamble64.ll");
-    if (target.contains("apple")) {
-      // ld64 rejects the non-object members (metadata, sources) of .sklib
-      // archives; lld skips them.
-      print_string("skargo:skc-link-arg=-fuse-ld=lld")
-    }
+    // Use lld on all native targets: on macOS, ld64 rejects the non-object
+    // members (metadata, sources) of .sklib archives; on Linux, lld links
+    // faster than ld.bfd and supports LLVM bitcode members (LTO) without
+    // extra linker plugins.
+    print_string("skargo:skc-link-arg=-fuse-ld=lld")
   }
 }
 

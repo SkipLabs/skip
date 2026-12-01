@@ -1,0 +1,18 @@
+trait Foo {
+  fun foo(): Int;
+}
+
+trait Bar {
+  fun bar(): Int;
+}
+
+base class P<T>
+class A<T: Foo>(v: T) extends P<T>
+class B<T: Bar>(v: T) extends P<T>
+
+fun test<T>(x: ?P<T>): Int {
+  x match {
+  | Some(A(v) | B(v)) -> v.foo()
+  | None() -> 0
+  }
+}

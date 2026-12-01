@@ -1,0 +1,45 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// XXH3 128-bit hashing (backed by runtime/xxh3.c).
+// Fast, deterministic, non-cryptographic 128-bit hash identical across
+// native64 and wasm32. Suitable for internal content identity (AST/IR nodes,
+// compiler tables); for untrusted external inputs, use Blake3 instead.
+
+module XXH3;
+
+@cpp_extern("SKIP_xxh3_128_string")
+@no_alloc
+@no_throw
+private native fun hash128StringRaw(data: String, seed: Int): Int128;
+
+@cpp_extern("SKIP_xxh3_128_combine")
+@no_alloc
+@no_throw
+private native fun combine128Raw(
+  aLo: Int,
+  aHi: Int,
+  bLo: Int,
+  bHi: Int,
+): Int128;
+
+fun hash128String(data: String, seed: UInt64 = UInt64::zero): UInt128 {
+  UInt128::fromInt128(hash128StringRaw(data, seed.toInt()))
+}
+
+fun combine128(a: UInt128, b: UInt128): UInt128 {
+  UInt128::fromInt128(
+    combine128Raw(
+      a.lo().toInt(),
+      a.hi().toInt(),
+      b.lo().toInt(),
+      b.hi().toInt(),
+    ),
+  )
+}
+
+module end;

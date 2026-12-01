@@ -1,0 +1,74 @@
+module Runtime_PatternMatchNestedOrScale;
+
+class Grid12(
+  f0: Int,
+  f1: Int,
+  f2: Int,
+  f3: Int,
+  f4: Int,
+  f5: Int,
+  f6: Int,
+  f7: Int,
+  f8: Int,
+  f9: Int,
+  f10: Int,
+  f11: Int,
+)
+
+fun inUnitHyperCube(g: Grid12): Bool {
+  g match {
+  | Grid12(
+    0 | 1,
+    0 | 1,
+    0 | 1,
+    0 | 1,
+    0 | 1,
+    0 | 1,
+    0 | 1,
+    0 | 1,
+    0 | 1,
+    0 | 1,
+    0 | 1,
+    0 | 1,
+  ) ->
+    true
+  | _ -> false
+  }
+}
+
+base class Val {
+  children =
+  | A(Int)
+  | B(Int)
+  | C()
+}
+
+fun sumPair(p: (Val, Val)): Int {
+  p match {
+  | (A(x) | B(x), A(y) | B(y)) -> x + y
+  | _ -> -1
+  }
+}
+
+fun partialOverlap(p: (Int, Int)): Int {
+  p match {
+  | (1, 1) -> 10
+  | (1 | 2, 1 | 2) -> 20
+  | _ -> 30
+  }
+}
+
+@exptest
+fun main(): void {
+  ok1 = inUnitHyperCube(Grid12(0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0));
+  ok2 = inUnitHyperCube(Grid12(0, 1, 0, 1, 1, 0, 2, 0, 0, 1, 1, 0));
+  s1 = sumPair((A(10), B(20)));
+  s2 = sumPair((B(3), A(4)));
+  s3 = sumPair((A(1), C()));
+  p1 = partialOverlap((1, 1));
+  p2 = partialOverlap((1, 2));
+  p3 = partialOverlap((2, 1));
+  print_string(`${ok1} ${ok2} ${s1} ${s2} ${s3} ${p1} ${p2} ${p3}`)
+}
+
+module end;

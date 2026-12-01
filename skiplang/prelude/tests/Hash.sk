@@ -130,6 +130,22 @@ fun testDistinctTypesWithSamePayload(): void {
   a: Kind = KindA(7);
   b: Kind = KindB(7);
   T.expectTrue(hash(a) != hash(b));
+  T.expectTrue(hash128(a) != hash128(b));
+}
+
+@test
+fun testHash128DeterminismAndDistinctness(): void {
+  a = (1, "hello", Array[2, 3, 4], Some("x"));
+  b = (1, "hello", Array[2, 3, 4], Some("x"));
+  c = (1, "hello", Array[2, 3, 5], Some("x"));
+  d = (1, "hello", Array[2, 3, 4], (None() : ?String));
+  T.expectEq(hash128(a), hash128(b));
+  T.expectTrue(hash128(a) != hash128(c));
+  T.expectTrue(hash128(a) != hash128(d));
+  T.expectTrue(hash128(c) != hash128(d));
+  // Both 64-bit halves are active.
+  T.expectTrue(hash128(a).hi() != UInt64::zero);
+  T.expectTrue(hash128(a).lo() != UInt64::zero);
 }
 
 module end;
