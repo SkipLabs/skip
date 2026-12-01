@@ -50,11 +50,19 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
   - `skiplang/prelude/src/skstore/` -> `SKStore.md`
   - `skiplang/skargo/`, `skiplang/sktest/`, `skiplang/prelude/{runtime,preamble,ts}/` -> `tooling-and-ffi.md`
 - **Tests**: add or update tests with every code change. Run only the narrowest relevant suite locally; don't run full CI unless needed.
-- **Commits**: one logical change per commit (an "and"/"also"/";" in the subject is a red flag).
 - **Never commit build artifacts or caches**: `skiplang/compiler/{build,stage*,runs,tools/runs}/`, `**/state.db`, `target/`, `build/`, `.env` — all gitignored.
 - **Never edit `skiplang/compiler/bootstrap/*.ll.gz` directly**: bump the submodule via `bin/bump_bootstrap.sh` only.
 - **Never invoke `npm` directly for `skipruntime-ts` dev builds**: use `make` targets (sets `SKIPRUNTIME_VERSION`, `LDFLAGS`, `LD_LIBRARY_PATH`).
 - **Never push to `main`**: always open a PR.
+
+## Commits
+
+- **Split work into small, reviewable, single-purpose commits** — if a commit is splittable, split it; never dump a multi-part change into one catch-all commit. One logical change per commit; red flags include `"and"`, `"also"`, or `";"` in the subject, or a bullet list in the commit description.
+- **Separate mechanical from behavioral changes**: put renames, formatting/refactors, and dead-code removals in their own commits, usually *before* behavioral changes.
+- **Pin behavior with tests first**: for a bug fix or behavior change, ideally add tests in an earlier commit to pin current behavior, then apply the fix and update test expectations in a later commit so the impact is directly visible in the diff.
+- **Separate distinct fixes, guardrails, and sub-features**: each independent fix, validation, or sub-feature gets its own commit.
+- **Keep unrelated docs or version bumps separate** when they are not strictly part of a single tiny fix, and keep every commit self-contained (compiles and passes formatting).
+- **Prefer multiple logical commits in one PR** over stacked PRs, unless a stack is genuinely warranted (e.g., independent merge order or cross-cutting size).
 
 ## PRs and AI disclosure
 
