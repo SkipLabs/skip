@@ -488,15 +488,17 @@ JQ_SCAN_RED_NOAUTO="$JQ_DEFS"'
 ] | sort_by(.expectedCiSeconds, .number)'
 
 # Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
-# Output: queued PRs that are NOT behind and currently have CI running
-# (possibly about to merge). Checked once on startup in cmd_run so we don't
-# immediately rebase another PR into a race with an already in-flight merge.
+# Output: auto-merge PRs that are NOT behind and currently have CI running
+# (possibly about to be merged by GitHub). Checked once on startup in cmd_run
+# so we don't immediately rebase another PR into a race with an already
+# in-flight merge. Label-only PRs (without autoMergeRequest) are excluded here
+# because GitHub will not merge them on its own.
 # shellcheck disable=SC2016
 JQ_INFLIGHT="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
 ([ .[] | select(.headRefName != null) | {key: .headRefName, value: .number} ] | from_entries) as $by_branch |
 [ .[]
-  | select(is_queued($qlabel) and (.isDraft | not))
+  | select(.autoMergeRequest != null and (.isDraft | not))
   | select(($skip | length) == 0
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
   | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
@@ -567,7 +569,7 @@ def wait_failed:
 # push_lag ends (default 15s).
 (if $st == "MERGED" then "merged"
  elif $st == "CLOSED" then "closed"
- elif (.autoMergeRequest == null) then "auto-merge-off"
+ elif (is_queued($qlabel) | not) then "auto-merge-off"
  elif $old_snap then "wait"
  elif (($fail | length) > 0 and ($push_lag == 0)) then "ci-failed"
  elif (($mbl == "CONFLICTING" or $mss == "DIRTY") and ($push_lag == 0)) then "stale"
@@ -1027,17 +1029,21 @@ pr_guard() { # $1 = pr json; sets PR_BRANCH/PR_BASE/PR_FORK/PR_HEAD_URL; exits N
             exit "$EXIT_NOT_READY"
         fi
     fi
-    local st draft auto
+    local st draft auto qlabel_set
     st=$(jq -r .state <<<"$j")
     draft=$(jq -r .isDraft <<<"$j")
     auto=$(jq -r '.autoMergeRequest != null' <<<"$j")
+    qlabel_set=$(jq -r --arg ql "$QUEUE_LABEL" '($ql != "") and (([.labels[]?.name // ""] | index($ql)) != null)' <<<"$j")
     if [ "$st" != "OPEN" ]; then log "PR $n: state=$st, skipping"; exit "$EXIT_NOT_READY"; fi
     if [ "$PR_BASE" != "$BASE_BRANCH" ]; then
         log "PR $n: base branch is '$PR_BASE' (expected '$BASE_BRANCH'); stacked PR — skipping until parent merges"
         exit "$EXIT_NOT_READY"
     fi
     if [ "$draft" = "true" ]; then log "PR $n: draft, skipping"; exit "$EXIT_NOT_READY"; fi
-    if [ "$auto" != "true" ]; then log "PR $n: auto-merge not enabled, skipping"; exit "$EXIT_NOT_READY"; fi
+    if [ "$auto" != "true" ] && [ "$qlabel_set" != "true" ]; then
+        log "PR $n: auto-merge not enabled and label '$QUEUE_LABEL' not set, skipping"
+        exit "$EXIT_NOT_READY"
+    fi
 }
 
 # --- scripted fast path: version-only Skargo.toml conflicts ------------------
@@ -1254,7 +1260,7 @@ cmd_prepare() {
     acquire_lock
     ensure_clone
     local j
-    j=$(ghw pr view "$n" --json number,state,title,headRefName,headRepository,headRepositoryOwner,baseRefName,headRefOid,isDraft,autoMergeRequest,maintainerCanModify)
+    j=$(ghw pr view "$n" --json number,state,title,headRefName,headRepository,headRepositoryOwner,baseRefName,headRefOid,isDraft,autoMergeRequest,maintainerCanModify,labels)
     pr_guard "$j" "$n"
     local ref="refs/remotes/mergebot/pr-$n-head"
     local work="$STATE_DIR/work/pr-$n"
@@ -1398,7 +1404,7 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
     fi
     while :; do
         local j ev act failed mss mergeable pending head_matches push_lag
-        if ! j=$(ghw pr view "$n" --json state,mergeStateStatus,mergeable,autoMergeRequest,statusCheckRollup,headRefOid 2>>"$LOG_FILE"); then
+        if ! j=$(ghw pr view "$n" --json state,mergeStateStatus,mergeable,autoMergeRequest,statusCheckRollup,headRefOid,labels 2>>"$LOG_FILE"); then
             log "PR $n: gh pr view failed (transient network error?); retrying in 15s"
             sleep 15
             continue
@@ -1407,7 +1413,7 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         if [ "$settle_deadline" -gt 0 ] && [ "$SECONDS" -lt "$settle_deadline" ]; then
             push_lag=1
         fi
-        ev=$(jq -c --arg head "$head" --argjson head_seen "$head_seen" --argjson push_lag "$push_lag" "$JQ_WAIT_EVAL" <<<"$j")
+        ev=$(jq -c --arg head "$head" --arg qlabel "$QUEUE_LABEL" --argjson head_seen "$head_seen" --argjson push_lag "$push_lag" "$JQ_WAIT_EVAL" <<<"$j")
         act=$(jq -r .action <<<"$ev")
         mss=$(jq -r .mss <<<"$ev")
         mergeable=$(jq -r .mergeable <<<"$ev")
@@ -1473,11 +1479,69 @@ cmd_comment() {
     log "PR $n: comment posted"
 }
 
+QUEUE_LABEL_DENIED_MARKER='<!-- merge-bot:non-maintainer-queue-label -->'
+
+queue_label_actor() { # $1=pr -> echoes login of actor who most recently added $QUEUE_LABEL, or empty
+    local n=$1
+    [ -n "$QUEUE_LABEL" ] || return 0
+    gha "repos/$REPO/issues/$n/events?per_page=100" --paginate \
+        | jq -rs --arg ql "$QUEUE_LABEL" \
+            '[ .[][] | select(.event == "labeled" and (.label.name // "") == $ql) | .actor.login // empty ] | last // empty'
+}
+
+is_repo_maintainer() { # $1=login; rc 0 iff admin/maintain/write collaborator on $REPO
+    local user=$1 perm
+    [ -n "$user" ] || return 1
+    perm=$(gha "repos/$REPO/collaborators/$user/permission" --jq '.permission // ""' 2>/dev/null) || return 1
+    case "$perm" in
+        admin | maintain | write) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+remove_queue_label() { # $1=pr — remove $QUEUE_LABEL if set; respects DRY_RUN
+    local n=$1
+    [ -n "$QUEUE_LABEL" ] || return 0
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY-RUN: would remove label '$QUEUE_LABEL' from PR $n"
+        return 0
+    fi
+    if ghw pr edit "$n" --remove-label "$QUEUE_LABEL" >/dev/null 2>&1; then
+        log "PR $n: removed label '$QUEUE_LABEL'"
+    fi
+}
+
+has_non_maintainer_label_comment() { # $1=pr; rc 0 iff comment with marker already exists
+    local n=$1
+    [ "$(gha "repos/$REPO/issues/$n/comments?per_page=100" --paginate \
+        | jq -rs --arg m "$QUEUE_LABEL_DENIED_MARKER" '[ .[][] | select((.body // "") | contains($m)) ] | length')" -gt 0 ]
+}
+
+verify_queue_label_maintainer() { # $1=pr; rc 0 iff $QUEUE_LABEL was added by a maintainer; else removes label + comments once
+    local n=$1 actor body
+    actor=$(queue_label_actor "$n" 2>>"$LOG_FILE" || true)
+    if [ -n "$actor" ] && is_repo_maintainer "$actor"; then
+        return 0
+    fi
+    log "PR $n: label '$QUEUE_LABEL' was added by non-maintainer '${actor:-<unknown>}'; removing label"
+    remove_queue_label "$n"
+    if ! has_non_maintainer_label_comment "$n" 2>>"$LOG_FILE"; then
+        body=$(mktemp)
+        cat >"$body" <<EOF
+$QUEUE_LABEL_DENIED_MARKER
+**merge-bot:** removed the \`$QUEUE_LABEL\` label — only repository maintainers can add PRs to the merge queue.
+EOF
+        cmd_comment "$n" "$body" || true
+        rm -f "$body"
+    fi
+    return 1
+}
+
 cmd_unauto() {
     local n=$1
     resolve_repo
     if [ "$DRY_RUN" = "1" ]; then
-        log "DRY-RUN: would disable auto-merge on PR $n"
+        log "DRY-RUN: would disable auto-merge and remove '$QUEUE_LABEL' on PR $n"
         return 0
     fi
     local id
@@ -1485,7 +1549,8 @@ cmd_unauto() {
     # shellcheck disable=SC2016 # single quotes intentional: GraphQL query
     gha graphql \
         -f query='mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){pullRequest{number}}}' \
-        -F id="$id" >/dev/null
+        -F id="$id" >/dev/null 2>&1 || true
+    remove_queue_label "$n"
     log "PR $n: auto-merge disabled"
 }
 
@@ -1857,7 +1922,7 @@ cmd_run() {
         fi
     fi
     while :; do
-        local dec action pr rc
+        local dec action pr via_label rc
         rotate_log_if_large
         maybe_self_update # re-exec if a newer bot version was pushed to origin/$BASE_BRANCH
         dec=$(cmd_pick) || {
@@ -1866,13 +1931,32 @@ cmd_run() {
             continue
         }
         action=$(jq -r .action <<<"$dec")
+        via_label=$(jq -r '.viaLabel // false' <<<"$dec")
         case "$action" in
             idle)
-                log "nothing ready (no green+auto-merge PRs); sleeping ${POLL_SECONDS}s"
+                log "nothing ready (no green+queued PRs); sleeping ${POLL_SECONDS}s"
                 sleep "$POLL_SECONDS"
                 ;;
             wait)
                 pr=$(jq -r .pr <<<"$dec")
+                if [ "$via_label" = "true" ]; then
+                    if ! verify_queue_label_maintainer "$pr"; then
+                        continue
+                    fi
+                    if [ "$DRY_RUN" = "1" ]; then
+                        log "DRY-RUN: would merge PR $pr (green+up-to-date, queued via '$QUEUE_LABEL')"
+                        sleep "$POLL_SECONDS"
+                        continue
+                    fi
+                    log "PR $pr is green+up-to-date (queued via '$QUEUE_LABEL' without auto-merge): merging"
+                    if ghw pr merge "$pr" --merge >>"$LOG_FILE" 2>&1; then
+                        remove_queue_label "$pr"
+                        log "PR $pr: merged (queued via '$QUEUE_LABEL')"
+                    else
+                        log "PR $pr: direct merge failed (may have gone BEHIND or CI changed); will re-evaluate on next pick"
+                    fi
+                    continue
+                fi
                 # green+up-to-date PRs are merged by GitHub almost immediately,
                 # so only wait briefly before scheduling any rebase
                 log "PR $pr is green+auto-merge+up-to-date: waiting up to ${MERGE_WAIT}s for it to merge before scheduling any rebase"
@@ -1895,7 +1979,18 @@ cmd_run() {
                 ;;
             rebase)
                 pr=$(jq -r .pr <<<"$dec")
-                log "picked PR $pr (green+auto-merge but needs rebase; fastest expected CI)"
+                if [ "$via_label" = "true" ]; then
+                    if ! verify_queue_label_maintainer "$pr"; then
+                        continue
+                    fi
+                    log "PR $pr is behind and queued via '$QUEUE_LABEL': enabling auto-merge and removing label"
+                    if ! enable_auto_merge "$pr"; then
+                        log "PR $pr: failed to enable auto-merge; skipping for now"
+                        continue
+                    fi
+                    remove_queue_label "$pr"
+                fi
+                log "picked PR $pr (green+queued but needs rebase; fastest expected CI)"
                 rc=0
                 cmd_process "$pr" || rc=$?
                 log "PR $pr: process rc=$rc"
@@ -2210,23 +2305,27 @@ cmd_selftest() {
     w_new_behind='{"state":"OPEN","mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","autoMergeRequest":{"mergeMethod":"MERGE"},"headRefOid":"newsha","statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: build","state":"SUCCESS"}]}'
     w_merged='{"state":"MERGED","mergeStateStatus":"UNKNOWN","mergeable":"UNKNOWN","autoMergeRequest":null,"headRefOid":"newsha","statusCheckRollup":[]}'
     check "wait-eval: ignores old head DIRTY before new headRefOid appears" \
-        "wait" "$(jq -r --arg head newsha --argjson head_seen 0 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_old_dirty")"
+        "wait" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 0 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_old_dirty")"
     check "wait-eval: ignores old head CI failure before new headRefOid appears" \
-        "wait" "$(jq -r --arg head newsha --argjson head_seen 0 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_old_fail")"
+        "wait" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 0 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_old_fail")"
     check "wait-eval: suppresses DIRTY during post-push settle window" \
-        "wait" "$(jq -r --arg head newsha --argjson head_seen 1 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_new_dirty")"
+        "wait" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_new_dirty")"
     check "wait-eval: reports stale on DIRTY once settle window expires" \
-        "stale" "$(jq -r --arg head newsha --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_dirty")"
+        "stale" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_dirty")"
     check "wait-eval: suppresses CI failure during post-push settle window" \
-        "wait" "$(jq -r --arg head newsha --argjson head_seen 1 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_new_fail")"
+        "wait" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_new_fail")"
     check "wait-eval: reports ci-failed once settle window expires" \
-        "ci-failed" "$(jq -r --arg head newsha --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_fail")"
+        "ci-failed" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_fail")"
     check "wait-eval: reports stale on BEHIND with completed rollup after settle" \
-        "stale" "$(jq -r --arg head newsha --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_behind")"
+        "stale" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_behind")"
     check "wait-eval: reports merged immediately even during settle window" \
-        "merged" "$(jq -r --arg head newsha --argjson head_seen 0 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_merged")"
+        "merged" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 0 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_merged")"
     check "wait-eval: if head was already seen and later force-pushed dirty, reports stale" \
-        "stale" "$(jq -r --arg head newsha --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_old_dirty")"
+        "stale" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_old_dirty")"
+    local w_qlabel
+    w_qlabel='{"state":"OPEN","mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","autoMergeRequest":null,"labels":[{"name":"merge-queue"}],"headRefOid":"newsha","statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: build","state":"PENDING"}]}'
+    check "wait-eval: PR queued via merge-queue label (no autoMergeRequest) stays in wait" \
+        "wait" "$(jq -r --arg head "" --arg qlabel merge-queue --argjson head_seen 0 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_qlabel")"
 
     check "scan-red keeps only red-CI auto-merge PRs (fixture #3)" \
         "[3]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN_RED" <<<"$fx" | jq -c '[.[].number]')"
