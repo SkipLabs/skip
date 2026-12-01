@@ -19,11 +19,13 @@ Note on `p05`/`p05b`/`p06`: when defining a service as a standalone unannotated 
 | `p01-matched-inferred.ts` | pass | verified | Inferred `runService`, pass-through `(ic) => ic`, `Resource.instantiate` and `Mapper.mapEntry` omitting `_context` |
 | `p02-derived-graph.ts` | pass | verified | `Mapper`, `LazyCompute`, `Reducer`, runtime-validated `Resource(params: Json)`, and indexed `JsonObject` record |
 | `p03-asleader-asfollower.ts` | pass | verified | `asLeader`, `asFollower` with `collections`, and `asFollower` with `lazies` |
-| `p04-initservice.ts` | pass | verified | `initService`, `ServiceInstance.subscribe`/`unsubscribe`/`reload`, `Watermark`, and `SubscriptionID` |
+| `p04-initservice.ts` | pass | verified | `@skipruntime/wasm` `initService`, `ServiceInstance.subscribe`/`unsubscribe`/`reload`, `Watermark`, and `SubscriptionID` |
+| `p04b-initservice-native.ts` | pass | verified | `@skipruntime/native` `initService`, `ServiceInstance.subscribe`/`unsubscribe`/`reload`, `Watermark`, and `SubscriptionID` |
 | `p05-unannotated-const-service.ts` | pass | verified | Function-local unannotated `const service` passed to `asLeader` and `asFollower` |
 | `p05b-unannotated-module-const-service.ts` | pass | verified | Module-level unannotated `const service` passed to `asLeader` and `asFollower` |
 | `p06-collection-named-length.ts` | pass | verified | Collection legitimately named `length` accepted in `InputDefs` and `ResourceInputs` (arrays rejected via `keyof T & string`) |
 | `p07-asfollower-empty-resource-inputs.ts` | pass | verified | `asFollower` with `collections: []` on `SkipService<Record<string, never>, Record<string, never>>` |
+| `p08-external-service-and-broker.ts` | pass | verified | `SkipService.externalServices` with `PolledExternalService`, `Context.useExternalResource`, `EagerCollection.merge`, and `SkipServiceBroker` |
 
 ## Negative Probes
 
@@ -36,6 +38,7 @@ Every negative probe is refused under TScert (either in Lean proof `search` or a
 | --- | --- | --- | --- |
 | `n01a-input-type-mismatch-annotated.ts` | reject | refused (`search`) | `InputDefinition<string, number>` into annotated `EagerCollection<string, string>` `createGraph` |
 | `n01b-input-type-mismatch-inferred.ts` | reject | refused (`search`) | `InputDefinition<string, number>` flowing via `(ic) => ic` into `Resource<{ names: EagerCollection<string, string> }>` |
+| `n01c-initservice-native-mismatch.ts` | reject | refused (`search`) | `InputDefinition<string, number>` into `Resource<{ names: EagerCollection<string, string> }>` via `@skipruntime/native` `initService` |
 | `n02-extra-resource-field.ts` | pass (method bivariance) | refused (`search`) | Resource reading `c.extra` absent from `createGraph` output |
 | `n03-narrow-mapper-on-json.ts` | pass (method bivariance) | refused (`search`) | `Mapper<string, number, ...>` applied to `EagerCollection<string, Json>` |
 | `n04-narrow-reducer-on-json.ts` | pass (method bivariance) | refused (`search`) | `Reducer<number, number>` applied to `EagerCollection<string, Json>` |
@@ -57,3 +60,13 @@ Every negative probe is refused under TScert (either in Lean proof `search` or a
 | `n12b-brand-subclass.ts` | reject | refused (`source`) | External subclasses of `AbstractEagerCollection` / `AbstractLazyCollection` / `AbstractInputDefinition` rejected via sealed protected constructors |
 | `n13-array-inputs.ts` | reject | refused (`source`) | Array-typed `InputDefs` (`inputs: [...]`) or `ResourceInputs` rejected via `keyof T & string` |
 | `n14-optional-collection.ts` | reject | refused (`source`) | Optional `?` properties in `InputDefs` or `ResourceInputs` rejected via `keyof T & string` |
+| `n15-bad-external-service.ts` | reject | refused (`search`) | Non-`ExternalService` value (`42`) in `SkipService.externalServices` |
+
+## Verified Repository Modules
+
+In addition to the probes above, `scripts/check-tscert.ts` runs TScert directly on real repository service and core modules (every file must return `verified` at `check`):
+
+- `skipruntime-ts/examples/sum-service.ts` (imported by `examples/sum.ts`)
+- `skipruntime-ts/examples/groups-service.ts` (imported by `examples/groups.ts`)
+- `skipruntime-ts/examples/database-service.ts` (imported by `examples/database.ts`)
+- `skipruntime-ts/core/src/brands.ts`

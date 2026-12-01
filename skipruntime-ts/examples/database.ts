@@ -1,14 +1,8 @@
-import type {
-  EagerCollection,
-  Json,
-  SkipService,
-  Resource,
-  Entry,
-} from "@skipruntime/core";
-import { InputDefinition } from "@skipruntime/core";
+import type { Entry } from "@skipruntime/core";
 
 import { runService } from "@skipruntime/server";
 
+import { serviceWithInitialData, type User } from "./database-service.js";
 import { getDatabase, type SqliteDatabase } from "./utils.js";
 
 /*
@@ -44,44 +38,6 @@ function initDB(): SqliteDatabase {
   insertOrReplace.run("125", JSON.stringify({ name: "julien", country: "ES" }));
 
   return db;
-}
-
-/*****************************************************************************/
-// The read path, we want to find a user
-/*****************************************************************************/
-
-type User = {
-  readonly name: string;
-  readonly country: string;
-  readonly [key: string]: Json | null;
-};
-
-type UsersInputs = {
-  readonly users: InputDefinition<string, User>;
-};
-
-type UsersCollection = {
-  readonly users: EagerCollection<string, User>;
-};
-
-class UsersResource implements Resource<UsersCollection> {
-  instantiate(cs: UsersCollection): EagerCollection<string, User> {
-    return cs.users;
-  }
-}
-
-/*****************************************************************************/
-// Setting up the service
-/*****************************************************************************/
-
-function serviceWithInitialData(
-  users: Entry<string, User>[],
-): SkipService<UsersInputs, UsersCollection> {
-  return {
-    inputs: { users: new InputDefinition(users) },
-    resources: { users: UsersResource },
-    createGraph: (ic) => ic,
-  };
 }
 
 // Command that starts the service

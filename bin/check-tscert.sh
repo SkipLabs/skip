@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Run TScert over skipruntime-ts/typesafety/ probes.
+# Run TScert over skipruntime-ts/typesafety/ probes and verified repository modules.
 #
 # Uses the isolated lockfile in skipruntime-ts/typesafety/tscert/ (kept out of
 # root workspaces and out of skipruntime-ts/typesafety/node_modules so its
@@ -36,9 +36,8 @@ fi
 if [ -n "${TSCERT_BIN:-}" ]; then
   tscert_bin="$TSCERT_BIN"
 else
-  tscert_dir="$REPO/skipruntime-ts/typesafety/tscert"
-  npm --prefix "$tscert_dir" ci --ignore-scripts --no-audit --no-fund
-  tscert_bin="$tscert_dir/node_modules/.bin/tscert"
+  "$SCRIPT_DIR/cd_sh" "skipruntime-ts/typesafety/tscert" "npm ci --ignore-scripts --no-audit --no-fund"
+  tscert_bin="$REPO/skipruntime-ts/typesafety/tscert/node_modules/.bin/tscert"
 fi
 
 TSCERT_BIN="$tscert_bin" "$SCRIPT_DIR/cd_sh" "skipruntime-ts/typesafety" "npm run typecheck:tscert"
