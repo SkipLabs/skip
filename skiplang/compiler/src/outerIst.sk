@@ -382,13 +382,13 @@ base class CallableDef{
   tparams: Array<TypeParameter>,
   untracked_: ?FileRange,
   yields: ?FileRange,
-  xhash: Int,
+  xhash: UInt128,
 } extends SymbolDef {
   fun declaration(): this {
     this with {
       body => this.body.map(_ -> SignatureBody(this.name.pos)),
       // The original hash includes the implementation.
-      xhash => 0,
+      xhash => UInt128::zero(),
     }
   }
 
