@@ -50,6 +50,14 @@ fun sumPair(p: (Val, Val)): Int {
   }
 }
 
+fun partialOverlap(p: (Int, Int)): Int {
+  p match {
+  | (1, 1) -> 10
+  | (1 | 2, 1 | 2) -> 20
+  | _ -> 30
+  }
+}
+
 @exptest
 fun main(): void {
   ok1 = inUnitHyperCube(Grid12(0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0));
@@ -57,7 +65,10 @@ fun main(): void {
   s1 = sumPair((A(10), B(20)));
   s2 = sumPair((B(3), A(4)));
   s3 = sumPair((A(1), C()));
-  print_string(`${ok1} ${ok2} ${s1} ${s2} ${s3}`)
+  p1 = partialOverlap((1, 1));
+  p2 = partialOverlap((1, 2));
+  p3 = partialOverlap((2, 1));
+  print_string(`${ok1} ${ok2} ${s1} ${s2} ${s3} ${p1} ${p2} ${p3}`)
 }
 
 module end;

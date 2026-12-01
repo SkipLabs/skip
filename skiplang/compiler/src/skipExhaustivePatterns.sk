@@ -882,6 +882,7 @@ fun print_pattern(
   env: readonly Env,
   acc: String,
   pat: TAst.Pattern,
+  paren_or: Bool = false,
 ): String {
   pretty_str_of_tid = tid -> {
     tid match {
@@ -952,12 +953,10 @@ fun print_pattern(
   | TAst.Pat_literal(l) ->
     acc + BufferedPrinter.pp_to_string(SkipAstPp.literal, l)
   | TAst.Pat_as(pat1, (_, (_, nm), _)) ->
-    nm + " @ " + print_pattern(context, env, acc, pat1)
+    nm + " @ " + print_pattern(context, env, acc, pat1, true)
   | TAst.Pat_or(pats) ->
-    acc +
-      "(" +
-      pats.map(p -> print_pattern(context, env, "", p)).join(" | ") +
-      ")"
+    inner = pats.map(p -> print_pattern(context, env, "", p, true)).join(" | ");
+    acc + (if (paren_or) "(" + inner + ")" else inner)
   }
 }
 
