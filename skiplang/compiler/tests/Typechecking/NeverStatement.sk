@@ -15,6 +15,20 @@ fun afterNeverCall(): Int {
   never
 }
 
+fun afterNeverBind(): Int {
+  _ = die("bind");
+  never
+}
+
+fun afterDivergingFinally(): Int {
+  _ = try {
+    1
+  } finally {
+    throw MyExn("fin-stmt")
+  };
+  never
+}
+
 fun afterThrow(): Int {
   throw MyExn("throw");
   never
@@ -134,5 +148,23 @@ fun main(): void {
   | _ -> "other"
   };
   print_string(c6);
+
+  c7 = try {
+    _ = afterNeverBind();
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c7);
+
+  c8 = try {
+    _ = afterDivergingFinally();
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(c8);
 }
 module end;

@@ -2401,18 +2401,56 @@ fun expr(
         } else {
           (!acc, value) = expr(context, next_id, env, acc, rvalue);
           ty = TAstUtils.get_type(value);
-          if (env.check_unreachable && is_never_type(acc, ty)) {
-            SkipError.errorl(
-              List[
-                (e.i0, "Unreachable code"),
-                (TAstUtils.expr_pos(value), "This expression never returns"),
-              ],
-            )
-          };
-          (!env, !acc) = TUtils.bind_local_var(env, acc, ty, var_name);
-          binding = (ty, var_name, TAstUtils.default_binding_info);
-          stack.push(BindState{pos, binding, value});
-          stack.push(NExpr{expr => e})
+          if (is_never_type(acc, ty)) {
+            e match {
+            | (never_pos, N.Never()) ->
+              (!acc, seq_ty) = make_diverging_tvar(next_id, acc, never_pos);
+              never_ty = (never_pos, N.Tnever(Ast.Vplus()));
+              binding = (ty, var_name, TAstUtils.default_binding_info);
+              !res = Some(
+                (
+                  seq_ty,
+                  (
+                    pos,
+                    TAst.Bind(
+                      binding,
+                      value,
+                      (never_ty, (never_pos, TAst.Never())),
+                    ),
+                  ),
+                ),
+              )
+            | (_, N.Seq((_, N.Never()), e3)) if (env.check_unreachable) ->
+              SkipError.errorl(
+                List[
+                  (e3.i0, "Unreachable code"),
+                  (TAstUtils.expr_pos(value), "This expression never returns"),
+                ],
+              )
+            | (_, N.YieldBreak(true)) ->
+              (!env, !acc) = TUtils.bind_local_var(env, acc, ty, var_name);
+              binding = (ty, var_name, TAstUtils.default_binding_info);
+              stack.push(BindState{pos, binding, value});
+              stack.push(NExpr{expr => e})
+            | _ if (!env.check_unreachable) ->
+              (!env, !acc) = TUtils.bind_local_var(env, acc, ty, var_name);
+              binding = (ty, var_name, TAstUtils.default_binding_info);
+              stack.push(BindState{pos, binding, value});
+              stack.push(NExpr{expr => e})
+            | _ ->
+              SkipError.errorl(
+                List[
+                  (e.i0, "Unreachable code"),
+                  (TAstUtils.expr_pos(value), "This expression never returns"),
+                ],
+              )
+            }
+          } else {
+            (!env, !acc) = TUtils.bind_local_var(env, acc, ty, var_name);
+            binding = (ty, var_name, TAstUtils.default_binding_info);
+            stack.push(BindState{pos, binding, value});
+            stack.push(NExpr{expr => e})
+          }
         }
       | (_, N.Seq(e1, e2)) ->
         (!acc, e11) = expr(context, next_id, env, acc, e1);
