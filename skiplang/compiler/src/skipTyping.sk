@@ -2395,13 +2395,13 @@ fun expr(
     stack.pop() match {
     | nx @ NExpr _ ->
       nx.expr match {
-      | (pos, N.Bind(var_name, rvalue, e)) ->
+      | (pos, N.Bind(var_name, rvalue, e, implicit_cont)) ->
         if (env.locals.containsKey(var_name.i1)) {
           SkipError.error(var_name.i0, already_bound_msg(var_name))
         } else {
           (!acc, value) = expr(context, next_id, env, acc, rvalue);
           ty = TAstUtils.get_type(value);
-          if (is_never_type(acc, ty)) {
+          if (!implicit_cont && is_never_type(acc, ty)) {
             e match {
             | (never_pos, N.Never()) ->
               (!acc, seq_ty) = make_diverging_tvar(next_id, acc, never_pos);

@@ -261,7 +261,7 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.ArrayGet _ ->
     void
   | N.Annotated(e, _) -> checkNoReturn(e)
-  | N.Bind(_, _, cont) -> checkNoReturn(cont)
+  | N.Bind(_, _, cont, _) -> checkNoReturn(cont)
   | N.Assign _
   | N.Dot _
   | N.StaticDot _
@@ -680,14 +680,14 @@ fun check_locals(bound: Bound, cur: N.Expr): (Free, Bool, N.Expr) {
   while ({
     (fr, e) = cur;
     e match {
-    | N.Bind(n, e1, e2) ->
+    | N.Bind(n, e1, e2, ic) ->
       old_bound = bound;
       old_k = k;
       !k = (f2, c2, new_e2) -> {
         (f1, c1, new_e1) = check_locals(old_bound, e1);
         f = f1.union(f2).close(n, true);
         changed = c1 || c2;
-        new_ex = if (changed) (fr, N.Bind(n, new_e1, new_e2)) else (fr, e);
+        new_ex = if (changed) (fr, N.Bind(n, new_e1, new_e2, ic)) else (fr, e);
         old_k(f, changed, new_ex)
       };
       !bound = bound.bind(n);
@@ -3539,6 +3539,7 @@ fun desugar_bind(
   lv: A.Lvalue,
   rvalue: A.Expr,
   scope_of_bind: N.Expr,
+  implicit_cont: Bool = false,
 ): N.Expr_ {
   (pos, lvalue_) = lv;
   rvalue1 = {
@@ -3581,7 +3582,8 @@ fun desugar_bind(
   /*
     name = rv
   */
-  | A.Lvalue_bind_local(name) -> N.Bind(name, rvalue1, scope_of_bind)
+  | A.Lvalue_bind_local(name) ->
+    N.Bind(name, rvalue1, scope_of_bind, implicit_cont)
   /*
     e.![args] = rv;
     e.set(args, rv);
@@ -3854,7 +3856,7 @@ fun build_cla_tparam_type(
 private base class ExprState {
   children =
   | AExpr(A.Expr)
-  | BindState(FileRange, A.Lvalue, A.Expr)
+  | BindState(FileRange, A.Lvalue, A.Expr, Bool)
   | SeqState(FileRange, N.Expr)
 }
 
@@ -3871,17 +3873,17 @@ fun expr(
     stack.pop() match {
     | AExpr(x) ->
       x match {
-      | (pos, A.Bind(lv, rv, cont)) ->
-        stack.push(BindState(pos, lv, rv));
+      | (pos, A.Bind(lv, rv, cont, ic)) ->
+        stack.push(BindState(pos, lv, rv, ic));
         stack.push(AExpr(cont))
       | (pos, A.Seq(lf, rt)) ->
         stack.push(SeqState(pos, expr(context, acc, env, lf)));
         stack.push(AExpr(rt))
       | (pos, e) -> !res = Some((pos, expr_(context, acc, env, pos, e)))
       }
-    | BindState(pos, lv, rv) ->
+    | BindState(pos, lv, rv, ic) ->
       !res = Some(
-        (pos, desugar_bind(context, acc, env, lv, rv, res.fromSome())),
+        (pos, desugar_bind(context, acc, env, lv, rv, res.fromSome(), ic)),
       )
     | SeqState(pos, e1) -> !res = Some((pos, N.Seq(e1, res.fromSome())))
     }

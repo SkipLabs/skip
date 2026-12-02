@@ -201,10 +201,10 @@ fun expr_<Tenv: frozen, Tacc>(
     (acc2, e2) = k(f, env, acc, e);
     (acc2, Ast.Annotated(e2, ty))
 
-  | Ast.Bind(lvalue, rvalue, e) ->
+  | Ast.Bind(lvalue, rvalue, e, implicit_cont) ->
     (acc2, rvalue2) = k(f, env, acc, rvalue);
     (acc3, e2) = k(f, env, acc2, e);
-    (acc3, Ast.Bind(lvalue, rvalue2, e2))
+    (acc3, Ast.Bind(lvalue, rvalue2, e2, implicit_cont))
 
   | Ast.Seq(e1, e2) ->
     (acc2, e12) = k(f, env, acc, e1);

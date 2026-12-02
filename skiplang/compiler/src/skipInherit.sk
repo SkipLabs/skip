@@ -1390,9 +1390,9 @@ fun replace_inst_expr_cps(
 ): A.Expr {
   (pos, e_) = e;
   e_ match {
-  | A.Bind(lv, rv, next_e) ->
+  | A.Bind(lv, rv, next_e, ic) ->
     rv1 = replace_inst_expr(cd, rv);
-    replace_inst_expr_cps((ek -> k((pos, A.Bind(lv, rv1, ek)))), cd, next_e)
+    replace_inst_expr_cps((ek -> k((pos, A.Bind(lv, rv1, ek, ic)))), cd, next_e)
   | A.Seq(e1, e2) ->
     e11 = replace_inst_expr(cd, e1);
     replace_inst_expr_cps((e21 -> k((pos, A.Seq(e11, e21)))), cd, e2)

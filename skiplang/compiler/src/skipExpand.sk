@@ -1954,7 +1954,8 @@ fun malias_expr_(
       k(e1),
       args.map((_, cur1) -> malias_ordered_expr(context, env, cur1)),
     )
-  | A.Bind(lv, e1, e2) -> A.Bind(malias_lvalue(context, env, lv), k(e1), k(e2))
+  | A.Bind(lv, e1, e2, ic) ->
+    A.Bind(malias_lvalue(context, env, lv), k(e1), k(e2), ic)
   | A.Mutable(e1) -> A.Mutable(k(e1))
   | A.Continue() -> A.Continue()
   | A.Never() -> A.Never()
@@ -2442,8 +2443,8 @@ fun ext_class_tparams_expr_(
       k(e1),
       args.map((_, cur1) -> ext_class_tparams_ordered_expr(subst, cur1)),
     )
-  | A.Bind(lv, e1, e2) ->
-    A.Bind(ext_class_tparams_lvalue(subst, lv), k(e1), k(e2))
+  | A.Bind(lv, e1, e2, ic) ->
+    A.Bind(ext_class_tparams_lvalue(subst, lv), k(e1), k(e2), ic)
   | A.Mutable(e1) -> A.Mutable(k(e1))
   | A.Continue() -> A.Continue()
   | A.Never() -> A.Never()
@@ -3409,17 +3410,17 @@ fun expr(context: mutable SKStore.Context, env_: Env, ex_: A.Expr): A.Expr {
       };
       state.stack match {
       | List.Nil() -> Cycle.Done(f)
-      | List.Cons(((pos, A.Bind(lv, _, c2)), false), tl) ->
+      | List.Cons(((pos, A.Bind(lv, _, c2, ic)), false), tl) ->
         (env, !lv) = lvalue(context, state.env, lv);
-        bind = (pos, A.Bind(lv, f, c2));
+        bind = (pos, A.Bind(lv, f, c2, ic));
         stack = List.Cons((bind, true), tl);
         Cycle.Next(ExprState{env, stack, expr => c2, child => false})
       | List.Cons(((pos, A.Seq(_, c2)), false), tl) ->
         seq = (pos, A.Seq(f, c2));
         stack = List.Cons((seq, true), tl);
         Cycle.Next(state with {stack, expr => c2, child => false})
-      | List.Cons(((pos, A.Bind(lv, c1, _)), true), tl) ->
-        bind = (pos, A.Bind(lv, c1, f));
+      | List.Cons(((pos, A.Bind(lv, c1, _, ic)), true), tl) ->
+        bind = (pos, A.Bind(lv, c1, f, ic));
         Cycle.Next(state with {stack => tl, expr => bind, child => true})
       | List.Cons(((pos, A.Seq(c1, _)), true), tl) ->
         seq = (pos, A.Seq(c1, f));
@@ -3428,7 +3429,7 @@ fun expr(context: mutable SKStore.Context, env_: Env, ex_: A.Expr): A.Expr {
       }
     } else {
       (state.expr, state.child) match {
-      | ((_, A.Bind(_, c1, _)), false) ->
+      | ((_, A.Bind(_, c1, _, _)), false) ->
         Cycle.Next(
           state with {
             stack => List.Cons((state.expr, false), state.stack),

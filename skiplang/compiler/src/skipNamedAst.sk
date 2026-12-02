@@ -646,7 +646,7 @@ base class Expr_ {
   | Call(mut: ?FileRange, base: Expr, targs: .Array<Type_>, args: Call_args)
   | ArrayGet(base: Expr, args: Call_args)
   | Annotated(expr: Expr, type_: Type_)
-  | Bind(name: Name, expr: Expr, cont: Expr)
+  | Bind(name: Name, expr: Expr, cont: Expr, implicit_cont: Bool = false)
   | Assign(name: Name, expr: Expr)
   | Dot(base: Expr, field: Name)
   | StaticDot(base: Expr, field: Name)
@@ -1207,10 +1207,10 @@ fun expr_<TEnv, TAcc>(
   | Annotated(e, ty) ->
     (acc1, e1) = expr(f, env, acc, e);
     (acc1, Annotated(e1, ty))
-  | Bind(name, rval, e) ->
+  | Bind(name, rval, e, ic) ->
     (acc1, rval1) = expr(f, env, acc, rval);
     (acc2, e1) = expr(f, env, acc1, e);
-    (acc2, Bind(name, rval1, e1))
+    (acc2, Bind(name, rval1, e1, ic))
   | Seq(e1, e2) ->
     (acc1, e11) = expr(f, env, acc, e1);
     (acc2, e21) = expr(f, env, acc1, e2);

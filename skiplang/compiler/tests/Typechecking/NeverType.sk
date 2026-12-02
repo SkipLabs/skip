@@ -178,6 +178,10 @@ fun forElseDie(xs: Array<Int>): never {
   }
 }
 
+fun trailingBindDiverging(): void {
+  _ = die("trailing-bind")
+}
+
 // Frozen and nonNullable constraints are vacuously satisfied by never
 fun requireFrozen<T: frozen>(_x: ?T): Int {
   1
@@ -382,5 +386,14 @@ fun main(): void {
   | _ -> "other"
   };
   print_string(caught16);
+
+  caught17 = try {
+    trailingBindDiverging();
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught17);
 }
 module end;
