@@ -191,3 +191,44 @@ fun transform(v: ?Foo): String {
             type_arguments: (type_arguments
               (qualified_type_name
                 (type_identifier)))))))))
+
+================================================================================
+Never type and unreachability statement
+================================================================================
+
+fun die(): never {
+  throw MyExn()
+}
+
+fun afterDie(): Int {
+  die();
+  never
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters))
+    return_type: (never_type)
+    body: (block
+      (expression_sequence
+        (throw_expression
+          (call_expression
+            function: (type_expression
+              (type_identifier))
+            arguments: (arguments))))))
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters))
+    return_type: (qualified_type_name
+      (type_identifier))
+    body: (block
+      (expression_sequence
+        (call_expression
+          function: (identifier)
+          arguments: (arguments))
+        (never_expression)))))

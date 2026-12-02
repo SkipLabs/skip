@@ -28,6 +28,7 @@
 ; Types (general rule first so more specific captures below override it)
 
 (void_type) @type.builtin
+(never_type) @type.builtin
 (inst_type) @type.builtin
 (type_identifier) @type
 
@@ -168,6 +169,7 @@
 ] @keyword
 
 (continue_expression) @keyword.control
+(never_expression) @keyword.control
 
 [
   "if"
