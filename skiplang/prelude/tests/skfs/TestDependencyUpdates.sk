@@ -845,4 +845,51 @@ fun testPendingReadsShareCanonicalRepresentative(): void {
   T.expectTrue(Runtime.phys_eq(plain.canonicalPath(read), read))
 }
 
+// Adding reads to paths and directories that already have many readers: a
+// few new readers are added one by one, many are merged in one pass. Both
+// must match successive set() calls.
+@test
+fun testRowReadsMergeWithExistingReaders(): void {
+  source = SKStore.DirName::create("/row-merge/source/");
+  child = SKStore.DirName::create("/row-merge/child/");
+  parent = SKStore.DirName::create("/row-merge/parent/");
+  path = (i: Int) -> SKStore.Path::create(source, SKStore.IID(i));
+  reader = (i: Int) ->
+    SKStore.TArrowKey::create{
+      parentName => parent,
+      childName => child,
+      key => SKStore.IID(i),
+    };
+  for (compact in Array[false, true]) {
+    for (blocks in Array[false, true]) {
+      existing = SKStore.Deps::empty(compact, false, blocks);
+      // Path 0 has 100 readers; paths 1 to 99 one each.
+      for (r in Range(0, 100)) {
+        !existing = existing.set(path(0), reader(r));
+        !existing = existing.set(path(r), reader(r))
+      };
+      for (newReaders in Array[2, 60, 200]) {
+        rows = Array::fillBy(newReaders, r ->
+          (reader(90 + r), Array[path(0), path(100 + r)])
+        );
+        expected = existing;
+        for ((r, paths) in rows) {
+          for (p in paths) !expected = expected.set(p, r)
+        };
+        actual = existing.addRowReads(rows);
+        for (i in Range(0, 100 + newReaders)) {
+          T.expectEq(
+            actual.readers(path(i)).collect(Array),
+            expected.readers(path(i)).collect(Array),
+          )
+        };
+        T.expectEq(
+          actual.maybeGetReads(parent, child),
+          expected.maybeGetReads(parent, child),
+        )
+      }
+    }
+  }
+}
+
 module end;

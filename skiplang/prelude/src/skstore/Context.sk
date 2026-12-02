@@ -256,6 +256,32 @@ private fun sortedMapFromSortedRange<K: Orderable, V>(
   (SortedMap.Node{n => hi - lo, h => height, key, value, left, right}, height)
 }
 
+// The union of `left` and `right`, both sorted without duplicates, sorted
+// without duplicates.
+private fun mergeSortedUnique<K: Orderable>(
+  left: mutable Iterator<K>,
+  right: readonly Vector<K>,
+): mutable Vector<K> {
+  result = mutable Vector<K>[];
+  result.ensureCapacity(right.size());
+  index = 0;
+  for (value in left) {
+    while (index < right.size() && right[index].compare(value) == LT()) {
+      result.push(right[index]);
+      !index = index + 1
+    };
+    if (index < right.size() && right[index].compare(value) == EQ()) {
+      !index = index + 1
+    };
+    result.push(value)
+  };
+  while (index < right.size()) {
+    result.push(right[index]);
+    !index = index + 1
+  };
+  result
+}
+
 // Share tree metadata across sorted blocks of at most 64 keys. Updates copy
 // one block and its tree path, preserving key order and immutable snapshots.
 private class DependencyBlockSet<K: Orderable>(
@@ -796,11 +822,21 @@ value class Deps private (
       | Some((existingPath, existing)) ->
         (
           existingPath,
-          readers.foldl(
-            (acc, reader) ->
-              acc.set(reader, this.compactReaders, this.blockReaders),
-            existing,
-          ),
+          if (readers.size() * 4 >= existing.size()) {
+            // Many new readers: rebuild the set once rather than keep an
+            // intermediate version per added reader.
+            DependencyReaders::fromSorted(
+              mergeSortedUnique(existing.values(), readers),
+              this.compactReaders,
+              this.blockReaders,
+            )
+          } else {
+            readers.foldl(
+              (acc, reader) ->
+                acc.set(reader, this.compactReaders, this.blockReaders),
+              existing,
+            )
+          },
         )
       };
       updates.push(update)
@@ -816,6 +852,10 @@ value class Deps private (
       this.idata.maybeGet(child) match {
       | None() ->
         !this.idata[child] = DependencyBlockSet::fromSortedBlocks(paths)
+      | Some(existing) if (paths.size() * 4 >= existing.count) ->
+        !this.idata[child] = DependencyBlockSet::fromSortedBlocks(
+          mergeSortedUnique(existing.values(), paths),
+        )
       | Some(_) -> for (path in paths) !this = this.iset(child, path)
       }
     };
