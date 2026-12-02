@@ -3678,7 +3678,7 @@ fun expr_(
   | N.Match(match_expr, mbl) ->
     (acc1, e1) = expr(context, next_id, env, acc, match_expr);
     e_ty = TAstUtils.get_type(e1);
-    rty = TUtils.fresh(next_id, (pos, void));
+    (!acc1, rty) = make_diverging_tvar(next_id, acc1, pos);
     (acc2, mbl1, rty1) = match_branch_list(
       context,
       next_id,
@@ -3715,12 +3715,13 @@ fun expr_(
       };
       (acc_m, e_ty_m)
     };
-    acc3 = fin_opt match {
-    | None() -> acc2
+    (acc3, fin_diverges) = fin_opt match {
+    | None() -> (acc2, false)
     | Some(fin) ->
       (acc_f, fin1) = expr(context, next_id, env, acc2, fin);
       fin_pos = TAstUtils.expr_pos(fin1);
       fin_ty = TAstUtils.get_type(fin1);
+      fin_div = is_never_type(acc_f, fin_ty);
       void_ty = TUtils.make_tvoid(fin_pos, Ast.Vminus());
       (acc_f2, _) = TUtils.join(
         context,
@@ -3732,14 +3733,31 @@ fun expr_(
         fin_ty,
         void_ty,
       );
-      acc_f2
+      (acc_f2, fin_div)
     };
 
     // Then, if it succeeded, use the inferred expression type to construct
     // the desugared call(s) to vtry, starting from the original `acc` so no
     // throwaway lambdas from the check above leak into `acc.lambdas`.
+    try_diverges = fin_diverges || is_never_type(acc3, e_ty1);
     filled_ty = Types.fill_vars(acc3.subst, e_ty1);
-    expr_try(context, next_id, env, acc, pos, l1, l2_opt, l3_opt, filled_ty)
+    (!acc, try_expr) = expr_try(
+      context,
+      next_id,
+      env,
+      acc,
+      pos,
+      l1,
+      l2_opt,
+      l3_opt,
+      filled_ty,
+    );
+    if (try_diverges) {
+      (!acc, dty) = make_diverging_tvar(next_id, acc, pos);
+      (acc, (dty, (pos, TAst.Seq(try_expr, (dty, (pos, TAst.Never()))))))
+    } else {
+      (acc, try_expr)
+    }
   | N.Concurrent _ -> invariant_violation("TODO concurrent")
   | N.Array(mut, tyl, el) ->
     mode = mut match {
@@ -3994,12 +4012,7 @@ fun expr_(
       acc,
       nbody,
     );
-    (!acc, loop_type) = break_type match {
-    | (_, N.Tvar(id)) if (!acc.subst.containsKey(id)) ->
-      make_diverging_tvar(next_id, acc, pos)
-    | _ -> (acc, break_type)
-    };
-    (acc, (loop_type, (pos, TAst.Loop(body))))
+    (acc, (break_type, (pos, TAst.Loop(body))))
   | N.DoWhile(nbody, ncondition, nwoBreak) ->
     (!acc, break_type, body) = loop_body(
       context,
@@ -4167,10 +4180,7 @@ fun lam_parameter(
   (_, acc) = bacc;
   (n, tyopt) = n_ty;
   tyopt match {
-  | None() ->
-    tvar_id = next_id();
-    !acc.non_diverging_tvars = acc.non_diverging_tvars.set(tvar_id);
-    ((false, acc), (n, (n.i0, N.Tvar(tvar_id))))
+  | None() -> ((false, acc), (n, TUtils.fresh(next_id, n)))
   | Some(ty) ->
     (!acc, !ty) = TUtils.instantiate(context, next_id, env, acc, ty);
     ((true, acc), (n, ty))
@@ -5238,7 +5248,7 @@ fun loop_body(
   acc: TUtils.Acc,
   nbody: N.Expr,
 ): (TUtils.Acc, N.Type_, TAst.Expr) {
-  break_type = (fr, TUtils.fresh_(next_id));
+  (!acc, break_type) = make_diverging_tvar(next_id, acc, fr);
   body_env = env with {break_type => Some(break_type)};
   (!acc, body) = expr(context, next_id, body_env, acc, nbody);
   tvoid = TUtils.make_tvoid(body.i1.i0, Ast.Vminus());

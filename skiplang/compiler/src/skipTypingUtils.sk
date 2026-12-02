@@ -156,10 +156,6 @@ class Acc{
   /* Type variables produced by diverging expressions (coercible to any type,
    * treated as `never` while unbound). */
   diverging_tvars: ISet = ISet[],
-  /* Type variables for inhabited unknown values (e.g. unannotated lambda
-   * parameters), so joining with a diverging expression does not mark them
-   * as diverging. */
-  non_diverging_tvars: ISet = ISet[],
 } {
   fun last_lambda_id(): Int {
     this.lambda_list match {
@@ -2007,7 +2003,6 @@ fun join_exn_(
     subst => acc.subst,
     constraints => Constraints::empty,
     diverging_tvars => acc.diverging_tvars,
-    non_diverging_tvars => acc.non_diverging_tvars,
   };
   (!tacc, ty) = Types.join(context, next_id, tenv, tacc, ty1, ty2);
   // TODO: turn this back on when memory crunch eases
@@ -2016,7 +2011,6 @@ fun join_exn_(
     subst => tacc.subst,
     constraints => tacc.constraints.concat(acc.constraints),
     diverging_tvars => tacc.diverging_tvars,
-    non_diverging_tvars => tacc.non_diverging_tvars,
   };
   (acc, ty)
 }

@@ -68,7 +68,6 @@ class Acc{
   subst: IMap<N.Type_>,
   constraints: TU.Constraints,
   diverging_tvars: ISet = ISet[],
-  non_diverging_tvars: ISet = ISet[],
 }
 
 // Joins two values of an Orderable modifier lattice according to their
@@ -2505,12 +2504,7 @@ fun join_tvar(
     tvar = (pos, N.Tvar(tvar_id));
     !acc = fwd_tvar(fwd_tvar(acc, n2, tvar), n1, tvar);
     !acc = if (
-      acc.non_diverging_tvars.contains(n1) ||
-      acc.non_diverging_tvars.contains(n2)
-    ) {
-      acc with {non_diverging_tvars => acc.non_diverging_tvars.set(tvar_id)}
-    } else if (
-      acc.diverging_tvars.contains(n1) ||
+      acc.diverging_tvars.contains(n1) &&
       acc.diverging_tvars.contains(n2)
     ) {
       acc with {diverging_tvars => acc.diverging_tvars.set(tvar_id)}

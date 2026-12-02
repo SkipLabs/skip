@@ -107,6 +107,77 @@ fun applyInt(f: Int -> Int, x: Int): Int {
   f(x)
 }
 
+fun makePoly<T>(): T {
+  throw MyExn("poly")
+}
+
+fun useInt(x: Int): Int {
+  x + 1
+}
+
+fun polyJoinedWithThrowIf(b: Bool): Int {
+  y = if (b) throw MyExn("if") else makePoly();
+  useInt(y)
+}
+
+fun polyJoinedWithThrowMatch(b: Bool): Int {
+  y = b match {
+  | true -> throw MyExn("match")
+  | false -> makePoly()
+  };
+  useInt(y)
+}
+
+fun polyJoinedWithThrowTry(): Int {
+  y = try {
+    throw MyExn("try")
+  } catch {
+  | _ -> makePoly()
+  };
+  useInt(y)
+}
+
+fun polyJoinedWithThrowFor(xs: Array<Int>): Int {
+  y = for (_ in xs) {
+    break makePoly()
+  } else {
+    throw MyExn("for")
+  };
+  useInt(y)
+}
+
+fun divergingFinallyNever(): never {
+  try {
+    1
+  } finally {
+    throw MyExn("finally-never")
+  }
+}
+
+fun divergingFinallyString(): String {
+  try {
+    1
+  } finally {
+    throw MyExn("finally-str")
+  }
+}
+
+fun doWhileElseDie(b: Bool): never {
+  do {
+    void
+  } while (b) else {
+    die("dowhile-else")
+  }
+}
+
+fun forElseDie(xs: Array<Int>): never {
+  for (_ in xs) {
+    void
+  } else {
+    die("for-else")
+  }
+}
+
 // Frozen and nonNullable constraints are vacuously satisfied by never
 fun requireFrozen<T: frozen>(_x: ?T): Int {
   1
@@ -241,5 +312,75 @@ fun main(): void {
       41,
     ).toString(),
   );
+
+  // Polymorphic branches joined with diverging branches must remain reachable
+  caught9 = try {
+    _ = polyJoinedWithThrowIf(false);
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught9);
+
+  caught10 = try {
+    _ = polyJoinedWithThrowMatch(false);
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught10);
+
+  caught11 = try {
+    _ = polyJoinedWithThrowTry();
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught11);
+
+  caught12 = try {
+    _ = polyJoinedWithThrowFor(Array[1]);
+    "no"
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught12);
+
+  // try with diverging finally coerces cleanly to any return type
+  caught13 = try {
+    divergingFinallyString()
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught13);
+
+  caught14 = try {
+    divergingFinallyNever()
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught14);
+
+  caught15 = try {
+    doWhileElseDie(false)
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught15);
+
+  caught16 = try {
+    forElseDie(Array[])
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught16);
 }
 module end;
