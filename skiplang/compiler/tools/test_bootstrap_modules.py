@@ -1,6 +1,7 @@
 """Bootstrap promotion must preserve paired LLVM modules and old bootstraps."""
 
 import gzip
+import os
 from pathlib import Path
 import re
 import shutil
@@ -72,15 +73,14 @@ class BootstrapModuleTests(unittest.TestCase):
         (self.deps / "skc-123.ll").unlink()
         self.assertNotEqual(self.promote().returncode, 0)
 
-    def test_stage_skargo_builds_are_serialized_under_j(self):
+    def test_stage_skargo_builds_are_isolated_under_j(self):
         # #1581: concurrent skargo processes sharing a target dir race on the
-        # per-unit state.db files, so any two rules that share stageN/target
-        # must be ordered by prerequisites. The bins build runs first and
-        # alone (its self-compile peaks near the CI memory guard), and the
-        # skargo build -- which shares stageN/target with it -- is ordered
-        # after it. The lib build is ordered after the bins build as well, but
-        # builds in its own stageN/target-lib, so it may run concurrently with
-        # the skargo build. Every stage skargo invocation passes --jobs.
+        # per-unit state.db files. stage1/bin/skc+skfmt build in stage1/target
+        # and stage1/lib/libstd.sklib copies libstd-*.sklib from there once
+        # stage1/bin/skc finishes. stage1/bin/skargo builds in its own
+        # stage1/target-skargo so it can overlap with stage1/bin/skc under -j
+        # without sharing a target dir. Every stage skargo invocation passes
+        # --jobs.
         database = self.make("-pRrq", "-n", "STAGE=1").stdout
 
         def prereqs(target):
@@ -107,20 +107,54 @@ class BootstrapModuleTests(unittest.TestCase):
             )
             return marked.group(1)
 
-        self.assertIn("stage1/bin/skc", prereqs("stage1/bin/skargo"))
+        self.assertEqual(prereqs("stage1/bin/skargo"), ["stage0"])
         self.assertIn("stage1/bin/skc", prereqs("stage1/lib/libstd.sklib"))
         self.assertIn(
-            "--target-dir stage1/target ", recipe("stage1/bin/skargo")
+            "--target-dir stage1/target-skargo ", recipe("stage1/bin/skargo")
         )
+        self.assertNotIn("target-lib", recipe("stage1/lib/libstd.sklib"))
         self.assertIn(
-            "--target-dir stage1/target-lib", recipe("stage1/lib/libstd.sklib")
+            "copy_stage_libstd,stage1", recipe("stage1/lib/libstd.sklib")
         )
         for target in (
             "stage1/bin/skc",
             "stage1/bin/skargo",
-            "stage1/lib/libstd.sklib",
         ):
             self.assertIn("--jobs", recipe(target))
+
+    def test_promote_reads_skargo_from_target_skargo(self):
+        (self.deps / "skargo-123.ll").unlink()
+        skargo_deps = self.root / "stage1/target-skargo/host/release/deps"
+        skargo_deps.mkdir(parents=True)
+        (skargo_deps / "skargo-456.ll").write_text(
+            "; skargo from target-skargo\n"
+        )
+        (skargo_deps / "skargo-456.vtables.ll").write_text("; skargo tables\n")
+        result = self.promote()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with gzip.open(self.bootstrap / "skargo_out64.ll.gz", "rt") as promoted:
+            self.assertEqual(promoted.read(), "; skargo from target-skargo\n")
+        with gzip.open(
+            self.bootstrap / "skargo_vtables64.ll.gz", "rt"
+        ) as promoted:
+            self.assertEqual(promoted.read(), "; skargo tables\n")
+
+    def test_stage_libstd_copies_newest_dep_archive(self):
+        old_sklib = self.deps / "libstd-old.sklib"
+        new_sklib = self.deps / "libstd-new.sklib"
+        old_sklib.write_bytes(b"old-std")
+        new_sklib.write_bytes(b"new-std")
+        os.utime(old_sklib, (1000, 1000))
+        os.utime(new_sklib, (2000, 2000))
+        result = self.make("-o", "stage1/bin/skc", "stage1/lib/libstd.sklib")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.root / "stage1/lib/libstd.sklib").read_bytes(), b"new-std"
+        )
+
+    def test_stage_libstd_fails_when_missing_from_deps(self):
+        result = self.make("-o", "stage1/bin/skc", "stage1/lib/libstd.sklib")
+        self.assertNotEqual(result.returncode, 0)
 
     def test_stage0_links_optional_table_and_preserves_legacy_build(self):
         build = self.root / "build"

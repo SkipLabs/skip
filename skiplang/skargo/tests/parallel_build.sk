@@ -375,4 +375,84 @@ fun test_skargo_test_build_jobs(): void {
   T.expectTrue(!overlapped(Some(1)), "--build-jobs 1 overlapped pa and pb")
 }
 
+// Once a heavy unit finishes `skc` and enters its external `clang++` link
+// step, the heavy-unit lock is released so the next unit (such as a second
+// bin in the same heavy package) can start compiling concurrently instead of
+// waiting for the linker to finish.
+@test
+fun test_parallel_heavy_unit_releases_lock_while_linking(): void {
+  skargo = skargo_under_test() match {
+  | Some(s) -> s
+  | None() -> return void
+  };
+  root = Path.join(kManifestDir, "target/it-parallel-heavy-link-overlap");
+  T.expectTrue(
+    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
+  );
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  dir = root + "/heavy";
+  write_file(
+    dir + "/Skargo.toml",
+    `[package]\nname = "heavy"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n[[bin]]\nname = "first"\nmain = "Heavy.first"\n[[bin]]\nname = "second"\nmain = "Heavy.second"\n`,
+  );
+  write_file(
+    dir + "/src/lib.sk",
+    "module Heavy; untracked fun first(): void { print_raw(\"first\") } untracked fun second(): void { print_raw(\"second\") } module end;\n",
+  );
+  for (i in Range(0, 100)) {
+    write_file(`${dir}/src/filler${i}.sk`, `module Filler${i}; module end;\n`)
+  };
+  events = root + "/events";
+  tools = root + "/tools";
+  real_skc = which("skc");
+  real_clang = which("clang++");
+  write_script(
+    tools + "/skc",
+    `case " $* " in\n  *" Heavy.first=skip_main "*) name=first;;\n  *" Heavy.second=skip_main "*) name=second;;\n  *) exec "${real_skc}" "$@";;\nesac\necho "compile-start $name" >> "${events}"\n"${real_skc}" "$@"; rc=$?\necho "compile-end $name" >> "${events}"\nexit $rc\n`,
+  );
+  // Hold `first`'s external link until `second` starts compiling (up to 10s).
+  // With the heavy lock released on `inf.linking`, `second` starts while
+  // `first` is still linking, so `compile-start second` appears between
+  // `link-start first` and `link-end first`.
+  write_script(
+    tools + "/clang++",
+    `case " $* " in\n  *"/deps/first-"*)\n    echo "link-start first" >> "${events}"\n    i=0; while ! grep -qx "compile-start second" "${events}" && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n    "${real_clang}" "$@"; rc=$?\n    echo "link-end first" >> "${events}"\n    exit $rc\n    ;;\n  *) exec "${real_clang}" "$@";;\nesac\n`,
+  );
+  result = build(skargo, dir, Array["--release"], tools_env(tools));
+  T.expectTrue(result.success(), result.stderr);
+  T.expectEq(run(dir + "/target/host/release/first"), "first");
+  T.expectEq(run(dir + "/target/host/release/second"), "second");
+  log = FileSystem.readTextFile(events)
+    .split("\n")
+    .filter(line -> !line.isEmpty())
+    .collect(Array);
+  idx = (ev: String) -> {
+    pos = -1;
+    for (k in Range(0, log.size())) {
+      if (log[k] == ev && pos == -1) !pos = k
+    };
+    pos
+  };
+  compile_end_first = idx("compile-end first");
+  link_start_first = idx("link-start first");
+  link_end_first = idx("link-end first");
+  compile_start_second = idx("compile-start second");
+  T.expectTrue(
+    compile_end_first >= 0 &&
+      link_start_first >= 0 &&
+      link_end_first >= 0 &&
+      compile_start_second >= 0,
+    log.join(", "),
+  );
+  T.expectTrue(
+    compile_end_first < compile_start_second,
+    "second started compiling while first was still in skc: " + log.join(", "),
+  );
+  T.expectTrue(
+    link_start_first < compile_start_second &&
+      compile_start_second < link_end_first,
+    "second did not overlap with first's external link: " + log.join(", "),
+  )
+}
+
 module end;
