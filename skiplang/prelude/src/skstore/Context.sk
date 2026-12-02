@@ -770,7 +770,10 @@ value class Deps private (
     // Sort the tuples themselves: a selector building (path, reader) keys
     // would allocate on every comparison.
     edges.sortBy(edge ~> edge);
+    // At most one update per edge: reserving them avoids keeping each
+    // smaller copy of the vector until the end of the flush.
     updates = mutable Vector<(Path, DependencyReaders)>[];
+    updates.ensureCapacity(edges.size());
     // The paths read through each child directory, in increasing order.
     childIndexes = SortedMap<DirName, Int>[];
     childNames = mutable Vector<DirName>[];
