@@ -381,4 +381,33 @@ elif ! diff -u "$here/generators.expected" <("$out/generators-verify.bin"); then
 else
   echo "ok   --verify"
 fi
+# --disasm-all skips forcing parametric functions as 0-targ roots.
+cat > "$out/disasm_generic.sk" <<'EOF'
+fun identityFn<T>(x: T): T {
+  x
+}
+fun main(): void {
+  print_raw(identityFn("disasm_ok") + "\n")
+}
+EOF
+if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+    --disasm-all --export-function-as main=skip_main \
+    -O0 -o "disasm_generic.bin" disasm_generic.sk > "disasm_generic.log" 2>&1); then
+  echo "FAIL --disasm-all generic: compilation (see $out/disasm_generic.log)"; fail=1
+elif [ "$("$out/disasm_generic.bin")" != "disasm_ok" ]; then
+  echo "FAIL --disasm-all generic: wrong output"; fail=1
+else
+  echo "ok   --disasm-all (generic)"
+fi
+# --stop-after-specialization stops before codegen/linking.
+rm -rf "$out/stopped.bin" "$out/stopped.bin.objs"
+if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+    --stop-after-specialization --export-function-as main=skip_main \
+    -O0 -o "stopped.bin" min.sk > "stopped.log" 2>&1); then
+  echo "FAIL --stop-after-specialization: compilation (see $out/stopped.log)"; fail=1
+elif [ -e "$out/stopped.bin" ] || [ -d "$out/stopped.bin.objs" ]; then
+  echo "FAIL --stop-after-specialization: unexpected output emitted"; fail=1
+else
+  echo "ok   --stop-after-specialization"
+fi
 exit $fail

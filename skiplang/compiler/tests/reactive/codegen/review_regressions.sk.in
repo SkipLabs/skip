@@ -1,0 +1,168 @@
+// Regression tests for reactive backend soundness and codegen fixes.
+
+// 1. Multi-parent field layout with covariant generic supertype.
+base class Animal {
+  fun speak(): String;
+}
+class Dog(name: String) extends Animal {
+  fun speak(): String {
+    "woof"
+  }
+}
+class Cat() extends Animal {
+  fun speak(): String {
+    "meow"
+  }
+}
+base class HasA{a: Int}
+base class HasX<+T>{x: T}
+class MultiVar<+T>{} extends HasA, HasX<T>
+
+@no_inline
+fun readA(a: HasA): Int {
+  a.a
+}
+
+@no_inline
+fun readXDog(b: HasX<Dog>): Dog {
+  b.x
+}
+
+@no_inline
+fun readXAnimal(b: HasX<Animal>): Animal {
+  b.x
+}
+
+// 2. Escape + GC root preservation when a field load mixes stack & heap objects.
+class Inner(s: String, k: Int)
+class Holder(inner: Inner, tag: Int)
+
+@no_inline
+fun makeHeapInner(n: Int): Inner {
+  Inner("heap_" + n.toString(), n)
+}
+
+@no_inline
+fun triggerMixedGcRoot(cond: Bool, n: Int): String {
+  h1 = Holder(Inner("local_" + n.toString(), n), 1);
+  h2 = Holder(makeHeapInner(n), 2);
+  h = h1;
+  if (cond) {
+    !h = h2
+  };
+  x = h.inner;
+  localGC();
+  x.s
+}
+
+// 3. Flow-insensitive GcCollect referencing a stack object built on a later branch.
+class MyBox(s: String, k: Int)
+
+@no_inline
+fun triggerStackDom(cond: Bool, n: Int): String {
+  b = MyBox("a" + n.toString(), n);
+  localGC();
+  if (cond) {
+    !b = MyBox("b" + n.toString(), n + 1)
+  };
+  b.s
+}
+
+// 4. Devirtualization must preserve Unsafe.unsafeGenericCast taint across casts.
+@no_inline
+fun testUnsafeCastTaint(): String {
+  c = Cat();
+  d: Dog = Unsafe.unsafeGenericCast<Cat, Dog>(c);
+  a: Animal = d;
+  a.speak()
+}
+
+// 5. User virtual `call` methods with differing return shapes and `never` override.
+base class CallInt {
+  fun call(): Int;
+}
+base class CallTriple {
+  fun call(): (Int, Int, Int);
+}
+class CallIntImpl() extends CallInt {
+  fun call(): Int {
+    1
+  }
+}
+class CallTripleImpl() extends CallTriple {
+  fun call(): (Int, Int, Int) {
+    (1, 2, 3)
+  }
+}
+class CallNever(msg: String) extends CallInt, CallTriple {
+  fun call(): _ {
+    throw RuntimeError(this.msg)
+  }
+}
+
+@no_inline
+fun invokeCallInt(x: CallInt): Int {
+  x.call()
+}
+
+@no_inline
+fun invokeCallTriple(x: CallTriple): (Int, Int, Int) {
+  x.call()
+}
+
+// 6. Distinct SKStore.const_typed_symbol per call site.
+fun symTag<T>(): Int {
+  SKStore.const_typed_symbol<T>()
+}
+
+// 7. Mutually recursive single-field classes must not loop in KValue promotion.
+class RecA(b: RecB)
+class RecB(a: RecA)
+
+// 8. Exported generator must not duplicate its export symbol onto `.next`.
+@export("sk_test_exported_gen")
+fun exportedGen(n: Int): mutable Iterator<Int> {
+  for (i in Range(0, n)) yield i
+}
+
+fun main(): void {
+  c: MultiVar<Dog> = MultiVar{a => 42, x => Dog("fido")};
+  _ = readA(c);
+  _ = readXDog(c);
+  b: HasX<Animal> = c;
+  mvOut = readXAnimal(b) match {
+  | Dog(name) -> name
+  | Cat() -> "cat"
+  };
+
+  gcMixed = triggerMixedGcRoot(true, 1);
+  gcDom = triggerStackDom(true, 1);
+  castOut = testUnsafeCastTaint();
+
+  _ = invokeCallInt(CallIntImpl());
+  _ = invokeCallTriple(CallTripleImpl());
+  cn = CallNever("boom");
+  c1 = try {
+    _ = invokeCallInt(cn);
+    "missed"
+  } catch {
+  | e -> "1:" + e.getMessage()
+  };
+  c2 = try {
+    _ = invokeCallTriple(cn);
+    "missed"
+  } catch {
+  | e -> "2:" + e.getMessage()
+  };
+
+  s1 = (SKStore.const_typed_symbol<Int>() ==
+    SKStore.const_typed_symbol<String>()).toString();
+  s2 = (symTag<Int>() == symTag<String>()).toString();
+
+  genSum = 0;
+  for (v in exportedGen(4)) !genSum = genSum + v;
+
+  print_raw(
+    `${mvOut} ${gcMixed} ${gcDom} ${castOut} ${c1} ${c2} ${s1} ${s2} ${genSum}\n`,
+  )
+}

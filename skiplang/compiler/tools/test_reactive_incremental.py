@@ -509,6 +509,40 @@ class ReactiveIncrementalTests(unittest.TestCase):
         ll2 = "\n".join(p.read_text() for p in objs_dir.glob("edge-*.ll"))
         self.assertIn("line: 15,", ll2)
 
+    def test_stale_object_recompiled_after_failed_build_and_revert(self):
+        # Build A succeeds, build B compiles helper.o for B then fails at link
+        # (before committing state.db), then source reverts to A: build C must
+        # detect the mismatched `.o.stamp` and recompile helper.o instead of
+        # linking stale B code.
+        helper = self.write("helper.sk", 'fun msg(): String { "version-A" }\n')
+        main = self.write(
+            "main.sk", "untracked fun main(): void { print_raw(msg()) }\n"
+        )
+        self.build([helper, main], ["-O0"])
+        self.assertEqual(self.run_binary(), "version-A")
+
+        self.write("helper.sk", 'fun msg(): String { "version-B" }\n')
+        self.write(
+            "main.sk",
+            (
+                '@cpp_extern("nonexistent_link_symbol_review_2008")\n'
+                "@no_alloc\n"
+                "native fun missing_link_sym(): void;\n"
+                "untracked fun main(): void {\n"
+                "  missing_link_sym();\n"
+                "  print_raw(msg())\n"
+                "}\n"
+            ),
+        )
+        self.build([helper, main], ["-O0"], expect_ok=False)
+
+        self.write("helper.sk", 'fun msg(): String { "version-A" }\n')
+        self.write(
+            "main.sk", "untracked fun main(): void { print_raw(msg()) }\n"
+        )
+        self.build([helper, main], ["-O0"])
+        self.assertEqual(self.run_binary(), "version-A")
+
 
 if __name__ == "__main__":
     unittest.main()
