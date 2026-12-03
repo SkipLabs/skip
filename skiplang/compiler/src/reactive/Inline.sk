@@ -560,6 +560,10 @@ class ClassesOf(
   // arrays, call results, field loads, With, GetConst, concrete casts).
   knownTypes: UnorderedMap<Int, IR.ClassId>,
   boxWrites: UnorderedMap<Int, Array<IR.ValueId>>,
+  // Values derived from `Unsafe.unsafeGenericCast` (directly or through
+  // casts, freezes, boxes, or fields): their static type may not match
+  // their runtime class, so devirtualization must never trust it.
+  tainted: UnorderedSet<Int>,
 ) {
   static fun make(f: IR.Function, isConcrete: IR.ClassId -> Bool): ClassesOf {
     defs = mutable UnorderedMap<Int, IR.Instr>[];
@@ -568,6 +572,7 @@ class ClassesOf(
     boxes = mutable UnorderedSet<Int>[];
     escaped = mutable UnorderedSet<Int>[];
     writes = mutable UnorderedMap<Int, mutable Vector<IR.ValueId>>[];
+    tainted = mutable UnorderedSet<Int>[];
     for (p in f.params) {
       if (isConcrete(p.ty.cls)) knownTypes.set(p.value.id, p.ty.cls)
     };
@@ -609,7 +614,9 @@ class ClassesOf(
           | IR.Direct(id) -> id.name == "Unsafe.unsafeGenericCast"
           | _ -> false
           };
-          if (!isUnsafeCast) {
+          if (isUnsafeCast) {
+            for ((r, _) in results) tainted.insert(r.id)
+          } else {
             for ((r, ty) in results) {
               if (isConcrete(ty.cls)) knownTypes.set(r.id, ty.cls)
             }
@@ -634,16 +641,63 @@ class ClassesOf(
       | t -> for (v in ReactiveVerify.terminatorValues(t)) escaped.insert(v.id)
       }
     };
+    if (!tainted.isEmpty()) {
+      changed = true;
+      while (changed) {
+        !changed = false;
+        for (b in f.blocks) {
+          for (i in b.instrs) {
+            i match {
+            | IR.Cast(r, _, x)
+            | IR.Freeze(r, _, x) ->
+              if (tainted.contains(x.id) && tainted.maybeInsert(r.id)) {
+                !changed = true
+              }
+            | IR.NewObject(r, _, args, _) ->
+              if (
+                args.any(a -> tainted.contains(a.id)) &&
+                tainted.maybeInsert(r.id)
+              ) {
+                !changed = true
+              }
+            | IR.SetField(obj, _, v) ->
+              if (tainted.contains(v.id) && tainted.maybeInsert(obj.id)) {
+                !changed = true
+              }
+            | IR.GetField(r, _, obj, _) ->
+              if (tainted.contains(obj.id) && tainted.maybeInsert(r.id)) {
+                !changed = true
+              }
+            | IR.With(r, _, obj, fields) ->
+              if (
+                (tainted.contains(obj.id) ||
+                  fields.any(p -> tainted.contains(p.i1.id))) &&
+                tainted.maybeInsert(r.id)
+              ) {
+                !changed = true
+              }
+            | _ -> void
+            }
+          }
+        }
+      }
+    };
     boxWrites = mutable UnorderedMap<Int, Array<IR.ValueId>>[];
     for ((box, ws) in writes.items()) {
       if (boxes.contains(box) && !escaped.contains(box)) {
         boxWrites.set(box, ws.toArray())
       }
     };
-    ClassesOf(defs.chill(), knownTypes.chill(), boxWrites.chill())
+    ClassesOf(
+      defs.chill(),
+      knownTypes.chill(),
+      boxWrites.chill(),
+      tainted.chill(),
+    )
   }
 
   fun classOf(v: IR.ValueId, depth: Int = 0): ?IR.ClassId {
+    if (this.tainted.contains(v.id)) return None();
     // Bounded: box writes may come from reads of the same box (loops).
     if (depth > 32) return None();
     this.defs.maybeGet(v.id) match {
