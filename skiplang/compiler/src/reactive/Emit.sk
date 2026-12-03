@@ -954,9 +954,16 @@ mutable class FunEmitter(
       if (!visited.maybeInsert(b.id.id)) break void;
       for (instr in b.instrs) {
         instr match {
+        | IR.GcNote _
         | IR.GcCollect _
         | IR.Yield _ ->
           flush()
+        | IR.GetConst(_, _, name, _) ->
+          if (
+            this.constValues.maybeGet(this.context, SKStore.SID(name)).isNone()
+          ) {
+            flush()
+          }
         | IR.Call(_, callee, _, _) ->
           isPureIntrinsic = callee match {
           | IR.Direct(f) ->
