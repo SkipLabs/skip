@@ -2216,6 +2216,10 @@ private class BoolFixpointDir private {
         | Some(di) -> finalRdepsByIdx[di].push(k)
         | None() ->
           entry = extraRdeps.getOrAdd(dStr, () -> (d, mutable Vector[]));
+          invariant(
+            entry.i0 == d,
+            `BoolFixpointDir: non-injective Key.toString() collision on "${dStr}"`,
+          );
           entry.i1.push(k)
         }
       };
