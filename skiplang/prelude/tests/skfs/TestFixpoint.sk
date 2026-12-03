@@ -1879,4 +1879,31 @@ fun testFixpointJoinBatchWithoutJoinCallback(): void {
   );
 }
 
+@test
+fun testFixpointEmptyColdBuildKeepsRevisionUnchanged(): void {
+  ctx = SKStore.Context::mcreate{};
+  domain = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-empty-rev-dom/"),
+  );
+  boolOut = SKStore.FixpointDir::createBool(
+    SKStore.IID::keyType,
+    ctx,
+    domain,
+    SKStore.DirName::create("/fp-empty-rev-bool/"),
+    (_c, _k, _q) ~> false,
+  );
+  boolRev = SKStore.FixpointDir::revisionHandle(boolOut.dirName);
+  ctx.update();
+  rev1 = boolRev.get(ctx, SKStore.IID(0)).value;
+  domain.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(0)]);
+  ctx.update();
+  T.expectEq(
+    boolRev.get(ctx, SKStore.IID(0)).value,
+    rev1,
+    "all-false coldBuild must not bump revision",
+  );
+}
+
 module end;

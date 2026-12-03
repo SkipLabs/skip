@@ -1079,8 +1079,18 @@ class FixpointDir private {
         .sortedBy(p ~> p.i0),
     );
 
-    nextRev = prevRevision + 1;
-    this.writeRevision(context, nextRev);
+    nextRev = if (
+      !outRows.isEmpty() ||
+      !joinRows.isEmpty() ||
+      prevRevision == 0
+    ) {
+      prevRevision + 1
+    } else {
+      prevRevision
+    };
+    if (nextRev != prevRevision) {
+      this.writeRevision(context, nextRev)
+    };
     nextState = FixpointState(
       roots,
       nodes,
@@ -2245,8 +2255,14 @@ private class BoolFixpointDir private {
     rdepPairs.sortBy(p ~> p.i0);
     rdeps = SortedMap::createFromSortedDistinct(rdepPairs.toArray());
 
-    nextRev = prevRevision + 1;
-    this.writeRevision(context, nextRev);
+    nextRev = if (!outRows.isEmpty() || prevRevision == 0) {
+      prevRevision + 1
+    } else {
+      prevRevision
+    };
+    if (nextRev != prevRevision) {
+      this.writeRevision(context, nextRev)
+    };
     this.saveState(context, BoolFixpointState(nodes, levels, rdeps, nextRev))
   }
 
