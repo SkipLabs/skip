@@ -1710,8 +1710,15 @@ mutable class FunEmitter(
       vtable = this.fresh();
       this.line(`${vtable} = load ptr, ptr ${vt}, align ${this.ptrSize}`);
       fn = this.fresh();
-      if (selector == "call") {
-        // Slot 0 of the vtable holds the class's `call` (runtime contract).
+      isClosureCall =
+        selector == "call" &&
+        (this.irTy(args[0]).cls.typ.generic match {
+        | ReactiveGIR.ClosureBaseLazyGClass _ -> true
+        | ReactiveGIR.LiteralLazyGClass(c) -> c.isLambda
+        | _ -> false
+        });
+      if (isClosureCall) {
+        // Slot 0 of the vtable holds a closure's `call` (runtime contract).
         this.line(`${fn} = load ptr, ptr ${vtable}, align ${this.ptrSize}`);
         (fn, Array[])
       } else {
@@ -3246,25 +3253,20 @@ fun computeVTableSlots(
   dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
 ): void {
   // Map slotKey -> list of classes implementing it, and class -> list of
-  // slotKeys (ignoring `call`, which lives at offset 0 of the vtable).
+  // slotKeys (ignoring closure `lambdaDisp` entries with `expectedReturns =
+  // None()`, which live at offset 0 of the vtable).
   selClasses = mutable UnorderedMap<String, mutable Vector<String>>[];
   clsSels = mutable UnorderedMap<String, mutable Vector<String>>[];
   for ((_, files) in dispatch.items(context)) {
     for (df in files) {
       for (e in df.entries) {
-        if (e.selector == "call") continue;
-        invariant(
-          e.expectedReturns.isSome(),
-          `Missing expected return shape on dispatch entry ${e.cls}::${
-            e.selector
-          }`,
-        );
-        slotKey = vtableSlotKey(
-          e.selector,
-          e.expectedReturns.fromSome().map(scalarType),
-        );
-        selClasses.getOrAdd(slotKey, () -> mutable Vector[]).push(e.cls);
-        clsSels.getOrAdd(e.cls, () -> mutable Vector[]).push(slotKey)
+        e.expectedReturns match {
+        | None() -> continue
+        | Some(exp) ->
+          slotKey = vtableSlotKey(e.selector, exp.map(scalarType));
+          selClasses.getOrAdd(slotKey, () -> mutable Vector[]).push(e.cls);
+          clsSels.getOrAdd(e.cls, () -> mutable Vector[]).push(slotKey)
+        }
       }
     }
   };
@@ -3446,7 +3448,7 @@ fun computeClassChunk(
       );
       T.sym(thunkSym)
     };
-    if (e.selector == "call") {
+    if (e.expectedReturns.isNone()) {
       !callSym = fnSym
     } else {
       slotKey = vtableSlotKey(e.selector, wantReturns);
