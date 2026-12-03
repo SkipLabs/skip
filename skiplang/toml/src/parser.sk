@@ -22,7 +22,7 @@ fun decode(source: .String): TOML.Table {
       tableKey = key.slice(0, -1);
       valueKey = key.last();
 
-      table = curTable.createOrGetTable(tableKey);
+      table = curTable.createOrGetTable(tableKey){isTableHeader => false};
       if (table.explicit && tableKey.size() > 0) {
         throw InvalidTOMLError(
           lexer.position(),
@@ -222,7 +222,7 @@ private fun decodeInlineTable(lexer: mutable Lexer): TOML.Table {
   loop {
     pos = lexer.iter.clone();
     (key, value) = decodeAssignment(lexer);
-    parent = table.createOrGetTable(key.slice(0, -1));
+    parent = table.createOrGetTable(key.slice(0, -1)){isTableHeader => false};
     if (parent.map.containsKey(key.last())) {
       throw InvalidTOMLError(
         pos.position,
@@ -284,7 +284,7 @@ private mutable base class Result {
   | RValue(v) -> v
 
   mutable fun createOrGetTable(key: .Array<.String>){
-    isTableHeader: .Bool = false,
+    isTableHeader: .Bool,
   }: mutable RTable {
     result = this;
     for (k in key) {
@@ -325,7 +325,7 @@ private mutable base class Result {
   }
 
   mutable fun createOrGetArray(key: .Array<.String>): mutable RTable {
-    parent = this.createOrGetTable(key.slice(0, -1));
+    parent = this.createOrGetTable(key.slice(0, -1)){isTableHeader => false};
     if (!parent.map.containsKey(key.last())) {
       parent.map.set(key.last(), mutable RArray())
     };
