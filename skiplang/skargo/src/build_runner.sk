@@ -243,30 +243,37 @@ mutable class BuildRunner(
             } else {
               declared
             };
-            watched
-              .map(f ->
-                (
-                  f,
-                  FileSystem.getLastModificationTime(
-                    Path.join(unit.pkg.root(), f),
-                  ),
+            git_head = if (declared.isEmpty()) {
+              // Build scripts without explicit rerun-if-changed directives
+              // commonly embed the repository revision (e.g. git rev-parse
+              // HEAD), which can change even when no package source file does.
+              // Keep this independent of `ws.package` so a unit's fingerprint
+              // does not flip when built as a dependency vs as the root
+              // package in a shared `--target-dir` (#1985).
+              System.subprocess(
+                Array["git", "-C", unit.pkg.root(), "rev-parse", "HEAD"],
+              ) match {
+              | Success(p) -> Some(p.stdout.trim())
+              | Failure(_) -> None()
+              }
+            } else {
+              None()
+            };
+            (
+              watched
+                .map(f ->
+                  (
+                    f,
+                    FileSystem.getLastModificationTime(
+                      Path.join(unit.pkg.root(), f),
+                    ),
+                  )
                 )
-              )
-              .collect(Array)
+                .collect(Array),
+              git_head,
+            )
           } else {
-            Array[]
-          },
-          if (run_build_script && unit.pkg == this.bctx.ws.package) {
-            // Root build scripts commonly embed the repository revision.
-            // HEAD can change even when no package source file does.
-            System.subprocess(
-              Array["git", "-C", unit.pkg.root(), "rev-parse", "HEAD"],
-            ) match {
-            | Success(p) -> Some(p.stdout.trim())
-            | Failure(_) -> None()
-            }
-          } else {
-            None()
+            (Array[], None())
           },
         ),
       )
