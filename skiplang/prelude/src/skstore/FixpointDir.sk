@@ -1641,9 +1641,13 @@ class FixpointDir private {
     // Re-evaluate dirty join pairs whose endpoints are clean right away so
     // any targets detached by those joins are evicted before dirty nodes run.
     remainingDirtyJoins = mutable Vector<FixpointJoinKey>[];
+    pendingDirtyJoins = SortedSet<JoinPairKey>[];
     for (jk in dirtyJoins) {
       if (dirtyNodes.contains(jk.left) || dirtyNodes.contains(jk.right)) {
-        remainingDirtyJoins.push(jk)
+        remainingDirtyJoins.push(jk);
+        !pendingDirtyJoins = pendingDirtyJoins.set(
+          JoinPairKey{group => jk.group, left => jk.left, right => jk.right},
+        )
       } else if (
         joinLeft
           .maybeGet(jk.group)
@@ -1658,6 +1662,37 @@ class FixpointDir private {
       }
     };
     runDRed(context);
+
+    drainReadyDirtyJoins = (ctx: mutable Context) -> {
+      if (remainingDirtyJoins.isEmpty()) return void;
+      stillPending = mutable Vector<FixpointJoinKey>[];
+      ranAny = false;
+      for (jk in remainingDirtyJoins) {
+        if (dirtyNodes.contains(jk.left) || dirtyNodes.contains(jk.right)) {
+          stillPending.push(jk)
+        } else {
+          !pendingDirtyJoins = pendingDirtyJoins.remove(
+            JoinPairKey{group => jk.group, left => jk.left, right => jk.right},
+          );
+          if (
+            joinLeft
+              .maybeGet(jk.group)
+              .map(s -> s.contains(jk.left))
+              .default(false) &&
+            joinRight
+              .maybeGet(jk.group)
+              .map(s -> s.contains(jk.right))
+              .default(false)
+          ) {
+            updateJoinPair(ctx, jk.group, jk.left, jk.right);
+            !ranAny = true
+          }
+        }
+      };
+      remainingDirtyJoins.clear();
+      for (jk in stillPending) remainingDirtyJoins.push(jk);
+      if (ranAny) runDRed(ctx)
+    };
 
     // Process dirty nodes in waves: a dirty node `k` is ready ONLY when it has
     // a clean root/parent support that does not itself depend on another dirty
@@ -1729,9 +1764,12 @@ class FixpointDir private {
                 joinRight.maybeGet(group).each(rights ->
                   for (r in rights) {
                     if (cleanVisited.contains(r)) {
-                      joinEdges
-                        .maybeGet(JoinPairKey{group, left => u, right => r})
-                        .each(ts -> for (t in ts) visitTarget(t))
+                      pair = JoinPairKey{group, left => u, right => r};
+                      if (!pendingDirtyJoins.contains(pair)) {
+                        joinEdges.maybeGet(pair).each(ts ->
+                          for (t in ts) visitTarget(t)
+                        )
+                      }
                     }
                   }
                 )
@@ -1739,9 +1777,12 @@ class FixpointDir private {
                 joinLeft.maybeGet(group).each(lefts ->
                   for (l in lefts) {
                     if (cleanVisited.contains(l)) {
-                      joinEdges
-                        .maybeGet(JoinPairKey{group, left => l, right => u})
-                        .each(ts -> for (t in ts) visitTarget(t))
+                      pair = JoinPairKey{group, left => l, right => u};
+                      if (!pendingDirtyJoins.contains(pair)) {
+                        joinEdges.maybeGet(pair).each(ts ->
+                          for (t in ts) visitTarget(t)
+                        )
+                      }
                     }
                   }
                 )
@@ -1761,25 +1802,15 @@ class FixpointDir private {
       };
       // Evict detached children immediately before the next wave evaluates
       // any of them (prevents evaluating deleted classes/functions!).
-      runDRed(context)
+      runDRed(context);
+      // Re-evaluate any deferred dirty join pairs whose endpoints are now
+      // clean so targets they drop are evicted before the next dirty wave.
+      drainReadyDirtyJoins(context)
     };
 
-    // Re-evaluate remaining dirty join pairs whose endpoints are still active.
-    for (jk in remainingDirtyJoins) {
-      if (
-        joinLeft
-          .maybeGet(jk.group)
-          .map(s -> s.contains(jk.left))
-          .default(false) &&
-        joinRight
-          .maybeGet(jk.group)
-          .map(s -> s.contains(jk.right))
-          .default(false)
-      ) {
-        updateJoinPair(context, jk.group, jk.left, jk.right)
-      }
-    };
-    runDRed(context);
+    // Re-evaluate any remaining dirty join pairs whose endpoints are still
+    // active (e.g., if `dirtyNodes` started empty).
+    drainReadyDirtyJoins(context);
 
     // Step 3: Expand newly reached keys that are still live (incremental BFS).
     // A key pushed to `toExpand` by an earlier wave may have been detached by

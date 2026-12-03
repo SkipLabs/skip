@@ -1740,4 +1740,73 @@ fun testFixpointDirtyRightJoinDropsDeletedTarget(): void {
   T.expectEq(snapshotFixpoint(ctx, out), SortedMap[1 => 1, 10 => 10, 3 => 30]);
 }
 
+@test
+fun testFixpointRemainingDirtyJoinBeforeDeletedTarget(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-djoin-roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fp-djoin-graph/"),
+    Array[
+      (SKStore.IID(1), FPEdgesFile(1, Array[10, 20])),
+      (SKStore.IID(10), FPEdgesFile(10, Array[], Array[("G", true)])),
+      (SKStore.IID(20), FPEdgesFile(20, Array[], Array[("G", false)])),
+      (SKStore.IID(2), FPEdgesFile(2, Array[])),
+    ],
+  );
+  dispatchDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-djoin-disp/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  out = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fp-djoin-out/"),
+    (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+    (c, k) ~> {
+      node = graphDir.get(c, k);
+      SKStore.FixpointStep(
+        Array[SKStore.IntFile(node.val)],
+        node.edges.map(e -> SKStore.IID(e)),
+        node.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+      )
+    },
+    Some((c, _g, left, right) ~>
+      if (
+        left.value == 10 &&
+        right.value == 20 &&
+        dispatchDir.get(c, SKStore.IID(0)).value == 1
+      ) {
+        Array[SKStore.IID(2)]
+      } else {
+        Array[]
+      }
+    ),
+  );
+  ctx.update();
+
+  graphDir.writeArray(
+    ctx,
+    SKStore.IID(10),
+    Array[FPEdgesFile(100, Array[], Array[("G", true)])],
+  );
+  dispatchDir.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(0)]);
+  graphDir.writeArray(ctx, SKStore.IID(2), Array[]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, out),
+    SortedMap[1 => 1, 10 => 100, 20 => 20],
+  );
+}
+
 module end;
