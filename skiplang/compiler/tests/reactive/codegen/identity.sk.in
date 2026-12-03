@@ -1,0 +1,50 @@
+// Class identity at runtime (src/reactive/Layout.sk, typeIdentity): native_eq
+// and hashing see the generic class, as in the existing backend, so equal
+// arrays and options of different element types are equal. Closures stay
+// distinct per specialization.
+
+base class Animal(x: Int)
+class A(y: Int) extends Animal
+class B(y: Int) extends Animal
+
+@no_inline
+fun asAs(a: A): Array<A> {
+  Array<A>[a]
+}
+
+@no_inline
+fun asAnimals(a: Animal): Array<Animal> {
+  Array<Animal>[a]
+}
+
+// Alignment gaps (after b, after c): zeroed at allocation, so equal objects
+// are equal and hash alike (native_eq and SKIP_hash read raw bytes).
+class G(b: Bool, n: Int, c: Char)
+
+@no_inline
+fun gap(n: Int): G {
+  G(n > 0, n, 'x')
+}
+
+@no_inline
+fun same<T: frozen>(x: T, y: T): Int {
+  native_eq(x, y)
+}
+
+fun main(): void {
+  a = A(1, 2);
+  b = B(1, 2);
+  l: Array<Animal> = asAs(a);
+  print_raw(`${same(l, asAnimals(a))} ${same(l, asAnimals(b)) != 0}\n`);
+  print_raw(
+    `${same(Array[1, 2], Array[1, 2])} ${same(Array[1], Array[2]) != 0}\n`,
+  );
+  o1: ?Animal = Some(a);
+  o2: ?A = Some(a);
+  print_raw(`${same(o1, (o2 : ?Animal))}\n`);
+  print_raw(
+    `${same(gap(3), gap(3))} ${same(gap(3), gap(4)) != 0} ${hash(gap(3)) ==
+      hash(gap(3))}\n`,
+  );
+  print_raw(`${asAs(a).size()} ${asAnimals(b).size()}\n`)
+}

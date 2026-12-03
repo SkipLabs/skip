@@ -1,0 +1,97 @@
+// Obstack collection points (ReactiveGC): localGC() with one and several
+// live roots, @gc and @no_gc functions, loops that allocate (automatic
+// collection), reassigned variables across localGC(), an exception, and
+// collections in a generator and a closure. The runtime collections do
+// nothing today: the program must print what it prints without them.
+
+class TooBig(n: Int) extends Exception {
+  fun getMessage(): String {
+    "too big: " + this.n
+  }
+}
+
+
+@no_inline
+fun oneRoot(n: Int): String {
+  s = n.toString();
+  localGC();
+  s
+}
+
+@no_inline
+fun twoRoots(n: Int): String {
+  a = n.toString();
+  b = (n + 1).toString();
+  localGC();
+  a + b
+}
+
+@gc
+@no_inline
+fun withGc(n: Int): String {
+  "x" + n.toString()
+}
+
+@no_inline
+fun build(n: Int): String {
+  s = "";
+  for (i in Range(0, n)) !s = s + i.toString();
+  s
+}
+
+@no_gc
+@no_inline
+fun noGc(n: Int): String {
+  s = "";
+  for (i in Range(0, n)) !s = s + i.toString();
+  s
+}
+
+@no_inline
+fun shift(count: Int): String {
+  a = "a";
+  b = "b";
+  for (i in Range(0, count)) {
+    !a = b;
+    !b = i.toString();
+    localGC()
+  };
+  a + b
+}
+
+@no_inline
+fun throwing(n: Int): String {
+  s = build(n);
+  if (n > 2) throw TooBig(n);
+  s
+}
+
+fun gen(n: Int): mutable Iterator<String> {
+  for (i in Range(0, n)) {
+    s = i.toString();
+    localGC();
+    yield s + "!"
+  }
+}
+
+fun main(): void {
+  print_raw(oneRoot(2) + "\n");
+  print_raw(twoRoots(3) + "\n");
+  print_raw(withGc(4) + "\n");
+  print_raw(build(5) + "\n");
+  print_raw(noGc(3) + "\n");
+  print_raw(shift(4) + "\n");
+  print_raw(throwing(2) + "\n");
+  try {
+    _ = throwing(4)
+  } catch {
+  | e -> print_raw(e.getMessage() + "\n")
+  };
+  print_raw(gen(3).collect(Array).toString() + "\n");
+  f = (n: Int) -> {
+    s = build(n);
+    localGC();
+    s
+  };
+  print_raw(f(2) + "\n")
+}

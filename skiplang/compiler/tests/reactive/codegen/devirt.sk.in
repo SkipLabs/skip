@@ -1,0 +1,116 @@
+// Virtual calls with a single implementation among the live classes, made
+// direct (src/reactive/Specialize.sk, devirtualized), checked on the LLVM
+// at -O2 (devirt-O2.ll-must).
+
+base class Shape {
+  fun area(): Int;
+}
+
+// The only live Shape: calls on a Shape are direct.
+class Square(side: Int) extends Shape {
+  fun area(): Int {
+    this.side * this.side
+  }
+}
+
+base class Animal {
+  fun legs(): Int;
+}
+
+// Two live Animals: calls on an Animal stay virtual.
+class Dog() extends Animal {
+  fun legs(): Int {
+    4
+  }
+}
+
+class Bird() extends Animal {
+  fun legs(): Int {
+    2
+  }
+}
+
+class Pair(a: Int, b: Int)
+
+@no_inline
+fun areaOf(s: Shape): Int {
+  s.area()
+}
+
+@no_inline
+fun legsOf(a: Animal): Int {
+  a.legs()
+}
+
+// A single closure of this type in the program: the call is direct.
+@no_inline
+fun applyPair(f: Pair -> Int, p: Pair): Int {
+  f(p)
+}
+
+// Two closures of this type: the call stays virtual, through slot 0 of the
+// vtable (no method table search).
+@no_inline
+fun applyTwice(f: Int -> Int, x: Int): Int {
+  f(f(x))
+}
+
+// Generic over Sequence<Int>, called with a concrete Array<Int>: the loop
+// upcasts `xs` to Sequence<Int> before calling `values()`, which Inline.ClassesOf
+// devirtualizes via the concrete parameter type, then devirtualizes `next()`.
+@no_inline
+fun sumSeq<C: readonly Sequence<Int>>(xs: C): Int {
+  acc = 0;
+  for (x in xs) !acc = acc + x;
+  acc
+}
+
+// Unsafe.unsafeSpecializeFactory uses Unsafe.unsafeGenericCast; Inline.ClassesOf
+// must not devirtualize the returned factory to the default concrete class.
+base class SpecFactory<+K, +V> {
+  static fun tag(x: K, y: V): String;
+}
+
+class DefaultSpecFactory<+K, +V>() extends SpecFactory<K, V> {
+  static fun tag(_x: K, _y: V): String {
+    "default"
+  }
+}
+
+class SpecialSpecFactory() extends SpecFactory<Int, String> {
+  static fun tag(_x: Int, _y: String): String {
+    "special"
+  }
+}
+
+class SpecHolder<K: frozen, V: frozen>() uses Unsafe.Downcastable {
+  private static fun pickFactory(): Concrete<SpecFactory<K, V>> {
+    Unsafe.unsafeSpecializeFactory<
+      SpecHolder<K, V>,
+      SpecHolder<Int, String>,
+      SpecFactory<K, V>,
+      SpecialSpecFactory,
+      DefaultSpecFactory<K, V>,
+    >(static, SpecHolder, SpecialSpecFactory, DefaultSpecFactory<K, V>)
+  }
+
+  static fun run(x: K, y: V): String {
+    static::pickFactory()::tag(x, y)
+  }
+}
+
+fun main(): void {
+  print_raw(`${applyTwice(x -> x + 1, 5)} ${applyTwice(x -> x * 3, 5)}\n`);
+  print_raw(
+    `${areaOf(Square(3))} ${legsOf(Dog()) + legsOf(Bird())} ${applyPair(
+      p -> p.a + p.b,
+      Pair(1, 2),
+    )} ${sumSeq(Array[1, 2, 3, 4])}\n`,
+  );
+  print_raw(
+    `${SpecHolder<Int, String>::run(1, "a")} ${SpecHolder<String, Int>::run(
+      "a",
+      1,
+    )}\n`,
+  )
+}

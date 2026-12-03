@@ -1,0 +1,59 @@
+// Generators: yield, yield break, generic generators, loops, exceptions
+// thrown from a generator, and generators inside methods and lambdas.
+
+class Stop(n: Int) extends Exception {
+  fun getMessage(): String {
+    "stop at " + this.n
+  }
+}
+
+fun countTo(n: Int): mutable Iterator<Int> {
+  i = 0;
+  while (i < n) {
+    yield i * 10;
+    !i = i + 1
+  };
+  yield break
+}
+
+fun pairs<T>(items: Array<T>): mutable Iterator<(Int, T)> {
+  for (i => x in items) yield (i, x)
+}
+
+fun early(limit: Int): mutable Iterator<String> {
+  yield "first";
+  if (limit < 2) yield break;
+  yield "second";
+  yield "third"
+}
+
+fun failing(n: Int): mutable Iterator<Int> {
+  yield n;
+  throw Stop(n)
+}
+
+class Bag(values: Array<Int>) {
+  fun doubled(): mutable Iterator<Int> {
+    for (v in this.values) yield v * 2
+  }
+}
+
+fun main(): void {
+  for (x in countTo(3)) print_raw(x.toString() + "\n");
+  for ((i, s) in pairs(Array["a", "b"])) print_raw(`${i}:${s}\n`);
+  for (s in early(1)) print_raw(s + "\n");
+  for (s in early(5)) print_raw(s + "\n");
+  it = failing(7);
+  print_raw(it.next().toString() + "\n");
+  try {
+    _ = it.next();
+    print_raw("no exception\n")
+  } catch {
+  | e -> print_raw(e.getMessage() + "\n")
+  };
+  print_raw(it.next().toString() + "\n");
+  print_raw(Bag(Array[1, 2, 3]).doubled().collect(Array).toString() + "\n");
+  gen = (n: Int) -> countTo(n).map(x -> x + 1).collect(Array);
+  print_raw(gen(2).toString() + "\n");
+  print_raw("a,b,,c".split(",").collect(Array).toString() + "\n")
+}
