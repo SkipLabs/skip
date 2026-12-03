@@ -17,9 +17,13 @@ untracked fun write_file(path: String, contents: String): void {
 }
 
 @allow_tracked_call
-untracked fun build(skargo: String, root: String): String {
+untracked fun build(
+  skargo: String,
+  root: String,
+  extra: Array<String> = Array[],
+): String {
   result = System.popen{
-    args => Array[skargo, "build", "-v"],
+    args => Array[skargo, "build", "-v"].concat(extra),
     env => Map["SKARGO_BIN" => "skargo"],
     cwd => Some(root),
   }.fromSuccess();
@@ -129,6 +133,178 @@ fun test_build_script_tracks_git_revision_and_package_sources(): void {
     last_build,
   );
   T.expectEq(run_probe(root), second + ":2")
+}
+
+// Building a dependent package and then its dependency (which has a build.sk)
+// against the same --target-dir should reuse the dependency's cached build
+// instead of ping-pong invalidating it (#1985).
+@test
+fun test_shared_target_dir_reuses_build_script_unit_across_root_and_dep(): void {
+  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  | Some(executable) -> executable
+  | None() ->
+    if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
+      print_string("skipping: merged-mode only, run `skargo test` in dev");
+      return void
+    };
+    Environ.current_exe()
+  };
+  root = Path.join(kManifestDir, "target/it-build-script-shared-target");
+  _ = command(Array["rm", "-rf", root]);
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  dep = root + "/dep";
+  app = root + "/app";
+  target_dir = root + "/shared-target";
+  write_file(root + "/.gitignore", "shared-target/\nexported/\n");
+  write_file(
+    dep + "/Skargo.toml",
+    `[package]\nname = "dep"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n`,
+  );
+  write_file(
+    dep + "/build.sk",
+    "fun main(): void { print_string(\"skargo:rerun-if-changed=src/lib.sk\") }\n",
+  );
+  write_file(
+    dep + "/src/lib.sk",
+    "module Dep; fun value(): Int { 42 } module end;\n",
+  );
+  write_file(
+    app + "/Skargo.toml",
+    `[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\ndep = { path = "../dep" }\n`,
+  );
+  write_file(
+    app + "/src/lib.sk",
+    "module App; fun answer(): Int { Dep.value() } module end;\n",
+  );
+  _ = command(Array["git", "-C", root, "init", "-q"]);
+  _ = command(Array["git", "-C", root, "add", "-A"]);
+  _ = command(
+    Array[
+      "git",
+      "-C",
+      root,
+      "-c",
+      "user.name=Skargo Test",
+      "-c",
+      "user.email=skargo@example.invalid",
+      "commit",
+      "-qm",
+      "initial",
+    ],
+  );
+
+  // First build: `dep` is compiled as a dependency of `app`.
+  first = build(
+    skargo,
+    app,
+    Array["--release", "--lib", "--target-dir", target_dir],
+  );
+  T.expectTrue(first.contains("Compiling: dep v0.1.0 [lib]"), first);
+
+  // Second build: `dep` is built as the root package in the same target dir.
+  // Pinned current behavior (#1985): unit.pkg == ws.package flips git HEAD from
+  // None() to Some(HEAD), spuriously rerunning build-script-dep and dep [lib].
+  as_root = build(
+    skargo,
+    dep,
+    Array[
+      "--release",
+      "--lib",
+      "--target-dir",
+      target_dir,
+      "--out-dir",
+      root + "/exported",
+    ],
+  );
+  T.expectTrue(
+    as_root.contains("Running: dep v0.1.0 [build-script-dep]"),
+    as_root,
+  );
+  T.expectTrue(as_root.contains("Compiling: dep v0.1.0 [lib]"), as_root);
+
+  // Third build: switching back to `app` ping-pong invalidates `dep` again.
+  back_to_app = build(
+    skargo,
+    app,
+    Array["--release", "--lib", "--target-dir", target_dir],
+  );
+  T.expectTrue(
+    back_to_app.contains("Running: dep v0.1.0 [build-script-dep]"),
+    back_to_app,
+  );
+  T.expectTrue(back_to_app.contains("Compiling: dep v0.1.0 [lib]"), back_to_app)
+}
+
+// A build script that declares explicit `skargo:rerun-if-changed` inputs should
+// not be invalidated by an unrelated git commit (#1985).
+@test
+fun test_rerun_if_changed_build_script_ignores_git_head(): void {
+  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  | Some(executable) -> executable
+  | None() ->
+    if (Environ.varOpt("SKARGO_BIN") != Some("test")) {
+      print_string("skipping: merged-mode only, run `skargo test` in dev");
+      return void
+    };
+    Environ.current_exe()
+  };
+  root = Path.join(kManifestDir, "target/it-build-script-rerun-if-changed");
+  _ = command(Array["rm", "-rf", root]);
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  write_file(root + "/.gitignore", "target/\n");
+  write_file(
+    root + "/Skargo.toml",
+    `[package]\nname = "watched"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n`,
+  );
+  write_file(
+    root + "/build.sk",
+    "fun main(): void { print_string(\"skargo:rerun-if-changed=src/lib.sk\") }\n",
+  );
+  write_file(
+    root + "/src/lib.sk",
+    "module Watched; fun value(): Int { 1 } module end;\n",
+  );
+  _ = command(Array["git", "-C", root, "init", "-q"]);
+  _ = command(Array["git", "-C", root, "add", "-A"]);
+  _ = command(
+    Array[
+      "git",
+      "-C",
+      root,
+      "-c",
+      "user.name=Skargo Test",
+      "-c",
+      "user.email=skargo@example.invalid",
+      "commit",
+      "-qm",
+      "initial",
+    ],
+  );
+  _ = build(skargo, root, Array["--lib"]);
+
+  write_file(root + "/README.md", "unrelated doc change\n");
+  _ = command(Array["git", "-C", root, "add", "-A"]);
+  _ = command(
+    Array[
+      "git",
+      "-C",
+      root,
+      "-c",
+      "user.name=Skargo Test",
+      "-c",
+      "user.email=skargo@example.invalid",
+      "commit",
+      "-qm",
+      "unrelated commit",
+    ],
+  );
+  // Pinned current behavior (#1985): git HEAD is hashed even though build.sk
+  // declared skargo:rerun-if-changed.
+  after_commit = build(skargo, root, Array["--lib"]);
+  T.expectTrue(
+    after_commit.contains("Running: watched v0.1.0 [build-script-watched]"),
+    after_commit,
+  )
 }
 
 module end;
