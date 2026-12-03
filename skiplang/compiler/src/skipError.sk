@@ -7,7 +7,7 @@
 
 module SkipError;
 
-fun fail<T>(): T {
+fun fail(): never {
   skipExit(2)
 }
 
@@ -164,10 +164,10 @@ class CompileFailureException{message: String} extends Exception {
 // leaving the shared base pristine). Aborting must not carry on: the later
 // phases rely on the compile stopping, so continuing runs them on
 // inconsistent state and trips an invariant.
-fun throwRenderedErrors<T>(
+fun throwRenderedErrors(
   context: mutable SKStore.Context,
   errors: Array<SkipErrorException>,
-): T {
+): never {
   get_file = file -> {
     FileCache.fileDir.unsafeGetArray(context, file)[0].value
   };
@@ -443,16 +443,16 @@ fun getContextOfRange(range: TextRange, fileContents: String): String {
   }
 }
 
-fun error<T>(pos: FileRange, msg: String, fix: ?Fix = None()): T {
+fun error(pos: FileRange, msg: String, fix: ?Fix = None()): never {
   errorl(List[(pos, msg)], fix);
 }
 
-fun fatalError<T>(
+fun fatalError(
   context: mutable SKStore.Context,
   pos: FileRange,
   msg: String,
   fix: ?Fix = None(),
-): T {
+): never {
   // Like the `catchErrors` path, `fatalError` aborts the compile with a
   // recoverable failure carrying the rendered error; the command-line handler
   // exits in one-shot mode, and the per-unit handler records it in batch mode.
@@ -466,11 +466,11 @@ fun fatalError<T>(
   );
 }
 
-fun errorl<T>(traces: List<(FileRange, String)>, fix: ?Fix = None()): T {
+fun errorl(traces: List<(FileRange, String)>, fix: ?Fix = None()): never {
   throw SkipErrorException{errors => Vector[Error{traces, fix}]};
 }
 
-fun independent_errors<T>(traces: List<(FileRange, String)>): T {
+fun independent_errors(traces: List<(FileRange, String)>): never {
   throw SkipErrorException{
     errors => traces
       .values()
@@ -479,12 +479,12 @@ fun independent_errors<T>(traces: List<(FileRange, String)>): T {
   }
 }
 
-fun internal_error2<T>(
+fun internal_error2(
   primary_pos: FileRange,
   primary_message: String,
   related_pos: FileRange,
   related_message: String,
-): T {
+): never {
   errorl(List[(primary_pos, primary_message), (related_pos, related_message)])
 }
 
@@ -504,16 +504,16 @@ private fun didYouMeanUnboundName(name: String): String {
   }
 }
 
-fun unbound_name<T>(name: String, pos: FileRange): T {
+fun unbound_name(name: String, pos: FileRange): never {
   errorl(List[(pos, "Unbound name: " + name + didYouMeanUnboundName(name))])
 }
 
-fun unbound_name_with_msg<T>(
+fun unbound_name_with_msg(
   pos: FileRange,
   msg: String,
   npos: FileRange,
   name: String,
-): T {
+): never {
   errorl(
     List[
       (pos, msg),
@@ -522,29 +522,29 @@ fun unbound_name_with_msg<T>(
   )
 }
 
-fun name_already_bound<T>(name: String, pos1: FileRange, pos2: FileRange): T {
+fun name_already_bound(name: String, pos1: FileRange, pos2: FileRange): never {
   errorl(List[(pos1, "Name already bound: " + name), (pos2, "Previously here")])
 }
 
-fun duplicate<T>(kind: String, pos1: FileRange, pos2: FileRange): T {
+fun duplicate(kind: String, pos1: FileRange, pos2: FileRange): never {
   msg1 = (pos1, "Duplicate " + kind);
   msg2 = (pos2, "Previously defined here");
   errorl(List[msg1, msg2])
 }
 
-fun duplicate_modifier<T>(pos1: FileRange, pos2: FileRange): T {
+fun duplicate_modifier(pos1: FileRange, pos2: FileRange): never {
   duplicate("modifier", pos1, pos2)
 }
 
-fun duplicate_visibility<T>(pos1: FileRange, pos2: FileRange): T {
+fun duplicate_visibility(pos1: FileRange, pos2: FileRange): never {
   duplicate("visibility", pos1, pos2)
 }
 
-fun duplicate_class_kind<T>(pos1: FileRange, pos2: FileRange): T {
+fun duplicate_class_kind(pos1: FileRange, pos2: FileRange): never {
   duplicate("class kind", pos1, pos2)
 }
 
-fun duplicate_context_type<T>(pos1: FileRange, pos2: FileRange): T {
+fun duplicate_context_type(pos1: FileRange, pos2: FileRange): never {
   duplicate("context type", pos1, pos2)
 }
 

@@ -450,10 +450,10 @@ fun freeze_modifiers(
   }
 }
 
-fun error_freeze_awaitable<T>(
+fun error_freeze_awaitable(
   caller_fr: FileRange,
   awaitable_fr: FileRange,
-): T {
+): never {
   SkipError.errorl(
     List[
       (caller_fr, "Cannot freeze an awaitable type"),
@@ -632,7 +632,10 @@ fun chill_modifiers(
   }
 }
 
-fun error_chill_awaitable<T>(caller_fr: FileRange, awaitable_fr: FileRange): T {
+fun error_chill_awaitable(
+  caller_fr: FileRange,
+  awaitable_fr: FileRange,
+): never {
   SkipError.errorl(
     List[
       (caller_fr, "Cannot take a frozen or readonly view of an awaitable type"),
@@ -806,10 +809,10 @@ fun to_readonly_modifiers(
   }
 }
 
-fun error_readonly_awaitable<T>(
+fun error_readonly_awaitable(
   caller_fr: FileRange,
   awaitable_fr: FileRange,
-): T {
+): never {
   throw AwaitableToReadonly(
     List[
       (caller_fr, "Cannot take a readonly view of any awaitable type"),
