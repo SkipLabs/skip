@@ -767,8 +767,10 @@ value class Deps private (
   // the persistent reverse index, which dominates the cost of rows with many
   // reads.
   fun addRowReads(rows: readonly Sequence<(ArrowKey, Array<Path>)>): this {
+    edgeCount = rows.reduce((size, row) -> size + row.i1.size(), 0);
+    if (edgeCount == 0) return this;
     edges = mutable Vector<(Path, ArrowKey)>[];
-    edges.ensureCapacity(rows.reduce((size, row) -> size + row.i1.size(), 0));
+    edges.ensureCapacity(edgeCount);
     for ((reader, paths) in rows) {
       for (path in paths) edges.push((path, reader))
     };
