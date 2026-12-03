@@ -190,6 +190,10 @@ mutable class .LowerCoroutine{
   // Any "YieldBreak" in this function must by definition return None() to
   // indicate the end of iteration.
   mutable returnNoneValues: Array<Constant>,
+
+  // When false, postprocess only populates nextMethod without building the
+  // default ramp-up function (used when runHybrid builds a custom ramp-up).
+  buildRampUp: Bool = true,
 } extends Safepoint<mutable CoroutineBlock> {
   static fun run(
     f: Function,
@@ -206,6 +210,22 @@ mutable class .LowerCoroutine{
     // TODO: We don't support superpositions here yet, this needs to
     // be a single type.
     coroutineStateSClass = info.coroutineType.asTclass(pos).sclass(env);
+
+    if (info.isGenerator) {
+      optinfo = OptimizerInfo::make(f);
+      rpo = optinfo.reversePostorder();
+      if (rpo.any(bid -> optinfo.getBlock(bid).terminator() is Return _)) {
+        return static::runHybrid(
+          f,
+          optinfo,
+          rpo,
+          env,
+          config,
+          info,
+          coroutineStateSClass,
+        )
+      }
+    };
 
     d = mutable LowerCoroutine{
       optinfo => OptimizerInfo::make(f),
@@ -228,6 +248,579 @@ mutable class .LowerCoroutine{
     rampUp = d.go("lower coroutine", false).i0;
 
     (rampUp, d.nextMethod.fromSome(), d.coroutineStateSClass)
+  }
+
+  // Lower a hybrid generator that both yields on some paths and directly
+  // returns an Iterator on yield-free paths.
+  //
+  // We partition the reachable CFG into:
+  //   - rampUpBlocks: prefix containing all Return paths (no Yield/YieldBreak)
+  //   - yieldBlocks: suffix containing all Yield/YieldBreak paths (no Return)
+  //
+  // Each crossing edge from rampUpBlocks to a boundary block v_i in yieldBlocks
+  // jumps to a trampoline that allocates and returns the concrete generator
+  // object initialized with v_i's live-in values and block arguments, while
+  // Return paths return the Iterator directly with zero coroutine allocation.
+  private static fun runHybrid(
+    f: Function,
+    optinfo: mutable OptimizerInfo,
+    rpo: Array<BlockID>,
+    env: GlobalEnv,
+    config: Config.Config,
+    info: UnfinishedCoroutine,
+    coroutineStateSClass: SClass,
+  ): (Function, Function, SClass) {
+    pos = f.pos;
+    nextMethodID = coroutineStateSClass.getMethod(
+      "next",
+      MethodSuperpositionID::empty,
+      pos,
+    );
+
+    numBlocks = optinfo.idToBlock.size();
+    isReachable = Array::mfill(numBlocks, false);
+    for (bid in rpo) isReachable.set(bid.id, true);
+
+    markBackward = (seeds: Array<BlockID>, flags: mutable Array<Bool>) -> {
+      work = mutable Vector[];
+      for (bid in seeds) {
+        if (isReachable[bid.id] && !flags[bid.id]) {
+          flags.set(bid.id, true);
+          work.push(bid)
+        }
+      };
+      while (!work.isEmpty()) {
+        cur = work.pop();
+        for (pred in optinfo.getPredecessors(cur)) {
+          if (isReachable[pred.id] && !flags[pred.id]) {
+            flags.set(pred.id, true);
+            work.push(pred)
+          }
+        }
+      }
+    };
+
+    returnSeeds = rpo.filter(bid ->
+      optinfo.getBlock(bid).terminator() is Return _
+    );
+    yieldSeeds = rpo.filter(bid ->
+      optinfo.getBlock(bid).instrs.any(i ->
+        i match {
+        | Yield _
+        | YieldBreak _ ->
+          true
+        | _ -> false
+        }
+      )
+    );
+
+    canReachReturn = Array::mfill(numBlocks, false);
+    markBackward(returnSeeds, canReachReturn);
+
+    canReachYield = Array::mfill(numBlocks, false);
+    markBackward(yieldSeeds, canReachYield);
+
+    for (bid in rpo) {
+      if (optinfo.getBlock(bid).instrs.any(i -> i is Yield _)) {
+        pos.invariant(
+          !canReachReturn[bid.id],
+          "Hybrid generator cannot return on a path after yield",
+        )
+      }
+    };
+
+    // If all yields/yield-breaks were dead-code eliminated, f is now a plain
+    // function returning an Iterator; replace the unfinished next stub with
+    // an unreachable body so no UnfinishedNext remains in GlobalEnv.
+    if (!canReachYield[f.blocks[0].id.id]) {
+      origNext = env.getFunction(nextMethodID, pos);
+      nextEmitter = Emitter::make(
+        FunInfo{
+          id => origNext.id,
+          name => origNext.name,
+          pos => origNext.pos,
+          isNative => origNext.isNative,
+          isDisasm => origNext.isDisasm,
+          isRuntimeExport => origNext.isRuntimeExport,
+          annotations => origNext.annotations,
+          gfunction => origNext.gfunction,
+          funType => origNext.funType,
+        },
+        origNext.params.map(p -> p.prettyName),
+        env,
+        config,
+        origNext.superpositions,
+      );
+      nextEmitter.emitUnreachable{why => "Dead hybrid generator next()", pos};
+      deadNext = nextEmitter.finish(
+        "Dead hybrid generator next()",
+        false,
+      ) with {
+        status => OptPartial{donePasses => Optimize.Config::kOptPrerequisites},
+        coroutineInfo => None(),
+      };
+      plainRampUp = f with {
+        status => OptPartial{donePasses => Optimize.Config::kOptPrerequisites},
+        coroutineInfo => None(),
+      };
+      return (plainRampUp, deadNext, coroutineStateSClass)
+    };
+
+    // Partition reachable blocks into rampUpBlocks and yieldBlocks, ensuring
+    // no Invoke/RawInvoke unwind edge crosses the partition boundary (so every
+    // Invoke stays in the same function as its LandingPad).
+    mustBeRampUp = canReachReturn.clone();
+    inYield = Array::mfill(numBlocks, false);
+    loop {
+      for (i in Range(0, numBlocks)) inYield.set(i, false);
+      work = mutable Vector[];
+      for (bid in rpo) {
+        if (!mustBeRampUp[bid.id] && canReachYield[bid.id]) {
+          inYield.set(bid.id, true);
+          work.push(bid)
+        }
+      };
+      while (!work.isEmpty()) {
+        cur = work.pop();
+        for (s in optinfo.getBlock(cur).successors()) {
+          if (isReachable[s.target.id] && !inYield[s.target.id]) {
+            inYield.set(s.target.id, true);
+            work.push(s.target)
+          }
+        }
+      };
+
+      extraRampUp = mutable Vector[];
+      for (bid in rpo) {
+        b = optinfo.getBlock(bid);
+        b.terminator() match {
+        | InvokeBase{successors}
+        | RawInvoke{successors} ->
+          lp = successors[1].target;
+          if (!inYield[bid.id] && inYield[lp.id]) {
+            extraRampUp.push(lp);
+            for (pred in optinfo.getPredecessors(lp)) {
+              extraRampUp.push(pred)
+            }
+          } else if (inYield[bid.id] && !inYield[lp.id]) {
+            extraRampUp.push(bid)
+          }
+        | _ -> void
+        }
+      };
+
+      if (extraRampUp.isEmpty()) break void;
+      markBackward(extraRampUp.toArray(), mustBeRampUp)
+    };
+
+    rampUpRPO = rpo.filter(bid -> !inYield[bid.id]);
+    yieldRPO = rpo.filter(bid -> inYield[bid.id]);
+
+    for (bid in rampUpRPO) {
+      b = optinfo.getBlock(bid);
+      pos.invariant(
+        !b.instrs.any(i ->
+          i match {
+          | Yield _
+          | YieldBreak _ ->
+            true
+          | _ -> false
+          }
+        ),
+        "Unexpected Yield/YieldBreak in hybrid generator rampUp",
+      )
+    };
+    for (bid in yieldRPO) {
+      b = optinfo.getBlock(bid);
+      pos.invariant(
+        !(b.terminator() is Return _),
+        "Unexpected Return in hybrid generator yield body",
+      );
+      for (s in b.successors()) {
+        pos.invariant(
+          inYield[s.target.id],
+          "Edge from hybrid generator yield body back into rampUp",
+        )
+      }
+    };
+
+    // Boundary targets are yieldBlocks entered from at least one rampUp block.
+    boundaryTargets = mutable Vector[];
+    boundaryIndex = mutable Map[];
+    for (bid in yieldRPO) {
+      if (
+        optinfo.getPredecessors(bid).any(pred ->
+          isReachable[pred.id] && !inYield[pred.id]
+        )
+      ) {
+        boundaryIndex.set(bid, boundaryTargets.size());
+        boundaryTargets.push(bid)
+      }
+    };
+    pos.invariant(
+      !boundaryTargets.isEmpty(),
+      "Expected at least one boundary target into hybrid yield body",
+    );
+
+    // Find all non-constant values defined outside yieldBlocks that are used
+    // inside yieldBlocks, per boundary target.
+    definedInYield = mutable UnorderedSet[];
+    for (bid in yieldRPO) {
+      b = optinfo.getBlock(bid);
+      for (bp in b.params) definedInYield.insert(bp.id);
+      for (instr in b.instrs) definedInYield.insert(instr.id)
+    };
+
+    directUsesFromRampUp = mutable Map[];
+    for (bid in yieldRPO) {
+      usedInstrs = mutable Vector[];
+      b = optinfo.getBlock(bid);
+      for (instr in b.instrs) {
+        instr.visitInputs(
+          x -> {
+            if (
+              !definedInYield.contains(x) &&
+              !optinfo.getInstr(x).isConstant()
+            ) {
+              usedInstrs.push(x)
+            }
+          },
+          optinfo,
+        )
+      };
+      directUsesFromRampUp.set(bid, usedInstrs.toArray())
+    };
+
+    capturedPerTarget = boundaryTargets.map(target -> {
+      cap = mutable UnorderedSet[];
+      seen = mutable UnorderedSet[];
+      work = mutable Vector[target];
+      seen.insert(target);
+      while (!work.isEmpty()) {
+        cur = work.pop();
+        for (x in directUsesFromRampUp[cur]) cap.insert(x);
+        for (s in optinfo.getBlock(cur).successors()) {
+          if (inYield[s.target.id] && seen.maybeInsert(s.target)) {
+            work.push(s.target)
+          }
+        }
+      };
+      cap
+    });
+
+    allCapturedSet = mutable UnorderedSet[];
+    for (cap in capturedPerTarget) {
+      for (x in cap) allCapturedSet.insert(x)
+    };
+    allCaptured = Array::mcreateFromIterator(allCapturedSet.values());
+    allCaptured.sortBy(x ~> x.id);
+    allCapturedFrozen = allCaptured.chill();
+
+    // Build synthetic yieldFunc:
+    //   params: [entryTag? (if m > 1), ...allCaptured, ...boundary BlockParams]
+    //   block 0 (b_dispatch): jumps or switches on entryTag to each v_i
+    //   remaining blocks: cloned yieldRPO blocks
+    hasEntryTag = boundaryTargets.size() > 1;
+    yieldParamTypes = mutable Vector<Type>[];
+    yieldParamNames = mutable Vector[];
+    if (hasEntryTag) {
+      yieldParamTypes.push(tInt);
+      yieldParamNames.push("entryTag")
+    };
+    capturedParamOffset = yieldParamTypes.size();
+    for (x in allCapturedFrozen) {
+      origInstr = optinfo.getInstr(x);
+      yieldParamTypes.push(origInstr.typ);
+      yieldParamNames.push(origInstr.prettyName)
+    };
+    bpParamOffsets = boundaryTargets.map(target -> {
+      offset = yieldParamTypes.size();
+      for (bp in optinfo.getBlock(target).params) {
+        yieldParamTypes.push(bp.typ);
+        yieldParamNames.push(bp.prettyName)
+      };
+      offset
+    });
+
+    yieldEmitter = Emitter::make(
+      FunInfo{
+        id => f.id,
+        name => f.name,
+        pos,
+        isNative => f.isNative,
+        isDisasm => f.isDisasm,
+        isRuntimeExport => f.isRuntimeExport,
+        annotations => f.annotations,
+        gfunction => f.gfunction,
+        funType => f.funType with {params => yieldParamTypes.toArray()},
+      },
+      yieldParamNames.toArray(),
+      env,
+      config,
+      f.superpositions,
+    );
+
+    yieldIDRemap = mutable Map[];
+    for (c in f.constants) {
+      newC = yieldEmitter.getConstant(c with {id => yieldEmitter.iid()});
+      yieldIDRemap.set(c.id, newC.id)
+    };
+    allCapturedFrozen.eachWithIndex((k, x) -> {
+      yieldIDRemap.set(x, yieldEmitter.funParams[capturedParamOffset + k].id)
+    });
+
+    yieldBlockRemap = Array::mfill(numBlocks, BlockID::none);
+    for (bid in yieldRPO) {
+      yieldBlockRemap.set(bid.id, yieldEmitter.newBlockID())
+    };
+
+    boundarySuccs = boundaryTargets.mapWithIndex((i, target) -> {
+      bpOffset = bpParamOffsets[i];
+      numBP = optinfo.getBlock(target).params.size();
+      args = Array::fillBy(numBP, j -> yieldEmitter.funParams[bpOffset + j].id);
+      BlockSuccessor(yieldBlockRemap[target.id], args)
+    });
+
+    if (hasEntryTag) {
+      unreachableBlock = yieldEmitter.newBlockID();
+      switchSuccs = Array::fillBy(boundaryTargets.size() + 1, i ->
+        if (i == 0) {
+          BlockSuccessor(unreachableBlock)
+        } else {
+          boundarySuccs[i - 1]
+        }
+      );
+      yieldEmitter.emitIntSwitch{
+        pos,
+        value => yieldEmitter.funParams[0].id,
+        cases => Array::fillBy(boundaryTargets.size(), id),
+        successors => switchSuccs,
+      };
+      yieldEmitter.startNewBlock(unreachableBlock);
+      yieldEmitter.emitUnreachable{
+        why => "Impossible hybrid generator entry tag",
+        pos,
+      }
+    } else {
+      yieldEmitter.emitJump{target => boundarySuccs[0], pos}
+    };
+
+    remapYield: (InstrID -> InstrID) = (x -> yieldIDRemap[x]);
+    for (bid in yieldRPO) {
+      b = optinfo.getBlock(bid);
+      yieldEmitter.startNewBlock(yieldBlockRemap[bid.id]);
+      yieldEmitter.!pos = b.pos;
+      yieldEmitter.!prettyBlockName = b.prettyName;
+      yieldEmitter.!blockParams = b.params.map(p -> {
+        newParam = p with {id => yieldEmitter.iid()};
+        yieldIDRemap.set(p.id, newParam.id);
+        yieldEmitter.optinfo.idToInstr.insert(newParam);
+        newParam
+      });
+      for (instr in b.instrs) {
+        newID = yieldEmitter.iid();
+        newSuccessors = instr match {
+        | t @ Terminator _ ->
+          Some(
+            t.successors.map(s ->
+              BlockSuccessor(
+                yieldBlockRemap[s.target.id],
+                s.args.map(remapYield),
+              )
+            ),
+          )
+        | _ -> None()
+        };
+        cloned = instr.clone(newID, instr.typ, remapYield, newSuccessors);
+        yieldIDRemap.set(instr.id, newID);
+        _ = yieldEmitter.emitInstr(cloned)
+      }
+    };
+
+    yieldFunc = yieldEmitter.finish("Split hybrid generator body", false) with {
+      coroutineInfo => f.coroutineInfo,
+    };
+
+    // Lower yieldFunc using the standard coroutine state machine pass.
+    d = mutable LowerCoroutine{
+      optinfo => OptimizerInfo::make(yieldFunc),
+      env,
+      config,
+      pos,
+      nextMethodID,
+      returnNoneValues => info.none,
+      isGenerator => true,
+      coroutineStateSClass,
+      buildRampUp => false,
+    };
+    _ = d.go("lower coroutine", false);
+
+    // Build the rampUp function: clone rampUpRPO blocks, redirecting every
+    // crossing edge into yieldBlocks to a trampoline that allocates and returns
+    // the concrete generator state object.
+    nextMethod = d.nextMethod.fromSome();
+    coroutineStateType = nextMethod.funType.params[0];
+
+    rampUpEmitter = Emitter::make(
+      FunInfo{
+        id => f.id,
+        name => f.name,
+        pos,
+        isNative => f.isNative,
+        isDisasm => f.isDisasm,
+        isRuntimeExport => f.isRuntimeExport,
+        annotations => f.annotations,
+        gfunction => f.gfunction,
+        funType => f.funType,
+      },
+      f.params.map(p -> p.prettyName),
+      env,
+      config,
+      f.superpositions,
+    );
+
+    rampUpIDRemap = mutable Map[];
+    f.params.eachWithIndex((i, p) -> {
+      rampUpIDRemap.set(p.id, rampUpEmitter.funParams[i].id)
+    });
+    for (c in f.constants) {
+      newC = rampUpEmitter.getConstant(c with {id => rampUpEmitter.iid()});
+      rampUpIDRemap.set(c.id, newC.id)
+    };
+
+    rampUpBlockRemap = Array::mfill(numBlocks, BlockID::none);
+    rampUpRPO.eachWithIndex((i, bid) -> {
+      rampUpBlockRemap.set(
+        bid.id,
+        if (i == 0) BlockID(0) else rampUpEmitter.newBlockID(),
+      )
+    });
+
+    // (trampolineBlockID, targetIdx, origSuccArgs, edgePos)
+    trampolines = mutable Vector[];
+    remapRampUp: (InstrID -> InstrID) = (x -> rampUpIDRemap[x]);
+
+    for (bid in rampUpRPO) {
+      b = optinfo.getBlock(bid);
+      rampUpEmitter.startNewBlock(rampUpBlockRemap[bid.id]);
+      rampUpEmitter.!pos = b.pos;
+      rampUpEmitter.!prettyBlockName = b.prettyName;
+      rampUpEmitter.!blockParams = b.params.map(p -> {
+        newParam = p with {id => rampUpEmitter.iid()};
+        rampUpIDRemap.set(p.id, newParam.id);
+        rampUpEmitter.optinfo.idToInstr.insert(newParam);
+        newParam
+      });
+      for (instr in b.instrs) {
+        newID = rampUpEmitter.iid();
+        newSuccessors = instr match {
+        | t @ Terminator _ ->
+          Some(
+            t.successors.map(s ->
+              if (inYield[s.target.id]) {
+                trampID = rampUpEmitter.newBlockID();
+                trampolines.push(
+                  (trampID, boundaryIndex[s.target], s.args, instr.pos),
+                );
+                BlockSuccessor(trampID)
+              } else {
+                BlockSuccessor(
+                  rampUpBlockRemap[s.target.id],
+                  s.args.map(remapRampUp),
+                )
+              }
+            ),
+          )
+        | _ -> None()
+        };
+        cloned = instr.clone(newID, instr.typ, remapRampUp, newSuccessors);
+        rampUpIDRemap.set(instr.id, newID);
+        _ = rampUpEmitter.emitInstr(cloned)
+      }
+    };
+
+    // Map each saved field name in coroutineStateSClass back to the yieldFunc
+    // parameter index it stores (all live entry params have distinct fields).
+    fieldToYieldParam = mutable Map[];
+    yieldFunc.params.eachWithIndex((paramIdx, p) -> {
+      d.saveField.maybeGet(p.id) match {
+      | Some(sf) -> fieldToYieldParam.set(sf.name, paramIdx)
+      | None() -> void
+      }
+    });
+
+    for (tramp in trampolines) {
+      (trampID, targetIdx, origSuccArgs, edgePos) = tramp;
+      rampUpEmitter.startNewBlock(trampID);
+      rampUpEmitter.!pos = edgePos;
+      rampUpEmitter.!prettyBlockName = "createGenerator_" + targetIdx;
+
+      capSet = capturedPerTarget[targetIdx];
+      bpStart = bpParamOffsets[targetIdx];
+      bpEnd = bpStart + origSuccArgs.size();
+
+      coroutineState = rampUpEmitter.emitObject{
+        args => d.coroutineStateSClass.fields.map(field -> {
+          if (field.name == "resumeState") {
+            rampUpEmitter.constantTypedInt(
+              field.typ,
+              kCoroutineInitialStateNumber,
+            ).id
+          } else {
+            fieldToYieldParam.maybeGet(field.name) match {
+            | Some(paramIdx) ->
+              if (hasEntryTag && paramIdx == 0) {
+                rampUpEmitter.emitCast{
+                  value => rampUpEmitter.constantInt(targetIdx).id,
+                  typ => field.typ,
+                  pos => edgePos,
+                }.id
+              } else if (
+                paramIdx >= capturedParamOffset &&
+                paramIdx < capturedParamOffset + allCapturedFrozen.size()
+              ) {
+                origVal = allCapturedFrozen[paramIdx - capturedParamOffset];
+                if (capSet.contains(origVal)) {
+                  rampUpEmitter.emitCast{
+                    value => remapRampUp(origVal),
+                    typ => field.typ,
+                    pos => edgePos,
+                  }.id
+                } else {
+                  rampUpEmitter.constantZero(field.typ).id
+                }
+              } else if (paramIdx >= bpStart && paramIdx < bpEnd) {
+                origArg = origSuccArgs[paramIdx - bpStart];
+                rampUpEmitter.emitCast{
+                  value => remapRampUp(origArg),
+                  typ => field.typ,
+                  pos => edgePos,
+                }.id
+              } else {
+                rampUpEmitter.constantZero(field.typ).id
+              }
+            | None() -> rampUpEmitter.constantZero(field.typ).id
+            }
+          }
+        }),
+        typ => coroutineStateType,
+        pos => edgePos,
+      };
+
+      retVal = if (f.funType.returnType[0] == coroutineStateType) {
+        coroutineState.id
+      } else {
+        rampUpEmitter.emitCast{
+          value => coroutineState.id,
+          typ => f.funType.returnType[0],
+          pos => edgePos,
+        }.id
+      };
+      rampUpEmitter.emitReturn{values => Array[retVal], pos => edgePos}
+    };
+
+    rampUp = rampUpEmitter.finish("Create hybrid coroutine rampup", false);
+    (rampUp, nextMethod, d.coroutineStateSClass)
   }
 
   // Should we treat this instruction as a safepoint?
@@ -716,6 +1309,10 @@ mutable class .LowerCoroutine{
         coroutineInfo => None(),
       },
     );
+
+    if (!this.buildRampUp) {
+      return f
+    };
 
     // Create the ramp up function.
     coroutineStateType = origNextMethod.funType.params[0];
