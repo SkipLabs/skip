@@ -10,15 +10,35 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:-/tmp/skc-dwarf}
 WHICH=${2:-both}
-LLVM=${LLVM_BIN:-/usr/lib/llvm-20/bin}
+if [ -n "${LLVM_BIN:-}" ]; then
+  LLVM=$LLVM_BIN
+elif [ -x /usr/lib/llvm-20/bin/llc ]; then
+  LLVM=/usr/lib/llvm-20/bin
+else
+  llc_bin=$(command -v llc || true)
+  LLVM=${llc_bin:+$(dirname "$llc_bin")}
+  LLVM=${LLVM:-/usr/lib/llvm-20/bin}
+fi
 LLDB=${LLDB:-lldb-20}
 GDB=${GDB:-gdb}
+TIMEOUT_BIN=$(command -v timeout || command -v gtimeout || true)
+run_timeout() {
+  local secs=$1
+  shift
+  if [ -n "$TIMEOUT_BIN" ]; then
+    "$TIMEOUT_BIN" "$secs" "$@"
+  else
+    "$@"
+  fi
+}
 
 mkdir -p "$OUT"
 cd "$OUT" || exit 1
 : >t.sk # source file named by the prototypes; silences "No such file"
 
 "$LLVM/clang" -g -O0 -c "$HERE/harness.c" -o harness.o || exit 1
+HOST_TRIPLE=$("$LLVM/clang" -dumpmachine)
+fail=0
 
 # case : variables to print
 CASES=(
@@ -36,10 +56,20 @@ for entry in "${CASES[@]}"; do
   read -r -a vars <<<"${entry#*:}"
   for O in 0 2; do
     bin=${name}_O$O
-    "$LLVM/llc" -O$O -filetype=obj "$HERE/$name.ll" -o "$bin.o" || continue
-    "$LLVM/llvm-dwarfdump" --verify "$bin.o" >/dev/null ||
-      echo "!! $bin: llvm-dwarfdump --verify failed"
-    "$LLVM/clang" harness.o "$bin.o" -o "$bin" || continue
+    if ! "$LLVM/llc" -mtriple="$HOST_TRIPLE" -O$O -filetype=obj "$HERE/$name.ll" -o "$bin.o"; then
+      echo "!! $bin: llc failed" >&2
+      fail=1
+      continue
+    fi
+    if ! "$LLVM/llvm-dwarfdump" --verify "$bin.o" >/dev/null; then
+      echo "!! $bin: llvm-dwarfdump --verify failed" >&2
+      fail=1
+    fi
+    if ! "$LLVM/clang" harness.o "$bin.o" -o "$bin"; then
+      echo "!! $bin: clang link failed" >&2
+      fail=1
+      continue
+    fi
 
     if [[ $WHICH == both || $WHICH == lldb ]]; then
       echo "== lldb $bin"
@@ -49,15 +79,16 @@ for entry in "${CASES[@]}"; do
       for v in "${vars[@]}"; do
         if [[ $v == *+* ]]; then args+=(-o "expr $v"); else args+=(-o "frame variable $v"); fi
       done
-      timeout 60 "$LLDB" "${args[@]}" "./$bin" 2>&1 |
+      run_timeout 60 "$LLDB" "${args[@]}" "./$bin" 2>&1 |
         grep -aE '^\(|error|crash|unhandled' | grep -av '^(lldb)'
     fi
     if [[ $WHICH == both || $WHICH == gdb ]]; then
       echo "== gdb $bin"
       args=(-batch -ex "b f" -ex run)
       for v in "${vars[@]}"; do args+=(-ex "p $v"); done
-      timeout 60 "$GDB" "${args[@]}" "./$bin" 2>&1 |
+      run_timeout 60 "$GDB" "${args[@]}" "./$bin" 2>&1 |
         grep -aE '^\$|error|Cannot|Recursive|optimized out|No symbol'
     fi
   done
 done
+exit $fail
