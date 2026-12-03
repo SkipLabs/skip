@@ -37,7 +37,7 @@ def main():
     parser.add_argument("--host-wrapper", type=Path, required=True)
     parser.add_argument("--skargo", type=Path, required=True)
     parser.add_argument(
-        "--mode", choices=["legacy", "collections", "sequential"], required=True
+        "--mode", choices=["reactive", "sequential"], required=True
     )
     parser.add_argument(
         "--case",
@@ -161,8 +161,7 @@ def main():
             b"class IncrementalReplayBox<T>(value: T)\n\nmodule end;",
         )
     flags = {
-        "legacy": [],
-        "collections": ["--skcopt=--collection-emission"],
+        "reactive": [],
         "sequential": ["--skcopt=--no-incremental-backend"],
     }[args.mode]
     flags += ["--skcopt=" + flag for flag in args.skc_option]
@@ -254,31 +253,8 @@ def main():
                         "SKSTORE_CANONICAL_READ_PATHS",
                         "SKSTORE_DELTA_LAZY_RETENTION",
                         "SKSTORE_BLOCK_READERS",
-                        "SKC_NATIVE_EMISSION_CONCAT",
-                        "SKC_EMISSION_TEXT_SPANS",
-                        "SKC_COLLECTION_CLASS_HEADERS",
-                        "SKC_CLASS_CONFLICT_STREAM",
-                        "SKC_CLASS_GROUP_HINTS",
-                        "SKC_OPTIMIZER_CALLEE_SUMMARIES",
-                        "SKC_SHARED_CALLEE_VIEWS",
-                        "SKC_PRECISE_CLASS_PREDICATES",
-                        "SKC_PRECISE_ARRAY_SLOTS",
-                        "SKC_VTABLE_RECEIVER_HINTS",
-                        "SKC_VTABLE_HINT_STATS",
-                        "SKC_NATIVE_ARTIFACT_WORKERS",
-                        "SKC_INDEX_VARIANCE",
-                        "SKC_VARIANCE_STATS",
-                        "SKC_VERIFY_VARIANCE_INDEX",
-                        "SKC_DISABLE_RELATION_READER_MEMO",
-                        "SKC_DISABLE_MAP_READER_MEMO",
-                        "SKC_DISABLE_GRAPH_READER_MEMO",
-                        "SKC_DISABLE_SHARING_READER_MEMO",
-                        "SKC_BATCH_CACHED_SPECIALIZATION",
-                        "SKC_HIERARCHICAL_DISCOVERY",
-                        "SKC_CHECKPOINT_BACKEND_PHASES",
-                        "SKC_MEMORY_DETAIL",
                         "SKC_ARCHIVE_DIRECT_BYTES",
-                        "SKC_LAMBDA_SOURCE_ANCHORS",
+                        "SKC_MEMORY_DETAIL",
                     ]
                 },
                 "source_sha256": hashlib.sha256(modified).hexdigest(),

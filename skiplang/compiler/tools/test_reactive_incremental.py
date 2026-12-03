@@ -56,7 +56,9 @@ class ReactiveIncrementalTests(unittest.TestCase):
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if expect_ok:
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                res.returncode, 0, f"{res.stdout}\n{res.stderr}".strip()
+            )
         else:
             self.assertNotEqual(res.returncode, 0, "expected compile failure")
         return res
