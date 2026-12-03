@@ -123,7 +123,7 @@ untracked fun write_two_bins(root: String): (String, String) {
   );
   write_script(
     tools + "/clang++",
-    `case " $* " in *"/deps/app-"*) if [ -e "${root}/fail_link" ]; then echo "fake link failure" >&2; exit 7; fi;; esac\nexec "${real_clang}" "$@"\n`,
+    `case " $* " in\n  *" -c "*) ;;\n  *"/deps/app-"*) if [ -e "${root}/fail_link" ]; then echo "fake link failure" >&2; exit 7; fi;;\nesac\nexec "${real_clang}" "$@"\n`,
   );
   (dir, tools)
 }
@@ -257,7 +257,7 @@ fun test_parallel_discards_foreign_state_db(): void {
   };
   root = Path.join(kManifestDir, "target/it-parallel-foreign-db");
   app = write_workspace(root);
-  // Development builds own persistent databases; release builds are one-shot.
+  // Both dev and release builds own persistent databases.
   first = build(skargo, app);
   T.expectTrue(first.success(), first.stderr);
   databases = FileSystem.readFilesRecursive(app + "/target/.fingerprints", f ->
@@ -416,7 +416,7 @@ fun test_parallel_heavy_unit_releases_lock_while_linking(): void {
   // `link-start first` and `link-end first`.
   write_script(
     tools + "/clang++",
-    `case " $* " in\n  *"/deps/first-"*)\n    echo "link-start first" >> "${events}"\n    i=0; while ! grep -qx "compile-start second" "${events}" && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n    "${real_clang}" "$@"; rc=$?\n    echo "link-end first" >> "${events}"\n    exit $rc\n    ;;\n  *) exec "${real_clang}" "$@";;\nesac\n`,
+    `case " $* " in\n  *" -c "*) exec "${real_clang}" "$@";;\n  *"/deps/first-"*)\n    echo "link-start first" >> "${events}"\n    i=0; while ! grep -qx "compile-start second" "${events}" && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n    "${real_clang}" "$@"; rc=$?\n    echo "link-end first" >> "${events}"\n    exit $rc\n    ;;\n  *) exec "${real_clang}" "$@";;\nesac\n`,
   );
   result = build(skargo, dir, Array["--release"], tools_env(tools));
   T.expectTrue(result.success(), result.stderr);
