@@ -322,13 +322,13 @@ class Mixed<+T>(
   }
 
   fun toList(): List<T> {
-    List::createFromItems(
-      this.positional.concat(this.named.values().collect(Array)),
+    List::createFromIterator(
+      this.positional.values().concat(this.named.values()),
     )
   }
 
   fun toArray(): Array<T> {
-    this.positional.concat(this.named.values().collect(Array))
+    this.positional.values().concat(this.named.values()).collect(Array)
   }
 
   fun filter(p: T -> Bool): this {

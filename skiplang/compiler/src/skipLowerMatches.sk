@@ -622,8 +622,8 @@ mutable class MatchCompiler(
       UMap::createFromItems(classPositionalNames().zip(plist))
     | Some(Named(map)) -> map
     | Some(Mixed(plist, map, _)) ->
-      UMap::createFromItems(
-        classPositionalNames().zip(plist).concat(map.items().collect(Array)),
+      UMap::createFromIterator(
+        classPositionalNames().zip(plist).values().concat(map.items()),
       )
     }
   }
