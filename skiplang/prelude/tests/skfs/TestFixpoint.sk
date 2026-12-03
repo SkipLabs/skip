@@ -1687,4 +1687,57 @@ fun testFixpointDirtyVictimBehindCleanIntermediate(): void {
   T.expectEq(snapshotFixpoint(ctx, out), SortedMap[1 => 1, 3 => 30]);
 }
 
+@test
+fun testFixpointDirtyRightJoinDropsDeletedTarget(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-rjoin-roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  // 1 (root, clean) -> 10 (left, clean) and 3 (right, dirty with self-loop)
+  // join(G, 10, 3) -> 2 (deleted in tick 2)
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fp-rjoin-graph/"),
+    Array[
+      (SKStore.IID(1), FPEdgesFile(1, Array[10, 3])),
+      (SKStore.IID(10), FPEdgesFile(10, Array[], Array[("G", true)])),
+      (SKStore.IID(3), FPEdgesFile(3, Array[3], Array[("G", false)])),
+      (SKStore.IID(2), FPEdgesFile(2, Array[])),
+    ],
+  );
+  out = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fp-rjoin-out/"),
+    (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+    (c, k) ~> {
+      node = graphDir.get(c, k);
+      SKStore.FixpointStep(
+        Array[SKStore.IntFile(node.val)],
+        node.edges.map(e -> SKStore.IID(e)),
+        node.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+      )
+    },
+    Some((_c, _g, left, right) ~>
+      if (left.value == 10 && right.value == 3) {
+        Array[SKStore.IID(2)]
+      } else {
+        Array[]
+      }
+    ),
+  );
+  ctx.update();
+
+  graphDir.writeArray(ctx, SKStore.IID(3), Array[FPEdgesFile(30, Array[3])]);
+  graphDir.writeArray(ctx, SKStore.IID(2), Array[]);
+  ctx.update();
+  T.expectEq(snapshotFixpoint(ctx, out), SortedMap[1 => 1, 10 => 10, 3 => 30]);
+}
+
 module end;

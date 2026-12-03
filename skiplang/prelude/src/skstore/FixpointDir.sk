@@ -1701,32 +1701,52 @@ class FixpointDir private {
           // or clean cycle).
           runDRed(context);
           if (dirtyNodes.isEmpty()) break void;
-          visited = SortedSet<Key>[];
+          cleanVisited = SortedSet<Key>[];
+          seenDirty = SortedSet<Key>[];
           bfs = mutable Vector<Key>[];
-          for (r in roots) {
-            if (nodes.containsKey(r) && !visited.contains(r)) {
-              !visited = visited.set(r);
-              if (dirtyNodes.contains(r)) {
-                ready.push(r)
-              } else {
-                bfs.push(r)
+          visitTarget = (t: Key) -> {
+            if (nodes.containsKey(t)) {
+              if (dirtyNodes.contains(t)) {
+                if (!seenDirty.contains(t)) {
+                  !seenDirty = seenDirty.set(t);
+                  ready.push(t)
+                }
+              } else if (!cleanVisited.contains(t)) {
+                !cleanVisited = cleanVisited.set(t);
+                bfs.push(t)
               }
             }
           };
+          for (r in roots) visitTarget(r);
           bi = 0;
           while (bi < bfs.size()) {
             u = bfs[bi];
             !bi = bi + 1;
-            forEachSupported(u, t -> {
-              if (nodes.containsKey(t) && !visited.contains(t)) {
-                !visited = visited.set(t);
-                if (dirtyNodes.contains(t)) {
-                  ready.push(t)
-                } else {
-                  bfs.push(t)
-                }
+            node = nodes[u];
+            for (t in node.edges) visitTarget(t);
+            for ((group, isLeft) in node.joins) {
+              if (isLeft) {
+                joinRight.maybeGet(group).each(rights ->
+                  for (r in rights) {
+                    if (cleanVisited.contains(r)) {
+                      joinEdges
+                        .maybeGet(JoinPairKey{group, left => u, right => r})
+                        .each(ts -> for (t in ts) visitTarget(t))
+                    }
+                  }
+                )
+              } else {
+                joinLeft.maybeGet(group).each(lefts ->
+                  for (l in lefts) {
+                    if (cleanVisited.contains(l)) {
+                      joinEdges
+                        .maybeGet(JoinPairKey{group, left => l, right => u})
+                        .each(ts -> for (t in ts) visitTarget(t))
+                    }
+                  }
+                )
               }
-            })
+            }
           };
           if (ready.isEmpty()) {
             ready.push(dirtyNodes.min().fromSome())
