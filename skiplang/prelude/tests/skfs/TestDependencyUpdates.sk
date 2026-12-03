@@ -815,7 +815,35 @@ fun testRowReadsKeepCanonicalRepresentative(): void {
   rows = Array::fillBy(1000, i -> (reader(i + 1), Array[path(i)]));
   deps = existing.addRowReads(rows);
   T.expectTrue(Runtime.phys_eq(deps.canonicalPath(read), representative));
-  T.expectEq(deps.readers(read).collect(Array).size(), 2)
+  T.expectEq(deps.readers(read).collect(Array).size(), 2);
+
+  // The inverse child-directory index (idata) also shares the existing
+  // representative rather than retaining a duplicate equal Path object.
+  parent = SKStore.DirName::create("/row-canonical/parent/");
+  child1 = SKStore.DirName::create("/row-canonical/child1/");
+  child2 = SKStore.DirName::create("/row-canonical/child2/");
+  original = SKStore.Path::create(source, DependencyAlias(7, 10));
+  equivalent = SKStore.Path::create(source, DependencyAlias(7, 20));
+  reader1 = SKStore.TArrowKey::create{
+    parentName => parent,
+    childName => child1,
+    key => SKStore.IID(0),
+  };
+  reader2 = SKStore.TArrowKey::create{
+    parentName => parent,
+    childName => child2,
+    key => SKStore.IID(1),
+  };
+  withIdata = SKStore.Deps::empty(false, true, false)
+    .set(original, reader1)
+    .addRowReads(Array[(reader2, Array[equivalent])]);
+  stored = withIdata
+    .maybeGetReads(parent, child2)
+    .get(reader2)
+    .min()
+    .fromSome();
+  T.expectTrue(native_eq(stored, original) == 0);
+  T.expectTrue(Runtime.phys_eq(stored, original))
 }
 
 // With canonical read paths, a path read while reads are pending shares the

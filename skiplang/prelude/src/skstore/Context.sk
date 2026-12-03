@@ -783,6 +783,13 @@ value class Deps private (
     i = 0;
     while (i < edges.size()) {
       path = edges[i].i0;
+      // Keep the key already in the index, as set() does: it is the
+      // representative of canonical read paths, and idata must share it too.
+      existingItem = this.data.maybeGetItem(path);
+      canonicalPath = existingItem match {
+      | Some((existingPath, _)) -> existingPath
+      | None() -> path
+      };
       readers.clear();
       while (i < edges.size() && edges[i].i0.compare(path) == EQ()) {
         reader = edges[i].i1;
@@ -803,19 +810,17 @@ value class Deps private (
           paths = childPaths[index];
           if (
             paths.isEmpty() ||
-            paths[paths.size() - 1].compare(path) != EQ()
+            paths[paths.size() - 1].compare(canonicalPath) != EQ()
           ) {
-            paths.push(path)
+            paths.push(canonicalPath)
           }
         };
         !i = i + 1
       };
-      // Keep the key already in the index, as set() does: it is the
-      // representative of canonical read paths.
-      update = this.data.maybeGetItem(path) match {
+      update = existingItem match {
       | None() ->
         (
-          path,
+          canonicalPath,
           DependencyReaders::fromSorted(
             readers,
             this.compactReaders,
