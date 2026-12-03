@@ -182,6 +182,68 @@ fun trailingBindDiverging(): void {
   _ = die("trailing-bind")
 }
 
+value class NeverVP(a: Int, b: String)
+
+base class NeverProvider {
+  fun getOpt(): ?Int;
+  fun getStrOpt(): ?String;
+  fun getTuple(): (Int, String);
+  fun getVP(): NeverVP;
+  fun getSelf(): this;
+}
+
+class RealNeverProvider() extends NeverProvider {
+  fun getOpt(): ?Int {
+    Some(42)
+  }
+  fun getStrOpt(): ?String {
+    Some("hi")
+  }
+  fun getTuple(): (Int, String) {
+    (1, "a")
+  }
+  fun getVP(): NeverVP {
+    NeverVP(2, "b")
+  }
+  fun getSelf(): this {
+    this
+  }
+}
+
+class FailNeverProvider() extends NeverProvider {
+  fun getOpt(): never {
+    die("prov-opt")
+  }
+  fun getStrOpt(): never {
+    die("prov-stropt")
+  }
+  fun getTuple(): never {
+    die("prov-tuple")
+  }
+  fun getVP(): never {
+    die("prov-vp")
+  }
+  fun getSelf(): never {
+    die("prov-self")
+  }
+}
+
+@no_inline
+fun callNeverProvider(p: NeverProvider): String {
+  o = p.getOpt().fromSome();
+  s = p.getStrOpt().fromSome();
+  t = p.getTuple();
+  v = p.getVP();
+  _ = p.getSelf();
+  `${o}:${s}:${t.i0}:${v.b}`
+}
+
+class NeverBox<T>(v: ?T) {
+  fun onlyNever[T: never](): Int {
+    123
+  }
+}
+
 // Frozen and nonNullable constraints are vacuously satisfied by never
 fun requireFrozen<T: frozen>(_x: ?T): Int {
   1
@@ -395,5 +457,26 @@ fun main(): void {
   | _ -> "other"
   };
   print_string(caught17);
+
+  // Virtual overrides returning never for Option/tuple/value-class/this return types
+  print_string(callNeverProvider(RealNeverProvider()));
+  caught18 = try {
+    callNeverProvider(FailNeverProvider())
+  } catch {
+  | MyExn(m) -> m
+  | _ -> "other"
+  };
+  print_string(caught18);
+
+  // Trait constraints & when [T: never]
+  r2: Result<Int, never> = Success(99);
+  print_string(r.toString());
+  print_string((r == r2).toString());
+  print_string((o == None()).toString());
+  print_string(Array<never>[].toString());
+  print_string(SortedSet<never>[].size().toString());
+  print_string(Map<never, Int>[].size().toString());
+  nb = NeverBox<never>(None());
+  print_string(nb.onlyNever().toString());
 }
 module end;

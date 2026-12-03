@@ -1252,12 +1252,63 @@ fun join(
     join_into_new_tvar(context, next_id, env, acc, tvar, ty1)
   | (_, (_, N.Tnamed _), _, (_, N.Tanything())) -> (acc, ty1)
   | (_, (_, N.Tanything()), _, (_, N.Tnamed _)) -> (acc, ty2)
-  | (_, (_, N.Tnamed _), (_, N.Tnever(A.Vplus())), _) if (!env.in_type_arg) ->
+  | (
+    _,
+    (_, N.Tnamed _),
+    (_, N.Tnever(A.Vplus())),
+    _,
+  ) if (!env.in_type_arg && !env.solving_constraints) ->
     (acc, ty1)
-  | ((_, N.Tnever(A.Vplus())), _, _, (_, N.Tnamed _)) if (!env.in_type_arg) ->
+  | (
+    (_, N.Tnever(A.Vplus())),
+    _,
+    _,
+    (_, N.Tnamed _),
+  ) if (!env.in_type_arg && !env.solving_constraints) ->
     (acc, ty2)
+  | (
+    non_named_ty1,
+    (_, N.Tnamed _),
+    non_named_ty2 @ (_, N.Tnever(A.Vplus())),
+    _,
+  ) if (!env.in_type_arg && env.solving_constraints) ->
+    if (can_never_satisfy_constraint(context, acc.subst, ty1)) {
+      (acc, ty1)
+    } else {
+      join_(context, next_id, env, acc, non_named_ty1, non_named_ty2)
+    }
+  | (
+    non_named_ty1 @ (_, N.Tnever(A.Vplus())),
+    _,
+    non_named_ty2,
+    (_, N.Tnamed _),
+  ) if (!env.in_type_arg && env.solving_constraints) ->
+    if (can_never_satisfy_constraint(context, acc.subst, ty2)) {
+      (acc, ty2)
+    } else {
+      join_(context, next_id, env, acc, non_named_ty1, non_named_ty2)
+    }
   | (non_named_ty1, _, non_named_ty2, _) ->
     join_(context, next_id, env, acc, non_named_ty1, non_named_ty2)
+  }
+}
+
+private fun can_never_satisfy_constraint(
+  context: mutable SKStore.Context,
+  subst: IMap<N.Type_>,
+  other_ty: N.Type_,
+): Bool {
+  // When solving type-parameter constraints (e.g. `T: Bound` or `when [T: U]`),
+  // a non-trait upper bound grants zero-cost variance subtyping (`?T <: ?Bound`,
+  // `() -> T <: () -> Bound`, `Result<T, E> <: Result<Bound, E>`) inside the
+  // generic body, which is ABI-unsound when `T = never`. Only allow traits,
+  // `frozen`, `nonNullable`, and `never` itself.
+  unfold_type(subst, other_ty) match {
+  | (_, N.Tfrozen _)
+  | (_, N.TnonNullable _)
+  | (_, N.Tnever _) ->
+    true
+  | _ -> is_tset_all_ktype(context, subst, other_ty)
   }
 }
 
@@ -1284,8 +1335,21 @@ fun join_(
   | ((pos, N.Tnever(var1)), (_, N.Tnever(var2))) ->
     (acc, (pos, N.Tnever(join_variance(var1, var2))))
   | ((_, N.Tnever(A.Vplus())), other_ty)
-  | (other_ty, (_, N.Tnever(A.Vplus()))) if (!env.in_type_arg) ->
+  | (other_ty, (_, N.Tnever(A.Vplus()))) if (
+    !env.in_type_arg &&
+    !env.solving_constraints
+  ) ->
     (acc, other_ty)
+  | ((_, N.Tnever(A.Vplus())), other_ty)
+  | (other_ty, (_, N.Tnever(A.Vplus()))) if (
+    !env.in_type_arg &&
+    env.solving_constraints
+  ) ->
+    if (can_never_satisfy_constraint(context, acc.subst, other_ty)) {
+      (acc, other_ty)
+    } else {
+      throw Join(ty1, ty2)
+    }
 
   | (
     (pos, N.Tlambda(var1, id, mods1, ty11)),
