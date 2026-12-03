@@ -127,6 +127,7 @@ fun bindingsDemo(): Int {
   - **Restriction**: `return`, `break`, and `continue` are forbidden directly inside `try`/`catch`.
 - **Generators (`yield` / `yield break`)**:
   - Any function, method, or lambda containing `yield expr` (or `yield break`) is a generator and must return `mutable Iterator<T>`. An implicit `yield break` is appended at the end.
+  - A generator may also `return iter` (a `mutable Iterator<T>`) directly on yield-free execution paths (for example, an early-exit fast path `if (fast) return xs.values(); ... yield x`), avoiding coroutine allocation on the returned path. Returning after a `yield` on the same execution path is a compile-time error.
 
 ```skip
 fun findFirstPositive(xs: Array<Int>): ?Int {
