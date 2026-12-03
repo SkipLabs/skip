@@ -319,9 +319,14 @@ class LinkConfigFile(
 
 class UnitTextFile(text: String, notes: Array<String>) extends SKStore.File
 
-// The object of a unit, with a revision: a new one each time it is compiled,
-// so the link sees a change even when the path does not.
-class ObjectFile(path: String, revision: Int) extends SKStore.File
+// The object of a unit, with a revision (so the link sees a change even when
+// the path does not) and a content+flags stamp matched against `<path>.stamp`
+// on disk so an uncommitted failed build cannot leave a stale `.o` behind.
+class ObjectFile(
+  path: String,
+  revision: Int,
+  stamp: String,
+) extends SKStore.File
 
 // The text and object of a unit, as the compiling worker needs them.
 class ObjectJobFile(
@@ -329,7 +334,16 @@ class ObjectJobFile(
   base: String,
   compileArgs: Array<String>,
   revision: Int,
+  stamp: String,
 ) extends SKStore.File
+
+fun unitStamp(text: String, compileArgs: Array<String>): String {
+  `${text.length()}:${T.fnv(text)}:${T.fnv(compileArgs.join("\n"))}`
+}
+
+fun objectStampPath(objectPath: String): String {
+  objectPath + ".stamp"
+}
 
 class Outputs(
   config: SKStore.EHandle<SKStore.IID, LinkConfigFile>,
@@ -502,7 +516,7 @@ const kFoldArgs: Array<String> = Array[
 const kMachOFoldArgs: Array<String> = Array["-Wl,--icf=all", "-Wl,-dead_strip"];
 
 // Writes the link inputs: the configuration, and a refresh of every unit
-// whose object is missing.
+// whose object is missing or whose on-disk stamp does not match the state DB.
 fun writeInputs(
   context: mutable SKStore.Context,
   outputs: Outputs,
@@ -513,7 +527,12 @@ fun writeInputs(
   tick = SKStore.IntFile(context.getTick().value);
   for ((key, values) in outputs.objects.items(context)) {
     for (o in values) {
-      if (!FileSystem.exists(o.path)) {
+      stampPath = objectStampPath(o.path);
+      if (
+        !FileSystem.exists(o.path) ||
+        !FileSystem.exists(stampPath) ||
+        FileSystem.readTextFile(stampPath) != o.stamp
+      ) {
         outputs.refresh.writeArray(context, key, Array[tick])
       }
     }
@@ -599,8 +618,14 @@ fun computeUnitText(
 fun compileUnit(job: ObjectJobFile): ObjectFile {
   ll = job.base + ".ll";
   object = job.base + ".o";
+  stampPath = objectStampPath(object);
   if (!FileSystem.exists(ll) || FileSystem.readTextFile(ll) != job.text) {
     FileSystem.writeTextFile(ll, job.text)
+  };
+  // Invalidate any previous stamp before overwriting `object` so a failed or
+  // interrupted build never leaves a matching stamp alongside a different `.o`.
+  if (FileSystem.exists(stampPath)) {
+    FileSystem.writeTextFile(stampPath, "")
   };
   args = job.compileArgs.concat(Array["-o", object, ll]);
   output = mutable Vector<String>[];
@@ -616,7 +641,8 @@ fun compileUnit(job: ObjectJobFile): ObjectFile {
         .join("")}`,
     }
   };
-  ObjectFile(object, job.revision)
+  FileSystem.writeTextFile(stampPath, job.stamp);
+  ObjectFile(object, job.revision, job.stamp)
 }
 
 fun linksOf(
@@ -835,12 +861,14 @@ fun graph(
       if (!FileSystem.exists(link.objectsDir)) {
         run(Array["mkdir", "-p", link.objectsDir], false)
       };
+      text = UnitTextFile::type(values[0]).text;
       Array[
         ObjectJobFile(
-          UnitTextFile::type(values[0]).text,
+          text,
           link.objectsDir + "/" + unitFileName(key.value),
           link.compileArgs,
           context.timeStamp().value,
+          unitStamp(text, link.compileArgs),
         ),
       ]
     }),
