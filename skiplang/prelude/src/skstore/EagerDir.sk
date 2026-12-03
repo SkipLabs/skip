@@ -908,6 +908,78 @@ base class EagerDir protected {
     ]
   }
 
+  fun isUntouched(): Bool {
+    this.fixedData.size() == 0 && this.data.nbrEntries == 0
+  }
+
+  // Bulk-populates an empty directory's `fixedData` in one sorted pass and
+  // notifies readers/children once. Only valid when the directory has no
+  // existing rows (cold initialization of FixpointDir).
+  fun bulkInitFixed(
+    context: mutable Context,
+    rows: mutable Vector<FixedRow<Key, Array<File>>>,
+  ): this {
+    invariant(this.isUntouched());
+    invariant(
+      this.reducer is None(),
+      "bulkInitFixed requires a directory without a reducer",
+    );
+    for (row in rows) {
+      invariant(
+        !row.value.isEmpty(),
+        "bulkInitFixed does not accept empty tombstone rows",
+      )
+    };
+    fixedData = FixedDataMap::create(rows);
+    totalSize = fixedData.data.size();
+    next = this with {fixedData, totalSize};
+    if (totalSize > 0) {
+      uniqueKeys = mutable Vector<Key>[];
+      for (i in Range(0, totalSize)) {
+        k = fixedData.data[i].key;
+        if (uniqueKeys.isEmpty() || uniqueKeys[uniqueKeys.size() - 1] != k) {
+          uniqueKeys.push(k)
+        }
+      };
+      sortedKeys = uniqueKeys.toArray();
+      context.addDirtySet(
+        next.typed(),
+        SortedSet::createFromSortedDistinct(sortedKeys),
+      );
+      if (context.hasAnyReaders()) {
+        for (k in sortedKeys) {
+          context.updateDirtyReaders(Path::create(this.dirName, k))
+        }
+      };
+      context.updateDirtyReaders(Path::sizeTag(this.dirName));
+      context.updateDirtyReaders(Path::isEmptyTag(this.dirName));
+      context.updateDirtyReaders(Path::filesTag(this.dirName));
+      parentTime = this.getTime();
+      for (childName in this.childDirs) {
+        context.unsafeMaybeGetEagerDir(childName).each(childDir ->
+          context.addToUpdate(
+            childDir.timeStack,
+            parentTime,
+            Arrow(this.dirName, childName),
+          )
+        )
+      };
+      // Ranged children, if any were registered on this directory.
+      for ((_, childNames) in this.slices) {
+        for (childName in childNames) {
+          context.unsafeMaybeGetEagerDir(childName).each(childDir ->
+            context.addToUpdate(
+              childDir.timeStack,
+              parentTime,
+              Arrow(this.dirName, childName),
+            )
+          )
+        }
+      }
+    };
+    next
+  }
+
   protected fun reset(
     context: mutable Context,
     writer: Path,

@@ -636,6 +636,10 @@ value class Deps private (
     Deps() with {compactReaders, canonicalReadPaths, blockReaders}
   }
 
+  fun isEmpty(): Bool {
+    this.data.isEmpty() && this.filters.isEmpty()
+  }
+
   // Observational counts of physically retained dependency records. This
   // deliberately bypasses tracked reads and is only used by diagnostics.
   fun retentionCounts(): SortedMap<DirName, (Int, Int, Int)> {
@@ -1646,6 +1650,10 @@ mutable class Context private {
     this.addToUpdate(time, parent.getTime(), arrow);
   }
 
+  readonly fun hasAnyReaders(): Bool {
+    !this.deps.isEmpty() || !this.pendingDeps.isEmpty()
+  }
+
   mutable fun updateDirtyReaders(
     path: Path,
     newValues: ?Array<File> = None(),
@@ -1747,6 +1755,16 @@ mutable class Context private {
       key,
       this.dirty.maybeGet(dirName),
     )
+  }
+
+  mutable fun addDirtySet(dir: TEagerDir, keys: SortedSet<Key>): void {
+    dirName = dir.dirName;
+    this.dirty.maybeGet(dirName) match {
+    | None() -> this.!dirty[dirName] = TKeySet::fromSortedSet(keys)
+    | Some(existing) ->
+      merged = dir.castKeySet(existing).inner.union(keys);
+      this.!dirty[dirName] = TKeySet::fromSortedSet(merged)
+    }
   }
 
   mutable fun update(from: ?Context = None()): void {
@@ -3298,6 +3316,53 @@ fun withRegionPipeline<T: frozen>(initial: T, step: T ~> ?T): void {
       copied = destroyObstackWithValue(saved, exn);
       replaceExn(copied);
       throw copied
+    }
+  }
+}
+
+// Run `step` repeatedly inside one region, reclaiming dead pages in place
+// after every step (SKIP_collect_Obstack_with_value) without copying the live
+// context or state into the parent region. `step` returns (nextState, None())
+// to continue, or (_, Some(result)) to finish: on finish the region is closed
+// and only the final context and `result` (not the scratch `T` state) survive
+// into the parent obstack.
+fun withCollectedRegion<T: frozen, R: frozen>(
+  context: mutable Context,
+  initial: T,
+  step: (mutable Context, T) ~> (T, ?R),
+): R {
+  context.requireWritable();
+  profile = Environ.varOpt("SKSTORE_PROFILE").isSome();
+  saved = newObstack();
+  state = (context.clone(), initial);
+  loop {
+    (ctxSnap, current) = state;
+    result = try {
+      ctx = ctxSnap.mclone();
+      (next, done) = step(ctx, current);
+      Success((ctx.clone(), next, done))
+    } catch {
+    | exn -> Failure(exn)
+    };
+    result match {
+    | Success((icontext, _, Some(finalResult))) ->
+      // Keep only the final context and result (dropping scratch state T)
+      // before copying into the parent obstack.
+      copied = destroyObstackWithValue(saved, (icontext, finalResult));
+      context.replaceFromSaved(copied.i0);
+      return copied.i1
+    | Success((icontext, next, None())) ->
+      start = if (profile) Time.time_ns() else 0;
+      !state = collectObstackWithValueRaw(saved, Box((icontext, next))).unbox();
+      if (profile) {
+        print_error(
+          `##SPAN## ${start} ${Time.time_ns()} store region_collect\n`,
+        )
+      }
+    | Failure(exn) ->
+      cexn = destroyObstackWithValue(saved, exn);
+      replaceExn(cexn);
+      throw cexn
     }
   }
 }
