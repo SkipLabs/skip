@@ -786,9 +786,13 @@ mutable class FunEmitter(
       b = this.fresh();
       this.line(`${b} = load i8, ptr ${p}`);
       this.line(`${dst} = trunc i8 ${b} to i1`)
-    } else if (t == "i128") {
-      // Heap objects are ptrSize-aligned, not 16-byte aligned.
-      this.line(`${dst} = load i128, ptr ${p}, align ${this.ptrSize}`)
+    } else if (
+      t == "i128" ||
+      (this.ptrSize < 8 && (t == "i64" || t == "double"))
+    ) {
+      // Heap objects are ptrSize-aligned, not 16-byte (or 8-byte on wasm32)
+      // aligned.
+      this.line(`${dst} = load ${t}, ptr ${p}, align ${this.ptrSize}`)
     } else {
       this.line(`${dst} = load ${t}, ptr ${p}`)
     }
@@ -800,8 +804,11 @@ mutable class FunEmitter(
       b = this.fresh();
       this.line(`${b} = zext i1 ${value} to i8`);
       this.line(`store i8 ${b}, ptr ${p}`)
-    } else if (t == "i128") {
-      this.line(`store i128 ${value}, ptr ${p}, align ${this.ptrSize}`)
+    } else if (
+      t == "i128" ||
+      (this.ptrSize < 8 && (t == "i64" || t == "double"))
+    ) {
+      this.line(`store ${t} ${value}, ptr ${p}, align ${this.ptrSize}`)
     } else {
       this.line(`store ${t} ${value}, ptr ${p}`)
     }
