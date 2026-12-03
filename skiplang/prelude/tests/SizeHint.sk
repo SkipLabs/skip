@@ -1,0 +1,99 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module SizeHintTest;
+
+private fun genUnknownSize(xs: Array<Int>): mutable Iterator<Int> {
+  for (x in xs) yield x
+}
+
+@test
+fun testZipSizeHint(): void {
+  // Both known -> exact min.
+  itBoth = Array[1, 2].values().zip(Array[10, 20, 30].values());
+  T.expectEq(itBoth.sizeHint(), Some(2));
+
+  // One unknown -> currently returns the other side's size (imprecise).
+  itLeftUnknown = genUnknownSize(Array[1]).zip(Array[10, 20, 30].values());
+  T.expectEq(itLeftUnknown.sizeHint(), Some(3));
+  T.expectEq(itLeftUnknown.collect(Array), Array[(1, 10)]);
+
+  itRightUnknown = Array[1, 2, 3].values().zip(genUnknownSize(Array[10]));
+  T.expectEq(itRightUnknown.sizeHint(), Some(3));
+  T.expectEq(itRightUnknown.collect(Array), Array[(1, 10)]);
+
+  // One known empty -> exact 0 even if other is unknown.
+  itEmptyLeft = Array<Int>[].values().zip(genUnknownSize(Array[10, 20]));
+  T.expectEq(itEmptyLeft.sizeHint(), Some(0));
+  T.expectEq(itEmptyLeft.collect(Array), Array[]);
+}
+
+@test
+fun testZipWithSizeHint(): void {
+  itLeftUnknown = genUnknownSize(Array[1]).zipWith(
+    Array[10, 20, 30].values(),
+    (a, b) -> a + b,
+  );
+  T.expectEq(itLeftUnknown.sizeHint(), Some(3));
+  T.expectEq(itLeftUnknown.collect(Array), Array[11]);
+
+  itRightUnknown = Array[1, 2, 3].values().zipWith(
+    genUnknownSize(Array[10]),
+    (a, b) -> a + b,
+  );
+  T.expectEq(itRightUnknown.sizeHint(), Some(3));
+  T.expectEq(itRightUnknown.collect(Array), Array[11]);
+}
+
+@test
+fun testZipSortedSizeHint(): void {
+  // Overlapping keys merge into Both, so s1 + s2 overestimates actual count (2).
+  it = Array[1, 2].values().zipSorted(Array[1, 2].values());
+  T.expectEq(it.sizeHint(), Some(4));
+  T.expectEq(it.collect(Array).size(), 2);
+
+  // One side unknown while both non-empty -> currently returns the known side.
+  itMixed = genUnknownSize(Array[1, 3]).zipSorted(Array[2, 4].values());
+  T.expectEq(itMixed.sizeHint(), Some(2));
+  T.expectEq(itMixed.collect(Array).size(), 4);
+}
+
+@test
+fun testMapIteratorSizeHintWithTombstones(): void {
+  m = mutable Map[1 => "a", 2 => "b", 3 => "c"];
+  m.remove(1);
+  m.remove(2);
+  // used == 3, sz == 1, live entry is at slot 2.
+  it = m.keys();
+  T.expectEq(it.sizeHint(), Some(1));
+  T.expectEq(it.next(), Some(3));
+  T.expectEq(it.sizeHint(), Some(0));
+
+  m2 = mutable Map[1 => "a", 2 => "b", 3 => "c", 4 => "d"];
+  m2.remove(1);
+  m2.remove(2);
+  // used == 4, sz == 2, live entries at slots 2 and 3.
+  it2 = m2.keys();
+  T.expectEq(it2.sizeHint(), Some(2));
+  // After reading slot 2 (index == 3), sz - index == -1 clamped to 0, even though
+  // slot 3 is still remaining!
+  T.expectEq(it2.next(), Some(3));
+  T.expectEq(it2.sizeHint(), Some(0));
+  T.expectEq(it2.next(), Some(4));
+  T.expectEq(it2.sizeHint(), Some(0));
+}
+
+@test
+fun testRangeReverseSizeHint(): void {
+  it = Range(5, 2).reversedValues();
+  T.expectEq(it.sizeHint(), Some(-3));
+  T.expectEq(it.next(), None());
+}
+
+module end;
