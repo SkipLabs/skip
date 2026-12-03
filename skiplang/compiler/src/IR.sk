@@ -1485,6 +1485,9 @@ base class CoroutineInfo {
     // Empty for async functions (which are implemented as returning void).
     none: Array<Constant>,
     isGenerator: Bool,
+    // Concrete coroutine state class (may be a subtype of funType.returnType[0]
+    // when a generator also directly returns an Iterator on yield-free paths).
+    coroutineType: Type,
   }
   | UnfinishedNext{
     // This function is the "next" method of a coroutine Iterator subclass,

@@ -1,0 +1,187 @@
+module Runtime_YieldReturn;
+
+fun earlyExit(fast: Bool, xs: Array<Int>): mutable Iterator<Int> {
+  if (fast) return xs.values();
+  for (x in xs) {
+    yield x * 10
+  }
+}
+
+fun tailReturnIfElse(fast: Bool, xs: Array<Int>): mutable Iterator<Int> {
+  if (fast) {
+    return xs.values()
+  } else {
+    yield 100;
+    yield 200
+  }
+}
+
+fun multiEntryMatch(tag: Int, base: Int): mutable Iterator<Int> {
+  tag match {
+  | 0 -> return Array[base, base + 1].values()
+  | 1 ->
+    a = base + 10;
+    yield a;
+    yield a + 1
+  | 2 ->
+    b = base * 2;
+    yield b;
+    yield b + 5;
+    yield b + 10
+  | 3 -> return Array[].values()
+  | _ -> yield base
+  }
+}
+
+fun loopAndMutationBeforeSplit(
+  xs: Array<Int>,
+  target: Int,
+): mutable Iterator<Int> {
+  sum = 0;
+  for (x in xs) {
+    if (x == target) return xs.values();
+    !sum = sum + x
+  };
+  yield sum;
+  yield sum * 2
+}
+
+class MyErr(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+fun tryBeforeSplit(shouldThrow: Bool, fast: Bool): mutable Iterator<Int> {
+  v = try {
+    if (shouldThrow) throw MyErr("boom");
+    10
+  } catch {
+  | MyErr _ -> 99
+  | _ -> -1
+  };
+  if (fast) return Array[v].values();
+  yield v;
+  yield v + 1
+}
+
+class Wrapper<T>(items: Array<T>, fallback: T) {
+  fun iter(fast: Bool): mutable Iterator<T> {
+    if (fast) return this.items.values();
+    yield this.fallback;
+    for (x in this.items) {
+      yield x
+    }
+  }
+}
+
+fun yieldBreakAndReturn(mode: Int): mutable Iterator<Int> {
+  if (mode == 0) return Array[7, 8].values();
+  if (mode == 1) yield break;
+  yield 9
+}
+
+fun dceYield(xs: Array<Int>): mutable Iterator<Int> {
+  if (true) return xs.values();
+  yield 1
+}
+
+fun dceReturn(xs: Array<Int>): mutable Iterator<Int> {
+  if (false) return xs.values();
+  yield 42
+}
+
+fun eagerVsLazyThrow(
+  eager: Bool,
+  fast: Bool,
+  lazyThrow: Bool,
+): mutable Iterator<Int> {
+  if (eager) throw MyErr("eager");
+  if (fast) return Array[1].values();
+  if (lazyThrow) throw MyErr("lazy");
+  yield 2
+}
+
+fun showIter(it: mutable Iterator<Int>): String {
+  it.collect(Array).toString()
+}
+
+@exptest
+fun main(): void {
+  xs = Array[1, 2, 3];
+
+  // Early-exit fast path preserves underlying iterator's sizeHint().
+  fastIt = earlyExit(true, xs);
+  print_string("fast sizeHint=" + fastIt.sizeHint().toString());
+  print_string("fast=" + showIter(fastIt));
+
+  slowIt = earlyExit(false, xs);
+  print_string("slow sizeHint=" + slowIt.sizeHint().toString());
+  print_string("slow=" + showIter(slowIt));
+
+  // if/else with tail return.
+  print_string("tailT=" + showIter(tailReturnIfElse(true, xs)));
+  print_string("tailF=" + showIter(tailReturnIfElse(false, xs)));
+
+  // Multi-entry match (multiple return arms + multiple yield arms).
+  for (t in Range(0, 5)) {
+    print_string("match" + t + "=" + showIter(multiEntryMatch(t, 5)))
+  };
+
+  // Loop and mutated local before split.
+  print_string("loopHit=" + showIter(loopAndMutationBeforeSplit(xs, 2)));
+  print_string("loopMiss=" + showIter(loopAndMutationBeforeSplit(xs, 99)));
+
+  // Try/catch before split.
+  print_string("tryFF=" + showIter(tryBeforeSplit(false, false)));
+  print_string("tryFT=" + showIter(tryBeforeSplit(false, true)));
+  print_string("tryTF=" + showIter(tryBeforeSplit(true, false)));
+  print_string("tryTT=" + showIter(tryBeforeSplit(true, true)));
+
+  // Generic class method.
+  w = Wrapper(Array[10, 20], 0);
+  print_string("methT=" + showIter(w.iter(true)));
+  print_string("methF=" + showIter(w.iter(false)));
+
+  // Hybrid lambda (inferred return type).
+  lam = (fast: Bool, n: Int) -> {
+    if (fast) return Array[n, n + 1].values();
+    yield n * 3;
+    yield n * 4
+  };
+  print_string("lamT=" + showIter(lam(true, 5)));
+  print_string("lamF=" + showIter(lam(false, 5)));
+
+  // yield break + return.
+  print_string("yb0=" + showIter(yieldBreakAndReturn(0)));
+  print_string("yb1=" + showIter(yieldBreakAndReturn(1)));
+  print_string("yb2=" + showIter(yieldBreakAndReturn(2)));
+
+  // DCE'd yield / DCE'd return.
+  dceYIt = dceYield(xs);
+  print_string("dceY sizeHint=" + dceYIt.sizeHint().toString());
+  print_string("dceY=" + showIter(dceYIt));
+  print_string("dceR=" + showIter(dceReturn(xs)));
+
+  // Eager throw (before return) vs lazy throw (in yield branch).
+  eagerCaught = try {
+    _ = eagerVsLazyThrow(true, false, false);
+    "none"
+  } catch {
+  | MyErr(m) -> m
+  | _ -> "other"
+  };
+  print_string("eagerThrow=" + eagerCaught);
+
+  lazyIt = eagerVsLazyThrow(false, false, true);
+  lazyCaught = try {
+    _ = lazyIt.next();
+    "none"
+  } catch {
+  | MyErr(m) -> m
+  | _ -> "other"
+  };
+  print_string("lazyThrow=" + lazyCaught)
+}
+
+module end;

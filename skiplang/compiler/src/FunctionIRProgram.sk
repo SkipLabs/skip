@@ -150,12 +150,12 @@ fun createFunctionIRProgram(
     (context, writer, _, values) ~> {
       f = values.first.value;
       f.coroutineInfo match {
-      | Some(UnfinishedCoroutine _) ->
+      | Some(UnfinishedCoroutine{coroutineType}) ->
         f.pos.invariant(
           f.funType.returnType.size() == 1,
           "Expected coroutine return",
         );
-        _ = f.funType.returnType[0].forEachTclass(tc -> {
+        _ = coroutineType.forEachTclass(tc -> {
           info = SClassInfoFile::type(
             classes.getArray(context, SClassIDKey(tc.sclassID))[0],
           );

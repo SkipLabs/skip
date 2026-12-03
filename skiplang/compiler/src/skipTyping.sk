@@ -3219,12 +3219,17 @@ fun expr_(
       e_ty = TAstUtils.get_type(typed_ret_expr);
       ret_ty = make_return_type(env, e_ty);
       !expected_ty = TUtils.contra_promote(context, env, acc, expected_ty);
+      msg = env.yield_type match {
+      | TUtils.YType _ ->
+        "Invalid return type in generator (use 'yield break' to stop yielding, or return a 'mutable Iterator<_>')"
+      | TUtils.YNotAllowed _ -> "Invalid return type"
+      };
       (!acc, _) = TUtils.join(
         context,
         next_id,
         env,
         pos,
-        "Invalid return type",
+        msg,
         acc,
         expected_ty,
         ret_ty,

@@ -236,16 +236,16 @@ fun type_name(env: Env, x: A.Type_name): A.Name {
  */
 /*****************************************************************************/
 
-fun checkNoReturnBody(body: N.Expr_body): void {
+fun checkNoReturnBody(body: N.Expr_body, inGenerator: Bool = false): void {
   body match {
   | N.Abstract()
   | N.Native() ->
     void
-  | N.Implemented(e) -> checkNoReturn(e)
+  | N.Implemented(e) -> checkNoReturn(e, inGenerator)
   }
 }
 
-fun checkNoReturn(posBody: N.Expr): void {
+fun checkNoReturn(posBody: N.Expr, inGenerator: Bool = false): void {
   (pos, returnedExpr) = posBody;
   returnedExpr match {
   | N.Classname _
@@ -253,15 +253,15 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.Var _
   | N.Object _ ->
     void
-  | N.Seq(_, right) -> checkNoReturn(right)
+  | N.Seq(_, right) -> checkNoReturn(right, inGenerator)
   | N.If(_, t, f) ->
-    checkNoReturn(t);
-    checkNoReturn(f)
+    checkNoReturn(t, inGenerator);
+    checkNoReturn(f, inGenerator)
   | N.Call _
   | N.ArrayGet _ ->
     void
-  | N.Annotated(e, _) -> checkNoReturn(e)
-  | N.Bind(_, _, cont) -> checkNoReturn(cont)
+  | N.Annotated(e, _) -> checkNoReturn(e, inGenerator)
+  | N.Bind(_, _, cont) -> checkNoReturn(cont, inGenerator)
   | N.Assign _
   | N.Dot _
   | N.StaticDot _
@@ -270,11 +270,11 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.Unop _ ->
     void
   | N.Try(e, branches_opt, _fin_opt, _l1, _l2, _l3) ->
-    checkNoReturn(e);
+    checkNoReturn(e, inGenerator);
     branches_opt.each(branches -> {
       for (branch in branches) {
         (_, _, action) = branch;
-        checkNoReturn(action)
+        checkNoReturn(action, inGenerator)
       }
     })
   | N.Is _
@@ -283,21 +283,23 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.Match(_, branches) ->
     for (branch in branches) {
       (_, _, action) = branch;
-      checkNoReturn(action)
+      checkNoReturn(action, inGenerator)
     }
-  | N.Lambda(_, _, _, body, _) -> checkNoReturn(body)
+  | N.Lambda(_, _, _, body, yields) -> checkNoReturn(body, yields.isSome())
   | N.Await _ -> void
   | N.Return _ ->
-    SkipError.error(
-      pos,
-      "The 'return' keyword is superfluous here, please remove it",
-    )
+    if (!inGenerator) {
+      SkipError.error(
+        pos,
+        "The 'return' keyword is superfluous here, please remove it",
+      )
+    }
   | N.Yield _
   | N.YieldBreak _ ->
     void
-  | N.Async(_, body) -> checkNoReturn(body)
+  | N.Async(_, body) -> checkNoReturn(body, false)
   | N.Throw _ -> void
-  | N.Concurrent(exprs) -> exprs.each(checkNoReturn)
+  | N.Concurrent(exprs) -> exprs.each(e -> checkNoReturn(e, inGenerator))
   | N.Array _
   | N.With _
   | N.AssignField _
@@ -308,7 +310,284 @@ fun checkNoReturn(posBody: N.Expr): void {
     void
   | N.DoWhile(_, _, body2)
   | N.While(_, _, body2) ->
-    checkNoReturn(body2)
+    checkNoReturn(body2, inGenerator)
+  }
+}
+
+/*****************************************************************************/
+/* Checks that a hybrid generator never returns after yielding on any path.  */
+/*****************************************************************************/
+
+private value class YieldPathState(
+  reachable: Bool,
+  firstYield: ?FileRange,
+) uses Equality {
+  static fun unreachable(): YieldPathState {
+    YieldPathState(false, None())
+  }
+
+  static fun initial(): YieldPathState {
+    YieldPathState(true, None())
+  }
+
+  fun join(other: YieldPathState): YieldPathState {
+    if (!this.reachable) return other;
+    if (!other.reachable) return this;
+    YieldPathState(
+      true,
+      this.firstYield match {
+      | Some _ -> this.firstYield
+      | None() -> other.firstYield
+      },
+    )
+  }
+}
+
+private mutable class LoopYieldPathState{
+  mutable breakState: YieldPathState = YieldPathState::unreachable(),
+  mutable continueState: YieldPathState = YieldPathState::unreachable(),
+}
+
+private fun checkYieldReturnDisjointBody(
+  acc: readonly Acc,
+  body: N.Expr_body,
+): void {
+  if (acc.yields.isSome() && acc.returns.isSome()) {
+    body match {
+    | N.Implemented(e) -> checkYieldReturnDisjoint(e)
+    | N.Abstract()
+    | N.Native() ->
+      void
+    }
+  }
+}
+
+private fun checkYieldReturnDisjoint(body: N.Expr): void {
+  _ = walkYieldReturnDisjoint(body, YieldPathState::initial(), None())
+}
+
+private fun walkOrderedExprs(
+  ordered: mutable Vector<N.Ordered_expr>,
+  state: YieldPathState,
+  loopState: ?mutable LoopYieldPathState,
+): YieldPathState {
+  ordered.sortBy(x ~> x.i0);
+  cur = state;
+  for (oe in ordered) {
+    !cur = walkYieldReturnDisjoint(oe.i1, cur, loopState)
+  };
+  cur
+}
+
+private fun walkCallArgs(
+  args: N.Call_args,
+  state: YieldPathState,
+  loopState: ?mutable LoopYieldPathState,
+): YieldPathState {
+  ordered = mutable Vector[];
+  args.each(oe -> ordered.push(oe));
+  walkOrderedExprs(ordered, state, loopState)
+}
+
+private fun walkYieldReturnDisjoint(
+  posExpr: N.Expr,
+  state: YieldPathState,
+  loopState: ?mutable LoopYieldPathState,
+): YieldPathState {
+  if (!state.reachable) return state;
+  (pos, e) = posExpr;
+  e match {
+  | N.Classname _
+  | N.Literal _
+  | N.Var _
+  | N.Lambda _
+  | N.Async _ ->
+    state
+  | N.Object(_, _, _, args) -> walkCallArgs(args, state, loopState)
+  | N.TemplateLiteral(args) -> walkCallArgs(args, state, loopState)
+  | N.Call(_, base, _, args) ->
+    s1 = walkYieldReturnDisjoint(base, state, loopState);
+    walkCallArgs(args, s1, loopState)
+  | N.ArrayGet(base, args) ->
+    s1 = walkYieldReturnDisjoint(base, state, loopState);
+    walkCallArgs(args, s1, loopState)
+  | N.Seq(left, right) ->
+    s1 = walkYieldReturnDisjoint(left, state, loopState);
+    walkYieldReturnDisjoint(right, s1, loopState)
+  | N.Bind(_, rhs, cont) ->
+    s1 = walkYieldReturnDisjoint(rhs, state, loopState);
+    walkYieldReturnDisjoint(cont, s1, loopState)
+  | N.If(cond, t, f) ->
+    sCond = walkYieldReturnDisjoint(cond, state, loopState);
+    sT = walkYieldReturnDisjoint(t, sCond, loopState);
+    sF = walkYieldReturnDisjoint(f, sCond, loopState);
+    sT.join(sF)
+  | N.Annotated(inner, _)
+  | N.Assign(_, inner)
+  | N.Dot(inner, _)
+  | N.StaticDot(inner, _)
+  | N.Unop(_, inner)
+  | N.Is(inner, _)
+  | N.As(inner, _)
+  | N.Await(inner) ->
+    walkYieldReturnDisjoint(inner, state, loopState)
+  | N.Pipe(left, right) ->
+    s1 = walkYieldReturnDisjoint(left, state, loopState);
+    walkYieldReturnDisjoint(right, s1, loopState)
+  | N.Binop(op, left, right) ->
+    sL = walkYieldReturnDisjoint(left, state, loopState);
+    sR = walkYieldReturnDisjoint(right, sL, loopState);
+    op.i1 match {
+    | N.Ampamp()
+    | N.Barbar() ->
+      sL.join(sR)
+    | _ -> sR
+    }
+  | N.AssignField(base, _, rhs) ->
+    s1 = walkYieldReturnDisjoint(base, state, loopState);
+    walkYieldReturnDisjoint(rhs, s1, loopState)
+  | N.Array(_, _, args) ->
+    cur = state;
+    for (arg in args) {
+      !cur = walkYieldReturnDisjoint(arg, cur, loopState)
+    };
+    cur
+  | N.With(base, updates) ->
+    s1 = walkYieldReturnDisjoint(base, state, loopState);
+    ordered = mutable Vector[];
+    updates.each((_, oe) -> ordered.push(oe));
+    walkOrderedExprs(ordered, s1, loopState)
+  | N.Match(scrutinee, branches) ->
+    sGuard = walkYieldReturnDisjoint(scrutinee, state, loopState);
+    sOut = YieldPathState::unreachable();
+    for (branch in branches) {
+      (_, guardOpt, action) = branch;
+      sCur = guardOpt match {
+      | Some(g) -> walkYieldReturnDisjoint(g, sGuard, loopState)
+      | None() -> sGuard
+      };
+      !sGuard = sCur;
+      sAct = walkYieldReturnDisjoint(action, sCur, loopState);
+      !sOut = sOut.join(sAct)
+    };
+    sOut
+  | N.Try(tryBody, branchesOpt, finOpt, _, _, _) ->
+    sBody = walkYieldReturnDisjoint(tryBody, state, loopState);
+    sOut = sBody;
+    branchesOpt match {
+    | Some(branches) ->
+      sGuard = state.join(sBody);
+      for (branch in branches) {
+        (_, guardOpt, action) = branch;
+        sCur = guardOpt match {
+        | Some(g) -> walkYieldReturnDisjoint(g, sGuard, loopState)
+        | None() -> sGuard
+        };
+        !sGuard = sCur;
+        sAct = walkYieldReturnDisjoint(action, sCur, loopState);
+        !sOut = sOut.join(sAct)
+      }
+    | None() -> void
+    };
+    finOpt match {
+    | Some(fin) -> walkYieldReturnDisjoint(fin, sOut, loopState)
+    | None() -> sOut
+    }
+  | N.Concurrent(exprs) ->
+    cur = state;
+    for (item in exprs) {
+      !cur = walkYieldReturnDisjoint(item, cur, loopState)
+    };
+    cur
+  | N.Return(retExpr) ->
+    s1 = walkYieldReturnDisjoint(retExpr, state, loopState);
+    if (s1.reachable) {
+      s1.firstYield match {
+      | Some(yieldPos) ->
+        SkipError.errorl(
+          List[
+            (pos, "Cannot return after yielding on the same execution path."),
+            (yieldPos, "Previous 'yield' occurs here"),
+          ],
+        )
+      | None() -> void
+      }
+    };
+    YieldPathState::unreachable()
+  | N.Yield(yieldExpr) ->
+    s1 = walkYieldReturnDisjoint(yieldExpr, state, loopState);
+    if (!s1.reachable) {
+      s1
+    } else {
+      YieldPathState(
+        true,
+        s1.firstYield match {
+        | Some _ -> s1.firstYield
+        | None() -> Some(pos)
+        },
+      )
+    }
+  | N.YieldBreak() -> YieldPathState::unreachable()
+  | N.Throw(throwExpr) ->
+    _ = walkYieldReturnDisjoint(throwExpr, state, loopState);
+    YieldPathState::unreachable()
+  | N.Break(breakExpr) ->
+    s1 = walkYieldReturnDisjoint(breakExpr, state, loopState);
+    loopState match {
+    | Some(ls) -> ls.!breakState = ls.breakState.join(s1)
+    | None() -> void
+    };
+    YieldPathState::unreachable()
+  | N.Continue() ->
+    loopState match {
+    | Some(ls) -> ls.!continueState = ls.continueState.join(state)
+    | None() -> void
+    };
+    YieldPathState::unreachable()
+  | N.Loop(loopBody) ->
+    inner = mutable LoopYieldPathState{};
+    s1 = walkYieldReturnDisjoint(loopBody, state, Some(inner));
+    header2 = state.join(s1).join(inner.continueState);
+    if (header2 != state) {
+      _ = walkYieldReturnDisjoint(loopBody, header2, Some(inner))
+    };
+    inner.breakState
+  | N.While(cond, loopBody, withoutBreak) ->
+    inner = mutable LoopYieldPathState{};
+    sCond1 = walkYieldReturnDisjoint(cond, state, Some(inner));
+    sBody1 = walkYieldReturnDisjoint(loopBody, sCond1, Some(inner));
+    header2 = state.join(sBody1).join(inner.continueState);
+    sCond = if (header2 != state) {
+      sCond2 = walkYieldReturnDisjoint(cond, header2, Some(inner));
+      _ = walkYieldReturnDisjoint(loopBody, sCond2, Some(inner));
+      sCond1.join(sCond2)
+    } else {
+      sCond1
+    };
+    sElse = walkYieldReturnDisjoint(withoutBreak, sCond, loopState);
+    sElse.join(inner.breakState)
+  | N.DoWhile(loopBody, cond, withoutBreak) ->
+    inner = mutable LoopYieldPathState{};
+    sBody1 = walkYieldReturnDisjoint(loopBody, state, Some(inner));
+    sCond1 = walkYieldReturnDisjoint(
+      cond,
+      sBody1.join(inner.continueState),
+      Some(inner),
+    );
+    header2 = state.join(sCond1);
+    sCond = if (header2 != state) {
+      sBody2 = walkYieldReturnDisjoint(loopBody, header2, Some(inner));
+      sCond2 = walkYieldReturnDisjoint(
+        cond,
+        sBody2.join(inner.continueState),
+        Some(inner),
+      );
+      sCond1.join(sCond2)
+    } else {
+      sCond1
+    };
+    sElse = walkYieldReturnDisjoint(withoutBreak, sCond, loopState);
+    sElse.join(inner.breakState)
   }
 }
 
@@ -1536,33 +1815,17 @@ mutable class Acc{
   mutable returns: ?FileRange = None(),
   mutable yields: ?FileRange = None(),
 } {
-  private readonly fun badReturn(
-    returnPos: FileRange,
-    yieldPos: FileRange,
-  ): void {
-    SkipError.errorl(
-      List[
-        (yieldPos, "Cannot both yield and return in the same function."),
-        (returnPos, "To return from a generator use 'yield break'"),
-      ],
-    )
-  }
-
   // Record that the current function uses "yield" or "yield break".
   mutable fun setYields(yieldPos: FileRange): void {
-    (this.returns, this.yields) match {
-    | (_, Some _) -> void
-    | (Some(returnPos), _) -> this.badReturn(returnPos, yieldPos)
-    | _ -> this.!yields = Some(yieldPos)
+    if (this.yields.isNone()) {
+      this.!yields = Some(yieldPos)
     }
   }
 
   // Record that the current function uses "return".
   mutable fun setReturns(returnPos: FileRange): void {
-    (this.returns, this.yields) match {
-    | (Some _, _) -> void
-    | (_, Some(yieldPos)) -> this.badReturn(returnPos, yieldPos)
-    | _ -> this.!returns = Some(returnPos)
+    if (this.returns.isNone()) {
+      this.!returns = Some(returnPos)
     }
   }
 }
@@ -2136,7 +2399,8 @@ fun method_def(
       "ICE multiple mutually exclusive method modifiers in Naming",
     )
   };
-  checkNoReturnBody(body);
+  checkNoReturnBody(body, acc.yields.isSome());
+  checkYieldReturnDisjointBody(acc, body);
   N.Method_def{
     visibility => visibility(met.visibility),
     annotations => met.annotations,
@@ -2511,7 +2775,8 @@ fun fun_def(
     fd.native_,
     fd.body.map(x -> x(context)),
   );
-  checkNoReturnBody(body);
+  checkNoReturnBody(body, acc.yields.isSome());
+  checkYieldReturnDisjointBody(acc, body);
 
   result = N.Fun_def{
     native_ => fd.native_,
@@ -4514,6 +4779,9 @@ fun lambda(
   nparams1 = lambda_parameters(context, acc, env, nparams);
   env1 = env with {in_async => None()};
   e1 = expr(context, acc, env1, e);
+  if (acc.yields.isSome() && acc.returns.isSome()) {
+    checkYieldReturnDisjoint(e1)
+  };
   e2 = if (acc.yields.isSome()) appendYieldBreak(e1) else e1;
   N.Lambda(mods1, nparams1, SortedMap[], e2, acc.yields);
 }

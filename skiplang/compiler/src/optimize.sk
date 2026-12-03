@@ -928,17 +928,15 @@ private fun makeWorkFile(
     findDirectDependencies(current, keep, env, classReader);
     getDeps(current).each(keep);
     current.coroutineInfo match {
-    | Some(UnfinishedCoroutine _) ->
-      for (typ in current.funType.returnType) {
-        _ = typ.forEachTclass(tc -> {
-          keep(
-            env
-              .getSClass(tc.sclassID)
-              .getMethod("next", MethodSuperpositionID::empty, current.pos),
-          );
-          true
-        })
-      }
+    | Some(UnfinishedCoroutine{coroutineType}) ->
+      _ = coroutineType.forEachTclass(tc -> {
+        keep(
+          env
+            .getSClass(tc.sclassID)
+            .getMethod("next", MethodSuperpositionID::empty, current.pos),
+        );
+        true
+      })
     | _ -> void
     };
     for (block in current.blocks) {
