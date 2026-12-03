@@ -184,7 +184,6 @@ fun checkAnnotationNames(annotations: SSet, pos: FileRange): void {
     "@no_alloc",
     "@no_gc",
     "@no_inline",
-    "@no_return",
     "@no_throw",
     "@synonym",
     "@wasm_export",
@@ -328,13 +327,12 @@ base class Callable_def{
     }
   }
 
-  /* The contract annotations (@no_alloc/@may_alloc/@alloc, @no_throw,
-   * @no_return) are only read on native functions, where there is no body to
-   * derive them from. On a function with a body they are silently ignored, so
-   * reject them rather than let them imply a contract nothing honours.
-   * @cpp_extern/@cpp_runtime functions with a fallback body count as native
-   * here: the native backend replaces the body and the contract applies
-   * there. */
+  /* The contract annotations (@no_alloc/@may_alloc/@alloc, @no_throw) are only
+   * read on native functions, where there is no body to derive them from. On a
+   * function with a body they are silently ignored, so reject them rather than
+   * let them imply a contract nothing honours. @cpp_extern/@cpp_runtime
+   * functions with a fallback body count as native here: the native backend
+   * replaces the body and the contract applies there. */
   fun checkNoDeadContract(): void {
     if (this.hasBody() && !this.isNativeKind()) {
       for (annotation in this.annotations) {
@@ -342,8 +340,7 @@ base class Callable_def{
           annotation == "@no_alloc" ||
           annotation == "@may_alloc" ||
           annotation.startsWith(`@alloc("`) ||
-          annotation == "@no_throw" ||
-          annotation == "@no_return"
+          annotation == "@no_throw"
         ) {
           SkipError.error(
             this.name.i0,
