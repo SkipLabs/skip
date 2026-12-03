@@ -1,0 +1,167 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module ConcatTest;
+
+private base class BaseItem uses Equality, Show {
+  fun toString(): String;
+}
+
+private class SubA(x: Int) extends BaseItem {
+  fun toString(): String {
+    `A(${this.x})`
+  }
+}
+
+private class SubB(s: String) extends BaseItem {
+  fun toString(): String {
+    `B(${this.s})`
+  }
+}
+
+private fun genUnknownSize(xs: Array<Int>): mutable Iterator<Int> {
+  for (x in xs) yield x
+}
+
+@test
+fun testIteratorConcatBasic(): void {
+  a = Array[1, 2].values();
+  b = Array[3, 4, 5].values();
+  T.expectEq(a.concat(b).collect(Array), Array[1, 2, 3, 4, 5]);
+}
+
+@test
+fun testIteratorConcatEmpty(): void {
+  empty1: Array<Int> = Array[];
+  empty2: Array<Int> = Array[];
+  T.expectEq(empty1.values().concat(empty2.values()).collect(Array), Array[]);
+  T.expectEq(
+    empty1.values().concat(Array[1, 2].values()).collect(Array),
+    Array[1, 2],
+  );
+  T.expectEq(
+    Array[1, 2].values().concat(empty2.values()).collect(Array),
+    Array[1, 2],
+  );
+}
+
+@test
+fun testIteratorConcatChained(): void {
+  it = Array[1].values().concat(Array[2, 3].values()).concat(Array[4].values());
+  T.expectEq(it.sizeHint(), Some(4));
+  T.expectEq(it.collect(Array), Array[1, 2, 3, 4]);
+}
+
+@test
+fun testIteratorConcatSizeHint(): void {
+  it = Array[1, 2].values().concat(Array[3, 4, 5].values());
+  T.expectEq(it.sizeHint(), Some(5));
+  T.expectEq(it.next(), Some(1));
+  T.expectEq(it.sizeHint(), Some(4));
+  T.expectEq(it.next(), Some(2));
+  T.expectEq(it.sizeHint(), Some(3));
+  T.expectEq(it.next(), Some(3));
+  T.expectEq(it.sizeHint(), Some(2));
+  T.expectEq(it.next(), Some(4));
+  T.expectEq(it.next(), Some(5));
+  T.expectEq(it.sizeHint(), Some(0));
+  T.expectEq(it.next(), None());
+  T.expectEq(it.sizeHint(), Some(0));
+
+  // Partial sizeHint when one side is unknown.
+  itLeftUnknown = genUnknownSize(Array[1, 2]).concat(Array[3, 4, 5].values());
+  T.expectEq(itLeftUnknown.sizeHint(), Some(3));
+  T.expectEq(itLeftUnknown.collect(Array), Array[1, 2, 3, 4, 5]);
+
+  itRightUnknown = Array[1, 2].values().concat(genUnknownSize(Array[3, 4, 5]));
+  T.expectEq(itRightUnknown.sizeHint(), Some(2));
+  T.expectEq(itRightUnknown.collect(Array), Array[1, 2, 3, 4, 5]);
+
+  itBothUnknown = genUnknownSize(Array[1]).concat(genUnknownSize(Array[2]));
+  T.expectEq(itBothUnknown.sizeHint(), None());
+  T.expectEq(itBothUnknown.collect(Array), Array[1, 2]);
+}
+
+@test
+fun testIteratorConcatEach(): void {
+  it = Array[1, 2].values().concat(Array[3, 4].values());
+  T.expectEq(it.next(), Some(1));
+  out = mutable Vector[];
+  it.each(out.push);
+  T.expectEq(out.toArray(), Array[2, 3, 4]);
+  T.expectEq(it.sizeHint(), Some(0));
+  T.expectEq(it.next(), None());
+}
+
+@test
+fun testIteratorConcatSubtypes(): void {
+  a: mutable Iterator<BaseItem> = Array<BaseItem>[SubA(1), SubA(2)].values();
+  b: mutable Iterator<BaseItem> = Array<BaseItem>[SubB("x")].values();
+  combined: mutable Iterator<BaseItem> = a.concat(b);
+  T.expectEq(combined.sizeHint(), Some(3));
+  T.expectEq(
+    combined.map(x -> x.toString()).collect(Array),
+    Array["A(1)", "A(2)", "B(x)"],
+  );
+}
+
+@test
+fun testIteratorConcatAll(): void {
+  empty: Array<mutable Iterator<Int>> = Array[];
+  itEmpty = Iterator::concatAll(empty);
+  T.expectEq(itEmpty.sizeHint(), Some(0));
+  T.expectEq(itEmpty.collect(Array), Array[]);
+
+  it = Iterator::concatAll(
+    mutable Array[
+      Array[1, 2].values(),
+      Array<Int>[].values(),
+      Array[3].values(),
+      Array[4, 5].values(),
+    ],
+  );
+  T.expectEq(it.sizeHint(), Some(5));
+  T.expectEq(it.next(), Some(1));
+  T.expectEq(it.sizeHint(), Some(4));
+  out = mutable Vector[];
+  it.each(out.push);
+  T.expectEq(out.toArray(), Array[2, 3, 4, 5]);
+  T.expectEq(it.sizeHint(), Some(0));
+  T.expectEq(it.next(), None());
+
+  itUnknown = Iterator::concatAll(
+    mutable Array[genUnknownSize(Array[1]), genUnknownSize(Array[2, 3])],
+  );
+  T.expectEq(itUnknown.sizeHint(), None());
+  T.expectEq(itUnknown.collect(Array), Array[1, 2, 3]);
+
+  itMixed = Iterator::concatAll(
+    mutable Array[genUnknownSize(Array[1]), Array[2, 3].values()],
+  );
+  T.expectEq(itMixed.sizeHint(), Some(2));
+  T.expectEq(itMixed.collect(Array), Array[1, 2, 3]);
+}
+
+@test
+fun testArrayConcatSequence(): void {
+  a = Array[1, 2];
+  T.expectEq(a.concat(Array[3, 4]), Array[1, 2, 3, 4]);
+  T.expectEq(a.concat(Vector[3, 4]), Array[1, 2, 3, 4]);
+  mv = mutable Vector[3, 4];
+  T.expectEq(a.concat(mv), Array[1, 2, 3, 4]);
+  T.expectEq(a.concat(Range(3, 6)), Array[1, 2, 3, 4, 5]);
+  T.expectEq(a.concat(List[3, 4]), Array[1, 2, 3, 4]);
+  T.expectEq(a.concat(Array<Int>[]), Array[1, 2]);
+  T.expectEq(Array<Int>[].concat(Vector[1, 2]), Array[1, 2]);
+
+  subArr: Array<BaseItem> = Array[SubA(1)].concat(Vector[SubB("x")]);
+  T.expectEq(subArr.map(x -> x.toString()), Array["A(1)", "B(x)"]);
+}
+
+module end;

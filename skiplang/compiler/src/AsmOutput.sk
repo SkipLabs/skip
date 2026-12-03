@@ -552,7 +552,9 @@ mutable private base class AsmDefBuilder{
     def = AsmDef{
       id => this.id,
       text => this.text.toString(),
-      refs => this.refs.toArray().concat(this.declarationRefs.toArray()),
+      refs => this.refs.values()
+        .concat(this.declarationRefs.values())
+        .collect(Array),
       debug => this.debug.toArray(),
       numDefinitionRefs => this.refs.size(),
       canShare => this.canShare,

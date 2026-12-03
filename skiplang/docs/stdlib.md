@@ -108,8 +108,8 @@ value class Point(x: Int, y: Int) uses Orderable, Hashable, Show {
 ### `Iterator<+T>` & `Sequence<+T>`
 
 - **`mutable base class Iterator<+T>`**:
-  - Core: `next(): ?T`, `sizeHint(): ?Int`, `collect(Concrete<C>)`, `toArray(): Array<T>`.
-  - Lazy combinators: `map`, `flatMap`, `flatten`, `concat`, `filter`, `filterNone`, `filterMap`, `unique`, `zip`, `zipLongest`, `zipWith`, `zipSorted`, `zipSortedBy`, `drop`, `dropWhile`, `take`, `takeWhile`, `enumerated()`.
+  - Core: `next(): ?T`, `sizeHint(): ?Int`, `collect(Concrete<C>)`, `toArray(): Array<T>`, `Iterator::concatAll(readonly Array<mutable Iterator<T>>)`.
+  - Lazy combinators: `map`, `flatMap`, `flatten`, `concat` (`ConcatIterator`, preserves `sizeHint` & `each`), `filter`, `filterNone`, `filterMap`, `unique`, `zip`, `zipLongest`, `zipWith`, `zipSorted`, `zipSortedBy`, `drop`, `dropWhile`, `take`, `takeWhile`, `enumerated()`.
   - Consumers: `each`, `eachWithIndex`, `find`, `findMap`, `all`, `any`, `reduce(f, init)`, `min{default}`.
 - **`mutable base class Sequence<+T> uses IntoIterator<T>`**:
   - Provides `size()`, `isEmpty()`, `values()`, `collect(C)`, `toArray()`, `map`, `mapWithIndex`, `mapAcc`, `flatMap`, `filter`, `filterNone`, `zip`, `zipWith`, `unzip`, `reversed`, `sorted`, `sortedBy`, `isSorted`, `find`, `findMap`, `findIndex`, `all`, `any`, `reduce`, `sumInt`, `sumFloat`, `min`, `minBy`, `max`, `maxBy`, `join`, `first`.
@@ -118,7 +118,7 @@ value class Point(x: Int, y: Int) uses Orderable, Hashable, Show {
 
 | Collection | Ordering / Backing | Complexity | Mutable & Conversion Notes |
 | --- | --- | --- | --- |
-| `Array<+T>` | Fixed contiguous array | O(1) index; O(n) `clone`/`chill`/`append` | `Array[1, 2]`, `mutable Array::mfill(n, v)`, `Array::fillBy(n, i -> ...)`. Extends `Sequence<T>` (not `IndexedSequence`). Has `zip`, `slice` (supports negative indices), `sort`/`sortBy`, `parallelMap`. |
+| `Array<+T>` | Fixed contiguous array | O(1) index; O(n) `clone`/`chill`/`append` | `Array[1, 2]`, `mutable Array::mfill(n, v)`, `Array::fillBy(n, i -> ...)`. Extends `Sequence<T>` (not `IndexedSequence`). Has `concat` (accepts any `readonly Sequence`), `zip`, `slice` (supports negative indices), `sort`/`sortBy`, `parallelMap`. |
 | `Vector<+T>` | Growable contiguous array | O(1) index, amort. O(1) `push`/`pop`; O(n) `insert`/`delete` | `Vector[1, 2]`, `mutable Vector[]`. `MutableIndexedSequence`, `FromIterator`. Fail-fast iterator check (`ContainerChanged`). Prefer for building sequences, then `.chill()` or `.collect(Array)`. |
 | `Map<+K, +V>` | Insertion-ordered Robin Hood hash table (`K: Hashable & Equality`) | O(1) lookup/update/amort. insert | `Map["a" => 1]`, `mutable Map[]`. `MutableKeyedSequence`, `FromIterator<(K, V)>`. Methods: `get`/`[k]`, `maybeGet`, `set`/`![k] = v`, `add` (throws `Duplicate`), `maybeSet`, `getOrAdd`, `setWith`, `remove`, `maybeRemove`, `items()`, `keys()`, `values()`. |
 | `UnorderedMap<+K, +V>` | Unordered Robin Hood hash table | O(1) lookup/update/amort. insert (faster & smaller than `Map`) | Same `MutableKeyedSequence` API as `Map`. |

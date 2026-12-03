@@ -75,10 +75,14 @@ fun wasmExportArgs(
   exports: Array<String>,
   exportedAsFunctions: UnorderedMap<String, String>,
 ): Array<String> {
-  SortedSet::createFromItems(
-    exports
-      .concat(exportedAsFunctions.values().collect(Array))
-      .concat(wasmRuntimeExports),
+  SortedSet::createFromIterator(
+    Iterator::concatAll(
+      mutable Array[
+        exports.values(),
+        exportedAsFunctions.values(),
+        wasmRuntimeExports.values(),
+      ],
+    ),
   )
     .toArray()
     .map(x -> `-export=${x}`)

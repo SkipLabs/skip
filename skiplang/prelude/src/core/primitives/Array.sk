@@ -471,12 +471,30 @@ mutable native class .Array<+T>
     unsafe_chill_trust_me(result)
   }
 
-  readonly fun concat<T2>[T: T2](other: Array<T2>): Array<T2> {
+  readonly fun concat<U>[T: U](second: readonly Sequence<U>): Array<U> {
     n = this.size();
-    m = other.size();
-    (static : Concrete<Array<T2>>)::fillBy(n + m, i ->
-      if (i < n) (this : readonly Array<T2>)[i] else other[i - n]
-    )
+    m = second.size();
+    second match {
+    | other @ Array _ ->
+      (static : Concrete<Array<U>>)::fillBy(n + m, i ->
+        if (i < n) {
+          (this : readonly Array<U>).unsafe_get(i)
+        } else {
+          other.unsafe_get(i - n)
+        }
+      )
+    | _ ->
+      iterator = second.values();
+      (static : Concrete<Array<U>>)::fillBy(n + m, i ->
+        if (i < n) {
+          (this : readonly Array<U>).unsafe_get(i)
+        } else {
+          iterator
+            .next()
+            .fromSome("Expected sequence values() to yield size() items")
+        }
+      )
+    }
   }
 
   readonly fun append<T2>[T: T2](elt: T2): Array<T2> {
