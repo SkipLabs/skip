@@ -1,0 +1,704 @@
+/**
+ * Generators of the new backend (LOWERING.md, section 6).
+ *
+ * The converter keeps a generator body as written: `yield` (GYield) in the
+ * middle of blocks, `yield break` (GYieldBreak) as a terminator. This module
+ * splits it, on the generic IR, into:
+ *
+ * - a ramp: the function itself, which allocates the generator object with
+ *   the parameters and returns it;
+ * - the `next` method of the generator class: the body, entered through a
+ *   switch on the resume state;
+ * - the fields of the generator class: the resume state, the parameters, and
+ *   every value live across a `yield`.
+ *
+ * Everything is a pure function of the generic body: the class, the ramp and
+ * `next` each recompute the same plan, so no phase depends on another one's
+ * output, and a body edit invalidates the three of them only.
+ *
+ * Resume states: 0 is the first call, 1 is done, 2 and up resume after the
+ * yields, in body order. Every call to `next` first stores "done", so an
+ * exception, the end of the body or a `yield break` leave the generator done;
+ * a `yield` stores its own resume state before returning.
+ *
+ * Values live across a yield are kept in fields: stored right after their
+ * definition, loaded before every use. The LocalVariable boxes of mutable
+ * variables (never captured: on the stack) become fields themselves, so a
+ * mutable variable of the body is a field of the generator, which is what
+ * the debug information describes (GDebugBind.field).
+ *
+ * Room for SkipLabs/skip#1468: `yield from` is a resume state that loops on
+ * the inner iterator before resuming; a `return` in a generator is another
+ * exit to the done state. Neither changes the structure.
+ */
+
+module alias O = ReactiveGIR;
+
+module ReactiveCoroutines;
+
+const kInitialState: Int = 0;
+const kDoneState: Int = 1;
+const kFirstYieldState: Int = 2;
+const kResumeStateField: String = "resumeState";
+const kGeneratorParamName: String = "generator";
+
+/*****************************************************************************/
+/* Operands. */
+/*****************************************************************************/
+
+// The operands of an instruction.
+fun operands(instr: O.GStmt): Array<O.GInstr> {
+  instr match {
+  | O.GCallBase{args} -> args
+  | O.GSetField{obj, value} -> Array[obj, value]
+  | O.GYield{value, none} -> Array[value, none]
+  | O.GDebugBind{value} -> Array[value]
+  | O.GCast{value} -> Array[value]
+  | O.GEArray{args} -> args
+  | O.GFreeze{obj} -> Array[obj]
+  | O.GGetConst _ -> Array[]
+  | O.GGetField{obj} -> Array[obj]
+  | O.GObject{args} -> args
+  | O.GWith{obj, fieldAssignments} ->
+    Array[obj].concat(fieldAssignments.map(p -> p.i1))
+  | O.GZeroExtend{value} -> Array[value]
+  | O.GIntSwitch{value} -> Array[value]
+  | O.GStringSwitch{value} -> Array[value]
+  | O.GIf{predicate} -> Array[predicate]
+  | O.GJump _ -> Array[]
+  | O.GLandingPad _ -> Array[]
+  | O.GReturn{value} -> Array[value]
+  | O.GThrow{exception} -> Array[exception]
+  | O.GTypeSwitch{value} -> Array[value]
+  | O.GUnreachable _ -> Array[]
+  | O.GYieldBreak{none} -> Array[none]
+  }
+}
+
+// The instruction with every operand replaced by `f(operand)`.
+fun mapOperands(instr: O.GStmt, f: O.GInstr -> O.GInstr): O.GStmt {
+  instr match {
+  | c @ O.GCallBase{args} -> c with {args => args.map(f)}
+  | s @ O.GSetField{obj, value} -> s with {obj => f(obj), value => f(value)}
+  | y @ O.GYield{value, none} -> y with {value => f(value), none => f(none)}
+  | d @ O.GDebugBind{value} -> d with {value => f(value)}
+  | c @ O.GCast{value} -> c with {value => f(value)}
+  | a @ O.GEArray{args} -> a with {args => args.map(f)}
+  | x @ O.GFreeze{obj} -> x with {obj => f(obj)}
+  | x @ O.GGetConst _ -> x
+  | g @ O.GGetField{obj} -> g with {obj => f(obj)}
+  | o @ O.GObject{args} -> o with {args => args.map(f)}
+  | w @ O.GWith{obj, fieldAssignments} ->
+    w with {
+      obj => f(obj),
+      fieldAssignments => fieldAssignments.map(p -> (p.i0, f(p.i1))),
+    }
+  | z @ O.GZeroExtend{value} -> z with {value => f(value)}
+  | s @ O.GIntSwitch{value} -> s with {value => f(value)}
+  | s @ O.GStringSwitch{value} -> s with {value => f(value)}
+  | i @ O.GIf{predicate} -> i with {predicate => f(predicate)}
+  | x @ O.GJump _ -> x
+  | x @ O.GLandingPad _ -> x
+  | r @ O.GReturn{value} -> r with {value => f(value)}
+  | t @ O.GThrow{exception} -> t with {exception => f(exception)}
+  | s @ O.GTypeSwitch{value} -> s with {value => f(value)}
+  | x @ O.GUnreachable _ -> x
+  | y @ O.GYieldBreak{none} -> y with {none => f(none)}
+  }
+}
+
+// The value an instruction defines, if any (void values excluded).
+fun definesValue(instr: O.GStmt): Bool {
+  instr match {
+  | O.GTypedStmt{typ} -> typ != O.gtVoid
+  | O.GLandingPad _ -> true
+  | _ -> false
+  }
+}
+
+fun valueId(instr: O.GInstr): ?Int {
+  instr match {
+  | x @ O.GNonConstantInstr _ -> Some(x.id.id)
+  | _ -> None()
+  }
+}
+
+/*****************************************************************************/
+/* Plan. */
+/*****************************************************************************/
+
+// Where each value of the body lives in the generator.
+class Plan(
+  // Fields of the generator class after resumeState, in order.
+  fields: Array<(String, O.GType)>,
+  // Value (parameter or instruction) -> field holding it.
+  spilled: UnorderedMap<Int, String>,
+  // LocalVariable box -> field holding the variable itself.
+  promoted: UnorderedMap<Int, String>,
+  // Boxes live across a yield that stay boxes: no longer on the stack.
+  heapBoxes: UnorderedSet<Int>,
+  // Void values live across a yield: nothing to keep.
+  voids: UnorderedSet<Int>,
+)
+
+fun blockMap(gf: O.GFunction): UnorderedMap<Int, O.GBlock> {
+  byId = mutable UnorderedMap<Int, O.GBlock>[];
+  for (blk in gf.blocks) byId.set(blk.id.id, blk);
+  byId.chill()
+}
+
+fun successors(blk: O.GBlock): Array<O.GBlockID> {
+  if (blk.instrs.isEmpty()) return Array[];
+  blk.instrs[blk.instrs.size() - 1].getSuccessors().default(Array[])
+}
+
+// The values live right after each yield: backward liveness on the body.
+fun liveAcrossYields(gf: O.GFunction): UnorderedSet<Int> {
+  byId = blockMap(gf);
+  liveIn = mutable UnorderedMap<Int, UnorderedSet<Int>>[];
+  for (blk in gf.blocks) liveIn.set(blk.id.id, UnorderedSet[]);
+  result = mutable UnorderedSet<Int>[];
+  changed = true;
+  while (changed) {
+    !changed = false;
+    for (blk in gf.blocks.reversed()) {
+      live = mutable UnorderedSet<Int>[];
+      for (s in successors(blk)) {
+        byId.maybeGet(s.id).each(_ -> live.extend(liveIn[s.id]))
+      };
+      for (instr in blk.instrs.reversed()) {
+        instr match {
+        | O.GYield _ -> result.extend(live)
+        | _ -> void
+        };
+        _ = live.maybeRemove(instr.id.id);
+        for (op in operands(instr)) valueId(op).each(live.insert)
+      };
+      if (live.size() != liveIn[blk.id.id].size()) {
+        !changed = true;
+        liveIn.set(blk.id.id, live.chill())
+      }
+    }
+  };
+  result.chill()
+}
+
+// A field name, unique in the class, from the value's source name.
+fun fieldName(instr: O.GNonConstantInstr): String {
+  base = O.sourceVariableName(instr.prettyName).default(
+    if (instr.prettyName.isEmpty()) "v" else instr.prettyName,
+  );
+  `${base}!${instr.id.id}`
+}
+
+// Whether every use of box `id` reads, writes or describes its value.
+fun boxOnlyAccessed(gf: O.GFunction, id: Int): Bool {
+  for (blk in gf.blocks) {
+    for (instr in blk.instrs) {
+      ok = instr match {
+      | O.GGetField{obj, field} if (valueId(obj) == Some(id)) ->
+        field == "value"
+      | O.GSetField{obj, field, value} if (valueId(obj) == Some(id)) ->
+        field == "value" && valueId(value) != Some(id)
+      | d @ O.GDebugBind{value} if (valueId(value) == Some(id)) -> d.byRef
+      | other -> !operands(other).any(x -> valueId(x) == Some(id))
+      };
+      if (!ok) return false
+    }
+  };
+  true
+}
+
+fun plan(gf: O.GFunction): Plan {
+  live = liveAcrossYields(gf);
+  fields = mutable Vector<(String, O.GType)>[];
+  spilled = mutable UnorderedMap<Int, String>[];
+  promoted = mutable UnorderedMap<Int, String>[];
+  heapBoxes = mutable UnorderedSet<Int>[];
+  voids = mutable UnorderedSet<Int>[];
+  // Parameters are always fields: the ramp stores them.
+  for (p in gf.params) {
+    if (p.typ == O.gtVoid) voids.insert(p.id.id) else {
+      name = fieldName(p);
+      fields.push((name, p.typ));
+      spilled.set(p.id.id, name)
+    }
+  };
+  for (blk in gf.blocks) {
+    for (instr in blk.instrs) {
+      id = instr.id.id;
+      if (!live.contains(id)) continue;
+      instr match {
+      | O.GTypedStmt{typ} if (typ == O.gtVoid) -> voids.insert(id)
+      | box @ O.GObject{onStack} if (onStack) ->
+        varType = box.typ match {
+        | O.GTapply(_, _, targs) if (targs.size() == 1) -> Some(targs[0])
+        | _ -> None()
+        };
+        varType match {
+        | Some(t) if (t != O.gtAny && boxOnlyAccessed(gf, id)) ->
+          name = fieldName(box);
+          fields.push((name, t));
+          promoted.set(id, name)
+        | _ ->
+          heapBoxes.insert(id);
+          name = fieldName(box);
+          fields.push((name, box.typ));
+          spilled.set(id, name)
+        }
+      | x @ O.GTypedStmt _ ->
+        name = fieldName(x);
+        fields.push((name, x.typ));
+        spilled.set(id, name)
+      | x @ O.GLandingPad _ ->
+        name = fieldName(x);
+        fields.push((name, O.gtException));
+        spilled.set(id, name)
+      | _ -> void
+      }
+    }
+  };
+  Plan(
+    fields.toArray(),
+    spilled.chill(),
+    promoted.chill(),
+    heapBoxes.chill(),
+    voids.chill(),
+  )
+}
+
+/*****************************************************************************/
+/* Generator class and ramp. */
+/*****************************************************************************/
+
+// The class fields: the resume state, then the plan's fields.
+fun classFields(gf: O.GFunction): Array<O.GField> {
+  pos = gf.funInfo.pos;
+  all = mutable Vector<(String, O.GType)>[(kResumeStateField, O.gtInt16)];
+  all.extend(plan(gf).fields);
+  all.toArray().mapWithIndex((i, p) ->
+    O.GField{name => p.i0, typ => p.i1, isAssignable => true, index => i, pos}
+  )
+}
+
+// The type yielded by a generator body (whose return type is its class).
+fun yieldedType(gf: O.GFunction): O.GType {
+  gf.funInfo.funType.returnType match {
+  | O.GTapply(O.GeneratorLazyGClass _, _, targs) if (!targs.isEmpty()) ->
+    targs[0]
+  | t -> gf.funInfo.die(`Expected a generator return type, got ${t}`)
+  }
+}
+
+fun isGeneratorBody(gf: O.GFunction): Bool {
+  gf.funInfo.isGenerator &&
+    (gf.funInfo.funType.returnType match {
+    | O.GTapply(O.GeneratorLazyGClass _, _, _) -> true
+    | _ -> false
+    })
+}
+
+// The ramp: allocates the generator with the parameters, in state 0.
+fun ramp(gf: O.GFunction): O.GFunction {
+  if (!gf.hasImplementation()) return gf;
+  pos = gf.funInfo.pos;
+  p = plan(gf);
+  byField = mutable UnorderedMap<String, O.GInstr>[];
+  for (param in gf.params) {
+    p.spilled.maybeGet(param.id.id).each(f -> byField.set(f, param))
+  };
+  nextId = gf.params.size();
+  args = mutable Vector<O.GInstr>[
+    O.GConstantInt{value => kInitialState, typ => O.gtInt16},
+  ];
+  for (f in p.fields) {
+    args.push(byField.maybeGet(f.i0).default(O.GConstantZero{typ => f.i1}))
+  };
+  obj = O.GObject{
+    id => O.GInstrID(nextId),
+    typ => gf.funInfo.funType.returnType,
+    pos,
+    args => args.toArray(),
+    forceCanInstantiate => true,
+    prettyName => kGeneratorParamName,
+  };
+  ret = O.GReturn{id => O.GInstrID(nextId + 1), pos, value => obj};
+  O.GFunction{
+    funInfo => gf.funInfo with {isGenerator => false},
+    params => gf.params,
+    blocks => Array[
+      O.GBlock{
+        id => O.GBlockID(0),
+        pos,
+        instrs => Vector[obj, ret],
+        prettyName => "entry",
+      },
+    ],
+  }
+}
+
+/*****************************************************************************/
+/* The next method. */
+/*****************************************************************************/
+
+mutable class NextBuilder(
+  gen: O.GFunParam,
+  p: Plan,
+  mutable nextId: Int,
+  mutable nextBlock: Int,
+  scopes: mutable Vector<Int>,
+  blocks: mutable Vector<O.GBlock> = mutable Vector[],
+  mutable current: mutable Vector<O.GStmt> = mutable Vector[],
+  mutable currentId: O.GBlockID = O.GBlockID(-1),
+  mutable currentPos: FileRange = FileRange.none,
+  mutable currentName: String = "",
+  mutable scope: Int = 0,
+) {
+  mutable fun freshId(): O.GInstrID {
+    id = this.nextId;
+    this.!nextId = id + 1;
+    while (this.scopes.size() <= id) this.scopes.push(0);
+    this.scopes.set(id, this.scope);
+    O.GInstrID(id)
+  }
+
+  mutable fun freshBlock(): O.GBlockID {
+    id = this.nextBlock;
+    this.!nextBlock = id + 1;
+    O.GBlockID(id)
+  }
+
+  mutable fun start(id: O.GBlockID, pos: FileRange, name: String): void {
+    this.!current = mutable Vector[];
+    this.!currentId = id;
+    this.!currentPos = pos;
+    this.!currentName = name
+  }
+
+  mutable fun finish(): void {
+    this.blocks.push(
+      O.GBlock{
+        id => this.currentId,
+        pos => this.currentPos,
+        instrs => this.current.chill(),
+        prettyName => this.currentName,
+      },
+    )
+  }
+
+  mutable fun push(instr: O.GStmt): void {
+    this.current.push(instr)
+  }
+
+  mutable fun store(field: String, value: O.GInstr, pos: FileRange): void {
+    this.push(
+      O.GSetField{id => this.freshId(), pos, obj => this.gen, field, value},
+    )
+  }
+
+  mutable fun load(field: String, typ: O.GType, pos: FileRange): O.GInstr {
+    l = O.GGetField{
+      id => this.freshId(),
+      typ,
+      pos,
+      obj => this.gen,
+      field,
+      prettyName => field,
+    };
+    this.push(l);
+    l
+  }
+
+  // The operand as seen from here: kept values are loaded from their field.
+  mutable fun operand(x: O.GInstr, pos: FileRange): O.GInstr {
+    x match {
+    | v @ O.GNonConstantInstr _ ->
+      id = v.id.id;
+      if (this.p.voids.contains(id)) {
+        O.GConstantVoid{}
+      } else {
+        this.p.spilled.maybeGet(id) match {
+        | Some(field) -> this.load(field, v.getType(), pos)
+        | None() -> x
+        }
+      }
+    | _ -> x
+    }
+  }
+
+  readonly fun promotedField(x: O.GInstr): ?String {
+    valueId(x).flatMap(id -> this.p.promoted.maybeGet(id))
+  }
+
+  // The rewritten instruction: promoted boxes become fields, kept values are
+  // loaded, then stored right after their definition.
+  mutable fun rewrite(instr: O.GStmt): void {
+    pos = instr.pos;
+    id = instr.id.id;
+    // Operations on a promoted box are operations on its field.
+    boxField = instr match {
+    | O.GGetField{obj} -> this.promotedField(obj)
+    | O.GSetField{obj} -> this.promotedField(obj)
+    | O.GDebugBind{value} -> this.promotedField(value)
+    | _ -> None()
+    };
+    spilledBind = instr match {
+    | O.GDebugBind{value, byRef} if (!byRef) ->
+      valueId(value).flatMap(v -> this.p.spilled.maybeGet(v))
+    | _ -> None()
+    };
+    if (this.p.promoted.containsKey(id)) {
+      instr match {
+      | O.GObject{args} ->
+        this.store(this.p.promoted[id], this.operand(args[0], pos), pos)
+      | _ -> invariant_violation("Promoted box is not an object")
+      }
+    } else if (boxField.isSome()) {
+      field = boxField.fromSome();
+      instr match {
+      | g @ O.GGetField _ ->
+        rewritten = g with {obj => this.gen, field};
+        this.push(rewritten);
+        this.p.spilled.maybeGet(id).each(sf -> this.store(sf, rewritten, pos))
+      | st @ O.GSetField{value} ->
+        this.push(
+          st with {obj => this.gen, field, value => this.operand(value, pos)},
+        )
+      | d @ O.GDebugBind _ -> this.push(d with {value => this.gen, field})
+      | _ -> invariant_violation("Unexpected use of a promoted box")
+      }
+    } else if (spilledBind.isSome()) {
+      // The variable lives in its field from now on.
+      instr match {
+      | d @ O.GDebugBind _ ->
+        this.push(
+          d with {
+            value => this.gen,
+            byRef => true,
+            field => spilledBind.fromSome(),
+          },
+        )
+      | _ -> invariant_violation("Unexpected spilled binding")
+      }
+    } else {
+      mapped = mapOperands(instr, x -> this.operand(x, pos));
+      if (this.p.heapBoxes.contains(id)) {
+        mapped match {
+        | o @ O.GObject _ -> !mapped = o with {onStack => false}
+        | _ -> void
+        }
+      };
+      this.push(mapped);
+      if (!(instr is O.GTerminator _)) {
+        this.p.spilled.maybeGet(id).each(field -> this.store(field, instr, pos))
+      }
+    }
+  }
+}
+
+// The body of `next`: the generator body behind a switch on the resume
+// state. `info` is the signature of `next`.
+fun next(gf: O.GFunction, info: O.GFunInfo): O.GFunction {
+  pos = gf.funInfo.pos;
+  if (yieldedType(gf) == O.gtAny) {
+    gen = O.GFunParam{
+      id => O.GInstrID(0),
+      typ => info.funType.params[0],
+      pos,
+      prettyName => kGeneratorParamName,
+    };
+    return O.GFunction{
+      funInfo => info,
+      params => Array[gen],
+      blocks => Array[
+        O.GBlock{
+          id => O.GBlockID(0),
+          pos,
+          prettyName => "entry",
+          instrs => Vector[
+            O.GUnreachable{
+              id => O.GInstrID(1),
+              pos,
+              why => "Uncallable generator returning _",
+            },
+          ],
+        },
+      ],
+    }
+  };
+  p = plan(gf);
+  genType = info.funType.params[0];
+  maxId = gf.params.size();
+  for (blk in gf.blocks) {
+    for (instr in blk.instrs) !maxId = max(maxId, instr.id.id + 1)
+  };
+  maxBlock = gf.blocks.foldl((acc, blk) -> max(acc, blk.id.id + 1), 0);
+  gen = O.GFunParam{
+    id => O.GInstrID(maxId),
+    typ => genType,
+    pos,
+    prettyName => kGeneratorParamName,
+  };
+  scopes = mutable Vector<Int>[];
+  for (s in gf.instrScopes) scopes.push(s);
+  nb = mutable NextBuilder(gen, p, maxId + 1, maxBlock, scopes);
+
+  // Values defined by a terminator (invoke results, caught exceptions) are
+  // stored at the start of the block they flow to.
+  preds = mutable UnorderedMap<Int, Int>[];
+  for (blk in gf.blocks) {
+    for (s in successors(blk)) {
+      preds.set(s.id, preds.maybeGet(s.id).default(0) + 1)
+    }
+  };
+  storeAtStart = mutable UnorderedMap<Int, mutable Vector<O.GStmt>>[];
+  for (blk in gf.blocks) {
+    if (blk.instrs.isEmpty()) continue;
+    term = blk.instrs[blk.instrs.size() - 1];
+    p.spilled.maybeGet(term.id.id).each(_ -> {
+      target = term.getSuccessors().default(Array[])[0];
+      if (preds.maybeGet(target.id).default(0) != 1) {
+        term.die("Generator: value kept across a yield flows to a join")
+      };
+      storeAtStart.getOrAdd(target.id, () -> mutable Vector[]).push(term)
+    })
+  };
+
+  // Every call first marks the generator done (exceptions, yield break).
+  noneType = O.GTapply(
+    O.FrontEndLazyGClass("None"),
+    DeepFrozen(),
+    Array[yieldedType(gf)],
+  );
+  resumeBlocks = mutable Vector<O.GBlockID>[gf.blocks[0].id];
+  dispatchId = nb.freshBlock();
+  doneId = nb.freshBlock();
+  nb.start(doneId, pos, "generator_done");
+  none = O.GObject{id => nb.freshId(), typ => noneType, pos, args => Array[]};
+  nb.push(none);
+  nb.push(O.GReturn{id => nb.freshId(), pos, value => none});
+  nb.finish();
+
+  for (blk in gf.blocks) {
+    nb.start(blk.id, blk.pos, blk.prettyName);
+    storeAtStart.maybeGet(blk.id.id).each(defs ->
+      for (d in defs) nb.store(p.spilled[d.id.id], d, d.pos)
+    );
+    for (instr in blk.instrs) {
+      nb.!scope = gf.instrScopes.maybeGet(instr.id.id).default(0);
+      instr match {
+      | O.GYield{value} ->
+        state = kFirstYieldState + resumeBlocks.size() - 1;
+        invariant(state < 32767, "Too many yield points in generator");
+        some = nb.operand(value, instr.pos);
+        nb.store(
+          kResumeStateField,
+          O.GConstantInt{value => state, typ => O.gtInt16},
+          instr.pos,
+        );
+        nb.push(O.GReturn{id => nb.freshId(), pos => instr.pos, value => some});
+        nb.finish();
+        resume = nb.freshBlock();
+        resumeBlocks.push(resume);
+        nb.start(resume, instr.pos, `resume_${state}`)
+      | O.GYieldBreak{none => n} ->
+        nb.push(
+          O.GReturn{
+            id => instr.id,
+            pos => instr.pos,
+            value => nb.operand(n, instr.pos),
+          },
+        )
+      | O.GReturn _ ->
+        // A return in a generator body (SkipLabs/skip#1468) ends it.
+        nb.push(
+          O.GJump{
+            id => instr.id,
+            pos => instr.pos,
+            successors => Array[doneId],
+          },
+        )
+      | _ -> nb.rewrite(instr)
+      }
+    };
+    nb.finish()
+  };
+
+  // The dispatch block, first: the entry of `next`.
+  nb.!scope = 0;
+  nb.start(dispatchId, pos, "generator_dispatch");
+  state = nb.load(kResumeStateField, O.gtInt16, pos);
+  // The state this call resumes from, for the debugger.
+  nb.push(
+    O.GDebugBind{
+      id => nb.freshId(),
+      pos,
+      name => "__resume_state",
+      value => state,
+      byRef => false,
+      varType => O.gtInt16,
+      scope => 0,
+    },
+  );
+  nb.store(
+    kResumeStateField,
+    O.GConstantInt{value => kDoneState, typ => O.gtInt16},
+    pos,
+  );
+  cases = mutable Vector<Int>[kInitialState];
+  for (i in Range(1, resumeBlocks.size())) cases.push(kFirstYieldState + i - 1);
+  nb.push(
+    O.GIntSwitch{
+      id => nb.freshId(),
+      pos,
+      value => state,
+      cases => cases.toArray(),
+      successors => Array[doneId].concat(resumeBlocks.toArray()),
+    },
+  );
+  nb.finish();
+  dispatch = nb.blocks.pop();
+  blocks = Array[dispatch].concat(nb.blocks.toArray());
+
+  O.GFunction{
+    funInfo => info,
+    params => Array[gen],
+    blocks,
+    scopes => gf.scopes,
+    instrScopes => nb.scopes.toArray(),
+  }
+}
+
+// The signature of the `next` method of the generator class `receiver`
+// for the generator body `gf`.
+fun nextInfo(
+  gf: O.GFunction,
+  receiver: O.LazyGClass,
+  tparams: Array<O.GTparam>,
+): O.GFunInfo {
+  generatorType = O.GTapply(receiver, Mutable(), tparams);
+  O.GFunInfo{
+    gfunction => O.GFunctionName(receiver.nameStr() + "::next"),
+    funType => O.GFunType{
+      isMutable => false,
+      isTracked => gf.funInfo.funType.isTracked,
+      params => Array[generatorType],
+      returnType => O.GTapply(
+        O.FrontEndLazyGClass("Option"),
+        Readonly(),
+        Array[yieldedType(gf)],
+      ),
+    },
+    tparams,
+    pos => gf.funInfo.pos,
+    className => Some(receiver.name()),
+    annotations => gf.funInfo.annotations,
+  }
+}
+
+// The function to compile for a callable: a generator body becomes its ramp.
+fun forBackend(gf: O.GFunction): O.GFunction {
+  if (isGeneratorBody(gf)) ramp(gf) else gf
+}
+
+module end;

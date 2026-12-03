@@ -1,0 +1,326 @@
+/**
+ * Memoized class hierarchy queries of the traversal (SPECIALIZATION.md,
+ * section 5.2).
+ *
+ * Ancestors and method lookups are lazy directories: an entry is computed
+ * once, kept in the context (and in the persisted state with --init/--data),
+ * and invalidated only when the class definitions it read change.
+ *
+ * Subtyping is not: it is asked about ten times more often, and every read
+ * of a lazy entry from the traversal's single mapper records a dependency
+ * (reads, lazyGets, deps), all kept until the mapper ends. Measured on
+ * tests/reactive/codegen/features: 20 000 subtype reads cost 4.4 s and most
+ * of a 13 GB peak. Subtyping is a cheap function of the ancestors, so it is
+ * computed from them and cached in the closure (Subtyping), which is
+ * recomputed from scratch anyway; the closure caches its answers by class
+ * identities.
+ */
+
+module alias O = ReactiveGIR;
+
+module ReactiveHierarchy;
+
+/*****************************************************************************/
+/* Keys and files. */
+/*****************************************************************************/
+
+// A canonical class type (with its outer mutability, which subtyping reads
+// through mutabilityAllows on type arguments).
+class TypeKey private (
+  typ: O.GTapply,
+  id: String,
+  contentHash: Int,
+) extends SKStore.Key {
+  static fun create(typ: O.GTapply): this {
+    static(typ, typ.toString(), ReactiveModel.literalTypeHash(typ))
+  }
+
+  fun toString(): String {
+    if (this.contentHash == 0) this.id else `${this.id}#${this.contentHash}`
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | k @ TypeKey _ ->
+      this.id.compare(k.id) match {
+      | EQ() -> this.contentHash.compare(k.contentHash)
+      | c -> c
+      }
+    | _ -> invariant_violation("Heterogeneous keys found")
+    }
+  }
+}
+
+class MethodKey private (
+  typ: O.GTapply,
+  method: String,
+  source: O.LazyGClass,
+  targs: Array<O.GType>,
+  id: String,
+  contentHash: Int,
+) extends SKStore.Key {
+  static fun create(
+    typ: O.GTapply,
+    method: String,
+    source: O.LazyGClass,
+    targs: Array<O.GType>,
+  ): this {
+    h = ReactiveModel.literalTypeHash(typ);
+    for (a in targs) {
+      ah = ReactiveModel.literalTypeHash(a);
+      if (ah != 0) !h = (h, ah).hash()
+    };
+    static(
+      typ,
+      method,
+      source,
+      targs,
+      ReactiveModel.classIdentity(typ) +
+        "::" +
+        method +
+        ReactiveModel.typesToString(targs) +
+        " (source " +
+        source.nameStr() +
+        ")",
+      h,
+    )
+  }
+
+  fun toString(): String {
+    if (this.contentHash == 0) this.id else `${this.id}#${this.contentHash}`
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | k @ MethodKey _ ->
+      this.id.compare(k.id) match {
+      | EQ() -> this.contentHash.compare(k.contentHash)
+      | c -> c
+      }
+    | _ -> invariant_violation("Heterogeneous keys found")
+    }
+  }
+}
+
+class AncestorsFile(value: Array<O.GTapply>) extends SKStore.File
+
+class MethodFile(value: ?ReactiveModel.Instance) extends SKStore.File
+
+/*****************************************************************************/
+/* Directories. */
+/*****************************************************************************/
+
+class Handles(
+  ancestorsDir: SKStore.LHandle<TypeKey, AncestorsFile>,
+  methodsDir: SKStore.LHandle<MethodKey, MethodFile>,
+) {
+  // All supertypes of `t` through extends, including `t`.
+  fun ancestors(
+    context: mutable SKStore.Context,
+    t: O.GTapply,
+  ): Array<O.GTapply> {
+    this.ancestorsDir.get(context, TypeKey::create(t)).value
+  }
+
+  // The instance implementing `method` (ReactiveTypes.methodInstance).
+  fun methodInstance(
+    context: mutable SKStore.Context,
+    typ: O.GTapply,
+    method: String,
+    source: O.LazyGClass,
+    targs: Array<O.GType>,
+  ): ?ReactiveModel.Instance {
+    this.methodsDir.get(context, MethodKey::create(typ, method, source, targs))
+      .value
+  }
+}
+
+// Subtyping of one traversal (ReactiveTypes.isSubtype), from the ancestors
+// of the lazy directory, cached for the traversal's lifetime.
+mutable class Subtyping(
+  converter: O.Converter,
+  handles: Handles,
+  // Ancestors of each class (with mutability), read once. Keyed by the
+  // types themselves: printing them for every query allocated most of the
+  // traversal's memory.
+  ancestors: mutable UnorderedMap<
+    O.GTapply,
+    UnorderedMap<O.LazyGClass, O.GTapply>,
+  > = mutable UnorderedMap[],
+  // Generic classes already read, by LazyGClass: avoids repeated lazy reads
+  // in isSubtype and methodInstance.
+  classes: mutable UnorderedMap<
+    O.LazyGClass,
+    O.GClass,
+  > = mutable UnorderedMap[],
+) {
+  readonly fun chill(): Subtyping {
+    Subtyping(
+      this.converter,
+      this.handles,
+      this.ancestors.chill(),
+      this.classes.chill(),
+    )
+  }
+
+  readonly fun mclone(): mutable Subtyping {
+    mutable Subtyping(
+      this.converter,
+      this.handles,
+      this.ancestors.clone(),
+      this.classes.clone(),
+    )
+  }
+
+  mutable fun getGClass(
+    context: mutable SKStore.Context,
+    cls: O.LazyGClass,
+  ): O.GClass {
+    this.classes.getOrAdd(cls, () ->
+      this.converter.getGClass(context, cls, FileRange.builtin)
+    )
+  }
+
+  // The ancestors of `t`, by generic class (hashed without building names).
+  mutable fun ancestorsOf(
+    context: mutable SKStore.Context,
+    t: O.GTapply,
+  ): UnorderedMap<O.LazyGClass, O.GTapply> {
+    this.ancestors.maybeGet(t) match {
+    | Some(a) -> a
+    | None() ->
+      byName = UnorderedMap::createFromItems(
+        this.handles.ancestors(context, t).map(a -> (a.generic, a)),
+      );
+      this.ancestors.set(t, byName);
+      byName
+    }
+  }
+
+  // Method lookup using the cached ancestors and class definitions, without
+  // writing a lazy entry per (class, method, source, targs) pair (hundreds
+  // of thousands of entries on skc).
+  mutable fun methodInstance(
+    context: mutable SKStore.Context,
+    typ: O.GTapply,
+    method: String,
+    source: O.LazyGClass,
+    methodTargs: Array<O.GType>,
+  ): ?ReactiveModel.Instance {
+    gclass = this.getGClass(context, typ.generic);
+    found = gclass.methods.maybeGet(method) match {
+    | Some(gmethod) -> Some((typ, gmethod))
+    | None() ->
+      gclass.methodSources.maybeGet(method).flatMap(hostGeneric ->
+        this.ancestorsOf(context, typ).maybeGet(hostGeneric).flatMap(host ->
+          this.getGClass(context, host.generic)
+            .methods.maybeGet(method)
+            .map(m -> (host, m))
+        )
+      )
+    };
+    found match {
+    // Unreachable covariant GADT / constrained match arm.
+    | None() -> None()
+    | Some((host, gmethod)) ->
+      gmethod.function.map(makeFunction -> {
+        targs = if (gmethod.tparams.isEmpty()) {
+          Array[]
+        } else {
+          gmethod.tparamInherit.maybeGet(source) match {
+          | None() -> methodTargs
+          | Some(_) ->
+            ReactiveTypes.resolveMethodTargs(
+              context,
+              this.converter,
+              host,
+              method,
+              source,
+              methodTargs,
+            ).i1
+          }
+        };
+        ReactiveModel.Instance::create(
+          makeFunction(context, host.generic),
+          host.targs.concat(targs),
+        )
+      })
+    }
+  }
+
+  // Is class `sub` a runtime subtype of class `super`?
+  mutable fun isSubtype(
+    context: mutable SKStore.Context,
+    sub: O.GTapply,
+    super: O.GTapply,
+  ): Bool {
+    found = this.ancestorsOf(context, sub).maybeGet(super.generic);
+    if (found.isNone() || super.targs.isEmpty()) return found.isSome();
+    ancestor = found.fromSome();
+    variances = this.getGClass(context, super.generic).variances;
+    for (i => variance in variances) {
+      a = ReactiveTypes.asApply(ancestor.targs[i]);
+      c = ReactiveTypes.asApply(super.targs[i]);
+      ok = variance match {
+      | OuterIst.Vnone() ->
+        this.isRuntimeSubtype(context, a, c) &&
+          this.isRuntimeSubtype(context, c, a)
+      | OuterIst.Vplus() -> this.isRuntimeSubtype(context, a, c)
+      | OuterIst.Vminus() -> this.isRuntimeSubtype(context, c, a)
+      };
+      if (!ok) break false
+    } else {
+      true
+    }
+  }
+
+  mutable fun isRuntimeSubtype(
+    context: mutable SKStore.Context,
+    sub: O.GTapply,
+    super: O.GTapply,
+  ): Bool {
+    ReactiveTypes.mutabilityAllows(sub.mutability, super.mutability) &&
+      this.isSubtype(context, sub, super)
+  }
+}
+
+// Input: the generic IR converter.
+// Output: the lazy hierarchy directories.
+fun graph(context: mutable SKStore.Context, converter: O.Converter): Handles {
+  ancestors = SKStore.LHandle::create(
+    TypeKey::keyType,
+    AncestorsFile::type,
+    context,
+    ReactiveModel.dirName("hierarchy", "ancestors"),
+    (context, _self, key) ~>
+      Array[
+        AncestorsFile(
+          ReactiveTypes.extendsClosure(context, converter, key.typ),
+        ),
+      ]
+    ,
+  );
+  methods = SKStore.LHandle::create(
+    MethodKey::keyType,
+    MethodFile::type,
+    context,
+    ReactiveModel.dirName("hierarchy", "methods"),
+    (context, _self, key) ~>
+      Array[
+        MethodFile(
+          ReactiveTypes.methodInstance(
+            context,
+            converter,
+            key.typ,
+            key.method,
+            key.source,
+            key.targs,
+          ),
+        ),
+      ]
+    ,
+  );
+  Handles(ancestors, methods)
+}
+
+module end;

@@ -1,0 +1,83 @@
+/**
+ * Request templates: for each generic callable, what its body requests,
+ * written in the callable's own type parameters.
+ *
+ * Lazy: a template is only computed when the reachability traversal asks for
+ * it, and is invalidated only when the generic body changes. This is the only
+ * lazy collection of the new backend.
+ */
+
+module alias O = ReactiveGIR;
+
+module ReactiveTemplates;
+
+// Operation: the request of one generic instruction, if any.
+fun requestOf(instr: O.GStmt): ?ReactiveModel.Request {
+  instr match {
+  | O.GCallFunctionBase{name, targs} -> Some(ReactiveModel.RCall(name, targs))
+  | call @ O.GCallMethodBase{method, source, targs} ->
+    Some(
+      ReactiveModel.RMethod(
+        call.args[0].getType(),
+        method,
+        source,
+        targs,
+        call.typ,
+      ),
+    )
+  | obj @ O.GObject _ -> Some(ReactiveModel.RObject(obj.getType()))
+  | O.GTypeSwitch{value, cases} ->
+    Some(ReactiveModel.RTypeSwitch(value.getType(), cases))
+  | _ -> None()
+  }
+}
+
+// Operation (lazy compute): the template of one generic callable.
+fun computeTemplate(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  key: ReactiveModel.TemplateKey,
+): Array<ReactiveModel.TemplateFile> {
+  gf = ReactiveCoroutines.forBackend(
+    converter.getGFunction(context, key.callable),
+  );
+  requests = mutable Vector<ReactiveModel.Request>[];
+  // Every distinct type the body uses, once (as specializePendingFunCPS).
+  seenTypes = mutable UnorderedSet<O.GType>[];
+  noteType = (t: O.GType) -> {
+    if (seenTypes.maybeInsert(t)) requests.push(ReactiveModel.RType(t))
+  };
+  for (param in gf.params) noteType(param.typ);
+  for (block in gf.blocks) {
+    for (instr in block.instrs) {
+      noteType(instr.getType());
+      requestOf(instr).each(requests.push)
+    }
+  };
+  Array[
+    ReactiveModel.TemplateFile(
+      ReactiveModel.Template(
+        key.callable,
+        gf.funInfo.tparams,
+        requests.toArray(),
+      ),
+    ),
+  ]
+}
+
+// Input: the generic IR converter.
+// Output: the lazy template directory, keyed by generic callable.
+fun graph(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+): SKStore.LHandle<ReactiveModel.TemplateKey, ReactiveModel.TemplateFile> {
+  SKStore.LHandle::create(
+    ReactiveModel.TemplateKey::keyType,
+    ReactiveModel.TemplateFile::type,
+    context,
+    ReactiveModel.dirName("templates", "templates"),
+    (context, _self, key) ~> computeTemplate(context, converter, key),
+  )
+}
+
+module end;
