@@ -246,11 +246,9 @@ fun printCommaList(
   )
 }
 
-fun printHardlineList(
-  ctx: Context,
-  treeList: ParseTree,
+fun printHardlineList(ctx: Context, treeList: ParseTree){
   trailingSeparator: Bool = false,
-): Doc {
+}: Doc {
   printTreeList(
     ctx,
     treeList,
@@ -261,13 +259,9 @@ fun printHardlineList(
   )
 }
 
-fun printBarList(
-  c: Context,
-  bar: ?ParseTree,
-  t: ParseTree,
-  line: Doc,
+fun printBarList(c: Context, bar: ?ParseTree, t: ParseTree, line: Doc){
   shouldFill: Bool = false,
-): Doc {
+}: Doc {
   printTreeWithComments(c, t, (ctx, treeList) -> {
     treeList match {
     | ParseTree.ParseTreeList{elements, separators, separatorKind} ->
@@ -1173,7 +1167,7 @@ fun printTree(ctx: Context, t: ParseTree): Doc {
       print(ctx, openCurly),
       Doc.Indent[
         Doc.HardLine(),
-        printHardlineList(ctx, expressions, trailingSeparator),
+        printHardlineList(ctx, expressions){trailingSeparator},
         printTrailingComments(
           expressions.asList().elements.last(),
           closeCurly.getFirstToken().fromSome().leadingComments,
@@ -1558,8 +1552,7 @@ fun printTree(ctx: Context, t: ParseTree): Doc {
           None(),
           patterns,
           if (shouldFill) Doc.Line() else Doc.HardLine(),
-          shouldFill,
-        ),
+        ){shouldFill},
         print(ctx, ifClause),
         Doc.space,
         print(ctx, arrow),
