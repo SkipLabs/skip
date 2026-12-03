@@ -44,7 +44,7 @@ before/after snippet when it helps.
 
 ### Use mixed parameters for primary subject(s) + named options/flags
 
-When a function, method, or constructor takes 1–2 obvious required inputs plus optional flags or configuration (especially `Bool`s), put the primary subject(s) positional and the options named with defaults, and standardize on positional-first `(pos){named}` across declarations, calls, and patterns. Keep simple/pipe/callback APIs pure positional (mixed calls don't work with `|>` and closures can't omit defaults), and keep symmetric same-type inputs or config-only records pure named (`Path.relativeTo{path, base}`, `Range::create{start, length}`).
+When a function, method, or constructor takes 1–2 obvious required inputs plus flags or configuration (especially `Bool`s), put the primary subject(s) positional and the options named (preserving mandatory-ness: don't add a default just because a parameter is named), and standardize on positional-first `(pos){named}` across declarations, calls, and patterns. Also use named parameters to disambiguate when several parameters share a type and their order is both **important** (unlike commutative operations such as `+`/`*`) and **non-obvious** (unlike `-`), as well as for config-only records (`Path.relativeTo{path, base}`, `Range::create{start, length}`); keep simple/pipe/callback APIs pure positional (mixed calls don't work with `|>` and closures can't omit defaults).
 
     // worse: boolean trap at call sites — `encode(s, true)` is opaque
     fun encode(str: String, urlSafe: Bool = false): Array<UInt8>
@@ -54,8 +54,9 @@ When a function, method, or constructor takes 1–2 obvious required inputs plus
     encode(s)                    // common case: no ceremony
     encode(s){urlSafe => true}   // option is self-documenting
 
-    // don't mix symmetric inputs — use pure named instead
+    // same-type params whose order matters and isn't obvious: use named
     fun relativeTo{path: String, base: String}: String
+    static fun create{start: Int, length: Int}: Range
 
 ### Use the author's affiliation in new file copyright headers
 
