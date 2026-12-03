@@ -50,6 +50,33 @@ base class .SortedMap<+K: Orderable, +V> uses  //  extends KeyedSequence<K, V>
     )
   }
 
+  // Builds a balanced SortedMap in O(n) time and allocations from a strictly
+  // ascending array of distinct `(key, value)` pairs.
+  static fun createFromSortedDistinct<K2: Orderable, V2>[K: K2, V: V2](
+    items: readonly Array<(K2, V2)>,
+  ): SortedMap<K2, V2> {
+    for (i in Range(1, items.size())) {
+      invariant(
+        items[i - 1].i0 < items[i].i0,
+        "SortedMap::createFromSortedDistinct requires strictly ascending distinct keys",
+      )
+    };
+    static::buildSortedSlice(items, 0, items.size())
+  }
+
+  private static fun buildSortedSlice<K2: Orderable, V2>[K: K2, V: V2](
+    items: readonly Array<(K2, V2)>,
+    lo: Int,
+    hi: Int,
+  ): SortedMap<K2, V2> {
+    if (lo >= hi) return Nil();
+    mid = lo + (hi - lo) / 2;
+    (k, v) = items[mid];
+    l = static::buildSortedSlice(items, lo, mid);
+    r = static::buildSortedSlice(items, mid + 1, hi);
+    static::node(k, v, l, r)
+  }
+
   static fun createFromIterator<
     K2: Orderable,
     V2,

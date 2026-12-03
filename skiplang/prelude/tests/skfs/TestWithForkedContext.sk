@@ -27,6 +27,117 @@ fun testWithForkedContext(): void {
 }
 
 @test
+fun testWithCollectedRegion(): void {
+  context = SKStore.Context::mcreate{};
+  dir = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/collected/"),
+  );
+  // Multi-step loop with in-place collection between steps: context writes
+  // survive every collection and only the final result exits the region.
+  sum = SKStore.withCollectedRegion(context, (0, 0), (ctx, state) ~> {
+    (i, acc) = state;
+    dir.writeArray(ctx, SKStore.IID(i), Array[SKStore.IntFile(i * 10)]);
+    // Allocate scratch garbage that collection reclaims between steps.
+    _ = Array::fillBy(4096, j -> (i + j).toString());
+    nextAcc = acc + i;
+    if (i == 4) {
+      ((i, nextAcc), Some(nextAcc))
+    } else {
+      ((i + 1, nextAcc), None())
+    }
+  });
+  T.expectEq(sum, 10, "withCollectedRegion returns final result");
+  T.expectEq(
+    dir.get(context, SKStore.IID(4)).value,
+    40,
+    "withCollectedRegion commits context mutations",
+  )
+}
+
+@test
+fun testWithCollectedRegionRestoresContextOnThrow(): void {
+  context = SKStore.Context::mcreate{};
+  dir = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/collected-rollback/"),
+    Array[(SKStore.IID(0), SKStore.StringFile("keep"))],
+  );
+  threw = false;
+  try {
+    _ = SKStore.withCollectedRegion(context, 0, (ctx, step) ~> {
+      dir.writeArray(
+        ctx,
+        SKStore.IID(step + 1),
+        Array[SKStore.StringFile("step-" + step)],
+      );
+      if (step == 2) throw RuntimeError("collected-boom");
+      (step + 1, None())
+    })
+  } catch {
+  | RuntimeError(msg) ->
+    T.expectEq(msg, "collected-boom");
+    !threw = true
+  | exn -> throw exn
+  };
+  T.expectTrue(threw, "exception must propagate out of withCollectedRegion");
+  T.expectEq(dir.get(context, SKStore.IID(0)).value, "keep");
+  T.expectTrue(dir.maybeGet(context, SKStore.IID(1)).isNone());
+  T.expectTrue(dir.maybeGet(context, SKStore.IID(2)).isNone())
+}
+
+@test
+fun testWithRegionRestoresContextOnThrow(): void {
+  context = SKStore.Context::mcreate{};
+  dir = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/region-rollback/"),
+    Array[(SKStore.IID(1), SKStore.StringFile("keep"))],
+  );
+  threw = false;
+  try {
+    _ = SKStore.withRegion(context, (_, ctx) ~> {
+      // Mutate context and allocate > 8 MiB inside the child region to cross
+      // obstack page boundaries before throwing.
+      for (i in Range(0, 200)) {
+        dir.writeArray(
+          ctx,
+          SKStore.IID(i + 2),
+          Array[SKStore.StringFile("x".repeat(65536))],
+        )
+      };
+      throw RuntimeError("boom")
+    })
+  } catch {
+  | RuntimeError(msg) ->
+    T.expectEq(msg, "boom");
+    !threw = true
+  | exn -> throw exn
+  };
+  T.expectTrue(threw, "exception must propagate");
+  // Context must be cleanly restored to its pre-region parent-obstack state.
+  T.expectEq(dir.get(context, SKStore.IID(1)).value, "keep");
+  T.expectTrue(dir.maybeGet(context, SKStore.IID(2)).isNone())
+}
+
+@test
+fun testSortedCreateFromSortedDistinct(): void {
+  m = SortedMap::createFromSortedDistinct(Array[(1, "a"), (3, "b"), (7, "c")]);
+  T.expectEq(m.get(1), "a");
+  T.expectEq(m.get(3), "b");
+  T.expectEq(m.get(7), "c");
+  s = SortedSet::createFromSortedDistinct(Array[2, 5, 9]);
+  T.expectTrue(s.contains(2) && s.contains(5) && s.contains(9));
+  T.expectThrow(() ->
+    _ = SortedMap::createFromSortedDistinct(Array[(2, "a"), (2, "b")])
+  );
+  T.expectThrow(() -> _ = SortedSet::createFromSortedDistinct(Array[3, 1]))
+}
+
+@test
 fun testSyncContextsReadsResultBeforeDestroyObstack(): void {
   if (!SKStore.gHasContext()) {
     SKStore.gContextInit(SKStore.Context::create{})

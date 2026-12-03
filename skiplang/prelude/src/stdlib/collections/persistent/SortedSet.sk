@@ -61,6 +61,12 @@ class .SortedSet<+T: Orderable>(
     static(items.foldl((map, i) -> map.set(i, void), SortedMap[]))
   }
 
+  // Builds a balanced SortedSet in O(n) from a strictly ascending array of
+  // distinct items.
+  static fun createFromSortedDistinct(items: readonly Array<T>): this {
+    static(SortedMap::createFromSortedDistinct(items.map(i -> (i, void))))
+  }
+
   fun compare<U: Orderable>[T: U](other: readonly SortedSet<U>): Order {
     this.inner.compare(other.inner)
   }
