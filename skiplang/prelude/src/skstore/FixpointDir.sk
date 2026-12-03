@@ -709,7 +709,17 @@ class FixpointDir private {
     right: Key,
     timeStack: TimeStack,
   ): (Array<Key>, Array<File>, Array<Path>) {
-    this.callbacks.join match {
+    joinFnOpt = this.callbacks.join match {
+    | Some(j) -> Some(j)
+    | None() ->
+      this.callbacks.joinBatch.map(jb ~>
+        (ctx: mutable Context, g: Key, l: Key, r: Key) ~> {
+          res = jb(ctx, Array[JoinPairKey{group => g, left => l, right => r}]);
+          if (res.isEmpty()) (Array[], Array[]) else (res[0].i1, res[0].i2)
+        }
+      )
+    };
+    joinFnOpt match {
     | None() -> (Array[], Array[], Array[])
     | Some(joinFn) ->
       arrow = this.joinArrow(FixpointJoinKey(group, left, right));

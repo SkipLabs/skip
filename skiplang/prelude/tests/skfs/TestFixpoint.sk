@@ -1809,4 +1809,74 @@ fun testFixpointRemainingDirtyJoinBeforeDeletedTarget(): void {
   );
 }
 
+@test
+fun testFixpointJoinBatchWithoutJoinCallback(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-jbonly-roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fp-jbonly-graph/"),
+    Array[
+      (SKStore.IID(1), FPEdgesFile(1, Array[10, 20])),
+      (SKStore.IID(10), FPEdgesFile(10, Array[], Array[("G", true)])),
+      (SKStore.IID(20), FPEdgesFile(20, Array[], Array[("G", false)])),
+      (SKStore.IID(2), FPEdgesFile(2, Array[])),
+    ],
+  );
+  out = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fp-jbonly-out/"),
+    (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+    (c, k) ~> {
+      node = graphDir.get(c, k);
+      SKStore.FixpointStep(
+        Array[SKStore.IntFile(node.val)],
+        node.edges.map(e -> SKStore.IID(e)),
+        node.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+      )
+    },
+    None(),
+    1024 * 1024,
+    false,
+    Some((_c, pairs) ~>
+      pairs.mapWithIndex((i, p) ->
+        (
+          i,
+          if (p.i1.value == 10 && p.i2.value == 20) {
+            Array[SKStore.IID(2)]
+          } else {
+            Array[]
+          },
+        )
+      )
+    ),
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, out),
+    SortedMap[1 => 1, 2 => 2, 10 => 10, 20 => 20],
+  );
+
+  // Incremental edit on a participating node must retain join targets via joinBatch.
+  graphDir.writeArray(
+    ctx,
+    SKStore.IID(10),
+    Array[FPEdgesFile(100, Array[], Array[("G", true)])],
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, out),
+    SortedMap[1 => 1, 2 => 2, 10 => 100, 20 => 20],
+  );
+}
+
 module end;
