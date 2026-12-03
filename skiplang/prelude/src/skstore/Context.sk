@@ -256,14 +256,15 @@ private fun sortedMapFromSortedRange<K: Orderable, V>(
   (SortedMap.Node{n => hi - lo, h => height, key, value, left, right}, height)
 }
 
-// The union of `left` and `right`, both sorted without duplicates, sorted
-// without duplicates.
+// The union of `left` (of size `leftSize`) and `right`, both sorted without
+// duplicates, sorted without duplicates.
 private fun mergeSortedUnique<K: Orderable>(
   left: mutable Iterator<K>,
+  leftSize: Int,
   right: readonly Vector<K>,
 ): mutable Vector<K> {
   result = mutable Vector<K>[];
-  result.ensureCapacity(right.size());
+  result.ensureCapacity(leftSize + right.size());
   index = 0;
   for (value in left) {
     while (index < right.size() && right[index].compare(value) == LT()) {
@@ -838,7 +839,7 @@ value class Deps private (
             // Many new readers: rebuild the set once rather than keep an
             // intermediate version per added reader.
             DependencyReaders::fromSorted(
-              mergeSortedUnique(existing.values(), readers),
+              mergeSortedUnique(existing.values(), existing.size(), readers),
               this.compactReaders,
               this.blockReaders,
             )
@@ -866,7 +867,7 @@ value class Deps private (
         !this.idata[child] = DependencyBlockSet::fromSortedBlocks(paths)
       | Some(existing) if (paths.size() * 4 >= existing.count) ->
         !this.idata[child] = DependencyBlockSet::fromSortedBlocks(
-          mergeSortedUnique(existing.values(), paths),
+          mergeSortedUnique(existing.values(), existing.count, paths),
         )
       | Some(_) -> for (path in paths) !this = this.iset(child, path)
       }
