@@ -7,6 +7,14 @@ fun signal_name(code: Int): String {
   }
 }
 
+fun exit_reason(exitstatus: Posix.WExitStatus): String {
+  exitstatus match {
+  | Posix.WSignaled(sig) -> `killed by ${signal_name(sig)}`
+  | Posix.WExited(code) -> `exited with code ${code}`
+  | Posix.WStopped(sig) -> `stopped by ${signal_name(sig)}`
+  }
+}
+
 // A test runs unless a filter excludes it. `suiteFilters` (from SKTEST_FILTERS,
 // i.e. the JUnit `classname` suite names `circleci tests run` feeds back on a
 // rerun) selects whole suites by EXACT name -- substring matching there would
@@ -23,90 +31,279 @@ fun matchesFilters(
     (nameFilter == "" || `${testSuite}.${testName}`.contains(nameFilter))
 }
 
-fun each_assigned_test(
+fun flatten_tests(
   tests: readonly Map<String, readonly Sequence<Test>>,
-  suiteFilters: readonly Sequence<String>,
-  nameFilter: String,
-  njobs: Int,
-  f: (Int, String, Test) -> void,
-): void {
-  i = 0;
+): Array<(String, Test)> {
+  result = mutable Vector[];
   for (testSuite in tests.keys()) {
     for (test in tests[testSuite]) {
-      if (!matchesFilters(testSuite, test.name, suiteFilters, nameFilter)) {
-        continue
-      };
-      !i = i + 1;
-      f(i % njobs, testSuite, test)
+      result.push((testSuite, test))
     }
+  };
+  result.toArray()
+}
+
+untracked fun run_worker(flat_tests: Array<(String, Test)>): void {
+  cmd_in = mutable IO.BufferedReader(
+    mutable IO.File(Posix.dup(IO.stdin().fileno)),
+  );
+  res_out = mutable IO.File(Posix.dup(IO.stdout().fileno));
+  orig_stderr = Posix.dup(IO.stderr().fileno);
+  devnull = IO.File::open("/dev/null", IO.OpenOptions{read => true});
+  Posix.dup2(devnull.fileno, IO.stdin().fileno);
+  devnull.close();
+
+  loop {
+    line = cmd_in.read_line() match {
+    | Failure(err) -> throw err
+    | Success("") -> break void
+    | Success(l) -> l.trim()
+    };
+    if (line == "" || line == "done") {
+      break void
+    };
+    idx = line.toInt();
+    (testSuite, test) = flat_tests[idx];
+
+    stdout_file = Posix.mkstemp(Path.join(Environ.temp_dir(), "XXXXXX"));
+    Posix.dup2(stdout_file.fileno, IO.stdout().fileno);
+    stderr_file = Posix.mkstemp(Path.join(Environ.temp_dir(), "XXXXXX"));
+    Posix.dup2(stderr_file.fileno, IO.stderr().fileno);
+
+    res = run_test(
+      test,
+      TestResult{
+        name => test.name,
+        suite => testSuite,
+        file => test.file,
+        line => test.lineno,
+      },
+    );
+
+    flushStdout();
+    _ = Posix.lseek(stdout_file.fileno, 0, Posix.SeekSet());
+    _ = Posix.lseek(stderr_file.fileno, 0, Posix.SeekSet());
+    !res = res with {
+      stdout => stdout_file.read_to_string().fromSuccess(),
+      stderr => stderr_file.read_to_string().fromSuccess(),
+    };
+
+    Posix.dup2(orig_stderr, IO.stderr().fileno);
+    stdout_file.close();
+    stderr_file.close();
+
+    res_out.write_all((res.toJSON() + "\n").bytes()).fromSuccess();
+  };
+  skipExit(0)
+}
+
+private mutable class Worker(
+  rank: Int,
+  proc: mutable Posix.Popen,
+  reader: mutable IO.BufferedReader<mutable IO.File>,
+  mutable in_flight: ?Int = None(),
+) {
+  static fun spawn(rank: Int, njobs: Int, nshards: Int): mutable Worker {
+    proc = Posix.Popen::create{
+      args => Array[Environ.current_exe()],
+      env => Map[
+        "SKTEST_RANK" => rank.toString(),
+        "SKTEST_JOBS" => njobs.toString(),
+        "SKTEST_SHARDS" => nshards.toString(),
+      ],
+      stdin => true,
+      stdout => true,
+      stderr => true,
+    }.fromSuccess();
+    mutable Worker(
+      rank,
+      proc,
+      mutable IO.BufferedReader(proc.stdout.fromSome()),
+    )
+  }
+
+  mutable fun dispatch(test_idx: Int): Bool {
+    this.!in_flight = Some(test_idx);
+    this.proc.stdin.fromSome().write_all(`${test_idx}\n`.bytes()) match {
+    | Success _ -> true
+    | Failure _ -> false
+    }
+  }
+
+  mutable fun finish(): void {
+    this.!in_flight = None();
+    _ = this.proc.stdin.fromSome().write_all("done\n".bytes())
+  }
+
+  readonly fun stdoutFd(): Int {
+    this.proc.stdout.fromSome().fileno
+  }
+
+  mutable fun reap(): (Posix.WExitStatus, String) {
+    // Read stderr before wait() which calls closefds().
+    stderr_output = this.proc.stderr match {
+    | Some(f) ->
+      f.read_to_string() match {
+      | Success(s) -> s
+      | Failure(_) -> ""
+      }
+    | None() -> ""
+    };
+    exitstatus = this.proc.wait();
+    (exitstatus, stderr_output)
   }
 }
 
-fun assign_all_tests(
-  tests: readonly Map<String, readonly Sequence<Test>>,
-  suiteFilters: readonly Sequence<String>,
-  nameFilter: String,
+private mutable class WorkQueue(
+  flat_tests: Array<(String, Test)>,
+  work_queue: Array<Int>,
   njobs: Int,
-): Array<Array<(String, Test)>> {
-  assigned = Array::fillBy(njobs, _ -> mutable Vector[]);
-  each_assigned_test(
-    tests,
-    suiteFilters,
-    nameFilter,
-    njobs,
-    (rank, testSuite, test) -> {
-      assigned[rank].push((testSuite, test))
-    },
-  );
-  assigned.map(v -> v.toArray())
-}
+  nshards: Int,
+  reporters: mutable Vector<mutable TestReporter>,
+  workers: mutable Array<?mutable Worker>,
+  pollfds: mutable Array<mutable Posix.Pollfd>,
+  mutable next_work: Int = 0,
+  mutable open_fds: Int = 0,
+  mutable success: Bool = true,
+) {
+  static fun create(
+    flat_tests: Array<(String, Test)>,
+    work_queue: Array<Int>,
+    njobs: Int,
+    nshards: Int,
+    reporters: mutable Vector<mutable TestReporter>,
+  ): mutable WorkQueue {
+    nworkers = min(njobs, work_queue.size());
+    workers = Array::mfill(nworkers, (None() : ?mutable Worker));
+    pollfds = Array::mfillBy(nworkers, _ -> Posix.Pollfd::create(-1));
+    queue = mutable WorkQueue(
+      flat_tests,
+      work_queue,
+      njobs,
+      nshards,
+      reporters,
+      workers,
+      pollfds,
+      0,
+      nworkers,
+      true,
+    );
+    for (rank in Range(0, nworkers)) {
+      queue.dispatchToFreshWorker(rank)
+    };
+    queue
+  }
 
-untracked fun test_job(
-  tests: readonly Map<String, readonly Sequence<Test>>,
-  suiteFilters: readonly Sequence<String>,
-  nameFilter: String,
-  njobs: Int,
-  rank: Int,
-): void {
-  stdout = mutable IO.File(Posix.dup(IO.stdout().fileno));
-  each_assigned_test(
-    tests,
-    suiteFilters,
-    nameFilter,
-    njobs,
-    (r, testSuite, test) -> {
-      if (r == rank) {
-        stdout_file = Posix.mkstemp(Path.join(Environ.temp_dir(), "XXXXXX"));
-        Posix.dup2(stdout_file.fileno, IO.stdout().fileno);
-        stderr_file = Posix.mkstemp(Path.join(Environ.temp_dir(), "XXXXXX"));
-        Posix.dup2(stderr_file.fileno, IO.stderr().fileno);
+  private mutable fun reapAndReportWorker(slot: Int): void {
+    w = this.workers[slot].fromSome();
+    in_flight = w.in_flight;
+    (exitstatus, stderr_output) = w.reap();
 
-        res = run_test(
-          test,
-          TestResult{
-            name => test.name,
-            suite => testSuite,
-            file => test.file,
-            line => test.lineno,
-          },
-        );
-
-        flushStdout();
-        _ = Posix.lseek(stdout_file.fileno, 0, Posix.SeekSet());
-        _ = Posix.lseek(stderr_file.fileno, 0, Posix.SeekSet());
-        !res = res with {
-          stdout => stdout_file.read_to_string().fromSuccess(),
-          stderr => stderr_file.read_to_string().fromSuccess(),
+    in_flight match {
+    | Some(test_idx) ->
+      this.!success = false;
+      (testSuite, test) = this.flat_tests[test_idx];
+      reason = exit_reason(exitstatus);
+      crash_desc = if (exitstatus.success()) {
+        `subprocess ${w.rank} ${reason} without reporting test result`
+      } else {
+        `subprocess ${w.rank} ${reason}`
+      };
+      res = TestResult{
+        name => test.name,
+        suite => testSuite,
+        file => test.file,
+        line => test.lineno,
+        result => "error",
+        time => 0.0,
+        failure_type => "SubprocessCrash",
+        failure_message => crash_desc,
+        stderr => stderr_output,
+      };
+      this.reporters.each(x -> x.report(res))
+    | None() ->
+      if (!exitstatus.success()) {
+        this.!success = false;
+        crash_desc = `subprocess ${w.rank} ${exit_reason(exitstatus)}`;
+        res = TestResult{
+          name => "(subprocess crash)",
+          suite => "(harness)",
+          file => "",
+          line => 0,
+          result => "error",
+          time => 0.0,
+          failure_type => "SubprocessCrash",
+          failure_message => `${crash_desc} (all tests completed before crash)`,
+          stderr => stderr_output,
         };
-
-        stdout_file.close();
-        stderr_file.close();
-
-        stdout.write_all((res.toJSON() + "\n").bytes()).fromSuccess();
+        this.reporters.each(x -> x.report(res))
       }
-    },
-  );
-  skipExit(0)
+    }
+  }
+
+  private mutable fun dispatchToFreshWorker(slot: Int): void {
+    while (this.next_work < this.work_queue.size()) {
+      w = Worker::spawn(slot, this.njobs, this.nshards);
+      test_idx = this.work_queue[this.next_work];
+      this.!next_work = this.next_work + 1;
+      this.workers![slot] = Some(w);
+      this.pollfds![slot] = Posix.Pollfd::create(w.stdoutFd());
+      if (w.dispatch(test_idx)) {
+        return void
+      };
+      this.reapAndReportWorker(slot)
+    };
+    this.workers![slot] = None();
+    this.pollfds![slot] = Posix.Pollfd::create(-1);
+    this.!open_fds = this.open_fds - 1
+  }
+
+  private mutable fun handleWorkerExit(slot: Int): void {
+    this.reapAndReportWorker(slot);
+    this.dispatchToFreshWorker(slot)
+  }
+
+  mutable fun run(): Bool {
+    while (this.open_fds > 0) {
+      _ = Posix.poll(this.pollfds);
+      for (i in Range(0, this.pollfds.size())) {
+        pfd = this.pollfds[i];
+        if (pfd.fd == -1) continue;
+        if (pfd.pollin()) {
+          w = this.workers[i].fromSome();
+          line = w.reader.read_line() match {
+          | Failure(err) -> throw err
+          | Success(l) -> l
+          };
+          if (line == "" || !line.endsWith("\n")) {
+            this.handleWorkerExit(i);
+            continue
+          };
+          res = TestResult::fromJSON(line);
+          w.!in_flight = None();
+          if (res.result != "success") {
+            this.!success = false
+          };
+          this.reporters.each(x -> x.report(res));
+
+          if (pfd.pollhup()) {
+            this.handleWorkerExit(i)
+          } else if (this.next_work < this.work_queue.size()) {
+            test_idx = this.work_queue[this.next_work];
+            this.!next_work = this.next_work + 1;
+            if (!w.dispatch(test_idx)) {
+              this.handleWorkerExit(i)
+            }
+          } else {
+            w.finish()
+          }
+        } else if (pfd.pollerr() || pfd.pollhup()) {
+          this.handleWorkerExit(i)
+        }
+      }
+    };
+    this.success
+  }
 }
 
 // The parallel test runner calls this from a tracked context, so it must
@@ -166,7 +363,8 @@ untracked fun test_harness(
   // artifacts in parallel (e.g. batch-compiling inputs) with the same
   // parallelism the workers will run at. It receives the resolved job count and
   // a predicate `(suite, name) -> will this test run` (the same filter the
-  // workers apply), so the preparation covers exactly the tests that will run.
+  // parent uses to populate the work queue), so the preparation covers exactly
+  // the tests that will run.
   parent_setup: untracked (Int, (String, String) ~> Bool) ~> void = (_, _) ~>
     void,
   sharded_tests: readonly Map<String, readonly Sequence<ShardedTest>> = Map[],
@@ -210,32 +408,31 @@ untracked fun test_harness(
     .help()
     .parseArgs();
 
-  // Suite filters come from SKTEST_FILTERS (the suite names `circleci tests run`
-  // feeds back on a rerun) and select whole suites by exact name; the positional
-  // filter is a substring convenience. Both empty = run everything.
-  suiteFilters = parseSuiteFilters(Environ.varOpt("SKTEST_FILTERS"));
-
-  // Subprocesses receive both filters via the environment (they are re-exec'd
-  // with no argv), so read the positional filter from SKTEST_FILTER there.
+  // Worker subprocesses are re-exec'd with SKTEST_RANK set and read test
+  // indices from stdin. Clear SKTEST_RANK before running tests so nested
+  // sktest invocations spawned by a test without clear_env run as harnesses.
   Environ.varOpt("SKTEST_RANK") match {
-  | Some(rank) ->
-    worker_njobs = Environ.var("SKTEST_JOBS").toInt();
+  | Some(_) ->
+    Environ.remove_var("SKTEST_RANK");
+    worker_njobs = Environ.varOpt("SKTEST_JOBS") match {
+    | Some(s) -> max(1, s.toInt())
+    | None() -> 1
+    };
     worker_nshards = Environ.varOpt("SKTEST_SHARDS") match {
     | Some(s) -> max(1, s.toInt())
     | None() -> defaultShards(worker_njobs)
     };
     worker_tests = mergeShardedTests(tests, sharded_tests, worker_nshards);
-    test_job(
-      worker_tests,
-      suiteFilters,
-      Environ.var("SKTEST_FILTER"),
-      worker_njobs,
-      rank.toInt(),
-    )
+    run_worker(flatten_tests(worker_tests))
   | None() -> void
   };
 
-  njobs = args.getInt("jobs");
+  // Suite filters come from SKTEST_FILTERS (the suite names `circleci tests run`
+  // feeds back on a rerun) and select whole suites by exact name; the positional
+  // filter is a substring convenience. Both empty = run everything.
+  suiteFilters = parseSuiteFilters(Environ.varOpt("SKTEST_FILTERS"));
+
+  njobs = max(1, args.getInt("jobs"));
   nshards = args.maybeGetInt("shards") match {
   | Some(s) -> max(1, s)
   | None() ->
@@ -266,119 +463,22 @@ untracked fun test_harness(
     matchesFilters(suite, name, suiteFilters, nameFilter)
   );
 
-  expected_tests = assign_all_tests(all_tests, suiteFilters, nameFilter, njobs);
-
-  procs = Array::fillBy(njobs, rank -> {
-    Posix.Popen::create{
-      args => Array[Environ.current_exe()],
-      env => Map[
-        "SKTEST_RANK" => rank.toString(),
-        "SKTEST_JOBS" => njobs.toString(),
-        "SKTEST_SHARDS" => nshards.toString(),
-        "SKTEST_FILTERS" => suiteFilters.join("\n"),
-        "SKTEST_FILTER" => nameFilter,
-      ],
-      stdout => true,
-      stderr => true,
-    }.fromSuccess()
-  });
-  readers = procs.map(p -> mutable IO.BufferedReader(p.stdout.fromSome()));
-  pollfds = Array::mcreateFromItems(
-    procs.map(p -> Posix.Pollfd::create(p.stdout.fromSome().fileno)),
-  );
-  reported_tests = Array::fillBy(njobs, _ -> mutable Set[]);
-  open_fds = procs.size();
-  success = true;
-  while (open_fds > 0) {
-    _ = Posix.poll(pollfds);
-    for ((i, pfd) in pollfds.items()) {
-      if (pfd.fd == -1) continue;
-      if (pfd.pollin()) {
-        loop {
-          line = readers[i].read_line() match {
-          | Failure(err) -> throw err
-          | Success("") ->
-            pollfds.set(i, Posix.Pollfd::create(-1));
-            !open_fds = open_fds - 1;
-            break void
-          | Success(line) -> line
-          };
-          res = TestResult::fromJSON(line);
-          reported_tests[i].insert(`${res.suite}.${res.name}`);
-          if (res.result != "success") {
-            !success = false
-          };
-          reporters.each(x -> x.report(res));
-          if (!readers[i].has_buffered_data()) {
-            break void
-          }
-        }
-      } else if (pfd.pollerr() || pfd.pollhup()) {
-        pollfds.set(i, Posix.Pollfd::create(-1));
-        !open_fds = open_fds - 1
-      }
+  flat_tests = flatten_tests(all_tests);
+  work_queue = mutable Vector<Int>[];
+  for ((idx, entry) in flat_tests.items()) {
+    (testSuite, test) = entry;
+    if (matchesFilters(testSuite, test.name, suiteFilters, nameFilter)) {
+      work_queue.push(idx)
     }
   };
 
-  for (rank in Range(0, procs.size())) {
-    p = procs[rank];
-    // Read stderr before wait() which calls closefds().
-    stderr_output = p.stderr match {
-    | Some(f) ->
-      f.read_to_string() match {
-      | Success(s) -> s
-      | Failure(_) -> ""
-      }
-    | None() -> ""
-    };
-
-    exitstatus = p.wait();
-
-    if (!exitstatus.success()) {
-      !success = false;
-      reason = exitstatus match {
-      | Posix.WSignaled(sig) -> `killed by ${signal_name(sig)}`
-      | Posix.WExited(code) -> `exited with code ${code}`
-      | Posix.WStopped(sig) -> `stopped by ${signal_name(sig)}`
-      };
-      crash_desc = `subprocess ${rank} ${reason}`;
-
-      unreported = 0;
-      for ((testSuite, test) in expected_tests[rank]) {
-        key = `${testSuite}.${test.name}`;
-        if (!reported_tests[rank].contains(key)) {
-          !unreported = unreported + 1;
-          res = TestResult{
-            name => test.name,
-            suite => testSuite,
-            file => test.file,
-            line => test.lineno,
-            result => "error",
-            failure_type => "SubprocessCrash",
-            failure_message => crash_desc,
-            stderr => stderr_output,
-          };
-          reporters.each(x -> x.report(res))
-        }
-      };
-
-      // If all tests were reported but the process still crashed,
-      // report a standalone crash error.
-      if (unreported == 0) {
-        res = TestResult{
-          name => "(subprocess crash)",
-          suite => "(harness)",
-          file => "",
-          line => 0,
-          result => "error",
-          failure_type => "SubprocessCrash",
-          failure_message => `${crash_desc} (all tests completed before crash)`,
-          stderr => stderr_output,
-        };
-        reporters.each(x -> x.report(res))
-      }
-    }
-  };
+  success = WorkQueue::create(
+    flat_tests,
+    work_queue.toArray(),
+    njobs,
+    nshards,
+    reporters,
+  ).run();
 
   reporters.each(r -> r.finish());
 

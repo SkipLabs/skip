@@ -1,0 +1,306 @@
+module alias T = SKTest;
+
+module DynamicQueueTests;
+
+@test_sharded
+fun test_lb_worker(shard: T.Shard): void {
+  if (Environ.varOpt("SKTEST_LB_TEST").isSome()) {
+    if (shard.index == 0) {
+      Time.sleep_ms(900)
+    } else {
+      Time.sleep_ms(100)
+    }
+  }
+}
+
+@test_sharded
+fun test_crash_worker(shard: T.Shard): void {
+  if (shard.index != 0) {
+    return void
+  };
+  if (Environ.varOpt("SKTEST_DYN_CRASH").isSome()) {
+    exit(1)
+  };
+  if (Environ.varOpt("SKTEST_DYN_EXIT0").isSome()) {
+    exit(0)
+  };
+  if (Environ.varOpt("SKTEST_DYN_FAIL").isSome()) {
+    T.expectEq(1, 2)
+  }
+}
+
+fun isSubproc(): Bool {
+  Environ.varOpt("SKTEST_LB_TEST").isSome() ||
+    Environ.varOpt("SKTEST_DYN_CRASH").isSome() ||
+    Environ.varOpt("SKTEST_DYN_EXIT0").isSome() ||
+    Environ.varOpt("SKTEST_DYN_FAIL").isSome()
+}
+
+fun lineIndexContaining(lines: Vector<String>, needle: String): Int {
+  for ((idx, line) in lines.items()) {
+    if (line.contains(needle)) {
+      return idx
+    }
+  };
+  -1
+}
+
+@test
+fun test_load_balancing(): void {
+  if (isSubproc()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_lb_worker",
+      "--shards",
+      "5",
+      "-j",
+      "2",
+    ],
+    env => Map["SKTEST_LB_TEST" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectTrue(exitstatus.success());
+  T.expectTrue(output.contains("Failures: 0, successes: 5 (total: 5)"));
+
+  lines = output.split("\n");
+  slowIdx = lineIndexContaining(lines, "test_lb_worker_0");
+  T.expectTrue(slowIdx >= 0);
+
+  medNames = Array[
+    "test_lb_worker_1",
+    "test_lb_worker_2",
+    "test_lb_worker_3",
+    "test_lb_worker_4",
+  ];
+  medBeforeSlow = 0;
+  for (name in medNames) {
+    idx = lineIndexContaining(lines, name);
+    T.expectTrue(idx >= 0);
+    if (idx < slowIdx) {
+      !medBeforeSlow = medBeforeSlow + 1
+    }
+  };
+  // Dynamic dispatch feeds all 4 medium shards to the free worker while the
+  // slow shard 0 is running, so all 4 complete before shard 0 finishes.
+  T.expectEq(medBeforeSlow, medNames.size())
+}
+
+@test
+fun test_crash_attribution(): void {
+  if (isSubproc()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_crash_worker",
+      "--shards",
+      "3",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_DYN_CRASH" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectFalse(exitstatus.success());
+  // Dynamic dispatch attributes the crash only to the in-flight shard 0 and
+  // respawns a worker to execute shards 1 and 2 cleanly.
+  lines = output.split("\n");
+  T.expectTrue(
+    lines.any(l ->
+      l.contains("[FAILURE]") && l.contains("test_crash_worker_0")
+    ),
+  );
+  T.expectTrue(output.contains("SubprocessCrash"));
+  T.expectTrue(
+    lines.any(l -> l.contains("[OK]") && l.contains("test_crash_worker_1")),
+  );
+  T.expectTrue(
+    lines.any(l -> l.contains("[OK]") && l.contains("test_crash_worker_2")),
+  );
+  T.expectTrue(output.contains("Failures: 1, successes: 2 (total: 3)"))
+}
+
+@test
+fun test_crash_attribution_parallel_junit(): void {
+  if (isSubproc()) {
+    return void
+  };
+  junitPath = Path.join(
+    Environ.temp_dir(),
+    `sktest_dyn_junit_${Time.time_ns()}.xml`,
+  );
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_crash_worker",
+      "--shards",
+      "4",
+      "-j",
+      "2",
+      "--junitxml",
+      junitPath,
+    ],
+    env => Map["SKTEST_DYN_CRASH" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  xml = try {
+    FileSystem.readTextFile(junitPath)
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-f", junitPath]);
+    throw exn
+  };
+  _ = System.subprocess(Array["rm", "-f", junitPath]);
+
+  T.expectFalse(exitstatus.success());
+  T.expectTrue(output.contains("Failures: 1, successes: 3 (total: 4)"));
+  T.expectTrue(xml.contains("tests=\"4\" failures=\"0\" errors=\"1\""));
+  T.expectTrue(xml.contains("name=\"test_crash_worker_0\""));
+  T.expectTrue(xml.contains("type=\"SubprocessCrash\""));
+  T.expectTrue(xml.contains("name=\"test_crash_worker_1\""));
+  T.expectTrue(xml.contains("name=\"test_crash_worker_2\""));
+  T.expectTrue(xml.contains("name=\"test_crash_worker_3\""))
+}
+
+@test
+fun test_premature_exit_zero_is_detected(): void {
+  if (isSubproc()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_crash_worker",
+      "--shards",
+      "2",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_DYN_EXIT0" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectFalse(exitstatus.success());
+  T.expectTrue(output.contains("SubprocessCrash"));
+  T.expectTrue(output.contains("without reporting test result"));
+  T.expectTrue(output.contains("Failures: 1, successes: 1 (total: 2)"))
+}
+
+@test
+fun test_failure_continues_queue(): void {
+  if (isSubproc()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_crash_worker",
+      "--shards",
+      "3",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_DYN_FAIL" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectFalse(exitstatus.success());
+  T.expectTrue(output.contains("ExpectationError"));
+  T.expectTrue(output.contains("Failures: 1, successes: 2 (total: 3)"))
+}
+
+@test
+fun test_empty_filter_runs_zero_tests(): void {
+  if (isSubproc()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.no_such_test_name_xyz",
+      "-j",
+      "4",
+    ],
+    env => Map[],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectTrue(exitstatus.success());
+  T.expectTrue(output.contains("Failures: 0, successes: 0 (total: 0)"))
+}
+
+@test
+fun test_nested_harness_without_clear_env(): void {
+  if (isSubproc() || Environ.varOpt("SKTEST_NESTED_SUBPROC").isSome()) {
+    return void
+  };
+  // Without clear_env, the child inherits the worker's environment. Because the
+  // worker clears SKTEST_RANK before running tests, the child must run as a
+  // full harness: rejecting unknown flags and executing filtered tests.
+  badFlagProc = Posix.Popen::create{
+    args => Array[Environ.current_exe(), "--not-a-real-flag"],
+    env => Map["SKTEST_NESTED_SUBPROC" => "1"],
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  _ = badFlagProc.stdout.fromSome().read_to_string().fromSuccess();
+  badFlagStatus = badFlagProc.wait();
+  T.expectFalse(badFlagStatus.success());
+
+  runProc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "DynamicQueueTests.test_crash_worker",
+      "--shards",
+      "2",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_NESTED_SUBPROC" => "1", "SKTEST_FILTERS" => ""],
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  output = runProc.stdout.fromSome().read_to_string().fromSuccess();
+  runStatus = runProc.wait();
+  T.expectTrue(runStatus.success());
+  T.expectTrue(output.contains("Failures: 0, successes: 2 (total: 2)"))
+}
+
+module end;
