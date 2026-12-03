@@ -381,8 +381,23 @@ base class ConcreteLazyGFun{
       blocks.push(block)
     };
 
+    funInfo = if (
+      emitter.funInfo.isGenerator &&
+      emitter.exitBlockID == GBlockID::none
+    ) {
+      emitter.funInfo with {
+        funType => emitter.funInfo.funType with {
+          returnType => emitter.funInfo.generatorType.fromSome(
+            "Expected generatorType",
+          ),
+        },
+      }
+    } else {
+      emitter.funInfo
+    };
+
     GFunction{
-      funInfo => emitter.funInfo,
+      funInfo,
       params => emitter.params,
       blocks => blocks.toArray(),
       closureBodies => emitter.closureBodies.chill(),
@@ -3243,9 +3258,8 @@ mutable class OuterIstEmitter{
   ): mutable OuterIstEmitter {
     funInfo = lazy.funInfo;
     if (funInfo.isGenerator) {
-      !funInfo.funType.returnType = converter.createGeneratorClass(
-        context,
-        funInfo,
+      !funInfo.generatorType = Some(
+        converter.createGeneratorClass(context, funInfo),
       )
     } else if (funInfo.isAsync) {
       // `async` parses and type-checks, but the backend cannot lower it
@@ -5000,6 +5014,7 @@ mutable class OuterIstEmitter{
   }
 
   mutable fun emitReturn(value: GInstr, pos: FileRange): void {
+    if (!this.blockActive) return void;
     returningValue = this.lazy.returnTempType() != gtVoid;
     if (returningValue) {
       this.setLocal(kImplicitReturnVariableName, value, pos);
@@ -5038,7 +5053,7 @@ mutable class OuterIstEmitter{
     // Fetch its "next" method's return type, which should be
     // readonly Option<XX>.
     pos = this.pos;
-    ta = this.funInfo.funType.returnType.asGTapply(pos);
+    ta = this.funInfo.generatorType.fromSome("Expected generatorType");
     gc = this.converter.getGClass(context, ta.generic, pos);
     method = gc.methods["next"];
     opt = this.converter.getGFunction(

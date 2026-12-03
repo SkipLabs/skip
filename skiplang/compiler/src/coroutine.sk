@@ -205,7 +205,7 @@ mutable class .LowerCoroutine{
     //
     // TODO: We don't support superpositions here yet, this needs to
     // be a single type.
-    coroutineStateSClass = f.funType.returnType[0].asTclass(pos).sclass(env);
+    coroutineStateSClass = info.coroutineType.asTclass(pos).sclass(env);
 
     d = mutable LowerCoroutine{
       optinfo => OptimizerInfo::make(f),
@@ -732,9 +732,7 @@ mutable class .LowerCoroutine{
         isRuntimeExport => orig.isRuntimeExport,
         annotations => orig.annotations,
         gfunction => orig.gfunction,
-        // Use a more specific return type than mutable Iterator<X>, now that
-        // we know what it is, hoping that helps optimization someday.
-        funType => orig.funType with {returnType => Array[coroutineStateType]},
+        funType => orig.funType,
       },
       orig.params.map(p -> p.prettyName),
       env,
@@ -788,7 +786,16 @@ mutable class .LowerCoroutine{
       }
     };
 
-    emitter.emitReturn{values => Array[coroutineState.id], pos};
+    retVal = if (orig.funType.returnType[0] == coroutineStateType) {
+      coroutineState.id
+    } else {
+      emitter.emitCast{
+        value => coroutineState.id,
+        typ => orig.funType.returnType[0],
+        pos,
+      }.id
+    };
+    emitter.emitReturn{values => Array[retVal], pos};
 
     // NOTE: We cannot verify the results yet, because the new generator
     // class we just created is not yet installed in the Env, so it will

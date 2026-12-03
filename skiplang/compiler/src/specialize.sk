@@ -2012,6 +2012,17 @@ mutable class Specializer{
 
     // Ensure the stub for a generator's "next" method exists,
     // so we can find it when we provide a body for it later.
+    finishPending = (context, sp) ~>
+      static::specializePendingInstrsCPS(
+        context,
+        sp,
+        tparamEnv,
+        scan,
+        (context, sp, _) ~> {
+          sp.!pos = oldPos;
+          k(context, sp, void)
+        },
+      );
     static::getTclass3CPS(
       context,
       sp,
@@ -2020,19 +2031,26 @@ mutable class Specializer{
       sp.pos,
       false,
       (context, sp, returnType) ~> {
-        if (f.funInfo.isGenerator) {
-          sp.requestMethod(context, "next", returnType, Array[])
-        };
-        static::specializePendingInstrsCPS(
-          context,
-          sp,
-          tparamEnv,
-          scan,
-          (context, sp, _) ~> {
-            sp.!pos = oldPos;
-            k(context, sp, void)
-          },
-        )
+        f.funInfo.generatorType match {
+        | Some(genType) ->
+          static::getTclass3CPS(
+            context,
+            sp,
+            genType,
+            tparamEnv,
+            sp.pos,
+            false,
+            (context, sp, genReturnType) ~> {
+              sp.requestMethod(context, "next", genReturnType, Array[]);
+              finishPending(context, sp)
+            },
+          )
+        | None() ->
+          if (f.funInfo.isGenerator) {
+            sp.requestMethod(context, "next", returnType, Array[])
+          };
+          finishPending(context, sp)
+        }
       },
     )
   }
@@ -3569,16 +3587,15 @@ mutable class Specializer{
   ): void {
     for (f in msfuns) {
       f.coroutineInfo match {
-      | Some(UnfinishedCoroutine _) ->
+      | Some(UnfinishedCoroutine{coroutineType}) ->
         f.pos.invariant(
           f.funType.returnType.size() == 1,
           "Expected coroutine return",
         );
 
-        // The return type of an unfinished coroutine is the
-        // coroutine state object, that has the "next" method that
-        // we need to update to be an "UnfinishedNext".
-        _ = f.funType.returnType[0].forEachTclass(tc -> {
+        // coroutineType is the concrete coroutine state object that has the
+        // "next" method we need to update to be an "UnfinishedNext".
+        _ = coroutineType.forEachTclass(tc -> {
           nextMethodID = this.sclassGet(tc.sclassID).sclass.getMethod(
             "next",
             MethodSuperpositionID::empty,
@@ -4319,7 +4336,13 @@ mutable class FunSpecializer{
       nextBlockID => entryBlock.id,
       prettyBlockName => entryBlock.prettyName,
       coroutineInfo => if (gfi.isAsync) {
-        Some(UnfinishedCoroutine{none => Array[], isGenerator => false})
+        Some(
+          UnfinishedCoroutine{
+            none => Array[],
+            isGenerator => false,
+            coroutineType => optinfo.f.funType.returnType[0],
+          },
+        )
       } else {
         None()
       },
@@ -5663,6 +5686,10 @@ mutable class FunSpecializer{
           pos.die(`Unexpectedly unable to create a coroutine None(): ${why}`)
         }
       | Exists(values) ->
+        genType = this.gfunction.funInfo.generatorType match {
+        | Some(gt) -> this.specializeType(context, gt)
+        | None() -> this.funType.returnType[0]
+        };
         this.!coroutineInfo = Some(
           UnfinishedCoroutine{
             none => values.map(v ->
@@ -5672,6 +5699,7 @@ mutable class FunSpecializer{
               }
             ),
             isGenerator => true,
+            coroutineType => genType,
           },
         )
       }
