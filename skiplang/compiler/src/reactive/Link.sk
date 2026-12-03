@@ -818,7 +818,7 @@ fun graph(
       writer.set(key, compileUnit(ObjectJobFile::type(values[0])))
     },
     None(),
-    0,
+    kCompileWorkers,
     _ ~> true,
     None(),
     Some((context, key, values) ~> {
@@ -840,6 +840,12 @@ fun graph(
   );
   Outputs(config, refresh, rootSymbols, texts, objects)
 }
+
+// Cap parallel `clang++ -c` workers per `skc` invocation so large builds on
+// high-core container hosts (where `hardware_concurrency()` reports host cores
+// rather than cgroup/memory limits) do not spike RSS with dozens of concurrent
+// optimizing compilers.
+private const kCompileWorkers: Int = 8;
 
 // Must match ReactiveEmit.kClassesUnitPrefix.
 const kClassesUnitPrefix: String = "<classes-";
