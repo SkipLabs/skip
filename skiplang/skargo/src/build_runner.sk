@@ -282,7 +282,7 @@ mutable class BuildRunner(
     this.fingerprints[unit]
   }
 
-  mutable fun compile(check: Bool = false, jobs: Int = 1): void {
+  mutable fun compile{check: Bool = false, jobs: Int = 1}: void {
     this.!checking = check;
     this.!sklib_needed = this.compute_sklib_needed(check);
     if (jobs > 1) {
@@ -320,7 +320,7 @@ mutable class BuildRunner(
         if (this.checks_unit(unit, check)) {
           this.bctx.gctx.console.status("Checking", unit_name);
           this.create_dir(this.layout_for(unit).build);
-          this.skc(unit, /* check = */ true)
+          this.skc(unit){check => true}
         } else {
           this.prepare_unit(unit);
           if (
@@ -824,7 +824,7 @@ mutable class BuildRunner(
     _ = system(`mkdir -p ${path}`)
   }
 
-  private mutable fun skc(unit: Unit, check: Bool = false): void {
+  private mutable fun skc(unit: Unit){check: Bool = false}: void {
     (skc, separate_link) = this.skc_cmd(unit, check);
     p = if (skc.get_argv().contains("--data")) {
       // The runtime only reopens a database written by the same skc
@@ -862,7 +862,7 @@ mutable class BuildRunner(
     unit: Unit,
     check: Bool,
   ): (mutable ProcessBuilder, Bool) {
-    profile_options = skc_profile_options(unit.profile, this.checking);
+    profile_options = skc_profile_options(unit.profile){check => this.checking};
     skc = this.bctx.target_data.skc.process(profile_options);
 
     skc.cwd(unit.pkg.root());
@@ -978,9 +978,9 @@ mutable class BuildRunner(
       | _ -> false
       };
       !is_wasm &&
-        unit.target.kind is (
-          BinTarget _ | TestTarget _ | LibTarget(LibraryTypeCdylib())
-        )
+        unit.target.kind is (BinTarget _
+        | TestTarget _
+        | LibTarget(LibraryTypeCdylib()))
     };
 
     if (separate_link) {
@@ -1340,10 +1340,9 @@ fun redirect_argv(
 const kHeavyUnitSources: Int = 100;
 
 // TODO: Proper Profile class.
-private fun skc_profile_options(
-  profile: String,
-  check: Bool = false,
-): Array<String> {
+private fun skc_profile_options(profile: String){check: Bool = false}: Array<
+  String,
+> {
   profile match {
   // Checks retain their frontend database. Builds own disposable phase state;
   // ordinary artifact fingerprints still make an unchanged build a no-op.
