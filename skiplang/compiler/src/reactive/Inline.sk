@@ -1003,6 +1003,7 @@ fun graph(
             computeDevirtualized(
               context,
               body,
+              byId,
               inlined,
               inlinable,
               component,
@@ -1026,6 +1027,7 @@ const kDevirtualizationRounds: Int = 2;
 fun computeDevirtualized(
   context: mutable SKStore.Context,
   f: IR.Function,
+  byId: SKStore.EHandle<BodyKey, IR.FunctionFile>,
   inlined: SKStore.LHandle<BodyKey, IR.FunctionFile>,
   inlinable: SKStore.EHandle<BodyKey, InlinableFile>,
   component: SKStore.EHandle<BodyKey, ComponentFile>,
@@ -1063,7 +1065,7 @@ fun computeDevirtualized(
     };
     table.maybeGet(selector) match {
     | Some(id) ->
-      callee = inlined.get(context, BodyKey(id.toString())).value;
+      callee = byId.get(context, BodyKey(id.toString())).value;
       if (callee.returnType.map(ReactiveLayout.scalarOf) == expectedReturns) {
         Some(id)
       } else {
