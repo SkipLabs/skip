@@ -29,55 +29,32 @@ import unittest
 
 COMPILER_SELECTORS = (
     "SKC_ARCHIVE_TEST_COMPILER",
-    "SKC_ARTIFACT_TEST_COMPILER",
     "SKC_CAPTURE_TEST_COMPILER",
-    "SKC_COLLECTION_TEST_COMPILER",
-    "SKC_EMISSION_TEST_COMPILER",
     "SKC_FUNCTION_TEST_COMPILER",
-    "SKC_GROUP_TEST_COMPILER",
-    "SKC_STATE_TEST_COMPILER",
-    "SKC_VARIANCE_TEST_COMPILER",
-    "SKC_VTABLE_TEST_COMPILER",
 )
 
 # A line of unittest's --durations report: "0.022s     test_a (module.Class.test_a)".
 DURATION = re.compile(r"^(?P<seconds>\d+(?:\.\d+)?)s\s+(?P<test>\S.*)$")
 
 
-# Summed test seconds per module in CircleCI's backend-regressions job
-# (xlarge.gen2, --jobs 8, 2 shards; job 31541, #1960), plus this runner's own
-# pure-Python tests. Used by --shard to balance shards and by the local pool to
-# start heavy modules' tests first. Refresh from the "Modules by elapsed time"
-# block of each shard's log when a module's time changes a lot or a module is
-# added.
+# Summed test seconds per module in CircleCI's backend-regressions job, plus
+# this runner's own pure-Python tests. Used by --shard to balance shards and by
+# the local pool to start heavy modules' tests first. Refresh from the
+# "Modules by elapsed time" block of each shard's log when a module's time
+# changes a lot or a module is added.
 EXPECTED_SECONDS = {
-    "test_archive_metadata_cache": 174.6,
-    "test_shared_class_view": 159.3,
-    "test_native_artifact_workers": 157.4,
-    "test_optimizer_policy": 140.7,
-    "test_variance_index": 121.1,
-    "test_class_headers": 117.1,
-    "test_collection_graph": 107.5,
-    "test_shared_callee_views": 104.8,
-    "test_closure_bodies": 104.5,
-    "test_archive_index": 94.5,
-    "test_class_collections": 85.3,
-    "test_optimizer_callee_summaries": 81.6,
-    "test_discovery_state": 80.5,
-    "test_release_pipeline": 79.8,
-    "test_array_slot_reads": 67.8,
-    "test_sequential_checkpoints": 49.6,
-    "test_class_groups": 46.5,
-    "test_lambda_anchors": 46.0,
-    "test_function_collections": 43.6,
-    "test_emission_text": 30.0,
-    "test_vtable_receiver_hints": 24.1,
-    "test_subprocess_capture_pipes": 14.7,
-    "test_vtable_slots": 11.9,
-    "test_persistent_census": 0.3,
+    "test_reactive_backend": 204.6,
+    "test_archive_metadata_cache": 166.9,
+    "test_reactive_backend_opt": 129.6,
+    "test_archive_index": 99.4,
+    "test_release_pipeline": 77.2,
+    "test_sequential_checkpoints": 43.2,
+    "test_reactive_incremental": 25.7,
+    "test_subprocess_capture_pipes": 14.3,
+    "test_branch_replay": 0.4,
     "test_incremental_profile": 0.3,
-    "test_branch_replay": 0.3,
-    "test_bootstrap_modules": 0.1,
+    "test_persistent_census": 0.3,
+    "test_bootstrap_modules": 0.2,
     "test_run_backend_tests": 0.1,
     "test_parallel_clang_accounting": 0.1,
     "test_llvm_artifact_diff": 0.1,
@@ -281,7 +258,7 @@ def main():
     parser.add_argument(
         "modules",
         nargs="*",
-        help="Test modules to run, e.g. test_vtable_slots (default: all)",
+        help="Test modules to run, e.g. test_reactive_incremental (default: all)",
     )
     args = parser.parse_args()
     if args.jobs < 1:
@@ -331,6 +308,8 @@ def main():
         compiler = wrapper("skc", args.compiler)
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         env.update({name: compiler for name in COMPILER_SELECTORS})
+        env["SKC_COMPILER_BIN"] = str(args.compiler.resolve(strict=True))
+        env["SKC_SYSROOT_DIR"] = str(libraries)
         if args.legacy_compiler:
             env["SKC_ARCHIVE_LEGACY_COMPILER"] = wrapper(
                 "legacy-skc", args.legacy_compiler
