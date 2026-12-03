@@ -74,13 +74,20 @@ fun testIteratorConcatSizeHint(): void {
   T.expectEq(it.next(), None());
   T.expectEq(it.sizeHint(), Some(0));
 
-  // Partial sizeHint when one side is unknown.
+  // sizeHint is exact-or-None: if either remaining side is unknown, return None.
   itLeftUnknown = genUnknownSize(Array[1, 2]).concat(Array[3, 4, 5].values());
-  T.expectEq(itLeftUnknown.sizeHint(), Some(3));
-  T.expectEq(itLeftUnknown.collect(Array), Array[1, 2, 3, 4, 5]);
+  T.expectEq(itLeftUnknown.sizeHint(), None());
+  T.expectEq(itLeftUnknown.next(), Some(1));
+  T.expectEq(itLeftUnknown.sizeHint(), None());
+  T.expectEq(itLeftUnknown.next(), Some(2));
+  T.expectEq(itLeftUnknown.sizeHint(), None());
+  // Once the unknown first iterator is drained, second's exact sizeHint applies.
+  T.expectEq(itLeftUnknown.next(), Some(3));
+  T.expectEq(itLeftUnknown.sizeHint(), Some(2));
+  T.expectEq(itLeftUnknown.collect(Array), Array[4, 5]);
 
   itRightUnknown = Array[1, 2].values().concat(genUnknownSize(Array[3, 4, 5]));
-  T.expectEq(itRightUnknown.sizeHint(), Some(2));
+  T.expectEq(itRightUnknown.sizeHint(), None());
   T.expectEq(itRightUnknown.collect(Array), Array[1, 2, 3, 4, 5]);
 
   itBothUnknown = genUnknownSize(Array[1]).concat(genUnknownSize(Array[2]));
@@ -144,8 +151,12 @@ fun testIteratorConcatAll(): void {
   itMixed = Iterator::concatAll(
     mutable Array[genUnknownSize(Array[1]), Array[2, 3].values()],
   );
-  T.expectEq(itMixed.sizeHint(), Some(2));
-  T.expectEq(itMixed.collect(Array), Array[1, 2, 3]);
+  T.expectEq(itMixed.sizeHint(), None());
+  T.expectEq(itMixed.next(), Some(1));
+  T.expectEq(itMixed.sizeHint(), None());
+  T.expectEq(itMixed.next(), Some(2));
+  T.expectEq(itMixed.sizeHint(), Some(1));
+  T.expectEq(itMixed.collect(Array), Array[3]);
 }
 
 @test

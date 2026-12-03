@@ -344,9 +344,7 @@ mutable class ConcatIterator<+T>(
     } else {
       (this.first.sizeHint(), s2) match {
       | (Some(n1), Some(n2)) -> Some(n1 + n2)
-      | (Some(n1), None()) -> Some(n1)
-      | (None(), Some(n2)) -> Some(n2)
-      | (None(), None()) -> None()
+      | _ -> None()
       }
     }
   }
@@ -380,16 +378,13 @@ mutable class ConcatAllIterator<+T>(
 ) extends Iterator<T> {
   readonly fun sizeHint(): ?Int {
     total = 0;
-    anyKnown = false;
     for (i in Range(this.idx, this.iters.size())) {
       this.iters[i].sizeHint() match {
-      | Some(n) ->
-        !total = total + n;
-        !anyKnown = true
-      | None() -> void
+      | Some(n) -> !total = total + n
+      | None() -> return None()
       }
     };
-    if (anyKnown || this.idx >= this.iters.size()) Some(total) else None()
+    Some(total)
   }
 
   mutable fun next(): ?T {
