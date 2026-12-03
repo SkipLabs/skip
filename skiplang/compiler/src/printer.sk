@@ -1717,6 +1717,13 @@ fun printTree(ctx: Context, t: ParseTree): Doc {
     ]
   | ParseTree.YieldExpressionTree{yieldKeyword, value} ->
     Doc.Concat[print(ctx, yieldKeyword), Doc.space, print(ctx, value)]
+  | ParseTree.YieldStarExpressionTree{yieldKeyword, star, value} ->
+    Doc.Concat[
+      print(ctx, yieldKeyword),
+      print(ctx, star),
+      Doc.space,
+      print(ctx, value),
+    ]
   | ParseTree.YieldBreakExpressionTree{yieldKeyword, breakKeyword} ->
     Doc.Concat[print(ctx, yieldKeyword), Doc.space, print(ctx, breakKeyword)]
   | ParseTree.ReturnExpressionTree{returnKeyword, value} ->

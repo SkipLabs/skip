@@ -5173,4 +5173,46 @@ class YieldExpressionTree{
   }
 }
 
+class YieldStarExpressionTree{
+  yieldKeyword: ParseTree.ParseTree,
+  star: ParseTree.ParseTree,
+  value: ParseTree.ParseTree,
+} extends ParseTree.ParseTree {
+  fun getNamedFields(): List<(String, ParseTree.ParseTree)> {
+    List<(String, ParseTree.ParseTree)>[
+      ("yieldKeyword", this.yieldKeyword),
+      ("star", this.star),
+      ("value", this.value),
+    ];
+  }
+
+  fun getKind(): String {
+    "YieldStarExpression";
+  }
+
+  fun getChildren(): mutable Iterator<ParseTree.ParseTree> {
+    yield this.yieldKeyword;
+    yield this.star;
+    yield this.value;
+    yield break;
+  }
+
+  fun transform(
+    codemod: mutable CodeMod,
+  ): (ParseTree.ParseTree, Vector<Subst>) {
+    tx_yieldKeyword = codemod.transform(this.yieldKeyword);
+    tx_star = codemod.transform(this.star);
+    tx_value = codemod.transform(this.value);
+    (
+      YieldStarExpressionTree{
+        range => this.range,
+        yieldKeyword => tx_yieldKeyword.i0,
+        star => tx_star.i0,
+        value => tx_value.i0,
+      },
+      Vector[tx_yieldKeyword.i1, tx_star.i1, tx_value.i1].flatten(),
+    );
+  }
+}
+
 module end;

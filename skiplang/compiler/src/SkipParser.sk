@@ -5080,6 +5080,9 @@ mutable class SkipParser{
   // yield-expression:
   //    yield  with-expression
   //
+  // yield-star-expression:
+  //    yield  *  with-expression
+  //
   // yield-break-expression:
   //    yield  break
   mutable fun parseYield(): ParseTree {
@@ -5091,6 +5094,15 @@ mutable class SkipParser{
         range => this.createRange(start),
         yieldKeyword,
         breakKeyword,
+      };
+    } else if (this.peekKind(TokenKind.STAR())) {
+      star = this.eatTree(TokenKind.STAR());
+      value = this.parseWithExpression();
+      ParseTree.YieldStarExpressionTree{
+        range => this.createRange(start),
+        yieldKeyword,
+        star,
+        value,
       };
     } else {
       value = this.parseWithExpression();
@@ -5465,6 +5477,7 @@ mutable class SkipParser{
     | ParseTree.BreakExpressionTree _
     | ParseTree.ReturnExpressionTree _
     | ParseTree.YieldExpressionTree _
+    | ParseTree.YieldStarExpressionTree _
     | ParseTree.YieldBreakExpressionTree _
     | ParseTree.ForEachFieldMacroTree _
     | ParseTree.ForEachFunctionMacroTree _
