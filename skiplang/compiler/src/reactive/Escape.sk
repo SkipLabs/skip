@@ -30,7 +30,14 @@ module ReactiveEscape;
 
 class EnabledFile(value: Bool) extends SKStore.File
 
-// Sets of local objects (NewObject result ids), grown to a fixpoint.
+// Sentinel in `Locals.pointsTo` / `Locals.contents` representing any GC pointer
+// that is not one of this function's `NewObject` allocations (parameters, call
+// results, arrays, globals, strings, null, or fields read from non-local
+// objects).
+const kNonLocal: Int = -1;
+
+// Sets of local objects (NewObject result ids, plus `kNonLocal`), grown to a
+// fixpoint.
 mutable class Sets(
   sets: mutable UnorderedMap<
     Int,
@@ -58,47 +65,41 @@ mutable class Sets(
   }
 }
 
-// The object of this function `v` is, through casts and freezes, if any.
-fun localRoot(
-  defs: readonly UnorderedMap<Int, IR.Instr>,
-  v0: IR.ValueId,
-): ?Int {
-  v = v0;
-  loop {
-    defs.maybeGet(v.id) match {
-    | Some(IR.Cast(_, _, x))
-    | Some(IR.Freeze(_, _, x)) ->
-      !v = x
-    | Some(IR.NewObject(r, _, _, _)) -> break Some(r.id)
-    | _ -> break None()
-    }
-  }
-}
-
 // The objects built by a function (NewObject result ids, in its frame or
-// not): what each value may point to and what each object may hold, in any
-// field, through casts, freezes, field reads and writes (a fixpoint,
-// whatever the order of the instructions). A store into an object that is
-// not built by the function is not followed: ReactiveEscape counts it as an
-// escape.
-mutable class Locals(
-  pointsTo: mutable Sets,
-  contents: mutable Sets,
-  defs: mutable UnorderedMap<Int, IR.Instr>,
-) {
+// not), plus `kNonLocal` for any non-local GC pointer: what each value may
+// point to and what each local object may hold, in any field, through casts,
+// freezes, field reads and writes (a fixpoint, whatever the order of the
+// instructions).
+mutable class Locals(pointsTo: mutable Sets, contents: mutable Sets) {
   static fun make(f: IR.Function): mutable Locals {
-    locals = mutable Locals(
-      mutable Sets(),
-      mutable Sets(),
-      mutable UnorderedMap[],
-    );
-    for (b in f.blocks) {
-      for (i in b.instrs) {
-        for (v in ReactiveVerify.definedValues(i)) locals.defs.set(v.id, i);
-        i match {
-        | IR.NewObject(r, _, _, _) -> _ = locals.pointsTo.add(r.id, Array[r.id])
-        | _ -> void
+    locals = mutable Locals(mutable Sets(), mutable Sets());
+    for (p in f.params) {
+      if (ReactiveGC.isGCPointer(p.ty)) {
+        _ = locals.pointsTo.add(p.value.id, Array[kNonLocal])
+      }
+    };
+    seedInstr = (i: IR.Instr) ->
+      i match {
+      | IR.NewObject(r, _, _, _) -> _ = locals.pointsTo.add(r.id, Array[r.id])
+      | IR.Cast _
+      | IR.Freeze _
+      | IR.GetField _ ->
+        void
+      | IR.Const(r, IR.CString _)
+      | IR.Const(r, IR.CPointer _) ->
+        _ = locals.pointsTo.add(r.id, Array[kNonLocal])
+      | _ ->
+        for ((v, ty) in ReactiveGC.definitions(i)) {
+          if (ReactiveGC.isGCPointer(ty)) {
+            _ = locals.pointsTo.add(v.id, Array[kNonLocal])
+          }
         }
+      };
+    for (b in f.blocks) {
+      for (i in b.instrs) seedInstr(i);
+      b.terminator match {
+      | IR.Invoke(call, _, _) -> seedInstr(call)
+      | _ -> void
       }
     };
     changed = true;
@@ -120,14 +121,25 @@ mutable class Locals(
     | IR.Cast(r, _, x)
     | IR.Freeze(r, _, x) ->
       !grew = this.pointsTo.add(r.id, this.pointsTo.get(x.id))
-    | IR.GetField(r, _, obj, _) ->
-      for (o in this.pointsTo.get(obj.id)) {
-        if (this.pointsTo.add(r.id, this.contents.get(o))) !grew = true
+    | IR.GetField(r, ty, obj, _) ->
+      if (ReactiveGC.isGCPointer(ty)) {
+        objs = this.pointsTo.get(obj.id);
+        if (objs.isEmpty()) {
+          !grew = this.pointsTo.add(r.id, Array[kNonLocal])
+        } else {
+          for (o in objs) {
+            if (o == kNonLocal) {
+              if (this.pointsTo.add(r.id, Array[kNonLocal])) !grew = true
+            } else if (this.pointsTo.add(r.id, this.contents.get(o))) {
+              !grew = true
+            }
+          }
+        }
       }
     | IR.SetField(obj, _, value) ->
-      localRoot(this.defs, obj) match {
-      | Some(o) -> !grew = this.contents.add(o, this.pointsTo.get(value.id))
-      | None() -> void
+      vals = this.pointsTo.get(value.id);
+      for (o in this.pointsTo.get(obj.id)) {
+        if (o != kNonLocal && this.contents.add(o, vals)) !grew = true
       }
     | IR.NewObject(r, _, args, _) ->
       for (a in args) {
@@ -138,15 +150,17 @@ mutable class Locals(
     grew
   }
 
-  // The objects reachable from `v`: those it may point to, and what they
-  // hold, transitively.
+  // The local objects reachable from `v`: those it may point to, and what they
+  // hold, transitively (excluding `kNonLocal`).
   readonly fun reachable(v: IR.ValueId): Array<Int> {
     seen = mutable UnorderedSet<Int>[];
     work = mutable Vector<Int>[];
-    work.extend(this.pointsTo.get(v.id));
+    for (o in this.pointsTo.get(v.id)) {
+      if (o != kNonLocal) work.push(o)
+    };
     while (!work.isEmpty()) {
       o = work.pop();
-      if (seen.contains(o)) continue;
+      if (o == kNonLocal || seen.contains(o)) continue;
       seen.insert(o);
       work.extend(this.contents.get(o))
     };
@@ -176,72 +190,20 @@ fun stackAllocate(f: IR.Function): IR.Function {
   locals = Locals::make(f);
   pointsTo = locals.pointsTo;
   contents = locals.contents;
-  defs = locals.defs;
   // Escapes: used otherwise than through fields, held by an escaping
-  // object, or held by any object when allocated in a loop. Also disqualify
-  // any candidate stored into a mutable local box/object that may also receive
-  // a non-local GC pointer, so GC liveness never mixes stack and heap pointers
-  // in the same box or loaded value.
-  gcPtrs = mutable UnorderedSet<Int>[];
-  for (p in f.params) {
-    if (ReactiveLayout.scalarOf(p.ty) is IR.SGCPointer _) {
-      gcPtrs.insert(p.value.id)
-    }
-  };
-  mutatedObjs = mutable UnorderedSet<Int>[];
-  for (b in f.blocks) {
-    for (i in b.instrs) {
-      for ((v, ty) in ReactiveGC.definitions(i)) {
-        if (ReactiveLayout.scalarOf(ty) is IR.SGCPointer _) {
-          gcPtrs.insert(v.id)
-        }
-      };
-      i match {
-      | IR.SetField(obj, _, _) ->
-        localRoot(defs, obj).each(o -> mutatedObjs.insert(o))
-      | _ -> void
-      }
-    };
-    b.terminator match {
-    | IR.Invoke(call, _, _) ->
-      for ((v, ty) in ReactiveGC.definitions(call)) {
-        if (ReactiveLayout.scalarOf(ty) is IR.SGCPointer _) {
-          gcPtrs.insert(v.id)
-        }
-      }
-    | _ -> void
-    }
-  };
-  mixedBoxes = mutable UnorderedSet<Int>[];
-  for (b in f.blocks) {
-    for (i in b.instrs) {
-      i match {
-      | IR.SetField(obj, _, value) ->
-        localRoot(defs, obj).each(o ->
-          if (gcPtrs.contains(value.id) && pointsTo.get(value.id).isEmpty()) {
-            mixedBoxes.insert(o)
-          }
-        )
-      | IR.NewObject(r, _, args, _) if (mutatedObjs.contains(r.id)) ->
-        for (a in args) {
-          if (gcPtrs.contains(a.id) && pointsTo.get(a.id).isEmpty()) {
-            mixedBoxes.insert(r.id)
-          }
-        }
-      | _ -> void
-      }
-    }
-  };
+  // object, or held by any object when allocated in a loop.
   escaped = mutable UnorderedSet<Int>[];
   work = mutable Vector<Int>[];
-  for (o in mixedBoxes) work.extend(contents.get(o));
   used = mutable Vector<IR.ValueId>[];
   for (b in f.blocks) {
     for (i in b.instrs) {
       i match {
-      // Stored into an object that is not one of this function: escapes.
+      // Stored into an object that may not be one of this function: escapes.
       | IR.SetField(obj, _, value) ->
-        if (localRoot(defs, obj).isNone()) used.push(value)
+        objs = pointsTo.get(obj.id);
+        if (objs.isEmpty() || objs.any(o -> o == kNonLocal)) {
+          used.push(value)
+        }
       | IR.GetField _
       | IR.NewObject _
       | IR.Cast _
@@ -262,7 +224,7 @@ fun stackAllocate(f: IR.Function): IR.Function {
   };
   while (!work.isEmpty()) {
     o = work.pop();
-    if (escaped.contains(o)) continue;
+    if (o == kNonLocal || escaped.contains(o)) continue;
     escaped.insert(o);
     work.extend(contents.get(o))
   };
