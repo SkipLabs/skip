@@ -406,13 +406,14 @@ mutable class .LowerCoroutine{
         | InvokeBase{successors}
         | RawInvoke{successors} ->
           lp = successors[1].target;
+          // inYield is forward-closed over successors(), so inYield[bid]
+          // always implies inYield[lp]; only rampUp -> yield unwind edges
+          // can cross the boundary.
           if (!inYield[bid.id] && inYield[lp.id]) {
             extraRampUp.push(lp);
             for (pred in optinfo.getPredecessors(lp)) {
               extraRampUp.push(pred)
             }
-          } else if (inYield[bid.id] && !inYield[lp.id]) {
-            extraRampUp.push(bid)
           }
         | _ -> void
         }
