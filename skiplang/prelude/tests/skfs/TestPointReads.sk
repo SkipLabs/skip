@@ -96,4 +96,105 @@ fun testPointReadsAcrossFixedAndModifiedRows(): void {
   T.expectEq(read(multi, 1), Array[100, 400, 700, 1000])
 }
 
+@test
+fun testPointReadsAcrossEmptyFixedRowsTombsAndPurge(): void {
+  ctx = SKStore.Context::mcreate{};
+  in1 = ctx.mkdirMulti(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/point-reads-edge/in1/"),
+    Array[
+      (SKStore.IID(0), Array[]),
+      (SKStore.IID(1), Array[SKStore.IntFile(10)]),
+      (SKStore.IID(2), Array[SKStore.IntFile(20), SKStore.IntFile(21)]),
+    ],
+  );
+  in2 = ctx.mkdirMulti(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/point-reads-edge/in2/"),
+    Array[
+      (SKStore.IID(0), Array[]),
+      (SKStore.IID(1), Array[]),
+      (SKStore.IID(2), Array[SKStore.IntFile(22)]),
+    ],
+  );
+  outName = SKStore.DirName::create("/point-reads-edge/out/");
+  _ = SKStore.EHandle::multiMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    Array[
+      (
+        in1,
+        (
+          (_ctx, writer, key, vals) ~> writer.setArray(key, vals.toArray()),
+          None(),
+        ),
+      ),
+      (
+        in2,
+        (
+          (_ctx, writer, key, vals) ~> writer.setArray(key, vals.toArray()),
+          None(),
+        ),
+      ),
+    ],
+    outName,
+  );
+  checkDir = (dirName: SKStore.DirName) -> {
+    dir = ctx.unsafeGetEagerDir(dirName);
+    for (k in Range(0, 5)) {
+      key = SKStore.IID(k);
+      raw = dir.getArrayRaw(key).map(f -> SKStore.IntFile::type(f).value);
+      viaIter = dir
+        .unsafeGetDataIterWithoutTombs(key)
+        .flatMap(t -> t.i2.iterator())
+        .map(f -> SKStore.IntFile::type(f).value)
+        .collect(Array);
+      T.expectEq(raw, viaIter, `mismatch for ${dirName} key=${k}`)
+    }
+  };
+  checkDir(in1.dirName);
+  checkDir(outName);
+
+  // Add and delete a non-fixed key (leaves a tomb in data.tombs with empty data.data).
+  in1.writeArray(ctx, SKStore.IID(4), Array[SKStore.IntFile(40)]);
+  ctx.update();
+  checkDir(in1.dirName);
+  checkDir(outName);
+  in1.writeArray(ctx, SKStore.IID(4), Array[]);
+  ctx.update();
+  checkDir(in1.dirName);
+  checkDir(outName);
+
+  // Modify key 1 next to an empty fixed row from in2.
+  in1.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(11)]);
+  ctx.update();
+  checkDir(outName);
+
+  // Mask key 2 from in1 while in2's fixed row remains (exercises getFilesExcept Some).
+  in1.writeArray(ctx, SKStore.IID(2), Array[]);
+  ctx.update();
+  checkDir(outName);
+  T.expectEq(
+    ctx.unsafeGetEagerDir(outName).getArrayRaw(SKStore.IID(2)).map(f ->
+      SKStore.IntFile::type(f).value
+    ),
+    Array[22],
+  );
+
+  // Purge flattens delta data and tombs into fixedData, then mutate again.
+  ctx.addToPurge(outName);
+  ctx.addToPurge(in1.dirName);
+  ctx.purge();
+  checkDir(in1.dirName);
+  checkDir(outName);
+
+  in2.writeArray(ctx, SKStore.IID(2), Array[]);
+  in1.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(99)]);
+  ctx.update();
+  checkDir(outName)
+}
+
 module end;
