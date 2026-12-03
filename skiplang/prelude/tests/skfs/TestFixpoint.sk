@@ -1,0 +1,1646 @@
+/*****************************************************************************/
+/* Tests for SKStore.FixpointDir:
+ * - direct reachability, cycles, diamonds, root additions/removals
+ * - single-step edits (body-only no-edge change, edge add, edge remove,
+ *   dead cycle eviction, diamond re-derivation)
+ * - bipartite joins (left/right discovery, join-driven cycles, join dep
+ *   invalidation, join eviction when either side disappears)
+ * - simultaneous multi-step edits (root + edge + join + value changes in one
+ *   tick), checked against a fresh from-scratch computation at every step,
+ *   from an empty fixpoint and from a cold build
+ * - support levels raised by a rederivation, then used by a later deletion
+ */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private class FPEdgesFile(
+  val: Int,
+  edges: Array<Int>,
+  joins: Array<(String, Bool)> = Array[],
+) extends SKStore.File
+
+private fun snapshotFixpoint(
+  ctx: readonly SKStore.Context,
+  hdl: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+): SortedMap<Int, Int> {
+  out = SortedMap<Int, Int>[];
+  dir = ctx.unsafeGetEagerDir(hdl.dirName);
+  for ((k, iter) in dir.unsafeGetFileIter(None())) {
+    arr = iter.collect(Array);
+    if (!arr.isEmpty()) {
+      !out = out.set(
+        SKStore.IID::keyType(k).value,
+        SKStore.IntFile::type(arr[0]).value,
+      )
+    }
+  };
+  out
+}
+
+// Reference from-scratch solver for the same graph + optional join table.
+private fun referenceClosure(
+  roots: Array<Int>,
+  graph: readonly Map<Int, FPEdgesFile>,
+  joinTable: readonly Map<(String, Int, Int), Array<Int>> = Map[],
+): SortedMap<Int, Int> {
+  reached = mutable UnorderedSet<Int>[];
+  lefts = mutable UnorderedMap<String, mutable Vector<Int>>[];
+  rights = mutable UnorderedMap<String, mutable Vector<Int>>[];
+  queue = mutable Vector<Int>[];
+  add = (k: Int) -> {
+    if (reached.maybeInsert(k)) queue.push(k)
+  };
+  for (r in roots) add(r);
+  i = 0;
+  while (i < queue.size()) {
+    k = queue[i];
+    !i = i + 1;
+    graph.maybeGet(k).each(node -> {
+      for (e in node.edges) add(e);
+      for ((grp, isLeft) in node.joins) {
+        if (isLeft) {
+          lefts.getOrAdd(grp, () -> mutable Vector[]).push(k);
+          rights.maybeGet(grp).each(rs ->
+            for (r in rs) {
+              joinTable.maybeGet((grp, k, r)).each(ts -> for (t in ts) add(t))
+            }
+          )
+        } else {
+          rights.getOrAdd(grp, () -> mutable Vector[]).push(k);
+          lefts.maybeGet(grp).each(ls ->
+            for (l in ls) {
+              joinTable.maybeGet((grp, l, k)).each(ts -> for (t in ts) add(t))
+            }
+          )
+        }
+      }
+    })
+  };
+  out = SortedMap<Int, Int>[];
+  for (k in reached) {
+    val = graph.maybeGet(k).map(n -> n.val).default(-1);
+    !out = out.set(k, val)
+  };
+  out
+}
+
+@test
+fun testFixpointDirectAndCycles(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp_roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fp_graph/"),
+    Array[
+      (SKStore.IID(1), FPEdgesFile(10, Array[2, 3])),
+      (SKStore.IID(2), FPEdgesFile(20, Array[4])),
+      (SKStore.IID(3), FPEdgesFile(30, Array[4, 5])),
+      (SKStore.IID(4), FPEdgesFile(40, Array[2])), // cycle 2 <-> 4
+      (SKStore.IID(5), FPEdgesFile(50, Array[6])),
+      (SKStore.IID(6), FPEdgesFile(60, Array[5])), // cycle 5 <-> 6
+      (SKStore.IID(7), FPEdgesFile(70, Array[8])), // unreachable
+      (SKStore.IID(8), FPEdgesFile(80, Array[])),
+    ],
+  );
+
+  fp = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fp_out/"),
+    (_rk, vals) ~> vals.values().map(v -> SKStore.IID(v.value)).collect(Array),
+    (c, k) ~> {
+      node = graphDir.maybeGet(c, k);
+      node match {
+      | None() -> SKStore.FixpointStep(Array[SKStore.IntFile(-1)], Array[])
+      | Some(n) ->
+        SKStore.FixpointStep(
+          Array[SKStore.IntFile(n.val)],
+          n.edges.map(e -> SKStore.IID(e)),
+        )
+      }
+    },
+  );
+
+  // Downstream map over the fixpoint output to verify ordinary EHandle
+  // reactivity (only changed/added/removed keys fire downstream).
+  doubled = fp.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/fp_doubled/"),
+    (_c, w, k, vals) ~> w.set(k, SKStore.IntFile(vals.first.value * 2)),
+  );
+  ctx.update();
+
+  // Initial: 1, 2, 3, 4, 5, 6 reachable; 7, 8 not.
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20, 3 => 30, 4 => 40, 5 => 50, 6 => 60],
+    "initial closure",
+  );
+  T.expectEq(
+    snapshotFixpoint(ctx, doubled),
+    SortedMap[1 => 20, 2 => 40, 3 => 60, 4 => 80, 5 => 100, 6 => 120],
+    "initial downstream map",
+  );
+
+  // Step 1: value-only edit on node 5 (edges unchanged). Only key 5 should
+  // change in `fp` and `doubled` (untouched nodes 1..4, 6 stay unchanged).
+  beforeTick = ctx.getTick();
+  graphDir.writeArray(ctx, SKStore.IID(5), Array[FPEdgesFile(55, Array[6])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20, 3 => 30, 4 => 40, 5 => 55, 6 => 60],
+    "value-only edit",
+  );
+  T.expectEq(
+    doubled.get(ctx, SKStore.IID(5)).value,
+    110,
+    "downstream updated for value edit",
+  );
+  (_, changedDoubled) = ctx
+    .unsafeGetEagerDir(doubled.dirName)
+    .getChangesAfter(beforeTick);
+  T.expectEq(
+    changedDoubled.toArray().map(k -> SKStore.IID::keyType(k).value),
+    Array[5],
+    "only edited node recomputed downstream",
+  );
+
+  // Step 2: remove edge 3 -> 5: dead cycle 5 <-> 6 must be evicted, while
+  // node 4 (still reachable via 2) stays alive.
+  graphDir.writeArray(ctx, SKStore.IID(3), Array[FPEdgesFile(30, Array[4])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20, 3 => 30, 4 => 40],
+    "dead cycle 5<->6 evicted",
+  );
+  T.expectEq(
+    snapshotFixpoint(ctx, doubled),
+    SortedMap[1 => 20, 2 => 40, 3 => 60, 4 => 80],
+    "downstream evicted 5 and 6",
+  );
+
+  // Step 3: diamond test — remove edge 1 -> 2, node 2 must stay alive via
+  // 1 -> 3 -> 4 -> 2!
+  graphDir.writeArray(ctx, SKStore.IID(1), Array[FPEdgesFile(10, Array[3])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20, 3 => 30, 4 => 40],
+    "diamond re-derives 2 through 1->3->4->2",
+  );
+
+  // Step 4: now remove 3 -> 4: cycle 2 <-> 4 is now completely detached -> evicted.
+  graphDir.writeArray(ctx, SKStore.IID(3), Array[FPEdgesFile(30, Array[])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 3 => 30],
+    "detached cycle 2<->4 evicted",
+  );
+
+  // Step 5: add root 7 AND restore 3 -> 5 simultaneously!
+  rootsDir.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(7)]);
+  graphDir.writeArray(ctx, SKStore.IID(3), Array[FPEdgesFile(30, Array[5])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 3 => 30, 5 => 55, 6 => 60, 7 => 70, 8 => 80],
+    "simultaneous root add + edge add",
+  );
+
+  // Step 6: remove root 1 AND modify node 7 -> 2 simultaneously!
+  rootsDir.writeArray(ctx, SKStore.IID(0), Array[]);
+  graphDir.writeArray(ctx, SKStore.IID(7), Array[FPEdgesFile(77, Array[2])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[2 => 20, 4 => 40, 7 => 77],
+    "simultaneous root remove + edge rewire",
+  )
+}
+
+@test
+fun testFixpointJoinsAndSimultaneousEdits(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fpj_roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  // Models Reachability-style dispatch:
+  // - left keys = live classes (joining on ancestor group "A" or "B")
+  // - right keys = virtual calls (joining on receiver group "A" or "B")
+  // - joinDir stores which target method instance a (group, class, call) resolves to.
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fpj_graph/"),
+    Array[
+      // 1 (main) reaches class 10 (left in "A") and call 20 (right in "A")
+      (SKStore.IID(1), FPEdgesFile(1, Array[10, 20])),
+      (SKStore.IID(10), FPEdgesFile(10, Array[], Array[("A", true)])),
+      (SKStore.IID(20), FPEdgesFile(20, Array[], Array[("A", false)])),
+      // 30 (method impl) reaches class 11 (left in "A", "B") and call 21 (right in "B")
+      (SKStore.IID(30), FPEdgesFile(30, Array[11, 21])),
+      (
+        SKStore.IID(11),
+        FPEdgesFile(11, Array[], Array[("A", true), ("B", true)]),
+      ),
+      (SKStore.IID(21), FPEdgesFile(21, Array[], Array[("B", false)])),
+      (SKStore.IID(31), FPEdgesFile(31, Array[32])),
+      (SKStore.IID(32), FPEdgesFile(32, Array[31])), // cycle
+      (SKStore.IID(40), FPEdgesFile(40, Array[])),
+    ],
+  );
+  joinDir = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fpj_joins/"),
+    Array[
+      (SKStore.SID("A:10:20"), SKStore.IntFile(30)),
+      (SKStore.SID("A:11:20"), SKStore.IntFile(31)),
+      (SKStore.SID("B:11:21"), SKStore.IntFile(40)),
+    ],
+  );
+
+  fp = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fpj_out/"),
+    (_rk, vals) ~> vals.values().map(v -> SKStore.IID(v.value)).collect(Array),
+    (c, k) ~> {
+      graphDir.maybeGet(c, k) match {
+      | None() -> SKStore.FixpointStep(Array[SKStore.IntFile(-1)], Array[])
+      | Some(n) ->
+        SKStore.FixpointStep(
+          Array[SKStore.IntFile(n.val)],
+          n.edges.map(e -> SKStore.IID(e)),
+          n.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+        )
+      }
+    },
+    Some((c, group, left, right) ~> {
+      g = SKStore.SID::keyType(group).value;
+      joinDir.maybeGet(
+        c,
+        SKStore.SID(`${g}:${left.value}:${right.value}`),
+      ) match {
+      | Some(t) -> Array[SKStore.IID(t.value)]
+      | None() -> Array[]
+      }
+    }),
+  );
+  ctx.update();
+
+  // Reference check helper
+  check = (
+    label: String,
+    roots: Array<Int>,
+    g: readonly Map<Int, FPEdgesFile>,
+    j: readonly Map<(String, Int, Int), Array<Int>>,
+  ) -> {
+    T.expectEq(snapshotFixpoint(ctx, fp), referenceClosure(roots, g, j), label)
+  };
+
+  gMap = mutable Map[
+    1 => FPEdgesFile(1, Array[10, 20]),
+    10 => FPEdgesFile(10, Array[], Array[("A", true)]),
+    20 => FPEdgesFile(20, Array[], Array[("A", false)]),
+    30 => FPEdgesFile(30, Array[11, 21]),
+    11 => FPEdgesFile(11, Array[], Array[("A", true), ("B", true)]),
+    21 => FPEdgesFile(21, Array[], Array[("B", false)]),
+    31 => FPEdgesFile(31, Array[32]),
+    32 => FPEdgesFile(32, Array[31]),
+    40 => FPEdgesFile(40, Array[]),
+  ];
+  jMap = mutable Map[
+    ("A", 10, 20) => Array[30],
+    ("A", 11, 20) => Array[31],
+    ("B", 11, 21) => Array[40],
+  ];
+
+  // Initial: 1 -> {10, 20} -> join(A,10,20)=30 -> {11, 21}
+  //          -> join(A,11,20)=31 <-> 32 and join(B,11,21)=40!
+  check("initial join cascade", Array[1], gMap, jMap);
+
+  // Edit 1: change join resolution (A:10:20 -> 40 instead of 30):
+  // 30, 11, 21, 31, 32 must ALL be evicted, only 1, 10, 20, 40 survive!
+  joinDir.writeArray(ctx, SKStore.SID("A:10:20"), Array[SKStore.IntFile(40)]);
+  jMap.set(("A", 10, 20), Array[40]);
+  ctx.update();
+  check("join target redirected (cascade eviction)", Array[1], gMap, jMap);
+
+  // Edit 2: simultaneously restore A:10:20 -> 30 AND remove B from class 11
+  // AND add a direct edge 1 -> 32 (so 32/31 stay alive even if 11 stops joining A).
+  joinDir.writeArray(ctx, SKStore.SID("A:10:20"), Array[SKStore.IntFile(30)]);
+  jMap.set(("A", 10, 20), Array[30]);
+  n11 = FPEdgesFile(11, Array[], Array[("A", true)]);
+  graphDir.writeArray(ctx, SKStore.IID(11), Array[n11]);
+  gMap.set(11, n11);
+  n1 = FPEdgesFile(1, Array[10, 20, 32]);
+  graphDir.writeArray(ctx, SKStore.IID(1), Array[n1]);
+  gMap.set(1, n1);
+  ctx.update();
+  check("simultaneous join+membership+edge edit", Array[1], gMap, jMap);
+
+  // Edit 3: remove call 20 from main (breaks A joins) AND add root 40
+  // simultaneously: 30, 11, 21 disappear, 31<->32 survive via 1->32, 40 survives as root.
+  n1b = FPEdgesFile(1, Array[10, 32]);
+  graphDir.writeArray(ctx, SKStore.IID(1), Array[n1b]);
+  gMap.set(1, n1b);
+  rootsDir.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(40)]);
+  ctx.update();
+  check(
+    "simultaneous right-side removal + root addition",
+    Array[1, 40],
+    gMap,
+    jMap,
+  );
+
+  // Edit 4: remove 1->32 and add 40->20 (re-enables A:10:20 -> 30 -> 11 -> 31<->32!)
+  n1c = FPEdgesFile(1, Array[10]);
+  n40 = FPEdgesFile(40, Array[20]);
+  graphDir.writeArray(ctx, SKStore.IID(1), Array[n1c]);
+  graphDir.writeArray(ctx, SKStore.IID(40), Array[n40]);
+  gMap.set(1, n1c);
+  gMap.set(40, n40);
+  ctx.update();
+  check("simultaneous re-wire across two roots", Array[1, 40], gMap, jMap)
+}
+
+// Deterministic PRNG driving `rounds` rounds of mixed simultaneous mutations
+// (roots, direct edges, node values, join memberships, join targets)
+// verified against `referenceClosure` after every single tick. With
+// `coldRounds > 0`, that many rounds of mutations are applied before the
+// fixpoint exists, so that it starts with a cold build.
+private fun runRandomizedFixpoint(
+  prefix: String,
+  initialSeed: Int,
+  nNodes: Int,
+  coldRounds: Int,
+  rounds: Int,
+): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create(`/${prefix}_roots/`),
+  );
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create(`/${prefix}_graph/`),
+  );
+  joinDir = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create(`/${prefix}_joins/`),
+  );
+
+  seed = initialSeed;
+  nextInt = (bound: Int) -> {
+    !seed = (seed * 1103515245 + 12345).and(0x7fffffff);
+    seed % bound
+  };
+
+  groups = Array["G0", "G1", "G2"];
+  curRoots = mutable Map<Int, Int>[];
+  curGraph = mutable Map<Int, FPEdgesFile>[];
+  curJoins = mutable Map<(String, Int, Int), Array<Int>>[];
+
+  mutate = (round: Int) -> {
+    // 1 to 4 simultaneous mutations per tick
+    ops = 1 + nextInt(4);
+    for (_ in Range(0, ops)) {
+      kind = nextInt(4);
+      if (kind == 0) {
+        // Toggle or change a root slot
+        slot = nextInt(3);
+        if (nextInt(3) == 0) {
+          rootsDir.writeArray(ctx, SKStore.IID(slot), Array[]);
+          _ = curRoots.maybeRemove(slot)
+        } else {
+          r = nextInt(nNodes);
+          rootsDir.writeArray(
+            ctx,
+            SKStore.IID(slot),
+            Array[SKStore.IntFile(r)],
+          );
+          curRoots.set(slot, r)
+        }
+      } else if (kind == 1 || kind == 2) {
+        // Rewrite a node's value, edges, and join memberships
+        k = nextInt(nNodes);
+        val = round * 100 + k;
+        edgeCount = nextInt(4);
+        edges = Array::fillBy(edgeCount, _ -> nextInt(nNodes));
+        joinCount = nextInt(3);
+        joins = Array::fillBy(joinCount, _ ->
+          (groups[nextInt(groups.size())], nextInt(2) == 0)
+        );
+        f = FPEdgesFile(val, edges, joins);
+        graphDir.writeArray(ctx, SKStore.IID(k), Array[f]);
+        curGraph.set(k, f)
+      } else {
+        // Mutate or delete a join target
+        g = groups[nextInt(groups.size())];
+        l = nextInt(nNodes);
+        r = nextInt(nNodes);
+        jk = SKStore.SID(`${g}:${l}:${r}`);
+        if (nextInt(3) == 0) {
+          joinDir.writeArray(ctx, jk, Array[]);
+          _ = curJoins.maybeRemove((g, l, r))
+        } else {
+          t = nextInt(nNodes);
+          joinDir.writeArray(ctx, jk, Array[SKStore.IntFile(t)]);
+          curJoins.set((g, l, r), Array[t])
+        }
+      }
+    }
+  };
+  for (round in Range(0, coldRounds)) mutate(round);
+  ctx.update();
+  fp = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create(`/${prefix}_out/`),
+    (_rk, vals) ~> vals.values().map(v -> SKStore.IID(v.value)).collect(Array),
+    (c, k) ~> {
+      graphDir.maybeGet(c, k) match {
+      | None() -> SKStore.FixpointStep(Array[SKStore.IntFile(-1)], Array[])
+      | Some(n) ->
+        SKStore.FixpointStep(
+          Array[SKStore.IntFile(n.val)],
+          n.edges.map(e -> SKStore.IID(e)),
+          n.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+        )
+      }
+    },
+    Some((c, group, left, right) ~> {
+      g = SKStore.SID::keyType(group).value;
+      joinDir.maybeGet(
+        c,
+        SKStore.SID(`${g}:${left.value}:${right.value}`),
+      ) match {
+      | Some(t) -> Array[SKStore.IID(t.value)]
+      | None() -> Array[]
+      }
+    }),
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    referenceClosure(curRoots.values().collect(Array), curGraph, curJoins),
+    `${prefix} initial`,
+  );
+
+  for (round in Range(0, rounds)) {
+    mutate(coldRounds + round);
+    ctx.update();
+    expected = referenceClosure(
+      curRoots.values().collect(Array),
+      curGraph,
+      curJoins,
+    );
+    actual = snapshotFixpoint(ctx, fp);
+    T.expectEq(actual, expected, `${prefix} round ${round}`)
+  }
+}
+
+@test
+fun testFixpointRandomizedMultiStep(): void {
+  runRandomizedFixpoint("fpr", 123456789, 12, 0, 40)
+}
+
+@test
+fun testFixpointRandomizedFromColdBuild(): void {
+  // Larger graphs and a cold start exercise the support levels computed by
+  // the cold build, then maintained by later edits.
+  runRandomizedFixpoint("fprc", 987654321, 30, 60, 150)
+}
+
+@test
+fun testFixpointRederiveRaisesLevels(): void {
+  // 5 is first supported by 2 (level 1) and by 4 (level 2), at level 2.
+  // Removing 2 -> 5 leaves it supported from its own level only: it is
+  // rederived through 4, one level higher, and so is 6. Removing 3 -> 4 then
+  // must reach 5 and 6 through those new levels to evict them.
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fpl_roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fpl_graph/"),
+    Array[
+      (SKStore.IID(1), FPEdgesFile(10, Array[2, 3])),
+      (SKStore.IID(2), FPEdgesFile(20, Array[5])),
+      (SKStore.IID(3), FPEdgesFile(30, Array[4])),
+      (SKStore.IID(4), FPEdgesFile(40, Array[5])),
+      (SKStore.IID(5), FPEdgesFile(50, Array[6])),
+      (SKStore.IID(6), FPEdgesFile(60, Array[])),
+    ],
+  );
+  fp = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fpl_out/"),
+    (_rk, vals) ~> vals.values().map(v -> SKStore.IID(v.value)).collect(Array),
+    (c, k) ~> {
+      graphDir.maybeGet(c, k) match {
+      | None() -> SKStore.FixpointStep(Array[SKStore.IntFile(-1)], Array[])
+      | Some(n) ->
+        SKStore.FixpointStep(
+          Array[SKStore.IntFile(n.val)],
+          n.edges.map(e -> SKStore.IID(e)),
+        )
+      }
+    },
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20, 3 => 30, 4 => 40, 5 => 50, 6 => 60],
+    "initial closure",
+  );
+
+  graphDir.writeArray(ctx, SKStore.IID(2), Array[FPEdgesFile(20, Array[])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20, 3 => 30, 4 => 40, 5 => 50, 6 => 60],
+    "5 and 6 rederived through 4",
+  );
+
+  graphDir.writeArray(ctx, SKStore.IID(3), Array[FPEdgesFile(30, Array[])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20, 3 => 30],
+    "4, 5 and 6 evicted",
+  );
+
+  // Restoring both supports in one tick brings them back.
+  graphDir.writeArray(ctx, SKStore.IID(2), Array[FPEdgesFile(20, Array[5])]);
+  graphDir.writeArray(ctx, SKStore.IID(3), Array[FPEdgesFile(30, Array[4])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20, 3 => 30, 4 => 40, 5 => 50, 6 => 60],
+    "supports restored",
+  )
+}
+
+@test
+fun testFixpointJoinPayloadAndColdBulk(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fpp_roots/"),
+  );
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fpp_graph/"),
+  );
+  joinDir = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fpp_jdir/"),
+  );
+
+  // Create fixpoint while roots are empty (mirrors Reachability::graph where
+  // roots are populated on the first update).
+  (fp, fpJoins) = SKStore.FixpointDir::createWithJoinPayload(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.StringFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fpp_out/"),
+    (_rk, vals) ~> vals.values().map(v -> SKStore.IID(v.value)).collect(Array),
+    (c, k) ~> {
+      graphDir.maybeGet(c, k) match {
+      | None() -> SKStore.FixpointStep(Array[SKStore.IntFile(-1)], Array[])
+      | Some(n) ->
+        SKStore.FixpointStep(
+          Array[SKStore.IntFile(n.val)],
+          n.edges.map(e -> SKStore.IID(e)),
+          n.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+        )
+      }
+    },
+    (c, group, left, right) ~> {
+      g = SKStore.SID::keyType(group).value;
+      joinDir.maybeGet(
+        c,
+        SKStore.SID(`${g}:${left.value}:${right.value}`),
+      ) match {
+      | Some(t) ->
+        SKStore.FixpointJoinResult(
+          Array[SKStore.IID(t.value)],
+          Array[
+            SKStore.StringFile(`${g}:${left.value}:${right.value}->${t.value}`),
+          ],
+        )
+      | None() -> SKStore.FixpointJoinResult(Array[], Array[])
+      }
+    },
+  );
+  // Map directly over both output dirs to verify downstream reactivity after
+  // cold bulkInitFixed.
+  mappedNodes = fp.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/fpp_mapped_nodes/"),
+    (_c, w, k, vals) ~> w.set(k, SKStore.IntFile(vals.first.value + 1)),
+  );
+  mappedJoins = fpJoins.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    SKStore.DirName::create("/fpp_mapped_joins/"),
+    (_c, w, _k, vals) ~> for (f in vals) w.set(SKStore.SID(f.value), f),
+  );
+
+  // Cold build via first update (roots populated after create).
+  rootsDir.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(1)]);
+  graphDir.writeArray(ctx, SKStore.IID(1), Array[FPEdgesFile(10, Array[2, 3])]);
+  graphDir.writeArray(
+    ctx,
+    SKStore.IID(2),
+    Array[FPEdgesFile(20, Array[], Array[("G", true)])],
+  );
+  graphDir.writeArray(
+    ctx,
+    SKStore.IID(3),
+    Array[FPEdgesFile(30, Array[], Array[("G", false)])],
+  );
+  graphDir.writeArray(ctx, SKStore.IID(4), Array[FPEdgesFile(40, Array[])]);
+  joinDir.writeArray(ctx, SKStore.SID("G:2:3"), Array[SKStore.IntFile(4)]);
+  ctx.update();
+
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20, 3 => 30, 4 => 40],
+    "cold bulk nodes",
+  );
+  T.expectEq(
+    snapshotFixpoint(ctx, mappedNodes),
+    SortedMap[1 => 11, 2 => 21, 3 => 31, 4 => 41],
+    "downstream mapped nodes after cold bulk",
+  );
+  T.expectTrue(
+    mappedJoins.maybeGet(ctx, SKStore.SID("G:2:3->4")).isSome(),
+    "downstream join payload after cold bulk",
+  );
+
+  // Incremental edit: redirect join to 5 and remove 4.
+  graphDir.writeArray(ctx, SKStore.IID(5), Array[FPEdgesFile(50, Array[])]);
+  joinDir.writeArray(ctx, SKStore.SID("G:2:3"), Array[SKStore.IntFile(5)]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20, 3 => 30, 5 => 50],
+    "incremental redirect after cold bulk",
+  );
+  T.expectTrue(
+    mappedJoins.maybeGet(ctx, SKStore.SID("G:2:3->4")).isNone(),
+    "old join payload removed",
+  );
+  T.expectTrue(
+    mappedJoins.maybeGet(ctx, SKStore.SID("G:2:3->5")).isSome(),
+    "new join payload added",
+  );
+
+  // Evict right-side node 3 -> join payload and node 5 both evicted.
+  graphDir.writeArray(ctx, SKStore.IID(1), Array[FPEdgesFile(10, Array[2])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[1 => 10, 2 => 20],
+    "evicted join target after cold bulk",
+  );
+  T.expectTrue(
+    mappedJoins.maybeGet(ctx, SKStore.SID("G:2:3->5")).isNone(),
+    "join payload evicted with right-side node",
+  )
+}
+
+@test
+fun testFixpointDeleteDefinitionWithCallerInSameTick(): void {
+  // Regression test: deleting a definition (key 10) AND removing the reference
+  // to it from its caller (key 20, which sorts AFTER key 10!) in the same
+  // tick must evict key 10 WITHOUT re-evaluating `step(10)` on the deleted
+  // definition!
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fpdel_roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(20))],
+  );
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fpdel_graph/"),
+    Array[
+      (SKStore.IID(20), FPEdgesFile(200, Array[10])),
+      (SKStore.IID(10), FPEdgesFile(100, Array[])),
+    ],
+  );
+  fp = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fpdel_out/"),
+    (_rk, vals) ~> vals.values().map(v -> SKStore.IID(v.value)).collect(Array),
+    (c, k) ~> {
+      // Throws if `step` is ever called on a deleted node!
+      n = graphDir.get(c, k);
+      SKStore.FixpointStep(
+        Array[SKStore.IntFile(n.val)],
+        n.edges.map(e -> SKStore.IID(e)),
+      )
+    },
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[10 => 100, 20 => 200],
+    "initial with 20 -> 10",
+  );
+
+  // Simultaneously delete node 10 AND drop edge 20 -> 10.
+  graphDir.writeArray(ctx, SKStore.IID(10), Array[]);
+  graphDir.writeArray(ctx, SKStore.IID(20), Array[FPEdgesFile(201, Array[])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[20 => 201],
+    "node 10 evicted without re-evaluating deleted definition",
+  );
+
+  // Harder case (like deleting a class with a clean method referencing it):
+  // 20 (root) -> 10 (class, dirty & deleted) <-> 15 (method, CLEAN!)
+  // Node 10 has both dirty parent 20 AND clean parent 15!
+  graphDir.writeArray(ctx, SKStore.IID(10), Array[FPEdgesFile(100, Array[15])]);
+  graphDir.writeArray(ctx, SKStore.IID(15), Array[FPEdgesFile(150, Array[10])]);
+  graphDir.writeArray(ctx, SKStore.IID(20), Array[FPEdgesFile(202, Array[10])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[10 => 100, 15 => 150, 20 => 202],
+    "setup cycle 10<->15 behind root 20",
+  );
+
+  // Simultaneously delete node 10 AND drop edge 20 -> 10 (leaving 15 clean):
+  // Wave 0 must process root 20 FIRST, then DRed evicts dead cycle 10<->15
+  // WITHOUT ever calling `step(10)`!
+  graphDir.writeArray(ctx, SKStore.IID(10), Array[]);
+  graphDir.writeArray(ctx, SKStore.IID(20), Array[FPEdgesFile(203, Array[])]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, fp),
+    SortedMap[20 => 203],
+    "deleted node 10 in clean cycle 10<->15 evicted before eval",
+  )
+}
+
+/*****************************************************************************/
+/* Tests for SKStore.FixpointDir::createBool (monotone boolean fixpoints). */
+/*****************************************************************************/
+
+// Disjunctive normal form over positive literals: true iff `baseTrue` or
+// some clause has all its keys `true`.
+private class BoolFormulaFile(
+  baseTrue: Bool,
+  clauses: Array<Array<Int>>,
+) extends SKStore.File
+
+private fun snapshotBoolSet(
+  ctx: readonly SKStore.Context,
+  hdl: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+): SortedSet<Int> {
+  out = SortedSet<Int>[];
+  dir = ctx.unsafeGetEagerDir(hdl.dirName);
+  for ((k, iter) in dir.unsafeGetFileIter(None())) {
+    if (iter.next().isSome()) {
+      !out = out.set(SKStore.IID::keyType(k).value)
+    }
+  };
+  out
+}
+
+private fun referenceBoolFixpoint(
+  formulas: readonly Map<Int, BoolFormulaFile>,
+  extraFlags: readonly Map<Int, Bool> = Map[],
+  defaultMissing: Bool = false,
+): SortedSet<Int> {
+  active = mutable UnorderedSet<Int>[];
+  changed = true;
+  while (changed) {
+    !changed = false;
+    for ((k, f) in formulas.items()) {
+      if (active.contains(k)) continue;
+      ok =
+        f.baseTrue ||
+        extraFlags.maybeGet(k).default(false) ||
+        f.clauses.any(clause ->
+          clause.all(dep ->
+            if (!formulas.containsKey(dep)) defaultMissing else {
+              active.contains(dep)
+            }
+          )
+        );
+      if (ok) {
+        active.insert(k);
+        !changed = true
+      }
+    }
+  };
+  SortedSet::createFromItems(active.values().collect(Array))
+}
+
+@test
+fun testBoolFixpointConjunctionsAndCycles(): void {
+  ctx = SKStore.Context::mcreate{};
+  domain = ctx.mkdir(
+    SKStore.IID::keyType,
+    BoolFormulaFile::type,
+    SKStore.DirName::create("/bf_dom/"),
+    Array[
+      (SKStore.IID(1), BoolFormulaFile(true, Array[])),
+      (SKStore.IID(2), BoolFormulaFile(true, Array[])),
+      // 3 requires BOTH 1 and 2
+      (SKStore.IID(3), BoolFormulaFile(false, Array[Array[1, 2]])),
+      // 4 <-> 5 cycle, initially seeded by 3 -> 4
+      (SKStore.IID(4), BoolFormulaFile(false, Array[Array[3], Array[5]])),
+      (SKStore.IID(5), BoolFormulaFile(false, Array[Array[4]])),
+      // 6 <-> 7 pure dead cycle (never seeded)
+      (SKStore.IID(6), BoolFormulaFile(false, Array[Array[7]])),
+      (SKStore.IID(7), BoolFormulaFile(false, Array[Array[6]])),
+    ],
+  );
+  fp = SKStore.FixpointDir::createBool(
+    SKStore.IID::keyType,
+    ctx,
+    domain,
+    SKStore.DirName::create("/bf_out/"),
+    (c, k, isTrue) ~> {
+      f = domain.get(c, k);
+      f.baseTrue ||
+        f.clauses.any(clause -> clause.all(dep -> isTrue(SKStore.IID(dep))))
+    },
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotBoolSet(ctx, fp),
+    SortedSet[1, 2, 3, 4, 5],
+    "initial conjunction + seeded cycle",
+  );
+
+  // Drop 2 -> 3 fails conjunction -> cycle 4 <-> 5 must drop (LFP, not GFP!).
+  domain.writeArray(
+    ctx,
+    SKStore.IID(2),
+    Array[BoolFormulaFile(false, Array[])],
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotBoolSet(ctx, fp),
+    SortedSet[1],
+    "conjunction drop evicts seeded cycle 4<->5",
+  );
+
+  // Give 5 a deeper alternative seed through 1 -> 8 -> 5, restore 2, then
+  // drop 2 again: 4 and 5 must rederive through 8 at higher levels.
+  domain.writeArray(
+    ctx,
+    SKStore.IID(8),
+    Array[BoolFormulaFile(false, Array[Array[1]])],
+  );
+  domain.writeArray(
+    ctx,
+    SKStore.IID(5),
+    Array[BoolFormulaFile(false, Array[Array[4], Array[8]])],
+  );
+  domain.writeArray(ctx, SKStore.IID(2), Array[BoolFormulaFile(true, Array[])]);
+  ctx.update();
+  T.expectEq(
+    snapshotBoolSet(ctx, fp),
+    SortedSet[1, 2, 3, 4, 5, 8],
+    "restored + alternative path",
+  );
+
+  domain.writeArray(ctx, SKStore.IID(2), Array[]);
+  ctx.update();
+  T.expectEq(
+    snapshotBoolSet(ctx, fp),
+    SortedSet[1, 4, 5, 8],
+    "rederived 4 and 5 through 8 after removing 2 from domain",
+  );
+
+  // Now remove 8: 4 <-> 5 lose their rederived support and must drop.
+  domain.writeArray(ctx, SKStore.IID(8), Array[]);
+  ctx.update();
+  T.expectEq(
+    snapshotBoolSet(ctx, fp),
+    SortedSet[1],
+    "rederived cycle evicted when 8 removed",
+  )
+}
+
+@test
+fun testBoolFixpointChainedAllocPattern(): void {
+  // Mirrors BackendAlloc's two chained boolean fixpoints:
+  //   1. `allocates(f)`: true iff f allocates locally or calls an allocating g.
+  //   2. `bounded(f)` (over `allocates`): true iff f has no loop/unbounded flag
+  //      and every allocating callee g is `bounded`.
+  // Cycles that allocate stay `bounded = false` (Unbounded); breaking the cycle
+  // raises them to `Bounded`.
+  ctx = SKStore.Context::mcreate{};
+  // (localAlloc, loopAlloc, callees)
+  funs = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/bfa_funs/"),
+    Array[
+      // 1 <-> 2 non-allocating cycle -> Nothing
+      (SKStore.IID(1), FPEdgesFile(0, Array[2])),
+      (SKStore.IID(2), FPEdgesFile(0, Array[1])),
+      // 3 local alloc, calls 1 -> Bounded
+      (SKStore.IID(3), FPEdgesFile(1, Array[1])),
+      // 4 <-> 5 cycle where 4 allocates -> both Unbounded
+      (SKStore.IID(4), FPEdgesFile(1, Array[5])),
+      (SKStore.IID(5), FPEdgesFile(0, Array[4])),
+      // 6 calls 5 -> Unbounded
+      (SKStore.IID(6), FPEdgesFile(0, Array[5])),
+    ],
+  );
+  allocates = SKStore.FixpointDir::createBool(
+    SKStore.IID::keyType,
+    ctx,
+    funs,
+    SKStore.DirName::create("/bfa_alloc/"),
+    (c, k, isAlloc) ~> {
+      f = funs.get(c, k);
+      f.val > 0 || f.edges.any(e -> isAlloc(SKStore.IID(e)))
+    },
+  );
+  bounded = SKStore.FixpointDir::createBool(
+    SKStore.IID::keyType,
+    ctx,
+    allocates,
+    SKStore.DirName::create("/bfa_bounded/"),
+    (c, k, isBounded) ~> {
+      f = funs.get(c, k);
+      f.val < 2 &&
+        f.edges.all(e ->
+          allocates.maybeGet(c, SKStore.IID(e)).isNone() ||
+            isBounded(SKStore.IID(e))
+        )
+    },
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotBoolSet(ctx, allocates),
+    SortedSet[3, 4, 5, 6],
+    "initial allocates",
+  );
+  T.expectEq(
+    snapshotBoolSet(ctx, bounded),
+    SortedSet[3],
+    "initial bounded (4,5,6 unbounded via cycle)",
+  );
+
+  // Break cycle 5 -> 4: 4, 5, 6 all become Bounded (5 drops out of allocates!).
+  funs.writeArray(ctx, SKStore.IID(5), Array[FPEdgesFile(0, Array[])]);
+  ctx.update();
+  T.expectEq(
+    snapshotBoolSet(ctx, allocates),
+    SortedSet[3, 4],
+    "allocates after breaking 5->4",
+  );
+  T.expectEq(
+    snapshotBoolSet(ctx, bounded),
+    SortedSet[3, 4],
+    "4 becomes bounded after breaking cycle",
+  );
+
+  // Make 4 call 3 (bounded), then make 3 allocate in a loop (val = 2).
+  funs.writeArray(ctx, SKStore.IID(4), Array[FPEdgesFile(0, Array[3])]);
+  ctx.update();
+  T.expectEq(snapshotBoolSet(ctx, bounded), SortedSet[3, 4], "4->3 bounded");
+
+  funs.writeArray(ctx, SKStore.IID(3), Array[FPEdgesFile(2, Array[1])]);
+  ctx.update();
+  T.expectEq(
+    snapshotBoolSet(ctx, allocates),
+    SortedSet[3, 4],
+    "still allocates",
+  );
+  T.expectEq(
+    snapshotBoolSet(ctx, bounded),
+    SortedSet[],
+    "3 loop-allocates -> 3 and 4 become unbounded",
+  )
+}
+
+private fun runRandomizedBoolFixpoint(
+  prefix: String,
+  initialSeed: Int,
+  nNodes: Int,
+  coldRounds: Int,
+  rounds: Int,
+  defaultMissing: Bool = false,
+): void {
+  ctx = SKStore.Context::mcreate{};
+  domain = ctx.mkdir(
+    SKStore.IID::keyType,
+    BoolFormulaFile::type,
+    SKStore.DirName::create(`/${prefix}_dom/`),
+  );
+  extraDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create(`/${prefix}_extra/`),
+  );
+
+  seed = initialSeed;
+  nextInt = (bound: Int) -> {
+    !seed = (seed * 1103515245 + 12345).and(0x7fffffff);
+    seed % bound
+  };
+
+  curFormulas = mutable Map<Int, BoolFormulaFile>[];
+  curExtra = mutable Map<Int, Bool>[];
+
+  mutate = () -> {
+    ops = 1 + nextInt(4);
+    for (_ in Range(0, ops)) {
+      kind = nextInt(5);
+      k = nextInt(nNodes);
+      if (kind == 0) {
+        // Delete from domain
+        domain.writeArray(ctx, SKStore.IID(k), Array[]);
+        _ = curFormulas.maybeRemove(k)
+      } else if (kind == 1) {
+        // Toggle external dependency flag
+        on = nextInt(4) == 0;
+        if (on) {
+          extraDir.writeArray(ctx, SKStore.IID(k), Array[SKStore.IntFile(1)]);
+          curExtra.set(k, true)
+        } else {
+          extraDir.writeArray(ctx, SKStore.IID(k), Array[]);
+          _ = curExtra.maybeRemove(k)
+        }
+      } else {
+        // Add or update formula (0..3 clauses, each 1..3 positive literals)
+        baseTrue = nextInt(10) == 0;
+        nClauses = nextInt(4);
+        clauses = Array::fillBy(nClauses, _ ->
+          Array::fillBy(1 + nextInt(3), _ -> nextInt(nNodes))
+        );
+        f = BoolFormulaFile(baseTrue, clauses);
+        domain.writeArray(ctx, SKStore.IID(k), Array[f]);
+        curFormulas.set(k, f)
+      }
+    }
+  };
+
+  for (_ in Range(0, coldRounds)) mutate();
+  ctx.update();
+
+  fp = SKStore.FixpointDir::createBool(
+    SKStore.IID::keyType,
+    ctx,
+    domain,
+    SKStore.DirName::create(`/${prefix}_out/`),
+    (c, k, isTrue) ~> {
+      f = domain.get(c, k);
+      f.baseTrue ||
+        extraDir.maybeGet(c, k).isSome() ||
+        f.clauses.any(clause -> clause.all(dep -> isTrue(SKStore.IID(dep))))
+    },
+    defaultMissing,
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotBoolSet(ctx, fp),
+    referenceBoolFixpoint(curFormulas, curExtra, defaultMissing),
+    `${prefix} initial`,
+  );
+
+  for (round in Range(0, rounds)) {
+    mutate();
+    ctx.update();
+    T.expectEq(
+      snapshotBoolSet(ctx, fp),
+      referenceBoolFixpoint(curFormulas, curExtra, defaultMissing),
+      `${prefix} round ${round}`,
+    )
+  }
+}
+
+@test
+fun testBoolFixpointRandomized(): void {
+  runRandomizedBoolFixpoint("bfr", 24681357, 16, 0, 120)
+}
+
+@test
+fun testBoolFixpointRandomizedFromColdBuild(): void {
+  runRandomizedBoolFixpoint("bfrc", 13579246, 25, 50, 150)
+}
+
+@test
+fun testBoolFixpointRandomizedDefaultMissingTrue(): void {
+  runRandomizedBoolFixpoint("bfrm", 99887766, 20, 30, 150, true)
+}
+
+@test
+fun testBoolFixpointChainedAllocRandomized(): void {
+  // Verifies the two-stage chained boolean fixpoint (`allocates` then
+  // `bounded`) against an independent iterative from-scratch reference
+  // (Nothing=0, Bounded=1, Unbounded=2) over 120 mixed mutation rounds.
+  ctx = SKStore.Context::mcreate{};
+  funs = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/bfar_funs/"),
+  );
+  seed = 77712345;
+  nextInt = (bound: Int) -> {
+    !seed = (seed * 1103515245 + 12345).and(0x7fffffff);
+    seed % bound
+  };
+  nNodes = 20;
+  curFuns = mutable Map<Int, FPEdgesFile>[];
+  mutate = () -> {
+    ops = 1 + nextInt(4);
+    for (_ in Range(0, ops)) {
+      k = nextInt(nNodes);
+      if (nextInt(6) == 0) {
+        funs.writeArray(ctx, SKStore.IID(k), Array[]);
+        _ = curFuns.maybeRemove(k)
+      } else {
+        // 0 = no local alloc, 1 = bounded local alloc, 2 = loop/unbounded
+        kind = if (nextInt(12) == 0) 2 else if (nextInt(4) == 0) 1 else 0;
+        edges = Array::fillBy(nextInt(3), _ -> nextInt(nNodes));
+        f = FPEdgesFile(kind, edges);
+        funs.writeArray(ctx, SKStore.IID(k), Array[f]);
+        curFuns.set(k, f)
+      }
+    }
+  };
+  for (_ in Range(0, 40)) mutate();
+  ctx.update();
+
+  allocates = SKStore.FixpointDir::createBool(
+    SKStore.IID::keyType,
+    ctx,
+    funs,
+    SKStore.DirName::create("/bfar_alloc/"),
+    (c, k, isAlloc) ~> {
+      f = funs.get(c, k);
+      f.val > 0 || f.edges.any(e -> isAlloc(SKStore.IID(e)))
+    },
+  );
+  bounded = SKStore.FixpointDir::createBool(
+    SKStore.IID::keyType,
+    ctx,
+    allocates,
+    SKStore.DirName::create("/bfar_bounded/"),
+    (c, k, isBounded) ~> {
+      f = funs.get(c, k);
+      f.val < 2 && f.edges.all(e -> isBounded(SKStore.IID(e)))
+    },
+    true,
+  );
+  ctx.update();
+
+  refAmounts = () -> {
+    // 1. Reachability of local alloc (val > 0)
+    alloc = mutable UnorderedSet<Int>[];
+    ch = true;
+    while (ch) {
+      !ch = false;
+      for ((k, f) in curFuns.items()) {
+        if (
+          !alloc.contains(k) &&
+          (f.val > 0 || f.edges.any(e -> alloc.contains(e)))
+        ) {
+          alloc.insert(k);
+          !ch = true
+        }
+      }
+    };
+    // 2. Unbounded = val == 2, or can reach a cycle in `alloc`, or reaches Unbounded.
+    // Computed directly via BFS cycle check in `alloc` (independent of Kahn/LFP).
+    canReachInAlloc = (start: Int) -> {
+      seen = mutable UnorderedSet<Int>[];
+      q = mutable Vector<Int>[];
+      curFuns.maybeGet(start).each(f ->
+        for (e in f.edges) {
+          if (alloc.contains(e) && seen.maybeInsert(e)) q.push(e)
+        }
+      );
+      i = 0;
+      while (i < q.size()) {
+        u = q[i];
+        !i = i + 1;
+        curFuns.maybeGet(u).each(f ->
+          for (e in f.edges) {
+            if (alloc.contains(e) && seen.maybeInsert(e)) q.push(e)
+          }
+        )
+      };
+      seen
+    };
+    out = SortedMap<Int, Int>[];
+    for ((k, f) in curFuns.items()) {
+      if (!alloc.contains(k)) {
+        !out = out.set(k, 0)
+      } else {
+        reached = canReachInAlloc(k);
+        // Unbounded iff k has val == 2, reaches a val == 2 node, or reaches
+        // any node `u` (including k itself) that can reach itself in `alloc`.
+        unb =
+          f.val >= 2 ||
+          reached.contains(k) ||
+          reached.any(u ->
+            curFuns[u].val >= 2 || canReachInAlloc(u).contains(u)
+          );
+        !out = out.set(k, if (unb) 2 else 1)
+      }
+    };
+    out
+  };
+
+  actualAmounts = () -> {
+    aSet = snapshotBoolSet(ctx, allocates);
+    bSet = snapshotBoolSet(ctx, bounded);
+    out = SortedMap<Int, Int>[];
+    for (k in curFuns.keys()) {
+      amt = if (!aSet.contains(k)) 0 else if (bSet.contains(k)) 1 else 2;
+      !out = out.set(k, amt)
+    };
+    out
+  };
+
+  T.expectEq(actualAmounts(), refAmounts(), "bfar initial");
+  for (round in Range(0, 120)) {
+    mutate();
+    ctx.update();
+    T.expectEq(actualAmounts(), refAmounts(), `bfar round ${round}`)
+  }
+}
+
+// Regression for removeParent when parents[target][src] >= 2 (both direct edge
+// and join support from `src`): removing the direct edge must still trigger
+// DRed to evict the dead cycle {20, 30}.
+@test
+fun testFixpointRemoveDirectEdgeWithJoinCycle(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-dup-parent-roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fp-dup-parent-graph/"),
+    Array[
+      (SKStore.IID(1), FPEdgesFile(1, Array[10])),
+      (SKStore.IID(10), FPEdgesFile(10, Array[20], Array[("G", true)])),
+      (SKStore.IID(20), FPEdgesFile(20, Array[30])),
+      (SKStore.IID(30), FPEdgesFile(30, Array[], Array[("G", false)])),
+    ],
+  );
+  out = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fp-dup-parent-out/"),
+    (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+    (c, k) ~> {
+      node = graphDir.get(c, k);
+      SKStore.FixpointStep(
+        Array[SKStore.IntFile(node.val)],
+        node.edges.map(e -> SKStore.IID(e)),
+        node.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+      )
+    },
+    Some((_c, group, left, right) ~> {
+      if (
+        SKStore.SID::keyType(group).value == "G" &&
+        left.value == 10 &&
+        right.value == 30
+      ) {
+        Array[SKStore.IID(20)]
+      } else {
+        Array[]
+      }
+    }),
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, out),
+    SortedMap[1 => 1, 10 => 10, 20 => 20, 30 => 30],
+    "initial with direct+join support",
+  );
+  // Drop direct edge 10 -> 20: {20, 30} only form a dead self-supporting cycle
+  // through join(G, 10, 30) -> 20 and must be evicted.
+  graphDir.writeArray(
+    ctx,
+    SKStore.IID(10),
+    Array[FPEdgesFile(10, Array[], Array[("G", true)])],
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, out),
+    SortedMap[1 => 1, 10 => 10],
+    "dead join cycle evicted",
+  );
+}
+
+// Regression for dirty-wave fallback with a clean cycle attached to a doomed
+// dirty victim (root -> X <-> Caller -> Victim <-> M), and for `toExpand`
+// skipping nodes detached by DRed before Step 3.
+@test
+fun testFixpointDirtyWaveFallbackAndToExpandEviction(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-wave-roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  // Node IDs chosen so Victim (2) < X (3) < Caller (4) < M (5).
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fp-wave-graph/"),
+    Array[
+      (SKStore.IID(1), FPEdgesFile(1, Array[3])),
+      (SKStore.IID(3), FPEdgesFile(3, Array[4])),
+      (SKStore.IID(4), FPEdgesFile(4, Array[3, 2])),
+      (SKStore.IID(2), FPEdgesFile(2, Array[5])),
+      (SKStore.IID(5), FPEdgesFile(5, Array[2])),
+    ],
+  );
+  out = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fp-wave-out/"),
+    (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+    (c, k) ~> {
+      // Crashes if a deleted node (Victim) is evaluated before Caller detaches it!
+      node = graphDir.get(c, k);
+      SKStore.FixpointStep(
+        Array[SKStore.IntFile(node.val)],
+        node.edges.map(e -> SKStore.IID(e)),
+      )
+    },
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, out),
+    SortedMap[1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5],
+    "initial wave graph",
+  );
+  // Simultaneously dirty X (3), Caller (4) dropping edge to Victim (2), and
+  // delete Victim (2) from graphDir. Even though Victim has clean parent M (5)
+  // and Victim < X, BFS from root 1 reaches X first, then Caller, evicting
+  // {2, 5} without ever evaluating deleted node 2.
+  graphDir.writeArray(ctx, SKStore.IID(3), Array[FPEdgesFile(30, Array[4])]);
+  graphDir.writeArray(ctx, SKStore.IID(4), Array[FPEdgesFile(40, Array[3])]);
+  graphDir.writeArray(ctx, SKStore.IID(2), Array[]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, out),
+    SortedMap[1 => 1, 3 => 30, 4 => 40],
+    "victim evicted without evaluation",
+  );
+}
+
+// Regression for bulkInitFixed notifying existing per-key readers on the
+// empty -> non-empty transition.
+@test
+fun testFixpointEmptyToNonEmptyPerKeyReader(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-empty-roots/"),
+  );
+  out = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fp-empty-out/"),
+    (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+    (_c, k) ~>
+      SKStore.FixpointStep(Array[SKStore.IntFile(k.value * 10)], Array[])
+    ,
+  );
+  probe = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/fp-empty-probe/"),
+    (c, _self, k) ~> {
+      v = out.maybeGet(c, k).map(f -> f.value).default(-1);
+      Array[SKStore.IntFile(v)]
+    },
+  );
+  ctx.update();
+  T.expectEq(probe.get(ctx, SKStore.IID(7)).value, -1, "absent while empty");
+  rootsDir.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(7)]);
+  ctx.update();
+  T.expectEq(
+    probe.get(ctx, SKStore.IID(7)).value,
+    70,
+    "reader invalidated on bulkInitFixed",
+  );
+}
+
+// Covers `createWithJoinPayload` with `joinBatch`, `trackJoinReads = false`,
+// small `collectThresholdBytes` (multi-iteration `withCollectedRegion` during
+// cold build), and `revisionHandle` monotonicity / no-op stability.
+@test
+fun testFixpointJoinBatchTrackFalseAndRevision(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-batch-roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(0))],
+  );
+  // Chain 0 -> 1 -> ... -> 29 with left join members at multiples of 5 and
+  // right join members at multiples of 7; matching pairs (l, r) with
+  // l + r == 19 emit node 100 + l + r and join payload `l * 100 + r`.
+  initGraph = mutable Vector<(SKStore.IID, FPEdgesFile)>[];
+  for (i in Range(0, 30)) {
+    edges = if (i + 1 < 30) Array[i + 1] else Array[];
+    joins = mutable Vector<(String, Bool)>[];
+    if (i % 5 == 0) joins.push(("G", true));
+    if (i % 7 == 0) joins.push(("G", false));
+    initGraph.push((SKStore.IID(i), FPEdgesFile(i, edges, joins.toArray())))
+  };
+  initGraph.push((SKStore.IID(119), FPEdgesFile(119, Array[])));
+  initGraph.push((SKStore.IID(124), FPEdgesFile(124, Array[])));
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fp-batch-graph/"),
+    initGraph.toArray(),
+  );
+  outName = SKStore.DirName::create("/fp-batch-out/");
+  (out, joinOut) = SKStore.FixpointDir::createWithJoinPayload(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    outName,
+    (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+    (c, k) ~> {
+      node = graphDir.get(c, k);
+      SKStore.FixpointStep(
+        Array[SKStore.IntFile(node.val)],
+        node.edges.map(e -> SKStore.IID(e)),
+        node.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+      )
+    },
+    (_c, _group, left, right) ~> {
+      s = left.value + right.value;
+      if (s == 19 || s == 24) {
+        SKStore.FixpointJoinResult(
+          Array[SKStore.IID(100 + s)],
+          Array[SKStore.IntFile(left.value * 100 + right.value)],
+        )
+      } else {
+        SKStore.FixpointJoinResult(Array[], Array[])
+      }
+    },
+    1024,
+    false,
+    Some((_c, pairs) ~> {
+      res = mutable Vector<
+        (Int, SKStore.FixpointJoinResult<SKStore.IID, SKStore.IntFile>),
+      >[];
+      for ((idx, triple) in pairs.items()) {
+        (_, left, right) = triple;
+        s = left.value + right.value;
+        if (s == 19 || s == 24) {
+          res.push(
+            (
+              idx,
+              SKStore.FixpointJoinResult(
+                Array[SKStore.IID(100 + s)],
+                Array[SKStore.IntFile(left.value * 100 + right.value)],
+              ),
+            ),
+          )
+        }
+      };
+      res.toArray()
+    }),
+  );
+  rev = SKStore.FixpointDir::revisionHandle(outName);
+  ctx.update();
+
+  // Pairs with l in {0,5,10,15,20,25}, r in {0,7,14,21,28}:
+  // l+r == 19 -> (5, 14); l+r == 24 -> (10, 14).
+  T.expectEq(out.get(ctx, SKStore.IID(119)).value, 119, "joinBatch edge 119");
+  T.expectEq(out.get(ctx, SKStore.IID(124)).value, 124, "joinBatch edge 124");
+  T.expectEq(
+    joinOut.get(
+      ctx,
+      SKStore.FixpointJoinKey(
+        SKStore.SID("G"),
+        SKStore.IID(5),
+        SKStore.IID(14),
+      ),
+    ).value,
+    514,
+    "joinBatch payload (5, 14)",
+  );
+  rev1 = rev.get(ctx, SKStore.IID(0)).value;
+  T.expectTrue(rev1 > 0, "revision initialized");
+
+  // No-op write: same data for node 5 must not bump revision.
+  graphDir.writeArray(
+    ctx,
+    SKStore.IID(5),
+    Array[FPEdgesFile(5, Array[6], Array[("G", true)])],
+  );
+  ctx.update();
+  T.expectEq(
+    rev.get(ctx, SKStore.IID(0)).value,
+    rev1,
+    "no-op edit keeps revision unchanged",
+  );
+
+  // Drop left join membership on node 5: node 119 and payload (5,14) disappear,
+  // node 124 stays, and revision increments.
+  graphDir.writeArray(ctx, SKStore.IID(5), Array[FPEdgesFile(5, Array[6])]);
+  ctx.update();
+  T.expectTrue(out.maybeGet(ctx, SKStore.IID(119)).isNone(), "119 evicted");
+  T.expectEq(out.get(ctx, SKStore.IID(124)).value, 124, "124 retained");
+  T.expectTrue(
+    joinOut
+      .maybeGet(
+        ctx,
+        SKStore.FixpointJoinKey(
+          SKStore.SID("G"),
+          SKStore.IID(5),
+          SKStore.IID(14),
+        ),
+      )
+      .isNone(),
+    "payload (5, 14) evicted",
+  );
+  T.expectTrue(
+    rev.get(ctx, SKStore.IID(0)).value > rev1,
+    "structural edit bumps revision",
+  )
+}
+
+module end;
