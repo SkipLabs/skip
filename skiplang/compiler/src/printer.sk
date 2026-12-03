@@ -1005,10 +1005,15 @@ fun printTree(ctx: Context, t: ParseTree): Doc {
   | ParseTree.NamedParametersTree{parameters} ->
     // We want the arguments to break before the generics and return type:
     // removing the group around the arguments is a way to get that behavior.
+    parent = if (ctx.getParent(1) is ParseTree.MixedParametersTree _) {
+      ctx.getParent(2)
+    } else {
+      ctx.getParent(1)
+    };
     shouldGroup = !(
-      ctx.getParent(1) is ParseTree.MethodDeclarationTree _ ||
-      ctx.getParent(1) is ParseTree.FunctionDeclarationTree _ ||
-      ctx.getParent(1) is ParseTree.ClassConstructorDeclarationTree _
+      parent is ParseTree.MethodDeclarationTree _ ||
+      parent is ParseTree.FunctionDeclarationTree _ ||
+      parent is ParseTree.ClassConstructorDeclarationTree _
     );
     printCommaList(ctx, parameters, shouldGroup)
   | ParseTree.MixedParametersTree{positional, named, namedFirst} ->
@@ -1449,12 +1454,13 @@ fun printTree(ctx: Context, t: ParseTree): Doc {
     ]
   | ParseTree.PositionalPatternArgumentsTree{arguments}
   | ParseTree.NamedPatternArgumentsTree{arguments} ->
+    offset = if (ctx.getParent(1) is ParseTree.MixedParametersTree _) 1 else 0;
     shouldGroup = !(
-      ctx.getParent(1) is ParseTree.ClassPatternTree _ &&
-      ctx.getParent(2) is ParseTree.ParseTreeList _ &&
-      ctx.getParent(2).asList().elements.last().range ==
-        ctx.getParent(1).range &&
-      ctx.getParent(3) is ParseTree.PatternBranchTree{
+      ctx.getParent(1 + offset) is ParseTree.ClassPatternTree _ &&
+      ctx.getParent(2 + offset) is ParseTree.ParseTreeList _ &&
+      ctx.getParent(2 + offset).asList().elements.last().range ==
+        ctx.getParent(1 + offset).range &&
+      ctx.getParent(3 + offset) is ParseTree.PatternBranchTree{
         ifClause => ParseTree.IfClauseTree _,
       }
     );

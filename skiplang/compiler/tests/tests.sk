@@ -4435,6 +4435,143 @@ fun formatNestedOrPatternsTest(): void {
   T.expectEq(fmt(out), out, "nested or-pattern formatting must be idempotent");
 }
 
+fun formatMixedParametersTest(): void {
+  fmt = (src: String) ~> {
+    (parsed, _) = SkipParser.parseSource(src, false);
+    T.expectEq(parsed.errors.size(), 0, "parse errors in skfmt test");
+    SkipPrinter.printTreeToString(parsed.tree, src) + "\n"
+  };
+
+  // Short mixed declarations, lambdas, function types, calls, and patterns stay flat.
+  shortSrc =
+    "fun encode(str: String){urlSafe: Bool = false}: Array<UInt8> {\n" +
+    "  Array[]\n" +
+    "}\n" +
+    "\n" +
+    "fun decode{strict: Bool = true}(data: Array<UInt8>): String {\n" +
+    "  \"\"\n" +
+    "}\n" +
+    "\n" +
+    "type ShortFn = (Int){flag: Bool} -> Array<String>;\n" +
+    "\n" +
+    "fun testShort(x: Any): Int {\n" +
+    "  _ = (a: Int){flag: Bool} -> a;\n" +
+    "  _ = encode(s){urlSafe => true};\n" +
+    "  x match {\n" +
+    "  | Foo(a){b => c} -> 1\n" +
+    "  | _ -> 0\n" +
+    "  }\n" +
+    "}\n";
+  T.expectEq(fmt(shortSrc), shortSrc, "short mixed forms");
+
+  // Long mixed function, method, constructor, child class, and guarded pattern.
+  longIn =
+    "private fun skc_profile_options(profile: String){check: Bool = false}: Array<String> {\n" +
+    "  Array[]\n" +
+    "}\n" +
+    "\n" +
+    "private fun skc_profile_options_nf{check: Bool = false}(profile: String): Array<String> {\n" +
+    "  Array[]\n" +
+    "}\n" +
+    "\n" +
+    "class Builder {\n" +
+    "  private fun skc_profile_options(profile: String){check: Bool = false}: Array<String> {\n" +
+    "    Array[]\n" +
+    "  }\n" +
+    "\n" +
+    "  private fun skc_profile_options_nf{check: Bool = false}(profile: String): Array<String> {\n" +
+    "    Array[]\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "mutable class Parser(lex: mutable Lexer){opt: Bool = false} extends BaseParser uses Equality\n" +
+    "\n" +
+    "mutable class ParserNF{opt: Bool = false}(lex: mutable Lexer) extends BaseParser uses Equality\n" +
+    "\n" +
+    "base class Node {\n" +
+    "  children =\n" +
+    "  | VeryLongChildNodeName(firstField: SomeType, secondField: Int){namedOpt: Bool = false}\n" +
+    "}\n" +
+    "\n" +
+    "fun testPattern(x: Any): Int {\n" +
+    "  x match {\n" +
+    "  | SomeClassName(firstBinding){namedField => secondBinding} if (firstBinding > 0) -> 1\n" +
+    "  | _ -> 0\n" +
+    "  }\n" +
+    "}\n";
+  expectedLong =
+    "private fun skc_profile_options(\n" +
+    "  profile: String,\n" +
+    "){\n" +
+    "  check: Bool = false,\n" +
+    "}: Array<String> {\n" +
+    "  Array[]\n" +
+    "}\n" +
+    "\n" +
+    "private fun skc_profile_options_nf{\n" +
+    "  check: Bool = false,\n" +
+    "}(\n" +
+    "  profile: String,\n" +
+    "): Array<String> {\n" +
+    "  Array[]\n" +
+    "}\n" +
+    "\n" +
+    "class Builder {\n" +
+    "  private fun skc_profile_options(\n" +
+    "    profile: String,\n" +
+    "  ){\n" +
+    "    check: Bool = false,\n" +
+    "  }: Array<String> {\n" +
+    "    Array[]\n" +
+    "  }\n" +
+    "\n" +
+    "  private fun skc_profile_options_nf{\n" +
+    "    check: Bool = false,\n" +
+    "  }(\n" +
+    "    profile: String,\n" +
+    "  ): Array<String> {\n" +
+    "    Array[]\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "mutable class Parser(\n" +
+    "  lex: mutable Lexer,\n" +
+    "){\n" +
+    "  opt: Bool = false,\n" +
+    "} extends BaseParser uses Equality\n" +
+    "\n" +
+    "mutable class ParserNF{\n" +
+    "  opt: Bool = false,\n" +
+    "}(\n" +
+    "  lex: mutable Lexer,\n" +
+    ") extends BaseParser uses Equality\n" +
+    "\n" +
+    "base class Node {\n" +
+    "  children =\n" +
+    "  | VeryLongChildNodeName(\n" +
+    "    firstField: SomeType,\n" +
+    "    secondField: Int,\n" +
+    "  ){\n" +
+    "    namedOpt: Bool = false,\n" +
+    "  }\n" +
+    "}\n" +
+    "\n" +
+    "fun testPattern(x: Any): Int {\n" +
+    "  x match {\n" +
+    "  | SomeClassName(\n" +
+    "    firstBinding,\n" +
+    "  ){\n" +
+    "    namedField => secondBinding,\n" +
+    "  } if (firstBinding > 0) ->\n" +
+    "    1\n" +
+    "  | _ -> 0\n" +
+    "  }\n" +
+    "}\n";
+  out = fmt(longIn);
+  T.expectEq(out, expectedLong, "wrapped mixed parameters");
+  T.expectEq(fmt(out), out, "mixed-parameter formatting must be idempotent");
+}
+
 private fun rewritePreambleTargetTest(): void {
   sample =
     "; leading comment\n" +
@@ -4630,6 +4767,10 @@ untracked fun main(): void {
       T.Test{
         name => "skfmt_nested_or_patterns",
         func => () ~> formatNestedOrPatternsTest(),
+      },
+      T.Test{
+        name => "skfmt_mixed_parameters",
+        func => () ~> formatMixedParametersTest(),
       },
     ],
   );
