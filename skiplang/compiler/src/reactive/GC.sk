@@ -255,6 +255,11 @@ fun transform(
   safepoints = mutable Vector<Safepoint>[];
   for (b in f.blocks) {
     live = outs[b.id.id].clone();
+    b.terminator match {
+    | IR.Invoke(call, _, _) ->
+      for (v in definitionsOf(call)) _ = live.maybeRemove(v.id)
+    | _ -> void
+    };
     isCollectingInvoke = b.terminator match {
     | IR.Invoke(call, _, _) -> isLocalGC(call)
     | _ -> false
