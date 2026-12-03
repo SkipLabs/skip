@@ -554,11 +554,11 @@ private fun walkYieldReturnDisjoint(
     inner.breakState
   | N.While(cond, loopBody, withoutBreak) ->
     inner = mutable LoopYieldPathState{};
-    sCond1 = walkYieldReturnDisjoint(cond, state, Some(inner));
+    sCond1 = walkYieldReturnDisjoint(cond, state, loopState);
     sBody1 = walkYieldReturnDisjoint(loopBody, sCond1, Some(inner));
     header2 = state.join(sBody1).join(inner.continueState);
     sCond = if (header2 != state) {
-      sCond2 = walkYieldReturnDisjoint(cond, header2, Some(inner));
+      sCond2 = walkYieldReturnDisjoint(cond, header2, loopState);
       _ = walkYieldReturnDisjoint(loopBody, sCond2, Some(inner));
       sCond1.join(sCond2)
     } else {
@@ -572,7 +572,7 @@ private fun walkYieldReturnDisjoint(
     sCond1 = walkYieldReturnDisjoint(
       cond,
       sBody1.join(inner.continueState),
-      Some(inner),
+      loopState,
     );
     header2 = state.join(sCond1);
     sCond = if (header2 != state) {
@@ -580,7 +580,7 @@ private fun walkYieldReturnDisjoint(
       sCond2 = walkYieldReturnDisjoint(
         cond,
         sBody2.join(inner.continueState),
-        Some(inner),
+        loopState,
       );
       sCond1.join(sCond2)
     } else {
