@@ -418,7 +418,7 @@ fun linkConfig(config: Config.Config): LinkConfigFile {
       .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
       .concat(if (debugInfo) Array["-g"] else Array[])
       .concat(if (config.optLevel > 0) kSectionArgs else Array[])
-      .concat(if (config.optLevel >= kThinLTOLevel) kThinLTOArgs else Array[]),
+      .concat(if (useThinLTO(config)) kThinLTOArgs else Array[]),
   )
 }
 
@@ -466,9 +466,16 @@ const kThinLTOLevel: Int = 2;
 // at a cold link. 0: the requested level.
 const kThinLTOLinkLevel: Int = 3;
 
+// ThinLTO is disabled on Apple Mach-O targets: ld64.lld drops `__eh_frame`
+// FDEs/LSDA on arm64-apple-darwin with `-flto=thin`, causing caught Skip
+// exceptions to abort at runtime.
+fun useThinLTO(config: Config.Config): Bool {
+  config.optLevel >= kThinLTOLevel && !config.target.contains("apple")
+}
+
 // The -O level of the final link.
 fun linkOptLevel(config: Config.Config): Int {
-  if (config.optLevel >= kThinLTOLevel) {
+  if (useThinLTO(config)) {
     max(config.optLevel, kThinLTOLinkLevel)
   } else {
     config.optLevel
@@ -1129,7 +1136,7 @@ fun link(
     } else {
       Array["-S"]
     };
-    ltoArgs = if (config.optLevel >= kThinLTOLevel) {
+    ltoArgs = if (useThinLTO(config)) {
       Array[
         `--lto-O${linkOptLevel(config)}`,
         `--thinlto-cache-dir=${config.output}.objs/thinlto-cache`,
@@ -1171,16 +1178,8 @@ fun link(
       Array<String>[]
     };
     cacheDir = `${config.output}.objs/thinlto-cache`;
-    thinLtoArgs = if (config.optLevel >= kThinLTOLevel) {
-      kThinLTOArgs.concat(
-        Array[
-          if (isApple) {
-            `-Wl,-cache_path_lto,${cacheDir}`
-          } else {
-            `-Wl,--thinlto-cache-dir=${cacheDir}`
-          },
-        ],
-      )
+    thinLtoArgs = if (useThinLTO(config)) {
+      kThinLTOArgs.concat(Array[`-Wl,--thinlto-cache-dir=${cacheDir}`])
     } else {
       Array<String>[]
     };
