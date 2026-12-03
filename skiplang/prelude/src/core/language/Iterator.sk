@@ -332,46 +332,66 @@ mutable class .EmptyIterator<+T>() extends Iterator<T> {
 }
 
 // See Iterator#concat()
+//
+// Two-state machine without an extra tag field:
+// - Initially: `first` is the active iterator being drained and `second` is
+//   the tail iterator waiting to run.
+// - Transition: once `first` yields `None()`, `second` is promoted into
+//   `first` and `second` is replaced with `EmptyIterator` (dropping the
+//   exhausted iterator). From then on, `next()` polls `second` directly with
+//   no extra branch, and `sizeHint()` naturally computes `n2 + 0 = n2` (or
+//   `None()` if `second`'s size is unknown).
+// - Done: once the promoted `first` yields `None()` while `second` is already
+//   `EmptyIterator`, `first` is also replaced with `second` and `None()` is
+//   returned.
+// (Note: `?mutable Iterator<T>` cannot be used as a field read in `readonly
+// fun sizeHint()` because `Option` is an immutable class and `Iterator` has
+// subtypes holding mutable lambdas such as `MapIterator`.)
 mutable class ConcatIterator<+T>(
   private mutable first: mutable Iterator<T>,
-  private second: mutable Iterator<T>,
-  private mutable firstDone: Bool = false,
+  private mutable second: mutable Iterator<T>,
 ) extends Iterator<T> {
   readonly fun sizeHint(): ?Int {
-    s2 = this.second.sizeHint();
-    if (this.firstDone) {
-      s2
-    } else {
-      (this.first.sizeHint(), s2) match {
-      | (Some(n1), Some(n2)) -> Some(n1 + n2)
-      | _ -> None()
-      }
+    (this.first.sizeHint(), this.second.sizeHint()) match {
+    | (Some(n1), Some(n2)) -> Some(n1 + n2)
+    | _ -> None()
     }
   }
 
   mutable fun next(): ?T {
-    if (!this.firstDone) {
-      this.first.next() match {
-      | s @ Some _ -> return s
-      | None() ->
-        this.!firstDone = true;
-        this.!first = mutable EmptyIterator()
+    this.first.next() match {
+    | s @ Some _ -> s
+    | None() ->
+      if (this.second is EmptyIterator _) {
+        this.!first = this.second;
+        None()
+      } else {
+        this.!first = this.second;
+        this.!second = mutable EmptyIterator();
+        this.first.next()
       }
-    };
-    this.second.next()
+    }
   }
 
   mutable fun each(f: T -> void): void {
-    if (!this.firstDone) {
-      this.first.each(f);
-      this.!firstDone = true;
-      this.!first = mutable EmptyIterator()
-    };
-    this.second.each(f)
+    this.first.each(f);
+    if (this.second is EmptyIterator _) {
+      this.!first = this.second
+    } else {
+      this.second.each(f);
+      empty = mutable EmptyIterator();
+      this.!first = empty;
+      this.!second = empty
+    }
   }
 }
 
 // See Iterator::concatAll()
+//
+// State machine: `idx` indexes the current iterator in `iters` (or
+// `iters.size()` once all iterators are exhausted). Whenever `iters[idx]`
+// yields `None()`, `idx` advances until an element is produced or all
+// iterators are exhausted.
 mutable class ConcatAllIterator<+T>(
   private iters: readonly Array<mutable Iterator<T>>,
   private mutable idx: Int = 0,
