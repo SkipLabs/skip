@@ -3032,10 +3032,34 @@ class Converter private (
             GMethodDef{
               function => Some((_context, receiver) ~> {
                 generatorType = GTapply(receiver, Mutable(), tparams);
+                optionType = GTapply(
+                  FrontEndLazyGClass("Option"),
+                  Readonly(),
+                  yieldedTargs,
+                );
+                noneObj = GObject{
+                  id => GInstrID(1),
+                  typ => GTapply(
+                    FrontEndLazyGClass("None"),
+                    DeepFrozen(),
+                    yieldedTargs,
+                  ),
+                  pos,
+                  args => Array[],
+                };
+                noneVal = GCast{
+                  id => GInstrID(2),
+                  typ => optionType,
+                  value => noneObj,
+                  pos,
+                };
 
                 // Produce a skeleton for the "next" method. The body will
                 // be filled in for real much later, once the ramp up function
-                // has been optimized and gets split in two.
+                // has been optimized and gets split in two. Returning None()
+                // rather than GUnreachable avoids an unreachable-only 0-byte
+                // LLVM function (zero-length .eh_frame FDE hazard on Linux)
+                // if all yields are eliminated before FunSpecializer.
                 nextImpl = GFunction{
                   funInfo => GFunInfo{
                     gfunction => GFunctionName(receiver.nameStr() + "::next"),
@@ -3043,28 +3067,24 @@ class Converter private (
                       isMutable => false,
                       isTracked => funInfo.funType.isTracked,
                       params => Array[generatorType],
-                      returnType => GTapply(
-                        FrontEndLazyGClass("Option"),
-                        Readonly(),
-                        yieldedTargs,
-                      ),
+                      returnType => optionType,
                     },
                     tparams,
                     pos,
                     className => Some(receiver.name()),
                     annotations => funInfo.annotations,
                   },
-                  params => Array[GFunParam{typ => generatorType, pos}],
+                  params => Array[
+                    GFunParam{id => GInstrID(0), typ => generatorType, pos},
+                  ],
                   blocks => Array[
-                    // Dummy body for now.
                     GBlock{
                       id => GBlockID(0),
                       pos,
                       instrs => Vector[
-                        GUnreachable{
-                          why => "incomplete generator 'next' method",
-                          pos,
-                        },
+                        noneObj,
+                        noneVal,
+                        GReturn{id => GInstrID(3), value => noneVal, pos},
                       ],
                     },
                   ],
