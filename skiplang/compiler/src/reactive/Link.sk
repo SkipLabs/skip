@@ -14,8 +14,15 @@ module alias T = ReactiveText;
 
 module ReactiveLink;
 
-// Support code of the new backend, in LLVM: type tests and array cloning
-// through the per-class tables (CODEGEN.md, section 3).
+// LLVM IR runtime helpers emitted as `linkonce_odr hidden` into units that
+// need them (64-bit native and 32-bit wasm layouts; see CODEGEN.md section 3):
+// - `@sk_backend_has_ancestor(obj, classHash)`: checks whether `obj`'s vtable
+//   ancestor table contains `classHash`, used for type switches on non-final
+//   base classes/traits without assigning global class tag IDs across units.
+// - `@sk_backend_array_clone(arr)`: allocates and copies an array including
+//   its header using the element size from its `gctype`.
+// Kept inline here rather than in `libskip_runtime` so the reactive backend's
+// vtable layout stays decoupled from the legacy backend while both coexist.
 const kSupport64: String = `
 ; vtable = { ptr call, ptr gctype, ptr ancestors, i64 classHash, [N x ptr] methods }
 ; ancestors = { i64 n, [n x i64] } sorted
