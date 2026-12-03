@@ -1,0 +1,398 @@
+/**
+ * Specialized IR of the new backend.
+ *
+ * Independent of the existing IR (src/IR.sk): no SFunctionID, no SClassID,
+ * no superposition. Every identity is structural:
+ *
+ * - a function is a `FunId`: the generic callable and its type arguments;
+ * - a class is a `ClassId`: the canonical class type, without the outer
+ *   mutability;
+ * - a value type is a `Ty`: a class with a mutability.
+ *
+ * Value classes are scalarized: a value of a value class is a set of SSA
+ * values, one per scalar leaf of its shape (see ReactiveShapes). Values are
+ * `ValueId`s, local to a function; blocks are `BlockId`s, local too.
+ */
+
+module alias O = ReactiveGIR;
+
+module ReactiveIR;
+
+/*****************************************************************************/
+/* Identities. */
+/*****************************************************************************/
+
+// A specialized function: generic callable and concrete type arguments.
+class FunId(name: String, targs: Array<String>) uses Orderable, Hashable, Show {
+  fun toString(): String {
+    if (this.targs.isEmpty()) this.name else {
+      this.name + "<" + this.targs.join(", ") + ">"
+    }
+  }
+
+  static fun fromInstance(i: ReactiveModel.Instance): FunId {
+    FunId(i.callable.gname().id, i.targs.map(t -> t.toString()))
+  }
+}
+
+// A runtime class: canonical generic class and type arguments. Identity is
+// the printed form `value`; `typ` is the canonical type it names, kept so
+// that later phases (layout, emission) never have to parse names.
+class ClassId(value: String, typ: O.GTapply) uses Orderable, Hashable, Show {
+  fun toString(): String {
+    this.value
+  }
+
+  fun ==(other: ClassId): Bool {
+    this.value == other.value
+  }
+
+  fun !=(other: ClassId): Bool {
+    this.value != other.value
+  }
+
+  fun compare(other: ClassId): Order {
+    this.value.compare(other.value)
+  }
+
+  fun hash(): Int {
+    this.value.hash()
+  }
+
+  // Name of the generic class (no type arguments).
+  fun genericName(): String {
+    this.typ.generic.nameStr()
+  }
+
+  static fun fromType(t: O.GTapply): ClassId {
+    ClassId(ReactiveModel.classIdentity(t), t)
+  }
+}
+
+// The type of a scalar value: a class and the mutability of the reference.
+class Ty(cls: ClassId, mutability: Mutability) uses Orderable, Hashable, Show {
+  fun toString(): String {
+    this.mutability match {
+    | DeepFrozen() -> this.cls.value
+    | m -> `${m} ${this.cls.value}`
+    }
+  }
+}
+
+value class ValueId(id: Int) uses Orderable, Hashable, Show {
+  fun toString(): String {
+    "%" + this.id
+  }
+}
+
+value class BlockId(id: Int) uses Orderable, Hashable, Show {
+  fun toString(): String {
+    "b" + this.id
+  }
+}
+
+/*****************************************************************************/
+/* Scalar representation of values. */
+/*****************************************************************************/
+
+// How one scalar is stored and passed.
+base class Scalar uses Equality, Show {
+  children =
+  | SInt(bits: Int)
+  | SFloat(bits: Int)
+  // Pointer to a GC-managed object (reference class, String, Array...).
+  | SGCPointer()
+  // Pointer outside the GC heap.
+  | SNonGCPointer()
+
+  fun toString(): String
+  | SInt(bits) -> "i" + bits
+  | SFloat(bits) -> "f" + bits
+  | SGCPointer() -> "gcptr"
+  | SNonGCPointer() -> "ptr"
+}
+
+// A value of some type, decomposed into named scalar leaves. A leaf has an
+// empty path for a scalar type; for a value class, paths name the fields
+// (dot separated, nested value classes expanded).
+class Leaf(path: String, ty: Ty, scalar: Scalar)
+
+/*****************************************************************************/
+/* Instructions. */
+/*****************************************************************************/
+
+base class Constant uses Show {
+  children =
+  | CBool(value: Bool)
+  | CInt(ty: Ty, value: Int)
+  | CFloat(value: Float)
+  | CChar(value: Int)
+  | CString(value: String)
+  | CPointer(ty: Ty, value: Int)
+  | CZero(ty: Ty)
+  | CVoid()
+
+  fun toString(): String
+  | CBool(v) -> v.toString()
+  | CInt(ty, v) -> `${v}:${ty}`
+  | CFloat(v) -> v.toString()
+  | CChar(v) -> `char(${v})`
+  | CString(v) -> `"${v}"`
+  | CPointer(ty, v) -> `ptr(${v}):${ty}`
+  | CZero(ty) -> `zero:${ty}`
+  | CVoid() -> "void"
+}
+
+// Where a call goes.
+base class Callee uses Show {
+  children =
+  // Statically known function.
+  | Direct(fun_: FunId)
+  // Dispatched through the receiver's class (first argument). The traversal
+  // made every possible implementation reachable.
+  | Virtual(method: String, methodTargs: Array<String>)
+
+  fun toString(): String
+  | Direct(f) -> f.toString()
+  | Virtual(m, targs) ->
+    "virtual " + m + (if (targs.isEmpty()) "" else "<" + targs.join(", ") + ">")
+}
+
+base class Instr uses Show {
+  children =
+  // results: one value per scalar leaf of the result (none for void).
+  | Const(result: ValueId, constant: Constant)
+  | Call(
+    results: Array<(ValueId, Ty)>,
+    callee: Callee,
+    args: Array<ValueId>,
+    returns: Bool,
+  )
+  // `onStack`: allocated in the stack frame (a local variable box no
+  // closure captures), else on the obstack.
+  | NewObject(result: ValueId, ty: Ty, args: Array<ValueId>, onStack: Bool)
+  | NewArray(result: ValueId, ty: Ty, args: Array<ValueId>, count: Int)
+  | GetField(result: ValueId, ty: Ty, obj: ValueId, field: String)
+  | SetField(obj: ValueId, field: String, value: ValueId)
+  | With(
+    result: ValueId,
+    ty: Ty,
+    obj: ValueId,
+    fields: Array<(String, ValueId)>,
+  )
+  | GetConst(result: ValueId, ty: Ty, name: String, index: Int)
+  | Cast(result: ValueId, ty: Ty, value: ValueId)
+  | Freeze(result: ValueId, ty: Ty, value: ValueId)
+  | ZeroExtend(result: ValueId, ty: Ty, value: ValueId)
+  // Raw bits of a pointer, as an integer (Option sentinels).
+  | Reinterpret(result: ValueId, ty: Ty, value: ValueId)
+  | IntNe(result: ValueId, lhs: ValueId, rhs: ValueId)
+  | LandingPad(result: ValueId)
+  | Yield(values: Array<ValueId>)
+  // Source variable `name`, of canonical type `sourceType`, holds `values`
+  // from here on: one value per scalar leaf, `paths[i]` naming the leaf of
+  // values[i]. `byRef`: values[0] is the object holding it, in the field
+  // paths[0] (`value` of a LocalVariable box, or a generator field).
+  // Never keeps a value alive.
+  | DebugValue(
+    name: String,
+    sourceType: O.GTapply,
+    values: Array<ValueId>,
+    paths: Array<String>,
+    byRef: Bool,
+    scope: Int,
+  )
+  // Obstack note at function entry: where the function's allocations start
+  // (ReactiveGC).
+  | GcNote(result: ValueId)
+  // Obstack collection back to `note` (ReactiveGC). The live GC roots are in
+  // the stack slots `slots` and in the GC pointer fields of the live stack
+  // objects `stackObjects`: the collector may move them in place. `escapes`
+  // are parameters through which objects of this frame may be reachable;
+  // they are read, not moved. `manual`: an explicit localGC() or an @gc
+  // function, as opposed to the automatic collection (--autogc).
+  | GcCollect(
+    note: ValueId,
+    slots: Array<Int>,
+    stackObjects: Array<ValueId>,
+    escapes: Array<ValueId>,
+    manual: Bool,
+  )
+  // A GC root kept in stack slot `slot` (Function.gcSlots) so that a
+  // collection can move it: stored after its definition, reloaded before
+  // each use.
+  | Spill(slot: Int, value: ValueId)
+  | Reload(result: ValueId, ty: Ty, slot: Int)
+
+  fun toString(): String
+  | Const(r, c) -> `${r} = ${c}`
+  | Call(rs, callee, args, returns) ->
+    lhs = if (rs.isEmpty()) "" else {
+      rs.map(p -> `${p.i0}:${p.i1}`).join(", ") + " = "
+    };
+    `${lhs}call ${callee}(${args.join(", ")})` +
+      (if (returns) "" else " noreturn")
+  | NewObject(r, ty, args, onStack) ->
+    `${r} = new ${if (onStack) "stack " else ""}${ty}(${args.join(", ")})`
+  | NewArray(r, ty, args, count) ->
+    `${r} = array ${ty}(${count})[${args.join(", ")}]`
+  | GetField(r, ty, obj, f) -> `${r}:${ty} = ${obj}.${f}`
+  | SetField(obj, f, v) -> `${obj}.${f} = ${v}`
+  | With(r, ty, obj, fs) ->
+    `${r}:${ty} = ${obj} with {${fs.map(p -> `${p.i0} => ${p.i1}`).join(", ")}}`
+  | GetConst(r, ty, name, index) -> `${r}:${ty} = const ${name}[${index}]`
+  | Cast(r, ty, v) -> `${r} = cast ${v} to ${ty}`
+  | Freeze(r, ty, v) -> `${r} = freeze ${v} to ${ty}`
+  | ZeroExtend(r, ty, v) -> `${r} = zext ${v} to ${ty}`
+  | Reinterpret(r, ty, v) -> `${r} = bits ${v} as ${ty}`
+  | IntNe(r, a, b) -> `${r} = ${a} != ${b}`
+  | LandingPad(r) -> `${r} = landingpad`
+  | Yield(vs) -> `yield ${vs.join(", ")}`
+  | DebugValue(name, t, vs, _, byRef, _) ->
+    `debug ${name}: ${t} = ${if (byRef) "*" else ""}${vs.join(", ")}`
+  | GcNote(r) -> `${r} = gc note`
+  | GcCollect(note, slots, stackObjects, escapes, manual) ->
+    `gc ${if (manual) "collect" else "auto"} ${note} slots [${slots.join(
+      ", ",
+    )}] stack [${stackObjects.join(", ")}] escapes [${escapes.join(", ")}]`
+  | Spill(slot, v) -> `spill ${v} to slot ${slot}`
+  | Reload(r, ty, slot) -> `${r}:${ty} = reload slot ${slot}`
+}
+
+base class Terminator uses Show {
+  children =
+  | Return(values: Array<ValueId>)
+  | Jump(target: BlockId)
+  | If(predicate: ValueId, ifTrue: BlockId, ifFalse: BlockId)
+  | IntSwitch(value: ValueId, cases: Array<Int>, targets: Array<BlockId>)
+  | StringSwitch(value: ValueId, cases: Array<String>, targets: Array<BlockId>)
+  // targets[0] is the default; targets[i + 1] matches classes[i].
+  // `isFinal[i]` is true when classes[i] is a concrete (final) class, so its
+  // exact classHash in vtable[4] decides the match without scanning ancestors.
+  | TypeSwitch(
+    value: ValueId,
+    classes: Array<O.GClassName>,
+    isFinal: Array<Bool>,
+    targets: Array<BlockId>,
+  )
+  // A call inside a try: continues at normal, or unwinds to landing.
+  | Invoke(call: Instr, normal: BlockId, landing: BlockId)
+  | Throw(exception: ValueId)
+  | Unreachable(why: String)
+  | YieldBreak()
+
+  fun toString(): String
+  | Return(vs) -> `return ${vs.join(", ")}`
+  | Jump(t) -> `jump ${t}`
+  | If(p, t, f) -> `if ${p} then ${t} else ${f}`
+  | IntSwitch(v, cs, ts) -> `switch ${v} ${cs} -> ${ts}`
+  | StringSwitch(v, cs, ts) -> `switch ${v} ${cs} -> ${ts}`
+  | TypeSwitch(v, cs, _, ts) ->
+    `typeswitch ${v} [${cs.map(c -> c.id).join(", ")}] -> ${ts}`
+  | Invoke(call, n, l) -> `invoke ${call} to ${n} unwind ${l}`
+  | Throw(e) -> `throw ${e}`
+  | Unreachable(why) -> `unreachable (${why})`
+  | YieldBreak() -> "yield break"
+}
+
+// positions[i] is the source position of instrs[i]; the terminator has its
+// own. They are symbolic (SourcePositions) and resolved only at emission.
+// scopes[i] is the source lexical block of instrs[i] (Function.scopes).
+class Block(
+  id: BlockId,
+  name: String,
+  instrs: Array<Instr>,
+  positions: Array<FileRange>,
+  terminator: Terminator,
+  terminatorPos: FileRange,
+  scopes: Array<Int>,
+  terminatorScope: Int,
+)
+
+/*****************************************************************************/
+/* Functions. */
+/*****************************************************************************/
+
+// One scalar parameter. A source parameter of a value class is split into
+// several Params sharing `source`; `path` names the leaf inside it (empty
+// for a scalar). `sourceType` is the canonical type of the source parameter.
+// Together they let the debug info reassemble the source parameter.
+class Param(
+  value: ValueId,
+  name: String,
+  ty: Ty,
+  source: String,
+  path: String,
+  sourceType: O.GTapply,
+)
+
+base class Kind uses Equality {
+  children =
+  | KNormal()
+  | KNative()
+  | KGenerator()
+}
+
+class Function(
+  id: FunId,
+  pos: FileRange,
+  kind: Kind,
+  params: Array<Param>,
+  // Scalar leaves of the return type, in order.
+  returnType: Array<Ty>,
+  isMutable: Bool,
+  isTracked: Bool,
+  annotations: SSet,
+  // Empty for native functions and declarations.
+  blocks: Array<Block>,
+  // Lexical blocks of DebugValue scopes: (id, parent, position); id 0 is
+  // the function body.
+  scopes: Array<(Int, Int, FileRange)> = Array[],
+  // Types of the stack slots of the GC roots (Spill, Reload).
+  gcSlots: Array<Ty> = Array[],
+  // False when the specialized return type cannot be instantiated (e.g. `never`).
+  returnTypeCanInstantiate: Bool = true,
+) {
+  // Expanded in place at its call sites by the emission. Some @intrinsic
+  // functions have a Skip body (Int::ugeImpl, Int::clzImpl...): the body is
+  // what other backends without the intrinsic would run, never this one.
+  // As src/intrinsics.sk, a few functions are expanded by name without the
+  // annotation (Array::size is even @no_inline).
+  fun isIntrinsic(): Bool {
+    kIntrinsicsByName.contains(this.id.name) ||
+      annotationsContainParam(this.annotations, "@intrinsic", this.pos).isSome()
+  }
+
+  fun dump(): String {
+    lines = mutable Vector[
+      `fun ${this.id}(${this.params.map(p ->
+        `${p.value} ${p.name}: ${p.ty}`
+      ).join(", ")}): (${this.returnType.join(", ")})`,
+    ];
+    for (b in this.blocks) {
+      lines.push(`  ${b.id} ${b.name}:`);
+      for (i in b.instrs) lines.push(`    ${i}`);
+      lines.push(`    ${b.terminator}`)
+    };
+    lines.join("\n")
+  }
+}
+
+// Functions IntrinsicsInliner (src/intrinsics.sk) expands without an
+// @intrinsic annotation.
+const kIntrinsicsByName: SSet = SSet[
+  "Array::size",
+  "Array::clone",
+  "Float::negate",
+  "Sequence.unsafeCopyStringBytesTo",
+  "String.byteSize",
+  "String.getByte",
+  "String::isEmpty",
+  "String::==",
+  "String::!=",
+  "intern",
+];
+
+class FunctionFile(value: Function) extends SKStore.File
+
+module end;

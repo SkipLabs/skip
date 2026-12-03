@@ -1,0 +1,296 @@
+/**
+ * Keys and files shared by the phases of the new backend.
+ *
+ * Identities are structural: an instance is a generic callable applied to
+ * concrete type arguments, a class is a generic class applied to concrete
+ * type arguments. Keys compare by their printed form, which only depends on
+ * those structures, never on discovery order.
+ */
+
+module alias O = ReactiveGIR;
+
+module ReactiveModel;
+
+/*****************************************************************************/
+/* Type helpers. */
+/*****************************************************************************/
+
+fun typesToString(types: Array<O.GType>): String {
+  if (types.isEmpty()) "" else {
+    "<" + types.map(t -> t.toString()).join(", ") + ">"
+  }
+}
+
+// Nesting depth of a type: Int is 1, Array<Int> is 2, Array<Array<Int>> is 3.
+fun typeDepth(t: O.GType): Int {
+  t match {
+  | O.GTapply(_, _, targs) ->
+    1 + targs.foldl((acc, a) -> max(acc, typeDepth(a)), 0)
+  | O.GTparam _ -> 1
+  }
+}
+
+fun typesDepth(types: Array<O.GType>): Int {
+  types.foldl((acc, t) -> max(acc, typeDepth(t)), 0)
+}
+
+// Bind `tparams` to `targs` and apply the binding to `t`.
+fun substitute(
+  tparams: Array<O.GTparam>,
+  targs: Array<O.GType>,
+  t: O.GType,
+): O.GType {
+  if (tparams.isEmpty()) return t;
+  t.applyTparams(bindings(tparams, targs))
+}
+
+fun bindings(
+  tparams: Array<O.GTparam>,
+  targs: Array<O.GType>,
+): UnorderedMap<O.GTparam, O.GType> {
+  invariant(
+    tparams.size() == targs.size(),
+    `Type argument count mismatch: expected ${tparams.size()}, got ${targs.size()}`,
+  );
+  env = UnorderedMap<O.GTparam, O.GType>::mcreate(tparams.size());
+  tparams.eachWithIndex((i, p) -> env.add(p, targs[i]));
+  env.chill()
+}
+
+/*****************************************************************************/
+/* Instances: a generic callable applied to concrete type arguments. */
+/*****************************************************************************/
+
+// Keeps its printed form (`id`), its identity everywhere: the traversal,
+// the keys and the result use it for every instance it meets.
+class Instance private (
+  callable: O.LazyGFun,
+  targs: Array<O.GType>,
+  id: String,
+) {
+  static fun create(callable: O.LazyGFun, targs: Array<O.GType>): this {
+    static(callable, targs, callable.gname().id + typesToString(targs))
+  }
+
+  fun toString(): String {
+    this.id
+  }
+}
+
+// Keys keep their printed form (`id`): SKStore compares keys at every read
+// it records, and printing types again each time allocated most of the
+// traversal's memory.
+class InstanceKey private (value: Instance, id: String) extends SKStore.Key {
+  static fun create(value: Instance): this {
+    static(value, value.toString())
+  }
+
+  fun toString(): String {
+    this.id
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | k @ InstanceKey _ -> this.id.compare(k.id)
+    | _ -> invariant_violation("Heterogeneous keys found")
+    }
+  }
+}
+
+class InstanceFile(value: Instance) extends SKStore.File
+
+/*****************************************************************************/
+/* Classes: a generic class applied to concrete type arguments. */
+/*****************************************************************************/
+
+// Keyed by class identity: generic class and type arguments, without the
+// outer mutability (a mutable and a frozen Foo<Int> are one runtime class).
+class ClassKey private (typ: O.GTapply, id: String) extends SKStore.Key {
+  static fun create(typ: O.GTapply): this {
+    static(typ, classIdentity(typ))
+  }
+
+  fun toString(): String {
+    this.id
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | k @ ClassKey _ -> this.id.compare(k.id)
+    | _ -> invariant_violation("Heterogeneous keys found")
+    }
+  }
+}
+
+fun classIdentity(t: O.GTapply): String {
+  t.generic.nameStr() + typesToString(t.targs)
+}
+
+// Non-zero structural hash when `t` carries a LiteralLazyGClass (a closure or
+// awaitable class embedded inline in its type rather than looked up by name).
+// Two builds of the same closure can keep the same `classIdentity` while
+// changing captured field names/types; including this hash in keys that hold
+// `GTapply` ensures incremental edits retract the stale class and publish the
+// new one.
+fun literalTypeHash(t: O.GType): Int {
+  t match {
+  | O.GTapply(generic, _, targs) ->
+    h = generic match {
+    | O.LiteralLazyGClass(cls) -> hash(cls)
+    | _ -> 0
+    };
+    for (a in targs) {
+      ah = literalTypeHash(a);
+      if (ah != 0) !h = (h, ah).hash()
+    };
+    h
+  | O.GTparam _ -> 0
+  }
+}
+
+fun literalCallableHash(callable: O.LazyGFun): Int {
+  callable match {
+  | O.DoneLazyGFun{function} -> hash(function)
+  | O.BodyLazyGFun{body} -> hash(body)
+  | O.InspectLazyGFun{funInfo} ->
+    h = 0;
+    for (p in funInfo.funType.params) {
+      ph = literalTypeHash(p);
+      if (ph != 0) !h = (h, ph).hash()
+    };
+    h
+  | _ -> 0
+  }
+}
+
+fun literalInstanceHash(inst: Instance): Int {
+  h = literalCallableHash(inst.callable);
+  for (a in inst.targs) {
+    ah = literalTypeHash(a);
+    if (ah != 0) !h = (h, ah).hash()
+  };
+  h
+}
+
+// A class met by the traversal. `concrete`: instances can exist at runtime
+// (a concrete reference class); otherwise a base class, trait or value
+// class, still needed to access fields through a supertype.
+class LiveClassFile(typ: O.GTapply, concrete: Bool) extends SKStore.File
+
+/*****************************************************************************/
+/* Roots. */
+/*****************************************************************************/
+
+class RootsFile(instances: Array<Instance>) extends SKStore.File
+
+/*****************************************************************************/
+/* Request templates: what a generic body asks for, in its own type
+ * parameters. */
+/*****************************************************************************/
+
+base class Request {
+  children =
+  // Direct call of a function or static method.
+  | RCall(callee: O.LazyGFun, targs: Array<O.GType>)
+  // Method call on a receiver; virtual unless the receiver class is final.
+  | RMethod(
+    receiver: O.GType,
+    method: String,
+    source: O.LazyGClass,
+    targs: Array<O.GType>,
+    returnType: O.GType,
+  )
+  // Creation of an object: makes its class live.
+  | RObject(typ: O.GType)
+  // Type test on a value against generic class names.
+  | RTypeSwitch(value: O.GType, cases: Array<O.GClassName>)
+  // A type used by the body (parameter or instruction result). The existing
+  // specializer creates every class it meets this way, and a known final
+  // class receives the virtual calls made on its supertypes, even when no
+  // object literal creates it (arrays, strings built by the runtime...).
+  | RType(typ: O.GType)
+}
+
+fun requestToString(r: Request): String {
+  r match {
+  | RCall(callee, targs) -> `call ${callee.gname().id}${typesToString(targs)}`
+  | RMethod(receiver, method, source, targs, _) ->
+    `method ${receiver}::${method}${typesToString(
+      targs,
+    )} (source ${source.nameStr()})`
+  | RObject(typ) -> `object ${typ}`
+  | RTypeSwitch(value, cases) ->
+    `typeswitch ${value} [${cases.map(c -> c.id).join(", ")}]`
+  | RType(typ) -> `type ${typ}`
+  }
+}
+
+class Template(
+  callable: O.LazyGFun,
+  tparams: Array<O.GTparam>,
+  requests: Array<Request>,
+)
+
+class TemplateKey private (
+  callable: O.LazyGFun,
+  id: String,
+  contentHash: Int,
+) extends SKStore.Key {
+  static fun create(callable: O.LazyGFun): this {
+    static(callable, callable.toString(), literalCallableHash(callable))
+  }
+
+  fun toString(): String {
+    if (this.contentHash == 0) this.id else `${this.id}#${this.contentHash}`
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | k @ TemplateKey _ ->
+      this.id.compare(k.id) match {
+      | EQ() -> this.contentHash.compare(k.contentHash)
+      | c -> c
+      }
+    | _ -> invariant_violation("Heterogeneous keys found")
+    }
+  }
+}
+
+class TemplateFile(value: Template) extends SKStore.File
+
+/*****************************************************************************/
+/* Reachability result. */
+/*****************************************************************************/
+
+// Name of a virtual method entry: method name and concrete method type
+// arguments. Call sites (ReactiveIR.Virtual) and method tables use it.
+fun selector(method: String, targs: Array<String>): String {
+  if (targs.isEmpty()) method else method + "<" + targs.join(", ") + ">"
+}
+
+// One entry of a class's method table: calling `selector` on an instance
+// of class `cls` runs `target`. `expectedReturns` records the call-site
+// scalar return shape when different virtual call sites may expect distinct
+// return signatures (e.g. a method returning `_` overriding one returning
+// `Int` or `void`).
+class DispatchEntry(
+  cls: String,
+  selector: String,
+  target: Instance,
+  expectedReturns: ?Array<ReactiveIR.Scalar> = None(),
+)
+
+class DispatchFile(entries: Array<DispatchEntry>) extends SKStore.File
+
+// The single implementation a virtual call can reach.
+class DevirtualizedFile(target: Instance) extends SKStore.File
+
+/*****************************************************************************/
+/* Directory names. */
+/*****************************************************************************/
+
+fun dirName(phase: String, operation: String): SKStore.DirName {
+  SKStore.DirName::create(`/reactive/${phase}/${operation}/`)
+}
+
+module end;
