@@ -42,6 +42,21 @@ before/after snippet when it helps.
 
 <!-- Newest entries first. Add yours at the top of this section. -->
 
+### Use mixed parameters for primary subject(s) + named options/flags
+
+When a function, method, or constructor takes 1–2 obvious required inputs plus optional flags or configuration (especially `Bool`s), put the primary subject(s) positional and the options named with defaults, and standardize on positional-first `(pos){named}` across declarations, calls, and patterns. Keep simple/pipe/callback APIs pure positional (mixed calls don't work with `|>` and closures can't omit defaults), and keep symmetric same-type inputs or config-only records pure named (`Path.relativeTo{path, base}`, `Range::create{start, length}`).
+
+    // worse: boolean trap at call sites — `encode(s, true)` is opaque
+    fun encode(str: String, urlSafe: Bool = false): Array<UInt8>
+
+    // better: subject positional, defaulted flag named
+    fun encode(str: String){urlSafe: Bool = false}: Array<UInt8>
+    encode(s)                    // common case: no ceremony
+    encode(s){urlSafe => true}   // option is self-documenting
+
+    // don't mix symmetric inputs — use pure named instead
+    fun relativeTo{path: String, base: String}: String
+
 ### Use the author's affiliation in new file copyright headers
 
 Do not copy `Copyright (c) Facebook, Inc.` headers from legacy files when creating new `.sk` or C files — use the author's affiliation (e.g. `Copyright (c) Mistral AI.` or `Copyright (c) SkipLabs, Inc.`) under the repo's MIT license. When adapting or vendoring third-party algorithms (e.g. BSD-2-Clause, MIT, CC0-1.0), verify license compatibility with MIT and include the full required upstream license notice in the file header.
