@@ -571,6 +571,8 @@ mutable class FunEmitter(
   stackBoxes: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
   // Stack-allocated NewObject ids whose entry-block alloca has been emitted.
   stackAllocated: mutable UnorderedSet<Int> = mutable UnorderedSet[],
+  // For TCO functions, maps parameter value id -> entry-block `%tco.in.<i>`.
+  tcoParamIn: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
   // Variables living in a box whose slot is already declared.
   boxed: mutable UnorderedSet<
     (String, Int, String, Int),
@@ -1378,7 +1380,12 @@ mutable class FunEmitter(
       // method) holds the variable for the whole call: written in the
       // prologue, so the slot is valid whichever state the call resumes.
       if (objIsParam) {
-        this.slots.w(`  store ${values[0].i1}, ptr ${slot}\n`);
+        entryVal = boxValues
+          .maybeGet(0)
+          .flatMap(id -> this.tcoParamIn.maybeGet(id))
+          .map(reg -> `${values[0].i1.split(" ")[0]} ${reg}`)
+          .default(values[0].i1);
+        this.slots.w(`  store ${entryVal}, ptr ${slot}\n`);
         this.declare(
           slot,
           variable,
@@ -1404,14 +1411,14 @@ mutable class FunEmitter(
     // parameter, valid for the whole call.
     if (objIsParam) {
       this.boxed.insert(key);
+      entryVal = boxValues
+        .maybeGet(0)
+        .flatMap(id -> this.tcoParamIn.maybeGet(id))
+        .map(reg -> `${values[0].i1.split(" ")[0]} ${reg}`)
+        .default(values[0].i1);
       bodyOut = this.out;
       this.!out = this.slots;
-      this.describeInObject(
-        variable,
-        vt,
-        values[0].i1,
-        withPlus("DW_OP_deref"),
-      );
+      this.describeInObject(variable, vt, entryVal, withPlus("DW_OP_deref"));
       this.!out = bodyOut;
       return void
     };
@@ -2922,7 +2929,8 @@ mutable class FunEmitter(
         this.slots.w(
           `  store ${lt} %tco.in.${i}, ptr %tco.p.${i}, align ${al}\n`,
         );
-        this.alias.set(p.value.id, "%tco.in." + i)
+        this.alias.set(p.value.id, "%tco.in." + i);
+        this.tcoParamIn.set(p.value.id, "%tco.in." + i)
       }
     };
     // Parameters are stored to their stack slots as part of the prologue,
