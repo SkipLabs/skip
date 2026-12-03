@@ -1686,31 +1686,19 @@ class FixpointDir private {
         }
       };
       if (ready.isEmpty()) {
-        // BFS forward from `roots` stopping at `dirtyNodes` (never traversing
-        // through a dirty node): the dirty nodes reached first are the exact
-        // frontier closest to live roots! Any dirty node ONLY reachable
-        // through another dirty node (e.g. `BenchSkcTemp` behind dirty `main`
-        // or a method of `BenchSkcTemp` behind `BenchSkcTemp`) is NOT in this
-        // frontier, so it will wait until its upstream dirty caller has run
-        // and DRed has evicted it if detached!
-        // Note: checking `hasNoDirtyParent` first is O(|dirtyNodes| * deg)
-        // and handles almost all edits without any graph walk.
-        for (k in dirtyNodes) {
-          if (!nodes.containsKey(k)) continue;
-          noDirtyParent = parents
-            .maybeGet(k)
-            .map(ps -> ps.keys().all(p -> !dirtyNodes.contains(p)))
-            .default(true);
-          if (noDirtyParent) {
+        // Single dirty node (with no pending dirty joins): nothing else can
+        // detach it, so evaluate it directly without a graph walk.
+        if (dirtyNodes.size() == 1 && remainingDirtyJoins.isEmpty()) {
+          k = dirtyNodes.min().fromSome();
+          if (nodes.containsKey(k)) {
             ready.push(k)
           }
         };
         if (ready.isEmpty()) {
-          // Remaining dirty nodes sit in a cycle among themselves or behind a
-          // clean cycle. Run DRed first, then BFS forward from clean `roots`
-          // without crossing `dirtyNodes` so we pick the true dirty frontier
-          // reachable from live roots (never a doomed dirty victim behind a
-          // clean cycle).
+          // BFS forward from clean `roots` without crossing `dirtyNodes` so we
+          // find the exact dirty frontier reachable from live roots (never
+          // evaluating a doomed dirty victim behind a clean intermediate node
+          // or clean cycle).
           runDRed(context);
           if (dirtyNodes.isEmpty()) break void;
           visited = SortedSet<Key>[];
@@ -1726,7 +1714,7 @@ class FixpointDir private {
             }
           };
           bi = 0;
-          while (bi < bfs.size() && ready.isEmpty()) {
+          while (bi < bfs.size()) {
             u = bfs[bi];
             !bi = bi + 1;
             forEachSupported(u, t -> {

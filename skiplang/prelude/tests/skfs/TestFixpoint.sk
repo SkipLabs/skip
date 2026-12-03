@@ -1643,4 +1643,48 @@ fun testFixpointJoinBatchTrackFalseAndRevision(): void {
   )
 }
 
+@test
+fun testFixpointDirtyVictimBehindCleanIntermediate(): void {
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-mid-roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  // 1 (root, clean) -> 3 (caller, dirty) -> 4 (mid, clean) -> 2 (victim, deleted)
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fp-mid-graph/"),
+    Array[
+      (SKStore.IID(1), FPEdgesFile(1, Array[3])),
+      (SKStore.IID(3), FPEdgesFile(3, Array[4])),
+      (SKStore.IID(4), FPEdgesFile(4, Array[2])),
+      (SKStore.IID(2), FPEdgesFile(2, Array[])),
+    ],
+  );
+  out = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fp-mid-out/"),
+    (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+    (c, k) ~> {
+      node = graphDir.get(c, k);
+      SKStore.FixpointStep(
+        Array[SKStore.IntFile(node.val)],
+        node.edges.map(e -> SKStore.IID(e)),
+      )
+    },
+  );
+  ctx.update();
+
+  graphDir.writeArray(ctx, SKStore.IID(3), Array[FPEdgesFile(30, Array[])]);
+  graphDir.writeArray(ctx, SKStore.IID(2), Array[]);
+  ctx.update();
+  T.expectEq(snapshotFixpoint(ctx, out), SortedMap[1 => 1, 3 => 30]);
+}
+
 module end;
