@@ -68,7 +68,7 @@ Skip supports **multiple inheritance** of `base class`es (and `extension class C
 
 ### Initialize config-like state in the constructor, not by assigning a mutable field after construction
 
-Make per-run configuration a **non-mutable constructor field** with a default and pass it at the construction site, instead of a `mutable` field assigned with `!x = ...` after `Class(...)`. Constructor arguments are positional (`Name => v` is record-only syntax), so place the field where the call site can pass it.
+Make per-run configuration a **non-mutable named constructor field** with a default (using a mixed constructor) and pass it at the construction site, instead of a `mutable` field assigned with `!x = ...` after `Class(...)`. Callers that want defaults still write `mutable Parser(lexer)`, while callers overriding options pass them by name.
 
     // worse: mutable field, assigned after construction
     mutable class Parser(
@@ -79,13 +79,14 @@ Make per-run configuration a **non-mutable constructor field** with a default an
     parser = mutable Parser(lexer);
     !parser.userLiteralSpelling = getConfig(context).compilerOptions.userLiteralSpelling;
 
-    // better: non-mutable field, initialized during construction
+    // better: non-mutable named field, initialized during construction
     mutable class Parser(
       lex: mutable Lexer,
-      userLiteralSpelling: Bool = false,
       ...,
-    );
-    parser = mutable Parser(lexer, getConfig(context).compilerOptions.userLiteralSpelling);
+    ){userLiteralSpelling: Bool = false};
+    parser = mutable Parser(lexer){
+      userLiteralSpelling => getConfig(context).compilerOptions.userLiteralSpelling,
+    };
 
 ### Use the `Equality` trait for value comparison — `==` usually comes for free
 
