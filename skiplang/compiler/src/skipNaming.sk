@@ -343,9 +343,30 @@ private value class YieldPathState(
   }
 }
 
-private mutable class LoopYieldPathState{
-  mutable breakState: YieldPathState = YieldPathState::unreachable(),
-  mutable continueState: YieldPathState = YieldPathState::unreachable(),
+private value class YieldPathOutcome(
+  fallthrough: YieldPathState,
+  breakState: YieldPathState = YieldPathState::unreachable(),
+  continueState: YieldPathState = YieldPathState::unreachable(),
+) {
+  static fun fromFallthrough(state: YieldPathState): YieldPathOutcome {
+    YieldPathOutcome(state)
+  }
+
+  fun join(other: YieldPathOutcome): YieldPathOutcome {
+    YieldPathOutcome(
+      this.fallthrough.join(other.fallthrough),
+      this.breakState.join(other.breakState),
+      this.continueState.join(other.continueState),
+    )
+  }
+
+  fun withExits(other: YieldPathOutcome): YieldPathOutcome {
+    YieldPathOutcome(
+      this.fallthrough,
+      this.breakState.join(other.breakState),
+      this.continueState.join(other.continueState),
+    )
+  }
 }
 
 private fun checkYieldReturnDisjointBody(
@@ -363,18 +384,28 @@ private fun checkYieldReturnDisjointBody(
 }
 
 private fun checkYieldReturnDisjoint(body: N.Expr): void {
-  _ = walkYieldReturnDisjoint(body, YieldPathState::initial(), None())
+  _ = walkYieldReturnDisjoint(body, YieldPathState::initial())
+}
+
+private fun walkExprSeq(
+  first: N.Expr,
+  second: N.Expr,
+  state: YieldPathState,
+): YieldPathOutcome {
+  o1 = walkYieldReturnDisjoint(first, state);
+  o2 = walkYieldReturnDisjoint(second, o1.fallthrough);
+  o2.withExits(o1)
 }
 
 private fun walkOrderedExprs(
   ordered: mutable Vector<N.Ordered_expr>,
   state: YieldPathState,
-  loopState: ?mutable LoopYieldPathState,
-): YieldPathState {
+): YieldPathOutcome {
   ordered.sortBy(x ~> x.i0);
-  cur = state;
+  cur = YieldPathOutcome::fromFallthrough(state);
   for (oe in ordered) {
-    !cur = walkYieldReturnDisjoint(oe.i1, cur, loopState)
+    next = walkYieldReturnDisjoint(oe.i1, cur.fallthrough);
+    !cur = next.withExits(cur)
   };
   cur
 }
@@ -382,19 +413,43 @@ private fun walkOrderedExprs(
 private fun walkCallArgs(
   args: N.Call_args,
   state: YieldPathState,
-  loopState: ?mutable LoopYieldPathState,
-): YieldPathState {
+): YieldPathOutcome {
   ordered = mutable Vector[];
   args.each(oe -> ordered.push(oe));
-  walkOrderedExprs(ordered, state, loopState)
+  walkOrderedExprs(ordered, state)
+}
+
+private fun walkMatchBranches(
+  branches: List<N.Match_branch>,
+  initialGuard: YieldPathState,
+  initialOut: YieldPathOutcome,
+): YieldPathOutcome {
+  sGuard = initialGuard;
+  out = initialOut;
+  for (branch in branches) {
+    (_, guardOpt, action) = branch;
+    (sCur, oGuard) = guardOpt match {
+    | Some(g) ->
+      og = walkYieldReturnDisjoint(g, sGuard);
+      (og.fallthrough, Some(og))
+    | None() -> (sGuard, None())
+    };
+    !sGuard = sGuard.join(sCur);
+    oAct = walkYieldReturnDisjoint(action, sCur);
+    !out = out.join(oAct);
+    oGuard match {
+    | Some(og) -> !out = out.withExits(og)
+    | None() -> void
+    }
+  };
+  out
 }
 
 private fun walkYieldReturnDisjoint(
   posExpr: N.Expr,
   state: YieldPathState,
-  loopState: ?mutable LoopYieldPathState,
-): YieldPathState {
-  if (!state.reachable) return state;
+): YieldPathOutcome {
+  if (!state.reachable) return YieldPathOutcome::fromFallthrough(state);
   (pos, e) = posExpr;
   e match {
   | N.Classname _
@@ -402,26 +457,22 @@ private fun walkYieldReturnDisjoint(
   | N.Var _
   | N.Lambda _
   | N.Async _ ->
-    state
-  | N.Object(_, _, _, args) -> walkCallArgs(args, state, loopState)
-  | N.TemplateLiteral(args) -> walkCallArgs(args, state, loopState)
+    YieldPathOutcome::fromFallthrough(state)
+  | N.Object(_, _, _, args) -> walkCallArgs(args, state)
+  | N.TemplateLiteral(args) -> walkCallArgs(args, state)
   | N.Call(_, base, _, args) ->
-    s1 = walkYieldReturnDisjoint(base, state, loopState);
-    walkCallArgs(args, s1, loopState)
+    o1 = walkYieldReturnDisjoint(base, state);
+    walkCallArgs(args, o1.fallthrough).withExits(o1)
   | N.ArrayGet(base, args) ->
-    s1 = walkYieldReturnDisjoint(base, state, loopState);
-    walkCallArgs(args, s1, loopState)
-  | N.Seq(left, right) ->
-    s1 = walkYieldReturnDisjoint(left, state, loopState);
-    walkYieldReturnDisjoint(right, s1, loopState)
-  | N.Bind(_, rhs, cont) ->
-    s1 = walkYieldReturnDisjoint(rhs, state, loopState);
-    walkYieldReturnDisjoint(cont, s1, loopState)
+    o1 = walkYieldReturnDisjoint(base, state);
+    walkCallArgs(args, o1.fallthrough).withExits(o1)
+  | N.Seq(left, right) -> walkExprSeq(left, right, state)
+  | N.Bind(_, rhs, cont) -> walkExprSeq(rhs, cont, state)
   | N.If(cond, t, f) ->
-    sCond = walkYieldReturnDisjoint(cond, state, loopState);
-    sT = walkYieldReturnDisjoint(t, sCond, loopState);
-    sF = walkYieldReturnDisjoint(f, sCond, loopState);
-    sT.join(sF)
+    oCond = walkYieldReturnDisjoint(cond, state);
+    oT = walkYieldReturnDisjoint(t, oCond.fallthrough);
+    oF = walkYieldReturnDisjoint(f, oCond.fallthrough);
+    oT.join(oF).withExits(oCond)
   | N.Annotated(inner, _)
   | N.Assign(_, inner)
   | N.Dot(inner, _)
@@ -430,79 +481,63 @@ private fun walkYieldReturnDisjoint(
   | N.Is(inner, _)
   | N.As(inner, _)
   | N.Await(inner) ->
-    walkYieldReturnDisjoint(inner, state, loopState)
-  | N.Pipe(left, right) ->
-    s1 = walkYieldReturnDisjoint(left, state, loopState);
-    walkYieldReturnDisjoint(right, s1, loopState)
+    walkYieldReturnDisjoint(inner, state)
+  | N.Pipe(left, right) -> walkExprSeq(left, right, state)
   | N.Binop(op, left, right) ->
-    sL = walkYieldReturnDisjoint(left, state, loopState);
-    sR = walkYieldReturnDisjoint(right, sL, loopState);
+    oL = walkYieldReturnDisjoint(left, state);
+    oR = walkYieldReturnDisjoint(right, oL.fallthrough);
     op.i1 match {
     | N.Ampamp()
     | N.Barbar() ->
-      sL.join(sR)
-    | _ -> sR
+      oL.join(oR)
+    | _ -> oR.withExits(oL)
     }
-  | N.AssignField(base, _, rhs) ->
-    s1 = walkYieldReturnDisjoint(base, state, loopState);
-    walkYieldReturnDisjoint(rhs, s1, loopState)
+  | N.AssignField(base, _, rhs) -> walkExprSeq(base, rhs, state)
   | N.Array(_, _, args) ->
-    cur = state;
+    cur = YieldPathOutcome::fromFallthrough(state);
     for (arg in args) {
-      !cur = walkYieldReturnDisjoint(arg, cur, loopState)
+      next = walkYieldReturnDisjoint(arg, cur.fallthrough);
+      !cur = next.withExits(cur)
     };
     cur
   | N.With(base, updates) ->
-    s1 = walkYieldReturnDisjoint(base, state, loopState);
+    o1 = walkYieldReturnDisjoint(base, state);
     ordered = mutable Vector[];
     updates.each((_, oe) -> ordered.push(oe));
-    walkOrderedExprs(ordered, s1, loopState)
+    walkOrderedExprs(ordered, o1.fallthrough).withExits(o1)
   | N.Match(scrutinee, branches) ->
-    sGuard = walkYieldReturnDisjoint(scrutinee, state, loopState);
-    sOut = YieldPathState::unreachable();
-    for (branch in branches) {
-      (_, guardOpt, action) = branch;
-      sCur = guardOpt match {
-      | Some(g) -> walkYieldReturnDisjoint(g, sGuard, loopState)
-      | None() -> sGuard
-      };
-      !sGuard = sGuard.join(sCur);
-      sAct = walkYieldReturnDisjoint(action, sCur, loopState);
-      !sOut = sOut.join(sAct)
-    };
-    sOut
+    oScrut = walkYieldReturnDisjoint(scrutinee, state);
+    walkMatchBranches(
+      branches,
+      oScrut.fallthrough,
+      YieldPathOutcome(
+        YieldPathState::unreachable(),
+        oScrut.breakState,
+        oScrut.continueState,
+      ),
+    )
   | N.Try(tryBody, branchesOpt, finOpt, _, _, _) ->
-    sBody = walkYieldReturnDisjoint(tryBody, state, loopState);
-    sOut = sBody;
-    branchesOpt match {
+    oBody = walkYieldReturnDisjoint(tryBody, state);
+    out = branchesOpt match {
     | Some(branches) ->
-      sGuard = state.join(sBody);
-      for (branch in branches) {
-        (_, guardOpt, action) = branch;
-        sCur = guardOpt match {
-        | Some(g) -> walkYieldReturnDisjoint(g, sGuard, loopState)
-        | None() -> sGuard
-        };
-        !sGuard = sGuard.join(sCur);
-        sAct = walkYieldReturnDisjoint(action, sCur, loopState);
-        !sOut = sOut.join(sAct)
-      }
-    | None() -> void
+      walkMatchBranches(branches, state.join(oBody.fallthrough), oBody)
+    | None() -> oBody
     };
     finOpt match {
-    | Some(fin) -> walkYieldReturnDisjoint(fin, sOut, loopState)
-    | None() -> sOut
+    | Some(fin) -> walkYieldReturnDisjoint(fin, out.fallthrough).withExits(out)
+    | None() -> out
     }
   | N.Concurrent(exprs) ->
-    cur = state;
+    cur = YieldPathOutcome::fromFallthrough(state);
     for (item in exprs) {
-      !cur = walkYieldReturnDisjoint(item, cur, loopState)
+      next = walkYieldReturnDisjoint(item, cur.fallthrough);
+      !cur = next.withExits(cur)
     };
     cur
   | N.Return(retExpr) ->
-    s1 = walkYieldReturnDisjoint(retExpr, state, loopState);
-    if (s1.reachable) {
-      s1.firstYield match {
+    o1 = walkYieldReturnDisjoint(retExpr, state);
+    if (o1.fallthrough.reachable) {
+      o1.fallthrough.firstYield match {
       | Some(yieldPos) ->
         SkipError.errorl(
           List[
@@ -513,81 +548,104 @@ private fun walkYieldReturnDisjoint(
       | None() -> void
       }
     };
-    YieldPathState::unreachable()
+    YieldPathOutcome(
+      YieldPathState::unreachable(),
+      o1.breakState,
+      o1.continueState,
+    )
   | N.Yield(yieldExpr) ->
-    s1 = walkYieldReturnDisjoint(yieldExpr, state, loopState);
-    if (!s1.reachable) {
-      s1
+    o1 = walkYieldReturnDisjoint(yieldExpr, state);
+    fallthrough = if (!o1.fallthrough.reachable) {
+      o1.fallthrough
     } else {
       YieldPathState(
         true,
-        s1.firstYield match {
-        | Some _ -> s1.firstYield
+        o1.fallthrough.firstYield match {
+        | Some _ -> o1.fallthrough.firstYield
         | None() -> Some(pos)
         },
       )
-    }
-  | N.YieldBreak() -> YieldPathState::unreachable()
+    };
+    YieldPathOutcome(fallthrough, o1.breakState, o1.continueState)
+  | N.YieldBreak() -> YieldPathOutcome(YieldPathState::unreachable())
   | N.Throw(throwExpr) ->
-    _ = walkYieldReturnDisjoint(throwExpr, state, loopState);
-    YieldPathState::unreachable()
+    o1 = walkYieldReturnDisjoint(throwExpr, state);
+    YieldPathOutcome(
+      YieldPathState::unreachable(),
+      o1.breakState,
+      o1.continueState,
+    )
   | N.Break(breakExpr) ->
-    s1 = walkYieldReturnDisjoint(breakExpr, state, loopState);
-    loopState match {
-    | Some(ls) -> ls.!breakState = ls.breakState.join(s1)
-    | None() -> void
-    };
-    YieldPathState::unreachable()
+    o1 = walkYieldReturnDisjoint(breakExpr, state);
+    YieldPathOutcome(
+      YieldPathState::unreachable(),
+      o1.breakState.join(o1.fallthrough),
+      o1.continueState,
+    )
   | N.Continue() ->
-    loopState match {
-    | Some(ls) -> ls.!continueState = ls.continueState.join(state)
-    | None() -> void
-    };
-    YieldPathState::unreachable()
+    YieldPathOutcome(
+      YieldPathState::unreachable(),
+      YieldPathState::unreachable(),
+      state,
+    )
   | N.Loop(loopBody) ->
-    inner = mutable LoopYieldPathState{};
-    s1 = walkYieldReturnDisjoint(loopBody, state, Some(inner));
-    header2 = state.join(s1).join(inner.continueState);
-    if (header2 != state) {
-      _ = walkYieldReturnDisjoint(loopBody, header2, Some(inner))
+    o1 = walkYieldReturnDisjoint(loopBody, state);
+    header2 = state.join(o1.fallthrough).join(o1.continueState);
+    breakOut = if (header2 != state) {
+      o2 = walkYieldReturnDisjoint(loopBody, header2);
+      o1.breakState.join(o2.breakState)
+    } else {
+      o1.breakState
     };
-    inner.breakState
+    YieldPathOutcome::fromFallthrough(breakOut)
   | N.While(cond, loopBody, withoutBreak) ->
-    inner = mutable LoopYieldPathState{};
-    sCond1 = walkYieldReturnDisjoint(cond, state, loopState);
-    sBody1 = walkYieldReturnDisjoint(loopBody, sCond1, Some(inner));
-    header2 = state.join(sBody1).join(inner.continueState);
-    sCond = if (header2 != state) {
-      sCond2 = walkYieldReturnDisjoint(cond, header2, loopState);
-      _ = walkYieldReturnDisjoint(loopBody, sCond2, Some(inner));
-      sCond1.join(sCond2)
+    oCond1 = walkYieldReturnDisjoint(cond, state);
+    oBody1 = walkYieldReturnDisjoint(loopBody, oCond1.fallthrough);
+    header2 = state.join(oBody1.fallthrough).join(oBody1.continueState);
+    (sCond, innerBreak, outerExits) = if (header2 != state) {
+      oCond2 = walkYieldReturnDisjoint(cond, header2);
+      oBody2 = walkYieldReturnDisjoint(loopBody, oCond2.fallthrough);
+      (
+        oCond1.fallthrough.join(oCond2.fallthrough),
+        oBody1.breakState.join(oBody2.breakState),
+        oCond1.withExits(oCond2),
+      )
     } else {
-      sCond1
+      (oCond1.fallthrough, oBody1.breakState, oCond1)
     };
-    sElse = walkYieldReturnDisjoint(withoutBreak, sCond, loopState);
-    sElse.join(inner.breakState)
+    oElse = walkYieldReturnDisjoint(withoutBreak, sCond);
+    YieldPathOutcome(
+      oElse.fallthrough.join(innerBreak),
+      oElse.breakState.join(outerExits.breakState),
+      oElse.continueState.join(outerExits.continueState),
+    )
   | N.DoWhile(loopBody, cond, withoutBreak) ->
-    inner = mutable LoopYieldPathState{};
-    sBody1 = walkYieldReturnDisjoint(loopBody, state, Some(inner));
-    sCond1 = walkYieldReturnDisjoint(
+    oBody1 = walkYieldReturnDisjoint(loopBody, state);
+    oCond1 = walkYieldReturnDisjoint(
       cond,
-      sBody1.join(inner.continueState),
-      loopState,
+      oBody1.fallthrough.join(oBody1.continueState),
     );
-    header2 = state.join(sCond1);
-    sCond = if (header2 != state) {
-      sBody2 = walkYieldReturnDisjoint(loopBody, header2, Some(inner));
-      sCond2 = walkYieldReturnDisjoint(
+    header2 = state.join(oCond1.fallthrough);
+    (sCond, innerBreak, outerExits) = if (header2 != state) {
+      oBody2 = walkYieldReturnDisjoint(loopBody, header2);
+      oCond2 = walkYieldReturnDisjoint(
         cond,
-        sBody2.join(inner.continueState),
-        loopState,
+        oBody2.fallthrough.join(oBody2.continueState),
       );
-      sCond1.join(sCond2)
+      (
+        oCond1.fallthrough.join(oCond2.fallthrough),
+        oBody1.breakState.join(oBody2.breakState),
+        oCond1.withExits(oCond2),
+      )
     } else {
-      sCond1
+      (oCond1.fallthrough, oBody1.breakState, oCond1)
     };
-    sElse = walkYieldReturnDisjoint(withoutBreak, sCond, loopState);
-    sElse.join(inner.breakState)
+    oElse = walkYieldReturnDisjoint(withoutBreak, sCond);
+    YieldPathOutcome(
+      oElse.fallthrough.join(innerBreak),
+      oElse.breakState.join(outerExits.breakState),
+      oElse.continueState.join(outerExits.continueState),
+    )
   }
 }
 
