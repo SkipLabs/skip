@@ -10,10 +10,11 @@ import type {
   Json,
   JsonObject,
   DepSafe,
+  DepSafeOf,
 } from "../skiplang-json/index.js";
 
 export * from "./errors.js";
-export type { Managed, Json, JsonObject, Opaque, DepSafe };
+export type { Managed, Json, JsonObject, Opaque, DepSafe, DepSafeOf };
 export { deepFreeze } from "../skiplang-json/index.js";
 export type { Nullable };
 import {
