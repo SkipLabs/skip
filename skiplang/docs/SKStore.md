@@ -1,6 +1,6 @@
 # SKStore: Reactive Store & Incremental Efficiency Guide
 
-Authoritative guide for writing correct, **incrementally efficient** reactive code with `SKStore` (`skiplang/prelude/src/skstore/`). Every API signature and invariant below is verified against `Context.sk`, `Handle.sk`, `EagerDir.sk`, `LazyDir.sk`, `FixedDir.sk`, `EagerFilter.sk`, and `ParallelMap.sk`.
+Authoritative guide for writing correct, **incrementally efficient** reactive code with `SKStore` (`skiplang/prelude/src/skstore/`). Every API signature and invariant below is verified against `Context.sk`, `Handle.sk`, `EagerDir.sk`, `LazyDir.sk`, `FixedDir.sk`, `FixpointDir.sk`, `EagerFilter.sk`, and `ParallelMap.sk`.
 
 Companion docs:
 - [language.md](language.md) — core language grammar, types, mutability, purity (`~>` vs `->`)
@@ -102,6 +102,7 @@ Key subtleties:
 | CPU-heavy per-key native work (e.g. compiling/optimizing) | `EHandle.parallelMap` | Parallel 256-key batches on worker arenas (serial on Wasm); pass `recover` if worker hits uncached lazy reads |
 | Sparse / on-demand or recursive computation | `LHandle::create` | Computed only on read; auto-evicted after 10 unused ticks |
 | Cheap gatekeeping computation in front of expensive downstream work | `MHandle::create` | Eagerly recomputes live entries on dep change and cuts off downstream if equal |
+| Incremental graph reachability, bipartite joins, or monotone boolean fixpoints | `FixpointDir::create` / `FixpointDir::createWithJoinPayload` / `FixpointDir::createBool` | DRed (Delete-and-Rederive) / level-stratified incremental fixpoint: recomputes only affected subgraph on edits |
 | Tick-over-tick diff inside a mapper | `handle.pre(context)` | Lazily maintains previous-tick snapshot at `dirName.pre()` |
 
 ### `mapReduce` & `EReducer`
@@ -179,6 +180,15 @@ fun activeUserNames(
 
 When many upstream rows map to the same key (e.g., multiple sessions referencing the same resource) and downstream only cares about *presence*, insert a 1-line normalizing `.map` that writes a constant `SKStore.IntFile(1)`: because `writeEntry` short-circuits equal arrays, adding/removing a 2nd session never rebuilds downstream resources — only `0 <-> >=1` transitions propagate.
 
+### Incremental Fixpoints (`FixpointDir.sk`)
+
+For cyclic/recursive graph reachability and monotone boolean fixpoints where naive `LHandle` recursion would cycle or recompute globally on every edit:
+
+- **`FixpointDir::create(keyType, valType, context, roots, outName, extractRoots, step, join = None(), ...)`** -> `EHandle<K, V>`: expands reachable keys starting from `extractRoots(rk, rvals)` using `step(ctx, k) -> FixpointStep(values, edges, joins)`. Supports bipartite left/right joins `(group, isLeft)` via `join(ctx, group, left, right) -> Array<K>` (and optional `joinBatch`). Uses Delete-and-Rederive (DRed) on removals and tracks per-node/per-join SKStore reads so upstream edits invalidate only affected nodes.
+- **`FixpointDir::createWithJoinPayload(...)`** -> `(EHandle<K, V>, EHandle<FixpointJoinKey, J>)`: same, with `join` returning `FixpointJoinResult(edges, payload)` to publish join outputs directly at `outName.sub("fp-joins")`.
+- **`FixpointDir::revisionHandle(outName)`** -> `EHandle<IID, IntFile>`: monotonic revision counter bumped whenever the fixpoint's output changes, useful to trigger whole-graph downstream passes only when reachability actually changed.
+- **`FixpointDir::createBool(keyType, context, domain, outName, eval, defaultMissing = false)`** -> `EHandle<K, IntFile>`: maintains the least monotone boolean fixpoint over `domain`; `eval(ctx, key, isTrue)` must be monotone in `isTrue`. Publishes `IntFile(1)` for `true` keys (`false` keys are absent).
+
 ---
 
 ## 5. Subdirectories Inside Mappers
@@ -216,7 +226,7 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 
 ### Obstack Regions, Compact Storage & Large-Graph Tuning
 
-- **Inner obstack regions**: `EagerDir.map` already wraps row loops in `withRegionFold`. If a *single* mapper invocation performs heavy multi-step scratch work, wrap inner steps in `SKStore.withRegionValue(() ~> ...)`, `SKStore.withRegionVoid(() ~> ...)`, or `SKStore.withRegionPipeline(init, step)`. Never let values allocated inside `withRegionLoop(() -> ?T)` escape into outer `mutable` containers (they dangle after region teardown).
+- **Inner obstack regions**: `EagerDir.map` already wraps row loops in `withRegionFold`. If a *single* mapper invocation performs heavy multi-step scratch work, wrap inner steps in `SKStore.withRegionValue(() ~> ...)`, `SKStore.withRegionVoid(() ~> ...)`, or `SKStore.withRegionPipeline(init, step)`. For multi-step loops that mutate a `Context` across iterations, `SKStore.withCollectedRegion(context, initial, (ctx, state) ~> (nextState, ?result))` reclaims dead pages in place after each step (`SKIP_collect_Obstack_with_value`) without copying the live context into the parent region until completion. Never let values allocated inside `withRegionLoop(() -> ?T)` escape into outer `mutable` containers (they dangle after region teardown).
 - **Compact fixed storage** (`FixedDir.sk`): at init and `purge()`, SKStore automatically selects `SingletonFixedDir` (flat `Array<(Key, File)>`) and `IdentityFSMImpl` (`Array<Key>`) when every row emits 1 value, forwards the input key unchanged, and has no side reads/subdirs.
 - **High-fanout tuning flags** (set at `Context::create` time or via env vars — not retroactive on existing persisted DBs):
   - `SKSTORE_COMPACT_READERS=1` — flat array for `<= 8` readers per path.
