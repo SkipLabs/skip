@@ -207,9 +207,9 @@ module end;
 
 - **Positional**: `class Point(x: Int, y: Int = 0)` — called `Point(1, 2)` or `Point(1)`. Defaulted positional parameters must appear at the end. Unnamed positional fields (`class Wrap(Int)`) can only be extracted by pattern matching.
 - **Named (record)**: `class Config{host: String, port: Int = 8080}` — called `Config{host => "localhost"}` (shorthand `Config{host}` when local `host` is in scope). Defaulted named parameters may appear in any order.
-- **Mixed**: `class Entry(id: Int){label: String}` or `class Entry{label: String}(id: Int)`.
-- **Constructor inheritance**: `base class B final (id: Int)` prevents subclasses from adding fields. Without `final`, child fields are prepended before parent fields.
-- **`with`-update**: `cfg with {port => 9090}` copies with updated named fields (works on positional or named classes whose fields are named).
+- **Mixed**: `class Entry(id: Int){label: String}` or `class Entry{label: String}(id: Int)` (including `children =` variants, `mutable class`, `static(...)`, `Concrete<C>`/`Class<C>`). See *Mixed Positional + Named Parameters* below.
+- **Constructor inheritance**: `base class B final (id: Int)` prevents subclasses from adding fields. Without `final`, child positional fields are prepended before parent positional fields and named fields are unioned (a single-kind child of a mixed base, or vice versa, becomes mixed).
+- **`with`-update**: `cfg with {port => 9090}` copies with updated named fields (works on positional, named, or mixed classes whose fields are named).
 
 ### Algebraic `children =` & Algebraic Methods
 
@@ -308,12 +308,45 @@ Chilling & constants:
 
 ### Closures, Purity (`~>` vs `->`) & Tracking
 
-- **Lambda syntax**: `x -> expr`, `x ~> expr`, `() -> expr`, `(a, b) -> expr`, `(a: Int, b: Int) -> expr`, `{k} -> expr`, `untracked () -> expr`.
-  - Lambda parameters must be **all typed or all untyped**, and **cannot have default values**.
-- **Function types**: `(A, B) -> R` (impure), `(A, B) ~> R` (pure), `A -> R`, `{k: A} -> R`, `untracked (A) -> R`.
+- **Lambda syntax**: `x -> expr`, `x ~> expr`, `() -> expr`, `(a, b) -> expr`, `(a: Int, b: Int) -> expr`, `{k} -> expr`, `(a){k} -> expr`, `{k}(a) -> expr`, `untracked () -> expr`.
+  - Lambda parameters must be **all typed or all untyped** (across both groups when mixed), and **cannot have default values**.
+- **Function types**: `(A, B) -> R` (impure), `(A, B) ~> R` (pure), `A -> R`, `{k: A} -> R`, `(A){k: B} -> R`, `{k: B}(A) -> R`, `untracked (A) -> R`. In mixed function types, the positional group must be parenthesized (`Int{k: B} -> R` is a syntax error).
 - **Subtyping**:
   - Pure `~>` <: impure `->`. A `~>` lambda is deeply `frozen` and **cannot capture mutable variables** or reassign outer locals. An impure `->` lambda cannot satisfy `frozen` or `readonly`.
   - Tracked (default) <: `untracked`. Calling `untracked` code from tracked code requires `@allow_tracked_call` (on an `untracked` function) or `Unsafe.unsafe_untracked_call(f)`.
+
+### Mixed Positional + Named Parameters
+
+Functions, methods, statics, constructors, lambdas, and function types can declare both positional and named parameter groups, in either order (`(pos){named}` or `{named}(pos)`):
+
+```skip
+fun format(value: Int){prefix: String = "", hex: Bool = false}: String {
+  body = if (hex) value.toStringHex() else value.toString();
+  `${prefix}${body}`
+}
+
+class Entry(id: Int){label: String = ""}
+
+fun mixedDemo(): String {
+  a = format(42);
+  b = format(42){hex => true, prefix => "0x"};
+  c = format{prefix => "#"}(7);
+  f: (Int){prefix: String, hex: Bool} -> String = format;
+  d = f(10){prefix => "n=", hex => false};
+  e = Entry(1){label => "ok"};
+  `${a}|${b}|${c}|${d}|${e.id}:${e.label}`
+}
+```
+
+- **Call order & defaults**: Call sites may supply the two groups in either order (`f(1){b => "x"}` or `f{b => "x"}(1)`), regardless of declaration order. Either group may be omitted when every parameter in that group has a default (`f(1)`, `f{b => "x"}`, `f()`).
+- **Evaluation order**: Call arguments evaluate in **source order** across both groups (`f{b => e1}(e2)` evaluates `e1` then `e2`). Omitted defaults evaluate in **declaration order** across both groups (and in declaration order within the named group, not alphabetical).
+- **Chaining & modifiers**: Chained mixed calls (`getF()(1){b => 2}`, `f(1){b => 2}(3){c => 4}`) fuse when the callee type has `Mixed` parameters. `mutable` wraps the whole constructor call (`mutable Entry(1){label => "x"}`, not `(mutable Entry(1)){label => "x"}`). Explicit type arguments belong on the first group only (`Box<Int>(1){b => 2}`).
+- **Overrides & formatting**: Method overrides must keep the same parameter kind (`Mixed`) and identical named parameter names. `skfmt` preserves source group order and prints the two groups adjacent with no space (`f(1){b => "x"}`).
+- **Restrictions**:
+  - Empty groups are rejected on function, method, and constructor declarations (`fun f(a: Int){}` is an error; lambdas and function types normalize degenerate empty groups).
+  - Parameter names must be unique across both groups; `_` is disallowed as a named parameter name.
+  - Indirect/closure calls cannot omit defaulted parameters (same as positional/named-only closures).
+  - Pipe `|>` does not inject into mixed call syntax (`1 |> f(2){c => 3}` is a type error).
 
 ### Numeric Types
 
@@ -352,7 +385,7 @@ fun summarize(t: Tree): String {
 | Literal | `void`, `true`, `42`, `-1`, `3.14`, `'a'`, `"hi"` | Matched by value. |
 | Constant | `MyConst`, `Mod.MyConst`, `Cls::K` | Uppercase constant name, matched by value equality. |
 | Tuple | `(a, (b, _))` | 2..10 elements. |
-| Constructor | `Some(x)`, `Node{left => l, right}`, `Mix(a){b}` | Named patterns may omit fields; shorthand `right` ≡ `right => right`. |
+| Constructor | `Some(x)`, `Node{left => l, right}`, `Mix(a){b}`, `Mix{b}(a)` | Named patterns may omit fields; shorthand `right` ≡ `right => right`. |
 | Type test wildcard | `MyClass _`, `Int _`, `#ThisClass _` | Matches type without destructuring fields. |
 | Or-pattern | `\| A(x) \| B(x) -> ...` | All alternatives must bind the same variables. |
 | Guard | `\| Some(x) if (x > 0) -> ...` | Parenthesized `if (cond)`. Excluded from exhaustiveness. |
