@@ -98,12 +98,7 @@ mutable base class .Iterator<+T> {
   overridable mutable fun concat(
     tail: mutable Iterator<T>,
   ): mutable Iterator<T> {
-    for (x in this) {
-      yield x;
-    };
-    for (x in tail) {
-      yield x;
-    };
+    mutable ConcatIterator(this, tail)
   }
 
   // Returns a new iterator representing all the elements of this iterator
@@ -327,6 +322,48 @@ mutable class .EmptyIterator<+T>() extends Iterator<T> {
   }
   readonly fun next(): None<T> {
     None()
+  }
+}
+
+// See Iterator#concat()
+mutable class ConcatIterator<+T>(
+  private mutable first: mutable Iterator<T>,
+  private second: mutable Iterator<T>,
+  private mutable firstDone: Bool = false,
+) extends Iterator<T> {
+  readonly fun sizeHint(): ?Int {
+    s2 = this.second.sizeHint();
+    if (this.firstDone) {
+      s2
+    } else {
+      (this.first.sizeHint(), s2) match {
+      | (Some(n1), Some(n2)) -> Some(n1 + n2)
+      | (Some(n1), None()) -> Some(n1)
+      | (None(), Some(n2)) -> Some(n2)
+      | (None(), None()) -> None()
+      }
+    }
+  }
+
+  mutable fun next(): ?T {
+    if (!this.firstDone) {
+      this.first.next() match {
+      | s @ Some _ -> return s
+      | None() ->
+        this.!firstDone = true;
+        this.!first = mutable EmptyIterator()
+      }
+    };
+    this.second.next()
+  }
+
+  mutable fun each(f: T -> void): void {
+    if (!this.firstDone) {
+      this.first.each(f);
+      this.!firstDone = true;
+      this.!first = mutable EmptyIterator()
+    };
+    this.second.each(f)
   }
 }
 
