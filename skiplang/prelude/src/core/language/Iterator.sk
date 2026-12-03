@@ -12,12 +12,10 @@ module Iterator;
 // more items or None() when there are no more items. An iterator cannot be
 // reset: mutable methods will, in general, advance the iterator.
 mutable base class .Iterator<+T> {
-  // Returns a hint of the number of items that this Iterator may yield.
-  // This is used for capacity pre-allocation and is not guaranteed to be exact.
-  // - Returns Some(n) as an estimate. For concrete collections this is exact;
-  //   for transforms like filter() it may be an upper bound.
-  // - Returns None() if no useful estimate is available.
-  // Consumers must handle cases where the actual count differs from the hint.
+  // Returns the exact number of remaining items that this Iterator will yield,
+  // if known in O(1), or None() otherwise.
+  // - Returns Some(n) (with n >= 0) only when the exact remaining count is known.
+  // - Returns None() when the remaining count is unknown or not exact.
   overridable readonly fun sizeHint(): ?Int {
     None()
   }
@@ -402,9 +400,10 @@ mutable class ZipIterator<+T, +U>(
   readonly fun sizeHint(): ?Int {
     (this.left.sizeHint(), this.right.sizeHint()) match {
     | (Some(left), Some(right)) -> Some(min(left, right))
-    | (Some(left), None()) -> Some(left)
-    | (None(), Some(right)) -> Some(right)
-    | (None(), None()) -> None()
+    | (Some(0), _)
+    | (_, Some(0)) ->
+      Some(0)
+    | _ -> None()
     }
   }
 
@@ -425,9 +424,10 @@ mutable class ZipWithIterator<T, U, +V>(
   readonly fun sizeHint(): ?Int {
     (this.left.sizeHint(), this.right.sizeHint()) match {
     | (Some(left), Some(right)) -> Some(min(left, right))
-    | (Some(left), None()) -> Some(left)
-    | (None(), Some(right)) -> Some(right)
-    | (None(), None()) -> None()
+    | (Some(0), _)
+    | (_, Some(0)) ->
+      Some(0)
+    | _ -> None()
     }
   }
 
@@ -461,18 +461,11 @@ private mutable class ZipSortedIterator<K: Orderable, T> private (
   }
 
   readonly fun sizeHint(): ?Int {
-    size1 = this.tail1.sizeHint().map(n ->
-      if (this.head1.isSome()) n + 1 else n
-    );
-    size2 = this.tail2.sizeHint().map(n ->
-      if (this.head2.isSome()) n + 1 else n
-    );
-    (size1, size2) match {
-    | (Some(s1), Some(s2)) -> Some(s1 + s2)
-    | (Some(s), None())
-    | (None(), Some(s)) ->
-      Some(s)
-    | (None(), None()) -> None()
+    (this.head1, this.head2) match {
+    | (None(), None()) -> Some(0)
+    | (None(), Some _) -> this.tail2.sizeHint().map(n -> n + 1)
+    | (Some _, None()) -> this.tail1.sizeHint().map(n -> n + 1)
+    | (Some _, Some _) -> None()
     }
   }
 
