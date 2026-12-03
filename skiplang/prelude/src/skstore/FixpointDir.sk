@@ -93,6 +93,13 @@ class FixpointJoinKey(group: Key, left: Key, right: Key) extends Key {
   }
 }
 
+// Unboxed key for an active bipartite join pair `(group, left, right)`.
+private value class JoinPairKey{
+  group: Key,
+  left: Key,
+  right: Key,
+} uses Orderable
+
 // Internal persisted state of a single active node in the fixpoint.
 private class FixpointNode(
   // Distinct direct successor keys produced by `step(k)`.
@@ -120,12 +127,12 @@ private class FixpointState(
   // Bipartite join index: group -> active left keys / active right keys.
   joinLeft: SortedMap<Key, SortedSet<Key>>,
   joinRight: SortedMap<Key, SortedSet<Key>>,
-  // Edges produced by join pairs: (group, leftKey, rightKey) -> emitted
-  // target keys. Keying by group prevents collisions if the same (left,
-  // right) pair appears in more than one join group.
-  joinEdges: SortedMap<(Key, Key, Key), Array<Key>>,
-  // Reads recorded while running `join(ctx, group, leftKey, rightKey)`.
-  joinReads: SortedMap<(Key, Key, Key), Array<Path>>,
+  // Edges produced by join pairs: (group, left, right) -> emitted target keys.
+  // Keying by group prevents collisions if the same (left, right) pair appears
+  // in more than one join group.
+  joinEdges: SortedMap<JoinPairKey, Array<Key>>,
+  // Reads recorded while running `join(ctx, group, left, right)`.
+  joinReads: SortedMap<JoinPairKey, Array<Path>>,
   // Support levels: roots are at 0, and every other active node has a
   // current predecessor (direct edge, or join pair whose two sides are
   // active) at a strictly lower level. A deletion only has to examine the
@@ -180,9 +187,9 @@ private class FixpointCallbacks(
   collectThresholdBytes: Int,
   trackJoinReads: Bool,
   // Optional batch-level join evaluator: `(ctx, pairs)` takes an array of
-  // `(group, left, right)` pairs and returns `(pairIndex, edges, payload)`
+  // `JoinPairKey` pairs and returns `(pairIndex, edges, payload)`
   // for matching pairs only. Requires `trackJoinReads == false`.
-  joinBatch: ?((mutable Context, Array<(Key, Key, Key)>) ~> Array<
+  joinBatch: ?((mutable Context, Array<JoinPairKey>) ~> Array<
     (Int, Array<Key>, Array<File>),
   >) = None(),
   hasJoinPayload: Bool = false,
@@ -230,7 +237,7 @@ private mutable class ColdWork(
   > = mutable Vector[],
   queue: mutable Vector<Key> = mutable Vector[],
   mutable qIdx: Int = 0,
-  pendingPairs: mutable Vector<(Key, Key, Key)> = mutable Vector[],
+  pendingPairs: mutable Vector<JoinPairKey> = mutable Vector[],
 ) {
   readonly fun chill(): ColdWork {
     joinLeft = mutable UnorderedMap[];
@@ -324,10 +331,11 @@ class FixpointDir private {
         )
     );
     erasedJoinBatch = joinBatch.map(jb ~>
-      (ctx: mutable Context, pairs: Array<(Key, Key, Key)>) ~>
-        jb(ctx, pairs.map(p -> (p.i0, keyType(p.i1), keyType(p.i2)))).map(
-          res -> (res.i0, res.i1.map(k -> (k : Key)), Array<File>[]),
-        )
+      (ctx: mutable Context, pairs: Array<JoinPairKey>) ~>
+        jb(
+          ctx,
+          pairs.map(p -> (p.group, keyType(p.left), keyType(p.right))),
+        ).map(res -> (res.i0, res.i1.map(k -> (k : Key)), Array<File>[]))
     );
     static::createImpl(
       keyType,
@@ -370,15 +378,16 @@ class FixpointDir private {
       },
     );
     erasedJoinBatch = joinBatch.map(jb ~>
-      (ctx: mutable Context, pairs: Array<(Key, Key, Key)>) ~>
-        jb(ctx, pairs.map(p -> (p.i0, keyType(p.i1), keyType(p.i2)))).map(
-          res ->
-            (
-              res.i0,
-              res.i1.edges.map(k -> (k : Key)),
-              res.i1.payload.map(f -> (f : File)),
-            )
-          ,
+      (ctx: mutable Context, pairs: Array<JoinPairKey>) ~>
+        jb(
+          ctx,
+          pairs.map(p -> (p.group, keyType(p.left), keyType(p.right))),
+        ).map(res ->
+          (
+            res.i0,
+            res.i1.edges.map(k -> (k : Key)),
+            res.i1.payload.map(f -> (f : File)),
+          )
         )
     );
     outHandle = static::createImpl(
@@ -441,7 +450,7 @@ class FixpointDir private {
       Array<Key>,
       Array<File>,
     )),
-    erasedJoinBatch: ?((mutable Context, Array<(Key, Key, Key)>) ~> Array<
+    erasedJoinBatch: ?((mutable Context, Array<JoinPairKey>) ~> Array<
       (Int, Array<Key>, Array<File>),
     >),
     collectThresholdBytes: Int,
@@ -775,35 +784,39 @@ class FixpointDir private {
               seenIdx.maybeInsert(idx),
               `FixpointDir: duplicate pair index ${idx} returned by joinBatch`,
             );
-            (group, left, right) = pairs[idx];
+            pair = pairs[idx];
             newE = if (rawEdges.size() <= 1) rawEdges else {
               SortedSet::createFromItems(rawEdges).toArray()
             };
             if (!newE.isEmpty() || !payload.isEmpty()) {
               work.joinMatches.push(
-                (group, left, right, newE, payload, Array[]),
+                (pair.group, pair.left, pair.right, newE, payload, Array[]),
               );
               for (t in newE) work.enqueue(t)
             }
           }
         | None() ->
-          for ((group, left, right) in work.pendingPairs) {
+          for (pair in work.pendingPairs) {
             (newE, payload, newR) = this.evalJoin(
               c,
-              group,
-              left,
-              right,
+              pair.group,
+              pair.left,
+              pair.right,
               depsTimeStack,
             );
             if (!newR.isEmpty()) {
               c.replaceDeps(
-                this.joinArrow(FixpointJoinKey(group, left, right)),
+                this.joinArrow(
+                  FixpointJoinKey(pair.group, pair.left, pair.right),
+                ),
                 Array[],
                 SortedSet::createFromItems(newR),
               )
             };
             if (!newE.isEmpty() || !payload.isEmpty() || !newR.isEmpty()) {
-              work.joinMatches.push((group, left, right, newE, payload, newR));
+              work.joinMatches.push(
+                (pair.group, pair.left, pair.right, newE, payload, newR),
+              );
               for (t in newE) work.enqueue(t)
             }
           };
@@ -858,7 +871,9 @@ class FixpointDir private {
             entry.i1.push((kStr, k));
             work.joinRight.maybeGet(gStr).each(rEntry ->
               for ((_, r) in rEntry.i1) {
-                work.pendingPairs.push((group, k, r))
+                work.pendingPairs.push(
+                  JoinPairKey{group, left => k, right => r},
+                )
               }
             )
           } else {
@@ -872,7 +887,9 @@ class FixpointDir private {
             entry.i1.push((kStr, k));
             work.joinLeft.maybeGet(gStr).each(lEntry ->
               for ((_, l) in lEntry.i1) {
-                work.pendingPairs.push((group, l, k))
+                work.pendingPairs.push(
+                  JoinPairKey{group, left => l, right => k},
+                )
               }
             )
           }
@@ -926,14 +943,15 @@ class FixpointDir private {
 
     // Materialize `joinOutDir`, `joinEdges`, `joinReads`.
     joinRows = mutable Vector<FixedRow<Key, Array<File>>>[];
-    joinEdgePairs = mutable Vector<((Key, Key, Key), Array<Key>)>[];
-    joinReadPairs = mutable Vector<((Key, Key, Key), Array<Path>)>[];
+    joinEdgePairs = mutable Vector<(JoinPairKey, Array<Key>)>[];
+    joinReadPairs = mutable Vector<(JoinPairKey, Array<Path>)>[];
     for ((group, left, right, edges, payload, reads) in finalWork.joinMatches) {
+      pair = JoinPairKey{group, left, right};
       if (!edges.isEmpty()) {
-        joinEdgePairs.push(((group, left, right), edges))
+        joinEdgePairs.push((pair, edges))
       };
       if (!reads.isEmpty()) {
-        joinReadPairs.push(((group, left, right), reads))
+        joinReadPairs.push((pair, reads))
       };
       if (this.callbacks.hasJoinPayload && !payload.isEmpty()) {
         jk: Key = FixpointJoinKey(group, left, right);
@@ -1164,7 +1182,7 @@ class FixpointDir private {
       left: Key,
       right: Key,
     ) -> {
-      pair = (group, left, right);
+      pair = JoinPairKey{group, left, right};
       jk = FixpointJoinKey(group, left, right);
       oldEdges = joinEdges.maybeGet(pair).default(Array[]);
       oldReads = joinReads.maybeGet(pair).default(Array[]);
@@ -1209,7 +1227,7 @@ class FixpointDir private {
       left: Key,
       right: Key,
     ) -> {
-      pair = (group, left, right);
+      pair = JoinPairKey{group, left, right};
       jk = FixpointJoinKey(group, left, right);
       joinReads.maybeGet(pair).each(reads -> {
         ctx.removeDeps(this.joinArrow(jk), reads.iterator());
@@ -1240,7 +1258,7 @@ class FixpointDir private {
                   if (
                     !isOut(r) &&
                     joinEdges
-                      .maybeGet((group, p, r))
+                      .maybeGet(JoinPairKey{group, left => p, right => r})
                       .map(ts -> ts.contains(v))
                       .default(false)
                   ) {
@@ -1504,13 +1522,17 @@ class FixpointDir private {
         if (isLeft) {
           joinRight.maybeGet(group).each(rights ->
             for (r in rights) {
-              joinEdges.maybeGet((group, k, r)).each(ts -> for (t in ts) f(t))
+              joinEdges
+                .maybeGet(JoinPairKey{group, left => k, right => r})
+                .each(ts -> for (t in ts) f(t))
             }
           )
         } else {
           joinLeft.maybeGet(group).each(lefts ->
             for (l in lefts) {
-              joinEdges.maybeGet((group, l, k)).each(ts -> for (t in ts) f(t))
+              joinEdges
+                .maybeGet(JoinPairKey{group, left => l, right => k})
+                .each(ts -> for (t in ts) f(t))
             }
           )
         }
