@@ -862,7 +862,7 @@ mutable class BuildRunner(
     unit: Unit,
     check: Bool,
   ): (mutable ProcessBuilder, Bool) {
-    profile_options = skc_profile_options(unit.profile){check => this.checking};
+    profile_options = skc_profile_options(unit.profile);
     skc = this.bctx.target_data.skc.process(profile_options);
 
     skc.cwd(unit.pkg.root());
@@ -930,10 +930,7 @@ mutable class BuildRunner(
       skc.arg(dispatcher_path)
     };
 
-    if (
-      !unit.target.is_build_script() &&
-      (this.checking || unit.profile != "release")
-    ) {
+    if (!unit.target.is_build_script()) {
       // A compiler database belongs to one compilation unit. Sharing it across
       // packages or targets replaces the cached source/config inputs each time
       // the next unit builds. The artifact hash includes target, architecture,
@@ -1340,29 +1337,12 @@ fun redirect_argv(
 const kHeavyUnitSources: Int = 100;
 
 // TODO: Proper Profile class.
-private fun skc_profile_options(
-  profile: String,
-){
-  check: Bool = false,
-}: Array<String> {
+private fun skc_profile_options(profile: String): Array<String> {
   profile match {
-  // Checks retain their frontend database. Builds own disposable phase state;
-  // ordinary artifact fingerprints still make an unchanged build a no-op.
-  | "release" ->
-    if (check) Array["--release", "-O2"] else {
-      // Keep vtable data out of LLVM's function module so its reference graph
-      // does not connect every generated function to every other function.
-      Array[
-        "--release",
-        "-O2",
-        "--one-shot",
-        "--no-incremental-backend",
-        "--split-support-module",
-      ]
-    }
-  // Development builds favor incremental compilation over interprocedural
-  // optimization (inlining and IPA), just as
-  // their native code generation favors compile time over optimization.
+  // Both release and dev use skc's reactive incremental backend (default on)
+  // with per-unit persisted state.db. Release enables optimizations and
+  // cross-unit ThinLTO at -O2; dev skips inlining/IPA for faster edits.
+  | "release" -> Array["--release", "-O2"]
   | "debug" | "dev" -> Array["-O0", "--no-inline", "--no-ipa"]
   | _ -> invariant_violation("unreachable")
   }

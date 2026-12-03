@@ -98,17 +98,12 @@ fun test_incremental_build_inputs_and_cached_link(): void {
   T.expectEq(releaseCommands.size(), 1, release.stderr);
   T.expectTrue(releaseCommands[0].contains("-O2"), release.stderr);
   T.expectTrue(releaseCommands[0].contains("--release"), release.stderr);
-  T.expectTrue(releaseCommands[0].contains("--one-shot"), release.stderr);
+  T.expectTrue(!releaseCommands[0].contains("--one-shot"), release.stderr);
   T.expectTrue(
-    releaseCommands[0].contains("--split-support-module"),
+    !releaseCommands[0].contains("--no-incremental-backend"),
     release.stderr,
   );
-  T.expectTrue(!releaseCommands[0].contains("--init "), release.stderr);
-  T.expectTrue(!releaseCommands[0].contains("--data "), release.stderr);
-  T.expectTrue(
-    releaseCommands[0].contains("--no-incremental-backend"),
-    release.stderr,
-  );
+  T.expectTrue(releaseCommands[0].contains("--init "), release.stderr);
   T.expectTrue(!releaseCommands[0].contains("--no-inline"), release.stderr);
   T.expectTrue(!releaseCommands[0].contains("--no-ipa"), release.stderr);
   releaseProbe = System.popen{
@@ -192,7 +187,9 @@ fun test_incremental_build_inputs_and_cached_link(): void {
   artifacts = FileSystem.readFilesRecursive(
     pure + "/target/host/dev/deps",
     path ->
-      Path.basename(path).startsWith("__merged-") && !path.endsWith(".ll")
+      Path.basename(path).startsWith("__merged-") &&
+        !path.endsWith(".ll") &&
+        !path.contains(".objs/")
     ,
   ).toArray();
   T.expectTrue(!artifacts.isEmpty());
@@ -209,7 +206,9 @@ fun test_incremental_build_inputs_and_cached_link(): void {
     pure + "/target/host/dev/deps",
     path ->
       path.endsWith(".ll") &&
-        (Path.basename(path).startsWith("__merged-") || path.contains(".llvm/"))
+        (Path.basename(path).startsWith("__merged-") ||
+          path.contains(".llvm/") ||
+          path.contains(".objs/"))
     ,
   ).toArray();
   T.expectTrue(!pureModules.isEmpty());
@@ -318,7 +317,9 @@ fun test_incremental_build_inputs_and_cached_link(): void {
     consumer + "/target/host/dev/deps",
     path ->
       path.endsWith(".ll") &&
-        (Path.basename(path).startsWith("__merged-") || path.contains(".llvm/"))
+        (Path.basename(path).startsWith("__merged-") ||
+          path.contains(".llvm/") ||
+          path.contains(".objs/"))
     ,
   ).toArray();
   T.expectTrue(!modules.isEmpty());
@@ -413,9 +414,11 @@ fun test_release_check_cache_survives_one_shot_build(): void {
   dependencyDatabase = dependencyCommand[0].split("--init ")[1].split(" ")[0];
   database = checks[0].split("--init ")[1].split(" ")[0];
   T.expectTrue(FileSystem.exists(database));
-  beforeBuild = mtime(database);
-  _ = build(skargo, root, false, Array["--release"]);
-  T.expectEq(mtime(database), beforeBuild);
+  releaseBuild = build(skargo, root, false, Array["--release"]);
+  T.expectTrue(
+    releaseBuild.stderr.contains("--data " + database),
+    releaseBuild.stderr,
+  );
   same = build(skargo, root, false, Array["--release"]);
   T.expectTrue(!same.stderr.contains("--one-shot"), same.stderr);
   write_file(source, text.replace("VALUE", "2"));
