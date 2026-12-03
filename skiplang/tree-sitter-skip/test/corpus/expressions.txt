@@ -191,3 +191,42 @@ fun transform(v: ?Foo): String {
             type_arguments: (type_arguments
               (qualified_type_name
                 (type_identifier)))))))))
+
+==================
+Yield expressions
+==================
+
+fun gen(xs: Array<Int>): mutable Iterator<Int> {
+  yield 1;
+  yield* xs;
+  yield break
+}
+
+---
+
+(source_file
+  (function_declaration
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters
+        (positional_parameter
+          name: (identifier)
+          type: (qualified_type_name
+            (type_identifier)
+            type_arguments: (type_arguments
+              (qualified_type_name
+                (type_identifier)))))))
+    return_type: (mutable_type
+      (qualified_type_name
+        (type_identifier)
+        type_arguments: (type_arguments
+          (qualified_type_name
+            (type_identifier)))))
+    body: (block
+      (expression_sequence
+        (yield_expression
+          (literal
+            (integer_literal)))
+        (yield_expression
+          (identifier))
+        (yield_expression)))))
