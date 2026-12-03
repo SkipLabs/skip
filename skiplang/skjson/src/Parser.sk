@@ -233,7 +233,7 @@ mutable class TypeParser(lex: mutable Lexer) {
     (fieldName, (optional, ty))
   }
 
-  readonly fun error<T>(msg: String): T {
+  readonly fun error(msg: String): never {
     throw ParseError(msg)
   }
 
@@ -325,11 +325,10 @@ mutable class PatternParser(lex: mutable Lexer) {
       TLPattern(this.pattern())
     };
     this.lex.next() match {
-    | None() -> return result
+    | None() -> result
     | Some(c) ->
       this.error("Unexpected character: " + String::fromChars(Array[c]))
-    };
-    result
+    }
   }
 
   mutable fun pattern(): Pattern {
@@ -466,7 +465,7 @@ mutable class PatternParser(lex: mutable Lexer) {
     true
   }
 
-  readonly fun error<T>(msg: String): T {
+  readonly fun error(msg: String): never {
     throw ParseError(msg)
   }
 
