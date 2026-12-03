@@ -2246,7 +2246,9 @@ mutable class FunEmitter(
     | name ->
       this.notes.push(`${this.f.id}: unsupported intrinsic ${name}`);
       this.abort(`Unsupported intrinsic in the new backend: ${name}`);
-      // The block continues; give the results a value.
+      // `this.abort` terminates the LLVM block with `unreachable`; open a fresh
+      // unreachable block so remaining IR instructions stay well-formed LLVM.
+      this.label(this.freshLabel("after_abort"));
       for (r in results) this.setAlias(r.i0, r.i1, "poison")
     }
   }
