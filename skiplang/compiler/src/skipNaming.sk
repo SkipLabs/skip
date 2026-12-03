@@ -4371,6 +4371,21 @@ fun expr_(
       acc.setYields(pos);
       N.Yield(expr(context, acc, env, e))
     }
+  | A.YieldStar(e) ->
+    if (env.return_forbidden) {
+      SkipError.error(
+        pos,
+        "Forbidden use of 'yield*' inside a 'try' expression.",
+        None(),
+      )
+    } else {
+      acc.setYields(pos);
+      itemName = sk_new_var_name(acc.classAcc.next_id, pos);
+      binding = A.FEIdent(itemName, pos);
+      yieldBody = (pos, A.Yield((pos, A.Var(itemName))));
+      voidExpr = (pos, A.Literal(A.VoidLiteral()));
+      expandForEachMacro(context, acc, env, binding, e, yieldBody, voidExpr)
+    }
   | A.YieldBreak() ->
     if (env.return_forbidden) {
       SkipError.error(
