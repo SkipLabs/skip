@@ -123,4 +123,74 @@ fun testReadsOfEarlierRowsVisibleDuringInitialization(): void {
   T.expectEq(context.maybeGetReads(sourceName, seenName).size(), 1);
 }
 
+private class DeferredPairFile(first: Int, second: Int) extends SKStore.File
+
+@test
+fun testDeferredFilteredReadsInvalidateAndCleanUp(): void {
+  valuesName = SKStore.DirName::create("/deferred-filter/values/");
+  rowsName = SKStore.DirName::create("/deferred-filter/rows/");
+  outName = SKStore.DirName::create("/deferred-filter/out/");
+  context = SKStore.run(context ~> {
+    values = context.mkdir(
+      SKStore.IID::keyType,
+      DeferredPairFile::type,
+      valuesName,
+      Array::fillBy(16, i -> (SKStore.IID(i), DeferredPairFile(i, i * 10))),
+    );
+    rows = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      rowsName,
+      Array::fillBy(16, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = rows.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      outName,
+      (context, writer, key, _vals) ~> {
+        // Every row registers a filtered read while earlier rows stay queued.
+        projected = values.getArrayFilter(context, key, pair ~>
+          SKStore.IntFile(pair.first)
+        );
+        writer.set(key, projected[0])
+      },
+    );
+  });
+  values = SKStore.EHandle(
+    SKStore.IID::keyType,
+    DeferredPairFile::type,
+    valuesName,
+  );
+  out = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outName);
+  T.expectEq(out.unsafeGet(context, SKStore.IID(5)).value, 5);
+  T.expectEq(
+    context.dependencyRetentionCounts().maybeGet(valuesName).fromSome().i2,
+    16,
+  );
+
+  // Changing only the unprojected field must not invalidate the row.
+  context.update();
+  tickBefore = context.getTick();
+  values.writeArray(context, SKStore.IID(5), Array[DeferredPairFile(5, 999)]);
+  context.update();
+  T.expectEq(out.unsafeGet(context, SKStore.IID(5)).value, 5);
+  T.expectTrue(
+    context.unsafeGetEagerDir(outName).getChangesAfter(tickBefore).i1.isEmpty(),
+  );
+
+  // Changing the projected field invalidates the row.
+  values.writeArray(context, SKStore.IID(5), Array[DeferredPairFile(55, 999)]);
+  context.update();
+  T.expectEq(out.unsafeGet(context, SKStore.IID(5)).value, 55);
+
+  // Removing the child directory cleans up all deferred filtered reads.
+  context.removeDir(outName);
+  T.expectEq(
+    context.dependencyRetentionCounts().maybeGet(valuesName).default((0, 0, 0))
+      .i2,
+    0,
+  )
+}
+
 module end;
