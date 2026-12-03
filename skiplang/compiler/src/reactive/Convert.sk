@@ -973,6 +973,28 @@ class LazyGClassKey private (
 class GClassFile(value: GClass) extends SKStore.File
 private class GClassKindFile(value: GClassKind) extends SKStore.File
 
+private class PromotableSingleFieldFile(
+  target: ?String,
+  parents: Array<String>,
+) extends SKStore.File
+
+private fun unwrapSingleFieldTarget(ty: I.Type): ?String {
+  cur = ty;
+  loop {
+    cur.ty match {
+    | I.Tapply(name, _)
+    | I.TsetElt(_, name, _) ->
+      return Some(name.id)
+    | I.Tmutable(inner)
+    | I.Treadonly(inner)
+    | I.Tnamed(_, inner)
+    | I.Tdefault(inner) ->
+      !cur = inner
+    | _ -> return None()
+    }
+  }
+}
+
 // Manages the overall conversion from OuterIst to IR.
 class Converter private (
   program: I.Program,
@@ -2821,9 +2843,56 @@ class Converter private (
     loop {
       if (!seen.maybeInsert(gid.nameStr())) return false;
       this.getGClassKind(context, gid) match {
-      | KBase()
+      | KBase() -> return true
       | KClass() ->
-        return true
+        gid match {
+        | FrontEndLazyGClass(nameStr) ->
+          info = this.program.getClassFilter(context, nameStr, cls ~> {
+            isCppExport = annotationsContainParam(
+              cls.annotations,
+              "@cpp_export",
+              cls.name.pos,
+            ).isSome();
+            if (cls.native_.isSome() || isCppExport) {
+              PromotableSingleFieldFile(None(), Array[])
+            } else {
+              cls.params match {
+              | Some(cp) if (cp.params.size() == 1) ->
+                param = cp.params.toArray()[0];
+                if (param.mutable_.isSome()) {
+                  PromotableSingleFieldFile(None(), Array[])
+                } else {
+                  PromotableSingleFieldFile(
+                    unwrapSingleFieldTarget(param.type),
+                    cls.extends_.keys().map(k -> k.i1).collect(Array),
+                  )
+                }
+              | _ -> PromotableSingleFieldFile(None(), Array[])
+              }
+            }
+          });
+          info.target match {
+          | Some(subName) ->
+            allTraits = true;
+            for (p in info.parents) {
+              if (
+                !this.program.getClassFilter(context, p, c ~>
+                  SKStore.BoolFile(c.kind is I.KTrait _)
+                ).value
+              ) {
+                !allTraits = false;
+                break void
+              }
+            };
+            if (allTraits) {
+              !gid = FrontEndLazyGClass(subName)
+            } else {
+              return true
+            }
+          | None() -> return true
+          }
+        | _ -> return true
+        }
       | KValue() ->
         gclass = this.getGClass(context, gid, pos);
         if (gclass.fields.isEmpty()) {
