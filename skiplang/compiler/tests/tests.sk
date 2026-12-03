@@ -4354,6 +4354,30 @@ private fun wasmLinkArgsTest(): void {
   );
 }
 
+fun formatYieldStarTest(): void {
+  fmt = (src: String) ~> {
+    (parsed, _) = SkipParser.parseSource(src, false);
+    T.expectEq(parsed.errors.size(), 0, "parse errors in skfmt yield* test");
+    SkipPrinter.printTreeToString(parsed.tree, src) + "\n"
+  };
+
+  canonical =
+    "fun gen(xs: Array<Int>): mutable Iterator<Int> {\n" +
+    "  yield* xs;\n" +
+    "  yield* Range(0, 3);\n" +
+    "  yield 42\n" +
+    "}\n";
+  T.expectEq(fmt(canonical), canonical, "canonical yield*");
+
+  spaced =
+    "fun gen(xs: Array<Int>): mutable Iterator<Int> {\n" +
+    "  yield * xs;\n" +
+    "  yield  *  Range(0, 3);\n" +
+    "  yield 42\n" +
+    "}\n";
+  T.expectEq(fmt(spaced), canonical, "spaced yield * normalizes to yield*");
+}
+
 fun formatNestedOrPatternsTest(): void {
   fmt = (src: String) ~> {
     (parsed, _) = SkipParser.parseSource(src, false);
@@ -4631,6 +4655,7 @@ untracked fun main(): void {
         name => "skfmt_nested_or_patterns",
         func => () ~> formatNestedOrPatternsTest(),
       },
+      T.Test{name => "skfmt_yield_star", func => () ~> formatYieldStarTest()},
     ],
   );
 

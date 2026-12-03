@@ -733,6 +733,8 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       )
     | ParseTree.YieldExpressionTree{range, yieldKeyword, value} ->
       this.convertYieldExpression(this.convertRange(range), yieldKeyword, value)
+    | ParseTree.YieldStarExpressionTree{value} ->
+      SkipAst.YieldStar(this.convertExpression(value))
     | ParseTree.YieldBreakExpressionTree _ -> SkipAst.YieldBreak()
     | ParseTree.BreakExpressionTree{range, breakKeyword, value} ->
       this.convertBreakExpression(this.convertRange(range), breakKeyword, value)

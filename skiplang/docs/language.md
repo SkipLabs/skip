@@ -125,8 +125,9 @@ fun bindingsDemo(): Int {
   - `try { body } catch { | MyExn(m) -> handle(m) | e -> fallback(e) }`
   - `throw expr` takes any `Exception` subclass (bottom type).
   - **Restriction**: `return`, `break`, and `continue` are forbidden directly inside `try`/`catch`.
-- **Generators (`yield` / `yield break`)**:
-  - Any function, method, or lambda containing `yield expr` (or `yield break`) is a generator and must return `mutable Iterator<T>`. An implicit `yield break` is appended at the end.
+- **Generators (`yield` / `yield*` / `yield break`)**:
+  - Any function, method, or lambda containing `yield expr`, `yield* expr`, or `yield break` is a generator and must return `mutable Iterator<T>`. An implicit `yield break` is appended at the end.
+  - `yield* expr` delegates yielding every element of `expr` (desugaring to `for (x in expr) yield x`, accepting any `Iterator` or `Sequence` supporting `.values()`).
 
 ```skip
 fun findFirstPositive(xs: Array<Int>): ?Int {
