@@ -222,26 +222,23 @@ private fun fits(
   false
 }
 
-fun printDocToString(
-  doc: Doc,
+fun printDocToString(doc: Doc){
   width: Int = 80,
   tabWidth: Int = 2,
   useTabs: Bool = false,
   newLine: String = "\n",
-): String {
+}: String {
   out = mutable Vector[];
-  printDoc(doc, out.push, width, tabWidth, useTabs, newLine);
+  printDoc(doc, out.push){width, tabWidth, useTabs, newLine};
   out.join("")
 }
 
-fun printDoc(
-  doc: Doc,
-  print: String -> void,
+fun printDoc(doc: Doc, print: String -> void){
   width: Int = 80,
   tabWidth: Int = 2,
   useTabs: Bool = false,
   newLine: String = "\n",
-): void {
+}: void {
   (!doc, _) = propagateBreaks(doc);
   pos = 0;
   // cmds is basically a stack. We've turned a recursive call into a

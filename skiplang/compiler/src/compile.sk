@@ -146,7 +146,9 @@ fun getLinkArgs(
   if (config.isWasm()) {
     output = config.output;
     bcFile = output + ".bc";
-    runShell(Array["llvm-link", llFile, "-o", bcFile], config.verbose);
+    runShell(Array["llvm-link", llFile, "-o", bcFile]){
+      verbose => config.verbose,
+    };
     exportArgs = wasmExportArgs(exports, config.exportedAsFunctions);
     runShell(
       wasmLinkArgs(
@@ -158,8 +160,7 @@ fun getLinkArgs(
         linker_args,
         static_libs,
       ),
-      config.verbose,
-    );
+    ){verbose => config.verbose};
     None()
   } else {
     flags = if (config.emit == "cdylib") {
@@ -191,11 +192,10 @@ fun getLinkArgs(
   }
 }
 
-fun runShell(
-  args: Array<String>,
+fun runShell(args: Array<String>){
   verbose: Bool = false,
   throwOnFailure: Bool = false,
-): void {
+}: void {
   if (verbose) {
     print_error(">> " + args.join(" "))
   };
@@ -1667,10 +1667,9 @@ fun getOrInitializeBackend(
       });
 
       runCompilerPhase("native/create_asm_symbols", () -> {
-        AsmOutput.assignFinalSymbols(
-          defs,
-          AsmOutput.incrementalEmission(config),
-        )
+        AsmOutput.assignFinalSymbols(defs){
+          stableFunctions => AsmOutput.incrementalEmission(config),
+        }
       });
 
       writer.set(
@@ -1743,7 +1742,7 @@ fun getOrInitializeBackend(
               );
               dir = config.output + ".llvm";
               if (!FileSystem.exists(dir)) {
-                runShell(Array["mkdir", "-p", dir], config.verbose)
+                runShell(Array["mkdir", "-p", dir]){verbose => config.verbose}
               };
               FileSystem.writeTextFile(dir + "/outputs", config.output + ".ll")
             } else {
@@ -2254,7 +2253,7 @@ fun compile_binary(
         args.each(print_string);
         print_string("---LINK_ARGS_END---")
       } else {
-        runShell(args, conf.verbose)
+        runShell(args){verbose => conf.verbose}
       }
     })
   })
@@ -2278,7 +2277,7 @@ fun compile_incremental_binary(
 ): void {
   dir = config.output + ".llvm";
   if (!FileSystem.exists(dir)) {
-    runShell(Array["mkdir", "-p", dir], config.verbose)
+    runShell(Array["mkdir", "-p", dir]){verbose => config.verbose}
   };
   outputs = modules.flatMap(part -> {
     base = dir + "/" + part.i0;
@@ -2331,11 +2330,14 @@ fun compile_incremental_module(
     // Invalidate success before replacing the input. A failed clang must never
     // make a retry mistake the old object for a successful compilation.
     if (FileSystem.exists(stamp)) {
-      runShell(Array["rm", stamp], config.verbose, throwOnFailure)
+      runShell(Array["rm", stamp]){verbose => config.verbose, throwOnFailure}
     };
     if (changed) FileSystem.writeTextFile(ll, contents);
-    runShell(args, config.verbose, throwOnFailure);
-    runShell(Array["mv", temp, object], config.verbose, throwOnFailure);
+    runShell(args){verbose => config.verbose, throwOnFailure};
+    runShell(Array["mv", temp, object]){
+      verbose => config.verbose,
+      throwOnFailure,
+    };
     FileSystem.writeTextFile(stamp, flags)
   };
   object
@@ -2352,7 +2354,7 @@ fun link_incremental_objects(
       args.each(print_string);
       print_string("---LINK_ARGS_END---")
     } else {
-      runShell(args, config.verbose)
+      runShell(args){verbose => config.verbose}
     }
   })
 }

@@ -42,14 +42,14 @@ private fun default_lib_name(output: ?String): String {
 
 // Keep discovery captures independent of emission options. Experimental
 // discovery algorithms are explicit inputs and have fresh-cache policy guards.
-value class SpecializationConfig(
+value class SpecializationConfig{
   ptrBitSize: Int,
   indexedClassVariance: Bool = false,
   streamClassConflicts: Bool = false,
   classGroupHints: Bool = false,
   sequential: Bool = false,
   phased: Bool = false,
-)
+}
 
 class Config{
   release: Bool,
@@ -384,19 +384,19 @@ class Config{
   }
 
   fun specializationConfig(): SpecializationConfig {
-    SpecializationConfig(
-      this.ptrBitSize,
-      this.incrementalSpecialization &&
+    SpecializationConfig{
+      ptrBitSize => this.ptrBitSize,
+      indexedClassVariance => this.incrementalSpecialization &&
         Environ.varOpt("SKC_INDEX_VARIANCE").isSome(),
-      this.incrementalSpecialization &&
+      streamClassConflicts => this.incrementalSpecialization &&
         this.partitionClasses &&
         this.streamClassConflicts,
-      this.incrementalSpecialization &&
+      classGroupHints => this.incrementalSpecialization &&
         this.partitionClasses &&
         this.classGroupHints,
-      !this.incrementalSpecialization,
-      this.phased,
-    )
+      sequential => !this.incrementalSpecialization,
+      phased => this.phased,
+    }
   }
 
   fun needsIRSourcePositions(): Bool {

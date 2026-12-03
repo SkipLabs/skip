@@ -61,10 +61,7 @@ fun execBuild(gctx: GlobalContext, args: Cli.ParseResults): void {
   withTimer(
     () -> {
       build_runner = BuildRunner::create(bctx);
-      build_runner.compile(
-        /* check = */ false,
-        /* jobs = */ args.getInt("jobs"),
-      )
+      build_runner.compile{jobs => args.getInt("jobs")}
     },
     t ->
       gctx.console.status(

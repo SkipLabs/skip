@@ -269,7 +269,7 @@ fun step(state: State): ?State {
       AsmOutput.mergeIdenticalAsmDefs(defs, config.debug)
     );
     runCompilerPhase("native/create_asm_symbols", () ->
-      AsmOutput.assignFinalSymbols(defs, false)
+      AsmOutput.assignFinalSymbols(defs)
     );
     Some(
       Emit(config, defs.values().collect(Array), env.sourcePositions, exports),
@@ -295,7 +295,7 @@ fun step(state: State): ?State {
             args.each(print_string);
             print_string("---LINK_ARGS_END---")
           } else {
-            runShell(args, config.verbose)
+            runShell(args){verbose => config.verbose}
           }
         },
       )
