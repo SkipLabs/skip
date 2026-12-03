@@ -1,0 +1,47 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module ConcatTest;
+
+@test
+fun testIteratorConcatBasic(): void {
+  a = Array[1, 2].values();
+  b = Array[3, 4, 5].values();
+  T.expectEq(a.concat(b).collect(Array), Array[1, 2, 3, 4, 5]);
+}
+
+@test
+fun testIteratorConcatEmpty(): void {
+  empty1: Array<Int> = Array[];
+  empty2: Array<Int> = Array[];
+  T.expectEq(empty1.values().concat(empty2.values()).collect(Array), Array[]);
+  T.expectEq(
+    empty1.values().concat(Array[1, 2].values()).collect(Array),
+    Array[1, 2],
+  );
+  T.expectEq(
+    Array[1, 2].values().concat(empty2.values()).collect(Array),
+    Array[1, 2],
+  );
+}
+
+@test
+fun testIteratorConcatChained(): void {
+  it = Array[1].values().concat(Array[2, 3].values()).concat(Array[4].values());
+  T.expectEq(it.collect(Array), Array[1, 2, 3, 4]);
+}
+
+@test
+fun testIteratorConcatSizeHint(): void {
+  it = Array[1, 2].values().concat(Array[3, 4, 5].values());
+  // Generator-based Iterator#concat currently loses sizeHint().
+  T.expectEq(it.sizeHint(), None());
+}
+
+module end;
