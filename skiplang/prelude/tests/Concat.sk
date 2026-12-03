@@ -148,4 +148,20 @@ fun testIteratorConcatAll(): void {
   T.expectEq(itMixed.collect(Array), Array[1, 2, 3]);
 }
 
+@test
+fun testArrayConcatSequence(): void {
+  a = Array[1, 2];
+  T.expectEq(a.concat(Array[3, 4]), Array[1, 2, 3, 4]);
+  T.expectEq(a.concat(Vector[3, 4]), Array[1, 2, 3, 4]);
+  mv = mutable Vector[3, 4];
+  T.expectEq(a.concat(mv), Array[1, 2, 3, 4]);
+  T.expectEq(a.concat(Range(3, 6)), Array[1, 2, 3, 4, 5]);
+  T.expectEq(a.concat(List[3, 4]), Array[1, 2, 3, 4]);
+  T.expectEq(a.concat(Array<Int>[]), Array[1, 2]);
+  T.expectEq(Array<Int>[].concat(Vector[1, 2]), Array[1, 2]);
+
+  subArr: Array<BaseItem> = Array[SubA(1)].concat(Vector[SubB("x")]);
+  T.expectEq(subArr.map(x -> x.toString()), Array["A(1)", "B(x)"]);
+}
+
 module end;
