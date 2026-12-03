@@ -93,12 +93,23 @@ fun testMapIteratorSizeHintWithTombstones(): void {
   // used == 4, sz == 2, live entries at slots 2 and 3.
   it2 = m2.keys();
   T.expectEq(it2.sizeHint(), Some(2));
-  // After reading slot 2 (index == 3), sz - index == -1 clamped to 0, even though
-  // slot 3 is still remaining!
+  // After reading slot 2 (index == 3 < used == 4) with tombstones present,
+  // exact remaining count is unknown -> None().
   T.expectEq(it2.next(), Some(3));
-  T.expectEq(it2.sizeHint(), Some(0));
+  T.expectEq(it2.sizeHint(), None());
   T.expectEq(it2.next(), Some(4));
   T.expectEq(it2.sizeHint(), Some(0));
+
+  // Without tombstones (used == sz), remaining count is always exact.
+  m3 = Map[1 => "a", 2 => "b", 3 => "c"];
+  it3 = m3.keys();
+  T.expectEq(it3.sizeHint(), Some(3));
+  T.expectEq(it3.next(), Some(1));
+  T.expectEq(it3.sizeHint(), Some(2));
+  T.expectEq(it3.next(), Some(2));
+  T.expectEq(it3.sizeHint(), Some(1));
+  T.expectEq(it3.next(), Some(3));
+  T.expectEq(it3.sizeHint(), Some(0));
 }
 
 @test

@@ -1304,8 +1304,15 @@ private trait MapIterator<+T, +K: Hashable & Equality, +V>(
     if (index >= generationSkip) {
       throwContainerChanged()
     };
-    size = max(0, this.sz - index);
-    Some(size)
+    if (index == 0) {
+      Some(this.sz)
+    } else if (index >= this.used) {
+      Some(0)
+    } else if (this.used == this.sz) {
+      Some(this.sz - index)
+    } else {
+      None()
+    }
   }
 
   @always_inline
