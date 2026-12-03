@@ -12,6 +12,9 @@ RUN_SH = TOOLS.parent / "tests" / "reactive" / "codegen" / "run.sh"
 
 
 def find_llvm_bin():
+    env_bin = os.environ.get("LLVM_BIN")
+    if env_bin and (Path(env_bin) / "opt").exists():
+        return env_bin
     for candidate in ("/usr/lib/llvm-20/bin",):
         if (Path(candidate) / "opt").exists():
             return candidate
