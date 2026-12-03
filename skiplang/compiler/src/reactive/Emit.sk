@@ -2239,9 +2239,10 @@ mutable class FunEmitter(
         this.setAlias(r0(), t0(), acc)
       }
     | "SKStore.const_typed_symbol" ->
-      // One distinct value per specialized caller (the existing backend
-      // uses a fresh symbol per call site's function).
-      this.setAlias(r0(), t0(), "" + T.fnv(this.f.id.toString()))
+      // One distinct deterministic value per call site (mirrors AsmOutput.sk
+      // calling `genSym` at each call instruction, while remaining stable
+      // across incremental rebuilds).
+      this.setAlias(r0(), t0(), "" + T.fnv(`${this.f.id}:${id}:${r0().id}`))
     | name ->
       this.notes.push(`${this.f.id}: unsupported intrinsic ${name}`);
       this.abort(`Unsupported intrinsic in the new backend: ${name}`);
