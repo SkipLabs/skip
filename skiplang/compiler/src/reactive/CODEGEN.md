@@ -161,7 +161,8 @@ Not at -O0: folded functions share an address, which makes backtraces
 misleading.
 
 The modules live in `<output>.objs/` (`<unit>-<hash>.ll`, `.o`). The
-compilations run on `parallelMap` threads, one per CPU. After an edit of
+compilations run on `parallelMap` threads (capped at `kCompileWorkers = 8` per
+`skc` invocation to bound peak RSS on high-core hosts). After an edit of
 `main` in `tests/reactive/codegen/features` (`-O0`), only the module of the
 edited file is assembled and compiled again (20 ms) and the link takes
 40 ms: the edit takes 0.17 s in total (0.28 s when the 51 modules were
