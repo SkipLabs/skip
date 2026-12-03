@@ -419,8 +419,16 @@ fun test_release_check_cache_survives_one_shot_build(): void {
     releaseBuild.stderr.contains("--data " + database),
     releaseBuild.stderr,
   );
+  T.expectTrue(
+    !releaseBuild.stderr.contains("--one-shot"),
+    releaseBuild.stderr,
+  );
   same = build(skargo, root, false, Array["--release"]);
-  T.expectTrue(!same.stderr.contains("--one-shot"), same.stderr);
+  T.expectTrue(
+    same.stderr.contains("Fresh: release-check-probe") &&
+      !same.stderr.contains("Compiling: release-check-probe"),
+    same.stderr,
+  );
   write_file(source, text.replace("VALUE", "2"));
   changed = check();
   T.expectTrue(changed.stderr.contains("--data " + database), changed.stderr);
