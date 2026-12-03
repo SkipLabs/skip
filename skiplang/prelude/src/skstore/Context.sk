@@ -1519,7 +1519,11 @@ mutable class Context private {
   }
 
   mutable fun updateNewDeps(reader: ArrowKey, reads: SortedSet<Path>): void {
-    this.flushDeps();
+    if (reads.isEmpty()) return void;
+    if (!this.pendingDeps.isEmpty()) {
+      this.deferNewDeps(reader, reads.toArray());
+      return void
+    };
     for (path in reads) {
       this.!deps = this.deps.set(path, reader);
     };

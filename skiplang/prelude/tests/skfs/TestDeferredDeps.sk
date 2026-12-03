@@ -193,4 +193,58 @@ fun testDeferredFilteredReadsInvalidateAndCleanUp(): void {
   )
 }
 
+@test
+fun testDeferredReadsThroughLazyDirInvalidate(): void {
+  valuesName = SKStore.DirName::create("/deferred-lazy/values/");
+  rowsName = SKStore.DirName::create("/deferred-lazy/rows/");
+  lazyName = SKStore.DirName::create("/deferred-lazy/lazy/");
+  outName = SKStore.DirName::create("/deferred-lazy/out/");
+  context = SKStore.run(context ~> {
+    values = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      valuesName,
+      Array::fillBy(16, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    lazy = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      lazyName,
+      (context, _self, key) ~>
+        Array[SKStore.IntFile(values.get(context, key).value * 2)]
+      ,
+    );
+    rows = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      rowsName,
+      Array::fillBy(16, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = rows.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      outName,
+      (context, writer, key, _vals) ~> {
+        // Each row misses in the lazy directory during EagerDir initialization,
+        // exercising Context.updateNewDeps while pendingDeps is non-empty.
+        writer.set(key, lazy.get(context, key))
+      },
+    );
+  });
+  values = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    valuesName,
+  );
+  out = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outName);
+  T.expectEq(out.unsafeGet(context, SKStore.IID(6)).value, 12);
+
+  values.writeArray(context, SKStore.IID(6), Array[SKStore.IntFile(50)]);
+  context.update();
+  T.expectEq(out.unsafeGet(context, SKStore.IID(6)).value, 100);
+  T.expectEq(out.unsafeGet(context, SKStore.IID(7)).value, 14)
+}
+
 module end;
