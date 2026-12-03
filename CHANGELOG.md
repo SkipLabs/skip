@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+ - `DepSafeOf<T>`, the dependency-safe form of `T` (#829)
  - `@skipruntime/helpers`: support variable polling intervals
    (`PollingInterval`) on `PolledHTTPResource`, accepting either a fixed
    millisecond number or a `(params, lastData) => number | null` callback
@@ -23,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    `PolledExternalService.shutdown()` (#1854)
 
 ### Changed
+ - `Managed` is now a class rather than a type alias, and its mark is nominal, so
+   that spreading a dependency-safe object gives back a value that is statically
+   not dependency-safe. This matches the runtime, where the mark is
+   non-enumerable and does not survive the spread either (#829)
  - `@skipruntime/core`, `@skipruntime/helpers`: include missing vs. multiple
    reason, key, and collection/resource name in `SkipNonUniqueValueError`
    messages, and set `SkipError.name` to the concrete subclass name (#563,
