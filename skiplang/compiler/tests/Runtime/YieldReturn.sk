@@ -214,6 +214,78 @@ mutable class Counter(mutable n: Int) {
   }
 }
 
+mutable class SingleIter(
+  private v: Int,
+  private mutable done: Bool = false,
+) extends Iterator<Int> {
+  readonly fun sizeHint(): ?Int {
+    Some(if (this.done) 0 else 1)
+  }
+
+  mutable fun next(): ?Int {
+    if (this.done) {
+      None()
+    } else {
+      this.!done = true;
+      Some(this.v)
+    }
+  }
+}
+
+fun customIterOrYield(fast: Bool, n: Int): mutable Iterator<Int> {
+  if (fast) return mutable SingleIter(n);
+  yield n * 2;
+  yield n * 3
+}
+
+fun multiCrossingCapture(
+  tag: Int,
+  a: Int,
+  b: Int,
+  c: Int,
+  xs: Array<Int>,
+): mutable Iterator<Int> {
+  if (tag == 0) {
+    return xs.values()
+  } else if (tag == 1) {
+    yield a;
+    yield b
+  } else {
+    yield c
+  }
+}
+
+base class BaseGen {
+  overridable fun items(fast: Bool, xs: Array<Int>): mutable Iterator<Int> {
+    if (fast) return xs.values();
+    yield 10
+  }
+}
+
+class SubGen() extends BaseGen {
+  fun items(fast: Bool, _xs: Array<Int>): mutable Iterator<Int> {
+    if (fast) return mutable SingleIter(77);
+    yield 20;
+    yield 30
+  }
+}
+
+class DefaultGen() extends BaseGen {}
+
+fun nestedYieldLambdaReturn(fast: Bool, n: Int): mutable Iterator<Int> {
+  inner = () -> {
+    yield n;
+    yield n + 1
+  };
+  if (fast) return inner();
+  yield n * 10
+}
+
+fun genericHybrid<T>(fast: Bool, xs: Array<T>, extra: T): mutable Iterator<T> {
+  if (fast) return xs.values();
+  yield extra
+}
+
 fun showIter(it: mutable Iterator<Int>): String {
   it.collect(Array).toString()
 }
@@ -333,7 +405,33 @@ untracked fun main(): void {
   print_string("ctrRoF=" + showIter(ctr.readOrReturn(false, xs)));
   frozenCtr = Counter(11);
   print_string("ctrUntT=" + showIter(frozenCtr.untrackedOrReturn(true, xs)));
-  print_string("ctrUntF=" + showIter(frozenCtr.untrackedOrReturn(false, xs)))
+  print_string("ctrUntF=" + showIter(frozenCtr.untrackedOrReturn(false, xs)));
+
+  // Custom concrete Iterator subclass return.
+  custIt = customIterOrYield(true, 7);
+  print_string("cust sizeHint=" + custIt.sizeHint().toString());
+  print_string("custT=" + showIter(custIt));
+  print_string("custF=" + showIter(customIterOrYield(false, 7)));
+
+  // Multiple crossing edges with distinct live captures.
+  print_string("multi0=" + showIter(multiCrossingCapture(0, 1, 2, 3, xs)));
+  print_string("multi1=" + showIter(multiCrossingCapture(1, 11, 22, 33, xs)));
+  print_string("multi2=" + showIter(multiCrossingCapture(2, 11, 22, 33, xs)));
+
+  // Overridable / virtual hybrid generator method.
+  gens: Array<BaseGen> = Array[DefaultGen(), SubGen()];
+  for (g in gens) {
+    print_string("virtT=" + showIter(g.items(true, xs)));
+    print_string("virtF=" + showIter(g.items(false, xs)))
+  };
+
+  // Nested yielding lambda does not taint enclosing return path.
+  print_string("nestLamT=" + showIter(nestedYieldLambdaReturn(true, 4)));
+  print_string("nestLamF=" + showIter(nestedYieldLambdaReturn(false, 4)));
+
+  // Generic free function hybrid generator.
+  print_string("genT=" + showIter(genericHybrid(true, xs, 99)));
+  print_string("genF=" + showIter(genericHybrid(false, xs, 99)))
 }
 
 module end;
