@@ -24,6 +24,6 @@
 - **CI coupling**: changes in `skiplang/skargo/` always trigger the `compiler` job in CircleCI so `skargo` tests run against the checkout's `stage1` compiler (`candidate_compiler: true`), and compiler changes re-run `skargo` tests.
 - **`SKARGO_BIN` in test subprocesses**: in merged dev builds, `skargo` and `test` share one hardlinked binary dispatched by `SKARGO_BIN`. Always pass `env => Map["SKARGO_BIN" => "skargo"]` (or `"skc"` / the binary name) when spawning child processes from tests.
 - **Per-unit `state.db` & parallelism**: concurrent `skargo` invocations must not share a `--target-dir` (they race on per-unit `state.db`, #1581). Inside one invocation, `--jobs` parallelizes independent units while keeping heavy units (>=100 sources) exclusive.
-- **Release vs dev**: `skargo check --release` keeps incremental frontend DBs; `skargo build --release` uses `skc --one-shot`.
+- **Release vs dev**: both `dev` (`-O0 --no-inline --no-ipa`) and `release` (`--release -O2`) use `skc`'s reactive incremental backend with per-unit `state.db`.
 - **Docs maintenance**: when changing `skargo` subcommands, flags, `Skargo.toml` schema, `build.sk` directives, profiles, or `state.db`/`SKARGO_BIN` behavior, update [skiplang/docs/tooling-and-ffi.md](../docs/tooling-and-ffi.md) in the same PR.
 - **Semver**: bump `version` in `Skargo.toml` in the same PR.

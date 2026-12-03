@@ -39,7 +39,7 @@
 
 - **Gitignored outputs**: `build/`, `stage0/`, `stage1/`, `runs/`, `tools/runs/`, `tools/__pycache__/` — never commit them.
 - **`state.db` identity**: per-unit persistent caches check the executable's GNU build-id (macOS: `LC_UUID`) and exit 43 on mismatch; `skargo` discards stale `state.db` and rebuilds with `--init`.
-- **Release vs incremental builds**: `skargo check --release` keeps incremental frontend DBs; `skargo build --release` uses `skc --one-shot` (disposable phases, rejects `--init`/`--data`/`--batch`).
+- **Release vs incremental builds**: both `dev` and `release` profiles in `skargo` use `skc`'s reactive incremental backend (default on) with per-unit `state.db`. `--one-shot` (sequential disposable phases, rejects `--init`/`--data`/`--batch`) and `--no-incremental-backend` remain available explicitly.
 - **Merged dev-build `SKARGO_BIN`**: when invoking `skc` from a `skargo test` subprocess, prefix with `env SKARGO_BIN=skc` so dev hardlinks don't dispatch back to the test harness (#1451).
 - **Docs maintenance**: when changing grammar, type/visibility/pattern/macro semantics, modifiers/annotations, or `skc`/`skfmt` CLI flags, update [skiplang/docs/language.md](../docs/language.md), [skiplang/docs/modifiers-and-annotations.md](../docs/modifiers-and-annotations.md), and/or [skiplang/docs/tooling-and-ffi.md](../docs/tooling-and-ffi.md) in the same PR.
 - **Grammar maintenance**: when changing Skiplang syntax, keywords, literals, operators, annotations, or parser rules, update [skiplang/tree-sitter-skip/](../tree-sitter-skip/) (`grammar.js`, `queries/`, tests) in the same PR and open a matching PR on [SkipLabs/vscode-skip](https://github.com/SkipLabs/vscode-skip) (`syntaxes/skip.tmLanguage.json`).
