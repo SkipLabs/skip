@@ -673,9 +673,13 @@ value class Deps private (
   // and key. This adds no interning table or lifetime beyond existing readers.
   // Logical ordering defines dependency identity, even for structurally unequal
   // keys. Absent paths remain ordinary reads and register normally afterward.
+  fun maybeCanonicalPath(path: Path): ?Path {
+    if (!this.canonicalReadPaths) return None();
+    this.data.maybeGetItem(path).map(entry -> entry.i0)
+  }
+
   fun canonicalPath(path: Path): Path {
-    if (!this.canonicalReadPaths) return path;
-    this.data.maybeGetItem(path).map(entry -> entry.i0).default(path)
+    this.maybeCanonicalPath(path).default(path)
   }
 
   // Hot invalidation paths iterate without reconstructing a public SortedSet.
@@ -1449,13 +1453,44 @@ mutable class Context private {
   // depsWithPending), so pending reads behave exactly as recorded ones.
   mutable fun deferNewDeps(reader: ArrowKey, reads: Array<Path>): void {
     if (reads.isEmpty()) return void;
-    this.!pendingDeps = List.Cons((reader, reads), this.pendingDeps);
-    this.!pendingDepsSize = this.pendingDepsSize + reads.size();
-    if (this.deps.canonicalReadPaths) {
-      // The reads were canonicalized when read (see addRead): a path is
-      // already its representative, and set() keeps an existing key.
-      for (path in reads) this.!pendingPaths = this.pendingPaths.set(path, void)
+    deferredReads = if (this.deps.canonicalReadPaths) {
+      // Canonicalize against `deps` first, then `pendingPaths`, so direct
+      // callers and ParallelReplayMapper share the exact representative that
+      // flushDeps will retain. Only allocate a replacement array if any path
+      // was not already canonical.
+      canonical: ?mutable Array<Path> = None();
+      for (i in Range(0, reads.size())) {
+        path = reads[i];
+        rep = this.deps.maybeCanonicalPath(path) match {
+        | Some(existing) -> existing
+        | None() ->
+          this.pendingPaths.maybeGetItem(path) match {
+          | Some((pending, _)) -> pending
+          | None() ->
+            this.!pendingPaths = this.pendingPaths.set(path, void);
+            path
+          }
+        };
+        if (!Runtime.phys_eq(rep, path)) {
+          arr = canonical match {
+          | Some(existing) -> existing
+          | None() ->
+            copy = reads.clone();
+            !canonical = Some(copy);
+            copy
+          };
+          arr![i] = rep
+        }
+      };
+      canonical match {
+      | Some(arr) -> arr.chill()
+      | None() -> reads
+      }
+    } else {
+      reads
     };
+    this.!pendingDeps = List.Cons((reader, deferredReads), this.pendingDeps);
+    this.!pendingDepsSize = this.pendingDepsSize + deferredReads.size();
     if (this.pendingDepsSize >= kPendingDepsFlushSize) this.flushDeps()
   }
 
@@ -2277,13 +2312,17 @@ mutable class Context private {
     };
   }
 
-  // The representative of `path` with canonical read paths, among the
-  // pending reads and in `deps`.
+  // The representative of `path` with canonical read paths, among `deps`
+  // first and then the pending reads.
   readonly fun canonicalPath(path: Path): Path {
     if (!this.deps.canonicalReadPaths) return path;
-    this.pendingPaths.maybeGetItem(path) match {
-    | Some((representative, _)) -> representative
-    | None() -> this.deps.canonicalPath(path)
+    this.deps.maybeCanonicalPath(path) match {
+    | Some(representative) -> representative
+    | None() ->
+      this.pendingPaths.maybeGetItem(path) match {
+      | Some((representative, _)) -> representative
+      | None() -> path
+      }
     }
   }
 

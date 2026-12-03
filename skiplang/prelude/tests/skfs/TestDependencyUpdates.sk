@@ -870,7 +870,109 @@ fun testPendingReadsShareCanonicalRepresentative(): void {
   // Without canonical read paths, paths are kept as read.
   plain = SKStore.Context::mcreate{canonicalReadPaths => false};
   plain.deferNewDeps(reader, Array[representative]);
-  T.expectTrue(Runtime.phys_eq(plain.canonicalPath(read), read))
+  T.expectTrue(Runtime.phys_eq(plain.canonicalPath(read), read));
+
+  // When a path is already in `deps`, deferring an equal-but-distinct path must
+  // keep the `deps` representative both while pending and after flushing.
+  parent = SKStore.DirName::create("/pending-canonical/parent/");
+  child = SKStore.DirName::create("/pending-canonical/child/");
+  makeReader = (id: Int) ->
+    SKStore.TArrowKey::create{
+      parentName => parent,
+      childName => child,
+      key => SKStore.IID(id),
+    };
+  alias = (id: Int, payload: Int) ->
+    SKStore.Path::create(source, DependencyAlias(id, payload));
+  inDeps = SKStore.Context::mcreate{canonicalReadPaths => true};
+  original = alias(7, 10);
+  equivalent = alias(7, 20);
+  query = alias(7, 30);
+  inDeps.updateNewDeps(makeReader(0), SortedSet[original]);
+  inDeps.deferNewDeps(makeReader(1), Array[equivalent]);
+  T.expectTrue(Runtime.phys_eq(inDeps.canonicalPath(query), original));
+  inDeps.flushDeps();
+  T.expectTrue(Runtime.phys_eq(inDeps.canonicalPath(query), original));
+
+  // When two deferred calls pass equal-but-distinct paths not yet in `deps`,
+  // the first deferred representative must survive flushDeps() regardless of
+  // reader sort order.
+  twoPending = SKStore.Context::mcreate{canonicalReadPaths => true};
+  first = alias(2, 10);
+  second = alias(2, 20);
+  query2 = alias(2, 30);
+  twoPending.deferNewDeps(makeReader(2), Array[first]);
+  twoPending.deferNewDeps(makeReader(1), Array[second]);
+  T.expectTrue(Runtime.phys_eq(twoPending.canonicalPath(query2), first));
+  twoPending.flushDeps();
+  T.expectTrue(Runtime.phys_eq(twoPending.canonicalPath(query2), first));
+
+  // End-to-end with parallelMap + readContext(): worker contextReads are
+  // created against an empty snapshot Deps, so batch 1's deferred reads must
+  // still preserve the representative already recorded in `deps`.
+  parCtx = SKStore.Context::mcreate{canonicalReadPaths => true};
+  dataDir = parCtx.mkdir(
+    DependencyAlias::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pending-canonical/par-data/"),
+    Array[(DependencyAlias(7, 10), SKStore.IntFile(70))],
+  );
+  seedSrc = parCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pending-canonical/par-seed-src/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(0))],
+  );
+  _ = seedSrc.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parCtx,
+    SKStore.DirName::create("/pending-canonical/par-seed/"),
+    (ctx, writer, key, _vals) ~> {
+      _ = dataDir.maybeGet(ctx, DependencyAlias(7, 10));
+      writer.set(key, SKStore.IntFile(1))
+    },
+  );
+  seedPath = SKStore.Path::create(dataDir.dirName, DependencyAlias(7, 10));
+  seedQuery = SKStore.Path::create(dataDir.dirName, DependencyAlias(7, 99));
+  T.expectTrue(native_eq(parCtx.canonicalPath(seedQuery), seedPath) == 0);
+  bigSrc = parCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pending-canonical/par-bigsrc/"),
+    Array::fillBy(260, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+  );
+  _ = bigSrc.parallelMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parCtx,
+    SKStore.DirName::create("/pending-canonical/par-out/"),
+    (preader, writer, key, _vals) ~> {
+      local = preader.readContext();
+      _ = dataDir.maybeGet(local, DependencyAlias(7, 20));
+      preader.recordContext(local);
+      writer.set(key, SKStore.IntFile(key.value))
+    },
+    None(),
+    1,
+    _ ~> true,
+    None(),
+    Some((ctx, key, vals) ~> {
+      if (key.value == 256) {
+        ctx.setGlobal(
+          "CANON_PAR_OK",
+          SKStore.BoolFile(
+            native_eq(ctx.canonicalPath(seedQuery), seedPath) == 0,
+          ),
+        )
+      };
+      vals
+    }),
+  );
+  T.expectTrue(
+    SKStore.BoolFile::type(parCtx.getGlobal("CANON_PAR_OK").fromSome()).value,
+  );
+  T.expectTrue(native_eq(parCtx.canonicalPath(seedQuery), seedPath) == 0)
 }
 
 // Adding reads to paths and directories that already have many readers: a
