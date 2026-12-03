@@ -75,16 +75,12 @@ class SpecializerView(
             "ranges/" + round + "/" + width,
           )
         );
-        !layers = layers
-          .values()
-          .take(prefix)
-          .concat(Array[merged].values())
-          .collect(Array);
-        !widths = widths
-          .values()
-          .take(prefix)
-          .concat(Array[width].values())
-          .collect(Array);
+        !layers = Array::fillBy(prefix + 1, i ->
+          if (i < prefix) layers[i] else merged
+        );
+        !widths = Array::fillBy(prefix + 1, i ->
+          if (i < prefix) widths[i] else width
+        );
       };
       return this with {deltas => layers, widths};
     };

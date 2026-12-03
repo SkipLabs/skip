@@ -108,16 +108,10 @@ fun rewritePreambleTarget(preambleText: String, target: String): String {
     targetHeaders.push(`target datalayout = "${layout}"`)
   );
   targetHeaders.push(`target triple = "${target}"`);
-  Iterator::concatAll(
-    mutable Array[
-      prefix.values(),
-      headers.values(),
-      targetHeaders.values(),
-      body.values(),
-    ],
-  )
-    .collect(Array)
-    .join("\n")
+  prefix.extend(headers);
+  prefix.extend(targetHeaders);
+  prefix.extend(body);
+  prefix.join("\n")
 }
 
 private fun nativePreamble(config: Config.Config): String {

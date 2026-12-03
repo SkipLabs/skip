@@ -75,17 +75,10 @@ fun wasmExportArgs(
   exports: Array<String>,
   exportedAsFunctions: UnorderedMap<String, String>,
 ): Array<String> {
-  SortedSet::createFromIterator(
-    Iterator::concatAll(
-      mutable Array[
-        exports.values(),
-        exportedAsFunctions.values(),
-        wasmRuntimeExports.values(),
-      ],
-    ),
-  )
-    .toArray()
-    .map(x -> `-export=${x}`)
+  set = SortedSet::createFromItems(exports);
+  for (x in exportedAsFunctions.values()) !set = set.set(x);
+  for (x in wasmRuntimeExports) !set = set.set(x);
+  set.toArray().map(x -> `-export=${x}`)
 }
 
 // Build the `wasm-ld` command line that links Skip's LLVM bitcode directly

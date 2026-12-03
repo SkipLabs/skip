@@ -549,14 +549,17 @@ mutable private base class AsmDefBuilder{
   }
 
   mutable fun finish(): AsmDefID {
+    n1 = this.refs.size();
+    n2 = this.declarationRefs.size();
+    refs = Array::fillBy(n1 + n2, i ->
+      if (i < n1) this.refs[i] else this.declarationRefs[i - n1]
+    );
     def = AsmDef{
       id => this.id,
       text => this.text.toString(),
-      refs => this.refs.values()
-        .concat(this.declarationRefs.values())
-        .collect(Array),
+      refs,
       debug => this.debug.toArray(),
-      numDefinitionRefs => this.refs.size(),
+      numDefinitionRefs => n1,
       canShare => this.canShare,
       forceExternal => this.forceExternal,
       symbol => this.symbol,
