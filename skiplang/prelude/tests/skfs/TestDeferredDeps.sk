@@ -247,4 +247,76 @@ fun testDeferredReadsThroughLazyDirInvalidate(): void {
   T.expectEq(out.unsafeGet(context, SKStore.IID(7)).value, 14)
 }
 
+@test
+fun testPendingDepsRetentionSnapshotsAndMutations(): void {
+  source = SKStore.DirName::create("/deferred-life/source/");
+  parent = SKStore.DirName::create("/deferred-life/parent/");
+  child = SKStore.DirName::create("/deferred-life/child/");
+  p0 = SKStore.Path::create(source, SKStore.IID(0));
+  p1 = SKStore.Path::create(source, SKStore.IID(1));
+  p2 = SKStore.Path::create(source, SKStore.IID(2));
+  r0 = SKStore.TArrowKey::create{
+    parentName => parent,
+    childName => child,
+    key => SKStore.IID(0),
+  };
+  r1 = SKStore.TArrowKey::create{
+    parentName => parent,
+    childName => child,
+    key => SKStore.IID(1),
+  };
+
+  ctx = SKStore.Context::mcreate{};
+  ctx.deferNewDeps(r0, Array[p0, p1]);
+  ctx.deferNewDeps(r1, Array[p1]);
+
+  // Read-only retention counts include pending reads before flushing.
+  T.expectEq(
+    ctx.dependencyRetentionCounts().maybeGet(source).fromSome(),
+    (2, 3, 0),
+  );
+
+  // Snapshot isolation: mutating or flushing a clone must not alter the snapshot.
+  snapshot = ctx.clone();
+
+  // replaceDeps while pending flushes and updates edges accurately.
+  replaced = snapshot.mclone();
+  replaced.replaceDeps(r0, Array[p0, p1], SortedSet[p2]);
+  T.expectEq(
+    replaced.maybeGetReads(parent, child).get(r0).toArray(),
+    Array[p2],
+  );
+  T.expectEq(
+    replaced.maybeGetReads(parent, child).get(r1).toArray(),
+    Array[p1],
+  );
+
+  // removeDeps while pending flushes and removes the requested edges.
+  removed = snapshot.mclone();
+  removed.removeDeps(r0, Array[p0, p1].iterator());
+  T.expectFalse(removed.maybeGetReads(parent, child).containsKey(r0));
+  T.expectEq(removed.maybeGetReads(parent, child).get(r1).toArray(), Array[p1]);
+
+  // removeDir while pending flushes and clears all edges for the child directory.
+  dirRemoved = snapshot.mclone();
+  _ = dirRemoved.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    child,
+    Array[],
+  );
+  dirRemoved.removeDir(child);
+  T.expectTrue(dirRemoved.maybeGetReads(parent, child).isEmpty());
+
+  // Original snapshot still sees the full pending read set.
+  T.expectEq(
+    snapshot.dependencyRetentionCounts().maybeGet(source).fromSome(),
+    (2, 3, 0),
+  );
+  T.expectEq(
+    snapshot.maybeGetReads(parent, child).get(r0).toArray(),
+    Array[p0, p1],
+  )
+}
+
 module end;
