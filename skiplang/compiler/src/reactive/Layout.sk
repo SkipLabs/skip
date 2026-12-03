@@ -101,6 +101,7 @@ class LayoutFile(value: ClassLayout) extends SKStore.File
 // inheritance without coupling unrelated classes.
 class ClassFieldsFile(
   cls: String,
+  typ: O.GTapply,
   fields: Array<(String, IR.Scalar)>,
   parents: Array<String>,
 ) extends SKStore.File
@@ -357,7 +358,12 @@ fun computeClassFields(
     );
     writer.set(
       SKStore.SID(cls),
-      ClassFieldsFile(cls, ancLeaves.map(l -> (l.path, l.scalar)), parents),
+      ClassFieldsFile(
+        cls,
+        anc,
+        ancLeaves.map(l -> (l.path, l.scalar)),
+        parents,
+      ),
     )
   }
 }
@@ -419,6 +425,7 @@ fun computeMultiOffsets(
   writer: mutable SKStore.TWriter<SKStore.SID, MultiOffsetsFile>,
   multiClosure: SKStore.EHandle<SKStore.SID, ClassFieldsFile>,
   ptrSizeHandle: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  converter: O.Converter,
 ): void {
   ptrSize = ptrSizeHandle.maybeGet(context, SKStore.IID(0)) match {
   | Some(f) -> f.value
@@ -427,6 +434,7 @@ fun computeMultiOffsets(
   byClass = mutable UnorderedMap<String, ClassFieldsFile>[];
   uf = mutable UnorderedMap<String, String>[];
   fieldSets = mutable UnorderedMap<String, UnorderedSet<String>>[];
+  byGeneric = mutable UnorderedMap<String, mutable Vector<ClassFieldsFile>>[];
   for ((_, files) in multiClosure.items(context)) {
     for (cf in files) {
       byClass.set(cf.cls, cf);
@@ -434,13 +442,18 @@ fun computeMultiOffsets(
       fieldSets.set(
         cf.cls,
         UnorderedSet::createFromItems(cf.fields.map(p -> p.i0)),
-      )
+      );
+      if (!cf.typ.targs.isEmpty()) {
+        byGeneric
+          .getOrAdd(cf.typ.generic.nameStr(), () -> mutable Vector[])
+          .push(cf)
+      }
     }
   };
   if (byClass.isEmpty()) return void;
 
-  // Build adjacency (children + parents among stateful classes) and separate
-  // the independent connected components.
+  // Build adjacency (children + parents + variance-compatible specializations
+  // among stateful classes) and separate the independent connected components.
   adj = mutable UnorderedMap<String, mutable Vector<String>>[];
   for ((cls, cf) in byClass.items()) {
     for (p in cf.parents) {
@@ -448,6 +461,23 @@ fun computeMultiOffsets(
         ufUnion(uf, cls, p);
         adj.getOrAdd(cls, () -> mutable Vector[]).push(p);
         adj.getOrAdd(p, () -> mutable Vector[]).push(cls)
+      }
+    }
+  };
+  for ((_, peers) in byGeneric.items()) {
+    n = peers.size();
+    for (i in Range(0, n)) {
+      a = peers[i];
+      for (j in Range(i + 1, n)) {
+        b = peers[j];
+        if (
+          ReactiveTypes.isSubtype(context, converter, a.typ, b.typ) ||
+          ReactiveTypes.isSubtype(context, converter, b.typ, a.typ)
+        ) {
+          ufUnion(uf, a.cls, b.cls);
+          adj.getOrAdd(a.cls, () -> mutable Vector[]).push(b.cls);
+          adj.getOrAdd(b.cls, () -> mutable Vector[]).push(a.cls)
+        }
       }
     }
   };
@@ -715,6 +745,21 @@ fun graph(
       }
     },
   );
+  // Specializations grouped by generic class name so variance-compatible
+  // specializations (e.g. `B<Dog> <: B<Animal>`) stay in the same multi-parent
+  // layout component and agree on field offsets.
+  byGeneric = fields.map(
+    SKStore.SID::keyType,
+    ClassFieldsFile::type,
+    context,
+    ReactiveModel.dirName("layout", "by-generic"),
+    (_context, writer, _key, values) ~> {
+      cf = values.first;
+      if (!cf.typ.targs.isEmpty()) {
+        writer.set(SKStore.SID(cf.typ.generic.nameStr()), cf)
+      }
+    },
+  );
   // Only the connected components containing a multi-parent seed enter this
   // fixpoint: edits to single-parent hierarchies never trigger `multiOffsets`.
   multiClosureName = ReactiveModel.dirName("layout", "multi-closure");
@@ -738,6 +783,20 @@ fun graph(
         for (c in childClasses.getArray(ctx, key)) {
           edges.push(SKStore.SID(c.value))
         };
+        if (!cf.typ.targs.isEmpty()) {
+          for (peer in byGeneric.getArray(
+            ctx,
+            SKStore.SID(cf.typ.generic.nameStr()),
+          )) {
+            if (
+              peer.cls != cf.cls &&
+              (ReactiveTypes.isSubtype(ctx, converter, cf.typ, peer.typ) ||
+                ReactiveTypes.isSubtype(ctx, converter, peer.typ, cf.typ))
+            ) {
+              edges.push(SKStore.SID(peer.cls))
+            }
+          }
+        };
         SKStore.FixpointStep(Array[cf], edges.toArray())
       }
     ,
@@ -749,7 +808,13 @@ fun graph(
     context,
     ReactiveModel.dirName("layout", "multi-offsets"),
     (context, writer, _key, _values) ~>
-      computeMultiOffsets(context, writer, multiClosure, ptrSizeHandle)
+      computeMultiOffsets(
+        context,
+        writer,
+        multiClosure,
+        ptrSizeHandle,
+        converter,
+      )
     ,
   );
   classes.map(
