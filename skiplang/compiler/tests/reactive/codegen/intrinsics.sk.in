@@ -1,0 +1,51 @@
+value class Pair(a: Int, b: String)
+
+mutable class Boxed(mutable x: Int)
+
+@no_inline
+fun stringOps(s: String, parts: Array<String>): String {
+  n = String.byteSize(s).toInt();
+  b0 = String.getByte(s, 0).toInt();
+  bLast = String.getByte(s, n - 1).toInt();
+  joined = parts.join("-");
+  hSame = s.hash() == "hello".hash();
+  `${n}:${b0}:${bLast}:${joined}:${s.isEmpty()}:${"".isEmpty()}:${hSame}`
+}
+
+@no_inline
+fun constFoldString(): String {
+  eq = "id" == "pos";
+  ne = "id" != "pos";
+  same = "abcd" == "abcd";
+  `${eq}:${ne}:${same}:${"abc".isEmpty()}`
+}
+
+@no_inline
+fun floatOps(x: Float): String {
+  neg = -x;
+  up = x.nextAfter(10.0);
+  `${neg}:${up > x}`
+}
+
+@no_inline
+fun physEqOps(): String {
+  a = mutable Boxed(1);
+  b = mutable Boxed(1);
+  p1 = Pair(1, "x");
+  p2 = Pair(1, "x");
+  p3 = Pair(2, "x");
+  `${Runtime.phys_eq(a, a)} ${Runtime.phys_eq(a, b)} ${Runtime.phys_eq(
+    42,
+    42,
+  )} ${Runtime.phys_eq(42, 43)} ${Runtime.phys_eq(p1, p2)} ${Runtime.phys_eq(
+    p1,
+    p3,
+  )} ${Runtime.phys_eq(void, void)}`
+}
+
+fun main(): void {
+  print_raw(stringOps("hello", Array["a", "bc", "def"]) + "\n");
+  print_raw(constFoldString() + "\n");
+  print_raw(floatOps(1.5) + "\n");
+  print_raw(physEqOps() + "\n")
+}

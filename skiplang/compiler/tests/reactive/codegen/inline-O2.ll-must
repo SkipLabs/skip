@@ -1,0 +1,11 @@
+# One extended regexp per line, matched against the LLVM of inline at -O2
+# (run.sh); "! " prefixed: must match no line. Decisions on the bodies after
+# their own inlining: sumSix (six getters, inlined) is inlined into main;
+# twoMixes (mix inlined twice) is too big to be. Small higher-order loops
+# (applyAll, Array::mfillBy, Array::foldl) inline so closures stay off the heap.
+! call .*@"sk\.sumSix"
+! call .*@"sk\.mix"\(
+! call .*@"sk\.applyAll"\(
+! call .*@"sk\.Array::\.ConcreteMetaImpl::mfillBy<
+! call .*@"sk\.Array::foldl<
+call .*@"sk\.twoMixes"\(

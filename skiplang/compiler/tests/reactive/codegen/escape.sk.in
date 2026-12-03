@@ -1,0 +1,95 @@
+// Objects that never leave their function, allocated in its frame
+// (src/reactive/Escape.sk), checked on the LLVM at -O2 (escape-O2.ll-must).
+
+class Pair(a: Int, b: Int)
+
+mutable class Cell(mutable value: Int)
+
+// A Range and its iterator: in the frame.
+@no_inline
+fun sumTo(n: Int): Int {
+  total = 0;
+  for (i in Range(0, n)) !total = total + i;
+  total
+}
+
+// A closure and the box of the variable it captures, once its call is
+// inlined: in the frame.
+@no_inline
+fun applyTwice(x: Int): Int {
+  count = 0;
+  f = (y: Int) -> {
+    !count = count + 1;
+    y * 2
+  };
+  f(f(x)) + count
+}
+
+// Only its fields are read: in the frame.
+@no_inline
+fun local(x: Int): Int {
+  p = Pair(x, x + 1);
+  p.a * p.b
+}
+
+// Returned: stays on the obstack.
+@no_inline
+fun made(x: Int): Pair {
+  Pair(x, x)
+}
+
+// Passed to a call: stays on the obstack.
+@no_inline
+fun passed(x: Int): Int {
+  c = mutable Cell(x);
+  bump(c);
+  c.value
+}
+
+@no_inline
+fun bump(c: mutable Cell): void {
+  c.!value = c.value + 1
+}
+
+// The Pair built in the loop is kept from one iteration to the next through
+// a variable: it stays on the obstack (one frame slot per allocation site).
+// The first one, built before the loop, goes in the frame.
+@no_inline
+fun chain(n: Int): Int {
+  prev = Pair(0, 0);
+  for (i in Range(0, n)) {
+    next = Pair(i, prev.a);
+    !prev = next
+  };
+  prev.a + prev.b
+}
+
+// Stateless mutable objects and empty arrays use static images (0 allocs),
+// and multiple fixed-size allocations in a straight-line chain are coalesced
+// into a single SKIP_Obstack_alloc call.
+mutable class EmptyMut() {
+  mutable fun tag(): Int {
+    7
+  }
+}
+
+@no_inline
+fun emptyStatics(): Int {
+  e = mutable EmptyMut();
+  a: Array<Int> = Array[];
+  e.tag() + a.size()
+}
+
+@no_inline
+fun twoPairs(x: Int): (Pair, Pair) {
+  (Pair(x, x + 1), Pair(x + 2, x + 3))
+}
+
+fun main(): void {
+  (p1, p2) = twoPairs(10);
+  print_raw(
+    `${sumTo(10)} ${applyTwice(3)} ${local(4)} ${made(5).a} ${passed(
+      6,
+    )} ${chain(5)} ${emptyStatics()} ${p1.a + p2.b}\n`,
+  )
+}

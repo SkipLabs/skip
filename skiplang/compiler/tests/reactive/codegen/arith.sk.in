@@ -1,0 +1,22 @@
+fun fact(n: Int): Int {
+  if (n <= 1) 1 else n * fact(n - 1)
+}
+
+// Intrinsics with a Skip body (Int::ultImpl...): expanded at call sites.
+@no_inline
+fun unsigned(a: Int, b: Int): String {
+  `${a.ult(b)} ${a.ule(b)} ${a.ugt(b)} ${a.uge(b)}`
+}
+
+@no_inline
+fun bits(x: Int): String {
+  `${x.clz()} ${x.ctz()} ${x.popcount()}`
+}
+
+fun main(): void {
+  print_raw(fact(10).toString() + "\n");
+  print_raw(unsigned(1, -1) + "\n");
+  print_raw(unsigned(-1, 1) + "\n");
+  print_raw(unsigned(7, 7) + "\n");
+  print_raw(bits(40) + " " + bits(-1) + " " + bits(1) + "\n")
+}

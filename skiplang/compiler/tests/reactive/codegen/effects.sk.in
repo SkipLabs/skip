@@ -1,0 +1,96 @@
+// Whether functions return and throw (src/reactive/Effects.sk). run.sh also
+// checks the attributes of the emitted LLVM (effects.ll-must).
+
+class MyExn(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+// Never returns, computed (no annotation): noreturn.
+@no_inline
+fun fail(msg: String): Int {
+  throw MyExn(msg)
+}
+
+// Never throws: nounwind; its invokes become calls.
+@no_inline
+fun pure(x: Int): Int {
+  x * 3 + 1
+}
+
+// Calls a function that never returns in a branch: the rest of the block
+// is cut, and the branch is free in the inlining cost.
+fun checked(x: Int): Int {
+  if (x < 0) {
+    _ = fail(`negative ${x}`);
+    print_raw("never printed\n")
+  };
+  x + 1
+}
+
+// A recursion that never returns, inside a component: noreturn.
+@no_inline
+fun loopFail(n: Int): Int {
+  if (n == 0) fail("loopFail") else loopFail(n - 1)
+}
+
+// Mutual recursion that returns and never throws.
+@no_inline
+fun even(n: Int): Bool {
+  if (n == 0) true else odd(n - 1)
+}
+
+@no_inline
+fun odd(n: Int): Bool {
+  if (n == 0) false else even(n - 1)
+}
+
+// Virtual calls: one implementation throws, so the selector may throw.
+base class Op {
+  fun run(x: Int): Int;
+}
+class Inc() extends Op {
+  fun run(x: Int): Int {
+    x + 1
+  }
+}
+class Boom() extends Op {
+  fun run(x: Int): Int {
+    if (x > 100) throw MyExn("boom") else x
+  }
+}
+
+@no_inline
+fun runAll(ops: Array<Op>, x: Int): Int {
+  ops.foldl((acc, op) -> op.run(acc), x)
+}
+
+fun main(): void {
+  a = try {
+    pure(4)
+  } catch {
+  | _ -> -1
+  };
+  print_raw(`${a} ${checked(1)} ${even(10)} ${odd(7)}\n`);
+  b = try {
+    checked(-3)
+  } catch {
+  | e -> print_raw(e.getMessage() + "\n");
+    0
+  };
+  c = try {
+    loopFail(3)
+  } catch {
+  | e -> print_raw(e.getMessage() + "\n");
+    0
+  };
+  ops: Array<Op> = Array[Inc(), Boom()];
+  d = try {
+    runAll(ops, 1) + runAll(ops, 200)
+  } catch {
+  | e -> print_raw(e.getMessage() + "\n");
+    0
+  };
+  print_raw(`${b} ${c} ${d}\n`)
+}

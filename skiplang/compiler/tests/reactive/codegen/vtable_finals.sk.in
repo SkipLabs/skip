@@ -1,0 +1,41 @@
+// Methods called only on receivers of a known class (final calls) still get
+// their slot in the class's vtable: one function finding several of them
+// on the same class must record each one (src/reactive/Specialize.sk,
+// finalEntries), checked on the LLVM at -O0 (vtable_finals.ll-must).
+
+base class Animal {
+  fun name(): String;
+  fun legs(): Int;
+  fun sound(): String;
+}
+
+class Dog() extends Animal {
+  fun name(): String {
+    "dog"
+  }
+  fun legs(): Int {
+    4
+  }
+  fun sound(): String {
+    "woof"
+  }
+}
+
+class Bird() extends Animal {
+  fun name(): String {
+    "bird"
+  }
+  fun legs(): Int {
+    2
+  }
+  fun sound(): String {
+    "tweet"
+  }
+}
+
+fun main(): void {
+  d = Dog();
+  print_string(`${d.name()} ${d.legs()} ${d.sound()}`);
+  b = Bird();
+  print_string(`${b.name()} ${b.legs()} ${b.sound()}`)
+}

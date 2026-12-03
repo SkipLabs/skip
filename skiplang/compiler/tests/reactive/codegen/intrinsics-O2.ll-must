@@ -1,0 +1,13 @@
+# String and Float intrinsics with @cpp_extern fallbacks must expand inline
+# instead of calling the C runtime functions; constant string ops fold.
+! call .*@"SKIP_String_byteSize"
+! call .*@"SKIP_String_getByte"
+! call .*@"SKIP_Sequence_unsafeCopyStringBytesTo"
+! call .*@"SKIP_Float_negate"
+in sk.stringOps: ! call .*@SKIP_String_hash
+in sk.stringOps: ! call .*@SKIP_String_eq
+in sk.constFoldString: ! call .*@SKIP_String_eq
+in sk.constFoldString: ! call .*@SKIP_String_concat2
+in sk.floatOps: fneg double
+in sk.floatOps: call double @nextafter
+in sk.physEqOps: ptrtoint ptr

@@ -1,0 +1,17 @@
+// Polymorphic recursion through a class: a nested data type.
+base class Nest<T> {
+  children =
+  | Leaf(v: T)
+  | Deeper(inner: Nest<Array<T>>)
+}
+
+fun count<T>(n: Nest<T>): Int {
+  n match {
+  | Leaf _ -> 0
+  | Deeper(inner) -> 1 + count(inner)
+  }
+}
+
+fun main(): void {
+  print_string(count(Leaf(1)).toString())
+}

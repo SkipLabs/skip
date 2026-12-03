@@ -1,0 +1,69 @@
+// Common subexpression elimination of calls (src/reactive/CSE.sk), checked
+// on the LLVM at -O2 (cse-O2.ll-must).
+
+// May throw: LLVM does not merge two calls of it by itself.
+@no_inline
+fun checkedSquare(x: Int): Int {
+  invariant(x < 1000000, "too big");
+  x * x
+}
+
+// Two identical calls: one is left.
+@no_inline
+fun twice(x: Int): Int {
+  checkedSquare(x) + checkedSquare(x)
+}
+
+// The second call dominated by the first: reused.
+@no_inline
+fun branch(x: Int): Int {
+  a = checkedSquare(x);
+  if (x > 2) a + checkedSquare(x) else a
+}
+
+// The first call does not dominate the second: both are kept.
+@no_inline
+fun sides(x: Int): Int {
+  y = if (x > 2) checkedSquare(x) else 0;
+  y + checkedSquare(x)
+}
+
+// @debug: both calls are kept.
+@debug
+@no_inline
+fun noisy(x: Int): Int {
+  print_raw(`noisy ${x}\n`);
+  x
+}
+
+@no_inline
+fun noisyTwice(x: Int): Int {
+  noisy(x) + noisy(x)
+}
+
+// A mutable argument: both calls are kept.
+mutable class Counter(mutable n: Int) {
+  mutable fun next(): Int {
+    this.!n = this.n + 1;
+    this.n
+  }
+}
+
+@no_inline
+fun bump(c: mutable Counter): Int {
+  c.next()
+}
+
+@no_inline
+fun bumpTwice(c: mutable Counter): Int {
+  bump(c) * 10 + bump(c)
+}
+
+fun main(): void {
+  n = noisyTwice(4);
+  print_raw(
+    `${twice(3)} ${n} ${bumpTwice(mutable Counter(0))} ${branch(3)} ${sides(
+      3,
+    )} ${sides(1)}\n`,
+  )
+}

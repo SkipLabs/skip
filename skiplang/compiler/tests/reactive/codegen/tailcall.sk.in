@@ -1,0 +1,20 @@
+base class B()
+class C(i: Int) extends B
+class D() extends B
+
+fun countDown(i: Int, acc: Int): Int {
+  if (i == 0) acc else countDown(i - 1, acc + 1)
+}
+
+fun matchTail(c: B): String {
+  x = c match {
+  | D() -> "done"
+  | C(0) -> matchTail(D())
+  | C(i) -> matchTail(C(i - 1))
+  };
+  x
+}
+
+fun main(): void {
+  print_raw(`${countDown(1000000, 0)}:${matchTail(C(200000))}\n`)
+}
