@@ -1689,6 +1689,22 @@ fun suggested_frozen_fix(
   }
 }
 
+private fun is_never_or_never_bounded(
+  acc: Acc,
+  ty: N.Type_,
+  visited: SSet = SSet[],
+): Bool {
+  Types.unfold_type(acc.subst, ty).i1 match {
+  | N.Tnever _ -> true
+  | N.Tparam(_, _, id, _) if (!visited.contains(id)) ->
+    !visited = visited.set(id);
+    acc.tparam_constraints.findUppers(id).any(u ->
+      is_never_or_never_bounded(acc, u, visited)
+    )
+  | _ -> false
+  }
+}
+
 fun suggested_join_fix(
   context: mutable SKStore.Context,
   next_id: () -> Int,
@@ -1710,13 +1726,13 @@ fun suggested_join_fix(
   // Annotate the minus or none type
   | (Some(Ast.Vplus()), Some(Ast.Vminus()))
   | (Some(Ast.Vplus()), Some(Ast.Vnone())) ->
-    if (Types.unfold_type(acc.subst, ty1).i1 is N.Tnever _) {
-      return List[
-        (
-          ty1.i0,
-          "'never' does not implicitly subtype other types inside generic, function, or awaitable type arguments",
-        ),
-      ]
+    if (is_never_or_never_bounded(acc, ty1)) {
+      note = if (solving_constraints) {
+        "'never' only satisfies trait, 'frozen', 'nonNullable', or 'never' type-parameter constraints"
+      } else {
+        "'never' does not implicitly subtype other types inside generic, function, or awaitable type arguments"
+      };
+      return List[(ty1.i0, note)]
     };
     try {
       prom_ty2 = promote(context, env, acc, ty2);
