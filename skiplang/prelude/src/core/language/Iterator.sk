@@ -12,6 +12,12 @@ module Iterator;
 // more items or None() when there are no more items. An iterator cannot be
 // reset: mutable methods will, in general, advance the iterator.
 mutable base class .Iterator<+T> {
+  static fun concatAll(
+    iters: readonly Array<mutable Iterator<T>>,
+  ): mutable Iterator<T> {
+    mutable ConcatAllIterator(iters)
+  }
+
   // Returns a hint of the number of items that this Iterator may yield.
   // This is used for capacity pre-allocation and is not guaranteed to be exact.
   // - Returns Some(n) as an estimate. For concrete collections this is exact;
@@ -364,6 +370,43 @@ mutable class ConcatIterator<+T>(
       this.!first = mutable EmptyIterator()
     };
     this.second.each(f)
+  }
+}
+
+// See Iterator::concatAll()
+mutable class ConcatAllIterator<+T>(
+  private iters: readonly Array<mutable Iterator<T>>,
+  private mutable idx: Int = 0,
+) extends Iterator<T> {
+  readonly fun sizeHint(): ?Int {
+    total = 0;
+    anyKnown = false;
+    for (i in Range(this.idx, this.iters.size())) {
+      this.iters[i].sizeHint() match {
+      | Some(n) ->
+        !total = total + n;
+        !anyKnown = true
+      | None() -> void
+      }
+    };
+    if (anyKnown || this.idx >= this.iters.size()) Some(total) else None()
+  }
+
+  mutable fun next(): ?T {
+    while (this.idx < this.iters.size()) {
+      this.iters[this.idx].next() match {
+      | s @ Some _ -> return s
+      | None() -> this.!idx = this.idx + 1
+      }
+    };
+    None()
+  }
+
+  mutable fun each(f: T -> void): void {
+    while (this.idx < this.iters.size()) {
+      this.iters[this.idx].each(f);
+      this.!idx = this.idx + 1
+    }
   }
 }
 

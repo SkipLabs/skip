@@ -111,4 +111,41 @@ fun testIteratorConcatSubtypes(): void {
   );
 }
 
+@test
+fun testIteratorConcatAll(): void {
+  empty: Array<mutable Iterator<Int>> = Array[];
+  itEmpty = Iterator::concatAll(empty);
+  T.expectEq(itEmpty.sizeHint(), Some(0));
+  T.expectEq(itEmpty.collect(Array), Array[]);
+
+  it = Iterator::concatAll(
+    mutable Array[
+      Array[1, 2].values(),
+      Array<Int>[].values(),
+      Array[3].values(),
+      Array[4, 5].values(),
+    ],
+  );
+  T.expectEq(it.sizeHint(), Some(5));
+  T.expectEq(it.next(), Some(1));
+  T.expectEq(it.sizeHint(), Some(4));
+  out = mutable Vector[];
+  it.each(out.push);
+  T.expectEq(out.toArray(), Array[2, 3, 4, 5]);
+  T.expectEq(it.sizeHint(), Some(0));
+  T.expectEq(it.next(), None());
+
+  itUnknown = Iterator::concatAll(
+    mutable Array[genUnknownSize(Array[1]), genUnknownSize(Array[2, 3])],
+  );
+  T.expectEq(itUnknown.sizeHint(), None());
+  T.expectEq(itUnknown.collect(Array), Array[1, 2, 3]);
+
+  itMixed = Iterator::concatAll(
+    mutable Array[genUnknownSize(Array[1]), Array[2, 3].values()],
+  );
+  T.expectEq(itMixed.sizeHint(), Some(2));
+  T.expectEq(itMixed.collect(Array), Array[1, 2, 3]);
+}
+
 module end;
