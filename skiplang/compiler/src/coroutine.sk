@@ -331,7 +331,10 @@ mutable class .LowerCoroutine{
 
     // If all yields/yield-breaks were dead-code eliminated, f is now a plain
     // function returning an Iterator; replace the unfinished next stub with
-    // an unreachable body so no UnfinishedNext remains in GlobalEnv.
+    // a trivial None() return so no UnfinishedNext remains in GlobalEnv.
+    // Returning None() (rather than an unreachable-only body) also ensures
+    // LLVM does not emit a 0-byte function with a zero-length .eh_frame FDE
+    // that can collide with the next function's FDE on Linux.
     if (!canReachYield[f.blocks[0].id.id]) {
       origNext = env.getFunction(nextMethodID, pos);
       nextEmitter = Emitter::make(
@@ -351,7 +354,12 @@ mutable class .LowerCoroutine{
         config,
         origNext.superpositions,
       );
-      nextEmitter.emitUnreachable{why => "Dead hybrid generator next()", pos};
+      nextEmitter.emitReturn{
+        values => info.none.map(v ->
+          nextEmitter.getConstant(v with {id => nextEmitter.iid()}).id
+        ),
+        pos,
+      };
       deadNext = nextEmitter.finish(
         "Dead hybrid generator next()",
         false,
