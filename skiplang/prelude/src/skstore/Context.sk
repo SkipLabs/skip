@@ -3671,10 +3671,11 @@ fun syncContexts(
     underLockF,
     fork,
   );
-  new.contexts.get(fork).notifyAll(startTick);
+  newContexts = new.contexts;
+  newContexts.get(fork).notifyAll(startTick);
   new.actions.each(fn -> fn());
   destroyObstack(pos);
-  new.contexts
+  newContexts
 }
 
 /*****************************************************************************/
