@@ -128,7 +128,7 @@ fun bindingsDemo(): Int {
 - **Generators (`yield` / `yield break`)**:
   - Any function, method, or lambda containing `yield expr` (or `yield break`) is a generator and must return `mutable Iterator<T>`. An implicit `yield break` is appended at the end.
 - **`never` (bottom type & unreachability assertion)**:
-  - `never` is the uninhabited bottom type for functions that never return normally (including `native fun ...: never`, which emits LLVM `noreturn` automatically). It vacuously satisfies `frozen` and `nonNullable`, is valid in type arguments (`Result<T, never>`, `?never`, `^never`), and may covariantly override a method's return type (`fun m(): never`).
+  - `never` is the uninhabited bottom type for functions that never return normally (including `native fun ...: never`, which emits LLVM `noreturn` automatically). It vacuously satisfies trait, `frozen`, `nonNullable`, and `never` type-parameter constraints (not class or other type-parameter bounds), is valid in type arguments (`Result<T, never>`, `?never`, `^never`), and may covariantly override a method's return type (`fun m(): never`).
   - Diverging expressions (`throw`, `return`, `break`, `continue`, `yield break`, breakless `loop`, and calls returning `never`) coerce to any expected expression type. Inside generic, function, or awaitable type arguments, `never` does not implicitly subtype other types (convert explicitly with `.map(x -> x)` or `() -> f()`).
   - Code following a diverging expression in a sequence or binding is a compile-time `Unreachable code` error, except `e; never`, which statically asserts that `e` diverges; a reachable `never` statement is a compile error.
 
