@@ -202,8 +202,7 @@ fun test_shared_target_dir_reuses_build_script_unit_across_root_and_dep(): void 
   T.expectTrue(first.contains("Compiling: dep v0.1.0 [lib]"), first);
 
   // Second build: `dep` is built as the root package in the same target dir.
-  // Pinned current behavior (#1985): unit.pkg == ws.package flips git HEAD from
-  // None() to Some(HEAD), spuriously rerunning build-script-dep and dep [lib].
+  // Its build script and lib must stay Fresh and export libdep.sklib (#1985).
   as_root = build(
     skargo,
     dep,
@@ -217,22 +216,28 @@ fun test_shared_target_dir_reuses_build_script_unit_across_root_and_dep(): void 
     ],
   );
   T.expectTrue(
-    as_root.contains("Running: dep v0.1.0 [build-script-dep]"),
+    !as_root.contains("Running: dep v0.1.0 [build-script-dep]"),
     as_root,
   );
-  T.expectTrue(as_root.contains("Compiling: dep v0.1.0 [lib]"), as_root);
+  T.expectTrue(!as_root.contains("Compiling: dep v0.1.0 [lib]"), as_root);
+  T.expectTrue(as_root.contains("Fresh: dep v0.1.0 [lib]"), as_root);
+  T.expectTrue(FileSystem.exists(root + "/exported/libdep.sklib"), as_root);
 
-  // Third build: switching back to `app` ping-pong invalidates `dep` again.
+  // Third build: switching back to `app` must also see `dep` as Fresh.
   back_to_app = build(
     skargo,
     app,
     Array["--release", "--lib", "--target-dir", target_dir],
   );
   T.expectTrue(
-    back_to_app.contains("Running: dep v0.1.0 [build-script-dep]"),
+    !back_to_app.contains("Running: dep v0.1.0 [build-script-dep]"),
     back_to_app,
   );
-  T.expectTrue(back_to_app.contains("Compiling: dep v0.1.0 [lib]"), back_to_app)
+  T.expectTrue(
+    !back_to_app.contains("Compiling: dep v0.1.0 [lib]"),
+    back_to_app,
+  );
+  T.expectTrue(back_to_app.contains("Fresh: dep v0.1.0 [lib]"), back_to_app)
 }
 
 // A build script that declares explicit `skargo:rerun-if-changed` inputs should
@@ -298,11 +303,14 @@ fun test_rerun_if_changed_build_script_ignores_git_head(): void {
       "unrelated commit",
     ],
   );
-  // Pinned current behavior (#1985): git HEAD is hashed even though build.sk
-  // declared skargo:rerun-if-changed.
+  // Explicit skargo:rerun-if-changed overrides default git HEAD tracking (#1985).
   after_commit = build(skargo, root, Array["--lib"]);
   T.expectTrue(
-    after_commit.contains("Running: watched v0.1.0 [build-script-watched]"),
+    !after_commit.contains("Running: watched v0.1.0 [build-script-watched]"),
+    after_commit,
+  );
+  T.expectTrue(
+    after_commit.contains("Fresh: watched v0.1.0 [lib]"),
     after_commit,
   )
 }
