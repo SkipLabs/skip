@@ -64,4 +64,52 @@ fun testSyncContextsReadsResultBeforeDestroyObstack(): void {
   )
 }
 
+private base class TestFactory<+K, +V> {
+  static fun tag(x: K, y: V): String;
+}
+
+private class TestDefaultFactory<+K, +V>() extends TestFactory<K, V> {
+  static fun tag(_x: K, _y: V): String {
+    "default"
+  }
+}
+
+private class TestSpecialFactory() extends TestFactory<Int, String> {
+  static fun tag(_x: Int, _y: String): String {
+    "special"
+  }
+}
+
+private class TestFactoryHolder<K: frozen, V: frozen>() uses
+  Unsafe.Downcastable,
+{
+  private static fun pickFactory(): Concrete<TestFactory<K, V>> {
+    Unsafe.unsafeSpecializeFactory<
+      TestFactoryHolder<K, V>,
+      TestFactoryHolder<Int, String>,
+      TestFactory<K, V>,
+      TestSpecialFactory,
+      TestDefaultFactory<K, V>,
+    >(static, TestFactoryHolder, TestSpecialFactory, TestDefaultFactory<K, V>)
+  }
+
+  static fun run(x: K, y: V): String {
+    static::pickFactory()::tag(x, y)
+  }
+}
+
+@test
+fun testUnsafeSpecializeFactory(): void {
+  T.expectEq(
+    TestFactoryHolder<Int, String>::run(1, "a"),
+    "special",
+    "unsafeSpecializeFactory must dispatch to specialFactory when types match",
+  );
+  T.expectEq(
+    TestFactoryHolder<String, Int>::run("a", 1),
+    "default",
+    "unsafeSpecializeFactory must dispatch to defaultFactory otherwise",
+  )
+}
+
 module end;
