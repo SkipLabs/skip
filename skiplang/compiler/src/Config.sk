@@ -42,7 +42,8 @@ private fun default_lib_name(output: ?String): String {
 
 // Keep discovery captures independent of emission options. Experimental
 // discovery algorithms are explicit inputs and have fresh-cache policy guards.
-value class SpecializationConfig(ptrBitSize: Int){
+value class SpecializationConfig{
+  ptrBitSize: Int,
   indexedClassVariance: Bool = false,
   streamClassConflicts: Bool = false,
   classGroupHints: Bool = false,
@@ -383,7 +384,8 @@ class Config{
   }
 
   fun specializationConfig(): SpecializationConfig {
-    SpecializationConfig(this.ptrBitSize){
+    SpecializationConfig{
+      ptrBitSize => this.ptrBitSize,
       indexedClassVariance => this.incrementalSpecialization &&
         Environ.varOpt("SKC_INDEX_VARIANCE").isSome(),
       streamClassConflicts => this.incrementalSpecialization &&
