@@ -1667,10 +1667,9 @@ fun getOrInitializeBackend(
       });
 
       runCompilerPhase("native/create_asm_symbols", () -> {
-        AsmOutput.assignFinalSymbols(
-          defs,
-          AsmOutput.incrementalEmission(config),
-        )
+        AsmOutput.assignFinalSymbols(defs){
+          stableFunctions => AsmOutput.incrementalEmission(config),
+        }
       });
 
       writer.set(
