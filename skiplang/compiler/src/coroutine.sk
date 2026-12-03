@@ -627,6 +627,7 @@ mutable class .LowerCoroutine{
       });
       for (instr in b.instrs) {
         newID = yieldEmitter.iid();
+        yieldIDRemap.set(instr.id, newID);
         newSuccessors = instr match {
         | t @ Terminator _ ->
           Some(
@@ -640,7 +641,6 @@ mutable class .LowerCoroutine{
         | _ -> None()
         };
         cloned = instr.clone(newID, instr.typ, remapYield, newSuccessors);
-        yieldIDRemap.set(instr.id, newID);
         _ = yieldEmitter.emitInstr(cloned)
       }
     };
@@ -721,6 +721,7 @@ mutable class .LowerCoroutine{
       });
       for (instr in b.instrs) {
         newID = rampUpEmitter.iid();
+        rampUpIDRemap.set(instr.id, newID);
         newSuccessors = instr match {
         | t @ Terminator _ ->
           Some(
@@ -742,7 +743,6 @@ mutable class .LowerCoroutine{
         | _ -> None()
         };
         cloned = instr.clone(newID, instr.typ, remapRampUp, newSuccessors);
-        rampUpIDRemap.set(instr.id, newID);
         _ = rampUpEmitter.emitInstr(cloned)
       }
     };
@@ -752,7 +752,12 @@ mutable class .LowerCoroutine{
     fieldToYieldParam = mutable Map[];
     yieldFunc.params.eachWithIndex((paramIdx, p) -> {
       d.saveField.maybeGet(p.id) match {
-      | Some(sf) -> fieldToYieldParam.set(sf.name, paramIdx)
+      | Some(sf) ->
+        pos.invariant(
+          !fieldToYieldParam.containsKey(sf.name),
+          "Live entry parameters must not share a coroutine state field",
+        );
+        fieldToYieldParam.set(sf.name, paramIdx)
       | None() -> void
       }
     });
