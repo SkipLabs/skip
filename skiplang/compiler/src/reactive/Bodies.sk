@@ -1,0 +1,1060 @@
+/**
+ * Specialized bodies: one ReactiveIR.Function per reachable instance, computed
+ * eagerly. Each instance reads its generic body (GIR) exactly once.
+ *
+ * The translation follows FunSpecializer (src/specialize.sk) instruction by
+ * instruction, with the new identities:
+ *
+ * - every GIR value becomes a tree of SSA values following the scalar shape
+ *   of its type (ReactiveShapes): a leaf for a scalar, one value per field
+ *   for a value class;
+ * - calls name a ReactiveIR.FunId (structural), or are virtual;
+ * - values of types that cannot exist at runtime, and code after a call that
+ *   cannot return, become unreachable.
+ */
+
+module alias O = ReactiveGIR;
+module alias IR = ReactiveIR;
+
+module ReactiveBodies;
+
+/*****************************************************************************/
+/* Values. */
+/*****************************************************************************/
+
+// The SSA values of one GIR value, following the shape of its type.
+base class Tree {
+  children =
+  | TLeaf(value: IR.ValueId, ty: IR.Ty)
+  | TInner(fields: Array<(String, Tree)>)
+  // A value that cannot exist (unreachable code, uninstantiable type).
+  | TMissing(why: String)
+
+  fun flattened(): Array<IR.ValueId> {
+    out = mutable Vector[];
+    this.flattenInto(out);
+    out.toArray()
+  }
+
+  fun flattenInto(out: mutable Vector<IR.ValueId>): void {
+    this match {
+    | TLeaf(v, _) -> out.push(v)
+    | TInner(fields) -> for (f in fields) f.i1.flattenInto(out)
+    | TMissing(why) -> invariant_violation(`Use of a missing value: ${why}`)
+    }
+  }
+
+  fun field(name: String): Tree {
+    this match {
+    | TInner(fields) ->
+      fields.find(f -> f.i0 == name) match {
+      | Some(f) -> f.i1
+      | None() ->
+        invariant_violation(
+          `No field ${name} in value with fields [${fields
+            .map(f -> f.i0)
+            .join(", ")}]`,
+        )
+      }
+    | TMissing _ -> this
+    | TLeaf _ -> invariant_violation(`Field ${name} of a scalar value`)
+    }
+  }
+
+  fun missing(): ?String {
+    this match {
+    | TMissing(why) -> Some(why)
+    | TInner(fields) ->
+      for (f in fields) {
+        f.i1.missing() match {
+        | s @ Some _ -> break s
+        | None() -> void
+        }
+      } else {
+        None()
+      }
+    | TLeaf _ -> None()
+    }
+  }
+}
+
+// Builds the tree of a value of the given shape, asking `make` for the value
+// of each scalar leaf, in leaf order.
+fun treeOf(shape: ReactiveShapes.Shape, make: IR.Leaf -> IR.ValueId): Tree {
+  treeAt(shape, "", make)
+}
+
+private fun treeAt(
+  shape: ReactiveShapes.Shape,
+  path: String,
+  make: IR.Leaf -> IR.ValueId,
+): Tree {
+  shape match {
+  | ReactiveShapes.ShapeLeaf(t, scalar) ->
+    TLeaf(make(IR.Leaf(path, t, scalar)), t)
+  | ReactiveShapes.ShapeInner(fields) ->
+    TInner(
+      fields.map(f ->
+        (f.i0, treeAt(f.i1, ReactiveTypes.dotJoin(path, f.i0), make))
+      ),
+    )
+  }
+}
+
+/*****************************************************************************/
+/* Translation state of one function. */
+/*****************************************************************************/
+
+mutable class Builder(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  env: UnorderedMap<O.GTparam, O.GType>,
+  // Virtual calls with a single implementation (ReactiveSpecialize).
+  devirtualized: SKStore.EHandle<SKStore.SID, ReactiveModel.DevirtualizedFile>,
+  values: mutable UnorderedMap<Int, Tree> = mutable UnorderedMap[],
+  blocks: mutable Vector<IR.Block> = mutable Vector[],
+  mutable nextValue: Int = 0,
+  mutable nextBlock: Int = 0,
+  // Block being filled: id, name, instructions.
+  mutable currentId: IR.BlockId = IR.BlockId(-1),
+  mutable currentName: String = "",
+  current: mutable Vector<IR.Instr> = mutable Vector[],
+  currentPositions: mutable Vector<FileRange> = mutable Vector[],
+  currentScopes: mutable Vector<Int> = mutable Vector[],
+  // Source lexical block of the GIR instruction being translated.
+  mutable scope: Int = 0,
+  // Source position of the GIR instruction being translated.
+  mutable pos: FileRange = FileRange.none,
+  // Set once the current block ended with an unreachable terminator: the
+  // rest of the GIR block is dead.
+  mutable deadWhy: ?String = None(),
+) {
+  mutable fun newValue(): IR.ValueId {
+    v = IR.ValueId(this.nextValue);
+    this.!nextValue = this.nextValue + 1;
+    v
+  }
+
+  mutable fun newBlockId(): IR.BlockId {
+    b = IR.BlockId(this.nextBlock);
+    this.!nextBlock = this.nextBlock + 1;
+    b
+  }
+
+  mutable fun emit(instr: IR.Instr): void {
+    this.current.push(instr);
+    this.currentPositions.push(this.pos);
+    this.currentScopes.push(this.scope)
+  }
+
+  mutable fun startBlock(id: IR.BlockId, name: String): void {
+    this.!currentId = id;
+    this.!currentName = name;
+    this.current.clear();
+    this.currentPositions.clear();
+    this.currentScopes.clear();
+    this.!deadWhy = None()
+  }
+
+  mutable fun terminate(t: IR.Terminator): void {
+    this.blocks.push(
+      IR.Block(
+        this.currentId,
+        this.currentName,
+        this.current.toArray(),
+        this.currentPositions.toArray(),
+        t,
+        this.pos,
+        this.currentScopes.toArray(),
+        this.scope,
+      ),
+    )
+  }
+
+  // Ends the current block as unreachable and continues in a fresh block
+  // that nothing jumps to, so the rest of the GIR block is ignored.
+  mutable fun unreachable(why: String): Tree {
+    this.deadWhy match {
+    | Some(previous) -> TMissing(previous)
+    | None() ->
+      this.terminate(IR.Unreachable(why));
+      this.!deadWhy = Some(why);
+      TMissing(why)
+    }
+  }
+
+  mutable fun canonical(t: O.GType, literal: Bool = false): O.GTapply {
+    ReactiveTypes.canonical(
+      this.context,
+      this.converter,
+      ReactiveTypes.asApply(t.applyTparams(this.env)),
+      literal,
+    )
+  }
+
+  mutable fun leaves(t: O.GTapply): Array<IR.Leaf> {
+    ReactiveShapes.leaves(this.context, this.converter, t)
+  }
+
+  mutable fun shape(t: O.GTapply): ReactiveShapes.Shape {
+    ReactiveShapes.shape(this.context, this.converter, t)
+  }
+
+  mutable fun canInstantiate(t: O.GTapply): Bool {
+    ReactiveShapes.canInstantiate(this.context, this.converter, t)
+  }
+
+  mutable fun constant(c: IR.Constant): IR.ValueId {
+    v = this.newValue();
+    this.emit(IR.Const(v, c));
+    v
+  }
+
+  // The tree of a GIR operand.
+  mutable fun get(instr: O.GInstr): Tree {
+    instr match {
+    | x @ O.GNonConstantInstr _ ->
+      this.values.maybeGet(x.id.id) match {
+      | Some(t) -> t
+      | None() -> invariant_violation(`No value for GIR instruction ${x}`)
+      }
+    | O.GConstantBool{value} -> this.leafConst(IR.CBool(value), O.gtBool)
+    | O.GConstantChar{value} -> this.leafConst(IR.CChar(value.code()), O.gtChar)
+    | O.GConstantInt{value, typ} ->
+      this.leafConst(IR.CInt(ReactiveShapes.ty(typ), value), typ)
+    | O.GConstantFloat{value} -> this.leafConst(IR.CFloat(value), O.gtFloat)
+    | O.GConstantString{value} ->
+      this.leafConst(IR.CString(value.string), O.gtString)
+    | O.GConstantPointer{value} ->
+      t = ReactiveShapes.ty(O.gtNonGCPointer);
+      this.leafConst(IR.CPointer(t, value), O.gtNonGCPointer)
+    | O.GConstantVoid _ -> TInner(Array[])
+    | O.GConstantZero{typ}
+    | O.GConstantDefaultArg{typ} ->
+      t = this.canonical(typ);
+      treeOf(this.shape(t), leaf -> this.constant(IR.CZero(leaf.ty)))
+    }
+  }
+
+  mutable fun leafConst(c: IR.Constant, t: O.GTapply): Tree {
+    TLeaf(this.constant(c), ReactiveShapes.ty(t))
+  }
+
+  mutable fun set(instr: O.GNonConstantInstr, tree: Tree): void {
+    this.values.set(instr.id.id, tree)
+  }
+}
+
+/*****************************************************************************/
+/* Calls. */
+/*****************************************************************************/
+
+// Emits a call returning a value of type `resultType`, and records its tree.
+// `invoke` holds the (normal, landing) blocks of a call inside a try.
+fun emitCall(
+  b: mutable Builder,
+  gcall: O.GNonConstantInstr,
+  callee: IR.Callee,
+  args: Array<O.GInstr>,
+  resultType: O.GTapply,
+  invoke: ?(Int, Int),
+): void {
+  argTrees = args.map(a -> b.get(a));
+  argTrees.find(t -> t.missing().isSome()) match {
+  | Some(t) ->
+    b.set(gcall, b.unreachable(t.missing().fromSome()));
+    return void
+  | None() -> void
+  };
+  argValues = argTrees.map(t -> t.flattened()).flatten().collect(Array);
+  returns = b.canInstantiate(resultType);
+  leaves = b.leaves(resultType);
+  results = leaves.map(leaf -> (b.newValue(), leaf.ty));
+  call = IR.Call(results, callee, argValues, returns);
+  idx = -1;
+  tree = treeOf(b.shape(resultType), _ -> {
+    !idx = idx + 1;
+    results[idx].i0
+  });
+  invoke match {
+  | None() ->
+    b.emit(call);
+    if (returns) b.set(gcall, tree) else {
+      b.set(gcall, b.unreachable(`${callee} cannot return`))
+    }
+  | Some((normal, landing)) ->
+    b.terminate(IR.Invoke(call, IR.BlockId(normal), IR.BlockId(landing)));
+    b.!deadWhy = Some("after invoke");
+    b.set(gcall, if (returns) tree else TMissing(`${callee} cannot return`))
+  }
+}
+
+// The instance implementing `method` on a final receiver.
+fun finalMethod(
+  b: mutable Builder,
+  recv: O.GTapply,
+  method: String,
+  source: O.LazyGClass,
+  targs: Array<O.GType>,
+): ?IR.Callee {
+  ReactiveTypes.methodInstance(
+    b.context,
+    b.converter,
+    recv,
+    method,
+    source,
+    targs,
+  ).map(instance -> IR.Direct(IR.FunId::fromInstance(instance)))
+}
+
+// isSome() on a SentinelOption: compare the sentinel field's bits.
+fun emitSentinelIsSome(
+  b: mutable Builder,
+  gcall: O.GNonConstantInstr,
+  arg: O.GInstr,
+  invoke: ?(Int, Int),
+): void {
+  optType = b.canonical(arg.getType());
+  style = ReactiveTypes.optionStyle(
+    b.context,
+    b.converter,
+    ReactiveTypes.asApply(optType.targs[0]),
+  ) match {
+  | s @ ReactiveTypes.SentinelStyle _ -> s
+  | ReactiveTypes.FlagStyle() ->
+    invariant_violation(`Expected a sentinel option for ${optType}`)
+  };
+  field = b.get(arg);
+  for (name in ReactiveTypes.dotJoin("valueIfSome.value", style.path).split(
+    ".",
+  )) {
+    !field = field.field(name)
+  };
+  field.missing() match {
+  | Some(why) ->
+    b.set(gcall, b.unreachable(why));
+    return void
+  | None() -> void
+  };
+  intPtr = ReactiveShapes.ty(O.gtInt);
+  bits = b.newValue();
+  b.emit(IR.Reinterpret(bits, intPtr, field.flattened()[0]));
+  sentinel = b.constant(IR.CInt(intPtr, style.pointer));
+  result = b.newValue();
+  b.emit(IR.IntNe(result, bits, sentinel));
+  b.set(gcall, TLeaf(result, ReactiveShapes.ty(O.gtBool)));
+  invoke.each(i -> b.terminate(IR.Jump(IR.BlockId(i.i0))))
+}
+
+fun emitCallInstr(
+  b: mutable Builder,
+  call: O.GCallBase,
+  invoke: ?(Int, Int),
+): void {
+  resultType = b.canonical(call.typ);
+  call match {
+  | O.GCallFunctionBase{name, targs} ->
+    if (name.gname().id == "FastOption.SentinelOption::isSome") {
+      emitSentinelIsSome(b, call, call.args[0], invoke)
+    } else {
+      instance = ReactiveModel.Instance::create(
+        name,
+        targs.map(t -> b.canonical(t)),
+      );
+      emitCall(
+        b,
+        call,
+        IR.Direct(IR.FunId::fromInstance(instance)),
+        call.args,
+        resultType,
+        invoke,
+      )
+    }
+  | O.GCallMethodBase{method, source, targs} ->
+    recv = b.canonical(call.args[0].getType());
+    rawTargs = targs.map(t -> b.canonical(t));
+    (effectiveSource, concreteTargs) = ReactiveTypes.resolveMethodTargs(
+      b.context,
+      b.converter,
+      recv,
+      method,
+      source,
+      rawTargs,
+    );
+    gclass = b.converter.getGClass(b.context, recv.generic, FileRange.builtin);
+    (callee, targetOpt) = if (gclass.kind.isFinal()) {
+      ReactiveTypes.methodInstance(
+        b.context,
+        b.converter,
+        recv,
+        method,
+        effectiveSource,
+        concreteTargs,
+      ) match {
+      | Some(instance) ->
+        (IR.Direct(IR.FunId::fromInstance(instance)), Some(instance))
+      | None() ->
+        // Unreachable GADT / constrained branch: this final class does not
+        // implement `method`.
+        b.set(
+          call,
+          b.unreachable(`Method ${method} does not exist on ${recv}`),
+        );
+        return void
+      }
+    } else {
+      // A single implementation among the live classes: a direct call,
+      // as the existing optimizer does (the call key of the traversal).
+      b.devirtualized.maybeGet(
+        b.context,
+        SKStore.SID(
+          ReactiveTypes.classIdentity(recv) +
+            "::" +
+            method +
+            ReactiveModel.typesToString(concreteTargs),
+        ),
+      ) match {
+      | Some(d) -> (IR.Direct(IR.FunId::fromInstance(d.target)), Some(d.target))
+      | None() ->
+        (IR.Virtual(method, concreteTargs.map(t -> t.toString())), None())
+      }
+    };
+    effectiveResultType = targetOpt match {
+    | Some(inst) ->
+      tgf = b.converter.getGFunction(b.context, inst.callable);
+      tRet = ReactiveTypes.canonical(
+        b.context,
+        b.converter,
+        ReactiveTypes.asApply(
+          ReactiveModel.substitute(
+            tgf.funInfo.tparams,
+            inst.targs,
+            tgf.funInfo.funType.returnType,
+          ),
+        ),
+      );
+      if (!b.canInstantiate(tRet)) tRet else resultType
+    | None() -> resultType
+    };
+    callee match {
+    | IR.Direct(f) if (f.name == "FastOption.SentinelOption::isSome") ->
+      emitSentinelIsSome(b, call, call.args[0], invoke)
+    | _ -> emitCall(b, call, callee, call.args, effectiveResultType, invoke)
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Objects and fields. */
+/*****************************************************************************/
+
+fun emitObject(b: mutable Builder, o: O.GObject): void {
+  t = b.canonical(o.getType(), true);
+  args = o.args.map(a -> b.get(a));
+  args.find(a -> a.missing().isSome()) match {
+  | Some(a) ->
+    b.set(o, b.unreachable(a.missing().fromSome()));
+    return void
+  | None() -> void
+  };
+  if (!o.forceCanInstantiate && !b.canInstantiate(t)) {
+    b.set(o, b.unreachable(`Object of non-instantiatable type ${t}`));
+    return void
+  };
+  gclass = b.converter.getGClass(b.context, t.generic, FileRange.builtin);
+  tree = if (ReactiveTypes.isFastOption(t.generic)) {
+    optionObject(b, t, args)
+  } else if (gclass.kind.isValueClass()) {
+    TInner(gclass.fields.mapWithIndex((i, f) -> (f.name, args[i])))
+  } else {
+    v = b.newValue();
+    b.emit(
+      IR.NewObject(
+        v,
+        ReactiveShapes.ty(t),
+        args.map(a -> a.flattened()).flatten().collect(Array),
+        o.onStack,
+      ),
+    );
+    TLeaf(v, ReactiveShapes.ty(t))
+  };
+  b.set(o, tree)
+}
+
+// Some(x) or None() as the FlagOption / SentinelOption that implements it
+// (FunSpecializer::optionGObjectValue). `t` is the canonical fast option.
+fun optionObject(b: mutable Builder, t: O.GTapply, args: Array<Tree>): Tree {
+  isFlag = t.generic.nameStr() == "FastOption.FlagOption";
+  if (args.size() == 1) {
+    valueField = TInner(Array[("value", args[0])]);
+    if (isFlag) {
+      TInner(
+        Array[
+          (
+            "isSomeFlag",
+            TLeaf(b.constant(IR.CBool(true)), ReactiveShapes.ty(O.gtBool)),
+          ),
+          ("valueIfSome", valueField),
+        ],
+      )
+    } else {
+      TInner(Array[("valueIfSome", valueField)])
+    }
+  } else {
+    style = ReactiveTypes.optionStyle(
+      b.context,
+      b.converter,
+      ReactiveTypes.asApply(t.targs[0]),
+    );
+    sentinel = style match {
+    | ReactiveTypes.SentinelStyle(path, ptr) if (ptr != 0) ->
+      Some((ReactiveTypes.dotJoin("valueIfSome.value", path), ptr))
+    | _ -> None()
+    };
+    found = false;
+    tree = treeOf(b.shape(t), leaf ->
+      sentinel match {
+      | Some((path, ptr)) if (leaf.path == path) ->
+        !found = true;
+        b.constant(IR.CPointer(leaf.ty, ptr))
+      | _ -> b.constant(IR.CZero(leaf.ty))
+      }
+    );
+    invariant(sentinel.isNone() || found, `No sentinel field in ${t}`);
+    tree
+  }
+}
+
+fun emitGetField(b: mutable Builder, g: O.GGetField): void {
+  obj = b.get(g.obj);
+  tree = obj match {
+  | TMissing _ -> obj
+  | TLeaf(v, _) ->
+    t = b.canonical(g.typ);
+    if (!b.canInstantiate(t)) {
+      b.unreachable(`Field ${g.field} of non-instantiatable type ${t}`)
+    } else {
+      treeOf(b.shape(t), leaf -> {
+        r = b.newValue();
+        b.emit(
+          IR.GetField(r, leaf.ty, v, ReactiveTypes.dotJoin(g.field, leaf.path)),
+        );
+        r
+      })
+    }
+  | TInner _ ->
+    // Some.value is stored at valueIfSome.value in the fast option.
+    if (
+      g.field == "value" &&
+      ReactiveTypes.isFastOption(b.canonical(g.obj.getType()).generic)
+    ) {
+      obj.field("valueIfSome").field("value")
+    } else {
+      obj.field(g.field)
+    }
+  };
+  b.set(g, tree)
+}
+
+fun emitSetField(b: mutable Builder, s: O.GSetField): void {
+  obj = b.get(s.obj);
+  value = b.get(s.value);
+  (obj, value.missing()) match {
+  | (TMissing(why), _)
+  | (_, Some(why)) ->
+    _ = b.unreachable(why)
+  | (TLeaf(v, _), None()) ->
+    t = b.canonical(s.value.getType());
+    leaves = b.leaves(t);
+    values = value.flattened();
+    leaves.eachWithIndex((i, leaf) ->
+      b.emit(
+        IR.SetField(v, ReactiveTypes.dotJoin(s.field, leaf.path), values[i]),
+      )
+    )
+  | (TInner _, _) ->
+    invariant_violation(`Set field ${s.field} on a value class`)
+  }
+}
+
+fun emitWith(b: mutable Builder, w: O.GWith): void {
+  obj = b.get(w.obj);
+  assigned = w.fieldAssignments.map(p -> (p.i0, b.get(p.i1)));
+  assigned.find(p -> p.i1.missing().isSome()) match {
+  | Some(p) ->
+    b.set(w, b.unreachable(p.i1.missing().fromSome()));
+    return void
+  | None() -> void
+  };
+  t = b.canonical(w.typ);
+  tree = obj match {
+  | TMissing _ -> obj
+  | TLeaf(v, _) ->
+    fields = mutable Vector<(String, IR.ValueId)>[];
+    for (p in assigned) {
+      fieldType = b.canonical(
+        w.fieldAssignments.find(q -> q.i0 == p.i0).fromSome().i1.getType(),
+      );
+      values = p.i1.flattened();
+      b.leaves(fieldType).eachWithIndex((i, leaf) ->
+        fields.push((ReactiveTypes.dotJoin(p.i0, leaf.path), values[i]))
+      )
+    };
+    r = b.newValue();
+    b.emit(IR.With(r, ReactiveShapes.ty(t), v, fields.toArray()));
+    TLeaf(r, ReactiveShapes.ty(t))
+  | TInner(fields) ->
+    TInner(
+      fields.map(f ->
+        assigned.find(p -> p.i0 == f.i0) match {
+        | Some(p) -> (f.i0, p.i1)
+        | None() -> f
+        }
+      ),
+    )
+  };
+  b.set(w, tree)
+}
+
+// Applies `op` to each leaf of `value`, producing leaves of type `t`.
+fun mapLeaves(
+  b: mutable Builder,
+  instr: O.GNonConstantInstr,
+  value: O.GInstr,
+  t: O.GTapply,
+  op: (IR.ValueId, IR.Ty, IR.ValueId) -> IR.Instr,
+): void {
+  tree = b.get(value);
+  tree.missing() match {
+  | Some(why) -> b.set(instr, b.unreachable(why))
+  | None() ->
+    if (!b.canInstantiate(t)) {
+      b.set(instr, b.unreachable(`Value of non-instantiatable type ${t}`))
+    } else {
+      values = tree.flattened();
+      idx = -1;
+      b.set(
+        instr,
+        treeOf(b.shape(t), leaf -> {
+          !idx = idx + 1;
+          r = b.newValue();
+          b.emit(op(r, leaf.ty, values[idx]));
+          r
+        }),
+      )
+    }
+  }
+}
+
+// A source variable binding. Values that cannot exist (unreachable code)
+// are simply not described.
+fun emitDebugBind(
+  b: mutable Builder,
+  name: String,
+  value: O.GInstr,
+  byRef: Bool,
+  varType: O.GType,
+  scope: Int,
+  field: String,
+): void {
+  tree = b.get(value);
+  if (tree.missing().isSome()) return void;
+  t = b.canonical(varType);
+  if (!b.canInstantiate(t)) return void;
+  if (byRef) {
+    b.emit(IR.DebugValue(name, t, tree.flattened(), Array[field], true, scope))
+  } else {
+    leaves = b.leaves(t);
+    if (leaves.isEmpty()) return void;
+    b.emit(
+      IR.DebugValue(
+        name,
+        t,
+        tree.flattened(),
+        leaves.map(l -> l.path),
+        false,
+        scope,
+      ),
+    )
+  }
+}
+
+/*****************************************************************************/
+/* Blocks. */
+/*****************************************************************************/
+
+fun block(id: O.GBlockID): IR.BlockId {
+  IR.BlockId(id.id)
+}
+
+// A single scalar operand (conditions, switches, exceptions...).
+fun scalar(b: mutable Builder, instr: O.GInstr): ?IR.ValueId {
+  tree = b.get(instr);
+  tree.missing() match {
+  | Some(why) ->
+    _ = b.unreachable(why);
+    None()
+  | None() ->
+    values = tree.flattened();
+    invariant(values.size() == 1, `Expected one scalar for ${instr}`);
+    Some(values[0])
+  }
+}
+
+fun emitTypeSwitch(b: mutable Builder, ts: O.GTypeSwitch): void {
+  valueType = b.canonical(ts.value.getType());
+  targets = ts.successors.map(block);
+  if (ReactiveTypes.isFastOption(valueType.generic)) {
+    // Option: test isSome() and branch (emitOptionGTypeSwitch).
+    some = targets[0];
+    none = targets[0];
+    someSet = false;
+    noneSet = false;
+    ts.cases.eachWithIndex((i, c) -> {
+      if ((c.id == "Some" || c.id == "Option") && !someSet) {
+        !some = targets[i + 1];
+        !someSet = true
+      };
+      if ((c.id == "None" || c.id == "Option") && !noneSet) {
+        !none = targets[i + 1];
+        !noneSet = true
+      }
+    });
+    optType = b.canonical(ts.value.getType());
+    isSome = O.GCallMethod{
+      id => ts.id,
+      typ => O.gtBool,
+      pos => ts.pos,
+      args => Array[ts.value],
+      targs => Array[],
+      method => "isSome",
+      source => optType.generic,
+    };
+    emitCallInstr(b, isSome, None());
+    scalar(b, isSome).each(p -> b.terminate(IR.If(p, some, none)))
+  } else {
+    b.get(ts.value) match {
+    | TMissing(why) -> _ = b.unreachable(why)
+    | valTree ->
+      t = b.canonical(ts.value.getType());
+      valGClass = b.converter.getGClass(
+        b.context,
+        t.generic,
+        FileRange.builtin,
+      );
+      if (valGClass.kind.isFinal() || valTree is TInner _) {
+        // A final class (scalar, String, Array, value class, concrete KClass):
+        // the runtime type is fixed and the matching case is known statically.
+        ancestors = ReactiveTypes.extendsClosure(b.context, b.converter, t).map(
+          a -> a.generic.name(),
+        );
+        target = ts.cases
+          .mapWithIndex((i, c) -> (i, c))
+          .find(p -> ancestors.contains(p.i1)) match {
+        | Some((i, _)) -> targets[i + 1]
+        | None() -> targets[0]
+        };
+        b.terminate(IR.Jump(target))
+      } else {
+        valTree match {
+        | TLeaf(v, _) ->
+          isFinal = ts.cases.map(c ->
+            b.converter
+              .getGClass(
+                b.context,
+                O.FrontEndLazyGClass(c.id),
+                FileRange.builtin,
+              )
+              .kind.isFinal()
+          );
+          b.terminate(IR.TypeSwitch(v, ts.cases, isFinal, targets))
+        | _ -> invariant_violation(`Non-final value without leaf: ${t}`)
+        }
+      }
+    }
+  }
+}
+
+fun emitInstr(b: mutable Builder, instr: O.GStmt): void {
+  instr match {
+  | call @ O.GInvokeBase _ ->
+    emitCallInstr(b, call, Some((call.successors[0].id, call.successors[1].id)))
+  | call @ O.GCallBase _ -> emitCallInstr(b, call, None())
+  | o @ O.GObject _ -> emitObject(b, o)
+  | g @ O.GGetField _ -> emitGetField(b, g)
+  | s @ O.GSetField _ -> emitSetField(b, s)
+  | w @ O.GWith _ -> emitWith(b, w)
+  | c @ O.GCast{value} ->
+    mapLeaves(b, c, value, b.canonical(c.typ), (r, ty, v) -> IR.Cast(r, ty, v))
+  | f @ O.GFreeze{obj} ->
+    t = b.canonical(obj.getType()) with {mutability => DeepFrozen()};
+    mapLeaves(b, f, obj, t, (r, ty, v) -> IR.Freeze(r, ty, v))
+  | z @ O.GZeroExtend{value} ->
+    mapLeaves(b, z, value, b.canonical(z.typ), (r, ty, v) ->
+      IR.ZeroExtend(r, ty, v)
+    )
+  | a @ O.GEArray{args} ->
+    trees = args.map(x -> b.get(x));
+    trees.find(t -> t.missing().isSome()) match {
+    | Some(t) -> b.set(a, b.unreachable(t.missing().fromSome()))
+    | None() ->
+      t = b.canonical(a.typ);
+      r = b.newValue();
+      b.emit(
+        IR.NewArray(
+          r,
+          ReactiveShapes.ty(t),
+          trees.map(x -> x.flattened()).flatten().collect(Array),
+          args.size(),
+        ),
+      );
+      b.set(a, TLeaf(r, ReactiveShapes.ty(t)))
+    }
+  | g @ O.GGetConst{name} ->
+    t = b.canonical(g.typ);
+    if (!b.canInstantiate(t)) {
+      b.set(g, b.unreachable(`Const ${name} of non-instantiatable type ${t}`))
+    } else {
+      leaves = b.leaves(t);
+      simple = leaves.size() == 1;
+      idx = -1;
+      b.set(
+        g,
+        treeOf(b.shape(t), leaf -> {
+          !idx = idx + 1;
+          r = b.newValue();
+          b.emit(IR.GetConst(r, leaf.ty, name.id, if (simple) -1 else idx));
+          r
+        }),
+      )
+    }
+  | y @ O.GYield{value} ->
+    tree = b.get(value);
+    tree.missing() match {
+    | Some(why) -> _ = b.unreachable(why)
+    | None() -> b.emit(IR.Yield(tree.flattened()))
+    };
+    b.set(y, TInner(Array[]))
+  | lp @ O.GLandingPad{successors} ->
+    r = b.newValue();
+    b.emit(IR.LandingPad(r));
+    b.set(lp, TLeaf(r, ReactiveShapes.ty(O.gtException)));
+    b.terminate(IR.Jump(block(successors[0])))
+  | O.GDebugBind{name, value, byRef, varType, scope, field} ->
+    emitDebugBind(b, name, value, byRef, varType, scope, field)
+  | O.GReturn{value} ->
+    tree = b.get(value);
+    tree.missing() match {
+    | Some(why) -> _ = b.unreachable(why)
+    | None() -> b.terminate(IR.Return(tree.flattened()))
+    }
+  | O.GJump{successors} -> b.terminate(IR.Jump(block(successors[0])))
+  | O.GIf{predicate, successors} ->
+    scalar(b, predicate).each(p ->
+      b.terminate(IR.If(p, block(successors[0]), block(successors[1])))
+    )
+  | O.GIntSwitch{value, cases, successors} ->
+    scalar(b, value).each(v ->
+      b.terminate(IR.IntSwitch(v, cases, successors.map(block)))
+    )
+  | O.GStringSwitch{value, cases, successors} ->
+    scalar(b, value).each(v ->
+      b.terminate(
+        IR.StringSwitch(
+          v,
+          cases.map(c -> c.value.string),
+          successors.map(block),
+        ),
+      )
+    )
+  | ts @ O.GTypeSwitch _ -> emitTypeSwitch(b, ts)
+  | O.GThrow{exception} ->
+    scalar(b, exception).each(e -> b.terminate(IR.Throw(e)))
+  | O.GUnreachable{why} -> _ = b.unreachable(why)
+  | O.GYieldBreak _ -> b.terminate(IR.YieldBreak())
+  }
+}
+
+/*****************************************************************************/
+/* Functions. */
+/*****************************************************************************/
+
+fun kindOf(gf: O.GFunction): IR.Kind {
+  if (gf.funInfo.isNative) IR.KNative() else if (gf.funInfo.isGenerator) {
+    IR.KGenerator()
+  } else {
+    IR.KNormal()
+  }
+}
+
+// Ids of the GIR blocks reachable from the entry block.
+fun reachableBlocks(gf: O.GFunction): UnorderedSet<Int> {
+  byId = mutable UnorderedMap<Int, O.GBlock>[];
+  for (blk in gf.blocks) byId.set(blk.id.id, blk);
+  seen = mutable UnorderedSet<Int>[];
+  if (gf.blocks.isEmpty()) return seen.chill();
+  stack = mutable Vector[gf.blocks[0].id.id];
+  while (!stack.isEmpty()) {
+    id = stack.pop();
+    if (seen.maybeInsert(id)) {
+      for (instr in byId[id].instrs) {
+        instr.getSuccessors().each(succs -> for (s in succs) stack.push(s.id))
+      }
+    }
+  };
+  seen.chill()
+}
+
+// Operation: the specialized function of one instance.
+fun computeFunction(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<ReactiveModel.InstanceKey, IR.FunctionFile>,
+  key: ReactiveModel.InstanceKey,
+  values: mutable SKStore.NonEmptyIterator<ReactiveModel.InstanceFile>,
+  converter: O.Converter,
+  devirtualized: SKStore.EHandle<SKStore.SID, ReactiveModel.DevirtualizedFile>,
+): void {
+  instance = values.first.value;
+  try {
+    computeFunctionImpl(
+      context,
+      writer,
+      key,
+      instance,
+      converter,
+      devirtualized,
+    )
+  } catch {
+  | exn @ SkipError.SkipErrorException _ -> throw exn
+  | exn @ SkipError.CompileFailureException _ -> throw exn
+  | exn ->
+    throw SkipError.CompileFailureException{
+      message => `While specializing ${instance}: ${exn.getMessage()}`,
+    }
+  }
+}
+
+fun computeFunctionImpl(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<ReactiveModel.InstanceKey, IR.FunctionFile>,
+  key: ReactiveModel.InstanceKey,
+  instance: ReactiveModel.Instance,
+  converter: O.Converter,
+  devirtualized: SKStore.EHandle<SKStore.SID, ReactiveModel.DevirtualizedFile>,
+): void {
+  gf = ReactiveCoroutines.forBackend(
+    converter.getGFunction(context, instance.callable),
+  );
+  b = mutable Builder(
+    context,
+    converter,
+    ReactiveModel.bindings(gf.funInfo.tparams, instance.targs),
+    devirtualized,
+  );
+  // GIR block ids are reused; fresh blocks (unreachable tails) come after.
+  !b.nextBlock = gf.blocks.foldl((acc, blk) -> max(acc, blk.id.id + 1), 0);
+
+  // Parameters: one IR parameter per scalar leaf.
+  params = mutable Vector<IR.Param>[];
+  uninstantiable: ?String = None();
+  for (p in gf.params) {
+    t = b.canonical(p.typ);
+    if (!b.canInstantiate(t)) {
+      !uninstantiable = Some(`parameter ${p.prettyName} of type ${t}`)
+    };
+    b.set(
+      p,
+      treeOf(b.shape(t), leaf -> {
+        v = b.newValue();
+        params.push(
+          IR.Param(
+            v,
+            ReactiveTypes.dotJoin(p.prettyName, leaf.path),
+            leaf.ty,
+            p.prettyName,
+            leaf.path,
+            t,
+          ),
+        );
+        v
+      }),
+    )
+  };
+  specReturnType = b.canonical(gf.funInfo.funType.returnType);
+  returnTypeCanInstantiate = b.canInstantiate(specReturnType);
+  returnType = b.leaves(specReturnType).map(l -> l.ty);
+
+  if (gf.hasImplementation()) {
+    uninstantiable match {
+    | Some(why) ->
+      b.!pos = gf.funInfo.pos;
+      b.startBlock(b.newBlockId(), "entry");
+      _ = b.unreachable(`Uncallable: ${why} cannot be instantiated`)
+    | None() ->
+      // Blocks unreachable from the entry (the code after a throw or a
+      // return) may use values that do not exist: skip them.
+      live = reachableBlocks(gf);
+      for (gblock in gf.blocks) {
+        if (!live.contains(gblock.id.id)) continue;
+        b.!pos = gblock.pos;
+        b.startBlock(block(gblock.id), gblock.prettyName);
+        for (instr in gblock.instrs) {
+          if (b.deadWhy.isSome()) {
+            instr match {
+            | x @ O.GNonConstantInstr _ ->
+              b.set(x, TMissing(b.deadWhy.fromSome()))
+            }
+          } else {
+            b.!pos = instr.pos;
+            b.!scope = gf.instrScopes.maybeGet(instr.id.id).default(0);
+            emitInstr(b, instr)
+          }
+        }
+      }
+    }
+  };
+
+  writer.set(
+    key,
+    IR.FunctionFile(
+      IR.Function(
+        IR.FunId::fromInstance(instance),
+        gf.funInfo.pos,
+        kindOf(gf),
+        params.toArray(),
+        returnType,
+        gf.funInfo.funType.isMutable,
+        gf.funInfo.funType.isTracked,
+        gf.funInfo.annotations,
+        b.blocks.toArray(),
+        gf.scopes.map(sc -> (sc.id, sc.parent, sc.pos)),
+        Array[],
+        returnTypeCanInstantiate,
+      ),
+    ),
+  )
+}
+
+// Input: reachable instances and the converter.
+// Output: specialized functions, keyed like the instances.
+fun graph(
+  context: mutable SKStore.Context,
+  instances: SKStore.EHandle<
+    ReactiveModel.InstanceKey,
+    ReactiveModel.InstanceFile,
+  >,
+  converter: O.Converter,
+  devirtualized: SKStore.EHandle<SKStore.SID, ReactiveModel.DevirtualizedFile>,
+): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
+  instances.map(
+    ReactiveModel.InstanceKey::keyType,
+    IR.FunctionFile::type,
+    context,
+    ReactiveModel.dirName("bodies", "functions"),
+    (context, writer, key, values) ~>
+      computeFunction(context, writer, key, values, converter, devirtualized)
+    ,
+  )
+}
+
+module end;

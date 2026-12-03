@@ -1,0 +1,655 @@
+/**
+ * Whether each function may return and may throw (src/optimize.sk's
+ * `returns` and `canThrow`, src/ipa.sk), and their use on the bodies.
+ *
+ * - natives: they return unless marked @no_return, and throw unless marked
+ *   @no_throw; intrinsics return and do not throw; generators and async
+ *   functions are assumed to do both;
+ * - bodies: computed, as in the existing optimizer. A function returns when
+ *   a `return` is reachable from its entry, and throws when a reachable
+ *   `throw`, constant initialization, or call (not an invoke) of a
+ *   function that may throw is. A call to a function that does not return
+ *   ends its block; an invoke reaches its landing pad only when its callee
+ *   may throw. Annotations on bodies are ignored: invariant_violation is
+ *   not annotated, its absence of return is computed.
+ *
+ * Virtual calls: the union of the method tables' targets (Reachability's
+ * dispatch), as ReactiveAlloc.
+ *
+ * Two phases, as ReactiveAlloc: a summary per function (incremental), then
+ * the strongly connected components of the call graph, callees first, each
+ * one solved by a fixpoint from "neither returns nor throws". The result is
+ * split per function (only the functions that do not return or do not
+ * throw have a row): a function's row only changes when its own effects
+ * do.
+ *
+ * Then, on each body (`apply`): a call to a function that does not return
+ * gets `returns` false and ends its block; an invoke of a function that
+ * does not throw becomes a call; blocks no longer reachable are removed.
+ * The emission marks definitions `noreturn` / `nounwind`.
+ */
+
+module alias IR = ReactiveIR;
+
+module ReactiveEffects;
+
+class Effect(returns: Bool, throws: Bool) uses Equality, Show {
+  fun toString(): String {
+    (if (this.returns) "returns" else "noreturn") +
+      (if (this.throws) " throws" else " nothrow")
+  }
+
+  fun join(other: Effect): Effect {
+    Effect(this.returns || other.returns, this.throws || other.throws)
+  }
+}
+
+// What a function without a row does.
+const kDefault: Effect = Effect(true, true);
+
+// The why of the Unreachable ending a block after a call that does not
+// return: the emission emits a bare `unreachable` for it.
+const kAfterNoReturn: String = "after a call that does not return";
+
+// How a block ends, for the analysis.
+base class Exit {
+  children =
+  | EReturn()
+  | EThrow()
+  | EStop()
+  | EJump(targets: Array<Int>)
+  | EInvoke(target: ReactiveAlloc.Target, normal: Int, landing: Int)
+}
+
+class BlockSummary(
+  id: Int,
+  // Calls, in order (an invoke is the exit).
+  calls: Array<ReactiveAlloc.Target>,
+  // Initializes a constant (may throw).
+  getsConst: Bool,
+  exit: Exit,
+)
+
+class Summary(
+  id: String,
+  // Effect of a function without a body (natives, intrinsics, coroutines).
+  fixed: ?Effect,
+  // The entry first.
+  blocks: Array<BlockSummary>,
+)
+
+class SummaryFile(value: Summary) extends SKStore.File
+
+class EffectFile(value: Effect) extends SKStore.File
+
+// Key in the incremental boolean fixpoint (`effects/bool`): each function and
+// each virtual selector has an independent `returns` and `throws` boolean.
+private base class EffectKey extends SKStore.Key {
+  children =
+  | EKFunReturns(id: String)
+  | EKFunThrows(id: String)
+  | EKSelReturns(sel: String)
+  | EKSelThrows(sel: String)
+
+  fun tag(): Int
+  | EKFunReturns _ -> 0
+  | EKFunThrows _ -> 1
+  | EKSelReturns _ -> 2
+  | EKSelThrows _ -> 3
+
+  fun payload(): String
+  | EKFunReturns(s)
+  | EKFunThrows(s)
+  | EKSelReturns(s)
+  | EKSelThrows(s) ->
+    s
+
+  fun toString(): String
+  | EKFunReturns(s) -> "FR:" + s
+  | EKFunThrows(s) -> "FT:" + s
+  | EKSelReturns(s) -> "SR:" + s
+  | EKSelThrows(s) -> "ST:" + s
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | o @ EffectKey _ ->
+      this.tag().compare(o.tag()) match {
+      | EQ() -> this.payload().compare(o.payload())
+      | c -> c
+      }
+    | _ -> invariant_violation("Heterogeneous EffectKey")
+    }
+  }
+
+  static fun castKey(k: SKStore.Key): EffectKey {
+    k match {
+    | x @ EffectKey _ -> x
+    | _ -> invariant_violation("Expected EffectKey")
+    }
+  }
+}
+
+// Key of the effect of a virtual call (`#` is never in a function name).
+fun virtualKey(selector: String): String {
+  "#virtual " + selector
+}
+
+fun targetKey(t: ReactiveAlloc.Target): String {
+  t match {
+  | ReactiveAlloc.TDirect(f) -> f
+  | ReactiveAlloc.TVirtual(s) -> virtualKey(s)
+  }
+}
+
+/*****************************************************************************/
+/* Summaries. */
+/*****************************************************************************/
+
+fun summarize(f: IR.Function): Summary {
+  id = f.id.toString();
+  hasAnnotation = (name: String) -> ReactiveAlloc.hasAnnotation(f, name);
+  if (f.isIntrinsic()) return Summary(id, Some(Effect(true, false)), Array[]);
+  if (f.kind == IR.KNative() || f.blocks.isEmpty()) {
+    return Summary(
+      id,
+      Some(
+        Effect(
+          f.returnTypeCanInstantiate && !hasAnnotation("@no_return"),
+          !hasAnnotation("@no_throw"),
+        ),
+      ),
+      Array[],
+    )
+  };
+  if (f.kind != IR.KNormal()) return Summary(id, Some(kDefault), Array[]);
+  // Dense 0..n-1 block indices so `bodyReturns` / `bodyThrows` can index
+  // `s.blocks[i]` directly without building a hash map on every evaluation.
+  idxOf = mutable UnorderedMap<Int, Int>[];
+  f.blocks.eachWithIndex((i, b) -> idxOf.set(b.id.id, i));
+  blocks = f.blocks.mapWithIndex((i, b) -> {
+    calls = b.instrs.filterMap(ReactiveAlloc.callee);
+    getsConst = b.instrs.any(ins -> ins is IR.GetConst _);
+    exit = b.terminator match {
+    | IR.Return _
+    | IR.YieldBreak _ ->
+      EReturn()
+    | IR.Throw _ -> EThrow()
+    | IR.Unreachable _ -> EStop()
+    | IR.Invoke(call, normal, landing) ->
+      nIdx = idxOf[normal.id];
+      lIdx = idxOf[landing.id];
+      ReactiveAlloc.callee(call) match {
+      | Some(t) -> EInvoke(t, nIdx, lIdx)
+      | None() -> EJump(Array[nIdx, lIdx])
+      }
+    | t -> EJump(ReactiveVerify.targets(t).map(x -> idxOf[x.id]))
+    };
+    BlockSummary(i, calls, getsConst, exit)
+  });
+  Summary(id, None(), blocks)
+}
+
+// Operation: the summary of one function, keyed by FunId.
+fun computeSummary(
+  _context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, SummaryFile>,
+  _key: ReactiveModel.InstanceKey,
+  values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
+): void {
+  s = summarize(values.first.value);
+  writer.set(SKStore.SID(s.id), SummaryFile(s))
+}
+
+/*****************************************************************************/
+/* Incremental effects (`SKStore.FixpointDir::createBool`). */
+/*****************************************************************************/
+
+// Whether a body can reach a `return`, given its callees' `returns` and
+// `throws` booleans (monotone in both; non-invoke calls only query `returns`).
+fun bodyReturns(
+  s: Summary,
+  returnsOf: ReactiveAlloc.Target -> Bool,
+  throwsOf: ReactiveAlloc.Target -> Bool,
+): Bool {
+  n = s.blocks.size();
+  if (n == 0) return false;
+  if (n == 1) {
+    b = s.blocks[0];
+    for (t in b.calls) if (!returnsOf(t)) return false;
+    return b.exit is EReturn _
+  };
+  if (n <= 64) {
+    // Bitmask worklist: zero heap allocations for functions with <= 64 blocks.
+    seenMask = 0;
+    workMask = 1;
+    while (workMask != 0) {
+      id = workMask.ctz();
+      bit = 1.shl(id);
+      !workMask = workMask.xor(bit);
+      if (seenMask.and(bit) != 0) continue;
+      !seenMask = seenMask.or(bit);
+      b = s.blocks[id];
+      stopped = false;
+      for (t in b.calls) {
+        if (!returnsOf(t)) {
+          !stopped = true;
+          break void
+        }
+      };
+      if (stopped) continue;
+      b.exit match {
+      | EReturn() -> return true
+      | EThrow()
+      | EStop() ->
+        void
+      | EJump(targets) -> for (t in targets) !workMask = workMask.or(1.shl(t))
+      | EInvoke(t, normal, landing) ->
+        if (returnsOf(t)) !workMask = workMask.or(1.shl(normal));
+        if (throwsOf(t)) !workMask = workMask.or(1.shl(landing))
+      }
+    };
+    return false
+  };
+  seen = Array::mfill(n, false);
+  work = mutable Vector[0];
+  while (!work.isEmpty()) {
+    id = work.pop();
+    if (seen[id]) continue;
+    seen.set(id, true);
+    b = s.blocks[id];
+    stopped = false;
+    for (t in b.calls) {
+      if (!returnsOf(t)) {
+        !stopped = true;
+        break void
+      }
+    };
+    if (stopped) continue;
+    b.exit match {
+    | EReturn() -> return true
+    | EThrow()
+    | EStop() ->
+      void
+    | EJump(targets) -> work.extend(targets)
+    | EInvoke(t, normal, landing) ->
+      if (returnsOf(t)) work.push(normal);
+      if (throwsOf(t)) work.push(landing)
+    }
+  };
+  false
+}
+
+// Whether a body can throw, given its callees' `returns` and `throws` booleans
+// (monotone in both).
+fun bodyThrows(
+  s: Summary,
+  returnsOf: ReactiveAlloc.Target -> Bool,
+  throwsOf: ReactiveAlloc.Target -> Bool,
+): Bool {
+  n = s.blocks.size();
+  if (n == 0) return false;
+  if (n == 1) {
+    b = s.blocks[0];
+    if (b.getsConst) return true;
+    for (t in b.calls) {
+      if (throwsOf(t)) return true;
+      if (!returnsOf(t)) return false
+    };
+    return b.exit is EThrow _
+  };
+  if (n <= 64) {
+    seenMask = 0;
+    workMask = 1;
+    while (workMask != 0) {
+      id = workMask.ctz();
+      bit = 1.shl(id);
+      !workMask = workMask.xor(bit);
+      if (seenMask.and(bit) != 0) continue;
+      !seenMask = seenMask.or(bit);
+      b = s.blocks[id];
+      if (b.getsConst) return true;
+      stopped = false;
+      for (t in b.calls) {
+        if (throwsOf(t)) return true;
+        if (!returnsOf(t)) {
+          !stopped = true;
+          break void
+        }
+      };
+      if (stopped) continue;
+      b.exit match {
+      | EThrow() -> return true
+      | EReturn()
+      | EStop() ->
+        void
+      | EJump(targets) -> for (t in targets) !workMask = workMask.or(1.shl(t))
+      | EInvoke(t, normal, landing) ->
+        if (returnsOf(t)) !workMask = workMask.or(1.shl(normal));
+        if (throwsOf(t)) !workMask = workMask.or(1.shl(landing))
+      }
+    };
+    return false
+  };
+  seen = Array::mfill(n, false);
+  work = mutable Vector[0];
+  while (!work.isEmpty()) {
+    id = work.pop();
+    if (seen[id]) continue;
+    seen.set(id, true);
+    b = s.blocks[id];
+    if (b.getsConst) return true;
+    stopped = false;
+    for (t in b.calls) {
+      if (throwsOf(t)) return true;
+      if (!returnsOf(t)) {
+        !stopped = true;
+        break void
+      }
+    };
+    if (stopped) continue;
+    b.exit match {
+    | EThrow() -> return true
+    | EReturn()
+    | EStop() ->
+      void
+    | EJump(targets) -> work.extend(targets)
+    | EInvoke(t, normal, landing) ->
+      if (returnsOf(t)) work.push(normal);
+      if (throwsOf(t)) work.push(landing)
+    }
+  };
+  false
+}
+
+fun effectOf(
+  context: mutable SKStore.Context,
+  effects: SKStore.EHandle<SKStore.SID, EffectFile>,
+  key: String,
+): Effect {
+  effects
+    .maybeGet(context, SKStore.SID(key))
+    .map(f -> f.value)
+    .default(kDefault)
+}
+
+/*****************************************************************************/
+/* Use on the bodies. */
+/*****************************************************************************/
+
+// `f` with the calls to functions that do not return ending their blocks,
+// the invokes of functions that do not throw turned into calls, and the
+// blocks no longer reachable removed.
+fun apply(
+  f: IR.Function,
+  effectOf: ReactiveAlloc.Target -> Effect,
+): IR.Function {
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty()) return f;
+  changed = false;
+  nextBlock = ReactiveInline.maxBlock(f);
+  out = mutable Vector<IR.Block>[];
+  for (b in f.blocks) {
+    // Index of the first call that does not return.
+    cut = b.instrs.findIndex(i ->
+      i match {
+      | IR.Call(_, _, _, true) ->
+        !effectOf(ReactiveAlloc.callee(i).fromSome()).returns
+      | _ -> false
+      }
+    );
+    cut match {
+    | Some(k) ->
+      !changed = true;
+      call = b.instrs[k] match {
+      | IR.Call(rs, callee, args, _) -> IR.Call(rs, callee, args, false)
+      | i -> i
+      };
+      out.push(
+        b with {
+          instrs => b.instrs.slice(0, k).concat(Array[call]),
+          positions => b.positions.slice(0, k + 1),
+          scopes => b.scopes.slice(0, k + 1),
+          terminator => IR.Unreachable(kAfterNoReturn),
+          terminatorPos => b.positions[k],
+          terminatorScope => b.scopes[k],
+        },
+      )
+    | None() ->
+      b.terminator match {
+      | IR.Invoke(call @ IR.Call(rs, callee, args, returns), normal, landing) ->
+        e = effectOf(ReactiveAlloc.callee(call).fromSome());
+        if (!e.throws) {
+          !changed = true;
+          out.push(
+            b with {
+              instrs => b.instrs.concat(
+                Array[IR.Call(rs, callee, args, returns && e.returns)],
+              ),
+              positions => b.positions.concat(Array[b.terminatorPos]),
+              scopes => b.scopes.concat(Array[b.terminatorScope]),
+              terminator => if (returns && e.returns) IR.Jump(normal) else {
+                IR.Unreachable(kAfterNoReturn)
+              },
+            },
+          )
+        } else if (returns && !e.returns) {
+          !changed = true;
+          dead = IR.BlockId(nextBlock);
+          !nextBlock = nextBlock + 1;
+          out.push(
+            b with {
+              terminator => IR.Invoke(
+                IR.Call(rs, callee, args, false),
+                dead,
+                landing,
+              ),
+            },
+          );
+          out.push(
+            IR.Block(
+              dead,
+              "noreturn",
+              Array[],
+              Array[],
+              IR.Unreachable(kAfterNoReturn),
+              b.terminatorPos,
+              Array[],
+              b.terminatorScope,
+            ),
+          )
+        } else {
+          out.push(b)
+        }
+      | _ -> out.push(b)
+      }
+    }
+  };
+  if (!changed) return f;
+  // Blocks still reachable from the entry.
+  byId = mutable UnorderedMap<Int, IR.Block>[];
+  for (b in out) byId.set(b.id.id, b);
+  live = mutable UnorderedSet<Int>[];
+  work = mutable Vector[out[0].id.id];
+  while (!work.isEmpty()) {
+    id = work.pop();
+    if (live.contains(id)) continue;
+    live.insert(id);
+    for (t in ReactiveVerify.targets(byId[id].terminator)) work.push(t.id)
+  };
+  f with {blocks => out.filter(b -> live.contains(b.id.id)).toArray()}
+}
+
+// Operation: one body, with the effects of its callees applied.
+fun computeApplied(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<ReactiveModel.InstanceKey, IR.FunctionFile>,
+  key: ReactiveModel.InstanceKey,
+  values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
+  effects: SKStore.EHandle<SKStore.SID, EffectFile>,
+): void {
+  f = values.first.value;
+  writer.set(
+    key,
+    IR.FunctionFile(apply(f, t -> effectOf(context, effects, targetKey(t)))),
+  )
+}
+
+// Input: the virtual selector targets (from `reachability/dispatch`) and the
+// specialized functions.
+// Output: the effects of the functions (and virtual selectors) that do not
+// return or do not throw, keyed by FunId, and the functions with them
+// applied.
+fun graph(
+  context: mutable SKStore.Context,
+  selectorTargets: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+): (
+  SKStore.EHandle<SKStore.SID, EffectFile>,
+  SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+) {
+  summaries = functions.map(
+    SKStore.SID::keyType,
+    SummaryFile::type,
+    context,
+    ReactiveModel.dirName("effects", "summaries"),
+    computeSummary,
+  );
+  // Constant presence directories cut body-summary dependencies: callers only
+  // depend on whether a callee exists, not on its summary contents.
+  funExists = summaries.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("effects", "funExists"),
+    (_context, writer, key, _values) ~> writer.set(key, SKStore.IntFile(0)),
+  );
+  selExists = selectorTargets.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("effects", "selExists"),
+    (_context, writer, key, _values) ~> writer.set(key, SKStore.IntFile(1)),
+  );
+  domain = SKStore.EHandle::multiMap(
+    EffectKey::castKey,
+    SKStore.IntFile::type,
+    context,
+    Array[
+      (
+        funExists,
+        (
+          (_context, writer, key, _values) ~> {
+            writer.set(EKFunReturns(key.value), SKStore.IntFile(0));
+            writer.set(EKFunThrows(key.value), SKStore.IntFile(0))
+          },
+          None(),
+        ),
+      ),
+      (
+        selExists,
+        (
+          (_context, writer, key, _values) ~> {
+            writer.set(EKSelReturns(key.value), SKStore.IntFile(1));
+            writer.set(EKSelThrows(key.value), SKStore.IntFile(1))
+          },
+          None(),
+        ),
+      ),
+    ],
+    ReactiveModel.dirName("effects", "domain"),
+  );
+  // `defaultMissing = true`: querying any function or virtual selector absent
+  // from `domain` directly yields `true` (`kDefault`), so each node only
+  // tracks one SKStore dependency (its own summary or selector target list).
+  effectsBool = SKStore.FixpointDir::createBool(
+    EffectKey::castKey,
+    context,
+    domain,
+    ReactiveModel.dirName("effects", "bool"),
+    (ctx, key, isTrue) ~> {
+      returnsOf = (t: ReactiveAlloc.Target) ->
+        t match {
+        | ReactiveAlloc.TDirect(f) -> isTrue(EKFunReturns(f))
+        | ReactiveAlloc.TVirtual(sel) -> isTrue(EKSelReturns(sel))
+        };
+      throwsOf = (t: ReactiveAlloc.Target) ->
+        t match {
+        | ReactiveAlloc.TDirect(f) -> isTrue(EKFunThrows(f))
+        | ReactiveAlloc.TVirtual(sel) -> isTrue(EKSelThrows(sel))
+        };
+      key match {
+      | EKFunReturns(id) ->
+        summaries.maybeGet(ctx, SKStore.SID(id)) match {
+        | None() -> false
+        | Some(sf) ->
+          sf.value.fixed match {
+          | Some(fx) -> fx.returns
+          | None() -> bodyReturns(sf.value, returnsOf, throwsOf)
+          }
+        }
+      | EKFunThrows(id) ->
+        summaries.maybeGet(ctx, SKStore.SID(id)) match {
+        | None() -> false
+        | Some(sf) ->
+          sf.value.fixed match {
+          | Some(fx) -> fx.throws
+          | None() -> bodyThrows(sf.value, returnsOf, throwsOf)
+          }
+        }
+      | EKSelReturns(sel) ->
+        targets = selectorTargets.getArray(ctx, SKStore.SID(sel));
+        targets.isEmpty() || targets.any(t -> isTrue(EKFunReturns(t.value)))
+      | EKSelThrows(sel) ->
+        targets = selectorTargets.getArray(ctx, SKStore.SID(sel));
+        targets.isEmpty() || targets.any(t -> isTrue(EKFunThrows(t.value)))
+      }
+    },
+    true,
+  );
+  effects = SKStore.EHandle::multiMap(
+    SKStore.SID::keyType,
+    EffectFile::type,
+    context,
+    Array[
+      (
+        funExists,
+        (
+          (ctx, writer, key, _values) ~> {
+            r = effectsBool.maybeGet(ctx, EKFunReturns(key.value)).isSome();
+            t = effectsBool.maybeGet(ctx, EKFunThrows(key.value)).isSome();
+            if (!r || !t) writer.set(key, EffectFile(Effect(r, t)))
+          },
+          None(),
+        ),
+      ),
+      (
+        selExists,
+        (
+          (ctx, writer, key, _values) ~> {
+            r = effectsBool.maybeGet(ctx, EKSelReturns(key.value)).isSome();
+            t = effectsBool.maybeGet(ctx, EKSelThrows(key.value)).isSome();
+            if (!r || !t) {
+              writer.set(
+                SKStore.SID(virtualKey(key.value)),
+                EffectFile(Effect(r, t)),
+              )
+            }
+          },
+          None(),
+        ),
+      ),
+    ],
+    ReactiveModel.dirName("effects", "byFunction"),
+  );
+  applied = functions.map(
+    ReactiveModel.InstanceKey::keyType,
+    IR.FunctionFile::type,
+    context,
+    ReactiveModel.dirName("effects", "functions"),
+    (context, writer, key, values) ~>
+      computeApplied(context, writer, key, values, effects)
+    ,
+  );
+  (effects, applied)
+}
+
+module end;

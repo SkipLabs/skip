@@ -1,0 +1,434 @@
+/**
+ * How much obstack memory each function may allocate (src/gc.sk,
+ * funAllocAmount), the input of the automatic collection (ReactiveGC).
+ *
+ * - Nothing: no allocation;
+ * - Bounded: allocations, but a bounded number of them;
+ * - Unbounded: an allocating block on a loop, a recursion that allocates,
+ *   or a call to an Unbounded function.
+ *
+ * Two phases:
+ *
+ * 1. per function (incremental): its summary, i.e. which blocks allocate by
+ *    themselves, which blocks are on a loop, and which callees each block
+ *    calls;
+ * 2. global: the strongly connected components of the call graph, callees
+ *    first, then the amount of each function from its summary and the
+ *    amounts of its callees. Only this phase reads every summary; its output
+ *    is split per function, so a function's collection only changes when its
+ *    own amount does.
+ *
+ * As in the existing backend, natives allocate an unbounded amount when
+ * marked @may_alloc and nothing otherwise; allocating intrinsics
+ * (String::concat, Float::toString, array creation) are bounded.
+ */
+
+module alias IR = ReactiveIR;
+
+module ReactiveAlloc;
+
+base class Amount uses Orderable, Show {
+  children =
+  | Nothing()
+  | Bounded()
+  | Unbounded()
+
+  fun rank(): Int
+  | Nothing() -> 0
+  | Bounded() -> 1
+  | Unbounded() -> 2
+
+  fun compare(other: Amount): Order {
+    this.rank().compare(other.rank())
+  }
+
+  fun toString(): String
+  | Nothing() -> "nothing"
+  | Bounded() -> "bounded"
+  | Unbounded() -> "unbounded"
+}
+
+// Intrinsics that allocate (expanded inline by ReactiveEmit).
+const kAllocatingIntrinsics: SSet = SSet[
+  "String::concat",
+  "Float::toString",
+  "Array::chill",
+  "Array::clone",
+  "Unsafe.array_make",
+  "Array::.ConcreteMetaImpl::unsafe_make",
+];
+
+// A callee of a block: a function, or a virtual selector.
+base class Target uses Orderable, Show {
+  children =
+  | TDirect(fun_: String)
+  | TVirtual(selector: String)
+
+  fun toString(): String
+  | TDirect(f) -> f
+  | TVirtual(s) -> "virtual " + s
+}
+
+// What one function contributes, independently of the others.
+class Summary(
+  id: String,
+  // Amount of a function without a body (natives).
+  fixed: ?Amount,
+  // Blocks allocating by themselves.
+  allocating: Array<Int>,
+  // Blocks on a loop of the control flow graph.
+  loops: Array<Int>,
+  // (block, callee).
+  calls: Array<(Int, Target)>,
+)
+
+class SummaryFile(value: Summary) extends SKStore.File
+
+class AmountFile(value: Amount) extends SKStore.File
+
+// Key in the incremental allocation fixpoints (`alloc/allocates`,
+// `alloc/bounded`): a function or a virtual selector.
+private base class AllocNodeKey extends SKStore.Key {
+  children =
+  | AKFun(id: String)
+  | AKSel(sel: String)
+
+  fun tag(): Int
+  | AKFun _ -> 0
+  | AKSel _ -> 1
+
+  fun payload(): String
+  | AKFun(s)
+  | AKSel(s) ->
+    s
+
+  fun toString(): String
+  | AKFun(s) -> "F:" + s
+  | AKSel(s) -> "S:" + s
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | o @ AllocNodeKey _ ->
+      this.tag().compare(o.tag()) match {
+      | EQ() -> this.payload().compare(o.payload())
+      | c -> c
+      }
+    | _ -> invariant_violation("Heterogeneous AllocNodeKey")
+    }
+  }
+
+  static fun castKey(k: SKStore.Key): AllocNodeKey {
+    k match {
+    | x @ AllocNodeKey _ -> x
+    | _ -> invariant_violation("Expected AllocNodeKey")
+    }
+  }
+
+  static fun fromTarget(t: Target): AllocNodeKey {
+    t match {
+    | TDirect(f) -> AKFun(f)
+    | TVirtual(s) -> AKSel(s)
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Summaries. */
+/*****************************************************************************/
+
+fun hasAnnotation(f: IR.Function, name: String): Bool {
+  annotationsContainParam(f.annotations, name, f.pos).isSome()
+}
+
+fun instrAllocates(i: IR.Instr): Bool {
+  i match {
+  | IR.NewObject(_, _, args, onStack) -> !onStack && !args.isEmpty()
+  | IR.NewArray(_, _, _, count) -> count > 0
+  | IR.With _ -> true
+  | _ -> false
+  }
+}
+
+fun callee(i: IR.Instr): ?Target {
+  i match {
+  | IR.Call(_, IR.Direct(f), _, _) -> Some(TDirect(f.toString()))
+  | IR.Call(_, IR.Virtual(method, targs), _, _) ->
+    Some(TVirtual(ReactiveModel.selector(method, targs)))
+  | _ -> None()
+  }
+}
+
+fun successors(b: IR.Block): Array<IR.BlockId> {
+  ReactiveVerify.targets(b.terminator)
+}
+
+// Blocks on a cycle of the control flow graph (nontrivial strongly
+// connected components and self loops).
+fun loopBlocks(f: IR.Function): Array<Int> {
+  succs = mutable UnorderedMap<Int, Array<Int>>[];
+  for (b in f.blocks) succs.set(b.id.id, successors(b).map(t -> t.id));
+  sccs = stronglyConnected(f.blocks.map(b -> b.id.id), n ->
+    succs.maybeGet(n).default(Array[])
+  );
+  out = mutable Vector<Int>[];
+  for (scc in sccs) {
+    if (scc.size() > 1 || succs[scc[0]].contains(scc[0])) {
+      out.extend(scc)
+    }
+  };
+  out.toArray()
+}
+
+fun summarize(f: IR.Function): Summary {
+  id = f.id.toString();
+  if (f.kind == IR.KNative() || f.blocks.isEmpty() || f.isIntrinsic()) {
+    fixed = if (hasAnnotation(f, "@may_alloc")) {
+      Unbounded()
+    } else if (f.isIntrinsic()) {
+      if (kAllocatingIntrinsics.contains(f.id.name)) Bounded() else Nothing()
+    } else {
+      Nothing()
+    };
+    return Summary(id, Some(fixed), Array[], Array[], Array[])
+  };
+  allocating = mutable Vector<Int>[];
+  calls = mutable Vector<(Int, Target)>[];
+  for (b in f.blocks) {
+    instrs = b.terminator match {
+    | IR.Invoke(call, _, _) -> b.instrs.concat(Array[call])
+    | _ -> b.instrs
+    };
+    if (instrs.any(instrAllocates)) allocating.push(b.id.id);
+    for (i in instrs) callee(i).each(t -> calls.push((b.id.id, t)))
+  };
+  Summary(id, None(), allocating.toArray(), loopBlocks(f), calls.toArray())
+}
+
+// Operation: the summary of one function, keyed by FunId.
+fun computeSummary(
+  _context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, SummaryFile>,
+  _key: ReactiveModel.InstanceKey,
+  values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
+): void {
+  s = summarize(values.first.value);
+  writer.set(SKStore.SID(s.id), SummaryFile(s))
+}
+
+/*****************************************************************************/
+/* Strongly connected components (shared with loopBlocks and ReactiveInline). */
+/*****************************************************************************/
+
+// Tarjan's algorithm, iterative. Components come out callees first (a
+// component only reaches components already returned).
+fun stronglyConnected(
+  nodes: Array<Int>,
+  next: Int -> Array<Int>,
+): Array<Array<Int>> {
+  index = mutable UnorderedMap<Int, Int>[];
+  low = mutable UnorderedMap<Int, Int>[];
+  onStack = mutable UnorderedSet<Int>[];
+  stack = mutable Vector<Int>[];
+  out = mutable Vector<Array<Int>>[];
+  counter = 0;
+  for (root in nodes) {
+    if (index.containsKey(root)) continue;
+    // (node, successors, next successor to visit)
+    work = mutable Vector<(Int, Array<Int>, Int)>[];
+    visit = (n: Int) -> {
+      index.set(n, counter);
+      low.set(n, counter);
+      !counter = counter + 1;
+      stack.push(n);
+      onStack.insert(n);
+      work.push((n, next(n), 0))
+    };
+    visit(root);
+    while (!work.isEmpty()) {
+      (n, succs, i) = work.pop();
+      if (i < succs.size()) {
+        work.push((n, succs, i + 1));
+        m = succs[i];
+        if (!index.containsKey(m)) {
+          visit(m)
+        } else if (onStack.contains(m)) {
+          low.set(n, min(low[n], index[m]))
+        }
+      } else {
+        if (low[n] == index[n]) {
+          scc = mutable Vector<Int>[];
+          loop {
+            m = stack.pop();
+            onStack.remove(m);
+            scc.push(m);
+            if (m == n) break void
+          };
+          out.push(scc.toArray())
+        };
+        if (!work.isEmpty()) {
+          (parent, _, _) = work[work.size() - 1];
+          low.set(parent, min(low[parent], low[n]))
+        }
+      }
+    }
+  };
+  out.toArray()
+}
+
+/*****************************************************************************/
+/* Incremental amounts (`SKStore.FixpointDir::createBool`). */
+/*****************************************************************************/
+
+// Input: the virtual selector targets (from `reachability/dispatch`) and the
+// specialized functions.
+// Output: the allocation amount of each function, keyed by FunId.
+//
+// Two chained boolean fixpoints replace the global SCC pass:
+//   1. `allocates(u)`: true iff `u` allocates locally or reaches an
+//      allocating callee (`Nothing` vs `>= Bounded`).
+//   2. `bounded(u)` (over `allocates`): true iff `u` has no local allocating
+//      loop / `Unbounded` fixed amount AND every allocating callee is
+//      `bounded`. In the least fixpoint, any cycle in `allocates` and all its
+//      callers stay `bounded = false` (`Unbounded`).
+fun graph(
+  context: mutable SKStore.Context,
+  selectorTargets: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+): SKStore.EHandle<SKStore.SID, AmountFile> {
+  summaries = functions.map(
+    SKStore.SID::keyType,
+    SummaryFile::type,
+    context,
+    ReactiveModel.dirName("alloc", "summaries"),
+    computeSummary,
+  );
+  funExists = summaries.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("alloc", "funExists"),
+    (_context, writer, key, _values) ~> writer.set(key, SKStore.IntFile(0)),
+  );
+  selExists = selectorTargets.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("alloc", "selExists"),
+    (_context, writer, key, _values) ~> writer.set(key, SKStore.IntFile(1)),
+  );
+  domain = SKStore.EHandle::multiMap(
+    AllocNodeKey::castKey,
+    SKStore.IntFile::type,
+    context,
+    Array[
+      (
+        funExists,
+        (
+          (_context, writer, key, _values) ~>
+            writer.set(AKFun(key.value), SKStore.IntFile(0)),
+          None(),
+        ),
+      ),
+      (
+        selExists,
+        (
+          (_context, writer, key, _values) ~>
+            writer.set(AKSel(key.value), SKStore.IntFile(1)),
+          None(),
+        ),
+      ),
+    ],
+    ReactiveModel.dirName("alloc", "domain"),
+  );
+  allocates = SKStore.FixpointDir::createBool(
+    AllocNodeKey::castKey,
+    context,
+    domain,
+    ReactiveModel.dirName("alloc", "allocates"),
+    (ctx, key, isAlloc) ~>
+      key match {
+      | AKFun(id) ->
+        summaries.maybeGet(ctx, SKStore.SID(id)) match {
+        | None() -> false
+        | Some(sf) ->
+          s = sf.value;
+          s.fixed match {
+          | Some(Nothing()) -> false
+          | Some(_) -> true
+          | None() ->
+            !s.allocating.isEmpty() ||
+              s.calls.any(c -> isAlloc(AllocNodeKey::fromTarget(c.i1)))
+          }
+        }
+      | AKSel(sel) ->
+        selectorTargets.getArray(ctx, SKStore.SID(sel)).any(t ->
+          isAlloc(AKFun(t.value))
+        )
+      }
+    ,
+  );
+  // `defaultMissing = true`: any callee absent from `allocates` (i.e.
+  // `Nothing()`) evaluates to `true` directly without an SKStore read.
+  bounded = SKStore.FixpointDir::createBool(
+    AllocNodeKey::castKey,
+    context,
+    allocates,
+    ReactiveModel.dirName("alloc", "bounded"),
+    (ctx, key, isBounded) ~>
+      key match {
+      | AKFun(id) ->
+        summaries.maybeGet(ctx, SKStore.SID(id)) match {
+        | None() -> true
+        | Some(sf) ->
+          s = sf.value;
+          s.fixed match {
+          | Some(Unbounded()) -> false
+          | Some(_) -> true
+          | None() ->
+            if (s.loops.isEmpty()) {
+              s.calls.all(c -> isBounded(AllocNodeKey::fromTarget(c.i1)))
+            } else {
+              loopSet = UnorderedSet::createFromItems(s.loops);
+              if (s.allocating.any(loopSet.contains)) {
+                false
+              } else {
+                s.calls.all(c -> {
+                  (block, target) = c;
+                  tk = AllocNodeKey::fromTarget(target);
+                  if (loopSet.contains(block)) {
+                    allocates.maybeGet(ctx, tk).isNone()
+                  } else {
+                    isBounded(tk)
+                  }
+                })
+              }
+            }
+          }
+        }
+      | AKSel(sel) ->
+        selectorTargets.getArray(ctx, SKStore.SID(sel)).all(t ->
+          isBounded(AKFun(t.value))
+        )
+      },
+    true,
+  );
+  funExists.map(
+    SKStore.SID::keyType,
+    AmountFile::type,
+    context,
+    ReactiveModel.dirName("alloc", "byFunction"),
+    (ctx, writer, key, _values) ~> {
+      k: AllocNodeKey = AKFun(key.value);
+      amount = if (allocates.maybeGet(ctx, k).isNone()) {
+        Nothing()
+      } else if (bounded.maybeGet(ctx, k).isSome()) {
+        Bounded()
+      } else {
+        Unbounded()
+      };
+      writer.set(key, AmountFile(amount))
+    },
+  )
+}
+
+module end;

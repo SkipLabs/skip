@@ -1,0 +1,1045 @@
+/**
+ * Inlining of small functions into their callers (src/inline.sk).
+ *
+ * The decision for a call of g in f only depends on g and on the call
+ * itself: inlining g into h never changes what happens in f. Each function
+ * is computed on demand, from the inlined bodies of its inlinable callees,
+ * in a lazy directory: an edit of g recomputes the functions that inlined
+ * it, and theirs in turn, nothing else.
+ *
+ * Intermediate eager directories cut the dependencies (an eager row only
+ * dirties its readers when its value changes; a lazy row always does):
+ * which natives are intrinsics, and which functions are inlinable.
+ *
+ * The decision is taken on the body after its own inlining, as the
+ * existing optimizer, without building it: each body publishes a cost
+ * summary (its cost without the direct calls, and the calls), and one node
+ * reads every summary and decides for every function, callees first
+ * (ReactiveInline.inlinables). An edit only changes that node's input when
+ * it changes the summary, and its output when it changes a decision.
+ *
+ * A callee is inlinable when its body, once its inlinable callees are
+ * inlined, is small (src/inline.sk's computeInlineComplexity: limit 15,
+ * credit of one per parameter; the blocks that never reach a return, a
+ * throw or a call that does not return (ReactiveEffects), are free), has no
+ * loop (unless it takes a closure), returns once and is a plain function;
+ * or when it is @always_inline.
+ * Never: @no_inline, @gc, natives (their intrinsics are expanded by the
+ * emission), generators and async functions.
+ *
+ * Recursion: the existing optimizer breaks cycles with a choice that
+ * depends on the whole program (popularity, processing order). Here, a
+ * function of a recursive component of the call graph (Alloc's strongly
+ * connected components, direct calls) never inlines another member of its
+ * component; the components are computed once, from names only, and only
+ * change when the call graph does. Only direct calls are inlined.
+ *
+ * Devirtualization: after inlining, a virtual call whose receiver is built
+ * in the function (`new C(...)`, through casts, freezes and the boxes of
+ * local variables) becomes a direct call to the method of C (its method
+ * table, Reachability's dispatch), and the target is inlined when
+ * inlinable; two rounds, each may expose the next receiver (an inlined
+ * `values()` builds the iterator of the `next` call). This level reads the
+ * inlined bodies of the first level only, so a devirtualized call cannot
+ * create a cycle. It reads the whole method table of the class: adding a
+ * method to that class recomputes the function.
+ *
+ * Inlined code takes the position of the call: the debugger shows the call
+ * line, not the callee's lines (no DW_TAG_inlined_subroutine yet), and the
+ * callee's variables are not described. Disabled at -O0 and with
+ * --no-inline.
+ */
+
+module alias IR = ReactiveIR;
+
+module ReactiveInline;
+
+const kLimit: Int = 15;
+
+// Higher-order functions (e.g. Array::mfillBy, Array::each, Array::foldl) are
+// scored here before Escape and Devirt eliminate their Range/Iterator/Option
+// objects and virtual calls, whereas src/inline.sk scores them after. Giving
+// them a higher budget lets those small loops inline so their caller's closure
+// devirtualizes and stays off the obstack.
+const kClosureLimit: Int = 35;
+
+// Function bodies, keyed by FunId (the key of direct calls).
+class BodyKey(value: String) extends SKStore.Key {
+  fun toString(): String {
+    this.value
+  }
+}
+
+// The direct callees of a function, as FunIds.
+class CallsFile(callees: Array<String>) extends SKStore.File
+
+// The recursive component of a function (its smallest member), for the
+// functions of recursive components only.
+class ComponentFile(value: String) extends SKStore.File
+
+class ComponentsFile(values: Array<(String, String)>) extends SKStore.File
+
+// Present for the functions other functions inline.
+class InlinableFile() extends SKStore.File
+
+// Present for the natives the emission expands in place.
+class IntrinsicFile() extends SKStore.File
+
+class EnabledFile(value: Bool) extends SKStore.File
+
+/*****************************************************************************/
+/* Inlinability. */
+/*****************************************************************************/
+
+fun hasAnnotation(f: IR.Function, name: String): Bool {
+  ReactiveAlloc.hasAnnotation(f, name)
+}
+
+// src/inline.sk's estimateSize, on the instructions of the new IR. The
+// existing optimizer measures bodies after its local passes (register
+// promotion, control flow, dead code); here they still have what LLVM
+// removes for free, which costs nothing: jumps, the boxes of local
+// variables (stack objects and their fields), objects without fields
+// (static images). An intrinsic is expanded in place: one instruction.
+fun instrCost(
+  i: IR.Instr,
+  stack: readonly UnorderedSet<Int>,
+  isIntrinsic: IR.FunId ~> Bool,
+): Int {
+  i match {
+  | IR.Const _
+  | IR.Cast _
+  | IR.Freeze _
+  | IR.Reinterpret _
+  | IR.DebugValue _ ->
+    0
+  | IR.GetField(_, _, obj, _) if (stack.contains(obj.id)) -> 0
+  | IR.SetField(obj, _, _) if (stack.contains(obj.id)) -> 0
+  | IR.Call(_, IR.Direct(id), _, _) if (isIntrinsic(id)) -> 1
+  | IR.Call(_, IR.Direct _, args, _) -> 2 + args.size()
+  | IR.Call(_, IR.Virtual _, args, _) -> 3 + args.size()
+  | IR.NewObject(_, _, _, true) -> 0
+  | IR.NewObject(_, _, args, false) if (args.isEmpty()) -> 0
+  | IR.NewObject(_, _, args, false) -> 2 + args.size()
+  | IR.NewArray(_, _, args, _) -> 3 + args.size()
+  | IR.With(_, _, _, fields) -> 5 + fields.size()
+  | IR.GetConst _ -> 3
+  | IR.GcNote _
+  | IR.GcCollect _ ->
+    4
+  | IR.Yield _ -> 3
+  | _ -> 1
+  }
+}
+
+fun terminatorCost(
+  t: IR.Terminator,
+  stack: readonly UnorderedSet<Int>,
+  isIntrinsic: IR.FunId ~> Bool,
+): Int {
+  t match {
+  | IR.Return _
+  | IR.Jump _
+  | IR.Unreachable _ ->
+    0
+  | IR.IntSwitch(_, _, ts)
+  | IR.TypeSwitch(_, _, _, ts) ->
+    2 + ts.size()
+  | IR.StringSwitch(_, _, ts) -> 5 + ts.size()
+  | IR.Invoke(call, _, _) -> instrCost(call, stack, isIntrinsic)
+  | IR.Throw _ -> 3
+  | _ -> 1
+  }
+}
+
+// Blocks from which no `return` is reachable: the paths to a throw or to a
+// call that does not return (invariant_violation, ReactiveEffects). Free in
+// the cost, as their code runs at most once per call.
+fun coldBlocks(f: IR.Function): UnorderedSet<Int> {
+  preds = mutable UnorderedMap<Int, mutable Vector<Int>>[];
+  work = mutable Vector<Int>[];
+  for (b in f.blocks) {
+    for (t in ReactiveVerify.targets(b.terminator)) {
+      preds.getOrAdd(t.id, () -> mutable Vector[]).push(b.id.id)
+    };
+    if (b.terminator is IR.Return _) work.push(b.id.id)
+  };
+  warm = mutable UnorderedSet<Int>[];
+  while (!work.isEmpty()) {
+    id = work.pop();
+    if (warm.contains(id)) continue;
+    warm.insert(id);
+    preds.maybeGet(id).each(ps -> work.extend(ps))
+  };
+  cold = mutable UnorderedSet<Int>[];
+  for (b in f.blocks) if (!warm.contains(b.id.id)) cold.insert(b.id.id);
+  cold.chill()
+}
+
+fun takesClosure(f: IR.Function): Bool {
+  f.params.any(p -> p.ty.cls.genericName().startsWith("<builtin>.Closure"))
+}
+
+fun returnCount(f: IR.Function): Int {
+  f.blocks.foldl(
+    (n, b) ->
+      b.terminator match {
+      | IR.Return _ -> n + 1
+      | _ -> n
+      },
+    0,
+  )
+}
+
+// Constructs inlining does not handle: the frame of the function itself
+// (generators, landing pads that rethrow to their own caller).
+fun hasFrameInstr(f: IR.Function): Bool {
+  f.blocks.any(b ->
+    b.instrs.any(i ->
+      i match {
+      | IR.Yield _
+      | IR.GcNote _
+      | IR.GcCollect _
+      | IR.Spill _
+      | IR.Reload _ ->
+        true
+      | _ -> false
+      }
+    ) ||
+      b.terminator match {
+      | IR.YieldBreak _ -> true
+      | _ -> false
+      }
+  )
+}
+
+fun canBeInlined(f: IR.Function): Bool {
+  f.kind == IR.KNormal() &&
+    !f.isIntrinsic() &&
+    !f.blocks.isEmpty() &&
+    !hasAnnotation(f, "@no_inline") &&
+    !hasAnnotation(f, "@gc") &&
+    !hasAnnotation(f, "@no_gc") &&
+    returnCount(f) == 1 &&
+    !hasFrameInstr(f)
+}
+
+// What a function contributes to the inlining decisions, from its body
+// before inlining: an edit that keeps it changes no decision.
+// `base`: the cost of its warm blocks (not coldBlocks) without the direct
+// calls that may be inlined; `calls`: those calls (warm direct calls that
+// return), with their cost when not inlined.
+class CostSummary(
+  id: String,
+  candidate: Bool,
+  always: Bool,
+  closure: Bool,
+  loops: Bool,
+  params: Int,
+  base: Int,
+  calls: Array<(String, Int)>,
+)
+
+class CostSummaryFile(value: CostSummary) extends SKStore.File
+
+class InlinablesFile(values: Array<String>) extends SKStore.File
+
+fun summarizeCost(f: IR.Function, isIntrinsic: IR.FunId ~> Bool): CostSummary {
+  id = f.id.toString();
+  if (!canBeInlined(f)) {
+    return CostSummary(id, false, false, false, false, 0, 0, Array[])
+  };
+  stack = mutable UnorderedSet<Int>[];
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      i match {
+      | IR.NewObject(r, _, _, true) -> stack.insert(r.id)
+      | _ -> void
+      }
+    }
+  };
+  cold = coldBlocks(f);
+  base = 0;
+  calls = mutable Vector<(String, Int)>[];
+  for (b in f.blocks) {
+    if (cold.contains(b.id.id)) continue;
+    for (i in b.instrs) {
+      c = instrCost(i, stack, isIntrinsic);
+      i match {
+      | IR.Call(_, IR.Direct(callee), _, true) if (!isIntrinsic(callee)) ->
+        calls.push((callee.toString(), c))
+      | _ -> !base = base + c
+      }
+    };
+    !base = base + terminatorCost(b.terminator, stack, isIntrinsic)
+  };
+  CostSummary(
+    id,
+    true,
+    hasAnnotation(f, "@always_inline"),
+    takesClosure(f),
+    !ReactiveAlloc.loopBlocks(f).isEmpty(),
+    f.params.size(),
+    base,
+    calls.toArray(),
+  )
+}
+
+// The inlinable functions, decided on their bodies after their own
+// inlining, as src/inline.sk: callees first (strongly connected components
+// of the direct calls), a call inlined costing the body of its callee
+// instead of the call, and the loops of the inlined callees counting.
+// Inside a recursive component, nothing is inlined (ReactiveInline.graph).
+fun inlinables(summaries: Array<CostSummary>): Array<String> {
+  ids = mutable UnorderedMap<String, Int>[];
+  summaries.eachWithIndex((i, s) -> ids.set(s.id, i));
+  calleesOf = summaries.map(s -> s.calls.filterMap(c -> ids.maybeGet(c.i0)));
+  // Cost of the inlined body (without the credit of the parameters),
+  // Int::max when over any limit; loops once inlined; inlinable.
+  body = Array::mfill(summaries.size(), Int::max);
+  loops = Array::mfill(summaries.size(), false);
+  inlinable = Array::mfill(summaries.size(), false);
+  add = (a: Int, b: Int) ->
+    if (a == Int::max || b == Int::max) Int::max else a + b;
+  for (scc in ReactiveAlloc.stronglyConnected(
+    Array::fillBy(summaries.size(), i -> i),
+    i -> calleesOf[i],
+  )) {
+    members = scc.collect(Set);
+    for (i in scc) {
+      s = summaries[i];
+      if (!s.candidate) continue;
+      limit = if (s.closure) kClosureLimit else kLimit;
+      total = s.base;
+      looping = s.loops;
+      for ((name, fallback) in s.calls) {
+        cost = ids.maybeGet(name) match {
+        | Some(j) if (!members.contains(j) && inlinable[j]) ->
+          if (loops[j]) !looping = true;
+          body[j]
+        | _ -> fallback
+        };
+        !total = add(total, cost);
+        if (total > limit + s.params) !total = Int::max
+      };
+      loops.set(i, looping);
+      body.set(i, total);
+      inlinable.set(
+        i,
+        s.always ||
+          (total != Int::max &&
+            total - s.params <= limit &&
+            (s.closure || !looping)),
+      )
+    }
+  };
+  summaries.filterMap(s -> {
+    i = ids[s.id];
+    if (inlinable[i]) Some(s.id) else None()
+  })
+}
+
+/*****************************************************************************/
+/* Inlining one function. */
+/*****************************************************************************/
+
+fun maxValue(f: IR.Function): Int {
+  n = 0;
+  for (p in f.params) !n = max(n, p.value.id + 1);
+  for (b in f.blocks) {
+    instrs = b.terminator match {
+    | IR.Invoke(call, _, _) -> b.instrs.concat(Array[call])
+    | _ -> b.instrs
+    };
+    for (i in instrs) {
+      for (v in ReactiveVerify.definedValues(i)) !n = max(n, v.id + 1)
+    }
+  };
+  n
+}
+
+fun maxBlock(f: IR.Function): Int {
+  f.blocks.foldl((n, b) -> max(n, b.id.id + 1), 0)
+}
+
+// Renames the values and blocks of an inlined body.
+class Renaming(
+  values: UnorderedMap<Int, IR.ValueId>,
+  valueBase: Int,
+  blockBase: Int,
+) {
+  fun v(x: IR.ValueId): IR.ValueId {
+    this.values.maybeGet(x.id) match {
+    | Some(y) -> y
+    | None() -> IR.ValueId(this.valueBase + x.id)
+    }
+  }
+
+  fun b(x: IR.BlockId): IR.BlockId {
+    IR.BlockId(this.blockBase + x.id)
+  }
+
+  fun vs(xs: Array<IR.ValueId>): Array<IR.ValueId> {
+    xs.map(x -> this.v(x))
+  }
+
+  fun instr(i: IR.Instr): IR.Instr {
+    v = (x: IR.ValueId) -> this.v(x);
+    vs = (xs: Array<IR.ValueId>) -> this.vs(xs);
+    i match {
+    | IR.Const(r, c) -> IR.Const(v(r), c)
+    | IR.Call(rs, callee, args, returns) ->
+      IR.Call(rs.map(p -> (v(p.i0), p.i1)), callee, vs(args), returns)
+    | IR.NewObject(r, ty, args, onStack) ->
+      IR.NewObject(v(r), ty, vs(args), onStack)
+    | IR.NewArray(r, ty, args, count) -> IR.NewArray(v(r), ty, vs(args), count)
+    | IR.GetField(r, ty, obj, field) -> IR.GetField(v(r), ty, v(obj), field)
+    | IR.SetField(obj, field, x) -> IR.SetField(v(obj), field, v(x))
+    | IR.With(r, ty, obj, fields) ->
+      IR.With(v(r), ty, v(obj), fields.map(p -> (p.i0, v(p.i1))))
+    | IR.GetConst(r, ty, name, index) -> IR.GetConst(v(r), ty, name, index)
+    | IR.Cast(r, ty, x) -> IR.Cast(v(r), ty, v(x))
+    | IR.Freeze(r, ty, x) -> IR.Freeze(v(r), ty, v(x))
+    | IR.ZeroExtend(r, ty, x) -> IR.ZeroExtend(v(r), ty, v(x))
+    | IR.Reinterpret(r, ty, x) -> IR.Reinterpret(v(r), ty, v(x))
+    | IR.IntNe(r, a, b) -> IR.IntNe(v(r), v(a), v(b))
+    | IR.LandingPad(r) -> IR.LandingPad(v(r))
+    | IR.DebugValue(name, t, xs, paths, byRef, scope) ->
+      IR.DebugValue(name, t, vs(xs), paths, byRef, scope)
+    | IR.Yield _
+    | IR.GcNote _
+    | IR.GcCollect _
+    | IR.Spill _
+    | IR.Reload _ ->
+      invariant_violation(`Cannot inline ${i}`)
+    }
+  }
+
+  fun terminator(t: IR.Terminator, exit: IR.BlockId): IR.Terminator {
+    v = (x: IR.ValueId) -> this.v(x);
+    b = (x: IR.BlockId) -> this.b(x);
+    t match {
+    | IR.Return _ -> IR.Jump(exit)
+    | IR.Jump(x) -> IR.Jump(b(x))
+    | IR.If(p, x, y) -> IR.If(v(p), b(x), b(y))
+    | IR.IntSwitch(x, cs, ts) -> IR.IntSwitch(v(x), cs, ts.map(b))
+    | IR.StringSwitch(x, cs, ts) -> IR.StringSwitch(v(x), cs, ts.map(b))
+    | IR.TypeSwitch(x, cs, fs, ts) -> IR.TypeSwitch(v(x), cs, fs, ts.map(b))
+    | IR.Invoke(call, n, l) -> IR.Invoke(this.instr(call), b(n), b(l))
+    | IR.Throw(x) -> IR.Throw(v(x))
+    | IR.Unreachable(why) -> IR.Unreachable(why)
+    | IR.YieldBreak _ -> invariant_violation(`Cannot inline ${t}`)
+    }
+  }
+}
+
+// One block being built.
+mutable class Pending(
+  id: IR.BlockId,
+  name: String,
+  instrs: mutable Vector<IR.Instr>,
+  positions: mutable Vector<FileRange>,
+  scopes: mutable Vector<Int>,
+) {
+  static fun start(id: IR.BlockId, name: String): mutable Pending {
+    mutable Pending(
+      id,
+      name,
+      mutable Vector[],
+      mutable Vector[],
+      mutable Vector[],
+    )
+  }
+
+  mutable fun push(i: IR.Instr, pos: FileRange, scope: Int): void {
+    this.instrs.push(i);
+    this.positions.push(pos);
+    this.scopes.push(scope)
+  }
+
+  readonly fun finish(t: IR.Terminator, pos: FileRange, scope: Int): IR.Block {
+    IR.Block(
+      this.id,
+      this.name,
+      this.instrs.toArray(),
+      this.positions.toArray(),
+      t,
+      pos,
+      this.scopes.toArray(),
+      scope,
+    )
+  }
+}
+
+// `f` with its direct calls of inlinable callees replaced by their bodies.
+// `callee(id)` gives the body to inline, or None.
+fun inlineCalls(f: IR.Function, callee: IR.FunId -> ?IR.Function): IR.Function {
+  nextValue = maxValue(f);
+  nextBlock = maxBlock(f);
+  out = mutable Vector<IR.Block>[];
+  changed = false;
+  for (b in f.blocks) {
+    current = Pending::start(b.id, b.name);
+    for ((index, i) in b.instrs.items()) {
+      pos = b.positions[index];
+      scope = b.scopes[index];
+      target = i match {
+      | IR.Call(results, IR.Direct(id), args, true) ->
+        callee(id) match {
+        | Some(g) if (g.params.size() == args.size()) ->
+          Some((results, args, g))
+        | _ -> None()
+        }
+      | _ -> None()
+      };
+      target match {
+      | None() -> current.push(i, pos, scope)
+      | Some((results, args, g)) ->
+        !changed = true;
+        // Parameters become the arguments; results, the returned values.
+        params = mutable UnorderedMap<Int, IR.ValueId>[];
+        for ((k, p) in g.params.items()) {
+          r = IR.ValueId(nextValue);
+          !nextValue = nextValue + 1;
+          current.push(IR.Cast(r, p.ty, args[k]), pos, scope);
+          params.set(p.value.id, r)
+        };
+        rename = Renaming(params.chill(), nextValue, nextBlock);
+        !nextValue = nextValue + maxValue(g);
+        !nextBlock = nextBlock + maxBlock(g);
+        exit = IR.BlockId(nextBlock);
+        !nextBlock = nextBlock + 1;
+        returned = g.blocks.filterMap(gb ->
+          gb.terminator match {
+          | IR.Return(vs) -> Some(rename.vs(vs))
+          | _ -> None()
+          }
+        )[0];
+        entry = rename.b(g.blocks[0].id);
+        out.push(current.finish(IR.Jump(entry), pos, scope));
+        for (gb in g.blocks) {
+          inlined = Pending::start(rename.b(gb.id), gb.name);
+          for (gi in gb.instrs) {
+            gi match {
+            // The callee's variables are not described (see above).
+            | IR.DebugValue _ -> void
+            | _ -> inlined.push(rename.instr(gi), pos, scope)
+            }
+          };
+          out.push(
+            inlined.finish(rename.terminator(gb.terminator, exit), pos, scope),
+          )
+        };
+        !current = Pending::start(exit, "inline_exit");
+        for ((k, r) in results.items()) {
+          current.push(IR.Cast(r.i0, r.i1, returned[k]), pos, scope)
+        }
+      }
+    };
+    out.push(current.finish(b.terminator, b.terminatorPos, b.terminatorScope))
+  };
+  if (!changed) f else f with {blocks => out.toArray()}
+}
+
+/*****************************************************************************/
+/* Devirtualization after inlining. */
+/*****************************************************************************/
+
+// Concrete class of a value, when statically known: either from its
+// construction (`NewObject`, `NewArray`), or from the static type of a
+// parameter, call result, field load, `With`, `GetConst` or downcast when
+// that type is a concrete (final) class — tracked through casts, freezes
+// and the boxes of local variables. A box is a stack object only read and
+// written through its field `value`; its class is known when every value
+// stored in it, by its construction or by a write, has that one class. A
+// box built with a zero placeholder is never read before a write (definite
+// assignment): the placeholder is not a value of the box.
+class ClassesOf(
+  defs: UnorderedMap<Int, IR.Instr>,
+  // Static types of values whose type is a concrete class (parameters,
+  // arrays, call results, field loads, With, GetConst, concrete casts).
+  knownTypes: UnorderedMap<Int, IR.ClassId>,
+  boxWrites: UnorderedMap<Int, Array<IR.ValueId>>,
+) {
+  static fun make(f: IR.Function, isConcrete: IR.ClassId -> Bool): ClassesOf {
+    defs = mutable UnorderedMap<Int, IR.Instr>[];
+    knownTypes = mutable UnorderedMap<Int, IR.ClassId>[];
+    zeros = mutable UnorderedSet<Int>[];
+    boxes = mutable UnorderedSet<Int>[];
+    escaped = mutable UnorderedSet<Int>[];
+    writes = mutable UnorderedMap<Int, mutable Vector<IR.ValueId>>[];
+    for (p in f.params) {
+      if (isConcrete(p.ty.cls)) knownTypes.set(p.value.id, p.ty.cls)
+    };
+    for (b in f.blocks) {
+      for (i in b.instrs) {
+        i match {
+        | IR.Const(r, IR.CZero _) -> zeros.insert(r.id)
+        | _ -> void
+        }
+      }
+    };
+    for (b in f.blocks) {
+      instrs = b.terminator match {
+      | IR.Invoke(call, _, _) -> b.instrs.concat(Array[call])
+      | _ -> b.instrs
+      };
+      for (i in instrs) {
+        i match {
+        | IR.NewObject(r, _, args, true) ->
+          boxes.insert(r.id);
+          defs.set(r.id, i);
+          w = writes.getOrAdd(r.id, () -> mutable Vector[]);
+          for (a in args) if (!zeros.contains(a.id)) w.push(a)
+        | IR.NewObject(r, _, _, false)
+        | IR.Freeze(r, _, _) ->
+          defs.set(r.id, i)
+        | IR.Cast(r, ty, _) ->
+          defs.set(r.id, i);
+          if (isConcrete(ty.cls)) knownTypes.set(r.id, ty.cls)
+        | IR.NewArray(r, ty, _, _) -> knownTypes.set(r.id, ty.cls)
+        | IR.With(r, ty, _, _)
+        | IR.GetConst(r, ty, _, _) ->
+          if (isConcrete(ty.cls)) knownTypes.set(r.id, ty.cls)
+        | IR.GetField(r, ty, _, _) ->
+          defs.set(r.id, i);
+          if (isConcrete(ty.cls)) knownTypes.set(r.id, ty.cls)
+        | IR.Call(results, target, _, _) ->
+          isUnsafeCast = target match {
+          | IR.Direct(id) -> id.name == "Unsafe.unsafeGenericCast"
+          | _ -> false
+          };
+          if (!isUnsafeCast) {
+            for ((r, ty) in results) {
+              if (isConcrete(ty.cls)) knownTypes.set(r.id, ty.cls)
+            }
+          }
+        | _ -> void
+        };
+        // A box used otherwise than through `value` (passed to a call,
+        // stored...) may be written elsewhere: its class is not known.
+        i match {
+        | IR.GetField(_, _, _, field) if (field == "value") -> void
+        | IR.SetField(obj, field, v) if (field == "value") ->
+          writes.getOrAdd(obj.id, () -> mutable Vector[]).push(v);
+          escaped.insert(v.id)
+        | IR.DebugValue _
+        | IR.NewObject(_, _, _, true) ->
+          void
+        | _ -> for (v in ReactiveVerify.usedValues(i)) escaped.insert(v.id)
+        }
+      };
+      b.terminator match {
+      | IR.Invoke _ -> void
+      | t -> for (v in ReactiveVerify.terminatorValues(t)) escaped.insert(v.id)
+      }
+    };
+    boxWrites = mutable UnorderedMap<Int, Array<IR.ValueId>>[];
+    for ((box, ws) in writes.items()) {
+      if (boxes.contains(box) && !escaped.contains(box)) {
+        boxWrites.set(box, ws.toArray())
+      }
+    };
+    ClassesOf(defs.chill(), knownTypes.chill(), boxWrites.chill())
+  }
+
+  fun classOf(v: IR.ValueId, depth: Int = 0): ?IR.ClassId {
+    // Bounded: box writes may come from reads of the same box (loops).
+    if (depth > 32) return None();
+    this.defs.maybeGet(v.id) match {
+    | Some(IR.NewObject(_, ty, _, false)) -> Some(ty.cls)
+    | Some(IR.Cast(_, _, x)) ->
+      // Follow through upcasts (e.g. Array<String> -> Sequence<String>);
+      // if `x` is unknown, a concrete cast target (downcast) also fixes it.
+      this.classOf(x, depth + 1) match {
+      | some @ Some _ -> some
+      | None() -> this.knownTypes.maybeGet(v.id)
+      }
+    | Some(IR.Freeze(_, _, x)) -> this.classOf(x, depth + 1)
+    | Some(IR.GetField(_, _, obj, field)) if (field == "value") ->
+      this.boxWrites.maybeGet(obj.id) match {
+      | None() -> this.knownTypes.maybeGet(v.id)
+      | Some(ws) ->
+        known = ws.map(w -> this.classOf(w, depth + 1));
+        if (ws.isEmpty() || known.any(c -> c.isNone())) {
+          this.knownTypes.maybeGet(v.id)
+        } else {
+          first = known[0].fromSome();
+          if (known.all(c -> c.fromSome() == first)) Some(first) else {
+            this.knownTypes.maybeGet(v.id)
+          }
+        }
+      }
+    | _ -> this.knownTypes.maybeGet(v.id)
+    }
+  }
+}
+
+// `f` with the virtual calls on a receiver of a known class made direct;
+// `target(class, selector, resultScalars)` is the method table of the class
+// (returning `None()` when the target's scalar return shape differs, e.g. an
+// override returning `_`). Returns the function and the targets of the new
+// direct calls.
+fun devirtualize(
+  f: IR.Function,
+  isConcrete: IR.ClassId -> Bool,
+  target: (IR.ClassId, String, Array<IR.Scalar>) -> ?IR.FunId,
+): (IR.Function, Array<IR.FunId>) {
+  classes = ClassesOf::make(f, isConcrete);
+  made = mutable Vector<IR.FunId>[];
+  direct = (i: IR.Instr) ->
+    i match {
+    | IR.Call(results, IR.Virtual(method, targs), args, returns) ->
+      found = classes.classOf(args[0]) match {
+      | Some(cls) ->
+        target(
+          cls,
+          ReactiveModel.selector(method, targs),
+          results.map(r -> ReactiveLayout.scalarOf(r.i1)),
+        )
+      | None() -> None()
+      };
+      found match {
+      | Some(id) ->
+        made.push(id);
+        IR.Call(results, IR.Direct(id), args, returns)
+      | None() -> i
+      }
+    | _ -> i
+    };
+  blocks = f.blocks.map(b ->
+    b with {
+      instrs => b.instrs.map(direct),
+      terminator => b.terminator match {
+      | IR.Invoke(call, n, l) -> IR.Invoke(direct(call), n, l)
+      | t -> t
+      },
+    }
+  );
+  if (made.isEmpty()) (f, Array[]) else (f with {blocks}, made.toArray())
+}
+
+/*****************************************************************************/
+/* Graph. */
+/*****************************************************************************/
+
+fun directCallees(f: IR.Function): Array<String> {
+  out = mutable Set<String>[];
+  for (b in f.blocks) {
+    instrs = b.terminator match {
+    | IR.Invoke(call, _, _) -> b.instrs.concat(Array[call])
+    | _ -> b.instrs
+    };
+    for (i in instrs) {
+      ReactiveVerify.directCallee(i).each(id -> out.insert(id.toString()))
+    }
+  };
+  out.collect(Array)
+}
+
+// The members of the recursive components of the call graph, with the
+// smallest member of their component.
+fun components(calls: Array<(String, Array<String>)>): Array<(String, String)> {
+  ids = mutable UnorderedMap<String, Int>[];
+  calls.eachWithIndex((i, c) -> ids.set(c.i0, i));
+  next = (i: Int) -> calls[i].i1.filterMap(ids.maybeGet);
+  out = mutable Vector<(String, String)>[];
+  for (scc in ReactiveAlloc.stronglyConnected(
+    Array::fillBy(calls.size(), i -> i),
+    next,
+  )) {
+    if (scc.size() > 1) {
+      names = scc.map(i -> calls[i].i0);
+      rep = names.sorted()[0];
+      for (n in names) out.push((n, rep))
+    }
+  };
+  out.toArray()
+}
+
+// Input: the configuration, the reachability result, the specialized
+// functions and the method tables.
+// Output: the functions, with their inlinable callees inlined and their
+// virtual calls on receivers of a known class made direct.
+fun graph(
+  context: mutable SKStore.Context,
+  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
+  reachRev: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+  dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
+): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
+  dir = ReactiveModel.dirName;
+  enabled = config.map(
+    SKStore.IID::keyType,
+    EnabledFile::type,
+    context,
+    dir("inline", "enabled"),
+    (_context, writer, key, values) ~> {
+      c = values.first.value;
+      writer.set(key, EnabledFile(c.optLevel > 0 && c.optConfig.inline != 0))
+    },
+  );
+  isEnabled = (context: mutable SKStore.Context) ~>
+    enabled.maybeGet(context, SKStore.IID(0)).map(e -> e.value).default(false);
+  // Skip indexing bodies, calls, costs, and SCCs when inlining is disabled
+  // (e.g. `-O0`): saves both edit time and persistent state.
+  byId = functions.map(
+    BodyKey::keyType,
+    IR.FunctionFile::type,
+    context,
+    dir("inline", "byId"),
+    (context, writer, _key, values) ~> {
+      if (!isEnabled(context)) return void;
+      f = values.first.value;
+      writer.set(BodyKey(f.id.toString()), IR.FunctionFile(f))
+    },
+  );
+  calls = byId.map(
+    BodyKey::keyType,
+    CallsFile::type,
+    context,
+    dir("inline", "calls"),
+    (_context, writer, key, values) ~>
+      writer.set(key, CallsFile(directCallees(values.first.value)))
+    ,
+  );
+  // One node reads every callee list; its rows only change when the
+  // recursive components do.
+  all = reachRev.map(
+    SKStore.IID::keyType,
+    ComponentsFile::type,
+    context,
+    dir("inline", "components"),
+    (context, writer, key, _values) ~> {
+      if (!isEnabled(context)) return void;
+      edges = mutable Vector<(String, Array<String>)>[];
+      for ((k, files) in calls.items(context)) {
+        for (f in files) edges.push((k.value, f.callees))
+      };
+      writer.set(key, ComponentsFile(components(edges.toArray())))
+    },
+  );
+  component = all.map(
+    BodyKey::keyType,
+    ComponentFile::type,
+    context,
+    dir("inline", "component"),
+    (_context, writer, _key, values) ~> {
+      for ((f, rep) in values.first.values) {
+        writer.set(BodyKey(f), ComponentFile(rep))
+      }
+    },
+  );
+  // Intermediate eager directories cut the dependencies: an eager row only
+  // dirties its readers when its value changes, a lazy one always does.
+  // intrinsics: natives expanded in place; an edit of a body never changes
+  // it.
+  intrinsics = byId.map(
+    BodyKey::keyType,
+    IntrinsicFile::type,
+    context,
+    dir("inline", "intrinsics"),
+    (_context, writer, key, values) ~> {
+      f = values.first.value;
+      if (f.isIntrinsic()) {
+        writer.set(key, IntrinsicFile())
+      }
+    },
+  );
+  // costs: what each body contributes to the decisions, reading only which
+  // callees are intrinsics. An edit that keeps it changes no decision.
+  costs = byId.map(
+    BodyKey::keyType,
+    CostSummaryFile::type,
+    context,
+    dir("inline", "costs"),
+    (context, writer, key, values) ~> {
+      f = values.first.value;
+      expanded = directCallees(f)
+        .filter(name -> intrinsics.maybeGet(context, BodyKey(name)).isSome())
+        .collect(Set);
+      writer.set(
+        key,
+        CostSummaryFile(
+          summarizeCost(f, id ~> expanded.contains(id.toString())),
+        ),
+      )
+    },
+  );
+  // One node decides for every function, on its body after its own
+  // inlining (inlinables); its rows only change when a decision does.
+  decisions = reachRev.map(
+    SKStore.IID::keyType,
+    InlinablesFile::type,
+    context,
+    dir("inline", "decisions"),
+    (context, writer, key, _values) ~> {
+      if (!isEnabled(context)) return void;
+      summaries = mutable Vector<CostSummary>[];
+      for ((_, files) in costs.items(context)) {
+        for (f in files) summaries.push(f.value)
+      };
+      writer.set(key, InlinablesFile(inlinables(summaries.toArray())))
+    },
+  );
+  inlinable = decisions.map(
+    BodyKey::keyType,
+    InlinableFile::type,
+    context,
+    dir("inline", "inlinable"),
+    (_context, writer, _key, values) ~> {
+      for (name in values.first.values) {
+        writer.set(BodyKey(name), InlinableFile())
+      }
+    },
+  );
+  inlineBody = (
+    context: mutable SKStore.Context,
+    f: IR.Function,
+    inlined: SKStore.LHandle<BodyKey, IR.FunctionFile>,
+  ) ~> {
+    if (f.kind != IR.KNormal() || f.blocks.isEmpty()) return f;
+    key = BodyKey(f.id.toString());
+    own = component.maybeGet(context, key).map(c -> c.value);
+    callee = (id: IR.FunId) -> {
+      name = id.toString();
+      if (name == key.value) return None();
+      calleeKey = BodyKey(name);
+      if (
+        own.isSome() &&
+        component.maybeGet(context, calleeKey).map(c -> c.value) == own
+      ) {
+        return None()
+      };
+      if (inlinable.maybeGet(context, calleeKey).isNone()) return None();
+      Some(inlined.get(context, calleeKey).value)
+    };
+    inlineCalls(f, callee)
+  };
+  // Only `inlinable` (small) callees are ever queried through `inlined`:
+  // non-inlinable callers inline directly in `inline/functions` so large
+  // bodies are never duplicated into this LazyDir cache.
+  inlined = SKStore.LHandle::create(
+    BodyKey::keyType,
+    IR.FunctionFile::type,
+    context,
+    dir("inline", "inlined"),
+    (context, self, key) ~>
+      Array[
+        IR.FunctionFile(
+          inlineBody(context, byId.get(context, key).value, self),
+        ),
+      ]
+    ,
+  );
+  functions.map(
+    ReactiveModel.InstanceKey::keyType,
+    IR.FunctionFile::type,
+    context,
+    dir("inline", "functions"),
+    (context, writer, key, values) ~> {
+      f = values.first.value;
+      if (!enabled.get(context, SKStore.IID(0)).value) {
+        writer.set(key, IR.FunctionFile(f))
+      } else {
+        body = inlineBody(context, f, inlined);
+        writer.set(
+          key,
+          IR.FunctionFile(
+            computeDevirtualized(
+              context,
+              body,
+              inlined,
+              inlinable,
+              component,
+              dispatch,
+            ),
+          ),
+        )
+      }
+    },
+  )
+}
+
+// The rounds of devirtualization after inlining (each may expose a new
+// receiver: an inlined `values()` builds the iterator of the next `next`).
+const kDevirtualizationRounds: Int = 2;
+
+// A function after inlining (`f`), with its virtual calls on receivers of a
+// known class made direct, and the inlinable new targets inlined. Reads the
+// inlined bodies of the first level only, never this one: no cycle, even
+// when a devirtualized call closes a recursion.
+fun computeDevirtualized(
+  context: mutable SKStore.Context,
+  f: IR.Function,
+  inlined: SKStore.LHandle<BodyKey, IR.FunctionFile>,
+  inlinable: SKStore.EHandle<BodyKey, InlinableFile>,
+  component: SKStore.EHandle<BodyKey, ComponentFile>,
+  dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
+): IR.Function {
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty()) return f;
+  key = BodyKey(f.id.toString());
+  own = component.maybeGet(context, key).map(c -> c.value);
+  tables = mutable UnorderedMap<String, UnorderedMap<String, IR.FunId>>[];
+  concreteCache = mutable UnorderedMap<String, Bool>[];
+  isConcrete = (cls: IR.ClassId) ->
+    concreteCache.getOrAdd(cls.value, () ->
+      dispatch
+        .maybeGet(context, ReactiveModel.ClassKey::create(cls.typ))
+        .isSome()
+    );
+  target = (
+    cls: IR.ClassId,
+    selector: String,
+    expectedReturns: Array<IR.Scalar>,
+  ) -> {
+    table = tables.maybeGet(cls.value) match {
+    | Some(t) -> t
+    | None() ->
+      t = mutable UnorderedMap<String, IR.FunId>[];
+      dispatch
+        .maybeGet(context, ReactiveModel.ClassKey::create(cls.typ))
+        .each(d ->
+          for (e in d.entries) {
+            t.set(e.selector, IR.FunId::fromInstance(e.target))
+          }
+        );
+      tables.set(cls.value, t.chill());
+      t.chill()
+    };
+    table.maybeGet(selector) match {
+    | Some(id) ->
+      callee = inlined.get(context, BodyKey(id.toString())).value;
+      if (callee.returnType.map(ReactiveLayout.scalarOf) == expectedReturns) {
+        Some(id)
+      } else {
+        None()
+      }
+    | None() -> None()
+    }
+  };
+  result = f;
+  for (_ in Range(0, kDevirtualizationRounds)) {
+    (devirtualized, made) = devirtualize(result, isConcrete, target);
+    if (made.isEmpty()) break void;
+    targets = made.map(id -> id.toString()).collect(Set);
+    !result = inlineCalls(devirtualized, id -> {
+      name = id.toString();
+      calleeKey = BodyKey(name);
+      if (
+        !targets.contains(name) ||
+        name == key.value ||
+        inlinable.maybeGet(context, calleeKey).isNone() ||
+        (own.isSome() &&
+          component.maybeGet(context, calleeKey).map(c -> c.value) == own)
+      ) {
+        None()
+      } else {
+        Some(inlined.get(context, calleeKey).value)
+      }
+    })
+  };
+  result
+}
+
+module end;

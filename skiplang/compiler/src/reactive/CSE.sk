@@ -1,0 +1,292 @@
+/**
+ * Common subexpression elimination of calls (src/peephole.sk, canCSECall).
+ *
+ * As in the existing optimizer, a call can reuse the results of an earlier
+ * identical call that dominates it when the callee is tracked and not
+ * @debug, and its arguments and results are deeply frozen: the two calls
+ * return the same values, and the only possible effect, a throw, already
+ * happened at the first call. Natives with effects are @debug (print_raw,
+ * exit) or untracked (read_line, system). Constant reads (GetConst) are
+ * reused the same way: a constant never changes.
+ *
+ * Only direct calls that return, of functions that are not intrinsics (the
+ * emission expands those into LLVM instructions, which LLVM eliminates by
+ * itself), as plain instructions: an invoke is neither reused nor
+ * replaced. Arguments are compared through the casts and freezes the
+ * inliner adds for parameters, and constants by value.
+ *
+ * Local to each function, after inlining and devirtualization: a dominator
+ * tree walk with a scoped table of the available calls. A reused call
+ * becomes casts of the earlier results, which LLVM folds. Which functions
+ * can be reused is an intermediate eager directory (`pure`): a function's
+ * row only changes with its annotations or its tracking. At -O1 and above.
+ */
+
+module alias IR = ReactiveIR;
+
+module ReactiveCSE;
+
+class PureFile() extends SKStore.File
+
+class EnabledFile(value: Bool) extends SKStore.File
+
+fun isPure(f: IR.Function): Bool {
+  f.isTracked &&
+    (f.kind == IR.KNormal() || f.kind == IR.KNative()) &&
+    !f.isIntrinsic() &&
+    !ReactiveAlloc.hasAnnotation(f, "@debug")
+}
+
+fun deepFrozen(ty: IR.Ty): Bool {
+  ty.mutability == DeepFrozen()
+}
+
+// Immediate dominators of the blocks of `f` (indices into f.blocks), by
+// the iterative algorithm of Cooper, Harvey and Kennedy on the reverse
+// postorder. Unreachable blocks have none.
+fun dominatorChildren(f: IR.Function): Array<Array<Int>> {
+  n = f.blocks.size();
+  index = mutable UnorderedMap<Int, Int>[];
+  f.blocks.eachWithIndex((i, b) -> index.set(b.id.id, i));
+  succs = f.blocks.map(b ->
+    ReactiveVerify.targets(b.terminator).filterMap(t -> index.maybeGet(t.id))
+  );
+  // Reverse postorder, iterative.
+  order = mutable Vector<Int>[];
+  seen = Array::mfill(n, false);
+  work = mutable Vector[(0, 0)];
+  seen.set(0, true);
+  while (!work.isEmpty()) {
+    (b, k) = work.pop();
+    if (k < succs[b].size()) {
+      work.push((b, k + 1));
+      s = succs[b][k];
+      if (!seen[s]) {
+        seen.set(s, true);
+        work.push((s, 0))
+      }
+    } else {
+      order.push(b)
+    }
+  };
+  rpo = order.toArray().reversed().collect(Array);
+  rank = Array::mfill(n, -1);
+  rpo.eachWithIndex((i, b) -> rank.set(b, i));
+  preds = Array::mfillBy(n, _ -> mutable Vector<Int>[]);
+  for (b in rpo) for (s in succs[b]) preds[s].push(b);
+  idom = Array::mfill(n, -1);
+  idom.set(0, 0);
+  intersect = (a0: Int, b0: Int) -> {
+    a = a0;
+    b = b0;
+    while (a != b) {
+      while (rank[a] > rank[b]) {
+        !a = idom[a]
+      };
+      while (rank[b] > rank[a]) {
+        !b = idom[b]
+      }
+    };
+    a
+  };
+  changed = true;
+  while (changed) {
+    !changed = false;
+    for (b in rpo) {
+      if (b == 0) continue;
+      newIdom = -1;
+      for (p in preds[b]) {
+        if (idom[p] == -1) continue;
+        !newIdom = if (newIdom == -1) p else {
+          intersect(p, newIdom)
+        }
+      };
+      if (newIdom != idom[b]) {
+        idom.set(b, newIdom);
+        !changed = true
+      }
+    }
+  };
+  dominated = Array::mfillBy(n, _ -> mutable Vector<Int>[]);
+  for (b in rpo) if (b != 0 && idom[b] != -1) dominated[idom[b]].push(b);
+  dominated.map(c -> c.toArray()).collect(Array)
+}
+
+// The values of a function: their definitions and types.
+class Values(
+  defs: UnorderedMap<Int, IR.Instr>,
+  types: UnorderedMap<Int, IR.Ty>,
+) {
+  static fun make(f: IR.Function): Values {
+    defs = mutable UnorderedMap<Int, IR.Instr>[];
+    types = mutable UnorderedMap<Int, IR.Ty>[];
+    for (p in f.params) types.set(p.value.id, p.ty);
+    for (b in f.blocks) {
+      for (i in b.instrs) {
+        for (v in ReactiveVerify.definedValues(i)) defs.set(v.id, i);
+        for ((v, ty) in ReactiveGC.definitions(i)) types.set(v.id, ty)
+      }
+    };
+    Values(defs.chill(), types.chill())
+  }
+
+  // The value a cast or a freeze stands for; constants by value.
+  fun key(v0: IR.ValueId): String {
+    v = v0;
+    loop {
+      this.defs.maybeGet(v.id) match {
+      | Some(IR.Cast(_, _, x))
+      | Some(IR.Freeze(_, _, x)) ->
+        !v = x
+      | Some(IR.Const(_, c)) ->
+        break c match {
+        | IR.CString(s) -> `kS${s.utf8().size()}:${s}`
+        | IR.CFloat(f) -> `kF${f.toBits()}`
+        | _ -> `k${c.toString()}`
+        }
+      | _ -> break v.toString()
+      }
+    }
+  }
+
+  fun isFrozen(v: IR.ValueId): Bool {
+    this.defs.maybeGet(v.id) match {
+    | Some(IR.Const _) -> true
+    | _ -> this.types.maybeGet(v.id).map(deepFrozen).default(false)
+    }
+  }
+
+  // The key of a call or constant read that can be reused.
+  fun reusable(i: IR.Instr, pure: IR.FunId -> Bool): ?String {
+    i match {
+    | IR.Call(results, IR.Direct(id), args, true) ->
+      if (
+        !results.isEmpty() &&
+        results.all(r -> deepFrozen(r.i1)) &&
+        args.all(a -> this.isFrozen(a)) &&
+        pure(id)
+      ) {
+        Some(`${id}(${args.map(a -> this.key(a)).join(", ")})`)
+      } else {
+        None()
+      }
+    | IR.GetConst(_, _, name, index) -> Some(`const ${name}[${index}]`)
+    | _ -> None()
+    }
+  }
+}
+
+fun resultsOf(i: IR.Instr): Array<(IR.ValueId, IR.Ty)> {
+  i match {
+  | IR.Call(results, _, _, _) -> results
+  | IR.GetConst(r, ty, _, _) -> Array[(r, ty)]
+  | _ -> invariant_violation(`No results: ${i}`)
+  }
+}
+
+// `f` with its redundant calls and constant reads replaced by casts of the
+// earlier results. `pure(id)`: whether calls to `id` can be reused.
+fun eliminate(f: IR.Function, pure: IR.FunId -> Bool): IR.Function {
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty()) return f;
+  values = Values::make(f);
+  dominated = dominatorChildren(f);
+  available = mutable UnorderedMap<String, Array<IR.ValueId>>[];
+  blocks = Array::mfillBy(f.blocks.size(), i -> f.blocks[i]);
+  changed = false;
+  // (block, entering): entering a block adds its calls to the table,
+  // leaving it removes them.
+  work = mutable Vector[(0, true)];
+  added = Array::mfillBy(f.blocks.size(), _ -> mutable Vector<String>[]);
+  while (!work.isEmpty()) {
+    (bi, entering) = work.pop();
+    if (!entering) {
+      for (k in added[bi]) available.remove(k);
+      continue
+    };
+    work.push((bi, false));
+    b = blocks[bi];
+    instrs = mutable Vector<IR.Instr>[];
+    positions = mutable Vector<FileRange>[];
+    scopes = mutable Vector<Int>[];
+    for ((n, i) in b.instrs.items()) {
+      out = values.reusable(i, pure) match {
+      | None() -> Array[i]
+      | Some(k) ->
+        available.maybeGet(k) match {
+        | Some(previous) ->
+          !changed = true;
+          resultsOf(i).mapWithIndex((r, x) -> IR.Cast(x.i0, x.i1, previous[r]))
+        | None() ->
+          available.set(k, resultsOf(i).map(x -> x.i0));
+          added[bi].push(k);
+          Array[i]
+        }
+      };
+      for (o in out) {
+        instrs.push(o);
+        positions.push(b.positions[n]);
+        scopes.push(b.scopes[n])
+      }
+    };
+    blocks.set(
+      bi,
+      b with {
+        instrs => instrs.toArray(),
+        positions => positions.toArray(),
+        scopes => scopes.toArray(),
+      },
+    );
+    for (c in dominated[bi]) work.push((c, true))
+  };
+  if (!changed) f else f with {blocks => blocks.collect(Array)}
+}
+
+// Input: the configuration and the functions after inlining.
+// Output: the functions with their redundant calls eliminated.
+fun graph(
+  context: mutable SKStore.Context,
+  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
+  functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
+  dir = ReactiveModel.dirName;
+  enabled = config.map(
+    SKStore.IID::keyType,
+    EnabledFile::type,
+    context,
+    dir("cse", "enabled"),
+    (_context, writer, key, values) ~>
+      writer.set(key, EnabledFile(values.first.value.optLevel > 0))
+    ,
+  );
+  pure = functions.map(
+    SKStore.SID::keyType,
+    PureFile::type,
+    context,
+    dir("cse", "pure"),
+    (_context, writer, _key, values) ~> {
+      f = values.first.value;
+      if (isPure(f)) writer.set(SKStore.SID(f.id.toString()), PureFile())
+    },
+  );
+  functions.map(
+    ReactiveModel.InstanceKey::keyType,
+    IR.FunctionFile::type,
+    context,
+    dir("cse", "functions"),
+    (context, writer, key, values) ~> {
+      f = values.first.value;
+      writer.set(
+        key,
+        IR.FunctionFile(
+          if (!enabled.get(context, SKStore.IID(0)).value) f else {
+            eliminate(f, id ->
+              pure.maybeGet(context, SKStore.SID(id.toString())).isSome()
+            )
+          },
+        ),
+      )
+    },
+  )
+}
+
+module end;
