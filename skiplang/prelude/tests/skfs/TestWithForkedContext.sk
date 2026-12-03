@@ -26,4 +26,42 @@ fun testWithForkedContext(): void {
   T.expectEq(base, "base", "withForkedContext isolates the base context")
 }
 
+@test
+fun testSyncContextsReadsResultBeforeDestroyObstack(): void {
+  if (!SKStore.gHasContext()) {
+    SKStore.gContextInit(SKStore.Context::create{})
+  };
+  synchronizer = SKStore.Synchronizer(
+    (_, _, _) ~> void,
+    (_, _, _) ~> false,
+    _ ~> void,
+  );
+  contexts = SKStore.gUnsafeContextsGet();
+  updated = SKStore.syncContexts(
+    contexts,
+    None(),
+    synchronizer,
+    UInt32::truncate(0),
+    icontext ~> {
+      // Allocate > 8 MiB inside syncContexts's obstack so `destroyObstack`
+      // unmaps the chunk holding the returned `ContextsWithActions` wrapper.
+      for (i in Range(0, 200)) {
+        _ = "x".repeat(65536) + i.toString()
+      };
+      ctx = icontext.mclone();
+      ctx.setGlobal("sync_contexts_key", SKStore.StringFile("ok"));
+      (ctx.clone(), None())
+    },
+  );
+  got = SKStore.StringFile::type(
+    updated.get(None()).getGlobal("sync_contexts_key").fromSome(),
+  ).value;
+  SKStore.gUnsafeFree(updated);
+  T.expectEq(
+    got,
+    "ok",
+    "syncContexts must return a live Contexts after destroyObstack",
+  )
+}
+
 module end;
