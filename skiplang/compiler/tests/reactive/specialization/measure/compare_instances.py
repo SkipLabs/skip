@@ -4,7 +4,7 @@
 Usage: compare_instances.py OLD_FUNCTION_IR_LINES NEW_DUMP
 
 OLD: `FUNCTION_IR:` lines from `skc --debug-skstore` (id suffix removed).
-NEW: the file written by `skc --incremental-backend=fully` with SKC_NEW_BACKEND_DUMP set.
+NEW: the file written by `skc` (reactive backend) with SKC_NEW_BACKEND_DUMP set.
 
 Both are normalized to `callable<targs>` with the existing compiler's type
 printing, which differs slightly (it prints `Void`, the new one `void`).
