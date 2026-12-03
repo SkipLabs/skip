@@ -102,12 +102,125 @@ fun eagerVsLazyThrow(
   yield 2
 }
 
+fun loopYieldBreakAndReturn(xs: Array<Int>): mutable Iterator<Int> {
+  for (x in xs) {
+    if (x == 0) yield break;
+    if (x < 0) return xs.values()
+  };
+  yield 99
+}
+
+fun yieldBreakOnlyAndReturn(c: Bool, xs: Array<Int>): mutable Iterator<Int> {
+  if (c) return xs.values();
+  yield break
+}
+
+fun yieldBreakBranchThenReturn(c: Bool, xs: Array<Int>): mutable Iterator<Int> {
+  if (c) {
+    yield 1;
+    yield break
+  };
+  return xs.values()
+}
+
+fun directToLoopHeader(c: Bool, xs: Array<Int>): mutable Iterator<Int> {
+  i = 0;
+  if (c) {
+    return xs.values()
+  };
+  while (i < 3) {
+    yield i;
+    !i = i + 1
+  }
+}
+
+@no_inline
+fun mayThrow(x: Int): Int {
+  if (x < 0) throw MyErr("neg");
+  x + 10
+}
+
+fun tryInRampUpAndYield(
+  c: Bool,
+  x: Int,
+  xs: Array<Int>,
+): mutable Iterator<Int> {
+  v = if (c) {
+    try {
+      mayThrow(x)
+    } catch {
+    | _ -> -1
+    }
+  } else {
+    0
+  };
+  if (v < 0) return xs.values();
+  yield v;
+  w = if (c) {
+    try {
+      mayThrow(x - 1)
+    } catch {
+    | _ -> -2
+    }
+  } else {
+    1
+  };
+  yield w
+}
+
+fun addNamed{a: Int, b: Int}: Int {
+  a + b
+}
+
+fun namedArgReturnBeforeYield(xs: Array<Int>): mutable Iterator<Int> {
+  _ = addNamed{
+    b => return xs.values(),
+    a => {
+      yield 1;
+      0
+    },
+  };
+  yield 2
+}
+
+fun makeTailGenLambda(xs: Array<Int>): () -> mutable Iterator<Int> {
+  () -> {
+    if (xs.isEmpty()) {
+      yield 1
+    } else {
+      return xs.values()
+    }
+  }
+}
+
+mutable class Counter(mutable n: Int) {
+  mutable fun bumpOrReturn(fast: Bool, xs: Array<Int>): mutable Iterator<Int> {
+    if (fast) return xs.values();
+    this.!n = this.n + 1;
+    yield this.n
+  }
+
+  readonly fun readOrReturn(fast: Bool, xs: Array<Int>): mutable Iterator<Int> {
+    if (fast) return xs.values();
+    yield this.n
+  }
+
+  untracked fun untrackedOrReturn(
+    fast: Bool,
+    xs: Array<Int>,
+  ): mutable Iterator<Int> {
+    if (fast) return xs.values();
+    yield this.n + 100
+  }
+}
+
 fun showIter(it: mutable Iterator<Int>): String {
   it.collect(Array).toString()
 }
 
 @exptest
-fun main(): void {
+@allow_tracked_call
+untracked fun main(): void {
   xs = Array[1, 2, 3];
 
   // Early-exit fast path preserves underlying iterator's sizeHint().
@@ -181,7 +294,46 @@ fun main(): void {
   | MyErr(m) -> m
   | _ -> "other"
   };
-  print_string("lazyThrow=" + lazyCaught)
+  print_string("lazyThrow=" + lazyCaught);
+
+  // Loop with both yield break and return before trailing yield.
+  print_string("loopYB0=" + showIter(loopYieldBreakAndReturn(Array[1, 0, -1])));
+  print_string(
+    "loopYBNeg=" + showIter(loopYieldBreakAndReturn(Array[1, -1, 0])),
+  );
+  print_string("loopYBEnd=" + showIter(loopYieldBreakAndReturn(Array[1, 2])));
+
+  // yield break only + return, and yield break branch before return.
+  print_string("ybOnlyT=" + showIter(yieldBreakOnlyAndReturn(true, xs)));
+  print_string("ybOnlyF=" + showIter(yieldBreakOnlyAndReturn(false, xs)));
+  print_string("ybBranchT=" + showIter(yieldBreakBranchThenReturn(true, xs)));
+  print_string("ybBranchF=" + showIter(yieldBreakBranchThenReturn(false, xs)));
+
+  // Boundary crossing directly into a loop header with a BlockParam.
+  print_string("loopHdrT=" + showIter(directToLoopHeader(true, xs)));
+  print_string("loopHdrF=" + showIter(directToLoopHeader(false, xs)));
+
+  // Try/catch in both ramp-up and yield body.
+  print_string("tryBothNeg=" + showIter(tryInRampUpAndYield(true, -1, xs)));
+  print_string("tryBothZero=" + showIter(tryInRampUpAndYield(true, 0, xs)));
+  print_string("tryBothPos=" + showIter(tryInRampUpAndYield(true, 5, xs)));
+
+  // Named arguments evaluated in source order (return before yield).
+  print_string("namedArg=" + showIter(namedArgReturnBeforeYield(xs)));
+
+  // Generator lambda in tail position with explicit return.
+  print_string("tailLamE=" + showIter(makeTailGenLambda(Array[])()));
+  print_string("tailLamN=" + showIter(makeTailGenLambda(xs)()));
+
+  // mutable / readonly / untracked hybrid methods.
+  ctr = mutable Counter(10);
+  print_string("ctrMutT=" + showIter(ctr.bumpOrReturn(true, xs)));
+  print_string("ctrMutF=" + showIter(ctr.bumpOrReturn(false, xs)));
+  print_string("ctrRoT=" + showIter(ctr.readOrReturn(true, xs)));
+  print_string("ctrRoF=" + showIter(ctr.readOrReturn(false, xs)));
+  frozenCtr = Counter(11);
+  print_string("ctrUntT=" + showIter(frozenCtr.untrackedOrReturn(true, xs)));
+  print_string("ctrUntF=" + showIter(frozenCtr.untrackedOrReturn(false, xs)))
 }
 
 module end;
