@@ -5081,7 +5081,9 @@ fun prepareCreateIR(
     // based on the JSON it receives.
     if (shouldDisasm(funDef)) {
       disasm.insert(name);
-      !force = Some(FrontEndLazyGFun{frontEndName => name})
+      if (!isParametric) {
+        !force = Some(FrontEndLazyGFun{frontEndName => name})
+      }
     };
 
     if (
