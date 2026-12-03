@@ -200,11 +200,15 @@ class Chunk(
   // initializers), sorted: the link keeps only the chunks reachable from the
   // roots.
   refs: Array<String> = Array[],
-  // Visible outside of the module (exported function): always kept.
+  // Visible outside of the module (exported, disasm, or const-init root):
+  // always kept by link reachability.
   root: Bool = false,
   // The object file this chunk goes to: the source file of the function
   // (ReactiveLink groups chunks by unit). Empty: the support unit.
   unit: String = "",
+  // Explicitly exported symbol (`@export`, `@wasm_export`, `--export-function-as`):
+  // passed via `-export=` to `wasm-ld` (unlike internal const-init or disasm roots).
+  wasmExport: Bool = false,
 )
 
 class ChunkFile(value: Chunk) extends SKStore.File

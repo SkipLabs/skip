@@ -260,6 +260,7 @@ class ChunkLinks(
   root: Bool,
   constInits: Array<String>,
   unit: String,
+  wasmExport: Bool = false,
 ) extends SKStore.File
 
 // The key of a chunk: a class or a function, never both. The two chunk
@@ -349,6 +350,7 @@ class Outputs(
   config: SKStore.EHandle<SKStore.IID, LinkConfigFile>,
   refresh: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
   rootSymbols: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  exportSymbols: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   texts: SKStore.EHandle<SKStore.SID, UnitTextFile>,
   objects: SKStore.EHandle<SKStore.SID, ObjectFile>,
 ) {
@@ -368,6 +370,11 @@ class Outputs(
         SKStore.SID::keyType,
         SKStore.StringFile::type,
         ReactiveModel.dirName("link", "rootSymbols"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        ReactiveModel.dirName("link", "exportSymbols"),
       ),
       SKStore.EHandle(
         SKStore.SID::keyType,
@@ -670,7 +677,7 @@ fun linksOf(
     c = T.ChunkFile::type(values.first).value;
     writer.set(
       chunkKey(key),
-      ChunkLinks(c.defines, c.refs, c.root, c.constInits, c.unit),
+      ChunkLinks(c.defines, c.refs, c.root, c.constInits, c.unit, c.wasmExport),
     )
   }
 }
@@ -726,7 +733,7 @@ fun graph(
       for (s in c.defines) writer.set(SKStore.SID(s), c)
     },
   );
-  // Exported root chunks only (typically a handful: `skip_main`, exports).
+  // Reachability root chunks (exports, disasm targets, non-trivial const inits).
   rootSymbols = links.map(
     SKStore.SID::keyType,
     SKStore.StringFile::type,
@@ -735,6 +742,19 @@ fun graph(
     (_context, writer, _key, values) ~> {
       c = values.first;
       if (c.root && !c.defines.isEmpty()) {
+        writer.set(SKStore.SID(c.defines[0]), SKStore.StringFile(c.defines[0]))
+      }
+    },
+  );
+  // Explicitly exported symbols only (passed via `-export=` to `wasm-ld`).
+  exportSymbols = links.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    ReactiveModel.dirName("link", "exportSymbols"),
+    (_context, writer, _key, values) ~> {
+      c = values.first;
+      if (c.wasmExport && !c.defines.isEmpty()) {
         writer.set(SKStore.SID(c.defines[0]), SKStore.StringFile(c.defines[0]))
       }
     },
@@ -891,7 +911,7 @@ fun graph(
       ]
     }),
   );
-  Outputs(config, refresh, rootSymbols, texts, objects)
+  Outputs(config, refresh, rootSymbols, exportSymbols, texts, objects)
 }
 
 // Cap parallel `clang++ -c` workers per `skc` invocation so large builds on

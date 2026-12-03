@@ -41,8 +41,11 @@ class Signature(
   // LLVM types of the scalar parameters and results.
   params: Array<String>,
   returns: Array<String>,
-  // Visible outside of the module (exported or extern).
+  // Visible outside of the module (exported, disasm, or extern).
   external: Bool,
+  // Explicitly exported (`@export`, `@wasm_export`, `--export-function-as`),
+  // eligible for `wasm-ld -export=`.
+  wasmExport: Bool = false,
 )
 
 class SignatureFile(value: Signature) extends SKStore.File
@@ -165,12 +168,12 @@ fun computeSignature(
   | Some(s) -> Some(s)
   | None() -> nonEmpty(conf.exportedAsFunctions.maybeGet(f.id.name))
   };
-  exported =
+  wasmExport =
     !isNative &&
     (explicit.isSome() ||
       annotationParam(f, exportAnn).isSome() ||
-      annotationParam(f, "@export").isSome() ||
-      isDisasm(f, conf));
+      annotationParam(f, "@export").isSome());
+  exported = wasmExport || (!isNative && isDisasm(f, conf));
   intrinsic = f.isIntrinsic();
   // An intrinsic is expanded at call sites; its symbol names an internal
   // wrapper (used only by method tables), even when the declaration also
@@ -198,6 +201,7 @@ fun computeSignature(
         f.params.map(p -> llvmType(p.ty)),
         f.returnType.map(llvmType),
         (isNative && !intrinsic) || exported,
+        wasmExport,
       ),
     ),
   )
@@ -3142,6 +3146,7 @@ mutable class FunEmitter(
       this.refs.collect(Array).sorted(),
       this.sig.external || isConstRoot,
       unitOf(this.f.pos),
+      this.sig.wasmExport,
     )
   }
 }
