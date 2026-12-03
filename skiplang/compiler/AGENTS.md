@@ -17,7 +17,7 @@
 
 ## Build
 
-- `make STAGE=1` — builds `stage0` (from `bootstrap/*.ll.gz`) then `stage1/{bin,lib}` in parallel (`JOBS=min(nproc,8)`, `JOBS=1` for serial; `--jobs $(SKARGO_JOBS)` inside skargo). Concurrent skargo invocations use disjoint target dirs (`state.db` race, #1581): `skc`+`skfmt` build in `stageN/target` (with `stageN/lib/libstd.sklib` copied from its deps once done), while `skargo` builds concurrently in `stageN/target-skargo`.
+- `make STAGE=1` — builds `stage0` (from `bootstrap/*.ll.gz`) then `stage1/{bin,lib}` in parallel (`JOBS=min(nproc,8)`, `JOBS=1` for serial; `--jobs $(SKARGO_JOBS)` inside skargo). Concurrent skargo invocations use disjoint target dirs (`state.db` race, #1581): `skc`+`skfmt` build in `stageN/target` (followed by `stageN/lib/libstd.sklib` reusing `stageN/target` as `Fresh`, #1985), while `skargo` builds concurrently in `stageN/target-skargo`.
 - `make` refuses to build if the `bootstrap` submodule is out of sync — run `git submodule update --init skiplang/compiler/bootstrap` first.
 - Never edit `bootstrap/*.ll.gz` by hand; bump via `bin/bump_bootstrap.sh` only.
 
@@ -42,4 +42,5 @@
 - **Release vs incremental builds**: `skargo check --release` keeps incremental frontend DBs; `skargo build --release` uses `skc --one-shot` (disposable phases, rejects `--init`/`--data`/`--batch`).
 - **Merged dev-build `SKARGO_BIN`**: when invoking `skc` from a `skargo test` subprocess, prefix with `env SKARGO_BIN=skc` so dev hardlinks don't dispatch back to the test harness (#1451).
 - **Docs maintenance**: when changing grammar, type/visibility/pattern/macro semantics, modifiers/annotations, or `skc`/`skfmt` CLI flags, update [skiplang/docs/language.md](../docs/language.md), [skiplang/docs/modifiers-and-annotations.md](../docs/modifiers-and-annotations.md), and/or [skiplang/docs/tooling-and-ffi.md](../docs/tooling-and-ffi.md) in the same PR.
+- **Grammar maintenance**: when changing Skiplang syntax, keywords, literals, operators, annotations, or parser rules, update [skiplang/tree-sitter-skip/](../tree-sitter-skip/) (`grammar.js`, `queries/`, tests) in the same PR and open a matching PR on [SkipLabs/vscode-skip](https://github.com/SkipLabs/vscode-skip) (`syntaxes/skip.tmLanguage.json`).
 - **Downstream & CI**: changes here also trigger `skargo` tests in CI; test [skjs](../../HACKING.md#downstream-skjs) before merging toolchain-breaking changes, and bump `Skargo.toml` `version` in the same PR.

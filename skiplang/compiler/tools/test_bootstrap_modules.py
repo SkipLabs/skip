@@ -1,7 +1,6 @@
 """Bootstrap promotion must preserve paired LLVM modules and old bootstraps."""
 
 import gzip
-import os
 from pathlib import Path
 import re
 import shutil
@@ -75,12 +74,12 @@ class BootstrapModuleTests(unittest.TestCase):
 
     def test_stage_skargo_builds_are_isolated_under_j(self):
         # #1581: concurrent skargo processes sharing a target dir race on the
-        # per-unit state.db files. stage1/bin/skc+skfmt build in stage1/target
-        # and stage1/lib/libstd.sklib copies libstd-*.sklib from there once
-        # stage1/bin/skc finishes. stage1/bin/skargo builds in its own
-        # stage1/target-skargo so it can overlap with stage1/bin/skc under -j
-        # without sharing a target dir. Every stage skargo invocation passes
-        # --jobs.
+        # per-unit state.db files. stage1/bin/skc+skfmt build in stage1/target,
+        # and stage1/lib/libstd.sklib runs after stage1/bin/skc against the
+        # same stage1/target (hitting Fresh on std [lib], #1985).
+        # stage1/bin/skargo builds in its own stage1/target-skargo so it can
+        # overlap with stage1/bin/skc under -j without sharing a target dir.
+        # Every stage skargo invocation passes --jobs.
         database = self.make("-pRrq", "-n", "STAGE=1").stdout
 
         def prereqs(target):
@@ -112,13 +111,14 @@ class BootstrapModuleTests(unittest.TestCase):
         self.assertIn(
             "--target-dir stage1/target-skargo ", recipe("stage1/bin/skargo")
         )
-        self.assertNotIn("target-lib", recipe("stage1/lib/libstd.sklib"))
         self.assertIn(
-            "copy_stage_libstd,stage1", recipe("stage1/lib/libstd.sklib")
+            "--target-dir stage1/target ", recipe("stage1/lib/libstd.sklib")
         )
+        self.assertNotIn("target-lib", recipe("stage1/lib/libstd.sklib"))
         for target in (
             "stage1/bin/skc",
             "stage1/bin/skargo",
+            "stage1/lib/libstd.sklib",
         ):
             self.assertIn("--jobs", recipe(target))
 
@@ -138,23 +138,6 @@ class BootstrapModuleTests(unittest.TestCase):
             self.bootstrap / "skargo_vtables64.ll.gz", "rt"
         ) as promoted:
             self.assertEqual(promoted.read(), "; skargo tables\n")
-
-    def test_stage_libstd_copies_newest_dep_archive(self):
-        old_sklib = self.deps / "libstd-old.sklib"
-        new_sklib = self.deps / "libstd-new.sklib"
-        old_sklib.write_bytes(b"old-std")
-        new_sklib.write_bytes(b"new-std")
-        os.utime(old_sklib, (1000, 1000))
-        os.utime(new_sklib, (2000, 2000))
-        result = self.make("-o", "stage1/bin/skc", "stage1/lib/libstd.sklib")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            (self.root / "stage1/lib/libstd.sklib").read_bytes(), b"new-std"
-        )
-
-    def test_stage_libstd_fails_when_missing_from_deps(self):
-        result = self.make("-o", "stage1/bin/skc", "stage1/lib/libstd.sklib")
-        self.assertNotEqual(result.returncode, 0)
 
     def test_stage0_links_optional_table_and_preserves_legacy_build(self):
         build = self.root / "build"

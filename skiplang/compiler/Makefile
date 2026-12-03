@@ -140,37 +140,26 @@ stage0/bin/skfmt: build/skfmt_out64.ll $(call bootstrap_vtable,skfmt) stage0/lib
 	mkdir -p $(@D)
 	clang++ $(STAGE0_LDFLAGS) $(CXXFLAGS) -o $@ $^ -lpthread -g3
 
-# `stageN/bin/skc` already compiles `std [lib]` into
-# `stageN/target/host/$(SKARGO_PROFILE)/deps/libstd-*.sklib` with the exact
-# same compiler and flags. Copy the newest archive into `stageN/lib/libstd.sklib`
-# instead of invoking `skargo build` in a separate `target-lib` directory (which
-# rebuilt cc, pkg-config, build-script-std, and std from scratch).
-define copy_stage_libstd
-	mkdir -p $(@D)
-	@set -eu; \
-	sklib=$$(ls -t $(1)/target/host/$(SKARGO_PROFILE)/deps/libstd-*.sklib 2>/dev/null | head -n 1); \
-	test -n "$$sklib"; \
-	cp "$$sklib" "$@"
-endef
-
 # skc+skfmt are one grouped (&:) target: a single `skargo build --bins` run in
-# `stageN/target`, and `stageN/lib/libstd.sklib` copies the `libstd-*.sklib`
-# already compiled there. `stageN/bin/skargo` only needs `stage(N-1)` and gets
-# its own target dir (`stageN/target-skargo`) so it runs concurrently with
-# `stageN/bin/skc` without racing on `state.db` (#1581). It finishes in ~45s
-# while `skc` is still in its early phase, well before `skc` peaks near CI's
-# 14 GiB RSS guard.
+# `stageN/target`. Once it finishes, `stageN/lib/libstd.sklib` runs `skargo
+# build --lib` against the same `stageN/target` (serialized after `skc` so they
+# never race on `state.db`, #1581), hitting `Fresh` on the already-compiled
+# `std [lib]` (#1985) and exporting `libstd.sklib` in <0.2s. `stageN/bin/skargo`
+# only needs `stage(N-1)` and gets its own target dir (`stageN/target-skargo`)
+# so it runs concurrently with `stageN/bin/skc` without racing on `state.db`.
+# It finishes in ~45s while `skc` is still in its early phase, well before
+# `skc` peaks near CI's 14 GiB RSS guard.
 stage1/bin/skc stage1/bin/skfmt &: stage0
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target
-stage1/lib/libstd.sklib: stage1/bin/skc
-	$(call copy_stage_libstd,stage1)
+stage1/lib/libstd.sklib: stage0 stage1/bin/skc
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --lib --out-dir stage1/lib --target-dir stage1/target --manifest-path ../prelude/Skargo.toml
 stage1/bin/skargo: stage0
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target-skargo --manifest-path ../skargo/Skargo.toml
 
 stage2/bin/skc stage2/bin/skfmt &: stage1
 	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage2/bin --target-dir stage2/target
-stage2/lib/libstd.sklib: stage2/bin/skc
-	$(call copy_stage_libstd,stage2)
+stage2/lib/libstd.sklib: stage1 stage2/bin/skc
+	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --lib --out-dir stage2/lib --target-dir stage2/target --manifest-path ../prelude/Skargo.toml
 stage2/bin/skargo: stage1
 	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage2/bin --target-dir stage2/target-skargo --manifest-path ../skargo/Skargo.toml
 
@@ -188,8 +177,8 @@ stage3/bin/skc stage3/bin/skfmt &: stage2
 	 else \
 	   echo "Fixpoint NOTE: stage2/stage3 skc IR not confirmed identical (skc-*.ll globs did not match exactly one file each side, or they differ); the test suite is the gate" >&2; \
 	 fi
-stage3/lib/libstd.sklib: stage3/bin/skc
-	$(call copy_stage_libstd,stage3)
+stage3/lib/libstd.sklib: stage2 stage3/bin/skc
+	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --lib --out-dir stage3/lib --target-dir stage3/target --manifest-path ../prelude/Skargo.toml
 stage3/bin/skargo: stage2
 	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage3/bin --target-dir stage3/target-skargo --manifest-path ../skargo/Skargo.toml
 
