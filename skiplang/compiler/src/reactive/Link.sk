@@ -419,7 +419,10 @@ fun createInputs(context: mutable SKStore.Context): void {
 
 fun linkConfig(config: Config.Config): LinkConfigFile {
   debugInfo = ReactiveEmit.emitDebugInfo(config);
-  enabled = !config.check && config.emit != "sklib";
+  enabled =
+    !config.check &&
+    config.emit != "sklib" &&
+    !config.stopAfterSpecialization;
   LinkConfigFile(
     enabled,
     enabled && config.emit != "llvm-ir",
