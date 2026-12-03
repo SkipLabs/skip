@@ -632,6 +632,7 @@ fun printFailure(exn: Exception): void {
 // work happens in the step itself, whose context the runtime commits (and
 // persists with --init/--data).
 fun run(config: Config.Config, debugStore: Bool): void {
+  ensureCompatibleLLVMVersion();
   SKStore.runWithGc(SKStore.Context::create{}, context ~> {
     try {
       compile(context, config, debugStore)
