@@ -35,8 +35,7 @@ fun usedValues(i: IR.Instr): Array<IR.ValueId> {
   | IR.Yield(vs) -> vs
   | IR.DebugValue(_, _, vs, _, _, _) -> vs
   | IR.GcNote _ -> Array[]
-  | IR.GcCollect(note, _, stackObjects, escapes, _) ->
-    Array[note].concat(stackObjects).concat(escapes)
+  | IR.GcCollect(note, _, _, escapes, _) -> Array[note].concat(escapes)
   | IR.Spill(_, v) -> Array[v]
   | IR.Reload _ -> Array[]
   }
@@ -198,6 +197,7 @@ fun check(f: IR.Function, known: readonly UnorderedSet<String>): Array<String> {
     }
   };
   defLoc = mutable UnorderedMap<Int, (Int, Int)>[];
+  stackObjectIds = mutable UnorderedSet<Int>[];
   define = (v: IR.ValueId, blk: Int, idx: Int) -> {
     if (defLoc.containsKey(v.id)) {
       errors.push(`${f.id}: ${v} defined twice`)
@@ -208,7 +208,11 @@ fun check(f: IR.Function, known: readonly UnorderedSet<String>): Array<String> {
   for (p in f.params) define(p.value, -1, -1);
   for ((bi, b) in f.blocks.items()) {
     for ((idx, i) in b.instrs.items()) {
-      for (v in definedValues(i)) define(v, bi, idx)
+      for (v in definedValues(i)) define(v, bi, idx);
+      i match {
+      | IR.NewObject(r, _, _, true) -> stackObjectIds.insert(r.id)
+      | _ -> void
+      }
     };
     b.terminator match {
     | IR.Invoke(call, normal, _) ->
@@ -261,8 +265,17 @@ fun check(f: IR.Function, known: readonly UnorderedSet<String>): Array<String> {
       | IR.Spill(slot, _)
       | IR.Reload(_, _, slot) ->
         checkSlot(slot, where)
-      | IR.GcCollect(_, slots, _, _, _) ->
-        for (slot in slots) checkSlot(slot, where)
+      | IR.GcCollect(_, slots, stackObjects, _, _) ->
+        for (slot in slots) checkSlot(slot, where);
+        for (obj in stackObjects) {
+          if (!stackObjectIds.contains(obj.id)) {
+            errors.push(
+              `${
+                f.id
+              }: GC stack object ${obj} in ${where} is not a stack-allocated NewObject`,
+            )
+          }
+        }
       | _ -> void
       };
       checkCall(i)

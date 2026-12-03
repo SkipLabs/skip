@@ -565,6 +565,8 @@ mutable class FunEmitter(
   lexicalBlocks: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
   // Boxes in the stack frame: IR value -> alloca of the whole object.
   stackBoxes: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
+  // Stack-allocated NewObject ids whose entry-block alloca has been emitted.
+  stackAllocated: mutable UnorderedSet<Int> = mutable UnorderedSet[],
   // Variables living in a box whose slot is already declared.
   boxed: mutable UnorderedSet<
     (String, Int, String, Int),
@@ -2302,27 +2304,13 @@ mutable class FunEmitter(
         this.setAlias(r, ty, this.staticObject(l));
         return void
       };
-      mem = if (onStack) this.stackSlot(r) else this.fresh();
-      hdr = this.objHeaderSize();
-      if (onStack) {
-        // An object that never leaves the function (a local variable box no
-        // closure sees, ReactiveEscape): a slot of the frame, declared in the
-        // entry block (mem2reg and SROA turn it into registers). Its vtable
-        // is never read, so it is not stored. Zeroed at entry when it holds
-        // GC pointers: a collection may scan it on a path where it is not
-        // built yet (ReactiveGC).
-        this.slots.w(`  ${mem} = alloca [${hdr + l.byteSize} x i8], align 8\n`);
-        if (l.hasRefs()) {
-          this.decls.set(
-            "llvm.memset.p0.i64",
-            "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
-          );
-          this.slots.w(
-            `  call void @llvm.memset.p0.i64(ptr ${mem}, i8 0, i64 ${hdr +
-              l.byteSize}, i1 false)\n`,
-          )
-        }
+      mem = if (onStack) {
+        this.ensureStackSlot(r, ty)
       } else {
+        this.fresh()
+      };
+      hdr = this.objHeaderSize();
+      if (!onStack) {
         this.allocObstack(mem, r.id, L.roundUp(hdr + l.byteSize, this.ptrSize));
         this.store("ptr", this.vtable(l.cls), mem, 0);
         this.zeroGaps(l, mem, hdr)
@@ -2545,6 +2533,29 @@ mutable class FunEmitter(
     "%stack." + r.id
   }
 
+  // Declares (and zeroes, when it holds GC pointers) the entry-block frame
+  // slot for a stack-allocated NewObject once, whether reached first from
+  // `NewObject` itself or from an earlier `GcCollect` safepoint.
+  mutable fun ensureStackSlot(r: IR.ValueId, ty: IR.Ty): String {
+    mem = this.stackSlot(r);
+    if (this.stackAllocated.maybeInsert(r.id)) {
+      l = this.layout(ty.cls);
+      hdr = this.objHeaderSize();
+      this.slots.w(`  ${mem} = alloca [${hdr + l.byteSize} x i8], align 8\n`);
+      if (l.hasRefs()) {
+        this.decls.set(
+          "llvm.memset.p0.i64",
+          "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
+        );
+        this.slots.w(
+          `  call void @llvm.memset.p0.i64(ptr ${mem}, i8 0, i64 ${hdr +
+            l.byteSize}, i1 false)\n`,
+        )
+      }
+    };
+    mem
+  }
+
   // A collection (ReactiveGC), with the runtime functions of the existing
   // backend (src/gc.sk): one root, or a stack buffer of roots. Roots are the
   // root slots, the GC pointer fields of live stack objects, and the escape
@@ -2560,15 +2571,12 @@ mutable class FunEmitter(
     roots = mutable Vector<(String, Bool)>[];
     for (slot in slots) roots.push((`%gcslot.${slot}`, true));
     for (obj in objects) {
-      l = this.layout(this.irTy(obj).cls);
+      ty = this.irTy(obj);
+      l = this.layout(ty.cls);
+      mem = this.ensureStackSlot(obj, ty);
       for (s in l.slots) {
         if (s.scalar is IR.SGCPointer _) {
-          roots.push(
-            (
-              this.addr(this.stackSlot(obj), this.objHeaderSize() + s.offset),
-              true,
-            ),
-          )
+          roots.push((this.addr(mem, this.objHeaderSize() + s.offset), true))
         }
       }
     };
@@ -2922,6 +2930,17 @@ mutable class FunEmitter(
       this.abort(`Coroutine bodies are not supported yet: ${f.id}`)
     | _ ->
       invariant(!f.blocks.isEmpty(), `Function ${f.id} without body`);
+      // Pre-register IR types of stack-allocated objects so a `GcCollect`
+      // emitted in an earlier block can inspect their layouts and allocate
+      // their entry-block `%stack.<id>` slots before `NewObject` is visited.
+      for (b in f.blocks) {
+        for (ins in b.instrs) {
+          ins match {
+          | IR.NewObject(r, ty, _, true) -> this.irTypes.set(r.id, ty)
+          | _ -> void
+          }
+        }
+      };
       this.planAllocCoalescing();
       liveBlocks: ?UnorderedSet<Int> = None();
       if (hasTco) {
@@ -2966,8 +2985,9 @@ mutable class FunEmitter(
                   "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
                 );
                 this.line(
-                  `call void @llvm.memset.p0.i64(ptr ${this.stackSlot(
+                  `call void @llvm.memset.p0.i64(ptr ${this.ensureStackSlot(
                     r,
+                    ty,
                   )}, i8 0, i64 ${hdr + l.byteSize}, i1 false)`,
                 )
               }
