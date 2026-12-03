@@ -938,17 +938,77 @@ class LazyGFunKey(value: LazyGFun) extends SKStore.Key {
 
 // The name is computed once: built at each comparison (metaclasses, closure
 // classes), it was most of the memory of the traversal of large programs.
+fun lazyGClassContentHash(g: LazyGClass): Int {
+  g match {
+  | LiteralLazyGClass(cls) -> hash(cls)
+  | BaseMetaLazyGClass(inner)
+  | BaseMetaImplLazyGClass(inner)
+  | ClassMetaLazyGClass(inner)
+  | ConcreteMetaLazyGClass(inner)
+  | ConcreteMetaImplLazyGClass(inner) ->
+    lazyGClassContentHash(inner)
+  | GeneratorLazyGClass(body) -> lazyGFunContentHash(body)
+  | FrontEndLazyGClass _
+  | ClosureBaseLazyGClass _
+  | MetaMetaLazyGClass _
+  | ReturnTupleLazyGClass _ ->
+    0
+  }
+}
+
+fun gtypeContentHash(t: GType): Int {
+  t match {
+  | GTapply(generic, _, targs) ->
+    h = lazyGClassContentHash(generic);
+    for (a in targs) {
+      ah = gtypeContentHash(a);
+      if (ah != 0) !h = (h, ah).hash()
+    };
+    h
+  | GTparam _ -> 0
+  }
+}
+
+private fun funInfoContentHash(info: GFunInfo): Int {
+  h = (hash(info), gtypeContentHash(info.funType.returnType)).hash();
+  for (p in info.funType.params) {
+    ph = gtypeContentHash(p);
+    if (ph != 0) !h = (h, ph).hash()
+  };
+  h
+}
+
+fun lazyGFunContentHash(callable: LazyGFun): Int {
+  callable match {
+  | FrontEndLazyGFun _
+  | DefLazyGFun _
+  | ClosureLazyGFun _ ->
+    0
+  | DoneLazyGFun{function} -> hash(function)
+  | n @ NativeLazyGFun _ ->
+    (funInfoContentHash(n.funInfo), hash(n.params)).hash()
+  | b @ BodyLazyGFun _ ->
+    (
+      funInfoContentHash(b.funInfo),
+      hash(b.params),
+      hash(b.captured),
+      hash(b.body),
+    ).hash()
+  | i @ InspectLazyGFun _ ->
+    (funInfoContentHash(i.funInfo), hash(i.captured)).hash()
+  | g @ GetClassLazyGFun _ -> funInfoContentHash(g.funInfo)
+  | c @ CustomLazyGFun _ ->
+    (funInfoContentHash(c.funInfo), hash(c.params), hash(c.captured)).hash()
+  }
+}
+
 class LazyGClassKey private (
   value: LazyGClass,
   id: String,
   contentHash: Int,
 ) extends SKStore.Key {
   static fun create(value: LazyGClass): LazyGClassKey {
-    h = value match {
-    | LiteralLazyGClass(cls) -> hash(cls)
-    | _ -> 0
-    };
-    static(value, value.nameStr(), h)
+    static(value, value.nameStr(), lazyGClassContentHash(value))
   }
 
   fun toString(): String {
