@@ -1,0 +1,325 @@
+/**
+ * Objects that never leave their function, allocated in its frame.
+ *
+ * After inlining, devirtualization and CSE, many objects built in a
+ * function are only read and written through their fields: the closure
+ * whose call was inlined, the boxes of the variables it captured, the
+ * Range and RangeIterator of a `for` loop. They become stack objects
+ * (`NewObject` with `onStack`, an alloca LLVM promotes to registers), as
+ * the boxes of local variables no closure captures already are.
+ *
+ * An object escapes, and stays on the obstack, when a value that may point
+ * to it (Locals: through casts, freezes and the fields of the objects of
+ * the function) is used otherwise than as the object of a GetField or a
+ * SetField, or by a DebugValue: passed to a call (virtual receivers
+ * included), returned, thrown, yielded, tested by a type switch, stored
+ * into an object that is not one of this function... An object held by
+ * another object of the function escapes when that one does. An object
+ * built in a loop and held by another one always escapes: the frame has
+ * one slot per allocation site, and an object kept from one iteration to
+ * the next would share it with the next one. A stack object has no vtable
+ * (ReactiveEmit): every use that could read it is an escape.
+ *
+ * Objects without fields that are not mutable stay static images
+ * (ReactiveEmit). Local to each function, at -O1 and above.
+ */
+
+module alias IR = ReactiveIR;
+
+module ReactiveEscape;
+
+class EnabledFile(value: Bool) extends SKStore.File
+
+// Sets of local objects (NewObject result ids), grown to a fixpoint.
+mutable class Sets(
+  sets: mutable UnorderedMap<
+    Int,
+    mutable UnorderedSet<Int>,
+  > = mutable UnorderedMap[],
+) {
+  readonly fun get(k: Int): Array<Int> {
+    this.sets.maybeGet(k) match {
+    | Some(s) -> s.collect(Array)
+    | None() -> Array[]
+    }
+  }
+
+  // Adds `more` to the set of `k`; whether it grew.
+  mutable fun add(k: Int, more: Array<Int>): Bool {
+    s = this.sets.getOrAdd(k, () -> mutable UnorderedSet[]);
+    grew = false;
+    for (x in more) {
+      if (!s.contains(x)) {
+        s.insert(x);
+        !grew = true
+      }
+    };
+    grew
+  }
+}
+
+// The object of this function `v` is, through casts and freezes, if any.
+fun localRoot(
+  defs: readonly UnorderedMap<Int, IR.Instr>,
+  v0: IR.ValueId,
+): ?Int {
+  v = v0;
+  loop {
+    defs.maybeGet(v.id) match {
+    | Some(IR.Cast(_, _, x))
+    | Some(IR.Freeze(_, _, x)) ->
+      !v = x
+    | Some(IR.NewObject(r, _, _, _)) -> break Some(r.id)
+    | _ -> break None()
+    }
+  }
+}
+
+// The objects built by a function (NewObject result ids, in its frame or
+// not): what each value may point to and what each object may hold, in any
+// field, through casts, freezes, field reads and writes (a fixpoint,
+// whatever the order of the instructions). A store into an object that is
+// not built by the function is not followed: ReactiveEscape counts it as an
+// escape.
+mutable class Locals(
+  pointsTo: mutable Sets,
+  contents: mutable Sets,
+  defs: mutable UnorderedMap<Int, IR.Instr>,
+) {
+  static fun make(f: IR.Function): mutable Locals {
+    locals = mutable Locals(
+      mutable Sets(),
+      mutable Sets(),
+      mutable UnorderedMap[],
+    );
+    for (b in f.blocks) {
+      for (i in b.instrs) {
+        for (v in ReactiveVerify.definedValues(i)) locals.defs.set(v.id, i);
+        i match {
+        | IR.NewObject(r, _, _, _) -> _ = locals.pointsTo.add(r.id, Array[r.id])
+        | _ -> void
+        }
+      }
+    };
+    changed = true;
+    while (changed) {
+      !changed = false;
+      for (b in f.blocks) {
+        for (i in b.instrs) {
+          if (locals.step(i)) !changed = true
+        }
+      }
+    };
+    locals
+  }
+
+  // Propagates one instruction; whether a set grew.
+  mutable fun step(i: IR.Instr): Bool {
+    grew = false;
+    i match {
+    | IR.Cast(r, _, x)
+    | IR.Freeze(r, _, x) ->
+      !grew = this.pointsTo.add(r.id, this.pointsTo.get(x.id))
+    | IR.GetField(r, _, obj, _) ->
+      for (o in this.pointsTo.get(obj.id)) {
+        if (this.pointsTo.add(r.id, this.contents.get(o))) !grew = true
+      }
+    | IR.SetField(obj, _, value) ->
+      localRoot(this.defs, obj) match {
+      | Some(o) -> !grew = this.contents.add(o, this.pointsTo.get(value.id))
+      | None() -> void
+      }
+    | IR.NewObject(r, _, args, _) ->
+      for (a in args) {
+        if (this.contents.add(r.id, this.pointsTo.get(a.id))) !grew = true
+      }
+    | _ -> void
+    };
+    grew
+  }
+
+  // The objects reachable from `v`: those it may point to, and what they
+  // hold, transitively.
+  readonly fun reachable(v: IR.ValueId): Array<Int> {
+    seen = mutable UnorderedSet<Int>[];
+    work = mutable Vector<Int>[];
+    work.extend(this.pointsTo.get(v.id));
+    while (!work.isEmpty()) {
+      o = work.pop();
+      if (seen.contains(o)) continue;
+      seen.insert(o);
+      work.extend(this.contents.get(o))
+    };
+    seen.collect(Array)
+  }
+}
+
+// `f` with its non-escaping obstack objects allocated in its frame.
+fun stackAllocate(f: IR.Function): IR.Function {
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty()) return f;
+  // Candidates: obstack objects. Stack objects already in the frame are
+  // local objects too: they may hold candidates.
+  candidates = mutable UnorderedSet<Int>[];
+  inLoop = mutable UnorderedSet<Int>[];
+  loops = ReactiveAlloc.loopBlocks(f).collect(Set);
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      i match {
+      | IR.NewObject(r, _ty, args, false) if (!args.isEmpty()) ->
+        candidates.insert(r.id);
+        if (loops.contains(b.id.id)) inLoop.insert(r.id)
+      | _ -> void
+      }
+    }
+  };
+  if (candidates.isEmpty()) return f;
+  locals = Locals::make(f);
+  pointsTo = locals.pointsTo;
+  contents = locals.contents;
+  defs = locals.defs;
+  // Escapes: used otherwise than through fields, held by an escaping
+  // object, or held by any object when allocated in a loop. Also disqualify
+  // any candidate stored into a mutable local box/object that may also receive
+  // a non-local GC pointer, so GC liveness never mixes stack and heap pointers
+  // in the same box or loaded value.
+  gcPtrs = mutable UnorderedSet<Int>[];
+  for (p in f.params) {
+    if (ReactiveLayout.scalarOf(p.ty) is IR.SGCPointer _) {
+      gcPtrs.insert(p.value.id)
+    }
+  };
+  mutatedObjs = mutable UnorderedSet<Int>[];
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      for ((v, ty) in ReactiveGC.definitions(i)) {
+        if (ReactiveLayout.scalarOf(ty) is IR.SGCPointer _) {
+          gcPtrs.insert(v.id)
+        }
+      };
+      i match {
+      | IR.SetField(obj, _, _) ->
+        localRoot(defs, obj).each(o -> mutatedObjs.insert(o))
+      | _ -> void
+      }
+    };
+    b.terminator match {
+    | IR.Invoke(call, _, _) ->
+      for ((v, ty) in ReactiveGC.definitions(call)) {
+        if (ReactiveLayout.scalarOf(ty) is IR.SGCPointer _) {
+          gcPtrs.insert(v.id)
+        }
+      }
+    | _ -> void
+    }
+  };
+  mixedBoxes = mutable UnorderedSet<Int>[];
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      i match {
+      | IR.SetField(obj, _, value) ->
+        localRoot(defs, obj).each(o ->
+          if (gcPtrs.contains(value.id) && pointsTo.get(value.id).isEmpty()) {
+            mixedBoxes.insert(o)
+          }
+        )
+      | IR.NewObject(r, _, args, _) if (mutatedObjs.contains(r.id)) ->
+        for (a in args) {
+          if (gcPtrs.contains(a.id) && pointsTo.get(a.id).isEmpty()) {
+            mixedBoxes.insert(r.id)
+          }
+        }
+      | _ -> void
+      }
+    }
+  };
+  escaped = mutable UnorderedSet<Int>[];
+  work = mutable Vector<Int>[];
+  for (o in mixedBoxes) work.extend(contents.get(o));
+  used = mutable Vector<IR.ValueId>[];
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      i match {
+      // Stored into an object that is not one of this function: escapes.
+      | IR.SetField(obj, _, value) ->
+        if (localRoot(defs, obj).isNone()) used.push(value)
+      | IR.GetField _
+      | IR.NewObject _
+      | IR.Cast _
+      | IR.Freeze _
+      | IR.DebugValue _ ->
+        void
+      | _ -> used.extend(ReactiveVerify.usedValues(i))
+      }
+    };
+    b.terminator match {
+    | IR.Invoke(call, _, _) -> used.extend(ReactiveVerify.usedValues(call))
+    | t -> used.extend(ReactiveVerify.terminatorValues(t))
+    }
+  };
+  for (v in used) work.extend(pointsTo.get(v.id));
+  for ((_, held) in contents.sets.items()) {
+    for (o in held) if (inLoop.contains(o)) work.push(o)
+  };
+  while (!work.isEmpty()) {
+    o = work.pop();
+    if (escaped.contains(o)) continue;
+    escaped.insert(o);
+    work.extend(contents.get(o))
+  };
+  mstack = mutable UnorderedSet<Int>[];
+  for (c in candidates) if (!escaped.contains(c)) mstack.insert(c);
+  if (mstack.isEmpty()) return f;
+  stack = mstack.chill();
+  f with {
+    blocks => f.blocks.map(b ->
+      b with {
+        instrs => b.instrs.map(i ->
+          i match {
+          | IR.NewObject(r, ty, args, false) if (stack.contains(r.id)) ->
+            IR.NewObject(r, ty, args, true)
+          | _ -> i
+          }
+        ),
+      }
+    ),
+  }
+}
+
+// Input: the configuration and the functions after CSE.
+// Output: the functions with their non-escaping objects in their frame.
+fun graph(
+  context: mutable SKStore.Context,
+  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
+  functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
+  enabled = config.map(
+    SKStore.IID::keyType,
+    EnabledFile::type,
+    context,
+    ReactiveModel.dirName("escape", "enabled"),
+    (_context, writer, key, values) ~>
+      writer.set(key, EnabledFile(values.first.value.optLevel > 0))
+    ,
+  );
+  functions.map(
+    ReactiveModel.InstanceKey::keyType,
+    IR.FunctionFile::type,
+    context,
+    ReactiveModel.dirName("escape", "functions"),
+    (context, writer, key, values) ~> {
+      f = values.first.value;
+      writer.set(
+        key,
+        IR.FunctionFile(
+          if (enabled.get(context, SKStore.IID(0)).value) {
+            stackAllocate(f)
+          } else {
+            f
+          },
+        ),
+      )
+    },
+  )
+}
+
+module end;

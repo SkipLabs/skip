@@ -1,0 +1,473 @@
+/**
+ * Obstack collection points (src/gc.sk, LowerLocalGC, rewritten on
+ * ReactiveIR).
+ *
+ * A function gets a note of the obstack at its entry (GcNote) and
+ * collections back to that note (GcCollect) when:
+ *
+ * - it calls localGC() (even with @no_gc): a manual collection there;
+ * - it is marked @gc: a manual collection before each return and throw;
+ * - --autogc is on (the default), it is not @no_gc, and it may allocate an
+ *   unbounded amount of memory (ReactiveAlloc): an automatic collection
+ *   before each return and throw.
+ *
+ * Once a function collects, returns and throws are collection points as
+ * soon as it is @gc or --autogc is on, as in the existing backend.
+ *
+ * Roots: the GC pointers live at the collection point, except constants
+ * and parameters (not allocated by this frame), live stack objects (whose
+ * GC pointer fields are roots), and the parameters through which objects of
+ * this frame may escape (not frozen). A collection may move the roots: each
+ * root value gets a stack slot, stored after its definition and reloaded
+ * before each use (Spill, Reload), so every use after a collection sees the
+ * moved value. LLVM promotes the slots back to registers when optimizing.
+ *
+ * The runtime functions called are those of the existing backend; today
+ * they do nothing (prelude/preamble, runtime.c).
+ */
+
+module alias IR = ReactiveIR;
+module alias L = ReactiveLayout;
+
+module ReactiveGC;
+
+fun isLocalGC(i: IR.Instr): Bool {
+  i match {
+  | IR.Call(_, IR.Direct(f), _, _) -> f.name == "localGC"
+  | _ -> false
+  }
+}
+
+fun isGCPointer(ty: IR.Ty): Bool {
+  L.scalarOf(ty) is IR.SGCPointer _
+}
+
+// Values defined by an instruction, with their types.
+fun definitions(i: IR.Instr): Array<(IR.ValueId, IR.Ty)> {
+  i match {
+  | IR.Call(results, _, _, _) -> results
+  | IR.NewObject(r, ty, _, _)
+  | IR.NewArray(r, ty, _, _)
+  | IR.GetField(r, ty, _, _)
+  | IR.With(r, ty, _, _)
+  | IR.GetConst(r, ty, _, _)
+  | IR.Cast(r, ty, _)
+  | IR.Freeze(r, ty, _)
+  | IR.ZeroExtend(r, ty, _)
+  | IR.Reinterpret(r, ty, _)
+  | IR.Reload(r, ty, _) ->
+    Array[(r, ty)]
+  | IR.LandingPad(r) -> Array[(r, ReactiveShapes.ty(ReactiveGIR.gtException))]
+  | IR.IntNe(r, _, _) -> Array[(r, ReactiveShapes.ty(ReactiveGIR.gtBool))]
+  | IR.Const _
+  | IR.GcNote _
+  | IR.SetField _
+  | IR.Yield _
+  | IR.DebugValue _
+  | IR.GcCollect _
+  | IR.Spill _ ->
+    Array[]
+  }
+}
+
+// The instruction with every used value replaced by `f(value)`.
+fun mapInstr(i: IR.Instr, f: IR.ValueId -> IR.ValueId): IR.Instr {
+  i match {
+  | IR.Const _
+  | IR.GetConst _
+  | IR.LandingPad _
+  | IR.GcNote _
+  | IR.Reload _ ->
+    i
+  | IR.Call(rs, callee, args, returns) ->
+    IR.Call(rs, callee, args.map(f), returns)
+  | IR.NewObject(r, ty, args, onStack) ->
+    IR.NewObject(r, ty, args.map(f), onStack)
+  | IR.NewArray(r, ty, args, count) -> IR.NewArray(r, ty, args.map(f), count)
+  | IR.GetField(r, ty, obj, field) -> IR.GetField(r, ty, f(obj), field)
+  | IR.SetField(obj, field, v) -> IR.SetField(f(obj), field, f(v))
+  | IR.With(r, ty, obj, fields) ->
+    IR.With(r, ty, f(obj), fields.map(p -> (p.i0, f(p.i1))))
+  | IR.Cast(r, ty, v) -> IR.Cast(r, ty, f(v))
+  | IR.Freeze(r, ty, v) -> IR.Freeze(r, ty, f(v))
+  | IR.ZeroExtend(r, ty, v) -> IR.ZeroExtend(r, ty, f(v))
+  | IR.Reinterpret(r, ty, v) -> IR.Reinterpret(r, ty, f(v))
+  | IR.IntNe(r, a, b) -> IR.IntNe(r, f(a), f(b))
+  | IR.Yield(vs) -> IR.Yield(vs.map(f))
+  | IR.DebugValue(name, t, vs, paths, byRef, scope) ->
+    IR.DebugValue(name, t, vs.map(f), paths, byRef, scope)
+  | IR.GcCollect(note, slots, objs, escapes, manual) ->
+    IR.GcCollect(f(note), slots, objs.map(f), escapes.map(f), manual)
+  | IR.Spill(slot, v) -> IR.Spill(slot, f(v))
+  }
+}
+
+fun mapTerminator(
+  t: IR.Terminator,
+  f: IR.ValueId -> IR.ValueId,
+): IR.Terminator {
+  t match {
+  | IR.Return(vs) -> IR.Return(vs.map(f))
+  | IR.If(p, a, b) -> IR.If(f(p), a, b)
+  | IR.IntSwitch(v, cs, ts) -> IR.IntSwitch(f(v), cs, ts)
+  | IR.StringSwitch(v, cs, ts) -> IR.StringSwitch(f(v), cs, ts)
+  | IR.TypeSwitch(v, cs, fs, ts) -> IR.TypeSwitch(f(v), cs, fs, ts)
+  | IR.Invoke(call, n, l) -> IR.Invoke(mapInstr(call, f), n, l)
+  | IR.Throw(e) -> IR.Throw(f(e))
+  | IR.Jump _
+  | IR.Unreachable _
+  | IR.YieldBreak _ ->
+    t
+  }
+}
+
+// A collection point of a block: before instruction `index`, or before the
+// terminator (`index` = number of instructions).
+class Safepoint(block: Int, index: Int, live: Array<IR.ValueId>, manual: Bool)
+
+// Liveness, block by block: the values live at the end of each block.
+fun liveOut(f: IR.Function): UnorderedMap<Int, UnorderedSet<Int>> {
+  liveIn = mutable UnorderedMap<Int, UnorderedSet<Int>>[];
+  for (b in f.blocks) liveIn.set(b.id.id, UnorderedSet[]);
+  out = mutable UnorderedMap<Int, UnorderedSet<Int>>[];
+  changed = true;
+  while (changed) {
+    !changed = false;
+    for (b in f.blocks.reversed()) {
+      live = mutable UnorderedSet<Int>[];
+      for (s in ReactiveVerify.targets(b.terminator)) {
+        liveIn.maybeGet(s.id).each(l -> live.extend(l))
+      };
+      out.set(b.id.id, live.clone().chill());
+      backward(b, live);
+      if (live.size() != liveIn[b.id.id].size()) {
+        !changed = true;
+        liveIn.set(b.id.id, live.chill())
+      }
+    }
+  };
+  out.chill()
+}
+
+// Updates `live` from the end of block `b` to its start.
+fun backward(b: IR.Block, live: mutable UnorderedSet<Int>): void {
+  b.terminator match {
+  | IR.Invoke(call, _, _) ->
+    for (v in definitionsOf(call)) _ = live.maybeRemove(v.id)
+  | _ -> void
+  };
+  for (v in ReactiveVerify.terminatorValues(b.terminator)) live.insert(v.id);
+  for (i in b.instrs.reversed()) {
+    for (v in definitionsOf(i)) _ = live.maybeRemove(v.id);
+    if (!(i is IR.DebugValue _)) {
+      for (v in ReactiveVerify.usedValues(i)) live.insert(v.id)
+    }
+  }
+}
+
+fun definitionsOf(i: IR.Instr): Array<IR.ValueId> {
+  ReactiveVerify.definedValues(i)
+}
+
+// The function with its collection points, or itself when it needs none.
+fun transform(
+  f: IR.Function,
+  amount: ReactiveAlloc.Amount,
+  autogc: Bool,
+): IR.Function {
+  // An intrinsic is expanded at its call sites, its body never runs.
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty() || f.isIntrinsic()) {
+    return f
+  };
+  noGC = ReactiveAlloc.hasAnnotation(f, "@no_gc");
+  hasGC = !noGC && ReactiveAlloc.hasAnnotation(f, "@gc");
+  callsLocalGC = f.blocks.any(b ->
+    b.instrs.any(isLocalGC) ||
+      (b.terminator match {
+      | IR.Invoke(call, _, _) -> isLocalGC(call)
+      | _ -> false
+      })
+  );
+  isExit = (t: IR.Terminator) ->
+    t match {
+    | IR.Return _
+    | IR.Throw _ ->
+      true
+    | _ -> false
+    };
+  needNote = callsLocalGC || (hasGC && f.blocks.any(b -> isExit(b.terminator)));
+  shouldGC =
+    (!noGC && autogc && amount == ReactiveAlloc.Unbounded()) ||
+    needNote;
+  if (!shouldGC) return f;
+  exitsCollect = !noGC && (hasGC || autogc);
+
+  // Types, constants, parameters and stack objects.
+  types = mutable UnorderedMap<Int, IR.Ty>[];
+  notRoots = mutable UnorderedSet<Int>[];
+  stackObjects = mutable UnorderedSet<Int>[];
+  nextValue = 0;
+  for (p in f.params) {
+    types.set(p.value.id, p.ty);
+    notRoots.insert(p.value.id);
+    !nextValue = max(nextValue, p.value.id + 1)
+  };
+  for (b in f.blocks) {
+    instrs = b.terminator match {
+    | IR.Invoke(call, _, _) -> b.instrs.concat(Array[call])
+    | _ -> b.instrs
+    };
+    for (i in instrs) {
+      for ((v, ty) in definitions(i)) types.set(v.id, ty);
+      // Every defined value, typed or not (constants), takes an id.
+      for (v in definitionsOf(i)) !nextValue = max(nextValue, v.id + 1);
+      i match {
+      | IR.Const(r, _) -> notRoots.insert(r.id)
+      | IR.NewObject(r, _, args, false) if (args.isEmpty()) ->
+        notRoots.insert(r.id)
+      | IR.NewArray(r, _, _, 0) -> notRoots.insert(r.id)
+      | IR.NewObject(r, _, _, true) ->
+        notRoots.insert(r.id);
+        stackObjects.insert(r.id)
+      | _ -> void
+      }
+    }
+  };
+  // Stack objects reachable from each value: through casts and freezes
+  // (from the inliner), and through the fields of other stack objects
+  // (ReactiveEscape puts objects held by stack objects in the frame). A
+  // value that may point to a stack object is not a root itself.
+  locals = ReactiveEscape.Locals::make(f);
+  for ((v, targets) in locals.pointsTo.sets.items()) {
+    if (targets.any(t -> stackObjects.contains(t))) notRoots.insert(v)
+  };
+  isRoot = (v: Int) ->
+    !notRoots.contains(v) && types.maybeGet(v).map(isGCPointer).default(false);
+  escapes = f.params
+    .filter(p -> isGCPointer(p.ty) && p.ty.mutability != DeepFrozen())
+    .map(p -> p.value);
+
+  // Collection points and the values live there.
+  outs = liveOut(f);
+  safepoints = mutable Vector<Safepoint>[];
+  for (b in f.blocks) {
+    live = outs[b.id.id].clone();
+    isCollectingInvoke = b.terminator match {
+    | IR.Invoke(call, _, _) -> isLocalGC(call)
+    | _ -> false
+    };
+    if (isCollectingInvoke) {
+      safepoints.push(
+        Safepoint(
+          b.id.id,
+          b.instrs.size(),
+          live.toArray().map(id -> IR.ValueId(id)),
+          true,
+        ),
+      )
+    };
+    for (v in ReactiveVerify.terminatorValues(b.terminator)) live.insert(v.id);
+    if (exitsCollect && isExit(b.terminator)) {
+      safepoints.push(
+        Safepoint(
+          b.id.id,
+          b.instrs.size(),
+          live.toArray().map(id -> IR.ValueId(id)),
+          hasGC,
+        ),
+      )
+    };
+    // Two collections in a row: only merge if the following one is at least
+    // as strong (never let an automatic exit collection absorb a manual
+    // `localGC()`).
+    nextIsManualCollect = exitsCollect && hasGC && isExit(b.terminator);
+    for (index in Range(0, b.instrs.size()).reversed()) {
+      i = b.instrs[index];
+      for (v in definitionsOf(i)) _ = live.maybeRemove(v.id);
+      if (isLocalGC(i)) {
+        if (!nextIsManualCollect) {
+          safepoints.push(
+            Safepoint(
+              b.id.id,
+              index,
+              live.toArray().map(id -> IR.ValueId(id)),
+              true,
+            ),
+          )
+        };
+        !nextIsManualCollect = true
+      } else if (!(i is IR.DebugValue _)) {
+        !nextIsManualCollect = false
+      };
+      if (!(i is IR.DebugValue _)) {
+        for (v in ReactiveVerify.usedValues(i)) live.insert(v.id)
+      }
+    }
+  };
+
+  // Slots of the roots.
+  slotOf = mutable UnorderedMap<Int, Int>[];
+  slotTypes = mutable Vector<IR.Ty>[];
+  for (sp in safepoints) {
+    for (v in sp.live) {
+      if (isRoot(v.id) && !slotOf.containsKey(v.id)) {
+        slotOf.set(v.id, slotTypes.size());
+        slotTypes.push(types[v.id])
+      }
+    }
+  };
+  byPoint = mutable UnorderedMap<(Int, Int), Safepoint>[];
+  for (sp in safepoints) byPoint.set((sp.block, sp.index), sp);
+
+  // Results of an invoke are stored at the start of its normal block.
+  predecessors = mutable UnorderedMap<Int, Int>[];
+  for (b in f.blocks) {
+    for (t in ReactiveVerify.targets(b.terminator)) {
+      predecessors.set(t.id, predecessors.maybeGet(t.id).default(0) + 1)
+    }
+  };
+  spillAtStart = mutable UnorderedMap<Int, mutable Vector<IR.ValueId>>[];
+  for (b in f.blocks) {
+    b.terminator match {
+    | IR.Invoke(call, normal, _) ->
+      for (v in definitionsOf(call)) {
+        if (slotOf.containsKey(v.id)) {
+          invariant(
+            predecessors.maybeGet(normal.id).default(0) == 1,
+            `${f.id}: GC root ${v} defined by an invoke flows to a join`,
+          );
+          spillAtStart.getOrAdd(normal.id, () -> mutable Vector[]).push(v)
+        }
+      }
+    | _ -> void
+    }
+  };
+
+  note = IR.ValueId(nextValue);
+  !nextValue = nextValue + 1;
+  blocks = f.blocks.mapWithIndex((blockIndex, b) -> {
+    instrs = mutable Vector<IR.Instr>[];
+    positions = mutable Vector<FileRange>[];
+    scopes = mutable Vector<Int>[];
+    push = (i: IR.Instr, pos: FileRange, scope: Int) -> {
+      instrs.push(i);
+      positions.push(pos);
+      scopes.push(scope)
+    };
+    if (blockIndex == 0) push(IR.GcNote(note), f.pos, 0);
+    spillAtStart.maybeGet(b.id.id).each(vs ->
+      for (v in vs) push(IR.Spill(slotOf[v.id], v), b.terminatorPos, 0)
+    );
+    // Uses of a root read its slot.
+    reload = (pos: FileRange, scope: Int) ->
+      (v: IR.ValueId) ->
+        slotOf.maybeGet(v.id) match {
+        | None() -> v
+        | Some(slot) ->
+          r = IR.ValueId(nextValue);
+          !nextValue = nextValue + 1;
+          push(IR.Reload(r, types[v.id], slot), pos, scope);
+          r
+        };
+    collect = (sp: Safepoint, pos: FileRange, scope: Int) -> {
+      live = sp.live.filter(v -> slotOf.containsKey(v.id));
+      objs = mutable Vector<IR.ValueId>[];
+      seen = mutable UnorderedSet<Int>[];
+      for (v in sp.live) {
+        for (o in locals.reachable(v)) {
+          if (stackObjects.contains(o) && !seen.contains(o)) {
+            seen.insert(o);
+            objs.push(IR.ValueId(o))
+          }
+        }
+      };
+      push(
+        IR.GcCollect(
+          note,
+          live.map(v -> slotOf[v.id]),
+          objs.toArray(),
+          escapes,
+          sp.manual,
+        ),
+        pos,
+        scope,
+      )
+    };
+    for ((index, i) in b.instrs.items()) {
+      pos = b.positions[index];
+      scope = b.scopes[index];
+      if (isLocalGC(i)) {
+        byPoint.maybeGet((b.id.id, index)).each(sp -> collect(sp, pos, scope));
+        continue
+      };
+      push(mapInstr(i, reload(pos, scope)), pos, scope);
+      for (v in definitionsOf(i)) {
+        slotOf.maybeGet(v.id).each(slot -> push(IR.Spill(slot, v), pos, scope))
+      }
+    };
+    pos = b.terminatorPos;
+    scope = b.terminatorScope;
+    terminator = b.terminator match {
+    | IR.Invoke(call, normal, _) if (isLocalGC(call)) ->
+      byPoint.maybeGet((b.id.id, b.instrs.size())).each(sp ->
+        collect(sp, pos, scope)
+      );
+      IR.Jump(normal)
+    | t ->
+      byPoint.maybeGet((b.id.id, b.instrs.size())).each(sp ->
+        collect(sp, pos, scope)
+      );
+      mapTerminator(t, reload(pos, scope))
+    };
+    IR.Block(
+      b.id,
+      b.name,
+      instrs.toArray(),
+      positions.toArray(),
+      terminator,
+      b.terminatorPos,
+      scopes.toArray(),
+      b.terminatorScope,
+    )
+  });
+  f with {blocks, gcSlots => slotTypes.toArray()}
+}
+
+// Operation: the collection points of one function.
+fun computeFunction(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<ReactiveModel.InstanceKey, IR.FunctionFile>,
+  key: ReactiveModel.InstanceKey,
+  values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
+  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
+  amounts: SKStore.EHandle<SKStore.SID, ReactiveAlloc.AmountFile>,
+): void {
+  f = values.first.value;
+  autogc = config.get(context, SKStore.IID(0)).value.autogc;
+  amount = amounts
+    .maybeGet(context, SKStore.SID(f.id.toString()))
+    .map(a -> a.value)
+    .default(ReactiveAlloc.Unbounded());
+  writer.set(key, IR.FunctionFile(transform(f, amount, autogc)))
+}
+
+// Input: configuration, specialized functions and their allocation amounts.
+// Output: the functions with their obstack notes and collections.
+fun graph(
+  context: mutable SKStore.Context,
+  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
+  functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+  amounts: SKStore.EHandle<SKStore.SID, ReactiveAlloc.AmountFile>,
+): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
+  functions.map(
+    ReactiveModel.InstanceKey::keyType,
+    IR.FunctionFile::type,
+    context,
+    ReactiveModel.dirName("gc", "functions"),
+    (context, writer, key, values) ~>
+      computeFunction(context, writer, key, values, config, amounts)
+    ,
+  )
+}
+
+module end;
