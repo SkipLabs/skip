@@ -14,7 +14,7 @@ Skip supports pattern matching in `match` expressions, `try ... catch` blocks,
   - Wildcard fields: `C _`
   - Positional: `C(p1, p2)`
   - Named: `C{x => p1, y}` (shorthand `y` binds field `y` to variable `y`)
-  - Mixed: `C(p1){y => p2}`
+  - Mixed: `C(p1){y => p2}` or `C{y => p2}(p1)` (either group order)
 - **As-binding (`@`)**: `x @ pat` binds `x` to the matched value while also
   matching `pat`. The right-hand side is an atomic pattern, so wrap or-patterns
   in parentheses: `x @ (A _ | B _)`.
@@ -82,9 +82,10 @@ Or-patterns are not allowed in `let` / assignment destructuring patterns.
 ## Exhaustiveness and unused patterns
 
 `match` expressions are checked for exhaustiveness and redundant (unused)
-patterns, including across nested or-patterns. If an alternative inside a
-nested or-pattern is redundant (e.g. `Some(1 | 1)`), the compiler points
-directly at the unused alternative.
+patterns, including across nested or-patterns and both groups of mixed
+constructors (as well as parent patterns matching mixed-constructor subclasses).
+If an alternative inside a nested or-pattern is redundant (e.g. `Some(1 | 1)`),
+the compiler points directly at the unused alternative.
 
 `is` and `as` expressions also check that the pattern can actually fail: if the
 value will always match the pattern (including an exhaustive nested or-pattern
