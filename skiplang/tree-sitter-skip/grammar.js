@@ -69,6 +69,7 @@ export default grammar({
     [$.wildcard_type, $.lambda_parameter],
     [$.wildcard_type, $._expression, $.lambda_parameter],
     [$.void_type, $.void_expression],
+    [$.never_type, $.never_expression],
     [$.inst_type, $._contextual_keyword],
     [$.tuple_type, $.tuple_expression],
     [$.tuple_type, $.positional_lambda_type_parameter],
@@ -438,6 +439,7 @@ export default grammar({
     _type: ($) =>
       choice(
         $.void_type,
+        $.never_type,
         $.inst_type,
         $.wildcard_type,
         $.mutable_type,
@@ -450,6 +452,7 @@ export default grammar({
       ),
 
     void_type: ($) => "void",
+    never_type: ($) => "never",
     inst_type: ($) => "inst",
     wildcard_type: ($) => "_",
 
@@ -614,6 +617,7 @@ export default grammar({
         $.return_expression,
         $.break_expression,
         $.continue_expression,
+        $.never_expression,
         $.throw_expression,
         $.yield_expression,
         $.async_expression,
@@ -756,6 +760,8 @@ export default grammar({
       prec.right(PREC.RETURN, seq("break", optional($._expression))),
 
     continue_expression: ($) => "continue",
+
+    never_expression: ($) => "never",
 
     throw_expression: ($) =>
       prec.right(PREC.RETURN, seq("throw", $._expression)),

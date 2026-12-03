@@ -74,6 +74,8 @@ fun type__<Tenv: frozen, Tacc>(
 
   | x @ Ast.TnonNullable() -> (acc, x)
 
+  | x @ Ast.Tnever() -> (acc, x)
+
   | x @ Ast.Tinst() -> (acc, x)
 
   | x @ Ast.Tthis() -> (acc, x)
@@ -199,10 +201,10 @@ fun expr_<Tenv: frozen, Tacc>(
     (acc2, e2) = k(f, env, acc, e);
     (acc2, Ast.Annotated(e2, ty))
 
-  | Ast.Bind(lvalue, rvalue, e) ->
+  | Ast.Bind(lvalue, rvalue, e, implicit_cont) ->
     (acc2, rvalue2) = k(f, env, acc, rvalue);
     (acc3, e2) = k(f, env, acc2, e);
-    (acc3, Ast.Bind(lvalue, rvalue2, e2))
+    (acc3, Ast.Bind(lvalue, rvalue2, e2, implicit_cont))
 
   | Ast.Seq(e1, e2) ->
     (acc2, e12) = k(f, env, acc, e1);
@@ -325,6 +327,7 @@ fun expr_<Tenv: frozen, Tacc>(
     (acc2, e2) = k(f, env, acc, e);
     (acc2, Ast.Mutable(e2))
   | Ast.Continue() -> (acc, Ast.Continue())
+  | Ast.Never() -> (acc, Ast.Never())
   | Ast.Break(eb) ->
     (!acc, !eb) = k(f, env, acc, eb);
     (acc, Ast.Break(eb))

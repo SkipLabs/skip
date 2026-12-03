@@ -53,9 +53,22 @@ class Env{
   // Set of tvars, kept for recursive type detection
   tvars: ISet,
   tparam_constraints: TU.TparamConstraints,
+  // True inside a type constructor (generic class/awaitable/function type
+  // argument), where `never` does not subtype other types because unboxed
+  // value classes (e.g. FastOption) have different layouts and ABIs for
+  // `never` vs other types.
+  in_type_arg: Bool = false,
+  // True only when checking a method override signature at top level so that
+  // `fun m(): never` can override `fun m(): T` (noreturn never writes return
+  // registers) without enabling `(() -> never) <: (() -> T)` on closures.
+  allow_method_return_never: Bool = false,
 }
 
-class Acc{subst: IMap<N.Type_>, constraints: TU.Constraints}
+class Acc{
+  subst: IMap<N.Type_>,
+  constraints: TU.Constraints,
+  diverging_tvars: ISet = ISet[],
+}
 
 // Joins two values of an Orderable modifier lattice according to their
 // variance positions. The ordering is the subtyping lattice: strict < lax.
@@ -134,6 +147,7 @@ fun to_string_(nthis: ?N.Name, subst: IMap<N.Type_>, x: N.Type__): String {
   | N.Tanything() -> "_"
   | N.Tfrozen _ -> "frozen"
   | N.TnonNullable _ -> "nonNullable"
+  | N.Tnever _ -> "never"
   | N.Tset(_, _, _, elts) if (elts.isEmpty()) -> "Unresolved"
   | N.Tpromoted(_, mode, _, _, n, tyl)
   | N.Tapply(mode, n, tyl) ->
@@ -378,7 +392,8 @@ fun freeze_(
   x match {
   | N.Tanything()
   | N.Tfrozen _
-  | N.TnonNullable _ ->
+  | N.TnonNullable _
+  | N.Tnever _ ->
     x
   | N.Tapply(_, class_name, tyl) ->
     N.Tapply(
@@ -558,7 +573,8 @@ fun chill_(
   x match {
   | N.Tanything()
   | N.Tfrozen _
-  | N.TnonNullable _ ->
+  | N.TnonNullable _
+  | N.Tnever _ ->
     x
   | N.Tapply(_, class_name, tyl) ->
     N.Tapply(
@@ -742,7 +758,8 @@ fun to_readonly_exn(
 
   | (_, N.Tanything())
   | (_, N.Tfrozen _)
-  | (_, N.TnonNullable _) ->
+  | (_, N.TnonNullable _)
+  | (_, N.Tnever _) ->
     x
 
   | (fr, N.Tawaitable _) -> error_readonly_awaitable(caller_pos, fr)
@@ -939,6 +956,7 @@ fun promote(
   | (_, N.Tanything()) -> x
   | (fr, N.Tfrozen _) -> (fr, N.Tfrozen(variance))
   | (fr, N.TnonNullable _) -> (fr, N.TnonNullable(variance))
+  | (fr, N.Tnever _) -> (fr, N.Tnever(variance))
   | (pos, N.Tnamed(names, ty)) ->
     ty1 = promote(context, env, variance, subst, ty);
     (pos, N.Tnamed(names, ty1))
@@ -1234,8 +1252,63 @@ fun join(
     join_into_new_tvar(context, next_id, env, acc, tvar, ty1)
   | (_, (_, N.Tnamed _), _, (_, N.Tanything())) -> (acc, ty1)
   | (_, (_, N.Tanything()), _, (_, N.Tnamed _)) -> (acc, ty2)
+  | (
+    _,
+    (_, N.Tnamed _),
+    (_, N.Tnever(A.Vplus())),
+    _,
+  ) if (!env.in_type_arg && !env.solving_constraints) ->
+    (acc, ty1)
+  | (
+    (_, N.Tnever(A.Vplus())),
+    _,
+    _,
+    (_, N.Tnamed _),
+  ) if (!env.in_type_arg && !env.solving_constraints) ->
+    (acc, ty2)
+  | (
+    non_named_ty1,
+    (_, N.Tnamed _),
+    non_named_ty2 @ (_, N.Tnever(A.Vplus())),
+    _,
+  ) if (!env.in_type_arg && env.solving_constraints) ->
+    if (can_never_satisfy_constraint(context, acc.subst, ty1)) {
+      (acc, ty1)
+    } else {
+      join_(context, next_id, env, acc, non_named_ty1, non_named_ty2)
+    }
+  | (
+    non_named_ty1 @ (_, N.Tnever(A.Vplus())),
+    _,
+    non_named_ty2,
+    (_, N.Tnamed _),
+  ) if (!env.in_type_arg && env.solving_constraints) ->
+    if (can_never_satisfy_constraint(context, acc.subst, ty2)) {
+      (acc, ty2)
+    } else {
+      join_(context, next_id, env, acc, non_named_ty1, non_named_ty2)
+    }
   | (non_named_ty1, _, non_named_ty2, _) ->
     join_(context, next_id, env, acc, non_named_ty1, non_named_ty2)
+  }
+}
+
+private fun can_never_satisfy_constraint(
+  context: mutable SKStore.Context,
+  subst: IMap<N.Type_>,
+  other_ty: N.Type_,
+): Bool {
+  // When solving type-parameter constraints (e.g. `T: Bound` or `when [T: U]`),
+  // a non-trait upper bound grants zero-cost variance subtyping (`?T <: ?Bound`,
+  // `() -> T <: () -> Bound`, `Result<T, E> <: Result<Bound, E>`) inside the
+  // generic body, which is ABI-unsound when `T = never`. Only allow traits,
+  // `frozen`, `nonNullable`, and `never` itself.
+  unfold_type(subst, other_ty) match {
+  | (_, N.Tfrozen _)
+  | (_, N.TnonNullable _)
+  | (_, N.Tnever _) ->
+    true
+  | _ -> is_tset_all_ktype(context, subst, other_ty)
   }
 }
 
@@ -1257,6 +1330,26 @@ fun join_(
   | (tvar @ (_, N.Tvar(_)), other_ty)
   | (other_ty, tvar @ (_, N.Tvar(_))) ->
     join_into_new_tvar(context, next_id, env, acc, tvar, other_ty)
+
+  /* Bottom type: never */
+  | ((pos, N.Tnever(var1)), (_, N.Tnever(var2))) ->
+    (acc, (pos, N.Tnever(join_variance(var1, var2))))
+  | ((_, N.Tnever(A.Vplus())), other_ty)
+  | (other_ty, (_, N.Tnever(A.Vplus()))) if (
+    !env.in_type_arg &&
+    !env.solving_constraints
+  ) ->
+    (acc, other_ty)
+  | ((_, N.Tnever(A.Vplus())), other_ty)
+  | (other_ty, (_, N.Tnever(A.Vplus()))) if (
+    !env.in_type_arg &&
+    env.solving_constraints
+  ) ->
+    if (can_never_satisfy_constraint(context, acc.subst, other_ty)) {
+      (acc, other_ty)
+    } else {
+      throw Join(ty1, ty2)
+    }
 
   | (
     (pos, N.Tlambda(var1, id, mods1, ty11)),
@@ -1307,16 +1400,24 @@ fun join_(
     if (!params_compatible(params1, params2)) {
       throw Join(ty1, ty2)
     };
+    arg_env = env with {
+      in_type_arg => true,
+      allow_method_return_never => false,
+    };
     (!acc, params) = join_params(
       context,
       next_id,
-      env,
+      arg_env,
       pos,
       acc,
       params1,
       params2,
     );
-    (!acc, rty) = join(context, next_id, env, acc, rty1, rty2);
+    ret_env = env with {
+      in_type_arg => !env.allow_method_return_never,
+      allow_method_return_never => false,
+    };
+    (!acc, rty) = join(context, next_id, ret_env, acc, rty1, rty2);
     exn = Join(ty1, ty2);
     mods = join_tfun_modifiers(exn, variance1, mods1, variance2, mods2);
     variance = join_variance(variance1, variance2);
@@ -1419,7 +1520,11 @@ fun join_(
   /* Awaitable */
   | ((fr, N.Tawaitable(v1, inner1)), (_, N.Tawaitable(v2, inner2))) ->
     var = join_variance(v1, v2);
-    (!acc, inner) = join(context, next_id, env, acc, inner1, inner2);
+    arg_env = env with {
+      in_type_arg => true,
+      allow_method_return_never => false,
+    };
+    (!acc, inner) = join(context, next_id, arg_env, acc, inner1, inner2);
     (acc, (fr, N.Tawaitable(var, inner)))
   /* Object types */
   | ((_, N.Tset(_, _, _, elts)), _)
@@ -1482,7 +1587,11 @@ fun join_(
       tyl2,
     );
     var = join_variance(var1, var2);
-    (!acc, tyl) = join_list_(context, next_id, env, acc, tyl1, tyl2);
+    arg_env = env with {
+      in_type_arg => true,
+      allow_method_return_never => false,
+    };
+    (!acc, tyl) = join_list_(context, next_id, arg_env, acc, tyl1, tyl2);
     tparams = join_set_tparams(var1, tparams1, var2, tparams2);
     (acc, (pos, N.Tpromoted(var, mode, SSet[], tparams, n1, tyl)))
   | (t1 @ (_, N.Tpromoted _), t2 @ (_, N.Tpromoted _)) ->
@@ -1835,7 +1944,11 @@ fun join_tpromoted_tyl(
       valid = validConditions(context, next_id, env, acc, elt);
       if (!valid) throw exn;
 
-      return join_list(context, next_id, env, pos, acc, tyl1, elt.targs)
+      arg_env = env with {
+        in_type_arg => true,
+        allow_method_return_never => false,
+      };
+      return join_list(context, next_id, arg_env, pos, acc, tyl1, elt.targs)
     }
   };
 
@@ -2219,10 +2332,11 @@ fun join_set_elt(
 ): (Acc, N.InterElt) {
   pos = elt1.name.i0;
   assert(compare(elt1.name.i1, elt2.name.i1) is EQ());
+  arg_env = env with {in_type_arg => true, allow_method_return_never => false};
   (!acc, targs) = join_list(
     context,
     next_id,
-    env,
+    arg_env,
     pos,
     acc,
     elt1.targs,
@@ -2450,8 +2564,18 @@ fun join_tvar(
 
   // The end of each tvar chain points to nothing, so just add a tvar
   | (None(), None()) ->
-    tvar = (pos, N.Tvar(next_id()));
-    (fwd_tvar(fwd_tvar(acc, n2, tvar), n1, tvar), tvar)
+    tvar_id = next_id();
+    tvar = (pos, N.Tvar(tvar_id));
+    !acc = fwd_tvar(fwd_tvar(acc, n2, tvar), n1, tvar);
+    !acc = if (
+      acc.diverging_tvars.contains(n1) &&
+      acc.diverging_tvars.contains(n2)
+    ) {
+      acc with {diverging_tvars => acc.diverging_tvars.set(tvar_id)}
+    } else {
+      acc
+    };
+    (acc, tvar)
   // The end of each tvar chain points to a type, so tie the chains together
   // and join the types
   | _ ->
@@ -2681,6 +2805,7 @@ fun is_not_nullable(env: Env, ty_: N.Type_): Bool {
   | N.Tvar _ ->
     invariant_violation("should already be handled")
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tawaitable _
   | N.Tfun _
   | N.Tset _
@@ -2948,6 +3073,8 @@ private fun is_frozen_map(
   | N.TnonNullable _ ->
     None()
 
+  | N.Tnever _ -> Some(SortedMap[])
+
   | N.Tawaitable _ -> None()
 
   | N.Tpromoted(_, N.MnotFrozen _, _, _, _, _)
@@ -3104,6 +3231,7 @@ fun has_unresolved_(subst: IMap<N.Type_>, x: N.Type__): Bool {
   x match {
   | N.Tfrozen _
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tanything() ->
     false
   | N.Tpromoted(_, _, _, _, _, tyl)

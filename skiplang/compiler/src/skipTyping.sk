@@ -939,6 +939,14 @@ fun setReturnType(
   // codegen a subclass of Iterator for the generator's implementation.
   yields match {
   | Some(yieldPos) ->
+    N.unfold_tnamed(ty) match {
+    | (_, N.Tnever _) ->
+      SkipError.error(
+        yieldPos,
+        "Generators must return 'mutable Iterator<_>'\nThis function is a generator because of 'yield'",
+      )
+    | _ -> void
+    };
     var = TUtils.fresh(next_id, (yieldPos, void));
     iterTy = TUtils.make_tapply(
       context,
@@ -1561,6 +1569,7 @@ fun inner_type_for_class_opt(acc: TUtils.Acc, ty: N.Type_): ?N.Type_ {
     }
   | N.Tfrozen _
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tanything()
   | N.Tfun _
   | N.Tawaitable _
@@ -1597,6 +1606,7 @@ fun inner_type_for_class_add_outer_frozen(
   | (_, N.Tparam _)
   | (_, N.Tfrozen _)
   | (_, N.TnonNullable _)
+  | (_, N.Tnever _)
   | (_, N.Tanything())
   | (_, N.Tawaitable _)
   | (_, N.Tfun _)
@@ -2332,6 +2342,45 @@ private base class ExprState {
   }
 }
 
+fun make_diverging_tvar(
+  next_id: () -> Int,
+  acc: TUtils.Acc,
+  pos: FileRange,
+): (TUtils.Acc, N.Type_) {
+  id = next_id();
+  !acc.diverging_tvars = acc.diverging_tvars.set(id);
+  (acc, (pos, N.Tvar(id)))
+}
+
+fun coerce_never_expr(
+  next_id: () -> Int,
+  acc: TUtils.Acc,
+  e: TAst.Expr,
+): (TUtils.Acc, TAst.Expr) {
+  (ty, (pos, _)) = e;
+  Types.unfold_type(acc.subst, ty) match {
+  | (_, N.Tnever _) ->
+    (!acc, dty) = make_diverging_tvar(next_id, acc, pos);
+    (acc, (dty, (pos, TAst.Annotated(e, dty))))
+  | _ -> (acc, e)
+  }
+}
+
+fun is_never_type(acc: TUtils.Acc, ty: N.Type_): Bool {
+  ty match {
+  | (_, N.Tnever _) -> true
+  | (_, N.Tvar(id)) ->
+    acc.subst.maybeGet(id) match {
+    | None() -> acc.diverging_tvars.contains(id)
+    | Some(inner) -> is_never_type(acc, inner)
+    }
+  | (_, N.Tnamed(_, inner))
+  | (_, N.Tdefault(inner)) ->
+    is_never_type(acc, inner)
+  | _ -> false
+  }
+}
+
 fun expr(
   context: mutable SKStore.Context,
   next_id: () -> Int,
@@ -2346,34 +2395,119 @@ fun expr(
     stack.pop() match {
     | nx @ NExpr _ ->
       nx.expr match {
-      | (pos, N.Bind(var_name, rvalue, e)) ->
+      | (pos, N.Bind(var_name, rvalue, e, implicit_cont)) ->
         if (env.locals.containsKey(var_name.i1)) {
           SkipError.error(var_name.i0, already_bound_msg(var_name))
         } else {
           (!acc, value) = expr(context, next_id, env, acc, rvalue);
           ty = TAstUtils.get_type(value);
-          (!env, !acc) = TUtils.bind_local_var(env, acc, ty, var_name);
-          binding = (ty, var_name, TAstUtils.default_binding_info);
-          stack.push(BindState{pos, binding, value});
-          stack.push(NExpr{expr => e})
+          if (!implicit_cont && is_never_type(acc, ty)) {
+            e match {
+            | (never_pos, N.Never()) ->
+              (!acc, seq_ty) = make_diverging_tvar(next_id, acc, never_pos);
+              never_ty = (never_pos, N.Tnever(Ast.Vplus()));
+              binding = (ty, var_name, TAstUtils.default_binding_info);
+              !res = Some(
+                (
+                  seq_ty,
+                  (
+                    pos,
+                    TAst.Bind(
+                      binding,
+                      value,
+                      (never_ty, (never_pos, TAst.Never())),
+                    ),
+                  ),
+                ),
+              )
+            | (_, N.Seq((_, N.Never()), e3)) if (env.check_unreachable) ->
+              SkipError.errorl(
+                List[
+                  (e3.i0, "Unreachable code"),
+                  (TAstUtils.expr_pos(value), "This expression never returns"),
+                ],
+              )
+            | (_, N.YieldBreak(true)) ->
+              (!env, !acc) = TUtils.bind_local_var(env, acc, ty, var_name);
+              binding = (ty, var_name, TAstUtils.default_binding_info);
+              stack.push(BindState{pos, binding, value});
+              stack.push(NExpr{expr => e})
+            | _ if (!env.check_unreachable) ->
+              (!env, !acc) = TUtils.bind_local_var(env, acc, ty, var_name);
+              binding = (ty, var_name, TAstUtils.default_binding_info);
+              stack.push(BindState{pos, binding, value});
+              stack.push(NExpr{expr => e})
+            | _ ->
+              SkipError.errorl(
+                List[
+                  (e.i0, "Unreachable code"),
+                  (TAstUtils.expr_pos(value), "This expression never returns"),
+                ],
+              )
+            }
+          } else {
+            (!env, !acc) = TUtils.bind_local_var(env, acc, ty, var_name);
+            binding = (ty, var_name, TAstUtils.default_binding_info);
+            stack.push(BindState{pos, binding, value});
+            stack.push(NExpr{expr => e})
+          }
         }
       | (_, N.Seq(e1, e2)) ->
         (!acc, e11) = expr(context, next_id, env, acc, e1);
         e1_pos = TAstUtils.expr_pos(e11);
         ty1 = TAstUtils.get_type(e11);
-        ty2 = TUtils.make_tvoid(e1_pos, Ast.Vminus());
-        (!acc, _) = TUtils.join(
-          context,
-          next_id,
-          env,
-          e1_pos,
-          "Non-void expressions must be the last expression in an expression sequence. Either use the expression result, or bind it to a variable whose name starts with '_'.",
-          acc,
-          ty1,
-          ty2,
-        );
-        stack.push(SeqState{left => e11});
-        stack.push(NExpr{expr => e2})
+        if (is_never_type(acc, ty1)) {
+          e2 match {
+          | (never_pos, N.Never()) ->
+            (!acc, seq_ty) = make_diverging_tvar(next_id, acc, never_pos);
+            never_ty = (never_pos, N.Tnever(Ast.Vplus()));
+            !res = Some(
+              (
+                seq_ty,
+                (
+                  never_pos,
+                  TAst.Seq(e11, (never_ty, (never_pos, TAst.Never()))),
+                ),
+              ),
+            )
+          | (_, N.Seq((_, N.Never()), e3)) if (env.check_unreachable) ->
+            SkipError.errorl(
+              List[
+                (e3.i0, "Unreachable code"),
+                (e1_pos, "This expression never returns"),
+              ],
+            )
+          | (_, N.YieldBreak(true)) ->
+            // Compiler-synthesized trailing `yield break` at the end of a generator
+            stack.push(SeqState{left => e11});
+            stack.push(NExpr{expr => e2})
+          | _ if (!env.check_unreachable) ->
+            // Compiler-synthesized wrapper (e.g. try/finally desugaring)
+            stack.push(SeqState{left => e11});
+            stack.push(NExpr{expr => e2})
+          | _ ->
+            SkipError.errorl(
+              List[
+                (e2.i0, "Unreachable code"),
+                (e1_pos, "This expression never returns"),
+              ],
+            )
+          }
+        } else {
+          ty2 = TUtils.make_tvoid(e1_pos, Ast.Vminus());
+          (!acc, _) = TUtils.join(
+            context,
+            next_id,
+            env,
+            e1_pos,
+            "Non-void expressions must be the last expression in an expression sequence. Either use the expression result, or bind it to a variable whose name starts with '_'.",
+            acc,
+            ty1,
+            ty2,
+          );
+          stack.push(SeqState{left => e11});
+          stack.push(NExpr{expr => e2})
+        }
       | (
         pos,
         N.Binop((bpos, bop), e1, e2),
@@ -2525,7 +2659,7 @@ fun expr(
       !res = Some((ty, call.i1))
     }
   };
-  (acc, res.fromSome())
+  coerce_never_expr(next_id, acc, res.fromSome())
 }
 
 fun finish_call(
@@ -2932,6 +3066,7 @@ fun can_annotate_try_type(ty: N.Type_): Bool {
   | N.Tanything()
   | N.Tfrozen _
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tparam _ ->
     true
   | N.Tvar _
@@ -2995,7 +3130,7 @@ fun expr_try(
   | (None(), None()) ->
     invariant_violation("Try expression must have catch or finally.")
   };
-  expr(context, next_id, env, acc, desugared)
+  expr(context, next_id, env with {check_unreachable => false}, acc, desugared)
 }
 
 fun expr_(
@@ -3229,7 +3364,8 @@ fun expr_(
         expected_ty,
         ret_ty,
       );
-      (acc, ((pos, N.Tanything()), (pos, TAst.Return(typed_ret_expr))))
+      (!acc, ret_dty) = make_diverging_tvar(next_id, acc, pos);
+      (acc, (ret_dty, (pos, TAst.Return(typed_ret_expr))))
     }
   | N.Yield(yield_expr) ->
     expected_ty = env.yield_type.getType(pos);
@@ -3248,10 +3384,11 @@ fun expr_(
     );
     tvoid = TUtils.make_tvoid(pos, Ast.Vplus());
     (acc, (tvoid, (pos, TAst.Yield(typed_yield_expr))))
-  | N.YieldBreak() ->
+  | N.YieldBreak _ ->
     // Use this just for error checking.
     _ = env.yield_type.getType(pos);
-    (acc, ((pos, N.Tanything()), (pos, TAst.YieldBreak())))
+    (!acc, yb_dty) = make_diverging_tvar(next_id, acc, pos);
+    (acc, (yb_dty, (pos, TAst.YieldBreak())))
   | N.Classname(name, tyl) ->
     (acc1, cd, oty) = TUtils.instantiate_object_type(
       context,
@@ -3429,8 +3566,8 @@ fun expr_(
       TUtils.make_texn(e_pos, Ast.Vminus()),
       e_ty,
     );
-    ret_ty = (pos, N.Tanything());
-    (acc2, (ret_ty, (pos, TAst.Throw(e2))))
+    (acc3, ret_ty) = make_diverging_tvar(next_id, acc2, pos);
+    (acc3, (ret_ty, (pos, TAst.Throw(e2))))
   | N.Async(fvs, async_block) ->
     block_type = TUtils.fresh(next_id, (pos, void));
     !env = env with {
@@ -3579,7 +3716,7 @@ fun expr_(
   | N.Match(match_expr, mbl) ->
     (acc1, e1) = expr(context, next_id, env, acc, match_expr);
     e_ty = TAstUtils.get_type(e1);
-    rty = TUtils.fresh(next_id, (pos, void));
+    (!acc1, rty) = make_diverging_tvar(next_id, acc1, pos);
     (acc2, mbl1, rty1) = match_branch_list(
       context,
       next_id,
@@ -3616,12 +3753,13 @@ fun expr_(
       };
       (acc_m, e_ty_m)
     };
-    acc3 = fin_opt match {
-    | None() -> acc2
+    (acc3, fin_diverges) = fin_opt match {
+    | None() -> (acc2, false)
     | Some(fin) ->
       (acc_f, fin1) = expr(context, next_id, env, acc2, fin);
       fin_pos = TAstUtils.expr_pos(fin1);
       fin_ty = TAstUtils.get_type(fin1);
+      fin_div = is_never_type(acc_f, fin_ty);
       void_ty = TUtils.make_tvoid(fin_pos, Ast.Vminus());
       (acc_f2, _) = TUtils.join(
         context,
@@ -3633,14 +3771,31 @@ fun expr_(
         fin_ty,
         void_ty,
       );
-      acc_f2
+      (acc_f2, fin_div)
     };
 
     // Then, if it succeeded, use the inferred expression type to construct
     // the desugared call(s) to vtry, starting from the original `acc` so no
     // throwaway lambdas from the check above leak into `acc.lambdas`.
+    try_diverges = fin_diverges || is_never_type(acc3, e_ty1);
     filled_ty = Types.fill_vars(acc3.subst, e_ty1);
-    expr_try(context, next_id, env, acc, pos, l1, l2_opt, l3_opt, filled_ty)
+    (!acc, try_expr) = expr_try(
+      context,
+      next_id,
+      env,
+      acc,
+      pos,
+      l1,
+      l2_opt,
+      l3_opt,
+      filled_ty,
+    );
+    if (try_diverges) {
+      (!acc, dty) = make_diverging_tvar(next_id, acc, pos);
+      (acc, (dty, (pos, TAst.Seq(try_expr, (dty, (pos, TAst.Never()))))))
+    } else {
+      (acc, try_expr)
+    }
   | N.Concurrent _ -> invariant_violation("TODO concurrent")
   | N.Array(mut, tyl, el) ->
     mode = mut match {
@@ -3860,7 +4015,13 @@ fun expr_(
     if (env.break_type is None()) {
       SkipError.error(pos, "Unexpected 'continue' found outside a loop")
     };
-    (acc, ((pos, N.Tanything()), (pos, TAst.Continue())))
+    (!acc, cont_dty) = make_diverging_tvar(next_id, acc, pos);
+    (acc, (cont_dty, (pos, TAst.Continue())))
+  | N.Never() ->
+    SkipError.error(
+      pos,
+      "Reachable 'never' statement. Control flow can reach this point; 'never' is only allowed immediately after an expression that never returns.",
+    )
   | N.Break(neb) ->
     env.break_type match {
     | None() -> SkipError.error(pos, "Unexpected 'break' found outside a loop")
@@ -3877,7 +4038,8 @@ fun expr_(
         ty,
         break_type,
       );
-      (acc, ((pos, N.Tanything()), (pos, TAst.Break(eb))))
+      (!acc, brk_dty) = make_diverging_tvar(next_id, acc, pos);
+      (acc, (brk_dty, (pos, TAst.Break(eb))))
     }
   | N.Loop(nbody) ->
     (!acc, break_type, body) = loop_body(
@@ -5063,6 +5225,7 @@ fun check_concrete_pat_type(
   // Nonsense types that will be covered elsewhere
   | N.Tfrozen _
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tanything()
   | N.Tlambda _
   | N.Tfun _
@@ -5123,7 +5286,7 @@ fun loop_body(
   acc: TUtils.Acc,
   nbody: N.Expr,
 ): (TUtils.Acc, N.Type_, TAst.Expr) {
-  break_type = (fr, TUtils.fresh_(next_id));
+  (!acc, break_type) = make_diverging_tvar(next_id, acc, fr);
   body_env = env with {break_type => Some(break_type)};
   (!acc, body) = expr(context, next_id, body_env, acc, nbody);
   tvoid = TUtils.make_tvoid(body.i1.i0, Ast.Vminus());
@@ -6339,6 +6502,7 @@ fun check_fields(
           parent_class.name.i1 +
           "'";
         msg = "Invalid override" + root_msg;
+        is_method = child_field.eltk is N.EMethod();
         (!acc, _) = TUtils.join(
           context,
           next_id,
@@ -6348,6 +6512,8 @@ fun check_fields(
           acc,
           child_ty3,
           parent_ty3,
+          !is_method,
+          is_method,
         );
         child_fdtsubst_expanded = child_fdtsubst.map((_, x) ->
           TUtils.expand_type(context, env, acc, x)

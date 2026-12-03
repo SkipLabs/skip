@@ -479,6 +479,7 @@ base class Type__ {
   | Tthis()
   | Tfrozen()
   | TnonNullable()
+  | Tnever()
   | Tapply(Type_name, Array<Type_>)
   | Ttuple(Array<Type_>)
   | Tfun(Lam_modifier, Parameters<Type_>, Type_)
@@ -521,7 +522,7 @@ base class Expr_ {
    * bound variables when traversing expressions.
    * Bind(lvalue, type_annotation, rvalue, rest_of_expression)
    */
-  | Bind(Lvalue, Expr, Expr)
+  | Bind(Lvalue, Expr, Expr, Bool = false)
   /*  lvalue = rvalue or (lvalue : type) = rvalue
    *  Note that since the LHS must already be defined, the lvalue could in
    *  some sense be seen as an rvalue (hence the way we allow typing)
@@ -551,6 +552,7 @@ base class Expr_ {
   | TemplateLiteral(Call_args)
 
   | Continue()
+  | Never()
   | Break(Expr)
   | Loop(body: Expr)
   | DoWhile(body: Expr, condition: Expr, withoutBreak: Expr)

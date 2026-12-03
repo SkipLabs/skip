@@ -328,6 +328,13 @@ mutable class SkipParser{
     ParseTree.VoidTypeTree{range => token.range, token};
   }
 
+  // never-type:
+  //    never
+  mutable fun parseNever(): ParseTree {
+    token = this.eatTree(TokenKind.NEVER());
+    ParseTree.NeverTypeTree{range => token.range, token};
+  }
+
   // mutable-type:
   //    mutable  primary-type-specifier
   mutable fun parseMutableTypeSpecifier(): ParseTree {
@@ -592,6 +599,8 @@ mutable class SkipParser{
     | TokenKind.CARET()
     // void
     | TokenKind.VOID()
+    // never
+    | TokenKind.NEVER()
     // this
     | TokenKind.THIS()
     //lambda
@@ -729,6 +738,8 @@ mutable class SkipParser{
     | TokenKind.CARET() -> this.parseReactTypeSpecifier()
     // void
     | TokenKind.VOID() -> this.parseVoid()
+    // never
+    | TokenKind.NEVER() -> this.parseNever()
     // this
     | TokenKind.THIS() -> this.parseThisPrefixedTypeSpecifier()
     // mutable
@@ -3539,6 +3550,7 @@ mutable class SkipParser{
     | TokenKind.LOOP() -> this.parseInfiniteLoopExpression()
     | TokenKind.WHILE() -> this.parseWhileLoopExpression()
     | TokenKind.CONTINUE() -> this.tokenResult()
+    | TokenKind.NEVER() -> this.tokenResult()
     | TokenKind.BREAK() -> this.parseBreakExpression()
     | TokenKind.YIELD() -> this.parseYield()
     | TokenKind.RETURN() -> this.parseReturnExpression()
@@ -4999,6 +5011,7 @@ mutable class SkipParser{
     | TokenKind.WHILE()
     | TokenKind.BREAK()
     | TokenKind.CONTINUE()
+    | TokenKind.NEVER()
     | TokenKind.YIELD()
     | TokenKind.FOREACH_FIELD()
     | TokenKind.FOREACH_FUNCTION()

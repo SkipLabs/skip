@@ -1327,6 +1327,7 @@ fun replace_inst_type_(cd: A.Class_def, t: A.Type__): A.Type__ {
   | A.Tthis()
   | A.Tfrozen()
   | A.TnonNullable()
+  | A.Tnever()
   | A.Tabstract _ ->
     t
   | A.Tinst() ->
@@ -1389,9 +1390,9 @@ fun replace_inst_expr_cps(
 ): A.Expr {
   (pos, e_) = e;
   e_ match {
-  | A.Bind(lv, rv, next_e) ->
+  | A.Bind(lv, rv, next_e, ic) ->
     rv1 = replace_inst_expr(cd, rv);
-    replace_inst_expr_cps((ek -> k((pos, A.Bind(lv, rv1, ek)))), cd, next_e)
+    replace_inst_expr_cps((ek -> k((pos, A.Bind(lv, rv1, ek, ic)))), cd, next_e)
   | A.Seq(e1, e2) ->
     e11 = replace_inst_expr(cd, e1);
     replace_inst_expr_cps((e21 -> k((pos, A.Seq(e11, e21)))), cd, e2)
@@ -1471,6 +1472,7 @@ fun replace_inst_expr__(cd: A.Class_def, e_: A.Expr_): A.Expr_ {
     )
   | A.Mutable(e) -> A.Mutable(k(e))
   | A.Continue() -> A.Continue()
+  | A.Never() -> A.Never()
   | A.Break(eb) -> A.Break(k(eb))
   | A.Loop(eb) -> A.Loop(k(eb))
   | A.DoWhile(body, condition, withoutBreak) ->

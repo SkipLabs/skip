@@ -43,7 +43,7 @@ Comments: `// line` and `/* non-nested block */`.
 
 ### Keywords
 
-- **Hard keywords**: `as`, `async`, `await`, `break`, `catch`, `children`, `class`, `const`, `continue`, `do`, `else`, `extends`, `false`, `for`, `fun`, `if`, `in`, `loop`, `macro`, `module`, `mutable`, `native`, `private`, `protected`, `readonly`, `return`, `static`, `this`, `throw`, `trait`, `true`, `try`, `uses`, `void`, `while`, `yield`, `overridable`, `frozen`, `deferred`, `untracked`, `final`, `#forEachField`, `#forEachFunction`, `#log`, `#env`.
+- **Hard keywords**: `as`, `async`, `await`, `break`, `catch`, `children`, `class`, `const`, `continue`, `do`, `else`, `extends`, `false`, `for`, `fun`, `if`, `in`, `loop`, `macro`, `module`, `mutable`, `native`, `never`, `private`, `protected`, `readonly`, `return`, `static`, `this`, `throw`, `trait`, `true`, `try`, `uses`, `void`, `while`, `yield`, `overridable`, `frozen`, `deferred`, `untracked`, `final`, `#forEachField`, `#forEachFunction`, `#log`, `#env`.
 - **Contextual keywords**: `alias`, `base`, `default`, `end`, `extension`, `from`, `inst`, `is`, `match`, `nonNullable`, `type`, `value`, `with`, `_`.
 - **Rejected non-keywords**: `public`, `let`, `var`, `val`, `fn`, `func`, `function`, `===`, `!==`, `**`.
 
@@ -113,20 +113,24 @@ fun bindingsDemo(): Int {
 ### Control Flow (All Expressions)
 
 - **`if`**: `if (cond) e1 else e2`. Condition must be parenthesized. Omitting `else` implies `else void`, so `e1` must be `void`.
-- **`loop`**: `loop { ...; break value }`. Type is the join of all `break` expressions.
+- **`loop`**: `loop { ...; break value }`. Type is the join of all `break` expressions, or `never` when there is no `break`.
 - **`while` / `do ... while`**: `while (cond) body [else noBreakExpr]`, `do body while (cond) [else noBreakExpr]`. `while (true)` is rejected (use `loop`). The `else` branch runs only when the loop terminates normally without `break`.
 - **`for`**: `for (binding in coll) body [else noBreakExpr]`:
   - `for (x in coll)` iterates `coll.values()`.
   - `for ((a, b) in pairs)` destructures tuples from `.values()`.
   - `for (k => v in map)` iterates `map.items()`.
   - No C-style `for (;;)`.
-- **`break expr` / `continue` / `return expr`**: `break` and `return` always take an explicit value (`break void`, `return void`).
+- **`break expr` / `continue` / `return expr`**: `break` and `return` always take an explicit value (`break void`, `return void`). All three diverge.
 - **`try` / `catch` / `throw`**:
   - `try { body } catch { | MyExn(m) -> handle(m) | e -> fallback(e) }`
-  - `throw expr` takes any `Exception` subclass (bottom type).
+  - `throw expr` takes any `Exception` subclass and diverges.
   - **Restriction**: `return`, `break`, and `continue` are forbidden directly inside `try`/`catch`.
 - **Generators (`yield` / `yield break`)**:
   - Any function, method, or lambda containing `yield expr` (or `yield break`) is a generator and must return `mutable Iterator<T>`. An implicit `yield break` is appended at the end.
+- **`never` (bottom type & unreachability assertion)**:
+  - `never` is the uninhabited bottom type for functions that never return normally (including `native fun ...: never`, which emits LLVM `noreturn` automatically). It vacuously satisfies trait, `frozen`, `nonNullable`, and `never` type-parameter constraints (not class or other type-parameter bounds), is valid in type arguments (`Result<T, never>`, `?never`, `^never`), and may covariantly override a method's return type (`fun m(): never`).
+  - Diverging expressions (`throw`, `return`, `break`, `continue`, `yield break`, breakless `loop`, and calls returning `never`) coerce to any expected expression type. Inside generic, function, or awaitable type arguments, `never` does not implicitly subtype other types (convert explicitly with `.map(x -> x)` or `() -> f()`).
+  - Code following a diverging expression in a sequence or binding is a compile-time `Unreachable code` error, except `e; never`, which statically asserts that `e` diverges; a reachable `never` statement is a compile error.
 
 ```skip
 fun findFirstPositive(xs: Array<Int>): ?Int {

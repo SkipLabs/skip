@@ -236,6 +236,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     tree match {
     | ParseTree.VoidTypeTree _ ->
       SkipAst.Tapply(SkipAst.Tclass((this.convertPos(tree), "Void")), Array[])
+    | ParseTree.NeverTypeTree _ -> SkipAst.Tnever()
     | ParseTree.UnderscoreTypeTree _ -> SkipAst.Tunder()
     | ParseTree.InstTypeTree _ -> SkipAst.Tinst()
     | ParseTree.NonNullableTypeTree _ -> SkipAst.TnonNullable()
@@ -594,6 +595,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
           colonTypeSpecifier,
           right,
           (this.convertPos(tree), SkipAst.evoid_),
+          true,
         ),
       )
     | ParseTree.TemplateLiteralExpressionElementTree{expression} ->
@@ -1014,10 +1016,10 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
         colonTypeSpecifier,
         right,
       } ->
-        scope = if (acc.isNone()) {
-          (this.convertPos(head), SkipAst.evoid_)
+        (scope, implicit_cont) = if (acc.isNone()) {
+          ((this.convertPos(head), SkipAst.evoid_), true)
         } else {
-          acc.fromSome()
+          (acc.fromSome(), false)
         };
         this.convertExpressionSequenceTailRev(
           tail,
@@ -1030,6 +1032,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
                 colonTypeSpecifier,
                 right,
                 scope,
+                implicit_cont,
               ),
             ),
           ),
@@ -1157,6 +1160,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     | TokenKind.TEMPLATE_LITERAL_STRING() ->
       SkipAst.Literal(this.convertLiteral(token))
     | TokenKind.CONTINUE() -> SkipAst.Continue()
+    | TokenKind.NEVER() -> SkipAst.Never()
     | _ -> invariant_violation("Unexpected token expression: " + token)
     }
   }
@@ -1322,6 +1326,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       this.convertLValue(left),
       this.convertExpression(this.eqdot(this.remove_bang(left), right)),
       (range, SkipAst.evoid_),
+      true,
     )
   }
 
@@ -1337,6 +1342,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
         this.convertLValue(left),
         this.convertExpression(this.eqdot(this.remove_bang(left), right)),
         (range, SkipAst.evoid_),
+        true,
       )
     | TokenKind.PIPE() ->
       SkipAst.Pipe(this.convertExpression(left), this.convertExpression(right))
@@ -1676,6 +1682,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     colonTypeSpecifier: ParseTree,
     right: ParseTree,
     scope: SkipAst.Expr,
+    implicit_cont: Bool = false,
   ): SkipAst.Expr_ {
     expr = if (colonTypeSpecifier.isEmpty()) {
       this.convertExpression(right)
@@ -1688,7 +1695,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
         ),
       )
     };
-    SkipAst.Bind(this.convertLValue(left), expr, scope)
+    SkipAst.Bind(this.convertLValue(left), expr, scope, implicit_cont)
   }
 
   fun convertGlobalExpression(range: TextRange): SkipAst.Expr_ {

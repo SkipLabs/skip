@@ -428,6 +428,7 @@ fun type__(remove_aliases: Bool, pos: FileRange, x: NAst.Type__): O.Type {
   x match {
   | NAst.Tfrozen _
   | NAst.TnonNullable _
+  | NAst.Tnever _
   | NAst.Tanything() ->
     O.Type(pos, O.Tany())
   | NAst.Tnamed(NAst.NStatic _, (_, ty_)) -> type__(remove_aliases, pos, ty_)
@@ -916,6 +917,7 @@ fun expr_(
   | TAst.Continue() ->
     !acc = List.Cons(O.JumpTo(env.continueLabel.fromSome()), acc);
     (acc, O.Expr(ty, pos, O.Unreachable()))
+  | TAst.Never() -> (acc, O.Expr(ty, pos, O.Unreachable()))
   | TAst.Break(eb) ->
     (!acc, breakResult) = expr(new_id, env, acc, eb);
     !acc = List.Cons(O.Assign(env.breakTmp.fromSome(), breakResult), acc);

@@ -253,6 +253,7 @@ base class Type__ uses Hashable, Equality {
   children =
   | Tfrozen(Variance)
   | TnonNullable(Variance)
+  | Tnever(Variance)
   | Tanything()
   | Tapply(Modality, Name, .Array<Type_>)
   | Tfun(Variance, Tfun_modifiers, .Array<Type_>, Parameters<Type_>, Type_)
@@ -290,6 +291,11 @@ base class Type__ uses Hashable, Equality {
   | TnonNullable(var1) ->
     other match {
     | TnonNullable(var2) -> var1 == var2
+    | _ -> false
+    }
+  | Tnever(var1) ->
+    other match {
+    | Tnever(var2) -> var1 == var2
     | _ -> false
     }
   | Tapply(m1, n1, tyl1) ->
@@ -365,6 +371,7 @@ base class Type__ uses Hashable, Equality {
   | Tanything() -> "%Tanything".hash()
   | Tfrozen(var1) -> ("%Tfrozen", var1).hash()
   | TnonNullable(var) -> ("%TnonNullable", var).hash()
+  | Tnever(var) -> ("%Tnever", var).hash()
   | Tapply(m, n, tyl) ->
     // Does not hash on n.i0
     cur = ("%Tapply", m, n.i1).hash();
@@ -639,7 +646,7 @@ base class Expr_ {
   | Call(mut: ?FileRange, base: Expr, targs: .Array<Type_>, args: Call_args)
   | ArrayGet(base: Expr, args: Call_args)
   | Annotated(expr: Expr, type_: Type_)
-  | Bind(name: Name, expr: Expr, cont: Expr)
+  | Bind(name: Name, expr: Expr, cont: Expr, implicit_cont: Bool = false)
   | Assign(name: Name, expr: Expr)
   | Dot(base: Expr, field: Name)
   | StaticDot(base: Expr, field: Name)
@@ -667,7 +674,7 @@ base class Expr_ {
   | Await(expr: Expr)
   | Return(expr: Expr)
   | Yield(expr: Expr)
-  | YieldBreak()
+  | YieldBreak(implicit: Bool = false)
   | Async(captured: SMap<FileRange>, expr: Expr)
   | Throw(expr: Expr)
   | Concurrent(exprs: List<Expr>)
@@ -677,6 +684,7 @@ base class Expr_ {
   | TemplateLiteral(args: Call_args)
 
   | Continue()
+  | Never()
   | Break(Expr)
   | Loop(body: Expr)
   // dowhile/while is kept for ease of translating break and continue
@@ -1002,6 +1010,7 @@ fun get_variance(x: Type_): ?A.Variance {
   | Tawaitable(v, _)
   | Tfrozen(v)
   | TnonNullable(v)
+  | Tnever(v)
   | Tfun(v, _, _, _, _)
   | Tparam(_, v, _, _)
   | Tlambda(v, _, _, _)
@@ -1040,7 +1049,8 @@ fun type__<Ta, Tb>(
   x match {
   | Tanything()
   | Tfrozen _
-  | TnonNullable _ ->
+  | TnonNullable _
+  | Tnever _ ->
     (acc, x)
   | Tapply(mode, n, tyl) ->
     (acc1, n1, tyl1) = type_tapply(f, env, acc, n, tyl);
@@ -1197,10 +1207,10 @@ fun expr_<TEnv, TAcc>(
   | Annotated(e, ty) ->
     (acc1, e1) = expr(f, env, acc, e);
     (acc1, Annotated(e1, ty))
-  | Bind(name, rval, e) ->
+  | Bind(name, rval, e, ic) ->
     (acc1, rval1) = expr(f, env, acc, rval);
     (acc2, e1) = expr(f, env, acc1, e);
-    (acc2, Bind(name, rval1, e1))
+    (acc2, Bind(name, rval1, e1, ic))
   | Seq(e1, e2) ->
     (acc1, e11) = expr(f, env, acc, e1);
     (acc2, e21) = expr(f, env, acc1, e2);
@@ -1281,7 +1291,7 @@ fun expr_<TEnv, TAcc>(
   | Yield(e) ->
     (acc1, e1) = expr(f, env, acc, e);
     (acc1, Yield(e1))
-  | YieldBreak() -> (acc, x)
+  | YieldBreak _ -> (acc, x)
   | Async(fv, e) ->
     (acc1, e1) = expr(f, env, acc, e);
     (acc1, Async(fv, e1))
@@ -1315,6 +1325,7 @@ fun expr_<TEnv, TAcc>(
     (acc1, TemplateLiteral(args1))
 
   | Continue() -> (acc, Continue())
+  | Never() -> (acc, Never())
   | Break(eb) ->
     (!acc, !eb) = expr(f, env, acc, eb);
     (acc, Break(eb))

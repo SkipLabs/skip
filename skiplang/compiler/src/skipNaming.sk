@@ -261,7 +261,7 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.ArrayGet _ ->
     void
   | N.Annotated(e, _) -> checkNoReturn(e)
-  | N.Bind(_, _, cont) -> checkNoReturn(cont)
+  | N.Bind(_, _, cont, _) -> checkNoReturn(cont)
   | N.Assign _
   | N.Dot _
   | N.StaticDot _
@@ -303,6 +303,7 @@ fun checkNoReturn(posBody: N.Expr): void {
   | N.AssignField _
   | N.TemplateLiteral _
   | N.Continue _
+  | N.Never()
   | N.Break _
   | N.Loop _ ->
     void
@@ -564,6 +565,7 @@ fun tunder_type_(
   | A.Tany()
   | A.Tfrozen()
   | A.TnonNullable()
+  | A.Tnever()
   | A.Tinst() ->
     (params, ty)
   | A.Tthis() ->
@@ -678,14 +680,14 @@ fun check_locals(bound: Bound, cur: N.Expr): (Free, Bool, N.Expr) {
   while ({
     (fr, e) = cur;
     e match {
-    | N.Bind(n, e1, e2) ->
+    | N.Bind(n, e1, e2, ic) ->
       old_bound = bound;
       old_k = k;
       !k = (f2, c2, new_e2) -> {
         (f1, c1, new_e1) = check_locals(old_bound, e1);
         f = f1.union(f2).close(n, true);
         changed = c1 || c2;
-        new_ex = if (changed) (fr, N.Bind(n, new_e1, new_e2)) else (fr, e);
+        new_ex = if (changed) (fr, N.Bind(n, new_e1, new_e2, ic)) else (fr, e);
         old_k(f, changed, new_ex)
       };
       !bound = bound.bind(n);
@@ -714,6 +716,7 @@ fun check_locals_(bound: Bound, ex: N.Expr): (Free, Bool, N.Expr) {
   (fr, e) = ex;
   e match {
   | N.Continue()
+  | N.Never()
   | N.Classname _
   | N.Literal _ ->
     (empty_free, false, ex)
@@ -777,7 +780,7 @@ fun check_locals_(bound: Bound, ex: N.Expr): (Free, Bool, N.Expr) {
   | N.Yield(e1) ->
     (f1, c1, !e1) = check_locals(bound, e1);
     (f1, c1, if (c1) (fr, N.Yield(e1)) else ex)
-  | N.YieldBreak() -> (empty_free, false, ex)
+  | N.YieldBreak _ -> (empty_free, false, ex)
   | N.Async(_, e1) ->
     (f1, c1, !e1) = check_locals(bound, e1);
     fv = f1.m;
@@ -2608,7 +2611,9 @@ fun enforce_no_this(ty_: A.Type_): void {
       pos,
       "Cannot use 'this/inst' as a constraint: it introduces a recursive type",
     )
-  | A.TnonNullable() -> void
+  | A.TnonNullable()
+  | A.Tnever() ->
+    void
   | A.Tapply(_, tyl)
   | A.Ttuple(tyl) ->
     tyl.each(enforce_no_this)
@@ -2785,6 +2790,7 @@ fun check_class_parameter_type(
   // fine in non mutable classes
   | N.Tfrozen _
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tanything()
   | N.Tfun _
   | N.Tparam _ ->
@@ -2936,6 +2942,7 @@ fun type(
     } else {
       SkipError.error(fr, "nonNullable can only be used as a constraint")
     }
+  | A.Tnever() -> (fr, N.Tnever(A.Vnone()))
   | A.Tinst() -> (fr, get_inst_type(fr, env))
   | A.Tthis() ->
     acc.!seen_this_type = true;
@@ -3424,6 +3431,7 @@ fun infer_frozen_type_(
   // Arrises from type constants
   | N.Tanything()
   | N.TnonNullable _
+  | N.Tnever _
   | N.Tfrozen _
   | N.Tfun _ ->
     frozen_map
@@ -3531,6 +3539,7 @@ fun desugar_bind(
   lv: A.Lvalue,
   rvalue: A.Expr,
   scope_of_bind: N.Expr,
+  implicit_cont: Bool = false,
 ): N.Expr_ {
   (pos, lvalue_) = lv;
   rvalue1 = {
@@ -3573,7 +3582,8 @@ fun desugar_bind(
   /*
     name = rv
   */
-  | A.Lvalue_bind_local(name) -> N.Bind(name, rvalue1, scope_of_bind)
+  | A.Lvalue_bind_local(name) ->
+    N.Bind(name, rvalue1, scope_of_bind, implicit_cont)
   /*
     e.![args] = rv;
     e.set(args, rv);
@@ -3846,7 +3856,7 @@ fun build_cla_tparam_type(
 private base class ExprState {
   children =
   | AExpr(A.Expr)
-  | BindState(FileRange, A.Lvalue, A.Expr)
+  | BindState(FileRange, A.Lvalue, A.Expr, Bool)
   | SeqState(FileRange, N.Expr)
 }
 
@@ -3863,17 +3873,17 @@ fun expr(
     stack.pop() match {
     | AExpr(x) ->
       x match {
-      | (pos, A.Bind(lv, rv, cont)) ->
-        stack.push(BindState(pos, lv, rv));
+      | (pos, A.Bind(lv, rv, cont, ic)) ->
+        stack.push(BindState(pos, lv, rv, ic));
         stack.push(AExpr(cont))
       | (pos, A.Seq(lf, rt)) ->
         stack.push(SeqState(pos, expr(context, acc, env, lf)));
         stack.push(AExpr(rt))
       | (pos, e) -> !res = Some((pos, expr_(context, acc, env, pos, e)))
       }
-    | BindState(pos, lv, rv) ->
+    | BindState(pos, lv, rv, ic) ->
       !res = Some(
-        (pos, desugar_bind(context, acc, env, lv, rv, res.fromSome())),
+        (pos, desugar_bind(context, acc, env, lv, rv, res.fromSome(), ic)),
       )
     | SeqState(pos, e1) -> !res = Some((pos, N.Seq(e1, res.fromSome())))
     }
@@ -4401,6 +4411,7 @@ fun expr_(
     } else {
       N.Continue()
     }
+  | A.Never() -> N.Never()
   | A.Break(eb) ->
     if (env.break_continue_forbidden) {
       SkipError.error(
@@ -4497,7 +4508,7 @@ fun lambda_modifiers(mods: A.Lam_modifier): N.Tfun_modifiers {
 // Every generator ends with an implicit "yield break"; this appends one.
 private fun appendYieldBreak(e: N.Expr): N.Expr {
   (pos, _) = e;
-  (pos, N.Seq(e, (pos, N.YieldBreak())))
+  (pos, N.Seq(e, (pos, N.YieldBreak(true))))
 }
 
 fun lambda(

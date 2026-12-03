@@ -252,6 +252,7 @@ mutable class Visitor<State>{
     obj match {
     | N.Tfrozen _
     | N.TnonNullable _
+    | N.Tnever _
     | N.Tanything()
     | N.Tparam _ ->
       obj
@@ -317,6 +318,7 @@ mutable class Visitor<State>{
     | Literal _
     | Local _
     | Continue()
+    | Never()
     | Const _ ->
       obj
     | Fun(x0, x1) -> Fun(x0, visitArray(this.visitType_, x1))

@@ -54,7 +54,9 @@ fun type__(
 ): N.Type__ {
   inner = ty -> type(context, env, subst, ty);
   ty_ match {
-  | N.Tanything() -> ty_
+  | N.Tanything()
+  | N.Tnever _ ->
+    ty_
   | N.Tfrozen _
   | N.TnonNullable _ ->
     N.Tanything()
@@ -454,6 +456,7 @@ fun expr_(
       ),
     )
   | T.Continue() -> (ty, (pos, T.Continue()))
+  | T.Never() -> (ty, (pos, T.Never()))
   | T.Break(eb) -> (ty, (pos, T.Break(inner(eb))))
   | T.Loop(eb) -> (ty, (pos, T.Loop(inner(eb))))
   | T.DoWhile(body, condition, withoutBreak) ->
