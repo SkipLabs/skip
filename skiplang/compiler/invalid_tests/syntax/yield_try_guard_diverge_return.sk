@@ -1,0 +1,24 @@
+class MyErr(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+fun yieldTryGuardDivergeReturn(xs: Array<Int>): mutable Iterator<Int> {
+  yield 1;
+  try {
+    throw MyErr("a")
+  } catch {
+  | MyErr _ if ({
+    throw MyErr("b");
+    true
+  }) ->
+    void
+  | _ -> void
+  };
+  return xs.values()
+}
+
+fun main(): void {
+  void
+}
