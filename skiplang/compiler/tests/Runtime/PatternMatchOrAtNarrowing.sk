@@ -1,0 +1,81 @@
+module Runtime_PatternMatchOrAtNarrowing;
+
+base class Def {
+  children =
+  | Declare(d: Declarable)
+  | Other()
+}
+
+base class Declarable extends Def {
+  children =
+  | VarDef(name: String)
+  | FunDef(name: String)
+}
+
+fun useDecl(d: Declarable): String {
+  d match {
+  | VarDef(n)
+  | FunDef(n) ->
+    n
+  }
+}
+
+fun testAtFirst(x: Def): String {
+  x match {
+  | d @ Declarable _
+  | Declare(d) ->
+    useDecl(d)
+  | Other() -> "other"
+  }
+}
+
+fun testAtSecond(x: Def): String {
+  x match {
+  | Declare(d)
+  | d @ Declarable _ ->
+    useDecl(d)
+  | Other() -> "other"
+  }
+}
+
+fun testTwoAtSubtypes(x: Def): String {
+  x match {
+  | d @ VarDef _
+  | d @ FunDef _ ->
+    useDecl(d)
+  | _ -> "other"
+  }
+}
+
+fun testNestedOrAtFirst(x: ?Def): String {
+  x match {
+  | Some(d @ Declarable _ | Declare(d)) -> useDecl(d)
+  | _ -> "other"
+  }
+}
+
+fun testNestedOrAtSecond(x: ?Def): String {
+  x match {
+  | Some(Declare(d) | d @ Declarable _) -> useDecl(d)
+  | _ -> "other"
+  }
+}
+
+@exptest
+fun main(): void {
+  print_string(
+    `${testAtFirst(VarDef("a"))} ${testAtFirst(
+      Declare(FunDef("b")),
+    )} ${testAtFirst(Other())} ${testAtSecond(VarDef("c"))} ${testAtSecond(
+      Declare(FunDef("d")),
+    )} ${testTwoAtSubtypes(VarDef("e"))} ${testTwoAtSubtypes(
+      FunDef("f"),
+    )} ${testNestedOrAtFirst(Some(VarDef("g")))} ${testNestedOrAtFirst(
+      Some(Declare(FunDef("h"))),
+    )} ${testNestedOrAtSecond(
+      Some(Declare(VarDef("i"))),
+    )} ${testNestedOrAtSecond(Some(FunDef("j")))}`,
+  )
+}
+
+module end;

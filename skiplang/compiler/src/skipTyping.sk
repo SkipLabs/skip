@@ -4828,7 +4828,15 @@ fun pattern_(
       pats1.foldl(
         (acc_ty, pat) -> {
           (a, ty) = acc_ty;
-          pat_ty = TAstUtils.get_type_of_pattern(pat);
+          // Promote before joining so we do not mutate a pattern's Tvar (e.g.
+          // from `d @ Sub _` in `| d @ Sub _ | Wrap(d) ->`), which would widen
+          // the alias pattern's own cast type past the bound local's type.
+          pat_ty = TUtils.promote(
+            context,
+            env1,
+            a,
+            TAstUtils.get_type_of_pattern(pat),
+          );
           TUtils.join_exn(context, next_id, env1, a, ty, pat_ty)
         },
         (acc1, ((pos, N.Tanything()) : N.Type_)),
