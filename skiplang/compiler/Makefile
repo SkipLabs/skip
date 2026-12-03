@@ -172,10 +172,16 @@ stage3/bin/skc stage3/bin/skfmt &: stage2
 	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bins --out-dir stage3/bin --target-dir stage3/target
 	-@s2=$$(ls stage2/target/host/$(SKARGO_PROFILE)/deps/skc-*.ll 2>/dev/null | grep -v '\.vtables\.ll'); \
 	 s3=$$(ls stage3/target/host/$(SKARGO_PROFILE)/deps/skc-*.ll 2>/dev/null | grep -v '\.vtables\.ll'); \
+	 d2=$$(ls -d stage2/target/host/$(SKARGO_PROFILE)/deps/skc-*.objs 2>/dev/null); \
+	 d3=$$(ls -d stage3/target/host/$(SKARGO_PROFILE)/deps/skc-*.objs 2>/dev/null); \
 	 if [ "$$(printf '%s\n' "$$s2" | grep -c .)" -eq 1 ] && [ "$$(printf '%s\n' "$$s3" | grep -c .)" -eq 1 ] && diff -q $$s2 $$s3 > /dev/null; then \
 	   echo "Fixpoint OK: stage2 and stage3 skc IR are identical"; \
+	 elif [ "$$(printf '%s\n' "$$d2" | grep -c .)" -eq 1 ] && [ "$$(printf '%s\n' "$$d3" | grep -c .)" -eq 1 ] && \
+	      [ "$$(ls "$$d2"/*.ll 2>/dev/null | wc -l)" -gt 0 ] && \
+	      diff -rq --exclude='*.o' --exclude='*.stamp' --exclude='thinlto-cache' "$$d2" "$$d3" > /dev/null; then \
+	   echo "Fixpoint OK: stage2 and stage3 skc unit IR are identical"; \
 	 else \
-	   echo "Fixpoint NOTE: stage2/stage3 skc IR not confirmed identical (skc-*.ll globs did not match exactly one file each side, or they differ); the test suite is the gate" >&2; \
+	   echo "Fixpoint NOTE: stage2/stage3 skc IR not confirmed identical (IR globs did not match one artifact each side, or they differ); the test suite is the gate" >&2; \
 	 fi
 stage3/lib/libstd.sklib: stage2 stage3/bin/skc
 	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --lib --out-dir stage3/lib --target-dir stage3/target --manifest-path ../prelude/Skargo.toml
@@ -194,7 +200,14 @@ stageD/bin/skc: $(STAGED_SRC) $(PRELUDE_BUILD_SRCS)
 	mkdir -p $(@D)
 	OUT_DIR=$$(realpath stageD/lib) $(MAKE) -C ../prelude default
 	SKC_PREAMBLE=../prelude/preamble/preamble64.ll SKARGO_PKG_NAME=skc SKARGO_PKG_VERSION=stageD GIT_COMMIT_HASH=$(shell git rev-parse --short HEAD) skc $(SKC_ARGS) --link-args -lpthread --no-std --export-function-as main=skip_main -o stageD/bin/skc $(OLEVEL) stageD/lib/libskip_runtime64.a stageD/lib/libbacktrace.a $(STAGED_SRC)
-	mkdir -p stageD/target/host/$(SKARGO_PROFILE)/deps/ && mv stageD/bin/skc.ll stageD/target/host/$(SKARGO_PROFILE)/deps/skc-d.ll
+	mkdir -p stageD/target/host/$(SKARGO_PROFILE)/deps/
+	if [ -f stageD/bin/skc.ll ]; then \
+	  mv stageD/bin/skc.ll stageD/target/host/$(SKARGO_PROFILE)/deps/skc-d.ll; \
+	elif [ -d stageD/bin/skc.objs ]; then \
+	  llvm-link -S stageD/bin/skc.objs/*.ll -o stageD/target/host/$(SKARGO_PROFILE)/deps/skc-d.ll; \
+	else \
+	  echo "ERROR: neither stageD/bin/skc.ll nor stageD/bin/skc.objs produced" >&2; exit 1; \
+	fi
 
 stageD/lib/libstd.sklib: stageD/bin/skc
 	mkdir -p $(@D)
@@ -213,18 +226,30 @@ promote: stage$(STAGE)
 	@set -eu; for name in skc skargo skfmt; do \
 	  target_dir=target; \
 	  if [ "$$name" = skargo ] && [ -d "stage$(STAGE)/target-skargo" ]; then target_dir=target-skargo; fi; \
-	  main=; for file in stage$(STAGE)/$$target_dir/host/$(SKARGO_PROFILE)/deps/$$name-*.ll; do \
+	  deps="stage$(STAGE)/$$target_dir/host/$(SKARGO_PROFILE)/deps"; \
+	  main=; for file in "$$deps"/$$name-*.ll; do \
 	    case "$$file" in *.vtables.ll) continue;; esac; \
-	    test -f "$$file" && test -z "$$main"; main=$$file; \
+	    test -f "$$file" || continue; \
+	    test -z "$$main"; main=$$file; \
 	  done; \
-	  test -n "$$main"; \
-	  cp "$$main" "bootstrap/$${name}_out64.ll"; \
-	  gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
-	  table=$${main%.ll}.vtables.ll; \
-	  if test -f "$$table"; then \
-	    cp "$$table" "bootstrap/$${name}_vtables64.ll"; \
-	    gzip --best --force --no-name "bootstrap/$${name}_vtables64.ll"; \
+	  if [ -n "$$main" ]; then \
+	    cp "$$main" "bootstrap/$${name}_out64.ll"; \
+	    gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
+	    table=$${main%.ll}.vtables.ll; \
+	    if test -f "$$table"; then \
+	      cp "$$table" "bootstrap/$${name}_vtables64.ll"; \
+	      gzip --best --force --no-name "bootstrap/$${name}_vtables64.ll"; \
+	    else \
+	      rm -f "bootstrap/$${name}_vtables64.ll.gz"; \
+	    fi; \
 	  else \
+	    objs=; for dir in "$$deps"/$$name-*.objs; do \
+	      test -d "$$dir" || continue; \
+	      test -z "$$objs"; objs=$$dir; \
+	    done; \
+	    test -n "$$objs"; \
+	    llvm-link -S "$$objs"/*.ll -o "bootstrap/$${name}_out64.ll"; \
+	    gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
 	    rm -f "bootstrap/$${name}_vtables64.ll.gz"; \
 	  fi; \
 	done

@@ -68,19 +68,31 @@ done
 for ir in stage3/target/host/release/deps/skc-*.ll; do
     [[ $ir == *.vtables.ll ]] || s3+=("$ir")
 done
+d2=(stage2/target/host/release/deps/skc-*.objs)
+d3=(stage3/target/host/release/deps/skc-*.objs)
 same_ir() {
-    [[ ${#s2[@]} -eq 1 && ${#s3[@]} -eq 1 ]] || return 1
-    diff -q "${s2[0]}" "${s3[0]}" >/dev/null || return 1
-    local table2=${s2[0]%.ll}.vtables.ll table3=${s3[0]%.ll}.vtables.ll
-    if [[ -f $table2 || -f $table3 ]]; then
-        diff -q "$table2" "$table3" >/dev/null || return 1
+    if [[ ${#s2[@]} -eq 1 && ${#s3[@]} -eq 1 ]]; then
+        diff -q "${s2[0]}" "${s3[0]}" >/dev/null || return 1
+        local table2=${s2[0]%.ll}.vtables.ll table3=${s3[0]%.ll}.vtables.ll
+        if [[ -f $table2 || -f $table3 ]]; then
+            diff -q "$table2" "$table3" >/dev/null || return 1
+        fi
+        return 0
     fi
+    if [[ ${#d2[@]} -eq 1 && ${#d3[@]} -eq 1 ]]; then
+        local ll2=("${d2[0]}"/*.ll)
+        [[ ${#ll2[@]} -gt 0 ]] || return 1
+        diff -rq --exclude='*.o' --exclude='*.stamp' --exclude='thinlto-cache' \
+            "${d2[0]}" "${d3[0]}" >/dev/null || return 1
+        return 0
+    fi
+    return 1
 }
 if same_ir; then
     echo "==> Fixpoint OK: stage2 and stage3 skc IR are identical"
 else
     echo "==> Fixpoint NOTE: stage2/stage3 skc IR not confirmed identical" \
-         "(matched ${#s2[@]} + ${#s3[@]} files); the test suite is the gate" >&2
+         "(matched ${#s2[@]}+${#s3[@]} .ll, ${#d2[@]}+${#d3[@]} .objs); the test suite is the gate" >&2
 fi
 
 # 2b. Sanity: stage0, now built from the promoted IR, should report this commit.
