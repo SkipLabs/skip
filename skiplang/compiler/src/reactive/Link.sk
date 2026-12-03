@@ -558,31 +558,49 @@ fun computeUnitText(
   for (item in values) {
     for (s in item.defines) keptSymbols.insert(s)
   };
-  chunks = byUnit
+  chunks0 = byUnit
     .getArray(context, key)
     .filter(f -> f.chunk.defines.any(keptSymbols.contains))
     .sortedBy(f ~> f.key)
     .map(f -> f.chunk);
-  notes = chunks.map(c -> c.notes).flatten().collect(Array);
-  extra = if (key.value != "") "" else {
+  notes = chunks0.map(c -> c.notes).flatten().collect(Array);
+  chunks = if (key.value != "") {
+    chunks0
+  } else {
     constInits = mutable Vector<String>[];
     for ((_, files) in keptConstInits.items(context)) {
       for (f in files) constInits.push(f.value)
     };
-    init = mutable Vector<String>[];
-    init.push(`@"sk.consts.initialized" = hidden global i1 false\n`);
-    for (name in constInits) {
-      init.push(`declare hidden void ${T.sym("sk.constinit." + name)}()\n`)
-    };
+    initBody = mutable Vector<String>[];
     // Runs every constant initializer (called by the runtime's sk_init), then
     // marks all constants initialized so later GetConst reads skip the call.
-    init.push("define void @SKIP_initializeSkip() {\n");
+    initBody.push("define void @SKIP_initializeSkip() {\n");
     for (name in constInits) {
-      init.push(`  call void ${T.sym("sk.constinit." + name)}()\n`)
+      initBody.push(`  call void ${T.sym("sk.constinit." + name)}()\n`)
     };
-    init.push(`  store i1 true, ptr @"sk.consts.initialized"\n`);
-    init.push("  ret void\n}\n\n");
-    init.collect(Array).join("")
+    initBody.push(`  store i1 true, ptr @"sk.consts.initialized"\n`);
+    initBody.push("  ret void\n}\n\n");
+    initChunk = T.Chunk(
+      Array[T.PText(initBody.collect(Array).join(""))],
+      Array[
+        (
+          "sk.consts.initialized",
+          `@"sk.consts.initialized" = hidden global i1 false`,
+        ),
+      ],
+      constInits.collect(Array).map(name ->
+        (
+          "sk.constinit." + name,
+          `declare hidden void ${T.sym("sk.constinit." + name)}()`,
+        )
+      ),
+      Array["SKIP_initializeSkip", "sk.consts.initialized"],
+      Array[],
+      Array[],
+      Array[],
+      Array[],
+    );
+    chunks0.concat(Array[initChunk])
   };
   isClassBucket = key.value.startsWith(kClassesUnitPrefix);
   unitPre = if (isClassBucket) {
@@ -604,7 +622,7 @@ fun computeUnitText(
           key.value
         },
         chunks,
-        extra,
+        "",
         !isClassBucket,
         link.isWasm,
       ),
