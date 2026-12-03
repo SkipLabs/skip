@@ -114,7 +114,10 @@ declare -A TEST_ONLY_PATHS=(
   [skiplang/prelude/runtime/tests]=compiler
   # The language suite: tests/tests.sk also reads invalid_tests/, and only the
   # compiler-tests job runs it. `make STAGE=1` builds the binaries alone.
+  # Reactive backend codegen/DWARF tests under tests/reactive/ are run by
+  # backend-regressions instead.
   [skiplang/compiler/tests]=compiler-tests
+  [skiplang/compiler/tests/reactive]=backend-regressions
   [skiplang/compiler/invalid_tests]=compiler-tests
   # The backend regression runner, its test modules and the helpers they
   # import or compile, run only by backend-regressions -- except
@@ -179,8 +182,12 @@ for skargo_toml in **/Skargo.toml; do
 done
 if $narrow_tests; then
   for path in "${!TEST_ONLY_PATHS[@]}"; do
+    excludes=()
+    for other in "${!TEST_ONLY_PATHS[@]}"; do
+      case "$other" in "$path"/*) excludes+=(":^$other") ;; esac
+    done
     # shellcheck disable=SC2086 # a value lists one or more jobs
-    changed "$path" || schedule ${TEST_ONLY_PATHS[$path]}
+    changed "$path" "${excludes[@]}" || schedule ${TEST_ONLY_PATHS[$path]}
   done
 fi
 
