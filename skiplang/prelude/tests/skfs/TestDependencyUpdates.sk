@@ -1015,7 +1015,15 @@ fun testRowReadsMergeWithExistingReaders(): void {
           actual.maybeGetReads(parent, child),
           expected.maybeGetReads(parent, child),
         )
-      }
+      };
+      // Empty batches return deps unchanged.
+      T.expectTrue(Runtime.phys_eq(existing.addRowReads(Array[]), existing));
+      T.expectTrue(
+        Runtime.phys_eq(
+          existing.addRowReads(Array[(reader(0), Array[])]),
+          existing,
+        ),
+      )
     }
   }
 }
