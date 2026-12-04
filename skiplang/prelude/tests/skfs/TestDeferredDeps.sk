@@ -123,4 +123,147 @@ fun testReadsOfEarlierRowsVisibleDuringInitialization(): void {
   T.expectEq(context.maybeGetReads(sourceName, seenName).size(), 1);
 }
 
+@test
+fun testDeferredReadsWithFilteredAndLazyReads(): void {
+  valuesName = SKStore.DirName::create("/deferred-fl/values/");
+  rowsName = SKStore.DirName::create("/deferred-fl/rows/");
+  lazyName = SKStore.DirName::create("/deferred-fl/lazy/");
+  outName = SKStore.DirName::create("/deferred-fl/out/");
+  context = SKStore.run(context ~> {
+    context.setGlobal("STAMP", SKStore.IntFile(1));
+    values = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      valuesName,
+      Array::fillBy(10, i -> (SKStore.IID(i), SKStore.IntFile(i * 10))),
+    );
+    lazy = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      lazyName,
+      (context, _self, key) ~> {
+        // Key 0 records no reads; other keys read from `values`.
+        if (key.value == 0) {
+          Array[SKStore.IntFile(100)]
+        } else {
+          Array[SKStore.IntFile(values.get(context, key).value + 1)]
+        }
+      },
+    );
+    rows = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      rowsName,
+      Array::fillBy(10, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = rows.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      outName,
+      (context, writer, key, _values) ~> {
+        stamp = SKStore.IntFile::type(
+          context.getGlobal("STAMP").fromSome(),
+        ).value;
+        filtered = values.getArrayFilter(context, key, file ~>
+          SKStore.IntFile(file.value % 10)
+        );
+        lazyVal = lazy.get(context, key).value;
+        writer.set(
+          key,
+          SKStore.IntFile(stamp * 10000 + filtered[0].value * 1000 + lazyVal),
+        )
+      },
+    );
+  });
+  values = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    valuesName,
+  );
+  out = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outName);
+  read = i -> out.unsafeGet(context, SKStore.IID(i)).value;
+
+  T.expectEq(read(0), 10100);
+  T.expectEq(read(3), 10031);
+
+  // Changing values[0] by a multiple of 10 keeps its filtered projection
+  // unchanged (0 % 10 == 20 % 10), and lazy[0] has no reads on values[0].
+  context.setGlobal("STAMP", SKStore.IntFile(2));
+  values.writeArray(context, SKStore.IID(0), Array[SKStore.IntFile(20)]);
+  context.update();
+  T.expectEq(read(0), 10100);
+
+  // Changing values[0] to alter the projection invalidates row 0.
+  values.writeArray(context, SKStore.IID(0), Array[SKStore.IntFile(25)]);
+  context.update();
+  T.expectEq(read(0), 25100);
+
+  // Changing values[3] by a multiple of 10 keeps the filter unchanged, but
+  // lazy[3] reads values[3] directly, so lazy[3] and row 3 must invalidate.
+  values.writeArray(context, SKStore.IID(3), Array[SKStore.IntFile(70)]);
+  context.update();
+  T.expectEq(read(3), 20071)
+}
+
+@test
+fun testDeferredDepsOperationsWhilePending(): void {
+  source = SKStore.DirName::create("/deferred-ops/source/");
+  parent = SKStore.DirName::create("/deferred-ops/parent/");
+  child1 = SKStore.DirName::create("/deferred-ops/child1/");
+  child2 = SKStore.DirName::create("/deferred-ops/child2/");
+  makeReader = (child: SKStore.DirName, id: Int) ->
+    SKStore.TArrowKey::create{
+      parentName => parent,
+      childName => child,
+      key => SKStore.IID(id),
+    };
+  p0 = SKStore.Path::create(source, SKStore.IID(0));
+  p1 = SKStore.Path::create(source, SKStore.IID(1));
+  p2 = SKStore.Path::create(source, SKStore.IID(2));
+  r0 = makeReader(child1, 0);
+  r1 = makeReader(child1, 1);
+  r2 = makeReader(child2, 2);
+
+  context = SKStore.Context::mcreate{};
+  _ = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    child2,
+    Array[],
+  );
+  context.deferNewDeps(r0, Array[p0, p1]);
+  // addFilteredDep and updateNewDeps must preserve pending reads.
+  context.addFilteredDep(p0, f ~> f, Array[SKStore.IntFile(1)]);
+  context.updateNewDeps(r1, SortedSet[]);
+  context.updateNewDeps(r2, SortedSet[p1, p2]);
+
+  // dependencyRetentionCounts and clone() must observe queued reads.
+  counts = context.dependencyRetentionCounts().get(source);
+  T.expectEq(counts, (3, 4, 1));
+  snapshot = context.clone();
+  T.expectEq(snapshot.maybeGetReads(parent, child1).get(r0).size(), 2);
+  T.expectEq(snapshot.maybeGetReads(parent, child2).get(r2).size(), 2);
+
+  // replaceDeps while pendingDeps is non-empty.
+  context.replaceDeps(r0, Array[p0, p1], SortedSet[p2]);
+  T.expectEq(
+    context.maybeGetReads(parent, child1).get(r0).toArray(),
+    Array[p2],
+  );
+  T.expectEq(snapshot.maybeGetReads(parent, child1).get(r0).size(), 2);
+
+  // removeDeps while pendingDeps is non-empty.
+  context.deferNewDeps(r1, Array[p0]);
+  context.removeDeps(r1, Array[p0].iterator());
+  T.expectFalse(context.maybeGetReads(parent, child1).containsKey(r1));
+
+  // removeDir while pendingDeps is non-empty.
+  context.deferNewDeps(r2, Array[p0]);
+  context.removeDir(child2);
+  T.expectTrue(context.maybeGetReads(parent, child2).isEmpty());
+  T.expectEq(snapshot.maybeGetReads(parent, child2).get(r2).size(), 2)
+}
+
 module end;

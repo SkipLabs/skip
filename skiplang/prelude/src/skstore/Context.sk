@@ -1515,7 +1515,11 @@ mutable class Context private {
   }
 
   mutable fun updateNewDeps(reader: ArrowKey, reads: SortedSet<Path>): void {
-    this.flushDeps();
+    if (reads.isEmpty()) return void;
+    if (!this.pendingDeps.isEmpty()) {
+      this.deferNewDeps(reader, reads.toArray());
+      return void
+    };
     for (path in reads) {
       this.!deps = this.deps.set(path, reader);
     };
@@ -2334,7 +2338,8 @@ mutable class Context private {
       );
       return void
     };
-    this.flushDeps();
+    // Deps.addFilter only reads and updates filters/nextFilterID, never
+    // data/idata, so pending deferred reads stay batched.
     (deps, read) = this.deps.addFilter(path, project, value);
     this.!deps = deps;
     this.addRead(read);

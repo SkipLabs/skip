@@ -73,7 +73,7 @@ Common read methods on `Handle<K, +V>`:
 
 Every mapper or lazy callback executes inside `context.enter(arrow)` / `context.leave(arrow)`. On exit, `context.replaceDeps` diffs the sorted old reads against new reads and updates the dependency graph only for changed edges.
 
-While an `EagerDir` is initialized, the reads of its rows are not added to the reverse index one by one: `context.deferNewDeps` queues them, and `context.flushDeps` adds them in one pass (`Deps.addRowReads`: one sort of the queued edges, then one index update per distinct path and per child directory). The flush happens at the end of the initialization and before any operation that reads or changes the dependency graph (invalidation, `replaceDeps`, `removeDeps`, directory removal, filtered reads), so queued reads invalidate rows exactly like recorded ones. Read-only accessors (`maybeGetReads`, `dependencyRetentionCounts`) include queued reads.
+While an `EagerDir` is initialized, the reads of its rows are not added to the reverse index one by one: `context.deferNewDeps` queues them, and `context.flushDeps` adds them in one pass (`Deps.addRowReads`: one sort of the queued edges, then one index update per distinct path and per child directory). The flush happens at the end of the initialization and before any operation that reads or changes the dependency graph (invalidation, `replaceDeps`, `removeDeps`, directory removal), so queued reads invalidate rows exactly like recorded ones. Read-only accessors (`maybeGetReads`, `dependencyRetentionCounts`) include queued reads.
 
 | Read / Subscription | Recorded Dependency `Path` | Invalidated When... |
 | --- | --- | --- |
