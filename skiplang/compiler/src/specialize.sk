@@ -2102,7 +2102,9 @@ mutable class Specializer{
         sp.pos,
         List::createFromItems(innerTargs),
         (context, sp, innerTargs) ~> {
-          sp.requestFunction(name, innerTargs.toArray());
+          if (name.gname().id != "typeName") {
+            sp.requestFunction(name, innerTargs.toArray())
+          };
           k(context, sp, void)
         },
       )
@@ -4748,6 +4750,98 @@ mutable class FunSpecializer{
     }
   }
 
+  private mutable fun canonicalTypeNameOfGType(
+    context: mutable SKStore.Context,
+    gt: GType,
+  ): String {
+    t = this.specializeType(context, gt);
+    sc = this.specializer.exampleSClass(t);
+    static::normalizeSClassTypeName(
+      sc.id.id.replace("mutable ", "").replace("readonly ", ""),
+    )
+  }
+
+  private static fun splitTopLevelTypeArgs(s: String): Array<String> {
+    out = mutable Vector<String>[];
+    depth = 0;
+    start = s.getIter();
+    it = s.getIter();
+    while (!it.atEnd()) {
+      ch = it.current().fromSome();
+      if (ch == '<') {
+        !depth = depth + 1
+      } else if (ch == '>') {
+        !depth = depth - 1
+      } else if (ch == ',' && depth == 0) {
+        out.push(start.slice(it).trim());
+        _ = it.next();
+        !start = it.clone();
+        continue
+      };
+      _ = it.next()
+    };
+    out.push(start.slice(it).trim());
+    out.toArray()
+  }
+
+  private static fun normalizeSClassTypeName(raw: String): String {
+    s = raw.trim();
+    s.search(c -> c == '<') match {
+    | Some(openIt) if (s.endsWith(">")) ->
+      head = s.getIter().slice(openIt);
+      innerStart = openIt.clone();
+      _ = innerStart.next();
+      endIt = s.getEndIter();
+      _ = endIt.prev();
+      inner = innerStart.slice(endIt);
+      args = static::splitTopLevelTypeArgs(inner);
+      if (
+        (head == "FastOption.FlagOption" ||
+          head == "FastOption.SentinelOption") &&
+        args.size() == 2
+      ) {
+        elem = static::normalizeSClassTypeName(args[0]);
+        args[1] match {
+        | "FastOption.NoneTag" -> `None<${elem}>`
+        | "FastOption.SomeTag" -> `Some<${elem}>`
+        | _ -> `Option<${elem}>`
+        }
+      } else if (head.endsWith("::.ConcreteMetaImpl")) {
+        base_ = head.stripSuffix("::.ConcreteMetaImpl");
+        `Concrete<${static::normalizeSClassTypeName(`${base_}<${inner}>`)}>`
+      } else if (head.endsWith("::.ConcreteMeta")) {
+        base_ = head.stripSuffix("::.ConcreteMeta");
+        `Concrete<${static::normalizeSClassTypeName(`${base_}<${inner}>`)}>`
+      } else if (head.endsWith("::.BaseMetaImpl")) {
+        base_ = head.stripSuffix("::.BaseMetaImpl");
+        `Base<${static::normalizeSClassTypeName(`${base_}<${inner}>`)}>`
+      } else if (head.endsWith("::.BaseMeta")) {
+        base_ = head.stripSuffix("::.BaseMeta");
+        `Base<${static::normalizeSClassTypeName(`${base_}<${inner}>`)}>`
+      } else if (head.endsWith("::.ClassMeta")) {
+        base_ = head.stripSuffix("::.ClassMeta");
+        `Class<${static::normalizeSClassTypeName(`${base_}<${inner}>`)}>`
+      } else {
+        normArgs = args.map(static::normalizeSClassTypeName).join(", ");
+        `${head}<${normArgs}>`
+      }
+    | _ ->
+      if (s.endsWith("::.ConcreteMetaImpl")) {
+        `Concrete<${s.stripSuffix("::.ConcreteMetaImpl")}>`
+      } else if (s.endsWith("::.ConcreteMeta")) {
+        `Concrete<${s.stripSuffix("::.ConcreteMeta")}>`
+      } else if (s.endsWith("::.BaseMetaImpl")) {
+        `Base<${s.stripSuffix("::.BaseMetaImpl")}>`
+      } else if (s.endsWith("::.BaseMeta")) {
+        `Base<${s.stripSuffix("::.BaseMeta")}>`
+      } else if (s.endsWith("::.ClassMeta")) {
+        `Class<${s.stripSuffix("::.ClassMeta")}>`
+      } else {
+        s
+      }
+    }
+  }
+
   private mutable fun emitGCallFunction(
     context: mutable SKStore.Context,
     call: GCallFunctionBase,
@@ -4755,6 +4849,19 @@ mutable class FunSpecializer{
     pos: Pos,
     invokeSuccessors: ?Array<GBlockID>,
   ): void {
+    if (call.name.gname().id == "typeName" && call.targs.size() == 1) {
+      str = this.canonicalTypeNameOfGType(context, call.targs[0]);
+      c = this.constantUTF8String(UTF8String::make(str));
+      this.setValue(call, Exists(InstrLeaf(c.id)));
+      invokeSuccessors.each(succs ->
+        _ = this.emitJump{
+          target => this.mapSuccessor(succs[0]),
+          pos,
+          prettyName => call.prettyName,
+        }
+      );
+      return void
+    };
     smap = this.getFunSMap(context, call.targs);
     this.emitGCallFunctionWithSmap(
       context,

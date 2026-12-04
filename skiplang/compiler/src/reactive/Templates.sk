@@ -14,7 +14,12 @@ module ReactiveTemplates;
 // Operation: the request of one generic instruction, if any.
 fun requestOf(instr: O.GStmt): ?ReactiveModel.Request {
   instr match {
-  | O.GCallFunctionBase{name, targs} -> Some(ReactiveModel.RCall(name, targs))
+  | O.GCallFunctionBase{name, targs} ->
+    if (name.gname().id == "typeName") {
+      None()
+    } else {
+      Some(ReactiveModel.RCall(name, targs))
+    }
   | call @ O.GCallMethodBase{method, source, targs} ->
     Some(
       ReactiveModel.RMethod(
