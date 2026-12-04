@@ -278,4 +278,59 @@ fun testDeferredDepsOperationsWhilePending(): void {
   T.expectEq(snapshot.maybeGetReads(parent, child2).get(r2).size(), 2)
 }
 
+@test
+fun testDeferredReadsWithSubDirMkdirDuringInit(): void {
+  valuesName = SKStore.DirName::create("/deferred-mkdir/values/");
+  rowsName = SKStore.DirName::create("/deferred-mkdir/rows/");
+  outName = SKStore.DirName::create("/deferred-mkdir/out/");
+  context = SKStore.run(context ~> {
+    values = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      valuesName,
+      Array::fillBy(8, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    rows = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      rowsName,
+      Array::fillBy(8, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    _ = rows.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      outName,
+      (context, writer, key, _vals) ~> {
+        v = values.get(context, key).value;
+        // Creating a parentless subdir via mkdir must not flush enclosing
+        // deferred reads prematurely, and invalidation must still fire.
+        _ = context.mkdir(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          SKStore.DirName::create(`/deferred-mkdir/sub/${key.value}/`),
+          Array[(SKStore.IID(0), SKStore.IntFile(v))],
+        );
+        writer.set(key, SKStore.IntFile(v * 10))
+      },
+    );
+  });
+  values = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    valuesName,
+  );
+  out = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outName);
+  T.expectEq(out.unsafeGet(context, SKStore.IID(3)).value, 30);
+  values.writeArray(context, SKStore.IID(3), Array[SKStore.IntFile(9)]);
+  context.update();
+  T.expectEq(out.unsafeGet(context, SKStore.IID(3)).value, 90);
+  sub3 = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/deferred-mkdir/sub/3/"),
+  );
+  T.expectEq(sub3.unsafeGet(context, SKStore.IID(0)).value, 9)
+}
+
 module end;

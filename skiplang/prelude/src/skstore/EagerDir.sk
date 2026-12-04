@@ -2852,7 +2852,7 @@ class TEagerDir extends EagerDir, TDir {
       time = context.timeStamp();
       timeStack = TimeStack::create(context, time);
 
-      if (!unsafeSkipInit) {
+      if (!unsafeSkipInit && parents.size() > 0) {
         for (parentName => parentData in parents) {
           for (p in parentData) {
             parent = context.unsafeGetEagerDir(parentName);
@@ -2883,9 +2883,9 @@ class TEagerDir extends EagerDir, TDir {
               }
             }
           }
-        }
+        };
+        context.flushDepsAfterInitialization()
       };
-      context.flushDepsAfterInitialization();
 
       fixedData = FixedDataMap::create(acc);
       totalSize = acc.size();
