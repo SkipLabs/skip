@@ -227,7 +227,9 @@ mutable class Subtyping(
         targs = if (gmethod.tparams.isEmpty()) {
           Array[]
         } else {
-          gmethod.tparamInherit.maybeGet(source) match {
+          gmethod.tparamInherit.maybeGet(
+            ReactiveTypes.tparamInheritKey(source),
+          ) match {
           | None() -> methodTargs
           | Some(_) ->
             ReactiveTypes.resolveMethodTargs(

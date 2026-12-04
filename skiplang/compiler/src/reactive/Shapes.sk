@@ -117,12 +117,15 @@ fun canInstantiate(
   canInstantiateRec(context, converter, t, mutable UnorderedSet[])
 }
 
+private const kMaxCanInstantiateDepth: Int = 32;
+
 private fun canInstantiateRec(
   context: mutable SKStore.Context,
   converter: O.Converter,
   t: O.GTapply,
   seen: mutable UnorderedSet<String>,
 ): Bool {
+  if (ReactiveModel.typeDepth(t) > kMaxCanInstantiateDepth) return true;
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
   if (gclass.name.id == "Unsafe.RawStorage") return true;
   if (t.generic is O.GeneratorLazyGClass _) return true;

@@ -938,17 +938,77 @@ class LazyGFunKey(value: LazyGFun) extends SKStore.Key {
 
 // The name is computed once: built at each comparison (metaclasses, closure
 // classes), it was most of the memory of the traversal of large programs.
+fun lazyGClassContentHash(g: LazyGClass): Int {
+  g match {
+  | LiteralLazyGClass(cls) -> hash(cls)
+  | BaseMetaLazyGClass(inner)
+  | BaseMetaImplLazyGClass(inner)
+  | ClassMetaLazyGClass(inner)
+  | ConcreteMetaLazyGClass(inner)
+  | ConcreteMetaImplLazyGClass(inner) ->
+    lazyGClassContentHash(inner)
+  | GeneratorLazyGClass(body) -> lazyGFunContentHash(body)
+  | FrontEndLazyGClass _
+  | ClosureBaseLazyGClass _
+  | MetaMetaLazyGClass _
+  | ReturnTupleLazyGClass _ ->
+    0
+  }
+}
+
+fun gtypeContentHash(t: GType): Int {
+  t match {
+  | GTapply(generic, _, targs) ->
+    h = lazyGClassContentHash(generic);
+    for (a in targs) {
+      ah = gtypeContentHash(a);
+      if (ah != 0) !h = (h, ah).hash()
+    };
+    h
+  | GTparam _ -> 0
+  }
+}
+
+private fun funInfoContentHash(info: GFunInfo): Int {
+  h = (hash(info), gtypeContentHash(info.funType.returnType)).hash();
+  for (p in info.funType.params) {
+    ph = gtypeContentHash(p);
+    if (ph != 0) !h = (h, ph).hash()
+  };
+  h
+}
+
+fun lazyGFunContentHash(callable: LazyGFun): Int {
+  callable match {
+  | FrontEndLazyGFun _
+  | DefLazyGFun _
+  | ClosureLazyGFun _ ->
+    0
+  | DoneLazyGFun{function} -> hash(function)
+  | n @ NativeLazyGFun _ ->
+    (funInfoContentHash(n.funInfo), hash(n.params)).hash()
+  | b @ BodyLazyGFun _ ->
+    (
+      funInfoContentHash(b.funInfo),
+      hash(b.params),
+      hash(b.captured),
+      hash(b.body),
+    ).hash()
+  | i @ InspectLazyGFun _ ->
+    (funInfoContentHash(i.funInfo), hash(i.captured)).hash()
+  | g @ GetClassLazyGFun _ -> funInfoContentHash(g.funInfo)
+  | c @ CustomLazyGFun _ ->
+    (funInfoContentHash(c.funInfo), hash(c.params), hash(c.captured)).hash()
+  }
+}
+
 class LazyGClassKey private (
   value: LazyGClass,
   id: String,
   contentHash: Int,
 ) extends SKStore.Key {
   static fun create(value: LazyGClass): LazyGClassKey {
-    h = value match {
-    | LiteralLazyGClass(cls) -> hash(cls)
-    | _ -> 0
-    };
-    static(value, value.nameStr(), h)
+    static(value, value.nameStr(), lazyGClassContentHash(value))
   }
 
   fun toString(): String {
@@ -972,6 +1032,28 @@ class LazyGClassKey private (
 }
 class GClassFile(value: GClass) extends SKStore.File
 private class GClassKindFile(value: GClassKind) extends SKStore.File
+
+private class PromotableSingleFieldFile(
+  target: ?String,
+  parents: Array<String>,
+) extends SKStore.File
+
+private fun unwrapSingleFieldTarget(ty: I.Type): ?String {
+  cur = ty;
+  loop {
+    cur.ty match {
+    | I.Tapply(name, _)
+    | I.TsetElt(_, name, _) ->
+      return Some(name.id)
+    | I.Tmutable(inner)
+    | I.Treadonly(inner)
+    | I.Tnamed(_, inner)
+    | I.Tdefault(inner) ->
+      !cur = inner
+    | _ -> return None()
+    }
+  }
+}
 
 // Manages the overall conversion from OuterIst to IR.
 class Converter private (
@@ -2821,9 +2903,56 @@ class Converter private (
     loop {
       if (!seen.maybeInsert(gid.nameStr())) return false;
       this.getGClassKind(context, gid) match {
-      | KBase()
+      | KBase() -> return true
       | KClass() ->
-        return true
+        gid match {
+        | FrontEndLazyGClass(nameStr) ->
+          info = this.program.getClassFilter(context, nameStr, cls ~> {
+            isCppExport = annotationsContainParam(
+              cls.annotations,
+              "@cpp_export",
+              cls.name.pos,
+            ).isSome();
+            if (cls.native_.isSome() || isCppExport) {
+              PromotableSingleFieldFile(None(), Array[])
+            } else {
+              cls.params match {
+              | Some(cp) if (cp.params.size() == 1) ->
+                param = cp.params.toArray()[0];
+                if (param.mutable_.isSome()) {
+                  PromotableSingleFieldFile(None(), Array[])
+                } else {
+                  PromotableSingleFieldFile(
+                    unwrapSingleFieldTarget(param.type),
+                    cls.extends_.keys().map(k -> k.i1).collect(Array),
+                  )
+                }
+              | _ -> PromotableSingleFieldFile(None(), Array[])
+              }
+            }
+          });
+          info.target match {
+          | Some(subName) ->
+            allTraits = true;
+            for (p in info.parents) {
+              if (
+                !this.program.getClassFilter(context, p, c ~>
+                  SKStore.BoolFile(c.kind is I.KTrait _)
+                ).value
+              ) {
+                !allTraits = false;
+                break void
+              }
+            };
+            if (allTraits) {
+              !gid = FrontEndLazyGClass(subName)
+            } else {
+              return true
+            }
+          | None() -> return true
+          }
+        | _ -> return true
+        }
       | KValue() ->
         gclass = this.getGClass(context, gid, pos);
         if (gclass.fields.isEmpty()) {
@@ -4952,7 +5081,9 @@ fun prepareCreateIR(
     // based on the JSON it receives.
     if (shouldDisasm(funDef)) {
       disasm.insert(name);
-      !force = Some(FrontEndLazyGFun{frontEndName => name})
+      if (!isParametric) {
+        !force = Some(FrontEndLazyGFun{frontEndName => name})
+      }
     };
 
     if (

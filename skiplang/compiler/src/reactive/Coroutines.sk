@@ -669,6 +669,16 @@ fun next(gf: O.GFunction, info: O.GFunInfo): O.GFunction {
   }
 }
 
+private fun nextMethodAnnotations(annotations: SSet): SSet {
+  prefixes = Array["@export", "@cpp_export", "@wasm_export", "@disasm"];
+  SSet::createFromItems(
+    annotations
+      .values()
+      .filter(a -> !prefixes.any(p -> a == p || a.startsWith(p + "(")))
+      .collect(Array),
+  )
+}
+
 // The signature of the `next` method of the generator class `receiver`
 // for the generator body `gf`.
 fun nextInfo(
@@ -692,7 +702,7 @@ fun nextInfo(
     tparams,
     pos => gf.funInfo.pos,
     className => Some(receiver.name()),
-    annotations => gf.funInfo.annotations,
+    annotations => nextMethodAnnotations(gf.funInfo.annotations),
   }
 }
 

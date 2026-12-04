@@ -133,34 +133,11 @@ fun classIdentity(t: O.GTapply): String {
 // `GTapply` ensures incremental edits retract the stale class and publish the
 // new one.
 fun literalTypeHash(t: O.GType): Int {
-  t match {
-  | O.GTapply(generic, _, targs) ->
-    h = generic match {
-    | O.LiteralLazyGClass(cls) -> hash(cls)
-    | _ -> 0
-    };
-    for (a in targs) {
-      ah = literalTypeHash(a);
-      if (ah != 0) !h = (h, ah).hash()
-    };
-    h
-  | O.GTparam _ -> 0
-  }
+  O.gtypeContentHash(t)
 }
 
 fun literalCallableHash(callable: O.LazyGFun): Int {
-  callable match {
-  | O.DoneLazyGFun{function} -> hash(function)
-  | O.BodyLazyGFun{body} -> hash(body)
-  | O.InspectLazyGFun{funInfo} ->
-    h = 0;
-    for (p in funInfo.funType.params) {
-      ph = literalTypeHash(p);
-      if (ph != 0) !h = (h, ph).hash()
-    };
-    h
-  | _ -> 0
-  }
+  O.lazyGFunContentHash(callable)
 }
 
 fun literalInstanceHash(inst: Instance): Int {

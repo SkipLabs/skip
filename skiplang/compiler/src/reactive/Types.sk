@@ -357,6 +357,13 @@ fun findMethod(
 // Specializer::computeMethodTargsForObjTypeCPS: applies `recv`'s
 // `tparamInherit` entry for `source`, if any, returning the resolved targs
 // and the effective source class for downstream dispatch.
+fun tparamInheritKey(source: O.LazyGClass): O.LazyGClass {
+  source match {
+  | O.ClassMetaLazyGClass(inner) -> inner
+  | _ -> source
+  }
+}
+
 fun resolveMethodTargs(
   context: mutable SKStore.Context,
   converter: O.Converter,
@@ -368,7 +375,7 @@ fun resolveMethodTargs(
   gclass = converter.getGClass(context, recv.generic, FileRange.builtin);
   gclass.methods.maybeGet(method) match {
   | Some(gmethod) ->
-    gmethod.tparamInherit.maybeGet(source) match {
+    gmethod.tparamInherit.maybeGet(tparamInheritKey(source)) match {
     | Some(replacement) ->
       sourceTparams = if (methodTargs.isEmpty()) Array[] else {
         srcCls = converter.getGClass(context, source, FileRange.builtin);
