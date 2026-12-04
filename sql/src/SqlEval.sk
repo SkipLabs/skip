@@ -2703,7 +2703,9 @@ extension class Context {
     c1: readonly SKStore.Context,
     c2: readonly SKStore.Context,
   ): Bool {
-    Deps::unsafeCompare(c1.deps, c2.deps)
+    c1.pendingDeps.isEmpty() &&
+      c2.pendingDeps.isEmpty() &&
+      Deps::unsafeCompare(c1.deps, c2.deps)
   }
 }
 
