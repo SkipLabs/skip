@@ -2517,4 +2517,92 @@ fun testFixpointMultiNodeDirtyWavePerformance(): void {
   )
 }
 
+@test
+fun testFixpointCascadingDrainReadyDirtyJoins(): void {
+  // Edge case: two deferred dirty joins in `remainingDirtyJoins`:
+  //   - Root 1 -> 10 (L in G1, dirty), 20 (R in G1, clean), 30 (L in G2, clean)
+  //   - join(G1, 10, 20) -> 40 (R in G2, dirty)
+  //   - join(G2, 30, 40) -> 2 (deleted victim)
+  // In tick 2, 10 is edited (still keeps G1), G1's join rule drops 40,
+  // 40 is dirty, G2's join rule is dirty, and 2 is deleted.
+  // Wave 1 evaluates 10 -> `drainReadyDirtyJoins` runs (G1, 10, 20) which
+  // detaches & evicts 40 (removing 40 from `dirtyNodes`), then must loop in
+  // `drainReadyDirtyJoins` to clear/handle (G2, 30, 40) before any next wave
+  // could touch deleted victim 2.
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-cdj-roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    FPEdgesFile::type,
+    SKStore.DirName::create("/fp-cdj-graph/"),
+    Array[
+      (SKStore.IID(1), FPEdgesFile(1, Array[10, 20, 30])),
+      (SKStore.IID(10), FPEdgesFile(10, Array[], Array[("G1", true)])),
+      (SKStore.IID(20), FPEdgesFile(20, Array[], Array[("G1", false)])),
+      (SKStore.IID(30), FPEdgesFile(30, Array[], Array[("G2", true)])),
+      (SKStore.IID(40), FPEdgesFile(40, Array[], Array[("G2", false)])),
+      (SKStore.IID(2), FPEdgesFile(2, Array[])),
+    ],
+  );
+  dispatchDir = ctx.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp-cdj-dispatch/"),
+    Array[
+      (SKStore.SID("G1"), SKStore.IntFile(40)),
+      (SKStore.SID("G2"), SKStore.IntFile(2)),
+    ],
+  );
+  out = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fp-cdj-out/"),
+    (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+    (c, k) ~> {
+      node = graphDir.get(c, k);
+      SKStore.FixpointStep(
+        Array[SKStore.IntFile(node.val)],
+        node.edges.map(e -> SKStore.IID(e)),
+        node.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+      )
+    },
+    Some((c, g, _l, _r) ~> {
+      t = dispatchDir.get(c, SKStore.SID::keyType(g)).value;
+      if (t > 0) Array[SKStore.IID(t)] else Array[]
+    }),
+  );
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, out),
+    SortedMap[1 => 1, 2 => 2, 10 => 10, 20 => 20, 30 => 30, 40 => 40],
+  );
+
+  // Simultaneously dirty 10, G1 (dropping 40), 40, G2 (dropping 2), and delete 2.
+  graphDir.writeArray(
+    ctx,
+    SKStore.IID(10),
+    Array[FPEdgesFile(100, Array[], Array[("G1", true)])],
+  );
+  dispatchDir.writeArray(ctx, SKStore.SID("G1"), Array[SKStore.IntFile(0)]);
+  graphDir.writeArray(
+    ctx,
+    SKStore.IID(40),
+    Array[FPEdgesFile(400, Array[], Array[("G2", false)])],
+  );
+  dispatchDir.writeArray(ctx, SKStore.SID("G2"), Array[SKStore.IntFile(0)]);
+  graphDir.writeArray(ctx, SKStore.IID(2), Array[]);
+  ctx.update();
+  T.expectEq(
+    snapshotFixpoint(ctx, out),
+    SortedMap[1 => 1, 10 => 100, 20 => 20, 30 => 30],
+  )
+}
+
 module end;

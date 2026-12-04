@@ -1685,34 +1685,41 @@ class FixpointDir private {
     runDRed(context);
 
     drainReadyDirtyJoins = (ctx: mutable Context) -> {
-      if (remainingDirtyJoins.isEmpty()) return void;
-      stillPending = mutable Vector<FixpointJoinKey>[];
-      ranAny = false;
-      for (jk in remainingDirtyJoins) {
-        if (dirtyNodes.contains(jk.left) || dirtyNodes.contains(jk.right)) {
-          stillPending.push(jk)
-        } else {
-          !pendingDirtyJoins = pendingDirtyJoins.remove(
-            JoinPairKey{group => jk.group, left => jk.left, right => jk.right},
-          );
-          if (
-            joinLeft
-              .maybeGet(jk.group)
-              .map(s -> s.contains(jk.left))
-              .default(false) &&
-            joinRight
-              .maybeGet(jk.group)
-              .map(s -> s.contains(jk.right))
-              .default(false)
-          ) {
-            updateJoinPair(ctx, jk.group, jk.left, jk.right);
-            !ranAny = true
+      loop {
+        if (remainingDirtyJoins.isEmpty()) break void;
+        stillPending = mutable Vector<FixpointJoinKey>[];
+        ranAny = false;
+        for (jk in remainingDirtyJoins) {
+          if (dirtyNodes.contains(jk.left) || dirtyNodes.contains(jk.right)) {
+            stillPending.push(jk)
+          } else {
+            !pendingDirtyJoins = pendingDirtyJoins.remove(
+              JoinPairKey{
+                group => jk.group,
+                left => jk.left,
+                right => jk.right,
+              },
+            );
+            if (
+              joinLeft
+                .maybeGet(jk.group)
+                .map(s -> s.contains(jk.left))
+                .default(false) &&
+              joinRight
+                .maybeGet(jk.group)
+                .map(s -> s.contains(jk.right))
+                .default(false)
+            ) {
+              updateJoinPair(ctx, jk.group, jk.left, jk.right);
+              !ranAny = true
+            }
           }
-        }
-      };
-      remainingDirtyJoins.clear();
-      for (jk in stillPending) remainingDirtyJoins.push(jk);
-      if (ranAny) runDRed(ctx)
+        };
+        remainingDirtyJoins.clear();
+        for (jk in stillPending) remainingDirtyJoins.push(jk);
+        if (!ranAny) break void;
+        runDRed(ctx)
+      }
     };
 
     // Process dirty nodes in waves: a dirty node `k` is ready ONLY when it has
