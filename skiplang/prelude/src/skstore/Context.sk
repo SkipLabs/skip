@@ -3197,6 +3197,10 @@ fun withRegion<T>(
   f: (Obstack, mutable Context) ~> T,
 ): T {
   context.requireWritable();
+  // Snapshot the parent-obstack state before creating the child region so an
+  // exception cannot leave `context` pointing into the destroyed region's
+  // freed pages.
+  pre = context.clone();
   optSaved: ?Obstack = None();
   try {
     !optSaved = Some(newObstack());
@@ -3211,6 +3215,7 @@ fun withRegion<T>(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
+      context.replaceFromSaved(pre);
       replaceExn(cexn);
       throw cexn
     | None() -> throw exn

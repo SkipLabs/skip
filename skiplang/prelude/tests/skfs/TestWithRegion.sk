@@ -20,4 +20,44 @@ fun testWithRegion(): void {
   T.expectEq(acc, 9, "Test withRegion")
 }
 
+private class WithRegionTestFailure() extends Exception {
+  fun getMessage(): String {
+    "withRegion test failure"
+  }
+}
+
+@test
+fun testWithRegionRestoresContextOnException(): void {
+  context = SKStore.Context::mcreate{};
+  context.setGlobal("BEFORE", SKStore.IntFile(1));
+  source = SKStore.DirName::create("/with-region-exn/source/");
+  parent = SKStore.DirName::create("/with-region-exn/parent/");
+  child = SKStore.DirName::create("/with-region-exn/child/");
+  r0 = SKStore.TArrowKey::create{
+    parentName => parent,
+    childName => child,
+    key => SKStore.IID(0),
+  };
+  p0 = SKStore.Path::create(source, SKStore.IID(0));
+  caught = false;
+  try {
+    SKStore.withRegion(context, (_, ctx) ~> {
+      ctx.setGlobal("BEFORE", SKStore.IntFile(2));
+      ctx.setGlobal("INSIDE", SKStore.IntFile(99));
+      ctx.deferNewDeps(r0, Array[p0]);
+      throw WithRegionTestFailure()
+    })
+  } catch {
+  | WithRegionTestFailure() -> !caught = true
+  | exn -> throw exn
+  };
+  T.expectTrue(caught);
+  T.expectEq(
+    SKStore.IntFile::type(context.getGlobal("BEFORE").fromSome()).value,
+    1,
+  );
+  T.expectTrue(context.getGlobal("INSIDE").isNone());
+  T.expectTrue(context.maybeGetReads(parent, child).isEmpty())
+}
+
 module end;
