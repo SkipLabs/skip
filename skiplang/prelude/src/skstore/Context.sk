@@ -213,10 +213,12 @@ class ReadFilter(
 // or Context::create{atomicDeps => true}). Workers write dependency edges
 // directly into a lock-free C++ hash table without serial replay or edge
 // deletion.
+@no_alloc
 @allow_tracked_call
 @cpp_extern("SKIP_skstore_atomic_deps_create")
 untracked native fun atomicDepsCreate(): Int;
 
+@no_alloc
 @allow_tracked_call
 @cpp_extern("SKIP_skstore_atomic_deps_insert")
 untracked native fun atomicDepsInsert(
@@ -226,10 +228,12 @@ untracked native fun atomicDepsInsert(
   reader: ArrowKey,
 ): void;
 
+@no_alloc
 @allow_tracked_call
 @cpp_extern("SKIP_skstore_atomic_deps_count")
 untracked native fun atomicDepsCount(tableId: Int, pathHash: Int): Int;
 
+@no_alloc
 @allow_tracked_call
 @cpp_extern("SKIP_skstore_atomic_deps_get")
 untracked native fun atomicDepsGet(
@@ -238,6 +242,7 @@ untracked native fun atomicDepsGet(
   index: Int,
 ): ArrowKey;
 
+@no_alloc
 @allow_tracked_call
 @cpp_extern("SKIP_skstore_atomic_deps_clear")
 untracked native fun atomicDepsClear(tableId: Int): void;

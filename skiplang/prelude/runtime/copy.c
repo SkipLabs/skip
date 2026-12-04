@@ -68,15 +68,7 @@ static char* SKIP_copy_obj(sk_stack_t* st, char* obj, sk_cell_t* large_page,
           bits &= bits - 1;
           char* child = (char*)ohead[k];
           if (child >= low && child < high) {
-            // Fast path: if `child` is already copied (forwarding pointer bit 0
-            // set in vtable, and not a string bit 1), resolve immediately without
-            // pushing onto the work stack or doing a page-table lookup!
-            uintptr_t cv = (uintptr_t)(container_of(child, sk_class_inst_t, data)->vtable);
-            if ((cv & 3) == 1) {
-              rhead[k] = (void*)(cv & ~(uintptr_t)1);
-            } else {
-              copy_push(st, ohead + k, rhead + k);
-            }
+            copy_push(st, ohead + k, rhead + k);
           }
         }
       }
@@ -92,12 +84,7 @@ static char* SKIP_copy_obj(sk_stack_t* st, char* obj, sk_cell_t* large_page,
             bits &= bits - 1;
             char* child = (char*)ohead[k];
             if (child >= low && child < high) {
-              uintptr_t cv = (uintptr_t)(container_of(child, sk_class_inst_t, data)->vtable);
-              if ((cv & 3) == 1) {
-                rhead[k] = (void*)(cv & ~(uintptr_t)1);
-              } else {
-                copy_push(st, ohead + k, rhead + k);
-              }
+              copy_push(st, ohead + k, rhead + k);
             }
           }
         }

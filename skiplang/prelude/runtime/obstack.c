@@ -422,8 +422,8 @@ static void* sk_compact_region(sk_saved_obstack_t* saved, void* root,
                                sk_cell_t* pages, size_t count,
                                sk_region_page_t* stats) {
   page = saved->page;
-  head = saved->head;
-  end = saved->end;
+  SKIP_obstack_head = saved->head;
+  SKIP_obstack_end = saved->end;
   sk_new_page();
   const size_t prefix_bytes = SK_REGION_BITMAP_WORDS * sizeof(uint32_t);
   for (size_t i = 0; i < count; i++) {
