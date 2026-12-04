@@ -1,0 +1,85 @@
+module alias T = SKTest;
+
+module SkargoPruneFingerprintsTests;
+
+const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
+
+private fun write_file(path: String, contents: String): void {
+  _ = system(`mkdir -p ${Path.dirname(path)}`);
+  FileSystem.writeTextFile(path, contents)
+}
+
+private fun app_toml(prelude: String, version: String): String {
+  `[package]\nname = "app"\nversion = "${version}"\n\n[dependencies]\nstd = { path = "${prelude}" }\n\n[[bin]]\nname = "app"\nmain = "main"\n`
+}
+
+@allow_tracked_call
+untracked fun run_build(skargo: String, app_dir: String): (Bool, String) {
+  proc = Posix.Popen::create{
+    args => Array[skargo, "build"],
+    env => Map["SKARGO_BIN" => "skargo"],
+    cwd => Some(app_dir),
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  _out = proc.stdout.fromSome().read_to_string().fromSuccess();
+  err = proc.stderr.fromSome().read_to_string().fromSuccess();
+  (proc.wait().success(), err)
+}
+
+@allow_tracked_call
+untracked fun list_app_fingerprint_dirs(fp_dir: String): Array<String> {
+  if (!FileSystem.exists(fp_dir)) return Array[];
+  FileSystem.readDirectory(fp_dir).filter(e -> e.startsWith("app-")).sorted()
+}
+
+@test
+fun test_version_bump_prunes_stale_fingerprint_dir(): void {
+  skargo = Environ.args().next().fromSome();
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  tmp_root = Path.join(
+    Environ.varOpt("TMPDIR").default("/tmp"),
+    "skargo_prune_fp_test",
+  );
+  _ = system(`rm -rf ${tmp_root}`);
+  try {
+    write_file(Path.join(tmp_root, "Skargo.toml"), app_toml(prelude, "0.1.0"));
+    write_file(
+      Path.join(tmp_root, "src/main.sk"),
+      "fun main(): void { print_string(\"ok\") }\n",
+    );
+
+    (ok1, err1) = run_build(skargo, tmp_root);
+    T.expectTrue(ok1, `first build failed:\n${err1}`);
+
+    fp_dir = Path.join(tmp_root, "target/.fingerprints");
+    dirs1 = list_app_fingerprint_dirs(fp_dir);
+    T.expectTrue(
+      dirs1.size() > 0,
+      "expected app fingerprint dir after build 1",
+    );
+
+    // Bump package version: this changes the unit hash, creating a new
+    // `.fingerprints/app-<new_hash>/` dir and pruning the stale `0.1.0` dir.
+    write_file(Path.join(tmp_root, "Skargo.toml"), app_toml(prelude, "0.2.0"));
+
+    (ok2, err2) = run_build(skargo, tmp_root);
+    T.expectTrue(ok2, `second build failed:\n${err2}`);
+
+    dirs2 = list_app_fingerprint_dirs(fp_dir);
+    T.expectEq(dirs2.size(), dirs1.size());
+    for (d in dirs1) {
+      T.expectFalse(
+        dirs2.contains(d),
+        `stale fingerprint dir ${d} was not pruned`,
+      )
+    };
+    _ = system(`rm -rf ${tmp_root}`)
+  } catch {
+  | e ->
+    _ = system(`rm -rf ${tmp_root}`);
+    throw e
+  }
+}
+
+module end;
