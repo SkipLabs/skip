@@ -1,8 +1,8 @@
 fun main(): void {
   target = Environ.var("TARGET");
-  host = Environ.var("HOST");
   out_dir = Environ.var("OUT_DIR");
   pic = (Environ.var("RELOCATION_MODEL") == "pic");
+  is_release = (Environ.varOpt("PROFILE") == Some("release"));
 
   print_string("skargo:rerun-if-changed=runtime/alloc_size_classes.h");
   print_string("skargo:rerun-if-changed=runtime/rapidhash.h");
@@ -39,6 +39,11 @@ fun main(): void {
     // path).
     .include("runtime")
     .files(srcs);
+  // Expose `SKIP_RELEASE` to runtime C/C++ builds (used to gate release-mode
+  // runtime diagnostics / exception handling without relying on NDEBUG).
+  if (is_release) {
+    !cfg = cfg.define("SKIP_RELEASE")
+  };
   srcs.each(f -> print_string(`skargo:rerun-if-changed=${f}`));
 
   // TODO: `skargo:rerun-if-changed` on sources.
@@ -79,12 +84,7 @@ fun main(): void {
     print_string("skargo:rerun-if-changed=preamble/preamble32.ll")
 
   | _ ->
-    libbacktrace_include = build_libbacktrace(
-      Path.join(out_dir, "libbacktrace"),
-      host == target,
-      pic,
-      target.contains("apple"),
-    );
+    lbt_config_dir = build_libbacktrace(pic, target.contains("apple"));
 
     native_srcs = Array[
       "runtime/consts.c",
@@ -100,14 +100,18 @@ fun main(): void {
     ];
     print_string("skargo:rerun-if-changed=runtime/runtime64_support.h");
     native_cpp_srcs.each(f -> print_string(`skargo:rerun-if-changed=${f}`));
-    Cc.Build()
+    cpp_cfg = Cc.Build()
       .cpp(true)
       .pic(pic)
       .files(native_cpp_srcs)
       .define("SKIP64")
       .define(if (pic) "SKIP_LIBRARY" else "SKIP_BINARY")
-      .include(libbacktrace_include)
-      .compile("skip_runtime64");
+      .include(lbt_config_dir)
+      .include("libbacktrace");
+    if (is_release) {
+      !cpp_cfg = cpp_cfg.define("SKIP_RELEASE")
+    };
+    cpp_cfg.compile("skip_runtime64");
     print_string("skargo:skc-preamble=preamble/preamble64.ll");
     print_string("skargo:rerun-if-changed=preamble/preamble64.ll");
     // Use lld on all native targets: on macOS, ld64 rejects the non-object
@@ -118,77 +122,44 @@ fun main(): void {
   }
 }
 
-fun build_libbacktrace(
-  out_dir: String,
-  host_is_target: Bool,
-  pic: Bool,
-  apple: Bool,
-): String {
-  if (host_is_target && !pic) {
-    // Try using system installed libbacktrace.
-    PkgConfig.Config().skargo_metadata(true).probe("libbacktrace") match {
-    | Success(cfg) ->
-      invariant(cfg.include_paths.size() == 1);
-      return cfg.include_paths[0]
-    | Failure(_) -> void
-    }
-  };
-
-  // Try using Makefile-built libbacktrace (e.g. from `make libbacktrace`).
-  prebuilt = "./build/libbacktrace.a";
-  if (FileSystem.exists(prebuilt)) {
-    prebuilt_abs = FileSystem.realpath(prebuilt).default(prebuilt);
-    print_string(`skargo:skc-link-lib=${prebuilt_abs}`);
-    return FileSystem.realpath("./libbacktrace").default("./libbacktrace")
-  };
-
-  // Resort to building libbacktrace from source.
-  if (!FileSystem.exists("./libbacktrace/configure")) {
+fun build_libbacktrace(pic: Bool, apple: Bool): String {
+  if (!FileSystem.exists("./libbacktrace/backtrace.h")) {
     print_error(
       "Error: libbacktrace submodule is not initialized.\n" +
         "Run: git submodule update --init skiplang/prelude/libbacktrace\n",
     );
     skipExit(1)
   };
-  // Build out-of-tree to avoid races when multiple packages build concurrently.
-  source_dir = FileSystem.realpath("./libbacktrace").default("./libbacktrace");
-  _ = System.popen{args => Array["mkdir", "-p", out_dir]}.fromSuccess();
-  p = System.popen{
-    args => Array[
-      Path.join(source_dir, "configure"),
-      "--prefix",
-      out_dir,
-    ].concat(if (pic) Array["--with-pic"] else Array[]).concat(
-      // skc bundles libbacktrace.a into the std .sklib, and the bootstrap
-      // skc predates the arparser fix for the member names of the
-      // BSD-format archives that Apple's ar and ranlib produce.
-      if (apple) {
-        Array["AR=llvm-ar --format=gnu", "RANLIB=llvm-ranlib"]
-      } else {
-        Array[]
-      },
-    ),
-    stdout => print_error_raw,
-    stderr => print_error_raw,
-    cwd => Some(out_dir),
-  }.fromSuccess();
-  if (!p.success()) {
-    skipExit(1)
+  config_dir = if (apple) {
+    "runtime/libbacktrace_config/darwin"
+  } else {
+    "runtime/libbacktrace_config/linux"
   };
-
-  !p = System.popen{
-    args => Array["make", "install"],
-    stdout => print_error_raw,
-    stderr => print_error_raw,
-    cwd => Some(out_dir),
-  }.fromSuccess();
-  if (!p.success()) {
-    skipExit(1)
-  };
-
-  print_string(
-    `skargo:skc-link-lib=${Path.join(out_dir, "lib", "libbacktrace.a")}`,
-  );
-
-  Path.join(out_dir, "include")
+  format_src = if (apple) "libbacktrace/macho.c" else "libbacktrace/elf.c";
+  srcs = Array[
+    "libbacktrace/atomic.c",
+    "libbacktrace/backtrace.c",
+    "libbacktrace/simple.c",
+    "libbacktrace/dwarf.c",
+    "libbacktrace/fileline.c",
+    "libbacktrace/posix.c",
+    "libbacktrace/print.c",
+    "libbacktrace/sort.c",
+    "libbacktrace/state.c",
+    "libbacktrace/mmap.c",
+    "libbacktrace/mmapio.c",
+    format_src,
+  ];
+  print_string(`skargo:rerun-if-changed=${config_dir}/config.h`);
+  print_string(`skargo:rerun-if-changed=${config_dir}/backtrace-supported.h`);
+  print_string("skargo:rerun-if-changed=libbacktrace/backtrace.h");
+  print_string("skargo:rerun-if-changed=libbacktrace/internal.h");
+  srcs.each(f -> print_string(`skargo:rerun-if-changed=${f}`));
+  Cc.Build()
+    .pic(pic)
+    .include(config_dir)
+    .include("libbacktrace")
+    .files(srcs)
+    .compile("backtrace");
+  config_dir
 }
