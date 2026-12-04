@@ -709,7 +709,17 @@ class FixpointDir private {
     right: Key,
     timeStack: TimeStack,
   ): (Array<Key>, Array<File>, Array<Path>) {
-    this.callbacks.join match {
+    joinFnOpt = this.callbacks.join match {
+    | Some(j) -> Some(j)
+    | None() ->
+      this.callbacks.joinBatch.map(jb ~>
+        (ctx: mutable Context, g: Key, l: Key, r: Key) ~> {
+          res = jb(ctx, Array[JoinPairKey{group => g, left => l, right => r}]);
+          if (res.isEmpty()) (Array[], Array[]) else (res[0].i1, res[0].i2)
+        }
+      )
+    };
+    joinFnOpt match {
     | None() -> (Array[], Array[], Array[])
     | Some(joinFn) ->
       arrow = this.joinArrow(FixpointJoinKey(group, left, right));
@@ -1069,8 +1079,19 @@ class FixpointDir private {
         .sortedBy(p ~> p.i0),
     );
 
-    nextRev = prevRevision + 1;
-    this.writeRevision(context, nextRev);
+    nextRev = if (
+      !nodes.isEmpty() ||
+      !outRows.isEmpty() ||
+      !joinRows.isEmpty() ||
+      prevRevision == 0
+    ) {
+      prevRevision + 1
+    } else {
+      prevRevision
+    };
+    if (nextRev != prevRevision) {
+      this.writeRevision(context, nextRev)
+    };
     nextState = FixpointState(
       roots,
       nodes,
@@ -1641,9 +1662,13 @@ class FixpointDir private {
     // Re-evaluate dirty join pairs whose endpoints are clean right away so
     // any targets detached by those joins are evicted before dirty nodes run.
     remainingDirtyJoins = mutable Vector<FixpointJoinKey>[];
+    pendingDirtyJoins = SortedSet<JoinPairKey>[];
     for (jk in dirtyJoins) {
       if (dirtyNodes.contains(jk.left) || dirtyNodes.contains(jk.right)) {
-        remainingDirtyJoins.push(jk)
+        remainingDirtyJoins.push(jk);
+        !pendingDirtyJoins = pendingDirtyJoins.set(
+          JoinPairKey{group => jk.group, left => jk.left, right => jk.right},
+        )
       } else if (
         joinLeft
           .maybeGet(jk.group)
@@ -1658,6 +1683,37 @@ class FixpointDir private {
       }
     };
     runDRed(context);
+
+    drainReadyDirtyJoins = (ctx: mutable Context) -> {
+      if (remainingDirtyJoins.isEmpty()) return void;
+      stillPending = mutable Vector<FixpointJoinKey>[];
+      ranAny = false;
+      for (jk in remainingDirtyJoins) {
+        if (dirtyNodes.contains(jk.left) || dirtyNodes.contains(jk.right)) {
+          stillPending.push(jk)
+        } else {
+          !pendingDirtyJoins = pendingDirtyJoins.remove(
+            JoinPairKey{group => jk.group, left => jk.left, right => jk.right},
+          );
+          if (
+            joinLeft
+              .maybeGet(jk.group)
+              .map(s -> s.contains(jk.left))
+              .default(false) &&
+            joinRight
+              .maybeGet(jk.group)
+              .map(s -> s.contains(jk.right))
+              .default(false)
+          ) {
+            updateJoinPair(ctx, jk.group, jk.left, jk.right);
+            !ranAny = true
+          }
+        }
+      };
+      remainingDirtyJoins.clear();
+      for (jk in stillPending) remainingDirtyJoins.push(jk);
+      if (ranAny) runDRed(ctx)
+    };
 
     // Process dirty nodes in waves: a dirty node `k` is ready ONLY when it has
     // a clean root/parent support that does not itself depend on another dirty
@@ -1686,59 +1742,148 @@ class FixpointDir private {
         }
       };
       if (ready.isEmpty()) {
-        // BFS forward from `roots` stopping at `dirtyNodes` (never traversing
-        // through a dirty node): the dirty nodes reached first are the exact
-        // frontier closest to live roots! Any dirty node ONLY reachable
-        // through another dirty node (e.g. `BenchSkcTemp` behind dirty `main`
-        // or a method of `BenchSkcTemp` behind `BenchSkcTemp`) is NOT in this
-        // frontier, so it will wait until its upstream dirty caller has run
-        // and DRed has evicted it if detached!
-        // Note: checking `hasNoDirtyParent` first is O(|dirtyNodes| * deg)
-        // and handles almost all edits without any graph walk.
-        for (k in dirtyNodes) {
-          if (!nodes.containsKey(k)) continue;
-          noDirtyParent = parents
-            .maybeGet(k)
-            .map(ps -> ps.keys().all(p -> !dirtyNodes.contains(p)))
-            .default(true);
-          if (noDirtyParent) {
+        // Single dirty node (with no pending dirty joins): nothing else can
+        // detach it, so evaluate it directly without a graph walk.
+        if (dirtyNodes.size() == 1 && remainingDirtyJoins.isEmpty()) {
+          k = dirtyNodes.min().fromSome();
+          if (nodes.containsKey(k)) {
             ready.push(k)
           }
         };
         if (ready.isEmpty()) {
-          // Remaining dirty nodes sit in a cycle among themselves or behind a
-          // clean cycle. Run DRed first, then BFS forward from clean `roots`
-          // without crossing `dirtyNodes` so we pick the true dirty frontier
-          // reachable from live roots (never a doomed dirty victim behind a
-          // clean cycle).
+          // Tier 1: O(dirty-ancestors) upward check along strictly-lower-level
+          // supports. A node `u` is provably live regardless of what other
+          // dirty nodes/joins delete if it has a finite witness tree from clean
+          // `roots` using only clean direct edges and clean, non-pending join
+          // pairs at strictly decreasing `levels`. Memoizing over ancestors
+          // avoids touching the rest of the graph on common multi-node edits.
+          cleanMemo = SortedMap<Key, Bool>[];
+          isCleanSupported = (_u: Key) -> false;
+          hasCleanSupport = (u: Key) -> {
+            uLevel = levelOf(u);
+            ok = false;
+            parents.maybeGet(u).each(ps -> {
+              for (p in ps.keys()) {
+                if (ok) break void;
+                if (dirtyNodes.contains(p)) continue;
+                if (levelOf(p) >= uLevel) continue;
+                nodes.maybeGet(p) match {
+                | None() -> continue
+                | Some(pNode) ->
+                  if (pNode.edges.contains(u)) {
+                    if (isCleanSupported(p)) !ok = true
+                  } else if (isCleanSupported(p)) {
+                    for ((group, isLeft) in pNode.joins) {
+                      if (ok) break void;
+                      if (!isLeft) continue;
+                      joinRight.maybeGet(group).each(rights ->
+                        rights.min().each(minR -> {
+                          for ((pair, ts) in joinEdges.itemsAfter(
+                            Some(JoinPairKey{group, left => p, right => minR}),
+                          )) {
+                            if (pair.group != group || pair.left != p) {
+                              break void
+                            };
+                            r = pair.right;
+                            if (
+                              !dirtyNodes.contains(r) &&
+                              levelOf(r) < uLevel &&
+                              !pendingDirtyJoins.contains(pair) &&
+                              ts.contains(u) &&
+                              isCleanSupported(r)
+                            ) {
+                              !ok = true;
+                              break void
+                            }
+                          }
+                        })
+                      )
+                    }
+                  }
+                }
+              }
+            });
+            ok
+          };
+          !isCleanSupported = (u: Key) -> {
+            if (dirtyNodes.contains(u)) return false;
+            cleanMemo.maybeGet(u) match {
+            | Some(b) -> return b
+            | None() -> void
+            };
+            ok = roots.contains(u) || hasCleanSupport(u);
+            !cleanMemo = cleanMemo.set(u, ok);
+            ok
+          };
+          for (k in dirtyNodes) {
+            if (nodes.containsKey(k) && hasCleanSupport(k)) {
+              ready.push(k)
+            }
+          }
+        };
+        if (ready.isEmpty()) {
+          // Tier 2 fallback (dirty cycles or clean equal/higher-level detours):
+          // BFS forward from clean `roots` without crossing `dirtyNodes` so we
+          // find the exact dirty frontier reachable from live roots (never
+          // evaluating a doomed dirty victim behind a clean intermediate node
+          // or clean cycle).
           runDRed(context);
           if (dirtyNodes.isEmpty()) break void;
-          visited = SortedSet<Key>[];
+          cleanVisited = SortedSet<Key>[];
+          seenDirty = SortedSet<Key>[];
           bfs = mutable Vector<Key>[];
-          for (r in roots) {
-            if (nodes.containsKey(r) && !visited.contains(r)) {
-              !visited = visited.set(r);
-              if (dirtyNodes.contains(r)) {
-                ready.push(r)
-              } else {
-                bfs.push(r)
+          visitTarget = (t: Key) -> {
+            if (nodes.containsKey(t)) {
+              if (dirtyNodes.contains(t)) {
+                if (!seenDirty.contains(t)) {
+                  !seenDirty = seenDirty.set(t);
+                  ready.push(t)
+                }
+              } else if (!cleanVisited.contains(t)) {
+                !cleanVisited = cleanVisited.set(t);
+                bfs.push(t)
               }
             }
           };
+          for (r in roots) visitTarget(r);
           bi = 0;
-          while (bi < bfs.size() && ready.isEmpty()) {
+          while (bi < bfs.size()) {
             u = bfs[bi];
             !bi = bi + 1;
-            forEachSupported(u, t -> {
-              if (nodes.containsKey(t) && !visited.contains(t)) {
-                !visited = visited.set(t);
-                if (dirtyNodes.contains(t)) {
-                  ready.push(t)
-                } else {
-                  bfs.push(t)
-                }
+            node = nodes[u];
+            for (t in node.edges) visitTarget(t);
+            for ((group, isLeft) in node.joins) {
+              if (isLeft) {
+                joinRight.maybeGet(group).each(rights ->
+                  rights.min().each(minR -> {
+                    for ((pair, ts) in joinEdges.itemsAfter(
+                      Some(JoinPairKey{group, left => u, right => minR}),
+                    )) {
+                      if (pair.group != group || pair.left != u) break void;
+                      if (
+                        cleanVisited.contains(pair.right) &&
+                        !pendingDirtyJoins.contains(pair)
+                      ) {
+                        for (t in ts) visitTarget(t)
+                      }
+                    }
+                  })
+                )
+              } else {
+                joinLeft.maybeGet(group).each(lefts ->
+                  for (l in lefts) {
+                    if (cleanVisited.contains(l)) {
+                      pair = JoinPairKey{group, left => l, right => u};
+                      if (!pendingDirtyJoins.contains(pair)) {
+                        joinEdges.maybeGet(pair).each(ts ->
+                          for (t in ts) visitTarget(t)
+                        )
+                      }
+                    }
+                  }
+                )
               }
-            })
+            }
           };
           if (ready.isEmpty()) {
             ready.push(dirtyNodes.min().fromSome())
@@ -1753,25 +1898,15 @@ class FixpointDir private {
       };
       // Evict detached children immediately before the next wave evaluates
       // any of them (prevents evaluating deleted classes/functions!).
-      runDRed(context)
+      runDRed(context);
+      // Re-evaluate any deferred dirty join pairs whose endpoints are now
+      // clean so targets they drop are evicted before the next dirty wave.
+      drainReadyDirtyJoins(context)
     };
 
-    // Re-evaluate remaining dirty join pairs whose endpoints are still active.
-    for (jk in remainingDirtyJoins) {
-      if (
-        joinLeft
-          .maybeGet(jk.group)
-          .map(s -> s.contains(jk.left))
-          .default(false) &&
-        joinRight
-          .maybeGet(jk.group)
-          .map(s -> s.contains(jk.right))
-          .default(false)
-      ) {
-        updateJoinPair(context, jk.group, jk.left, jk.right)
-      }
-    };
-    runDRed(context);
+    // Re-evaluate any remaining dirty join pairs whose endpoints are still
+    // active (e.g., if `dirtyNodes` started empty).
+    drainReadyDirtyJoins(context);
 
     // Step 3: Expand newly reached keys that are still live (incremental BFS).
     // A key pushed to `toExpand` by an earlier wave may have been detached by
@@ -2157,6 +2292,10 @@ private class BoolFixpointDir private {
         | Some(di) -> finalRdepsByIdx[di].push(k)
         | None() ->
           entry = extraRdeps.getOrAdd(dStr, () -> (d, mutable Vector[]));
+          invariant(
+            entry.i0 == d,
+            `BoolFixpointDir: non-injective Key.toString() collision on "${dStr}"`,
+          );
           entry.i1.push(k)
         }
       };
@@ -2196,8 +2335,14 @@ private class BoolFixpointDir private {
     rdepPairs.sortBy(p ~> p.i0);
     rdeps = SortedMap::createFromSortedDistinct(rdepPairs.toArray());
 
-    nextRev = prevRevision + 1;
-    this.writeRevision(context, nextRev);
+    nextRev = if (!outRows.isEmpty() || prevRevision == 0) {
+      prevRevision + 1
+    } else {
+      prevRevision
+    };
+    if (nextRev != prevRevision) {
+      this.writeRevision(context, nextRev)
+    };
     this.saveState(context, BoolFixpointState(nodes, levels, rdeps, nextRev))
   }
 
