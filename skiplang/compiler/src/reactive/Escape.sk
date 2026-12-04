@@ -102,15 +102,42 @@ mutable class Locals(pointsTo: mutable Sets, contents: mutable Sets) {
       | _ -> void
       }
     };
-    changed = true;
-    while (changed) {
-      !changed = false;
-      for (b in f.blocks) {
-        for (i in b.instrs) {
-          if (locals.step(i)) !changed = true
+    converge = () -> {
+      changed = true;
+      while (changed) {
+        !changed = false;
+        for (b in f.blocks) {
+          for (i in b.instrs) {
+            if (locals.step(i)) !changed = true
+          }
         }
       }
     };
+    converge();
+    // Only after the fixpoint has converged (independent of block order),
+    // treat any GC-pointer `GetField` whose receiver still has an empty
+    // `pointsTo` set as potentially non-local, and re-converge if needed.
+    seededUnknown = false;
+    for (b in f.blocks) {
+      for (i in b.instrs) {
+        i match {
+        | IR.GetField(
+          r,
+          ty,
+          obj,
+          _,
+        ) if (
+          ReactiveGC.isGCPointer(ty) &&
+          locals.pointsTo.get(obj.id).isEmpty()
+        ) ->
+          if (locals.pointsTo.add(r.id, Array[kNonLocal])) {
+            !seededUnknown = true
+          }
+        | _ -> void
+        }
+      }
+    };
+    if (seededUnknown) converge();
     locals
   }
 
@@ -123,16 +150,11 @@ mutable class Locals(pointsTo: mutable Sets, contents: mutable Sets) {
       !grew = this.pointsTo.add(r.id, this.pointsTo.get(x.id))
     | IR.GetField(r, ty, obj, _) ->
       if (ReactiveGC.isGCPointer(ty)) {
-        objs = this.pointsTo.get(obj.id);
-        if (objs.isEmpty()) {
-          !grew = this.pointsTo.add(r.id, Array[kNonLocal])
-        } else {
-          for (o in objs) {
-            if (o == kNonLocal) {
-              if (this.pointsTo.add(r.id, Array[kNonLocal])) !grew = true
-            } else if (this.pointsTo.add(r.id, this.contents.get(o))) {
-              !grew = true
-            }
+        for (o in this.pointsTo.get(obj.id)) {
+          if (o == kNonLocal) {
+            if (this.pointsTo.add(r.id, Array[kNonLocal])) !grew = true
+          } else if (this.pointsTo.add(r.id, this.contents.get(o))) {
+            !grew = true
           }
         }
       }
