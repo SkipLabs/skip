@@ -673,9 +673,13 @@ value class Deps private (
   // and key. This adds no interning table or lifetime beyond existing readers.
   // Logical ordering defines dependency identity, even for structurally unequal
   // keys. Absent paths remain ordinary reads and register normally afterward.
+  fun maybeCanonicalPath(path: Path): ?Path {
+    if (!this.canonicalReadPaths) return None();
+    this.data.maybeGetItem(path).map(entry -> entry.i0)
+  }
+
   fun canonicalPath(path: Path): Path {
-    if (!this.canonicalReadPaths) return path;
-    this.data.maybeGetItem(path).map(entry -> entry.i0).default(path)
+    this.maybeCanonicalPath(path).default(path)
   }
 
   // Hot invalidation paths iterate without reconstructing a public SortedSet.
@@ -783,6 +787,13 @@ value class Deps private (
     i = 0;
     while (i < edges.size()) {
       path = edges[i].i0;
+      // Keep the key already in the index, as set() does: it is the
+      // representative of canonical read paths in both data and idata.
+      existingItem = this.data.maybeGetItem(path);
+      canonicalPath = existingItem match {
+      | Some((existingPath, _)) -> existingPath
+      | None() -> path
+      };
       readers.clear();
       while (i < edges.size() && edges[i].i0.compare(path) == EQ()) {
         reader = edges[i].i1;
@@ -803,19 +814,17 @@ value class Deps private (
           paths = childPaths[index];
           if (
             paths.isEmpty() ||
-            paths[paths.size() - 1].compare(path) != EQ()
+            paths[paths.size() - 1].compare(canonicalPath) != EQ()
           ) {
-            paths.push(path)
+            paths.push(canonicalPath)
           }
         };
         !i = i + 1
       };
-      // Keep the key already in the index, as set() does: it is the
-      // representative of canonical read paths.
-      update = this.data.maybeGetItem(path) match {
+      update = existingItem match {
       | None() ->
         (
-          path,
+          canonicalPath,
           DependencyReaders::fromSorted(
             readers,
             this.compactReaders,
@@ -1444,13 +1453,40 @@ mutable class Context private {
   // depsWithPending), so pending reads behave exactly as recorded ones.
   mutable fun deferNewDeps(reader: ArrowKey, reads: Array<Path>): void {
     if (reads.isEmpty()) return void;
-    this.!pendingDeps = List.Cons((reader, reads), this.pendingDeps);
-    this.!pendingDepsSize = this.pendingDepsSize + reads.size();
-    if (this.deps.canonicalReadPaths) {
-      // The reads were canonicalized when read (see addRead): a path is
-      // already its representative, and set() keeps an existing key.
-      for (path in reads) this.!pendingPaths = this.pendingPaths.set(path, void)
+    storedReads = if (this.deps.canonicalReadPaths) {
+      canonicalReads: ?mutable Array<Path> = None();
+      for (index in Range(0, reads.size())) {
+        path = reads[index];
+        canonical = this.deps.maybeCanonicalPath(path) match {
+        | Some(representative) -> representative
+        | None() ->
+          this.pendingPaths.maybeGetItem(path) match {
+          | Some((representative, _)) -> representative
+          | None() ->
+            this.!pendingPaths = this.pendingPaths.set(path, void);
+            path
+          }
+        };
+        if (!Runtime.phys_eq(canonical, path)) {
+          arr = canonicalReads match {
+          | Some(existing) -> existing
+          | None() ->
+            copy = reads.clone();
+            !canonicalReads = Some(copy);
+            copy
+          };
+          arr![index] = canonical
+        }
+      };
+      canonicalReads match {
+      | Some(arr) -> arr.chill()
+      | None() -> reads
+      }
+    } else {
+      reads
     };
+    this.!pendingDeps = List.Cons((reader, storedReads), this.pendingDeps);
+    this.!pendingDepsSize = this.pendingDepsSize + storedReads.size();
     if (this.pendingDepsSize >= kPendingDepsFlushSize) this.flushDeps()
   }
 
@@ -2272,13 +2308,17 @@ mutable class Context private {
     };
   }
 
-  // The representative of `path` with canonical read paths, among the
-  // pending reads and in `deps`.
+  // The representative of `path` with canonical read paths, in `deps` then
+  // among the pending reads.
   readonly fun canonicalPath(path: Path): Path {
     if (!this.deps.canonicalReadPaths) return path;
-    this.pendingPaths.maybeGetItem(path) match {
-    | Some((representative, _)) -> representative
-    | None() -> this.deps.canonicalPath(path)
+    this.deps.maybeCanonicalPath(path) match {
+    | Some(representative) -> representative
+    | None() ->
+      this.pendingPaths.maybeGetItem(path) match {
+      | Some((representative, _)) -> representative
+      | None() -> path
+      }
     }
   }
 
