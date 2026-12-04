@@ -96,4 +96,116 @@ fun testPointReadsAcrossFixedAndModifiedRows(): void {
   T.expectEq(read(multi, 1), Array[100, 400, 700, 1000])
 }
 
+@test
+fun testPointReadsWithEmptyFixedRowsTombsAndPurge(): void {
+  valuesName = SKStore.DirName::create("/point-reads-edge/values/");
+  singleName = SKStore.DirName::create("/point-reads-edge/single/");
+  multiName = SKStore.DirName::create("/point-reads-edge/multi/");
+  context = SKStore.run(context ~> {
+    values = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      valuesName,
+      Array::fillBy(9, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    // Source 0 writes an empty fixed row on key 0; other sources write values.
+    _ = values.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      singleName,
+      (_context, writer, key, files) ~>
+        if (key.value == 0) {
+          writer.setArray(key, Array[])
+        } else {
+          writer.set(key, files.first)
+        }
+      ,
+    );
+    // Multi-source keys 0, 1, 2; source 0 writes an empty fixed row on key 0.
+    _ = values.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      multiName,
+      (_context, writer, key, files) ~>
+        if (key.value == 0) {
+          writer.setArray(SKStore.IID(0), Array[])
+        } else {
+          writer.set(SKStore.IID(key.value % 3), files.first)
+        }
+      ,
+    );
+  });
+  values = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    valuesName,
+  );
+  single = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    singleName,
+  );
+  multi = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    multiName,
+  );
+  check = (
+    handle: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+    key: Int,
+    expected: Array<Int>,
+  ) -> {
+    k = SKStore.IID(key);
+    actual = handle.unsafeGetArray(context, k).map(f -> f.value);
+    T.expectEq(actual, expected);
+    iterExpected = context
+      .unsafeGetEagerDir(handle.dirName)
+      .unsafeGetDataIterWithoutTombs(k)
+      .flatMap(row -> row.i2.iterator())
+      .map(f -> SKStore.IntFile::type(f).value)
+      .collect(Array);
+    T.expectEq(actual, iterExpected)
+  };
+
+  // Empty fixed rows alongside non-empty fixed rows.
+  check(single, 0, Array[]);
+  check(multi, 0, Array[3, 6]);
+  check(multi, 1, Array[1, 4, 7]);
+  check(multi, 2, Array[2, 5, 8]);
+
+  // Single masking tomb next to other fixed rows (exercises getFilesExcept
+  // with Some(source)).
+  values.writeArray(context, SKStore.IID(4), Array[]);
+  context.update();
+  check(single, 4, Array[]);
+  check(multi, 1, Array[1, 7]);
+
+  // Added-then-deleted tomb (source not in fixedData).
+  values.writeArray(context, SKStore.IID(9), Array[SKStore.IntFile(90)]);
+  context.update();
+  check(single, 9, Array[90]);
+  check(multi, 0, Array[3, 6, 90]);
+  values.writeArray(context, SKStore.IID(9), Array[]);
+  context.update();
+  check(single, 9, Array[]);
+  check(multi, 0, Array[3, 6]);
+
+  // Reads after purge() and subsequent masking updates.
+  context.purge();
+  check(single, 0, Array[]);
+  check(single, 4, Array[]);
+  check(single, 9, Array[]);
+  check(multi, 0, Array[3, 6]);
+  check(multi, 1, Array[1, 7]);
+  check(multi, 2, Array[2, 5, 8]);
+
+  values.writeArray(context, SKStore.IID(5), Array[]);
+  context.update();
+  check(multi, 2, Array[2, 8]);
+  context.purge();
+  check(multi, 2, Array[2, 8])
+}
+
 module end;

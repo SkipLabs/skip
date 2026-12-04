@@ -1719,8 +1719,8 @@ base class EagerDir protected {
 
   // The values of `key`, as getIterRaw(key).collect(Array). Point reads are
   // on the hot path of mappers: the common cases, no modification of the key
-  // or a single modified source that replaces its fixed row, use no iterator
-  // and return the stored array.
+  // or a single modified source (masking or replacing its fixed row), use no
+  // iterator and return the stored array.
   fun getArrayRaw(key: Key): Array<File> {
     this.reducer match {
     | Some(compact) -> return compact.getArray(key)
@@ -1730,8 +1730,14 @@ base class EagerDir protected {
     | None() -> this.fixedData.getFilesExcept(key, None())
     | Some(
       Node{key => source, value => (_, files), left => Nil(), right => Nil()},
-    ) if (!this.fixedData.hasFilesExcept(key, source)) ->
-      files
+    ) ->
+      if (files.isEmpty()) {
+        this.fixedData.getFilesExcept(key, Some(source))
+      } else if (!this.fixedData.hasFilesExcept(key, source)) {
+        files
+      } else {
+        this.getIterRaw(key).collect(Array)
+      }
     | Some(_) -> this.getIterRaw(key).collect(Array)
     }
   }
