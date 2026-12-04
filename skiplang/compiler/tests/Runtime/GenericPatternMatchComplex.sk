@@ -1,0 +1,815 @@
+module Runtime_GenericPatternMatchComplex;
+
+base class Root uses HasTypeName
+
+base class Animal {
+  fun speak(): String;
+}
+
+class Dog(name: String) extends Animal {
+  fun speak(): String {
+    "dog:" + this.name
+  }
+}
+
+class Cat(lives: Int) extends Animal {
+  fun speak(): String {
+    "cat:" + this.lives
+  }
+}
+
+class CovBox<+T>(value: T) extends Root
+
+class InvCell<T>(value: T) extends Root
+
+class ContraSink<-T>(tag: String) extends Root
+
+class BiBox<+A, -B, C>(a: A, tag: String, c: C) extends Root
+
+base class MidBase<+T>{tag: String, item: T} extends Root
+
+class LeafNamed<+T>{extra: Int} extends MidBase<T>
+
+class LeafDog{extra: Int} extends MidBase<Dog>
+
+class LeafCat{extra: Int} extends MidBase<Cat>
+
+class GenExn<+T>(payload: T) extends Exception {
+  fun getMessage(): String {
+    "GenExn"
+  }
+}
+
+mutable base class MBase
+
+mutable class MCell<T>(mutable v: T) extends MBase
+
+mutable class MCovBox<+T>(v: T) extends MBase
+
+mutable class MContraSink<-T>(f: T ~> Int) extends MBase
+
+base class ChilledBase<+T>(v: T)
+
+class ChilledSub<+T> extends ChilledBase<T>
+
+class ChilledSubOther<+T> extends ChilledBase<T>
+
+base class DiamondA<+T>
+
+base class DiamondB<+T>
+
+class DiamondAB<+T, +U>(t: T, u: U) extends DiamondA<T>, DiamondB<U>
+
+base class Expr<+T> {
+  children =
+  | Lit(v: T)
+  | Wrap(inner: Expr<T>)
+}
+
+class PairExpr<+A, +B>(
+  left: Expr<A>,
+  right: Expr<B>,
+) extends Expr<(A, B)>
+
+base class BaseNode<+T>(label: String) {
+  macro fun isSameOrSub(other: BaseNode<Animal>): Bool {
+    other is this _
+  }
+}
+
+class LeafNode<+T> extends BaseNode<T>
+
+class LeafNodeB<+T> extends BaseNode<T>
+
+// No `extends` — must NOT be promoted to KValue (review 2.1).
+class Phantom<+T>()
+
+class TaggedContra<-T>(tag: String)
+
+// Chained type alias (review 3.3).
+type AliasA = CovBox<Int>;
+type AliasB = AliasA;
+
+base class Factory<+T> {
+  static fun tag(): String;
+}
+
+class IntFactory() extends Factory<Int> {
+  static fun tag(): String {
+    "int-factory"
+  }
+}
+
+fun downcast<U, T>(x: U): ?T {
+  x match {
+  | v @ T _ -> Some(v)
+  | _ -> None()
+  }
+}
+
+fun matchFinalCovBox(b: CovBox<Animal>): String {
+  b match {
+  | CovBox<Dog>(Dog(n)) if (n == "boss") -> "boss-dog"
+  | CovBox<Dog>(Dog(n)) -> "dog:" + n
+  | CovBox<Cat>(Cat(k)) -> "cat:" + k
+  | CovBox<Animal>(a) -> "animal:" + a.speak()
+  }
+}
+
+fun matchArrayAnimal(xs: Array<Animal>): String {
+  xs match {
+  | Array<Dog> _ -> "arr-dog:" + xs.size()
+  | Array<Cat> _ -> "arr-cat:" + xs.size()
+  | Array<Animal> _ -> "arr-animal:" + xs.size()
+  }
+}
+
+fun matchFinalContra(s: ContraSink<Dog>): String {
+  s match {
+  | ContraSink<Animal>(t) -> "contra-animal:" + t
+  | ContraSink<Dog>(t) -> "contra-dog:" + t
+  }
+}
+
+fun matchBiBox(r: Root): String {
+  r match {
+  | BiBox<Dog, Animal, Int>(Dog(n), t, c) -> `bi-dai:${n}:${t}:${c}`
+  | BiBox<Dog, Dog, Int>(Dog(n), t, c) -> `bi-ddi:${n}:${t}:${c}`
+  | BiBox<Animal, Dog, Int>(a, t, c) -> `bi-adi:${a.speak()}:${t}:${c}`
+  | BiBox<Animal, Dog, String>(a, t, c) -> `bi-ads:${a.speak()}:${t}:${c}`
+  | _ -> "bi-other"
+  }
+}
+
+fun matchOptAnimal(x: ?Animal): String {
+  x match {
+  | Some<Dog>(Dog(n)) if (n == "rex") -> "opt-rex"
+  | Some<Dog>(d) -> "opt-dog:" + d.name
+  | Some<Cat>(c) -> "opt-cat:" + c.lives
+  | Some(a) -> "opt-any:" + a.speak()
+  | None() -> "opt-none"
+  }
+}
+
+fun matchOptCovBox(x: ?CovBox<Animal>): String {
+  x match {
+  | Some<CovBox<Dog>>(CovBox(Dog(n))) -> "optbox-dog:" + n
+  | Some<CovBox<Cat>>(CovBox(Cat(k))) -> "optbox-cat:" + k
+  | Some(CovBox(a)) -> "optbox-any:" + a.speak()
+  | None() -> "optbox-none"
+  }
+}
+
+fun matchOptWhole(x: ?Animal): String {
+  x match {
+  | Option<Dog> _ -> "whole-opt-dog"
+  | _ -> "whole-other"
+  }
+}
+
+fun matchPairTuple(a: Root, b: Root): String {
+  (a, b) match {
+  | (CovBox<Dog>(Dog(n)), CovBox<Int>(k)) if (k > 10) -> `big-dog-int:${n}:${k}`
+  | (CovBox<Dog>(Dog(n)), CovBox<Int>(k)) -> `small-dog-int:${n}:${k}`
+  | (CovBox<Animal>(x), CovBox<Animal>(y)) if (x is Dog _) ->
+    `dog-and-animal:${x.speak()}:${y.speak()}`
+  | (CovBox<Animal>(x), CovBox<Animal>(y)) ->
+    `two-animals:${x.speak()}:${y.speak()}`
+  | (p @ CovBox<Int>(v), q @ InvCell<Int>(w)) ->
+    `box-inv:${p.value + v}:${q.value + w}`
+  | (CovBox<Int>(n), _) | (_, CovBox<Int>(n)) -> `one-int:${n}`
+  | _ -> "tuple-other"
+  }
+}
+
+fun matchNamedHierarchy(r: Root): String {
+  r match {
+  | m @ LeafDog{tag, item => Dog(n), extra} if (extra > 0) ->
+    `leafdog:${tag}:${n}:${m.extra}`
+  | m @ MidBase<Dog>{tag, item => Dog(n)} if (tag == "vip") ->
+    `vip-dog:${n}:${m.tag}`
+  | LeafNamed<Dog>{tag, item => Dog(n), extra} ->
+    `leafnamed-dog:${tag}:${n}:${extra}`
+  | LeafNamed<Animal>{tag, item => c @ Cat _} ->
+    `leafnamed-cat:${tag}:${c.lives}`
+  | MidBase<Animal>{tag, item} -> `mid-animal:${tag}:${item.speak()}`
+  | _ -> "named-other"
+  }
+}
+
+fun catchGeneric(f: () -> void): String {
+  try {
+    f();
+    "ok"
+  } catch {
+  | GenExn<Int>(n) if (n < 0) -> `exn-neg:${n}`
+  | GenExn<Int>(n) -> `exn-int:${n}`
+  | GenExn<Dog>(Dog(name)) -> `exn-dog:${name}`
+  | GenExn<Animal>(a) -> `exn-animal:${a.speak()}`
+  | GenExn<String>(s) -> `exn-str:${s}`
+  | exn -> `exn-other:${exn.getMessage()}`
+  }
+}
+
+fun evalExpr<T>(e: Expr<T>): String {
+  e match {
+  | Wrap<Int>(Lit<Int>(n)) -> `wrap-int:${n}`
+  | Wrap<Dog>(Lit(d)) -> `wrap-dog:${d.name}`
+  | PairExpr<Int, String>(Lit(a), Lit(b)) -> `pair-is:${a}:${b}`
+  | PairExpr<Dog, Int>(Lit(d), Lit(n)) -> `pair-di:${d.name}:${n}`
+  | Lit<Int>(n) -> `lit-int:${n}`
+  | Lit<Animal>(a) -> `lit-animal:${a.speak()}`
+  | Wrap(inner) -> `wrap(${evalExpr(inner)})`
+  | _ -> "expr-other"
+  }
+}
+
+fun bumpMutable(m: mutable MBase): Int {
+  m match {
+  | c @ MCell<Int>(v) ->
+    c.!v = v + 10;
+    c.v
+  | _ -> -1
+  }
+}
+
+fun peekReadonly(m: readonly MBase): String {
+  m match {
+  | MCell<Int>(v) -> `ro-int:${v}`
+  | MCell<String>(s) -> `ro-str:${s}`
+  | _ -> "ro-other"
+  }
+}
+
+fun matchTwoParams<A, B>(x: Root, y: Root): String {
+  (x, y) match {
+  | (CovBox<A> _, CovBox<B> _) -> `pair:${typeName<A>()}:${typeName<B>()}`
+  | (CovBox<A> _, _) -> `left:${typeName<A>()}`
+  | (_, CovBox<B> _) -> `right:${typeName<B>()}`
+  | _ -> "neither"
+  }
+}
+
+fun checkCastFail(r: Root): String {
+  try {
+    d = r as CovBox<Dog> _;
+    "cast-ok:" + d.value.name
+  } catch {
+  | InvalidCast _ -> "invalid-cast"
+  | exn -> throw exn
+  }
+}
+
+fun typeNameViaParam<T>(): String {
+  typeName<T>()
+}
+
+fun checkMutSoundnessCovRo(mc: mutable MCell<Int>): Int {
+  r: readonly MBase = mutable MCovBox(mc);
+  r match {
+  | MCovBox<MCell<Int>>(frozenCell) -> frozenCell.v
+  | _ -> 0
+  }
+}
+
+fun checkMutSoundnessCovMut(mc: mutable MCell<Int>): Int {
+  r: mutable MBase = mutable MCovBox(mc);
+  r match {
+  | MCovBox<MCell<Int>>(frozenCell) -> frozenCell.v
+  | _ -> 0
+  }
+}
+
+fun checkMutSoundnessContra(): String {
+  rFrozen: readonly MBase = mutable MContraSink<MCell<Int>>(c ~> c.v);
+  rRo: readonly MBase = mutable MContraSink<readonly MCell<Int>>(c ~> c.v);
+  s1 = rFrozen match {
+  | MContraSink<readonly MCell<Int>>(g) -> g(mutable MCell(99)).toString()
+  | _ -> "blocked"
+  };
+  s2 = rRo match {
+  | MContraSink<MCell<Int>>(g) -> g(MCell(11)).toString()
+  | _ -> "missed"
+  };
+  s1 + "," + s2
+}
+
+fun checkChilledSubMut(b: ChilledBase<mutable MCell<Int>>): ?mutable MCell<Int> {
+  b match {
+  | ChilledSub<mutable MCell<Int>>(c) -> Some(c)
+  | _ -> None()
+  }
+}
+
+fun orSameGeneric(r: Root): String {
+  r match {
+  | CovBox<Dog>(a) | CovBox<Cat>(a) -> "pet:" + a.speak()
+  | _ -> "other"
+  }
+}
+
+fun orNestedTuple(r1: Root, r2: Root): String {
+  (r1, r2) match {
+  | (CovBox<Int>(n) | InvCell<Int>(n), CovBox<String>(s)) -> `${n}:${s}`
+  | _ -> "other"
+  }
+}
+
+fun isMCellGeneric<U>(x: U): Bool {
+  x is MCell<Int> _
+}
+
+fun matchNestedOpt(x: ??Animal): String {
+  x match {
+  | Some<Some<Dog>>(Some(Dog(n))) -> "ss-dog:" + n
+  | Some<None<Dog>> _ -> "s-none"
+  | Some<Option<Dog>> _ -> "s-opt-dog"
+  | Some(Some(a)) -> "ss-any:" + a.speak()
+  | Some(None()) -> "s-none-any"
+  | None() -> "none"
+  }
+}
+
+fun exhaustiveSomeSameTarg(x: ?Animal): String {
+  x match {
+  | Some<Animal>(a) -> a.speak()
+  | None() -> "none"
+  }
+}
+
+fun exhaustiveIdentityTparam<T>(x: T): Int {
+  x match {
+  | T _ -> 1
+  }
+}
+
+fun immutableGenericFrozen(x: CovBox<readonly CovBox<Int>>): Bool {
+  x is CovBox<CovBox<Int>> _
+}
+
+fun matchChainedAlias(r: Root): String {
+  r match {
+  | AliasB(n) -> "alias:" + n
+  | _ -> "other"
+  }
+}
+
+fun boundedTparamNoCrash<U: Animal>(x: U): Bool {
+  x is CovBox<Int> _
+}
+
+fun covBoxTparamMut<T>(b: CovBox<T>): Bool {
+  b is CovBox<mutable MCell<Int>> _
+}
+
+fun orTparamSibling<T>(r: Root): Int {
+  r match {
+  | T _ | InvCell<Int> _ -> 1
+  | _ -> 2
+  }
+}
+
+fun nestedOrTparamSibling<T>(x: ?Root): Int {
+  x match {
+  | Some(T _ | InvCell<Int> _) -> 1
+  | _ -> 2
+  }
+}
+
+fun exhaustiveMixedOr(x: ?Animal): Int {
+  x match {
+  | None() | Some<Dog> _ -> 1
+  | Some _ -> 2
+  }
+}
+
+fun exhaustiveSomeTparam<T>(x: ?T): Int {
+  x match {
+  | Some(T _) -> 1
+  | None() -> 2
+  }
+}
+
+fun covBoxPureClosure(b: CovBox<Int -> Int>): Bool {
+  b is CovBox<Int ~> Int> _
+}
+
+fun matchDiamond(a: DiamondA<Animal>): String {
+  a match {
+  | DiamondAB<Dog, Int>(d, n) -> `ab-di:${d.name}:${n}`
+  | DiamondAB<Animal, String>(x, s) -> `ab-as:${x.speak()}:${s}`
+  | _ -> "ab-other"
+  }
+}
+
+fun main(): void {
+  d1 = Dog("rex");
+  d2 = Dog("boss");
+  c1 = Cat(9);
+
+  // 1. Final generic classes with variance (no base class scrutinee)
+  print_string(
+    "final-cov: " +
+      matchFinalCovBox(CovBox(d2)) +
+      "," +
+      matchFinalCovBox(CovBox(d1)) +
+      "," +
+      matchFinalCovBox(CovBox(c1)) +
+      "," +
+      matchFinalCovBox(CovBox((d1 : Animal))),
+  );
+  print_string(
+    "array-cov: " +
+      matchArrayAnimal(Array[d1, d2]) +
+      "," +
+      matchArrayAnimal(Array[c1]) +
+      "," +
+      matchArrayAnimal(Array[(d1 : Animal), c1]),
+  );
+  print_string(
+    "final-contra: " +
+      matchFinalContra(ContraSink<Animal>("a")) +
+      "," +
+      matchFinalContra(ContraSink<Dog>("d")),
+  );
+  print_string(
+    "bibox: " +
+      matchBiBox(BiBox<Dog, Animal, Int>(d1, "t1", 1)) +
+      "," +
+      matchBiBox(BiBox<Dog, Dog, Int>(d1, "t2", 2)) +
+      "," +
+      matchBiBox(BiBox<Cat, Dog, Int>(c1, "t3", 3)) +
+      "," +
+      matchBiBox(BiBox<Cat, Animal, String>(c1, "t4", "s")) +
+      "," +
+      matchBiBox(BiBox<Cat, Animal, Bool>(c1, "t5", true)),
+  );
+
+  // 2. Dynamic Option<BaseClass> & Option<CovBox<Animal>>
+  print_string(
+    "opt-animal: " +
+      matchOptAnimal(Some(d1)) +
+      "," +
+      matchOptAnimal(Some(d2)) +
+      "," +
+      matchOptAnimal(Some(c1)) +
+      "," +
+      matchOptAnimal(None()),
+  );
+  print_string(
+    "opt-covbox: " +
+      matchOptCovBox(Some(CovBox(d1))) +
+      "," +
+      matchOptCovBox(Some(CovBox(c1))) +
+      "," +
+      matchOptCovBox(Some(CovBox((d1 : Animal)))) +
+      "," +
+      matchOptCovBox(None()),
+  );
+  print_string(
+    "opt-whole: " +
+      matchOptWhole(Some(d1)) +
+      "," +
+      matchOptWhole(Some(c1)) +
+      "," +
+      matchOptWhole(None()),
+  );
+
+  // 3. Multi-column tuples, guards, @-bindings, or-patterns
+  print_string(
+    "tuples: " +
+      matchPairTuple(CovBox(d1), CovBox(20)) +
+      "," +
+      matchPairTuple(CovBox(d1), CovBox(3)) +
+      "," +
+      matchPairTuple(CovBox(d1), CovBox(c1)) +
+      "," +
+      matchPairTuple(CovBox(c1), CovBox(d1)) +
+      "," +
+      matchPairTuple(CovBox(7), InvCell(5)) +
+      "," +
+      matchPairTuple(CovBox("x"), CovBox(9)) +
+      "," +
+      matchPairTuple(CovBox("x"), CovBox("y")),
+  );
+
+  // 4. Named-field generic hierarchy
+  print_string(
+    "named: " +
+      matchNamedHierarchy(LeafDog{tag => "a", item => d1, extra => 5}) +
+      "," +
+      matchNamedHierarchy(LeafDog{tag => "vip", item => d2, extra => 0}) +
+      "," +
+      matchNamedHierarchy(LeafNamed{tag => "norm", item => d1, extra => 2}) +
+      "," +
+      matchNamedHierarchy(LeafNamed{tag => "c", item => c1, extra => 1}) +
+      "," +
+      matchNamedHierarchy(
+        LeafNamed{tag => "m", item => (d1 : Animal), extra => 1},
+      ) +
+      "," +
+      matchNamedHierarchy(LeafCat{tag => "lc", item => c1, extra => 9}),
+  );
+
+  // 5. Generic exceptions in try/catch
+  print_string(
+    "exn: " +
+      catchGeneric(() -> throw GenExn(-5)) +
+      "," +
+      catchGeneric(() -> throw GenExn(42)) +
+      "," +
+      catchGeneric(() -> throw GenExn(d1)) +
+      "," +
+      catchGeneric(() -> throw GenExn(c1)) +
+      "," +
+      catchGeneric(() -> throw GenExn("boom")) +
+      "," +
+      catchGeneric(() -> throw GenExn(true)),
+  );
+
+  // 6. Recursive generic AST
+  print_string(
+    "expr: " +
+      evalExpr(Wrap(Lit(7))) +
+      "," +
+      evalExpr(Wrap(Lit(d1))) +
+      "," +
+      evalExpr(PairExpr(Lit(3), Lit("hi"))) +
+      "," +
+      evalExpr(PairExpr(Lit(d2), Lit(8))) +
+      "," +
+      evalExpr(Wrap(Wrap(Lit(c1)))) +
+      "," +
+      evalExpr(Lit(true)),
+  );
+
+  // 7. Mutable / readonly / frozen static mutability preservation
+  mc = mutable MCell(32);
+  fc = MCell(100);
+  print_string(
+    "mut: " +
+      bumpMutable(mc) +
+      "," +
+      mc.v +
+      "," +
+      peekReadonly(mc) +
+      "," +
+      peekReadonly(fc) +
+      "," +
+      downcast<mutable MCell<Int>, MCell<Int>>(mc).isSome() +
+      "," +
+      downcast<MCell<Int>, mutable MCell<Int>>(fc).isSome() +
+      "," +
+      downcast<mutable MCell<Int>, mutable MCell<Int>>(mc).isSome(),
+  );
+
+  // 8. Two-param generic match, `this _`, `as` throwing InvalidCast
+  print_string(
+    "two-param: " +
+      matchTwoParams<Dog, Int>(CovBox(d1), CovBox(1)) +
+      "," +
+      matchTwoParams<Dog, Int>(CovBox(d1), CovBox("x")) +
+      "," +
+      matchTwoParams<Dog, Int>(CovBox(c1), CovBox(1)) +
+      "," +
+      matchTwoParams<Dog, Int>(CovBox(c1), CovBox("x")),
+  );
+  nd: BaseNode<Dog> = LeafNode("d");
+  ndb: BaseNode<Dog> = LeafNodeB("db");
+  nc: BaseNode<Cat> = LeafNode("c");
+  na: BaseNode<Animal> = LeafNode("a");
+  print_string(
+    "this-var: " +
+      nd.isSameOrSub(nd) +
+      "," +
+      nd.isSameOrSub(ndb) +
+      "," +
+      nd.isSameOrSub(nc) +
+      "," +
+      na.isSameOrSub(nd) +
+      "," +
+      na.isSameOrSub(nc),
+  );
+  print_string(
+    "cast: " + checkCastFail(CovBox(d1)) + "," + checkCastFail(CovBox(c1)),
+  );
+
+  // 9. typeName<T>() direct and via type parameter on tricky types
+  rOptDog: Root = CovBox((Some(d1) : ?Dog));
+  print_string(
+    "typenames: " +
+      typeName<Option<Int>>() +
+      "," +
+      typeNameViaParam<Option<Int>>() +
+      "," +
+      typeNameViaParam<Some<Int>>() +
+      "," +
+      typeName<None<Int>>() +
+      "," +
+      typeNameViaParam<None<Int>>() +
+      "," +
+      typeNameViaParam<Concrete<Factory<Int>>>() +
+      "," +
+      typeName<Concrete<Option<Int>>>() +
+      "," +
+      typeNameViaParam<Concrete<Option<Int>>>() +
+      "," +
+      typeName<Class<Int>>() +
+      "," +
+      typeNameViaParam<Class<Int>>() +
+      "," +
+      typeNameViaParam<mutable MCell<Int>>() +
+      "," +
+      typeNameViaParam<CovBox<Option<CovBox<Dog>>>>() +
+      "," +
+      typeName<(Int, String)>() +
+      "," +
+      rOptDog.getTypeName(),
+  );
+
+  // 10. Strict runtime mutability soundness (covariant/contravariant/chilled/readonly/Option)
+  mcSound = mutable MCell(1);
+  mcSound.!v = 42;
+  fcSound = MCell(7);
+  roMcSound: readonly MCell<Int> = mcSound;
+  roFcSound: readonly MCell<Int> = fcSound;
+  chilledBox: ChilledBase<mutable MCell<Int>> = ChilledSub(mcSound);
+  checkChilledSubMut(chilledBox).each(c -> c.!v = 88);
+  print_string(
+    "mut-sound: " +
+      checkMutSoundnessCovRo(mcSound) +
+      "," +
+      checkMutSoundnessCovMut(mcSound) +
+      "," +
+      checkMutSoundnessContra() +
+      "," +
+      mcSound.v +
+      "," +
+      downcast<readonly MCell<Int>, mutable MCell<Int>>(roFcSound).isSome() +
+      "," +
+      downcast<readonly MCell<Int>, MCell<Int>>(roMcSound).isSome() +
+      "," +
+      downcast<readonly MBase, mutable MCell<Int>>(roFcSound).isSome() +
+      "," +
+      downcast<readonly MBase, MCell<Int>>(roMcSound).isSome() +
+      "," +
+      downcast<readonly MCell<Int>, readonly MCell<Int>>(roFcSound).isSome() +
+      "," +
+      downcast<?MCell<Int>, Some<mutable MCell<Int>>>(Some(fcSound)).isSome() +
+      "," +
+      downcast<?mutable MCell<Int>, Some<MCell<Int>>>(Some(mcSound)).isSome() +
+      "," +
+      downcast<?MCell<Int>, Some<readonly MCell<Int>>>(Some(fcSound)).isSome() +
+      "," +
+      isMCellGeneric(fcSound) +
+      "," +
+      isMCellGeneric(mcSound) +
+      "," +
+      isMCellGeneric(roFcSound) +
+      "," +
+      isMCellGeneric(42),
+  );
+
+  // 11. Same-generic Pat_or, nested Pat_or, diamond multi-inheritance
+  print_string(
+    "or-diamond: " +
+      orSameGeneric(CovBox(d1)) +
+      "," +
+      orSameGeneric(CovBox(c1)) +
+      "," +
+      orSameGeneric(CovBox((d1 : Animal))) +
+      "," +
+      orNestedTuple(CovBox(1), CovBox("a")) +
+      "," +
+      orNestedTuple(InvCell(2), CovBox("b")) +
+      "," +
+      orNestedTuple(CovBox("x"), CovBox("c")) +
+      "," +
+      matchDiamond(DiamondAB(d1, 7)) +
+      "," +
+      matchDiamond(DiamondAB(c1, "hi")) +
+      "," +
+      matchDiamond(DiamondAB(d1, true)),
+  );
+
+  // 12. Cross-layout downcast (tuples, void, options, lambdas)
+  fnPure: Int ~> Int = x ~> x + 1;
+  fnMut: Int -> Int = x -> x + 2;
+  fnPureAsMut: Int -> Int = fnPure;
+  print_string(
+    "dc-edge: " +
+      downcast<(Int, String), (Int, String)>((1, "a")).isSome() +
+      "," +
+      downcast<(Int, String), (Int, Int)>((1, "a")).isSome() +
+      "," +
+      downcast<Root, void>(CovBox(1)).isSome() +
+      "," +
+      downcast<void, void>(void).isSome() +
+      "," +
+      downcast<Root, (Int, String)>(CovBox(1)).isSome() +
+      "," +
+      downcast<(Int, String), Root>((1, "a")).isSome() +
+      "," +
+      downcast<?Int, ?Int>(Some(5)).isSome() +
+      "," +
+      downcast<?Int, ?String>(Some(5)).isSome() +
+      "," +
+      downcast<?Int, ?String>((None() : ?Int)).isSome() +
+      "," +
+      downcast<?Int, Some<Int>>(Some(5)).isSome() +
+      "," +
+      downcast<?Int, Some<Int>>((None() : ?Int)).isSome() +
+      "," +
+      downcast<?Int, None<Int>>((None() : ?Int)).isSome() +
+      "," +
+      downcast<?Int, None<Int>>(Some(5)).isSome() +
+      "," +
+      downcast<?Int, Int>(Some(5)).isSome() +
+      "," +
+      downcast<Int, ?Int>(5).isSome() +
+      "," +
+      downcast<Int ~> Int, Int ~> Int>(fnPure).isSome() +
+      "," +
+      downcast<Int ~> Int, Int -> Int>(fnPure).map(f -> f(5)).default(-1) +
+      "," +
+      downcast<Int -> Int, Int ~> Int>(fnMut).isSome() +
+      "," +
+      downcast<Int -> Int, Int ~> Int>(fnPureAsMut).isSome() +
+      "," +
+      downcast<Int ~> Int, String ~> String>(fnPure).isSome(),
+  );
+
+  // 13. Non-extending generic classes (no KValue promotion), nested Option,
+  //     exhaustive same-targ/tparam, contra widening, chained alias, empty base
+  pDog: Phantom<Animal> = Phantom<Dog>();
+  pCat: Phantom<Animal> = Phantom<Cat>();
+  tcAnim: TaggedContra<Dog> = TaggedContra<Animal>("a");
+  tcDog: TaggedContra<Dog> = TaggedContra<Dog>("d");
+  print_string(
+    "review-fixes: " +
+      (pDog is Phantom<Dog> _) +
+      "," +
+      (pCat is Phantom<Dog> _) +
+      "," +
+      (tcAnim is TaggedContra<Animal> _) +
+      "," +
+      (tcDog is TaggedContra<Animal> _) +
+      "," +
+      matchNestedOpt(Some(Some(d1))) +
+      "," +
+      matchNestedOpt(Some(Some(c1))) +
+      "," +
+      matchNestedOpt(Some((None() : ?Animal))) +
+      "," +
+      matchNestedOpt(None()) +
+      "," +
+      exhaustiveSomeSameTarg(Some(d1)) +
+      "," +
+      exhaustiveSomeSameTarg(None()) +
+      "," +
+      exhaustiveIdentityTparam(42) +
+      "," +
+      immutableGenericFrozen(CovBox(CovBox(3))) +
+      "," +
+      matchChainedAlias(CovBox(19)),
+  );
+
+  // 14. Review v2 regressions: bounded Tparam, non-frozen Tparam arg,
+  //     `T _ | A _`, `None() | Some<Dog> _`, `Some(T _)` on `?T`, `CovBox<-> -> ~>`
+  print_string(
+    "review-v2: " +
+      boundedTparamNoCrash(d1) +
+      "," +
+      covBoxTparamMut(CovBox(mcSound)) +
+      "," +
+      covBoxTparamMut(CovBox(fcSound)) +
+      "," +
+      orTparamSibling<CovBox<Dog>>(CovBox(d1)) +
+      "," +
+      orTparamSibling<CovBox<Dog>>(InvCell(5)) +
+      "," +
+      orTparamSibling<CovBox<Dog>>(CovBox(c1)) +
+      "," +
+      exhaustiveMixedOr(None()) +
+      "," +
+      exhaustiveMixedOr(Some(d1)) +
+      "," +
+      exhaustiveMixedOr(Some(c1)) +
+      "," +
+      exhaustiveSomeTparam(Some(42)) +
+      "," +
+      exhaustiveSomeTparam((None() : ?Int)) +
+      "," +
+      covBoxPureClosure(CovBox(fnPure)) +
+      "," +
+      covBoxPureClosure(CovBox(fnMut)) +
+      "," +
+      nestedOrTparamSibling<CovBox<Dog>>(Some(CovBox(d1))) +
+      "," +
+      nestedOrTparamSibling<CovBox<Dog>>(Some(InvCell(5))) +
+      "," +
+      nestedOrTparamSibling<CovBox<Dog>>(Some(CovBox(c1))),
+  )
+}
+
+module end;

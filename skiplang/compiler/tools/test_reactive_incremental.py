@@ -599,6 +599,81 @@ class ReactiveIncrementalTests(unittest.TestCase):
         after = {p.name: p.stat().st_mtime_ns for p in objs_dir.glob("mod_*.o")}
         self.assertEqual(before, after)
 
+    def test_generic_typeswitch_targets_incremental_update(self):
+        # Adding/removing specialized generic TypeSwitch cases must invalidate
+        # matching class ancestor tables incrementally without recompiling
+        # unrelated units.
+        unrelated = self.write("unrelated.sk", 'fun tag(): String { "ok" }\n')
+        src = self.write(
+            "main.sk",
+            (
+                "base class R\n"
+                "class B<+T>(v: T) extends R\n"
+                "fun check(r: R): String {\n"
+                "  r match {\n"
+                '  | B<Int>(n) -> "int:" + n\n'
+                '  | _ -> "other"\n'
+                "  }\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                '  print_raw(tag() + ":" + check(B(1)) + "," + check(B("hi")))\n'
+                "}\n"
+            ),
+        )
+        self.build([unrelated, src], ["-O0"])
+        self.assertEqual(self.run_binary(), "ok:int:1,other")
+
+        objs_dir = Path(str(self.binary) + ".objs")
+        before = {
+            p.name: p.stat().st_mtime_ns for p in objs_dir.glob("unrelated*.o")
+        }
+        self.assertEqual(len(before), 1)
+
+        # Add B<String>(s) arm: B<String>'s ancestors table must update.
+        self.write(
+            "main.sk",
+            (
+                "base class R\n"
+                "class B<+T>(v: T) extends R\n"
+                "fun check(r: R): String {\n"
+                "  r match {\n"
+                '  | B<Int>(n) -> "int:" + n\n'
+                '  | B<String>(s) -> "str:" + s\n'
+                '  | _ -> "other"\n'
+                "  }\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                '  print_raw(tag() + ":" + check(B(1)) + "," + check(B("hi")))\n'
+                "}\n"
+            ),
+        )
+        self.build([unrelated, src], ["-O0"])
+        self.assertEqual(self.run_binary(), "ok:int:1,str:hi")
+        after = {
+            p.name: p.stat().st_mtime_ns for p in objs_dir.glob("unrelated*.o")
+        }
+        self.assertEqual(before, after)
+
+        # Remove B<Int>(n) arm: B<Int> must fall through to wildcard.
+        self.write(
+            "main.sk",
+            (
+                "base class R\n"
+                "class B<+T>(v: T) extends R\n"
+                "fun check(r: R): String {\n"
+                "  r match {\n"
+                '  | B<String>(s) -> "str:" + s\n'
+                '  | _ -> "other"\n'
+                "  }\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                '  print_raw(tag() + ":" + check(B(1)) + "," + check(B("hi")))\n'
+                "}\n"
+            ),
+        )
+        self.build([unrelated, src], ["-O0"])
+        self.assertEqual(self.run_binary(), "ok:other,str:hi")
+
 
 if __name__ == "__main__":
     unittest.main()
