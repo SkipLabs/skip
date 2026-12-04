@@ -60,6 +60,31 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
   -o "$runtime_test_dir/gc-edge-cases-native"
 "$runtime_test_dir/gc-edge-cases-native"
 
+if [ "$(uname -s)" = Darwin ]; then
+  lbt_cfg_dir="$runtime_test_sources/../libbacktrace_config/darwin"
+  lbt_fmt_src="$runtime_test_sources/../../libbacktrace/macho.c"
+else
+  lbt_cfg_dir="$runtime_test_sources/../libbacktrace_config/linux"
+  lbt_fmt_src="$runtime_test_sources/../../libbacktrace/elf.c"
+fi
+lbt_objs=()
+for lbt_src in \
+  atomic.c backtrace.c simple.c dwarf.c fileline.c posix.c print.c sort.c \
+  state.c mmap.c mmapio.c; do
+  clang -O2 -g -I"$lbt_cfg_dir" -I"$runtime_test_sources/../../libbacktrace" \
+    -c "$runtime_test_sources/../../libbacktrace/$lbt_src" \
+    -o "$runtime_test_dir/lbt_${lbt_src%.c}.o"
+  lbt_objs+=("$runtime_test_dir/lbt_${lbt_src%.c}.o")
+done
+clang -O2 -g -I"$lbt_cfg_dir" -I"$runtime_test_sources/../../libbacktrace" \
+  -c "$lbt_fmt_src" -o "$runtime_test_dir/lbt_fmt.o"
+lbt_objs+=("$runtime_test_dir/lbt_fmt.o")
+clang -O2 -g -Wall -Wextra -Werror -pthread \
+  -I"$lbt_cfg_dir" -I"$runtime_test_sources/../../libbacktrace" \
+  "$runtime_test_sources/libbacktrace_native.c" "${lbt_objs[@]}" \
+  -o "$runtime_test_dir/libbacktrace-native"
+"$runtime_test_dir/libbacktrace-native"
+
 # Guard against wasm32 struct-return (`sret`) ABI mismatches on Skip<->C FFI
 # functions (#1389): `skc` lowers multi-field value classes to multi-value LLVM
 # returns, while Clang on wasm32 lowers C struct returns to an `sret` parameter.
