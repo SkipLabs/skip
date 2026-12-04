@@ -346,6 +346,41 @@ fun emitSentinelIsSome(
   invoke.each(i -> b.terminate(IR.Jump(IR.BlockId(i.i0))))
 }
 
+fun formatCanonicalType(t: O.GTapply): String {
+  t.generic match {
+  | O.FrontEndLazyGClass("FastOption.FlagOption")
+  | O.FrontEndLazyGClass(
+    "FastOption.SentinelOption",
+  ) if (t.targs.size() == 2) ->
+    elem = ReactiveTypes.asApply(t.targs[0]);
+    tag = ReactiveTypes.asApply(t.targs[1]).generic.nameStr();
+    tag match {
+    | "FastOption.NoneTag" -> `None<${formatCanonicalType(elem)}>`
+    | "FastOption.SomeTag" -> `Some<${formatCanonicalType(elem)}>`
+    | _ -> `Option<${formatCanonicalType(elem)}>`
+    }
+  | O.BaseMetaLazyGClass(inner)
+  | O.BaseMetaImplLazyGClass(inner) ->
+    `Base<${formatCanonicalType(O.GTapply(inner, DeepFrozen(), t.targs))}>`
+  | O.ClassMetaLazyGClass(inner) ->
+    `Class<${formatCanonicalType(O.GTapply(inner, DeepFrozen(), t.targs))}>`
+  | O.ConcreteMetaLazyGClass(inner)
+  | O.ConcreteMetaImplLazyGClass(inner) ->
+    `Concrete<${formatCanonicalType(O.GTapply(inner, DeepFrozen(), t.targs))}>`
+  | _ -> formatGenericWithTargs(t.generic.nameStr(), t.targs)
+  }
+}
+
+fun formatGenericWithTargs(name: String, targs: Array<O.GType>): String {
+  if (targs.isEmpty()) {
+    name
+  } else {
+    `${name}<${targs
+      .map(a -> formatCanonicalType(ReactiveTypes.asApply(a)))
+      .join(", ")}>`
+  }
+}
+
 fun hasDynamicSubtypes(b: mutable Builder, t: O.GTapply): Bool {
   gclass = b.converter.getGClass(b.context, t.generic, FileRange.builtin);
   if (gclass.kind.isValueClass() || gclass.name.id == "String") {
@@ -363,7 +398,13 @@ fun emitCallInstr(
   resultType = b.canonical(call.typ);
   call match {
   | O.GCallFunctionBase{name, targs} ->
-    if (name.gname().id == "FastOption.SentinelOption::isSome") {
+    if (name.gname().id == "typeName" && targs.size() == 1) {
+      resolved = b.canonical(targs[0]);
+      str = formatCanonicalType(resolved);
+      v = b.constant(IR.CString(str));
+      b.set(call, TLeaf(v, ReactiveShapes.ty(O.gtString)));
+      invoke.each(i -> b.terminate(IR.Jump(IR.BlockId(i.i0))))
+    } else if (name.gname().id == "FastOption.SentinelOption::isSome") {
       emitSentinelIsSome(b, call, call.args[0], invoke)
     } else {
       instance = ReactiveModel.Instance::create(
