@@ -989,7 +989,15 @@ fun testRowReadsKeepCanonicalRepresentativeInInverseIndex(): void {
     .set(existingPath, r1)
     .addRowReads(Array[(r2, Array[duplicatePath])]);
   stored = deps.maybeGetReads(parent, child2).get(r2).min().fromSome();
-  T.expectTrue(Runtime.phys_eq(stored, existingPath))
+  T.expectTrue(Runtime.phys_eq(stored, existingPath));
+
+  // Deps.set also keeps existingPath in idata when another child reads an
+  // equal-but-distinct path.
+  viaSet = SKStore.Deps::empty(true, true, true)
+    .set(existingPath, r1)
+    .set(duplicatePath, r2);
+  storedViaSet = viaSet.maybeGetReads(parent, child2).get(r2).min().fromSome();
+  T.expectTrue(Runtime.phys_eq(storedViaSet, existingPath))
 }
 
 // Adding reads to paths and directories that already have many readers: a

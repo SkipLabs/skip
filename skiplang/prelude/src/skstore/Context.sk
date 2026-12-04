@@ -751,13 +751,13 @@ value class Deps private (
   }
 
   fun set(path: Path, arrowKey: ArrowKey): this {
-    set = this.data.maybeGet(path) match {
-    | None() -> DependencyReaders::empty()
-    | Some(x) -> x
+    (canonicalPath, set) = this.data.maybeGetItem(path) match {
+    | None() -> (path, DependencyReaders::empty())
+    | Some((existingPath, x)) -> (existingPath, x)
     };
     !set = set.set(arrowKey, this.compactReaders, this.blockReaders);
-    !this.data[path] = set;
-    !this = this.iset(arrowKey.childName, path);
+    !this.data[canonicalPath] = set;
+    !this = this.iset(arrowKey.childName, canonicalPath);
     this
   }
 
