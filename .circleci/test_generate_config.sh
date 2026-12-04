@@ -80,6 +80,8 @@ check "skargo tests only" "compiler fast-checks skargo" \
   skiplang/skargo/tests/case.sk
 check "compiler language suite" "compiler compiler-tests fast-checks" \
   skiplang/compiler/tests/case.sk
+check "reactive backend tests" "backend-regressions compiler" \
+  skiplang/compiler/tests/reactive/codegen/case.sk.in
 check "compiler invalid_tests" "compiler compiler-tests" \
   skiplang/compiler/invalid_tests/case/exp_err.txt
 check "backend regression module" "backend-regressions compiler fast-checks" \
