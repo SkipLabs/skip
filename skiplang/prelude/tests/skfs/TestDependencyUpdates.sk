@@ -661,4 +661,398 @@ fun testCanonicalDependencyReadsAndContextCopies(): void {
   }
 }
 
+// Deps.addRowReads adds the reads of many rows with one index update per
+// path and per child directory; the result must match successive set() calls
+// in every reader representation, including for later removals.
+@test
+fun testRowReadsBatchesMatchSuccessiveSets(): void {
+  parents = Array["a", "b"].map(n ->
+    SKStore.DirName::create("/sorted-batch/parent/" + n + "/")
+  );
+  childDirs = Array["a", "b", "c"].map(n ->
+    SKStore.DirName::create("/sorted-batch/child/" + n + "/")
+  );
+  sources = Array["a", "b"].map(n ->
+    SKStore.DirName::create("/sorted-batch/source/" + n + "/")
+  );
+  reader = r ->
+    SKStore.TArrowKey::create{
+      parentName => parents[r % 2],
+      childName => childDirs[r % 3],
+      key => SKStore.IID(r),
+    };
+  path = i -> SKStore.Path::create(sources[i % 2], SKStore.IID(i));
+  paths = Array::fillBy(1000, path);
+  // Fanouts of 1, up to 8, over 8 and over 64 readers per path.
+  fanout = i -> if (i % 97 == 0) 150 else if (i % 7 == 0) 12 else 1 + i % 8;
+  edges = mutable Vector<(SKStore.Path, SKStore.ArrowKey)>[];
+  readerPaths = SortedMap<Int, SortedSet<SKStore.Path>>[];
+  for (i in Range(0, paths.size())) {
+    for (r in Range(0, fanout(i))) {
+      id = (i + r * 31) % 200;
+      edges.push((paths[i], reader(id)));
+      !readerPaths[id] = readerPaths
+        .maybeGet(id)
+        .default(SortedSet[])
+        .set(paths[i])
+    }
+  };
+  // One row per reader, except that readers multiple of 7 have their paths
+  // split over two rows, which overlap on one path.
+  rows = mutable Vector<(SKStore.ArrowKey, Array<SKStore.Path>)>[];
+  for (id => readSet in readerPaths) {
+    readPaths = readSet.toArray();
+    if (id % 7 == 0 && readPaths.size() > 1) {
+      middle = readPaths.size() / 2;
+      rows.push((reader(id), readPaths.slice(0, middle + 1)));
+      rows.push((reader(id), readPaths.slice(middle)))
+    } else {
+      rows.push((reader(id), readPaths))
+    }
+  };
+  for (compact in Array[false, true]) {
+    for (blocks in Array[false, true]) {
+      // Some paths and childDirs already have readers.
+      existing = SKStore.Deps::empty(compact, false, blocks);
+      for (i in Range(0, 300)) {
+        if (i % 3 == 0) !existing = existing.set(paths[i], reader(i % 200))
+      };
+      expected = existing;
+      for (edge in edges) !expected = expected.set(edge.i0, edge.i1);
+      actual = existing.addRowReads(rows);
+      check = () -> {
+        for (p in paths) {
+          T.expectEq(
+            actual.readers(p).collect(Array),
+            expected.readers(p).collect(Array),
+          )
+        };
+        for (parent in parents) {
+          for (child in childDirs) {
+            T.expectEq(
+              actual.maybeGetReads(parent, child),
+              expected.maybeGetReads(parent, child),
+            )
+          }
+        }
+      };
+      check();
+      for (edge in edges) {
+        if (edge.i0.baseName < SKStore.IID(500)) {
+          !actual = actual.remove(edge.i0, edge.i1);
+          !expected = expected.remove(edge.i0, edge.i1)
+        }
+      };
+      check();
+      !actual = actual.removeDir(childDirs[1]);
+      !expected = expected.removeDir(childDirs[1]);
+      check()
+    }
+  }
+}
+
+// Readers added at once keep blocks of at most 64 readers, as successive
+// set() calls do.
+@test
+fun testRowReadsKeepReaderBlocksSmall(): void {
+  child = SKStore.DirName::create("/row-blocks/child/");
+  path = SKStore.Path::create(
+    SKStore.DirName::create("/row-blocks/source/"),
+    SKStore.IID(0),
+  );
+  rows = Array::fillBy(150, i ->
+    (
+      SKStore.TArrowKey::create{
+        parentName => SKStore.DirName::create("/row-blocks/parent/"),
+        childName => child,
+        key => SKStore.IID(i),
+      },
+      Array[path],
+    )
+  );
+  deps = SKStore.Deps::empty(false, false, true).addRowReads(rows);
+  sizes = deps.readerBlockSizes(path);
+  T.expectEq(sizes.sumInt(), 150);
+  T.expectTrue(sizes.all(size -> size <= 64), inspect(sizes).toString());
+  // Later updates keep the bound.
+  for (i in Range(150, 400)) {
+    !deps = deps.set(
+      path,
+      SKStore.TArrowKey::create{
+        parentName => SKStore.DirName::create("/row-blocks/parent/"),
+        childName => child,
+        key => SKStore.IID(i),
+      },
+    )
+  };
+  !sizes = deps.readerBlockSizes(path);
+  T.expectEq(sizes.sumInt(), 400);
+  T.expectTrue(sizes.all(size -> size <= 64), inspect(sizes).toString())
+}
+
+// With canonical read paths, adding reads in a batch keeps the key already in
+// the index, as set() does, even when many new paths are added at once.
+@test
+fun testRowReadsKeepCanonicalRepresentative(): void {
+  source = SKStore.DirName::create("/row-canonical/source/");
+  // Structurally equal paths that are distinct objects. Path 500 is the root
+  // of the 1000 new paths, above the existing one: merging them used to keep
+  // the new key.
+  path = (i: Int) -> SKStore.Path::create(source, SKStore.IID(i));
+  reader = (i: Int) ->
+    SKStore.TArrowKey::create{
+      parentName => SKStore.DirName::create("/row-canonical/parent/"),
+      childName => SKStore.DirName::create("/row-canonical/child/"),
+      key => SKStore.IID(i),
+    };
+  representative = path(500);
+  existing = SKStore.Deps::empty(false, true, false).set(
+    representative,
+    reader(0),
+  );
+  read = path(500);
+  T.expectFalse(Runtime.phys_eq(read, representative));
+  rows = Array::fillBy(1000, i -> (reader(i + 1), Array[path(i)]));
+  deps = existing.addRowReads(rows);
+  T.expectTrue(Runtime.phys_eq(deps.canonicalPath(read), representative));
+  T.expectEq(deps.readers(read).collect(Array).size(), 2)
+}
+
+// With canonical read paths, a path read while reads are pending shares the
+// representative of the pending reads, then of the index once flushed.
+@test
+fun testPendingReadsShareCanonicalRepresentative(): void {
+  context = SKStore.Context::mcreate{canonicalReadPaths => true};
+  source = SKStore.DirName::create("/pending-canonical/source/");
+  // Structurally equal paths that are distinct objects.
+  path = (i: Int) -> SKStore.Path::create(source, SKStore.SID(`key${i}`));
+  representative = path(1);
+  read = path(1);
+  reader = SKStore.TArrowKey::create{
+    parentName => SKStore.DirName::create("/pending-canonical/parent/"),
+    childName => SKStore.DirName::create("/pending-canonical/child/"),
+    key => SKStore.IID(0),
+  };
+  T.expectFalse(Runtime.phys_eq(context.canonicalPath(read), representative));
+  context.deferNewDeps(reader, Array[representative]);
+  T.expectTrue(Runtime.phys_eq(context.canonicalPath(read), representative));
+  context.flushDeps();
+  T.expectTrue(Runtime.phys_eq(context.canonicalPath(read), representative));
+
+  // Without canonical read paths, paths are kept as read.
+  plain = SKStore.Context::mcreate{canonicalReadPaths => false};
+  plain.deferNewDeps(reader, Array[representative]);
+  T.expectTrue(Runtime.phys_eq(plain.canonicalPath(read), read))
+}
+
+@test
+fun testPendingReadsKeepCanonicalRepresentativeAcrossFlush(): void {
+  source = SKStore.DirName::create("/pending-alias/source/");
+  parent = SKStore.DirName::create("/pending-alias/parent/");
+  child1 = SKStore.DirName::create("/pending-alias/child1/");
+  child2 = SKStore.DirName::create("/pending-alias/child2/");
+  makeReader = (child: SKStore.DirName, id: Int) ->
+    SKStore.TArrowKey::create{
+      parentName => parent,
+      childName => child,
+      key => SKStore.IID(id),
+    };
+
+  // Case 1: path already in deps; deferNewDeps receives an equal-but-distinct
+  // path (as in parallelMap workers) and must keep the existing representative
+  // both before and after flushDeps(), in data and idata.
+  context = SKStore.Context::mcreate{canonicalReadPaths => true};
+  original = SKStore.Path::create(source, DependencyAlias(7, 10));
+  equivalent = SKStore.Path::create(source, DependencyAlias(7, 20));
+  query = SKStore.Path::create(source, DependencyAlias(7, 30));
+  context.updateNewDeps(makeReader(child1, 0), SortedSet[original]);
+  context.deferNewDeps(makeReader(child2, 1), Array[equivalent]);
+  T.expectTrue(Runtime.phys_eq(context.canonicalPath(query), original));
+  context.flushDeps();
+  T.expectTrue(Runtime.phys_eq(context.canonicalPath(query), original));
+  stored = context
+    .maybeGetReads(parent, child2)
+    .get(makeReader(child2, 1))
+    .min()
+    .fromSome();
+  T.expectTrue(Runtime.phys_eq(stored, original));
+
+  // Case 2: path not yet in deps; later reader sorts before earlier reader,
+  // but the first pending representative must win both before and after flush.
+  first = SKStore.Path::create(source, DependencyAlias(8, 10));
+  second = SKStore.Path::create(source, DependencyAlias(8, 20));
+  query2 = SKStore.Path::create(source, DependencyAlias(8, 30));
+  context.deferNewDeps(makeReader(child1, 2), Array[first]);
+  context.deferNewDeps(makeReader(child1, 1), Array[second]);
+  T.expectTrue(Runtime.phys_eq(context.canonicalPath(query2), first));
+  context.flushDeps();
+  T.expectTrue(Runtime.phys_eq(context.canonicalPath(query2), first));
+  for (id in Array[1, 2]) {
+    p = context
+      .maybeGetReads(parent, child1)
+      .get(makeReader(child1, id))
+      .min()
+      .fromSome();
+    T.expectTrue(Runtime.phys_eq(p, first))
+  };
+
+  // Case 3: end-to-end parallelMap reading through reader.readContext() while
+  // an equal path is already recorded in deps. Using 260 rows spans two
+  // batches so prepareRow at key 256 observes canonicalPath while batch 1's
+  // deferred reads are still pending.
+  pctx = SKStore.Context::mcreate{canonicalReadPaths => true};
+  extraName = SKStore.DirName::create("/pending-alias/extra/");
+  extra = pctx.mkdir(
+    DependencyAlias::keyType,
+    SKStore.IntFile::type,
+    extraName,
+    Array[(DependencyAlias(7, 10), SKStore.IntFile(42))],
+  );
+  srcName = SKStore.DirName::create("/pending-alias/par-src/");
+  outName = SKStore.DirName::create("/pending-alias/par-out/");
+  src = pctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    srcName,
+    Array::fillBy(260, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+  );
+  existingPath = SKStore.Path::create(extraName, DependencyAlias(7, 10));
+  parQuery = SKStore.Path::create(extraName, DependencyAlias(7, 99));
+  pctx.updateNewDeps(
+    SKStore.TArrowKey::create{
+      parentName => srcName,
+      childName => child1,
+      key => SKStore.IID(0),
+    },
+    SortedSet[existingPath],
+  );
+  _ = src.parallelMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    pctx,
+    outName,
+    (reader, writer, key, _values) ~> {
+      local = reader.readContext();
+      found = extra.getArray(local, DependencyAlias(7, 20 + key.value));
+      if (!found.isEmpty()) writer.set(key, found[0]);
+      reader.recordContext(local)
+    },
+    None(),
+    2,
+    _ ~> true,
+    None(),
+    Some((ctx, key, vals) ~> {
+      if (key.value == 256) {
+        ctx.setGlobal(
+          "CANON_PAR_PENDING_OK",
+          SKStore.BoolFile(
+            Runtime.phys_eq(ctx.canonicalPath(parQuery), existingPath),
+          ),
+        )
+      };
+      vals
+    }),
+  );
+  pctx.update();
+  T.expectTrue(
+    SKStore.BoolFile::type(pctx.getGlobal("CANON_PAR_PENDING_OK").fromSome())
+      .value,
+  );
+  T.expectTrue(Runtime.phys_eq(pctx.canonicalPath(parQuery), existingPath));
+  parReads = pctx.maybeGetReads(srcName, outName);
+  T.expectEq(parReads.size(), 260);
+  for (paths in parReads.values()) {
+    found = paths.find(p -> p.compare(parQuery) == EQ()).fromSome();
+    T.expectTrue(Runtime.phys_eq(found, existingPath))
+  }
+}
+
+@test
+fun testRowReadsKeepCanonicalRepresentativeInInverseIndex(): void {
+  source = SKStore.DirName::create("/row-idata/source/");
+  parent = SKStore.DirName::create("/row-idata/parent/");
+  child1 = SKStore.DirName::create("/row-idata/child1/");
+  child2 = SKStore.DirName::create("/row-idata/child2/");
+  existingPath = SKStore.Path::create(source, DependencyAlias(7, 10));
+  duplicatePath = SKStore.Path::create(source, DependencyAlias(7, 20));
+  r1 = SKStore.TArrowKey::create{
+    parentName => parent,
+    childName => child1,
+    key => SKStore.IID(0),
+  };
+  r2 = SKStore.TArrowKey::create{
+    parentName => parent,
+    childName => child2,
+    key => SKStore.IID(1),
+  };
+  deps = SKStore.Deps::empty(true, true, true)
+    .set(existingPath, r1)
+    .addRowReads(Array[(r2, Array[duplicatePath])]);
+  stored = deps.maybeGetReads(parent, child2).get(r2).min().fromSome();
+  T.expectTrue(Runtime.phys_eq(stored, existingPath));
+
+  // Deps.set also keeps existingPath in idata when another child reads an
+  // equal-but-distinct path.
+  viaSet = SKStore.Deps::empty(true, true, true)
+    .set(existingPath, r1)
+    .set(duplicatePath, r2);
+  storedViaSet = viaSet.maybeGetReads(parent, child2).get(r2).min().fromSome();
+  T.expectTrue(Runtime.phys_eq(storedViaSet, existingPath))
+}
+
+// Adding reads to paths and directories that already have many readers: a
+// few new readers are added one by one, many are merged in one pass. Both
+// must match successive set() calls.
+@test
+fun testRowReadsMergeWithExistingReaders(): void {
+  source = SKStore.DirName::create("/row-merge/source/");
+  child = SKStore.DirName::create("/row-merge/child/");
+  parent = SKStore.DirName::create("/row-merge/parent/");
+  path = (i: Int) -> SKStore.Path::create(source, SKStore.IID(i));
+  reader = (i: Int) ->
+    SKStore.TArrowKey::create{
+      parentName => parent,
+      childName => child,
+      key => SKStore.IID(i),
+    };
+  for (compact in Array[false, true]) {
+    for (blocks in Array[false, true]) {
+      existing = SKStore.Deps::empty(compact, false, blocks);
+      // Path 0 has 100 readers; paths 1 to 99 one each.
+      for (r in Range(0, 100)) {
+        !existing = existing.set(path(0), reader(r));
+        !existing = existing.set(path(r), reader(r))
+      };
+      for (newReaders in Array[2, 60, 200]) {
+        rows = Array::fillBy(newReaders, r ->
+          (reader(90 + r), Array[path(0), path(100 + r)])
+        );
+        expected = existing;
+        for ((r, paths) in rows) {
+          for (p in paths) !expected = expected.set(p, r)
+        };
+        actual = existing.addRowReads(rows);
+        for (i in Range(0, 100 + newReaders)) {
+          T.expectEq(
+            actual.readers(path(i)).collect(Array),
+            expected.readers(path(i)).collect(Array),
+          )
+        };
+        T.expectEq(
+          actual.maybeGetReads(parent, child),
+          expected.maybeGetReads(parent, child),
+        )
+      };
+      // Empty batches return deps unchanged.
+      T.expectTrue(Runtime.phys_eq(existing.addRowReads(Array[]), existing));
+      T.expectTrue(
+        Runtime.phys_eq(
+          existing.addRowReads(Array[(reader(0), Array[])]),
+          existing,
+        ),
+      )
+    }
+  }
+}
+
 module end;

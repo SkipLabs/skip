@@ -218,6 +218,71 @@ fun defaultDependencyMode(): Int {
 /* Dependencies tracking. */
 /*****************************************************************************/
 
+// Number of pending read edges (see Context.deferNewDeps) that triggers a
+// flush. Each flush merges into the whole reverse index, so fewer, larger
+// flushes are cheaper in time and memory; this only bounds how long rows
+// are retained by very large initializations.
+const kPendingDepsFlushSize: Int = 4194304;
+
+// Up to this many pending read edges, an EagerDir initialization flushes them
+// in a region of its own (see EagerDir), so that the transient vectors of the
+// flush are released right away instead of living as long as the enclosing
+// region, e.g. that of the mapper creating many small subdirectories. Larger
+// flushes are done in place, since a region would copy the whole new index.
+const kPendingDepsRegionFlushSize: Int = 65536;
+
+// A balanced map of the `size` entries `entry(0)`, `entry(1)`, ..., sorted
+// by key without duplicates, built in O(size) instead of successive set()
+// calls, and without materializing the entries.
+private fun sortedMapFromSorted<K: Orderable, V>(
+  size: Int,
+  entry: Int -> (K, V),
+): SortedMap<K, V> {
+  sortedMapFromSortedRange(entry, 0, size).i0
+}
+
+// The map of entries [lo, hi) and its height.
+private fun sortedMapFromSortedRange<K: Orderable, V>(
+  entry: Int -> (K, V),
+  lo: Int,
+  hi: Int,
+): (SortedMap<K, V>, Int) {
+  if (lo >= hi) return (SortedMap.Nil(), 0);
+  mid = lo + (hi - lo) / 2;
+  (left, leftHeight) = sortedMapFromSortedRange(entry, lo, mid);
+  (right, rightHeight) = sortedMapFromSortedRange(entry, mid + 1, hi);
+  height = max(leftHeight, rightHeight) + 1;
+  (key, value) = entry(mid);
+  (SortedMap.Node{n => hi - lo, h => height, key, value, left, right}, height)
+}
+
+// The union of `left` and `right`, both sorted without duplicates, sorted
+// without duplicates.
+private fun mergeSortedUnique<K: Orderable>(
+  left: mutable Iterator<K>,
+  leftSize: Int,
+  right: readonly Vector<K>,
+): mutable Vector<K> {
+  result = mutable Vector<K>[];
+  result.ensureCapacity(leftSize + right.size());
+  index = 0;
+  for (value in left) {
+    while (index < right.size() && right[index].compare(value) == LT()) {
+      result.push(right[index]);
+      !index = index + 1
+    };
+    if (index < right.size() && right[index].compare(value) == EQ()) {
+      !index = index + 1
+    };
+    result.push(value)
+  };
+  while (index < right.size()) {
+    result.push(right[index]);
+    !index = index + 1
+  };
+  result
+}
+
 // Share tree metadata across sorted blocks of at most 64 keys. Updates copy
 // one block and its tree path, preserving key order and immutable snapshots.
 private class DependencyBlockSet<K: Orderable>(
@@ -235,6 +300,19 @@ private class DependencyBlockSet<K: Orderable>(
   static fun fromSorted(values: Array<K>): this {
     invariant(!values.isEmpty());
     static(SortedMap::singleton(values[0], values), values.size())
+  }
+
+  // Any number of sorted values without duplicates, in blocks of at most 64.
+  static fun fromSortedBlocks(values: readonly Vector<K>): this {
+    static(
+      sortedMapFromSorted((values.size() + 63) / 64, index -> {
+        block = Array::fillBy(min(64, values.size() - index * 64), i ->
+          values[index * 64 + i]
+        );
+        (block[0], block)
+      }),
+      values.size(),
+    )
   }
 
   fun values(): mutable Iterator<K> {
@@ -399,6 +477,23 @@ private base class DependencyReaders {
     }
   }
 
+  // The readers `sorted` (sorted, without duplicates), built at once in the
+  // representation successive set() calls from empty() would have chosen.
+  static fun fromSorted(
+    sorted: readonly Vector<ArrowKey>,
+    compact: Bool,
+    blockReaders: Bool,
+  ): DependencyReaders {
+    if (sorted.size() == 1) return ReaderOne(sorted[0]);
+    if (sorted.size() <= 8 && (compact || blockReaders)) {
+      return ReaderArray(sorted.toArray())
+    };
+    if (blockReaders) {
+      return ReaderBlocks(DependencyBlockSet::fromSortedBlocks(sorted))
+    };
+    ReaderTree(sortedMapFromSorted(sorted.size(), i -> (sorted[i], void)))
+  }
+
   private static fun singleIterator(
     value: ArrowKey,
   ): mutable Iterator<ArrowKey> {
@@ -561,6 +656,16 @@ value class Deps private (
     result
   }
 
+  // Observational sizes of the reader blocks of `path`, empty unless its
+  // readers are stored in blocks. Only used by diagnostics and tests.
+  fun readerBlockSizes(path: Path): Array<Int> {
+    this.data.maybeGet(path) match {
+    | Some(ReaderBlocks(blocks)) ->
+      blocks.blocks.values().map(block -> block.size()).collect(Array)
+    | _ -> Array[]
+    }
+  }
+
   fun maybeGet(path: Path): ?SortedSet<ArrowKey> {
     this.data.maybeGet(path).map(readers -> readers.toSet())
   }
@@ -569,9 +674,13 @@ value class Deps private (
   // and key. This adds no interning table or lifetime beyond existing readers.
   // Logical ordering defines dependency identity, even for structurally unequal
   // keys. Absent paths remain ordinary reads and register normally afterward.
+  fun maybeCanonicalPath(path: Path): ?Path {
+    if (!this.canonicalReadPaths) return None();
+    this.data.maybeGetItem(path).map(entry -> entry.i0)
+  }
+
   fun canonicalPath(path: Path): Path {
-    if (!this.canonicalReadPaths) return path;
-    this.data.maybeGetItem(path).map(entry -> entry.i0).default(path)
+    this.maybeCanonicalPath(path).default(path)
   }
 
   // Hot invalidation paths iterate without reconstructing a public SortedSet.
@@ -642,13 +751,129 @@ value class Deps private (
   }
 
   fun set(path: Path, arrowKey: ArrowKey): this {
-    set = this.data.maybeGet(path) match {
-    | None() -> DependencyReaders::empty()
-    | Some(x) -> x
+    (canonicalPath, set) = this.data.maybeGetItem(path) match {
+    | None() -> (path, DependencyReaders::empty())
+    | Some((existingPath, x)) -> (existingPath, x)
     };
     !set = set.set(arrowKey, this.compactReaders, this.blockReaders);
-    !this.data[path] = set;
-    !this = this.iset(arrowKey.childName, path);
+    !this.data[canonicalPath] = set;
+    !this = this.iset(arrowKey.childName, canonicalPath);
+    this
+  }
+
+  // Adds the reads of `rows`, (reader, paths) pairs, like set(path, reader)
+  // for each of them but with one update of each index per distinct path and
+  // per child directory instead of one per edge: each set() copies a path of
+  // the persistent reverse index, which dominates the cost of rows with many
+  // reads.
+  fun addRowReads(rows: readonly Sequence<(ArrowKey, Array<Path>)>): this {
+    edgeCount = rows.reduce((size, row) -> size + row.i1.size(), 0);
+    if (edgeCount == 0) return this;
+    edges = mutable Vector<(Path, ArrowKey)>[];
+    edges.ensureCapacity(edgeCount);
+    for ((reader, paths) in rows) {
+      for (path in paths) edges.push((path, reader))
+    };
+    // Sort the tuples themselves: a selector building (path, reader) keys
+    // would allocate on every comparison.
+    edges.sortBy(edge ~> edge);
+    // At most one update per edge: reserving them avoids keeping each
+    // smaller copy of the vector until the end of the flush.
+    updates = mutable Vector<(Path, DependencyReaders)>[];
+    updates.ensureCapacity(edges.size());
+    // The paths read through each child directory, in increasing order.
+    childIndexes = SortedMap<DirName, Int>[];
+    childNames = mutable Vector<DirName>[];
+    childPaths = mutable Vector<mutable Vector<Path>>[];
+    // The readers of the current path, reused across paths.
+    readers = mutable Vector<ArrowKey>[];
+    i = 0;
+    while (i < edges.size()) {
+      path = edges[i].i0;
+      // Keep the key already in the index, as set() does: it is the
+      // representative of canonical read paths in both data and idata.
+      existingItem = this.data.maybeGetItem(path);
+      canonicalPath = existingItem match {
+      | Some((existingPath, _)) -> existingPath
+      | None() -> path
+      };
+      readers.clear();
+      while (i < edges.size() && edges[i].i0.compare(path) == EQ()) {
+        reader = edges[i].i1;
+        if (
+          readers.isEmpty() ||
+          readers[readers.size() - 1].compare(reader) != EQ()
+        ) {
+          readers.push(reader);
+          child = reader.childName;
+          index = childIndexes.maybeGet(child) match {
+          | Some(index) -> index
+          | None() ->
+            !childIndexes[child] = childNames.size();
+            childNames.push(child);
+            childPaths.push(mutable Vector[]);
+            childNames.size() - 1
+          };
+          paths = childPaths[index];
+          if (
+            paths.isEmpty() ||
+            paths[paths.size() - 1].compare(canonicalPath) != EQ()
+          ) {
+            paths.push(canonicalPath)
+          }
+        };
+        !i = i + 1
+      };
+      update = existingItem match {
+      | None() ->
+        (
+          canonicalPath,
+          DependencyReaders::fromSorted(
+            readers,
+            this.compactReaders,
+            this.blockReaders,
+          ),
+        )
+      | Some((existingPath, existing)) ->
+        (
+          existingPath,
+          if (readers.size() * 4 >= existing.size()) {
+            // Many new readers: rebuild the set once rather than keep an
+            // intermediate version per added reader.
+            DependencyReaders::fromSorted(
+              mergeSortedUnique(existing.values(), existing.size(), readers),
+              this.compactReaders,
+              this.blockReaders,
+            )
+          } else {
+            readers.foldl(
+              (acc, reader) ->
+                acc.set(reader, this.compactReaders, this.blockReaders),
+              existing,
+            )
+          },
+        )
+      };
+      updates.push(update)
+    };
+    // merge() keeps the second map's value for keys present in both.
+    !this.data = this.data.merge(
+      sortedMapFromSorted(updates.size(), i -> updates[i]),
+    );
+
+    for (index in Range(0, childNames.size())) {
+      child = childNames[index];
+      paths = childPaths[index];
+      this.idata.maybeGet(child) match {
+      | None() ->
+        !this.idata[child] = DependencyBlockSet::fromSortedBlocks(paths)
+      | Some(existing) if (paths.size() * 4 >= existing.count) ->
+        !this.idata[child] = DependencyBlockSet::fromSortedBlocks(
+          mergeSortedUnique(existing.values(), existing.count, paths),
+        )
+      | Some(_) -> for (path in paths) !this = this.iset(child, path)
+      }
+    };
     this
   }
 
@@ -893,6 +1118,12 @@ mutable class Context private {
   private mutable updatePaused: Bool = false,
   private mutable toUpdate: SortedMap<(TimeStack, Time), Arrow> = SortedMap[],
   private mutable deps: Deps = Deps::empty(),
+  // Reads of rows not yet added to `deps` (see deferNewDeps), and their count.
+  private mutable pendingDeps: List<(ArrowKey, Array<Path>)> = List[],
+  private mutable pendingDepsSize: Int = 0,
+  // With canonical read paths, the representatives of the pending paths that
+  // are not in `deps` yet, so that rows read in one batch share them too.
+  private mutable pendingPaths: SortedMap<Path, void> = SortedMap[],
   mutable debugMode: Bool = debugMode,
   mutable checkReducers: Bool = false,
   private mutable hasPre: SortedSet<DirName> = SortedSet[],
@@ -1011,7 +1242,7 @@ mutable class Context private {
     parent: DirName,
     child: DirName,
   ): SortedMap<ArrowKey, SortedSet<Path>> {
-    this.deps.maybeGetReads(parent, child)
+    this.depsWithPending().maybeGetReads(parent, child)
   }
 
   readonly fun isWithSharedSubDirs(dirName: DirName): Bool {
@@ -1110,6 +1341,9 @@ mutable class Context private {
       updatePaused => this.updatePaused,
       toUpdate => this.toUpdate,
       deps => this.deps,
+      pendingDeps => this.pendingDeps,
+      pendingDepsSize => this.pendingDepsSize,
+      pendingPaths => this.pendingPaths,
       debugMode => this.debugMode,
       checkReducers => this.checkReducers,
       hasPre => this.hasPre,
@@ -1149,6 +1383,9 @@ mutable class Context private {
     this.!updatePaused = ctx.updatePaused;
     this.!toUpdate = ctx.toUpdate;
     this.!deps = ctx.deps;
+    this.!pendingDeps = ctx.pendingDeps;
+    this.!pendingDepsSize = ctx.pendingDepsSize;
+    this.!pendingPaths = ctx.pendingPaths;
     this.!debugMode = ctx.debugMode;
     this.!checkReducers = ctx.checkReducers;
     this.!hasPre = ctx.hasPre;
@@ -1206,10 +1443,86 @@ mutable class Context private {
   }
 
   private readonly fun getDeps(path: Path): mutable Iterator<ArrowKey> {
+    invariant(this.pendingDeps.isEmpty());
     this.deps.readers(path)
   }
 
+  // Adds the reads of a row like updateNewDeps, e.g. while an EagerDir is
+  // initialized, but lazily. Adding each edge to `deps` as it is read
+  // would copy a path of its persistent indexes per edge; instead the reads
+  // are kept here and added in one sorted pass by flushDeps, once
+  // kPendingDepsFlushSize edges are pending or before `deps` is next used.
+  // Every method reading or changing `deps` flushes first (readonly ones use
+  // depsWithPending), so pending reads behave exactly as recorded ones.
+  mutable fun deferNewDeps(reader: ArrowKey, reads: Array<Path>): void {
+    if (reads.isEmpty()) return void;
+    storedReads = if (this.deps.canonicalReadPaths) {
+      canonicalReads: ?mutable Array<Path> = None();
+      for (index in Range(0, reads.size())) {
+        path = reads[index];
+        canonical = this.deps.maybeCanonicalPath(path) match {
+        | Some(representative) -> representative
+        | None() ->
+          this.pendingPaths.maybeGetItem(path) match {
+          | Some((representative, _)) -> representative
+          | None() ->
+            this.!pendingPaths = this.pendingPaths.set(path, void);
+            path
+          }
+        };
+        if (!Runtime.phys_eq(canonical, path)) {
+          arr = canonicalReads match {
+          | Some(existing) -> existing
+          | None() ->
+            copy = reads.clone();
+            !canonicalReads = Some(copy);
+            copy
+          };
+          arr![index] = canonical
+        }
+      };
+      canonicalReads match {
+      | Some(arr) -> arr.chill()
+      | None() -> reads
+      }
+    } else {
+      reads
+    };
+    this.!pendingDeps = List.Cons((reader, storedReads), this.pendingDeps);
+    this.!pendingDepsSize = this.pendingDepsSize + storedReads.size();
+    if (this.pendingDepsSize >= kPendingDepsFlushSize) this.flushDeps()
+  }
+
+  mutable fun flushDeps(): void {
+    if (this.pendingDeps.isEmpty()) return void;
+    this.!deps = this.depsWithPending();
+    this.!pendingDeps = List[];
+    this.!pendingDepsSize = 0;
+    this.!pendingPaths = SortedMap[]
+  }
+
+  // Flushes the pending reads at the end of an EagerDir initialization.
+  mutable fun flushDepsAfterInitialization(): void {
+    if (this.pendingDeps.isEmpty()) return void;
+    if (this.pendingDepsSize <= kPendingDepsRegionFlushSize) {
+      withRegion(this, (_, context) ~> context.flushDeps())
+    } else {
+      this.flushDeps()
+    }
+  }
+
+  // `deps` with the pending reads added.
+  private readonly fun depsWithPending(): Deps {
+    if (this.pendingDeps.isEmpty()) return this.deps;
+    this.deps.addRowReads(this.pendingDeps)
+  }
+
   mutable fun updateNewDeps(reader: ArrowKey, reads: SortedSet<Path>): void {
+    if (reads.isEmpty()) return void;
+    if (!this.pendingDeps.isEmpty()) {
+      this.deferNewDeps(reader, reads.toArray());
+      return void
+    };
     for (path in reads) {
       this.!deps = this.deps.set(path, reader);
     };
@@ -1223,6 +1536,7 @@ mutable class Context private {
     oldReads: Array<Path>,
     newReads: SortedSet<Path>,
   ): void {
+    this.flushDeps();
     if (this.dependencyMode.and(1) == 0) {
       this.updateNewDeps(reader, newReads);
       this.removeDeps(
@@ -1260,6 +1574,7 @@ mutable class Context private {
     reader: ArrowKey,
     reads: SortedSet<Path>,
   ): void {
+    this.flushDeps();
     for (path in reads) {
       this.!deps = this.deps.importFilter(from.deps, path).set(path, reader);
     };
@@ -1269,6 +1584,7 @@ mutable class Context private {
     reader: ArrowKey,
     reads: mutable Iterator<Path>,
   ): void {
+    this.flushDeps();
     for (path in reads) {
       this.!deps = this.deps.remove(path, reader);
     }
@@ -1334,6 +1650,7 @@ mutable class Context private {
     path: Path,
     newValues: ?Array<File> = None(),
   ): void {
+    this.flushDeps();
     for (reader in this.getDeps(path)) {
       if (this.debugMode) {
         print_string(`DIRTY READER: ${reader} (dependency: ${path})`);
@@ -1971,6 +2288,7 @@ mutable class Context private {
         }
       ) dir.optOnDelete.each(this.postpone);
 
+      this.flushDeps();
       this.!deps = this.deps.removeDir(dirName);
       this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(dirName);
       this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
@@ -1993,8 +2311,22 @@ mutable class Context private {
 
   mutable fun addRead(path: Path): void {
     if (!this.reads.contains(path)) {
-      this.!reads = this.reads.set(this.deps.canonicalPath(path));
+      this.!reads = this.reads.set(this.canonicalPath(path));
     };
+  }
+
+  // The representative of `path` with canonical read paths, in `deps` then
+  // among the pending reads.
+  readonly fun canonicalPath(path: Path): Path {
+    if (!this.deps.canonicalReadPaths) return path;
+    this.deps.maybeCanonicalPath(path) match {
+    | Some(representative) -> representative
+    | None() ->
+      this.pendingPaths.maybeGetItem(path) match {
+      | Some((representative, _)) -> representative
+      | None() -> path
+      }
+    }
   }
 
   mutable fun addFilteredDep(
@@ -2009,6 +2341,8 @@ mutable class Context private {
       );
       return void
     };
+    // Deps.addFilter only reads and updates filters/nextFilterID, never
+    // data/idata, so pending deferred reads stay batched.
     (deps, read) = this.deps.addFilter(path, project, value);
     this.!deps = deps;
     this.addRead(read);
@@ -2064,7 +2398,7 @@ mutable class Context private {
     DirName,
     (Int, Int, Int),
   > {
-    this.deps.retentionCounts()
+    this.depsWithPending().retentionCounts()
   }
 
   readonly fun getDirsChangesAfter(start: Tick): SortedSet<DirName> {
@@ -2863,6 +3197,10 @@ fun withRegion<T>(
   f: (Obstack, mutable Context) ~> T,
 ): T {
   context.requireWritable();
+  // Snapshot the parent-obstack state before creating the child region so an
+  // exception cannot leave `context` pointing into the destroyed region's
+  // freed pages.
+  pre = context.clone();
   optSaved: ?Obstack = None();
   try {
     !optSaved = Some(newObstack());
@@ -2877,6 +3215,7 @@ fun withRegion<T>(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
+      context.replaceFromSaved(pre);
       replaceExn(cexn);
       throw cexn
     | None() -> throw exn

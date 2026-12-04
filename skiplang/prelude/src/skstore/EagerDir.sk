@@ -582,6 +582,12 @@ class DataMap<K: Orderable> private {
     this
   }
 
+  // The modified values of `k` by source, without its tombs: reads only need
+  // these (see EagerDir.getArrayRaw).
+  fun maybeGetValues(k: K): ?DMap<Path, (Path, Array<File>)> {
+    this.data.maybeGet(k)
+  }
+
   fun maybeGet(k: K): ?DataMapValue {
     (this.data.maybeGet(k), this.tombs.maybeGet(k)) match {
     | (None(), None()) -> None()
@@ -726,6 +732,50 @@ class FixedDataMap<K: Orderable, F: frozen>{
         }
       }
     }
+  }
+
+  // The values of the rows of `key`, except the row of source `excluded`,
+  // concatenated in source order. Unlike getIter, it uses no iterator, and
+  // returns the stored array when a single row contributes.
+  fun getFilesExcept(key: K, excluded: ?Path): Array<F> {
+    data = this.data;
+    (start, count) = findAllRange(
+      idx ~> key.compare(data.getKey(idx)),
+      0,
+      data.size() - 1,
+    );
+    isExcluded = (source: Path) ->
+      excluded match {
+      | Some(excludedSource) -> excludedSource == source
+      | None() -> false
+      };
+    if (count == 0) return Array[];
+    if (count == 1) {
+      row = data.get(start);
+      return if (isExcluded(row.source)) Array[] else row.value
+    };
+    values = mutable Vector<F>[];
+    for (index in Range(start, start + count)) {
+      row = data.get(index);
+      if (!isExcluded(row.source)) values.extend(row.value)
+    };
+    values.toArray()
+  }
+
+  // Whether a row of `key` other than the row of source `excluded` has
+  // values, as !getFilesExcept(key, Some(excluded)).isEmpty() but without
+  // building them.
+  fun hasFilesExcept(key: K, excluded: Path): Bool {
+    data = this.data;
+    (start, count) = findAllRange(
+      idx ~> key.compare(data.getKey(idx)),
+      0,
+      data.size() - 1,
+    );
+    Range(start, start + count).any(index -> {
+      row = data.get(index);
+      row.source != excluded && !row.value.isEmpty()
+    })
   }
 
   fun getIter(key: K): mutable Iterator<(Tick, Path, Path, Array<F>)> {
@@ -1428,11 +1478,12 @@ base class EagerDir protected {
 
     writes = writer.writes;
     newDirs = context.newDirs;
-    reads = context.getReads();
+    reads = context.getReads().toArray();
     context.!newDirs = newDirsCopy;
     context.!reads = readsCopy;
 
-    context.updateNewDeps(arrow, reads);
+    // The row is new: its reads are added to the reverse index in batches.
+    context.deferNewDeps(arrow, reads);
 
     source = Path::create(parentName, key);
 
@@ -1444,7 +1495,7 @@ base class EagerDir protected {
       minfo = if (newDirs.isEmpty() && reads.isEmpty()) {
         MInfoSingle(k)
       } else {
-        MInfo::create(Array[k], newDirs.toArray(), reads.toArray())
+        MInfo::create(Array[k], newDirs.toArray(), reads)
       };
       oldVec.push((source, minfo));
     } else {
@@ -1458,7 +1509,7 @@ base class EagerDir protected {
             MInfo::create(
               writes.keys().collect(Array),
               newDirs.toArray(),
-              reads.toArray(),
+              reads,
             ),
           ),
         );
@@ -1666,8 +1717,29 @@ base class EagerDir protected {
     context.setDir(parent);
   }
 
+  // The values of `key`, as getIterRaw(key).collect(Array). Point reads are
+  // on the hot path of mappers: the common cases, no modification of the key
+  // or a single modified source (masking or replacing its fixed row), use no
+  // iterator and return the stored array.
   fun getArrayRaw(key: Key): Array<File> {
-    this.getIterRaw(key).collect(Array);
+    this.reducer match {
+    | Some(compact) -> return compact.getArray(key)
+    | None() -> void
+    };
+    this.data.maybeGetValues(key) match {
+    | None() -> this.fixedData.getFilesExcept(key, None())
+    | Some(
+      Node{key => source, value => (_, files), left => Nil(), right => Nil()},
+    ) ->
+      if (files.isEmpty()) {
+        this.fixedData.getFilesExcept(key, Some(source))
+      } else if (!this.fixedData.hasFilesExcept(key, source)) {
+        files
+      } else {
+        this.getIterRaw(key).collect(Array)
+      }
+    | Some(_) -> this.getIterRaw(key).collect(Array)
+    }
   }
 
   fun unsafeGetAllDataIterAfter(
@@ -2030,7 +2102,8 @@ base class EagerDir protected {
   }
 
   fun getArray(context: mutable Context, key: Key): Array<File> {
-    this.getIter(context, key).collect(Array);
+    context.addRead(Path::create(this.dirName, key));
+    this.getArrayRaw(key)
   }
 
   fun getArrayFilter<R: File>(
@@ -2779,24 +2852,13 @@ class TEagerDir extends EagerDir, TDir {
       time = context.timeStamp();
       timeStack = TimeStack::create(context, time);
 
-      if (!unsafeSkipInit) {
-        for (parentName => parentData in parents) {
-          for (p in parentData) {
-            parent = context.unsafeGetEagerDir(parentName);
-            p.ranges match {
-            | None() ->
-              static::mapData(
-                context,
-                oldVec,
-                parent,
-                childName,
-                timeStack,
-                p.mapper,
-                acc,
-                None(),
-              )
-            | Some(ranges) ->
-              for (range in ranges) {
+      if (!unsafeSkipInit && parents.size() > 0) {
+        try {
+          for (parentName => parentData in parents) {
+            for (p in parentData) {
+              parent = context.unsafeGetEagerDir(parentName);
+              p.ranges match {
+              | None() ->
                 static::mapData(
                   context,
                   oldVec,
@@ -2805,12 +2867,30 @@ class TEagerDir extends EagerDir, TDir {
                   timeStack,
                   p.mapper,
                   acc,
-                  Some(range),
-                );
+                  None(),
+                )
+              | Some(ranges) ->
+                for (range in ranges) {
+                  static::mapData(
+                    context,
+                    oldVec,
+                    parent,
+                    childName,
+                    timeStack,
+                    p.mapper,
+                    acc,
+                    Some(range),
+                  );
+                }
               }
             }
           }
-        }
+        } catch {
+        | exn ->
+          context.flushDeps();
+          throw exn
+        };
+        context.flushDepsAfterInitialization()
       };
 
       fixedData = FixedDataMap::create(acc);
