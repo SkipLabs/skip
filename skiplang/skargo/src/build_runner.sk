@@ -302,7 +302,8 @@ mutable class BuildRunner(
       if (unit.target.kind is HardlinkTarget _) {
         if (!check) {
           this.prepare_unit(unit);
-          this.link_targets(unit)
+          this.link_targets(unit);
+          this.prune_stale_fingerprints(unit)
         };
         continue
       };
@@ -343,7 +344,8 @@ mutable class BuildRunner(
           FileSystem.writeTextFile(
             this.fingerprint_file_for(unit),
             this.fingerprint_for(unit).toStringHex(),
-          )
+          );
+          this.prune_stale_fingerprints(unit)
         }
       } else {
         this.complete_fresh_unit(unit, unit_name)
@@ -410,7 +412,8 @@ mutable class BuildRunner(
           if (!earlier_done) break void;
           if (!check) {
             this.prepare_unit(unit);
-            this.link_targets(unit)
+            this.link_targets(unit);
+            this.prune_stale_fingerprints(unit)
           };
           completed.set(unit, true);
           !next = next + 1
@@ -687,7 +690,8 @@ mutable class BuildRunner(
     FileSystem.writeTextFile(
       this.fingerprint_file_for(unit),
       this.fingerprint_for(unit).toStringHex(),
-    )
+    );
+    this.prune_stale_fingerprints(unit)
   }
 
   // Starts `cmd` as `inf`'s next process, reusing its log files.
@@ -1283,6 +1287,52 @@ mutable class BuildRunner(
 
     Path.join(this.fingerprint_dir, `${name}-${hash}`)
   }
+
+  private readonly fun unit_key_for(unit: Unit): String {
+    kind = unit.target.kind match {
+    | LibTarget(_) -> "lib"
+    | BinTarget(_) -> "bin"
+    | TestTarget(_) -> "test"
+    | CustomBuildTarget() -> "build-script"
+    | HardlinkTarget(_) -> "hardlink"
+    };
+    mode = unit.mode match {
+    | CompileModeBuild() -> "build"
+    | CompileModeRunBuildScript() -> "run-build-script"
+    };
+    `${unit.pkg.name()}|${kind}|${unit.target.name}|${unit.arch}|${
+      unit.profile
+    }|${mode}`
+  }
+
+  // Record the logical unit key for `unit` and remove older `.fingerprints/`
+  // directories belonging to the same logical unit (e.g. from a previous
+  // package version or build-flag hash) whose `state.db` would otherwise
+  // accumulate unboundedly across builds.
+  private mutable fun prune_stale_fingerprints(unit: Unit): void {
+    unit_key = this.unit_key_for(unit);
+    FileSystem.writeTextFile(
+      Path.join(this.fingerprint_dir_for(unit), "unit-key"),
+      unit_key,
+    );
+    if (!FileSystem.exists(this.fingerprint_dir)) return void;
+    active_dirs = mutable Set[];
+    for (u => h in this.hashes) {
+      active_dirs.insert(`${u.pkg.name()}-${h.toStringHex()}`)
+    };
+    prefix = `${unit.pkg.name()}-`;
+    for (entry in FileSystem.readDirectory(this.fingerprint_dir)) {
+      if (!entry.startsWith(prefix) || active_dirs.contains(entry)) continue;
+      sibling_dir = Path.join(this.fingerprint_dir, entry);
+      key_path = Path.join(sibling_dir, "unit-key");
+      if (
+        FileSystem.exists(key_path) &&
+        FileSystem.readTextFile(key_path).trim() == unit_key
+      ) {
+        _ = System.subprocess(Array["rm", "-rf", sibling_dir])
+      }
+    }
+  }
 }
 
 // Identity of the `skc` executable actually used (version string, canonical
@@ -1340,11 +1390,9 @@ fun redirect_argv(
 const kHeavyUnitSources: Int = 100;
 
 // TODO: Proper Profile class.
-private fun skc_profile_options(
-  profile: String,
-){
-  check: Bool = false,
-}: Array<String> {
+private fun skc_profile_options(profile: String){check: Bool = false}: Array<
+  String,
+> {
   profile match {
   // Checks retain their frontend database. Builds own disposable phase state;
   // ordinary artifact fingerprints still make an unchanged build a no-op.
