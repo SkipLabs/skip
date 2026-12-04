@@ -916,16 +916,17 @@ fun graph(
       | RFClass(typ, _, true, _) ->
         id = SKStore.SID(ReactiveModel.classIdentity(typ));
         // A join match overrides an entry found by an instance or class.
-        // Key non-`call` entries by `(selector, expectedReturns)` so the same
-        // class can serve virtual calls expecting distinct return shapes
-        // (e.g. an override returning `_` called both as `Int` and as `_`).
+        // Key entries by `(selector, expectedReturns)` (using `*` for closure
+        // `lambdaDisp` entries with `None()`) so the same class can serve
+        // virtual calls expecting distinct return shapes (e.g. a user `call`
+        // override returning `_` called both as `Int` and as `_`).
         retKey = (exp: ?Array<ReactiveIR.Scalar>) ~>
           exp match {
           | Some(ss) -> ss.map(s -> s.toString()).join(",")
-          | None() -> ""
+          | None() -> "*"
           };
         entryKey = (sel: String, exp: ?Array<ReactiveIR.Scalar>) ->
-          if (sel == "call") sel else `${sel}->${retKey(exp)}`;
+          `${sel}->${retKey(exp)}`;
         bySelector = mutable UnorderedMap<
           String,
           ReactiveModel.DispatchEntry,

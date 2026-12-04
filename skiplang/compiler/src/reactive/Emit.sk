@@ -41,8 +41,11 @@ class Signature(
   // LLVM types of the scalar parameters and results.
   params: Array<String>,
   returns: Array<String>,
-  // Visible outside of the module (exported or extern).
+  // Visible outside of the module (exported, disasm, or extern).
   external: Bool,
+  // Explicitly exported (`@export`, `@wasm_export`, `--export-function-as`),
+  // eligible for `wasm-ld -export=`.
+  wasmExport: Bool = false,
 )
 
 class SignatureFile(value: Signature) extends SKStore.File
@@ -165,12 +168,12 @@ fun computeSignature(
   | Some(s) -> Some(s)
   | None() -> nonEmpty(conf.exportedAsFunctions.maybeGet(f.id.name))
   };
-  exported =
+  wasmExport =
     !isNative &&
     (explicit.isSome() ||
       annotationParam(f, exportAnn).isSome() ||
-      annotationParam(f, "@export").isSome() ||
-      isDisasm(f, conf));
+      annotationParam(f, "@export").isSome());
+  exported = wasmExport || (!isNative && isDisasm(f, conf));
   intrinsic = f.isIntrinsic();
   // An intrinsic is expanded at call sites; its symbol names an internal
   // wrapper (used only by method tables), even when the declaration also
@@ -198,6 +201,7 @@ fun computeSignature(
         f.params.map(p -> llvmType(p.ty)),
         f.returnType.map(llvmType),
         (isNative && !intrinsic) || exported,
+        wasmExport,
       ),
     ),
   )
@@ -565,6 +569,10 @@ mutable class FunEmitter(
   lexicalBlocks: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
   // Boxes in the stack frame: IR value -> alloca of the whole object.
   stackBoxes: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
+  // Stack-allocated NewObject ids whose entry-block alloca has been emitted.
+  stackAllocated: mutable UnorderedSet<Int> = mutable UnorderedSet[],
+  // For TCO functions, maps parameter value id -> entry-block `%tco.in.<i>`.
+  tcoParamIn: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
   // Variables living in a box whose slot is already declared.
   boxed: mutable UnorderedSet<
     (String, Int, String, Int),
@@ -784,9 +792,13 @@ mutable class FunEmitter(
       b = this.fresh();
       this.line(`${b} = load i8, ptr ${p}`);
       this.line(`${dst} = trunc i8 ${b} to i1`)
-    } else if (t == "i128") {
-      // Heap objects are ptrSize-aligned, not 16-byte aligned.
-      this.line(`${dst} = load i128, ptr ${p}, align ${this.ptrSize}`)
+    } else if (
+      t == "i128" ||
+      (this.ptrSize < 8 && (t == "i64" || t == "double"))
+    ) {
+      // Heap objects are ptrSize-aligned, not 16-byte (or 8-byte on wasm32)
+      // aligned.
+      this.line(`${dst} = load ${t}, ptr ${p}, align ${this.ptrSize}`)
     } else {
       this.line(`${dst} = load ${t}, ptr ${p}`)
     }
@@ -798,8 +810,11 @@ mutable class FunEmitter(
       b = this.fresh();
       this.line(`${b} = zext i1 ${value} to i8`);
       this.line(`store i8 ${b}, ptr ${p}`)
-    } else if (t == "i128") {
-      this.line(`store i128 ${value}, ptr ${p}, align ${this.ptrSize}`)
+    } else if (
+      t == "i128" ||
+      (this.ptrSize < 8 && (t == "i64" || t == "double"))
+    ) {
+      this.line(`store ${t} ${value}, ptr ${p}, align ${this.ptrSize}`)
     } else {
       this.line(`store ${t} ${value}, ptr ${p}`)
     }
@@ -941,9 +956,16 @@ mutable class FunEmitter(
       if (!visited.maybeInsert(b.id.id)) break void;
       for (instr in b.instrs) {
         instr match {
+        | IR.GcNote _
         | IR.GcCollect _
         | IR.Yield _ ->
           flush()
+        | IR.GetConst(_, _, name, _) ->
+          if (
+            this.constValues.maybeGet(this.context, SKStore.SID(name)).isNone()
+          ) {
+            flush()
+          }
         | IR.Call(_, callee, _, _) ->
           isPureIntrinsic = callee match {
           | IR.Direct(f) ->
@@ -1358,7 +1380,12 @@ mutable class FunEmitter(
       // method) holds the variable for the whole call: written in the
       // prologue, so the slot is valid whichever state the call resumes.
       if (objIsParam) {
-        this.slots.w(`  store ${values[0].i1}, ptr ${slot}\n`);
+        entryVal = boxValues
+          .maybeGet(0)
+          .flatMap(id -> this.tcoParamIn.maybeGet(id))
+          .map(reg -> `${values[0].i1.split(" ")[0]} ${reg}`)
+          .default(values[0].i1);
+        this.slots.w(`  store ${entryVal}, ptr ${slot}\n`);
         this.declare(
           slot,
           variable,
@@ -1384,14 +1411,14 @@ mutable class FunEmitter(
     // parameter, valid for the whole call.
     if (objIsParam) {
       this.boxed.insert(key);
+      entryVal = boxValues
+        .maybeGet(0)
+        .flatMap(id -> this.tcoParamIn.maybeGet(id))
+        .map(reg -> `${values[0].i1.split(" ")[0]} ${reg}`)
+        .default(values[0].i1);
       bodyOut = this.out;
       this.!out = this.slots;
-      this.describeInObject(
-        variable,
-        vt,
-        values[0].i1,
-        withPlus("DW_OP_deref"),
-      );
+      this.describeInObject(variable, vt, entryVal, withPlus("DW_OP_deref"));
       this.!out = bodyOut;
       return void
     };
@@ -1708,8 +1735,15 @@ mutable class FunEmitter(
       vtable = this.fresh();
       this.line(`${vtable} = load ptr, ptr ${vt}, align ${this.ptrSize}`);
       fn = this.fresh();
-      if (selector == "call") {
-        // Slot 0 of the vtable holds the class's `call` (runtime contract).
+      isClosureCall =
+        selector == "call" &&
+        (this.irTy(args[0]).cls.typ.generic match {
+        | ReactiveGIR.ClosureBaseLazyGClass _ -> true
+        | ReactiveGIR.LiteralLazyGClass(c) -> c.isLambda
+        | _ -> false
+        });
+      if (isClosureCall) {
+        // Slot 0 of the vtable holds a closure's `call` (runtime contract).
         this.line(`${fn} = load ptr, ptr ${vtable}, align ${this.ptrSize}`);
         (fn, Array[])
       } else {
@@ -2223,13 +2257,16 @@ mutable class FunEmitter(
         this.setAlias(r0(), t0(), acc)
       }
     | "SKStore.const_typed_symbol" ->
-      // One distinct value per specialized caller (the existing backend
-      // uses a fresh symbol per call site's function).
-      this.setAlias(r0(), t0(), "" + T.fnv(this.f.id.toString()))
+      // One distinct deterministic value per call site (mirrors AsmOutput.sk
+      // calling `genSym` at each call instruction, while remaining stable
+      // across incremental rebuilds).
+      this.setAlias(r0(), t0(), "" + T.fnv(`${this.f.id}:${id}:${r0().id}`))
     | name ->
       this.notes.push(`${this.f.id}: unsupported intrinsic ${name}`);
       this.abort(`Unsupported intrinsic in the new backend: ${name}`);
-      // The block continues; give the results a value.
+      // `this.abort` terminates the LLVM block with `unreachable`; open a fresh
+      // unreachable block so remaining IR instructions stay well-formed LLVM.
+      this.label(this.freshLabel("after_abort"));
       for (r in results) this.setAlias(r.i0, r.i1, "poison")
     }
   }
@@ -2302,27 +2339,13 @@ mutable class FunEmitter(
         this.setAlias(r, ty, this.staticObject(l));
         return void
       };
-      mem = if (onStack) this.stackSlot(r) else this.fresh();
-      hdr = this.objHeaderSize();
-      if (onStack) {
-        // An object that never leaves the function (a local variable box no
-        // closure sees, ReactiveEscape): a slot of the frame, declared in the
-        // entry block (mem2reg and SROA turn it into registers). Its vtable
-        // is never read, so it is not stored. Zeroed at entry when it holds
-        // GC pointers: a collection may scan it on a path where it is not
-        // built yet (ReactiveGC).
-        this.slots.w(`  ${mem} = alloca [${hdr + l.byteSize} x i8], align 8\n`);
-        if (l.hasRefs()) {
-          this.decls.set(
-            "llvm.memset.p0.i64",
-            "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
-          );
-          this.slots.w(
-            `  call void @llvm.memset.p0.i64(ptr ${mem}, i8 0, i64 ${hdr +
-              l.byteSize}, i1 false)\n`,
-          )
-        }
+      mem = if (onStack) {
+        this.ensureStackSlot(r, ty)
       } else {
+        this.fresh()
+      };
+      hdr = this.objHeaderSize();
+      if (!onStack) {
         this.allocObstack(mem, r.id, L.roundUp(hdr + l.byteSize, this.ptrSize));
         this.store("ptr", this.vtable(l.cls), mem, 0);
         this.zeroGaps(l, mem, hdr)
@@ -2545,6 +2568,29 @@ mutable class FunEmitter(
     "%stack." + r.id
   }
 
+  // Declares (and zeroes, when it holds GC pointers) the entry-block frame
+  // slot for a stack-allocated NewObject once, whether reached first from
+  // `NewObject` itself or from an earlier `GcCollect` safepoint.
+  mutable fun ensureStackSlot(r: IR.ValueId, ty: IR.Ty): String {
+    mem = this.stackSlot(r);
+    if (this.stackAllocated.maybeInsert(r.id)) {
+      l = this.layout(ty.cls);
+      hdr = this.objHeaderSize();
+      this.slots.w(`  ${mem} = alloca [${hdr + l.byteSize} x i8], align 8\n`);
+      if (l.hasRefs()) {
+        this.decls.set(
+          "llvm.memset.p0.i64",
+          "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
+        );
+        this.slots.w(
+          `  call void @llvm.memset.p0.i64(ptr ${mem}, i8 0, i64 ${hdr +
+            l.byteSize}, i1 false)\n`,
+        )
+      }
+    };
+    mem
+  }
+
   // A collection (ReactiveGC), with the runtime functions of the existing
   // backend (src/gc.sk): one root, or a stack buffer of roots. Roots are the
   // root slots, the GC pointer fields of live stack objects, and the escape
@@ -2560,15 +2606,12 @@ mutable class FunEmitter(
     roots = mutable Vector<(String, Bool)>[];
     for (slot in slots) roots.push((`%gcslot.${slot}`, true));
     for (obj in objects) {
-      l = this.layout(this.irTy(obj).cls);
+      ty = this.irTy(obj);
+      l = this.layout(ty.cls);
+      mem = this.ensureStackSlot(obj, ty);
       for (s in l.slots) {
         if (s.scalar is IR.SGCPointer _) {
-          roots.push(
-            (
-              this.addr(this.stackSlot(obj), this.objHeaderSize() + s.offset),
-              true,
-            ),
-          )
+          roots.push((this.addr(mem, this.objHeaderSize() + s.offset), true))
         }
       }
     };
@@ -2886,7 +2929,8 @@ mutable class FunEmitter(
         this.slots.w(
           `  store ${lt} %tco.in.${i}, ptr %tco.p.${i}, align ${al}\n`,
         );
-        this.alias.set(p.value.id, "%tco.in." + i)
+        this.alias.set(p.value.id, "%tco.in." + i);
+        this.tcoParamIn.set(p.value.id, "%tco.in." + i)
       }
     };
     // Parameters are stored to their stack slots as part of the prologue,
@@ -2922,6 +2966,17 @@ mutable class FunEmitter(
       this.abort(`Coroutine bodies are not supported yet: ${f.id}`)
     | _ ->
       invariant(!f.blocks.isEmpty(), `Function ${f.id} without body`);
+      // Pre-register IR types of stack-allocated objects so a `GcCollect`
+      // emitted in an earlier block can inspect their layouts and allocate
+      // their entry-block `%stack.<id>` slots before `NewObject` is visited.
+      for (b in f.blocks) {
+        for (ins in b.instrs) {
+          ins match {
+          | IR.NewObject(r, ty, _, true) -> this.irTypes.set(r.id, ty)
+          | _ -> void
+          }
+        }
+      };
       this.planAllocCoalescing();
       liveBlocks: ?UnorderedSet<Int> = None();
       if (hasTco) {
@@ -2966,8 +3021,9 @@ mutable class FunEmitter(
                   "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
                 );
                 this.line(
-                  `call void @llvm.memset.p0.i64(ptr ${this.stackSlot(
+                  `call void @llvm.memset.p0.i64(ptr ${this.ensureStackSlot(
                     r,
+                    ty,
                   )}, i8 0, i64 ${hdr + l.byteSize}, i1 false)`,
                 )
               }
@@ -3105,6 +3161,7 @@ mutable class FunEmitter(
       this.refs.collect(Array).sorted(),
       this.sig.external || isConstRoot,
       unitOf(this.f.pos),
+      this.sig.wasmExport,
     )
   }
 }
@@ -3226,25 +3283,20 @@ fun computeVTableSlots(
   dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
 ): void {
   // Map slotKey -> list of classes implementing it, and class -> list of
-  // slotKeys (ignoring `call`, which lives at offset 0 of the vtable).
+  // slotKeys (ignoring closure `lambdaDisp` entries with `expectedReturns =
+  // None()`, which live at offset 0 of the vtable).
   selClasses = mutable UnorderedMap<String, mutable Vector<String>>[];
   clsSels = mutable UnorderedMap<String, mutable Vector<String>>[];
   for ((_, files) in dispatch.items(context)) {
     for (df in files) {
       for (e in df.entries) {
-        if (e.selector == "call") continue;
-        invariant(
-          e.expectedReturns.isSome(),
-          `Missing expected return shape on dispatch entry ${e.cls}::${
-            e.selector
-          }`,
-        );
-        slotKey = vtableSlotKey(
-          e.selector,
-          e.expectedReturns.fromSome().map(scalarType),
-        );
-        selClasses.getOrAdd(slotKey, () -> mutable Vector[]).push(e.cls);
-        clsSels.getOrAdd(e.cls, () -> mutable Vector[]).push(slotKey)
+        e.expectedReturns match {
+        | None() -> continue
+        | Some(exp) ->
+          slotKey = vtableSlotKey(e.selector, exp.map(scalarType));
+          selClasses.getOrAdd(slotKey, () -> mutable Vector[]).push(e.cls);
+          clsSels.getOrAdd(e.cls, () -> mutable Vector[]).push(slotKey)
+        }
       }
     }
   };
@@ -3426,7 +3478,7 @@ fun computeClassChunk(
       );
       T.sym(thunkSym)
     };
-    if (e.selector == "call") {
+    if (e.expectedReturns.isNone()) {
       !callSym = fnSym
     } else {
       slotKey = vtableSlotKey(e.selector, wantReturns);

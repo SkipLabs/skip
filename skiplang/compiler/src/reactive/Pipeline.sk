@@ -358,7 +358,7 @@ fun emitAndLink(
   };
   exports = if (config.isWasm()) {
     out = mutable Vector<String>[];
-    for ((_, files) in outputs.link.rootSymbols.items(context)) {
+    for ((_, files) in outputs.link.exportSymbols.items(context)) {
       for (f in files) out.push(f.value)
     };
     out.toArray()
@@ -513,7 +513,10 @@ fun compile(
   | None() -> return void
   | Some(o) -> o
   };
-  if (upToDate(context, config, outputs, startTick)) {
+  if (
+    !config.stopAfterSpecialization &&
+    upToDate(context, config, outputs, startTick)
+  ) {
     return void
   };
   if (config.optConfig.verify) {
@@ -532,6 +535,7 @@ fun compile(
     printSummary(context, outputs);
     trace("summary")
   };
+  if (config.stopAfterSpecialization) return void;
   emitAndLink(context, config, outputs);
   trace("link")
 }
@@ -628,6 +632,7 @@ fun printFailure(exn: Exception): void {
 // work happens in the step itself, whose context the runtime commits (and
 // persists with --init/--data).
 fun run(config: Config.Config, debugStore: Bool): void {
+  ensureCompatibleLLVMVersion();
   SKStore.runWithGc(SKStore.Context::create{}, context ~> {
     try {
       compile(context, config, debugStore)

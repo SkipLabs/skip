@@ -260,6 +260,7 @@ class ChunkLinks(
   root: Bool,
   constInits: Array<String>,
   unit: String,
+  wasmExport: Bool = false,
 ) extends SKStore.File
 
 // The key of a chunk: a class or a function, never both. The two chunk
@@ -319,9 +320,14 @@ class LinkConfigFile(
 
 class UnitTextFile(text: String, notes: Array<String>) extends SKStore.File
 
-// The object of a unit, with a revision: a new one each time it is compiled,
-// so the link sees a change even when the path does not.
-class ObjectFile(path: String, revision: Int) extends SKStore.File
+// The object of a unit, with a revision (so the link sees a change even when
+// the path does not) and a content+flags stamp matched against `<path>.stamp`
+// on disk so an uncommitted failed build cannot leave a stale `.o` behind.
+class ObjectFile(
+  path: String,
+  revision: Int,
+  stamp: String,
+) extends SKStore.File
 
 // The text and object of a unit, as the compiling worker needs them.
 class ObjectJobFile(
@@ -329,12 +335,22 @@ class ObjectJobFile(
   base: String,
   compileArgs: Array<String>,
   revision: Int,
+  stamp: String,
 ) extends SKStore.File
+
+fun unitStamp(text: String, compileArgs: Array<String>): String {
+  `${text.length()}:${T.fnv(text)}:${T.fnv(compileArgs.join("\n"))}`
+}
+
+fun objectStampPath(objectPath: String): String {
+  objectPath + ".stamp"
+}
 
 class Outputs(
   config: SKStore.EHandle<SKStore.IID, LinkConfigFile>,
   refresh: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
   rootSymbols: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  exportSymbols: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   texts: SKStore.EHandle<SKStore.SID, UnitTextFile>,
   objects: SKStore.EHandle<SKStore.SID, ObjectFile>,
 ) {
@@ -354,6 +370,11 @@ class Outputs(
         SKStore.SID::keyType,
         SKStore.StringFile::type,
         ReactiveModel.dirName("link", "rootSymbols"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        ReactiveModel.dirName("link", "exportSymbols"),
       ),
       SKStore.EHandle(
         SKStore.SID::keyType,
@@ -398,7 +419,10 @@ fun createInputs(context: mutable SKStore.Context): void {
 
 fun linkConfig(config: Config.Config): LinkConfigFile {
   debugInfo = ReactiveEmit.emitDebugInfo(config);
-  enabled = !config.check && config.emit != "sklib";
+  enabled =
+    !config.check &&
+    config.emit != "sklib" &&
+    !config.stopAfterSpecialization;
   LinkConfigFile(
     enabled,
     enabled && config.emit != "llvm-ir",
@@ -418,7 +442,7 @@ fun linkConfig(config: Config.Config): LinkConfigFile {
       .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
       .concat(if (debugInfo) Array["-g"] else Array[])
       .concat(if (config.optLevel > 0) kSectionArgs else Array[])
-      .concat(if (config.optLevel >= kThinLTOLevel) kThinLTOArgs else Array[]),
+      .concat(if (useThinLTO(config)) kThinLTOArgs else Array[]),
   )
 }
 
@@ -466,9 +490,16 @@ const kThinLTOLevel: Int = 2;
 // at a cold link. 0: the requested level.
 const kThinLTOLinkLevel: Int = 3;
 
+// ThinLTO is disabled on Apple Mach-O targets: ld64.lld drops `__eh_frame`
+// FDEs/LSDA on arm64-apple-darwin with `-flto=thin`, causing caught Skip
+// exceptions to abort at runtime.
+fun useThinLTO(config: Config.Config): Bool {
+  config.optLevel >= kThinLTOLevel && !config.target.contains("apple")
+}
+
 // The -O level of the final link.
 fun linkOptLevel(config: Config.Config): Int {
-  if (config.optLevel >= kThinLTOLevel) {
+  if (useThinLTO(config)) {
     max(config.optLevel, kThinLTOLinkLevel)
   } else {
     config.optLevel
@@ -495,7 +526,7 @@ const kFoldArgs: Array<String> = Array[
 const kMachOFoldArgs: Array<String> = Array["-Wl,--icf=all", "-Wl,-dead_strip"];
 
 // Writes the link inputs: the configuration, and a refresh of every unit
-// whose object is missing.
+// whose object is missing or whose on-disk stamp does not match the state DB.
 fun writeInputs(
   context: mutable SKStore.Context,
   outputs: Outputs,
@@ -506,7 +537,12 @@ fun writeInputs(
   tick = SKStore.IntFile(context.getTick().value);
   for ((key, values) in outputs.objects.items(context)) {
     for (o in values) {
-      if (!FileSystem.exists(o.path)) {
+      stampPath = objectStampPath(o.path);
+      if (
+        !FileSystem.exists(o.path) ||
+        !FileSystem.exists(stampPath) ||
+        FileSystem.readTextFile(stampPath) != o.stamp
+      ) {
         outputs.refresh.writeArray(context, key, Array[tick])
       }
     }
@@ -532,31 +568,49 @@ fun computeUnitText(
   for (item in values) {
     for (s in item.defines) keptSymbols.insert(s)
   };
-  chunks = byUnit
+  chunks0 = byUnit
     .getArray(context, key)
     .filter(f -> f.chunk.defines.any(keptSymbols.contains))
     .sortedBy(f ~> f.key)
     .map(f -> f.chunk);
-  notes = chunks.map(c -> c.notes).flatten().collect(Array);
-  extra = if (key.value != "") "" else {
+  notes = chunks0.map(c -> c.notes).flatten().collect(Array);
+  chunks = if (key.value != "") {
+    chunks0
+  } else {
     constInits = mutable Vector<String>[];
     for ((_, files) in keptConstInits.items(context)) {
       for (f in files) constInits.push(f.value)
     };
-    init = mutable Vector<String>[];
-    init.push(`@"sk.consts.initialized" = hidden global i1 false\n`);
-    for (name in constInits) {
-      init.push(`declare hidden void ${T.sym("sk.constinit." + name)}()\n`)
-    };
+    initBody = mutable Vector<String>[];
     // Runs every constant initializer (called by the runtime's sk_init), then
     // marks all constants initialized so later GetConst reads skip the call.
-    init.push("define void @SKIP_initializeSkip() {\n");
+    initBody.push("define void @SKIP_initializeSkip() {\n");
     for (name in constInits) {
-      init.push(`  call void ${T.sym("sk.constinit." + name)}()\n`)
+      initBody.push(`  call void ${T.sym("sk.constinit." + name)}()\n`)
     };
-    init.push(`  store i1 true, ptr @"sk.consts.initialized"\n`);
-    init.push("  ret void\n}\n\n");
-    init.collect(Array).join("")
+    initBody.push(`  store i1 true, ptr @"sk.consts.initialized"\n`);
+    initBody.push("  ret void\n}\n\n");
+    initChunk = T.Chunk(
+      Array[T.PText(initBody.collect(Array).join(""))],
+      Array[
+        (
+          "sk.consts.initialized",
+          `@"sk.consts.initialized" = hidden global i1 false`,
+        ),
+      ],
+      constInits.collect(Array).map(name ->
+        (
+          "sk.constinit." + name,
+          `declare hidden void ${T.sym("sk.constinit." + name)}()`,
+        )
+      ),
+      Array["SKIP_initializeSkip", "sk.consts.initialized"],
+      Array[],
+      Array[],
+      Array[],
+      Array[],
+    );
+    chunks0.concat(Array[initChunk])
   };
   isClassBucket = key.value.startsWith(kClassesUnitPrefix);
   unitPre = if (isClassBucket) {
@@ -578,7 +632,7 @@ fun computeUnitText(
           key.value
         },
         chunks,
-        extra,
+        "",
         !isClassBucket,
         link.isWasm,
       ),
@@ -592,8 +646,14 @@ fun computeUnitText(
 fun compileUnit(job: ObjectJobFile): ObjectFile {
   ll = job.base + ".ll";
   object = job.base + ".o";
+  stampPath = objectStampPath(object);
   if (!FileSystem.exists(ll) || FileSystem.readTextFile(ll) != job.text) {
     FileSystem.writeTextFile(ll, job.text)
+  };
+  // Invalidate any previous stamp before overwriting `object` so a failed or
+  // interrupted build never leaves a matching stamp alongside a different `.o`.
+  if (FileSystem.exists(stampPath)) {
+    FileSystem.writeTextFile(stampPath, "")
   };
   args = job.compileArgs.concat(Array["-o", object, ll]);
   output = mutable Vector<String>[];
@@ -609,7 +669,8 @@ fun compileUnit(job: ObjectJobFile): ObjectFile {
         .join("")}`,
     }
   };
-  ObjectFile(object, job.revision)
+  FileSystem.writeTextFile(stampPath, job.stamp);
+  ObjectFile(object, job.revision, job.stamp)
 }
 
 fun linksOf(
@@ -619,7 +680,7 @@ fun linksOf(
     c = T.ChunkFile::type(values.first).value;
     writer.set(
       chunkKey(key),
-      ChunkLinks(c.defines, c.refs, c.root, c.constInits, c.unit),
+      ChunkLinks(c.defines, c.refs, c.root, c.constInits, c.unit, c.wasmExport),
     )
   }
 }
@@ -675,7 +736,7 @@ fun graph(
       for (s in c.defines) writer.set(SKStore.SID(s), c)
     },
   );
-  // Exported root chunks only (typically a handful: `skip_main`, exports).
+  // Reachability root chunks (exports, disasm targets, non-trivial const inits).
   rootSymbols = links.map(
     SKStore.SID::keyType,
     SKStore.StringFile::type,
@@ -684,6 +745,19 @@ fun graph(
     (_context, writer, _key, values) ~> {
       c = values.first;
       if (c.root && !c.defines.isEmpty()) {
+        writer.set(SKStore.SID(c.defines[0]), SKStore.StringFile(c.defines[0]))
+      }
+    },
+  );
+  // Explicitly exported symbols only (passed via `-export=` to `wasm-ld`).
+  exportSymbols = links.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    ReactiveModel.dirName("link", "exportSymbols"),
+    (_context, writer, _key, values) ~> {
+      c = values.first;
+      if (c.wasmExport && !c.defines.isEmpty()) {
         writer.set(SKStore.SID(c.defines[0]), SKStore.StringFile(c.defines[0]))
       }
     },
@@ -828,17 +902,19 @@ fun graph(
       if (!FileSystem.exists(link.objectsDir)) {
         run(Array["mkdir", "-p", link.objectsDir], false)
       };
+      text = UnitTextFile::type(values[0]).text;
       Array[
         ObjectJobFile(
-          UnitTextFile::type(values[0]).text,
+          text,
           link.objectsDir + "/" + unitFileName(key.value),
           link.compileArgs,
           context.timeStamp().value,
+          unitStamp(text, link.compileArgs),
         ),
       ]
     }),
   );
-  Outputs(config, refresh, rootSymbols, texts, objects)
+  Outputs(config, refresh, rootSymbols, exportSymbols, texts, objects)
 }
 
 // Cap parallel `clang++ -c` workers per `skc` invocation so large builds on
@@ -1129,7 +1205,7 @@ fun link(
     } else {
       Array["-S"]
     };
-    ltoArgs = if (config.optLevel >= kThinLTOLevel) {
+    ltoArgs = if (useThinLTO(config)) {
       Array[
         `--lto-O${linkOptLevel(config)}`,
         `--thinlto-cache-dir=${config.output}.objs/thinlto-cache`,
@@ -1171,16 +1247,8 @@ fun link(
       Array<String>[]
     };
     cacheDir = `${config.output}.objs/thinlto-cache`;
-    thinLtoArgs = if (config.optLevel >= kThinLTOLevel) {
-      kThinLTOArgs.concat(
-        Array[
-          if (isApple) {
-            `-Wl,-cache_path_lto,${cacheDir}`
-          } else {
-            `-Wl,--thinlto-cache-dir=${cacheDir}`
-          },
-        ],
-      )
+    thinLtoArgs = if (useThinLTO(config)) {
+      kThinLTOArgs.concat(Array[`-Wl,--thinlto-cache-dir=${cacheDir}`])
     } else {
       Array<String>[]
     };
