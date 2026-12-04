@@ -1,0 +1,207 @@
+module Runtime_GenericPatternMatch;
+
+base class MyBase uses HasTypeName
+
+base class Animal {
+  fun speak(): String;
+}
+
+class Dog(name: String) extends Animal {
+  fun speak(): String {
+    "woof:" + this.name
+  }
+}
+
+class Cat() extends Animal {
+  fun speak(): String {
+    "meow"
+  }
+}
+
+class CovBox<+T>(value: T) extends MyBase {
+  fun sameKind(other: MyBase): Bool {
+    other is this _
+  }
+}
+
+class InvCell<T>(value: T) extends MyBase
+
+class ContraSink<-T>() extends MyBase
+
+base class Factory<+T> {
+  static fun tag(): String;
+}
+
+class SpecialFactory() extends Factory<Int> {
+  static fun tag(): String {
+    "special"
+  }
+}
+
+class DefaultFactory<T>() extends Factory<T> {
+  static fun tag(): String {
+    "default:" + typeName<T>()
+  }
+}
+
+fun pickFactory<T>(): Concrete<Factory<T>> {
+  (SpecialFactory : Class<Factory<Int>>) match {
+  | f @ Concrete<Factory<T>> _ -> f
+  | _ -> DefaultFactory<T>
+  }
+}
+
+fun isBoxOf<T>(x: MyBase): Bool {
+  x is CovBox<T> _
+}
+
+fun downcast<U, T>(x: U): ?T {
+  x match {
+  | v @ T _ -> Some(v)
+  | _ -> None()
+  }
+}
+
+fun classify(x: MyBase): String {
+  x match {
+  | CovBox<Dog>(d) if (d.name == "special") -> "special-dog"
+  | CovBox<Dog>(d) -> "dog:" + d.name
+  | CovBox<Animal>(a) -> "animal:" + a.speak()
+  | CovBox<CovBox<Int>>(CovBox<Int>(n)) -> "nested-int:" + n.toString()
+  | CovBox<Int>(n) -> "int:" + n.toString()
+  | CovBox<String>(s) -> "str:" + s
+  | _ -> "other"
+  }
+}
+
+fun intOrStr(x: MyBase): Bool {
+  x match {
+  | CovBox<Int> _ | CovBox<String> _ -> true
+  | _ -> false
+  }
+}
+
+fun optCheck<T>(x: ?T): String {
+  x match {
+  | Some<Int>(n) -> "some-int:" + n.toString()
+  | Some _ -> "some-other"
+  | None() -> "none"
+  }
+}
+
+@exptest
+fun main(): void {
+  bi: MyBase = CovBox(42);
+  bs: MyBase = CovBox("hi");
+  bd: MyBase = CovBox(Dog("fido"));
+  bds: MyBase = CovBox(Dog("special"));
+  bc: MyBase = CovBox(Cat());
+  bn: MyBase = CovBox(CovBox(7));
+  cd: MyBase = InvCell(Dog("inv"));
+  sa: MyBase = ContraSink<Animal>();
+  sd: MyBase = ContraSink<Dog>();
+
+  print_string(
+    "is: " +
+      (bi is CovBox<Int> _).toString() +
+      "," +
+      (bi is CovBox<String> _).toString(),
+  );
+  print_string("as: " + (bi as CovBox<Int> _).value.toString());
+  print_string(
+    "match: " +
+      classify(bds) +
+      "|" +
+      classify(bd) +
+      "|" +
+      classify(bc) +
+      "|" +
+      classify(bn) +
+      "|" +
+      classify(bi) +
+      "|" +
+      classify(bs),
+  );
+  print_string(
+    "or: " +
+      intOrStr(bi).toString() +
+      "," +
+      intOrStr(bs).toString() +
+      "," +
+      intOrStr(bd).toString(),
+  );
+  print_string(
+    "cov: " +
+      (bd is CovBox<Animal> _).toString() +
+      "," +
+      (bc is CovBox<Dog> _).toString(),
+  );
+  print_string(
+    "inv: " +
+      (cd is InvCell<Dog> _).toString() +
+      "," +
+      (cd is InvCell<Animal> _).toString(),
+  );
+  print_string(
+    "contra: " +
+      (sa is ContraSink<Dog> _).toString() +
+      "," +
+      (sd is ContraSink<Animal> _).toString(),
+  );
+  print_string(
+    "param: " +
+      isBoxOf<Int>(bi).toString() +
+      "," +
+      isBoxOf<Int>(bs).toString(),
+  );
+  print_string(
+    "downcast: " +
+      downcast<MyBase, CovBox<Int>>(bi)
+        .map(b -> b.value.toString())
+        .default("none") +
+      "," +
+      downcast<MyBase, CovBox<String>>(bi)
+        .map(b -> b.value)
+        .default("none") +
+      "," +
+      downcast<MyBase, CovBox<Animal>>(bd)
+        .map(b -> b.value.speak())
+        .default("none") +
+      "," +
+      downcast<Int, Int>(99).map(n -> n.toString()).default("none") +
+      "," +
+      downcast<Int, String>(99).default("none"),
+  );
+  print_string(
+    "this: " +
+      CovBox(1).sameKind(bi).toString() +
+      "," +
+      CovBox(1).sameKind(bs).toString(),
+  );
+  print_string(
+    "factory: " +
+      pickFactory<Int>()::tag() +
+      "," +
+      pickFactory<String>()::tag(),
+  );
+  print_string(
+    "opt: " +
+      optCheck(Some(5)) +
+      "," +
+      optCheck(Some("x")) +
+      "," +
+      optCheck((None() : ?Int)),
+  );
+  print_string(
+    "typeName: " +
+      typeName<Int>() +
+      "," +
+      bi.getTypeName() +
+      "," +
+      bd.getTypeName() +
+      "," +
+      cd.getTypeName(),
+  )
+}
+
+module end;

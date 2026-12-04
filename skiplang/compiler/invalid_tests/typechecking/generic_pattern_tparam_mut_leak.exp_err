@@ -1,0 +1,34 @@
+File "invalid_tests/typechecking/generic_pattern_tparam_mut_leak.sk", line 4, characters 3-3:
+The value returned from the function is incompatible with the return type 'Option<mutable MCell<Int>>'
+2 |
+3 | fun exploit<U>(x: U): ?mutable MCell<Int> {
+4 |   x match {
+  |   ^^^^^^^^^
+5 |   | c @ MCell<Int> _ -> Some(c)
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+File "invalid_tests/typechecking/generic_pattern_tparam_mut_leak.sk", line 5, characters 9-20:
+The type: readonly MCell<Int>
+3 | fun exploit<U>(x: U): ?mutable MCell<Int> {
+4 |   x match {
+5 |   | c @ MCell<Int> _ -> Some(c)
+  |         ^^^^^^^^^^^^
+6 |   | _ -> None()
+
+File "invalid_tests/typechecking/generic_pattern_tparam_mut_leak.sk", line 3, characters 24-41:
+Is not a subtype of: mutable MCell<Int>
+1 | mutable class MCell<T>(mutable v: T)
+2 |
+3 | fun exploit<U>(x: U): ?mutable MCell<Int> {
+  |                        ^^^^^^^^^^^^^^^^^^
+4 |   x match {
+
+File "invalid_tests/typechecking/generic_pattern_tparam_mut_leak.sk", line 3, characters 24-41:
+This type was found to be a fixed upper bound and could not be changed to a compatible type.
+To make these types compatible, annotate as this type: readonly MCell<Int>
+1 | mutable class MCell<T>(mutable v: T)
+2 |
+3 | fun exploit<U>(x: U): ?mutable MCell<Int> {
+  |                        ^^^^^^^^^^^^^^^^^^
+4 |   x match {
+

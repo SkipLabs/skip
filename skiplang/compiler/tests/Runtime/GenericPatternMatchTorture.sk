@@ -1,0 +1,592 @@
+module Runtime_GenericPatternMatchTorture;
+
+// ============================================================================
+// 1. Class hierarchies for deep variance, twisted inheritance, mutability, etc.
+// ============================================================================
+
+base class Root uses HasTypeName
+
+base class Top {
+  fun id(): String;
+}
+
+base class Mid extends Top
+
+class LeafA(name: String) extends Mid {
+  fun id(): String {
+    "A:" + this.name
+  }
+}
+
+class LeafB(code: Int) extends Mid {
+  fun id(): String {
+    "B:" + this.code
+  }
+}
+
+class Alt(tag: String) extends Top {
+  fun id(): String {
+    "Alt:" + this.tag
+  }
+}
+
+// Generic variance wrappers (some extending Root, some standalone)
+class Cov<+T>(v: T) extends Root
+class Contra<-T>(tag: String) extends Root
+class Inv<T>(v: T) extends Root
+class Bi<+A, -B>(a: A, tag: String) extends Root
+
+// Twisted inheritance: permutation, duplication, variance flip, phantom drop
+base class PairBase<+A, +B> extends Root
+class Swap<+A, +B>(a: A, b: B) extends PairBase<B, A>
+class Diag<+T>(v: T) extends PairBase<T, T>
+
+base class FuncBase<-A, +B> extends Root
+class Flip<+B, -A>(tag: String) extends FuncBase<A, B>
+
+base class SingleBase<+T> extends Root
+class Drop<+T, +U>(v: T) extends SingleBase<T>
+
+// 4-level named generic inheritance + mixed positional/named generic class
+base class L0<+T>{tag: String} extends Root
+base class L1<+T>{x: T} extends L0<T>
+base class L2<+T>{flag: Bool} extends L1<T>
+class L3<+T>{extra: Int} extends L2<T>
+class MixBox<+T>(x: T){tag: String, extra: Int} extends Root
+
+// Generic diamond inheritance
+base class DTop<+T> extends Root
+base class DLeft<+T> extends DTop<T>
+base class DRight<+T> extends DTop<T>
+class DBottom<+T>(v: T) extends DLeft<T>, DRight<T>
+
+// Mutable hierarchy
+mutable base class MBase
+mutable class MCell<T>(mutable v: T) extends MBase
+mutable class MCov<+T>(v: T) extends MBase
+mutable class MContra<-T>(f: T ~> Int) extends MBase
+mutable class MInv<T>(mutable v: T) extends MBase
+
+// Generic exceptions
+class GenExn<+T>(payload: T) extends Exception {
+  fun getMessage(): String {
+    "GenExn"
+  }
+}
+
+// Metaclasses & factories
+base class Factory<+T> {
+  static fun label(): String;
+}
+
+class LeafAFactory() extends Factory<LeafA> {
+  static fun label(): String {
+    "FA"
+  }
+}
+
+class LeafBFactory() extends Factory<LeafB> {
+  static fun label(): String {
+    "FB"
+  }
+}
+
+// Trait macro with `this _` across multi-level generic classes
+trait TypeEqMacro {
+  macro fun sameTypeAs(other: Root): Bool {
+    other is this _
+  }
+}
+
+class MacroBoxA<+T>(v: T) extends Root uses TypeEqMacro
+class MacroBoxB<+T>(v: T) extends Root uses TypeEqMacro
+
+// Generic method inside generic class
+class PairMatcher<+A>(name: String) {
+  fun check<B>(x: Root, y: Root): String {
+    (x, y) match {
+    | (Cov<A> _, Cov<B> _) -> `${this.name}:both`
+    | (Cov<A> _, _) -> `${this.name}:left`
+    | (_, Cov<B> _) -> `${this.name}:right`
+    | _ -> `${this.name}:none`
+    }
+  }
+}
+
+// ============================================================================
+// 2. Helpers
+// ============================================================================
+
+fun downcast<U, T>(x: U): ?T {
+  x match {
+  | v @ T _ -> Some(v)
+  | _ -> None()
+  }
+}
+
+fun typeNameViaParam<T>(): String {
+  typeName<T>()
+}
+
+fun parity<T>(direct: String): String {
+  via = typeNameViaParam<T>();
+  if (direct == via) "ok" else `MISMATCH(${direct} != ${via})`
+}
+
+fun b(x: Bool): String {
+  if (x) "1" else "0"
+}
+
+// ============================================================================
+// 3. Test suites
+// ============================================================================
+
+// Suite 1: Deep variance matrix (double contravariance, triple nesting, Bi, Inv)
+fun testDeepVariance(): String {
+  // Double contravariance = covariance:
+  // Contra<Contra<LeafA>> <: Contra<Contra<Mid>> <: Contra<Contra<Top>>
+  ccA: Root = Contra<Contra<LeafA>>("ccA");
+  ccM: Root = Contra<Contra<Mid>>("ccM");
+  ccT: Root = Contra<Contra<Top>>("ccT");
+  ccB: Root = Contra<Contra<LeafB>>("ccB");
+
+  checkCC = (r: Root) ->
+    b(r is Contra<Contra<LeafA>> _) +
+      b(r is Contra<Contra<Mid>> _) +
+      b(r is Contra<Contra<Top>> _) +
+      b(r is Contra<Contra<LeafB>> _);
+
+  // Triple variance: Cov<Contra<Cov<T>>> is CONTRAVARIANT in T!
+  // So Cov<Contra<Cov<Top>>> <: Cov<Contra<Cov<Mid>>> <: Cov<Contra<Cov<LeafA>>>
+  tA: Root = Cov(Contra<Cov<LeafA>>("a"));
+  tM: Root = Cov(Contra<Cov<Mid>>("m"));
+  tT: Root = Cov(Contra<Cov<Top>>("t"));
+
+  checkTriple = (r: Root) ->
+    b(r is Cov<Contra<Cov<Top>>> _) +
+      b(r is Cov<Contra<Cov<Mid>>> _) +
+      b(r is Cov<Contra<Cov<LeafA>>> _) +
+      b(r is Cov<Contra<Cov<LeafB>>> _);
+
+  // Bi<+A, -B> nested in Bi<+C, -D>:
+  // Bi<Cov<LeafA>, Contra<LeafA>> <: Bi<Cov<Mid>, Contra<Mid>> <: Bi<Cov<Top>, Contra<Top>>
+  // (because Contra<LeafA> is a supertype of Contra<Mid>, wait:
+  //  in 2nd arg (-B), super <: sub => Contra<Top> <: Contra<Mid> <: Contra<LeafA>
+  //  so Bi<Cov<LeafA>, Contra<LeafA>> <: Bi<Cov<Top>, Contra<Top>>!)
+  biLeaf: Root = Bi<Cov<LeafA>, Contra<LeafA>>(Cov(LeafA("a")), "bl");
+  biMid: Root = Bi<Cov<Mid>, Contra<Mid>>(Cov(LeafA("m")), "bm");
+  biTop: Root = Bi<Cov<Top>, Contra<Top>>(Cov(LeafA("t")), "bt");
+
+  checkBi = (r: Root) ->
+    b(r is Bi<Cov<LeafA>, Contra<LeafA>> _) +
+      b(r is Bi<Cov<Mid>, Contra<Mid>> _) +
+      b(r is Bi<Cov<Top>, Contra<Top>> _);
+
+  // Invariant vs Covariant: Inv<Cov<LeafA>> is NOT Inv<Cov<Mid>>
+  icA: Root = Inv(Cov(LeafA("a")));
+  ciA: Root = Cov(Inv(LeafA("a")));
+  invStr =
+    b(icA is Inv<Cov<LeafA>> _) +
+    b(icA is Inv<Cov<Mid>> _) +
+    b(ciA is Cov<Inv<LeafA>> _) +
+    b(ciA is Cov<Inv<Mid>> _);
+
+  `cc=${checkCC(ccA)},${checkCC(ccM)},${checkCC(ccT)},${checkCC(ccB)} ` +
+    `tri=${checkTriple(tT)},${checkTriple(tM)},${checkTriple(tA)} ` +
+    `bi=${checkBi(biLeaf)},${checkBi(biMid)},${checkBi(biTop)} ` +
+    `inv=${invStr}`
+}
+
+// Suite 2: Twisted inheritance (Swap, Diag, Flip, Drop, 4-level mixed, Diamond)
+fun testTwistedInheritance(): String {
+  a = LeafA("a");
+  lb = LeafB(7);
+  alt = Alt("x");
+
+  // Permutation: Swap<A, B> extends PairBase<B, A>
+  p1: PairBase<Top, Top> = Swap(alt, a); // PairBase<LeafA, Alt>
+  p2: PairBase<Top, Top> = Swap(a, lb); // PairBase<LeafB, LeafA>
+  p3: PairBase<Top, Top> = Diag(a); // PairBase<LeafA, LeafA>
+
+  matchPair = (p: PairBase<Top, Top>) ->
+    p match {
+    | Diag<LeafA>(LeafA(n)) -> "diagA:" + n
+    | Swap<Alt, LeafA>(Alt(t), LeafA(n)) -> `swapAltA:${t}:${n}`
+    | PairBase<LeafB, LeafA> _ -> "pairBA"
+    | PairBase<Mid, Top> _ -> "pairMT"
+    | _ -> "other"
+    };
+
+  // Variance flip: Flip<+B, -A> extends FuncBase<A, B>
+  // Flip<LeafA, Top> <: FuncBase<Top, LeafA> <: FuncBase<LeafA, Top>
+  f1: FuncBase<LeafA, Top> = Flip<LeafA, Top>("f1");
+  f2: FuncBase<LeafA, Top> = Flip<LeafB, Mid>("f2");
+  flipStr =
+    b(f1 is Flip<LeafA, Top> _) +
+    b(f1 is Flip<Mid, LeafA> _) +
+    b(f1 is FuncBase<Top, LeafA> _) +
+    b(f2 is Flip<LeafA, Top> _) +
+    b(f2 is FuncBase<Mid, LeafB> _);
+
+  // Phantom drop: Drop<+T, +U> extends SingleBase<T>
+  d1: SingleBase<Top> = Drop<LeafA, Int>(a);
+  d2: SingleBase<Top> = Drop<LeafA, String>(a);
+  dropStr =
+    b(d1 is Drop<LeafA, Int> _) +
+    b(d1 is Drop<LeafA, String> _) +
+    b(d1 is Drop<Mid, Int> _) +
+    b(d2 is Drop<LeafA, String> _) +
+    b(d2 is Drop<LeafA, Int> _);
+
+  // 4-level named inheritance + mixed positional/named generic class
+  m1: Root = L3{tag => "hi", x => a, flag => true, extra => 10};
+  m2: Root = L3{tag => "lo", x => lb, flag => false, extra => 20};
+  m3: Root = MixBox(a){tag => "mx", extra => 30};
+  m4: Root = MixBox{tag => "my", extra => 40}(lb);
+  matchL = (r: Root) ->
+    r match {
+    | L3<LeafA>{tag, x => LeafA(n), flag, extra} if (flag) ->
+      `l3a:${tag}:${n}:${extra}`
+    | L2<LeafB>{tag, x => LeafB(c)} -> `l2b:${tag}:${c}`
+    | L1<Mid>{tag, x => m} -> `l1m:${tag}:${m.id()}`
+    | MixBox<LeafA>(LeafA(n)){tag, extra} -> `mxa:${tag}:${n}:${extra}`
+    | MixBox<LeafB>{tag}(LeafB(c)) -> `mxb:${tag}:${c}`
+    | _ -> "lother"
+    };
+
+  // Generic diamond
+  dia: DTop<Top> = DBottom(a);
+  dl: DLeft<Top> = DBottom(lb);
+  diaStr =
+    (dia match {
+    | DRight<LeafA> _ -> "drA"
+    | _ -> "no"
+    }) +
+    "," +
+    (dl match {
+    | DBottom<LeafB>(LeafB(c)) -> "dbB:" + c
+    | _ -> "no"
+    });
+
+  `pair=${matchPair(p1)},${matchPair(p2)},${matchPair(p3)} ` +
+    `flip=${flipStr} drop=${dropStr} ` +
+    `lvl=${matchL(m1)},${matchL(m2)},${matchL(m3)},${matchL(m4)} dia=${diaStr}`
+}
+
+// Suite 3: Mutability & closures matrix
+fun testMutabilityAndClosures(): String {
+  fc = MCell(10);
+  mc = mutable MCell(20);
+  roFc: readonly MCell<Int> = fc;
+  roMc: readonly MCell<Int> = mc;
+
+  // Matrix on MBase (readonly, mutable, frozen)
+  rFrzCov: readonly MBase = MCov(fc);
+  rMutCov: readonly MBase = mutable MCov(mc);
+  rRoCov: readonly MBase = mutable MCov<readonly MCell<Int>>(mc);
+
+  matCov = (r: readonly MBase) ->
+    b(r is MCov<MCell<Int>> _) +
+      b(r is MCov<mutable MCell<Int>> _) +
+      b(r is MCov<readonly MCell<Int>> _);
+
+  // Invariant mutable cell
+  rFrzInv: readonly MBase = MInv(fc);
+  rMutInv: readonly MBase = mutable MInv(mc);
+  matInv = (r: readonly MBase) ->
+    b(r is MInv<MCell<Int>> _) +
+      b(r is MInv<mutable MCell<Int>> _) +
+      b(r is MInv<readonly MCell<Int>> _);
+
+  // Nested Option of mutable cells
+  oFrz: ??MCell<Int> = Some(Some(fc));
+  oMut: ??mutable MCell<Int> = Some(Some(mc));
+  optMutStr =
+    b(downcast<??MCell<Int>, Some<Some<mutable MCell<Int>>>>(oFrz).isSome()) +
+    b(downcast<??mutable MCell<Int>, Some<Some<MCell<Int>>>>(oMut).isSome()) +
+    b(downcast<??MCell<Int>, Some<Some<readonly MCell<Int>>>>(oFrz).isSome()) +
+    b(downcast<readonly MCell<Int>, mutable MCell<Int>>(roFc).isSome()) +
+    b(downcast<readonly MCell<Int>, MCell<Int>>(roMc).isSome());
+
+  // Closures of arities 0, 1, 2 + contravariant closure wrapper + Option<closure>
+  f0Pure: () ~> Int = () ~> 7;
+  f0Mut: () -> Int = () -> 8;
+  f2Pure: (Int, String) ~> Int = (n, s) ~> n + s.length();
+  f2Mut: (Int, String) -> Int = (n, s) -> n * 2 + s.length();
+
+  b0Pure: readonly MBase = MCov(f0Pure);
+  b2Pure: readonly MBase = MCov(f2Pure);
+  b2Mut: readonly MBase = mutable MCov(f2Mut);
+  cPureAsMut: Cov<(Int, String) -> Int> = Cov(f2Pure);
+  optClos: ?((Int, String) -> Int) = Some((f2Pure : (Int, String) -> Int));
+  optClosMut: ?((Int, String) -> Int) = Some(f2Mut);
+
+  // Contravariant closure wrapper: Contra<Int -> Int> <: Contra<Int ~> Int>
+  ccClosMut: Contra<Int ~> Int> = Contra<Int -> Int>("mut");
+  ccClosPure: Contra<Int ~> Int> = Contra<Int ~> Int>("pure");
+
+  closStr =
+    b(b0Pure is MCov<() -> Int> _) +
+    b(b0Pure is MCov<() ~> Int> _) +
+    b(b2Pure is MCov<(Int, String) -> Int> _) +
+    b(b2Mut is MCov<(Int, String) ~> Int> _) +
+    b(cPureAsMut is Cov<(Int, String) ~> Int> _) +
+    b(downcast<?((Int, String) -> Int), Some<(Int, String) ~> Int>>(optClos).isSome()) +
+    b(downcast<?((Int, String) -> Int), Some<(Int, String) ~> Int>>(optClosMut).isSome()) +
+    b(ccClosMut is Contra<Int -> Int> _) +
+    b(ccClosPure is Contra<Int -> Int> _) +
+    b(downcast<() ~> Int, () -> Int>(f0Pure).isSome()) +
+    b(downcast<() -> Int, () ~> Int>(f0Mut).isSome());
+
+  `cov=${matCov(rFrzCov)},${matCov(rMutCov)},${matCov(rRoCov)} ` +
+    `inv=${matInv(rFrzInv)},${matInv(rMutInv)} ` +
+    `optm=${optMutStr} clos=${closStr}`
+}
+
+// Suite 4: 3-level nested Option, Result, nested Arrays
+fun testDeepContainers(): String {
+  a = LeafA("x");
+  lb = LeafB(3);
+
+  // 3-level Option: ???Top
+  matchOpt3 = (x: ???Top) ->
+    x match {
+    | Some<Some<Some<LeafA>>>(Some(Some(LeafA(n)))) -> "sssA:" + n
+    | Some<Some<None<LeafA>>> _ -> "ssN"
+    | Some<Some<Option<LeafA>>> _ -> "ssOptA"
+    | Some<None<Option<LeafA>>> _ -> "sN"
+    | Some<Some<Some<Mid>>>(Some(Some(m))) -> "sssM:" + m.id()
+    | Option<Option<Option<LeafA>>> _ -> "opt3A"
+    | _ -> "other"
+    };
+
+  o3a = matchOpt3(Some(Some(Some(a))));
+  o3b = matchOpt3(Some(Some(Some(lb))));
+  o3sn = matchOpt3(Some(Some((None() : ?Top))));
+  o3n = matchOpt3(Some((None() : ??Top)));
+  o3none = matchOpt3(None());
+
+  // Mixed FlagOption / SentinelOption nested downcast (must not crash!)
+  oii: ??Int = Some(Some(5));
+  oin: ??Int = Some((None() : ?Int));
+  on: ??Int = None();
+  optCross =
+    b(downcast<??Int, Some<Some<Int>>>(oii).isSome()) +
+    b(downcast<??Int, ??String>(oii).isSome()) +
+    b(downcast<??Int, ??String>(oin).isSome()) +
+    b(downcast<??Int, ??String>(on).isSome()) +
+    b(downcast<??Int, Some<None<Int>>>(oin).isSome()) +
+    b(downcast<??Int, Some<None<String>>>(oin).isSome());
+
+  // Result<Cov<Top>, GenExn<Top>>
+  r1: Result<Cov<Top>, GenExn<Top>> = Success(Cov(a));
+  r2: Result<Cov<Top>, GenExn<Top>> = Failure(GenExn(lb));
+  r3: Result<Cov<Top>, GenExn<Top>> = Success(Cov(Alt("z")));
+  matchRes = (r: Result<Cov<Top>, GenExn<Top>>) ->
+    r match {
+    | Success<Cov<LeafA>, GenExn<Top>>(Cov(LeafA(n))) -> "okA:" + n
+    | Failure<Cov<Top>, GenExn<LeafB>>(GenExn(LeafB(c))) -> "errB:" + c
+    | Success(Cov(t)) -> "ok:" + t.id()
+    | Failure(GenExn(t)) -> "err:" + t.id()
+    };
+
+  // Nested Arrays
+  aaA: Array<Array<Top>> = Array[Array[a]];
+  aaB: Array<Array<Top>> = Array[Array[lb]];
+  aoA: Array<?Top> = Array[Some(a)];
+  arrStr =
+    b(aaA is Array<Array<LeafA>> _) +
+    b(aaA is Array<Array<LeafB>> _) +
+    b(aaB is Array<Array<Mid>> _) +
+    b(aoA is Array<?LeafA> _) +
+    b(aoA is Array<?LeafB> _);
+
+  `opt3=${o3a},${o3b},${o3sn},${o3n},${o3none} ` +
+    `optx=${optCross} ` +
+    `res=${matchRes(r1)},${matchRes(r2)},${matchRes(r3)} ` +
+    `arr=${arrStr}`
+}
+
+// Suite 5: Control flow — side-effecting guards, generators, loops, recursion,
+//          nested try/catch/finally, generic method in generic class, trait macro
+fun genClassify(items: Array<Root>): mutable Iterator<String> {
+  for (item in items) {
+    item match {
+    | Cov<LeafA>(LeafA(n)) if (n == "stop") -> yield break
+    | Cov<LeafA>(LeafA(n)) -> yield "A:" + n
+    | Cov<Mid>(m) -> yield "M:" + m.id()
+    | Cov<Int>(k) -> yield "I:" + k
+    | _ -> yield "?"
+    }
+  }
+}
+
+fun ping<A, B>(steps: Int, x: Root): String {
+  if (steps <= 0) {
+    x match {
+    | Cov<A> _ -> "pingA"
+    | Cov<B> _ -> "pingB"
+    | _ -> "pingMiss"
+    }
+  } else {
+    pong<B, A>(steps - 1, x)
+  }
+}
+
+fun pong<A, B>(steps: Int, x: Root): String {
+  if (steps <= 0) {
+    x match {
+    | Cov<A> _ -> "pongA"
+    | Cov<B> _ -> "pongB"
+    | _ -> "pongMiss"
+    }
+  } else {
+    ping<B, A>(steps - 1, x)
+  }
+}
+
+fun nestedExnRethrow<T: frozen>(payload: T): String {
+  log = mutable Vector<String>[];
+  try {
+    try {
+      throw GenExn(payload)
+    } catch {
+    | GenExn<Cov<LeafA>>(Cov(LeafA(n))) ->
+      log.push("innerA:" + n);
+      throw GenExn(payload)
+    | exn ->
+      log.push("innerPass");
+      throw exn
+    } finally {
+      log.push("fin1")
+    }
+  } catch {
+  | GenExn<Cov<Mid>>(Cov(m)) -> log.push("outerM:" + m.id())
+  | GenExn<Cov<Int>>(Cov(k)) -> log.push("outerI:" + k)
+  | _ -> log.push("outerOther")
+  } finally {
+    log.push("fin2")
+  };
+  log.join(">")
+}
+
+fun testControlFlow(): String {
+  a = LeafA("ok");
+  lb = LeafB(4);
+
+  // Multi-column 3-tuple with overlapping guards & fallthrough
+  match3 = (x: Root, y: Root, k: Int) ->
+    (x, y, k) match {
+    | (Cov<LeafA> _, Cov<Int>(n), m) if (n + m > 100) -> "arm1"
+    | (Cov<LeafA> _, Cov<Int>(n), m) if (n + m > 10) -> "arm2"
+    | (Cov<Mid> _, Cov<Int>(n), m) if (n + m > 0) -> "arm3"
+    | _ -> "arm4"
+    };
+  g1 = match3(Cov(a), Cov(8), 5);
+  g2 = match3(Cov(a), Cov(1), 2);
+  g3 = match3(Cov(a), Cov(0), 0);
+  guardLog = g3;
+
+  // Generator with yield + yield break
+  genOut = genClassify(
+    Array<Root>[(Cov(a) : Root), Cov(lb), Cov(99), Cov(LeafA("stop")), Cov(1)],
+  )
+    .collect(Array)
+    .join(",");
+
+  // Loop with continue + break inside generic match
+  loopAcc = mutable Vector<String>[];
+  for (
+    item in Array<Root>[(Cov(1) : Root), Cov(a), Cov(lb), Cov("end"), Cov(2)]
+  ) {
+    item match {
+    | Cov<Int>(n) ->
+      loopAcc.push("i" + n);
+      continue
+    | Cov<LeafA>(LeafA(s)) -> loopAcc.push("a" + s)
+    | Cov<String> _ -> break void
+    | _ -> loopAcc.push("x")
+    };
+    loopAcc.push("post")
+  };
+  loopOut = loopAcc.join(",");
+
+  // Mutually recursive generic functions swapping type parameters
+  rec1 = ping<LeafA, Int>(2, Cov(a));
+  rec2 = ping<LeafA, Int>(1, Cov(5));
+  rec3 = ping<LeafA, Int>(3, Cov(lb));
+
+  // Generic method in generic class
+  pm = PairMatcher<LeafA>("pm");
+  pmOut =
+    pm.check<Int>(Cov(a), Cov(1)) +
+    "," +
+    pm.check<Int>(Cov(a), Cov("s")) +
+    "," +
+    pm.check<Int>(Cov(lb), Cov(1)) +
+    "," +
+    pm.check<Int>(Cov(lb), Cov("s"));
+
+  // Nested try/catch/finally with rethrow
+  ex1 = nestedExnRethrow(Cov(a));
+  ex2 = nestedExnRethrow(Cov(42));
+
+  // Trait macro `this _` across sibling generic classes
+  ma = MacroBoxA(a);
+  maM: MacroBoxA<Mid> = MacroBoxA(a);
+  mb = MacroBoxB(a);
+  macStr =
+    b(ma.sameTypeAs(ma)) +
+    b(ma.sameTypeAs(mb)) +
+    b(maM.sameTypeAs(ma)) +
+    b(ma.sameTypeAs(MacroBoxA(lb)));
+
+  `g=${g1},${g2}[${guardLog}] gen=[${genOut}] loop=[${loopOut}] ` +
+    `rec=${rec1},${rec2},${rec3} pm=[${pmOut}] ` +
+    `ex1=${ex1} ex2=${ex2} mac=${macStr}`
+}
+
+// Suite 6: Metaclasses variance + typeName<T>() direct == parametric parity
+fun testMetaclassesAndTypeNames(): String {
+  fa: Concrete<Factory<Top>> = LeafAFactory;
+  fb: Concrete<Factory<Top>> = LeafBFactory;
+
+  metaStr =
+    b(fa is Concrete<Factory<LeafA>> _) +
+    b(fa is Concrete<Factory<Mid>> _) +
+    b(fa is Concrete<Factory<LeafB>> _) +
+    b(fb is Concrete<Factory<LeafB>> _) +
+    b(fb is Concrete<Factory<LeafA>> _);
+
+  parities = Array[
+    parity<Int>(typeName<Int>()),
+    parity<void>(typeName<void>()),
+    parity<??LeafA>(typeName<??LeafA>()),
+    parity<Some<Cov<LeafA>>>(typeName<Some<Cov<LeafA>>>()),
+    parity<None<Int>>(typeName<None<Int>>()),
+    parity<Concrete<Factory<LeafA>>>(typeName<Concrete<Factory<LeafA>>>()),
+    parity<Concrete<?Int>>(typeName<Concrete<?Int>>()),
+    parity<Class<Int>>(typeName<Class<Int>>()),
+    parity<Class<Factory<LeafA>>>(typeName<Class<Factory<LeafA>>>()),
+    parity<Base<Factory<LeafA>>>(typeName<Base<Factory<LeafA>>>()),
+    parity<Cov<Contra<Cov<LeafA>>>>(typeName<Cov<Contra<Cov<LeafA>>>>()),
+    parity<(LeafA, ?Int)>(typeName<(LeafA, ?Int)>()),
+    parity<Result<LeafA, Int>>(typeName<Result<LeafA, Int>>()),
+    parity<Array<Cov<LeafB>>>(typeName<Array<Cov<LeafB>>>()),
+  ];
+  allOk = parities.all(s -> s == "ok");
+  detail = if (allOk) "all-14-ok" else parities.join(",");
+
+  `meta=${metaStr} tn=${detail}`
+}
+
+fun main(): void {
+  print_string("1: " + testDeepVariance());
+  print_string("2: " + testTwistedInheritance());
+  print_string("3: " + testMutabilityAndClosures());
+  print_string("4: " + testDeepContainers());
+  print_string("5: " + testControlFlow());
+  print_string("6: " + testMetaclassesAndTypeNames())
+}
+
+module end;
