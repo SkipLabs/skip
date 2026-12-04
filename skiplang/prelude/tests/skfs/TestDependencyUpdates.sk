@@ -897,7 +897,9 @@ fun testPendingReadsKeepCanonicalRepresentativeAcrossFlush(): void {
   };
 
   // Case 3: end-to-end parallelMap reading through reader.readContext() while
-  // an equal path is already recorded in deps.
+  // an equal path is already recorded in deps. Using 260 rows spans two
+  // batches so prepareRow at key 256 observes canonicalPath while batch 1's
+  // deferred reads are still pending.
   pctx = SKStore.Context::mcreate{canonicalReadPaths => true};
   extraName = SKStore.DirName::create("/pending-alias/extra/");
   extra = pctx.mkdir(
@@ -912,9 +914,10 @@ fun testPendingReadsKeepCanonicalRepresentativeAcrossFlush(): void {
     SKStore.IID::keyType,
     SKStore.IntFile::type,
     srcName,
-    Array::fillBy(8, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    Array::fillBy(260, i -> (SKStore.IID(i), SKStore.IntFile(i))),
   );
   existingPath = SKStore.Path::create(extraName, DependencyAlias(7, 10));
+  parQuery = SKStore.Path::create(extraName, DependencyAlias(7, 99));
   pctx.updateNewDeps(
     SKStore.TArrowKey::create{
       parentName => srcName,
@@ -936,12 +939,28 @@ fun testPendingReadsKeepCanonicalRepresentativeAcrossFlush(): void {
     },
     None(),
     2,
+    _ ~> true,
+    None(),
+    Some((ctx, key, vals) ~> {
+      if (key.value == 256) {
+        ctx.setGlobal(
+          "CANON_PAR_PENDING_OK",
+          SKStore.BoolFile(
+            Runtime.phys_eq(ctx.canonicalPath(parQuery), existingPath),
+          ),
+        )
+      };
+      vals
+    }),
   );
   pctx.update();
-  parQuery = SKStore.Path::create(extraName, DependencyAlias(7, 99));
+  T.expectTrue(
+    SKStore.BoolFile::type(pctx.getGlobal("CANON_PAR_PENDING_OK").fromSome())
+      .value,
+  );
   T.expectTrue(Runtime.phys_eq(pctx.canonicalPath(parQuery), existingPath));
   parReads = pctx.maybeGetReads(srcName, outName);
-  T.expectEq(parReads.size(), 8);
+  T.expectEq(parReads.size(), 260);
   for (paths in parReads.values()) {
     found = paths.find(p -> p.compare(parQuery) == EQ()).fromSome();
     T.expectTrue(Runtime.phys_eq(found, existingPath))

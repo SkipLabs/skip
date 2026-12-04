@@ -204,7 +204,19 @@ fun testDeferredReadsWithFilteredAndLazyReads(): void {
   // lazy[3] reads values[3] directly, so lazy[3] and row 3 must invalidate.
   values.writeArray(context, SKStore.IID(3), Array[SKStore.IntFile(70)]);
   context.update();
-  T.expectEq(read(3), 20071)
+  T.expectEq(read(3), 20071);
+
+  // Removing the child directory cleans up all deferred filtered reads.
+  T.expectEq(
+    context.dependencyRetentionCounts().maybeGet(valuesName).fromSome().i2,
+    10,
+  );
+  context.removeDir(outName);
+  T.expectEq(
+    context.dependencyRetentionCounts().maybeGet(valuesName).default((0, 0, 0))
+      .i2,
+    0,
+  )
 }
 
 @test

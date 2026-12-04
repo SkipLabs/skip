@@ -192,7 +192,11 @@ fun testPointReadsWithEmptyFixedRowsTombsAndPurge(): void {
   check(single, 9, Array[]);
   check(multi, 0, Array[3, 6]);
 
-  // Reads after purge() and subsequent masking updates.
+  // Reads after purge() (with addToPurge so deltas and tombs compact into
+  // fixedData) and subsequent masking updates.
+  context.addToPurge(valuesName);
+  context.addToPurge(singleName);
+  context.addToPurge(multiName);
   context.purge();
   check(single, 0, Array[]);
   check(single, 4, Array[]);
@@ -204,8 +208,70 @@ fun testPointReadsWithEmptyFixedRowsTombsAndPurge(): void {
   values.writeArray(context, SKStore.IID(5), Array[]);
   context.update();
   check(multi, 2, Array[2, 8]);
+  context.addToPurge(multiName);
   context.purge();
-  check(multi, 2, Array[2, 8])
+  check(multi, 2, Array[2, 8]);
+
+  // Multi-parent directory with genuine empty fixed rows (via mkdirMulti).
+  in1 = context.mkdirMulti(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/point-reads-edge/in1/"),
+    Array[
+      (SKStore.IID(0), Array[]),
+      (SKStore.IID(1), Array[SKStore.IntFile(10)]),
+      (SKStore.IID(2), Array[SKStore.IntFile(20), SKStore.IntFile(21)]),
+    ],
+  );
+  in2 = context.mkdirMulti(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/point-reads-edge/in2/"),
+    Array[
+      (SKStore.IID(0), Array[]),
+      (SKStore.IID(1), Array[]),
+      (SKStore.IID(2), Array[SKStore.IntFile(22)]),
+    ],
+  );
+  mpOutName = SKStore.DirName::create("/point-reads-edge/mp-out/");
+  mpOut = SKStore.EHandle::multiMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    Array[
+      (
+        in1,
+        (
+          (_ctx, writer, key, vals) ~> writer.setArray(key, vals.toArray()),
+          None(),
+        ),
+      ),
+      (
+        in2,
+        (
+          (_ctx, writer, key, vals) ~> writer.setArray(key, vals.toArray()),
+          None(),
+        ),
+      ),
+    ],
+    mpOutName,
+  );
+  check(mpOut, 0, Array[]);
+  check(mpOut, 1, Array[10]);
+  check(
+    mpOut,
+    2,
+    if (in1.dirName < in2.dirName) Array[20, 21, 22] else Array[22, 20, 21],
+  );
+  in1.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(11)]);
+  in1.writeArray(context, SKStore.IID(2), Array[]);
+  context.update();
+  check(mpOut, 1, Array[11]);
+  check(mpOut, 2, Array[22]);
+  context.addToPurge(mpOutName);
+  context.purge();
+  check(mpOut, 1, Array[11]);
+  check(mpOut, 2, Array[22])
 }
 
 module end;
