@@ -333,4 +333,65 @@ fun testDeferredReadsWithSubDirMkdirDuringInit(): void {
   T.expectEq(sub3.unsafeGet(context, SKStore.IID(0)).value, 9)
 }
 
+private class DeferredInitFailure() extends Exception {
+  fun getMessage(): String {
+    "deferred init failure"
+  }
+}
+
+@test
+fun testDeferredInitExceptionKeepsContextHealthy(): void {
+  valuesName = SKStore.DirName::create("/deferred-exn/values/");
+  rowsName = SKStore.DirName::create("/deferred-exn/rows/");
+  failedName = SKStore.DirName::create("/deferred-exn/failed/");
+  recoveredName = SKStore.DirName::create("/deferred-exn/recovered/");
+  context = SKStore.Context::mcreate{};
+  values = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    valuesName,
+    Array::fillBy(8, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+  );
+  rows = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    rowsName,
+    Array::fillBy(8, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+  );
+  caught = false;
+  try {
+    _ = rows.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      context,
+      failedName,
+      (ctx, writer, key, _vals) ~> {
+        v = values.get(ctx, key).value;
+        if (key.value == 4) throw DeferredInitFailure();
+        writer.set(key, SKStore.IntFile(v))
+      },
+    )
+  } catch {
+  | DeferredInitFailure() -> !caught = true
+  | exn -> throw exn
+  };
+  T.expectTrue(caught);
+  T.expectTrue(context.currentArrow().isNone());
+  T.expectTrue(context.maybeGetReads(rowsName, failedName).isEmpty());
+
+  recovered = rows.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    recoveredName,
+    (ctx, writer, key, _vals) ~>
+      writer.set(key, SKStore.IntFile(values.get(ctx, key).value * 2))
+    ,
+  );
+  T.expectEq(recovered.unsafeGet(context, SKStore.IID(4)).value, 8);
+  values.writeArray(context, SKStore.IID(4), Array[SKStore.IntFile(21)]);
+  context.update();
+  T.expectEq(recovered.unsafeGet(context, SKStore.IID(4)).value, 42)
+}
+
 module end;

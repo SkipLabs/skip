@@ -2853,23 +2853,12 @@ class TEagerDir extends EagerDir, TDir {
       timeStack = TimeStack::create(context, time);
 
       if (!unsafeSkipInit && parents.size() > 0) {
-        for (parentName => parentData in parents) {
-          for (p in parentData) {
-            parent = context.unsafeGetEagerDir(parentName);
-            p.ranges match {
-            | None() ->
-              static::mapData(
-                context,
-                oldVec,
-                parent,
-                childName,
-                timeStack,
-                p.mapper,
-                acc,
-                None(),
-              )
-            | Some(ranges) ->
-              for (range in ranges) {
+        try {
+          for (parentName => parentData in parents) {
+            for (p in parentData) {
+              parent = context.unsafeGetEagerDir(parentName);
+              p.ranges match {
+              | None() ->
                 static::mapData(
                   context,
                   oldVec,
@@ -2878,11 +2867,28 @@ class TEagerDir extends EagerDir, TDir {
                   timeStack,
                   p.mapper,
                   acc,
-                  Some(range),
-                );
+                  None(),
+                )
+              | Some(ranges) ->
+                for (range in ranges) {
+                  static::mapData(
+                    context,
+                    oldVec,
+                    parent,
+                    childName,
+                    timeStack,
+                    p.mapper,
+                    acc,
+                    Some(range),
+                  );
+                }
               }
             }
           }
+        } catch {
+        | exn ->
+          context.flushDeps();
+          throw exn
         };
         context.flushDepsAfterInitialization()
       };
