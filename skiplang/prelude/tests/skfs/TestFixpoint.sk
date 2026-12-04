@@ -980,6 +980,68 @@ fun testBoolFixpointConjunctionsAndCycles(): void {
   )
 }
 
+// The cold build evaluates keys in regions of `collectThresholdBytes`: a
+// threshold of 1 byte gives every evaluation its own region, 0 none. Both
+// must publish the reference fixpoint and register the dependencies that
+// later updates follow.
+@test
+fun testBoolFixpointColdBuildRegions(): void {
+  formulas = mutable Map<Int, BoolFormulaFile>[];
+  for (i in Range(0, 200)) {
+    clauses = if (i % 10 == 0) {
+      Array[]
+    } else if (i % 3 == 0) {
+      // Conjunction of an earlier key and a later one.
+      Array[Array[i - 1, (i + 7) % 200]]
+    } else {
+      Array[Array[i - 1], Array[(i * 7) % 200]]
+    };
+    formulas.set(i, BoolFormulaFile(i % 40 == 0, clauses))
+  };
+  for (threshold in Array[0, 1, 4096]) {
+    ctx = SKStore.Context::mcreate{};
+    domain = ctx.mkdir(
+      SKStore.IID::keyType,
+      BoolFormulaFile::type,
+      SKStore.DirName::create("/bf_regions_dom/"),
+      formulas.items().map(p -> (SKStore.IID(p.i0), p.i1)).collect(Array),
+    );
+    fp = SKStore.FixpointDir::createBool(
+      SKStore.IID::keyType,
+      ctx,
+      domain,
+      SKStore.DirName::create("/bf_regions_out/"),
+      (c, k, isTrue) ~> {
+        // Scratch that a region reclaims.
+        scratch = Array::fillBy(64, i -> `${k.value}:${i}`);
+        f = domain.get(c, k);
+        !scratch.isEmpty() &&
+          (f.baseTrue ||
+            f.clauses.any(clause ->
+              clause.all(dep -> isTrue(SKStore.IID(dep)))
+            ))
+      },
+      false,
+      threshold,
+    );
+    T.expectEq(
+      snapshotBoolSet(ctx, fp),
+      referenceBoolFixpoint(formulas),
+      `cold build with threshold ${threshold}`,
+    );
+    // Seeding key 5 must follow the dependencies registered by the cold build.
+    seeded = formulas.clone();
+    seeded.set(5, BoolFormulaFile(true, Array[]));
+    domain.writeArray(ctx, SKStore.IID(5), Array[seeded[5]]);
+    ctx.update();
+    T.expectEq(
+      snapshotBoolSet(ctx, fp),
+      referenceBoolFixpoint(seeded),
+      `update after cold build with threshold ${threshold}`,
+    )
+  }
+}
+
 @test
 fun testBoolFixpointChainedAllocPattern(): void {
   // Mirrors BackendAlloc's two chained boolean fixpoints:
