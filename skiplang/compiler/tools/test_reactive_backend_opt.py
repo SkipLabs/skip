@@ -10,12 +10,9 @@ import test_reactive_backend as base
     os.environ.get("SKC_COMPILER_BIN") and os.environ.get("SKC_SYSROOT_DIR"),
     "Set SKC_COMPILER_BIN and SKC_SYSROOT_DIR",
 )
-class ReactiveBackendOptTests(base.ReactiveBackendTests):
-    def test_reactive_codegen_o0_and_cli(self):
-        pass
-
+class ReactiveBackendOptTests(unittest.TestCase):
     def test_reactive_codegen_o2(self):
-        self.run_mode("o2")
+        base.run_reactive_codegen(self, "o2")
 
 
 if __name__ == "__main__":

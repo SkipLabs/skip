@@ -56,7 +56,9 @@ class ReactiveIncrementalTests(unittest.TestCase):
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if expect_ok:
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                res.returncode, 0, f"{res.stdout}\n{res.stderr}".strip()
+            )
         else:
             self.assertNotEqual(res.returncode, 0, "expected compile failure")
         return res
@@ -508,6 +510,94 @@ class ReactiveIncrementalTests(unittest.TestCase):
         self.assertEqual(self.run_binary(), "38")
         ll2 = "\n".join(p.read_text() for p in objs_dir.glob("edge-*.ll"))
         self.assertIn("line: 15,", ll2)
+
+    def test_stale_object_recompiled_after_failed_build_and_revert(self):
+        # Build A succeeds, build B compiles helper.o for B then fails at link
+        # (before committing state.db), then source reverts to A: build C must
+        # detect the mismatched `.o.stamp` and recompile helper.o instead of
+        # linking stale B code.
+        helper = self.write("helper.sk", 'fun msg(): String { "version-A" }\n')
+        main = self.write(
+            "main.sk", "untracked fun main(): void { print_raw(msg()) }\n"
+        )
+        self.build([helper, main], ["-O0"])
+        self.assertEqual(self.run_binary(), "version-A")
+
+        self.write("helper.sk", 'fun msg(): String { "version-B" }\n')
+        self.write(
+            "main.sk",
+            (
+                '@cpp_extern("nonexistent_link_symbol_review_2008")\n'
+                "@no_alloc\n"
+                "native fun missing_link_sym(): void;\n"
+                "untracked fun main(): void {\n"
+                "  missing_link_sym();\n"
+                "  print_raw(msg())\n"
+                "}\n"
+            ),
+        )
+        self.build([helper, main], ["-O0"], expect_ok=False)
+
+        self.write("helper.sk", 'fun msg(): String { "version-A" }\n')
+        self.write(
+            "main.sk", "untracked fun main(): void { print_raw(msg()) }\n"
+        )
+        self.build([helper, main], ["-O0"])
+        self.assertEqual(self.run_binary(), "version-A")
+
+    def test_multi_function_edit_only_recompiles_touched_unit(self):
+        # Incremental performance guard: editing two non-root functions in one
+        # unit must keep every untouched unit's `.o` file untouched (no
+        # cascading invalidation or unnecessary recompilation).
+        untouched = []
+        for i in range(6):
+            untouched.append(
+                self.write(
+                    f"mod_{i}.sk",
+                    f"fun mod_{i}(x: Int): Int {{ x + {i + 1} }}\n",
+                )
+            )
+        edited = self.write(
+            "edited.sk",
+            (
+                "fun partA(x: Int): Int { x + 10 }\n"
+                "fun partB(x: Int): Int { x + 20 }\n"
+            ),
+        )
+        calls = " + ".join(f"mod_{i}(1)" for i in range(6))
+        main = self.write(
+            "main.sk",
+            (
+                "untracked fun main(): void {\n"
+                f"  print_raw(({calls} + partA(1) + partB(1)).toString())\n"
+                "}\n"
+            ),
+        )
+        files = untouched + [edited, main]
+        self.build(files, ["-O0"])
+        self.assertEqual(
+            self.run_binary(), str(sum(i + 2 for i in range(6)) + 32)
+        )
+
+        objs_dir = Path(str(self.binary) + ".objs")
+        before = {
+            p.name: p.stat().st_mtime_ns for p in objs_dir.glob("mod_*.o")
+        }
+        self.assertEqual(len(before), 6)
+
+        self.write(
+            "edited.sk",
+            (
+                "fun partA(x: Int): Int { x + 100 }\n"
+                "fun partB(x: Int): Int { x + 200 }\n"
+            ),
+        )
+        self.build(files, ["-O0"])
+        self.assertEqual(
+            self.run_binary(), str(sum(i + 2 for i in range(6)) + 302)
+        )
+        after = {p.name: p.stat().st_mtime_ns for p in objs_dir.glob("mod_*.o")}
+        self.assertEqual(before, after)
 
 
 if __name__ == "__main__":

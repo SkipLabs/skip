@@ -563,12 +563,11 @@ def report_run(args):
             )
             raw_spans.append(spans[-1])
         if p["kind"] == "skc":
-            # --release no longer implies the sequential pipeline; only the
-            # incremental-backend control and persistence decide.
-            sequential = "--no-incremental-backend" in p["command"] or not any(
-                a == flag or a.startswith(flag + "=")
-                for a in p["command"]
-                for flag in ["--init", "--data"]
+            # The reactive backend is the default even without --init/--data;
+            # only explicit sequential flags select the sequential pipeline.
+            sequential = (
+                "--no-incremental-backend" in p["command"]
+                or "--one-shot" in p["command"]
             )
             separate_discovery_span = False
             with open_evidence(p["stderr"]) as stream:

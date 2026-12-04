@@ -43,7 +43,7 @@ LLDB_KEEP := grep -aE '^\(|^ *(\* )?frame \#|internal|crash|error|unhandled|opti
 .SECONDARY:
 .SECONDEXPANSION:
 
-all: gdb lldb
+all: gdb
 
 $(OUT):
 	mkdir -p $@

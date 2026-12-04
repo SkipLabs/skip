@@ -11,11 +11,26 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../../.." && pwd)
 SKC=${SKC:-"$repo/skiplang/compiler/target/host/release/skc"}
 WASM_SYSROOT=${WASM_SYSROOT:-"$repo/skiplang/prelude/target/wasm32-unknown-unknown/dev/deps"}
-LLVM=${LLVM:-/usr/lib/llvm-20/bin}
+if [ -n "${LLVM:-}" ]; then
+  LLVM_DIR=$LLVM
+elif [ -n "${LLVM_BIN:-}" ]; then
+  LLVM_DIR=$LLVM_BIN
+elif [ -x /usr/lib/llvm-20/bin/opt ]; then
+  LLVM_DIR=/usr/lib/llvm-20/bin
+else
+  opt_bin=$(command -v opt || true)
+  LLVM_DIR=${opt_bin:+$(dirname "$opt_bin")}
+  LLVM_DIR=${LLVM_DIR:-/usr/lib/llvm-20/bin}
+fi
 NODE=${NODE:-$(command -v node || true)}
-out=/tmp/skc-codegen-wasm
+out=${OUT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/skc-codegen-wasm.XXXXXX")}
+cleanup_out=false
+if [ -z "${OUT_DIR:-}" ]; then
+  cleanup_out=true
+  trap 'rm -rf "$out"' EXIT
+fi
 
-export PATH="$LLVM:$PATH"
+export PATH="$LLVM_DIR:$PATH"
 unset LD_LIBRARY_PATH
 
 if [ ! -d "$WASM_SYSROOT" ] || ! ls "$WASM_SYSROOT"/libstd-*.sklib >/dev/null 2>&1; then
@@ -23,7 +38,7 @@ if [ ! -d "$WASM_SYSROOT" ] || ! ls "$WASM_SYSROOT"/libstd-*.sklib >/dev/null 2>
   exit 0
 fi
 
-rm -rf "$out" && mkdir -p "$out"
+mkdir -p "$out"
 fail=0
 
 # Expected output for run_smoke(5):
@@ -45,7 +60,7 @@ expected_initial=1691
 expected_edited=1781
 
 for opt in O0 O2; do
-  cp "$here/wasm/smoke.sk" "$out/smoke-$opt.sk"
+  cp "$here/wasm/smoke.sk.in" "$out/smoke-$opt.sk"
   wasm="$out/smoke-$opt.wasm"
   db="$out/smoke-$opt.db"
   if ! "$SKC" "-$opt" --init "$db" \
@@ -55,14 +70,17 @@ for opt in O0 O2; do
     fail=1; continue
   fi
   for ll in "$wasm.objs"/*.ll; do
-    if "$LLVM/opt" -passes=verify -disable-output "$ll" 2>&1 |
-        tee "$out/smoke-$opt.verify" | grep -q .; then
+    if ! "$LLVM_DIR/opt" -passes=verify -disable-output "$ll" > "$out/smoke-$opt.verify" 2>&1 ||
+       [ -s "$out/smoke-$opt.verify" ]; then
       echo "FAIL wasm smoke -$opt: LLVM verifier on $ll"
       fail=1; continue 2
     fi
   done
   if [ -n "$NODE" ]; then
-    got=$("$NODE" "$here/wasm/run-wasm.mjs" "$wasm" 5)
+    if ! got=$("$NODE" "$here/wasm/run-wasm.mjs" "$wasm" 5); then
+      echo "FAIL wasm smoke -$opt: node execution failed"
+      fail=1; continue
+    fi
     if [ "$got" != "$expected_initial" ]; then
       echo "FAIL wasm smoke -$opt: got $got, expected $expected_initial"
       fail=1; continue
@@ -72,7 +90,8 @@ for opt in O0 O2; do
 
   # Incremental edit: change multiplier 2 -> 3 and rebuild with --data.
   sleep 1
-  sed -i 's/vs\.first\.value \* 2/vs.first.value * 3/' "$out/smoke-$opt.sk"
+  sed 's/vs\.first\.value \* 2/vs.first.value * 3/' "$out/smoke-$opt.sk" > "$out/smoke-$opt.sk.tmp"
+  mv "$out/smoke-$opt.sk.tmp" "$out/smoke-$opt.sk"
   if ! "$SKC" "-$opt" --data "$db" \
       --target=wasm32-unknown-unknown --sysroot "$WASM_SYSROOT" \
       -o "$wasm" "$out/smoke-$opt.sk" > "$out/smoke-$opt-edit.log" 2>&1; then
@@ -80,7 +99,10 @@ for opt in O0 O2; do
     fail=1; continue
   fi
   if [ -n "$NODE" ]; then
-    got=$("$NODE" "$here/wasm/run-wasm.mjs" "$wasm" 5)
+    if ! got=$("$NODE" "$here/wasm/run-wasm.mjs" "$wasm" 5); then
+      echo "FAIL wasm smoke -$opt edit: node execution failed"
+      fail=1; continue
+    fi
     if [ "$got" != "$expected_edited" ]; then
       echo "FAIL wasm smoke -$opt edit: got $got, expected $expected_edited"
       fail=1; continue
@@ -88,5 +110,10 @@ for opt in O0 O2; do
   fi
   echo "ok   wasm smoke -$opt (incremental edit)"
 done
+
+if [ "$fail" -ne 0 ] && [ "$cleanup_out" = true ]; then
+  trap - EXIT
+  echo "Kept failing wasm test artifacts in $out" >&2
+fi
 
 exit $fail
