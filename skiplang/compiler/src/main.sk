@@ -6,7 +6,7 @@
  */
 
 fun main(): void {
-  results = Cli.Command("skc")
+  cmd = Cli.Command("skc")
     .about("Skip compiler")
     .help()
     .runtimeArgs()
@@ -41,6 +41,14 @@ fun main(): void {
         .about("Use verbose output."),
     )
     .arg(Cli.Arg::bool("debug").about("Print debug information."))
+    .arg(
+      Cli.Arg::bool("debug-info")
+        .short("g")
+        .long("debug-info")
+        .default(false)
+        .negatable()
+        .about("Emit DWARF debug info in the reactive backend."),
+    )
     .arg(
       Cli.Arg::bool("debug-skstore").about(
         "Trace SKStore dependencies and updates.",
@@ -81,67 +89,15 @@ fun main(): void {
       ),
     )
     .arg(
-      Cli.Arg::bool("collection-emission").about(
-        "Use keyed LLVM sharing and emission in incremental native builds.",
-      ),
-    )
-    .arg(
-      Cli.Arg::bool("stable-function-symbols").about(
-        "Keep distinct function symbols when using keyed LLVM emission.",
-      ),
-    )
-    .arg(
-      Cli.Arg::bool("stable-function-declarations").about(
-        "Omit body-derived attributes from incremental native declarations.",
-      ),
-    )
-    .arg(
-      Cli.Arg::bool("stable-vtable-slots").about(
-        "Reuse compatible virtual dispatch slots in incremental native builds.",
-      ),
-    )
-    .arg(
       Cli.Arg::bool("split-support-module").about(
         "Emit native vtables in a separate LLVM module.",
-      ),
-    )
-    .arg(
-      Cli.Arg::bool("balanced-function-modules").about(
-        "Distribute keyed LLVM functions across 256 stable identity buckets.",
-      ),
-    )
-    .arg(
-      Cli.Arg::bool("compact-specializer").about(
-        "Use bounded discovery-state overlays in the incremental specializer.",
-      ),
-    )
-    .arg(
-      Cli.Arg::bool("partition-classes").about(
-        "Use validated class construction groups in the incremental specializer.",
-      ),
-    )
-    .arg(
-      Cli.Arg::bool("collection-functions").about(
-        "Pass lowered function collections directly to keyed LLVM emission.",
-      ),
-    )
-    .arg(
-      Cli.Arg::bool("collection-classes").about(
-        "Pass specialized class collections directly to optimizer inputs.",
-      ),
-    )
-    .arg(
-      Cli.Arg::bool("tracked-closure-bodies").about(
-        "Resolve incremental closure bodies separately from class metadata.",
       ),
     )
     .arg(
       Cli.Arg::bool("incremental-backend")
         .default(true)
         .negatable()
-        .about(
-          "Use the incremental backend with persistent storage; disabling it keeps frontend caching and output/debug flags.",
-        ),
+        .about("Use the reactive incremental backend (default: true)."),
     )
     .arg(
       Cli.Arg::bool("link")
@@ -192,8 +148,27 @@ fun main(): void {
           "<output> <mainFn> <input.sk> [<input2.sk> ...].",
       ),
     )
-    .arg(Cli.Arg::string("files").positional().repeatable())
-    .parseArgs();
+    .arg(Cli.Arg::string("files").positional().repeatable());
+  // When several backend flags appear (e.g. a build driver passes
+  // --incremental-backend and the user passes --skcopt=--no-incremental-backend,
+  // or vice versa), keep the last one.
+  rawArgv = Environ.args().drop(1).collect(Array);
+  lastBackendArg: ?String = None();
+  argvVec = mutable Vector<String>[];
+  for (arg in rawArgv) {
+    if (arg == "--incremental-backend" || arg == "--no-incremental-backend") {
+      !lastBackendArg = Some(arg)
+    } else {
+      argvVec.push(arg)
+    }
+  };
+  lastBackendArg.each(a -> argvVec.push(a));
+  argv = argvVec.toArray();
+  results = Cli.parseArgsFrom(cmd, argv);
+  if (results.error.isNone() && results.getBool("help")) {
+    print_string(Cli.usage(cmd, true));
+    skipExit(0)
+  };
 
   results.error match {
   | Some(exn) ->
@@ -253,15 +228,22 @@ fun main(): void {
   batchManifest = results.maybeGetString("batch");
 
   if (oneShot) {
-    ReleaseBuild.run(
-      config with {incrementalSpecialization => false},
-      debugSKStore,
-    );
+    ReleaseBuild.run(config, debugSKStore);
     return void
   };
 
   if (isInit && !cacheMetadata) {
     _ = SKStore.gContextInit(SKStore.Context::create{});
+  };
+  // After the context initialization: --init starts from an empty context,
+  // --data reopens the persisted one.
+  if (config.incrementalBackend) {
+    batchManifest match {
+    | Some(manifest) ->
+      ReactivePipeline.runBatch(config, debugSKStore, manifest)
+    | None() -> ReactivePipeline.run(config, debugSKStore)
+    };
+    return void
   };
   if (batchManifest.isNone()) {
     runCompilerPipeline(config, debugSKStore)

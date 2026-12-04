@@ -78,7 +78,9 @@ untracked fun main(): void {
 
     def test_release_without_database(self):
         result = self.compile(
-            self.SOURCE.replace("VALUE", "7"), ["--release"], False
+            self.SOURCE.replace("VALUE", "7"),
+            ["--release", "--no-incremental-backend"],
+            False,
         )
         self.check_program(12)
         # More than one synchronization is the memory contract: a sequential
@@ -163,7 +165,12 @@ fun readCheckpoint(n: Int): Int { makeCheckpoint(n).value() }
     def test_split_no_link_plan_includes_both_modules(self):
         result = self.compile(
             self.SOURCE.replace("VALUE", "7"),
-            ["--release", "--split-support-module", "--no-link"],
+            [
+                "--release",
+                "--no-incremental-backend",
+                "--split-support-module",
+                "--no-link",
+            ],
             False,
         )
         lines = result.stdout.splitlines()
@@ -183,7 +190,11 @@ fun readCheckpoint(n: Int): Int { makeCheckpoint(n).value() }
         with patch.dict(os.environ, SKC_PREAMBLE=str(preamble)):
             self.compile(
                 self.SOURCE.replace("VALUE", "7"),
-                ["--release", "--split-support-module"],
+                [
+                    "--release",
+                    "--no-incremental-backend",
+                    "--split-support-module",
+                ],
                 False,
             )
         self.check_program(12)

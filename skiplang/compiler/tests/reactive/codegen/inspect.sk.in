@@ -1,0 +1,26 @@
+class Pos(x: Int, y: String)
+
+class Named{a: Int, b: Bool}
+
+class Custom(v: Int) {
+  fun inspect(): Inspect {
+    InspectLiteral(`custom(${this.v})`)
+  }
+}
+
+base class Node {
+  children =
+  | Leaf(n: Int)
+  | Pair(l: Node, r: Node)
+}
+
+fun main(): void {
+  print_raw(inspect(void).toString() + "\n");
+  print_raw(inspect(42).toString() + "\n");
+  print_raw(inspect("hi").toString() + "\n");
+  print_raw(inspect(Pos(1, "a")).toString() + "\n");
+  print_raw(inspect(Named{a => 2, b => true}).toString() + "\n");
+  print_raw(inspect(Custom(7)).toString() + "\n");
+  print_raw(inspect(Pair(Leaf(1), Leaf(2))).toString() + "\n");
+  print_raw(inspect(Array[1, 2, 3]).toString() + "\n")
+}

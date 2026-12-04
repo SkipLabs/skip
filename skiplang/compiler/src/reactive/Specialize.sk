@@ -1,0 +1,1022 @@
+/**
+ * Reachability: the global traversal of the new backend.
+ *
+ * Starting from the roots, it walks request templates only (never IR) and
+ * produces the set of reachable instances and live classes.
+ *
+ * The type work is cached in lazy directories, so it is only redone for
+ * what changed:
+ *
+ * - `resolved`: the requests of one instance, with its type arguments
+ *   substituted and canonicalized, and the method lookups of final
+ *   receivers done (computeResolved); invalidated when the template or a
+ *   type it read changes;
+ * - `classInfo`: identity, frozen variant, kind, ancestors and closure
+ *   `call` method of one class (computeClassInfo).
+ *
+ * The closure is maintained incrementally by `SKStore.FixpointDir` with
+ * bipartite `(classes ⋈ virtualCalls)` joins and DRed deletion, so edits
+ * recompute only the affected subgraph.
+ *
+ * Classes use the canonical types of ReactiveTypes. Method calls follow the
+ * existing specializer (Specializer::noteCalledMethod, inherit, addMethod):
+ *
+ * - a call on a final receiver (class or value class) compiles the
+ *   receiver's own implementation (the call is devirtualized);
+ * - a call on any receiver R also compiles the implementation of every
+ *   known concrete class that is a runtime subtype of R, including classes
+ *   that become known later.
+ *
+ * A class is known as soon as a reachable body uses its type (parameter,
+ * instruction result or object literal), as in specializePendingFunCPS:
+ * arrays and strings, for instance, are created by the runtime and never
+ * appear in an object literal.
+ * - implementations are looked up through method sources, so inherited
+ *   methods resolve to their host class.
+ *
+ * Once the closure is done, the virtual calls whose live candidate classes
+ * all share one implementation are published (`devirtualized`, one row per
+ * call): Bodies makes them direct calls, as the existing optimizer does
+ * from the whole program. A body only reads the rows of its own calls.
+ *
+ * Polymorphic recursion is bounded: an instance whose type arguments grow
+ * beyond kMaxTypeDepth is a compile error showing how it was reached.
+ *
+ * Ancestors and method lookups are lazy directories (ReactiveHierarchy),
+ * read by `classInfo` and `resolved`. Subtyping is computed from the
+ * ancestors and cached for one closure, by class identities
+ * (ReactiveHierarchy.Subtyping). Virtual calls and live classes are indexed
+ * by generic class, so a new class is only tested against the calls made
+ * on one of its ancestors, and a new call only against the live classes
+ * having its receiver's class among their ancestors.
+ *
+ * Every set and key of the closure uses printed forms computed once (in
+ * the cached entries, Instance, the keys): hashing or printing types for
+ * each of the ~20 000 dispatch tests was most of its time.
+ */
+
+module alias O = ReactiveGIR;
+
+module ReactiveSpecialize;
+
+// Safety net against polymorphic recursion (f<T> calling f<Array<T>>).
+const kMaxTypeDepth: Int = 32;
+
+/*****************************************************************************/
+/* Resolved requests: the type work of one instance, done once. */
+/*****************************************************************************/
+
+// One request of an instance, with concrete types, as the traversal uses it.
+// Only the result of the type work is kept (canonical types, identities,
+// method lookups that do not depend on the live classes).
+base class Resolved {
+  children =
+  // A direct call, or the implementation of a final receiver's method.
+  | ZInstance(instance: ReactiveModel.Instance)
+  // A type used by the body, or created by an object literal, with its key
+  // (printed once, here).
+  | ZClass(typ: ReactiveHierarchy.TypeKey)
+  // A method call: the receiver's class becomes known (`recv`), the
+  // implementation on a final receiver is compiled (`onFinal`, through
+  // addMethodInstance), and the call is dispatched to every live subtype
+  // (`call`, with its structural key).
+  | ZMethod(
+    recv: ReactiveHierarchy.TypeKey,
+    onFinal: ?ZFinal,
+    call: VirtualCall,
+    // Class identity of the receiver, method and method type arguments.
+    callKey: String,
+  )
+  // isSome() on a fast option.
+  | ZFinalOnly(onFinal: ZFinal)
+}
+
+// A call of `method` on a final receiver, as addMethodInstance takes it:
+// its dispatch key, its method table entry and its implementation.
+class ZFinal(
+  dispatchKey: String,
+  typId: String,
+  selector: String,
+  found: ?ReactiveModel.Instance,
+  expectedReturns: Array<ReactiveIR.Scalar>,
+)
+
+// What the traversal needs to know about a class it meets.
+class ClassInfo(
+  // Canonical type and class identity.
+  typ: O.GTapply,
+  id: String,
+  // The variant with frozen type arguments, when it is another class.
+  frozenVariant: ?O.GTapply,
+  // A concrete reference class (KClass): live, dispatched to at runtime.
+  concrete: Bool,
+  // Generic names of its ancestors (concrete classes only).
+  ancestorNames: Array<String>,
+  // The `call` method of a lambda class, compiled without a call site.
+  lambdaCall: ?ReactiveModel.Instance,
+)
+
+// Resolves the requests of one instance. Reads its lazy template, canonical
+// types and method lookups of final receivers (cached per node by the
+// specialization FixpointDir).
+fun computeResolved(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  templates: SKStore.LHandle<
+    ReactiveModel.TemplateKey,
+    ReactiveModel.TemplateFile,
+  >,
+  hierarchy: ReactiveHierarchy.Handles,
+  instance: ReactiveModel.Instance,
+): Array<Resolved> {
+  template = templates.get(
+    context,
+    ReactiveModel.TemplateKey::create(instance.callable),
+  ).value;
+  env = ReactiveModel.bindings(template.tparams, instance.targs);
+  canonical = (t: O.GType, literal: Bool) ->
+    ReactiveTypes.canonical(
+      context,
+      converter,
+      ReactiveTypes.asApply(t.applyTparams(env)),
+      literal,
+    );
+  finalCall = (
+    typ: O.GTapply,
+    method: String,
+    source: O.LazyGClass,
+    targs: Array<O.GType>,
+    expectedReturns: Array<ReactiveIR.Scalar>,
+  ) -> {
+    typId = ReactiveTypes.classIdentity(typ);
+    ZFinal(
+      typId + "::" + method + ReactiveModel.typesToString(targs),
+      typId,
+      ReactiveModel.selector(method, targs.map(t -> t.toString())),
+      hierarchy.methodInstance(context, typ, method, source, targs),
+      expectedReturns,
+    )
+  };
+  out = mutable Vector<Resolved>[];
+  for (request in template.requests) {
+    request match {
+    | ReactiveModel.RCall(callee, targs) ->
+      out.push(
+        ZInstance(
+          ReactiveModel.Instance::create(
+            callee,
+            targs.map(t -> canonical(t, false)),
+          ),
+        ),
+      )
+    | ReactiveModel.RObject(typ) ->
+      out.push(ZClass(ReactiveHierarchy.TypeKey::create(canonical(typ, true))))
+    | ReactiveModel.RType(typ) ->
+      out.push(ZClass(ReactiveHierarchy.TypeKey::create(canonical(typ, false))))
+    | ReactiveModel.RMethod(receiver, method, source, targs, returnType) ->
+      recv = canonical(receiver, false);
+      rawTargs = targs.map(t -> canonical(t, false));
+      // Calls on `_` (tAny) are unreachable: nothing to compile.
+      if (recv.generic.nameStr() != "_") {
+        expectedReturns = ReactiveShapes.leaves(
+          context,
+          converter,
+          canonical(returnType, false),
+        ).map(l -> l.scalar);
+        // Apply tparamInherit against the call's receiver type (as
+        // Specializer::computeMethodTargsForObjTypeCPS): a call compiled
+        // against a trait (e.g. Equality::== with 0 tparams) on a base class
+        // whose override takes a tparam (Parameters::==<U>) must carry the
+        // resolved targs on the receiver, and the selector must match.
+        (effectiveSource, concreteTargs) = ReactiveTypes.resolveMethodTargs(
+          context,
+          converter,
+          recv,
+          method,
+          source,
+          rawTargs,
+        );
+        gclass = converter.getGClass(context, recv.generic, FileRange.builtin);
+        recvId = ReactiveTypes.classIdentity(recv);
+        out.push(
+          ZMethod(
+            ReactiveHierarchy.TypeKey::create(recv),
+            if (gclass.kind.isFinal()) {
+              Some(
+                finalCall(
+                  recv,
+                  method,
+                  effectiveSource,
+                  concreteTargs,
+                  expectedReturns,
+                ),
+              )
+            } else {
+              None()
+            },
+            VirtualCall(
+              recv,
+              recvId,
+              method,
+              effectiveSource,
+              concreteTargs,
+              instance,
+              expectedReturns,
+            ),
+            recvId + "::" + method + ReactiveModel.typesToString(concreteTargs),
+          ),
+        )
+      }
+    | ReactiveModel.RTypeSwitch(value, _) ->
+      // Testing an Option generates an isSome() call
+      // (Specializer::specializePendingInstrCPS).
+      valType = canonical(value, false);
+      valType.generic match {
+      | O.FrontEndLazyGClass("FastOption.FlagOption")
+      | O.FrontEndLazyGClass("FastOption.SentinelOption") ->
+        out.push(
+          ZFinalOnly(
+            finalCall(
+              valType,
+              "isSome",
+              valType.generic,
+              Array[],
+              Array[ReactiveIR.SInt(1)],
+            ),
+          ),
+        )
+      | _ -> void
+      }
+    }
+  };
+  out.toArray()
+}
+
+// Operation (lazy compute): what the traversal needs to know about a class.
+fun computeClassInfo(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  hierarchy: ReactiveHierarchy.Handles,
+  typ: O.GTapply,
+): ClassInfo {
+  id = ReactiveTypes.classIdentity(typ);
+  // Freezing a value can produce the variant with frozen type arguments
+  // during code generation: know it as well (as createSClassCPS).
+  frozenType = ReactiveTypes.frozenVariant(context, converter, typ);
+  variant = if (ReactiveTypes.classIdentity(frozenType) != id) {
+    Some(frozenType)
+  } else {
+    None()
+  };
+  gclass = converter.getGClass(context, typ.generic, FileRange.builtin);
+  // Only concrete reference classes are dispatched to at runtime. Value
+  // classes are final, their calls are devirtualized.
+  if (!gclass.kind.isKClass()) {
+    return ClassInfo(typ, id, variant, false, Array[], None())
+  };
+  ClassInfo(
+    typ,
+    id,
+    variant,
+    true,
+    hierarchy.ancestors(context, typ).map(a -> a.generic.nameStr()),
+    // The runtime calls closures through vtable slot 0 (SKIP_call0,
+    // SKIP_etry...), without any Skip call site: their `call` method is
+    // always compiled.
+    if (gclass.isLambda) {
+      hierarchy.methodInstance(context, typ, "call", typ.generic, Array[])
+    } else {
+      None()
+    },
+  )
+}
+
+// A method call on a non-final receiver, waiting for live subclasses.
+class VirtualCall(
+  receiver: O.GTapply,
+  // classIdentity(receiver), computed once.
+  receiverId: String,
+  method: String,
+  // The class the call was compiled against (for tparamInherit).
+  source: O.LazyGClass,
+  // Method type arguments, already concrete.
+  targs: Array<O.GType>,
+  from: ReactiveModel.Instance,
+  // Expected scalar return shape at the call site.
+  expectedReturns: Array<ReactiveIR.Scalar>,
+)
+
+// Minimum obstack growth before collecting during the cold build of the
+// specialization fixpoint.
+const kSpecCollectMinBytes: Int = 256 * 1024 * 1024;
+
+// Key of a node in the incremental specialization fixpoint (`SKStore.FixpointDir`).
+// Three kinds of nodes participate in the closure (dispatch entries live as
+// payloads on `RFInst`/`RFClass` and on `FixpointDir`'s `fp-joins` directory,
+// avoiding hundreds of thousands of synthetic dispatch nodes in the graph):
+// - RNodeInst: a reachable function/method specialization (`Instance`).
+// - RNodeClass: a canonical class identity met by the traversal; concrete
+//   classes register on the left side of their ancestor join groups.
+// - RNodeVirtual: a non-final, non-closure-call virtual call; registers on the
+//   right side of its receiver's generic-class join group.
+base class SpecNodeKey extends SKStore.Key {
+  children =
+  | RNodeInst(instance: ReactiveModel.Instance, id: String, contentHash: Int)
+  | RNodeClass(typ: O.GTapply, id: String, contentHash: Int)
+  | RNodeVirtual(call: VirtualCall, id: String, contentHash: Int)
+
+  fun tag(): Int
+  | RNodeInst _ -> 0
+  | RNodeClass _ -> 1
+  | RNodeVirtual _ -> 2
+
+  fun toString(): String
+  | RNodeInst(_, id, h) -> if (h == 0) "I:" + id else `I:${id}#${h}`
+  | RNodeClass(_, id, h) -> if (h == 0) "C:" + id else `C:${id}#${h}`
+  | RNodeVirtual(_, id, h) -> if (h == 0) "V:" + id else `V:${id}#${h}`
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | o @ SpecNodeKey _ ->
+      this.tag().compare(o.tag()) match {
+      | EQ() ->
+        (this, o) match {
+        | (RNodeInst(_, a, ha), RNodeInst(_, b, hb))
+        | (RNodeClass(_, a, ha), RNodeClass(_, b, hb))
+        | (RNodeVirtual(_, a, ha), RNodeVirtual(_, b, hb)) ->
+          a.compare(b) match {
+          | EQ() -> ha.compare(hb)
+          | c -> c
+          }
+        | _ -> invariant_violation("tag mismatch")
+        }
+      | c -> c
+      }
+    | _ -> invariant_violation("Heterogeneous SpecNodeKey")
+    }
+  }
+
+  static fun makeInst(instance: ReactiveModel.Instance): SpecNodeKey {
+    RNodeInst(
+      instance,
+      instance.toString(),
+      ReactiveModel.literalInstanceHash(instance),
+    )
+  }
+
+  static fun makeClass(typ: O.GTapply, id: String): SpecNodeKey {
+    RNodeClass(typ, id, ReactiveModel.literalTypeHash(typ))
+  }
+
+  static fun makeVirtual(call: VirtualCall, callKey: String): SpecNodeKey {
+    h = ReactiveModel.literalTypeHash(call.receiver);
+    for (a in call.targs) {
+      ah = ReactiveModel.literalTypeHash(a);
+      if (ah != 0) !h = (h, ah).hash()
+    };
+    for (s in call.expectedReturns) {
+      !h = (h, s.toString().hash()).hash()
+    };
+    RNodeVirtual(call, callKey, h)
+  }
+
+  static fun castKey(k: SKStore.Key): SpecNodeKey {
+    k match {
+    | x @ SpecNodeKey _ -> x
+    | _ -> invariant_violation("Expected SpecNodeKey")
+    }
+  }
+}
+
+// Payload stored in the FixpointDir's output EHandle for each reachable node.
+base class SpecNodeFile extends SKStore.File {
+  children =
+  | RFInst(
+    instance: ReactiveModel.Instance,
+    // Final-call and fast-option `isSome` dispatch entries discovered by this
+    // instance's resolved requests.
+    finalDispatches: Array<ReactiveModel.DispatchEntry> = Array[],
+  )
+  | RFClass(
+    typ: O.GTapply,
+    id: String,
+    concrete: Bool,
+    lambdaDispatch: ?ReactiveModel.DispatchEntry = None(),
+  )
+  | RFVirtual(callKey: String, receiverId: String, selector: String)
+
+  static fun castFile(f: SKStore.File): SpecNodeFile {
+    f match {
+    | x @ SpecNodeFile _ -> x
+    | _ -> invariant_violation("Expected SpecNodeFile")
+    }
+  }
+}
+
+// A dispatch entry found by a reachable instance or class, by class identity.
+class DispatchEntryFile(
+  value: ReactiveModel.DispatchEntry,
+) extends SKStore.File
+
+// Payload published in `fp-joins` for each positive `(ancestor, class, call)`
+// subtype match.
+class JoinDispatchFile(
+  cls: String,
+  selector: String,
+  target: ?ReactiveModel.Instance,
+  callKey: String,
+  expectedReturns: Array<ReactiveIR.Scalar>,
+) extends SKStore.File {
+  static fun castFile(f: SKStore.File): JoinDispatchFile {
+    f match {
+    | x @ JoinDispatchFile _ -> x
+    | _ -> invariant_violation("Expected JoinDispatchFile")
+    }
+  }
+}
+
+// Fast subtype check backed by the memoized `hierarchy.ancestors` lazy dir.
+private fun isSubtypeCached(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  hierarchy: ReactiveHierarchy.Handles,
+  sub: O.GTapply,
+  super: O.GTapply,
+): Bool {
+  ancestors = hierarchy.ancestors(context, sub);
+  found = ancestors.find(a -> a.generic == super.generic);
+  if (found.isNone() || super.targs.isEmpty()) return found.isSome();
+  ancestor = found.fromSome();
+  variances = converter.getGClass(
+    context,
+    super.generic,
+    FileRange.builtin,
+  ).variances;
+  for (i => variance in variances) {
+    a = ReactiveTypes.asApply(ancestor.targs[i]);
+    c = ReactiveTypes.asApply(super.targs[i]);
+    ok = variance match {
+    | OuterIst.Vnone() ->
+      isRuntimeSubtypeCached(context, converter, hierarchy, a, c) &&
+        isRuntimeSubtypeCached(context, converter, hierarchy, c, a)
+    | OuterIst.Vplus() ->
+      isRuntimeSubtypeCached(context, converter, hierarchy, a, c)
+    | OuterIst.Vminus() ->
+      isRuntimeSubtypeCached(context, converter, hierarchy, c, a)
+    };
+    if (!ok) break false
+  } else {
+    true
+  }
+}
+
+private fun isRuntimeSubtypeCached(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  hierarchy: ReactiveHierarchy.Handles,
+  sub: O.GTapply,
+  super: O.GTapply,
+): Bool {
+  ReactiveTypes.mutabilityAllows(sub.mutability, super.mutability) &&
+    isSubtypeCached(context, converter, hierarchy, sub, super)
+}
+
+private fun lookupMethodCached(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  hierarchy: ReactiveHierarchy.Handles,
+  typ: O.GTapply,
+  method: String,
+  source: O.LazyGClass,
+  methodTargs: Array<O.GType>,
+): ?ReactiveModel.Instance {
+  gclass = converter.getGClass(context, typ.generic, FileRange.builtin);
+  found = gclass.methods.maybeGet(method) match {
+  | Some(gmethod) -> Some((typ, gmethod))
+  | None() ->
+    gclass.methodSources.maybeGet(method).flatMap(hostGeneric ->
+      hierarchy
+        .ancestors(context, typ)
+        .find(a -> a.generic == hostGeneric)
+        .flatMap(host ->
+          converter
+            .getGClass(context, host.generic, FileRange.builtin)
+            .methods.maybeGet(method)
+            .map(m -> (host, m))
+        )
+    )
+  };
+  found match {
+  // Unreachable covariant GADT / constrained match arm.
+  | None() -> None()
+  | Some((host, gmethod)) ->
+    gmethod.function.map(makeFunction -> {
+      targs = if (gmethod.tparams.isEmpty()) {
+        Array[]
+      } else {
+        gmethod.tparamInherit.maybeGet(
+          ReactiveTypes.tparamInheritKey(source),
+        ) match {
+        | None() -> methodTargs
+        | Some(_) ->
+          ReactiveTypes.resolveMethodTargs(
+            context,
+            converter,
+            host,
+            method,
+            source,
+            methodTargs,
+          ).i1
+        }
+      };
+      ReactiveModel.Instance::create(
+        makeFunction(context, host.generic),
+        host.targs.concat(targs),
+      )
+    })
+  }
+}
+
+// Expands one node of the incremental specialization fixpoint.
+private fun expandSpecNode(
+  context: mutable SKStore.Context,
+  key: SpecNodeKey,
+  converter: O.Converter,
+  templates: SKStore.LHandle<
+    ReactiveModel.TemplateKey,
+    ReactiveModel.TemplateFile,
+  >,
+  hierarchy: ReactiveHierarchy.Handles,
+): SKStore.FixpointStep<SpecNodeKey, SpecNodeFile> {
+  key match {
+  | RNodeInst(instance, _, _) ->
+    if (ReactiveModel.typesDepth(instance.targs) > kMaxTypeDepth) {
+      throw SkipError.CompileFailureException{
+        message => `Polymorphic recursion: type arguments grow without bound ` +
+          `(depth > ${kMaxTypeDepth}) while instantiating\n  ${instance}`,
+      }
+    };
+    requests = try {
+      computeResolved(context, converter, templates, hierarchy, instance)
+    } catch {
+    | exn @ SkipError.SkipErrorException _ -> throw exn
+    | exn @ SkipError.CompileFailureException _ -> throw exn
+    | exn ->
+      throw SkipError.CompileFailureException{
+        message => `While traversing ${instance}: ${exn.getMessage()}`,
+      }
+    };
+    edges = mutable Vector<SpecNodeKey>[];
+    finals = mutable Vector<ReactiveModel.DispatchEntry>[];
+    for (req in requests) {
+      req match {
+      | ZInstance(callee) -> edges.push(SpecNodeKey::makeInst(callee))
+      | ZClass(typKey) ->
+        edges.push(
+          SpecNodeKey::makeClass(
+            typKey.typ,
+            ReactiveModel.classIdentity(typKey.typ),
+          ),
+        )
+      | ZFinalOnly(f) ->
+        f.found.each(target -> {
+          edges.push(SpecNodeKey::makeInst(target));
+          finals.push(
+            ReactiveModel.DispatchEntry(
+              f.typId,
+              f.selector,
+              target,
+              Some(f.expectedReturns),
+            ),
+          )
+        })
+      | ZMethod(recv, onFinal, call, callKey) ->
+        edges.push(
+          SpecNodeKey::makeClass(
+            recv.typ,
+            ReactiveModel.classIdentity(recv.typ),
+          ),
+        );
+        onFinal match {
+        | Some(f) ->
+          f.found.each(target -> {
+            edges.push(SpecNodeKey::makeInst(target));
+            finals.push(
+              ReactiveModel.DispatchEntry(
+                f.typId,
+                f.selector,
+                target,
+                Some(f.expectedReturns),
+              ),
+            )
+          })
+        | None() ->
+          if (
+            !(call.receiver.generic is O.ClosureBaseLazyGClass _ &&
+              call.method == "call")
+          ) {
+            edges.push(SpecNodeKey::makeVirtual(call, callKey))
+          }
+        }
+      }
+    };
+    SKStore.FixpointStep(
+      Array[RFInst(instance, finals.toArray())],
+      edges.toArray(),
+    )
+  | RNodeClass(typ, id, _) ->
+    // Record tracked reads on the ancestor hierarchies of every type argument
+    // appearing in `typ` and its ancestors so join pairs with `trackJoinReads =
+    // false` are invalidated when a type argument's supertype hierarchy edits.
+    for (anc in hierarchy.ancestors(context, typ)) {
+      touchTypeArgAncestors(context, hierarchy, anc.targs)
+    };
+    info = computeClassInfo(context, converter, hierarchy, typ);
+    edges = mutable Vector<SpecNodeKey>[];
+    info.frozenVariant.each(frozenType ->
+      edges.push(
+        SpecNodeKey::makeClass(
+          frozenType,
+          ReactiveModel.classIdentity(frozenType),
+        ),
+      )
+    );
+    if (!info.concrete) {
+      return SKStore.FixpointStep(
+        Array[RFClass(info.typ, id, false, None())],
+        edges.toArray(),
+      )
+    };
+    lambdaDisp = info.lambdaCall.map(target -> {
+      edges.push(SpecNodeKey::makeInst(target));
+      ReactiveModel.DispatchEntry(id, "call", target)
+    });
+    joins = info.ancestorNames.map(name ->
+      ((SKStore.SID(name) : SKStore.Key), true)
+    );
+    SKStore.FixpointStep(
+      Array[RFClass(info.typ, id, true, lambdaDisp)],
+      edges.toArray(),
+      joins,
+    )
+  | RNodeVirtual(call, callKey, _) ->
+    touchTypeArgAncestors(context, hierarchy, call.receiver.targs);
+    touchTypeArgAncestors(context, hierarchy, call.targs);
+    selector = ReactiveModel.selector(
+      call.method,
+      call.targs.map(t -> t.toString()),
+    );
+    receiverName = call.receiver.generic.nameStr();
+    SKStore.FixpointStep(
+      Array[RFVirtual(callKey, call.receiverId, selector)],
+      Array[],
+      Array[((SKStore.SID(receiverName) : SKStore.Key), false)],
+    )
+  }
+}
+
+private fun touchTypeArgAncestors(
+  context: mutable SKStore.Context,
+  hierarchy: ReactiveHierarchy.Handles,
+  targs: Array<O.GType>,
+): void {
+  for (arg in targs) {
+    arg match {
+    | ta @ O.GTapply _ ->
+      _ = hierarchy.ancestors(context, ta);
+      touchTypeArgAncestors(context, hierarchy, ta.targs)
+    | O.GTparam _ -> void
+    }
+  }
+}
+
+// Bipartite join of an active concrete class (left) and an active virtual call
+// (right) sharing the same ancestor/receiver generic class name.
+private fun joinClassAndVirtual(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  hierarchy: ReactiveHierarchy.Handles,
+  left: SpecNodeKey,
+  right: SpecNodeKey,
+): SKStore.FixpointJoinResult<SpecNodeKey, JoinDispatchFile> {
+  (left, right) match {
+  | (RNodeClass(live, liveId, _), RNodeVirtual(call, callKey, _)) ->
+    if (liveId == call.receiverId) {
+      return SKStore.FixpointJoinResult(Array[], Array[])
+    };
+    if (!isSubtypeCached(context, converter, hierarchy, live, call.receiver)) {
+      return SKStore.FixpointJoinResult(Array[], Array[])
+    };
+    targetOpt = lookupMethodCached(
+      context,
+      converter,
+      hierarchy,
+      live,
+      call.method,
+      call.source,
+      call.targs,
+    );
+    selector = ReactiveModel.selector(
+      call.method,
+      call.targs.map(t -> t.toString()),
+    );
+    edges = targetOpt match {
+    | Some(target) -> Array[SpecNodeKey::makeInst(target)]
+    | None() -> Array[]
+    };
+    SKStore.FixpointJoinResult(
+      edges,
+      Array[
+        JoinDispatchFile(
+          liveId,
+          selector,
+          targetOpt,
+          callKey,
+          call.expectedReturns,
+        ),
+      ],
+    )
+  | _ -> SKStore.FixpointJoinResult(Array[], Array[])
+  }
+}
+
+// Batch bipartite join: evaluates a batch of `(group, class, virtualCall)`
+// pairs sharing a local `ReactiveHierarchy.Subtyping` cache (ancestors +
+// GClass definitions), avoiding repeated lazy lookups across tens of
+// thousands of subtype checks during cold builds.
+private fun joinClassAndVirtualBatch(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  hierarchy: ReactiveHierarchy.Handles,
+  pairs: Array<(SKStore.Key, SpecNodeKey, SpecNodeKey)>,
+): Array<(Int, SKStore.FixpointJoinResult<SpecNodeKey, JoinDispatchFile>)> {
+  subtyping = mutable ReactiveHierarchy.Subtyping(converter, hierarchy);
+  out = mutable Vector<
+    (Int, SKStore.FixpointJoinResult<SpecNodeKey, JoinDispatchFile>),
+  >[];
+  for ((idx, triple) in pairs.items()) {
+    (_, left, right) = triple;
+    (left, right) match {
+    | (RNodeClass(live, liveId, _), RNodeVirtual(call, callKey, _)) ->
+      if (liveId == call.receiverId) continue;
+      if (!subtyping.isSubtype(context, live, call.receiver)) continue;
+      targetOpt = subtyping.methodInstance(
+        context,
+        live,
+        call.method,
+        call.source,
+        call.targs,
+      );
+      selector = ReactiveModel.selector(
+        call.method,
+        call.targs.map(t -> t.toString()),
+      );
+      edges = targetOpt match {
+      | Some(target) -> Array[SpecNodeKey::makeInst(target)]
+      | None() -> Array[]
+      };
+      out.push(
+        (
+          idx,
+          SKStore.FixpointJoinResult(
+            edges,
+            Array[
+              JoinDispatchFile(
+                liveId,
+                selector,
+                targetOpt,
+                callKey,
+                call.expectedReturns,
+              ),
+            ],
+          ),
+        ),
+      )
+    | _ -> void
+    }
+  };
+  out.toArray()
+}
+
+// Input: roots, the lazy templates and the converter.
+// Output: (closure revision, reachable instances, classes met, method tables of
+// the live classes, single implementations of virtual calls).
+fun graph(
+  context: mutable SKStore.Context,
+  roots: SKStore.EHandle<SKStore.IID, ReactiveModel.RootsFile>,
+  templates: SKStore.LHandle<
+    ReactiveModel.TemplateKey,
+    ReactiveModel.TemplateFile,
+  >,
+  converter: O.Converter,
+  hierarchy: ReactiveHierarchy.Handles,
+): (
+  SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  SKStore.EHandle<ReactiveModel.InstanceKey, ReactiveModel.InstanceFile>,
+  SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.LiveClassFile>,
+  SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
+  SKStore.EHandle<SKStore.SID, ReactiveModel.DevirtualizedFile>,
+) {
+  closureName = ReactiveModel.dirName("specialize", "closure");
+  (closure, joinDispatches) = SKStore.FixpointDir::createWithJoinPayload(
+    SpecNodeKey::castKey,
+    SpecNodeFile::castFile,
+    JoinDispatchFile::castFile,
+    context,
+    roots,
+    closureName,
+    (_rk, vals) ~> vals.first.instances.map(SpecNodeKey::makeInst),
+    (ctx, key) ~> expandSpecNode(ctx, key, converter, templates, hierarchy),
+    (ctx, _group, left, right) ~>
+      joinClassAndVirtual(ctx, converter, hierarchy, left, right),
+    kSpecCollectMinBytes,
+    false,
+    Some((ctx, pairs) ~>
+      joinClassAndVirtualBatch(ctx, converter, hierarchy, pairs)
+    ),
+  );
+  rev = SKStore.FixpointDir::revisionHandle(closureName);
+  // Direct 1-to-1 reactive maps from `closure` so adding/removing one
+  // instance or class only touches that key (O(Δ) instead of rescanning all
+  // reachable entries on every structural edit).
+  instances = closure.map(
+    ReactiveModel.InstanceKey::keyType,
+    ReactiveModel.InstanceFile::type,
+    context,
+    ReactiveModel.dirName("specialize", "instances"),
+    (_context, writer, _key, values) ~>
+      values.first match {
+      | RFInst(instance, _) ->
+        writer.set(
+          ReactiveModel.InstanceKey::create(instance),
+          ReactiveModel.InstanceFile(instance),
+        )
+      | _ -> void
+      }
+    ,
+  );
+  classes = closure.map(
+    ReactiveModel.ClassKey::keyType,
+    ReactiveModel.LiveClassFile::type,
+    context,
+    ReactiveModel.dirName("specialize", "classes"),
+    (_context, writer, _key, values) ~>
+      values.first match {
+      | RFClass(typ, _, concrete, _) ->
+        writer.set(
+          ReactiveModel.ClassKey::create(typ),
+          ReactiveModel.LiveClassFile(typ, concrete),
+        )
+      | _ -> void
+      }
+    ,
+  );
+  // The method tables and the single implementations of virtual calls,
+  // per key: an edit only recomputes the classes and calls whose entries
+  // or join matches changed.
+  finalEntries = closure.map(
+    SKStore.SID::keyType,
+    DispatchEntryFile::type,
+    context,
+    ReactiveModel.dirName("specialize", "finalEntries"),
+    (_context, writer, _key, values) ~>
+      values.first match {
+      | RFInst(_, finals) ->
+        for (e in finals) {
+          writer.append(SKStore.SID(e.cls), DispatchEntryFile(e))
+        }
+      | RFClass(_, _, _, lambdaDisp) ->
+        lambdaDisp.each(e ->
+          writer.set(SKStore.SID(e.cls), DispatchEntryFile(e))
+        )
+      | RFVirtual _ -> void
+      }
+    ,
+  );
+  joinEntries = joinDispatches.map(
+    SKStore.SID::keyType,
+    JoinDispatchFile::type,
+    context,
+    ReactiveModel.dirName("specialize", "joinEntries"),
+    // A join pair can publish several entries, and an instance several
+    // entries of one class: `append`, not `set`.
+    (_context, writer, _key, values) ~>
+      for (jd in values) {
+        if (jd.target.isSome()) writer.append(SKStore.SID(jd.cls), jd)
+      }
+    ,
+  );
+  dispatch = closure.map(
+    ReactiveModel.ClassKey::keyType,
+    ReactiveModel.DispatchFile::type,
+    context,
+    ReactiveModel.dirName("specialize", "dispatch"),
+    (context, writer, _key, values) ~>
+      values.first match {
+      | RFClass(typ, _, true, _) ->
+        id = SKStore.SID(ReactiveModel.classIdentity(typ));
+        // A join match overrides an entry found by an instance or class.
+        // Key entries by `(selector, expectedReturns)` (using `*` for closure
+        // `lambdaDisp` entries with `None()`) so the same class can serve
+        // virtual calls expecting distinct return shapes (e.g. a user `call`
+        // override returning `_` called both as `Int` and as `_`).
+        retKey = (exp: ?Array<ReactiveIR.Scalar>) ~>
+          exp match {
+          | Some(ss) -> ss.map(s -> s.toString()).join(",")
+          | None() -> "*"
+          };
+        entryKey = (sel: String, exp: ?Array<ReactiveIR.Scalar>) ->
+          `${sel}->${retKey(exp)}`;
+        bySelector = mutable UnorderedMap<
+          String,
+          ReactiveModel.DispatchEntry,
+        >[];
+        for (f in finalEntries.getArray(context, id)) {
+          bySelector.set(
+            entryKey(f.value.selector, f.value.expectedReturns),
+            f.value,
+          )
+        };
+        for (jd in joinEntries.getArray(context, id)) {
+          jd.target.each(target -> {
+            exp = Some(jd.expectedReturns);
+            bySelector.set(
+              entryKey(jd.selector, exp),
+              ReactiveModel.DispatchEntry(jd.cls, jd.selector, target, exp),
+            )
+          })
+        };
+        writer.set(
+          ReactiveModel.ClassKey::create(typ),
+          ReactiveModel.DispatchFile(
+            bySelector.values().collect(Array).sortedBy(e ~>
+              (e.selector, retKey(e.expectedReturns))
+            ),
+          ),
+        )
+      | _ -> void
+      }
+    ,
+  );
+  joinsByCall = joinDispatches.map(
+    SKStore.SID::keyType,
+    JoinDispatchFile::type,
+    context,
+    ReactiveModel.dirName("specialize", "joinsByCall"),
+    (_context, writer, _key, values) ~>
+      for (jd in values) writer.append(SKStore.SID(jd.callKey), jd)
+    ,
+  );
+  concreteById = closure.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("specialize", "concreteById"),
+    (_context, writer, _key, values) ~>
+      values.first match {
+      | RFClass(_, id, true, _) ->
+        writer.set(SKStore.SID(id), SKStore.IntFile(1))
+      | _ -> void
+      }
+    ,
+  );
+  // One row per devirtualized call: a virtual call whose receiver is not
+  // itself a live concrete class, and whose subtype dispatches all exist
+  // and share a single target. A body only depends on the rows of its own
+  // calls, and only changes when one of them does.
+  devirtualized = closure.map(
+    SKStore.SID::keyType,
+    ReactiveModel.DevirtualizedFile::type,
+    context,
+    ReactiveModel.dirName("specialize", "devirtualized"),
+    (context, writer, _key, values) ~>
+      values.first match {
+      | RFVirtual(callKey, receiverId, _) ->
+        if (concreteById.maybeGet(context, SKStore.SID(receiverId)).isNone()) {
+          targets = joinsByCall
+            .getArray(context, SKStore.SID(callKey))
+            .map(jd -> jd.target);
+          if (!targets.isEmpty()) {
+            targets[0].each(first -> {
+              firstStr = first.toString();
+              if (
+                targets.all(t ->
+                  t.map(x -> x.toString() == firstStr).default(false)
+                )
+              ) {
+                writer.set(
+                  SKStore.SID(callKey),
+                  ReactiveModel.DevirtualizedFile(first),
+                )
+              }
+            })
+          }
+        }
+      | _ -> void
+      }
+    ,
+  );
+  (rev, instances, classes, dispatch, devirtualized)
+}
+
+module end;

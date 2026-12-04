@@ -1,0 +1,41 @@
+class Holder(tag: String, big: Int128)
+
+@no_inline
+fun arith128(a: Int128, b: Int128): String {
+  sum = a + b;
+  diff = a - b;
+  prod = a * b;
+  quot = prod / b;
+  rem = (prod + Int128::fromInt(7)) % b;
+  `${sum}:${diff}:${quot == a}:${rem}`
+}
+
+@no_inline
+fun bits128(x: Int128): String {
+  shifted = x.shl(70);
+  back = shifted.ushr(70);
+  hi = shifted.hi();
+  `${back == x}:${hi}:${shifted.clz()}:${shifted.ctz()}:${shifted.popcount()}`
+}
+
+@no_inline
+fun unsigned128(): String {
+  u1 = UInt128::fromUInt64(UInt64::truncate(-1));
+  u2 = u1 + UInt128::one();
+  sixteen = UInt128::fromUInt64(UInt64::truncate(16));
+  five = UInt128::fromUInt64(UInt64::truncate(5));
+  u3 = u2 / sixteen;
+  u4 = (u2 + five) % sixteen;
+  `${u1 < u2}:${u2.toInt()}:${u3.hi()}:${u4}`
+}
+
+fun main(): void {
+  a = Int128::fromInt(1000000000000);
+  b = Int128::fromInt(1000000000);
+  print_raw(arith128(a, b) + "\n");
+  print_raw(bits128(Int128::fromInt(5)) + "\n");
+  print_raw(unsigned128() + "\n");
+  h = Holder("ok", a * b);
+  arr = Array[h.big, Int128::fromInt(-42)];
+  print_raw(`${h.tag}:${arr[0] == a * b}:${arr[1]}\n`)
+}

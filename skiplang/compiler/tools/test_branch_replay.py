@@ -152,7 +152,7 @@ class BranchReplayTests(unittest.TestCase):
             "--target",
             str(self.root / "target"),
             "--mode",
-            "collections",
+            "reactive",
         ]
 
         def fail_build(_command):

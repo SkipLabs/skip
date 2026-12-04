@@ -1,0 +1,2685 @@
+/*****************************************************************************/
+/* Incremental fixpoint directory.
+ *
+ * Maintains the least fixpoint reachable from a root directory (`rootsDir`)
+ * under a per-key expansion function `step(context, key) -> FixpointStep<K, V>`:
+ *
+ * - Every reachable key `k` has its `step(context, k)` evaluated once, with
+ *   ordinary SKStore dependency tracking on that key's reads.
+ * - `step` produces:
+ *     - `values`: the output files stored under `k` in `outDir` (an ordinary
+ *       `EagerDir` that downstream `EHandle.map` / `get` / `maybeGet` read),
+ *     - `edges`: the successor keys `k2` directly discovered from `k`,
+ *     - `joins`: optional `(group, isLeft)` join facts so two classes of keys
+ *       (e.g. live classes and virtual calls indexed by ancestor) can discover
+ *       each other incrementally without scanning the whole graph.
+ * - Optional join payload (`joinOutName = outName.sub("fp-joins")`): a join
+ *   callback may also publish payload `File`s alongside target edges, stored
+ *   under `(group, left, right)` without creating synthetic fixpoint nodes.
+ * - On cold build (empty state), the BFS runs in local mutable hash tables
+ *   and bulk-initializes `outDir` (`FixedDataMap::create`) and the persisted
+ *   `SortedMap`/`SortedSet` trees in O(N) via `createFromSortedDistinct`.
+ * - On an update:
+ *     1. Changed roots update the root set.
+ *     2. Only reachable keys whose tracked SKStore dependencies were
+ *        invalidated re-run `step(context, k)`.
+ *     3. New edges/joins trigger incremental BFS expansion for newly reached
+ *        keys only.
+ *     4. Removed roots/edges/joins run DRed (Delete-and-Rederive): only keys
+ *        that lost a supporting predecessor are examined, and those still
+ *        supported from a lower level (see `levels`) stop the propagation;
+ *        keys that still have a path from a root are re-derived, and
+ *        genuinely unreachable keys are removed along with their tracked
+ *        dependencies and output rows.
+ * - When `step(context, k)` produces the same `edges` and `joins` (the common
+ *   case for body edits), no graph propagation runs at all: only `values` for
+ *   `k` are diffed against `outDir` (O(1)).
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+// The level of a node whose support is unknown.
+const kUnknownLevel: Int = Int::max;
+
+/*****************************************************************************/
+/* Public types. */
+/*****************************************************************************/
+
+// What expanding one reachable key `k` produces.
+class FixpointStep<+K: Key, +V: File>(
+  // Output values published at key `k` in the fixpoint's output EHandle.
+  values: Array<V>,
+  // Direct successor keys made reachable by `k`.
+  edges: Array<K>,
+  // Join keys for left/right bipartite discovery: each pair `(group, isLeft)`
+  // pairs this key with every active key on the opposite side of `group`
+  // via the fixpoint's `join` callback.
+  joins: Array<(Key, Bool)> = Array[],
+)
+
+// What a bipartite join of `(group, left, right)` produces:
+// - `edges`: target keys made reachable by this pair,
+// - `payload`: optional output files stored in the join-output directory under
+//   `FixpointJoinKey(group, left, right)` (e.g. dispatch entries), avoiding
+//   synthetic intermediate fixpoint nodes.
+class FixpointJoinResult<+K: Key, +J: File>(
+  edges: Array<K>,
+  payload: Array<J> = Array[],
+)
+
+// Key for an active join pair `(group, left, right)` in `fp-joins` and `deps`.
+class FixpointJoinKey(group: Key, left: Key, right: Key) extends Key {
+  fun compare(other: Key): Order {
+    other match {
+    | o @ FixpointJoinKey _ ->
+      this.group.compare(o.group) match {
+      | EQ() ->
+        this.left.compare(o.left) match {
+        | EQ() -> this.right.compare(o.right)
+        | c -> c
+        }
+      | c -> c
+      }
+    | _ -> invariant_violation("Heterogeneous FixpointJoinKey")
+    }
+  }
+
+  fun toString(): String {
+    g = this.group.toString();
+    l = this.left.toString();
+    r = this.right.toString();
+    `join(${g.length()}:${g}|${l.length()}:${l}|${r.length()}:${r})`
+  }
+}
+
+// Unboxed key for an active bipartite join pair `(group, left, right)`.
+private value class JoinPairKey{
+  group: Key,
+  left: Key,
+  right: Key,
+} uses Orderable
+
+// Internal persisted state of a single active node in the fixpoint.
+private class FixpointNode(
+  // Distinct direct successor keys produced by `step(k)`.
+  edges: Array<Key>,
+  // Distinct join memberships `(group, isLeft)` produced by `step(k)`.
+  joins: Array<(Key, Bool)>,
+  // Exact SKStore paths read while evaluating `step(k)`, so deps can be
+  // replaced or cleaned up on removal.
+  reads: Array<Path>,
+)
+
+// Persisted graph state stored in the fixpoint's state directory so it lives
+// in SKStore's context (survives forks, snapshots, and `state.db`).
+private class FixpointState(
+  // Root keys currently active (keys present in `rootsDir`).
+  roots: SortedSet<Key>,
+  // Active (reachable) nodes: key -> its edges, join memberships, and reads.
+  nodes: SortedMap<Key, FixpointNode>,
+  // Reverse adjacency: target -> active sources that currently point to it
+  // (from direct edges OR join-derived edges). Stored as source -> count so
+  // multiple edges from the same source `left` (e.g. direct edge + join pair
+  // or two join pairs `(left, right1)` and `(left, right2)` producing the
+  // same target) do not prematurely delete the parent link.
+  parents: SortedMap<Key, SortedMap<Key, Int>>,
+  // Bipartite join index: group -> active left keys / active right keys.
+  joinLeft: SortedMap<Key, SortedSet<Key>>,
+  joinRight: SortedMap<Key, SortedSet<Key>>,
+  // Edges produced by join pairs: (group, left, right) -> emitted target keys.
+  // Keying by group prevents collisions if the same (left, right) pair appears
+  // in more than one join group.
+  joinEdges: SortedMap<JoinPairKey, Array<Key>>,
+  // Reads recorded while running `join(ctx, group, left, right)`.
+  joinReads: SortedMap<JoinPairKey, Array<Path>>,
+  // Support levels: roots are at 0, and every other active node has a
+  // current predecessor (direct edge, or join pair whose two sides are
+  // active) at a strictly lower level. A deletion only has to examine the
+  // nodes that lose all their lower-level supports. A missing entry is an
+  // unknown level, which never supports anything.
+  levels: SortedMap<Key, Int>,
+  // Monotonic revision bumped ONLY when the set of active nodes, any output
+  // value, or any join payload actually changes.
+  revision: Int = 0,
+) extends File {
+  static fun empty(): this {
+    static(
+      SortedSet[],
+      SortedMap[],
+      SortedMap[],
+      SortedMap[],
+      SortedMap[],
+      SortedMap[],
+      SortedMap[],
+      SortedMap[],
+      0,
+    )
+  }
+}
+
+// What kind of key became dirty in the fixpoint driver directory.
+private base class FixpointDirtyKey extends Key {
+  children =
+  | FPNode(key: Key)
+  | FPJoin(joinKey: FixpointJoinKey)
+
+  fun compare(other: Key): Order {
+    (this, other) match {
+    | (FPNode(a), FPNode(b)) -> a.compare(b)
+    | (FPJoin(a), FPJoin(b)) -> a.compare(b)
+    | (FPNode _, FPJoin _) -> LT()
+    | (FPJoin _, FPNode _) -> GT()
+    | _ -> invariant_violation("Heterogeneous FixpointDirtyKey")
+    }
+  }
+
+  fun toString(): String
+  | FPNode(k) -> `node(${k})`
+  | FPJoin(j) -> j.toString()
+}
+
+// Type-erased callbacks stored on the fixpoint driver.
+private class FixpointCallbacks(
+  step: (mutable Context, Key) ~> (Array<File>, Array<Key>, Array<(Key, Bool)>),
+  join: ?((mutable Context, Key, Key, Key) ~> (Array<Key>, Array<File>)),
+  rootExtract: (Key, mutable Iterator<File>) ~> Array<Key>,
+  collectThresholdBytes: Int,
+  trackJoinReads: Bool,
+  // Optional batch-level join evaluator: `(ctx, pairs)` takes an array of
+  // `JoinPairKey` pairs and returns `(pairIndex, edges, payload)`
+  // for matching pairs only. Requires `trackJoinReads == false`.
+  joinBatch: ?((mutable Context, Array<JoinPairKey>) ~> Array<
+    (Int, Array<Key>, Array<File>),
+  >) = None(),
+  hasJoinPayload: Bool = false,
+)
+
+private fun unwindFixpointArrow(
+  context: mutable Context,
+  arrow: ArrowKey,
+): void {
+  loop {
+    context.currentArrow() match {
+    | Some(cur) if (cur != arrow) -> context.leave(cur)
+    | Some(_) ->
+      context.leave(arrow);
+      break void
+    | None() -> break void
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Cold-build accumulator: mutable hash tables built once, then frozen into
+ * balanced SortedMaps and bulk FixedDataMap in O(N log N) sorting + O(N) build.
+ */
+/*****************************************************************************/
+
+private mutable class ColdWork(
+  // String key (key.toString()) -> (Key, FixpointNode, output values)
+  nodes: mutable UnorderedMap<
+    String,
+    (Key, FixpointNode, Array<File>),
+  > = mutable UnorderedMap[],
+  // groupStr -> (groupKey, Vector<(keyStr, Key)>)
+  joinLeft: mutable UnorderedMap<
+    String,
+    (Key, mutable Vector<(String, Key)>),
+  > = mutable UnorderedMap[],
+  joinRight: mutable UnorderedMap<
+    String,
+    (Key, mutable Vector<(String, Key)>),
+  > = mutable UnorderedMap[],
+  // Positive join matches: (group, left, right, edges, payload, reads)
+  joinMatches: mutable Vector<
+    (Key, Key, Key, Array<Key>, Array<File>, Array<Path>),
+  > = mutable Vector[],
+  queue: mutable Vector<Key> = mutable Vector[],
+  mutable qIdx: Int = 0,
+  pendingPairs: mutable Vector<JoinPairKey> = mutable Vector[],
+) {
+  readonly fun chill(): ColdWork {
+    joinLeft = mutable UnorderedMap[];
+    for ((k, v) in this.joinLeft.items()) {
+      joinLeft.set(k, (v.i0, v.i1.clone()))
+    };
+    joinRight = mutable UnorderedMap[];
+    for ((k, v) in this.joinRight.items()) {
+      joinRight.set(k, (v.i0, v.i1.clone()))
+    };
+    // Trim already-processed queue prefix before copying out of the region.
+    rem = if (this.qIdx == 0) {
+      this.queue.chill()
+    } else {
+      this.queue.slice(this.qIdx, this.queue.size()).chill()
+    };
+    ColdWork(
+      this.nodes.chill(),
+      joinLeft.chill().map((_, v) -> (v.i0, v.i1.chill())),
+      joinRight.chill().map((_, v) -> (v.i0, v.i1.chill())),
+      this.joinMatches.chill(),
+      rem,
+      0,
+      this.pendingPairs.chill(),
+    )
+  }
+
+  readonly fun mclone(): mutable ColdWork {
+    joinLeft = mutable UnorderedMap[];
+    for ((k, v) in this.joinLeft.items()) {
+      joinLeft.set(k, (v.i0, v.i1.clone()))
+    };
+    joinRight = mutable UnorderedMap[];
+    for ((k, v) in this.joinRight.items()) {
+      joinRight.set(k, (v.i0, v.i1.clone()))
+    };
+    mutable ColdWork(
+      this.nodes.clone(),
+      joinLeft,
+      joinRight,
+      this.joinMatches.clone(),
+      this.queue.clone(),
+      this.qIdx,
+      this.pendingPairs.clone(),
+    )
+  }
+
+  mutable fun enqueue(target: Key): void {
+    if (!this.nodes.containsKey(target.toString())) {
+      this.queue.push(target)
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Fixpoint driver (built on EagerDir + onUpdate, matching EagerFilter). */
+/*****************************************************************************/
+
+class FixpointDir private {
+  rootsName: DirName,
+  outName: DirName,
+  joinOutName: DirName,
+  stateName: DirName,
+  depsName: DirName,
+  callbacks: FixpointCallbacks,
+} {
+  // Creates a fixpoint closure whose reachable outputs are published in the
+  // `EHandle<K, V>` at `outName`. Must be called once per `outName` (never
+  // re-invoked on an existing directory). Keys `K` and join group keys must
+  // have injective `toString()` (distinct keys must not share `toString()`).
+  static fun create<RK: Key, RV: File, K: Key, V: File>(
+    keyType: Key ~> K,
+    valType: File ~> V,
+    context: mutable Context,
+    roots: EHandle<RK, RV>,
+    outName: DirName,
+    extractRoots: (RK, mutable NonEmptyIterator<RV>) ~> Array<K>,
+    step: (mutable Context, K) ~> FixpointStep<K, V>,
+    join: ?((mutable Context, Key, K, K) ~> Array<K>) = None(),
+    collectThresholdBytes: Int = 256 * 1024 * 1024,
+    trackJoinReads: Bool = true,
+    joinBatch: ?((mutable Context, Array<(Key, K, K)>) ~> Array<
+      (Int, Array<K>),
+    >) = None(),
+  ): EHandle<K, V> {
+    erasedJoin = join.map(j ~>
+      (ctx: mutable Context, group: Key, left: Key, right: Key) ~>
+        (
+          j(ctx, group, keyType(left), keyType(right)).map(k -> (k : Key)),
+          Array<File>[],
+        )
+    );
+    erasedJoinBatch = joinBatch.map(jb ~>
+      (ctx: mutable Context, pairs: Array<JoinPairKey>) ~>
+        jb(
+          ctx,
+          pairs.map(p -> (p.group, keyType(p.left), keyType(p.right))),
+        ).map(res -> (res.i0, res.i1.map(k -> (k : Key)), Array<File>[]))
+    );
+    static::createImpl(
+      keyType,
+      valType,
+      context,
+      roots,
+      outName,
+      extractRoots,
+      step,
+      erasedJoin,
+      erasedJoinBatch,
+      collectThresholdBytes,
+      trackJoinReads,
+      false,
+    )
+  }
+
+  // Variant whose join callback also publishes payload files into a dedicated
+  // `EHandle<FixpointJoinKey, J>` (returned alongside the node output handle).
+  static fun createWithJoinPayload<RK: Key, RV: File, K: Key, V: File, J: File>(
+    keyType: Key ~> K,
+    valType: File ~> V,
+    joinValType: File ~> J,
+    context: mutable Context,
+    roots: EHandle<RK, RV>,
+    outName: DirName,
+    extractRoots: (RK, mutable NonEmptyIterator<RV>) ~> Array<K>,
+    step: (mutable Context, K) ~> FixpointStep<K, V>,
+    join: (mutable Context, Key, K, K) ~> FixpointJoinResult<K, J>,
+    collectThresholdBytes: Int = 256 * 1024 * 1024,
+    trackJoinReads: Bool = true,
+    joinBatch: ?((mutable Context, Array<(Key, K, K)>) ~> Array<
+      (Int, FixpointJoinResult<K, J>),
+    >) = None(),
+  ): (EHandle<K, V>, EHandle<FixpointJoinKey, J>) {
+    erasedJoin = Some(
+      (ctx: mutable Context, group: Key, left: Key, right: Key) ~> {
+        r = join(ctx, group, keyType(left), keyType(right));
+        (r.edges.map(k -> (k : Key)), r.payload.map(f -> (f : File)))
+      },
+    );
+    erasedJoinBatch = joinBatch.map(jb ~>
+      (ctx: mutable Context, pairs: Array<JoinPairKey>) ~>
+        jb(
+          ctx,
+          pairs.map(p -> (p.group, keyType(p.left), keyType(p.right))),
+        ).map(res ->
+          (
+            res.i0,
+            res.i1.edges.map(k -> (k : Key)),
+            res.i1.payload.map(f -> (f : File)),
+          )
+        )
+    );
+    outHandle = static::createImpl(
+      keyType,
+      valType,
+      context,
+      roots,
+      outName,
+      extractRoots,
+      step,
+      erasedJoin,
+      erasedJoinBatch,
+      collectThresholdBytes,
+      trackJoinReads,
+      true,
+    );
+    joinHandle = EHandle(
+      FixpointJoinKey::keyType,
+      joinValType,
+      outName.sub("fp-joins"),
+    );
+    (outHandle, joinHandle)
+  }
+
+  // Maintains the least boolean fixpoint over the keys present in `domain`.
+  // `eval(context, key, isTrue)` must be monotone in `isTrue`: changing a
+  // queried key from `false` to `true` can only keep the result or turn it
+  // from `false` to `true`. Keys whose fixpoint value is `true` are published
+  // as `IntFile(1)` in the returned `EHandle<K, IntFile>`; `false` keys are
+  // absent. When `defaultMissing` is `true`, querying a key absent from
+  // `domain` returns `true` (as an external constant below level 0) instead of
+  // `false`.
+  static fun createBool<K: Key, DV: File>(
+    keyType: Key ~> K,
+    context: mutable Context,
+    domain: EHandle<K, DV>,
+    outName: DirName,
+    eval: (mutable Context, K, K -> Bool) ~> Bool,
+    defaultMissing: Bool = false,
+  ): EHandle<K, IntFile> {
+    BoolFixpointDir::create(
+      keyType,
+      context,
+      domain,
+      outName,
+      eval,
+      defaultMissing,
+    )
+  }
+
+  private static fun createImpl<RK: Key, RV: File, K: Key, V: File>(
+    keyType: Key ~> K,
+    valType: File ~> V,
+    context: mutable Context,
+    roots: EHandle<RK, RV>,
+    outName: DirName,
+    extractRoots: (RK, mutable NonEmptyIterator<RV>) ~> Array<K>,
+    step: (mutable Context, K) ~> FixpointStep<K, V>,
+    erasedJoin: ?((mutable Context, Key, Key, Key) ~> (
+      Array<Key>,
+      Array<File>,
+    )),
+    erasedJoinBatch: ?((mutable Context, Array<JoinPairKey>) ~> Array<
+      (Int, Array<Key>, Array<File>),
+    >),
+    collectThresholdBytes: Int,
+    trackJoinReads: Bool,
+    hasJoinPayload: Bool,
+  ): EHandle<K, V> {
+    invariant(
+      !trackJoinReads || erasedJoinBatch.isNone(),
+      "FixpointDir: joinBatch does not track per-pair reads (pass trackJoinReads => false)",
+    );
+    stateName = outName.sub("fp-state");
+    depsName = outName.sub("fp-deps");
+    joinOutName = outName.sub("fp-joins");
+    rootsKeyType = roots.keyType;
+    rootsValType = roots.type;
+
+    erasedStep = (ctx: mutable Context, rawKey: Key) ~> {
+      res = step(ctx, keyType(rawKey));
+      values: Array<File> = res.values.map(v -> (v : File));
+      edges: Array<Key> = res.edges.map(k -> (k : Key));
+      (values, edges, res.joins)
+    };
+    erasedRoots = (rawKey: Key, iter: mutable Iterator<File>) ~> {
+      FileIterator::create(iter) match {
+      | EmptyFileIterator _ -> Array<Key>[]
+      | nonEmpty @ NonEmptyIterator _ ->
+        extractRoots(
+          rootsKeyType(rawKey),
+          nonEmpty.nonEmptyMap(rootsValType),
+        ).map(k -> (k : Key))
+      }
+    };
+    callbacks = FixpointCallbacks(
+      erasedStep,
+      erasedJoin,
+      erasedRoots,
+      collectThresholdBytes,
+      trackJoinReads,
+      erasedJoinBatch,
+      hasJoinPayload,
+    );
+
+    _ = static::mkDir(context, stateName);
+    _ = static::mkDir(context, depsName);
+
+    driver = static{
+      rootsName => roots.dirName,
+      outName,
+      joinOutName,
+      stateName,
+      depsName,
+      callbacks,
+    };
+
+    // Sink 1: watches `rootsDir` for root changes.
+    rootsSinkName = outName.sub("fp-roots-sink");
+    EagerDir::applyFor(
+      context,
+      roots.dirName,
+      rootsSinkName,
+      NoopMapper(),
+      None(),
+      None(),
+      Some((ctx, changedRootKeys) ~>
+        driver.sync(ctx, Some(changedRootKeys), None())
+      ),
+      true,
+    );
+
+    // Sink 2: watches `depsName` for tracked dependency invalidations on
+    // active nodes and join pairs.
+    depsSinkName = outName.sub("fp-deps-sink");
+    EagerDir::applyFor(
+      context,
+      depsName,
+      depsSinkName,
+      NoopMapper(),
+      None(),
+      None(),
+      Some((ctx, dirtyKeys) ~> driver.sync(ctx, None(), Some(dirtyKeys))),
+      true,
+    );
+
+    // Output directories created AFTER the sinks so their TimeStacks are
+    // strictly greater than both sinks' TimeStacks: downstream maps over
+    // `outDir` / `joinOutDir` / `fp-rev` always run after `sync` completes.
+    _ = static::mkDir(context, outName);
+    if (hasJoinPayload) {
+      _ = static::mkDir(context, joinOutName);
+    };
+    _ = static::mkDir(context, outName.sub("fp-rev"));
+
+    // Initial cold build from current roots.
+    driver.sync(context, None(), None());
+
+    EHandle(keyType, valType, outName)
+  }
+
+  private static fun mkDir(
+    context: mutable Context,
+    dirName: DirName,
+  ): DirName {
+    invariant(
+      context.unsafeMaybeGetEagerDir(dirName).isNone(),
+      `FixpointDir directory already exists: ${dirName}`,
+    );
+    time = context.timeStamp();
+    creator = context.currentArrow();
+    dir = TEagerDir::create{
+      timeStack => TimeStack::createInput(time),
+      created => context.getTick(),
+      input => false,
+      dirName,
+      creator,
+    };
+    context.setDir(dir);
+    context.!newDirs = context.newDirs.set(dirName);
+    dirName
+  }
+
+  // Output revision handle at `outName.sub("fp-rev")`: holds a single
+  // `IntFile(revision)` at `IID(0)` that increments ONLY when `outDir` or
+  // `joinOutDir` actually changes (never on a no-op re-evaluation).
+  static fun revisionHandle(outName: DirName): EHandle<IID, IntFile> {
+    EHandle(IID::keyType, IntFile::type, outName.sub("fp-rev"))
+  }
+
+  private fun revName(): DirName {
+    this.outName.sub("fp-rev")
+  }
+
+  private fun writeRevision(context: mutable Context, rev: Int): void {
+    dir = context.unsafeGetEagerDir(this.revName());
+    src = Path::create(this.revName(), IID(0));
+    !dir = dir.writeEntry(context, src, src, IID(0), Array[IntFile(rev)], true);
+    context.setDir(dir)
+  }
+
+  private fun depsSinkName(): DirName {
+    this.outName.sub("fp-deps-sink")
+  }
+
+  private fun nodeArrow(k: Key): ArrowKey {
+    TArrowKey::create{
+      parentName => this.depsName,
+      childName => this.depsSinkName(),
+      key => (FPNode(k) : Key),
+    }
+  }
+
+  private fun joinArrow(jk: FixpointJoinKey): ArrowKey {
+    TArrowKey::create{
+      parentName => this.depsName,
+      childName => this.depsSinkName(),
+      key => (FPJoin(jk) : Key),
+    }
+  }
+
+  private fun loadState(context: readonly Context): FixpointState {
+    dir = context.unsafeGetEagerDir(this.stateName);
+    arr = dir.getArrayRaw(IID(0));
+    if (arr.isEmpty()) FixpointState::empty() else {
+      arr[0] match {
+      | s @ FixpointState _ -> s
+      | _ -> invariant_violation("Expected FixpointState")
+      }
+    }
+  }
+
+  private fun saveState(context: mutable Context, state: FixpointState): void {
+    dir = context.unsafeGetEagerDir(this.stateName);
+    src = Path::create(this.stateName, IID(0));
+    !dir = dir.writeEntry(context, src, src, IID(0), Array[state], true);
+    context.setDir(dir)
+  }
+
+  private fun writeOut(
+    context: mutable Context,
+    outDir: EagerDir,
+    key: Key,
+    values: Array<File>,
+  ): (EagerDir, Bool) {
+    src = Path::create(this.outName, key);
+    next = outDir.writeEntry(context, src, src, key, values, true);
+    (next, native_eq(next, outDir) != 0)
+  }
+
+  private fun writeJoinOut(
+    context: mutable Context,
+    joinDirOpt: ?EagerDir,
+    jk: FixpointJoinKey,
+    payload: Array<File>,
+  ): (?EagerDir, Bool) {
+    joinDirOpt match {
+    | None() -> (None(), false)
+    | Some(dir) ->
+      src = Path::create(this.joinOutName, jk);
+      next = dir.writeEntry(context, src, src, jk, payload, true);
+      (Some(next), native_eq(next, dir) != 0)
+    }
+  }
+
+  // Computes the current full root set from `rootsName`.
+  private fun readAllRoots(context: readonly Context): SortedSet<Key> {
+    rootsDir = context.unsafeGetEagerDir(this.rootsName);
+    acc = SortedSet<Key>[];
+    for ((rk, fileIter) in rootsDir.unsafeGetFileIter(None())) {
+      for (k in this.callbacks.rootExtract(rk, fileIter)) {
+        !acc = acc.set(k)
+      }
+    };
+    acc
+  }
+
+  private fun unwindArrow(context: mutable Context, arrow: ArrowKey): void {
+    unwindFixpointArrow(context, arrow)
+  }
+
+  // Runs `step(ctx, k)` under a fresh `reads` set and returns
+  // `(values, uniqueEdges, uniqueJoins, reads)`.
+  private fun evalNode(
+    context: mutable Context,
+    k: Key,
+    timeStack: TimeStack,
+  ): (Array<File>, Array<Key>, Array<(Key, Bool)>, Array<Path>) {
+    arrow = this.nodeArrow(k);
+    readsCopy = context.reads;
+    context.!reads = SortedSet[];
+    context.enter(arrow, timeStack);
+    res = try {
+      this.callbacks.step(context, k)
+    } catch {
+    | exn ->
+      this.unwindArrow(context, arrow);
+      context.!reads = readsCopy;
+      throw exn
+    };
+    context.leave(arrow);
+    reads = context.reads.toArray();
+    context.!reads = readsCopy;
+    (values, rawEdges, rawJoins) = res;
+    edges = if (rawEdges.size() <= 1) rawEdges else {
+      SortedSet::createFromItems(rawEdges).toArray()
+    };
+    joins = if (rawJoins.size() <= 1) rawJoins else {
+      SortedSet::createFromItems(rawJoins).toArray()
+    };
+    (values, edges, joins, reads)
+  }
+
+  // Runs `join(ctx, group, left, right)` under a fresh `reads` set.
+  private fun evalJoin(
+    context: mutable Context,
+    group: Key,
+    left: Key,
+    right: Key,
+    timeStack: TimeStack,
+  ): (Array<Key>, Array<File>, Array<Path>) {
+    joinFnOpt = this.callbacks.join match {
+    | Some(j) -> Some(j)
+    | None() ->
+      this.callbacks.joinBatch.map(jb ~>
+        (ctx: mutable Context, g: Key, l: Key, r: Key) ~> {
+          res = jb(ctx, Array[JoinPairKey{group => g, left => l, right => r}]);
+          if (res.isEmpty()) (Array[], Array[]) else (res[0].i1, res[0].i2)
+        }
+      )
+    };
+    joinFnOpt match {
+    | None() -> (Array[], Array[], Array[])
+    | Some(joinFn) ->
+      arrow = this.joinArrow(FixpointJoinKey(group, left, right));
+      readsCopy = context.reads;
+      context.!reads = SortedSet[];
+      context.enter(arrow, timeStack);
+      (rawEdges, payload) = try {
+        joinFn(context, group, left, right)
+      } catch {
+      | exn ->
+        this.unwindArrow(context, arrow);
+        context.!reads = readsCopy;
+        throw exn
+      };
+      context.leave(arrow);
+      edges = if (rawEdges.size() <= 1) rawEdges else {
+        SortedSet::createFromItems(rawEdges).toArray()
+      };
+      reads = if (
+        this.callbacks.trackJoinReads ||
+        !edges.isEmpty() ||
+        !payload.isEmpty()
+      ) {
+        context.reads.toArray()
+      } else {
+        Array[]
+      };
+      context.!reads = readsCopy;
+      (edges, payload, reads)
+    }
+  }
+
+  // Fast cold-build path when the fixpoint state is empty (first build):
+  // accumulates the graph in mutable hash tables (O(1) lookups/inserts instead
+  // of O(log N) persistent SortedMap writes per node/edge), collects scratch
+  // pages via `withCollectedRegion`, then bulk-builds `outDir` (`FixedDataMap`)
+  // and balanced `SortedMap`/`SortedSet` trees in O(N).
+  private fun coldBuild(
+    context: mutable Context,
+    roots: SortedSet<Key>,
+    outDir: EagerDir,
+    joinDirOpt: ?EagerDir,
+    depsTimeStack: TimeStack,
+    prevRevision: Int,
+  ): void {
+    initWork = mutable ColdWork();
+    for (r in roots) initWork.queue.push(r);
+    threshold = this.callbacks.collectThresholdBytes;
+    kCollectCheckEvery = 256;
+
+    runLoop = (ctx: mutable Context, work: mutable ColdWork, limit: Int) ~> {
+      steps = 0;
+      flushJoins = (c: mutable Context) -> {
+        if (work.pendingPairs.isEmpty()) return void;
+        this.callbacks.joinBatch match {
+        | Some(batchFn) ->
+          pairs = work.pendingPairs.toArray();
+          work.pendingPairs.clear();
+          readsCopy = c.reads;
+          c.!reads = SortedSet[];
+          matches = try {
+            batchFn(c, pairs)
+          } catch {
+          | exn ->
+            c.!reads = readsCopy;
+            throw exn
+          };
+          c.!reads = readsCopy;
+          seenIdx = mutable UnorderedSet<Int>[];
+          for ((idx, rawEdges, payload) in matches) {
+            invariant(
+              seenIdx.maybeInsert(idx),
+              `FixpointDir: duplicate pair index ${idx} returned by joinBatch`,
+            );
+            pair = pairs[idx];
+            newE = if (rawEdges.size() <= 1) rawEdges else {
+              SortedSet::createFromItems(rawEdges).toArray()
+            };
+            if (!newE.isEmpty() || !payload.isEmpty()) {
+              work.joinMatches.push(
+                (pair.group, pair.left, pair.right, newE, payload, Array[]),
+              );
+              for (t in newE) work.enqueue(t)
+            }
+          }
+        | None() ->
+          for (pair in work.pendingPairs) {
+            (newE, payload, newR) = this.evalJoin(
+              c,
+              pair.group,
+              pair.left,
+              pair.right,
+              depsTimeStack,
+            );
+            if (!newR.isEmpty()) {
+              c.replaceDeps(
+                this.joinArrow(
+                  FixpointJoinKey(pair.group, pair.left, pair.right),
+                ),
+                Array[],
+                SortedSet::createFromItems(newR),
+              )
+            };
+            if (!newE.isEmpty() || !payload.isEmpty() || !newR.isEmpty()) {
+              work.joinMatches.push(
+                (pair.group, pair.left, pair.right, newE, payload, newR),
+              );
+              for (t in newE) work.enqueue(t)
+            }
+          };
+          work.pendingPairs.clear()
+        }
+      };
+
+      while (work.qIdx < work.queue.size() || !work.pendingPairs.isEmpty()) {
+        if (work.qIdx >= work.queue.size()) {
+          flushJoins(ctx);
+          if (work.qIdx >= work.queue.size()) break void
+        };
+        k = work.queue[work.qIdx];
+        work.!qIdx = work.qIdx + 1;
+        kStr = k.toString();
+        work.nodes.maybeGet(kStr) match {
+        | Some(existing) ->
+          invariant(
+            existing.i0 == k,
+            `FixpointDir: non-injective Key.toString() collision on "${kStr}"`,
+          );
+          continue
+        | None() -> void
+        };
+        !steps = steps + 1;
+        (values, newEdges, newJoins, newReads) = this.evalNode(
+          ctx,
+          k,
+          depsTimeStack,
+        );
+        if (!newReads.isEmpty()) {
+          ctx.updateNewDeps(
+            this.nodeArrow(k),
+            SortedSet::createFromItems(newReads),
+          )
+        };
+        work.nodes.set(
+          kStr,
+          (k, FixpointNode(newEdges, newJoins, newReads), values),
+        );
+        for (t in newEdges) work.enqueue(t);
+        for ((group, isLeft) in newJoins) {
+          gStr = group.toString();
+          if (isLeft) {
+            entry = work.joinLeft.getOrAdd(gStr, () ->
+              (group, mutable Vector[])
+            );
+            invariant(
+              entry.i0 == group,
+              `FixpointDir: non-injective join group toString() collision on "${gStr}"`,
+            );
+            entry.i1.push((kStr, k));
+            work.joinRight.maybeGet(gStr).each(rEntry ->
+              for ((_, r) in rEntry.i1) {
+                work.pendingPairs.push(
+                  JoinPairKey{group, left => k, right => r},
+                )
+              }
+            )
+          } else {
+            entry = work.joinRight.getOrAdd(gStr, () ->
+              (group, mutable Vector[])
+            );
+            invariant(
+              entry.i0 == group,
+              `FixpointDir: non-injective join group toString() collision on "${gStr}"`,
+            );
+            entry.i1.push((kStr, k));
+            work.joinLeft.maybeGet(gStr).each(lEntry ->
+              for ((_, l) in lEntry.i1) {
+                work.pendingPairs.push(
+                  JoinPairKey{group, left => l, right => k},
+                )
+              }
+            )
+          }
+        };
+        if (work.pendingPairs.size() >= 65536) {
+          flushJoins(ctx)
+        };
+        if (
+          limit > 0 &&
+          steps % kCollectCheckEvery == 0 &&
+          obstackAllocatedBytes() >= limit
+        ) {
+          flushJoins(ctx);
+          break void
+        }
+      }
+    };
+
+    finalWork = if (threshold > 0) {
+      withCollectedRegion(context, initWork.chill(), (ctx, snap) ~> {
+        work = snap.mclone();
+        startBytes = obstackAllocatedBytes();
+        maxBytes = 2048 * 1024 * 1024;
+        limit = startBytes + min(maxBytes, max(threshold, startBytes));
+        runLoop(ctx, work, limit);
+        chilled = work.chill();
+        if (chilled.queue.isEmpty() && chilled.pendingPairs.isEmpty()) {
+          (chilled, Some(chilled))
+        } else {
+          (chilled, None())
+        }
+      })
+    } else {
+      runLoop(context, initWork, 0);
+      initWork.chill()
+    };
+
+    // Materialize `outDir` in one sorted bulk FixedDataMap pass.
+    tick = TickRange::create(context.getTick());
+    outRows = mutable Vector<FixedRow<Key, Array<File>>>[];
+    nodePairs = mutable Vector<(Key, FixpointNode)>[];
+    for ((_, entry) in finalWork.nodes.items()) {
+      (k, node, values) = entry;
+      nodePairs.push((k, node));
+      if (!values.isEmpty()) {
+        outRows.push(FixedRow(k, values, Path::create(this.outName, k), tick))
+      }
+    };
+    !outDir = outDir.bulkInitFixed(context, outRows);
+    context.setDir(outDir);
+
+    // Materialize `joinOutDir`, `joinEdges`, `joinReads`.
+    joinRows = mutable Vector<FixedRow<Key, Array<File>>>[];
+    joinEdgePairs = mutable Vector<(JoinPairKey, Array<Key>)>[];
+    joinReadPairs = mutable Vector<(JoinPairKey, Array<Path>)>[];
+    for ((group, left, right, edges, payload, reads) in finalWork.joinMatches) {
+      pair = JoinPairKey{group, left, right};
+      if (!edges.isEmpty()) {
+        joinEdgePairs.push((pair, edges))
+      };
+      if (!reads.isEmpty()) {
+        joinReadPairs.push((pair, reads))
+      };
+      if (this.callbacks.hasJoinPayload && !payload.isEmpty()) {
+        jk: Key = FixpointJoinKey(group, left, right);
+        joinRows.push(
+          FixedRow(jk, payload, Path::create(this.joinOutName, jk), tick),
+        )
+      }
+    };
+    joinDirOpt.each(jDir -> {
+      nextJ = jDir.bulkInitFixed(context, joinRows);
+      context.setDir(nextJ)
+    });
+
+    // Build balanced SortedMaps / SortedSets in O(N) after sorting.
+    nodePairs.sortBy(p ~> p.i0);
+    nodes = SortedMap::createFromSortedDistinct(nodePairs.toArray());
+
+    // Build reverse adjacency (`parents`) once at the end in a single linear
+    // pass over `nodes` and `joinMatches` (avoids copying 300k nested hash
+    // tables across every `withCollectedRegion` flush during BFS).
+    parentsMap = mutable UnorderedMap<
+      String,
+      (Key, mutable UnorderedMap<String, (Key, Int)>),
+    >[];
+    addFinalParent = (target: Key, src: Key, srcStr: String) -> {
+      tStr = target.toString();
+      entry = parentsMap.getOrAdd(tStr, () -> (target, mutable UnorderedMap[]));
+      prev = entry.i1.maybeGet(srcStr).map(p -> p.i1).default(0);
+      entry.i1.set(srcStr, (src, prev + 1))
+    };
+    for ((kStr, entry) in finalWork.nodes.items()) {
+      (k, node, _) = entry;
+      for (t in node.edges) addFinalParent(t, k, kStr)
+    };
+    for ((_, left, _, edges, _, _) in finalWork.joinMatches) {
+      if (!edges.isEmpty()) {
+        leftStr = left.toString();
+        for (t in edges) addFinalParent(t, left, leftStr)
+      }
+    };
+    parentPairs = mutable Vector<(Key, SortedMap<Key, Int>)>[];
+    for ((_, pEntry) in parentsMap.items()) {
+      (targetKey, srcs) = pEntry;
+      srcArr = srcs.values().collect(Array).sortedBy(p ~> p.i0);
+      parentPairs.push((targetKey, SortedMap::createFromSortedDistinct(srcArr)))
+    };
+    parentPairs.sortBy(p ~> p.i0);
+    parents = SortedMap::createFromSortedDistinct(parentPairs.toArray());
+
+    jlPairs = mutable Vector<(Key, SortedSet<Key>)>[];
+    for ((_, gEntry) in finalWork.joinLeft.items()) {
+      ks = gEntry.i1.map(p -> p.i1).toArray().sorted();
+      jlPairs.push((gEntry.i0, SortedSet::createFromSortedDistinct(ks)))
+    };
+    jlPairs.sortBy(p ~> p.i0);
+    joinLeft = SortedMap::createFromSortedDistinct(jlPairs.toArray());
+
+    jrPairs = mutable Vector<(Key, SortedSet<Key>)>[];
+    for ((_, gEntry) in finalWork.joinRight.items()) {
+      ks = gEntry.i1.map(p -> p.i1).toArray().sorted();
+      jrPairs.push((gEntry.i0, SortedSet::createFromSortedDistinct(ks)))
+    };
+    jrPairs.sortBy(p ~> p.i0);
+    joinRight = SortedMap::createFromSortedDistinct(jrPairs.toArray());
+
+    joinEdgePairs.sortBy(p ~> p.i0);
+    joinEdges = SortedMap::createFromSortedDistinct(joinEdgePairs.toArray());
+
+    joinReadPairs.sortBy(p ~> p.i0);
+    joinReads = SortedMap::createFromSortedDistinct(joinReadPairs.toArray());
+
+    // Breadth-first levels from the roots. A join pair supports its targets
+    // once both of its sides are leveled, at the level after the higher one.
+    pairsOf = mutable UnorderedMap<
+      String,
+      mutable Vector<(String, Array<Key>)>,
+    >[];
+    for ((_, left, right, edges, _, _) in finalWork.joinMatches) {
+      if (!edges.isEmpty()) {
+        lStr = left.toString();
+        rStr = right.toString();
+        pairsOf.getOrAdd(lStr, () -> mutable Vector[]).push((rStr, edges));
+        pairsOf.getOrAdd(rStr, () -> mutable Vector[]).push((lStr, edges))
+      }
+    };
+    levelByStr = mutable UnorderedMap<String, Int>[];
+    levelQueue = mutable Vector<(String, Key)>[];
+    reach = (t: Key, level: Int) -> {
+      tStr = t.toString();
+      if (finalWork.nodes.containsKey(tStr) && !levelByStr.containsKey(tStr)) {
+        levelByStr.set(tStr, level);
+        levelQueue.push((tStr, t))
+      }
+    };
+    for (r in roots) reach(r, 0);
+    li = 0;
+    while (li < levelQueue.size()) {
+      (uStr, _) = levelQueue[li];
+      !li = li + 1;
+      level = levelByStr[uStr];
+      for (t in finalWork.nodes[uStr].i1.edges) reach(t, level + 1);
+      pairsOf.maybeGet(uStr).each(pairs ->
+        for ((wStr, edges) in pairs) {
+          // A partner at the next level handles the pair when dequeued.
+          if (levelByStr.maybeGet(wStr).map(l -> l <= level).default(false)) {
+            for (t in edges) reach(t, level + 1)
+          }
+        }
+      )
+    };
+    levels = SortedMap::createFromSortedDistinct(
+      levelQueue
+        .toArray()
+        .map(p -> (p.i1, levelByStr[p.i0]))
+        .sortedBy(p ~> p.i0),
+    );
+
+    nextRev = if (
+      !nodes.isEmpty() ||
+      !outRows.isEmpty() ||
+      !joinRows.isEmpty() ||
+      prevRevision == 0
+    ) {
+      prevRevision + 1
+    } else {
+      prevRevision
+    };
+    if (nextRev != prevRevision) {
+      this.writeRevision(context, nextRev)
+    };
+    nextState = FixpointState(
+      roots,
+      nodes,
+      parents,
+      joinLeft,
+      joinRight,
+      joinEdges,
+      joinReads,
+      levels,
+      nextRev,
+    );
+    this.saveState(context, nextState)
+  }
+
+  // Main incremental synchronization entry point:
+  // - Initial call: `changedRoots == None && dirtyDeps == None` (cold build).
+  // - Root update: `changedRoots == Some(...)`.
+  // - Dependency invalidation: `dirtyDeps == Some(...)`.
+  private fun sync(
+    context: mutable Context,
+    changedRootsOpt: ?SortedSet<Key>,
+    dirtyDepsOpt: ?SortedSet<Key>,
+  ): void {
+    state = this.loadState(context);
+    outDir = context.unsafeGetEagerDir(this.outName);
+    joinDirOpt = if (this.callbacks.hasJoinPayload) {
+      Some(context.unsafeGetEagerDir(this.joinOutName))
+    } else {
+      None()
+    };
+    depsTimeStack = context.unsafeGetEagerDir(this.depsName).getTimeStack();
+
+    // Fast cold-build path ONLY when the output directory has never been
+    // populated (true cold start, whether roots were already present at
+    // `FixpointDir::create` or populated on the first update after an empty
+    // initial create). Never after a previously non-empty closure was emptied,
+    // since `outDir.fixedData`/`data` would already hold tombstones.
+    if (
+      state.nodes.isEmpty() &&
+      outDir.isUntouched() &&
+      joinDirOpt.map(d -> d.isUntouched()).default(true) &&
+      (changedRootsOpt is Some _ ||
+        (changedRootsOpt is None() && dirtyDepsOpt is None()))
+    ) {
+      newRoots = this.readAllRoots(context);
+      if (!newRoots.isEmpty()) {
+        this.coldBuild(
+          context,
+          newRoots,
+          outDir,
+          joinDirOpt,
+          depsTimeStack,
+          state.revision,
+        );
+        return void
+      }
+    };
+
+    // Mutable working state for this incremental sync pass.
+    roots = state.roots;
+    nodes = state.nodes;
+    parents = state.parents;
+    joinLeft = state.joinLeft;
+    joinRight = state.joinRight;
+    joinEdges = state.joinEdges;
+    joinReads = state.joinReads;
+    levels = state.levels;
+    outChanged = false;
+
+    // Queue of newly discovered keys to expand, and set of keys that lost at
+    // least one parent (candidates for DRed deletion).
+    toExpand = mutable Vector<Key>[];
+    lostSupport = mutable Vector<Key>[];
+
+    addParent = (target: Key, src: Key) -> {
+      map = parents.maybeGet(target).default(SortedMap[]);
+      !parents = parents.set(
+        target,
+        map.set(src, map.maybeGet(src).default(0) + 1),
+      );
+      if (!nodes.containsKey(target)) {
+        toExpand.push(target)
+      }
+    };
+
+    removeParent = (target: Key, src: Key) -> {
+      parents.maybeGet(target).each(map -> {
+        map.maybeGet(src).each(cnt -> {
+          next = if (cnt <= 1) map.remove(src) else map.set(src, cnt - 1);
+          !parents = if (next.isEmpty()) {
+            parents.remove(target)
+          } else {
+            parents.set(target, next)
+          };
+          // A node can be supported by `src` through both a direct edge
+          // (level(src)) and a join pair (max(level(src), level(right))).
+          // Removing the lower-level support leaves `cnt >= 1` while still
+          // invalidating `levels[target]` / enabling a dead cycle, so always
+          // re-check `target` in DRed.
+          lostSupport.push(target)
+        })
+      })
+    };
+
+    // Helper: update the emitted targets & payload of a join pair `(group, left, right)`.
+    updateJoinPair = (
+      ctx: mutable Context,
+      group: Key,
+      left: Key,
+      right: Key,
+    ) -> {
+      pair = JoinPairKey{group, left, right};
+      jk = FixpointJoinKey(group, left, right);
+      oldEdges = joinEdges.maybeGet(pair).default(Array[]);
+      oldReads = joinReads.maybeGet(pair).default(Array[]);
+      (newEdges, payload, newReads) = this.evalJoin(
+        ctx,
+        group,
+        left,
+        right,
+        depsTimeStack,
+      );
+      if (!oldReads.isEmpty() || !newReads.isEmpty()) {
+        arrow = this.joinArrow(jk);
+        ctx.replaceDeps(arrow, oldReads, SortedSet::createFromItems(newReads))
+      };
+      (!joinDirOpt, jch) = this.writeJoinOut(ctx, joinDirOpt, jk, payload);
+      if (jch) !outChanged = true;
+      if (newEdges.isEmpty()) {
+        if (!oldEdges.isEmpty()) !joinEdges = joinEdges.remove(pair)
+      } else {
+        !joinEdges = joinEdges.set(pair, newEdges)
+      };
+      if (newReads.isEmpty()) {
+        if (!oldReads.isEmpty()) !joinReads = joinReads.remove(pair)
+      } else {
+        !joinReads = joinReads.set(pair, newReads)
+      };
+      if (oldEdges != newEdges) {
+        oldSet = SortedSet::createFromItems(oldEdges);
+        newSet = SortedSet::createFromItems(newEdges);
+        for (t in newEdges) {
+          if (!oldSet.contains(t)) addParent(t, left)
+        };
+        for (t in oldEdges) {
+          if (!newSet.contains(t)) removeParent(t, left)
+        }
+      }
+    };
+
+    removeJoinPair = (
+      ctx: mutable Context,
+      group: Key,
+      left: Key,
+      right: Key,
+    ) -> {
+      pair = JoinPairKey{group, left, right};
+      jk = FixpointJoinKey(group, left, right);
+      joinReads.maybeGet(pair).each(reads -> {
+        ctx.removeDeps(this.joinArrow(jk), reads.iterator());
+        !joinReads = joinReads.remove(pair)
+      });
+      (!joinDirOpt, jch) = this.writeJoinOut(ctx, joinDirOpt, jk, Array[]);
+      if (jch) !outChanged = true;
+      joinEdges.maybeGet(pair).each(edges -> {
+        !joinEdges = joinEdges.remove(pair);
+        for (t in edges) removeParent(t, left)
+      })
+    };
+
+    // The level at which active `p` currently supports `v`, through a direct
+    // edge or a join pair with an active right side, ignoring the nodes for
+    // which `isOut` holds; `None()` if it does not.
+    levelOf = (k: Key) -> levels.maybeGet(k).default(kUnknownLevel);
+    supportLevel = (p: Key, v: Key, isOut: Key -> Bool) ->
+      if (isOut(p)) None() else {
+        nodes.maybeGet(p) match {
+        | Some(node) ->
+          pLevel = levelOf(p);
+          best: ?Int = if (node.edges.contains(v)) Some(pLevel) else None();
+          for ((group, isLeft) in node.joins) {
+            if (isLeft) {
+              joinRight.maybeGet(group).each(rights ->
+                for (r in rights) {
+                  if (
+                    !isOut(r) &&
+                    joinEdges
+                      .maybeGet(JoinPairKey{group, left => p, right => r})
+                      .map(ts -> ts.contains(v))
+                      .default(false)
+                  ) {
+                    l = max(pLevel, levelOf(r));
+                    !best = Some(best.map(b -> min(b, l)).default(l))
+                  }
+                }
+              )
+            }
+          };
+          best
+        | None() -> None()
+        }
+      };
+    noneOut = (_: Key) -> false;
+    // The level after `l`; nothing is supported by an unknown level.
+    above = (l: Int) -> if (l >= kUnknownLevel - 1) kUnknownLevel else l + 1;
+
+    // Helper: install or update one active node `k`.
+    processNode = (ctx: mutable Context, k: Key) -> {
+      oldNodeOpt = nodes.maybeGet(k);
+      (values, newEdges, newJoins, newReads) = this.evalNode(
+        ctx,
+        k,
+        depsTimeStack,
+      );
+      oldReads = oldNodeOpt.map(n -> n.reads).default(Array[]);
+      ctx.replaceDeps(
+        this.nodeArrow(k),
+        oldReads,
+        SortedSet::createFromItems(newReads),
+      );
+      (!outDir, ch) = this.writeOut(ctx, outDir, k, values);
+      if (ch) !outChanged = true;
+      !nodes = nodes.set(k, FixpointNode(newEdges, newJoins, newReads));
+      if (oldNodeOpt.isNone() && !roots.contains(k)) {
+        best = kUnknownLevel;
+        parents.maybeGet(k).each(ps ->
+          for (p in ps.keys()) {
+            supportLevel(p, k, noneOut).each(l -> !best = min(best, l))
+          }
+        );
+        !levels = levels.set(k, above(best))
+      };
+
+      // Diff direct edges.
+      oldEdges = oldNodeOpt.map(n -> n.edges).default(Array[]);
+      if (oldEdges != newEdges) {
+        oldSet = SortedSet::createFromItems(oldEdges);
+        newSet = SortedSet::createFromItems(newEdges);
+        for (t in newEdges) {
+          if (!oldSet.contains(t)) addParent(t, k)
+        };
+        for (t in oldEdges) {
+          if (!newSet.contains(t)) removeParent(t, k)
+        }
+      };
+
+      // Diff join memberships.
+      oldJoins = oldNodeOpt.map(n -> n.joins).default(Array[]);
+      if (
+        oldJoins != newJoins ||
+        (oldNodeOpt.isSome() && !this.callbacks.trackJoinReads)
+      ) {
+        oldJ = SortedSet::createFromItems(oldJoins);
+        newJ = SortedSet::createFromItems(newJoins);
+        for (jm in newJoins) {
+          (group, isLeft) = jm;
+          isNew = !oldJ.contains(jm);
+          if (isNew || !this.callbacks.trackJoinReads) {
+            if (isLeft) {
+              if (isNew) {
+                set = joinLeft.maybeGet(group).default(SortedSet[]);
+                !joinLeft = joinLeft.set(group, set.set(k))
+              };
+              joinRight.maybeGet(group).each(rights ->
+                for (r in rights) updateJoinPair(ctx, group, k, r)
+              )
+            } else {
+              if (isNew) {
+                set = joinRight.maybeGet(group).default(SortedSet[]);
+                !joinRight = joinRight.set(group, set.set(k))
+              };
+              joinLeft.maybeGet(group).each(lefts ->
+                for (l in lefts) updateJoinPair(ctx, group, l, k)
+              )
+            }
+          }
+        };
+        for (jm in oldJoins) {
+          if (!newJ.contains(jm)) {
+            (group, isLeft) = jm;
+            if (isLeft) {
+              joinLeft.maybeGet(group).each(set -> {
+                next = set.remove(k);
+                !joinLeft = if (next.isEmpty()) {
+                  joinLeft.remove(group)
+                } else {
+                  joinLeft.set(group, next)
+                }
+              });
+              joinRight.maybeGet(group).each(rights ->
+                for (r in rights) removeJoinPair(ctx, group, k, r)
+              )
+            } else {
+              joinRight.maybeGet(group).each(set -> {
+                next = set.remove(k);
+                !joinRight = if (next.isEmpty()) {
+                  joinRight.remove(group)
+                } else {
+                  joinRight.set(group, next)
+                }
+              });
+              joinLeft.maybeGet(group).each(lefts ->
+                for (l in lefts) removeJoinPair(ctx, group, l, k)
+              )
+            }
+          }
+        }
+      }
+    };
+
+    // Helper: completely remove an unreachable node `k`.
+    evictNode = (ctx: mutable Context, k: Key) -> {
+      nodes.maybeGet(k) match {
+      | None() -> void
+      | Some(node) ->
+        !nodes = nodes.remove(k);
+        !levels = levels.remove(k);
+        ctx.removeDeps(this.nodeArrow(k), node.reads.iterator());
+        (!outDir, ch) = this.writeOut(ctx, outDir, k, Array[]);
+        if (ch) !outChanged = true;
+        for (t in node.edges) removeParent(t, k);
+        for ((group, isLeft) in node.joins) {
+          if (isLeft) {
+            joinLeft.maybeGet(group).each(set -> {
+              next = set.remove(k);
+              !joinLeft = if (next.isEmpty()) {
+                joinLeft.remove(group)
+              } else {
+                joinLeft.set(group, next)
+              }
+            });
+            joinRight.maybeGet(group).each(rights ->
+              for (r in rights) removeJoinPair(ctx, group, k, r)
+            )
+          } else {
+            joinRight.maybeGet(group).each(set -> {
+              next = set.remove(k);
+              !joinRight = if (next.isEmpty()) {
+                joinRight.remove(group)
+              } else {
+                joinRight.set(group, next)
+              }
+            });
+            joinLeft.maybeGet(group).each(lefts ->
+              for (l in lefts) removeJoinPair(ctx, group, l, k)
+            )
+          }
+        }
+      }
+    };
+
+    // Step 1: Apply root updates.
+    if (
+      changedRootsOpt is Some _ ||
+      (changedRootsOpt is None() && dirtyDepsOpt is None())
+    ) {
+      newRoots = this.readAllRoots(context);
+      for (r in newRoots) {
+        if (!roots.contains(r) && !nodes.containsKey(r)) {
+          toExpand.push(r)
+        }
+      };
+      for (r in roots) {
+        if (!newRoots.contains(r)) {
+          lostSupport.push(r)
+        }
+      };
+      !roots = newRoots;
+      for (r in roots) !levels = levels.set(r, 0)
+    };
+
+    // Step 2: Re-evaluate dirty active nodes and dirty active join pairs.
+    //
+    // Ordering matters when a symbol/class is deleted in the same tick as its
+    // caller stops referencing it (e.g. removing class `Foo` and the call to
+    // `Foo` in `main`): both `FPNode(main)` and `FPNode(Foo)` become dirty in
+    // the same `dirtyKeys` batch, and `Foo` may sort BEFORE `main`!
+    // Re-evaluating `Foo` before `main` would crash looking up the deleted
+    // class `Foo` even though `main` is about to drop its edge to `Foo`.
+    //
+    // Fix (topological wave / DRed-safe ordering):
+    //   a) Collect all dirty active nodes into `dirtyNodes` and dirty active
+    //      join pairs into `dirtyJoins`.
+    //   b) In wave 1, only re-evaluate dirty nodes that are STILL SUPPORTED by
+    //      a clean (non-dirty) path from a root — or are themselves roots —
+    //      so callers always update before their callees. Actually, even simpler
+    //      and exact:
+    //      - Mark every dirty non-root node as `deferredDirty`.
+    //      - Start with dirty roots and dirty nodes that have at least one
+    //        non-dirty active parent (or no dirty ancestor): wait, a cycle of
+    //        dirty nodes or a dirty parent that stops referencing a dirty child!
+    //      Exact wave algorithm:
+    //      1. Process every dirty node `k` that has NO dirty parent in
+    //         `dirtyNodes` (roots and top-most callers in the dirty subgraph).
+    //         When `k` is processed, remove `k` from `dirtyNodes` and diff its
+    //         edges: if `k` drops an edge to a dirty child `c`, `c` loses that
+    //         parent immediately (so if `c` now has 0 remaining parents and is
+    //         not a root, `c` is already unreachable and MUST NOT be evaluated!).
+    //      2. Repeat until no dirty node has 0 dirty parents.
+    //      3. Any remaining dirty nodes are either:
+    //         - completely unsupported (unreachable from roots without passing
+    //           through already-dropped edges): run DRed first to evict them
+    //           WITHOUT calling `step` on deleted symbols!
+    //         - or part of a still-live dirty cycle (still reachable from roots
+    //           through live nodes): process them, then re-run DRed.
+    dirtyNodes = SortedSet<Key>[];
+    dirtyJoins = mutable Vector<FixpointJoinKey>[];
+    dirtyDepsOpt.each(dirtyKeys ->
+      for (dk in dirtyKeys) {
+        dk match {
+        | FPNode(k) ->
+          if (nodes.containsKey(k)) {
+            !dirtyNodes = dirtyNodes.set(k)
+          }
+        | FPJoin(jk) ->
+          if (
+            joinLeft
+              .maybeGet(jk.group)
+              .map(s -> s.contains(jk.left))
+              .default(false) &&
+            joinRight
+              .maybeGet(jk.group)
+              .map(s -> s.contains(jk.right))
+              .default(false)
+          ) {
+            dirtyJoins.push(jk)
+          }
+        | _ -> void
+        }
+      }
+    );
+
+    // Helper: Delete-and-Rederive over the nodes in `lostSupport`, evicting
+    // the ones no longer reachable from a root.
+    //
+    // Deletion visits the candidates by increasing level. A candidate with a
+    // current support of lower level, from a node not deleted, keeps its
+    // place: by induction on the levels, that node is still reachable. Only
+    // the candidates without one are tentatively deleted, and only their
+    // successors above them (or of unknown level), which may have used them
+    // as their lower-level support, become candidates. Removing one of the
+    // many calls to a function therefore stops at that function.
+    //
+    // Calls `f` on every target that `k` takes part in supporting.
+    forEachSupported = (k: Key, f: Key -> void) -> {
+      node = nodes[k];
+      for (t in node.edges) f(t);
+      for ((group, isLeft) in node.joins) {
+        if (isLeft) {
+          joinRight.maybeGet(group).each(rights ->
+            for (r in rights) {
+              joinEdges
+                .maybeGet(JoinPairKey{group, left => k, right => r})
+                .each(ts -> for (t in ts) f(t))
+            }
+          )
+        } else {
+          joinLeft.maybeGet(group).each(lefts ->
+            for (l in lefts) {
+              joinEdges
+                .maybeGet(JoinPairKey{group, left => l, right => k})
+                .each(ts -> for (t in ts) f(t))
+            }
+          )
+        }
+      }
+    };
+
+    // The tentatively deleted nodes still supported by a node in place are
+    // then rederived, with new levels, and the others are evicted.
+    runDRed = (ctx: mutable Context) -> {
+      if (lostSupport.isEmpty()) return void;
+      queued = SortedSet<Key>[];
+      buckets = mutable UnorderedMap<Int, mutable Vector<Key>>[];
+      pendingLevels = SortedMap<Int, Bool>[];
+      enqueue = (k: Key) -> {
+        if (nodes.containsKey(k) && !roots.contains(k) && !queued.contains(k)) {
+          !queued = queued.set(k);
+          l = levelOf(k);
+          buckets.getOrAdd(l, () -> mutable Vector[]).push(k);
+          !pendingLevels = pendingLevels.set(l, true)
+        }
+      };
+      for (k in lostSupport) enqueue(k);
+      lostSupport.clear();
+
+      deleted = mutable Vector<Key>[];
+      deletedSet = SortedSet<Key>[];
+      isDeleted = (k: Key) -> deletedSet.contains(k);
+      loop {
+        pendingLevels.removeMin() match {
+        | None() -> break void
+        | Some((level, _, rest)) ->
+          !pendingLevels = rest;
+          buckets.maybeGet(level).each(bucket -> {
+            // Unknown-level candidates found meanwhile join this bucket.
+            bi = 0;
+            while (bi < bucket.size()) {
+              k = bucket[bi];
+              !bi = bi + 1;
+              supported = parents
+                .maybeGet(k)
+                .map(ps ->
+                  ps.keys().any(p ->
+                    supportLevel(p, k, isDeleted)
+                      .map(l -> l < level)
+                      .default(false)
+                  )
+                )
+                .default(false);
+              if (!supported) {
+                deleted.push(k);
+                !deletedSet = deletedSet.set(k);
+                forEachSupported(k, t -> {
+                  tLevel = levelOf(t);
+                  if (tLevel > level || tLevel == kUnknownLevel) enqueue(t)
+                })
+              }
+            };
+            buckets.remove(level)
+          })
+        }
+      };
+      if (deleted.isEmpty()) return void;
+
+      revivedSet = SortedSet<Key>[];
+      isOut = (k: Key) -> deletedSet.contains(k) && !revivedSet.contains(k);
+      revived = mutable Vector<Key>[];
+      reviveIfSupported = (t: Key) -> {
+        if (deletedSet.contains(t) && !revivedSet.contains(t)) {
+          best = kUnknownLevel;
+          found = false;
+          parents.maybeGet(t).each(ps ->
+            for (p in ps.keys()) {
+              supportLevel(p, t, isOut).each(l -> {
+                !found = true;
+                !best = min(best, l)
+              })
+            }
+          );
+          if (found) {
+            !revivedSet = revivedSet.set(t);
+            !levels = levels.set(t, above(best));
+            revived.push(t)
+          }
+        }
+      };
+      for (k in deleted) reviveIfSupported(k);
+      ri = 0;
+      while (ri < revived.size()) {
+        k = revived[ri];
+        !ri = ri + 1;
+        forEachSupported(k, reviveIfSupported)
+      };
+
+      for (k in deleted) {
+        if (!revivedSet.contains(k)) {
+          !dirtyNodes = dirtyNodes.remove(k);
+          evictNode(ctx, k)
+        }
+      }
+    };
+
+    // First evict anything already detached by removed roots before evaluating
+    // dirty nodes that may belong to deleted definitions.
+    runDRed(context);
+
+    // Re-evaluate dirty join pairs whose endpoints are clean right away so
+    // any targets detached by those joins are evicted before dirty nodes run.
+    remainingDirtyJoins = mutable Vector<FixpointJoinKey>[];
+    pendingDirtyJoins = SortedSet<JoinPairKey>[];
+    for (jk in dirtyJoins) {
+      if (dirtyNodes.contains(jk.left) || dirtyNodes.contains(jk.right)) {
+        remainingDirtyJoins.push(jk);
+        !pendingDirtyJoins = pendingDirtyJoins.set(
+          JoinPairKey{group => jk.group, left => jk.left, right => jk.right},
+        )
+      } else if (
+        joinLeft
+          .maybeGet(jk.group)
+          .map(s -> s.contains(jk.left))
+          .default(false) &&
+        joinRight
+          .maybeGet(jk.group)
+          .map(s -> s.contains(jk.right))
+          .default(false)
+      ) {
+        updateJoinPair(context, jk.group, jk.left, jk.right)
+      }
+    };
+    runDRed(context);
+
+    drainReadyDirtyJoins = (ctx: mutable Context) -> {
+      loop {
+        if (remainingDirtyJoins.isEmpty()) break void;
+        stillPending = mutable Vector<FixpointJoinKey>[];
+        ranAny = false;
+        for (jk in remainingDirtyJoins) {
+          if (dirtyNodes.contains(jk.left) || dirtyNodes.contains(jk.right)) {
+            stillPending.push(jk)
+          } else {
+            !pendingDirtyJoins = pendingDirtyJoins.remove(
+              JoinPairKey{
+                group => jk.group,
+                left => jk.left,
+                right => jk.right,
+              },
+            );
+            if (
+              joinLeft
+                .maybeGet(jk.group)
+                .map(s -> s.contains(jk.left))
+                .default(false) &&
+              joinRight
+                .maybeGet(jk.group)
+                .map(s -> s.contains(jk.right))
+                .default(false)
+            ) {
+              updateJoinPair(ctx, jk.group, jk.left, jk.right);
+              !ranAny = true
+            }
+          }
+        };
+        remainingDirtyJoins.clear();
+        for (jk in stillPending) remainingDirtyJoins.push(jk);
+        if (!ranAny) break void;
+        runDRed(ctx)
+      }
+    };
+
+    // Process dirty nodes in waves: a dirty node `k` is ready ONLY when it has
+    // a clean root/parent support that does not itself depend on another dirty
+    // node, AND prefer evaluating dirty roots first (wave 0), then dirty nodes
+    // with a non-dirty parent. Crucially, if `k` is a non-root that still has
+    // ANY dirty parent `p` in `dirtyNodes` (like `BenchSkcTemp` having dirty
+    // parent `main` AND clean parent `BenchSkcTemp::.getClass` which is itself
+    // about to become detached when `main` drops `BenchSkcTemp`!), evaluating
+    // `k` before `main` would crash on a deleted definition!
+    //
+    // Therefore, a dirty node `k` is ready iff:
+    //   - `k` is a root, OR
+    //   - `k` has a parent outside `dirtyNodes` AND NO parent inside
+    //     `dirtyNodes`, OR
+    //   - fallback when every remaining dirty node has at least one dirty
+    //     parent: first flood from clean roots/parents to find which dirty
+    //     nodes are actually reachable from a root without going through
+    //     another dirty node (those are the entry points of any dirty
+    //     subgraph); if none, run DRed and break any remaining live cycle.
+    while (!dirtyNodes.isEmpty()) {
+      ready = mutable Vector<Key>[];
+      for (k in dirtyNodes) {
+        if (!nodes.containsKey(k)) continue;
+        if (roots.contains(k)) {
+          ready.push(k)
+        }
+      };
+      if (ready.isEmpty()) {
+        // Single dirty node (with no pending dirty joins): nothing else can
+        // detach it, so evaluate it directly without a graph walk.
+        if (dirtyNodes.size() == 1 && remainingDirtyJoins.isEmpty()) {
+          k = dirtyNodes.min().fromSome();
+          if (nodes.containsKey(k)) {
+            ready.push(k)
+          }
+        };
+        if (ready.isEmpty()) {
+          // Tier 1: O(dirty-ancestors) upward check along strictly-lower-level
+          // supports. A node `u` is provably live regardless of what other
+          // dirty nodes/joins delete if it has a finite witness tree from clean
+          // `roots` using only clean direct edges and clean, non-pending join
+          // pairs at strictly decreasing `levels`. Memoizing over ancestors
+          // avoids touching the rest of the graph on common multi-node edits.
+          cleanMemo = SortedMap<Key, Bool>[];
+          isCleanSupported = (_u: Key) -> false;
+          hasCleanSupport = (u: Key) -> {
+            uLevel = levelOf(u);
+            ok = false;
+            parents.maybeGet(u).each(ps -> {
+              for (p in ps.keys()) {
+                if (ok) break void;
+                if (dirtyNodes.contains(p)) continue;
+                if (levelOf(p) >= uLevel) continue;
+                nodes.maybeGet(p) match {
+                | None() -> continue
+                | Some(pNode) ->
+                  if (pNode.edges.contains(u)) {
+                    if (isCleanSupported(p)) !ok = true
+                  } else if (isCleanSupported(p)) {
+                    for ((group, isLeft) in pNode.joins) {
+                      if (ok) break void;
+                      if (!isLeft) continue;
+                      joinRight.maybeGet(group).each(rights ->
+                        rights.min().each(minR -> {
+                          for ((pair, ts) in joinEdges.itemsAfter(
+                            Some(JoinPairKey{group, left => p, right => minR}),
+                          )) {
+                            if (pair.group != group || pair.left != p) {
+                              break void
+                            };
+                            r = pair.right;
+                            if (
+                              !dirtyNodes.contains(r) &&
+                              levelOf(r) < uLevel &&
+                              !pendingDirtyJoins.contains(pair) &&
+                              ts.contains(u) &&
+                              isCleanSupported(r)
+                            ) {
+                              !ok = true;
+                              break void
+                            }
+                          }
+                        })
+                      )
+                    }
+                  }
+                }
+              }
+            });
+            ok
+          };
+          !isCleanSupported = (u: Key) -> {
+            if (dirtyNodes.contains(u)) return false;
+            cleanMemo.maybeGet(u) match {
+            | Some(b) -> return b
+            | None() -> void
+            };
+            ok = roots.contains(u) || hasCleanSupport(u);
+            !cleanMemo = cleanMemo.set(u, ok);
+            ok
+          };
+          for (k in dirtyNodes) {
+            if (nodes.containsKey(k) && hasCleanSupport(k)) {
+              ready.push(k)
+            }
+          }
+        };
+        if (ready.isEmpty()) {
+          // Tier 2 fallback (dirty cycles or clean equal/higher-level detours):
+          // BFS forward from clean `roots` without crossing `dirtyNodes` so we
+          // find the exact dirty frontier reachable from live roots (never
+          // evaluating a doomed dirty victim behind a clean intermediate node
+          // or clean cycle).
+          runDRed(context);
+          if (dirtyNodes.isEmpty()) break void;
+          cleanVisited = SortedSet<Key>[];
+          seenDirty = SortedSet<Key>[];
+          bfs = mutable Vector<Key>[];
+          visitTarget = (t: Key) -> {
+            if (nodes.containsKey(t)) {
+              if (dirtyNodes.contains(t)) {
+                if (!seenDirty.contains(t)) {
+                  !seenDirty = seenDirty.set(t);
+                  ready.push(t)
+                }
+              } else if (!cleanVisited.contains(t)) {
+                !cleanVisited = cleanVisited.set(t);
+                bfs.push(t)
+              }
+            }
+          };
+          for (r in roots) visitTarget(r);
+          bi = 0;
+          while (bi < bfs.size()) {
+            u = bfs[bi];
+            !bi = bi + 1;
+            node = nodes[u];
+            for (t in node.edges) visitTarget(t);
+            for ((group, isLeft) in node.joins) {
+              if (isLeft) {
+                joinRight.maybeGet(group).each(rights ->
+                  rights.min().each(minR -> {
+                    for ((pair, ts) in joinEdges.itemsAfter(
+                      Some(JoinPairKey{group, left => u, right => minR}),
+                    )) {
+                      if (pair.group != group || pair.left != u) break void;
+                      if (
+                        cleanVisited.contains(pair.right) &&
+                        !pendingDirtyJoins.contains(pair)
+                      ) {
+                        for (t in ts) visitTarget(t)
+                      }
+                    }
+                  })
+                )
+              } else {
+                joinLeft.maybeGet(group).each(lefts ->
+                  for (l in lefts) {
+                    if (cleanVisited.contains(l)) {
+                      pair = JoinPairKey{group, left => l, right => u};
+                      if (!pendingDirtyJoins.contains(pair)) {
+                        joinEdges.maybeGet(pair).each(ts ->
+                          for (t in ts) visitTarget(t)
+                        )
+                      }
+                    }
+                  }
+                )
+              }
+            }
+          };
+          if (ready.isEmpty()) {
+            ready.push(dirtyNodes.min().fromSome())
+          }
+        }
+      };
+      for (k in ready) {
+        !dirtyNodes = dirtyNodes.remove(k);
+        if (nodes.containsKey(k)) {
+          processNode(context, k)
+        }
+      };
+      // Evict detached children immediately before the next wave evaluates
+      // any of them (prevents evaluating deleted classes/functions!).
+      runDRed(context);
+      // Re-evaluate any deferred dirty join pairs whose endpoints are now
+      // clean so targets they drop are evicted before the next dirty wave.
+      drainReadyDirtyJoins(context)
+    };
+
+    // Re-evaluate any remaining dirty join pairs whose endpoints are still
+    // active (e.g., if `dirtyNodes` started empty).
+    drainReadyDirtyJoins(context);
+
+    // Step 3: Expand newly reached keys that are still live (incremental BFS).
+    // A key pushed to `toExpand` by an earlier wave may have been detached by
+    // `runDRed` since; skip it unless it is still a root or has a live parent.
+    idx = 0;
+    while (idx < toExpand.size()) {
+      k = toExpand[idx];
+      !idx = idx + 1;
+      if (
+        !nodes.containsKey(k) &&
+        (roots.contains(k) || parents.containsKey(k))
+      ) {
+        processNode(context, k)
+      }
+    };
+
+    // Step 4: Final DRed pass for any support lost during joins/BFS.
+    runDRed(context);
+
+    // Persist updated output directories, revision (only if output changed),
+    // and graph state.
+    context.setDir(outDir);
+    joinDirOpt.each(jDir -> context.setDir(jDir));
+    nextRev = if (outChanged || state.revision == 0) {
+      state.revision + 1
+    } else {
+      state.revision
+    };
+    if (nextRev != state.revision) {
+      this.writeRevision(context, nextRev)
+    };
+    nextState = FixpointState(
+      roots,
+      nodes,
+      parents,
+      joinLeft,
+      joinRight,
+      joinEdges,
+      joinReads,
+      levels,
+      nextRev,
+    );
+    this.saveState(context, nextState)
+  }
+}
+
+/*****************************************************************************/
+/* Monotone boolean fixpoint over a domain directory (`createBool`). */
+/*****************************************************************************/
+
+private class BoolFixpointNode(
+  // Distinct fixpoint keys queried during the last evaluation of this node.
+  deps: Array<Key>,
+  // Exact SKStore paths read during the last evaluation (excluding this node's
+  // own entry in `domain`, which `fp-domain-sink` already watches).
+  reads: Array<Path>,
+)
+
+private class BoolFixpointState(
+  // Keys currently in the domain: key -> its fixpoint deps and SKStore reads.
+  nodes: SortedMap<Key, BoolFixpointNode>,
+  // Keys currently `true`: key -> support level (>= 0).
+  // Invariant: for every `k => level`, `eval(k, lower(level)) == true` using
+  // only keys in `nodes[k].deps`, so no cycle can self-support.
+  levels: SortedMap<Key, Int>,
+  // Reverse adjacency: dep -> domain keys whose `deps` contain `dep`.
+  rdeps: SortedMap<Key, SortedSet<Key>>,
+  revision: Int = 0,
+) extends File {
+  static fun empty(): this {
+    static(SortedMap[], SortedMap[], SortedMap[], 0)
+  }
+}
+
+private class BoolFixpointCallbacks(
+  eval: (mutable Context, Key, Key -> Bool) ~> Bool,
+  defaultMissing: Bool,
+)
+
+private class BoolFixpointDir private {
+  domainName: DirName,
+  outName: DirName,
+  stateName: DirName,
+  depsName: DirName,
+  callbacks: BoolFixpointCallbacks,
+} {
+  static fun create<K: Key, DV: File>(
+    keyType: Key ~> K,
+    context: mutable Context,
+    domain: EHandle<K, DV>,
+    outName: DirName,
+    eval: (mutable Context, K, K -> Bool) ~> Bool,
+    defaultMissing: Bool = false,
+  ): EHandle<K, IntFile> {
+    stateName = outName.sub("fp-state");
+    depsName = outName.sub("fp-deps");
+    erasedEval = (ctx: mutable Context, rawKey: Key, isTrue: Key -> Bool) ~>
+      eval(ctx, keyType(rawKey), (dep: K) -> isTrue((dep : Key)));
+
+    _ = static::mkDir(context, stateName);
+    _ = static::mkDir(context, depsName);
+
+    driver = static{
+      domainName => domain.dirName,
+      outName,
+      stateName,
+      depsName,
+      callbacks => BoolFixpointCallbacks(erasedEval, defaultMissing),
+    };
+
+    domainSinkName = outName.sub("fp-domain-sink");
+    EagerDir::applyFor(
+      context,
+      domain.dirName,
+      domainSinkName,
+      NoopMapper(),
+      None(),
+      None(),
+      Some((ctx, changedKeys) ~> driver.sync(ctx, Some(changedKeys), None())),
+      true,
+    );
+
+    depsSinkName = outName.sub("fp-deps-sink");
+    EagerDir::applyFor(
+      context,
+      depsName,
+      depsSinkName,
+      NoopMapper(),
+      None(),
+      None(),
+      Some((ctx, dirtyKeys) ~> driver.sync(ctx, None(), Some(dirtyKeys))),
+      true,
+    );
+
+    _ = static::mkDir(context, outName);
+    _ = static::mkDir(context, outName.sub("fp-rev"));
+
+    driver.sync(context, None(), None());
+    EHandle(keyType, IntFile::type, outName)
+  }
+
+  private static fun mkDir(
+    context: mutable Context,
+    dirName: DirName,
+  ): DirName {
+    invariant(
+      context.unsafeMaybeGetEagerDir(dirName).isNone(),
+      `FixpointDir directory already exists: ${dirName}`,
+    );
+    time = context.timeStamp();
+    creator = context.currentArrow();
+    dir = TEagerDir::create{
+      timeStack => TimeStack::createInput(time),
+      created => context.getTick(),
+      input => false,
+      dirName,
+      creator,
+    };
+    context.setDir(dir);
+    context.!newDirs = context.newDirs.set(dirName);
+    dirName
+  }
+
+  private fun revName(): DirName {
+    this.outName.sub("fp-rev")
+  }
+
+  private fun writeRevision(context: mutable Context, rev: Int): void {
+    dir = context.unsafeGetEagerDir(this.revName());
+    src = Path::create(this.revName(), IID(0));
+    !dir = dir.writeEntry(context, src, src, IID(0), Array[IntFile(rev)], true);
+    context.setDir(dir)
+  }
+
+  private fun depsSinkName(): DirName {
+    this.outName.sub("fp-deps-sink")
+  }
+
+  private fun nodeArrow(k: Key): ArrowKey {
+    TArrowKey::create{
+      parentName => this.depsName,
+      childName => this.depsSinkName(),
+      key => (FPNode(k) : Key),
+    }
+  }
+
+  private fun loadState(context: readonly Context): BoolFixpointState {
+    dir = context.unsafeGetEagerDir(this.stateName);
+    arr = dir.getArrayRaw(IID(0));
+    if (arr.isEmpty()) BoolFixpointState::empty() else {
+      arr[0] match {
+      | s @ BoolFixpointState _ -> s
+      | _ -> invariant_violation("Expected BoolFixpointState")
+      }
+    }
+  }
+
+  private fun saveState(
+    context: mutable Context,
+    state: BoolFixpointState,
+  ): void {
+    dir = context.unsafeGetEagerDir(this.stateName);
+    src = Path::create(this.stateName, IID(0));
+    !dir = dir.writeEntry(context, src, src, IID(0), Array[state], true);
+    context.setDir(dir)
+  }
+
+  private fun writeOut(
+    context: mutable Context,
+    outDir: EagerDir,
+    key: Key,
+    values: Array<File>,
+  ): (EagerDir, Bool) {
+    src = Path::create(this.outName, key);
+    next = outDir.writeEntry(context, src, src, key, values, true);
+    (next, native_eq(next, outDir) != 0)
+  }
+
+  // Runs `eval(ctx, k, query)` under a fresh SKStore `reads` set and returns
+  // `(result, uniqueDeps, filteredReads)`.
+  private fun evalNode(
+    context: mutable Context,
+    k: Key,
+    timeStack: TimeStack,
+    query: Key -> Bool,
+  ): (Bool, Array<Key>, Array<Path>) {
+    arrow = this.nodeArrow(k);
+    readsCopy = context.reads;
+    context.!reads = SortedSet[];
+    context.enter(arrow, timeStack);
+    // Avoid allocating a tree set for the common case of <= 8 dependencies.
+    deps = mutable Vector<Key>[];
+    seenDep: ?SortedSet<Key> = None();
+    trackedQuery = (dep: Key) -> {
+      seenDep match {
+      | Some(set) ->
+        if (!set.contains(dep)) {
+          !seenDep = Some(set.set(dep));
+          deps.push(dep)
+        }
+      | None() ->
+        if (!deps.contains(dep)) {
+          deps.push(dep);
+          if (deps.size() >= 8) {
+            !seenDep = Some(SortedSet::createFromItems(deps))
+          }
+        }
+      };
+      query(dep)
+    };
+    res = try {
+      this.callbacks.eval(context, k, trackedQuery)
+    } catch {
+    | exn ->
+      unwindFixpointArrow(context, arrow);
+      context.!reads = readsCopy;
+      throw exn
+    };
+    context.leave(arrow);
+    // Exclude this node's own entry in `domain` (already watched by
+    // `fp-domain-sink`) to avoid re-evaluating it twice when `domain` changes.
+    ownPath = Path::create(this.domainName, k);
+    reads = context.reads.values().filter(p -> p != ownPath).collect(Array);
+    context.!reads = readsCopy;
+    depArr = if (deps.size() <= 1) deps.toArray() else {
+      deps.toArray().sorted()
+    };
+    (res, depArr, reads)
+  }
+
+  private fun coldBuild(
+    context: mutable Context,
+    domainKeys: Array<Key>,
+    outDir: EagerDir,
+    depsTimeStack: TimeStack,
+    prevRevision: Int,
+  ): void {
+    defaultMissing = this.callbacks.defaultMissing;
+    n = domainKeys.size();
+    idxByStr = mutable UnorderedMap<String, Int>[];
+    for (i in Range(0, n)) {
+      s = domainKeys[i].toString();
+      invariant(
+        idxByStr.maybeSet(s, i),
+        `BoolFixpointDir: non-injective Key.toString() collision on "${s}"`,
+      )
+    };
+    levelByIdx = Array::mfill(n, -1);
+    nodeByIdx = Array::mfill(n, BoolFixpointNode(Array[], Array[]));
+    rdepsByIdx = Array::fillBy(n, _ -> mutable Vector<Int>[]);
+    candRound = Array::mfill(n, -1);
+
+    newlyTrue = mutable Vector<Int>[];
+    // Round 0: evaluate every key in the domain against all-false (missing
+    // keys evaluate to `defaultMissing`, as external constants below level 0).
+    initQuery = (dep: Key) ->
+      defaultMissing && !idxByStr.containsKey(dep.toString());
+    for (i in Range(0, n)) {
+      k = domainKeys[i];
+      (res, deps, reads) = this.evalNode(context, k, depsTimeStack, initQuery);
+      nodeByIdx.set(i, BoolFixpointNode(deps, reads));
+      if (res) {
+        newlyTrue.push(i)
+      } else {
+        for (d in deps) {
+          idxByStr.maybeGet(d.toString()).each(di -> rdepsByIdx[di].push(i))
+        }
+      }
+    };
+
+    // Synchronous BFS rounds: nodes that become `true` in round `r` only saw
+    // `true` values from rounds `<= r - 1`, so `level = r` satisfies the
+    // support-level invariant automatically.
+    round = 0;
+    while (!newlyTrue.isEmpty()) {
+      for (i in newlyTrue) levelByIdx.set(i, round);
+      candidates = mutable Vector<Int>[];
+      for (i in newlyTrue) {
+        for (u in rdepsByIdx[i]) {
+          if (levelByIdx[u] < 0 && candRound[u] != round) {
+            candRound.set(u, round);
+            candidates.push(u)
+          }
+        }
+      };
+      newlyTrue.clear();
+      !round = round + 1;
+      isTrue = (dep: Key) ->
+        idxByStr.maybeGet(dep.toString()) match {
+        | Some(di) -> levelByIdx[di] >= 0
+        | None() -> defaultMissing
+        };
+      for (u in candidates) {
+        k = domainKeys[u];
+        prevDeps = nodeByIdx[u].deps;
+        (res, deps, reads) = this.evalNode(context, k, depsTimeStack, isTrue);
+        nodeByIdx.set(u, BoolFixpointNode(deps, reads));
+        if (res) {
+          newlyTrue.push(u)
+        } else {
+          prevSet = if (prevDeps.size() > 16) {
+            Some(SortedSet::createFromSortedDistinct(prevDeps))
+          } else {
+            None()
+          };
+          for (d in deps) {
+            already = prevSet match {
+            | Some(s) -> s.contains(d)
+            | None() -> prevDeps.contains(d)
+            };
+            if (!already) {
+              idxByStr.maybeGet(d.toString()).each(di ->
+                if (levelByIdx[di] < 0) rdepsByIdx[di].push(u)
+              )
+            }
+          }
+        }
+      }
+    };
+
+    // Register SKStore deps once per node with its final `reads`, build
+    // `outDir` in one sorted bulk pass, and build persisted `SortedMap`s in O(N).
+    tick = TickRange::create(context.getTick());
+    outRows = mutable Vector<FixedRow<Key, Array<File>>>[];
+    nodePairs = mutable Vector<(Key, BoolFixpointNode)>[];
+    levelPairs = mutable Vector<(Key, Int)>[];
+    finalRdepsByIdx = Array::fillBy(n, _ -> mutable Vector<Key>[]);
+    extraRdeps = mutable UnorderedMap<String, (Key, mutable Vector<Key>)>[];
+    oneFile: Array<File> = Array[IntFile(1)];
+    for (i in Range(0, n)) {
+      k = domainKeys[i];
+      node = nodeByIdx[i];
+      if (!node.reads.isEmpty()) {
+        context.updateNewDeps(
+          this.nodeArrow(k),
+          SortedSet::createFromItems(node.reads),
+        )
+      };
+      nodePairs.push((k, node));
+      for (d in node.deps) {
+        dStr = d.toString();
+        idxByStr.maybeGet(dStr) match {
+        | Some(di) -> finalRdepsByIdx[di].push(k)
+        | None() ->
+          entry = extraRdeps.getOrAdd(dStr, () -> (d, mutable Vector[]));
+          invariant(
+            entry.i0 == d,
+            `BoolFixpointDir: non-injective Key.toString() collision on "${dStr}"`,
+          );
+          entry.i1.push(k)
+        }
+      };
+      l = levelByIdx[i];
+      if (l >= 0) {
+        levelPairs.push((k, l));
+        outRows.push(FixedRow(k, oneFile, Path::create(this.outName, k), tick))
+      }
+    };
+    !outDir = outDir.bulkInitFixed(context, outRows);
+    context.setDir(outDir);
+
+    nodePairs.sortBy(p ~> p.i0);
+    nodes = SortedMap::createFromSortedDistinct(nodePairs.toArray());
+
+    levelPairs.sortBy(p ~> p.i0);
+    levels = SortedMap::createFromSortedDistinct(levelPairs.toArray());
+
+    rdepPairs = mutable Vector<(Key, SortedSet<Key>)>[];
+    for (i in Range(0, n)) {
+      users = finalRdepsByIdx[i];
+      if (!users.isEmpty()) {
+        rdepPairs.push(
+          (
+            domainKeys[i],
+            SortedSet::createFromSortedDistinct(users.toArray().sorted()),
+          ),
+        )
+      }
+    };
+    for ((_, entry) in extraRdeps.items()) {
+      (dKey, users) = entry;
+      rdepPairs.push(
+        (dKey, SortedSet::createFromSortedDistinct(users.toArray().sorted())),
+      )
+    };
+    rdepPairs.sortBy(p ~> p.i0);
+    rdeps = SortedMap::createFromSortedDistinct(rdepPairs.toArray());
+
+    nextRev = if (!outRows.isEmpty() || prevRevision == 0) {
+      prevRevision + 1
+    } else {
+      prevRevision
+    };
+    if (nextRev != prevRevision) {
+      this.writeRevision(context, nextRev)
+    };
+    this.saveState(context, BoolFixpointState(nodes, levels, rdeps, nextRev))
+  }
+
+  private fun sync(
+    context: mutable Context,
+    changedDomainOpt: ?SortedSet<Key>,
+    dirtyDepsOpt: ?SortedSet<Key>,
+  ): void {
+    state = this.loadState(context);
+    outDir = context.unsafeGetEagerDir(this.outName);
+    depsTimeStack = context.unsafeGetEagerDir(this.depsName).getTimeStack();
+
+    // Fast cold-build path when `outDir` has never been populated.
+    if (
+      state.nodes.isEmpty() &&
+      outDir.isUntouched() &&
+      (changedDomainOpt is Some _ ||
+        (changedDomainOpt is None() && dirtyDepsOpt is None()))
+    ) {
+      domainDir = context.unsafeGetEagerDir(this.domainName);
+      domainKeys = mutable Vector<Key>[];
+      for ((k, iter) in domainDir.unsafeGetFileIter(None())) {
+        if (iter.next().isSome()) domainKeys.push(k)
+      };
+      if (!domainKeys.isEmpty()) {
+        this.coldBuild(
+          context,
+          domainKeys.toArray(),
+          outDir,
+          depsTimeStack,
+          state.revision,
+        );
+        return void
+      }
+    };
+
+    defaultMissing = this.callbacks.defaultMissing;
+    nodes = state.nodes;
+    levels = state.levels;
+    rdeps = state.rdeps;
+    outChanged = false;
+
+    removed = mutable Vector<Key>[];
+    added = mutable Vector<Key>[];
+    dirty = SortedSet<Key>[];
+
+    changedDomainOpt.each(changedKeys -> {
+      domainDir = context.unsafeGetEagerDir(this.domainName);
+      for (k in changedKeys) {
+        if (!domainDir.getArrayRaw(k).isEmpty()) {
+          if (nodes.containsKey(k)) {
+            !dirty = dirty.set(k)
+          } else {
+            added.push(k)
+          }
+        } else if (nodes.containsKey(k)) {
+          removed.push(k)
+        }
+      }
+    });
+    dirtyDepsOpt.each(dirtyKeys ->
+      for (dk in dirtyKeys) {
+        dk match {
+        | FPNode(k) -> if (nodes.containsKey(k)) !dirty = dirty.set(k)
+        | _ -> void
+        }
+      }
+    );
+
+    setNode = (
+      ctx: mutable Context,
+      k: Key,
+      newDeps: Array<Key>,
+      newReads: Array<Path>,
+    ) -> {
+      oldNodeOpt = nodes.maybeGet(k);
+      oldReads = oldNodeOpt.map(n -> n.reads).default(Array[]);
+      if (!oldReads.isEmpty() || !newReads.isEmpty()) {
+        ctx.replaceDeps(
+          this.nodeArrow(k),
+          oldReads,
+          SortedSet::createFromItems(newReads),
+        )
+      };
+      oldDeps = oldNodeOpt.map(n -> n.deps).default(Array[]);
+      if (oldDeps != newDeps) {
+        oldSet = SortedSet::createFromItems(oldDeps);
+        newSet = SortedSet::createFromItems(newDeps);
+        for (d in newDeps) {
+          if (!oldSet.contains(d)) {
+            set = rdeps.maybeGet(d).default(SortedSet[]);
+            !rdeps = rdeps.set(d, set.set(k))
+          }
+        };
+        for (d in oldDeps) {
+          if (!newSet.contains(d)) {
+            rdeps.maybeGet(d).each(set -> {
+              next = set.remove(k);
+              !rdeps = if (next.isEmpty()) {
+                rdeps.remove(d)
+              } else {
+                rdeps.set(d, next)
+              }
+            })
+          }
+        }
+      };
+      !nodes = nodes.set(k, BoolFixpointNode(newDeps, newReads))
+    };
+
+    queuedStr = mutable UnorderedSet<String>[];
+    buckets = mutable UnorderedMap<Int, mutable Vector<Key>>[];
+    pendingLevels = SortedMap<Int, Bool>[];
+    enqueueDrop = (k: Key) -> {
+      levels.maybeGet(k).each(l ->
+        if (queuedStr.maybeInsert(k.toString())) {
+          buckets.getOrAdd(l, () -> mutable Vector[]).push(k);
+          !pendingLevels = pendingLevels.set(l, true)
+        }
+      )
+    };
+
+    // Phase 1: apply domain removals first so no remaining node evaluates a
+    // removed key as `true` (or, when `defaultMissing` is `true`, a removed
+    // `false` key transitions to `true` and wakes its readers).
+    toEvalFalse = mutable Vector<Key>[];
+    for (k in removed) {
+      !dirty = dirty.remove(k);
+      nodes.maybeGet(k).each(node -> {
+        !nodes = nodes.remove(k);
+        if (!node.reads.isEmpty()) {
+          context.removeDeps(this.nodeArrow(k), node.reads.iterator())
+        };
+        for (d in node.deps) {
+          rdeps.maybeGet(d).each(set -> {
+            next = set.remove(k);
+            !rdeps = if (next.isEmpty()) {
+              rdeps.remove(d)
+            } else {
+              rdeps.set(d, next)
+            }
+          })
+        }
+      });
+      levels.maybeGet(k) match {
+      | Some(oldLevel) ->
+        !levels = levels.remove(k);
+        (!outDir, ch) = this.writeOut(context, outDir, k, Array[]);
+        if (ch) !outChanged = true;
+        // When `defaultMissing` is `true`, removing a `true` key keeps its
+        // external value `true` (at level -1 < oldLevel), so no drop occurs.
+        if (!defaultMissing) {
+          rdeps.maybeGet(k).each(users ->
+            for (u in users) {
+              if (levels.maybeGet(u).map(lu -> lu > oldLevel).default(false)) {
+                enqueueDrop(u)
+              }
+            }
+          )
+        }
+      | None() ->
+        if (defaultMissing) {
+          rdeps.maybeGet(k).each(users ->
+            for (u in users) {
+              if (!levels.containsKey(u)) toEvalFalse.push(u)
+            }
+          )
+        }
+      }
+    };
+
+    // Phase 2: install newly added domain keys first so `nodes.containsKey`
+    // reflects the new domain; when `defaultMissing` is `true`, an added key
+    // starts `false` (down from external `true`), so its active readers enter
+    // DRed. Then check dirty `true` nodes at their current level.
+    for (k in added) {
+      !nodes = nodes.set(k, BoolFixpointNode(Array[], Array[]));
+      toEvalFalse.push(k);
+      if (defaultMissing) {
+        rdeps.maybeGet(k).each(users -> for (u in users) enqueueDrop(u))
+      }
+    };
+    dirtyDroppedStr = mutable UnorderedSet<String>[];
+    for (k in dirty) {
+      levels.maybeGet(k) match {
+      | None() -> toEvalFalse.push(k)
+      | Some(level) ->
+        (ok, newDeps, newReads) = this.evalNode(context, k, depsTimeStack, d ->
+          if (!nodes.containsKey(d)) {
+            defaultMissing
+          } else {
+            levels.maybeGet(d).map(ld -> ld < level).default(false)
+          }
+        );
+        if (ok) {
+          setNode(context, k, newDeps, newReads)
+        } else {
+          dirtyDroppedStr.insert(k.toString());
+          enqueueDrop(k)
+        }
+      }
+    };
+
+    // Phase 3: Delete (level-ordered DRed). A candidate still provable from
+    // non-deleted keys strictly below its level (or missing external `true`
+    // keys) keeps its place and stops the flood, updating its witness `deps`
+    // to the proof that saved it.
+    deleted = mutable Vector<Key>[];
+    deletedStr = mutable UnorderedSet<String>[];
+    loop {
+      pendingLevels.removeMin() match {
+      | None() -> break void
+      | Some((level, _, rest)) ->
+        !pendingLevels = rest;
+        buckets.maybeGet(level).each(bucket -> {
+          for (k in bucket) {
+            if (!levels.containsKey(k)) continue;
+            kStr = k.toString();
+            keep = if (dirtyDroppedStr.contains(kStr)) {
+              false
+            } else {
+              (ok, newDeps, newReads) = this.evalNode(
+                context,
+                k,
+                depsTimeStack,
+                d ->
+                  if (!nodes.containsKey(d)) {
+                    defaultMissing
+                  } else {
+                    !deletedStr.contains(d.toString()) &&
+                      levels.maybeGet(d).map(ld -> ld < level).default(false)
+                  }
+                ,
+              );
+              if (ok) setNode(context, k, newDeps, newReads);
+              ok
+            };
+            if (!keep) {
+              deleted.push(k);
+              deletedStr.insert(kStr);
+              rdeps.maybeGet(k).each(users ->
+                for (u in users) {
+                  if (levels.maybeGet(u).map(lu -> lu > level).default(false)) {
+                    enqueueDrop(u)
+                  }
+                }
+              )
+            }
+          };
+          buckets.remove(level)
+        })
+      }
+    };
+    for (k in deleted) {
+      !levels = levels.remove(k)
+    };
+
+    // Phase 4: Rederive deleted keys and raise newly added / dirty-false keys.
+    workQueue = mutable Vector<Key>[];
+    inQueueStr = mutable UnorderedSet<String>[];
+    pushWork = (k: Key) -> {
+      if (
+        nodes.containsKey(k) &&
+        !levels.containsKey(k) &&
+        inQueueStr.maybeInsert(k.toString())
+      ) {
+        workQueue.push(k)
+      }
+    };
+    for (k in deleted) pushWork(k);
+    for (k in toEvalFalse) pushWork(k);
+
+    newlyActive = mutable Vector<Key>[];
+    wi = 0;
+    while (wi < workQueue.size()) {
+      k = workQueue[wi];
+      !wi = wi + 1;
+      inQueueStr.remove(k.toString());
+      if (!nodes.containsKey(k) || levels.containsKey(k)) continue;
+      hasTrueDep = false;
+      maxDepLevel = 0;
+      (res, newDeps, newReads) = this.evalNode(context, k, depsTimeStack, d ->
+        if (!nodes.containsKey(d)) {
+          defaultMissing
+        } else {
+          levels.maybeGet(d) match {
+          | Some(ld) ->
+            !hasTrueDep = true;
+            !maxDepLevel = max(maxDepLevel, ld);
+            true
+          | None() -> false
+          }
+        }
+      );
+      setNode(context, k, newDeps, newReads);
+      if (res) {
+        newLevel = if (hasTrueDep) maxDepLevel + 1 else 0;
+        !levels = levels.set(k, newLevel);
+        newlyActive.push(k);
+        rdeps.maybeGet(k).each(users -> for (u in users) pushWork(u))
+      }
+    };
+
+    // Publish output diffs: keys that stayed `true` across Delete+Rederive do
+    // not even touch `outDir`.
+    oneFile: Array<File> = Array[IntFile(1)];
+    for (k in newlyActive) {
+      if (!deletedStr.contains(k.toString())) {
+        (!outDir, ch) = this.writeOut(context, outDir, k, oneFile);
+        if (ch) !outChanged = true
+      }
+    };
+    for (k in deleted) {
+      if (!levels.containsKey(k)) {
+        (!outDir, ch) = this.writeOut(context, outDir, k, Array[]);
+        if (ch) !outChanged = true
+      }
+    };
+
+    context.setDir(outDir);
+    nextRev = if (outChanged || state.revision == 0) {
+      state.revision + 1
+    } else {
+      state.revision
+    };
+    if (nextRev != state.revision) {
+      this.writeRevision(context, nextRev)
+    };
+    this.saveState(context, BoolFixpointState(nodes, levels, rdeps, nextRev))
+  }
+}
+
+module end;

@@ -1,0 +1,142 @@
+// Inlining (src/reactive/Inline.sk), checked at -O2 by run.sh.
+
+class MyExn(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+// Small: inlined.
+fun twice(x: Int): Int {
+  x * 2
+}
+
+// Several results.
+fun pair(x: Int): (Int, Int) {
+  (x, x + 1)
+}
+
+// Inlines twice, then is inlined itself.
+fun quad(x: Int): Int {
+  twice(twice(x))
+}
+
+// A loop: not inlined.
+fun sumTo(n: Int): Int {
+  total = 0;
+  for (i in Range(0, n + 1)) !total = total + i;
+  total
+}
+
+// Takes a closure: inlined with its loop.
+fun applyAll(xs: Array<Int>, f: Int -> Int): Int {
+  total = 0;
+  for (x in xs) !total = total + f(x);
+  total
+}
+
+// Direct recursion: never inlined into itself.
+fun fact(n: Int): Int {
+  if (n <= 1) 1 else n * fact(n - 1)
+}
+
+// A recursive component: its members never inline each other.
+fun isEven(n: Int): Bool {
+  if (n == 0) true else isOdd(n - 1)
+}
+
+fun isOdd(n: Int): Bool {
+  if (n == 0) false else isEven(n - 1)
+}
+
+// Throws: inlined inside a try, the exception reaches the caller's catch.
+fun check(x: Int): Int {
+  if (x < 0) throw MyExn("negative " + x);
+  x
+}
+
+// Decided after their own inlining (inline-O2.ll-must). Six small getters:
+// six calls are over the limit, their inlined bodies are not.
+class Six(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) {
+  fun getA(): Int {
+    this.a
+  }
+  fun getB(): Int {
+    this.b
+  }
+  fun getC(): Int {
+    this.c
+  }
+  fun getD(): Int {
+    this.d
+  }
+  fun getE(): Int {
+    this.e
+  }
+  fun getF(): Int {
+    this.f
+  }
+}
+
+fun sumSix(s: Six): Int {
+  s.getA() + s.getB() + s.getC() + s.getD() + s.getE() + s.getF()
+}
+
+// Small: inlined into twoMixes. Two calls are small, the two inlined bodies
+// are not: twoMixes is not inlined.
+fun mix(x: Int): Int {
+  x * 3 + (x / 7) - (x % 5) + (x * x) - 11
+}
+
+fun twoMixes(x: Int): Int {
+  mix(x) + mix(x + 1)
+}
+
+@no_inline
+fun kept(x: Int): Int {
+  x + 1
+}
+
+// Devirtualization after inlining: the iterator of the loop and the
+// closure are built in the function; their calls become direct.
+base class Shape {
+  fun area(): Int;
+}
+class Square(side: Int) extends Shape {
+  fun area(): Int {
+    this.side * this.side
+  }
+}
+class Rect(w: Int, h: Int) extends Shape {
+  fun area(): Int {
+    this.w * this.h
+  }
+}
+
+@no_inline
+fun localLoop(n: Int): Int {
+  total = 0;
+  for (x in Array[n, n + 1, n + 2]) !total = total + x;
+  s: Shape = Square(n);
+  total + s.area() + Array[1, 2].map(x -> x * n).size()
+}
+
+@no_inline
+fun shapes(xs: Array<Shape>): Int {
+  xs.map(s -> s.area()).foldl((a, b) -> a + b, 0)
+}
+
+fun main(): void {
+  (a, b) = pair(20);
+  print_raw(`${twice(21)} ${quad(5)} ${a} ${b}\n`);
+  print_raw(`${sumTo(10)} ${applyAll(Array[1, 2, 3], x -> x * x)}\n`);
+  print_raw(`${fact(10)} ${isEven(10)} ${isOdd(7)} ${kept(41)}\n`);
+  print_raw(`${sumSix(Six(1, 2, 3, 4, 5, 6))} ${twoMixes(2)}\n`);
+  print_raw(`${localLoop(3)} ${shapes(Array[Square(2), Rect(2, 3)])}\n`);
+  msg = try {
+    `${check(3)} ${check(-2)}`
+  } catch {
+  | e -> e.getMessage()
+  };
+  print_raw(msg + "\n")
+}

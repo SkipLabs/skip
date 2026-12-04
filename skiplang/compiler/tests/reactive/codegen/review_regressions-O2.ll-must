@@ -1,0 +1,7 @@
+# triggerMixedGcRoot must pass non-zero GC roots (not ptr null, i64 0) to
+# SKIP_Obstack_collect when a loaded field may hold either a stack or heap ref,
+# and must heap-allocate the mixed `Inner` so a vtable-less stack address is
+# never passed to SKIP_Obstack_collect on the `cond == false` path.
+in sk.triggerMixedGcRoot: ! @SKIP_Obstack_collect\(ptr [^,]+, ptr null, i64 0\)
+in sk.triggerMixedGcRoot: @SKIP_Obstack_collect\(
+in sk.triggerMixedGcRoot: @SKIP_Obstack_alloc\(

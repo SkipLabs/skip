@@ -1,0 +1,190 @@
+// Wasm32 codegen smoke test for the reactive backend (run-wasm.sh).
+
+base class Shape {
+  fun area(): Int;
+}
+class Circle(r: Int) extends Shape {
+  fun area(): Int {
+    this.r * this.r * 3
+  }
+}
+class Rect(w: Int, h: Int) extends Shape {
+  fun area(): Int {
+    this.w * this.h
+  }
+}
+
+base class Cell<+T> {
+  children =
+  | ValCell(v: T)
+  | BoomCell()
+  fun get(): T
+  | ValCell(v) -> v
+  | BoomCell() -> throw Boom("empty")
+}
+
+base class HasA{a: Int}
+base class HasB{b: String}
+class HasBoth{c: Int} extends HasA, HasB uses Equality, Hashable
+
+class Boom(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+value class Entry(k: Int, tag: String, flag: Bool)
+
+fun describe(s: String): Int {
+  s match {
+  | "alpha" -> 10
+  | "beta" -> 20
+  | _ -> 99
+  }
+}
+
+fun genEvens(n: Int): mutable Iterator<Int> {
+  for (i in Range(0, n)) {
+    if (i % 2 == 0) yield i * i
+  }
+}
+
+@wasm_export("run_smoke")
+fun run_smoke(n: Int): Int {
+  // Virtual dispatch + TypeSwitch
+  shapes: Array<Shape> = Array[Circle(n), Rect(n, n + 1)];
+  areaSum = shapes.map(s -> s.area()).foldl((a, b) -> a + b, 0);
+  kindSum = shapes.foldl(
+    (acc, s) ->
+      acc +
+        (s match {
+        | Circle(r) -> r
+        | Rect(w, h) -> w + h
+        }),
+    0,
+  );
+
+  // Multi-parent field layout + Equality (native_eq) + Hashable (SKIP_hash)
+  x1 = HasBoth{a => n, b => "ok", c => n + 1};
+  x2 = HasBoth{a => n, b => "ok", c => n + 1};
+  x3 = HasBoth{a => n, b => "no", c => n + 1};
+  aView: HasA = x1;
+  bView: HasB = x1;
+  mpOk = if (
+    x1 == x2 &&
+    x1 != x3 &&
+    x1.hash() == x2.hash() &&
+    aView.a == n &&
+    bView.b == "ok"
+  ) 1 else {
+    0
+  };
+
+  // String intrinsics, join, StringSwitch, hash, isEmpty
+  s = Array["al", "pha"].join("");
+  sw = describe(s) + describe("beta") + describe("other");
+  bs = String.byteSize(s).toInt();
+  b0 = String.getByte(s, 0).toInt();
+  strOk = if (s.hash() == "alpha".hash() && !s.isEmpty() && "".isEmpty()) {
+    1
+  } else {
+    0
+  };
+
+  // Array of multi-slot value classes + clone + With
+  entries = Array::fillBy(5, i ->
+    Entry(i, if (i % 2 == 0) "e" else "o", i > 2)
+  );
+  cloned = entries.clone();
+  vSum = cloned.foldl(
+    (acc, e) ->
+      acc + e.k + (if (e.flag) 10 else 0) + String.byteSize(e.tag).toInt(),
+    0,
+  );
+  xWith = x1 with {c => 10};
+  withVal = xWith.a + xWith.c;
+
+  // Try/catch via SKIP_etry + js_throw
+  caught = try {
+    if (n > 0) throw Boom("err-" + n);
+    0
+  } catch {
+  | Boom(msg) -> String.byteSize(msg).toInt()
+  | _ -> -1
+  };
+
+  // Generator
+  gSum = genEvens(n + 3).foldl((a, b) -> a + b, 0);
+
+  // Runtime.phys_eq + Float::negate + nested Option<Option<RefClass>> sentinel
+  peq = if (Runtime.phys_eq(n, n) && !Runtime.phys_eq(n, n + 1)) 1 else 0;
+  fok = if (-1.5 < 0.0) 1 else 0;
+  o0: ??Circle = None();
+  o1: ??Circle = Some(None());
+  o2: ??Circle = Some(Some(Circle(n)));
+  nestedOk =
+    (o0 is None()) &&
+    (o1 match {
+    | Some(None()) -> true
+    | _ -> false
+    }) &&
+    (o2 match {
+    | Some(Some(Circle(r))) -> r == n
+    | _ -> false
+    });
+  if (!nestedOk) return -9999;
+
+  // Virtual dispatch to a method override returning `_` (`BoomCell::get`
+  // returns `_` while `Cell<Int>::get` expects `Int` / `i64`): exercises the
+  // vtable adapter thunk when scalar return shapes differ on Wasm `call_indirect`.
+  vBottomOk = try {
+    intCells: Array<Cell<Int>> = Array[ValCell(n), BoomCell()];
+    _ = intCells[1].get();
+    false
+  } catch {
+  | Boom(msg) -> msg == "empty"
+  | _ -> false
+  };
+  if (!vBottomOk) return -9998;
+
+  // SKStore Context + EagerDir + map + update + withRegion
+  ctx = SKStore.Context::create{}.mclone();
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/in/"),
+    Array::fillBy(6, i -> (SKStore.IID(i), SKStore.IntFile(i + n))),
+  );
+  outDir = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/out/"),
+    (_c, writer, k, vs) ~> writer.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  ctx.update();
+  inDir.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(50)]);
+  ctx.update();
+  storeSum = SKStore.withRegion(ctx, (_, c) ~> {
+    acc = 0;
+    for (i in Range(0, 6)) {
+      !acc = acc + outDir.get(c, SKStore.IID(i)).value
+    };
+    acc
+  });
+
+  areaSum +
+    kindSum +
+    mpOk * 1000 +
+    sw +
+    bs +
+    b0 +
+    strOk +
+    vSum +
+    withVal +
+    caught * 10 +
+    gSum +
+    peq +
+    fok +
+    storeSum
+}

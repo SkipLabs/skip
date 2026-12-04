@@ -1,0 +1,151 @@
+/**
+ * Scalar shapes of canonical types.
+ *
+ * A value of a reference class, String or a builtin scalar is one scalar.
+ * A value of a value class is the concatenation of the shapes of its fields,
+ * recursively (Specializer::scalarize). Field types of a frozen value class
+ * are frozen too.
+ *
+ * Pure functions of the canonical type and the generic classes: they can be
+ * called from any phase without a shared environment.
+ */
+
+module alias O = ReactiveGIR;
+
+module ReactiveShapes;
+
+// Scalar representation of builtin classes (Specializer::createSClassCPS).
+fun builtinScalar(name: String): ?ReactiveIR.Scalar {
+  name match {
+  | "Bool" -> Some(ReactiveIR.SInt(1))
+  | "Char" -> Some(ReactiveIR.SInt(32))
+  | "Int" -> Some(ReactiveIR.SInt(64))
+  | "Int8" -> Some(ReactiveIR.SInt(8))
+  | "Int16" -> Some(ReactiveIR.SInt(16))
+  | "Int32" -> Some(ReactiveIR.SInt(32))
+  | "Int128" -> Some(ReactiveIR.SInt(128))
+  | "Float" -> Some(ReactiveIR.SFloat(64))
+  | "Runtime.GCPointer" -> Some(ReactiveIR.SGCPointer())
+  | "Runtime.NonGCPointer" -> Some(ReactiveIR.SNonGCPointer())
+  | "String" -> Some(ReactiveIR.SGCPointer())
+  | _ -> None()
+  }
+}
+
+fun ty(t: O.GTapply): ReactiveIR.Ty {
+  ReactiveIR.Ty(ReactiveIR.ClassId::fromType(t), t.mutability)
+}
+
+// The structure of a value: a scalar, or the fields of a value class (which
+// may themselves be empty, as `void` is).
+base class Shape {
+  children =
+  | ShapeLeaf(ty: ReactiveIR.Ty, scalar: ReactiveIR.Scalar)
+  | ShapeInner(fields: Array<(String, Shape)>)
+
+  // Scalar leaves in order, with their dotted path.
+  fun leaves(): Array<ReactiveIR.Leaf> {
+    out = mutable Vector<ReactiveIR.Leaf>[];
+    this.addLeaves("", out);
+    out.toArray()
+  }
+
+  fun addLeaves(path: String, out: mutable Vector<ReactiveIR.Leaf>): void {
+    this match {
+    | ShapeLeaf(t, scalar) -> out.push(ReactiveIR.Leaf(path, t, scalar))
+    | ShapeInner(fields) ->
+      for (f in fields) f.i1.addLeaves(ReactiveTypes.dotJoin(path, f.i0), out)
+    }
+  }
+}
+
+// The shape of a value of canonical type `t` (Specializer::scalarize).
+fun shape(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+): Shape {
+  gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+  builtinScalar(gclass.name.id) match {
+  | Some(scalar) -> ShapeLeaf(ty(t), scalar)
+  | None() if (!gclass.kind.isValueClass()) ->
+    ShapeLeaf(ty(t), ReactiveIR.SGCPointer())
+  | None() ->
+    ShapeInner(
+      gclass.fields.map(field -> {
+        fieldType = ReactiveTypes.canonical(
+          context,
+          converter,
+          ReactiveTypes.asApply(
+            ReactiveModel.substitute(gclass.tparams, t.targs, field.typ),
+          ),
+        );
+        // A frozen value class makes its fields frozen.
+        if (t.mutability == DeepFrozen()) {
+          !fieldType = fieldType with {mutability => DeepFrozen()}
+        };
+        (field.name, shape(context, converter, fieldType))
+      }),
+    )
+  }
+}
+
+// The scalar leaves of a value of canonical type `t`. Void and empty value
+// classes have none.
+fun leaves(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+): Array<ReactiveIR.Leaf> {
+  shape(context, converter, t).leaves()
+}
+
+// Whether a type is void (no runtime value at all).
+fun isVoid(t: O.GTapply): Bool {
+  t.generic.nameStr() == "Void"
+}
+
+// Can a value of this type exist at runtime? `_` (tAny) cannot, nor a class
+// marked so, nor a class with a non-instantiatable field (createSClassCPS).
+// Cyclic reference classes (`seen`) are instantiatable: a back-edge does not
+// make a class empty.
+fun canInstantiate(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+): Bool {
+  canInstantiateRec(context, converter, t, mutable UnorderedSet[])
+}
+
+private const kMaxCanInstantiateDepth: Int = 32;
+
+private fun canInstantiateRec(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+  seen: mutable UnorderedSet<String>,
+): Bool {
+  if (ReactiveModel.typeDepth(t) > kMaxCanInstantiateDepth) return true;
+  gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+  if (gclass.name.id == "Unsafe.RawStorage") return true;
+  if (t.generic is O.GeneratorLazyGClass _) return true;
+  if (!gclass.canInstantiate) return false;
+  id = ReactiveModel.classIdentity(t);
+  if (!seen.maybeInsert(id)) return true;
+  gclass.fields.all(field ->
+    canInstantiateRec(
+      context,
+      converter,
+      ReactiveTypes.canonical(
+        context,
+        converter,
+        ReactiveTypes.asApply(
+          ReactiveModel.substitute(gclass.tparams, t.targs, field.typ),
+        ),
+      ),
+      seen,
+    )
+  )
+}
+
+module end;

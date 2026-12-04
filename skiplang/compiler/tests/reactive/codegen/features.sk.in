@@ -1,0 +1,211 @@
+base class Shape {
+  children =
+  | Circle(r: Float)
+  | Rect(w: Int, h: Int)
+  fun area(): Float
+  | Circle(r) -> 3.0 * r * r
+  | Rect(w, h) -> (w * h).toFloat()
+}
+
+value class P(x: Int, y: Int) {
+  fun swap(): P {
+    P(this.y, this.x)
+  }
+}
+
+// The derived == compares a List field: List::== is inherited by List.Cons and
+// takes a method type parameter given by tparamInherit, in List's terms.
+class Msgs{messages: List<Int>} uses Equality
+
+// Base class with a generic == (using tparamInherit against Equality::==) and
+// a `this`-returning method that causes == to be copied down to each subclass:
+// calling isEqual on Bag<BagElem> must resolve tparamInherit on Bag, not only
+// on the concrete subclass.
+base class Bag<+T> uses Equality[T: Equality] {
+  fun keep(p: T -> Bool): this;
+  fun ==<U: Equality>[T: U](other: Bag<U>): Bool {
+    (this, other) match {
+    | (BagArr(x), BagArr(y)) -> x == y
+    | (BagMap(x), BagMap(y)) -> x == y
+    | _ -> false
+    }
+  }
+  fun !=<U: Equality>[T: U](other: Bag<U>): Bool {
+    !(this == other)
+  }
+}
+
+class BagArr<+T>(xs: Array<T>) extends Bag<T> {
+  fun keep(p: T -> Bool): this {
+    BagArr(this.xs.filter(p))
+  }
+}
+
+class BagMap<+T>(xs: SortedMap<String, T>) extends Bag<T> {
+  fun keep(p: T -> Bool): this {
+    BagMap(this.xs.filter((_, x) -> p(x)))
+  }
+}
+
+base class BagElem uses Equality {
+  children =
+  | BEInt(n: Int)
+  | BEWrap(bag: Bag<BagElem>)
+}
+
+// Multiple inheritance of fields from two unrelated supertypes (Layout.sk
+// multi-parent component solver).
+base class HasId{id: Int}
+base class HasTag{tag: String}
+base class TaggedItem extends HasId, HasTag
+class NamedItem{label: String} extends TaggedItem
+
+@no_inline
+fun readId(x: HasId): Int {
+  x.id
+}
+
+@no_inline
+fun readTag(x: HasTag): String {
+  x.tag
+}
+
+const kTable: Array<Int> = Array[1, 2, 3, 4];
+const kScale: Int = 10;
+const kFlag: Bool = false;
+// Unused non-trivial const initializer: must still run in SKIP_initializeSkip
+// (the same mechanism that runs `Random._unit = init()`).
+const _unusedStartupSideEffect: void = print_raw("const-init\n");
+
+@no_inline
+fun useScalarConsts(x: Int): Int {
+  if (kFlag) -1 else x * kScale
+}
+
+class MyExn(msg: String) extends Exception {
+  fun getMessage(): String {
+    "my " + this.msg
+  }
+}
+
+fun divmod(a: Int, b: Int): (Int, Int) {
+  (a / b, a % b)
+}
+
+@no_inline
+fun kind(s: Shape): String {
+  s match {
+  | Circle _ -> "circle"
+  | Rect _ -> "rect"
+  }
+}
+
+// Mixed match: a concrete case before a base-class case before another concrete
+// case, to check that final cases use a `switch i64` on classHash while base
+// cases still check `ancestors` in order.
+base class Expr {
+  children =
+  | ELit(n: Int)
+  | EOther()
+}
+base class EBin extends Expr {
+  children =
+  | EAdd(a: Int, b: Int)
+  | EMul(a: Int, b: Int)
+}
+
+@no_inline
+fun evalExpr(e: Expr): Int {
+  e match {
+  | ELit(n) -> n
+  | EBin _ -> 100
+  | EOther() -> -1
+  }
+}
+
+// A match on strings: a switch on the string header (size and hash), then
+// one comparison. Cases of the same size, the empty string, non-ASCII text.
+@no_inline
+fun word(s: String): Int {
+  s match {
+  | "" -> 0
+  | "ab" -> 1
+  | "ba" -> 2
+  | "abc" -> 3
+  | "été" -> 4
+  | _ -> -1
+  }
+}
+
+fun main(): void {
+  shapes = Array<Shape>[Circle(1.0), Rect(2, 3)];
+  for (s in shapes) print_raw(kind(s) + " " + s.area().toString() + "\n");
+  p = P(1, 2).swap();
+  print_raw(`${p.x} ${p.y}\n`);
+  print_raw(kTable.map(x -> x * 10).toString() + "\n");
+  (q, r) = divmod(17, 5);
+  print_raw(`${q} ${r}\n`);
+  v = mutable Vector[3, 1, 2];
+  v.sort();
+  print_raw(v.toString() + "\n");
+  m = mutable Map["a" => 1, "b" => 2];
+  m.set("c", 3);
+  print_raw(`${m.size()} ${m["b"]}\n`);
+  msg = try {
+    throw MyExn("boom")
+  } catch {
+  | e -> e.getMessage()
+  };
+  print_raw(msg + "\n");
+  opt: ?Int = if (q > 2) Some(q) else None();
+  print_raw(
+    opt match {
+    | Some(x) -> `some ${x}`
+    | None() -> "none"
+    } + "\n",
+  );
+  // A type parameter constrained to an option (filterNone's T: ?U).
+  print_raw(
+    Array<?String>[Some("a"), None(), Some("b")].filterNone().toString() +
+      " " +
+      Array<?Int>[Some(1), None(), Some(3)].filterNone().toString() +
+      "\n",
+  );
+  s = "hello world";
+  s match {
+  | "hello world" -> print_raw("matched\n")
+  | _ -> print_raw("no\n")
+  };
+  print_raw(
+    Array[
+      "",
+      "ab",
+      "ba",
+      "abc",
+      "été",
+      "a" + "b",
+      "b" + "a",
+      "ét" + "é",
+      "abcd",
+      "x",
+    ].map(word).toString() + "\n",
+  );
+  m1 = Msgs{messages => List[1, 2]};
+  m2 = Msgs{messages => List[1, 3]};
+  print_raw(`${m1 == m1} ${m1 == m2}\n`);
+  be: BagElem = BEInt(1);
+  b1: BagElem = BEWrap(BagArr(Array[be]));
+  b2: BagElem = BEWrap(BagMap(SortedMap["k" => be]));
+  print_raw(`${b1 == b1} ${b1 == b2} ${b2 == b2}\n`);
+  item = NamedItem{id => 7, tag => "ok", label => "lbl"};
+  print_raw(`${readId(item)} ${readTag(item)} ${item.label}\n`);
+  print_raw(
+    `${evalExpr(ELit(5))} ${evalExpr(EAdd(1, 2))} ${evalExpr(EOther())}\n`,
+  );
+  // String.split is a generator (String::splitIterator).
+  print_raw("x=1;y=2".split(";").collect(Array).toString() + "\n");
+  print_raw(`${useScalarConsts(4)}\n`);
+  // Random._unit runs SKIP_random_init() in SKIP_initializeSkip, so two
+  // Ksuid::create() calls produce distinct 128-bit random payloads.
+  print_raw(`${Ksuid::create() != Ksuid::create()}\n`)
+}

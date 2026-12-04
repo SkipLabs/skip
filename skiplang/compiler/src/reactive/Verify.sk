@@ -1,0 +1,312 @@
+/**
+ * Structural checks on ReactiveIR functions:
+ *
+ * - every value is defined once;
+ * - every used value is defined and (in reachable blocks) dominated by its
+ *   definition;
+ * - every block's `positions` and `scopes` arrays match `instrs.size()`;
+ * - every `Spill` / `Reload` / `GcCollect` slot index is in `0..gcSlots.size()`;
+ * - every jump target is a block of the function;
+ * - every direct call names a function of the program.
+ */
+
+module alias IR = ReactiveIR;
+
+module ReactiveVerify;
+
+fun usedValues(i: IR.Instr): Array<IR.ValueId> {
+  i match {
+  | IR.Const _
+  | IR.LandingPad _ ->
+    Array[]
+  | IR.Call(_, _, args, _) -> args
+  | IR.NewObject(_, _, args, _) -> args
+  | IR.NewArray(_, _, args, _) -> args
+  | IR.GetField(_, _, obj, _) -> Array[obj]
+  | IR.SetField(obj, _, v) -> Array[obj, v]
+  | IR.With(_, _, obj, fields) -> Array[obj].concat(fields.map(f -> f.i1))
+  | IR.GetConst _ -> Array[]
+  | IR.Cast(_, _, v)
+  | IR.Freeze(_, _, v)
+  | IR.ZeroExtend(_, _, v)
+  | IR.Reinterpret(_, _, v) ->
+    Array[v]
+  | IR.IntNe(_, a, b) -> Array[a, b]
+  | IR.Yield(vs) -> vs
+  | IR.DebugValue(_, _, vs, _, _, _) -> vs
+  | IR.GcNote _ -> Array[]
+  | IR.GcCollect(note, _, _, escapes, _) -> Array[note].concat(escapes)
+  | IR.Spill(_, v) -> Array[v]
+  | IR.Reload _ -> Array[]
+  }
+}
+
+fun definedValues(i: IR.Instr): Array<IR.ValueId> {
+  i match {
+  | IR.Const(r, _)
+  | IR.NewObject(r, _, _, _)
+  | IR.NewArray(r, _, _, _)
+  | IR.GetField(r, _, _, _)
+  | IR.With(r, _, _, _)
+  | IR.GetConst(r, _, _, _)
+  | IR.Cast(r, _, _)
+  | IR.Freeze(r, _, _)
+  | IR.ZeroExtend(r, _, _)
+  | IR.Reinterpret(r, _, _)
+  | IR.IntNe(r, _, _)
+  | IR.LandingPad(r)
+  | IR.GcNote(r)
+  | IR.Reload(r, _, _) ->
+    Array[r]
+  | IR.Call(results, _, _, _) -> results.map(r -> r.i0)
+  | IR.SetField _
+  | IR.Yield _
+  | IR.DebugValue _
+  | IR.GcCollect _
+  | IR.Spill _ ->
+    Array[]
+  }
+}
+
+fun terminatorValues(t: IR.Terminator): Array<IR.ValueId> {
+  t match {
+  | IR.Return(vs) -> vs
+  | IR.If(p, _, _) -> Array[p]
+  | IR.IntSwitch(v, _, _)
+  | IR.StringSwitch(v, _, _)
+  | IR.TypeSwitch(v, _, _, _)
+  | IR.Throw(v) ->
+    Array[v]
+  | IR.Invoke(call, _, _) -> usedValues(call)
+  | IR.Jump _
+  | IR.Unreachable _
+  | IR.YieldBreak _ ->
+    Array[]
+  }
+}
+
+fun targets(t: IR.Terminator): Array<IR.BlockId> {
+  t match {
+  | IR.Jump(b) -> Array[b]
+  | IR.If(_, a, b) -> Array[a, b]
+  | IR.IntSwitch(_, _, ts)
+  | IR.StringSwitch(_, _, ts)
+  | IR.TypeSwitch(_, _, _, ts) ->
+    ts
+  | IR.Invoke(_, n, l) -> Array[n, l]
+  | IR.Return _
+  | IR.Throw _
+  | IR.Unreachable _
+  | IR.YieldBreak _ ->
+    Array[]
+  }
+}
+
+fun directCallee(i: IR.Instr): ?IR.FunId {
+  i match {
+  | IR.Call(_, IR.Direct(f), _, _) -> Some(f)
+  | _ -> None()
+  }
+}
+
+private fun immediateDominators(
+  f: IR.Function,
+  blockIndex: readonly UnorderedMap<Int, Int>,
+): Array<Int> {
+  n = f.blocks.size();
+  if (n == 0) return Array[];
+  succs = f.blocks.map(b ->
+    targets(b.terminator).filterMap(t -> blockIndex.maybeGet(t.id))
+  );
+  order = mutable Vector<Int>[];
+  seen = Array::mfill(n, false);
+  work = mutable Vector[(0, 0)];
+  seen.set(0, true);
+  while (!work.isEmpty()) {
+    (b, k) = work.pop();
+    if (k < succs[b].size()) {
+      work.push((b, k + 1));
+      s = succs[b][k];
+      if (!seen[s]) {
+        seen.set(s, true);
+        work.push((s, 0))
+      }
+    } else {
+      order.push(b)
+    }
+  };
+  rpo = order.toArray().reversed().collect(Array);
+  rank = Array::mfill(n, -1);
+  rpo.eachWithIndex((i, b) -> rank.set(b, i));
+  preds = Array::mfillBy(n, _ -> mutable Vector<Int>[]);
+  for (b in rpo) for (s in succs[b]) preds[s].push(b);
+  idom = Array::mfill(n, -1);
+  idom.set(0, 0);
+  intersect = (a0: Int, b0: Int) -> {
+    a = a0;
+    b = b0;
+    while (a != b) {
+      while (rank[a] > rank[b]) !a = idom[a];
+      while (rank[b] > rank[a]) !b = idom[b]
+    };
+    a
+  };
+  changed = true;
+  while (changed) {
+    !changed = false;
+    for (b in rpo) {
+      if (b == 0) continue;
+      newIdom = -1;
+      for (p in preds[b]) {
+        if (idom[p] == -1) continue;
+        !newIdom = if (newIdom == -1) p else intersect(p, newIdom)
+      };
+      if (newIdom != idom[b]) {
+        idom.set(b, newIdom);
+        !changed = true
+      }
+    }
+  };
+  idom.chill()
+}
+
+// Returns the problems found in `f`; `known` holds every function id of the
+// program.
+fun check(f: IR.Function, known: readonly UnorderedSet<String>): Array<String> {
+  errors = mutable Vector<String>[];
+  blockIndex = mutable UnorderedMap<Int, Int>[];
+  for ((bi, b) in f.blocks.items()) {
+    if (blockIndex.containsKey(b.id.id)) {
+      errors.push(`${f.id}: block ${b.id} defined twice`)
+    } else {
+      blockIndex.set(b.id.id, bi)
+    };
+    if (b.positions.size() != b.instrs.size()) {
+      errors.push(
+        `${f.id}: ${
+          b.id
+        } has ${b.positions.size()} positions for ${b.instrs.size()} instrs`,
+      )
+    };
+    if (b.scopes.size() != b.instrs.size()) {
+      errors.push(
+        `${f.id}: ${
+          b.id
+        } has ${b.scopes.size()} scopes for ${b.instrs.size()} instrs`,
+      )
+    }
+  };
+  defLoc = mutable UnorderedMap<Int, (Int, Int)>[];
+  stackObjectIds = mutable UnorderedSet<Int>[];
+  define = (v: IR.ValueId, blk: Int, idx: Int) -> {
+    if (defLoc.containsKey(v.id)) {
+      errors.push(`${f.id}: ${v} defined twice`)
+    } else {
+      defLoc.set(v.id, (blk, idx))
+    }
+  };
+  for (p in f.params) define(p.value, -1, -1);
+  for ((bi, b) in f.blocks.items()) {
+    for ((idx, i) in b.instrs.items()) {
+      for (v in definedValues(i)) define(v, bi, idx);
+      i match {
+      | IR.NewObject(r, _, _, true) -> stackObjectIds.insert(r.id)
+      | _ -> void
+      }
+    };
+    b.terminator match {
+    | IR.Invoke(call, normal, _) ->
+      normalIdx = blockIndex.maybeGet(normal.id).default(-2);
+      for (v in definedValues(call)) define(v, normalIdx, -1)
+    | _ -> void
+    }
+  };
+  idom = immediateDominators(f, blockIndex);
+  dominates = (defB: Int, useB: Int) -> {
+    if (defB == -1) return true;
+    if (defB < 0 || idom[defB] == -1) return false;
+    cur = useB;
+    while (cur != defB && cur != 0) !cur = idom[cur];
+    cur == defB
+  };
+  checkUse = (v: IR.ValueId, useB: Int, useIdx: Int, where: String) -> {
+    defLoc.maybeGet(v.id) match {
+    | None() -> errors.push(`${f.id}: ${v} used in ${where} but never defined`)
+    | Some((defB, defIdx)) ->
+      if (useB >= 0 && idom[useB] != -1) {
+        ok = if (defB == useB) defIdx < useIdx else dominates(defB, useB);
+        if (!ok) {
+          errors.push(
+            `${f.id}: ${v} used in ${where} is not dominated by its definition`,
+          )
+        }
+      }
+    }
+  };
+  nSlots = f.gcSlots.size();
+  checkSlot = (slot: Int, where: String) -> {
+    if (slot < 0 || slot >= nSlots) {
+      errors.push(
+        `${f.id}: GC slot ${slot} out of bounds (0..${nSlots}) in ${where}`,
+      )
+    }
+  };
+  checkCall = (i: IR.Instr) ->
+    directCallee(i).each(callee -> {
+      if (!known.contains(callee.toString())) {
+        errors.push(`${f.id}: calls unknown function ${callee}`)
+      }
+    });
+  for ((bi, b) in f.blocks.items()) {
+    for ((idx, i) in b.instrs.items()) {
+      where = `${b.id}: ${i}`;
+      for (v in usedValues(i)) checkUse(v, bi, idx, where);
+      i match {
+      | IR.Spill(slot, _)
+      | IR.Reload(_, _, slot) ->
+        checkSlot(slot, where)
+      | IR.GcCollect(_, slots, stackObjects, _, _) ->
+        for (slot in slots) checkSlot(slot, where);
+        for (obj in stackObjects) {
+          if (!stackObjectIds.contains(obj.id)) {
+            errors.push(
+              `${
+                f.id
+              }: GC stack object ${obj} in ${where} is not a stack-allocated NewObject`,
+            )
+          }
+        }
+      | _ -> void
+      };
+      checkCall(i)
+    };
+    termWhere = `${b.id}: ${b.terminator}`;
+    for (v in terminatorValues(b.terminator)) {
+      checkUse(v, bi, b.instrs.size(), termWhere)
+    };
+    b.terminator match {
+    | IR.Invoke(call, normal, _) ->
+      checkCall(call);
+      if (idom[bi] != -1 && !definedValues(call).isEmpty()) {
+        blockIndex.maybeGet(normal.id).each(normalIdx -> {
+          if (idom[normalIdx] != -1 && !dominates(bi, normalIdx)) {
+            errors.push(
+              `${f.id}: invoke normal target ${normal} is not dominated by ${
+                b.id
+              }`,
+            )
+          }
+        })
+      }
+    | _ -> void
+    };
+    for (t in targets(b.terminator)) {
+      if (!blockIndex.containsKey(t.id)) {
+        errors.push(`${f.id}: ${b.id} jumps to missing block ${t}`)
+      }
+    }
+  };
+  errors.toArray()
+}
+
+module end;

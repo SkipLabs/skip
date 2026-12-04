@@ -1,0 +1,36 @@
+/**
+ * Front end of the new backend: reuses the existing parser, type checker,
+ * OuterIst conversion and generic IR converter unchanged.
+ */
+
+module alias O = ReactiveGIR;
+module alias I = OuterIst;
+
+module ReactiveFrontend;
+
+class Outputs(
+  outerIst: I.Program,
+  funs: SKStore.EHandle<SKStore.UnitID, I.FunDefFile>,
+  consts: SKStore.EHandle<SKStore.UnitID, I.ConstDefFile>,
+  converter: O.Converter,
+) extends SKStore.File
+
+// Registers the front end collections and the lazy generic IR converter.
+// The source files are written separately (see ReactivePipeline).
+fun graph(
+  context: mutable SKStore.Context,
+  allowModulePrivateAccess: Bool = false,
+): Outputs {
+  outerIst = O.makeOuterIst(context, allowModulePrivateAccess);
+  funs = outerIst.getFunsProj(context);
+  consts = outerIst.getConstsProj(context);
+  converter = O.Converter::create(
+    context,
+    ReactiveModel.dirName("frontend", "converter"),
+    outerIst,
+    true,
+  );
+  Outputs(outerIst, funs, consts, converter)
+}
+
+module end;

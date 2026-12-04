@@ -55,6 +55,7 @@ class Config{
   release: Bool,
   verbose: Bool,
   debug: Bool,
+  debugInfo: Bool = false,
   optConfig: Optimize.Config,
   input_files: Array<String>,
   direct_dependencies: Array<String>,
@@ -81,7 +82,11 @@ class Config{
   check: Bool,
   no_link: Bool,
   stopAfterSpecialization: Bool,
-  // Persistent invocations retain the incremental specialization graph.
+  // Use the reactive incremental backend (src/reactive/) when true, or the
+  // sequential backend when --no-incremental-backend is passed.
+  incrementalBackend: Bool = true,
+  // Always false: the legacy incremental specializer mode was replaced by the
+  // reactive backend. Kept as a field so legacy backend code remains intact.
   incrementalSpecialization: Bool = false,
   // True when the phased SKStore.runPipeline driver runs this invocation;
   // set by runCompilerPipeline, not by command-line options.
@@ -236,13 +241,7 @@ class Config{
     check = results.getBool("check");
     no_link = !results.getBool("link");
     stopAfterSpecialization = results.getBool("stop-after-specialization");
-    // The specialization mode is an execution control, independent of release
-    // mode: persisted builds opt into the incremental (parallel-capable)
-    // backend via --incremental-backend, whether or not --release is set.
-    incrementalSpecialization =
-      results.getBool("incremental-backend") &&
-      (results.maybeGetString("init").isSome() ||
-        results.maybeGetString("data").isSome());
+    incrementalBackend = results.getBool("incremental-backend");
 
     exportAs = mutable UnorderedMap[];
     for (f in exportedAsFunctions) {
@@ -305,6 +304,7 @@ class Config{
       release,
       verbose,
       debug => debug_info,
+      debugInfo => results.getBool("debug-info"),
       optConfig,
       input_files,
       direct_dependencies,
@@ -328,39 +328,8 @@ class Config{
       check,
       no_link,
       stopAfterSpecialization,
-      incrementalSpecialization,
-      collectionEmission => results.getBool("collection-emission"),
-      stableFunctionSymbols => results.getBool("stable-function-symbols"),
-      stableFunctionDeclarations => results.getBool(
-        "stable-function-declarations",
-      ),
-      stableVTableSlots => results.getBool("stable-vtable-slots"),
-      vtableReceiverHints => Environ.varOpt(
-        "SKC_VTABLE_RECEIVER_HINTS",
-      ).isSome(),
+      incrementalBackend,
       splitSupportModule => results.getBool("split-support-module"),
-      balancedFunctionModules => results.getBool("balanced-function-modules"),
-      collectionFunctions => results.getBool("collection-functions"),
-      collectionClasses => results.getBool("collection-classes"),
-      collectionClassHeaders => Environ.varOpt(
-        "SKC_COLLECTION_CLASS_HEADERS",
-      ).isSome(),
-      nativeEmissionConcat => Environ.varOpt(
-        "SKC_NATIVE_EMISSION_CONCAT",
-      ).isSome(),
-      emissionTextSpans => Environ.varOpt("SKC_EMISSION_TEXT_SPANS").isSome(),
-      trackedClosureBodies => results.getBool("tracked-closure-bodies"),
-      compactSpecializer => results.getBool("compact-specializer"),
-      partitionClasses => results.getBool("partition-classes"),
-      streamClassConflicts => Environ.varOpt(
-        "SKC_CLASS_CONFLICT_STREAM",
-      ).isSome(),
-      classGroupHints => Environ.varOpt("SKC_CLASS_GROUP_HINTS").isSome(),
-      optimizerCalleeSummaries => Environ.varOpt(
-        "SKC_OPTIMIZER_CALLEE_SUMMARIES",
-      ).isSome(),
-      sharedCalleeViews => Environ.varOpt("SKC_SHARED_CALLEE_VIEWS").isSome(),
-      preciseArraySlots => Environ.varOpt("SKC_PRECISE_ARRAY_SLOTS").isSome(),
       stackAlign,
       stackAlignStr,
       ptrByteSize,

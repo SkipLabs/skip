@@ -1,0 +1,90 @@
+/**
+ * Roots of the program: the instances the traversal starts from.
+ *
+ * Reuses O.prepareCreateIR, which selects constants initializers, exported
+ * functions, native runtime functions and functions to disassemble.
+ */
+
+module alias O = ReactiveGIR;
+module alias I = OuterIst;
+
+module ReactiveRoots;
+
+// Is a function exported to C (or wasm)?
+fun isExported(
+  funName: String,
+  annotations: SSet,
+  pos: Pos,
+  exportedAsFunctions: UnorderedMap<String, String>,
+  isWasm: Bool,
+): Bool {
+  annName = if (isWasm) "@wasm_export" else "@cpp_export";
+  annotationsContainParam(annotations, annName, pos).isSome() ||
+    annotationsContainParam(annotations, "@export", pos).isSome() ||
+    exportedAsFunctions.containsKey(funName)
+}
+
+// Operation: compute the root instances for one configuration.
+fun computeRoots(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.IID, ReactiveModel.RootsFile>,
+  key: SKStore.IID,
+  values: mutable SKStore.NonEmptyIterator<ConfigFile>,
+  frontend: ReactiveFrontend.Outputs,
+): void {
+  conf = values.first.value;
+  if (conf.check || conf.emit == "sklib") return void;
+  shouldRuntimeExport = (
+    funDef ~>
+      isExported(
+        funDef.origName,
+        funDef.annotations,
+        funDef.getPos(),
+        conf.exportedAsFunctions,
+        conf.isWasm(),
+      )
+  );
+  shouldDisasm = (
+    funDef ~>
+      conf.disasmFunctions.contains(funDef.origName) ||
+        (conf.disasmAnnotated &&
+          annotationsContain(funDef.annotations, "@disasm", funDef.getPos()))
+  );
+  roots = O.prepareCreateIR(
+    context,
+    shouldDisasm,
+    shouldRuntimeExport,
+    frontend.outerIst,
+    frontend.converter,
+    frontend.consts,
+    frontend.funs,
+  );
+  writer.set(
+    key,
+    ReactiveModel.RootsFile(
+      roots.forceCompile.map(callable ->
+        ReactiveModel.Instance::create(callable, Array[])
+      ),
+    ),
+  )
+}
+
+// Input: the configuration directory and the front end.
+// Output: the roots directory (one row, key IID(0)).
+fun graph(
+  context: mutable SKStore.Context,
+  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
+  frontend: ReactiveFrontend.Outputs,
+): SKStore.EHandle<SKStore.IID, ReactiveModel.RootsFile> {
+  config.map(
+    SKStore.IID::keyType,
+    ReactiveModel.RootsFile::type,
+    context,
+    ReactiveModel.dirName("roots", "roots"),
+    (context, writer, key, values) ~>
+      computeRoots(context, writer, key, values, frontend)
+    ,
+  )
+}
+
+module end;

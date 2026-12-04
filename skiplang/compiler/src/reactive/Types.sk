@@ -1,0 +1,443 @@
+/**
+ * Canonical class types and subtyping for the new backend.
+ *
+ * A concrete type is an O.GTapply whose type arguments are all concrete. The
+ * same rules as the existing specializer (Specializer::getTclass2CPS,
+ * maybeConvertMetaClassCPS, getOptionStyleHelper2, createVariance) turn it
+ * into a canonical form, so that two spellings of one runtime class get one
+ * identity:
+ *
+ * - frozen with non-frozen type arguments becomes readonly ("chilled");
+ * - Base<X>, Class<X>, Concrete<X> become the metaclass of X's class;
+ * - Option<T>, Some<T>, None<T> become FastOption.FlagOption or
+ *   FastOption.SentinelOption applied to T and a tag class.
+ *
+ * Subtyping ("cast A to B is legal at runtime") combines the extends
+ * hierarchy, with type arguments substituted, and the declared variance of
+ * type parameters. Mutability follows Specializer::isRuntimeSubType.
+ */
+
+module alias O = ReactiveGIR;
+module alias I = OuterIst;
+
+module ReactiveTypes;
+
+/*****************************************************************************/
+/* Identity. */
+/*****************************************************************************/
+
+// Class identity: the generic class and its type arguments, without the
+// outer mutability (as Specializer's HalfSClass). Type arguments keep their
+// own mutability.
+fun classIdentity(t: O.GTapply): String {
+  ReactiveModel.classIdentity(t)
+}
+
+/*****************************************************************************/
+/* Option representation. */
+/*****************************************************************************/
+
+base class OptionStyle {
+  children =
+  | FlagStyle()
+  // path: fields to read to reach the sentinel; pointer: value meaning None.
+  | SentinelStyle(path: String, pointer: Int)
+
+  fun fastClass(): O.LazyGClass
+  | FlagStyle() -> O.FrontEndLazyGClass("FastOption.FlagOption")
+  | SentinelStyle _ -> O.FrontEndLazyGClass("FastOption.SentinelOption")
+}
+
+fun isOption(generic: O.LazyGClass): Bool {
+  generic match {
+  | O.FrontEndLazyGClass("Option")
+  | O.FrontEndLazyGClass("Some")
+  | O.FrontEndLazyGClass("None") ->
+    true
+  | _ -> false
+  }
+}
+
+// A canonical option: the fast class that implements Option, Some or None.
+fun isFastOption(generic: O.LazyGClass): Bool {
+  generic match {
+  | O.FrontEndLazyGClass("FastOption.FlagOption")
+  | O.FrontEndLazyGClass("FastOption.SentinelOption") ->
+    true
+  | _ -> false
+  }
+}
+
+fun optionTag(generic: O.LazyGClass): O.GTapply {
+  name = generic match {
+  | O.FrontEndLazyGClass("Option") -> "FastOption.OptionTag"
+  | O.FrontEndLazyGClass("Some") -> "FastOption.SomeTag"
+  | O.FrontEndLazyGClass("None") -> "FastOption.NoneTag"
+  | _ -> invariant_violation(`Not an option class: ${generic.nameStr()}`)
+  };
+  O.GTapply(O.FrontEndLazyGClass(name), DeepFrozen(), Array[])
+}
+
+fun dotJoin(a: String, b: String): String {
+  if (a == "") b else if (b == "") a else `${a}.${b}`
+}
+
+// Style used to represent Option<t>, for an already canonical t.
+// Mirrors Specializer::getOptionStyleHelper2.
+fun optionStyle(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+): OptionStyle {
+  t.generic match {
+  | O.FrontEndLazyGClass("FastOption.FlagOption") -> FlagStyle()
+  | O.FrontEndLazyGClass("FastOption.SentinelOption") ->
+    optionStyle(context, converter, asApply(t.targs[0])) match {
+    | FlagStyle() -> FlagStyle()
+    | SentinelStyle(path, ptr) ->
+      SentinelStyle(dotJoin("valueIfSome.value", path), ptr - 1)
+    }
+  | _ ->
+    gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+    if (!gclass.kind.isValueClass()) {
+      // Class and base class references can use a null sentinel.
+      SentinelStyle("", 0)
+    } else if (gclass.isNative) {
+      FlagStyle()
+    } else {
+      // Prefer a field that itself has a sentinel, keeping the largest
+      // pointer value (0 is ideal).
+      result: OptionStyle = FlagStyle();
+      bestPtr = Int::min;
+      for (field in gclass.fields) {
+        fieldType = asApply(
+          ReactiveModel.substitute(gclass.tparams, t.targs, field.typ),
+        );
+        optionStyle(
+          context,
+          converter,
+          canonical(context, converter, fieldType),
+        ) match {
+        | SentinelStyle(path, ptr) if (ptr > bestPtr) ->
+          !result = SentinelStyle(dotJoin(field.name, path), ptr);
+          !bestPtr = ptr;
+          if (ptr == 0) break void
+        | _ -> void
+        }
+      };
+      result
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Canonical form. */
+/*****************************************************************************/
+
+fun asApply(t: O.GType): O.GTapply {
+  t match {
+  | a @ O.GTapply _ -> a
+  | O.GTparam _ -> invariant_violation(`Expected a concrete type, got ${t}`)
+  }
+}
+
+fun isConcrete(t: O.GType): Bool {
+  !t.isParametric()
+}
+
+// Canonical form of a concrete type. Mirrors Specializer::getTclass2CPS and
+// maybeConvertMetaClassCPS. `literal` is true for the type of an object
+// literal: Base<X> then names the implementation metaclass.
+fun canonical(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+  literal: Bool = false,
+): O.GTapply {
+  targs = t.targs.map(a -> canonical(context, converter, asApply(a)));
+  // Frozen with non-frozen arguments is merely "chilled": readonly.
+  mutability = if (
+    t.mutability == DeepFrozen() &&
+    targs.any(a -> asApply(a).mutability != DeepFrozen())
+  ) {
+    Readonly()
+  } else {
+    t.mutability
+  };
+  (t.generic match {
+  | O.FrontEndLazyGClass("Base")
+  | O.FrontEndLazyGClass("Class")
+  | O.FrontEndLazyGClass("Concrete") ->
+    canonicalMeta(context, converter, t.generic, asApply(targs[0]), literal)
+  | g if (isOption(g)) ->
+    arg = asApply(targs[0]);
+    style = optionStyle(context, converter, arg);
+    O.GTapply(style.fastClass(), mutability, Array[arg, optionTag(g)])
+  | _ -> O.GTapply(t.generic, mutability, targs)
+  }) with {mutability => mutability}
+}
+
+// The metaclass for Base<X>, Class<X> or Concrete<X>, for a canonical X.
+// X is already canonical, so Concrete<Option<T>> names the fast option
+// implementation's metaclass, as in the existing specializer.
+fun canonicalMeta(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  meta: O.LazyGClass,
+  arg: O.GTapply,
+  literal: Bool,
+): O.GTapply {
+  kind = converter.getGClass(context, arg.generic, FileRange.builtin).kind;
+  generic = meta match {
+  | O.FrontEndLazyGClass("Base") if (literal) ->
+    O.BaseMetaImplLazyGClass(arg.generic)
+  | O.FrontEndLazyGClass("Base") -> O.BaseMetaLazyGClass(arg.generic)
+  | O.FrontEndLazyGClass("Concrete") if (kind.isBaseClass()) ->
+    O.ConcreteMetaLazyGClass(arg.generic)
+  | O.FrontEndLazyGClass("Class") if (kind.isBaseClass()) ->
+    O.ClassMetaLazyGClass(arg.generic)
+  | _ -> O.ConcreteMetaImplLazyGClass(arg.generic)
+  };
+  O.GTapply(generic, DeepFrozen(), arg.targs)
+}
+
+// The variant of a canonical type with deep-frozen type arguments (top
+// level only, as createSClassCPS's mapMutability), canonicalized again.
+fun frozenVariant(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+): O.GTapply {
+  canonical(
+    context,
+    converter,
+    O.GTapply(
+      t.generic,
+      DeepFrozen(),
+      t.targs.map(a -> asApply(a) with {mutability => DeepFrozen()}),
+    ),
+  )
+}
+
+/*****************************************************************************/
+/* Hierarchy. */
+/*****************************************************************************/
+
+// Direct supertypes of a canonical type, from its class's extends list,
+// substituted and canonicalized.
+fun directSupertypes(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+): Array<O.GTapply> {
+  gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+  gclass.extends_.map(parent ->
+    canonical(
+      context,
+      converter,
+      asApply(ReactiveModel.substitute(gclass.tparams, t.targs, parent)),
+    )
+  )
+}
+
+// All supertypes through extends, including t itself, keyed by class
+// identity (the generic class appears once: Skip does not allow inheriting
+// one class twice with different arguments).
+fun extendsClosure(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+): Array<O.GTapply> {
+  seen = mutable UnorderedMap<String, O.GTapply>[];
+  stack = mutable Vector[t];
+  while (!stack.isEmpty()) {
+    current = stack.pop();
+    if (seen.maybeSet(current.generic.nameStr(), current)) {
+      for (parent in directSupertypes(context, converter, current)) {
+        stack.push(parent)
+      }
+    }
+  };
+  seen.values().collect(Array)
+}
+
+// Subtyping of two type arguments, mutability included
+// (Specializer::isRuntimeSubType).
+fun isRuntimeSubtype(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  sub: O.GTapply,
+  super: O.GTapply,
+): Bool {
+  mutabilityAllows(sub.mutability, super.mutability) &&
+    isSubtype(context, converter, sub, super)
+}
+
+fun mutabilityAllows(sub: Mutability, super: Mutability): Bool {
+  (sub, super) match {
+  | (_, Readonly())
+  | (Mutable(), _)
+  | (Readonly(), DeepFrozen())
+  | (DeepFrozen(), DeepFrozen()) ->
+    true
+  | _ -> false
+  }
+}
+
+// Is class `sub` a runtime subtype of class `super`? This is the relation
+// between classes (Specializer's subtypes/supertypes sets, over SClassIDs):
+// the outer mutability of the two types is not compared, since a class is
+// one runtime class whatever reference points to it. Type arguments are
+// compared with their mutability, following declared variance.
+fun isSubtype(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  sub: O.GTapply,
+  super: O.GTapply,
+): Bool {
+  // Find super's generic class among sub's ancestors.
+  extendsClosure(context, converter, sub).find(a ->
+    a.generic.name() == super.generic.name()
+  ) match {
+  | None() -> false
+  | Some(ancestor) ->
+    gclass = converter.getGClass(context, super.generic, FileRange.builtin);
+    for (i => variance in gclass.variances) {
+      a = asApply(ancestor.targs[i]);
+      b = asApply(super.targs[i]);
+      ok = variance match {
+      | I.Vnone() ->
+        isRuntimeSubtype(context, converter, a, b) &&
+          isRuntimeSubtype(context, converter, b, a)
+      | I.Vplus() -> isRuntimeSubtype(context, converter, a, b)
+      | I.Vminus() -> isRuntimeSubtype(context, converter, b, a)
+      };
+      if (!ok) break false
+    } else {
+      true
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Methods. */
+/*****************************************************************************/
+
+// Where the implementation of `method` lives for canonical class `t`:
+// the class itself, or the ancestor named by its method sources
+// (Specializer::findMethod). Returns the host type and the method.
+fun findMethod(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+  method: String,
+): ?(O.GTapply, O.GMethodDef) {
+  gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+  gclass.methods.maybeGet(method) match {
+  | Some(gmethod) -> Some((t, gmethod))
+  | None() ->
+    gclass.methodSources.maybeGet(method).flatMap(source ->
+      extendsClosure(context, converter, t)
+        .find(a -> a.generic.name() == source.name())
+        .flatMap(host -> {
+          hostClass = converter.getGClass(
+            context,
+            host.generic,
+            FileRange.builtin,
+          );
+          hostClass.methods.maybeGet(method).map(m -> (host, m))
+        })
+    )
+  }
+}
+
+// Method type arguments after `tparamInherit`: a call compiled against
+// `source::method` (e.g. a trait method with zero tparams) may dispatch to a
+// class method that takes its own tparams (or vice versa). Mirrors
+// Specializer::computeMethodTargsForObjTypeCPS: applies `recv`'s
+// `tparamInherit` entry for `source`, if any, returning the resolved targs
+// and the effective source class for downstream dispatch.
+fun tparamInheritKey(source: O.LazyGClass): O.LazyGClass {
+  source match {
+  | O.ClassMetaLazyGClass(inner) -> inner
+  | _ -> source
+  }
+}
+
+fun resolveMethodTargs(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  recv: O.GTapply,
+  method: String,
+  source: O.LazyGClass,
+  methodTargs: Array<O.GType>,
+): (O.LazyGClass, Array<O.GType>) {
+  gclass = converter.getGClass(context, recv.generic, FileRange.builtin);
+  gclass.methods.maybeGet(method) match {
+  | Some(gmethod) ->
+    gmethod.tparamInherit.maybeGet(tparamInheritKey(source)) match {
+    | Some(replacement) ->
+      sourceTparams = if (methodTargs.isEmpty()) Array[] else {
+        srcCls = converter.getGClass(context, source, FileRange.builtin);
+        srcCls.methods.maybeGet(method) match {
+        | Some(m) -> m.tparams
+        | None() ->
+          host = srcCls.methodSources[method];
+          converter.getGClass(context, host, FileRange.builtin).methods[method]
+            .tparams
+        }
+      };
+      env = ReactiveModel.bindings(
+        gclass.tparams.concat(sourceTparams),
+        recv.targs.concat(methodTargs),
+      );
+      (
+        recv.generic,
+        replacement.map(t ->
+          canonical(context, converter, asApply(t.applyTparams(env)))
+        ),
+      )
+    | None() -> (source, methodTargs)
+    }
+  | None() -> (source, methodTargs)
+  }
+}
+
+// The instance implementing `method` for concrete class `typ`, called as
+// `source::method` with concrete method type arguments, or None() for an
+// abstract method. Mirrors Specializer::addMethod and computeMethodTargs.
+fun methodInstance(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  typ: O.GTapply,
+  method: String,
+  source: O.LazyGClass,
+  methodTargs: Array<O.GType>,
+): ?ReactiveModel.Instance {
+  findMethod(context, converter, typ, method) match {
+  // Unreachable covariant GADT / constrained match arm: `typ` does not
+  // implement the trait method.
+  | None() -> None()
+  | Some((host, gmethod)) ->
+    gmethod.function.map(makeFunction -> {
+      targs = if (gmethod.tparams.isEmpty()) {
+        Array[]
+      } else {
+        resolveMethodTargs(
+          context,
+          converter,
+          host,
+          method,
+          source,
+          methodTargs,
+        ).i1
+      };
+      ReactiveModel.Instance::create(
+        makeFunction(context, host.generic),
+        host.targs.concat(targs),
+      )
+    })
+  }
+}
+
+module end;

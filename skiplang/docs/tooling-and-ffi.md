@@ -68,8 +68,8 @@ cc = { path = "../cc" }
 - **Implicit targets**: `src/**/*.sk` -> `sklib`; `build.sk` -> host/dev build script; `tests/**/*.sk` -> `test`.
 - **Single-package**: no `[workspace]` multi-member table; `skargo` walks upward to find `Skargo.toml`.
 - **Hardcoded profiles** (no `[profile.*]` TOML section):
-  - `dev` (default): `-O0 --no-inline --no-ipa`. When the root package has any `[[bin]]`, folds `tests/` + `SkipInternal.dispatch` into one merged binary copied to each bin and `test`.
-  - `release` (`-r`/`--release`): build uses `--release -O2 --one-shot --no-incremental-backend --split-support-module`; `check --release` uses `--release -O2` and keeps incremental `state.db`.
+  - `dev` (default): `-O0 --no-inline --no-ipa`, using `skc`'s reactive incremental backend with per-unit `state.db`. When the root package has any `[[bin]]`, folds `tests/` + `SkipInternal.dispatch` into one merged binary copied to each bin and `test`.
+  - `release` (`-r`/`--release`): `--release -O2`, using `skc`'s reactive incremental backend (with cross-unit ThinLTO + cache) and per-unit `state.db` for both `build` and `check`.
 - **Environment & config**:
   - `SKC` overrides the `skc` executable; `skargo` defaults `SKIP_CAPACITY=64G` if unset.
   - `.skargoconfig` (JSON searched upward): `"format-on-check"`, `"auto-remove-state"`, `"repositories"`.
@@ -119,8 +119,8 @@ module end;
 | Modes | `--check`, `--one-shot`, `--batch <MANIFEST>`, `--init <DB>`, `--data <DB>`, `--capacity <SIZE>` | `--one-shot` rejects `--init`, `--data`, `--batch`. |
 | Target & libs | `--target <TRIPLE>`, `--sysroot <DIR>`, `-l <name[=path]>`, `-L <DIR>`, `--[no-]std`, `--link-args "<ARGS>"` | `wasm32*` => 4-byte pointers, 8-byte stack align. |
 | Exports | `--export-function <FN>`, `--export-function-as <Skip=CSym>`, `--export-module <MOD>` | Default for `--emit=link`: `main=skip_main`. Qualify with module name. |
-| Opt & debug | `-O`/`--opt-level <N>` (default `3`), `--release`, `--debug`, `--asan`, `--[no-]inline`, `--[no-]ipa`, `--[no-]dce`, `--[no-]peephole`, `--[no-]bounds`, `--[no-]verify`, `--[no-]autogc` | `--disasm-function <FN>`, `--disasm-file <F>`, `--disasm-all` dump IR/GIR. |
-| Incremental | `--[no-]incremental-backend` (default `true` with `--init`/`--data`), `--split-support-module`, `--partition-classes`, `--collection-emission` | Fine-grained backend caching flags. |
+| Opt & debug | `-O`/`--opt-level <N>` (default `3`), `-g`/`--debug-info` (off by default), `--release`, `--debug`, `--asan`, `--[no-]inline`, `--[no-]ipa`, `--[no-]dce`, `--[no-]peephole`, `--[no-]bounds`, `--[no-]verify`, `--[no-]autogc` | `-g`/`--debug-info` enables DWARF debug info independently of `--release` and `-O`. `--disasm-function <FN>`, `--disasm-file <F>`, `--disasm-all` dump IR/GIR. |
+| Incremental | `--[no-]incremental-backend` (default `true`), `--split-support-module` | Default `true` runs the reactive incremental backend (`src/reactive/`); `--no-incremental-backend` selects the sequential backend (`--split-support-module` applies to sequential/one-shot builds). Last flag wins when repeated. |
 
 ### `skfmt`
 

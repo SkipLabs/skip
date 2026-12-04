@@ -1,0 +1,839 @@
+/**
+ * Memory layout of every class met by the traversal, computed eagerly, one
+ * class at a time, from its canonical type.
+ *
+ * - Objects: for ordinary single-parent hierarchies, the scalar leaves of
+ *   the fields (ReactiveShapes) are packed locally after the parent's slots.
+ *   When a class inherits fields from several unrelated supertypes (e.g.
+ *   `InstrWithPos extends Instr, HasPos`), a separate pass (`multiOffsets`)
+ *   solves compatible field offsets per connected component of the
+ *   inheritance graph (same greedy coloring as src/Layout.sk) and publishes
+ *   one row per affected class, leaving unrelated classes independent.
+ * - Arrays: one element slot, pointers first, then by decreasing size.
+ * - Value classes: the same packing, used only by the debug info.
+ *
+ * The GC type data (size, reference mask) and the ancestor names used by
+ * type switches are derived here too, so code generation and the runtime
+ * description cannot diverge.
+ */
+
+module alias O = ReactiveGIR;
+module alias IR = ReactiveIR;
+
+module ReactiveLayout;
+
+/*****************************************************************************/
+/* Data. */
+/*****************************************************************************/
+
+base class LayoutKind uses Equality, Show {
+  children =
+  // A concrete reference class: objects with a vtable.
+  | LObject()
+  // A concrete Array<T>: elements described by `fields`.
+  | LArray()
+  // String: runtime representation, no vtable.
+  | LString()
+  // Base classes and traits: only used to read fields through them.
+  | LAbstract()
+  // Value classes and builtin scalars: never in memory on their own.
+  | LValue()
+
+  fun toString(): String
+  | LObject() -> "object"
+  | LArray() -> "array"
+  | LString() -> "string"
+  | LAbstract() -> "abstract"
+  | LValue() -> "value"
+}
+
+// One scalar stored in an object (or in an array element).
+class Slot(path: String, ty: IR.Ty, scalar: IR.Scalar, offset: Int) {
+  fun size(ptrSize: Int = 8): Int {
+    scalarSize(this.scalar, ptrSize)
+  }
+}
+
+class ClassLayout(
+  cls: IR.ClassId,
+  kind: LayoutKind,
+  // In declaration order (the order of object literal arguments).
+  slots: Array<Slot>,
+  // Object size, or element size for arrays. A multiple of the largest
+  // alignment, at least ptrSize for objects.
+  byteSize: Int,
+  // One bit per pointer-sized word holding a GC pointer.
+  refMask: Array<Int>,
+  // Generic class names of the class and all its supertypes (extends),
+  // sorted: what a type switch tests.
+  ancestors: Array<String>,
+  // What native_eq and SKIP_hash compare (through the GC type): the generic
+  // class, so that equal Array<A> and Array<Base> are equal, as in the
+  // existing backend (vtable.sk, createVTableBuilders). A closure's code
+  // depends on its type arguments: each specialization is its own type.
+  typeIdentity: String,
+  // Source file unit for non-generic classes (empty for generic instantiations
+  // and builtins, which are sharded across class buckets).
+  sourceUnit: String = "",
+  // Target pointer size in bytes (4 for wasm32, 8 for 64-bit native).
+  ptrSize: Int = 8,
+) {
+  fun slot(path: String): Slot {
+    this.slots.find(s -> s.path == path) match {
+    | Some(s) -> s
+    | None() ->
+      invariant_violation(
+        `No field ${path} in class ${this.cls} (fields: ${this.slots.map(s ->
+          s.path
+        ).join(", ")})`,
+      )
+    }
+  }
+
+  fun hasRefs(): Bool {
+    this.refMask.any(w -> w != 0)
+  }
+}
+
+class LayoutFile(value: ClassLayout) extends SKStore.File
+
+// Per-class field structure used to detect and solve multi-parent field
+// inheritance without coupling unrelated classes.
+class ClassFieldsFile(
+  cls: String,
+  typ: O.GTapply,
+  fields: Array<(String, IR.Scalar)>,
+  parents: Array<String>,
+) extends SKStore.File
+
+// Assigned byte offsets for a class belonging to a multi-parent field
+// component (field path -> byte offset).
+class MultiOffsetsFile(offsets: Array<(String, Int)>) extends SKStore.File
+
+/*****************************************************************************/
+/* Scalars. */
+/*****************************************************************************/
+
+// Bytes taken in memory. Bool (i1) takes a byte.
+fun scalarSize(s: IR.Scalar, ptrSize: Int = 8): Int {
+  s match {
+  | IR.SInt(bits) -> max(1, bits / 8)
+  | IR.SFloat(bits) -> bits / 8
+  | IR.SGCPointer()
+  | IR.SNonGCPointer() ->
+    ptrSize
+  }
+}
+
+fun scalarOf(ty: IR.Ty): IR.Scalar {
+  ReactiveShapes.builtinScalar(ty.cls.genericName()).default(IR.SGCPointer())
+}
+
+fun roundUp(n: Int, align: Int): Int {
+  if (align <= 1) n else (n + align - 1) / align * align
+}
+
+/*****************************************************************************/
+/* Fields. */
+/*****************************************************************************/
+
+// Scalar leaves of the fields of `t`, in declaration order.
+fun fieldLeaves(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+): Array<IR.Leaf> {
+  gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+  isCppExport = annotationsContainParam(
+    gclass.annotations,
+    "@cpp_export",
+    gclass.pos,
+  ).isSome();
+  orderedFields = if (isCppExport) {
+    gclass.fields.sortedBy(f ~> f.index)
+  } else {
+    gclass.fields
+  };
+  orderedFields
+    .map(field -> {
+      fieldType = ReactiveTypes.canonical(
+        context,
+        converter,
+        ReactiveTypes.asApply(
+          ReactiveModel.substitute(gclass.tparams, t.targs, field.typ),
+        ),
+      );
+      ReactiveShapes.leaves(context, converter, fieldType).map(leaf -> {
+        if (isCppExport && scalarSize(leaf.scalar, 8) > 8) {
+          SkipError.error(
+            gclass.pos,
+            `@cpp_export class field '${field.name}' has type ${fieldType}, ` +
+              `which is 8-byte aligned in Skip objects and incompatible with C ` +
+              `__int128's 16-byte alignment; use two Int fields (lo/hi) instead`,
+          )
+        };
+        leaf with {path => ReactiveTypes.dotJoin(field.name, leaf.path)}
+      })
+    })
+    .flatten()
+    .collect(Array)
+}
+
+// Packs leaves after the already placed `prefix`, returning slots in the
+// declaration order of `leaves`. Non-`@cpp_export` classes pack newly added
+// fields in decreasing size order into the first fitting aligned gap (matching
+// `src/Layout.sk`) to avoid wasted alignment padding in generators and objects.
+fun pack(
+  prefix: Array<Slot>,
+  leaves: Array<IR.Leaf>,
+  ptrSize: Int,
+  keepOrder: Bool = false,
+): Array<Slot> {
+  placed = mutable UnorderedMap<String, Slot>[];
+  if (keepOrder) {
+    end = 0;
+    for (s in prefix) {
+      placed.set(s.path, s);
+      !end = max(end, s.offset + s.size(ptrSize))
+    };
+    return leaves.map(leaf ->
+      placed.maybeGet(leaf.path) match {
+      | Some(s) -> s
+      | None() ->
+        size = scalarSize(leaf.scalar, ptrSize);
+        offset = roundUp(end, size);
+        !end = offset + size;
+        Slot(leaf.path, leaf.ty, leaf.scalar, offset)
+      }
+    )
+  };
+  mask = mutable ByteMask();
+  for (s in prefix) {
+    placed.set(s.path, s);
+    mask.reserve(s.offset, s.size(ptrSize))
+  };
+  unplaced = mutable Vector<(Int, IR.Leaf)>[];
+  for ((i, leaf) in leaves.items()) {
+    if (!placed.containsKey(leaf.path)) unplaced.push((i, leaf))
+  };
+  for ((_, leaf) in unplaced.toArray().sortedBy(p ~> {
+    isPtr = p.i1.scalar is IR.SGCPointer _;
+    (if (isPtr) 0 else 1, -scalarSize(p.i1.scalar, ptrSize), p.i0)
+  })) {
+    size = scalarSize(leaf.scalar, ptrSize);
+    offset = mask.findOffset(0, size);
+    mask.reserve(offset, size);
+    placed.set(leaf.path, Slot(leaf.path, leaf.ty, leaf.scalar, offset))
+  };
+  leaves.map(leaf -> placed[leaf.path])
+}
+
+// Slots of an object of canonical type `t` (any kind but arrays).
+fun objectSlots(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+  ptrSize: Int,
+): Array<Slot> {
+  leaves = fieldLeaves(context, converter, t);
+  if (leaves.isEmpty()) return Array[];
+  parents = ReactiveTypes.directSupertypes(context, converter, t)
+    .map(p -> (p, objectSlots(context, converter, p, ptrSize)))
+    .filter(p -> !p.i1.isEmpty());
+  prefix = parents.foldl(
+    (best, p) -> if (p.i1.size() > best.size()) p.i1 else best,
+    Array<Slot>[],
+  );
+  gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+  isCppExport = annotationsContainParam(
+    gclass.annotations,
+    "@cpp_export",
+    gclass.pos,
+  ).isSome();
+  slots = pack(prefix, leaves, ptrSize, isCppExport);
+  // Every supertype must find its fields where it expects them.
+  byPath = UnorderedMap::createFromItems(slots.map(s -> (s.path, s)));
+  for ((parent, parentSlots) in parents) {
+    for (ps in parentSlots) {
+      byPath.maybeGet(ps.path) match {
+      | Some(s) if (s.offset == ps.offset && s.scalar == ps.scalar) -> void
+      | found ->
+        throw SkipError.CompileFailureException{
+          message => `Field layout of ${ReactiveModel.classIdentity(t)}: ` +
+            `field ${ps.path} is at offset ${ps.offset} in supertype ` +
+            `${ReactiveModel.classIdentity(parent)} but ` +
+            (found match {
+            | Some(s) -> `at offset ${s.offset}`
+            | None() -> "missing"
+            }) +
+            " here. Classes inheriting fields from several unrelated " +
+            "supertypes are not supported by the new backend yet.",
+        }
+      }
+    }
+  };
+  slots
+}
+
+// The element slot of Array<elem>: pointers first, then by decreasing size
+// (stable), so the GC mask only depends on the number of pointers.
+fun arraySlots(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  elem: O.GTapply,
+  ptrSize: Int,
+): Array<Slot> {
+  leaves = ReactiveShapes.leaves(context, converter, elem);
+  order = leaves
+    .mapWithIndex((i, leaf) -> (i, leaf))
+    .sortedBy(p ~> {
+      isPtr = p.i1.scalar is IR.SGCPointer _;
+      (if (isPtr) 0 else 1, -scalarSize(p.i1.scalar, ptrSize), p.i0)
+    });
+  offsets = Array::mfill(leaves.size(), 0);
+  end = 0;
+  for ((i, leaf) in order) {
+    size = scalarSize(leaf.scalar, ptrSize);
+    offset = roundUp(end, size);
+    offsets.set(i, offset);
+    !end = offset + size
+  };
+  leaves.mapWithIndex((i, leaf) ->
+    Slot(leaf.path, leaf.ty, leaf.scalar, offsets[i])
+  )
+}
+
+fun slotsSize(slots: Array<Slot>, minAlign: Int, ptrSize: Int): Int {
+  end = 0;
+  align = minAlign;
+  for (s in slots) {
+    sz = s.size(ptrSize);
+    !end = max(end, s.offset + sz);
+    !align = max(align, sz)
+  };
+  roundUp(end, align)
+}
+
+fun refMask(slots: Array<Slot>, byteSize: Int, ptrSize: Int): Array<Int> {
+  words = byteSize / ptrSize;
+  mask = Array::mfill((words + 63) / 64, 0);
+  for (s in slots) {
+    if (s.scalar is IR.SGCPointer _) {
+      invariant(s.offset % ptrSize == 0, "Unaligned GC pointer");
+      word = s.offset / ptrSize;
+      mask.set(word / 64, mask[word / 64].or(1.shl(word % 64)))
+    }
+  };
+  mask.chill()
+}
+
+/*****************************************************************************/
+/* Multi-parent field layout (connected components). */
+/*****************************************************************************/
+
+// Compact field shape of one class and any stateful ancestors (so multi-parent
+// inheritance through uninstantiated abstract bases is still solved in
+// `multiOffsets`, e.g. `X extends A, B` when `A` and `B` are not live classes).
+fun computeClassFields(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, ClassFieldsFile>,
+  _key: ReactiveModel.ClassKey,
+  values: mutable SKStore.NonEmptyIterator<ReactiveModel.LiveClassFile>,
+  converter: O.Converter,
+): void {
+  t = values.first.typ;
+  gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+  name = gclass.name.id;
+  if (name == "String" || name == "Array" || gclass.kind.isValueClass()) {
+    return void
+  };
+  leaves = fieldLeaves(context, converter, t);
+  if (leaves.isEmpty()) return void;
+  for (anc in ReactiveTypes.extendsClosure(context, converter, t)) {
+    ancLeaves = fieldLeaves(context, converter, anc);
+    if (ancLeaves.isEmpty()) continue;
+    cls = ReactiveModel.classIdentity(anc);
+    parents = ReactiveTypes.directSupertypes(context, converter, anc).map(
+      ReactiveModel.classIdentity,
+    );
+    writer.set(
+      SKStore.SID(cls),
+      ClassFieldsFile(
+        cls,
+        anc,
+        ancLeaves.map(l -> (l.path, l.scalar)),
+        parents,
+      ),
+    )
+  }
+}
+
+// Occupied byte ranges of one class during greedy multi-parent packing.
+private mutable class ByteMask(bytes: mutable Vector<Bool> = mutable Vector[]) {
+  readonly fun findOffset(start: Int, size: Int): Int {
+    offset = roundUp(start, size);
+    loop {
+      fits = for (i in Range(offset, offset + size)) {
+        if (i < this.bytes.size() && this.bytes[i]) break false
+      } else {
+        true
+      };
+      if (fits) return offset;
+      !offset = offset + size
+    }
+  }
+
+  mutable fun reserve(offset: Int, size: Int): void {
+    while (this.bytes.size() < offset + size) this.bytes.push(false);
+    for (i in Range(offset, offset + size)) this.bytes.set(i, true)
+  }
+}
+
+private fun ufFind(
+  parent: mutable UnorderedMap<String, String>,
+  start: String,
+): String {
+  root = start;
+  while (parent[root] != root) !root = parent[root];
+  node = start;
+  while (parent[node] != root) {
+    next = parent[node];
+    parent.set(node, root);
+    !node = next
+  };
+  root
+}
+
+private fun ufUnion(
+  parent: mutable UnorderedMap<String, String>,
+  a: String,
+  b: String,
+): void {
+  ra = ufFind(parent, a);
+  rb = ufFind(parent, b);
+  if (ra != rb) {
+    if (ra < rb) parent.set(rb, ra) else parent.set(ra, rb)
+  }
+}
+
+// Solves compatible field offsets for the connected components of stateful
+// classes that contain a class inheriting fields from two or more parents
+// (mirrors FieldLayoutChooser in src/Layout.sk). `multiClosure` already holds
+// only those components, so single-parent hierarchies are never scanned here.
+fun computeMultiOffsets(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, MultiOffsetsFile>,
+  multiClosure: SKStore.EHandle<SKStore.SID, ClassFieldsFile>,
+  ptrSizeHandle: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  converter: O.Converter,
+): void {
+  ptrSize = ptrSizeHandle.maybeGet(context, SKStore.IID(0)) match {
+  | Some(f) -> f.value
+  | None() -> return void
+  };
+  byClass = mutable UnorderedMap<String, ClassFieldsFile>[];
+  uf = mutable UnorderedMap<String, String>[];
+  fieldSets = mutable UnorderedMap<String, UnorderedSet<String>>[];
+  byGeneric = mutable UnorderedMap<String, mutable Vector<ClassFieldsFile>>[];
+  for ((_, files) in multiClosure.items(context)) {
+    for (cf in files) {
+      byClass.set(cf.cls, cf);
+      uf.set(cf.cls, cf.cls);
+      fieldSets.set(
+        cf.cls,
+        UnorderedSet::createFromItems(cf.fields.map(p -> p.i0)),
+      );
+      if (!cf.typ.targs.isEmpty()) {
+        byGeneric
+          .getOrAdd(cf.typ.generic.nameStr(), () -> mutable Vector[])
+          .push(cf)
+      }
+    }
+  };
+  if (byClass.isEmpty()) return void;
+
+  // Build adjacency (children + parents + variance-compatible specializations
+  // among stateful classes) and separate the independent connected components.
+  adj = mutable UnorderedMap<String, mutable Vector<String>>[];
+  for ((cls, cf) in byClass.items()) {
+    for (p in cf.parents) {
+      if (byClass.containsKey(p)) {
+        ufUnion(uf, cls, p);
+        adj.getOrAdd(cls, () -> mutable Vector[]).push(p);
+        adj.getOrAdd(p, () -> mutable Vector[]).push(cls)
+      }
+    }
+  };
+  for ((_, peers) in byGeneric.items()) {
+    n = peers.size();
+    for (i in Range(0, n)) {
+      a = peers[i];
+      for (j in Range(i + 1, n)) {
+        b = peers[j];
+        if (
+          ReactiveTypes.isSubtype(context, converter, a.typ, b.typ) ||
+          ReactiveTypes.isSubtype(context, converter, b.typ, a.typ)
+        ) {
+          ufUnion(uf, a.cls, b.cls);
+          adj.getOrAdd(a.cls, () -> mutable Vector[]).push(b.cls);
+          adj.getOrAdd(b.cls, () -> mutable Vector[]).push(a.cls)
+        }
+      }
+    }
+  };
+  components = mutable UnorderedMap<String, mutable Vector<String>>[];
+  for (cls in byClass.keys()) {
+    r = ufFind(uf, cls);
+    components.getOrAdd(r, () -> mutable Vector[]).push(cls)
+  };
+
+  // For each multi-parent component, group every (class, field) connected
+  // through inheritance that shares the same field path, then greedily assign
+  // the lowest aligned byte offset free in all classes of the group.
+  for ((_, compVec) in components.items()) {
+    comp = compVec.toArray().sorted().collect(Array);
+    done = mutable UnorderedSet<(String, String)>[];
+    constraints = mutable Vector<(String, Int, Array<String>)>[];
+    for (cls in comp) {
+      for ((path, scalar) in byClass[cls].fields) {
+        if (!done.maybeInsert((cls, path))) continue;
+        // Flood-fill along parent/child edges for classes having `path`.
+        group = mutable Vector[cls];
+        i = 0;
+        while (i < group.size()) {
+          cur = group[i];
+          !i = i + 1;
+          adj.maybeGet(cur).each(neighbors ->
+            for (nb in neighbors) {
+              if (
+                fieldSets[nb].contains(path) &&
+                done.maybeInsert((nb, path))
+              ) {
+                group.push(nb)
+              }
+            }
+          )
+        };
+        constraints.push(
+          (
+            path,
+            scalarSize(scalar, ptrSize),
+            group.toArray().sorted().collect(Array),
+          ),
+        )
+      }
+    };
+    // Largest groups and widest fields first (base fields at low offsets).
+    sortedConstraints = constraints.toArray().sortedBy(c ~>
+      (-c.i2.size(), -c.i1, c.i0)
+    );
+
+    masks = mutable UnorderedMap<String, mutable ByteMask>[];
+    assigned = mutable UnorderedMap<String, mutable Vector<(String, Int)>>[];
+    for (cls in comp) {
+      masks.set(cls, mutable ByteMask());
+      assigned.set(cls, mutable Vector[])
+    };
+
+    for ((path, size, members) in sortedConstraints) {
+      offset = 0;
+      ok = false;
+      while (!ok) {
+        !ok = true;
+        for (cls in members) {
+          next = masks[cls].findOffset(offset, size);
+          if (next != offset) {
+            !offset = next;
+            !ok = false
+          }
+        }
+      };
+      for (cls in members) {
+        masks[cls].reserve(offset, size);
+        assigned[cls].push((path, offset))
+      }
+    };
+
+    for (cls in comp) {
+      writer.set(
+        SKStore.SID(cls),
+        MultiOffsetsFile(assigned[cls].toArray().sortedBy(p ~> p.i0)),
+      )
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Phase. */
+/*****************************************************************************/
+
+fun layoutOf(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+  concrete: Bool,
+  multiOffsets: ?Array<(String, Int)> = None(),
+  ptrSize: Int = 8,
+): ClassLayout {
+  gclass = converter.getGClass(context, t.generic, FileRange.builtin);
+  name = gclass.name.id;
+  ancestors = ReactiveTypes.extendsClosure(context, converter, t)
+    .map(a -> a.generic.nameStr())
+    .sorted()
+    .collect(Array);
+  cls = IR.ClassId::fromType(t);
+  identity = if (gclass.isLambda) cls.value else name;
+  if (name == "String") {
+    return ClassLayout(
+      cls,
+      LString(),
+      Array[],
+      0,
+      Array[],
+      ancestors,
+      identity,
+      "",
+      ptrSize,
+    )
+  };
+  if (name == "Array") {
+    elem = ReactiveTypes.asApply(t.targs[0]);
+    slots = arraySlots(context, converter, elem, ptrSize);
+    size = slotsSize(slots, 1, ptrSize);
+    return ClassLayout(
+      cls,
+      LArray(),
+      slots,
+      size,
+      refMask(slots, size, ptrSize),
+      ancestors,
+      identity,
+      "",
+      ptrSize,
+    )
+  };
+  kind = if (gclass.kind.isValueClass()) {
+    LValue()
+  } else if (concrete) LObject() else {
+    LAbstract()
+  };
+  slots = multiOffsets match {
+  | Some(offsets) ->
+    byPath = UnorderedMap::createFromItems(offsets);
+    fieldLeaves(context, converter, t).map(leaf ->
+      Slot(leaf.path, leaf.ty, leaf.scalar, byPath[leaf.path])
+    )
+  | None() -> objectSlots(context, converter, t, ptrSize)
+  };
+  isCppExport = annotationsContainParam(
+    gclass.annotations,
+    "@cpp_export",
+    gclass.pos,
+  ).isSome();
+  size = if (ptrSize == 4 && !isCppExport) {
+    // On wasm32, object payloads start after a 4-byte vtable pointer and GC
+    // walks in 4-byte pointer words, so 4-byte tail alignment avoids wasting
+    // 4 bytes on objects with mixed i64/ptr fields (e.g. RowValues, generators).
+    end = slots.foldl((acc, s) -> max(acc, s.offset + s.size(ptrSize)), 0);
+    max(ptrSize, roundUp(end, ptrSize))
+  } else {
+    max(ptrSize, slotsSize(slots, ptrSize, ptrSize))
+  };
+  path = gclass.pos.file.path;
+  sourceUnit = if (t.targs.isEmpty() && path != "<builtin>") path else "";
+  ClassLayout(
+    cls,
+    kind,
+    slots,
+    size,
+    refMask(slots, size, ptrSize),
+    ancestors,
+    identity,
+    sourceUnit,
+    ptrSize,
+  )
+}
+
+// Operation: the layout of one class.
+fun computeLayout(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<ReactiveModel.ClassKey, LayoutFile>,
+  key: ReactiveModel.ClassKey,
+  values: mutable SKStore.NonEmptyIterator<ReactiveModel.LiveClassFile>,
+  converter: O.Converter,
+  multiOffsets: SKStore.EHandle<SKStore.SID, MultiOffsetsFile>,
+  ptrSizeHandle: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+): void {
+  live = values.first;
+  ptrSize = ptrSizeHandle.maybeGet(context, SKStore.IID(0)) match {
+  | Some(f) -> f.value
+  | None() -> return void
+  };
+  offsets = multiOffsets
+    .maybeGet(context, SKStore.SID(ReactiveModel.classIdentity(live.typ)))
+    .map(f -> f.offsets);
+  writer.set(
+    key,
+    LayoutFile(
+      layoutOf(context, converter, live.typ, live.concrete, offsets, ptrSize),
+    ),
+  )
+}
+
+// Input: the configuration, classes met by the traversal and the converter.
+// Output: their layouts, keyed like the classes.
+fun graph(
+  context: mutable SKStore.Context,
+  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
+  classes: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.LiveClassFile>,
+  converter: O.Converter,
+): SKStore.EHandle<ReactiveModel.ClassKey, LayoutFile> {
+  ptrSizeHandle = config.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("layout", "ptrSize"),
+    (_context, writer, key, values) ~>
+      writer.set(key, SKStore.IntFile(values.first.value.ptrByteSize))
+    ,
+  );
+  fields = classes.map(
+    SKStore.SID::keyType,
+    ClassFieldsFile::type,
+    context,
+    ReactiveModel.dirName("layout", "fields"),
+    (context, writer, key, values) ~>
+      computeClassFields(context, writer, key, values, converter)
+    ,
+  );
+  // Reverse parent -> stateful children index, and seeds of classes that
+  // inherit fields from >= 2 stateful parents.
+  childClasses = fields.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    ReactiveModel.dirName("layout", "children"),
+    (_context, writer, _key, values) ~> {
+      cf = values.first;
+      seen = mutable UnorderedSet<String>[];
+      for (p in cf.parents) {
+        if (seen.maybeInsert(p)) {
+          writer.set(SKStore.SID(p), SKStore.StringFile(cf.cls))
+        }
+      }
+    },
+  );
+  multiSeeds = fields.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    ReactiveModel.dirName("layout", "multi-seeds"),
+    (context, writer, key, values) ~> {
+      cf = values.first;
+      seen = mutable UnorderedSet<String>[];
+      statefulParents = 0;
+      for (p in cf.parents) {
+        if (
+          seen.maybeInsert(p) &&
+          !fields.getArray(context, SKStore.SID(p)).isEmpty()
+        ) {
+          !statefulParents = statefulParents + 1
+        }
+      };
+      if (statefulParents >= 2) {
+        writer.set(key, SKStore.StringFile(cf.cls))
+      }
+    },
+  );
+  // Specializations grouped by generic class name so variance-compatible
+  // specializations (e.g. `B<Dog> <: B<Animal>`) stay in the same multi-parent
+  // layout component and agree on field offsets.
+  byGeneric = fields.map(
+    SKStore.SID::keyType,
+    ClassFieldsFile::type,
+    context,
+    ReactiveModel.dirName("layout", "by-generic"),
+    (_context, writer, _key, values) ~> {
+      cf = values.first;
+      if (!cf.typ.targs.isEmpty()) {
+        writer.set(SKStore.SID(cf.typ.generic.nameStr()), cf)
+      }
+    },
+  );
+  // Only the connected components containing a multi-parent seed enter this
+  // fixpoint: edits to single-parent hierarchies never trigger `multiOffsets`.
+  multiClosureName = ReactiveModel.dirName("layout", "multi-closure");
+  multiClosure = SKStore.FixpointDir::create(
+    SKStore.SID::keyType,
+    ClassFieldsFile::type,
+    context,
+    multiSeeds,
+    multiClosureName,
+    (_rk, vals) ~> Array[SKStore.SID(vals.first.value)],
+    (ctx, key) ~>
+      fields.getArray(ctx, key).maybeGet(0) match {
+      | None() -> SKStore.FixpointStep(Array[], Array[])
+      | Some(cf) ->
+        edges = mutable Vector<SKStore.SID>[];
+        for (p in cf.parents) {
+          if (!fields.getArray(ctx, SKStore.SID(p)).isEmpty()) {
+            edges.push(SKStore.SID(p))
+          }
+        };
+        for (c in childClasses.getArray(ctx, key)) {
+          edges.push(SKStore.SID(c.value))
+        };
+        if (!cf.typ.targs.isEmpty()) {
+          for (peer in byGeneric.getArray(
+            ctx,
+            SKStore.SID(cf.typ.generic.nameStr()),
+          )) {
+            if (
+              peer.cls != cf.cls &&
+              (ReactiveTypes.isSubtype(ctx, converter, cf.typ, peer.typ) ||
+                ReactiveTypes.isSubtype(ctx, converter, peer.typ, cf.typ))
+            ) {
+              edges.push(SKStore.SID(peer.cls))
+            }
+          }
+        };
+        SKStore.FixpointStep(Array[cf], edges.toArray())
+      }
+    ,
+  );
+  multiRev = SKStore.FixpointDir::revisionHandle(multiClosureName);
+  multiOffsets = multiRev.map(
+    SKStore.SID::keyType,
+    MultiOffsetsFile::type,
+    context,
+    ReactiveModel.dirName("layout", "multi-offsets"),
+    (context, writer, _key, _values) ~>
+      computeMultiOffsets(
+        context,
+        writer,
+        multiClosure,
+        ptrSizeHandle,
+        converter,
+      )
+    ,
+  );
+  classes.map(
+    ReactiveModel.ClassKey::keyType,
+    LayoutFile::type,
+    context,
+    ReactiveModel.dirName("layout", "classes"),
+    (context, writer, key, values) ~>
+      computeLayout(
+        context,
+        writer,
+        key,
+        values,
+        converter,
+        multiOffsets,
+        ptrSizeHandle,
+      )
+    ,
+  )
+}
+
+module end;

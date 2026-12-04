@@ -1,0 +1,3646 @@
+/**
+ * LLVM emission: one Chunk per function and per concrete class, computed
+ * eagerly and independently. See CODEGEN.md.
+ *
+ * A function chunk only reads the signatures of its callees and the layouts
+ * of the classes it touches, never other bodies: editing one body re-emits
+ * that body only (and its callers when its signature changes).
+ *
+ * Debug info follows DWARF.md: DWARF 5, real subprogram signatures, one
+ * DILocation per instruction (symbolic positions resolved here), parameters
+ * as DILocalVariables (value classes reassembled with fragments, arrays with
+ * their length computed by the debugger from the array pointer).
+ */
+
+module alias O = ReactiveGIR;
+module alias IR = ReactiveIR;
+module alias T = ReactiveText;
+module alias L = ReactiveLayout;
+
+module ReactiveEmit;
+
+/*****************************************************************************/
+/* Signatures. */
+/*****************************************************************************/
+
+base class SigKind uses Equality {
+  children =
+  // Defined by a chunk of this program.
+  | SDefined()
+  // Provided by the runtime or another library.
+  | SExtern()
+  // Expanded at the call site.
+  | SIntrinsic()
+}
+
+class Signature(
+  id: String,
+  name: String,
+  symbol: String,
+  kind: SigKind,
+  // LLVM types of the scalar parameters and results.
+  params: Array<String>,
+  returns: Array<String>,
+  // Visible outside of the module (exported, disasm, or extern).
+  external: Bool,
+  // Explicitly exported (`@export`, `@wasm_export`, `--export-function-as`),
+  // eligible for `wasm-ld -export=`.
+  wasmExport: Bool = false,
+)
+
+class SignatureFile(value: Signature) extends SKStore.File
+
+fun llvmType(ty: IR.Ty): String {
+  scalarType(L.scalarOf(ty))
+}
+
+fun scalarType(s: IR.Scalar): String {
+  s match {
+  | IR.SInt(bits) -> "i" + bits
+  | IR.SFloat(64) -> "double"
+  | IR.SFloat(bits) -> invariant_violation(`Unsupported float size ${bits}`)
+  | IR.SGCPointer()
+  | IR.SNonGCPointer() ->
+    "ptr"
+  }
+}
+
+// Integer types the C calling convention expects zero-extended.
+fun extAttr(t: String): String {
+  t match {
+  | "i1" | "i8" | "i16" -> "zeroext "
+  | _ -> ""
+  }
+}
+
+fun returnType(returns: Array<String>): String {
+  returns.size() match {
+  | 0 -> "void"
+  | 1 -> extAttr(returns[0]) + returns[0]
+  | _ -> "{" + returns.join(", ") + "}"
+  }
+}
+
+fun rawReturnType(returns: Array<String>): String {
+  returns.size() match {
+  | 0 -> "void"
+  | 1 -> returns[0]
+  | _ -> "{" + returns.join(", ") + "}"
+  }
+}
+
+fun declText(sig: Signature): String {
+  `declare ${returnType(sig.returns)} ${T.sym(sig.symbol)}(${sig.params
+    .map(paramType)
+    .join(", ")})`
+}
+
+// A parameter type with its calling convention attribute (after the type).
+fun paramType(t: String): String {
+  extAttr(t) match {
+  | "" -> t
+  | a -> t + " " + a.trimRight()
+  }
+}
+
+fun mangle(name: String): String {
+  String::fromChars(
+    name
+      .chars()
+      .map(c ->
+        c match {
+        | '+' | '-' | '.' | ':' -> '_'
+        | '!' -> 'N'
+        | '=' -> 'E'
+        | '<' -> 'L'
+        | '>' -> 'G'
+        | _ -> c
+        }
+      )
+      .toArray(),
+  )
+}
+
+fun nonEmpty(s: ?String): ?String {
+  s match {
+  | Some(x) if (!x.isEmpty()) -> s
+  | _ -> None()
+  }
+}
+
+fun annotationParam(f: IR.Function, name: String): ?String {
+  annotationsContainParam(f.annotations, name, f.pos)
+}
+
+// Operation: the signature of one function.
+fun isDisasm(f: IR.Function, conf: Config.Config): Bool {
+  !f.isIntrinsic() &&
+    f.kind != IR.KNative() &&
+    (conf.disasmAll ||
+      conf.disasmFunctions.contains(f.id.name) ||
+      (conf.disasmAnnotated && annotationParam(f, "@disasm").isSome()) ||
+      conf.disasmFiles.contains(f.pos.file.path))
+}
+
+fun computeSignature(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, SignatureFile>,
+  _key: ReactiveModel.InstanceKey,
+  values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
+  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
+): void {
+  f = values.first.value;
+  conf = config.get(context, SKStore.IID(0)).value;
+  isNative = f.kind == IR.KNative();
+  exportAnn = if (conf.isWasm()) "@wasm_export" else "@cpp_export";
+  explicit = (if (isNative) {
+    Array["@cpp_extern", "@cpp_runtime"]
+  } else {
+    Array[exportAnn, "@export"]
+  }).foldl(
+    (acc, ann) ->
+      acc match {
+      | Some _ -> acc
+      | None() -> nonEmpty(annotationParam(f, ann))
+      },
+    (None() : ?String),
+  ) match {
+  | Some(s) -> Some(s)
+  | None() -> nonEmpty(conf.exportedAsFunctions.maybeGet(f.id.name))
+  };
+  wasmExport =
+    !isNative &&
+    (explicit.isSome() ||
+      annotationParam(f, exportAnn).isSome() ||
+      annotationParam(f, "@export").isSome());
+  exported = wasmExport || (!isNative && isDisasm(f, conf));
+  intrinsic = f.isIntrinsic();
+  // An intrinsic is expanded at call sites; its symbol names an internal
+  // wrapper (used only by method tables), even when the declaration also
+  // carries a @cpp_extern fallback for compilers without the intrinsic.
+  symbol = if (intrinsic) {
+    "sk." + f.id.toString()
+  } else {
+    explicit match {
+    | Some(s) -> s
+    | None() if (isNative) ->
+      "SKIP_" + mangle(f.id.name.replace("::.ConcreteMetaImpl::", "::"))
+    | None() -> "sk." + f.id.toString()
+    }
+  };
+  writer.set(
+    SKStore.SID(f.id.toString()),
+    SignatureFile(
+      Signature(
+        f.id.toString(),
+        f.id.name,
+        symbol,
+        if (intrinsic) SIntrinsic() else if (isNative) SExtern() else {
+          SDefined()
+        },
+        f.params.map(p -> llvmType(p.ty)),
+        f.returnType.map(llvmType),
+        (isNative && !intrinsic) || exported,
+        wasmExport,
+      ),
+    ),
+  )
+}
+
+/*****************************************************************************/
+/* Debug info types (shared nodes, pure functions of their key). */
+/*****************************************************************************/
+
+fun basicType(meta: mutable T.Meta, name: String, ptrSize: Int = 8): String {
+  (size, encoding) = name match {
+  | "Int" -> (64, "DW_ATE_signed")
+  | "Int128" -> (128, "DW_ATE_signed")
+  | "Int32" -> (32, "DW_ATE_signed")
+  | "Int16" -> (16, "DW_ATE_signed")
+  | "Int8" -> (8, "DW_ATE_signed")
+  | "Float" -> (64, "DW_ATE_float")
+  | "Bool" -> (8, "DW_ATE_boolean")
+  | "Char" -> (32, "DW_ATE_UTF")
+  | "Runtime.NonGCPointer" | "Runtime.GCPointer" ->
+    (ptrSize * 8, "DW_ATE_address")
+  | _ -> invariant_violation(`Not a basic type: ${name}`)
+  };
+  meta.addShared("basic." + name, () ->
+    `!DIBasicType(name: ${T.quote(name)}, size: ${size}, encoding: ${encoding})`
+  )
+}
+
+// String: a pointer to UTF-8 bytes (DWARF.md, section 4).
+fun stringType(meta: mutable T.Meta, ptrSize: Int = 8): String {
+  utf8 = meta.addShared("basic.utf8", () ->
+    "!DIBasicType(name: \"char\", size: 8, encoding: DW_ATE_UTF)"
+  );
+  meta.addShared("ptr.String", () ->
+    `!DIDerivedType(tag: DW_TAG_pointer_type, name: "String", baseType: ${utf8}, size: ${ptrSize *
+      8})`
+  )
+}
+
+// A pointer to class `cls`, declared only: the debugger finds the full
+// structure by name when some chunk defines it.
+fun classPointerType(
+  meta: mutable T.Meta,
+  cls: String,
+  ptrSize: Int = 8,
+): String {
+  fwd = meta.addShared("fwd." + cls, () ->
+    `!DICompositeType(tag: DW_TAG_structure_type, name: ${T.quote(
+      cls,
+    )}, flags: DIFlagFwdDecl)`
+  );
+  meta.addShared("ptrfwd." + cls, () ->
+    `!DIDerivedType(tag: DW_TAG_pointer_type, baseType: ${fwd}, size: ${ptrSize *
+      8})`
+  )
+}
+
+// The type of one scalar leaf.
+fun leafType(meta: mutable T.Meta, ty: IR.Ty, ptrSize: Int = 8): String {
+  name = ty.cls.genericName();
+  ReactiveShapes.builtinScalar(name) match {
+  | Some(IR.SGCPointer()) if (name == "String") -> stringType(meta, ptrSize)
+  | Some _ -> basicType(meta, name, ptrSize)
+  | None() -> classPointerType(meta, ty.cls.value, ptrSize)
+  }
+}
+
+// The structure of a laid out class (fields of an object, or the leaves of
+// a value class, or one array element).
+fun structType(
+  meta: mutable T.Meta,
+  key: String,
+  name: String,
+  slots: Array<L.Slot>,
+  byteSize: Int,
+  ptrSize: Int = 8,
+): String {
+  members = slots.mapWithIndex((i, s) ->
+    meta.addShared(`member.${key}.${i}`, () ->
+      `!DIDerivedType(tag: DW_TAG_member, name: ${T.quote(
+        s.path,
+      )}, baseType: ${leafType(meta, s.ty, ptrSize)}, size: ${s.size(ptrSize) *
+        8}, offset: ${s.offset * 8})`
+    )
+  );
+  meta.addShared("struct." + key, () ->
+    `!DICompositeType(tag: DW_TAG_structure_type, name: ${T.quote(
+      name,
+    )}, size: ${byteSize * 8}, elements: !{${members.join(", ")}})`
+  )
+}
+
+// How a source variable is described.
+base class VarType {
+  children =
+  // One scalar value.
+  | VScalar(ty: String)
+  // An array pointer, and the artificial length variable.
+  | VArray(ty: String, len: Int)
+  // A value class split into scalar leaves.
+  | VFragments(ty: String, layout: L.ClassLayout)
+}
+
+// Identifies self-tail-calls `(blockId, instrIndex)` that can be lowered to a
+// loop back to the entry block (matching control.sk's self-TCO so deep tail
+// recursion runs in O(1) stack even at -O0).
+fun findSelfTailCalls(f: IR.Function): UnorderedSet<(Int, Int)> {
+  out = mutable UnorderedSet<(Int, Int)>[];
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty()) return out.chill();
+  byId = mutable UnorderedMap<Int, IR.Block>[];
+  stackBoxes = mutable UnorderedSet<Int>[];
+  for (b in f.blocks) {
+    byId.set(b.id.id, b);
+    for (instr in b.instrs) {
+      instr match {
+      | IR.NewObject(r, _, _, true) -> stackBoxes.insert(r.id)
+      | _ -> void
+      }
+    }
+  };
+  for (b in f.blocks) {
+    for ((idx, instr) in b.instrs.items()) {
+      instr match {
+      | IR.Call(
+        results,
+        IR.Direct(callee),
+        args,
+        true,
+      ) if (
+        callee == f.id &&
+        args.size() == f.params.size() &&
+        results.size() == f.returnType.size()
+      ) ->
+        if (
+          isSelfTailCallFrom(
+            byId,
+            stackBoxes,
+            b,
+            idx + 1,
+            results.map(r -> r.i0.id),
+          )
+        ) {
+          out.insert((b.id.id, idx))
+        }
+      | _ -> void
+      }
+    }
+  };
+  out.chill()
+}
+
+private fun isSelfTailCallFrom(
+  byId: readonly UnorderedMap<Int, IR.Block>,
+  stackBoxes: readonly UnorderedSet<Int>,
+  startBlock: IR.Block,
+  startIdx0: Int,
+  resultIds: Array<Int>,
+): Bool {
+  slotOf = mutable UnorderedMap<Int, Int>[];
+  for ((k, id) in resultIds.items()) slotOf.set(id, k);
+  boxSlot = mutable UnorderedMap<(Int, String), Int>[];
+  gcSlot = mutable UnorderedMap<Int, Int>[];
+  visited = mutable UnorderedSet<Int>[];
+  curBlock = startBlock;
+  startIdx = startIdx0;
+  loop {
+    if (!visited.maybeInsert(curBlock.id.id)) return false;
+    for (j in Range(startIdx, curBlock.instrs.size())) {
+      curBlock.instrs[j] match {
+      | IR.Cast(r, _, x)
+      | IR.Freeze(r, _, x) ->
+        slotOf.maybeGet(x.id).each(k -> slotOf.set(r.id, k))
+      | IR.SetField(obj, field, x) if (stackBoxes.contains(obj.id)) ->
+        slotOf.maybeGet(x.id) match {
+        | Some(k) -> boxSlot.set((obj.id, field), k)
+        | None() -> _ = boxSlot.maybeRemove((obj.id, field))
+        }
+      | IR.GetField(r, _, obj, field) if (stackBoxes.contains(obj.id)) ->
+        boxSlot.maybeGet((obj.id, field)).each(k -> slotOf.set(r.id, k))
+      | IR.Spill(slot, x) ->
+        slotOf.maybeGet(x.id) match {
+        | Some(k) -> gcSlot.set(slot, k)
+        | None() -> _ = gcSlot.maybeRemove(slot)
+        }
+      | IR.Reload(r, _, slot) ->
+        gcSlot.maybeGet(slot).each(k -> slotOf.set(r.id, k))
+      | IR.GcCollect(_, _, _, _, false)
+      | IR.DebugValue _
+      | IR.Const _ ->
+        void
+      | _ -> return false
+      }
+    };
+    curBlock.terminator match {
+    | IR.Jump(next) ->
+      byId.maybeGet(next.id) match {
+      | Some(nb) ->
+        !curBlock = nb;
+        !startIdx = 0
+      | None() -> return false
+      }
+    | IR.Return(vals) ->
+      if (vals.size() != resultIds.size()) return false;
+      for ((k, v) in vals.items()) {
+        if (slotOf.maybeGet(v.id) != Some(k)) return false
+      };
+      return true
+    | _ -> return false
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Function emission. */
+/*****************************************************************************/
+
+// A constant whose computeConst body evaluates purely to compile-time
+// constants (scalars, strings, empty static objects/arrays) without calls,
+// branches, allocations, or other GetConsts. Published as one SKStore row per
+// constant (`emit/constValues`) so `IR.GetConst` in any function can substitute
+// the literal directly and skip `sk.constinit.<name>()` + global load.
+class ConstValuesFile(values: Array<IR.Constant>) extends SKStore.File
+
+// Evaluates a trivial `..computeConst` body (single straight-line chain of
+// jumps, no calls/branches/heap allocations/GetConst) to its returned
+// compile-time constants. Handles stack-allocated local boxes (`NewObject`
+// with `onStack = true`) and casts/freezes, which cover the vast majority of
+// scalar constants (`Vector.debugEnableBoundsCheck`, `Vector.generationSkip`,
+// `Map.emptyHash`, `Int::max`, ...).
+fun tryEvalConst(f: IR.Function): ?Array<IR.Constant> {
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty() || !f.params.isEmpty()) {
+    return None()
+  };
+  byId = mutable UnorderedMap<Int, IR.Block>[];
+  for (b in f.blocks) byId.set(b.id.id, b);
+  vals = mutable UnorderedMap<Int, IR.Constant>[];
+  // Stack box fields: (boxValueId, fieldName) -> constant.
+  boxFields = mutable UnorderedMap<(Int, String), IR.Constant>[];
+  // Track aliases to stack boxes through Cast/Freeze.
+  boxOf = mutable UnorderedMap<Int, Int>[];
+  visited = mutable UnorderedSet<Int>[];
+  cur: ?IR.Block = Some(f.blocks[0]);
+  while (cur is Some _) {
+    b = cur.fromSome();
+    if (!visited.maybeInsert(b.id.id)) return None();
+    for (instr in b.instrs) {
+      instr match {
+      | IR.Const(r, c) -> vals.set(r.id, c)
+      | IR.Cast(r, _, x)
+      | IR.Freeze(r, _, x) ->
+        vals.maybeGet(x.id).each(c -> vals.set(r.id, c));
+        boxOf.maybeGet(x.id).each(box -> boxOf.set(r.id, box))
+      | IR.NewObject(r, _, args, true) ->
+        boxOf.set(r.id, r.id);
+        // A local variable box has a single field `value`.
+        if (args.size() == 1) {
+          vals.maybeGet(args[0].id).each(c -> boxFields.set((r.id, "value"), c))
+        }
+      | IR.SetField(obj, field, x) ->
+        boxOf.maybeGet(obj.id) match {
+        | Some(box) ->
+          vals.maybeGet(x.id) match {
+          | Some(c) -> boxFields.set((box, field), c)
+          | None() -> return None()
+          }
+        | None() -> return None()
+        }
+      | IR.GetField(r, _, obj, field) ->
+        boxOf.maybeGet(obj.id) match {
+        | Some(box) ->
+          boxFields.maybeGet((box, field)) match {
+          | Some(c) -> vals.set(r.id, c)
+          | None() -> return None()
+          }
+        | None() -> return None()
+        }
+      | IR.DebugValue _ -> void
+      | _ -> return None()
+      }
+    };
+    b.terminator match {
+    | IR.Jump(next) -> !cur = byId.maybeGet(next.id)
+    | IR.Return(rs) ->
+      out = mutable Vector<IR.Constant>[];
+      for (r in rs) {
+        vals.maybeGet(r.id) match {
+        | Some(c) -> out.push(c)
+        | None() -> return None()
+        }
+      };
+      return Some(out.toArray())
+    | _ -> return None()
+    }
+  };
+  None()
+}
+
+fun computeConstValues(
+  _context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, ConstValuesFile>,
+  _key: ReactiveModel.InstanceKey,
+  values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
+): void {
+  f = values.first.value;
+  if (!f.id.name.endsWith(ReactiveGIR.kComputeConstSuffix)) return void;
+  tryEvalConst(f).each(cs -> {
+    name = f.id.name.stripSuffix(ReactiveGIR.kComputeConstSuffix);
+    writer.set(SKStore.SID(name), ConstValuesFile(cs))
+  })
+}
+
+mutable class FunEmitter(
+  context: mutable SKStore.Context,
+  f: IR.Function,
+  sig: Signature,
+  sigs: SKStore.EHandle<SKStore.SID, SignatureFile>,
+  layouts: SKStore.EHandle<ReactiveModel.ClassKey, L.LayoutFile>,
+  vtableSlots: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  constValues: SKStore.EHandle<SKStore.SID, ConstValuesFile>,
+  cwd: String,
+  mutable out: mutable T.Out = mutable T.Out(),
+  meta: mutable T.Meta = mutable T.Meta(),
+  globals: mutable Map<String, String> = mutable Map[],
+  decls: mutable Map<String, String> = mutable Map[],
+  // Values with a constant spelling (constants, casts).
+  alias: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
+  // LLVM type and IR type of every value.
+  types: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
+  irTypes: mutable UnorderedMap<Int, IR.Ty> = mutable UnorderedMap[],
+  // Instructions to emit at the start of a block (invoke results).
+  atBlockStart: mutable UnorderedMap<
+    Int,
+    mutable Vector<String>,
+  > = mutable UnorderedMap[],
+  notes: mutable Vector<String> = mutable Vector[],
+  // Symbols of other chunks referred to (Chunk.refs).
+  refs: mutable UnorderedSet<String> = mutable UnorderedSet[],
+  layoutCache: mutable UnorderedMap<
+    String,
+    L.ClassLayout,
+  > = mutable UnorderedMap[],
+  sigCache: mutable UnorderedMap<IR.FunId, Signature> = mutable UnorderedMap[],
+  mutable tmp: Int = 0,
+  // Debug info.
+  mutable positions: SourcePositions.Table = SourcePositions.Table{},
+  mutable subprogram: Int = -1,
+  mutable loc: Int = -1,
+  // Described variables: (name, arg, type, block) -> (DILocalVariable, type,
+  // stack slots).
+  vars: mutable Map<
+    (String, Int, String, Int),
+    (Int, VarType, Array<String>),
+  > = mutable Map[],
+  // Stack slots of variables, declared in the entry block: their debug
+  // location stays valid even when the value is not used afterwards (LLVM
+  // drops a #dbg_value of a dead value, even at -O0).
+  slots: mutable T.Out = mutable T.Out(),
+  // Emit stack slots for variables (when not optimizing).
+  mutable useSlots: Bool = true,
+  mutable entryLoc: Int = -1,
+  mutable instrScope: Int = 0,
+  // A location in the scope of each variable (DILocalVariable -> DILocation).
+  declLocs: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
+  // DILexicalBlock of each source block used.
+  lexicalBlocks: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
+  // Boxes in the stack frame: IR value -> alloca of the whole object.
+  stackBoxes: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
+  // Stack-allocated NewObject ids whose entry-block alloca has been emitted.
+  stackAllocated: mutable UnorderedSet<Int> = mutable UnorderedSet[],
+  // For TCO functions, maps parameter value id -> entry-block `%tco.in.<i>`.
+  tcoParamIn: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
+  // Variables living in a box whose slot is already declared.
+  boxed: mutable UnorderedSet<
+    (String, Int, String, Int),
+  > = mutable UnorderedSet[],
+  // Whether this function emits DWARF debug info (off by default, enabled
+  // explicitly via -g / --debug-info).
+  mutable debugInfo: Bool = true,
+  mutable release: Bool = false,
+  mutable optLevel: Int = 0,
+  mutable ptrSize: Int = 8,
+  mutable isWasm: Bool = false,
+  mutable disasm: Bool = false,
+  // Whether this function may return and may throw (ReactiveEffects).
+  mutable effect: ReactiveEffects.Effect = ReactiveEffects.kDefault,
+  // Position of the instruction being emitted.
+  mutable instrPos: FileRange = FileRange.none,
+  // Coalesced obstack allocations (mirrors src/alloc.sk): maps the first
+  // allocation's value id to its combined chunk size, and each subsequent
+  // allocation in the batch to (chunkBaseReg, byteOffset).
+  allocChunkSize: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
+  allocChunkPiece: mutable UnorderedMap<
+    Int,
+    (Int, Int),
+  > = mutable UnorderedMap[],
+  allocChunkReg: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
+  constStrings: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
+  constInts: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
+  scopes: mutable Map<String, Int> = mutable Map[],
+  locations: mutable Map<(Int, Int, Int), Int> = mutable Map[],
+) {
+  /* Target ABI helpers (64-bit native vs 32-bit wasm32). */
+
+  readonly fun ptrIntTy(): String {
+    if (this.ptrSize == 4) "i32" else "i64"
+  }
+
+  readonly fun objHeaderSize(): Int {
+    this.ptrSize
+  }
+
+  readonly fun arrayHeaderSize(): Int {
+    2 * this.ptrSize
+  }
+
+  readonly fun arrayLenOffset(): Int {
+    -(this.ptrSize + 4)
+  }
+
+  readonly fun arrayLenOffsetFromMem(): Int {
+    this.arrayHeaderSize() - this.ptrSize - 4
+  }
+
+  readonly fun arrayVTableOffsetFromMem(): Int {
+    this.arrayHeaderSize() - this.ptrSize
+  }
+
+  // Vtable layout: {ptr call, ptr gctype, ptr ancestors, i64 classHash, ...}.
+  // On wasm32 (ptr = 4, i64 align = 8), 4 bytes of padding precede classHash.
+  readonly fun vtableHashOffset(): Int {
+    L.roundUp(3 * this.ptrSize, 8)
+  }
+
+  readonly fun vtableMethodsOffset(): Int {
+    this.vtableHashOffset() + 8
+  }
+
+  // String header layout (runtime.h, sk_string_t):
+  // 64-bit: [hash @ -8, size @ -4], wasm32: [size @ -8, hash @ -4].
+  readonly fun stringSizeOffset(): Int {
+    if (this.isWasm) -8 else -4
+  }
+
+  readonly fun stringHashOffset(): Int {
+    if (this.isWasm) -4 else -8
+  }
+
+  /* Text. */
+
+  mutable fun fresh(): String {
+    this.!tmp = this.tmp + 1;
+    "%t" + this.tmp
+  }
+
+  mutable fun freshLabel(prefix: String): String {
+    this.!tmp = this.tmp + 1;
+    prefix + this.tmp
+  }
+
+  // One instruction line, with the current debug location.
+  mutable fun line(text: String): void {
+    this.out.w("  " + text);
+    if (this.loc >= 0) {
+      this.out.w(", !dbg ");
+      this.out.local(this.loc)
+    };
+    this.out.w("\n")
+  }
+
+  mutable fun label(name: String): void {
+    this.out.w(name + ":\n")
+  }
+
+  /* Values. */
+
+  mutable fun v(id: IR.ValueId): String {
+    this.alias.maybeGet(id.id) match {
+    | Some(s) -> s
+    | None() -> "%v" + id.id
+    }
+  }
+
+  mutable fun ty(id: IR.ValueId): String {
+    this.types.maybeGet(id.id) match {
+    | Some(t) -> t
+    | None() -> invariant_violation(`Type of ${id} unknown in ${this.f.id}`)
+    }
+  }
+
+  mutable fun irTy(id: IR.ValueId): IR.Ty {
+    this.irTypes.maybeGet(id.id) match {
+    | Some(t) -> t
+    | None() -> invariant_violation(`IR type of ${id} unknown in ${this.f.id}`)
+    }
+  }
+
+  mutable fun typed(id: IR.ValueId): String {
+    this.ty(id) + " " + this.v(id)
+  }
+
+  mutable fun define(id: IR.ValueId, ty: IR.Ty): String {
+    this.types.set(id.id, llvmType(ty));
+    this.irTypes.set(id.id, ty);
+    "%v" + id.id
+  }
+
+  mutable fun setAlias(id: IR.ValueId, ty: IR.Ty, text: String): void {
+    this.types.set(id.id, llvmType(ty));
+    this.irTypes.set(id.id, ty);
+    this.alias.set(id.id, text)
+  }
+
+  /* Program data. */
+
+  // Layouts and signatures are read once per function: each read builds a
+  // key and records a dependency.
+  mutable fun layout(cls: IR.ClassId): L.ClassLayout {
+    this.layoutCache.maybeGet(cls.value) match {
+    | Some(l) -> l
+    | None() ->
+      l = this.layouts.maybeGet(
+        this.context,
+        ReactiveModel.ClassKey::create(cls.typ),
+      ) match {
+      | Some(file) -> file.value
+      | None() -> invariant_violation(`No layout for class ${cls}`)
+      };
+      this.layoutCache.set(cls.value, l);
+      l
+    }
+  }
+
+  mutable fun signature(id: IR.FunId): Signature {
+    this.sigCache.maybeGet(id) match {
+    | Some(s) -> s
+    | None() ->
+      s = this.sigs.maybeGet(this.context, SKStore.SID(id.toString())) match {
+      | Some(file) -> file.value
+      | None() -> invariant_violation(`No signature for ${id}`)
+      };
+      this.sigCache.set(id, s);
+      s
+    }
+  }
+
+  // A string literal: a constant with the runtime string header.
+  mutable fun stringLiteral(s: String): String {
+    bytes = s.utf8();
+    symbol = "sk.str." + T.fnv(s).toStringHex();
+    hash = truncSigned(s.hash(), 32);
+    first = if (this.isWasm) bytes.size() else hash;
+    second = if (this.isWasm) hash else bytes.size();
+    this.globals.set(
+      symbol,
+      `${T.sym(
+        symbol,
+      )} = linkonce_odr hidden unnamed_addr constant {i32, i32, [${bytes.size() +
+        1} x i8]} {i32 ${first}, i32 ${second}, [${bytes.size() +
+        1} x i8] c"${T.escapeBytes(bytes)}\\00"}, align 8`,
+    );
+    `getelementptr inbounds (i8, ptr ${T.sym(symbol)}, i64 8)`
+  }
+
+  // A function of another chunk, possibly in another object file: declared
+  // (the link drops the declaration when the module defines it).
+  mutable fun useDecl(sig: Signature): void {
+    this.decls.set(
+      sig.symbol,
+      if (sig.kind == SExtern() || sig.external) declText(sig) else {
+        "declare hidden" + declText(sig).stripPrefix("declare")
+      },
+    )
+  }
+
+  /* Memory. */
+
+  mutable fun addr(base: String, offset: Int): String {
+    if (offset == 0) base else {
+      a = this.fresh();
+      this.line(`${a} = getelementptr inbounds i8, ptr ${base}, i64 ${offset}`);
+      a
+    }
+  }
+
+  mutable fun load(dst: String, t: String, base: String, offset: Int): void {
+    p = this.addr(base, offset);
+    if (t == "i1") {
+      b = this.fresh();
+      this.line(`${b} = load i8, ptr ${p}`);
+      this.line(`${dst} = trunc i8 ${b} to i1`)
+    } else if (
+      t == "i128" ||
+      (this.ptrSize < 8 && (t == "i64" || t == "double"))
+    ) {
+      // Heap objects are ptrSize-aligned, not 16-byte (or 8-byte on wasm32)
+      // aligned.
+      this.line(`${dst} = load ${t}, ptr ${p}, align ${this.ptrSize}`)
+    } else {
+      this.line(`${dst} = load ${t}, ptr ${p}`)
+    }
+  }
+
+  mutable fun store(t: String, value: String, base: String, offset: Int): void {
+    p = this.addr(base, offset);
+    if (t == "i1") {
+      b = this.fresh();
+      this.line(`${b} = zext i1 ${value} to i8`);
+      this.line(`store i8 ${b}, ptr ${p}`)
+    } else if (
+      t == "i128" ||
+      (this.ptrSize < 8 && (t == "i64" || t == "double"))
+    ) {
+      this.line(`store ${t} ${value}, ptr ${p}, align ${this.ptrSize}`)
+    } else {
+      this.line(`store ${t} ${value}, ptr ${p}`)
+    }
+  }
+
+  // Zeroes the bytes of one object or array element at `base + at` that no
+  // slot covers (alignment gaps, tail): native_eq and SKIP_hash compare
+  // the raw bytes, and the memory comes from SKIP_Obstack_alloc, not
+  // zeroed. The slots themselves are written by the caller.
+  mutable fun zeroGaps(l: L.ClassLayout, base: String, at: Int): void {
+    covered = Array::mfill(l.byteSize, false);
+    for (s in l.slots) {
+      for (i in Range(s.offset, s.offset + s.size(l.ptrSize))) {
+        covered.set(i, true)
+      }
+    };
+    o = 0;
+    while (o < l.byteSize) {
+      if (covered[o]) {
+        !o = o + 1
+      } else {
+        w = Array[8, 4, 2, 1].find(w ->
+          o % w == 0 &&
+            o + w <= l.byteSize &&
+            Range(o, o + w).all(i -> !covered[i])
+        ).fromSome();
+        this.store("i" + w * 8, "0", base, at + o);
+        !o = o + w
+      }
+    }
+  }
+
+  mutable fun vtable(cls: IR.ClassId): String {
+    symbol = "sk.vtable." + cls.value;
+    this.refs.insert(symbol);
+    this.decls.set(
+      symbol,
+      `${T.sym(symbol)} = external hidden constant {ptr, ptr, ptr, i64}`,
+    );
+    T.sym(symbol)
+  }
+
+  // An object without fields, as a constant of the binary shared by every
+  // use (the existing backend's static images): the runtime leaves static
+  // objects alone (sk_is_static). Skip has no pointer-identity comparison on
+  // objects, so even a `mutable` stateless object (e.g. `mutable Nil()`,
+  // `mutable EmptyIterator()`, zero-capture mutable closures) is safely shared.
+  mutable fun staticObject(l: L.ClassLayout): String {
+    symbol = "sk.image." + l.cls.value;
+    vtable = this.vtable(l.cls);
+    hdr = this.objHeaderSize();
+    this.globals.set(
+      symbol,
+      `${T.sym(symbol)} = linkonce_odr hidden constant {ptr, [${
+        l.byteSize
+      } x i8]} {ptr ${vtable}, [${l.byteSize} x i8] zeroinitializer}, align 8`,
+    );
+    `getelementptr inbounds (i8, ptr ${T.sym(symbol)}, i64 ${hdr})`
+  }
+
+  // An empty array (0 elements) has no writable slots, so a single static
+  // image per array class can be shared by every empty literal.
+  mutable fun staticEmptyArray(l: L.ClassLayout): String {
+    symbol = "sk.image." + l.cls.value;
+    vtable = this.vtable(l.cls);
+    hdr = this.arrayHeaderSize();
+    body = if (this.isWasm) {
+      `{i32, ptr} {i32 0, ptr ${vtable}}`
+    } else {
+      `{i32, i32, ptr} {i32 0, i32 0, ptr ${vtable}}`
+    };
+    this.globals.set(
+      symbol,
+      `${T.sym(symbol)} = linkonce_odr hidden constant ${body}, align 8`,
+    );
+    `getelementptr inbounds (i8, ptr ${T.sym(symbol)}, i64 ${hdr})`
+  }
+
+  // Coalesce fixed-size obstack allocations across straight-line chains of
+  // single-predecessor basic blocks (mirrors src/alloc.sk, kCoalesceSizeLimit
+  // = 2048 so chunks never become large-page mallocs). Chains stop at any
+  // GcCollect (which may relocate pointers), call that may throw (so an
+  // unused chunk is not leaked on unwind), or merge/branch boundary.
+  mutable fun planAllocCoalescing(): void {
+    if (this.optLevel == 0) return void;
+    kLimit = 2048;
+    // Count incoming CFG edges per block id.
+    preds = mutable UnorderedMap<Int, Int>[];
+    byId = mutable UnorderedMap<Int, IR.Block>[];
+    for (b in this.f.blocks) {
+      byId.set(b.id.id, b);
+      for (t in ReactiveVerify.targets(b.terminator)) {
+        preds.set(t.id, preds.maybeGet(t.id).default(0) + 1)
+      }
+    };
+    visited = mutable UnorderedSet<Int>[];
+    for (start in this.f.blocks) {
+      if (visited.contains(start.id.id)) continue;
+      // Only start chains at entry, multi-pred blocks, or blocks whose single
+      // predecessor is not a simple unconditional Jump.
+      if (
+        start.id.id != this.f.blocks[0].id.id &&
+        preds.maybeGet(start.id.id).default(0) == 1
+      ) {
+        // Might be visited from its predecessor; leave for the fallback loop
+        // below if part of an unreachable cycle.
+        continue
+      };
+      this.coalesceChain(start, byId, preds, visited, kLimit)
+    };
+    for (b in this.f.blocks) {
+      if (!visited.contains(b.id.id)) {
+        this.coalesceChain(b, byId, preds, visited, kLimit)
+      }
+    }
+  }
+
+  mutable fun coalesceChain(
+    start: IR.Block,
+    byId: readonly UnorderedMap<Int, IR.Block>,
+    preds: readonly UnorderedMap<Int, Int>,
+    visited: mutable UnorderedSet<Int>,
+    kLimit: Int,
+  ): void {
+    chunk = -1;
+    size = 0;
+    count = 0;
+    flush = () -> {
+      if (chunk >= 0) {
+        if (count > 1) this.allocChunkSize.set(chunk, size);
+        !chunk = -1;
+        !size = 0;
+        !count = 0
+      }
+    };
+    cur: ?IR.Block = Some(start);
+    while (cur is Some _) {
+      b = cur.fromSome();
+      if (!visited.maybeInsert(b.id.id)) break void;
+      for (instr in b.instrs) {
+        instr match {
+        | IR.GcNote _
+        | IR.GcCollect _
+        | IR.Yield _ ->
+          flush()
+        | IR.GetConst(_, _, name, _) ->
+          if (
+            this.constValues.maybeGet(this.context, SKStore.SID(name)).isNone()
+          ) {
+            flush()
+          }
+        | IR.Call(_, callee, _, _) ->
+          isPureIntrinsic = callee match {
+          | IR.Direct(f) ->
+            this.signature(f).kind == SIntrinsic() &&
+              !ReactiveAlloc.kAllocatingIntrinsics.contains(f.name) &&
+              f.name != "localGC" &&
+              f.name != "intern"
+          | _ -> false
+          };
+          if (!isPureIntrinsic) flush()
+        | IR.NewObject(r, ty, _, false) ->
+          l = this.layout(ty.cls);
+          if (!l.slots.isEmpty()) {
+            n = L.roundUp(this.objHeaderSize() + l.byteSize, this.ptrSize);
+            if (n < kLimit) {
+              if (size + n >= kLimit) flush();
+              if (chunk < 0) {
+                !chunk = r.id
+              } else {
+                this.allocChunkPiece.set(r.id, (chunk, size))
+              };
+              !size = size + n;
+              !count = count + 1
+            }
+          }
+        | IR.NewArray(r, ty, _, elemCount) ->
+          l = this.layout(ty.cls);
+          if (elemCount > 0) {
+            n = L.roundUp(
+              this.arrayHeaderSize() + elemCount * l.byteSize,
+              this.ptrSize,
+            );
+            if (n < kLimit) {
+              if (size + n >= kLimit) flush();
+              if (chunk < 0) {
+                !chunk = r.id
+              } else {
+                this.allocChunkPiece.set(r.id, (chunk, size))
+              };
+              !size = size + n;
+              !count = count + 1
+            }
+          }
+        | _ -> void
+        }
+      };
+      // Continue through unconditional jumps into a single-predecessor block
+      // (the inliner splits blocks on every inlined call with IR.Jump).
+      b.terminator match {
+      | IR.Jump(
+        next,
+      ) if (
+        preds.maybeGet(next.id).default(0) == 1 &&
+        !visited.contains(next.id)
+      ) ->
+        !cur = byId.maybeGet(next.id)
+      | _ -> !cur = None()
+      }
+    };
+    flush()
+  }
+
+  // Emits a single obstack allocation, or slices it out of its coalesced chunk.
+  mutable fun allocObstack(mem: String, valueId: Int, bytes: Int): void {
+    this.allocChunkPiece.maybeGet(valueId) match {
+    | Some((chunkId, offset)) ->
+      base = this.allocChunkReg[chunkId];
+      this.line(
+        `${mem} = getelementptr inbounds i8, ptr ${base}, i64 ${offset}`,
+      )
+    | None() ->
+      total = this.allocChunkSize.maybeGet(valueId).default(bytes);
+      this.line(
+        `${mem} = call ptr @SKIP_Obstack_alloc(${this.ptrIntTy()} ${total})`,
+      );
+      if (this.allocChunkSize.containsKey(valueId)) {
+        this.allocChunkReg.set(valueId, mem)
+      }
+    }
+  }
+
+  mutable fun abort(why: String): void {
+    this.line(
+      `call void @SKIP_unreachableWithExplanation(ptr ${this.stringLiteral(
+        why,
+      )})`,
+    );
+    this.line("unreachable")
+  }
+
+  /* Debug info. */
+
+  mutable fun file(path: String): String {
+    this.meta.addShared("file." + path, () ->
+      `!DIFile(filename: ${T.quote(path)}, directory: ${T.quote(this.cwd)})`
+    )
+  }
+
+  // The local scope for code of file `path`: the subprogram, or a lexical
+  // block file for code coming from another file.
+  mutable fun scope(path: String): Int {
+    if (path == this.f.pos.file.path) return this.subprogram;
+    this.scopes.maybeGet(path) match {
+    | Some(n) -> n
+    | None() ->
+      n = this.meta.addLocal(
+        `!DILexicalBlockFile(scope: ${T.localRef(
+          this.subprogram,
+        )}, file: ${this.file(path)}, discriminator: 0)`,
+      );
+      this.scopes.set(path, n);
+      n
+    }
+  }
+
+  mutable fun location(pos: FileRange, lexical: Int = 0): Int {
+    if (!this.debugInfo) return -1;
+    usable = pos.file.path != "" && pos.file.path != "<builtin>";
+    p = if (usable) pos else this.f.pos;
+    start = this.positions.resolve(p).start;
+    // Code of the source block is in its DILexicalBlock, so the block gets
+    // the address ranges where its variables are visible. Code coming from
+    // another file keeps that file's scope.
+    scope = if (lexical != 0 && this.lexicalFile(lexical) == p.file.path) {
+      this.lexicalScope(lexical, p.file.path)
+    } else {
+      this.scope(p.file.path)
+    };
+    key = (scope, start.line() + 1, start.column() + 1);
+    this.locations.maybeGet(key) match {
+    | Some(n) -> n
+    | None() ->
+      n = this.meta.addLocal(
+        `!DILocation(line: ${key.i1}, column: ${key.i2}, scope: ${T.localRef(
+          scope,
+        )})`,
+      );
+      this.locations.set(key, n);
+      n
+    }
+  }
+
+  mutable fun readPositions(): void {
+    symbols = mutable Map<
+      FileCache.InputSource,
+      mutable UnorderedSet<SourcePositions.Symbol>,
+    >[];
+    keep = (pos: FileRange) -> {
+      set = symbols.getOrAdd(pos.file, () -> mutable UnorderedSet[]);
+      if (!pos.range.start.symbol.isEmpty()) {
+        _ = set.maybeInsert(pos.range.start.symbol)
+      };
+      if (!pos.range.end.symbol.isEmpty()) {
+        _ = set.maybeInsert(pos.range.end.symbol)
+      }
+    };
+    keep(this.f.pos);
+    for (b in this.f.blocks) {
+      for (p in b.positions) keep(p);
+      keep(b.terminatorPos)
+    };
+    this.!positions = SourcePositions.Table::readSymbols(
+      this.context,
+      symbols.map((_, s) -> s.chill()).chill(),
+    )
+  }
+
+  mutable fun subroutineType(): String {
+    ret = this.f.returnType.size() match {
+    | 0 -> "null"
+    | 1 -> leafType(this.meta, this.f.returnType[0], this.ptrSize)
+    | _ ->
+      // Several results: an LLVM struct, laid out naturally.
+      slots = L.pack(
+        Array[],
+        this.f.returnType.mapWithIndex((i, t) ->
+          IR.Leaf("" + i, t, L.scalarOf(t))
+        ),
+        this.ptrSize,
+      );
+      name = "(" + this.f.returnType.map(t -> t.toString()).join(", ") + ")";
+      structType(
+        this.meta,
+        "ret." + name,
+        name,
+        slots,
+        L.slotsSize(slots, 1, this.ptrSize),
+        this.ptrSize,
+      )
+    };
+    params = this.f.params.map(p -> leafType(this.meta, p.ty, this.ptrSize));
+    `!DISubroutineType(types: !{${Array[ret].concat(params).join(", ")}})`
+  }
+
+  // The debug type of a source variable of canonical type `t`, and how its
+  // scalar values map to it. Returns None() when the type is not described.
+  mutable fun varType(t: O.GTapply, name: String): ?VarType {
+    layout = this.layouts.maybeGet(
+      this.context,
+      ReactiveModel.ClassKey::create(t),
+    ).map(f -> f.value);
+    layout match {
+    | Some(l) if (l.kind == L.LArray()) ->
+      // Array<T>: T[] whose count is an artificial variable computed from
+      // the array pointer (DWARF.md, section 4).
+      len = this.meta.addLocal(
+        `!DILocalVariable(name: ${T.quote(
+          "__len_" + name,
+        )}, scope: ${T.localRef(this.subprogram)}, file: ${this.file(
+          this.f.pos.file.path,
+        )}, type: ${basicType(
+          this.meta,
+          "Int",
+          this.ptrSize,
+        )}, flags: DIFlagArtificial)`,
+      );
+      elem = if (l.slots.size() == 1) {
+        leafType(this.meta, l.slots[0].ty, this.ptrSize)
+      } else {
+        structType(
+          this.meta,
+          "elem." + l.cls.value,
+          "element of " + l.cls.value,
+          l.slots,
+          l.byteSize,
+          this.ptrSize,
+        )
+      };
+      sub = this.meta.addLocal(`!DISubrange(count: ${T.localRef(len)})`);
+      arr = this.meta.addLocal(
+        `!DICompositeType(tag: DW_TAG_array_type, name: ${T.quote(
+          l.cls.value,
+        )}, baseType: ${elem}, elements: !{${T.localRef(sub)}})`,
+      );
+      ptr = this.meta.addLocal(
+        `!DIDerivedType(tag: DW_TAG_pointer_type, baseType: ${T.localRef(
+          arr,
+        )}, size: ${this.ptrSize * 8})`,
+      );
+      Some(VArray(T.localRef(ptr), len))
+    | Some(l) if (l.kind == L.LObject() || l.kind == L.LAbstract()) ->
+      st = structType(
+        this.meta,
+        l.cls.value,
+        l.cls.value,
+        l.slots,
+        l.byteSize,
+        this.ptrSize,
+      );
+      Some(
+        VScalar(
+          this.meta.addShared("ptr." + l.cls.value, () ->
+            `!DIDerivedType(tag: DW_TAG_pointer_type, baseType: ${st}, size: ${this
+              .ptrSize * 8})`
+          ),
+        ),
+      )
+    | Some(l) if (l.kind == L.LValue() && !l.slots.isEmpty()) ->
+      // A single leaf covers the whole variable: LLVM forbids a fragment
+      // there, describe the leaf itself.
+      if (l.slots.size() == 1) {
+        Some(VScalar(leafType(this.meta, l.slots[0].ty, this.ptrSize)))
+      } else {
+        Some(
+          VFragments(
+            structType(
+              this.meta,
+              l.cls.value,
+              l.cls.value,
+              l.slots,
+              l.byteSize,
+              this.ptrSize,
+            ),
+            l,
+          ),
+        )
+      }
+    | _ ->
+      ReactiveShapes.builtinScalar(t.generic.nameStr()) match {
+      | Some _ ->
+        Some(VScalar(leafType(this.meta, ReactiveShapes.ty(t), this.ptrSize)))
+      | None() -> None()
+      }
+    }
+  }
+
+  // Describes source variable `name` (a parameter when arg > 0) and emits
+  // the #dbg_value records of its current values. `deref`: values[0] is a
+  // LocalVariable box whose field `value` holds the variable.
+  mutable fun describeVar(
+    name: String,
+    t: O.GTapply,
+    arg: Int,
+    pos: FileRange,
+    values: Array<(String, String)>,
+    paths: Array<String>,
+    deref: Bool,
+    boxValues: Array<Int> = Array[],
+    lexical: Int = 0,
+    // With deref: offset of the variable in the object values[0].
+    fieldOffset: Int = 0,
+  ): void {
+    // The variable inside the object, from the object's address.
+    plus = if (fieldOffset == 0) "" else `DW_OP_plus_uconst, ${fieldOffset}`;
+    objIsParam =
+      deref &&
+      boxValues
+        .maybeGet(0)
+        .map(id -> this.f.params.any(p -> p.value.id == id))
+        .default(false);
+    withPlus = (expr: String) ->
+      if (plus == "") expr else if (expr == "") plus else plus + ", " + expr;
+    // Two variables of one name in two blocks are two variables.
+    key = (name, arg, t.toString(), lexical);
+    known = this.vars.maybeGet(key);
+    vt = known match {
+    | Some((_, vt, _)) -> vt
+    | None() ->
+      this.varType(t, name) match {
+      | None() ->
+        // Void and empty value classes have no value to show.
+        if (!ReactiveShapes.isVoid(t) && t.generic.nameStr() != "_") {
+          this.notes.push(
+            `${this.f.id}: variable ${name} of type ${t} not described`,
+          )
+        };
+        return void
+      | Some(vt) -> vt
+      }
+    };
+    (variable, slotNames) = known match {
+    | Some((v, _, sl)) -> (v, sl)
+    | None() ->
+      start = this.positions.resolve(pos).start;
+      scope = this.lexicalScope(lexical, pos.file.path);
+      typ = vt match {
+      | VScalar(ty) -> ty
+      | VArray(ty, _) -> ty
+      | VFragments(ty, _) -> ty
+      };
+      declLoc = this.meta.addLocal(
+        `!DILocation(line: ${start.line() + 1}, column: ${start.column() +
+          1}, scope: ${T.localRef(scope)})`,
+      );
+      v = this.meta.addLocal(
+        `!DILocalVariable(name: ${T.quote(name)}, ${if (arg > 0) {
+          "arg: " + arg + ", "
+        } else {
+          ""
+        }}scope: ${T.localRef(scope)}, file: ${this.file(
+          pos.file.path,
+        )}, line: ${start.line() + 1}, type: ${typ})`,
+      );
+      sl = if (!this.useSlots || deref) Array[] else {
+        values.mapWithIndex((i, val) -> {
+          slot = `%dbg.${this.vars.size()}.${i}`;
+          lt = val.i1.split(" ")[0];
+          al = if (lt == "i128") 16 else 8;
+          this.slots.w(`  ${slot} = alloca ${lt}, align ${al}\n`);
+          slot
+        })
+      };
+      // Parameters are written in the prologue: declared for the whole
+      // function. A local only exists from its binding on: it is described
+      // by #dbg_value records at each write (below).
+      if (arg > 0 && !sl.isEmpty()) {
+        this.describeSlots(v, vt, sl, paths, declLoc, true)
+      };
+      this.vars.set(key, (v, vt, sl));
+      this.declLocs.set(v, declLoc);
+      (v, sl)
+    };
+    // A box in the frame: the variable lives at a fixed address, its field
+    // `value` (offset objHeaderSize + fieldOffset of the alloca). Declared
+    // once, at every level: mem2reg keeps the location when it promotes the
+    // slot to registers.
+    if (deref && !this.boxed.contains(key)) {
+      boxValues.maybeGet(0).flatMap(id -> this.stackBoxes.maybeGet(id)) match {
+      | Some(mem) ->
+        boxExpr = `DW_OP_plus_uconst, ${this.objHeaderSize() + fieldOffset}`;
+        this.declare(mem, variable, boxExpr, this.declLocs[variable]);
+        this.vars.maybeGet(key).each(entry ->
+          entry.i1 match {
+          | VArray(_, len) ->
+            this.declare(
+              mem,
+              len,
+              `${boxExpr}, DW_OP_deref, DW_OP_constu, ${-this.arrayLenOffset()}, DW_OP_minus, DW_OP_deref_size, 4, DW_OP_stack_value`,
+              this.declLocs[variable],
+            )
+          | _ -> void
+          }
+        );
+        this.boxed.insert(key);
+        return void
+      | None() -> void
+      }
+    };
+    if (
+      deref &&
+      this.useSlots &&
+      slotNames.isEmpty() &&
+      !this.boxed.contains(key)
+    ) {
+      // A box is the variable's home in memory for its whole life: declare
+      // it, so the location survives even where the box pointer is dead.
+      // The box pointer is a call result, not a stack address: keep it in
+      // a stack slot and declare the slot with one dereference.
+      slot = `%dbg.${this.vars.size()}.box`;
+      this.slots.w(`  ${slot} = alloca ptr, align 8\n`);
+      // An object received as parameter (the generator of a `next`
+      // method) holds the variable for the whole call: written in the
+      // prologue, so the slot is valid whichever state the call resumes.
+      if (objIsParam) {
+        entryVal = boxValues
+          .maybeGet(0)
+          .flatMap(id -> this.tcoParamIn.maybeGet(id))
+          .map(reg -> `${values[0].i1.split(" ")[0]} ${reg}`)
+          .default(values[0].i1);
+        this.slots.w(`  store ${entryVal}, ptr ${slot}\n`);
+        this.declare(
+          slot,
+          variable,
+          if (plus == "") "DW_OP_deref" else "DW_OP_deref, " + plus,
+          this.declLocs[variable],
+        );
+        this.boxed.insert(key);
+        return void
+      };
+      this.declare(
+        slot,
+        variable,
+        if (plus == "") "DW_OP_deref" else "DW_OP_deref, " + plus,
+        this.declLocs[variable],
+      );
+      this.line(`store ${values[0].i1}, ptr ${slot}`);
+      this.boxed.insert(key);
+      return void
+    };
+    if (deref && this.boxed.contains(key)) return void;
+    if (deref && this.useSlots) return void;
+    // Optimized: one record in the entry block for an object received as
+    // parameter, valid for the whole call.
+    if (objIsParam) {
+      this.boxed.insert(key);
+      entryVal = boxValues
+        .maybeGet(0)
+        .flatMap(id -> this.tcoParamIn.maybeGet(id))
+        .map(reg -> `${values[0].i1.split(" ")[0]} ${reg}`)
+        .default(values[0].i1);
+      bodyOut = this.out;
+      this.!out = this.slots;
+      this.describeInObject(variable, vt, entryVal, withPlus("DW_OP_deref"));
+      this.!out = bodyOut;
+      return void
+    };
+    if (!slotNames.isEmpty()) {
+      // Each binding writes the current values to the slots.
+      values.eachWithIndex((i, val) -> {
+        parts = val.i1.split(" ");
+        lt = parts[0];
+        operand = val.i1.stripPrefix(lt + " ");
+        this.line(`store ${lt} ${operand}, ptr ${slotNames[i]}`)
+      });
+      if (arg == 0) {
+        this.describeSlots(
+          variable,
+          vt,
+          slotNames,
+          paths,
+          this.declLocs[variable],
+          false,
+        )
+      };
+      return void
+    };
+    // The #dbg_value location must be in the variable's scope too.
+    loc = T.localRef(
+      this.declLocs.maybeGet(variable).default(
+        if (this.loc >= 0) this.loc else this.entryLoc,
+      ),
+    );
+    dbg = (value: String, v: Int, expr: String) ->
+      this.out.meta(
+        `    #dbg_value(${value}, ${T.localRef(
+          v,
+        )}, !DIExpression(${expr}), ${loc})\n`,
+      );
+    // A box holds the variable at offset 0 of the object: with DW_OP_deref
+    // the variable lives in memory at the box address. For the computed
+    // array length, the same operator loads the array pointer first.
+    prefix = if (deref) withPlus("DW_OP_deref") else "";
+    join = (a: String, b: String) ->
+      if (a == "") b else if (b == "") a else a + ", " + b;
+    vt match {
+    | VScalar _ -> dbg(values[0].i1, variable, prefix)
+    | VArray(_, len) ->
+      dbg(values[0].i1, variable, prefix);
+      dbg(
+        values[0].i1,
+        len,
+        join(
+          prefix,
+          `DW_OP_constu, ${-this.arrayLenOffset()}, DW_OP_minus, DW_OP_deref_size, 4, DW_OP_stack_value`,
+        ),
+      )
+    | VFragments(_, l) ->
+      if (deref) {
+        // A boxed value class: its leaves are fields of the box.
+        this.notes.push(
+          `${this.f.id}: captured value class ${name} not described`,
+        )
+      } else {
+        values.eachWithIndex((i, v) -> {
+          sz = l.slot(paths[i]);
+          dbg(
+            v.i1,
+            variable,
+            `DW_OP_LLVM_fragment, ${sz.offset * 8}, ${sz.size(this.ptrSize) *
+              8}`,
+          )
+        })
+      }
+    }
+  }
+
+  // A #dbg_value of a variable stored in the object `obj` (typed operand),
+  // `expr` loading it from the object's address.
+  mutable fun describeInObject(
+    variable: Int,
+    vt: VarType,
+    obj: String,
+    expr: String,
+  ): void {
+    loc = T.localRef(this.declLocs[variable]);
+    dbg = (v: Int, e: String) ->
+      this.out.meta(
+        `    #dbg_value(${obj}, ${T.localRef(
+          v,
+        )}, !DIExpression(${e}), ${loc})\n`,
+      );
+    vt match {
+    | VArray(_, len) ->
+      dbg(variable, expr);
+      dbg(
+        len,
+        expr +
+          `, DW_OP_constu, ${-this.arrayLenOffset()}, DW_OP_minus, DW_OP_deref_size, 4, DW_OP_stack_value`,
+      )
+    | VScalar _ -> dbg(variable, expr)
+    | VFragments _ ->
+      this.notes.push(
+        `${this.f.id}: value class kept in an object not described`,
+      )
+    }
+  }
+
+  // Debug records of a variable kept in stack slots: a #dbg_declare in the
+  // entry block (`declare`), valid for the whole function, or a #dbg_value
+  // of the slot address with a dereference, valid from this point on.
+  mutable fun describeSlots(
+    variable: Int,
+    vt: VarType,
+    sl: Array<String>,
+    paths: Array<String>,
+    loc: Int,
+    declare: Bool,
+  ): void {
+    record = (slot: String, v: Int, expr: String) ->
+      if (declare) this.declare(slot, v, expr, loc) else {
+        deref = if (expr == "") "DW_OP_deref" else "DW_OP_deref, " + expr;
+        this.out.meta(
+          `    #dbg_value(ptr ${slot}, ${T.localRef(
+            v,
+          )}, !DIExpression(${deref}), ${T.localRef(loc)})\n`,
+        )
+      };
+    vt match {
+    | VArray(_, len) ->
+      record(sl[0], variable, "");
+      // The slot holds the array pointer; the length is the u32 at
+      // pointer - arrayLenOffset() (sk_array_t).
+      // A #dbg_declare describes the slot's memory: one DW_OP_deref loads
+      // the pointer. A #dbg_value of the slot address gets that load from
+      // its own DW_OP_deref (record above).
+      record(
+        sl[0],
+        len,
+        (if (declare) "DW_OP_deref, " else "") +
+          `DW_OP_constu, ${-this.arrayLenOffset()}, DW_OP_minus, DW_OP_deref_size, 4, DW_OP_stack_value`,
+      )
+    | VFragments(_, l) ->
+      sl.eachWithIndex((i, slot) -> {
+        sz = l.slot(paths[i]);
+        record(
+          slot,
+          variable,
+          `DW_OP_LLVM_fragment, ${sz.offset * 8}, ${sz.size(this.ptrSize) * 8}`,
+        )
+      })
+    | VScalar _ -> sl.each(slot -> record(slot, variable, ""))
+    }
+  }
+
+  // Puts the function header, then the stack slots, then the body.
+  mutable fun joinHeader(header: mutable T.Out): void {
+    body = this.out;
+    header.append(this.slots);
+    header.append(body);
+    this.!out = header
+  }
+
+  // A #dbg_declare of a stack slot, in the entry block.
+  // `loc` must be a location in the variable's scope: LLVM attaches the
+  // variable to the scope of the location, and drops a lexical block with
+  // no variable of its own.
+  mutable fun declare(
+    slot: String,
+    variable: Int,
+    expr: String,
+    loc: Int = -1,
+  ): void {
+    this.slots.meta(
+      `    #dbg_declare(ptr ${slot}, ${T.localRef(
+        variable,
+      )}, !DIExpression(${expr}), ${T.localRef(
+        if (loc >= 0) loc else this.entryLoc,
+      )})\n`,
+    )
+  }
+
+  // Declares the parameters, in the entry block.
+  mutable fun emitParamDebug(): void {
+    if (!this.debugInfo) return void;
+    sources = mutable Vector<(String, O.GTapply, mutable Vector<IR.Param>)>[];
+    for (p in this.f.params) {
+      if (!sources.isEmpty() && sources[sources.size() - 1].i0 == p.source) {
+        sources[sources.size() - 1].i2.push(p)
+      } else {
+        sources.push((p.source, p.sourceType, mutable Vector[p]))
+      }
+    };
+    sources.eachWithIndex((argIndex, src) -> {
+      (rawName, t, params) = src;
+      name = ReactiveGIR.sourceVariableName(rawName).default("_" + argIndex);
+      this.describeVar(
+        name,
+        t,
+        argIndex + 1,
+        this.f.pos,
+        params.map(p -> ("", this.typed(p.value))).toArray(),
+        params.map(p -> p.path).toArray(),
+        false,
+      )
+    })
+  }
+
+  // A local variable binding.
+  mutable fun emitDebugValue(
+    name: String,
+    t: O.GTapply,
+    values: Array<IR.ValueId>,
+    paths: Array<String>,
+    byRef: Bool,
+    pos: FileRange,
+    scope: Int,
+  ): void {
+    if (!this.debugInfo) return void;
+    // Parameters are bound again by the body: they are already described.
+    if (
+      this.f.params.any(p ->
+        ReactiveGIR.sourceVariableName(p.source) == Some(name)
+      )
+    ) {
+      return void
+    };
+    // The variable is a field of the object values[0].
+    fieldOffset = if (!byRef) 0 else {
+      field = paths[0];
+      this.layout(this.irTy(values[0]).cls)
+        .slots.find(sl -> sl.path == field || sl.path.startsWith(field + "."))
+        .map(sl -> sl.offset)
+        .default(0)
+    };
+    this.describeVar(
+      name,
+      t,
+      0,
+      pos,
+      values.map(v -> ("", this.typed(v))),
+      paths,
+      byRef,
+      values.map(v -> v.id),
+      scope,
+      fieldOffset,
+    )
+  }
+
+  // The file of lexical block `id`.
+  mutable fun lexicalFile(id: Int): String {
+    this.f.scopes.find(sc -> sc.i0 == id) match {
+    | Some(
+      (_, _, pos),
+    ) if (pos.file.path != "" && pos.file.path != "<builtin>") ->
+      pos.file.path
+    | _ -> this.f.pos.file.path
+    }
+  }
+
+  // The DILexicalBlock of lexical block `id` of the source (0: the
+  // function body), created on first use with its parents.
+  mutable fun lexicalScope(id: Int, file: String): Int {
+    if (id == 0) return this.scope(file);
+    this.lexicalBlocks.maybeGet(id) match {
+    | Some(n) -> n
+    | None() ->
+      (parent, pos) = this.f.scopes.find(sc -> sc.i0 == id) match {
+      | Some((_, p, ps)) -> (p, ps)
+      | None() ->
+        invariant_violation(`Unknown lexical block ${id} in ${this.f.id}`)
+      };
+      // A block from another file (inlined code) hangs off that file's
+      // scope; its parents are in the same file.
+      p = if (pos.file.path == "" || pos.file.path == "<builtin>") {
+        this.f.pos
+      } else {
+        pos
+      };
+      start = this.positions.resolve(p).start;
+      n = this.meta.addLocal(
+        `distinct !DILexicalBlock(scope: ${T.localRef(
+          this.lexicalScope(parent, p.file.path),
+        )}, file: ${this.file(p.file.path)}, line: ${start.line() +
+          1}, column: ${start.column() + 1})`,
+      );
+      this.lexicalBlocks.set(id, n);
+      n
+    }
+  }
+
+  /* Calls. */
+
+  // The call expression (without result), for a direct or virtual callee.
+  mutable fun callTarget(
+    callee: IR.Callee,
+    args: Array<IR.ValueId>,
+    resultTypes: Array<String>,
+  ): (String, Array<String>) {
+    callee match {
+    | IR.Direct(id) ->
+      sig = this.signature(id);
+      this.useDecl(sig);
+      this.refs.insert(sig.symbol);
+      invariant(
+        sig.params.size() == args.size(),
+        `Call of ${id} with ${args.size()} arguments, expected ${sig.params.size()}`,
+      );
+      (T.sym(sig.symbol), sig.returns)
+    | IR.Virtual(method, targs) ->
+      selector = ReactiveModel.selector(method, targs);
+      vt = this.fresh();
+      this.line(
+        `${vt} = getelementptr inbounds i8, ptr ${this.v(
+          args[0],
+        )}, i64 ${-this.objHeaderSize()}`,
+      );
+      vtable = this.fresh();
+      this.line(`${vtable} = load ptr, ptr ${vt}, align ${this.ptrSize}`);
+      fn = this.fresh();
+      isClosureCall =
+        selector == "call" &&
+        (this.irTy(args[0]).cls.typ.generic match {
+        | ReactiveGIR.ClosureBaseLazyGClass _ -> true
+        | ReactiveGIR.LiteralLazyGClass(c) -> c.isLambda
+        | _ -> false
+        });
+      if (isClosureCall) {
+        // Slot 0 of the vtable holds a closure's `call` (runtime contract).
+        this.line(`${fn} = load ptr, ptr ${vtable}, align ${this.ptrSize}`);
+        (fn, Array[])
+      } else {
+        // Virtual method slots start after call, gcType, ancestors, classHash,
+        // assigned per (selector, expected return signature) by
+        // computeVTableSlots. If no live class implements the slot, the call
+        // is unreachable at runtime (no instance of any receiver subtype can
+        // exist).
+        slotKey = vtableSlotKey(selector, resultTypes);
+        this.vtableSlots.maybeGet(this.context, SKStore.SID(slotKey)) match {
+        | Some(slot) ->
+          fp = this.fresh();
+          this.line(
+            `${fp} = getelementptr inbounds i8, ptr ${vtable}, i64 ${this.vtableMethodsOffset() +
+              slot.value * this.ptrSize}`,
+          );
+          this.line(`${fn} = load ptr, ptr ${fp}, align ${this.ptrSize}`);
+          (fn, Array[])
+        | None() -> ("null", Array[])
+        }
+      }
+    }
+  }
+
+  mutable fun argList(args: Array<IR.ValueId>): String {
+    args.map(a -> paramType(this.ty(a)) + " " + this.v(a)).join(", ")
+  }
+
+  // Emits a call (or the first half of an invoke) and binds its results.
+  mutable fun emitCall(
+    results: Array<(IR.ValueId, IR.Ty)>,
+    callee: IR.Callee,
+    args: Array<IR.ValueId>,
+    invoke: ?(IR.BlockId, IR.BlockId),
+    returns: Bool = true,
+  ): void {
+    // class(x) on a final class: the meta object, without calling the
+    // generated `.getClass` method.
+    callee match {
+    | IR.Direct(
+      id,
+    ) if (id.name.endsWith("::.getClass") && results.size() == 1) ->
+      l = this.layout(results[0].i1.cls);
+      if (l.kind == L.LObject() && l.slots.isEmpty()) {
+        this.setAlias(results[0].i0, results[0].i1, this.staticObject(l));
+        invoke.each(i -> this.line(`br label %b${i.i0.id}`));
+        return void
+      }
+    | _ -> void
+    };
+    intrinsic: ?IR.FunId = None();
+    callee match {
+    | IR.Direct(id) ->
+      if (this.signature(id).kind == SIntrinsic()) !intrinsic = Some(id)
+    | _ -> void
+    };
+    intrinsic match {
+    | Some(id) ->
+      this.emitIntrinsic(id, results, args);
+      invoke.each(i -> this.line(`br label %b${i.i0.id}`));
+      return void
+    | None() -> void
+    };
+    resultTypes = results.map(r -> llvmType(r.i1));
+    (target, declared) = this.callTarget(callee, args, resultTypes);
+    callee match {
+    | IR.Direct _ ->
+      invariant(
+        declared == resultTypes,
+        `Result types of ${callee}: ${declared} vs ${resultTypes}`,
+      )
+    | _ -> void
+    };
+    ret = returnType(resultTypes);
+    // Several results come back as an LLVM struct; extract them right after
+    // the call, or at the start of the normal successor of an invoke.
+    tmp = if (results.size() > 1) this.fresh() else "";
+    extracts = results.mapWithIndex((i, r) ->
+      `${this.define(r.i0, r.i1)} = extractvalue ${rawReturnType(
+        resultTypes,
+      )} ${tmp}, ${i}`
+    );
+    lhs = results.size() match {
+    | 0 -> ""
+    | 1 -> extracts[0].split(" = ")[0] + " = "
+    | _ -> tmp + " = "
+    };
+    noreturn = if (returns) "" else " noreturn";
+    invoke match {
+    | None() ->
+      this.line(
+        `${lhs}call ${ret} ${target}(${this.argList(args)})${noreturn}`,
+      );
+      if (results.size() > 1) for (e in extracts) this.line(e)
+    | Some((normal, landing)) ->
+      this.line(
+        `${lhs}invoke ${ret} ${target}(${this.argList(args)}) to label %b${
+          normal.id
+        } unwind label %b${landing.id}`,
+      );
+      if (results.size() > 1) {
+        pending = this.atBlockStart.getOrAdd(normal.id, () -> mutable Vector[]);
+        for (e in extracts) pending.push(e)
+      }
+    }
+  }
+
+  /* Intrinsics (see CODEGEN.md, section 4). */
+
+  mutable fun binop(r: IR.ValueId, ty: IR.Ty, op: String, a: String): void {
+    this.line(`${this.define(r, ty)} = ${op} ${a}`)
+  }
+
+  mutable fun emitIntrinsic(
+    id: IR.FunId,
+    results: Array<(IR.ValueId, IR.Ty)>,
+    args: Array<IR.ValueId>,
+  ): void {
+    a = (i: Int) -> this.v(args[i]);
+    r0 = () -> results[0].i0;
+    t0 = () -> results[0].i1;
+    bin = (op: String, t: String, x: Int, y: Int) ->
+      this.binop(r0(), t0(), op, `${t} ${a(x)}, ${a(y)}`);
+    un = (op: String, from: String, to: String) ->
+      this.binop(r0(), t0(), op, `${from} ${a(0)} to ${to}`);
+    call = (fn: String, ret: String, operands: String) ->
+      this.line(`${this.define(r0(), t0())} = call ${ret} ${fn}(${operands})`);
+    passThrough = (first: Int) ->
+      for ((i, r) in results.items()) {
+        src = args[first + i];
+        this.constStrings.maybeGet(src.id).each(s ->
+          this.constStrings.set(r.i0.id, s)
+        );
+        this.constInts.maybeGet(src.id).each(n ->
+          this.constInts.set(r.i0.id, n)
+        );
+        this.setAlias(r.i0, r.i1, this.v(src));
+        this.types.set(r.i0.id, this.ty(src))
+      };
+    zeros = () ->
+      for (r in results) this.setAlias(r.i0, r.i1, zeroOf(llvmType(r.i1)));
+    id.name match {
+    | "Bool::!" -> this.binop(r0(), t0(), "xor", `i1 ${a(0)}, true`)
+    | "Bool::==" -> bin("icmp eq", "i1", 0, 1)
+    | "Bool::!=" -> bin("icmp ne", "i1", 0, 1)
+    | "Bool::<" -> bin("icmp ult", "i1", 0, 1)
+    | "Bool::<=" -> bin("icmp ule", "i1", 0, 1)
+    | "Bool::>" -> bin("icmp ugt", "i1", 0, 1)
+    | "Bool::>=" -> bin("icmp uge", "i1", 0, 1)
+    | "Char::==" -> bin("icmp eq", "i32", 0, 1)
+    | "Char::!=" -> bin("icmp ne", "i32", 0, 1)
+    | "Char::<" -> bin("icmp ult", "i32", 0, 1)
+    | "Char::<=" -> bin("icmp ule", "i32", 0, 1)
+    | "Char::>" -> bin("icmp ugt", "i32", 0, 1)
+    | "Char::>=" -> bin("icmp uge", "i32", 0, 1)
+    | "Char::code" -> un("zext", "i32", "i64")
+    | "Float::==" -> bin("fcmp oeq", "double", 0, 1)
+    | "Float::!=" -> bin("fcmp une", "double", 0, 1)
+    | "Float::<" -> bin("fcmp olt", "double", 0, 1)
+    | "Float::<=" -> bin("fcmp ole", "double", 0, 1)
+    | "Float::>" -> bin("fcmp ogt", "double", 0, 1)
+    | "Float::>=" -> bin("fcmp oge", "double", 0, 1)
+    | "Float::+" -> bin("fadd", "double", 0, 1)
+    | "Float::-" -> bin("fsub", "double", 0, 1)
+    | "Float::*" -> bin("fmul", "double", 0, 1)
+    | "Float::/" -> bin("fdiv", "double", 0, 1)
+    | "Float::toBits" -> un("bitcast", "double", "i64")
+    | "Float::toInt" -> un("fptosi", "double", "i64")
+    | "Float::toString" -> call("@SKIP_Float_toString", "ptr", `double ${a(0)}`)
+    | "Float::negate" -> this.binop(r0(), t0(), "fneg", `double ${a(0)}`)
+    | "Float::nextAfter" ->
+      call("@nextafter", "double", `double ${a(0)}, double ${a(1)}`)
+    | "Int::eqImpl" -> bin("icmp eq", "i64", 0, 1)
+    | "Int::neImpl" -> bin("icmp ne", "i64", 0, 1)
+    | "Int::ltImpl" -> bin("icmp slt", "i64", 0, 1)
+    | "Int::leImpl" -> bin("icmp sle", "i64", 0, 1)
+    | "Int::gtImpl" -> bin("icmp sgt", "i64", 0, 1)
+    | "Int::geImpl" -> bin("icmp sge", "i64", 0, 1)
+    | "Int::uleImpl" -> bin("icmp ule", "i64", 0, 1)
+    | "Int::ultImpl" -> bin("icmp ult", "i64", 0, 1)
+    | "Int::ugeImpl" -> bin("icmp uge", "i64", 0, 1)
+    | "Int::ugtImpl" -> bin("icmp ugt", "i64", 0, 1)
+    | "Int::plusImpl" -> bin("add", "i64", 0, 1)
+    | "Int::minusImpl" -> bin("sub", "i64", 0, 1)
+    | "Int::timesImpl" -> bin("mul", "i64", 0, 1)
+    | "Int::unsafe_divImpl" -> bin("sdiv", "i64", 0, 1)
+    | "Int::unsafe_remImpl" -> bin("srem", "i64", 0, 1)
+    | "Int::andImpl" -> bin("and", "i64", 0, 1)
+    | "Int::orImpl" -> bin("or", "i64", 0, 1)
+    | "Int::xorImpl" -> bin("xor", "i64", 0, 1)
+    | op @ "Int::shlImpl"
+    | op @ "Int::shrImpl"
+    | op @ "Int::ushrImpl" ->
+      // Shift counts are taken modulo 64, as in the existing backend.
+      count = this.fresh();
+      this.line(`${count} = and i64 ${a(1)}, 63`);
+      instr = op match {
+      | "Int::shlImpl" -> "shl"
+      | "Int::shrImpl" -> "ashr"
+      | _ -> "lshr"
+      };
+      this.binop(r0(), t0(), instr, `i64 ${a(0)}, ${count}`)
+    | "Int::clzImpl" -> call("@llvm.ctlz.i64", "i64", `i64 ${a(0)}, i1 false`)
+    | "Int::ctzImpl" -> call("@llvm.cttz.i64", "i64", `i64 ${a(0)}, i1 false`)
+    | "Int::popcountImpl" -> call("@llvm.ctpop.i64", "i64", `i64 ${a(0)}`)
+    | "Int::toFloatImpl" -> un("sitofp", "i64", "double")
+    | "Int::unsafe_chrImpl" -> un("trunc", "i64", "i32")
+    | "Int8::toInt" | "Int16::toInt" | "Int32::toInt" ->
+      un("sext", this.ty(args[0]), "i64")
+    | "Int8::.ConcreteMetaImpl::truncate" | "Int16::.ConcreteMetaImpl::truncate"
+    | "Int32::.ConcreteMetaImpl::truncate" ->
+      this.binop(r0(), t0(), "trunc", `i64 ${a(1)} to ${llvmType(t0())}`)
+    | "Int128::.ConcreteMetaImpl::fromInt" ->
+      this.binop(r0(), t0(), "sext", `i64 ${a(1)} to i128`)
+    | "Int128::.ConcreteMetaImpl::fromUInt64Impl" ->
+      this.binop(r0(), t0(), "zext", `i64 ${a(1)} to i128`)
+    | "Int128::toInt" -> un("trunc", "i128", "i64")
+    | "Int128::hi" ->
+      shifted = this.fresh();
+      this.line(`${shifted} = lshr i128 ${a(0)}, 64`);
+      this.binop(r0(), t0(), "trunc", `i128 ${shifted} to i64`)
+    | "Int128::eqImpl" -> bin("icmp eq", "i128", 0, 1)
+    | "Int128::neImpl" -> bin("icmp ne", "i128", 0, 1)
+    | "Int128::ltImpl" -> bin("icmp slt", "i128", 0, 1)
+    | "Int128::leImpl" -> bin("icmp sle", "i128", 0, 1)
+    | "Int128::gtImpl" -> bin("icmp sgt", "i128", 0, 1)
+    | "Int128::geImpl" -> bin("icmp sge", "i128", 0, 1)
+    | "Int128::uleImpl" -> bin("icmp ule", "i128", 0, 1)
+    | "Int128::ultImpl" -> bin("icmp ult", "i128", 0, 1)
+    | "Int128::ugeImpl" -> bin("icmp uge", "i128", 0, 1)
+    | "Int128::ugtImpl" -> bin("icmp ugt", "i128", 0, 1)
+    | "Int128::plusImpl" -> bin("add", "i128", 0, 1)
+    | "Int128::minusImpl" -> bin("sub", "i128", 0, 1)
+    | "Int128::timesImpl" -> bin("mul", "i128", 0, 1)
+    | "Int128::unsafe_divImpl" -> bin("sdiv", "i128", 0, 1)
+    | "Int128::unsafe_remImpl" -> bin("srem", "i128", 0, 1)
+    | "Int128::unsafe_udivImpl" -> bin("udiv", "i128", 0, 1)
+    | "Int128::unsafe_uremImpl" -> bin("urem", "i128", 0, 1)
+    | "Int128::andImpl" -> bin("and", "i128", 0, 1)
+    | "Int128::orImpl" -> bin("or", "i128", 0, 1)
+    | "Int128::xorImpl" -> bin("xor", "i128", 0, 1)
+    | op @ "Int128::shlImpl"
+    | op @ "Int128::shrImpl"
+    | op @ "Int128::ushrImpl" ->
+      c64 = this.fresh();
+      this.line(`${c64} = and i64 ${a(1)}, 127`);
+      c128 = this.fresh();
+      this.line(`${c128} = zext i64 ${c64} to i128`);
+      instr = op match {
+      | "Int128::shlImpl" -> "shl"
+      | "Int128::shrImpl" -> "ashr"
+      | _ -> "lshr"
+      };
+      this.binop(r0(), t0(), instr, `i128 ${a(0)}, ${c128}`)
+    | "Int128::clzImpl" ->
+      res128 = this.fresh();
+      this.line(
+        `${res128} = call i128 @llvm.ctlz.i128(i128 ${a(0)}, i1 false)`,
+      );
+      this.binop(r0(), t0(), "trunc", `i128 ${res128} to i64`)
+    | "Int128::ctzImpl" ->
+      res128 = this.fresh();
+      this.line(
+        `${res128} = call i128 @llvm.cttz.i128(i128 ${a(0)}, i1 false)`,
+      );
+      this.binop(r0(), t0(), "trunc", `i128 ${res128} to i64`)
+    | "Int128::popcountImpl" ->
+      res128 = this.fresh();
+      this.line(`${res128} = call i128 @llvm.ctpop.i128(i128 ${a(0)})`);
+      this.binop(r0(), t0(), "trunc", `i128 ${res128} to i64`)
+    | "localGC" -> void
+    | "Runtime.NonGCPointer::.ConcreteMetaImpl::zero"
+    | "Unsafe.RawStorage::.ConcreteMetaImpl::uninitialized" ->
+      zeros()
+    | "Unsafe.RawStorage::.ConcreteMetaImpl::make"
+    | "Unsafe.RawStorage::.ConcreteMetaImpl::unsafeGet" ->
+      passThrough(args.size() - results.size())
+    | "Sequence.unsafeCopyStringBytesTo" ->
+      size32 = this.fresh();
+      this.load(size32, "i32", a(0), this.stringSizeOffset());
+      size = this.define(r0(), t0());
+      this.line(`${size} = zext i32 ${size32} to i64`);
+      dest = this.fresh();
+      this.line(
+        `${dest} = getelementptr inbounds i8, ptr ${a(1)}, i64 ${a(2)}`,
+      );
+      this.line(
+        `call void @llvm.memcpy.p0.p0.i64(ptr ${dest}, ptr ${a(
+          0,
+        )}, i64 ${size}, i1 false)`,
+      )
+    | "String.byteSize" ->
+      this.constStrings.maybeGet(args[0].id) match {
+      | Some(s) ->
+        n = s.utf8().size();
+        this.constInts.set(r0().id, n);
+        this.setAlias(r0(), t0(), "" + n)
+      | None() ->
+        this.load(this.define(r0(), t0()), "i32", a(0), this.stringSizeOffset())
+      }
+    | "String.getByte" ->
+      p = this.fresh();
+      this.line(`${p} = getelementptr inbounds i8, ptr ${a(0)}, i64 ${a(1)}`);
+      this.line(`${this.define(r0(), t0())} = load i8, ptr ${p}, align 1`)
+    | "String::concat" ->
+      (
+        this.constStrings.maybeGet(args[0].id),
+        this.constStrings.maybeGet(args[1].id),
+      ) match {
+      | (Some(s0), Some(s1)) ->
+        res = s0 + s1;
+        this.constStrings.set(r0().id, res);
+        this.setAlias(r0(), t0(), this.stringLiteral(res))
+      | (Some(""), _) ->
+        this.constStrings.maybeGet(args[1].id).each(s ->
+          this.constStrings.set(r0().id, s)
+        );
+        this.setAlias(r0(), t0(), a(1))
+      | (_, Some("")) ->
+        this.constStrings.maybeGet(args[0].id).each(s ->
+          this.constStrings.set(r0().id, s)
+        );
+        this.setAlias(r0(), t0(), a(0))
+      | _ -> call("@SKIP_String_concat2", "ptr", `ptr ${a(0)}, ptr ${a(1)}`)
+      }
+    | "String::compare_raw" ->
+      (
+        this.constStrings.maybeGet(args[0].id),
+        this.constStrings.maybeGet(args[1].id),
+      ) match {
+      | (Some(s0), Some(s1)) ->
+        c = s0.compare(s1) match {
+        | LT() -> -1
+        | EQ() -> 0
+        | GT() -> 1
+        };
+        this.constInts.set(r0().id, c);
+        this.setAlias(r0(), t0(), "" + c)
+      | _ -> call("@SKIP_String_cmp", "i64", `ptr ${a(0)}, ptr ${a(1)}`)
+      }
+    | "String::==" ->
+      (
+        this.constStrings.maybeGet(args[0].id),
+        this.constStrings.maybeGet(args[1].id),
+      ) match {
+      | (Some(s0), Some(s1)) ->
+        this.setAlias(r0(), t0(), if (s0 == s1) "true" else "false")
+      | (Some(""), None()) ->
+        sz = this.fresh();
+        this.load(sz, "i32", a(1), this.stringSizeOffset());
+        this.binop(r0(), t0(), "icmp eq", `i32 ${sz}, 0`)
+      | (None(), Some("")) ->
+        sz = this.fresh();
+        this.load(sz, "i32", a(0), this.stringSizeOffset());
+        this.binop(r0(), t0(), "icmp eq", `i32 ${sz}, 0`)
+      | _ -> call("@SKIP_String_eq", "i1", `ptr ${a(0)}, ptr ${a(1)}`)
+      }
+    | "String::!=" ->
+      (
+        this.constStrings.maybeGet(args[0].id),
+        this.constStrings.maybeGet(args[1].id),
+      ) match {
+      | (Some(s0), Some(s1)) ->
+        this.setAlias(r0(), t0(), if (s0 != s1) "true" else "false")
+      | (Some(""), None()) ->
+        sz = this.fresh();
+        this.load(sz, "i32", a(1), this.stringSizeOffset());
+        this.binop(r0(), t0(), "icmp ne", `i32 ${sz}, 0`)
+      | (None(), Some("")) ->
+        sz = this.fresh();
+        this.load(sz, "i32", a(0), this.stringSizeOffset());
+        this.binop(r0(), t0(), "icmp ne", `i32 ${sz}, 0`)
+      | _ ->
+        eq = this.fresh();
+        this.line(`${eq} = call i1 @SKIP_String_eq(ptr ${a(0)}, ptr ${a(1)})`);
+        this.binop(r0(), t0(), "xor", `i1 ${eq}, true`)
+      }
+    | "String::hash" ->
+      this.constStrings.maybeGet(args[0].id) match {
+      | Some(s) ->
+        h = s.hash().and(0xFFFFFFFF);
+        this.constInts.set(r0().id, h);
+        this.setAlias(r0(), t0(), "" + h)
+      | None() ->
+        h32 = this.fresh();
+        this.load(h32, "i32", a(0), this.stringHashOffset());
+        this.binop(r0(), t0(), "zext", `i32 ${h32} to i64`)
+      }
+    | "String::isEmpty" ->
+      this.constStrings.maybeGet(args[0].id) match {
+      | Some(s) ->
+        this.setAlias(r0(), t0(), if (s.isEmpty()) "true" else "false")
+      | None() ->
+        sz = this.fresh();
+        this.load(sz, "i32", a(0), this.stringSizeOffset());
+        this.binop(r0(), t0(), "icmp eq", `i32 ${sz}, 0`)
+      }
+    | "Array::chill" | "Array::clone" ->
+      call("@sk_backend_array_clone", "ptr", `ptr ${a(0)}`)
+    | "Array::size" | "Array::sizeImpl" ->
+      size = this.fresh();
+      this.load(size, "i32", a(0), this.arrayLenOffset());
+      this.binop(r0(), t0(), "zext", `i32 ${size} to i64`)
+    | "Unsafe.array_get" | "Array::unsafe_get" ->
+      l = this.layout(this.irTy(args[0]).cls);
+      elem = this.element(l, a(0), a(1));
+      invariant(
+        l.slots.size() == results.size(),
+        `Array element of ${
+          l.cls
+        }: ${l.slots.size()} slots, ${results.size()} results`,
+      );
+      for ((i, r) in results.items()) {
+        this.load(
+          this.define(r.i0, r.i1),
+          llvmType(r.i1),
+          elem,
+          l.slots[i].offset,
+        )
+      }
+    | "Unsafe.array_set" | "Array::unsafe_set" ->
+      l = this.layout(this.irTy(args[0]).cls);
+      invariant(
+        l.slots.size() == args.size() - 2,
+        `Array element of ${l.cls}: ${l.slots.size()} slots, ${args.size() -
+          2} values`,
+      );
+      elem = this.element(l, a(0), a(1));
+      for ((i, s) in l.slots.items()) {
+        this.store(this.ty(args[i + 2]), a(i + 2), elem, s.offset)
+      }
+    | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make" ->
+      l = this.layout(t0().cls);
+      sizeArg = args[args.size() - 1];
+      if (this.constInts.maybeGet(sizeArg.id) == Some(0)) {
+        this.setAlias(r0(), t0(), this.staticEmptyArray(l))
+      } else {
+        hdr = this.arrayHeaderSize();
+        size = a(args.size() - 1);
+        bytes = this.fresh();
+        this.line(`${bytes} = mul i64 ${size}, ${l.byteSize}`);
+        total = this.fresh();
+        this.line(`${total} = add i64 ${bytes}, ${hdr}`);
+        mem = this.fresh();
+        if (this.isWasm) {
+          total32 = this.fresh();
+          this.line(`${total32} = trunc i64 ${total} to i32`);
+          this.line(`${mem} = call ptr @SKIP_Obstack_calloc(i32 ${total32})`)
+        } else {
+          this.line(`${mem} = call ptr @SKIP_Obstack_calloc(i64 ${total})`)
+        };
+        len = this.fresh();
+        this.line(`${len} = trunc i64 ${size} to i32`);
+        this.store("i32", len, mem, this.arrayLenOffsetFromMem());
+        this.store(
+          "ptr",
+          this.vtable(l.cls),
+          mem,
+          this.arrayVTableOffsetFromMem(),
+        );
+        this.line(
+          `${this.define(
+            r0(),
+            t0(),
+          )} = getelementptr inbounds i8, ptr ${mem}, i64 ${hdr}`,
+        )
+      }
+    | "intern" ->
+      for ((i, r) in results.items()) {
+        if (L.scalarOf(r.i1) is IR.SGCPointer _) {
+          this.line(
+            `${this.define(r.i0, r.i1)} = call ptr @SKIP_intern(ptr ${a(i)})`,
+          )
+        } else {
+          this.setAlias(r.i0, r.i1, a(i))
+        }
+      }
+    | "Runtime.phys_eq" ->
+      invariant(
+        args.size() % 2 == 0,
+        `Runtime.phys_eq expects an even number of slots, got ${args.size()}`,
+      );
+      n = args.size() / 2;
+      if (n == 0) {
+        this.setAlias(r0(), t0(), "true")
+      } else {
+        acc = "";
+        for (i in Range(0, n)) {
+          t = this.ty(args[i]);
+          eq = this.fresh();
+          if (t == "ptr") {
+            pt = this.ptrIntTy();
+            l = this.fresh();
+            r = this.fresh();
+            this.line(`${l} = ptrtoint ptr ${a(i)} to ${pt}`);
+            this.line(`${r} = ptrtoint ptr ${a(n + i)} to ${pt}`);
+            this.line(`${eq} = icmp eq ${pt} ${l}, ${r}`)
+          } else if (t == "double") {
+            this.line(`${eq} = fcmp oeq double ${a(i)}, ${a(n + i)}`)
+          } else {
+            this.line(`${eq} = icmp eq ${t} ${a(i)}, ${a(n + i)}`)
+          };
+          if (i == 0) {
+            !acc = eq
+          } else {
+            next = this.fresh();
+            this.line(`${next} = and i1 ${acc}, ${eq}`);
+            !acc = next
+          }
+        };
+        this.setAlias(r0(), t0(), acc)
+      }
+    | "SKStore.const_typed_symbol" ->
+      // One distinct deterministic value per call site (mirrors AsmOutput.sk
+      // calling `genSym` at each call instruction, while remaining stable
+      // across incremental rebuilds).
+      this.setAlias(r0(), t0(), "" + T.fnv(`${this.f.id}:${id}:${r0().id}`))
+    | name ->
+      this.notes.push(`${this.f.id}: unsupported intrinsic ${name}`);
+      this.abort(`Unsupported intrinsic in the new backend: ${name}`);
+      // `this.abort` terminates the LLVM block with `unreachable`; open a fresh
+      // unreachable block so remaining IR instructions stay well-formed LLVM.
+      this.label(this.freshLabel("after_abort"));
+      for (r in results) this.setAlias(r.i0, r.i1, "poison")
+    }
+  }
+
+  // Address of element `index` of an array.
+  mutable fun element(l: L.ClassLayout, arr: String, index: String): String {
+    off = this.fresh();
+    this.line(`${off} = mul i64 ${index}, ${l.byteSize}`);
+    p = this.fresh();
+    this.line(`${p} = getelementptr inbounds i8, ptr ${arr}, i64 ${off}`);
+    p
+  }
+
+  /* Instructions. */
+
+  mutable fun constant(r: IR.ValueId, c: IR.Constant): void {
+    c match {
+    | IR.CBool(b) ->
+      this.setAlias(r, ReactiveShapes.ty(O.gtBool), if (b) "true" else "false")
+    | IR.CInt(ty, value) ->
+      bits = L.scalarOf(ty) match {
+      | IR.SInt(n) -> n
+      | s -> invariant_violation(`Integer constant of scalar ${s}`)
+      };
+      v = truncSigned(value, bits);
+      this.constInts.set(r.id, v);
+      this.setAlias(r, ty, "" + v)
+    | IR.CFloat(value) ->
+      this.setAlias(
+        r,
+        ReactiveShapes.ty(O.gtFloat),
+        "0x" + value.toBits().toStringHex(),
+      )
+    | IR.CChar(value) ->
+      this.setAlias(r, ReactiveShapes.ty(O.gtChar), "" + value)
+    | IR.CString(value) ->
+      this.constStrings.set(r.id, value);
+      this.setAlias(r, ReactiveShapes.ty(O.gtString), this.stringLiteral(value))
+    | IR.CPointer(ty, value) ->
+      this.setAlias(
+        r,
+        ty,
+        if (value == 0) "null" else {
+          `inttoptr (${this.ptrIntTy()} ${value} to ptr)`
+        },
+      )
+    | IR.CZero(ty) -> this.setAlias(r, ty, zeroOf(llvmType(ty)))
+    | IR.CVoid() -> invariant_violation("Void constant used as a value")
+    }
+  }
+
+  mutable fun emitInstr(instr: IR.Instr): void {
+    instr match {
+    | IR.Const(r, c) -> this.constant(r, c)
+    | IR.Call(results, callee, args, returns) ->
+      this.emitCall(results, callee, args, None(), returns)
+    | IR.NewObject(r, ty, args, onStack) ->
+      l = this.layout(ty.cls);
+      invariant(
+        l.kind == L.LObject(),
+        `new ${ty}: class of kind ${l.kind}, not a concrete class`,
+      );
+      invariant(
+        l.slots.size() == args.size(),
+        `new ${ty}: ${args.size()} values for ${l.slots.size()} fields`,
+      );
+      // Stateless objects have no writable fields and Skip has no object
+      // identity comparison (mirrors peephole.sk `allConstantArgs`).
+      if (!onStack && l.slots.isEmpty()) {
+        this.setAlias(r, ty, this.staticObject(l));
+        return void
+      };
+      mem = if (onStack) {
+        this.ensureStackSlot(r, ty)
+      } else {
+        this.fresh()
+      };
+      hdr = this.objHeaderSize();
+      if (!onStack) {
+        this.allocObstack(mem, r.id, L.roundUp(hdr + l.byteSize, this.ptrSize));
+        this.store("ptr", this.vtable(l.cls), mem, 0);
+        this.zeroGaps(l, mem, hdr)
+      };
+      obj = this.define(r, ty);
+      this.line(`${obj} = getelementptr inbounds i8, ptr ${mem}, i64 ${hdr}`);
+      if (onStack) this.stackBoxes.set(r.id, mem);
+      for ((i, s) in l.slots.items()) {
+        this.store(this.ty(args[i]), this.v(args[i]), obj, s.offset)
+      }
+    | IR.NewArray(r, ty, args, count) ->
+      l = this.layout(ty.cls);
+      n = l.slots.size();
+      invariant(
+        n > 0 || args.isEmpty(),
+        `array ${ty} of empty elements with values`,
+      );
+      if (count == 0) {
+        this.setAlias(r, ty, this.staticEmptyArray(l));
+        return void
+      };
+      hdr = this.arrayHeaderSize();
+      mem = this.fresh();
+      payloadBytes = if (n == 0) 0 else count * l.byteSize;
+      this.allocObstack(mem, r.id, L.roundUp(hdr + payloadBytes, this.ptrSize));
+      if (!this.isWasm) this.store("i32", "0", mem, 0);
+      this.store("i32", "" + count, mem, this.arrayLenOffsetFromMem());
+      if (n > 0) {
+        for (i in Range(0, count)) {
+          this.zeroGaps(l, mem, hdr + i * l.byteSize)
+        }
+      };
+      this.store(
+        "ptr",
+        this.vtable(l.cls),
+        mem,
+        this.arrayVTableOffsetFromMem(),
+      );
+      arr = this.define(r, ty);
+      this.line(`${arr} = getelementptr inbounds i8, ptr ${mem}, i64 ${hdr}`);
+      if (n > 0) {
+        for (i in Range(0, count)) {
+          for ((j, s) in l.slots.items()) {
+            a = args[i * n + j];
+            this.store(this.ty(a), this.v(a), arr, i * l.byteSize + s.offset)
+          }
+        }
+      }
+    | IR.GetField(r, ty, obj, field) ->
+      s = this.layout(this.irTy(obj).cls).slot(field);
+      this.load(this.define(r, ty), llvmType(ty), this.v(obj), s.offset)
+    | IR.SetField(obj, field, value) ->
+      s = this.layout(this.irTy(obj).cls).slot(field);
+      this.store(this.ty(value), this.v(value), this.v(obj), s.offset)
+    | IR.With(r, ty, obj, fields) ->
+      l = this.layout(this.irTy(obj).cls);
+      copy = this.define(r, ty);
+      this.line(
+        `${copy} = call ptr @SKIP_Obstack_shallowClone(${this.ptrIntTy()} 0, ptr ${this.v(
+          obj,
+        )})`,
+      );
+      for ((name, value) in fields) {
+        this.store(this.ty(value), this.v(value), copy, l.slot(name).offset)
+      }
+    | IR.GetConst(r, ty, name, index) ->
+      // If the constant's computeConst body reduces directly to a compile-time
+      // literal, emit the literal in place without calling sk.constinit or
+      // loading a global (mirrors src/inline.sk GetConst inlining).
+      this.constValues.maybeGet(this.context, SKStore.SID(name)) match {
+      | Some(cv) ->
+        c = cv.values[if (index < 0) 0 else index];
+        this.constant(r, c);
+        this.types.set(r.id, llvmType(ty));
+        this.irTypes.set(r.id, ty)
+      | None() ->
+        this.refs.insert("sk.constinit." + name);
+        // Fast path: once SKIP_initializeSkip has run (always true after
+        // startup), the single shared flag `sk.consts.initialized` is true and
+        // we skip calling `sk.constinit.<name>()` (mirrors src/const.sk).
+        this.decls.set(
+          "sk.consts.initialized",
+          `@"sk.consts.initialized" = external hidden global i1`,
+        );
+        this.decls.set(
+          "sk.constinit." + name,
+          `declare hidden void ${T.sym("sk.constinit." + name)}()`,
+        );
+        initDone = this.fresh();
+        this.line(`${initDone} = load i1, ptr @"sk.consts.initialized"`);
+        callLbl = this.freshLabel("constinit");
+        contLbl = this.freshLabel("constok");
+        this.line(`br i1 ${initDone}, label %${contLbl}, label %${callLbl}`);
+        this.label(callLbl);
+        this.line(`call void ${T.sym("sk.constinit." + name)}()`);
+        this.line(`br label %${contLbl}`);
+        this.label(contLbl);
+        global = constGlobal(name, index);
+        lt = llvmType(ty);
+        al = if (lt == "i128") 16 else 8;
+        this.decls.set(
+          global,
+          `${T.sym(global)} = external hidden global ${lt}, align ${al}`,
+        );
+        this.line(
+          `${this.define(r, ty)} = load ${lt}, ptr ${T.sym(
+            global,
+          )}, align ${al}`,
+        )
+      }
+    | IR.Cast(r, ty, value)
+    | IR.Freeze(r, ty, value) ->
+      // Same scalar representation; no frozen bit (CODEGEN.md).
+      this.constStrings.maybeGet(value.id).each(s ->
+        this.constStrings.set(r.id, s)
+      );
+      this.constInts.maybeGet(value.id).each(n -> this.constInts.set(r.id, n));
+      this.setAlias(r, ty, this.v(value));
+      this.types.set(r.id, this.ty(value))
+    | IR.ZeroExtend(r, ty, value) ->
+      this.line(
+        `${this.define(r, ty)} = zext ${this.typed(value)} to ${llvmType(ty)}`,
+      )
+    | IR.Reinterpret(r, ty, value) ->
+      if (this.ty(value) == "ptr") {
+        dst = llvmType(ty);
+        if (this.isWasm && dst == "i64") {
+          // On wasm32, Option sentinels are `inttoptr (i32 -1 to ptr)`:
+          // sign-extend from i32 so sentinel values compare equal to i64 -1.
+          p32 = this.fresh();
+          this.line(`${p32} = ptrtoint ptr ${this.v(value)} to i32`);
+          this.line(`${this.define(r, ty)} = sext i32 ${p32} to i64`)
+        } else {
+          this.line(
+            `${this.define(r, ty)} = ptrtoint ptr ${this.v(value)} to ${dst}`,
+          )
+        }
+      } else {
+        this.setAlias(r, ty, this.v(value))
+      }
+    | IR.IntNe(r, lhs, rhs) ->
+      this.line(
+        `${this.define(r, ReactiveShapes.ty(O.gtBool))} = icmp ne ${this.typed(
+          lhs,
+        )}, ${this.v(rhs)}`,
+      )
+    | IR.LandingPad(r) ->
+      if (this.isWasm) {
+        cs = this.fresh();
+        catchLabel = this.freshLabel("catch");
+        cp = this.fresh();
+        caught = this.freshLabel("caught");
+        this.line(
+          `${cs} = catchswitch within none [label %${catchLabel}] unwind to caller`,
+        );
+        this.label(catchLabel);
+        this.line(`${cp} = catchpad within ${cs} [ptr null]`);
+        this.line(
+          `${this.define(
+            r,
+            ReactiveShapes.ty(O.gtException),
+          )} = call ptr @llvm.wasm.get.exception(token ${cp})`,
+        );
+        this.line(`catchret from ${cp} to label %${caught}`);
+        this.label(caught)
+      } else {
+        pad = this.fresh();
+        this.line(
+          `${pad} = landingpad { ptr, i32 } catch ptr @_ZTIN4skip13SkipExceptionE`,
+        );
+        sel = this.fresh();
+        this.line(`${sel} = extractvalue { ptr, i32 } ${pad}, 1`);
+        expected = this.fresh();
+        this.line(
+          `${expected} = call i32 @llvm.eh.typeid.for(ptr @_ZTIN4skip13SkipExceptionE)`,
+        );
+        ok = this.fresh();
+        this.line(`${ok} = icmp eq i32 ${sel}, ${expected}`);
+        caught = this.freshLabel("caught");
+        other = this.freshLabel("resume");
+        this.line(`br i1 ${ok}, label %${caught}, label %${other}`);
+        this.label(other);
+        this.line(`resume { ptr, i32 } ${pad}`);
+        this.label(caught);
+        raw = this.fresh();
+        this.line(`${raw} = extractvalue { ptr, i32 } ${pad}, 0`);
+        cpp = this.fresh();
+        this.line(`${cpp} = call ptr @__cxa_begin_catch(ptr ${raw})`);
+        this.load(
+          this.define(r, ReactiveShapes.ty(O.gtException)),
+          "ptr",
+          cpp,
+          8,
+        );
+        this.line("call void @__cxa_end_catch()")
+      }
+    | IR.DebugValue(name, t, values, paths, byRef, scope) ->
+      invariant(scope == this.instrScope, "DebugValue scope mismatch");
+      this.emitDebugValue(name, t, values, paths, byRef, this.instrPos, scope)
+    | IR.GcNote(r) ->
+      this.line(
+        `${this.define(
+          r,
+          ReactiveShapes.ty(O.gtNonGCPointer),
+        )} = call ptr @SKIP_Obstack_note_inl()`,
+      )
+    | IR.Spill(slot, v) ->
+      this.line(`store ptr ${this.v(v)}, ptr %gcslot.${slot}`)
+    | IR.Reload(r, ty, slot) ->
+      this.line(`${this.define(r, ty)} = load ptr, ptr %gcslot.${slot}`)
+    | IR.GcCollect(note, slots, objects, escapes, manual) ->
+      this.emitCollect(note, slots, objects, escapes, manual)
+    | IR.Yield _ -> invariant_violation(`${instr} outside of a coroutine body`)
+    }
+  }
+
+  // The frame slot of the stack object `r`: a name of its own, so that a
+  // collection can use it in any block (the alloca is in the entry block).
+  readonly fun stackSlot(r: IR.ValueId): String {
+    "%stack." + r.id
+  }
+
+  // Declares (and zeroes, when it holds GC pointers) the entry-block frame
+  // slot for a stack-allocated NewObject once, whether reached first from
+  // `NewObject` itself or from an earlier `GcCollect` safepoint.
+  mutable fun ensureStackSlot(r: IR.ValueId, ty: IR.Ty): String {
+    mem = this.stackSlot(r);
+    if (this.stackAllocated.maybeInsert(r.id)) {
+      l = this.layout(ty.cls);
+      hdr = this.objHeaderSize();
+      this.slots.w(`  ${mem} = alloca [${hdr + l.byteSize} x i8], align 8\n`);
+      if (l.hasRefs()) {
+        this.decls.set(
+          "llvm.memset.p0.i64",
+          "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
+        );
+        this.slots.w(
+          `  call void @llvm.memset.p0.i64(ptr ${mem}, i8 0, i64 ${hdr +
+            l.byteSize}, i1 false)\n`,
+        )
+      }
+    };
+    mem
+  }
+
+  // A collection (ReactiveGC), with the runtime functions of the existing
+  // backend (src/gc.sk): one root, or a stack buffer of roots. Roots are the
+  // root slots, the GC pointer fields of live stack objects, and the escape
+  // parameters; the moved values are written back to the slots and fields.
+  mutable fun emitCollect(
+    note: IR.ValueId,
+    slots: Array<Int>,
+    objects: Array<IR.ValueId>,
+    escapes: Array<IR.ValueId>,
+    manual: Bool,
+  ): void {
+    // (address holding the root, whether to write the moved value back)
+    roots = mutable Vector<(String, Bool)>[];
+    for (slot in slots) roots.push((`%gcslot.${slot}`, true));
+    for (obj in objects) {
+      ty = this.irTy(obj);
+      l = this.layout(ty.cls);
+      mem = this.ensureStackSlot(obj, ty);
+      for (s in l.slots) {
+        if (s.scalar is IR.SGCPointer _) {
+          roots.push((this.addr(mem, this.objHeaderSize() + s.offset), true))
+        }
+      }
+    };
+    for (e in escapes) {
+      tmp = this.fresh();
+      this.slots.w(`  ${tmp} = alloca ptr, align 8\n`);
+      this.line(`store ptr ${this.v(e)}, ptr ${tmp}`);
+      roots.push((tmp, false))
+    };
+    prefix = if (manual) "@SKIP_Obstack_" else "@SKIP_Obstack_inl_";
+    nv = this.v(note);
+    roots.size() match {
+    | 0 ->
+      if (manual) {
+        // collect0 is not in the runtime: collect with an empty buffer.
+        this.line(`call void @SKIP_Obstack_collect(ptr ${nv}, ptr null, i64 0)`)
+      } else {
+        this.line(`call void @SKIP_Obstack_inl_collect0(ptr ${nv})`)
+      }
+    | 1 if (!manual) ->
+      (addr, back) = roots[0];
+      v = this.fresh();
+      this.line(`${v} = load ptr, ptr ${addr}`);
+      moved = this.fresh();
+      this.line(
+        `${moved} = call ptr @SKIP_Obstack_inl_collect1(ptr ${nv}, ptr ${v})`,
+      );
+      if (back) this.line(`store ptr ${moved}, ptr ${addr}`)
+    | n ->
+      buf = this.fresh();
+      this.slots.w(`  ${buf} = alloca [${n} x ptr], align ${this.ptrSize}\n`);
+      for ((i, root) in roots.items()) {
+        v = this.fresh();
+        this.line(`${v} = load ptr, ptr ${root.i0}`);
+        this.store("ptr", v, buf, i * this.ptrSize)
+      };
+      this.line(`call void ${prefix}collect(ptr ${nv}, ptr ${buf}, i64 ${n})`);
+      for ((i, root) in roots.items()) {
+        if (root.i1) {
+          v = this.fresh();
+          this.load(v, "ptr", buf, i * this.ptrSize);
+          this.line(`store ptr ${v}, ptr ${root.i0}`)
+        }
+      }
+    }
+  }
+
+  mutable fun emitTerminator(t: IR.Terminator): void {
+    t match {
+    | IR.Return(values) ->
+      values.size() match {
+      | 0 -> this.line("ret void")
+      | 1 -> this.line("ret " + this.typed(values[0]))
+      | _ ->
+        agg = "{" + values.map(v -> this.ty(v)).join(", ") + "}";
+        current = "undef";
+        for ((i, value) in values.items()) {
+          next = this.fresh();
+          this.line(
+            `${next} = insertvalue ${agg} ${current}, ${this.typed(
+              value,
+            )}, ${i}`,
+          );
+          !current = next
+        };
+        this.line(`ret ${agg} ${current}`)
+      }
+    | IR.Jump(target) -> this.line(`br label %b${target.id}`)
+    | IR.If(p, a, b) ->
+      this.line(`br i1 ${this.v(p)}, label %b${a.id}, label %b${b.id}`)
+    | IR.IntSwitch(value, cases, targets) ->
+      vt = this.ty(value);
+      arms = cases
+        .mapWithIndex((i, c) -> `${vt} ${c}, label %b${targets[i + 1].id}`)
+        .join(" ");
+      this.line(
+        `switch ${this.typed(value)}, label %b${targets[0].id} [ ${arms} ]`,
+      )
+    | IR.StringSwitch(value, cases, targets) ->
+      this.constStrings.maybeGet(value.id) match {
+      | Some(s) ->
+        target = targets[0];
+        for ((i, c) in cases.items()) {
+          if (c == s) {
+            !target = targets[i + 1];
+            break void
+          }
+        };
+        this.line(`br label %b${target.id}`)
+      | None() ->
+        // As the existing backend: a switch on the header word of the string
+        // (64-bit: size << 32 | hash; wasm32: hash << 32 | size, matching
+        // stringLiteral and AsmOutput.sk_string_header), then one comparison
+        // for each case with that header.
+        v = this.v(value);
+        hdrPtr = this.fresh();
+        this.line(`${hdrPtr} = getelementptr inbounds i8, ptr ${v}, i64 -8`);
+        hdr = this.fresh();
+        this.line(`${hdr} = load i64, ptr ${hdrPtr}, align ${this.ptrSize}`);
+        buckets = mutable Map<Int, mutable Vector<Int>>[];
+        for ((i, c) in cases.items()) {
+          sz = c.utf8().size();
+          h = c.hash().and(0xFFFFFFFF);
+          header = if (this.isWasm) {
+            h.shl(32).or(sz)
+          } else {
+            sz.shl(32).or(h)
+          };
+          buckets.getOrAdd(header, () -> mutable Vector[]).push(i)
+        };
+        labels = buckets
+          .keys()
+          .map(h -> (h, this.freshLabel("strcase")))
+          .collect(Array);
+        arms = labels.map(p -> `i64 ${p.i0}, label %${p.i1}`).join(" ");
+        this.line(`switch i64 ${hdr}, label %b${targets[0].id} [ ${arms} ]`);
+        for ((h, label) in labels) {
+          this.label(label);
+          for (i in buckets[h]) {
+            eq = this.fresh();
+            this.line(
+              `${eq} = call i1 @SKIP_String_eq(ptr ${v}, ptr ${this.stringLiteral(
+                cases[i],
+              )})`,
+            );
+            next = this.freshLabel("strcase");
+            this.line(
+              `br i1 ${eq}, label %b${targets[i + 1].id}, label %${next}`,
+            );
+            this.label(next)
+          };
+          this.line(`br label %b${targets[0].id}`)
+        }
+      }
+    | IR.TypeSwitch(value, classes, isFinal, targets) ->
+      // Concrete (final) cases match the object's own classHash (vtable[3],
+      // FNV-1a of the generic class name) directly via an LLVM `switch i64`
+      // without scanning `ancestors`; non-final (base/trait) cases fall back
+      // to `sk_backend_has_ancestor`. Order between cases is preserved by
+      // emitting a switch for each contiguous run of final cases.
+      v = this.v(value);
+      hasFinal = isFinal.any(x -> x);
+      classHash = if (hasFinal) {
+        vtp = this.fresh();
+        this.line(
+          `${vtp} = getelementptr inbounds i8, ptr ${v}, i64 ${-this.objHeaderSize()}`,
+        );
+        vt = this.fresh();
+        this.line(`${vt} = load ptr, ptr ${vtp}, align ${this.ptrSize}`);
+        hp = this.fresh();
+        this.line(
+          `${hp} = getelementptr inbounds i8, ptr ${vt}, i64 ${this.vtableHashOffset()}`,
+        );
+        h = this.fresh();
+        this.line(`${h} = load i64, ptr ${hp}, align 8`);
+        h
+      } else {
+        ""
+      };
+      i = 0;
+      n = classes.size();
+      while (i < n) {
+        if (isFinal[i]) {
+          // Collect a maximal contiguous run of final cases.
+          j = i;
+          arms = mutable Vector<String>[];
+          seenHashes = mutable UnorderedSet<Int>[];
+          while (j < n && isFinal[j]) {
+            h = T.fnv(classes[j].id);
+            invariant(
+              seenHashes.maybeInsert(h),
+              `Class hash collision in TypeSwitch: ${classes[j].id}`,
+            );
+            arms.push(`i64 ${h}, label %b${targets[j + 1].id}`);
+            !j = j + 1
+          };
+          fallthrough = if (j < n) {
+            this.freshLabel("typecase")
+          } else {
+            "b" + targets[0].id
+          };
+          this.line(
+            `switch i64 ${classHash}, label %${fallthrough} [ ${arms
+              .toArray()
+              .join(" ")} ]`,
+          );
+          if (j < n) this.label(fallthrough);
+          !i = j
+        } else {
+          test = this.fresh();
+          this.line(
+            `${test} = call i1 @sk_backend_has_ancestor(ptr ${v}, i64 ${T.fnv(
+              classes[i].id,
+            )})`,
+          );
+          next = if (i + 1 < n) {
+            this.freshLabel("typecase")
+          } else {
+            "b" + targets[0].id
+          };
+          this.line(
+            `br i1 ${test}, label %b${targets[i + 1].id}, label %${next}`,
+          );
+          if (i + 1 < n) this.label(next);
+          !i = i + 1
+        }
+      };
+      if (n == 0) this.line(`br label %b${targets[0].id}`)
+    | IR.Invoke(IR.Call(results, callee, args, _), normal, landing) ->
+      this.emitCall(results, callee, args, Some((normal, landing)))
+    | IR.Invoke(call, _, _) -> invariant_violation(`Invoke of ${call}`)
+    | IR.Throw(e) ->
+      this.line(`call void @SKIP_throw(ptr ${this.v(e)})`);
+      this.line("unreachable")
+    | IR.Unreachable(
+      why,
+    ) if (why == ReactiveEffects.kAfterNoReturn || this.release) ->
+      // In release builds, emit only `unreachable` (matching AsmOutput.sk) so
+      // LLVM can fold exhaustive TypeSwitch/IntSwitch defaults away instead of
+      // keeping a branch to SKIP_unreachableWithExplanation.
+      this.line("unreachable")
+    | IR.Unreachable(why) -> this.abort(`Unreachable: ${why}`)
+    | IR.YieldBreak() -> invariant_violation(`${t} outside of a coroutine body`)
+    }
+  }
+
+  /* Function. */
+
+  mutable fun emitFunction(): void {
+    f = this.f;
+    if (this.debugInfo) {
+      this.readPositions();
+      file = this.file(f.pos.file.path);
+      line = this.positions.resolve(f.pos).start.line() + 1;
+      this.!subprogram = this.meta.addLocal(
+        `distinct !DISubprogram(name: ${T.quote(
+          f.id.toString(),
+        )}, linkageName: ${T.quote(
+          this.sig.symbol,
+        )}, scope: ${file}, file: ${file}, line: ${line}, type: ${this.subroutineType()}, scopeLine: ${line}, spFlags: DISPFlagDefinition, unit: ${T.sharedRef(
+          "cu",
+        )})`,
+      );
+      this.!loc = this.location(f.pos)
+    };
+    tailCalls = if (this.sig.kind == SIntrinsic()) {
+      UnorderedSet<(Int, Int)>[]
+    } else {
+      findSelfTailCalls(f)
+    };
+    hasTco = !tailCalls.isEmpty();
+    params = f.params.mapWithIndex((i, p) -> {
+      reg = this.define(p.value, p.ty);
+      name = if (hasTco) "%tco.in." + i else reg;
+      paramType(llvmType(p.ty)) + " " + name
+    });
+    // Hidden: called from the other object files of the executable.
+    linkage = if (this.sig.external) "" else "hidden ";
+    inlining = if (annotationParam(f, "@no_inline").isSome()) {
+      "noinline "
+    } else if (annotationParam(f, "@always_inline").isSome()) {
+      "alwaysinline "
+    } else {
+      ""
+    };
+    effects =
+      (if (this.effect.returns) "" else "noreturn ") +
+      (if (this.effect.throws) "" else "nounwind ");
+    if (this.disasm) {
+      if (f.pos.file != FileRange.builtin.file) {
+        if (!this.debugInfo) this.readPositions();
+        start = this.positions.resolve(f.pos).start;
+        this.out.w(
+          `;;; @disasm_function: (${T.quote(f.id.toString())}, ${T.quote(
+            f.pos.file.path,
+          )}, ${start.line() + 1}, ${start.column() + 1})\n`,
+        )
+      } else {
+        this.out.w(`;;; @disasm_function: (${T.quote(f.id.toString())})\n`)
+      }
+    };
+    personality = if (this.isWasm) {
+      "@__gxx_wasm_personality_v0"
+    } else {
+      "@__gxx_personality_v0"
+    };
+    this.out.w(
+      `define ${linkage}${returnType(this.sig.returns)} ${T.sym(
+        this.sig.symbol,
+      )}(${params.join(
+        ", ",
+      )}) ${inlining}${effects}uwtable personality ptr ${personality}`,
+    );
+    if (this.debugInfo) {
+      this.out.w(" !dbg ");
+      this.out.local(this.subprogram)
+    };
+    this.out.w(" {\nentry:\n");
+    this.!entryLoc = this.loc;
+    // The stack slots of the variables are declared first in the entry
+    // block; they are known only once the body is emitted.
+    header = this.out;
+    this.!out = mutable T.Out();
+    this.!useSlots = this.optLevel == 0;
+    // Stack slots of the GC roots (ReactiveGC).
+    for ((i, _) in f.gcSlots.items()) {
+      this.slots.w(`  %gcslot.${i} = alloca ptr, align 8\n`);
+      this.slots.w(`  store ptr null, ptr %gcslot.${i}\n`)
+    };
+    if (hasTco) {
+      for ((i, p) in f.params.items()) {
+        lt = llvmType(p.ty);
+        al = if (lt == "i128") 16 else 8;
+        this.slots.w(`  %tco.p.${i} = alloca ${lt}, align ${al}\n`);
+        this.slots.w(
+          `  store ${lt} %tco.in.${i}, ptr %tco.p.${i}, align ${al}\n`,
+        );
+        this.alias.set(p.value.id, "%tco.in." + i);
+        this.tcoParamIn.set(p.value.id, "%tco.in." + i)
+      }
+    };
+    // Parameters are stored to their stack slots as part of the prologue,
+    // in the slots area: the debugger stops after them (prologue_end), so
+    // it never shows a slot before its parameter is written.
+    // They carry no location, as clang's spills of parameters: they are
+    // part of the prologue.
+    paramOut = this.out;
+    bodyLoc = this.loc;
+    this.!out = this.slots;
+    this.!loc = -1;
+    this.emitParamDebug();
+    this.!out = paramOut;
+    this.!loc = bodyLoc;
+    if (hasTco) {
+      for (p in f.params) _ = this.alias.maybeRemove(p.value.id)
+    };
+    if (this.sig.kind == SIntrinsic()) {
+      // Wrapper of an intrinsic: expand it on the parameters.
+      results = f.returnType.mapWithIndex((i, t) ->
+        (IR.ValueId(f.params.size() + i), t)
+      );
+      this.emitIntrinsic(f.id, results, f.params.map(p -> p.value));
+      this.emitTerminator(IR.Return(results.map(r -> r.i0)));
+      this.out.w("}\n\n");
+      this.joinHeader(header);
+      return void
+    };
+    f.kind match {
+    | IR.KGenerator() ->
+      // Coroutine lowering is not written yet: fail loudly when called.
+      this.notes.push(`${f.id}: coroutine body not compiled`);
+      this.abort(`Coroutine bodies are not supported yet: ${f.id}`)
+    | _ ->
+      invariant(!f.blocks.isEmpty(), `Function ${f.id} without body`);
+      // Pre-register IR types of stack-allocated objects so a `GcCollect`
+      // emitted in an earlier block can inspect their layouts and allocate
+      // their entry-block `%stack.<id>` slots before `NewObject` is visited.
+      for (b in f.blocks) {
+        for (ins in b.instrs) {
+          ins match {
+          | IR.NewObject(r, ty, _, true) -> this.irTypes.set(r.id, ty)
+          | _ -> void
+          }
+        }
+      };
+      this.planAllocCoalescing();
+      liveBlocks: ?UnorderedSet<Int> = None();
+      if (hasTco) {
+        // Compute blocks still reachable once self-tail-call sites jump to
+        // `%tco.loop` instead of falling through to their original epilogue.
+        byId = mutable UnorderedMap<Int, IR.Block>[];
+        for (b in f.blocks) byId.set(b.id.id, b);
+        tcoBlockSet = mutable UnorderedSet<Int>[];
+        for ((bid, _) in tailCalls) tcoBlockSet.insert(bid);
+        seen = mutable UnorderedSet<Int>[];
+        work = mutable Vector<Int>[f.blocks[0].id.id];
+        while (!work.isEmpty()) {
+          bid = work.pop();
+          if (!seen.maybeInsert(bid)) continue;
+          if (!tcoBlockSet.contains(bid)) {
+            byId.maybeGet(bid).each(blk ->
+              for (t in ReactiveVerify.targets(blk.terminator)) {
+                work.push(t.id)
+              }
+            )
+          }
+        };
+        !liveBlocks = Some(seen.chill());
+        this.line("br label %tco.loop");
+        this.label("tco.loop");
+        // Re-zero GC root slots and reference-bearing onStack objects on every
+        // TCO iteration so stale pointers from a previous iteration cannot be
+        // scanned by GC.
+        for ((i, _) in f.gcSlots.items()) {
+          this.line(`store ptr null, ptr %gcslot.${i}`)
+        };
+        hdr = this.objHeaderSize();
+        for (b in f.blocks) {
+          if (!seen.contains(b.id.id)) continue;
+          for (ins in b.instrs) {
+            ins match {
+            | IR.NewObject(r, ty, _, true) ->
+              l = this.layout(ty.cls);
+              if (l.hasRefs()) {
+                this.decls.set(
+                  "llvm.memset.p0.i64",
+                  "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
+                );
+                this.line(
+                  `call void @llvm.memset.p0.i64(ptr ${this.ensureStackSlot(
+                    r,
+                    ty,
+                  )}, i8 0, i64 ${hdr + l.byteSize}, i1 false)`,
+                )
+              }
+            | _ -> void
+            }
+          }
+        };
+        for ((i, p) in f.params.items()) {
+          lt = llvmType(p.ty);
+          al = if (lt == "i128") 16 else 8;
+          this.line(
+            `%v${p.value.id} = load ${lt}, ptr %tco.p.${i}, align ${al}`,
+          )
+        }
+      };
+      this.line(`br label %b${f.blocks[0].id.id}`);
+      for (b in f.blocks) {
+        if (liveBlocks.map(s -> !s.contains(b.id.id)).default(false)) continue;
+        this.label("b" + b.id.id);
+        this.atBlockStart.maybeGet(b.id.id).each(lines ->
+          for (l in lines) {
+            this.!loc = this.location(b.terminatorPos);
+            this.line(l)
+          }
+        );
+        tcoJumped = false;
+        for ((i, instr) in b.instrs.items()) {
+          this.!instrPos = b.positions[i];
+          this.!instrScope = b.scopes[i];
+          this.!loc = this.location(b.positions[i], b.scopes[i]);
+          if (hasTco && tailCalls.contains((b.id.id, i))) {
+            instr match {
+            | IR.Call(_, _, args, _) ->
+              for ((k, arg) in args.items()) {
+                lt = llvmType(f.params[k].ty);
+                al = if (lt == "i128") 16 else 8;
+                this.line(
+                  `store ${lt} ${this.v(arg)}, ptr %tco.p.${k}, align ${al}`,
+                )
+              };
+              this.line("br label %tco.loop");
+              !tcoJumped = true;
+              break void
+            | _ -> invariant_violation("Expected Call at tail-call site")
+            }
+          };
+          this.emitInstr(instr)
+        };
+        if (!tcoJumped) {
+          this.!loc = this.location(b.terminatorPos, b.terminatorScope);
+          this.emitTerminator(b.terminator)
+        }
+      }
+    };
+    this.out.w("}\n");
+    if (this.disasm) {
+      this.out.w(`;;; @disasm_symbol: ${T.quote(this.sig.symbol)}\n`)
+    };
+    this.out.w("\n");
+    this.joinHeader(header);
+    // A const initializer gets its storage and its lazy init function.
+    if (f.id.name.endsWith(ReactiveGIR.kComputeConstSuffix)) {
+      this.emitConstInit()
+    }
+  }
+
+  mutable fun emitConstInit(): void {
+    name = this.f.id.name.stripSuffix(ReactiveGIR.kComputeConstSuffix);
+    types = this.sig.returns;
+    flag = T.sym("sk.constflag." + name);
+    this.globals.set(
+      "sk.constflag." + name,
+      `${flag} = hidden global i1 false`,
+    );
+    for ((i, t) in types.items()) {
+      g = constGlobal(name, if (types.size() == 1) -1 else i);
+      al = if (t == "i128") 16 else 8;
+      this.globals.set(
+        g,
+        `${T.sym(g)} = hidden global ${t} ${zeroOf(t)}, align ${al}`,
+      )
+    };
+    text = mutable Vector[
+      `define hidden void ${T.sym("sk.constinit." + name)}() uwtable {`,
+      `  %done = load i1, ptr ${flag}`,
+      "  br i1 %done, label %exit, label %init",
+      "init:",
+      (if (types.isEmpty()) "  " else "  %r = ") +
+        `call ${returnType(types)} ${T.sym(this.sig.symbol)}()`,
+    ];
+    for ((i, t) in types.items()) {
+      g = T.sym(constGlobal(name, if (types.size() == 1) -1 else i));
+      value = if (types.size() == 1) "%r" else {
+        text.push(`  %e${i} = extractvalue ${rawReturnType(types)} %r, ${i}`);
+        "%e" + i
+      };
+      // Constants outlive the obstack of their initialization.
+      if (L.scalarOf(this.f.returnType[i]) is IR.SGCPointer _) {
+        text.push(`  %i${i} = call ptr @SKIP_intern(ptr ${value})`);
+        !value = "%i" + i
+      };
+      al = if (t == "i128") 16 else 8;
+      text.push(`  store ${t} ${value}, ptr ${g}, align ${al}`)
+    };
+    text.push(`  store i1 true, ptr ${flag}`);
+    text.push("  br label %exit");
+    text.push("exit:");
+    text.push("  ret void");
+    text.push("}");
+    this.out.w(text.join("\n") + "\n\n")
+  }
+
+  mutable fun chunk(): T.Chunk {
+    isConst = this.f.id.name.endsWith(ReactiveGIR.kComputeConstSuffix);
+    name = this.f.id.name.stripSuffix(ReactiveGIR.kComputeConstSuffix);
+    // Non-trivial const initializers must run in SKIP_initializeSkip even when
+    // nothing reads the constant (e.g. `Random._unit = init()`, or a const that
+    // prints or throws at startup), matching src/const.sk.
+    isConstRoot =
+      isConst &&
+      this.constValues.maybeGet(this.context, SKStore.SID(name)).isNone();
+    T.Chunk(
+      this.out.done(),
+      this.globals.items().collect(Array),
+      this.decls.items().collect(Array),
+      Array[this.sig.symbol].concat(
+        if (isConst) Array["sk.constinit." + name] else Array[],
+      ),
+      this.meta.locals.toArray().map(T.metaPieces),
+      this.meta.shared.items()
+        .map(p -> (p.i0, T.metaPieces(p.i1)))
+        .collect(Array),
+      if (isConst) Array[name] else Array[],
+      this.notes.toArray(),
+      this.refs.collect(Array).sorted(),
+      this.sig.external || isConstRoot,
+      unitOf(this.f.pos),
+      this.sig.wasmExport,
+    )
+  }
+}
+
+// Generic class tables (and builtins) are sharded across a fixed number of
+// stable hash buckets so adding or removing one generic instantiation only
+// rebuilds its bucket. Non-generic classes live in their own source file unit
+// so adding a class to `foo.sk` never invalidates ThinLTO caches of modules
+// importing unrelated vtables from a shared bucket.
+const kClassBuckets: Int = 32;
+const kClassesUnitPrefix: String = "<classes-";
+
+fun classUnit(cls: String): String {
+  base_ = cls.replace("::.ConcreteMetaImpl", "");
+  bucket = T.fnv(base_).and(kClassBuckets - 1);
+  `${kClassesUnitPrefix}${bucket}>`
+}
+
+// The object file of a function: its source file (generic functions are
+// instantiated in the file that defines them). Builtins go to the support
+// unit.
+fun unitOf(pos: FileRange): String {
+  path = pos.file.path;
+  if (path == "<builtin>") "" else path
+}
+
+fun constGlobal(name: String, index: Int): String {
+  "sk.const." + name + (if (index >= 0) "." + index else "")
+}
+
+fun zeroOf(t: String): String {
+  t match {
+  | "ptr" -> "null"
+  | "double" -> "0.0"
+  | "i1" -> "false"
+  | _ -> "0"
+  }
+}
+
+fun truncSigned(value: Int, bits: Int): Int {
+  if (bits >= 64) value else {
+    m = 1.shl(bits);
+    x = value.and(m - 1);
+    if (x >= m / 2) x - m else x
+  }
+}
+
+// Whether DWARF debug info is emitted: off by default, enabled explicitly
+// with `-g` / `--debug-info`.
+fun emitDebugInfo(conf: Config.Config): Bool {
+  conf.debugInfo
+}
+
+// Operation: the chunk of one function.
+fun computeFunctionChunk(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<ReactiveModel.InstanceKey, T.ChunkFile>,
+  key: ReactiveModel.InstanceKey,
+  values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
+  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
+  sigs: SKStore.EHandle<SKStore.SID, SignatureFile>,
+  layouts: SKStore.EHandle<ReactiveModel.ClassKey, L.LayoutFile>,
+  vtableSlots: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  constValues: SKStore.EHandle<SKStore.SID, ConstValuesFile>,
+  effects: SKStore.EHandle<SKStore.SID, ReactiveEffects.EffectFile>,
+): void {
+  f = values.first.value;
+  sig = sigs.get(context, SKStore.SID(f.id.toString())).value;
+  if (sig.kind == SExtern()) return void;
+  conf = config.get(context, SKStore.IID(0)).value;
+  e = mutable FunEmitter(
+    context,
+    f,
+    sig,
+    sigs,
+    layouts,
+    vtableSlots,
+    constValues,
+    conf.cwd.toString(),
+  );
+  e.!debugInfo = emitDebugInfo(conf);
+  e.!release = conf.release;
+  e.!optLevel = conf.optLevel;
+  e.!ptrSize = conf.ptrByteSize;
+  e.!isWasm = conf.isWasm();
+  e.!disasm = isDisasm(f, conf);
+  e.!effect = ReactiveEffects.effectOf(context, effects, f.id.toString());
+  try {
+    e.emitFunction()
+  } catch {
+  | exn @ SkipError.SkipErrorException _ -> throw exn
+  | exn @ SkipError.CompileFailureException _ -> throw exn
+  | exn ->
+    throw SkipError.CompileFailureException{
+      message => `While emitting ${f.id}: ${exn.getMessage()}`,
+    }
+  };
+  writer.set(key, T.ChunkFile(e.chunk()))
+}
+
+/*****************************************************************************/
+/* Vtable slot coloring. */
+/*****************************************************************************/
+
+// Assigns a fixed slot index (>= 0, stored at vtable byte offset 32 + slot*8)
+// to every virtual method selector (other than `call`, which is fixed at slot
+// 0 of the vtable header). Classes sharing a selector form connected
+// components that are colored independently so adding a method in one
+// hierarchy cannot renumber unrelated hierarchies. One SKStore row per
+// selector (`emit/vtableSlots`): a function emitting `IR.Virtual` only depends
+// on the selectors it calls.
+fun vtableSlotKey(selector: String, returns: Array<String>): String {
+  `${selector}->${returnType(returns)}`
+}
+
+fun computeVTableSlots(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, SKStore.IntFile>,
+  dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
+): void {
+  // Map slotKey -> list of classes implementing it, and class -> list of
+  // slotKeys (ignoring closure `lambdaDisp` entries with `expectedReturns =
+  // None()`, which live at offset 0 of the vtable).
+  selClasses = mutable UnorderedMap<String, mutable Vector<String>>[];
+  clsSels = mutable UnorderedMap<String, mutable Vector<String>>[];
+  for ((_, files) in dispatch.items(context)) {
+    for (df in files) {
+      for (e in df.entries) {
+        e.expectedReturns match {
+        | None() -> continue
+        | Some(exp) ->
+          slotKey = vtableSlotKey(e.selector, exp.map(scalarType));
+          selClasses.getOrAdd(slotKey, () -> mutable Vector[]).push(e.cls);
+          clsSels.getOrAdd(e.cls, () -> mutable Vector[]).push(slotKey)
+        }
+      }
+    }
+  };
+  if (selClasses.isEmpty()) return void;
+
+  // Flood-fill connected components on the bipartite graph (selectors, classes).
+  allSels = selClasses.keys().collect(Array).sorted();
+  seenSel = mutable UnorderedSet<String>[];
+  seenCls = mutable UnorderedSet<String>[];
+  for (start in allSels) {
+    if (!seenSel.maybeInsert(start)) continue;
+    compSels = mutable Vector[start];
+    compClasses = mutable Vector<String>[];
+    si = 0;
+    ci = 0;
+    while (si < compSels.size() || ci < compClasses.size()) {
+      while (si < compSels.size()) {
+        s = compSels[si];
+        !si = si + 1;
+        for (c in selClasses[s]) {
+          if (seenCls.maybeInsert(c)) compClasses.push(c)
+        }
+      };
+      while (ci < compClasses.size()) {
+        c = compClasses[ci];
+        !ci = ci + 1;
+        for (s in clsSels[c]) {
+          if (seenSel.maybeInsert(s)) compSels.push(s)
+        }
+      }
+    };
+
+    // Most widely implemented selectors first (base methods get low slots),
+    // then alphabetical for determinism.
+    ordered = compSels
+      .toArray()
+      .map(s -> (-selClasses[s].size(), s))
+      .sorted()
+      .map(p -> p.i1);
+    used = mutable UnorderedMap<String, mutable Vector<Bool>>[];
+    for (c in compClasses) used.set(c, mutable Vector[]);
+
+    for (s in ordered) {
+      members = selClasses[s];
+      slot = 0;
+      loop {
+        free = for (c in members) {
+          u = used[c];
+          if (slot < u.size() && u[slot]) break false
+        } else {
+          true
+        };
+        if (free) break void;
+        !slot = slot + 1
+      };
+      for (c in members) {
+        u = used[c];
+        while (u.size() <= slot) u.push(false);
+        u.set(slot, true)
+      };
+      writer.set(SKStore.SID(s), SKStore.IntFile(slot))
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Class emission. */
+/*****************************************************************************/
+
+// Operation: the runtime data of one concrete class: GC type, ancestors
+// and vtable (header + direct method slots).
+fun computeClassChunk(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<ReactiveModel.ClassKey, T.ChunkFile>,
+  key: ReactiveModel.ClassKey,
+  values: mutable SKStore.NonEmptyIterator<L.LayoutFile>,
+  sigs: SKStore.EHandle<SKStore.SID, SignatureFile>,
+  dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
+  vtableSlots: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+): void {
+  l = values.first.value;
+  isArray = l.kind == L.LArray();
+  if (!(l.kind == L.LObject() || isArray)) return void;
+  cls = l.cls.value;
+  globals = mutable Vector<(String, String)>[];
+  decls = mutable Vector<(String, String)>[];
+
+  // The tables are defined once, in the class unit, and used from the
+  // others: hidden, not linkonce_odr (an unused linkonce_odr definition is
+  // dropped by its own module's compilation). The GC type is the
+  // exception: shared by several classes, linkonce_odr in the class unit,
+  // referenced by the vtables of that same unit.
+  // GC type (runtime.h, SKIP_gc_type_t). Its name and hash are the type
+  // identity (L.ClassLayout.typeIdentity), and its symbol is its contents:
+  // classes of one generic class with the same shape share one GC type, at
+  // every optimization level (native_eq compares GC type pointers).
+  name = l.typeIdentity.utf8();
+  mask = if (l.hasRefs()) l.refMask else Array[];
+  gcType = `sk.gctype.${l.typeIdentity}.${if (isArray) "a" else "o"}${
+    l.byteSize
+  }.${mask.map(m -> m.toString()).join("_")}`;
+  globals.push(
+    (
+      gcType,
+      `${T.sym(
+        gcType,
+      )} = linkonce_odr hidden constant {i8, i8, i8, i8, i16, i16, i64, i64, [${mask.size()} x i64], [${name.size() +
+        1} x i8]} {i8 ${if (l.hasRefs()) 1 else 0}, i8 ${if (isArray) {
+        1
+      } else {
+        0
+      }}, i8 0, i8 1, i16 ${if (isArray) {
+        2 * l.ptrSize
+      } else {
+        l.ptrSize
+      }}, i16 0, i64 ${l.byteSize}, i64 ${T.fnv(
+        l.typeIdentity,
+      )}, [${mask.size()} x i64] ${if (mask.isEmpty()) {
+        "zeroinitializer"
+      } else {
+        "[" + mask.map(m -> "i64 " + m).join(", ") + "]"
+      }}, [${name.size() + 1} x i8] c"${T.escapeBytes(name)}\\00"}, align 8`,
+    ),
+  );
+
+  // Method pointers placed directly in the vtable at their colored slot.
+  entries = dispatch.maybeGet(context, key) match {
+  | Some(d) -> d.entries
+  | None() -> Array[]
+  };
+  callSym = "null";
+  maxSlot = -1;
+  slotted = mutable Vector<(Int, String)>[];
+  refs = mutable UnorderedSet<String>[];
+  thunkBodies = mutable Vector<T.Piece>[];
+  for (e in entries) {
+    sig = sigs.get(
+      context,
+      SKStore.SID(IR.FunId::fromInstance(e.target).toString()),
+    ).value;
+    decls.push(
+      (
+        sig.symbol,
+        if (sig.kind == SExtern() || sig.external) declText(sig) else {
+          "declare hidden" + declText(sig).stripPrefix("declare")
+        },
+      ),
+    );
+    refs.insert(sig.symbol);
+    wantReturns = e.expectedReturns match {
+    | Some(ss) -> ss.map(scalarType)
+    | None() -> sig.returns
+    };
+    fnSym = if (wantReturns == sig.returns) {
+      T.sym(sig.symbol)
+    } else {
+      // Overridden method returning `_` (bottom) has a different scalar return
+      // signature from the base method. Emit a private adapter thunk with the
+      // caller's expected return type so indirect calls (especially Wasm
+      // `call_indirect`) match signatures exactly.
+      wantRet = returnType(wantReturns);
+      thunkSym = `sk.vthunk.${cls}.${e.selector}.${wantRet}`;
+      paramList = sig.params
+        .mapWithIndex((i, t) -> `${paramType(t)} %p${i}`)
+        .join(", ");
+      callLine = if (sig.returns.isEmpty()) {
+        `  call void ${T.sym(sig.symbol)}(${paramList})\n`
+      } else {
+        `  %r = call ${returnType(sig.returns)} ${T.sym(
+          sig.symbol,
+        )}(${paramList})\n`
+      };
+      thunkBodies.push(
+        T.PText(
+          `define private ${wantRet} ${T.sym(
+            thunkSym,
+          )}(${paramList}) {\nentry:\n${callLine}  unreachable\n}\n\n`,
+        ),
+      );
+      T.sym(thunkSym)
+    };
+    if (e.expectedReturns.isNone()) {
+      !callSym = fnSym
+    } else {
+      slotKey = vtableSlotKey(e.selector, wantReturns);
+      slot = vtableSlots.get(context, SKStore.SID(slotKey)).value;
+      if (slot > maxSlot) !maxSlot = slot;
+      slotted.push((slot, fnSym))
+    }
+  };
+  slotCount = maxSlot + 1;
+  slotArray = Array::mfill(slotCount, "null");
+  for ((slot, sym) in slotted) {
+    invariant(
+      slotArray[slot] == "null",
+      `Vtable slot collision at ${slot} in ${cls}`,
+    );
+    slotArray.set(slot, sym)
+  };
+
+  // Ancestors, sorted by name hash.
+  ancestors = l.ancestors.map(T.fnv).sorted().collect(Array);
+  ancestorsSym = "sk.ancestors." + cls;
+  globals.push(
+    (
+      ancestorsSym,
+      `${T.sym(
+        ancestorsSym,
+      )} = hidden constant {i64, [${ancestors.size()} x i64]} {i64 ${ancestors.size()}, [${ancestors.size()} x i64] [${ancestors
+        .map(h -> "i64 " + h)
+        .join(", ")}]}, align 8`,
+    ),
+  );
+
+  // Vtable: slot 0 is the closure entry point the runtime calls (SKIP_etry,
+  // SKIP_call0), slot 1 the GC type (runtime contract), slot 2 the sorted
+  // ancestors array, slot 3 the class identity hash (TypeSwitch), followed
+  // by direct virtual method slots starting at byte offset 32.
+  vtableSym = "sk.vtable." + cls;
+  vtableDef = if (slotCount == 0) {
+    `${T.sym(
+      vtableSym,
+    )} = hidden constant {ptr, ptr, ptr, i64} {ptr ${callSym}, ptr ${T.sym(
+      gcType,
+    )}, ptr ${T.sym(ancestorsSym)}, i64 ${T.fnv(l.typeIdentity)}}, align 16`
+  } else {
+    slotsInit = slotArray.map(s -> "ptr " + s).join(", ");
+    `${T.sym(
+      vtableSym,
+    )} = hidden constant {ptr, ptr, ptr, i64, [${slotCount} x ptr]} {ptr ${callSym}, ptr ${T.sym(
+      gcType,
+    )}, ptr ${T.sym(ancestorsSym)}, i64 ${T.fnv(
+      l.typeIdentity,
+    )}, [${slotCount} x ptr] [${slotsInit}]}, align 16`
+  };
+  globals.push((vtableSym, vtableDef));
+
+  // Kept when its vtable is used: the vtable refers to the other tables
+  // and directly to the method implementations.
+  writer.set(
+    key,
+    T.ChunkFile(
+      T.Chunk(
+        thunkBodies.toArray(),
+        globals.toArray(),
+        decls.toArray(),
+        Array[vtableSym],
+        Array[],
+        Array[],
+        Array[],
+        Array[],
+        refs.collect(Array).sorted(),
+        false,
+        if (!l.sourceUnit.isEmpty()) l.sourceUnit else classUnit(cls),
+      ),
+    ),
+  )
+}
+
+/*****************************************************************************/
+/* Phase. */
+/*****************************************************************************/
+
+class Outputs(
+  signatures: SKStore.EHandle<SKStore.SID, SignatureFile>,
+  functionChunks: SKStore.EHandle<ReactiveModel.InstanceKey, T.ChunkFile>,
+  classChunks: SKStore.EHandle<ReactiveModel.ClassKey, T.ChunkFile>,
+)
+
+// Input: configuration, specialized functions, reachability, class layouts,
+// method tables and function effects.
+// Output: (signatures, function chunks, class chunks).
+fun graph(
+  context: mutable SKStore.Context,
+  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
+  reachRev: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+  layouts: SKStore.EHandle<ReactiveModel.ClassKey, L.LayoutFile>,
+  dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
+  effects: SKStore.EHandle<SKStore.SID, ReactiveEffects.EffectFile>,
+): Outputs {
+  sigs = functions.map(
+    SKStore.SID::keyType,
+    SignatureFile::type,
+    context,
+    ReactiveModel.dirName("emit", "signatures"),
+    (context, writer, key, values) ~>
+      computeSignature(context, writer, key, values, config)
+    ,
+  );
+  vtableSlots = reachRev.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("emit", "vtableSlots"),
+    (context, writer, _key, _values) ~>
+      computeVTableSlots(context, writer, dispatch)
+    ,
+  );
+  constValues = functions.map(
+    SKStore.SID::keyType,
+    ConstValuesFile::type,
+    context,
+    ReactiveModel.dirName("emit", "constValues"),
+    computeConstValues,
+  );
+  functionChunks = functions.map(
+    ReactiveModel.InstanceKey::keyType,
+    T.ChunkFile::type,
+    context,
+    ReactiveModel.dirName("emit", "functions"),
+    (context, writer, key, values) ~>
+      computeFunctionChunk(
+        context,
+        writer,
+        key,
+        values,
+        config,
+        sigs,
+        layouts,
+        vtableSlots,
+        constValues,
+        effects,
+      )
+    ,
+  );
+  classChunks = layouts.map(
+    ReactiveModel.ClassKey::keyType,
+    T.ChunkFile::type,
+    context,
+    ReactiveModel.dirName("emit", "classes"),
+    (context, writer, key, values) ~>
+      computeClassChunk(
+        context,
+        writer,
+        key,
+        values,
+        sigs,
+        dispatch,
+        vtableSlots,
+      )
+    ,
+  );
+  Outputs(sigs, functionChunks, classChunks)
+}
+
+module end;

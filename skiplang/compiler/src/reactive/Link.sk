@@ -1,0 +1,1280 @@
+/**
+ * Link: joins the chunks into LLVM modules, one per unit (source file of
+ * the functions, class tables, support code), numbers their metadata, and
+ * builds the executable with clang++ and the runtime.
+ *
+ * Each module is a pure function of its chunks (sorted by key) and of the
+ * preambles: an edit only changes the modules of the units it touches, and
+ * only those are compiled again (`link`). Symbols are hidden (visible to
+ * the other objects of the executable only); globals copied in several
+ * modules (class tables, strings, support code) are linkonce_odr.
+ */
+
+module alias T = ReactiveText;
+
+module ReactiveLink;
+
+// LLVM IR runtime helpers emitted as `linkonce_odr hidden` into units that
+// need them (64-bit native and 32-bit wasm layouts; see CODEGEN.md section 3):
+// - `@sk_backend_has_ancestor(obj, classHash)`: checks whether `obj`'s vtable
+//   ancestor table contains `classHash`, used for type switches on non-final
+//   base classes/traits without assigning global class tag IDs across units.
+// - `@sk_backend_array_clone(arr)`: allocates and copies an array including
+//   its header using the element size from its `gctype`.
+// Kept inline here rather than in `libskip_runtime` so the reactive backend's
+// vtable layout stays decoupled from the legacy backend while both coexist.
+const kSupport64: String = `
+; vtable = { ptr call, ptr gctype, ptr ancestors, i64 classHash, [N x ptr] methods }
+; ancestors = { i64 n, [n x i64] } sorted
+
+define linkonce_odr hidden i1 @sk_backend_has_ancestor(ptr %obj, i64 %h) nounwind readonly {
+entry:
+  %vtp = getelementptr inbounds i8, ptr %obj, i64 -8
+  %vt = load ptr, ptr %vtp
+  %ap = getelementptr inbounds i8, ptr %vt, i64 16
+  %a = load ptr, ptr %ap
+  %n = load i64, ptr %a
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %cont ]
+  %done = icmp sge i64 %i, %n
+  br i1 %done, label %no, label %body
+body:
+  %off = mul i64 %i, 8
+  %off8 = add i64 %off, 8
+  %ep = getelementptr inbounds i8, ptr %a, i64 %off8
+  %v = load i64, ptr %ep
+  %eq = icmp eq i64 %v, %h
+  br i1 %eq, label %yes, label %cont
+cont:
+  %i1 = add i64 %i, 1
+  br label %loop
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+; A copy of an array, header included.
+define linkonce_odr hidden ptr @sk_backend_array_clone(ptr %arr) {
+entry:
+  %vtp = getelementptr inbounds i8, ptr %arr, i64 -8
+  %vt = load ptr, ptr %vtp
+  %gtp = getelementptr inbounds i8, ptr %vt, i64 8
+  %gt = load ptr, ptr %gtp
+  %esp = getelementptr inbounds i8, ptr %gt, i64 8
+  %es = load i64, ptr %esp
+  %lp = getelementptr inbounds i8, ptr %arr, i64 -12
+  %l32 = load i32, ptr %lp
+  %l = zext i32 %l32 to i64
+  %bytes = mul i64 %l, %es
+  %total = add i64 %bytes, 16
+  %mem = call ptr @SKIP_Obstack_alloc(i64 %total)
+  %src = getelementptr inbounds i8, ptr %arr, i64 -16
+  call void @llvm.memcpy.p0.p0.i64(ptr %mem, ptr %src, i64 %total, i1 false)
+  %res = getelementptr inbounds i8, ptr %mem, i64 16
+  ret ptr %res
+}
+`;
+
+const kSupport32: String = `
+; wasm32 (4-byte pointers):
+; vtable = { ptr call @0, ptr gctype @4, ptr ancestors @8, (pad 4), i64 classHash @16, [N x ptr] @24 }
+; sk_array_t = { i32 length @-8, ptr vtable @-4, data @0 }
+
+define linkonce_odr hidden i1 @sk_backend_has_ancestor(ptr %obj, i64 %h) nounwind readonly {
+entry:
+  %vtp = getelementptr inbounds i8, ptr %obj, i64 -4
+  %vt = load ptr, ptr %vtp, align 4
+  %ap = getelementptr inbounds i8, ptr %vt, i64 8
+  %a = load ptr, ptr %ap, align 4
+  %n = load i64, ptr %a, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %cont ]
+  %done = icmp sge i64 %i, %n
+  br i1 %done, label %no, label %body
+body:
+  %off = mul i64 %i, 8
+  %off8 = add i64 %off, 8
+  %ep = getelementptr inbounds i8, ptr %a, i64 %off8
+  %v = load i64, ptr %ep, align 8
+  %eq = icmp eq i64 %v, %h
+  br i1 %eq, label %yes, label %cont
+cont:
+  %i1 = add i64 %i, 1
+  br label %loop
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+define linkonce_odr hidden ptr @sk_backend_array_clone(ptr %arr) {
+entry:
+  %vtp = getelementptr inbounds i8, ptr %arr, i64 -4
+  %vt = load ptr, ptr %vtp, align 4
+  %gtp = getelementptr inbounds i8, ptr %vt, i64 4
+  %gt = load ptr, ptr %gtp, align 4
+  %esp = getelementptr inbounds i8, ptr %gt, i64 8
+  %es = load i64, ptr %esp, align 8
+  %lp = getelementptr inbounds i8, ptr %arr, i64 -8
+  %l32 = load i32, ptr %lp, align 4
+  %l = zext i32 %l32 to i64
+  %bytes = mul i64 %l, %es
+  %total = add i64 %bytes, 8
+  %total32 = trunc i64 %total to i32
+  %mem = call ptr @SKIP_Obstack_alloc(i32 %total32)
+  %src = getelementptr inbounds i8, ptr %arr, i64 -8
+  call void @llvm.memcpy.p0.p0.i64(ptr %mem, ptr %src, i64 %total, i1 false)
+  %res = getelementptr inbounds i8, ptr %mem, i64 8
+  ret ptr %res
+}
+`;
+
+fun supportCode(isWasm: Bool): String {
+  if (isWasm) kSupport32 else kSupport64
+}
+
+// Symbols the preamble declares or defines (`declare ... @name(`,
+// `define ... @name(`, `@name = ...`).
+fun preambleSymbols(preamble: String): UnorderedSet<String> {
+  out = mutable UnorderedSet<String>[];
+  for (line in preamble.split("\n")) {
+    if (
+      line.startsWith("declare ") ||
+      line.startsWith("define ") ||
+      line.startsWith("@")
+    ) {
+      chars = line.chars();
+      i = 0;
+      while (i < chars.size() && chars[i] != '@') !i = i + 1;
+      j = i + 1;
+      while (
+        j < chars.size() &&
+        (Chars.isLetter(chars[j]) ||
+          Chars.isDigit(chars[j]) ||
+          chars[j] == '_' ||
+          chars[j] == '.' ||
+          chars[j] == '$')
+      ) !j = j + 1;
+      if (j > i + 1) {
+        out.insert(String::fromChars(chars.slice(i + 1, j).collect(Array)))
+      }
+    }
+  };
+  out.chill()
+}
+
+// Renders the pieces of a chunk, with metadata numbers.
+fun render(
+  out: mutable Vector<String>,
+  pieces: Array<T.Piece>,
+  localBase: Int,
+  shared: UnorderedMap<String, Int>,
+): void {
+  for (p in pieces) {
+    out.push(
+      p match {
+      | T.PText(s) -> s
+      | T.PLocal(n) -> "!" + (localBase + n)
+      | T.PShared(key) ->
+        shared.maybeGet(key) match {
+        | Some(n) -> "!" + n
+        | None() -> invariant_violation(`Undefined metadata ${key}`)
+        }
+      },
+    )
+  }
+}
+
+/*****************************************************************************/
+/* Units in the graph: one LLVM module and one object per unit. */
+/*****************************************************************************/
+
+// Key of a node in the incremental `link/kept` fixpoint:
+// - `LKRoot()` is the single root when linking is enabled; it points to every
+//   exported root chunk.
+// - `LKSymbol(name)` is a kept LLVM symbol; its step looks up its defining
+//   chunk in `bySymbol` and follows its `refs`.
+private base class LinkKeepKey extends SKStore.Key {
+  children =
+  | LKRoot()
+  | LKSymbol(name: String)
+
+  fun toString(): String
+  | LKRoot() -> "<root>"
+  | LKSymbol(s) -> s
+
+  fun compare(other: SKStore.Key): Order {
+    (this, other) match {
+    | (LKRoot(), LKRoot()) -> EQ()
+    | (LKRoot(), LKSymbol _) -> LT()
+    | (LKSymbol _, LKRoot()) -> GT()
+    | (LKSymbol(a), LKSymbol(b)) -> a.compare(b)
+    | _ -> invariant_violation("Heterogeneous LinkKeepKey")
+    }
+  }
+
+  static fun castKey(k: SKStore.Key): LinkKeepKey {
+    k match {
+    | x @ LinkKeepKey _ -> x
+    | _ -> invariant_violation("Expected LinkKeepKey")
+    }
+  }
+}
+
+// Payload stored in `link/kept-closure` for each kept chunk (keyed by its
+// primary defined symbol).
+private class KeptChunkFile(
+  unit: String,
+  defines: Array<String>,
+  constInits: Array<String>,
+) extends SKStore.File {
+  static fun castFile(f: SKStore.File): KeptChunkFile {
+    f match {
+    | x @ KeptChunkFile _ -> x
+    | _ -> invariant_violation("Expected KeptChunkFile")
+    }
+  }
+}
+
+// One kept unit's symbol set + constant initializers, materialized per unit.
+private class UnitKeptItem(
+  defines: Array<String>,
+  constInits: Array<String>,
+) extends SKStore.File {
+  static fun castFile(f: SKStore.File): UnitKeptItem {
+    f match {
+    | x @ UnitKeptItem _ -> x
+    | _ -> invariant_violation("Expected UnitKeptItem")
+    }
+  }
+}
+
+// What the elimination of unused chunks reads from one chunk: names only,
+// unchanged by an edit inside a body.
+class ChunkLinks(
+  defines: Array<String>,
+  refs: Array<String>,
+  root: Bool,
+  constInits: Array<String>,
+  unit: String,
+  wasmExport: Bool = false,
+) extends SKStore.File
+
+// The key of a chunk: a class or a function, never both. The two chunk
+// directories have different key types; an output directory needs one.
+// Classes come first, as in the assembled modules.
+class ChunkKey private (
+  classKey: ?ReactiveModel.ClassKey,
+  instanceKey: ?ReactiveModel.InstanceKey,
+) extends SKStore.Key {
+  static fun forClass(key: SKStore.Key): this {
+    static(Some(ReactiveModel.ClassKey::keyType(key)), None())
+  }
+
+  static fun forInstance(key: SKStore.Key): this {
+    static(None(), Some(ReactiveModel.InstanceKey::keyType(key)))
+  }
+
+  fun toString(): String {
+    (this.classKey, this.instanceKey) match {
+    | (Some(k), _) -> "class " + k.toString()
+    | (_, Some(k)) -> "function " + k.toString()
+    | _ -> invariant_violation("Empty chunk key")
+    }
+  }
+
+  fun compare(other: SKStore.Key): Order {
+    other match {
+    | k @ ChunkKey _ ->
+      (this.classKey, k.classKey) match {
+      | (Some(a), Some(b)) -> a.compare(b)
+      | (Some _, None()) -> LT()
+      | (None(), Some _) -> GT()
+      | (None(), None()) ->
+        this.instanceKey.fromSome().compare(k.instanceKey.fromSome())
+      }
+    | _ -> invariant_violation("Heterogeneous keys found")
+    }
+  }
+}
+
+// A chunk of one unit, with its key: a unit assembles its chunks in key
+// order.
+class UnitChunkFile(key: ChunkKey, chunk: T.Chunk) extends SKStore.File
+
+// What the units read from the configuration.
+class LinkConfigFile(
+  enabled: Bool,
+  compileObjects: Bool,
+  isWasm: Bool,
+  debugInfo: Bool,
+  preamble: String,
+  cwd: String,
+  mainFile: String,
+  objectsDir: String,
+  compileArgs: Array<String>,
+) extends SKStore.File
+
+class UnitTextFile(text: String, notes: Array<String>) extends SKStore.File
+
+// The object of a unit, with a revision (so the link sees a change even when
+// the path does not) and a content+flags stamp matched against `<path>.stamp`
+// on disk so an uncommitted failed build cannot leave a stale `.o` behind.
+class ObjectFile(
+  path: String,
+  revision: Int,
+  stamp: String,
+) extends SKStore.File
+
+// The text and object of a unit, as the compiling worker needs them.
+class ObjectJobFile(
+  text: String,
+  base: String,
+  compileArgs: Array<String>,
+  revision: Int,
+  stamp: String,
+) extends SKStore.File
+
+fun unitStamp(text: String, compileArgs: Array<String>): String {
+  `${text.length()}:${T.fnv(text)}:${T.fnv(compileArgs.join("\n"))}`
+}
+
+fun objectStampPath(objectPath: String): String {
+  objectPath + ".stamp"
+}
+
+class Outputs(
+  config: SKStore.EHandle<SKStore.IID, LinkConfigFile>,
+  refresh: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  rootSymbols: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  exportSymbols: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  texts: SKStore.EHandle<SKStore.SID, UnitTextFile>,
+  objects: SKStore.EHandle<SKStore.SID, ObjectFile>,
+) {
+  static fun named(): Outputs {
+    Outputs(
+      SKStore.EHandle(
+        SKStore.IID::keyType,
+        LinkConfigFile::type,
+        kLinkConfigDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.IntFile::type,
+        kRefreshDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        ReactiveModel.dirName("link", "rootSymbols"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        ReactiveModel.dirName("link", "exportSymbols"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        UnitTextFile::type,
+        ReactiveModel.dirName("link", "texts"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        ObjectFile::type,
+        ReactiveModel.dirName("link", "objects"),
+      ),
+    )
+  }
+}
+
+const kLinkConfigDirName: SKStore.DirName = ReactiveModel.dirName(
+  "link",
+  "config",
+);
+
+// Units whose object went missing: written before the update, read by the
+// compilation of the unit, so it runs again (the objects are external side
+// effects, as in AsmOutput.refreshArtifactInputs).
+const kRefreshDirName: SKStore.DirName = ReactiveModel.dirName(
+  "link",
+  "refresh",
+);
+
+// The input directories of the link.
+fun createInputs(context: mutable SKStore.Context): void {
+  _ = context.mkdir(
+    SKStore.IID::keyType,
+    LinkConfigFile::type,
+    kLinkConfigDirName,
+  );
+  _ = context.mkdir(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    kRefreshDirName,
+  )
+}
+
+fun linkConfig(config: Config.Config): LinkConfigFile {
+  debugInfo = ReactiveEmit.emitDebugInfo(config);
+  enabled =
+    !config.check &&
+    config.emit != "sklib" &&
+    !config.stopAfterSpecialization;
+  LinkConfigFile(
+    enabled,
+    enabled && config.emit != "llvm-ir",
+    config.isWasm(),
+    debugInfo,
+    preamble(config),
+    config.cwd.toString(),
+    config.input_files.maybeGet(0).default("<input>"),
+    config.output + ".objs",
+    Array[
+      "clang++",
+      `-O${config.optLevel}`,
+      `--target=${config.target}`,
+      "-Wno-override-module",
+      "-c",
+    ].concat(if (config.isWasm()) kWasmCompileEHArgs else Array[])
+      .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
+      .concat(if (debugInfo) Array["-g"] else Array[])
+      .concat(if (config.optLevel > 0) kSectionArgs else Array[])
+      .concat(if (useThinLTO(config)) kThinLTOArgs else Array[]),
+  )
+}
+
+// Standardized Wasm exception handling (try_table) flags for clang++ -c.
+const kWasmCompileEHArgs: Array<String> = Array[
+  "-fwasm-exceptions",
+  "-mllvm",
+  "-wasm-use-legacy-eh=false",
+];
+
+// Standardized Wasm exception handling flags for wasm-ld.
+const kWasmLinkEHArgs: Array<String> = Array[
+  "--export-if-defined=__cpp_exception",
+  "-mllvm",
+  "-wasm-enable-eh",
+  "-mllvm",
+  "-wasm-use-legacy-eh=false",
+  "-mllvm",
+  "-exception-model=wasm",
+  "-mllvm",
+  "-mattr=+exception-handling",
+];
+
+// One section per function and per global (-O1 and above), so the linker
+// can fold identical functions and drop unused ones (kFoldArgs).
+const kSectionArgs: Array<String> = Array[
+  "-ffunction-sections",
+  "-fdata-sections",
+];
+
+// Cross-unit optimization (ThinLTO), from -O2: each unit is compiled to
+// bitcode, and the link imports and inlines across units what LLVM finds
+// worth it (StringIterator::nextCode into every loop over a string, as the
+// existing backend gets from its single module). The link keeps a cache
+// of the optimized units next to the objects: after an edit, only the
+// units whose imports changed are optimized again. lld puts LTO code in
+// one section per function and global, for kFoldArgs.
+const kThinLTOLevel: Int = 2;
+
+// Optimization level of the ThinLTO link, which inlines across units and
+// generates the code of every unit: at least this one, whatever the level
+// requested from kThinLTOLevel on. On skargo, -O3 at the link gives the
+// cross-unit gain (19.39 ms of CPU time against 19.60 with -O2, 19.78
+// without ThinLTO; 19.00 with the existing backend at -O2) for 0.15 s more
+// at a cold link. 0: the requested level.
+const kThinLTOLinkLevel: Int = 3;
+
+// ThinLTO is disabled on Apple Mach-O targets: ld64.lld drops `__eh_frame`
+// FDEs/LSDA on arm64-apple-darwin with `-flto=thin`, causing caught Skip
+// exceptions to abort at runtime.
+fun useThinLTO(config: Config.Config): Bool {
+  config.optLevel >= kThinLTOLevel && !config.target.contains("apple")
+}
+
+// The -O level of the final link.
+fun linkOptLevel(config: Config.Config): Int {
+  if (useThinLTO(config)) {
+    max(config.optLevel, kThinLTOLinkLevel)
+  } else {
+    config.optLevel
+  }
+}
+
+const kThinLTOArgs: Array<String> = Array["-flto=thin"];
+
+// Identical code and data folding, as mergeIdenticalAsmDefs in the
+// existing backend: the specialization per type gives many functions and
+// class tables with the same contents, e.g. one Array::size per element
+// type. Data too (--ignore-data-address-equality): nothing compares the
+// addresses of tables, images or strings but native_eq and SKIP_hash,
+// which compare GC types, already shared per identity and shape
+// (ReactiveEmit.computeClassChunk). Not at -O0: folded functions share an
+// address, which makes backtraces in the debugger misleading.
+const kFoldArgs: Array<String> = Array[
+  "-Wl,--icf=all",
+  "-Wl,--ignore-data-address-equality",
+  "-Wl,--gc-sections",
+];
+
+// Mach-O equivalent for ld64.lld on Apple targets.
+const kMachOFoldArgs: Array<String> = Array["-Wl,--icf=all", "-Wl,-dead_strip"];
+
+// Writes the link inputs: the configuration, and a refresh of every unit
+// whose object is missing or whose on-disk stamp does not match the state DB.
+fun writeInputs(
+  context: mutable SKStore.Context,
+  outputs: Outputs,
+  config: Config.Config,
+): void {
+  link = linkConfig(config);
+  outputs.config.writeArray(context, SKStore.IID(0), Array[link]);
+  tick = SKStore.IntFile(context.getTick().value);
+  for ((key, values) in outputs.objects.items(context)) {
+    for (o in values) {
+      stampPath = objectStampPath(o.path);
+      if (
+        !FileSystem.exists(o.path) ||
+        !FileSystem.exists(stampPath) ||
+        FileSystem.readTextFile(stampPath) != o.stamp
+      ) {
+        outputs.refresh.writeArray(context, key, Array[tick])
+      }
+    }
+  }
+}
+
+// Operation: the module text of one unit, from its kept chunks.
+// `values` are the kept `UnitKeptItem` rows for this unit (from `keptByUnit`);
+// for the support unit (`""`), `allConstInits` supplies the sorted list of
+// constant initializers to call in `SKIP_initializeSkip`.
+fun computeUnitText(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, UnitTextFile>,
+  key: SKStore.SID,
+  values: mutable SKStore.NonEmptyIterator<UnitKeptItem>,
+  config: SKStore.EHandle<SKStore.IID, LinkConfigFile>,
+  byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
+  keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+): void {
+  link = config.get(context, SKStore.IID(0));
+  if (!link.enabled) return void;
+  keptSymbols = mutable UnorderedSet<String>[];
+  for (item in values) {
+    for (s in item.defines) keptSymbols.insert(s)
+  };
+  chunks0 = byUnit
+    .getArray(context, key)
+    .filter(f -> f.chunk.defines.any(keptSymbols.contains))
+    .sortedBy(f ~> f.key)
+    .map(f -> f.chunk);
+  notes = chunks0.map(c -> c.notes).flatten().collect(Array);
+  chunks = if (key.value != "") {
+    chunks0
+  } else {
+    constInits = mutable Vector<String>[];
+    for ((_, files) in keptConstInits.items(context)) {
+      for (f in files) constInits.push(f.value)
+    };
+    initBody = mutable Vector<String>[];
+    // Runs every constant initializer (called by the runtime's sk_init), then
+    // marks all constants initialized so later GetConst reads skip the call.
+    initBody.push("define void @SKIP_initializeSkip() {\n");
+    for (name in constInits) {
+      initBody.push(`  call void ${T.sym("sk.constinit." + name)}()\n`)
+    };
+    initBody.push(`  store i1 true, ptr @"sk.consts.initialized"\n`);
+    initBody.push("  ret void\n}\n\n");
+    initChunk = T.Chunk(
+      Array[T.PText(initBody.collect(Array).join(""))],
+      Array[
+        (
+          "sk.consts.initialized",
+          `@"sk.consts.initialized" = hidden global i1 false`,
+        ),
+      ],
+      constInits.collect(Array).map(name ->
+        (
+          "sk.constinit." + name,
+          `declare hidden void ${T.sym("sk.constinit." + name)}()`,
+        )
+      ),
+      Array["SKIP_initializeSkip", "sk.consts.initialized"],
+      Array[],
+      Array[],
+      Array[],
+      Array[],
+    );
+    chunks0.concat(Array[initChunk])
+  };
+  isClassBucket = key.value.startsWith(kClassesUnitPrefix);
+  unitPre = if (isClassBucket) {
+    classUnitPreamble(link.preamble)
+  } else {
+    unitPreamble(link.preamble)
+  };
+  writer.set(
+    key,
+    UnitTextFile(
+      assembleUnit(
+        unitPre,
+        if (isClassBucket) UnorderedSet[] else preambleSymbols(link.preamble),
+        link.debugInfo,
+        link.cwd,
+        if (key.value == "" || isClassBucket) {
+          link.mainFile
+        } else {
+          key.value
+        },
+        chunks,
+        "",
+        !isClassBucket,
+        link.isWasm,
+      ),
+      notes,
+    ),
+  )
+}
+
+// Worker: writes the text of a unit when it changed, compiles it, and
+// records the object. Runs on a parallelMap thread: no context.
+fun compileUnit(job: ObjectJobFile): ObjectFile {
+  ll = job.base + ".ll";
+  object = job.base + ".o";
+  stampPath = objectStampPath(object);
+  if (!FileSystem.exists(ll) || FileSystem.readTextFile(ll) != job.text) {
+    FileSystem.writeTextFile(ll, job.text)
+  };
+  // Invalidate any previous stamp before overwriting `object` so a failed or
+  // interrupted build never leaves a matching stamp alongside a different `.o`.
+  if (FileSystem.exists(stampPath)) {
+    FileSystem.writeTextFile(stampPath, "")
+  };
+  args = job.compileArgs.concat(Array["-o", object, ll]);
+  output = mutable Vector<String>[];
+  p = System.subprocess(
+    args,
+    s -> output.push(s),
+    s -> output.push(s),
+  ).fromSuccess();
+  if (!p.success()) {
+    throw SkipError.CompileFailureException{
+      message => `Command failed: ${args.join(" ")}\n${output
+        .collect(Array)
+        .join("")}`,
+    }
+  };
+  FileSystem.writeTextFile(stampPath, job.stamp);
+  ObjectFile(object, job.revision, job.stamp)
+}
+
+fun linksOf(
+  chunkKey: SKStore.Key ~> ChunkKey,
+): SKStore.TMapFun<SKStore.Key, SKStore.File, ChunkKey, ChunkLinks> {
+  (_context, writer, key, values) ~> {
+    c = T.ChunkFile::type(values.first).value;
+    writer.set(
+      chunkKey(key),
+      ChunkLinks(c.defines, c.refs, c.root, c.constInits, c.unit, c.wasmExport),
+    )
+  }
+}
+
+fun byUnitOf(
+  chunkKey: SKStore.Key ~> ChunkKey,
+): SKStore.TMapFun<SKStore.Key, SKStore.File, SKStore.SID, UnitChunkFile> {
+  (_context, writer, key, values) ~> {
+    c = T.ChunkFile::type(values.first).value;
+    writer.set(SKStore.SID(c.unit), UnitChunkFile(chunkKey(key), c))
+  }
+}
+
+// Input: the chunks of classes and functions.
+// Output: the configuration, refresh and the text and object of each unit.
+fun graph(
+  context: mutable SKStore.Context,
+  classChunks: SKStore.EHandle<ReactiveModel.ClassKey, T.ChunkFile>,
+  functionChunks: SKStore.EHandle<ReactiveModel.InstanceKey, T.ChunkFile>,
+): Outputs {
+  createInputs(context);
+  names = Outputs::named();
+  config = names.config;
+  refresh = names.refresh;
+  untyped = (dirName: SKStore.DirName) ->
+    SKStore.EHandle((x: SKStore.Key) ~> x, (x: SKStore.File) ~> x, dirName);
+  links = SKStore.EHandle::multiMap(
+    ChunkKey::keyType,
+    ChunkLinks::type,
+    context,
+    Array[
+      (
+        untyped(classChunks.dirName),
+        (linksOf(k ~> ChunkKey::forClass(k)), None()),
+      ),
+      (
+        untyped(functionChunks.dirName),
+        (linksOf(k ~> ChunkKey::forInstance(k)), None()),
+      ),
+    ],
+    ReactiveModel.dirName("link", "links"),
+  );
+  // Index every chunk by each symbol it defines (1-to-1 reactive map).
+  // When a chunk's body changes without changing its defines/refs, its
+  // `links` row is unchanged, so `bySymbol` and `keptClosure` never fire.
+  bySymbol = links.map(
+    SKStore.SID::keyType,
+    ChunkLinks::type,
+    context,
+    ReactiveModel.dirName("link", "bySymbol"),
+    (_context, writer, _key, values) ~> {
+      c = values.first;
+      for (s in c.defines) writer.set(SKStore.SID(s), c)
+    },
+  );
+  // Reachability root chunks (exports, disasm targets, non-trivial const inits).
+  rootSymbols = links.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    ReactiveModel.dirName("link", "rootSymbols"),
+    (_context, writer, _key, values) ~> {
+      c = values.first;
+      if (c.root && !c.defines.isEmpty()) {
+        writer.set(SKStore.SID(c.defines[0]), SKStore.StringFile(c.defines[0]))
+      }
+    },
+  );
+  // Explicitly exported symbols only (passed via `-export=` to `wasm-ld`).
+  exportSymbols = links.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    ReactiveModel.dirName("link", "exportSymbols"),
+    (_context, writer, _key, values) ~> {
+      c = values.first;
+      if (c.wasmExport && !c.defines.isEmpty()) {
+        writer.set(SKStore.SID(c.defines[0]), SKStore.StringFile(c.defines[0]))
+      }
+    },
+  );
+  // The elimination of unused chunks: the chunks reachable from the
+  // exported functions through their references. Reachability compiles
+  // every method of a live class that a call on one of its supertypes may
+  // reach; the classes never allocated and the methods only listed in their
+  // tables are dropped here, as the existing backend drops them after its
+  // optimizer. On names only, and incremental: adding or removing a call
+  // touches only the newly reachable or evicted symbols.
+  keptClosure = SKStore.FixpointDir::create(
+    LinkKeepKey::castKey,
+    KeptChunkFile::castFile,
+    context,
+    config,
+    ReactiveModel.dirName("link", "kept-closure"),
+    (_rk, vals) ~>
+      if (vals.first.enabled) Array[(LKRoot() : LinkKeepKey)] else Array[],
+    (ctx, key) ~>
+      key match {
+      | LKRoot() ->
+        edges = mutable Vector<LinkKeepKey>[];
+        for ((sym, _) in rootSymbols.items(ctx)) {
+          edges.push(LKSymbol(sym.value))
+        };
+        // The support unit always exists (emits SKIP_initializeSkip).
+        SKStore.FixpointStep(
+          Array[KeptChunkFile("", Array[], Array[])],
+          edges.toArray(),
+        )
+      | LKSymbol(sym) ->
+        // Follow refs to other symbols, skipping external/runtime symbols not
+        // defined by any chunk so they do not become FixpointDir nodes.
+        bySymbol.maybeGet(ctx, SKStore.SID(sym)) match {
+        | None() -> SKStore.FixpointStep(Array[], Array[])
+        | Some(c) ->
+          edges = mutable Vector<LinkKeepKey>[];
+          for (r in c.refs) {
+            if (bySymbol.maybeGet(ctx, SKStore.SID(r)).isSome()) {
+              edges.push(LKSymbol(r))
+            }
+          };
+          vals = if (!c.defines.isEmpty() && c.defines[0] == sym) {
+            Array[KeptChunkFile(c.unit, c.defines, c.constInits)]
+          } else {
+            // Secondary defined symbol: forward to the primary symbol so the
+            // chunk's payload is emitted once.
+            if (!c.defines.isEmpty()) {
+              edges.push(LKSymbol(c.defines[0]))
+            };
+            Array[]
+          };
+          SKStore.FixpointStep(vals, edges.toArray())
+        }
+      },
+    None(),
+    256 * 1024 * 1024,
+  );
+  // Group kept chunks by unit (O(Δ) per added/removed chunk: only affected
+  // unit rows dirty, so `texts` reassembles only the touched unit!).
+  keptByUnit = keptClosure.map(
+    SKStore.SID::keyType,
+    UnitKeptItem::type,
+    context,
+    ReactiveModel.dirName("link", "kept"),
+    (_context, writer, _key, values) ~> {
+      f = values.first;
+      writer.set(SKStore.SID(f.unit), UnitKeptItem(f.defines, f.constInits))
+    },
+  );
+  // Constant initializers of kept chunks (sorted by key; only read by the
+  // support unit `""`).
+  keptConstInits = keptClosure.map(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    context,
+    ReactiveModel.dirName("link", "constInits"),
+    (_context, writer, _key, values) ~> {
+      for (name in values.first.constInits) {
+        writer.set(SKStore.SID(name), SKStore.StringFile(name))
+      }
+    },
+  );
+  byUnit = SKStore.EHandle::multiMap(
+    SKStore.SID::keyType,
+    UnitChunkFile::type,
+    context,
+    Array[
+      (
+        untyped(classChunks.dirName),
+        (byUnitOf(k ~> ChunkKey::forClass(k)), None()),
+      ),
+      (
+        untyped(functionChunks.dirName),
+        (byUnitOf(k ~> ChunkKey::forInstance(k)), None()),
+      ),
+    ],
+    ReactiveModel.dirName("link", "byUnit"),
+  );
+  texts = keptByUnit.map(
+    SKStore.SID::keyType,
+    UnitTextFile::type,
+    context,
+    names.texts.dirName,
+    (context, writer, key, values) ~>
+      computeUnitText(
+        context,
+        writer,
+        key,
+        values,
+        config,
+        byUnit,
+        keptConstInits,
+      )
+    ,
+  );
+  // Compiles the units in parallel. The job is prepared on the main thread:
+  // its reads (configuration, refresh) and its revision belong to it.
+  jobs: SKStore.EHandle<SKStore.SID, SKStore.File> = SKStore.EHandle(
+    SKStore.SID::keyType,
+    (f: SKStore.File) ~> f,
+    texts.dirName,
+  );
+  objects = jobs.parallelMap(
+    SKStore.SID::keyType,
+    ObjectFile::type,
+    context,
+    names.objects.dirName,
+    (_reader, writer, key, values) ~> {
+      if (values.isEmpty()) return void;
+      writer.set(key, compileUnit(ObjectJobFile::type(values[0])))
+    },
+    None(),
+    kCompileWorkers,
+    _ ~> true,
+    None(),
+    Some((context, key, values) ~> {
+      link = config.get(context, SKStore.IID(0));
+      if (!link.compileObjects) return Array[];
+      _ = refresh.getArray(context, key);
+      if (!FileSystem.exists(link.objectsDir)) {
+        run(Array["mkdir", "-p", link.objectsDir], false)
+      };
+      text = UnitTextFile::type(values[0]).text;
+      Array[
+        ObjectJobFile(
+          text,
+          link.objectsDir + "/" + unitFileName(key.value),
+          link.compileArgs,
+          context.timeStamp().value,
+          unitStamp(text, link.compileArgs),
+        ),
+      ]
+    }),
+  );
+  Outputs(config, refresh, rootSymbols, exportSymbols, texts, objects)
+}
+
+// Cap parallel `clang++ -c` workers per `skc` invocation so large builds on
+// high-core container hosts (where `hardware_concurrency()` reports host cores
+// rather than cgroup/memory limits) do not spike RSS with dozens of concurrent
+// optimizing compilers.
+private const kCompileWorkers: Int = 8;
+
+// Must match ReactiveEmit.kClassesUnitPrefix.
+const kClassesUnitPrefix: String = "<classes-";
+
+fun assembleUnit(
+  preamble: String,
+  inPreamble: UnorderedSet<String>,
+  debugInfo: Bool,
+  cwd: String,
+  unitFile: String,
+  chunks: Array<T.Chunk>,
+  extra: String,
+  includeSupport: Bool = true,
+  isWasm: Bool = false,
+): String {
+  globals = mutable Map<String, String>[];
+  decls = mutable Map<String, String>[];
+  defined = mutable UnorderedSet<String>[];
+  sharedText = mutable Map<String, Array<T.Piece>>[];
+  for (c in chunks) {
+    for ((k, v) in c.globals) globals.set(k, v);
+    for ((k, v) in c.decls) decls.set(k, v);
+    for (s in c.defines) defined.insert(s);
+    if (debugInfo) {
+      for ((k, v) in c.shared) sharedText.set(k, v)
+    }
+  };
+  // Shared nodes: the compile unit first, then sorted keys.
+  shared = mutable UnorderedMap<String, Int>[];
+  next = if (debugInfo) {
+    shared.set("cu", 0);
+    shared.set("cu.file", 1);
+    2
+  } else {
+    0
+  };
+  for (k in sharedText.keys()) {
+    shared.set(k, next);
+    !next = next + 1
+  };
+  sharedMap = shared.chill();
+
+  out = mutable Vector<String>[];
+  out.push(preamble);
+  out.push("\n");
+  if (includeSupport) {
+    out.push(supportCode(isWasm));
+    out.push("\n")
+  };
+  for (g in globals.values()) out.push(g + "\n");
+  for ((sym, d) in decls.items()) {
+    if (
+      !defined.contains(sym) &&
+      !globals.containsKey(sym) &&
+      !inPreamble.contains(sym)
+    ) {
+      out.push(d + "\n")
+    }
+  };
+  out.push("\n");
+  localBase = next;
+  for (c in chunks) {
+    render(out, c.body, localBase, sharedMap);
+    !localBase = localBase + c.locals.size()
+  };
+  out.push(extra);
+
+  // Metadata.
+  if (debugInfo) {
+    out.push("!llvm.dbg.cu = !{!0}\n");
+    out.push(
+      "!llvm.module.flags = !{!" + localBase + ", !" + (localBase + 1) + "}\n",
+    );
+    out.push(
+      `!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "skc", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n`,
+    );
+    out.push(
+      `!1 = !DIFile(filename: ${T.quote(unitFile)}, directory: ${T.quote(
+        cwd,
+      )})\n`,
+    );
+    for ((k, pieces) in sharedText.items()) {
+      out.push("!" + sharedMap[k] + " = ");
+      render(out, pieces, 0, sharedMap);
+      out.push("\n")
+    };
+    !localBase = next;
+    for (c in chunks) {
+      for ((i, pieces) in c.locals.items()) {
+        out.push("!" + (localBase + i) + " = ");
+        render(out, pieces, localBase, sharedMap);
+        out.push("\n")
+      };
+      !localBase = localBase + c.locals.size()
+    };
+    out.push(`!${localBase} = !{i32 7, !"Dwarf Version", i32 5}\n`);
+    out.push(`!${localBase + 1} = !{i32 2, !"Debug Info Version", i32 3}\n`)
+  };
+  out.collect(Array).join("")
+}
+
+// The preamble of the runtime library (prelude/preamble), with target-accurate
+// datalayout/triple headers hoisted before definitions.
+fun preamble(config: Config.Config): String {
+  texts = mutable Vector<String>[];
+  for (p in config.preambles) texts.push(FileSystem.readTextFile(p));
+  for (dep in config.dependencies.values()) {
+    for (p in dep.i1.preambles) texts.push(p)
+  };
+  AsmOutput.rewritePreambleTarget(
+    texts.collect(Array).join("\n"),
+    config.target,
+  )
+}
+
+// Runs a command, failing the compilation with its output.
+fun run(args: Array<String>, verbose: Bool): void {
+  if (verbose) print_error(">> " + args.join(" ") + "\n");
+  output = mutable Vector<String>[];
+  p = System.subprocess(
+    args,
+    s -> output.push(s),
+    s -> output.push(s),
+  ).fromSuccess();
+  if (!p.success()) {
+    throw SkipError.CompileFailureException{
+      message => `Command failed: ${args.join(" ")}\n${output
+        .collect(Array)
+        .join("")}`,
+    }
+  }
+}
+
+// The object files of the executable live in `<output>.objs/`, one per
+// unit: `<n>.ll` (its text) and `<n>.o`. The graph compiles a unit again
+// only when its text or the configuration changed, or when its object went
+// missing (refresh).
+
+// File name of a unit: a readable stem and a hash of the full name, stable
+// across invocations.
+fun unitFileName(name: String): String {
+  stem = if (name == "") "support" else {
+    base = name.split("/").collect(Array);
+    base[base.size() - 1].replace(".sk", "").replace("<", "").replace(">", "")
+  };
+  stem + "-" + T.fnv(name).toStringHex()
+}
+
+// Class bucket units contain only constant data tables (no function bodies),
+// so they need only target datalayout/triple lines from the preamble — not the
+// linkonce_odr helper definitions, which would otherwise become prevailing
+// ThinLTO definitions imported by unrelated units.
+fun classUnitPreamble(preamble: String): String {
+  preamble
+    .split("\n")
+    .filter(line -> line.startsWith("target "))
+    .collect(Array)
+    .join("\n") + "\n\n"
+}
+
+// The preamble's function definitions are copied in every unit: they must
+// be linkonce_odr (merged at link). Most already are; plain `define`s
+// become linkonce_odr.
+fun unitPreamble(preamble: String): String {
+  preamble
+    .split("\n")
+    .map(line ->
+      if (line.startsWith("define ") && !line.startsWith("define linkonce")) {
+        "define linkonce_odr " + line.stripPrefix("define ")
+      } else {
+        line
+      }
+    )
+    .collect(Array)
+    .join("\n")
+}
+
+// Emits a single LLVM IR file (`--emit=llvm-ir`) by linking all unit `.ll`
+// modules with `llvm-link -S`. Preserves `;;; @disasm_*` markers when any
+// `--disasm-*` flag is active (`llvm-link -S` strips LLVM comments).
+fun emitLlvmIr(config: Config.Config, units: Array<(String, String)>): void {
+  if (units.size() == 1) {
+    FileSystem.writeTextFile(config.output, units[0].i1);
+    return void
+  };
+  dir = config.output + ".objs";
+  if (!FileSystem.exists(dir)) {
+    run(Array["mkdir", "-p", dir], false)
+  };
+  llFiles = mutable Vector<String>[];
+  hasDisasm =
+    config.disasmAll ||
+    config.disasmAnnotated ||
+    !config.disasmFunctions.isEmpty() ||
+    !config.disasmFiles.isEmpty();
+  disasmBySym = mutable UnorderedMap<String, (String, String)>[];
+  for ((unitName, text) in units) {
+    ll = dir + "/" + unitFileName(unitName) + ".ll";
+    if (!FileSystem.exists(ll) || FileSystem.readTextFile(ll) != text) {
+      FileSystem.writeTextFile(ll, text)
+    };
+    llFiles.push(ll);
+    if (hasDisasm) {
+      pendingHeader: ?String = None();
+      for (line in text.split("\n")) {
+        if (line.startsWith(";;; @disasm_function:")) {
+          !pendingHeader = Some(line)
+        } else if (line.startsWith(";;; @disasm_symbol:")) {
+          pendingHeader.each(hdr -> {
+            symQuoted = line.stripPrefix(";;; @disasm_symbol:").trim();
+            if (symQuoted.startsWith("\"") && symQuoted.endsWith("\"")) {
+              sym = symQuoted.stripPrefix("\"").stripSuffix("\"");
+              disasmBySym.set(sym, (hdr, line))
+            }
+          });
+          !pendingHeader = None()
+        }
+      }
+    }
+  };
+  run(
+    Array["llvm-link", "-S", "-o", config.output].concat(llFiles.toArray()),
+    config.verbose,
+  );
+  if (hasDisasm && !disasmBySym.isEmpty()) {
+    linked = FileSystem.readTextFile(config.output);
+    out = mutable Vector<String>[];
+    pendingEnd: ?String = None();
+    for (line in linked.split("\n")) {
+      if (line.startsWith("define ")) {
+        at = line.split("@");
+        if (at.size() >= 2) {
+          rawSym = at[1].split("(")[0].trim();
+          sym = if (rawSym.startsWith("\"") && rawSym.endsWith("\"")) {
+            rawSym.stripPrefix("\"").stripSuffix("\"")
+          } else {
+            rawSym
+          };
+          disasmBySym.maybeGet(sym).each(markers -> {
+            out.push(markers.i0);
+            !pendingEnd = Some(markers.i1)
+          })
+        }
+      };
+      out.push(line);
+      if (line == "}" && pendingEnd.isSome()) {
+        out.push(pendingEnd.fromSome());
+        !pendingEnd = None()
+      }
+    };
+    FileSystem.writeTextFile(config.output, out.toArray().join("\n"))
+  }
+}
+
+// Links the objects of the units into the executable (or wasm module).
+fun link(
+  config: Config.Config,
+  objects: Array<String>,
+  exports: Array<String> = Array[],
+): void {
+  staticLibs = config.static_libraries.concat(
+    config.dependencies
+      .values()
+      .filter(d -> d.i1.has_object_code)
+      .map(x -> x.i0)
+      .collect(Array),
+  );
+  // Put user link_args after dependency link flags and the default -fuse-ld=lld
+  // so callers can override the linker (e.g. --link-args -fuse-ld=mold).
+  linkArgs = config.dependencies
+    .values()
+    .collect(Array)
+    .flatMap(x -> x.i1.links)
+    .concat(config.link_args);
+  args = if (config.isWasm()) {
+    exportArgs = wasmExportArgs(exports, config.exportedAsFunctions);
+    // Strip DWARF unless debug info was explicitly requested (`-g`), while
+    // keeping the `name` section (`-S`, not `-s`) for JS stack traces.
+    stripArgs = if (ReactiveEmit.emitDebugInfo(config)) {
+      Array<String>[]
+    } else {
+      Array["-S"]
+    };
+    ltoArgs = if (useThinLTO(config)) {
+      Array[
+        `--lto-O${linkOptLevel(config)}`,
+        `--thinlto-cache-dir=${config.output}.objs/thinlto-cache`,
+      ]
+    } else {
+      Array<String>[]
+    };
+    Array[
+      "wasm-ld",
+      "--initial-memory=1073741824",
+      "-o",
+      config.output,
+      "--no-entry",
+      "-allow-undefined",
+    ].concat(kWasmLinkEHArgs)
+      .concat(stripArgs)
+      .concat(ltoArgs)
+      .concat(exportArgs)
+      .concat(objects)
+      .concat(linkArgs)
+      .concat(staticLibs)
+  } else {
+    isApple = config.target.contains("apple");
+    modeArgs = if (config.emit == "cdylib") {
+      Array["-fPIC", "-shared"]
+    } else if (isApple) {
+      Array<String>[]
+    } else {
+      Array["-no-pie"]
+    };
+    buildIdArgs = if (isApple) {
+      Array<String>[]
+    } else {
+      Array["-Wl,--build-id"]
+    };
+    foldArgs = if (config.optLevel > 0) {
+      if (isApple) kMachOFoldArgs else kFoldArgs
+    } else {
+      Array<String>[]
+    };
+    cacheDir = `${config.output}.objs/thinlto-cache`;
+    thinLtoArgs = if (useThinLTO(config)) {
+      kThinLTOArgs.concat(Array[`-Wl,--thinlto-cache-dir=${cacheDir}`])
+    } else {
+      Array<String>[]
+    };
+    Array[
+      "clang++",
+      `-O${linkOptLevel(config)}`,
+      `--target=${config.target}`,
+      "-fuse-ld=lld",
+      "-o",
+      config.output,
+    ].concat(modeArgs)
+      .concat(buildIdArgs)
+      .concat(if (ReactiveEmit.emitDebugInfo(config)) Array["-g"] else Array[])
+      .concat(foldArgs)
+      .concat(thinLtoArgs)
+      .concat(objects)
+      .concat(linkArgs)
+      .concat(staticLibs)
+  };
+  if (config.no_link) {
+    print_string("---LINK_ARGS_BEGIN---");
+    args.each(print_string);
+    print_string("---LINK_ARGS_END---")
+  } else {
+    run(args, config.verbose)
+  }
+}
+
+module end;
