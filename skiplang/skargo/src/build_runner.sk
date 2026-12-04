@@ -110,7 +110,6 @@ mutable class BuildRunner(
   skc_identity: String,
   fingerprints: mutable Map<Unit, UInt128> = mutable Map[],
   build_script_outputs: mutable Map<Unit, BuildScriptOutput> = mutable Map[],
-  mutable checking: Bool = false,
   // Lib units whose .sklib at least one compiled unit links against via
   // `-l <pkg>=<sklib>`. Filled by compile(): in check mode a root in this set
   // must still emit its .sklib, so it compiles fully instead of `--check`.
@@ -283,7 +282,6 @@ mutable class BuildRunner(
   }
 
   mutable fun compile{check: Bool = false, jobs: Int = 1}: void {
-    this.!checking = check;
     this.!sklib_needed = this.compute_sklib_needed(check);
     if (jobs > 1) {
       this.compile_parallel(this.build_plan(), check, jobs)
