@@ -68,6 +68,13 @@ class FixpointJoinResult<+K: Key, +J: File>(
   payload: Array<J> = Array[],
 )
 
+// Distinct keys a cold build expands per region (fewer when the region
+// reaches collectThresholdBytes first).
+const kColdBatchKeys: Int = 4096;
+
+// Join pairs a cold build hands to one joinBatch call.
+const kColdBatchPairs: Int = 65536;
+
 // Key for an active join pair `(group, left, right)` in `fp-joins` and `deps`.
 class FixpointJoinKey(group: Key, left: Key, right: Key) extends Key {
   fun compare(other: Key): Order {
@@ -756,117 +763,212 @@ class FixpointDir private {
     }
   }
 
-  // Fast cold-build path when the fixpoint state is empty (first build):
-  // accumulates the graph in mutable hash tables (O(1) lookups/inserts instead
-  // of O(log N) persistent SortedMap writes per node/edge), collects scratch
-  // pages via `withCollectedRegion`, then bulk-builds `outDir` (`FixedDataMap`)
-  // and balanced `SortedMap`/`SortedSet` trees in O(N).
-  private fun coldBuild(
+  // Runs `f` in its own region when cold builds collect, copying its result
+  // out once; the caller's tables never enter a region.
+  private fun inRegion<T>(
     context: mutable Context,
-    roots: SortedSet<Key>,
-    outDir: EagerDir,
-    joinDirOpt: ?EagerDir,
-    depsTimeStack: TimeStack,
-    prevRevision: Int,
-  ): void {
-    initWork = mutable ColdWork();
-    for (r in roots) initWork.queue.push(r);
-    threshold = this.callbacks.collectThresholdBytes;
-    kCollectCheckEvery = 256;
+    f: mutable Context ~> T,
+  ): T {
+    if (this.callbacks.collectThresholdBytes > 0) {
+      withRegion(context, (_, ctx) ~> f(ctx))
+    } else {
+      f(context)
+    }
+  }
 
-    runLoop = (ctx: mutable Context, work: mutable ColdWork, limit: Int) ~> {
-      steps = 0;
-      flushJoins = (c: mutable Context) -> {
-        if (work.pendingPairs.isEmpty()) return void;
-        this.callbacks.joinBatch match {
-        | Some(batchFn) ->
-          pairs = work.pendingPairs.toArray();
-          work.pendingPairs.clear();
-          readsCopy = c.reads;
-          c.!reads = SortedSet[];
-          matches = try {
-            batchFn(c, pairs)
-          } catch {
-          | exn ->
-            c.!reads = readsCopy;
-            throw exn
-          };
-          c.!reads = readsCopy;
-          seenIdx = mutable UnorderedSet<Int>[];
-          for ((idx, rawEdges, payload) in matches) {
-            invariant(
-              seenIdx.maybeInsert(idx),
-              `FixpointDir: duplicate pair index ${idx} returned by joinBatch`,
-            );
-            pair = pairs[idx];
-            newE = if (rawEdges.size() <= 1) rawEdges else {
-              SortedSet::createFromItems(rawEdges).toArray()
-            };
-            if (!newE.isEmpty() || !payload.isEmpty()) {
-              work.joinMatches.push(
-                (pair.group, pair.left, pair.right, newE, payload, Array[]),
-              );
-              for (t in newE) work.enqueue(t)
-            }
-          }
-        | None() ->
-          for (pair in work.pendingPairs) {
-            (newE, payload, newR) = this.evalJoin(
-              c,
-              pair.group,
-              pair.left,
-              pair.right,
-              depsTimeStack,
-            );
-            if (!newR.isEmpty()) {
-              c.replaceDeps(
-                this.joinArrow(
-                  FixpointJoinKey(pair.group, pair.left, pair.right),
-                ),
-                Array[],
-                SortedSet::createFromItems(newR),
-              )
-            };
-            if (!newE.isEmpty() || !payload.isEmpty() || !newR.isEmpty()) {
-              work.joinMatches.push(
-                (pair.group, pair.left, pair.right, newE, payload, newR),
-              );
-              for (t in newE) work.enqueue(t)
-            }
-          };
-          work.pendingPairs.clear()
+  // Expands `keys` in order, registering their reads, until the region
+  // allocated collectThresholdBytes: the results of a non-empty prefix.
+  private fun evalNodes(
+    context: mutable Context,
+    keys: Array<Key>,
+    depsTimeStack: TimeStack,
+  ): Array<(Array<File>, Array<Key>, Array<(Key, Bool)>, Array<Path>)> {
+    threshold = this.callbacks.collectThresholdBytes;
+    limit = if (threshold > 0) obstackAllocatedBytes() + threshold else {
+      Int::max
+    };
+    out = mutable Vector<
+      (Array<File>, Array<Key>, Array<(Key, Bool)>, Array<Path>),
+    >[];
+    i = 0;
+    while (
+      i < keys.size() &&
+      (out.isEmpty() || obstackAllocatedBytes() < limit)
+    ) {
+      k = keys[i];
+      result = this.evalNode(context, k, depsTimeStack);
+      newReads = result.i3;
+      if (!newReads.isEmpty()) {
+        context.updateNewDeps(
+          this.nodeArrow(k),
+          SortedSet::createFromItems(newReads),
+        )
+      };
+      out.push(result);
+      !i = i + 1
+    };
+    out.toArray()
+  }
+
+  // Evaluates the pending join pairs, then records their matches. Pairs are
+  // evaluated in regions of at most kColdBatchPairs pairs (joinBatch) or
+  // collectThresholdBytes of allocation (join).
+  private fun flushJoins(
+    context: mutable Context,
+    work: mutable ColdWork,
+    depsTimeStack: TimeStack,
+  ): void {
+    if (work.pendingPairs.isEmpty()) return void;
+    pairs = work.pendingPairs.toArray();
+    work.pendingPairs.clear();
+    done = 0;
+    while (done < pairs.size()) {
+      !done =
+        done + this.flushJoinBatch(context, work, depsTimeStack, pairs, done)
+    }
+  }
+
+  // Evaluates pairs from `pairs[from]` and records their matches; returns the
+  // number of pairs evaluated (at least one).
+  private fun flushJoinBatch(
+    context: mutable Context,
+    work: mutable ColdWork,
+    depsTimeStack: TimeStack,
+    pairs: Array<JoinPairKey>,
+    from: Int,
+  ): Int {
+    this.callbacks.joinBatch match {
+    | Some(batchFn) ->
+      chunk = pairs.slice(from, min(pairs.size(), from + kColdBatchPairs));
+      matches = this.inRegion(context, ctx ~> {
+        readsCopy = ctx.reads;
+        ctx.!reads = SortedSet[];
+        found = try {
+          batchFn(ctx, chunk)
+        } catch {
+        | exn ->
+          ctx.!reads = readsCopy;
+          throw exn
+        };
+        ctx.!reads = readsCopy;
+        found
+      });
+      seenIdx = mutable UnorderedSet<Int>[];
+      for ((idx, rawEdges, payload) in matches) {
+        invariant(
+          seenIdx.maybeInsert(idx),
+          `FixpointDir: duplicate pair index ${idx} returned by joinBatch`,
+        );
+        pair = chunk[idx];
+        newE = if (rawEdges.size() <= 1) rawEdges else {
+          SortedSet::createFromItems(rawEdges).toArray()
+        };
+        if (!newE.isEmpty() || !payload.isEmpty()) {
+          work.joinMatches.push(
+            (pair.group, pair.left, pair.right, newE, payload, Array[]),
+          );
+          for (t in newE) work.enqueue(t)
         }
       };
-
-      while (work.qIdx < work.queue.size() || !work.pendingPairs.isEmpty()) {
-        if (work.qIdx >= work.queue.size()) {
-          flushJoins(ctx);
-          if (work.qIdx >= work.queue.size()) break void
+      chunk.size()
+    | None() ->
+      threshold = this.callbacks.collectThresholdBytes;
+      evaluated = this.inRegion(context, ctx ~> {
+        limit = if (threshold > 0) obstackAllocatedBytes() + threshold else {
+          Int::max
         };
-        k = work.queue[work.qIdx];
-        work.!qIdx = work.qIdx + 1;
-        kStr = k.toString();
-        work.nodes.maybeGet(kStr) match {
-        | Some(existing) ->
-          invariant(
-            existing.i0 == k,
-            `FixpointDir: non-injective Key.toString() collision on "${kStr}"`,
+        out = mutable Vector<(Array<Key>, Array<File>, Array<Path>)>[];
+        i = from;
+        while (
+          i < pairs.size() &&
+          (out.isEmpty() || obstackAllocatedBytes() < limit)
+        ) {
+          pair = pairs[i];
+          (newE, payload, newR) = this.evalJoin(
+            ctx,
+            pair.group,
+            pair.left,
+            pair.right,
+            depsTimeStack,
           );
-          continue
-        | None() -> void
+          if (!newR.isEmpty()) {
+            ctx.replaceDeps(
+              this.joinArrow(
+                FixpointJoinKey(pair.group, pair.left, pair.right),
+              ),
+              Array[],
+              SortedSet::createFromItems(newR),
+            )
+          };
+          out.push((newE, payload, newR));
+          !i = i + 1
         };
-        !steps = steps + 1;
-        (values, newEdges, newJoins, newReads) = this.evalNode(
-          ctx,
-          k,
-          depsTimeStack,
-        );
-        if (!newReads.isEmpty()) {
-          ctx.updateNewDeps(
-            this.nodeArrow(k),
-            SortedSet::createFromItems(newReads),
+        out.toArray()
+      });
+      for (j in Range(0, evaluated.size())) {
+        pair = pairs[from + j];
+        (newE, payload, newR) = evaluated[j];
+        if (!newE.isEmpty() || !payload.isEmpty() || !newR.isEmpty()) {
+          work.joinMatches.push(
+            (pair.group, pair.left, pair.right, newE, payload, newR),
+          );
+          for (t in newE) work.enqueue(t)
+        }
+      };
+      evaluated.size()
+    }
+  }
+
+  // Expands queued keys and pending join pairs until none remain or the
+  // obstack reaches `limit` (checked between batches).
+  private fun expand(
+    context: mutable Context,
+    work: mutable ColdWork,
+    depsTimeStack: TimeStack,
+    limit: Int,
+  ): void {
+    loop {
+      // The next distinct unexpanded keys, with the queue index after each.
+      keys = mutable Vector<Key>[];
+      ends = mutable Vector<Int>[];
+      batchKeys = mutable UnorderedMap<String, Key>[];
+      q = work.qIdx;
+      while (q < work.queue.size() && keys.size() < kColdBatchKeys) {
+        k = work.queue[q];
+        !q = q + 1;
+        kStr = k.toString();
+        existing = work.nodes.maybeGet(kStr) match {
+        | Some(entry) -> Some(entry.i0)
+        | None() -> batchKeys.maybeGet(kStr)
+        };
+        existing match {
+        | Some(other) ->
+          invariant(
+            other == k,
+            `FixpointDir: non-injective Key.toString() collision on "${kStr}"`,
           )
-        };
+        | None() ->
+          batchKeys.set(kStr, k);
+          keys.push(k);
+          ends.push(q)
+        }
+      };
+      if (keys.isEmpty()) {
+        work.!qIdx = q;
+        if (work.pendingPairs.isEmpty()) break void;
+        this.flushJoins(context, work, depsTimeStack);
+        if (obstackAllocatedBytes() >= limit) break void;
+        continue
+      };
+      batch = keys.toArray();
+      results = this.inRegion(context, ctx ~>
+        this.evalNodes(ctx, batch, depsTimeStack)
+      );
+      work.!qIdx = ends[results.size() - 1];
+      for (j in Range(0, results.size())) {
+        k = batch[j];
+        kStr = k.toString();
+        (values, newEdges, newJoins, newReads) = results[j];
         work.nodes.set(
           kStr,
           (k, FixpointNode(newEdges, newJoins, newReads), values),
@@ -907,28 +1009,45 @@ class FixpointDir private {
               }
             )
           }
-        };
-        if (work.pendingPairs.size() >= 65536) {
-          flushJoins(ctx)
-        };
-        if (
-          limit > 0 &&
-          steps % kCollectCheckEvery == 0 &&
-          obstackAllocatedBytes() >= limit
-        ) {
-          flushJoins(ctx);
-          break void
         }
-      }
-    };
+      };
+      if (work.pendingPairs.size() >= 65536) {
+        this.flushJoins(context, work, depsTimeStack)
+      };
+      if (obstackAllocatedBytes() >= limit) break void
+    }
+  }
 
-    finalWork = if (threshold > 0) {
+  // Fast cold-build path when the fixpoint state is empty (first build):
+  // accumulates the graph in mutable hash tables (O(1) lookups/inserts instead
+  // of O(log N) persistent SortedMap writes per node/edge), evaluates batches
+  // of nodes and join pairs in regions that only return their results, keeps
+  // the tables in a region collected on a geometric schedule, then bulk-builds
+  // `outDir` (`FixedDataMap`) and balanced `SortedMap`/`SortedSet` trees in
+  // O(N).
+  private fun coldBuild(
+    context: mutable Context,
+    roots: SortedSet<Key>,
+    outDir: EagerDir,
+    joinDirOpt: ?EagerDir,
+    depsTimeStack: TimeStack,
+    prevRevision: Int,
+  ): void {
+    initWork = mutable ColdWork();
+    for (r in roots) initWork.queue.push(r);
+    threshold = this.callbacks.collectThresholdBytes;
+    finalWork = if (threshold <= 0) {
+      this.expand(context, initWork, depsTimeStack, Int::max);
+      initWork.chill()
+    } else {
+      // Collect the tables once the region allocated as much as they held at
+      // the previous collection: each result is then copied O(1) times on
+      // average, where a fixed budget copies them all at every collection.
+      base = obstackAllocatedBytes();
       withCollectedRegion(context, initWork.chill(), (ctx, snap) ~> {
         work = snap.mclone();
-        startBytes = obstackAllocatedBytes();
-        maxBytes = 2048 * 1024 * 1024;
-        limit = startBytes + min(maxBytes, max(threshold, startBytes));
-        runLoop(ctx, work, limit);
+        now = obstackAllocatedBytes();
+        this.expand(ctx, work, depsTimeStack, now + max(threshold, now - base));
         chilled = work.chill();
         if (chilled.queue.isEmpty() && chilled.pendingPairs.isEmpty()) {
           (chilled, Some(chilled))
@@ -936,9 +1055,6 @@ class FixpointDir private {
           (chilled, None())
         }
       })
-    } else {
-      runLoop(context, initWork, 0);
-      initWork.chill()
     };
 
     // Materialize `outDir` in one sorted bulk FixedDataMap pass.
