@@ -89,6 +89,8 @@ base class Resolved {
   )
   // isSome() on a fast option.
   | ZFinalOnly(onFinal: ZFinal)
+  // A specialized `TypeSwitch` target type (e.g. `Box<Int>`, `Box<Animal>`).
+  | ZTypeSwitchTarget(typ: ReactiveHierarchy.TypeKey)
 }
 
 // A call of `method` on a final receiver, as addMethodInstance takes it:
@@ -227,7 +229,7 @@ fun computeResolved(
           ),
         )
       }
-    | ReactiveModel.RTypeSwitch(value, _) ->
+    | ReactiveModel.RTypeSwitch(value, cases) ->
       // Testing an Option generates an isSome() call
       // (Specializer::specializePendingInstrCPS).
       valType = canonical(value, false);
@@ -246,6 +248,21 @@ fun computeResolved(
           ),
         )
       | _ -> void
+      };
+      for (c in cases) {
+        c match {
+        | O.GCaseType(gt) ->
+          cur = canonical(gt, false);
+          out.push(ZTypeSwitchTarget(ReactiveHierarchy.TypeKey::create(cur)));
+          while (
+            ReactiveTypes.isFastOption(cur.generic) &&
+            !cur.targs.isEmpty()
+          ) {
+            !cur = ReactiveTypes.asApply(cur.targs[0]);
+            out.push(ZTypeSwitchTarget(ReactiveHierarchy.TypeKey::create(cur)))
+          }
+        | O.GCaseClass _ -> void
+        }
       }
     }
   };
@@ -396,6 +413,8 @@ base class SpecNodeFile extends SKStore.File {
     // Final-call and fast-option `isSome` dispatch entries discovered by this
     // instance's resolved requests.
     finalDispatches: Array<ReactiveModel.DispatchEntry> = Array[],
+    // Specialized `TypeSwitch` target types tested by this instance.
+    typeSwitchTargets: Array<O.GTapply> = Array[],
   )
   | RFClass(
     typ: O.GTapply,
@@ -568,6 +587,7 @@ private fun expandSpecNode(
     };
     edges = mutable Vector<SpecNodeKey>[];
     finals = mutable Vector<ReactiveModel.DispatchEntry>[];
+    tsTargets = mutable Vector<O.GTapply>[];
     for (req in requests) {
       req match {
       | ZInstance(callee) -> edges.push(SpecNodeKey::makeInst(callee))
@@ -578,6 +598,14 @@ private fun expandSpecNode(
             ReactiveModel.classIdentity(typKey.typ),
           ),
         )
+      | ZTypeSwitchTarget(typKey) ->
+        edges.push(
+          SpecNodeKey::makeClass(
+            typKey.typ,
+            ReactiveModel.classIdentity(typKey.typ),
+          ),
+        );
+        tsTargets.push(typKey.typ)
       | ZFinalOnly(f) ->
         f.found.each(target -> {
           edges.push(SpecNodeKey::makeInst(target));
@@ -621,7 +649,7 @@ private fun expandSpecNode(
       }
     };
     SKStore.FixpointStep(
-      Array[RFInst(instance, finals.toArray())],
+      Array[RFInst(instance, finals.toArray(), tsTargets.toArray())],
       edges.toArray(),
     )
   | RNodeClass(typ, id, _) ->
@@ -816,6 +844,7 @@ fun graph(
   SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.LiveClassFile>,
   SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
   SKStore.EHandle<SKStore.SID, ReactiveModel.DevirtualizedFile>,
+  SKStore.EHandle<SKStore.SID, ReactiveModel.TypeSwitchTargetsFile>,
 ) {
   closureName = ReactiveModel.dirName("specialize", "closure");
   (closure, joinDispatches) = SKStore.FixpointDir::createWithJoinPayload(
@@ -846,7 +875,7 @@ fun graph(
     ReactiveModel.dirName("specialize", "instances"),
     (_context, writer, _key, values) ~>
       values.first match {
-      | RFInst(instance, _) ->
+      | RFInst(instance, _, _) ->
         writer.set(
           ReactiveModel.InstanceKey::create(instance),
           ReactiveModel.InstanceFile(instance),
@@ -881,7 +910,7 @@ fun graph(
     ReactiveModel.dirName("specialize", "finalEntries"),
     (_context, writer, _key, values) ~>
       values.first match {
-      | RFInst(_, finals) ->
+      | RFInst(_, finals, _) ->
         for (e in finals) {
           writer.append(SKStore.SID(e.cls), DispatchEntryFile(e))
         }
@@ -1016,7 +1045,49 @@ fun graph(
       }
     ,
   );
-  (rev, instances, classes, dispatch, devirtualized)
+  rawTypeSwitchTargets = closure.map(
+    SKStore.SID::keyType,
+    ReactiveModel.TypeSwitchTargetFile::type,
+    context,
+    ReactiveModel.dirName("specialize", "rawTypeSwitchTargets"),
+    (_context, writer, _key, values) ~>
+      values.first match {
+      | RFInst(_, _, targets) ->
+        for (t in targets) {
+          writer.append(
+            SKStore.SID(t.generic.nameStr()),
+            ReactiveModel.TypeSwitchTargetFile(
+              t,
+              ReactiveModel.specializedTypeKey(t),
+            ),
+          )
+        }
+      | _ -> void
+      }
+    ,
+  );
+  // Deduplicate and sort targets per generic class so editing one of several
+  // functions testing the same specialized type does not invalidate layouts.
+  typeSwitchTargets = rawTypeSwitchTargets.map(
+    SKStore.SID::keyType,
+    ReactiveModel.TypeSwitchTargetsFile::type,
+    context,
+    ReactiveModel.dirName("specialize", "typeSwitchTargets"),
+    (_context, writer, key, values) ~> {
+      byKey = SortedMap<String, O.GTapply>[];
+      for (tf in values) {
+        if (!byKey.containsKey(tf.key)) {
+          !byKey = byKey.set(tf.key, tf.typ with {mutability => DeepFrozen()})
+        }
+      };
+      deduped = byKey
+        .items()
+        .map(p -> ReactiveModel.TypeSwitchTarget(p.i1, p.i0))
+        .collect(Array);
+      writer.set(key, ReactiveModel.TypeSwitchTargetsFile(deduped))
+    },
+  );
+  (rev, instances, classes, dispatch, devirtualized, typeSwitchTargets)
 }
 
 module end;

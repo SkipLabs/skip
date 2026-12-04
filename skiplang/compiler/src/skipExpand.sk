@@ -2095,7 +2095,11 @@ fun malias_pattern_(
 
 fun malias_tid(env: Env, x: A.TypeIdentifier): A.TypeIdentifier {
   x match {
-  | A.Tid_object(tn) -> A.Tid_object(maybe_malias_ty_name(env, tn))
+  | A.Tid_object(tn, targs) ->
+    A.Tid_object(
+      maybe_malias_ty_name(env, tn),
+      targs.map(t -> malias_type(env, t)),
+    )
   | x1 @ A.Tid_static _ -> x1
   }
 }
@@ -2574,7 +2578,11 @@ fun ext_class_tparams_tid(
   x: A.TypeIdentifier,
 ): A.TypeIdentifier {
   x match {
-  | A.Tid_object(tn) -> A.Tid_object(maybe_ext_class_tparams_ty_name(subst, tn))
+  | A.Tid_object(tn, targs) ->
+    A.Tid_object(
+      maybe_ext_class_tparams_ty_name(subst, tn),
+      targs.map(t -> ext_class_tparams_type(subst, t)),
+    )
   | x1 @ A.Tid_static _ -> x1
   }
 }
@@ -2967,11 +2975,16 @@ fun check_valid_algebraic_branch(
   | (_, A.Pat_var _) -> void
   | (_, A.Pat_literal _) -> void
   | (_, A.Pat_as(p, _)) -> check_valid_algebraic_branch(classes, parent_str, p)
-  | (_, A.Pat_type(A.Tid_object(A.Tmodule_class _), _, _)) ->
+  | (_, A.Pat_type(A.Tid_object(A.Tmodule_class _, _), _, _)) ->
     invariant_violation("ICE unexpanded algebraic branch")
-  | (_, A.Pat_type(A.Tid_object(A.Tclass(_)), _, _)) -> void
-  | (_, A.Pat_type(A.Tid_object(A.Tmacro(_)), _, _)) -> void
-  | (pos, A.Pat_type(A.Tid_object(A.Tparam _), _, _)) ->
+  | (pos, A.Pat_type(A.Tid_object(_, targs), _, _)) if (!targs.isEmpty()) ->
+    SkipError.error(
+      pos,
+      "Type arguments are not valid for Algebraic method branches",
+    )
+  | (_, A.Pat_type(A.Tid_object(A.Tclass(_), _), _, _)) -> void
+  | (_, A.Pat_type(A.Tid_object(A.Tmacro(_), _), _, _)) -> void
+  | (pos, A.Pat_type(A.Tid_object(A.Tparam _, _), _, _)) ->
     SkipError.error(
       pos,
       "Type parameters are not valid for Algebraic method branches",
@@ -3760,7 +3773,11 @@ fun type_identifier(
   x: A.TypeIdentifier,
 ): A.TypeIdentifier {
   x match {
-  | A.Tid_object(tn) -> A.Tid_object(type_name(context, env, tn))
+  | A.Tid_object(tn, targs) ->
+    A.Tid_object(
+      type_name(context, env, tn),
+      targs.map(t -> type(context, env, t)),
+    )
   | tid @ A.Tid_static _ -> tid
   }
 }

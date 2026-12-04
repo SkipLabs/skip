@@ -179,14 +179,28 @@ base class Request {
   )
   // Creation of an object: makes its class live.
   | RObject(typ: O.GType)
-  // Type test on a value against generic class names.
-  | RTypeSwitch(value: O.GType, cases: Array<O.GClassName>)
+  // Type test on a value against generic class names or specialized types.
+  | RTypeSwitch(value: O.GType, cases: Array<O.GTypeSwitchCase>)
   // A type used by the body (parameter or instruction result). The existing
   // specializer creates every class it meets this way, and a known final
   // class receives the virtual calls made on its supertypes, even when no
   // object literal creates it (arrays, strings built by the runtime...).
   | RType(typ: O.GType)
 }
+
+// Tagged ancestor key for specialized `TypeSwitch` targets, distinct from
+// generic class names in `ClassLayout.ancestors`.
+fun specializedTypeKey(t: O.GTapply): String {
+  "type:" + classIdentity(t)
+}
+
+class TypeSwitchTargetFile(typ: O.GTapply, key: String) extends SKStore.File
+
+class TypeSwitchTarget(typ: O.GTapply, key: String)
+
+class TypeSwitchTargetsFile(
+  targets: Array<TypeSwitchTarget>,
+) extends SKStore.File
 
 fun requestToString(r: Request): String {
   r match {
@@ -197,7 +211,7 @@ fun requestToString(r: Request): String {
     )} (source ${source.nameStr()})`
   | RObject(typ) -> `object ${typ}`
   | RTypeSwitch(value, cases) ->
-    `typeswitch ${value} [${cases.map(c -> c.id).join(", ")}]`
+    `typeswitch ${value} [${cases.map(c -> c.prettyName()).join(", ")}]`
   | RType(typ) -> `type ${typ}`
   }
 }

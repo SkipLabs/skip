@@ -346,6 +346,15 @@ fun emitSentinelIsSome(
   invoke.each(i -> b.terminate(IR.Jump(IR.BlockId(i.i0))))
 }
 
+fun hasDynamicSubtypes(b: mutable Builder, t: O.GTapply): Bool {
+  gclass = b.converter.getGClass(b.context, t.generic, FileRange.builtin);
+  if (gclass.kind.isValueClass() || gclass.name.id == "String") {
+    false
+  } else {
+    !gclass.kind.isFinal() || !gclass.tparams.isEmpty()
+  }
+}
+
 fun emitCallInstr(
   b: mutable Builder,
   call: O.GCallBase,
@@ -701,37 +710,275 @@ fun scalar(b: mutable Builder, instr: O.GInstr): ?IR.ValueId {
   }
 }
 
+fun isClosureBaseGeneric(generic: O.LazyGClass): Bool {
+  generic is O.ClosureBaseLazyGClass _
+}
+
+fun typeSwitchCaseImpossible(
+  b: mutable Builder,
+  valType: O.GTapply,
+  valGClass: O.GClass,
+  target: O.GTapply,
+): Bool {
+  targetGClass = b.converter.getGClass(
+    b.context,
+    target.generic,
+    FileRange.builtin,
+  );
+  // Pure (`~>`, DeepFrozen) closures inherit from impure (`->`, Mutable)
+  // ClosureBaseLazyGClass, so DeepFrozen -> Mutable is a valid upcast there.
+  isClosureUpcast =
+    valType.mutability == DeepFrozen() &&
+    target.mutability == Mutable() &&
+    isClosureBaseGeneric(target.generic);
+  mutOk = if (isClosureUpcast) {
+    true
+  } else if (targetGClass.isMutable) {
+    ReactiveTypes.typeSwitchMutabilityAllows(
+      valType.mutability,
+      target.mutability,
+    )
+  } else {
+    !(valType.mutability == DeepFrozen() && target.mutability == Mutable())
+  };
+  !mutOk || (!valGClass.kind.isValueClass() && targetGClass.kind.isValueClass())
+}
+
+fun isRefClass(b: mutable Builder, t: O.GTapply): Bool {
+  gclass = b.converter.getGClass(b.context, t.generic, FileRange.builtin);
+  !gclass.kind.isValueClass() && gclass.name.id != "String"
+}
+
+fun optionNoneCompatible(
+  b: mutable Builder,
+  valElem: O.GTapply,
+  targetElem: O.GTapply,
+): Bool {
+  if (
+    ReactiveTypes.isTypeSwitchArgSubtype(
+      b.context,
+      b.converter,
+      valElem,
+      targetElem,
+    )
+  ) {
+    return true
+  };
+  if (
+    ReactiveTypes.isFastOption(valElem.generic) &&
+    ReactiveTypes.isFastOption(targetElem.generic) &&
+    valElem.targs.size() == 2 &&
+    targetElem.targs.size() == 2
+  ) {
+    // Nested Option<Option<V>> vs Option<Option<U>>: compatible when inner
+    // layouts match (both FlagOption or both SentinelOption with same depth).
+    valElem.generic == targetElem.generic &&
+      optionNoneCompatible(
+        b,
+        ReactiveTypes.asApply(valElem.targs[0]),
+        ReactiveTypes.asApply(targetElem.targs[0]),
+      )
+  } else {
+    isRefClass(b, valElem) &&
+      isRefClass(b, targetElem) &&
+      ReactiveTypes.isTypeSwitchArgSubtype(
+        b.context,
+        b.converter,
+        targetElem,
+        valElem,
+      )
+  }
+}
+
+fun emitFastOptionIsSome(
+  b: mutable Builder,
+  optTree: Tree,
+  optType: O.GTapply,
+): ?IR.ValueId {
+  optTree.missing() match {
+  | Some(why) ->
+    _ = b.unreachable(why);
+    None()
+  | None() ->
+    if (optType.generic == O.FrontEndLazyGClass("FastOption.FlagOption")) {
+      flagTree = optTree.field("isSomeFlag");
+      flagTree.missing() match {
+      | Some(why) ->
+        _ = b.unreachable(why);
+        None()
+      | None() -> Some(flagTree.flattened()[0])
+      }
+    } else {
+      style = ReactiveTypes.optionStyle(
+        b.context,
+        b.converter,
+        ReactiveTypes.asApply(optType.targs[0]),
+      ) match {
+      | s @ ReactiveTypes.SentinelStyle _ -> s
+      | ReactiveTypes.FlagStyle() ->
+        invariant_violation(`Expected a sentinel option for ${optType}`)
+      };
+      field = optTree;
+      for (name in ReactiveTypes.dotJoin("valueIfSome.value", style.path).split(
+        ".",
+      )) {
+        !field = field.field(name)
+      };
+      field.missing() match {
+      | Some(why) ->
+        _ = b.unreachable(why);
+        None()
+      | None() ->
+        intPtr = ReactiveShapes.ty(O.gtInt);
+        bits = b.newValue();
+        b.emit(IR.Reinterpret(bits, intPtr, field.flattened()[0]));
+        sentinel = b.constant(IR.CInt(intPtr, style.pointer));
+        result = b.newValue();
+        b.emit(IR.IntNe(result, bits, sentinel));
+        Some(result)
+      }
+    }
+  }
+}
+
+fun emitOptionSwitch(
+  b: mutable Builder,
+  optTree: Tree,
+  valueType: O.GTapply,
+  cases: Array<O.GTypeSwitchCase>,
+  targets: Array<IR.BlockId>,
+): void {
+  valElem = ReactiveTypes.asApply(valueType.targs[0]);
+  valElemGClass = b.converter.getGClass(
+    b.context,
+    valElem.generic,
+    FileRange.builtin,
+  );
+  elemHasDynamicSubtypes = hasDynamicSubtypes(b, valElem);
+  elemIsFastOpt = ReactiveTypes.isFastOption(valElem.generic);
+  someDefault = targets[0];
+  someDone = false;
+  somePayloadCases = mutable Vector<(O.GTapply, IR.BlockId)>[];
+  none = targets[0];
+  noneSet = false;
+  cases.eachWithIndex((i, c) -> {
+    targetBlock = targets[i + 1];
+    c match {
+    | O.GCaseClass(cls) ->
+      if ((cls.id == "Some" || cls.id == "Option") && !someDone) {
+        !someDefault = targetBlock;
+        !someDone = true
+      };
+      if ((cls.id == "None" || cls.id == "Option") && !noneSet) {
+        !none = targetBlock;
+        !noneSet = true
+      }
+    | O.GCaseType(gt) ->
+      target = b.canonical(gt);
+      if (
+        ReactiveTypes.isFastOption(target.generic) &&
+        target.targs.size() == 2
+      ) {
+        targetElem = ReactiveTypes.asApply(target.targs[0]);
+        tag = ReactiveTypes.asApply(target.targs[1]).generic.nameStr();
+        elemMatches = ReactiveTypes.isTypeSwitchArgSubtype(
+          b.context,
+          b.converter,
+          valElem,
+          targetElem,
+        );
+        noneCompatible = optionNoneCompatible(b, valElem, targetElem);
+        if (
+          (tag == "FastOption.NoneTag" || tag == "FastOption.OptionTag") &&
+          noneCompatible
+        ) {
+          if (!noneSet) {
+            !none = targetBlock;
+            !noneSet = true
+          }
+        };
+        if (
+          (tag == "FastOption.SomeTag" || tag == "FastOption.OptionTag") &&
+          !someDone
+        ) {
+          if (elemMatches) {
+            !someDefault = targetBlock;
+            !someDone = true
+          } else if (
+            elemIsFastOpt &&
+            ReactiveTypes.isFastOption(targetElem.generic)
+          ) {
+            somePayloadCases.push((targetElem, targetBlock))
+          } else if (
+            elemHasDynamicSubtypes &&
+            isRefClass(b, targetElem) &&
+            !typeSwitchCaseImpossible(b, valElem, valElemGClass, targetElem)
+          ) {
+            somePayloadCases.push((targetElem, targetBlock))
+          }
+        }
+      } else {
+        if (
+          ReactiveTypes.isTypeSwitchSubtype(
+            b.context,
+            b.converter,
+            valueType,
+            target,
+          )
+        ) {
+          if (!someDone) {
+            !someDefault = targetBlock;
+            !someDone = true
+          };
+          if (!noneSet) {
+            !none = targetBlock;
+            !noneSet = true
+          }
+        }
+      }
+    }
+  });
+  emitFastOptionIsSome(b, optTree, valueType).each(p -> {
+    if (somePayloadCases.isEmpty()) {
+      b.terminate(IR.If(p, someDefault, none))
+    } else {
+      checkBlockId = b.newBlockId();
+      b.terminate(IR.If(p, checkBlockId, none));
+      b.startBlock(checkBlockId, "option_some_typecheck");
+      payloadTree = optTree.field("valueIfSome").field("value");
+      payloadArr = somePayloadCases.toArray();
+      if (elemIsFastOpt) {
+        nestedCases = payloadArr.map(pair -> O.GCaseType(pair.i0));
+        nestedTargets = Array::fillBy(payloadArr.size() + 1, idx ->
+          if (idx == 0) someDefault else payloadArr[idx - 1].i1
+        );
+        emitOptionSwitch(b, payloadTree, valElem, nestedCases, nestedTargets)
+      } else {
+        payloadTree match {
+        | TMissing(why) -> _ = b.unreachable(why)
+        | TLeaf(payloadV, _) ->
+          caseNames = payloadArr.map(pair ->
+            O.GClassName(ReactiveModel.specializedTypeKey(pair.i0))
+          );
+          isFinal = payloadArr.map(_ -> false);
+          payloadTargets = Array::fillBy(payloadArr.size() + 1, idx ->
+            if (idx == 0) someDefault else payloadArr[idx - 1].i1
+          );
+          b.terminate(
+            IR.TypeSwitch(payloadV, caseNames, isFinal, payloadTargets),
+          )
+        | TInner _ -> b.terminate(IR.Jump(someDefault))
+        }
+      }
+    }
+  })
+}
+
 fun emitTypeSwitch(b: mutable Builder, ts: O.GTypeSwitch): void {
   valueType = b.canonical(ts.value.getType());
   targets = ts.successors.map(block);
   if (ReactiveTypes.isFastOption(valueType.generic)) {
-    // Option: test isSome() and branch (emitOptionGTypeSwitch).
-    some = targets[0];
-    none = targets[0];
-    someSet = false;
-    noneSet = false;
-    ts.cases.eachWithIndex((i, c) -> {
-      if ((c.id == "Some" || c.id == "Option") && !someSet) {
-        !some = targets[i + 1];
-        !someSet = true
-      };
-      if ((c.id == "None" || c.id == "Option") && !noneSet) {
-        !none = targets[i + 1];
-        !noneSet = true
-      }
-    });
-    optType = b.canonical(ts.value.getType());
-    isSome = O.GCallMethod{
-      id => ts.id,
-      typ => O.gtBool,
-      pos => ts.pos,
-      args => Array[ts.value],
-      targs => Array[],
-      method => "isSome",
-      source => optType.generic,
-    };
-    emitCallInstr(b, isSome, None());
-    scalar(b, isSome).each(p -> b.terminate(IR.If(p, some, none)))
+    emitOptionSwitch(b, b.get(ts.value), valueType, ts.cases, targets)
   } else {
     b.get(ts.value) match {
     | TMissing(why) -> _ = b.unreachable(why)
@@ -742,15 +989,33 @@ fun emitTypeSwitch(b: mutable Builder, ts: O.GTypeSwitch): void {
         t.generic,
         FileRange.builtin,
       );
-      if (valGClass.kind.isFinal() || valTree is TInner _) {
-        // A final class (scalar, String, Array, value class, concrete KClass):
-        // the runtime type is fixed and the matching case is known statically.
+      hasSpecializedCase = ts.cases.any(c -> c is O.GCaseType _);
+      canStaticFold =
+        valTree is TInner _ ||
+        !hasDynamicSubtypes(b, t) ||
+        (valGClass.kind.isFinal() && !hasSpecializedCase);
+      if (canStaticFold) {
+        // The runtime type has no relevant subtypes: decide the matching case
+        // statically.
         ancestors = ReactiveTypes.extendsClosure(b.context, b.converter, t).map(
           a -> a.generic.name(),
         );
         target = ts.cases
           .mapWithIndex((i, c) -> (i, c))
-          .find(p -> ancestors.contains(p.i1)) match {
+          .find(p ->
+            p.i1 match {
+            | O.GCaseClass(cls) -> ancestors.contains(cls)
+            | O.GCaseType(gt) ->
+              targetType = b.canonical(gt);
+              !typeSwitchCaseImpossible(b, t, valGClass, targetType) &&
+                ReactiveTypes.isTypeSwitchSubtype(
+                  b.context,
+                  b.converter,
+                  t,
+                  targetType,
+                )
+            }
+          ) match {
         | Some((i, _)) -> targets[i + 1]
         | None() -> targets[0]
         };
@@ -758,18 +1023,88 @@ fun emitTypeSwitch(b: mutable Builder, ts: O.GTypeSwitch): void {
       } else {
         valTree match {
         | TLeaf(v, _) ->
-          isFinal = ts.cases.map(c ->
-            b.converter
-              .getGClass(
-                b.context,
-                O.FrontEndLazyGClass(c.id),
-                FileRange.builtin,
-              )
-              .kind.isFinal()
+          caseNames = mutable Vector<O.GClassName>[];
+          isFinal = mutable Vector<Bool>[];
+          filteredTargets = mutable Vector<IR.BlockId>[targets[0]];
+          ts.cases.eachWithIndex((i, c) ->
+            c match {
+            | O.GCaseClass(cls) ->
+              caseNames.push(cls);
+              isFinal.push(
+                b.converter
+                  .getGClass(
+                    b.context,
+                    O.FrontEndLazyGClass(cls.id),
+                    FileRange.builtin,
+                  )
+                  .kind.isFinal(),
+              );
+              filteredTargets.push(targets[i + 1])
+            | O.GCaseType(gt) ->
+              target = b.canonical(gt);
+              if (!typeSwitchCaseImpossible(b, t, valGClass, target)) {
+                caseNames.push(
+                  O.GClassName(ReactiveModel.specializedTypeKey(target)),
+                );
+                isFinal.push(false);
+                filteredTargets.push(targets[i + 1])
+              }
+            }
           );
-          b.terminate(IR.TypeSwitch(v, ts.cases, isFinal, targets))
+          if (caseNames.isEmpty()) {
+            b.terminate(IR.Jump(targets[0]))
+          } else {
+            b.terminate(
+              IR.TypeSwitch(
+                v,
+                caseNames.toArray(),
+                isFinal.toArray(),
+                filteredTargets.toArray(),
+              ),
+            )
+          }
         | _ -> invariant_violation(`Non-final value without leaf: ${t}`)
         }
+      }
+    }
+  }
+}
+
+fun emitCast(b: mutable Builder, c: O.GCast): void {
+  tree = b.get(c.value);
+  tree.missing() match {
+  | Some(why) -> b.set(c, b.unreachable(why))
+  | None() ->
+    dstType = b.canonical(c.typ);
+    if (!b.canInstantiate(dstType)) {
+      b.set(c, b.unreachable(`Value of non-instantiatable type ${dstType}`))
+    } else {
+      srcType = b.canonical(c.value.getType());
+      srcLeaves = b.leaves(srcType);
+      dstLeaves = b.leaves(dstType);
+      values = tree.flattened();
+      incompatible =
+        values.size() != dstLeaves.size() ||
+        srcLeaves.size() != dstLeaves.size() ||
+        srcLeaves.zip(dstLeaves).any(p -> p.i0.scalar != p.i1.scalar);
+      if (incompatible) {
+        b.set(
+          c,
+          b.unreachable(
+            `Incompatible cast from ${srcType} to ${dstType} in unreachable branch`,
+          ),
+        )
+      } else {
+        idx = -1;
+        b.set(
+          c,
+          treeOf(b.shape(dstType), leaf -> {
+            !idx = idx + 1;
+            r = b.newValue();
+            b.emit(IR.Cast(r, leaf.ty, values[idx]));
+            r
+          }),
+        )
       }
     }
   }
@@ -784,8 +1119,7 @@ fun emitInstr(b: mutable Builder, instr: O.GStmt): void {
   | g @ O.GGetField _ -> emitGetField(b, g)
   | s @ O.GSetField _ -> emitSetField(b, s)
   | w @ O.GWith _ -> emitWith(b, w)
-  | c @ O.GCast{value} ->
-    mapLeaves(b, c, value, b.canonical(c.typ), (r, ty, v) -> IR.Cast(r, ty, v))
+  | c @ O.GCast _ -> emitCast(b, c)
   | f @ O.GFreeze{obj} ->
     t = b.canonical(obj.getType()) with {mutability => DeepFrozen()};
     mapLeaves(b, f, obj, t, (r, ty, v) -> IR.Freeze(r, ty, v))

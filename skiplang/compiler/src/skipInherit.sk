@@ -133,10 +133,10 @@ fun empty_algebraic_type_identifier(
   x: A.TypeIdentifier,
 ): Bool {
   x match {
-  | A.Tid_object(A.Tclass((_, parent_str))) -> child_str != parent_str
-  | A.Tid_object(A.Tmacro _)
-  | A.Tid_object(A.Tmodule_class _)
-  | A.Tid_object(A.Tparam _)
+  | A.Tid_object(A.Tclass((_, parent_str)), _) -> child_str != parent_str
+  | A.Tid_object(A.Tmacro _, _)
+  | A.Tid_object(A.Tmodule_class _, _)
+  | A.Tid_object(A.Tparam _, _)
   | A.Tid_static _ ->
     invariant_violation("ICE type pattern in algebraic")
   }
@@ -190,7 +190,8 @@ fun tid_matches(
   tid: A.TypeIdentifier,
 ): Bool {
   tid match {
-  | A.Tid_object(A.Tclass(obj_name)) -> is_subtype(context, self.name, obj_name)
+  | A.Tid_object(A.Tclass(obj_name), _) ->
+    is_subtype(context, self.name, obj_name)
   | _ -> false
   }
 }
@@ -235,7 +236,7 @@ fun same_source(
   | A.Body(A.BAlgebraic(branches)) ->
     pat_is_same_source = pat ->
       pat.i1 match {
-      | A.Pat_type(A.Tid_object(A.Tclass(branch_name)), _, _) ->
+      | A.Pat_type(A.Tid_object(A.Tclass(branch_name), _), _, _) ->
         same_source_(branch_name)
       | A.Pat_type _ -> invariant_violation("ICE bad pat_type in same_source")
       | _ -> false
@@ -711,7 +712,7 @@ fun inherit_algebraic(
 ): UMap<A.Method_def> {
   assert(pat_matches(context, self, pat));
   pat match {
-  | (_, A.Pat_type(A.Tid_object(A.Tclass(obj_name)), arg_pats, _)) ->
+  | (_, A.Pat_type(A.Tid_object(A.Tclass(obj_name), _), arg_pats, _)) ->
     if (is_subtype(context, self.name, obj_name)) {
       (pos, _) = obj_name;
       check_child_kind(pos, self);

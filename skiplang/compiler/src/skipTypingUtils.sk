@@ -3947,6 +3947,433 @@ fun instantiate_pattern_object(
   }
 }
 
+private fun is_always_frozen_type(
+  context: mutable SKStore.Context,
+  acc: Acc,
+  ty: N.Type_,
+): Bool {
+  Types.unfold_type(acc.subst, ty).i1 match {
+  | N.Tdefault(inner)
+  | N.Tnamed(_, inner)
+  | N.Tlambda(_, _, _, inner) ->
+    is_always_frozen_type(context, acc, inner)
+  | N.Tparam(Some _, _, _, _) -> true
+  | N.Tfun(_, mods, _, _, _) -> mods.isPure()
+  | N.Tapply(N.Mchilled(), name, targs)
+  | N.Tpromoted(_, N.Mchilled(), _, _, name, targs) ->
+    cd = SkipNaming.getClass(context, name);
+    cd.mutable_.isNone() &&
+      targs.all(t -> is_always_frozen_type(context, acc, t))
+  | N.Tset(_, N.Mchilled(), _, elts) ->
+    !elts.isEmpty() &&
+      elts.all(elt -> {
+        cd = SkipNaming.getClass(context, elt.name);
+        cd.mutable_.isNone() &&
+          elt.targs.all(t -> is_always_frozen_type(context, acc, t))
+      })
+  | _ -> false
+  }
+}
+
+private fun extract_apply_parts_all(
+  acc: Acc,
+  ty: N.Type_,
+): Array<(N.Modality, N.Name, Array<N.Type_>)> {
+  Types.unfold_type(acc.subst, ty).i1 match {
+  | N.Tdefault(inner)
+  | N.Tnamed(_, inner)
+  | N.Tlambda(_, _, _, inner) ->
+    extract_apply_parts_all(acc, inner)
+  | N.Tapply(mode, name, targs)
+  | N.Tpromoted(_, mode, _, _, name, targs) ->
+    Array[(mode, name, targs)]
+  | N.Tset(_, mode, _, elts) -> elts.map(elt -> (mode, elt.name, elt.targs))
+  | _ -> Array[]
+  }
+}
+
+private fun extract_apply_parts(
+  acc: Acc,
+  ty: N.Type_,
+): ?(N.Modality, N.Name, Array<N.Type_>) {
+  parts = extract_apply_parts_all(acc, ty);
+  if (parts.size() == 1) Some(parts[0]) else None()
+}
+
+private fun has_mutable_arg(acc: Acc, ty: N.Type_): Bool {
+  Types.unfold_type(acc.subst, ty).i1 match {
+  | N.Tdefault(inner)
+  | N.Tnamed(_, inner)
+  | N.Tlambda(_, _, _, inner) ->
+    has_mutable_arg(acc, inner)
+  | N.Tfun(_, mods, _, _, _) -> mods.isMutable()
+  | _ ->
+    extract_apply_parts_all(acc, ty).any(part ->
+      (part.i0 is N.Mmutable _) || part.i2.any(t -> has_mutable_arg(acc, t))
+    )
+  }
+}
+
+private fun has_non_frozen_arg(
+  context: mutable SKStore.Context,
+  acc: Acc,
+  ty: N.Type_,
+): Bool {
+  !is_always_frozen_type(context, acc, ty) &&
+    (Types.unfold_type(acc.subst, ty).i1 match {
+    | N.Tdefault(inner)
+    | N.Tnamed(_, inner)
+    | N.Tlambda(_, _, _, inner) ->
+      has_non_frozen_arg(context, acc, inner)
+    | N.Tparam(None(), _, _, _) -> true
+    | N.Tfun(_, mods, _, _, _) -> mods.isMutable()
+    | _ ->
+      extract_apply_parts_all(acc, ty).any(part ->
+        (part.i0 is N.Mmutable _) ||
+          ((part.i0 is N.Mreadonly _) &&
+            !is_always_frozen_type(context, acc, ty)) ||
+          part.i2.any(t -> has_non_frozen_arg(context, acc, t))
+      )
+    })
+}
+
+private fun type_has_tparam(acc: Acc, ty: N.Type_): Bool {
+  Types.unfold_type(acc.subst, ty).i1 match {
+  | N.Tdefault(inner)
+  | N.Tnamed(_, inner) ->
+    type_has_tparam(acc, inner)
+  | N.Tparam _ -> true
+  | N.Tfun(_, _, _, params, ret) ->
+    params.any(p -> type_has_tparam(acc, p)) || type_has_tparam(acc, ret)
+  | _ ->
+    extract_apply_parts_all(acc, ty).any(part ->
+      part.i2.any(t -> type_has_tparam(acc, t))
+    )
+  }
+}
+
+private fun check_targs_mutability_narrowing(
+  context: mutable SKStore.Context,
+  acc: Acc,
+  pos: FileRange,
+  tparams: Array<N.Type_parameter>,
+  s_targs: Array<N.Type_>,
+  t_targs: Array<N.Type_>,
+): void {
+  for (i in Range(0, min(s_targs.size(), t_targs.size()))) {
+    variance = if (i < tparams.size()) tparams[i].i0 else Ast.Vnone();
+    variance match {
+    | Ast.Vplus() ->
+      check_no_mutability_narrowing(context, acc, pos, s_targs[i], t_targs[i])
+    | Ast.Vminus() ->
+      check_no_mutability_narrowing(context, acc, pos, t_targs[i], s_targs[i])
+    | Ast.Vnone() ->
+      check_no_mutability_narrowing(context, acc, pos, s_targs[i], t_targs[i]);
+      check_no_mutability_narrowing(context, acc, pos, t_targs[i], s_targs[i])
+    }
+  }
+}
+
+private fun unwrap_fun_type(acc: Acc, ty: N.Type_): N.Type__ {
+  Types.unfold_type(acc.subst, ty).i1 match {
+  | N.Tdefault(inner)
+  | N.Tnamed(_, inner)
+  | N.Tlambda(_, _, _, inner) ->
+    unwrap_fun_type(acc, inner)
+  | other -> other
+  }
+}
+
+private fun check_no_mutability_narrowing(
+  context: mutable SKStore.Context,
+  acc: Acc,
+  pos: FileRange,
+  scrutinee_ty: N.Type_,
+  target_ty: N.Type_,
+): void {
+  unfolded_s = unwrap_fun_type(acc, scrutinee_ty);
+  unfolded_t = unwrap_fun_type(acc, target_ty);
+  (unfolded_s, unfolded_t) match {
+  | (N.Tfun(_, _, _, sparams, sret), N.Tfun(_, _, _, tparams, tret)) ->
+    // Pure (`~>`) and impure (`->`) closures have distinct runtime classes
+    // (`ClosureBase(..., false, _)` extends `ClosureBase(..., true, _)`), so
+    // matching `Int -> Int` against `Int ~> Int` is checked soundly at runtime.
+    check_no_mutability_narrowing(context, acc, pos, sret, tret);
+    (sparams, tparams) match {
+    | (Positional(sp), Positional(tp)) ->
+      for (i in Range(0, min(sp.size(), tp.size()))) {
+        check_no_mutability_narrowing(context, acc, pos, tp[i], sp[i])
+      }
+    | _ -> void
+    };
+    return void
+  | _ -> void
+  };
+  s_parts = extract_apply_parts_all(acc, scrutinee_ty);
+  t_parts = extract_apply_parts_all(acc, target_ty);
+  for (s_part in s_parts) {
+    (s_mode, s_name, s_targs) = s_part;
+    for (t_part in t_parts) {
+      (t_mode, t_name, t_targs) = t_part;
+      t_always_frozen = is_always_frozen_type(context, acc, target_ty);
+      t_cd_mut = SkipNaming.getClass(context, t_name);
+      has_covariant_mutable_targ = for (idx => t in t_targs) {
+        variance = if (idx < t_cd_mut.tparams.size()) {
+          t_cd_mut.tparams[idx].i0
+        } else {
+          Ast.Vnone()
+        };
+        if (!(variance is Ast.Vminus()) && has_mutable_arg(acc, t)) break true
+      } else {
+        false
+      };
+      if (
+        s_mode is N.Mchilled() &&
+        !s_targs.any(t -> has_non_frozen_arg(context, acc, t)) &&
+        has_covariant_mutable_targ
+      ) {
+        SkipError.error(
+          pos,
+          "Cannot refine mutability from frozen to 'mutable' in generic pattern",
+        )
+      };
+      (s_mode, t_mode) match {
+      | (N.Mreadonly _, N.Mmutable _) ->
+        SkipError.error(
+          pos,
+          "Cannot refine mutability from 'readonly' to 'mutable' in generic pattern",
+        )
+      | (N.Mreadonly _, N.Mchilled()) ->
+        if (!t_always_frozen) {
+          SkipError.error(
+            pos,
+            "Cannot refine mutability from 'readonly' to frozen in generic pattern",
+          )
+        }
+      | (N.Mchilled(), N.Mmutable _) ->
+        SkipError.error(
+          pos,
+          "Cannot refine mutability from frozen to 'mutable' in generic pattern",
+        )
+      | (N.Mmutable _, N.Mchilled()) ->
+        if (!t_always_frozen) {
+          SkipError.error(
+            pos,
+            "Cannot refine mutability from 'mutable' to frozen in generic pattern",
+          )
+        }
+      | _ -> void
+      };
+      if (s_name.i1 == t_name.i1 && s_targs.size() == t_targs.size()) {
+        cd = SkipNaming.getClass(context, s_name);
+        check_targs_mutability_narrowing(
+          context,
+          acc,
+          pos,
+          cd.tparams,
+          s_targs,
+          t_targs,
+        )
+      } else {
+        t_cd = SkipNaming.getClass(context, t_name);
+        t_subst = N.make_subst(pos, t_cd.tparams.map(tp -> tp.i1), t_targs);
+        t_cd.extends_.each((p_name, p_targs, _) -> {
+          if (p_name.i1 == s_name.i1 && s_targs.size() == p_targs.size()) {
+            s_cd = SkipNaming.getClass(context, s_name);
+            parent_targs = p_targs.map(t -> type_subst(t_subst, acc, t));
+            check_targs_mutability_narrowing(
+              context,
+              acc,
+              pos,
+              s_cd.tparams,
+              s_targs,
+              parent_targs,
+            )
+          }
+        });
+        s_cd = SkipNaming.getClass(context, s_name);
+        s_subst = N.make_subst(pos, s_cd.tparams.map(tp -> tp.i1), s_targs);
+        s_cd.extends_.each((p_name, p_targs, _) -> {
+          if (p_name.i1 == t_name.i1 && p_targs.size() == t_targs.size()) {
+            parent_targs = p_targs.map(t -> type_subst(s_subst, acc, t));
+            check_targs_mutability_narrowing(
+              context,
+              acc,
+              pos,
+              t_cd.tparams,
+              parent_targs,
+              t_targs,
+            )
+          }
+        })
+      }
+    }
+  }
+}
+
+private fun pat_specialized_object_mode(
+  context: mutable SKStore.Context,
+  pos: FileRange,
+  acc: Acc,
+  obj_ty: N.Type_,
+  cd: N.Class_def,
+): N.Modality {
+  if (cd.mutable_.isNone()) return N.Mchilled();
+  Types.unfold_type(acc.subst, obj_ty).i1 match {
+  | N.Tparam(Some _, _, _, _) -> N.Mchilled()
+  | N.Tparam(None(), _, id, _) ->
+    // Only inherit mutability from a non-trait class upper bound; an
+    // unconstrained or trait-bounded type parameter can instantiate to frozen,
+    // mutable, or readonly, so bind as `readonly` to stay sound and avoid
+    // spurious false negatives on frozen values.
+    class_bound = acc.tparam_constraints
+      .findUppers(id)
+      .values()
+      .filter(ty ->
+        extract_apply_parts_all(acc, ty).any(part ->
+          SkipNaming.getClass(context, part.i1).kind != Ast.KTrait()
+        )
+      )
+      .next();
+    class_bound match {
+    | Some(bound) -> pat_object_mode(acc, bound)
+    | None() -> N.Mreadonly(pos)
+    }
+  | _ -> pat_object_mode(acc, obj_ty)
+  }
+}
+
+fun instantiate_specialized_pattern_object(
+  context: mutable SKStore.Context,
+  next_id: () -> Int,
+  pos: FileRange,
+  env: Env,
+  acc: Acc,
+  obj_ty: N.Type_,
+  name: N.Name,
+  explicit_targs: Array<N.Type_>,
+): (
+  Env,
+  Acc,
+  (?Parameters<NestedPat>, SkipNamedAst.Type_, SkipNamedAst.Type_),
+) {
+  target_cd = SkipNaming.getClass(context, name);
+  mode = pat_specialized_object_mode(context, pos, acc, obj_ty, target_cd);
+  (acc1, cd, subst, (raw_case_ty, _)) = instantiate_object_type_with_targs(
+    context,
+    pos,
+    explicit_targs,
+    acc,
+    mode,
+    name,
+  );
+  case_ty = promote(context, env, acc1, raw_case_ty);
+  check_no_mutability_narrowing(context, acc1, pos, obj_ty, case_ty);
+  // Value classes have no runtime vtable, so narrowing type arguments of a
+  // concrete value class (e.g. `VBox<Animal>` -> `VBox<Dog>`) cannot be
+  // distinguished at runtime.
+  unfolded_obj = Types.unfold_type(acc1.subst, obj_ty);
+  if (cd.value.isSome() && !(unfolded_obj.i1 is N.Tparam _)) {
+    extract_apply_parts(acc1, obj_ty) match {
+    | Some(
+      (_, s_name, s_targs),
+    ) if (
+      s_name.i1 == name.i1 &&
+      !s_targs.any(t -> type_has_tparam(acc1, t))
+    ) ->
+      check_acc = acc1 with {constraints => Constraints::empty};
+      isSub = try {
+        _ = join_exn(
+          context,
+          next_id,
+          env,
+          check_acc,
+          promote(context, env, check_acc, obj_ty),
+          contra_promote(context, env, check_acc, case_ty),
+        );
+        true
+      } catch {
+      | Types.Exception _ -> false
+      | exn -> throw exn
+      };
+      if (!isSub) {
+        SkipError.error(
+          pos,
+          `Cannot narrow type arguments of value class '${
+            name.i1
+          }' in a pattern; destructure its fields instead`,
+        )
+      }
+    | _ -> void
+    }
+  };
+  // Verify structural compatibility with `obj_ty` using a throwaway constraint
+  // copy (preserving `acc1` untouched so specialized patterns do not leak
+  // artificial constraints onto outer type parameters).
+  if (!(unfolded_obj.i1 is N.Tparam _)) {
+    (_, obj_ty_tvars) = N.replace_tparams(obj_ty, next_id);
+    (_, case_ty_tvars) = N.replace_tparams(case_ty, next_id);
+    check_acc = acc1 with {constraints => Constraints::empty};
+    try {
+      _ = join_exn(
+        context,
+        next_id,
+        env,
+        check_acc,
+        obj_ty_tvars,
+        case_ty_tvars,
+      )
+    } catch {
+    | e @ Types.Exception _ ->
+      types_error(
+        context,
+        next_id,
+        false,
+        env,
+        check_acc,
+        name.i0,
+        "Invalid pattern",
+        e,
+      )
+    | exn -> throw exn
+    }
+  };
+  params_ty = make_class_params_type_for_deconstruction(
+    pos,
+    mode,
+    subst,
+    acc1.tparam_constraints,
+    name,
+    cd.params,
+  );
+  (env, acc1, (params_ty, case_ty, case_ty))
+}
+
+fun instantiate_tparam_pattern(
+  context: mutable SKStore.Context,
+  pos: FileRange,
+  env: Env,
+  acc: Acc,
+  obj_ty: N.Type_,
+  tparam_id: String,
+  tparam_name: N.Name,
+): (Env, Acc, SkipNamedAst.Type_, SkipNamedAst.Type_) {
+  mode = pat_object_mode(acc, obj_ty);
+  mode match {
+  | N.Mreadonly _ ->
+    SkipError.error(
+      pos,
+      `Cannot match 'readonly' value against type parameter '${
+        tparam_name.i1
+      }' (mutability is checked statically)`,
+    )
+  | _ -> void
+  };
+  raw_ty = (pos, N.Tparam(None(), SkipAst.Vnone(), tparam_id, tparam_name));
+  case_ty = promote(context, env, acc, raw_ty);
+  (env, acc, case_ty, case_ty)
+}
+
 fun instantiate_object_type_with_targs(
   context: mutable SKStore.Context,
   pos: FileRange,

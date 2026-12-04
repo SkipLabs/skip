@@ -1436,6 +1436,7 @@ class Converter private (
     // level of indirection.
     if (
       gclass.kind.isKClass() &&
+      gclass.tparams.isEmpty() &&
       gclass.extends_.isEmpty() &&
       !gclass.isNative &&
       !isCppExport &&
@@ -4565,7 +4566,7 @@ mutable class OuterIstEmitter{
 
     // Convert the branches list to array form.
     seen = UnorderedSet::mcreate(branchList.size());
-    branchesBuf = mutable Vector<SwitchBranch<GClassName>>[];
+    branchesBuf = mutable Vector<SwitchBranch<GTypeSwitchCase>>[];
     for (b in branchList) {
       // Only emit the body block at most once.
       madeBodyBlock = false;
@@ -4573,7 +4574,10 @@ mutable class OuterIstEmitter{
         (casePos, caseValueLiteral) = case;
 
         // Extract the "case" value.
-        caseValue = GClassName(caseValueLiteral.name.id);
+        caseValue = caseValueLiteral match {
+        | I.TSClass(tid) -> GCaseClass(GClassName(tid.name.id))
+        | I.TSType(ty) -> GCaseType(this.convertType(context, ty))
+        };
 
         // If we see duplicate values (probably shouldn't happen?), drop the
         // later one as unreachable.
@@ -4586,7 +4590,7 @@ mutable class OuterIstEmitter{
               "type_switch_case_" +
               (if (b.cases.size() == 1) {
                 // No fall-through, so use the case value to name the block.
-                caseValue.idValue()
+                caseValue.prettyName()
               } else {
                 // Fall-throughs, so give up and just use the line number.
                 getLineStr(casePos)

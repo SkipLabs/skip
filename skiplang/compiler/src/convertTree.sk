@@ -519,6 +519,11 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
           this.convertPatternName(left),
           this.convertName(right),
         )
+      | ParseTree.GenericTypeNameTree{name, arguments => targs} ->
+        SkipAst.Tid_object(
+          this.convertTypeName(name),
+          this.convertTypeList(targs),
+        )
       | _ -> SkipAst.Tid_object(this.convertTypeName(typeName))
       };
       SkipAst.Pat_type(
