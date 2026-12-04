@@ -57,6 +57,15 @@ One file per phase, one module per file:
   `SFunctionID`, `SClassID` and `FunSpecializer` are not used: the new IR
   has its own structural identities.
 
+## Performance invariants (do not regress)
+
+Changes to `src/reactive/` and `SKStore.FixpointDir` must preserve incremental latency, memory bounds, and unit-level reuse:
+1. **Per-edit work stays `O(|dirty|)`**: never replace incremental lookups with whole-program scans (`O(|V|+|E|)`) or Cartesian join scans on common single- or multi-node edits. Whole-program passes (`inline`, `vtableSlots`) must remain gated behind `FixpointDir::revisionHandle` or lazy per-key handles so unchanged subgraphs are untouched.
+2. **Structural identities only**: every key and symbol must be derived purely from canonical structure/content (never discovery order or global counters), so editing one file never cascades renumbering into untouched `.ll`/`.o` units (`test_multi_function_edit_only_recompiles_touched_unit`).
+3. **Bounded parallelism & peak RSS**: cap subprocess fan-out (e.g. `ReactiveLink.kCompileWorkers = 8`) instead of passing `workers = 0` (`std::thread::hardware_concurrency()` reports 36+ host cores inside CI containers with a 14 GiB RSS guard).
+4. **Compact layouts & obstack discipline**: keep GC-pointer-first field packing (`Layout.sk`), 4-byte wasm32 object tail alignment, `Int16` generator `resumeState`, and `withCollectedRegion` for multi-step cold loops so wasm32 linear memory and native RSS do not regress.
+5. **Cold-vs-incremental equivalence**: incremental rebuilds (`--data`) must produce the exact same semantic output and IR/object state as a fresh cold build (`--init`), verified by `TestFixpoint.sk` differential tests and `tools/test_reactive_incremental.py`.
+
 ## Data flow
 
 ```

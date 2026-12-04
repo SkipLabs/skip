@@ -166,7 +166,7 @@ compilations run on `parallelMap` threads (capped at `kCompileWorkers = 8` per
 `main` in `tests/reactive/codegen/features` (`-O0`), only the module of the
 edited file is assembled and compiled again (20 ms) and the link takes
 40 ms: the edit takes 0.17 s in total (0.28 s when the 51 modules were
-assembled outside the graph, 0.46 s with `--incremental-backend=no`).
+assembled outside the graph, 0.46 s with `--no-incremental-backend`).
 `parallelMap` creates its threads on each call; a pool of threads may be
 needed later. A cold build compiles every module: the
 preamble and shared metadata repeated in 51 modules cost about 0.2 s more

@@ -191,6 +191,11 @@ For cyclic/recursive graph reachability and monotone boolean fixpoints where nai
 - **`FixpointDir::revisionHandle(outName)`** -> `EHandle<IID, IntFile>`: monotonic revision counter bumped whenever the fixpoint's output changes, useful to trigger whole-graph downstream passes only when reachability actually changed.
 - **`FixpointDir::createBool(keyType, context, domain, outName, eval, defaultMissing = false)`** -> `EHandle<K, IntFile>`: maintains the least monotone boolean fixpoint over `domain`; `eval(ctx, key, isTrue)` must be monotone in `isTrue`. Publishes `IntFile(1)` for `true` keys (`false` keys are absent).
 
+**Incremental performance invariants for `FixpointDir` & SKStore updates:**
+- **Work must scale with `O(|dirty|)`, never `O(|V| + |E|)`**: on incremental edits (including multi-node non-root edits), never scan the entire live graph or iterate Cartesian join products (`|joinLeft[g]| * |joinRight[g]|`) on the common path. Use strictly-decreasing `levels` upward checks (memoized over dirty ancestors) and `SortedMap.itemsAfter` range seeks on `joinEdges` (`O(log|J| + matches)`), reserving full-graph BFS strictly as a fallback for dirty cycles / equal-level detours.
+- **No spurious invalidation**: keep `revision` unchanged when the active node/output/join set did not change, and keep structural keys deterministic (no discovery-order counters).
+- **Differential & perf verification**: every change to `FixpointDir.sk` must keep incremental outputs identical to a fresh cold build on equal inputs (`testFixpointIntensiveIncrementalMatchesCold`, `testBoolFixpointIntensiveIncrementalMatchesCold`) and preserve `O(|dirty|)` evaluation counts (`testFixpointMultiNodeDirtyWavePerformance`).
+
 ---
 
 ## 5. Subdirectories Inside Mappers
