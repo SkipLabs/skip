@@ -2836,16 +2836,23 @@ fun bind_named_type{
     s = n.i1;
     isType = GlobalEnv.getType(context, n.i1).isSome();
     find_tparam(env, s) match {
-    | Some _ if (in_expr) ->
+    | Some _ if (in_expr && !pattern) ->
       SkipError.error(fr, "Generics cannot be used as expressions")
-    | Some((_, id, _, _)) -> N.Tparam(None(), A.Vnone(), id, n)
+    | Some((_, id, _, _)) ->
+      if (pattern && !targs.isEmpty()) {
+        SkipError.error(
+          fr,
+          `Type parameter '${s}' cannot take type arguments in a pattern`,
+        )
+      };
+      N.Tparam(None(), A.Vnone(), id, n)
     | None() if (isType) ->
       /* resolve type alias refs */
       tyd = GlobalEnv.getType(context, n.i1).fromSome();
       tparams = tyd.tparams.map(AU.tparam_name);
       arity = tparams.size();
       given = targs.size();
-      if (arity != given && (given != 0 || (!in_expr))) {
+      if (arity != given && (given != 0 || !in_expr || pattern)) {
         arity_mismatch(n.i0, n.i1, arity, given)
       };
       subst = AU.make_name_subst(fr, tparams, targs);
@@ -4711,6 +4718,16 @@ fun translate_pattern(
   | (pos, A.Pat_literal(l)) -> (pos, N.Pat_literal(l))
   | (pos, A.Pat_type(tid, nparams, complete)) ->
     tid1 = pattern_type_identifier(context, acc.classAcc, env, pos, tid);
+    tid1 match {
+    | N.Tid_tparam(_, tp_name) if (nparams.isSome()) ->
+      SkipError.error(
+        pos,
+        `Cannot destructure fields of type parameter '${tp_name.i1}'; use '${
+          tp_name.i1
+        } _'`,
+      )
+    | _ -> void
+    };
     params = nparams.map(parms -> pattern_parameters(context, acc, env, parms));
     (pos, N.Pat_type(tid1, params, complete))
   | (pos, A.Pat_tuple(pats)) ->
@@ -4782,8 +4799,69 @@ fun pattern_type_identifier(
   tid: A.TypeIdentifier,
 ): N.Type_identifier {
   tid match {
-  | A.Tid_object(n) ->
-    N.Tid_object(pattern_object_name(context, acc, env, pos, n))
+  | A.Tid_object(A.Tclass((this_pos, "this")), targs) ->
+    if (!targs.isEmpty()) {
+      SkipError.error(
+        this_pos,
+        "'this' cannot take type arguments in a pattern",
+      )
+    };
+    env.sk_this match {
+    | None() -> SkipError.error(this_pos, "Unbound 'this' in pattern")
+    | Some(cd) ->
+      if (cd.kind == A.KTrait() || cd.kind == A.KBase()) {
+        kindStr = if (cd.kind == A.KTrait()) "trait" else "base class";
+        SkipError.error(
+          this_pos,
+          `Cannot pattern-match on 'this' in a non-macro ${kindStr} method`,
+        )
+      };
+      N.Tid_object((this_pos, cd.name.i1), make_this_targs(cd))
+    }
+  | A.Tid_object(tn, targs) ->
+    named_type = bind_named_type{
+      context,
+      fr => pos,
+      acc,
+      env,
+      tn,
+      targs,
+      pattern => true,
+      in_expr => true,
+    };
+    isAlias = false;
+    aliasPos = pos;
+    cur = named_type;
+    loop {
+      cur match {
+      | N.Tnamed(N.NAlias((nfr, _)), (_, inner)) ->
+        !isAlias = true;
+        !aliasPos = nfr;
+        !cur = inner
+      | _ -> break void
+      }
+    };
+    cur match {
+    | N.Tparam(_, _, id, n) -> N.Tid_tparam(id, n)
+    | N.Tapply(mode, n, tyl) ->
+      if (isAlias && !(mode is N.Mchilled())) {
+        SkipError.error(
+          aliasPos,
+          "Type alias with mutability modifier cannot be used in pattern",
+        )
+      };
+      cd = SkipInherit.getClass(context, n);
+      if (cd.kind == A.KTrait()) {
+        SkipError.error(pos, "Cannot pattern-match on a type-class")
+      };
+      N.Tid_object(n, tyl)
+    | _ if (isAlias) ->
+      SkipError.error(
+        aliasPos,
+        "Type alias to non-class type may not be used in pattern",
+      )
+    | _ -> invariant_violation("unexpected result from bind_named_type")
+    }
   | A.Tid_static(n1, n2) ->
     (class_name, class_def) = {
       (n1.i1, env.sk_this) match {

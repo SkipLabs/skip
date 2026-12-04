@@ -269,7 +269,10 @@ fun isRuntimeSubtype(
   sub: O.GTapply,
   super: O.GTapply,
 ): Bool {
-  mutabilityAllows(sub.mutability, super.mutability) &&
+  (mutabilityAllows(sub.mutability, super.mutability) ||
+    (sub.mutability == DeepFrozen() &&
+      super.mutability == Mutable() &&
+      (super.generic is O.ClosureBaseLazyGClass _))) &&
     isSubtype(context, converter, sub, super)
 }
 
@@ -311,6 +314,64 @@ fun isSubtype(
           isRuntimeSubtype(context, converter, b, a)
       | I.Vplus() -> isRuntimeSubtype(context, converter, a, b)
       | I.Vminus() -> isRuntimeSubtype(context, converter, b, a)
+      };
+      if (!ok) break false
+    } else {
+      true
+    }
+  }
+}
+
+// Exact sound mutability subtyping for runtime TypeSwitch tests:
+// DeepFrozen <: Readonly, Mutable <: Readonly, DeepFrozen <: DeepFrozen,
+// Mutable <: Mutable, Readonly <: Readonly. Unlike `mutabilityAllows` (which
+// permits Mutable/Readonly -> DeepFrozen for layout/vtable compatibility),
+// runtime type tests must never allow a mutable or readonly type argument to
+// match a frozen type argument (or vice versa in contravariant position).
+fun typeSwitchMutabilityAllows(sub: Mutability, super: Mutability): Bool {
+  (sub, super) match {
+  | (_, Readonly())
+  | (DeepFrozen(), DeepFrozen())
+  | (Mutable(), Mutable()) ->
+    true
+  | _ -> false
+  }
+}
+
+fun isTypeSwitchArgSubtype(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  sub: O.GTapply,
+  super: O.GTapply,
+): Bool {
+  (typeSwitchMutabilityAllows(sub.mutability, super.mutability) ||
+    (sub.mutability == DeepFrozen() &&
+      super.mutability == Mutable() &&
+      (super.generic is O.ClosureBaseLazyGClass _))) &&
+    isTypeSwitchSubtype(context, converter, sub, super)
+}
+
+fun isTypeSwitchSubtype(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  sub: O.GTapply,
+  super: O.GTapply,
+): Bool {
+  extendsClosure(context, converter, sub).find(a ->
+    a.generic.name() == super.generic.name()
+  ) match {
+  | None() -> false
+  | Some(ancestor) ->
+    gclass = converter.getGClass(context, super.generic, FileRange.builtin);
+    for (i => variance in gclass.variances) {
+      a = asApply(ancestor.targs[i]);
+      b = asApply(super.targs[i]);
+      ok = variance match {
+      | I.Vnone() ->
+        isTypeSwitchArgSubtype(context, converter, a, b) &&
+          isTypeSwitchArgSubtype(context, converter, b, a)
+      | I.Vplus() -> isTypeSwitchArgSubtype(context, converter, a, b)
+      | I.Vminus() -> isTypeSwitchArgSubtype(context, converter, b, a)
       };
       if (!ok) break false
     } else {

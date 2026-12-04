@@ -972,7 +972,7 @@ fun match_pattern(o: mutable BufferedPrinter.Out, x: N.Pattern): void {
   x match {
   | (
     _,
-    N.Pat_type(N.Tid_object(name), Some(Positional(args)), _),
+    N.Pat_type(N.Tid_object(name, _), Some(Positional(args)), _),
   ) if (N.is_tuple_class(name)) ->
     o.out("(");
     array(match_pattern, o, args);
@@ -1011,7 +1011,14 @@ fun type_identifier(
   x: N.Type_identifier,
 ): void {
   x match {
-  | N.Tid_object(tn) -> name(o, tn)
+  | N.Tid_object(tn, targs) ->
+    name(o, tn);
+    if (!targs.isEmpty()) {
+      o.out("<");
+      array(type, o, targs);
+      o.out(">")
+    }
+  | N.Tid_tparam(_, tn) -> name(o, tn)
   | N.Tid_static(_, tn) -> name(o, tn)
   }
 }

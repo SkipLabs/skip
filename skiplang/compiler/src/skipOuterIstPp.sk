@@ -815,11 +815,14 @@ fun type_switch_branch(
 
 fun type_switch_case(
   o: mutable BufferedPrinter.Out,
-  tsc: (FileRange, O.TypeIdentifier),
+  tsc: (FileRange, O.TypeSwitchCase),
 ): void {
   (_, tc) = tsc;
   o.out("typecase ");
-  type_identifier(o, tc);
+  tc match {
+  | O.TSClass(tid) -> type_identifier(o, tid)
+  | O.TSType(ty) -> type(o, ty)
+  };
   o.out(": ")
 }
 

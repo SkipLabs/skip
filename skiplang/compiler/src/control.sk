@@ -122,7 +122,7 @@ private fun optimizeSwitch<T: Equality & Hashable>(
 // the given TypeSwitch.
 fun findTypeSwitchSuccessor(
   sc: SClass,
-  cases: Array<GClassName>,
+  cases: Array<TypeSwitchCase>,
   env: readonly ClassLookupEnv,
   classReader: ?mutable ClassInputs.Reader = None(),
 ): Int {
@@ -133,11 +133,18 @@ fun findTypeSwitchSuccessor(
 
   case = -1;
   if (
-    cases.any(gclass -> {
+    cases.any(c -> {
       !case = case + 1;
-      sc.supertypes.any(super -> {
-        gclass == ClassInputs.getSClass(env, super, classReader).gclassName
-      })
+      c match {
+      | TSClass(gclass) ->
+        sc.supertypes.any(super -> {
+          gclass == ClassInputs.getSClass(env, super, classReader).gclassName
+        })
+      | TSType(targetId, excluded) ->
+        (sc.id == targetId || sc.supertypes.contains(targetId)) &&
+          !excluded.contains(sc.id)
+      | TSNever() -> false
+      }
     })
   ) {
     // Found a match. Add 1 to skip default (successor 0).
@@ -150,7 +157,7 @@ fun findTypeSwitchSuccessor(
 
 fun trackedFindTypeSwitchSuccessor(
   sc: SClass,
-  cases: Array<GClassName>,
+  cases: Array<TypeSwitchCase>,
   env: mutable TrackedClassLookupEnv,
 ): Int {
   invariant(
@@ -160,11 +167,18 @@ fun trackedFindTypeSwitchSuccessor(
 
   case = -1;
   if (
-    cases.any(gclass -> {
+    cases.any(c -> {
       !case = case + 1;
-      sc.supertypes.any(super -> {
-        gclass == env.getSClass(super).gclassName
-      })
+      c match {
+      | TSClass(gclass) ->
+        sc.supertypes.any(super -> {
+          gclass == env.getSClass(super).gclassName
+        })
+      | TSType(targetId, excluded) ->
+        (sc.id == targetId || sc.supertypes.contains(targetId)) &&
+          !excluded.contains(sc.id)
+      | TSNever() -> false
+      }
     })
   ) {
     // Found a match. Add 1 to skip default (successor 0).
@@ -609,7 +623,9 @@ mutable class .Control{
     live = Array::mfill(peep.successors.size(), false);
     pos.invariant(live.size() == peep.cases.size() + 1, "Size mismatch");
 
-    // For speed only process each generic concrete class once.
+    // For speed only process each generic concrete class once when no case
+    // distinguishes generic type arguments.
+    hasSpecializedCase = peep.cases.any(c -> c is TSType _);
     genericsSeen = mutable UnorderedSet[];
 
     // For every possible type of value we might witch on, identify
@@ -621,7 +637,7 @@ mutable class .Control{
       valueType,
       this.env,
       sc -> {
-        if (genericsSeen.maybeInsert(sc.gclassName)) {
+        if (hasSpecializedCase || genericsSeen.maybeInsert(sc.gclassName)) {
           succIndex = findTypeSwitchSuccessor(
             sc,
             peep.cases,

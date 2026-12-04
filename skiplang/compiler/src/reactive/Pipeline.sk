@@ -130,6 +130,7 @@ fun graph(
     classes,
     dispatch,
     devirtualized,
+    typeSwitchTargets,
   ) = ReactiveSpecialize.graph(
     context,
     roots,
@@ -137,7 +138,13 @@ fun graph(
     frontend.converter,
     hierarchy,
   );
-  layouts = ReactiveLayout.graph(context, config, classes, frontend.converter);
+  layouts = ReactiveLayout.graph(
+    context,
+    config,
+    classes,
+    frontend.converter,
+    typeSwitchTargets,
+  );
   bodies = ReactiveBodies.graph(
     context,
     instances,
