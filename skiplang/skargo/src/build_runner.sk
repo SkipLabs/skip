@@ -199,6 +199,9 @@ mutable class BuildRunner(
           // Default compiler flags can change without a source or profile edit.
           // Rebuild artifacts produced with the previous profile policy too.
           skc_profile_options(unit.profile),
+          // A one-shot build uses another backend: its artifacts are not
+          // interchangeable with the incremental ones.
+          this.bctx.build_config.one_shot,
           // Explicit options must invalidate artifacts even when every source
           // timestamp is unchanged. They are applied to every compiler command.
           this.bctx.build_config.skc_extra_options,
@@ -860,7 +863,10 @@ mutable class BuildRunner(
     unit: Unit,
     check: Bool,
   ): (mutable ProcessBuilder, Bool) {
-    profile_options = skc_profile_options(unit.profile);
+    one_shot = this.bctx.build_config.one_shot && !check;
+    profile_options = skc_profile_options(unit.profile).concat(
+      if (one_shot) skc_one_shot_options(unit.profile) else Array[],
+    );
     skc = this.bctx.target_data.skc.process(profile_options);
 
     skc.cwd(unit.pkg.root());
@@ -928,7 +934,7 @@ mutable class BuildRunner(
       skc.arg(dispatcher_path)
     };
 
-    if (!unit.target.is_build_script()) {
+    if (!unit.target.is_build_script() && !one_shot) {
       // A compiler database belongs to one compilation unit. Sharing it across
       // packages or targets replaces the cached source/config inputs each time
       // the next unit builds. The artifact hash includes target, architecture,
@@ -1344,6 +1350,16 @@ private fun skc_profile_options(profile: String): Array<String> {
   | "debug" | "dev" -> Array["-O0", "--no-inline", "--no-ipa"]
   | _ -> invariant_violation("unreachable")
   }
+}
+
+// The skc options of a one-shot build: the legacy backend, which owns one
+// live phase at a time and keeps no state between runs. Release also keeps
+// vtable data out of LLVM's function module so its reference graph does not
+// connect every generated function to every other function.
+private fun skc_one_shot_options(profile: String): Array<String> {
+  Array["--one-shot", "--no-incremental-backend"].concat(
+    if (profile == "release") Array["--split-support-module"] else Array[],
+  )
 }
 
 private fun hash_of(

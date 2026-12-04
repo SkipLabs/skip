@@ -12,6 +12,11 @@ class BuildConfig{
   requested_profile: String,
   export_dir: ?String,
   skc_extra_options: Array<String>,
+  // Compile without persistent compiler state, with skc's legacy one-shot
+  // backend, which frees each phase once the next one has its input. For
+  // builds whose state is never reused (bootstrap, CI) and must keep memory
+  // low.
+  one_shot: Bool = false,
 } uses Equality, Hashable
 
 class CompileOptions{
@@ -44,6 +49,7 @@ fun build_config{
   profile_opt: ?String,
   release: Bool,
   skc_extra_options: Array<String>,
+  one_shot: Bool = false,
 }: BuildConfig {
   BuildConfig{
     requested_arch => target_opt.map(t -> TargetTriple::fromString(t)),
@@ -52,6 +58,7 @@ fun build_config{
     ),
     export_dir => None(),
     skc_extra_options,
+    one_shot,
   };
 }
 
@@ -62,6 +69,7 @@ fun compile_options(args: Cli.ParseResults): CompileOptions {
     profile_opt => args.maybeGetString("profile"),
     release => args.getBool("release"),
     skc_extra_options => args.getArray("skcopt", Some(Array[])),
+    one_shot => args.getBool("one-shot", Some(false)),
   };
   filter = CompileFilter::from_raw_arguments(
     args.getBool("lib", Some(false)),
@@ -78,6 +86,10 @@ const kSkcOptArg: Cli.Arg = Cli.Arg::string("skcopt")
   .repeatable()
   .value_name("option")
   .about("Pass the given option to skc");
+
+const kOneShotArg: Cli.Arg = Cli.Arg::bool("one-shot").about(
+  "Compile without persistent compiler state, freeing memory phase by phase (uses skc's legacy backend)",
+);
 
 const kProfileArgs: Array<Cli.Arg> = Array[
   Cli.Arg::string("profile")
