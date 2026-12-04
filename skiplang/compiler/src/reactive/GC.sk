@@ -236,10 +236,13 @@ fun transform(
   // Stack objects reachable from each value: through casts and freezes
   // (from the inliner), and through the fields of other stack objects
   // (ReactiveEscape puts objects held by stack objects in the frame). A
-  // value that may point to a stack object is not a root itself.
+  // value is omitted from GC roots only when every target it can point to
+  // is a stack object (never `kNonLocal` or a heap `NewObject`).
   locals = ReactiveEscape.Locals::make(f);
   for ((v, targets) in locals.pointsTo.sets.items()) {
-    if (targets.any(t -> stackObjects.contains(t))) notRoots.insert(v)
+    if (!targets.isEmpty() && targets.all(t -> stackObjects.contains(t))) {
+      notRoots.insert(v)
+    }
   };
   isRoot = (v: Int) ->
     !notRoots.contains(v) && types.maybeGet(v).map(isGCPointer).default(false);
@@ -252,6 +255,11 @@ fun transform(
   safepoints = mutable Vector<Safepoint>[];
   for (b in f.blocks) {
     live = outs[b.id.id].clone();
+    b.terminator match {
+    | IR.Invoke(call, _, _) ->
+      for (v in definitionsOf(call)) _ = live.maybeRemove(v.id)
+    | _ -> void
+    };
     isCollectingInvoke = b.terminator match {
     | IR.Invoke(call, _, _) -> isLocalGC(call)
     | _ -> false

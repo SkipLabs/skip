@@ -18,9 +18,11 @@
  *    is split per function, so a function's collection only changes when its
  *    own amount does.
  *
- * As in the existing backend, natives allocate an unbounded amount when
- * marked @may_alloc and nothing otherwise; allocating intrinsics
- * (String::concat, Float::toString, array creation) are bounded.
+ * Mirrors `allocAmountFromAnnotations` in `src/optimize.sk`: external natives
+ * honor `@alloc("none")` / `@no_alloc` (Nothing), `@alloc("bounded")`
+ * (Bounded), and `@alloc("unbounded")` / `@may_alloc` / unannotated
+ * (Unbounded); allocating intrinsics (`String::concat`, `Float::toString`,
+ * array creation) are Bounded and other intrinsics are Nothing.
  */
 
 module alias IR = ReactiveIR;
@@ -182,12 +184,20 @@ fun loopBlocks(f: IR.Function): Array<Int> {
 fun summarize(f: IR.Function): Summary {
   id = f.id.toString();
   if (f.kind == IR.KNative() || f.blocks.isEmpty() || f.isIntrinsic()) {
-    fixed = if (hasAnnotation(f, "@may_alloc")) {
-      Unbounded()
-    } else if (f.isIntrinsic()) {
+    fixed = if (f.isIntrinsic()) {
       if (kAllocatingIntrinsics.contains(f.id.name)) Bounded() else Nothing()
     } else {
-      Nothing()
+      allocParams = getAnnotationParams(f.annotations, "@alloc", f.pos);
+      if (
+        annotationsContain(f.annotations, "@no_alloc", f.pos) ||
+        allocParams.any(param -> param == "none")
+      ) {
+        Nothing()
+      } else if (allocParams.any(param -> param == "bounded")) {
+        Bounded()
+      } else {
+        Unbounded()
+      }
     };
     return Summary(id, Some(fixed), Array[], Array[], Array[])
   };
