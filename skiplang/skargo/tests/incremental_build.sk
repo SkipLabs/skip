@@ -453,4 +453,59 @@ fun test_release_check_cache_survives_one_shot_build(): void {
   T.expectTrue(dependencyResult.success(), dependencyResult.stderr);
   T.expectEq(dependencyResult.stdout, "5");
 }
+// `--one-shot` compiles every unit with skc's legacy one-shot backend and no
+// persistent state, does not reuse incremental artifacts, and stays fresh.
+@test
+fun test_one_shot_build_keeps_no_state(): void {
+  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  | Some(executable) -> executable
+  | None() ->
+    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
+    Environ.current_exe()
+  };
+  root = Path.join(kManifestDir, "target/it-one-shot-build");
+  T.expectTrue(
+    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
+  );
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  write_file(
+    root + "/Skargo.toml",
+    `[package]\nname = "one-shot-probe"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n[[bin]]\nname = "probe"\nmain = "OneShotProbe.main"\n`,
+  );
+  write_file(
+    root + "/src/lib.sk",
+    "module OneShotProbe; untracked fun main(): void { print_raw(\"7\") } module end;\n",
+  );
+  first = build(skargo, root, false, Array["--release", "--one-shot"]);
+  commands = first.stderr
+    .split("\n")
+    .filter(line ->
+      line.contains("--export-function-as OneShotProbe.main=skip_main")
+    )
+    .collect(Array);
+  T.expectEq(commands.size(), 1, first.stderr);
+  T.expectTrue(commands[0].contains("--one-shot"), first.stderr);
+  T.expectTrue(commands[0].contains("--no-incremental-backend"), first.stderr);
+  T.expectTrue(commands[0].contains("--split-support-module"), first.stderr);
+  T.expectTrue(!first.stderr.contains("--init "), first.stderr);
+  T.expectTrue(!first.stderr.contains("--data "), first.stderr);
+  probe = System.popen{
+    args => Array[root + "/target/host/release/probe"],
+  }.fromSuccess();
+  T.expectTrue(probe.success(), probe.stderr);
+  T.expectEq(probe.stdout, "7");
+  same = build(skargo, root, false, Array["--release", "--one-shot"]);
+  T.expectTrue(
+    same.stderr.contains("Fresh: one-shot-probe") &&
+      !same.stderr.contains("Compiling: one-shot-probe"),
+    same.stderr,
+  );
+  incremental = build(skargo, root, false, Array["--release"]);
+  T.expectTrue(
+    incremental.stderr.contains("Compiling: one-shot-probe"),
+    incremental.stderr,
+  );
+  T.expectTrue(!incremental.stderr.contains("--one-shot"), incremental.stderr);
+  T.expectTrue(incremental.stderr.contains("--init "), incremental.stderr);
+}
 module end;
