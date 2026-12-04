@@ -350,6 +350,98 @@ private fun incrementalFrontendErrors(): void {
   T.expectTrue(removed.success(), removed.stderr);
 }
 
+// compile_cmd with SKC_STEP_SLICE_BYTES=1: every drain step of the reactive
+// pipeline stops at the next arrow boundary and is committed, so a failure
+// follows committed steps.
+private fun slicedCompileCmd(
+  files: readonly Sequence<String>,
+  output: String,
+): Array<String> {
+  Array["env", "SKARGO_BIN=skc", "SKC_STEP_SLICE_BYTES=1"].concat(
+    compile_cmd(files, output).drop(kSkcDispatch.size()),
+  )
+}
+
+// A failed invocation can commit some steps of the reactive pipeline to its
+// --data database. The next invocation on the same inputs must still relink
+// and still report the errors.
+private fun incrementalFailedSteps(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/input.sk";
+  output = dir + "/out";
+  data = dir + "/data";
+  extraObj = dir + "/extra.o";
+  extraObjBak = dir + "/extra.o.bak";
+  args = slicedCompileCmd(Array[source], output).concat(
+    Array["--link-args", extraObj],
+  );
+  run = (command: Array<String>) -> System.subprocess(command).fromSuccess();
+  program = (value: Int) -> `fun main(): void { print_string("${value}") }\n`;
+  writeSource = (contents, timestamp) -> {
+    FileSystem.writeTextFile(source, contents);
+    // FileCache uses second-resolution mtimes to discover edits.
+    touched = run(Array["touch", "-t", timestamp, source]);
+    T.expectTrue(touched.success(), touched.stderr);
+  };
+  try {
+    compiledObj = run(
+      Array["clang++", "-c", "-x", "c", "/dev/null", "-o", extraObj],
+    );
+    T.expectTrue(
+      compiledObj.success(),
+      "compile extra.o: " + compiledObj.stderr,
+    );
+    writeSource(program(1), "200001010000.01");
+    initial = run(args.concat(Array["--init", data]));
+    T.expectTrue(initial.success(), "Initial compile: " + initial.stderr);
+    T.expectEq(run(Array[output]).stdout, "1\n");
+
+    // The objects of the edit are committed, then linking fails because
+    // `extraObj` (passed via --link-args, not tracked in StaticLibsFile) is
+    // temporarily absent — fails even when running as root in CI.
+    writeSource(program(2), "200001010000.02");
+    T.expectTrue(run(Array["mv", extraObj, extraObjBak]).success(), "hide obj");
+    failedLink = run(args.concat(Array["--data", data]));
+    T.expectTrue(
+      run(Array["mv", extraObjBak, extraObj]).success(),
+      "restore obj",
+    );
+    T.expectFalse(failedLink.success(), "Link with missing extra object");
+    T.expectEq(run(Array[output]).stdout, "1\n");
+    // Unchanged inputs: the binary is stale, not up to date.
+    relinked = run(args.concat(Array["--data", data]));
+    T.expectTrue(relinked.success(), "Relink: " + relinked.stderr);
+    T.expectEq(run(Array[output]).stdout, "2\n");
+
+    // Typing errors: an unchanged retry must report them again.
+    writeSource(program(3) + "fun bad(): Int { \"bad\" }\n", "200001010000.03");
+    for (attempt in Array["first", "retried"]) {
+      failed = run(args.concat(Array["--data", data]));
+      T.expectEq(failed.exitcode(), 2, `${attempt} invalid compile`);
+      T.expectTrue(
+        failed.stderr.contains("incompatible"),
+        `${attempt} invalid compile: ${failed.stderr}`,
+      );
+      T.expectFalse(
+        failed.stderr.contains("Invariant violation"),
+        failed.stderr,
+      )
+    };
+    writeSource(program(3), "200001010000.04");
+    recovered = run(args.concat(Array["--data", data]));
+    T.expectTrue(recovered.success(), "Recovery compile: " + recovered.stderr);
+    T.expectEq(run(Array[output]).stdout, "3\n");
+  } catch {
+  | exn ->
+    _ = run(Array["rm", "-r", dir]);
+    throw exn
+  };
+  removed = run(Array["rm", "-r", dir]);
+  T.expectTrue(removed.success(), removed.stderr);
+}
+
 // The bounds pass (--bounds, default on) should remove the array bounds
 // check in a loop over Range(0, arr.size()). Compile a probe with the pass
 // enabled and with --no-bounds, and assert the emitted LLVM IR references
@@ -1955,6 +2047,7 @@ untracked fun main(): void {
         name => "frontend_errors",
         func => () ~> incrementalFrontendErrors(),
       },
+      T.Test{name => "failed_steps", func => () ~> incrementalFailedSteps()},
       T.Test{
         name => "bounds_pass_eliminates_check",
         func => () ~> boundsPassEliminatesCheck(),
