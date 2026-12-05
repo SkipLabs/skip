@@ -10,8 +10,8 @@
  * (getOrCreateGraph, as getOrInitializeBackend): registering it again would
  * create new mapper closures, which SKStore compares with the stored ones
  * before reusing each directory. Later invocations only build handles from
- * the directory names (Outputs::named) and write the inputs. Prints a
- * summary of each phase, then links the objects the graph compiled.
+ * the directory names (Outputs::named) and write the inputs. The last
+ * arrow of the graph verifies the functions and links the objects.
  */
 
 module ReactivePipeline;
@@ -176,7 +176,7 @@ fun graph(
     effects,
   );
   link = ReactiveLink.graph(context, emit.classChunks, emit.functionChunks);
-  Outputs(
+  outputs = Outputs(
     roots,
     templates,
     instances,
@@ -188,7 +188,28 @@ fun graph(
     collected,
     emit,
     link,
-  )
+  );
+  // The executable is an external side effect of the graph, as
+  // /backendEmit/: a failed verification or link fails its step, which is
+  // not committed, so the arrow stays pending for the next invocation.
+  // The latest time stack runs it after every other arrow.
+  linked = config.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    kLinkedDirName,
+    (context, _writer, _key, values) ~>
+      verifyAndLink(context, values.first.value, outputs)
+    ,
+  );
+  context.setDir(
+    context
+      .unsafeGetEagerDir(linked.dirName)
+      .withTimeStack(
+        SKStore.TimeStack::create(context, SKStore.Time(Int::max)),
+      ),
+  );
+  outputs
 }
 
 class StaticLibsFile(stamps: Array<(String, Int)>) extends SKStore.File
@@ -255,11 +276,11 @@ fun verifyAll(
   context: mutable SKStore.Context,
   outputs: Outputs,
 ): Array<String> {
-  known = mutable UnorderedSet<String>[];
+  known = mutable UnorderedSet<ReactiveIR.FunId>[];
   all = mutable Vector<ReactiveIR.Function>[];
   for ((_, files) in outputs.collected.items(context)) {
     for (file in files) {
-      known.insert(file.value.id.toString());
+      known.insert(file.value.id);
       all.push(file.value)
     }
   };
@@ -370,9 +391,39 @@ fun emitAndLink(
   )
 }
 
+// Verifies the functions of the graph, then emits or links them.
+fun verifyAndLink(
+  context: mutable SKStore.Context,
+  config: Config.Config,
+  outputs: Outputs,
+): void {
+  if (config.optConfig.verify) {
+    problems = verifyAll(context, outputs);
+    if (!problems.isEmpty()) {
+      shown = problems.slice(0, 30).join("\n  ");
+      throw SkipError.CompileFailureException{
+        message => `Reactive IR verification failed (${problems.size()} problem(s)):\n  ${shown}`,
+      }
+    }
+  };
+  if (config.stopAfterSpecialization) return void;
+  // The link reads the static libraries: relink when one changes.
+  _ = SKStore.EHandle(
+    SKStore.IID::keyType,
+    StaticLibsFile::type,
+    kStaticLibsDirName,
+  ).getArray(context, SKStore.IID(0));
+  emitAndLink(context, config, outputs)
+}
+
 const kConfigDirName: SKStore.DirName = ReactiveModel.dirName(
   "pipeline",
   "config",
+);
+
+const kLinkedDirName: SKStore.DirName = ReactiveModel.dirName(
+  "pipeline",
+  "linked",
 );
 
 const kStaticLibsDirName: SKStore.DirName = ReactiveModel.dirName(
@@ -437,11 +488,7 @@ fun ensureBackend(
   }
 }
 
-fun compile(
-  context: mutable SKStore.Context,
-  config: Config.Config,
-  debugStore: Bool,
-): void {
+fun checkSupported(config: Config.Config): void {
   if (config.asan) {
     throw SkipError.CompileFailureException{
       message => "--asan is not supported by the reactive backend; pass --no-incremental-backend.\n",
@@ -451,93 +498,154 @@ fun compile(
     throw SkipError.CompileFailureException{
       message => "--sample-rate is not supported by the reactive backend; pass --no-incremental-backend.\n",
     }
-  };
-  context.!debugMode = debugStore;
-  context.!newDirs = SortedSet[];
+  }
+}
+
+// SKC_FULLY_TRACE: time since `start` and obstack size after each step.
+fun trace(start: Int, step: String): void {
+  if (Environ.varOpt("SKC_FULLY_TRACE").isSome()) {
+    print_error(
+      `[fully] ${step}: ${(Time.time_ns() - start) /
+        1000000} ms, obstack ${SKStore.obstackAllocatedBytes() / 1048576} MB\n`,
+    )
+  }
+}
+
+// Registers the frontend graph and writes the source inputs.
+fun begin(context: mutable SKStore.Context, config: Config.Config): void {
+  checkSupported(config);
   context.removeGlobal("ERRORS");
-  // SKC_FULLY_TRACE: time and obstack size after each step.
-  traced = Environ.varOpt("SKC_FULLY_TRACE").isSome();
-  start = Time.time_ns();
-  trace = (step: String) ->
-    if (traced) {
-      print_error(
-        `[fully] ${step}: ${(Time.time_ns() - start) /
-          1000000} ms, obstack ${SKStore.obstackAllocatedBytes() /
-          1048576} MB\n`,
-      )
-    };
-  frontend = ensureFrontend(context, config.allowModulePrivateAccess);
-  trace("frontend-graph");
-  startTick = context.getTick();
+  _ = ensureFrontend(context, config.allowModulePrivateAccess);
   // As getOrInitializeBackend: package environment directories may be new.
   FileCache.scaffoldPackageEnvDirs(context);
-  runCompilerPhase("next/read_files", () -> writeSourceInputs(context, config));
-  hasBackend = context.unsafeMaybeGetEagerDir(kConfigDirName).isSome();
-  outputsOpt: ?Outputs = try {
-    // Drain the frontend first (only holding /reactive/ arrows when a backend
-    // graph already exists in this DB) and report any parse/naming/typing
-    // errors before specialization or GIR conversion runs.
-    runCompilerPhase("next/frontend", () ->
-      if (hasBackend) {
-        updateWithCollect(context, dirName ~>
-          !dirName.toString().startsWith("/reactive/")
-        )
-      } else {
-        updateWithCollect(context)
-      }
-    );
-    ReleaseBuild.throwErrors(context);
-    if (config.check) {
-      None()
-    } else if (config.emit == "sklib") {
-      compile_sklib(context, config);
-      trace("sklib");
-      None()
-    } else {
-      outputs = ensureBackend(context, frontend);
-      trace("graph");
-      writeBackendInputs(context, config);
-      ReactiveLink.writeInputs(context, outputs.link, config);
-      trace("inputs");
-      runCompilerPhase("next/update", () -> updateWithCollect(context));
-      trace("update");
-      ReleaseBuild.throwErrors(context);
-      Some(outputs)
-    }
+  runCompilerPhase("next/read_files", () -> writeSourceInputs(context, config))
+}
+
+fun hasErrors(context: mutable SKStore.Context): Bool {
+  context.getGlobal("ERRORS") match {
+  | Some(file) -> !SkipError.ErrorsFile::type(file).value.isEmpty()
+  | None() -> false
+  }
+}
+
+// The frontend drain only holds /reactive/ arrows when a backend graph already
+// exists in this DB, so parse/naming/typing errors are reported before
+// specialization or GIR conversion runs.
+fun frontendEligible(
+  context: mutable SKStore.Context,
+): SKStore.DirName ~> Bool {
+  if (context.unsafeMaybeGetEagerDir(kConfigDirName).isSome()) {
+    dirName ~> !dirName.toString().startsWith("/reactive/")
+  } else {
+    _ ~> true
+  }
+}
+
+// Reports the errors a drain recorded or raised.
+fun rendering<T>(context: mutable SKStore.Context, f: () -> T): T {
+  try {
+    f()
   } catch {
   | err @ SkipError.SkipErrorException _ ->
     SkipError.throwRenderedErrors(context, Array[err])
   | exn -> throw exn
-  };
-  outputs = outputsOpt match {
-  | None() -> return void
-  | Some(o) -> o
-  };
-  if (
-    !config.stopAfterSpecialization &&
-    upToDate(context, config, outputs, startTick)
-  ) {
-    return void
-  };
-  if (config.optConfig.verify) {
-    problems = verifyAll(context, outputs);
-    if (!problems.isEmpty()) {
-      shown = problems.slice(0, 30).join("\n  ");
-      throw SkipError.CompileFailureException{
-        message => `Reactive IR verification failed (${problems.size()} problem(s)):\n  ${shown}`,
-      }
+  }
+}
+
+// After the frontend drain: whether the invocation needs the backend
+// (--check and --emit=sklib stop here).
+fun frontendDone(
+  context: mutable SKStore.Context,
+  config: Config.Config,
+): Bool {
+  ReleaseBuild.throwErrors(context);
+  if (config.check) {
+    false
+  } else if (config.emit == "sklib") {
+    rendering(context, () -> compile_sklib(context, config));
+    false
+  } else {
+    true
+  }
+}
+
+fun startBackend(
+  context: mutable SKStore.Context,
+  config: Config.Config,
+): Outputs {
+  outputs = ensureBackend(
+    context,
+    ensureFrontend(context, config.allowModulePrivateAccess),
+  );
+  writeBackendInputs(context, config);
+  ReactiveLink.writeInputs(context, outputs.link, config);
+  if (outputMissing(config)) {
+    // The output is an external side effect: link again when it
+    // disappeared, as emissionOutputsMissing.
+    // SKStore casts the reader to TArrowKey<Key>.
+    key: SKStore.Key = SKStore.IID(0);
+    reader: SKStore.TArrowKey<SKStore.Key> = SKStore.TArrowKey::create{
+      parentName => kConfigDirName,
+      childName => kLinkedDirName,
+      key,
     };
-    trace("verify")
+    context.invalidateReader(reader)
   };
+  outputs
+}
+
+fun outputMissing(config: Config.Config): Bool {
+  !config.stopAfterSpecialization &&
+    !(config.no_link && config.emit != "llvm-ir") &&
+    !FileSystem.exists(config.output)
+}
+
+// After the backend drain, which verified and linked.
+fun finish(
+  context: mutable SKStore.Context,
+  outputs: Outputs,
+  start: Int,
+): void {
+  ReleaseBuild.throwErrors(context);
   // Counts, structural checks of every function and dumps: debugging
   // only, they read every function.
-  if (traced || Environ.varOpt("SKC_NEW_BACKEND_DUMP").isSome()) {
+  if (
+    Environ.varOpt("SKC_FULLY_TRACE").isSome() ||
+    Environ.varOpt("SKC_NEW_BACKEND_DUMP").isSome()
+  ) {
     printSummary(context, outputs);
-    trace("summary")
+    trace(start, "summary")
+  }
+}
+
+// Compiles in the current step of `context`, as one transaction: batch units
+// run in forked contexts that are never committed.
+fun compile(
+  context: mutable SKStore.Context,
+  config: Config.Config,
+  debugStore: Bool,
+): void {
+  start = Time.time_ns();
+  context.!debugMode = debugStore;
+  context.!newDirs = SortedSet[];
+  begin(context, config);
+  trace(start, "frontend-graph");
+  rendering(context, () ->
+    runCompilerPhase("next/frontend", () ->
+      updateWithCollect(context, frontendEligible(context))
+    )
+  );
+  if (!frontendDone(context, config)) {
+    trace(start, "frontend");
+    return void
   };
-  if (config.stopAfterSpecialization) return void;
-  emitAndLink(context, config, outputs);
-  trace("link")
+  outputs = startBackend(context, config);
+  trace(start, "inputs");
+  rendering(context, () ->
+    runCompilerPhase("next/update", () -> updateWithCollect(context))
+  );
+  trace(start, "update");
+  finish(context, outputs, start)
 }
 
 // Reclaim scratch pages between arrows by closing a fresh `withRegion` slice
@@ -595,54 +703,134 @@ fun updateWithCollect(
   }
 }
 
-// The executable does not need to be linked again: it exists, and neither
-// the objects nor the configuration changed in this invocation
-// (the output is an external side effect, as in emissionOutputsMissing).
-fun upToDate(
-  context: mutable SKStore.Context,
-  config: Config.Config,
-  outputs: Outputs,
-  startTick: SKStore.Tick,
-): Bool {
-  // Per key: a directory is set again on every write, even of equal values.
-  unchanged = name -> {
-    (reset, keys) = context.unsafeGetEagerDir(name).getChangesAfter(startTick);
-    !reset && keys.isEmpty()
-  };
-  ((config.no_link && config.emit != "llvm-ir") ||
-    FileSystem.exists(config.output)) &&
-    Array[
-      kConfigDirName,
-      kStaticLibsDirName,
-      outputs.link.config.dirName,
-      if (config.emit == "llvm-ir") {
-        outputs.link.texts.dirName
-      } else {
-        outputs.link.objects.dirName
-      },
-    ].all(unchanged)
-}
-
 fun printFailure(exn: Exception): void {
   msg = exn.getMessage();
   if (msg.endsWith("\n")) print_error(msg) else print_error(msg + "\n")
 }
 
-// Runs the pipeline in the global context, as runCompilerPipeline: the
-// work happens in the step itself, whose context the runtime commits (and
-// persists with --init/--data).
+const kStepKey: String = "REACTIVE_PIPELINE_STEP";
+const kBackendKey: String = "REACTIVE_PIPELINE_BACKEND";
+
+// Allocation after which a draining step stops at the next arrow boundary,
+// so its live results are committed and its scratch heap reclaimed
+// (SKC_STEP_SLICE_BYTES overrides it, for tests).
+fun stepSliceBytes(): Int {
+  Environ.varOpt("SKC_STEP_SLICE_BYTES").flatMap(s -> s.toIntOption()) match {
+  | Some(bytes) -> bytes
+  | None() -> 512 * 1024 * 1024
+  }
+}
+
+// Drains the `eligible` directories until the step allocated `sliceBytes`;
+// true once they are drained.
+fun advance(
+  context: mutable SKStore.Context,
+  eligible: SKStore.DirName ~> Bool,
+  sliceBytes: Int,
+): Bool {
+  memPhases = Environ.varOpt("SKC_MEM_PHASES").isSome();
+  startBytes = SKStore.obstackAllocatedBytes();
+  context.updateUntilBoundary(
+    _ ~> false,
+    dirName ~> {
+      bytes = SKStore.obstackAllocatedBytes();
+      if (memPhases) {
+        print_error(`[mem] ${dirName}: +${(bytes - startBytes) / 1024} KB\n`)
+      };
+      bytes - startBytes >= sliceBytes
+    },
+    eligible,
+  ) match {
+  | None()
+  | Some(true) ->
+    true
+  | Some(false) -> false
+  }
+}
+
+// One committed slice of a drain. Arrows record their errors in the ERRORS
+// global, which the next invocation clears: a slice that recorded errors
+// must not be committed, or its arrows would be up to date without errors.
+// It drains the rest in the same step instead, then reports every error.
+fun drainSlice(
+  context: mutable SKStore.Context,
+  eligible: SKStore.DirName ~> Bool,
+): Bool {
+  done = advance(context, eligible, stepSliceBytes());
+  if (hasErrors(context)) {
+    if (!done) _ = advance(context, eligible, Int::max);
+    ReleaseBuild.throwErrors(context)
+  };
+  done
+}
+
+fun needsBackend(context: mutable SKStore.Context): Bool {
+  context.getGlobal(kBackendKey) match {
+  | Some(SKStore.BoolFile(value)) -> value
+  | _ -> false
+  }
+}
+
+// Runs the pipeline in the global context, as runCompilerPipeline: each step
+// is committed (and persisted with --init/--data) before the next, so the
+// heap only holds the persisted context and the current step's allocations.
 fun run(config: Config.Config, debugStore: Bool): void {
   ensureCompatibleLLVMVersion();
-  SKStore.runWithGc(SKStore.Context::create{}, context ~> {
-    try {
-      compile(context, config, debugStore)
-    } catch {
-    | exn ->
+  start = Time.time_ns();
+  SKStore.runPipeline(
+    SKStore.Context::create{},
+    kStepKey,
+    Array[
+      context ~> {
+        begin(context, config);
+        trace(start, "frontend-graph");
+        true
+      },
+      context ~> {
+        done = rendering(context, () ->
+          runCompilerPhase("next/frontend", () ->
+            drainSlice(context, frontendEligible(context))
+          )
+        );
+        if (done) {
+          context.setGlobal(
+            kBackendKey,
+            SKStore.BoolFile(frontendDone(context, config)),
+          );
+          trace(start, "frontend")
+        };
+        done
+      },
+      context ~> {
+        if (needsBackend(context)) {
+          _ = startBackend(context, config);
+          trace(start, "inputs")
+        };
+        true
+      },
+      context ~> {
+        if (!needsBackend(context)) return true;
+        done = rendering(context, () ->
+          runCompilerPhase("next/update", () -> drainSlice(context, _ ~> true))
+        );
+        if (done) trace(start, "update");
+        done
+      },
+      context ~> {
+        if (needsBackend(context)) finish(context, Outputs::named(), start);
+        true
+      },
+    ],
+    (context, step) ~> {
+      context.!debugMode = debugStore;
+      if (step == 0) context.!newDirs = SortedSet[]
+    },
+    context ~> context.removeGlobal(kBackendKey),
+    exn ~> {
       printFailure(exn);
       skipExit(2)
-    };
-    SKStore.CStop(None())
-  })
+    },
+  )
 }
 
 // Compile many units in one process (mirrors compile_batch in compile.sk):

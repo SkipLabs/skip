@@ -171,8 +171,12 @@ private fun immediateDominators(
 }
 
 // Returns the problems found in `f`; `known` holds every function id of the
-// program.
-fun check(f: IR.Function, known: readonly UnorderedSet<String>): Array<String> {
+// program. Locations are only rendered for problems: rendering every
+// instruction would allocate a text copy of the whole program.
+fun check(
+  f: IR.Function,
+  known: readonly UnorderedSet<IR.FunId>,
+): Array<String> {
   errors = mutable Vector<String>[];
   blockIndex = mutable UnorderedMap<Int, Int>[];
   for ((bi, b) in f.blocks.items()) {
@@ -229,50 +233,66 @@ fun check(f: IR.Function, known: readonly UnorderedSet<String>): Array<String> {
     while (cur != defB && cur != 0) !cur = idom[cur];
     cur == defB
   };
-  checkUse = (v: IR.ValueId, useB: Int, useIdx: Int, where: String) -> {
+  // The instruction at `idx` of block `bi`, or its terminator past the end.
+  where = (bi: Int, idx: Int) -> {
+    b = f.blocks[bi];
+    if (idx < b.instrs.size()) `${b.id}: ${b.instrs[idx]}` else {
+      `${b.id}: ${b.terminator}`
+    }
+  };
+  checkUse = (v: IR.ValueId, useB: Int, useIdx: Int) -> {
     defLoc.maybeGet(v.id) match {
-    | None() -> errors.push(`${f.id}: ${v} used in ${where} but never defined`)
+    | None() ->
+      errors.push(
+        `${f.id}: ${v} used in ${where(useB, useIdx)} but never defined`,
+      )
     | Some((defB, defIdx)) ->
       if (useB >= 0 && idom[useB] != -1) {
         ok = if (defB == useB) defIdx < useIdx else dominates(defB, useB);
         if (!ok) {
           errors.push(
-            `${f.id}: ${v} used in ${where} is not dominated by its definition`,
+            `${f.id}: ${v} used in ${where(
+              useB,
+              useIdx,
+            )} is not dominated by its definition`,
           )
         }
       }
     }
   };
   nSlots = f.gcSlots.size();
-  checkSlot = (slot: Int, where: String) -> {
+  checkSlot = (slot: Int, bi: Int, idx: Int) -> {
     if (slot < 0 || slot >= nSlots) {
       errors.push(
-        `${f.id}: GC slot ${slot} out of bounds (0..${nSlots}) in ${where}`,
+        `${f.id}: GC slot ${slot} out of bounds (0..${nSlots}) in ${where(
+          bi,
+          idx,
+        )}`,
       )
     }
   };
   checkCall = (i: IR.Instr) ->
     directCallee(i).each(callee -> {
-      if (!known.contains(callee.toString())) {
+      if (!known.contains(callee)) {
         errors.push(`${f.id}: calls unknown function ${callee}`)
       }
     });
   for ((bi, b) in f.blocks.items()) {
     for ((idx, i) in b.instrs.items()) {
-      where = `${b.id}: ${i}`;
-      for (v in usedValues(i)) checkUse(v, bi, idx, where);
+      for (v in usedValues(i)) checkUse(v, bi, idx);
       i match {
       | IR.Spill(slot, _)
       | IR.Reload(_, _, slot) ->
-        checkSlot(slot, where)
+        checkSlot(slot, bi, idx)
       | IR.GcCollect(_, slots, stackObjects, _, _) ->
-        for (slot in slots) checkSlot(slot, where);
+        for (slot in slots) checkSlot(slot, bi, idx);
         for (obj in stackObjects) {
           if (!stackObjectIds.contains(obj.id)) {
             errors.push(
-              `${
-                f.id
-              }: GC stack object ${obj} in ${where} is not a stack-allocated NewObject`,
+              `${f.id}: GC stack object ${obj} in ${where(
+                bi,
+                idx,
+              )} is not a stack-allocated NewObject`,
             )
           }
         }
@@ -280,9 +300,8 @@ fun check(f: IR.Function, known: readonly UnorderedSet<String>): Array<String> {
       };
       checkCall(i)
     };
-    termWhere = `${b.id}: ${b.terminator}`;
     for (v in terminatorValues(b.terminator)) {
-      checkUse(v, bi, b.instrs.size(), termWhere)
+      checkUse(v, bi, b.instrs.size())
     };
     b.terminator match {
     | IR.Invoke(call, normal, _) ->

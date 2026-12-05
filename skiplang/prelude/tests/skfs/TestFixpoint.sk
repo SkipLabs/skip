@@ -980,6 +980,68 @@ fun testBoolFixpointConjunctionsAndCycles(): void {
   )
 }
 
+// The cold build evaluates keys in regions of `collectThresholdBytes`: a
+// threshold of 1 byte gives every evaluation its own region, 0 none. Both
+// must publish the reference fixpoint and register the dependencies that
+// later updates follow.
+@test
+fun testBoolFixpointColdBuildRegions(): void {
+  formulas = mutable Map<Int, BoolFormulaFile>[];
+  for (i in Range(0, 200)) {
+    clauses = if (i % 10 == 0) {
+      Array[]
+    } else if (i % 3 == 0) {
+      // Conjunction of an earlier key and a later one.
+      Array[Array[i - 1, (i + 7) % 200]]
+    } else {
+      Array[Array[i - 1], Array[(i * 7) % 200]]
+    };
+    formulas.set(i, BoolFormulaFile(i % 40 == 0, clauses))
+  };
+  for (threshold in Array[0, 1, 4096]) {
+    ctx = SKStore.Context::mcreate{};
+    domain = ctx.mkdir(
+      SKStore.IID::keyType,
+      BoolFormulaFile::type,
+      SKStore.DirName::create("/bf_regions_dom/"),
+      formulas.items().map(p -> (SKStore.IID(p.i0), p.i1)).collect(Array),
+    );
+    fp = SKStore.FixpointDir::createBool(
+      SKStore.IID::keyType,
+      ctx,
+      domain,
+      SKStore.DirName::create("/bf_regions_out/"),
+      (c, k, isTrue) ~> {
+        // Scratch that a region reclaims.
+        scratch = Array::fillBy(64, i -> `${k.value}:${i}`);
+        f = domain.get(c, k);
+        !scratch.isEmpty() &&
+          (f.baseTrue ||
+            f.clauses.any(clause ->
+              clause.all(dep -> isTrue(SKStore.IID(dep)))
+            ))
+      },
+      false,
+      threshold,
+    );
+    T.expectEq(
+      snapshotBoolSet(ctx, fp),
+      referenceBoolFixpoint(formulas),
+      `cold build with threshold ${threshold}`,
+    );
+    // Seeding key 5 must follow the dependencies registered by the cold build.
+    seeded = formulas.clone();
+    seeded.set(5, BoolFormulaFile(true, Array[]));
+    domain.writeArray(ctx, SKStore.IID(5), Array[seeded[5]]);
+    ctx.update();
+    T.expectEq(
+      snapshotBoolSet(ctx, fp),
+      referenceBoolFixpoint(seeded),
+      `update after cold build with threshold ${threshold}`,
+    )
+  }
+}
+
 @test
 fun testBoolFixpointChainedAllocPattern(): void {
   // Mirrors BackendAlloc's two chained boolean fixpoints:
@@ -1498,6 +1560,153 @@ fun testFixpointEmptyToNonEmptyPerKeyReader(): void {
     70,
     "reader invalidated on bulkInitFixed",
   );
+}
+
+private fun snapshotFixpointOutputs(
+  ctx: readonly SKStore.Context,
+  out: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  joinOut: SKStore.EHandle<SKStore.FixpointJoinKey, SKStore.IntFile>,
+): (SortedMap<Int, Int>, SortedSet<String>) {
+  nodes = SortedMap<Int, Int>[];
+  for ((k, iter) in ctx
+    .unsafeGetEagerDir(out.dirName)
+    .unsafeGetFileIter(None())) {
+    iter.next().each(f ->
+      !nodes = nodes.set(
+        SKStore.IID::keyType(k).value,
+        SKStore.IntFile::type(f).value,
+      )
+    )
+  };
+  joins = SortedSet<String>[];
+  for ((k, iter) in ctx
+    .unsafeGetEagerDir(joinOut.dirName)
+    .unsafeGetFileIter(None())) {
+    iter.next().each(f ->
+      !joins = joins.set(`${k}=${SKStore.IntFile::type(f).value}`)
+    )
+  };
+  (nodes, joins)
+}
+
+// The cold build of `create*` expands batches of keys and join pairs in
+// regions of `collectThresholdBytes` (1 byte: one key or pair per region, 0:
+// no region), with more reachable keys than a batch holds and duplicate
+// edges. Every configuration must publish the same nodes and join payloads,
+// and register the dependencies that a later update follows.
+@test
+fun testFixpointColdBuildRegions(): void {
+  n = 5000;
+  graph = (cut: Bool) ~> {
+    rows = mutable Vector<(SKStore.IID, FPEdgesFile)>[];
+    for (i in Range(0, n)) {
+      edges = if (cut && i == 2500) Array[] else {
+        Array[(i + 1) % n, (i * 3) % n, (i + 1) % n]
+      };
+      joins = mutable Vector<(String, Bool)>[];
+      if (i % 50 == 0) joins.push(("G", true));
+      if (i % 70 == 0) joins.push(("G", false));
+      rows.push((SKStore.IID(i), FPEdgesFile(i, edges, joins.toArray())))
+    };
+    rows.toArray()
+  };
+  joinResult = (left: SKStore.IID, right: SKStore.IID) ~> {
+    s = left.value + right.value;
+    if (s % 7 == 0) {
+      SKStore.FixpointJoinResult(
+        Array[SKStore.IID(n + s % 100)],
+        Array[SKStore.IntFile(left.value * 100000 + right.value)],
+      )
+    } else {
+      SKStore.FixpointJoinResult(Array[], Array[])
+    }
+  };
+  expected: ?(
+    (SortedMap<Int, Int>, SortedSet<String>),
+    (SortedMap<Int, Int>, SortedSet<String>),
+  ) = None();
+  for (threshold in Array[0, 1, 4096]) {
+    for (batched in Array[false, true]) {
+      ctx = SKStore.Context::mcreate{};
+      rootsDir = ctx.mkdir(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/fp-regions-roots/"),
+        Array[(SKStore.IID(0), SKStore.IntFile(0))],
+      );
+      graphDir = ctx.mkdir(
+        SKStore.IID::keyType,
+        FPEdgesFile::type,
+        SKStore.DirName::create("/fp-regions-graph/"),
+        graph(false),
+      );
+      (out, joinOut) = SKStore.FixpointDir::createWithJoinPayload(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.IntFile::type,
+        ctx,
+        rootsDir,
+        SKStore.DirName::create("/fp-regions-out/"),
+        (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+        (c, k) ~> {
+          // Scratch that a region reclaims.
+          scratch = Array::fillBy(16, i -> `${k.value}:${i}`);
+          graphDir.maybeGet(c, k) match {
+          | None() ->
+            SKStore.FixpointStep(
+              Array[SKStore.IntFile(-scratch.size())],
+              Array[],
+            )
+          | Some(node) ->
+            SKStore.FixpointStep(
+              Array[SKStore.IntFile(node.val)],
+              node.edges.map(e -> SKStore.IID(e)),
+              node.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+            )
+          }
+        },
+        (_c, _group, left, right) ~> joinResult(left, right),
+        threshold,
+        !batched,
+        if (batched) {
+          Some((_c, pairs) ~> {
+            res = mutable Vector<
+              (Int, SKStore.FixpointJoinResult<SKStore.IID, SKStore.IntFile>),
+            >[];
+            for ((idx, triple) in pairs.items()) {
+              (_, left, right) = triple;
+              r = joinResult(left, right);
+              if (!r.edges.isEmpty()) res.push((idx, r))
+            };
+            res.toArray()
+          })
+        } else {
+          None()
+        },
+      );
+      ctx.update();
+      cold = snapshotFixpointOutputs(ctx, out, joinOut);
+      T.expectTrue(
+        cold.i0.size() > 4096,
+        `more reachable keys than a batch (${cold.i0.size()})`,
+      );
+      T.expectFalse(cold.i1.isEmpty(), "join payloads published");
+      for ((i, row) in graph(true).items()) {
+        if (i == 2500) graphDir.writeArray(ctx, row.i0, Array[row.i1])
+      };
+      ctx.update();
+      updated = snapshotFixpointOutputs(ctx, out, joinOut);
+      expected match {
+      | None() -> !expected = Some((cold, updated))
+      | Some((expectedCold, expectedUpdated)) ->
+        label = `threshold ${threshold}, joinBatch ${batched}`;
+        T.expectEq(cold.i0, expectedCold.i0, `cold nodes: ${label}`);
+        T.expectEq(cold.i1, expectedCold.i1, `cold joins: ${label}`);
+        T.expectEq(updated.i0, expectedUpdated.i0, `updated nodes: ${label}`);
+        T.expectEq(updated.i1, expectedUpdated.i1, `updated joins: ${label}`)
+      }
+    }
+  }
 }
 
 // Covers `createWithJoinPayload` with `joinBatch`, `trackJoinReads = false`,
