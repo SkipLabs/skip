@@ -2383,6 +2383,7 @@ fun pattern(subst: SMap<A.Type_>, p: A.Pattern): A.Pattern {
           )
         };
         subst.maybeGet(id) match {
+        | None() -> A.Tid_object(tn, fixed_tyl)
         | Some((_, A.Tapply(tn2, tyl2))) -> A.Tid_object(tn2, tyl2)
         | Some((_, A.Tthis())) ->
           A.Tid_object(A.Tclass((n.i0, "this")), Array[])
@@ -2392,7 +2393,8 @@ fun pattern(subst: SMap<A.Type_>, p: A.Pattern): A.Pattern {
             pos,
             "Mutability modifiers are not allowed in class patterns",
           )
-        | _ -> A.Tid_object(tn, fixed_tyl)
+        | Some(_) ->
+          SkipError.error(pos, "Cannot match on non-class type in pattern")
         }
       | _ -> A.Tid_object(tn, fixed_tyl)
       }
