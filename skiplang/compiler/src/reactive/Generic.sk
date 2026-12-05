@@ -618,6 +618,16 @@ base class GTypedStmt{typ: GType} extends GStmt {
   | GZeroExtend{value: GInstr}
 }
 
+base class GTypeSwitchCase uses Hashable, Equality {
+  children =
+  | GCaseClass(name: GClassName)
+  | GCaseType(typ: GType)
+
+  fun prettyName(): String
+  | GCaseClass(name) -> name.idValue()
+  | GCaseType(typ) -> typ.toString()
+}
+
 // Stmts that are appear only as the last Stmt in a Block. They cannot
 // appear anywhere else, and a Block must always end with one of these.
 base class GTerminator{
@@ -631,7 +641,7 @@ base class GTerminator{
   | GLandingPad{}
   | GReturn{value: GInstr}
   | GThrow{exception: GInstr}
-  | GTypeSwitch{value: GInstr, cases: Array<GClassName>}
+  | GTypeSwitch{value: GInstr, cases: Array<GTypeSwitchCase>}
   | GUnreachable{why: String}
   | GYieldBreak{none: GInstr}
 }

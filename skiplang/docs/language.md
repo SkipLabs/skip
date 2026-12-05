@@ -389,14 +389,14 @@ fun summarize(t: Tree): String {
 | Literal | `void`, `true`, `42`, `-1`, `3.14`, `'a'`, `"hi"` | Matched by value. |
 | Constant | `MyConst`, `Mod.MyConst`, `Cls::K` | Uppercase constant name, matched by value equality. |
 | Tuple | `(a, (b, _))` | 2..10 elements. |
-| Constructor | `Some(x)`, `Node{left => l, right}`, `Mix(a){b}`, `Mix{b}(a)` | Named patterns may omit fields; shorthand `right` ≡ `right => right`. |
-| Type test wildcard | `MyClass _`, `Int _`, `#ThisClass _` | Matches type without destructuring fields. |
+| Constructor | `Some(x)`, `Box<Int>(x)`, `Node{left => l, right}`, `Mix(a){b}`, `Mix{b}(a)` | Named patterns may omit fields; shorthand `right` ≡ `right => right`. Explicit generic type arguments refine matched specializations with full variance. |
+| Type test wildcard | `MyClass _`, `Box<Int> _`, `Box<T> _`, `T _`, `this _`, `#ThisClass _` | Matches type without destructuring fields; supports specialized generics and type parameters (`T _`) with full variance subtyping. |
 | Or-pattern | `\| A(x) \| B(x) -> ...` | All alternatives must bind the same variables. |
 | Guard | `\| Some(x) if (x > 0) -> ...` | Parenthesized `if (cond)`. Excluded from exhaustiveness. |
 
-- **Restrictions**: cannot pattern-match on a `trait` or a type parameter.
-- **Exhaustiveness**: non-exhaustive `match` and `try ... catch` blocks, as well as redundant/unreachable arms, are compile errors (re-throw unmatched exceptions in `catch` with `| exn -> throw exn`).
-- **Postfix `is` / `as`**: `e is Some _` returns `Bool`; `e as Some _` narrows the type or throws `InvalidCast`. Variable bindings and `@` are forbidden inside `is`/`as` patterns, and a provably redundant `is` check is a compile error.
+- **Restrictions**: cannot pattern-match on a `trait`, cannot destructure fields on a bare type parameter (`T(x)` — use `T _`), cannot use `this _` in a non-`macro` `base class` or `trait` method, cannot narrow concrete `value class` type arguments in a pattern (destructure its fields instead; narrowing a `value class` via a type parameter `T _` resolves statically because value classes have no runtime vtable), and mutability remains strictly static (narrowing `readonly -> frozen/mutable` or `frozen <-> mutable` in generic/type-parameter patterns is a compile error; legacy `freeze(...)` is disabled in embedded mode and does not rewrite vtables).
+- **Exhaustiveness**: non-exhaustive `match` and `try ... catch` blocks, as well as redundant/unreachable arms (including variance-subsumed generic arms like `Box<Animal> _` before `Box<Dog> _`), are compile errors. Narrowing specialized/type-parameter patterns do not exhaust broader scrutinees (provide `| _ ->` or an unspecialized fallback).
+- **Postfix `is` / `as`**: `e is Some _`, `e is Box<Int> _`, `e is T _` return `Bool`; `e as Box<Int> _` / `e as T _` narrows the type or throws `InvalidCast`. Variable bindings and `@` are forbidden inside `is`/`as` patterns, and a provably redundant `is` check is a compile error.
 
 ---
 

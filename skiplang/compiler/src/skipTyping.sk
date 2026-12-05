@@ -4761,20 +4761,40 @@ fun pattern_(
     );
     ((env, acc2), (ty, pat))
   | N.Pat_type(tid, field_pats, _) ->
-    obj_name = obj_name_of_tid(tid);
-    ((env1, acc1), object_ty, castType, pos1, params) = object_pattern(
-      context,
-      next_id,
-      pos,
-      env,
-      acc,
-      pat_level,
-      ety,
-      obj_name,
-      field_pats,
-    );
-    pat_ = (pos1, TAst.Pat_type(type_identifier(tid), castType, params));
-    ((env1, acc1), (object_ty, pat_))
+    tid match {
+    | N.Tid_tparam(tparam_id, tparam_name) ->
+      (env1, acc1, object_ty, castType) = TUtils.instantiate_tparam_pattern(
+        context,
+        pos,
+        env,
+        acc,
+        ety,
+        tparam_id,
+        tparam_name,
+      );
+      pat_ = (pos, TAst.Pat_type(type_identifier(tid), castType, None()));
+      ((env1, acc1), (object_ty, pat_))
+    | _ ->
+      obj_name = obj_name_of_tid(tid);
+      explicit_targs = tid match {
+      | N.Tid_object(_, targs) -> targs
+      | _ -> Array[]
+      };
+      ((env1, acc1), object_ty, castType, pos1, params) = object_pattern(
+        context,
+        next_id,
+        pos,
+        env,
+        acc,
+        pat_level,
+        ety,
+        obj_name,
+        explicit_targs,
+        field_pats,
+      );
+      pat_ = (pos1, TAst.Pat_type(type_identifier(tid), castType, params));
+      ((env1, acc1), (object_ty, pat_))
+    }
   | N.Pat_as(pat, var_name) ->
     ((env1, acc1), pat1) = pattern(
       context,
@@ -4843,14 +4863,16 @@ fun pattern_(
 
 fun type_identifier(ti: N.Type_identifier): TAst.Type_identifier {
   ti match {
-  | N.Tid_object(n) -> TAst.Tid_object(n)
+  | N.Tid_object(n, targs) -> TAst.Tid_object(n, !targs.isEmpty())
+  | N.Tid_tparam(id, n) -> TAst.Tid_tparam(id, n)
   | N.Tid_static(x, y) -> TAst.Tid_static(x, y)
   }
 }
 
 fun obj_name_of_tid(x: N.Type_identifier): N.Name {
   x match {
-  | N.Tid_object(n) -> n
+  | N.Tid_object(n, _) -> n
+  | N.Tid_tparam(_, n) -> n
   | N.Tid_static(_, n) -> n
   }
 }
@@ -4991,6 +5013,7 @@ fun object_pattern(
   pat_level: Int,
   obj_ty: N.Type_,
   obj_name: N.Name,
+  explicit_targs: Array<N.Type_>,
   field_pats: ?Parameters<N.Pattern>,
 ): (
   (TUtils.Env, TUtils.Acc),
@@ -4999,19 +5022,30 @@ fun object_pattern(
   FileRange,
   ?Parameters<TAst.ParamPattern>,
 ) {
-  (
-    env1,
-    acc1,
-    (params_ty, object_ty, castType),
-  ) = TUtils.instantiate_pattern_object(
-    context,
-    next_id,
-    pos,
-    env,
-    acc,
-    obj_ty,
-    obj_name,
-  );
+  (env1, acc1, (params_ty, object_ty, castType)) = if (
+    explicit_targs.isEmpty()
+  ) {
+    TUtils.instantiate_pattern_object(
+      context,
+      next_id,
+      pos,
+      env,
+      acc,
+      obj_ty,
+      obj_name,
+    )
+  } else {
+    TUtils.instantiate_specialized_pattern_object(
+      context,
+      next_id,
+      pos,
+      env,
+      acc,
+      obj_ty,
+      obj_name,
+      explicit_targs,
+    )
+  };
   ((env2, acc2), field_pats1) = object_pattern_args(
     context,
     next_id,
@@ -5120,6 +5154,8 @@ fun check_pattern(
     )
   };
   x match {
+  | N.Pat_type(N.Tid_object(_, targs), _, _) if (!targs.isEmpty()) -> void
+  | N.Pat_type(N.Tid_tparam _, _, _) -> void
   | N.Pat_type _ -> check_concrete_pat_type(context, fr, env, acc, einfo.ty)
   | _ -> void
   }
@@ -5148,7 +5184,8 @@ fun check_no_existential_in_local(
   pat match {
   | (ty, (fr, TAst.Pat_type(tid, _castType, Some _))) ->
     cname = tid match {
-    | TAst.Tid_object((_, s)) -> s
+    | TAst.Tid_object((_, s), _) -> s
+    | TAst.Tid_tparam(_, (_, s)) -> s
     | TAst.Tid_static(((_, root), (_, id)), _) -> root + "::" + id
     };
     check_existential_binding_ty(

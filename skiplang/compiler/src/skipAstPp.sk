@@ -1169,7 +1169,11 @@ fun pattern(o: mutable BufferedPrinter.Out, x: SkipAst.Pattern): void {
       name(o, x1);
       o.out("::");
       name(o, y)
-    | SkipAst.Tid_object(obj_name) -> type_name(o, obj_name)
+    | SkipAst.Tid_object(obj_name, targs) ->
+      type_name(o, obj_name);
+      if (!targs.isEmpty()) {
+        type_list(o, targs)
+      }
     };
     obj_params match {
     | None() -> o.out(" _")

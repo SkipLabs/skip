@@ -19,22 +19,26 @@ fun validateTypeSwitchBranches(
 ): void {
   _ = branches.foldl(
     (
-      cases: SMap<(FileRange, O.TypeIdentifier)>,
+      cases: SMap<(FileRange, O.TypeSwitchCase)>,
       branch: O.TypeSwitchBranch,
     ) -> {
       branch.cases.foldl(
-        (cases, pos_tid) -> {
-          (pos, tid) = pos_tid;
-          tid_string = tid.name.id;
-          cases.maybeGet(tid_string) match {
-          | None() -> cases.set(tid_string, pos_tid)
-          | Some((conflict_pos, _conflict_tid)) ->
-            SkipError.internal_error2(
-              pos,
-              "Duplicate case in TypeSwitch",
-              conflict_pos,
-              "conflict",
-            )
+        (cases, pos_case) -> {
+          (pos, tsc) = pos_case;
+          tsc match {
+          | O.TSType _ -> cases
+          | O.TSClass(tid) ->
+            tid_string = tid.name.id;
+            cases.maybeGet(tid_string) match {
+            | None() -> cases.set(tid_string, pos_case)
+            | Some((conflict_pos, _conflict_case)) ->
+              SkipError.internal_error2(
+                pos,
+                "Duplicate case in TypeSwitch",
+                conflict_pos,
+                "conflict",
+              )
+            }
           }
         },
         cases,

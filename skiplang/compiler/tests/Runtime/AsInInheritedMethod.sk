@@ -1,0 +1,70 @@
+module Runtime_AsInInheritedMethod;
+
+base class BoxBase
+class TBox<+T>(value: T) extends BoxBase
+
+base class Root<T> {
+  fun typed(): Mid<T>;
+}
+
+base class Mid<T> extends Root<T> {
+  fun typed(): this;
+
+  fun unwrap(b: BoxBase): TBox<T> {
+    b as TBox<T> _
+  }
+
+  fun check(b: BoxBase): Bool {
+    b is TBox<T> _
+  }
+
+  fun matchIt(b: BoxBase): ?T {
+    b match {
+    | TBox<T>(v) -> Some(v)
+    | _ -> None()
+    }
+  }
+}
+
+class IntLeaf() extends Mid<Int> {
+  fun typed(): this {
+    this
+  }
+}
+
+base class Item
+class IntItem(v: Int) extends Item
+class StrItem(v: String) extends Item
+
+base class ItemMatcher<T: Item> {
+  fun self(): this;
+
+  fun isTarget(x: Item): Bool {
+    x is T _
+  }
+
+  fun asTarget(x: Item): T {
+    x as T _
+  }
+}
+
+class IntItemMatcher() extends ItemMatcher<IntItem> {
+  fun self(): this {
+    this
+  }
+}
+
+fun main(): void {
+  bi: BoxBase = TBox(42);
+  bs: BoxBase = TBox("hi");
+  leaf = IntLeaf();
+  print_string(
+    `${leaf.check(bi)},${leaf.check(bs)},${leaf.unwrap(bi).value},${leaf.matchIt(bi).default(-1)},${leaf.matchIt(bs).default(-1)}`,
+  );
+  ii: Item = IntItem(7);
+  si: Item = StrItem("x");
+  m = IntItemMatcher();
+  print_string(`${m.isTarget(ii)},${m.isTarget(si)},${m.asTarget(ii).v}`)
+}
+
+module end;

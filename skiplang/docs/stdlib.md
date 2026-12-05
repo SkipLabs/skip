@@ -87,11 +87,12 @@ fun parsePositiveSum(items: Array<String>): Result<Int, String> {
 | `Hashable` | — | Yes (`macro fun hash(): Int`) | Combines `#thisClassName.hash()` with `#forEachField`. **Not `readonly`**. |
 | `XXHashable` | — | Yes (`macro fun xxhash(): XXHash`) | Deterministic 64-bit hash (`XXHash(value: UInt64)` using `Orderable`, `Show`, `Hashable`, with `toInt()`, `toString()`, `toStringHex()`). Implemented for primitives, `Option`, `Array`, `Vector`, `Map` (order-independent), tuples. Module `XXHash64` exposes `xxHash64(data: UInt64, seed: UInt64 = UInt64::zero): UInt64`, `xxHash64String(data: String, seed: UInt64 = UInt64::zero): UInt64` (standard XXH64 in C), and `combine(seed: UInt64, value: UInt64): UInt64`. |
 | `Show` | `readonly fun toString(): String` | **No** | Required for string interpolation `` `${x}` `` and `print_string(x)`. |
-| `HasClassName` | — | Yes (`macro readonly fun getClassName(): String`) | Inherited by `Orderable` and `Exception`. |
+| `HasClassName` | — | Yes (`macro readonly fun getClassName(): String`) | Inherited by `Orderable` and `Exception`. Returns unspecialized class name. |
+| `HasTypeName` | — | Yes (`macro readonly fun getTypeName(): String`) | Uses `typeName<this>()` to return the canonical specialized type name (e.g. `"Box<Int>"`) via O(1) virtual dispatch. |
 | `IntoIterator<+T>` | `readonly fun iterator(): mutable Iterator<T>` | No | — |
 | `FromIterator<+T>` | `static fun createFromIterator<I: mutable Iterator<T>>(I): inst` | No | Enables `iter.collect(MyCollection)`. |
 
-There is no `Inspectable` trait: `inspect<T>(x: T): Inspect` is a compiler intrinsic that calls a class's `fun inspect(): Inspect` if defined, or auto-generates a structural representation.
+There is no `Inspectable` trait: `inspect<T>(x: T): Inspect` is a compiler intrinsic that calls a class's `fun inspect(): Inspect` if defined, or auto-generates a structural representation. Similarly, `typeName<T>(): String` is a specialization-time intrinsic returning the canonical specialized type name of `T` as a static `String` literal (`Class<C>` for a concrete class `C` normalizes to `"Concrete<C>"`, matching parametric calls).
 
 ```skip
 value class Point(x: Int, y: Int) uses Orderable, Hashable, Show {
