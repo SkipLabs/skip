@@ -2742,9 +2742,9 @@ mutable class Specializer{
       FlagOptionStyle()
     | Some(SentinelOptionStyle(path, ptr)) ->
       // Option<Option<T>> etc. where the inner Option used a sentinel.
-      // Use that same sentinel minus one to indicate a None() wrapping
-      // that value.
-      SentinelOptionStyle(dotJoin("valueIfSome.value", path), ptr - 1)
+      // Decrement by 2 so all sentinels (0, -2, -4, ...) remain even and
+      // never collide with odd 1-word tagged immediate pointers ((n << 1) | 1).
+      SentinelOptionStyle(dotJoin("valueIfSome.value", path), ptr - 2)
     | None() ->
       // Option<T> where T is not itself an Option.
       if (!info.kind.isValueClass()) {

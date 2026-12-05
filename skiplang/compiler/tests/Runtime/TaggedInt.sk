@@ -1,0 +1,244 @@
+module Runtime_TaggedInt;
+
+base class Val uses Equality, Hashable {
+  children =
+  | @tagged_int VInt(value: Int)
+  | VStr(s: String)
+  | VPair(a: Val, b: Val)
+
+  overridable fun objTag(): Int {
+    0
+  }
+
+  fun describe(): String
+  | VInt(n) -> `VInt(${n})`
+  | VStr(s) -> `VStr(${s})`
+  | VPair(a, b) -> `VPair(${a.describe()}, ${b.describe()})`
+  | VSub(x) -> `VSub(${x})`
+
+  fun ==(other: Val): Bool {
+    (this, other) match {
+    | (VInt(a), VInt(b)) -> a == b
+    | (VStr(a), VStr(b)) -> a == b
+    | (VPair(a1, b1), VPair(a2, b2)) -> a1 == a2 && b1 == b2
+    | (VSub(a), VSub(b)) -> a == b
+    | _ -> false
+    }
+  }
+
+  fun hash(): Int {
+    this match {
+    | VInt(n) -> n.hash()
+    | VStr(s) -> s.hash()
+    | VPair(a, b) -> Hashable.combine(a.hash(), b.hash())
+    | VSub(x) -> x.hash()
+    }
+  }
+}
+
+base class SubVal extends Val {
+  children =
+  | VSub(x: Int)
+
+  fun objTag(): Int {
+    42
+  }
+}
+
+@cpp_extern("SKIP_Unsafe_Ptr__toInt")
+@no_alloc
+native fun valToInt(v: Val): Int;
+
+@no_inline
+fun makeVInt(n: Int): Val {
+  VInt(n)
+}
+
+@no_inline
+fun makeVIntConcrete(n: Int): VInt {
+  VInt(n)
+}
+
+@no_inline
+fun extractVal(v: Val): Int {
+  v match {
+  | VInt(n) -> n
+  | VStr(s) -> s.length()
+  | VPair(a, b) -> extractVal(a) + extractVal(b)
+  | VSub(x) -> x * 10
+  }
+}
+
+@no_inline
+fun isSubVal(v: Val): Bool {
+  v match {
+  | SubVal _ -> true
+  | _ -> false
+  }
+}
+
+@no_inline
+fun checkTagBit(v: Val): Int {
+  valToInt(v).and(1)
+}
+
+@no_inline
+fun checkNativeEq(a: Val, b: Val): Bool {
+  native_eq(a, b) == 0
+}
+
+fun assertEq<T: Equality & Show>(label: String, actual: T, expected: T): void {
+  if (actual != expected) {
+    print_string(`FAIL ${label}: got ${actual}, expected ${expected}`);
+    exit(1)
+  }
+}
+
+@exptest
+fun main(): void {
+  maxTagged = (1.shl(62)) - 1;
+  minTagged = -1.shl(62);
+  overPos = 1.shl(62);
+  overNeg = (-1.shl(62)) - 1;
+
+  // 1. Boundary values & tag-bit verification
+  taggedNums = Array[0, 1, -1, 42, -42, 1000000, -1000000, maxTagged, minTagged];
+  for (n in taggedNums) {
+    v = makeVInt(n);
+    assertEq(`tagBit(${n})`, checkTagBit(v), 1);
+    assertEq(`extract(${n})`, extractVal(v), n);
+    assertEq(`objTag(${n})`, v.objTag(), 0);
+    assertEq(`describe(${n})`, v.describe(), `VInt(${n})`);
+    assertEq(`isSubVal(${n})`, isSubVal(v), false);
+    c = makeVIntConcrete(n);
+    assertEq(`concrete.value(${n})`, c.value, n);
+    c2 = c with {value => n + 1};
+    assertEq(`with(${n})`, c2.value, n + 1);
+  };
+
+  // 2. 64-bit overflow fallback
+  overflowNums = Array[overPos, overNeg, Int::max, Int::min, Int::max - 1, Int::min + 1];
+  for (n in overflowNums) {
+    v = makeVInt(n);
+    assertEq(`overflow tagBit(${n})`, checkTagBit(v), 0);
+    assertEq(`overflow extract(${n})`, extractVal(v), n);
+    assertEq(`overflow objTag(${n})`, v.objTag(), 0);
+    assertEq(`overflow describe(${n})`, v.describe(), `VInt(${n})`);
+    assertEq(`overflow isSubVal(${n})`, isSubVal(v), false);
+    c = makeVIntConcrete(n);
+    assertEq(`overflow concrete.value(${n})`, c.value, n);
+  };
+
+  // 3. Constant-folded construction
+  v0: Val = VInt(0);
+  vm1: Val = VInt(-1);
+  assertEq("const VInt(0) tagBit", checkTagBit(v0), 1);
+  assertEq("const VInt(-1) tagBit", checkTagBit(vm1), 1);
+  assertEq("const VInt(0)", extractVal(v0), 0);
+  assertEq("const VInt(-1)", extractVal(vm1), -1);
+
+  // 4. Virtual dispatch on Base
+  sub: Val = VSub(7);
+  assertEq("VSub objTag", sub.objTag(), 42);
+  assertEq("VSub isSubVal", isSubVal(sub), true);
+  assertEq("VStr objTag", (VStr("hi") : Val).objTag(), 0);
+
+  // 5. Option<Val> and nested Option<Option<Val>> (SentinelOption collision check)
+  optNone: ?Val = None();
+  optM1: ?Val = Some(makeVInt(-1));
+  opt0: ?Val = Some(makeVInt(0));
+  optMax: ?Val = Some(makeVInt(Int::max));
+  assertEq("Option None", optNone.isSome(), false);
+  assertEq("Option Some(-1)", optM1.isSome(), true);
+  assertEq("Option Some(-1) val", extractVal(optM1.fromSome()), -1);
+  assertEq("Option Some(0)", opt0.isSome(), true);
+  assertEq("Option Some(0) val", extractVal(opt0.fromSome()), 0);
+  assertEq("Option Some(Int::max)", optMax.isSome(), true);
+  assertEq("Option Some(Int::max) val", extractVal(optMax.fromSome()), Int::max);
+
+  noptNone: ??Val = None();
+  noptSomeNone: ??Val = Some(None());
+  noptSomeM1: ??Val = Some(Some(makeVInt(-1)));
+  noptSome0: ??Val = Some(Some(makeVInt(0)));
+  noptSomeM2: ??Val = Some(Some(makeVInt(-2)));
+  assertEq("??Val None", noptNone.isSome(), false);
+  assertEq("??Val Some(None) outer", noptSomeNone.isSome(), true);
+  assertEq("??Val Some(None) inner", noptSomeNone.fromSome().isSome(), false);
+  assertEq("??Val Some(Some(-1)) outer", noptSomeM1.isSome(), true);
+  assertEq("??Val Some(Some(-1)) inner", noptSomeM1.fromSome().isSome(), true);
+  assertEq("??Val Some(Some(-1)) val", extractVal(noptSomeM1.fromSome().fromSome()), -1);
+  assertEq("??Val Some(Some(0)) val", extractVal(noptSome0.fromSome().fromSome()), 0);
+  assertEq("??Val Some(Some(-2)) val", extractVal(noptSomeM2.fromSome().fromSome()), -2);
+
+  // 6. Array<Val> and Map<Val, Int>
+  arr = Array<Val>[
+    makeVInt(0),
+    makeVInt(-1),
+    makeVInt(maxTagged),
+    makeVInt(minTagged),
+    makeVInt(Int::max),
+    makeVInt(Int::min),
+    VStr("hello"),
+    VPair(makeVInt(-1), makeVInt(Int::max)),
+  ];
+  assertEq("arr.size", arr.size(), 8);
+  assertEq("arr[0]", extractVal(arr[0]), 0);
+  assertEq("arr[1]", extractVal(arr[1]), -1);
+  assertEq("arr[4]", extractVal(arr[4]), Int::max);
+  assertEq("arr[7]", arr[7].describe(), "VPair(VInt(-1), VInt(9223372036854775807))");
+
+  m = mutable Map<Val, Int>[];
+  for (i => v in arr) {
+    m.set(v, i);
+  };
+  assertEq("map[VInt(0)]", m[makeVInt(0)], 0);
+  assertEq("map[VInt(-1)]", m[makeVInt(-1)], 1);
+  assertEq("map[VInt(maxTagged)]", m[makeVInt(maxTagged)], 2);
+  assertEq("map[VInt(Int::max)]", m[makeVInt(Int::max)], 4);
+  assertEq("map[VStr]", m[VStr("hello")], 6);
+  assertEq("map[VPair]", m[VPair(makeVInt(-1), makeVInt(Int::max))], 7);
+
+  // 7. native_eq & hash
+  assertEq("native_eq tagged same", checkNativeEq(makeVInt(-1), makeVInt(-1)), true);
+  assertEq("native_eq tagged diff", checkNativeEq(makeVInt(-1), makeVInt(0)), false);
+  assertEq("native_eq tagged vs str", checkNativeEq(makeVInt(42), VStr("42")), false);
+  assertEq("native_eq overflow same", checkNativeEq(makeVInt(Int::max), makeVInt(Int::max)), true);
+  assertEq("native_eq overflow diff", checkNativeEq(makeVInt(Int::max), makeVInt(Int::min)), false);
+  assertEq("native_eq tagged vs overflow", checkNativeEq(makeVInt(0), makeVInt(Int::max)), false);
+  assertEq("native_eq pair same", checkNativeEq(VPair(makeVInt(-1), VStr("a")), VPair(makeVInt(-1), VStr("a"))), true);
+  assertEq("native_eq pair diff", checkNativeEq(VPair(makeVInt(-1), VStr("a")), VPair(makeVInt(1), VStr("a"))), false);
+
+  // 8. withRegionValue copying (including an int whose bit pattern lands inside the obstack address range)
+  copied = SKStore.withRegionValue(() ~> {
+    heapObj: Val = VStr("in_region");
+    fakeAddrInt = valToInt(heapObj).shr(1);
+    trapVal = makeVInt(fakeAddrInt);
+    assertEq("trapVal tagBit", checkTagBit(trapVal), 1);
+    VPair(trapVal, VPair(makeVInt(-1), VPair(makeVInt(Int::max), heapObj)))
+  });
+  copied match {
+  | VPair(VInt(_), VPair(VInt(m1), VPair(VInt(imax), VStr(s)))) ->
+    assertEq("region m1", m1, -1);
+    assertEq("region imax", imax, Int::max);
+    assertEq("region str", s, "in_region");
+  | _ ->
+    print_string("FAIL region match");
+    exit(1)
+  };
+
+  // 9. SKStore interning
+  interned = intern(
+    VPair(makeVInt(-1), VPair(makeVInt(0), VPair(makeVInt(Int::max), VStr("interned")))),
+  );
+  assertEq(
+    "interned describe",
+    interned.describe(),
+    "VPair(VInt(-1), VPair(VInt(0), VPair(VInt(9223372036854775807), VStr(interned))))",
+  );
+  assertEq("interned direct tagged", extractVal(intern(makeVInt(-1))), -1);
+  assertEq("interned direct overflow", extractVal(intern(makeVInt(Int::min))), Int::min);
+
+  print_raw("Pass\n")
+}
+
+module end;

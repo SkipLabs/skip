@@ -513,6 +513,8 @@ fun computeConstValues(
   })
 }
 
+class TaggedIntFile(cls: IR.ClassId) extends SKStore.File
+
 mutable class FunEmitter(
   context: mutable SKStore.Context,
   f: IR.Function,
@@ -521,6 +523,7 @@ mutable class FunEmitter(
   layouts: SKStore.EHandle<ReactiveModel.ClassKey, L.LayoutFile>,
   vtableSlots: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
   constValues: SKStore.EHandle<SKStore.SID, ConstValuesFile>,
+  taggedInts: SKStore.EHandle<SKStore.SID, TaggedIntFile>,
   cwd: String,
   mutable out: mutable T.Out = mutable T.Out(),
   meta: mutable T.Meta = mutable T.Meta(),
@@ -857,6 +860,110 @@ mutable class FunEmitter(
     T.sym(symbol)
   }
 
+  // Returns the unique @tagged_int concrete class in `cls`'s hierarchy, if any.
+  mutable fun taggedIntChild(cls: IR.ClassId): ?IR.ClassId {
+    entries = this.taggedInts.getArray(
+      this.context,
+      SKStore.SID(cls.genericName()),
+    );
+    if (entries.isEmpty()) {
+      None()
+    } else {
+      first = entries[0].cls;
+      for (i in Range(1, entries.size())) {
+        if (entries[i].cls != first) {
+          SkipError.error(
+            this.f.pos,
+            `Base class '${cls.genericName()}' cannot have multiple @tagged_int subclasses: '${first.genericName()}' and '${entries[
+              i
+            ].cls.genericName()}'`,
+          )
+        }
+      };
+      Some(first)
+    }
+  }
+
+  // Construct a @tagged_int value: if `argVal` fits in signed 63 bits
+  // (((n << 1) >> 1) == n), produce `inttoptr ((n << 1) | 1)` with zero heap
+  // allocation; otherwise fall back to a normal heap-allocated object.
+  mutable fun emitTaggedIntConstruct(
+    r: IR.ValueId,
+    ty: IR.Ty,
+    l: L.ClassLayout,
+    argVal: String,
+    constVal: ?Int,
+  ): void {
+    constVal match {
+    | Some(n) if (n.shl(1).shr(1) == n) ->
+      tagged = n.shl(1).or(1);
+      this.setAlias(r, ty, `inttoptr (i64 ${tagged} to ptr)`);
+      return void
+    | _ -> void
+    };
+    shl = this.fresh();
+    this.line(`${shl} = shl i64 ${argVal}, 1`);
+    ashr = this.fresh();
+    this.line(`${ashr} = ashr i64 ${shl}, 1`);
+    fits = this.fresh();
+    this.line(`${fits} = icmp eq i64 ${ashr}, ${argVal}`);
+    immLbl = this.freshLabel("tag.imm");
+    heapLbl = this.freshLabel("tag.heap");
+    doneLbl = this.freshLabel("tag.done");
+    this.line(`br i1 ${fits}, label %${immLbl}, label %${heapLbl}`);
+    this.label(immLbl);
+    taggedInt = this.fresh();
+    this.line(`${taggedInt} = or i64 ${shl}, 1`);
+    taggedPtr = this.fresh();
+    this.line(`${taggedPtr} = inttoptr i64 ${taggedInt} to ptr`);
+    this.line(`br label %${doneLbl}`);
+    this.label(heapLbl);
+    hdr = this.objHeaderSize();
+    mem = this.fresh();
+    this.allocObstack(mem, -1, L.roundUp(hdr + l.byteSize, this.ptrSize));
+    this.store("ptr", this.vtable(l.cls), mem, 0);
+    heapObj = this.fresh();
+    this.line(`${heapObj} = getelementptr inbounds i8, ptr ${mem}, i64 ${hdr}`);
+    this.store("i64", argVal, heapObj, l.slots[0].offset);
+    this.line(`br label %${doneLbl}`);
+    this.label(doneLbl);
+    dst = this.define(r, ty);
+    this.line(
+      `${dst} = phi ptr [ ${taggedPtr}, %${immLbl} ], [ ${heapObj}, %${heapLbl} ]`,
+    )
+  }
+
+  // Read the Int field of a @tagged_int value: if bit 0 is set, arithmetic
+  // right shift by 1; otherwise load field 0 from the heap fallback object.
+  mutable fun emitTaggedIntGetField(
+    r: IR.ValueId,
+    ty: IR.Ty,
+    objVal: String,
+    offset: Int,
+  ): void {
+    pi = this.fresh();
+    this.line(`${pi} = ptrtoint ptr ${objVal} to i64`);
+    isTag = this.fresh();
+    this.line(`${isTag} = trunc i64 ${pi} to i1`);
+    immLbl = this.freshLabel("gf.imm");
+    heapLbl = this.freshLabel("gf.heap");
+    doneLbl = this.freshLabel("gf.done");
+    this.line(`br i1 ${isTag}, label %${immLbl}, label %${heapLbl}`);
+    this.label(immLbl);
+    immVal = this.fresh();
+    this.line(`${immVal} = ashr i64 ${pi}, 1`);
+    this.line(`br label %${doneLbl}`);
+    this.label(heapLbl);
+    heapVal = this.fresh();
+    this.load(heapVal, llvmType(ty), objVal, offset);
+    this.line(`br label %${doneLbl}`);
+    this.label(doneLbl);
+    dst = this.define(r, ty);
+    this.line(
+      `${dst} = phi i64 [ ${immVal}, %${immLbl} ], [ ${heapVal}, %${heapLbl} ]`,
+    )
+  }
+
   // An object without fields, as a constant of the binary shared by every
   // use (the existing backend's static images): the runtime leaves static
   // objects alone (sk_is_static). Skip has no pointer-identity comparison on
@@ -978,7 +1085,9 @@ mutable class FunEmitter(
           if (!isPureIntrinsic) flush()
         | IR.NewObject(r, ty, _, false) ->
           l = this.layout(ty.cls);
-          if (!l.slots.isEmpty()) {
+          if (l.isTaggedInt) {
+            flush()
+          } else if (!l.slots.isEmpty()) {
             n = L.roundUp(this.objHeaderSize() + l.byteSize, this.ptrSize);
             if (n < kLimit) {
               if (size + n >= kLimit) flush();
@@ -1726,14 +1835,42 @@ mutable class FunEmitter(
       (T.sym(sig.symbol), sig.returns)
     | IR.Virtual(method, targs) ->
       selector = ReactiveModel.selector(method, targs);
-      vt = this.fresh();
-      this.line(
-        `${vt} = getelementptr inbounds i8, ptr ${this.v(
-          args[0],
-        )}, i64 ${-this.objHeaderSize()}`,
-      );
-      vtable = this.fresh();
-      this.line(`${vtable} = load ptr, ptr ${vt}, align ${this.ptrSize}`);
+      recvVal = this.v(args[0]);
+      vtable = this.taggedIntChild(this.irTy(args[0]).cls) match {
+      | Some(tc) ->
+        pi = this.fresh();
+        this.line(`${pi} = ptrtoint ptr ${recvVal} to i64`);
+        isTag = this.fresh();
+        this.line(`${isTag} = trunc i64 ${pi} to i1`);
+        immLbl = this.freshLabel("vtag.imm");
+        heapLbl = this.freshLabel("vtag.heap");
+        mergeLbl = this.freshLabel("vtag.merge");
+        this.line(`br i1 ${isTag}, label %${immLbl}, label %${heapLbl}`);
+        this.label(immLbl);
+        this.line(`br label %${mergeLbl}`);
+        this.label(heapLbl);
+        vt = this.fresh();
+        this.line(
+          `${vt} = getelementptr inbounds i8, ptr ${recvVal}, i64 ${-this.objHeaderSize()}`,
+        );
+        vtHeap = this.fresh();
+        this.line(`${vtHeap} = load ptr, ptr ${vt}, align ${this.ptrSize}`);
+        this.line(`br label %${mergeLbl}`);
+        this.label(mergeLbl);
+        vtPhi = this.fresh();
+        this.line(
+          `${vtPhi} = phi ptr [ ${this.vtable(tc)}, %${immLbl} ], [ ${vtHeap}, %${heapLbl} ]`,
+        );
+        vtPhi
+      | None() ->
+        vt = this.fresh();
+        this.line(
+          `${vt} = getelementptr inbounds i8, ptr ${recvVal}, i64 ${-this.objHeaderSize()}`,
+        );
+        vtLoad = this.fresh();
+        this.line(`${vtLoad} = load ptr, ptr ${vt}, align ${this.ptrSize}`);
+        vtLoad
+      };
       fn = this.fresh();
       isClosureCall =
         selector == "call" &&
@@ -2339,6 +2476,16 @@ mutable class FunEmitter(
         this.setAlias(r, ty, this.staticObject(l));
         return void
       };
+      if (l.isTaggedInt) {
+        this.emitTaggedIntConstruct(
+          r,
+          ty,
+          l,
+          this.v(args[0]),
+          this.constInts.maybeGet(args[0].id),
+        );
+        return void
+      };
       mem = if (onStack) {
         this.ensureStackSlot(r, ty)
       } else {
@@ -2395,21 +2542,51 @@ mutable class FunEmitter(
         }
       }
     | IR.GetField(r, ty, obj, field) ->
-      s = this.layout(this.irTy(obj).cls).slot(field);
-      this.load(this.define(r, ty), llvmType(ty), this.v(obj), s.offset)
+      objCls = this.irTy(obj).cls;
+      objLayout = this.layout(objCls);
+      s = objLayout.slot(field);
+      isTaggedField =
+        objLayout.isTaggedInt ||
+        (this.taggedIntChild(objCls) match {
+        | Some(tc) ->
+          tl = this.layout(tc);
+          tl.slots.size() == 1 && tl.slots[0].path == field
+        | None() -> false
+        });
+      if (isTaggedField) {
+        this.emitTaggedIntGetField(r, ty, this.v(obj), s.offset)
+      } else {
+        this.load(this.define(r, ty), llvmType(ty), this.v(obj), s.offset)
+      }
     | IR.SetField(obj, field, value) ->
       s = this.layout(this.irTy(obj).cls).slot(field);
       this.store(this.ty(value), this.v(value), this.v(obj), s.offset)
     | IR.With(r, ty, obj, fields) ->
-      l = this.layout(this.irTy(obj).cls);
-      copy = this.define(r, ty);
-      this.line(
-        `${copy} = call ptr @SKIP_Obstack_shallowClone(${this.ptrIntTy()} 0, ptr ${this.v(
-          obj,
-        )})`,
-      );
-      for ((name, value) in fields) {
-        this.store(this.ty(value), this.v(value), copy, l.slot(name).offset)
+      objCls = this.irTy(obj).cls;
+      l = this.layout(objCls);
+      if (l.isTaggedInt) {
+        if (fields.isEmpty()) {
+          this.setAlias(r, ty, this.v(obj))
+        } else {
+          newVal = fields[0].i1;
+          this.emitTaggedIntConstruct(
+            r,
+            ty,
+            l,
+            this.v(newVal),
+            this.constInts.maybeGet(newVal.id),
+          )
+        }
+      } else {
+        copy = this.define(r, ty);
+        this.line(
+          `${copy} = call ptr @SKIP_Obstack_shallowClone(${this.ptrIntTy()} 0, ptr ${this.v(
+            obj,
+          )})`,
+        );
+        for ((name, value) in fields) {
+          this.store(this.ty(value), this.v(value), copy, l.slot(name).offset)
+        }
       }
     | IR.GetConst(r, ty, name, index) ->
       // If the constant's computeConst body reduces directly to a compile-time
@@ -2753,6 +2930,23 @@ mutable class FunEmitter(
       // to `sk_backend_has_ancestor`. Order between cases is preserved by
       // emitting a switch for each contiguous run of final cases.
       v = this.v(value);
+      this.taggedIntChild(this.irTy(value).cls).each(tc -> {
+        tl = this.layout(tc);
+        taggedTarget = "b" + targets[0].id;
+        for ((idx, clsSid) in classes.items()) {
+          if (tl.ancestors.contains(clsSid.id)) {
+            !taggedTarget = "b" + targets[idx + 1].id;
+            break void
+          }
+        };
+        pi = this.fresh();
+        this.line(`${pi} = ptrtoint ptr ${v} to i64`);
+        isTag = this.fresh();
+        this.line(`${isTag} = trunc i64 ${pi} to i1`);
+        heapLbl = this.freshLabel("ts.heap");
+        this.line(`br i1 ${isTag}, label %${taggedTarget}, label %${heapLbl}`);
+        this.label(heapLbl)
+      });
       hasFinal = isFinal.any(x -> x);
       classHash = if (hasFinal) {
         vtp = this.fresh();
@@ -3226,6 +3420,7 @@ fun computeFunctionChunk(
   layouts: SKStore.EHandle<ReactiveModel.ClassKey, L.LayoutFile>,
   vtableSlots: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
   constValues: SKStore.EHandle<SKStore.SID, ConstValuesFile>,
+  taggedInts: SKStore.EHandle<SKStore.SID, TaggedIntFile>,
   effects: SKStore.EHandle<SKStore.SID, ReactiveEffects.EffectFile>,
 ): void {
   f = values.first.value;
@@ -3240,6 +3435,7 @@ fun computeFunctionChunk(
     layouts,
     vtableSlots,
     constValues,
+    taggedInts,
     conf.cwd.toString(),
   );
   e.!debugInfo = emitDebugInfo(conf);
@@ -3603,6 +3799,20 @@ fun graph(
     ReactiveModel.dirName("emit", "constValues"),
     computeConstValues,
   );
+  taggedInts = layouts.map(
+    SKStore.SID::keyType,
+    TaggedIntFile::type,
+    context,
+    ReactiveModel.dirName("emit", "taggedInts"),
+    (_context, writer, _key, values) ~> {
+      l = values.first.value;
+      if (l.isTaggedInt) {
+        for (anc in l.ancestors) {
+          writer.set(SKStore.SID(anc), TaggedIntFile(l.cls))
+        }
+      }
+    },
+  );
   functionChunks = functions.map(
     ReactiveModel.InstanceKey::keyType,
     T.ChunkFile::type,
@@ -3619,6 +3829,7 @@ fun graph(
         layouts,
         vtableSlots,
         constValues,
+        taggedInts,
         effects,
       )
     ,

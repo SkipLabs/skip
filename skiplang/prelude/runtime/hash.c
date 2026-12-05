@@ -21,7 +21,8 @@ static uint64_t sk_hash_string(char* obj) {
 }
 
 static uint64_t sk_hash_obj(sk_stack_t* st, char* obj) {
-  if (obj < (char*)64) {
+  if (obj < (char*)64 || sk_is_tagged_int(obj) ||
+      (uintptr_t)obj >= (uintptr_t)-64) {
     return (uint64_t)(uintptr_t)obj;
   }
 
@@ -128,7 +129,8 @@ static inline void sk_hash128_mix_word(sk_hash128_t* h, const void* p) {
 }
 
 static sk_hash128_t sk_hash_obj_128(sk_stack_t* st, char* obj) {
-  if (obj < (char*)64) {
+  if (obj < (char*)64 || sk_is_tagged_int(obj) ||
+      (uintptr_t)obj >= (uintptr_t)-64) {
     sk_hash128_t h = {SK_HASH_SEED, SK_HASH_SEED ^ sk_rapid_secret[2]};
     sk_hash128_mix_u64(&h, (uint64_t)(uintptr_t)obj);
     return h;

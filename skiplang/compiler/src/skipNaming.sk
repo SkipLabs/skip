@@ -397,6 +397,59 @@ fun check_class_rules(cla: N.Class_def): void {
       "@cpp_export classes must be final and may not extend any base classes",
     )
   };
+  if (annotationsContain(cla.annotations, "@tagged_int", cla.name.i0)) {
+    if (!(cla.kind is A.KClass()) || cla.value.isSome() || cla.native_.isSome()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int can only be applied to a final non-value, non-native class",
+      )
+    };
+    if (cla.mutable_.isSome()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int cannot be applied to a mutable class",
+      )
+    };
+    if (!cla.tparams.isEmpty()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int classes cannot have type parameters",
+      )
+    };
+    if (
+      annotationsContainParam(
+        cla.annotations,
+        "@cpp_export",
+        cla.name.i0,
+      ).isSome() ||
+      annotationsContainParam(
+        cla.annotations,
+        "@wasm_export",
+        cla.name.i0,
+      ).isSome()
+    ) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int cannot be combined with @cpp_export or @wasm_export",
+      )
+    };
+    cla.params match {
+    | N.HasParams(params) if (params.params.size() == 1) ->
+      params.params.each(param -> {
+        if (param.mutable_.isSome()) {
+          SkipError.error(
+            cla.name.i0,
+            "@tagged_int class field cannot be mutable",
+          )
+        }
+      })
+    | _ ->
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int class must have a single Int field",
+      )
+    }
+  };
   if (cla.value.isSome()) {
     cla.params match {
     | N.NoParams()

@@ -67,7 +67,7 @@ static char* SKIP_copy_obj(sk_stack_t* st, char* obj, sk_cell_t* large_page,
           size_t k = (size_t)__builtin_ctzll(bits);
           bits &= bits - 1;
           char* child = (char*)ohead[k];
-          if (child >= low && child < high) {
+          if (!sk_is_tagged_int(child) && child >= low && child < high) {
             copy_push(st, ohead + k, rhead + k);
           }
         }
@@ -83,7 +83,7 @@ static char* SKIP_copy_obj(sk_stack_t* st, char* obj, sk_cell_t* large_page,
             size_t k = w * 64 + (size_t)__builtin_ctzll(bits);
             bits &= bits - 1;
             char* child = (char*)ohead[k];
-            if (child >= low && child < high) {
+            if (!sk_is_tagged_int(child) && child >= low && child < high) {
               copy_push(st, ohead + k, rhead + k);
             }
           }
@@ -102,8 +102,8 @@ static char* SKIP_copy_string(char* obj, sk_cell_t* large_page) {
 }
 
 void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
-  if (obj == NULL) {
-    return NULL;
+  if (obj == NULL || sk_is_tagged_int(obj)) {
+    return obj;
   }
 
   sk_stack_t st_holder;
@@ -132,6 +132,9 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
   while (st->head > 0) {
     sk_value_t delayed = copy_pop(st);
     void* toCopy = *delayed.value;
+    if (sk_is_tagged_int(toCopy)) {
+      continue;
+    }
 
     size_t obstack_idx;
     if ((char*)toCopy >= c_low[0] && (char*)toCopy < c_high[0]) {

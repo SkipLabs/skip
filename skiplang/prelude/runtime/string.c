@@ -14,6 +14,9 @@
 /*****************************************************************************/
 
 uint32_t SKIP_is_string(char* obj) {
+  if (sk_is_tagged_int(obj)) {
+    return 0;
+  }
   void** vtable_ptr = container_of(obj, sk_class_inst_t, data)->vtable;
   return (uintptr_t)vtable_ptr & 0x2;
 }

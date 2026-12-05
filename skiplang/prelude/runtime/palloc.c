@@ -990,6 +990,9 @@ void sk_load_mapping(char* fileName) {
 int obstack_intervals_contains(void*);
 
 int sk_is_static(void* ptr) {
+  if (sk_is_tagged_int(ptr)) {
+    return 1;
+  }
   return !((char*)ginfo <= (char*)ptr && (char*)ptr < ginfo->end);
 }
 
