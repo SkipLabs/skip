@@ -279,12 +279,15 @@ fun stackAllocate(f: IR.Function): IR.Function {
   }
 }
 
-// Input: the configuration and the functions after CSE.
-// Output: the functions with their non-escaping objects in their frame.
+// Input: the configuration, the inlined functions, and the set of pure
+// functions from ReactiveCSE.
+// Output: the functions after CSE + stack allocation (fused to avoid
+// persisting an extra full copy of every function's IR between 1-to-1 passes).
 fun graph(
   context: mutable SKStore.Context,
   config: SKStore.EHandle<SKStore.IID, ConfigFile>,
   functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
+  pure: SKStore.EHandle<SKStore.SID, ReactiveCSE.PureFile>,
 ): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
   enabled = config.map(
     SKStore.IID::keyType,
@@ -306,7 +309,10 @@ fun graph(
         key,
         IR.FunctionFile(
           if (enabled.get(context, SKStore.IID(0)).value) {
-            stackAllocate(f)
+            reused = ReactiveCSE.eliminate(f, id ->
+              pure.maybeGet(context, SKStore.SID(id.toString())).isSome()
+            );
+            stackAllocate(reused)
           } else {
             f
           },

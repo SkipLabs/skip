@@ -177,6 +177,10 @@ fun check(
   f: IR.Function,
   known: readonly UnorderedSet<IR.FunId>,
 ): Array<String> {
+  checkWithLookup(f, callee -> known.contains(callee))
+}
+
+fun checkWithLookup(f: IR.Function, isKnown: IR.FunId -> Bool): Array<String> {
   errors = mutable Vector<String>[];
   blockIndex = mutable UnorderedMap<Int, Int>[];
   for ((bi, b) in f.blocks.items()) {
@@ -273,7 +277,7 @@ fun check(
   };
   checkCall = (i: IR.Instr) ->
     directCallee(i).each(callee -> {
-      if (!known.contains(callee)) {
+      if (!isKnown(callee)) {
         errors.push(`${f.id}: calls unknown function ${callee}`)
       }
     });

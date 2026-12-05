@@ -3215,7 +3215,9 @@ fun emitDebugInfo(conf: Config.Config): Bool {
   conf.debugInfo
 }
 
-// Operation: the chunk of one function.
+// Operation: the chunk of one function (runs ReactiveGC + optional IR
+// verification inline before emission so the GC-lowered IR does not need to be
+// persisted in its own SKStore directory).
 fun computeFunctionChunk(
   context: mutable SKStore.Context,
   writer: mutable SKStore.TWriter<ReactiveModel.InstanceKey, T.ChunkFile>,
@@ -3227,11 +3229,28 @@ fun computeFunctionChunk(
   vtableSlots: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
   constValues: SKStore.EHandle<SKStore.SID, ConstValuesFile>,
   effects: SKStore.EHandle<SKStore.SID, ReactiveEffects.EffectFile>,
+  amounts: SKStore.EHandle<SKStore.SID, ReactiveAlloc.AmountFile>,
 ): void {
-  f = values.first.value;
-  sig = sigs.get(context, SKStore.SID(f.id.toString())).value;
+  rawF = values.first.value;
+  sig = sigs.get(context, SKStore.SID(rawF.id.toString())).value;
   if (sig.kind == SExtern()) return void;
   conf = config.get(context, SKStore.IID(0)).value;
+  amount = amounts
+    .maybeGet(context, SKStore.SID(rawF.id.toString()))
+    .map(a -> a.value)
+    .default(ReactiveAlloc.Unbounded());
+  f = ReactiveGC.transform(rawF, amount, conf.autogc);
+  if (conf.optConfig.verify) {
+    problems = ReactiveVerify.checkWithLookup(f, callee ->
+      sigs.maybeGet(context, SKStore.SID(callee.toString())).isSome()
+    );
+    if (!problems.isEmpty()) {
+      shown = problems.slice(0, 30).join("\n  ");
+      throw SkipError.CompileFailureException{
+        message => `Reactive IR verification failed (${problems.size()} problem(s)):\n  ${shown}`,
+      }
+    }
+  };
   e = mutable FunEmitter(
     context,
     f,
@@ -3577,6 +3596,7 @@ fun graph(
   layouts: SKStore.EHandle<ReactiveModel.ClassKey, L.LayoutFile>,
   dispatch: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.DispatchFile>,
   effects: SKStore.EHandle<SKStore.SID, ReactiveEffects.EffectFile>,
+  amounts: SKStore.EHandle<SKStore.SID, ReactiveAlloc.AmountFile>,
 ): Outputs {
   sigs = functions.map(
     SKStore.SID::keyType,
@@ -3620,6 +3640,7 @@ fun graph(
         vtableSlots,
         constValues,
         effects,
+        amounts,
       )
     ,
   );
