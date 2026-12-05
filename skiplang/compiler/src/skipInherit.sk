@@ -1516,7 +1516,11 @@ fun replace_inst_pattern(cd: A.Class_def, p: A.Pattern): A.Pattern {
     p.i1 match {
     | A.Pat_const(ex) -> A.Pat_const(kex(ex))
     | A.Pat_type(tid, params_opt, complete) ->
-      A.Pat_type(tid, params_opt.map(params -> params.map(kpat)), complete)
+      tid1 = tid match {
+      | A.Tid_object(tn, tyl) -> A.Tid_object(tn, replace_inst_types(cd, tyl))
+      | A.Tid_static _ -> tid
+      };
+      A.Pat_type(tid1, params_opt.map(params -> params.map(kpat)), complete)
     | A.Pat_tuple(pats) -> A.Pat_tuple(pats.map(kpat))
     | A.Pat_as(pat, n) -> A.Pat_as(kpat(pat), n)
     | A.Pat_or(pats) -> A.Pat_or(pats.map(kpat))
@@ -2362,9 +2366,60 @@ fun parameter(subst: SMap<A.Type_>, param: A.Parameter): A.Parameter {
 /*****************************************************************************/
 /* Expressions. */
 /*****************************************************************************/
+fun pattern(subst: SMap<A.Type_>, p: A.Pattern): A.Pattern {
+  (pos, pat_) = p;
+  pat_1 = pat_ match {
+  | A.Pat_const(ex) -> A.Pat_const(expr(subst, ex))
+  | A.Pat_type(tid, params_opt, complete) ->
+    tid1 = tid match {
+    | A.Tid_object(tn, tyl) ->
+      fixed_tyl = tyl.map(ty -> type(subst, ty));
+      tn match {
+      | A.Tparam(n, id) ->
+        if (!fixed_tyl.isEmpty()) {
+          SkipError.error(
+            pos,
+            "A type parameter cannot be applied to type arguments",
+          )
+        };
+        subst.maybeGet(id) match {
+        | Some((_, A.Tapply(tn2, tyl2))) -> A.Tid_object(tn2, tyl2)
+        | Some((_, A.Tthis())) ->
+          A.Tid_object(A.Tclass((n.i0, "this")), Array[])
+        | Some((_, A.Tmutable _))
+        | Some((_, A.Treadonly _)) ->
+          SkipError.error(
+            pos,
+            "Mutability modifiers are not allowed in class patterns",
+          )
+        | _ -> A.Tid_object(tn, fixed_tyl)
+        }
+      | _ -> A.Tid_object(tn, fixed_tyl)
+      }
+    | A.Tid_static _ -> tid
+    };
+    A.Pat_type(
+      tid1,
+      params_opt.map(params -> params.map(pat -> pattern(subst, pat))),
+      complete,
+    )
+  | A.Pat_tuple(pats) -> A.Pat_tuple(pats.map(pat -> pattern(subst, pat)))
+  | A.Pat_as(pat, n) -> A.Pat_as(pattern(subst, pat), n)
+  | A.Pat_or(pats) -> A.Pat_or(pats.map(pat -> pattern(subst, pat)))
+  | A.Pat_var _
+  | A.Pat_literal _ ->
+    pat_
+  };
+  (pos, pat_1)
+}
+
 fun match_branch(subst: SMap<A.Type_>, p: A.Match_branch): A.Match_branch {
   (pat, maybe_guard, action) = p;
-  (pat, maybe_guard.map(ex -> expr(subst, ex)), expr(subst, action))
+  (
+    pattern(subst, pat),
+    maybe_guard.map(ex -> expr(subst, ex)),
+    expr(subst, action),
+  )
 }
 
 fun expr(subst: SMap<SkipAst.Type_>, e: SkipAst.Expr): SkipAst.Expr {
@@ -2386,6 +2441,30 @@ fun expr(subst: SMap<SkipAst.Type_>, e: SkipAst.Expr): SkipAst.Expr {
       | (pos, A.Cstr(n, tyl)) ->
         fixed_tyl = tyl.map(ty -> type(subst1, ty));
         (void, (pos, A.Cstr(n, fixed_tyl)))
+      | (pos, A.Is(e2, pat)) -> (void, (pos, A.Is(e2, pattern(subst1, pat))))
+      | (pos, A.As(e2, pat)) -> (void, (pos, A.As(e2, pattern(subst1, pat))))
+      | (pos, A.Match(e2, mbl)) ->
+        (
+          void,
+          (
+            pos,
+            A.Match(e2, mbl.map(mb -> (pattern(subst1, mb.i0), mb.i1, mb.i2))),
+          ),
+        )
+      | (pos, A.Try(e2, mbl_opt, fin_opt)) ->
+        (
+          void,
+          (
+            pos,
+            A.Try(
+              e2,
+              mbl_opt.map(mbl ->
+                mbl.map(mb -> (pattern(subst1, mb.i0), mb.i1, mb.i2))
+              ),
+              fin_opt,
+            ),
+          ),
+        )
       | x -> (void, x)
       }
     },
