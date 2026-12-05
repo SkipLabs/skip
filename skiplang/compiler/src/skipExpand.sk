@@ -1900,7 +1900,11 @@ fun malias_expr_(
     ma = env.module_aliases[n];
     (_, new_str) = ma.mal_rhs_name;
     A.Cstr((cpos, new_str), tyl.map(cur1 -> malias_type(env, cur1)))
-  | A.Cstr(cn, tyl) -> A.Cstr(cn, tyl.map(cur1 -> malias_type(env, cur1)))
+  | A.Cstr(cn, tyl) ->
+    if (cn.i1.startsWith("#")) {
+      report_macro_usage(env, cn.i0)
+    };
+    A.Cstr(cn, tyl.map(cur1 -> malias_type(env, cur1)))
   | A.Call(e1, tyl, ep) ->
     A.Call(
       k(e1),
@@ -3478,7 +3482,9 @@ fun expr_(
   | A.MacroVar(name) -> A.MacroVar(name)
   | A.Var(name) -> A.Var(var_name(context, env, name))
   | A.Cstr(name, tyl) ->
-    if (tyl.isEmpty() && is_const_cstr(context, env, pos, name)) {
+    if (name.i1.startsWith("#")) {
+      A.Cstr(name, tyl.map(cur1 -> type(context, env, cur1)))
+    } else if (tyl.isEmpty() && is_const_cstr(context, env, pos, name)) {
       A.Var(var_name(context, env, name))
     } else {
       A.Cstr(
