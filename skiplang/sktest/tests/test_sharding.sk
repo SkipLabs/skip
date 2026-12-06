@@ -154,4 +154,101 @@ fun test_sharded_harness_env_override(): void {
   T.expectTrue(output.contains("Failures: 0, successes: 4 (total: 4)"));
 }
 
+@test
+fun test_shard_invalid_bounds_throws(): void {
+  items = Array["a", "b"];
+  key = (s: String) -> s;
+  invalid = Array[
+    T.Shard{index => 1, count => 1},
+    T.Shard{index => -1, count => 2},
+    T.Shard{index => 2, count => 2},
+    T.Shard{index => 0, count => 0},
+  ];
+  for (s in invalid) {
+    T.expectThrow(() -> _ = s.slice(items));
+    T.expectThrow(() -> _ = s.sliceBy(items, key));
+  }
+}
+
+@test
+fun test_sharded_harness_empty_env_falls_back_to_default(): void {
+  if (Environ.varOpt("SKTEST_SHARDING_SUBPROC").isSome()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ShardingTests.test_sharded_sample",
+      "-j",
+      "2",
+    ],
+    env => Map["SKTEST_SHARDING_SUBPROC" => "1", "SKTEST_SHARDS" => ""],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectTrue(exitstatus.success());
+  T.expectTrue(output.contains("Failures: 0, successes: 2 (total: 2)"));
+}
+
+@test
+fun test_sharded_harness_single_shard_filter(): void {
+  if (Environ.varOpt("SKTEST_SHARDING_SUBPROC").isSome()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ShardingTests.test_sharded_sample_1",
+      "--shards",
+      "3",
+      "-j",
+      "2",
+    ],
+    env => Map["SKTEST_SHARDING_SUBPROC" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectTrue(exitstatus.success());
+  T.expectTrue(output.contains("ShardingTests test_sharded_sample_1"));
+  T.expectTrue(output.contains("Failures: 0, successes: 1 (total: 1)"));
+}
+
+@test
+fun test_sharded_harness_zero_shards_clamps_to_one(): void {
+  if (Environ.varOpt("SKTEST_SHARDING_SUBPROC").isSome()) {
+    return void
+  };
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ShardingTests.test_sharded_sample",
+      "--shards",
+      "0",
+      "-j",
+      "2",
+    ],
+    env => Map["SKTEST_SHARDING_SUBPROC" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  exitstatus = proc.wait();
+
+  T.expectTrue(exitstatus.success());
+  T.expectTrue(output.contains("ShardingTests test_sharded_sample\n"));
+  T.expectTrue(output.contains("Failures: 0, successes: 1 (total: 1)"));
+}
+
 module end;
