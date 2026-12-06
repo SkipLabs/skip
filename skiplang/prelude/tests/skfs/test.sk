@@ -549,23 +549,6 @@ fun testOldLazy(): mutable SKStore.Context {
         writer.set(key, Def::fromStringFile(values.first))
       ,
     );
-    _defDiff = defDir.map(
-      SKStore.IID::keyType,
-      SKStore.IntFile::type,
-      context,
-      SKStore.DirName::create("/defDiffs/"),
-      (context, writer, key, values) ~> {
-        value = values.first;
-        prevDir = defDir.pre(context);
-        prevDir match {
-        | None() -> writer.set(key, SKStore.IntFile(0))
-        | Some(preDir) ->
-          _prevDir2 = preDir.pre(context);
-          def = preDir.get(context, key);
-          writer.set(key, SKStore.IntFile(def.v - value.v))
-        }
-      },
-    );
     treeDir = SKStore.LHandle::create(
       SKStore.IID::keyType,
       TreeFile::type,

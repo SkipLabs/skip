@@ -759,12 +759,6 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     EHandle(this.keyType, this.type, childName)
   }
 
-  fun pre(context: mutable Context): ?EHandle<K, V> {
-    context.pre(this.dirName).map(dir ~>
-      EHandle(this.keyType, this.type, dir.getDirName())
-    )
-  }
-
   fun size(context: mutable Context): Int {
     context.getEagerDir(this.dirName).size(context)
   }

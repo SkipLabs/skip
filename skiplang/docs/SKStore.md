@@ -105,7 +105,6 @@ Key subtleties:
 | Sparse / on-demand or recursive computation | `LHandle::create` | Computed only on read; auto-evicted after 10 unused ticks |
 | Cheap gatekeeping computation in front of expensive downstream work | `MHandle::create` | Eagerly recomputes live entries on dep change and cuts off downstream if equal |
 | Incremental graph reachability, bipartite joins, or monotone boolean fixpoints | `FixpointDir::create` / `FixpointDir::createWithJoinPayload` / `FixpointDir::createBool` | DRed (Delete-and-Rederive) / level-stratified incremental fixpoint: recomputes only affected subgraph on edits |
-| Tick-over-tick diff inside a mapper | `handle.pre(context)` | Lazily maintains previous-tick snapshot at `dirName.pre()` |
 
 ### `mapReduce` & `EReducer`
 

@@ -167,7 +167,6 @@ class TArrowKey<K: Orderable & Show>{key: K} extends ArrowKey {
 fun run(f: (mutable Context) -> void): mutable Context {
   context = Context::mcreate{};
   f(context);
-  context.initPre();
   context
 }
 
@@ -1167,7 +1166,6 @@ mutable class Context private {
   private mutable pendingPaths: SortedMap<Path, void> = SortedMap[],
   mutable debugMode: Bool = debugMode,
   mutable checkReducers: Bool = false,
-  private mutable hasPre: SortedSet<DirName> = SortedSet[],
   mutable newDirs: SortedSet<DirName> = SortedSet[],
   mutable globals: SortedMap<String, File> = SortedMap[],
   private mutable persistents: SortedMap<String, File> = SortedMap[],
@@ -1566,7 +1564,6 @@ mutable class Context private {
       pendingPaths => this.pendingPaths,
       debugMode => this.debugMode,
       checkReducers => this.checkReducers,
-      hasPre => this.hasPre,
       newDirs => this.newDirs,
       globals => this.globals,
       persistents => this.persistents,
@@ -1613,7 +1610,6 @@ mutable class Context private {
     this.!pendingPaths = ctx.pendingPaths;
     this.!debugMode = ctx.debugMode;
     this.!checkReducers = ctx.checkReducers;
-    this.!hasPre = ctx.hasPre;
     this.!newDirs = ctx.newDirs;
     this.!globals = ctx.globals;
     this.!persistents = ctx.persistents;
@@ -1813,25 +1809,6 @@ mutable class Context private {
     for (path in reads) {
       this.!deps = this.deps.remove(path, reader);
     }
-  }
-
-  mutable fun initPre(): void {
-    _ = this.updatePre();
-  }
-
-  private mutable fun updatePre(): Bool {
-    if (this.debugMode) {
-      print_debug(`------------ UPDATE PRE ------------`);
-    };
-    withChange = false;
-    this.hasPre.each(dirName -> {
-      this.unsafeMaybeGetEagerDir(dirName).each(dir -> {
-        if (dir.updatePre(this)) {
-          !withChange = true
-        }
-      })
-    });
-    withChange
   }
 
   /*****************************************************************************/
@@ -2134,9 +2111,7 @@ mutable class Context private {
         };
         this.!dirty = SortedMap[];
         this.!dirtyReaders = SortedMap[];
-        withPostponables = this.checkPostponables();
-        withPre = this.updatePre();
-        withChanges = withPostponables || withPre;
+        withChanges = this.checkPostponables();
         if (!withChanges) {
           this.purgeTransientDirs();
           if (
@@ -2577,13 +2552,6 @@ mutable class Context private {
     }
   }
 
-  mutable fun pre(dirName: DirName): ?EagerDir {
-    if (!this.hasPre.contains(dirName)) {
-      this.!hasPre = this.hasPre.add(dirName);
-    };
-    this.maybeGetEagerDir(dirName.pre())
-  }
-
   mutable fun removeDir(dirName: DirName): void {
     if (this.debugMode) {
       print_debug(`REMOVED: ${dirName}`);
@@ -2591,9 +2559,6 @@ mutable class Context private {
     this.unsafeMaybeGetEagerDir(dirName) match {
     | None() -> void
     | Some(dir) ->
-      if (this.hasPre.contains(dirName)) {
-        this.!hasPre = this.hasPre.remove(dirName);
-      };
       for (parentName => _ in dir.parents) {
         this.unsafeMaybeGetEagerDir(parentName) match {
         | None() -> continue
