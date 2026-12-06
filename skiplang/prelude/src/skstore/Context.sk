@@ -1232,6 +1232,10 @@ mutable class Context private {
   private mutable dirtyFeeds: SortedMap<DirName, SortedSet<Key>> = SortedMap[],
   private mutable changedFeeds: SortedSet<DirName> = SortedSet[],
   private mutable changedFeedsTick: Tick = Tick(0),
+  private mutable deletedDirs: SortedMap<
+    Tick,
+    SortedSet<DirName>,
+  > = SortedMap[],
 } {
   static fun create{
     canReuse: CanReuse = CRIfMatch(),
@@ -1387,7 +1391,8 @@ mutable class Context private {
       );
       this.!dirtyReaders = this.dirtyReaders.remove(dirName);
       this.!deps = this.deps.removeDir(dirName);
-      this.setDir(DeletedDir::ofDir(ldir));
+      this.!dirs = this.dirs.remove(dirName);
+      this.recordDeletedDir(dirName);
       this.updateDirtyReaders(Path::dirTag(dirName))
     | _ -> void
     }
@@ -1464,9 +1469,9 @@ mutable class Context private {
     if (this.unsafeMaybeGetEagerDir(dirName).isSome()) {
       throw DirAlreadyExists(dirName)
     };
-    from.unsafeGetDir(dirName) match {
-    | DeletedDir _ -> false
-    | lazy @ LazyDir _ ->
+    from.unsafeMaybeGetDir(dirName) match {
+    | None() -> false
+    | Some(lazy @ LazyDir _) ->
       if (this.lazyByteBudget.isSome()) {
         oldBytes = this.unsafeMaybeGetLazyDir(dirName)
           .map(d -> d.totalEntryBytes())
@@ -1488,7 +1493,7 @@ mutable class Context private {
         this.setDir(if (lazy.isBytesTracked()) lazy.clearEntryBytes() else lazy)
       };
       true
-    | eager @ EagerDir _ ->
+    | Some(eager @ EagerDir _) ->
       if (eager.input) {
         this.setDir(eager)
       } else {
@@ -1639,6 +1644,7 @@ mutable class Context private {
       dirtyFeeds => this.dirtyFeeds,
       changedFeeds => this.changedFeeds,
       changedFeedsTick => this.changedFeedsTick,
+      deletedDirs => this.deletedDirs,
     }
   }
 
@@ -1690,6 +1696,7 @@ mutable class Context private {
     this.!dirtyFeeds = ctx.dirtyFeeds;
     this.!changedFeeds = ctx.changedFeeds;
     this.!changedFeedsTick = ctx.changedFeedsTick;
+    this.!deletedDirs = ctx.deletedDirs;
   }
 
   readonly fun getReads(): SortedSet<Path> {
@@ -2238,9 +2245,7 @@ mutable class Context private {
         };
         arrowStart = if (profile) Time.time_ns() else 0;
         this.unsafeMaybeGetDir(childName) match {
-        | None()
-        | Some(DeletedDir _) ->
-          void
+        | None() -> void
         | Some(dir @ LazyDir _) ->
           invariant(parentName == childName);
           // This lazy directory may be invalidated several times before the
@@ -2523,6 +2528,7 @@ mutable class Context private {
     | _ -> dir
     };
     this.!dirs = this.dirs.set(this.tick, dirName, newDir);
+    this.unrecordDeletedDir(dirName);
   }
 
   mutable fun attachFeedTarget(feedName: DirName, targetName: DirName): void {
@@ -2694,9 +2700,7 @@ mutable class Context private {
 
   readonly fun unsafeMaybeGetEagerDir(dirName: DirName): ?EagerDir {
     this.unsafeMaybeGetDir(dirName) match {
-    | None()
-    | Some(DeletedDir _) ->
-      None()
+    | None() -> None()
     | Some(d @ EagerDir _) -> Some(d)
     | Some(LazyDir _) ->
       invariant_violation("unsafeMaybeGetEagerDir: Was expecting EagerDir")
@@ -2712,9 +2716,7 @@ mutable class Context private {
 
   mutable fun maybeGetLazyDir(dirName: DirName): ?LazyDir {
     this.maybeGetDir(dirName) match {
-    | None()
-    | Some(DeletedDir _) ->
-      None()
+    | None() -> None()
     | Some(d @ LazyDir _) -> Some(d)
     | Some(EagerDir _) ->
       invariant_violation("maybeGetLazyDir: Was expecting LazyDir")
@@ -2723,13 +2725,55 @@ mutable class Context private {
 
   mutable fun maybeGetEagerDir(dirName: DirName): ?EagerDir {
     this.maybeGetDir(dirName) match {
-    | None()
-    | Some(DeletedDir _) ->
-      None()
+    | None() -> None()
     | Some(d @ EagerDir _) -> Some(d)
     | Some(LazyDir _) ->
       invariant_violation("maybeGetEagerDir: Was expecting EagerDir")
     }
+  }
+
+  readonly fun hasDeletedDir(dirName: DirName): Bool {
+    for (_ => names in this.deletedDirs) {
+      if (names.contains(dirName)) return true
+    };
+    false
+  }
+
+  private mutable fun recordDeletedDir(dirName: DirName): void {
+    cur = this.deletedDirs.maybeGet(this.tick).default(SortedSet[]);
+    this.!deletedDirs = this.deletedDirs.set(this.tick, cur.set(dirName));
+  }
+
+  private mutable fun unrecordDeletedDir(dirName: DirName): void {
+    this.deletedDirs.maybeGet(this.tick).each(cur -> {
+      if (cur.contains(dirName)) {
+        next = cur.remove(dirName);
+        this.!deletedDirs = if (next.isEmpty()) {
+          this.deletedDirs.remove(this.tick)
+        } else {
+          this.deletedDirs.set(this.tick, next)
+        }
+      }
+    })
+  }
+
+  fun purgeDeletedDirs(minActiveTick: Tick): this {
+    if (this.deletedDirs.isEmpty()) return this;
+    deletedDirs = this.deletedDirs;
+    loop {
+      deletedDirs.minimum() match {
+      | Some((oldestTick, _)) if (oldestTick < minActiveTick) ->
+        !deletedDirs = deletedDirs.remove(oldestTick)
+      | _ -> break void
+      }
+    };
+    this with {deletedDirs}
+  }
+
+  readonly fun deletedDirsCount(): Int {
+    acc = 0;
+    for (_ => names in this.deletedDirs) !acc = acc + names.size();
+    acc
   }
 
   mutable fun removeDir(dirName: DirName): void {
@@ -2758,11 +2802,7 @@ mutable class Context private {
       // Do not perform deletion if source corresponding dir is already deleted
       if (
         this.fromContext match {
-        | Some(from) ->
-          from.unsafeMaybeGetDir(dirName) match {
-          | Some(DeletedDir _) -> false
-          | _ -> true
-          }
+        | Some(from) -> !from.hasDeletedDir(dirName)
         | _ -> true
         }
       ) dir.optOnDelete.each(this.postpone);
@@ -2771,7 +2811,8 @@ mutable class Context private {
       this.!deps = this.deps.removeDir(dirName);
       this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(dirName);
       this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
-      this.setDir(DeletedDir::ofDir(dir))
+      this.!dirs = this.dirs.remove(dirName);
+      this.recordDeletedDir(dirName)
     };
   }
 
@@ -2898,7 +2939,13 @@ mutable class Context private {
   }
 
   readonly fun getDirsChangesAfter(start: Tick): SortedSet<DirName> {
-    this.dirs.getChangesAfter(start)
+    acc = this.dirs.getChangesAfter(start);
+    for (tick => names in this.deletedDirs) {
+      if (tick >= start) {
+        !acc = acc.union(names)
+      }
+    };
+    acc
   }
 
   mutable fun addToPurge(dirName: DirName): void {
@@ -2957,6 +3004,10 @@ private class Dirs{private state: DMap<DirName, Dir> = DMap::empty()} {
     !this.state = this.state.set(tick, key, value);
     this
   }
+  fun remove(key: DirName): this {
+    !this.state = this.state.remove(key);
+    this
+  }
   fun maybeGet(key: DirName): ?Dir {
     this.state.maybeGet(key)
   }
@@ -2993,7 +3044,7 @@ fun import(
   changedDirNames = sourceCtx.getDirsChangesAfter(tick);
   for (dirName in changedDirNames) {
     sourceCtx.unsafeMaybeGetDir(dirName) match {
-    | Some(DeletedDir{}) -> targetCtx.removeDir(dirName)
+    | None() -> targetCtx.removeDir(dirName)
     | Some(dir @ EagerDir _) -> dir.import{targetCtx, tick}
     | _ -> void
     }
@@ -3225,7 +3276,8 @@ class Contexts(
       !this.forks = this.forks.set(name, fork)
     | _ ->
       invariant(remaining.isEmpty(), "No actions can be postponed on main");
-      !this.main = context
+      !this.main = context;
+      !this.main = this.main.purgeDeletedDirs(this.minActiveTick())
     };
     ContextsWithActions(this, unsafe_chill_trust_me(todo))
   }

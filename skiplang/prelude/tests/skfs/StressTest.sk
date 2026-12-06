@@ -203,9 +203,7 @@ fun evalSub(
   for (dirName in readDirs.sorted().unique()) {
     genericDir = context.unsafeGetDir(dirName);
     dir = genericDir match {
-    | SKStore.LazyDir _
-    | SKStore.DeletedDir _ ->
-      continue
+    | SKStore.LazyDir _ -> continue
     | x @ SKStore.EagerDir _ -> x
     };
     subDirNameStr =
@@ -379,10 +377,6 @@ fun compareContext(
     dir2 = context2.unsafeMaybeGetDir(dirName) match {
     | None() ->
       if (dirName.toString().contains("LAZY")) continue;
-      if (dir is SKStore.DeletedDir _) {
-        print_error(`missing directory ${dirName}`);
-        T.fail();
-      };
       continue
     | Some(d) -> d
     };
@@ -424,7 +418,6 @@ fun compareContext(
               print_string(`       ${k} => ${intFiles}`)
             }
           }
-        | SKStore.DeletedDir _ -> void
         };
         print_string("");
         print_string(`       ${values2}`);

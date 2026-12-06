@@ -479,4 +479,46 @@ fun testFeedDispatcherSyncAndAsyncCoalescedWithContextsSnapshots(): void {
   T.expectEq(false, dispatcher.hasSubscription("sync_a"));
 }
 
+@test
+fun testDeletedDirsJournalAndMinActiveTickPurge(): void {
+  dirName = SKStore.DirName::create("/ephemeral_dir/");
+  initCtx = SKStore.Context::mcreate{};
+  _ = initCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirName,
+    Array[(SKStore.IID(1), SKStore.IntFile(42))],
+  );
+  initCtx.update();
+  tBefore = initCtx.getTick();
+  SKStore.gContextInit(initCtx.clone());
+
+  // Pin an active snapshot at tBefore so deletion at tBefore must be retained.
+  _ = SKStore.acquireContextSnapshot("tx_reader");
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    ctx.removeDir(dirName);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+
+  // Directory is actually gone from `dirs` (no DeletedDir tombstone!), yet
+  // `getDirsChangesAfter(tBefore)` reports it for the concurrent snapshot!
+  SKStore.withContextSnapshot("check_pinned", s -> {
+    T.expectTrue(s.context.unsafeMaybeGetDir(dirName).isNone());
+    T.expectTrue(s.context.getDirsChangesAfter(tBefore).contains(dirName));
+    T.expectEq(1, s.context.deletedDirsCount());
+  });
+
+  // Release the pinned snapshot and commit -> `minActiveTick()` advances and
+  // `deletedDirs` is automatically purged to 0 entries (zero leaks!).
+  SKStore.releaseContextSnapshot("tx_reader");
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.withContextSnapshot("check_purged", s -> {
+    T.expectEq(0, s.context.deletedDirsCount());
+  });
+}
+
 module end;

@@ -15,8 +15,6 @@ fun getData(
   key: SKStore.Key,
 ): Array<SKStore.File> {
   context.unsafeGetDir(dirName) match {
-  | SKStore.DeletedDir _ ->
-    invariant_violation("Trying to write to an empty directory")
   | edir @ SKStore.EagerDir _ -> edir.getArrayRaw(key)
   | ldir @ SKStore.LazyDir _ -> ldir.typed().unsafeGetArray(context, key)
   }

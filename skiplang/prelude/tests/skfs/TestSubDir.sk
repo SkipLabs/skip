@@ -88,11 +88,10 @@ fun testSubDir(): void {
   );
   inputDir.writeArray(context, SKStore.IID(1), Array[SKStore.StringFile("23")]);
   context.update();
-  context.maybeGetDir(SKStore.DirName::create("/dir2/1/")) match {
-  | None() -> T.fail("Expected an empty directory, not None")
-  | Some(dir) ->
-    T.expectTrue(dir is SKStore.DeletedDir _, "Testing subdir has been removed")
-  };
+  T.expectTrue(
+    context.maybeGetDir(SKStore.DirName::create("/dir2/1/")).isNone(),
+    "Testing subdir has been removed",
+  );
   T.expectTrue(
     context.maybeGetDir(SKStore.DirName::create("/dir2/23/")) is Some _,
     "Testing new subdir exists",

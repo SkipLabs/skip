@@ -377,13 +377,17 @@ base class Handle<K: Key, +V: File>(
   dirName: DirName,
 ) {
   fun getArray(context: mutable Context, key: K): Array<V> {
-    dir = context.getDir(this.dirName).typed();
-    dir.getArray(context, key).map(this.type)
+    context.maybeGetDir(this.dirName) match {
+    | None() -> Array[]
+    | Some(dir) -> dir.typed().getArray(context, key).map(this.type)
+    }
   }
 
   fun getIter(context: mutable Context, key: K): mutable Iterator<V> {
-    dir = context.getDir(this.dirName).typed();
-    dir.getIter(context, key).map(this.type)
+    context.maybeGetDir(this.dirName) match {
+    | None() -> Array[].iterator()
+    | Some(dir) -> dir.typed().getIter(context, key).map(this.type)
+    }
   }
 
   fun get(context: mutable Context, key: K): V {

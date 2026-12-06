@@ -2042,7 +2042,7 @@ fun importNext(
   hasMultipleVersions = false;
   for (dirName in changedDirNames) {
     sourceCtx.unsafeMaybeGetDir(dirName) match {
-    | Some(SKStore.DeletedDir{}) -> targetCtx.removeDir(dirName)
+    | None() -> targetCtx.removeDir(dirName)
     | Some(dir @ SKStore.EagerDir{input => true}) ->
       (targetDirName, version) = makeInputDirName(dirName);
       !hasMultipleVersions = hasMultipleVersions || version != 0;
