@@ -18,13 +18,20 @@ operator manual that drives it.
 
 ## Readiness rules
 
-- A PR is **ready** iff **auto-merge is enabled** on it **and its CI is green**
-  on the current head. Drafts and PRs in `MERGE_BOT_SKIP_LABELS` are never
-  touched. **Fork-headed PRs are handled only when they allow maintainer edits**
-  ("Allow edits from maintainers", `maintainerCanModify: true`) — that grants
-  us, as base-repo maintainers, push access to the fork's branch, and the bot
-  pushes the rebase there (`push` targets the fork's repo URL in that case).
-  Fork PRs without it are never touched.
+- A PR is **ready** iff **auto-merge is enabled (or the `merge-queue` label is
+  set)** on it **and its CI is green** on the current head. The `merge-queue`
+  label (`MERGE_BOT_QUEUE_LABEL`, default `merge-queue`) lets maintainers queue
+  a PR even when GitHub hides the "Enable auto-merge" button (e.g. already
+  up-to-date + green, or stacked PRs): if added by a non-maintainer, the bot
+  removes the label and posts a one-time notice; otherwise, if the PR is green
+  and up-to-date it merges it directly, and if behind it enables auto-merge,
+  removes the label, and rebases normally. Drafts and PRs in
+  `MERGE_BOT_SKIP_LABELS` are never touched. **Fork-headed PRs are handled only
+  when they allow maintainer edits** ("Allow edits from maintainers",
+  `maintainerCanModify: true`) — that grants us, as base-repo maintainers, push
+  access to the fork's branch, and the bot pushes the rebase there (`push`
+  targets the fork's repo URL in that case). Fork PRs without it are never
+  touched.
 - **Red CI → do not consider the PR at all** (no rebase, no comment, no
   un-auto-merge). Pending CI → not ready yet; it will be reconsidered on a
   later scan.
