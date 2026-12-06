@@ -364,7 +364,6 @@ fun closeReactiveSessions(
     context.getSession(session).each(sub -> {
       close = sub.cmd match {
       | SKStore.NFeedWatch{close} -> close
-      | SKStore.NWatch{close} -> close
       | _ -> invariant_violation("Not manage session kind")
       };
       close();
@@ -1025,7 +1024,6 @@ fun unsubscribe(
   context.getSession(session).each(sub -> {
     close = sub.cmd match {
     | SKStore.NFeedWatch{close} -> close
-    | SKStore.NWatch{close} -> close
     | _ -> invariant_violation("Not manage session kind")
     };
     close();

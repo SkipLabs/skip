@@ -3238,31 +3238,6 @@ base class EagerDir protected {
     this.unsafeWriteArray(context, baseName, Array[]);
   }
 
-  fun notifySubWatch(
-    start: Tick,
-    tick: Tick,
-    nWatch: NWatch,
-    contextOpt: ?mutable Context = None(),
-  ): void {
-    (init, keys) = if (this.created >= start || start <= nWatch.from) {
-      (true, this.keys())
-    } else {
-      this.getChangesAfter(start)
-    };
-    if (init || !keys.isEmpty()) {
-      result = mutable Vector[];
-      for (key in keys) {
-        values = contextOpt match {
-        | Some(ctx) -> this.getArrayOrRecomputeRaw(ctx, key)
-        | None() -> this.getArrayRaw(key)
-        };
-        result.push((key, values))
-      };
-      fn = (nWatch as TNWatch<Key, File> _).fn;
-      fn(result.toArray(), tick, !init)
-    }
-  }
-
   fun notifySubUpdates(
     context: readonly Context,
     startOpt: ?Tick,
@@ -3298,12 +3273,20 @@ base class EagerDir protected {
     producedOutput
   }
 
-  fun import{targetCtx: mutable Context, tick: Tick}: void {
+  fun import{
+    sourceCtx: readonly Context,
+    targetCtx: mutable Context,
+    tick: Tick,
+  }: void {
     if (!this.input || this.creator is Some _) {
       return void
     };
 
-    (isReset, changedKeys) = this.getChangesAfter(tick);
+    (isReset, changedKeys) = sourceCtx.feedChangesAfter(
+      this.dirName,
+      tick,
+      true,
+    );
     targetCtx.unsafeMaybeGetDir(this.dirName) match {
     | None() -> void
     | Some(EagerDir{input => true}) ->

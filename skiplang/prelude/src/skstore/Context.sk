@@ -45,16 +45,6 @@ base class CmdKind
 
 class NMultipleDirs(CmdMultipleDirs, Array<DirSub>) extends CmdKind
 
-base class NWatch{
-  dirNameGetter: readonly Context ~> DirName,
-  from: Tick,
-  close: () ~> void,
-} extends CmdKind
-
-class TNWatch<K: Key, F: File>{
-  fn: (Array<(K, Array<F>)>, Tick, Bool) ~> void,
-} extends NWatch
-
 class NFeedWatch{
   feedName: DirName,
   from: Tick,
@@ -68,9 +58,8 @@ value class Sub(
   cmd: CmdKind,
   destinationSource: ?Int,
 ) {
-  fun dirNames(context: readonly Context): mutable Iterator<DirName> {
+  fun dirNames(_context: readonly Context): mutable Iterator<DirName> {
     this.cmd match {
-    | NWatch{dirNameGetter} -> Some(dirNameGetter(context)).iterator()
     | NFeedWatch{feedName} -> Some(feedName).iterator()
     | NMultipleDirs(_, dirSubs) ->
       dirSubs.iterator().map(dirSub -> dirSub.dirName)
@@ -2361,17 +2350,6 @@ mutable class Context private {
     | NMultipleDirs(NTail(), _) ->
       cond = unfreezeCond(sub.cond);
       _ = condBroadcast(cond)
-    | nWatch @ NWatch{dirNameGetter} ->
-      this.unsafeMaybeGetDir(dirNameGetter(this)) match {
-      | Some(dir @ EagerDir _) ->
-        ctxOpt = if (dir.isPurgedTransient()) {
-          Some(this.mclone())
-        } else {
-          None()
-        };
-        dir.notifySubWatch(start, this.tick, nWatch, ctxOpt)
-      | _ -> void
-      }
     | NFeedWatch{feedName, from, fn} ->
       this.maybeGetFeedDir(feedName).each(feed ->
         feed.notifyWatch(this, start, from, fn)
@@ -3090,7 +3068,7 @@ fun import(
   for (dirName in changedDirNames) {
     sourceCtx.unsafeMaybeGetDir(dirName) match {
     | None() -> targetCtx.removeDir(dirName)
-    | Some(dir @ EagerDir _) -> dir.import{targetCtx, tick}
+    | Some(dir @ EagerDir _) -> dir.import{sourceCtx, targetCtx, tick}
     | _ -> void
     }
   };

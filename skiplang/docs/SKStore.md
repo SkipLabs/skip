@@ -52,7 +52,8 @@ Always use typed `Handle` subclasses rather than untyped `Dir`:
 
 | Handle | Construction | Purpose |
 | --- | --- | --- |
-| `EHandle<K, V>` | `ctx.mkdir(...)`, `ctx.mkdirMulti(...)`, `.map(...)`, `.mapReduce(...)`, `.parallelMap(...)`, `.filter(...)`, `EHandle::multiMap(...)` | Materialized eager directory. Supports push pipelines, subscriptions, `getChangesAfter`, `getArrayFilter`, `pre`. |
+| `EHandle<K, V>` | `ctx.mkdir(...)`, `ctx.mkdirMulti(...)`, `.map(...)`, `.mapReduce(...)`, `.parallelMap(...)`, `.filter(...)`, `EHandle::multiMap(...)` | Materialized eager directory. Supports push pipelines, `getArrayFilter`, and `FeedHandle` observation. |
+| `FeedHandle<K, V>` | `FeedHandle::create(ctx, feedName, target)` | Versioned observation port & bounded delta journal over an `EagerDir` (`changesAfter` -> `FeedDelta` / `FeedReset`, `rebind`, durable `watermarks`, `FeedDispatcher`). |
 | `LHandle<K, +V>` | `SKStore.LHandle::create(K::keyType, V::type, ctx, dirName, (ctx, self, key) ~> Array<V>, collect = true)` | Pull-based demand cache with automatic invalidation. Supports recursion via `self`. Auto-evicts keys unread for >10 ticks (`lazyCapacity = 10`) unless `collect => false`. |
 | `MHandle<K, +V>` | `SKStore.MHandle::create(K::keyType, V::type, ctx, dirName, (ctx, self, key) ~> Array<V>, collect = true)` | Memoizing lazy cache (`compareOnUpdate => true`). Lazy on first read; on dependency change, **eagerly recomputes** live cached entries during `update()` and cuts off downstream invalidation when `equalFileArrays(old, new)`. |
 
