@@ -1232,7 +1232,11 @@ base class EagerDir protected {
         this.fixedData.data.size() + 1.shl(this.data.data.getHeight()),
       );
       tombs = Vector::mcreate(
-        this.fixedData.tombs.size() + 1.shl(this.data.tombs.getHeight()),
+        if (this.input) {
+          this.fixedData.tombs.size() + 1.shl(this.data.tombs.getHeight())
+        } else {
+          0
+        },
       );
       lastOpt: ?(Tick, Path, Path, Key, Array<File>) = None();
 
@@ -1246,7 +1250,7 @@ base class EagerDir protected {
               TickRange::create(lastRow.i0),
             ),
           );
-        } else if (lastRow.i0 > limit) {
+        } else if (this.input && lastRow.i0 > limit) {
           tombs.push(
             FixedRow(
               lastRow.i3,
