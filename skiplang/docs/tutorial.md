@@ -420,7 +420,7 @@ apple: 220c
 coffee: 495c
 ```
 
-See the [SKStore Guide](SKStore.md) for reducers (`mapReduce`), demand-driven caches (`LHandle`/`MHandle`), fixed points (`FixpointDir`), and incremental performance rules.
+See the [SKStore Tutorial](skstore-tutorial.md) for a step-by-step walkthrough (`getArrayFilter`, `mapReduce`, `LHandle`/`MHandle`, `runWithGc`), and the [SKStore Guide](SKStore.md) for `FixpointDir`, `parallelMap`, and incremental performance rules.
 
 ---
 

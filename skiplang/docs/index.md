@@ -24,6 +24,7 @@ Skip combines functional expressiveness (algebraic data types, exhaustive patter
 | --- | --- |
 | [Getting Started](getting-started.md) | Install LLVM 20 + the Skip toolchain, initialize your first `skargo` package, build, test, format, and target Wasm32. |
 | [Language Tutorial](tutorial.md) | Progressive hands-on tour: bindings, ADTs, exhaustive pattern matching, mutability & purity, traits & generics, collections, error handling, `SKStore`, and testing. |
+| [SKStore Tutorial](skstore-tutorial.md) | Step-by-step reactive incremental programming with `SKStore`: `mkdir`, `.map`, `getArrayFilter`, `.mapReduce`, `LHandle`/`MHandle`, and `runWithGc`. |
 
 ### Reference Manuals
 

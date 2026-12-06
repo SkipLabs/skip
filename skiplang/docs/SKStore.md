@@ -3,6 +3,7 @@
 Authoritative guide for writing correct, **incrementally efficient** reactive code with `SKStore` (`skiplang/prelude/src/skstore/`). Every API signature and invariant below is verified against `Context.sk`, `Handle.sk`, `EagerDir.sk`, `LazyDir.sk`, `FixedDir.sk`, `FixpointDir.sk`, `EagerFilter.sk`, and `ParallelMap.sk`.
 
 Companion docs:
+- [skstore-tutorial.md](skstore-tutorial.md) — progressive hands-on SKStore tutorial (`mkdir`, `.map`, `mapReduce`, `LHandle`/`MHandle`, `runWithGc`)
 - [language.md](language.md) — core language grammar, types, mutability, purity (`~>` vs `->`)
 - [stdlib.md](stdlib.md) — `std` collections, traits, I/O
 - [tooling-and-ffi.md](tooling-and-ffi.md) — `skargo`, `sktest`, `skc`, FFI/Wasm
