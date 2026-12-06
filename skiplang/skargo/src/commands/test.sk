@@ -48,6 +48,14 @@ fun test(): (Cli.Command, (GlobalContext, Cli.ParseResults) ~> void) {
           ),
       )
       .arg(
+        Cli.Arg::int("shards")
+          .long("shards")
+          .value_name("N")
+          .about(
+            "Number of shards for @test_sharded tests (defaults to min(--jobs, 8))",
+          ),
+      )
+      .arg(
         Cli.Arg::string("target")
           .value_name("TRIPLE")
           .about("Check for the target triple"),
@@ -102,6 +110,7 @@ fun execTest(gctx: GlobalContext, args: Cli.ParseResults): void {
 
   filter = args.maybeGetString("filter");
   junitxml = args.maybeGetString("junitxml").map(f -> `--junitxml=${f}`);
+  shards = args.maybeGetInt("shards").map(n -> `--shards=${n}`);
   list = if (args.getBool("list")) Some("--list") else None();
 
   // Find the test unit: a TestTarget (normal mode) or a HardlinkTarget
@@ -144,7 +153,7 @@ fun execTest(gctx: GlobalContext, args: Cli.ParseResults): void {
       Environ.set_var("SKARGO_BIN", "test")
     };
     cmd_args = Array[binary].concat(
-      Array[junitxml, filter, list, Some(`-j${jobs}`)].filterNone(),
+      Array[junitxml, shards, filter, list, Some(`-j${jobs}`)].filterNone(),
     ).concat(args.extra);
     Posix.execvp(cmd_args)
   | _ -> void
