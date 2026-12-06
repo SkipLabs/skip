@@ -1,0 +1,271 @@
+/*****************************************************************************/
+/* FeedDir: versioned observation port & delta journal over an EagerDir. */
+/*****************************************************************************/
+
+module SKStore;
+
+base class FeedDiff<K: Key> {
+  children =
+  | FeedDelta(keys: SortedSet<K>, tick: Tick)
+  | FeedReset(tick: Tick)
+}
+
+class FeedDir{
+  dirName: DirName,
+  target: ?DirName,
+  created: Tick,
+  tombLimit: ?Tick = None(),
+  journal: SortedMap<Tick, SortedSet<Key>> = SortedMap[],
+  journalKeyCount: Int = 0,
+  watermarks: SortedMap<String, Tick> = SortedMap[],
+  minRetainedTicks: Int = 1,
+  maxJournalKeys: Int = 100000,
+} {
+  private static fun maxTickOpt(a: ?Tick, b: Tick): ?Tick {
+    a match {
+    | None() -> Some(b)
+    | Some(prev) -> Some(max(prev, b))
+    }
+  }
+
+  fun recordChanges(tick: Tick, keys: SortedSet<Key>): this {
+    if (keys.isEmpty()) return this;
+    (merged, added) = this.journal.maybeGet(tick) match {
+    | None() -> (keys, keys.size())
+    | Some(existing) ->
+      combined = existing.union(keys);
+      (combined, combined.size() - existing.size())
+    };
+    this with {
+      journal => this.journal.set(tick, merged),
+      journalKeyCount => this.journalKeyCount + added,
+    }
+  }
+
+  fun resetAt(tick: Tick, newTarget: ?DirName = this.target): this {
+    this with {
+      target => newTarget,
+      tombLimit => static::maxTickOpt(this.tombLimit, tick),
+      journal => SortedMap[],
+      journalKeyCount => 0,
+    }
+  }
+
+  fun setWatermark(sessionId: String, tick: Tick): this {
+    this with {watermarks => this.watermarks.set(sessionId, tick)}
+  }
+
+  fun removeWatermark(sessionId: String): this {
+    this with {watermarks => this.watermarks.remove(sessionId)}
+  }
+
+  fun purge(currentTick: Tick, minActiveTickOpt: ?Tick = None()): this {
+    minActiveTick = minActiveTickOpt.default(currentTick.next());
+    retentionFloor = if (this.minRetainedTicks <= 0) {
+      currentTick.next()
+    } else {
+      Tick(max(1, currentTick.value - (this.minRetainedTicks - 1)))
+    };
+    keepFrom = min(retentionFloor, minActiveTick);
+    for (_ => wm in this.watermarks) {
+      !keepFrom = min(keepFrom, wm)
+    };
+
+    journal = this.journal;
+    journalKeyCount = this.journalKeyCount;
+    tombLimit = this.tombLimit;
+
+    // 1. Evict ticks strictly older than `keepFrom`.
+    loop {
+      journal.minimum() match {
+      | Some((oldestTick, oldestKeys)) if (oldestTick < keepFrom) ->
+        !journal = journal.remove(oldestTick);
+        !journalKeyCount = journalKeyCount - oldestKeys.size();
+        !tombLimit = static::maxTickOpt(tombLimit, oldestTick)
+      | _ -> break void
+      }
+    };
+
+    // 2. Enforce bounded memory guardrail (`maxJournalKeys`).
+    while (journalKeyCount > this.maxJournalKeys && !journal.isEmpty()) {
+      journal.minimum() match {
+      | Some((oldestTick, oldestKeys)) ->
+        !journal = journal.remove(oldestTick);
+        !journalKeyCount = journalKeyCount - oldestKeys.size();
+        !tombLimit = static::maxTickOpt(tombLimit, oldestTick)
+      | None() -> break void
+      }
+    };
+
+    this with {journal, journalKeyCount, tombLimit}
+  }
+
+  fun changesAfterRaw(currentTick: Tick, since: Tick): (Bool, SortedSet<Key>) {
+    this.tombLimit match {
+    | Some(limit) if (since.value <= limit.value) -> return (true, SortedSet[])
+    | _ -> void
+    };
+    if (since.value <= 0) {
+      return (true, SortedSet[])
+    };
+    acc = SortedSet<Key>[];
+    for (tick => keys in this.journal) {
+      if (tick >= since) {
+        !acc = acc.union(keys)
+      }
+    };
+    _ = currentTick;
+    (false, acc)
+  }
+}
+
+class FeedHandle<K: Key, V: File>(
+  keyType: Key ~> K,
+  type: File ~> V,
+  dirName: DirName,
+) {
+  static fun create(
+    context: mutable Context,
+    feedName: DirName,
+    target: EHandle<K, V>,
+    minRetainedTicks: Int = 1,
+    maxJournalKeys: Int = 100000,
+  ): FeedHandle<K, V> {
+    context.requireWritable();
+    invariant(
+      context.maybeGetFeedDir(feedName).isNone(),
+      `FeedDir ${feedName} already exists`,
+    );
+    targetDir = context.unsafeGetEagerDir(target.dirName);
+    context.attachFeedTarget(feedName, target.dirName);
+    context.setDir(targetDir.addFeed(feedName));
+    curTick = context.getTick();
+    feed = FeedDir{
+      dirName => feedName,
+      target => Some(target.dirName),
+      created => curTick,
+      tombLimit => Some(curTick.prev()),
+      minRetainedTicks,
+      maxJournalKeys,
+    };
+    context.setFeedDir(feed);
+    context.markFeedChanged(feedName);
+    FeedHandle(target.keyType, target.type, feedName)
+  }
+
+  fun targetDirName(context: readonly Context): ?DirName {
+    context.getFeedDir(this.dirName).target
+  }
+
+  fun hasLiveTarget(context: readonly Context): Bool {
+    context.getFeedDir(this.dirName).target match {
+    | None() -> false
+    | Some(name) -> context.unsafeMaybeGetEagerDir(name).isSome()
+    }
+  }
+
+  fun rebind(context: mutable Context, newTarget: EHandle<K, V>): void {
+    context.requireWritable();
+    feed = context.getFeedDir(this.dirName);
+    feed.target.each(oldTargetName -> {
+      context.detachFeedTarget(this.dirName, oldTargetName);
+      context.unsafeMaybeGetEagerDir(oldTargetName).each(oldDir -> {
+        context.setDir(oldDir.removeFeed(this.dirName))
+      })
+    });
+    newDir = context.unsafeGetEagerDir(newTarget.dirName);
+    context.attachFeedTarget(this.dirName, newTarget.dirName);
+    context.setDir(newDir.addFeed(this.dirName));
+    context.clearDirtyFeed(this.dirName);
+    context.setFeedDir(
+      feed.resetAt(context.getTick(), Some(newTarget.dirName)),
+    );
+    context.markFeedChanged(this.dirName);
+  }
+
+  fun close(context: mutable Context): void {
+    context.requireWritable();
+    context.maybeGetFeedDir(this.dirName).each(feed -> {
+      feed.target.each(targetName -> {
+        context.detachFeedTarget(this.dirName, targetName);
+        context.unsafeMaybeGetEagerDir(targetName).each(dir -> {
+          context.setDir(dir.removeFeed(this.dirName))
+        })
+      });
+      context.clearDirtyFeed(this.dirName);
+      context.removeFeedDir(this.dirName);
+    })
+  }
+
+  fun getArray(context: readonly Context, key: K): Array<V> {
+    context.getFeedDir(this.dirName).target match {
+    | None() -> Array[]
+    | Some(targetName) ->
+      context.unsafeMaybeGetEagerDir(targetName) match {
+      | None() -> Array[]
+      | Some(dir) -> dir.getArrayRaw(key).map(this.type)
+      }
+    }
+  }
+
+  fun maybeGet(context: readonly Context, key: K): ?V {
+    arr = this.getArray(context, key);
+    if (arr.isEmpty()) None() else Some(arr[0])
+  }
+
+  fun items(context: readonly Context): mutable Iterator<(K, Array<V>)> {
+    context.getFeedDir(this.dirName).target match {
+    | None() -> void
+    | Some(targetName) ->
+      context.unsafeMaybeGetEagerDir(targetName) match {
+      | None() -> void
+      | Some(dir) ->
+        for ((k, valuesIter) in dir.unsafeGetFileIter()) {
+          vals = valuesIter.collect(Array).map(this.type);
+          if (!vals.isEmpty()) {
+            yield (this.keyType(k), vals)
+          }
+        }
+      }
+    }
+  }
+
+  fun changesAfter(context: readonly Context, since: Tick): FeedDiff<K> {
+    feed = context.getFeedDir(this.dirName);
+    curTick = context.getTick();
+    (isReset, rawKeys) = feed.changesAfterRaw(curTick, since);
+    if (isReset) {
+      FeedReset(curTick)
+    } else {
+      typedKeys = SortedSet<K>[];
+      for (k in rawKeys) {
+        !typedKeys = typedKeys.set(this.keyType(k))
+      };
+      FeedDelta(typedKeys, curTick)
+    }
+  }
+
+  fun setWatermark(
+    context: mutable Context,
+    sessionId: String,
+    tick: Tick,
+  ): void {
+    context.requireWritable();
+    feed = context.getFeedDir(this.dirName);
+    context.setFeedDir(feed.setWatermark(sessionId, tick));
+  }
+
+  fun removeWatermark(context: mutable Context, sessionId: String): void {
+    context.requireWritable();
+    feed = context.getFeedDir(this.dirName);
+    context.setFeedDir(feed.removeWatermark(sessionId));
+  }
+
+  fun purge(context: mutable Context, minActiveTick: ?Tick = None()): void {
+    context.requireWritable();
+    feed = context.getFeedDir(this.dirName);
+    context.setFeedDir(feed.purge(context.getTick(), minActiveTick));
+  }
+}
+
+module end;

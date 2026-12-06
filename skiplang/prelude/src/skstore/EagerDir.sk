@@ -891,6 +891,7 @@ base class EagerDir protected {
   protected purgedSources: SortedMap<Key, SortedSet<Key>> = SortedMap[],
   protected purgedTicks: DMap<Key, Bool> = DMap::empty(),
   protected digests: SortedMap<Key, String> = SortedMap[],
+  feeds: SortedSet<DirName> = SortedSet[],
 } extends Dir {
   fun isPurgedTransient(): Bool {
     this.purged && this.storage != DSPersisted()
@@ -1002,6 +1003,18 @@ base class EagerDir protected {
   }
   fun withTimeStack(timeStack: TimeStack): this {
     this with {timeStack}
+  }
+
+  fun withFeeds(feeds: SortedSet<DirName>): this {
+    this with {feeds}
+  }
+
+  fun addFeed(feedName: DirName): this {
+    this with {feeds => this.feeds.set(feedName)}
+  }
+
+  fun removeFeed(feedName: DirName): this {
+    this with {feeds => this.feeds.remove(feedName)}
   }
 
   // Count physical buffers separately from compacted rows: newer entries can
@@ -2778,6 +2791,9 @@ base class EagerDir protected {
     };
 
     context.addDirty(this.typed(), k);
+    if (!this.feeds.isEmpty()) {
+      context.markFeedsDirty(this.feeds, k);
+    };
     path = Path::create(this.dirName, k);
 
     if (this.totalSize != totalSize) {

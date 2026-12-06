@@ -1224,6 +1224,14 @@ mutable class Context private {
     Tick(ctx.getTick().value - 1000),
   mutable sourceOverride: ?Path = None(),
   mutable fromContext: ?Context = None(),
+  private mutable feeds: SortedMap<DirName, FeedDir> = SortedMap[],
+  private mutable feedsByTarget: SortedMap<
+    DirName,
+    SortedSet<DirName>,
+  > = SortedMap[],
+  private mutable dirtyFeeds: SortedMap<DirName, SortedSet<Key>> = SortedMap[],
+  private mutable changedFeeds: SortedSet<DirName> = SortedSet[],
+  private mutable changedFeedsTick: Tick = Tick(0),
 } {
   static fun create{
     canReuse: CanReuse = CRIfMatch(),
@@ -1626,6 +1634,11 @@ mutable class Context private {
       purgeFrom => this.purgeFrom,
       sourceOverride => this.sourceOverride,
       fromContext => this.fromContext,
+      feeds => this.feeds,
+      feedsByTarget => this.feedsByTarget,
+      dirtyFeeds => this.dirtyFeeds,
+      changedFeeds => this.changedFeeds,
+      changedFeedsTick => this.changedFeedsTick,
     }
   }
 
@@ -1672,6 +1685,11 @@ mutable class Context private {
     this.!purgeFrom = ctx.purgeFrom;
     this.!sourceOverride = ctx.sourceOverride;
     this.!fromContext = ctx.fromContext;
+    this.!feeds = ctx.feeds;
+    this.!feedsByTarget = ctx.feedsByTarget;
+    this.!dirtyFeeds = ctx.dirtyFeeds;
+    this.!changedFeeds = ctx.changedFeeds;
+    this.!changedFeedsTick = ctx.changedFeedsTick;
   }
 
   readonly fun getReads(): SortedSet<Path> {
@@ -2158,6 +2176,7 @@ mutable class Context private {
         this.!dirty = SortedMap[];
         this.!dirtyReaders = SortedMap[];
         withChanges = this.checkPostponables();
+        this.flushFeeds();
         if (!withChanges) {
           this.purgeTransientDirs();
           if (
@@ -2479,7 +2498,112 @@ mutable class Context private {
   mutable fun setDir(dir: Dir): void {
     this.requireWritable();
     dirName = dir.getDirName();
-    this.!dirs = this.dirs.set(this.tick, dirName, dir);
+    newDir = dir match {
+    | eager @ EagerDir _ ->
+      this.feedsByTarget.maybeGet(dirName) match {
+      | Some(attached) if (!attached.isEmpty()) ->
+        replaced = this.unsafeMaybeGetEagerDir(dirName) match {
+        | None() -> true
+        | Some(oldDir) -> oldDir.timeStack != eager.timeStack
+        };
+        if (replaced) {
+          for (feedName in attached) {
+            this.maybeGetFeedDir(feedName).each(feed -> {
+              this.clearDirtyFeed(feedName);
+              this.setFeedDir(feed.resetAt(this.tick, Some(dirName)));
+              this.markFeedChanged(feedName)
+            })
+          };
+          eager.withFeeds(eager.feeds.union(attached))
+        } else {
+          dir
+        }
+      | _ -> dir
+      }
+    | _ -> dir
+    };
+    this.!dirs = this.dirs.set(this.tick, dirName, newDir);
+  }
+
+  mutable fun attachFeedTarget(feedName: DirName, targetName: DirName): void {
+    this.requireWritable();
+    cur = this.feedsByTarget.maybeGet(targetName).default(SortedSet[]);
+    this.!feedsByTarget = this.feedsByTarget.set(targetName, cur.set(feedName));
+  }
+
+  mutable fun detachFeedTarget(feedName: DirName, targetName: DirName): void {
+    this.requireWritable();
+    this.feedsByTarget.maybeGet(targetName).each(cur -> {
+      next = cur.remove(feedName);
+      this.!feedsByTarget = if (next.isEmpty()) {
+        this.feedsByTarget.remove(targetName)
+      } else {
+        this.feedsByTarget.set(targetName, next)
+      }
+    })
+  }
+
+  readonly fun maybeGetFeedDir(feedName: DirName): ?FeedDir {
+    this.feeds.maybeGet(feedName)
+  }
+
+  readonly fun getFeedDir(feedName: DirName): FeedDir {
+    this.feeds.maybeGet(feedName) match {
+    | None() -> invariant_violation(`FeedDir ${feedName} does not exist`)
+    | Some(feed) -> feed
+    }
+  }
+
+  mutable fun setFeedDir(feed: FeedDir): void {
+    this.requireWritable();
+    this.!feeds = this.feeds.set(feed.dirName, feed);
+  }
+
+  mutable fun removeFeedDir(feedName: DirName): void {
+    this.requireWritable();
+    this.!feeds = this.feeds.remove(feedName);
+  }
+
+  readonly fun getChangedFeeds(): SortedSet<DirName> {
+    this.changedFeeds
+  }
+
+  mutable fun markFeedChanged(feedName: DirName): void {
+    this.requireWritable();
+    if (this.changedFeedsTick != this.tick) {
+      this.!changedFeeds = SortedSet[];
+      this.!changedFeedsTick = this.tick
+    };
+    this.!changedFeeds = this.changedFeeds.set(feedName);
+  }
+
+  mutable fun clearDirtyFeed(feedName: DirName): void {
+    this.requireWritable();
+    this.!dirtyFeeds = this.dirtyFeeds.remove(feedName);
+  }
+
+  mutable fun markFeedsDirty(feedNames: SortedSet<DirName>, key: Key): void {
+    this.requireWritable();
+    for (feedName in feedNames) {
+      existing = this.dirtyFeeds.maybeGet(feedName).default(SortedSet[]);
+      this.!dirtyFeeds = this.dirtyFeeds.set(feedName, existing.set(key))
+    }
+  }
+
+  private mutable fun flushFeeds(): void {
+    if (this.changedFeedsTick != this.tick) {
+      this.!changedFeeds = SortedSet[];
+      this.!changedFeedsTick = this.tick
+    };
+    if (this.dirtyFeeds.isEmpty()) return void;
+    for (feedName => keys in this.dirtyFeeds) {
+      this.maybeGetFeedDir(feedName).each(feed -> {
+        updated = feed.recordChanges(this.tick, keys).purge(this.tick);
+        this.setFeedDir(updated);
+        this.markFeedChanged(feedName)
+      })
+    };
+    this.!dirtyFeeds = SortedMap[];
   }
 
   mutable fun getDir(dirName: DirName): Dir {
@@ -2605,6 +2729,15 @@ mutable class Context private {
     this.unsafeMaybeGetEagerDir(dirName) match {
     | None() -> void
     | Some(dir) ->
+      this.feedsByTarget.maybeGet(dirName).each(attached -> {
+        for (feedName in attached) {
+          this.maybeGetFeedDir(feedName).each(feed -> {
+            this.clearDirtyFeed(feedName);
+            this.setFeedDir(feed.resetAt(this.tick));
+            this.markFeedChanged(feedName)
+          })
+        }
+      });
       for (parentName => _ in dir.parents) {
         this.unsafeMaybeGetEagerDir(parentName) match {
         | None() -> continue

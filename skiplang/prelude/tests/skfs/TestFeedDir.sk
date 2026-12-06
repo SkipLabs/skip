@@ -1,0 +1,318 @@
+/*****************************************************************************/
+/* Unit tests for FeedDir / FeedHandle. */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+@test
+fun testFeedDirBasicDeltasAndDerivedMap(): void {
+  context = SKStore.Context::mcreate{};
+  input = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/feed_input/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  doubled = input.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    SKStore.DirName::create("/feed_doubled/"),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.IntFile(values.first.value * 2))
+    },
+  );
+  feedName = SKStore.DirName::create("/feeds/doubled/");
+  feed = SKStore.FeedHandle::create(context, feedName, doubled);
+
+  // Initial snapshot reads through target.
+  T.expectEq(Some(SKStore.IntFile(20)), feed.maybeGet(context, SKStore.IID(1)));
+  T.expectEq(
+    Array[(SKStore.IID(1), 20), (SKStore.IID(2), 40)],
+    feed.items(context).map(p -> (p.i0, p.i1[0].value)).collect(Array),
+  );
+  context.update();
+
+  // since = Tick(0) triggers FeedReset (initial full load).
+  feed.changesAfter(context, SKStore.Tick(0)) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ -> invariant_violation("Expected FeedReset for Tick(0)")
+  };
+
+  // Write-equality no-op must not mark the feed dirty.
+  tNoop = context.getTick();
+  input.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  context.update();
+  T.expectEq(
+    Array<SKStore.DirName>[],
+    context.getChangedFeeds().collect(Array),
+  );
+  feed.changesAfter(context, tNoop) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array<SKStore.IID>[], keys.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("Unexpected FeedReset after no-op")
+  };
+
+  // Insert, update, delete, and multi-touch within a single tick.
+  t1 = context.getTick();
+  input.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(15)]);
+  input.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(16)]);
+  input.writeArray(context, SKStore.IID(2), Array[]);
+  input.writeArray(context, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+  context.update();
+
+  T.expectEq(Array[feedName], context.getChangedFeeds().collect(Array));
+  feed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(
+      Array[SKStore.IID(1), SKStore.IID(2), SKStore.IID(3)],
+      keys.collect(Array),
+    )
+  | SKStore.FeedReset _ -> invariant_violation("Expected FeedDelta at t1")
+  };
+  T.expectEq(Some(SKStore.IntFile(32)), feed.maybeGet(context, SKStore.IID(1)));
+  T.expectEq(None(), feed.maybeGet(context, SKStore.IID(2)));
+  T.expectEq(Some(SKStore.IntFile(60)), feed.maybeGet(context, SKStore.IID(3)));
+}
+
+@test
+fun testFeedDirWatermarksRetentionAndMaxJournalKeys(): void {
+  context = SKStore.Context::mcreate{};
+  input = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/feed_wm_input/"),
+    Array[],
+  );
+  // Default minRetainedTicks = 1, maxJournalKeys = 5.
+  feed = SKStore.FeedHandle::create(
+    context,
+    SKStore.DirName::create("/feeds/wm/"),
+    input,
+    1,
+    5,
+  );
+  context.update();
+
+  // Pin watermark at t1 so multi-tick deltas survive across t1 and t2.
+  t1 = context.getTick();
+  feed.setWatermark(context, "s1", t1);
+  input.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+  context.update();
+
+  t2 = context.getTick();
+  input.writeArray(context, SKStore.IID(2), Array[SKStore.IntFile(2)]);
+  context.update();
+
+  // Watermark pinned t1 -> both key 1 and key 2 are returned.
+  feed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array[SKStore.IID(1), SKStore.IID(2)], keys.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Watermark should pin t1")
+  };
+
+  // Remove watermark and write t3 -> minRetainedTicks = 1 keeps only t3, evicts t1 & t2.
+  feed.removeWatermark(context, "s1");
+  t3 = context.getTick();
+  input.writeArray(context, SKStore.IID(3), Array[SKStore.IntFile(3)]);
+  context.update();
+
+  feed.changesAfter(context, t1) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset after eviction of t1")
+  };
+  feed.changesAfter(context, t2) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset after eviction of t2")
+  };
+  feed.changesAfter(context, t3) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array[SKStore.IID(3)], keys.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("minRetainedTicks=1 should retain t3")
+  };
+
+  // Exceed maxJournalKeys (5) even with an active watermark -> forced eviction + FeedReset!
+  t4 = context.getTick();
+  feed.setWatermark(context, "stalled", t4);
+  for (i in Range(10, 14)) {
+    input.writeArray(context, SKStore.IID(i), Array[SKStore.IntFile(i)]);
+  };
+  context.update();
+  t5 = context.getTick();
+  for (i in Range(20, 24)) {
+    input.writeArray(context, SKStore.IID(i), Array[SKStore.IntFile(i)]);
+  };
+  context.update();
+
+  // Total keys would be 8 > maxJournalKeys (5): oldest tick t4 evicted!
+  feed.changesAfter(context, t4) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation(
+      "Expected FeedReset when maxJournalKeys guardrail evicts t4",
+    )
+  };
+  feed.changesAfter(context, t5) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(
+      Array[SKStore.IID(20), SKStore.IID(21), SKStore.IID(22), SKStore.IID(23)],
+      keys.collect(Array),
+    )
+  | SKStore.FeedReset _ ->
+    invariant_violation("t5 (4 keys <= 5) should remain retained")
+  };
+}
+
+@test
+fun testFeedDirRebindRemoveReplaceAndClose(): void {
+  context = SKStore.Context::mcreate{};
+  dirA = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/feed_a/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(100))],
+  );
+  dirB = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/feed_b/"),
+    Array[(SKStore.IID(2), SKStore.IntFile(200))],
+  );
+  feedName = SKStore.DirName::create("/feeds/switchable/");
+  feed = SKStore.FeedHandle::create(context, feedName, dirA);
+  feed.setWatermark(context, "sub", context.getTick());
+  context.update();
+
+  // 1. Rebind A -> B preserves watermark, resets delta stream, stops tracking A.
+  tRebind = context.getTick();
+  feed.rebind(context, dirB);
+  context.update();
+  T.expectEq(Some(dirB.dirName), feed.targetDirName(context));
+  T.expectEq(Array[feedName], context.getChangedFeeds().collect(Array));
+  T.expectEq(true, context.getFeedDir(feedName).watermarks.containsKey("sub"));
+  feed.changesAfter(context, tRebind) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset after rebind")
+  };
+  T.expectEq(
+    Some(SKStore.IntFile(200)),
+    feed.maybeGet(context, SKStore.IID(2)),
+  );
+
+  tAfterRebind = context.getTick();
+  dirA.writeArray(context, SKStore.IID(99), Array[SKStore.IntFile(999)]);
+  dirB.writeArray(context, SKStore.IID(3), Array[SKStore.IntFile(300)]);
+  context.update();
+  feed.changesAfter(context, tAfterRebind) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array[SKStore.IID(3)], keys.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected FeedDelta on new target B")
+  };
+
+  // 2. Replacing a derived target at the same DirName (via parent mapper)
+  //    re-attaches feeds automatically & triggers FeedReset.
+  derivedName = SKStore.DirName::create("/feed_derived/");
+  control = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/feed_control/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  _owner = control.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    SKStore.DirName::create("/feed_owner/"),
+    (ctx, _writer, _k, vs) ~> {
+      offset = vs.first.value;
+      _ = dirB.map(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        ctx,
+        derivedName,
+        (_c, w, k, vals) ~>
+          w.set(k, SKStore.IntFile(vals.first.value + offset))
+        ,
+      )
+    },
+  );
+  derivedHandle = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    derivedName,
+  );
+  feed.rebind(context, derivedHandle);
+  context.update();
+  T.expectEq(
+    Some(SKStore.IntFile(201)),
+    feed.maybeGet(context, SKStore.IID(2)),
+  );
+
+  tReplace = context.getTick();
+  control.writeArray(context, SKStore.IID(0), Array[SKStore.IntFile(10)]);
+  context.update();
+  feed.changesAfter(context, tReplace) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset when target dir is replaced")
+  };
+  T.expectEq(
+    Some(SKStore.IntFile(210)),
+    feed.maybeGet(context, SKStore.IID(2)),
+  );
+
+  tPostReplace = context.getTick();
+  dirB.writeArray(context, SKStore.IID(8), Array[SKStore.IntFile(800)]);
+  context.update();
+  feed.changesAfter(context, tPostReplace) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array[SKStore.IID(8)], keys.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation(
+      "Transferred feed should track writes on replaced target",
+    )
+  };
+  T.expectEq(
+    Some(SKStore.IntFile(810)),
+    feed.maybeGet(context, SKStore.IID(8)),
+  );
+
+  // 3. Removing target marks target not live (returns empty, triggers FeedReset).
+  tRemove = context.getTick();
+  context.removeDir(derivedName);
+  context.update();
+  T.expectEq(false, feed.hasLiveTarget(context));
+  T.expectEq(Array<SKStore.IntFile>[], feed.getArray(context, SKStore.IID(8)));
+  feed.changesAfter(context, tRemove) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset when target removed")
+  };
+
+  // 4. Rebind back to dirA and then close(): detaches cleanly from dirA.feeds.
+  feed.rebind(context, dirA);
+  context.update();
+  T.expectEq(
+    true,
+    context.unsafeGetEagerDir(dirA.dirName).feeds.contains(feedName),
+  );
+  feed.close(context);
+  T.expectEq(true, context.maybeGetFeedDir(feedName).isNone());
+  T.expectEq(
+    false,
+    context.unsafeGetEagerDir(dirA.dirName).feeds.contains(feedName),
+  );
+}
+
+module end;
