@@ -315,4 +315,168 @@ fun testFeedDirRebindRemoveReplaceAndClose(): void {
   );
 }
 
+@test
+fun testFeedDispatcherSyncAndAsyncCoalescedWithContextsSnapshots(): void {
+  dirAName = SKStore.DirName::create("/async_a/");
+  dirBName = SKStore.DirName::create("/async_b/");
+  dirCName = SKStore.DirName::create("/async_c/");
+  feedAName = SKStore.DirName::create("/feeds/async_a/");
+  feedBName = SKStore.DirName::create("/feeds/async_b/");
+  feedCName = SKStore.DirName::create("/feeds/async_c/");
+  dirA = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, dirAName);
+  dirB = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, dirBName);
+  feedA = SKStore.FeedHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    feedAName,
+  );
+  feedB = SKStore.FeedHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    feedBName,
+  );
+
+  // Initialize global `Contexts` with 3 directories + 3 feeds.
+  initCtx = SKStore.Context::mcreate{};
+  hA = initCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirAName,
+    Array[],
+  );
+  hB = initCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirBName,
+    Array[],
+  );
+  hC = initCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirCName,
+    Array[],
+  );
+  _ = SKStore.FeedHandle::create(initCtx, feedAName, hA, 10, 1000);
+  _ = SKStore.FeedHandle::create(initCtx, feedBName, hB, 10, 1000);
+  _ = SKStore.FeedHandle::create(initCtx, feedCName, hC, 10, 1000);
+  initCtx.update();
+  startTick = initCtx.getTick();
+  SKStore.gContextInit(initCtx.clone());
+
+  // 1. Verify `acquireContextSnapshot` pins `minActiveTick()` and
+  //    `releaseContextSnapshot` releases it.
+  snap0 = SKStore.acquireContextSnapshot("pin_test");
+  T.expectEq(startTick, snap0.tick);
+  T.expectEq(startTick, SKStore.getMinActiveTick());
+
+  // Commit 3 ticks into global `Contexts` while `pin_test` is held.
+  dispatcher = mutable SKStore.FeedDispatcher();
+  syncCalls = mutable Ref(0);
+  asyncCalls = mutable Ref(0);
+  asyncKeysA = mutable Vector<SKStore.IID>[];
+  asyncKeysB = mutable Vector<SKStore.IID>[];
+  untouchedCalls = mutable Ref(0);
+  closedFlag = mutable Ref(false);
+
+  _ = dispatcher.subscribe(
+    "sync_a",
+    Array[feedAName],
+    SKStore.DMSync(),
+    (_ctx, _changed, _tick) -> syncCalls.set(syncCalls.get() + 1),
+    () -> closedFlag.set(true),
+    startTick,
+  );
+  _ = dispatcher.subscribe(
+    "async_ab",
+    Array[feedAName, feedBName],
+    SKStore.DMAsyncCoalesced(),
+    (snap, changed, _tick) -> {
+      asyncCalls.set(asyncCalls.get() + 1);
+      T.expectEq(Array[feedAName, feedBName], changed.collect(Array));
+      feedA.changesAfter(snap, startTick) match {
+      | SKStore.FeedDelta(ks, _) -> for (k in ks) asyncKeysA.push(k)
+      | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset on A")
+      };
+      feedB.changesAfter(snap, startTick) match {
+      | SKStore.FeedDelta(ks, _) -> for (k in ks) asyncKeysB.push(k)
+      | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset on B")
+      }
+    },
+    () -> void,
+    startTick,
+  );
+  _ = dispatcher.subscribe(
+    "async_c",
+    Array[feedCName],
+    SKStore.DMAsyncCoalesced(),
+    (_ctx, _changed, _tick) -> untouchedCalls.set(untouchedCalls.get() + 1),
+    () -> void,
+    startTick,
+  );
+
+  // Tick 1: write key 1 to A.
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirA.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.withContextSnapshot("commit1", s -> dispatcher.onCommit(s.context));
+
+  // Tick 2: write key 2 to B.
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirB.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.withContextSnapshot("commit2", s -> dispatcher.onCommit(s.context));
+
+  // Tick 3: write key 3 to A.
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirA.writeArray(ctx, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.withContextSnapshot("commit3", s -> dispatcher.onCommit(s.context));
+
+  // `pin_test` still pins minActiveTick at startTick while main advanced +3 ticks!
+  T.expectEq(startTick, SKStore.getMinActiveTick());
+  SKStore.releaseContextSnapshot("pin_test");
+  T.expectEq(startTick.value + 3, SKStore.getMinActiveTick().value);
+
+  // Sync subscriber fired twice (ticks 1 & 3 where A changed); async has NOT fired yet.
+  T.expectEq(2, syncCalls.get());
+  T.expectEq(0, asyncCalls.get());
+
+  // Single coalesced async flush over borrowed `Contexts` snapshot delivers
+  // BOTH feeds atomically in 1 callback with merged deltas {1, 3} and {2}!
+  notified = dispatcher.flushFromContexts();
+  T.expectEq(1, notified);
+  T.expectEq(1, asyncCalls.get());
+  T.expectEq(0, untouchedCalls.get());
+  T.expectEq(Array[SKStore.IID(1), SKStore.IID(3)], asyncKeysA.toArray());
+  T.expectEq(Array[SKStore.IID(2)], asyncKeysB.toArray());
+
+  // Second flush with no new commits is a no-op.
+  T.expectEq(0, dispatcher.flushFromContexts());
+
+  // Exception inside `withContextSnapshot` must still release the snapshot!
+  caught = false;
+  try {
+    SKStore.withContextSnapshot("err_snap", _s -> {
+      invariant_violation("boom")
+    })
+  } catch {
+  | _ -> !caught = true
+  };
+  T.expectEq(true, caught);
+  ctxs = SKStore.gUnsafeContextsGet();
+  T.expectEq(false, ctxs.snapshots.containsKey("err_snap"));
+  SKStore.gUnsafeFree(ctxs);
+
+  // Unsubscribe invokes onClose cleanly.
+  dispatcher.unsubscribe("sync_a");
+  T.expectEq(true, closedFlag.get());
+  T.expectEq(false, dispatcher.hasSubscription("sync_a"));
+}
+
 module end;

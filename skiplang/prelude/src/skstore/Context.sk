@@ -2590,7 +2590,15 @@ mutable class Context private {
     }
   }
 
-  private mutable fun flushFeeds(): void {
+  mutable fun purgeFeeds(minActiveTick: Tick): void {
+    this.requireWritable();
+    if (this.feeds.isEmpty()) return void;
+    for (_ => feed in this.feeds) {
+      this.setFeedDir(feed.purge(this.tick, Some(minActiveTick)))
+    }
+  }
+
+  private mutable fun flushFeeds(minActiveTickOpt: ?Tick = None()): void {
     if (this.changedFeedsTick != this.tick) {
       this.!changedFeeds = SortedSet[];
       this.!changedFeedsTick = this.tick
@@ -2598,7 +2606,9 @@ mutable class Context private {
     if (this.dirtyFeeds.isEmpty()) return void;
     for (feedName => keys in this.dirtyFeeds) {
       this.maybeGetFeedDir(feedName).each(feed -> {
-        updated = feed.recordChanges(this.tick, keys).purge(this.tick);
+        updated = feed
+          .recordChanges(this.tick, keys)
+          .purge(this.tick, minActiveTickOpt);
         this.setFeedDir(updated);
         this.markFeedChanged(feedName)
       })
@@ -3156,13 +3166,39 @@ class Fork(
   postponables: Queue<FPostponable> = Queue[],
 )
 
-class Contexts(main: Context, forks: SortedMap<String, Fork> = SortedMap[]) {
+class ContextSnapshot(context: Context, tick: Tick)
+
+class Contexts(
+  main: Context,
+  forks: SortedMap<String, Fork> = SortedMap[],
+  snapshots: SortedMap<String, ContextSnapshot> = SortedMap[],
+) {
   //
   fun get(optName: ?String): Context {
     optName match {
     | Some(name) -> this.forks[name].context
     | _ -> this.main
     }
+  }
+
+  fun minActiveTick(): Tick {
+    acc = this.main.getTick();
+    for (_ => fork in this.forks) !acc = min(acc, fork.from);
+    for (_ => snap in this.snapshots) !acc = min(acc, snap.tick);
+    acc
+  }
+
+  fun withSnapshot(
+    name: String,
+    from: ?String = None(),
+  ): (Contexts, ContextSnapshot) {
+    ctx = this.get(from);
+    snap = ContextSnapshot(ctx, ctx.getTick());
+    (this with {snapshots => this.snapshots.set(name, snap)}, snap)
+  }
+
+  fun withoutSnapshot(name: String): Contexts {
+    this with {snapshots => this.snapshots.remove(name)}
   }
 
   fun check(
@@ -3431,6 +3467,71 @@ native fun pallocCompactIfNeededSync(threshold: Float, sync: UInt32): Int;
 fun gContextInit(context: Context, fork: ?String = None()): void {
   invariant(fork.isNone(), "Init can only be used to init main context");
   gContextsInit(Contexts(context))
+}
+
+// Borrow an immutable snapshot of `from` (default: main) by registering it in
+// `Contexts.snapshots`. While registered, `sk_context_sync_commit` preserves
+// the snapshot in shared memory with zero copying and `minActiveTick()` stays
+// pinned at or below `snap.tick`.
+fun acquireContextSnapshot(
+  name: String,
+  from: ?String = None(),
+  isSync: Bool = false,
+): ContextSnapshot {
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
+  if (!contexts.has(from)) {
+    gUnsafeFree(contexts);
+    gGlobalUnlock();
+    invariant_violation(`Source context '${from}' doesn't exist.`)
+  };
+  (new_contexts, snap) = contexts.withSnapshot(name, from);
+  gUnsafeFree(contexts);
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gContextsReplaceNoLock(new_contexts, sync);
+  gGlobalUnlock();
+  snap
+}
+
+fun releaseContextSnapshot(name: String, isSync: Bool = false): void {
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
+  if (!contexts.snapshots.containsKey(name)) {
+    gUnsafeFree(contexts);
+    gGlobalUnlock();
+    return void
+  };
+  new_contexts = contexts.withoutSnapshot(name);
+  gUnsafeFree(contexts);
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gContextsReplaceNoLock(new_contexts, sync);
+  gGlobalUnlock();
+}
+
+fun withContextSnapshot<T>(
+  name: String,
+  f: ContextSnapshot -> T,
+  from: ?String = None(),
+): T {
+  snap = acquireContextSnapshot(name, from);
+  try {
+    res = f(snap);
+    releaseContextSnapshot(name);
+    res
+  } catch {
+  | exn ->
+    releaseContextSnapshot(name);
+    throw exn
+  }
+}
+
+fun getMinActiveTick(): Tick {
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
+  minTick = contexts.minActiveTick();
+  gUnsafeFree(contexts);
+  gGlobalUnlock();
+  minTick
 }
 
 @debug

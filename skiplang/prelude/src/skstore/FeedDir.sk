@@ -268,4 +268,144 @@ class FeedHandle<K: Key, V: File>(
   }
 }
 
+/*****************************************************************************/
+/* Multi-port FeedSubscription & asynchronous snapshot FeedDispatcher. */
+/*****************************************************************************/
+
+base class DeliveryMode uses Equality {
+  children =
+  // Flush synchronously inside `onCommit` (deterministic tests / CLI).
+  | DMSync()
+  // Coalesce multi-tick changes; flushed asynchronously on an immutable
+  // snapshot via `flushPending(snapshot)` or `flushFromContexts()`.
+  | DMAsyncCoalesced()
+}
+
+mutable class FeedSubscription(
+  id: String,
+  feeds: SortedSet<DirName>,
+  mode: DeliveryMode,
+  onChange: (readonly Context, SortedSet<DirName>, Tick) -> void,
+  onClose: () -> void = () -> void,
+  mutable lastNotifiedTick: Tick = Tick(0),
+  mutable closed: Bool = false,
+)
+
+mutable class FeedDispatcher(
+  private mutable subs: mutable UnorderedMap<
+    String,
+    mutable FeedSubscription,
+  > = mutable UnorderedMap[],
+  // Maps each FeedDir name to the latest commit tick where it changed.
+  private mutable feedLastChanged: mutable UnorderedMap<
+    DirName,
+    Tick,
+  > = mutable UnorderedMap[],
+) {
+  mutable fun subscribe(
+    id: String,
+    feeds: Array<DirName>,
+    mode: DeliveryMode,
+    onChange: (readonly Context, SortedSet<DirName>, Tick) -> void,
+    onClose: () -> void = () -> void,
+    from: Tick = Tick(0),
+  ): mutable FeedSubscription {
+    invariant(
+      !this.subs.containsKey(id),
+      `FeedSubscription '${id}' already exists`,
+    );
+    feedSet = SortedSet::createFromItems(feeds);
+    sub = mutable FeedSubscription(
+      id,
+      feedSet,
+      mode,
+      onChange,
+      onClose,
+      from,
+      false,
+    );
+    this.subs.set(id, sub);
+    sub
+  }
+
+  mutable fun unsubscribe(id: String): void {
+    this.subs.maybeGet(id).each(sub -> {
+      this.subs.remove(id);
+      if (!sub.closed) {
+        sub.!closed = true;
+        (sub.onClose)()
+      }
+    })
+  }
+
+  readonly fun hasSubscription(id: String): Bool {
+    this.subs.containsKey(id)
+  }
+
+  // Record changed feeds after a commit (`O(|changedFeeds|)`). Delivers
+  // `DMSync` subscribers immediately; leaves `DMAsyncCoalesced` subscribers
+  // pending for coalesced snapshot delivery.
+  mutable fun onCommit(
+    context: readonly Context,
+    changedFeedsOpt: ?SortedSet<DirName> = None(),
+  ): void {
+    changedFeeds = changedFeedsOpt.default(context.getChangedFeeds());
+    if (changedFeeds.isEmpty()) return void;
+    tick = context.getTick();
+    for (feedName in changedFeeds) {
+      this.feedLastChanged.set(feedName, tick)
+    };
+    _ = this.deliverMatching(context, DMSync());
+  }
+
+  // Deliver coalesced notifications to all pending `DMAsyncCoalesced`
+  // subscribers over the given immutable `snapshot` (`readonly Context`).
+  // Returns the number of subscribers notified.
+  mutable fun flushPending(snapshot: readonly Context): Int {
+    this.deliverMatching(snapshot, DMAsyncCoalesced())
+  }
+
+  // Borrow the latest immutable `Context` snapshot from global `Contexts`,
+  // flush all pending `DMAsyncCoalesced` subscribers against that consistent
+  // snapshot, and release the snapshot automatically (even on exception).
+  mutable fun flushFromContexts(
+    snapshotName: String = "__feed_notifier__",
+    from: ?String = None(),
+  ): Int {
+    withContextSnapshot(
+      snapshotName,
+      snap -> this.flushPending(snap.context),
+      from,
+    )
+  }
+
+  private mutable fun deliverMatching(
+    snapshot: readonly Context,
+    targetMode: DeliveryMode,
+  ): Int {
+    snapTick = snapshot.getTick();
+    notified = 0;
+    // Snapshot current subscriber list so callbacks may subscribe/unsubscribe.
+    activeSubs = this.subs.values().collect(Array);
+    for (sub in activeSubs) {
+      if (sub.closed || sub.mode != targetMode) continue;
+      if (sub.lastNotifiedTick >= snapTick) continue;
+      affected = SortedSet<DirName>[];
+      for (feedName in sub.feeds) {
+        this.feedLastChanged.maybeGet(feedName) match {
+        | Some(t) if (t > sub.lastNotifiedTick && t <= snapTick) ->
+          !affected = affected.set(feedName)
+        | _ -> void
+        }
+      };
+      if (!affected.isEmpty()) {
+        (sub.onChange)(snapshot, affected, snapTick);
+        sub.!lastNotifiedTick = snapTick;
+        !notified = notified + 1
+      }
+    };
+    notified
+  }
+}
+
 module end;
