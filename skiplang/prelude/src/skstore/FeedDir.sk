@@ -14,6 +14,7 @@ class FeedDir{
   dirName: DirName,
   target: ?DirName,
   created: Tick,
+  lastChangedTick: Tick,
   tombLimit: ?Tick = None(),
   journal: SortedMap<Tick, SortedSet<Key>> = SortedMap[],
   journalKeyCount: Int = 0,
@@ -28,6 +29,62 @@ class FeedDir{
     }
   }
 
+  static fun bind(
+    context: mutable Context,
+    feedName: DirName,
+    targetDirName: DirName,
+    minRetainedTicks: Int = 1,
+    maxJournalKeys: Int = 100000,
+  ): void {
+    context.requireWritable();
+    context.maybeGetFeedDir(feedName) match {
+    | None() ->
+      targetDir = context.unsafeGetEagerDir(targetDirName);
+      context.attachFeedTarget(feedName, targetDirName);
+      context.setDir(targetDir.addFeed(feedName));
+      curTick = context.getTick();
+      feed = FeedDir{
+        dirName => feedName,
+        target => Some(targetDirName),
+        created => curTick,
+        lastChangedTick => curTick,
+        tombLimit => Some(curTick.prev()),
+        minRetainedTicks,
+        maxJournalKeys,
+      };
+      context.setFeedDir(feed);
+      context.markFeedChanged(feedName)
+    | Some(existing) ->
+      if (existing.target == Some(targetDirName)) {
+        // Ensure target still carries `feedName` (e.g. if recreated).
+        context.unsafeMaybeGetEagerDir(targetDirName).each(dir -> {
+          if (!dir.feeds.contains(feedName)) {
+            context.setDir(dir.addFeed(feedName))
+          }
+        });
+        return void
+      };
+      existing.target.each(oldTargetName -> {
+        context.detachFeedTarget(feedName, oldTargetName);
+        context.unsafeMaybeGetEagerDir(oldTargetName).each(oldDir -> {
+          context.setDir(oldDir.removeFeed(feedName))
+        })
+      });
+      newDir = context.unsafeGetEagerDir(targetDirName);
+      context.attachFeedTarget(feedName, targetDirName);
+      context.setDir(newDir.addFeed(feedName));
+      context.clearDirtyFeed(feedName);
+      context.setFeedDir(
+        existing.resetAt(context.getTick(), Some(targetDirName)),
+      );
+      context.markFeedChanged(feedName)
+    }
+  }
+
+  fun hasChangesSince(start: Tick): Bool {
+    this.lastChangedTick >= start
+  }
+
   fun recordChanges(tick: Tick, keys: SortedSet<Key>): this {
     if (keys.isEmpty()) return this;
     (merged, added) = this.journal.maybeGet(tick) match {
@@ -37,6 +94,7 @@ class FeedDir{
       (combined, combined.size() - existing.size())
     };
     this with {
+      lastChangedTick => max(this.lastChangedTick, tick),
       journal => this.journal.set(tick, merged),
       journalKeyCount => this.journalKeyCount + added,
     }
@@ -45,6 +103,7 @@ class FeedDir{
   fun resetAt(tick: Tick, newTarget: ?DirName = this.target): this {
     this with {
       target => newTarget,
+      lastChangedTick => max(this.lastChangedTick, tick),
       tombLimit => static::maxTickOpt(this.tombLimit, tick),
       journal => SortedMap[],
       journalKeyCount => 0,
@@ -117,6 +176,37 @@ class FeedDir{
     _ = currentTick;
     (false, acc)
   }
+
+  fun notifyWatch(
+    context: readonly Context,
+    start: Tick,
+    from: Tick,
+    fn: (Array<(Key, Array<File>)>, Tick, Bool) ~> void,
+  ): void {
+    this.target match {
+    | None() -> void
+    | Some(targetName) ->
+      context.unsafeMaybeGetEagerDir(targetName).each(dir -> {
+        (init, keys) = if (
+          this.created >= start ||
+          dir.created >= start ||
+          start <= from
+        ) {
+          (true, dir.keys())
+        } else {
+          (isReset, changed) = this.changesAfterRaw(context.getTick(), start);
+          if (isReset) (true, dir.keys()) else (false, changed)
+        };
+        if (init || !keys.isEmpty()) {
+          result = mutable Vector[];
+          for (key in keys) {
+            result.push((key, dir.getArrayRaw(key)))
+          };
+          fn(result.toArray(), context.getTick(), !init)
+        }
+      })
+    }
+  }
 }
 
 class FeedHandle<K: Key, V: File>(
@@ -144,6 +234,7 @@ class FeedHandle<K: Key, V: File>(
       dirName => feedName,
       target => Some(target.dirName),
       created => curTick,
+      lastChangedTick => curTick,
       tombLimit => Some(curTick.prev()),
       minRetainedTicks,
       maxJournalKeys,

@@ -55,6 +55,13 @@ class TNWatch<K: Key, F: File>{
   fn: (Array<(K, Array<F>)>, Tick, Bool) ~> void,
 } extends NWatch
 
+class NFeedWatch{
+  feedName: DirName,
+  from: Tick,
+  close: () ~> void,
+  fn: (Array<(Key, Array<File>)>, Tick, Bool) ~> void,
+} extends CmdKind
+
 value class Sub(
   lock: Mutex,
   cond: Condition,
@@ -64,6 +71,7 @@ value class Sub(
   fun dirNames(context: readonly Context): mutable Iterator<DirName> {
     this.cmd match {
     | NWatch{dirNameGetter} -> Some(dirNameGetter(context)).iterator()
+    | NFeedWatch{feedName} -> Some(feedName).iterator()
     | NMultipleDirs(_, dirSubs) ->
       dirSubs.iterator().map(dirSub -> dirSub.dirName)
     }
@@ -2363,6 +2371,10 @@ mutable class Context private {
         dir.notifySubWatch(start, this.tick, nWatch, ctxOpt)
       | _ -> void
       }
+    | NFeedWatch{feedName, from, fn} ->
+      this.maybeGetFeedDir(feedName).each(feed ->
+        feed.notifyWatch(this, start, from, fn)
+      )
     };
     mutexUnlock(lock)
   }
@@ -2382,11 +2394,17 @@ mutable class Context private {
       this.sessions.filter((k, _) -> !ignoredSessions.contains(k)).values(),
       void,
       (ctx, sub, _) ~> {
-        affected = sub.dirNames(ctx.fromSome()).any(dirName ->
-          changedDirNames.contains(dirName)
-        );
+        c = ctx.fromSome();
+        affected = sub.cmd match {
+        | NFeedWatch{feedName} ->
+          c
+            .maybeGetFeedDir(feedName)
+            .map(feed -> feed.hasChangesSince(start))
+            .default(false)
+        | _ -> sub.dirNames(c).any(dirName -> changedDirNames.contains(dirName))
+        };
         if (!affected) return void;
-        ctx.fromSome().notifySub(sub, start);
+        c.notifySub(sub, start);
       },
     )
   }

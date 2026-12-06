@@ -395,16 +395,16 @@ module SKStore;
 extension class Sub {
   fun dirSubs(): Array<DirSub> {
     this.cmd match {
-    | NWatch _ -> Array[]
     | NMultipleDirs(_, dirSubs) -> dirSubs
+    | _ -> Array[]
     }
   }
 
   fun mapDirSubs(f: DirSub -> DirSub): this {
     this.cmd match {
-    | NWatch _ -> this
     | NMultipleDirs(c, dirSubs) ->
       this with {cmd => NMultipleDirs(c, dirSubs.map(f))}
+    | _ -> this
     }
   }
 }
