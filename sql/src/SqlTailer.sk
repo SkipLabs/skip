@@ -143,7 +143,7 @@ fun tailShouldWake(
     context.unsafeMaybeGetEagerDir(dirName) match {
     | None() -> void
     | Some(dir) ->
-      if (dir.changesAfterIsResetOrNonEmpty(tick)) {
+      if (dir.changesAfterIsResetOrNonEmpty(context, tick)) {
         return true
       }
     }
@@ -410,8 +410,11 @@ extension class Sub {
 }
 
 extension base class EagerDir {
-  fun changesAfterIsResetOrNonEmpty(tick: Tick): Bool {
-    (isReset, changes) = this.getChangesAfter(tick);
+  fun changesAfterIsResetOrNonEmpty(
+    context: readonly Context,
+    tick: Tick,
+  ): Bool {
+    (isReset, changes) = context.feedChangesAfter(this.dirName, tick);
     isReset || !changes.isEmpty()
   }
 
@@ -447,7 +450,7 @@ extension base class EagerDir {
       // zero-checkpoint chunk - otherwise it won't be applied
       // TODO: optimisation, request all 0 tables first
       !chunkingDisabled = true;
-      (shouldRebuild, changes) = this.getChangesAfter(since);
+      (shouldRebuild, changes) = context.feedChangesAfter(this.dirName, since);
       (shouldRebuild, changes.iterator())
     };
 

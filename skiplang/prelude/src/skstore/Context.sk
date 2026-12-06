@@ -2335,6 +2335,7 @@ mutable class Context private {
             None()
           };
           producedOutput = dir.notifySubUpdates(
+            this,
             startOpt,
             writer,
             dirSub.entity,
@@ -2565,6 +2566,32 @@ mutable class Context private {
         this.feedsByTarget.set(targetName, next)
       }
     })
+  }
+
+  readonly fun feedChangesAfter(
+    targetDirName: DirName,
+    since: Tick,
+    includeAllOnReset: Bool = false,
+  ): (Bool, SortedSet<Key>) {
+    feedName = FeedDir::feedNameForTarget(targetDirName);
+    this.maybeGetFeedDir(feedName) match {
+    | Some(feed) ->
+      (isReset, keys) = feed.changesAfterRaw(this.tick, since);
+      if (isReset && includeAllOnReset) {
+        allKeys = this.unsafeMaybeGetEagerDir(targetDirName) match {
+        | Some(dir) -> dir.getAllKeysWithValues()
+        | None() -> SortedSet[]
+        };
+        (true, allKeys)
+      } else {
+        (isReset, keys)
+      }
+    | None() ->
+      this.unsafeMaybeGetEagerDir(targetDirName) match {
+      | Some(dir) -> dir.getChangesAfter(since)
+      | None() -> (true, SortedSet[])
+      }
+    }
   }
 
   readonly fun maybeGetFeedDir(feedName: DirName): ?FeedDir {

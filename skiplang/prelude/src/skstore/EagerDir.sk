@@ -1341,7 +1341,7 @@ base class EagerDir protected {
     }
   }
 
-  protected fun getAllKeysWithValues(): SortedSet<Key> {
+  fun getAllKeysWithValues(): SortedSet<Key> {
     if (this.isPurgedTransient()) {
       return this.keys()
     };
@@ -3264,6 +3264,7 @@ base class EagerDir protected {
   }
 
   fun notifySubUpdates(
+    context: readonly Context,
     startOpt: ?Tick,
     writer: mutable Debug.BufferedWriter,
     entity: String,
@@ -3274,7 +3275,7 @@ base class EagerDir protected {
   ): Bool {
     (shouldRebuild, changes) = startOpt match {
     | Some(start) ->
-      (shouldRebuild, changes) = this.getChangesAfter(start);
+      (shouldRebuild, changes) = context.feedChangesAfter(this.dirName, start);
       (shouldRebuild, changes.iterator())
     | None() ->
       if (this.isPurgedTransient()) {

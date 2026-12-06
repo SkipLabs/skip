@@ -29,6 +29,27 @@ class FeedDir{
     }
   }
 
+  static fun feedNameForTarget(targetDirName: DirName): DirName {
+    DirName::create(`/skstore_feeds${targetDirName}`)
+  }
+
+  static fun bindForTarget(
+    context: mutable Context,
+    targetDirName: DirName,
+    minRetainedTicks: Int = 1,
+    maxJournalKeys: Int = 100000,
+  ): DirName {
+    feedName = static::feedNameForTarget(targetDirName);
+    static::bind(
+      context,
+      feedName,
+      targetDirName,
+      minRetainedTicks,
+      maxJournalKeys,
+    );
+    feedName
+  }
+
   static fun bind(
     context: mutable Context,
     feedName: DirName,
