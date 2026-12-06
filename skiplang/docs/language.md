@@ -3,6 +3,9 @@
 Dense, compiler-grounded reference for writing Skip (`.sk`) code. Sources of truth: `skiplang/compiler/src/`, `skiplang/compiler/{tests,invalid_tests}/`, and [modifiers-and-annotations.md](modifiers-and-annotations.md).
 
 Companion docs:
+- [index.md](index.md) — Skiplang overview & documentation map
+- [getting-started.md](getting-started.md) — toolchain installation, `skargo`, tests, Wasm32
+- [tutorial.md](tutorial.md) — progressive hands-on language & SKStore tutorial
 - [modifiers-and-annotations.md](modifiers-and-annotations.md) — full modifier & `@annotation` semantics
 - [stdlib.md](stdlib.md) — `std` prelude primitives, traits, collections, I/O, first-party packages
 - [tooling-and-ffi.md](tooling-and-ffi.md) — `skargo`, `sktest`, `skfmt`, `skc`, C/Wasm FFI
