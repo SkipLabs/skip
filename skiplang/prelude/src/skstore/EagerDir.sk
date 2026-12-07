@@ -1245,12 +1245,13 @@ base class EagerDir protected {
 
       addHelper = lastRow -> {
         if (lastRow.i4.size() > 0) {
+          rowTick = if (this.input) lastRow.i0 else Tick(0);
           data.push(
             FixedRow(
               lastRow.i3,
               lastRow.i4,
               lastRow.i1,
-              TickRange::create(lastRow.i0),
+              TickRange::create(rowTick),
             ),
           );
         } else if (this.input && lastRow.i0 > limit) {

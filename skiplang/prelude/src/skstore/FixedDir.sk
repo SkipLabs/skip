@@ -507,6 +507,14 @@ base class IFixedDir<
   protected static fun computeTags(
     array: mutable Vector<FixedRow<K, T>>,
   ): void {
+    allZero = true;
+    for (row in array) {
+      if (row.tag.current.value != 0 || row.tag.max.value != 0) {
+        !allZero = false;
+        break void
+      }
+    };
+    if (allZero) return void;
     _: TickRange = static::computeTags_(array, 0, array.size() - 1);
   }
 
