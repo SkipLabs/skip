@@ -445,7 +445,7 @@ untracked native fun unixNotify(String, Int32): Int32;
 /*****************************************************************************/
 
 class DataMapValue{
-  map: DMap<Path, (Path, Array<File>)> = DMap::empty(),
+  map: DMap<Path, Array<File>> = DMap::empty(),
   tombs: DMap<Path, Path> = DMap::empty(),
 } {
   static fun empty(): this {
@@ -459,26 +459,29 @@ class DataMapValue{
   fun set(
     tick: Tick,
     isMasking: Bool,
+    keepTombs: Bool,
     origSource: Path,
-    writer: Path, // different to origSource when explicitly tombstoning
+    writer: Path, // different to origSource when explicitly tombstoning inputs
     files: Array<File>,
   ): this {
     if (files.isEmpty()) {
       if (isMasking) {
         // mask out fixed data, for when you're iterating without tombs.
-        !this.map = this.map.set(tick, origSource, (writer, files))
+        !this.map = this.map.set(tick, origSource, files)
       } else {
         this.map.maybeGet(origSource) match {
         | None() -> void
         | Some _ -> !this.map = this.map.remove(origSource)
         };
       };
-      !this.tombs = this.tombs.set(tick, origSource, writer);
+      if (keepTombs) {
+        !this.tombs = this.tombs.set(tick, origSource, writer);
+      }
     } else {
-      if (this.tombs.containsKey(origSource)) {
+      if (keepTombs && this.tombs.containsKey(origSource)) {
         !this.tombs = this.tombs.remove(origSource)
       };
-      !this.map = this.map.set(tick, origSource, (origSource, files));
+      !this.map = this.map.set(tick, origSource, files);
     };
     this
   }
@@ -496,11 +499,11 @@ class DataMapValue{
       | (None(), Some((tick, v, w))) ->
         yield (tick, v, w, Array[]);
         !right = tombsIter.next()
-      | (Some((tick, k, (w, v))), None()) ->
-        yield (tick, k, w, v);
+      | (Some((tick, k, v)), None()) ->
+        yield (tick, k, k, v);
         !left = mapIter.next()
-      | (Some((tick, k, (w, v))), Some((_, k2, _))) if (k < k2) ->
-        yield (tick, k, w, v);
+      | (Some((tick, k, v)), Some((_, k2, _))) if (k < k2) ->
+        yield (tick, k, k, v);
         !left = mapIter.next()
       | (Some((t1, k1, _)), Some((t2, k2, w))) if (k1 == k2 && t1 == t2) ->
         yield (t2, k2, w, Array[]);
@@ -524,13 +527,13 @@ class DataMapValue{
       | (None(), Some((v, w, tick))) ->
         yield (tick.current, v, w, Array[]);
         !right = tombsIter.next()
-      | (Some((k, (w, v), tick)), None()) ->
-        yield (tick.current, k, w, v);
+      | (Some((k, v, tick)), None()) ->
+        yield (tick.current, k, k, v);
         !left = mapIter.next()
-      | (Some((k, (w, v), tick)), Some((k2, _, _))) if (k < k2) ->
-        yield (tick.current, k, w, v);
+      | (Some((k, v, tick)), Some((k2, _, _))) if (k < k2) ->
+        yield (tick.current, k, k, v);
         !left = mapIter.next()
-      | (Some((k, (w, v), tick)), Some((k2, _, _))) if (k == k2) ->
+      | (Some((k, v, tick)), Some((k2, w, _))) if (k == k2) ->
         yield (tick.current, k, w, v);
         !left = mapIter.next();
         !right = tombsIter.next()
@@ -544,13 +547,13 @@ class DataMapValue{
   fun maybeGet(source: Path): ?Array<File> {
     this.map.maybeGet(source) match {
     | None() -> if (this.tombs.containsKey(source)) Some(Array[]) else None()
-    | Some(x) -> Some(x.i1)
+    | Some(x) -> Some(x)
     }
   }
 }
 
 class DataMap<K: Orderable> private {
-  data: DMap<K, DMap<Path, (Path, Array<File>)>> = Nil(),
+  data: DMap<K, DMap<Path, Array<File>>> = Nil(),
   tombs: DMap<K, DMap<Path, Path>> = Nil(),
   nbrEntries: Int = 0,
 } {
@@ -2074,7 +2077,7 @@ base class EagerDir protected {
       fixed = FixedDataMapIterator::create(fixedIter);
 
       for (sourceFilesTick in modified.map.itemsWithTick()) {
-        (source, (_writer, files), tickRange) = sourceFilesTick;
+        (source, files, tickRange) = sourceFilesTick;
         tick = tickRange.current;
         while (!fixed.isEnd() && fixed.current().i1 < source) {
           if (fixed.current().i3.size() > 0) {
@@ -2599,7 +2602,14 @@ base class EagerDir protected {
       origSource,
       k,
     ).next() is Some _;
-    !map = map.set(context.getTick(), isMasking, origSource, writer, rvalues);
+    !map = map.set(
+      context.getTick(),
+      isMasking,
+      this.input,
+      origSource,
+      writer,
+      rvalues,
+    );
 
     mergedTransient: ?Array<File> = None();
     if (this.storage != DSPersisted()) {
