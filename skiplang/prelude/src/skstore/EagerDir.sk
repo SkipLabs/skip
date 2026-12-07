@@ -680,9 +680,17 @@ class FixedDataMap<K: Orderable, F: frozen>{
   private static fun fixedDataFactory(): Concrete<
     FixedDataFactory<K, Array<F>>,
   > {
-    (CompactFixedDir : Concrete<FixedDataFactory<Key, Array<File>>>) match {
-    | c @ Concrete<FixedDataFactory<K, Array<F>>> _ -> c
-    | _ -> FixedDir<K, Array<F>>
+    // `FixedDataFactory<+K, +F>` is covariant, so also match invariant
+    // `static` against `Concrete<FixedDataMap<Key, File>>` to prevent
+    // selecting `CompactFixedDir` for supertypes such as
+    // `FixedDataMap<Key, frozen>` or `FixedDataMap<Orderable, File>`.
+    if (static is Concrete<FixedDataMap<Key, File>> _) {
+      (CompactFixedDir : Concrete<FixedDataFactory<Key, Array<File>>>) match {
+      | c @ Concrete<FixedDataFactory<K, Array<F>>> _ -> c
+      | _ -> FixedDir<K, Array<F>>
+      }
+    } else {
+      FixedDir<K, Array<F>>
     }
   }
 
