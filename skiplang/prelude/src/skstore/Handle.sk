@@ -439,6 +439,7 @@ class LHandle<K: Key, +V: File> extends Handle<K, V> {
     dirName: DirName,
     f: (mutable Context, LHandle<K, V>, K) ~> Array<V>,
     collect: Bool = true,
+    storage: DirStorage = DSPersisted(),
   ): LHandle<K, V> {
     dir = TLazyDir::create(
       context,
@@ -447,6 +448,8 @@ class LHandle<K: Key, +V: File> extends Handle<K, V> {
         Some(f(context, LHandle(keyType, type, dirName), keyType(key)));
       },
       collect,
+      false,
+      storage,
     );
     LHandle(keyType, type, dir.getDirName())
   }
@@ -471,6 +474,7 @@ class MHandle<K: Key, +V: File> extends Handle<K, V> {
     dirName: DirName,
     f: (mutable Context, MHandle<K, V>, K) ~> Array<V>,
     collect: Bool = true,
+    storage: DirStorage = DSPersisted(),
   ): MHandle<K, V> {
     dir = TLazyDir::create(
       context,
@@ -480,6 +484,7 @@ class MHandle<K: Key, +V: File> extends Handle<K, V> {
       },
       collect,
       true, // compareOnUpdate
+      storage,
     );
     MHandle(keyType, type, dir.getDirName())
   }
@@ -519,6 +524,7 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     dirName: DirName,
     reducerOpt: ?IReducer<File> = None(),
     collect: Bool = true,
+    storage: DirStorage = DSPersisted(),
   ): EHandle<K2, V3> {
     dynParents = mutable Map[];
     parentSet = mutable Set[];
@@ -558,6 +564,7 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
       reducerOpt,
       false,
       collect,
+      storage,
     );
     EHandle(typeOutputKey, typeOutput, dirName)
   }
@@ -695,6 +702,7 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     rangeOpt: ?Array<KeyRange<K>> = None(),
     // Set false only when the mapper provides its own temporary regions.
     collect: Bool = true,
+    storage: DirStorage = DSPersisted(),
   ): EHandle<K2, V2> {
     static::genMultiMapReduce(
       typeKey,
@@ -704,6 +712,7 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
       dirName,
       None(),
       collect,
+      storage,
     )
   }
 
