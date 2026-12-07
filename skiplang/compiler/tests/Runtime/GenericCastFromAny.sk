@@ -1,0 +1,37 @@
+// Regression test: `for (x in flatMap(... filter(...)))` can produce a `GCast`
+// whose static GIR source type is `_` (`gtAny`) while the runtime SSA tree
+// extracted from `FastOption` carries a concrete scalar leaf (`SGCPointer`).
+// `ReactiveBodies.emitCast` must compare against `tree`'s actual leaf types
+// rather than `b.leaves(gtAny)` (which is empty).
+module Runtime_GenericCastFromAny;
+
+base class Item {
+  fun val(): Int;
+}
+class Leaf(v: Int) extends Item {
+  fun val(): Int {
+    this.v
+  }
+}
+
+fun readVal(item: Item): Int {
+  item.val()
+}
+
+@exptest
+fun main(): void {
+  groups: Array<Array<Item>> = Array[
+    Array[Leaf(1), Leaf(2)],
+    Array[Leaf(3), Leaf(4)],
+  ];
+  it = groups
+    .iterator()
+    .flatMap(g -> g.iterator().filter(item -> readVal(item) % 2 == 1));
+  sum = 0;
+  for (x in it) {
+    !sum = sum + readVal(x);
+  };
+  print_string(sum.toString())
+}
+
+module end;
