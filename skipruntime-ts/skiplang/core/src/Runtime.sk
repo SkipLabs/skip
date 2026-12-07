@@ -362,11 +362,7 @@ fun closeReactiveSessions(
   // TODO check global lock
   sessions.each(session -> {
     context.getSession(session).each(sub -> {
-      close = sub.cmd match {
-      | SKStore.NFeedWatch{close} -> close
-      | _ -> invariant_violation("Not manage session kind")
-      };
-      close();
+      sub.cmd.close();
       context.unsubscribe(session);
     })
   })
@@ -1001,7 +997,7 @@ fun subscribe(
             update,
           )
         },
-        close => notifier.close,
+        onClose => notifier.close,
       },
       None(),
       Some(from),
@@ -1022,11 +1018,7 @@ fun unsubscribe(
   update: Bool = true,
 ): void {
   context.getSession(session).each(sub -> {
-    close = sub.cmd match {
-    | SKStore.NFeedWatch{close} -> close
-    | _ -> invariant_violation("Not manage session kind")
-    };
-    close();
+    sub.cmd.close();
     context.unsubscribe(session);
     closeReactiveResource(context, session, update);
   });

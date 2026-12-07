@@ -380,6 +380,34 @@ class FeedHandle<K: Key, V: File>(
   }
 }
 
+class NFeedWatch{
+  feedName: DirName,
+  from: Tick,
+  onClose: () ~> void,
+  fn: (Array<(Key, Array<File>)>, Tick, Bool) ~> void,
+} extends CmdKind {
+  fun isAffected(
+    context: readonly Context,
+    start: Tick,
+    _changedDirNames: SortedSet<DirName>,
+  ): Bool {
+    context
+      .maybeGetFeedDir(this.feedName)
+      .map(feed -> feed.hasChangesSince(start))
+      .default(false)
+  }
+
+  fun notify(context: readonly Context, _sub: Sub, start: Tick): void {
+    context.maybeGetFeedDir(this.feedName).each(feed ->
+      feed.notifyWatch(context, start, this.from, this.fn)
+    )
+  }
+
+  fun close(): void {
+    (this.onClose)()
+  }
+}
+
 /*****************************************************************************/
 /* Multi-port FeedSubscription & asynchronous snapshot FeedDispatcher. */
 /*****************************************************************************/

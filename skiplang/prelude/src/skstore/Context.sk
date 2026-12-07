@@ -34,50 +34,25 @@ open base class FPostponable(created: Tick) extends Postponable {
 /* Sessions. */
 /*****************************************************************************/
 
-base class CmdMultipleDirs {
-  children =
-  | NUpdates{fileName: String}
-  | NNotify{fileName: String}
-  | NTail()
+base class CmdKind {
+  fun isAffected(
+    context: readonly Context,
+    start: Tick,
+    changedDirNames: SortedSet<DirName>,
+  ): Bool;
+
+  fun notify(context: readonly Context, sub: Sub, start: Tick): void;
+
+  overridable fun close(): void {
+    void
+  }
 }
-
-base class CmdKind
-
-class NMultipleDirs(CmdMultipleDirs, Array<DirSub>) extends CmdKind
-
-class NFeedWatch{
-  feedName: DirName,
-  from: Tick,
-  close: () ~> void,
-  fn: (Array<(Key, Array<File>)>, Tick, Bool) ~> void,
-} extends CmdKind
 
 value class Sub(
   lock: Mutex,
   cond: Condition,
   cmd: CmdKind,
   destinationSource: ?Int,
-) {
-  fun dirNames(_context: readonly Context): mutable Iterator<DirName> {
-    this.cmd match {
-    | NFeedWatch{feedName} -> Some(feedName).iterator()
-    | NMultipleDirs(_, dirSubs) ->
-      dirSubs.iterator().map(dirSub -> dirSub.dirName)
-    }
-  }
-}
-
-class DirSub(
-  dirName: DirName,
-  entity: String,
-  format: OutputFormat,
-  // the watermark is per-dir because tables can be added and removed
-  // from the mirror-set: they don't necessarily all move forward in
-  // lock-step.
-  getDestinationWatermark: (readonly Context) ~> ?Tick,
-  // this is a dir-specific filter
-  filter: (readonly Context, Bool, DirName) ~> (Key -> Bool) = (_, _, _) ~>
-    (_ -> true),
 )
 
 /*****************************************************************************/
@@ -2298,63 +2273,7 @@ mutable class Context private {
   private readonly fun notifySub(sub: Sub, start: Tick): void {
     lock = unfreezeLock(sub.lock);
     mutexLock(lock);
-    sub.cmd match {
-    | NMultipleDirs(NUpdates{fileName}, dirSubs) ->
-      file = IO.File::open(
-        fileName,
-        IO.OpenOptions{
-          write => true,
-          create => true,
-          append => true,
-          mode => 0o777,
-        },
-      );
-      o = x -> _ = file.write_all(x.bytes());
-      writer = mutable Debug.BufferedWriter(o, 4096);
-
-      producedAnyOutput = false;
-      for (dirSub in dirSubs) {
-        dirName = dirSub.dirName;
-        this.unsafeMaybeGetDir(dirName) match {
-        | Some(dir @ EagerDir _) ->
-          startOpt = if (start.value > 0) Some(start) else None();
-          ctxOpt = if (dir.isPurgedTransient()) {
-            Some(this.mclone())
-          } else {
-            None()
-          };
-          producedOutput = dir.notifySubUpdates(
-            this,
-            startOpt,
-            writer,
-            dirSub.entity,
-            dirSub.format,
-            dirSub.filter(this, false, dirName),
-            dirSub.getDestinationWatermark(this),
-            ctxOpt,
-          );
-          !producedAnyOutput = producedAnyOutput || producedOutput
-        | _ -> void
-        }
-      };
-      if (producedAnyOutput) {
-        // then we need to produce a checkpoint for flushing and committing
-        writer.write(`:${this.tick}\n`);
-        writer.flush();
-        flushStdout();
-      };
-
-      file.close()
-    | NMultipleDirs(NNotify{fileName}, _) ->
-      _ = unixNotify(fileName, Int32::truncate(start.value))
-    | NMultipleDirs(NTail(), _) ->
-      cond = unfreezeCond(sub.cond);
-      _ = condBroadcast(cond)
-    | NFeedWatch{feedName, from, fn} ->
-      this.maybeGetFeedDir(feedName).each(feed ->
-        feed.notifyWatch(this, start, from, fn)
-      )
-    };
+    sub.cmd.notify(this, sub, start);
     mutexUnlock(lock)
   }
 
@@ -2362,27 +2281,19 @@ mutable class Context private {
     start: Tick,
     ignoredSessions: Set<String> = Set[],
   ): void {
+    if (this.tick == start || this.sessions.isEmpty()) return void;
     changedDirNames = this.getGlobal("CHANGED_DIRS") match {
     | None() -> this.getDirsChangesAfter(start)
     | Some(x @ ChangedDirs _) -> x.value
     | _ -> invariant_violation("Wrong type for CHANGED_DIRS")
     };
-    if (this.tick == start) return void;
     readOnlyWithRegionFold(
       Some(this),
       this.sessions.filter((k, _) -> !ignoredSessions.contains(k)).values(),
       void,
       (ctx, sub, _) ~> {
         c = ctx.fromSome();
-        affected = sub.cmd match {
-        | NFeedWatch{feedName} ->
-          c
-            .maybeGetFeedDir(feedName)
-            .map(feed -> feed.hasChangesSince(start))
-            .default(false)
-        | _ -> sub.dirNames(c).any(dirName -> changedDirNames.contains(dirName))
-        };
-        if (!affected) return void;
+        if (!sub.cmd.isAffected(c, start, changedDirNames)) return void;
         c.notifySub(sub, start);
       },
     )
