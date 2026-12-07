@@ -51,10 +51,11 @@ int32_t sk_pop_dirty_page() {
 /* Interning primitives. */
 /*****************************************************************************/
 
-static char* shallow_intern(char* obj, size_t memsize, size_t leftsize) {
+static char* shallow_intern_with(char* obj, size_t memsize, size_t leftsize,
+                                 int noscan) {
   memsize += leftsize;
   size_t alloc_size = memsize + sizeof(uintptr_t);
-  char* mem = sk_palloc(alloc_size);
+  char* mem = noscan ? sk_palloc_noscan(alloc_size) : sk_palloc(alloc_size);
   *(uintptr_t*)mem = 1;
   mem += sizeof(uintptr_t);
   memcpy(mem, obj - leftsize, memsize);
@@ -110,7 +111,8 @@ static char* SKIP_intern_obj(sk_stack_t* st, char* obj) {
   size_t len = skip_object_len(ty, obj);
   size_t memsize = ty->m_userByteSize * len;
   size_t leftsize = uninterned_metadata_byte_size(ty);
-  char* result = shallow_intern(obj, memsize, leftsize);
+  int is_noscan = (ty != epointer_ty) && ((ty->m_refsHintMask & 1) == 0);
+  char* result = shallow_intern_with(obj, memsize, leftsize, is_noscan);
 
   if (ty != epointer_ty && (ty->m_refsHintMask & 1) != 0) {
     const size_t refMaskWordBitSize = sizeof(ty->m_refMask[0]) * 8;
@@ -144,9 +146,7 @@ static char* SKIP_intern_obj(sk_stack_t* st, char* obj) {
 }
 
 static char* SKIP_intern_string(char* obj) {
-  size_t memsize = get_sk_string(obj)->size + 1;
-  char* result = shallow_intern(obj, memsize, sk_string_header_size);
-  return result;
+  return sk_intern_string_palloc(obj);
 }
 
 void* SKIP_intern_shared(void* obj) {

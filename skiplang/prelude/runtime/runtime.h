@@ -376,10 +376,6 @@ Contexts sk_context_sync_commit(Contexts contexts, Contexts old_contexts,
                                 Contexts resolved_contexts, uint32_t sync);
 uint32_t SKIP_has_fork_context(Contexts, Fork);
 
-#ifdef SKIP64
-void sk_add_ftable(void* ptr, size_t size);
-void* sk_get_ftable(size_t size);
-#endif
 void sk_global_lock(void);
 void sk_global_unlock(void);
 void sk_incr_ref_count(void*);
@@ -391,6 +387,9 @@ char* sk_new_const(char* cst);
 void sk_obstack_attach_page(sk_obstack_t* lpage, sk_obstack_t* next);
 size_t sk_page_size(sk_obstack_t* page);
 void* sk_palloc(size_t size);
+void* sk_palloc_noscan(size_t size);
+char* sk_intern_string_palloc(char* obj);
+void sk_unintern_string(char* obj);
 void sk_persist_consts(void);
 void sk_pfree_size(void*, size_t);
 void sk_print_int(SkipInt);
@@ -415,6 +414,7 @@ void SKIP_exit(SkipInt);
 void sk_heap_sort(sk_cell_t* arr, size_t n);
 #ifdef SKIP32
 int SKIP_get_version(void);
+void sk_persistent_write(char* addr, size_t size);
 #endif
 
 #endif

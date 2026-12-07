@@ -179,8 +179,11 @@ int main(int argc, char** argv) {
   if (!result && run(self, "check-foreign") != ERROR_MAPPING_VERSION)
     result = 8;
 
+  char bpath[256];
+  snprintf(bpath, sizeof(bpath), "%s.blobs", path);
   if (fd >= 0) close(fd);
   unlink(path);
+  unlink(bpath);
   unlink(lock);
   return result;
 }

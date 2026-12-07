@@ -16,15 +16,19 @@ __attribute__((noreturn)) void SKIP_throw_cruntime(int32_t code) {
   __builtin_trap();
 }
 
-static unsigned char* test_heap_end;
+unsigned char* heap_end = NULL;
+void sk_persistent_write(char* addr, size_t size) {
+  (void)addr;
+  (void)size;
+}
 void reset_heap_end(void) {
-  test_heap_end = (unsigned char*)(__builtin_wasm_memory_size(0) * 65536);
+  heap_end = (unsigned char*)(__builtin_wasm_memory_size(0) * 65536);
 }
 unsigned char* decr_heap_end(size_t size) {
-  if (test_heap_end == NULL) reset_heap_end();
-  test_heap_end -= size;
-  if (test_heap_end <= bump_pointer) __builtin_trap();
-  return test_heap_end;
+  if (heap_end == NULL) reset_heap_end();
+  heap_end -= size;
+  if (heap_end <= bump_pointer) __builtin_trap();
+  return heap_end;
 }
 
 typedef struct Node {

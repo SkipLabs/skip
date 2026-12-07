@@ -121,6 +121,16 @@ clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   -o "$runtime_test_dir/mapping-identity"
 "$runtime_test_dir/mapping-identity"
 
+clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -pthread "$runtime_test_sources/persistent_blobs_and_dedup.c" \
+  -o "$runtime_test_dir/blobs-dedup"
+"$runtime_test_dir/blobs-dedup"
+
+clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -pthread "$runtime_test_sources/persistent_segments_reclaim.c" \
+  -o "$runtime_test_dir/segments-reclaim"
+"$runtime_test_dir/segments-reclaim"
+
 for runtime_test_opt in -O0 -O2; do
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -161,6 +171,14 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -c \
   --export=check_size_classes --export=check_overflow \
   "$runtime_test_dir/size-classes.o" -o "$runtime_test_dir/size-classes.wasm"
 node "$runtime_test_sources/alloc_size_classes.mjs" "$runtime_test_dir/size-classes.wasm"
+
+clang --target=wasm32 -DSKIP32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin \
+  -Wall -Wextra -Werror -Wno-c2x-extensions -I"$runtime_test_sources/.." -c \
+  "$runtime_test_sources/wasm_segments_and_dedup.c" -o "$runtime_test_dir/wasm-seg-dedup.o"
+"$runtime_test_linker" --no-entry --initial-memory=16777216 \
+  --export=check_wasm_segments_and_dedup \
+  "$runtime_test_dir/wasm-seg-dedup.o" -o "$runtime_test_dir/wasm-seg-dedup.wasm"
+node "$runtime_test_sources/wasm_segments_and_dedup.mjs" "$runtime_test_dir/wasm-seg-dedup.wasm"
 
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -I"$runtime_test_sources/.." -c "$runtime_test_sources/string_to_float.c" \
