@@ -1660,7 +1660,7 @@ mutable class Specializer{
     this.trackedTypeArguments(tc.sclassID)
   }
 
-  private mutable fun trackedTypeArguments(id: SClassID): Array<Tclass> {
+  mutable fun trackedTypeArguments(id: SClassID): Array<Tclass> {
     if (this.classAudit.isSome()) {
       this.classAudit.fromSome().read(SClassIDKey(id))
     };
@@ -2102,7 +2102,9 @@ mutable class Specializer{
         sp.pos,
         List::createFromItems(innerTargs),
         (context, sp, innerTargs) ~> {
-          sp.requestFunction(name, innerTargs.toArray());
+          if (name.gname().id != "typeName") {
+            sp.requestFunction(name, innerTargs.toArray())
+          };
           k(context, sp, void)
         },
       )
@@ -2127,8 +2129,10 @@ mutable class Specializer{
           )
         },
       )
-    | GTypeSwitch{value} ->
-      // TypeSwitch on an Option type generates an isSome() call.
+    | GTypeSwitch{value, cases} ->
+      // TypeSwitch on an Option type generates an isSome() call, and any
+      // specialized GCaseType target must be discovered while class creation
+      // is active so variance supertypes/subtypes are populated.
       static::getTclass3CPS(
         context,
         sp,
@@ -2140,7 +2144,24 @@ mutable class Specializer{
           if (sp.trackedSClassGet(valType.sclassID).optionStyle.isSome()) {
             sp.requestMethod(context, "isSome", valType, Array[])
           };
-          k(context, sp, void)
+          typeCases = cases.filterMap(c ->
+            c match {
+            | GCaseType(gt) -> Some(gt)
+            | GCaseClass _ -> None()
+            }
+          );
+          if (typeCases.isEmpty()) {
+            k(context, sp, void)
+          } else {
+            static::getTclass3GTargsCPS(
+              context,
+              sp,
+              tparamEnv,
+              sp.pos,
+              List::createFromItems(typeCases),
+              (context, sp, _) ~> k(context, sp, void),
+            )
+          }
         },
       )
     | obj @ GObject _ ->
@@ -2607,16 +2628,95 @@ mutable class Specializer{
   // Some<readonly Foo> is substitutable in contexts
   // expecting a Some<Foo> and vice versa.
   private mutable fun isRuntimeSubType(t1: Tclass, t2: Tclass): Bool {
-    (t1.mutability, t2.mutability) match {
+    mutOk = (t1.mutability, t2.mutability) match {
     | (_, Readonly())
     | (Mutable(), _)
     | (Readonly(), DeepFrozen())
     | (DeepFrozen(), DeepFrozen()) ->
-      // Variance compares many pairs of type arguments. Sharing one set read
-      // avoids recording a separate predicate for every pair in that scan.
-      this.trackedSupertypesGet(t1.sclassID).contains(t2.sclassID)
+      true
+    | (DeepFrozen(), Mutable()) ->
+      this.trackedSClassGet(t2.sclassID).lazyGClass is ClosureBaseLazyGClass _
     | _ -> false
+    };
+    // Variance compares many pairs of type arguments. Sharing one set read
+    // avoids recording a separate predicate for every pair in that scan.
+    mutOk && this.trackedSupertypesGet(t1.sclassID).contains(t2.sclassID)
+  }
+
+  // Exact sound mutability subtyping for runtime TypeSwitch tests: unlike
+  // `isRuntimeSubType`, never permits Mutable -> DeepFrozen or Readonly ->
+  // DeepFrozen.
+  mutable fun isStrictTypeSwitchTclassSubType(t1: Tclass, t2: Tclass): Bool {
+    mutOk = (t1.mutability, t2.mutability) match {
+    | (_, Readonly())
+    | (DeepFrozen(), DeepFrozen())
+    | (Mutable(), Mutable()) ->
+      true
+    | (DeepFrozen(), Mutable()) ->
+      this.trackedSClassGet(t2.sclassID).lazyGClass is ClosureBaseLazyGClass _
+    | _ -> false
+    };
+    mutOk && this.isStrictTypeSwitchSubType(t1.sclassID, t2.sclassID)
+  }
+
+  mutable fun isStrictTypeSwitchSubType(
+    subId: SClassID,
+    superId: SClassID,
+  ): Bool {
+    if (subId == superId) return true;
+    if (!this.trackedSupertypesGet(subId).contains(superId)) return false;
+    superInfo = this.trackedSClassGet(superId);
+    superGClass = superInfo.gclass;
+    superName = superGClass.name;
+    seen = mutable UnorderedSet<SClassID>[];
+    stack = mutable Vector<SClassID>[subId];
+    ancOpt: ?SClassID = None();
+    while (!stack.isEmpty()) {
+      cur = stack.pop();
+      if (seen.maybeInsert(cur)) {
+        curInfo = this.trackedSClassGet(cur);
+        if (curInfo.gclass.name == superName) {
+          !ancOpt = Some(cur);
+          break void
+        };
+        for (parentId in curInfo.extends_.values()) {
+          stack.push(parentId)
+        }
+      }
+    };
+    ancOpt match {
+    | None() -> false
+    | Some(ancId) ->
+      ancTargs = this.trackedTypeArguments(ancId);
+      superTargs = this.trackedTypeArguments(superId);
+      for (i => v in superGClass.variances) {
+        t1 = ancTargs[i];
+        t2 = superTargs[i];
+        ok = v match {
+        | I.Vnone _ ->
+          this.isStrictTypeSwitchTclassSubType(t1, t2) &&
+            this.isStrictTypeSwitchTclassSubType(t2, t1)
+        | I.Vplus _ -> this.isStrictTypeSwitchTclassSubType(t1, t2)
+        | I.Vminus _ -> this.isStrictTypeSwitchTclassSubType(t2, t1)
+        };
+        if (!ok) break false
+      } else {
+        true
+      }
     }
+  }
+
+  mutable fun excludedSubtypesForTypeSwitch(
+    targetId: SClassID,
+  ): Array<SClassID> {
+    targetSc = this.trackedSClassGet(targetId).sclass;
+    excluded = mutable Vector<SClassID>[];
+    for (subId in targetSc.subtypes) {
+      if (!this.isStrictTypeSwitchSubType(subId, targetId)) {
+        excluded.push(subId)
+      }
+    };
+    excluded.toArray().sorted()
   }
 
   mutable fun specializeType(
@@ -4650,6 +4750,98 @@ mutable class FunSpecializer{
     }
   }
 
+  private mutable fun canonicalTypeNameOfGType(
+    context: mutable SKStore.Context,
+    gt: GType,
+  ): String {
+    t = this.specializeType(context, gt);
+    sc = this.specializer.exampleSClass(t);
+    static::normalizeSClassTypeName(
+      sc.id.id.replace("mutable ", "").replace("readonly ", ""),
+    )
+  }
+
+  private static fun splitTopLevelTypeArgs(s: String): Array<String> {
+    out = mutable Vector<String>[];
+    depth = 0;
+    start = s.getIter();
+    it = s.getIter();
+    while (!it.atEnd()) {
+      ch = it.current().fromSome();
+      if (ch == '<') {
+        !depth = depth + 1
+      } else if (ch == '>') {
+        !depth = depth - 1
+      } else if (ch == ',' && depth == 0) {
+        out.push(start.slice(it).trim());
+        _ = it.next();
+        !start = it.clone();
+        continue
+      };
+      _ = it.next()
+    };
+    out.push(start.slice(it).trim());
+    out.toArray()
+  }
+
+  private static fun normalizeSClassTypeName(raw: String): String {
+    s = raw.trim();
+    s.search(c -> c == '<') match {
+    | Some(openIt) if (s.endsWith(">")) ->
+      head = s.getIter().slice(openIt);
+      innerStart = openIt.clone();
+      _ = innerStart.next();
+      endIt = s.getEndIter();
+      _ = endIt.prev();
+      inner = innerStart.slice(endIt);
+      args = static::splitTopLevelTypeArgs(inner);
+      if (
+        (head == "FastOption.FlagOption" ||
+          head == "FastOption.SentinelOption") &&
+        args.size() == 2
+      ) {
+        elem = static::normalizeSClassTypeName(args[0]);
+        args[1] match {
+        | "FastOption.NoneTag" -> `None<${elem}>`
+        | "FastOption.SomeTag" -> `Some<${elem}>`
+        | _ -> `Option<${elem}>`
+        }
+      } else if (head.endsWith("::.ConcreteMetaImpl")) {
+        base_ = head.stripSuffix("::.ConcreteMetaImpl");
+        `Concrete<${static::normalizeSClassTypeName(`${base_}<${inner}>`)}>`
+      } else if (head.endsWith("::.ConcreteMeta")) {
+        base_ = head.stripSuffix("::.ConcreteMeta");
+        `Concrete<${static::normalizeSClassTypeName(`${base_}<${inner}>`)}>`
+      } else if (head.endsWith("::.BaseMetaImpl")) {
+        base_ = head.stripSuffix("::.BaseMetaImpl");
+        `Base<${static::normalizeSClassTypeName(`${base_}<${inner}>`)}>`
+      } else if (head.endsWith("::.BaseMeta")) {
+        base_ = head.stripSuffix("::.BaseMeta");
+        `Base<${static::normalizeSClassTypeName(`${base_}<${inner}>`)}>`
+      } else if (head.endsWith("::.ClassMeta")) {
+        base_ = head.stripSuffix("::.ClassMeta");
+        `Class<${static::normalizeSClassTypeName(`${base_}<${inner}>`)}>`
+      } else {
+        normArgs = args.map(static::normalizeSClassTypeName).join(", ");
+        `${head}<${normArgs}>`
+      }
+    | _ ->
+      if (s.endsWith("::.ConcreteMetaImpl")) {
+        `Concrete<${s.stripSuffix("::.ConcreteMetaImpl")}>`
+      } else if (s.endsWith("::.ConcreteMeta")) {
+        `Concrete<${s.stripSuffix("::.ConcreteMeta")}>`
+      } else if (s.endsWith("::.BaseMetaImpl")) {
+        `Base<${s.stripSuffix("::.BaseMetaImpl")}>`
+      } else if (s.endsWith("::.BaseMeta")) {
+        `Base<${s.stripSuffix("::.BaseMeta")}>`
+      } else if (s.endsWith("::.ClassMeta")) {
+        `Class<${s.stripSuffix("::.ClassMeta")}>`
+      } else {
+        s
+      }
+    }
+  }
+
   private mutable fun emitGCallFunction(
     context: mutable SKStore.Context,
     call: GCallFunctionBase,
@@ -4657,6 +4849,19 @@ mutable class FunSpecializer{
     pos: Pos,
     invokeSuccessors: ?Array<GBlockID>,
   ): void {
+    if (call.name.gname().id == "typeName" && call.targs.size() == 1) {
+      str = this.canonicalTypeNameOfGType(context, call.targs[0]);
+      c = this.constantUTF8String(UTF8String::make(str));
+      this.setValue(call, Exists(InstrLeaf(c.id)));
+      invokeSuccessors.each(succs ->
+        _ = this.emitJump{
+          target => this.mapSuccessor(succs[0]),
+          pos,
+          prettyName => call.prettyName,
+        }
+      );
+      return void
+    };
     smap = this.getFunSMap(context, call.targs);
     this.emitGCallFunctionWithSmap(
       context,
@@ -5168,24 +5373,49 @@ mutable class FunSpecializer{
       // so we know what we are casting to.
       flatValues = value.flattened();
       resultTree = this.scalarize(resultType);
+      flatResult = resultTree.flattened();
 
-      index = -1;
+      isCast = c is GCast _;
+      incompatible =
+        flatValues.size() != flatResult.size() ||
+        (isCast &&
+          flatValues.zip(flatResult).any(pair -> {
+            srcScalar = this.specializer.exampleSClass(
+              this.getInstr(pair.i0.i1).typ,
+            ).getScalarType();
+            dstScalar = this.specializer.exampleSClass(
+              pair.i1.i1,
+            ).getScalarType();
+            srcScalar.kind != dstScalar.kind ||
+              srcScalar.bitSize != dstScalar.bitSize
+          }));
 
-      Exists(
-        resultTree.map((_, t) -> {
-          !index = index + 1;
+      if (incompatible) {
+        // Dead branch of a specialized generic/type-parameter TypeSwitch
+        // (e.g. `Some<Int>(n)` when `T = String`, or `downcast<Int, (Int, Int)>`).
+        this.unreachable(
+          pos,
+          `Impossible cast from ${castValue.getType()} to ${resultType}`,
+        )
+      } else {
+        index = -1;
 
-          this.emitInstr(
-            resultInstrType{
-              id => this.iid(),
-              typ => t,
-              pos,
-              value => flatValues[index].i1,
-              prettyName => c.prettyName,
-            },
-          ).id
-        }),
-      )
+        Exists(
+          resultTree.map((_, t) -> {
+            !index = index + 1;
+
+            this.emitInstr(
+              resultInstrType{
+                id => this.iid(),
+                typ => t,
+                pos,
+                value => flatValues[index].i1,
+                prettyName => c.prettyName,
+              },
+            ).id
+          }),
+        )
+      }
     };
 
     this.setValue(c, val)
@@ -5495,10 +5725,278 @@ mutable class FunSpecializer{
   //    } else {
   //      bbb()
   //    }
+  private static fun typeMutability(t: Type): Mutability {
+    if (t.isDeepFrozen()) {
+      DeepFrozen()
+    } else if (t.isMutable()) {
+      Mutable()
+    } else {
+      Readonly()
+    }
+  }
+
+  private mutable fun tclassMutOkForTypeSwitch(
+    valMut: Mutability,
+    targetMut: Mutability,
+    targetInfo: SClassInfo,
+  ): Bool {
+    isClosureUpcast =
+      valMut == DeepFrozen() &&
+      targetMut == Mutable() &&
+      (targetInfo.lazyGClass is ClosureBaseLazyGClass _);
+    if (isClosureUpcast) {
+      true
+    } else if (targetInfo.sclass.isMutable) {
+      (valMut, targetMut) match {
+      | (_, Readonly())
+      | (DeepFrozen(), DeepFrozen())
+      | (Mutable(), Mutable()) ->
+        true
+      | _ -> false
+      }
+    } else {
+      !(valMut == DeepFrozen() && targetMut == Mutable())
+    }
+  }
+
+  private mutable fun isFastOptionSClass(sc: SClass): Bool {
+    sc.gclassName.id == "FastOption.FlagOption" ||
+      sc.gclassName.id == "FastOption.SentinelOption"
+  }
+
+  private mutable fun optionNoneCompatibleTclass(
+    valElemTc: Tclass,
+    targetElemTc: Tclass,
+  ): Bool {
+    if (
+      this.specializer.isStrictTypeSwitchTclassSubType(valElemTc, targetElemTc)
+    ) {
+      return true
+    };
+    valElemSc = this.specializer.trackedSClassGet(valElemTc.sclassID).sclass;
+    targetElemSc = this.specializer.trackedSClassGet(
+      targetElemTc.sclassID,
+    ).sclass;
+    if (
+      this.isFastOptionSClass(valElemSc) &&
+      this.isFastOptionSClass(targetElemSc)
+    ) {
+      valInner = this.specializer.trackedTypeArguments(valElemSc.id);
+      targetInner = this.specializer.trackedTypeArguments(targetElemSc.id);
+      valElemSc.gclassName == targetElemSc.gclassName &&
+        this.optionNoneCompatibleTclass(valInner[0], targetInner[0])
+    } else {
+      valElemIsRef =
+        !valElemSc.kind.isValueClass() &&
+        valElemSc.gclassName.id != "String";
+      targetElemIsRef =
+        !targetElemSc.kind.isValueClass() &&
+        targetElemSc.gclassName.id != "String";
+      valElemIsRef &&
+        targetElemIsRef &&
+        this.specializer.isStrictTypeSwitchTclassSubType(
+          targetElemTc,
+          valElemTc,
+        )
+    }
+  }
+
+  private mutable fun emitFastOptionIsSomePred(
+    inner: InstrInner,
+    valSc: SClass,
+    pos: Pos,
+  ): InstrID {
+    style = this.specializer.trackedSClassGet(valSc.id).optionStyle match {
+    | Some(s) -> s
+    | None() -> pos.die(`Expected OptionStyle for ${valSc.id}`)
+    };
+    style match {
+    | FlagOptionStyle() -> inner.getField("isSomeFlag", pos).asLeaf(pos).value
+    | SentinelOptionStyle(path, ptr) ->
+      sentinelField: InstrTree = inner;
+      for (field in dotJoin("valueIfSome.value", path).split(".")) {
+        !sentinelField = sentinelField.asInner(pos).getField(field, pos)
+      };
+      bits = this.emitReinterpret{
+        typ => tIntPtr(this.ptrByteSize),
+        pos,
+        value => sentinelField.asLeaf(pos).value,
+      };
+      this.emitIntCmpNe{
+        rhs => this.constantTypedInt(tIntPtr(this.ptrByteSize), ptr).id,
+        pos,
+        lhs => bits.id,
+      }.id
+    }
+  }
+
+  private mutable fun emitOptionSwitchTree(
+    inner: InstrInner,
+    valSc: SClass,
+    cases: Array<?Tclass>,
+    classCases: Array<?GClassName>,
+    succs: Array<BlockSuccessor>,
+    prettyName: String,
+    pos: Pos,
+  ): void {
+    valTargs = this.specializer.trackedTypeArguments(valSc.id);
+    valElemTc = valTargs[0];
+    valElemInfo = this.specializer.trackedSClassGet(valElemTc.sclassID);
+    valElemSc = valElemInfo.sclass;
+    elemIsFastOpt = this.isFastOptionSClass(valElemSc);
+    elemIsRef =
+      !valElemSc.kind.isValueClass() &&
+      valElemSc.gclassName.id != "String";
+    someOpt: ?BlockSuccessor = None();
+    somePayloadCases = mutable Vector<(Tclass, BlockSuccessor)>[];
+    noneOpt: ?BlockSuccessor = None();
+    cases.eachWithIndex((i, targetOpt) -> {
+      succ = succs[i + 1];
+      classCases[i] match {
+      | Some(cls) ->
+        if ((cls.id == "Some" || cls.id == "Option") && someOpt.isNone()) {
+          !someOpt = Some(succ)
+        };
+        if ((cls.id == "None" || cls.id == "Option") && noneOpt.isNone()) {
+          !noneOpt = Some(succ)
+        }
+      | None() ->
+        targetTc = targetOpt.fromSome();
+        targetSc = this.specializer.trackedSClassGet(targetTc.sclassID).sclass;
+        if (this.isFastOptionSClass(targetSc)) {
+          targetTargs = this.specializer.trackedTypeArguments(targetSc.id);
+          targetElemTc = targetTargs[0];
+          targetElemInfo = this.specializer.trackedSClassGet(
+            targetElemTc.sclassID,
+          );
+          targetElemSc = targetElemInfo.sclass;
+          tagName = this.specializer.trackedSClassGet(
+            targetTargs[1].sclassID,
+          ).sclass.gclassName.id;
+          targetElemIsRef =
+            !targetElemSc.kind.isValueClass() &&
+            targetElemSc.gclassName.id != "String";
+          elemMatches = this.specializer.isStrictTypeSwitchTclassSubType(
+            valElemTc,
+            targetElemTc,
+          );
+          noneCompatible = this.optionNoneCompatibleTclass(
+            valElemTc,
+            targetElemTc,
+          );
+          if (
+            (tagName == "FastOption.NoneTag" ||
+              tagName == "FastOption.OptionTag") &&
+            noneCompatible
+          ) {
+            if (noneOpt.isNone()) !noneOpt = Some(succ)
+          };
+          if (
+            (tagName == "FastOption.SomeTag" ||
+              tagName == "FastOption.OptionTag") &&
+            someOpt.isNone()
+          ) {
+            if (elemMatches) {
+              !someOpt = Some(succ)
+            } else if (elemIsFastOpt && this.isFastOptionSClass(targetElemSc)) {
+              somePayloadCases.push((targetElemTc, succ))
+            } else if (
+              elemIsRef &&
+              targetElemIsRef &&
+              this.tclassMutOkForTypeSwitch(
+                valElemTc.mutability,
+                targetElemTc.mutability,
+                targetElemInfo,
+              )
+            ) {
+              somePayloadCases.push((targetElemTc, succ))
+            }
+          }
+        } else {
+          typeMatches = this.specializer.isStrictTypeSwitchSubType(
+            valSc.id,
+            targetSc.id,
+          );
+          if (typeMatches) {
+            if (someOpt.isNone()) !someOpt = Some(succ);
+            if (noneOpt.isNone()) !noneOpt = Some(succ)
+          }
+        }
+      }
+    });
+    someSucc = someOpt.default(succs[0]);
+    noneSucc = noneOpt.default(succs[0]);
+    predId = this.emitFastOptionIsSomePred(inner, valSc, pos);
+    if (somePayloadCases.isEmpty()) {
+      _ = this.emitIf{
+        ifTrue => someSucc,
+        ifFalse => noneSucc,
+        predicate => predId,
+        pos,
+      }
+    } else {
+      checkBlock = this.newBlockID();
+      _ = this.emitIf{
+        ifTrue => BlockSuccessor(checkBlock),
+        ifFalse => noneSucc,
+        predicate => predId,
+        pos,
+      };
+      this.startNewBlock(checkBlock);
+      this.!whyCurrentInstrUnreachable = None();
+      payloadTree = inner
+        .getField("valueIfSome", pos)
+        .asInner(pos)
+        .getField("value", pos);
+      payloadArr = somePayloadCases.toArray();
+      if (elemIsFastOpt) {
+        payloadTree match {
+        | payloadInner @ NamedInner _ ->
+          nestedCases = payloadArr.map(p -> Some(p.i0));
+          nestedClassCases = payloadArr.map(_ -> (None() : ?GClassName));
+          nestedSuccs = Array::fillBy(payloadArr.size() + 1, idx ->
+            if (idx == 0) someSucc else payloadArr[idx - 1].i1
+          );
+          this.emitOptionSwitchTree(
+            payloadInner,
+            valElemSc,
+            nestedCases,
+            nestedClassCases,
+            nestedSuccs,
+            prettyName,
+            pos,
+          )
+        | _ -> _ = this.emitJump{target => someSucc, pos, prettyName}
+        }
+      } else {
+        payloadTree match {
+        | payload @ NamedLeaf _ ->
+          specCases = payloadArr.map(p ->
+            TSType(
+              p.i0.sclassID,
+              this.specializer.excludedSubtypesForTypeSwitch(p.i0.sclassID),
+            )
+          );
+          specSuccs = Array::fillBy(payloadArr.size() + 1, idx ->
+            if (idx == 0) someSucc else payloadArr[idx - 1].i1
+          );
+          _ = this.emitTypeSwitch{
+            pos,
+            value => payload.value,
+            cases => specCases,
+            successors => specSuccs,
+            prettyName,
+          }
+        | _ -> _ = this.emitJump{target => someSucc, pos, prettyName}
+        }
+      }
+    }
+  }
+
   private mutable fun emitOptionGTypeSwitch(
     context: mutable SKStore.Context,
     ts: GTypeSwitch,
-    style: OptionStyle,
+    _style: OptionStyle,
     pos: Pos,
   ): void {
     this.getValue(context, ts.value) match {
@@ -5506,52 +6004,73 @@ mutable class FunSpecializer{
     | Exists(NamedLeaf _) ->
       // There should have been some nesting depth here.
       pos.die("Optimized options should be value classes")
-    | Exists(NamedInner _) ->
-      // Walk through cases and see where "Some" and "None" would jump to.
-      someOpt = (None() : ?GBlockID);
-      noneOpt = (None() : ?GBlockID);
-      ts.cases.eachWithIndex((i, case) -> {
-        if ((case.id == "Some" || case.id == "Option") && someOpt.isNone()) {
-          !someOpt = Some(ts.successors[i + 1])
-        };
-
-        if ((case.id == "None" || case.id == "Option") && noneOpt.isNone()) {
-          !noneOpt = Some(ts.successors[i + 1])
+    | Exists(inner @ NamedInner _) ->
+      valType = this.specializeType(context, ts.value.getType());
+      valSc = this.specializer.exampleSClass(valType);
+      tclassCases = ts.cases.map(c ->
+        c match {
+        | GCaseClass _ -> None()
+        | GCaseType(gt) ->
+          t = this.specializeType(context, gt);
+          Some(
+            Tclass(
+              this.specializer.exampleSClass(t).id,
+              static::typeMutability(t),
+            ),
+          )
         }
-      });
-
-      // Use the "default" block if there was no case match.
-      someBlock = someOpt.default(ts.successors[0]);
-      noneBlock = noneOpt.default(ts.successors[0]);
-
-      // As a hack, we will steal the TypeSwitch ID for the synthetic
-      // method call we are about to construct -- no one else should be
-      // using the TypeSwitch ID (it's a void GInstr) so this is safe.
-      pos.invariant(ts.id != GInstrID::none, "Expected ID");
-
-      callToIsSome = GCallMethod{
-        id => ts.id,
-        typ => gtBool,
-        pos => ts.pos,
-        args => Array[ts.value],
-        targs => Array[],
-        method => "isSome",
-        source => style.fastClass(),
-      };
-      this.emitGCallMethod(context, callToIsSome, tBool, pos);
-
-      this.getValue(context, callToIsSome) match {
-      | NotExists(why) -> _ = this.unreachable(pos, why)
-      | Exists(predicate @ InstrLeaf _) ->
-        _ = this.emitIf{
-          ifTrue => this.mapSuccessor(someBlock),
-          ifFalse => this.mapSuccessor(noneBlock),
-          predicate => predicate.value,
-          pos,
+      );
+      classCases = ts.cases.map(c ->
+        c match {
+        | GCaseClass(cls) -> Some(cls)
+        | GCaseType _ -> None()
         }
-      | _ -> pos.die("Expected Bool")
-      }
+      );
+      succs = ts.successors.map(s -> this.mapSuccessor(s));
+      this.emitOptionSwitchTree(
+        inner,
+        valSc,
+        tclassCases,
+        classCases,
+        succs,
+        ts.prettyName,
+        pos,
+      )
     }
+  }
+
+  private mutable fun specializeTypeSwitchCases(
+    context: mutable SKStore.Context,
+    valType: Type,
+    valSc: SClass,
+    cases: Array<GTypeSwitchCase>,
+  ): Array<TypeSwitchCase> {
+    valMut = static::typeMutability(valType);
+    cases.map(c ->
+      c match {
+      | GCaseClass(name) -> TSClass(name)
+      | GCaseType(gt) ->
+        targetType = this.specializeType(context, gt);
+        targetSc = this.specializer.exampleSClass(targetType);
+        targetInfo = this.specializer.trackedSClassGet(targetSc.id);
+        mutOk = this.tclassMutOkForTypeSwitch(
+          valMut,
+          static::typeMutability(targetType),
+          targetInfo,
+        );
+        if (
+          !mutOk ||
+          (!valSc.kind.isValueClass() && targetSc.kind.isValueClass())
+        ) {
+          TSNever()
+        } else {
+          TSType(
+            targetSc.id,
+            this.specializer.excludedSubtypesForTypeSwitch(targetSc.id),
+          )
+        }
+      }
+    )
   }
 
   private mutable fun emitGTypeSwitch(
@@ -5561,27 +6080,28 @@ mutable class FunSpecializer{
   ): void {
     this.getValue(context, ts.value) match {
     | NotExists(why) -> _ = this.unreachable(pos, why)
-    | Exists(obj @ NamedLeaf _) ->
-      _ = this.emitTypeSwitch{
-        pos,
-        value => obj.value,
-        cases => ts.cases,
-        successors => ts.successors.map(s -> BlockSuccessor(BlockID(s.id))),
-        prettyName => ts.prettyName,
-      }
-    | Exists(NamedInner _) ->
-      // Type switch on a value class. We can't resolve types at runtime
-      // since there is no vtable, so to simplify the definition of
-      // TypeSwitch we just resolve this to a Jump right now.
+    | Exists(val) ->
       typ = this.specializeType(context, ts.value.getType());
       sc = this.specializer.exampleSClass(typ);
-
-      succ = Control.trackedFindTypeSwitchSuccessor(sc, ts.cases, this);
-
-      _ = this.emitJump{
-        target => this.mapSuccessor(ts.successors[succ]),
-        pos,
-        prettyName => ts.prettyName,
+      specCases = this.specializeTypeSwitchCases(context, typ, sc, ts.cases);
+      val match {
+      | obj @ NamedLeaf _ if (!sc.kind.isValueClass()) ->
+        _ = this.emitTypeSwitch{
+          pos,
+          value => obj.value,
+          cases => specCases,
+          successors => ts.successors.map(s -> BlockSuccessor(BlockID(s.id))),
+          prettyName => ts.prettyName,
+        }
+      | _ ->
+        // Type switch on a value class (single- or multi-scalar). Value classes
+        // have no runtime vtable, so resolve statically to a Jump right now.
+        succ = Control.trackedFindTypeSwitchSuccessor(sc, specCases, this);
+        _ = this.emitJump{
+          target => this.mapSuccessor(ts.successors[succ]),
+          pos,
+          prettyName => ts.prettyName,
+        }
       }
     }
   }

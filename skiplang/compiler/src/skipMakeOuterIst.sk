@@ -1550,7 +1550,9 @@ fun pattern(pat: TAst.Pattern): O.Pattern {
 
 fun type_identifier(x: TAst.Type_identifier): O.TypeIdentifier {
   x match {
-  | TAst.Tid_object(n) -> O.TidObject(O.className(n))
+  | TAst.Tid_object(n, false) -> O.TidObject(O.className(n))
+  | TAst.Tid_object(n, true) -> O.TidSpecializedObject(O.className(n))
+  | TAst.Tid_tparam(id, n) -> O.TidTparam(id, O.className(n))
   | TAst.Tid_static(ns, n) ->
     O.TidStatic(O.className(ns.i0), O.localName(ns.i1), O.localName(n))
   }

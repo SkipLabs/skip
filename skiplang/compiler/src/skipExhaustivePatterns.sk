@@ -408,7 +408,8 @@ value class ClassSet(private inner: SSet) {
 // We want to specialize based on the resolved type name for the constructor.
 fun resolve_tid(tid: TAst.Type_identifier): TAst.Name {
   tid match {
-  | TAst.Tid_object(obj_name) -> obj_name
+  | TAst.Tid_object(obj_name, _) -> obj_name
+  | TAst.Tid_tparam(_, tp_name) -> tp_name
   | TAst.Tid_static(_, obj_name) -> obj_name
   }
 }
@@ -425,7 +426,9 @@ fun class_def_of_tid(
   tid: TAst.Type_identifier,
 ): (Bool, N.Class_def) {
   tid match {
-  | TAst.Tid_object(name) -> (false, SkipNaming.getClass(context, name))
+  | TAst.Tid_object(name, _) -> (false, SkipNaming.getClass(context, name))
+  | TAst.Tid_tparam _ ->
+    invariant_violation("Internal error: class_def_of_tid called on Tid_tparam")
   | TAst.Tid_static((nthis, nconst), _nobject) ->
     ty_abstract = cd -> {
       td = cd.types[nconst];
@@ -970,7 +973,8 @@ fun print_pattern(
 ): String {
   pretty_str_of_tid = tid -> {
     tid match {
-    | TAst.Tid_object(obj_name) -> AUtils.string_of_name(obj_name)
+    | TAst.Tid_object(obj_name, _) -> AUtils.string_of_name(obj_name)
+    | TAst.Tid_tparam(_, tp_name) -> AUtils.string_of_name(tp_name)
     | TAst.Tid_static((nthis, nconst), _obj_name) ->
       snthis = AUtils.string_of_name(nthis);
       snconst = AUtils.string_of_name(nconst);
@@ -979,21 +983,31 @@ fun print_pattern(
   };
   TAstUtils.pattern_of__(pat) match {
   | TAst.Pat_type(
-    TAst.Tid_object(name),
+    TAst.Tid_object(name, _),
     _castType,
     Some(Positional(pats)),
   ) if (N.is_tuple_class(name)) ->
     pats1 = pats.map(cur1 -> print_pattern(context, env, "", cur1.i1));
     acc + "(" + pats1.join(", ") + ")"
   | TAst.Pat_type(
-    TAst.Tid_object(name),
+    TAst.Tid_object(name, _),
     _castType,
     _,
   ) if (N.is_tuple_class(name)) ->
     tuple_arity = N.tuple_arity(name);
     acc + "(" + Vector::fill(tuple_arity, "_").join(", ") + ")"
-  | TAst.Pat_type(tid, _castType, obj_params) ->
-    acc1 = acc + pretty_str_of_tid(tid);
+  | TAst.Pat_type(tid, castType, obj_params) ->
+    acc1 =
+      acc +
+      (tid match {
+      | TAst.Tid_object(_, true) ->
+        Types.to_string(
+          env.typing_env.this_class,
+          env.typing_acc.subst,
+          N.unfold_tnamed(Types.fill_vars(env.typing_acc.subst, castType)),
+        )
+      | _ -> pretty_str_of_tid(tid)
+      });
     obj_params match {
     | None() -> acc1 + " _"
     | Some(obj_params1) ->
@@ -1360,15 +1374,24 @@ fun specialize_type(
   ty1 = Types.fill_vars(env.typing_acc.subst, ty);
   prom_ty = promote(context, env, N.unfold_tnamed(ty1));
   TAstUtils.pattern_of__(pat) match {
-  | TAst.Pat_type(tid, _castType, Some _) ->
+  | TAst.Pat_type(tid, castType, Some _) ->
     name = resolve_tid(tid);
+    eff_ty = tid match {
+    | TAst.Tid_object(_, true) ->
+      promote(
+        context,
+        env,
+        N.unfold_tnamed(Types.fill_vars(env.typing_acc.subst, castType)),
+      )
+    | _ -> prom_ty
+    };
     (ty_env, ty_acc, (param_tys, _, _)) = TUtils.instantiate_pattern_object(
       context,
       next_id,
       pos,
       env.typing_env,
       env.typing_acc,
-      prom_ty,
+      eff_ty,
       name,
     );
     env1 = env with {typing_env => ty_env, typing_acc => ty_acc};
@@ -1585,6 +1608,7 @@ fun expand_no_params(
  * Also note that you'll need to re-setify after calling this. */
 fun concretize_ctors(
   context: mutable SKStore.Context,
+  next_id: () -> Int,
   env: mutable Env,
   class_set: ClassSet,
   seen_ctors: List<Indexed_pattern>,
@@ -1598,10 +1622,21 @@ fun concretize_ctors(
       (is_abstract_ty, _) = class_def_of_tid(context, env, orig_tid);
       cd = SkipNaming.getClass(context, tid);
       if (class_set.containsCd(cd) && cd.kind == A.KBase() && !is_abstract_ty) {
-        valid_children = class_set.validChildren(cd);
+        orig_has_targs = orig_tid match {
+        | TAst.Tid_object(_, true) -> true
+        | _ -> false
+        };
+        valid_children = if (orig_has_targs) {
+          cast_class_set = build_class_set(context, next_id, env, castType);
+          cast_class_set.validChildren(cd).filter(n ->
+            class_set.containsCd(SkipNaming.getClass(context, (pos, n)))
+          )
+        } else {
+          class_set.validChildren(cd)
+        };
         parent_params = expand_no_params(context, pos, orig_tid, params);
         child_pat = str_name -> {
-          child_tid = TAst.Tid_object((pos, str_name));
+          child_tid = TAst.Tid_object((pos, str_name), orig_has_targs);
           child_params = parent_params match {
           | None() -> expand_no_params(context, pos, child_tid, None())
           | Some(pparms) ->
@@ -1625,7 +1660,7 @@ fun concretize_ctors(
         /* In the case where this is a base class without any children */
         | List.Nil() -> List[(ppat, index)]
         /* Recurse all the way down into the children */
-        | _ -> concretize_ctors(context, env, class_set, child_pats)
+        | _ -> concretize_ctors(context, next_id, env, class_set, child_pats)
         }
       } else {
         expanded_params = expand_no_params(context, pos, orig_tid, params);
@@ -1642,6 +1677,7 @@ fun concretize_ctors(
 /* Get the constructors in the first column of the pattern matrix. */
 fun get_root_constructors(
   context: mutable SKStore.Context,
+  next_id: () -> Int,
   env: mutable Env,
   class_set: ClassSet,
   pmatrix: Pattern_matrix,
@@ -1652,7 +1688,13 @@ fun get_root_constructors(
       expand_or_head(constr_of_pat(pat)).map(c -> (c, idx))
     })
     .flatten();
-  concretized = concretize_ctors(context, env, class_set, root_constrs);
+  concretized = concretize_ctors(
+    context,
+    next_id,
+    env,
+    class_set,
+    root_constrs,
+  );
   deduped = dedup_constrs(concretized);
   deduped
 }
@@ -1797,7 +1839,7 @@ fun remove_exhausted(
   | List.Nil() -> (seen_classes, None())
   | List.Cons((pat, idx), rest) ->
     TAstUtils.pattern_of__(pat) match {
-    | TAst.Pat_type(TAst.Tid_object(name), _castType, _) ->
+    | TAst.Pat_type(TAst.Tid_object(name, _), _castType, _) ->
       n = AUtils.string_of_name(name);
       cd = SkipNaming.getClass(context, name);
       (new_seen, class_set_contains) = cd.kind match {
@@ -1905,13 +1947,14 @@ fun is_complete_data_sig(
  */
 fun is_complete_sig(
   context: mutable SKStore.Context,
+  next_id: () -> Int,
   env: mutable Env,
   class_set: ClassSet,
   pos: FileRange,
   pmatrix: Pattern_matrix,
 ): Completeness_result {
   /* The list of non-wildcards that we have in our patterns */
-  roots = get_root_constructors(context, env, class_set, pmatrix);
+  roots = get_root_constructors(context, next_id, env, class_set, pmatrix);
   ctors = (roots.filter(pat_idx -> !is_variable_pat(pat_idx.i0)) : List<
     Indexed_pattern,
   >);
@@ -1943,7 +1986,7 @@ fun is_complete_sig(
     TAstUtils.pattern_of__(ctor) match {
     | TAst.Pat_literal(l) ->
       update_complete(is_complete_literal_sig(l, unindex(ctors)))
-    | TAst.Pat_type(TAst.Tid_object(name), _castType, _) ->
+    | TAst.Pat_type(TAst.Tid_object(name, _), _castType, _) ->
       is_literal_constraint = TUtils.literal_class_names.contains(
         AUtils.string_of_name(name),
       );
@@ -2065,7 +2108,7 @@ fun is_useful_helper(
       (top_ty, rest_tys) = ty_pop(curr_ty);
       class_set = build_class_set(context, next_id, env, top_ty);
       /* and determine if the set of patterns in this column is complete or not. */
-      is_complete_sig(context, env, class_set, pos, p) match {
+      is_complete_sig(context, next_id, env, class_set, pos, p) match {
       | Overlapping(ipat, cls_mp) ->
         /* Case: Dead pattern since one of the sub-patterns isn't a subtype
          * of the object we are matching on. */
@@ -2115,6 +2158,7 @@ fun is_useful_helper(
        * Useful iff there exists a KClass of pat such that that KClass is useful. */
       concretized_pats = concretize_ctors(
         context,
+        next_id,
         env,
         class_set,
         List[(pat, 0)],
@@ -2149,8 +2193,16 @@ fun is_rest_pat_useful(
 ): (RestPatUsefulResult, mutable Env) {
   base_constr = TAstUtils.pattern_of__(ctor);
   possiblyUseful = base_constr match {
-  | TAst.Pat_type(TAst.Tid_object(name), _, _) ->
-    class_set.containsCd(SkipNaming.getClass(context, name))
+  | TAst.Pat_type(TAst.Tid_object(name, has_targs), _, _) ->
+    if (class_set.containsCd(SkipNaming.getClass(context, name))) {
+      true
+    } else if (has_targs) {
+      top_ty = Types.fill_vars(env.typing_acc.subst, ty_pop(curr_ty).i0);
+      N.unfold_tnamed(top_ty).i1 is N.Tparam _
+    } else {
+      false
+    }
+  | TAst.Pat_type(TAst.Tid_tparam _, _, _) -> true
   | TAst.Pat_type(TAst.Tid_static(nthis_nconst, nobject), _, _) ->
     nobjectCd = SkipNaming.getClass(context, nobject);
     nobjectCd.kind match {
@@ -2388,7 +2440,7 @@ fun generate_non_matching(
   | n1 ->
     (top_ty, rest_tys) = ty_pop(ty);
     class_set = build_class_set(context, next_id, env, top_ty);
-    is_complete_sig(context, env, class_set, pos, p) match {
+    is_complete_sig(context, next_id, env, class_set, pos, p) match {
     | Complete(seen_ctors @ List.Cons(_, _)) ->
       find_non_matching(
         context,
@@ -2570,6 +2622,271 @@ private fun find_first_unreached_or_alt(
   }
 }
 
+private fun pat_has_specialized_type(pat: TAst.Pattern): Bool {
+  TAstUtils.pattern_of__(pat) match {
+  | TAst.Pat_type(TAst.Tid_object(_, true), _, _)
+  | TAst.Pat_type(TAst.Tid_tparam _, _, _) ->
+    true
+  | TAst.Pat_type(_, _, Some(params)) ->
+    params.any(p -> pat_has_specialized_type(p.i1))
+  | TAst.Pat_as(inner, _) -> pat_has_specialized_type(inner)
+  | TAst.Pat_or(pats) -> pats.any(pat_has_specialized_type)
+  | _ -> false
+  }
+}
+
+private fun pat_has_tparam(pat: TAst.Pattern): Bool {
+  TAstUtils.pattern_of__(pat) match {
+  | TAst.Pat_type(TAst.Tid_tparam _, _, _) -> true
+  | TAst.Pat_type(_, _, Some(params)) -> params.any(p -> pat_has_tparam(p.i1))
+  | TAst.Pat_as(inner, _) -> pat_has_tparam(inner)
+  | TAst.Pat_or(pats) -> pats.any(pat_has_tparam)
+  | _ -> false
+  }
+}
+
+private fun replace_tparam_with_wildcard(pat: TAst.Pattern): TAst.Pattern {
+  (ty, (pos, pat__)) = pat;
+  pat__ match {
+  | TAst.Pat_type(TAst.Tid_tparam _, _, _) -> make_wildcard_pat(pos)
+  | TAst.Pat_type(tid, castType, Some(params)) ->
+    new_params = params.map(p -> (p.i0, replace_tparam_with_wildcard(p.i1)));
+    (ty, (pos, TAst.Pat_type(tid, castType, Some(new_params))))
+  | TAst.Pat_as(inner, binding) ->
+    (ty, (pos, TAst.Pat_as(replace_tparam_with_wildcard(inner), binding)))
+  | TAst.Pat_or(pats) ->
+    (ty, (pos, TAst.Pat_or(pats.map(replace_tparam_with_wildcard))))
+  | _ -> pat
+  }
+}
+
+private fun pat_is_irrefutable(pat: TAst.Pattern): Bool {
+  TAstUtils.pattern_of__(pat) match {
+  | TAst.Pat_var _ -> true
+  | TAst.Pat_as(inner, _) -> pat_is_irrefutable(inner)
+  | TAst.Pat_type(
+    TAst.Tid_object(name, false),
+    _,
+    Some(Positional(params)),
+  ) if (N.is_tuple_class(name)) ->
+    params.all(p -> pat_is_irrefutable(p.i1))
+  | _ -> false
+  }
+}
+
+private fun pat_params_are_irrefutable(
+  paramsOpt: ?Parameters<TAst.ParamPattern>,
+): Bool {
+  paramsOpt match {
+  | None() -> true
+  | Some(params) -> params.all(p -> pat_is_irrefutable(p.i1))
+  }
+}
+
+private fun is_subtype_in_env(
+  context: mutable SKStore.Context,
+  next_id: () -> Int,
+  env: readonly Env,
+  sub: TAst.Type_,
+  sup: TAst.Type_,
+): Bool {
+  try {
+    _ = TUtils.join_exn(
+      context,
+      next_id,
+      env.typing_env,
+      env.typing_acc,
+      TUtils.promote(context, env.typing_env, env.typing_acc, sub),
+      TUtils.contra_promote(context, env.typing_env, env.typing_acc, sup),
+    );
+    true
+  } catch {
+  | Types.Exception _ -> false
+  | exn -> throw exn
+  }
+}
+
+private fun pat_is_narrowing_specialized(
+  context: mutable SKStore.Context,
+  next_id: () -> Int,
+  env: readonly Env,
+  ety: TAst.Type_,
+  pat: TAst.Pattern,
+): Bool {
+  if (!pat_has_specialized_type(pat)) return false;
+  TAstUtils.pattern_of__(pat) match {
+  | TAst.Pat_as(inner, _) ->
+    pat_is_narrowing_specialized(context, next_id, env, ety, inner)
+  | TAst.Pat_or(pats) ->
+    pats.any(p -> pat_is_narrowing_specialized(context, next_id, env, ety, p))
+  | TAst.Pat_type(TAst.Tid_tparam _, castType, None()) ->
+    !is_subtype_in_env(context, next_id, env, ety, castType)
+  | TAst.Pat_type(TAst.Tid_object(name, true), castType, paramsOpt) ->
+    pos = TAstUtils.pattern_pos(pat);
+    unfolded_ety = N.unfold_tnamed(Types.fill_vars(env.typing_acc.subst, ety));
+    (check_env, unspec_ty) = if (unfolded_ety.i1 is N.Tparam _) {
+      (env, ety)
+    } else {
+      try {
+        prom_ety = TUtils.promote(
+          context,
+          env.typing_env,
+          env.typing_acc,
+          unfolded_ety,
+        );
+        (
+          ty_env,
+          ty_acc,
+          _,
+          _,
+          ty_obj,
+        ) = TUtils.instantiate_pattern_object_no_params_exn(
+          context,
+          next_id,
+          pos,
+          env.typing_env,
+          env.typing_acc,
+          prom_ety,
+          name,
+        );
+        (env with {typing_env => ty_env, typing_acc => ty_acc}, ty_obj)
+      } catch {
+      | Types.Exception _
+      | TUtils.InvalidPattern _ ->
+        (env, ety)
+      | exn -> throw exn
+      }
+    };
+    sub = is_subtype_in_env(context, next_id, check_env, unspec_ty, castType);
+    if (!sub) {
+      true
+    } else {
+      paramsOpt match {
+      | None() -> false
+      | Some(params) ->
+        params.any(p ->
+          pat_is_narrowing_specialized(context, next_id, env, p.i0, p.i1)
+        )
+      }
+    }
+  | TAst.Pat_type(_, _, Some(params)) ->
+    params.any(p ->
+      pat_is_narrowing_specialized(context, next_id, env, p.i0, p.i1)
+    )
+  | _ -> true
+  }
+}
+
+private fun flatten_top_or(
+  pat: TAst.Pattern,
+  out: mutable Vector<TAst.Pattern>,
+): void {
+  TAstUtils.pattern_of__(pat) match {
+  | TAst.Pat_as(inner, _) -> flatten_top_or(inner, out)
+  | TAst.Pat_or(pats) -> for (p in pats) flatten_top_or(p, out)
+  | _ -> out.push(pat)
+  }
+}
+
+private fun expand_param_array_tparam_or(
+  params: Array<TAst.ParamPattern>,
+): Array<Array<TAst.ParamPattern>> {
+  acc = Array[Array<TAst.ParamPattern>[]];
+  for (p in params) {
+    alts = expand_tparam_or(p.i1);
+    next = mutable Vector<Array<TAst.ParamPattern>>[];
+    for (prefix in acc) {
+      for (alt in alts) {
+        next.push(prefix.concat(Array[(p.i0, alt)]))
+      }
+    };
+    !acc = next.toArray()
+  };
+  acc
+}
+
+private fun expand_named_tparam_or(
+  umap: UMap<TAst.ParamPattern>,
+): Array<UMap<TAst.ParamPattern>> {
+  acc = Array[umap];
+  for (k => p in umap) {
+    if (pat_has_tparam(p.i1) && has_pat_or(p.i1)) {
+      alts = expand_tparam_or(p.i1);
+      next = mutable Vector<UMap<TAst.ParamPattern>>[];
+      for (m in acc) {
+        for (alt in alts) {
+          next.push(m.set(k, (p.i0, alt)))
+        }
+      };
+      !acc = next.toArray()
+    }
+  };
+  acc
+}
+
+private fun expand_tparam_or(pat: TAst.Pattern): Array<TAst.Pattern> {
+  if (!pat_has_tparam(pat) || !has_pat_or(pat)) return Array[pat];
+  (ty, (pos, pat__)) = pat;
+  pat__ match {
+  | TAst.Pat_as(inner, binding) ->
+    expand_tparam_or(inner).map(p -> (ty, (pos, TAst.Pat_as(p, binding))))
+  | TAst.Pat_or(pats) ->
+    out = mutable Vector<TAst.Pattern>[];
+    for (p in pats) {
+      for (a in expand_tparam_or(p)) out.push(a)
+    };
+    out.toArray()
+  | TAst.Pat_type(tid, castType, Some(Positional(params))) ->
+    expand_param_array_tparam_or(params).map(ps ->
+      (ty, (pos, TAst.Pat_type(tid, castType, Some(Positional(ps)))))
+    )
+  | TAst.Pat_type(tid, castType, Some(Named(umap))) ->
+    expand_named_tparam_or(umap).map(m ->
+      (ty, (pos, TAst.Pat_type(tid, castType, Some(Named(m)))))
+    )
+  | TAst.Pat_type(tid, castType, Some(Mixed(posParams, namedParams, nf))) ->
+    out = mutable Vector<TAst.Pattern>[];
+    for (ps in expand_param_array_tparam_or(posParams)) {
+      for (m in expand_named_tparam_or(namedParams)) {
+        out.push(
+          (ty, (pos, TAst.Pat_type(tid, castType, Some(Mixed(ps, m, nf))))),
+        )
+      }
+    };
+    out.toArray()
+  | _ -> Array[pat]
+  }
+}
+
+private fun collect_top_specialized_alts(
+  pat: TAst.Pattern,
+  out: mutable Vector<(TAst.Type_, Bool, FileRange, TAst.Pattern)>,
+): void {
+  TAstUtils.pattern_of__(pat) match {
+  | TAst.Pat_as(inner, _) -> collect_top_specialized_alts(inner, out)
+  | TAst.Pat_or(pats) -> for (p in pats) collect_top_specialized_alts(p, out)
+  | TAst.Pat_type(TAst.Tid_object(_, true), castType, params) ->
+    out.push(
+      (
+        castType,
+        pat_params_are_irrefutable(params),
+        TAstUtils.pattern_pos(pat),
+        pat,
+      ),
+    )
+  | TAst.Pat_type(TAst.Tid_tparam _, castType, params) ->
+    out.push(
+      (
+        castType,
+        pat_params_are_irrefutable(params),
+        TAstUtils.pattern_pos(pat),
+        pat,
+      ),
+    )
+  | _ -> void
+  }
+}
+
 fun check_useful(
   context: mutable SKStore.Context,
   next_id: () -> Int,
@@ -2582,52 +2899,135 @@ fun check_useful(
   pm: Pattern_matrix,
   pat: List<(TAst.Pattern, Bool)>,
 ): void {
+  seen_specialized = mutable Vector<TAst.Type_>[];
   for (patval in pat) {
     (orig_pat, is_when_pat) = patval;
 
     inner_pat = prep_pattern(context, env, orig_pat);
-    pat1 = List[inner_pat];
-    tracker = if (has_pat_or(inner_pat)) {
-      Some(OrReachability::create(inner_pat))
-    } else {
-      None()
+    spec_alts = mutable Vector<(TAst.Type_, Bool, FileRange, TAst.Pattern)>[];
+    collect_top_specialized_alts(inner_pat, spec_alts);
+    arm_seen = mutable Vector<TAst.Type_>[];
+    for (alt in spec_alts) {
+      (cur_ty, irrefutable, alt_pos, alt_pat) = alt;
+      if (
+        seen_specialized.any(prev_ty ->
+          is_subtype_in_env(context, next_id, env, cur_ty, prev_ty)
+        ) ||
+        arm_seen.any(prev_ty ->
+          is_subtype_in_env(context, next_id, env, cur_ty, prev_ty)
+        )
+      ) {
+        throw Unused_pattern(alt_pos, env.chill(), List[alt_pat])
+      };
+      if (irrefutable) arm_seen.push(cur_ty)
     };
-    check_env = env with {or_reach => tracker};
-    (is_useful_res, ret_env) = is_useful(
-      context,
-      next_id,
-      check_env,
-      inner_pat,
-      ety,
-      pm,
-      pat1,
-    );
-    /* Note: ret_env will have picked up new typing constraints that aren't
-     * present in env. We want to use ret_env in errors, but continue to use
-     * env for checking subsequent patterns. env and ret_env share the same
-     * class_sets object, so we'll pick up changes to that automatically. */
-    if (!is_useful_res) {
-      npos = TAstUtils.pattern_pos(inner_pat);
-      throw Unused_pattern(npos, ret_env.chill(), List[orig_pat])
+
+    top_alts = mutable Vector<TAst.Pattern>[];
+    if (pat_has_tparam(inner_pat) && has_pat_or(inner_pat)) {
+      for (a in expand_tparam_or(inner_pat)) top_alts.push(a)
+    } else if (pat_has_specialized_type(inner_pat) && has_pat_or(inner_pat)) {
+      flatten_top_or(inner_pat, top_alts)
     };
-    tracker match {
-    | Some(t) if (!t.allReached()) ->
-      find_first_unreached_or_alt(t, inner_pat, p -> p) match {
-      | Some((alt_pos, candidate)) ->
-        throw Unused_pattern(alt_pos, ret_env.chill(), List[candidate])
-      | None() -> void
+    if (top_alts.size() > 1) {
+      // Check each top-level `Pat_or` alternative individually so a narrowing
+      // `Tid_tparam` replaced by `_` does not shadow sibling alternatives
+      // (`T _ | A _`), and non-narrowing siblings (`None() | Some<Dog> _`) still
+      // contribute to exhaustiveness.
+      arm_pm = pm;
+      for (alt in top_alts) {
+        alt_check = if (pat_has_tparam(alt)) {
+          replace_tparam_with_wildcard(alt)
+        } else {
+          alt
+        };
+        alt_pat1 = List[alt_check];
+        alt_tracker = if (has_pat_or(alt_check)) {
+          Some(OrReachability::create(alt_check))
+        } else {
+          None()
+        };
+        alt_env = env with {or_reach => alt_tracker};
+        (alt_useful, alt_ret_env) = is_useful(
+          context,
+          next_id,
+          alt_env,
+          alt_check,
+          ety,
+          arm_pm,
+          alt_pat1,
+        );
+        if (!alt_useful) {
+          npos = TAstUtils.pattern_pos(alt);
+          throw Unused_pattern(npos, alt_ret_env.chill(), List[alt])
+        };
+        alt_tracker match {
+        | Some(t) if (!t.allReached()) ->
+          find_first_unreached_or_alt(t, alt_check, p -> p) match {
+          | Some((alt_pos, candidate)) ->
+            throw Unused_pattern(alt_pos, alt_ret_env.chill(), List[candidate])
+          | None() -> void
+          }
+        | _ -> void
+        };
+        if (!pat_is_narrowing_specialized(context, next_id, env, ety, alt)) {
+          !arm_pm = List.Cons((alt_pat1, idx), arm_pm);
+          if (!is_when_pat) {
+            !pm = List.Cons((alt_pat1, idx), pm);
+            !idx = idx + 1
+          }
+        }
       }
-    | _ -> void
+    } else {
+      check_pat = if (pat_has_tparam(inner_pat)) {
+        replace_tparam_with_wildcard(inner_pat)
+      } else {
+        inner_pat
+      };
+      pat1 = List[check_pat];
+      tracker = if (has_pat_or(check_pat)) {
+        Some(OrReachability::create(check_pat))
+      } else {
+        None()
+      };
+      check_env = env with {or_reach => tracker};
+      (is_useful_res, ret_env) = is_useful(
+        context,
+        next_id,
+        check_env,
+        check_pat,
+        ety,
+        pm,
+        pat1,
+      );
+      /* Note: ret_env will have picked up new typing constraints that aren't
+       * present in env. We want to use ret_env in errors, but continue to use
+       * env for checking subsequent patterns. env and ret_env share the same
+       * class_sets object, so we'll pick up changes to that automatically. */
+      if (!is_useful_res) {
+        npos = TAstUtils.pattern_pos(inner_pat);
+        throw Unused_pattern(npos, ret_env.chill(), List[orig_pat])
+      };
+      tracker match {
+      | Some(t) if (!t.allReached()) ->
+        find_first_unreached_or_alt(t, check_pat, p -> p) match {
+        | Some((alt_pos, candidate)) ->
+          throw Unused_pattern(alt_pos, ret_env.chill(), List[candidate])
+        | None() -> void
+        }
+      | _ -> void
+      };
+      if (
+        !is_when_pat &&
+        !pat_is_narrowing_specialized(context, next_id, env, ety, inner_pat)
+      ) {
+        /* We don't put in the when patterns (or narrowing specialized generic
+         * patterns) for exhaustiveness checking. */
+        !pm = List.Cons((pat1, idx), pm);
+        !idx = idx + 1
+      }
     };
     if (!is_when_pat) {
-      /* We don't put in the when patterns for exhaustiveness checking. */
-
-      /* Since we are building the matrix up from the topmost pattern
-       * the order of patterns within the matrix doesn't matter for
-       * dead-pattern and exhaustiveness checking. However, the order of the
-       * patterns in the matrix _does_ matter for counterexample generation. */
-      !pm = List.Cons((pat1, idx), pm);
-      !idx = idx + 1
+      for (cur_ty in arm_seen) seen_specialized.push(cur_ty)
     }
   };
 

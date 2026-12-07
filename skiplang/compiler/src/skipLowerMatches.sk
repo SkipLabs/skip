@@ -317,7 +317,10 @@ fun concretize_class(
   class_tid: O.TypeIdentifier,
 ): List<O.TypeIdentifier> {
   class_tid match {
-  | O.TidStatic _ -> List[class_tid]
+  | O.TidStatic _
+  | O.TidSpecializedObject _
+  | O.TidTparam _ ->
+    List[class_tid]
   | O.TidObject(name) ->
     class_def = program.getClass(context, name.id);
     class_def.kind match {
@@ -813,11 +816,19 @@ mutable class MatchCompiler(
     compiledPats: List<(StrippedPattern, O.Stmt)>,
     defaultBranch: ?O.Stmt,
   ): O.Stmt {
-    pat_to_tid_list = pat ->
+    pat_to_case_list = pat ->
       pat.pat match {
-      | PatType(tid, _, _) ->
+      | PatType(tid, castType, _) ->
         pos = pat.pos;
-        concretize_class(context, this.program, tid).map(c ~> (pos, c))
+        tid match {
+        | O.TidSpecializedObject _
+        | O.TidTparam _ ->
+          List[(pos, O.TSType(castType))]
+        | _ ->
+          concretize_class(context, this.program, tid).map(c ~>
+            (pos, O.TSClass(c))
+          )
+        }
       | _ ->
         invariant_violation(
           "Internal error: encountered non-type pattern while generating type-switch statement",
@@ -834,7 +845,7 @@ mutable class MatchCompiler(
       }
     | _ ->
       branches = compiledPats.map(cp ->
-        O.TypeSwitchBranch(pat_to_tid_list(cp.i0), cp.i1)
+        O.TypeSwitchBranch(pat_to_case_list(cp.i0), cp.i1)
       );
       O.TypeSwitch(expr, branches, defaultBranch)
     }
@@ -940,6 +951,86 @@ mutable class MatchCompiler(
       | _ -> void
       };
       col0 = get_nth_column_pats(rows, 0);
+      hasSpecializedCol = col0.any(p ->
+        p.pat match {
+        | PatType(O.TidSpecializedObject _, _, _)
+        | PatType(O.TidTparam _, _, _) ->
+          true
+        | _ -> false
+        }
+      );
+      if (hasSpecializedCol) {
+        (top, rest) = rows match {
+        | List.Cons(h, t) -> (h, t)
+        | List.Nil() -> invariant_violation("unreachable")
+        };
+        rawFallback = this.compileMatrix(pos, exprs, rest, default);
+        fallbackBlock = rawFallback match {
+        | Leaf(stmt) -> this.addBlock(pos, stmt)
+        | b -> b
+        };
+        fallbackStmt = from_block_stmt(fallbackBlock);
+        p0 = top.patterns[0];
+        testStmt = p0.pat match {
+        | PatAll() ->
+          restRow = top with {patterns => top.patterns.drop(1)};
+          matchBlock = this.compileMatrix(
+            p0.pos,
+            exprs.drop(1),
+            List[restRow],
+            Some(fallbackStmt),
+          );
+          from_block_stmt(matchBlock)
+        | PatLiteral(_lit) ->
+          restRow = top with {patterns => top.patterns.drop(1)};
+          matchBlock = this.compileMatrix(
+            p0.pos,
+            exprs.drop(1),
+            List[restRow],
+            Some(fallbackStmt),
+          );
+          this.generateSwitch(
+            exprs[0].e,
+            List[(p0, from_block_stmt(matchBlock))],
+            Some(fallbackStmt),
+          )
+        | PatType(tid, castType, params) ->
+          cases = tid match {
+          | O.TidSpecializedObject _
+          | O.TidTparam _ ->
+            List[(p0.pos, O.TSType(castType))]
+          | _ ->
+            concretize_class(this.context, this.program, tid).map(c ~>
+              (p0.pos, O.TSClass(c))
+            )
+          };
+          if (cases.isEmpty()) {
+            fallbackStmt
+          } else {
+            occs = this.buildOccurrences(exprs[0], p0);
+            specExprs = occs.concat(exprs.iterator().drop(1)).collect(Array);
+            subPats = params
+              .values()
+              .map(p -> p.pat)
+              .concat(top.patterns.iterator().drop(1))
+              .collect(Array);
+            topRow = top with {patterns => subPats};
+            matchBlock = this.compileMatrix(
+              p0.pos,
+              specExprs,
+              List[topRow],
+              Some(fallbackStmt),
+            );
+            O.TypeSwitch(
+              exprs[0].e,
+              List[O.TypeSwitchBranch(cases, from_block_stmt(matchBlock))],
+              Some(fallbackStmt),
+            )
+          }
+        | PatOr _ -> invariant_violation("Internal error: unexpanded PatOr")
+        };
+        return this.addBlock(pos, testStmt)
+      };
       // Grab the constructors in the column, remove wildcards, and setify
       (wildcards, rootCtors) = this.getRootConstructors(this.context, col0);
       compiledPats = rootCtors.map(c ->

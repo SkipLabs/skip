@@ -574,13 +574,31 @@ fun layoutOf(
   concrete: Bool,
   multiOffsets: ?Array<(String, Int)> = None(),
   ptrSize: Int = 8,
+  typeSwitchTargets: ?SKStore.EHandle<
+    SKStore.SID,
+    ReactiveModel.TypeSwitchTargetsFile,
+  > = None(),
 ): ClassLayout {
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
   name = gclass.name.id;
-  ancestors = ReactiveTypes.extendsClosure(context, converter, t)
-    .map(a -> a.generic.nameStr())
-    .sorted()
-    .collect(Array);
+  closure = ReactiveTypes.extendsClosure(context, converter, t);
+  ancestorSet = mutable UnorderedSet<String>[];
+  for (a in closure) {
+    aName = a.generic.nameStr();
+    _ = ancestorSet.maybeInsert(aName);
+    typeSwitchTargets.each(targets ->
+      targets.maybeGet(context, SKStore.SID(aName)).each(file ->
+        for (tf in file.targets) {
+          if (
+            ReactiveTypes.isTypeSwitchSubtype(context, converter, t, tf.typ)
+          ) {
+            _ = ancestorSet.maybeInsert(tf.key)
+          }
+        }
+      )
+    )
+  };
+  ancestors = ancestorSet.toArray().sorted();
   cls = IR.ClassId::fromType(t);
   identity = if (gclass.isLambda) cls.value else name;
   if (name == "String") {
@@ -663,6 +681,10 @@ fun computeLayout(
   converter: O.Converter,
   multiOffsets: SKStore.EHandle<SKStore.SID, MultiOffsetsFile>,
   ptrSizeHandle: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  typeSwitchTargets: SKStore.EHandle<
+    SKStore.SID,
+    ReactiveModel.TypeSwitchTargetsFile,
+  >,
 ): void {
   live = values.first;
   ptrSize = ptrSizeHandle.maybeGet(context, SKStore.IID(0)) match {
@@ -675,7 +697,15 @@ fun computeLayout(
   writer.set(
     key,
     LayoutFile(
-      layoutOf(context, converter, live.typ, live.concrete, offsets, ptrSize),
+      layoutOf(
+        context,
+        converter,
+        live.typ,
+        live.concrete,
+        offsets,
+        ptrSize,
+        Some(typeSwitchTargets),
+      ),
     ),
   )
 }
@@ -687,6 +717,10 @@ fun graph(
   config: SKStore.EHandle<SKStore.IID, ConfigFile>,
   classes: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveModel.LiveClassFile>,
   converter: O.Converter,
+  typeSwitchTargets: SKStore.EHandle<
+    SKStore.SID,
+    ReactiveModel.TypeSwitchTargetsFile,
+  >,
 ): SKStore.EHandle<ReactiveModel.ClassKey, LayoutFile> {
   ptrSizeHandle = config.map(
     SKStore.IID::keyType,
@@ -831,6 +865,7 @@ fun graph(
         converter,
         multiOffsets,
         ptrSizeHandle,
+        typeSwitchTargets,
       )
     ,
   )

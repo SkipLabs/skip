@@ -744,6 +744,8 @@ value class ParamPattern(ty: Type, pat: Pattern) uses Hashable, Equality
 base class TypeIdentifier(name: Name) uses Hashable, Equality {
   children =
   | TidObject()
+  | TidSpecializedObject()
+  | TidTparam(id: String)
   | TidStatic(scope: Name, var: Name)
 }
 
@@ -752,8 +754,14 @@ value class SwitchBranch(
   action: Stmt,
 ) uses Hashable, Equality
 
+base class TypeSwitchCase uses Hashable, Equality {
+  children =
+  | TSClass(tid: TypeIdentifier)
+  | TSType(typ: Type)
+}
+
 value class TypeSwitchBranch(
-  cases: List<(FileRange, TypeIdentifier)>,
+  cases: List<(FileRange, TypeSwitchCase)>,
   action: Stmt,
 ) uses Hashable, Equality
 

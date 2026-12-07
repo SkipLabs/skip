@@ -1307,6 +1307,18 @@ value class BlockSuccessor(
   }
 }
 
+base class TypeSwitchCase uses Hashable, Equality {
+  children =
+  | TSClass(name: GClassName)
+  | TSType(sclassID: SClassID, excluded: Array<SClassID> = Array[])
+  | TSNever()
+
+  fun toString(): String
+  | TSClass(name) -> name.id
+  | TSType(sid, _) -> sid.toString()
+  | TSNever() -> "<never>"
+}
+
 // Stmts that are appear only as the last Stmt in a Block. They cannot
 // appear anywhere else, and a Block must always end with one of these.
 base class Terminator{
@@ -1320,7 +1332,7 @@ base class Terminator{
   | LandingPad{}
   | Return{values: Array<InstrID>}
   | Throw{exception: InstrID}
-  | TypeSwitch{value: InstrID, cases: Array<GClassName>}
+  | TypeSwitch{value: InstrID, cases: Array<TypeSwitchCase>}
   | Unreachable{why: String}
   | YieldBreak{}
 
