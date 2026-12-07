@@ -44,6 +44,20 @@ base class Tree {
     }
   }
 
+  fun flattenedTyped(): Array<(IR.ValueId, IR.Ty)> {
+    out = mutable Vector[];
+    this.flattenTypedInto(out);
+    out.toArray()
+  }
+
+  fun flattenTypedInto(out: mutable Vector<(IR.ValueId, IR.Ty)>): void {
+    this match {
+    | TLeaf(v, ty) -> out.push((v, ty))
+    | TInner(fields) -> for (f in fields) f.i1.flattenTypedInto(out)
+    | TMissing(why) -> invariant_violation(`Use of a missing value: ${why}`)
+    }
+  }
+
   fun field(name: String): Tree {
     this match {
     | TInner(fields) ->
@@ -1120,15 +1134,22 @@ fun emitCast(b: mutable Builder, c: O.GCast): void {
     if (!b.canInstantiate(dstType)) {
       b.set(c, b.unreachable(`Value of non-instantiatable type ${dstType}`))
     } else {
-      srcType = b.canonical(c.value.getType());
-      srcLeaves = b.leaves(srcType);
+      // Compare against the actual SSA leaf types carried by `tree` rather than
+      // `b.leaves(b.canonical(c.value.getType()))`: when `c.value` is e.g. a
+      // field extracted from `FastOption` whose static GIR type is `_` (gtAny),
+      // `b.leaves(gtAny)` is empty even though `tree` holds a live scalar leaf.
       dstLeaves = b.leaves(dstType);
-      values = tree.flattened();
+      srcTyped = tree.flattenedTyped();
       incompatible =
-        values.size() != dstLeaves.size() ||
-        srcLeaves.size() != dstLeaves.size() ||
-        srcLeaves.zip(dstLeaves).any(p -> p.i0.scalar != p.i1.scalar);
+        srcTyped.size() != dstLeaves.size() ||
+        srcTyped.zip(dstLeaves).any(p -> {
+          srcScalar = ReactiveShapes.builtinScalar(
+            p.i0.i1.cls.genericName(),
+          ).default(IR.SGCPointer());
+          srcScalar != p.i1.scalar
+        });
       if (incompatible) {
+        srcType = b.canonical(c.value.getType());
         b.set(
           c,
           b.unreachable(
@@ -1142,7 +1163,7 @@ fun emitCast(b: mutable Builder, c: O.GCast): void {
           treeOf(b.shape(dstType), leaf -> {
             !idx = idx + 1;
             r = b.newValue();
-            b.emit(IR.Cast(r, leaf.ty, values[idx]));
+            b.emit(IR.Cast(r, leaf.ty, srcTyped[idx].i0));
             r
           }),
         )
