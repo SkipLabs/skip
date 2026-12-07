@@ -508,4 +508,53 @@ fun test_one_shot_build_keeps_no_state(): void {
   T.expectTrue(!incremental.stderr.contains("--one-shot"), incremental.stderr);
   T.expectTrue(incremental.stderr.contains("--init "), incremental.stderr);
 }
+
+@test
+fun test_one_shot_test(): void {
+  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  | Some(executable) -> executable
+  | None() ->
+    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
+    Environ.current_exe()
+  };
+  root = Path.join(kManifestDir, "target/it-one-shot-test");
+  T.expectTrue(
+    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
+  );
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  sktest = Path.join(Path.dirname(kManifestDir), "sktest");
+  write_file(
+    root + "/Skargo.toml",
+    `[package]\nname = "one-shot-test-probe"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n[dev-dependencies]\nsktest = { path = "${sktest}" }\n`,
+  );
+  write_file(
+    root + "/src/lib.sk",
+    "module OneShotTestProbe; fun answer(): Int { 42 } module end;\n",
+  );
+  write_file(
+    root + "/tests/t.sk",
+    "module OneShotTestProbeTest; @test fun test_answer(): void { SKTest.expectEq(OneShotTestProbe.answer(), 42) } module end;\n",
+  );
+  res = System.popen{
+    args => Array[
+      skargo,
+      "test",
+      "-v",
+      "--build-jobs",
+      "1",
+      "--manifest-path",
+      root + "/Skargo.toml",
+      "--release",
+      "--one-shot",
+    ],
+    env => Map["SKARGO_BIN" => "skargo", "SKTEST_FILTERS" => ""],
+  }.fromSuccess();
+  T.expectTrue(res.success(), res.stderr);
+  T.expectTrue(res.stderr.contains("--one-shot"), res.stderr);
+  T.expectTrue(res.stderr.contains("--no-incremental-backend"), res.stderr);
+  T.expectTrue(res.stderr.contains("--split-support-module"), res.stderr);
+  T.expectTrue(!res.stderr.contains("--init "), res.stderr);
+  T.expectTrue(!res.stderr.contains("--data "), res.stderr);
+  T.expectTrue(res.stdout.contains("test_answer"), res.stdout)
+}
 module end;

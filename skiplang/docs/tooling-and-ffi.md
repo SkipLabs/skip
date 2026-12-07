@@ -33,7 +33,7 @@ Global flags: `-V`/`--version`, `-q`/`--quiet`, `-v`/`--verbose` (repeatable), `
 | --- | --- | --- |
 | `skargo check` | `c` | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`, `--skcopt` (repeatable). Type-checks lib + tests; emits `.sklib` for lib deps. Runs `skfmt` first if `.skargoconfig` sets `"format-on-check": true`. |
 | `skargo build` | `b` | Same + `--out-dir`, `--lib`, `--bin <NAME>` (repeatable), `--bins`, `--tests`, `--all-targets`, `-j`/`--jobs <N>` (default `1`), `--one-shot` (see below). |
-| `skargo test [filter]` | `t` | Same + `-j`/`--jobs <N>` (default `nproc`), `--build-jobs <N>` (default `min(jobs, 4)`), `--list`, `--junitxml <PATH>`, `-- <ARGS>`. On `wasm32*`, builds `.wasm` test binary without executing it. |
+| `skargo test [filter]` | `t` | Same + `-j`/`--jobs <N>` (default `nproc`), `--build-jobs <N>` (default `min(jobs, 4)`), `--list`, `--junitxml <PATH>`, `--one-shot`, `-- <ARGS>`. On `wasm32*`, builds `.wasm` test binary without executing it. |
 | `skargo run` | `r` | `--manifest-path`, `--target-dir`, `--profile`, `-r`/`--release`, `--bin <NAME>`, `--skcopt`, `-- <ARGS>`. Host only; `--bin` required when >1 `[[bin]]` exists. |
 | `skargo fmt` | — | Runs `skfmt -i` on all `*.sk` under package root (skips `target/` and `node_modules/`). |
 | `skargo clean` | — | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`. Removes `<target_dir>`, or only the matching target/profile subdir when `--target` and/or `--profile`/`--release` is given. |
@@ -76,7 +76,7 @@ cc = { path = "../cc" }
 - **Incremental `state.db` & parallelism**:
   - Stored per unit at `<target_dir>/.fingerprints/<pkg>-<hash>/state.db`.
   - On `skc` exit code `43` (compiler build-id / `LC_UUID` mismatch), `skargo` automatically deletes `state.db` and retries with `--init`.
-  - `skargo build --one-shot` keeps no compiler state: compiled units get `skc --one-shot --no-incremental-backend` (plus `--split-support-module` in `release`) and no `--init`/`--data`, so `skc` runs its sequential backend and frees each phase once the next one has its input. It is opt-in, for builds that are never reused incrementally and must keep memory low (the compiler's `make` stage builds use it). Units that are only checked keep their `state.db`. The mode is part of each unit's fingerprint, so switching it rebuilds.
+  - `skargo build --one-shot` / `skargo test --one-shot` keeps no compiler state: compiled units get `skc --one-shot --no-incremental-backend` (plus `--split-support-module` in `release`) and no `--init`/`--data`, so `skc` runs its sequential backend and frees each phase once the next one has its input. It is opt-in, for builds that are never reused incrementally and must keep memory low (the compiler's `make` stage builds and CI test jobs use it). Units that are only checked keep their `state.db`. The mode is part of each unit's fingerprint, so switching it rebuilds.
   - Units with `>= 100` source files compile serially ("heavy unit") even under `-j N` to cap peak RSS, releasing the lock once they enter their external `clang++` link step.
 
 ---
