@@ -54,7 +54,8 @@ fun testMHandleNoSpuriousPropagation(): void {
     "mhandle: initial output is 42",
   );
 
-  // Advance tick past initial writes (getChangesAfter uses >= comparison)
+  // Advance tick past initial writes and bind a FeedDir
+  _ = SKStore.FeedDir::bindForTarget(context, outputDirName);
   context.update();
 
   // Change input (memo dir will recompute but return same value 42)
@@ -75,9 +76,7 @@ fun testMHandleNoSpuriousPropagation(): void {
   // The MHandle recomputed and found the same value (42), so it did not
   // propagate. The output mapper still re-ran (because it maps from inputDir),
   // but writeEntry's native_eq caught the identical value.
-  (isReset, changes) = context
-    .unsafeGetEagerDir(outputDirName)
-    .getChangesAfter(tick);
+  (isReset, changes) = context.feedChangesAfter(outputDirName, tick);
   T.expectEq(isReset, false, "mhandle: not reset");
   T.expectEq(changes, SortedSet[], "mhandle: no spurious output changes");
 }
@@ -129,6 +128,7 @@ fun testMHandlePropagatesOnChange(): void {
   );
 
   // Advance tick past initial writes
+  _ = SKStore.FeedDir::bindForTarget(context, outputDirName);
   context.update();
 
   // Change input to 15 → memo becomes 30 → should propagate
@@ -144,9 +144,7 @@ fun testMHandlePropagatesOnChange(): void {
     "mhandle_change: output updated to 30",
   );
 
-  (isReset, changes) = context
-    .unsafeGetEagerDir(outputDirName)
-    .getChangesAfter(tick);
+  (isReset, changes) = context.feedChangesAfter(outputDirName, tick);
   T.expectEq(isReset, false, "mhandle_change: not reset");
   T.expectTrue(
     changes.size() > 0,
@@ -216,6 +214,7 @@ fun testMHandleChainPreventsDownstreamRecompute(): void {
   );
 
   // Advance tick past initial writes
+  _ = SKStore.FeedDir::bindForTarget(context, outputDirName);
   context.update();
 
   // Change input: A recomputes → same 42 → B is NOT invalidated
@@ -231,9 +230,7 @@ fun testMHandleChainPreventsDownstreamRecompute(): void {
     "mhandle_chain: output still 84",
   );
 
-  (isReset, changes) = context
-    .unsafeGetEagerDir(outputDirName)
-    .getChangesAfter(tick);
+  (isReset, changes) = context.feedChangesAfter(outputDirName, tick);
   T.expectEq(isReset, false, "mhandle_chain: not reset");
   T.expectEq(changes, SortedSet[], "mhandle_chain: no spurious changes");
 }
@@ -359,6 +356,7 @@ fun testMHandleAbsentTransitionPropagates(): void {
     "mhandle_absent: initial output is 42",
   );
 
+  _ = SKStore.FeedDir::bindForTarget(context, outputDirName);
   context.update();
 
   // Change input to 2 -> memo recomputes to LAbsent -> must propagate
@@ -371,9 +369,7 @@ fun testMHandleAbsentTransitionPropagates(): void {
     0,
     "mhandle_absent: output entry removed after memo became absent",
   );
-  (isReset, changes) = context
-    .unsafeGetEagerDir(outputDirName)
-    .getChangesAfter(tick);
+  (isReset, changes) = context.feedChangesAfter(outputDirName, tick);
   T.expectEq(isReset, false, "mhandle_absent: not reset");
   T.expectTrue(
     changes.size() > 0,

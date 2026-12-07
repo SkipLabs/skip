@@ -629,10 +629,6 @@ class DataMap<K: Orderable> private {
     }
   }
 
-  fun getChangesAfter(tick: Tick): SortedSet<K> {
-    this.data.getChangesAfter(tick).union(this.tombs.getChangesAfter(tick))
-  }
-
   fun items(): mutable Iterator<(K, DataMapValue)> {
     dataIter = this.data.itemsWithTick();
     tombsIter = this.tombs.itemsWithTick();
@@ -706,10 +702,6 @@ class FixedDataMap<K: Orderable, F: frozen>{
 
   fun size(): Int {
     this.data.size() + this.tombs.size()
-  }
-
-  fun getChangesAfter(tick: Tick): SortedSet<K> {
-    this.data.getChangesAfter(tick).union(this.tombs.getChangesAfter(tick))
   }
 
   fun getIterAll(): mutable Iterator<(Tick, Path, Path, K, Array<F>)> {
@@ -1362,21 +1354,6 @@ base class EagerDir protected {
       }
     });
     result
-  }
-
-  fun getChangesAfter(tick: Tick): (Bool, SortedSet<Key>) {
-    this.tombLimit match {
-    | Some(limit) if (tick.value <= limit.value) ->
-      return (true, this.getAllKeysWithValues())
-    | _ -> void
-    };
-    new = this.data.getChangesAfter(tick);
-    old = this.fixedData.getChangesAfter(tick);
-    result = new.union(old);
-    if (!this.purgedTicks.isEmpty()) {
-      !result = result.union(this.purgedTicks.getChangesAfter(tick))
-    };
-    (false, result)
   }
 
   protected static fun fixedMapData(

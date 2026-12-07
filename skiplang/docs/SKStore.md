@@ -225,10 +225,10 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
   - Writes (`writeArray`, `write`, `remove`) on input dirs are forbidden during `update()` (`InputDirCannotBeWrittenDuringUpdate`).
   - Call `context.update()` after batching input writes to propagate all dirty arrows to a consistent fixpoint.
 
-### Diffing (`getChangesAfter`) & Purging
+### Diffing (`FeedHandle` / `changesAfter`) & Purging
 
-- Capture **`startTick = context.getTick()` *before* writing inputs**, write inputs, call `context.update()`, then call `context.unsafeGetEagerDir(handle.dirName).getChangesAfter(startTick)` -> `(isReset: Bool, changedKeys: SortedSet<Key>)`.
-  - **Gotcha**: `getChangesAfter` matches ticks `>= startTick`, and `update()` increments `tick` at the end. Capturing `tick` *after* `update()` misses the changes from that update!
+- Attach a `FeedHandle<K, V>` (`FeedHandle::create(ctx, feedName, handle)`), capture **`startTick = context.getTick()` *before* writing inputs**, write inputs, call `context.update()`, then call `feed.changesAfter(context, startTick)` -> `FeedDelta(keys, tick)` | `FeedReset(tick)`.
+  - **Gotcha**: `changesAfter` matches ticks `>= startTick`, and `update()` increments `tick` at the end. Capturing `tick` *after* `update()` misses the changes from that update!
   - If `startTick <= dir.tombLimit` (old tombstones were purged), `isReset` is `true` and `changedKeys` contains all live keys.
 - Purging runs automatically when delta entries exceed `fixedData.size()`, flattening delta `DMap`s into compact `FixedDataMap`s and dropping tombstones older than `purgeFrom` (default `tick - 1000`).
 

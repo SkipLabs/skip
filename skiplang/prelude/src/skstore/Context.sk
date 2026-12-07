@@ -2506,7 +2506,7 @@ mutable class Context private {
       | Some(attached) if (!attached.isEmpty()) ->
         replaced = this.unsafeMaybeGetEagerDir(dirName) match {
         | None() -> true
-        | Some(oldDir) -> oldDir.timeStack != eager.timeStack
+        | Some(oldDir) -> oldDir.created != eager.created
         };
         if (replaced) {
           for (feedName in attached) {
@@ -2565,9 +2565,14 @@ mutable class Context private {
         (isReset, keys)
       }
     | None() ->
-      this.unsafeMaybeGetEagerDir(targetDirName) match {
-      | Some(dir) -> dir.getChangesAfter(since)
-      | None() -> (true, SortedSet[])
+      if (includeAllOnReset) {
+        allKeys = this.unsafeMaybeGetEagerDir(targetDirName) match {
+        | Some(dir) -> dir.getAllKeysWithValues()
+        | None() -> SortedSet[]
+        };
+        (true, allKeys)
+      } else {
+        (true, SortedSet[])
       }
     }
   }
