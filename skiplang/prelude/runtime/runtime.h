@@ -37,6 +37,7 @@ __extension__ typedef unsigned __int128 SkipUInt128;
 #ifdef CTX_TABLE
 #define CTX_TABLE_CAPACITY 256
 void sk_clean_ctx_table(void);
+void sk_remove_ctx(char* context);
 void sk_print_ctx_table(void);
 #endif
 
@@ -115,6 +116,28 @@ SkipUInt128 SKIP_xxh3_128_combine(SkipInt a_lo, SkipInt a_hi, SkipInt b_lo,
 SkipUInt128 SKIP_blake3_128_string(char* obj);
 SkipUInt128 SKIP_blake3_128_combine(SkipInt a_lo, SkipInt a_hi, SkipInt b_lo,
                                     SkipInt b_hi);
+
+typedef struct {
+  uint32_t cv_stack[54][8];
+  size_t stack_len;
+  uint64_t chunk_counter;
+  uint8_t chunk_buf[1024];
+  size_t chunk_len;
+} sk_blake3_stream_t;
+
+void sk_blake3_stream_init(sk_blake3_stream_t* s);
+void sk_blake3_stream_update(sk_blake3_stream_t* s, const void* data,
+                             size_t len);
+void sk_blake3_stream_finalize256(const sk_blake3_stream_t* s,
+                                  uint8_t out32[32]);
+
+char* SKIP_canonical_blake3(char* obj);
+SkipInt SKIP_estimate_bytes(char* obj);
+SkipInt SKIP_get_persistent_live_bytes(void);
+SkipInt SKIP_get_persistent_mapped_bytes(void);
+SkipInt SKIP_get_persistent_punched_bytes(void);
+void SKIP_palloc_register_pinned_types(void* mutex_sample, void* cond_sample);
+SkipInt SKIP_palloc_compact_if_needed(double threshold);
 SkipUInt128 SKIP_hash128(void* obj);
 size_t sk_get_nbr_pages(sk_obstack_t* from_page, sk_obstack_t* to_page);
 sk_cell_t* sk_get_pages(sk_obstack_t* from_page, size_t size);

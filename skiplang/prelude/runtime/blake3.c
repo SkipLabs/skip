@@ -267,3 +267,64 @@ SkipUInt128 SKIP_blake3_128_combine(SkipInt a_lo, SkipInt a_hi, SkipInt b_lo,
   sk_blake3_128_bytes(buf, sizeof(buf), out16);
   return blake3_pack_u128(out16);
 }
+
+void sk_blake3_stream_init(sk_blake3_stream_t* s) {
+  s->stack_len = 0;
+  s->chunk_counter = 0;
+  s->chunk_len = 0;
+}
+
+static void sk_blake3_stream_push_chunk(sk_blake3_stream_t* s) {
+  blake3_output_t chunk_out =
+      blake3_chunk_output(s->chunk_buf, BLAKE3_CHUNK_LEN, s->chunk_counter);
+  uint32_t new_cv[8];
+  blake3_output_cv(&chunk_out, new_cv);
+
+  uint64_t total_chunks = s->chunk_counter + 1;
+  while ((total_chunks & 1u) == 0u) {
+    blake3_output_t parent =
+        blake3_parent_output(s->cv_stack[s->stack_len - 1], new_cv);
+    s->stack_len--;
+    blake3_output_cv(&parent, new_cv);
+    total_chunks >>= 1;
+  }
+  memcpy(s->cv_stack[s->stack_len], new_cv, sizeof(new_cv));
+  s->stack_len++;
+  s->chunk_counter++;
+  s->chunk_len = 0;
+}
+
+void sk_blake3_stream_update(sk_blake3_stream_t* s, const void* data,
+                             size_t len) {
+  const uint8_t* p = (const uint8_t*)data;
+  while (len > 0) {
+    if (s->chunk_len == BLAKE3_CHUNK_LEN) {
+      sk_blake3_stream_push_chunk(s);
+    }
+    size_t take = BLAKE3_CHUNK_LEN - s->chunk_len;
+    if (take > len) take = len;
+    memcpy(s->chunk_buf + s->chunk_len, p, take);
+    s->chunk_len += take;
+    p += take;
+    len -= take;
+  }
+}
+
+void sk_blake3_stream_finalize256(const sk_blake3_stream_t* s,
+                                  uint8_t out32[32]) {
+  blake3_output_t root =
+      blake3_chunk_output(s->chunk_buf, s->chunk_len, s->chunk_counter);
+  size_t stack_len = s->stack_len;
+  while (stack_len > 0) {
+    uint32_t right_cv[8];
+    blake3_output_cv(&root, right_cv);
+    root = blake3_parent_output(s->cv_stack[stack_len - 1], right_cv);
+    stack_len--;
+  }
+  uint32_t words[16];
+  blake3_compress(root.input_cv, root.block, root.block_len, 0,
+                  root.flags | BLAKE3_FLAG_ROOT, words);
+  for (size_t i = 0; i < 8; i++) {
+    blake3_store32le(out32 + 4 * i, words[i]);
+  }
+}
