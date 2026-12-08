@@ -431,7 +431,7 @@ jobs:
               --disk-gib 20 --reserve-gib 8 --rss-gib 14 --timeout 5400 \
               -- env PATH="$(realpath ./stage1/bin):$PATH" \
               GIT_COMMIT_HASH="$(git rev-parse --short HEAD)" SKTEST_PROFILE=release \
-              SKTEST_JOBS=12 SKTEST_JUNIT=$HOME/test-results/skc.xml \
+              SKTEST_ONE_SHOT=1 SKTEST_JOBS=12 SKTEST_JUNIT=$HOME/test-results/skc.xml \
               "$root/bin/run-sktest.sh" || { tail -n 100 runs/ci-compiler-tests/command.log; exit 1; }
       - store_artifacts:
           path: skiplang/compiler/runs
@@ -563,7 +563,12 @@ jobs:
       - run:
           name: Build << parameters.dir >>
           command: |
-            cd << parameters.dir >> && skargo build --all-targets
+            cd << parameters.dir >>
+            one_shot=""
+            if skargo build --help 2>&1 | grep -q -- --one-shot; then
+              one_shot="--one-shot"
+            fi
+            skargo build $one_shot --all-targets
 
   skip-package-tests:
     docker:
@@ -609,7 +614,7 @@ jobs:
               export SKTEST_SKCOPT=--release
             fi
             cd << parameters.dir >>
-            SKTEST_JOBS=<< parameters.test_jobs >> SKTEST_JUNIT=$HOME/test-results/$(tr / - \<<< "<< parameters.dir >>").xml \
+            SKTEST_ONE_SHOT=1 SKTEST_JOBS=<< parameters.test_jobs >> SKTEST_JUNIT=$HOME/test-results/$(tr / - \<<< "<< parameters.dir >>").xml \
               "$root/bin/run-sktest.sh"
       - store_test_results:
           path: ~/test-results

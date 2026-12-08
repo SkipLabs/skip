@@ -6,6 +6,7 @@
 #   SKTEST_JOBS   optional parallelism    (forwarded as --jobs)
 #   SKTEST_PROFILE optional build profile (forwarded as --profile)
 #   SKTEST_SKCOPT optional compiler option (forwarded as --skcopt)
+#   SKTEST_ONE_SHOT when set to 1, forwards --one-shot if `skargo test` supports it
 #
 # The failed suite names reach the unchanged `skargo test` via SKTEST_FILTERS
 # (newline-separated), which the sktest harness reads; `skargo test --list`
@@ -21,6 +22,9 @@ args=()
 build_args=()
 [ -n "${SKTEST_PROFILE:-}" ] && build_args+=(--profile "$SKTEST_PROFILE")
 [ -n "${SKTEST_SKCOPT:-}" ] && build_args+=(--skcopt "$SKTEST_SKCOPT")
+if [ "${SKTEST_ONE_SHOT:-}" = "1" ] && skargo test --help 2>&1 | grep -q -- --one-shot; then
+    build_args+=(--one-shot)
+fi
 args+=(${build_args[@]+"${build_args[@]}"})
 [ -n "${SKTEST_JOBS:-}" ] && args+=(--jobs "$SKTEST_JOBS")
 if [ -n "${SKTEST_JUNIT:-}" ]; then
