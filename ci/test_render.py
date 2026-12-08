@@ -397,6 +397,8 @@ def test_yaml_serializer_edge_cases() -> None:
     sample = {
         "leading_space_block": "  indented\nline2\n",
         "leading_space_strip": "  indented\nline2",
+        "leading_blank_then_indented": "\n  indented\nline2\n",
+        "multi_trailing_newlines": "line1\n\n",
         "booleans_as_str": ["true", "false", "yes", "no", "null", "5432", "0"],
         "templates": ["<< parameters.dir >>", '{{ checksum "/tmp/k" }}'],
         "specials": ["a: b", "#comment", "-dash", "plain_ok"],

@@ -115,6 +115,28 @@ def _yaml_scalar(val: Any) -> str:
     raise TypeError(f"Unsupported YAML scalar type: {type(val).__name__}")
 
 
+def _emit_block_scalar(
+    header_prefix: str, text: str, content_indent: int
+) -> list[str]:
+    trailing = len(text) - len(text.rstrip("\n"))
+    if trailing == 0:
+        chomp = "-"
+        raw_lines = text.split("\n")
+    elif trailing == 1:
+        chomp = ""
+        raw_lines = text[:-1].split("\n")
+    else:
+        chomp = "+"
+        raw_lines = text[:-1].split("\n")
+    first_non_empty = next((ln for ln in raw_lines if ln != ""), "")
+    ind = "2" if first_non_empty.startswith(" ") else ""
+    out = [f"{header_prefix}|{ind}{chomp}"]
+    cpad = " " * content_indent
+    for ln in raw_lines:
+        out.append(f"{cpad}{ln}" if ln else "")
+    return out
+
+
 def _emit_yaml(obj: Any, indent: int = 0) -> list[str]:
     pad = " " * indent
     lines: list[str] = []
@@ -122,12 +144,9 @@ def _emit_yaml(obj: Any, indent: int = 0) -> list[str]:
         for k, v in obj.items():
             key_str = _yaml_scalar(str(k))
             if isinstance(v, str) and "\n" in v:
-                body = v.rstrip("\n")
-                ind = "2" if body.startswith(" ") else ""
-                chomp = f"|{ind}" if v.endswith("\n") else f"|{ind}-"
-                lines.append(f"{pad}{key_str}: {chomp}")
-                for line in body.split("\n"):
-                    lines.append(f"{pad}  {line}" if line else "")
+                lines.extend(
+                    _emit_block_scalar(f"{pad}{key_str}: ", v, indent + 2)
+                )
             elif isinstance(v, (dict, list)):
                 if not v:
                     empty = "{}" if isinstance(v, dict) else "[]"
@@ -146,12 +165,11 @@ def _emit_yaml(obj: Any, indent: int = 0) -> list[str]:
                     first = False
                     key_str = _yaml_scalar(str(k))
                     if isinstance(v, str) and "\n" in v:
-                        body = v.rstrip("\n")
-                        ind = "2" if body.startswith(" ") else ""
-                        chomp = f"|{ind}" if v.endswith("\n") else f"|{ind}-"
-                        lines.append(f"{prefix}{key_str}: {chomp}")
-                        for line in body.split("\n"):
-                            lines.append(f"{pad}    {line}" if line else "")
+                        lines.extend(
+                            _emit_block_scalar(
+                                f"{prefix}{key_str}: ", v, indent + 4
+                            )
+                        )
                     elif isinstance(v, (dict, list)):
                         if not v:
                             empty = "{}" if isinstance(v, dict) else "[]"
@@ -162,12 +180,7 @@ def _emit_yaml(obj: Any, indent: int = 0) -> list[str]:
                     else:
                         lines.append(f"{prefix}{key_str}: {_yaml_scalar(v)}")
             elif isinstance(item, str) and "\n" in item:
-                body = item.rstrip("\n")
-                ind = "2" if body.startswith(" ") else ""
-                chomp = f"|{ind}" if item.endswith("\n") else f"|{ind}-"
-                lines.append(f"{pad}- {chomp}")
-                for line in body.split("\n"):
-                    lines.append(f"{pad}  {line}" if line else "")
+                lines.extend(_emit_block_scalar(f"{pad}- ", item, indent + 2))
             elif isinstance(item, (dict, list)):
                 empty = "{}" if isinstance(item, dict) else "[]"
                 lines.append(f"{pad}- {empty}")
