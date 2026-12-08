@@ -38,7 +38,10 @@ case "$cmd" in
         ;;
     triage)
         if [ $# -eq 0 ]; then
-            set -- $(python3 "$scripts/scan.py" --json | jq -r '.new[].number')
+            set --
+            while IFS= read -r n; do
+                set -- "$@" "$n"
+            done < <(python3 "$scripts/scan.py" --json | jq -r '.new[].number')
         fi
         exec python3 "$HOME/.vibe/skills/dependabot-review/scripts/triage.py" \
             SkipLabs/skip "$@"
