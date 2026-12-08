@@ -114,6 +114,7 @@ check-sh:
 		   -name tnt-tpch -not -prune -or \
 		   -name "*.sh" | xargs shellcheck --exclude SC2181 --exclude SC2002
 	bin/merge-bot.sh --selftest
+	bin/ci_sync_repos.sh --selftest
 	python3 ci/test_render.py
 	.circleci/test_generate_config.sh
 	.buildkite/test_generate_pipeline.sh

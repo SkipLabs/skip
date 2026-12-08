@@ -58,7 +58,16 @@ jobs:
       - run:
           name: Generate config
           command: |
-            .circleci/generate_config.sh > generated_config.yml
+            # Skip scheduling jobs on main pushes synced from an external mirror
+            # (already validated by its CI). Enabling CircleCI's "Only build
+            # pull requests" avoids even starting this setup job.
+            if [ "${CIRCLE_BRANCH:-}" = "main" ] && [ -n "${MIRROR_SYNC_ACTOR:-}" ] \
+               && [ "${CIRCLE_USERNAME:-}" = "$MIRROR_SYNC_ACTOR" ]; then
+              printf 'version: 2.1\njobs:\n  all-checks:\n    type: no-op\nworkflows:\n  ci:\n    jobs:\n      - all-checks\n' \
+                > generated_config.yml
+            else
+              .circleci/generate_config.sh > generated_config.yml
+            fi
       - continuation/continue:
           configuration_path: generated_config.yml
 
