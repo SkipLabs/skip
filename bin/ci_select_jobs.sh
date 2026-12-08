@@ -15,6 +15,9 @@
 
 set -uo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+
 CI_PROVIDER=circleci
 BASE=""
 
@@ -460,62 +463,62 @@ if git diff --name-only -z --diff-filter=d "$BASE" HEAD -- . "${NON_BUILD_EXCLUD
   fast_checks=true
 fi
 
-# Provider-specific CI definition changes:
-# - Under CircleCI, editing a job's definition in .circleci/base.yml runs that
-#   job (#1601).
-# - Under Buildkite, editing .buildkite/ runs fast-checks (for scripts) and
-#   check-ci-images; editing .buildkite/generate_pipeline.sh is already tested
-#   by `make check-sh` (.buildkite/test_generate_pipeline.sh).
-if [ "$CI_PROVIDER" = circleci ]; then
-  changed_base_yml_sections() {
-    awk '
-      FNR == 1 { f = (FILENAME == ARGV[1]) ? 1 : 2; top = ""; key = "" }
-      /^[ \t]*(#.*)?$/ { next }
-      /^[^ ]/ { top = $1; sub(/:.*/, "", top); key = top }
-      top == "jobs" && /^  [^ #]/ { key = $1; sub(/:.*/, "", key) }
-      { text[f, key] = text[f, key] $0 "\n"; keys[key] }
-      END { for (k in keys) if (text[1, k] != text[2, k]) print k }
-    ' <(git show "$BASE:.circleci/base.yml" 2>/dev/null) \
-      <(git show "HEAD:.circleci/base.yml" 2>/dev/null)
-  }
-  if ! changed .circleci/base.yml; then
-    while IFS= read -r section; do
-      case "$section" in
-        # compiler-tests, skargo and backend-regressions run on the compiler
-        # job's workspace.
-        compiler)
-          SK_CHANGED[skiplang/compiler]=true
-          SK_CHANGED[skiplang/skargo]=true ;;
-        compiler-tests | backend-regressions) COMPILER_JOBS["$section"]=true ;;
-        skdb) SK_CHANGED[sql]=true ;;
-        skdb-wasm) TS_CHANGED[sql]=true ;;
-        check-ts) check_ts=true ;;
-        fast-checks) fast_checks=true ;;
-        skipruntime | skipruntime-bun | native-addon-unreleased) TS_CHANGED[skipruntime-ts]=true ;;
-        check-examples) examples=1 ;;
-        all-checks) ;;
-        # Every Skargo package except these gets a skip-package-* job below.
-        # skargo's job needs compiler, which the producer step below schedules.
-        skip-package-build | skip-package-tests)
-          for dir in "${!SK_CHANGED[@]}"; do
-            case "$dir" in
-              sql | skipruntime-ts/* | skiplang/compiler) ;;
-              *) SK_CHANGED["$dir"]=true ;;
-            esac
-          done ;;
-        # `commands:` (custom-checkout), `version:`, or a job this list does not
-        # know: schedule everything.
-        *)
-          for dir in "${!SK_CHANGED[@]}"; do SK_CHANGED["$dir"]=true; done
-          check_ts=true
-          fast_checks=true
-          TS_CHANGED[sql]=true
-          TS_CHANGED[skipruntime-ts]=true
-          examples=1
-          ;;
-      esac
-    done < <(changed_base_yml_sections)
-  fi
+# Schedule every core CI job (used when shared CI plumbing or unknown spec
+# sections change).
+schedule_all_core() {
+  for dir in "${!SK_CHANGED[@]}"; do SK_CHANGED["$dir"]=true; done
+  check_ts=true
+  fast_checks=true
+  TS_CHANGED[sql]=true
+  TS_CHANGED[skipruntime-ts]=true
+  examples=1
+}
+
+# Shared CI specification changes (ci/spec.py): editing a job or service in
+# ci/spec.py runs just the affected job(s) on BOTH CircleCI and Buildkite
+# (#1601). Editing ci/render.py or CircleCI's ci/circleci_preamble.yml runs the
+# full suite for the affected provider.
+extra_spec_tree_sitter=false
+extra_spec_check_ci_images=false
+extra_spec_docker_publish=false
+
+if ! changed ci/spec.py; then
+  while IFS= read -r section; do
+    [ -n "$section" ] || continue
+    case "$section" in
+      compiler)
+        SK_CHANGED[skiplang/compiler]=true
+        SK_CHANGED[skiplang/skargo]=true ;;
+      compiler-tests | backend-regressions) COMPILER_JOBS["$section"]=true ;;
+      skargo) SK_CHANGED[skiplang/skargo]=true ;;
+      skdb) SK_CHANGED[sql]=true ;;
+      skdb-wasm) TS_CHANGED[sql]=true ;;
+      check-ts) check_ts=true ;;
+      fast-checks) fast_checks=true ;;
+      skipruntime | skipruntime-bun | native-addon-unreleased)
+        TS_CHANGED[skipruntime-ts]=true ;;
+      check-examples) examples=1 ;;
+      all-checks) ;;
+      skip-package-build | skip-package-tests)
+        for dir in "${!SK_CHANGED[@]}"; do
+          case "$dir" in
+            sql | skipruntime-ts/* | skiplang/compiler) ;;
+            *) SK_CHANGED["$dir"]=true ;;
+          esac
+        done ;;
+      extra:tree-sitter-skip) extra_spec_tree_sitter=true ;;
+      extra:check-ci-images) extra_spec_check_ci_images=true ;;
+      extra:docker-publish) extra_spec_docker_publish=true ;;
+      *) schedule_all_core ;;
+    esac
+  done < <(python3 "$REPO_ROOT/ci/render.py" --diff-jobs "$BASE")
+fi
+
+if ! changed ci/render.py; then
+  schedule_all_core
+fi
+if [ "$CI_PROVIDER" = circleci ] && ! changed ci/circleci_preamble.yml; then
+  schedule_all_core
 fi
 
 # Resolve the compiler's jobs: a change to the package (or its library) runs all
@@ -532,7 +535,7 @@ fi
 
 # Extra jobs migrated from GitHub Actions for Buildkite (CircleCI ignores
 # EXTRA_JOB lines because those run in GHA on SkipLabs).
-extra_tree_sitter=false
+extra_tree_sitter=$extra_spec_tree_sitter
 if ! raw_changed \
      skiplang/tree-sitter-skip \
      skiplang/compiler/src/SkipParser.sk \
@@ -542,14 +545,14 @@ if ! raw_changed \
   extra_tree_sitter=true
 fi
 
-extra_check_ci_images=false
+extra_check_ci_images=$extra_spec_check_ci_images
 if ! raw_changed \
-     .circleci .buildkite docker-bake.hcl bin/check_ci_images.sh \
+     ci .circleci .buildkite docker-bake.hcl bin/check_ci_images.sh \
      .github/workflows/docker-publish.yml; then
   extra_check_ci_images=true
 fi
 
-extra_docker_publish=false
+extra_docker_publish=$extra_spec_docker_publish
 if ! raw_changed \
      skiplang/prelude \
      skiplang/compiler/bootstrap \

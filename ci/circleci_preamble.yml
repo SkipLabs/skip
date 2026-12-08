@@ -1,0 +1,231 @@
+version: 2.1
+
+commands:
+  custom-checkout:
+    description: "Shallow checkout code"
+    parameters:
+      submodules:
+        type: boolean
+        default: false
+    steps:
+      - run:
+          name: Shallow checkout code
+          command: |
+            if [ -z "$CIRCLE_BRANCH" ] || [ -n "$CIRCLE_TAG" ]; then echo "TODO: handle no-branch or tag-triggered CI"; exit 1; fi
+            mkdir -p ~/.ssh
+            echo 'github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+            github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+            github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+            ' > ~/.ssh/known_hosts
+            # CHECKOUT_KEY is unset in our jobs: unquoted, `cat` then reads (empty)
+            # stdin, whereas `cat ""` would fail.
+            # shellcheck disable=SC2086
+            cat $CHECKOUT_KEY > ~/.ssh/id_rsa
+            # Fetch the pipeline's commit by SHA rather than through its branch,
+            # which may have moved, been force-pushed or been deleted (e.g. at
+            # merge) since the push that triggered the pipeline (#1614). GitHub
+            # serves any reachable commit by SHA, and unreachable ones until they
+            # are garbage-collected. The branch or PR ref is only a fallback, and
+            # is fetched in full in case the commit is no longer its tip.
+            if [[ "$CIRCLE_BRANCH" =~ ^pull/[0-9]+$ ]]; then ref="refs/$CIRCLE_BRANCH/head"; else ref="refs/heads/$CIRCLE_BRANCH"; fi
+            git init -q .
+            git remote add origin "$CIRCLE_REPOSITORY_URL"
+            git fetch --depth=1 origin "$CIRCLE_SHA1" \
+              || { echo "Fetching $CIRCLE_SHA1 failed; trying $ref"; git fetch origin "+$ref:refs/remotes/origin/$CIRCLE_BRANCH"; } \
+              || true
+            if ! git cat-file -e "$CIRCLE_SHA1^{commit}" 2>/dev/null; then
+              echo "ERROR: could not fetch commit $CIRCLE_SHA1 of $CIRCLE_BRANCH, by SHA or via $ref (see the git errors above)." >&2
+              echo "If its branch was force-pushed or deleted and GitHub has since garbage-collected it, this pipeline is superseded: rerun CI on the branch's current commit instead." >&2
+              exit 1
+            fi
+            git checkout "$CIRCLE_SHA1" -B "$CIRCLE_BRANCH"
+            if << parameters.submodules >>; then git submodule update --init --recursive --depth=1; fi
+
+  # Cache ~/.npm, npm's content-addressed download cache, not node_modules: npm
+  # still resolves from the lockfile and checks each tarball's integrity hash,
+  # so a stale or partial cache only costs downloads, never correctness.
+  #
+  # Key: npm-v1-<job>-<checksum of the root package-lock.json at checkout>.
+  # - Per job, because jobs install different package sets (`-w` subsets,
+  #   extra TypeScript versions, bun), and CircleCI caches are immutable per
+  #   key (first writer wins), so a shared key would freeze whichever job
+  #   saved first. Concurrent runs of the same job save identical content.
+  # - The lockfile is snapshotted before any install, because check-ts
+  #   rewrites it (`npm install --save-dev typescript@...`) before the save.
+  # - The fallback key restores the job's cache for an older lockfile; npm
+  #   fetches only what changed.
+  #
+  # Eviction (bin/ci_npm_cache.sh) is an LRU over the job's last `lru_saves`
+  # saves (npm-cache-save's parameter): after restoring, `mark` resets the
+  # access time of every cached tarball; before saving, `prune` records which
+  # ones this job's npm commands read or downloaded in a history file saved
+  # with the cache, deletes those no save among the last `lru_saves` used, and
+  # runs `npm cache verify` to drop their index entries. On an exact key hit
+  # save_cache is a no-op, so prune skips: the window counts saves, which in
+  # practice are lockfile changes, not runs. Tarballs superseded by a lockfile
+  # change thus survive `lru_saves` - 1 more lockfile changes, in case the
+  # change is reverted, and archives stay bounded without manual busting. Both
+  # steps log the cache size. Bump v1 in both commands only to bust a bad cache.
+  npm-cache-restore:
+    description: "Restore npm's download cache (~/.npm)"
+    steps:
+      - run:
+          name: Snapshot package-lock.json for the npm cache key
+          command: cp package-lock.json /tmp/npm-cache-key
+      - restore_cache:
+          keys:
+            - npm-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "/tmp/npm-cache-key" }}
+            - npm-v1-{{ .Environment.CIRCLE_JOB }}-
+      - run:
+          name: Mark the restored npm cache as unused
+          command: |
+            bin/ci_npm_cache.sh mark || echo "WARNING: marking failed; this job's save will evict less"
+
+  npm-cache-save:
+    description: "Save npm's download cache (~/.npm); pairs with npm-cache-restore"
+    parameters:
+      lru_saves:
+        description: Keep the cache entries used by any of the job's last this many saves
+        type: integer
+        default: 5
+    steps:
+      - run:
+          name: Evict npm cache entries unused in the last << parameters.lru_saves >> saves
+          command: |
+            bin/ci_npm_cache.sh prune << parameters.lru_saves >> || echo "WARNING: pruning failed; saving the cache as is"
+      - save_cache:
+          key: npm-v1-{{ .Environment.CIRCLE_JOB }}-{{ checksum "/tmp/npm-cache-key" }}
+          paths:
+            - ~/.npm
+
+  # Cache the skdb release binary (sql/target/host/release/skdb) across runs,
+  # keyed on a fingerprint of its build inputs computed by
+  # bin/ci_skdb_bin_cache.sh: the sources and Skargo.toml of sql and its
+  # transitive path dependencies, the toolchain in /usr/bin and /usr/lib, the
+  # native compiler versions, and the root Makefile. A PR that changes none of
+  # those (sql test scripts, sql/ts, sql/server, privacy SQL, ...) restores
+  # the binary and make skips the multi-minute `skargo build --release`; any
+  # input change is a new key and a full rebuild. The key is computed after
+  # use-candidate-toolchain, so image-toolchain and candidate-toolchain builds
+  # never share an entry. The save runs after the tests, so a broken binary is
+  # never cached. Used by the skdb and skdb-wasm jobs, which both build it.
+  skdb-bin-cache-restore:
+    description: "Restore the cached skdb release binary if its inputs are unchanged"
+    steps:
+      - run:
+          name: Compute the skdb binary cache key
+          command: bin/ci_skdb_bin_cache.sh key > /tmp/skdb-bin-key
+      - restore_cache:
+          keys:
+            - skdb-bin-v1-{{ checksum "/tmp/skdb-bin-key" }}
+      - run:
+          name: Bump the cached binary's mtime so make skips the rebuild
+          command: bin/ci_skdb_bin_cache.sh touch
+
+  skdb-bin-cache-save:
+    description: "Save the skdb release binary; pairs with skdb-bin-cache-restore"
+    steps:
+      - save_cache:
+          key: skdb-bin-v1-{{ checksum "/tmp/skdb-bin-key" }}
+          paths:
+            - sql/target/host/release/skdb
+
+  # Cache Playwright's browser binaries (~/.cache/ms-playwright) across
+  # skdb-wasm runs so `npx playwright install chromium firefox` becomes a
+  # no-op instead of downloading ~375 MiB on every run (#1959). Keyed on the
+  # locked Playwright version and machine arch (not the whole lockfile), so
+  # unrelated npm bumps do not bust it.
+  playwright-cache-restore:
+    description: "Restore Playwright browser binaries (~/.cache/ms-playwright)"
+    steps:
+      - run:
+          name: Snapshot Playwright version for the browser cache key
+          command: |
+            {
+              uname -m
+              jq -er '.packages["node_modules/playwright"].version' package-lock.json
+            } > /tmp/playwright-cache-key
+      - restore_cache:
+          keys:
+            - playwright-v1-{{ checksum "/tmp/playwright-cache-key" }}
+
+  playwright-cache-save:
+    description: "Save Playwright browser binaries; pairs with playwright-cache-restore"
+    steps:
+      - save_cache:
+          key: playwright-v1-{{ checksum "/tmp/playwright-cache-key" }}
+          paths:
+            - ~/.cache/ms-playwright
+
+  # Cache the native build products of the skipruntime jobs, so a PR that only
+  # changes TypeScript (e.g. #1482) does not rebuild them from scratch:
+  #   kind native     build/skipruntime/libskipruntime.so (host build),
+  #                   skipruntime-ts/wasm/dist/src/libskipruntime.wasm (wasm
+  #                   build) and skipruntime-ts/addon/build (node-gyp addon)
+  #   kind docker-so  build/libskipruntime.so-linux-<arch>, built by
+  #                   bin/build_runtime.sh inside the skipruntime-ts/Dockerfile
+  #                   bake (the native-addon-unreleased release rehearsal)
+  #
+  # Key: skipruntime-<kind>-v1-<content hash of the build inputs>, computed by
+  # bin/native_artifacts_cache_key.sh from git blob ids, so it is independent of
+  # mtimes and changes exactly when an input changes. A hit therefore always
+  # means the cached artifact was built from these same inputs -- there is
+  # deliberately no fallback/prefix key, which could restore an artifact built
+  # from different inputs. The jobs set SKIP_NATIVE_BUILDS_IF_PRESENT=1 and the
+  # build scripts (skipruntime-ts/Makefile, wasm/package.json,
+  # addon/package.json, bin/build_runtime.sh) skip the build when the artifact
+  # file exists, so on a cache miss the real builds run unchanged. Both
+  # skipruntime jobs save the native key: concurrent runs of one pipeline
+  # check out the same SHA and so build identical artifacts, and CircleCI
+  # caches are immutable per key (first writer wins). Bump v1 to bust the cache.
+  native-cache-restore:
+    description: "Restore cached << parameters.kind >> native artifacts"
+    parameters:
+      kind:
+        type: enum
+        enum: [native, docker-so]
+    steps:
+      - run:
+          name: Hash the inputs of the << parameters.kind >> native artifacts
+          command: bin/native_artifacts_cache_key.sh << parameters.kind >> > /tmp/native-cache-key
+      - restore_cache:
+          keys:
+            - skipruntime-<< parameters.kind >>-v1-{{ checksum "/tmp/native-cache-key" }}
+
+  native-cache-save:
+    description: "Save the << parameters.kind >> native artifacts; pairs with native-cache-restore"
+    parameters:
+      kind:
+        type: enum
+        enum: [native, docker-so]
+    steps:
+      - save_cache:
+          key: skipruntime-<< parameters.kind >>-v1-{{ checksum "/tmp/native-cache-key" }}
+          paths:
+            - build
+            - skipruntime-ts/wasm/dist/src/libskipruntime.wasm
+            - skipruntime-ts/addon/build
+
+  # Replace the image's toolchain with the one the `compiler` job built from
+  # this checkout. The images ship stage0 (skc, skargo, skfmt and their
+  # libraries, built from the pinned bootstrap and this prelude runtime), so a
+  # job on an image only exercises a bootstrap or runtime change after the next
+  # Docker publish (#1602). Installing this checkout's stage0 the way the
+  # Dockerfile does (bin/ -> /usr/bin, lib/ -> /usr/lib) tests it now. skc
+  # finds its sysroot relative to its own path, so both must move together.
+  use-candidate-toolchain:
+    description: "Install this checkout's stage0 toolchain over the image's"
+    parameters:
+      enabled:
+        type: boolean
+        default: false
+    steps:
+      - when:
+          condition: << parameters.enabled >>
+          steps:
+            - attach_workspace:
+                at: /tmp/candidate
+            - run:
+                name: Install the candidate stage0 toolchain
+                command: bin/ci_install_candidate_toolchain.sh /tmp/candidate/skiplang/compiler/stage0
+

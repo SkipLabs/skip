@@ -1,0 +1,25 @@
+# Dynamic Buildkite CI entrypoint for skip.
+#
+# Generates and uploads the pipeline via .buildkite/generate_pipeline.sh, which
+# delegates to ci/render.py (sharing ci/spec.py and bin/ci_select_jobs.sh with
+# CircleCI). Deployment-specific queues, resource classes, and image registry
+# mirrors can be injected via environment variables in the pipeline bootstrap.
+
+steps:
+  - label: ":pipeline: Generate CI pipeline"
+    key: setup
+    timeout_in_minutes: 10
+    agents:
+      queue: "${BUILDKITE_QUEUE_K8S:-default}"
+    image: "${CI_IMAGE_SKIP:-skiplabs/skip:latest}"
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+    command: |
+      set -euo pipefail
+      if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+        git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+      fi
+      .buildkite/generate_pipeline.sh > /tmp/buildkite-pipeline.yml
+      buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml

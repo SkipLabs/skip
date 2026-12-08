@@ -4,12 +4,12 @@
 # minimal copy of this checkout and checks the exact set of jobs scheduled.
 # Run by `make check-sh` (the fast-checks job).
 #
-# The generator reads only .circleci/, package.json, every Skargo.toml and
-# whether each package has a tests/ directory from the work tree; it learns
-# everything else from `git diff` against main. So the copy holds just those
-# (taken from the work tree, to test uncommitted edits too), committed as
-# `main`, and each case adds files on a branch. Like the generator, this needs
-# bash 4+ and GNU coreutils; elsewhere it skips.
+# The generator reads only ci/, .circleci/, bin/ci_select_jobs.sh, package.json,
+# every Skargo.toml and whether each package has a tests/ directory from the
+# work tree; it learns everything else from `git diff` against main. So the copy
+# holds just those (taken from the work tree, to test uncommitted edits too),
+# committed as `main`, and each case adds files on a branch. Like the generator,
+# this needs bash 4+ and GNU coreutils; elsewhere it skips.
 
 set -euo pipefail
 
@@ -23,13 +23,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 cd "$root"
-git ls-files -z -- .circleci bin/ci_select_jobs.sh package.json ':(glob)**/Skargo.toml' \
+git ls-files -z -- ci .circleci bin/ci_select_jobs.sh package.json ':(glob)**/Skargo.toml' \
   | tar --null -T - -cf - | tar -C "$tmp" -xf -
-# Include bin/ci_select_jobs.sh even if it is newly added and untracked yet.
-if [ -f "$root/bin/ci_select_jobs.sh" ] && [ ! -f "$tmp/bin/ci_select_jobs.sh" ]; then
-  mkdir -p "$tmp/bin"
-  cp -p "$root/bin/ci_select_jobs.sh" "$tmp/bin/ci_select_jobs.sh"
-fi
+# Include ci/ and bin/ci_select_jobs.sh from the work tree even if newly added.
+mkdir -p "$tmp/ci" "$tmp/bin"
+cp -a "$root/ci/." "$tmp/ci/"
+cp -p "$root/bin/ci_select_jobs.sh" "$tmp/bin/ci_select_jobs.sh"
 for skargo_toml in $(git ls-files -- ':(glob)**/Skargo.toml'); do
   dir=$(dirname "$skargo_toml")
   if [ -d "$dir/tests" ]; then
@@ -120,16 +119,17 @@ check "bin/check-tscert.sh only" \
   "check-ts fast-checks" \
   bin/check-tscert.sh
 
-# Editing one compiler test job's definition runs that job and its producer.
+# Editing one compiler test job's definition in ci/spec.py runs that job, its
+# producer, and fast-checks (since ci/spec.py is a Python file).
 git checkout -q -B case main
-sed -i 's/^  backend-regressions:$/&\n    working_directory: ~\/project/' .circleci/base.yml
+sed -i 's/"timeout_minutes": 45,/"timeout_minutes": 50,/' ci/spec.py
 git commit -q -am "edit backend-regressions job"
 got=$(scheduled_jobs)
-if [ "$got" = "backend-regressions compiler" ]; then
+if [ "$got" = "backend-regressions compiler fast-checks" ]; then
   echo "ok   backend-regressions job definition"
 else
   echo "FAIL backend-regressions job definition"
-  echo "       expected: backend-regressions compiler"
+  echo "       expected: backend-regressions compiler fast-checks"
   echo "       got:      $got"
   failures=$((failures + 1))
 fi
