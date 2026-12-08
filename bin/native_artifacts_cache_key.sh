@@ -2,7 +2,7 @@
 
 # Print a content hash of the inputs that produce the native build artifacts
 # cached by the skipruntime CircleCI jobs (see the native-cache-restore/save
-# commands in .circleci/base.yml):
+# commands in ci/circleci_preamble.yml):
 #
 #   native     build/skipruntime/libskipruntime.so (host build),
 #              skipruntime-ts/wasm/dist/src/libskipruntime.wasm (wasm build) and

@@ -2,10 +2,10 @@
 
 # CircleCI cache for the skdb release binary, used by the skdb and skdb-wasm
 # jobs through the skdb-bin-cache-restore / skdb-bin-cache-save commands in
-# .circleci/base.yml:
+# ci/circleci_preamble.yml:
 #
 #   ci_skdb_bin_cache.sh key    print a fingerprint of the binary's build inputs
-#                               (base.yml snapshots it to /tmp/skdb-bin-key and
+#                               (ci/circleci_preamble.yml snapshots it to /tmp/skdb-bin-key and
 #                               uses it as the restore_cache/save_cache key)
 #   ci_skdb_bin_cache.sh touch  after a restore, bump the cached binary's mtime
 #                               so make skips the rebuild against the freshly

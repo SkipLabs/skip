@@ -23,7 +23,7 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 | `examples/` | End-to-end Docker apps (`hackernews`, `chatroom`, `blogger`, `cache_invalidation`) |
 | `www/` | Docusaurus site (`skiplabs.io`); TypeDoc generated from TS sources |
 | `bin/` | CI, release, formatting, bootstrap-bump, and merge-bot scripts — see [bin/README.md](bin/README.md) |
-| `.circleci/` | PR-gating CI (`generate_config.sh` computes dynamic job list; `base.yml` defines jobs) |
+| `ci/`, `.circleci/`, `.buildkite/` | Shared CI job spec (`ci/spec.py`) and renderer (`ci/render.py`) deriving CircleCI and Buildkite pipelines |
 | `.github/workflows/` | Non-gating workflows (`actionlint`, `docs`, `docker-publish`, `bump-bootstrap`, `codeql`) |
 
 ## Commands (from repo root unless noted)

@@ -25,15 +25,22 @@ Run `make fmt` then `make check-fmt` locally before pushing, or install the git 
 
 ### Continuous integration
 
-Pull requests are gated by CircleCI (`.circleci/`): `generate_config.sh` dynamically schedules only the jobs affected by the diff (plus reverse dependencies), and `ci/circleci: ci/all-checks` aggregates them as the single required check. A change confined to test-only paths (each package's `tests/`, plus the paths in its `TEST_ONLY_PATHS`) schedules only the jobs that read them, plus any job that builds what those jobs consume (e.g. `compiler` for skargo's tests). `.circleci/test_generate_config.sh` (run by `make check-sh`) checks the scheduling for a set of example diffs; add a case when you change a routing rule.
+Both CircleCI + GitHub Actions and Buildkite share the same change-impact selector (`bin/ci_select_jobs.sh`) and step helpers (`bin/ci_*.sh`), keeping provider-specific YAML minimal:
 
-GitHub Actions (`.github/workflows/`) complements CircleCI but does not gate
-PRs. Only `actionlint`, `docs` and the docker `check-images` job run on pull
-requests, and only for the paths they watch. The docker publish pipeline
-(`check-push-access`, `build`, `merge`) is skipped on PRs by design: it needs
-registry secrets and only makes sense on `main`, so seeing those checks as
-`skipped` on a PR is expected, not a failure. CodeQL runs on a weekly schedule,
-not per PR.
+- **CircleCI + GitHub Actions**: `.circleci/generate_config.sh` renders the CircleCI workflow from `bin/ci_select_jobs.sh --ci circleci`, and `ci/circleci: ci/all-checks` aggregates all scheduled jobs as the single required check. `.circleci/test_generate_config.sh` (run by `make check-sh`) checks scheduling across example diffs. GitHub Actions complements CircleCI with `actionlint`, `docs` (deploys `skiplabs.io`), `tree-sitter-skip`, `docker-publish`, `bump-bootstrap`, and weekly `codeql`.
+- **Buildkite**: `.buildkite/pipeline.yml` runs `.buildkite/generate_pipeline.sh` (backed by `bin/ci_select_jobs.sh --ci buildkite`), with optional pipeline-bootstrap environment variables for queues (`BUILDKITE_QUEUE_*`), resource classes (`BUILDKITE_RC_*`), and image registry mirrors (`CI_IMAGE_PREFIX`), gating on a single `all-checks` step. `.buildkite/test_generate_pipeline.sh` validates the generated YAML and job selection as part of `make check-sh`. On `main`, Buildkite can also run multi-arch `docker-publish` (`bin/ci_docker_publish.sh`) when image inputs change, and sync with an upstream repository.
+
+#### Two-way mirror synchronization
+
+`bin/ci_sync_repos.sh` (tested offline via `bin/ci_sync_repos.sh --selftest` in `make check-sh`) synchronizes `main` between an upstream `SkipLabs/<repo>` repository and a downstream mirror without force-pushing or creating ping-pong loops:
+
+- **Mirror → upstream** (`--mode to-upstream`): runs post-merge on the mirror's `main`. Fast-forwards upstream `main` using `UPSTREAM_SYNC_TOKEN` (no-op if already equal or if upstream is ahead; fails loudly on divergence so `from-upstream` merges first).
+- **Upstream → mirror** (`--mode from-upstream`): runs on a schedule (`_PIPELINE_RUNTYPE=sync`). Fast-forwards mirror `main` when possible, or merges upstream `main` onto `sync/from-upstream` and opens a PR on the mirror when histories diverged.
+- **Skipping duplicate upstream CI on synced pushes**: do **not** put `[skip ci]` in commit messages (Buildkite also skips builds on `[skip ci]`). Instead:
+  1. Enable **"Only build pull requests"** in CircleCI project settings (and optionally set `MIRROR_SYNC_ACTOR` in CircleCI as a fallback guard in `.circleci/config.yml`).
+  2. Set the GitHub repository variable `MIRROR_SYNC_ACTOR` on `SkipLabs/skip` to the sync account's GitHub username. Push-to-`main` runs of `docker-publish.yml`, `actionlint.yml`, and `tree-sitter-skip.yml` skip when `github.actor == vars.MIRROR_SYNC_ACTOR`, while `docs.yml` (`skiplabs.io`), PR checks, manual dispatches, and tag releases keep running.
+
+The docker publish pipeline (`check-push-access`, `build`, `merge`) is skipped on PRs by design: it needs registry secrets and only makes sense on `main`, so seeing those checks as `skipped` on a PR is expected, not a failure. CodeQL runs on a weekly schedule, not per PR.
 
 #### CI time budget
 
@@ -55,7 +62,7 @@ encourages batching unrelated changes.
   `skiplang/compiler/tools/run_backend_tests.py` does) so regressions in a
   single test are visible in the CI log.
 - `backend-regressions` is split across parallel containers; the count is its
-  `shards` parameter in `.circleci/base.yml`. See
+  `shards` parameter in `ci/spec.py`. See
   [`skiplang/compiler/tools/README.md`](skiplang/compiler/tools/README.md#sharding-in-ci)
   for how modules are balanced and how to refresh their expected durations.
 - The `skipruntime` and `skipruntime-bun` jobs cache the native build products
@@ -66,7 +73,7 @@ encourages batching unrelated changes.
   `SKIP_NATIVE_BUILDS_IF_PRESENT=1`, which makes the build scripts skip the
   build when the artifact is already present; a cache hit is only possible
   when the inputs are unchanged. Bump the `v1` in the cache keys in
-  `.circleci/base.yml` to bust the caches.
+  `ci/circleci_preamble.yml` (and `ci/render.py` for `stage0-v2`) to bust the caches.
 - The native-addon release rehearsal is its own `native-addon-unreleased` job,
   scheduled beside `skipruntime`, so its from-source Docker rebuild (on a
   cache miss) runs in parallel with the runtime tests instead of after them.
