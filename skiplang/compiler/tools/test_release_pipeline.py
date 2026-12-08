@@ -189,6 +189,30 @@ untracked fun main(): void {
             success=False,
         )
         self.assertIn("cannot be combined", rejected.stderr)
+        _, rejected_gc_oneshot = self.compile(
+            "invalid_gc_oneshot",
+            "--local-gc",
+            "--one-shot",
+            success=False,
+        )
+        self.assertEqual(rejected_gc_oneshot.returncode, 2)
+        self.assertIn("--local-gc", rejected_gc_oneshot.stderr)
+        _, rejected_gc_seq = self.compile(
+            "invalid_gc_seq",
+            "--local-gc",
+            "--no-incremental-backend",
+            success=False,
+        )
+        self.assertEqual(rejected_gc_seq.returncode, 2)
+        self.assertIn("--local-gc", rejected_gc_seq.stderr)
+        _, rejected_gc_conflict = self.compile(
+            "invalid_gc_conflict",
+            "--local-gc",
+            "--no-gc",
+            success=False,
+        )
+        self.assertEqual(rejected_gc_conflict.returncode, 2)
+        self.assertIn("--no-gc", rejected_gc_conflict.stderr)
         binary, checked = self.compile(
             "checked", "--one-shot", "--check", "--init", str(database)
         )

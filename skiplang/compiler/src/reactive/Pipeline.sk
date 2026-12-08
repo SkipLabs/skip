@@ -836,7 +836,10 @@ fun run(config: Config.Config, debugStore: Bool): void {
       printFailure(exn);
       skipExit(2)
     },
-  )
+  );
+  if (Environ.varOpt("SKC_STATE_BREAKDOWN").isSome()) {
+    SKStore.withContext(context -> context.dumpPersistentBreakdown())
+  }
 }
 
 // Compile many units in one process (mirrors compile_batch in compile.sk):

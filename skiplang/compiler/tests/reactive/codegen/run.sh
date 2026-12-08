@@ -410,4 +410,136 @@ elif [ -e "$out/stopped.bin" ] || [ -d "$out/stopped.bin.objs" ]; then
 else
   echo "ok   --stop-after-specialization"
 fi
+# --local-gc `@gc` region scope: void O(1) reclaim, single/multi-pointer return
+# evacuation, direct throw + unwind safety, write-barrier escape fallback, and
+# nested `@gc` scopes (verified with SK_GC_VERIFY_WB=1).
+cat > "$out/gc_region_scope.sk" <<'EOF'
+class RegionExn(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+@gc
+fun voidScratch(): void {
+  xs = mutable Vector<String>[];
+  for (i in Range(0, 80000)) {
+    xs.push("scratch_" + i.toString())
+  };
+  void
+}
+
+@gc
+fun singleReturn(tag: String): String {
+  xs = mutable Vector<String>[];
+  for (i in Range(0, 40000)) {
+    xs.push(tag + "_" + i.toString())
+  };
+  xs[xs.size() - 1]
+}
+
+@gc
+fun multiReturn(tag: String): (String, Array<String>) {
+  shared = tag + "_shared";
+  xs = mutable Vector<String>[];
+  for (i in Range(0, 40000)) {
+    xs.push("dead_" + i.toString())
+  };
+  (shared, Array[shared, tag + "_end"])
+}
+
+@gc
+fun directThrow(tag: String): String {
+  xs = mutable Vector<String>[];
+  for (i in Range(0, 20000)) {
+    xs.push("tmp_" + i.toString())
+  };
+  throw RegionExn(tag + "_thrown")
+}
+
+fun throwingHelper(tag: String): String {
+  throw RegionExn(tag + "_unwound")
+}
+
+@gc
+fun unwindThrough(tag: String): String {
+  xs = mutable Vector<String>[];
+  for (i in Range(0, 10000)) {
+    xs.push("u_" + i.toString())
+  };
+  throwingHelper(tag)
+}
+
+@gc
+fun mutateOuter(out: mutable Vector<String>): void {
+  s = "escaped_" + out.size().toString();
+  out.push(s)
+}
+
+@gc
+fun nestedOuter(): String {
+  a = singleReturn("in1");
+  b = singleReturn("in2");
+  a + "|" + b
+}
+
+fun main(): void {
+  localGC();
+  before = SKStore.obstackAllocatedBytes();
+  voidScratch();
+  after = SKStore.obstackAllocatedBytes();
+  if (after > before + 2 * 1024 * 1024) {
+    print_raw(`LEAK before=${before} after=${after}\n`);
+    skipExit(1)
+  };
+  print_raw(singleReturn("s") + "\n");
+  (m0, m1) = multiReturn("m");
+  print_raw(`${m0},${m1[0]},${m1[1]}\n`);
+  try {
+    _ = directThrow("dt")
+  } catch {
+  | e -> print_raw(e.getMessage() + "\n")
+  };
+  try {
+    _ = unwindThrough("uw")
+  } catch {
+  | e -> print_raw(e.getMessage() + "\n")
+  };
+  outer = mutable Vector<String>[];
+  localGC();
+  mutateOuter(outer);
+  localGC();
+  print_raw(outer[0] + "\n");
+  print_raw(nestedOuter() + "\n")
+}
+EOF
+rm -rf "$out/gc_region_scope.bin" "$out/gc_region_scope.bin.objs"
+if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+    --export-function-as main=skip_main \
+    -O0 -o "gc_region_scope.bin" gc_region_scope.sk > "gc_region_scope.log" 2>&1); then
+  echo "FAIL default @gc region scope: compilation (see $out/gc_region_scope.log)"; fail=1
+else
+  gc_reg_out="$(SK_GC_VERIFY_WB=1 "$out/gc_region_scope.bin")"
+  gc_reg_exp="$(printf 's_39999\nm_shared,m_shared,m_end\ndt_thrown\nuw_unwound\nescaped_0\nin1_39999|in2_39999')"
+  if [ "$gc_reg_out" != "$gc_reg_exp" ]; then
+    echo "FAIL default @gc region scope: output mismatch:"
+    echo "got: $gc_reg_out"
+    fail=1
+  else
+    echo "ok   default @gc region scope"
+  fi
+fi
+# --no-gc falls back to classic obstack (coalesced SKIP_Obstack_alloc +
+# SKIP_Obstack_collect without mixed null roots).
+if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --no-gc --sysroot "$skc_dir/deps" \
+    --export-function-as main=skip_main \
+    -O2 -o "escape-nogc.bin" escape.sk > "escape-nogc.log" 2>&1); then
+  echo "FAIL --no-gc escape: compilation (see $out/escape-nogc.log)"; fail=1
+elif ! diff -u "$here/escape.expected" <("$out/escape-nogc.bin"); then
+  echo "FAIL --no-gc escape: output"; fail=1
+elif [ "$(cat "$out/escape-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.twoPairs\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_alloc\(')" != "1" ]; then
+  echo "FAIL --no-gc escape: expected 1 coalesced SKIP_Obstack_alloc in sk.twoPairs"; fail=1
+else
+  echo "ok   --no-gc obstack fallback"
+fi
 exit $fail

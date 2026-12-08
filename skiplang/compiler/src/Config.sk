@@ -74,6 +74,7 @@ class Config{
   optLevel: Int,
   asan: Bool,
   autogc: Bool,
+  localGC: Bool = false,
   sampleRate: Int,
   // NOTE: Using fully specialized class names yields more detailed stats
   // info, but inhibits sharing, which increases compilation time and
@@ -242,6 +243,8 @@ class Config{
     no_link = !results.getBool("link");
     stopAfterSpecialization = results.getBool("stop-after-specialization");
     incrementalBackend = results.getBool("incremental-backend");
+    oneShot = results.getBool("one-shot") && !check;
+    localGC = incrementalBackend && !oneShot && results.getBool("gc");
 
     exportAs = mutable UnorderedMap[];
     for (f in exportedAsFunctions) {
@@ -323,6 +326,7 @@ class Config{
       optLevel,
       asan,
       autogc,
+      localGC,
       sampleRate,
       useSpecializedNames,
       check,

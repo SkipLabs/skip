@@ -498,6 +498,158 @@ private fun boundsPassEliminatesCheck(): void {
   T.expectTrue(removed.success(), removed.stderr);
 }
 
+// End-to-end validation of `--local-gc` at both -O0 and -O2 under
+// `SK_GC_STRESS=1` (aggressive 64 KiB threshold + 0xDE poisoning of dead
+// slots/blocks): exercises cyclic mutable-of-mutable graphs, NOSCAN strings
+// and scalar arrays, large SCAN/NOSCAN objects, value classes containing GC
+// pointers, TCO, nested try/catch + rethrow, and SKStore region interop.
+private fun localGCReclaimsCyclesAndExceptions(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/local_gc.sk";
+  FileSystem.writeTextFile(
+    source,
+    "value class StrPair(a: String, b: String)\n" +
+      "mutable class BoxNode(\n" +
+      "  mutable next: ?mutable BoxNode,\n" +
+      "  mutable label: String,\n" +
+      "  id: Int,\n" +
+      ")\n" +
+      "class MyErr(msg: String) extends Exception {\n" +
+      "  fun getMessage(): String { this.msg }\n" +
+      "}\n" +
+      "fun buildCycle(i: Int): mutable BoxNode {\n" +
+      "  a = mutable BoxNode(None(), \"outer-\" + i.toString(), i);\n" +
+      "  b = mutable BoxNode(Some(a), \"inner-\" + i.toString(), i + 1);\n" +
+      "  a.!next = Some(b);\n" +
+      "  a\n" +
+      "}\n" +
+      "fun tcoSum(n: Int, acc: String, keep: mutable BoxNode): (String, Int) {\n" +
+      "  if (n <= 0) return (acc, keep.id);\n" +
+      "  _junk = \"tco-dead-\" + n.toString();\n" +
+      "  nextAcc = if (n % 200 == 0) \"mark-\" + n.toString() else acc;\n" +
+      "  tcoSum(n - 1, nextAcc, keep)\n" +
+      "}\n" +
+      "fun innerThrow(k: Int): String {\n" +
+      "  s = \"inner-\" + k.toString();\n" +
+      "  if (k % 3 == 0) throw MyErr(s);\n" +
+      "  s\n" +
+      "}\n" +
+      "fun middleThrow(k: Int): String {\n" +
+      "  outerTag = \"mid-\" + k.toString();\n" +
+      "  try {\n" +
+      "    innerThrow(k) + \":\" + outerTag\n" +
+      "  } catch {\n" +
+      "  | MyErr(m) ->\n" +
+      "    if (k % 6 == 0) throw MyErr(m + \"+rethrow+\" + outerTag);\n" +
+      "    \"caught-mid:\" + m + \":\" + outerTag\n" +
+      "  | exn -> throw exn\n" +
+      "  }\n" +
+      "}\n" +
+      "fun makePair(i: Int): StrPair {\n" +
+      "  a = \"left-\" + i.toString();\n" +
+      "  _noise = Array::fillBy(64, j -> j + i);\n" +
+      "  b = \"right-\" + i.toString();\n" +
+      "  StrPair(a, b)\n" +
+      "}\n" +
+      "@no_inline\n" +
+      "@gc\n" +
+      "fun appendInAtGc(out: mutable Vector<String>, n: Int): String {\n" +
+      "  _junk = Array::fillBy(64, j -> j + n);\n" +
+      "  s = \"atgc-\" + n.toString();\n" +
+      "  out.push(s);\n" +
+      "  s\n" +
+      "}\n" +
+      "fun main(): void {\n" +
+      "  kept = buildCycle(42);\n" +
+      "  (tcoRes, rootId) = tcoSum(1000, \"init\", kept);\n" +
+      "  keptLargeScan = Array::mfillBy(2500, i -> mutable BoxNode(None(), \"kept-\" + i.toString(), i));\n" +
+      "  keptLargeNoscan = Array::fillBy(4000, i -> i * 7);\n" +
+      "  for (i in Range(0, 40)) {\n" +
+      "    _deadCycle = buildCycle(i);\n" +
+      "    _deadLargeScan = Array::mfillBy(2500, j -> mutable BoxNode(None(), \"dead-\" + (i + j).toString(), j));\n" +
+      "    _deadLargeNoscan = Array::fillBy(4000, j -> j + i);\n" +
+      "    // Mutate OLD objects and OLD large arrays to point to freshly\n" +
+      "    // allocated YOUNG nodes/strings to exercise generational write\n" +
+      "    // barriers (`SK_GC_VERIFY_WB=1`).\n" +
+      "    kept.next.each(inner -> inner.!label = \"old-to-young-\" + i.toString());\n" +
+      "    keptLargeScan.set(0, mutable BoxNode(None(), \"large-wb-\" + i.toString(), i));\n" +
+      "    void\n" +
+      "  };\n" +
+      "  map = mutable UnorderedMap<String, StrPair>[];\n" +
+      "  for (i in Range(0, 500)) {\n" +
+      "    p = makePair(i);\n" +
+      "    if (i < 50) map.set(\"k\" + i.toString(), p);\n" +
+      "  };\n" +
+      "  rethrows = 0;\n" +
+      "  midCaught = 0;\n" +
+      "  for (k in Range(0, 600)) {\n" +
+      "    _r = try {\n" +
+      "      res = middleThrow(k);\n" +
+      "      if (res.startsWith(\"caught-mid:\")) !midCaught = midCaught + 1;\n" +
+      "      res\n" +
+      "    } catch {\n" +
+      "    | MyErr(m) ->\n" +
+      "      if (m.contains(\"+rethrow+\")) !rethrows = rethrows + 1;\n" +
+      "      m\n" +
+      "    | exn -> throw exn\n" +
+      "    };\n" +
+      "  };\n" +
+      "  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {\n" +
+      "    dir = ctx.mkdir(\n" +
+      "      SKStore.SID::keyType,\n" +
+      "      SKStore.StringFile::type,\n" +
+      "      SKStore.DirName::create(\"/test/\"),\n" +
+      "      Array[(SKStore.SID(\"a\"), SKStore.StringFile(\"hello-skstore\"))],\n" +
+      "    );\n" +
+      "    v = dir.getArray(ctx, SKStore.SID(\"a\"))[0].value;\n" +
+      "    if (v != \"hello-skstore\") invariant_violation(\"skstore mismatch\");\n" +
+      "    SKStore.CStop(None())\n" +
+      "  });\n" +
+      "  atGcVec = mutable Vector<String>[];\n" +
+      "  for (i in Range(0, 20)) _ = appendInAtGc(atGcVec, i);\n" +
+      "  localGC();\n" +
+      "  p42 = map[\"k42\"];\n" +
+      "  backId = kept.next match {\n" +
+      "  | Some(inner) ->\n" +
+      "    inner.next match {\n" +
+      "    | Some(back) -> back.id\n" +
+      "    | None() -> -1\n" +
+      "    }\n" +
+      "  | None() -> -2\n" +
+      "  };\n" +
+      "  print_string(\n" +
+      "    `ok:${tcoRes}:${rootId}:${backId}:${keptLargeScan[0].label}:${keptLargeScan[2499].label}:${keptLargeNoscan[3999]}:${p42.a}|${p42.b}:${midCaught}:${rethrows}:${atGcVec[19]}`,\n" +
+      "  )\n" +
+      "}\n",
+  );
+  expected = "ok:mark-200:42:42:large-wb-39:kept-2499:27993:left-42|right-42:100:100:atgc-19\n";
+  try {
+    for (opt in Array["-O0", "-O2"]) {
+      bin = `${dir}/prog_${opt}`;
+      compiled = System.subprocess(
+        kSkcDispatch.concat(Array["skc", "--local-gc", opt, "-o", bin, source]),
+      ).fromSuccess();
+      T.expectTrue(
+        compiled.success(),
+        `compile --local-gc ${opt}: ${compiled.stderr}`,
+      );
+      ran = System.subprocess(
+        Array["env", "SK_GC_STRESS=1", "SK_GC_VERIFY_WB=1", bin],
+      ).fromSuccess();
+      T.expectTrue(ran.success(), `run --local-gc ${opt}: ${ran.stderr}`);
+      T.expectEq(ran.stdout, expected, `output --local-gc ${opt}`);
+    }
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-r", dir]);
+    throw exn
+  };
+  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+  T.expectTrue(removed.success(), removed.stderr);
+}
+
 private fun extractLLVMFunctionInstrs(
   ir: String,
   symbol: String,
@@ -1562,6 +1714,8 @@ private fun wasmExportArgsTest(): void {
   T.expectTrue(argSet.contains("-export=SKIP_new_Obstack"));
   T.expectTrue(argSet.contains("-export=SKIP_destroy_Obstack"));
   T.expectTrue(argSet.contains("-export=sk_string_create"));
+  T.expectTrue(argSet.contains("-export=sk_string_alloc"));
+  T.expectTrue(argSet.contains("-export=sk_string_set_hash"));
   T.expectTrue(argSet.contains("-export=SKIP_String_byteSize"));
   T.expectTrue(argSet.contains("-export=SKIP_skstore_init"));
   T.expectTrue(argSet.contains("-export=SKIP_skstore_end_of_init"));
@@ -1578,6 +1732,8 @@ private fun wasmExportArgsTest(): void {
   runtimeOnly = SortedSet::createFromItems(
     wasmExportArgs(Array[], UnorderedMap[]),
   );
+  T.expectTrue(runtimeOnly.contains("-export=sk_string_alloc"));
+  T.expectTrue(runtimeOnly.contains("-export=sk_string_set_hash"));
   T.expectFalse(runtimeOnly.contains("-export=skip_main"));
   T.expectFalse(runtimeOnly.contains("-export=getVersion"));
   T.expectFalse(runtimeOnly.contains("-export=SKIP_call0"));
@@ -2051,6 +2207,10 @@ untracked fun main(): void {
       T.Test{
         name => "bounds_pass_eliminates_check",
         func => () ~> boundsPassEliminatesCheck(),
+      },
+      T.Test{
+        name => "local_gc_cycles_and_exceptions",
+        func => () ~> localGCReclaimsCyclesAndExceptions(),
       },
       T.Test{
         name => "conversion_peepholes_emit_optimized_ir",

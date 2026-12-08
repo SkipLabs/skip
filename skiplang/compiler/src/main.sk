@@ -24,6 +24,19 @@ fun main(): void {
     .arg(Cli.Arg::string("opt-level").short("O").default("3"))
     .arg(Cli.Arg::bool("asan"))
     .arg(Cli.Arg::bool("autogc").default(true).negatable())
+    .arg(
+      Cli.Arg::bool("gc")
+        .default(true)
+        .negatable()
+        .about(
+          "Enable thread-local hybrid generational GC in the reactive backend (default: true; use --no-gc to fall back to obstack).",
+        ),
+    )
+    .arg(
+      Cli.Arg::bool("local-gc").about(
+        "Alias for --gc (requires the reactive incremental backend).",
+      ),
+    )
     .arg(Cli.Arg::string("sample-rate").default("0"))
     .arg(Cli.Arg::bool("use-specialized-names"))
     .arg(
@@ -154,15 +167,19 @@ fun main(): void {
   // or vice versa), keep the last one.
   rawArgv = Environ.args().drop(1).collect(Array);
   lastBackendArg: ?String = None();
+  lastGCArg: ?String = None();
   argvVec = mutable Vector<String>[];
   for (arg in rawArgv) {
     if (arg == "--incremental-backend" || arg == "--no-incremental-backend") {
       !lastBackendArg = Some(arg)
+    } else if (arg == "--gc" || arg == "--no-gc") {
+      !lastGCArg = Some(arg)
     } else {
       argvVec.push(arg)
     }
   };
   lastBackendArg.each(a -> argvVec.push(a));
+  lastGCArg.each(a -> argvVec.push(a));
   argv = argvVec.toArray();
   results = Cli.parseArgsFrom(cmd, argv);
   if (results.error.isNone() && results.getBool("help")) {
@@ -196,6 +213,19 @@ fun main(): void {
   ) {
     print_error(
       "--one-shot cannot be combined with --init, --data or --batch\n",
+    );
+    skipExit(2)
+  };
+  if (results.getBool("local-gc") && !results.getBool("gc")) {
+    print_error("--local-gc cannot be combined with --no-gc\n");
+    skipExit(2)
+  };
+  if (
+    (results.getBool("local-gc") || lastGCArg == Some("--gc")) &&
+    (oneShot || !results.getBool("incremental-backend"))
+  ) {
+    print_error(
+      "--gc / --local-gc requires the reactive incremental backend and cannot be combined with --one-shot or --no-incremental-backend\n",
     );
     skipExit(2)
   };
