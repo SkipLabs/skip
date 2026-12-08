@@ -23,8 +23,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 cd "$root"
-git ls-files -z -- .circleci package.json ':(glob)**/Skargo.toml' \
+git ls-files -z -- .circleci bin/ci_select_jobs.sh package.json ':(glob)**/Skargo.toml' \
   | tar --null -T - -cf - | tar -C "$tmp" -xf -
+# Include bin/ci_select_jobs.sh even if it is newly added and untracked yet.
+if [ -f "$root/bin/ci_select_jobs.sh" ] && [ ! -f "$tmp/bin/ci_select_jobs.sh" ]; then
+  mkdir -p "$tmp/bin"
+  cp -p "$root/bin/ci_select_jobs.sh" "$tmp/bin/ci_select_jobs.sh"
+fi
 for skargo_toml in $(git ls-files -- ':(glob)**/Skargo.toml'); do
   dir=$(dirname "$skargo_toml")
   if [ -d "$dir/tests" ]; then
