@@ -384,15 +384,13 @@ def _circleci_job_def(
 
     out: dict[str, Any] = {}
     if "shards" in job:
-        out["parameters"] = {
-            "shards": {
-                "description": (
-                    "Containers to split the test modules across, balanced by "
-                    "EXPECTED_SECONDS in skiplang/compiler/tools/run_backend_tests.py."
-                ),
-                "type": "integer",
-                "default": job["shards"],
-            }
+        out.setdefault("parameters", {})["shards"] = {
+            "description": (
+                "Containers to split the test modules across, balanced by "
+                "EXPECTED_SECONDS in skiplang/compiler/tools/run_backend_tests.py."
+            ),
+            "type": "integer",
+            "default": job["shards"],
         }
         out["parallelism"] = "<< parameters.shards >>"
 
@@ -412,8 +410,9 @@ def _circleci_job_def(
         out["environment"] = dict(job["env"])
 
     if job.get("candidate_toolchain"):
-        out["parameters"] = {
-            "candidate_toolchain": {"type": "boolean", "default": False}
+        out.setdefault("parameters", {})["candidate_toolchain"] = {
+            "type": "boolean",
+            "default": False,
         }
 
     steps: list[Any] = []
@@ -516,11 +515,13 @@ def render_circleci(spec: dict[str, Any], selection: dict[str, Any]) -> str:
             entry: dict[str, Any] = {"dir": pkg_dir, "name": pkg_name}
             if override.get("candidate_compiler"):
                 entry["candidate_compiler"] = True
+            elif candidate:
+                entry["candidate_toolchain"] = True
             if "size" in override:
                 entry["resource_class"] = sizes[override["size"]]["circleci"]
             if "test_jobs" in override:
                 entry["test_jobs"] = override["test_jobs"]
-            if override.get("candidate_compiler"):
+            if override.get("candidate_compiler") or candidate:
                 entry["requires"] = ["compiler"]
             wf_jobs.append({"skip-package-tests": entry})
         else:

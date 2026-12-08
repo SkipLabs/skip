@@ -421,8 +421,40 @@ def test_docker_publish_arches_run_in_parallel() -> None:
     assert groups["docker-publish-merge"] != groups["docker-publish-amd64"]
 
 
+def test_circleci_shards_and_candidate_params_compose() -> None:
+    spec = render.load_spec()
+    job = dict(spec["JOBS"]["backend-regressions"])
+    job["candidate_toolchain"] = True
+    cc_job = render._circleci_job_def("backend-regressions", job, spec)
+    assert set(cc_job["parameters"].keys()) == {"shards", "candidate_toolchain"}
+
+
+def test_circleci_pkg_override_preserves_candidate_toolchain() -> None:
+    spec = render.load_spec()
+    spec["JOBS"]["skip-package-tests"]["overrides"]["skiplang/semver"] = {
+        "test_jobs": 4,
+    }
+    sel = render.parse_selection(
+        "CANDIDATE=true\nPKG skiplang/semver semver tests\n"
+    )
+    out = render.render_circleci(spec, sel)
+    if yaml is not None:
+        doc = yaml.safe_load(out)
+        wf = doc["workflows"]["ci"]["jobs"]
+        semver = [
+            j["skip-package-tests"]
+            for j in wf
+            if isinstance(j, dict) and "skip-package-tests" in j
+        ][0]
+        assert semver["test_jobs"] == 4
+        assert semver["candidate_toolchain"] is True
+        assert semver["requires"] == ["compiler"]
+
+
 def main() -> int:
     tests = [
+        test_circleci_shards_and_candidate_params_compose,
+        test_circleci_pkg_override_preserves_candidate_toolchain,
         test_spec_is_pure_literals,
         test_list_images,
         test_circleci_render_parity,
