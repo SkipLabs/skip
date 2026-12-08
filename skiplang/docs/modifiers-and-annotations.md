@@ -530,12 +530,22 @@ extend a base class — violating that is a compile error during naming (caught 
 | `@gc` | Collect at every return and throw of this function. |
 | `@no_gc` | Suppress automatic collection for this function. |
 
-> **These have no runtime effect today.** Local GC is disabled in the runtime —
-> `obstack.c` carries a *"Collection primitive (disabled)"* section,
-> `SKIP_Obstack_collect{,0,1}` are stubbed as no-ops, and the preamble's inline
-> entrypoints return without doing anything. The compiler still runs the whole
-> local-GC pass and emits the calls; they lower to no-ops. What follows
-> describes what the annotations tell the *compiler*.
+> **Runtime behavior depends on `--[no-]gc`.** By default in the reactive
+> backend (`--gc`, alias `--local-gc`, on both native 64-bit and `wasm32`),
+> automatic collections trigger on the runtime allocation slow path (not
+> compiler-inserted points), and `@gc` lowers to a real nestable region scope
+> (`SKIP_gc_region_enter` on entry, `SKIP_gc_region_exit_{void,ptr,ptrs}` on
+> every `return`/`throw`, and `SKIP_gc_region_unwind` on exception unwind):
+> surviving return values (and directly thrown exceptions) are evacuated into
+> the parent region and all dead local scratch blocks are reclaimed in O(1),
+> while write-barrier escape detection falls back to a safe O(1) merge if
+> caller-owned objects were mutated to point into the `@gc` scope. `localGC()`
+> triggers a major collection (`SKIP_gc_collect()`), and `@no_gc` suppresses an
+> explicit `@gc` annotation on the same function. Under `--no-gc` (or
+> `--one-shot` / `--no-incremental-backend`), the classic obstack runtime is
+> used where `SKIP_Obstack_collect{,0,1}` are no-ops and `@gc` / `@no_gc` have
+> no runtime effect. What follows describes what the annotations tell the
+> *compiler*.
 
 By default a function is given automatic local GC if it is inferred to allocate
 an unbounded amount — in practice, if it allocates in a loop or recurses while

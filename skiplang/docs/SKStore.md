@@ -215,7 +215,7 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 
 ### Running & Updating a `Context`
 
-- **Tests / in-memory**: `SKStore.run(ctx -> { ... })` (creates `Context::mcreate{}`, runs callback, calls `initPre()`).
+- **Tests / in-memory**: `SKStore.run(ctx -> { ... })` (creates `Context::mcreate{}` and runs callback).
 - **Production GC-managed loop**: `SKStore.runWithGc(initCtx, ctx ~> CContinue(...) | CStop(...))` — wraps each iteration in a fresh Obstack, commits changes to the persistent refcounted heap, notifies subscribers (`notifyAll`), and destroys the Obstack in $O(\text{update size})$.
 - **Single-shot exclusive transaction**: `SKStore.runLocked` or `SKStore.runWithResult<T>` (commits on `Success`, rolls back on `Failure`).
 - **Multi-phase bounded-memory pipelines**: `SKStore.runPipeline` + `context.updateUntilBoundary(...)` checkpoints and frees temporary obstack allocations between phases.
@@ -230,6 +230,23 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
   - **Gotcha**: `getChangesAfter` matches ticks `>= startTick`, and `update()` increments `tick` at the end. Capturing `tick` *after* `update()` misses the changes from that update!
   - If `startTick <= dir.tombLimit` (old tombstones were purged), `isReset` is `true` and `changedKeys` contains all live keys.
 - Purging runs automatically when delta entries exceed `fixedData.size()`, flattening delta `DMap`s into compact `FixedDataMap`s and dropping tombstones older than `purgeFrom` (default `tick - 1000`).
+
+### Memory Strategies, `DirStorage`, Byte Budgets & Compaction
+
+- **`MemoryStrategy`** (`Context.sk`): configured via `Context::create{memoryStrategy}` / `Context::mcreate{memoryStrategy}` or `context.setMemoryStrategy(strategy)`:
+  - `MSEphemeral()` — sets `lazyCapacity => 1`, `lazyByteBudget => Some(0)` (evicts lazy caches immediately at end of tick).
+  - `MSInMemory{lazyCapacity: Int = 10, lazyByteBudget: ?Int = None()}` — in-memory reactive store without automatic persistent compaction.
+  - `MSPersistent{lazyCapacity: Int = 10, lazyByteBudget: ?Int = None(), compactThreshold: Float = 0.5}` (default) — enables automatic persistent heap compaction on `runWithGc` `CStop` commits when reclaimable partial-segment fragmentation exceeds `1.0 - compactThreshold`.
+- **`LazyDir` byte budgets**: `context.getLazyByteBudget()`, `context.setLazyByteBudget(bytes: ?Int)`, and `context.getLazyCachedBytes()` enforce a soft byte cap across `collect = true` `LazyDir` entries on top of `lazyCapacity` (estimating each cached array with `SKIP_estimate_bytes` and evicting oldest batches first). When `lazyCapacity <= 0` or `lazyByteBudget` is `Some(limit)` with `limit <= 0`, lazy entries read during `update()` are evicted at end of tick.
+- **`DirStorage`** (`Dir.sk`): per-directory value retention passed to `EHandle.map(..., storage)` (single-parent, no reducer, non-`ParallelMapper`) and `LHandle::create` / `MHandle::create`:
+  - `DSPersisted()` (default) — keeps materialized values in memory/persistent heap.
+  - `DSTransient()` — purges values at end of `update()` while keeping dependency edges, `purgedKeys`, and sparse `purgedSources` for $O(1)$ / $O(\log N)$ on-demand recomputation.
+  - `DSTransientHashed()` — same as `DSTransient()`, plus stores a canonical 256-bit BLAKE3 digest per key (`SKIP_canonical_blake3`) to preserve early-cutoff on unchanged recomputations without retaining the full values.
+- **Directory removal & persistent diagnostics/compaction**:
+  - `context.dropDir(dirName)` — removes an `EagerDir` or `LazyDir`, clears its lazy retention/transient bookkeeping, and invalidates `dirTag` readers.
+  - `context.persistentStats(): (Int, Int, Int)` — returns `(liveBytes, mappedBytes, punchedBytes)` across the main and `.blobs` persistent pools.
+  - `Context::compactPersistentHeap(threshold: Float = 0.5): Bool` and `context.compactPersistentIfNeeded(thresholdOpt: ?Float = None()): Bool` — clones `ginfo->contexts` into fresh dense 64 KiB segments and reclaims emptied segments via `FALLOC_FL_PUNCH_HOLE` / `MADV_DONTNEED` when reclaimable fragmentation justifies compaction (or unconditionally for `threshold >= 1.0`).
+  - `context.dumpPersistentBreakdown()` — walks the live persistent graph and prints per-directory scan/noscan/string/array breakdown lines (`##BREAKDOWN_DIR##`), enabled in `skc` via `SKC_STATE_BREAKDOWN=1`.
 
 ### Obstack Regions, Compact Storage & Large-Graph Tuning
 
