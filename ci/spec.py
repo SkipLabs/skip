@@ -1,17 +1,51 @@
-"""Abstract CI job specification shared by CircleCI and Buildkite.
+"""Abstract CI specification for skip, rendered to CircleCI and Buildkite.
 
-Every CI job, sidecar service, and compiler workspace artifact is defined once
-here using pure Python literals (parsed with ``ast.literal_eval`` by
-``ci/render.py`` for safe structural diffing against ``main``). Both
-``.circleci/generate_config.sh`` and ``.buildkite/generate_pipeline.sh``
-render their provider-specific YAML from this specification.
+Every repo-specific CI setting — pipeline wiring, workspace artifact paths,
+CircleCI cache recipes, sidecar services, core jobs, package templates, extra
+jobs, and named pipelines — lives here as pure Python literals (parsed with
+``ast.literal_eval`` by ``ci/render.py`` for safe structural diffing against
+``main``). ``ci/render.py`` itself is completely agnostic to this repository.
 """
 
+# Top-level pipeline wiring and defaults.
+PIPELINE = {
+    "selector": "bin/ci_select_jobs.sh",
+    "default_image": "skiplabs/skip:latest",
+    "image_org_prefix": "skiplabs/",
+    "circleci_preamble": "ci/circleci_preamble.yml",
+    "buildkite_bootstrap": ".buildkite/pipeline.yml",
+    "test_results_circleci_dir": "~/test-results",
+    "test_results_buildkite_dir": "test-results",
+    "all_checks": {
+        "key": "all-checks",
+        "label": ":white_check_mark: all-checks",
+        "size": "tiny",
+        "pr_message": "All CI checks passed",
+        "main_message": "All main checks completed",
+    },
+    # Buildkite behavior on pushes to `main` (PR CI already validated the merge
+    # candidate): run matching named pipelines and post-merge sync.
+    "main_push": {
+        "branch": "main",
+        "extra_pipelines": [
+            {
+                "trigger_extra_job": "docker-publish",
+                "pipeline": "docker-publish",
+                "gate_key": "docker-publish-merge",
+            },
+        ],
+        "post_merge_extra_jobs": ["sync-to-upstream"],
+        "skip_post_merge_sources": ["schedule"],
+    },
+}
+
 # Logical size -> provider resource mapping.
-# CircleCI uses the literal resource_class; Buildkite maps each tier to an
-# optional BUILDKITE_RC_<TIER> environment variable injected by the pipeline
-# bootstrap (omitted when unset).
+# CircleCI uses the literal resource_class (when applicable); Buildkite maps
+# each tier to an optional BUILDKITE_RC_<TIER> environment variable injected by
+# the pipeline bootstrap (omitted when unset).
 SIZES = {
+    "tiny": {"buildkite_rc_env": "BUILDKITE_RC_TINY"},
+    "setup": {"buildkite_rc_env": "BUILDKITE_RC_SETUP"},
     "small": {"circleci": "small", "buildkite_rc_env": "BUILDKITE_RC_SMALL"},
     "medium-legacy": {
         "circleci": "medium",
@@ -31,7 +65,7 @@ SIZES = {
     },
 }
 
-# Workspace artifacts produced by `compiler` and consumed by `compiler-tests`,
+# Workspace artifact produced by `compiler` and consumed by `compiler-tests`,
 # `backend-regressions`, `skargo`, and candidate-toolchain jobs.
 # - compiler-tests and skargo use stage1/{bin,lib}.
 # - backend-regressions also needs the matching .sklib archives (not the much
@@ -40,15 +74,81 @@ SIZES = {
 #   install it over the image toolchain (see bin/ci_install_candidate_toolchain.sh).
 # - prelude/build/libbacktrace.a lets compiler-tests and skargo skip re-running
 #   libbacktrace's configure+make in prelude/build.sk (#1955, #1961).
-COMPILER_WORKSPACE_PATHS = [
-    "skiplang/compiler/stage1/bin",
-    "skiplang/compiler/stage1/lib",
-    "skiplang/compiler/stage1/target/host/release/deps/*.sklib",
-    "skiplang/compiler/stage0/bin",
-    "skiplang/compiler/stage0/lib/*.a",
-    "skiplang/compiler/stage0/lib/*.sklib",
-    "skiplang/prelude/build/libbacktrace.a",
-]
+WORKSPACE = {
+    "producer": "compiler",
+    "archive": ".buildkite-artifacts/compiler-workspace.tar.gz",
+    "candidate_install_command": (
+        "bin/ci_install_candidate_toolchain.sh skiplang/compiler/stage0"
+    ),
+    "paths": [
+        "skiplang/compiler/stage1/bin",
+        "skiplang/compiler/stage1/lib",
+        "skiplang/compiler/stage1/target/host/release/deps/*.sklib",
+        "skiplang/compiler/stage0/bin",
+        "skiplang/compiler/stage0/lib/*.a",
+        "skiplang/compiler/stage0/lib/*.sklib",
+        "skiplang/prelude/build/libbacktrace.a",
+    ],
+}
+
+# CircleCI cache recipes referenced by name from `JOBS[*]["caches"]`.
+CACHES = {
+    "npm": {
+        "restore": ["npm-cache-restore"],
+        "save": ["npm-cache-save"],
+    },
+    "skdb-bin": {
+        "restore": ["skdb-bin-cache-restore"],
+        "save": ["skdb-bin-cache-save"],
+    },
+    "playwright": {
+        "restore": ["playwright-cache-restore"],
+        "save": ["playwright-cache-save"],
+    },
+    "native": {
+        "restore": [{"native-cache-restore": {"kind": "native"}}],
+        "save": [{"native-cache-save": {"kind": "native"}}],
+    },
+    "docker-so": {
+        "restore": [{"native-cache-restore": {"kind": "docker-so"}}],
+        "save": [{"native-cache-save": {"kind": "docker-so"}}],
+    },
+    "stage0": {
+        "restore": [
+            {
+                "run": {
+                    "name": "Compute the stage0 cache key",
+                    "command": (
+                        "bin/ci_stage0_cache.sh key > /tmp/stage0-cache-key"
+                    ),
+                }
+            },
+            {
+                "restore_cache": {
+                    "keys": ['stage0-v2-{{ checksum "/tmp/stage0-cache-key" }}']
+                }
+            },
+            {
+                "run": {
+                    "name": "Refresh restored stage0 mtimes",
+                    "command": "bin/ci_stage0_cache.sh refresh",
+                }
+            },
+        ],
+        "save": [
+            {
+                "save_cache": {
+                    "key": 'stage0-v2-{{ checksum "/tmp/stage0-cache-key" }}',
+                    "paths": [
+                        "skiplang/compiler/build",
+                        "skiplang/compiler/stage0",
+                        "/tmp/stage0-runtime",
+                    ],
+                }
+            }
+        ],
+    },
+}
 
 # Sidecar containers shared by CircleCI (`docker:` secondary images) and
 # Buildkite (`kubernetes.podSpecPatch.containers`).
@@ -102,8 +202,8 @@ SERVICES = {
     },
 }
 
-# Core CI jobs scheduled by bin/ci_select_jobs.sh and rendered for BOTH CircleCI
-# and Buildkite.
+# Core CI jobs scheduled by the selector and rendered for BOTH CircleCI and
+# Buildkite.
 JOBS = {
     # Formatting and shell gate (`make check-fmt` + `make check-sh`). Scheduled
     # only when the diff touches a file those targets cover, so doc-only changes
@@ -193,6 +293,10 @@ JOBS = {
         "requires": ["compiler"],
         "consumes_workspace": True,
         "shards": 2,
+        "shards_description": (
+            "Containers to split the test modules across, balanced by "
+            "EXPECTED_SECONDS in skiplang/compiler/tools/run_backend_tests.py."
+        ),
         "timeout_minutes": 45,
         "artifacts": [
             {
@@ -290,6 +394,12 @@ JOBS = {
         # with /var/run/docker.sock mounted so node/npm/jq/docker buildx match
         # CircleCI regardless of host packages.
         "docker_run_in_image": True,
+        "docker_cleanup_paths": [
+            "build",
+            "node_modules",
+            "skipruntime-ts/node_modules",
+            "skipruntime-ts/tests/native_addon_unreleased/build",
+        ],
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
@@ -335,7 +445,7 @@ JOBS = {
         "submodules": True,
         "remote_docker": True,
         "docker_queue": "large",
-        "buildkite_curl_image": "cimg/base:2025.01",
+        "buildkite_image_env": {"CURL_IMAGE": "cimg/base:2025.01"},
         "timeout_minutes": 30,
         "steps": [
             {
@@ -344,25 +454,53 @@ JOBS = {
             },
         ],
     },
-    # Templates for per-package Skargo build/test jobs (emitted as CircleCI
-    # parameterized jobs and concrete per-package Buildkite steps).
-    "skip-package-build": {
-        "template": True,
+}
+
+# Templates for `PKG <dir> <name> <mode>` entries emitted by the selector.
+# Rendered as parameterized CircleCI jobs and concrete per-package Buildkite
+# steps.
+PACKAGE_MODES = {
+    "build": {
+        "job": "skip-package-build",
         "image": "skiplabs/skiplang:latest",
         "size": "medium-legacy",
         "submodules": True,
         "candidate_toolchain": True,
         "timeout_minutes": 20,
+        "label_template": ":package: {name} (build)",
+        "circleci_step_name": "Build << parameters.dir >>",
+        "circleci_command": "bin/ci_package.sh build << parameters.dir >>",
+        "buildkite_command": "bin/ci_package.sh build {dir_q}",
     },
-    "skip-package-tests": {
-        "template": True,
+    "tests": {
+        "job": "skip-package-tests",
         "image": "skiplabs/skiplang:latest",
         "size": "medium-legacy",
         "submodules": True,
         "candidate_toolchain": True,
+        "supports_candidate_compiler": True,
+        "supports_test_jobs": True,
+        "test_jobs_description": (
+            "Test suites to run concurrently (sktest --jobs)."
+        ),
         "test_results": True,
         "default_test_jobs": 2,
         "timeout_minutes": 20,
+        "label_template": ":package: {name}",
+        "circleci_step_name": "Run << parameters.dir >> tests",
+        "circleci_command": (
+            "args=(--jobs << parameters.test_jobs >>)\n"
+            "if << parameters.candidate_compiler >>; then\n"
+            "  args+=(--candidate-compiler)\n"
+            "fi\n"
+            'bin/ci_package.sh test << parameters.dir >> "${args[@]}"\n'
+        ),
+        "buildkite_command": (
+            "bin/ci_package.sh test {dir_q} "
+            "--jobs {test_jobs}{candidate_compiler_flag} "
+            "--junit-dir {junit_dir}"
+        ),
+        "candidate_compiler_flag": " --candidate-compiler",
         # skargo's 13 integration tests compile sample packages with the
         # candidate compiler and sit on the critical path behind `compiler`
         # (#1955).
@@ -377,7 +515,8 @@ JOBS = {
     },
 }
 
-# Extra jobs that run in GitHub Actions on upstream and directly in Buildkite.
+# Extra jobs rendered on Buildkite (on upstream these either run in GitHub
+# Actions or are triggered via named pipelines / post-merge main builds).
 EXTRA_JOBS = {
     "tree-sitter-skip": {
         "label": ":evergreen_tree: tree-sitter-skip",
@@ -401,77 +540,125 @@ EXTRA_JOBS = {
             {"name": "Check CI images", "command": "./bin/check_ci_images.sh"},
         ],
     },
-}
-
-# Buildkite multi-arch CI Docker image publish workflow (shared scripts with
-# .github/workflows/docker-publish.yml).
-DOCKER_PUBLISH_STEPS = [
-    {
-        "key": "check-ci-images",
-        "label": ":mag: Check CI Docker images",
-        "docker_queue": "small",
-        "timeout_minutes": 10,
-        "retry": True,
-        "command": "./bin/check_ci_images.sh",
-    },
-    {
-        "key": "docker-publish-check-access",
-        "label": ":key: Check Docker Hub push access",
-        "depends_on": ["check-ci-images"],
-        "docker_queue": "small",
-        "timeout_minutes": 10,
-        "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
-        "command": "./bin/check_push_access.sh",
-    },
-    {
-        "key": "docker-publish-amd64",
-        "label": ":docker: Build & push CI images (amd64)",
-        "depends_on": ["docker-publish-check-access"],
-        "docker_queue": "large",
-        "timeout_minutes": 60,
-        "concurrency": 1,
-        "concurrency_group": "skip/docker-publish-amd64",
-        "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
-        "artifact_paths": [".buildkite-artifacts/docker-meta/amd64.json"],
-        "command": (
-            "git submodule update --init --recursive --depth=1\n"
-            'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
-            "./bin/ci_docker_publish.sh build-arch amd64 linux/amd64 "
-            ".buildkite-artifacts/docker-meta/amd64.json"
-        ),
-    },
-    {
-        "key": "docker-publish-arm64",
-        "label": ":docker: Build & push CI images (arm64)",
-        "depends_on": ["docker-publish-check-access"],
-        "docker_queue": "arm64",
-        "timeout_minutes": 60,
-        "concurrency": 1,
-        "concurrency_group": "skip/docker-publish-arm64",
-        "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
-        "artifact_paths": [".buildkite-artifacts/docker-meta/arm64.json"],
-        "command": (
-            "git submodule update --init --recursive --depth=1\n"
-            'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
-            "./bin/ci_docker_publish.sh build-arch arm64 linux/arm64 "
-            ".buildkite-artifacts/docker-meta/arm64.json"
-        ),
-    },
-    {
-        "key": "docker-publish-merge",
-        "label": ":docker: Merge multi-arch CI images & verify attestations",
-        "depends_on": ["docker-publish-amd64", "docker-publish-arm64"],
-        "docker_queue": "small",
+    "sync-from-upstream": {
+        "label": ":arrows_counterclockwise: Sync upstream -> mirror (skip)",
+        "image": "skiplabs/skip:latest",
+        "size": "setup",
+        "submodules": False,
         "timeout_minutes": 15,
         "concurrency": 1,
-        "concurrency_group": "skip/docker-publish-merge",
-        "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
-        "command": (
-            "mkdir -p /tmp/docker-meta\n"
-            'buildkite-agent artifact download ".buildkite-artifacts/docker-meta/*.json" '
-            "/tmp/docker-meta/ --flat\n"
-            'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
-            "./bin/ci_docker_publish.sh merge /tmp/docker-meta"
-        ),
+        "concurrency_group": "skip/repo-sync",
+        "steps": [
+            {
+                "name": "Sync upstream -> mirror",
+                "command": "bin/ci_sync_repos.sh --mode from-upstream --repo skip",
+            },
+        ],
     },
-]
+    "sync-to-upstream": {
+        "label": ":arrows_counterclockwise: Sync mirror -> upstream (skip)",
+        "image": "skiplabs/skip:latest",
+        "size": "setup",
+        "submodules": False,
+        "timeout_minutes": 15,
+        "concurrency": 1,
+        "concurrency_group": "skip/repo-sync",
+        "secrets": ["UPSTREAM_SYNC_TOKEN"],
+        "steps": [
+            {
+                "name": "Sync mirror -> upstream",
+                "command": "bin/ci_sync_repos.sh --mode to-upstream --repo skip",
+            },
+        ],
+    },
+}
+
+# Named Buildkite pipelines invoked via `_PIPELINE_RUNTYPE=<name>` or triggered
+# on `main` pushes via `PIPELINE["main_push"]["extra_pipelines"]`.
+NAMED_PIPELINES = {
+    "sync": {
+        "extra_jobs": ["sync-from-upstream"],
+    },
+    "docker-publish": {
+        "diff_extra_jobs": ["check-ci-images", "docker-publish"],
+        "steps": [
+            {
+                "key": "check-ci-images",
+                "label": ":mag: Check CI Docker images",
+                "docker_queue": "small",
+                "timeout_minutes": 10,
+                "retry": True,
+                "command": "./bin/check_ci_images.sh",
+            },
+            {
+                "key": "docker-publish-check-access",
+                "label": ":key: Check Docker Hub push access",
+                "depends_on": ["check-ci-images"],
+                "docker_queue": "small",
+                "timeout_minutes": 10,
+                "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
+                "command": "./bin/check_push_access.sh",
+            },
+            {
+                "key": "docker-publish-amd64",
+                "label": ":docker: Build & push CI images (amd64)",
+                "depends_on": ["docker-publish-check-access"],
+                "docker_queue": "large",
+                "timeout_minutes": 60,
+                "concurrency": 1,
+                "concurrency_group": "skip/docker-publish-amd64",
+                "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
+                "artifact_paths": [
+                    ".buildkite-artifacts/docker-meta/amd64.json"
+                ],
+                "command": (
+                    "git submodule update --init --recursive --depth=1\n"
+                    'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
+                    "./bin/ci_docker_publish.sh build-arch amd64 linux/amd64 "
+                    ".buildkite-artifacts/docker-meta/amd64.json"
+                ),
+            },
+            {
+                "key": "docker-publish-arm64",
+                "label": ":docker: Build & push CI images (arm64)",
+                "depends_on": ["docker-publish-check-access"],
+                "docker_queue": "arm64",
+                "timeout_minutes": 60,
+                "concurrency": 1,
+                "concurrency_group": "skip/docker-publish-arm64",
+                "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
+                "artifact_paths": [
+                    ".buildkite-artifacts/docker-meta/arm64.json"
+                ],
+                "command": (
+                    "git submodule update --init --recursive --depth=1\n"
+                    'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
+                    "./bin/ci_docker_publish.sh build-arch arm64 linux/arm64 "
+                    ".buildkite-artifacts/docker-meta/arm64.json"
+                ),
+            },
+            {
+                "key": "docker-publish-merge",
+                "label": (
+                    ":docker: Merge multi-arch CI images & verify attestations"
+                ),
+                "depends_on": [
+                    "docker-publish-amd64",
+                    "docker-publish-arm64",
+                ],
+                "docker_queue": "small",
+                "timeout_minutes": 15,
+                "concurrency": 1,
+                "concurrency_group": "skip/docker-publish-merge",
+                "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
+                "command": (
+                    "mkdir -p /tmp/docker-meta\n"
+                    'buildkite-agent artifact download ".buildkite-artifacts/docker-meta/*.json" '
+                    "/tmp/docker-meta/ --flat\n"
+                    'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
+                    "./bin/ci_docker_publish.sh merge /tmp/docker-meta"
+                ),
+            },
+        ],
+    },
+}

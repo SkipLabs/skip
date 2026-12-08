@@ -73,7 +73,7 @@ encourages batching unrelated changes.
   `SKIP_NATIVE_BUILDS_IF_PRESENT=1`, which makes the build scripts skip the
   build when the artifact is already present; a cache hit is only possible
   when the inputs are unchanged. Bump the `v1` in the cache keys in
-  `ci/circleci_preamble.yml` (and `ci/render.py` for `stage0-v2`) to bust the caches.
+  `ci/circleci_preamble.yml` (and `ci/spec.py` `CACHES` for `stage0-v2`) to bust the caches.
 - The native-addon release rehearsal is its own `native-addon-unreleased` job,
   scheduled beside `skipruntime`, so its from-source Docker rebuild (on a
   cache miss) runs in parallel with the runtime tests instead of after them.

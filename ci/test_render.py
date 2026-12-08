@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Unit and parity tests for ci/spec.py and ci/render.py (run by `make check-sh`)."""
+"""Unit, parity, and agnosticism tests for ci/spec.py and ci/render.py."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -13,6 +14,7 @@ import tempfile
 
 CI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CI_DIR.parent
+SPEC_PATH = CI_DIR / "spec.py"
 sys.path.insert(0, str(CI_DIR))
 
 import render  # noqa: E402
@@ -31,27 +33,131 @@ def _parse_yaml(text: str, label: str) -> dict:
     return doc
 
 
+def test_render_is_repo_agnostic() -> None:
+    src = (CI_DIR / "render.py").read_text()
+    forbidden = [
+        "skiplabs",
+        "skiplang",
+        "skargo",
+        "skdb",
+        "skipruntime",
+        "stage0",
+        "playwright",
+        "libbacktrace",
+        "backend-regressions",
+        "ci_package.sh",
+        "ci_sync_repos",
+        "docker-publish",
+        "tree-sitter",
+        "UPSTREAM_SYNC_TOKEN",
+        "CURL_IMAGE",
+    ]
+    for token in forbidden:
+        assert not re.search(
+            re.escape(token), src, re.IGNORECASE
+        ), f"ci/render.py must stay repo-agnostic, found {token!r}"
+
+
+def test_render_synthetic_non_skip_spec() -> None:
+    """Verify ci/render.py renders an unrelated repo spec for both providers."""
+    synthetic = {
+        "PIPELINE": {
+            "default_image": "acme/runner:1",
+            "image_org_prefix": "acme/",
+            "all_checks": {
+                "key": "gate",
+                "label": "gate",
+                "size": "tiny",
+                "pr_message": "ok",
+                "main_message": "ok main",
+            },
+        },
+        "SIZES": {
+            "tiny": {"circleci": "small", "buildkite_rc_env": "BK_TINY"},
+            "med": {"circleci": "medium", "buildkite_rc_env": "BK_MED"},
+        },
+        "CACHES": {
+            "deps": {
+                "restore": ["restore-deps"],
+                "save": ["save-deps"],
+            }
+        },
+        "SERVICES": {
+            "redis": {
+                "image": "redis:7",
+                "env": {"REDIS_PORT": "6379"},
+                "forward_env_to_main": True,
+            }
+        },
+        "JOBS": {
+            "unit": {
+                "label": "unit tests",
+                "image": "acme/runner:1",
+                "size": "med",
+                "services": ["redis"],
+                "caches": ["deps"],
+                "timeout_minutes": 10,
+                "steps": [{"name": "Run tests", "command": "pytest"}],
+            }
+        },
+        "EXTRA_JOBS": {},
+        "NAMED_PIPELINES": {},
+    }
+    sel = render.parse_selection("CANDIDATE=false\nJOB unit\n")
+    cc_yaml = render.render_circleci(synthetic, sel, REPO_ROOT)
+    bk_step = render._bk_job_step(
+        "unit", synthetic["JOBS"]["unit"], synthetic, False, "mirror.local"
+    )
+    bk_yaml = render.dump_yaml(
+        {
+            "steps": [
+                bk_step,
+                render._bk_all_checks_step(
+                    ["unit"], "ok", synthetic, "mirror.local"
+                ),
+            ]
+        }
+    )
+    assert render.list_images(synthetic, REPO_ROOT) == ["runner"]
+    if yaml is not None:
+        cc_doc = _parse_yaml(cc_yaml, "synthetic circleci")
+        assert cc_doc["version"] == 2.1
+        assert cc_doc["jobs"]["gate"] == {"type": "no-op"}
+        assert cc_doc["jobs"]["unit"]["docker"][1]["image"] == "redis:7"
+        assert cc_doc["workflows"]["ci"]["jobs"] == [
+            "unit",
+            {"gate": {"requires": ["unit"]}},
+        ]
+        bk_doc = _parse_yaml(bk_yaml, "synthetic buildkite")
+        assert bk_doc["steps"][0]["image"] == "mirror.local/acme/runner:1"
+        assert bk_doc["steps"][0]["env"]["REDIS_PORT"] == "6379"
+        assert bk_doc["steps"][1]["key"] == "gate"
+
+
 def test_spec_is_pure_literals() -> None:
-    spec = render.load_spec()
+    spec = render.load_spec(SPEC_PATH)
     for key in (
+        "PIPELINE",
         "SIZES",
-        "COMPILER_WORKSPACE_PATHS",
+        "WORKSPACE",
+        "CACHES",
         "SERVICES",
         "JOBS",
+        "PACKAGE_MODES",
         "EXTRA_JOBS",
-        "DOCKER_PUBLISH_STEPS",
+        "NAMED_PIPELINES",
     ):
         assert key in spec, f"missing {key} in ci/spec.py"
 
 
 def test_list_images() -> None:
-    spec = render.load_spec()
-    images = render.list_skiplabs_images(spec)
+    spec = render.load_spec(SPEC_PATH)
+    images = render.list_images(spec, REPO_ROOT)
     assert images == ["skdb-base", "skip", "skiplang"], images
 
 
 def test_circleci_render_parity() -> None:
-    spec = render.load_spec()
+    spec = render.load_spec(SPEC_PATH)
     sel = render.parse_selection(
         "\n".join(
             [
@@ -74,7 +180,7 @@ def test_circleci_render_parity() -> None:
             ]
         )
     )
-    out = render.render_circleci(spec, sel)
+    out = render.render_circleci(spec, sel, REPO_ROOT)
     if yaml is None:
         assert "all-checks:" in out and "type: no-op" in out
         return
@@ -163,14 +269,16 @@ def test_circleci_render_parity() -> None:
 
     # Empty selection emits bare `all-checks`
     empty_doc = _parse_yaml(
-        render.render_circleci(spec, render.parse_selection("CANDIDATE=false")),
+        render.render_circleci(
+            spec, render.parse_selection("CANDIDATE=false"), REPO_ROOT
+        ),
         "circleci empty",
     )
     assert empty_doc["workflows"]["ci"]["jobs"] == ["all-checks"]
 
 
 def test_buildkite_render_all_features() -> None:
-    spec = render.load_spec()
+    spec = render.load_spec(SPEC_PATH)
     env_backup = dict(os.environ)
     try:
         os.environ.update(
@@ -189,7 +297,6 @@ def test_buildkite_render_all_features() -> None:
             }
         )
 
-        # Build steps directly for every job + package + extra job
         step_list = []
         for name in (
             "fast-checks",
@@ -239,7 +346,11 @@ def test_buildkite_render_all_features() -> None:
                 "mirror.example/hub",
             )
         )
-        for extra in ("tree-sitter-skip", "check-ci-images"):
+        for extra in (
+            "tree-sitter-skip",
+            "check-ci-images",
+            "sync-to-upstream",
+        ):
             step_list.append(
                 render._bk_job_step(
                     extra,
@@ -249,9 +360,10 @@ def test_buildkite_render_all_features() -> None:
                     "mirror.example/hub",
                 )
             )
-        step_list.extend(render._bk_docker_publish_steps(spec))
-        step_list.append(
-            render._bk_sync_step("to-upstream", "mirror.example/hub")
+        step_list.extend(
+            render._bk_named_pipeline_steps(
+                "docker-publish", spec, "mirror.example/hub"
+            )
         )
 
         yaml_text = render.dump_yaml({"steps": step_list})
@@ -317,6 +429,11 @@ def test_buildkite_render_all_features() -> None:
         assert by_key["docker-publish-amd64"]["agents"] == {"queue": "dk-lg"}
         assert by_key["docker-publish-arm64"]["agents"] == {"queue": "dk-arm"}
         assert by_key["docker-publish-merge"]["agents"] == {"queue": "dk-sm"}
+        # sync-to-upstream carries concurrency & secret
+        assert by_key["sync-to-upstream"]["secrets"] == ["UPSTREAM_SYNC_TOKEN"]
+        assert (
+            by_key["sync-to-upstream"]["concurrency_group"] == "skip/repo-sync"
+        )
     finally:
         os.environ.clear()
         os.environ.update(env_backup)
@@ -326,7 +443,7 @@ def test_diff_jobs_granularity() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         (tmp_path / "ci").mkdir()
-        spec_src = (CI_DIR / "spec.py").read_text()
+        spec_src = SPEC_PATH.read_text()
         (tmp_path / "ci/spec.py").write_text(spec_src)
         (tmp_path / "ci/render.py").write_text(
             (CI_DIR / "render.py").read_text()
@@ -404,7 +521,17 @@ def test_diff_jobs_granularity() -> None:
             "skipruntime-bun",
         ]
 
-        # 3. Editing SIZES returns wildcard `*`
+        # 3. Editing a cache returns only jobs that use that cache
+        edited_cache = spec_src.replace(
+            '"skdb-bin-cache-restore"', '"skdb-bin-cache-restore-v2"', 1
+        )
+        assert edited_cache != spec_src
+        assert commit_spec(edited_cache, "edit skdb-bin cache") == [
+            "skdb",
+            "skdb-wasm",
+        ]
+
+        # 4. Editing SIZES returns wildcard `*`
         edited_sizes = spec_src.replace(
             '"small": {"circleci": "small"', '"small": {"circleci": "medium"', 1
         )
@@ -430,10 +557,10 @@ def test_yaml_serializer_edge_cases() -> None:
 
 
 def test_docker_publish_arches_run_in_parallel() -> None:
-    spec = render.load_spec()
+    spec = render.load_spec(SPEC_PATH)
     groups = {
         s["key"]: s.get("concurrency_group")
-        for s in spec["DOCKER_PUBLISH_STEPS"]
+        for s in spec["NAMED_PIPELINES"]["docker-publish"]["steps"]
         if "concurrency_group" in s
     }
     assert groups["docker-publish-amd64"] != groups["docker-publish-arm64"]
@@ -441,22 +568,22 @@ def test_docker_publish_arches_run_in_parallel() -> None:
 
 
 def test_circleci_shards_and_candidate_params_compose() -> None:
-    spec = render.load_spec()
+    spec = render.load_spec(SPEC_PATH)
     job = dict(spec["JOBS"]["backend-regressions"])
     job["candidate_toolchain"] = True
-    cc_job = render._circleci_job_def("backend-regressions", job, spec)
+    cc_job = render._circleci_job_def(job, spec)
     assert set(cc_job["parameters"].keys()) == {"shards", "candidate_toolchain"}
 
 
 def test_circleci_pkg_override_preserves_candidate_toolchain() -> None:
-    spec = render.load_spec()
-    spec["JOBS"]["skip-package-tests"]["overrides"]["skiplang/semver"] = {
+    spec = render.load_spec(SPEC_PATH)
+    spec["PACKAGE_MODES"]["tests"]["overrides"]["skiplang/semver"] = {
         "test_jobs": 4,
     }
     sel = render.parse_selection(
         "CANDIDATE=true\nPKG skiplang/semver semver tests\n"
     )
-    out = render.render_circleci(spec, sel)
+    out = render.render_circleci(spec, sel, REPO_ROOT)
     if yaml is not None:
         doc = yaml.safe_load(out)
         wf = doc["workflows"]["ci"]["jobs"]
@@ -472,6 +599,8 @@ def test_circleci_pkg_override_preserves_candidate_toolchain() -> None:
 
 def main() -> int:
     tests = [
+        test_render_is_repo_agnostic,
+        test_render_synthetic_non_skip_spec,
         test_circleci_shards_and_candidate_params_compose,
         test_circleci_pkg_override_preserves_candidate_toolchain,
         test_spec_is_pure_literals,

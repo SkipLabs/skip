@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Render CircleCI and Buildkite configs from the single abstract ci/spec.py.
+"""Generic, repository-agnostic CircleCI and Buildkite pipeline renderer.
 
-Uses Python 3 standard library only (no PyYAML required), so it runs cleanly on
-CircleCI's `continuation/default` (`cimg/base`) executor as well as Buildkite
-and local developer machines.
+Reads a pure-literal CI specification (default: ``ci/spec.py``) and renders
+provider-specific YAML for CircleCI or Buildkite using Python 3 standard
+library only (no PyYAML required).
 
 Usage:
-  ci/render.py --target circleci [--base <ref>]
-  ci/render.py --target buildkite [--base <ref>]
-  ci/render.py --list-images
-  ci/render.py --diff-jobs <base-ref>
+  ci/render.py --target circleci [--spec <path>] [--base <ref>]
+  ci/render.py --target buildkite [--spec <path>] [--base <ref>]
+  ci/render.py --list-images [--spec <path>] [--prefix <org/>]
+  ci/render.py --diff-jobs <base-ref> [--spec <path>]
 """
 
 from __future__ import annotations
@@ -24,21 +24,19 @@ import subprocess
 import sys
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-CI_DIR = REPO_ROOT / "ci"
+DEFAULT_SPEC_REL = "ci/spec.py"
 
 # ---------------------------------------------------------------------------
-# Safe literal loader for ci/spec.py (zero code execution on git-show blobs)
+# Safe literal loader for spec files (zero code execution on git-show blobs)
 # ---------------------------------------------------------------------------
 
 
-def load_spec_source(source: str, origin: str = "ci/spec.py") -> dict[str, Any]:
-    """Parse a spec.py module containing only literal assignments."""
+def load_spec_source(source: str, origin: str = "spec.py") -> dict[str, Any]:
+    """Parse a Python spec file containing only literal top-level assignments."""
     tree = ast.parse(source, filename=origin)
     data: dict[str, Any] = {}
     for node in tree.body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-            # Module docstring
             continue
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target = node.targets[0]
@@ -47,13 +45,13 @@ def load_spec_source(source: str, origin: str = "ci/spec.py") -> dict[str, Any]:
                 continue
         raise ValueError(
             f"{origin}:{getattr(node, 'lineno', '?')}: "
-            "only simple literal top-level assignments are allowed in ci/spec.py"
+            "only simple literal top-level assignments are allowed in spec"
         )
     return data
 
 
-def load_spec() -> dict[str, Any]:
-    return load_spec_source((CI_DIR / "spec.py").read_text(), "ci/spec.py")
+def load_spec(spec_path: Path) -> dict[str, Any]:
+    return load_spec_source(spec_path.read_text(), str(spec_path))
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +98,7 @@ def _yaml_scalar(val: Any) -> str:
         return "null"
     if isinstance(val, bool):
         return "true" if val else "false"
-    if isinstance(val, int):
+    if isinstance(val, (int, float)):
         return str(val)
     if isinstance(val, str):
         if _needs_quoting(val):
@@ -196,16 +194,22 @@ def dump_yaml(obj: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Selection runner (shared bin/ci_select_jobs.sh)
+# Selection protocol (invokes spec["PIPELINE"]["selector"])
 # ---------------------------------------------------------------------------
 
 
-def run_selector(provider: str, base: str | None = None) -> dict[str, Any]:
-    cmd = [str(REPO_ROOT / "bin/ci_select_jobs.sh"), "--ci", provider]
+def run_selector(
+    spec: dict[str, Any],
+    repo_root: Path,
+    provider: str,
+    base: str | None = None,
+) -> dict[str, Any]:
+    selector = repo_root / spec["PIPELINE"]["selector"]
+    cmd = [str(selector), "--ci", provider]
     if base:
         cmd.extend(["--base", base])
     proc = subprocess.run(
-        cmd, cwd=REPO_ROOT, check=True, text=True, capture_output=True
+        cmd, cwd=repo_root, check=True, text=True, capture_output=True
     )
     return parse_selection(proc.stdout)
 
@@ -246,152 +250,108 @@ def parse_selection(text: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _circleci_cache_restore_steps(cache: str) -> list[Any]:
-    if cache == "npm":
-        return ["npm-cache-restore"]
-    if cache == "skdb-bin":
-        return ["skdb-bin-cache-restore"]
-    if cache == "playwright":
-        return ["playwright-cache-restore"]
-    if cache in ("native", "docker-so"):
-        return [{"native-cache-restore": {"kind": cache}}]
-    if cache == "stage0":
-        return [
-            {
-                "run": {
-                    "name": "Compute the stage0 cache key",
-                    "command": "bin/ci_stage0_cache.sh key > /tmp/stage0-cache-key",
-                }
-            },
-            {
-                "restore_cache": {
-                    "keys": ['stage0-v2-{{ checksum "/tmp/stage0-cache-key" }}']
-                }
-            },
-            {
-                "run": {
-                    "name": "Refresh restored stage0 mtimes",
-                    "command": "bin/ci_stage0_cache.sh refresh",
-                }
-            },
-        ]
-    raise ValueError(f"Unknown cache kind: {cache}")
+def _circleci_cache_steps(
+    spec: dict[str, Any], cache: str, phase: str
+) -> list[Any]:
+    caches = spec.get("CACHES", {})
+    if cache not in caches:
+        raise ValueError(f"Unknown cache kind: {cache}")
+    return list(caches[cache].get(phase, []))
 
 
-def _circleci_cache_save_steps(cache: str) -> list[Any]:
-    if cache == "npm":
-        return ["npm-cache-save"]
-    if cache == "skdb-bin":
-        return ["skdb-bin-cache-save"]
-    if cache == "playwright":
-        return ["playwright-cache-save"]
-    if cache in ("native", "docker-so"):
-        return [{"native-cache-save": {"kind": cache}}]
-    if cache == "stage0":
-        return [
+def _circleci_package_template_def(
+    tpl: dict[str, Any], spec: dict[str, Any]
+) -> dict[str, Any]:
+    sizes = spec["SIZES"]
+    pipeline = spec.get("PIPELINE", {})
+    test_results_dir = pipeline.get(
+        "test_results_circleci_dir", "~/test-results"
+    )
+    has_cc = bool(tpl.get("supports_candidate_compiler"))
+    has_jobs = bool(tpl.get("supports_test_jobs"))
+
+    params: dict[str, Any] = {}
+    if tpl.get("candidate_toolchain"):
+        params["candidate_toolchain"] = {"type": "boolean", "default": False}
+    params["dir"] = {"type": "string"}
+    if has_cc:
+        params["candidate_compiler"] = {"type": "boolean", "default": False}
+    if has_cc or has_jobs or tpl.get("overrides"):
+        params["resource_class"] = {
+            "type": "string",
+            "default": sizes[tpl["size"]]["circleci"],
+        }
+        resource_class = "<< parameters.resource_class >>"
+    else:
+        resource_class = sizes[tpl["size"]]["circleci"]
+    if has_jobs:
+        job_param: dict[str, Any] = {}
+        if "test_jobs_description" in tpl:
+            job_param["description"] = tpl["test_jobs_description"]
+        job_param["type"] = "integer"
+        job_param["default"] = tpl.get("default_test_jobs", 2)
+        params["test_jobs"] = job_param
+
+    steps: list[Any] = []
+    if tpl.get("submodules"):
+        steps.append({"custom-checkout": {"submodules": True}})
+    else:
+        steps.append("custom-checkout")
+    if tpl.get("candidate_toolchain"):
+        steps.append(
             {
-                "save_cache": {
-                    "key": 'stage0-v2-{{ checksum "/tmp/stage0-cache-key" }}',
-                    "paths": [
-                        "skiplang/compiler/build",
-                        "skiplang/compiler/stage0",
-                        "/tmp/stage0-runtime",
-                    ],
+                "use-candidate-toolchain": {
+                    "enabled": "<< parameters.candidate_toolchain >>"
                 }
             }
-        ]
-    raise ValueError(f"Unknown cache kind: {cache}")
+        )
+    if has_cc:
+        steps.append(
+            {
+                "when": {
+                    "condition": "<< parameters.candidate_compiler >>",
+                    "steps": [{"attach_workspace": {"at": "."}}],
+                }
+            }
+        )
+    steps.append(
+        {
+            "run": {
+                "name": tpl["circleci_step_name"],
+                "command": tpl["circleci_command"],
+            }
+        }
+    )
+    if tpl.get("test_results"):
+        steps.append({"store_test_results": {"path": test_results_dir}})
+
+    return {
+        "docker": [{"image": tpl["image"]}],
+        "resource_class": resource_class,
+        "parameters": params,
+        "steps": steps,
+    }
 
 
 def _circleci_job_def(
-    name: str, job: dict[str, Any], spec: dict[str, Any]
+    job: dict[str, Any], spec: dict[str, Any]
 ) -> dict[str, Any]:
     sizes = spec["SIZES"]
-    services = spec["SERVICES"]
-
-    if name == "skip-package-build":
-        return {
-            "docker": [{"image": job["image"]}],
-            "resource_class": sizes[job["size"]]["circleci"],
-            "parameters": {
-                "candidate_toolchain": {"type": "boolean", "default": False},
-                "dir": {"type": "string"},
-            },
-            "steps": [
-                {"custom-checkout": {"submodules": True}},
-                {
-                    "use-candidate-toolchain": {
-                        "enabled": "<< parameters.candidate_toolchain >>"
-                    }
-                },
-                {
-                    "run": {
-                        "name": "Build << parameters.dir >>",
-                        "command": "bin/ci_package.sh build << parameters.dir >>",
-                    }
-                },
-            ],
-        }
-
-    if name == "skip-package-tests":
-        return {
-            "docker": [{"image": job["image"]}],
-            "resource_class": "<< parameters.resource_class >>",
-            "parameters": {
-                "candidate_toolchain": {"type": "boolean", "default": False},
-                "dir": {"type": "string"},
-                "candidate_compiler": {"type": "boolean", "default": False},
-                "resource_class": {
-                    "type": "string",
-                    "default": sizes[job["size"]]["circleci"],
-                },
-                "test_jobs": {
-                    "description": (
-                        "Test suites to run concurrently (sktest --jobs)."
-                    ),
-                    "type": "integer",
-                    "default": job["default_test_jobs"],
-                },
-            },
-            "steps": [
-                {"custom-checkout": {"submodules": True}},
-                {
-                    "use-candidate-toolchain": {
-                        "enabled": "<< parameters.candidate_toolchain >>"
-                    }
-                },
-                {
-                    "when": {
-                        "condition": "<< parameters.candidate_compiler >>",
-                        "steps": [{"attach_workspace": {"at": "."}}],
-                    }
-                },
-                {
-                    "run": {
-                        "name": "Run << parameters.dir >> tests",
-                        "command": (
-                            "args=(--jobs << parameters.test_jobs >>)\n"
-                            "if << parameters.candidate_compiler >>; then\n"
-                            "  args+=(--candidate-compiler)\n"
-                            "fi\n"
-                            'bin/ci_package.sh test << parameters.dir >> "${args[@]}"\n'
-                        ),
-                    }
-                },
-                {"store_test_results": {"path": "~/test-results"}},
-            ],
-        }
+    services = spec.get("SERVICES", {})
+    workspace = spec.get("WORKSPACE", {})
+    pipeline = spec.get("PIPELINE", {})
+    test_results_dir = pipeline.get(
+        "test_results_circleci_dir", "~/test-results"
+    )
 
     out: dict[str, Any] = {}
     if "shards" in job:
-        out.setdefault("parameters", {})["shards"] = {
-            "description": (
-                "Containers to split the test modules across, balanced by "
-                "EXPECTED_SECONDS in skiplang/compiler/tools/run_backend_tests.py."
-            ),
-            "type": "integer",
-            "default": job["shards"],
-        }
+        shard_param: dict[str, Any] = {}
+        if "shards_description" in job:
+            shard_param["description"] = job["shards_description"]
+        shard_param["type"] = "integer"
+        shard_param["default"] = job["shards"]
+        out.setdefault("parameters", {})["shards"] = shard_param
         out["parallelism"] = "<< parameters.shards >>"
 
     docker_list: list[dict[str, Any]] = [{"image": job["image"]}]
@@ -437,7 +397,7 @@ def _circleci_job_def(
         steps.append({"attach_workspace": {"at": "."}})
 
     for cache in job.get("caches", []):
-        steps.extend(_circleci_cache_restore_steps(cache))
+        steps.extend(_circleci_cache_steps(spec, cache, "restore"))
 
     for step in job.get("steps", []):
         run_obj: dict[str, Any] = {"name": step["name"]}
@@ -447,7 +407,7 @@ def _circleci_job_def(
         steps.append({"run": run_obj})
 
     for cache in job.get("caches", []):
-        steps.extend(_circleci_cache_save_steps(cache))
+        steps.extend(_circleci_cache_steps(spec, cache, "save"))
 
     for art in job.get("artifacts", []):
         steps.append(
@@ -460,14 +420,14 @@ def _circleci_job_def(
         )
 
     if job.get("test_results"):
-        steps.append({"store_test_results": {"path": "~/test-results"}})
+        steps.append({"store_test_results": {"path": test_results_dir}})
 
     if job.get("produces_workspace"):
         steps.append(
             {
                 "persist_to_workspace": {
                     "root": ".",
-                    "paths": list(spec["COMPILER_WORKSPACE_PATHS"]),
+                    "paths": list(workspace.get("paths", [])),
                 }
             }
         )
@@ -476,30 +436,42 @@ def _circleci_job_def(
     return out
 
 
-def render_circleci(spec: dict[str, Any], selection: dict[str, Any]) -> str:
-    preamble = (CI_DIR / "circleci_preamble.yml").read_text()
+def render_circleci(
+    spec: dict[str, Any], selection: dict[str, Any], repo_root: Path
+) -> str:
+    pipeline = spec.get("PIPELINE", {})
     sizes = spec["SIZES"]
     jobs_spec = spec["JOBS"]
+    pkg_modes = spec.get("PACKAGE_MODES", {})
+    producer = spec.get("WORKSPACE", {}).get("producer")
+    all_checks_key = pipeline.get("all_checks", {}).get("key", "all-checks")
+
+    preamble = ""
+    preamble_rel = pipeline.get("circleci_preamble")
+    if preamble_rel:
+        preamble = (repo_root / preamble_rel).read_text()
 
     jobs_section: dict[str, Any] = {}
     for name, job in jobs_spec.items():
-        jobs_section[name] = _circleci_job_def(name, job, spec)
-    jobs_section["all-checks"] = {"type": "no-op"}
+        jobs_section[name] = _circleci_job_def(job, spec)
+    for tpl in pkg_modes.values():
+        jobs_section[tpl["job"]] = _circleci_package_template_def(tpl, spec)
+    jobs_section[all_checks_key] = {"type": "no-op"}
 
     candidate = selection["candidate"]
     wf_jobs: list[Any] = []
     scheduled_names: list[str] = []
 
     for job_name in selection["jobs"]:
-        if job_name not in jobs_spec or jobs_spec[job_name].get("template"):
-            raise ValueError(f"Unknown job from ci_select_jobs.sh: {job_name}")
+        if job_name not in jobs_spec:
+            raise ValueError(f"Unknown job from selector: {job_name}")
         job = jobs_spec[job_name]
         reqs = list(job.get("requires", []))
         params: dict[str, Any] = {}
         if job.get("candidate_toolchain") and candidate:
             params["candidate_toolchain"] = True
-            if "compiler" not in reqs:
-                reqs.append("compiler")
+            if producer and producer not in reqs:
+                reqs.append(producer)
         if reqs:
             params["requires"] = reqs
         if params:
@@ -508,47 +480,44 @@ def render_circleci(spec: dict[str, Any], selection: dict[str, Any]) -> str:
             wf_jobs.append(job_name)
         scheduled_names.append(job_name)
 
-    pkg_test_overrides = jobs_spec["skip-package-tests"].get("overrides", {})
     for pkg_dir, pkg_name, mode in selection["pkgs"]:
-        override = pkg_test_overrides.get(pkg_dir)
-        if override and mode == "tests":
-            entry: dict[str, Any] = {"dir": pkg_dir, "name": pkg_name}
-            if override.get("candidate_compiler"):
-                entry["candidate_compiler"] = True
-            elif candidate:
-                entry["candidate_toolchain"] = True
-            if "size" in override:
-                entry["resource_class"] = sizes[override["size"]]["circleci"]
-            if "test_jobs" in override:
-                entry["test_jobs"] = override["test_jobs"]
-            if override.get("candidate_compiler") or candidate:
-                entry["requires"] = ["compiler"]
-            wf_jobs.append({"skip-package-tests": entry})
-        else:
-            tpl = (
-                "skip-package-tests"
-                if mode == "tests"
-                else "skip-package-build"
-            )
-            entry = {"dir": pkg_dir, "name": pkg_name}
-            if candidate:
-                entry["candidate_toolchain"] = True
-                entry["requires"] = ["compiler"]
-            wf_jobs.append({tpl: entry})
+        if mode not in pkg_modes:
+            raise ValueError(f"Unknown package mode from selector: {mode}")
+        tpl = pkg_modes[mode]
+        override = tpl.get("overrides", {}).get(pkg_dir, {})
+        entry: dict[str, Any] = {"dir": pkg_dir, "name": pkg_name}
+        use_cc = bool(override.get("candidate_compiler"))
+        use_cand = (
+            (not use_cc) and candidate and bool(tpl.get("candidate_toolchain"))
+        )
+        if use_cc:
+            entry["candidate_compiler"] = True
+        elif use_cand:
+            entry["candidate_toolchain"] = True
+        if "size" in override:
+            entry["resource_class"] = sizes[override["size"]]["circleci"]
+        if "test_jobs" in override:
+            entry["test_jobs"] = override["test_jobs"]
+        if (use_cc or use_cand) and producer:
+            entry["requires"] = [producer]
+        wf_jobs.append({tpl["job"]: entry})
         scheduled_names.append(pkg_name)
 
     if scheduled_names:
-        wf_jobs.append({"all-checks": {"requires": scheduled_names}})
+        wf_jobs.append({all_checks_key: {"requires": scheduled_names}})
     else:
-        wf_jobs.append("all-checks")
+        wf_jobs.append(all_checks_key)
 
-    body = dump_yaml(
-        {
-            "jobs": jobs_section,
-            "workflows": {"ci": {"jobs": wf_jobs}},
-        }
-    )
-    return preamble.rstrip("\n") + "\n\n" + body
+    doc: dict[str, Any] = {
+        "jobs": jobs_section,
+        "workflows": {"ci": {"jobs": wf_jobs}},
+    }
+    if not preamble:
+        doc = {"version": 2.1, **doc}
+    body = dump_yaml(doc)
+    if preamble:
+        return preamble.rstrip("\n") + "\n\n" + body
+    return body
 
 
 # ---------------------------------------------------------------------------
@@ -615,9 +584,20 @@ def _bk_sidecars(
     return plugins, forwarded_env
 
 
-def _bk_docker_publish_steps(spec: dict[str, Any]) -> list[dict[str, Any]]:
+def _bk_named_pipeline_steps(
+    pipeline_name: str, spec: dict[str, Any], image_prefix: str
+) -> list[dict[str, Any]]:
+    named = spec.get("NAMED_PIPELINES", {})
+    if pipeline_name not in named:
+        raise ValueError(f"Unknown named pipeline: {pipeline_name}")
+    cfg = named[pipeline_name]
     steps: list[dict[str, Any]] = []
-    for raw in spec["DOCKER_PUBLISH_STEPS"]:
+
+    for extra_name in cfg.get("extra_jobs", []):
+        extra = spec["EXTRA_JOBS"][extra_name]
+        steps.append(_bk_job_step(extra_name, extra, spec, False, image_prefix))
+
+    for raw in cfg.get("steps", []):
         step: dict[str, Any] = {
             "label": raw["label"],
             "key": raw["key"],
@@ -628,7 +608,12 @@ def _bk_docker_publish_steps(spec: dict[str, Any]) -> list[dict[str, Any]]:
         if "concurrency" in raw:
             step["concurrency"] = raw["concurrency"]
             step["concurrency_group"] = raw["concurrency_group"]
-        step["agents"] = {"queue": _bk_docker_queue(raw["docker_queue"])}
+        if raw.get("docker_queue"):
+            step["agents"] = {"queue": _bk_docker_queue(raw["docker_queue"])}
+        else:
+            rc_env = spec["SIZES"][raw["size"]].get("buildkite_rc_env")
+            step["agents"] = _bk_k8s_agents(rc_env)
+            step["image"] = _bk_image(raw["image"], image_prefix)
         if raw.get("secrets"):
             step["secrets"] = list(raw["secrets"])
         if raw.get("retry"):
@@ -637,55 +622,31 @@ def _bk_docker_publish_steps(spec: dict[str, Any]) -> list[dict[str, Any]]:
             step["artifact_paths"] = list(raw["artifact_paths"])
         step["command"] = "set -euo pipefail\n" + raw["command"] + "\n"
         steps.append(step)
+
     return steps
 
 
-def _bk_sync_step(mode: str, image_prefix: str) -> dict[str, Any]:
-    if mode == "from-upstream":
-        step: dict[str, Any] = {
-            "label": ":arrows_counterclockwise: Sync upstream -> mirror (skip)",
-            "key": "sync-from-upstream",
-            "timeout_in_minutes": 15,
-            "concurrency": 1,
-            "concurrency_group": "skip/repo-sync",
-            "agents": _bk_k8s_agents("BUILDKITE_RC_SETUP"),
-            "image": _bk_image("skiplabs/skip:latest", image_prefix),
-            "retry": _bk_retry(),
-            "command": (
-                "set -euo pipefail\n"
-                "bin/ci_sync_repos.sh --mode from-upstream --repo skip\n"
-            ),
-        }
-        return step
-    return {
-        "label": ":arrows_counterclockwise: Sync mirror -> upstream (skip)",
-        "key": "sync-to-upstream",
-        "timeout_in_minutes": 15,
-        "concurrency": 1,
-        "concurrency_group": "skip/repo-sync",
-        "agents": _bk_k8s_agents("BUILDKITE_RC_SETUP"),
-        "image": _bk_image("skiplabs/skip:latest", image_prefix),
-        "secrets": ["UPSTREAM_SYNC_TOKEN"],
-        "retry": _bk_retry(),
-        "command": (
-            "set -euo pipefail\n"
-            "bin/ci_sync_repos.sh --mode to-upstream --repo skip\n"
-        ),
-    }
-
-
 def _bk_all_checks_step(
-    depends_on: list[str], message: str, image_prefix: str
+    depends_on: list[str],
+    message: str,
+    spec: dict[str, Any],
+    image_prefix: str,
 ) -> dict[str, Any]:
+    pipeline = spec.get("PIPELINE", {})
+    ac = pipeline.get("all_checks", {})
+    size_key = ac.get("size", "tiny")
+    rc_env = spec.get("SIZES", {}).get(size_key, {}).get("buildkite_rc_env")
+    default_img = ac.get("image") or pipeline["default_image"]
+
     step: dict[str, Any] = {
-        "label": ":white_check_mark: all-checks",
-        "key": "all-checks",
+        "label": ac.get("label", ":white_check_mark: all-checks"),
+        "key": ac.get("key", "all-checks"),
     }
     if depends_on:
         step["depends_on"] = list(depends_on)
-    step["agents"] = _bk_k8s_agents("BUILDKITE_RC_TINY")
-    step["image"] = _bk_image("skiplabs/skip:latest", image_prefix)
-    step["command"] = f"echo '{message}'"
+    step["agents"] = _bk_k8s_agents(rc_env)
+    step["image"] = _bk_image(default_img, image_prefix)
+    step["command"] = f"echo {shlex.quote(message)}"
     return step
 
 
@@ -697,6 +658,14 @@ def _bk_job_step(
     image_prefix: str,
 ) -> dict[str, Any]:
     sizes = spec["SIZES"]
+    workspace = spec.get("WORKSPACE", {})
+    producer = workspace.get("producer")
+    ws_archive = workspace.get(
+        "archive", ".buildkite-artifacts/workspace.tar.gz"
+    )
+    pipeline = spec.get("PIPELINE", {})
+    junit_dir = pipeline.get("test_results_buildkite_dir", "test-results")
+
     step: dict[str, Any] = {
         "label": job["label"],
         "key": key,
@@ -704,8 +673,8 @@ def _bk_job_step(
 
     deps = list(job.get("requires", []))
     use_candidate = bool(job.get("candidate_toolchain")) and candidate
-    if use_candidate and "compiler" not in deps:
-        deps.append("compiler")
+    if use_candidate and producer and producer not in deps:
+        deps.append(producer)
     if deps:
         step["depends_on"] = deps
 
@@ -714,11 +683,13 @@ def _bk_job_step(
 
     step["timeout_in_minutes"] = job["timeout_minutes"]
 
+    if "concurrency" in job:
+        step["concurrency"] = job["concurrency"]
+        step["concurrency_group"] = job["concurrency_group"]
+
     env_map: dict[str, str] = {k: str(v) for k, v in job.get("env", {}).items()}
-    if "buildkite_curl_image" in job:
-        env_map["CURL_IMAGE"] = _bk_image(
-            job["buildkite_curl_image"], image_prefix
-        )
+    for env_key, img_ref in job.get("buildkite_image_env", {}).items():
+        env_map[env_key] = _bk_image(img_ref, image_prefix)
 
     plugins: list[dict[str, Any]] | None = None
     if job.get("services"):
@@ -733,9 +704,12 @@ def _bk_job_step(
     if docker_queue:
         step["agents"] = {"queue": _bk_docker_queue(docker_queue)}
     else:
-        rc_env = sizes[job["size"]]["buildkite_rc_env"]
+        rc_env = sizes[job["size"]].get("buildkite_rc_env")
         step["agents"] = _bk_k8s_agents(rc_env)
         step["image"] = _bk_image(job["image"], image_prefix)
+
+    if job.get("secrets"):
+        step["secrets"] = list(job["secrets"])
 
     if plugins:
         step["plugins"] = plugins
@@ -745,7 +719,7 @@ def _bk_job_step(
     artifact_paths: list[str] = []
     abs_artifact_copies: list[tuple[str, str]] = []
     if job.get("produces_workspace"):
-        artifact_paths.append(".buildkite-artifacts/compiler-workspace.tar.gz")
+        artifact_paths.append(ws_archive)
     for art in job.get("artifacts", []):
         path = art["path"]
         if path.startswith("/"):
@@ -755,7 +729,7 @@ def _bk_job_step(
         else:
             artifact_paths.append(f"{path}/**/*")
     if job.get("test_results"):
-        artifact_paths.append("test-results/*.xml")
+        artifact_paths.append(f"{junit_dir}/*.xml")
     if artifact_paths:
         step["artifact_paths"] = artifact_paths
 
@@ -764,30 +738,22 @@ def _bk_job_step(
         cmd_lines.append("git submodule update --init --recursive --depth=1")
 
     if job.get("consumes_workspace") or use_candidate:
-        cmd_lines.append(
-            'buildkite-agent artifact download ".buildkite-artifacts/compiler-workspace.tar.gz" .'
-        )
-        cmd_lines.append(
-            "tar -xzf .buildkite-artifacts/compiler-workspace.tar.gz"
-        )
-    if use_candidate:
-        cmd_lines.append(
-            "bin/ci_install_candidate_toolchain.sh skiplang/compiler/stage0"
-        )
+        cmd_lines.append(f'buildkite-agent artifact download "{ws_archive}" .')
+        cmd_lines.append(f"tar -xzf {shlex.quote(ws_archive)}")
+    if use_candidate and workspace.get("candidate_install_command"):
+        cmd_lines.append(workspace["candidate_install_command"])
 
     if job.get("buildkite_junit_env"):
-        cmd_lines.append("mkdir -p test-results")
+        cmd_lines.append(f"mkdir -p {shlex.quote(junit_dir)}")
         for var, filename in job["buildkite_junit_env"].items():
-            cmd_lines.append(f'export {var}="$PWD/test-results/{filename}"')
+            cmd_lines.append(f'export {var}="$PWD/{junit_dir}/{filename}"')
 
     if abs_artifact_copies:
-        trap_cmds = []
-        for src, dst in abs_artifact_copies:
-            trap_cmds.append(
-                f'if [ -d "{src}" ]; then mkdir -p "{dst}"; cp -a "{src}/." "{dst}/"; fi'
-            )
-        joined = "; ".join(trap_cmds)
-        cmd_lines.append(f"trap '{joined}' EXIT")
+        trap_cmds = [
+            f'if [ -d "{src}" ]; then mkdir -p "{dst}"; cp -a "{src}/." "{dst}/"; fi'
+            for src, dst in abs_artifact_copies
+        ]
+        cmd_lines.append(f"trap '{'; '.join(trap_cmds)}' EXIT")
 
     inner_cmds = [
         s.get("buildkite_command", s["command"]).rstrip("\n")
@@ -800,14 +766,12 @@ def _bk_job_step(
             f"-e {shlex.quote(f'{k}={v}')}" for k, v in env_map.items()
         )
         inner_body = "\n".join(inner_cmds)
-        # Clean up container-created build dirs on exit so root-owned files are
-        # never left behind on a reused Docker host agent.
-        wrapped = (
-            "set -euo pipefail\n"
-            'trap \'rm -rf "$PWD/build" "$PWD/node_modules" "$PWD/skipruntime-ts/node_modules" '
-            '"$PWD/skipruntime-ts/tests/native_addon_unreleased/build"\' EXIT\n'
-            + inner_body
-        )
+        cleanup_paths = job.get("docker_cleanup_paths", [])
+        trap_line = ""
+        if cleanup_paths:
+            rm_targets = " ".join(f'"$PWD/{p}"' for p in cleanup_paths)
+            trap_line = f"trap 'rm -rf {rm_targets}' EXIT\n"
+        wrapped = f"set -euo pipefail\n{trap_line}{inner_body}"
         cmd_lines.append(
             f"docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "
             f'-v "$PWD:$PWD" -w "$PWD" {env_flags} {shlex.quote(run_img)} '
@@ -817,11 +781,12 @@ def _bk_job_step(
         cmd_lines.extend(inner_cmds)
 
     if job.get("produces_workspace"):
-        cmd_lines.append("mkdir -p .buildkite-artifacts")
+        archive_parent = str(Path(ws_archive).parent)
+        cmd_lines.append(f"mkdir -p {shlex.quote(archive_parent)}")
         cmd_lines.append("shopt -s nullglob")
-        tar_paths = " \\\n  ".join(spec["COMPILER_WORKSPACE_PATHS"])
+        tar_paths = " \\\n  ".join(workspace.get("paths", []))
         cmd_lines.append(
-            f"tar -czf .buildkite-artifacts/compiler-workspace.tar.gz \\\n  {tar_paths}"
+            f"tar -czf {shlex.quote(ws_archive)} \\\n  {tar_paths}"
         )
 
     step["command"] = "\n".join(cmd_lines) + "\n"
@@ -837,68 +802,120 @@ def _bk_pkg_step(
     image_prefix: str,
 ) -> dict[str, Any]:
     sizes = spec["SIZES"]
-    tpl_key = "skip-package-tests" if mode == "tests" else "skip-package-build"
-    tpl = spec["JOBS"][tpl_key]
-    override = (
-        tpl.get("overrides", {}).get(pkg_dir, {}) if mode == "tests" else {}
+    workspace = spec.get("WORKSPACE", {})
+    producer = workspace.get("producer")
+    ws_archive = workspace.get(
+        "archive", ".buildkite-artifacts/workspace.tar.gz"
     )
+    pipeline = spec.get("PIPELINE", {})
+    junit_dir = pipeline.get("test_results_buildkite_dir", "test-results")
+
+    tpl = spec["PACKAGE_MODES"][mode]
+    override = tpl.get("overrides", {}).get(pkg_dir, {})
 
     candidate_compiler = bool(override.get("candidate_compiler"))
-    use_candidate = (not candidate_compiler) and candidate
+    use_candidate = (
+        (not candidate_compiler)
+        and candidate
+        and bool(tpl.get("candidate_toolchain"))
+    )
     size = override.get("size", tpl["size"])
     timeout = override.get("timeout_minutes", tpl["timeout_minutes"])
     test_jobs = override.get("test_jobs", tpl.get("default_test_jobs", 2))
 
-    label = (
-        f":package: {pkg_name}"
-        if mode == "tests"
-        else f":package: {pkg_name} (build)"
+    label = tpl.get("label_template", "{name}").format(
+        name=pkg_name, dir=pkg_dir, mode=mode
     )
     step: dict[str, Any] = {"label": label, "key": pkg_name}
 
-    if candidate_compiler or use_candidate:
-        step["depends_on"] = ["compiler"]
+    if (candidate_compiler or use_candidate) and producer:
+        step["depends_on"] = [producer]
 
     step["timeout_in_minutes"] = timeout
-    step["agents"] = _bk_k8s_agents(sizes[size]["buildkite_rc_env"])
+    step["agents"] = _bk_k8s_agents(sizes[size].get("buildkite_rc_env"))
     step["image"] = _bk_image(tpl["image"], image_prefix)
     step["retry"] = _bk_retry()
 
-    if mode == "tests":
-        step["artifact_paths"] = ["test-results/*.xml"]
+    if tpl.get("test_results"):
+        step["artifact_paths"] = [f"{junit_dir}/*.xml"]
 
-    cmd_lines = [
-        "set -euo pipefail",
-        "git submodule update --init --recursive --depth=1",
-    ]
+    cmd_lines = ["set -euo pipefail"]
+    if tpl.get("submodules"):
+        cmd_lines.append("git submodule update --init --recursive --depth=1")
     if candidate_compiler or use_candidate:
-        cmd_lines.append(
-            'buildkite-agent artifact download ".buildkite-artifacts/compiler-workspace.tar.gz" .'
-        )
-        cmd_lines.append(
-            "tar -xzf .buildkite-artifacts/compiler-workspace.tar.gz"
-        )
-    if use_candidate:
-        cmd_lines.append(
-            "bin/ci_install_candidate_toolchain.sh skiplang/compiler/stage0"
-        )
+        cmd_lines.append(f'buildkite-agent artifact download "{ws_archive}" .')
+        cmd_lines.append(f"tar -xzf {shlex.quote(ws_archive)}")
+    if use_candidate and workspace.get("candidate_install_command"):
+        cmd_lines.append(workspace["candidate_install_command"])
 
-    if mode == "tests":
-        cc_flag = " --candidate-compiler" if candidate_compiler else ""
-        cmd_lines.append(
-            f"bin/ci_package.sh test {shlex.quote(pkg_dir)} "
-            f"--jobs {test_jobs}{cc_flag} --junit-dir test-results"
+    cc_flag = (
+        tpl.get("candidate_compiler_flag", "") if candidate_compiler else ""
+    )
+    cmd_lines.append(
+        tpl["buildkite_command"].format(
+            dir=pkg_dir,
+            dir_q=shlex.quote(pkg_dir),
+            name=pkg_name,
+            test_jobs=test_jobs,
+            candidate_compiler_flag=cc_flag,
+            junit_dir=shlex.quote(junit_dir),
         )
-    else:
-        cmd_lines.append(f"bin/ci_package.sh build {shlex.quote(pkg_dir)}")
+    )
 
     step["command"] = "\n".join(cmd_lines) + "\n"
     return step
 
 
+def _ensure_head_parent(repo_root: Path) -> bool:
+    has_parent = (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD~1"],
+            cwd=repo_root,
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+    if has_parent:
+        return True
+    shallow = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+    )
+    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            text=True,
+            capture_output=True,
+        )
+        target_ref = (
+            head_sha.stdout.strip()
+            if head_sha.returncode == 0 and head_sha.stdout.strip()
+            else "HEAD"
+        )
+        subprocess.run(
+            ["git", "fetch", "--no-tags", "--depth=2", "origin", target_ref],
+            cwd=repo_root,
+            capture_output=True,
+        )
+        return (
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD~1"],
+                cwd=repo_root,
+                capture_output=True,
+            ).returncode
+            == 0
+        )
+    return False
+
+
 def render_buildkite(
-    spec: dict[str, Any], base_override: str | None = None
+    spec: dict[str, Any], repo_root: Path, base_override: str | None = None
 ) -> str:
+    pipeline = spec.get("PIPELINE", {})
+    ac = pipeline.get("all_checks", {})
     image_prefix = os.environ.get("CI_IMAGE_PREFIX", "")
     runtype = os.environ.get("_PIPELINE_RUNTYPE", "")
     source = os.environ.get("BUILDKITE_SOURCE", "")
@@ -906,100 +923,64 @@ def render_buildkite(
     if not branch:
         proc = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=REPO_ROOT,
+            cwd=repo_root,
             text=True,
             capture_output=True,
         )
         branch = proc.stdout.strip() if proc.returncode == 0 else ""
 
-    if runtype == "sync":
-        return dump_yaml(
-            {"steps": [_bk_sync_step("from-upstream", image_prefix)]}
-        )
-    if runtype == "docker-publish":
-        return dump_yaml({"steps": _bk_docker_publish_steps(spec)})
     if runtype:
-        raise ValueError(f"Unknown _PIPELINE_RUNTYPE: {runtype}")
+        steps = _bk_named_pipeline_steps(runtype, spec, image_prefix)
+        return dump_yaml({"steps": steps})
 
     select_base = base_override or os.environ.get("CI_SELECT_BASE") or None
 
-    # On pushes to main, PR CI already validated the merge candidate. Check
-    # HEAD~1..HEAD for Docker image publish triggers, and sync main to upstream
-    # (unless this build itself came from the scheduled sync).
-    if branch == "main" and not select_base:
+    main_cfg = pipeline.get("main_push")
+    if (
+        main_cfg
+        and branch == main_cfg.get("branch", "main")
+        and not select_base
+    ):
         steps: list[dict[str, Any]] = []
         main_keys: list[str] = []
-        has_parent = (
-            subprocess.run(
-                ["git", "rev-parse", "--verify", "HEAD~1"],
-                cwd=REPO_ROOT,
-                capture_output=True,
-            ).returncode
-            == 0
-        )
-        if not has_parent:
-            shallow = subprocess.run(
-                ["git", "rev-parse", "--is-shallow-repository"],
-                cwd=REPO_ROOT,
-                text=True,
-                capture_output=True,
-            )
-            if shallow.returncode == 0 and shallow.stdout.strip() == "true":
-                head_sha = subprocess.run(
-                    ["git", "rev-parse", "HEAD"],
-                    cwd=REPO_ROOT,
-                    text=True,
-                    capture_output=True,
+        if main_cfg.get("extra_pipelines") and _ensure_head_parent(repo_root):
+            main_sel = run_selector(spec, repo_root, "buildkite", base="HEAD~1")
+            for ep in main_cfg["extra_pipelines"]:
+                if ep["trigger_extra_job"] in main_sel["extra_jobs"]:
+                    steps.extend(
+                        _bk_named_pipeline_steps(
+                            ep["pipeline"], spec, image_prefix
+                        )
+                    )
+                    if ep.get("gate_key"):
+                        main_keys.append(ep["gate_key"])
+        skip_sources = set(main_cfg.get("skip_post_merge_sources", []))
+        if source not in skip_sources:
+            for extra_name in main_cfg.get("post_merge_extra_jobs", []):
+                extra = spec["EXTRA_JOBS"][extra_name]
+                steps.append(
+                    _bk_job_step(extra_name, extra, spec, False, image_prefix)
                 )
-                target_ref = (
-                    head_sha.stdout.strip()
-                    if head_sha.returncode == 0 and head_sha.stdout.strip()
-                    else "HEAD"
-                )
-                subprocess.run(
-                    [
-                        "git",
-                        "fetch",
-                        "--no-tags",
-                        "--depth=2",
-                        "origin",
-                        target_ref,
-                    ],
-                    cwd=REPO_ROOT,
-                    capture_output=True,
-                )
-                has_parent = (
-                    subprocess.run(
-                        ["git", "rev-parse", "--verify", "HEAD~1"],
-                        cwd=REPO_ROOT,
-                        capture_output=True,
-                    ).returncode
-                    == 0
-                )
-        if has_parent:
-            main_sel = run_selector("buildkite", base="HEAD~1")
-            if "docker-publish" in main_sel["extra_jobs"]:
-                steps.extend(_bk_docker_publish_steps(spec))
-                main_keys.append("docker-publish-merge")
-        if source != "schedule":
-            steps.append(_bk_sync_step("to-upstream", image_prefix))
-            main_keys.append("sync-to-upstream")
+                main_keys.append(extra_name)
         steps.append(
             _bk_all_checks_step(
-                main_keys, "All main checks completed", image_prefix
+                main_keys,
+                ac.get("main_message", "All main checks completed"),
+                spec,
+                image_prefix,
             )
         )
         return dump_yaml({"steps": steps})
 
-    selection = run_selector("buildkite", base=select_base)
+    selection = run_selector(spec, repo_root, "buildkite", base=select_base)
     candidate = selection["candidate"]
     steps = []
     keys: list[str] = []
 
     for job_name in selection["jobs"]:
         job = spec["JOBS"].get(job_name)
-        if not job or job.get("template"):
-            raise ValueError(f"Unknown job from ci_select_jobs.sh: {job_name}")
+        if not job:
+            raise ValueError(f"Unknown job from selector: {job_name}")
         steps.append(_bk_job_step(job_name, job, spec, candidate, image_prefix))
         keys.append(job_name)
 
@@ -1009,18 +990,26 @@ def render_buildkite(
         )
         keys.append(pkg_name)
 
+    main_only_triggers = {
+        ep["trigger_extra_job"]
+        for ep in (main_cfg or {}).get("extra_pipelines", [])
+    }
     for extra_name in selection["extra_jobs"]:
-        if extra_name == "docker-publish":
-            # Only runs on main or via _PIPELINE_RUNTYPE=docker-publish.
+        if extra_name in main_only_triggers:
             continue
-        extra = spec["EXTRA_JOBS"].get(extra_name)
+        extra = spec.get("EXTRA_JOBS", {}).get(extra_name)
         if not extra:
             raise ValueError(f"Unknown extra job: {extra_name}")
         steps.append(_bk_job_step(extra_name, extra, spec, False, image_prefix))
         keys.append(extra_name)
 
     steps.append(
-        _bk_all_checks_step(keys, "All CI checks passed", image_prefix)
+        _bk_all_checks_step(
+            keys,
+            ac.get("pr_message", "All CI checks passed"),
+            spec,
+            image_prefix,
+        )
     )
     return dump_yaml({"steps": steps})
 
@@ -1030,28 +1019,54 @@ def render_buildkite(
 # ---------------------------------------------------------------------------
 
 
-def list_skiplabs_images(spec: dict[str, Any]) -> list[str]:
+def list_images(
+    spec: dict[str, Any], repo_root: Path, org_prefix: str | None = None
+) -> list[str]:
+    prefix = (
+        org_prefix
+        if org_prefix is not None
+        else spec.get("PIPELINE", {}).get("image_org_prefix", "")
+    )
     images: set[str] = set()
-    for section in ("JOBS", "EXTRA_JOBS", "SERVICES"):
+
+    def record(img: str) -> None:
+        if not img:
+            return
+        if prefix:
+            if img.startswith(prefix):
+                images.add(img[len(prefix) :].split(":", 1)[0])
+        else:
+            images.add(img.split(":", 1)[0])
+
+    default_img = spec.get("PIPELINE", {}).get("default_image", "")
+    record(default_img)
+    for section in ("JOBS", "PACKAGE_MODES", "EXTRA_JOBS", "SERVICES"):
         for entry in spec.get(section, {}).values():
-            img = entry.get("image", "")
-            if img.startswith("skiplabs/"):
-                images.add(img.split("/", 1)[1].split(":", 1)[0])
-    # Also include the static bootstrap image from .buildkite/pipeline.yml.
-    bk_pipe = REPO_ROOT / ".buildkite/pipeline.yml"
-    if bk_pipe.is_file():
-        for line in bk_pipe.read_text().splitlines():
-            if line.lstrip().startswith("#"):
-                continue
-            for match in re.finditer(r"skiplabs/([a-z0-9-]+):", line):
-                images.add(match.group(1))
+            record(entry.get("image", ""))
+    for pipe in spec.get("NAMED_PIPELINES", {}).values():
+        for step in pipe.get("steps", []):
+            record(step.get("image", ""))
+
+    bootstrap_rel = spec.get("PIPELINE", {}).get("buildkite_bootstrap")
+    if bootstrap_rel and prefix:
+        bootstrap = repo_root / bootstrap_rel
+        if bootstrap.is_file():
+            pat = re.compile(re.escape(prefix) + r"([a-z0-9._-]+):")
+            for line in bootstrap.read_text().splitlines():
+                if line.lstrip().startswith("#"):
+                    continue
+                for match in pat.finditer(line):
+                    images.add(match.group(1))
     return sorted(images)
 
 
-def diff_spec_jobs(base_ref: str) -> list[str]:
+def diff_spec_jobs(
+    base_ref: str, spec_path: Path, repo_root: Path
+) -> list[str]:
+    spec_rel = spec_path.resolve().relative_to(repo_root.resolve()).as_posix()
     proc = subprocess.run(
-        ["git", "show", f"{base_ref}:ci/spec.py"],
-        cwd=REPO_ROOT,
+        ["git", "show", f"{base_ref}:{spec_rel}"],
+        cwd=repo_root,
         text=True,
         capture_output=True,
     )
@@ -1059,43 +1074,50 @@ def diff_spec_jobs(base_ref: str) -> list[str]:
         return ["*"]
 
     head_proc = subprocess.run(
-        ["git", "show", "HEAD:ci/spec.py"],
-        cwd=REPO_ROOT,
+        ["git", "show", f"HEAD:{spec_rel}"],
+        cwd=repo_root,
         text=True,
         capture_output=True,
     )
     try:
-        old = load_spec_source(proc.stdout, f"{base_ref}:ci/spec.py")
+        old = load_spec_source(proc.stdout, f"{base_ref}:{spec_rel}")
         if head_proc.returncode == 0:
-            new = load_spec_source(head_proc.stdout, "HEAD:ci/spec.py")
+            new = load_spec_source(head_proc.stdout, f"HEAD:{spec_rel}")
         else:
-            new = load_spec()
+            new = load_spec(spec_path)
     except Exception:
         return ["*"]
 
-    # Any change to top-level keys outside JOBS/EXTRA_JOBS/SERVICES/
-    # COMPILER_WORKSPACE_PATHS/DOCKER_PUBLISH_STEPS triggers everything.
     known_granular = {
         "JOBS",
+        "PACKAGE_MODES",
         "EXTRA_JOBS",
         "SERVICES",
-        "COMPILER_WORKSPACE_PATHS",
-        "DOCKER_PUBLISH_STEPS",
+        "CACHES",
+        "WORKSPACE",
+        "NAMED_PIPELINES",
     }
-    if (set(old.keys()) | set(new.keys())) - known_granular:
-        for k in (set(old.keys()) | set(new.keys())) - known_granular:
-            if old.get(k) != new.get(k):
-                return ["*"]
+    for k in (set(old.keys()) | set(new.keys())) - known_granular:
+        if old.get(k) != new.get(k):
+            return ["*"]
 
     changed: set[str] = set()
 
-    if old.get("COMPILER_WORKSPACE_PATHS") != new.get(
-        "COMPILER_WORKSPACE_PATHS"
-    ):
-        changed.update(
-            {"compiler", "compiler-tests", "backend-regressions", "skargo"}
-        )
+    # Workspace changes affect its producer, explicit consumers, and any
+    # package-mode override that consumes the workspace (candidate_compiler).
+    if old.get("WORKSPACE") != new.get("WORKSPACE"):
+        ws = new.get("WORKSPACE", {})
+        if ws.get("producer"):
+            changed.add(ws["producer"])
+        for job_name, job in new.get("JOBS", {}).items():
+            if job.get("produces_workspace") or job.get("consumes_workspace"):
+                changed.add(job_name)
+        for tpl in new.get("PACKAGE_MODES", {}).values():
+            for pkg_dir, ovr in tpl.get("overrides", {}).items():
+                if ovr.get("candidate_compiler"):
+                    changed.add(Path(pkg_dir).name)
 
+    # Service changes affect only jobs declaring that service.
     old_svcs = old.get("SERVICES", {})
     new_svcs = new.get("SERVICES", {})
     changed_svcs = {
@@ -1108,21 +1130,49 @@ def diff_spec_jobs(base_ref: str) -> list[str]:
             if changed_svcs & set(job.get("services", [])):
                 changed.add(job_name)
 
+    # Cache changes affect only jobs declaring that cache.
+    old_caches = old.get("CACHES", {})
+    new_caches = new.get("CACHES", {})
+    changed_caches = {
+        c
+        for c in set(old_caches) | set(new_caches)
+        if old_caches.get(c) != new_caches.get(c)
+    }
+    if changed_caches:
+        for job_name, job in new.get("JOBS", {}).items():
+            if changed_caches & set(job.get("caches", [])):
+                changed.add(job_name)
+
+    # Core job changes.
     old_jobs = old.get("JOBS", {})
     new_jobs = new.get("JOBS", {})
     for job_name in set(old_jobs) | set(new_jobs):
         if old_jobs.get(job_name) != new_jobs.get(job_name):
             changed.add(job_name)
 
+    # Package mode template changes emit their logical template job name.
+    old_modes = old.get("PACKAGE_MODES", {})
+    new_modes = new.get("PACKAGE_MODES", {})
+    for mode in set(old_modes) | set(new_modes):
+        if old_modes.get(mode) != new_modes.get(mode):
+            tpl = new_modes.get(mode) or old_modes.get(mode) or {}
+            changed.add(tpl.get("job", mode))
+
+    # Extra job changes.
     old_extra = old.get("EXTRA_JOBS", {})
     new_extra = new.get("EXTRA_JOBS", {})
     for extra_name in set(old_extra) | set(new_extra):
         if old_extra.get(extra_name) != new_extra.get(extra_name):
             changed.add(f"extra:{extra_name}")
 
-    if old.get("DOCKER_PUBLISH_STEPS") != new.get("DOCKER_PUBLISH_STEPS"):
-        changed.add("extra:check-ci-images")
-        changed.add("extra:docker-publish")
+    # Named pipeline changes emit their declared diff_extra_jobs (if any).
+    old_named = old.get("NAMED_PIPELINES", {})
+    new_named = new.get("NAMED_PIPELINES", {})
+    for pname in set(old_named) | set(new_named):
+        if old_named.get(pname) != new_named.get(pname):
+            pipe = new_named.get(pname) or old_named.get(pname) or {}
+            for ej in pipe.get("diff_extra_jobs", []):
+                changed.add(f"extra:{ej}")
 
     return sorted(changed)
 
@@ -1134,27 +1184,42 @@ def main() -> int:
     group.add_argument("--list-images", action="store_true")
     group.add_argument("--diff-jobs", metavar="BASE")
     parser.add_argument(
+        "--spec",
+        default=None,
+        help=f"Path to CI spec file (default: <repo>/{DEFAULT_SPEC_REL})",
+    )
+    parser.add_argument(
+        "--prefix",
+        default=None,
+        help="Optional image org prefix filter for --list-images",
+    )
+    parser.add_argument(
         "--base", help="Explicit git base ref for job selection"
     )
     args = parser.parse_args()
 
+    repo_root = Path(__file__).resolve().parent.parent
+    spec_path = (
+        Path(args.spec).resolve() if args.spec else repo_root / DEFAULT_SPEC_REL
+    )
+
     if args.diff_jobs:
-        for item in diff_spec_jobs(args.diff_jobs):
+        for item in diff_spec_jobs(args.diff_jobs, spec_path, repo_root):
             print(item)
         return 0
 
-    spec = load_spec()
+    spec = load_spec(spec_path)
     if args.list_images:
-        for img in list_skiplabs_images(spec):
+        for img in list_images(spec, repo_root, org_prefix=args.prefix):
             print(img)
         return 0
 
     if args.target == "circleci":
-        sel = run_selector("circleci", base=args.base)
-        sys.stdout.write(render_circleci(spec, sel))
+        sel = run_selector(spec, repo_root, "circleci", base=args.base)
+        sys.stdout.write(render_circleci(spec, sel, repo_root))
         return 0
 
-    sys.stdout.write(render_buildkite(spec, base_override=args.base))
+    sys.stdout.write(render_buildkite(spec, repo_root, base_override=args.base))
     return 0
 
 
