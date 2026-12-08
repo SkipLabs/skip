@@ -1918,16 +1918,8 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
   }
 
   fun isAccessModifier(tree: ParseTree): Bool {
-    if (!tree.isToken()) {
-      false
-    } else {
-      tree.getTokenKind() match {
-      | TokenKind.PRIVATE()
-      | TokenKind.PROTECTED() ->
-        true
-      | _ -> false
-      }
-    }
+    tree.isToken() &&
+      tree.getTokenKind() is (TokenKind.PRIVATE() | TokenKind.PROTECTED())
   }
 
   fun accessOfModifier(tree: ParseTree): SkipAst.Visibility {

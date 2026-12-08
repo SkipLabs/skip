@@ -232,12 +232,7 @@ mutable class .LowerCoroutine{
 
   // Should we treat this instruction as a safepoint?
   protected readonly fun isSafepoint(instr: Instr): Bool {
-    instr match {
-    | Suspend _
-    | Yield _ ->
-      true
-    | _ -> false
-    }
+    instr is (Suspend _ | Yield _)
   }
 
   protected readonly fun createSafepointBlock(): mutable CoroutineBlock {

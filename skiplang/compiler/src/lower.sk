@@ -745,16 +745,14 @@ mutable class .Lower{
           // a vtable.
           if (
             uniqueSuccessors.all(s ->
-              optinfo.getInstr(s.args[i]) match {
-              | ConstantBool _
-              | ConstantFloat _
-              | ConstantImage _
-              | ConstantInt _
-              | ConstantString _
-              | ConstantStruct _ ->
-                true
-              | _ -> false
-              }
+              optinfo.getInstr(s.args[i]) is (
+                ConstantBool _
+                | ConstantFloat _
+                | ConstantImage _
+                | ConstantInt _
+                | ConstantString _
+                | ConstantStruct _
+              )
             )
           ) {
             needToLoad.push(i)

@@ -1028,13 +1028,11 @@ class ClosureLazyGFun{
 }
 
 private fun hasTrackedBodyIdentity(lazy: LazyGFun): Bool {
-  lazy match {
-  | DefLazyGFun _
-  | AsyncCoroutineLazyGFun{bodyProvider => DefLazyGFun _}
-  | ClosureLazyGFun _ ->
-    true
-  | _ -> false
-  }
+  lazy is (
+    DefLazyGFun _
+    | AsyncCoroutineLazyGFun{bodyProvider => DefLazyGFun _}
+    | ClosureLazyGFun _
+  )
 }
 
 class LazyGFunKey(value: LazyGFun) extends SKStore.Key {
@@ -2510,7 +2508,7 @@ class Converter private (
       // final too, so accept both. The user-facing check now lives in naming
       // (check_class_rules); this stays as a defensive back-end guard.
       pos.invariant(
-        (kind is KClass _ || kind is KValue _) && extends_.isEmpty(),
+        kind is (KClass _ | KValue _) && extends_.isEmpty(),
         `@cpp_export classes must be final and may not extend any base classes`,
       )
     };
