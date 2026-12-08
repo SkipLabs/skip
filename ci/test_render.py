@@ -353,44 +353,63 @@ def test_diff_jobs_granularity() -> None:
             env=env,
         )
 
-        # 1. Editing one job returns only that job
+        def commit_spec(contents: str, msg: str) -> list[str]:
+            subprocess.run(
+                ["git", "checkout", "-q", "-B", "case", "main"],
+                cwd=tmp_path,
+                check=True,
+                env=env,
+            )
+            (tmp_path / "ci/spec.py").write_text(contents)
+            subprocess.run(
+                ["git", "commit", "-q", "-am", msg],
+                cwd=tmp_path,
+                check=True,
+                env=env,
+            )
+            return subprocess.check_output(
+                [sys.executable, "ci/render.py", "--diff-jobs", "main"],
+                cwd=tmp_path,
+                text=True,
+            ).splitlines()
+
+        # 1. Editing one job returns only that job (and ignores dirty worktree)
         edited = spec_src.replace(
             '"timeout_minutes": 45,', '"timeout_minutes": 50,', 1
         )
         assert edited != spec_src
-        (tmp_path / "ci/spec.py").write_text(edited)
-        out = subprocess.check_output(
+        out = commit_spec(edited, "edit backend-regressions")
+        assert out == ["backend-regressions"], out
+        (tmp_path / "ci/spec.py").write_text("NOT_COMMITTED = 1\n")
+        out_dirty = subprocess.check_output(
             [sys.executable, "ci/render.py", "--diff-jobs", "main"],
             cwd=tmp_path,
             text=True,
         ).splitlines()
-        assert out == ["backend-regressions"], out
+        assert out_dirty == ["backend-regressions"], out_dirty
+        subprocess.run(
+            ["git", "checkout", "--", "ci/spec.py"],
+            cwd=tmp_path,
+            check=True,
+            env=env,
+        )
 
         # 2. Editing a service returns only jobs that use that service
         edited_svc = spec_src.replace(
             "cimg/postgres:17.0", "cimg/postgres:17.1", 1
         )
         assert edited_svc != spec_src
-        (tmp_path / "ci/spec.py").write_text(edited_svc)
-        out = subprocess.check_output(
-            [sys.executable, "ci/render.py", "--diff-jobs", "main"],
-            cwd=tmp_path,
-            text=True,
-        ).splitlines()
-        assert out == ["skipruntime", "skipruntime-bun"], out
+        assert commit_spec(edited_svc, "edit postgres") == [
+            "skipruntime",
+            "skipruntime-bun",
+        ]
 
         # 3. Editing SIZES returns wildcard `*`
         edited_sizes = spec_src.replace(
             '"small": {"circleci": "small"', '"small": {"circleci": "medium"', 1
         )
         assert edited_sizes != spec_src
-        (tmp_path / "ci/spec.py").write_text(edited_sizes)
-        out = subprocess.check_output(
-            [sys.executable, "ci/render.py", "--diff-jobs", "main"],
-            cwd=tmp_path,
-            text=True,
-        ).splitlines()
-        assert out == ["*"], out
+        assert commit_spec(edited_sizes, "edit SIZES") == ["*"]
 
 
 def test_yaml_serializer_edge_cases() -> None:

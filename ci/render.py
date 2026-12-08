@@ -945,6 +945,17 @@ def render_buildkite(
                 capture_output=True,
             )
             if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+                head_sha = subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=REPO_ROOT,
+                    text=True,
+                    capture_output=True,
+                )
+                target_ref = (
+                    head_sha.stdout.strip()
+                    if head_sha.returncode == 0 and head_sha.stdout.strip()
+                    else "HEAD"
+                )
                 subprocess.run(
                     [
                         "git",
@@ -952,7 +963,7 @@ def render_buildkite(
                         "--no-tags",
                         "--depth=2",
                         "origin",
-                        "HEAD",
+                        target_ref,
                     ],
                     cwd=REPO_ROOT,
                     capture_output=True,
@@ -1029,10 +1040,11 @@ def list_skiplabs_images(spec: dict[str, Any]) -> list[str]:
     # Also include the static bootstrap image from .buildkite/pipeline.yml.
     bk_pipe = REPO_ROOT / ".buildkite/pipeline.yml"
     if bk_pipe.is_file():
-        for match in re.finditer(
-            r"skiplabs/([a-z0-9-]+):", bk_pipe.read_text()
-        ):
-            images.add(match.group(1))
+        for line in bk_pipe.read_text().splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            for match in re.finditer(r"skiplabs/([a-z0-9-]+):", line):
+                images.add(match.group(1))
     return sorted(images)
 
 
@@ -1046,9 +1058,18 @@ def diff_spec_jobs(base_ref: str) -> list[str]:
     if proc.returncode != 0:
         return ["*"]
 
+    head_proc = subprocess.run(
+        ["git", "show", "HEAD:ci/spec.py"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+    )
     try:
         old = load_spec_source(proc.stdout, f"{base_ref}:ci/spec.py")
-        new = load_spec()
+        if head_proc.returncode == 0:
+            new = load_spec_source(head_proc.stdout, "HEAD:ci/spec.py")
+        else:
+            new = load_spec()
     except Exception:
         return ["*"]
 
