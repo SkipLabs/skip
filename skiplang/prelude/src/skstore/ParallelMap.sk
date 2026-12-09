@@ -363,8 +363,8 @@ class ParallelMapper(
   }
 
   fun ==(other: Mapper<Key, File>): Bool {
-    Unsafe.maybeCast(other, ParallelMapper) match {
-    | Some(o) ->
+    other match {
+    | o @ ParallelMapper _ ->
       this.workers == o.workers &&
         native_eq(this.lambda, o.lambda) == 0 &&
         native_eq(this.select, o.select) == 0 &&

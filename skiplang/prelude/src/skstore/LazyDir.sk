@@ -24,7 +24,7 @@ base class LazyComputed<F> extends LazyResult<F>
 extension class LDefined extends LazyComputed<F>
 extension class LAbsent extends LazyComputed<F>
 
-base class LazyCompute<K: frozen, F: frozen> uses Unsafe.Downcastable, Equality{
+open base class LazyCompute<K: frozen, F: frozen> uses Equality {
   fun compute(mutable Context, DirName, K): ?Array<F>;
 }
 
@@ -36,8 +36,8 @@ class LambdaLazyCompute<K: frozen, F: frozen>(
   }
 
   fun ==(other: LazyCompute<K, F>): Bool {
-    Unsafe.maybeCast(other, LambdaLazyCompute<K, F>) match {
-    | Some(o) -> native_eq(this.lambda, o.lambda) == 0
+    other match {
+    | o @ LambdaLazyCompute<K, F> _ -> native_eq(this.lambda, o.lambda) == 0
     | _ -> false
     }
   }

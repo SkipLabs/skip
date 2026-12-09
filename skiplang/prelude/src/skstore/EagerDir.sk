@@ -79,7 +79,7 @@ mutable class Writer{
 /* The class handed a function used by apply. */
 /*****************************************************************************/
 
-base class Mapper<K: frozen, F: frozen> uses Unsafe.Downcastable, Equality {
+open base class Mapper<K: frozen, F: frozen> uses Equality {
   fun map(mutable Context, mutable Writer, K, mutable Iterator<F>): void;
 
   // Mappers that collect their own temporary work may opt out of the
@@ -138,8 +138,8 @@ class LambdaMapper<K: frozen, F: frozen>(
   }
 
   fun ==(other: Mapper<K, F>): Bool {
-    Unsafe.maybeCast(other, LambdaMapper<K, F>) match {
-    | Some(o) ->
+    other match {
+    | o @ LambdaMapper<K, F> _ ->
       this.collect == o.collect && native_eq(this.lambda, o.lambda) == 0
     | _ -> false
     }
@@ -279,7 +279,7 @@ class Reducer<K: Orderable, F: frozen>{
   }
 }
 
-base class IReducer<F: frozen> uses Unsafe.Downcastable, Equality {
+open base class IReducer<F: frozen> uses Equality {
   fun init(mutable Iterator<F>): Array<F>;
   fun update(Array<F>, Array<F>, Array<F>): ?Array<F>;
 
@@ -676,18 +676,14 @@ class DataMap<K: Orderable> private {
 class FixedDataMap<K: Orderable, F: frozen>{
   data: FixedData<K, Array<F>>,
   tombs: FixedDir<K, Path>,
-} uses Unsafe.Downcastable {
+} {
   private static fun fixedDataFactory(): Concrete<
     FixedDataFactory<K, Array<F>>,
   > {
-    // Does not work as expected if types are not explicitly given
-    Unsafe.unsafeSpecializeFactory<
-      FixedDataMap<K, F>,
-      FixedDataMap<Key, File>,
-      FixedDataFactory<K, Array<F>>,
-      CompactFixedDir,
-      FixedDir<K, Array<F>>,
-    >(static, FixedDataMap, CompactFixedDir, FixedDir<K, Array<F>>)
+    (CompactFixedDir : Concrete<FixedDataFactory<Key, Array<File>>>) match {
+    | c @ Concrete<FixedDataFactory<K, Array<F>>> _ -> c
+    | _ -> FixedDir<K, Array<F>>
+    }
   }
 
   static fun create(
@@ -1546,8 +1542,8 @@ base class EagerDir protected {
     acc: mutable Vector<FixedRow<Key, Array<File>>>,
     rangeOpt: ?KeyRange<Key>,
   ): void {
-    if (f is ParallelMapper _) {
-      parallel = Unsafe.cast(f, ParallelMapper);
+    f match {
+    | parallel @ ParallelMapper _ ->
       // Keep nonworker rows on the ordinary streaming iterator. Looking up
       // each unchanged state key again would turn this pass into O(n log n).
       parallel.serial.each(serial -> {
@@ -1590,7 +1586,7 @@ base class EagerDir protected {
         if (batch.isEmpty()) break void;
         batchKeys = batch.toArray();
         evaluateBatch = (context: mutable Context) ~> {
-          prepared = Unsafe.cast(f, ParallelMapper).prepare(
+          prepared = parallel.prepare(
             context,
             parent,
             batchKeys,
@@ -1622,7 +1618,8 @@ base class EagerDir protected {
         acc.extend(rows);
         oldVec.extend(infos);
       };
-      return void;
+      return void
+    | _ -> void
     };
 
     last: ?Boundary<Key> = rangeOpt.map(range -> Inclusive(range.start));
@@ -3238,7 +3235,7 @@ base class EagerDir protected {
         };
         result.push((key, values))
       };
-      fn = Unsafe.cast(nWatch, TNWatch<Key, File>).fn;
+      fn = (nWatch as TNWatch<Key, File> _).fn;
       fn(result.toArray(), tick, !init)
     }
   }

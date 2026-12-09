@@ -73,7 +73,7 @@ base class TDir extends Dir {
   fun keys(): SortedSet<Key>;
 
   fun castKeySet(keySet: KeySet): TKeySet<Key> {
-    Unsafe.cast(keySet, TKeySet<Key>)
+    keySet as TKeySet<Key> _
   }
 
   fun castOrEmptyKeySet(keySetOpt: ?KeySet): TKeySet<Key> {
@@ -85,11 +85,11 @@ base class TDir extends Dir {
   }
 
   fun addReaderKeyToKeySetOpt(arrowKey: ArrowKey, keySetOpt: ?KeySet): KeySet {
-    this.addKeyToKeySetOpt(Unsafe.cast(arrowKey, TArrowKey<Key>).key, keySetOpt)
+    this.addKeyToKeySetOpt((arrowKey as TArrowKey<Key> _).key, keySetOpt)
   }
 
   fun castKeyMap<V: frozen>(keyMap: KeyMap<V>): TKeyMap<Key, V> {
-    Unsafe.cast(keyMap, TKeyMap<Key, V>)
+    keyMap as TKeyMap<Key, V> _
   }
 
   fun castOrEmptyKeyMap<V: frozen>(keyMapOpt: ?KeyMap<V>): TKeyMap<Key, V> {
@@ -101,7 +101,7 @@ base class TDir extends Dir {
   }
 
   static fun staticKeyOfArrowKey(arrowKey: ArrowKey): Key {
-    Unsafe.cast(arrowKey, TArrowKey<Key>).key
+    (arrowKey as TArrowKey<Key> _).key
   }
 }
 
