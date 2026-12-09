@@ -59,12 +59,15 @@ Under inheritance the two rules differ, which is easy to trip on:
 - **Methods and class constants** must match *exactly*: overriding a `protected`
   parent method with a public one is an error, just as narrowing would be.
 
-> **Caveat: module-level `private` is not enforced.** `private fun`/`private
-> class` inside a `module M; ... module end;` block parses, and the codebase uses
-> it as an intent marker, but nothing prevents an outside caller — the privacy
-> check for module elements is currently dead code. Treat it as documentation,
-> not as a guarantee. (`private` at global scope, outside any module, *is*
-> rejected.)
+**Module-level `private`** restricts `private fun`, `private class`/`trait`,
+`private const`, and `private type` declarations inside a `module M; ... module
+end;` block to code inside module `M`. Accessing a private module element from
+another module or global scope is a compile error (`Cannot access a private
+module element <name> outside of module <M>`). Declaring a `private` item at
+global scope (outside any module) or on a `.`-prefixed globally hoisted name is
+also rejected. Pass `--allow-module-private-access` to `skc` to bypass
+cross-module enforcement when needed (changing this flag across persistent
+`--init`/`--data` caches requires a fresh `--init` cache).
 
 ### `static`
 
