@@ -57,6 +57,10 @@ class ShardTests(unittest.TestCase):
         loads = [load(s) for s in partition(runner.EXPECTED_SECONDS, 2)]
         self.assertLess(max(loads) - min(loads), 0.02 * sum(loads))
 
+    def test_expected_seconds_has_no_stale_modules(self):
+        stale = set(runner.EXPECTED_SECONDS) - set(self.modules)
+        self.assertEqual(stale, set(), "Stale entries in EXPECTED_SECONDS")
+
     def test_unknown_modules_get_the_default_and_still_run(self):
         expected = {"test_slow": 100.0, "test_fast": 1.0}
         modules = ["test_new_b", "test_slow", "test_new_a", "test_fast"]
@@ -566,6 +570,41 @@ class ReactiveBackendSplitTests(unittest.TestCase):
             self.assertIn("REACTIVE_MODE=o0", msg)
             self.assertIn("REACTIVE_TESTS=fixture:min", msg)
             self.assertIn("FAIL min: compilation", msg)
+
+    def test_codegen_fixtures_have_matching_expectations_and_ll_must(self):
+        codegen_dir = reactive_o0.RUN_SH.parent
+        fixtures = {
+            p.name[: -len(".sk.in")] for p in codegen_dir.glob("*.sk.in")
+        }
+        expected = {
+            p.name[: -len(".expected")]
+            for p in codegen_dir.glob("*.expected")
+            if not p.name.endswith((".gdb.expected", ".lldb.expected"))
+        }
+        o0_must = {
+            p.name[: -len(".ll-must")]
+            for p in codegen_dir.glob("*.ll-must")
+            if not p.name.endswith("-O2.ll-must")
+        }
+        o2_must = {
+            p.name[: -len("-O2.ll-must")]
+            for p in codegen_dir.glob("*-O2.ll-must")
+        }
+        self.assertEqual(
+            fixtures,
+            expected,
+            "Mismatch between *.sk.in fixtures and *.expected files",
+        )
+        self.assertEqual(
+            o0_must - fixtures,
+            set(),
+            "Orphan *.ll-must files without matching *.sk.in",
+        )
+        self.assertEqual(
+            o2_must - fixtures,
+            set(),
+            "Orphan *-O2.ll-must files without matching *.sk.in",
+        )
 
 
 if __name__ == "__main__":
