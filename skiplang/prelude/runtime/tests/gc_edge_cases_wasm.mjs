@@ -84,16 +84,17 @@ for (const fn of [
   assert.equal(exp.test_w10_major_early_oom_check(), 0, "W10 check failed");
 }
 
-// W11: sk_string_alloc uint32 overflow
-// PINNED BUG: before fix, sk_string_alloc wraps total size to 0 and returns a
-// string claiming size 0xFFFFFFF7 instead of throwing OOM(24).
+// W11: sk_string_alloc uint32 overflow must throw ERROR_OUT_OF_MEMORY (24).
 {
   const exp = freshInstance();
-  assert.equal(
-    exp.test_w11_string_alloc_overflow(),
-    0,
-    "W11 expected pinned wrapped allocation before fix",
-  );
+  let oomCode = -1;
+  try {
+    exp.test_w11_string_alloc_overflow();
+  } catch (e) {
+    if (e instanceof SimulatedOomError) oomCode = e.code;
+    else throw e;
+  }
+  assert.equal(oomCode, 24, "W11 expected ERROR_OUT_OF_MEMORY (24)");
 }
 
 console.log("GC Wasm32 edge-case checks: OK (11 cases)");

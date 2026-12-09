@@ -572,10 +572,6 @@ int test_w10_major_early_oom_check(void) {
 int test_w11_string_alloc_overflow(void) {
   init_wasm_heap(4 * 1024 * 1024);
   SKIP_gc_enable();
-  // Size 0xFFFFFFF7 wraps `sk_string_header_size + size + 1` to 0 on SKIP32,
-  // allocating a tiny block while claiming size = 0xFFFFFFF7 (and writing the
-  // NUL terminator at `s - 9`, corrupting memory before the header).
-  char* s = sk_string_alloc(0xFFFFFFF7u);
-  // PINNED BUG: succeeds with wrapped allocation instead of throwing OOM.
-  return (s != NULL && get_sk_string(s)->size == 0xFFFFFFF7u) ? 0 : 1;
+  (void)sk_string_alloc(0xFFFFFFF7u);
+  return 1;
 }
