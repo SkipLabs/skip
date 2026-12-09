@@ -203,9 +203,9 @@ DEFAULT_AGENT_CMD='vibe --workdir __FIXER_HOME__ --add-dir __WORKTREE__ --prompt
 # ANSI palette for the TUI (`watch`); empty when NO_COLOR is set or stdout is
 # not a terminal, so plain `board` output stays clean.
 if [ -n "${NO_COLOR:-}" ] || [ ! -t 1 ]; then
-    C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN=""
+    C_RESET="" C_BOLD="" C_DIM="" C_REV="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN=""
 else
-    C_RESET=$'\033[0m' C_BOLD=$'\033[1m' C_DIM=$'\033[2m'
+    C_RESET=$'\033[0m' C_BOLD=$'\033[1m' C_DIM=$'\033[2m' C_REV=$'\033[7m'
     C_RED=$'\033[31m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m'
     C_BLUE=$'\033[34m' C_CYAN=$'\033[36m'
 fi
@@ -816,6 +816,12 @@ tui_size() { # sets TUI_W and TUI_H from current terminal size (handles resizes)
     [ "$TUI_H" -lt 10 ] && TUI_H=10
 }
 
+UI_SEL_IDX=0
+UI_SEL_PR=""
+UI_ROW_COUNT=0
+UI_MSG=""
+UI_HELP=0
+
 tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen frame
     local d=$1 interval=$2 W H cw
     tui_size
@@ -839,59 +845,102 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             pr=$(jq -r '.decision.pr // "?"' <<<"$d")
             frame+=("│ ${C_GREEN}$(tui_fit "▶ decision: WAIT — #$pr is green+up-to-date, expecting merge" "$cw")${C_RESET} │") ;;
         idle)
-            frame+=("│ ${C_DIM}$(tui_fit "▶ decision: idle — no green+auto-merge PRs right now" "$cw")${C_RESET} │") ;;
+            frame+=("│ ${C_DIM}$(tui_fit "▶ decision: idle — no green+queued PRs right now" "$cw")${C_RESET} │") ;;
         *)
             frame+=("│ $(tui_fit "▶ decision: $act" "$cw") │") ;;
     esac
-    frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge) ' '┤' "$W")")
-    local -a rows=()
-    local sreason
-    while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // ""), .title] | @tsv' <<<"$d")
-    if [ "${#rows[@]}" = "0" ]; then
-        frame+=("│ $(tui_fit '  (none)' "$cw") │")
+    if [ "$UI_HELP" = "1" ]; then
+        frame+=("$(tui_hline '├' ' KEYBINDINGS (press ? or Esc to close) ' '┤' "$W")")
+        local -a hlines=(
+            "  Navigation:"
+            "    j / ↓        Select next PR in queue"
+            "    k / ↑        Select previous PR in queue"
+            "  Bot & Queue Actions:"
+            "    s            Start or stop the merge-bot daemon"
+            "    l            Enqueue any PR # (auto-merge or merge-queue label)"
+            "    r            Refresh dashboard now"
+            "    R            Run retry-red in background (when bot is stopped)"
+            "    U            Run retry-red --include-unautod in background"
+            "  Selected PR Actions:"
+            "    o            Open selected PR in browser"
+            "    u            Disable auto-merge & remove merge-queue label"
+            "    a            Abort rebase & clean up worktree for selected PR"
+            "    P            Process selected PR once (when bot is stopped)"
+            "  Session:"
+            "    d            Detach UI (leave bot running in background)"
+            "    q            Quit UI (stops bot if started from this UI)"
+            "    ?            Toggle this help screen"
+        )
+        for line in "${hlines[@]}"; do
+            frame+=("│ $(tui_fit "$line" "$cw") │")
+        done
     else
-        for line in ${rows[@]+"${rows[@]}"}; do
-            IFS=$'\t' read -r bucket num est mss sreason title <<<"$line"
-            local col="$C_RESET"
-            case "$bucket" in
-                rebase) col="$C_YELLOW" ;;
-                wait-merge) col="$C_GREEN" ;;
-                ci-running) col="$C_BLUE" ;;
-                stacked) col="$C_CYAN" ;;
-                ignored-red) col="$C_RED" ;;
-            esac
-            if [ "$bucket" = "ignored-red" ]; then
-                plain="  #$num  $bucket  mss=$mss  $title"
-            elif [ "$bucket" = "stacked" ]; then
-                plain="  #$num  $bucket  ${sreason:-stacked}  $title"
-            else
-                plain="  #$num  $bucket  est=${est}s  mss=$mss  $title"
-            fi
-            frame+=("│ ${col}$(tui_fit "$plain" "$cw")${C_RESET} │")
+        frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge / merge-queue) ' '┤' "$W")")
+        local -a rows=()
+        local sreason idx=0
+        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // ""), .title] | @tsv' <<<"$d")
+        UI_ROW_COUNT=${#rows[@]}
+        if [ "$UI_ROW_COUNT" -eq 0 ]; then
+            UI_SEL_IDX=0
+            UI_SEL_PR=""
+            frame+=("│ $(tui_fit '  (none)' "$cw") │")
+        else
+            [ "$UI_SEL_IDX" -ge "$UI_ROW_COUNT" ] && UI_SEL_IDX=$((UI_ROW_COUNT - 1))
+            [ "$UI_SEL_IDX" -lt 0 ] && UI_SEL_IDX=0
+            for line in ${rows[@]+"${rows[@]}"}; do
+                IFS=$'\t' read -r bucket num est mss sreason title <<<"$line"
+                local col="$C_RESET" prefix="  "
+                case "$bucket" in
+                    rebase) col="$C_YELLOW" ;;
+                    wait-merge) col="$C_GREEN" ;;
+                    ci-running) col="$C_BLUE" ;;
+                    stacked) col="$C_CYAN" ;;
+                    ignored-red) col="$C_RED" ;;
+                esac
+                if [ "$idx" -eq "$UI_SEL_IDX" ]; then
+                    UI_SEL_PR=$num
+                    prefix="▸ "
+                    col="${col}${C_REV}"
+                fi
+                if [ "$bucket" = "ignored-red" ]; then
+                    plain="${prefix}#${num}  $bucket  mss=$mss  $title"
+                elif [ "$bucket" = "stacked" ]; then
+                    plain="${prefix}#${num}  $bucket  ${sreason:-stacked}  $title"
+                else
+                    plain="${prefix}#${num}  $bucket  est=${est}s  mss=$mss  $title"
+                fi
+                frame+=("│ ${col}$(tui_fit "$plain" "$cw")${C_RESET} │")
+                idx=$((idx + 1))
+            done
+        fi
+        frame+=("$(tui_hline '├' ' IN-FLIGHT WORKTREES ' '┤' "$W")")
+        rows=()
+        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.work // [])[] | [.name, .head, .branch, .dirty] | @tsv' <<<"$d")
+        if [ "${#rows[@]}" = "0" ]; then
+            frame+=("│ $(tui_fit '  (none)' "$cw") │")
+        else
+            for line in ${rows[@]+"${rows[@]}"}; do
+                IFS=$'\t' read -r wname head branch dirty <<<"$line"
+                frame+=("│ ${C_CYAN}$(tui_fit "  $wname  head=$head  branch=$branch  dirty=$dirty" "$cw")${C_RESET} │")
+            done
+        fi
+        # log fills whatever height remains (reserve 1 row if a status message is active)
+        local extra=0
+        [ -n "$UI_MSG" ] && extra=1
+        local logroom=$((H - 2 - ${#frame[@]} - 1 - extra)) # -2 borders, -1 log separator
+        [ "$logroom" -lt 0 ] && logroom=0
+        frame+=("$(tui_hline '├' ' LOG ' '┤' "$W")")
+        local -a logrows=()
+        if [ "$logroom" -gt 0 ]; then
+            while IFS= read -r line; do logrows+=("$line"); done < <(jq -r '(.log // [])[]' <<<"$d" | tail -n "$logroom")
+        fi
+        for line in ${logrows[@]+"${logrows[@]}"}; do
+            frame+=("│ ${C_DIM}$(tui_fit "$line" "$cw")${C_RESET} │")
         done
     fi
-    frame+=("$(tui_hline '├' ' IN-FLIGHT WORKTREES ' '┤' "$W")")
-    rows=()
-    while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.work // [])[] | [.name, .head, .branch, .dirty] | @tsv' <<<"$d")
-    if [ "${#rows[@]}" = "0" ]; then
-        frame+=("│ $(tui_fit '  (none)' "$cw") │")
-    else
-        for line in ${rows[@]+"${rows[@]}"}; do
-            IFS=$'\t' read -r wname head branch dirty <<<"$line"
-            frame+=("│ ${C_CYAN}$(tui_fit "  $wname  head=$head  branch=$branch  dirty=$dirty" "$cw")${C_RESET} │")
-        done
+    if [ -n "$UI_MSG" ]; then
+        frame+=("│ ${C_BOLD}$(tui_fit "$UI_MSG" "$cw")${C_RESET} │")
     fi
-    # log fills whatever height remains
-    local logroom=$((H - 2 - ${#frame[@]} - 1)) # -2 borders, -1 log separator
-    [ "$logroom" -lt 0 ] && logroom=0
-    frame+=("$(tui_hline '├' ' LOG ' '┤' "$W")")
-    local -a logrows=()
-    if [ "$logroom" -gt 0 ]; then
-        while IFS= read -r line; do logrows+=("$line"); done < <(jq -r '(.log // [])[]' <<<"$d" | tail -n "$logroom")
-    fi
-    for line in ${logrows[@]+"${logrows[@]}"}; do
-        frame+=("│ ${C_DIM}$(tui_fit "$line" "$cw")${C_RESET} │")
-    done
     # render: top border, body (truncated to H-2), bottom border
     printf '\033[H'
     printf '%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now // ""' <<<"$d")  bot: $(jq -r '.alive // "?"' <<<"$d")  v$ver " '┐' "$W")${C_RESET}"
@@ -900,8 +949,164 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         [ "$i" -ge $((H - 2)) ] && break
         printf '%s\n' "${frame[$i]}"
     done
-    printf '%s\n' "$(tui_hline '└' " q: quit · refresh ${interval}s " '┘' "$W")"
+    local footer=" ↑/↓:sel · s:start/stop · l:enqueue · u:unauto · a:abort · o:open · R:retry-red · ?:help · q:quit (${interval}s) "
+    printf '%s\n' "$(tui_hline '└' "$footer" '┘' "$W")"
     printf '\033[J'
+}
+
+tui_read_key() { # $1=timeout seconds; echoes normalized key name (UP/DOWN/ESC/char/empty)
+    local timeout=$1 key="" seq=""
+    if ! IFS= read -r -t "$timeout" -n 1 -s key; then
+        return 0
+    fi
+    if [ "$key" = $'\033' ]; then
+        IFS= read -r -t 0.05 -n 2 -s seq || true
+        case "$seq" in
+            '[A') printf 'UP' ;;
+            '[B') printf 'DOWN' ;;
+            *) printf 'ESC' ;;
+        esac
+    else
+        printf '%s' "$key"
+    fi
+}
+
+tui_prompt_pr() { # $1=prompt text; reads PR number inline at bottom of screen
+    local prompt=$1 input=""
+    tui_size
+    printf '\033[%d;1H\033[2K\033[?25h%s' "$TUI_H" "$prompt" >&2
+    IFS= read -r input || true
+    printf '\033[?25l' >&2
+    input=${input#\#}
+    input=$(printf '%s' "$input" | tr -d '[:space:]')
+    if [[ "$input" =~ ^[0-9]+$ ]]; then
+        printf '%s' "$input"
+    fi
+}
+
+ui_run_bg() { # $1=label $2...=subcommand + args; runs in background when bot is stopped
+    local label=$1; shift
+    local pid
+    pid=$(bot_pid)
+    if [ -n "$pid" ]; then
+        UI_MSG="⚠ Bot is running (pid $pid) — press s to stop it before running $label"
+        return 1
+    fi
+    nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+    UI_MSG="✓ Started $label (pid $!) — watch LOG"
+    return 0
+}
+
+tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw
+    local key=$1 pid pr
+    case "$key" in
+        q) return 1 ;;
+        d) return 2 ;;
+        '?')
+            UI_HELP=$((1 - UI_HELP))
+            return 3
+            ;;
+        ESC)
+            if [ "$UI_HELP" = "1" ]; then
+                UI_HELP=0
+                return 3
+            fi
+            return 3
+            ;;
+        j | DOWN)
+            if [ "$UI_ROW_COUNT" -gt 0 ] && [ "$UI_SEL_IDX" -lt $((UI_ROW_COUNT - 1)) ]; then
+                UI_SEL_IDX=$((UI_SEL_IDX + 1))
+            fi
+            return 3
+            ;;
+        k | UP)
+            if [ "$UI_SEL_IDX" -gt 0 ]; then
+                UI_SEL_IDX=$((UI_SEL_IDX - 1))
+            fi
+            return 3
+            ;;
+        r)
+            UI_MSG="Refreshed"
+            return 0
+            ;;
+        s)
+            pid=$(bot_pid)
+            if [ -n "$pid" ]; then
+                ui_stop_bot || true
+                UI_MSG="✓ Stopped merge-bot (pid $pid)"
+            else
+                pid=$(ui_start_bot)
+                UI_MSG="✓ Started merge-bot (pid $pid)"
+            fi
+            return 0
+            ;;
+        l)
+            pr=$(tui_prompt_pr "Enqueue PR # (blank to cancel): ")
+            if [ -z "$pr" ]; then
+                UI_MSG="Enqueue cancelled"
+                return 3
+            fi
+            if cmd_enqueue "$pr" >>"$LOG_FILE" 2>&1; then
+                UI_MSG="✓ Enqueued PR #$pr"
+            else
+                UI_MSG="⚠ Failed to enqueue PR #$pr (see LOG)"
+            fi
+            return 0
+            ;;
+        u)
+            if [ -z "$UI_SEL_PR" ]; then
+                UI_MSG="No PR selected"
+                return 3
+            fi
+            if cmd_unauto "$UI_SEL_PR" >>"$LOG_FILE" 2>&1; then
+                UI_MSG="✓ Removed PR #$UI_SEL_PR from queue (unauto)"
+            else
+                UI_MSG="⚠ Failed to unauto PR #$UI_SEL_PR (see LOG)"
+            fi
+            return 0
+            ;;
+        a)
+            if [ -z "$UI_SEL_PR" ]; then
+                UI_MSG="No PR selected"
+                return 3
+            fi
+            if cmd_abort "$UI_SEL_PR" >>"$LOG_FILE" 2>&1; then
+                UI_MSG="✓ Aborted worktree for PR #$UI_SEL_PR"
+            else
+                UI_MSG="⚠ Failed to abort PR #$UI_SEL_PR (see LOG)"
+            fi
+            return 0
+            ;;
+        o)
+            if [ -z "$UI_SEL_PR" ]; then
+                UI_MSG="No PR selected"
+                return 3
+            fi
+            if ghw pr view "$UI_SEL_PR" --web >>"$LOG_FILE" 2>&1; then
+                UI_MSG="✓ Opened PR #$UI_SEL_PR in browser"
+            else
+                UI_MSG="⚠ Failed to open PR #$UI_SEL_PR"
+            fi
+            return 3
+            ;;
+        P)
+            if [ -z "$UI_SEL_PR" ]; then
+                UI_MSG="No PR selected"
+                return 3
+            fi
+            ui_run_bg "process #$UI_SEL_PR" process "$UI_SEL_PR" || true
+            return 0
+            ;;
+        R)
+            ui_run_bg "retry-red" retry-red || true
+            return 0
+            ;;
+        U)
+            ui_run_bg "retry-red --include-unautod" retry-red --include-unautod || true
+            return 0
+            ;;
+        *) return 0 ;;
+    esac
 }
 
 tui_draw_loading() { # $1=refresh seconds; immediate frame so the screen is never blank while gh queries run
@@ -2622,6 +2827,26 @@ EOF
     check "tui_fit exact" "abc" "$(tui_fit "abc" 3)"
     check "tui_hline width (chars)" "20" "$(tui_hline '+' ' Q ' '+' 20 '-' | wc -m | tr -d ' ')"
     check "tui_hline corners" "+- Q  -------+" "$(tui_hline '+' ' Q ' '+' 14 '-')"
+
+    # tui_draw + tui_dispatch_key: selection, status bar, and help overlay
+    local td_json td_out td_rc
+    td_json='{"now":"2026-12-09T00:00:00Z","repo":"SkipLabs/skip","alive":"not running","state_dir":"/tmp","decision":{"action":"rebase","pr":10,"est":120},"dash":[{"number":10,"bucket":"rebase","est":120,"mss":"BEHIND","title":"first"},{"number":11,"bucket":"wait-merge","est":60,"mss":"CLEAN","title":"second"}],"work":[],"log":[]}'
+    UI_SEL_IDX=0 UI_HELP=0 UI_MSG="hello"
+    td_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5)
+    check "tui_draw: renders selected marker on first row" "1" "$(grep -c '▸ #10' <<<"$td_out")"
+    check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
+    UI_ROW_COUNT=2 UI_SEL_IDX=0 UI_HELP=0
+    td_rc=0; tui_dispatch_key "DOWN" || td_rc=$?
+    check "tui_dispatch_key DOWN: moves selection to index 1 (rc=3 local redraw)" "1/3" "$UI_SEL_IDX/$td_rc"
+    td_rc=0; tui_dispatch_key "?" || td_rc=$?
+    check "tui_dispatch_key ?: toggles help overlay (rc=3)" "1/3" "$UI_HELP/$td_rc"
+    td_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5)
+    check "tui_draw: help overlay shows keybindings" "1" "$(grep -c 'KEYBINDINGS' <<<"$td_out")"
+    td_rc=0; tui_dispatch_key "q" || td_rc=$?
+    check "tui_dispatch_key q: signals quit (rc=1)" "1" "$td_rc"
+    td_rc=0; tui_dispatch_key "d" || td_rc=$?
+    check "tui_dispatch_key d: signals detach (rc=2)" "2" "$td_rc"
+    UI_SEL_IDX=0 UI_SEL_PR="" UI_ROW_COUNT=0 UI_MSG="" UI_HELP=0
 
     # bot_pid: empty with no lock, empty with stale lock, returns pid when alive
     local bpdir saved_bp_sd
