@@ -18,6 +18,7 @@
 [
   "#forEachField"
   "#forEachFunction"
+  "#forEachConcreteChild"
   "#log"
   "#env"
 ] @function.macro
