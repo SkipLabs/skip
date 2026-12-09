@@ -1,24 +1,9 @@
+import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const bytes = readFileSync(process.argv[2]);
 const arg = BigInt(process.argv[3] ?? "5");
-let instance;
 const env = {
-  js_throw(exc, rethrow) {
-    throw { skipExc: exc, rethrow };
-  },
-  js_replace_exn() {},
-  SKIP_etry(f, onError) {
-    const savedGCFrame = instance.exports.SKIP_gc_get_frame?.();
-    try {
-      instance.exports.SKIP_call0(f);
-    } catch {
-      if (savedGCFrame !== undefined) {
-        instance.exports.SKIP_gc_restore_frame?.(savedGCFrame);
-      }
-      instance.exports.SKIP_call0(onError);
-    }
-  },
   SKIP_js_get_entropy() {
     return 42;
   },
@@ -63,15 +48,24 @@ const env = {
   SKIP_delete_external_exception() {},
 };
 
+const legacyEhImports = new Set(["js_throw", "js_replace_exn", "SKIP_etry"]);
 const mod = await WebAssembly.compile(bytes);
 for (const imp of WebAssembly.Module.imports(mod)) {
+  assert.ok(
+    !legacyEhImports.has(imp.name),
+    `Unexpected legacy Wasm EH import: ${imp.name}`,
+  );
   if (imp.module === "env" && !(imp.name in env)) {
     env[imp.name] = () => {
       throw new Error(`Unimplemented import: ${imp.name}`);
     };
   }
 }
-instance = await WebAssembly.instantiate(mod, { env });
+const instance = await WebAssembly.instantiate(mod, { env });
+assert.ok(
+  instance.exports.__cpp_exception instanceof WebAssembly.Tag,
+  "__cpp_exception tag must be exported",
+);
 instance.exports.SKIP_skstore_init(1024 * 1024 * 64);
 instance.exports.SKIP_initializeSkip();
 console.log(instance.exports.run_smoke(arg).toString());
