@@ -731,7 +731,16 @@ private fun peepholeBoolBinOpVarConst(
       // x == true ==> x
       s.getInstr(peep.lhs)
     } else {
-      peep
+      // (x == false) == false ==> x  (i.e. !(!x) ==> x)
+      s.getInstr(peep.lhs) match {
+      | BoolCmpEq{lhs => innerLhs, rhs => innerRhs} ->
+        (s.getInstr(innerLhs), s.getInstr(innerRhs)) match {
+        | (x, ConstantBool{value}) if (!value) -> x
+        | (ConstantBool{value}, x) if (!value) -> x
+        | _ -> peep
+        }
+      | _ -> peep
+      }
     }
   | BoolCmpNe _ ->
     if (!r) {

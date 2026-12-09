@@ -193,6 +193,11 @@ mutable class .Control{
   blocksChanged: mutable UnorderedSet<BlockID> = mutable UnorderedSet[],
   blocksEmitted: mutable Array<Bool>,
   mutable tcoLoopEntryBlock: BlockID = BlockID::none,
+  // Per-block map of boolean InstrIDs whose runtime value is fixed by a
+  // dominating `If` edge (edge dominance: every path from entry into the arm's
+  // target block traverses that unique arm edge). Computed once on the clean
+  // pre-pass CFG before any rewrites mutate blocks.
+  mutable knownBools: Array<?UnorderedMap<InstrID, Bool>> = Array[],
 } extends Rewrite {
   // Simplifies control flow.
   //
@@ -576,25 +581,115 @@ mutable class .Control{
       );
       true
     | None() ->
-      predInstr match {
+      flipped = predInstr match {
       | BoolCmpEq{lhs, rhs} ->
-        this.getInstr(rhs) match {
-        | ConstantBool{value} ->
+        (this.getInstr(lhs), this.getInstr(rhs)) match {
+        | (_, ConstantBool{value}) if (!value) ->
           // if (!x) y else z -> if (x) z else y
-          if (!value) {
+          _ = this.emitInstr(
+            peep with {predicate => lhs, successors => Array[succ[1], succ[0]]},
+          );
+          true
+        | (ConstantBool{value}, _) if (!value) ->
+          _ = this.emitInstr(
+            peep with {predicate => rhs, successors => Array[succ[1], succ[0]]},
+          );
+          true
+        | _ -> false
+        }
+      | _ -> false
+      };
+      if (flipped) {
+        true
+      } else {
+        // On the true edge of `If(pred, s0, s1)`, `pred` is known `true`,
+        // and on the false edge `pred` is known `false`. Specialize any
+        // successor arguments passing `pred` directly to constants.
+        predID = predInstr.id;
+        hasPredArg =
+          succ[0].args.any(a -> this.getInstr(a).id == predID) ||
+          succ[1].args.any(a -> this.getInstr(a).id == predID);
+        if (hasPredArg) {
+          tID = this.constantBool(true).id;
+          fID = this.constantBool(false).id;
+          newS0 = BlockSuccessor(
+            succ[0].target,
+            succ[0].args.map(a -> {
+              id = this.getInstr(a).id;
+              if (id == predID) tID else id
+            }),
+          );
+          newS1 = BlockSuccessor(
+            succ[1].target,
+            succ[1].args.map(a -> {
+              id = this.getInstr(a).id;
+              if (id == predID) fID else id
+            }),
+          );
+          _ = this.emitInstr(peep with {successors => Array[newS0, newS1]});
+          true
+        } else if (
+          succ[0].target == succ[1].target &&
+          succ[0].args.size() == succ[1].args.size()
+        ) {
+          // Both arms jump to the same block. If every differing argument
+          // pair is `(true, false)` or `(false, true)`, collapse the branch
+          // to a direct `Jump` passing `pred` / `!pred`.
+          args0 = succ[0].args;
+          args1 = succ[1].args;
+          canCollapse = Range(0, args0.size()).all(i -> {
+            a0 = this.getInstr(args0[i]);
+            a1 = this.getInstr(args1[i]);
+            a0.id == a1.id ||
+              ((a0, a1) match {
+              | (ConstantBool{value => v0}, ConstantBool{value => v1}) ->
+                v0 != v1
+              | _ -> false
+              })
+          });
+          if (canCollapse) {
+            notPredID: ?InstrID = None();
+            mergedArgs = Array::fillBy(args0.size(), i -> {
+              a0 = this.getInstr(args0[i]);
+              a1 = this.getInstr(args1[i]);
+              if (a0.id == a1.id) {
+                a0.id
+              } else {
+                (a0, a1) match {
+                | (ConstantBool{value => true}, ConstantBool{value => false}) ->
+                  predID
+                | (ConstantBool{value => false}, ConstantBool{value => true}) ->
+                  notPredID match {
+                  | Some(id) -> id
+                  | None() ->
+                    neg = this.emitBoolCmpEq{
+                      lhs => predID,
+                      rhs => this.constantBool(false).id,
+                      pos => peep.pos,
+                    };
+                    !notPredID = Some(neg.id);
+                    neg.id
+                  }
+                | _ -> peep.pos.die("Unexpected non-bool arg pair")
+                }
+              }
+            });
             _ = this.emitInstr(
-              peep with {
-                predicate => lhs,
-                successors => Array[succ[1], succ[0]],
+              Jump{
+                id => peep.id,
+                typ => peep.typ,
+                pos => peep.pos,
+                prettyName => peep.prettyName,
+                successors => Array[BlockSuccessor(succ[0].target, mergedArgs)],
               },
             );
             true
           } else {
             false
           }
-        | _ -> false
+        } else {
+          false
         }
-      | _ -> false
       }
     }
   }
@@ -772,6 +867,138 @@ mutable class .Control{
     }
   }
 
+  private mutable fun dominates(ancestor: BlockID, node: BlockID): Bool {
+    cur = node;
+    while (cur != BlockID::none) {
+      if (cur == ancestor) return true;
+      !cur = this.optinfo.getDominator(cur)
+    };
+    false
+  }
+
+  // True iff every path from entry into `target` (from outside `target`'s
+  // dominator subtree) traverses the unique edge `pred -> target`. Caller
+  // must ensure `pred` has at most one successor edge to `target`.
+  private mutable fun isEdgeDominated(pred: BlockID, target: BlockID): Bool {
+    preds = this.optinfo.getPredecessors(target);
+    if (preds.isEmpty()) {
+      false
+    } else if (preds.size() == 1) {
+      preds[0] == pred
+    } else {
+      preds.all(q -> q == pred || this.dominates(target, q))
+    }
+  }
+
+  // Record `predID == armVal` (and any unwrapped inner boolean through
+  // `BoolCmpEq`/`BoolCmpNe` with a constant) in `into`, without overwriting
+  // an already-established outer fact.
+  private readonly fun recordKnownBool(
+    predID: InstrID,
+    armVal: Bool,
+    into: mutable UnorderedMap<InstrID, Bool>,
+  ): void {
+    optinfo = this.optinfo;
+    id = optinfo.getInstr(predID).id;
+    val = armVal;
+    loop {
+      instr = optinfo.getInstr(id);
+      if (instr is ConstantBool _) break void;
+      if (into.containsKey(id)) break void;
+      into.set(id, val);
+      instr match {
+      | BoolCmpEq{lhs, rhs} ->
+        (optinfo.getInstr(lhs), optinfo.getInstr(rhs)) match {
+        | (_, ConstantBool{value}) ->
+          !id = optinfo.getInstr(lhs).id;
+          if (!value) !val = !val
+        | (ConstantBool{value}, _) ->
+          !id = optinfo.getInstr(rhs).id;
+          if (!value) !val = !val
+        | _ -> break void
+        }
+      | BoolCmpNe{lhs, rhs} ->
+        (optinfo.getInstr(lhs), optinfo.getInstr(rhs)) match {
+        | (_, ConstantBool{value}) ->
+          !id = optinfo.getInstr(lhs).id;
+          if (value) !val = !val
+        | (ConstantBool{value}, _) ->
+          !id = optinfo.getInstr(rhs).id;
+          if (value) !val = !val
+        | _ -> break void
+        }
+      | _ -> break void
+      }
+    }
+  }
+
+  // Propagate dominating boolean branch facts down the dominator tree on the
+  // clean pre-pass CFG. Only edges that dominate their target (single entry
+  // from outside the target's dominator subtree) seed a fact, avoiding the
+  // join-point unsoundness of naive dominator-child propagation.
+  private mutable fun computeKnownBools(): void {
+    optinfo = this.optinfo;
+    f = optinfo.f;
+    if (f.blocks.isEmpty() || !f.blocks.any(b -> b.terminator() is If _)) {
+      this.!knownBools = Array[];
+      return void
+    };
+
+    n = optinfo.idToBlock.size();
+    result = Array::mfill(n, (None() : ?UnorderedMap<InstrID, Bool>));
+    work = mutable Vector<(BlockID, ?UnorderedMap<InstrID, Bool>)>[];
+    work.push((f.blocks[0].id, None()));
+
+    while (!work.isEmpty()) {
+      (bID, known) = work.pop();
+      result.set(bID.id, known);
+      b = optinfo.getBlock(bID);
+      domChildren = optinfo.getDominatorChildren(bID);
+      if (domChildren.isEmpty()) continue;
+
+      ifInfo = b.terminator() match {
+      | If{
+        predicate,
+        successors,
+      } if (
+        successors.size() == 2 &&
+        successors[0].target != successors[1].target
+      ) ->
+        Some((predicate, successors[0].target, successors[1].target))
+      | _ -> None()
+      };
+
+      for (childID in domChildren) {
+        childKnown = ifInfo match {
+        | Some(
+          (predicate, trueTarget, falseTarget),
+        ) if (childID == trueTarget || childID == falseTarget) ->
+          if (this.isEdgeDominated(bID, childID)) {
+            armVal = childID == trueTarget;
+            next = known match {
+            | Some(m) -> m.clone()
+            | None() -> mutable UnorderedMap[]
+            };
+            beforeSize = next.size();
+            this.recordKnownBool(predicate, armVal, next);
+            if (next.size() == beforeSize) known else Some(next.chill())
+          } else {
+            known
+          }
+        | _ -> known
+        };
+        work.push((childID, childKnown))
+      }
+    };
+
+    this.!knownBools = result.chill()
+  }
+
+  protected mutable fun optimizeAllBlocks(inputBlocks: Array<BlockID>): void {
+    this.computeKnownBools();
+    for (b in inputBlocks) this.optimizeBlock(this.getBlock(b))
+  }
+
   protected mutable fun beginOptimizeBlock(b: Block): void {
     this.blocksEmitted.set(b.id.id, true)
   }
@@ -795,8 +1022,40 @@ mutable class .Control{
     if (!reachable) {
       false
     } else {
+      // Replace any operand whose boolean value is fixed by a dominating `If`
+      // edge with the corresponding `ConstantBool`.
+      inputsRewritten = false;
+      this.knownBools.maybeGet(blockID.id)
+        .flatMap(x -> x)
+        .each(known -> {
+          hasKnownInput = false;
+          instr.visitInputs(
+            id -> {
+              if (
+                !hasKnownInput &&
+                known.containsKey(optinfo.getInstr(id).id)
+              ) {
+                !hasKnownInput = true
+              }
+            },
+            optinfo,
+          );
+          if (hasKnownInput) {
+            !instr = instr.replaceInputs(id -> {
+              canonical = optinfo.getInstr(id).id;
+              known.maybeGet(canonical) match {
+              | Some(v) -> this.constantBool(v).id
+              | None() -> canonical
+              }
+            });
+            optinfo.idToInstr.insert(instr);
+            !inputsRewritten = true
+          }
+        });
+
       instr match {
       | term @ Terminator _ ->
+        origSuccessors = term.successors;
         if (
           term.successors.any(succ -> this.blocksChanged.contains(succ.target))
         ) {
@@ -806,6 +1065,11 @@ mutable class .Control{
           // instructions). Since something changed, the main optimize
           // loop will run this pass again and we can try again from
           // scratch with clean data.
+          if (inputsRewritten) {
+            _ = this.emitInstr(term);
+            this.blocksChanged.insert(blockID);
+            return true
+          };
           return false
         };
 
@@ -833,6 +1097,11 @@ mutable class .Control{
           !changed = this.optimizeTerminator(term)
         };
 
+        if (!changed && inputsRewritten) {
+          _ = this.emitInstr(term);
+          !changed = true
+        };
+
         if (changed) {
           this.blocksChanged.insert(blockID);
 
@@ -847,14 +1116,28 @@ mutable class .Control{
 
           optinfo.updatePredecessors(
             blockID,
-            term.successors,
+            origSuccessors,
             newTerminator.successors,
           )
         };
 
         changed
-      | call @ CallFunction _ -> this.optimizeCall(call)
-      | _ -> false
+      | call @ CallFunction _ ->
+        if (this.optimizeCall(call)) {
+          true
+        } else if (inputsRewritten) {
+          _ = this.emitInstr(call);
+          true
+        } else {
+          false
+        }
+      | _ ->
+        if (inputsRewritten) {
+          _ = this.emitInstr(instr);
+          true
+        } else {
+          false
+        }
       }
     }
   }
