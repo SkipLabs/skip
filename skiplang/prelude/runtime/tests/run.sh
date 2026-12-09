@@ -282,3 +282,22 @@ fi
   "$runtime_test_dir/wasm-eh.o" \
   -o "$runtime_test_dir/wasm-eh.wasm"
 node "$runtime_test_sources/wasm_eh.mjs" "$runtime_test_dir/wasm-eh.wasm"
+
+"$runtime_test_llc" -mtriple=wasm32-unknown-unknown \
+  -wasm-enable-eh -wasm-use-legacy-eh=false \
+  -exception-model=wasm -mattr=+exception-handling \
+  -O2 -filetype=obj "$runtime_test_sources/../../preamble/preamble32.ll" \
+  -o "$runtime_test_dir/preamble32.o"
+clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
+  -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
+  -Wall -Wextra -Werror -Wno-c2x-extensions \
+  -I"$runtime_test_sources/.." -c "$runtime_test_sources/wasm_etry_gc.c" \
+  -o "$runtime_test_dir/wasm-etry-gc.o"
+"$runtime_test_linker" --no-entry --gc-sections \
+  --export=test_etry_normal --export=test_etry_throw \
+  --export=test_get_exn --export=test_get_recorded_exn_root \
+  --export-if-defined=__cpp_exception \
+  "$runtime_test_dir/wasm-etry-gc.o" "$runtime_test_dir/preamble32.o" \
+  "$runtime_test_dir/runtime32-specific.o" \
+  -o "$runtime_test_dir/wasm-etry-gc.wasm"
+node "$runtime_test_sources/wasm_etry_gc.mjs" "$runtime_test_dir/wasm-etry-gc.wasm"

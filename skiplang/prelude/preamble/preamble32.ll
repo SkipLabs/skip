@@ -220,7 +220,10 @@ declare void @SKIP_saveExn(ptr) nounwind willreturn memory(write, argmem: none) 
 
 define void @SKIP_etry(ptr %f.0, ptr %onError.1) unnamed_addr uwtable personality ptr @__gxx_wasm_personality_v0 {
 b0.entry:
-  %gcframe.saved = call ptr @SKIP_gc_get_frame()
+  %gcframe = alloca { ptr, i32, i32, [1 x ptr] }, align 4
+  %root0 = getelementptr inbounds i8, ptr %gcframe, i32 12
+  store ptr %onError.1, ptr %root0, align 4
+  call void @SKIP_gc_push_frame_inl(ptr %gcframe, i32 1)
   %r20 = getelementptr inbounds i8, ptr %f.0, i32 -4
   %r2 = load ptr, ptr %r20, align 4
   %r22 = getelementptr inbounds i8, ptr %r2, i32 0
@@ -233,14 +236,16 @@ catch:
   %r8 = call ptr @llvm.wasm.get.exception(token %cp)
   catchret from %cp to label %b2.record_exc
 b2.record_exc:
+  %gcframe.saved = load ptr, ptr %gcframe, align 4
   call void @SKIP_gc_restore_frame(ptr %gcframe.saved)
-  tail call void @SKIP_saveExn(ptr %r8)
+  call void @SKIP_saveExn(ptr %r8)
   %r35 = getelementptr inbounds i8, ptr %onError.1, i32 -4
   %r6 = load ptr, ptr %r35, align 4
   %r37 = getelementptr inbounds i8, ptr %r6, i32 0
   %r9 = load ptr, ptr %r37, align 4
-  tail call void %r9(ptr %onError.1)
+  call void %r9(ptr %onError.1)
   ret void
 b6.exit:
+  call void @SKIP_gc_pop_frame_inl(ptr %gcframe)
   ret void
 }
