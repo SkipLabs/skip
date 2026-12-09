@@ -190,7 +190,7 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
   - On `SKIP64`: Itanium `landingpad { ptr, i32 } cleanup` -> `SKIP_gc_region_unwind` -> `resume`.
   - On `SKIP32`: Wasm EH `cleanuppad` -> `SKIP_gc_region_unwind` -> `cleanupret`.
   - `SKIP_gc_region_unwind` merges the region into its parent in O(1) **without moving objects**, keeping the in-flight exception pointer valid.
-- **`SKStore` region wrappers**: under `SKStore.isLocalGCEnabled()` (`SKIP_gc_is_enabled()`), `withRegion`, `withRegionVoid`, `withCollectedRegion`, `withRegionLoop`, and `withForkedContext` dispatch to `@no_inline @gc` helpers (enabling nested O(1) region reclamation and automatic exception rollback without `try/catch` closures), while `withRegionValue`, `readOnlyWithRegionFold`, `withRegionFold`, and `withRegionFoldRec` run directly on the generational copying nursery without per-item parent-obstack switching.
+- **`SKStore` region wrappers**: under `SKStore.isLocalGCEnabled()` (`SKIP_gc_is_enabled()`), `withRegion`, `withRegionVoid`, `withCollectedRegion`, `withRegionLoop`, and `withForkedContext` dispatch to `@no_inline @gc` helpers (enabling nested O(1) region reclamation and automatic exception rollback without `try/catch` closures). All in-repo callers of `*RegionFold*` and `withRegionValue` have been replaced with plain loops and `@gc` annotations; the legacy wrappers remain available as `@deprecated` shims in `skiplang/prelude/src/skstore/DeprecatedRegions.sk` (with migration guidance for external callers).
 
 ---
 
