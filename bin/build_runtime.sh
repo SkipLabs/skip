@@ -23,8 +23,11 @@ for arch in ${ARCH//,/ }; do
         echo "$out present; skipping Docker build (SKIP_NATIVE_BUILDS_IF_PRESENT)"
         continue
     fi
-    "$SCRIPT_DIR"/docker_build.sh --arch "$arch" skipruntime \
-        -- --set "skipruntime.output=type=local,dest=build/linux_$arch"
+    bake_args=(--set "skipruntime.output=type=local,dest=build/linux_$arch")
+    if [ -n "${SKARGO_ONE_SHOT:-}" ]; then
+        bake_args+=(--set "skipruntime.args.SKARGO_ONE_SHOT=$SKARGO_ONE_SHOT")
+    fi
+    "$SCRIPT_DIR"/docker_build.sh --arch "$arch" skipruntime -- "${bake_args[@]}"
     mv "build/linux_$arch/libskipruntime.so" "$out"
     rmdir "build/linux_$arch"
 done
