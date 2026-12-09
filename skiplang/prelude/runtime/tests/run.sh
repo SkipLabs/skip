@@ -185,6 +185,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -c \
 node "$runtime_test_sources/alloc_size_classes.mjs" "$runtime_test_dir/size-classes.wasm"
 
 clang --target=wasm32 -DSKIP32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin \
+  -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
   -Wall -Wextra -Werror -Wno-c2x-extensions -I"$runtime_test_sources/.." -c \
   "$runtime_test_sources/wasm_segments_and_dedup.c" -o "$runtime_test_dir/wasm-seg-dedup.o"
 "$runtime_test_linker" --no-entry --initial-memory=16777216 \
