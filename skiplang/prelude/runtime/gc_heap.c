@@ -191,7 +191,7 @@ _Static_assert(sizeof(sk_gc_large_t) % 16 == 0,
 #ifdef SKIP64
 #define SK_GC_VT4G_MAX 16
 #endif
-#define SK_GC_PIN_RING_SIZE 64
+#define SK_GC_PIN_INLINE_CAP 64
 #define SK_GC_MAX_REGIONS 64
 #define SK_GC_REGION_EVAC_MIN_BLOCKS 32
 
@@ -282,8 +282,10 @@ typedef struct {
   sk_gc_mark_stack_t mark_stack;
   // Bounded ring of JS/host-exported objects kept rooted across multi-arg
   // Wasm calls (e.g. `fn(exportString(a), exportString(b))`).
-  void* pin_ring[SK_GC_PIN_RING_SIZE];
-  uint32_t pin_ring_idx;
+  void* pin_inline[SK_GC_PIN_INLINE_CAP];
+  void** pin_extra;
+  size_t pin_count;
+  size_t pin_extra_cap;
   // Accounting & thresholds.
   size_t young_bytes;
   size_t min_nursery_budget;
@@ -410,15 +412,10 @@ static void sk_gc_print_stats_atexit(void) {
 }
 #endif
 
-void SKIP_gc_pin(void* obj) {
-  if (obj == NULL) return;
-  g_gc_heap.pin_ring[g_gc_heap.pin_ring_idx] = obj;
-  g_gc_heap.pin_ring_idx = (g_gc_heap.pin_ring_idx + 1) % SK_GC_PIN_RING_SIZE;
-}
-
-void SKIP_gc_clear_pins(void) {
-  memset(g_gc_heap.pin_ring, 0, sizeof(g_gc_heap.pin_ring));
-  g_gc_heap.pin_ring_idx = 0;
+static inline void** sk_gc_pin_slot(size_t i) {
+  return (i < SK_GC_PIN_INLINE_CAP)
+             ? &g_gc_heap.pin_inline[i]
+             : &g_gc_heap.pin_extra[i - SK_GC_PIN_INLINE_CAP];
 }
 
 static inline int sk_bit_test(const uint64_t* bits, size_t idx) {
@@ -449,6 +446,56 @@ static void sk_gc_sys_free(void* p, size_t bytes) {
 #else
   sk_free_size(p, bytes);
 #endif
+}
+
+void SKIP_gc_pin(void* obj) {
+  if (obj == NULL) return;
+  if (g_gc_heap.pin_count < SK_GC_PIN_INLINE_CAP) {
+    g_gc_heap.pin_inline[g_gc_heap.pin_count++] = obj;
+    return;
+  }
+  size_t extra_idx = g_gc_heap.pin_count - SK_GC_PIN_INLINE_CAP;
+  if (extra_idx >= g_gc_heap.pin_extra_cap) {
+    size_t new_cap =
+        g_gc_heap.pin_extra_cap > 0 ? g_gc_heap.pin_extra_cap * 2 : 64;
+    if (new_cap > SIZE_MAX / sizeof(void*)) {
+      SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+    }
+#ifdef SKIP32
+    // `obj` is not yet stored in the pin table, so pause OOM-triggered GC
+    // while growing the overflow table.
+    sk_gc_oom_pause();
+#endif
+    void** next = (void**)sk_gc_sys_alloc(new_cap * sizeof(void*));
+#ifdef SKIP32
+    sk_gc_oom_resume();
+#endif
+    if (g_gc_heap.pin_extra != NULL) {
+      memcpy(next, g_gc_heap.pin_extra, extra_idx * sizeof(void*));
+      sk_gc_sys_free(g_gc_heap.pin_extra,
+                     g_gc_heap.pin_extra_cap * sizeof(void*));
+    }
+    g_gc_heap.pin_extra = next;
+    g_gc_heap.pin_extra_cap = new_cap;
+  }
+  g_gc_heap.pin_extra[extra_idx] = obj;
+  g_gc_heap.pin_count++;
+}
+
+void SKIP_gc_clear_pins(void) {
+  if (g_gc_heap.pin_extra != NULL) {
+    sk_gc_sys_free(g_gc_heap.pin_extra,
+                   g_gc_heap.pin_extra_cap * sizeof(void*));
+    g_gc_heap.pin_extra = NULL;
+    g_gc_heap.pin_extra_cap = 0;
+  }
+  size_t clear_inline = g_gc_heap.pin_count < SK_GC_PIN_INLINE_CAP
+                            ? g_gc_heap.pin_count
+                            : SK_GC_PIN_INLINE_CAP;
+  if (clear_inline > 0) {
+    memset(g_gc_heap.pin_inline, 0, clear_inline * sizeof(void*));
+  }
+  g_gc_heap.pin_count = 0;
 }
 
 static void sk_gc_mark_stack_init(sk_gc_mark_stack_t* st, size_t cap) {
@@ -1939,9 +1986,10 @@ static void sk_gc_push_roots(sk_gc_mark_stack_t* stack) {
   if (sk_gc_exn_root != NULL) {
     sk_gc_mark_stack_push(stack, sk_gc_exn_root);
   }
-  for (uint32_t i = 0; i < SK_GC_PIN_RING_SIZE; i++) {
-    if (g_gc_heap.pin_ring[i] != NULL) {
-      sk_gc_mark_stack_push(stack, g_gc_heap.pin_ring[i]);
+  for (size_t i = 0; i < g_gc_heap.pin_count; i++) {
+    void* p = *sk_gc_pin_slot(i);
+    if (p != NULL) {
+      sk_gc_mark_stack_push(stack, p);
     }
   }
   {
@@ -3397,8 +3445,8 @@ static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
       if (lg != NULL && lg->region_id == rid) return 1;
     }
   }
-  for (uint32_t i = 0; i < SK_GC_PIN_RING_SIZE; i++) {
-    void* p = g_gc_heap.pin_ring[i];
+  for (size_t i = 0; i < g_gc_heap.pin_count; i++) {
+    void* p = *sk_gc_pin_slot(i);
     if (p == NULL) continue;
     int ignored = 0;
     for (uint32_t j = 0; j < ignore_count; j++) {
@@ -3784,8 +3832,9 @@ static size_t sk_gc_region_evacuate_roots(void** roots, uint32_t count,
                                           dst_reg, &evac_bytes, &dummy_young);
       roots[i] = moved;
       if (sk_gc_exn_root == orig) sk_gc_exn_root = moved;
-      for (uint32_t k = 0; k < SK_GC_PIN_RING_SIZE; k++) {
-        if (g_gc_heap.pin_ring[k] == orig) g_gc_heap.pin_ring[k] = moved;
+      for (size_t k = 0; k < g_gc_heap.pin_count; k++) {
+        void** slot = sk_gc_pin_slot(k);
+        if (*slot == orig) *slot = moved;
       }
     }
   }
@@ -4128,6 +4177,10 @@ void* SKIP_gc_worker_detach(void) {
   if (g_gc_heap.arr_vt_set != NULL) {
     sk_gc_sys_free(g_gc_heap.arr_vt_set,
                    g_gc_heap.arr_vt_cap * sizeof(uintptr_t));
+  }
+  if (g_gc_heap.pin_extra != NULL) {
+    sk_gc_sys_free(g_gc_heap.pin_extra,
+                   g_gc_heap.pin_extra_cap * sizeof(void*));
   }
   sk_gc_mark_stack_free(&g_gc_heap.mark_stack);
 

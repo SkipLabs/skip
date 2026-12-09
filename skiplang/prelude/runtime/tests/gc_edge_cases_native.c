@@ -172,7 +172,7 @@ static void test_region_pin_root_updated(void) {
 
   test_node_t* orig_obj = obj;
   test_node_t* moved_obj = (test_node_t*)SKIP_gc_region_exit_ptr(tok, obj);
-  test_node_t* pinned = (test_node_t*)g_gc_heap.pin_ring[0];
+  test_node_t* pinned = (test_node_t*)g_gc_heap.pin_inline[0];
   assert(moved_obj != orig_obj && pinned == moved_obj && pinned->val == 0xBEEF);
 }
 
@@ -279,8 +279,7 @@ static void test_pin_table_growth(void) {
   int ok = (strcmp(first, "critical_first_js_arg") == 0);
   SKIP_gc_clear_pins();
   SKIP_gc_pop_frame(&frame.hdr);
-  // PINNED BUG: pin_ring[0] was silently overwritten and freed.
-  assert(!ok);
+  assert(ok);
 }
 
 // 8. Parallel Major GC must record 4 GiB-aligned class vtables.
