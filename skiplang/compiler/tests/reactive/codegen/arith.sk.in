@@ -13,10 +13,33 @@ fun bits(x: Int): String {
   `${x.clz()} ${x.ctz()} ${x.popcount()}`
 }
 
+// Narrow integer ABI: Bool (i1), Int8 (i8), Int16 (i16) parameters and returns
+// carry `zeroext` on definitions and direct calls, never duplicated.
+@no_inline
+fun narrowAbiCallee(b: Bool, x: Int8, y: Int16): Int8 {
+  if (b) {
+    Int8::truncate(x.toInt() + y.toInt())
+  } else {
+    Int8::truncate(x.toInt() - y.toInt())
+  }
+}
+
+@no_inline
+fun narrowAbiCaller(b: Bool, x: Int8, y: Int16): Int {
+  narrowAbiCallee(b, x, y).toInt()
+}
+
 fun main(): void {
   print_raw(fact(10).toString() + "\n");
   print_raw(unsigned(1, -1) + "\n");
   print_raw(unsigned(-1, 1) + "\n");
   print_raw(unsigned(7, 7) + "\n");
-  print_raw(bits(40) + " " + bits(-1) + " " + bits(1) + "\n")
+  print_raw(bits(40) + " " + bits(-1) + " " + bits(1) + "\n");
+  print_raw(
+    `${narrowAbiCaller(
+      true,
+      Int8::truncate(100),
+      Int16::truncate(300),
+    )} ${narrowAbiCaller(false, Int8::truncate(5), Int16::truncate(9))}\n`,
+  )
 }

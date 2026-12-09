@@ -1,0 +1,16 @@
+# Unsigned integer comparison and bit-counting intrinsics expand inline at -O2
+# instead of calling Skip/runtime fallback functions.
+in sk.unsigned: icmp ult i64
+in sk.unsigned: icmp ule i64
+in sk.unsigned: icmp ugt i64
+in sk.unsigned: icmp uge i64
+in sk.unsigned: = 0 call .*@"sk\.Int::u(lt|le|gt|ge)Impl"
+in sk.bits: call i64 @llvm\.ctlz\.i64\(
+in sk.bits: call i64 @llvm\.cttz\.i64\(
+in sk.bits: call i64 @llvm\.ctpop\.i64\(
+
+# Narrow-int ABI: i1/i8/i16 params and return carry zeroext without duplication.
+define .* zeroext i8 @"sk\.narrowAbiCallee"\(i1 zeroext .*, i8 zeroext .*, i16 zeroext
+in sk.narrowAbiCaller: call zeroext i8 @"sk\.narrowAbiCallee"\(i1 zeroext .*, i8 zeroext .*, i16 zeroext
+in sk.narrowAbiCaller: = 0 zeroext zeroext
+in sk.narrowAbiCallee: = 0 zeroext zeroext
