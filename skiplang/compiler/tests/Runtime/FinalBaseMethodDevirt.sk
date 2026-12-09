@@ -1,0 +1,423 @@
+module Runtime_FinalBaseMethodDevirt;
+
+base class Animal {
+  fun sound(): String;
+}
+
+class Dog(name: String) extends Animal {
+  fun sound(): String {
+    "woof:" + this.name
+  }
+}
+
+class Cat() extends Animal {
+  fun sound(): String {
+    "meow"
+  }
+}
+
+// Covariant base class with final concrete methods, an overridable method,
+// an abstract method, a macro method, and a @cpp_virtual final method.
+base class CovHolder<+T> {
+  fun get(): T;
+
+  fun describe[T: Animal](): String {
+    this.get().sound() + ":" + this.bonus().toString()
+  }
+
+  fun transform<U>(f: T -> U): U {
+    f(this.get())
+  }
+
+  overridable fun bonus(): Int {
+    1
+  }
+
+  macro fun classTag(): String {
+    #thisClassName
+  }
+
+  @cpp_virtual
+  fun forcedVirtual(): String {
+    "virt:" + this.bonus().toString()
+  }
+}
+
+// 0 type params, overrides bonus()
+class DogHolder(d: Dog) extends CovHolder<Dog> {
+  fun get(): Dog {
+    this.d
+  }
+
+  fun bonus(): Int {
+    10
+  }
+}
+
+// 1 type param, inherits bonus()
+class WrapHolder<+T>(v: T) extends CovHolder<T> {
+  fun get(): T {
+    this.v
+  }
+}
+
+// 2 type params, inherits bonus()
+class TaggedHolder<K, +T>(_tag: K, v: T) extends CovHolder<T> {
+  fun get(): T {
+    this.v
+  }
+}
+
+// Live sibling that does NOT satisfy [T: Animal]
+class IntHolder(n: Int) extends CovHolder<Int> {
+  fun get(): Int {
+    this.n
+  }
+}
+
+// Multi-level generic hierarchy: GrandParent has overridable, Parent makes it
+// final with >= 2 concrete subclasses, DeadParent makes it final with zero
+// concrete subclasses and calls an abstract method on `this`.
+base class GrandParent<+T> {
+  fun item(): T;
+
+  overridable fun level(): String {
+    "grand"
+  }
+}
+
+base class Parent<+T> extends GrandParent<T> {
+  fun level(): String {
+    "parent"
+  }
+}
+
+class ChildA<+T>(v: T) extends Parent<T> {
+  fun item(): T {
+    this.v
+  }
+}
+
+class ChildB<K, +T>(_k: K, v: T) extends Parent<T> {
+  fun item(): T {
+    this.v
+  }
+}
+
+class Uncle(v: Dog) extends GrandParent<Dog> {
+  fun item(): Dog {
+    this.v
+  }
+
+  fun level(): String {
+    "uncle"
+  }
+}
+
+base class DeadParent extends GrandParent<Animal> {
+  fun deadTag(): String;
+
+  fun level(): String {
+    "dead:" + this.deadTag()
+  }
+}
+
+// Polymorphically recursive nested ADT: `Nested<Array<Array<Int>>>` has zero
+// live concrete subtypes, so specialization MUST terminate without diverging.
+base class Nested<+T> {
+  fun depth(): Int {
+    this match {
+    | Leaf _ -> 0
+    | Wrap(inner) -> 1 + inner.depth()
+    }
+  }
+}
+
+class Leaf<+T>(_v: T) extends Nested<T>
+class Wrap<+T>(inner: Nested<Array<T>>) extends Nested<T>
+
+// Dead recursive generic base class with zero concrete subclasses.
+base class DeadGen<+T> {
+  fun nextDead(): DeadGen<Array<T>>;
+
+  fun spin(): Int {
+    1 + this.nextDead().spin()
+  }
+}
+
+// Base class with fields accessed from a final method across subclasses with
+// distinct extra fields, plus a throwing final method for InvokeMethod tests.
+class DevirtBoom(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+base class FieldBase{tag: String} {
+  fun readTag(): String {
+    this.tag
+  }
+
+  fun maybeBoom(shouldThrow: Bool): String {
+    if (shouldThrow) throw DevirtBoom(this.tag) else this.tag
+  }
+}
+
+class FieldSubA{extra: Int} extends FieldBase
+class FieldSubB{a: String, b: Int} extends FieldBase
+
+// Covariant `readonly` mutable base class with a readonly final method.
+mutable base class MutCov<+T> {
+  readonly fun peek(): T;
+
+  readonly fun describeMut[T: Animal](): String {
+    "mut:" + this.peek().sound()
+  }
+}
+
+mutable class MutDog(mutable d: Dog) extends MutCov<Dog> {
+  readonly fun peek(): Dog {
+    this.d
+  }
+}
+
+mutable class MutCat(mutable c: Cat) extends MutCov<Cat> {
+  readonly fun peek(): Cat {
+    this.c
+  }
+}
+
+// Base class mentioning `this` type (is_self_parameterized == true) and
+// base class with an abstract associated type (copydownSourceAllowsOmission == false):
+// neither may mis-devirtualize across subclasses.
+base class SelfTyped {
+  fun selfCopy(): this {
+    this
+  }
+
+  fun label(): String;
+}
+
+class Alpha() extends SelfTyped {
+  fun label(): String {
+    "Alpha"
+  }
+}
+
+class Beta() extends SelfTyped {
+  fun label(): String {
+    "Beta"
+  }
+}
+
+base class AssocBase {
+  type Elem: Animal;
+  fun elem(): this::Elem;
+  fun showElem(): String {
+    this.elem().sound()
+  }
+}
+
+class DogAssoc(v: Dog) extends AssocBase {
+  type Elem = Dog;
+  fun elem(): Dog {
+    this.v
+  }
+}
+
+class CatAssoc(v: Cat) extends AssocBase {
+  type Elem = Cat;
+  fun elem(): Cat {
+    this.v
+  }
+}
+
+// Trait with concrete non-overridable method using #thisClassName / inst
+trait TagTrait {
+  fun tagName(): String {
+    this.kind()
+  }
+
+  fun kind(): String;
+}
+
+base class TraitBase uses TagTrait
+class TraitA() extends TraitBase {
+  fun kind(): String {
+    "TraitA"
+  }
+}
+class TraitB() extends TraitBase {
+  fun kind(): String {
+    "TraitB"
+  }
+}
+
+@no_inline
+fun hideHolder(h: CovHolder<Animal>): CovHolder<Animal> {
+  h
+}
+
+@no_inline
+fun hideGrand(g: GrandParent<Animal>): GrandParent<Animal> {
+  g
+}
+
+@no_inline
+fun hideParent(p: Parent<Animal>): Parent<Animal> {
+  p
+}
+
+@no_inline
+fun hideDeadParent(p: DeadParent): String {
+  p.level()
+}
+
+@no_inline
+fun hideDeadGen(d: ?DeadGen<Int>): Int {
+  d match {
+  | Some(x) -> x.spin()
+  | None() -> 0
+  }
+}
+
+@no_inline
+fun hideFieldBase(f: FieldBase): FieldBase {
+  f
+}
+
+@no_inline
+fun hideMutCov(m: readonly MutCov<Animal>): readonly MutCov<Animal> {
+  m
+}
+
+@no_inline
+fun hideSelf(s: SelfTyped): SelfTyped {
+  s
+}
+
+@no_inline
+fun hideAssoc(a: AssocBase): AssocBase {
+  a
+}
+
+@no_inline
+fun hideTraitBase(t: TraitBase): TraitBase {
+  t
+}
+
+@no_inline
+fun hideIter<T>(it: mutable Iterator<T>): mutable Iterator<T> {
+  it
+}
+
+fun genDogs(): mutable Iterator<Animal> {
+  yield Dog("gen")
+}
+
+@exptest
+fun main(): void {
+  // 1. Covariant base class final methods across 0-, 1-, 2-tparam subclasses
+  //    (plus a live IntHolder sibling that does not satisfy [T: Animal]).
+  h1 = hideHolder(DogHolder(Dog("rex")));
+  h2 = hideHolder(WrapHolder(Cat()));
+  h3 = hideHolder(TaggedHolder("k", Dog("fido")));
+  ih: CovHolder<Int> = IntHolder(7);
+  print_string(h1.describe());
+  print_string(h2.describe());
+  print_string(h3.describe());
+  print_string(h1.transform(a -> a.sound()));
+  print_string(h2.transform(a -> a.sound()));
+  print_string(h3.transform(a -> a.sound()));
+  print_string(ih.transform(n -> n.toString()));
+
+  // 2. Macro method on base class must dispatch to concrete subclass
+  print_string(h1.classTag());
+  print_string(h2.classTag());
+  print_string(h3.classTag());
+
+  // 3. @cpp_virtual final method still works
+  print_string(h1.forcedVirtual());
+  print_string(h2.forcedVirtual());
+
+  // 4. GrandParent (overridable) -> Parent (final) -> {ChildA, ChildB}, plus dead branch
+  print_string(hideGrand(ChildA(Dog("a"))).level());
+  print_string(hideGrand(ChildB("k", Cat())).level());
+  print_string(hideGrand(Uncle(Dog("u"))).level());
+  print_string(hideParent(ChildA(Dog("a"))).level());
+  print_string(hideParent(ChildB("k", Cat())).level());
+  if (false) {
+    _ = hideDeadParent(invariant_violation("unreachable"))
+  };
+
+  // 5. Polymorphically recursive nested ADT & dead recursive generic base class
+  nested: Nested<Int> = Wrap(Leaf(Array[1, 2]));
+  print_string(`${nested.depth()},${hideDeadGen(None())}`);
+
+  // 6. Base-class fields & InvokeMethod inside try/catch (final base + Iterator)
+  f1 = hideFieldBase(FieldSubA{tag => "fa", extra => 1});
+  f2 = hideFieldBase(FieldSubB{tag => "fb", a => "x", b => 2});
+  caughtBase = try {
+    f1.maybeBoom(true)
+  } catch {
+  | e -> "caught:" + e.getMessage()
+  };
+  caughtIter = try {
+    _ = hideIter(Array<Animal>[Dog("boom")].values())
+      .map(a -> {
+        if (a.sound() == "woof:boom") {
+          throw DevirtBoom(a.sound())
+        } else {
+          a.sound()
+        }
+      })
+      .collect(Array);
+    "no-throw"
+  } catch {
+  | e -> "iter-caught:" + e.getMessage()
+  };
+  print_string(`${f1.readTag()},${f2.readTag()},${caughtBase},${caughtIter}`);
+
+  // 7. Covariant readonly mutable base class
+  m1 = hideMutCov(mutable MutDog(Dog("md")));
+  m2 = hideMutCov(mutable MutCat(Cat()));
+  print_string(`${m1.describeMut()},${m2.describeMut()}`);
+
+  // 8. Self-parameterized base class and abstract associated-type base class
+  a = hideSelf(Alpha());
+  b = hideSelf(Beta());
+  print_string(`${a.selfCopy().label()},${b.selfCopy().label()}`);
+  print_string(
+    `${hideAssoc(DogAssoc(Dog("assoc"))).showElem()},${hideAssoc(
+      CatAssoc(Cat()),
+    ).showElem()}`,
+  );
+
+  // 9. Trait methods on base class
+  print_string(hideTraitBase(TraitA()).tagName());
+  print_string(hideTraitBase(TraitB()).tagName());
+
+  // 10. Iterator<Animal> final combinators across heterogeneous subclasses
+  it1: mutable Iterator<Animal> = hideIter(
+    Array<Animal>[Dog("a"), Dog("b")].values(),
+  );
+  it2: mutable Iterator<Animal> = hideIter(genDogs());
+  it3: mutable Iterator<Animal> = hideIter(List<Animal>[Cat()].values());
+  sounds = it1
+    .concat(it2)
+    .concat(it3)
+    .values()
+    .map(a -> a.sound())
+    .filter(s -> s != "woof:b")
+    .collect(Array);
+  print_string(sounds.join(","));
+
+  // 11. Overridden Iterator methods (sizeHint, toArray, drop, take) still dispatch
+  r = hideIter(Range(0, 10).values()).drop(3).take(4);
+  print_string(r.sizeHint().toString());
+  print_string(r.toArray().map(n -> n.toString()).join(","));
+  si = "abcdef".getIter().drop(2);
+  print_string(si.collect(Array).map(c -> c.toString()).join(""))
+}
+
+module end;

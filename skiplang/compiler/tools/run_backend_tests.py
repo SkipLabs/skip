@@ -52,6 +52,7 @@ EXPECTED_SECONDS = {
     "test_release_pipeline": 77.2,
     "test_sequential_checkpoints": 52.0,
     "test_subprocess_capture_pipes": 23.0,
+    "test_final_base_devirt": 15.0,
     "test_branch_replay": 0.4,
     "test_incremental_profile": 0.3,
     "test_persistent_census": 0.3,
