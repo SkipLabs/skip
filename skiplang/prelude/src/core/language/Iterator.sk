@@ -50,7 +50,7 @@ mutable base class .Iterator<+T> {
 
   // Calls the given function once per element of this iterator.
   @synonym("iter")
-  mutable fun each(f: T -> void): void {
+  overridable mutable fun each(f: T -> void): void {
     loop {
       this.next() match {
       | Some(x) -> f(x)
@@ -70,7 +70,7 @@ mutable base class .Iterator<+T> {
   // function on each element of this iterator.
   @synonym("select")
   @synonym("project")
-  mutable fun map<U>(f: T -> U): mutable Iterator<U> {
+  overridable mutable fun map<U>(f: T -> U): mutable Iterator<U> {
     mutable MapIterator(this, f)
   }
 
@@ -78,7 +78,7 @@ mutable base class .Iterator<+T> {
   // function on each element to map each element to an iterator, and
   // (conceptually) flattening the resulting iterators.
   @synonym("selectMany")
-  mutable fun flatMap<U, I: mutable Iterator<U>>(
+  overridable mutable fun flatMap<U, I: mutable Iterator<U>>(
     f: T -> I,
   ): mutable Iterator<U> {
     for (value in this) {
@@ -89,11 +89,15 @@ mutable base class .Iterator<+T> {
     }
   }
 
-  mutable fun flatten<U>[T: mutable Iterator<U>](): mutable Iterator<U> {
+  overridable mutable fun flatten<U>[
+    T: mutable Iterator<U>,
+  ](): mutable Iterator<U> {
     this.flatMap(id)
   }
 
-  mutable fun concat(tail: mutable Iterator<T>): mutable Iterator<T> {
+  overridable mutable fun concat(
+    tail: mutable Iterator<T>,
+  ): mutable Iterator<T> {
     for (x in this) {
       yield x;
     };
@@ -105,11 +109,11 @@ mutable base class .Iterator<+T> {
   // Returns a new iterator representing all the elements of this iterator
   // for which the predicate returns true.
   @synonym("where")
-  mutable fun filter(p: T -> Bool): mutable Iterator<T> {
+  overridable mutable fun filter(p: T -> Bool): mutable Iterator<T> {
     for (v in this) if (p(v)) yield v
   }
 
-  mutable fun filterNone<U>[T: ?U](): mutable Iterator<U> {
+  overridable mutable fun filterNone<U>[T: ?U](): mutable Iterator<U> {
     for (v in this) {
       v match {
       | Some(x) -> yield x
@@ -118,7 +122,7 @@ mutable base class .Iterator<+T> {
     }
   }
 
-  mutable fun filterMap<U>(f: T -> ?U): mutable Iterator<U> {
+  overridable mutable fun filterMap<U>(f: T -> ?U): mutable Iterator<U> {
     for (t in this) {
       f(t) match {
       | Some(u) -> yield u
@@ -127,20 +131,24 @@ mutable base class .Iterator<+T> {
     }
   }
 
-  mutable fun unique[T: Hashable & Equality](): mutable Iterator<T> {
+  overridable mutable fun unique[T: Hashable & Equality](): mutable Iterator<
+    T,
+  > {
     this.collect(Set).iterator()
   }
 
   // Returns a new iterator representing tuples of the ith elements of
   // this and the other iterator.
-  mutable fun zip<U>(other: mutable Iterator<U>): mutable Iterator<(T, U)> {
+  overridable mutable fun zip<U>(
+    other: mutable Iterator<U>,
+  ): mutable Iterator<(T, U)> {
     mutable ZipIterator(this, other)
   }
 
   // Returns a new iterator representing the tuples of the ith elements of this
   // and the other iterator.  Unlike zip(), zipLongest() continues until both
   // iterators are exhausted.
-  mutable fun zipLongest<U>(
+  overridable mutable fun zipLongest<U>(
     other: mutable Iterator<U>,
   ): mutable Iterator<(?T, ?U)> {
     loop {
@@ -153,7 +161,7 @@ mutable base class .Iterator<+T> {
 
   // Returns a new iterator representing the results of calling the selection
   // function with tuples of the ith elements of this and the other iterator.
-  mutable fun zipWith<U, V>(
+  overridable mutable fun zipWith<U, V>(
     other: mutable Iterator<U>,
     f: (T, U) -> V,
   ): mutable Iterator<V> {
@@ -163,7 +171,7 @@ mutable base class .Iterator<+T> {
   // Merges two iterators assumed to be sorted.
   // Yields Left(x) for left-only, Right(y) for right-only, and Both(x, y)
   // for elements present in both.
-  mutable fun zipSorted[T: Orderable](
+  overridable mutable fun zipSorted[T: Orderable](
     other: mutable Iterator<T>,
   ): mutable Iterator<InclusiveOr<T, T>> {
     ZipSortedIterator::create(this, other, id)
@@ -172,7 +180,7 @@ mutable base class .Iterator<+T> {
   // Merges two iterators assumed to be sorted by their `project`ed keys.
   // Yields Left(x) for left-only, Right(y) for right-only, and Both(x, y)
   // for elements present in both.
-  mutable fun zipSortedBy<K: Orderable>[T: Projectable<K>](
+  overridable mutable fun zipSortedBy<K: Orderable>[T: Projectable<K>](
     other: mutable Iterator<T>,
   ): mutable Iterator<InclusiveOr<T, T>> {
     ZipSortedIterator::create(this, other, x ~> x.project())
@@ -186,7 +194,7 @@ mutable base class .Iterator<+T> {
 
   // Returns a new iterator representing the elements of this iterator after the
   // contiguous prefix for which the predicate returns true.
-  mutable fun dropWhile(p: T -> Bool): mutable Iterator<T> {
+  overridable mutable fun dropWhile(p: T -> Bool): mutable Iterator<T> {
     dropping = true;
     for (v in this) {
       if (dropping && !p(v)) {
@@ -205,7 +213,7 @@ mutable base class .Iterator<+T> {
 
   // Returns a new iterator representing the contiguous prefix of elements from this
   // for which the predicate returns true.
-  mutable fun takeWhile(p: T -> Bool): mutable Iterator<T> {
+  overridable mutable fun takeWhile(p: T -> Bool): mutable Iterator<T> {
     for (v in this) {
       if (!p(v)) {
         break void
@@ -220,7 +228,7 @@ mutable base class .Iterator<+T> {
 
   // Returns Some(x) for the first item in this iterator that matches
   // the predicate, or None() if no items match.
-  mutable fun find(p: T -> Bool): ?T {
+  overridable mutable fun find(p: T -> Bool): ?T {
     loop {
       this.next() match {
       | Some(x) -> if (p(x)) break Some(x)
@@ -230,7 +238,7 @@ mutable base class .Iterator<+T> {
   }
 
   // s.findMap(f) is Some(u) = f(t) for the first t in s where f is Some(_)
-  mutable fun findMap<U>(f: T -> ?U): ?U {
+  overridable mutable fun findMap<U>(f: T -> ?U): ?U {
     for (t in this) {
       u = f(t);
       if (u.isSome()) break u
@@ -242,7 +250,7 @@ mutable base class .Iterator<+T> {
   // Returns true if the predicate returns true for all elements of this
   // iterator.
   @synonym("every")
-  mutable fun all(p: T -> Bool): Bool {
+  overridable mutable fun all(p: T -> Bool): Bool {
     for (v in this) {
       if (!p(v)) {
         break false
@@ -255,7 +263,7 @@ mutable base class .Iterator<+T> {
   // Returns true if the predicate returns true for at least one element
   // of this iterator.
   @synonym("some")
-  mutable fun any(p: T -> Bool): Bool {
+  overridable mutable fun any(p: T -> Bool): Bool {
     for (v in this) {
       if (p(v)) {
         break true
@@ -270,20 +278,20 @@ mutable base class .Iterator<+T> {
   @synonym("aggregate")
   @synonym("fold")
   @synonym("foldl")
-  mutable fun reduce<U>(f: (U, T) -> U, init: U): U {
+  overridable mutable fun reduce<U>(f: (U, T) -> U, init: U): U {
     result = init;
     this.each(x -> !result = f(result, x));
     result
   }
 
-  mutable fun min<U>[T: Orderable, U: T]{default: U}: T {
+  overridable mutable fun min<U>[T: Orderable, U: T]{default: U}: T {
     this.reduce(min, default)
   }
 
   // Returns an iterator that yields tuples of (index, item), where index
   // is the zero-based index of the item within the stream of values yielded
   // by this iterator.
-  mutable fun enumerated(): mutable Iterator<(Int, T)> {
+  overridable mutable fun enumerated(): mutable Iterator<(Int, T)> {
     index = 0;
     for (x in this) {
       yield (index, x);
@@ -299,7 +307,7 @@ mutable base class .Iterator<+T> {
   // sequence of values provided: for iterators over a concrete, indexed
   // collection the index does not necessarily correspond to the index of the
   // value in the original collection.
-  mutable fun eachWithIndex(f: (Int, T) -> void): void {
+  overridable mutable fun eachWithIndex(f: (Int, T) -> void): void {
     for (item in this.enumerated()) {
       (index, value) = item;
       f(index, value)
@@ -308,7 +316,7 @@ mutable base class .Iterator<+T> {
 
   // Temporary alias to reduce()
   @deprecated("Use reduce() instead")
-  mutable fun foldl<U>(f: (U, T) -> U, init: U): U {
+  overridable mutable fun foldl<U>(f: (U, T) -> U, init: U): U {
     this.reduce(f, init)
   }
 }

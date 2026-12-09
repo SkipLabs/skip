@@ -1274,8 +1274,9 @@ fun method_def_(
     }
   };
   is_final =
-    met.overridable_.isNone() &&
-    method_allows_copydown_omission(context, met);
+    method_allows_copydown_omission(context, met) &&
+    (met.overridable_.isNone() ||
+      !SkipNaming.methodHasOverrides(context, met.source, met.name));
   TAst.Method_def{
     visibility,
     annotations,

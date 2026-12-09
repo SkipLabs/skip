@@ -151,7 +151,7 @@ Abstract methods cannot be declared as overridable since they MUST be overridden
 
 `overridable` is only meaningful in a base class or trait.
 
-Non-`overridable` concrete methods on a `base class` are devirtualized directly to their declaring host class (avoiding per-subclass specialization and vtable slots). On covariant/contravariant generic base classes (`base class B<+T>`), this means a non-`overridable` method binds `T` at the static receiver type — matching final `class`es — whereas an `overridable` or `macro` method dispatches per concrete subclass.
+Concrete methods on a `base class` that are non-`overridable` — or declared `overridable` with no overriding subclasses in the program — are devirtualized directly to their declaring host class (avoiding per-subclass specialization and vtable slots). On covariant/contravariant generic base classes (`base class B<+T>`), a devirtualized method binds `T` at the static receiver type (matching final `class`es); use `macro` when a base-class method needs per-subclass `T` specialization without being overridden.
 
 Note that despite the wording of that error there is **no `final` method
 modifier** — writing `final fun` is a parse error. Method finality is expressed

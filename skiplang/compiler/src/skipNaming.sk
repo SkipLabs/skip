@@ -1337,6 +1337,21 @@ private const copydownDir: SKStore.EHandle<
   copydownDirName,
 );
 
+private const methodOverridesRawDirName: SKStore.DirName = SKStore.DirName::create(
+  "/namingMethodOverridesRaw/",
+);
+private const methodOverridesDirName: SKStore.DirName = SKStore.DirName::create(
+  "/namingMethodOverrides/",
+);
+private const methodOverridesDir: SKStore.EHandle<
+  SKStore.SID,
+  SKStore.BoolFile,
+> = SKStore.EHandle(
+  SKStore.SID::keyType,
+  SKStore.BoolFile::type,
+  methodOverridesDirName,
+);
+
 // Copydown policy does not depend on the source class's descendants. Publish
 // its exact decision separately so adding a child does not retype all users.
 fun copydownSourceAllowsOmission(
@@ -1348,6 +1363,20 @@ fun copydownSourceAllowsOmission(
     SkipError.fatalError(context, name.i0, `Unbound class: '${name.i1}'`)
   };
   entries[0].value
+}
+
+// True iff any non-trait subclass of `className` provides a different
+// implementation (override or conflict resolution) for `methodName`.
+// Backed by a boolean-deduplicated SKStore directory so adding/removing a
+// second override does not invalidate `className`.
+fun methodHasOverrides(
+  context: mutable SKStore.Context,
+  className: A.Name,
+  methodName: A.Name,
+): Bool {
+  methodOverridesDir
+    .maybeGet(context, SKStore.SID(className.i1 + "::" + methodName.i1))
+    .isSome()
 }
 
 // Type construction needs these properties, not the descendant lists or
@@ -1490,6 +1519,34 @@ fun populateClasses(
         ),
       )
     },
+  );
+  rawOverridesDir = classesDir.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    methodOverridesRawDirName,
+    (_context, writer, _key, values) ~> {
+      cd = values.first.value;
+      if (cd.kind is A.KTrait()) return void;
+      for (ancKey in cd.extends_.keys()) {
+        ancName = ancKey.i1;
+        for (met in cd.methods) {
+          if (met.source.i1 != ancName) {
+            writer.set(
+              SKStore.SID(ancName + "::" + met.name.i1),
+              SKStore.IntFile(1),
+            )
+          }
+        }
+      }
+    },
+  );
+  _ = rawOverridesDir.map(
+    SKStore.SID::keyType,
+    SKStore.BoolFile::type,
+    context,
+    methodOverridesDirName,
+    (_context, writer, key, _values) ~> writer.set(key, SKStore.BoolFile(true)),
   );
   _ = classesDir.map(
     SKStore.SID::keyType,
