@@ -411,15 +411,41 @@ class ReactiveBackendSplitTests(unittest.TestCase):
 
     def test_run_sh_rejects_invalid_mode_and_tests(self):
         cases = (
-            ({"REACTIVE_MODE": "bogus"}, ["--list"]),
-            ({"REACTIVE_TESTS": "does_not_exist"}, ["/nonexistent"]),
-            ({"REACTIVE_TESTS": "   "}, ["/nonexistent"]),
+            ({"REACTIVE_MODE": "bogus"}, ["--list"], "Unknown REACTIVE_MODE"),
+            (
+                {"REACTIVE_TESTS": "does_not_exist"},
+                ["/nonexistent"],
+                "Unknown test case",
+            ),
+            (
+                {"REACTIVE_TESTS": ""},
+                ["/nonexistent"],
+                "contains no test names",
+            ),
+            (
+                {"REACTIVE_TESTS": "  , \n "},
+                ["/nonexistent"],
+                "contains no test names",
+            ),
             (
                 {"REACTIVE_MODE": "o2", "REACTIVE_TESTS": "cli:verify"},
                 ["/nonexistent"],
+                "not applicable in REACTIVE_MODE=o2",
+            ),
+            (
+                {"REACTIVE_MODE": "o2", "REACTIVE_TESTS": "verify"},
+                ["/nonexistent"],
+                "not applicable in REACTIVE_MODE=o2",
+            ),
+            ({}, ["--list", "extra"], "Unexpected argument"),
+            ({}, ["--bogus-flag"], "Unknown option"),
+            (
+                {"REACTIVE_TESTS": "fixture:min"},
+                ["/nonexistent-skc-dir-for-test"],
+                "SKC_DIR not found",
             ),
         )
-        for overrides, args in cases:
+        for overrides, args, expected_err in cases:
             env = dict(os.environ)
             env.pop("REACTIVE_MODE", None)
             env.pop("REACTIVE_TESTS", None)
@@ -431,11 +457,56 @@ class ReactiveBackendSplitTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            self.assertNotEqual(
+            self.assertEqual(
                 result.returncode,
-                0,
-                f"Expected failure for env={overrides}, args={args}",
+                2,
+                f"Expected exit 2 for env={overrides}, args={args}, "
+                f"stderr={result.stderr!r}",
             )
+            self.assertIn(expected_err, result.stderr)
+
+    def test_run_sh_help_exits_zero(self):
+        for flag in ("-h", "--help"):
+            result = subprocess.run(
+                ["bash", str(reactive_o0.RUN_SH), flag],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("REACTIVE_TESTS", result.stdout)
+
+    def test_run_sh_parses_multiline_and_deduplicates_reactive_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skc_dir = root / "skc_dir"
+            (skc_dir / "deps").mkdir(parents=True)
+            log_file = root / "calls.log"
+            mock_skc = skc_dir / "skc"
+            mock_skc.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{log_file}"\n'
+                "exit 1\n"
+            )
+            mock_skc.chmod(0o755)
+            out_dir = root / "out"
+            env = dict(
+                os.environ,
+                REACTIVE_MODE="o0",
+                REACTIVE_TESTS="fixture:min\nmin,cli:verify\nverify",
+            )
+            result = subprocess.run(
+                ["bash", str(reactive_o0.RUN_SH), str(skc_dir), str(out_dir)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout)
+            calls = log_file.read_text().splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn("-o min.bin", calls[0])
+            self.assertIn("-o generators-verify.bin", calls[1])
 
 
 if __name__ == "__main__":

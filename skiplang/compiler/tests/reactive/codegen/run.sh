@@ -10,13 +10,35 @@
 #
 # Usage: ./run.sh [SKC_DIR] [OUT_DIR]
 #        ./run.sh --list
+#        ./run.sh --help
 #   SKC_DIR: directory holding skc and deps/ (default: target/host/release)
 #   REACTIVE_MODE: all (default), o0, or o2
-#   REACTIVE_TESTS: optional space- or comma-separated subset of case names
+#   REACTIVE_TESTS: optional whitespace- or comma-separated subset of case names
 #     printed by `--list` (bare fixture or CLI names are also accepted)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 mode=${REACTIVE_MODE:-all}
+
+usage() {
+  cat <<'EOF'
+Usage: ./run.sh [SKC_DIR] [OUT_DIR]
+       ./run.sh --list
+       ./run.sh --help
+
+Environment variables:
+  REACTIVE_MODE   all (default), o0, or o2
+  REACTIVE_TESTS  whitespace- or comma-separated case names from `--list`
+                  (bare fixture or CLI names are also accepted)
+  LLVM_BIN        directory containing opt and llvm-dwarfdump
+EOF
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+esac
 
 case "$mode" in
   all|o0|o2) ;;
@@ -73,9 +95,20 @@ list_cases() {
 }
 
 if [ "${1:-}" = "--list" ]; then
+  if [ "$#" -gt 1 ]; then
+    echo "Unexpected argument after --list: $2" >&2
+    exit 2
+  fi
   list_cases
   exit 0
 fi
+
+case "${1:-}" in
+  -*)
+    echo "Unknown option: $1 (try --help)" >&2
+    exit 2
+    ;;
+esac
 
 is_known_fixture() {
   local needle=$1 item
@@ -97,9 +130,30 @@ is_known_cli() {
 SELECTED_FIXTURES=()
 SELECTED_CLI=()
 
-if [ -n "${REACTIVE_TESTS:-}" ]; then
-  raw_tests=${REACTIVE_TESTS//,/ }
-  read -r -a requested_tests <<< "$raw_tests"
+add_selected_fixture() {
+  local name=$1 item
+  if [ "${#SELECTED_FIXTURES[@]}" -gt 0 ]; then
+    for item in "${SELECTED_FIXTURES[@]}"; do
+      [ "$item" = "$name" ] && return 0
+    done
+  fi
+  SELECTED_FIXTURES+=("$name")
+}
+
+add_selected_cli() {
+  local name=$1 item
+  if [ "${#SELECTED_CLI[@]}" -gt 0 ]; then
+    for item in "${SELECTED_CLI[@]}"; do
+      [ "$item" = "$name" ] && return 0
+    done
+  fi
+  SELECTED_CLI+=("$name")
+}
+
+if [ "${REACTIVE_TESTS+set}" = set ]; then
+  raw_tests=$(printf '%s' "$REACTIVE_TESTS" | tr ',\t\r\n' '    ')
+  requested_tests=()
+  read -r -a requested_tests <<< "$raw_tests" || true
   if [ "${#requested_tests[@]}" -eq 0 ]; then
     echo "REACTIVE_TESTS is set but contains no test names" >&2
     exit 2
@@ -112,7 +166,7 @@ if [ -n "${REACTIVE_TESTS:-}" ]; then
           echo "Unknown reactive fixture in REACTIVE_TESTS: $token" >&2
           exit 2
         fi
-        SELECTED_FIXTURES+=("$fname")
+        add_selected_fixture "$fname"
         ;;
       cli:*)
         cname=${token#cli:}
@@ -124,13 +178,17 @@ if [ -n "${REACTIVE_TESTS:-}" ]; then
           echo "Unknown reactive CLI test in REACTIVE_TESTS: $token" >&2
           exit 2
         fi
-        SELECTED_CLI+=("$cname")
+        add_selected_cli "$cname"
         ;;
       *)
         if is_known_fixture "$token"; then
-          SELECTED_FIXTURES+=("$token")
-        elif [ "$mode" != "o2" ] && is_known_cli "$token"; then
-          SELECTED_CLI+=("$token")
+          add_selected_fixture "$token"
+        elif is_known_cli "$token"; then
+          if [ "$mode" = "o2" ]; then
+            echo "CLI test $token is not applicable in REACTIVE_MODE=o2" >&2
+            exit 2
+          fi
+          add_selected_cli "$token"
         else
           echo "Unknown test case in REACTIVE_TESTS: $token" >&2
           exit 2
@@ -148,10 +206,14 @@ else
 fi
 
 skc_dir=${1:-$here/../../../target/host/release}
-skc_dir=$(cd "$skc_dir" && pwd)
+if [ ! -d "$skc_dir" ]; then
+  echo "SKC_DIR not found: $skc_dir" >&2
+  exit 2
+fi
+skc_dir=$(cd "$skc_dir" && pwd) || exit 2
 out=${2:-/tmp/skc-codegen}
-mkdir -p "$out"
-out=$(cd "$out" && pwd)
+mkdir -p "$out" || exit 2
+out=$(cd "$out" && pwd) || exit 2
 if [ -n "${LLVM_BIN:-}" ]; then
   LLVM=$LLVM_BIN
 elif [ -x /usr/lib/llvm-20/bin/opt ]; then
@@ -320,6 +382,7 @@ run_cli_debug_info() {
 run_cli_no_link() {
   ensure_fixture min
   # --no-link prints link arguments without running the linker.
+  rm -f "$out/min-nolink.bin"
   if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
       --no-link --export-function-as main=skip_main \
       -O0 -o "min-nolink.bin" min.sk > "min-nolink.out" 2>&1); then
@@ -548,7 +611,9 @@ run_cli_debug_special_path() {
       -g --export-function-as main=skip_main \
       -O0 -o "min-special.bin" "$special_dir/min.sk" > "min-special.log" 2>&1); then
     echo "FAIL debug-special-path: compilation (see $special_dir/min-special.log)"; return 1
-  elif ! diff -u "$here/min.expected" <("$special_dir/min-special.bin"); then
+  elif ! "$special_dir/min-special.bin" > "$special_dir/min-special.out" 2>&1; then
+    echo "FAIL debug-special-path: runtime exit status $? (see $special_dir/min-special.out)"; return 1
+  elif ! diff -u "$here/min.expected" "$special_dir/min-special.out"; then
     echo "FAIL debug-special-path: output"; return 1
   else
     echo "ok   debug-special-path"
@@ -562,7 +627,9 @@ run_cli_verify() {
       --verify --export-function-as main=skip_main \
       -O2 -o "generators-verify.bin" generators.sk > "generators-verify.log" 2>&1); then
     echo "FAIL --verify: compilation (see $out/generators-verify.log)"; return 1
-  elif ! diff -u "$here/generators.expected" <("$out/generators-verify.bin"); then
+  elif ! "$out/generators-verify.bin" > "$out/generators-verify.out" 2>&1; then
+    echo "FAIL --verify: runtime exit status $? (see $out/generators-verify.out)"; return 1
+  elif ! diff -u "$here/generators.expected" "$out/generators-verify.out"; then
     echo "FAIL --verify: output"; return 1
   else
     echo "ok   --verify"
@@ -716,7 +783,10 @@ EOF
       -O0 -o "gc_region_scope.bin" gc_region_scope.sk > "gc_region_scope.log" 2>&1); then
     echo "FAIL default @gc region scope: compilation (see $out/gc_region_scope.log)"; return 1
   fi
-  gc_reg_out="$(SK_GC_VERIFY_WB=1 "$out/gc_region_scope.bin")"
+  if ! gc_reg_out="$(SK_GC_VERIFY_WB=1 "$out/gc_region_scope.bin")"; then
+    echo "FAIL default @gc region scope: runtime exit status $?"
+    return 1
+  fi
   gc_reg_exp="$(printf 's_39999\nm_shared,m_shared,m_end\ndt_thrown\nuw_unwound\nescaped_0\nin1_39999|in2_39999')"
   if [ "$gc_reg_out" != "$gc_reg_exp" ]; then
     echo "FAIL default @gc region scope: output mismatch:"
@@ -734,7 +804,9 @@ run_cli_no_gc() {
       --export-function-as main=skip_main \
       -O2 -o "escape-nogc.bin" escape.sk > "escape-nogc.log" 2>&1); then
     echo "FAIL --no-gc escape: compilation (see $out/escape-nogc.log)"; return 1
-  elif ! diff -u "$here/escape.expected" <("$out/escape-nogc.bin"); then
+  elif ! "$out/escape-nogc.bin" > "$out/escape-nogc.out" 2>&1; then
+    echo "FAIL --no-gc escape: runtime exit status $? (see $out/escape-nogc.out)"; return 1
+  elif ! diff -u "$here/escape.expected" "$out/escape-nogc.out"; then
     echo "FAIL --no-gc escape: output"; return 1
   elif [ "$(cat "$out/escape-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.twoPairs\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_alloc\(')" != "1" ]; then
     echo "FAIL --no-gc escape: expected 1 coalesced SKIP_Obstack_alloc in sk.twoPairs"; return 1
