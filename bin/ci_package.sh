@@ -25,12 +25,15 @@ case "$mode" in
       exit 2
     fi
     cd "$dir"
-    one_shot=""
-    if skargo build --help 2>&1 | grep -q -- --one-shot; then
-      one_shot="--one-shot"
-    fi
-    # shellcheck disable=SC2086 # intentional word-splitting when empty
-    skargo build $one_shot --all-targets
+    build_args=()
+    # Capture --help instead of piping to `grep -q` under `set -o pipefail`:
+    # an early reader close can SIGPIPE skargo (exit 141) and silently drop
+    # --one-shot.
+    help_out=$(skargo build --help 2>&1 || true)
+    case "$help_out" in
+      *--one-shot*) build_args+=(--one-shot) ;;
+    esac
+    skargo build ${build_args[@]+"${build_args[@]}"} --all-targets
     ;;
 
   test)

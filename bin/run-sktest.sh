@@ -22,8 +22,14 @@ args=()
 build_args=()
 [ -n "${SKTEST_PROFILE:-}" ] && build_args+=(--profile "$SKTEST_PROFILE")
 [ -n "${SKTEST_SKCOPT:-}" ] && build_args+=(--skcopt "$SKTEST_SKCOPT")
-if [ "${SKTEST_ONE_SHOT:-}" = "1" ] && skargo test --help 2>&1 | grep -q -- --one-shot; then
-    build_args+=(--one-shot)
+if [ "${SKTEST_ONE_SHOT:-}" = "1" ]; then
+    # Capture --help instead of piping to `grep -q` under `set -o pipefail`:
+    # an early reader close can SIGPIPE skargo (exit 141) and silently drop
+    # --one-shot.
+    help_out=$(skargo test --help 2>&1 || true)
+    case "$help_out" in
+        *--one-shot*) build_args+=(--one-shot) ;;
+    esac
 fi
 args+=(${build_args[@]+"${build_args[@]}"})
 [ -n "${SKTEST_JOBS:-}" ] && args+=(--jobs "$SKTEST_JOBS")

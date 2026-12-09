@@ -1375,26 +1375,30 @@ private fun hash_of(
 
     out.set(
       unit,
-      compute_hash(
-        unit,
-        dep_hashes.collect(Array),
-        should_merge_unit(unit, bctx.ws.package),
-      ),
+      compute_hash(unit, dep_hashes.collect(Array)){
+        merged => should_merge_unit(unit, bctx.ws.package),
+        one_shot => bctx.build_config.one_shot,
+      },
     )
   };
 
   out[unit]
 }
 
-// NOTE: `merged` is part of the artifact's identity, not just of its
-// freshness: a merged library additionally embeds the package's test sources
-// and the generated dispatcher, so the same package built as the workspace
-// package and as a dependency must not share an `.sklib`.
+// NOTE: `merged` and `one_shot` are part of the artifact's identity, not just
+// of its freshness: a merged library additionally embeds the package's test
+// sources and the generated dispatcher, and a one-shot build bypasses
+// `state.db` and uses a different backend, so sharing artifact paths or
+// `.fingerprints/<pkg>-<hash>/{link-args,link-status}` with incremental builds
+// would clobber incremental outputs and saved link plans behind `state.db`'s
+// back.
 private fun compute_hash(
   unit: Unit,
   dep_hashes: Array<UInt128>,
+){
   merged: Bool,
-): UInt128 {
+  one_shot: Bool,
+}: UInt128 {
   hash128(
     (
       unit.pkg.manifest.package_id,
@@ -1406,6 +1410,7 @@ private fun compute_hash(
       unit.target.kind,
       unit.build_opts,
       merged,
+      one_shot,
     ),
   )
 }
