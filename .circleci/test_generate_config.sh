@@ -119,10 +119,10 @@ check "bin/check-tscert.sh only" \
   "check-ts fast-checks" \
   bin/check-tscert.sh
 
-# Editing one compiler test job's definition in ci/spec.py runs that job, its
-# producer, and fast-checks (since ci/spec.py is a Python file).
+# Editing one compiler test job's CircleCI-visible definition in ci/spec.py
+# runs that job, its producer, and fast-checks (since ci/spec.py is a Python file).
 git checkout -q -B case main
-sed -i 's/"timeout_minutes": 45,/"timeout_minutes": 50,/' ci/spec.py
+sed -i 's/"shards": 2,/"shards": 4,/' ci/spec.py
 git commit -q -am "edit backend-regressions job"
 got=$(scheduled_jobs)
 if [ "$got" = "backend-regressions compiler fast-checks" ]; then
@@ -133,6 +133,25 @@ else
   echo "       got:      $got"
   failures=$((failures + 1))
 fi
+
+# Editing a Buildkite-only sync job in ci/spec.py runs fast-checks only on CircleCI.
+git checkout -q -B case main
+sed -i 's/"concurrency_group": "skip\/repo-sync"/"concurrency_group": "skip\/repo-sync-v2"/' ci/spec.py
+git commit -q -am "edit sync-to-upstream extra job"
+got=$(scheduled_jobs)
+if [ "$got" = "fast-checks" ]; then
+  echo "ok   sync extra job edit does not schedule all core jobs"
+else
+  echo "FAIL sync extra job edit"
+  echo "       expected: fast-checks"
+  echo "       got:      $got"
+  failures=$((failures + 1))
+fi
+
+# Editing bin/ci_compiler_build.sh validates compiler workspace consumers too.
+check "bin/ci_compiler_build.sh runs compiler and consumers" \
+  "backend-regressions compiler compiler-tests fast-checks skargo" \
+  bin/ci_compiler_build.sh
 
 if [ "$failures" -ne 0 ]; then
   echo "test_generate_config.sh: $failures failure(s)" >&2

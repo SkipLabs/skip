@@ -175,7 +175,7 @@ raw_changed() {
 changed examples/
 examples=$?
 
-shopt -s globstar
+shopt -s globstar nullglob
 
 # Test-only paths are read only by the jobs that run them and are not part of
 # what any package's dependents compile against, so a change confined to them
@@ -414,7 +414,8 @@ if ! changed "${BIN_SKDB_SCRIPTS[@]}"; then
   SK_CHANGED[sql]=true
 fi
 if ! changed "${BIN_COMPILER_SCRIPTS[@]}"; then
-  COMPILER_JOBS[compiler]=true
+  SK_CHANGED[skiplang/compiler]=true
+  SK_CHANGED[skiplang/skargo]=true
 fi
 if ! changed "${BIN_COMPILER_TEST_SCRIPTS[@]}"; then
   COMPILER_JOBS[compiler-tests]=true
@@ -483,10 +484,15 @@ extra_spec_check_ci_images=false
 extra_spec_docker_publish=false
 
 if ! changed ci/spec.py; then
+  diff_out=$(python3 "$REPO_ROOT/ci/render.py" --diff-jobs "$BASE") || diff_out="*"
   while IFS= read -r section; do
     [ -n "$section" ] || continue
     case "$section" in
       compiler)
+        SK_CHANGED[skiplang/compiler]=true
+        SK_CHANGED[skiplang/skargo]=true ;;
+      workspace:install)
+        candidate=true
         SK_CHANGED[skiplang/compiler]=true
         SK_CHANGED[skiplang/skargo]=true ;;
       compiler-tests | backend-regressions) COMPILER_JOBS["$section"]=true ;;
@@ -509,9 +515,10 @@ if ! changed ci/spec.py; then
       extra:tree-sitter-skip) extra_spec_tree_sitter=true ;;
       extra:check-ci-images) extra_spec_check_ci_images=true ;;
       extra:docker-publish) extra_spec_docker_publish=true ;;
+      extra:sync-*) ;;
       *) schedule_all_core ;;
     esac
-  done < <(python3 "$REPO_ROOT/ci/render.py" --diff-jobs "$BASE")
+  done <<< "$diff_out"
 fi
 
 if ! changed ci/render.py; then
@@ -599,6 +606,10 @@ for dir in "${sorted_dirs[@]}"; do
         echo "PKG $dir skargo tests"
         ;;
       *)
+        if ! [[ "$dir" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || [[ "/$dir/" == *"/../"* ]]; then
+          echo "ci_select_jobs.sh: unsafe package directory: $dir" >&2
+          exit 1
+        fi
         name=$(basename "$dir")
         if [ -d "$dir/tests" ]; then
           echo "PKG $dir $name tests"

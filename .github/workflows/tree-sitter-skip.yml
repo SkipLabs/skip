@@ -34,14 +34,6 @@ concurrency:
 
 jobs:
   test:
-    # Skip push-to-main runs on commits synced from an external mirror whose CI
-    # already ran tree-sitter-skip. Tag builds and direct upstream merges still
-    # run normally.
-    if: >-
-      !(github.event_name == 'push' &&
-        github.ref == 'refs/heads/main' &&
-        vars.MIRROR_SYNC_ACTOR != '' &&
-        github.actor == vars.MIRROR_SYNC_ACTOR)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
