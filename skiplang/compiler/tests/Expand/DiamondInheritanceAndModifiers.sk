@@ -1,0 +1,131 @@
+// Diamond inheritance (`from Parent` disambiguation), trait hierarchy & default
+// methods, conditional trait usage, `deferred` methods & constructors, `final`
+// base-class constructors & methods, `untracked` / `@allow_tracked_call`, and
+// `extension base class` with `children =`.
+
+module Expand_DiamondInheritanceAndModifiers;
+
+// 1. Diamond inheritance: shared ancestor (no conflict) + distinct parents
+//    resolved explicitly via `from`.
+base class Root {
+  overridable fun shared(): String {
+    "root"
+  }
+}
+
+base class Left extends Root {
+  overridable const kCode: Int = 10;
+
+  overridable fun pick(): String {
+    "left"
+  }
+}
+
+base class Right extends Root {
+  overridable const kCode: Int = 20;
+
+  overridable fun pick(): String {
+    "right"
+  }
+}
+
+class Diamond() extends Left, Right {
+  const kCode from Left;
+  fun pick from Right;
+}
+
+// 2. Trait extending trait + default `overridable` method + conditional trait usage.
+trait BaseTrait {
+  overridable fun greet(): String {
+    "base-greet"
+  }
+}
+
+trait SubTrait extends BaseTrait {
+  fun loud(): String {
+    this.greet() + "!"
+  }
+}
+
+class DefaultUser() uses SubTrait
+
+class OverrideUser() uses SubTrait {
+  fun greet(): String {
+    "custom"
+  }
+}
+
+class CondBox<T>(v: T) uses Show[T: readonly Show], Equality[T: Equality] {
+  fun toString[T: readonly Show](): String {
+    `CondBox(${this.v})`
+  }
+
+  fun ==[T: Equality](other: CondBox<T>): Bool {
+    this.v == other.v
+  }
+}
+
+// 3. `deferred` static factory and `deferred` instance method across base hierarchy.
+base class DeferredBase final (id: Int) {
+  deferred static fun make(id: Int): this {
+    static(id)
+  }
+
+  deferred fun cloneInc(): this {
+    static(this.id + 1)
+  }
+}
+
+base class DeferredMid extends DeferredBase
+class DeferredLeaf extends DeferredMid
+
+// 4. `extension base class` adding children, methods, and consts in same module.
+base class ExtExpr {
+  children =
+  | ExtNum(n: Int)
+}
+
+extension base class ExtExpr {
+  const kBias: Int = 5;
+
+  children =
+  | ExtNeg(e: ExtExpr)
+
+  fun eval(): Int
+  | ExtNum(n) -> n
+  | ExtNeg(e) -> -e.eval()
+}
+
+// 5. `untracked` + `@allow_tracked_call` + `Unsafe.unsafe_untracked_call`.
+untracked fun rawUntracked(x: Int): Int {
+  x * 3
+}
+
+@allow_tracked_call
+untracked fun bridgedUntracked(x: Int): Int {
+  rawUntracked(x) + 1
+}
+
+fun trackedCaller(x: Int): Int {
+  a = bridgedUntracked(x);
+  b = Unsafe.unsafe_untracked_call(untracked () -> rawUntracked(x));
+  a + b
+}
+
+@exptest
+fun main(): void {
+  d = Diamond();
+  print_string(`diamond:${d.shared()},${d.pick()},${Diamond::kCode}`);
+  print_string(`traits:${DefaultUser().loud()},${OverrideUser().loud()}`);
+  c1 = CondBox(42);
+  c2 = CondBox(42);
+  c3 = CondBox(7);
+  print_string(`cond:${c1},${c1 == c2},${c1 == c3}`);
+  dl = DeferredLeaf::make(10).cloneInc();
+  print_string(`deferred:${dl.id}`);
+  e: ExtExpr = ExtNeg(ExtNum(8));
+  print_string(`ext:${e.eval() + ExtExpr::kBias}`);
+  print_string(`untracked:${trackedCaller(4)}`)
+}
+
+module end;

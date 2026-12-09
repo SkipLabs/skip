@@ -1,0 +1,201 @@
+// `open` base classes, contextual `open` identifiers, and `#forEachConcreteChild`
+// edge cases: cross-module open hierarchies, mutable/generic open bases,
+// type-alias base in `#forEachConcreteChild`, macro methods combining
+// `#forEachConcreteChild` with `#ThisClass`/`#thisClassName`, macro type
+// expressions (`#Child()`, `#Child::m()`, `typeName<#Child>()`, `is`/`as`),
+// and nested `#forEachConcreteChild`.
+
+module alias OpenExt = Expand_OpenBaseAndForEachConcreteChild_Ext;
+
+module Expand_OpenBaseAndForEachConcreteChild_Ext;
+
+class RemoteHandler() extends Expand_OpenBaseAndForEachConcreteChild.Handler {
+  static fun key(): String {
+    "remote"
+  }
+
+  fun handle(x: Int): Int {
+    x + 100
+  }
+}
+
+mutable class RemoteMutable(
+  mutable count: Int,
+) extends Expand_OpenBaseAndForEachConcreteChild.MutOpenBase {
+  mutable fun bump(): Int {
+    this.!count = this.count + 1;
+    this.count
+  }
+}
+
+module end;
+
+module Expand_OpenBaseAndForEachConcreteChild;
+
+// 1. Contextual `open` identifier in local, function, class field, method, and
+//    static method positions alongside `open base class`.
+class Door(open: Bool) {
+  fun isOpen(): Bool {
+    this.open
+  }
+}
+
+class Gate() {
+  static fun open(): Door {
+    Door(true)
+  }
+}
+
+fun open(x: Int): Int {
+  open = x + 1;
+  open
+}
+
+// 2. Open base class with cross-module child, generic child (skipped by
+//    #forEachConcreteChild), and intermediate base class.
+open base class Handler {
+  static fun key(): String;
+  fun handle(x: Int): Int;
+}
+
+base class SubHandler extends Handler
+
+class LocalHandler() extends SubHandler {
+  static fun key(): String {
+    "local"
+  }
+
+  fun handle(x: Int): Int {
+    x * 2
+  }
+}
+
+class GenericHandler<+T>(tag: T) extends Handler {
+  static fun key(): String {
+    "generic"
+  }
+
+  fun handle(x: Int): Int {
+    x
+  }
+}
+
+// Type alias to a non-generic open base class works with #forEachConcreteChild.
+type HandlerAlias = Handler;
+
+// 3. Mutable open base class & 0-child open base class with a final method.
+mutable open base class MutOpenBase {
+  mutable fun bump(): Int;
+
+  readonly fun finalTag(): String {
+    "mut-open-final"
+  }
+}
+
+open base class ZeroChildOpen {
+  fun describe(): String {
+    "zero-child-final"
+  }
+}
+
+fun useZeroChildOpen(opt: ?ZeroChildOpen): String {
+  opt match {
+  | Some(z) -> z.describe()
+  | None() -> "none"
+  }
+}
+
+// 4. Multi-level closed -> open -> closed -> open hierarchy.
+base class TopNode
+open base class OpenBranch extends TopNode
+base class ClosedSubBranch extends OpenBranch
+class LeafInBranch() extends ClosedSubBranch
+
+fun classifyTop(n: TopNode): String {
+  n match {
+  | LeafInBranch() -> "leaf"
+  | OpenBranch _ -> "other-open"
+  }
+}
+
+// 5. Another small closed base class for nested #forEachConcreteChild.
+base class Tag {
+  static fun label(): String;
+}
+class TagA() extends Tag {
+  static fun label(): String {
+    "A"
+  }
+}
+class TagB() extends Tag {
+  static fun label(): String {
+    "B"
+  }
+}
+
+// #forEachConcreteChild with type alias + constructor call + static + is/as.
+macro fun runAllHandlersViaAlias(input: Int): Array<String> {
+  out = mutable Vector<String>[];
+  #forEachConcreteChild (HandlerAlias, #H, #hName) {
+    inst: Handler = #H();
+    checked = if (inst is #H _) (inst as #H _).handle(input) else -1;
+    out.push(`${#H::key()}:${checked}:${typeName<#H>() == #hName}`)
+  };
+  out.toArray()
+}
+
+// Nested #forEachConcreteChild over two distinct base classes.
+macro fun cartesianPairs(): Array<String> {
+  out = mutable Vector<String>[];
+  #forEachConcreteChild (Tag, #T) {
+    #forEachConcreteChild (Handler, #H) {
+      out.push(`${#T::label()}-${#H::key()}`)
+    }
+  };
+  out.toArray()
+}
+
+// #forEachConcreteChild inside a `macro` method alongside `#thisClassName` and `#ThisClass`.
+class Registry(prefix: String) {
+  macro fun describeAll(): String {
+    items = mutable Vector<String>[];
+    #forEachConcreteChild (Tag, #T) {
+      items.push(
+        `${this.prefix}:${#thisClassName}:${typeName<
+          #ThisClass,
+        >()}:${#T::label()}`,
+      )
+    };
+    items.join("|")
+  }
+}
+
+// #forEachConcreteChild on a concrete final class (zero children -> void).
+class Standalone()
+macro fun standaloneCount(): Int {
+  n = 0;
+  #forEachConcreteChild (Standalone, #C) {
+    _ = typeName<#C>();
+    !n = n + 1
+  };
+  n
+}
+
+@exptest
+fun main(): void {
+  d = Gate::open();
+  print_string(`contextual:${open(4)},${d.isOpen()}`);
+  print_string(`handlers:${runAllHandlersViaAlias(5).join(",")}`);
+  print_string(`pairs:${cartesianPairs().join(",")}`);
+  print_string(`method:${Registry("R").describeAll()}`);
+  m: mutable MutOpenBase = mutable OpenExt.RemoteMutable(10);
+  print_string(`mutopen:${m.bump()},${m.bump()},${m.finalTag()}`);
+  print_string(`zeroopen:${useZeroChildOpen(None())}`);
+  print_string(`branch:${classifyTop(LeafInBranch())}`);
+  print_string(`standalone:${standaloneCount()}`);
+  // Ensure GenericHandler is reachable and works with open fallback.
+  gh: Handler = GenericHandler("g");
+  print_string(`generic:${gh.handle(7)}`)
+}
+
+module end;
