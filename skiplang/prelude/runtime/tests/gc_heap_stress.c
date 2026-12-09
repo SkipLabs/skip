@@ -630,6 +630,79 @@ int main(void) {
     SKIP_gc_pop_frame(&nframe.hdr);
   }
 
+  // 13. LLVM -O2 LSR pre-decremented stack root handling:
+  //     (a) `first_obj - 32` landing inside `[base, SK_GC_DATA_START)` pins
+  //         the block AND marks `first_obj` + updates its evacuated children.
+  //     (b) `second_obj - 32` landing inside a preceding dead object still
+  //         marks `second_obj` + updates its evacuated children.
+  //     (c) `large_obj - 32` landing before a large object's payload still
+  //         marks the large object.
+  {
+    SKIP_gc_collect();
+    // Flush cursors so `first` is guaranteed to be placed at SK_GC_DATA_START.
+    sk_gc_flush_cursors();
+    test_node_t* first = alloc_node(NULL, NULL, 777);
+    uintptr_t fbase = (uintptr_t)first & ~SK_GC_BLOCK_MASK;
+    uintptr_t foff = (uintptr_t)first - fbase;
+    assert(foff == SK_GC_DATA_START + sizeof(void*));
+    // Allocate `child` in a different young block so minor GC evacuates it.
+    sk_gc_flush_cursors();
+    test_node_t* child = alloc_node(NULL, NULL, 888);
+    first->a = child;
+    // Also allocate a dead spacer followed by `second` in a fresh block.
+    sk_gc_flush_cursors();
+    (void)alloc_node(NULL, NULL, 111);
+    test_node_t* second = alloc_node(NULL, NULL, 999);
+    sk_gc_flush_cursors();
+    test_node_t* child2 = alloc_node(NULL, NULL, 1000);
+    second->a = child2;
+    // Also allocate a large object (> 8 KiB).
+    char* large_mem = SKIP_gc_alloc_noscan(sk_string_header_size + 12001);
+    sk_string_t* lstr = (sk_string_t*)large_mem;
+    lstr->size = 12000;
+    char* large_obj = large_mem + sk_string_header_size;
+    memset(large_obj, 'L', 12000);
+    large_obj[12000] = '\0';
+    sk_string_set_hash(large_obj);
+
+    // Test sk_gc_try_push_stack_word directly with LSR pre-decremented words.
+    sk_gc_mark_stack_t stk = {NULL, 0, 0};
+    sk_gc_mark_stack_init(&stk, 64);
+
+    // (a) `first - 32` lands at `SK_GC_DATA_START - 24` (< SK_GC_DATA_START).
+    sk_gc_block_t* fblk = sk_gc_find_block(first);
+    fblk->pinned = 0;
+    sk_gc_try_push_stack_word(&stk, (uintptr_t)first - 32);
+    assert(fblk->pinned == 1);
+    int saw_first = 0;
+    while (stk.head > 0) {
+      if (sk_gc_mark_stack_pop(&stk) == first) saw_first = 1;
+    }
+    assert(saw_first);
+
+    // (b) `second - 32` lands inside the dead spacer before `second`.
+    sk_gc_block_t* sblk = sk_gc_find_block(second);
+    sblk->pinned = 0;
+    sk_gc_try_push_stack_word(&stk, (uintptr_t)second - 32);
+    assert(sblk->pinned == 1);
+    int saw_second = 0;
+    while (stk.head > 0) {
+      if (sk_gc_mark_stack_pop(&stk) == second) saw_second = 1;
+    }
+    assert(saw_second);
+
+    // (c) `large_obj - 48` lands before `lg + 1`.
+    sk_gc_try_push_stack_word(&stk, (uintptr_t)large_obj - 48);
+    int saw_large = 0;
+    while (stk.head > 0) {
+      if (sk_gc_mark_stack_pop(&stk) == large_obj) saw_large = 1;
+    }
+    assert(saw_large);
+
+    sk_gc_mark_stack_free(&stk);
+    SKIP_gc_collect();
+  }
+
   printf("gc heap stress: OK (minor=%" PRIu64 ", major=%" PRIu64
          ", freed_blocks=%" PRIu64 ", freed_large=%" PRIu64 ")\n",
          SKIP_gc_minor_collections(), SKIP_gc_major_collections(),

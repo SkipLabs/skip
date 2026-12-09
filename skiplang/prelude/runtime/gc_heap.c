@@ -1723,40 +1723,98 @@ static char* sk_gc_resolve_mem_to_obj(char* mem, size_t max_bytes, int is_large,
   return NULL;
 }
 
+// Maximum negative byte offset LLVM -O2 Loop Strength Reduction (LSR) may
+// apply to an array/struct base pointer (e.g. `arr - stride` before the first
+// pre-increment `add ptr, stride`). A pre-decremented induction variable for
+// the first object in a 64 KiB block lands inside `[base, SK_GC_DATA_START)`,
+// or for a later object lands inside a preceding object; for a large object it
+// lands slightly below `lg + 1`.
+#define SK_GC_LSR_LOOKAHEAD_BYTES 512U
+
 static void sk_gc_try_push_stack_word(sk_gc_mark_stack_t* stack, uintptr_t w) {
   if (w < SK_GC_BLOCK_SIZE) return;
   sk_gc_block_t* blk = sk_gc_find_block((const void*)w);
+  int may_precede_large = 1;
   if (blk != NULL) {
     uintptr_t base = (uintptr_t)blk;
     uintptr_t off = w - base;
-    if (off < SK_GC_DATA_START) return;
     if (blk->has_young) blk->pinned = 1;
-    // Find the nearest live allocation start `g <= (off >> 3)` in `alloc_bits`
-    // (handles exact object pointers, raw `mem` pointers, and interior array/
-    // field/string pointers from LLVM LSR or C runtime code).
-    size_t gmax = off >> 3;
-    size_t wi = gmax >> 6;
-    unsigned bi = (unsigned)(gmax & 63);
-    uint64_t mask = (bi == 63) ? ~0ULL : (((uint64_t)1 << (bi + 1)) - 1);
-    uint64_t word = blk->alloc_bits[wi] & mask;
-    while (word == 0 && wi > 0) {
-      wi--;
-      word = blk->alloc_bits[wi];
+    // 1. Backward lookup: nearest live allocation start `g <= (off >> 3)` in
+    //    `alloc_bits` (handles exact object pointers, raw `mem` pointers, and
+    //    interior array/field/string pointers from LLVM LSR or C runtime code).
+    if (off >= SK_GC_DATA_START) {
+      size_t gmax = off >> 3;
+      size_t wi = gmax >> 6;
+      unsigned bi = (unsigned)(gmax & 63);
+      uint64_t mask = (bi == 63) ? ~0ULL : (((uint64_t)1 << (bi + 1)) - 1);
+      uint64_t word = blk->alloc_bits[wi] & mask;
+      while (word == 0 && wi > 0) {
+        wi--;
+        word = blk->alloc_bits[wi];
+      }
+      if (word != 0) {
+        size_t g = (wi << 6) + (size_t)(63 - __builtin_clzll(word));
+        uintptr_t mem_addr = base + (g << 3);
+        if (mem_addr >= base + SK_GC_DATA_START) {
+          size_t max_bytes = (base + SK_GC_BLOCK_SIZE) - mem_addr;
+          size_t total_bytes = 0;
+          char* obj = sk_gc_resolve_mem_to_obj((char*)mem_addr, max_bytes, 0,
+                                               &total_bytes);
+          if (obj != NULL && w < mem_addr + total_bytes) {
+            sk_gc_mark_stack_push(stack, obj);
+          }
+        }
+      }
     }
-    if (word == 0) return;
-    size_t g = (wi << 6) + (size_t)(63 - __builtin_clzll(word));
-    uintptr_t mem_addr = base + (g << 3);
-    if (mem_addr < base + SK_GC_DATA_START) return;
-    size_t max_bytes = (base + SK_GC_BLOCK_SIZE) - mem_addr;
-    size_t total_bytes = 0;
-    char* obj =
-        sk_gc_resolve_mem_to_obj((char*)mem_addr, max_bytes, 0, &total_bytes);
-    if (obj != NULL && w < mem_addr + total_bytes) {
-      sk_gc_mark_stack_push(stack, obj);
+    // 2. Forward LSR lookahead: if `w` is an LLVM -O2 pre-decremented loop
+    //    induction pointer (`arr - stride`), it can land in `[base,
+    //    SK_GC_DATA_START)` before the block's first object or inside a
+    //    preceding dead object. Mark any allocation starting within
+    //    `(off, off + SK_GC_LSR_LOOKAHEAD_BYTES]` so the array and its
+    //    children are retained and updated in place.
+    {
+      size_t g_lo = (off >> 3) + 1;
+      if (g_lo < (SK_GC_DATA_START >> 3)) g_lo = SK_GC_DATA_START >> 3;
+      size_t end_off = off + SK_GC_LSR_LOOKAHEAD_BYTES;
+      if (end_off >= SK_GC_BLOCK_SIZE) {
+        end_off = SK_GC_BLOCK_SIZE - 8;
+      } else {
+        may_precede_large = 0;
+      }
+      size_t g_hi = end_off >> 3;
+      if (g_lo <= g_hi) {
+        size_t wi_start = g_lo >> 6;
+        size_t wi_end = g_hi >> 6;
+        for (size_t wi = wi_start; wi <= wi_end; wi++) {
+          uint64_t bits = blk->alloc_bits[wi];
+          if (wi == wi_start) {
+            bits &= (~0ULL) << (g_lo & 63);
+          }
+          if (wi == wi_end && (g_hi & 63) < 63) {
+            bits &= ((uint64_t)1 << ((g_hi & 63) + 1)) - 1;
+          }
+          while (bits != 0) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            size_t g = (wi << 6) + bit;
+            uintptr_t mem_addr = base + (g << 3);
+            size_t max_bytes = (base + SK_GC_BLOCK_SIZE) - mem_addr;
+            size_t total_bytes = 0;
+            char* obj = sk_gc_resolve_mem_to_obj((char*)mem_addr, max_bytes, 0,
+                                                 &total_bytes);
+            if (obj != NULL) {
+              sk_gc_mark_stack_push(stack, obj);
+            }
+          }
+        }
+      }
     }
-    return;
+    if (!may_precede_large) return;
   }
-  if (g_gc_heap.large_set_len > 0 && w >= g_gc_heap.large_min_addr &&
+  uintptr_t w_end = (w <= UINTPTR_MAX - SK_GC_LSR_LOOKAHEAD_BYTES)
+                        ? (w + SK_GC_LSR_LOOKAHEAD_BYTES)
+                        : UINTPTR_MAX;
+  if (g_gc_heap.large_set_len > 0 && w_end >= g_gc_heap.large_min_addr &&
       w < g_gc_heap.large_max_addr) {
     // Always resolve large-object hits through `sk_gc_resolve_mem_to_obj` so
     // an interior pointer at `mem + 8` of an array (or `mem + 16` of a class)
@@ -1771,11 +1829,11 @@ static void sk_gc_try_push_stack_word(sk_gc_mark_stack_t* stack, uintptr_t w) {
       }
       return;
     }
-    // Interior or raw `mem` pointer into a large object.
+    // Interior, raw `mem`, or LSR pre-decremented pointer for a large object.
     for (sk_gc_large_t* cur = g_gc_heap.large_list; cur != NULL;
          cur = cur->next) {
       uintptr_t start = (uintptr_t)(cur + 1);
-      if (w >= start && w < start + cur->payload_size) {
+      if (w_end >= start && w < start + cur->payload_size) {
         size_t total_bytes = 0;
         char* obj = sk_gc_resolve_mem_to_obj((char*)start, cur->payload_size, 1,
                                              &total_bytes);
