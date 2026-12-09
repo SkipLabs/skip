@@ -4129,6 +4129,12 @@ typedef struct {
 void SKIP_gc_worker_enable(void) {
   sk_gc_init_heap_internal(1);
   sk_gc_enabled = 1;
+  sk_obstack_set_gc_hook(SKIP_gc_alloc_scan);
+  sk_obstack_set_gc_mem_hooks(sk_gc_allocated_bytes, SKIP_gc_collect);
+  sk_obstack_set_gc_region_hooks(
+      sk_gc_region_push, sk_gc_region_destroy, sk_gc_region_destroy_with_value,
+      sk_gc_region_collect_with_value, sk_gc_region_is_token);
+  sk_obstack_set_gc_pin_hooks(SKIP_gc_pin_all_push, SKIP_gc_pin_all_pop);
 }
 
 void* SKIP_gc_worker_detach(void) {
@@ -4136,6 +4142,10 @@ void* SKIP_gc_worker_detach(void) {
   sk_gc_enabled = 0;
   sk_gc_in_collect = 0;
   sk_gc_exn_root = NULL;
+  sk_obstack_set_gc_hook(NULL);
+  sk_obstack_set_gc_mem_hooks(NULL, NULL);
+  sk_obstack_set_gc_region_hooks(NULL, NULL, NULL, NULL, NULL);
+  sk_obstack_set_gc_pin_hooks(NULL, NULL);
 
   sk_gc_detached_heap_t* det =
       (sk_gc_detached_heap_t*)calloc(1, sizeof(sk_gc_detached_heap_t));
@@ -4180,6 +4190,7 @@ void* SKIP_gc_worker_detach(void) {
 
 static int sk_gc_detached_owns_ptr(const sk_gc_detached_heap_t* det,
                                    const void* ptr) {
+  if (sk_is_tagged_int(ptr)) return 0;
   uintptr_t p = (uintptr_t)ptr;
   if (p < SK_GC_BLOCK_SIZE || (p >> 63) != 0) return 0;
   return sk_gc_block_set_find(det->block_set, det->block_set_cap,
