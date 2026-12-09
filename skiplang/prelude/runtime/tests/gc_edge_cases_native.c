@@ -353,9 +353,9 @@ static void test_par_mark_records_vt4g(void) {
   SKIP_gc_collect();
 
   int swept = (sk_gc_find_block((void*)only_target) == NULL);
+  int64_t val = swept ? 0 : only_target->val;
   munmap(vt_page, 4096);
-  // PINNED BUG: par_mark_worker did not record vt4g, so only_target was swept.
-  assert(vt4g_after_par == 0 && swept);
+  assert(vt4g_after_par >= 1 && !swept && val == 0x7777);
 }
 
 // 9. Nested SKIP_new_Obstack() inside a @gc region must not leak

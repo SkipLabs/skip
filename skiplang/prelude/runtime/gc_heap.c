@@ -2514,7 +2514,50 @@ typedef struct {
   void** roots;
   size_t start;
   size_t end;
+  uintptr_t vt_4g[SK_GC_VT4G_MAX];
+  uint32_t vt_4g_count;
+  uintptr_t* arr_vts;
+  size_t arr_vt_count;
+  size_t arr_vt_cap;
 } sk_gc_par_mark_job_t;
+
+static inline void sk_gc_par_record_vtable(sk_gc_par_mark_job_t* job,
+                                           uintptr_t vt, int is_array) {
+  if (vt == 0) return;
+  if (is_array) {
+    const sk_gc_heap_t* h = job->heap;
+    if (h->arr_vt_set != NULL) {
+      size_t mask = h->arr_vt_cap - 1;
+      size_t idx = sk_gc_ptr_hash(vt >> 3) & mask;
+      while (h->arr_vt_set[idx] != 0) {
+        if (h->arr_vt_set[idx] == vt) return;
+        idx = (idx + 1) & mask;
+      }
+    }
+    for (size_t i = 0; i < job->arr_vt_count; i++) {
+      if (job->arr_vts[i] == vt) return;
+    }
+    if (job->arr_vt_count >= job->arr_vt_cap) {
+      size_t ncap = job->arr_vt_cap > 0 ? job->arr_vt_cap * 2 : 16;
+      uintptr_t* next = (uintptr_t*)sk_gc_sys_alloc(ncap * sizeof(uintptr_t));
+      if (job->arr_vts != NULL) {
+        memcpy(next, job->arr_vts, job->arr_vt_count * sizeof(uintptr_t));
+        sk_gc_sys_free(job->arr_vts, job->arr_vt_cap * sizeof(uintptr_t));
+      }
+      job->arr_vts = next;
+      job->arr_vt_cap = ncap;
+    }
+    job->arr_vts[job->arr_vt_count++] = vt;
+    return;
+  }
+  if (__builtin_expect((uint32_t)vt != 0, 1)) return;
+  for (uint32_t i = 0; i < job->vt_4g_count; i++) {
+    if (job->vt_4g[i] == vt) return;
+  }
+  if (job->vt_4g_count < SK_GC_VT4G_MAX) {
+    job->vt_4g[job->vt_4g_count++] = vt;
+  }
+}
 
 static void* sk_gc_par_mark_worker(void* arg) {
   sk_gc_par_mark_job_t* job = (sk_gc_par_mark_job_t*)arg;
@@ -2551,6 +2594,11 @@ static void* sk_gc_par_mark_worker(void* arg) {
           gbit) {
         continue;
       }
+      if (!is_str && ty != NULL) {
+        sk_gc_par_record_vtable(
+            job, (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
+            ty_is_array(ty));
+      }
       size_t l0 = ((uintptr_t)mem - base) >> SK_GC_LINE_SHIFT;
       size_t l1 = ((uintptr_t)mem + total_bytes - 1 - base) >> SK_GC_LINE_SHIFT;
       for (size_t l = l0; l <= l1; l++) {
@@ -2571,14 +2619,18 @@ static void* sk_gc_par_mark_worker(void* arg) {
       if (lg != NULL &&
           __atomic_exchange_n(&lg->marked, 1, __ATOMIC_RELAXED) == 0) {
         lg->obj_ptr = obj;
-        if (lg->kind == SK_GC_KIND_SCAN) {
-          int is_str = 0;
-          SKIP_gc_type_t* ty = NULL;
-          size_t total_bytes = 0;
-          (void)sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
-          if (!is_str) {
-            sk_gc_push_obj_children(&stack, obj, ty);
-          }
+        int is_str = 0;
+        SKIP_gc_type_t* ty = NULL;
+        size_t total_bytes = 0;
+        (void)sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
+        if (!is_str && ty != NULL) {
+          sk_gc_par_record_vtable(
+              job,
+              (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
+              ty_is_array(ty));
+        }
+        if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
+          sk_gc_push_obj_children(&stack, obj, ty);
         }
       }
     }
@@ -2756,6 +2808,7 @@ static void sk_gc_collect_major_internal(void) {
     int created[16];
     memset(created, 0, sizeof(created));
     sk_gc_par_mark_job_t jobs[16];
+    memset(jobs, 0, sizeof(jobs));
     for (uint32_t t = 0; t < nt; t++) {
       jobs[t].heap = &g_gc_heap;
       jobs[t].roots = frontier;
@@ -2774,6 +2827,17 @@ static void sk_gc_collect_major_internal(void) {
         pthread_join(tids[t], NULL);
       } else {
         sk_gc_par_mark_worker(&jobs[t]);
+      }
+    }
+    for (uint32_t t = 0; t < nt; t++) {
+      for (uint32_t i = 0; i < jobs[t].vt_4g_count; i++) {
+        sk_gc_record_vtable(jobs[t].vt_4g[i], 0);
+      }
+      for (size_t i = 0; i < jobs[t].arr_vt_count; i++) {
+        sk_gc_record_vtable(jobs[t].arr_vts[i], 1);
+      }
+      if (jobs[t].arr_vts != NULL) {
+        sk_gc_sys_free(jobs[t].arr_vts, jobs[t].arr_vt_cap * sizeof(uintptr_t));
       }
     }
     sk_gc_sys_free(frontier, frontier_n * sizeof(void*));
