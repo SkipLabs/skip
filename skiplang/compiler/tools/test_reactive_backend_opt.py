@@ -11,8 +11,10 @@ import test_reactive_backend as base
     "Set SKC_COMPILER_BIN and SKC_SYSROOT_DIR",
 )
 class ReactiveBackendOptTests(unittest.TestCase):
-    def test_reactive_codegen_o2(self):
-        base.run_reactive_codegen(self, "o2")
+    pass
+
+
+base.attach_case_tests(ReactiveBackendOptTests, "o2", base.o2_case_groups())
 
 
 if __name__ == "__main__":
