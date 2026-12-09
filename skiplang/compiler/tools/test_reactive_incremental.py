@@ -1107,6 +1107,173 @@ class ReactiveIncrementalTests(unittest.TestCase):
             self.snapshot_obj_mtimes("untouched*.o"), untouched_before
         )
 
+    def test_effects_cse_and_inline_scc_invalidation(self):
+        # Exercises incremental invalidation of reactive optimizer passes at
+        # `--release -O2 --verify`:
+        # - `ReactiveEffects`: callee `nothrow` <-> `throws` (an invoke lowered
+        #   to a non-throwing call must be restored when the callee starts
+        #   throwing, or `try/catch` will abort instead of catching),
+        # - `ReactiveCSE`: callee tracked pure <-> `@debug` side-effecting
+        #   (duplicate calls must stop/resume coalescing),
+        # - `ReactiveInline`: callee non-recursive small <-> recursive SCC.
+        flags = ["--release", "-O2", "--verify"]
+        untouched = self.write(
+            "untouched.sk", "@no_inline fun steady(): Int { 7 }\n"
+        )
+        callees = self.write(
+            "callees.sk",
+            (
+                "class Boom() extends Exception {}\n"
+                "@no_inline fun maybeFail(flag: Bool): Int {\n"
+                "  if (flag) 10 else 20\n"
+                "}\n"
+                "@no_inline fun observed(x: Int): Int {\n"
+                "  x + 1\n"
+                "}\n"
+                "fun step(n: Int): Int {\n"
+                "  n + 5\n"
+                "}\n"
+            ),
+        )
+        main = self.write(
+            "main.sk",
+            (
+                "@no_inline fun wrapCall(flag: Bool): Int {\n"
+                "  maybeFail(flag)\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                "  a = try {\n"
+                "    wrapCall(true)\n"
+                "  } catch {\n"
+                "  | Boom _ -> -1\n"
+                "  | exn -> throw exn\n"
+                "  };\n"
+                "  b = observed(4) + observed(4);\n"
+                "  c = step(4);\n"
+                "  print_raw(`${steady()}|${a}|${b}|${c}`)\n"
+                "}\n"
+            ),
+        )
+        files = [untouched, callees, main]
+        self.build(files, flags)
+        self.assertEqual(self.run_binary(), "7|10|10|9")
+        untouched_before = self.snapshot_obj_mtimes("untouched*.o")
+        callees_ll_1 = self.read_unit_ll("callees-*.ll")
+        main_ll_1 = self.read_unit_ll("main-*.ll")
+        self.assertIsNotNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.maybeFail"\([^\n]*\bnounwind\b',
+                callees_ll_1,
+            )
+        )
+        self.assertIsNotNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.wrapCall"\([^\n]*\bnounwind\b',
+                main_ll_1,
+            )
+        )
+        self.assertEqual(
+            len(re.findall(r'\bcall\b[^\n]*@"sk\.observed"', main_ll_1)), 1
+        )
+        self.assertIsNone(
+            re.search(r'\b(?:call|invoke)\b[^\n]*@"sk\.step"', main_ll_1)
+        )
+
+        # Transition: maybeFail starts throwing, observed becomes @debug with
+        # observable side effect (must run twice, not CSE), step enters a
+        # recursive SCC.
+        self.write(
+            "callees.sk",
+            (
+                "class Boom() extends Exception {}\n"
+                "@no_inline fun maybeFail(flag: Bool): Int {\n"
+                "  if (flag) throw Boom() else 20\n"
+                "}\n"
+                "@no_inline\n"
+                "@debug\n"
+                "fun observed(x: Int): Int {\n"
+                '  print_raw("hit:");\n'
+                "  x + 2\n"
+                "}\n"
+                "fun step(n: Int): Int {\n"
+                "  if (n <= 0) 0 else n + step(n - 1)\n"
+                "}\n"
+            ),
+        )
+        self.build(files, flags)
+        self.assertEqual(self.run_binary(), "hit:hit:7|-1|12|10")
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+        callees_ll_2 = self.read_unit_ll("callees-*.ll")
+        main_ll_2 = self.read_unit_ll("main-*.ll")
+        self.assertIsNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.maybeFail"\([^\n]*\bnounwind\b',
+                callees_ll_2,
+            )
+        )
+        self.assertIsNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.wrapCall"\([^\n]*\bnounwind\b',
+                main_ll_2,
+            )
+        )
+        self.assertEqual(
+            len(
+                re.findall(
+                    r'\b(?:call|invoke)\b[^\n]*@"sk\.observed"', main_ll_2
+                )
+            ),
+            2,
+        )
+        self.assertIsNotNone(
+            re.search(r'\b(?:call|invoke)\b[^\n]*@"sk\.step"', main_ll_2)
+        )
+
+        # Transition back: maybeFail becomes nothrow again, observed becomes
+        # pure again, step leaves recursive SCC and becomes small inlinable.
+        self.write(
+            "callees.sk",
+            (
+                "class Boom() extends Exception {}\n"
+                "@no_inline fun maybeFail(flag: Bool): Int {\n"
+                "  if (flag) 30 else 20\n"
+                "}\n"
+                "@no_inline fun observed(x: Int): Int {\n"
+                "  x + 3\n"
+                "}\n"
+                "fun step(n: Int): Int {\n"
+                "  n * 3\n"
+                "}\n"
+            ),
+        )
+        self.build(files, flags)
+        self.assertEqual(self.run_binary(), "7|30|14|12")
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+        callees_ll_3 = self.read_unit_ll("callees-*.ll")
+        main_ll_3 = self.read_unit_ll("main-*.ll")
+        self.assertIsNotNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.maybeFail"\([^\n]*\bnounwind\b',
+                callees_ll_3,
+            )
+        )
+        self.assertIsNotNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.wrapCall"\([^\n]*\bnounwind\b',
+                main_ll_3,
+            )
+        )
+        self.assertEqual(
+            len(re.findall(r'\bcall\b[^\n]*@"sk\.observed"', main_ll_3)), 1
+        )
+        self.assertIsNone(
+            re.search(r'\b(?:call|invoke)\b[^\n]*@"sk\.step"', main_ll_3)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
