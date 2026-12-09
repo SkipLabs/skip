@@ -1,0 +1,331 @@
+module SKStore;
+
+// ============================================================================
+// Deprecated legacy obstack region helpers
+// ============================================================================
+//
+// These helpers originate from the pre-GC bump-allocated obstack era, when
+// loops and expressions had to push/pop obstacks manually and switch back to
+// the parent obstack to advance iterators.
+//
+// With the default hybrid generational GC (`--gc`), short-lived scratch is
+// reclaimed automatically by the copying nursery. Prefer these replacements:
+//
+// - `withRegionValue(() ~> expr)`
+//     -> Evaluate `expr` directly. If a phase allocates megabytes of dead
+//        scratch that you want reclaimed deterministically on exit, extract a
+//        helper function annotated with `@gc`.
+//
+// - `withRegionFold` / `readOnlyWithRegionFold` / `withRegionFoldRec`
+//     -> Use a direct `for (k in it)` loop. If each iteration allocates
+//        megabytes of transient scratch, call a `@gc` helper from inside the
+//        loop body (or `SKStore.withCollectedRegion` when targeting
+//        `--one-shot` / `--no-gc`).
+//
+// - Transactional `Context` rollback on exception
+//     -> Use `SKStore.withRegion(context, (_, ctx) ~> ...)` (or
+//        `SKStore.withForkedContext(context, ctx ~> ...)` when mutations are
+//        discarded).
+//
+// These functions remain available for backwards compatibility with external
+// projects and `--one-shot` callers.
+
+@cpp_extern
+private native base class Page
+
+@debug
+@cpp_extern("SKIP_switch_to_parent")
+@no_alloc
+private native fun switchToParent(Obstack): Page;
+
+@debug
+@cpp_extern("SKIP_restore_from_parent")
+@no_alloc
+private native fun restoreFromParent(Obstack, Page): void;
+
+// Deprecated: evaluate the expression directly under the default hybrid GC,
+// or extract a `@gc` helper function for deterministic O(1) reclamation of
+// multi-megabyte transient scratch.
+@deprecated(
+  "Evaluate the expression directly under the default hybrid GC, or annotate a helper function with @gc for explicit region reclamation.",
+)
+fun withRegionValue<T>(f: () ~> T): T {
+  if (isLocalGCEnabled()) {
+    return f()
+  };
+  optSaved: ?Obstack = None();
+  try {
+    !optSaved = Some(newObstack());
+    fresult = f();
+    destroyObstackWithValue(optSaved.fromSome(), fresult)
+  } catch {
+  | exn ->
+    optSaved match {
+    | Some(saved) ->
+      cexn = destroyObstackWithValue(saved, exn);
+      replaceExn(cexn);
+      throw cexn
+    | None() -> throw exn
+    }
+  }
+}
+
+/*
+  Use with caution!!!
+  If f is an unnamed closure, it can only capture variables from ancestors
+  obstack of saved.
+  If this mechanism is duplicated with a closure that accepts parameters,
+  the parameters must belong to the ancestors obstack of saved.
+  The f function can neither create nor delete obstacks.
+  The f function can't use callOnParentObstack.
+ */
+@debug
+private fun callOnParentObstack<T>(saved: Obstack, f: () -> T): T {
+  page = switchToParent(saved);
+  res = f();
+  restoreFromParent(saved, page);
+  res
+}
+
+// Deprecated: legacy obstack helper previously used by `*RegionFold*`.
+// Under the default hybrid GC, annotate a helper with `@gc` or use
+// `SKStore.withRegion` when transactional `Context` rollback is needed.
+@deprecated(
+  "Legacy obstack helper; under the default hybrid GC, annotate a helper with @gc or use SKStore.withRegion for transactional Context rollback.",
+)
+fun destroyObstackWithValueCheckContext<T>(
+  contextOpt: ?mutable Context,
+  value: T,
+  saved: Obstack,
+): T {
+  (icontextOpt, !value) = destroyObstackWithValue(
+    saved,
+    (contextOpt.map(ctx -> ctx.clone()), value),
+  );
+  icontextOpt.each(icontext ->
+    contextOpt.fromSome().replaceFromSaved(icontext)
+  );
+  value
+}
+
+// Deprecated: replace with a direct `for (k in it)` loop.
+// If each iteration allocates megabytes of transient scratch, extract the body
+// into a `@gc` helper function.
+@deprecated(
+  "Use a direct `for` loop under the default hybrid GC (extract a @gc helper for per-iteration multi-megabyte scratch).",
+)
+fun readOnlyWithRegionFold<K, T>(
+  contextOpt: ?readonly Context,
+  it: mutable Iterator<K>,
+  value: T,
+  fn: (?readonly Context, K, T) ~> T,
+): T {
+  if (isLocalGCEnabled()) {
+    result = value;
+    loop {
+      it.next() match {
+      | Some(k) -> !result = fn(contextOpt, k, result)
+      | None() -> return result
+      }
+    }
+  };
+  optSaved: ?Obstack = None();
+  valueInRegion = value;
+  try {
+    !optSaved = Some(newObstack());
+    loop {
+      saved = optSaved.fromSome();
+      callOnParentObstack(saved, it.next) match {
+      | Some(k) ->
+        !valueInRegion = fn(contextOpt, k, valueInRegion);
+        if (shouldGC(saved) != 0) {
+          !valueInRegion = destroyObstackWithValue(saved, valueInRegion);
+          !optSaved = Some(newObstack());
+        }
+      | None() -> break void
+      }
+    };
+    optSaved match {
+    | Some(saved) -> destroyObstackWithValue(saved, valueInRegion)
+    | None() -> value
+    }
+  } catch {
+  | exn ->
+    optSaved match {
+    | Some(saved) ->
+      cexn = destroyObstackWithValue(saved, exn);
+      replaceExn(cexn);
+      throw cexn
+    | None() -> throw exn
+    }
+  }
+}
+
+// Deprecated: replace with a direct `for (k in it)` loop.
+// If each iteration allocates megabytes of transient scratch, extract the body
+// into a `@gc` helper function (or use `SKStore.withCollectedRegion` when
+// targeting `--one-shot` / `--no-gc`).
+@deprecated(
+  "Use a direct `for` loop under the default hybrid GC (extract a @gc helper for per-iteration multi-megabyte scratch, or use SKStore.withCollectedRegion for --one-shot).",
+)
+fun withRegionFold<K, T>(
+  contextOpt: ?mutable Context,
+  it: mutable Iterator<K>,
+  value: T,
+  fn: (?mutable Context, K, T) ~> T,
+  collect: Bool = true,
+): T {
+  // A mapper with its own regions can retain a large graph. Avoid putting
+  // that graph in another region just to copy it when this fold finishes.
+  // Under the local GC, generational collection handles loop scratch directly
+  // without per-item parent-obstack switching or `shouldGC` polling.
+  if (!collect || isLocalGCEnabled()) {
+    result = value;
+    loop {
+      it.next() match {
+      | Some(key) -> !result = fn(contextOpt, key, result)
+      | None() -> return result
+      }
+    }
+  };
+
+  optSaved: ?Obstack = None();
+  valueInRegion = value;
+  try {
+    !optSaved = Some(newObstack());
+    loop {
+      saved = optSaved.fromSome();
+      callOnParentObstack(saved, it.next) match {
+      | Some(k) ->
+        !valueInRegion = fn(contextOpt, k, valueInRegion);
+        if (shouldGC(saved) != 0) {
+          !valueInRegion = destroyObstackWithValueCheckContext(
+            contextOpt,
+            valueInRegion,
+            saved,
+          );
+          !optSaved = Some(newObstack());
+        }
+      | None() -> break void
+      }
+    };
+    optSaved match {
+    | Some(saved) ->
+      destroyObstackWithValueCheckContext(contextOpt, valueInRegion, saved)
+    | None() -> value
+    }
+  } catch {
+  | exn ->
+    optSaved match {
+    | Some(saved) ->
+      cexn = destroyObstackWithValue(saved, exn);
+      replaceExn(cexn);
+      throw cexn
+    | None() -> throw exn
+    }
+  }
+}
+
+// Deprecated: replace with a direct `for (k in it)` loop.
+// If each iteration allocates megabytes of transient scratch, extract the body
+// into a `@gc` helper function.
+@deprecated(
+  "Use a direct `for` loop under the default hybrid GC (extract a @gc helper for per-iteration multi-megabyte scratch).",
+)
+fun withRegionFoldRec<K, T>(
+  contextOpt: ?mutable Context,
+  it: mutable Iterator<K>,
+  value: T,
+  fn: (?mutable Context, K, T) ~> T,
+): T {
+  if (isLocalGCEnabled()) {
+    result = value;
+    loop {
+      it.next() match {
+      | Some(k) -> !result = fn(contextOpt, k, result)
+      | None() -> return result
+      }
+    }
+  };
+  valueInRegion = value;
+  levels = 0;
+  loop {
+    it.next() match {
+    | Some(val) ->
+      !valueInRegion = withRegionFoldRecHelp(
+        contextOpt,
+        val,
+        it,
+        valueInRegion,
+        fn,
+        levels,
+      )
+    | None() -> break valueInRegion
+    };
+    !levels = levels + 1;
+  }
+}
+
+// Deprecated: internal helper for `withRegionFoldRec`.
+@deprecated(
+  "Internal helper for deprecated withRegionFoldRec; use a direct `for` loop instead.",
+)
+fun withRegionFoldRecHelp<K, T>(
+  contextOpt: ?mutable Context,
+  first: K,
+  it: mutable Iterator<K>,
+  value: T,
+  fn: (?mutable Context, K, T) ~> T,
+  level: Int,
+  optRoot: ?Obstack = None(),
+): T {
+  optSaved: ?Obstack = None();
+  try {
+    !optSaved = Some(newObstack());
+    root = optRoot.default(optSaved.fromSome());
+    valueInRegion = fn(contextOpt, first, value);
+    i = 0;
+    loop {
+      callOnParentObstack(root, it.next) match {
+      | Some(k) ->
+        if (level < 1) {
+          !valueInRegion = fn(contextOpt, k, valueInRegion);
+          if (i > 64) {
+            break void
+          }
+        } else {
+          !valueInRegion = withRegionFoldRecHelp(
+            contextOpt,
+            k,
+            it,
+            valueInRegion,
+            fn,
+            level - 1,
+            Some(root),
+          );
+          if (i > 8) {
+            break void
+          };
+        }
+      | None() -> break void
+      };
+      !i = i + 1;
+    };
+    optSaved match {
+    | Some(saved) ->
+      destroyObstackWithValueCheckContext(contextOpt, valueInRegion, saved)
+    | None() -> value
+    }
+  } catch {
+  | exn ->
+    optSaved match {
+    | Some(saved) ->
+      cexn = destroyObstackWithValue(saved, exn);
+      replaceExn(cexn);
+      throw cexn
+    | None() -> throw exn
+    }
+  }
+}
+
+module end;

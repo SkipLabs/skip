@@ -223,13 +223,6 @@ fun defaultDependencyMode(): Int {
 // are retained by very large initializations.
 const kPendingDepsFlushSize: Int = 4194304;
 
-// Up to this many pending read edges, an EagerDir initialization flushes them
-// in a region of its own (see EagerDir), so that the transient vectors of the
-// flush are released right away instead of living as long as the enclosing
-// region, e.g. that of the mapper creating many small subdirectories. Larger
-// flushes are done in place, since a region would copy the whole new index.
-const kPendingDepsRegionFlushSize: Int = 65536;
-
 // A balanced map of the `size` entries `entry(0)`, `entry(1)`, ..., sorted
 // by key without duplicates, built in O(size) instead of successive set()
 // calls, and without materializing the entries.
@@ -1724,15 +1717,7 @@ mutable class Context private {
 
   // Flushes the pending reads at the end of an EagerDir initialization.
   mutable fun flushDepsAfterInitialization(): void {
-    if (this.pendingDeps.isEmpty()) return void;
-    if (
-      !isLocalGCEnabled() &&
-      this.pendingDepsSize <= kPendingDepsRegionFlushSize
-    ) {
-      withRegion(this, (_, context) ~> context.flushDeps())
-    } else {
-      this.flushDeps()
-    }
+    this.flushDeps()
   }
 
   // `deps` with the pending reads added.
@@ -2310,18 +2295,16 @@ mutable class Context private {
     | _ -> invariant_violation("Wrong type for CHANGED_DIRS")
     };
     if (this.tick == start) return void;
-    readOnlyWithRegionFold(
-      Some(this),
-      this.sessions.filter((k, _) -> !ignoredSessions.contains(k)).values(),
-      void,
-      (ctx, sub, _) ~> {
-        affected = sub.dirNames(ctx.fromSome()).any(dirName ->
-          changedDirNames.contains(dirName)
-        );
-        if (!affected) return void;
-        ctx.fromSome().notifySub(sub, start);
-      },
-    )
+    for (sub in this.sessions.filter((k, _) ->
+      !ignoredSessions.contains(k)
+    ).values()) {
+      affected = sub.dirNames(this).any(dirName ->
+        changedDirNames.contains(dirName)
+      );
+      if (affected) {
+        this.notifySub(sub, start);
+      }
+    }
   }
 
   readonly fun getTick(): Tick {
@@ -3042,13 +3025,10 @@ class Contexts(main: Context, forks: SortedMap<String, Fork> = SortedMap[]) {
 @cpp_extern
 private native base class Obstack
 
-@cpp_extern
-private native base class Page
-
 // The low-level region primitives, private because callers reach the region
-// through the public with* wrappers (withRegion, withRegionVoid,
-// withRegionValue, ...), which reclaim the region on both the normal and the
-// exception path. Reach for these directly only to build another such wrapper.
+// through the public with* wrappers (withRegion, withRegionVoid, ...), which
+// reclaim the region on both the normal and the exception path. Reach for
+// these directly only to build another such wrapper.
 @debug
 @cpp_extern("SKIP_new_Obstack")
 @alloc("bounded")
@@ -3073,16 +3053,6 @@ private native fun collectObstackWithValueRaw<T>(Obstack, Box<T>): Box<T>;
 fun destroyObstackWithValue<T>(obstack: Obstack, value: T): T {
   destroyObstackWithValueRaw(obstack, Box(value)).unbox()
 }
-
-@debug
-@cpp_extern("SKIP_switch_to_parent")
-@no_alloc
-private native fun switchToParent(Obstack): Page;
-
-@debug
-@cpp_extern("SKIP_restore_from_parent")
-@no_alloc
-private native fun restoreFromParent(Obstack, Page): void;
 
 @debug
 @cpp_extern("SKIP_context_sync_v2")
@@ -3630,6 +3600,12 @@ private fun gcWithForkedContext<T>(pre: Context, f: (mutable Context) ~> T): T {
   f(pre.mclone())
 }
 
+// Runs `f` inside a region boundary with transactional `Context` rollback on
+// exception. Under the default hybrid GC (`--gc`), dispatches to a `@gc` helper
+// (reclaiming multi-megabyte scratch in O(1) on exit); for pure helpers that do
+// not need `Context` rollback or `--one-shot` compatibility, prefer annotating
+// a function with `@gc` directly. See `DeprecatedRegions.sk` for legacy fold /
+// value shims (`withRegionValue`, `*RegionFold*`).
 fun withRegion<T>(
   context: mutable Context,
   f: (Obstack, mutable Context) ~> T,
@@ -3666,6 +3642,10 @@ fun withRegion<T>(
   }
 }
 
+// Runs `f` inside a region boundary and discards scratch on exit. Under the
+// default hybrid GC (`--gc`), dispatches to a `@gc` helper; prefer annotating
+// a helper function with `@gc` directly unless `--one-shot` compatibility is
+// required.
 fun withRegionVoid<T>(f: () ~> void): void {
   if (isLocalGCEnabled()) {
     gcWithRegionVoid(f);
@@ -3676,27 +3656,6 @@ fun withRegionVoid<T>(f: () ~> void): void {
     !optSaved = Some(newObstack());
     f();
     destroyObstack(optSaved.fromSome());
-  } catch {
-  | exn ->
-    optSaved match {
-    | Some(saved) ->
-      cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
-      throw cexn
-    | None() -> throw exn
-    }
-  }
-}
-
-fun withRegionValue<T>(f: () ~> T): T {
-  if (isLocalGCEnabled()) {
-    return f()
-  };
-  optSaved: ?Obstack = None();
-  try {
-    !optSaved = Some(newObstack());
-    fresult = f();
-    destroyObstackWithValue(optSaved.fromSome(), fresult)
   } catch {
   | exn ->
     optSaved match {
@@ -3822,7 +3781,7 @@ fun withCollectedRegion<T: frozen, R: frozen>(
 // before the next one — and before the loop returns or a throw propagates. `f`
 // returns None() to keep looping or Some(v) to stop the loop with v.
 //
-// Unlike withRegion/withRegionVoid/withRegionValue, `f` is a `->` lambda: it may
+// Unlike withRegion/withRegionVoid, `f` is a `->` lambda: it may
 // read and write outer state and block (e.g. on a lock or condition wait), which
 // a frozen `~>` lambda cannot. In exchange the caller takes the same
 // responsibility as calling newObstack/destroyObstack directly — no value
@@ -3874,234 +3833,6 @@ fun withForkedContext<T>(
     saved = optSaved.fromSome();
     fresult = f(context.mclone());
     destroyObstackWithValue(saved, fresult)
-  } catch {
-  | exn ->
-    optSaved match {
-    | Some(saved) ->
-      cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
-      throw cexn
-    | None() -> throw exn
-    }
-  }
-}
-
-/*
-  Use with caution!!!
-  If f if a unnamed closure, It can only capture variables from ancestors obstack of saved.
-  If the this mechanism is duplicated with a closure the accept parameters,
-  the parameters must belong to the ancestors obstack of saved.
-  The f function can neither create nor delete obstacks.
-  The f function can't use callOnParentObstack.
- */
-@debug
-private fun callOnParentObstack<T>(saved: Obstack, f: () -> T): T {
-  page = switchToParent(saved);
-  res = f();
-  restoreFromParent(saved, page);
-  res
-}
-
-fun destroyObstackWithValueCheckContext<T>(
-  contextOpt: ?mutable Context,
-  value: T,
-  saved: Obstack,
-): T {
-  (icontextOpt, !value) = destroyObstackWithValue(
-    saved,
-    (contextOpt.map(ctx -> ctx.clone()), value),
-  );
-  icontextOpt.each(icontext ->
-    contextOpt.fromSome().replaceFromSaved(icontext)
-  );
-  value
-}
-
-fun readOnlyWithRegionFold<K, T>(
-  contextOpt: ?readonly Context,
-  it: mutable Iterator<K>,
-  value: T,
-  fn: (?readonly Context, K, T) ~> T,
-): T {
-  if (isLocalGCEnabled()) {
-    result = value;
-    loop {
-      it.next() match {
-      | Some(k) -> !result = fn(contextOpt, k, result)
-      | None() -> return result
-      }
-    }
-  };
-  optSaved: ?Obstack = None();
-  valueInRegion = value;
-  try {
-    !optSaved = Some(newObstack());
-    loop {
-      saved = optSaved.fromSome();
-      callOnParentObstack(saved, it.next) match {
-      | Some(k) ->
-        !valueInRegion = fn(contextOpt, k, valueInRegion);
-        if (shouldGC(saved) != 0) {
-          !valueInRegion = destroyObstackWithValue(saved, valueInRegion);
-          !optSaved = Some(newObstack());
-        }
-      | None() -> break void
-      }
-    };
-    optSaved match {
-    | Some(saved) -> destroyObstackWithValue(saved, valueInRegion)
-    | None() -> value
-    }
-  } catch {
-  | exn ->
-    optSaved match {
-    | Some(saved) ->
-      cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
-      throw cexn
-    | None() -> throw exn
-    }
-  }
-}
-
-fun withRegionFold<K, T>(
-  contextOpt: ?mutable Context,
-  it: mutable Iterator<K>,
-  value: T,
-  fn: (?mutable Context, K, T) ~> T,
-  collect: Bool = true,
-): T {
-  // A mapper with its own regions can retain a large graph. Avoid putting
-  // that graph in another region just to copy it when this fold finishes.
-  // Under the local GC, generational collection handles loop scratch directly
-  // without per-item parent-obstack switching or `shouldGC` polling.
-  if (!collect || isLocalGCEnabled()) {
-    result = value;
-    loop {
-      it.next() match {
-      | Some(key) -> !result = fn(contextOpt, key, result)
-      | None() -> return result
-      }
-    }
-  };
-
-  optSaved: ?Obstack = None();
-  valueInRegion = value;
-  try {
-    !optSaved = Some(newObstack());
-    loop {
-      saved = optSaved.fromSome();
-      callOnParentObstack(saved, it.next) match {
-      | Some(k) ->
-        !valueInRegion = fn(contextOpt, k, valueInRegion);
-        if (shouldGC(saved) != 0) {
-          !valueInRegion = destroyObstackWithValueCheckContext(
-            contextOpt,
-            valueInRegion,
-            saved,
-          );
-          !optSaved = Some(newObstack());
-        }
-      | None() -> break void
-      }
-    };
-    optSaved match {
-    | Some(saved) ->
-      destroyObstackWithValueCheckContext(contextOpt, valueInRegion, saved)
-    | None() -> value
-    }
-  } catch {
-  | exn ->
-    optSaved match {
-    | Some(saved) ->
-      cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
-      throw cexn
-    | None() -> throw exn
-    }
-  }
-}
-
-fun withRegionFoldRec<K, T>(
-  contextOpt: ?mutable Context,
-  it: mutable Iterator<K>,
-  value: T,
-  fn: (?mutable Context, K, T) ~> T,
-): T {
-  if (isLocalGCEnabled()) {
-    result = value;
-    loop {
-      it.next() match {
-      | Some(k) -> !result = fn(contextOpt, k, result)
-      | None() -> return result
-      }
-    }
-  };
-  valueInRegion = value;
-  levels = 0;
-  loop {
-    it.next() match {
-    | Some(val) ->
-      !valueInRegion = withRegionFoldRecHelp(
-        contextOpt,
-        val,
-        it,
-        valueInRegion,
-        fn,
-        levels,
-      )
-    | None() -> break valueInRegion
-    };
-    !levels = levels + 1;
-  }
-}
-
-fun withRegionFoldRecHelp<K, T>(
-  contextOpt: ?mutable Context,
-  first: K,
-  it: mutable Iterator<K>,
-  value: T,
-  fn: (?mutable Context, K, T) ~> T,
-  level: Int,
-  optRoot: ?Obstack = None(),
-): T {
-  optSaved: ?Obstack = None();
-  try {
-    !optSaved = Some(newObstack());
-    root = optRoot.default(optSaved.fromSome());
-    valueInRegion = fn(contextOpt, first, value);
-    i = 0;
-    loop {
-      callOnParentObstack(root, it.next) match {
-      | Some(k) ->
-        if (level < 1) {
-          !valueInRegion = fn(contextOpt, k, valueInRegion);
-          if (i > 64) {
-            break void
-          }
-        } else {
-          !valueInRegion = withRegionFoldRecHelp(
-            contextOpt,
-            k,
-            it,
-            valueInRegion,
-            fn,
-            level - 1,
-            Some(root),
-          );
-          if (i > 8) {
-            break void
-          };
-        }
-      | None() -> break void
-      };
-      !i = i + 1;
-    };
-    optSaved match {
-    | Some(saved) ->
-      destroyObstackWithValueCheckContext(contextOpt, valueInRegion, saved)
-    | None() -> value
-    }
   } catch {
   | exn ->
     optSaved match {
