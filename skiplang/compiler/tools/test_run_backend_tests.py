@@ -239,11 +239,17 @@ class PlainTests(unittest.TestCase):
             tools_dir = tmp_path / "tools"
             tools_dir.mkdir()
             (tools_dir / "tmp_run_unit_mod.py").write_text("""
-import os, unittest
+import os, pathlib, unittest
 
 class RunTests(unittest.TestCase):
     def test_ok(self):
-        self.assertTrue(os.path.isdir(os.environ["TMPDIR"]))
+        tmpdir = pathlib.Path(os.environ["TMPDIR"])
+        self.assertTrue(tmpdir.is_dir())
+        (tmpdir / "leftover.tmp").write_text("data")
+    def test_fail(self):
+        tmpdir = pathlib.Path(os.environ["TMPDIR"])
+        (tmpdir / "leftover.tmp").write_text("data")
+        self.fail("boom")
 """)
             mod, target, rc, out, elapsed = runner.run_unit(
                 0,
@@ -257,6 +263,28 @@ class RunTests(unittest.TestCase):
             self.assertEqual(target, "tmp_run_unit_mod.RunTests.test_ok")
             self.assertEqual(rc, 0, out)
             self.assertGreaterEqual(elapsed, 0.0)
+            self.assertFalse(
+                (tmp_path / "0000-tmp_run_unit_mod.RunTests.test_ok").exists()
+            )
+
+            _, _, fail_rc, _, _ = runner.run_unit(
+                1,
+                "tmp_run_unit_mod",
+                "tmp_run_unit_mod.RunTests.test_fail",
+                tools_dir,
+                dict(PYTHONDONTWRITEBYTECODE="1"),
+                tmp_path,
+            )
+            self.assertNotEqual(fail_rc, 0)
+            self.assertFalse(
+                (tmp_path / "0001-tmp_run_unit_mod.RunTests.test_fail").exists()
+            )
+
+    def test_dedupe_modules_preserves_order(self):
+        self.assertEqual(
+            runner.dedupe_modules(["test_b", "test_a", "test_b", "test_c"]),
+            ["test_b", "test_a", "test_c"],
+        )
 
     def test_module_returncode_preserves_signal_failures(self):
         self.assertEqual(runner.module_returncode([0, 0]), 0)

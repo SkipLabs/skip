@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
@@ -177,33 +178,41 @@ def discover_module_units(module, tools, split_methods=True):
             sys.path.remove(tools_str)
 
 
+def dedupe_modules(modules):
+    """Deduplicate module names while preserving order."""
+    return list(dict.fromkeys(modules))
+
+
 def run_unit(index, module, target, tools, env, root):
     unit_tmp = root / f"{index:04d}-{target}"
     unit_tmp.mkdir()
     started = time.monotonic()
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "unittest",
-            "--durations",
-            "0",
-            "-v",
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "unittest",
+                "--durations",
+                "0",
+                "-v",
+                target,
+            ],
+            cwd=tools,
+            env=dict(env, TMPDIR=str(unit_tmp)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return (
+            module,
             target,
-        ],
-        cwd=tools,
-        env=dict(env, TMPDIR=str(unit_tmp)),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    return (
-        module,
-        target,
-        result.returncode,
-        result.stdout,
-        time.monotonic() - started,
-    )
+            result.returncode,
+            result.stdout,
+            time.monotonic() - started,
+        )
+    finally:
+        shutil.rmtree(unit_tmp, ignore_errors=True)
 
 
 def module_returncode(returncodes):
@@ -276,7 +285,11 @@ def main():
     if not list(libraries.glob("*.sklib")):
         parser.error("--sysroot must contain .sklib archives")
     tools = Path(__file__).resolve().parent
-    modules = args.modules or sorted(p.stem for p in tools.glob("test_*.py"))
+    modules = (
+        dedupe_modules(args.modules)
+        if args.modules
+        else sorted(p.stem for p in tools.glob("test_*.py"))
+    )
     if args.shard:
         index, total = args.shard
         modules = shard_modules(modules, index, total)
