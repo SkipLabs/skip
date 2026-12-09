@@ -25,17 +25,6 @@ void sk_persistent_write(char* addr, size_t size) {
   (void)size;
 }
 
-void js_throw(void* exc, uint32_t rethow) {
-  (void)exc;
-  (void)rethow;
-  __builtin_trap();
-}
-
-void js_replace_exn(void* old, void* n) {
-  (void)old;
-  (void)n;
-}
-
 char* sk_get_external_pointer(void) {
   return NULL;
 }
