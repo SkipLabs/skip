@@ -54,6 +54,12 @@ clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   "$runtime_test_sources/gensym.c" -o "$runtime_test_dir/gensym"
 "$runtime_test_dir/gensym"
 
+clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  "$gensym_gc_flag" -pthread \
+  "$runtime_test_sources/gc_edge_cases_native.c" \
+  -o "$runtime_test_dir/gc-edge-cases-native"
+"$runtime_test_dir/gc-edge-cases-native"
+
 # Guard against wasm32 struct-return (`sret`) ABI mismatches on Skip<->C FFI
 # functions (#1389): `skc` lowers multi-field value classes to multi-value LLVM
 # returns, while Clang on wasm32 lowers C struct returns to an `sret` parameter.
@@ -193,6 +199,38 @@ clang --target=wasm32 -DSKIP32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin 
   "$runtime_test_dir/wasm-seg-dedup.o" -o "$runtime_test_dir/wasm-seg-dedup.wasm"
 node "$runtime_test_sources/wasm_segments_and_dedup.mjs" "$runtime_test_dir/wasm-seg-dedup.wasm"
 
+printf 'js_throw_oom\n' > "$runtime_test_dir/gc-edge-cases-wasm.imports"
+clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
+  -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
+  -Wall -Wextra -Werror -Wno-c2x-extensions \
+  -I"$runtime_test_sources/.." -c "$runtime_test_sources/../runtime32_specific.c" \
+  -o "$runtime_test_dir/runtime32-specific.o"
+clang --target=wasm32 -DSKIP32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin \
+  -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
+  -Wall -Wextra -Werror -Wno-c2x-extensions -I"$runtime_test_sources/.." -c \
+  "$runtime_test_sources/gc_edge_cases_wasm.c" \
+  -o "$runtime_test_dir/gc-edge-cases-wasm.o"
+"$runtime_test_linker" --no-entry --initial-memory=16777216 --gc-sections \
+  --allow-undefined-file="$runtime_test_dir/gc-edge-cases-wasm.imports" \
+  --export=test_w1_quarantine_isolation \
+  --export=test_w2_fresh_block_reentrant_oom \
+  --export=test_w3_large_alloc_reentrant_oom \
+  --export=test_w4_write_barrier_no_reentrant_gc \
+  --export=test_w5_intern_oom_trigger \
+  --export=test_w5_intern_oom_check \
+  --export=test_w6_single_major_gc_on_oom \
+  --export=test_w7_runWithGc_region_reclaim \
+  --export=test_w8_void_exit_oom_trigger \
+  --export=test_w8_void_exit_oom_check \
+  --export=test_w9_copy_roots_inflight_obj \
+  --export=test_w10_major_early_oom_trigger \
+  --export=test_w10_major_early_oom_check \
+  --export=test_w11_string_alloc_overflow \
+  "$runtime_test_dir/gc-edge-cases-wasm.o" "$runtime_test_dir/runtime32-specific.o" \
+  -o "$runtime_test_dir/gc-edge-cases-wasm.wasm"
+node "$runtime_test_sources/gc_edge_cases_wasm.mjs" \
+  "$runtime_test_dir/gc-edge-cases-wasm.wasm"
+
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -I"$runtime_test_sources/.." -c "$runtime_test_sources/string_to_float.c" \
   -o "$runtime_test_dir/string-to-float.o"
@@ -239,11 +277,6 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   "$runtime_test_dir/string-hash.o" -o "$runtime_test_dir/string-hash.wasm"
 node "$runtime_test_sources/string_hash.mjs" "$runtime_test_dir/string-hash.wasm"
 
-clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
-  -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
-  -Wall -Wextra -Werror -Wno-c2x-extensions \
-  -I"$runtime_test_sources/.." -c "$runtime_test_sources/../runtime32_specific.c" \
-  -o "$runtime_test_dir/runtime32-specific.o"
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -Wall -Wextra -Werror -Wno-c2x-extensions \
   -I"$runtime_test_sources/.." -c "$runtime_test_sources/int128_helpers.c" \

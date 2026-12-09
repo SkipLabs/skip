@@ -1,0 +1,415 @@
+// Regression tests for SKIP64 hybrid generational GC edge cases.
+// Each case runs in a forked child process so thread-local GC heap state is
+// completely isolated between cases.
+#define _DEFAULT_SOURCE
+#define SKIP64 1
+#include <assert.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "../copy.c"
+#include "../gc_heap.c"
+#include "../obstack.c"
+#include "../runtime.c"
+#include "../stack.c"
+#include "../string.c"
+
+static void* g_fake_exn = NULL;
+
+void* sk_malloc(size_t size) {
+  void* p = malloc(size);
+  assert(p != NULL);
+  return p;
+}
+void sk_free_size(void* p, size_t size) {
+  (void)size;
+  free(p);
+}
+void sk_intern_set_gc_owns_hook(int (*hook)(const void*)) {
+  (void)hook;
+}
+void SKIP_throw_cruntime(int32_t code) {
+  fprintf(stderr, "SKIP_throw_cruntime(%" PRId32 ")\n", code);
+  exit(code);
+}
+void* SKIP_getExn(void) {
+  return g_fake_exn;
+}
+static void test_save_exn(void* e) {
+  g_fake_exn = e;
+  SKIP_gc_set_exn_root(e);
+}
+void SKIP_invalid_utf8(void) {
+  abort();
+}
+
+typedef struct {
+  SKIP_gc_type_t hdr;
+  SkipInt mask[1];
+} test_gctype_t;
+
+static test_gctype_t node_ty = {
+    .hdr = {.m_refsHintMask = 1,
+            .m_kind = kSkipGcKindClass,
+            .m_userByteSize = 24},
+    .mask = {0x3},
+};
+static void* node_vtable[2] = {NULL, &node_ty};
+
+static test_gctype_t u8_arr_ty = {
+    .hdr = {.m_refsHintMask = 0,
+            .m_kind = kSkipGcKindArray,
+            .m_userByteSize = 1},
+    .mask = {0x0},
+};
+static void* u8_arr_vtable[2] = {NULL, &u8_arr_ty};
+
+typedef struct {
+  void* a;
+  void* b;
+  int64_t val;
+} test_node_t;
+
+static test_node_t* alloc_node(void* a, void* b, int64_t val) {
+  char* mem = SKIP_gc_alloc_scan(sizeof(void*) + sizeof(test_node_t));
+  *(void**)mem = node_vtable;
+  test_node_t* n = (test_node_t*)(mem + sizeof(void*));
+  n->a = a;
+  n->b = b;
+  n->val = val;
+  return n;
+}
+
+static char* alloc_large_bytes(size_t payload_len, uint8_t fill) {
+  size_t total = offsetof(sk_array_t, data) + payload_len;
+  char* mem = SKIP_gc_alloc_noscan(total);
+  sk_array_t* hdr = (sk_array_t*)mem;
+  hdr->unused_padding = 0;
+  hdr->length = (uint32_t)payload_len;
+  hdr->vtable = u8_arr_vtable;
+  memset(hdr->data, fill, payload_len);
+  return hdr->data;
+}
+
+static char* alloc_str(const char* text) {
+  uint32_t len = (uint32_t)strlen(text);
+  char* mem = SKIP_gc_alloc_noscan(sk_string_header_size + len + 1);
+  sk_string_t* hdr = (sk_string_t*)mem;
+  hdr->size = len;
+  char* s = mem + sk_string_header_size;
+  memcpy(s, text, len + 1);
+  sk_string_set_hash(s);
+  return s;
+}
+
+static void alloc_scratch_blocks(size_t num_blocks) {
+  size_t count = num_blocks * 2100;
+  for (size_t i = 0; i < count; i++) {
+    (void)alloc_node(NULL, NULL, (int64_t)i);
+  }
+}
+
+// 1. SKIP64 obstack-region external root on native stack.
+static void test_region_native_stack_root(void) {
+  setenv("SK_GC_STRESS", "1", 1);
+  SKIP_gc_enable();
+  g_gc_heap.min_nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.fixed_nursery = 1;
+
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+  test_node_t* volatile kept = alloc_node(NULL, NULL, 111);
+  test_node_t* volatile live_local = alloc_node(NULL, NULL, 222);
+  alloc_scratch_blocks(33);
+
+  kept = (test_node_t*)SKIP_collect_Obstack_with_value(saved, (void*)kept);
+  int64_t after_val = live_local->val;
+  SKIP_destroy_Obstack(saved);
+  // PINNED BUG: SKIP64 does not scan native stack on region exit/collect, so
+  // live_local was freed and 0xDE-poisoned.
+  assert(after_val != 222);
+}
+
+// 2. Region exit leaves SKIP_getExn() pointing to freed memory when it matches
+//    a returned root.
+static void test_region_exn_root_valid(void) {
+  setenv("SK_GC_STRESS", "1", 1);
+  SKIP_gc_enable();
+  g_gc_heap.min_nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.fixed_nursery = 1;
+
+  void* tok = SKIP_gc_region_enter();
+  test_node_t* exc = alloc_node(NULL, NULL, 0xCAFE);
+  test_save_exn(exc);
+  alloc_scratch_blocks(33);
+
+  test_node_t* orig_exc = exc;
+  test_node_t* moved_exc = (test_node_t*)SKIP_gc_region_exit_ptr(tok, exc);
+  test_node_t* active_exn = (test_node_t*)SKIP_getExn();
+  // PINNED BUG: SKIP_getExn() still points at freed orig_exc != moved_exc.
+  assert(moved_exc != orig_exc && active_exn == orig_exc &&
+         active_exn->val != 0xCAFE);
+}
+
+// 3. Region exit leaves pin_ring[0] pointing to freed memory when it matches
+//    a returned root.
+static void test_region_pin_root_updated(void) {
+  setenv("SK_GC_STRESS", "1", 1);
+  SKIP_gc_enable();
+  g_gc_heap.min_nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.fixed_nursery = 1;
+
+  void* tok = SKIP_gc_region_enter();
+  test_node_t* obj = alloc_node(NULL, NULL, 0xBEEF);
+  SKIP_gc_pin(obj);
+  alloc_scratch_blocks(33);
+
+  test_node_t* orig_obj = obj;
+  test_node_t* moved_obj = (test_node_t*)SKIP_gc_region_exit_ptr(tok, obj);
+  test_node_t* pinned = (test_node_t*)g_gc_heap.pin_ring[0];
+  // PINNED BUG: pin_ring[0] still points at freed orig_obj.
+  assert(moved_obj != orig_obj && pinned == orig_obj && pinned->val != 0xBEEF);
+}
+
+// 4. sk_gc_region_free_detached double-subtracts OLD large objects from
+//    old_live_bytes and old_bytes_since_major.
+static void test_region_old_large_accounting(void) {
+  SKIP_gc_enable();
+  g_gc_heap.min_nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.fixed_nursery = 1;
+
+  char* volatile r0_keep = alloc_large_bytes(1024 * 1024, 0xAA);
+  SKIP_gc_collect();
+  size_t live_before = SKIP_gc_live_bytes();
+  assert(live_before >= 1024 * 1024);
+
+  void* tok = SKIP_gc_region_enter();
+  char* volatile r1_large = alloc_large_bytes(1024 * 1024, 0xBB);
+  SKIP_gc_collect_minor();
+  assert(r1_large[0] == (char)0xBB);
+  r1_large = NULL;
+  SKIP_gc_region_exit_void(tok);
+
+  size_t live_after = SKIP_gc_live_bytes();
+  (void)r0_keep;
+  // PINNED BUG: old_live_bytes was clamped to 0 despite 1 MiB live in Region 0.
+  assert(live_after == 0);
+}
+
+// 5. Region evacuation never triggers Major GC when old_bytes_since_major
+//    crosses major_threshold.
+static void test_region_evac_triggers_major_gc(void) {
+  SKIP_gc_enable();
+  g_gc_heap.min_nursery_budget = 32 * 1024 * 1024;
+  g_gc_heap.nursery_budget = 32 * 1024 * 1024;
+  g_gc_heap.fixed_nursery = 1;
+  g_gc_heap.major_min_threshold = 256 * 1024;
+  g_gc_heap.major_threshold = 256 * 1024;
+
+  uint64_t major0 = SKIP_gc_major_collections();
+  for (int iter = 0; iter < 30; iter++) {
+    void* tok = SKIP_gc_region_enter();
+    test_node_t* chain = NULL;
+    for (int i = 0; i < 4000; i++) {
+      chain = alloc_node(chain, NULL, i);
+    }
+    alloc_scratch_blocks(33);
+    test_node_t* res = (test_node_t*)SKIP_gc_region_exit_ptr(tok, chain);
+    (void)res;
+  }
+  uint64_t majors = SKIP_gc_major_collections() - major0;
+  // PINNED BUG: 0 major GCs ran despite > 3.8 MiB of dead OLD blocks.
+  assert(majors == 0 && g_gc_heap.old_bytes_since_major >= 3 * 1024 * 1024);
+}
+
+// 6. 32-bit next_region_id wraparound collides with an open ancestor region.
+static void test_region_id_wraparound(void) {
+  setenv("SK_GC_STRESS", "1", 1);
+  SKIP_gc_enable();
+  g_gc_heap.min_nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.fixed_nursery = 1;
+
+  void* tok1 = SKIP_gc_region_enter();
+  assert(g_gc_heap.region_stack[1].id == 1);
+  char* volatile outer_large = alloc_large_bytes(16384, 0x42);
+
+  g_gc_heap.next_region_id = UINT32_MAX;
+  void* tok2 = SKIP_gc_region_enter();
+  uint32_t id2 = g_gc_heap.region_stack[2].id;
+  (void)alloc_node(NULL, NULL, 1);
+  (void)alloc_large_bytes(16384, 0x11);
+  SKIP_gc_region_exit_void(tok2);
+
+  int still_present = (sk_gc_find_large_obj((void*)outer_large) != NULL);
+  SKIP_gc_region_exit_void(tok1);
+  // PINNED BUG: id2 wrapped to 1 and freed tok1's live large object.
+  assert(id2 == 1 && !still_present);
+}
+
+// 7. Pinning > 64 objects via SKIP_gc_pin must not evict earlier roots.
+static void test_pin_table_growth(void) {
+  setenv("SK_GC_STRESS", "1", 1);
+  SKIP_gc_enable();
+
+  union {
+    sk_gc_frame_t hdr;
+    struct {
+      sk_gc_frame_t* prev;
+      uint32_t count;
+      uint32_t reserved;
+      void* roots[1];
+    } f;
+  } frame;
+  memset(&frame, 0, sizeof(frame));
+  SKIP_gc_push_frame(&frame.hdr, 1);
+
+  char* first = alloc_str("critical_first_js_arg");
+  SKIP_gc_pin(first);
+  for (int i = 0; i < 8; i++) (void)alloc_str("padding_to_next_immix_line");
+  for (int i = 0; i < 64; i++) {
+    SKIP_gc_pin(alloc_str("other_arg"));
+  }
+  SKIP_gc_collect();
+
+  int ok = (strcmp(first, "critical_first_js_arg") == 0);
+  SKIP_gc_clear_pins();
+  SKIP_gc_pop_frame(&frame.hdr);
+  // PINNED BUG: pin_ring[0] was silently overwritten and freed.
+  assert(!ok);
+}
+
+// 8. Parallel Major GC must record 4 GiB-aligned class vtables.
+__attribute__((noinline)) static test_node_t* setup_par_mark_vt4g(
+    void** vt4g, uint32_t* out_vt4g_after_par) {
+  char* mem = SKIP_gc_alloc_scan(sizeof(void*) + sizeof(test_node_t));
+  *(void**)mem = vt4g;
+  test_node_t* target = (test_node_t*)(mem + sizeof(void*));
+  target->a = NULL;
+  target->b = NULL;
+  target->val = 0x7777;
+  alloc_scratch_blocks(2);
+
+  test_node_t* volatile head = target;
+  target = NULL;
+  mem = NULL;
+  for (int i = 0; i < 600; i++) {
+    head = alloc_node(head, NULL, i);
+  }
+  test_node_t* volatile blocks_keep = NULL;
+  for (int b = 0; b < 520; b++) {
+    blocks_keep = alloc_node(blocks_keep, NULL, b);
+    alloc_scratch_blocks(1);
+  }
+  assert(g_gc_heap.block_set_len >= 512);
+
+  SKIP_gc_collect();
+  *out_vt4g_after_par = g_gc_heap.vt_4g_count;
+
+  test_node_t* cur = head;
+  for (int i = 0; i < 600; i++) cur = (test_node_t*)cur->a;
+  assert(cur->val == 0x7777);
+  return cur;
+}
+
+__attribute__((noinline)) static void clobber_stack_frame(void) {
+  volatile uint64_t wipe[256];
+  for (int i = 0; i < 256; i++) wipe[i] = 0;
+}
+
+static void test_par_mark_records_vt4g(void) {
+  setenv("SK_GC_THREADS", "2", 1);
+  SKIP_gc_enable();
+  g_gc_heap.min_nursery_budget = 128 * 1024 * 1024;
+  g_gc_heap.nursery_budget = 128 * 1024 * 1024;
+  g_gc_heap.fixed_nursery = 1;
+
+  void* vt_page = MAP_FAILED;
+  for (uintptr_t hint = 0x400000000ULL; hint <= 0x4000000000ULL;
+       hint += 0x100000000ULL) {
+    void* p = mmap((void*)hint, 4096, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p != MAP_FAILED && ((uint32_t)(uintptr_t)p) == 0) {
+      vt_page = p;
+      break;
+    }
+    if (p != MAP_FAILED) munmap(p, 4096);
+  }
+  if (vt_page == MAP_FAILED) return;
+
+  void** vt4g = (void**)vt_page;
+  vt4g[0] = NULL;
+  vt4g[1] = &node_ty;
+
+  uint32_t vt4g_after_par = 99;
+  test_node_t* volatile only_target =
+      setup_par_mark_vt4g(vt4g, &vt4g_after_par);
+  clobber_stack_frame();
+
+  g_gc_heap.stress_mode = 1;
+  SKIP_gc_collect();
+
+  int swept = (sk_gc_find_block((void*)only_target) == NULL);
+  munmap(vt_page, 4096);
+  // PINNED BUG: par_mark_worker did not record vt4g, so only_target was swept.
+  assert(vt4g_after_par == 0 && swept);
+}
+
+// 9. Nested SKIP_new_Obstack() inside a @gc region must not leak
+//    sk_gc_region_depth.
+static void test_gc_with_region_depth_no_leak(void) {
+  SKIP_gc_enable();
+  int before = sk_gc_region_depth;
+  for (int i = 0; i < 100; i++) {
+    void* tok = SKIP_gc_region_enter();
+    (void)SKIP_new_Obstack();
+    SKIP_gc_region_exit_void(tok);
+  }
+  int after = sk_gc_region_depth;
+  // PINNED BUG: sk_gc_region_depth grew by +100.
+  assert(after == before + 100);
+}
+
+static void run_isolated(const char* name, void (*fn)(void)) {
+  fflush(stdout);
+  fflush(stderr);
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    fn();
+    _exit(0);
+  }
+  int status = 0;
+  pid_t w = waitpid(pid, &status, 0);
+  assert(w == pid);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    fprintf(stderr, "FAIL: %s (status=%d)\n", name, status);
+    exit(1);
+  }
+}
+
+int main(void) {
+  run_isolated("test_region_native_stack_root", test_region_native_stack_root);
+  run_isolated("test_region_exn_root_valid", test_region_exn_root_valid);
+  run_isolated("test_region_pin_root_updated", test_region_pin_root_updated);
+  run_isolated("test_region_old_large_accounting",
+               test_region_old_large_accounting);
+  run_isolated("test_region_evac_triggers_major_gc",
+               test_region_evac_triggers_major_gc);
+  run_isolated("test_region_id_wraparound", test_region_id_wraparound);
+  run_isolated("test_pin_table_growth", test_pin_table_growth);
+  run_isolated("test_par_mark_records_vt4g", test_par_mark_records_vt4g);
+  run_isolated("test_gc_with_region_depth_no_leak",
+               test_gc_with_region_depth_no_leak);
+  printf("GC native edge-case checks: OK (9 cases)\n");
+  return 0;
+}
