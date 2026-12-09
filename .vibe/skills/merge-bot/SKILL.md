@@ -131,17 +131,26 @@ action=$(jq -r .action <<<"$dec")
      between `prepare` and `wait`. (`run` mode and the script's lock enforce
      this.)
 
-## Unattended mode
+## Unified UI & unattended mode
 
-`bin/merge-bot.sh run` follows `pick`'s decision loop by itself, spawning the
-fixers through `MERGE_BOT_AGENT_CMD` (default: headless
-`vibe --prompt-file ...` over the `references/*.md` briefs with tokens
-substituted by the script). The default fixer command runs the session with
-cwd in `$STATE_DIR/fixer-home` (a non-git scratch dir) and the PR worktree
-passed via `--add-dir`, so fixer sessions show up under their own folder in
-the Vibe sessions list instead of this repo's project; the brief tells the
-agent to `cd` into the worktree. Prefer the interactive loop above when you
-are the one operating the queue.
+- **Interactive (unified UI):** run `bin/merge-bot.sh` (or `ui` / `watch`) on a
+  TTY to open the live dashboard and control everything from one screen (`s`
+  start/stop bot, `↑/↓` select PR, `l` enqueue any PR #, `u` unauto, `a` abort
+  worktree, `o` open in browser, `P` process selected PR, `R`/`U` retry-red,
+  `r` refresh, `?` help, `d` detach, `q` quit). Running `bin/merge-bot.sh run`
+  on a TTY launches the same unified UI and starts the bot automatically.
+- **Headless / script-facing:** `bin/merge-bot.sh run --headless` (or any
+  non-TTY `run`) runs the unattended daemon loop without a UI, spawning fixers
+  through `MERGE_BOT_AGENT_CMD` (default: headless `vibe --prompt-file ...`
+  over the `references/*.md` briefs with tokens substituted by the script). All
+  script-facing subcommands (`scan`, `pick`, `status`, `board`, `prepare`,
+  `push`, `abort`, `wait`, `comment`, `enqueue`, `unauto`, `process`,
+  `retry-red`, `selftest`) keep their exact CLI arguments. The default fixer
+  command runs the session with cwd in `$STATE_DIR/fixer-home` (a non-git
+  scratch dir) and the PR worktree passed via `--add-dir`, so fixer sessions
+  show up under their own folder in the Vibe sessions list instead of this
+  repo's project; the brief tells the agent to `cd` into the worktree. Prefer
+  the interactive loop above when you are the one operating the queue.
 
 ## Where the bot works
 
