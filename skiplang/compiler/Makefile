@@ -132,11 +132,11 @@ bootstrap_vtable = $(patsubst bootstrap/%.gz,build/%,$(wildcard bootstrap/$(1)_v
 
 stage0/bin/skc: build/skc_out64.ll $(call bootstrap_vtable,skc) build/libskip_runtime64.a build/libbacktrace.a
 	mkdir -p $(@D)
-	clang++ $(STAGE0_LDFLAGS) $(CXXFLAGS) -o $@ $^ -lpthread -g3
+	clang++ $(STAGE0_LDFLAGS) $(CXXFLAGS) -o $@ $^ -lpthread
 
 stage0/bin/skargo: build/skargo_out64.ll $(call bootstrap_vtable,skargo) stage0/lib/libstd.sklib
 	mkdir -p $(@D)
-	clang++ $(STAGE0_LDFLAGS) $(CXXFLAGS) -o $@ $^ -lpthread -g3
+	clang++ $(STAGE0_LDFLAGS) $(CXXFLAGS) -o $@ $^ -lpthread
 ifeq ($(shell uname -s),Darwin)
 # The bootstrap skargo crashes when nproc is missing, as on macOS.
 	printf '#!/bin/sh\nexec sysctl -n hw.ncpu\n' > $(@D)/nproc
@@ -145,7 +145,7 @@ endif
 
 stage0/bin/skfmt: build/skfmt_out64.ll $(call bootstrap_vtable,skfmt) stage0/lib/libstd.sklib
 	mkdir -p $(@D)
-	clang++ $(STAGE0_LDFLAGS) $(CXXFLAGS) -o $@ $^ -lpthread -g3
+	clang++ $(STAGE0_LDFLAGS) $(CXXFLAGS) -o $@ $^ -lpthread
 
 # skc+skfmt are one grouped (&:) target: a single `skargo build --bins` run in
 # `stageN/target`. Once it finishes, `stageN/lib/libstd.sklib` runs `skargo

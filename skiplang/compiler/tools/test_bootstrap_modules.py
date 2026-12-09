@@ -167,6 +167,7 @@ class BootstrapModuleTests(unittest.TestCase):
         )
         self.assertIn("build/skc_out64.ll", link)
         self.assertIn("build/skc_vtables64.ll", link)
+        self.assertNotIn("-g3", link)
 
 
 if __name__ == "__main__":
