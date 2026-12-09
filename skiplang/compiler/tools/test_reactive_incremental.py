@@ -1274,6 +1274,124 @@ class ReactiveIncrementalTests(unittest.TestCase):
             re.search(r'\b(?:call|invoke)\b[^\n]*@"sk\.step"', main_ll_3)
         )
 
+    def test_multi_stage_error_recovery_and_sliced_db_integrity(self):
+        # Exercises multi-step error-then-recovery on `--init`/`--data` under
+        # `SKC_STEP_SLICE_BYTES=1` (committing every pipeline slice):
+        # syntax error, module-visibility error, inheritance error, repeated
+        # typing error, and mid-pipeline specialization error (polymorphic
+        # recursion > kMaxTypeDepth), verifying clean diagnostics, no stale
+        # binary output, and full recovery without corrupting `state.db`.
+        flags = ["-O0", "--verify"]
+        env_extra = {"SKC_STEP_SLICE_BYTES": "1"}
+        untouched = self.write("untouched.sk", 'fun tag(): String { "ok" }\n')
+        lib_ok = (
+            "module Lib;\n"
+            "private fun secret(): Int { 1 }\n"
+            "fun pubVal(): Int { secret() + 9 }\n"
+            "base class Base {\n"
+            "  fun required(): Int;\n"
+            "  fun locked(): Int { 5 }\n"
+            "}\n"
+            "class Impl() extends Base {\n"
+            "  fun required(): Int { 2 }\n"
+            "}\n"
+            "module end;\n"
+        )
+        main_ok = (
+            "untracked fun main(): void {\n"
+            "  print_raw(`${tag()}:${Lib.pubVal() + Lib.Impl().required()}`)\n"
+            "}\n"
+        )
+        lib = self.write("lib.sk", lib_ok)
+        main = self.write("main.sk", main_ok)
+        files = [untouched, lib, main]
+
+        self.build(files, flags, env_extra=env_extra)
+        self.assertEqual(self.run_binary(), "ok:12")
+
+        # Remove binary before introducing errors so we assert no stale/leaked
+        # output is emitted on any failed stage.
+        self.binary.unlink()
+
+        # 1. Syntax error.
+        self.write("main.sk", "untracked fun main(): void {\n  print_raw(\n")
+        res = self.build(files, flags, expect_ok=False, env_extra=env_extra)
+        self.assertIn("main.sk", res.stderr)
+        self.assertNotIn("Invariant violation", res.stderr)
+        self.assertFalse(self.binary.exists())
+
+        # 2. Visibility error (accessing private module function).
+        self.write(
+            "main.sk",
+            "untracked fun main(): void { print_raw(Lib.secret().toString()) }\n",
+        )
+        res = self.build(files, flags, expect_ok=False, env_extra=env_extra)
+        self.assertIn("private", res.stderr)
+        self.assertNotIn("Invariant violation", res.stderr)
+        self.assertFalse(self.binary.exists())
+
+        # 3. Inheritance error (overriding final method).
+        self.write("main.sk", main_ok)
+        self.write(
+            "lib.sk",
+            lib_ok.replace(
+                "  fun required(): Int { 2 }\n",
+                "  fun required(): Int { 2 }\n  fun locked(): Int { 9 }\n",
+            ),
+        )
+        res = self.build(files, flags, expect_ok=False, env_extra=env_extra)
+        self.assertIn("overridable", res.stderr)
+        self.assertNotIn("Invariant violation", res.stderr)
+        self.assertFalse(self.binary.exists())
+
+        # 4. Typing error, retried unchanged to confirm failed slice was not
+        # committed as clean.
+        self.write("lib.sk", lib_ok)
+        self.write(
+            "main.sk",
+            (
+                'fun bad(): Int { "nope" }\n'
+                "untracked fun main(): void { print_raw(bad().toString()) }\n"
+            ),
+        )
+        for _ in range(2):
+            res = self.build(files, flags, expect_ok=False, env_extra=env_extra)
+            self.assertIn("incompatible", res.stderr)
+            self.assertNotIn("Invariant violation", res.stderr)
+            self.assertFalse(self.binary.exists())
+
+        # 5. Mid-pipeline backend specialization error (unbounded polymorphic
+        # recursion), retried unchanged to confirm backend failure does not
+        # corrupt or falsely commit `state.db`.
+        self.write(
+            "main.sk",
+            (
+                "fun blowup<T>(x: T, n: Int): Int {\n"
+                "  if (n <= 0) 0 else blowup(Array[x], n - 1)\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                "  print_raw(blowup(1, 5).toString())\n"
+                "}\n"
+            ),
+        )
+        for _ in range(2):
+            res = self.build(files, flags, expect_ok=False, env_extra=env_extra)
+            self.assertIn("Polymorphic recursion", res.stderr)
+            self.assertNotIn("Invariant violation", res.stderr)
+            self.assertFalse(self.binary.exists())
+
+        # 6. Clean recovery with a new valid edit.
+        self.write(
+            "lib.sk",
+            lib_ok.replace(
+                "fun pubVal(): Int { secret() + 9 }",
+                "fun pubVal(): Int { secret() + 90 }",
+            ),
+        )
+        self.write("main.sk", main_ok)
+        self.build(files, flags, env_extra=env_extra)
+        self.assertEqual(self.run_binary(), "ok:93")
+
 
 if __name__ == "__main__":
     unittest.main()
