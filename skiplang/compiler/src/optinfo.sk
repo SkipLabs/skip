@@ -237,7 +237,39 @@ mutable class .OptimizerInfo{
             MethodKey(call.method, methodSuperposition),
           ) match {
           | Some(code) ->
-            callee = FunSuperpositionID(sc.superposition, methodSuperposition);
+            defaultCallee = FunSuperpositionID(
+              sc.superposition,
+              methodSuperposition,
+            );
+            callee = env.sfuns.maybeGet(code) match {
+            | Some(mf) if (!mf.superpositions.contains(defaultCallee)) ->
+              if (mf.superpositions.size() == 1) {
+                mf.superpositions.values().next().fromSome()
+              } else {
+                // Inherited method on a multi-superposition host function:
+                // find the unique superposition whose receiver class is a
+                // supertype of `sc` with matching method type arguments.
+                matched = (None() : ?FunSuperpositionID);
+                for (fsposn in mf.superpositions) {
+                  if (
+                    fsposn.method == methodSuperposition &&
+                    !mf.funType.params.isEmpty() &&
+                    sc.supertypes.contains(
+                      mf.funType.params[0].typeInSuperposition(fsposn).sclassID,
+                    )
+                  ) {
+                    matched match {
+                    | None() -> !matched = Some(fsposn)
+                    | Some(_) ->
+                      !matched = None();
+                      break void
+                    }
+                  }
+                };
+                matched.default(defaultCallee)
+              }
+            | _ -> defaultCallee
+            };
             func(sc, code, sposn, callee)
           | None() -> true
           }
