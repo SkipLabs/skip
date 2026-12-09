@@ -456,10 +456,8 @@ int test_w8_void_exit_oom_check(void) {
       break;
     }
   }
-  // PINNED BUG: sk_gc_in_collect reset to 0 with stuck region_depth and freed
-  // pointer still in large_set.
-  return (sk_gc_in_collect == 0 && g_gc_heap.region_depth == 1 &&
-          still_in_large_set)
+  return (sk_gc_in_collect == 0 && g_gc_heap.region_depth == 0 &&
+          !still_in_large_set)
              ? 0
              : 1;
 }
@@ -565,11 +563,10 @@ void test_w10_major_early_oom_trigger(void) {
 
 int test_w10_major_early_oom_check(void) {
   SKIP_gc_restore_frame(NULL);
-  // PINNED BUG: old_bytes zeroed and blk->in_recyclable == 1 detached.
   return (sk_gc_in_collect == 0 && g_r10_old_before > 0 &&
-          g_gc_heap.region_stack[1].old_bytes == 0 && g_r10_blk != NULL &&
-          g_r10_blk->in_recyclable == 1 &&
-          g_gc_heap.region_stack[1].recyclable[SK_GC_KIND_SCAN] == NULL)
+          g_gc_heap.region_stack[1].old_bytes == g_r10_old_before &&
+          g_r10_blk != NULL && g_r10_blk->in_recyclable == 1 &&
+          g_gc_heap.region_stack[1].recyclable[SK_GC_KIND_SCAN] == g_r10_blk)
              ? 0
              : 1;
 }

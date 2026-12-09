@@ -62,17 +62,11 @@ for (const fn of [
   assert.equal(exp.test_w5_intern_oom_check(), 0, "W5 check failed");
 }
 
-// W8: void region exit OOM
+// W8: void region exit frees large objects in O(1) without allocating, so it
+// never OOMs or leaves freed pointers in large_set / stuck region_depth.
 {
   const exp = freshInstance();
-  let threwOom = false;
-  try {
-    exp.test_w8_void_exit_oom_trigger();
-  } catch (e) {
-    if (e instanceof SimulatedOomError) threwOom = true;
-    else throw e;
-  }
-  assert.equal(threwOom, true, "W8 expected OOM");
+  exp.test_w8_void_exit_oom_trigger();
   assert.equal(exp.test_w8_void_exit_oom_check(), 0, "W8 check failed");
 }
 

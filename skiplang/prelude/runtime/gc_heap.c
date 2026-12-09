@@ -2710,6 +2710,15 @@ static void sk_gc_collect_major_internal(void) {
   }
 #endif
   sk_gc_flush_cursors();
+  // Pre-allocate mark stack BEFORE clearing region recyclable lists,
+  // `old_bytes`, or block bitmaps so an immediate OOM leaves the heap and
+  // region metadata completely intact. Once Step 1 starts clearing state,
+  // mark `sk_gc_in_collect = 2` so SKIP_gc_restore_frame will not silently
+  // resume a corrupted Wasm32 heap if a mid-collection OOM throws.
+  sk_gc_mark_stack_t* stack = &g_gc_heap.mark_stack;
+  sk_gc_mark_stack_init(stack, STACK_INIT_CAPACITY);
+  sk_gc_in_collect = 2;
+
   for (uint32_t d = 0; d <= g_gc_heap.region_depth; d++) {
     g_gc_heap.region_stack[d].recyclable[0] = NULL;
     g_gc_heap.region_stack[d].recyclable[1] = NULL;
@@ -2721,13 +2730,6 @@ static void sk_gc_collect_major_internal(void) {
     g_gc_heap.region_stack[d].evac_end[1] = NULL;
     g_gc_heap.region_stack[d].old_bytes = 0;
   }
-  // Pre-allocate mark stack before clearing old_line_bits/mark_bits so an
-  // immediate OOM leaves the heap intact. Once Step 1 starts clearing bitmaps,
-  // mark `sk_gc_in_collect = 2` so SKIP_gc_restore_frame will not silently
-  // resume a corrupted Wasm32 heap if a mid-collection OOM throws.
-  sk_gc_mark_stack_t* stack = &g_gc_heap.mark_stack;
-  sk_gc_mark_stack_init(stack, STACK_INIT_CAPACITY);
-  sk_gc_in_collect = 2;
 
   g_gc_heap.young_blocks = NULL;
   g_gc_heap.young_large = NULL;
@@ -3651,8 +3653,6 @@ static void sk_gc_region_free_detached(sk_gc_region_t* reg) {
   reg->evac_end[1] = NULL;
 
   if (reg->large_count > 0) {
-    int large_changed = 0;
-    size_t surviving_large = 0;
     sk_gc_large_t** ypp = &g_gc_heap.young_large;
     while (*ypp != NULL) {
       if ((*ypp)->region_id == rid) {
@@ -3678,22 +3678,21 @@ static void sk_gc_region_free_detached(sk_gc_region_t* reg) {
         if (g_gc_heap.cur_large_bytes >= lg->payload_size) {
           g_gc_heap.cur_large_bytes -= lg->payload_size;
         }
+        // Remove in O(1) without allocating so freeing a region can never OOM
+        // and leave freed pointers in `large_set` or a stuck `region_depth`.
+        sk_gc_large_set_remove(lg);
         if (g_gc_heap.stress_mode) {
           memset(lg + 1, 0xDE, lg->payload_size);
         }
         sk_gc_sys_free(lg, sizeof(sk_gc_large_t) + lg->payload_size);
         g_gc_heap.freed_large++;
-        large_changed = 1;
-      } else {
-        surviving_large++;
       }
       lg = next_lg;
     }
     reg->large_count = 0;
-    if (large_changed) {
-      size_t target = 64;
-      while (target * 7 < (surviving_large + 1) * 10) target *= 2;
-      sk_gc_large_set_rebuild(target);
+    if (g_gc_heap.large_set_len == 0) {
+      g_gc_heap.large_min_addr = 0;
+      g_gc_heap.large_max_addr = 0;
     }
   }
 
