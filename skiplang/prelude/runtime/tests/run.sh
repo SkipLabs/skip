@@ -296,7 +296,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
 "$runtime_test_linker" --no-entry --gc-sections \
   --export=test_etry_normal --export=test_etry_throw \
   --export=test_get_exn --export=test_get_recorded_exn_root \
-  --export-if-defined=__cpp_exception \
+  --export-if-defined=__cpp_exception --export-if-defined=SKIP_clearExn \
   "$runtime_test_dir/wasm-etry-gc.o" "$runtime_test_dir/preamble32.o" \
   "$runtime_test_dir/runtime32-specific.o" \
   -o "$runtime_test_dir/wasm-etry-gc.wasm"
