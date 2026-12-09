@@ -11,6 +11,11 @@ BLACK_VERSION:=$(shell grep '^black==' requirements-dev.txt | cut -d'=' -f3)
 PLAYWRIGHT_REPORTER?="line"
 SKARGO_PROFILE?=release
 SKARGO_JOBS?=4
+# Opt-in one-shot compilation (e.g. SKARGO_ONE_SHOT=1 in ephemeral CI builds)
+# to avoid creating throwaway state.db / ThinLTO caches; gated on `skargo
+# build --help` so older toolchains without --one-shot degrade gracefully.
+SKARGO_ONE_SHOT?=
+skargo_one_shot=$(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
 SKDB_WASM=sql/target/wasm32-unknown-unknown/$(SKARGO_PROFILE)/skdb.wasm
 SKDB_BIN=sql/target/host/$(SKARGO_PROFILE)/skdb
 SDKMAN_DIR?=$(HOME)/.sdkman
@@ -48,6 +53,9 @@ build/package/package.json:
 	@echo "  }" >> build/package/package.json
 	@echo "}" >> build/package/package.json
 
+# Wasm32 builds deliberately omit $(skargo_one_shot): the reactive backend
+# compiles Wasm units in parallel (faster than legacy single-threaded wasm-ld
+# LTO) and preserves Wasm32 hybrid GC required by Write-csv memory bounds.
 sql/target/wasm32-unknown-unknown/dev/skdb.wasm: sql/src/* $(SKDB_CROSS_SRCS)
 	cd sql && skargo build --jobs $(SKARGO_JOBS) --target wasm32-unknown-unknown --bin skdb
 
@@ -62,10 +70,10 @@ $(SDKMAN_DIR):
 ################################################################################
 
 sql/target/host/dev/skdb: sql/src/* $(SKDB_CROSS_SRCS)
-	cd sql && skargo build --jobs $(SKARGO_JOBS)
+	cd sql && skargo build $(skargo_one_shot) --jobs $(SKARGO_JOBS)
 
 sql/target/host/release/skdb: sql/src/* $(SKDB_CROSS_SRCS)
-	cd sql && skargo build --jobs $(SKARGO_JOBS) --release --bin skdb
+	cd sql && skargo build $(skargo_one_shot) --jobs $(SKARGO_JOBS) --release --bin skdb
 
 # TODO: keeping this for now as nearly all test scripts refer to build/skdb
 build/skdb: $(SKDB_BIN)

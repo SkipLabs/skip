@@ -7,6 +7,11 @@ endif
 
 SDKMAN_DIR?=$(HOME)/.sdkman
 SKARGO_JOBS?=4
+# Opt-in one-shot compilation (e.g. SKARGO_ONE_SHOT=1 in ephemeral CI builds)
+# to avoid creating throwaway state.db / ThinLTO caches; gated on `skargo
+# build --help` so older toolchains without --one-shot degrade gracefully.
+SKARGO_ONE_SHOT?=
+skargo_one_shot=$(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
 MAKEFLAGS += --no-print-directory
 
 REAL_DIR=$(shell realpath $(ROOT_DIR))
@@ -36,4 +41,4 @@ $(SKDB_DATABASES):
 	@mkdir -p $(SKDB_DATABASES)
 
 $(SKDB_CMD): $(SKDB_SRCS)
-	@cd $(REAL_DIR);skargo b --jobs $(SKARGO_JOBS) --release --bin skdb
+	@cd $(REAL_DIR) && skargo b $(skargo_one_shot) --jobs $(SKARGO_JOBS) --release --bin skdb
