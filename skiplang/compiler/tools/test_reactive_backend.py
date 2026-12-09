@@ -75,9 +75,11 @@ def find_llvm_bin():
 
 
 def list_reactive_cases(mode="all"):
+    env = dict(os.environ, REACTIVE_MODE=mode)
+    env.pop("REACTIVE_TESTS", None)
     result = subprocess.run(
         ["bash", str(RUN_SH), "--list"],
-        env=dict(os.environ, REACTIVE_MODE=mode),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -124,34 +126,55 @@ def o2_case_groups():
 
 
 def run_reactive_codegen(test_case, mode, cases=None):
+    if cases is not None and not cases:
+        raise ValueError("cases must be non-empty when provided")
+    compiler_bin = Path(os.environ["SKC_COMPILER_BIN"]).resolve()
+    sysroot_dir = Path(os.environ["SKC_SYSROOT_DIR"]).resolve()
     with tempfile.TemporaryDirectory(prefix=f"reactive-codegen-{mode}-") as tmp:
         root = Path(tmp)
         skc_dir = root / "skc_dir"
         skc_dir.mkdir()
-        (skc_dir / "skc").symlink_to(os.environ["SKC_COMPILER_BIN"])
-        (skc_dir / "deps").symlink_to(os.environ["SKC_SYSROOT_DIR"])
+        (skc_dir / "skc").symlink_to(compiler_bin)
+        (skc_dir / "deps").symlink_to(sysroot_dir)
         out_dir = root / "out"
         env = dict(os.environ, LLVM_BIN=find_llvm_bin(), REACTIVE_MODE=mode)
         if cases is not None:
             env["REACTIVE_TESTS"] = " ".join(cases)
         else:
             env.pop("REACTIVE_TESTS", None)
-        result = subprocess.run(
-            ["bash", str(RUN_SH), str(skc_dir), str(out_dir)],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=1200,
+        label = (
+            f"REACTIVE_MODE={mode} "
+            f"REACTIVE_TESTS={env.get('REACTIVE_TESTS', '<all>')}"
         )
-        test_case.assertEqual(result.returncode, 0, result.stdout)
+        try:
+            result = subprocess.run(
+                ["bash", str(RUN_SH), str(skc_dir), str(out_dir)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=1200,
+            )
+        except subprocess.TimeoutExpired as exc:
+            partial = exc.stdout or ""
+            if isinstance(partial, bytes):
+                partial = partial.decode("utf-8", errors="replace")
+            test_case.fail(
+                f"{label} timed out after {exc.timeout}s:\n{partial}"
+            )
+        test_case.assertEqual(result.returncode, 0, f"{label}\n{result.stdout}")
 
 
 def attach_case_tests(cls, mode, groups):
     """Attach one `test_*` method per `(group_name, cases)` entry onto `cls`."""
     cls._case_groups = {}
     for group_name, cases in groups:
+        selected = tuple(cases)
+        if not selected:
+            raise ValueError(f"Empty case list for group {group_name!r}")
         method_name = f"test_reactive_codegen_{mode}_{group_name}"
+        if method_name in cls._case_groups:
+            raise ValueError(f"Duplicate test group {group_name!r}")
 
         def _make_test(selected_cases):
             def _test(self):
@@ -159,11 +182,11 @@ def attach_case_tests(cls, mode, groups):
 
             return _test
 
-        test_fn = _make_test(tuple(cases))
+        test_fn = _make_test(selected)
         test_fn.__name__ = method_name
         test_fn.__qualname__ = f"{cls.__name__}.{method_name}"
         setattr(cls, method_name, test_fn)
-        cls._case_groups[method_name] = tuple(cases)
+        cls._case_groups[method_name] = selected
 
 
 @unittest.skipUnless(

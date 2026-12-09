@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import run_backend_tests as runner
 import test_reactive_backend as reactive_o0
@@ -507,6 +508,64 @@ class ReactiveBackendSplitTests(unittest.TestCase):
             self.assertEqual(len(calls), 2, calls)
             self.assertIn("-o min.bin", calls[0])
             self.assertIn("-o generators-verify.bin", calls[1])
+
+    def test_partition_fixtures_edge_cases(self):
+        self.assertEqual(reactive_o0.partition_fixtures([], 7), [])
+        self.assertEqual(
+            reactive_o0.partition_fixtures(["a", "b"], 7),
+            [("a",), ("b",)],
+        )
+        self.assertEqual(
+            reactive_o0.partition_fixtures(["a", "b", "c", "d", "e"], 2),
+            [("a", "c", "e"), ("b", "d")],
+        )
+
+    def test_attach_case_tests_rejects_empty_and_duplicate_groups(self):
+        class Dummy(unittest.TestCase):
+            pass
+
+        with self.assertRaises(ValueError):
+            reactive_o0.attach_case_tests(Dummy, "o0", [("empty", ())])
+        with self.assertRaises(ValueError):
+            reactive_o0.attach_case_tests(
+                Dummy,
+                "o0",
+                [("dup", ("fixture:min",)), ("dup", ("fixture:arith",))],
+            )
+
+    def test_run_reactive_codegen_rejects_empty_cases(self):
+        with self.assertRaises(ValueError):
+            reactive_o0.run_reactive_codegen(self, "o0", ())
+
+    def test_run_reactive_codegen_resolves_relative_paths_and_labels_failure(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "deps").mkdir()
+            mock_skc = root / "mock-skc"
+            mock_skc.write_text("#!/bin/sh\necho mock-skc-ran\nexit 1\n")
+            mock_skc.chmod(0o755)
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "SKC_COMPILER_BIN": "./mock-skc",
+                        "SKC_SYSROOT_DIR": "./deps",
+                    },
+                ):
+                    with self.assertRaises(AssertionError) as ctx:
+                        reactive_o0.run_reactive_codegen(
+                            self, "o0", ("fixture:min",)
+                        )
+            finally:
+                os.chdir(prev_cwd)
+            msg = str(ctx.exception)
+            self.assertIn("REACTIVE_MODE=o0", msg)
+            self.assertIn("REACTIVE_TESTS=fixture:min", msg)
+            self.assertIn("FAIL min: compilation", msg)
 
 
 if __name__ == "__main__":
