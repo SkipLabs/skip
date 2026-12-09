@@ -1,12 +1,17 @@
 """Checks for run_backend_tests.py's sharding and unit discovery (no compiler needed)."""
 
 import argparse
+import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
 
 import run_backend_tests as runner
+import test_reactive_backend as reactive_o0
+import test_reactive_backend_opt as reactive_o2
 
 TOOLS = Path(__file__).resolve().parent
 
@@ -252,6 +257,151 @@ class RunTests(unittest.TestCase):
             self.assertEqual(target, "tmp_run_unit_mod.RunTests.test_ok")
             self.assertEqual(rc, 0, out)
             self.assertGreaterEqual(elapsed, 0.0)
+
+
+class ReactiveBackendSplitTests(unittest.TestCase):
+    def test_discover_splits_reactive_o0_and_o2_modules(self):
+        o0_units = runner.discover_module_units("test_reactive_backend", TOOLS)
+        self.assertGreater(len(o0_units), 1)
+        for mod, target in o0_units:
+            self.assertEqual(mod, "test_reactive_backend")
+            self.assertTrue(
+                target.startswith(
+                    "test_reactive_backend.ReactiveBackendTests.test_"
+                ),
+                target,
+            )
+
+        o2_units = runner.discover_module_units(
+            "test_reactive_backend_opt", TOOLS
+        )
+        self.assertGreater(len(o2_units), 1)
+        for mod, target in o2_units:
+            self.assertEqual(mod, "test_reactive_backend_opt")
+            self.assertTrue(
+                target.startswith(
+                    "test_reactive_backend_opt.ReactiveBackendOptTests.test_"
+                ),
+                target,
+            )
+
+    def test_o0_split_methods_cover_all_run_sh_cases_without_drift(self):
+        expected = reactive_o0.list_reactive_cases("o0")
+        expected_cli = [c for c in expected if c.startswith("cli:")]
+        configured_cli = [
+            case for _, cases in reactive_o0.CLI_GROUPS for case in cases
+        ]
+        self.assertEqual(
+            len(configured_cli),
+            len(set(configured_cli)),
+            "Duplicate CLI case in CLI_GROUPS",
+        )
+        self.assertEqual(
+            set(configured_cli),
+            set(expected_cli),
+            "CLI_GROUPS drifted from run.sh --list",
+        )
+
+        cls = reactive_o0.ReactiveBackendTests
+        discovered_methods = unittest.TestLoader().getTestCaseNames(cls)
+        self.assertEqual(set(discovered_methods), set(cls._case_groups.keys()))
+        covered = [
+            case
+            for method in discovered_methods
+            for case in cls._case_groups[method]
+        ]
+        self.assertEqual(
+            len(covered),
+            len(set(covered)),
+            "Duplicate case across ReactiveBackendTests methods",
+        )
+        self.assertEqual(
+            set(covered),
+            set(expected),
+            "ReactiveBackendTests methods drifted from run.sh --list (o0)",
+        )
+
+    def test_o2_split_methods_cover_all_run_sh_cases_without_drift(self):
+        expected = reactive_o0.list_reactive_cases("o2")
+        self.assertTrue(
+            all(case.startswith("fixture:") for case in expected), expected
+        )
+        cls = reactive_o2.ReactiveBackendOptTests
+        discovered_methods = unittest.TestLoader().getTestCaseNames(cls)
+        self.assertEqual(set(discovered_methods), set(cls._case_groups.keys()))
+        covered = [
+            case
+            for method in discovered_methods
+            for case in cls._case_groups[method]
+        ]
+        self.assertEqual(
+            len(covered),
+            len(set(covered)),
+            "Duplicate case across ReactiveBackendOptTests methods",
+        )
+        self.assertEqual(
+            set(covered),
+            set(expected),
+            "ReactiveBackendOptTests methods drifted from run.sh --list (o2)",
+        )
+
+    def test_run_sh_list_matches_fixtures_and_cli_functions(self):
+        codegen_dir = reactive_o0.RUN_SH.parent
+        on_disk_fixtures = {
+            f"fixture:{path.name[:-len('.sk.in')]}"
+            for path in codegen_dir.glob("*.sk.in")
+        }
+        all_cases = reactive_o0.list_reactive_cases("all")
+        o0_cases = reactive_o0.list_reactive_cases("o0")
+        o2_cases = reactive_o0.list_reactive_cases("o2")
+        self.assertEqual(all_cases, o0_cases)
+        self.assertEqual(set(o2_cases), on_disk_fixtures)
+        self.assertEqual(
+            {c for c in o0_cases if c.startswith("fixture:")},
+            on_disk_fixtures,
+        )
+
+        script = reactive_o0.RUN_SH.read_text()
+        cli_funcs = set(re.findall(r"^run_cli_([a-z0-9_]+)\(\)", script, re.M))
+        cli_funcs.discard("case")
+        listed_cli_funcs = {
+            c[len("cli:") :].replace("-", "_")
+            for c in o0_cases
+            if c.startswith("cli:")
+        }
+        self.assertEqual(
+            listed_cli_funcs,
+            cli_funcs,
+            "run_cli_* functions in run.sh drifted from CLI_CASES",
+        )
+
+    def test_run_sh_rejects_invalid_mode_and_tests(self):
+        cases = (
+            ({"REACTIVE_MODE": "bogus"}, ["--list"]),
+            ({"REACTIVE_TESTS": "does_not_exist"}, ["/nonexistent"]),
+            ({"REACTIVE_TESTS": "   "}, ["/nonexistent"]),
+            (
+                {"REACTIVE_MODE": "o2", "REACTIVE_TESTS": "cli:verify"},
+                ["/nonexistent"],
+            ),
+        )
+        for overrides, args in cases:
+            env = dict(os.environ)
+            env.pop("REACTIVE_MODE", None)
+            env.pop("REACTIVE_TESTS", None)
+            env.update(overrides)
+            result = subprocess.run(
+                ["bash", str(reactive_o0.RUN_SH), *args],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(
+                result.returncode,
+                0,
+                f"Expected failure for env={overrides}, args={args}",
+            )
 
 
 if __name__ == "__main__":

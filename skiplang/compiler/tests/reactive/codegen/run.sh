@@ -9,15 +9,149 @@
 # "= N " exactly N lines; "in SYMBOL: " restricts a line to the LLVM definition of SYMBOL.
 #
 # Usage: ./run.sh [SKC_DIR] [OUT_DIR]
+#        ./run.sh --list
 #   SKC_DIR: directory holding skc and deps/ (default: target/host/release)
+#   REACTIVE_MODE: all (default), o0, or o2
+#   REACTIVE_TESTS: optional space- or comma-separated subset of case names
+#     printed by `--list` (bare fixture or CLI names are also accepted)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
+mode=${REACTIVE_MODE:-all}
+
+case "$mode" in
+  all|o0|o2) ;;
+  *)
+    echo "Unknown REACTIVE_MODE: $mode (expected all, o0, or o2)" >&2
+    exit 2
+    ;;
+esac
+
+CLI_CASES=(
+  debug-info
+  no-link
+  emit-sklib
+  emit-cdylib
+  frontend-error
+  batch
+  emit-llvm-ir
+  disasm-function
+  asan-rejected
+  incremental-closure-capture
+  debug-special-path
+  verify
+  disasm-all-generic
+  stop-after-specialization
+  gc-region-scope
+  no-gc
+)
+
+list_fixtures() {
+  local src
+  for src in "$here"/*.sk.in; do
+    [ -e "$src" ] || continue
+    basename "$src" .sk.in
+  done | LC_ALL=C sort
+}
+
+ALL_FIXTURES=()
+while IFS= read -r fixture_name; do
+  [ -n "$fixture_name" ] && ALL_FIXTURES+=("$fixture_name")
+done < <(list_fixtures)
+
+list_cases() {
+  local name
+  if [ "${#ALL_FIXTURES[@]}" -gt 0 ]; then
+    for name in "${ALL_FIXTURES[@]}"; do
+      printf 'fixture:%s\n' "$name"
+    done
+  fi
+  if [ "$mode" != "o2" ]; then
+    for name in "${CLI_CASES[@]}"; do
+      printf 'cli:%s\n' "$name"
+    done
+  fi
+}
+
+if [ "${1:-}" = "--list" ]; then
+  list_cases
+  exit 0
+fi
+
+is_known_fixture() {
+  local needle=$1 item
+  [ "${#ALL_FIXTURES[@]}" -gt 0 ] || return 1
+  for item in "${ALL_FIXTURES[@]}"; do
+    [ "$item" = "$needle" ] && return 0
+  done
+  return 1
+}
+
+is_known_cli() {
+  local needle=$1 item
+  for item in "${CLI_CASES[@]}"; do
+    [ "$item" = "$needle" ] && return 0
+  done
+  return 1
+}
+
+SELECTED_FIXTURES=()
+SELECTED_CLI=()
+
+if [ -n "${REACTIVE_TESTS:-}" ]; then
+  raw_tests=${REACTIVE_TESTS//,/ }
+  read -r -a requested_tests <<< "$raw_tests"
+  if [ "${#requested_tests[@]}" -eq 0 ]; then
+    echo "REACTIVE_TESTS is set but contains no test names" >&2
+    exit 2
+  fi
+  for token in "${requested_tests[@]}"; do
+    case "$token" in
+      fixture:*)
+        fname=${token#fixture:}
+        if ! is_known_fixture "$fname"; then
+          echo "Unknown reactive fixture in REACTIVE_TESTS: $token" >&2
+          exit 2
+        fi
+        SELECTED_FIXTURES+=("$fname")
+        ;;
+      cli:*)
+        cname=${token#cli:}
+        if [ "$mode" = "o2" ]; then
+          echo "CLI test $token is not applicable in REACTIVE_MODE=o2" >&2
+          exit 2
+        fi
+        if ! is_known_cli "$cname"; then
+          echo "Unknown reactive CLI test in REACTIVE_TESTS: $token" >&2
+          exit 2
+        fi
+        SELECTED_CLI+=("$cname")
+        ;;
+      *)
+        if is_known_fixture "$token"; then
+          SELECTED_FIXTURES+=("$token")
+        elif [ "$mode" != "o2" ] && is_known_cli "$token"; then
+          SELECTED_CLI+=("$token")
+        else
+          echo "Unknown test case in REACTIVE_TESTS: $token" >&2
+          exit 2
+        fi
+        ;;
+    esac
+  done
+else
+  if [ "${#ALL_FIXTURES[@]}" -gt 0 ]; then
+    SELECTED_FIXTURES=("${ALL_FIXTURES[@]}")
+  fi
+  if [ "$mode" != "o2" ]; then
+    SELECTED_CLI=("${CLI_CASES[@]}")
+  fi
+fi
+
 skc_dir=${1:-$here/../../../target/host/release}
 skc_dir=$(cd "$skc_dir" && pwd)
 out=${2:-/tmp/skc-codegen}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-mode=${REACTIVE_MODE:-all}
 if [ -n "${LLVM_BIN:-}" ]; then
   LLVM=$LLVM_BIN
 elif [ -x /usr/lib/llvm-20/bin/opt ]; then
@@ -37,22 +171,36 @@ run_timeout() {
     "$@"
   fi
 }
-unset LD_LIBRARY_PATH
-fail=0
-for src in "$here"/*.sk.in; do
-  name=$(basename "$src" .sk.in)
-  cp "$src" "$out/$name.sk"
+
+ensure_fixture() {
+  local name=$1
+  cp "$here/$name.sk.in" "$out/$name.sk"
+}
+
+write_bad_type_sk() {
+  cat > "$out/bad_type.sk" <<'EOF'
+fun main(): void {
+  x: Int = "not an int";
+  print_raw(x.toString())
+}
+EOF
+}
+
+run_fixture() {
+  local name=$1
+  local bad ll re scope want body count
+  ensure_fixture "$name"
   if [ "$mode" != "o2" ]; then
     if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
         -g --export-function-as main=skip_main -O0 \
         -o "$name.bin" "$name.sk" > "$name.log" 2>&1); then
-      echo "FAIL $name: compilation (see $out/$name.log)"; fail=1; continue
+      echo "FAIL $name: compilation (see $out/$name.log)"; return 1
     fi
     if ! "$out/$name.bin" > "$out/$name.out" 2>&1; then
-      echo "FAIL $name: runtime exit status $? (see $out/$name.out)"; fail=1; continue
+      echo "FAIL $name: runtime exit status $? (see $out/$name.out)"; return 1
     fi
     if ! diff -u "$here/$name.expected" "$out/$name.out"; then
-      echo "FAIL $name: output"; fail=1; continue
+      echo "FAIL $name: output"; return 1
     fi
     # One LLVM module per unit (src/reactive/Link.sk). The LLVM verifier drops
     # invalid debug info with only a warning: fail on it. Compiled at -O0, as
@@ -70,36 +218,36 @@ for src in "$here"/*.sk.in; do
         { echo "FAIL $name: DWARF of ${ll%.ll}.o (see $out/$name.dwarf)"; bad=1; break; }
     done
     # Attributes of the emitted LLVM (PROGRAM.ll-must, one regexp per line).
-    if [ $bad = 0 ] && [ -f "$here/$name.ll-must" ]; then
+    if [ "$bad" = 0 ] && [ -f "$here/$name.ll-must" ]; then
       while IFS= read -r re; do
         case "$re" in "#"*|"") continue;; esac
         cat "$out/$name.bin.objs"/*.ll | grep -Eq -- "$re" ||
           { echo "FAIL $name: no LLVM line matches $re"; bad=1; break; }
       done < "$here/$name.ll-must"
     fi
-    [ $bad = 0 ] || { fail=1; continue; }
+    [ "$bad" = 0 ] || return 1
     echo "ok   $name"
   fi
-  [ "$mode" != "o0" ] || continue
+  [ "$mode" != "o0" ] || return 0
   # Again at -O2, where the inliner runs (src/reactive/Inline.sk): same
   # output, every module valid. Not the DWARF (see above).
   if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
       --export-function-as main=skip_main -O2 \
       -o "$name-O2.bin" "$name.sk" > "$name-O2.log" 2>&1); then
-    echo "FAIL $name -O2: compilation (see $out/$name-O2.log)"; fail=1; continue
+    echo "FAIL $name -O2: compilation (see $out/$name-O2.log)"; return 1
   fi
   if ! "$out/$name-O2.bin" > "$out/$name-O2.out" 2>&1; then
-    echo "FAIL $name -O2: runtime exit status $? (see $out/$name-O2.out)"; fail=1; continue
+    echo "FAIL $name -O2: runtime exit status $? (see $out/$name-O2.out)"; return 1
   fi
   if ! diff -u "$here/$name.expected" "$out/$name-O2.out"; then
-    echo "FAIL $name -O2: output"; fail=1; continue
+    echo "FAIL $name -O2: output"; return 1
   fi
   for ll in "$out/$name-O2.bin.objs"/*.ll; do
     if ! "$LLVM/opt" -passes=verify -disable-output "$ll" > "$out/$name-O2.verify" 2>&1 ||
         [ -s "$out/$name-O2.verify" ]; then
       cat "$out/$name-O2.verify"
       echo "FAIL $name -O2: LLVM verifier on $ll (see $out/$name-O2.verify)"
-      fail=1; continue 2
+      return 1
     fi
   done
   if [ -f "$here/$name-O2.ll-must" ]; then
@@ -117,7 +265,7 @@ for src in "$here"/*.sk.in; do
           awk -v s="@\"$scope\"(" '/^define / { p = index($0, s) > 0 } p; /^}/ { p = 0 }')
         if [ -z "$body" ]; then
           echo "FAIL $name -O2: symbol $scope not found in LLVM IR"
-          fail=1; continue 2
+          return 1
         fi
         count=$(printf '%s\n' "$body" | grep -Ec -- "$re")
       else
@@ -125,201 +273,232 @@ for src in "$here"/*.sk.in; do
       fi
       if [ "$want" = any ] && [ "$count" -gt 0 ] || [ "$want" = "$count" ]; then continue; fi
       echo "FAIL $name -O2: $count LLVM lines match $re (expected $want)"
-      fail=1; continue 2
+      return 1
     done < "$here/$name-O2.ll-must"
   fi
   echo "ok   $name -O2"
-done
-if [ "$mode" = "o2" ]; then
-  exit $fail
-fi
-# Debug info is off by default and enabled explicitly with -g / --debug-info
-# (independent of --release and -O).
-for mode in "default:-O0" "release:--release -O2" "O3:-O3"; do
-  tag=${mode%%:*}; read -r -a flags <<< "${mode#*:}"
+}
+
+run_cli_debug_info() {
+  local rc=0 dbg_mode tag flags
+  ensure_fixture min
+  # Debug info is off by default and enabled explicitly with -g / --debug-info
+  # (independent of --release and -O).
+  for dbg_mode in "default:-O0" "release:--release -O2" "O3:-O3"; do
+    tag=${dbg_mode%%:*}; read -r -a flags <<< "${dbg_mode#*:}"
+    if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+        --export-function-as main=skip_main "${flags[@]}" \
+        -o "min-$tag.bin" min.sk > "min-$tag.log" 2>&1); then
+      echo "FAIL min -$tag: compilation (see $out/min-$tag.log)"; rc=1; continue
+    fi
+    if ! "$out/min-$tag.bin" > "$out/min-$tag.out" 2>&1; then
+      echo "FAIL min -$tag: runtime exit status $?"; rc=1; continue
+    fi
+    if ! diff -u "$here/min.expected" "$out/min-$tag.out"; then
+      echo "FAIL min -$tag: output"; rc=1; continue
+    fi
+    if grep -qE '!dbg|!llvm\.dbg\.cu' "$out/min-$tag.bin.objs"/*.ll; then
+      echo "FAIL min -$tag: debug info emitted without -g"; rc=1; continue
+    fi
+    if [ "$tag" = release ] && grep -qE 'call void @SKIP_unreachableWithExplanation\(.*Unreachable:' "$out/min-$tag.bin.objs"/*.ll; then
+      echo "FAIL min -$tag: Unreachable explanation emitted in release"; rc=1; continue
+    fi
+    echo "ok   min -$tag"
+  done
   if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-      --export-function-as main=skip_main "${flags[@]}" \
-      -o "min-$tag.bin" min.sk > "min-$tag.log" 2>&1); then
-    echo "FAIL min -$tag: compilation (see $out/min-$tag.log)"; fail=1; continue
+      -g --release -O2 --export-function-as main=skip_main \
+      -o "min-release-g.bin" min.sk > "min-release-g.log" 2>&1); then
+    echo "FAIL min -release -g: compilation (see $out/min-release-g.log)"; rc=1
+  elif ! grep -qE '!llvm\.dbg\.cu' "$out/min-release-g.bin.objs"/*.ll; then
+    echo "FAIL min -release -g: no debug info emitted with -g"; rc=1
+  else
+    echo "ok   min -release -g"
   fi
-  if ! "$out/min-$tag.bin" > "$out/min-$tag.out" 2>&1; then
-    echo "FAIL min -$tag: runtime exit status $?"; fail=1; continue
+  return "$rc"
+}
+
+run_cli_no_link() {
+  ensure_fixture min
+  # --no-link prints link arguments without running the linker.
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --no-link --export-function-as main=skip_main \
+      -O0 -o "min-nolink.bin" min.sk > "min-nolink.out" 2>&1); then
+    echo "FAIL min --no-link: compilation (see $out/min-nolink.out)"; return 1
+  elif ! grep -q '^---LINK_ARGS_BEGIN---$' "$out/min-nolink.out" ||
+       ! grep -q '^---LINK_ARGS_END---$' "$out/min-nolink.out" ||
+       [ -e "$out/min-nolink.bin" ]; then
+    echo "FAIL min --no-link: unexpected output or binary written"; return 1
+  else
+    echo "ok   min --no-link"
   fi
-  if ! diff -u "$here/min.expected" "$out/min-$tag.out"; then
-    echo "FAIL min -$tag: output"; fail=1; continue
-  fi
-  if grep -qE '!dbg|!llvm\.dbg\.cu' "$out/min-$tag.bin.objs"/*.ll; then
-    echo "FAIL min -$tag: debug info emitted without -g"; fail=1; continue
-  fi
-  if [ "$tag" = release ] && grep -qE 'call void @SKIP_unreachableWithExplanation\(.*Unreachable:' "$out/min-$tag.bin.objs"/*.ll; then
-    echo "FAIL min -$tag: Unreachable explanation emitted in release"; fail=1; continue
-  fi
-  echo "ok   min -$tag"
-done
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    -g --release -O2 --export-function-as main=skip_main \
-    -o "min-release-g.bin" min.sk > "min-release-g.log" 2>&1); then
-  echo "FAIL min -release -g: compilation (see $out/min-release-g.log)"; fail=1
-elif ! grep -qE '!llvm\.dbg\.cu' "$out/min-release-g.bin.objs"/*.ll; then
-  echo "FAIL min -release -g: no debug info emitted with -g"; fail=1
-else
-  echo "ok   min -release -g"
-fi
-# --no-link prints link arguments without running the linker.
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --no-link --export-function-as main=skip_main \
-    -O0 -o "min-nolink.bin" min.sk > "min-nolink.out" 2>&1); then
-  echo "FAIL min --no-link: compilation (see $out/min-nolink.out)"; fail=1
-elif ! grep -q '^---LINK_ARGS_BEGIN---$' "$out/min-nolink.out" ||
-     ! grep -q '^---LINK_ARGS_END---$' "$out/min-nolink.out" ||
-     [ -e "$out/min-nolink.bin" ]; then
-  echo "FAIL min --no-link: unexpected output or binary written"; fail=1
-else
-  echo "ok   min --no-link"
-fi
-# --emit=sklib builds a Skip library archive consumable by a dependent binary.
-cat > "$out/libfoo.sk" <<'EOF'
+}
+
+run_cli_emit_sklib() {
+  # --emit=sklib builds a Skip library archive consumable by a dependent binary.
+  cat > "$out/libfoo.sk" <<'EOF'
 module Foo;
 fun answer(): Int {
   42
 }
 module end;
 EOF
-cat > "$out/use_foo.sk" <<'EOF'
+  cat > "$out/use_foo.sk" <<'EOF'
 fun main(): void {
   print_raw(Foo.answer().toString() + "\n")
 }
 EOF
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --emit=sklib --sklib-name=foo \
-    -o "libfoo.sklib" libfoo.sk > "libfoo.log" 2>&1); then
-  echo "FAIL --emit=sklib: compilation (see $out/libfoo.log)"; fail=1
-elif ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    -L "$out" -l foo \
-    --export-function-as main=skip_main -O0 -o "use_foo.bin" use_foo.sk \
-    > "use_foo.log" 2>&1); then
-  echo "FAIL --emit=sklib consumer: compilation (see $out/use_foo.log)"; fail=1
-elif [ "$("$out/use_foo.bin")" != "42" ]; then
-  echo "FAIL --emit=sklib consumer: wrong output"; fail=1
-else
-  echo "ok   --emit=sklib"
-fi
-# --emit=cdylib compiles PIC unit objects and prepares a -shared link.
-cat > "$out/cdylib.sk" <<'EOF'
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --emit=sklib --sklib-name=foo \
+      -o "libfoo.sklib" libfoo.sk > "libfoo.log" 2>&1); then
+    echo "FAIL --emit=sklib: compilation (see $out/libfoo.log)"; return 1
+  elif ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      -L "$out" -l foo \
+      --export-function-as main=skip_main -O0 -o "use_foo.bin" use_foo.sk \
+      > "use_foo.log" 2>&1); then
+    echo "FAIL --emit=sklib consumer: compilation (see $out/use_foo.log)"; return 1
+  elif [ "$("$out/use_foo.bin")" != "42" ]; then
+    echo "FAIL --emit=sklib consumer: wrong output"; return 1
+  else
+    echo "ok   --emit=sklib"
+  fi
+}
+
+run_cli_emit_cdylib() {
+  # --emit=cdylib compiles PIC unit objects and prepares a -shared link.
+  cat > "$out/cdylib.sk" <<'EOF'
 @cpp_export("sk_test_add")
 fun test_add(a: Int, b: Int): Int {
   a + b
 }
 EOF
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --emit=cdylib --no-link -O0 \
-    -o "libcdylib.so" cdylib.sk > "cdylib.out" 2>&1); then
-  echo "FAIL --emit=cdylib: compilation (see $out/cdylib.out)"; fail=1
-elif ! grep -q '^-shared$' "$out/cdylib.out" ||
-     ! grep -q '^-fPIC$' "$out/cdylib.out"; then
-  echo "FAIL --emit=cdylib: missing -fPIC or -shared in link args"; fail=1
-else
-  echo "ok   --emit=cdylib"
-fi
-# Frontend errors must report clean diagnostics (never backend invariant crashes).
-cat > "$out/bad_type.sk" <<'EOF'
-fun main(): void {
-  x: Int = "not an int";
-  print_raw(x.toString())
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --emit=cdylib --no-link -O0 \
+      -o "libcdylib.so" cdylib.sk > "cdylib.out" 2>&1); then
+    echo "FAIL --emit=cdylib: compilation (see $out/cdylib.out)"; return 1
+  elif ! grep -q '^-shared$' "$out/cdylib.out" ||
+       ! grep -q '^-fPIC$' "$out/cdylib.out"; then
+    echo "FAIL --emit=cdylib: missing -fPIC or -shared in link args"; return 1
+  else
+    echo "ok   --emit=cdylib"
+  fi
 }
-EOF
-if (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --export-function-as main=skip_main -O0 \
-    -o "bad_type.bin" bad_type.sk > "bad_type.out" 2>&1); then
-  echo "FAIL frontend-error: bad_type unexpectedly succeeded"; fail=1
-elif ! grep -q "Invalid annotation" "$out/bad_type.out" ||
-     grep -q "Invariant violation" "$out/bad_type.out"; then
-  echo "FAIL frontend-error: unexpected diagnostic (see $out/bad_type.out)"; fail=1
-else
-  echo "ok   frontend-error"
-fi
-# --batch compiles multiple units sharing stdlib typing, isolating failures.
-cat > "$out/batch_ok1.sk" <<'EOF'
+
+run_cli_frontend_error() {
+  # Frontend errors must report clean diagnostics (never backend invariant crashes).
+  write_bad_type_sk
+  if (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --export-function-as main=skip_main -O0 \
+      -o "bad_type.bin" bad_type.sk > "bad_type.out" 2>&1); then
+    echo "FAIL frontend-error: bad_type unexpectedly succeeded"; return 1
+  elif ! grep -q "Invalid annotation" "$out/bad_type.out" ||
+       grep -q "Invariant violation" "$out/bad_type.out"; then
+    echo "FAIL frontend-error: unexpected diagnostic (see $out/bad_type.out)"; return 1
+  else
+    echo "ok   frontend-error"
+  fi
+}
+
+run_cli_batch() {
+  local rc=0
+  # --batch compiles multiple units sharing stdlib typing, isolating failures.
+  write_bad_type_sk
+  cat > "$out/batch_ok1.sk" <<'EOF'
 fun main(): void {
   print_raw("batch1\n")
 }
 EOF
-cat > "$out/batch_ok2.sk" <<'EOF'
+  cat > "$out/batch_ok2.sk" <<'EOF'
 fun main(): void {
   print_raw("batch2\n")
 }
 EOF
-cat > "$out/batch_mixed.manifest" <<EOF
+  cat > "$out/batch_mixed.manifest" <<EOF
 $out/batch_ok1.bin main $out/batch_ok1.sk
 $out/batch_bad.bin main $out/bad_type.sk
 $out/batch_ok2.bin main $out/batch_ok2.sk
 EOF
-rm -f "$out/batch_ok1.bin" "$out/batch_ok2.bin" "$out/batch_bad.bin" "$out/batch_bad.bin.err"
-if (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    -O0 --batch "$out/batch_mixed.manifest" \
-    > "batch_mixed.log" 2>&1); then
-  echo "FAIL --batch mixed: unexpectedly succeeded"; fail=1
-elif [ "$("$out/batch_ok1.bin")" != "batch1" ] ||
-     [ "$("$out/batch_ok2.bin")" != "batch2" ] ||
-     [ -e "$out/batch_bad.bin" ] ||
-     ! grep -q "Invalid annotation" "$out/batch_bad.bin.err"; then
-  echo "FAIL --batch mixed: unexpected outputs (see $out/batch_mixed.log)"; fail=1
-else
-  echo "ok   --batch (mixed)"
-fi
-cat > "$out/batch_ok.manifest" <<EOF
+  rm -f "$out/batch_ok1.bin" "$out/batch_ok2.bin" "$out/batch_bad.bin" "$out/batch_bad.bin.err"
+  if (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      -O0 --batch "$out/batch_mixed.manifest" \
+      > "batch_mixed.log" 2>&1); then
+    echo "FAIL --batch mixed: unexpectedly succeeded"; rc=1
+  elif [ "$("$out/batch_ok1.bin")" != "batch1" ] ||
+       [ "$("$out/batch_ok2.bin")" != "batch2" ] ||
+       [ -e "$out/batch_bad.bin" ] ||
+       ! grep -q "Invalid annotation" "$out/batch_bad.bin.err"; then
+    echo "FAIL --batch mixed: unexpected outputs (see $out/batch_mixed.log)"; rc=1
+  else
+    echo "ok   --batch (mixed)"
+  fi
+  cat > "$out/batch_ok.manifest" <<EOF
 $out/batch_ok1b.bin main $out/batch_ok1.sk
 $out/batch_ok2b.bin main $out/batch_ok2.sk
 EOF
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    -O0 --batch "$out/batch_ok.manifest" \
-    > "batch_ok.log" 2>&1); then
-  echo "FAIL --batch ok: compilation (see $out/batch_ok.log)"; fail=1
-elif [ "$("$out/batch_ok1b.bin")" != "batch1" ] ||
-     [ "$("$out/batch_ok2b.bin")" != "batch2" ]; then
-  echo "FAIL --batch ok: wrong outputs"; fail=1
-else
-  echo "ok   --batch (ok)"
-fi
-# --emit=llvm-ir produces a single valid LLVM IR file without compiling .o files.
-rm -rf "$out/min.ll" "$out/min.ll.objs"
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --emit=llvm-ir --export-function-as main=skip_main \
-    -O0 -o "min.ll" min.sk > "min-ll.log" 2>&1); then
-  echo "FAIL --emit=llvm-ir: compilation (see $out/min-ll.log)"; fail=1
-elif ! "$LLVM/opt" -passes=verify -disable-output "$out/min.ll" > "$out/min-ll.verify" 2>&1 ||
-     [ -s "$out/min-ll.verify" ] ||
-     ls "$out/min.ll.objs"/*.o >/dev/null 2>&1; then
-  echo "FAIL --emit=llvm-ir: invalid IR or unexpected .o files"; fail=1
-else
-  echo "ok   --emit=llvm-ir"
-fi
-# --disasm-function emits @disasm_function / @disasm_symbol markers (including
-# under --emit=llvm-ir after llvm-link -S).
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --disasm-function main --emit=llvm-ir \
-    --export-function-as main=skip_main -O0 -o "min-disasm.ll" min.sk \
-    > "min-disasm.log" 2>&1); then
-  echo "FAIL --disasm-function: compilation (see $out/min-disasm.log)"; fail=1
-elif ! grep -q ';;; @disasm_function:' "$out/min-disasm.ll" ||
-     ! grep -q ';;; @disasm_symbol:' "$out/min-disasm.ll"; then
-  echo "FAIL --disasm-function: missing disasm markers in --emit=llvm-ir"; fail=1
-else
-  echo "ok   --disasm-function"
-fi
-# Unsupported --asan flag is rejected cleanly instead of silently ignored.
-if (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --asan --export-function-as main=skip_main -O0 -o "min-asan.bin" min.sk \
-    > "min-asan.log" 2>&1); then
-  echo "FAIL --asan: unexpectedly succeeded"; fail=1
-elif ! grep -q -- "--no-incremental-backend" "$out/min-asan.log"; then
-  echo "FAIL --asan: missing guidance in diagnostic"; fail=1
-else
-  echo "ok   --asan rejected"
-fi
-# Incremental edit renaming a captured local in a closure must refresh its
-# LiteralLazyGClass layout (regression test for SpecNodeKey contentHash).
-cat > "$out/closure_edit.sk" <<'EOF'
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      -O0 --batch "$out/batch_ok.manifest" \
+      > "batch_ok.log" 2>&1); then
+    echo "FAIL --batch ok: compilation (see $out/batch_ok.log)"; rc=1
+  elif [ "$("$out/batch_ok1b.bin")" != "batch1" ] ||
+       [ "$("$out/batch_ok2b.bin")" != "batch2" ]; then
+    echo "FAIL --batch ok: wrong outputs"; rc=1
+  else
+    echo "ok   --batch (ok)"
+  fi
+  return "$rc"
+}
+
+run_cli_emit_llvm_ir() {
+  ensure_fixture min
+  # --emit=llvm-ir produces a single valid LLVM IR file without compiling .o files.
+  rm -rf "$out/min.ll" "$out/min.ll.objs"
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --emit=llvm-ir --export-function-as main=skip_main \
+      -O0 -o "min.ll" min.sk > "min-ll.log" 2>&1); then
+    echo "FAIL --emit=llvm-ir: compilation (see $out/min-ll.log)"; return 1
+  elif ! "$LLVM/opt" -passes=verify -disable-output "$out/min.ll" > "$out/min-ll.verify" 2>&1 ||
+       [ -s "$out/min-ll.verify" ] ||
+       ls "$out/min.ll.objs"/*.o >/dev/null 2>&1; then
+    echo "FAIL --emit=llvm-ir: invalid IR or unexpected .o files"; return 1
+  else
+    echo "ok   --emit=llvm-ir"
+  fi
+}
+
+run_cli_disasm_function() {
+  ensure_fixture min
+  # --disasm-function emits @disasm_function / @disasm_symbol markers (including
+  # under --emit=llvm-ir after llvm-link -S).
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --disasm-function main --emit=llvm-ir \
+      --export-function-as main=skip_main -O0 -o "min-disasm.ll" min.sk \
+      > "min-disasm.log" 2>&1); then
+    echo "FAIL --disasm-function: compilation (see $out/min-disasm.log)"; return 1
+  elif ! grep -q ';;; @disasm_function:' "$out/min-disasm.ll" ||
+       ! grep -q ';;; @disasm_symbol:' "$out/min-disasm.ll"; then
+    echo "FAIL --disasm-function: missing disasm markers in --emit=llvm-ir"; return 1
+  else
+    echo "ok   --disasm-function"
+  fi
+}
+
+run_cli_asan_rejected() {
+  ensure_fixture min
+  # Unsupported --asan flag is rejected cleanly instead of silently ignored.
+  if (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --asan --export-function-as main=skip_main -O0 -o "min-asan.bin" min.sk \
+      > "min-asan.log" 2>&1); then
+    echo "FAIL --asan: unexpectedly succeeded"; return 1
+  elif ! grep -q -- "--no-incremental-backend" "$out/min-asan.log"; then
+    echo "FAIL --asan: missing guidance in diagnostic"; return 1
+  else
+    echo "ok   --asan rejected"
+  fi
+}
+
+run_cli_incremental_closure_capture() {
+  # Incremental edit renaming a captured local in a closure must refresh its
+  # LiteralLazyGClass layout (regression test for SpecNodeKey contentHash).
+  cat > "$out/closure_edit.sk" <<'EOF'
 fun runClosure(n: Int): Int {
   xs = mutable Vector[n];
   f = () -> { xs.push(1); xs.size() };
@@ -329,12 +508,12 @@ fun main(): void {
   print_raw(runClosure(10).toString() + "\n")
 }
 EOF
-rm -rf "$out/closure_edit.db" "$out/closure_edit.bin" "$out/closure_edit.bin.objs"
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --init "$out/closure_edit.db" --export-function-as main=skip_main \
-    -O0 -o "closure_edit.bin" closure_edit.sk > "closure_edit1.log" 2>&1); then
-  echo "FAIL incremental-closure-capture (init): see $out/closure_edit1.log"; fail=1
-else
+  rm -rf "$out/closure_edit.db" "$out/closure_edit.bin" "$out/closure_edit.bin.objs"
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --init "$out/closure_edit.db" --export-function-as main=skip_main \
+      -O0 -o "closure_edit.bin" closure_edit.sk > "closure_edit1.log" 2>&1); then
+    echo "FAIL incremental-closure-capture (init): see $out/closure_edit1.log"; return 1
+  fi
   cat > "$out/closure_edit.sk" <<'EOF'
 fun runClosure(n: Int): Int {
   extra = n + 1;
@@ -350,39 +529,49 @@ EOF
   if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
       --data "$out/closure_edit.db" --export-function-as main=skip_main \
       -O0 -o "closure_edit.bin" closure_edit.sk > "closure_edit2.log" 2>&1); then
-    echo "FAIL incremental-closure-capture (edit): see $out/closure_edit2.log"; fail=1
+    echo "FAIL incremental-closure-capture (edit): see $out/closure_edit2.log"; return 1
   elif [ "$("$out/closure_edit.bin")" != "2" ]; then
-    echo "FAIL incremental-closure-capture: wrong output"; fail=1
+    echo "FAIL incremental-closure-capture: wrong output"; return 1
   else
     echo "ok   incremental-closure-capture"
   fi
-fi
-# Debug info with file/directory paths containing `!L0`, `!S{`, and `}`
-# (regression test for ReactiveText.metaPieces and sharedRef escaping).
-special_dir="$out/dir-!L0-!S{x}"
-mkdir -p "$special_dir"
-cp "$here/min.sk.in" "$special_dir/min.sk"
-if ! (cd "$special_dir" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    -g --export-function-as main=skip_main \
-    -O0 -o "min-special.bin" "$special_dir/min.sk" > "min-special.log" 2>&1); then
-  echo "FAIL debug-special-path: compilation (see $special_dir/min-special.log)"; fail=1
-elif ! diff -u "$here/min.expected" <("$special_dir/min-special.bin"); then
-  echo "FAIL debug-special-path: output"; fail=1
-else
-  echo "ok   debug-special-path"
-fi
-# --verify runs ReactiveVerify (dominance, parallel block arrays, GC slot bounds).
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --verify --export-function-as main=skip_main \
-    -O2 -o "generators-verify.bin" generators.sk > "generators-verify.log" 2>&1); then
-  echo "FAIL --verify: compilation (see $out/generators-verify.log)"; fail=1
-elif ! diff -u "$here/generators.expected" <("$out/generators-verify.bin"); then
-  echo "FAIL --verify: output"; fail=1
-else
-  echo "ok   --verify"
-fi
-# --disasm-all skips forcing parametric functions as 0-targ roots.
-cat > "$out/disasm_generic.sk" <<'EOF'
+}
+
+run_cli_debug_special_path() {
+  local special_dir
+  # Debug info with file/directory paths containing `!L0`, `!S{`, and `}`
+  # (regression test for ReactiveText.metaPieces and sharedRef escaping).
+  special_dir="$out/dir-!L0-!S{x}"
+  mkdir -p "$special_dir"
+  cp "$here/min.sk.in" "$special_dir/min.sk"
+  if ! (cd "$special_dir" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      -g --export-function-as main=skip_main \
+      -O0 -o "min-special.bin" "$special_dir/min.sk" > "min-special.log" 2>&1); then
+    echo "FAIL debug-special-path: compilation (see $special_dir/min-special.log)"; return 1
+  elif ! diff -u "$here/min.expected" <("$special_dir/min-special.bin"); then
+    echo "FAIL debug-special-path: output"; return 1
+  else
+    echo "ok   debug-special-path"
+  fi
+}
+
+run_cli_verify() {
+  ensure_fixture generators
+  # --verify runs ReactiveVerify (dominance, parallel block arrays, GC slot bounds).
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --verify --export-function-as main=skip_main \
+      -O2 -o "generators-verify.bin" generators.sk > "generators-verify.log" 2>&1); then
+    echo "FAIL --verify: compilation (see $out/generators-verify.log)"; return 1
+  elif ! diff -u "$here/generators.expected" <("$out/generators-verify.bin"); then
+    echo "FAIL --verify: output"; return 1
+  else
+    echo "ok   --verify"
+  fi
+}
+
+run_cli_disasm_all_generic() {
+  # --disasm-all skips forcing parametric functions as 0-targ roots.
+  cat > "$out/disasm_generic.sk" <<'EOF'
 fun identityFn<T>(x: T): T {
   x
 }
@@ -390,30 +579,38 @@ fun main(): void {
   print_raw(identityFn("disasm_ok") + "\n")
 }
 EOF
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --disasm-all --export-function-as main=skip_main \
-    -O0 -o "disasm_generic.bin" disasm_generic.sk > "disasm_generic.log" 2>&1); then
-  echo "FAIL --disasm-all generic: compilation (see $out/disasm_generic.log)"; fail=1
-elif [ "$("$out/disasm_generic.bin")" != "disasm_ok" ]; then
-  echo "FAIL --disasm-all generic: wrong output"; fail=1
-else
-  echo "ok   --disasm-all (generic)"
-fi
-# --stop-after-specialization stops before codegen/linking.
-rm -rf "$out/stopped.bin" "$out/stopped.bin.objs"
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --stop-after-specialization --export-function-as main=skip_main \
-    -O0 -o "stopped.bin" min.sk > "stopped.log" 2>&1); then
-  echo "FAIL --stop-after-specialization: compilation (see $out/stopped.log)"; fail=1
-elif [ -e "$out/stopped.bin" ] || [ -d "$out/stopped.bin.objs" ]; then
-  echo "FAIL --stop-after-specialization: unexpected output emitted"; fail=1
-else
-  echo "ok   --stop-after-specialization"
-fi
-# --local-gc `@gc` region scope: void O(1) reclaim, single/multi-pointer return
-# evacuation, direct throw + unwind safety, write-barrier escape fallback, and
-# nested `@gc` scopes (verified with SK_GC_VERIFY_WB=1).
-cat > "$out/gc_region_scope.sk" <<'EOF'
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --disasm-all --export-function-as main=skip_main \
+      -O0 -o "disasm_generic.bin" disasm_generic.sk > "disasm_generic.log" 2>&1); then
+    echo "FAIL --disasm-all generic: compilation (see $out/disasm_generic.log)"; return 1
+  elif [ "$("$out/disasm_generic.bin")" != "disasm_ok" ]; then
+    echo "FAIL --disasm-all generic: wrong output"; return 1
+  else
+    echo "ok   --disasm-all (generic)"
+  fi
+}
+
+run_cli_stop_after_specialization() {
+  ensure_fixture min
+  # --stop-after-specialization stops before codegen/linking.
+  rm -rf "$out/stopped.bin" "$out/stopped.bin.objs"
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --stop-after-specialization --export-function-as main=skip_main \
+      -O0 -o "stopped.bin" min.sk > "stopped.log" 2>&1); then
+    echo "FAIL --stop-after-specialization: compilation (see $out/stopped.log)"; return 1
+  elif [ -e "$out/stopped.bin" ] || [ -d "$out/stopped.bin.objs" ]; then
+    echo "FAIL --stop-after-specialization: unexpected output emitted"; return 1
+  else
+    echo "ok   --stop-after-specialization"
+  fi
+}
+
+run_cli_gc_region_scope() {
+  local gc_reg_out gc_reg_exp
+  # --local-gc `@gc` region scope: void O(1) reclaim, single/multi-pointer return
+  # evacuation, direct throw + unwind safety, write-barrier escape fallback, and
+  # nested `@gc` scopes (verified with SK_GC_VERIFY_WB=1).
+  cat > "$out/gc_region_scope.sk" <<'EOF'
 class RegionExn(msg: String) extends Exception {
   fun getMessage(): String {
     this.msg
@@ -513,33 +710,74 @@ fun main(): void {
   print_raw(nestedOuter() + "\n")
 }
 EOF
-rm -rf "$out/gc_region_scope.bin" "$out/gc_region_scope.bin.objs"
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
-    --export-function-as main=skip_main \
-    -O0 -o "gc_region_scope.bin" gc_region_scope.sk > "gc_region_scope.log" 2>&1); then
-  echo "FAIL default @gc region scope: compilation (see $out/gc_region_scope.log)"; fail=1
-else
+  rm -rf "$out/gc_region_scope.bin" "$out/gc_region_scope.bin.objs"
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --export-function-as main=skip_main \
+      -O0 -o "gc_region_scope.bin" gc_region_scope.sk > "gc_region_scope.log" 2>&1); then
+    echo "FAIL default @gc region scope: compilation (see $out/gc_region_scope.log)"; return 1
+  fi
   gc_reg_out="$(SK_GC_VERIFY_WB=1 "$out/gc_region_scope.bin")"
   gc_reg_exp="$(printf 's_39999\nm_shared,m_shared,m_end\ndt_thrown\nuw_unwound\nescaped_0\nin1_39999|in2_39999')"
   if [ "$gc_reg_out" != "$gc_reg_exp" ]; then
     echo "FAIL default @gc region scope: output mismatch:"
     echo "got: $gc_reg_out"
-    fail=1
-  else
-    echo "ok   default @gc region scope"
+    return 1
   fi
+  echo "ok   default @gc region scope"
+}
+
+run_cli_no_gc() {
+  ensure_fixture escape
+  # --no-gc falls back to classic obstack (coalesced SKIP_Obstack_alloc +
+  # SKIP_Obstack_collect without mixed null roots).
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --no-gc --sysroot "$skc_dir/deps" \
+      --export-function-as main=skip_main \
+      -O2 -o "escape-nogc.bin" escape.sk > "escape-nogc.log" 2>&1); then
+    echo "FAIL --no-gc escape: compilation (see $out/escape-nogc.log)"; return 1
+  elif ! diff -u "$here/escape.expected" <("$out/escape-nogc.bin"); then
+    echo "FAIL --no-gc escape: output"; return 1
+  elif [ "$(cat "$out/escape-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.twoPairs\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_alloc\(')" != "1" ]; then
+    echo "FAIL --no-gc escape: expected 1 coalesced SKIP_Obstack_alloc in sk.twoPairs"; return 1
+  else
+    echo "ok   --no-gc obstack fallback"
+  fi
+}
+
+run_cli_case() {
+  case "$1" in
+    debug-info) run_cli_debug_info ;;
+    no-link) run_cli_no_link ;;
+    emit-sklib) run_cli_emit_sklib ;;
+    emit-cdylib) run_cli_emit_cdylib ;;
+    frontend-error) run_cli_frontend_error ;;
+    batch) run_cli_batch ;;
+    emit-llvm-ir) run_cli_emit_llvm_ir ;;
+    disasm-function) run_cli_disasm_function ;;
+    asan-rejected) run_cli_asan_rejected ;;
+    incremental-closure-capture) run_cli_incremental_closure_capture ;;
+    debug-special-path) run_cli_debug_special_path ;;
+    verify) run_cli_verify ;;
+    disasm-all-generic) run_cli_disasm_all_generic ;;
+    stop-after-specialization) run_cli_stop_after_specialization ;;
+    gc-region-scope) run_cli_gc_region_scope ;;
+    no-gc) run_cli_no_gc ;;
+    *)
+      echo "Unhandled CLI test case: $1" >&2
+      return 2
+      ;;
+  esac
+}
+
+unset LD_LIBRARY_PATH
+fail=0
+if [ "${#SELECTED_FIXTURES[@]}" -gt 0 ]; then
+  for name in "${SELECTED_FIXTURES[@]}"; do
+    run_fixture "$name" || fail=1
+  done
 fi
-# --no-gc falls back to classic obstack (coalesced SKIP_Obstack_alloc +
-# SKIP_Obstack_collect without mixed null roots).
-if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --no-gc --sysroot "$skc_dir/deps" \
-    --export-function-as main=skip_main \
-    -O2 -o "escape-nogc.bin" escape.sk > "escape-nogc.log" 2>&1); then
-  echo "FAIL --no-gc escape: compilation (see $out/escape-nogc.log)"; fail=1
-elif ! diff -u "$here/escape.expected" <("$out/escape-nogc.bin"); then
-  echo "FAIL --no-gc escape: output"; fail=1
-elif [ "$(cat "$out/escape-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.twoPairs\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_alloc\(')" != "1" ]; then
-  echo "FAIL --no-gc escape: expected 1 coalesced SKIP_Obstack_alloc in sk.twoPairs"; fail=1
-else
-  echo "ok   --no-gc obstack fallback"
+if [ "$mode" != "o2" ] && [ "${#SELECTED_CLI[@]}" -gt 0 ]; then
+  for cli_case in "${SELECTED_CLI[@]}"; do
+    run_cli_case "$cli_case" || fail=1
+  done
 fi
-exit $fail
+exit "$fail"
