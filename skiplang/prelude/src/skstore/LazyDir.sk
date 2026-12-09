@@ -295,6 +295,51 @@ class TLazyDir{
     this with {data}
   }
 
+  // Evicts a batch of keys from this lazy directory AND removes their reverse
+  // dependency edges from `context`, reclaiming both the cached `File` values
+  // and their `deps` entries immediately.
+  fun evictKeys(context: mutable Context, keys: Array<Key>): Int {
+    if (keys.isEmpty()) return 0;
+    data = this.data;
+    entryBytes = this.entryBytes;
+    definedKeys = this.definedKeys;
+    digests = this.digests;
+    freedBytes = 0;
+    evicted = 0;
+    for (key in keys) {
+      data.maybeGet(key) match {
+      | Some(oldValue) ->
+        !data = data.remove(key);
+        entryBytes.maybeGet(key).each(b -> !freedBytes = freedBytes + b);
+        !entryBytes = entryBytes.remove(key);
+        !definedKeys = definedKeys.remove(key);
+        !digests = digests.remove(key);
+        !evicted = evicted + 1;
+        oldValue match {
+        | LDefined(_, reads)
+        | LRemoved(reads) ->
+          arrow = TArrowKey::create{
+            parentName => this.dirName,
+            childName => this.dirName,
+            key,
+          };
+          context.removeDeps(arrow, reads.iterator())
+        | _ -> void
+        }
+      | None() -> void
+      }
+    };
+    if (evicted > 0) {
+      nextTotal = this.cachedTotalBytes - freedBytes;
+      cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal;
+      context.setDir(
+        this with {data, entryBytes, cachedTotalBytes, definedKeys, digests},
+      );
+      if (freedBytes > 0) context.adjustLazyCachedBytes(-freedBytes)
+    };
+    evicted
+  }
+
   fun keys(): SortedSet<Key> {
     keys = SortedSet[];
     for (newKey => value in this.data) {
