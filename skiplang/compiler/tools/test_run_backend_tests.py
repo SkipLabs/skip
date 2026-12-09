@@ -258,6 +258,12 @@ class RunTests(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertGreaterEqual(elapsed, 0.0)
 
+    def test_module_returncode_preserves_signal_failures(self):
+        self.assertEqual(runner.module_returncode([0, 0]), 0)
+        self.assertEqual(runner.module_returncode([0, 1, 0]), 1)
+        self.assertEqual(runner.module_returncode([0, -9, 0]), -9)
+        self.assertEqual(runner.module_returncode([-11]), -11)
+
 
 class ReactiveBackendSplitTests(unittest.TestCase):
     def test_discover_splits_reactive_o0_and_o2_modules(self):

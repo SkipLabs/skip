@@ -206,6 +206,14 @@ def run_unit(index, module, target, tools, env, root):
     )
 
 
+def module_returncode(returncodes):
+    """Return 0 only if every unit exited 0; preserve negative signal codes."""
+    for rc in returncodes:
+        if rc != 0:
+            return rc
+    return 0
+
+
 def parse_durations(output):
     durations = []
     in_report = False
@@ -346,15 +354,21 @@ def main():
                 bucket.append((target, returncode, output, elapsed))
                 if len(bucket) == module_expected_counts[module]:
                     bucket.sort(key=lambda item: item[0])
-                    mod_rc = max(item[1] for item in bucket)
+                    mod_rc = module_returncode(item[1] for item in bucket)
                     mod_elapsed = sum(item[3] for item in bucket)
                     status = "ok" if mod_rc == 0 else "FAILED"
                     print(
                         f"===== {module}: {status} in {mod_elapsed:.0f}s "
                         f"({len(bucket)} unit{'s' if len(bucket) != 1 else ''}) ====="
                     )
-                    for _, _, unit_output, _ in bucket:
+                    for unit_target, unit_rc, unit_output, _ in bucket:
                         print(unit_output, end="", flush=True)
+                        if unit_rc < 0:
+                            print(
+                                f"Unit {unit_target} terminated by signal "
+                                f"{-unit_rc}",
+                                flush=True,
+                            )
                         durations.extend(parse_durations(unit_output))
                     summary.append((mod_elapsed, module, status))
                     if mod_rc:
