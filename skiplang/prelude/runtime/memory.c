@@ -219,7 +219,7 @@ static void* sk32_pop_larger_block(void** table, slot_t slot, size_t ext_bytes,
   return NULL;
 }
 
-static void* sk32_bump_segs(size_t bytes, int is_persistent) {
+static void* sk32_bump_segs(size_t bytes, int is_persistent, int allow_oom_gc) {
   uintptr_t cur = (uintptr_t)bump_pointer;
   if (cur > UINTPTR_MAX - SK32_SEG_MASK) {
     SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
@@ -234,6 +234,17 @@ static void* sk32_bump_segs(size_t bytes, int is_persistent) {
   if (bytes > UINTPTR_MAX - aligned ||
       (limit != 0 && aligned + bytes > limit)) {
     if (bytes == SK32_SEG_SIZE) {
+      if (is_persistent && sk32_quarantine_p_segs != NULL) {
+        sk32_seg_t* seg = sk32_quarantine_p_segs;
+        sk32_quarantine_p_segs = seg->next;
+        return seg;
+      }
+      if (sk32_free_segs != NULL) {
+        sk32_seg_t* seg = sk32_free_segs;
+        sk32_free_segs = seg->next;
+        sk32_free_seg_count--;
+        return seg;
+      }
       if (is_persistent &&
           sk32_drain_large_table(sk32_p_large_free, &sk32_quarantine_p_segs,
                                  NULL) &&
@@ -250,7 +261,7 @@ static void* sk32_bump_segs(size_t bytes, int is_persistent) {
         sk32_free_seg_count--;
         return seg;
       }
-      if (sk32_gc_oom_hook != NULL) {
+      if (allow_oom_gc && sk32_gc_oom_hook != NULL) {
         sk32_gc_oom_hook();
         if (sk32_free_segs == NULL) {
           sk32_drain_large_table(sk32_large_free, &sk32_free_segs,
@@ -303,7 +314,7 @@ static void* sk32_alloc_pool(size_t size, int is_noscan, int is_persistent) {
       sk32_free_segs = seg->next;
       sk32_free_seg_count--;
     } else {
-      seg = (sk32_seg_t*)sk32_bump_segs(SK32_SEG_SIZE, is_persistent);
+      seg = (sk32_seg_t*)sk32_bump_segs(SK32_SEG_SIZE, is_persistent, 1);
     }
     seg->slot = (uint16_t)slot;
     seg->in_partial = 0;
@@ -363,6 +374,7 @@ static void* sk32_alloc_pool(size_t size, int is_noscan, int is_persistent) {
     oom_would_hit =
         ext_bytes > UINTPTR_MAX - aligned_bp || aligned_bp + ext_bytes > lim;
   }
+  int ran_oom_gc = 0;
   if (oom_would_hit) {
     if (is_persistent) {
       void* split = sk32_pop_larger_block(sk32_p_large_free, slot, ext_bytes,
@@ -380,6 +392,22 @@ static void* sk32_alloc_pool(size_t size, int is_noscan, int is_persistent) {
     }
     if (sk32_gc_oom_hook != NULL) {
       sk32_gc_oom_hook();
+      ran_oom_gc = 1;
+      if (ext_bytes == SK32_SEG_SIZE) {
+        if (is_persistent && sk32_quarantine_p_segs != NULL) {
+          sk32_seg_t* seg = sk32_quarantine_p_segs;
+          sk32_quarantine_p_segs = seg->next;
+          total_size += chunk_sz;
+          return seg;
+        }
+        if (sk32_free_segs != NULL) {
+          sk32_seg_t* seg = sk32_free_segs;
+          sk32_free_segs = seg->next;
+          sk32_free_seg_count--;
+          total_size += chunk_sz;
+          return seg;
+        }
+      }
       lptr = sk32_large_free[slot];
       if (lptr != NULL) {
         sk32_large_free[slot] = *lptr;
@@ -394,7 +422,7 @@ static void* sk32_alloc_pool(size_t size, int is_noscan, int is_persistent) {
       }
     }
   }
-  void* res = sk32_bump_segs(ext_bytes, is_persistent);
+  void* res = sk32_bump_segs(ext_bytes, is_persistent, !ran_oom_gc);
   total_size += chunk_sz;
   return res;
 }

@@ -388,8 +388,7 @@ int test_w6_single_major_gc_on_oom(void) {
   uint64_t m0 = SKIP_gc_major_collections();
   void* seg = sk_malloc(SK_GC_BLOCK_SIZE);
   uint64_t m1 = SKIP_gc_major_collections();
-  // PINNED BUG: ran 2 consecutive Major GCs.
-  return (seg != NULL && (m1 - m0) == 2) ? 0 : 1;
+  return (seg != NULL && (m1 - m0) == 1) ? 0 : 1;
 }
 
 // W7: Clearing pins before destroying runWithGc obstack enables O(1) reclaim.
