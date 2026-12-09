@@ -3310,6 +3310,13 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
     char* hole_ptr = (char*)blk + SK_GC_DATA_START;
     char* hole_end = (char*)blk + SK_GC_BLOCK_SIZE;
     g_gc_heap.young_bytes += (size_t)(hole_end - hole_ptr);
+    extern size_t SKIP_obstack_allocated;
+#ifdef SKIP64
+    __atomic_fetch_add(&SKIP_obstack_allocated, SK_GC_BLOCK_SIZE,
+                       __ATOMIC_RELAXED);
+#else
+    SKIP_obstack_allocated += SK_GC_BLOCK_SIZE;
+#endif
     g_gc_heap.cur_blk[kind] = blk;
     if (kind == SK_GC_KIND_SCAN) sk_gc_young_scan_blk = (uintptr_t)blk;
     sk_gc_set_cursor(kind, hole_ptr + alloc_sz, hole_end);
@@ -3325,6 +3332,12 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
   sk_gc_large_t* lg =
       (sk_gc_large_t*)sk_gc_sys_alloc(sizeof(sk_gc_large_t) + alloc_sz);
   g_gc_heap.young_bytes += alloc_sz;
+  extern size_t SKIP_obstack_allocated;
+#ifdef SKIP64
+  __atomic_fetch_add(&SKIP_obstack_allocated, alloc_sz, __ATOMIC_RELAXED);
+#else
+  SKIP_obstack_allocated += alloc_sz;
+#endif
   g_gc_heap.cur_large_bytes += alloc_sz;
   if (g_gc_heap.cur_large_bytes > g_gc_heap.peak_large_bytes) {
     g_gc_heap.peak_large_bytes = g_gc_heap.cur_large_bytes;
