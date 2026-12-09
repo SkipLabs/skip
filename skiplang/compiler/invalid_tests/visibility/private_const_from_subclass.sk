@@ -1,0 +1,14 @@
+base class Parent {
+  private const kHidden: Int = 1;
+}
+
+class Child() extends Parent {
+  fun leak(): Int {
+    static::kHidden
+  }
+}
+
+fun main(): void {
+  _ = Child().leak();
+  print_raw("Fail")
+}

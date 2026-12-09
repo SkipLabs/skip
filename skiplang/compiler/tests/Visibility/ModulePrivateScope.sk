@@ -1,0 +1,85 @@
+// Module-level `private` visibility: private functions, consts, type aliases,
+// classes (positional/named/mixed), base classes with children, and traits
+// accessed inside the declaring module, across reopened module blocks, via
+// module alias, and through public facades called from another module.
+
+module alias SelfAlias = Visibility_ModulePrivateScope;
+module alias LibAlias = Visibility_ModulePrivateScope_Lib;
+
+module Visibility_ModulePrivateScope_Lib;
+
+private const kMultiplier: Int = 3;
+
+private type SecretInt = Int;
+
+private trait InternalTag {
+  fun internalTag(): String;
+}
+
+private base class InternalExpr {
+  children =
+  | IntLit(v: SecretInt)
+  | IntAdd{lhs: InternalExpr, rhs: InternalExpr}
+
+  fun eval(): SecretInt
+  | IntLit(v) -> v
+  | IntAdd{lhs, rhs} -> lhs.eval() + rhs.eval()
+}
+
+private class InternalBox(val: SecretInt){label: String} uses InternalTag {
+  fun internalTag(): String {
+    `${this.label}=${this.val}`
+  }
+}
+
+private fun helperScale(x: SecretInt): SecretInt {
+  x * kMultiplier
+}
+
+fun publicCompute(a: Int, b: Int): String {
+  expr: InternalExpr = IntAdd{lhs => IntLit(a), rhs => IntLit(b)};
+  scaled = helperScale(expr.eval());
+  box = InternalBox(scaled){label => "sum"};
+  box.internalTag()
+}
+
+module end;
+
+// Reopened Lib module accessing private declarations from the first block.
+module Visibility_ModulePrivateScope_Lib;
+
+fun publicReopened(x: Int): Int {
+  v: SecretInt = helperScale(x) + kMultiplier;
+  IntLit(v).eval()
+}
+
+module end;
+
+module Visibility_ModulePrivateScope;
+
+private const kBase: Int = 10;
+
+private type LocalNum = Int;
+
+private class LocalPair(a: LocalNum, b: LocalNum)
+
+private fun localSum(p: LocalPair): LocalNum {
+  p.a + p.b + kBase
+}
+
+module end;
+
+// Reopened main test module accessing private items both unqualified and via
+// self module alias.
+module Visibility_ModulePrivateScope;
+
+@exptest
+fun main(): void {
+  p = LocalPair(2, 5);
+  viaAlias = SelfAlias.localSum(SelfAlias.LocalPair(1, 2));
+  fromLib = LibAlias.publicCompute(4, 6);
+  fromReopened = Visibility_ModulePrivateScope_Lib.publicReopened(5);
+  print_string(`${localSum(p)}|${viaAlias}|${fromLib}|${fromReopened}`)
+}
+
+module end;

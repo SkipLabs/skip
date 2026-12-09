@@ -1,0 +1,14 @@
+base class Parent(private secret: Int)
+
+class Child() extends Parent {
+  fun leak(): Int {
+    this match {
+    | Child(s) -> s
+    }
+  }
+}
+
+fun main(): void {
+  _ = Child(1).leak();
+  print_raw("Fail")
+}
