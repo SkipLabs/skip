@@ -5,7 +5,21 @@ type FnPtr = Parameters<Utils["etry"]>[0];
 type ExnPtr = Parameters<Utils["ethrow"]>[0];
 type ErrorWithCause = Error & { cause?: unknown };
 
-function makeHarness() {
+type WasmTagCtor = new (desc: { parameters: string[] }) => unknown;
+type WasmExceptionCtor = new (tag: unknown, args: unknown[]) => unknown;
+
+function makeWasmTag(): unknown {
+  const Tag = (WebAssembly as unknown as { Tag: WasmTagCtor }).Tag;
+  return new Tag({ parameters: ["i32"] });
+}
+
+function makeWasmException(tag: unknown, ptr: number): unknown {
+  const Exn = (WebAssembly as unknown as { Exception: WasmExceptionCtor })
+    .Exception;
+  return new Exn(tag, [ptr]);
+}
+
+function makeHarness(opts?: { initThrows?: () => void }) {
   const memory = new WebAssembly.Memory({ initial: 1 });
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -24,6 +38,7 @@ function makeHarness() {
   const messages = new Map<number, number>();
   const fns = new Map<number, () => number>();
   let nextFnId = 1;
+  let nextExnPtr = 1000;
 
   function registerFn(fn: () => number): FnPtr {
     const id = nextFnId++;
@@ -36,16 +51,58 @@ function makeHarness() {
     return id as unknown as ExnPtr;
   }
 
+  const cppTag = makeWasmTag();
+  const events: string[] = [];
+  let gcFrame = 77;
+  let obstackAlive = true;
+
   const exports = {
     memory,
+    __heap_base: 0,
+    __cpp_exception: cppTag,
     SKIP_call0: (fnId: number) => fns.get(fnId)!(),
     SKIP_callWithException: (fnId: number, _excId: number) => fns.get(fnId)!(),
-    SKIP_getExceptionMessage: (skExc: number) => messages.get(skExc) ?? 0,
+    SKIP_getExceptionMessage: (skExc: number) => {
+      events.push(`getMsg:${obstackAlive ? "live" : "dead"}`);
+      return messages.get(skExc) ?? 0;
+    },
     SKIP_String_byteSize: (strPtr: number) => strings.get(strPtr)?.length ?? 0,
+    SKIP_new_Obstack: () => {
+      obstackAlive = true;
+      return 1;
+    },
+    SKIP_destroy_Obstack: () => {
+      events.push("destroyObstack");
+      obstackAlive = false;
+    },
+    SKIP_gc_get_frame: () => gcFrame,
+    SKIP_gc_restore_frame: (frame: number) => {
+      events.push(`restoreFrame:${frame}`);
+      gcFrame = frame;
+    },
+    SKIP_gc_clear_pins: () => {
+      events.push("clearPins");
+    },
+    SKIP_clearExn: () => {
+      events.push("clearExn");
+    },
+    SKIP_throwExternalException: (excId: number) => {
+      const ptr = nextExnPtr++;
+      const msg = utils.getExceptionMessage(excId);
+      registerExn(ptr, `external:${excId}\n${msg}`);
+      throw makeWasmException(cppTag, ptr);
+    },
+    SKIP_skstore_init: () => {},
+    SKIP_initializeSkip: () => {
+      opts?.initThrows?.();
+    },
+    SKIP_skstore_end_of_init: () => {},
   } as unknown as WebAssembly.Exports;
 
   const env = {
-    onException: () => {},
+    onException: () => {
+      events.push("onException");
+    },
     decodeUTF8: (bytes: Uint8Array) => decoder.decode(bytes),
   } as unknown as Environment;
 
@@ -60,7 +117,17 @@ function makeHarness() {
     throw new Error("unreachable");
   }
 
-  return { utils, registerFn, registerExn, skipThrow };
+  return {
+    utils,
+    cppTag,
+    events,
+    setGcFrame: (f: number) => {
+      gcFrame = f;
+    },
+    registerFn,
+    registerExn,
+    skipThrow,
+  };
 }
 
 describe("Wasm Utils.etry / Utils.ethrow", () => {
@@ -164,5 +231,139 @@ describe("Wasm Utils.etry / Utils.ethrow", () => {
     expect(firstErr.stack ?? "").toInclude("firstNullThrow");
     expect(secondErr.stack ?? "").toInclude("secondNullThrow");
     expect(secondErr.stack ?? "").not.toInclude("firstNullThrow");
+  });
+});
+
+describe("Native Wasm EH boundary (unwrapWasmException / throwExternalException)", () => {
+  it("unwraps a __cpp_exception WebAssembly.Exception into SkError, invokes onException, and clears SKIP_clearExn", () => {
+    const { utils, cppTag, events, registerExn } = makeHarness();
+    const excPtr = registerExn(404, "boom from wasm") as unknown as number;
+    const wasmExn = makeWasmException(cppTag, excPtr);
+
+    const unwrapped = utils.unwrapWasmException(wasmExn);
+    expect(unwrapped).toBeA(Error);
+    expect((unwrapped as Error).message).toEqual("boom from wasm");
+    expect(events).toEqual(["onException", "getMsg:live", "clearExn"]);
+  });
+
+  it("round-trips JS errors through throwExternalException and unwrapWasmException", () => {
+    const { utils, events } = makeHarness();
+    class CustomError extends Error {
+      code = 42;
+    }
+    const original = new CustomError("js callback failed");
+
+    let thrown: unknown;
+    try {
+      utils.throwExternalException(original);
+    } catch (e) {
+      thrown = e;
+    }
+
+    const unwrapped = utils.unwrapWasmException(thrown);
+    expect(unwrapped).toEqual(original);
+    expect(events).toEqual(["onException", "getMsg:live", "clearExn"]);
+  });
+
+  it("re-throws an existing WebAssembly.Exception in throwExternalException without re-wrapping", () => {
+    const { utils, cppTag, registerExn } = makeHarness();
+    const excPtr = registerExn(505, "already wasm") as unknown as number;
+    const wasmExn = makeWasmException(cppTag, excPtr);
+
+    let caught: unknown;
+    try {
+      utils.throwExternalException(wasmExn);
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toEqual(wasmExn);
+  });
+
+  it("passes through non-matching WebAssembly.Exception and plain JS errors untouched", () => {
+    const { utils, events } = makeHarness();
+    const foreignTag = makeWasmTag();
+    const foreignExn = makeWasmException(foreignTag, 123);
+    const plainErr = new Error("plain");
+
+    expect(utils.unwrapWasmException(foreignExn)).toEqual(foreignExn);
+    expect(utils.unwrapWasmException(plainErr)).toEqual(plainErr);
+    expect(events).toEqual([]);
+  });
+
+  it("unwraps Wasm exceptions before destroying obstack in runWithGc", () => {
+    const { utils, cppTag, events, setGcFrame, registerExn } = makeHarness();
+    const excPtr = registerExn(606, "gc unwind") as unknown as number;
+
+    let caught: unknown;
+    try {
+      utils.runWithGc(() => {
+        setGcFrame(999);
+        throw makeWasmException(cppTag, excPtr);
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeA(Error);
+    expect((caught as Error).message).toEqual("gc unwind");
+    expect(events).toEqual([
+      "restoreFrame:77",
+      "onException",
+      "getMsg:live",
+      "clearExn",
+      "destroyObstack",
+      "clearPins",
+    ]);
+  });
+
+  it("unwraps Wasm exceptions and restores GC frame in runCheckError", () => {
+    const { utils, cppTag, events, setGcFrame, registerExn } = makeHarness();
+    const excPtr = registerExn(707, "reactive query fail") as unknown as number;
+
+    let caught: unknown;
+    try {
+      utils.runCheckError(() => {
+        setGcFrame(888);
+        throw makeWasmException(cppTag, excPtr);
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeA(Error);
+    expect((caught as Error).message).toEqual("reactive query fail");
+    expect(events).toEqual([
+      "restoreFrame:77",
+      "onException",
+      "getMsg:live",
+      "clearExn",
+    ]);
+  });
+
+  it("unwraps Wasm exceptions and restores GC frame in init", () => {
+    let excPtrRef = 0;
+    const { utils, cppTag, events, setGcFrame, registerExn } = makeHarness({
+      initThrows: () => {
+        setGcFrame(555);
+        throw makeWasmException(cppTag, excPtrRef);
+      },
+    });
+    excPtrRef = registerExn(808, "init fail") as unknown as number;
+
+    let caught: unknown;
+    try {
+      utils.init();
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeA(Error);
+    expect((caught as Error).message).toEqual("init fail");
+    expect(events).toEqual([
+      "restoreFrame:77",
+      "onException",
+      "getMsg:live",
+      "clearExn",
+    ]);
   });
 });
