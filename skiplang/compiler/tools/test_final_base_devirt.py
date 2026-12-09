@@ -262,6 +262,9 @@ untracked fun main(): void {
                     "DogBox",
                     "WrapBox<Cat>",
                     "PairBox<String, Dog>",
+                    "InvSub0",
+                    "InvSub1<Int>",
+                    "InvSub2<Int, String>",
                     "Array.ValuesIterator<Animal>",
                     "genCat::Generator",
                     "Iterator::concat::Generator<Animal, Animal>",
@@ -273,6 +276,9 @@ untracked fun main(): void {
             "DogBox",
             "WrapBox<Cat>",
             "PairBox<String, Dog>",
+            "InvSub0",
+            "InvSub1<Int>",
+            "InvSub2<Int, String>",
             "Array.ValuesIterator<Animal>",
             "Iterator::concat::Generator<Animal, Animal>",
             "Iterator.MapIterator<Animal, String>",
@@ -282,6 +288,7 @@ untracked fun main(): void {
             )
         for sym in (
             "DevirtBox::finalTransform",
+            "InvariantBase::unoverriddenHint",
             "Iterator::map",
             "Iterator::collect",
             "Iterator::values",
@@ -331,6 +338,54 @@ untracked fun main(): void {
                     subprocess.check_output([binary], timeout=60).decode(),
                     self.EXPECTED,
                 )
+
+    def test_reactive_incremental_override_transition(self):
+        # Adding an override to a previously-unoverridden `overridable` base
+        # method must invalidate its effectively-final status and switch from
+        # direct to virtual dispatch; removing the override must transition
+        # cleanly back.
+        inc_src = self.root / "inc.sk"
+        db = self.root / "state.db"
+        binary = self.root / "inc-bin"
+        template = """
+base class IncBase {
+  @no_inline
+  overridable fun tag(): String { "base" }
+}
+
+class IncSubA() extends IncBase
+class IncSubB() extends IncBase {
+  %s
+}
+
+@no_inline
+fun hideInc(x: IncBase): IncBase { x }
+
+untracked fun main(): void {
+  print_raw(hideInc(IncSubA()).tag() + "," + hideInc(IncSubB()).tag())
+}
+"""
+        steps = [
+            ("--init", "", "base,base"),
+            ("--data", 'fun tag(): String { "subB" }', "base,subB"),
+            ("--data", "", "base,base"),
+        ]
+        for flag, override_body, expected in steps:
+            inc_src.write_text(template % override_body)
+            self.run_skc(
+                flag,
+                str(db),
+                "--release",
+                "--export-function-as",
+                "main=skip_main",
+                str(inc_src),
+                "-o",
+                str(binary),
+            )
+            self.assertEqual(
+                subprocess.check_output([binary], timeout=60).decode(),
+                expected,
+            )
 
 
 if __name__ == "__main__":
