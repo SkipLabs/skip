@@ -679,6 +679,7 @@ fun computeUnitText(
 
 // Worker: writes the text of a unit when it changed, compiles it, and
 // records the object. Runs on a parallelMap thread: no context.
+@gc
 fun compileUnit(job: ObjectJobFile): ObjectFile {
   ll = job.base + ".ll";
   object = job.base + ".o";
@@ -971,6 +972,7 @@ private const kCompileWorkers: Int = 8;
 // Must match ReactiveEmit.kClassesUnitPrefix.
 const kClassesUnitPrefix: String = "<classes-";
 
+@gc
 fun assembleUnit(
   preamble: String,
   inPreamble: UnorderedSet<String>,

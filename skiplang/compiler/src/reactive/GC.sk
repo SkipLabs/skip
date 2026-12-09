@@ -442,7 +442,7 @@ fun transform(
 }
 
 // True when `i` can allocate or call into allocating code (triggers a GC
-// safepoint on the allocation slow path under `--local-gc`). Direct calls to
+// safepoint on the allocation slow path under `--gc`). Direct calls to
 // functions proven `ReactiveAlloc.Nothing()` (`@no_alloc` and pure leaf
 // functions/intrinsics) cannot trigger GC and need no safepoint or spills.
 fun mayAllocateInstr(i: IR.Instr, isNoAlloc: IR.FunId -> Bool): Bool {
@@ -458,7 +458,7 @@ fun mayAllocateInstr(i: IR.Instr, isNoAlloc: IR.FunId -> Bool): Bool {
   }
 }
 
-// Native 64-bit `--local-gc` transform (Level 2B): native stack scanning via
+// Native 64-bit `--gc` transform (Level 2B): native stack scanning via
 // exact `alloc_bits` eliminates all `%gcframe` shadow-stack slots and spills;
 // only explicit `localGC()` calls and `@gc` exit points emit `IR.GcCollect`.
 fun transformLocalGCNative(f: IR.Function): IR.Function {
