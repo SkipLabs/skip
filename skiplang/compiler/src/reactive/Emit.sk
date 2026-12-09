@@ -3121,10 +3121,11 @@ mutable class FunEmitter(
         `  call void @SKIP_gc_push_frame_inl(ptr %gcframe, i32 ${n})\n`,
       );
       this.!hasGCFrame = true
-    } else if (this.localGC && this.isWasm && hasLandingPad) {
-      this.slots.w("  %gcframe.saved = call ptr @SKIP_gc_get_frame()\n");
-      this.!hasSavedGCFrame = true
     } else {
+      if (this.localGC && hasLandingPad) {
+        this.slots.w("  %gcframe.saved = call ptr @SKIP_gc_get_frame()\n");
+        this.!hasSavedGCFrame = true
+      };
       for ((i, _) in f.gcSlots.items()) {
         this.slots.w(`  %gcslot.${i} = alloca ptr, align 8\n`);
         this.slots.w(`  store ptr null, ptr %gcslot.${i}\n`)
