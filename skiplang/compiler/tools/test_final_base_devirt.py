@@ -387,6 +387,259 @@ untracked fun main(): void {
                 expected,
             )
 
+    def test_multilevel_and_trait_from_vtables(self):
+        # Verify vtable elision for unoverridden intermediate overrides and
+        # `from Base` conflict resolutions, while `from Trait` stays virtual.
+        edge_src = self.root / "edge.sk"
+        edge_src.write_text("""
+trait TOverride {
+  @no_inline
+  overridable fun f(): Int { 100 }
+}
+
+base class FromVirt {
+  @no_inline
+  overridable fun f(): Int { 1 }
+}
+
+class FV1() extends FromVirt
+class FV2() extends FromVirt uses TOverride {
+  fun f from TOverride;
+}
+
+base class FromFinal {
+  @no_inline
+  overridable fun f(): Int { 2 }
+}
+
+class FF1() extends FromFinal uses TOverride {
+  fun f from FromFinal;
+}
+
+class FF2() extends FromFinal
+
+base class TopLvl {
+  @no_inline
+  overridable fun lvl(): Int { 10 }
+}
+
+base class MidLvl extends TopLvl {
+  @no_inline
+  overridable fun lvl(): Int { 20 }
+}
+
+class MidLeaf1() extends MidLvl
+class MidLeaf2() extends MidLvl
+
+@no_inline
+fun callFV(x: FromVirt): Int { x.f() }
+
+@no_inline
+fun callFF(x: FromFinal): Int { x.f() }
+
+@no_inline
+fun callMid(x: MidLvl): Int { x.lvl() }
+
+untracked fun main(): void {
+  print_raw(
+    `${callFV(FV1())},${callFV(FV2())},${callFF(FF1())},${callFF(FF2())},${callMid(MidLeaf1())},${callMid(MidLeaf2())}`
+  )
+}
+""")
+        for name, extra in (
+            ("oneshot", ["--release", "--one-shot", "--no-inline"]),
+            ("reactive", ["--release", "--no-inline"]),
+        ):
+            with self.subTest(backend=name):
+                ll_path = self.root / f"edge-{name}.ll"
+                self.run_skc(
+                    *extra,
+                    "--emit",
+                    "llvm-ir",
+                    "--export-function-as",
+                    "main=skip_main",
+                    str(edge_src),
+                    "-o",
+                    str(ll_path),
+                )
+                ll_text = ll_path.read_text()
+                if name == "oneshot":
+                    m = re.search(
+                        r"@\.allVTables\s*=\s*.*?\{(.*?)^\}",
+                        ll_text,
+                        re.DOTALL | re.MULTILINE,
+                    )
+                    self.assertIsNotNone(m, "Missing @.allVTables")
+                    vtable_text = m.group(1)
+                    self.assertNotIn("FromFinal__f", vtable_text)
+                    self.assertNotIn("MidLvl__lvl", vtable_text)
+                    self.assertIn("FromVirt__f", vtable_text)
+                    self.assertIn("FV2__f", vtable_text)
+                else:
+                    vtable_lines = re.findall(
+                        r'^@"?sk\.vtable\.[^\n]+',
+                        ll_text,
+                        re.MULTILINE,
+                    )
+                    self.assertTrue(
+                        vtable_lines,
+                        "Expected sk.vtable globals in reactive IR",
+                    )
+                    target_vtables = "\n".join(
+                        line
+                        for line in vtable_lines
+                        if any(
+                            cls in line.split("=", 1)[0]
+                            for cls in (
+                                "FV1",
+                                "FV2",
+                                "FF1",
+                                "FF2",
+                                "MidLeaf1",
+                                "MidLeaf2",
+                            )
+                        )
+                    )
+                    self.assertNotIn("FromFinal::f", target_vtables)
+                    self.assertNotIn("MidLvl::lvl", target_vtables)
+                    self.assertIn("FromVirt::f", target_vtables)
+                    self.assertIn("FV2::f", target_vtables)
+
+    def test_reactive_incremental_inhabitation_transitions(self):
+        # Exercise RNodeInhabitedQuery / RNodeInhabited / RNodeFinalBaseCall
+        # across uninhabited -> 1 subclass -> 2 subclasses -> 1 subclass ->
+        # uninhabited transitions (verifying DRed retraction and deduplication).
+        inc_src = self.root / "inhab.sk"
+        db = self.root / "inhab.db"
+        binary = self.root / "inhab-bin"
+        template = """
+base class InhabBase {
+  @no_inline
+  overridable fun ping(): String { "ok:" + this.tag() }
+
+  fun tag(): String;
+}
+
+class InhabA() extends InhabBase {
+  fun tag(): String { "A" }
+}
+
+class InhabB() extends InhabBase {
+  fun tag(): String { "B" }
+}
+
+@no_inline
+fun callPing(x: ?InhabBase): String {
+  x match {
+  | Some(v) -> v.ping()
+  | None() -> "none"
+  }
+}
+
+untracked fun main(): void {
+  print_raw(%s)
+}
+"""
+        steps = [
+            ("--init", "callPing(None())", "none"),
+            ("--data", "callPing(Some(InhabA()))", "ok:A"),
+            (
+                "--data",
+                'callPing(Some(InhabA())) + "," + callPing(Some(InhabB()))',
+                "ok:A,ok:B",
+            ),
+            ("--data", "callPing(Some(InhabB()))", "ok:B"),
+            ("--data", "callPing(None())", "none"),
+        ]
+        for flag, expr, expected in steps:
+            inc_src.write_text(template % expr)
+            self.run_skc(
+                flag,
+                str(db),
+                "--release",
+                "--export-function-as",
+                "main=skip_main",
+                str(inc_src),
+                "-o",
+                str(binary),
+            )
+            self.assertEqual(
+                subprocess.check_output([binary], timeout=60).decode(),
+                expected,
+            )
+
+    def test_reactive_incremental_multilevel_and_trait_from(self):
+        # Exercise incremental transitions for multi-level overrides and trait
+        # `from` conflict resolution on `overridable` base methods.
+        inc_src = self.root / "multi.sk"
+        db = self.root / "multi.db"
+        binary = self.root / "multi-bin"
+        template = """
+trait TAlt {
+  @no_inline
+  overridable fun tag(): String { "trait" }
+}
+
+base class GP {
+  @no_inline
+  overridable fun tag(): String { "gp" }
+}
+
+base class Mid extends GP {
+  %s
+}
+
+class LeafGP() extends GP
+class LeafMid() extends Mid uses TAlt {
+  %s
+}
+
+@no_inline
+fun hideGP(x: GP): GP { x }
+
+@no_inline
+fun hideMid(x: Mid): Mid { x }
+
+untracked fun main(): void {
+  print_raw(
+    hideGP(LeafGP()).tag() + "," + hideGP(LeafMid()).tag() + "," + hideMid(LeafMid()).tag()
+  )
+}
+"""
+        steps = [
+            ("--init", "", "fun tag from Mid;", "gp,gp,gp"),
+            ("--data", "", "fun tag from TAlt;", "gp,trait,trait"),
+            (
+                "--data",
+                'overridable fun tag(): String { "mid" }',
+                "fun tag from Mid;",
+                "gp,mid,mid",
+            ),
+            (
+                "--data",
+                'overridable fun tag(): String { "mid" }',
+                'fun tag(): String { "leaf" }',
+                "gp,leaf,leaf",
+            ),
+            ("--data", "", "fun tag from Mid;", "gp,gp,gp"),
+        ]
+        for flag, mid_body, leaf_body, expected in steps:
+            inc_src.write_text(template % (mid_body, leaf_body))
+            self.run_skc(
+                flag,
+                str(db),
+                "--release",
+                "--export-function-as",
+                "main=skip_main",
+                str(inc_src),
+                "-o",
+                str(binary),
+            )
+            self.assertEqual(
+                subprocess.check_output([binary], timeout=60).decode(),
+                expected,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

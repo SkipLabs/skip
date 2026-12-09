@@ -1337,6 +1337,10 @@ private const copydownDir: SKStore.EHandle<
   copydownDirName,
 );
 
+private class OverridableMethodsFile(value: Array<String>) extends SKStore.File
+private const overridableMethodsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/namingOverridableMethods/",
+);
 private const methodOverridesRawDirName: SKStore.DirName = SKStore.DirName::create(
   "/namingMethodOverridesRaw/",
 );
@@ -1520,22 +1524,56 @@ fun populateClasses(
       )
     },
   );
+  overridableMethodsDir = classesDir.map(
+    SKStore.SID::keyType,
+    OverridableMethodsFile::type,
+    context,
+    overridableMethodsDirName,
+    (_context, writer, key, values) ~> {
+      cd = values.first.value;
+      if (!(cd.kind is A.KBase())) return void;
+      names = mutable Vector[];
+      for (met in cd.methods) {
+        if (
+          met.source.i1 == cd.name.i1 &&
+          met.overridable_.isSome() &&
+          !(met.body is N.Abstract()) &&
+          !met.algebraic &&
+          !(met.kind is N.FKStatic(_)) &&
+          met.deferred_.isNone() &&
+          met.macro_.isNone()
+        ) {
+          names.push(met.name.i1)
+        }
+      };
+      if (!names.isEmpty()) {
+        names.sort();
+        writer.set(key, OverridableMethodsFile(names.toArray()))
+      }
+    },
+  );
   rawOverridesDir = classesDir.map(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     methodOverridesRawDirName,
-    (_context, writer, _key, values) ~> {
+    (context, writer, _key, values) ~> {
       cd = values.first.value;
       if (cd.kind is A.KTrait()) return void;
       for (ancKey in cd.extends_.keys()) {
         ancName = ancKey.i1;
-        for (met in cd.methods) {
-          if (met.source.i1 != ancName) {
-            writer.set(
-              SKStore.SID(ancName + "::" + met.name.i1),
-              SKStore.IntFile(1),
-            )
+        overridableMethodsDir.maybeGet(context, SKStore.SID(ancName)) match {
+        | None() -> void
+        | Some(OverridableMethodsFile(methodNames)) ->
+          for (mName in methodNames) {
+            cd.methods.maybeGetNoPos(mName) match {
+            | Some(met) if (met.source.i1 != ancName) ->
+              writer.set(
+                SKStore.SID(ancName + "::" + mName),
+                SKStore.IntFile(1),
+              )
+            | _ -> void
+            }
           }
         }
       }

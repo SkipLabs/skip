@@ -242,9 +242,18 @@ mutable class .OptimizerInfo{
               methodSuperposition,
             );
             callee = env.sfuns.maybeGet(code) match {
-            | Some(mf) if (!mf.superpositions.contains(defaultCallee)) ->
+            | Some(mf) ->
               if (mf.superpositions.size() == 1) {
                 mf.superpositions.values().next().fromSome()
+              } else if (
+                mf.superpositions.contains(defaultCallee) &&
+                (mf.funType.params.isEmpty() ||
+                  sc.supertypes.contains(
+                    mf.funType.params[0].typeInSuperposition(defaultCallee)
+                      .sclassID,
+                  ))
+              ) {
+                defaultCallee
               } else {
                 // Inherited method on a multi-superposition host function:
                 // find the unique superposition whose receiver class is a
@@ -268,7 +277,7 @@ mutable class .OptimizerInfo{
                 };
                 matched.default(defaultCallee)
               }
-            | _ -> defaultCallee
+            | None() -> defaultCallee
             };
             func(sc, code, sposn, callee)
           | None() -> true

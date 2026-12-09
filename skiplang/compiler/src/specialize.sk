@@ -5320,16 +5320,17 @@ mutable class FunSpecializer{
     isFinal =
       objType.forEachTclass(t -> this.getSClass(t.sclassID).kind.isFinal()) ||
       {
-        hostID = (None() : ?SClassID);
+        hostName = (None() : ?GClassName);
         objType.forEachTclass(t -> {
           info = this.specializer.trackedSClassGet(t.sclassID);
           this.specializer.finalMethodHost(info, call.method) match {
           | Some(id) ->
-            hostID match {
+            name = this.specializer.trackedSClassGet(id).sclass.gclassName;
+            hostName match {
             | None() ->
-              !hostID = Some(id);
+              !hostName = Some(name);
               true
-            | Some(prev) -> prev == id
+            | Some(prev) -> prev == name
             }
           | None() -> false
           }

@@ -87,6 +87,15 @@ base class Resolved {
     // Class identity of the receiver, method and method type arguments.
     callKey: String,
   )
+  // A final concrete method on a KBase receiver: devirtualized directly to
+  // `target` once at least one concrete subtype of `recv` is live, without
+  // joining against every subclass or emitting vtable entries.
+  | ZFinalBaseMethod(
+    recv: ReactiveHierarchy.TypeKey,
+    recvId: String,
+    callKey: String,
+    target: ?ReactiveModel.Instance,
+  )
   // isSome() on a fast option.
   | ZFinalOnly(onFinal: ZFinal)
   // A specialized `TypeSwitch` target type (e.g. `Box<Int>`, `Box<Animal>`).
@@ -200,50 +209,60 @@ fun computeResolved(
         );
         gclass = converter.getGClass(context, recv.generic, FileRange.builtin);
         recvId = ReactiveTypes.classIdentity(recv);
-        isFinalBase =
+        callKey =
+          recvId +
+          "::" +
+          method +
+          ReactiveModel.typesToString(concreteTargs);
+        if (
           !gclass.kind.isFinal() &&
-          ReactiveTypes.isMethodFinal(context, converter, recv, method);
-        finalBaseTarget = if (isFinalBase) {
-          hierarchy.methodInstance(
+          ReactiveTypes.isMethodFinal(context, converter, recv, method)
+        ) {
+          finalBaseTarget = hierarchy.methodInstance(
             context,
             recv,
             method,
             effectiveSource,
             concreteTargs,
-          )
-        } else {
-          None()
-        };
-        out.push(
-          ZMethod(
-            ReactiveHierarchy.TypeKey::create(recv),
-            if (gclass.kind.isFinal()) {
-              Some(
-                finalCall(
-                  recv,
-                  method,
-                  effectiveSource,
-                  concreteTargs,
-                  expectedReturns,
-                ),
-              )
-            } else {
-              None()
-            },
-            VirtualCall(
-              recv,
+          );
+          out.push(
+            ZFinalBaseMethod(
+              ReactiveHierarchy.TypeKey::create(recv),
               recvId,
-              method,
-              effectiveSource,
-              concreteTargs,
-              instance,
-              expectedReturns,
-              isFinalBase,
+              callKey,
               finalBaseTarget,
             ),
-            recvId + "::" + method + ReactiveModel.typesToString(concreteTargs),
-          ),
-        )
+          )
+        } else {
+          out.push(
+            ZMethod(
+              ReactiveHierarchy.TypeKey::create(recv),
+              if (gclass.kind.isFinal()) {
+                Some(
+                  finalCall(
+                    recv,
+                    method,
+                    effectiveSource,
+                    concreteTargs,
+                    expectedReturns,
+                  ),
+                )
+              } else {
+                None()
+              },
+              VirtualCall(
+                recv,
+                recvId,
+                method,
+                effectiveSource,
+                concreteTargs,
+                instance,
+                expectedReturns,
+              ),
+              callKey,
+            ),
+          )
+        }
       }
     | ReactiveModel.RTypeSwitch(value, cases) ->
       // Testing an Option generates an isSome() call
@@ -337,41 +356,69 @@ class VirtualCall(
   from: ReactiveModel.Instance,
   // Expected scalar return shape at the call site.
   expectedReturns: Array<ReactiveIR.Scalar>,
-  // True when `method` is a final concrete method on a KBase receiver:
-  // specialize `finalTarget` only once a concrete subtype of `receiver` is
-  // live, without emitting vtable entries on concrete subclasses.
-  isFinalBase: Bool = false,
-  finalTarget: ?ReactiveModel.Instance = None(),
 )
 
 // Minimum obstack growth before collecting during the cold build of the
 // specialization fixpoint.
 const kSpecCollectMinBytes: Int = 256 * 1024 * 1024;
 
+private fun inhabitedGroupKey(recvId: String, recvHash: Int): SKStore.Key {
+  SKStore.SID(
+    if (recvHash == 0) {
+      "inhabited:" + recvId
+    } else {
+      `inhabited:${recvId}#${recvHash}`
+    },
+  )
+}
+
 // Key of a node in the incremental specialization fixpoint (`SKStore.FixpointDir`).
-// Three kinds of nodes participate in the closure (dispatch entries live as
-// payloads on `RFInst`/`RFClass` and on `FixpointDir`'s `fp-joins` directory,
-// avoiding hundreds of thousands of synthetic dispatch nodes in the graph):
+// Dispatch entries live as payloads on `RFInst`/`RFClass` and on `FixpointDir`'s
+// `fp-joins` directory, avoiding synthetic dispatch nodes in the graph:
 // - RNodeInst: a reachable function/method specialization (`Instance`).
 // - RNodeClass: a canonical class identity met by the traversal; concrete
 //   classes register on the left side of their ancestor join groups.
 // - RNodeVirtual: a non-final, non-closure-call virtual call; registers on the
 //   right side of its receiver's generic-class join group.
+// - RNodeInhabitedQuery: per-receiver-type inhabitation query for final
+//   base-class methods; registers on the right side of its receiver's
+//   generic-class join group and emits a deduplicated `RNodeInhabited` witness.
+// - RNodeInhabited: deduplicated witness that at least one concrete subtype of
+//   a receiver type is live; registers on the left side of its `inhabited:` group.
+// - RNodeFinalBaseCall: a final concrete method call on a KBase receiver;
+//   registers on the right side of its receiver's `inhabited:` group for an
+//   O(1) join instead of joining against every concrete subclass.
 base class SpecNodeKey extends SKStore.Key {
   children =
   | RNodeInst(instance: ReactiveModel.Instance, id: String, contentHash: Int)
   | RNodeClass(typ: O.GTapply, id: String, contentHash: Int)
   | RNodeVirtual(call: VirtualCall, id: String, contentHash: Int)
+  | RNodeInhabitedQuery(recv: O.GTapply, id: String, contentHash: Int)
+  | RNodeInhabited(id: String, contentHash: Int)
+  | RNodeFinalBaseCall(
+    callKey: String,
+    receiverId: String,
+    receiverHash: Int,
+    target: ReactiveModel.Instance,
+    contentHash: Int,
+  )
 
   fun tag(): Int
   | RNodeInst _ -> 0
   | RNodeClass _ -> 1
   | RNodeVirtual _ -> 2
+  | RNodeInhabitedQuery _ -> 3
+  | RNodeInhabited _ -> 4
+  | RNodeFinalBaseCall _ -> 5
 
   fun toString(): String
   | RNodeInst(_, id, h) -> if (h == 0) "I:" + id else `I:${id}#${h}`
   | RNodeClass(_, id, h) -> if (h == 0) "C:" + id else `C:${id}#${h}`
   | RNodeVirtual(_, id, h) -> if (h == 0) "V:" + id else `V:${id}#${h}`
+  | RNodeInhabitedQuery(_, id, h) -> if (h == 0) "IQ:" + id else `IQ:${id}#${h}`
+  | RNodeInhabited(id, h) -> if (h == 0) "IH:" + id else `IH:${id}#${h}`
+  | RNodeFinalBaseCall(id, _, _, _, h) ->
+    if (h == 0) "FB:" + id else `FB:${id}#${h}`
 
   fun compare(other: SKStore.Key): Order {
     other match {
@@ -381,7 +428,13 @@ base class SpecNodeKey extends SKStore.Key {
         (this, o) match {
         | (RNodeInst(_, a, ha), RNodeInst(_, b, hb))
         | (RNodeClass(_, a, ha), RNodeClass(_, b, hb))
-        | (RNodeVirtual(_, a, ha), RNodeVirtual(_, b, hb)) ->
+        | (RNodeVirtual(_, a, ha), RNodeVirtual(_, b, hb))
+        | (RNodeInhabitedQuery(_, a, ha), RNodeInhabitedQuery(_, b, hb))
+        | (RNodeInhabited(a, ha), RNodeInhabited(b, hb))
+        | (
+          RNodeFinalBaseCall(a, _, _, _, ha),
+          RNodeFinalBaseCall(b, _, _, _, hb),
+        ) ->
           a.compare(b) match {
           | EQ() -> ha.compare(hb)
           | c -> c
@@ -415,17 +468,25 @@ base class SpecNodeKey extends SKStore.Key {
     for (s in call.expectedReturns) {
       !h = (h, s.toString().hash()).hash()
     };
-    if (call.isFinalBase) {
-      !h = (h, 1).hash();
-      call.finalTarget.each(ft ->
-        !h = (
-          h,
-          ft.toString().hash(),
-          ReactiveModel.literalInstanceHash(ft),
-        ).hash()
-      )
-    };
     RNodeVirtual(call, callKey, h)
+  }
+
+  static fun makeInhabitedQuery(recv: O.GTapply, recvId: String): SpecNodeKey {
+    RNodeInhabitedQuery(recv, recvId, ReactiveModel.literalTypeHash(recv))
+  }
+
+  static fun makeFinalBaseCall(
+    callKey: String,
+    recvId: String,
+    recvHash: Int,
+    target: ReactiveModel.Instance,
+  ): SpecNodeKey {
+    h = (
+      recvHash,
+      target.toString().hash(),
+      ReactiveModel.literalInstanceHash(target),
+    ).hash();
+    RNodeFinalBaseCall(callKey, recvId, recvHash, target, h)
   }
 
   static fun castKey(k: SKStore.Key): SpecNodeKey {
@@ -454,6 +515,9 @@ base class SpecNodeFile extends SKStore.File {
     lambdaDispatch: ?ReactiveModel.DispatchEntry = None(),
   )
   | RFVirtual(callKey: String, receiverId: String, selector: String)
+  | RFInhabitedQuery(receiverId: String)
+  | RFInhabited(receiverId: String)
+  | RFFinalBase(callKey: String)
 
   static fun castFile(f: SKStore.File): SpecNodeFile {
     f match {
@@ -562,23 +626,20 @@ private fun lookupMethodCached(
   | None() -> None()
   | Some((host, gmethod)) ->
     gmethod.function.map(makeFunction -> {
-      targs = if (gmethod.tparams.isEmpty()) {
-        Array[]
+      targs = if (
+        gmethod.tparams.isEmpty() ||
+        gmethod.tparamInherit.isEmpty()
+      ) {
+        if (gmethod.tparams.isEmpty()) Array[] else methodTargs
       } else {
-        gmethod.tparamInherit.maybeGet(
-          ReactiveTypes.tparamInheritKey(source),
-        ) match {
-        | None() -> methodTargs
-        | Some(_) ->
-          ReactiveTypes.resolveMethodTargs(
-            context,
-            converter,
-            host,
-            method,
-            source,
-            methodTargs,
-          ).i1
-        }
+        ReactiveTypes.resolveMethodTargs(
+          context,
+          converter,
+          host,
+          method,
+          source,
+          methodTargs,
+        ).i1
       };
       ReactiveModel.Instance::create(
         makeFunction(context, host.generic),
@@ -678,6 +739,19 @@ private fun expandSpecNode(
             edges.push(SpecNodeKey::makeVirtual(call, callKey))
           }
         }
+      | ZFinalBaseMethod(recv, recvId, callKey, targetOpt) ->
+        edges.push(SpecNodeKey::makeClass(recv.typ, recvId));
+        targetOpt.each(target -> {
+          edges.push(SpecNodeKey::makeInhabitedQuery(recv.typ, recvId));
+          edges.push(
+            SpecNodeKey::makeFinalBaseCall(
+              callKey,
+              recvId,
+              ReactiveModel.literalTypeHash(recv.typ),
+              target,
+            ),
+          )
+        })
       }
     };
     SKStore.FixpointStep(
@@ -732,6 +806,26 @@ private fun expandSpecNode(
       Array[],
       Array[((SKStore.SID(receiverName) : SKStore.Key), false)],
     )
+  | RNodeInhabitedQuery(recv, recvId, _) ->
+    touchTypeArgAncestors(context, hierarchy, recv.targs);
+    receiverName = recv.generic.nameStr();
+    SKStore.FixpointStep(
+      Array[RFInhabitedQuery(recvId)],
+      Array[],
+      Array[((SKStore.SID(receiverName) : SKStore.Key), false)],
+    )
+  | RNodeInhabited(recvId, recvHash) ->
+    SKStore.FixpointStep(
+      Array[RFInhabited(recvId)],
+      Array[],
+      Array[(inhabitedGroupKey(recvId, recvHash), true)],
+    )
+  | RNodeFinalBaseCall(callKey, recvId, recvHash, _, _) ->
+    SKStore.FixpointStep(
+      Array[RFFinalBase(callKey)],
+      Array[],
+      Array[(inhabitedGroupKey(recvId, recvHash), false)],
+    )
   }
 }
 
@@ -750,8 +844,9 @@ private fun touchTypeArgAncestors(
   }
 }
 
-// Bipartite join of an active concrete class (left) and an active virtual call
-// (right) sharing the same ancestor/receiver generic class name.
+// Bipartite join of an active concrete class (left) with a virtual call or
+// inhabitation query (right), and of an inhabitation witness (left) with a
+// final base-class call (right).
 private fun joinClassAndVirtual(
   context: mutable SKStore.Context,
   converter: O.Converter,
@@ -767,19 +862,15 @@ private fun joinClassAndVirtual(
     if (!isSubtypeCached(context, converter, hierarchy, live, call.receiver)) {
       return SKStore.FixpointJoinResult(Array[], Array[])
     };
-    targetOpt = if (call.isFinalBase) {
-      call.finalTarget
-    } else {
-      lookupMethodCached(
-        context,
-        converter,
-        hierarchy,
-        live,
-        call.method,
-        call.source,
-        call.targs,
-      )
-    };
+    targetOpt = lookupMethodCached(
+      context,
+      converter,
+      hierarchy,
+      live,
+      call.method,
+      call.source,
+      call.targs,
+    );
     selector = ReactiveModel.selector(
       call.method,
       call.targs.map(t -> t.toString()),
@@ -797,18 +888,33 @@ private fun joinClassAndVirtual(
           targetOpt,
           callKey,
           call.expectedReturns,
-          call.isFinalBase,
         ),
       ],
+    )
+  | (
+    RNodeClass(live, liveId, _),
+    RNodeInhabitedQuery(recv, recvId, recvHash),
+  ) ->
+    if (
+      liveId == recvId ||
+      !isSubtypeCached(context, converter, hierarchy, live, recv)
+    ) {
+      return SKStore.FixpointJoinResult(Array[], Array[])
+    };
+    SKStore.FixpointJoinResult(Array[RNodeInhabited(recvId, recvHash)], Array[])
+  | (RNodeInhabited(_, _), RNodeFinalBaseCall(callKey, _, _, target, _)) ->
+    SKStore.FixpointJoinResult(
+      Array[SpecNodeKey::makeInst(target)],
+      Array[JoinDispatchFile("", "", Some(target), callKey, Array[], true)],
     )
   | _ -> SKStore.FixpointJoinResult(Array[], Array[])
   }
 }
 
-// Batch bipartite join: evaluates a batch of `(group, class, virtualCall)`
-// pairs sharing a local `ReactiveHierarchy.Subtyping` cache (ancestors +
-// GClass definitions), avoiding repeated lazy lookups across tens of
-// thousands of subtype checks during cold builds.
+// Batch bipartite join: evaluates a batch of `(group, left, right)` pairs
+// sharing a local `ReactiveHierarchy.Subtyping` cache (ancestors + GClass
+// definitions), avoiding repeated lazy lookups across tens of thousands of
+// subtype checks during cold builds.
 private fun joinClassAndVirtualBatch(
   context: mutable SKStore.Context,
   converter: O.Converter,
@@ -825,17 +931,13 @@ private fun joinClassAndVirtualBatch(
     | (RNodeClass(live, liveId, _), RNodeVirtual(call, callKey, _)) ->
       if (liveId == call.receiverId) continue;
       if (!subtyping.isSubtype(context, live, call.receiver)) continue;
-      targetOpt = if (call.isFinalBase) {
-        call.finalTarget
-      } else {
-        subtyping.methodInstance(
-          context,
-          live,
-          call.method,
-          call.source,
-          call.targs,
-        )
-      };
+      targetOpt = subtyping.methodInstance(
+        context,
+        live,
+        call.method,
+        call.source,
+        call.targs,
+      );
       selector = ReactiveModel.selector(
         call.method,
         call.targs.map(t -> t.toString()),
@@ -856,8 +958,35 @@ private fun joinClassAndVirtualBatch(
                 targetOpt,
                 callKey,
                 call.expectedReturns,
-                call.isFinalBase,
               ),
+            ],
+          ),
+        ),
+      )
+    | (
+      RNodeClass(live, liveId, _),
+      RNodeInhabitedQuery(recv, recvId, recvHash),
+    ) ->
+      if (liveId == recvId || !subtyping.isSubtype(context, live, recv)) {
+        continue
+      };
+      out.push(
+        (
+          idx,
+          SKStore.FixpointJoinResult(
+            Array[RNodeInhabited(recvId, recvHash)],
+            Array[],
+          ),
+        ),
+      )
+    | (RNodeInhabited(_, _), RNodeFinalBaseCall(callKey, _, _, target, _)) ->
+      out.push(
+        (
+          idx,
+          SKStore.FixpointJoinResult(
+            Array[SpecNodeKey::makeInst(target)],
+            Array[
+              JoinDispatchFile("", "", Some(target), callKey, Array[], true),
             ],
           ),
         ),
@@ -960,7 +1089,11 @@ fun graph(
         lambdaDisp.each(e ->
           writer.set(SKStore.SID(e.cls), DispatchEntryFile(e))
         )
-      | RFVirtual _ -> void
+      | RFVirtual _
+      | RFInhabitedQuery _
+      | RFInhabited _
+      | RFFinalBase _ ->
+        void
       }
     ,
   );
@@ -1084,6 +1217,16 @@ fun graph(
               }
             })
           }
+        }
+      | RFFinalBase(callKey) ->
+        entries = joinsByCall.getArray(context, SKStore.SID(callKey));
+        if (!entries.isEmpty()) {
+          entries[0].target.each(target ->
+            writer.set(
+              SKStore.SID(callKey),
+              ReactiveModel.DevirtualizedFile(target),
+            )
+          )
         }
       | _ -> void
       }
