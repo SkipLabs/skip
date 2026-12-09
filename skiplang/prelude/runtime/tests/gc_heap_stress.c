@@ -107,6 +107,46 @@ static char* alloc_str(const char* text) {
   return s;
 }
 
+typedef struct {
+  const void* parent_gc;
+  test_node_t* parent_node;
+  void* detached;
+  test_node_t* root;
+} gc_worker_stress_arg_t;
+
+static void* gc_worker_stress_entry(void* raw) {
+  gc_worker_stress_arg_t* arg = (gc_worker_stress_arg_t*)raw;
+  sk_gc_set_parent_heap(arg->parent_gc);
+  SKIP_gc_worker_enable();
+  // Verify sk_gc_owns_ptr classifies parent object as 2 (read-only parent).
+  assert(sk_gc_owns_ptr(arg->parent_node) == 2);
+
+  // Allocate scratch to trigger worker minor/major GC.
+  for (int i = 0; i < 4000; i++) {
+    (void)alloc_node(NULL, alloc_str("worker_scratch"), i);
+  }
+
+  // Build shared cyclic DAG + large string (> 8 KiB) + borrowed parent ptr.
+  char* lmem = SKIP_gc_alloc_noscan(sk_string_header_size + 10001);
+  sk_string_t* lstr = (sk_string_t*)lmem;
+  lstr->size = 10000;
+  char* large_s = lmem + sk_string_header_size;
+  memset(large_s, 'W', 10000);
+  large_s[10000] = '\0';
+  sk_string_set_hash(large_s);
+
+  test_node_t* shared = alloc_node(arg->parent_node, large_s, 4242);
+  test_node_t* left = alloc_node(shared, NULL, 101);
+  test_node_t* right = alloc_node(shared, left, 202);
+  left->b = right;  // cycle
+  SKIP_gc_write_barrier(left, right);
+
+  arg->root = left;
+  arg->detached = SKIP_gc_worker_detach();
+  sk_gc_set_parent_heap(NULL);
+  return NULL;
+}
+
 int main(void) {
   setenv("SK_GC_STRESS", "1", 1);
   setenv("SK_GC_VERIFY_WB", "1", 1);
@@ -701,6 +741,49 @@ int main(void) {
 
     sk_gc_mark_stack_free(&stk);
     SKIP_gc_collect();
+  }
+
+  // 14. Multi-threaded `parallel_map` worker GC heaps:
+  //     Spawn a worker thread running `SKIP_gc_worker_enable()`, allocate
+  //     enough scratch to trigger worker minor/major GCs, build a cyclic DAG
+  //     referencing both a parent-heap object and a large worker string,
+  //     detach, transfer into the parent GC heap, release the worker heap,
+  //     and verify survival across a parent Major GC.
+  {
+    test_node_t* parent_n = alloc_node(NULL, alloc_str("from_parent"), 1234);
+    gc_worker_stress_arg_t warg = {
+        sk_gc_get_current_heap(),
+        parent_n,
+        NULL,
+        NULL,
+    };
+    pthread_t tid;
+    assert(pthread_create(&tid, NULL, gc_worker_stress_entry, &warg) == 0);
+    assert(pthread_join(tid, NULL) == 0);
+    assert(warg.detached != NULL && warg.root != NULL);
+
+    test_node_t* left =
+        (test_node_t*)SKIP_gc_worker_transfer(warg.detached, warg.root);
+    SKIP_gc_worker_release(warg.detached);
+
+    // Keep `left` alive across a parent Major GC and verify DAG + cycle +
+    // parent pointer preservation + large string contents.
+    SKIP_gc_pin(left);
+    SKIP_gc_collect();
+    assert(left->val == 101);
+    test_node_t* right = (test_node_t*)left->b;
+    assert(right->val == 202);
+    assert(right->b == left);
+    test_node_t* shared = (test_node_t*)left->a;
+    assert(shared == (test_node_t*)right->a);
+    assert(shared->val == 4242);
+    assert((test_node_t*)shared->a == parent_n);
+    assert(parent_n->val == 1234);
+    assert(strcmp((char*)parent_n->b, "from_parent") == 0);
+    char* large_s = (char*)shared->b;
+    assert(get_sk_string(large_s)->size == 10000);
+    assert(large_s[0] == 'W' && large_s[9999] == 'W');
+    SKIP_gc_clear_pins();
   }
 
   printf("gc heap stress: OK (minor=%" PRIu64 ", major=%" PRIu64

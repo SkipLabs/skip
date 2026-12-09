@@ -515,17 +515,27 @@ static void sk_gc_free_block_os(sk_gc_block_t* blk) {
 #endif
 }
 
-static void sk_gc_init_heap(void) {
+static void sk_gc_init_heap_internal(int is_worker) {
   if (g_gc_heap.initialized) return;
   g_gc_heap.initialized = 1;
 #ifdef SKIP64
-  g_gc_heap.min_nursery_budget = 32 * 1024 * 1024;       // 32 MiB floor
-  g_gc_heap.max_nursery_budget = 128 * 1024 * 1024;      // 128 MiB cap
-  g_gc_heap.major_min_threshold = 24 * 1024 * 1024;      // 24 MiB major floor
-  g_gc_heap.major_max_gap = (size_t)2048 * 1024 * 1024;  // 2 GiB cap
-  g_gc_heap.major_ratio_num = 2;       // +1.0x live (2.0x total)
-  g_gc_heap.empty_block_limit = 2048;  // cache up to 128 MiB
+  if (is_worker) {
+    g_gc_heap.min_nursery_budget = 4 * 1024 * 1024;
+    g_gc_heap.max_nursery_budget = 16 * 1024 * 1024;
+    g_gc_heap.major_min_threshold = 12 * 1024 * 1024;
+    g_gc_heap.major_max_gap = 256 * 1024 * 1024;
+    g_gc_heap.major_ratio_num = 2;
+    g_gc_heap.empty_block_limit = 64;
+  } else {
+    g_gc_heap.min_nursery_budget = 32 * 1024 * 1024;       // 32 MiB floor
+    g_gc_heap.max_nursery_budget = 128 * 1024 * 1024;      // 128 MiB cap
+    g_gc_heap.major_min_threshold = 24 * 1024 * 1024;      // 24 MiB major floor
+    g_gc_heap.major_max_gap = (size_t)2048 * 1024 * 1024;  // 2 GiB cap
+    g_gc_heap.major_ratio_num = 2;       // +1.0x live (2.0x total)
+    g_gc_heap.empty_block_limit = 2048;  // cache up to 128 MiB
+  }
 #else
+  (void)is_worker;
   g_gc_heap.min_nursery_budget = 2 * 1024 * 1024;   // 2 MiB floor
   g_gc_heap.max_nursery_budget = 8 * 1024 * 1024;   // 8 MiB cap
   g_gc_heap.major_min_threshold = 8 * 1024 * 1024;  // 8 MiB major floor
@@ -555,34 +565,36 @@ static void sk_gc_init_heap(void) {
 #elif defined(__APPLE__)
   g_gc_heap.stack_high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
 #endif
-  long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-  if (ncpu > 1) {
-    g_gc_heap.gc_threads = (uint32_t)(ncpu > 4 ? 4 : ncpu);
-  }
-  const char* profile = getenv("SK_GC_PROFILE");
-  if (profile != NULL) {
-    if (strcmp(profile, "memory") == 0) {
-      g_gc_heap.min_nursery_budget = 2 * 1024 * 1024;
-      g_gc_heap.max_nursery_budget = 16 * 1024 * 1024;
-      g_gc_heap.nursery_budget = g_gc_heap.min_nursery_budget;
-      g_gc_heap.major_min_threshold = 12 * 1024 * 1024;
-      g_gc_heap.major_max_gap = 512 * 1024 * 1024;
-      g_gc_heap.major_ratio_num = 1;  // +0.5x live (1.5x total)
-      g_gc_heap.empty_block_limit = 256;
-    } else if (strcmp(profile, "speed") == 0) {
-      g_gc_heap.min_nursery_budget = 32 * 1024 * 1024;
-      g_gc_heap.max_nursery_budget = 256 * 1024 * 1024;
-      g_gc_heap.nursery_budget = g_gc_heap.min_nursery_budget;
-      g_gc_heap.major_min_threshold = 64 * 1024 * 1024;
-      g_gc_heap.major_max_gap = (size_t)4096 * 1024 * 1024;
-      g_gc_heap.major_ratio_num = 4;  // +2.0x live (3.0x total)
-      g_gc_heap.empty_block_limit = 4096;
+  if (!is_worker) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu > 1) {
+      g_gc_heap.gc_threads = (uint32_t)(ncpu > 4 ? 4 : ncpu);
     }
-  }
-  const char* threads_env = getenv("SK_GC_THREADS");
-  if (threads_env != NULL && threads_env[0] != '\0') {
-    long t = atol(threads_env);
-    if (t >= 1 && t <= 16) g_gc_heap.gc_threads = (uint32_t)t;
+    const char* profile = getenv("SK_GC_PROFILE");
+    if (profile != NULL) {
+      if (strcmp(profile, "memory") == 0) {
+        g_gc_heap.min_nursery_budget = 2 * 1024 * 1024;
+        g_gc_heap.max_nursery_budget = 16 * 1024 * 1024;
+        g_gc_heap.nursery_budget = g_gc_heap.min_nursery_budget;
+        g_gc_heap.major_min_threshold = 12 * 1024 * 1024;
+        g_gc_heap.major_max_gap = 512 * 1024 * 1024;
+        g_gc_heap.major_ratio_num = 1;  // +0.5x live (1.5x total)
+        g_gc_heap.empty_block_limit = 256;
+      } else if (strcmp(profile, "speed") == 0) {
+        g_gc_heap.min_nursery_budget = 32 * 1024 * 1024;
+        g_gc_heap.max_nursery_budget = 256 * 1024 * 1024;
+        g_gc_heap.nursery_budget = g_gc_heap.min_nursery_budget;
+        g_gc_heap.major_min_threshold = 64 * 1024 * 1024;
+        g_gc_heap.major_max_gap = (size_t)4096 * 1024 * 1024;
+        g_gc_heap.major_ratio_num = 4;  // +2.0x live (3.0x total)
+        g_gc_heap.empty_block_limit = 4096;
+      }
+    }
+    const char* threads_env = getenv("SK_GC_THREADS");
+    if (threads_env != NULL && threads_env[0] != '\0') {
+      long t = atol(threads_env);
+      if (t >= 1 && t <= 16) g_gc_heap.gc_threads = (uint32_t)t;
+    }
   }
 #ifdef MEMORY_CHECK
   // The diagnostic malloc registry is process-global and unsynchronized.
@@ -603,32 +615,34 @@ static void sk_gc_init_heap(void) {
   if (verify != NULL && verify[0] != '\0' && verify[0] != '0') {
     g_gc_heap.verify_wb = 1;
   }
-  const char* nursery_kb = getenv("SK_GC_NURSERY_KB");
-  if (nursery_kb != NULL && nursery_kb[0] != '\0') {
-    long kb = atol(nursery_kb);
-    if (kb > 0) {
-      g_gc_heap.min_nursery_budget = (size_t)kb * 1024;
-      g_gc_heap.nursery_budget = (size_t)kb * 1024;
-      g_gc_heap.fixed_nursery = 1;
-    }
-  }
-  const char* thresh_kb = getenv("SK_GC_THRESHOLD_KB");
-  if (thresh_kb != NULL && thresh_kb[0] != '\0') {
-    long kb = atol(thresh_kb);
-    if (kb > 0) {
-      size_t bytes = (size_t)kb * 1024;
-      g_gc_heap.major_min_threshold = bytes;
-      if (bytes < g_gc_heap.nursery_budget) {
-        g_gc_heap.min_nursery_budget = bytes;
-        g_gc_heap.nursery_budget = bytes;
+  if (!is_worker) {
+    const char* nursery_kb = getenv("SK_GC_NURSERY_KB");
+    if (nursery_kb != NULL && nursery_kb[0] != '\0') {
+      long kb = atol(nursery_kb);
+      if (kb > 0) {
+        g_gc_heap.min_nursery_budget = (size_t)kb * 1024;
+        g_gc_heap.nursery_budget = (size_t)kb * 1024;
         g_gc_heap.fixed_nursery = 1;
       }
     }
-  }
-  const char* stats_env = getenv("SK_GC_STATS");
-  if (stats_env != NULL && stats_env[0] != '\0' && stats_env[0] != '0') {
-    g_gc_heap.stats_enabled = 1;
-    atexit(sk_gc_print_stats_atexit);
+    const char* thresh_kb = getenv("SK_GC_THRESHOLD_KB");
+    if (thresh_kb != NULL && thresh_kb[0] != '\0') {
+      long kb = atol(thresh_kb);
+      if (kb > 0) {
+        size_t bytes = (size_t)kb * 1024;
+        g_gc_heap.major_min_threshold = bytes;
+        if (bytes < g_gc_heap.nursery_budget) {
+          g_gc_heap.min_nursery_budget = bytes;
+          g_gc_heap.nursery_budget = bytes;
+          g_gc_heap.fixed_nursery = 1;
+        }
+      }
+    }
+    const char* stats_env = getenv("SK_GC_STATS");
+    if (stats_env != NULL && stats_env[0] != '\0' && stats_env[0] != '0') {
+      g_gc_heap.stats_enabled = 1;
+      atexit(sk_gc_print_stats_atexit);
+    }
   }
   const char* min_blks_env = getenv("SK_GC_REGION_MIN_BLOCKS");
   if (min_blks_env != NULL && min_blks_env[0] != '\0') {
@@ -640,6 +654,10 @@ static void sk_gc_init_heap(void) {
     g_gc_heap.region_evac_min_blocks = SK_GC_REGION_EVAC_MIN_BLOCKS;
   }
   g_gc_heap.major_threshold = g_gc_heap.major_min_threshold;
+}
+
+static void sk_gc_init_heap(void) {
+  sk_gc_init_heap_internal(0);
 }
 
 uint32_t SKIP_gc_is_enabled(void) {
@@ -3861,3 +3879,211 @@ void SKIP_gc_region_unwind(void* token) {
       &g_gc_heap.region_stack[g_gc_heap.region_depth]);
   sk_gc_in_collect = 0;
 }
+
+#ifdef SKIP64
+/*****************************************************************************/
+/* Thread-local GC heaps for `parallel_map` worker threads.                  */
+/*****************************************************************************/
+
+typedef struct {
+  sk_gc_block_t* all_blocks;
+  sk_gc_block_t* empty_blocks;
+  sk_gc_large_t* large_list;
+  uintptr_t* block_set;
+  size_t block_set_cap;
+  sk_gc_large_t** large_set;
+  size_t large_set_cap;
+  size_t large_set_len;
+} sk_gc_detached_heap_t;
+
+void SKIP_gc_worker_enable(void) {
+  sk_gc_init_heap_internal(1);
+  sk_gc_enabled = 1;
+}
+
+void* SKIP_gc_worker_detach(void) {
+  sk_gc_flush_cursors();
+  sk_gc_enabled = 0;
+  sk_gc_in_collect = 0;
+  sk_gc_exn_root = NULL;
+
+  sk_gc_detached_heap_t* det =
+      (sk_gc_detached_heap_t*)calloc(1, sizeof(sk_gc_detached_heap_t));
+  if (det == NULL) {
+    fprintf(stderr, "Error: out of memory detaching worker GC heap\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
+  det->all_blocks = g_gc_heap.all_blocks;
+  det->empty_blocks = g_gc_heap.empty_blocks;
+  det->large_list = g_gc_heap.large_list;
+  det->block_set = g_gc_heap.block_set;
+  det->block_set_cap = g_gc_heap.block_set_cap;
+  det->large_set = g_gc_heap.large_set;
+  det->large_set_cap = g_gc_heap.large_set_cap;
+  det->large_set_len = g_gc_heap.large_set_len;
+
+  if (g_gc_heap.remset_set != NULL) {
+    sk_gc_sys_free(g_gc_heap.remset_set,
+                   g_gc_heap.remset_set_cap * sizeof(uintptr_t));
+  }
+  if (g_gc_heap.remset_list != NULL) {
+    sk_gc_sys_free(g_gc_heap.remset_list,
+                   g_gc_heap.remset_list_cap * sizeof(void*));
+  }
+  if (g_gc_heap.arr_vt_set != NULL) {
+    sk_gc_sys_free(g_gc_heap.arr_vt_set,
+                   g_gc_heap.arr_vt_cap * sizeof(uintptr_t));
+  }
+  sk_gc_mark_stack_free(&g_gc_heap.mark_stack);
+
+  memset(&g_gc_heap, 0, sizeof(g_gc_heap));
+  return det;
+}
+
+static int sk_gc_detached_owns_ptr(const sk_gc_detached_heap_t* det,
+                                   const void* ptr) {
+  uintptr_t p = (uintptr_t)ptr;
+  if (p < SK_GC_BLOCK_SIZE || (p >> 63) != 0) return 0;
+  if (det->block_set != NULL) {
+    uintptr_t base = p & ~SK_GC_BLOCK_MASK;
+    size_t mask = det->block_set_cap - 1;
+    size_t idx = sk_gc_ptr_hash(base >> 16) & mask;
+    while (det->block_set[idx] != 0) {
+      if (det->block_set[idx] == base) return 1;
+      idx = (idx + 1) & mask;
+    }
+  }
+  if (det->large_set != NULL && det->large_set_len > 0) {
+    size_t mask = det->large_set_cap - 1;
+    const size_t offs[3] = {
+        offsetof(sk_class_inst_t, data),
+        offsetof(sk_array_t, data),
+        sk_string_header_size,
+    };
+    for (size_t i = 0; i < 3; i++) {
+      uintptr_t key = p - offs[i];
+      size_t idx = sk_gc_ptr_hash(key >> 4) & mask;
+      while (det->large_set[idx] != NULL) {
+        if ((uintptr_t)(det->large_set[idx] + 1) == key) return 1;
+        idx = (idx + 1) & mask;
+      }
+    }
+  }
+  return 0;
+}
+
+static char* sk_gc_worker_transfer_obj(const sk_gc_detached_heap_t* det,
+                                       sk_gc_mark_stack_t* scan_q, char* obj) {
+  if (!sk_gc_detached_owns_ptr(det, obj)) {
+    return obj;
+  }
+  uintptr_t tag = (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
+  if ((tag & 0x2) != 0) {
+    sk_string_t* s = get_sk_string(obj);
+    if (s->size == (uint32_t)-1) {
+      return *(char**)obj;
+    }
+    size_t total_bytes = sk_string_header_size + (size_t)s->size + 1;
+    char* new_mem = SKIP_gc_alloc_noscan(total_bytes);
+    memcpy(new_mem, obj - sk_string_header_size, total_bytes);
+    char* new_obj = new_mem + sk_string_header_size;
+    s->size = (uint32_t)-1;
+    *(char**)obj = new_obj;
+    return new_obj;
+  }
+  if ((tag & 0x1) != 0) {
+    return (char*)(tag & ~(uintptr_t)1);
+  }
+  SKIP_gc_type_t* ty = get_gc_type(obj);
+  size_t left = uninterned_metadata_byte_size(ty);
+  size_t len = skip_object_len(ty, obj);
+  size_t total_bytes = left + (size_t)ty->m_userByteSize * len;
+  int is_scan = (ty->m_refsHintMask & 1) != 0;
+  char* new_mem = is_scan ? SKIP_gc_alloc_scan(total_bytes)
+                          : SKIP_gc_alloc_noscan(total_bytes);
+  memcpy(new_mem, obj - left, total_bytes);
+  char* new_obj = new_mem + left;
+  container_of(obj, sk_class_inst_t, data)->vtable =
+      (void*)((uintptr_t)new_obj | 1);
+  if (is_scan) {
+    sk_gc_mark_stack_push(scan_q, new_obj);
+  }
+  return new_obj;
+}
+
+void* SKIP_gc_worker_transfer(void* detached, void* root) {
+  if (detached == NULL || root == NULL) return root;
+  sk_gc_detached_heap_t* det = (sk_gc_detached_heap_t*)detached;
+  if (det->all_blocks == NULL && det->large_list == NULL) return root;
+
+  SKIP_gc_pin_all_push();
+  sk_gc_mark_stack_t scan_q = {NULL, 0, 0};
+  sk_gc_mark_stack_init(&scan_q, STACK_INIT_CAPACITY);
+
+  void* new_root = sk_gc_worker_transfer_obj(det, &scan_q, (char*)root);
+  while (scan_q.head > 0) {
+    char* owner = (char*)sk_gc_mark_stack_pop(&scan_q);
+    if (owner == NULL || SKIP_is_string(owner)) continue;
+    SKIP_gc_type_t* ty = get_gc_type(owner);
+    if (ty == NULL || (ty->m_refsHintMask & 1) == 0) continue;
+    size_t len = skip_object_len(ty, owner);
+    size_t elem_sz = (size_t)ty->m_userByteSize;
+    size_t words = elem_sz / sizeof(void*);
+    const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
+    size_t mask_words = (words + mask_bits - 1) / mask_bits;
+    for (size_t e = 0; e < len; e++) {
+      char* elem = owner + e * elem_sz;
+      for (size_t mi = 0; mi < mask_words; mi++) {
+        uint64_t m = (uint64_t)ty->m_refMask[mi];
+        size_t base_w = mi * mask_bits;
+        while (m != 0) {
+          unsigned bit = (unsigned)__builtin_ctzll(m);
+          m &= m - 1;
+          size_t w = base_w + bit;
+          if (w >= words) break;
+          void** slot = (void**)(elem + w * sizeof(void*));
+          void* child = *slot;
+          if (child != NULL) {
+            void* moved = sk_gc_worker_transfer_obj(det, &scan_q, (char*)child);
+            if (moved != child) {
+              *slot = moved;
+            }
+            SKIP_gc_write_barrier(owner, moved);
+          }
+        }
+      }
+    }
+  }
+
+  sk_gc_mark_stack_free(&scan_q);
+  SKIP_gc_pin_all_pop();
+  return new_root;
+}
+
+void SKIP_gc_worker_release(void* detached) {
+  if (detached == NULL) return;
+  sk_gc_detached_heap_t* det = (sk_gc_detached_heap_t*)detached;
+  for (sk_gc_block_t* blk = det->all_blocks; blk != NULL;) {
+    sk_gc_block_t* next = blk->all_next;
+    sk_gc_free_block_os(blk);
+    blk = next;
+  }
+  for (sk_gc_block_t* eb = det->empty_blocks; eb != NULL;) {
+    sk_gc_block_t* next = eb->next;
+    sk_gc_free_block_os(eb);
+    eb = next;
+  }
+  for (sk_gc_large_t* lg = det->large_list; lg != NULL;) {
+    sk_gc_large_t* next = lg->next;
+    sk_gc_sys_free(lg, sizeof(sk_gc_large_t) + lg->payload_size);
+    lg = next;
+  }
+  if (det->block_set != NULL) {
+    sk_gc_sys_free(det->block_set, det->block_set_cap * sizeof(uintptr_t));
+  }
+  if (det->large_set != NULL) {
+    sk_gc_sys_free(det->large_set, det->large_set_cap * sizeof(sk_gc_large_t*));
+  }
+  free(det);
+}
+#endif

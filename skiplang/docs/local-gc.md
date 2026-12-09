@@ -199,9 +199,9 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
 - **Persistent Interning (`intern.c`)**:
   - `sk_intern_set_gc_owns_hook(sk_gc_owns_ptr)` classifies pointers as `0` (not GC), `1` (current thread's GC heap — may forward in place during interning), or `2` (parent thread's read-only GC heap during `parallel_map` — tracked in an out-of-line `ro_fwd` hash table so workers never mutate parent object headers).
   - On `SKIP32`, `SKIP_intern_shared` pauses the `memory.c` OOM-to-GC hook (`sk_intern_set_gc_oom_pause_hooks` / `oom_pause_depth`) while temporarily forwarding GC headers in place, so a Major GC never observes `vtable | 1` forwarding tags from `intern.c`.
-- **`parallel_map` (`parallel_map.cpp`, `copy.c`)**:
-  - Workers run with their own obstack (`sk_gc_enabled == 0`) and `sk_gc_set_parent_heap(parent_gc)`.
-  - On join, `SKIP_copy_with_pages` copies worker results into the parent thread's GC heap while pinning (`pin_all`), pushing a 1-slot root frame, and invoking `SKIP_gc_write_barrier` on every copied field.
+- **`parallel_map` (`parallel_map.cpp`, `gc_heap.c`)**:
+  - When the parent runs with `--gc` (`parent_gc != NULL`), each worker thread runs its own single-threaded thread-local GC heap (`SKIP_gc_worker_enable()`, compact 4–16 MiB nursery, `sk_gc_set_parent_heap(parent_gc)`), detaches it on exit (`SKIP_gc_worker_detach()`), transfers only worker-owned reachable objects into the parent's `SCAN`/`NOSCAN` spaces with `pin_all` + write barriers (`SKIP_gc_worker_transfer()`), and frees the worker heap (`SKIP_gc_worker_release()`).
+  - Under `--no-gc` / `--one-shot` (obstack mode), workers fall back to `SKIP_new_Obstack()` / `SKIP_detach_Obstack()` / `SKIP_transfer_Obstack()`.
 - **String allocation (`string.c`)**:
   - `sk_string_alloc` immediately tags `obj->hash = 2` (bit 1 set) so the object is recognizable as a `String` even before `sk_string_set_hash` computes its final hash.
 

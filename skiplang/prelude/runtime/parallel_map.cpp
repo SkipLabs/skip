@@ -25,12 +25,14 @@ thread_local bool in_parallel_map = false;
 thread_local int64_t parallel_map_worker_id = 0;
 struct ParallelMapWorker {
   void* arena = nullptr;
+  void* gc_heap = nullptr;
   void* results = nullptr;
   std::exception_ptr error;
   int64_t start = 0;
   int64_t end = 0;
   ~ParallelMapWorker() {
-    SKIP_release_Obstack(arena);
+    if (gc_heap != nullptr) SKIP_gc_worker_release(gc_heap);
+    if (arena != nullptr) SKIP_release_Obstack(arena);
   }
 };
 struct ParallelMapThreads {
@@ -67,22 +69,31 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
   ParallelMapThreads pool;
   pool.threads.reserve(workers);
   const void* parent_gc = sk_gc_get_current_heap();
+  const bool use_worker_gc = parent_gc != nullptr;
   for (int64_t i = 0; i < workers; i++) {
     auto& worker = state[i];
     worker.start = count * i / workers;
     worker.end = count * (i + 1) / workers;
-    pool.threads.emplace_back([&worker, job, i, parent_gc]() {
+    pool.threads.emplace_back([&worker, job, i, parent_gc, use_worker_gc]() {
       in_parallel_map = true;
       parallel_map_worker_id = i + 1;
       sk_gc_set_parent_heap(parent_gc);
-      SKIP_new_Obstack();
+      if (use_worker_gc) {
+        SKIP_gc_worker_enable();
+      } else {
+        SKIP_new_Obstack();
+      }
       try {
         worker.results =
             sk_parallel_map_evaluate(job, worker.start, worker.end);
       } catch (...) {
         worker.error = std::current_exception();
       }
-      worker.arena = SKIP_detach_Obstack();
+      if (use_worker_gc) {
+        worker.gc_heap = SKIP_gc_worker_detach();
+      } else {
+        worker.arena = SKIP_detach_Obstack();
+      }
       sk_gc_set_parent_heap(nullptr);
       in_parallel_map = false;
       parallel_map_worker_id = 0;
@@ -101,7 +112,9 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
         // Preserve a Skip exception even if allocation while constructing the
         // normal outcome caused it to escape the Skip-side catch boundary.
         void* transferred_exn =
-            SKIP_transfer_Obstack(worker.arena, error.m_skipException);
+            use_worker_gc
+                ? SKIP_gc_worker_transfer(worker.gc_heap, error.m_skipException)
+                : SKIP_transfer_Obstack(worker.arena, error.m_skipException);
         SKIP_gc_set_exn_root(transferred_exn);
         throw skip::SkipException(transferred_exn);
       }
@@ -110,7 +123,9 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
   void* results = sk_parallel_map_results_create(count);
   for (auto& worker : state) {
     void* transferred;
-    if (retain_arenas && !sk_obstack_gc_enabled()) {
+    if (use_worker_gc) {
+      transferred = SKIP_gc_worker_transfer(worker.gc_heap, worker.results);
+    } else if (retain_arenas) {
       SKIP_adopt_Obstack(worker.arena);
       transferred = worker.results;
     } else {

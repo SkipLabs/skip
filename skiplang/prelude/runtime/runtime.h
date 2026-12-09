@@ -506,6 +506,12 @@ void sk_intern_set_gc_oom_pause_hooks(void (*pause_fn)(void),
                                       void (*resume_fn)(void));
 const void* sk_gc_get_current_heap(void);
 void sk_gc_set_parent_heap(const void* parent);
+#ifdef SKIP64
+void SKIP_gc_worker_enable(void);
+void* SKIP_gc_worker_detach(void);
+void* SKIP_gc_worker_transfer(void* detached, void* root);
+void SKIP_gc_worker_release(void* detached);
+#endif
 
 #ifdef SKIP32
 int SKIP_get_version(void);
