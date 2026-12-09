@@ -377,6 +377,7 @@ Context SKIP_resolve_context(uint64_t, Context context, Context obj,
 void SKIP_call_after_unlock(char*, Context);
 
 void SKIP_throw(void*);
+void SKIP_clearExn(void);
 __attribute__((noreturn)) void SKIP_throw_cruntime(int32_t);
 
 void sk_commit(Contexts, uint32_t);

@@ -99,6 +99,11 @@ untracked native fun saveExn(exn: Exception): void;
 @no_alloc
 untracked native fun replaceExn(exn: Exception): void;
 
+@allow_tracked_call
+@cpp_extern("SKIP_clearExn")
+@no_alloc
+untracked native fun clearExn(): void;
+
 class ExternalException(
   private eptr: SKStore.ExternalPointer,
 ) extends Exception {
@@ -142,6 +147,7 @@ fun vtry<T>(f: () -> T, onError: Exception -> T): T {
     },
     () -> {
       !result = Some(onError(getExn()));
+      clearExn();
     },
   );
   result.fromSome()

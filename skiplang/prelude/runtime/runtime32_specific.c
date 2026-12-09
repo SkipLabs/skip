@@ -31,6 +31,11 @@ void* SKIP_getExn() {
   return exn;
 }
 
+void SKIP_clearExn(void) {
+  exn = (void*)0;
+  SKIP_gc_set_exn_root((void*)0);
+}
+
 char* end_of_static;
 extern unsigned char* bump_pointer;
 unsigned char* real_heap_end;
