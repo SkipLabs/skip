@@ -83,26 +83,31 @@ private mutable class FactSet(
   }
 
   // Copy with every fact that mentions an ID in `drop` removed (as a key, as
-  // a bound inside a relation, or in nonneg).
+  // a bound inside a relation, or in nonneg). Also drops canonical ArraySize
+  // IDs whose underlying array is in `drop`.
   readonly fun withoutIDs(
     drop: readonly UnorderedSet<InstrID>,
+    canonArrayOf: readonly UnorderedMap<InstrID, InstrID>,
   ): mutable FactSet {
+    isDropped = id ->
+      drop.contains(id) ||
+        canonArrayOf.maybeGet(id).maybe(false, arr -> drop.contains(arr));
     result = FactSet::empty();
     this.lessU.each((k, s) ->
-      if (!drop.contains(k)) {
+      if (!isDropped(k)) {
         kept = mutable UnorderedSet[];
-        s.each(b -> if (!drop.contains(b)) kept.insert(b));
+        s.each(b -> if (!isDropped(b)) kept.insert(b));
         if (!kept.isEmpty()) result.lessU.set(k, kept)
       }
     );
     this.lessS.each((k, s) ->
-      if (!drop.contains(k)) {
+      if (!isDropped(k)) {
         kept = mutable UnorderedSet[];
-        s.each(b -> if (!drop.contains(b)) kept.insert(b));
+        s.each(b -> if (!isDropped(b)) kept.insert(b));
         if (!kept.isEmpty()) result.lessS.set(k, kept)
       }
     );
-    this.nonneg.each(x -> if (!drop.contains(x)) result.addNonneg(x));
+    this.nonneg.each(x -> if (!isDropped(x)) result.addNonneg(x));
     result
   }
 
@@ -114,13 +119,18 @@ private mutable class FactSet(
   // are computed from this (predecessor-edge) snapshot, not from the copy
   // being built, so all parameters are bound simultaneously and one binding
   // cannot feed another on the same edge.
-  readonly fun transfer(toBlock: Block, args: Array<InstrID>): mutable FactSet {
+  readonly fun transfer(
+    toBlock: Block,
+    args: Array<InstrID>,
+    arraySizeCanon: readonly UnorderedMap<InstrID, InstrID>,
+    canonArrayOf: readonly UnorderedMap<InstrID, InstrID>,
+  ): mutable FactSet {
     paramIDs = mutable UnorderedSet[];
     toBlock.params.each(param -> paramIDs.insert(param.id));
-    result = this.withoutIDs(paramIDs);
+    result = this.withoutIDs(paramIDs, canonArrayOf);
     toBlock.params.eachWithIndex((i, param) -> {
       if (i < args.size()) {
-        arg = args[i];
+        arg = arraySizeCanon.maybeGet(args[i]).default(args[i]);
         paramID = param.id;
         this.lessU.maybeGet(arg) match {
         | Some(bounds) -> bounds.each(b -> result.addLessU(paramID, b))
@@ -311,6 +321,16 @@ mutable class .BoundsCheckElimination{
   // Function-wide facts: constants live in Function.constants (not in
   // blocks), so their facts are seeded here and added to every block.
   mutable globals: readonly FactSet = FactSet::empty(),
+  // Canonical InstrID per ArraySize(arr), since an array's length is
+  // immutable and two ArraySize(arr) instructions on different CFG branches
+  // (e.g. RHS of `&&` vs the guarded body) may not dominate each other.
+  arraySizeCanon: mutable UnorderedMap<
+    InstrID,
+    InstrID,
+  > = mutable UnorderedMap[],
+  // Inverse map from canonical ArraySize InstrID to its underlying array ID,
+  // so dropping a re-bound array parameter also drops its canonical size.
+  canonArrayOf: mutable UnorderedMap<InstrID, InstrID> = mutable UnorderedMap[],
 } extends Rewrite {
   static fun run(
     f: Function,
@@ -327,6 +347,10 @@ mutable class .BoundsCheckElimination{
     };
     d.analyze(f);
     d.go("bounds", true)
+  }
+
+  private readonly fun canon(id: InstrID): InstrID {
+    this.arraySizeCanon.maybeGet(id).default(id)
   }
 
   protected mutable fun optimizeInstr(instr: Stmt): Bool {
@@ -357,12 +381,57 @@ mutable class .BoundsCheckElimination{
     }
   }
 
+  // Is `id` known to be >= -1 as a signed 64-bit integer?
+  private readonly fun isGeMinusOne(id: InstrID, base: readonly FactSet): Bool {
+    base.nonneg.contains(this.canon(id)) ||
+      (this.optinfo.getInstr(id) match {
+      | ConstantInt{typ, value} if (typ == tInt) -> value >= -1
+      | _ -> false
+      })
+  }
+
+  // Unwrap boolean identity/negation wrappers on a branch predicate so we see
+  // the underlying instruction and its effective polarity.
+  private readonly fun resolvePredicate(
+    predID: InstrID,
+    armIsTrue: Bool,
+  ): (Instr, Bool) {
+    id = predID;
+    polarity = armIsTrue;
+    loop {
+      instr = this.optinfo.getInstr(id);
+      instr match {
+      | BoolCmpEq{lhs, rhs} ->
+        (this.optinfo.getInstr(lhs), this.optinfo.getInstr(rhs)) match {
+        | (_, ConstantBool{value}) ->
+          !id = lhs;
+          if (!value) !polarity = !polarity
+        | (ConstantBool{value}, _) ->
+          !id = rhs;
+          if (!value) !polarity = !polarity
+        | _ -> break (instr, polarity)
+        }
+      | BoolCmpNe{lhs, rhs} ->
+        (this.optinfo.getInstr(lhs), this.optinfo.getInstr(rhs)) match {
+        | (_, ConstantBool{value}) ->
+          !id = lhs;
+          if (value) !polarity = !polarity
+        | (ConstantBool{value}, _) ->
+          !id = rhs;
+          if (value) !polarity = !polarity
+        | _ -> break (instr, polarity)
+        }
+      | _ -> break (instr, polarity)
+      }
+    }
+  }
+
   private mutable fun localSeeds(b: Block, into: mutable FactSet): void {
     for (instr in b.instrs) {
       instr match {
       | ZeroExtend _
       | ArraySize _ ->
-        into.addNonneg(instr.id)
+        into.addNonneg(this.canon(instr.id))
       | IntAdd{lhs, rhs} if (instr.typ == tInt) ->
         // IntAdd wraps modulo 2^64 (plain `add i64`), so nonneg(a) and
         // nonneg(b) alone do not imply nonneg(a+b). But if one operand is a
@@ -370,8 +439,10 @@ mutable class .BoundsCheckElimination{
         // nonneg(B) (so it lies in [0, 2^63-2]), the sum is at most 2^63-1
         // and cannot wrap.
         if (
-          (this.isSmallNonnegConst(rhs) && into.hasUnsignedBound(lhs)) ||
-          (this.isSmallNonnegConst(lhs) && into.hasUnsignedBound(rhs))
+          (this.isSmallNonnegConst(rhs) &&
+            into.hasUnsignedBound(this.canon(lhs))) ||
+          (this.isSmallNonnegConst(lhs) &&
+            into.hasUnsignedBound(this.canon(rhs)))
         ) {
           into.addNonneg(instr.id)
         }
@@ -380,28 +451,91 @@ mutable class .BoundsCheckElimination{
     }
   }
 
+  // Seed relational and non-negativity facts implied by `predID == armIsTrue`.
+  // Monotone in `base` (more known nonneg facts in `base` only produce more
+  // facts in `into`).
+  private mutable fun seedFromPredicate(
+    predID: InstrID,
+    armIsTrue: Bool,
+    base: readonly FactSet,
+    into: mutable FactSet,
+  ): void {
+    (pred, isTrue) = this.resolvePredicate(predID, armIsTrue);
+    pred match {
+    | IntCmpUlt{lhs, rhs} if (this.optinfo.getInstr(lhs).typ == tInt) ->
+      if (isTrue) {
+        cLhs = this.canon(lhs);
+        cRhs = this.canon(rhs);
+        into.addLessU(cLhs, cRhs);
+        // 0 <=u lhs <u rhs <= 2^63 - 1  =>  0 <=s lhs
+        if (base.nonneg.contains(cRhs)) into.addNonneg(cLhs)
+      }
+    | IntCmpUle{lhs, rhs} if (this.optinfo.getInstr(lhs).typ == tInt) ->
+      cLhs = this.canon(lhs);
+      cRhs = this.canon(rhs);
+      if (isTrue) {
+        // 0 <=u lhs <=u rhs <= 2^63 - 1  =>  0 <=s lhs
+        if (base.nonneg.contains(cRhs)) into.addNonneg(cLhs)
+      } else {
+        // lhs >u rhs  =>  rhs <u lhs
+        into.addLessU(cRhs, cLhs);
+        if (base.nonneg.contains(cLhs)) into.addNonneg(cRhs)
+      }
+    | IntCmpLt{lhs, rhs} if (this.optinfo.getInstr(lhs).typ == tInt) ->
+      cLhs = this.canon(lhs);
+      cRhs = this.canon(rhs);
+      if (isTrue) {
+        // lhs <s rhs
+        into.addLessS(cLhs, cRhs);
+        // -1 <=s lhs <s rhs  =>  0 <=s rhs
+        if (this.isGeMinusOne(lhs, base)) into.addNonneg(cRhs)
+      } else {
+        // !(lhs <s rhs)  <=>  rhs <=s lhs
+        // 0 <=s rhs <=s lhs  =>  0 <=s lhs
+        if (base.nonneg.contains(cRhs)) into.addNonneg(cLhs)
+      }
+    | IntCmpLe{lhs, rhs} if (this.optinfo.getInstr(lhs).typ == tInt) ->
+      cLhs = this.canon(lhs);
+      cRhs = this.canon(rhs);
+      if (isTrue) {
+        // lhs <=s rhs
+        // 0 <=s lhs <=s rhs  =>  0 <=s rhs
+        if (base.nonneg.contains(cLhs)) into.addNonneg(cRhs)
+      } else {
+        // !(lhs <=s rhs)  <=>  rhs <s lhs
+        into.addLessS(cRhs, cLhs);
+        // -1 <=s rhs <s lhs  =>  0 <=s lhs
+        if (this.isGeMinusOne(rhs, base)) into.addNonneg(cLhs)
+      }
+    | IntCmpEq{lhs, rhs} if (this.optinfo.getInstr(lhs).typ == tInt) ->
+      if (isTrue) {
+        cLhs = this.canon(lhs);
+        cRhs = this.canon(rhs);
+        if (base.nonneg.contains(cLhs)) into.addNonneg(cRhs);
+        if (base.nonneg.contains(cRhs)) into.addNonneg(cLhs)
+      }
+    | IntCmpNe{lhs, rhs} if (this.optinfo.getInstr(lhs).typ == tInt) ->
+      if (!isTrue) {
+        cLhs = this.canon(lhs);
+        cRhs = this.canon(rhs);
+        if (base.nonneg.contains(cLhs)) into.addNonneg(cRhs);
+        if (base.nonneg.contains(cRhs)) into.addNonneg(cLhs)
+      }
+    | _ -> void
+    }
+  }
+
   // Facts established by block p's terminator on the edge to successor
   // number `succIndex` (0 = true arm of an If, 1 = false arm).
   private mutable fun edgeSeeds(
     p: Block,
     succIndex: Int,
+    base: readonly FactSet,
     into: mutable FactSet,
   ): void {
     p.terminator() match {
     | If{predicate} ->
-      this.optinfo.getInstr(predicate) match {
-      | IntCmpUlt{lhs, rhs} if (this.optinfo.getInstr(lhs).typ == tInt) ->
-        if (succIndex == 0) into.addLessU(lhs, rhs)
-      | IntCmpUle{lhs, rhs} if (this.optinfo.getInstr(lhs).typ == tInt) ->
-        if (succIndex == 1) {
-          into.addLessU(rhs, lhs) // a >u b  =>  b <u a
-        }
-      | IntCmpLt{lhs, rhs} if (this.optinfo.getInstr(lhs).typ == tInt) ->
-        if (succIndex == 0) into.addLessS(lhs, rhs)
-      | IntCmpLe{lhs, rhs} if (this.optinfo.getInstr(lhs).typ == tInt) ->
-        if (succIndex == 1) into.addLessS(rhs, lhs)
-      | _ -> void
-      }
+      this.seedFromPredicate(predicate, succIndex == 0, base, into)
     | _ -> void
     }
   }
@@ -424,44 +558,44 @@ mutable class .BoundsCheckElimination{
   }
 
   // Facts on the edge p -> target (successor index succIndex of p). The
-  // edge seeds from p's terminator are applied BEFORE the transfer into the
-  // target, so that a seed about an argument is correctly re-keyed onto the
-  // corresponding block parameter (and a seed about a re-bound parameter is
-  // dropped by the transfer).
+  // edge seeds from p's terminator (plus an optional extra predicate known
+  // from a downstream branch on a block parameter) are applied BEFORE the
+  // transfer into the target, so that a seed about an argument is correctly
+  // re-keyed onto the corresponding block parameter (and a seed about a
+  // re-bound parameter is dropped by the transfer).
   private mutable fun edgeFacts(
     p: Block,
     succIndex: Int,
     target: BlockID,
     bf: mutable BlockFacts,
+    extraPredicate: ?(InstrID, Bool) = None(),
   ): ?readonly FactSet {
     this.endFacts(p, bf.get(p.id.id)) match {
     | None() -> None()
     | Some(ef) ->
       succ = p.terminator().successors[succIndex];
-      seeds = FactSet::empty();
-      this.edgeSeeds(p, succIndex, seeds);
-      combined = FactSet::union(
-        Some((ef : readonly FactSet)),
-        Some((seeds : readonly FactSet)),
+      combined = ef.unionWith(FactSet::empty());
+      this.edgeSeeds(p, succIndex, combined, combined);
+      extraPredicate.each(ep ->
+        this.seedFromPredicate(ep.i0, ep.i1, combined, combined)
       );
-      combined match {
-      | None() -> None()
-      | Some(c) ->
-        Some(
-          (c.transfer(
-            this.optinfo.getBlock(target),
-            succ.args,
-          ) : readonly FactSet),
-        )
-      }
+      Some(
+        (combined.transfer(
+          this.optinfo.getBlock(target),
+          succ.args,
+          this.arraySizeCanon,
+          this.canonArrayOf,
+        ) : readonly FactSet),
+      )
     }
   }
 
   // The contribution to block b's start facts from the edge p -> b taken at
   // successor index succIndex. If p's terminator is an If whose predicate is
   // one of p's own block parameters and b is one of its arms, only the
-  // incoming edges of p that pass the arm's constant value can reach b, so
-  // intersect over just those.
+  // incoming edges of p that pass the arm's constant value can reach b, and
+  // any non-constant predicate argument passed on an incoming edge must equal
+  // the arm's boolean value on that path.
   private mutable fun predContribution(
     p: Block,
     succIndex: Int,
@@ -469,18 +603,22 @@ mutable class .BoundsCheckElimination{
     bf: mutable BlockFacts,
   ): ?readonly FactSet {
     term = p.terminator();
-    predParamIndex = term match {
+    predParam = term match {
     | If{predicate} ->
-      this.optinfo.getInstr(predicate) match {
+      (resolved, effectiveArmIsTrue) = this.resolvePredicate(
+        predicate,
+        succIndex == 0,
+      );
+      resolved match {
       | BlockParam{index} ->
         // Only filter on p's own parameter: check the index range and that
         // the parameter at that index really is the predicate.
         if (
           index >= 0 &&
           index < p.params.size() &&
-          p.params[index].id == predicate
+          p.params[index].id == resolved.id
         ) {
-          Some(index)
+          Some((index, effectiveArmIsTrue))
         } else {
           None()
         }
@@ -488,9 +626,8 @@ mutable class .BoundsCheckElimination{
       }
     | _ -> None()
     };
-    predParamIndex match {
-    | Some(paramIndex) ->
-      armIsTrue = succIndex == 0;
+    predParam match {
+    | Some((paramIndex, armIsTrue)) ->
       acc: ?readonly FactSet = None();
       for (q in this.optinfo.getPredecessors(p.id)) {
         qBlock = this.optinfo.getBlock(q);
@@ -499,17 +636,19 @@ mutable class .BoundsCheckElimination{
         for (qSuccIndex in succIndicesOf(qBlock, p.id)) {
           qSucc = qBlock.terminator().successors[qSuccIndex];
           // An edge can reach this arm only if it passes the arm's constant
-          // for the predicate parameter. A non-constant (or missing, on
-          // malformed IR) argument is included conservatively.
+          // for the predicate parameter. A non-constant argument is included
+          // with the additional fact that it evaluates to `armIsTrue`.
           canReach = true;
+          predSeed: ?(InstrID, Bool) = None();
           if (paramIndex < qSucc.args.size()) {
-            this.optinfo.getInstr(qSucc.args[paramIndex]) match {
+            argID = qSucc.args[paramIndex];
+            this.optinfo.getInstr(argID) match {
             | ConstantBool{value} -> !canReach = value == armIsTrue
-            | _ -> void
+            | _ -> !predSeed = Some((argID, armIsTrue))
             }
           };
           if (canReach) {
-            contrib = this.edgeFacts(qBlock, qSuccIndex, p.id, bf);
+            contrib = this.edgeFacts(qBlock, qSuccIndex, p.id, bf, predSeed);
             contrib match {
             | None() -> void
             | Some(cf) ->
@@ -521,23 +660,21 @@ mutable class .BoundsCheckElimination{
               // seeds before transferring into b.
               pDefined = mutable UnorderedSet[];
               for (instr in p.instrs) pDefined.insert(instr.id);
-              cleaned = cf.withoutIDs(pDefined);
+              cleaned = cf.withoutIDs(pDefined, this.canonArrayOf);
               localBase = cleaned.unionWith(FactSet::empty());
               this.localSeeds(p, localBase);
-              seeds = FactSet::empty();
-              this.edgeSeeds(p, succIndex, seeds);
-              combined = FactSet::union(
-                Some((localBase : readonly FactSet)),
-                Some((seeds : readonly FactSet)),
-              );
-              combined match {
-              | None() -> void
-              | Some(c) ->
-                !acc = FactSet::intersect(
-                  acc,
-                  Some((c.transfer(b, bSucc.args) : readonly FactSet)),
-                )
-              }
+              this.edgeSeeds(p, succIndex, localBase, localBase);
+              !acc = FactSet::intersect(
+                acc,
+                Some(
+                  (localBase.transfer(
+                    b,
+                    bSucc.args,
+                    this.arraySizeCanon,
+                    this.canonArrayOf,
+                  ) : readonly FactSet),
+                ),
+              )
             }
           }
         }
@@ -595,6 +732,21 @@ mutable class .BoundsCheckElimination{
     if (!this.hasKillCandidate(func)) {
       void
     } else {
+      firstArraySize = mutable UnorderedMap<InstrID, InstrID>[];
+      for (b in func.blocks) {
+        for (instr in b.instrs) {
+          instr match {
+          | ArraySize{value} ->
+            canonID = firstArraySize.getOrAdd(value, () -> instr.id);
+            if (canonID != instr.id) {
+              this.arraySizeCanon.set(instr.id, canonID)
+            } else {
+              this.canonArrayOf.set(canonID, value)
+            }
+          | _ -> void
+          }
+        }
+      };
       rpo = optinfo.reversePostorder();
       n = optinfo.idToBlock.size();
       bf = mutable BlockFacts(
@@ -652,7 +804,10 @@ mutable class .BoundsCheckElimination{
                   | Some(bid) -> bid.id == b.id.id
                   | None() -> false
                   };
-                  if (sameBlock && fs.lessThanU(rhs, lhs)) {
+                  if (
+                    sameBlock &&
+                    fs.lessThanU(this.canon(rhs), this.canon(lhs))
+                  ) {
                     this.provenFalse.insert(pred.id)
                   }
                 | _ -> void

@@ -498,6 +498,84 @@ private fun boundsPassEliminatesCheck(): void {
   T.expectTrue(removed.success(), removed.stderr);
 }
 
+// IR check for `tests/Native/BoundsSignedNonneg.sk` (whose runtime behavior
+// is exercised by the `@exptest` itself): signed non-negativity guards
+// (`i >= 0`, `0 <= i`, `!(i < 0)`, `i > -1`, `i == 0`, etc.) combined with
+// `i < arr.size()` must eliminate `throwOutOfBounds` in the sequential
+// optimizer with `--verify`, while unsound guards (`i >= -1`, `i > Int::min`,
+// `i <= arr.size()`, `i + 1 < arr.size()`, `||`, wrong array) must keep it.
+private fun boundsSignedNonnegElimination(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  output = dir + "/out.ll";
+  try {
+    compiled = System.subprocess(
+      kSkcDispatch.concat(
+        Array[
+          "skc",
+          "--no-incremental-backend",
+          "--verify",
+          "-O0",
+          "--emit=llvm-ir",
+          "--export-function-as",
+          "Native_BoundsSignedNonneg.main=skip_main",
+          "-o",
+          output,
+          "tests/Native/BoundsSignedNonneg.sk",
+        ],
+      ),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), compiled.stderr);
+    ir = FileSystem.readTextFile(output);
+
+    eliminated = Array[
+      "sktest_bounds_ge_zero",
+      "sktest_bounds_zero_le",
+      "sktest_bounds_not_lt_zero",
+      "sktest_bounds_gt_neg_one",
+      "sktest_bounds_reversed_and",
+      "sktest_bounds_nested_if",
+      "sktest_bounds_ge_pos_const",
+      "sktest_bounds_eq_zero",
+      "sktest_bounds_while_signed",
+    ];
+    for (sym in eliminated) {
+      instrs = extractLLVMFunctionInstrs(ir, sym);
+      T.expectTrue(
+        !instrs.any(l -> l.contains("throwOutOfBounds")),
+        `expected bounds check eliminated in @${sym}, got:\n${instrs.join(
+          "\n",
+        )}`,
+      )
+    };
+
+    retained = Array[
+      "sktest_bounds_keep_ge_neg_one",
+      "sktest_bounds_keep_gt_int_min",
+      "sktest_bounds_keep_le_size",
+      "sktest_bounds_keep_add_one",
+      "sktest_bounds_keep_off_by_one",
+      "sktest_bounds_keep_or_join",
+      "sktest_bounds_keep_other_array",
+    ];
+    for (sym in retained) {
+      instrs = extractLLVMFunctionInstrs(ir, sym);
+      T.expectTrue(
+        instrs.any(l -> l.contains("throwOutOfBounds")),
+        `expected bounds check retained in @${sym}, got:\n${instrs.join("\n")}`,
+      )
+    }
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    throw exn
+  };
+  T.expectTrue(
+    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+  );
+}
+
 // End-to-end validation of `--local-gc` at both -O0 and -O2 under
 // `SK_GC_STRESS=1` (aggressive 64 KiB threshold + 0xDE poisoning of dead
 // slots/blocks): exercises cyclic mutable-of-mutable graphs, NOSCAN strings
@@ -2207,6 +2285,10 @@ untracked fun main(): void {
       T.Test{
         name => "bounds_pass_eliminates_check",
         func => () ~> boundsPassEliminatesCheck(),
+      },
+      T.Test{
+        name => "bounds_signed_nonneg_elimination",
+        func => () ~> boundsSignedNonnegElimination(),
       },
       T.Test{
         name => "local_gc_cycles_and_exceptions",
