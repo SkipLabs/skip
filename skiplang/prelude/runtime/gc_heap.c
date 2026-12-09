@@ -198,7 +198,8 @@ _Static_assert(sizeof(sk_gc_large_t) % 16 == 0,
 typedef struct {
   uint32_t id;
   uint8_t escaped;
-  uint8_t pad[3];
+  uint8_t is_obstack_region;
+  uint8_t pad[2];
   size_t block_count;
   size_t large_count;
   size_t old_bytes;
@@ -3188,6 +3189,7 @@ static void* sk_gc_region_push_internal(int allow_nested) {
   g_gc_heap.next_region_id++;
   if (g_gc_heap.next_region_id == 0) g_gc_heap.next_region_id = 1;
   reg->id = g_gc_heap.next_region_id;
+  reg->is_obstack_region = (uint8_t)(!allow_nested);
   return (void*)reg;
 }
 
@@ -3248,9 +3250,124 @@ static void sk_gc_remset_prune_region(uint32_t rid) {
   }
 }
 
-static int sk_gc_region_has_external_root_multi(uint32_t rid,
+#ifdef SKIP64
+__attribute__((noinline)) static int sk_gc_native_stack_has_region_root(
+    uint32_t rid, void* const* ignore_roots, uint32_t ignore_count) {
+#if defined(__x86_64__)
+  uintptr_t regs[6];
+  __asm__ volatile(
+      "movq %%rbx, %0\n\t"
+      "movq %%rbp, %1\n\t"
+      "movq %%r12, %2\n\t"
+      "movq %%r13, %3\n\t"
+      "movq %%r14, %4\n\t"
+      "movq %%r15, %5\n\t"
+      : "=m"(regs[0]), "=m"(regs[1]), "=m"(regs[2]), "=m"(regs[3]),
+        "=m"(regs[4]), "=m"(regs[5])
+      :
+      : "memory");
+  volatile uintptr_t lo_val = (uintptr_t)regs;
+#elif defined(__aarch64__)
+  uintptr_t regs[11];
+  __asm__ volatile(
+      "stp x19, x20, [%0, #0]\n\t"
+      "stp x21, x22, [%0, #16]\n\t"
+      "stp x23, x24, [%0, #32]\n\t"
+      "stp x25, x26, [%0, #48]\n\t"
+      "stp x27, x28, [%0, #64]\n\t"
+      "str x29, [%0, #80]\n\t"
+      :
+      : "r"(regs)
+      : "memory");
+  volatile uintptr_t lo_val = (uintptr_t)regs;
+#else
+  jmp_buf regs;
+  memset(&regs, 0, sizeof(regs));
+  (void)setjmp(regs);
+  volatile uintptr_t lo_val = (uintptr_t)&regs;
+#endif
+  uintptr_t lo = lo_val;
+  uintptr_t hi = g_gc_heap.stack_high;
+  if (hi <= lo) return 0;
+  lo = (lo + 7) & ~(uintptr_t)7;
+  hi = hi & ~(uintptr_t)7;
+  for (uintptr_t p = lo; p < hi; p += sizeof(uintptr_t)) {
+    uintptr_t w;
+    memcpy(&w, (const void*)p, sizeof(w));
+    if (w < SK_GC_BLOCK_SIZE) continue;
+    int ignored = 0;
+    for (uint32_t j = 0; j < ignore_count; j++) {
+      if ((uintptr_t)ignore_roots[j] == w) {
+        ignored = 1;
+        break;
+      }
+    }
+    if (ignored) continue;
+    sk_gc_block_t* blk = sk_gc_find_block((const void*)w);
+    if (blk != NULL) {
+      if (blk->region_id != rid) continue;
+      uintptr_t base = (uintptr_t)blk;
+      uintptr_t off = w - base;
+      if (off < SK_GC_DATA_START) continue;
+      size_t gmax = off >> 3;
+      size_t wi = gmax >> 6;
+      unsigned bi = (unsigned)(gmax & 63);
+      uint64_t mask = (bi == 63) ? ~0ULL : (((uint64_t)1 << (bi + 1)) - 1);
+      uint64_t word = blk->alloc_bits[wi] & mask;
+      while (word == 0 && wi > 0) {
+        wi--;
+        word = blk->alloc_bits[wi];
+      }
+      if (word != 0) {
+        size_t g = (wi << 6) + (size_t)(63 - __builtin_clzll(word));
+        uintptr_t mem_addr = base + (g << 3);
+        if (mem_addr >= base + SK_GC_DATA_START) {
+          size_t max_bytes = (base + SK_GC_BLOCK_SIZE) - mem_addr;
+          size_t total_bytes = 0;
+          char* obj = sk_gc_resolve_mem_to_obj((char*)mem_addr, max_bytes, 0,
+                                               &total_bytes);
+          if (obj != NULL && w < mem_addr + total_bytes) {
+            int obj_ignored = 0;
+            for (uint32_t j = 0; j < ignore_count; j++) {
+              if (ignore_roots[j] == obj) {
+                obj_ignored = 1;
+                break;
+              }
+            }
+            if (!obj_ignored) return 1;
+          }
+        }
+      }
+      continue;
+    }
+    if (g_gc_heap.large_set_len > 0) {
+      sk_gc_large_t* lg = sk_gc_find_large_obj((const void*)w);
+      if (lg != NULL && lg->region_id == rid) {
+        size_t total_bytes = 0;
+        char* obj = sk_gc_resolve_mem_to_obj((char*)(lg + 1), lg->payload_size,
+                                             1, &total_bytes);
+        if (obj != NULL) {
+          int obj_ignored = 0;
+          for (uint32_t j = 0; j < ignore_count; j++) {
+            if (ignore_roots[j] == obj) {
+              obj_ignored = 1;
+              break;
+            }
+          }
+          if (obj_ignored) continue;
+        }
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+#endif
+
+static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
                                                 void* const* ignore_roots,
                                                 uint32_t ignore_count) {
+  uint32_t rid = reg->id;
   void* checks[SK_GC_PIN_RING_SIZE + 2];
   size_t n = 0;
   checks[n++] = sk_gc_exn_root;
@@ -3291,14 +3408,29 @@ static int sk_gc_region_has_external_root_multi(uint32_t rid,
       }
     }
   }
+#ifdef SKIP64
+  // On SKIP64, obstack-backed regions (`SKIP_new_Obstack` /
+  // `SKIP_collect_Obstack_with_value` / `SKIP_destroy_Obstack`) can be exited
+  // while the caller still holds local pointers on the native C/Skip stack.
+  // Scan the native stack conservatively when no shadow stack is active so we
+  // merge instead of freeing live locals. (`@gc` regions are compiler-scoped
+  // and do not scan their own dead stack spill slots.)
+  if (reg->is_obstack_region && sk_gc_stack_top == NULL &&
+      g_gc_heap.stack_high != 0) {
+    if (sk_gc_native_stack_has_region_root(rid, ignore_roots, ignore_count)) {
+      return 1;
+    }
+  }
+#endif
   return 0;
 }
 
-static int sk_gc_region_has_external_root(uint32_t rid, void* ignore_root) {
+static int sk_gc_region_has_external_root(const sk_gc_region_t* reg,
+                                          void* ignore_root) {
   if (ignore_root == NULL) {
-    return sk_gc_region_has_external_root_multi(rid, NULL, 0);
+    return sk_gc_region_has_external_root_multi(reg, NULL, 0);
   }
-  return sk_gc_region_has_external_root_multi(rid, &ignore_root, 1);
+  return sk_gc_region_has_external_root_multi(reg, &ignore_root, 1);
 }
 
 static void sk_gc_region_free_detached(sk_gc_region_t* reg) {
@@ -3731,7 +3863,7 @@ static void sk_gc_region_exit_common(void* saved, void** roots, uint32_t count,
   } else if (reg->escaped || g_gc_heap.pin_all_depth > 0 ||
              (count > 0 && reg->block_count < min_evac_blocks &&
               reg->large_count == 0) ||
-             sk_gc_region_has_external_root_multi(reg->id, roots, count)) {
+             sk_gc_region_has_external_root_multi(reg, roots, count)) {
     sk_gc_region_merge_into(reg, parent);
     fell_back = 1;
   } else {
@@ -3790,7 +3922,7 @@ static int sk_gc_region_collect_with_value(void* saved, void* root_val,
   if (reg->escaped || g_gc_heap.pin_all_depth > 0 ||
       (reg->block_count < SK_GC_REGION_EVAC_MIN_BLOCKS &&
        reg->large_count == 0) ||
-      sk_gc_region_has_external_root(reg->id, root_val)) {
+      sk_gc_region_has_external_root(reg, root_val)) {
     *out = root_val;
     return 1;
   }
@@ -3812,6 +3944,7 @@ static int sk_gc_region_collect_with_value(void* saved, void* root_val,
   g_gc_heap.next_region_id++;
   if (g_gc_heap.next_region_id == 0) g_gc_heap.next_region_id = 1;
   reg->id = g_gc_heap.next_region_id;
+  reg->is_obstack_region = old_reg.is_obstack_region;
   size_t evac_bytes = 0;
   void* res = sk_gc_region_evacuate_root(root_val, old_reg.id, &old_reg, reg,
                                          &evac_bytes);

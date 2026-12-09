@@ -130,10 +130,9 @@ static void test_region_native_stack_root(void) {
 
   kept = (test_node_t*)SKIP_collect_Obstack_with_value(saved, (void*)kept);
   int64_t after_val = live_local->val;
+  int64_t kept_val = kept->val;
   SKIP_destroy_Obstack(saved);
-  // PINNED BUG: SKIP64 does not scan native stack on region exit/collect, so
-  // live_local was freed and 0xDE-poisoned.
-  assert(after_val != 222);
+  assert(after_val == 222 && kept_val == 111);
 }
 
 // 2. Region exit leaves SKIP_getExn() pointing to freed memory when it matches
