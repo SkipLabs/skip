@@ -552,8 +552,22 @@ static void sk_gc_mark_stack_free(sk_gc_mark_stack_t* st) {
 }
 #endif
 
+#ifdef SKIP64
+#define SK_GC_GLOBAL_POOL_CAP 8192
+static pthread_mutex_t g_gc_block_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static sk_gc_block_t* g_gc_block_pool[SK_GC_GLOBAL_POOL_CAP];
+static size_t g_gc_block_pool_len = 0;
+#endif
+
 static sk_gc_block_t* sk_gc_alloc_block_os(void) {
 #ifdef SKIP64
+  pthread_mutex_lock(&g_gc_block_pool_mu);
+  if (g_gc_block_pool_len > 0) {
+    sk_gc_block_t* blk = g_gc_block_pool[--g_gc_block_pool_len];
+    pthread_mutex_unlock(&g_gc_block_pool_mu);
+    return blk;
+  }
+  pthread_mutex_unlock(&g_gc_block_pool_mu);
   void* raw = NULL;
   if (posix_memalign(&raw, SK_GC_BLOCK_SIZE, SK_GC_BLOCK_SIZE) != 0 ||
       raw == NULL) {
@@ -568,6 +582,13 @@ static sk_gc_block_t* sk_gc_alloc_block_os(void) {
 
 static void sk_gc_free_block_os(sk_gc_block_t* blk) {
 #ifdef SKIP64
+  pthread_mutex_lock(&g_gc_block_pool_mu);
+  if (g_gc_block_pool_len < SK_GC_GLOBAL_POOL_CAP) {
+    g_gc_block_pool[g_gc_block_pool_len++] = blk;
+    pthread_mutex_unlock(&g_gc_block_pool_mu);
+    return;
+  }
+  pthread_mutex_unlock(&g_gc_block_pool_mu);
   (void)madvise(blk, SK_GC_BLOCK_SIZE, MADV_DONTNEED);
   free(blk);
 #else
@@ -580,16 +601,16 @@ static void sk_gc_init_heap_internal(int is_worker) {
   g_gc_heap.initialized = 1;
 #ifdef SKIP64
   if (is_worker) {
-    g_gc_heap.min_nursery_budget = 4 * 1024 * 1024;
-    g_gc_heap.max_nursery_budget = 16 * 1024 * 1024;
-    g_gc_heap.major_min_threshold = 12 * 1024 * 1024;
-    g_gc_heap.major_max_gap = 256 * 1024 * 1024;
-    g_gc_heap.major_ratio_num = 2;
-    g_gc_heap.empty_block_limit = 64;
+    g_gc_heap.min_nursery_budget = 128 * 1024 * 1024;
+    g_gc_heap.max_nursery_budget = 128 * 1024 * 1024;
+    g_gc_heap.major_min_threshold = 128 * 1024 * 1024;
+    g_gc_heap.major_max_gap = 1024 * 1024 * 1024;
+    g_gc_heap.major_ratio_num = 4;
+    g_gc_heap.empty_block_limit = 2048;
   } else {
-    g_gc_heap.min_nursery_budget = 32 * 1024 * 1024;       // 32 MiB floor
+    g_gc_heap.min_nursery_budget = 128 * 1024 * 1024;      // 128 MiB floor
     g_gc_heap.max_nursery_budget = 128 * 1024 * 1024;      // 128 MiB cap
-    g_gc_heap.major_min_threshold = 24 * 1024 * 1024;      // 24 MiB major floor
+    g_gc_heap.major_min_threshold = 64 * 1024 * 1024;      // 64 MiB major floor
     g_gc_heap.major_max_gap = (size_t)2048 * 1024 * 1024;  // 2 GiB cap
     g_gc_heap.major_ratio_num = 2;       // +1.0x live (2.0x total)
     g_gc_heap.empty_block_limit = 2048;  // cache up to 128 MiB
@@ -4257,12 +4278,14 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
     if (ty == NULL || (ty->m_refsHintMask & 1) == 0) continue;
     SK_GC_FOR_EACH_REF_SLOT(owner, ty, slot, {
       void* child = *slot;
-      if (child != NULL) {
+      if (child != NULL && !sk_is_tagged_int(child)) {
         void* moved = sk_gc_worker_transfer_obj(det, &scan_q, (char*)child);
         if (moved != child) {
           *slot = moved;
         }
-        SKIP_gc_write_barrier(owner, moved);
+        if (((uintptr_t)owner & ~SK_GC_BLOCK_MASK) != sk_gc_young_scan_blk) {
+          SKIP_gc_write_barrier(owner, moved);
+        }
       }
     });
   }
