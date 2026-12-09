@@ -17,7 +17,8 @@
 #              which copies the whole skiplang tree, so the key covers it all.
 #
 # The hash is taken over `git ls-files -s` output (git blob ids and paths), so
-# it is content-based and independent of mtimes. Submodule contents are pinned
+# it is content-based and independent of mtimes, plus SKARGO_ONE_SHOT (so
+# one-shot and incremental artifacts never collide). Submodule contents are pinned
 # by the gitlink entries ls-files prints for them, which is exact for the
 # pristine checkouts CI runs on. For the native kind it additionally hashes the
 # installed toolchain (/usr/bin/skc, /usr/bin/skargo, /usr/lib sklibs and
@@ -80,6 +81,12 @@ case "$kind" in
 esac
 
 { echo "skipruntime-$kind-v1"
+  # Distinguish one-shot from incremental builds so their artifacts never collide.
+  if [ "${SKARGO_ONE_SHOT:-}" = "1" ]; then
+    echo "one-shot=1"
+  else
+    echo "one-shot=0"
+  fi
   # shellcheck disable=SC2086 # inputs is a newline-separated path list
   xargs git ls-files -s -- <<< "$inputs"
   if [ "$kind" = native ]; then

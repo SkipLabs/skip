@@ -17,7 +17,8 @@
 # derives them), the toolchain in /usr/bin and /usr/lib -- the image's stage0,
 # or the candidate stage0 that use-candidate-toolchain installed (the key is
 # computed after that step, so the two never share an entry) -- the native
-# compiler versions, and the root Makefile's build rule. A PR that changes none
+# compiler versions, SKARGO_ONE_SHOT (so one-shot and incremental artifacts
+# never collide), and the root Makefile's build rule. A PR that changes none
 # of those (sql test scripts, sql/ts, sql/server, privacy SQL, ...) restores
 # the binary and skips the multi-minute rebuild; any input change yields a new
 # key and a full rebuild. The save step runs after the tests pass, so a broken
@@ -69,6 +70,12 @@ key() {
     # The native compiler and linker skargo invokes for the host binary.
     clang --version 2>/dev/null | head -n 1 || true
     ld.lld --version 2>/dev/null | head -n 1 || true
+    # Distinguish one-shot from incremental builds so their artifacts never collide.
+    if [ "${SKARGO_ONE_SHOT:-}" = "1" ]; then
+      echo "one-shot=1"
+    else
+      echo "one-shot=0"
+    fi
   } | sha256sum | cut -d' ' -f1
 }
 
