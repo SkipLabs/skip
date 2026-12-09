@@ -12,6 +12,7 @@ databases at both -O0 and --release -O2:
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -41,7 +42,7 @@ class ReactiveIncrementalTests(unittest.TestCase):
         os.utime(path, (stamp, stamp))
         return path
 
-    def build(self, sources, extra=(), expect_ok=True):
+    def build(self, sources, extra=(), expect_ok=True, env_extra=None):
         db_flag = "--data" if self.db.exists() else "--init"
         cmd = [
             self.compiler,
@@ -54,7 +55,10 @@ class ReactiveIncrementalTests(unittest.TestCase):
             *extra,
             *(str(s) for s in sources),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        env = dict(os.environ, **env_extra) if env_extra else None
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=300, env=env
+        )
         if expect_ok:
             self.assertEqual(
                 res.returncode, 0, f"{res.stdout}\n{res.stderr}".strip()
@@ -62,6 +66,20 @@ class ReactiveIncrementalTests(unittest.TestCase):
         else:
             self.assertNotEqual(res.returncode, 0, "expected compile failure")
         return res
+
+    def snapshot_obj_mtimes(self, pattern):
+        objs_dir = Path(str(self.binary) + ".objs")
+        mtimes = {
+            p.name: p.stat().st_mtime_ns for p in sorted(objs_dir.glob(pattern))
+        }
+        self.assertTrue(mtimes, f"expected object matching {pattern}")
+        return mtimes
+
+    def read_unit_ll(self, pattern):
+        objs_dir = Path(str(self.binary) + ".objs")
+        files = sorted(objs_dir.glob(pattern))
+        self.assertTrue(files, f"expected .ll matching {pattern}")
+        return "\n".join(p.read_text() for p in files)
 
     def run_binary(self):
         return subprocess.check_output([self.binary], text=True, timeout=60)
@@ -733,6 +751,187 @@ class ReactiveIncrementalTests(unittest.TestCase):
             p.name: p.stat().st_mtime_ns for p in objs_dir.glob("unrelated*.o")
         }
         self.assertEqual(before, after)
+
+    def test_cross_module_edit_granularity_and_final_method_transitions(self):
+        # Exercises cross-module edit invalidation granularity & O(|dirty|)
+        # `.o` reuse across:
+        # 1. private helper body edit (neither `caller` nor `untouched`
+        #    recompiles),
+        # 2. class field/layout + GC refMask edit with `with` shallow-clone,
+        # 3. trait default override + base-class `final` -> `overridable`
+        #    method transition,
+        # 4. `overridable` -> `final` revert + exported signature change.
+        flags = ["--release", "-O2", "--verify"]
+        untouched = self.write(
+            "untouched.sk",
+            (
+                "class UnrelatedBox(v: Int)\n"
+                "@no_inline fun steady(): Int { UnrelatedBox(1000).v }\n"
+            ),
+        )
+        api_v1 = (
+            "module Api;\n"
+            "private fun secretScale(x: Int): Int { x * 2 }\n"
+            "@no_inline fun compute(x: Int): Int { secretScale(x) + 1 }\n"
+            "class Record(a: Int, label: String)\n"
+            "trait Describable {\n"
+            "  fun tag(): String;\n"
+            '  overridable fun prefix(): String { "D" }\n'
+            "}\n"
+            "base class Item uses Describable {\n"
+            "  fun id(): Int;\n"
+            "  @no_inline fun score(): Int { this.id() * 10 }\n"
+            "}\n"
+            "class Widget(n: Int) extends Item {\n"
+            "  fun id(): Int { this.n }\n"
+            '  fun tag(): String { "W" }\n'
+            "}\n"
+            "class Gadget(n: Int) extends Item {\n"
+            "  fun id(): Int { this.n + 1 }\n"
+            '  fun tag(): String { "G" }\n'
+            "}\n"
+            "module end;\n"
+        )
+        caller_v1 = (
+            "@no_inline fun runApi(x: Int): String {\n"
+            '  r = Api.Record(x, "init-" + x.toString());\n'
+            "  r2 = r with {a => r.a + 1};\n"
+            "  localGC();\n"
+            "  items: Array<Api.Item> = Array[Api.Widget(2), Api.Gadget(3)];\n"
+            "  parts = items.map(it ->\n"
+            "    `${it.prefix()}:${it.tag()}:${it.score()}`\n"
+            "  );\n"
+            '  `${Api.compute(x)}|${r2.a}:${r2.label}|${parts.join(",")}`\n'
+            "}\n"
+        )
+        main = self.write(
+            "main.sk",
+            (
+                "untracked fun main(): void {\n"
+                "  print_raw(`${steady()}|${runApi(5)}`)\n"
+                "}\n"
+            ),
+        )
+        api = self.write("api.sk", api_v1)
+        caller = self.write("caller.sk", caller_v1)
+        files = [untouched, api, caller, main]
+
+        self.build(files, flags)
+        self.assertEqual(self.run_binary(), "1000|11|6:init-5|D:W:20,D:G:40")
+        untouched_before = self.snapshot_obj_mtimes("untouched*.o")
+        caller_before = self.snapshot_obj_mtimes("caller*.o")
+        # Final base-class method `Api.Item::score` must not occupy a vtable slot.
+        vtables_v1 = "\n".join(
+            re.findall(
+                r'^@"?sk\.vtable\.[^\n]+', self.read_unit_ll("*.ll"), re.M
+            )
+        )
+        self.assertNotIn("Api.Item::score", vtables_v1)
+
+        # 1. Private helper body-only edit in `api.sk`: neither `untouched` nor
+        # `@no_inline` caller should need recompilation.
+        self.write("api.sk", api_v1.replace("x * 2", "x * 3"))
+        self.build(files, flags)
+        self.assertEqual(self.run_binary(), "1000|16|6:init-5|D:W:20,D:G:40")
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+        self.assertEqual(self.snapshot_obj_mtimes("caller*.o"), caller_before)
+
+        # 2. Class field layout + GC refMask change (add String & Bool fields,
+        # reorder fields) + `with` clone; `untouched` must stay untouched.
+        api_v2 = api_v1.replace("x * 2", "x * 3").replace(
+            "class Record(a: Int, label: String)",
+            "class Record(extra: String, a: Int, flag: Bool, label: String)",
+        )
+        caller_v2 = (
+            "@no_inline fun runApi(x: Int): String {\n"
+            '  r = Api.Record("ex-" + x.toString(), x, true, "init-" + x.toString());\n'
+            '  r2 = r with {a => r.a + 2, extra => "up-" + x.toString()};\n'
+            "  localGC();\n"
+            "  items: Array<Api.Item> = Array[Api.Widget(2), Api.Gadget(3)];\n"
+            "  parts = items.map(it ->\n"
+            "    `${it.prefix()}:${it.tag()}:${it.score()}`\n"
+            "  );\n"
+            '  `${Api.compute(x)}|${r2.extra}:${r2.a}:${r2.flag}:${r2.label}|${parts.join(",")}`\n'
+            "}\n"
+        )
+        self.write("api.sk", api_v2)
+        self.write("caller.sk", caller_v2)
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "1000|16|up-5:7:true:init-5|D:W:20,D:G:40",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+
+        # 3. Base-class `final` -> `overridable` transition (`Item::score`) +
+        # subclass override + trait default override (`Describable::prefix`).
+        api_v3 = (
+            api_v2.replace(
+                "  @no_inline fun score(): Int { this.id() * 10 }\n",
+                "  @no_inline overridable fun score(): Int { this.id() * 10 }\n",
+            )
+            .replace(
+                '  fun tag(): String { "W" }\n',
+                '  fun tag(): String { "W" }\n'
+                '  fun prefix(): String { "PW" }\n',
+            )
+            .replace(
+                '  fun tag(): String { "G" }\n',
+                '  fun tag(): String { "G" }\n'
+                "  @no_inline fun score(): Int { this.id() * 100 }\n",
+            )
+        )
+        self.write("api.sk", api_v3)
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "1000|16|up-5:7:true:init-5|PW:W:20,D:G:400",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+        vtables_v3 = "\n".join(
+            re.findall(
+                r'^@"?sk\.vtable\.[^\n]+', self.read_unit_ll("*.ll"), re.M
+            )
+        )
+        self.assertIn("Api.Item::score", vtables_v3)
+        self.assertIn("Api.Gadget::score", vtables_v3)
+
+        # 4. Revert `Item::score` back to `final` (removing `Gadget::score`)
+        # and change exported signature of `Api.compute`.
+        api_v4 = api_v2.replace(
+            "@no_inline fun compute(x: Int): Int { secretScale(x) + 1 }",
+            "@no_inline fun compute(x: Int, y: Int): (Int, Int) { (secretScale(x) + y, y * 2) }",
+        ).replace(
+            '  fun tag(): String { "W" }\n',
+            '  fun tag(): String { "W" }\n' '  fun prefix(): String { "PW" }\n',
+        )
+        caller_v4 = caller_v2.replace(
+            "${Api.compute(x)}",
+            "${Api.compute(x, 4).i0}/${Api.compute(x, 4).i1}",
+        )
+        self.write("api.sk", api_v4)
+        self.write("caller.sk", caller_v4)
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "1000|19/8|up-5:7:true:init-5|PW:W:20,D:G:40",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+        vtables_v4 = "\n".join(
+            re.findall(
+                r'^@"?sk\.vtable\.[^\n]+', self.read_unit_ll("*.ll"), re.M
+            )
+        )
+        self.assertNotIn("Api.Item::score", vtables_v4)
+        self.assertNotIn("Api.Gadget::score", vtables_v4)
 
 
 if __name__ == "__main__":
