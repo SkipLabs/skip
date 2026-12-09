@@ -186,7 +186,7 @@ fun test_parallel_heavy_bin_builds_alone(): void {
     100,
   );
   // Release keeps the bin a separate unit after its lib.
-  result = build(skargo, app, Array["--release"]);
+  result = build(skargo, app, Array["--release", "--one-shot"]);
   T.expectTrue(result.success(), result.stderr);
   T.expectTrue(
     result.stderr.contains("Heavy: app [lib] builds alone"),
@@ -200,7 +200,7 @@ fun test_parallel_heavy_bin_builds_alone(): void {
   T.expectEq(run(app + "/target/host/release/app"), "4");
 
   // Dev merges the bin into `__merged`, compiled from the same heavy lib.
-  dev = build(skargo, app);
+  dev = build(skargo, app, Array["--one-shot"]);
   T.expectTrue(dev.success(), dev.stderr);
   T.expectTrue(
     dev.stderr.contains("Heavy: app [__merged] builds alone"),
@@ -209,7 +209,7 @@ fun test_parallel_heavy_bin_builds_alone(): void {
   T.expectEq(run(app + "/target/host/dev/app"), "4");
 
   light = write_workspace(Path.join(kManifestDir, "target/it-parallel-light"));
-  lightResult = build(skargo, light, Array["--release"]);
+  lightResult = build(skargo, light, Array["--release", "--one-shot"]);
   T.expectTrue(lightResult.success(), lightResult.stderr);
   T.expectTrue(!lightResult.stderr.contains("Heavy: app"), lightResult.stderr);
   T.expectEq(run(light + "/target/host/release/app"), "4")
@@ -229,7 +229,12 @@ fun test_parallel_link_failure_kills_in_flight_units(): void {
   (dir, tools) = write_two_bins(root);
   write_file(root + "/slow", "");
   write_file(root + "/fail_link", "");
-  result = build(skargo, dir, Array["--release"], tools_env(tools));
+  result = build(
+    skargo,
+    dir,
+    Array["--release", "--one-shot"],
+    tools_env(tools),
+  );
   T.expectEq(result.exitcode(), 3, result.stderr);
   T.expectTrue(result.stderr.contains("fake link failure"), result.stderr);
   T.expectTrue(FileSystem.exists(root + "/slow.pid"), result.stderr);
@@ -240,7 +245,12 @@ fun test_parallel_link_failure_kills_in_flight_units(): void {
       .fromSuccess()
       .success(),
   );
-  retry = build(skargo, dir, Array["--release"], tools_env(tools));
+  retry = build(
+    skargo,
+    dir,
+    Array["--release", "--one-shot"],
+    tools_env(tools),
+  );
   T.expectTrue(retry.success(), retry.stderr);
   T.expectEq(run(dir + "/target/host/release/app"), "app");
   T.expectEq(run(dir + "/target/host/release/slow"), "slow")
@@ -354,7 +364,14 @@ fun test_skargo_test_build_jobs(): void {
     env = Map::mcreateFromItems(Array[("SKARGO_BIN", "skargo")]);
     env.extend(Map["SKC" => tools + "/skc"]);
     result = System.popen{
-      args => Array[skargo, "test", "--release", "--jobs", "2"].concat(
+      args => Array[
+        skargo,
+        "test",
+        "--release",
+        "--one-shot",
+        "--jobs",
+        "2",
+      ].concat(
         build_jobs match {
         | Some(n) -> Array["--build-jobs", n.toString()]
         | None() -> Array[]
@@ -418,7 +435,12 @@ fun test_parallel_heavy_unit_releases_lock_while_linking(): void {
     tools + "/clang++",
     `case " $* " in\n  *" -c "*) exec "${real_clang}" "$@";;\n  *"/deps/first-"*)\n    echo "link-start first" >> "${events}"\n    i=0; while ! grep -qx "compile-start second" "${events}" && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n    "${real_clang}" "$@"; rc=$?\n    echo "link-end first" >> "${events}"\n    exit $rc\n    ;;\n  *) exec "${real_clang}" "$@";;\nesac\n`,
   );
-  result = build(skargo, dir, Array["--release"], tools_env(tools));
+  result = build(
+    skargo,
+    dir,
+    Array["--release", "--one-shot"],
+    tools_env(tools),
+  );
   T.expectTrue(result.success(), result.stderr);
   T.expectEq(run(dir + "/target/host/release/first"), "first");
   T.expectEq(run(dir + "/target/host/release/second"), "second");

@@ -28,7 +28,7 @@ private fun app_toml(
 @allow_tracked_call
 untracked fun run_build(skargo: String, app_dir: String): (Bool, String) {
   proc = Posix.Popen::create{
-    args => Array[skargo, "build"],
+    args => Array[skargo, "build", "--one-shot"],
     // Route the merged binary to `skargo` rather than to this test harness.
     env => Map["SKARGO_BIN" => "skargo"],
     cwd => Some(app_dir),
