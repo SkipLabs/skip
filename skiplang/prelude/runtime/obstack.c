@@ -270,6 +270,7 @@ sk_saved_obstack_t* SKIP_new_Obstack() {
     if (sk_obstack_gc_region_push_hook != NULL) {
       void* tok = sk_obstack_gc_region_push_hook();
       if (tok != NULL) return (sk_saved_obstack_t*)tok;
+      return &sk_gc_bypass_saved;
     }
     sk_gc_region_depth++;
     return &sk_gc_bypass_saved;

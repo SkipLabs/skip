@@ -3585,8 +3585,16 @@ private fun gcWithRegion<T>(
   f: (Obstack, mutable Context) ~> T,
 ): (Context, T) {
   ctx = pre.mclone();
-  res = f(newObstack(), ctx);
-  (ctx.clone(), res)
+  obs = newObstack();
+  try {
+    res = f(obs, ctx);
+    destroyObstack(obs);
+    (ctx.clone(), res)
+  } catch {
+  | exn ->
+    destroyObstack(obs);
+    throw exn
+  }
 }
 
 @no_inline

@@ -369,8 +369,7 @@ static void test_gc_with_region_depth_no_leak(void) {
     SKIP_gc_region_exit_void(tok);
   }
   int after = sk_gc_region_depth;
-  // PINNED BUG: sk_gc_region_depth grew by +100.
-  assert(after == before + 100);
+  assert(after == before);
 }
 
 static void run_isolated(const char* name, void (*fn)(void)) {
