@@ -442,10 +442,6 @@ private fun incrementalFailedSteps(): void {
   T.expectTrue(removed.success(), removed.stderr);
 }
 
-// The bounds pass (--bounds, default on) should remove the array bounds
-// check in a loop over Range(0, arr.size()). Compile a probe with the pass
-// enabled and with --no-bounds, and assert the emitted LLVM IR references
-// throwOutOfBounds strictly fewer times with the pass enabled — i.e. the
 // The bounds pass (--bounds, default on) should remove provably redundant
 // array bounds checks (Range loops, unsigned guards, ZeroExtend indices,
 // while-increment loops) while preserving checks when safety is not proven
@@ -670,7 +666,6 @@ private fun boundsSignedNonnegElimination(): void {
       ),
     ).fromSuccess();
     T.expectTrue(compiled.success(), compiled.stderr);
-    ir = FileSystem.readTextFile(output);
 
     eliminated = Array[
       "sktest_bounds_ge_zero",
@@ -683,16 +678,6 @@ private fun boundsSignedNonnegElimination(): void {
       "sktest_bounds_eq_zero",
       "sktest_bounds_while_signed",
     ];
-    for (sym in eliminated) {
-      instrs = extractLLVMFunctionInstrs(ir, sym);
-      T.expectTrue(
-        !instrs.any(l -> l.contains("throwOutOfBounds")),
-        `expected bounds check eliminated in @${sym}, got:\n${instrs.join(
-          "\n",
-        )}`,
-      )
-    };
-
     retained = Array[
       "sktest_bounds_keep_ge_neg_one",
       "sktest_bounds_keep_gt_int_min",
@@ -702,8 +687,19 @@ private fun boundsSignedNonnegElimination(): void {
       "sktest_bounds_keep_or_join",
       "sktest_bounds_keep_other_array",
     ];
+    fns = extractLLVMFunctionsFromFile(output, eliminated.concat(retained)).i0;
+    for (sym in eliminated) {
+      instrs = extractInstrsFromLLVMFunction(fns, sym);
+      T.expectTrue(
+        !instrs.any(l -> l.contains("throwOutOfBounds")),
+        `expected bounds check eliminated in @${sym}, got:\n${instrs.join(
+          "\n",
+        )}`,
+      )
+    };
+
     for (sym in retained) {
-      instrs = extractLLVMFunctionInstrs(ir, sym);
+      instrs = extractInstrsFromLLVMFunction(fns, sym);
       T.expectTrue(
         instrs.any(l -> l.contains("throwOutOfBounds")),
         `expected bounds check retained in @${sym}, got:\n${instrs.join("\n")}`,
@@ -747,19 +743,30 @@ private fun controlDominatingBoolBranch(): void {
       ),
     ).fromSuccess();
     T.expectTrue(compiled.success(), compiled.stderr);
-    ir = FileSystem.readTextFile(output);
-
-    countCondBranches = (instrs: Array<String>) ->
-      instrs.filter(l -> l.startsWith("br i1 ")).collect(Array).size();
-
-    for (sym in Array[
+    zeroBranchSyms = Array[
       "sktest_ctrl_redundant_expr",
       "sktest_ctrl_double_not",
       "sktest_ctrl_or_false",
       "sktest_ctrl_and_true",
       "sktest_ctrl_same_val_tautology",
-    ]) {
-      instrs = extractLLVMFunctionInstrs(ir, sym);
+    ];
+    oneBranchSyms = Array["sktest_ctrl_nested_if", "sktest_ctrl_nested_not"];
+    extraCtrlSyms = Array[
+      "sktest_ctrl_dominated_after_diamond",
+      "sktest_ctrl_loop_invariant_guard",
+      "sktest_ctrl_triangle_join",
+      "sktest_ctrl_loop_changing_bool",
+    ];
+    fns = extractLLVMFunctionsFromFile(
+      output,
+      zeroBranchSyms.concat(oneBranchSyms).concat(extraCtrlSyms),
+    ).i0;
+
+    countCondBranches = (instrs: Array<String>) ->
+      instrs.filter(l -> l.startsWith("br i1 ")).collect(Array).size();
+
+    for (sym in zeroBranchSyms) {
+      instrs = extractInstrsFromLLVMFunction(fns, sym);
       T.expectEq(
         countCondBranches(instrs),
         0,
@@ -769,7 +776,10 @@ private fun controlDominatingBoolBranch(): void {
       )
     };
 
-    doubleNotInstrs = extractLLVMFunctionInstrs(ir, "sktest_ctrl_double_not");
+    doubleNotInstrs = extractInstrsFromLLVMFunction(
+      fns,
+      "sktest_ctrl_double_not",
+    );
     T.expectFalse(
       doubleNotInstrs.any(l -> l.contains("icmp")),
       `expected no icmp in @sktest_ctrl_double_not, got:\n${doubleNotInstrs.join(
@@ -777,8 +787,8 @@ private fun controlDominatingBoolBranch(): void {
       )}`,
     );
 
-    tautInstrs = extractLLVMFunctionInstrs(
-      ir,
+    tautInstrs = extractInstrsFromLLVMFunction(
+      fns,
       "sktest_ctrl_same_val_tautology",
     );
     T.expectTrue(
@@ -788,8 +798,8 @@ private fun controlDominatingBoolBranch(): void {
       )}`,
     );
 
-    for (sym in Array["sktest_ctrl_nested_if", "sktest_ctrl_nested_not"]) {
-      instrs = extractLLVMFunctionInstrs(ir, sym);
+    for (sym in oneBranchSyms) {
+      instrs = extractInstrsFromLLVMFunction(fns, sym);
       T.expectEq(
         countCondBranches(instrs),
         1,
@@ -797,8 +807,8 @@ private fun controlDominatingBoolBranch(): void {
       )
     };
 
-    diamondInstrs = extractLLVMFunctionInstrs(
-      ir,
+    diamondInstrs = extractInstrsFromLLVMFunction(
+      fns,
       "sktest_ctrl_dominated_after_diamond",
     );
     T.expectEq(
@@ -815,8 +825,8 @@ private fun controlDominatingBoolBranch(): void {
       )}`,
     );
 
-    loopGuardInstrs = extractLLVMFunctionInstrs(
-      ir,
+    loopGuardInstrs = extractInstrsFromLLVMFunction(
+      fns,
       "sktest_ctrl_loop_invariant_guard",
     );
     T.expectEq(
@@ -834,7 +844,7 @@ private fun controlDominatingBoolBranch(): void {
     );
 
     // Soundness: triangle join must retain both branches on `b`.
-    triInstrs = extractLLVMFunctionInstrs(ir, "sktest_ctrl_triangle_join");
+    triInstrs = extractInstrsFromLLVMFunction(fns, "sktest_ctrl_triangle_join");
     T.expectEq(
       countCondBranches(triInstrs),
       2,
@@ -846,8 +856,8 @@ private fun controlDominatingBoolBranch(): void {
     // Loop-varying flag: outer branch in loop remains (2 branches total:
     // loop condition + outer `if (flag)`), while inner redundant arms (100/200)
     // are eliminated.
-    loopVarInstrs = extractLLVMFunctionInstrs(
-      ir,
+    loopVarInstrs = extractInstrsFromLLVMFunction(
+      fns,
       "sktest_ctrl_loop_changing_bool",
     );
     T.expectEq(
@@ -1058,35 +1068,31 @@ private fun extractLLVMFunctionsFromFile(
   (result.chill(), hasForbidden)
 }
 
-private fun extractLLVMFunctionInstrs(
-  ir: String,
+private fun extractInstrsFromLLVMFunction(
+  fns: Map<String, String>,
   symbol: String,
 ): Array<String> {
-  marker = `@${symbol}(`;
-  lines = ir.split("\n");
-  inFunc = false;
-  found = false;
+  fnBody = fns
+    .maybeGet(symbol)
+    .fromSome(`Function @${symbol} not found in emitted LLVM IR`);
+  lines = fnBody.split("\n");
   instrs = mutable Vector<String>[];
-  for (raw in lines) {
-    if (!inFunc) {
-      if (raw.startsWith("define ") && raw.contains(marker)) {
-        !inFunc = true;
-        !found = true;
-      }
-    } else if (raw == "}") {
-      break void;
-    } else {
-      line = raw.trim();
-      if (!line.isEmpty() && !line.endsWith(":")) {
-        clean = line.split(", !dbg !")[0];
-        instrs.push(clean);
-      }
+  for (i in Range(1, lines.size())) {
+    raw = lines[i];
+    if (raw == "}") break void;
+    line = raw.trim();
+    if (!line.isEmpty() && !line.endsWith(":")) {
+      clean = line.split(", !dbg !")[0];
+      instrs.push(clean);
     }
   };
-  T.expectTrue(found, `Function @${symbol} not found in emitted LLVM IR`);
   instrs.toArray()
 }
 
+// Bundled sequential optimizer, conversion-peephole, IR, and ABI invariant
+// probe: compiles ONE source file once with `--no-incremental-backend --verify
+// -O 0 --emit=llvm-ir` (isolating Skip's own optimizer passes before LLVM runs)
+// so all probes share a single `skc` subprocess with zero extra concurrent RSS.
 private fun conversionPeepholesEmitOptimizedIR(): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
@@ -1095,7 +1101,26 @@ private fun conversionPeepholesEmitOptimizedIR(): void {
   irPath = dir + "/conv.ll";
   FileSystem.writeTextFile(
     source,
-    "@export(\"conv_i128_from_int_to_int\")\n" +
+    "const kScalarInt: Int = 12345;\n" +
+      "const kScalarBool: Bool = true;\n" +
+      "class Pair(a: Int, b: Int)\n" +
+      "mutable class MutBox(mutable v: Int)\n" +
+      "base class Shape { fun area(): Int; }\n" +
+      "class Square(side: Int) extends Shape {\n" +
+      "  fun area(): Int { this.side * this.side }\n" +
+      "}\n" +
+      "class Rect(w: Int, h: Int) extends Shape {\n" +
+      "  fun area(): Int { this.w * this.h }\n" +
+      "}\n" +
+      "base class OnlyChild { fun tag(): Int; }\n" +
+      "class SoleImpl(k: Int) extends OnlyChild {\n" +
+      "  fun tag(): Int { this.k + 7 }\n" +
+      "}\n" +
+      "class BoomExn(msg: String) extends Exception {\n" +
+      "  fun getMessage(): String { this.msg }\n" +
+      "}\n" +
+      // 0. Conversion peepholes
+      "@export(\"conv_i128_from_int_to_int\")\n" +
       "fun conv_i128_from_int_to_int(x: Int): Int {\n" +
       "  Int128::fromInt(x).toInt()\n" +
       "}\n" +
@@ -1180,7 +1205,178 @@ private fun conversionPeepholesEmitOptimizedIR(): void {
       "  n = u.toInt();\n" +
       "  !(n < 0) && n >= 0 && n <= 255 && n.ule(255) && n != -1 && n != 256\n" +
       "}\n" +
-      "fun main(): void { void }\n",
+      // 1. Constant folding (Int, Float, String, Array, Global const)
+      "@export(\"opt_const_int\")\n" +
+      "fun opt_const_int(): Int {\n" +
+      "  ((10 + 25) * 3 - 5) / 2 + (0xFF.and(0x0F)).or(0x10).xor(0x03) +\n" +
+      "    (1.shl(4)) + (64.ushr(2)) + (16).clz() + (16).ctz() + (0xF5).popcount()\n" +
+      "}\n" +
+      "@export(\"opt_const_float\")\n" +
+      "fun opt_const_float(): Float {\n" +
+      "  (2.5 + 1.5) * 3.0 - 2.0 / 0.5\n" +
+      "}\n" +
+      "@export(\"opt_float_nan_eq\")\n" +
+      "fun opt_float_nan_eq(x: Float): Bool { x == Float::nan }\n" +
+      "@export(\"opt_float_nan_ne\")\n" +
+      "fun opt_float_nan_ne(x: Float): Bool { x != Float::nan }\n" +
+      "@export(\"opt_float_identities\")\n" +
+      "fun opt_float_identities(x: Float): Float {\n" +
+      "  -(-((x + (-0.0)) * 1.0 / 1.0))\n" +
+      "}\n" +
+      "@export(\"opt_float_lt_neg_inf\")\n" +
+      "fun opt_float_lt_neg_inf(x: Float): Bool { x < -Float::inf }\n" +
+      "@export(\"opt_const_string_cmp\")\n" +
+      "fun opt_const_string_cmp(): Bool {\n" +
+      "  (\"abc\" + \"def\") == \"abcdef\" && \"abc\" != \"xyz\"\n" +
+      "}\n" +
+      "@export(\"opt_const_array_size\")\n" +
+      "fun opt_const_array_size(): Int { Array[10, 20, 30, 40].size() }\n" +
+      "@export(\"opt_const_array_get\")\n" +
+      "fun opt_const_array_get(): Int { Array[10, 20, 30, 40][2] }\n" +
+      "@export(\"opt_const_global\")\n" +
+      "fun opt_const_global(): Int { if (kScalarBool) kScalarInt else 0 }\n" +
+      // 2. Algebraic, bitwise, comparison, BoolBinOp & Int128 peepholes
+      "@export(\"opt_int_identities\")\n" +
+      "fun opt_int_identities(x: Int): Int {\n" +
+      "  a = (((x + 0) - 0) * 1) / 1;\n" +
+      "  b = (x * 0) + (x % 1) + (x - x) + (x.xor(x)) + (x.and(0));\n" +
+      "  c = (a.or(0)).and(-1).xor(0).shl(0).shl(64);\n" +
+      "  c + b\n" +
+      "}\n" +
+      "@export(\"opt_int_cmp_identities\")\n" +
+      "fun opt_int_cmp_identities(x: Int): Bool {\n" +
+      "  (x == x) && !(x != x) && !(x < x) && (x <= x) && !(x < Int::min) &&\n" +
+      "    (x <= Int::max) && !x.ult(0) && x.ule(-1)\n" +
+      "}\n" +
+      "@export(\"opt_bool_identity\")\n" +
+      "fun opt_bool_identity(b: Bool): Bool { (b == true) != false }\n" +
+      "@export(\"opt_bool_same_eq\")\n" +
+      "fun opt_bool_same_eq(b: Bool): Bool { b == b }\n" +
+      "@export(\"opt_bool_same_ne\")\n" +
+      "fun opt_bool_same_ne(b: Bool): Bool { b != b }\n" +
+      "@export(\"opt_i128_identities\")\n" +
+      "fun opt_i128_identities(x: Int128): Int128 {\n" +
+      "  z = Int128::fromInt(0);\n" +
+      "  one = Int128::fromInt(1);\n" +
+      "  neg1 = Int128::fromInt(-1);\n" +
+      "  (((((x + z) - z) * one).or(z)).and(neg1)).xor(z).shl(0).shl(128)\n" +
+      "}\n" +
+      "@export(\"opt_i128_zero_shift\")\n" +
+      "fun opt_i128_zero_shift(n: Int): Int128 { Int128::fromInt(0).shl(n) }\n" +
+      // 3. Dead code & unreachable branch / constant switch elimination
+      "@no_inline\n" +
+      "fun deadCallee(x: Int): Int { x * 999 }\n" +
+      "@export(\"opt_dce_dead_branch\")\n" +
+      "fun opt_dce_dead_branch(x: Int): Int {\n" +
+      "  if (1 == 2) deadCallee(x) else x + 1\n" +
+      "}\n" +
+      "@export(\"opt_dce_unused_alloc\")\n" +
+      "fun opt_dce_unused_alloc(x: Int): Int {\n" +
+      "  _unused = Pair(x, x + 1);\n" +
+      "  _deadMath = (x * 17) + (x / 3);\n" +
+      "  x + 2\n" +
+      "}\n" +
+      "@export(\"opt_const_switch_int\")\n" +
+      "fun opt_const_switch_int(): Int {\n" +
+      "  2 match {\n" +
+      "  | 0 -> 10\n" +
+      "  | 1 -> 20\n" +
+      "  | 2 -> 30\n" +
+      "  | _ -> 40\n" +
+      "  }\n" +
+      "}\n" +
+      "@export(\"opt_const_switch_str\")\n" +
+      "fun opt_const_switch_str(): Int {\n" +
+      "  \"beta\" match {\n" +
+      "  | \"alpha\" -> 1\n" +
+      "  | \"beta\" -> 2\n" +
+      "  | \"gamma\" -> 3\n" +
+      "  | _ -> 0\n" +
+      "  }\n" +
+      "}\n" +
+      // 4. CSE (pure tracked vs @debug vs mutable)
+      "@no_inline\n" +
+      "fun pureSlow(x: Int): Int {\n" +
+      "  invariant(x < 1000000, \"too big\");\n" +
+      "  x * x + 1\n" +
+      "}\n" +
+      "@debug\n" +
+      "@no_inline\n" +
+      "fun debugTick(x: Int): Int { x + 1 }\n" +
+      "@no_inline\n" +
+      "fun mutBump(b: mutable MutBox): Int {\n" +
+      "  b.!v = b.v + 1;\n" +
+      "  b.v\n" +
+      "}\n" +
+      "@export(\"opt_cse_pure\")\n" +
+      "fun opt_cse_pure(x: Int): Int { pureSlow(x) + pureSlow(x) }\n" +
+      "@export(\"opt_cse_debug_kept\")\n" +
+      "fun opt_cse_debug_kept(x: Int): Int { debugTick(x) + debugTick(x) }\n" +
+      "@export(\"opt_cse_mut_kept\")\n" +
+      "fun opt_cse_mut_kept(b: mutable MutBox): Int {\n" +
+      "  mutBump(b) * 10 + mutBump(b)\n" +
+      "}\n" +
+      // 5. Inlining & IPA (noreturn, nounwind, unreachable tail)
+      "fun tinyHelper(x: Int): Int { x * 3 + 1 }\n" +
+      "@no_inline\n" +
+      "fun noInlineHelper(x: Int): Int { x * 3 + 1 }\n" +
+      "@export(\"opt_inline_small\")\n" +
+      "fun opt_inline_small(x: Int): Int { tinyHelper(x) }\n" +
+      "@export(\"opt_no_inline_kept\")\n" +
+      "fun opt_no_inline_kept(x: Int): Int { noInlineHelper(x) }\n" +
+      "@no_inline\n" +
+      "@export(\"opt_ipa_noreturn\")\n" +
+      "fun opt_ipa_noreturn(msg: String): Int { throw BoomExn(msg) }\n" +
+      "@no_inline\n" +
+      "@export(\"opt_ipa_nounwind\")\n" +
+      "fun opt_ipa_nounwind(x: Int): Int { x + 42 }\n" +
+      "@export(\"opt_ipa_after_noreturn\")\n" +
+      "fun opt_ipa_after_noreturn(x: Int): Int {\n" +
+      "  if (x < 0) {\n" +
+      "    _ = opt_ipa_noreturn(\"neg\");\n" +
+      "    deadCallee(x)\n" +
+      "  } else {\n" +
+      "    x + 5\n" +
+      "  }\n" +
+      "}\n" +
+      // 6. Devirtualization (known local receiver + single concrete child)
+      "@export(\"opt_devirt_known_local\")\n" +
+      "fun opt_devirt_known_local(x: Int): Int {\n" +
+      "  s: Shape = Square(x);\n" +
+      "  s.area()\n" +
+      "}\n" +
+      "@export(\"opt_devirt_single_child\")\n" +
+      "fun opt_devirt_single_child(o: OnlyChild): Int { o.tag() }\n" +
+      // 7. GC annotations (@gc vs @no_gc)
+      "@gc\n" +
+      "@export(\"opt_gc_region\")\n" +
+      "fun opt_gc_region(x: Int): String { \"g:\" + x.toString() }\n" +
+      "@no_gc\n" +
+      "@export(\"opt_no_gc_fn\")\n" +
+      "fun opt_no_gc_fn(n: Int): String {\n" +
+      "  s = \"\";\n" +
+      "  for (i in Range(0, n)) !s = s + i.toString();\n" +
+      "  s\n" +
+      "}\n" +
+      // 8. ABI invariants (narrow-int zeroext + i128 params/returns)
+      "@no_inline\n" +
+      "@export(\"abi_narrow_callee\")\n" +
+      "fun abi_narrow_callee(b: Bool, u8: UInt8, u16: UInt16): UInt16 {\n" +
+      "  UInt16::truncate((if (b) 1 else 0) + u8.toInt() + u16.toInt())\n" +
+      "}\n" +
+      "@export(\"abi_narrow_caller\")\n" +
+      "fun abi_narrow_caller(b: Bool, u8: UInt8, u16: UInt16): Int {\n" +
+      "  abi_narrow_callee(b, u8, u16).toInt()\n" +
+      "}\n" +
+      "@no_inline\n" +
+      "@export(\"abi_i128_add\")\n" +
+      "fun abi_i128_add(a: Int128, b: Int128): Int128 { a + b }\n" +
+      "fun main(): void {\n" +
+      "  r: Shape = Rect(2, 5);\n" +
+      "  _ = r.area();\n" +
+      "  _ = SoleImpl(5).tag();\n" +
+      "  void\n" +
+      "}\n",
   );
   try {
     compiled = System.subprocess(
@@ -1201,10 +1397,7 @@ private fun conversionPeepholesEmitOptimizedIR(): void {
       ),
     ).fromSuccess();
     T.expectTrue(compiled.success(), "compile conv.sk: " + compiled.stderr);
-    ir = FileSystem.readTextFile(irPath);
-
-    // Pure identity round-trips: single `ret` with no extend/trunc/throw.
-    for (sym in Array[
+    identitySyms = Array[
       "conv_i128_from_int_to_int",
       "conv_i128_from_u64_to_u64",
       "conv_i128_from_halves_lo",
@@ -1214,36 +1407,32 @@ private fun conversionPeepholesEmitOptimizedIR(): void {
       "conv_i8_round_trip_create",
       "conv_u8_round_trip_create",
       "conv_u32_round_trip_create",
-    ]) {
-      instrs = extractLLVMFunctionInstrs(ir, sym);
-      T.expectEq(
-        instrs.size(),
-        1,
-        `${sym} should collapse to a single ret, got: ${instrs.join("; ")}`,
-      );
-      T.expectTrue(
-        instrs[0].startsWith("ret "),
-        `${sym} expected ret, got: ${instrs[0]}`,
-      );
-    };
-
-    // Constant-folded results: single `ret <type> <const>`.
-    for ((sym, expected) in Array[
+      "opt_float_identities",
+      "opt_int_identities",
+      "opt_bool_identity",
+      "opt_i128_identities",
+    ];
+    constFoldCases = Array[
       ("conv_i128_from_u64_hi", "ret i64 0"),
       ("conv_u8_ushr8", "ret i64 0"),
       ("conv_u8_range_checks", "ret i1 1"),
-    ]) {
-      instrs = extractLLVMFunctionInstrs(ir, sym);
-      T.expectEq(
-        instrs.size(),
-        1,
-        `${sym} should fold to a constant ret, got: ${instrs.join("; ")}`,
-      );
-      T.expectEq(instrs[0], expected, sym);
-    };
-
-    // Single-instruction conversions (no redundant sext/and/throw/intermediate).
-    for ((sym, expectedOp) in Array[
+      ("opt_const_int", "ret i64 179"),
+      ("opt_const_float", "ret double 8.0"),
+      ("opt_float_nan_eq", "ret i1 0"),
+      ("opt_float_nan_ne", "ret i1 1"),
+      ("opt_float_lt_neg_inf", "ret i1 0"),
+      ("opt_const_string_cmp", "ret i1 1"),
+      ("opt_const_array_size", "ret i64 4"),
+      ("opt_const_array_get", "ret i64 30"),
+      ("opt_const_global", "ret i64 12345"),
+      ("opt_int_cmp_identities", "ret i1 1"),
+      ("opt_bool_same_eq", "ret i1 1"),
+      ("opt_bool_same_ne", "ret i1 0"),
+      ("opt_i128_zero_shift", "ret i128 0"),
+      ("opt_const_switch_int", "ret i64 30"),
+      ("opt_const_switch_str", "ret i64 2"),
+    ];
+    singleOpCases = Array[
       ("conv_i128_from_int_hi", "ashr i64 "),
       ("conv_u8_to_int", "zext i8 "),
       ("conv_u16_to_int", "zext i16 "),
@@ -1253,8 +1442,68 @@ private fun conversionPeepholesEmitOptimizedIR(): void {
       ("conv_i128_from_u8_via_int", "zext i8 "),
       ("conv_i128_from_i16_to_int", "sext i16 "),
       ("conv_u8_and_mask", "zext i8 "),
-    ]) {
-      instrs = extractLLVMFunctionInstrs(ir, sym);
+    ];
+    extraSyms = Array[
+      "opt_dce_dead_branch",
+      "opt_dce_unused_alloc",
+      "opt_cse_pure",
+      "opt_cse_debug_kept",
+      "opt_cse_mut_kept",
+      "opt_inline_small",
+      "opt_no_inline_kept",
+      "opt_ipa_noreturn",
+      "opt_ipa_nounwind",
+      "opt_ipa_after_noreturn",
+      "opt_devirt_known_local",
+      "opt_devirt_single_child",
+      "opt_gc_region",
+      "opt_no_gc_fn",
+      "abi_narrow_callee",
+      "abi_narrow_caller",
+      "abi_i128_add",
+    ];
+    allSyms = identitySyms
+      .concat(constFoldCases.map(p -> p.i0))
+      .concat(singleOpCases.map(p -> p.i0))
+      .concat(extraSyms);
+    (fns, hasDupZeroext) = extractLLVMFunctionsFromFile(
+      irPath,
+      allSyms,
+      "zeroext zeroext",
+    );
+    T.expectFalse(
+      hasDupZeroext,
+      "duplicate zeroext attribute in sequential LLVM IR",
+    );
+
+    // Pure identity round-trips & algebraic identities: single `ret <type> %arg`.
+    for (sym in identitySyms) {
+      instrs = extractInstrsFromLLVMFunction(fns, sym);
+      T.expectEq(
+        instrs.size(),
+        1,
+        `${sym} should collapse to a single ret, got: ${instrs.join("; ")}`,
+      );
+      T.expectTrue(
+        instrs[0].startsWith("ret ") && instrs[0].contains("%"),
+        `${sym} expected identity ret, got: ${instrs[0]}`,
+      );
+    };
+
+    // Constant-folded results: single `ret <type> <const>`.
+    for ((sym, expected) in constFoldCases) {
+      instrs = extractInstrsFromLLVMFunction(fns, sym);
+      T.expectEq(
+        instrs.size(),
+        1,
+        `${sym} should fold to a constant ret, got: ${instrs.join("; ")}`,
+      );
+      T.expectEq(instrs[0], expected, sym);
+    };
+
+    // Single-instruction conversions (no redundant sext/and/throw/intermediate).
+    for ((sym, expectedOp) in singleOpCases) {
+      instrs = extractInstrsFromLLVMFunction(fns, sym);
       T.expectEq(
         instrs.size(),
         2,
@@ -1269,6 +1518,98 @@ private fun conversionPeepholesEmitOptimizedIR(): void {
         `${sym} expected ret, got: ${instrs[1]}`,
       );
     };
+
+    // DCE & unreachable branch elimination.
+    dceBranch = fns["opt_dce_dead_branch"];
+    T.expectFalse(dceBranch.contains("deadCallee"), dceBranch);
+    T.expectFalse(dceBranch.contains("br i1"), dceBranch);
+
+    dceAlloc = fns["opt_dce_unused_alloc"];
+    T.expectFalse(dceAlloc.contains("SKIP_Obstack_alloc"), dceAlloc);
+    T.expectEq(
+      extractInstrsFromLLVMFunction(fns, "opt_dce_unused_alloc").size(),
+      2,
+    );
+
+    // CSE: pure tracked call deduplicated to 1; @debug and mutable calls kept at 2.
+    csePure = fns["opt_cse_pure"];
+    T.expectEq(csePure.split("@sk.pureSlow(").size() - 1, 1, csePure);
+    cseDebug = fns["opt_cse_debug_kept"];
+    T.expectEq(cseDebug.split("@sk.debugTick(").size() - 1, 2, cseDebug);
+    cseMut = fns["opt_cse_mut_kept"];
+    T.expectEq(cseMut.split("@sk.mutBump(").size() - 1, 2, cseMut);
+
+    // Inlining & @no_inline.
+    inlSmall = fns["opt_inline_small"];
+    T.expectFalse(inlSmall.contains("tinyHelper"), inlSmall);
+    noInl = fns["opt_no_inline_kept"];
+    T.expectEq(noInl.split("@sk.noInlineHelper(").size() - 1, 1, noInl);
+
+    // IPA: noreturn, nounwind, and unreachable tail pruning.
+    ipaNoret = fns["opt_ipa_noreturn"];
+    T.expectTrue(ipaNoret.splitFirst("\n").i0.contains(" noreturn "), ipaNoret);
+    ipaNounw = fns["opt_ipa_nounwind"];
+    T.expectTrue(ipaNounw.splitFirst("\n").i0.contains(" nounwind "), ipaNounw);
+    ipaAfter = fns["opt_ipa_after_noreturn"];
+    T.expectFalse(ipaAfter.contains("deadCallee"), ipaAfter);
+    T.expectTrue(ipaAfter.contains(") noreturn"), ipaAfter);
+
+    // Devirtualization: known local receiver & single-concrete-child.
+    devirtLocal = fns["opt_devirt_known_local"];
+    T.expectFalse(devirtLocal.contains("call i64 %"), devirtLocal);
+    T.expectEq(
+      extractInstrsFromLLVMFunction(fns, "opt_devirt_known_local").size(),
+      2,
+    );
+    devirtSingle = fns["opt_devirt_single_child"];
+    T.expectFalse(devirtSingle.contains("call i64 %"), devirtSingle);
+
+    // GC annotations: @gc emits obstack note + collect; @no_gc emits neither.
+    gcRegion = fns["opt_gc_region"];
+    T.expectTrue(gcRegion.contains("@SKIP_Obstack_note_inl()"), gcRegion);
+    T.expectTrue(gcRegion.contains("@SKIP_Obstack_collect"), gcRegion);
+    noGcFn = fns["opt_no_gc_fn"];
+    T.expectFalse(noGcFn.contains("@SKIP_Obstack_note"), noGcFn);
+    T.expectFalse(noGcFn.contains("@SKIP_Obstack_collect"), noGcFn);
+
+    // ABI invariants: narrow-int zeroext on defs & direct calls, i128.
+    seqNarrowCallee = fns["abi_narrow_callee"];
+    seqCalleeHdr = seqNarrowCallee.splitFirst("\n").i0;
+    T.expectTrue(
+      seqCalleeHdr.contains("zeroext i16 @abi_narrow_callee("),
+      seqCalleeHdr,
+    );
+    T.expectTrue(seqCalleeHdr.contains("i1 zeroext "), seqCalleeHdr);
+    T.expectTrue(seqCalleeHdr.contains("i8 zeroext "), seqCalleeHdr);
+    T.expectTrue(seqCalleeHdr.contains("i16 zeroext "), seqCalleeHdr);
+    seqNarrowCaller = fns["abi_narrow_caller"];
+    T.expectTrue(
+      seqNarrowCaller.contains(
+        "call zeroext i16 @abi_narrow_callee(i1 zeroext ",
+      ),
+      seqNarrowCaller,
+    );
+    seqI128 = fns["abi_i128_add"];
+    T.expectTrue(seqI128.contains("i128 @abi_i128_add(i128 "), seqI128);
+    T.expectTrue(seqI128.contains("add i128 "), seqI128);
+
+    // In-process runtime sanity checks for folded/peepholed semantics.
+    T.expectEq(
+      ((10 + 25) * 3 - 5) / 2 +
+        (0xFF.and(0x0F)).or(0x10).xor(0x03) +
+        (1.shl(4)) +
+        (64.ushr(2)) +
+        (16).clz() +
+        (16).ctz() +
+        (0xF5).popcount(),
+      179,
+    );
+    T.expectEq((2.5 + 1.5) * 3.0 - 2.0 / 0.5, 8.0);
+    T.expectEq(Int128::fromInt(10) + Int128::fromInt(20), Int128::fromInt(30));
+    T.expectEq(Int128::fromInt(0).shl(5), Int128::fromInt(0));
+    T.expectFalse(1.0 == Float::nan);
+    T.expectTrue(1.0 != Float::nan);
+    T.expectFalse(0.0 < -Float::inf);
   } catch {
   | e ->
     _ = System.subprocess(Array["rm", "-r", dir]);
