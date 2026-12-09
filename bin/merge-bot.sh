@@ -665,19 +665,65 @@ cmd_status() {
 # dashboard: board_data (JSON snapshot) / board (plain) / watch (TUI)
 # ---------------------------------------------------------------------------
 
+bot_pid() { # echoes running bot PID from $STATE_DIR/lock.d/pid if alive, else empty
+    local lockdir="$STATE_DIR/lock.d" pid
+    [ -d "$lockdir" ] || return 0
+    pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        printf '%s' "$pid"
+    fi
+}
+
+UI_OWNED_BOT_PID=""
+
+ui_start_bot() { # starts headless `run --headless` in background; echoes PID on stdout
+    local pid
+    pid=$(bot_pid)
+    if [ -n "$pid" ]; then
+        printf '%s' "$pid"
+        return 0
+    fi
+    nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} run --headless >>"$LOG_FILE" 2>&1 </dev/null &
+    UI_OWNED_BOT_PID=$!
+    # wait briefly for lock acquisition so the header reflects RUNNING
+    local i=0
+    while [ "$i" -lt 10 ]; do
+        pid=$(bot_pid)
+        [ -n "$pid" ] && break
+        kill -0 "$UI_OWNED_BOT_PID" 2>/dev/null || break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    printf '%s' "${pid:-$UI_OWNED_BOT_PID}"
+}
+
+ui_stop_bot() { # stops the running bot cleanly via SIGTERM; returns 0 if stopped
+    local pid i=0
+    pid=$(bot_pid)
+    [ -n "$pid" ] || pid=$UI_OWNED_BOT_PID
+    [ -n "$pid" ] || return 1
+    kill -TERM "$pid" 2>/dev/null || true
+    while [ "$i" -lt 20 ]; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    UI_OWNED_BOT_PID=""
+    return 0
+}
+
 board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/work/log
     resolve_repo
     local now lockdir pid alive owner skip_json prs scan dec dash works w head branch dirty logj
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     alive="not running (no lock)"
     lockdir="$STATE_DIR/lock.d"
-    if [ -d "$lockdir" ]; then
+    pid=$(bot_pid)
+    if [ -n "$pid" ]; then
+        alive="RUNNING (pid $pid)"
+    elif [ -d "$lockdir" ]; then
         pid=$(cat "$lockdir/pid" 2>/dev/null || true)
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            alive="RUNNING (pid $pid)"
-        else
-            alive="not running (stale lock, pid ${pid:-?})"
-        fi
+        alive="not running (stale lock, pid ${pid:-?})"
     fi
     owner=${REPO%%/*}
     if [ -n "$SKIP_LABELS" ]; then
@@ -1543,6 +1589,22 @@ EOF
     return 1
 }
 
+cmd_enqueue() { # $1=pr — enable GitHub auto-merge, or fall back to $QUEUE_LABEL when already clean/up-to-date
+    local n=$1
+    [ -n "$n" ] || die "enqueue: PR number required"
+    resolve_repo
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY-RUN: would enqueue PR $n (auto-merge or label '$QUEUE_LABEL')"
+        return 0
+    fi
+    if enable_auto_merge "$n" 2>>"$LOG_FILE"; then
+        return 0
+    fi
+    [ -n "$QUEUE_LABEL" ] || die "PR $n: auto-merge unavailable and MERGE_BOT_QUEUE_LABEL is empty"
+    ghw pr edit "$n" --add-label "$QUEUE_LABEL" >/dev/null
+    log "PR $n: auto-merge unavailable (likely clean/up-to-date); added label '$QUEUE_LABEL'"
+}
+
 cmd_unauto() {
     local n=$1
     resolve_repo
@@ -1911,6 +1973,12 @@ cmd_process() {
 }
 
 cmd_run() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --headless) shift ;;
+            *) die "run: unknown argument: $1" ;;
+        esac
+    done
     resolve_repo
     acquire_lock
     ensure_clone
@@ -2555,6 +2623,20 @@ EOF
     check "tui_hline width (chars)" "20" "$(tui_hline '+' ' Q ' '+' 20 '-' | wc -m | tr -d ' ')"
     check "tui_hline corners" "+- Q  -------+" "$(tui_hline '+' ' Q ' '+' 14 '-')"
 
+    # bot_pid: empty with no lock, empty with stale lock, returns pid when alive
+    local bpdir saved_bp_sd
+    bpdir=$(mktemp -d)
+    saved_bp_sd=$STATE_DIR
+    STATE_DIR=$bpdir
+    check "bot_pid: empty when no lock dir" "" "$(bot_pid)"
+    mkdir -p "$bpdir/lock.d"
+    echo "99999999" >"$bpdir/lock.d/pid"
+    check "bot_pid: empty when lock pid is stale" "" "$(bot_pid)"
+    echo "$$" >"$bpdir/lock.d/pid"
+    check "bot_pid: returns live pid" "$$" "$(bot_pid)"
+    STATE_DIR=$saved_bp_sd
+    rm -rf "$bpdir"
+
     # self-update plan: origin has a newer script than the running one
     local su saved_sd saved_clone saved_state
     su=$(mktemp -d)
@@ -2628,19 +2710,20 @@ EOF
 
 main() {
     SELF_ARGS=("$@") # preserved across self-update re-exec
+    SELF_GLOBAL_ARGS=() # global options before the subcommand, forwarded to child invocations
     while [ $# -gt 0 ]; do
         case "$1" in
-            --repo) REPO=$2; shift 2 ;;
-            --state-dir) STATE_DIR=$2; STATE_DIR_EXPLICIT=1; shift 2 ;;
-            --dry-run) DRY_RUN=1; shift ;;
-            --poll-seconds) POLL_SECONDS=$2; shift 2 ;;
-            --ci-timeout) CI_TIMEOUT=$2; shift 2 ;;
-            --merge-wait) MERGE_WAIT=$2; shift 2 ;;
-            --ci-fix-attempts) CI_FIX_ATTEMPTS=$2; shift 2 ;;
-            --rebase-attempts) REBASE_ATTEMPTS=$2; shift 2 ;;
-            --push-settle) PUSH_SETTLE_SECONDS=$2; shift 2 ;;
-            --agent-cmd) AGENT_CMD=$2; shift 2 ;;
-            --skip-labels) SKIP_LABELS=$2; shift 2 ;;
+            --repo) REPO=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --state-dir) STATE_DIR=$2; STATE_DIR_EXPLICIT=1; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --dry-run) DRY_RUN=1; SELF_GLOBAL_ARGS+=("$1"); shift ;;
+            --poll-seconds) POLL_SECONDS=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --ci-timeout) CI_TIMEOUT=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --merge-wait) MERGE_WAIT=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --ci-fix-attempts) CI_FIX_ATTEMPTS=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --rebase-attempts) REBASE_ATTEMPTS=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --push-settle) PUSH_SETTLE_SECONDS=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --agent-cmd) AGENT_CMD=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --skip-labels) SKIP_LABELS=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
             --selftest) cmd_selftest; return $? ;;
             -h | --help) usage; return 0 ;;
             *) break ;;
@@ -2662,6 +2745,7 @@ main() {
         abort) cmd_abort "$@" ;;
         wait) cmd_wait "$@" ;;
         comment) cmd_comment "$@" ;;
+        enqueue) cmd_enqueue "$@" ;;
         unauto) cmd_unauto "$@" ;;
         process) cmd_process "$@" ;;
         retry-red) cmd_retry_red "$@" ;;
