@@ -1,0 +1,103 @@
+module alias ForEachConcreteChildSub = Runtime_ForEachConcreteChildMacro_Sub;
+
+module Runtime_ForEachConcreteChildMacro_Sub;
+
+class ExternalLeaf() extends Runtime_ForEachConcreteChildMacro.Node {
+  static fun tag(): String {
+    "ext"
+  }
+}
+
+module end;
+
+module Runtime_ForEachConcreteChildMacro;
+
+base class Node {
+  static fun tag(): String;
+}
+
+base class MidNode extends Node
+
+class LeafAlpha() extends Node {
+  static fun tag(): String {
+    "alpha"
+  }
+}
+
+class LeafBeta() extends MidNode {
+  static fun tag(): String {
+    "beta"
+  }
+}
+
+// Generic subclass: skipped by #forEachConcreteChild
+class GenericNode<+T>(v: T) extends Node {
+  static fun tag(): String {
+    "generic"
+  }
+}
+
+open base class EmptyOpen {
+  static fun tag(): String;
+}
+
+macro fun collectTags(): Array<String> {
+  out = mutable Vector<String>[];
+  #forEachConcreteChild (Node, #Child) {
+    out.push(#Child::tag())
+  };
+  out.toArray()
+}
+
+macro fun collectNamesAndTypeNames(): Array<String> {
+  out = mutable Vector<String>[];
+  #forEachConcreteChild (Node, #Child, #childName) {
+    out.push(#childName + "=" + typeName<#Child>())
+  };
+  out.toArray()
+}
+
+macro fun collectEmpty(): Int {
+  count = 0;
+  #forEachConcreteChild (EmptyOpen, #Child, #_name) {
+    !count = count + 1
+  };
+  count
+}
+
+macro fun matchAnyNonGenericChild(n: Node): String {
+  found = "none";
+  #forEachConcreteChild (Node, #Child) {
+    if (n is #Child _) {
+      !found = #Child::tag()
+    }
+  };
+  found
+}
+
+macro fun collectFromMid(): Array<String> {
+  out = mutable Vector<String>[];
+  #forEachConcreteChild (MidNode, #Child) {
+    out.push(#Child::tag())
+  };
+  out.toArray()
+}
+
+fun main(): void {
+  print_string("tags: " + collectTags().join(","));
+  print_string("names: " + collectNamesAndTypeNames().join(","));
+  print_string("empty: " + collectEmpty());
+  print_string("mid: " + collectFromMid().join(","));
+  print_string(
+    "match: " +
+      matchAnyNonGenericChild(LeafAlpha()) +
+      "," +
+      matchAnyNonGenericChild(LeafBeta()) +
+      "," +
+      matchAnyNonGenericChild(ForEachConcreteChildSub.ExternalLeaf()) +
+      "," +
+      matchAnyNonGenericChild(GenericNode(1)),
+  )
+}
+
+module end;

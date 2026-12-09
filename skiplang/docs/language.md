@@ -43,7 +43,7 @@ Comments: `// line` and `/* non-nested block */`.
 
 ### Keywords
 
-- **Hard keywords**: `as`, `async`, `await`, `break`, `catch`, `children`, `class`, `const`, `continue`, `do`, `else`, `extends`, `false`, `for`, `fun`, `if`, `in`, `loop`, `macro`, `module`, `mutable`, `native`, `never`, `private`, `protected`, `readonly`, `return`, `static`, `this`, `throw`, `trait`, `true`, `try`, `uses`, `void`, `while`, `yield`, `overridable`, `frozen`, `deferred`, `untracked`, `final`, `#forEachField`, `#forEachFunction`, `#log`, `#env`.
+- **Hard keywords**: `as`, `async`, `await`, `break`, `catch`, `children`, `class`, `const`, `continue`, `do`, `else`, `extends`, `false`, `for`, `fun`, `if`, `in`, `loop`, `macro`, `module`, `mutable`, `native`, `never`, `private`, `protected`, `readonly`, `return`, `static`, `this`, `throw`, `trait`, `true`, `try`, `uses`, `void`, `while`, `yield`, `overridable`, `frozen`, `deferred`, `untracked`, `final`, `#forEachField`, `#forEachFunction`, `#forEachConcreteChild`, `#log`, `#env`.
 - **Contextual keywords**: `alias`, `base`, `default`, `end`, `extension`, `from`, `inst`, `is`, `match`, `nonNullable`, `type`, `value`, `with`, `_`.
 - **Rejected non-keywords**: `public`, `let`, `var`, `val`, `fn`, `func`, `function`, `===`, `!==`, `**`.
 
@@ -410,6 +410,7 @@ Mark a method or top-level function `macro fun` (must have an expression body â€
 | `#ThisClass` | Inside `macro` method | Enclosing class type (valid in types, `#ThisClass _`, `#ThisClass::...`). |
 | `#forEachField (#f [, #fName]) body` | Inside `macro` method | Unrolls `body` for every field of the enclosing class (`this.#f`, optional `String` `#fName`). |
 | `#forEachFunction (@ann, #fn [, #fnName]) body` | Inside `macro` fun/method | Unrolls `body` for every top-level function annotated `@ann` (`#fn(...)`, optional `String` `#fnName`). |
+| `#forEachConcreteChild (Base, #Child [, #childName]) body` | Inside `macro` fun/method | Unrolls `body` in sorted name order for every non-generic concrete (`class`) subclass of `Base` (`#Child` is a class type macro like `#ThisClass`, optional `String` `#childName`). Unrolls to `void` when `Base` has no non-generic concrete children. |
 | `#env ("VAR")` | Anywhere | Compile-time `String` from build environment variable (compile error if unset). |
 | `#log (loggerFn, msg)` | Anywhere | Desugars to `loggerFn(msg, Logger.Metadata::create(..., filename, line))`. |
 

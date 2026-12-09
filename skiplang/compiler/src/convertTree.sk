@@ -777,6 +777,12 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       this.convertForEachFieldMacro(this.convertRange(range), params, body)
     | ParseTree.ForEachFunctionMacroTree{range, params, body} ->
       this.convertForEachFunctionMacro(this.convertRange(range), params, body)
+    | ParseTree.ForEachConcreteChildMacroTree{range, params, body} ->
+      this.convertForEachConcreteChildMacro(
+        this.convertRange(range),
+        params,
+        body,
+      )
     | ParseTree.LogMacroTree{range, params} ->
       this.convertLogMacro(this.convertRange(range), range.start.line(), params)
     | ParseTree.EnvMacroTree{range, varName} ->
@@ -900,6 +906,32 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
       },
       this.convertExpression(body),
     );
+  }
+
+  fun convertForEachConcreteChildMacro(
+    _range: FileRange,
+    params: ParseTree,
+    body: ParseTree,
+  ): SkipAst.Expr_ {
+    args = (params as ParseTree.PositionalArgumentsTree _).arguments.getList();
+    baseClass = args[0] match {
+    | ParseTree.GenericTypeNameTree _ ->
+      SkipError.error(
+        this.convertPos(args[0]),
+        "#forEachConcreteChild base class cannot have type arguments",
+      )
+    | _ -> this.convertTypeName(args[0])
+    };
+    SkipAst.ForEachConcreteChildMacro(
+      baseClass,
+      this.convertName(args[1]),
+      if (args.size() == 3) {
+        Some(this.convertName(args[2]))
+      } else {
+        None()
+      },
+      this.convertExpression(body),
+    )
   }
 
   fun convertLogMacro(

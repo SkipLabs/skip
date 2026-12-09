@@ -935,6 +935,17 @@ fun expr(o: mutable BufferedPrinter.Out, e: SkipAst.Expr): void {
     };
     o.out(") ");
     expr(o, body)
+  | SkipAst.ForEachConcreteChildMacro(baseClass, child, childName, body) ->
+    o.out("#forEachConcreteChild (");
+    type_name(o, baseClass);
+    o.out(", ");
+    name(o, child);
+    if (childName.isSome()) {
+      o.out(", ");
+      name(o, childName.fromSome());
+    };
+    o.out(") ");
+    expr(o, body)
   | SkipAst.EnvMacro(varName) ->
     o.out("#env (");
     o.out(literal_to_string(SkipAst.StringLiteral(varName.i1)));
