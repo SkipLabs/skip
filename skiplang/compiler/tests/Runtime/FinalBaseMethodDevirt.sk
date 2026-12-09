@@ -257,6 +257,265 @@ fun hideTparamMatchMid<T: Equality>(m: TparamMatchMid<T>): TparamMatchMid<T> {
   m
 }
 
+// Multi-level covariant overridable hierarchy: Mid overrides GP (so GP::lvl is
+// virtual) while ChildB1/ChildB2 do not override Mid (so Mid::lvl is final).
+base class MultiGP<+T> {
+  @no_inline
+  overridable fun lvl(): String {
+    "GP:" + this.mtag()
+  }
+
+  fun mtag(): String;
+}
+
+base class MultiMid<+T> extends MultiGP<T> {
+  @no_inline
+  overridable fun lvl(): String {
+    "Mid:" + this.mtag()
+  }
+}
+
+class MultiChildA<+T>(_v: T) extends MultiGP<T> {
+  fun mtag(): String {
+    "A"
+  }
+}
+
+class MultiChildB1<+T>(_v: T) extends MultiMid<T> {
+  fun mtag(): String {
+    "B1"
+  }
+}
+
+class MultiChildB2<+T>(_v: T) extends MultiMid<T> {
+  fun mtag(): String {
+    "B2"
+  }
+}
+
+@no_inline
+fun callMultiGP(g: MultiGP<Animal>): String {
+  g.lvl()
+}
+
+@no_inline
+fun callMultiMid(m: MultiMid<Animal>): String {
+  m.lvl()
+}
+
+// Trait conflict resolution with `from`:
+// - `FromSub1T` selects `FromTrait::f` -> `FromBase1::f` must stay virtual.
+// - `FromSub2A` selects `FromBase2::f` -> `FromBase2::f` stays final.
+trait FromTrait {
+  overridable fun f(): Int {
+    100
+  }
+}
+
+base class FromBase1 {
+  overridable fun f(): Int {
+    1
+  }
+}
+
+class FromSub1A() extends FromBase1
+class FromSub1T() extends FromBase1 uses FromTrait {
+  fun f from FromTrait;
+}
+
+base class FromBase2 {
+  overridable fun f(): Int {
+    2
+  }
+}
+
+class FromSub2A() extends FromBase2 uses FromTrait {
+  fun f from FromBase2;
+}
+class FromSub2B() extends FromBase2
+
+@no_inline
+fun callFrom1(x: FromBase1): Int {
+  x.f()
+}
+
+@no_inline
+fun callFrom2(x: FromBase2): Int {
+  x.f()
+}
+
+// Generator (yield), default params, method reference, extension override,
+// contravariant base, algebraic overridable, macro overridable, throwing bottom.
+base class GenBase {
+  overridable fun items(): mutable Iterator<Int> {
+    yield 1;
+    yield this.extra();
+    yield 3
+  }
+
+  fun extra(): Int;
+}
+
+class GenSubA() extends GenBase {
+  fun extra(): Int {
+    2
+  }
+}
+
+class GenSubB() extends GenBase {
+  fun extra(): Int {
+    20
+  }
+}
+
+@no_inline
+fun sumGen(g: GenBase): Int {
+  s = 0;
+  for (x in g.items()) !s = s + x;
+  s
+}
+
+base class DefArgBase {
+  overridable fun calc(a: Int, b: Int = 10): Int {
+    a + b + this.bias()
+  }
+
+  fun bias(): Int;
+}
+
+class DefArgA() extends DefArgBase {
+  fun bias(): Int {
+    1
+  }
+}
+
+class DefArgB() extends DefArgBase {
+  fun bias(): Int {
+    2
+  }
+}
+
+@no_inline
+fun runDefArg(c: DefArgBase): String {
+  f = c.calc;
+  `${c.calc(5)},${c.calc(5, 20)},${f(3, 4)}`
+}
+
+base class ExtBase {
+  overridable fun val(): Int {
+    1
+  }
+}
+
+class ExtSub1() extends ExtBase
+class ExtSub2() extends ExtBase
+
+extension class ExtSub2 {
+  fun val(): Int {
+    2
+  }
+}
+
+extension base class ExtBase {
+  overridable fun extPlus10(): Int {
+    this.val() + 10
+  }
+}
+
+@no_inline
+fun callExtVal(e: ExtBase): Int {
+  e.val()
+}
+
+@no_inline
+fun callExtPlus10(e: ExtBase): Int {
+  e.extPlus10()
+}
+
+base class Sink<-T> {
+  overridable fun accept2(x: T): String {
+    "sink:" + this.accept(x)
+  }
+
+  fun accept(x: T): String;
+}
+
+class AnimalSink() extends Sink<Animal> {
+  fun accept(x: Animal): String {
+    x.sound()
+  }
+}
+
+class DogSink() extends Sink<Dog> {
+  fun accept(x: Dog): String {
+    "dog:" + x.sound()
+  }
+}
+
+@no_inline
+fun feedDog(s: Sink<Dog>, d: Dog): String {
+  s.accept2(d)
+}
+
+base class AlgExpr {
+  children =
+  | AlgNum(v: Int)
+  | AlgNeg(e: AlgExpr)
+
+  overridable fun eval(): Int
+  | AlgNum(v) -> v
+  | AlgNeg(e) -> -e.eval()
+}
+
+@no_inline
+fun runAlg(e: AlgExpr): Int {
+  e.eval()
+}
+
+base class MacroOvBase {
+  macro overridable fun clsName(): String {
+    #thisClassName
+  }
+}
+
+class MacroOvA() extends MacroOvBase
+class MacroOvB() extends MacroOvBase
+
+@no_inline
+fun runMacroOv(m: MacroOvBase): String {
+  m.clsName()
+}
+
+base class BottomBase {
+  overridable fun fail(): _ {
+    throw DevirtBoom(this.blabel())
+  }
+
+  fun blabel(): String;
+}
+
+class BottomA() extends BottomBase {
+  fun blabel(): String {
+    "BA"
+  }
+}
+
+class BottomB() extends BottomBase {
+  fun blabel(): String {
+    "BB"
+  }
+}
+
+@no_inline
+fun runBottom(b: BottomBase): String {
+  try {
+    b.fail()
+  } catch {
+  | DevirtBoom(m) -> m
+  | _ -> "?"
+  }
+}
+
 // Base class mentioning `this` type (is_self_parameterized == true) and
 // base class with an abstract associated type (copydownSourceAllowsOmission == false):
 // neither may mis-devirtualize across subclasses.
@@ -496,7 +755,40 @@ fun main(): void {
   tm2 = hideTparamMatchMid(TparamMatchSub2(5));
   print_string(
     `${tp1},${tp2},${callTparamMatch(tm1, tm2)},${callTparamMatch(tm2, tm1)}`,
-  )
+  );
+
+  // 13. Multi-level covariant overridable hierarchy
+  ma: MultiGP<Animal> = MultiChildA(Dog("a"));
+  mb1: MultiMid<Animal> = MultiChildB1(Dog("b1"));
+  mb2: MultiMid<Animal> = MultiChildB2(Cat());
+  print_string(
+    `${callMultiGP(ma)},${callMultiGP(mb1)},${callMultiMid(mb1)},${callMultiMid(
+      mb2,
+    )}`,
+  );
+
+  // 14. Trait conflict resolution with `from`
+  print_string(
+    `${callFrom1(FromSub1A())},${callFrom1(FromSub1T())},${callFrom2(
+      FromSub2A(),
+    )},${callFrom2(FromSub2B())}`,
+  );
+
+  // 15. Generator, default params + method ref, extension override,
+  //     contravariant base, algebraic/macro overridable, throwing bottom
+  print_string(`${sumGen(GenSubA())},${sumGen(GenSubB())}`);
+  print_string(`${runDefArg(DefArgA())}|${runDefArg(DefArgB())}`);
+  print_string(
+    `${callExtVal(ExtSub1())},${callExtVal(ExtSub2())},${callExtPlus10(
+      ExtSub1(),
+    )},${callExtPlus10(ExtSub2())}`,
+  );
+  print_string(
+    `${feedDog(AnimalSink(), Dog("d"))},${feedDog(DogSink(), Dog("d"))}`,
+  );
+  print_string(`${runAlg(AlgNum(5))},${runAlg(AlgNeg(AlgNum(7)))}`);
+  print_string(`${runMacroOv(MacroOvA())},${runMacroOv(MacroOvB())}`);
+  print_string(`${runBottom(BottomA())},${runBottom(BottomB())}`)
 }
 
 module end;
