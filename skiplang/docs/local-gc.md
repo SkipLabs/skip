@@ -117,8 +117,8 @@ Wasm linear memory cannot inspect the Wasm value stack, so `SKIP32` uses an exac
 - **Copy-nursery soundness**: every live heap-derived pointer gets its own root slot (no `DeepFrozen`-parent elision), so Phase A directly pins the young block of every pointer held in a Wasm local register.
 - **Stack boxes**: `Escape.sk` (`demoteEscapingStackBoxes`) demotes escaping `onStack = true` boxes before `ReactiveAlloc` runs; non-escaping local-variable stack boxes mirror their GC-pointer fields into `%gcframe`.
 - **C/IR helper pinning**: C runtime helpers and LLVM support stubs that hold raw GC pointers across an allocation (`copy.c`, `string.c`, `obstack.c:SKIP_Obstack_shallowClone`, `Link.sk:@sk_backend_array_clone`) wrap the allocation with `SKIP_gc_pin_all_push()` / `SKIP_gc_pin_all_pop()`, forcing minor GC to promote in place while those C locals are live.
-- **C-to-Skip re-entry frames**: `context_sync.c` (`SKIP_context_sync_no_lock_v2`, `SKIP_context_sync_v2`) and `runtime.c` (`sk_context_sync_prepare`) push stack `sk_gc_frame_t` frames rooting C locals across callbacks into Skip code.
-- **JS/Wasm boundary (`sk_types.ts`)**: JS-allocated arguments (`exportString`, `exportBytes`, `exportUInt32s`, `exportFloats`) are pinned via `SKIP_gc_pin` into the circular `pin_ring` (`SK_GC_PIN_RING_SIZE = 64`, cleared on top-level `runWithGc` exit). `Utils.{main,call,callWithException,etry,runWithGc,runCheckError,init}` save/restore `SKIP_gc_get_frame()` / `SKIP_gc_restore_frame()` on JS exception unwind.
+- **C-to-Skip re-entry frames**: `context_sync.c` (`SKIP_context_sync_no_lock_v2`, `SKIP_context_sync_v2`), `runtime.c` (`sk_context_sync_prepare`), and `preamble32.ll` (`@SKIP_etry`, rooting `%onError.1` across `invoke`) push stack `sk_gc_frame_t` frames rooting locals across callbacks into Skip code.
+- **JS/Wasm boundary (`sk_types.ts`)**: JS-allocated arguments (`exportString`, `exportBytes`, `exportUInt32s`, `exportFloats`) are pinned via `SKIP_gc_pin` into the circular `pin_ring` (`SK_GC_PIN_RING_SIZE = 64`, cleared on top-level `runWithGc` exit). `Utils.{main,call,callWithException,etry,runWithGc,runCheckError,init}` save/restore `SKIP_gc_get_frame()` / `SKIP_gc_restore_frame()` on exception unwind, and `Utils.unwrapWasmException` calls `SKIP_clearExn()` after decoding an uncaught `WebAssembly.Exception` so `exn` and `sk_gc_exn_root` are never left dangling or pinning regions.
 
 ---
 
@@ -163,7 +163,7 @@ Triggered when `old_bytes_since_major >= major_threshold` (default `clamp(old_li
 
 ### OOM Poisoning Invariant (`sk_gc_in_collect == 2`)
 
-On `SKIP32`, `sk_malloc` throws a recoverable JS exception (`ERROR_OUT_OF_MEMORY`). If an OOM happens *after* a Major GC wiped bitmaps or *after* a Minor GC / region evacuation began overwriting vtables with forwarding tags, `sk_gc_in_collect` remains `2`. `SKIP_gc_restore_frame` resets `sk_gc_stack_top`, `pin_all_depth`, and `oom_pause_depth`, and clears `sk_gc_in_collect` *only* when it was `1` — leaving `2` poisoned so subsequent code cannot silently corrupt the heap; `sk_gc_region_exit_common`, `sk_gc_region_collect_with_value`, and `SKIP_gc_region_unwind` also bail out immediately if `sk_gc_in_collect == 2`.
+On `SKIP32`, `sk_malloc` throws a recoverable Wasm exception (`ERROR_OUT_OF_MEMORY`). If an OOM happens *after* a Major GC wiped bitmaps or *after* a Minor GC / region evacuation began overwriting vtables with forwarding tags, `sk_gc_in_collect` remains `2`. `SKIP_gc_restore_frame` resets `sk_gc_stack_top`, `pin_all_depth`, and `oom_pause_depth`, and clears `sk_gc_in_collect` *only* when it was `1` — leaving `2` poisoned so subsequent code cannot silently corrupt the heap; `sk_gc_region_exit_common`, `sk_gc_region_collect_with_value`, and `SKIP_gc_region_unwind` also bail out immediately if `sk_gc_in_collect == 2`.
 
 ---
 
