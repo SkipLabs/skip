@@ -232,3 +232,36 @@ fun afterDie(): Int {
           function: (identifier)
           arguments: (arguments))
         (never_expression)))))
+
+================================================================================
+ForEachConcreteChild macro
+================================================================================
+
+macro fun listChildren(): void {
+  #forEachConcreteChild (MyBase, #Child, #childName) {
+    print_string(#childName)
+  }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    (modifier)
+    name: (identifier)
+    parameters: (parameters
+      (positional_parameters))
+    return_type: (void_type)
+    body: (block
+      (expression_sequence
+        (foreach_concrete_child_macro
+          base: (qualified_type_name
+            (type_identifier))
+          (macro_type_identifier)
+          (macro_identifier)
+          body: (block
+            (expression_sequence
+              (call_expression
+                function: (identifier)
+                arguments: (arguments
+                  (macro_identifier))))))))))

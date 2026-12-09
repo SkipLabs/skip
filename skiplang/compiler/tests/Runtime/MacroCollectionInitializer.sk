@@ -1,0 +1,23 @@
+module Runtime_MacroCollectionInitializer;
+
+trait TR {
+  macro fun f(): String {
+    (#ThisClass[]).toString()
+  }
+}
+
+class MySeq<T: readonly Show>(items: Array<T>) uses TR, Show {
+  static fun createFromItems<I: readonly Sequence<T>>(items: I): this {
+    static(items.collect(Array))
+  }
+
+  fun toString(): String {
+    "MySeq[" + this.items.map(x -> x.toString()).join(",") + "]"
+  }
+}
+
+fun main(): void {
+  print_string(MySeq[""].f())
+}
+
+module end;

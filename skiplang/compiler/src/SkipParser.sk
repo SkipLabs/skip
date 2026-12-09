@@ -243,6 +243,7 @@ mutable class SkipParser{
     // global type constant
     | TokenKind.NONTYPE_IDENTIFIER() ->
       this.peekPredefinedName(PredefinedName.base) ||
+        this.peekPredefinedName(PredefinedName.open) ||
         this.peekPredefinedName(PredefinedName.value) ||
         this.peekPredefinedName(PredefinedName.extension) ||
         this.peekPredefinedName(PredefinedName.type)
@@ -1011,6 +1012,7 @@ mutable class SkipParser{
       true
     | TokenKind.NONTYPE_IDENTIFIER() ->
       this.peekPredefinedName(PredefinedName.base) ||
+        this.peekPredefinedName(PredefinedName.open) ||
         this.peekPredefinedName(PredefinedName.value) ||
         this.peekPredefinedName(PredefinedName.extension) ||
         (this.peekPredefinedName(PredefinedName.type) &&
@@ -1392,6 +1394,7 @@ mutable class SkipParser{
         Keywords.kw_native,
         PredefinedName.value,
         PredefinedName.base,
+        PredefinedName.open,
         PredefinedName.extension,
       ],
       "class",
@@ -3531,7 +3534,9 @@ mutable class SkipParser{
       } else {
         identifier
       }
-    | TokenKind.TYPE_IDENTIFIER() -> this.parseTypeNameExpression()
+    | TokenKind.MACRO_TYPE_IDENTIFIER()
+    | TokenKind.TYPE_IDENTIFIER() ->
+      this.parseTypeNameExpression()
     | TokenKind.TRUE() -> this.parseLiteral()
     | TokenKind.FALSE() -> this.parseLiteral()
     | TokenKind.STRING_LITERAL() -> this.parseLiteral()
@@ -4990,6 +4995,7 @@ mutable class SkipParser{
     | TokenKind.PERIOD()
     | TokenKind.NONTYPE_IDENTIFIER()
     | TokenKind.TYPE_IDENTIFIER()
+    | TokenKind.MACRO_TYPE_IDENTIFIER()
     | TokenKind.MACRO_NONTYPE_IDENTIFIER()
     | TokenKind.TRUE()
     | TokenKind.FALSE()
@@ -5015,6 +5021,7 @@ mutable class SkipParser{
     | TokenKind.YIELD()
     | TokenKind.FOREACH_FIELD()
     | TokenKind.FOREACH_FUNCTION()
+    | TokenKind.FOREACH_CONCRETE_CHILD()
     | TokenKind.LOG()
     | TokenKind.ENV() ->
       true
@@ -5058,6 +5065,8 @@ mutable class SkipParser{
     this.peek() match {
     | TokenKind.FOREACH_FIELD() -> this.parseForEachFieldMacro()
     | TokenKind.FOREACH_FUNCTION() -> this.parseForEachFunctionMacro()
+    | TokenKind.FOREACH_CONCRETE_CHILD() ->
+      this.parseForEachConcreteChildMacro()
     | TokenKind.LOG() -> this.parseLogMacro()
     | TokenKind.ENV() -> this.parseEnvMacro()
     | _ -> this.parseWithExpression()
@@ -5247,6 +5256,57 @@ mutable class SkipParser{
     body = this.parseBindingExpression();
 
     ParseTree.ForEachFunctionMacroTree{
+      range => this.createRange(start),
+      keyword,
+      params,
+      body,
+    }
+  }
+
+  // for-each-child-macro:
+  //    #forEachConcreteChild  (  qualified-type-name  ,  macro-type-identifier  )  binding-expression
+  //    #forEachConcreteChild  (  qualified-type-name  ,  macro-type-identifier  ,  macro-non-type-identifier  )  binding-expression
+  mutable fun parseForEachConcreteChildMacro(): ParseTree {
+    start = this.mark();
+    keyword = this.eatTree(TokenKind.FOREACH_CONCRETE_CHILD());
+
+    elements = mutable Vector[];
+    separators = mutable Vector[];
+
+    startDelimiter = this.eatTree(TokenKind.OPEN_PAREN());
+
+    baseClass = if (this.peekKind(TokenKind.PERIOD())) {
+      this.parseGlobalQualifiedTypeName()
+    } else {
+      this.parseQualifiedTypeName()
+    };
+    elements.push(baseClass);
+
+    separators.push(this.eatTree(TokenKind.COMMA()));
+    elements.push(this.eatTree(TokenKind.MACRO_TYPE_IDENTIFIER()));
+
+    if (this.peekKind(TokenKind.COMMA())) {
+      separators.push(this.eatTree(TokenKind.COMMA()));
+      elements.push(this.eatTree(TokenKind.MACRO_NONTYPE_IDENTIFIER()));
+    };
+
+    endDelimiter = this.eatTree(TokenKind.CLOSE_PAREN(), Some(startDelimiter));
+
+    arguments = ParseTree.ParseTreeList{
+      range => Parser.createRangeOfTrees(startDelimiter, endDelimiter),
+      startDelimiter => startDelimiter,
+      elements => elements.collect(Array),
+      separatorKind => Some(TokenKind.COMMA()),
+      separators => separators.collect(Array),
+      endDelimiter => endDelimiter,
+    };
+    params = ParseTree.PositionalArgumentsTree{
+      range => arguments.range,
+      arguments,
+    };
+    body = this.parseBindingExpression();
+
+    ParseTree.ForEachConcreteChildMacroTree{
       range => this.createRange(start),
       keyword,
       params,
@@ -5481,6 +5541,7 @@ mutable class SkipParser{
     | ParseTree.YieldBreakExpressionTree _
     | ParseTree.ForEachFieldMacroTree _
     | ParseTree.ForEachFunctionMacroTree _
+    | ParseTree.ForEachConcreteChildMacroTree _
     | ParseTree.LogMacroTree _
     | ParseTree.EnvMacroTree _ ->
       void

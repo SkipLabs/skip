@@ -272,6 +272,24 @@ exactly `mutable Iterator<T>` — not a subclass, not `readonly`, not a bare
 `Iterator<T>` — because the back end generates an `Iterator` subclass for it.
 Unlike `async`, generators work.
 
+### Class extensibility: `open`
+
+**`open`** is a contextual class modifier (valid only on a `base class`: `open
+base class ...`, or `mutable open base class ...`) that marks a `base class` as
+an open framework extension point that may have zero concrete subclasses in a
+given compilation unit or additional subclasses added by downstream code:
+
+- Pattern matches on an `open base class` are never exhausted by listing only
+  its currently known concrete children — a wildcard (`_`) or base-class arm
+  (`OpenBase _`) is required.
+- Matching against an `open base class` (or a closed parent whose children are
+  `open`) with zero concrete subclasses compiles cleanly without needing a
+  `Dummy*` subclass.
+- Because `open` is a contextual modifier (like `base`, `value`, and
+  `extension`), ordinary identifiers such as `Posix.open` or `IO.File::open`
+  remain unaffected. Using `open` on a final `class`, `value class`, `trait`,
+  function, method, constant, or type alias is a compile error.
+
 ## Annotations
 
 An annotation is `@name`, optionally with a single string argument,

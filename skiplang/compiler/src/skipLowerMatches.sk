@@ -944,17 +944,18 @@ mutable class MatchCompiler(
     compiledPats match {
     | List.Nil() ->
       defaultBranch match {
-      | None() ->
-        invariant_violation(
-          "Internal error: no default branch for empty list of patterns",
-        )
+      | None() -> OIU.make_void_statement(expr.pos)
       | Some(st) -> st
       }
     | _ ->
-      branches = compiledPats.map(cp ->
-        O.TypeSwitchBranch(pat_to_case_list(cp.i0), cp.i1)
-      );
-      O.TypeSwitch(expr, branches, defaultBranch)
+      branches = compiledPats
+        .map(cp -> O.TypeSwitchBranch(pat_to_case_list(cp.i0), cp.i1))
+        .filter(b -> !b.cases.isEmpty());
+      if (branches.isEmpty()) {
+        defaultBranch.default(OIU.make_void_statement(expr.pos))
+      } else {
+        O.TypeSwitch(expr, branches, defaultBranch)
+      }
     }
   }
 

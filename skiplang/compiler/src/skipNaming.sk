@@ -382,6 +382,14 @@ fun check_const_private_abstract(con: N.Const_def): void {
 }
 
 fun check_class_rules(cla: N.Class_def): void {
+  cla.open_ match {
+  | Some(pos) if (!(cla.kind is A.KBase())) ->
+    SkipError.error(
+      pos,
+      "The 'open' modifier can only be applied to a base class",
+    )
+  | _ -> void
+  };
   if (
     annotationsContainParam(
       cla.annotations,
@@ -1621,6 +1629,7 @@ fun class_def(
     depth => cd.depth,
     native_ => cd.native_,
     kind => cd.kind,
+    open_ => cd.open_,
     value => cd.value,
     data => cd.data,
     mutable_ => cd.mutable_,
@@ -4154,6 +4163,117 @@ fun expandForEachFunctionMacro(
   }
 }
 
+fun expandForEachConcreteChildMacro(
+  context: mutable SKStore.Context,
+  acc: mutable Acc,
+  env: Env,
+  pos: FileRange,
+  baseClass: A.Type_name,
+  child: N.Name,
+  childName: ?N.Name,
+  body: A.Expr,
+): N.Expr_ {
+  id = child.i1;
+
+  // Always report duplicate macro errors, even when Base has no concrete children.
+  maybeReportDuplicateMacro(env.macros, child);
+  childName match {
+  | Some(cn) ->
+    maybeReportDuplicateMacro(env.macros, cn);
+    if (cn.i1 == id) {
+      reportDuplicateMacro(cn.i0, cn.i1, child.i0)
+    }
+  | None() -> void
+  };
+
+  named_type = bind_named_type{
+    context,
+    fr => pos,
+    acc => acc.classAcc,
+    env,
+    tn => baseClass,
+    targs => Array[],
+    pattern => false,
+    in_expr => false,
+  };
+  cur = named_type;
+  loop {
+    cur match {
+    | N.Tnamed(N.NAlias _, (_, inner)) -> !cur = inner
+    | _ -> break void
+    }
+  };
+  baseName = cur match {
+  | N.Tapply(_, n, _) -> n
+  | _ ->
+    SkipError.error(
+      pos,
+      "#forEachConcreteChild expects a base class or class name",
+    )
+  };
+  baseCd = SkipInherit.getClass(context, baseName);
+  if (baseCd.kind == A.KTrait()) {
+    SkipError.error(pos, "Cannot use #forEachConcreteChild on a trait")
+  };
+  if (!baseCd.tparams.isEmpty()) {
+    SkipError.error(
+      pos,
+      "#forEachConcreteChild does not support generic base classes",
+    )
+  };
+
+  convertChild = (childCd: A.Class_def) -> {
+    macros = env.macros;
+    !macros = macros.add(
+      child,
+      TypeNameMacro{
+        pos => child.i0,
+        name => id,
+        value => A.Tclass(childCd.name),
+      },
+    );
+    childName match {
+    | Some(cn) ->
+      !macros = macros.add(
+        cn,
+        ExpressionMacro::createStringLiteralMacro(
+          cn.i0,
+          cn.i1,
+          childCd.name.i1,
+        ),
+      )
+    | None() -> void
+    };
+    expr(context, acc, env with {macros}, body)
+  };
+
+  concreteChildren = ChildMap.getChildren(
+    context,
+    ChildMap.childDir,
+    baseName.i1,
+  )
+    .toArray()
+    .filterMap(nameStr ->
+      GlobalEnv.getClass(context, nameStr) match {
+      | Some(
+        childCd,
+      ) if (childCd.kind == A.KClass() && childCd.tparams.isEmpty()) ->
+        Some(childCd)
+      | _ -> None()
+      }
+    )
+    .sortedBy(c ~> c.name.i1);
+
+  List::createFromItems(concreteChildren).reversed() match {
+  | List.Nil() -> N.Literal(SkipAst.VoidLiteral())
+  | List.Cons(hd, tl) ->
+    tl.foldl(
+      (result, c) -> (c.name.i0, N.Seq(convertChild(c), result)),
+      convertChild(hd),
+    ).i1
+  }
+}
+
 fun expr_(
   context: mutable SKStore.Context,
   acc: mutable Acc,
@@ -4475,6 +4595,17 @@ fun expr_(
       functionName,
       body,
     )
+  | A.ForEachConcreteChildMacro(baseClass, child, childName, body) ->
+    expandForEachConcreteChildMacro(
+      context,
+      acc,
+      env,
+      pos,
+      baseClass,
+      child,
+      childName,
+      body,
+    )
   }
 }
 
@@ -4626,7 +4757,7 @@ fun classname(
   name: A.Name,
   targs: Array<A.Type_>,
 ): N.Expr_ {
-  tn = A.Tclass(name);
+  tn = if (name.i1.startsWith("#")) A.Tmacro(name) else A.Tclass(name);
   named_type = bind_named_type{
     context,
     fr,

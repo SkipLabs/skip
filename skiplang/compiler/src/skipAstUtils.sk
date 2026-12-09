@@ -355,6 +355,9 @@ fun expr_<Tenv: frozen, Tacc>(
   | Ast.ForEachFunctionMacro(annotation, function, functionName, body) ->
     (!acc, !body) = k(f, env, acc, body);
     (acc, Ast.ForEachFunctionMacro(annotation, function, functionName, body))
+  | Ast.ForEachConcreteChildMacro(baseClass, child, childName, body) ->
+    (!acc, !body) = k(f, env, acc, body);
+    (acc, Ast.ForEachConcreteChildMacro(baseClass, child, childName, body))
   | x @ Ast.EnvMacro _ -> (acc, x)
   }
 }

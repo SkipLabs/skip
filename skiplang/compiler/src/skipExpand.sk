@@ -64,6 +64,14 @@ module alias A = SkipAst;
 module ChildMap;
 
 const childDirName: SKStore.DirName = SKStore.DirName::create("/childCache/");
+const childDir: SKStore.EHandle<
+  SKStore.SID,
+  SKStore.StringFile,
+> = SKStore.EHandle(
+  SKStore.SID::keyType,
+  SKStore.StringFile::type,
+  childDirName,
+);
 
 fun getChildren(
   context: mutable SKStore.Context,
@@ -1461,6 +1469,7 @@ fun merge_class(cd: A.Class_def, ext_cd: A.Class_def): A.Class_def {
       ],
     )
   };
+  not_set(ext_cd.open_);
   not_set(ext_cd.value);
   not_set(ext_cd.data);
   !ext_cd = ext_class_tparams(cd.tparams, ext_cd);
@@ -1899,7 +1908,11 @@ fun malias_expr_(
     ma = env.module_aliases[n];
     (_, new_str) = ma.mal_rhs_name;
     A.Cstr((cpos, new_str), tyl.map(cur1 -> malias_type(env, cur1)))
-  | A.Cstr(cn, tyl) -> A.Cstr(cn, tyl.map(cur1 -> malias_type(env, cur1)))
+  | A.Cstr(cn, tyl) ->
+    if (cn.i1.startsWith("#")) {
+      report_macro_usage(env, cn.i0)
+    };
+    A.Cstr(cn, tyl.map(cur1 -> malias_type(env, cur1)))
   | A.Call(e1, tyl, ep) ->
     A.Call(
       k(e1),
@@ -1973,6 +1986,14 @@ fun malias_expr_(
   | A.ForEachFunctionMacro(annotation, function, functionName, body) ->
     report_macro_usage(env, pos);
     A.ForEachFunctionMacro(annotation, function, functionName, k(body))
+  | A.ForEachConcreteChildMacro(baseClass, child, childName, body) ->
+    report_macro_usage(env, pos);
+    A.ForEachConcreteChildMacro(
+      maybe_malias_ty_name(env, baseClass),
+      child,
+      childName,
+      k(body),
+    )
   }
 }
 
@@ -2464,6 +2485,8 @@ fun ext_class_tparams_expr_(
     A.ForEachFieldMacro(field, fieldName, k(body))
   | A.ForEachFunctionMacro(annotation, function, functionName, body) ->
     A.ForEachFunctionMacro(annotation, function, functionName, k(body))
+  | A.ForEachConcreteChildMacro(baseClass, child, childName, body) ->
+    A.ForEachConcreteChildMacro(baseClass, child, childName, k(body))
   }
 }
 
@@ -2871,6 +2894,7 @@ fun class_def(
   extension = cd.extension;
   native_ = cd.native_;
   kind = cd.kind;
+  open_ = cd.open_;
   value = cd.value;
   data = cd.data;
   name = cd.name;
@@ -2906,6 +2930,7 @@ fun class_def(
     extension,
     native_,
     kind,
+    open_,
     value,
     data,
     name => name1,
@@ -3475,7 +3500,9 @@ fun expr_(
   | A.MacroVar(name) -> A.MacroVar(name)
   | A.Var(name) -> A.Var(var_name(context, env, name))
   | A.Cstr(name, tyl) ->
-    if (tyl.isEmpty() && is_const_cstr(context, env, pos, name)) {
+    if (name.i1.startsWith("#")) {
+      A.Cstr(name, tyl.map(cur1 -> type(context, env, cur1)))
+    } else if (tyl.isEmpty() && is_const_cstr(context, env, pos, name)) {
       A.Var(var_name(context, env, name))
     } else {
       A.Cstr(
@@ -3640,6 +3667,13 @@ fun expr_(
       annotation,
       function,
       functionName,
+      expr(context, env, body),
+    )
+  | A.ForEachConcreteChildMacro(baseClass, child, childName, body) ->
+    A.ForEachConcreteChildMacro(
+      type_name(context, env, baseClass),
+      child,
+      childName,
       expr(context, env, body),
     )
   | A.EnvMacro(varName) -> A.EnvMacro(varName)

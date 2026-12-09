@@ -674,6 +674,66 @@ class ReactiveIncrementalTests(unittest.TestCase):
         self.build([unrelated, src], ["-O0"])
         self.assertEqual(self.run_binary(), "ok:other,str:hi")
 
+    def test_foreach_concrete_child_and_open_incremental_update(self):
+        # Adding a subclass of an open base class must incrementally re-expand
+        # #forEachConcreteChild without recompiling unrelated units.
+        unrelated = self.write("unrelated.sk", 'fun tag(): String { "ok" }\n')
+        base = self.write(
+            "base.sk",
+            (
+                "open base class Ev {\n"
+                "  static fun label(): String;\n"
+                "}\n"
+                "class EvA() extends Ev {\n"
+                '  static fun label(): String { "A" }\n'
+                "}\n"
+            ),
+        )
+        main = self.write(
+            "main.sk",
+            (
+                "macro fun listEv(): String {\n"
+                "  out = mutable Vector<String>[];\n"
+                "  #forEachConcreteChild(Ev, #Child) {\n"
+                "    out.push(#Child::label())\n"
+                "  };\n"
+                '  out.join(",")\n'
+                "}\n"
+                "untracked fun main(): void {\n"
+                '  print_raw(tag() + ":" + listEv())\n'
+                "}\n"
+            ),
+        )
+        self.build([unrelated, base, main], ["-O0"])
+        self.assertEqual(self.run_binary(), "ok:A")
+
+        objs_dir = Path(str(self.binary) + ".objs")
+        before = {
+            p.name: p.stat().st_mtime_ns for p in objs_dir.glob("unrelated*.o")
+        }
+        self.assertEqual(len(before), 1)
+
+        self.write(
+            "base.sk",
+            (
+                "open base class Ev {\n"
+                "  static fun label(): String;\n"
+                "}\n"
+                "class EvA() extends Ev {\n"
+                '  static fun label(): String { "A" }\n'
+                "}\n"
+                "class EvB() extends Ev {\n"
+                '  static fun label(): String { "B" }\n'
+                "}\n"
+            ),
+        )
+        self.build([unrelated, base, main], ["-O0"])
+        self.assertEqual(self.run_binary(), "ok:A,B")
+        after = {
+            p.name: p.stat().st_mtime_ns for p in objs_dir.glob("unrelated*.o")
+        }
+        self.assertEqual(before, after)
+
 
 if __name__ == "__main__":
     unittest.main()
