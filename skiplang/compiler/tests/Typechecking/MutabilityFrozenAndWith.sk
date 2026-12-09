@@ -1,0 +1,129 @@
+// Mutability (`mutable`/`readonly`/immutable), `frozen` methods, receiver
+// mutability override widening, `with` updates across positional/named/mixed/
+// generic/inherited/mutable classes, and pure (`~>`) vs impure (`->`) closures.
+
+module Typechecking_MutabilityFrozenAndWith;
+
+// 1. Receiver mutability & override widening (`readonly` overriding `mutable`
+//    and overriding plain immutable `fun`).
+mutable base class MutBase(mutable x: Int) {
+  overridable mutable fun readViaMut(): Int {
+    this.x
+  }
+
+  overridable fun readViaChilled(): Int {
+    this.x
+  }
+
+  readonly fun readAlways(): Int {
+    this.x
+  }
+}
+
+mutable class MutChild extends MutBase {
+  // Widening: `readonly` overrides both `mutable` and unmodified methods.
+  readonly fun readViaMut(): Int {
+    this.x + 1
+  }
+
+  readonly fun readViaChilled(): Int {
+    this.x + 2
+  }
+
+  mutable fun setX(v: Int): void {
+    this.!x = v
+  }
+}
+
+// 2. `frozen fun` vs plain `fun` on generic holder with mutable payload.
+mutable class Cell(mutable v: Int)
+
+class Holder<+T>(item: T) {
+  fun plainTag(): String {
+    "plain"
+  }
+
+  frozen fun frozenTag(): String {
+    "frozen"
+  }
+}
+
+// 3. `with` updates on positional, named, mixed, generic, inherited, and nested
+//    lvalues (`!obj.a.b = v`, `arr![i] = v`, `vec![] = v`).
+base class ShapeBase(color: String)
+class Rect(w: Int, h: Int) extends ShapeBase
+class NamedCfg{host: String, port: Int}
+class MixedItem<+T>(id: Int){payload: T, tag: String}
+class OuterWrap(inner: NamedCfg)
+
+// 4. Pure (`~>`) vs impure (`->`) closures & subtyping (`~>` <: `->`).
+fun applyImpure(f: Int -> Int, x: Int): Int {
+  f(x)
+}
+
+fun storeFrozen<T: frozen>(x: T): T {
+  x
+}
+
+@exptest
+fun main(): void {
+  // Receiver mutability & override widening
+  mc = mutable MutChild(10);
+  mc.setX(15);
+  ro: readonly MutChild = mc;
+  chilled = MutChild(20);
+  print_string(
+    `mut:${mc.readViaMut()},${ro.readViaMut()},${ro.readViaChilled()},${chilled.readViaChilled()},${ro.readAlways()}`,
+  );
+
+  // `frozen fun` vs plain `fun`
+  mutHolder = Holder(mutable Cell(1));
+  frzHolder = Holder(42);
+  print_string(`frozen:${mutHolder.plainTag()},${frzHolder.frozenTag()}`);
+
+  // `with` updates
+  r = Rect(3, 4, "red");
+  r2 = r with {color => "blue", w => 10};
+  !r.h = 8;
+  cfg = NamedCfg{host => "a", port => 80};
+  cfg2 = cfg with {port => 443};
+  mi = MixedItem(1){payload => "v1", tag => "t1"};
+  mi2 = mi with {payload => "v2"};
+  ow = OuterWrap(NamedCfg{host => "h1", port => 80});
+  !ow.inner.port = 8080;
+  marr = mutable Array[10, 20, 30];
+  marr![1] = 99;
+  mvec = mutable Vector[1, 2];
+  mvec![0] = 10;
+  mvec.push(3);
+  print_string(
+    `with:${r.w}x${r.h}:${r.color}|${r2.w}x${r2.h}:${r2.color}|${cfg2.host}:${
+      cfg2.port
+    }|${mi2.id}:${mi2.payload}:${mi2.tag}|${ow.inner.port}|${marr[
+      1,
+    ]}|${mvec.size()}:${mvec[0]},${mvec[2]}`,
+  );
+
+  // Pure ~> vs impure -> closures
+  base = 5;
+  pureFn: Int ~> Int = storeFrozen(n ~> n + base);
+  impureFromPure = applyImpure(pureFn, 7);
+
+  acc = 0;
+  impureFn: Int -> Int = n -> {
+    !acc = acc + n;
+    acc
+  };
+  r1 = applyImpure(impureFn, 3);
+  r2i = applyImpure(impureFn, 4);
+
+  vec = mutable Vector<Int>[1];
+  pushFn = n -> {
+    vec.push(n);
+    vec.size()
+  };
+  sz = pushFn(2);
+  print_string(`closures:${impureFromPure},${r1},${r2i},${acc},${sz}`)
+}
+
+module end;
