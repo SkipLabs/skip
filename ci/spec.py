@@ -319,7 +319,10 @@ JOBS = {
         # with core count.
         "size": "xlarge",
         "submodules": True,
-        "env": {"SKIP_CAPACITY": "6G"},
+        "env": {
+            "SKIP_CAPACITY": "6G",
+            "SKARGO_ONE_SHOT": "1",
+        },
         "candidate_toolchain": True,
         "caches": ["skdb-bin"],
         "timeout_minutes": 30,
@@ -339,7 +342,10 @@ JOBS = {
         # xlarge (16 vCPU) so playwright runs 8 workers instead of 4.
         "size": "xlarge",
         "submodules": True,
-        "env": {"SKIP_CAPACITY": "6G"},
+        "env": {
+            "SKIP_CAPACITY": "6G",
+            "SKARGO_ONE_SHOT": "1",
+        },
         "candidate_toolchain": True,
         "caches": ["skdb-bin", "npm", "playwright"],
         "timeout_minutes": 30,
@@ -364,6 +370,7 @@ JOBS = {
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
+            "SKARGO_ONE_SHOT": "1",
         },
         "candidate_toolchain": True,
         "caches": ["npm", "native"],
@@ -403,6 +410,7 @@ JOBS = {
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
+            "SKARGO_ONE_SHOT": "1",
         },
         "caches": ["npm", "docker-so"],
         "timeout_minutes": 30,
@@ -425,6 +433,7 @@ JOBS = {
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
+            "SKARGO_ONE_SHOT": "1",
         },
         "candidate_toolchain": True,
         "caches": ["npm", "native"],
