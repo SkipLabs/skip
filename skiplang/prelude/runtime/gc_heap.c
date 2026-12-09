@@ -439,6 +439,17 @@ static void* sk_gc_sys_alloc(size_t bytes) {
 #endif
 }
 
+static void* sk_gc_sys_alloc_no_oom_gc(size_t bytes) {
+#ifdef SKIP32
+  sk_gc_oom_pause();
+  void* p = sk_gc_sys_alloc(bytes);
+  sk_gc_oom_resume();
+  return p;
+#else
+  return sk_gc_sys_alloc(bytes);
+#endif
+}
+
 static void sk_gc_sys_free(void* p, size_t bytes) {
 #ifdef SKIP64
   (void)bytes;
@@ -461,15 +472,9 @@ void SKIP_gc_pin(void* obj) {
     if (new_cap > SIZE_MAX / sizeof(void*)) {
       SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
     }
-#ifdef SKIP32
     // `obj` is not yet stored in the pin table, so pause OOM-triggered GC
     // while growing the overflow table.
-    sk_gc_oom_pause();
-#endif
-    void** next = (void**)sk_gc_sys_alloc(new_cap * sizeof(void*));
-#ifdef SKIP32
-    sk_gc_oom_resume();
-#endif
+    void** next = (void**)sk_gc_sys_alloc_no_oom_gc(new_cap * sizeof(void*));
     if (g_gc_heap.pin_extra != NULL) {
       memcpy(next, g_gc_heap.pin_extra, extra_idx * sizeof(void*));
       sk_gc_sys_free(g_gc_heap.pin_extra,
@@ -810,12 +815,27 @@ static void sk_gc_block_set_rebuild(size_t new_cap) {
   g_gc_heap.block_max_addr = bmax;
 }
 
-static void sk_gc_block_set_insert(sk_gc_block_t* blk) {
+static void sk_gc_block_set_ensure_capacity(void) {
   if (g_gc_heap.block_set == NULL ||
       (g_gc_heap.block_set_len + 1) * 10 >= g_gc_heap.block_set_cap * 7) {
     size_t nc =
         g_gc_heap.block_set_cap == 0 ? 256 : g_gc_heap.block_set_cap * 2;
     sk_gc_block_set_rebuild(nc);
+  }
+}
+
+static void sk_gc_block_set_insert(sk_gc_block_t* blk) {
+  if (g_gc_heap.block_set == NULL ||
+      (g_gc_heap.block_set_len + 1) * 10 >= g_gc_heap.block_set_cap * 7) {
+    size_t nc =
+        g_gc_heap.block_set_cap == 0 ? 256 : g_gc_heap.block_set_cap * 2;
+#ifdef SKIP32
+    sk_gc_oom_pause();
+    sk_gc_block_set_rebuild(nc);
+    sk_gc_oom_resume();
+#else
+    sk_gc_block_set_rebuild(nc);
+#endif
     return;
   }
   size_t mask = g_gc_heap.block_set_cap - 1;
@@ -904,11 +924,25 @@ static void sk_gc_large_set_rebuild(size_t new_cap) {
   g_gc_heap.large_max_addr = lmax;
 }
 
-static void sk_gc_large_set_insert(sk_gc_large_t* lg) {
+static void sk_gc_large_set_ensure_capacity(void) {
   if (g_gc_heap.large_set == NULL ||
       (g_gc_heap.large_set_len + 1) * 10 >= g_gc_heap.large_set_cap * 7) {
     size_t nc = g_gc_heap.large_set_cap == 0 ? 64 : g_gc_heap.large_set_cap * 2;
     sk_gc_large_set_rebuild(nc);
+  }
+}
+
+static void sk_gc_large_set_insert(sk_gc_large_t* lg) {
+  if (g_gc_heap.large_set == NULL ||
+      (g_gc_heap.large_set_len + 1) * 10 >= g_gc_heap.large_set_cap * 7) {
+    size_t nc = g_gc_heap.large_set_cap == 0 ? 64 : g_gc_heap.large_set_cap * 2;
+#ifdef SKIP32
+    sk_gc_oom_pause();
+    sk_gc_large_set_rebuild(nc);
+    sk_gc_oom_resume();
+#else
+    sk_gc_large_set_rebuild(nc);
+#endif
     return;
   }
   size_t mask = g_gc_heap.large_set_cap - 1;
@@ -999,7 +1033,8 @@ static int sk_gc_remset_contains(const void* owner) {
 #endif
 
 static void sk_gc_remset_rebuild(size_t new_cap) {
-  uintptr_t* nt = (uintptr_t*)sk_gc_sys_alloc(new_cap * sizeof(uintptr_t));
+  uintptr_t* nt =
+      (uintptr_t*)sk_gc_sys_alloc_no_oom_gc(new_cap * sizeof(uintptr_t));
   memset(nt, 0, new_cap * sizeof(uintptr_t));
   size_t mask = new_cap - 1;
   for (size_t i = 0; i < g_gc_heap.remset_list_len; i++) {
@@ -1044,7 +1079,7 @@ static void sk_gc_remset_insert(void* owner) {
     size_t ncap =
         g_gc_heap.remset_list_cap == 0 ? 128 : g_gc_heap.remset_list_cap * 2;
     g_gc_heap.remset_overflow = 1;
-    void** nl = (void**)sk_gc_sys_alloc(ncap * sizeof(void*));
+    void** nl = (void**)sk_gc_sys_alloc_no_oom_gc(ncap * sizeof(void*));
     if (g_gc_heap.remset_list != NULL) {
       memcpy(nl, g_gc_heap.remset_list,
              g_gc_heap.remset_list_len * sizeof(void*));
@@ -3056,6 +3091,9 @@ void SKIP_gc_collect(void) {
 
 static sk_gc_block_t* sk_gc_obtain_fresh_block_gen(uint8_t kind, int is_young,
                                                    uint32_t rid) {
+  // Ensure block_set can hold the new block BEFORE allocating or linking it so
+  // any SKIP32 OOM-triggered major GC runs before `blk` exists.
+  sk_gc_block_set_ensure_capacity();
   sk_gc_block_t* blk;
   if (g_gc_heap.empty_blocks != NULL) {
     blk = g_gc_heap.empty_blocks;
@@ -3161,13 +3199,17 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
   }
 
   // Large object (> 8 KiB): allocated directly, starts in YOUNG generation.
+  // Ensure large_set can hold the new entry BEFORE allocating `lg` so any
+  // SKIP32 OOM-triggered major GC runs before `lg` exists, and update byte
+  // counters only after allocation succeeds.
+  sk_gc_large_set_ensure_capacity();
+  sk_gc_large_t* lg =
+      (sk_gc_large_t*)sk_gc_sys_alloc(sizeof(sk_gc_large_t) + alloc_sz);
   g_gc_heap.young_bytes += alloc_sz;
   g_gc_heap.cur_large_bytes += alloc_sz;
   if (g_gc_heap.cur_large_bytes > g_gc_heap.peak_large_bytes) {
     g_gc_heap.peak_large_bytes = g_gc_heap.cur_large_bytes;
   }
-  sk_gc_large_t* lg =
-      (sk_gc_large_t*)sk_gc_sys_alloc(sizeof(sk_gc_large_t) + alloc_sz);
   lg->kind = kind;
   lg->gen = SK_GC_GEN_YOUNG;
   lg->marked = 0;

@@ -227,13 +227,9 @@ int test_w2_fresh_block_reentrant_oom(void) {
   bump_pointer = (unsigned char*)cur;
   heap_end = (unsigned char*)(cur + SK32_SEG_SIZE);
 
-  uint64_t m0 = SKIP_gc_major_collections();
   sk_gc_block_t* blk = sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
-  int not_in_set = (sk_gc_find_block((char*)blk + SK_GC_DATA_START) == NULL);
-  int major_ran = (SKIP_gc_major_collections() > m0);
-  // PINNED BUG: re-entrant OOM GC freed `blk` and returned it outside
-  // block_set.
-  return (blk != NULL && not_in_set && major_ran) ? 0 : 1;
+  int in_set = (sk_gc_find_block((char*)blk + SK_GC_DATA_START) == blk);
+  return (blk != NULL && in_set) ? 0 : 1;
 }
 
 // W3: sk_gc_alloc_slow (large) must not return a freed large object on OOM GC.
@@ -261,16 +257,15 @@ int test_w3_large_alloc_reentrant_oom(void) {
   bump_pointer = (unsigned char*)cur;
   heap_end = (unsigned char*)(cur + SK32_SEG_SIZE);
 
-  uint64_t m0 = SKIP_gc_major_collections();
-  char* dangling = alloc_large_bytes(40000, 0x77);
-  int not_in_set = (sk_gc_find_large_obj(dangling) == NULL);
-  int major_ran = (SKIP_gc_major_collections() > m0);
-  // PINNED BUG: re-entrant OOM GC freed the brand-new unrooted large object.
-  return (dangling != NULL && not_in_set && major_ran) ? 0 : 1;
+  char* fresh = alloc_large_bytes(40000, 0x77);
+  int in_set = (sk_gc_find_large_obj(fresh) != NULL);
+  return (fresh != NULL && in_set && fresh[0] == 0x77) ? 0 : 1;
 }
 
 // W4: SKIP_gc_write_barrier must not trigger re-entrant Major GC.
-int test_w4_write_barrier_no_reentrant_gc(void) {
+static uint64_t g_w4_major_before = 0;
+
+void test_w4_write_barrier_no_reentrant_gc(void) {
   init_wasm_heap(14 * 1024 * 1024);
   SKIP_gc_enable();
   g_gc_heap.min_nursery_budget = 64 * 1024 * 1024;
@@ -315,13 +310,17 @@ int test_w4_write_barrier_no_reentrant_gc(void) {
   bump_pointer = (unsigned char*)bp;
   heap_end = (unsigned char*)bp;
 
-  uint64_t m0 = SKIP_gc_major_collections();
+  g_w4_major_before = SKIP_gc_major_collections();
   cur->b = Y;
   SKIP_gc_write_barrier(cur, Y);
-  uint64_t m1 = SKIP_gc_major_collections();
-  SKIP_gc_pop_frame(&frame.hdr);
-  // PINNED BUG: write barrier ran Major GC re-entrantly.
-  return (m1 == m0 + 1 && g_gc_heap.remset_list_len == 1) ? 0 : 1;
+}
+
+int test_w4_write_barrier_check(void) {
+  SKIP_gc_restore_frame(NULL);
+  return (SKIP_gc_major_collections() == g_w4_major_before &&
+          g_gc_heap.remset_overflow == 1 && g_gc_heap.oom_pause_depth == 0)
+             ? 0
+             : 1;
 }
 
 // W5: Mid-intern OOM must not leave live GC objects with corrupted vtables.

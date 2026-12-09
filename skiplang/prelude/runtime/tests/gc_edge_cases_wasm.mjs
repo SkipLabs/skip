@@ -25,13 +25,27 @@ for (const fn of [
   "test_w1_quarantine_isolation",
   "test_w2_fresh_block_reentrant_oom",
   "test_w3_large_alloc_reentrant_oom",
-  "test_w4_write_barrier_no_reentrant_gc",
   "test_w6_single_major_gc_on_oom",
   "test_w7_runWithGc_region_reclaim",
   "test_w9_copy_roots_inflight_obj",
 ]) {
   const exp = freshInstance();
   assert.equal(exp[fn](), 0, `${fn} failed`);
+}
+
+// W4: write barrier must not trigger re-entrant Major GC (throws OOM with
+// remset_overflow = 1 when memory is exhausted).
+{
+  const exp = freshInstance();
+  let threwOom = false;
+  try {
+    exp.test_w4_write_barrier_no_reentrant_gc();
+  } catch (e) {
+    if (e instanceof SimulatedOomError) threwOom = true;
+    else throw e;
+  }
+  assert.equal(threwOom, true, "W4 expected OOM without re-entrant GC");
+  assert.equal(exp.test_w4_write_barrier_check(), 0, "W4 check failed");
 }
 
 // W5: mid-intern OOM

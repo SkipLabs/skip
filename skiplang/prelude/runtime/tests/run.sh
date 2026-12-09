@@ -216,6 +216,7 @@ clang --target=wasm32 -DSKIP32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin 
   --export=test_w2_fresh_block_reentrant_oom \
   --export=test_w3_large_alloc_reentrant_oom \
   --export=test_w4_write_barrier_no_reentrant_gc \
+  --export=test_w4_write_barrier_check \
   --export=test_w5_intern_oom_trigger \
   --export=test_w5_intern_oom_check \
   --export=test_w6_single_major_gc_on_oom \
