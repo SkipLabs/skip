@@ -1077,7 +1077,19 @@ private fun peepholeCallMethod(
       // We're not allowed to devirtualize this.
       peep
     } else {
-      SuperpositionMap<FunSuperpositionID>::maybeMake(superpositionMap) match {
+      // `allMethodImplementations` constructs each callee superposition from
+      // the concrete subclass's `sc.superposition`, which differs across
+      // subclasses with different class type parameters even when they all
+      // inherit the exact same single-superposition host implementation `mf`.
+      // When `mf` has only one superposition, every caller maps to it directly.
+      maybeSmap = if (mf.superpositions.size() == 1) {
+        Some(
+          SimpleSuperpositionMap(mf.superpositions.values().next().fromSome()),
+        )
+      } else {
+        SuperpositionMap<FunSuperpositionID>::maybeMake(superpositionMap)
+      };
+      maybeSmap match {
       | None() ->
         // Different runtime types end up calling the same function, but
         // with different Tparams in the superposition. So give up on
