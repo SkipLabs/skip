@@ -1160,7 +1160,7 @@ cmd_ui() { # [--start] [interval]
         fi
     fi
     printf '\033[?1049h\033[?25l' # alternate screen, hide cursor
-    trap '[ -n "$UI_OWNED_BOT_PID" ] && ui_stop_bot || true; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
+    trap 'if [ -n "$UI_OWNED_BOT_PID" ]; then ui_stop_bot || true; fi; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
     trap 'printf "\033[?25h\033[?1049l"' EXIT
     tui_draw_loading "$interval"
     local key d rc skip_fetch=0
@@ -1176,7 +1176,9 @@ cmd_ui() { # [--start] [interval]
         tui_dispatch_key "$key" || rc=$?
         case "$rc" in
             1)
-                [ -n "$UI_OWNED_BOT_PID" ] && ui_stop_bot || true
+                if [ -n "$UI_OWNED_BOT_PID" ]; then
+                    ui_stop_bot || true
+                fi
                 break
                 ;;
             2)
