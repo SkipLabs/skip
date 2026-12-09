@@ -13,11 +13,11 @@ module SKStore;
 
 base class Postponable
 
-base class UPostponable extends Postponable {
+open base class UPostponable extends Postponable {
   fun perform(context: mutable Context): void;
 }
 
-base class FPostponable(created: Tick) extends Postponable {
+open base class FPostponable(created: Tick) extends Postponable {
   protected fun perform(context: Context): void;
 
   fun check(context: Context, forkStart: ?Tick): ?(() ~> void) {
@@ -4490,20 +4490,6 @@ fun removeFork(name: String, isSync: Bool = false): void {
 
 fun forkExists(name: String): Bool {
   gUnsafeContextsGet().forks.containsKey(name)
-}
-
-// Allow to match with UPostponable
-class DummyUPostponable() extends UPostponable {
-  fun perform(_context: mutable Context): void {
-    invariant_violation("dummy")
-  }
-}
-
-// Allow to match with FPostponable
-class DummyFPostponable extends FPostponable {
-  protected fun perform(_context: readonly Context): void {
-    invariant_violation("dummy")
-  }
 }
 
 module end;
