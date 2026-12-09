@@ -198,8 +198,7 @@ static void test_region_old_large_accounting(void) {
 
   size_t live_after = SKIP_gc_live_bytes();
   (void)r0_keep;
-  // PINNED BUG: old_live_bytes was clamped to 0 despite 1 MiB live in Region 0.
-  assert(live_after == 0);
+  assert(live_after >= 1024 * 1024 && live_after == live_before);
 }
 
 // 5. Region evacuation never triggers Major GC when old_bytes_since_major

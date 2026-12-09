@@ -3506,8 +3506,6 @@ static void sk_gc_region_free_detached(sk_gc_region_t* reg) {
         if (next_lg != NULL) next_lg->prev = lg->prev;
         if (lg->gen == SK_GC_GEN_YOUNG) {
           freed_young_bytes += lg->payload_size;
-        } else {
-          reg->old_bytes += lg->payload_size;
         }
         if (g_gc_heap.cur_large_bytes >= lg->payload_size) {
           g_gc_heap.cur_large_bytes -= lg->payload_size;
