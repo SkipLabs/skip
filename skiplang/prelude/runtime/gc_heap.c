@@ -3534,20 +3534,23 @@ static void sk_gc_region_free_detached(sk_gc_region_t* reg) {
   } else {
     g_gc_heap.young_bytes = 0;
   }
-  if (g_gc_heap.old_live_bytes > reg->old_bytes) {
-    g_gc_heap.old_live_bytes -= reg->old_bytes;
+  size_t freed_old_bytes = reg->old_bytes;
+  if (g_gc_heap.old_live_bytes > freed_old_bytes) {
+    g_gc_heap.old_live_bytes -= freed_old_bytes;
   } else {
     g_gc_heap.old_live_bytes = 0;
   }
-  if (g_gc_heap.old_bytes_since_major > reg->old_bytes) {
-    g_gc_heap.old_bytes_since_major -= reg->old_bytes;
+  if (g_gc_heap.old_bytes_since_major > freed_old_bytes) {
+    g_gc_heap.old_bytes_since_major -= freed_old_bytes;
   } else {
     g_gc_heap.old_bytes_since_major = 0;
   }
   reg->old_bytes = 0;
 
-  // Keep major_threshold calibrated to actual surviving old_live_bytes.
-  {
+  // Lower major_threshold when detached OLD bytes are freed; never raise it
+  // above the threshold set by the last major GC (otherwise newly evacuated
+  // bytes added to old_live_bytes would chase major_threshold upward forever).
+  if (freed_old_bytes > 0) {
     size_t half_live = g_gc_heap.old_live_bytes / 2;
     size_t next_thresh = (g_gc_heap.major_ratio_num > 0 &&
                           half_live > SIZE_MAX / g_gc_heap.major_ratio_num)
@@ -3559,7 +3562,9 @@ static void sk_gc_region_free_detached(sk_gc_region_t* reg) {
     if (next_thresh < g_gc_heap.major_min_threshold) {
       next_thresh = g_gc_heap.major_min_threshold;
     }
-    g_gc_heap.major_threshold = next_thresh;
+    if (next_thresh < g_gc_heap.major_threshold) {
+      g_gc_heap.major_threshold = next_thresh;
+    }
   }
 
   if (g_gc_heap.block_set_cap > 256 &&
@@ -3838,6 +3843,35 @@ static void* sk_gc_region_evacuate_root(void* root, uint32_t src_rid,
   return root;
 }
 
+static void sk_gc_collect_with_roots(void** roots, uint32_t count) {
+#ifdef SKIP64
+  if (sk_gc_stack_top == NULL) {
+    SKIP_gc_collect();
+    return;
+  }
+#endif
+  if (count == 0) {
+    SKIP_gc_collect();
+    return;
+  }
+  uint32_t chunk = count > 16 ? 16 : count;
+  struct {
+    sk_gc_frame_t* prev;
+    uint32_t count;
+    uint32_t reserved;
+    void* roots[16];
+  } frame;
+  frame.reserved = 0;
+  for (uint32_t i = 0; i < chunk; i++) frame.roots[i] = roots[i];
+  SKIP_gc_push_frame((sk_gc_frame_t*)&frame, chunk);
+  if (count > chunk) {
+    sk_gc_collect_with_roots(roots + chunk, count - chunk);
+  } else {
+    SKIP_gc_collect();
+  }
+  SKIP_gc_pop_frame((sk_gc_frame_t*)&frame);
+}
+
 static void sk_gc_region_exit_common(void* saved, void** roots, uint32_t count,
                                      size_t min_evac_blocks,
                                      int trigger_major_on_root_fallback) {
@@ -3867,6 +3901,7 @@ static void sk_gc_region_exit_common(void* saved, void** roots, uint32_t count,
   sk_gc_region_t* reg = &g_gc_heap.region_stack[target_depth];
   sk_gc_region_t* parent = &g_gc_heap.region_stack[target_depth - 1];
   int fell_back = 0;
+  size_t evac_bytes = 0;
   if (reg->block_count == 0 && reg->large_count == 0) {
     // Nothing allocated inside this region: O(1) no-op.
   } else if (reg->escaped || g_gc_heap.pin_all_depth > 0 ||
@@ -3876,7 +3911,6 @@ static void sk_gc_region_exit_common(void* saved, void** roots, uint32_t count,
     sk_gc_region_merge_into(reg, parent);
     fell_back = 1;
   } else {
-    size_t evac_bytes = 0;
     if (count > 0) {
       // Mark destructive forwarding in progress so a mid-evacuation Wasm32 OOM
       // cannot silently resume on half-forwarded region objects.
@@ -3891,9 +3925,12 @@ static void sk_gc_region_exit_common(void* saved, void** roots, uint32_t count,
   g_gc_heap.region_depth = target_depth - 1;
   sk_gc_region_restore_parent_cursors(parent);
   sk_gc_in_collect = 0;
-  if (trigger_major_on_root_fallback && fell_back &&
-      g_gc_heap.region_depth == 0 &&
-      sk_gc_allocated_bytes() >= 32 * 1024 * 1024) {
+  if (evac_bytes > 0 &&
+      g_gc_heap.old_bytes_since_major >= g_gc_heap.major_threshold) {
+    sk_gc_collect_with_roots(roots, count);
+  } else if (trigger_major_on_root_fallback && fell_back &&
+             g_gc_heap.region_depth == 0 &&
+             sk_gc_allocated_bytes() >= 32 * 1024 * 1024) {
     SKIP_gc_collect();
   }
 }
@@ -3960,6 +3997,10 @@ static int sk_gc_region_collect_with_value(void* saved, void* root_val,
   sk_gc_region_free_detached(&old_reg);
   g_gc_heap.old_bytes_since_major += evac_bytes;
   sk_gc_in_collect = 0;
+  if (evac_bytes > 0 &&
+      g_gc_heap.old_bytes_since_major >= g_gc_heap.major_threshold) {
+    sk_gc_collect_with_roots(&res, 1);
+  }
   *out = res;
   return 1;
 }

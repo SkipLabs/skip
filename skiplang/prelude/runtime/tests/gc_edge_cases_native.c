@@ -223,8 +223,7 @@ static void test_region_evac_triggers_major_gc(void) {
     (void)res;
   }
   uint64_t majors = SKIP_gc_major_collections() - major0;
-  // PINNED BUG: 0 major GCs ran despite > 3.8 MiB of dead OLD blocks.
-  assert(majors == 0 && g_gc_heap.old_bytes_since_major >= 3 * 1024 * 1024);
+  assert(majors >= 1 && g_gc_heap.old_bytes_since_major < 1024 * 1024);
 }
 
 // 6. 32-bit next_region_id wraparound collides with an open ancestor region.
