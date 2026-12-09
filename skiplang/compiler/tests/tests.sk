@@ -498,6 +498,238 @@ private fun boundsPassEliminatesCheck(): void {
   T.expectTrue(removed.success(), removed.stderr);
 }
 
+// IR check for `tests/Native/BoundsSignedNonneg.sk` (whose runtime behavior
+// is exercised by the `@exptest` itself): signed non-negativity guards
+// (`i >= 0`, `0 <= i`, `!(i < 0)`, `i > -1`, `i == 0`, etc.) combined with
+// `i < arr.size()` must eliminate `throwOutOfBounds` in the sequential
+// optimizer with `--verify`, while unsound guards (`i >= -1`, `i > Int::min`,
+// `i <= arr.size()`, `i + 1 < arr.size()`, `||`, wrong array) must keep it.
+private fun boundsSignedNonnegElimination(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  output = dir + "/out.ll";
+  try {
+    compiled = System.subprocess(
+      kSkcDispatch.concat(
+        Array[
+          "skc",
+          "--no-incremental-backend",
+          "--verify",
+          "-O0",
+          "--emit=llvm-ir",
+          "--export-function-as",
+          "Native_BoundsSignedNonneg.main=skip_main",
+          "-o",
+          output,
+          "tests/Native/BoundsSignedNonneg.sk",
+        ],
+      ),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), compiled.stderr);
+    ir = FileSystem.readTextFile(output);
+
+    eliminated = Array[
+      "sktest_bounds_ge_zero",
+      "sktest_bounds_zero_le",
+      "sktest_bounds_not_lt_zero",
+      "sktest_bounds_gt_neg_one",
+      "sktest_bounds_reversed_and",
+      "sktest_bounds_nested_if",
+      "sktest_bounds_ge_pos_const",
+      "sktest_bounds_eq_zero",
+      "sktest_bounds_while_signed",
+    ];
+    for (sym in eliminated) {
+      instrs = extractLLVMFunctionInstrs(ir, sym);
+      T.expectTrue(
+        !instrs.any(l -> l.contains("throwOutOfBounds")),
+        `expected bounds check eliminated in @${sym}, got:\n${instrs.join(
+          "\n",
+        )}`,
+      )
+    };
+
+    retained = Array[
+      "sktest_bounds_keep_ge_neg_one",
+      "sktest_bounds_keep_gt_int_min",
+      "sktest_bounds_keep_le_size",
+      "sktest_bounds_keep_add_one",
+      "sktest_bounds_keep_off_by_one",
+      "sktest_bounds_keep_or_join",
+      "sktest_bounds_keep_other_array",
+    ];
+    for (sym in retained) {
+      instrs = extractLLVMFunctionInstrs(ir, sym);
+      T.expectTrue(
+        instrs.any(l -> l.contains("throwOutOfBounds")),
+        `expected bounds check retained in @${sym}, got:\n${instrs.join("\n")}`,
+      )
+    }
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    throw exn
+  };
+  T.expectTrue(
+    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+  );
+}
+
+// IR check for `tests/Native/ControlBoolBranch.sk` (whose runtime behavior is
+// exercised by the `@exptest` itself): dominating boolean branch propagation,
+// same-target bool-arg `If` collapse, and `!!x -> x` peephole must simplify
+// redundant branches at `-O0` (before LLVM) with `--verify`, while keeping
+// non-dominated join-point and loop-varying branches intact.
+private fun controlDominatingBoolBranch(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  output = dir + "/out.ll";
+  try {
+    compiled = System.subprocess(
+      kSkcDispatch.concat(
+        Array[
+          "skc",
+          "--no-incremental-backend",
+          "--verify",
+          "-O0",
+          "--emit=llvm-ir",
+          "--export-function-as",
+          "Native_ControlBoolBranch.main=skip_main",
+          "-o",
+          output,
+          "tests/Native/ControlBoolBranch.sk",
+        ],
+      ),
+    ).fromSuccess();
+    T.expectTrue(compiled.success(), compiled.stderr);
+    ir = FileSystem.readTextFile(output);
+
+    countCondBranches = (instrs: Array<String>) ->
+      instrs.filter(l -> l.startsWith("br i1 ")).collect(Array).size();
+
+    for (sym in Array[
+      "sktest_ctrl_redundant_expr",
+      "sktest_ctrl_double_not",
+      "sktest_ctrl_or_false",
+      "sktest_ctrl_and_true",
+      "sktest_ctrl_same_val_tautology",
+    ]) {
+      instrs = extractLLVMFunctionInstrs(ir, sym);
+      T.expectEq(
+        countCondBranches(instrs),
+        0,
+        `expected 0 conditional branches in @${sym}, got:\n${instrs.join(
+          "\n",
+        )}`,
+      )
+    };
+
+    doubleNotInstrs = extractLLVMFunctionInstrs(ir, "sktest_ctrl_double_not");
+    T.expectFalse(
+      doubleNotInstrs.any(l -> l.contains("icmp")),
+      `expected no icmp in @sktest_ctrl_double_not, got:\n${doubleNotInstrs.join(
+        "\n",
+      )}`,
+    );
+
+    tautInstrs = extractLLVMFunctionInstrs(
+      ir,
+      "sktest_ctrl_same_val_tautology",
+    );
+    T.expectTrue(
+      tautInstrs.any(l -> l == "ret i1 1" || l == "ret i1 true"),
+      `expected constant true return in @sktest_ctrl_same_val_tautology, got:\n${tautInstrs.join(
+        "\n",
+      )}`,
+    );
+
+    for (sym in Array["sktest_ctrl_nested_if", "sktest_ctrl_nested_not"]) {
+      instrs = extractLLVMFunctionInstrs(ir, sym);
+      T.expectEq(
+        countCondBranches(instrs),
+        1,
+        `expected 1 conditional branch in @${sym}, got:\n${instrs.join("\n")}`,
+      )
+    };
+
+    diamondInstrs = extractLLVMFunctionInstrs(
+      ir,
+      "sktest_ctrl_dominated_after_diamond",
+    );
+    T.expectEq(
+      countCondBranches(diamondInstrs),
+      2,
+      `expected 2 conditional branches in @sktest_ctrl_dominated_after_diamond, got:\n${diamondInstrs.join(
+        "\n",
+      )}`,
+    );
+    T.expectFalse(
+      diamondInstrs.any(l -> l.contains("99")),
+      `expected dead branch value 99 eliminated in @sktest_ctrl_dominated_after_diamond, got:\n${diamondInstrs.join(
+        "\n",
+      )}`,
+    );
+
+    loopGuardInstrs = extractLLVMFunctionInstrs(
+      ir,
+      "sktest_ctrl_loop_invariant_guard",
+    );
+    T.expectEq(
+      countCondBranches(loopGuardInstrs),
+      2,
+      `expected 2 conditional branches in @sktest_ctrl_loop_invariant_guard, got:\n${loopGuardInstrs.join(
+        "\n",
+      )}`,
+    );
+    T.expectFalse(
+      loopGuardInstrs.any(l -> l.contains("999")),
+      `expected dead branch value 999 eliminated in @sktest_ctrl_loop_invariant_guard, got:\n${loopGuardInstrs.join(
+        "\n",
+      )}`,
+    );
+
+    // Soundness: triangle join must retain both branches on `b`.
+    triInstrs = extractLLVMFunctionInstrs(ir, "sktest_ctrl_triangle_join");
+    T.expectEq(
+      countCondBranches(triInstrs),
+      2,
+      `expected 2 conditional branches in @sktest_ctrl_triangle_join, got:\n${triInstrs.join(
+        "\n",
+      )}`,
+    );
+
+    // Loop-varying flag: outer branch in loop remains (2 branches total:
+    // loop condition + outer `if (flag)`), while inner redundant arms (100/200)
+    // are eliminated.
+    loopVarInstrs = extractLLVMFunctionInstrs(
+      ir,
+      "sktest_ctrl_loop_changing_bool",
+    );
+    T.expectEq(
+      countCondBranches(loopVarInstrs),
+      2,
+      `expected 2 conditional branches in @sktest_ctrl_loop_changing_bool, got:\n${loopVarInstrs.join(
+        "\n",
+      )}`,
+    );
+    T.expectFalse(
+      loopVarInstrs.any(l -> l.contains("100") || l.contains("200")),
+      `expected dead inner arm constants 100/200 eliminated in @sktest_ctrl_loop_changing_bool, got:\n${loopVarInstrs.join(
+        "\n",
+      )}`,
+    )
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    throw exn
+  };
+  T.expectTrue(
+    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+  );
+}
+
 // End-to-end validation of `--local-gc` at both -O0 and -O2 under
 // `SK_GC_STRESS=1` (aggressive 64 KiB threshold + 0xDE poisoning of dead
 // slots/blocks): exercises cyclic mutable-of-mutable graphs, NOSCAN strings
@@ -2207,6 +2439,14 @@ untracked fun main(): void {
       T.Test{
         name => "bounds_pass_eliminates_check",
         func => () ~> boundsPassEliminatesCheck(),
+      },
+      T.Test{
+        name => "bounds_signed_nonneg_elimination",
+        func => () ~> boundsSignedNonnegElimination(),
+      },
+      T.Test{
+        name => "control_dominating_bool_branch",
+        func => () ~> controlDominatingBoolBranch(),
       },
       T.Test{
         name => "local_gc_cycles_and_exceptions",

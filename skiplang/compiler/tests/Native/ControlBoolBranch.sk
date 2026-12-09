@@ -1,0 +1,138 @@
+module Native_ControlBoolBranch;
+
+// Positive cases: dominating boolean branch facts, same-target bool-arg `If`
+// collapse, and double-negation peephole simplify redundant branches at -O0.
+
+@export("sktest_ctrl_redundant_expr")
+fun redundantExpr(b: Bool): Bool {
+  (!(!b) == true) && (b || false) || (b && false)
+}
+
+@export("sktest_ctrl_double_not")
+fun doubleNot(b: Bool): Bool {
+  !(!b)
+}
+
+@export("sktest_ctrl_or_false")
+fun orFalse(b: Bool): Bool {
+  b || false
+}
+
+@export("sktest_ctrl_and_true")
+fun andTrue(b: Bool): Bool {
+  b && true
+}
+
+@export("sktest_ctrl_same_val_tautology")
+fun sameValTautology(b: Bool): Bool {
+  if (b) b else !b
+}
+
+@export("sktest_ctrl_nested_if")
+fun nestedIf(b: Bool): Int {
+  if (b) {
+    if (b) 1 else 2
+  } else {
+    if (b) 3 else 4
+  }
+}
+
+@export("sktest_ctrl_nested_not")
+fun nestedNot(b: Bool): Int {
+  if (!b) {
+    if (b) 10 else 20
+  } else {
+    if (!b) 30 else 40
+  }
+}
+
+@export("sktest_ctrl_dominated_after_diamond")
+fun dominatedAfterDiamond(b: Bool, c: Bool): Int {
+  if (b) {
+    x = if (c) 1 else 2;
+    x + (if (b) 10 else 99)
+  } else {
+    0
+  }
+}
+
+@export("sktest_ctrl_loop_invariant_guard")
+fun loopInvariantGuard(b: Bool, n: Int): Int {
+  if (b) {
+    s = 0;
+    i = 0;
+    while (i < n) {
+      !s = s + (if (b) 1 else 999);
+      !i = i + 1
+    };
+    s
+  } else {
+    -1
+  }
+}
+
+// Soundness cases: join points and loop-varying booleans must NOT assume a
+// fixed boolean value.
+
+@no_inline
+fun opaqueId(x: Int): Int {
+  x
+}
+
+@export("sktest_ctrl_triangle_join")
+fun triangleJoin(b: Bool): Int {
+  x = 0;
+  if (b) {
+    !x = opaqueId(1)
+  };
+  // Opaque call keeps `join` as a real join block reachable from both arms:
+  // `b0` immediately dominates `join` and has a unique false edge to it, so
+  // naive dominator-child propagation would miscompile `b == true` to 21.
+  y = opaqueId(x);
+  if (b) y + 10 else y + 20
+}
+
+@export("sktest_ctrl_loop_changing_bool")
+fun loopChangingBool(n: Int): Int {
+  flag = true;
+  acc = 0;
+  i = 0;
+  while (i < n) {
+    !acc =
+      acc + (if (flag) (if (flag) 1 else 100) else (if (flag) 200 else 10));
+    !flag = !flag;
+    !i = i + 1
+  };
+  acc
+}
+
+@exptest
+fun main(): void {
+  ok =
+    redundantExpr(true) == true &&
+    redundantExpr(false) == false &&
+    doubleNot(true) == true &&
+    doubleNot(false) == false &&
+    orFalse(true) == true &&
+    orFalse(false) == false &&
+    andTrue(true) == true &&
+    andTrue(false) == false &&
+    sameValTautology(true) == true &&
+    sameValTautology(false) == true &&
+    nestedIf(true) == 1 &&
+    nestedIf(false) == 4 &&
+    nestedNot(true) == 40 &&
+    nestedNot(false) == 20 &&
+    dominatedAfterDiamond(true, true) == 11 &&
+    dominatedAfterDiamond(true, false) == 12 &&
+    dominatedAfterDiamond(false, true) == 0 &&
+    dominatedAfterDiamond(false, false) == 0 &&
+    loopInvariantGuard(true, 5) == 5 &&
+    loopInvariantGuard(false, 5) == -1 &&
+    triangleJoin(true) == 11 &&
+    triangleJoin(false) == 20 &&
+    loopChangingBool(5) == 23;
+  print_raw(if (ok) "pass" else "fail")
+}
+
+module end;

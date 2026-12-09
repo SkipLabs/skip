@@ -1,0 +1,148 @@
+module Native_BoundsSignedNonneg;
+
+// Positive cases: signed non-negativity + upper bound prove `i.ult(arr.size())`,
+// so BoundsCheckElimination must remove `throwOutOfBounds` from every function.
+
+@export("sktest_bounds_ge_zero")
+fun geZero(arr: Array<Int>, i: Int): Int {
+  if (i >= 0 && i < arr.size()) arr.get(i) else -1
+}
+
+@export("sktest_bounds_zero_le")
+fun zeroLe(arr: Array<Int>, i: Int): Int {
+  if (0 <= i && i < arr.size()) arr.get(i) else -1
+}
+
+@export("sktest_bounds_not_lt_zero")
+fun notLtZero(arr: Array<Int>, i: Int): Int {
+  if (!(i < 0) && i < arr.size()) arr.get(i) else -1
+}
+
+@export("sktest_bounds_gt_neg_one")
+fun gtNegOne(arr: Array<Int>, i: Int): Int {
+  if (i > -1 && i < arr.size()) arr.get(i) else -1
+}
+
+@export("sktest_bounds_reversed_and")
+fun reversedAnd(arr: Array<Int>, i: Int): Int {
+  if (i < arr.size() && i >= 0) arr.get(i) else -1
+}
+
+@export("sktest_bounds_nested_if")
+fun nestedIf(arr: Array<Int>, i: Int): Int {
+  if (i >= 0) {
+    if (i < arr.size()) arr.get(i) else -1
+  } else {
+    -1
+  }
+}
+
+@export("sktest_bounds_ge_pos_const")
+fun gePosConst(arr: Array<Int>, i: Int): Int {
+  if (i >= 1 && i < arr.size()) arr.get(i) else -1
+}
+
+@export("sktest_bounds_eq_zero")
+fun eqZero(arr: Array<Int>, i: Int): Int {
+  if (i == 0 && i < arr.size()) arr.get(i) else -1
+}
+
+@export("sktest_bounds_while_signed")
+fun whileSigned(arr: Array<Int>, start: Int): Int {
+  s = 0;
+  i = start;
+  if (i >= 0) {
+    while (i < arr.size()) {
+      !s = s + arr.get(i);
+      !i = i + 1
+    }
+  };
+  s
+}
+
+// Soundness cases: safety is NOT proven, so `throwOutOfBounds` must remain.
+
+@export("sktest_bounds_keep_ge_neg_one")
+fun keepGeNegOne(arr: Array<Int>, i: Int): Int {
+  if (i >= -1 && i < arr.size()) arr.get(i) else -1
+}
+
+@export("sktest_bounds_keep_gt_int_min")
+fun keepGtIntMin(arr: Array<Int>, i: Int): Int {
+  if (i > Int::min && i < arr.size()) arr.get(i) else -1
+}
+
+@export("sktest_bounds_keep_le_size")
+fun keepLeSize(arr: Array<Int>, i: Int): Int {
+  if (i >= 0 && i <= arr.size()) arr.get(i) else -1
+}
+
+@export("sktest_bounds_keep_add_one")
+fun keepAddOne(arr: Array<Int>, i: Int): Int {
+  if (i >= 0 && i + 1 < arr.size()) arr.get(i + 1) else -1
+}
+
+@export("sktest_bounds_keep_off_by_one")
+fun keepOffByOne(arr: Array<Int>, i: Int): Int {
+  if (i >= 0 && i < arr.size()) arr.get(i + 1) else -1
+}
+
+@export("sktest_bounds_keep_or_join")
+fun keepOrJoin(arr: Array<Int>, i: Int): Int {
+  if (i >= 0 || i < arr.size()) arr.get(i) else -1
+}
+
+@export("sktest_bounds_keep_other_array")
+fun keepOtherArray(a: Array<Int>, b: Array<Int>, i: Int): Int {
+  if (i >= 0 && i < a.size()) b.get(i) else -1
+}
+
+fun throwsOob(f: () -> Int): Bool {
+  try {
+    _ = f();
+    false
+  } catch {
+  | OutOfBounds _ -> true
+  | _ -> false
+  }
+}
+
+@exptest
+fun main(): void {
+  arr = Array[10, 20, 30];
+  small = Array[99];
+  ok =
+    geZero(arr, 0) == 10 &&
+    geZero(arr, 2) == 30 &&
+    geZero(arr, -1) == -1 &&
+    geZero(arr, 3) == -1 &&
+    geZero(arr, Int::min) == -1 &&
+    zeroLe(arr, 1) == 20 &&
+    zeroLe(arr, -1) == -1 &&
+    notLtZero(arr, 2) == 30 &&
+    notLtZero(arr, -1) == -1 &&
+    gtNegOne(arr, 0) == 10 &&
+    gtNegOne(arr, -1) == -1 &&
+    reversedAnd(arr, 1) == 20 &&
+    reversedAnd(arr, -1) == -1 &&
+    nestedIf(arr, 1) == 20 &&
+    nestedIf(arr, -1) == -1 &&
+    gePosConst(arr, 1) == 20 &&
+    gePosConst(arr, 0) == -1 &&
+    eqZero(arr, 0) == 10 &&
+    eqZero(arr, 1) == -1 &&
+    eqZero(Array[], 0) == -1 &&
+    whileSigned(arr, 1) == 50 &&
+    whileSigned(arr, -1) == 0 &&
+    throwsOob(() -> keepGeNegOne(arr, -1)) &&
+    throwsOob(() -> keepGtIntMin(arr, -1)) &&
+    throwsOob(() -> keepLeSize(arr, 3)) &&
+    throwsOob(() -> keepAddOne(arr, Int::max)) &&
+    throwsOob(() -> keepOffByOne(arr, 2)) &&
+    throwsOob(() -> keepOrJoin(arr, -1)) &&
+    throwsOob(() -> keepOrJoin(arr, 3)) &&
+    throwsOob(() -> keepOtherArray(arr, small, 2));
+  print_raw(if (ok) "pass" else "fail")
+}
+
+module end;
