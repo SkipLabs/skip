@@ -559,11 +559,11 @@ int main(void) {
     test_node_t* shared = alloc_node(NULL, alloc_str("shared_leaf"), 42);
     test_node_t* left = alloc_node(shared, NULL, 1);
     test_node_t* right = alloc_node(shared, NULL, 2);
-    for (int i = 0; i < 40000; i++) {
+    for (int i = 0; i < 80000; i++) {
       (void)alloc_node(NULL, NULL, i);
     }
     size_t blocks_before = g_gc_heap.block_set_len;
-    assert(blocks_before >= 20);
+    assert(blocks_before >= 40);
     void* ret_roots[2] = {left, right};
     SKIP_gc_region_exit_ptrs(inner_tok, ret_roots, 2);
     left = (test_node_t*)ret_roots[0];
@@ -572,7 +572,7 @@ int main(void) {
     nframe.f.roots[2] = right;
     // Inner scratch freed in O(1), and DAG sharing preserved (`left->a ==
     // right->a`).
-    assert(g_gc_heap.block_set_len < blocks_before - 15);
+    assert(g_gc_heap.block_set_len < blocks_before - 35);
     assert(left->val == 1 && right->val == 2);
     assert(left->a == right->a);
     assert(((test_node_t*)left->a)->val == 42);

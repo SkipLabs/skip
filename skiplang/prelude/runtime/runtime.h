@@ -456,6 +456,7 @@ void SKIP_gc_pin_all_push(void);
 void SKIP_gc_pin_all_pop(void);
 void SKIP_gc_set_exn_root(void* exn);
 void SKIP_gc_enable(void);
+uint32_t SKIP_gc_is_enabled(void);
 void SKIP_gc_set_threshold(size_t bytes);
 void SKIP_gc_collect(void);
 void SKIP_gc_collect_minor(void);
