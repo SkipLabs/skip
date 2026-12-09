@@ -182,12 +182,14 @@ On `SKIP32`, `sk_malloc` throws a recoverable JS exception (`ERROR_OUT_OF_MEMORY
 
 In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `noinline` and lowered to a real nestable region scope:
 - **Entry**: `%gcregion = call ptr @SKIP_gc_region_enter()` (pushes up to depth 63).
-- **Normal `return`**: pops `%gcframe` first (on `SKIP32`), then calls `SKIP_gc_region_exit_void` (0 GC-pointer returns), `SKIP_gc_region_exit_ptr` (1 GC-pointer return), or `SKIP_gc_region_exit_ptrs` (`N >= 2` GC-pointer returns via stack `%gcregion.roots`, preserving DAG sharing across returned pointers). Reclaims deterministically (`min_evac_blocks = 1`) unless escaped or externally rooted.
+- **Normal `return`**: pops `%gcframe` first (on `SKIP32`), then calls `SKIP_gc_region_exit_void` (0 GC-pointer returns, reclaims even 1 block with zero copy), `SKIP_gc_region_exit_ptr` (1 GC-pointer return), or `SKIP_gc_region_exit_ptrs` (`N >= 2` GC-pointer returns via stack `%gcregion.roots`, preserving DAG sharing across returned pointers). Value-returning `@gc` scopes evacuate & reclaim in O(1) when the region allocated at least `SK_GC_REGION_MIN_BLOCKS` blocks (default `32` = 2 MiB) or any large object (and neither escaped nor is externally rooted), otherwise merging into the parent in O(1) with zero copying.
 - **Direct `throw`**: pops `%gcframe` first (on `SKIP32`), calls `SKIP_gc_region_exit_ptr(token, exn)` to evacuate the thrown exception into the parent region, updates `SKIP_gc_set_exn_root`, and throws.
+- **Caught exceptions (`vtry`)**: once `onError` returns normally (without re-throwing), `vtry` calls `SKIP_clearExn()` to clear `exn` and `sk_gc_exn_root` so a caught exception never pins enclosing regions.
 - **Transitive exception unwind**: every potentially-throwing call inside a `@gc` function uses `invoke ... unwind label %gcregion.unwind`:
   - On `SKIP64`: Itanium `landingpad { ptr, i32 } cleanup` -> `SKIP_gc_region_unwind` -> `resume`.
   - On `SKIP32`: Wasm EH `cleanuppad` -> `SKIP_gc_region_unwind` -> `cleanupret`.
   - `SKIP_gc_region_unwind` merges the region into its parent in O(1) **without moving objects**, keeping the in-flight exception pointer valid.
+- **`SKStore` region wrappers**: under `SKStore.isLocalGCEnabled()` (`SKIP_gc_is_enabled()`), `withRegion`, `withRegionVoid`, `withCollectedRegion`, `withRegionLoop`, and `withForkedContext` dispatch to `@no_inline @gc` helpers (enabling nested O(1) region reclamation and automatic exception rollback without `try/catch` closures), while `withRegionValue`, `readOnlyWithRegionFold`, `withRegionFold`, and `withRegionFoldRec` run directly on the generational copying nursery without per-item parent-obstack switching.
 
 ---
 
@@ -225,3 +227,4 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
 | `SK_GC_NURSERY_KB` | Fixes the nursery budget to `<N>` KiB (disables adaptive nursery sizing). |
 | `SK_GC_THRESHOLD_KB` | Sets the Major GC floor threshold to `<N>` KiB. |
 | `SK_GC_THREADS` | Sets parallel Major GC mark/sweep worker count (`1..16`; default `min(ncpu, 4)`). |
+| `SK_GC_REGION_MIN_BLOCKS` | Sets minimum 64 KiB blocks before a value-returning `@gc` region evacuates instead of merging into its parent (default `32` = 2 MiB). |
