@@ -51,7 +51,9 @@ def load_spec_source(source: str, origin: str = "spec.py") -> dict[str, Any]:
 
 
 def load_spec(spec_path: Path) -> dict[str, Any]:
-    return load_spec_source(spec_path.read_text(), str(spec_path))
+    return load_spec_source(
+        spec_path.read_text(encoding="utf-8"), str(spec_path)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -71,12 +73,32 @@ _YAML_BOOL_OR_NULL = frozenset(
         "null",
         "~",
         "",
+        "=",
     }
 )
 _YAML_NUMBER_RE = re.compile(
-    r"^[+-]?(?:0x[0-9a-fA-F]+|0o[0-7]+|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)$"
+    r"^[+-]?(?:"
+    r"0x[0-9a-fA-F_]+|"
+    r"0o[0-7_]+|"
+    r"0b[01_]+|"
+    r"0[0-7_]+|"
+    r"[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][+-]?[0-9_]+)?|"
+    r"\.[0-9_]+(?:[eE][+-]?[0-9_]+)?|"
+    r"\.(?:inf|nan)|"
+    r"[0-9]+(?::[0-9]+)+(?:\.[0-9]+)?|"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt ].*)?"
+    r")$",
+    re.IGNORECASE,
 )
 _YAML_UNSAFE_START = frozenset("-?:,[]{}#&*!|>'\"%@` ")
+_SAFE_PKG_DIR_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._/-]*$")
+
+
+def _has_control_or_line_sep(s: str) -> bool:
+    return any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ("\u2028", "\u2029")
+        for ch in s
+    )
 
 
 def _needs_quoting(s: str) -> bool:
@@ -85,12 +107,42 @@ def _needs_quoting(s: str) -> bool:
     if s[0] in _YAML_UNSAFE_START or s[-1] == " " or s[-1] == ":":
         return True
     if any(
-        tok in s for tok in (": ", " #", "\t", "\r", "<<", ">>", "{{", "}}")
+        tok in s
+        for tok in (": ", " #", "\t", "\r", "\n", "<<", ">>", "{{", "}}")
     ):
         return True
-    if any(ord(ch) < 0x20 for ch in s):
+    if _has_control_or_line_sep(s):
         return True
     return False
+
+
+def _escape_yaml_str(val: str) -> str:
+    out: list[str] = []
+    for ch in val:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        elif ch == "\u2028":
+            out.append("\\u2028")
+        elif ch == "\u2029":
+            out.append("\\u2029")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _yaml_scalar(val: Any) -> str:
@@ -102,15 +154,22 @@ def _yaml_scalar(val: Any) -> str:
         return str(val)
     if isinstance(val, str):
         if _needs_quoting(val):
-            escaped = (
-                val.replace("\\", "\\\\")
-                .replace('"', '\\"')
-                .replace("\t", "\\t")
-                .replace("\r", "\\r")
-            )
-            return f'"{escaped}"'
+            return f'"{_escape_yaml_str(val)}"'
         return val
     raise TypeError(f"Unsupported YAML scalar type: {type(val).__name__}")
+
+
+def _use_block_scalar(val: Any) -> bool:
+    if not isinstance(val, str) or "\n" not in val:
+        return False
+    if "\r" in val or not val.strip("\n"):
+        return False
+    return not any(
+        (ord(ch) < 0x20 and ch not in ("\n", "\t"))
+        or ord(ch) == 0x7F
+        or ch in ("\u2028", "\u2029")
+        for ch in val
+    )
 
 
 def _emit_block_scalar(
@@ -141,7 +200,7 @@ def _emit_yaml(obj: Any, indent: int = 0) -> list[str]:
     if isinstance(obj, dict):
         for k, v in obj.items():
             key_str = _yaml_scalar(str(k))
-            if isinstance(v, str) and "\n" in v:
+            if _use_block_scalar(v):
                 lines.extend(
                     _emit_block_scalar(f"{pad}{key_str}: ", v, indent + 2)
                 )
@@ -162,7 +221,7 @@ def _emit_yaml(obj: Any, indent: int = 0) -> list[str]:
                     prefix = f"{pad}- " if first else f"{pad}  "
                     first = False
                     key_str = _yaml_scalar(str(k))
-                    if isinstance(v, str) and "\n" in v:
+                    if _use_block_scalar(v):
                         lines.extend(
                             _emit_block_scalar(
                                 f"{prefix}{key_str}: ", v, indent + 4
@@ -177,7 +236,10 @@ def _emit_yaml(obj: Any, indent: int = 0) -> list[str]:
                             lines.extend(_emit_yaml(v, indent + 4))
                     else:
                         lines.append(f"{prefix}{key_str}: {_yaml_scalar(v)}")
-            elif isinstance(item, str) and "\n" in item:
+            elif isinstance(item, list) and item:
+                lines.append(f"{pad}-")
+                lines.extend(_emit_yaml(item, indent + 2))
+            elif _use_block_scalar(item):
                 lines.extend(_emit_block_scalar(f"{pad}- ", item, indent + 2))
             elif isinstance(item, (dict, list)):
                 empty = "{}" if isinstance(item, dict) else "[]"
@@ -208,9 +270,19 @@ def run_selector(
     cmd = [str(selector), "--ci", provider]
     if base:
         cmd.extend(["--base", base])
-    proc = subprocess.run(
-        cmd, cwd=repo_root, check=True, text=True, capture_output=True
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_root,
+            check=True,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        if exc.stderr:
+            sys.stderr.write(exc.stderr)
+        raise
     return parse_selection(proc.stdout)
 
 
@@ -225,18 +297,24 @@ def parse_selection(text: str) -> dict[str, Any]:
             continue
         parts = line.split()
         kind = parts[0]
-        if kind == "CANDIDATE=true":
+        if kind == "CANDIDATE=true" and len(parts) == 1:
             candidate = True
-        elif kind == "CANDIDATE=false":
+        elif kind == "CANDIDATE=false" and len(parts) == 1:
             candidate = False
-        elif kind == "JOB":
+        elif kind == "JOB" and len(parts) == 2:
             jobs.append(parts[1])
-        elif kind == "PKG":
-            pkgs.append((parts[1], parts[2], parts[3]))
-        elif kind == "EXTRA_JOB":
+        elif kind == "PKG" and len(parts) == 4:
+            pkg_dir, pkg_name, mode = parts[1], parts[2], parts[3]
+            if (
+                not _SAFE_PKG_DIR_RE.match(pkg_dir)
+                or ".." in Path(pkg_dir).parts
+            ):
+                raise ValueError(f"Unsafe package directory: {pkg_dir!r}")
+            pkgs.append((pkg_dir, pkg_name, mode))
+        elif kind == "EXTRA_JOB" and len(parts) == 2:
             extra_jobs.append(parts[1])
         else:
-            raise ValueError(f"Unknown selector line: {raw!r}")
+            raise ValueError(f"Malformed or unknown selector line: {raw!r}")
     return {
         "candidate": candidate,
         "jobs": jobs,
@@ -449,7 +527,7 @@ def render_circleci(
     preamble = ""
     preamble_rel = pipeline.get("circleci_preamble")
     if preamble_rel:
-        preamble = (repo_root / preamble_rel).read_text()
+        preamble = (repo_root / preamble_rel).read_text(encoding="utf-8")
 
     jobs_section: dict[str, Any] = {}
     for name, job in jobs_spec.items():
@@ -1082,13 +1160,53 @@ def render_buildkite(
 # ---------------------------------------------------------------------------
 
 
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif (
+            ch == "#"
+            and not in_single
+            and not in_double
+            and (idx == 0 or line[idx - 1].isspace())
+        ):
+            return line[:idx]
+    return line
+
+
+def _strict_eq(a: Any, b: Any) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(_strict_eq(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        if len(a) != len(b):
+            return False
+        return all(_strict_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def list_images(
     spec: dict[str, Any], repo_root: Path, org_prefix: str | None = None
 ) -> list[str]:
+    pipeline = spec.get("PIPELINE", {})
     prefix = (
         org_prefix
         if org_prefix is not None
-        else spec.get("PIPELINE", {}).get("image_org_prefix", "")
+        else pipeline.get("image_org_prefix", "")
     )
     images: set[str] = set()
 
@@ -1097,52 +1215,69 @@ def list_images(
             return
         if prefix:
             if img.startswith(prefix):
-                images.add(img[len(prefix) :].split(":", 1)[0])
+                images.add(img[len(prefix) :].split(":", 1)[0].split("@", 1)[0])
         else:
-            images.add(img.split(":", 1)[0])
+            images.add(img.split(":", 1)[0].split("@", 1)[0])
 
-    default_img = spec.get("PIPELINE", {}).get("default_image", "")
-    record(default_img)
+    record(pipeline.get("default_image", ""))
+    record(pipeline.get("all_checks", {}).get("image", ""))
     for section in ("JOBS", "PACKAGE_MODES", "EXTRA_JOBS", "SERVICES"):
         for entry in spec.get(section, {}).values():
             record(entry.get("image", ""))
+            for env_img in entry.get("buildkite_image_env", {}).values():
+                record(env_img)
     for pipe in spec.get("NAMED_PIPELINES", {}).values():
         for step in pipe.get("steps", []):
             record(step.get("image", ""))
 
-    bootstrap_rel = spec.get("PIPELINE", {}).get("buildkite_bootstrap")
-    if bootstrap_rel and prefix:
-        bootstrap = repo_root / bootstrap_rel
-        if bootstrap.is_file():
-            pat = re.compile(re.escape(prefix) + r"([a-z0-9._-]+):")
-            for line in bootstrap.read_text().splitlines():
-                if line.lstrip().startswith("#"):
-                    continue
-                for match in pat.finditer(line):
-                    images.add(match.group(1))
+    if prefix:
+        pat = re.compile(
+            re.escape(prefix) + r"([a-z0-9._-]+)(?:[:@][^ \t\"'#,}\]]*)?"
+        )
+        for rel_key in ("buildkite_bootstrap", "circleci_preamble"):
+            rel_path = pipeline.get(rel_key)
+            if not rel_path:
+                continue
+            target = repo_root / rel_path
+            if target.is_file():
+                for line in target.read_text(encoding="utf-8").splitlines():
+                    cleaned = _strip_yaml_comment(line)
+                    for match in pat.finditer(cleaned):
+                        images.add(match.group(1))
     return sorted(images)
 
 
 def diff_spec_jobs(
     base_ref: str, spec_path: Path, repo_root: Path
 ) -> list[str]:
-    spec_rel = spec_path.resolve().relative_to(repo_root.resolve()).as_posix()
-    proc = subprocess.run(
-        ["git", "show", f"{base_ref}:{spec_rel}"],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-    )
-    if proc.returncode != 0:
-        return ["*"]
-
-    head_proc = subprocess.run(
-        ["git", "show", f"HEAD:{spec_rel}"],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-    )
     try:
+        spec_rel = (
+            spec_path.resolve().relative_to(repo_root.resolve()).as_posix()
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"Spec path {spec_path} is outside repo root {repo_root}; "
+            "pass --repo-root explicitly"
+        ) from exc
+
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{base_ref}:{spec_rel}"],
+            cwd=repo_root,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            return ["*"]
+
+        head_proc = subprocess.run(
+            ["git", "show", f"HEAD:{spec_rel}"],
+            cwd=repo_root,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+        )
         old = load_spec_source(proc.stdout, f"{base_ref}:{spec_rel}")
         if head_proc.returncode == 0:
             new = load_spec_source(head_proc.stdout, f"HEAD:{spec_rel}")
@@ -1160,18 +1295,18 @@ def diff_spec_jobs(
         "WORKSPACE",
         "NAMED_PIPELINES",
     }
-    for k in (set(old.keys()) | set(new.keys())) - known_granular:
-        if old.get(k) != new.get(k):
-            return ["*"]
-
     changed: set[str] = set()
+    for k in (set(old.keys()) | set(new.keys())) - known_granular:
+        if not _strict_eq(old.get(k), new.get(k)):
+            changed.add("*")
 
     # Workspace changes affect its producer, explicit consumers, and any
     # package-mode override that consumes the workspace (candidate_compiler).
-    if old.get("WORKSPACE") != new.get("WORKSPACE"):
-        ws = new.get("WORKSPACE", {})
-        if ws.get("producer"):
-            changed.add(ws["producer"])
+    old_ws = old.get("WORKSPACE", {})
+    new_ws = new.get("WORKSPACE", {})
+    if not _strict_eq(old_ws, new_ws):
+        if new_ws.get("producer"):
+            changed.add(new_ws["producer"])
         for job_name, job in new.get("JOBS", {}).items():
             if job.get("produces_workspace") or job.get("consumes_workspace"):
                 changed.add(job_name)
@@ -1179,6 +1314,11 @@ def diff_spec_jobs(
             for pkg_dir, ovr in tpl.get("overrides", {}).items():
                 if ovr.get("candidate_compiler"):
                     changed.add(Path(pkg_dir).name)
+        if not _strict_eq(
+            old_ws.get("candidate_install_command"),
+            new_ws.get("candidate_install_command"),
+        ):
+            changed.add("workspace:install")
 
     # Service changes affect only jobs declaring that service.
     old_svcs = old.get("SERVICES", {})
@@ -1186,7 +1326,7 @@ def diff_spec_jobs(
     changed_svcs = {
         s
         for s in set(old_svcs) | set(new_svcs)
-        if old_svcs.get(s) != new_svcs.get(s)
+        if not _strict_eq(old_svcs.get(s), new_svcs.get(s))
     }
     if changed_svcs:
         for job_name, job in new.get("JOBS", {}).items():
@@ -1199,7 +1339,7 @@ def diff_spec_jobs(
     changed_caches = {
         c
         for c in set(old_caches) | set(new_caches)
-        if old_caches.get(c) != new_caches.get(c)
+        if not _strict_eq(old_caches.get(c), new_caches.get(c))
     }
     if changed_caches:
         for job_name, job in new.get("JOBS", {}).items():
@@ -1210,14 +1350,14 @@ def diff_spec_jobs(
     old_jobs = old.get("JOBS", {})
     new_jobs = new.get("JOBS", {})
     for job_name in set(old_jobs) | set(new_jobs):
-        if old_jobs.get(job_name) != new_jobs.get(job_name):
+        if not _strict_eq(old_jobs.get(job_name), new_jobs.get(job_name)):
             changed.add(job_name)
 
     # Package mode template changes emit their logical template job name.
     old_modes = old.get("PACKAGE_MODES", {})
     new_modes = new.get("PACKAGE_MODES", {})
     for mode in set(old_modes) | set(new_modes):
-        if old_modes.get(mode) != new_modes.get(mode):
+        if not _strict_eq(old_modes.get(mode), new_modes.get(mode)):
             tpl = new_modes.get(mode) or old_modes.get(mode) or {}
             changed.add(tpl.get("job", mode))
 
@@ -1225,19 +1365,42 @@ def diff_spec_jobs(
     old_extra = old.get("EXTRA_JOBS", {})
     new_extra = new.get("EXTRA_JOBS", {})
     for extra_name in set(old_extra) | set(new_extra):
-        if old_extra.get(extra_name) != new_extra.get(extra_name):
+        if not _strict_eq(old_extra.get(extra_name), new_extra.get(extra_name)):
             changed.add(f"extra:{extra_name}")
 
     # Named pipeline changes emit their declared diff_extra_jobs (if any).
     old_named = old.get("NAMED_PIPELINES", {})
     new_named = new.get("NAMED_PIPELINES", {})
     for pname in set(old_named) | set(new_named):
-        if old_named.get(pname) != new_named.get(pname):
+        if not _strict_eq(old_named.get(pname), new_named.get(pname)):
             pipe = new_named.get(pname) or old_named.get(pname) or {}
             for ej in pipe.get("diff_extra_jobs", []):
                 changed.add(f"extra:{ej}")
 
     return sorted(changed)
+
+
+def _detect_repo_root(
+    spec_path: Path | None, repo_root_arg: str | None
+) -> Path:
+    if repo_root_arg:
+        return Path(repo_root_arg).resolve()
+    if spec_path is not None:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(spec_path.parent),
+                "rev-parse",
+                "--show-toplevel",
+            ],
+            text=True,
+            capture_output=True,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return Path(proc.stdout.strip()).resolve()
+        return spec_path.parent.parent.resolve()
+    return Path(__file__).resolve().parent.parent
 
 
 def main() -> int:
@@ -1252,6 +1415,11 @@ def main() -> int:
         help=f"Path to CI spec file (default: <repo>/{DEFAULT_SPEC_REL})",
     )
     parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="Repository root directory (auto-detected from --spec when omitted)",
+    )
+    parser.add_argument(
         "--prefix",
         default=None,
         help="Optional image org prefix filter for --list-images",
@@ -1261,10 +1429,9 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    repo_root = Path(__file__).resolve().parent.parent
-    spec_path = (
-        Path(args.spec).resolve() if args.spec else repo_root / DEFAULT_SPEC_REL
-    )
+    explicit_spec = Path(args.spec).resolve() if args.spec else None
+    repo_root = _detect_repo_root(explicit_spec, args.repo_root)
+    spec_path = explicit_spec or (repo_root / DEFAULT_SPEC_REL)
 
     if args.diff_jobs:
         for item in diff_spec_jobs(args.diff_jobs, spec_path, repo_root):

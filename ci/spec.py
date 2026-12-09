@@ -469,7 +469,7 @@ PACKAGE_MODES = {
         "timeout_minutes": 20,
         "label_template": ":package: {name} (build)",
         "circleci_step_name": "Build << parameters.dir >>",
-        "circleci_command": "bin/ci_package.sh build << parameters.dir >>",
+        "circleci_command": "bin/ci_package.sh build '<< parameters.dir >>'",
         "buildkite_command": "bin/ci_package.sh build {dir_q}",
     },
     "tests": {
@@ -493,7 +493,7 @@ PACKAGE_MODES = {
             "if << parameters.candidate_compiler >>; then\n"
             "  args+=(--candidate-compiler)\n"
             "fi\n"
-            'bin/ci_package.sh test << parameters.dir >> "${args[@]}"\n'
+            "bin/ci_package.sh test '<< parameters.dir >>' \"${args[@]}\"\n"
         ),
         "buildkite_command": (
             "bin/ci_package.sh test {dir_q} "

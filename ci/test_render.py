@@ -22,6 +22,14 @@ import render  # noqa: E402
 try:
     import yaml
 except ImportError:  # pragma: no cover - local macOS without PyYAML
+    if (
+        os.environ.get("CI")
+        or os.environ.get("CIRCLECI")
+        or os.environ.get("BUILDKITE")
+    ):
+        raise RuntimeError(
+            "PyYAML is required when running test_render.py in CI"
+        )
     yaml = None
 
 
@@ -553,6 +561,54 @@ def test_diff_jobs_granularity() -> None:
         assert edited_sizes != spec_src
         assert commit_spec(edited_sizes, "edit SIZES") == ["*"]
 
+        # 5. Editing both PIPELINE and NAMED_PIPELINES emits BOTH `*` and `extra:docker-publish`
+        edited_both = spec_src.replace(
+            '"main_message": "All main checks completed"',
+            '"main_message": "All main checks done"',
+            1,
+        ).replace(
+            '"key": "docker-publish-merge"',
+            '"key": "docker-publish-merge-v2"',
+            1,
+        )
+        both_out = commit_spec(edited_both, "edit pipeline and docker-publish")
+        assert "*" in both_out and "extra:docker-publish" in both_out, both_out
+
+        # 6. Editing WORKSPACE candidate_install_command emits `workspace:install`
+        edited_ws = spec_src.replace(
+            "bin/ci_install_candidate_toolchain.sh skiplang/compiler/stage0",
+            "bin/ci_install_candidate_toolchain.sh skiplang/compiler/stage0 --v2",
+            1,
+        )
+        assert edited_ws != spec_src
+        ws_out = commit_spec(
+            edited_ws, "edit workspace candidate_install_command"
+        )
+        assert "workspace:install" in ws_out, ws_out
+
+        # 7. Type-strict diff detects bool vs int change (True vs 1)
+        edited_type = spec_src.replace(
+            '"submodules": False,', '"submodules": 0,', 1
+        )
+        assert edited_type != spec_src
+        type_out = commit_spec(edited_type, "bool vs int change")
+        assert type_out, "bool -> int change must not be treated as equal"
+
+        # 8. External --spec auto-detects repo root for --diff-jobs
+        ext_out = subprocess.check_output(
+            [
+                sys.executable,
+                str(CI_DIR / "render.py"),
+                "--spec",
+                str(tmp_path / "ci/spec.py"),
+                "--diff-jobs",
+                "main",
+            ],
+            cwd=REPO_ROOT,
+            text=True,
+        ).splitlines()
+        assert ext_out == type_out, (ext_out, type_out)
+
 
 def test_yaml_serializer_edge_cases() -> None:
     sample = {
@@ -560,7 +616,27 @@ def test_yaml_serializer_edge_cases() -> None:
         "leading_space_strip": "  indented\nline2",
         "leading_blank_then_indented": "\n  indented\nline2\n",
         "multi_trailing_newlines": "line1\n\n",
+        "only_newline": "\n",
+        "only_newlines": "\n\n",
+        "cr_in_multiline": "line1\r\nline2\n",
+        "control_chars": "a\x00b\x0bc\x0cd\x1be\u2028f\u2029g",
+        "key\nwith\nnewlines": "val",
+        "nested_lists": [[1, 2], ["x\ny", "  z"], []],
         "booleans_as_str": ["true", "false", "yes", "no", "null", "5432", "0"],
+        "yaml11_scalars": [
+            "=",
+            "1:30",
+            "12:34:56",
+            "1_000",
+            "0b101",
+            "0777",
+            ".5",
+            "1.",
+            "2026-01-01",
+            ".inf",
+            "-.inf",
+            ".nan",
+        ],
         "templates": ["<< parameters.dir >>", '{{ checksum "/tmp/k" }}'],
         "specials": ["a: b", "#comment", "-dash", "plain_ok"],
         "empty_dict": {},
@@ -569,6 +645,59 @@ def test_yaml_serializer_edge_cases() -> None:
     dumped = render.dump_yaml(sample)
     if yaml is not None:
         assert yaml.safe_load(dumped) == sample, dumped
+        assert (
+            yaml.safe_load(render.dump_yaml("root\nwith\nnewline"))
+            == "root\nwith\nnewline"
+        )
+
+
+def test_parse_selection_and_list_images_edge_cases() -> None:
+    # Reject malformed selector lines and unsafe package dirs
+    for bad in (
+        "JOB",
+        "PKG only_two",
+        "EXTRA_JOB a b",
+        "PKG skiplang/p$(id) p tests",
+        "PKG ../escape esc tests",
+    ):
+        try:
+            render.parse_selection(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for {bad!r}")
+
+    # list_images includes all_checks.image, buildkite_image_env, untagged bootstrap
+    # images, and ignores inline comments
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        (tmp_path / "boot.yml").write_text(
+            'image: "acme/boot-untagged"\n'
+            'image: "acme/boot-real:v1" # acme/commented:v1\n'
+            "# acme/full-comment:v1\n",
+            encoding="utf-8",
+        )
+        syn_spec = {
+            "PIPELINE": {
+                "default_image": "acme/default:latest",
+                "image_org_prefix": "acme/",
+                "buildkite_bootstrap": "boot.yml",
+                "all_checks": {"image": "acme/gate:latest"},
+            },
+            "JOBS": {
+                "j1": {
+                    "buildkite_image_env": {"HELPER_IMG": "acme/env-img:1.0"},
+                }
+            },
+        }
+        imgs = render.list_images(syn_spec, tmp_path)
+        assert imgs == [
+            "boot-real",
+            "boot-untagged",
+            "default",
+            "env-img",
+            "gate",
+        ], imgs
 
 
 def test_docker_publish_arches_run_in_parallel() -> None:
@@ -621,6 +750,7 @@ def test_buildkite_main_push_guards_and_ordering() -> None:
             "ci/render.py",
             "bin/ci_select_jobs.sh",
             "package.json",
+            "skiplang/semver/Skargo.toml",
         ):
             dst = tmp_path / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -744,6 +874,7 @@ def main() -> int:
         test_buildkite_render_all_features,
         test_diff_jobs_granularity,
         test_yaml_serializer_edge_cases,
+        test_parse_selection_and_list_images_edge_cases,
         test_docker_publish_arches_run_in_parallel,
     ]
     for fn in tests:
