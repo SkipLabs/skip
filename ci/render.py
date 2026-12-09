@@ -866,7 +866,49 @@ def _bk_pkg_step(
     return step
 
 
-def _ensure_head_parent(repo_root: Path) -> bool:
+def _resolve_main_diff_base(
+    repo_root: Path, main_cfg: dict[str, Any]
+) -> str | None:
+    """Resolve the base commit to diff against on a main-branch push.
+
+    Prefers an explicit pre-push SHA (from ``CI_BEFORE_COMMIT`` or
+    ``BUILDKITE_BUILD_BEFORE_COMMIT``) so multi-commit pushes inspect every
+    commit in the push, falling back to ``HEAD~1`` (deepening a shallow clone
+    if necessary). Raises ``RuntimeError`` if a shallow checkout cannot fetch
+    its parent commit so image publishes are never silently skipped.
+    """
+    env_names = list(
+        main_cfg.get(
+            "before_commit_envs",
+            ["CI_BEFORE_COMMIT", "BUILDKITE_BUILD_BEFORE_COMMIT"],
+        )
+    )
+    for env_name in env_names:
+        before = os.environ.get(env_name, "").strip()
+        if not before or set(before) == {"0"}:
+            continue
+        verify = subprocess.run(
+            ["git", "cat-file", "-e", f"{before}^{{commit}}"],
+            cwd=repo_root,
+            capture_output=True,
+        )
+        if verify.returncode != 0:
+            subprocess.run(
+                ["git", "fetch", "--no-tags", "origin", before],
+                cwd=repo_root,
+                capture_output=True,
+            )
+            verify = subprocess.run(
+                ["git", "cat-file", "-e", f"{before}^{{commit}}"],
+                cwd=repo_root,
+                capture_output=True,
+            )
+        if verify.returncode == 0:
+            return before
+        raise RuntimeError(
+            f"Cannot resolve pre-push base commit {before!r} from {env_name}"
+        )
+
     has_parent = (
         subprocess.run(
             ["git", "rev-parse", "--verify", "HEAD~1"],
@@ -876,7 +918,7 @@ def _ensure_head_parent(repo_root: Path) -> bool:
         == 0
     )
     if has_parent:
-        return True
+        return "HEAD~1"
     shallow = subprocess.run(
         ["git", "rev-parse", "--is-shallow-repository"],
         cwd=repo_root,
@@ -895,20 +937,26 @@ def _ensure_head_parent(repo_root: Path) -> bool:
             if head_sha.returncode == 0 and head_sha.stdout.strip()
             else "HEAD"
         )
-        subprocess.run(
+        fetch = subprocess.run(
             ["git", "fetch", "--no-tags", "--depth=2", "origin", target_ref],
             cwd=repo_root,
+            text=True,
             capture_output=True,
         )
-        return (
+        if (
             subprocess.run(
                 ["git", "rev-parse", "--verify", "HEAD~1"],
                 cwd=repo_root,
                 capture_output=True,
             ).returncode
             == 0
+        ):
+            return "HEAD~1"
+        raise RuntimeError(
+            "Shallow main checkout lacks HEAD~1 and fetch failed: "
+            f"{fetch.stderr.strip()}"
         )
-    return False
+    return None
 
 
 def render_buildkite(
@@ -919,6 +967,7 @@ def render_buildkite(
     image_prefix = os.environ.get("CI_IMAGE_PREFIX", "")
     runtype = os.environ.get("_PIPELINE_RUNTYPE", "")
     source = os.environ.get("BUILDKITE_SOURCE", "")
+    is_pr = os.environ.get("BUILDKITE_PULL_REQUEST", "") not in ("", "false")
     branch = os.environ.get("BUILDKITE_BRANCH", "")
     if not branch:
         proc = subprocess.run(
@@ -939,28 +988,42 @@ def render_buildkite(
     if (
         main_cfg
         and branch == main_cfg.get("branch", "main")
+        and not is_pr
         and not select_base
     ):
         steps: list[dict[str, Any]] = []
         main_keys: list[str] = []
-        if main_cfg.get("extra_pipelines") and _ensure_head_parent(repo_root):
-            main_sel = run_selector(spec, repo_root, "buildkite", base="HEAD~1")
-            for ep in main_cfg["extra_pipelines"]:
-                if ep["trigger_extra_job"] in main_sel["extra_jobs"]:
-                    steps.extend(
-                        _bk_named_pipeline_steps(
-                            ep["pipeline"], spec, image_prefix
-                        )
-                    )
-                    if ep.get("gate_key"):
-                        main_keys.append(ep["gate_key"])
+        extra_gate_keys: list[str] = []
         skip_sources = set(main_cfg.get("skip_post_merge_sources", []))
         if source not in skip_sources:
+            if main_cfg.get("extra_pipelines"):
+                diff_base = _resolve_main_diff_base(repo_root, main_cfg)
+                if diff_base is not None:
+                    main_sel = run_selector(
+                        spec, repo_root, "buildkite", base=diff_base
+                    )
+                    for ep in main_cfg["extra_pipelines"]:
+                        if ep["trigger_extra_job"] in main_sel["extra_jobs"]:
+                            steps.extend(
+                                _bk_named_pipeline_steps(
+                                    ep["pipeline"], spec, image_prefix
+                                )
+                            )
+                            if ep.get("gate_key"):
+                                main_keys.append(ep["gate_key"])
+                                extra_gate_keys.append(ep["gate_key"])
             for extra_name in main_cfg.get("post_merge_extra_jobs", []):
                 extra = spec["EXTRA_JOBS"][extra_name]
-                steps.append(
-                    _bk_job_step(extra_name, extra, spec, False, image_prefix)
+                step = _bk_job_step(
+                    extra_name, extra, spec, False, image_prefix
                 )
+                if extra_gate_keys:
+                    deps = list(step.get("depends_on", []))
+                    for gk in extra_gate_keys:
+                        if gk not in deps:
+                            deps.append(gk)
+                    step["depends_on"] = deps
+                steps.append(step)
                 main_keys.append(extra_name)
         steps.append(
             _bk_all_checks_step(

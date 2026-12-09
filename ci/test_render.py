@@ -597,10 +597,130 @@ def test_circleci_pkg_override_preserves_candidate_toolchain() -> None:
         assert semver["requires"] == ["compiler"]
 
 
+def test_buildkite_main_push_guards_and_ordering() -> None:
+    spec = render.load_spec(SPEC_PATH)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        for rel in (
+            "ci/spec.py",
+            "ci/render.py",
+            "bin/ci_select_jobs.sh",
+            "package.json",
+        ):
+            dst = tmp_path / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text((REPO_ROOT / rel).read_text())
+        os.chmod(tmp_path / "bin/ci_select_jobs.sh", 0o755)
+        (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+        (tmp_path / "README.md").write_text("hi\n")
+
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(
+            ["git", "init", "-q", "-b", "main"],
+            cwd=tmp_path,
+            check=True,
+            env=git_env,
+        )
+        subprocess.run(
+            ["git", "add", "-A"], cwd=tmp_path, check=True, env=git_env
+        )
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "base"],
+            cwd=tmp_path,
+            check=True,
+            env=git_env,
+        )
+        base_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True
+        ).strip()
+
+        # Commit 1 touches Dockerfile, commit 2 touches README.md
+        (tmp_path / "Dockerfile").write_text("FROM scratch\nLABEL x=1\n")
+        subprocess.run(
+            ["git", "commit", "-q", "-am", "touch Dockerfile"],
+            cwd=tmp_path,
+            check=True,
+            env=git_env,
+        )
+        (tmp_path / "README.md").write_text("hi2\n")
+        subprocess.run(
+            ["git", "commit", "-q", "-am", "touch README"],
+            cwd=tmp_path,
+            check=True,
+            env=git_env,
+        )
+
+        env_backup = os.environ.copy()
+        try:
+            # 1. Fork PR from branch `main` MUST NOT enter main_push!
+            os.environ["BUILDKITE_BRANCH"] = "main"
+            os.environ["BUILDKITE_PULL_REQUEST"] = "123"
+            os.environ["BUILDKITE_SOURCE"] = "webhook"
+            os.environ.pop("_PIPELINE_RUNTYPE", None)
+            os.environ.pop("CI_BEFORE_COMMIT", None)
+            pr_yaml = render.render_buildkite(
+                spec, tmp_path, base_override=base_sha
+            )
+            if yaml is not None:
+                pr_doc = _parse_yaml(pr_yaml, "fork pr from main")
+                pr_keys = {s["key"] for s in pr_doc["steps"]}
+                assert "sync-to-upstream" not in pr_keys, pr_keys
+                assert "docker-publish-merge" not in pr_keys, pr_keys
+                assert "all-checks" in pr_keys
+
+            # Even without base_override, BUILDKITE_PULL_REQUEST=123 stays out of main_push
+            subprocess.run(
+                ["git", "update-ref", "refs/remotes/origin/main", base_sha],
+                cwd=tmp_path,
+                check=True,
+                env=git_env,
+            )
+            pr_yaml2 = render.render_buildkite(spec, tmp_path)
+            if yaml is not None:
+                pr_doc2 = _parse_yaml(pr_yaml2, "fork pr no override")
+                pr_keys2 = {s["key"] for s in pr_doc2["steps"]}
+                assert "sync-to-upstream" not in pr_keys2, pr_keys2
+                assert "docker-publish-merge" not in pr_keys2, pr_keys2
+
+            # 2. Scheduled build on main without _PIPELINE_RUNTYPE skips both publish and sync
+            os.environ["BUILDKITE_PULL_REQUEST"] = "false"
+            os.environ["BUILDKITE_SOURCE"] = "schedule"
+            os.environ["CI_BEFORE_COMMIT"] = base_sha
+            sched_yaml = render.render_buildkite(spec, tmp_path)
+            if yaml is not None:
+                sched_doc = _parse_yaml(sched_yaml, "scheduled main")
+                sched_keys = {s["key"] for s in sched_doc["steps"]}
+                assert sched_keys == {"all-checks"}, sched_keys
+
+            # 3. Multi-commit main push with CI_BEFORE_COMMIT schedules docker-publish
+            #    AND makes sync-to-upstream depend on docker-publish-merge
+            os.environ["BUILDKITE_SOURCE"] = "webhook"
+            os.environ["CI_BEFORE_COMMIT"] = base_sha
+            main_yaml = render.render_buildkite(spec, tmp_path)
+            if yaml is not None:
+                main_doc = _parse_yaml(main_yaml, "main multi-commit push")
+                by_key = {s["key"]: s for s in main_doc["steps"]}
+                assert "docker-publish-merge" in by_key, by_key.keys()
+                assert "sync-to-upstream" in by_key, by_key.keys()
+                assert "docker-publish-merge" in by_key["sync-to-upstream"].get(
+                    "depends_on", []
+                ), by_key["sync-to-upstream"]
+        finally:
+            os.environ.clear()
+            os.environ.update(env_backup)
+
+
 def main() -> int:
     tests = [
         test_render_is_repo_agnostic,
         test_render_synthetic_non_skip_spec,
+        test_buildkite_main_push_guards_and_ordering,
         test_circleci_shards_and_candidate_params_compose,
         test_circleci_pkg_override_preserves_candidate_toolchain,
         test_spec_is_pure_literals,
