@@ -360,9 +360,8 @@ int test_w5_intern_oom_check(void) {
   SKIP_gc_restore_frame(NULL);
   void* vt_now =
       container_of((char*)g_intern_root, sk_class_inst_t, data)->vtable;
-  // PINNED BUG: live GC object vtable still has forwarding bit 0 set.
-  return (sk_gc_in_collect == 0 && vt_now != g_intern_orig_vtable &&
-          (((uintptr_t)vt_now) & 1) == 1)
+  return (sk_gc_in_collect == 0 && vt_now == g_intern_orig_vtable &&
+          (((uintptr_t)vt_now) & 1) == 0 && g_gc_heap.oom_pause_depth == 0)
              ? 0
              : 1;
 }
