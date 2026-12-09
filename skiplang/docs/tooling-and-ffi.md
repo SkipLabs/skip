@@ -34,7 +34,7 @@ Global flags: `-V`/`--version`, `-q`/`--quiet`, `-v`/`--verbose` (repeatable), `
 | `skargo check` | `c` | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`, `--skcopt` (repeatable). Type-checks lib + tests; emits `.sklib` for lib deps. Runs `skfmt` first if `.skargoconfig` sets `"format-on-check": true`. |
 | `skargo build` | `b` | Same + `--out-dir`, `--lib`, `--bin <NAME>` (repeatable), `--bins`, `--tests`, `--all-targets`, `-j`/`--jobs <N>` (default `1`), `--one-shot` (see below). |
 | `skargo test [filter]` | `t` | Same + `-j`/`--jobs <N>` (default `nproc`), `--build-jobs <N>` (default `min(jobs, 4)`), `--list`, `--junitxml <PATH>`, `--one-shot`, `-- <ARGS>`. On `wasm32*`, builds `.wasm` test binary without executing it. |
-| `skargo run` | `r` | `--manifest-path`, `--target-dir`, `--profile`, `-r`/`--release`, `--bin <NAME>`, `--skcopt`, `-- <ARGS>`. Host only; `--bin` required when >1 `[[bin]]` exists. |
+| `skargo run` | `r` | `--manifest-path`, `--target-dir`, `--profile`, `-r`/`--release`, `--bin <NAME>`, `--skcopt`, `--one-shot`, `-- <ARGS>`. Host only; `--bin` required when >1 `[[bin]]` exists. |
 | `skargo fmt` | — | Runs `skfmt -i` on all `*.sk` under package root (skips `target/` and `node_modules/`). |
 | `skargo clean` | — | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`. Removes `<target_dir>`, or only the matching target/profile subdir when `--target` and/or `--profile`/`--release` is given. |
 | `skargo init [path]` | — | `-t`/`--test-harness <FN>`. Creates `Skargo.toml` + `src/`. (No `new` subcommand.) |
@@ -76,7 +76,7 @@ cc = { path = "../cc" }
 - **Incremental `state.db` & parallelism**:
   - Stored per unit at `<target_dir>/.fingerprints/<pkg>-<hash>/state.db` alongside its companion binary-blobs mapping `state.db.blobs` (which stores deduplicated strings and `noscan` persistent allocations in separate 64 KiB segments).
   - On `skc` exit code `43` (compiler build-id / `LC_UUID` mismatch), `skargo` automatically deletes both `state.db` and `state.db.blobs` and retries with `--init`.
-  - `skargo build --one-shot` / `skargo test --one-shot` keeps no compiler state: compiled units get `skc --one-shot --no-incremental-backend` (plus `--split-support-module` in `release`) and no `--init`/`--data`, so `skc` runs its sequential backend and frees each phase once the next one has its input. It is opt-in, for builds that are never reused incrementally and must keep memory low (the compiler's `make` stage builds and CI test jobs use it). Units that are only checked keep their `state.db`. The mode is part of each unit's fingerprint, so switching it rebuilds.
+  - `skargo build --one-shot` / `skargo test --one-shot` / `skargo run --one-shot` keeps no compiler state: compiled units get `skc --one-shot --no-incremental-backend` (plus `--split-support-module` in `release`) and no `--init`/`--data`, so `skc` runs its sequential backend and frees each phase once the next one has its input. It is opt-in, for builds that are never reused incrementally and must keep memory low (the compiler's `make` stage builds and CI test jobs use it). Units that are only checked keep their `state.db`. The mode is part of each unit's artifact hash (`deps/` and `.fingerprints/`), so one-shot and incremental builds never clobber each other's binaries, `state.db`, or saved `link-args`.
   - Units with `>= 100` source files compile serially ("heavy unit") even under `-j N` to cap peak RSS, releasing the lock once they enter their external `clang++` link step.
 
 ---
@@ -104,7 +104,7 @@ module end;
 - **Assertions (`module SKTest`)**: `expectEq<T: frozen & Equality>`, `expectNe`, `expectCmp(actual, expected, cmpFn, msg?)`, `expectTrue`, `expectFalse`, `expectThrow(f, msg?)`, `fail(msg?)`, and host-only `expectStdout(f, expectedFile)`.
 - **Sharded tests (`@test_sharded`)**: annotate `untracked Shard ~> void` (or `Shard -> void`) functions inside a `module` with `@test_sharded`. Each expands into `name_0`..`name_{nshards-1}` (or `name` when `nshards == 1`; wasm32 always uses `1`). `SKTest.Shard{index, count}` provides `slice(items)` (modulo partitioning) and `sliceBy(items, key)` (group-preserving partitioning).
 - **Host runner flags**: `[filter]` (substring on suite name), `-j`/`--jobs <N>` (default `8`), `--shards <N>` (overrides `SKTEST_SHARDS`, default `min(jobs, 8)`), `--list`, `--junitxml <PATH>`, `-v`/`--verbose`. Env `SKTEST_FILTERS` takes whitespace/newline-separated exact suite names; `SKTEST_SHARDS` sets the default shard count.
-- **`bin/run-sktest.sh` env vars**: `SKTEST_JOBS`, `SKTEST_PROFILE`, `SKTEST_SKCOPT`, `SKTEST_JUNIT`. Locally invokes `skargo test`; under `CIRCLECI`, splits suites across CI nodes via `skargo test --list` + `SKTEST_FILTERS`.
+- **`bin/run-sktest.sh` env vars**: `SKTEST_JOBS`, `SKTEST_PROFILE`, `SKTEST_SKCOPT`, `SKTEST_ONE_SHOT` (`1` forwards `--one-shot` when supported by `skargo test`), `SKTEST_JUNIT`. Locally invokes `skargo test`; under `CIRCLECI`, splits suites across CI nodes via `skargo test --list` + `SKTEST_FILTERS`.
 
 ---
 
