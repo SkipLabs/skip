@@ -213,12 +213,13 @@ char* SKIP_Obstack_alloc(size_t size) {
     return sk_obstack_gc_alloc_hook(size);
   }
   char* result;
-  size += 8;
   size = (size + 7) & ~7;
 
   if (head + size >= end) {
-    if (size + sizeof(sk_obstack_t) > PAGE_SIZE) {
-      result = sk_large_page(size);
+    // Only large pages keep a spare word ahead of the object (they can be
+    // adopted by the persistent heap as they are, which needs a count there).
+    if (size + 8 + sizeof(sk_obstack_t) > PAGE_SIZE) {
+      result = sk_large_page(size + 8);
       result += 8;
       return result;
     } else {
@@ -228,8 +229,6 @@ char* SKIP_Obstack_alloc(size_t size) {
 
   result = head;
   head += size;
-
-  result += 8;
   return result;
 }
 
@@ -849,8 +848,24 @@ size_t sk_get_obstack_idx(char* ptr, sk_cell_t* pages, size_t nbr_pages) {
   if (nbr_pages == 0 || pages == NULL) {
     return (size_t)-1;
   }
-  size_t result = binarySearch(pages, 0, nbr_pages - 1, ptr);
-  return result;
+  // Pages are sorted by address. Most pointers met while copying a region out
+  // refer to older data, outside the whole range: reject those at once.
+  if (ptr < (char*)pages[0].key || ptr >= (char*)pages[nbr_pages - 1].value) {
+    return (size_t)-1;
+  }
+  size_t low = 0;
+  size_t high = nbr_pages;
+  while (low < high) {
+    size_t mid = low + (high - low) / 2;
+    if (ptr < (char*)pages[mid].key) {
+      high = mid;
+    } else if (ptr >= (char*)pages[mid].value) {
+      low = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return (size_t)-1;
 }
 
 #ifdef SKIP64
