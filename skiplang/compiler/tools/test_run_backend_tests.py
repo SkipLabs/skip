@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import run_backend_tests as runner
 import test_reactive_backend as reactive_o0
@@ -55,6 +56,10 @@ class ShardTests(unittest.TestCase):
     def test_two_shards_split_the_table_evenly(self):
         loads = [load(s) for s in partition(runner.EXPECTED_SECONDS, 2)]
         self.assertLess(max(loads) - min(loads), 0.02 * sum(loads))
+
+    def test_expected_seconds_has_no_stale_modules(self):
+        stale = set(runner.EXPECTED_SECONDS) - set(self.modules)
+        self.assertEqual(stale, set(), "Stale entries in EXPECTED_SECONDS")
 
     def test_unknown_modules_get_the_default_and_still_run(self):
         expected = {"test_slow": 100.0, "test_fast": 1.0}
@@ -239,11 +244,17 @@ class PlainTests(unittest.TestCase):
             tools_dir = tmp_path / "tools"
             tools_dir.mkdir()
             (tools_dir / "tmp_run_unit_mod.py").write_text("""
-import os, unittest
+import os, pathlib, unittest
 
 class RunTests(unittest.TestCase):
     def test_ok(self):
-        self.assertTrue(os.path.isdir(os.environ["TMPDIR"]))
+        tmpdir = pathlib.Path(os.environ["TMPDIR"])
+        self.assertTrue(tmpdir.is_dir())
+        (tmpdir / "leftover.tmp").write_text("data")
+    def test_fail(self):
+        tmpdir = pathlib.Path(os.environ["TMPDIR"])
+        (tmpdir / "leftover.tmp").write_text("data")
+        self.fail("boom")
 """)
             mod, target, rc, out, elapsed = runner.run_unit(
                 0,
@@ -257,6 +268,34 @@ class RunTests(unittest.TestCase):
             self.assertEqual(target, "tmp_run_unit_mod.RunTests.test_ok")
             self.assertEqual(rc, 0, out)
             self.assertGreaterEqual(elapsed, 0.0)
+            self.assertFalse(
+                (tmp_path / "0000-tmp_run_unit_mod.RunTests.test_ok").exists()
+            )
+
+            _, _, fail_rc, _, _ = runner.run_unit(
+                1,
+                "tmp_run_unit_mod",
+                "tmp_run_unit_mod.RunTests.test_fail",
+                tools_dir,
+                dict(PYTHONDONTWRITEBYTECODE="1"),
+                tmp_path,
+            )
+            self.assertNotEqual(fail_rc, 0)
+            self.assertFalse(
+                (tmp_path / "0001-tmp_run_unit_mod.RunTests.test_fail").exists()
+            )
+
+    def test_dedupe_modules_preserves_order(self):
+        self.assertEqual(
+            runner.dedupe_modules(["test_b", "test_a", "test_b", "test_c"]),
+            ["test_b", "test_a", "test_c"],
+        )
+
+    def test_module_returncode_preserves_signal_failures(self):
+        self.assertEqual(runner.module_returncode([0, 0]), 0)
+        self.assertEqual(runner.module_returncode([0, 1, 0]), 1)
+        self.assertEqual(runner.module_returncode([0, -9, 0]), -9)
+        self.assertEqual(runner.module_returncode([-11]), -11)
 
 
 class ReactiveBackendSplitTests(unittest.TestCase):
@@ -377,15 +416,41 @@ class ReactiveBackendSplitTests(unittest.TestCase):
 
     def test_run_sh_rejects_invalid_mode_and_tests(self):
         cases = (
-            ({"REACTIVE_MODE": "bogus"}, ["--list"]),
-            ({"REACTIVE_TESTS": "does_not_exist"}, ["/nonexistent"]),
-            ({"REACTIVE_TESTS": "   "}, ["/nonexistent"]),
+            ({"REACTIVE_MODE": "bogus"}, ["--list"], "Unknown REACTIVE_MODE"),
+            (
+                {"REACTIVE_TESTS": "does_not_exist"},
+                ["/nonexistent"],
+                "Unknown test case",
+            ),
+            (
+                {"REACTIVE_TESTS": ""},
+                ["/nonexistent"],
+                "contains no test names",
+            ),
+            (
+                {"REACTIVE_TESTS": "  , \n "},
+                ["/nonexistent"],
+                "contains no test names",
+            ),
             (
                 {"REACTIVE_MODE": "o2", "REACTIVE_TESTS": "cli:verify"},
                 ["/nonexistent"],
+                "not applicable in REACTIVE_MODE=o2",
+            ),
+            (
+                {"REACTIVE_MODE": "o2", "REACTIVE_TESTS": "verify"},
+                ["/nonexistent"],
+                "not applicable in REACTIVE_MODE=o2",
+            ),
+            ({}, ["--list", "extra"], "Unexpected argument"),
+            ({}, ["--bogus-flag"], "Unknown option"),
+            (
+                {"REACTIVE_TESTS": "fixture:min"},
+                ["/nonexistent-skc-dir-for-test"],
+                "SKC_DIR not found",
             ),
         )
-        for overrides, args in cases:
+        for overrides, args, expected_err in cases:
             env = dict(os.environ)
             env.pop("REACTIVE_MODE", None)
             env.pop("REACTIVE_TESTS", None)
@@ -397,11 +462,149 @@ class ReactiveBackendSplitTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            self.assertNotEqual(
+            self.assertEqual(
                 result.returncode,
-                0,
-                f"Expected failure for env={overrides}, args={args}",
+                2,
+                f"Expected exit 2 for env={overrides}, args={args}, "
+                f"stderr={result.stderr!r}",
             )
+            self.assertIn(expected_err, result.stderr)
+
+    def test_run_sh_help_exits_zero(self):
+        for flag in ("-h", "--help"):
+            result = subprocess.run(
+                ["bash", str(reactive_o0.RUN_SH), flag],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("REACTIVE_TESTS", result.stdout)
+
+    def test_run_sh_parses_multiline_and_deduplicates_reactive_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skc_dir = root / "skc_dir"
+            (skc_dir / "deps").mkdir(parents=True)
+            log_file = root / "calls.log"
+            mock_skc = skc_dir / "skc"
+            mock_skc.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{log_file}"\n'
+                "exit 1\n"
+            )
+            mock_skc.chmod(0o755)
+            out_dir = root / "out"
+            env = dict(
+                os.environ,
+                REACTIVE_MODE="o0",
+                REACTIVE_TESTS="fixture:min\nmin,cli:verify\nverify",
+            )
+            result = subprocess.run(
+                ["bash", str(reactive_o0.RUN_SH), str(skc_dir), str(out_dir)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout)
+            calls = log_file.read_text().splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn("-o min.bin", calls[0])
+            self.assertIn("-o generators-verify.bin", calls[1])
+
+    def test_partition_fixtures_edge_cases(self):
+        self.assertEqual(reactive_o0.partition_fixtures([], 7), [])
+        self.assertEqual(
+            reactive_o0.partition_fixtures(["a", "b"], 7),
+            [("a",), ("b",)],
+        )
+        self.assertEqual(
+            reactive_o0.partition_fixtures(["a", "b", "c", "d", "e"], 2),
+            [("a", "c", "e"), ("b", "d")],
+        )
+
+    def test_attach_case_tests_rejects_empty_and_duplicate_groups(self):
+        class Dummy(unittest.TestCase):
+            pass
+
+        with self.assertRaises(ValueError):
+            reactive_o0.attach_case_tests(Dummy, "o0", [("empty", ())])
+        with self.assertRaises(ValueError):
+            reactive_o0.attach_case_tests(
+                Dummy,
+                "o0",
+                [("dup", ("fixture:min",)), ("dup", ("fixture:arith",))],
+            )
+
+    def test_run_reactive_codegen_rejects_empty_cases(self):
+        with self.assertRaises(ValueError):
+            reactive_o0.run_reactive_codegen(self, "o0", ())
+
+    def test_run_reactive_codegen_resolves_relative_paths_and_labels_failure(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "deps").mkdir()
+            mock_skc = root / "mock-skc"
+            mock_skc.write_text("#!/bin/sh\necho mock-skc-ran\nexit 1\n")
+            mock_skc.chmod(0o755)
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "SKC_COMPILER_BIN": "./mock-skc",
+                        "SKC_SYSROOT_DIR": "./deps",
+                    },
+                ):
+                    with self.assertRaises(AssertionError) as ctx:
+                        reactive_o0.run_reactive_codegen(
+                            self, "o0", ("fixture:min",)
+                        )
+            finally:
+                os.chdir(prev_cwd)
+            msg = str(ctx.exception)
+            self.assertIn("REACTIVE_MODE=o0", msg)
+            self.assertIn("REACTIVE_TESTS=fixture:min", msg)
+            self.assertIn("FAIL min: compilation", msg)
+
+    def test_codegen_fixtures_have_matching_expectations_and_ll_must(self):
+        codegen_dir = reactive_o0.RUN_SH.parent
+        fixtures = {
+            p.name[: -len(".sk.in")] for p in codegen_dir.glob("*.sk.in")
+        }
+        expected = {
+            p.name[: -len(".expected")]
+            for p in codegen_dir.glob("*.expected")
+            if not p.name.endswith((".gdb.expected", ".lldb.expected"))
+        }
+        o0_must = {
+            p.name[: -len(".ll-must")]
+            for p in codegen_dir.glob("*.ll-must")
+            if not p.name.endswith("-O2.ll-must")
+        }
+        o2_must = {
+            p.name[: -len("-O2.ll-must")]
+            for p in codegen_dir.glob("*-O2.ll-must")
+        }
+        self.assertEqual(
+            fixtures,
+            expected,
+            "Mismatch between *.sk.in fixtures and *.expected files",
+        )
+        self.assertEqual(
+            o0_must - fixtures,
+            set(),
+            "Orphan *.ll-must files without matching *.sk.in",
+        )
+        self.assertEqual(
+            o2_must - fixtures,
+            set(),
+            "Orphan *-O2.ll-must files without matching *.sk.in",
+        )
 
 
 if __name__ == "__main__":
