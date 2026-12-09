@@ -38,7 +38,7 @@ git commit -q -m base
 # Validate YAML syntax and return sorted step keys (excluding all-checks).
 step_keys() {
   local yaml_out
-  yaml_out=$(BUILDKITE_BRANCH=case _PIPELINE_RUNTYPE="" BUILDKITE_SOURCE=webhook .buildkite/generate_pipeline.sh)
+  yaml_out=$(BUILDKITE_BRANCH=case _PIPELINE_RUNTYPE="" BUILDKITE_SOURCE=webhook .buildkite/generate_pipeline.sh) || return 1
   if python3 -c 'import yaml' 2>/dev/null; then
     python3 -c '
 import sys, yaml
@@ -64,7 +64,11 @@ check() {
   done
   git add -A
   git commit -q -m "$desc"
-  got=$(step_keys)
+  if ! got=$(step_keys); then
+    echo "FAIL $desc (generator failed)"
+    failures=$((failures + 1))
+    return
+  fi
   if [ "$got" = "$want" ]; then
     echo "ok   $desc"
   else
@@ -129,7 +133,10 @@ if python3 -c 'import yaml' 2>/dev/null; then
   main_keys=$(python3 -c '
 import sys, yaml
 doc = yaml.safe_load(sys.stdin)
-print(" ".join(sorted(s["key"] for s in doc["steps"] if s["key"] != "all-checks")))
+by_key = {s["key"]: s for s in doc["steps"]}
+assert "docker-publish-merge" in by_key["sync-to-upstream"].get("depends_on", []), by_key["sync-to-upstream"]
+assert "--flat" not in by_key["docker-publish-merge"]["command"]
+print(" ".join(sorted(k for k in by_key if k != "all-checks")))
 ' <<< "$main_yaml")
 else
   main_keys=$(awk '/^    key: / && $2 != "all-checks" { print $2 }' <<< "$main_yaml" \

@@ -18,8 +18,10 @@ steps:
           limit: 2
     command: |
       set -euo pipefail
-      if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
-        git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+      git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+      if ! git merge-base origin/main HEAD >/dev/null 2>&1 \
+         && [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+        git fetch --no-tags --unshallow origin
       fi
       .buildkite/generate_pipeline.sh > /tmp/buildkite-pipeline.yml
       buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml
