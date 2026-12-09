@@ -219,7 +219,7 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 - **Tests / in-memory**: `SKStore.run(ctx -> { ... })` (creates `Context::mcreate{}` and runs callback).
 - **Production GC-managed loop**: `SKStore.runWithGc(initCtx, ctx ~> CContinue(...) | CStop(...))` — wraps each iteration in a fresh Obstack, commits changes to the persistent refcounted heap, notifies subscribers (`notifyAll`), and destroys the Obstack in $O(\text{update size})$.
 - **Single-shot exclusive transaction**: `SKStore.runLocked` or `SKStore.runWithResult<T>` (commits on `Success`, rolls back on `Failure`).
-- **Multi-phase bounded-memory pipelines**: `SKStore.runPipeline` + `context.updateUntilBoundary(...)` checkpoints and frees temporary obstack allocations between phases.
+- **Multi-phase bounded-memory pipelines**: `SKStore.runPipeline` + `context.updateUntilBoundary(...)` checkpoints and frees temporary GC/region allocations between phases.
 - **Read-only snapshot**: `SKStore.withContext(ctx -> ...)`; throwaway speculative clone: `SKStore.withForkedContext(ctx, forked ~> ...)`.
 - **Updating**:
   - Writes (`writeArray`, `write`, `remove`) on input dirs are forbidden during `update()` (`InputDirCannotBeWrittenDuringUpdate`).
@@ -265,5 +265,5 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 
 - **Transactional**: every `runWithGc` / `runWithResult` update commits atomically or rolls back cleanly.
 - **Concurrent**: multiple snapshot readers (`withContext`) and writers coordinate without blocking readers (locking only at commit).
-- **Update-proportional GC**: obstack + persistent refcounting keep GC cost proportional to the **size of the update**, not total heap size.
+- **Update-proportional GC**: hybrid local GC/regions + persistent refcounting keep GC cost proportional to the **size of the update**, not total heap size.
 - **In-memory or persistent**: supports file-backed persistence (`--init` / `--data`), fast historical diffs (`getChangesAfter`), and live subscriptions (`context.subscribe`).

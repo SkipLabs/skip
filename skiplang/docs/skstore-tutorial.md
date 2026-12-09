@@ -268,7 +268,7 @@ highTax = true
 
 ## 6. Long-Running Services & Persistent State (`runWithGc`)
 
-For services or tools that run many reactive transactions over time (and optionally persist state across restarts with `--init state.db` / `--data state.db`), wrap your loop with **`SKStore.runWithGc`**. Each step receives a mutable `Context` and returns a `ContextOp` (`CContinue(...)` or `CStop(...)`), automatically reclaiming transaction scratch memory between commits:
+For services or tools that run many reactive transactions over time (and optionally persist state across restarts with `--init state.db` / `--data state.db`, backed by `state.db` + companion `state.db.blobs`), wrap your loop with **`SKStore.runWithGc`**. Each step receives a mutable `Context` and returns a `ContextOp` (`CContinue(...)` or `CStop(...)`). With Skip's default hybrid generational GC (`--gc`), transient scratch memory is collected automatically and each `runWithGc` step reclaims its temporary region in O(1) after commit; use `MemoryStrategy` / `DirStorage` (`DSPersisted`, `DSTransient`, `DSTransientHashed`) to keep large intermediate directories out of persistent storage:
 
 ```skip
 fun main(): void {
@@ -300,5 +300,6 @@ Before scaling an SKStore pipeline to thousands of keys, keep these three rules 
 
 ## Next Steps
 
-- Read the full [SKStore Guide](SKStore.md) for `FixpointDir`, `parallelMap`, `EagerFilter`, `pre()`, subdirectories inside mappers, and transaction/diff APIs.
+- Read the full [SKStore Guide](SKStore.md) for `FixpointDir`, `parallelMap`, `EagerFilter`, `MemoryStrategy` / `DirStorage`, `LazyDir` byte budgets, `dropDir`, subdirectories inside mappers, and transaction/diff APIs.
+- Understand transient vs. persistent memory and `@gc` region scopes in [Hybrid Local GC](local-gc.md).
 - Explore the [Core Language Reference](language.md) and [Tooling, FFI & Wasm](tooling-and-ffi.md).

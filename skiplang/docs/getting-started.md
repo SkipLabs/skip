@@ -164,7 +164,7 @@ skargo build --release --out-dir ./bin
 ./bin/hello-skip
 ```
 
-`dev` builds (`-O0`) and `release` builds (`--release -O2`) both use `skc`'s incremental reactive backend with per-unit `state.db` caching under `target/.fingerprints/`, so subsequent edits recompile only affected functions and modules.
+`dev` builds (`-O0`) and `release` builds (`--release -O2`) both use `skc`'s incremental reactive backend with the hybrid generational GC (`--gc`) enabled by default and per-unit `state.db` (+ companion `state.db.blobs`) caching under `target/.fingerprints/`, so subsequent edits recompile only affected functions and modules. For disposable CI builds where incremental state won't be reused, pass `--one-shot` to `skargo build` or `skargo test`.
 
 ---
 
@@ -193,7 +193,7 @@ Every pure Skip package can be cross-compiled to WebAssembly with `--target wasm
 skargo build --target wasm32-unknown-unknown --release
 ```
 
-See [Tooling, FFI & Wasm](tooling-and-ffi.md) for exporting functions with `@export("...")` and bridging strings/bytes/exceptions with TypeScript (`@skiplabs/std`).
+See [Tooling, FFI & Wasm](tooling-and-ffi.md) for exporting functions with `@export("...")` and bridging strings/bytes/exceptions with TypeScript (`@skiplang/std`).
 
 ---
 
@@ -207,5 +207,6 @@ See [Tooling, FFI & Wasm](tooling-and-ffi.md) for exporting functions with `@exp
 ## Next Steps
 
 - Walk through the language end-to-end in the [Language Tutorial](tutorial.md).
-- Dive into reactive incremental pipelines in the [SKStore Guide](SKStore.md).
+- Build reactive incremental pipelines step by step in the [SKStore Tutorial](skstore-tutorial.md) and [SKStore Guide](SKStore.md).
+- Learn how Skip's default memory management works in [Hybrid Local GC](local-gc.md).
 - Bookmark the [Core Language Reference](language.md) and [Standard Library Reference](stdlib.md).

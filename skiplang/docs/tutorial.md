@@ -168,7 +168,7 @@ Key pattern features:
 - **Nested or-patterns**: `Some(1 | 2)` or `Add(Lit(0), x) | Add(x, Lit(0))`
 - **As-bindings**: `node @ Add(_, _)`
 - **Guards**: `if (cond)`
-- **Type tests and casts**: `x is MyClass _`, `x as MyClass _`
+- **Type tests and casts**: `x is MyClass _`, `x as MyClass _`, and first-class generic runtime type tests (`x is T`, `x as T`, `typeName<T>()`)
 
 ```skip
 base class Shape {
@@ -449,7 +449,8 @@ Run them with `skargo test` (or `skargo test TutorialTest` to filter).
 ## Where to Go Next
 
 - [Core Language Reference](language.md) — complete grammar, operators, type rules, and macros
-- [Modifiers & Annotations](modifiers-and-annotations.md) — `overridable`, `deferred`, `untracked`, `@export`, `@cpp_extern`, and more
+- [Modifiers & Annotations](modifiers-and-annotations.md) — `overridable`, `deferred`, `untracked`, `@gc`, `@export`, `@cpp_extern`, and more
 - [Standard Library Reference](stdlib.md) — collections, I/O, JSON, filesystem, and first-party packages
 - [SKStore Guide](SKStore.md) — building high-throughput incremental reactive systems
+- [Hybrid Local GC](local-gc.md) — how Skip's generational GC and `@gc` region scopes manage memory
 - [Tooling, FFI & Wasm](tooling-and-ffi.md) — `skargo`, `skc`, C/C++ interop, and WebAssembly
