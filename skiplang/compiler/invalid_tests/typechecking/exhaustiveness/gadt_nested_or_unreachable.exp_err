@@ -1,0 +1,23 @@
+File "invalid_tests/typechecking/exhaustiveness/gadt_nested_or_unreachable.sk", line 7, characters 23-28:
+Invalid pattern. Constraint not satisfied when refining the type for this branch
+5 | fun unreachableNestedOrGadt<T>(a: Gadt<T>, b: Gadt<T>): Int {
+6 |   (a, b) match {
+7 |   | (GInt _, GInt _ | GStr _) -> 1
+  |                       ^^^^^^
+8 |   | (GStr _, GStr _) -> 2
+
+File "invalid_tests/typechecking/exhaustiveness/gadt_nested_or_unreachable.sk", line 3, characters 36-41:
+The type: String
+1 | base class Gadt<T>
+2 | class GInt(n: Int) extends Gadt<Int>
+3 | class GStr(s: String) extends Gadt<String>
+  |                                    ^^^^^^
+4 |
+
+File "invalid_tests/typechecking/exhaustiveness/gadt_nested_or_unreachable.sk", line 2, characters 33-35:
+Is not a subtype of: Int
+1 | base class Gadt<T>
+2 | class GInt(n: Int) extends Gadt<Int>
+  |                                 ^^^
+3 | class GStr(s: String) extends Gadt<String>
+
