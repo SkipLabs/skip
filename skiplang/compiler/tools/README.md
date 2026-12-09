@@ -40,11 +40,15 @@ deterministic and every module runs in exactly one shard. Within a shard,
 modules above `MIN_SPLIT_SECONDS` fan out to individual `unittest` test methods
 (classes defining `setUpClass` / `tearDownClass` stay intact) across `--jobs`
 workers, each with its own `TMPDIR`, so a shard's wall time is bounded by its
-slowest individual test (~60 s) rather than its slowest whole module (~180 s).
-A module missing from the table, such as a new test file, still runs: it is
-weighted as a median module and the shard's log names it. To refresh the table,
-copy the summed per-module times from the "Modules by elapsed time" block at the
-end of each shard's `command.log` artifact.
+slowest individual test (~40–60 s) rather than its slowest whole module (~305 s).
+`test_reactive_backend` and `test_reactive_backend_opt` likewise partition
+`tests/reactive/codegen/run.sh` into balanced fixture and CLI batches using
+`run.sh --list` and `REACTIVE_TESTS` (verified against drift by
+`test_run_backend_tests.py`). A module missing from the table, such as a new
+test file, still runs: it is weighted as a median module and the shard's log
+names it. To refresh the table, copy the summed per-module times from the
+"Modules by elapsed time" block at the end of each shard's `command.log`
+artifact.
 
 The runner supplies compiler wrappers with explicit library paths for all
 executable tests. Individual modules can also be run with `python3 -m unittest`;

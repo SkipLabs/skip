@@ -43,14 +43,14 @@ DURATION = re.compile(r"^(?P<seconds>\d+(?:\.\d+)?)s\s+(?P<test>\S.*)$")
 # "Modules by elapsed time" block of each shard's log when a module's time
 # changes a lot or a module is added.
 EXPECTED_SECONDS = {
-    "test_reactive_backend": 204.6,
-    "test_archive_metadata_cache": 166.9,
-    "test_reactive_backend_opt": 129.6,
-    "test_archive_index": 99.4,
+    "test_reactive_backend": 305.4,
+    "test_archive_metadata_cache": 203.0,
+    "test_reactive_backend_opt": 172.7,
+    "test_archive_index": 127.0,
+    "test_reactive_incremental": 100.0,
     "test_release_pipeline": 77.2,
-    "test_sequential_checkpoints": 43.2,
-    "test_reactive_incremental": 25.7,
-    "test_subprocess_capture_pipes": 14.3,
+    "test_sequential_checkpoints": 52.0,
+    "test_subprocess_capture_pipes": 23.0,
     "test_branch_replay": 0.4,
     "test_incremental_profile": 0.3,
     "test_persistent_census": 0.3,
