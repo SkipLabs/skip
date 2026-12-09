@@ -377,6 +377,7 @@ Context SKIP_resolve_context(uint64_t, Context context, Context obj,
 void SKIP_call_after_unlock(char*, Context);
 
 void SKIP_throw(void*);
+void SKIP_clearExn(void);
 __attribute__((noreturn)) void SKIP_throw_cruntime(int32_t);
 
 void sk_commit(Contexts, uint32_t);
@@ -455,6 +456,7 @@ void SKIP_gc_pin_all_push(void);
 void SKIP_gc_pin_all_pop(void);
 void SKIP_gc_set_exn_root(void* exn);
 void SKIP_gc_enable(void);
+uint32_t SKIP_gc_is_enabled(void);
 void SKIP_gc_set_threshold(size_t bytes);
 void SKIP_gc_collect(void);
 void SKIP_gc_collect_minor(void);

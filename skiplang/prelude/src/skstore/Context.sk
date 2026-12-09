@@ -1725,7 +1725,10 @@ mutable class Context private {
   // Flushes the pending reads at the end of an EagerDir initialization.
   mutable fun flushDepsAfterInitialization(): void {
     if (this.pendingDeps.isEmpty()) return void;
-    if (this.pendingDepsSize <= kPendingDepsRegionFlushSize) {
+    if (
+      !isLocalGCEnabled() &&
+      this.pendingDepsSize <= kPendingDepsRegionFlushSize
+    ) {
       withRegion(this, (_, context) ~> context.flushDeps())
     } else {
       this.flushDeps()
@@ -3170,6 +3173,15 @@ native fun gUnsafeFree(Contexts): void;
 native fun gUnsafeIncrRefCount(Contexts): void;
 
 @debug
+@cpp_extern("SKIP_gc_is_enabled")
+@no_alloc
+private native fun rawIsLocalGCEnabled(): UInt32;
+
+fun isLocalGCEnabled(): Bool {
+  rawIsLocalGCEnabled() != 0
+}
+
+@debug
 @cpp_extern("SKIP_should_GC")
 @no_alloc
 native fun shouldGC(Obstack): UInt32;
@@ -3566,11 +3578,60 @@ fun runPipeline(
   )
 }
 
+@no_inline
+@gc
+private fun gcWithRegion<T>(
+  pre: Context,
+  f: (Obstack, mutable Context) ~> T,
+): (Context, T) {
+  ctx = pre.mclone();
+  res = f(newObstack(), ctx);
+  (ctx.clone(), res)
+}
+
+@no_inline
+@gc
+private fun gcWithRegionVoid(f: () ~> void): void {
+  f()
+}
+
+@no_inline
+@gc
+private fun gcWithCollectedRegionStep<T: frozen, R: frozen>(
+  ctxSnap: Context,
+  current: T,
+  step: (mutable Context, T) ~> (T, ?R),
+): (Context, ?T, ?R) {
+  ctx = ctxSnap.mclone();
+  (next, done) = step(ctx, current);
+  done match {
+  | Some(r) -> (ctx.clone(), None(), Some(r))
+  | None() -> (ctx.clone(), Some(next), None())
+  }
+}
+
+@no_inline
+@gc
+private fun gcWithRegionLoopStep<T>(f: () -> ?T): ?T {
+  f()
+}
+
+@no_inline
+@gc
+private fun gcWithForkedContext<T>(pre: Context, f: (mutable Context) ~> T): T {
+  f(pre.mclone())
+}
+
 fun withRegion<T>(
   context: mutable Context,
   f: (Obstack, mutable Context) ~> T,
 ): T {
   context.requireWritable();
+  if (isLocalGCEnabled()) {
+    (icontext, copiedResult) = gcWithRegion(context.clone(), f);
+    context.replaceFromSaved(icontext);
+    return copiedResult
+  };
   // Snapshot the parent-obstack state before creating the child region so an
   // exception cannot leave `context` pointing into the destroyed region's
   // freed pages.
@@ -3598,6 +3659,10 @@ fun withRegion<T>(
 }
 
 fun withRegionVoid<T>(f: () ~> void): void {
+  if (isLocalGCEnabled()) {
+    gcWithRegionVoid(f);
+    return void
+  };
   optSaved: ?Obstack = None();
   try {
     !optSaved = Some(newObstack());
@@ -3616,6 +3681,9 @@ fun withRegionVoid<T>(f: () ~> void): void {
 }
 
 fun withRegionValue<T>(f: () ~> T): T {
+  if (isLocalGCEnabled()) {
+    return f()
+  };
   optSaved: ?Obstack = None();
   try {
     !optSaved = Some(newObstack());
@@ -3688,6 +3756,25 @@ fun withCollectedRegion<T: frozen, R: frozen>(
   step: (mutable Context, T) ~> (T, ?R),
 ): R {
   context.requireWritable();
+  if (isLocalGCEnabled()) {
+    ctxSnap = context.clone();
+    current = initial;
+    loop {
+      (nextCtx, nextState, done) = gcWithCollectedRegionStep(
+        ctxSnap,
+        current,
+        step,
+      );
+      done match {
+      | Some(finalResult) ->
+        context.replaceFromSaved(nextCtx);
+        return finalResult
+      | None() ->
+        !ctxSnap = nextCtx;
+        !current = nextState.fromSome()
+      }
+    }
+  };
   profile = Environ.varOpt("SKSTORE_PROFILE").isSome();
   saved = newObstack();
   state = (context.clone(), initial);
@@ -3735,6 +3822,14 @@ fun withCollectedRegion<T: frozen, R: frozen>(
 // down after each iteration. (`Some`'s value is copied out, so it is safe to
 // return region-allocated data from the loop.)
 fun withRegionLoop<T>(f: () -> ?T): T {
+  if (isLocalGCEnabled()) {
+    loop {
+      gcWithRegionLoopStep(f) match {
+      | Some(v) -> return v
+      | None() -> void
+      }
+    }
+  };
   loop {
     saved = newObstack();
     step = try {
@@ -3762,6 +3857,9 @@ fun withForkedContext<T>(
   context: mutable Context,
   f: (mutable Context) ~> T,
 ): T {
+  if (isLocalGCEnabled()) {
+    return gcWithForkedContext(context.clone(), f)
+  };
   optSaved: ?Obstack = None();
   try {
     !optSaved = Some(newObstack());
@@ -3817,6 +3915,15 @@ fun readOnlyWithRegionFold<K, T>(
   value: T,
   fn: (?readonly Context, K, T) ~> T,
 ): T {
+  if (isLocalGCEnabled()) {
+    result = value;
+    loop {
+      it.next() match {
+      | Some(k) -> !result = fn(contextOpt, k, result)
+      | None() -> return result
+      }
+    }
+  };
   optSaved: ?Obstack = None();
   valueInRegion = value;
   try {
@@ -3858,7 +3965,9 @@ fun withRegionFold<K, T>(
 ): T {
   // A mapper with its own regions can retain a large graph. Avoid putting
   // that graph in another region just to copy it when this fold finishes.
-  if (!collect) {
+  // Under the local GC, generational collection handles loop scratch directly
+  // without per-item parent-obstack switching or `shouldGC` polling.
+  if (!collect || isLocalGCEnabled()) {
     result = value;
     loop {
       it.next() match {
@@ -3911,6 +4020,15 @@ fun withRegionFoldRec<K, T>(
   value: T,
   fn: (?mutable Context, K, T) ~> T,
 ): T {
+  if (isLocalGCEnabled()) {
+    result = value;
+    loop {
+      it.next() match {
+      | Some(k) -> !result = fn(contextOpt, k, result)
+      | None() -> return result
+      }
+    }
+  };
   valueInRegion = value;
   levels = 0;
   loop {

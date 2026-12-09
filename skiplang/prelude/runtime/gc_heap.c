@@ -295,8 +295,9 @@ typedef struct {
   size_t major_max_gap;
   size_t major_threshold;
   uint32_t
-      major_ratio_num;   // next_major = live * num / 2 (1=+0.5x, 2=+1x, 4=+2x)
-  uint32_t gc_threads;   // worker threads for parallel major GC (1..4)
+      major_ratio_num;  // next_major = live * num / 2 (1=+0.5x, 2=+1x, 4=+2x)
+  uint32_t gc_threads;  // worker threads for parallel major GC (1..4)
+  uint32_t region_evac_min_blocks;  // min blocks for `@gc` region evacuation
   uintptr_t stack_high;  // top of current thread's native C stack (SKIP64)
   uint64_t minor_collections;
   uint64_t major_collections;
@@ -629,8 +630,20 @@ static void sk_gc_init_heap(void) {
     g_gc_heap.stats_enabled = 1;
     atexit(sk_gc_print_stats_atexit);
   }
+  const char* min_blks_env = getenv("SK_GC_REGION_MIN_BLOCKS");
+  if (min_blks_env != NULL && min_blks_env[0] != '\0') {
+    long mb = atol(min_blks_env);
+    if (mb >= 1) g_gc_heap.region_evac_min_blocks = (uint32_t)mb;
+  }
 #endif
+  if (g_gc_heap.region_evac_min_blocks == 0) {
+    g_gc_heap.region_evac_min_blocks = SK_GC_REGION_EVAC_MIN_BLOCKS;
+  }
   g_gc_heap.major_threshold = g_gc_heap.major_min_threshold;
+}
+
+uint32_t SKIP_gc_is_enabled(void) {
+  return sk_gc_enabled ? 1u : 0u;
 }
 
 static void sk_gc_flush_cursors(void);
@@ -3522,10 +3535,10 @@ static char* sk_gc_region_evac_obj(sk_gc_mark_stack_t* scan_q, char* obj,
   return obj;
 }
 
-static void sk_gc_region_evacuate_roots(void** roots, uint32_t count,
-                                        uint32_t src_rid,
-                                        sk_gc_region_t* src_reg,
-                                        sk_gc_region_t* dst_reg) {
+static size_t sk_gc_region_evacuate_roots(void** roots, uint32_t count,
+                                          uint32_t src_rid,
+                                          sk_gc_region_t* src_reg,
+                                          sk_gc_region_t* dst_reg) {
   uint64_t t0 = g_gc_heap.stats_enabled ? sk_gc_now_ns() : 0;
   sk_gc_mark_stack_t* scan_q = &g_gc_heap.mark_stack;
   sk_gc_mark_stack_init(scan_q, STACK_INIT_CAPACITY);
@@ -3589,17 +3602,22 @@ static void sk_gc_region_evacuate_roots(void** roots, uint32_t count,
   }
   dst_reg->old_bytes += evac_bytes;
   g_gc_heap.old_live_bytes += evac_bytes;
-  g_gc_heap.old_bytes_since_major += evac_bytes;
   if (g_gc_heap.stats_enabled) {
     g_gc_heap.region_evac_ns += sk_gc_now_ns() - t0;
   }
+  return evac_bytes;
 }
 
 static void* sk_gc_region_evacuate_root(void* root, uint32_t src_rid,
                                         sk_gc_region_t* src_reg,
-                                        sk_gc_region_t* dst_reg) {
-  if (root == NULL) return NULL;
-  sk_gc_region_evacuate_roots(&root, 1, src_rid, src_reg, dst_reg);
+                                        sk_gc_region_t* dst_reg,
+                                        size_t* out_evac_bytes) {
+  if (root == NULL) {
+    *out_evac_bytes = 0;
+    return NULL;
+  }
+  *out_evac_bytes =
+      sk_gc_region_evacuate_roots(&root, 1, src_rid, src_reg, dst_reg);
   return root;
 }
 
@@ -3641,14 +3659,17 @@ static void sk_gc_region_exit_common(void* saved, void** roots, uint32_t count,
     sk_gc_region_merge_into(reg, parent);
     fell_back = 1;
   } else {
+    size_t evac_bytes = 0;
     if (count > 0) {
       // Mark destructive forwarding in progress so a mid-evacuation Wasm32 OOM
       // cannot silently resume on half-forwarded region objects.
       sk_gc_in_collect = 2;
       g_gc_heap.region_evac_calls++;
-      sk_gc_region_evacuate_roots(roots, count, reg->id, reg, parent);
+      evac_bytes =
+          sk_gc_region_evacuate_roots(roots, count, reg->id, reg, parent);
     }
     sk_gc_region_free_detached(reg);
+    g_gc_heap.old_bytes_since_major += evac_bytes;
   }
   g_gc_heap.region_depth = target_depth - 1;
   sk_gc_region_restore_parent_cursors(parent);
@@ -3715,8 +3736,11 @@ static int sk_gc_region_collect_with_value(void* saved, void* root_val,
   g_gc_heap.next_region_id++;
   if (g_gc_heap.next_region_id == 0) g_gc_heap.next_region_id = 1;
   reg->id = g_gc_heap.next_region_id;
-  void* res = sk_gc_region_evacuate_root(root_val, old_reg.id, &old_reg, reg);
+  size_t evac_bytes = 0;
+  void* res = sk_gc_region_evacuate_root(root_val, old_reg.id, &old_reg, reg,
+                                         &evac_bytes);
   sk_gc_region_free_detached(&old_reg);
+  g_gc_heap.old_bytes_since_major += evac_bytes;
   sk_gc_in_collect = 0;
   *out = res;
   return 1;
@@ -3734,15 +3758,19 @@ void SKIP_gc_region_exit_void(void* token) {
 void* SKIP_gc_region_exit_ptr(void* token, void* root) {
   if (!sk_gc_region_is_token(token)) return root;
   void* res = root;
-  // Explicit `@gc` scope: always evacuate & reclaim deterministically (>= 1
-  // block or large object).
-  sk_gc_region_exit_common(token, &res, 1, 1, 0);
+  size_t min_blocks = g_gc_heap.region_evac_min_blocks > 0
+                          ? (size_t)g_gc_heap.region_evac_min_blocks
+                          : SK_GC_REGION_EVAC_MIN_BLOCKS;
+  sk_gc_region_exit_common(token, &res, 1, min_blocks, 0);
   return res;
 }
 
 void SKIP_gc_region_exit_ptrs(void* token, void** roots, uint32_t count) {
   if (!sk_gc_region_is_token(token)) return;
-  sk_gc_region_exit_common(token, roots, count, 1, 0);
+  size_t min_blocks = g_gc_heap.region_evac_min_blocks > 0
+                          ? (size_t)g_gc_heap.region_evac_min_blocks
+                          : SK_GC_REGION_EVAC_MIN_BLOCKS;
+  sk_gc_region_exit_common(token, roots, count, min_blocks, 0);
 }
 
 void SKIP_gc_region_unwind(void* token) {

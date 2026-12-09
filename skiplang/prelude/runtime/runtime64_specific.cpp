@@ -193,6 +193,11 @@ void SKIP_replaceExn(void* e) {
   SKIP_gc_set_exn_root(e);
 }
 
+void SKIP_clearExn(void) {
+  exn = NULL;
+  SKIP_gc_set_exn_root(NULL);
+}
+
 static int argc = 0;
 static char** argv = NULL;
 extern char** environ;
