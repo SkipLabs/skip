@@ -60,4 +60,91 @@ fun testWithRegionRestoresContextOnException(): void {
   T.expectTrue(context.maybeGetReads(parent, child).isEmpty())
 }
 
+@test
+fun testWithRegionReclaimsAfterCaughtException(): void {
+  context = SKStore.Context::mcreate{};
+  (res, peakBytes) = SKStore.withRegion(context, (_, ctx) ~> {
+    // Allocate > 8 MiB of scratch and catch an exception inside the region.
+    // `vtry` must clear the caught exception slot (`clearExn`) so it does not
+    // pin the region and block O(1) reclamation on exit.
+    scratch = Array::fillBy(160, _ -> "x".repeat(65536));
+    caught = try {
+      throw WithRegionTestFailure()
+    } catch {
+    | WithRegionTestFailure() -> scratch.size()
+    | exn -> throw exn
+    };
+    peak = SKStore.obstackAllocatedBytes();
+    ctx.setGlobal("AFTER", SKStore.IntFile(caught));
+    (caught, peak)
+  });
+  afterBytes = SKStore.obstackAllocatedBytes();
+  T.expectEq(res, 160);
+  T.expectEq(
+    SKStore.IntFile::type(context.getGlobal("AFTER").fromSome()).value,
+    160,
+  );
+  if (SKStore.isLocalGCEnabled()) {
+    T.expectTrue(
+      afterBytes + 4 * 1024 * 1024 < peakBytes,
+      `expected region scratch reclamation after caught exception (peak=${peakBytes}, after=${afterBytes})`,
+    )
+  }
+}
+
+@test
+fun testWithRegionHelpersAndFolds(): void {
+  // withRegionVoid normal + throw
+  SKStore.withRegionVoid(() ~> {
+    _ = Array::fillBy(128, i -> i.toString());
+    void
+  });
+  voidThrew = false;
+  try {
+    SKStore.withRegionVoid(() ~> throw WithRegionTestFailure())
+  } catch {
+  | WithRegionTestFailure() -> !voidThrew = true
+  | exn -> throw exn
+  };
+  T.expectTrue(voidThrew);
+
+  // withRegionValue
+  val = SKStore.withRegionValue(() ~> "hello-" + 42);
+  T.expectEq(val, "hello-42");
+
+  // withRegionLoop
+  n = 0;
+  loopRes = SKStore.withRegionLoop(() -> {
+    !n = n + 1;
+    if (n < 4) None() else Some(n * 10)
+  });
+  T.expectEq(loopRes, 40);
+
+  // readOnlyWithRegionFold / withRegionFold / withRegionFoldRec
+  ctx = SKStore.Context::mcreate{};
+  roSum = SKStore.readOnlyWithRegionFold(
+    Some(ctx),
+    Range(1, 101).iterator(),
+    0,
+    (_, k, acc) ~> acc + k,
+  );
+  T.expectEq(roSum, 5050);
+
+  foldSum = SKStore.withRegionFold(
+    Some(ctx),
+    Range(1, 101).iterator(),
+    0,
+    (_, k, acc) ~> acc + k,
+  );
+  T.expectEq(foldSum, 5050);
+
+  recSum = SKStore.withRegionFoldRec(
+    Some(ctx),
+    Range(1, 201).iterator(),
+    0,
+    (_, k, acc) ~> acc + k,
+  );
+  T.expectEq(recSum, 20100)
+}
+
 module end;
