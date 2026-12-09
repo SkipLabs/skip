@@ -224,23 +224,20 @@ mutable class Subtyping(
     | None() -> None()
     | Some((host, gmethod)) ->
       gmethod.function.map(makeFunction -> {
-        targs = if (gmethod.tparams.isEmpty()) {
-          Array[]
+        targs = if (
+          gmethod.tparams.isEmpty() ||
+          gmethod.tparamInherit.isEmpty()
+        ) {
+          if (gmethod.tparams.isEmpty()) Array[] else methodTargs
         } else {
-          gmethod.tparamInherit.maybeGet(
-            ReactiveTypes.tparamInheritKey(source),
-          ) match {
-          | None() -> methodTargs
-          | Some(_) ->
-            ReactiveTypes.resolveMethodTargs(
-              context,
-              this.converter,
-              host,
-              method,
-              source,
-              methodTargs,
-            ).i1
-          }
+          ReactiveTypes.resolveMethodTargs(
+            context,
+            this.converter,
+            host,
+            method,
+            source,
+            methodTargs,
+          ).i1
         };
         ReactiveModel.Instance::create(
           makeFunction(context, host.generic),

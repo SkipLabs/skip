@@ -446,23 +446,36 @@ fun resolveMethodTargs(
   methodTargs: Array<O.GType>,
 ): (O.LazyGClass, Array<O.GType>) {
   findMethod(context, converter, recv, method) match {
-  | Some((host, gmethod)) ->
-    gmethod.tparamInherit.maybeGet(tparamInheritKey(source)) match {
-    | Some(replacement) ->
-      hostClass = converter.getGClass(context, host.generic, FileRange.builtin);
-      sourceTparams = if (methodTargs.isEmpty()) Array[] else {
-        srcCls = converter.getGClass(context, source, FileRange.builtin);
-        srcCls.methods.maybeGet(method) match {
-        | Some(m) -> m.tparams
-        | None() ->
-          srcHost = srcCls.methodSources[method];
+  | Some((host, gmethod)) if (!gmethod.tparamInherit.isEmpty()) ->
+    // When `source` omitted copydown for `method`, its method lives on
+    // `srcHost = source.methodSources[method]`. Look up `tparamInherit` under
+    // `srcHost` so the replacement's type-parameter IDs match `srcHost`'s
+    // `m.tparams` rather than `source`'s discarded copy.
+    srcCls = converter.getGClass(context, source, FileRange.builtin);
+    (resolvedSource, sourceTparams) = srcCls.methods.maybeGet(method) match {
+    | Some(m) -> (source, m.tparams)
+    | None() ->
+      srcCls.methodSources.maybeGet(method) match {
+      | Some(srcHost) ->
+        (
+          srcHost,
           converter.getGClass(context, srcHost, FileRange.builtin).methods[
             method,
-          ].tparams
-        }
+          ].tparams,
+        )
+      | None() -> (source, Array[])
+      }
+    };
+    gmethod.tparamInherit.maybeGet(tparamInheritKey(resolvedSource)) match {
+    | Some(replacement) ->
+      hostClass = converter.getGClass(context, host.generic, FileRange.builtin);
+      boundSourceTparams = if (methodTargs.isEmpty()) {
+        Array[]
+      } else {
+        sourceTparams
       };
       env = ReactiveModel.bindings(
-        hostClass.tparams.concat(sourceTparams),
+        hostClass.tparams.concat(boundSourceTparams),
         host.targs.concat(methodTargs),
       );
       (
@@ -473,7 +486,7 @@ fun resolveMethodTargs(
       )
     | None() -> (source, methodTargs)
     }
-  | None() -> (source, methodTargs)
+  | _ -> (source, methodTargs)
   }
 }
 
