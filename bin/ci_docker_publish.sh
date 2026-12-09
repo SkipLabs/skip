@@ -1,0 +1,167 @@
+#!/bin/bash
+#
+# ci_docker_publish.sh — shared multi-arch CI Docker image publisher.
+# Runs the exact same buildx bake (push-by-digest) and imagetools merge +
+# attestation verification on both GitHub Actions and Buildkite.
+#
+# Usage:
+#   bin/ci_docker_publish.sh build-arch <arch> <platform> <meta_out_json>
+#   bin/ci_docker_publish.sh merge [--expected-platforms N] <meta_dir>
+
+set -euo pipefail
+
+cmd_build_arch() {
+  if [ "$#" -ne 3 ]; then
+    echo "usage: $0 build-arch <arch> <platform> <meta_out_json>" >&2
+    exit 2
+  fi
+  local arch="$1" platform="$2" meta_out="$3"
+  local raw_meta bake_plan expected count
+  raw_meta=$(mktemp)
+  trap 'echo "=== Disk space after build ($arch) ==="; df -h / || true; rm -f "$raw_meta"' RETURN
+
+  # Each runner pushes by digest, which needs a name with no tag, so replace
+  # each target's `skiplabs/foo:latest` with a bare repository. Derived from
+  # the bake "ci" group rather than listed here, so this script cannot
+  # disagree with docker-bake.hcl about what we publish.
+  bake_plan=$(docker buildx bake -f docker-bake.hcl --print ci)
+  expected=$(jq '.group.ci.targets | length' <<< "$bake_plan")
+  mapfile -t tag_sets < <(
+    jq -r '.group.ci.targets[] as $t
+           | .target[$t].tags[0]
+           | sub(":.*$"; "")
+           | "\($t).tags=docker.io/\(.)"' <<< "$bake_plan"
+  )
+  if [ "${#tag_sets[@]}" -ne "$expected" ] || [ "$expected" -eq 0 ]; then
+    echo "ERROR: resolved ${#tag_sets[@]} tag override(s), expected $expected" >&2
+    exit 1
+  fi
+
+  echo "=== Disk space before build ($arch) ==="
+  df -h /
+
+  local bake_args=(
+    -f ./docker-bake.hcl
+    --pull
+    --provenance=mode=max
+    --sbom=true
+    --metadata-file "$raw_meta"
+    --set "*.platform=$platform"
+    --set "*.output=type=image,push-by-digest=true,name-canonical=true,push=true"
+  )
+  local s
+  for s in "${tag_sets[@]}"; do
+    bake_args+=(--set "$s")
+  done
+
+  docker buildx bake "${bake_args[@]}" ci
+
+  mkdir -p "$(dirname "$meta_out")"
+  # Two things in the metadata are not pushed images and must not be counted:
+  # buildx.build.warnings (not an object) and targets reached only as a named
+  # context dependency (no containerimage.digest).
+  jq '[to_entries[]
+       | select(.value | type == "object"
+                and has("containerimage.digest"))
+       | {image: .value["image.name"],
+          digest: .value["containerimage.digest"]}]' \
+    "$raw_meta" > "$meta_out"
+  cat "$meta_out"
+
+  count=$(jq 'length' "$meta_out")
+  if [ "$count" -ne "$expected" ]; then
+    echo "ERROR: pushed $count image(s) for $arch, expected $expected" >&2
+    exit 1
+  fi
+}
+
+cmd_merge() {
+  local expected_platforms=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --expected-platforms)
+        [ "$#" -ge 2 ] || { echo "usage: $0 merge [--expected-platforms N] <meta_dir>" >&2; exit 2; }
+        expected_platforms="$2"
+        shift 2
+        ;;
+      -*)
+        echo "usage: $0 merge [--expected-platforms N] <meta_dir>" >&2
+        exit 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  if [ "$#" -ne 1 ]; then
+    echo "usage: $0 merge [--expected-platforms N] <meta_dir>" >&2
+    exit 2
+  fi
+  local meta_dir="$1"
+  local images_json
+  images_json=$(mktemp)
+  trap 'rm -f "$images_json"' RETURN
+
+  shopt -s nullglob
+  local files=("$meta_dir"/*.json)
+  local platforms=${#files[@]}
+  if [ "$platforms" -eq 0 ]; then
+    echo "ERROR: no build metadata JSON files found in $meta_dir" >&2
+    exit 1
+  fi
+  if [ -n "$expected_platforms" ] && [ "$platforms" -ne "$expected_platforms" ]; then
+    echo "ERROR: found $platforms build metadata file(s) in $meta_dir, expected $expected_platforms" >&2
+    exit 1
+  fi
+
+  jq -s 'add | group_by(.image)
+         | map({image: .[0].image, digests: map(.digest)})' \
+    "${files[@]}" > "$images_json"
+  cat "$images_json"
+
+  # Check every image before publishing any of them. Interleaving the two would
+  # let an image that sorts early get its :latest updated before a later one
+  # fails, which is the split-state this is meant to prevent.
+  local image digests
+  while IFS=$'\t' read -r image digests; do
+    read -r -a refs <<< "$digests"
+    if [ "${#refs[@]}" -ne "$platforms" ]; then
+      echo "ERROR: $image has ${#refs[@]} digest(s), expected $platforms" >&2
+      exit 1
+    fi
+  done < <(jq -r '.[] | "\(.image)\t\(.digests | join(" "))"' "$images_json")
+
+  while IFS=$'\t' read -r image digests; do
+    read -r -a refs <<< "$digests"
+    local args=() d
+    for d in "${refs[@]}"; do
+      args+=("$image@$d")
+    done
+    docker buildx imagetools create -t "$image:latest" "${args[@]}"
+  done < <(jq -r '.[] | "\(.image)\t\(.digests | join(" "))"' "$images_json")
+
+  # Verify attestations survived the merge: each platform contributes its image
+  # manifest plus an attestation manifest.
+  local expected_manifests=$((platforms * 2)) raw total attested
+  while read -r image; do
+    raw=$(docker buildx imagetools inspect "$image:latest" --raw)
+    total=$(jq '.manifests | length' <<< "$raw")
+    attested=$(jq '[.manifests[]
+                    | select(.annotations["vnd.docker.reference.type"]
+                             == "attestation-manifest")] | length' <<< "$raw")
+    echo "$image: $total manifest(s), $attested attestation(s)"
+    if [ "$total" -ne "$expected_manifests" ] || [ "$attested" -ne "$platforms" ]; then
+      echo "ERROR: $image: expected $expected_manifests manifests and $platforms attestations" >&2
+      exit 1
+    fi
+  done < <(jq -r '.[].image' "$images_json")
+}
+
+case "${1:-}" in
+  build-arch) shift; cmd_build_arch "$@" ;;
+  merge) shift; cmd_merge "$@" ;;
+  *)
+    echo "usage: $0 {build-arch <arch> <platform> <meta_out_json>|merge <meta_dir>}" >&2
+    exit 2
+    ;;
+esac

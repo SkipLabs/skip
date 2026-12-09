@@ -1,7 +1,7 @@
 #!/bin/bash
 
-# Assert that every skiplabs/ image CircleCI pulls is published by the "ci"
-# group in docker-bake.hcl.
+# Assert that every skiplabs/ image CI (CircleCI or Buildkite) pulls is
+# published by the "ci" group in docker-bake.hcl.
 #
 # The relation is a subset, not equality: skiplang-bin-builder is published but
 # never pulled by CI. What must not happen is the other direction -- a CI job
@@ -17,11 +17,9 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 REPO="$SCRIPT_DIR/.."
 
-mapfile -t pulled < <(
-    grep -ohP 'image:\s+skiplabs/\K[^:\s]+' "$REPO"/.circleci/*.yml | sort -u
-)
+mapfile -t pulled < <(python3 "$REPO/ci/render.py" --list-images)
 if [[ ${#pulled[@]} -eq 0 ]]; then
-    echo "Error: no skiplabs/ images found in .circleci/*.yml" >&2
+    echo "Error: no skiplabs/ images found in CI spec" >&2
     exit 1
 fi
 
@@ -37,11 +35,11 @@ fi
 
 missing=$(comm -23 <(printf '%s\n' "${pulled[@]}") <(printf '%s\n' "${published[@]}"))
 if [[ -n "$missing" ]]; then
-    echo "Error: pulled by CircleCI but not published by bake group \"ci\":" >&2
+    echo "Error: pulled by CI but not published by bake group \"ci\":" >&2
     echo "$missing" | sed 's/^/  skiplabs\//' >&2
     echo "Add it to the \"ci\" group in docker-bake.hcl, or CI will pull an" >&2
     echo "image that nothing keeps up to date." >&2
     exit 1
 fi
 
-echo "OK: ${#pulled[@]} image(s) pulled by CircleCI, all published by bake group \"ci\""
+echo "OK: ${#pulled[@]} image(s) pulled by CI, all published by bake group \"ci\""

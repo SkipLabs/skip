@@ -29,7 +29,7 @@ command that exceeded them.
 
 CircleCI's `backend-regressions` job splits the test modules across
 `parallelism` containers. The count is the `shards` parameter of that job in
-`.circleci/base.yml` (default 2); change it only there. Each container runs
+`ci/spec.py` (`backend-regressions` `shards`) (default 2); change it only there. Each container runs
 `run_backend_tests.py --shard "$CIRCLE_NODE_INDEX/$CIRCLE_NODE_TOTAL"` with the
 same `--jobs 8` and 14 GiB RSS guard as a single `xlarge.gen2` container, and
 stores its evidence under `backend-regressions/regressions-<index>/`.

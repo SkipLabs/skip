@@ -13,6 +13,7 @@ on:
       - 'skiplang/compiler/src/SkipParser.sk'
       - 'skiplang/compiler/src/SkipLexer.sk'
       - '.github/workflows/tree-sitter-skip.yml'
+      - 'bin/ci_tree_sitter.sh'
   push:
     branches: [main]
     paths:
@@ -20,6 +21,7 @@ on:
       - 'skiplang/compiler/src/SkipParser.sk'
       - 'skiplang/compiler/src/SkipLexer.sk'
       - '.github/workflows/tree-sitter-skip.yml'
+      - 'bin/ci_tree_sitter.sh'
     tags:
       - 'tree-sitter-skip-v*'
 
@@ -42,28 +44,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Generate parser and Rust bindings
-        working-directory: skiplang/tree-sitter-skip
-        run: |
-          npm install --no-audit --no-fund
-          npx tree-sitter init --update
-          npx tree-sitter generate
-
-      - name: Run tree-sitter corpus, highlight, and tag tests
-        working-directory: skiplang/tree-sitter-skip
-        run: npx tree-sitter test
-
-      - name: Parse all valid .sk files in repository
-        working-directory: skiplang/tree-sitter-skip
-        run: |
-          git ls-files '../../*.sk' | grep -v 'invalid_tests/' | xargs npx tree-sitter parse --quiet --stat
-
-      - name: Test Rust crate and dry-run crates.io package
-        working-directory: skiplang/tree-sitter-skip
-        run: |
-          cargo test
-          cargo package --list --allow-dirty
-          cargo publish --dry-run --allow-dirty
+      - name: Generate parser, test grammar, parse repo .sk files, and test Rust crate
+        run: bin/ci_tree_sitter.sh --require-cargo
 
   publish:
     if: >-

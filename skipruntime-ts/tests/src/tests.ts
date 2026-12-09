@@ -2182,8 +2182,8 @@ export function initTests(
       service = await initService(await postgresService(inresource));
       await pgClient.connect();
     } catch {
-      if ("CIRCLECI" in process.env) {
-        throw new Error("Failed to set up CircleCI environment with Postgres.");
+      if ("CIRCLECI" in process.env || "BUILDKITE" in process.env) {
+        throw new Error("Failed to set up CI environment with Postgres.");
       }
       console.warn(
         "Skipping testPostgres since no local PostgreSQL instance found;",
@@ -2360,8 +2360,8 @@ INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, t
       }).producer();
       await producer.connect();
     } catch {
-      if ("CIRCLECI" in process.env) {
-        throw new Error("Failed to set up CircleCI environment with Kafka.");
+      if ("CIRCLECI" in process.env || "BUILDKITE" in process.env) {
+        throw new Error("Failed to set up CI environment with Kafka.");
       }
       console.warn("Skipping testKafka since no local Kafka cluster found;");
       console.warn("To test properly, run the following then retry:");

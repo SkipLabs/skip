@@ -178,7 +178,7 @@ QUEUE_LABEL=${MERGE_BOT_QUEUE_LABEL:-merge-queue}
 BASE_BRANCH=main
 PUSH_SETTLE_SECONDS=${MERGE_BOT_PUSH_SETTLE_SECONDS:-15} # grace window for GitHub to recompute mergeability after a push
 # Branch protection on main requires the `ci/circleci: setup` and
-# `ci/circleci: ci/all-checks` contexts (see .circleci/base.yml). Note the
+# `ci/circleci: ci/all-checks` contexts (see ci/spec.py and ci/render.py). Note the
 # aggregate all-checks context is a no-op job and may be absent from the
 # rollup, so red-CI detection looks at every `ci/circleci:*` context instead.
 
