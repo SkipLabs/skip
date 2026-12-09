@@ -3368,15 +3368,23 @@ static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
                                                 void* const* ignore_roots,
                                                 uint32_t ignore_count) {
   uint32_t rid = reg->id;
-  void* checks[SK_GC_PIN_RING_SIZE + 2];
-  size_t n = 0;
-  checks[n++] = sk_gc_exn_root;
-  checks[n++] = SKIP_getExn();
-  for (uint32_t i = 0; i < SK_GC_PIN_RING_SIZE; i++) {
-    checks[n++] = g_gc_heap.pin_ring[i];
+  // Never ignore `sk_gc_exn_root` or `SKIP_getExn()`: region evacuation cannot
+  // rewrite the runtime's `exn` global, so if an active exception lives in
+  // `rid`, fall back to a safe merge instead of leaving `SKIP_getExn()`
+  // dangling.
+  void* exn_checks[2] = {sk_gc_exn_root, SKIP_getExn()};
+  for (size_t i = 0; i < 2; i++) {
+    void* p = exn_checks[i];
+    if (p == NULL) continue;
+    sk_gc_block_t* blk = sk_gc_find_block(p);
+    if (blk != NULL && blk->region_id == rid) return 1;
+    if (g_gc_heap.large_set_len > 0) {
+      sk_gc_large_t* lg = sk_gc_find_large_obj(p);
+      if (lg != NULL && lg->region_id == rid) return 1;
+    }
   }
-  for (size_t i = 0; i < n; i++) {
-    void* p = checks[i];
+  for (uint32_t i = 0; i < SK_GC_PIN_RING_SIZE; i++) {
+    void* p = g_gc_heap.pin_ring[i];
     if (p == NULL) continue;
     int ignored = 0;
     for (uint32_t j = 0; j < ignore_count; j++) {
@@ -3759,6 +3767,9 @@ static size_t sk_gc_region_evacuate_roots(void** roots, uint32_t count,
                                           dst_reg, &evac_bytes, &dummy_young);
       roots[i] = moved;
       if (sk_gc_exn_root == orig) sk_gc_exn_root = moved;
+      for (uint32_t k = 0; k < SK_GC_PIN_RING_SIZE; k++) {
+        if (g_gc_heap.pin_ring[k] == orig) g_gc_heap.pin_ring[k] = moved;
+      }
     }
   }
   while (scan_q->head > 0) {

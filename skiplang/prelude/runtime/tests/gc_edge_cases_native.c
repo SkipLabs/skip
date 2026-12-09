@@ -152,13 +152,12 @@ static void test_region_exn_root_valid(void) {
   test_node_t* orig_exc = exc;
   test_node_t* moved_exc = (test_node_t*)SKIP_gc_region_exit_ptr(tok, exc);
   test_node_t* active_exn = (test_node_t*)SKIP_getExn();
-  // PINNED BUG: SKIP_getExn() still points at freed orig_exc != moved_exc.
-  assert(moved_exc != orig_exc && active_exn == orig_exc &&
-         active_exn->val != 0xCAFE);
+  assert(moved_exc == orig_exc && active_exn == moved_exc &&
+         active_exn->val == 0xCAFE);
 }
 
-// 3. Region exit leaves pin_ring[0] pointing to freed memory when it matches
-//    a returned root.
+// 3. Region exit updates pin entries matching an evacuated root so pinned
+//    handles never dangle.
 static void test_region_pin_root_updated(void) {
   setenv("SK_GC_STRESS", "1", 1);
   SKIP_gc_enable();
@@ -174,8 +173,7 @@ static void test_region_pin_root_updated(void) {
   test_node_t* orig_obj = obj;
   test_node_t* moved_obj = (test_node_t*)SKIP_gc_region_exit_ptr(tok, obj);
   test_node_t* pinned = (test_node_t*)g_gc_heap.pin_ring[0];
-  // PINNED BUG: pin_ring[0] still points at freed orig_obj.
-  assert(moved_obj != orig_obj && pinned == orig_obj && pinned->val != 0xBEEF);
+  assert(moved_obj != orig_obj && pinned == moved_obj && pinned->val == 0xBEEF);
 }
 
 // 4. sk_gc_region_free_detached double-subtracts OLD large objects from
