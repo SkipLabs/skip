@@ -1119,9 +1119,20 @@ tui_draw_loading() { # $1=refresh seconds; immediate frame so the screen is neve
     printf '\033[J'
 }
 
-cmd_watch() {
-    local interval=${1:-5}
+cmd_ui() { # [--start] [interval]
+    local start_bot=0 interval=5
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --start) start_bot=1; shift ;;
+            [0-9]*) interval=$1; shift ;;
+            *) die "ui: unknown argument: $1" ;;
+        esac
+    done
     if [ ! -t 1 ] || [ ! -t 0 ] || [ -n "${NO_COLOR:-}" ]; then
+        if [ "$start_bot" = "1" ]; then
+            cmd_run --headless
+            return $?
+        fi
         # no terminal (or NO_COLOR): plain refreshing board
         trap 'echo; exit 0' INT TERM
         while :; do
@@ -1130,18 +1141,47 @@ cmd_watch() {
             sleep "$interval"
         done
     fi
+    if [ "$start_bot" = "1" ]; then
+        local spid
+        spid=$(bot_pid)
+        if [ -n "$spid" ]; then
+            UI_MSG="Attached to running merge-bot (pid $spid)"
+        else
+            spid=$(ui_start_bot)
+            UI_MSG="✓ Started merge-bot (pid $spid)"
+        fi
+    fi
     printf '\033[?1049h\033[?25l' # alternate screen, hide cursor
-    trap 'printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
+    trap '[ -n "$UI_OWNED_BOT_PID" ] && ui_stop_bot || true; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
     trap 'printf "\033[?25h\033[?1049l"' EXIT
     tui_draw_loading "$interval"
-    local key d
+    local key d rc skip_fetch=0
     while :; do
-        d=$(board_data 2>>"$LOG_FILE") || d='{"error":"board_data failed (gh/jq?)"}'
+        if [ "$skip_fetch" = "0" ] || [ -z "${d:-}" ]; then
+            d=$(board_data 2>>"$LOG_FILE") || d='{"error":"board_data failed (gh/jq?)"}'
+        fi
+        skip_fetch=0
         tui_draw "$d" "$interval"
-        key=""
-        IFS= read -r -t "$interval" -n 1 -s key || true
-        [ "$key" = "q" ] && break
+        key=$(tui_read_key "$interval")
+        [ -n "$key" ] || continue
+        rc=0
+        tui_dispatch_key "$key" || rc=$?
+        case "$rc" in
+            1)
+                [ -n "$UI_OWNED_BOT_PID" ] && ui_stop_bot || true
+                break
+                ;;
+            2)
+                UI_OWNED_BOT_PID=""
+                break
+                ;;
+            3) skip_fetch=1 ;;
+        esac
     done
+}
+
+cmd_watch() {
+    cmd_ui "$@"
 }
 
 # ---------------------------------------------------------------------------
@@ -2964,7 +3004,7 @@ main() {
         pick) cmd_pick "$@" ;;
         status) cmd_status "$@" ;;
         board) cmd_board "$@" ;;
-        watch) cmd_watch "$@" ;;
+        ui | watch) cmd_ui "$@" ;;
         prepare) cmd_prepare "$@" ;;
         push) cmd_push "$@" ;;
         abort) cmd_abort "$@" ;;
@@ -2974,9 +3014,26 @@ main() {
         unauto) cmd_unauto "$@" ;;
         process) cmd_process "$@" ;;
         retry-red) cmd_retry_red "$@" ;;
-        run) cmd_run "$@" ;;
+        run)
+            local headless=0 arg
+            for arg in "$@"; do
+                [ "$arg" = "--headless" ] && headless=1
+            done
+            if [ "$headless" = "1" ] || [ ! -t 1 ] || [ ! -t 0 ] || [ -n "${NO_COLOR:-}" ]; then
+                cmd_run "$@"
+            else
+                cmd_ui --start "$@"
+            fi
+            ;;
         selftest) cmd_selftest ;;
-        "") usage; return 1 ;;
+        "")
+            if [ -t 1 ] && [ -t 0 ] && [ -z "${NO_COLOR:-}" ]; then
+                cmd_ui
+            else
+                usage
+                return 1
+            fi
+            ;;
         *) die "unknown command: $cmd (try --help)" ;;
     esac
 }
