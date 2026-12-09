@@ -46,13 +46,17 @@ static char* shallow_copy(char* obj, size_t memsize, size_t leftsize,
 }
 
 static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
-                                    sk_cell_t* large_page) {
+                                    sk_cell_t* large_page,
+                                    void** inflight_root) {
   SKIP_gc_type_t* ty = get_gc_type(obj);
 
   size_t len = skip_object_len(ty, obj);
   size_t memsize = ty->m_userByteSize * len;
   size_t leftsize = uninterned_metadata_byte_size(ty);
   char* result = shallow_copy(obj, memsize, leftsize, large_page);
+  if (inflight_root != NULL) {
+    *inflight_root = result;
+  }
 
   if ((ty->m_refsHintMask & 1) != 0) {
     const size_t refMaskWordBitSize = sizeof(ty->m_refMask[0]) * 8;
@@ -91,7 +95,7 @@ static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
 
 __attribute__((unused)) static char* SKIP_copy_obj(sk_stack_t* st, char* obj,
                                                    sk_cell_t* large_page) {
-  return SKIP_copy_obj_internal(st, NULL, obj, large_page);
+  return SKIP_copy_obj_internal(st, NULL, obj, large_page, NULL);
 }
 
 static char* SKIP_copy_string(char* obj, sk_cell_t* large_page) {
@@ -129,10 +133,11 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
       sk_gc_frame_t* prev;
       uint32_t count;
       uint32_t reserved;
-      void* roots[1];
+      void* roots[2];
     } body;
   } gc_frame;
   gc_frame.body.roots[0] = obj;
+  gc_frame.body.roots[1] = NULL;
   int pushed_gc_frame = 0;
   if (gc_enabled && sk_copy_gc_push_frame_hook != NULL &&
       sk_copy_gc_pop_frame_hook != NULL
@@ -141,7 +146,7 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
       sk_copy_gc_get_frame_hook() != NULL
 #endif
   ) {
-    sk_copy_gc_push_frame_hook(&gc_frame.hdr, 1);
+    sk_copy_gc_push_frame_hook(&gc_frame.hdr, 2);
     pushed_gc_frame = 1;
   }
   sk_stack3_push(st, &obj, &gc_frame.body.roots[0], NULL);
@@ -184,11 +189,13 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
         continue;
       }
       void* copied_ptr = SKIP_copy_string(toCopy, large_page);
+      gc_frame.body.roots[1] = copied_ptr;
       sk_stack3_push(st3, (void**)toCopy, *(void**)toCopy,
                      (void*)(uintptr_t)(str->size));
       str->size = (uint32_t)-1;
       *(void**)toCopy = copied_ptr;
       *slot = copied_ptr;
+      gc_frame.body.roots[1] = NULL;
       if (owner != NULL && sk_copy_gc_wb_hook != NULL) {
         sk_copy_gc_wb_hook(owner, copied_ptr);
       }
@@ -202,7 +209,8 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
     // forwarding pointer to the copied object, with the lsb set to
     // distinguish it from vtable pointers
     if (((uintptr_t)vtable_ptr & 1) == 0) {
-      copied_ptr = SKIP_copy_obj_internal(NULL, st, toCopy, large_page);
+      copied_ptr = SKIP_copy_obj_internal(NULL, st, toCopy, large_page,
+                                          &gc_frame.body.roots[1]);
       sk_stack_push(restore, (void**)addr_vtable_ptr, vtable_ptr);
       *addr_vtable_ptr = (void*)((uintptr_t)copied_ptr | 1);
     } else {
@@ -210,6 +218,7 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
     }
 
     *slot = copied_ptr;
+    gc_frame.body.roots[1] = NULL;
     if (owner != NULL && sk_copy_gc_wb_hook != NULL) {
       sk_copy_gc_wb_hook(owner, copied_ptr);
     }

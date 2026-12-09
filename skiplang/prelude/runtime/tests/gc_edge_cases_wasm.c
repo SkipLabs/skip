@@ -508,8 +508,8 @@ int test_w9_copy_roots_inflight_obj(void) {
   uint64_t m0 = SKIP_gc_major_collections();
   void* copied = SKIP_copy_with_pages(src_arr->data, 1, &page_cell);
   uint64_t m1 = SKIP_gc_major_collections();
-  // PINNED BUG: `copied`'s block was swept & freed during sk_stack3_push.
-  return (sk_gc_find_block(copied) == NULL && m1 > m0) ? 0 : 1;
+  return (copied != NULL && sk_gc_find_block(copied) != NULL && m1 > m0) ? 0
+                                                                         : 1;
 }
 
 // W10: Early OOM in sk_gc_collect_major_internal must not wipe recyclable[] or
