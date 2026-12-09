@@ -13,6 +13,26 @@
 /* String implementation */
 /*****************************************************************************/
 
+static void (*sk_string_gc_pin_push_hook)(void) = NULL;
+static void (*sk_string_gc_pin_pop_hook)(void) = NULL;
+
+void sk_string_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void)) {
+  sk_string_gc_pin_push_hook = push_fn;
+  sk_string_gc_pin_pop_hook = pop_fn;
+}
+
+static inline void sk_string_pin_push(void) {
+#ifdef SKIP32
+  if (sk_string_gc_pin_push_hook != NULL) sk_string_gc_pin_push_hook();
+#endif
+}
+
+static inline void sk_string_pin_pop(void) {
+#ifdef SKIP32
+  if (sk_string_gc_pin_pop_hook != NULL) sk_string_gc_pin_pop_hook();
+#endif
+}
+
 uint32_t SKIP_is_string(char* obj) {
   void** vtable_ptr = container_of(obj, sk_class_inst_t, data)->vtable;
   return (uintptr_t)vtable_ptr & 0x2;
@@ -36,11 +56,13 @@ SkipInt SKIP_String_hash(char* obj) {
   return (SkipInt)str->hash;
 }
 
-// Allocates and nul-terminates a string (with no data nor hash).
+// Allocates and nul-terminates a string (tagged with bit 1 in hash so GC
+// immediately recognizes it as a String before `sk_string_set_hash` runs).
 char* sk_string_alloc(uint32_t size) {
   sk_string_t* obj =
       (sk_string_t*)SKIP_Obstack_alloc(sk_string_header_size + size + 1);
   obj->size = size;
+  obj->hash = 2;
   char* str = &obj->data[0];
   str[size] = '\0';
   return str;
@@ -55,7 +77,10 @@ char* sk_string_create(const char* buffer, uint32_t size) {
 
 char* SKIP_String__fromUtf8(char* /* class */, char* array) {
   uint32_t size = SKIP_getArraySize(array);
-  return sk_string_create(array, size);
+  sk_string_pin_push();
+  char* result = sk_string_create(array, size);
+  sk_string_pin_pop();
+  return result;
 }
 
 uint8_t SKIP_String_getByte(unsigned char* bytes, SkipInt idx) {
@@ -74,7 +99,9 @@ char* SKIP_String_StringIterator__substring(sk_StringIterator* argStart,
   SkipInt end = argEnd->i;
   SkipInt size = end - start;
   char* buffer = argStart->string_data + start;
+  sk_string_pin_push();
   char* result = sk_string_create(buffer, size);
+  sk_string_pin_pop();
   return result;
 }
 
@@ -100,7 +127,9 @@ unsigned char* SKIP_String__fromChars(const unsigned char* /* dumb */,
       SKIP_invalid_utf8();
     }
   }
+  sk_string_pin_push();
   unsigned char* result = (unsigned char*)sk_string_alloc(result_size);
+  sk_string_pin_pop();
   int j = 0;
   for (i = 0; i < size; i++) {
     uint32_t code = src[i];
@@ -141,7 +170,9 @@ unsigned char* SKIP_String__fromChars(const unsigned char* /* dumb */,
 char* SKIP_String_concat2(char* str1, char* str2) {
   uint32_t size1 = SKIP_String_byteSize(str1);
   uint32_t size2 = SKIP_String_byteSize(str2);
+  sk_string_pin_push();
   char* result = sk_string_alloc(size1 + size2);
+  sk_string_pin_pop();
   memcpy(result, (const char*)str1, size1);
   memcpy(result + size1, (const char*)str2, size2);
   sk_string_set_hash(result);
@@ -157,7 +188,9 @@ char* SKIP_String_concatN(char** arr) {
     byte_size += SKIP_String_byteSize(arr[i]);
   }
 
+  sk_string_pin_push();
   char* result = sk_string_alloc(byte_size);
+  sk_string_pin_pop();
   char* buffer = result;
 
   for (i = 0; i < arr_size; i++) {
@@ -202,7 +235,9 @@ char* SKIP_largest_string() {
 
 void* SKIP_String_unsafeSlice(unsigned char* str, SkipInt n1, SkipInt n2) {
   size_t size = n2 - n1;
+  sk_string_pin_push();
   char* result = sk_string_alloc(size);
+  sk_string_pin_pop();
   memcpy(result, str + n1, size);
   sk_string_set_hash(result);
   return result;

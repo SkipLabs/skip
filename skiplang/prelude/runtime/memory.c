@@ -50,8 +50,15 @@ _Static_assert(sizeof(sk32_seg_t) == SK32_SEG_HDR_SIZE,
 static sk32_seg_t* sk32_graph_partial[SK32_SMALL_SLOT_COUNT] = {0};
 static sk32_seg_t* sk32_noscan_partial[SK32_SMALL_SLOT_COUNT] = {0};
 static void* sk32_large_free[SK_ALLOC_SLOT_COUNT] = {0};
+static void* sk32_p_large_free[SK_ALLOC_SLOT_COUNT] = {0};
 static sk32_seg_t* sk32_free_segs = NULL;
 static uint32_t sk32_free_seg_count = 0;
+// Persistent 64 KiB segments freed while local GC is active are quarantined
+// here until the next major GC sweeps dead OLD GC objects and clears `remset`:
+// they are immediately reusable by `sk_palloc*`, but never handed to
+// `sk_malloc` (GC blocks/large objects) while a dead OLD GC object could still
+// hold a stale pointer into that persistent address range.
+static sk32_seg_t* sk32_quarantine_p_segs = NULL;
 
 static void sk32_partial_push(sk32_seg_t** table, slot_t slot,
                               sk32_seg_t* seg) {
@@ -121,21 +128,129 @@ unsigned char* bump_pointer = &__heap_base;
 unsigned long total_size = 0;
 unsigned char* decr_heap_end(size_t size);
 
-static void* sk32_bump_segs(size_t bytes) {
+static void (*sk32_gc_oom_hook)(void) = NULL;
+
+void sk_memory_set_gc_oom_hook(void (*collect_hook)(void)) {
+  sk32_gc_oom_hook = collect_hook;
+}
+
+static void sk32_reclaim_large_block_to(void* ptr, size_t ext_bytes,
+                                        sk32_seg_t** dst_list,
+                                        uint32_t* dst_count) {
+  char* p = (char*)ptr;
+  size_t n = ext_bytes / SK32_SEG_SIZE;
+  for (size_t i = 0; i < n; i++) {
+    sk32_seg_t* seg = (sk32_seg_t*)(p + i * SK32_SEG_SIZE);
+    seg->next = *dst_list;
+    seg->prev = NULL;
+    sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
+    *dst_list = seg;
+    if (dst_count != NULL) (*dst_count)++;
+  }
+}
+
+static int sk32_drain_large_table(void** table, sk32_seg_t** dst_list,
+                                  uint32_t* dst_count) {
+  int reclaimed = 0;
+  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) {
+    void** blk = (void**)table[s];
+    if (blk == NULL) continue;
+    size_t chunk_sz = sk_size_of_slot((slot_t)s);
+    size_t ext_bytes = (chunk_sz + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+    table[s] = NULL;
+    while (blk != NULL) {
+      void** next = (void**)*blk;
+      sk32_reclaim_large_block_to(blk, ext_bytes, dst_list, dst_count);
+      reclaimed = 1;
+      blk = next;
+    }
+  }
+  return reclaimed;
+}
+
+void sk_memory_release_persistent_quarantine(void) {
+  while (sk32_quarantine_p_segs != NULL) {
+    sk32_seg_t* seg = sk32_quarantine_p_segs;
+    sk32_quarantine_p_segs = seg->next;
+    seg->next = sk32_free_segs;
+    seg->prev = NULL;
+    sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
+    sk32_free_segs = seg;
+    sk32_free_seg_count++;
+  }
+  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) {
+    void** blk = (void**)sk32_p_large_free[s];
+    if (blk == NULL) continue;
+    sk32_p_large_free[s] = NULL;
+    size_t chunk_sz = sk_size_of_slot((slot_t)s);
+    size_t ext_bytes = (chunk_sz + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+    while (blk != NULL) {
+      void** next = (void**)*blk;
+      if (sk32_large_free[s] == NULL) {
+        *blk = NULL;
+        sk_persistent_write((char*)blk, sizeof(void*));
+        sk32_large_free[s] = blk;
+      } else {
+        sk32_reclaim_large_block_to(blk, ext_bytes, &sk32_free_segs,
+                                    &sk32_free_seg_count);
+      }
+      blk = next;
+    }
+  }
+}
+
+static void* sk32_bump_segs(size_t bytes, int is_persistent) {
   uintptr_t cur = (uintptr_t)bump_pointer;
   if (cur > UINTPTR_MAX - SK32_SEG_MASK) {
     SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
   }
   uintptr_t aligned = (cur + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+  uintptr_t limit = (uintptr_t)heap_end;
+#ifdef __wasm__
+  if (limit == 0) {
+    limit = (uintptr_t)__builtin_wasm_memory_size(0) * 65536U;
+  }
+#endif
   if (bytes > UINTPTR_MAX - aligned ||
-      (heap_end != NULL && aligned + bytes > (uintptr_t)heap_end)) {
+      (limit != 0 && aligned + bytes > limit)) {
+    if (bytes == SK32_SEG_SIZE) {
+      if (is_persistent &&
+          sk32_drain_large_table(sk32_p_large_free, &sk32_quarantine_p_segs,
+                                 NULL) &&
+          sk32_quarantine_p_segs != NULL) {
+        sk32_seg_t* seg = sk32_quarantine_p_segs;
+        sk32_quarantine_p_segs = seg->next;
+        return seg;
+      }
+      if (sk32_drain_large_table(sk32_large_free, &sk32_free_segs,
+                                 &sk32_free_seg_count) &&
+          sk32_free_segs != NULL) {
+        sk32_seg_t* seg = sk32_free_segs;
+        sk32_free_segs = seg->next;
+        sk32_free_seg_count--;
+        return seg;
+      }
+      if (sk32_gc_oom_hook != NULL) {
+        sk32_gc_oom_hook();
+        if (sk32_free_segs == NULL) {
+          sk32_drain_large_table(sk32_large_free, &sk32_free_segs,
+                                 &sk32_free_seg_count);
+        }
+        if (sk32_free_segs != NULL) {
+          sk32_seg_t* seg = sk32_free_segs;
+          sk32_free_segs = seg->next;
+          sk32_free_seg_count--;
+          return seg;
+        }
+      }
+    }
     SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
   }
   bump_pointer = (unsigned char*)(aligned + bytes);
   return (void*)aligned;
 }
 
-static void* sk32_alloc_pool(size_t size, int is_noscan) {
+static void* sk32_alloc_pool(size_t size, int is_noscan, int is_persistent) {
   slot_t slot = sk_slot_of_size(size);
   size_t chunk_sz = sk_size_of_slot(slot);
 
@@ -160,12 +275,15 @@ static void* sk32_alloc_pool(size_t size, int is_noscan) {
       return ptr;
     }
 
-    if (sk32_free_segs != NULL) {
+    if (is_persistent && sk32_quarantine_p_segs != NULL) {
+      seg = sk32_quarantine_p_segs;
+      sk32_quarantine_p_segs = seg->next;
+    } else if (sk32_free_segs != NULL) {
       seg = sk32_free_segs;
       sk32_free_segs = seg->next;
       sk32_free_seg_count--;
     } else {
-      seg = (sk32_seg_t*)sk32_bump_segs(SK32_SEG_SIZE);
+      seg = (sk32_seg_t*)sk32_bump_segs(SK32_SEG_SIZE, is_persistent);
     }
     seg->slot = (uint16_t)slot;
     seg->in_partial = 0;
@@ -184,12 +302,26 @@ static void* sk32_alloc_pool(size_t size, int is_noscan) {
   }
 
   size_t ext_bytes = (chunk_sz + SK32_SEG_MASK) & ~SK32_SEG_MASK;
-  if (ext_bytes == SK32_SEG_SIZE && sk32_free_segs != NULL) {
-    sk32_seg_t* seg = sk32_free_segs;
-    sk32_free_segs = seg->next;
-    sk32_free_seg_count--;
+  if (ext_bytes == SK32_SEG_SIZE) {
+    if (is_persistent && sk32_quarantine_p_segs != NULL) {
+      sk32_seg_t* seg = sk32_quarantine_p_segs;
+      sk32_quarantine_p_segs = seg->next;
+      total_size += chunk_sz;
+      return seg;
+    }
+    if (sk32_free_segs != NULL) {
+      sk32_seg_t* seg = sk32_free_segs;
+      sk32_free_segs = seg->next;
+      sk32_free_seg_count--;
+      total_size += chunk_sz;
+      return seg;
+    }
+  }
+  if (is_persistent && sk32_p_large_free[slot] != NULL) {
+    void** lptr = sk32_p_large_free[slot];
+    sk32_p_large_free[slot] = *lptr;
     total_size += chunk_sz;
-    return seg;
+    return lptr;
   }
   void** lptr = sk32_large_free[slot];
   if (lptr != NULL) {
@@ -197,19 +329,42 @@ static void* sk32_alloc_pool(size_t size, int is_noscan) {
     total_size += chunk_sz;
     return lptr;
   }
-  void* res = sk32_bump_segs(ext_bytes);
+  uintptr_t cur_bp = (uintptr_t)bump_pointer;
+  uintptr_t lim = (uintptr_t)heap_end;
+#ifdef __wasm__
+  if (lim == 0) {
+    lim = (uintptr_t)__builtin_wasm_memory_size(0) * 65536U;
+  }
+#endif
+  int oom_would_hit = cur_bp > UINTPTR_MAX - SK32_SEG_MASK;
+  if (!oom_would_hit && lim != 0) {
+    uintptr_t aligned_bp = (cur_bp + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+    oom_would_hit =
+        ext_bytes > UINTPTR_MAX - aligned_bp || aligned_bp + ext_bytes > lim;
+  }
+  if (oom_would_hit && sk32_gc_oom_hook != NULL) {
+    sk32_gc_oom_hook();
+    lptr = sk32_large_free[slot];
+    if (lptr != NULL) {
+      sk32_large_free[slot] = *lptr;
+      total_size += chunk_sz;
+      return lptr;
+    }
+  }
+  void* res = sk32_bump_segs(ext_bytes, is_persistent);
   total_size += chunk_sz;
   return res;
 }
 
-void* sk_malloc(size_t size) {
-  return sk32_alloc_pool(size, 0);
-}
-
-void sk_free_size(void* ptr, size_t size) {
+static void sk32_free_pool(void* ptr, size_t size, int is_persistent) {
   slot_t slot = sk_slot_of_size(size);
   size_t chunk_sz = sk_size_of_slot(slot);
   total_size -= chunk_sz;
+  int quarantine = is_persistent && sk32_gc_oom_hook != NULL;
+  sk32_seg_t** dst_segs =
+      quarantine ? &sk32_quarantine_p_segs : &sk32_free_segs;
+  uint32_t* dst_count = quarantine ? NULL : &sk32_free_seg_count;
+  void** dst_large = quarantine ? sk32_p_large_free : sk32_large_free;
 
   if (chunk_sz <= SK32_SEG_SMALL_MAX) {
     sk32_seg_t* seg = (sk32_seg_t*)((uintptr_t)ptr & ~SK32_SEG_MASK);
@@ -222,11 +377,11 @@ void sk_free_size(void* ptr, size_t size) {
     seg->live_count--;
     if (seg->live_count == 0) {
       sk32_partial_unlink(table, slot, seg);
-      seg->next = sk32_free_segs;
+      seg->next = *dst_segs;
       seg->prev = NULL;
       sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
-      sk32_free_segs = seg;
-      sk32_free_seg_count++;
+      *dst_segs = seg;
+      if (dst_count != NULL) (*dst_count)++;
     } else if (was_full) {
       sk32_partial_push(table, slot, seg);
     } else {
@@ -238,28 +393,41 @@ void sk_free_size(void* ptr, size_t size) {
   size_t ext_bytes = (chunk_sz + SK32_SEG_MASK) & ~SK32_SEG_MASK;
   if (ext_bytes == SK32_SEG_SIZE) {
     sk32_seg_t* seg = (sk32_seg_t*)ptr;
-    seg->next = sk32_free_segs;
+    seg->next = *dst_segs;
     seg->prev = NULL;
     sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
-    sk32_free_segs = seg;
-    sk32_free_seg_count++;
-  } else {
-    *(void**)ptr = sk32_large_free[slot];
+    *dst_segs = seg;
+    if (dst_count != NULL) (*dst_count)++;
+  } else if (dst_large[slot] == NULL) {
+    // Keep at most 1 cached block per large size class for immediate reuse;
+    // split additional freed blocks back into 64 KiB segments so Wasm32
+    // linear memory never fragments across transient large arrays.
+    *(void**)ptr = NULL;
     sk_persistent_write((char*)ptr, sizeof(void*));
-    sk32_large_free[slot] = ptr;
+    dst_large[slot] = ptr;
+  } else {
+    sk32_reclaim_large_block_to(ptr, ext_bytes, dst_segs, dst_count);
   }
 }
 
+void* sk_malloc(size_t size) {
+  return sk32_alloc_pool(size, 0, 0);
+}
+
+void sk_free_size(void* ptr, size_t size) {
+  sk32_free_pool(ptr, size, 0);
+}
+
 void* sk_palloc(size_t size) {
-  return sk32_alloc_pool(size, 0);
+  return sk32_alloc_pool(size, 0, 1);
 }
 
 void* sk_palloc_noscan(size_t size) {
-  return sk32_alloc_pool(size, 1);
+  return sk32_alloc_pool(size, 1, 1);
 }
 
 void sk_pfree_size(void* ptr, size_t size) {
-  sk_free_size(ptr, size);
+  sk32_free_pool(ptr, size, 1);
 }
 
 void SKIP_memory_init() {}

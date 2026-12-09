@@ -45,8 +45,140 @@ define void @SKIP_awaitableThrow(ptr, ptr) {
 
 ; Obstack
 
-declare noalias align 8 ptr @SKIP_Obstack_alloc(i64) allocsize(0) memory(inaccessiblemem: readwrite) nofree
-declare noalias align 8 ptr @SKIP_Obstack_calloc(i64) allocsize(0) memory(inaccessiblemem: readwrite) nofree
+declare noalias align 8 ptr @SKIP_Obstack_alloc(i64) allocsize(0)
+declare noalias align 8 ptr @SKIP_Obstack_calloc(i64) allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_alloc_scan(i64) allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_alloc_noscan(i64) allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_calloc_scan(i64) allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_calloc_noscan(i64) allocsize(0)
+declare void @SKIP_gc_push_frame(ptr, i32) nounwind willreturn
+declare void @SKIP_gc_pop_frame(ptr) nounwind willreturn
+declare ptr @SKIP_gc_get_frame() nounwind willreturn
+declare void @SKIP_gc_restore_frame(ptr) nounwind willreturn
+declare void @SKIP_gc_set_exn_root(ptr) nounwind willreturn
+declare void @SKIP_gc_enable() nounwind willreturn
+declare void @SKIP_gc_collect()
+declare void @SKIP_gc_collect_minor()
+declare ptr @SKIP_gc_region_enter() nounwind willreturn
+declare void @SKIP_gc_region_exit_void(ptr) nounwind willreturn
+declare ptr @SKIP_gc_region_exit_ptr(ptr, ptr) nounwind willreturn
+declare void @SKIP_gc_region_exit_ptrs(ptr, ptr, i32) nounwind willreturn
+declare void @SKIP_gc_region_unwind(ptr) nounwind willreturn
+declare void @SKIP_gc_write_barrier(ptr, ptr) nounwind willreturn
+declare void @SKIP_gc_write_barrier_slow(ptr, ptr) cold nounwind willreturn
+declare noalias align 8 ptr @SKIP_gc_alloc_scan_slow(i64) cold allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_alloc_noscan_slow(i64) cold allocsize(0)
+
+@sk_gc_scan_ptr = external thread_local global ptr
+@sk_gc_scan_end = external thread_local global ptr
+@sk_gc_noscan_ptr = external thread_local global ptr
+@sk_gc_noscan_end = external thread_local global ptr
+@sk_gc_young_scan_blk = external thread_local global i64
+
+define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_scan_inl(i64 %size) inlinehint allocsize(0) {
+entry:
+  %ovf = icmp ugt i64 %size, -128
+  br i1 %ovf, label %ovf_slow, label %align
+align:
+  %sz7 = add i64 %size, 7
+  %aligned = and i64 %sz7, -8
+  %lt24 = icmp ult i64 %aligned, 24
+  %alloc_sz = select i1 %lt24, i64 24, i64 %aligned
+  %p = load ptr, ptr @sk_gc_scan_ptr, align 8
+  %e = load ptr, ptr @sk_gc_scan_end, align 8
+  %pi = ptrtoint ptr %p to i64
+  %ei = ptrtoint ptr %e to i64
+  %rem = sub i64 %ei, %pi
+  %ok = icmp uge i64 %rem, %alloc_sz
+  br i1 %ok, label %fast, label %slow
+fast:
+  %next = getelementptr inbounds i8, ptr %p, i64 %alloc_sz
+  store ptr %next, ptr @sk_gc_scan_ptr, align 8
+  %blk_i = and i64 %pi, -65536
+  %off = and i64 %pi, 65535
+  %g = lshr i64 %off, 3
+  %wi = lshr i64 %g, 6
+  %bi = and i64 %g, 63
+  %bit = shl nuw i64 1, %bi
+  %blk = inttoptr i64 %blk_i to ptr
+  %ab_base = getelementptr inbounds i8, ptr %blk, i64 1216
+  %ab_ptr = getelementptr inbounds i64, ptr %ab_base, i64 %wi
+  %old_ab = load i64, ptr %ab_ptr, align 8
+  %new_ab = or i64 %old_ab, %bit
+  store i64 %new_ab, ptr %ab_ptr, align 8
+  store i64 0, ptr %p, align 8
+  %p8 = getelementptr inbounds i8, ptr %p, i64 8
+  store i64 0, ptr %p8, align 8
+  ret ptr %p
+slow:
+  %res = tail call ptr @SKIP_gc_alloc_scan_slow(i64 %alloc_sz)
+  ret ptr %res
+ovf_slow:
+  %ores = tail call ptr @SKIP_gc_alloc_scan_slow(i64 %size)
+  ret ptr %ores
+}
+
+define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_noscan_inl(i64 %size) inlinehint allocsize(0) {
+entry:
+  %ovf = icmp ugt i64 %size, -128
+  br i1 %ovf, label %ovf_slow, label %align
+align:
+  %sz7 = add i64 %size, 7
+  %aligned = and i64 %sz7, -8
+  %lt24 = icmp ult i64 %aligned, 24
+  %alloc_sz = select i1 %lt24, i64 24, i64 %aligned
+  %p = load ptr, ptr @sk_gc_noscan_ptr, align 8
+  %e = load ptr, ptr @sk_gc_noscan_end, align 8
+  %pi = ptrtoint ptr %p to i64
+  %ei = ptrtoint ptr %e to i64
+  %rem = sub i64 %ei, %pi
+  %ok = icmp uge i64 %rem, %alloc_sz
+  br i1 %ok, label %fast, label %slow
+fast:
+  %next = getelementptr inbounds i8, ptr %p, i64 %alloc_sz
+  store ptr %next, ptr @sk_gc_noscan_ptr, align 8
+  %blk_i = and i64 %pi, -65536
+  %off = and i64 %pi, 65535
+  %g = lshr i64 %off, 3
+  %wi = lshr i64 %g, 6
+  %bi = and i64 %g, 63
+  %bit = shl nuw i64 1, %bi
+  %blk = inttoptr i64 %blk_i to ptr
+  %ab_base = getelementptr inbounds i8, ptr %blk, i64 1216
+  %ab_ptr = getelementptr inbounds i64, ptr %ab_base, i64 %wi
+  %old_ab = load i64, ptr %ab_ptr, align 8
+  %new_ab = or i64 %old_ab, %bit
+  store i64 %new_ab, ptr %ab_ptr, align 8
+  store i64 0, ptr %p, align 8
+  %p8 = getelementptr inbounds i8, ptr %p, i64 8
+  store i64 0, ptr %p8, align 8
+  ret ptr %p
+slow:
+  %res = tail call ptr @SKIP_gc_alloc_noscan_slow(i64 %alloc_sz)
+  ret ptr %res
+ovf_slow:
+  %ores = tail call ptr @SKIP_gc_alloc_noscan_slow(i64 %size)
+  ret ptr %ores
+}
+
+define linkonce_odr void @SKIP_gc_write_barrier_inl(ptr %owner, ptr %val) inlinehint nounwind willreturn {
+entry:
+  %vnull = icmp eq ptr %val, null
+  br i1 %vnull, label %done, label %chk
+chk:
+  %oi = ptrtoint ptr %owner to i64
+  %base = and i64 %oi, -65536
+  %yblk = load i64, ptr @sk_gc_young_scan_blk, align 8
+  %ynz = icmp ne i64 %yblk, 0
+  %eq = icmp eq i64 %base, %yblk
+  %is_young = and i1 %ynz, %eq
+  br i1 %is_young, label %done, label %slow
+slow:
+  tail call void @SKIP_gc_write_barrier_slow(ptr %owner, ptr %val)
+  ret void
+done:
+  ret void
+}
 define linkonce_odr void @SKIP_Obstack_vectorUnsafeSet(ptr %arr, ptr %x) alwaysinline nounwind uwtable {
   store ptr %x, ptr %arr
   ret void
@@ -62,7 +194,7 @@ define linkonce_odr void @SKIP_Obstack_vectorUnsafeSet(ptr %arr, ptr %x) alwaysi
 declare void @SKIP_Obstack_collect0(ptr) nounwind willreturn
 declare ptr @SKIP_Obstack_collect1(ptr, ptr) nounwind willreturn
 declare void @SKIP_Obstack_collect(ptr, ptr, i64) nounwind willreturn
-declare noalias align 8 ptr @SKIP_Obstack_shallowClone(i64, ptr readonly captures(none) nonnull) nofree
+declare noalias align 8 ptr @SKIP_Obstack_shallowClone(i64, ptr readonly captures(none) nonnull)
 
 define void @SKIP_Obstack_inl_collect(ptr, ptr, i64) alwaysinline nounwind uwtable {
   ret void
@@ -87,10 +219,10 @@ define void @SKIP_Obstack_store(ptr %obj, ptr %val) alwaysinline nounwind uwtabl
 
 ; String
 
-declare noalias align 8 ptr @SKIP_String_concat2(ptr readonly captures(none), ptr readonly captures(none)) nofree willreturn
+declare noalias align 8 ptr @SKIP_String_concat2(ptr readonly captures(none), ptr readonly captures(none)) willreturn
 declare i64 @SKIP_String_cmp(ptr captures(none), ptr captures(none)) memory(argmem: read) willreturn nounwind
 declare i64 @SKIP_String_hash(ptr captures(none)) memory(argmem: read) willreturn nounwind
-declare align 8 ptr @SKIP_Float_toString(double) nofree
+declare align 8 ptr @SKIP_Float_toString(double)
 
 define i1 @SKIP_String_eq(ptr captures(none) %0, ptr captures(none) %1) nounwind willreturn memory(argmem: read) {
   %3 = call i64 @SKIP_String_cmp(ptr %0, ptr %1)
@@ -107,6 +239,7 @@ declare void @SKIP_saveExn(ptr) nounwind willreturn memory(write, argmem: none) 
 
 define void @SKIP_etry(ptr %f.0, ptr %onError.1) unnamed_addr uwtable personality ptr @__gxx_personality_v0 {
 b0.entry:
+  %gcframe.saved = call ptr @SKIP_gc_get_frame()
   %r20 = getelementptr inbounds i8, ptr %f.0, i64 -8
   %r2 = load ptr, ptr %r20, align 8
   %r22 = getelementptr inbounds i8, ptr %r2, i64 0
@@ -122,6 +255,7 @@ b1.rawcatch_5:
 no_catch.30:
   resume { ptr, i32 } %excpair.25
 catch.29:
+  call void @SKIP_gc_restore_frame(ptr %gcframe.saved)
   %r31 = extractvalue { ptr, i32 } %excpair.25, 0
   %cpp_exc.32 = tail call ptr @__cxa_begin_catch(ptr %r31) nounwind
   %exc_field_addr1.33 = getelementptr inbounds i8, ptr %cpp_exc.32, i64 8

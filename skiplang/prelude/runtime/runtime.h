@@ -417,6 +417,8 @@ void sk_persist_consts(void);
 void sk_pfree_size(void*, size_t);
 void sk_print_int(SkipInt);
 void sk_staging(void);
+char* sk_string_alloc(uint32_t size);
+void sk_string_set_hash(char* obj);
 char* sk_string_create(const char* buffer, uint32_t size);
 void sk_string_check_c_safe(char* str);
 void throw_Invalid_utf8(void);
@@ -435,6 +437,74 @@ void SKIP_throwInvalidSynchronization(void);
 void SKIP_call_finalize(char*, char*);
 void SKIP_exit(SkipInt);
 void sk_heap_sort(sk_cell_t* arr, size_t n);
+
+typedef struct sk_gc_frame {
+  struct sk_gc_frame* prev;
+  uint32_t count;
+  uint32_t reserved;
+  void* roots[];
+} sk_gc_frame_t;
+
+void SKIP_gc_push_frame(sk_gc_frame_t* frame, uint32_t count);
+void SKIP_gc_pop_frame(sk_gc_frame_t* frame);
+sk_gc_frame_t* SKIP_gc_get_frame(void);
+void SKIP_gc_restore_frame(sk_gc_frame_t* frame);
+void SKIP_gc_pin(void* obj);
+void SKIP_gc_clear_pins(void);
+void SKIP_gc_pin_all_push(void);
+void SKIP_gc_pin_all_pop(void);
+void SKIP_gc_set_exn_root(void* exn);
+void SKIP_gc_enable(void);
+void SKIP_gc_set_threshold(size_t bytes);
+void SKIP_gc_collect(void);
+void SKIP_gc_collect_minor(void);
+void* SKIP_gc_region_enter(void);
+void SKIP_gc_region_exit_void(void* token);
+void* SKIP_gc_region_exit_ptr(void* token, void* root);
+void SKIP_gc_region_exit_ptrs(void* token, void** roots, uint32_t count);
+void SKIP_gc_region_unwind(void* token);
+uint64_t SKIP_gc_collections(void);
+uint64_t SKIP_gc_minor_collections(void);
+uint64_t SKIP_gc_major_collections(void);
+size_t SKIP_gc_live_bytes(void);
+void SKIP_gc_write_barrier(void* owner, void* val);
+void SKIP_gc_write_barrier_slow(void* owner, void* val);
+char* SKIP_gc_alloc_scan(size_t size);
+char* SKIP_gc_alloc_noscan(size_t size);
+char* SKIP_gc_alloc_scan_slow(size_t alloc_sz);
+char* SKIP_gc_alloc_noscan_slow(size_t alloc_sz);
+void* SKIP_gc_calloc_scan(size_t size);
+void* SKIP_gc_calloc_noscan(size_t size);
+void sk_obstack_set_gc_hook(char* (*hook)(size_t));
+void sk_obstack_set_gc_mem_hooks(size_t (*bytes_fn)(void),
+                                 void (*collect_fn)(void));
+void sk_obstack_set_gc_region_hooks(void* (*push_fn)(void),
+                                    int (*destroy_fn)(void*),
+                                    int (*destroy_val_fn)(void*, void*, void**),
+                                    int (*collect_val_fn)(void*, void*, void**),
+                                    int (*is_token_fn)(void*));
+int sk_obstack_gc_enabled(void);
+void sk_copy_set_gc_wb_hook(void (*hook)(void*, void*));
+void sk_copy_set_gc_frame_hooks(sk_gc_frame_t* (*get_fn)(void),
+                                void (*push_fn)(sk_gc_frame_t*, uint32_t),
+                                void (*pop_fn)(sk_gc_frame_t*));
+void sk_runtime_set_gc_frame_hooks(void (*push_fn)(sk_gc_frame_t*, uint32_t),
+                                   void (*pop_fn)(sk_gc_frame_t*));
+void sk_runtime_gc_push_frame(sk_gc_frame_t* frame, uint32_t count);
+void sk_runtime_gc_pop_frame(sk_gc_frame_t* frame);
+void sk_copy_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
+void sk_string_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
+void sk_obstack_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
+#ifdef SKIP32
+void sk_memory_set_gc_oom_hook(void (*collect_hook)(void));
+void sk_memory_release_persistent_quarantine(void);
+#endif
+void sk_intern_set_gc_owns_hook(int (*hook)(const void*));
+void sk_intern_set_gc_oom_pause_hooks(void (*pause_fn)(void),
+                                      void (*resume_fn)(void));
+const void* sk_gc_get_current_heap(void);
+void sk_gc_set_parent_heap(const void* parent);
+
 #ifdef SKIP32
 int SKIP_get_version(void);
 void sk_persistent_write(char* addr, size_t size);

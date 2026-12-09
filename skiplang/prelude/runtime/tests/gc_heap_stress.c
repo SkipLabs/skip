@@ -1,0 +1,638 @@
+// Stress test for the thread-local non-moving mark-region GC (gc_heap.c):
+// - Separate 64 KiB SCAN and NOSCAN blocks
+// - Exact shadow-stack rooting + exception-unwind frame restore
+// - Cyclic `mutable` of `mutable` graphs surviving when rooted, reclaimed when
+//   unrooted
+// - Large objects (> 16 KiB) reclaimed on sweep
+// - Stress poisoning (0xDE) verifying zero live-object corruption across many
+//   collections
+#define _DEFAULT_SOURCE
+#define SKIP64 1
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../copy.c"
+#include "../gc_heap.c"
+#include "../obstack.c"
+#include "../runtime.c"
+#include "../stack.c"
+#include "../string.c"
+
+void* sk_malloc(size_t size) {
+  void* p = malloc(size);
+  assert(p != NULL);
+  return p;
+}
+void sk_free_size(void* p, size_t size) {
+  (void)size;
+  free(p);
+}
+void sk_intern_set_gc_owns_hook(int (*hook)(const void*)) {
+  (void)hook;
+}
+void SKIP_throw_cruntime(int32_t code) {
+  fprintf(stderr, "SKIP_throw_cruntime(%" PRId32 ")\n", code);
+  exit(code);
+}
+void* SKIP_getExn(void) {
+  return NULL;
+}
+void SKIP_invalid_utf8(void) {
+  abort();
+}
+
+typedef struct {
+  SKIP_gc_type_t hdr;
+  SkipInt mask[1];
+} test_gctype_t;
+
+// Node: { void* a; void* b; int64_t val; } -> refMask bit 0 and bit 1
+static test_gctype_t node_ty = {
+    .hdr = {.m_refsHintMask = 1,
+            .m_kind = kSkipGcKindClass,
+            .m_userByteSize = 24},
+    .mask = {0x3},
+};
+static void* node_vtable[2] = {NULL, &node_ty};
+
+// Blob: { int64_t a; int64_t b; } -> pointerless (noscan)
+static test_gctype_t blob_ty = {
+    .hdr = {.m_refsHintMask = 0,
+            .m_kind = kSkipGcKindClass,
+            .m_userByteSize = 16},
+    .mask = {0x0},
+};
+static void* blob_vtable[2] = {NULL, &blob_ty};
+
+typedef struct {
+  void* a;
+  void* b;
+  int64_t val;
+} test_node_t;
+
+typedef struct {
+  int64_t a;
+  int64_t b;
+} test_blob_t;
+
+static test_node_t* alloc_node(void* a, void* b, int64_t val) {
+  char* mem = SKIP_gc_alloc_scan(sizeof(void*) + sizeof(test_node_t));
+  *(void**)mem = node_vtable;
+  test_node_t* n = (test_node_t*)(mem + sizeof(void*));
+  n->a = a;
+  n->b = b;
+  n->val = val;
+  return n;
+}
+
+static test_blob_t* alloc_blob(int64_t a, int64_t b) {
+  char* mem = SKIP_gc_alloc_noscan(sizeof(void*) + sizeof(test_blob_t));
+  *(void**)mem = blob_vtable;
+  test_blob_t* bl = (test_blob_t*)(mem + sizeof(void*));
+  bl->a = a;
+  bl->b = b;
+  return bl;
+}
+
+static char* alloc_str(const char* text) {
+  uint32_t len = (uint32_t)strlen(text);
+  char* mem = SKIP_gc_alloc_noscan(sk_string_header_size + len + 1);
+  sk_string_t* hdr = (sk_string_t*)mem;
+  hdr->size = len;
+  char* s = mem + sk_string_header_size;
+  memcpy(s, text, len + 1);
+  sk_string_set_hash(s);
+  return s;
+}
+
+int main(void) {
+  setenv("SK_GC_STRESS", "1", 1);
+  setenv("SK_GC_VERIFY_WB", "1", 1);
+  SKIP_gc_enable();
+  SKIP_gc_set_threshold(64 * 1024);
+
+  union {
+    sk_gc_frame_t hdr;
+    struct {
+      sk_gc_frame_t* prev;
+      uint32_t count;
+      uint32_t reserved;
+      void* roots[4];
+    } f;
+  } frame;
+  memset(&frame, 0, sizeof(frame));
+  SKIP_gc_push_frame(&frame.hdr, 4);
+
+  // 1. Mutable-of-mutable cycle + noscan string & blob survive GC.
+  test_node_t* outer = alloc_node(NULL, NULL, 100);
+  frame.f.roots[0] = outer;
+  test_node_t* inner = alloc_node(NULL, NULL, 200);
+  frame.f.roots[1] = inner;
+  char* s = alloc_str("survives_gc_noscan");
+  frame.f.roots[2] = s;
+  test_blob_t* bl = alloc_blob(0x1111, 0x2222);
+  outer->a = inner;
+  inner->a = outer;  // cycle: outer <-> inner
+  inner->b = s;
+  outer->b = bl;
+  // Drop local roots to inner and s; only outer remains rooted!
+  frame.f.roots[1] = NULL;
+  frame.f.roots[2] = NULL;
+
+  // Verify SCAN and NOSCAN live in distinct 64 KiB blocks.
+  sk_gc_block_t* nblk = sk_gc_find_block(outer);
+  sk_gc_block_t* sblk = sk_gc_find_block(s);
+  sk_gc_block_t* bblk = sk_gc_find_block(bl);
+  assert(nblk != NULL && nblk->kind == SK_GC_KIND_SCAN);
+  assert(sblk != NULL && sblk->kind == SK_GC_KIND_NOSCAN);
+  assert(bblk != NULL && bblk->kind == SK_GC_KIND_NOSCAN);
+  assert(nblk != sblk && nblk != bblk);
+
+  // 2. Allocate > 20 MiB of garbage (small + large + strings + cycles) in a
+  //    loop while keeping `outer` rooted AND periodically mutating OLD `inner`
+  //    to point to a freshly allocated YOUNG string via write barrier;
+  //    SK_GC_VERIFY_WB=1 verifies zero missed OLD->YOUNG edges on every minor
+  //    GC!
+  SKIP_gc_collect();  // promote outer + inner + bl to OLD
+  for (int iter = 0; iter < 50000; iter++) {
+    test_node_t* g1 = alloc_node(NULL, NULL, iter);
+    test_node_t* g2 = alloc_node(g1, NULL, iter + 1);
+    g1->a = g2;  // dead cycle!
+    char* gs = alloc_str("ephemeral_garbage_string_payload");
+    (void)gs;
+    if (iter % 1000 == 0) {
+      char buf[64];
+      snprintf(buf, sizeof(buf), "old_to_young_%d", iter);
+      char* fresh_s = alloc_str(buf);
+      test_node_t* inner_cur = (test_node_t*)outer->a;
+      inner_cur->b = fresh_s;
+      SKIP_gc_write_barrier(inner_cur, fresh_s);
+    }
+    if (iter % 500 == 0) {
+      // Large > 16 KiB noscan string
+      char* lmem = SKIP_gc_alloc_noscan(sk_string_header_size + 32768 + 1);
+      sk_string_t* lhdr = (sk_string_t*)lmem;
+      lhdr->size = 32768;
+      char* ls = lmem + sk_string_header_size;
+      memset(ls, 'x', 32768);
+      ls[32768] = '\0';
+      sk_string_set_hash(ls);
+    }
+  }
+
+  assert(SKIP_gc_minor_collections() >= 10);
+  assert(SKIP_gc_major_collections() >= 2);
+  assert(g_gc_heap.freed_large > 0);
+  // Line-hole recycling should keep live blocks tiny during the 50k loop!
+  assert(g_gc_heap.block_set_len <= 8);
+  SKIP_gc_collect();
+  assert(SKIP_gc_live_bytes() < 4096);
+
+  // Verify rooted cyclic graph + latest OLD->YOUNG mutated child survived!
+  assert(outer->val == 100);
+  test_node_t* inner2 = (test_node_t*)outer->a;
+  assert(inner2->val == 200);
+  assert(inner2->a == outer);
+  assert(strcmp((char*)inner2->b, "old_to_young_49000") == 0);
+  test_blob_t* bl2 = (test_blob_t*)outer->b;
+  assert(bl2->a == 0x1111 && bl2->b == 0x2222);
+
+  // 2b. Allocate a temporary multi-block live chain (> 512 KiB) so extra
+  //     64 KiB blocks are allocated, then drop it and verify full blocks are
+  //     freed/recycled back (`freed_blocks > 0`).
+  {
+    union {
+      sk_gc_frame_t hdr;
+      struct {
+        sk_gc_frame_t* prev;
+        uint32_t count;
+        uint32_t reserved;
+        void* roots[1];
+      } f;
+    } burst_frame;
+    memset(&burst_frame, 0, sizeof(burst_frame));
+    SKIP_gc_push_frame(&burst_frame.hdr, 1);
+    test_node_t* head = NULL;
+    for (int i = 0; i < 20000; i++) {
+      test_node_t* n = alloc_node(head, NULL, i);
+      head = n;
+      burst_frame.f.roots[0] = head;
+    }
+    assert(g_gc_heap.block_set_len >= 8);
+    burst_frame.f.roots[0] = NULL;
+    SKIP_gc_pop_frame(&burst_frame.hdr);
+    SKIP_gc_collect();
+    assert(g_gc_heap.freed_blocks >= 6);
+  }
+
+  // 3. Simulated exception unwind: push nested frame, then restore parent.
+  union {
+    sk_gc_frame_t hdr;
+    struct {
+      sk_gc_frame_t* prev;
+      uint32_t count;
+      uint32_t reserved;
+      void* roots[1];
+    } f;
+  } inner_frame;
+  memset(&inner_frame, 0, sizeof(inner_frame));
+  SKIP_gc_push_frame(&inner_frame.hdr, 1);
+  inner_frame.f.roots[0] = alloc_node(NULL, NULL, 999);
+  SKIP_gc_restore_frame(&frame.hdr);
+  assert(SKIP_gc_get_frame() == &frame.hdr);
+
+  // 4. Drop last root -> everything (including the cycle!) must be freed.
+  frame.f.roots[0] = NULL;
+  SKIP_gc_collect();
+  assert(SKIP_gc_live_bytes() == 0);
+  assert(g_gc_heap.all_blocks == NULL);
+  assert(g_gc_heap.large_list == NULL);
+
+  SKIP_gc_pop_frame(&frame.hdr);
+  assert(SKIP_gc_get_frame() == NULL);
+
+  // 5. Native stack-scan mode (`sk_gc_stack_top == NULL`): verify that objects
+  //    held only in C local variables/registers — including an interior `char*`
+  //    into a GC string — survive minor + major GC with 0xDE line poisoning.
+  {
+    test_node_t* volatile ns_a = alloc_node(NULL, NULL, 777);
+    test_node_t* volatile ns_b = alloc_node(ns_a, NULL, 888);
+    ns_a->a = ns_b;
+    SKIP_gc_write_barrier(ns_a, ns_b);
+    char* ns_str = alloc_str("native_stack_interior_probe");
+    char* volatile interior_ptr =
+        ns_str + 7;  // points to "stack_interior_probe"
+    ns_str = NULL;
+    for (int i = 0; i < 5000; i++) {
+      (void)alloc_node(NULL, NULL, i);
+      (void)alloc_str("ephemeral_garbage");
+    }
+    SKIP_gc_collect_minor();
+    SKIP_gc_collect();
+    assert(ns_a->val == 777);
+    assert(((test_node_t*)ns_a->a)->val == 888);
+    assert(((test_node_t*)ns_a->a)->a == ns_a);
+    assert(strcmp((char*)interior_ptr, "stack_interior_probe") == 0);
+
+    // 6. Native stack-scan resolution of an Array whose `length << 32` falls
+    //    into the same 4 GiB address band as the process's vtables, and also
+    //    when an exact 4 GiB-aligned vtable is recorded in `vt_4g`.
+    static SKIP_gc_type_t u8_arr_type = {.m_refsHintMask = 0,
+                                         .m_kind = kSkipGcKindArray,
+                                         .m_hasName = 0,
+                                         .m_userByteSize = 1,
+                                         .m_typeIdentity = 99};
+    static void* u8_arr_vtable[2] = {NULL, &u8_arr_type};
+    uint32_t band_len = (uint32_t)((uintptr_t)node_vtable >> 32);
+    if (band_len < 16 || band_len > 65536) band_len = 0x5555;
+    size_t arr_total = offsetof(sk_array_t, data) + (size_t)band_len;
+    char* arr_mem = (char*)SKIP_gc_alloc_noscan(arr_total);
+    sk_array_t* arr_hdr = (sk_array_t*)arr_mem;
+    arr_hdr->unused_padding = 0;
+    arr_hdr->length = band_len;
+    arr_hdr->vtable = u8_arr_vtable;
+    char* volatile arr_obj = arr_hdr->data;
+    ((char*)arr_obj)[0] = 'X';
+    ((char*)arr_obj)[band_len - 1] = 'Z';
+    SKIP_gc_collect_minor();
+    SKIP_gc_collect();
+    assert(((char*)arr_obj)[0] == 'X');
+    assert(((char*)arr_obj)[band_len - 1] == 'Z');
+    // Now also record exact `(uintptr_t)band_len << 32` in `vt_4g`: because
+    // `u8_arr_vtable` was recorded above, the Array must still resolve as an
+    // Array without dereferencing `(uintptr_t)band_len << 32`.
+    uint32_t saved_vt4g = g_gc_heap.vt_4g_count;
+    sk_gc_record_vtable((uintptr_t)band_len << 32, 0);
+    SKIP_gc_collect();
+    assert(((char*)arr_obj)[0] == 'X');
+    assert(((char*)arr_obj)[band_len - 1] == 'Z');
+    g_gc_heap.vt_4g_count = saved_vt4g;
+  }
+
+  // 7. Destructive mid-major-GC poison (`sk_gc_in_collect == 2`) must survive
+  //    `SKIP_gc_restore_frame` (preventing silent Wasm32 heap corruption).
+  {
+    sk_gc_in_collect = 2;
+    SKIP_gc_restore_frame(NULL);
+    assert(sk_gc_in_collect == 2);
+    sk_gc_in_collect = 1;
+    SKIP_gc_restore_frame(NULL);
+    assert(sk_gc_in_collect == 0);
+  }
+
+  // 8. Bridge pin ring (`SKIP_gc_pin` / `SKIP_gc_clear_pins`): objects pinned
+  //    outside shadow-stack frames survive minor + major GC until cleared.
+  {
+    union {
+      sk_gc_frame_t hdr;
+      struct {
+        sk_gc_frame_t* prev;
+        uint32_t count;
+        uint32_t reserved;
+        void* roots[1];
+      } f;
+    } empty_frame;
+    memset(&empty_frame, 0, sizeof(empty_frame));
+    SKIP_gc_push_frame(&empty_frame.hdr, 1);
+    char* p1 = alloc_str("pin_arg_one");
+    SKIP_gc_pin(p1);
+    char* p2 = alloc_str("pin_arg_two");
+    SKIP_gc_pin(p2);
+    SKIP_gc_collect_minor();
+    SKIP_gc_collect();
+    assert(strcmp(p1, "pin_arg_one") == 0);
+    assert(strcmp(p2, "pin_arg_two") == 0);
+    SKIP_gc_clear_pins();
+    SKIP_gc_collect();
+    assert(SKIP_gc_live_bytes() == 0);
+    SKIP_gc_pop_frame(&empty_frame.hdr);
+  }
+
+  // 9. `remset_overflow` must escalate a minor GC directly to a major GC and
+  //    clear the overflow flag on completion.
+  {
+    uint64_t major_before = SKIP_gc_major_collections();
+    g_gc_heap.remset_overflow = 1;
+    SKIP_gc_collect_minor();
+    assert(SKIP_gc_major_collections() == major_before + 1);
+    assert(g_gc_heap.remset_overflow == 0);
+  }
+
+  // 10. Copying nursery evacuation + compaction +
+  // `SKIP_Obstack_allocated_bytes`
+  //     accounting: allocate 10% live objects interleaved with 90% dead scratch
+  //     across many 64 KiB blocks behind an OLD root; minor GC must evacuate
+  //     non-pinned young blocks into dense OLD blocks and free the dead nursery
+  //     blocks immediately.
+  {
+    g_gc_heap.stress_mode = 0;
+    g_gc_heap.min_nursery_budget = 16 * 1024 * 1024;
+    g_gc_heap.nursery_budget = 16 * 1024 * 1024;
+    union {
+      sk_gc_frame_t hdr;
+      struct {
+        sk_gc_frame_t* prev;
+        uint32_t count;
+        uint32_t reserved;
+        void* roots[1];
+      } f;
+    } evac_frame;
+    memset(&evac_frame, 0, sizeof(evac_frame));
+    SKIP_gc_push_frame(&evac_frame.hdr, 1);
+    test_node_t* anchor = alloc_node(NULL, NULL, -1);
+    evac_frame.f.roots[0] = anchor;
+    SKIP_gc_collect();  // promote anchor to OLD
+
+    const int live_count = 4000;
+    for (int i = 0; i < live_count; i++) {
+      // 90% dead scratch per live node -> spreads survivors across ~40 blocks.
+      for (int d = 0; d < 18; d++) {
+        (void)alloc_node(NULL, NULL, d);
+      }
+      char buf[32];
+      snprintf(buf, sizeof(buf), "evac_%d", i);
+      char* s = alloc_str(buf);
+      test_node_t* n = alloc_node(anchor->a, s, i);
+      anchor->a = n;
+      SKIP_gc_write_barrier(anchor, n);
+    }
+    assert(SKIP_Obstack_allocated_bytes() >= (SkipInt)(30 * 65536));
+    uint64_t evac_before = g_gc_heap.total_evac_objs;
+    uint64_t freed_before = g_gc_heap.freed_blocks;
+    SKIP_gc_collect_minor();
+    // Most nursery blocks must be evacuated and freed immediately, compacting
+    // 4000 nodes + 4000 strings (~256 KiB total) into <= 12 dense OLD blocks!
+    assert(g_gc_heap.total_evac_objs >= evac_before + (uint64_t)live_count);
+    assert(g_gc_heap.freed_blocks >= freed_before + 20);
+    assert(g_gc_heap.block_set_len <= 16);
+
+    // Walk the compacted list and verify every node and string survived intact.
+    test_node_t* cur = (test_node_t*)anchor->a;
+    for (int i = live_count - 1; i >= 0; i--) {
+      assert(cur != NULL);
+      assert(cur->val == i);
+      char expected[32];
+      snprintf(expected, sizeof(expected), "evac_%d", i);
+      assert(strcmp((char*)cur->b, expected) == 0);
+      cur = (test_node_t*)cur->a;
+    }
+    assert(cur == NULL);
+
+    evac_frame.f.roots[0] = NULL;
+    SKIP_gc_collect();
+    assert(SKIP_gc_live_bytes() == 0);
+    assert(SKIP_Obstack_allocated_bytes() == 0);
+    SKIP_gc_pop_frame(&evac_frame.hdr);
+  }
+
+  // 11. Hybrid region-scoped GC (`SKIP_new_Obstack` / `SKIP_destroy_Obstack*` /
+  //     `SKIP_collect_Obstack_with_value`):
+  //     (a) Void top-level region frees all blocks in O(1) with zero major GCs.
+  //     (b) `destroy_with_value` evacuates live graph into root & frees dead.
+  //     (c) `collect_with_value` rotates region id, evacuates live & frees
+  //     dead. (d) Escape via write barrier from root -> region falls back to
+  //     safe
+  //         merge so no dangling pointer can ever be created.
+  {
+    g_gc_heap.stress_mode = 0;
+    g_gc_heap.min_nursery_budget = 16 * 1024 * 1024;
+    g_gc_heap.nursery_budget = 16 * 1024 * 1024;
+    union {
+      sk_gc_frame_t hdr;
+      struct {
+        sk_gc_frame_t* prev;
+        uint32_t count;
+        uint32_t reserved;
+        void* roots[2];
+      } f;
+    } rframe;
+    memset(&rframe, 0, sizeof(rframe));
+    SKIP_gc_push_frame(&rframe.hdr, 2);
+
+    // (a) Void destroy reclaims all blocks in O(1) without a major GC.
+    uint64_t major_before = SKIP_gc_major_collections();
+    uint64_t reg_freed_before = g_gc_heap.region_destroy_freed_blocks;
+    sk_saved_obstack_t* r1 = SKIP_new_Obstack();
+    for (int i = 0; i < 40000; i++) {
+      (void)alloc_node(NULL, NULL, i);
+    }
+    assert(g_gc_heap.block_set_len >= 20);
+    SKIP_destroy_Obstack(r1);
+    assert(g_gc_heap.block_set_len == 0);
+    assert(SKIP_Obstack_allocated_bytes() == 0);
+    assert(SKIP_gc_major_collections() == major_before);
+    assert(g_gc_heap.region_destroy_freed_blocks >= reg_freed_before + 20);
+
+    // (b) destroy_with_value evacuates returned list & drops dead scratch.
+    sk_saved_obstack_t* r2 = SKIP_new_Obstack();
+    test_node_t* list = NULL;
+    for (int i = 0; i < 80000; i++) {
+      test_node_t* n = alloc_node(NULL, NULL, i);
+      if (i % 2000 == 0) {
+        n->a = list;
+        n->b = alloc_str("reg_kept");
+        list = n;
+      }
+    }
+    assert(g_gc_heap.block_set_len >= 32);
+    list = (test_node_t*)SKIP_destroy_Obstack_with_value(r2, list);
+    rframe.f.roots[0] = list;
+    assert(g_gc_heap.block_set_len <= 4);
+    int seen = 0;
+    for (test_node_t* cur = list; cur != NULL; cur = (test_node_t*)cur->a) {
+      assert(strcmp((char*)cur->b, "reg_kept") == 0);
+      seen++;
+    }
+    assert(seen == 40);
+    rframe.f.roots[0] = NULL;
+    SKIP_gc_collect();
+    assert(SKIP_gc_live_bytes() == 0);
+
+    // (c) collect_with_value rotates region id & reclaims dead scratch in
+    // place.
+    sk_saved_obstack_t* r3 = SKIP_new_Obstack();
+    test_node_t* keep = alloc_node(NULL, alloc_str("phase_handoff"), 12345);
+    for (int i = 0; i < 80000; i++) {
+      (void)alloc_node(NULL, NULL, i);
+    }
+    assert(g_gc_heap.block_set_len >= 32);
+    keep = (test_node_t*)SKIP_collect_Obstack_with_value(r3, keep);
+    assert(g_gc_heap.block_set_len <= 4);
+    assert(keep->val == 12345);
+    assert(strcmp((char*)keep->b, "phase_handoff") == 0);
+    SKIP_destroy_Obstack(r3);
+    assert(g_gc_heap.block_set_len == 0);
+
+    // (d) Escape safety: mutating a root-region object to point into region 1
+    //     sets `escaped = 1` via write barrier and merges safely instead of
+    //     freeing!
+    test_node_t* root_holder = alloc_node(NULL, NULL, 7);
+    rframe.f.roots[0] = root_holder;
+    SKIP_gc_collect();  // promote root_holder in region 0
+    sk_saved_obstack_t* r4 = SKIP_new_Obstack();
+    test_node_t* escaped_child = alloc_node(NULL, alloc_str("escaped_ok"), 99);
+    root_holder->a = escaped_child;
+    SKIP_gc_write_barrier(root_holder, escaped_child);
+    SKIP_destroy_Obstack(r4);
+    SKIP_gc_collect();
+    assert(root_holder->a != NULL);
+    assert(((test_node_t*)root_holder->a)->val == 99);
+    assert(strcmp((char*)((test_node_t*)root_holder->a)->b, "escaped_ok") == 0);
+    rframe.f.roots[0] = NULL;
+    SKIP_gc_collect();
+    assert(SKIP_gc_live_bytes() == 0);
+    SKIP_gc_pop_frame(&rframe.hdr);
+  }
+
+  // 12. Nested explicit `@gc` regions (`SKIP_gc_region_enter` / `exit_void` /
+  //     `exit_ptr` / `exit_ptrs` / `unwind`):
+  //     (a) Nested `@gc` region inside an outer region reclaims in O(1) while
+  //         preserving shared DAGs across multi-pointer returns (`exit_ptrs`).
+  //     (b) `SKIP_gc_region_unwind` safely merges without moving in-flight
+  //         exception objects.
+  {
+    g_gc_heap.stress_mode = 0;
+    g_gc_heap.min_nursery_budget = 16 * 1024 * 1024;
+    g_gc_heap.nursery_budget = 16 * 1024 * 1024;
+    union {
+      sk_gc_frame_t hdr;
+      struct {
+        sk_gc_frame_t* prev;
+        uint32_t count;
+        uint32_t reserved;
+        void* roots[3];
+      } f;
+    } nframe;
+    memset(&nframe, 0, sizeof(nframe));
+    SKIP_gc_push_frame(&nframe.hdr, 3);
+
+    void* outer_tok = SKIP_gc_region_enter();
+    assert(outer_tok != NULL);
+    test_node_t* outer_n = alloc_node(NULL, alloc_str("outer_val"), 10);
+    nframe.f.roots[0] = outer_n;
+
+    // Nested `@gc` scope returning 2 pointers sharing a common child node.
+    void* inner_tok = SKIP_gc_region_enter();
+    assert(inner_tok != NULL);
+    test_node_t* shared = alloc_node(NULL, alloc_str("shared_leaf"), 42);
+    test_node_t* left = alloc_node(shared, NULL, 1);
+    test_node_t* right = alloc_node(shared, NULL, 2);
+    for (int i = 0; i < 40000; i++) {
+      (void)alloc_node(NULL, NULL, i);
+    }
+    size_t blocks_before = g_gc_heap.block_set_len;
+    assert(blocks_before >= 20);
+    void* ret_roots[2] = {left, right};
+    SKIP_gc_region_exit_ptrs(inner_tok, ret_roots, 2);
+    left = (test_node_t*)ret_roots[0];
+    right = (test_node_t*)ret_roots[1];
+    nframe.f.roots[1] = left;
+    nframe.f.roots[2] = right;
+    // Inner scratch freed in O(1), and DAG sharing preserved (`left->a ==
+    // right->a`).
+    assert(g_gc_heap.block_set_len < blocks_before - 15);
+    assert(left->val == 1 && right->val == 2);
+    assert(left->a == right->a);
+    assert(((test_node_t*)left->a)->val == 42);
+    assert(strcmp((char*)((test_node_t*)left->a)->b, "shared_leaf") == 0);
+
+    // Nested unwind merges without relocating `exn_obj`.
+    void* unwind_tok = SKIP_gc_region_enter();
+    test_node_t* exn_obj = alloc_node(NULL, alloc_str("in_flight_exn"), 555);
+    test_node_t* orig_exn = exn_obj;
+    SKIP_gc_region_unwind(unwind_tok);
+    assert(exn_obj == orig_exn);
+    assert(exn_obj->val == 555);
+    assert(strcmp((char*)exn_obj->b, "in_flight_exn") == 0);
+
+    // Exit outer region returning `left` (which transitively keeps `shared`).
+    nframe.f.roots[0] = NULL;
+    nframe.f.roots[1] = NULL;
+    nframe.f.roots[2] = NULL;
+    left = (test_node_t*)SKIP_gc_region_exit_ptr(outer_tok, left);
+    nframe.f.roots[0] = left;
+    assert(left->val == 1);
+    assert(((test_node_t*)left->a)->val == 42);
+    assert(strcmp((char*)((test_node_t*)left->a)->b, "shared_leaf") == 0);
+
+    nframe.f.roots[0] = NULL;
+    SKIP_gc_collect();
+    assert(SKIP_gc_live_bytes() == 0);
+
+    // 11. Regression checks:
+    // - SKIP_should_GC recognizes GC region tokens (returns 0 without reading
+    //   region metadata as sk_saved_obstack_t).
+    // - SKIP_gc_restore_frame resets any leaked pin_all_depth from an unwound
+    //   C helper so O(1) region reclaim keeps working.
+    // - SKIP_gc_region_unwind / exit_void never clear sk_gc_in_collect == 2.
+    {
+      sk_saved_obstack_t* rtok = SKIP_new_Obstack();
+      assert(SKIP_should_GC(rtok) == 0);
+      SKIP_destroy_Obstack(rtok);
+
+      SKIP_gc_pin_all_push();
+      assert(g_gc_heap.pin_all_depth == 1);
+      SKIP_gc_restore_frame(&nframe.hdr);
+      assert(g_gc_heap.pin_all_depth == 0);
+
+      void* ptok = SKIP_gc_region_enter();
+      sk_gc_in_collect = 2;
+      SKIP_gc_region_unwind(ptok);
+      assert(sk_gc_in_collect == 2);
+      SKIP_gc_region_exit_void(ptok);
+      assert(sk_gc_in_collect == 2);
+      sk_gc_in_collect = 0;
+      SKIP_gc_region_exit_void(ptok);
+    }
+
+    SKIP_gc_pop_frame(&nframe.hdr);
+  }
+
+  printf("gc heap stress: OK (minor=%" PRIu64 ", major=%" PRIu64
+         ", freed_blocks=%" PRIu64 ", freed_large=%" PRIu64 ")\n",
+         SKIP_gc_minor_collections(), SKIP_gc_major_collections(),
+         g_gc_heap.freed_blocks, g_gc_heap.freed_large);
+  return 0;
+}

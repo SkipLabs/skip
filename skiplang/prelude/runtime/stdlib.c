@@ -132,23 +132,29 @@ char* SKIP_read_line() {
     return NULL;
   }
 
-  char* result = SKIP_Obstack_alloc(size);
+  char* result = sk_string_alloc((uint32_t)size);
 
   for (int32_t i = 0; i < size; i++) {
     result[i] = SKIP_read_line_get(i);
   }
 
-  return sk_string_create(result, size);
+  sk_string_set_hash(result);
+  return result;
 }
 
 char* SKIP_read_to_end() {
   int32_t size = SKIP_read_to_end_fill();
 
-  char* result = SKIP_Obstack_alloc(size);
+  if (size < 0) {
+    return NULL;
+  }
+
+  char* result = sk_string_alloc((uint32_t)size);
 
   for (int32_t i = 0; i < size; i++) {
     result[i] = SKIP_read_line_get(i);
   }
 
-  return sk_string_create(result, size);
+  sk_string_set_hash(result);
+  return result;
 }

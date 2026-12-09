@@ -104,20 +104,68 @@ void SKIP_global_unlock() {
 #endif
 }
 
+static void (*sk_runtime_gc_push_frame_hook)(sk_gc_frame_t*, uint32_t) = NULL;
+static void (*sk_runtime_gc_pop_frame_hook)(sk_gc_frame_t*) = NULL;
+
+void sk_runtime_set_gc_frame_hooks(void (*push_fn)(sk_gc_frame_t*, uint32_t),
+                                   void (*pop_fn)(sk_gc_frame_t*)) {
+  sk_runtime_gc_push_frame_hook = push_fn;
+  sk_runtime_gc_pop_frame_hook = pop_fn;
+}
+
+void sk_runtime_gc_push_frame(sk_gc_frame_t* frame, uint32_t count) {
+  if (sk_runtime_gc_push_frame_hook != NULL) {
+    sk_runtime_gc_push_frame_hook(frame, count);
+  }
+}
+
+void sk_runtime_gc_pop_frame(sk_gc_frame_t* frame) {
+  if (sk_runtime_gc_pop_frame_hook != NULL) {
+    sk_runtime_gc_pop_frame_hook(frame);
+  }
+}
+
 Contexts sk_context_sync_prepare(uint64_t txTime, Contexts old_contexts,
                                  Context delta, char* synchronizer, char* lockF,
                                  Fork fork, char** out_rtmp) {
+#ifdef SKIP32
+  union {
+    sk_gc_frame_t hdr;
+    struct {
+      sk_gc_frame_t* prev;
+      uint32_t count;
+      uint32_t reserved;
+      void* roots[6];
+    } body;
+  } gcf;
+  gcf.body.roots[0] = old_contexts;
+  gcf.body.roots[1] = delta;
+  gcf.body.roots[2] = synchronizer;
+  gcf.body.roots[3] = lockF;
+  gcf.body.roots[4] = fork;
+  gcf.body.roots[5] = NULL;
+  sk_runtime_gc_push_frame(&gcf.hdr, 6);
+#endif
   Contexts contexts = SKIP_contexts_get_unsafe();
   if (contexts == NULL) {
+#ifdef SKIP32
+    sk_runtime_gc_pop_frame(&gcf.hdr);
+#endif
 #ifdef SKIP64
     fprintf(stderr, "Internal error: you forgot to initialize the context");
 #endif
     SKIP_throw_cruntime(ERROR_CONTEXT_NOT_INITIALIZED);
   }
   Context root = SKIP_get_fork_context(contexts, fork);
+#ifdef SKIP32
+  gcf.body.roots[5] = root;
+#endif
   Context old_root = SKIP_get_fork_context(old_contexts, fork);
 
   if (root == delta || old_root == delta) {
+#ifdef SKIP32
+    sk_runtime_gc_pop_frame(&gcf.hdr);
+#endif
 // INVALID use of sync, the root should be different
 #ifdef SKIP64
     fprintf(stderr, "Internal error: tried to sync with the same context");
@@ -125,6 +173,9 @@ Contexts sk_context_sync_prepare(uint64_t txTime, Contexts old_contexts,
     SKIP_throw_cruntime(ERROR_SYNC_SAME_CONTEXT);
   }
   *out_rtmp = SKIP_resolve_context(txTime, root, delta, synchronizer, lockF);
+#ifdef SKIP32
+  sk_runtime_gc_pop_frame(&gcf.hdr);
+#endif
   return contexts;
 }
 

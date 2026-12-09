@@ -10,11 +10,13 @@ void* exn = (void*)0;
 void SKIP_throw(void* exc) {
   uint32_t rethow = exn == exc;
   exn = exc;
+  SKIP_gc_set_exn_root(exc);
   js_throw(exc, rethow);
 }
 
 void SKIP_saveExn(void* exc) {
   exn = exc;
+  SKIP_gc_set_exn_root(exc);
 }
 
 void js_replace_exn(void* old, void* new);
@@ -22,6 +24,7 @@ void js_replace_exn(void* old, void* new);
 void SKIP_replaceExn(void* exc) {
   js_replace_exn(exn, exc);
   exn = exc;
+  SKIP_gc_set_exn_root(exc);
 }
 
 void* SKIP_getExn() {

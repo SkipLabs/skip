@@ -76,6 +76,51 @@ typedef struct sk_obstack {
 } sk_obstack_t;
 
 static __thread sk_saved_obstack_t init_saved = {NULL, NULL, NULL};
+static sk_saved_obstack_t sk_gc_bypass_saved = {NULL, NULL, NULL};
+static __thread char* (*sk_obstack_gc_alloc_hook)(size_t) = NULL;
+static __thread size_t (*sk_obstack_gc_bytes_hook)(void) = NULL;
+static __thread void (*sk_obstack_gc_collect_hook)(void) = NULL;
+static __thread int sk_gc_region_depth = 0;
+static __thread void* (*sk_obstack_gc_region_push_hook)(void) = NULL;
+static __thread int (*sk_obstack_gc_region_destroy_hook)(void*) = NULL;
+static __thread int (*sk_obstack_gc_region_destroy_val_hook)(void*, void*,
+                                                             void**) = NULL;
+static __thread int (*sk_obstack_gc_region_collect_val_hook)(void*, void*,
+                                                             void**) = NULL;
+static __thread int (*sk_obstack_gc_region_is_token_hook)(void*) = NULL;
+static __thread void (*sk_obstack_gc_pin_push_hook)(void) = NULL;
+static __thread void (*sk_obstack_gc_pin_pop_hook)(void) = NULL;
+
+void sk_obstack_set_gc_hook(char* (*hook)(size_t)) {
+  sk_obstack_gc_alloc_hook = hook;
+}
+
+void sk_obstack_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void)) {
+  sk_obstack_gc_pin_push_hook = push_fn;
+  sk_obstack_gc_pin_pop_hook = pop_fn;
+}
+
+void sk_obstack_set_gc_mem_hooks(size_t (*bytes_fn)(void),
+                                 void (*collect_fn)(void)) {
+  sk_obstack_gc_bytes_hook = bytes_fn;
+  sk_obstack_gc_collect_hook = collect_fn;
+}
+
+void sk_obstack_set_gc_region_hooks(void* (*push_fn)(void),
+                                    int (*destroy_fn)(void*),
+                                    int (*destroy_val_fn)(void*, void*, void**),
+                                    int (*collect_val_fn)(void*, void*, void**),
+                                    int (*is_token_fn)(void*)) {
+  sk_obstack_gc_region_push_hook = push_fn;
+  sk_obstack_gc_region_destroy_hook = destroy_fn;
+  sk_obstack_gc_region_destroy_val_hook = destroy_val_fn;
+  sk_obstack_gc_region_collect_val_hook = collect_val_fn;
+  sk_obstack_gc_region_is_token_hook = is_token_fn;
+}
+
+int sk_obstack_gc_enabled(void) {
+  return sk_obstack_gc_alloc_hook != NULL;
+}
 
 size_t sk_page_size(sk_obstack_t* page) {
   return page->size;
@@ -164,6 +209,9 @@ void sk_new_page() {
 }
 
 char* SKIP_Obstack_alloc(size_t size) {
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL, 0)) {
+    return sk_obstack_gc_alloc_hook(size);
+  }
   char* result;
   size += 8;
   size = (size + 7) & ~7;
@@ -198,8 +246,14 @@ char* SKIP_Obstack_shallowClone(size_t /* size */, char* obj) {
   size_t leftsize = uninterned_metadata_byte_size(ty);
   size_t size = memsize + leftsize;
 
+#ifdef SKIP32
+  if (sk_obstack_gc_pin_push_hook != NULL) sk_obstack_gc_pin_push_hook();
+#endif
   char* mem = SKIP_Obstack_alloc(size);
   memcpy(mem, obj - leftsize, size);
+#ifdef SKIP32
+  if (sk_obstack_gc_pin_pop_hook != NULL) sk_obstack_gc_pin_pop_hook();
+#endif
   return mem + leftsize;
 }
 
@@ -212,6 +266,14 @@ sk_saved_obstack_t* sk_saved_obstack(sk_obstack_t* page) {
 }
 
 sk_saved_obstack_t* SKIP_new_Obstack() {
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL, 0)) {
+    if (sk_obstack_gc_region_push_hook != NULL) {
+      void* tok = sk_obstack_gc_region_push_hook();
+      if (tok != NULL) return (sk_saved_obstack_t*)tok;
+    }
+    sk_gc_region_depth++;
+    return &sk_gc_bypass_saved;
+  }
   sk_saved_obstack_t* saved;
   if (head == NULL && page == NULL && end == NULL) {
     saved = &init_saved;
@@ -229,6 +291,21 @@ sk_saved_obstack_t* SKIP_new_Obstack() {
 }
 
 void SKIP_destroy_Obstack(sk_saved_obstack_t* saved) {
+  if (__builtin_expect(sk_obstack_gc_region_destroy_hook != NULL &&
+                           sk_obstack_gc_region_destroy_hook(saved),
+                       0)) {
+    return;
+  }
+  if (__builtin_expect(saved == &sk_gc_bypass_saved, 0)) {
+    if (sk_gc_region_depth > 0) sk_gc_region_depth--;
+    if (sk_gc_region_depth == 0 && sk_obstack_gc_region_destroy_hook == NULL &&
+        sk_obstack_gc_bytes_hook != NULL &&
+        sk_obstack_gc_collect_hook != NULL &&
+        sk_obstack_gc_bytes_hook() >= 32 * 1024 * 1024) {
+      sk_obstack_gc_collect_hook();
+    }
+    return;
+  }
   sk_obstack_t* saved_page;
   char* saved_head;
   char* saved_end;
@@ -267,6 +344,16 @@ void SKIP_destroy_Obstack(sk_saved_obstack_t* saved) {
 }
 
 void* SKIP_destroy_Obstack_with_value(sk_saved_obstack_t* saved, void* toCopy) {
+  if (__builtin_expect(sk_obstack_gc_region_destroy_val_hook != NULL, 0)) {
+    void* out = NULL;
+    if (sk_obstack_gc_region_destroy_val_hook(saved, toCopy, &out)) {
+      return out;
+    }
+  }
+  if (__builtin_expect(saved == &sk_gc_bypass_saved, 0)) {
+    if (sk_gc_region_depth > 0) sk_gc_region_depth--;
+    return toCopy;
+  }
   size_t nbr_pages = sk_get_nbr_pages(page, saved->page);
   sk_cell_t* pages = sk_get_pages(page, nbr_pages);
 
@@ -491,6 +578,15 @@ static void* sk_compact_region(sk_saved_obstack_t* saved, void* root,
 // Reclaim dead pages before compacting sparse survivors. The caller must pass
 // every live region pointer through root, retaining no other region pointers.
 void* SKIP_collect_Obstack_with_value(sk_saved_obstack_t* saved, void* root) {
+  if (__builtin_expect(sk_obstack_gc_region_collect_val_hook != NULL, 0)) {
+    void* out = NULL;
+    if (sk_obstack_gc_region_collect_val_hook(saved, root, &out)) {
+      return out;
+    }
+  }
+  if (__builtin_expect(saved == &sk_gc_bypass_saved, 0)) {
+    return root;
+  }
   size_t count = sk_get_nbr_pages(page, saved->page);
   sk_cell_t* pages = sk_get_pages(page, count);
   sk_region_page_t* stats = sk_malloc(count * sizeof(sk_region_page_t));
@@ -557,6 +653,9 @@ void* SKIP_collect_Obstack_with_value(sk_saved_obstack_t* saved, void* root) {
 }
 
 SkipInt SKIP_Obstack_allocated_bytes(void) {
+  if (__builtin_expect(sk_obstack_gc_bytes_hook != NULL, 0)) {
+    return (SkipInt)sk_obstack_gc_bytes_hook();
+  }
   SkipInt bytes = 0;
   for (sk_obstack_t* cursor = page; cursor != NULL; cursor = cursor->previous) {
     bytes += cursor->size;
@@ -565,6 +664,12 @@ SkipInt SKIP_Obstack_allocated_bytes(void) {
 }
 
 sk_obstack_t* SKIP_switch_to_parent(sk_saved_obstack_t* saved) {
+  if (__builtin_expect(saved == &sk_gc_bypass_saved ||
+                           (sk_obstack_gc_region_is_token_hook != NULL &&
+                            sk_obstack_gc_region_is_token_hook(saved)),
+                       0)) {
+    return NULL;
+  }
   // Gather current obstack data
   sk_obstack_t* first = page;
   while (first != NULL && first->previous != saved->page) {
@@ -590,6 +695,12 @@ sk_obstack_t* SKIP_switch_to_parent(sk_saved_obstack_t* saved) {
 
 void SKIP_restore_from_parent(sk_saved_obstack_t* saved,
                               sk_obstack_t* leading) {
+  if (__builtin_expect(saved == &sk_gc_bypass_saved ||
+                           (sk_obstack_gc_region_is_token_hook != NULL &&
+                            sk_obstack_gc_region_is_token_hook(saved)),
+                       0)) {
+    return;
+  }
   // Save the obstack restauration data
   sk_obstack_t* first_page = saved->page;
   char* saved_head = saved->head;
@@ -607,6 +718,12 @@ void SKIP_restore_from_parent(sk_saved_obstack_t* saved,
   end = saved_end;
 }
 uint32_t SKIP_should_GC(sk_saved_obstack_t* saved) {
+  if (__builtin_expect(saved == &sk_gc_bypass_saved ||
+                           (sk_obstack_gc_region_is_token_hook != NULL &&
+                            sk_obstack_gc_region_is_token_hook(saved)),
+                       0)) {
+    return 0;
+  }
   size_t nbr_page = 0;
   sk_obstack_t* cursor = page;
   while (cursor != NULL && cursor != saved->page) {
