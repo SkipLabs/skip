@@ -91,9 +91,9 @@ All binary operators are left-associative. There are no bitwise operators (use `
   - `!x = 2` — reassign local `x` (expression type is `void`).
   - `obj.!field = v` — mutate a `mutable` field in place on a `mutable` receiver.
   - `!obj.field = v` / `!obj.a.b = v` — functional copy via `with` + local reassignment.
-  - `arr![i] = v` — in-place mutable index set (`set(i, v)`).
+  - `arr![i] = v` — in-place mutable index set (`arr.set(i, v)`). More generally, `x![args] = v` desugars to `x.set(args, v)`.
+  - `ref![] = v` — 1-argument `ref.set(v)` (e.g., `mutable Ref`); does **not** append to a `mutable Vector` (use `vec.push(v)` instead).
   - `!arr[i] = v` — functional update + local reassignment.
-  - `vec![] = v` — append element.
   - `(a, !b) = pair` — mix fresh binding and reassignment in tuple destructuring.
 - **Method-update shorthand**: `!x =. foo(1)` desugars to `!x = x.foo(1)`.
 - **`mutable` prefix**: valid only directly before a constructor call (`mutable Box(1)`), collection literal (`mutable Vector[]`), or static factory (`mutable Map::mcreate()`).
