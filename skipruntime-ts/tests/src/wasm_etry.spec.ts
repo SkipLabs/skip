@@ -55,6 +55,7 @@ function makeHarness(opts?: { initThrows?: () => void }) {
   const events: string[] = [];
   let gcFrame = 77;
   let obstackAlive = true;
+  let lastExternalExnId = 0;
 
   const exports = {
     memory,
@@ -87,6 +88,7 @@ function makeHarness(opts?: { initThrows?: () => void }) {
       events.push("clearExn");
     },
     SKIP_throwExternalException: (excId: number) => {
+      lastExternalExnId = excId;
       const ptr = nextExnPtr++;
       const msg = utils.getExceptionMessage(excId);
       registerExn(ptr, `external:${excId}\n${msg}`);
@@ -121,6 +123,7 @@ function makeHarness(opts?: { initThrows?: () => void }) {
     utils,
     cppTag,
     events,
+    getLastExternalExnId: () => lastExternalExnId,
     setGcFrame: (f: number) => {
       gcFrame = f;
     },
@@ -365,5 +368,30 @@ describe("Native Wasm EH boundary (unwrapWasmException / throwExternalException)
       "getMsg:live",
       "clearExn",
     ]);
+  });
+
+  it("handles non-Error JS thrown values without crashing in getExceptionMessage/getExceptionStack", () => {
+    const { utils, getLastExternalExnId } = makeHarness();
+
+    for (const [value, expectedMsg] of [
+      ["raw string", "raw string"],
+      [42, "42"],
+      [null, "null"],
+      [undefined, "undefined"],
+      [{ message: "custom object" }, "custom object"],
+    ] as const) {
+      let thrown: unknown;
+      try {
+        utils.throwExternalException(value);
+      } catch (e) {
+        thrown = e;
+      }
+      // Round-tripping back to JS preserves the exact thrown value.
+      expect(utils.unwrapWasmException(thrown)).toEqual(value);
+      // getExceptionMessage and getExceptionStack never throw on non-Errors.
+      const lastId = getLastExternalExnId();
+      expect(utils.getExceptionMessage(lastId)).toEqual(expectedMsg);
+      expect(utils.getExceptionStack(lastId)).toEqual("");
+    }
   });
 });

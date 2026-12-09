@@ -678,20 +678,41 @@ export class Utils {
     this.state.exceptions.delete(exc);
   };
 
-  getExceptionMessage = (exc: int) => {
-    if (this.state.exceptions.has(exc)) {
-      return this.state.exceptions.get(exc)!.err.message;
-    } else {
+  getExceptionMessage = (exc: int): string => {
+    const entry = this.state.exceptions.get(exc);
+    if (!entry) {
       return "Unknown";
     }
+    const err: unknown = entry.err;
+    if (err instanceof Error) {
+      return err.message;
+    }
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "message" in err &&
+      typeof (err as { message: unknown }).message === "string"
+    ) {
+      return (err as { message: string }).message;
+    }
+    return String(err);
   };
 
-  getExceptionStack = (exc: int) => {
-    if (this.state.exceptions.has(exc)) {
-      return this.state.exceptions.get(exc)!.err.stack ?? "";
-    } else {
+  getExceptionStack = (exc: int): string => {
+    const entry = this.state.exceptions.get(exc);
+    if (!entry) {
       return "";
     }
+    const err: unknown = entry.err;
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "stack" in err &&
+      typeof (err as { stack: unknown }).stack === "string"
+    ) {
+      return (err as { stack: string }).stack;
+    }
+    return "";
   };
 
   getErrorObject = (skExc: ptr<Internal.Exception>): Error => {
@@ -708,13 +729,8 @@ export class Utils {
       const external = lines.shift()!;
       const id = parseInt(external.substring(9));
       if (this.state.exceptions.has(id)) {
-        const exception = this.state.exceptions.get(id);
-        if (exception) {
-          message = exception.err.message;
-          errStack = exception.err.stack;
-        } else {
-          message = "Unknown error";
-        }
+        message = this.getExceptionMessage(id);
+        errStack = this.getExceptionStack(id) || undefined;
       } else if (message.trim() == "") {
         message = "SKStore Internal error";
       }
