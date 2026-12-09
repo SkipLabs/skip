@@ -215,6 +215,48 @@ fun hideTparamMid(m: TparamMid): TparamMid {
   m
 }
 
+// Inherited `tparamInherit` with an overriding subclass (non-final virtual
+// dispatch on an intermediate base class, both non-generic and generic).
+trait TparamMatcher<T> {
+  fun matches(other: inst): Bool;
+}
+
+base class TparamMatchBase<T: Equality> uses TparamMatcher<T> {
+  overridable fun matches<U: TparamMatchBase<T>>(other: U): Bool {
+    this.mval() == other.mval()
+  }
+
+  fun mval(): T;
+}
+
+base class TparamMatchMid<T: Equality> extends TparamMatchBase<T>
+
+class TparamMatchSub1<T: Equality>(v: T) extends TparamMatchMid<T> {
+  fun mval(): T {
+    this.v
+  }
+}
+
+class TparamMatchSub2<T: Equality>(v: T) extends TparamMatchMid<T> {
+  fun mval(): T {
+    this.v
+  }
+
+  fun matches<U: TparamMatchBase<T>>(other: U): Bool {
+    this.mval() != other.mval()
+  }
+}
+
+@no_inline
+fun callTparamMatch<T: Equality, M: TparamMatcher<T>>(a: M, b: M): Bool {
+  a.matches(b)
+}
+
+@no_inline
+fun hideTparamMatchMid<T: Equality>(m: TparamMatchMid<T>): TparamMatchMid<T> {
+  m
+}
+
 // Base class mentioning `this` type (is_self_parameterized == true) and
 // base class with an abstract associated type (copydownSourceAllowsOmission == false):
 // neither may mis-devirtualize across subclasses.
@@ -447,10 +489,14 @@ fun main(): void {
   si = "abcdef".getIter().drop(2);
   print_string(si.collect(Array).map(c -> c.toString()).join(""));
 
-  // 12. Inherited tparamInherit on a final base-class method
+  // 12. Inherited tparamInherit on final and overridden intermediate base classes
   tp1 = callTparamPick(hideTparamMid(TparamLeafA()), 41);
   tp2 = callTparamPick(hideTparamMid(TparamLeafB("k")), 42);
-  print_string(`${tp1},${tp2}`)
+  tm1 = hideTparamMatchMid(TparamMatchSub1(5));
+  tm2 = hideTparamMatchMid(TparamMatchSub2(5));
+  print_string(
+    `${tp1},${tp2},${callTparamMatch(tm1, tm2)},${callTparamMatch(tm2, tm1)}`,
+  )
 }
 
 module end;

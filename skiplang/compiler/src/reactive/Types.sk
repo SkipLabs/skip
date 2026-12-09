@@ -445,27 +445,28 @@ fun resolveMethodTargs(
   source: O.LazyGClass,
   methodTargs: Array<O.GType>,
 ): (O.LazyGClass, Array<O.GType>) {
-  gclass = converter.getGClass(context, recv.generic, FileRange.builtin);
-  gclass.methods.maybeGet(method) match {
-  | Some(gmethod) ->
+  findMethod(context, converter, recv, method) match {
+  | Some((host, gmethod)) ->
     gmethod.tparamInherit.maybeGet(tparamInheritKey(source)) match {
     | Some(replacement) ->
+      hostClass = converter.getGClass(context, host.generic, FileRange.builtin);
       sourceTparams = if (methodTargs.isEmpty()) Array[] else {
         srcCls = converter.getGClass(context, source, FileRange.builtin);
         srcCls.methods.maybeGet(method) match {
         | Some(m) -> m.tparams
         | None() ->
-          host = srcCls.methodSources[method];
-          converter.getGClass(context, host, FileRange.builtin).methods[method]
-            .tparams
+          srcHost = srcCls.methodSources[method];
+          converter.getGClass(context, srcHost, FileRange.builtin).methods[
+            method,
+          ].tparams
         }
       };
       env = ReactiveModel.bindings(
-        gclass.tparams.concat(sourceTparams),
-        recv.targs.concat(methodTargs),
+        hostClass.tparams.concat(sourceTparams),
+        host.targs.concat(methodTargs),
       );
       (
-        recv.generic,
+        host.generic,
         replacement.map(t ->
           canonical(context, converter, asApply(t.applyTparams(env)))
         ),
