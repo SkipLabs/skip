@@ -167,6 +167,74 @@ class BootstrapModuleTests(unittest.TestCase):
         )
         self.assertIn("build/skc_out64.ll", link)
         self.assertIn("build/skc_vtables64.ll", link)
+        self.assertNotIn("-g3", link)
+
+    def test_fixpoint_stages_decouple_skc_from_skfmt_and_respect_stage_deps(
+        self,
+    ):
+        database = self.make("-pRrq", "-n", "STAGE=1").stdout
+
+        def prereqs(db, target):
+            match = re.search(rf"^{re.escape(target)}:(.*)$", db, re.MULTILINE)
+            self.assertIsNotNone(
+                match, f"no rule for {target} in make database"
+            )
+            return match.group(1).split()
+
+        def recipe(db, target):
+            rule = re.search(rf"^{re.escape(target)}: .*$", db, re.MULTILINE)
+            self.assertIsNotNone(rule, f"no rule for {target} in make database")
+            marked = re.search(
+                r"^#  recipe to execute.*$\n((?:\t[^\n]*\n?)+)",
+                db[rule.end() :],
+                re.MULTILINE,
+            )
+            self.assertIsNotNone(
+                marked, f"no recipe for {target} in make database"
+            )
+            return marked.group(1)
+
+        for n, prev in ((2, "stage1"), (3, "stage2")):
+            self.assertEqual(prereqs(database, f"stage{n}/bin/skc"), [prev])
+            self.assertIn("--bin skc ", recipe(database, f"stage{n}/bin/skc"))
+            self.assertNotIn("--bins", recipe(database, f"stage{n}/bin/skc"))
+            # skfmt is serialized after libstd.sklib (which waits on skc) so
+            # nothing shares stageN/target concurrently under -j (#1581).
+            self.assertIn(
+                f"stage{n}/bin/skc",
+                prereqs(database, f"stage{n}/lib/libstd.sklib"),
+            )
+            self.assertIn(
+                f"stage{n}/lib/libstd.sklib",
+                prereqs(database, f"stage{n}/bin/skfmt"),
+            )
+            self.assertIn(
+                "--bin skfmt ", recipe(database, f"stage{n}/bin/skfmt")
+            )
+
+        no_deps = self.make("-pRrq", "-n", "STAGE_DEPS=0").stdout
+        self.assertEqual(prereqs(no_deps, "stage2/bin/skc"), [])
+        self.assertEqual(prereqs(no_deps, "stage2/bin/skargo"), [])
+        self.assertEqual(
+            prereqs(no_deps, "stage2/lib/libstd.sklib"), ["stage2/bin/skc"]
+        )
+        self.assertEqual(prereqs(no_deps, "stage3/bin/skc"), [])
+
+    def test_clean_stages_preserves_prelude_archives(self):
+        build = self.root / "build"
+        build.mkdir()
+        (build / "skc_out64.ll").write_text("; ir\n")
+        (build / "libskip_runtime64.a").write_bytes(b"rt")
+        (build / "libbacktrace.a").write_bytes(b"bt")
+        (self.root / "stage0/bin").mkdir(parents=True)
+        (self.root / "stage0/bin/skc").write_bytes(b"bin")
+        result = self.make("clean-stages")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "stage0").exists())
+        self.assertFalse((self.root / "stage1").exists())
+        self.assertFalse((build / "skc_out64.ll").exists())
+        self.assertTrue((build / "libskip_runtime64.a").exists())
+        self.assertTrue((build / "libbacktrace.a").exists())
 
 
 if __name__ == "__main__":

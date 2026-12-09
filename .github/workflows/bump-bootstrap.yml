@@ -6,10 +6,11 @@ name: bump-bootstrap
 # needs a language feature the current bootstrap lacks), so a human triggers it;
 # the automation just removes the toil and guarantees the verification runs.
 #
-# The bump is only ever published if the rebuilt compiler rebuilds clean through
-# stage3 and passes the full test suite (see bin/bump_bootstrap.sh). Merging the
-# resulting PR -- the step that actually changes what everyone builds from --
-# stays a human decision.
+# The bump is only ever published if the rebuilt compiler passes, on a clean
+# rebuild from the promoted IR, both the self-hosting fixpoint check and the
+# full compiler test suite (see bin/bump_bootstrap.sh). Those two checks run in
+# parallel after stage1 is built. Merging the resulting PR -- the step that
+# actually changes what everyone builds from -- stays a human decision.
 on:
   workflow_dispatch:
     inputs:
@@ -28,7 +29,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  bump:
+  build:
     # Never publish a bootstrap from a fork.
     if: github.repository == 'SkipLabs/skip'
     # Gate the cross-repo token behind an environment whose deployment-branch
@@ -44,20 +45,22 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          # Cross-repo token. Persisted so the branch push to this repo's origin
-          # and the PR use it (the skiplang-bootstrap push uses its own explicit
-          # URL). A PR opened under a real token, not GITHUB_TOKEN, runs CI --
-          # which is what validates the bump end to end.
-          token: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
-          # The bootstrap IR and libbacktrace both live in submodules.
-          submodules: recursive
-          # Full history so the compiler's own git-describe versioning is sane.
+          # Full history on the main repo (~6s) so `git rev-parse --short HEAD`
+          # produces the same abbreviation length across every job. Submodules
+          # are fetched shallow below so we don't clone the full binary history
+          # of skiplang-bootstrap or the unused www/docs_site submodule.
+          submodules: false
           fetch-depth: 0
       - name: Check the token can push before building
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
         run: ./bin/check_bootstrap_token.sh
+      - name: Initialise bootstrap and libbacktrace submodules (shallow)
+        shell: bash
+        run: |
+          git -c protocol.version=2 submodule update --init --depth 1 \
+            skiplang/compiler/bootstrap skiplang/prelude/libbacktrace
       - name: Install the skiplang build toolchain
         shell: bash
         run: |
@@ -73,12 +76,150 @@ jobs:
             sudo update-alternatives --remove-all "$alt" 2>/dev/null || true
           done
           sudo ./bin/apt-install.sh skiplang-build-deps
-      - name: Rebuild and verify the bootstrap
+      - name: Promote bootstrap IR and rebuild new stage0 + stage1
         shell: bash
-        run: ./bin/bump_bootstrap.sh
+        run: ./bin/bump_bootstrap.sh --phase build
+      - name: Package stage1 toolchain for parallel verification
+        shell: bash
+        run: |
+          shopt -s nullglob
+          ir=(
+            skiplang/compiler/stage1/target/host/release/deps/skc-*.ll
+            skiplang/compiler/stage1/target/host/release/deps/skc-*.objs
+          )
+          if [[ ${#ir[@]} -eq 0 ]]; then
+            echo "ERROR: no stage1 skc IR artifacts found to package" >&2
+            exit 1
+          fi
+          # Tar preserves executable bits on stage1/bin/* across artifact handoff.
+          tar -cf /tmp/stage1-toolchain.tar \
+            skiplang/compiler/stage1/bin \
+            skiplang/compiler/stage1/lib \
+            skiplang/prelude/build/libbacktrace.a \
+            "${ir[@]}"
+      - name: Upload promoted bootstrap IR
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootstrap-ir
+          path: skiplang/compiler/bootstrap/*.ll.gz
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload stage1 toolchain
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-toolchain
+          path: /tmp/stage1-toolchain.tar
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  verify-fixpoint:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 0
+      - name: Initialise libbacktrace submodule (shallow)
+        shell: bash
+        run: |
+          git -c protocol.version=2 submodule update --init --depth 1 \
+            skiplang/prelude/libbacktrace
+      - name: Install the skiplang build toolchain
+        shell: bash
+        run: |
+          for alt in clang clang++ clang-format ld.lld llc lld llvm-ar \
+                     llvm-config llvm-link opt wasm-ld; do
+            sudo update-alternatives --remove-all "$alt" 2>/dev/null || true
+          done
+          sudo ./bin/apt-install.sh skiplang-build-deps
+      - name: Restore promoted bootstrap IR
+        # Makefile checks `wildcard bootstrap/skc_vtables64.ll.gz` for SKC_ARGS,
+        # so restore the promoted files so stage2 receives identical flags.
+        uses: actions/download-artifact@v4
+        with:
+          name: bootstrap-ir
+          path: skiplang/compiler/bootstrap
+      - name: Download stage1 toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-toolchain
+          path: /tmp
+      - name: Extract stage1 toolchain
+        shell: bash
+        run: |
+          tar -xf /tmp/stage1-toolchain.tar
+          rm -f /tmp/stage1-toolchain.tar
+      - name: Verify self-hosting fixpoint
+        shell: bash
+        run: ./bin/bump_bootstrap.sh --phase fixpoint
+
+  verify-tests:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 0
+      - name: Initialise libbacktrace submodule (shallow)
+        shell: bash
+        run: |
+          git -c protocol.version=2 submodule update --init --depth 1 \
+            skiplang/prelude/libbacktrace
+      - name: Install the skiplang build toolchain
+        shell: bash
+        run: |
+          for alt in clang clang++ clang-format ld.lld llc lld llvm-ar \
+                     llvm-config llvm-link opt wasm-ld; do
+            sudo update-alternatives --remove-all "$alt" 2>/dev/null || true
+          done
+          sudo ./bin/apt-install.sh skiplang-build-deps
+      - name: Download stage1 toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-toolchain
+          path: /tmp
+      - name: Extract stage1 toolchain
+        shell: bash
+        run: |
+          tar -xf /tmp/stage1-toolchain.tar
+          rm -f /tmp/stage1-toolchain.tar
+      - name: Run full compiler test suite
+        shell: bash
+        run: ./bin/bump_bootstrap.sh --phase test
+
+  publish:
+    needs: [build, verify-fixpoint, verify-tests]
+    if: ${{ success() && !inputs.dry_run }}
+    environment: bootstrap-publish
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Cross-repo token. Persisted so the branch push to this repo's origin
+          # and the PR use it (the skiplang-bootstrap push uses its own explicit
+          # URL). A PR opened under a real token, not GITHUB_TOKEN, runs CI --
+          # which is what validates the bump end to end.
+          token: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
+          submodules: false
+          fetch-depth: 0
+      - name: Initialise bootstrap submodule (shallow)
+        shell: bash
+        run: |
+          git -c protocol.version=2 submodule update --init --depth 1 \
+            skiplang/compiler/bootstrap
+          # Clear old IR before restoring the promoted set so removed optional
+          # *_vtables64.ll.gz files do not survive into the commit.
+          rm -f skiplang/compiler/bootstrap/*.ll.gz
+      - name: Restore promoted bootstrap IR
+        uses: actions/download-artifact@v4
+        with:
+          name: bootstrap-ir
+          path: skiplang/compiler/bootstrap
       - name: Push the new bootstrap IR
         id: push
-        if: ${{ !inputs.dry_run }}
         shell: bash
         env:
           TOKEN: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
@@ -106,7 +247,6 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
       - name: Open the submodule-bump PR
-        if: ${{ !inputs.dry_run }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
@@ -118,7 +258,7 @@ jobs:
             Produced by the `bump-bootstrap` workflow, which published the new IR
             only after it passed, on a clean rebuild from that IR:
 
-            - a clean self-hosting rebuild through **stage3**, and
+            - a clean self-hosting rebuild and fixpoint check (**stage1** == **stage2**, with **stage3** fallback), and
             - the **full compiler test suite**.
 
             Merging is the human gate: CI re-runs both against this pointer before it lands.
