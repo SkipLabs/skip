@@ -103,8 +103,9 @@ Every GC-pointer store (`IR.SetField` on heap objects, `Array::unsafe_set`, and 
 On `SKIP64`, `ReactiveGC.transformLocalGCNative` emits **zero shadow-stack frames or spills**. When collecting:
 1. `sk_gc_push_native_stack_roots` explicitly spills all callee-saved general-purpose registers onto the stack in unmangled form (`rbx, rbp, r12..r15` on `x86_64`; `x19..x29` on `aarch64` — avoiding glibc `setjmp`'s `PTR_MANGLE` which scrambles `rbp`/`x29`) and scans `[regs, stack_high)` word-by-word.
 2. For each word `w` falling in a live GC block (`sk_gc_try_push_stack_word`):
-   - Immediately pins `blk->pinned = 1` if `blk->has_young`.
+   - Immediately pins `blk->pinned = 1` if `blk->has_young` (even when `off < SK_GC_DATA_START`, where LLVM `-O2` Loop Strength Reduction pre-decremented induction variables `arr - stride` can land for the first object in a block).
    - Uses `alloc_bits` (`__builtin_clzll`) to locate the nearest live allocation start `mem <= w` in O(1), handling exact object pointers, raw `mem` pointers, and interior pointers (LLVM LSR, string slices, C runtime locals).
+   - Also performs a bounded forward lookahead (`(w, w + 512]`, `SK_GC_LSR_LOOKAHEAD_BYTES`) in `alloc_bits` (and for large objects `> 8 KiB`) so LLVM `-O2` LSR pre-decremented pointers (`arr - stride` landing in `[base, SK_GC_DATA_START)` or inside a preceding dead object) still mark the target array and update its evacuated children in place.
    - Resolves `mem` to a valid object header via `sk_gc_resolve_mem_to_obj` (discriminating strings by `(w0 & 2) != 0`, classes vs. arrays with safe 4 GiB-aligned vtable tracking `vt_4g` / `arr_vt_set`), and pushes `obj` only if `w < mem + total_bytes`.
 3. Also scans `sk_gc_exn_root`, `SKIP_getExn()`, and `pin_ring`.
 
