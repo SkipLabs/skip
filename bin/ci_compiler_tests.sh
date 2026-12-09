@@ -33,7 +33,7 @@ python3 tools/incremental_profile.py run \
   --root "$PWD" --label ci-compiler-tests \
   --disk-gib 20 --reserve-gib 8 --rss-gib 14 --timeout 5400 \
   -- env PATH="$(realpath ./stage1/bin):$PATH" \
-  GIT_COMMIT_HASH="$(git rev-parse --short HEAD)" SKTEST_PROFILE=release \
+  SKTEST_PROFILE=release \
   SKTEST_ONE_SHOT=1 SKTEST_JOBS=12 SKTEST_JUNIT="$JUNIT_DIR/skc.xml" \
   "$root/bin/run-sktest.sh" || {
   tail -n 100 runs/ci-compiler-tests/command.log

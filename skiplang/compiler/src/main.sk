@@ -5,6 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+const kSkcVersion: String = {
+  pkg_name = #env ("SKARGO_PKG_NAME");
+  pkg_version = #env ("SKARGO_PKG_VERSION");
+  git_commit = #env ("GIT_COMMIT_HASH");
+  src_hash = #env ("SKC_SRC_HASH");
+  `${pkg_name} ${pkg_version} (${git_commit}, src:${src_hash})`
+};
+
 fun main(): void {
   cmd = Cli.Command("skc")
     .about("Skip compiler")
@@ -196,10 +204,7 @@ fun main(): void {
   };
 
   if (results.getBool("version")) {
-    pkg_name = #env ("SKARGO_PKG_NAME");
-    pkg_version = #env ("SKARGO_PKG_VERSION");
-    git_commit = #env ("GIT_COMMIT_HASH");
-    print_string(`${pkg_name} ${pkg_version} (${git_commit})`);
+    print_string(kSkcVersion);
     skipExit(0);
   };
 

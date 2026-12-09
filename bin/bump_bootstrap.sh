@@ -110,7 +110,6 @@ esac
 # and every test into one incremental binary ([__merged]) that exceeds the
 # 16 GiB GitHub Actions runner's memory budget.
 PATH="$(realpath stage1/bin):$PATH" \
-    GIT_COMMIT_HASH="$commit" \
     skargo test --profile release --jobs "${SKARGO_JOBS:-4}"
 
 echo ""

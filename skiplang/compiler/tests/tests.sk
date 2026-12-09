@@ -2260,9 +2260,9 @@ untracked fun main(): void {
   };
 
   // In unified mode, verify that the skc on PATH is the same one that
-  // compiled this test binary.
+  // compiled this test binary and was built from the current compiler inputs.
   if (!coveredModules.isEmpty()) {
-    compiledBy = #env ("GIT_COMMIT_HASH");
+    compiledBy = #env ("SKC_VERSION");
     tests
       .getOrAdd("Native", () -> mutable Vector[])
       .push(
@@ -2272,10 +2272,24 @@ untracked fun main(): void {
             p = System.subprocess(
               kSkcDispatch.concat(Array["skc", "--version"]),
             ).fromSuccess();
+            pathVersion = p.stdout.trim();
             invariant(
-              p.stdout.contains(compiledBy),
-              `Test binary compiled by skc (${compiledBy}) but PATH skc ` +
-                `reports: ${p.stdout}`,
+              pathVersion == compiledBy,
+              `Test binary compiled by ${compiledBy} but PATH skc ` +
+                `reports: ${pathVersion}`,
+            );
+            hashProc = System.subprocess(
+              Array["sh", "tools/compiler_inputs.sh", "--hash"],
+            ).fromSuccess();
+            invariant(
+              hashProc.success(),
+              `tools/compiler_inputs.sh --hash failed: ${hashProc.stderr}`,
+            );
+            expectedSrcHash = hashProc.stdout.trim();
+            invariant(
+              pathVersion.contains(`src:${expectedSrcHash})`),
+              `PATH skc (${pathVersion}) was not built from current compiler ` +
+                `inputs (src:${expectedSrcHash}) — rebuild stage1`,
             );
           },
         },
