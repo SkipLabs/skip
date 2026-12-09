@@ -50,7 +50,7 @@ base class Amount uses Orderable, Show {
   | Unbounded() -> "unbounded"
 }
 
-// Intrinsics that allocate (expanded inline by ReactiveEmit).
+// Intrinsics that allocate or collect (expanded inline by ReactiveEmit).
 const kAllocatingIntrinsics: SSet = SSet[
   "String::concat",
   "Float::toString",
@@ -58,6 +58,7 @@ const kAllocatingIntrinsics: SSet = SSet[
   "Array::clone",
   "Unsafe.array_make",
   "Array::.ConcreteMetaImpl::unsafe_make",
+  "localGC",
 ];
 
 // A callee of a block: a function, or a virtual selector.
@@ -203,6 +204,12 @@ fun summarize(f: IR.Function): Summary {
   };
   allocating = mutable Vector<Int>[];
   calls = mutable Vector<(Int, Target)>[];
+  if (!hasAnnotation(f, "@no_gc") && hasAnnotation(f, "@gc")) {
+    // A `@gc` function triggers a collection on exit even if its body performs
+    // no allocations; record a synthetic non-loop block id (`-1`) so callers
+    // never classify it as `Nothing()` and prune safepoints around the call.
+    allocating.push(-1)
+  };
   for (b in f.blocks) {
     instrs = b.terminator match {
     | IR.Invoke(call, _, _) -> b.instrs.concat(Array[call])

@@ -40,6 +40,7 @@ void sk_free_obj(sk_stack_t* st, char* obj) {
 
   // Check if we are dealing with a string
   if (SKIP_is_string(obj)) {
+    sk_unintern_string(obj);
     size_t memsize = get_sk_string(obj)->size + 1;
     size_t leftsize = sk_string_header_size;
     free_intern(obj, memsize, leftsize);
@@ -98,7 +99,99 @@ void sk_free_obj(sk_stack_t* st, char* obj) {
   return;
 }
 
+#ifdef SKIP64
+typedef struct {
+  void** data;
+  size_t head;
+  size_t cap;
+} sk_free_stack_t;
+
+static void sk_free_stack_push(sk_free_stack_t* st, void* ptr) {
+  if (st->head == st->cap) {
+    size_t ncap = st->cap == 0 ? STACK_INIT_CAPACITY : st->cap * 2;
+    void** nd = (void**)realloc(st->data, ncap * sizeof(void*));
+    if (nd == NULL) {
+      free(st->data);
+      fprintf(stderr, "Error: out of memory freeing persistent graph\n");
+      exit(ERROR_OUT_OF_MEMORY);
+    }
+    st->data = nd;
+    st->cap = ncap;
+  }
+  st->data[st->head++] = ptr;
+}
+
+static void sk_free_obj_raw(sk_free_stack_t* st, char* obj) {
+  if (obj == NULL) return;
+  if (SKIP_is_string(obj)) {
+    sk_unintern_string(obj);
+    size_t memsize = get_sk_string(obj)->size + 1;
+    free_intern(obj, memsize, sk_string_header_size);
+    return;
+  }
+  SKIP_gc_type_t* ty = get_gc_type(obj);
+  size_t len = skip_object_len(ty, obj);
+  size_t memsize = ty->m_userByteSize * len;
+  size_t leftsize = uninterned_metadata_byte_size(ty);
+  if (ty == epointer_ty) {
+    if (!sk_is_nofile_mode()) {
+      fprintf(stderr, "You cannot use external pointers in persistent mode.\n");
+      exit(ERROR_INVALID_EXTERNAL_POINTER);
+    }
+    char* destructor = sk_get_external_pointer_destructor(obj);
+    uint32_t value = sk_get_external_pointer_value(obj);
+    uint32_t magic = sk_get_magic_number(obj);
+    if (magic != 234566 && magic != 234567) {
+      fprintf(stderr, "Invalid external pointer found\n");
+      exit(ERROR_INVALID_EXTERNAL_POINTER);
+    }
+    sk_call_external_pointer_destructor(destructor, value);
+  } else if ((ty->m_refsHintMask & 1) != 0) {
+    const size_t refMaskWordBitSize = sizeof(ty->m_refMask[0]) * 8;
+    char* ohead = obj;
+    char* end = obj + memsize;
+    while (ohead < end) {
+      size_t size = ty->m_userByteSize;
+      size_t mask_slot = 0;
+      while (size > 0) {
+        for (unsigned int i = 0; i < refMaskWordBitSize && size > 0; i++) {
+          if ((ty->m_refMask[mask_slot] >> i) & 1) {
+            void* ptr = *((void**)ohead);
+            if (ptr != NULL) {
+              sk_free_stack_push(st, ptr);
+            }
+          }
+          ohead += sizeof(void*);
+          size -= sizeof(void*);
+        }
+        mask_slot++;
+      }
+    }
+  }
+  free_intern(obj, memsize, leftsize);
+}
+#endif
+
 void sk_free_root(char* obj) {
+#ifdef SKIP64
+  // Use raw realloc (aborting on OOM) so callers holding sk_global_lock or
+  // detached compaction segments can never have a Skip exception unwind past
+  // lock release.
+  sk_free_stack_t st = {NULL, 0, 0};
+  sk_free_stack_push(&st, obj);
+  while (st.head > 0) {
+    char* toFree = (char*)st.data[--st.head];
+    if (sk_is_static(toFree)) continue;
+    uintptr_t count = sk_decr_ref_count(toFree);
+    if (count == 0) {
+#ifdef CTX_TABLE
+      sk_remove_ctx(toFree);
+#endif
+      sk_free_obj_raw(&st, toFree);
+    }
+  }
+  free(st.data);
+#else
   sk_stack_t st_holder;
   sk_stack_t* st = &st_holder;
 
@@ -120,6 +213,7 @@ void sk_free_root(char* obj) {
   }
 
   sk_stack_free(st);
+#endif
 #ifdef CTX_TABLE
   sk_clean_ctx_table();
 #endif
@@ -127,12 +221,46 @@ void sk_free_root(char* obj) {
 
 void sk_free_external_pointers() {
   sk_check_has_lock();
+  if (sk_external_pointers == NULL) {
+    return;
+  }
 
+#ifdef SKIP64
+  sk_list_t* cursor = sk_external_pointers;
+  sk_external_pointers = NULL;
+  sk_free_stack_t st = {NULL, 0, 0};
+
+  while (cursor != NULL) {
+    sk_list_t* l = cursor;
+    uintptr_t count = sk_decr_ref_count(l->head);
+    if (count == 0) {
+      sk_free_obj_raw(&st, l->head);
+    }
+    cursor = l->tail;
+    sk_free_size(l, sizeof(sk_list_t));
+  }
+
+  while (st.head > 0) {
+    char* toFree = (char*)st.data[--st.head];
+    if (sk_is_static(toFree)) {
+      continue;
+    }
+    uintptr_t count = sk_decr_ref_count(toFree);
+    if (count == 0) {
+      sk_free_obj_raw(&st, toFree);
+    }
+  }
+
+  free(st.data);
+#else
   sk_stack_t st_holder;
   sk_stack_t* st = &st_holder;
 
+  // Allocate stack BEFORE detaching sk_external_pointers so a recoverable
+  // SKIP32 OOM in sk_stack_init leaves the list intact.
   sk_stack_init(st, STACK_INIT_CAPACITY);
   sk_list_t* cursor = sk_external_pointers;
+  sk_external_pointers = NULL;
 
   while (cursor != NULL) {
     sk_list_t* l = cursor;
@@ -143,8 +271,6 @@ void sk_free_external_pointers() {
     cursor = l->tail;
     sk_free_size(l, sizeof(sk_list_t));
   }
-
-  sk_external_pointers = NULL;
 
   while (st->head > 0) {
     sk_value_t delayed = sk_stack_pop(st);
@@ -161,4 +287,5 @@ void sk_free_external_pointers() {
   }
 
   sk_stack_free(st);
+#endif
 }

@@ -2,6 +2,11 @@
 // allocator too. Wasm exports check_size_classes and check_overflow for Node.
 #include "../alloc_size_classes.h"
 #ifdef SKIP32
+unsigned char* heap_end = NULL;
+void sk_persistent_write(char* addr, size_t size) {
+  (void)addr;
+  (void)size;
+}
 #include "../memory.c"
 #endif
 

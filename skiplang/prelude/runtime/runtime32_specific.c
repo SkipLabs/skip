@@ -10,11 +10,13 @@ void* exn = (void*)0;
 void SKIP_throw(void* exc) {
   uint32_t rethow = exn == exc;
   exn = exc;
+  SKIP_gc_set_exn_root(exc);
   js_throw(exc, rethow);
 }
 
 void SKIP_saveExn(void* exc) {
   exn = exc;
+  SKIP_gc_set_exn_root(exc);
 }
 
 void js_replace_exn(void* old, void* new);
@@ -22,6 +24,7 @@ void js_replace_exn(void* old, void* new);
 void SKIP_replaceExn(void* exc) {
   js_replace_exn(exn, exc);
   exn = exc;
+  SKIP_gc_set_exn_root(exc);
 }
 
 void* SKIP_getExn() {
@@ -152,8 +155,142 @@ void SKIP_print_persistent_size() {
   // Not implemented
 }
 
+void SKIP_palloc_stats_begin(void) {
+  // Not implemented
+}
+
+void SKIP_palloc_stats_walk(void* /* root */, char* /* label */) {
+  // Not implemented
+}
+
+void SKIP_palloc_stats_end(void) {
+  // Not implemented
+}
+
+// Persistent string interning table for Wasm32 (lives in noscan segments).
+static char** sk32_str_tab = NULL;
+static size_t sk32_str_tab_cap = 0;
+static size_t sk32_str_tab_len = 0;
+
+static size_t sk32_str_tab_hash(uint32_t hash, uint32_t size) {
+  return (size_t)hash ^ ((size_t)size * 2654435761u);
+}
+
+static void sk32_str_tab_grow(void) {
+  size_t old_cap = sk32_str_tab_cap;
+  char** old_tab = sk32_str_tab;
+  size_t new_cap = old_cap == 0 ? 4096u : old_cap * 2;
+  char** new_tab = (char**)sk_palloc_noscan(new_cap * sizeof(char*));
+  memset(new_tab, 0, new_cap * sizeof(char*));
+  size_t mask = new_cap - 1;
+  for (size_t i = 0; i < old_cap; i++) {
+    char* entry = old_tab[i];
+    if (entry == NULL) continue;
+    sk_string_t* es = get_sk_string(entry);
+    size_t idx = sk32_str_tab_hash(es->hash, es->size) & mask;
+    while (new_tab[idx] != NULL) idx = (idx + 1) & mask;
+    new_tab[idx] = entry;
+  }
+  sk_persistent_write((char*)new_tab, new_cap * sizeof(char*));
+  sk32_str_tab = new_tab;
+  sk32_str_tab_cap = new_cap;
+  if (old_tab != NULL) {
+    sk_pfree_size(old_tab, old_cap * sizeof(char*));
+  }
+}
+
+char* sk_intern_string_palloc(char* obj) {
+  sk_string_t* s = get_sk_string(obj);
+  uint32_t hash = s->hash;
+  uint32_t size = s->size;
+
+  if (sk32_str_tab == NULL ||
+      (sk32_str_tab_len + 1) * 10 >= sk32_str_tab_cap * 7) {
+    sk32_str_tab_grow();
+  }
+  size_t mask = sk32_str_tab_cap - 1;
+  size_t idx = sk32_str_tab_hash(hash, size) & mask;
+  while (sk32_str_tab[idx] != NULL) {
+    char* entry = sk32_str_tab[idx];
+    sk_string_t* es = get_sk_string(entry);
+    if (es->hash == hash && es->size == size &&
+        (size == 0 || memcmp(entry, obj, size) == 0)) {
+      sk_incr_ref_count(entry);
+      return entry;
+    }
+    idx = (idx + 1) & mask;
+  }
+
+  size_t memsize = (size_t)size + 1 + sk_string_header_size;
+  char* mem = (char*)sk_palloc_noscan(memsize + sizeof(uintptr_t));
+  *(uintptr_t*)mem = 1;
+  mem += sizeof(uintptr_t);
+  memcpy(mem, obj - sk_string_header_size, memsize);
+  char* res = mem + sk_string_header_size;
+  sk_persistent_write(res - sk_string_header_size - sizeof(uintptr_t),
+                      memsize + sizeof(uintptr_t));
+  sk32_str_tab[idx] = res;
+  sk_persistent_write((char*)&sk32_str_tab[idx], sizeof(char*));
+  sk32_str_tab_len++;
+  return res;
+}
+
+void sk_unintern_string(char* obj) {
+  if (sk32_str_tab == NULL) return;
+  sk_string_t* s = get_sk_string(obj);
+  size_t mask = sk32_str_tab_cap - 1;
+  size_t idx = sk32_str_tab_hash(s->hash, s->size) & mask;
+  while (sk32_str_tab[idx] != NULL) {
+    if (sk32_str_tab[idx] == obj) {
+      size_t hole = idx;
+      size_t next = (hole + 1) & mask;
+      while (sk32_str_tab[next] != NULL) {
+        char* cand = sk32_str_tab[next];
+        sk_string_t* cs = get_sk_string(cand);
+        size_t home = sk32_str_tab_hash(cs->hash, cs->size) & mask;
+        if ((hole < next && (home <= hole || home > next)) ||
+            (hole > next && (home <= hole && home > next))) {
+          sk32_str_tab[hole] = cand;
+          sk_persistent_write((char*)&sk32_str_tab[hole], sizeof(char*));
+          hole = next;
+        }
+        next = (next + 1) & mask;
+      }
+      sk32_str_tab[hole] = NULL;
+      sk_persistent_write((char*)&sk32_str_tab[hole], sizeof(char*));
+      sk32_str_tab_len--;
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
+}
+
 uint32_t SKIP_get_persistent_size() {
   return (uint32_t)bump_pointer;
+}
+
+extern unsigned long total_size;
+
+SkipInt SKIP_get_persistent_live_bytes(void) {
+  return (SkipInt)total_size;
+}
+
+SkipInt SKIP_get_persistent_mapped_bytes(void) {
+  return (SkipInt)SKIP_get_persistent_size();
+}
+
+SkipInt SKIP_get_persistent_punched_bytes(void) {
+  return 0;
+}
+
+void SKIP_palloc_register_pinned_types(void* mutex_sample, void* cond_sample) {
+  (void)mutex_sample;
+  (void)cond_sample;
+}
+
+SkipInt SKIP_palloc_compact_if_needed(double threshold) {
+  (void)threshold;
+  return 0;
 }
 
 void SKIP_time() {

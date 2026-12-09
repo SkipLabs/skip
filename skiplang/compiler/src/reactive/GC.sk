@@ -441,6 +441,518 @@ fun transform(
   f with {blocks, gcSlots => slotTypes.toArray()}
 }
 
+// True when `i` can allocate or call into allocating code (triggers a GC
+// safepoint on the allocation slow path under `--local-gc`). Direct calls to
+// functions proven `ReactiveAlloc.Nothing()` (`@no_alloc` and pure leaf
+// functions/intrinsics) cannot trigger GC and need no safepoint or spills.
+fun mayAllocateInstr(i: IR.Instr, isNoAlloc: IR.FunId -> Bool): Bool {
+  i match {
+  | IR.Call(_, IR.Direct(callee), _, _) ->
+    callee.name != "localGC" && !isNoAlloc(callee)
+  | IR.Call _
+  | IR.With _ ->
+    true
+  | IR.NewObject(_, _, args, false) -> !args.isEmpty()
+  | IR.NewArray(_, _, _, count) -> count > 0
+  | _ -> false
+  }
+}
+
+// Native 64-bit `--local-gc` transform (Level 2B): native stack scanning via
+// exact `alloc_bits` eliminates all `%gcframe` shadow-stack slots and spills;
+// only explicit `localGC()` calls and `@gc` exit points emit `IR.GcCollect`.
+fun transformLocalGCNative(f: IR.Function): IR.Function {
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty() || f.isIntrinsic()) {
+    return f
+  };
+  noGC = ReactiveAlloc.hasAnnotation(f, "@no_gc");
+  hasGC = !noGC && ReactiveAlloc.hasAnnotation(f, "@gc");
+  callsLocalGC = f.blocks.any(b ->
+    b.instrs.any(isLocalGC) ||
+      (b.terminator match {
+      | IR.Invoke(call, _, _) -> isLocalGC(call)
+      | _ -> false
+      })
+  );
+  if (!hasGC && !callsLocalGC) return f;
+  isExit = (t: IR.Terminator) -> t is IR.Return _ || t is IR.Throw _;
+  nextValue = 0;
+  for (p in f.params) !nextValue = max(nextValue, p.value.id + 1);
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      for (v in definitionsOf(i)) !nextValue = max(nextValue, v.id + 1)
+    };
+    b.terminator match {
+    | IR.Invoke(call, _, _) ->
+      for (v in definitionsOf(call)) !nextValue = max(nextValue, v.id + 1)
+    | _ -> void
+    }
+  };
+  note = IR.ValueId(nextValue);
+  blocks = f.blocks.mapWithIndex((blockIndex, b) -> {
+    instrs = mutable Vector<IR.Instr>[];
+    positions = mutable Vector<FileRange>[];
+    scopes = mutable Vector<Int>[];
+    push = (i: IR.Instr, pos: FileRange, scope: Int) -> {
+      instrs.push(i);
+      positions.push(pos);
+      scopes.push(scope)
+    };
+    if (blockIndex == 0) push(IR.GcNote(note), f.pos, 0);
+    for ((index, i) in b.instrs.items()) {
+      pos = b.positions[index];
+      scope = b.scopes[index];
+      if (isLocalGC(i)) {
+        push(IR.GcCollect(note, Array[], Array[], Array[], true), pos, scope)
+      } else {
+        push(i, pos, scope)
+      }
+    };
+    terminator = b.terminator match {
+    | IR.Invoke(call, normal, _) if (isLocalGC(call)) ->
+      push(
+        IR.GcCollect(note, Array[], Array[], Array[], true),
+        b.terminatorPos,
+        b.terminatorScope,
+      );
+      IR.Jump(normal)
+    | t ->
+      if (hasGC && isExit(t)) {
+        push(
+          IR.GcCollect(note, Array[], Array[], Array[], false),
+          b.terminatorPos,
+          b.terminatorScope,
+        )
+      };
+      t
+    };
+    IR.Block(
+      b.id,
+      b.name,
+      instrs.toArray(),
+      positions.toArray(),
+      terminator,
+      b.terminatorPos,
+      scopes.toArray(),
+      b.terminatorScope,
+    )
+  });
+  f with {blocks}
+}
+
+// Shadow-stack root spilling for `--gc` on Wasm32 (copying nursery + mark-region
+// GC): spills every heap-derived GC pointer live before or across any
+// potentially-allocating instruction into `f.gcSlots` (emitted inside
+// `%gcframe`), including rooted GC parameters. Direct root entries pin their
+// young nursery blocks during minor GC so values held in Wasm locals never move
+// and no `Reload` instructions are needed.
+fun transformLocalGC(
+  f: IR.Function,
+  isNoAlloc: IR.FunId -> Bool = _ -> false,
+): IR.Function {
+  if (f.kind != IR.KNormal() || f.blocks.isEmpty() || f.isIntrinsic()) {
+    return f
+  };
+  types = mutable UnorderedMap<Int, IR.Ty>[];
+  notRoots = mutable UnorderedSet<Int>[];
+  aliasMap = mutable UnorderedMap<Int, Int>[];
+  nextValue = 0;
+  for (p in f.params) {
+    types.set(p.value.id, p.ty);
+    !nextValue = max(nextValue, p.value.id + 1)
+  };
+  hasAlloc = false;
+  callsLocalGC = false;
+  noGC = ReactiveAlloc.hasAnnotation(f, "@no_gc");
+  hasGC = !noGC && ReactiveAlloc.hasAnnotation(f, "@gc");
+  isExit = (t: IR.Terminator) -> t is IR.Return _ || t is IR.Throw _;
+  stackBoxes = mutable UnorderedSet<Int>[];
+  escapingStackBoxes = mutable UnorderedSet<Int>[];
+  for (b in f.blocks) {
+    b.terminator match {
+    | IR.Invoke(call, _, _) ->
+      if (mayAllocateInstr(call, isNoAlloc)) !hasAlloc = true;
+      if (isLocalGC(call)) !callsLocalGC = true
+    | _ -> void
+    };
+    instrs = b.terminator match {
+    | IR.Invoke(call, _, _) -> b.instrs.concat(Array[call])
+    | _ -> b.instrs
+    };
+    for (i in instrs) {
+      if (mayAllocateInstr(i, isNoAlloc)) !hasAlloc = true;
+      if (isLocalGC(i)) !callsLocalGC = true;
+      for ((v, ty) in definitions(i)) types.set(v.id, ty);
+      for (v in definitionsOf(i)) !nextValue = max(nextValue, v.id + 1);
+      i match {
+      | IR.Const(r, _)
+      | IR.GetConst(r, _, _, _) ->
+        notRoots.insert(r.id)
+      | IR.NewObject(r, _, args, false) if (args.isEmpty()) ->
+        notRoots.insert(r.id)
+      | IR.NewObject(r, _, _, true) -> stackBoxes.insert(r.id)
+      | IR.NewArray(r, _, _, 0) -> notRoots.insert(r.id)
+      | IR.Cast(r, _, v)
+      | IR.Freeze(r, _, v) ->
+        aliasMap.set(r.id, v.id)
+      | _ -> void
+      }
+    }
+  };
+  // Identify any `onStack = true` box that escapes (used outside SetField /
+  // GetField / DebugValue). Non-escaping local-variable boxes stay on the
+  // stack so self-tail-call optimization (`findSelfTailCalls`) is preserved
+  // and zero heap overhead is incurred; their GC-pointer fields are mirrored
+  // into `%gcframe` slots whenever the box is live across an allocation.
+  if (!stackBoxes.isEmpty()) {
+    for (b in f.blocks) {
+      for (v in ReactiveVerify.terminatorValues(b.terminator)) {
+        if (stackBoxes.contains(v.id)) escapingStackBoxes.insert(v.id)
+      };
+      for (i in b.instrs) {
+        i match {
+        | IR.SetField(_, _, val) ->
+          if (stackBoxes.contains(val.id)) escapingStackBoxes.insert(val.id)
+        | IR.GetField _
+        | IR.DebugValue _ ->
+          void
+        | _ ->
+          for (v in ReactiveVerify.usedValues(i)) {
+            if (stackBoxes.contains(v.id)) escapingStackBoxes.insert(v.id)
+          }
+        }
+      }
+    };
+    if (!escapingStackBoxes.isEmpty()) {
+      !f = f with {
+        blocks => f.blocks.map(b ->
+          b with {
+            instrs => b.instrs.map(i ->
+              i match {
+              | IR.NewObject(
+                r,
+                ty,
+                args,
+                true,
+              ) if (escapingStackBoxes.contains(r.id)) ->
+                !hasAlloc = true;
+                _ = stackBoxes.maybeRemove(r.id);
+                IR.NewObject(r, ty, args, false)
+              | other -> other
+              }
+            ),
+          }
+        ),
+      }
+    }
+  };
+  if (!hasAlloc && !callsLocalGC && !hasGC) return f;
+  for (id in stackBoxes) notRoots.insert(id);
+
+  // Follow `Cast` / `Freeze` zero-cost pointer aliases to their canonical SSA
+  // definition so aliases share the canonical value's `%gcframe` slot with
+  // zero extra spills.
+  canon = (id: Int) -> {
+    cur = id;
+    steps = 0;
+    seen: ?mutable UnorderedSet<Int> = None();
+    loop {
+      aliasMap.maybeGet(cur) match {
+      | Some(next) if (next != cur) ->
+        if (steps >= 8) {
+          s = seen match {
+          | Some(existing) -> existing
+          | None() ->
+            fresh = mutable UnorderedSet<Int>[id, cur];
+            !seen = Some(fresh);
+            fresh
+          };
+          if (!s.maybeInsert(next)) break cur
+        };
+        !cur = next;
+        !steps = steps + 1
+      | _ -> break cur
+      }
+    }
+  };
+
+  isRoot = (v: Int) ->
+    !notRoots.contains(v) && types.maybeGet(v).map(isGCPointer).default(false);
+
+  // Collect every GC pointer (and non-escaping stack box) live at any
+  // allocating point, and record full interference edges (at every safepoint
+  // AND at every definition point where `IR.Spill` runs) so non-overlapping
+  // rooted values safely share `%gcframe` slots (preventing huge stack frames
+  // in large `match` functions like `SkipTyping.expr_`).
+  outs = liveOut(f);
+  liveStackBoxes = mutable UnorderedSet<Int>[];
+  rawCliques = mutable Vector<UnorderedSet<Int>>[];
+  recordClique = (live: readonly UnorderedSet<Int>) -> {
+    liveCanon = mutable UnorderedSet<Int>[];
+    for (id in live) {
+      if (stackBoxes.contains(id)) liveStackBoxes.insert(id);
+      cid = canon(id);
+      if (isRoot(cid)) liveCanon.insert(cid)
+    };
+    if (!liveCanon.isEmpty()) rawCliques.push(liveCanon.chill())
+  };
+  defInterf = mutable Vector<(Int, Array<Int>)>[];
+  defCliques = mutable Vector<Array<Int>>[];
+  recordDefInterf = (defId: Int, live: readonly UnorderedSet<Int>) -> {
+    if (canon(defId) != defId || !isRoot(defId)) return void;
+    others = mutable UnorderedSet<Int>[];
+    for (id in live) {
+      cid = canon(id);
+      if (cid != defId && isRoot(cid)) others.insert(cid)
+    };
+    if (!others.isEmpty()) defInterf.push((defId, others.toArray()))
+  };
+  for (b in f.blocks) {
+    live = outs[b.id.id].clone();
+    b.terminator match {
+    | IR.Invoke(call, _, _) ->
+      defs = definitionsOf(call);
+      for (v in defs) recordDefInterf(v.id, live);
+      if (defs.size() > 1) {
+        defRoots = mutable UnorderedSet<Int>[];
+        for (v in defs) {
+          cid = canon(v.id);
+          if (isRoot(cid)) defRoots.insert(cid)
+        };
+        if (defRoots.size() > 1) defCliques.push(defRoots.toArray())
+      };
+      for (v in defs) _ = live.maybeRemove(v.id);
+      for (v in ReactiveVerify.usedValues(call)) live.insert(v.id);
+      if (isLocalGC(call) || mayAllocateInstr(call, isNoAlloc)) {
+        recordClique(live)
+      }
+    | _ ->
+      for (v in ReactiveVerify.terminatorValues(b.terminator)) {
+        live.insert(v.id)
+      };
+      if (hasGC && isExit(b.terminator)) {
+        recordClique(live)
+      }
+    };
+    for (index in Range(0, b.instrs.size()).reversed()) {
+      i = b.instrs[index];
+      defs = definitionsOf(i);
+      for (v in defs) recordDefInterf(v.id, live);
+      if (defs.size() > 1) {
+        defRoots = mutable UnorderedSet<Int>[];
+        for (v in defs) {
+          cid = canon(v.id);
+          if (isRoot(cid)) defRoots.insert(cid)
+        };
+        if (defRoots.size() > 1) defCliques.push(defRoots.toArray())
+      };
+      for (v in defs) _ = live.maybeRemove(v.id);
+      if (!(i is IR.DebugValue _)) {
+        for (v in ReactiveVerify.usedValues(i)) live.insert(v.id)
+      };
+      if (isLocalGC(i) || mayAllocateInstr(i, isNoAlloc)) {
+        recordClique(live)
+      }
+    }
+  };
+
+  rooted = mutable UnorderedSet<Int>[];
+  cliques = mutable Vector<Array<Int>>[];
+  for (clique in rawCliques) {
+    rootsHere = mutable Vector<Int>[];
+    for (id in clique) {
+      rooted.insert(id);
+      rootsHere.push(id)
+    };
+    if (rootsHere.size() > 1) cliques.push(rootsHere.toArray())
+  };
+  // Function parameters are spilled together at entry block 0.
+  entryParams = mutable Vector<Int>[];
+  for (p in f.params) {
+    if (rooted.contains(p.value.id)) entryParams.push(p.value.id)
+  };
+  if (entryParams.size() > 1) cliques.push(entryParams.toArray());
+  // Multi-return instructions spill all their rooted results together.
+  for (dc in defCliques) {
+    rootsHere = dc.filter(rooted.contains);
+    if (rootsHere.size() > 1) cliques.push(rootsHere)
+  };
+
+  // Assign shadow-stack slots for GC-pointer fields of live stack boxes.
+  boxFieldSlot = mutable UnorderedMap<(Int, String), Int>[];
+  boxInitSlot = mutable UnorderedMap<(Int, Int), Int>[];
+  boxFieldTys = mutable UnorderedMap<(Int, String), IR.Ty>[];
+  boxInitTys = mutable UnorderedMap<(Int, Int), IR.Ty>[];
+  if (!liveStackBoxes.isEmpty()) {
+    for (b in f.blocks) {
+      for (i in b.instrs) {
+        i match {
+        | IR.SetField(obj, field, val) if (liveStackBoxes.contains(obj.id)) ->
+          types.maybeGet(val.id) match {
+          | Some(vty) if (isGCPointer(vty)) ->
+            boxFieldTys.set((obj.id, field), vty)
+          | _ -> void
+          }
+        | IR.NewObject(r, _, args, true) if (liveStackBoxes.contains(r.id)) ->
+          for ((ai, a) in args.items()) {
+            types.maybeGet(a.id) match {
+            | Some(aty) if (isGCPointer(aty)) -> boxInitTys.set((r.id, ai), aty)
+            | _ -> void
+            }
+          }
+        | _ -> void
+        }
+      }
+    }
+  };
+  if (
+    rooted.isEmpty() &&
+    boxFieldTys.isEmpty() &&
+    boxInitTys.isEmpty() &&
+    !callsLocalGC &&
+    !hasGC
+  ) {
+    return f
+  };
+
+  note = IR.ValueId(nextValue);
+  slotOf = mutable UnorderedMap<Int, Int>[];
+  slotTypes = mutable Vector<IR.Ty>[];
+  // Greedy interference-graph coloring for `%gcframe` root slots.
+  adj = mutable UnorderedMap<Int, mutable UnorderedSet<Int>>[];
+  addEdge = (a: Int, b: Int) -> {
+    if (a == b) return void;
+    adj.getOrAdd(a, () -> mutable UnorderedSet[]).insert(b);
+    adj.getOrAdd(b, () -> mutable UnorderedSet[]).insert(a)
+  };
+  for (clique in cliques) {
+    n = clique.size();
+    for (i in Range(0, n)) {
+      a = clique[i];
+      for (j in Range(i + 1, n)) addEdge(a, clique[j])
+    }
+  };
+  for ((defId, others) in defInterf) {
+    if (rooted.contains(defId)) {
+      for (o in others) {
+        if (rooted.contains(o)) addEdge(defId, o)
+      }
+    }
+  };
+  for (id in rooted.toArray().sorted()) {
+    used = mutable UnorderedSet<Int>[];
+    adj.maybeGet(id).each(ns -> {
+      for (nb in ns) {
+        slotOf.maybeGet(nb).each(s -> used.insert(s))
+      }
+    });
+    color = 0;
+    while (used.contains(color)) !color = color + 1;
+    slotOf.set(id, color);
+    if (color == slotTypes.size()) {
+      slotTypes.push(types[id])
+    }
+  };
+  for (k in boxFieldTys.keys().collect(Array).sorted()) {
+    boxFieldSlot.set(k, slotTypes.size());
+    slotTypes.push(boxFieldTys[k])
+  };
+  for (k in boxInitTys.keys().collect(Array).sorted()) {
+    boxInitSlot.set(k, slotTypes.size());
+    slotTypes.push(boxInitTys[k])
+  };
+
+  // Invoke results are spilled at the start of their normal target block.
+  spillAtStart = mutable UnorderedMap<Int, mutable Vector<IR.ValueId>>[];
+  for (b in f.blocks) {
+    b.terminator match {
+    | IR.Invoke(call, normal, _) ->
+      for (v in definitionsOf(call)) {
+        if (slotOf.containsKey(v.id)) {
+          spillAtStart.getOrAdd(normal.id, () -> mutable Vector[]).push(v)
+        }
+      }
+    | _ -> void
+    }
+  };
+
+  blocks = f.blocks.mapWithIndex((blockIndex, b) -> {
+    instrs = mutable Vector<IR.Instr>[];
+    positions = mutable Vector<FileRange>[];
+    scopes = mutable Vector<Int>[];
+    push = (i: IR.Instr, pos: FileRange, scope: Int) -> {
+      instrs.push(i);
+      positions.push(pos);
+      scopes.push(scope)
+    };
+    if (blockIndex == 0) {
+      if (callsLocalGC || hasGC) push(IR.GcNote(note), f.pos, 0);
+      for (p in f.params) {
+        slotOf.maybeGet(p.value.id).each(slot ->
+          push(IR.Spill(slot, p.value), f.pos, 0)
+        )
+      }
+    };
+    spillAtStart.maybeGet(b.id.id).each(vs ->
+      for (v in vs) push(IR.Spill(slotOf[v.id], v), b.terminatorPos, 0)
+    );
+    for ((index, i) in b.instrs.items()) {
+      pos = b.positions[index];
+      scope = b.scopes[index];
+      if (isLocalGC(i)) {
+        push(IR.GcCollect(note, Array[], Array[], Array[], true), pos, scope);
+        continue
+      };
+      push(i, pos, scope);
+      for (v in definitionsOf(i)) {
+        slotOf.maybeGet(v.id).each(slot -> push(IR.Spill(slot, v), pos, scope))
+      };
+      i match {
+      | IR.SetField(obj, field, val) ->
+        boxFieldSlot.maybeGet((obj.id, field)).each(slot ->
+          push(IR.Spill(slot, val), pos, scope)
+        )
+      | IR.NewObject(r, _, args, true) ->
+        for ((ai, a) in args.items()) {
+          boxInitSlot.maybeGet((r.id, ai)).each(slot ->
+            push(IR.Spill(slot, a), pos, scope)
+          )
+        }
+      | _ -> void
+      }
+    };
+    terminator = b.terminator match {
+    | IR.Invoke(call, normal, _) if (isLocalGC(call)) ->
+      push(
+        IR.GcCollect(note, Array[], Array[], Array[], true),
+        b.terminatorPos,
+        b.terminatorScope,
+      );
+      IR.Jump(normal)
+    | t ->
+      if (hasGC && isExit(t)) {
+        push(
+          IR.GcCollect(note, Array[], Array[], Array[], false),
+          b.terminatorPos,
+          b.terminatorScope,
+        )
+      };
+      t
+    };
+    IR.Block(
+      b.id,
+      b.name,
+      instrs.toArray(),
+      positions.toArray(),
+      terminator,
+      b.terminatorPos,
+      scopes.toArray(),
+      b.terminatorScope,
+    )
+  });
+  f with {blocks, gcSlots => slotTypes.toArray()}
+}
+
 // Operation: the collection points of one function.
 fun computeFunction(
   context: mutable SKStore.Context,

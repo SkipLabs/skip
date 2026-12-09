@@ -111,6 +111,154 @@ for opt in O0 O2; do
   echo "ok   wasm smoke -$opt (incremental edit)"
 done
 
+# Wasm32 `@gc` region-scope test: verifies void O(1) reclaim, single/multi-ptr
+# return with DAG sharing, direct throw, transitive unwind through Wasm EH
+# `cleanuppad`, write-barrier escape fallback, and nested `@gc` scopes.
+cat > "$out/gc_region_wasm.sk" <<'EOF'
+class WNode(val: Int, next: ?WNode)
+mutable class WMBox(mutable ptr: ?WNode)
+class WRegionExn(code: Int) extends Exception {
+  fun getMessage(): String {
+    `WRegionExn(${this.code})`
+  }
+}
+
+@gc
+fun wVoidScratch(n: Int): Int {
+  acc = 0;
+  for (i in Range(0, n)) {
+    node = WNode(i, None());
+    !acc = acc + node.val
+  };
+  acc
+}
+
+@gc
+fun wSingleReturn(n: Int): WNode {
+  last = WNode(0, None());
+  for (i in Range(1, n)) {
+    !last = WNode(i, None())
+  };
+  last
+}
+
+@gc
+fun wMultiReturn(n: Int): (WNode, WNode) {
+  shared = WNode(777, None());
+  last = WNode(0, None());
+  for (i in Range(1, n)) {
+    !last = WNode(i, None())
+  };
+  (WNode(1, Some(shared)), WNode(last.val, Some(shared)))
+}
+
+@gc
+fun wDirectThrow(n: Int): Int {
+  s = 0;
+  for (i in Range(0, n)) {
+    node = WNode(i, None());
+    !s = s + node.val
+  };
+  throw WRegionExn(s)
+}
+
+@no_inline
+fun wThrowHelper(c: Int): Int {
+  throw WRegionExn(c)
+}
+
+@gc
+fun wTransitiveUnwind(n: Int): Int {
+  s = 0;
+  for (i in Range(0, n)) {
+    node = WNode(i, None());
+    !s = s + node.val
+  };
+  wThrowHelper(s + 1)
+}
+
+@gc
+fun wEscaping(box: mutable WMBox, n: Int): void {
+  for (i in Range(0, n)) {
+    node = WNode(i, None());
+    if (i == n - 1) box.!ptr = Some(node)
+  }
+}
+
+@gc
+fun wNestedOuter(n: Int): Int {
+  a = wSingleReturn(n);
+  b = wSingleReturn(n + 1);
+  a.val + b.val
+}
+
+@export("run_smoke")
+fun run_smoke(arg: Int): Int {
+  v = wVoidScratch(arg * 100);
+  s = wSingleReturn(arg * 100);
+  (m1, m2) = wMultiReturn(arg * 100);
+  dt = try {
+    wDirectThrow(arg * 10)
+  } catch {
+  | WRegionExn(c) -> c
+  | _ -> -1
+  };
+  uw = try {
+    wTransitiveUnwind(arg * 10)
+  } catch {
+  | WRegionExn(c) -> c
+  | _ -> -1
+  };
+  box = mutable WMBox(None());
+  wEscaping(box, arg * 100);
+  esc = box.ptr match {
+  | Some(nd) -> nd.val
+  | None() -> -1
+  };
+  nest = wNestedOuter(arg * 100);
+  sh1 = m1.next.fromSome().val;
+  sh2 = m2.next.fromSome().val;
+  // For arg=5:
+  // v = sum(0..499) = 124750, s = 499, sh1 = 777, sh2 = 777, m2 = 499
+  // dt = sum(0..49) = 1225, uw = 1226, esc = 499, nest = 499 + 500 = 999
+  // Total = 131251
+  v + s.val + sh1 + sh2 + m2.val + dt + uw + esc + nest
+}
+EOF
+
+for opt in O0 O2; do
+  wasm_gc="$out/gc_region_wasm-$opt.wasm"
+  if ! "$SKC" "-$opt" \
+      --target=wasm32-unknown-unknown --sysroot "$WASM_SYSROOT" \
+      -o "$wasm_gc" "$out/gc_region_wasm.sk" > "$out/gc_region_wasm-$opt.log" 2>&1; then
+    echo "FAIL wasm @gc region scope -$opt: compilation (see $out/gc_region_wasm-$opt.log)"
+    fail=1; continue
+  fi
+  for ll in "$wasm_gc.objs"/*.ll; do
+    if ! "$LLVM_DIR/opt" -passes=verify -disable-output "$ll" > "$out/gc_region_wasm-$opt.verify" 2>&1 ||
+       [ -s "$out/gc_region_wasm-$opt.verify" ]; then
+      echo "FAIL wasm @gc region scope -$opt: LLVM verifier on $ll"
+      fail=1; continue 2
+    fi
+  done
+  if ! grep -q "@SKIP_gc_region_enter" "$wasm_gc.objs"/*.ll ||
+     ! grep -q "@SKIP_gc_region_unwind" "$wasm_gc.objs"/*.ll; then
+    echo "FAIL wasm @gc region scope -$opt: missing SKIP_gc_region_* IR calls"
+    fail=1; continue
+  fi
+  if [ -n "$NODE" ]; then
+    if ! got=$("$NODE" "$here/wasm/run-wasm.mjs" "$wasm_gc" 5); then
+      echo "FAIL wasm @gc region scope -$opt: node execution failed"
+      fail=1; continue
+    fi
+    if [ "$got" != "131251" ]; then
+      echo "FAIL wasm @gc region scope -$opt: got $got, expected 131251"
+      fail=1; continue
+    fi
+  fi
+  echo "ok   wasm @gc region scope -$opt"
+done
+
 if [ "$fail" -ne 0 ] && [ "$cleanup_out" = true ]; then
   trap - EXIT
   echo "Kept failing wasm test artifacts in $out" >&2

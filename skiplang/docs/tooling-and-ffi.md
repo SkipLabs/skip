@@ -74,8 +74,8 @@ cc = { path = "../cc" }
   - `SKC` overrides the `skc` executable; `skargo` defaults `SKIP_CAPACITY=64G` if unset.
   - `.skargoconfig` (JSON searched upward): `"format-on-check"`, `"auto-remove-state"`, `"repositories"`.
 - **Incremental `state.db` & parallelism**:
-  - Stored per unit at `<target_dir>/.fingerprints/<pkg>-<hash>/state.db`.
-  - On `skc` exit code `43` (compiler build-id / `LC_UUID` mismatch), `skargo` automatically deletes `state.db` and retries with `--init`.
+  - Stored per unit at `<target_dir>/.fingerprints/<pkg>-<hash>/state.db` alongside its companion binary-blobs mapping `state.db.blobs` (which stores deduplicated strings and `noscan` persistent allocations in separate 64 KiB segments).
+  - On `skc` exit code `43` (compiler build-id / `LC_UUID` mismatch), `skargo` automatically deletes both `state.db` and `state.db.blobs` and retries with `--init`.
   - `skargo build --one-shot` / `skargo test --one-shot` keeps no compiler state: compiled units get `skc --one-shot --no-incremental-backend` (plus `--split-support-module` in `release`) and no `--init`/`--data`, so `skc` runs its sequential backend and frees each phase once the next one has its input. It is opt-in, for builds that are never reused incrementally and must keep memory low (the compiler's `make` stage builds and CI test jobs use it). Units that are only checked keep their `state.db`. The mode is part of each unit's fingerprint, so switching it rebuilds.
   - Units with `>= 100` source files compile serially ("heavy unit") even under `-j N` to cap peak RSS, releasing the lock once they enter their external `clang++` link step.
 
@@ -120,7 +120,7 @@ module end;
 | Modes | `--check`, `--one-shot`, `--batch <MANIFEST>`, `--init <DB>`, `--data <DB>`, `--capacity <SIZE>` | `--one-shot` rejects `--init`, `--data`, `--batch`. |
 | Target & libs | `--target <TRIPLE>`, `--sysroot <DIR>`, `-l <name[=path]>`, `-L <DIR>`, `--[no-]std`, `--link-args "<ARGS>"` | `wasm32*` => 4-byte pointers, 8-byte stack align. |
 | Exports | `--export-function <FN>`, `--export-function-as <Skip=CSym>`, `--export-module <MOD>` | Default for `--emit=link`: `main=skip_main`. Qualify with module name. |
-| Opt & debug | `-O`/`--opt-level <N>` (default `3`), `-g`/`--debug-info` (off by default), `--release`, `--debug`, `--asan`, `--[no-]inline`, `--[no-]ipa`, `--[no-]dce`, `--[no-]peephole`, `--[no-]bounds`, `--[no-]verify`, `--[no-]autogc` | `-g`/`--debug-info` enables DWARF debug info independently of `--release` and `-O`. `--disasm-function <FN>`, `--disasm-file <F>`, `--disasm-all` dump IR/GIR. |
+| Opt & debug | `-O`/`--opt-level <N>` (default `3`), `-g`/`--debug-info` (off by default), `--release`, `--debug`, `--asan`, `--[no-]inline`, `--[no-]ipa`, `--[no-]dce`, `--[no-]peephole`, `--[no-]bounds`, `--[no-]verify`, `--[no-]autogc`, `--[no-]gc` (alias `--local-gc`) | `-g`/`--debug-info` enables DWARF debug info independently of `--release` and `-O`. `--gc` (default on in the reactive incremental backend for both native 64-bit and `wasm32`; `--no-gc` falls back to obstack; `--local-gc` is an explicit alias that errors with `--one-shot` or `--no-incremental-backend`) enables the thread-local hybrid generational Immix GC. `--disasm-function <FN>`, `--disasm-file <F>`, `--disasm-all` dump IR/GIR. `SKC_STATE_BREAKDOWN=1` dumps per-directory persistent heap breakdown after incremental compiles. |
 | Incremental | `--[no-]incremental-backend` (default `true`), `--split-support-module` | Default `true` runs the reactive incremental backend (`src/reactive/`); `--no-incremental-backend` selects the sequential backend (`--split-support-module` applies to sequential/one-shot builds). Last flag wins when repeated. |
 
 ### `skfmt`
@@ -187,11 +187,13 @@ fun physEq<T>(a: T, b: T): Bool {
 
 ### Two Heaps & FFI Lifetime Rules
 
-1. **Obstack (ephemeral heap)**: thread-local on `SKIP64` (single global on `SKIP32`), bump-allocated in 8 MiB pages (`SKIP_Obstack_alloc`). Scoped with `SKIP_new_Obstack()` / `SKIP_destroy_Obstack(pos)` (or `SKIP_destroy_Obstack_with_value`). All objects allocated inside a Skip call become invalid when the obstack frame is destroyed.
-2. **Persistent / interned heap**: refcounted allocations (`sk_palloc`).
-   - On `SKIP64`: `mmap`'d at a fixed base address, 64 GiB default sparse virtual capacity (`--capacity` > `SKIP_CAPACITY` > `64G`), optionally file-backed via `--init`/`--data`.
-   - On `SKIP32` (`wasm32`): 1 GiB linear memory (`--initial-memory=1073741824`); persistent heap grows upward from `__heap_base`, obstack grows downward from the top.
-   - Use `SKIP_intern` / `SKIP_intern_shared` to deep-copy an obstack graph into persistent refcounted memory before returning/storing it across FFI boundaries or threads.
+1. **Local GC (default in reactive backend) or Obstack (`--no-gc` / `--one-shot`)**:
+   - **Default (Local GC, `--gc` / `--local-gc`)**: replaces bump-allocated obstack regions with a thread-local hybrid generational Immix mark-region collector (`gc_heap.c`, 64 KiB blocks / 128-byte lines, `SCAN`/`NOSCAN` spaces, inlined allocation and write-barrier fast paths in `preamble64.ll`/`preamble32.ll` — see [local-gc.md](local-gc.md) for the full design, moving/pinning rules, and invariants). On both `SKIP64` (native stack scanning) and `SKIP32` (exact shadow-stack frames), root-referenced young blocks are pinned while surviving objects from non-pinned nursery blocks are evacuated into dense `OLD` blocks; explicit `@gc`-annotated functions (nestable) and top-level `SKIP_new_Obstack()` / `SKIP_destroy_Obstack*()` / `SKIP_collect_Obstack_with_value()` scopes are reclaimed in O(1) (guarded by write-barrier escape detection that falls back to a safe merge into the parent region). `SKIP_Obstack_allocated_bytes()` reports live GC block + large-object bytes so `SKStore` slice checkpoints work seamlessly. Native `SKIP64`-only runtime tuning/diagnostic env vars: `SK_GC_PROFILE` (`balanced` default / `memory` / `speed`), `SK_GC_STATS`, `SK_GC_STRESS`, `SK_GC_VERIFY_WB`, `SK_GC_NURSERY_KB`, `SK_GC_THRESHOLD_KB`, `SK_GC_THREADS`.
+   - **Obstack (`--no-gc`, `--one-shot`, `--no-incremental-backend`)**: thread-local on `SKIP64` (single global on `SKIP32`), bump-allocated in 8 MiB pages (`SKIP_Obstack_alloc`). Scoped with `SKIP_new_Obstack()` / `SKIP_destroy_Obstack(pos)` (or `SKIP_destroy_Obstack_with_value`). All objects allocated inside a Skip call become invalid when the obstack frame is destroyed.
+2. **Persistent / interned heap**: refcounted allocations (`sk_palloc` / `sk_palloc_noscan`) backed by 64 KiB homogeneous segments with hole-punching (`FALLOC_FL_PUNCH_HOLE` / `MADV_DONTNEED`) and persistent string deduplication.
+   - On `SKIP64`: `mmap`'d at fixed base addresses (main pointer graph + companion `.blobs` mapping for strings/`noscan` objects), 64 GiB default sparse virtual capacity (`--capacity` > `SKIP_CAPACITY` > `64G`), optionally file-backed via `--init`/`--data`.
+   - On `SKIP32` (`wasm32`): 1 GiB linear memory (`--initial-memory=1073741824`); dual-pool 64 KiB persistent segments grow upward from `__heap_base`, obstack grows downward from the top.
+   - Use `SKIP_intern` / `SKIP_intern_shared` to deep-copy an obstack or local-GC graph into persistent refcounted memory before returning/storing it across FFI boundaries or threads.
 
 ---
 
@@ -220,8 +222,8 @@ Place `build.sk` at the package root (compiled host/dev with `[build-dependencie
   - `skargo build --target wasm32-unknown-unknown`
   - `skargo test --target wasm32-unknown-unknown` (builds `.wasm` test binary; does not execute it)
 - **Pipeline (`compile.sk`)**: `llvm-link` (converts Skip LLVM IR to bitcode) -> `wasm-ld --initial-memory=1073741824 --lto-O<N> --lto-CGO<N> --no-entry -allow-undefined` (links Skip bitcode with the C runtime bitcode archived in `libstd.sklib` in a single cross-language LTO pass).
-- **Exports**: every `@wasm_export` / `@export` function and `--export-function-as` target (e.g. `skip_main` for `--emit=link`), plus the C runtime, compiler-synthesized, and linker symbols required by the JS/Wasm host (`__heap_base`, `SKIP_initializeSkip`, `SKIP_Obstack_alloc`, `SKIP_new_Obstack`, `SKIP_destroy_Obstack`, `sk_string_create`, `SKIP_String_byteSize`, `SKIP_skstore_init`, `SKIP_skstore_end_of_init`, `SKIP_get_persistent_size`, `SKIP_get_version`, `sk_pop_dirty_page`).
+- **Exports**: every `@wasm_export` / `@export` function and `--export-function-as` target (e.g. `skip_main` for `--emit=link`), plus the C runtime, compiler-synthesized, and linker symbols required by the JS/Wasm host (`__heap_base`, `SKIP_initializeSkip`, `SKIP_Obstack_alloc`, `SKIP_new_Obstack`, `SKIP_destroy_Obstack`, `sk_string_create`, `sk_string_alloc`, `sk_string_set_hash`, `SKIP_String_byteSize`, `SKIP_skstore_init`, `SKIP_skstore_end_of_init`, `SKIP_get_persistent_size`, `SKIP_get_version`, `sk_pop_dirty_page`), and `--export-if-defined` GC bridge hooks (`SKIP_gc_get_frame`, `SKIP_gc_restore_frame`, `SKIP_gc_pin`, `SKIP_gc_clear_pins`) in the reactive linker.
 - **TS/JS runtime (`skiplang/prelude/ts/`)**:
   - Bootstrap via `loadWasm` / `run` (`sk_node.ts`, `sk_browser.ts`) + `Utils.init()`.
-  - Wrap JS->Wasm calls in `Utils.runWithGc(fn)` (`SKIP_new_Obstack` -> run -> clone proxy handles -> `SKIP_destroy_Obstack`).
-  - Marshal strings/typed arrays via `importString`/`exportString` and `importBytes`/`exportBytes` (`sk_mem_utils.ts`), and bridge exceptions via `etry`/`ethrow`.
+  - Wrap JS->Wasm calls in `Utils.runWithGc(fn)` (`SKIP_new_Obstack` + save `SKIP_gc_get_frame` -> run -> clone proxy handles -> `SKIP_destroy_Obstack`, restoring `SKIP_gc_restore_frame` on throw and clearing `SKIP_gc_clear_pins` on outermost exit).
+  - Marshal strings/typed arrays via `importString`/`exportString` (using `sk_string_alloc` + `sk_string_set_hash` when exported and pinning exported handles via `SKIP_gc_pin` across multi-argument calls) and `importBytes`/`exportBytes` (`sk_types.ts`), and bridge exceptions via `etry`/`ethrow`.

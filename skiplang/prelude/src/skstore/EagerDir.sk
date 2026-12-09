@@ -882,7 +882,121 @@ base class EagerDir protected {
   protected purgeCount: Int = 0,
   protected tombLimit: ?Tick = None(),
   optOnDelete: ?Postponable = None(),
+  storage: DirStorage = DSPersisted(),
+  protected purged: Bool = false,
+  protected purgedKeys: SortedSet<Key> = SortedSet[],
+  protected purgedSources: SortedMap<Key, SortedSet<Key>> = SortedMap[],
+  protected purgedTicks: DMap<Key, Bool> = DMap::empty(),
+  protected digests: SortedMap<Key, String> = SortedMap[],
 } extends Dir {
+  fun isPurgedTransient(): Bool {
+    this.purged && this.storage != DSPersisted()
+  }
+
+  fun purgeTransientValues(fallbackTick: Tick): this {
+    if (this.storage == DSPersisted()) return this;
+    digests = this.digests;
+    purgedKeys = this.purgedKeys;
+    purgedSources = this.purgedSources;
+    purgedTicks = this.purgedTicks;
+    recordKey = (k: Key) -> {
+      vals = mutable Vector<File>[];
+      srcs = SortedSet<Key>[];
+      maxTick: ?Tick = None();
+      bumpTick = (t: Tick) -> {
+        maxTick match {
+        | None() -> !maxTick = Some(t)
+        | Some(prev) if (t.value > prev.value) -> !maxTick = Some(t)
+        | _ -> void
+        }
+      };
+      for ((t, src, arr) in this.unsafeGetDataIterWithoutTombs(k)) {
+        if (!arr.isEmpty()) {
+          bumpTick(t);
+          !srcs = srcs.set(src.baseName);
+          for (v in arr) vals.push(v)
+        }
+      };
+      this.data.tombs.maybeGet(k).each(tmap ->
+        for ((_, _, tr) in tmap.itemsWithTick()) {
+          bumpTick(tr.current)
+        }
+      );
+      for ((t, _, _) in this.fixedData.tombs.getIter(k)) {
+        bumpTick(t)
+      };
+      !purgedTicks = purgedTicks.set(
+        maxTick.default(fallbackTick),
+        k,
+        !vals.isEmpty(),
+      );
+      if (!vals.isEmpty()) {
+        !purgedKeys = purgedKeys.set(k);
+        if (
+          srcs.size() == 1 &&
+          srcs.min().maybe(false, sk ->
+            sk.getClassName() == k.getClassName() && sk == k
+          )
+        ) {
+          !purgedSources = purgedSources.remove(k)
+        } else {
+          !purgedSources = purgedSources.set(k, srcs)
+        };
+        if (
+          this.storage == DSTransientHashed() &&
+          (!this.purged || !digests.containsKey(k))
+        ) {
+          !digests = digests.set(k, canonicalBlake3(vals.toArray()))
+        }
+      } else {
+        !purgedKeys = purgedKeys.remove(k);
+        !purgedSources = purgedSources.remove(k);
+        if (this.storage == DSTransientHashed()) {
+          !digests = digests.remove(k)
+        }
+      }
+    };
+    seenFixed: ?Key = None();
+    for (i in Range(0, this.fixedData.data.size())) {
+      k = this.fixedData.data.getKey(i);
+      if (seenFixed != Some(k)) {
+        !seenFixed = Some(k);
+        if (!this.data.data.containsKey(k) && !this.data.tombs.containsKey(k)) {
+          recordKey(k)
+        }
+      }
+    };
+    seenTomb: ?Key = None();
+    for (i in Range(0, this.fixedData.tombs.size())) {
+      k = this.fixedData.tombs.getKey(i);
+      if (seenTomb != Some(k)) {
+        !seenTomb = Some(k);
+        if (
+          !this.data.data.containsKey(k) &&
+          !this.data.tombs.containsKey(k) &&
+          this.fixedData.data.getIter(k).next().isNone()
+        ) {
+          recordKey(k)
+        }
+      }
+    };
+    for (k => _ in this.data) {
+      recordKey(k)
+    };
+    // Preserve `old`, `fixedOld`, `purgedKeys`, `purgedSources`, `purgedTicks`,
+    // and `totalSize` so subsequent updates stay O(|dirty|), handle deletions
+    // and many-to-one key mappings, and preserve incremental getChangesAfter().
+    this with {
+      fixedData => FixedDataMap::create(mutable Vector[]),
+      data => DataMap::empty(),
+      totalSize => purgedKeys.size(),
+      purged => true,
+      purgedKeys,
+      purgedSources,
+      purgedTicks,
+      digests,
+    }
+  }
   fun withTimeStack(timeStack: TimeStack): this {
     this with {timeStack}
   }
@@ -1018,6 +1132,7 @@ base class EagerDir protected {
     filter: (Key -> Bool),
     destinationTime: ?Tick,
     checkpointInterval: Int = Int::max,
+    contextOpt: ?mutable Context = None(),
   ): Bool {
     if (isReset) {
       theirTime = destinationTime match {
@@ -1041,7 +1156,10 @@ base class EagerDir protected {
         };
         writer.write(`^${entity}${theirTime}\n`)
       };
-      values = this.getArrayRaw(key);
+      values = contextOpt match {
+      | Some(ctx) -> this.getArrayOrRecomputeRaw(ctx, key)
+      | None() -> this.getArrayRaw(key)
+      };
       if (values.size() == 0) {
         writer.write(key.toKVStringRemove(format))
       } else {
@@ -1186,16 +1304,31 @@ base class EagerDir protected {
     };
     fixedOld = this.purgeOld();
     fixedData = this.flattenData(limit);
+    purgedTicks = if (this.purgedTicks.isEmpty() || limit.value <= 0) {
+      this.purgedTicks
+    } else {
+      kept = DMap::empty();
+      for ((t, k, live) in this.purgedTicks.getChangesAfterIter(limit)) {
+        if (t.value > limit.value) {
+          !kept = kept.set(t, k, live)
+        }
+      };
+      kept
+    };
     this with {
       tombLimit => Some(limit),
       data => DataMap::empty(),
       old => SortedMap[],
       fixedData,
       fixedOld,
+      purgedTicks,
     }
   }
 
   protected fun getAllKeysWithValues(): SortedSet<Key> {
+    if (this.isPurgedTransient()) {
+      return this.keys()
+    };
     result = SortedSet[];
     this.unsafeGetFileIter().each(kv -> {
       (key, valueIter) = kv;
@@ -1216,6 +1349,9 @@ base class EagerDir protected {
     new = this.data.getChangesAfter(tick);
     old = this.fixedData.getChangesAfter(tick);
     result = new.union(old);
+    if (!this.purgedTicks.isEmpty()) {
+      !result = result.union(this.purgedTicks.getChangesAfter(tick))
+    };
     (false, result)
   }
 
@@ -1300,6 +1436,36 @@ base class EagerDir protected {
     oldVec = mutable Vector[];
     current = mutable IntRef(currentStart);
     size = 0;
+
+    if (parent.isPurgedTransient()) {
+      for (key in parent.keys()) {
+        start match {
+        | Some(Inclusive(sk)) if (key < sk) -> continue
+        | Some(Exclusive(sk)) if (key <= sk) -> continue
+        | _ -> void
+        };
+        end match {
+        | Some(endKey) if (key > endKey) -> break void
+        | _ -> void
+        };
+        static::mapRow(
+          context,
+          acc,
+          oldVec,
+          parent.dirName,
+          childName,
+          timeStack,
+          key,
+          parent.getIterForUpdate(context, key),
+          f,
+        );
+        !size = size + 1;
+        if (obstack.isSome() && shouldGC(obstack.fromSome()) != 0) {
+          return (acc, oldVec, Some(key), current.value);
+        }
+      };
+      return (acc, oldVec, None(), current.value)
+    };
 
     for (key in parent.data.keysAfter(start)) {
       end match {
@@ -1401,9 +1567,16 @@ base class EagerDir protected {
       });
       // Select before batching, so a sparse work set still fills worker jobs.
       // Do not build another collection or index of the parent.
-      selected = parent
-        .unsafeGetFileIterNoReducer(rangeOpt.map(range -> range.start))
-        .map(row -> row.i0)
+      selected = (if (parent.isPurgedTransient()) {
+        startOpt = rangeOpt.map(range -> range.start);
+        parent.keys().iterator().filter(key ->
+          startOpt.map(s -> key >= s).default(true)
+        )
+      } else {
+        parent
+          .unsafeGetFileIterNoReducer(rangeOpt.map(range -> range.start))
+          .map(row -> row.i0)
+      })
         .takeWhile(key ~> rangeOpt.map(range -> key <= range.end).default(true))
         .filter(parallel.select);
       loop {
@@ -1435,7 +1608,7 @@ base class EagerDir protected {
               childName,
               timeStack,
               key,
-              parent.getIterRaw(key),
+              parent.getIterForUpdate(context, key),
               prepared,
             );
           };
@@ -1596,6 +1769,7 @@ base class EagerDir protected {
     child: EagerDir,
     parents: FixedSingle<DirName, Array<Parent>>,
     reducerOpt: ?IReducer<File>,
+    storage: DirStorage = DSPersisted(),
   ): Bool {
     context.canReuse match {
     | CRAlways(except) ->
@@ -1613,7 +1787,8 @@ base class EagerDir protected {
     | CRIfMatch() ->
       same =
         fsEquals(parents, child.parents) &&
-        (reducerOpt == child.reducer.map(r -> r.reducer));
+        (reducerOpt == child.reducer.map(r -> r.reducer)) &&
+        child.storage == storage;
       parentItems = parents.items();
       tick = context.getTick();
       while (same) {
@@ -2029,7 +2204,7 @@ base class EagerDir protected {
               ctx,
               writer,
               key,
-              parent.getIterRaw(key),
+              parent.getIterForUpdate(ctx, key),
             );
             writer.writes
           } else {
@@ -2037,7 +2212,7 @@ base class EagerDir protected {
             mvalues = SortedMap<Key, mutable Vector<File>>[];
             for (p in preparedMaps) {
               writer = mutable Writer{};
-              p.mapper.map(ctx, writer, key, parent.getIterRaw(key));
+              p.mapper.map(ctx, writer, key, parent.getIterForUpdate(ctx, key));
               for (k => rvalues in writer.writes) {
                 if (!mvalues.containsKey(k)) {
                   !mvalues = mvalues.set(k, mutable Vector[]);
@@ -2173,9 +2348,122 @@ base class EagerDir protected {
     }
   }
 
+  private static fun keyInRanges(
+    rangesOpt: ?Array<KeyRange<Key>>,
+    key: Key,
+  ): Bool {
+    rangesOpt match {
+    | None() -> true
+    | Some(ranges) -> ranges.any(r -> r.start <= key && key <= r.end)
+    }
+  }
+
+  protected fun recomputeTransientSource(
+    context: mutable Context,
+    parentName: DirName,
+    parentArr: Array<Parent>,
+    pk: Key,
+    targetKey: Key,
+    out: mutable Vector<File>,
+  ): void {
+    parent = context.unsafeGetEagerDir(parentName);
+    pVals = parent.getArrayOrRecomputeRaw(context, pk);
+    if (!pVals.isEmpty()) {
+      arrowKey = TArrowKey::create{
+        parentName,
+        childName => this.dirName,
+        key => pk,
+      };
+      context.enter(arrowKey, this.timeStack);
+      try {
+        for (p in parentArr) {
+          if (static::keyInRanges(p.ranges, pk)) {
+            writer = mutable Writer{};
+            p.mapper.map(context, writer, pk, pVals.iterator());
+            writer.writes.maybeGet(targetKey).each(wvals ->
+              for (v in wvals) out.push(v)
+            )
+          }
+        };
+        context.leave(arrowKey)
+      } catch {
+      | exn ->
+        context.leave(arrowKey);
+        throw exn
+      }
+    }
+  }
+
+  protected fun recomputeTransientKey(
+    context: mutable Context,
+    key: Key,
+  ): Array<File> {
+    // O(1) short-circuit: if `key` was not present before the purge (absent or
+    // already deleted), do not scan parent directories.
+    if (!this.purgedKeys.contains(key)) return Array[];
+    context.incTransientRecomputes();
+    readsCopy = context.reads;
+    newDirsCopy = context.newDirs;
+    context.!reads = SortedSet<Path>[];
+    context.!newDirs = SortedSet<DirName>[];
+    out = mutable Vector<File>[];
+    sources = this.purgedSources.maybeGet(key).default(SortedSet[key]);
+    try {
+      for (parentName => parentArr in this.parents) {
+        for (pk in sources) {
+          this.recomputeTransientSource(
+            context,
+            parentName,
+            parentArr,
+            pk,
+            key,
+            out,
+          )
+        }
+      };
+      context.!reads = readsCopy;
+      context.!newDirs = newDirsCopy;
+      out.toArray()
+    } catch {
+    | exn ->
+      context.!reads = readsCopy;
+      context.!newDirs = newDirsCopy;
+      throw exn
+    }
+  }
+
+  fun getArrayOrRecomputeRaw(context: mutable Context, key: Key): Array<File> {
+    arr = this.getArrayRaw(key);
+    if (arr.isEmpty() && this.purged && this.storage != DSPersisted()) {
+      this.recomputeTransientKey(context, key)
+    } else {
+      arr
+    }
+  }
+
+  private fun getPurgedKeyIter(
+    context: mutable Context,
+    key: Key,
+  ): mutable Iterator<File> {
+    for (v in this.getArrayOrRecomputeRaw(context, key)) {
+      yield v
+    }
+  }
+
+  protected fun getIterForUpdate(
+    context: mutable Context,
+    key: Key,
+  ): mutable Iterator<File> {
+    if (this.purged && this.storage != DSPersisted()) {
+      this.getPurgedKeyIter(context, key)
+    } else {
+      this.getIterRaw(key)
+    }
+  }
+
   fun getArray(context: mutable Context, key: Key): Array<File> {
     context.addRead(Path::create(this.dirName, key));
-    this.getArrayRaw(key)
+    this.getArrayOrRecomputeRaw(context, key)
   }
 
   fun getArrayFilter<R: File>(
@@ -2183,7 +2471,7 @@ base class EagerDir protected {
     key: Key,
     project: File ~> R,
   ): Array<R> {
-    values = this.getArrayRaw(key).map(project);
+    values = this.getArrayOrRecomputeRaw(context, key).map(project);
     context.addFilteredDep(Path::create(this.dirName, key), project, values);
     // A replaced collection can change its implementation without a row write.
     context.addRead(Path::dirTag(this.dirName));
@@ -2193,7 +2481,7 @@ base class EagerDir protected {
   fun getIter(context: mutable Context, key: Key): mutable Iterator<File> {
     path = Path::create(this.dirName, key);
     context.addRead(path);
-    this.getIterRaw(key)
+    this.getIterForUpdate(context, key)
   }
 
   fun writeEntry(
@@ -2205,8 +2493,18 @@ base class EagerDir protected {
     force: Bool = false,
   ): this {
     oldValues = this.getArraySourceKey(origSource, k);
+    wasPurgedKey =
+      this.purged &&
+      this.storage != DSPersisted() &&
+      this.purgedKeys.contains(k);
 
-    if (equalFileArrays(rvalues, oldValues)) {
+    // When a transient directory was purged, oldValues is empty even for keys
+    // that existed before the purge. Never short-circuit tombstone writes
+    // (`rvalues.isEmpty()`) for keys that existed in `purgedKeys`.
+    if (
+      equalFileArrays(rvalues, oldValues) &&
+      !(wasPurgedKey && rvalues.isEmpty())
+    ) {
       return this;
     };
 
@@ -2215,27 +2513,65 @@ base class EagerDir protected {
       !writer = context.sourceOverride.fromSome()
     };
 
-    context.writeChecker match {
-    | Some(checker) if (!force) ->
-      checker.checkWrite(context, this.dirName, k, rvalues)
-    | _ -> void
-    };
-
-    if (this.data.nbrEntries >= this.fixedData.size()) {
-      context.addToPurge(this.dirName);
-    };
-
-    totalSize = if (oldValues.size() == 0 && rvalues.size() > 0) {
-      this.totalSize + 1
-    } else if (oldValues.size() > 0 && rvalues.size() == 0) {
-      this.totalSize - 1
-    } else {
-      this.totalSize
-    };
-
     map = this.data.maybeGet(k) match {
     | None() -> DataMapValue::empty()
     | Some(x) -> x
+    };
+
+    // If `k` was purged and had other contributing parent sources besides
+    // `origSource` (many-to-one mapping), materialize those sibling sources
+    // before applying this write so neither values nor digests drop them.
+    if (wasPurgedKey) {
+      otherSources = this.purgedSources.maybeGet(k) match {
+      | Some(ps) -> ps.remove(origSource.baseName)
+      | None() ->
+        srcBase = origSource.baseName;
+        if (srcBase.getClassName() == k.getClassName() && srcBase == k) {
+          SortedSet[]
+        } else {
+          SortedSet[k]
+        }
+      };
+      if (!otherSources.isEmpty()) {
+        readsCopy = context.reads;
+        newDirsCopy = context.newDirs;
+        context.!reads = SortedSet<Path>[];
+        context.!newDirs = SortedSet<DirName>[];
+        try {
+          for (parentName => parentArr in this.parents) {
+            for (opk in otherSources) {
+              opkSrc = Path::create(parentName, opk);
+              if (map.maybeGet(opkSrc).isNone()) {
+                out = mutable Vector<File>[];
+                this.recomputeTransientSource(
+                  context,
+                  parentName,
+                  parentArr,
+                  opk,
+                  k,
+                  out,
+                );
+                if (!out.isEmpty()) {
+                  !map = map.set(
+                    context.getTick(),
+                    false,
+                    opkSrc,
+                    opkSrc,
+                    out.toArray(),
+                  )
+                }
+              }
+            }
+          };
+          context.!reads = readsCopy;
+          context.!newDirs = newDirsCopy
+        } catch {
+        | exn ->
+          context.!reads = readsCopy;
+          context.!newDirs = newDirsCopy;
+          throw exn
+        }
+      }
     };
 
     isMasking = this.fixedData.data.getIterSourceKey(
@@ -2243,6 +2579,164 @@ base class EagerDir protected {
       k,
     ).next() is Some _;
     !map = map.set(context.getTick(), isMasking, origSource, writer, rvalues);
+
+    mergedTransient: ?Array<File> = None();
+    if (this.storage != DSPersisted()) {
+      merged = if (this.fixedData.data.size() == 0) {
+        if (map.map.isEmpty()) {
+          Array<File>[]
+        } else {
+          first: ?Array<File> = None();
+          acc: ?mutable Vector<File> = None();
+          for ((_, arr) in map.map.values()) {
+            if (arr.isEmpty()) continue;
+            acc match {
+            | Some(v) -> for (f in arr) v.push(f)
+            | None() ->
+              first match {
+              | None() -> !first = Some(arr)
+              | Some(prev) ->
+                v = Vector::mcreateFromItems(prev);
+                for (f in arr) v.push(f);
+                !acc = Some(v)
+              }
+            }
+          };
+          acc match {
+          | Some(v) -> v.toArray()
+          | None() -> first.default(Array[])
+          }
+        }
+      } else {
+        // `purge(limit)` may have flattened mid-tick entries into `fixedData`
+        // before `purgeTransientDirs()` ran; merge `fixedData` (excluding
+        // sources overridden/tombstoned in `map`) and `map.map` in ascending
+        // `source: Path` order so `DSTransientHashed` digests stay canonical.
+        v = mutable Vector<File>[];
+        fixedIter = this.fixedData.data.getIter(k);
+        mapIter = map.map.items();
+        left = fixedIter.next();
+        right = mapIter.next();
+        loop {
+          (left, right) match {
+          | (None(), None()) -> break void
+          | (Some((_, src, arr)), None()) ->
+            if (!map.map.containsKey(src) && !map.tombs.containsKey(src)) {
+              for (f in arr) v.push(f)
+            };
+            !left = fixedIter.next()
+          | (None(), Some((_, entry))) ->
+            for (f in entry.i1) v.push(f);
+            !right = mapIter.next()
+          | (Some((_, src1, arr1)), Some((src2, entry2))) ->
+            src1.compare(src2) match {
+            | LT() ->
+              if (!map.map.containsKey(src1) && !map.tombs.containsKey(src1)) {
+                for (f in arr1) v.push(f)
+              };
+              !left = fixedIter.next()
+            | GT() ->
+              for (f in entry2.i1) v.push(f);
+              !right = mapIter.next()
+            | EQ() ->
+              for (f in entry2.i1) v.push(f);
+              !left = fixedIter.next();
+              !right = mapIter.next()
+            }
+          }
+        };
+        v.toArray()
+      };
+      !mergedTransient = Some(merged);
+      if (this.purged && this.storage == DSTransientHashed()) {
+        if (merged.isEmpty()) {
+          if (!this.digests.containsKey(k)) {
+            if (!wasPurgedKey) return this
+          } else {
+            !this.digests = this.digests.remove(k)
+          }
+        } else {
+          newDigest = canonicalBlake3(merged);
+          if (this.digests.maybeGet(k) == Some(newDigest)) {
+            if (wasPurgedKey) {
+              srcs = SortedSet<Key>[];
+              for ((_, src, arr) in this.fixedData.data.getIter(k)) {
+                if (
+                  !arr.isEmpty() &&
+                  !map.map.containsKey(src) &&
+                  !map.tombs.containsKey(src)
+                ) {
+                  !srcs = srcs.set(src.baseName)
+                }
+              };
+              for ((src, entry) in map.map.items()) {
+                if (!entry.i1.isEmpty()) {
+                  !srcs = srcs.set(src.baseName)
+                }
+              };
+              purgedSources = if (
+                srcs.size() == 1 &&
+                srcs.min().maybe(false, sk ->
+                  sk.getClassName() == k.getClassName() && sk == k
+                )
+              ) {
+                this.purgedSources.remove(k)
+              } else {
+                this.purgedSources.set(k, srcs)
+              };
+              return this with {purgedSources}
+            };
+            return this
+          };
+          !this.digests = this.digests.set(k, newDigest)
+        }
+      };
+      context.markTransientTouched(this.dirName);
+      if (wasPurgedKey) {
+        !this.purgedKeys = this.purgedKeys.remove(k);
+        !this.purgedSources = this.purgedSources.remove(k)
+      }
+    };
+
+    context.writeChecker match {
+    | Some(checker) if (!force) ->
+      checker.checkWrite(context, this.dirName, k, rvalues)
+    | _ -> void
+    };
+
+    purgeThreshold = max(
+      this.fixedData.size(),
+      if (this.purged) this.fixedOld.size() else 0,
+    );
+    purgeWork = max(
+      this.data.nbrEntries,
+      if (this.purged) this.old.size() else 0,
+    );
+    if (purgeWork >= purgeThreshold) {
+      context.addToPurge(this.dirName);
+    };
+
+    totalSize = mergedTransient match {
+    | Some(merged) ->
+      hadKey = !this.getArrayRaw(k).isEmpty() || wasPurgedKey;
+      hasKey = !merged.isEmpty();
+      if (!hadKey && hasKey) {
+        this.totalSize + 1
+      } else if (hadKey && !hasKey) {
+        if (this.totalSize > 0) this.totalSize - 1 else 0
+      } else {
+        this.totalSize
+      }
+    | None() ->
+      hadValue = oldValues.size() > 0 || wasPurgedKey;
+      if (!hadValue && rvalues.size() > 0) {
+        this.totalSize + 1
+      } else if (hadValue && rvalues.size() == 0) {
+        if (this.totalSize > 0) this.totalSize - 1 else 0
+      } else {
+        this.totalSize
+      }
+    };
 
     !this.data = this.data.set(context.getTick(), k, map);
 
@@ -2417,6 +2911,33 @@ base class EagerDir protected {
     }
   }
 
+  protected fun getPurgedFileIter(
+    context: mutable Context,
+    start: ?Key,
+  ): mutable Iterator<(Key, mutable Iterator<File>)> {
+    for (k in this.keys()) {
+      start match {
+      | Some(s) if (k < s) -> continue
+      | _ -> void
+      };
+      vals = this.getArrayOrRecomputeRaw(context, k);
+      if (!vals.isEmpty()) {
+        yield (k, vals.iterator())
+      }
+    }
+  }
+
+  fun getFileIter(
+    context: mutable Context,
+    start: ?Key = None(),
+  ): mutable Iterator<(Key, mutable Iterator<File>)> {
+    if (this.isPurgedTransient()) {
+      this.getPurgedFileIter(context, start)
+    } else {
+      this.unsafeGetFileIter(start)
+    }
+  }
+
   fun unsafeGetFileIterNoReducer(
     start: ?Key,
   ): mutable Iterator<(Key, mutable Iterator<File>)> {
@@ -2462,11 +2983,21 @@ base class EagerDir protected {
     };
   }
 
+  fun sampleKey(): ?Key {
+    if (this.fixedData.data.size() > 0) {
+      return Some(this.fixedData.data.getKey(0))
+    };
+    for (k => _ in this.data) {
+      return Some(k)
+    };
+    this.purgedKeys.min()
+  }
+
   fun keys(): SortedSet<Key> {
     fixedData = this.fixedData.data;
     current = 0;
-    keys = SortedSet[];
-    for (newKey => newValues in this.data) {
+    keys = if (this.purged) this.purgedKeys else SortedSet[];
+    for (newKey => _ in this.data) {
       while (current < fixedData.size() && fixedData[current].key < newKey) {
         row = fixedData[current];
         if (row.value.size() > 0) {
@@ -2474,7 +3005,10 @@ base class EagerDir protected {
         };
         !current = current + 1;
       };
-      if (!newValues.isEmpty()) {
+      while (current < fixedData.size() && fixedData[current].key == newKey) {
+        !current = current + 1;
+      };
+      if (!this.getArrayRaw(newKey).isEmpty()) {
         !keys = keys.set(newKey);
       };
     };
@@ -2649,7 +3183,7 @@ base class EagerDir protected {
   ): mutable Iterator<(Key, mutable Iterator<File>)> {
     path = Path::filesTag(this.dirName);
     context.addRead(path);
-    this.unsafeGetFileIter()
+    this.getFileIter(context, None())
   }
 
   fun getDataIterWithoutTombs(
@@ -2684,7 +3218,12 @@ base class EagerDir protected {
     this.unsafeWriteArray(context, baseName, Array[]);
   }
 
-  fun notifySubWatch(start: Tick, tick: Tick, nWatch: NWatch): void {
+  fun notifySubWatch(
+    start: Tick,
+    tick: Tick,
+    nWatch: NWatch,
+    contextOpt: ?mutable Context = None(),
+  ): void {
     (init, keys) = if (this.created >= start || start <= nWatch.from) {
       (true, this.keys())
     } else {
@@ -2693,7 +3232,10 @@ base class EagerDir protected {
     if (init || !keys.isEmpty()) {
       result = mutable Vector[];
       for (key in keys) {
-        values = this.getArrayRaw(key);
+        values = contextOpt match {
+        | Some(ctx) -> this.getArrayOrRecomputeRaw(ctx, key)
+        | None() -> this.getArrayRaw(key)
+        };
         result.push((key, values))
       };
       fn = Unsafe.cast(nWatch, TNWatch<Key, File>).fn;
@@ -2708,13 +3250,18 @@ base class EagerDir protected {
     format: OutputFormat,
     filter: (Key -> Bool),
     destinationTime: ?Tick,
+    contextOpt: ?mutable Context = None(),
   ): Bool {
     (shouldRebuild, changes) = startOpt match {
     | Some(start) ->
       (shouldRebuild, changes) = this.getChangesAfter(start);
       (shouldRebuild, changes.iterator())
     | None() ->
-      (false, this.unsafeGetFileIterNoReducer(None()).map(pair -> pair.i0))
+      if (this.isPurgedTransient()) {
+        (false, this.keys().iterator())
+      } else {
+        (false, this.unsafeGetFileIterNoReducer(None()).map(pair -> pair.i0))
+      }
     };
     producedOutput = this.writeDiff(
       shouldRebuild,
@@ -2724,47 +3271,10 @@ base class EagerDir protected {
       format,
       filter,
       destinationTime,
+      Int::max,
+      contextOpt,
     );
     producedOutput
-  }
-
-  fun updatePre(context: mutable Context): Bool {
-    withChange = false;
-    preDirName = this.dirName.pre();
-    context.unsafeMaybeGetEagerDir(preDirName) match {
-    | None() ->
-      context.!newDirs = context.newDirs.add(preDirName);
-      time = context.timeStamp();
-      preDir = TEagerDir::create{
-        input => false,
-        created => context.getTick(),
-        timeStack => TimeStack::createInput(time),
-        dirName => preDirName,
-        creator => context.currentArrow(),
-      };
-      this.unsafeIterKeys((key) -> {
-        values = this.getArrayRaw(key);
-        !withChange = true;
-        source = Path::create(preDir.dirName, key);
-        !preDir = preDir.writeEntry(context, source, source, key, values);
-      });
-      context.setDir(preDir);
-      context.updateDirtyReaders(Path::dirTag(preDirName))
-    | Some(preDir) ->
-      (isReset, changes) = this.getChangesAfter(context.getTick().prev());
-      for (key in changes) {
-        values = this.getArrayRaw(key);
-        !withChange = true;
-        source = Path::create(preDir.dirName, key);
-        !preDir = preDir.writeEntry(context, source, source, key, values);
-      };
-      if (isReset) {
-        writerPath = Path::gen(preDir.dirName);
-        !preDir = preDir.reset(context, writerPath, changes);
-      };
-      context.setDir(preDir)
-    };
-    withChange
   }
 
   fun import{targetCtx: mutable Context, tick: Tick}: void {
@@ -2852,6 +3362,7 @@ class TEagerDir extends EagerDir, TDir {
     reducerOpt: ?IReducer<File> = None(),
     unsafeSkipInit: Bool = false,
     collect: Bool = true,
+    storage: DirStorage = DSPersisted(),
   ): void {
     static::applyManyFor(
       context,
@@ -2861,6 +3372,7 @@ class TEagerDir extends EagerDir, TDir {
       childName,
       reducerOpt,
       unsafeSkipInit,
+      storage,
     )
   }
 
@@ -2870,7 +3382,28 @@ class TEagerDir extends EagerDir, TDir {
     childName: DirName,
     reducerOpt: ?IReducer<File> = None(),
     unsafeSkipInit: Bool = false,
+    storage: DirStorage = DSPersisted(),
   ): void {
+    invariant(
+      reducerOpt.isNone() || storage == DSPersisted(),
+      "Transient EagerDir storage is not supported with reducers",
+    );
+    if (storage != DSPersisted()) {
+      parentCount = 0;
+      for (_ => arr in parents) {
+        !parentCount = parentCount + arr.size();
+        for (p in arr) {
+          invariant(
+            !(p.mapper is ParallelMapper _),
+            "Transient EagerDir storage is not supported with ParallelMapper",
+          )
+        }
+      };
+      invariant(
+        parentCount <= 1,
+        "Transient EagerDir storage is only supported for single-parent 1-mapper directories",
+      )
+    };
     (context.fromContext.flatMap(ctx ->
       ctx.unsafeMaybeGetEagerDir(childName)
     ) match {
@@ -2878,7 +3411,7 @@ class TEagerDir extends EagerDir, TDir {
     | _ -> context.unsafeMaybeGetEagerDir(childName)
     }) match {
     | Some(child) ->
-      if (static::isReusable(context, child, parents, reducerOpt)) {
+      if (static::isReusable(context, child, parents, reducerOpt, storage)) {
         static::reuseDir(context, childName);
         return void
       }
@@ -2966,7 +3499,22 @@ class TEagerDir extends EagerDir, TDir {
       };
 
       fixedData = FixedDataMap::create(acc);
-      totalSize = acc.size();
+      totalSize = if (storage == DSPersisted()) {
+        acc.size()
+      } else {
+        // Transient dirs consistently count distinct live keys both before and
+        // after purgeTransientValues() so sizeTag never drifts silently.
+        distinct = 0;
+        prevKey: ?Key = None();
+        for (i in Range(0, fixedData.data.size())) {
+          row = fixedData.data[i];
+          if (row.value.size() > 0 && prevKey != Some(row.key)) {
+            !prevKey = Some(row.key);
+            !distinct = distinct + 1
+          }
+        };
+        distinct
+      };
       reducer = reducerOpt.map(ireducer ->
         Reducer::create(fixedData.data, ireducer)
       );
@@ -2984,6 +3532,10 @@ class TEagerDir extends EagerDir, TDir {
       data = DataMap::empty();
       fixedOld = FixedSourceMap::create(oldVec, true);
 
+      if (storage != DSPersisted()) {
+        context.markTransientTouched(childName)
+      };
+
       static{
         timeStack,
         created => context.getTick(),
@@ -2997,6 +3549,7 @@ class TEagerDir extends EagerDir, TDir {
         fixedOld,
         childDirs => SortedSet[],
         reducer,
+        storage,
       }
     };
     context.updateDirtyReaders(Path::dirTag(childName));

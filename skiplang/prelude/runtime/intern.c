@@ -51,10 +51,11 @@ int32_t sk_pop_dirty_page() {
 /* Interning primitives. */
 /*****************************************************************************/
 
-static char* shallow_intern(char* obj, size_t memsize, size_t leftsize) {
+static char* shallow_intern_with(char* obj, size_t memsize, size_t leftsize,
+                                 int noscan) {
   memsize += leftsize;
   size_t alloc_size = memsize + sizeof(uintptr_t);
-  char* mem = sk_palloc(alloc_size);
+  char* mem = noscan ? sk_palloc_noscan(alloc_size) : sk_palloc(alloc_size);
   *(uintptr_t*)mem = 1;
   mem += sizeof(uintptr_t);
   memcpy(mem, obj - leftsize, memsize);
@@ -110,7 +111,8 @@ static char* SKIP_intern_obj(sk_stack_t* st, char* obj) {
   size_t len = skip_object_len(ty, obj);
   size_t memsize = ty->m_userByteSize * len;
   size_t leftsize = uninterned_metadata_byte_size(ty);
-  char* result = shallow_intern(obj, memsize, leftsize);
+  int is_noscan = (ty != epointer_ty) && ((ty->m_refsHintMask & 1) == 0);
+  char* result = shallow_intern_with(obj, memsize, leftsize, is_noscan);
 
   if (ty != epointer_ty && (ty->m_refsHintMask & 1) != 0) {
     const size_t refMaskWordBitSize = sizeof(ty->m_refMask[0]) * 8;
@@ -144,9 +146,85 @@ static char* SKIP_intern_obj(sk_stack_t* st, char* obj) {
 }
 
 static char* SKIP_intern_string(char* obj) {
-  size_t memsize = get_sk_string(obj)->size + 1;
-  char* result = shallow_intern(obj, memsize, sk_string_header_size);
-  return result;
+  return sk_intern_string_palloc(obj);
+}
+
+static int (*sk_intern_gc_owns_hook)(const void*) = NULL;
+static void (*sk_intern_gc_oom_pause_hook)(void) = NULL;
+static void (*sk_intern_gc_oom_resume_hook)(void) = NULL;
+
+void sk_intern_set_gc_owns_hook(int (*hook)(const void*)) {
+  sk_intern_gc_owns_hook = hook;
+}
+
+void sk_intern_set_gc_oom_pause_hooks(void (*pause_fn)(void),
+                                      void (*resume_fn)(void)) {
+  sk_intern_gc_oom_pause_hook = pause_fn;
+  sk_intern_gc_oom_resume_hook = resume_fn;
+}
+
+typedef struct {
+  void* src;
+  void* dst;
+} sk_ro_fwd_entry_t;
+
+typedef struct {
+  sk_ro_fwd_entry_t* entries;
+  size_t cap;
+  size_t len;
+} sk_ro_fwd_t;
+
+static size_t sk_ro_fwd_hash(void* p) {
+  uint64_t x = (uint64_t)(uintptr_t)p;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  return (size_t)x;
+}
+
+static void* sk_ro_fwd_find(const sk_ro_fwd_t* m, void* src) {
+  if (m->cap == 0) return NULL;
+  size_t mask = m->cap - 1;
+  size_t idx = sk_ro_fwd_hash(src) & mask;
+  while (m->entries[idx].src != NULL) {
+    if (m->entries[idx].src == src) return m->entries[idx].dst;
+    idx = (idx + 1) & mask;
+  }
+  return NULL;
+}
+
+static void sk_ro_fwd_put(sk_ro_fwd_t* m, void* src, void* dst) {
+  if ((m->len + 1) * 10 >= m->cap * 7) {
+    size_t ncap = m->cap == 0 ? 64 : m->cap * 2;
+    sk_ro_fwd_entry_t* ne =
+        (sk_ro_fwd_entry_t*)sk_malloc(ncap * sizeof(sk_ro_fwd_entry_t));
+    memset(ne, 0, ncap * sizeof(sk_ro_fwd_entry_t));
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+      if (m->entries[i].src != NULL) {
+        size_t idx = sk_ro_fwd_hash(m->entries[i].src) & mask;
+        while (ne[idx].src != NULL) idx = (idx + 1) & mask;
+        ne[idx] = m->entries[i];
+      }
+    }
+    if (m->entries != NULL) {
+      sk_free_size(m->entries, m->cap * sizeof(sk_ro_fwd_entry_t));
+    }
+    m->entries = ne;
+    m->cap = ncap;
+  }
+  size_t mask = m->cap - 1;
+  size_t idx = sk_ro_fwd_hash(src) & mask;
+  while (m->entries[idx].src != NULL) {
+    if (m->entries[idx].src == src) {
+      m->entries[idx].dst = dst;
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
+  m->entries[idx].src = src;
+  m->entries[idx].dst = dst;
+  m->len++;
 }
 
 void* SKIP_intern_shared(void* obj) {
@@ -160,6 +238,7 @@ void* SKIP_intern_shared(void* obj) {
   sk_stack_t* restore = &restore_holder;
   sk_stack3_t st3_holder;
   sk_stack3_t* st3 = &st3_holder;
+  sk_ro_fwd_t ro_fwd = {NULL, 0, 0};
   size_t nbr_pages = sk_get_nbr_pages(NULL, NULL);
   sk_cell_t* pages = sk_get_pages(NULL, nbr_pages);
 
@@ -170,16 +249,40 @@ void* SKIP_intern_shared(void* obj) {
   void* result = obj;
   sk_stack_push(st, &obj, &result);
 
+#ifdef SKIP32
+  if (sk_intern_gc_oom_pause_hook != NULL) sk_intern_gc_oom_pause_hook();
+#endif
+
   while (st->head > 0) {
     sk_value_t delayed = sk_stack_pop(st);
     void* toCopy = *delayed.value;
     size_t obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
+    int gc_owned = (obstack_idx >= nbr_pages && sk_intern_gc_owns_hook != NULL)
+                       ? sk_intern_gc_owns_hook(toCopy)
+                       : 0;
 
-    if (obstack_idx >= nbr_pages) {
+    if (obstack_idx >= nbr_pages && gc_owned == 0) {
       if (!sk_is_static(toCopy)) {
         sk_incr_ref_count(toCopy);
       }
 
+      continue;
+    }
+
+    // Read-only parent-thread GC objects (shared across concurrent
+    // `parallel_map` workers) must NEVER have their headers or string lengths
+    // mutated in place; track forwarding out-of-line in `ro_fwd`.
+    if (gc_owned == 2) {
+      void* existing = sk_ro_fwd_find(&ro_fwd, toCopy);
+      if (existing != NULL) {
+        *delayed.slot = existing;
+        sk_incr_ref_count(existing);
+        continue;
+      }
+      void* interned_ptr = SKIP_is_string(toCopy) ? SKIP_intern_string(toCopy)
+                                                  : SKIP_intern_obj(st, toCopy);
+      sk_ro_fwd_put(&ro_fwd, toCopy, interned_ptr);
+      *delayed.slot = interned_ptr;
       continue;
     }
 
@@ -242,6 +345,13 @@ void* SKIP_intern_shared(void* obj) {
     }
   }
 
+#ifdef SKIP32
+  if (sk_intern_gc_oom_resume_hook != NULL) sk_intern_gc_oom_resume_hook();
+#endif
+
+  if (ro_fwd.entries != NULL) {
+    sk_free_size(ro_fwd.entries, ro_fwd.cap * sizeof(sk_ro_fwd_entry_t));
+  }
   sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
   sk_stack_free(st);
   sk_stack_free(restore);

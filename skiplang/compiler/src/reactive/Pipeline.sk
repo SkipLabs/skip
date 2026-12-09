@@ -90,7 +90,7 @@ class Outputs(
       SKStore.EHandle(
         ReactiveModel.InstanceKey::keyType,
         ReactiveIR.FunctionFile::type,
-        d("gc", "functions"),
+        d("escape", "functions"),
       ),
       ReactiveEmit.Outputs(
         SKStore.EHandle(
@@ -169,18 +169,18 @@ fun graph(
   );
   (effects, cut) = ReactiveEffects.graph(context, selectorTargets, bodies);
   functions = ReactiveInline.graph(context, config, reachRev, cut, dispatch);
-  reused = ReactiveCSE.graph(context, config, functions);
-  framed = ReactiveEscape.graph(context, config, reused);
+  pure = ReactiveCSE.pureDir(context, functions);
+  framed = ReactiveEscape.graph(context, config, functions, pure);
   amounts = ReactiveAlloc.graph(context, selectorTargets, framed);
-  collected = ReactiveGC.graph(context, config, framed, amounts);
   emit = ReactiveEmit.graph(
     context,
     config,
     reachRev,
-    collected,
+    framed,
     layouts,
     dispatch,
     effects,
+    amounts,
   );
   link = ReactiveLink.graph(context, emit.classChunks, emit.functionChunks);
   outputs = Outputs(
@@ -192,7 +192,7 @@ fun graph(
     layouts,
     functions,
     amounts,
-    collected,
+    framed,
     emit,
     link,
   );
@@ -363,17 +363,17 @@ fun emitAndLink(
 ): void {
   // Unsupported constructs compiled to aborts.
   notes = mutable Vector<String>[];
-  for ((_, files) in outputs.link.texts.items(context)) {
-    for (f in files) for (n in f.notes) notes.push(n)
-  };
-  if (!notes.isEmpty()) {
-    print_error(`[new-backend] emission notes: ${notes.size()}\n`);
-    for (n in notes.slice(0, 20)) print_error(`  ${n}\n`)
-  };
   if (config.emit == "llvm-ir") {
     units = mutable Vector<(String, String)>[];
     for ((key, files) in outputs.link.texts.items(context)) {
-      for (f in files) units.push((key.value, f.text))
+      for (f in files) {
+        for (n in f.notes) notes.push(n);
+        units.push((key.value, f.text))
+      }
+    };
+    if (!notes.isEmpty()) {
+      print_error(`[new-backend] emission notes: ${notes.size()}\n`);
+      for (n in notes.slice(0, 20)) print_error(`  ${n}\n`)
     };
     runCompilerPhase("next/emit_llvm_ir", () ->
       ReactiveLink.emitLlvmIr(config, units.toArray())
@@ -382,7 +382,14 @@ fun emitAndLink(
   };
   objects = mutable Vector<String>[];
   for ((_, files) in outputs.link.objects.items(context)) {
-    for (f in files) objects.push(f.path)
+    for (f in files) {
+      for (n in f.notes) notes.push(n);
+      objects.push(f.path)
+    }
+  };
+  if (!notes.isEmpty()) {
+    print_error(`[new-backend] emission notes: ${notes.size()}\n`);
+    for (n in notes.slice(0, 20)) print_error(`  ${n}\n`)
   };
   exports = if (config.isWasm()) {
     out = mutable Vector<String>[];
@@ -398,21 +405,13 @@ fun emitAndLink(
   )
 }
 
-// Verifies the functions of the graph, then emits or links them.
+// Emits or links the graph (IR verification runs incrementally per function in
+// ReactiveEmit.computeFunctionChunk when `config.optConfig.verify` is enabled).
 fun verifyAndLink(
   context: mutable SKStore.Context,
   config: Config.Config,
   outputs: Outputs,
 ): void {
-  if (config.optConfig.verify) {
-    problems = verifyAll(context, outputs);
-    if (!problems.isEmpty()) {
-      shown = problems.slice(0, 30).join("\n  ");
-      throw SkipError.CompileFailureException{
-        message => `Reactive IR verification failed (${problems.size()} problem(s)):\n  ${shown}`,
-      }
-    }
-  };
   if (config.stopAfterSpecialization) return void;
   // The link reads the static libraries: relink when one changes.
   _ = SKStore.EHandle(
@@ -837,7 +836,10 @@ fun run(config: Config.Config, debugStore: Bool): void {
       printFailure(exn);
       skipExit(2)
     },
-  )
+  );
+  if (Environ.varOpt("SKC_STATE_BREAKDOWN").isSome()) {
+    SKStore.withContext(context -> context.dumpPersistentBreakdown())
+  }
 }
 
 // Compile many units in one process (mirrors compile_batch in compile.sk):

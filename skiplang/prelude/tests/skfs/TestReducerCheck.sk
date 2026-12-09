@@ -67,7 +67,6 @@ fun testCheckReducersValid(): void {
     (_ctx, writer, _key, values) ~> writer.set(SKStore.IID(0), values.first),
     SKStore.sumReducer(),
   );
-  context.initPre();
 
   T.expectEq(
     reduced.getArray(context, SKStore.IID(0)).map(x -> x.value),
@@ -124,7 +123,6 @@ fun testCheckReducersDetectsBuggyRemove(): void {
     (_ctx, writer, _key, values) ~> writer.set(SKStore.IID(0), values.first),
     makeBuggySumReducer(),
   );
-  context.initPre();
 
   // Updating an existing key invokes update with non-empty oldValues.
   inputDir.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(5)]);
@@ -163,7 +161,6 @@ fun testCheckReducersDisabledByDefault(): void {
     (_ctx, writer, _key, values) ~> writer.set(SKStore.IID(0), values.first),
     makeBuggySumReducer(),
   );
-  context.initPre();
 
   // With checkReducers disabled, the buggy update does not throw.
   inputDir.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(5)]);
@@ -195,7 +192,6 @@ fun testCheckReducersFallbackNonePasses(): void {
     (_ctx, writer, _key, values) ~> writer.set(SKStore.IID(0), values.first),
     makeFallbackReducer(),
   );
-  context.initPre();
 
   inputDir.writeArray(context, SKStore.IID(1), Array[]);
   context.update();

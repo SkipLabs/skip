@@ -9,9 +9,13 @@ const env = {
   },
   js_replace_exn() {},
   SKIP_etry(f, onError) {
+    const savedGCFrame = instance.exports.SKIP_gc_get_frame?.();
     try {
       instance.exports.SKIP_call0(f);
     } catch {
+      if (savedGCFrame !== undefined) {
+        instance.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+      }
       instance.exports.SKIP_call0(onError);
     }
   },

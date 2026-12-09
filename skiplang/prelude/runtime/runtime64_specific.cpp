@@ -153,6 +153,7 @@ void SKIP_print_char(uint32_t x) {
 }
 
 void SKIP_throw(void* exc) {
+  SKIP_gc_set_exn_root(exc);
   throw skip::SkipException(exc);
 }
 
@@ -184,10 +185,12 @@ void* SKIP_getExn() {
 
 void SKIP_saveExn(void* e) {
   exn = e;
+  SKIP_gc_set_exn_root(e);
 }
 
 void SKIP_replaceExn(void* e) {
   exn = e;
+  SKIP_gc_set_exn_root(e);
 }
 
 static int argc = 0;

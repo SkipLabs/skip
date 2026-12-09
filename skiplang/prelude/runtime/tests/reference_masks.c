@@ -27,6 +27,16 @@ void sk_free_size(void* p, size_t size) {
 void* sk_palloc(size_t size) {
   return last_allocation = sk_malloc(size);
 }
+void* sk_palloc_noscan(size_t size) {
+  return sk_palloc(size);
+}
+char* sk_intern_string_palloc(char* obj) {
+  size_t memsize = get_sk_string(obj)->size + 1;
+  return shallow_intern_with(obj, memsize, sk_string_header_size, 0);
+}
+void sk_unintern_string(char* obj) {
+  (void)obj;
+}
 char* SKIP_Obstack_alloc(size_t size) {
   return sk_palloc(size);
 }

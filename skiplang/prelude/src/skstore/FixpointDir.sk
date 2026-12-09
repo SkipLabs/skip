@@ -665,10 +665,10 @@ class FixpointDir private {
   }
 
   // Computes the current full root set from `rootsName`.
-  private fun readAllRoots(context: readonly Context): SortedSet<Key> {
+  private fun readAllRoots(context: mutable Context): SortedSet<Key> {
     rootsDir = context.unsafeGetEagerDir(this.rootsName);
     acc = SortedSet<Key>[];
-    for ((rk, fileIter) in rootsDir.unsafeGetFileIter(None())) {
+    for ((rk, fileIter) in rootsDir.getFileIter(context, None())) {
       for (k in this.callbacks.rootExtract(rk, fileIter)) {
         !acc = acc.set(k)
       }
@@ -2559,7 +2559,7 @@ private class BoolFixpointDir private {
     ) {
       domainDir = context.unsafeGetEagerDir(this.domainName);
       domainKeys = mutable Vector<Key>[];
-      for ((k, iter) in domainDir.unsafeGetFileIter(None())) {
+      for ((k, iter) in domainDir.getFileIter(context, None())) {
         if (iter.next().isSome()) domainKeys.push(k)
       };
       if (!domainKeys.isEmpty()) {
@@ -2587,7 +2587,7 @@ private class BoolFixpointDir private {
     changedDomainOpt.each(changedKeys -> {
       domainDir = context.unsafeGetEagerDir(this.domainName);
       for (k in changedKeys) {
-        if (!domainDir.getArrayRaw(k).isEmpty()) {
+        if (!domainDir.getArrayOrRecomputeRaw(context, k).isEmpty()) {
           if (nodes.containsKey(k)) {
             !dirty = dirty.set(k)
           } else {

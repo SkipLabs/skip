@@ -242,49 +242,19 @@ fun eliminate(f: IR.Function, pure: IR.FunId -> Bool): IR.Function {
 }
 
 // Input: the configuration and the functions after inlining.
-// Output: the functions with their redundant calls eliminated.
-fun graph(
+// Output: the set of pure functions (one row per pure FunId).
+fun pureDir(
   context: mutable SKStore.Context,
-  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
   functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
-): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
-  dir = ReactiveModel.dirName;
-  enabled = config.map(
-    SKStore.IID::keyType,
-    EnabledFile::type,
-    context,
-    dir("cse", "enabled"),
-    (_context, writer, key, values) ~>
-      writer.set(key, EnabledFile(values.first.value.optLevel > 0))
-    ,
-  );
-  pure = functions.map(
+): SKStore.EHandle<SKStore.SID, PureFile> {
+  functions.map(
     SKStore.SID::keyType,
     PureFile::type,
     context,
-    dir("cse", "pure"),
+    ReactiveModel.dirName("cse", "pure"),
     (_context, writer, _key, values) ~> {
       f = values.first.value;
       if (isPure(f)) writer.set(SKStore.SID(f.id.toString()), PureFile())
-    },
-  );
-  functions.map(
-    ReactiveModel.InstanceKey::keyType,
-    IR.FunctionFile::type,
-    context,
-    dir("cse", "functions"),
-    (context, writer, key, values) ~> {
-      f = values.first.value;
-      writer.set(
-        key,
-        IR.FunctionFile(
-          if (!enabled.get(context, SKStore.IID(0)).value) f else {
-            eliminate(f, id ->
-              pure.maybeGet(context, SKStore.SID(id.toString())).isSome()
-            )
-          },
-        ),
-      )
     },
   )
 }

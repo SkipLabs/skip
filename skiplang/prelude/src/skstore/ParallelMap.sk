@@ -44,7 +44,13 @@ mutable class ParallelReader private {
   ): Array<V> {
     dir = this.snapshot.get(handle.dirName);
     this.!requests = this.requests.set(Path::create(handle.dirName, key));
-    dir.getArrayRaw(key).map(handle.type)
+    if (dir.isPurgedTransient()) {
+      dir
+        .getArrayOrRecomputeRaw(this.snapshot.readContext(), key)
+        .map(handle.type)
+    } else {
+      dir.getArrayRaw(key).map(handle.type)
+    }
   }
 
   readonly fun getRequests(): SortedSet<Path> {
@@ -130,7 +136,12 @@ class ParallelMapJob(
       key = this.keys[index];
       values = this.inputs match {
       | Some(inputs) -> inputs[index]
-      | None() -> this.parent.getArrayRaw(key)
+      | None() ->
+        if (this.parent.isPurgedTransient()) {
+          this.parent.getArrayOrRecomputeRaw(this.snapshot.readContext(), key)
+        } else {
+          this.parent.getArrayRaw(key)
+        }
       };
       this.lambda(reader, writer, key, values);
       (writes, reused) = this.previous.map(old ->
@@ -246,7 +257,11 @@ class ParallelMapper(
         context.!reads = SortedSet[];
         context.!newDirs = SortedSet[];
         try {
-          inputs = prepare(context, key, parent.getArrayRaw(key));
+          inputs = prepare(
+            context,
+            key,
+            parent.getArrayOrRecomputeRaw(context, key),
+          );
           result = ParallelPreparation(
             inputs,
             context.getReads(),
@@ -307,7 +322,15 @@ class ParallelMapper(
         context.!newDirs = preparedDirs;
         try {
           writer = mutable Writer{};
-          if (!recover(context, writer, key, parent.getArrayRaw(key), ex)) {
+          if (
+            !recover(
+              context,
+              writer,
+              key,
+              parent.getArrayOrRecomputeRaw(context, key),
+              ex,
+            )
+          ) {
             throw ex
           };
           recovered = ParallelRowResult(writer.writes, SortedSet[]);
@@ -389,9 +412,11 @@ class ParallelReplayMapper(
       context.addFilteredDep(filter.path, filter.project, filter.value)
     };
     for (path in result.reads) {
-      // Match Handle.getArray: track both directory replacement and row writes.
-      dir = context.getEagerDir(path.dirName);
-      _ = dir.getArray(context, path.baseName);
+      // Match Handle.getArray: track both directory replacement and row writes
+      // without redundantly recomputing purged transient values on the main
+      // thread.
+      context.addRead(Path::dirTag(path.dirName));
+      context.addRead(path);
     };
     writer.!writes = result.writes;
   }

@@ -14,6 +14,7 @@ CFILES=\
 	context_sync.c \
 	copy.c \
 	free.c \
+	gc_heap.c \
 	hash.c \
 	hashtable.c \
 	intern.c \

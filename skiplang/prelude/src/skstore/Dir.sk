@@ -4,6 +4,21 @@
 
 module SKStore;
 
+// Per-directory value retention policy. Switching an existing EagerDir or
+// LazyDir between DSPersisted / DSTransient / DSTransientHashed requires
+// changing a single option with zero handle-type or graph refactoring.
+base class DirStorage uses Equality, Show {
+  children =
+  | DSPersisted()
+  | DSTransient()
+  | DSTransientHashed()
+
+  fun toString(): String
+  | DSPersisted() -> "DSPersisted"
+  | DSTransient() -> "DSTransient"
+  | DSTransientHashed() -> "DSTransientHashed"
+}
+
 base class Dir protected {timeStack: TimeStack, dirName: DirName} {
   /**
    * Returns the directory name
