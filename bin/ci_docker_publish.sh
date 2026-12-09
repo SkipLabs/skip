@@ -6,7 +6,7 @@
 #
 # Usage:
 #   bin/ci_docker_publish.sh build-arch <arch> <platform> <meta_out_json>
-#   bin/ci_docker_publish.sh merge <meta_dir>
+#   bin/ci_docker_publish.sh merge [--expected-platforms N] <meta_dir>
 
 set -euo pipefail
 
@@ -16,23 +16,26 @@ cmd_build_arch() {
     exit 2
   fi
   local arch="$1" platform="$2" meta_out="$3"
-  local raw_meta expected count
+  local raw_meta bake_plan expected count
   raw_meta=$(mktemp)
-  trap 'rm -f "$raw_meta"' RETURN
+  trap 'echo "=== Disk space after build ($arch) ==="; df -h / || true; rm -f "$raw_meta"' RETURN
 
   # Each runner pushes by digest, which needs a name with no tag, so replace
   # each target's `skiplabs/foo:latest` with a bare repository. Derived from
   # the bake "ci" group rather than listed here, so this script cannot
   # disagree with docker-bake.hcl about what we publish.
+  bake_plan=$(docker buildx bake -f docker-bake.hcl --print ci)
+  expected=$(jq '.group.ci.targets | length' <<< "$bake_plan")
   mapfile -t tag_sets < <(
-    docker buildx bake -f docker-bake.hcl --print ci |
-      jq -r '.group.ci.targets[] as $t
-             | .target[$t].tags[0]
-             | sub(":.*$"; "")
-             | "\($t).tags=docker.io/\(.)"'
+    jq -r '.group.ci.targets[] as $t
+           | .target[$t].tags[0]
+           | sub(":.*$"; "")
+           | "\($t).tags=docker.io/\(.)"' <<< "$bake_plan"
   )
-  expected=$(docker buildx bake -f docker-bake.hcl --print ci |
-    jq '.group.ci.targets | length')
+  if [ "${#tag_sets[@]}" -ne "$expected" ] || [ "$expected" -eq 0 ]; then
+    echo "ERROR: resolved ${#tag_sets[@]} tag override(s), expected $expected" >&2
+    exit 1
+  fi
 
   echo "=== Disk space before build ($arch) ==="
   df -h /
@@ -52,9 +55,6 @@ cmd_build_arch() {
   done
 
   docker buildx bake "${bake_args[@]}" ci
-
-  echo "=== Disk space after build ($arch) ==="
-  df -h /
 
   mkdir -p "$(dirname "$meta_out")"
   # Two things in the metadata are not pushed images and must not be counted:
@@ -76,8 +76,25 @@ cmd_build_arch() {
 }
 
 cmd_merge() {
+  local expected_platforms=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --expected-platforms)
+        [ "$#" -ge 2 ] || { echo "usage: $0 merge [--expected-platforms N] <meta_dir>" >&2; exit 2; }
+        expected_platforms="$2"
+        shift 2
+        ;;
+      -*)
+        echo "usage: $0 merge [--expected-platforms N] <meta_dir>" >&2
+        exit 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
   if [ "$#" -ne 1 ]; then
-    echo "usage: $0 merge <meta_dir>" >&2
+    echo "usage: $0 merge [--expected-platforms N] <meta_dir>" >&2
     exit 2
   fi
   local meta_dir="$1"
@@ -90,6 +107,10 @@ cmd_merge() {
   local platforms=${#files[@]}
   if [ "$platforms" -eq 0 ]; then
     echo "ERROR: no build metadata JSON files found in $meta_dir" >&2
+    exit 1
+  fi
+  if [ -n "$expected_platforms" ] && [ "$platforms" -ne "$expected_platforms" ]; then
+    echo "ERROR: found $platforms build metadata file(s) in $meta_dir, expected $expected_platforms" >&2
     exit 1
   fi
 

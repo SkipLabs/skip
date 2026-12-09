@@ -419,16 +419,33 @@ def test_buildkite_render_all_features() -> None:
                     "/"
                 ), f"{key}: absolute artifact_path {ap}"
         # native-addon-unreleased runs inside skiplabs/skip:latest on docker queue
+        # and captures _ci_root before cd so EXIT cleanup removes repo-root dirs
         assert by_key["native-addon-unreleased"]["agents"] == {"queue": "dk-lg"}
         assert "docker run --rm" in by_key["native-addon-unreleased"]["command"]
+        assert '_ci_root="$PWD"' in by_key["native-addon-unreleased"]["command"]
+        assert (
+            '"$_ci_root/build"' in by_key["native-addon-unreleased"]["command"]
+        )
         assert (
             "mirror.example/hub/skiplabs/skip:latest"
             in by_key["native-addon-unreleased"]["command"]
         )
-        # docker-publish queues
+        # docker-publish queues, isolated DOCKER_CONFIG, and valid artifact download
         assert by_key["docker-publish-amd64"]["agents"] == {"queue": "dk-lg"}
         assert by_key["docker-publish-arm64"]["agents"] == {"queue": "dk-arm"}
         assert by_key["docker-publish-merge"]["agents"] == {"queue": "dk-sm"}
+        for pub_key in (
+            "docker-publish-amd64",
+            "docker-publish-arm64",
+            "docker-publish-merge",
+        ):
+            assert "DOCKER_CONFIG=$(mktemp -d)" in by_key[pub_key]["command"]
+            assert "docker logout" in by_key[pub_key]["command"]
+        assert "--flat" not in by_key["docker-publish-merge"]["command"]
+        assert (
+            ".buildkite-artifacts/docker-meta"
+            in by_key["docker-publish-merge"]["command"]
+        )
         # sync-to-upstream carries concurrency & secret
         assert by_key["sync-to-upstream"]["secrets"] == ["UPSTREAM_SYNC_TOKEN"]
         assert (

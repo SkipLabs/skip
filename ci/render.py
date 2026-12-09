@@ -769,8 +769,8 @@ def _bk_job_step(
         cleanup_paths = job.get("docker_cleanup_paths", [])
         trap_line = ""
         if cleanup_paths:
-            rm_targets = " ".join(f'"$PWD/{p}"' for p in cleanup_paths)
-            trap_line = f"trap 'rm -rf {rm_targets}' EXIT\n"
+            rm_targets = " ".join(f'"$_ci_root/{p}"' for p in cleanup_paths)
+            trap_line = '_ci_root="$PWD"\n' f"trap 'rm -rf {rm_targets}' EXIT\n"
         wrapped = f"set -euo pipefail\n{trap_line}{inner_body}"
         cmd_lines.append(
             f"docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "

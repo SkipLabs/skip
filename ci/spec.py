@@ -613,6 +613,9 @@ NAMED_PIPELINES = {
                 ],
                 "command": (
                     "git submodule update --init --recursive --depth=1\n"
+                    "DOCKER_CONFIG=$(mktemp -d)\n"
+                    "export DOCKER_CONFIG\n"
+                    "trap 'docker logout >/dev/null 2>&1 || true; rm -rf \"$DOCKER_CONFIG\"' EXIT\n"
                     'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
                     "./bin/ci_docker_publish.sh build-arch amd64 linux/amd64 "
                     ".buildkite-artifacts/docker-meta/amd64.json"
@@ -632,6 +635,9 @@ NAMED_PIPELINES = {
                 ],
                 "command": (
                     "git submodule update --init --recursive --depth=1\n"
+                    "DOCKER_CONFIG=$(mktemp -d)\n"
+                    "export DOCKER_CONFIG\n"
+                    "trap 'docker logout >/dev/null 2>&1 || true; rm -rf \"$DOCKER_CONFIG\"' EXIT\n"
                     'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
                     "./bin/ci_docker_publish.sh build-arch arm64 linux/arm64 "
                     ".buildkite-artifacts/docker-meta/arm64.json"
@@ -652,11 +658,15 @@ NAMED_PIPELINES = {
                 "concurrency_group": "skip/docker-publish-merge",
                 "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
                 "command": (
-                    "mkdir -p /tmp/docker-meta\n"
+                    "meta_root=$(mktemp -d)\n"
+                    "DOCKER_CONFIG=$(mktemp -d)\n"
+                    "export DOCKER_CONFIG\n"
+                    'trap \'docker logout >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG" "$meta_root"\' EXIT\n'
                     'buildkite-agent artifact download ".buildkite-artifacts/docker-meta/*.json" '
-                    "/tmp/docker-meta/ --flat\n"
+                    '"$meta_root/"\n'
                     'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
-                    "./bin/ci_docker_publish.sh merge /tmp/docker-meta"
+                    "./bin/ci_docker_publish.sh merge --expected-platforms 2 "
+                    '"$meta_root/.buildkite-artifacts/docker-meta"'
                 ),
             },
         ],
