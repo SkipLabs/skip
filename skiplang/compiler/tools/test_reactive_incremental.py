@@ -933,6 +933,180 @@ class ReactiveIncrementalTests(unittest.TestCase):
         self.assertNotIn("Api.Item::score", vtables_v4)
         self.assertNotIn("Api.Gadget::score", vtables_v4)
 
+    def test_open_base_removal_and_generic_is_as_match_invalidation(self):
+        # Exercises incremental invalidation for:
+        # 1. `#forEachConcreteChild` on an `open base class` when subclasses in
+        #    another file are removed and replaced,
+        # 2. generic `is` / `as` (including `InvalidCast`) / `match` patterns
+        #    as type-switch targets are added and removed,
+        # while keeping an unrelated unit's `.o` untouched.
+        flags = ["-O0", "--verify"]
+        untouched = self.write("untouched.sk", 'fun tag(): String { "ok" }\n')
+        base = self.write(
+            "base.sk",
+            (
+                "open base class Plugin {\n"
+                "  static fun label(): String;\n"
+                "}\n"
+                "class CoreA() extends Plugin {\n"
+                '  static fun label(): String { "A" }\n'
+                "}\n"
+                "base class AnyBox\n"
+                "class Wrap<+T>(v: T) extends AnyBox\n"
+            ),
+        )
+        ext = self.write(
+            "ext.sk",
+            (
+                "class ExtB() extends Plugin {\n"
+                '  static fun label(): String { "B" }\n'
+                "}\n"
+                "class ExtC() extends Plugin {\n"
+                '  static fun label(): String { "C" }\n'
+                "}\n"
+            ),
+        )
+        main = self.write(
+            "main.sk",
+            (
+                "macro fun plugins(): String {\n"
+                "  out = mutable Vector<String>[];\n"
+                "  #forEachConcreteChild(Plugin, #P) {\n"
+                "    out.push(#P::label())\n"
+                "  };\n"
+                '  out.sorted().join(",")\n'
+                "}\n"
+                "fun inspectBox(b: AnyBox): String {\n"
+                "  isInt = b is Wrap<Int> _;\n"
+                "  castRes = try {\n"
+                '    "asInt:" + (b as Wrap<Int> _).v.toString()\n'
+                "  } catch {\n"
+                '  | InvalidCast _ -> "noInt"\n'
+                "  | exn -> throw exn\n"
+                "  };\n"
+                "  matched = b match {\n"
+                '  | Wrap<Int>(n) -> "mInt:" + n.toString()\n'
+                '  | Wrap<String>(s) -> "mStr:" + s\n'
+                '  | _ -> "mOther"\n'
+                "  };\n"
+                "  `${isInt}/${castRes}/${matched}`\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                '  xs = Array<AnyBox>[(Wrap(7) : AnyBox), Wrap("hi"), Wrap(true)];\n'
+                '  res = xs.map(inspectBox).join(";");\n'
+                "  print_raw(`${tag()}|${plugins()}|${res}`)\n"
+                "}\n"
+            ),
+        )
+        files = [untouched, base, ext, main]
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "ok|A,B,C|true/asInt:7/mInt:7;false/noInt/mStr:hi;false/noInt/mOther",
+        )
+        untouched_before = self.snapshot_obj_mtimes("untouched*.o")
+
+        # Remove ExtC from `ext.sk` and add Wrap<Bool> to `is`/`as`/`match`.
+        self.write(
+            "ext.sk",
+            (
+                "class ExtB() extends Plugin {\n"
+                '  static fun label(): String { "B" }\n'
+                "}\n"
+            ),
+        )
+        self.write(
+            "main.sk",
+            (
+                "macro fun plugins(): String {\n"
+                "  out = mutable Vector<String>[];\n"
+                "  #forEachConcreteChild(Plugin, #P) {\n"
+                "    out.push(#P::label())\n"
+                "  };\n"
+                '  out.sorted().join(",")\n'
+                "}\n"
+                "fun inspectBox(b: AnyBox): String {\n"
+                "  isBool = b is Wrap<Bool> _;\n"
+                "  castRes = try {\n"
+                '    "asBool:" + (b as Wrap<Bool> _).v.toString()\n'
+                "  } catch {\n"
+                '  | InvalidCast _ -> "noBool"\n'
+                "  | exn -> throw exn\n"
+                "  };\n"
+                "  matched = b match {\n"
+                '  | Wrap<Int>(n) -> "mInt:" + n.toString()\n'
+                '  | Wrap<String>(s) -> "mStr:" + s\n'
+                '  | Wrap<Bool>(f) -> "mBool:" + f.toString()\n'
+                '  | _ -> "mOther"\n'
+                "  };\n"
+                "  `${isBool}/${castRes}/${matched}`\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                '  xs = Array<AnyBox>[(Wrap(7) : AnyBox), Wrap("hi"), Wrap(true)];\n'
+                '  res = xs.map(inspectBox).join(";");\n'
+                "  print_raw(`${tag()}|${plugins()}|${res}`)\n"
+                "}\n"
+            ),
+        )
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "ok|A,B|false/noBool/mInt:7;false/noBool/mStr:hi;true/asBool:true/mBool:true",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+
+        # Replace ExtB with ExtD and drop Wrap<Int> from `match`.
+        self.write(
+            "ext.sk",
+            (
+                "class ExtD() extends Plugin {\n"
+                '  static fun label(): String { "D" }\n'
+                "}\n"
+            ),
+        )
+        self.write(
+            "main.sk",
+            (
+                "macro fun plugins(): String {\n"
+                "  out = mutable Vector<String>[];\n"
+                "  #forEachConcreteChild(Plugin, #P) {\n"
+                "    out.push(#P::label())\n"
+                "  };\n"
+                '  out.sorted().join(",")\n'
+                "}\n"
+                "fun inspectBox(b: AnyBox): String {\n"
+                "  isStr = b is Wrap<String> _;\n"
+                "  castRes = try {\n"
+                '    "asStr:" + (b as Wrap<String> _).v\n'
+                "  } catch {\n"
+                '  | InvalidCast _ -> "noStr"\n'
+                "  | exn -> throw exn\n"
+                "  };\n"
+                "  matched = b match {\n"
+                '  | Wrap<String>(s) -> "mStr:" + s\n'
+                '  | Wrap<Bool>(f) -> "mBool:" + f.toString()\n'
+                '  | _ -> "mOther"\n'
+                "  };\n"
+                "  `${isStr}/${castRes}/${matched}`\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                '  xs = Array<AnyBox>[(Wrap(7) : AnyBox), Wrap("hi"), Wrap(true)];\n'
+                '  res = xs.map(inspectBox).join(";");\n'
+                "  print_raw(`${tag()}|${plugins()}|${res}`)\n"
+                "}\n"
+            ),
+        )
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "ok|A,D|false/noStr/mOther;true/asStr:hi/mStr:hi;false/noStr/mBool:true",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
