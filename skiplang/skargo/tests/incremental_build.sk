@@ -558,6 +558,51 @@ fun test_one_shot_test(): void {
   T.expectTrue(res.stdout.contains("test_answer"), res.stdout)
 }
 
+@test
+fun test_one_shot_run(): void {
+  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  | Some(executable) -> executable
+  | None() ->
+    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
+    Environ.current_exe()
+  };
+  root = Path.join(kManifestDir, "target/it-one-shot-run");
+  T.expectTrue(
+    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
+  );
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  write_file(
+    root + "/Skargo.toml",
+    `[package]\nname = "one-shot-run-probe"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n[[bin]]\nname = "probe"\nmain = "OneShotRunProbe.main"\n`,
+  );
+  write_file(
+    root + "/src/lib.sk",
+    "module OneShotRunProbe; untracked fun main(): void { it = Environ.args(); _ = it.next(); print_raw(it.collect(Array).join(\",\")) } module end;\n",
+  );
+  res = System.popen{
+    args => Array[
+      skargo,
+      "run",
+      "-v",
+      "--manifest-path",
+      root + "/Skargo.toml",
+      "--release",
+      "--one-shot",
+      "--",
+      "alpha",
+      "beta",
+    ],
+    env => Map["SKARGO_BIN" => "skargo"],
+  }.fromSuccess();
+  T.expectTrue(res.success(), res.stderr);
+  T.expectTrue(res.stderr.contains("--one-shot"), res.stderr);
+  T.expectTrue(res.stderr.contains("--no-incremental-backend"), res.stderr);
+  T.expectTrue(res.stderr.contains("--split-support-module"), res.stderr);
+  T.expectTrue(!res.stderr.contains("--init "), res.stderr);
+  T.expectTrue(!res.stderr.contains("--data "), res.stderr);
+  T.expectEq(res.stdout, "alpha,beta")
+}
+
 // One-shot builds bypass `state.db`, so they must use a disjoint artifact hash
 // from incremental builds: editing + building with `--one-shot` and reverting
 // must not leave a stale one-shot binary or clobber incremental `link-args`,
