@@ -1,18 +1,27 @@
-fun main(): void {
-  git_hash = System.subprocess(
-    Array["git", "rev-parse", "--short", "HEAD"],
-  ) match {
-  | Success(p) -> p.stdout
-  | Failure(err) ->
-    print_string(`Error getting git commit hash: ${err}`);
+fun runTool(args: Array<String>): String {
+  System.subprocess(args) match {
+  | Success(p) if (p.success()) -> p.stdout.trim()
+  | Success(p) ->
+    print_string(`Command ${args.join(" ")} failed: ${p.stderr}`);
     skipExit(1)
-  };
+  | Failure(err) ->
+    print_string(`Error running ${args.join(" ")}: ${err}`);
+    skipExit(1)
+  }
+}
+
+fun main(): void {
+  git_hash = runTool(Array["git", "rev-parse", "--short", "HEAD"]);
   print_string(`skargo:skc-env=GIT_COMMIT_HASH=${git_hash}`);
-  // Re-stamp GIT_COMMIT_HASH whenever the compiler's own sources change, but
-  // not on unrelated commits: the build-script fingerprint watches exactly
-  // the files listed here, so a docs-only commit does not rebuild the
-  // compiler, while a src/ change re-runs this script and takes the current
-  // HEAD hash into account (#1431).
-  srcs = FileSystem.readFilesRecursive("src", f -> f.endsWith(".sk"));
-  srcs.each(f -> print_string(`skargo:rerun-if-changed=${f}`));
+  // Re-stamp GIT_COMMIT_HASH and SKC_SRC_HASH whenever the compiler's own
+  // sources or transitive dependencies (prelude, runtime, cli, arparser)
+  // change, but not on unrelated commits (#1431).
+  src_hash = runTool(Array["sh", "tools/compiler_inputs.sh", "--hash"]);
+  print_string(`skargo:skc-env=SKC_SRC_HASH=${src_hash}`);
+  inputs = runTool(Array["sh", "tools/compiler_inputs.sh", "--list"]).split(
+    "\n",
+  );
+  inputs.each(f ->
+    if (!f.isEmpty()) print_string(`skargo:rerun-if-changed=${f}`)
+  );
 }
