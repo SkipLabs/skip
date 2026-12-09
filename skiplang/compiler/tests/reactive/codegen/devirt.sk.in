@@ -42,6 +42,14 @@ fun legsOf(a: Animal): Int {
   a.legs()
 }
 
+// Locally constructed receiver of a multi-child base class: devirtualized even
+// though both Dog and Bird are live.
+@no_inline
+fun localDog(): Int {
+  a: Animal = Dog();
+  a.legs()
+}
+
 // A single closure of this type in the program: the call is direct.
 @no_inline
 fun applyPair(f: Pair -> Int, p: Pair): Int {
@@ -102,7 +110,7 @@ class SpecHolder<K: frozen, V: frozen>() uses Unsafe.Downcastable {
 fun main(): void {
   print_raw(`${applyTwice(x -> x + 1, 5)} ${applyTwice(x -> x * 3, 5)}\n`);
   print_raw(
-    `${areaOf(Square(3))} ${legsOf(Dog()) + legsOf(Bird())} ${applyPair(
+    `${areaOf(Square(3))} ${legsOf(Dog()) + legsOf(Bird())} ${localDog()} ${applyPair(
       p -> p.a + p.b,
       Pair(1, 2),
     )} ${sumSeq(Array[1, 2, 3, 4])}\n`,

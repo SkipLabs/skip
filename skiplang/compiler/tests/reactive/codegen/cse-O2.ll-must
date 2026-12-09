@@ -1,6 +1,9 @@
 # One extended regexp per line, matched against the LLVM of cse at -O2
 # (run.sh); "= N " prefixed: exactly N LLVM lines match. checkedSquare:
-# once in twice, once in branch, twice in sides.
-= 4 call .*@"sk\.checkedSquare"\(
+# once in twice, once in branch, twice in sides, once in constArgTwice.
+= 5 call .*@"sk\.checkedSquare"\(
+in sk.constArgTwice: = 1 call .*@"sk\.checkedSquare"\(
 = 2 call .*@"sk\.noisy"\(
 = 2 call .*@"sk\.bump"\(
+in sk.untrackedTwice: = 2 call .*@"sk\.untrackedRead"\(
+in sk.constTableTwice: = 1 @"sk\.constinit\.kCseTable"

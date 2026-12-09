@@ -85,11 +85,45 @@ fun twoPairs(x: Int): (Pair, Pair) {
   (Pair(x, x + 1), Pair(x + 2, x + 3))
 }
 
+class WrapPair(tag: Int, p: Pair)
+
+// Nested non-escaping objects: both outer and inner go on the stack.
+@no_inline
+fun nestedLocal(x: Int): Int {
+  w = WrapPair(1, Pair(x, x + 1));
+  w.tag + w.p.a + w.p.b
+}
+
+// Transitive escape: returning the outer wrapper forces the inner Pair onto the heap too.
+@no_inline
+fun nestedEscapes(x: Int): WrapPair {
+  WrapPair(1, Pair(x, x + 1))
+}
+
+base class EscShape {
+  children =
+  | EscCircle(r: Int)
+  | EscSquare(s: Int)
+}
+
+// TypeSwitch reads the object vtable, so both allocations must stay on the heap.
+@no_inline
+fun switchedLocal(cond: Bool, x: Int): Int {
+  s: EscShape = if (cond) EscCircle(x) else EscSquare(x);
+  s match {
+  | EscCircle(r) -> r * 3
+  | EscSquare(a) -> a * a
+  }
+}
+
 fun main(): void {
   (p1, p2) = twoPairs(10);
+  w = nestedEscapes(4);
   print_raw(
     `${sumTo(10)} ${applyTwice(3)} ${local(4)} ${made(5).a} ${passed(
       6,
-    )} ${chain(5)} ${emptyStatics()} ${p1.a + p2.b}\n`,
+    )} ${chain(5)} ${emptyStatics()} ${p1.a + p2.b} ${nestedLocal(4)} ${
+      w.p.a + w.p.b
+    } ${switchedLocal(true, 5)} ${switchedLocal(false, 5)}\n`,
   )
 }

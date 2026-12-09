@@ -1,0 +1,10 @@
+# Effect analysis invariants at -O2 (src/reactive/Effects.sk):
+# - nounwind callees inside @gc regions stay plain `call` (no `invoke` unwind edge)
+# - throwing callees inside @gc regions emit `invoke ... unwind`
+# - code after a `noreturn` call is pruned
+# - virtual calls whose implementations are all nounwind are nounwind
+in sk.gcCallsPure: = 0 invoke 
+in sk.gcCallsPure: = 1 call i64 @"sk\.pure"\(
+in sk.gcCallsThrowing: = 1 invoke i64 @"sk\.fail"\(
+in sk.checkedDeadTail: = 0 @"sk\.print_raw"
+^define .*@"sk\.runPureOp"\(.* nounwind uwtable
