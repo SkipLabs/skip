@@ -453,15 +453,12 @@ fun class_const_(
 // but it is a multi-step process
 // This optimization can lead to unsound behavior if combined with lower bounds
 // on generics. And there are possibly other holes around contravariance
-fun method_is_copydown(
+fun method_allows_copydown_omission(
   context: mutable SKStore.Context,
-  name: N.Name,
   met: N.Method_def,
 ): Bool {
-  // inherited...
-  name != met.source &&
-    // ...and not abstract
-    !(met.body is N.Abstract()) &&
+  // not abstract
+  !(met.body is N.Abstract()) &&
     // ...and not algebraic
     !met.algebraic &&
     // ...and not static
@@ -471,6 +468,15 @@ fun method_is_copydown(
     // ...and not macro
     met.macro_.isNone() &&
     SkipNaming.copydownSourceAllowsOmission(context, met.source)
+}
+
+fun method_is_copydown(
+  context: mutable SKStore.Context,
+  name: N.Name,
+  met: N.Method_def,
+): Bool {
+  // inherited...
+  name != met.source && method_allows_copydown_omission(context, met)
 }
 
 fun class_def(
@@ -1267,10 +1273,14 @@ fun method_def_(
       )
     }
   };
+  is_final =
+    met.overridable_.isNone() &&
+    method_allows_copydown_omission(context, met);
   TAst.Method_def{
     visibility,
     annotations,
     overridable_,
+    is_final,
     async_,
     native_,
     untracked_,

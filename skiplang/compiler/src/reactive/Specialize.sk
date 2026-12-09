@@ -200,6 +200,20 @@ fun computeResolved(
         );
         gclass = converter.getGClass(context, recv.generic, FileRange.builtin);
         recvId = ReactiveTypes.classIdentity(recv);
+        isFinalBase =
+          !gclass.kind.isFinal() &&
+          ReactiveTypes.isMethodFinal(context, converter, recv, method);
+        finalBaseTarget = if (isFinalBase) {
+          hierarchy.methodInstance(
+            context,
+            recv,
+            method,
+            effectiveSource,
+            concreteTargs,
+          )
+        } else {
+          None()
+        };
         out.push(
           ZMethod(
             ReactiveHierarchy.TypeKey::create(recv),
@@ -224,6 +238,8 @@ fun computeResolved(
               concreteTargs,
               instance,
               expectedReturns,
+              isFinalBase,
+              finalBaseTarget,
             ),
             recvId + "::" + method + ReactiveModel.typesToString(concreteTargs),
           ),
@@ -321,6 +337,11 @@ class VirtualCall(
   from: ReactiveModel.Instance,
   // Expected scalar return shape at the call site.
   expectedReturns: Array<ReactiveIR.Scalar>,
+  // True when `method` is a final concrete method on a KBase receiver:
+  // specialize `finalTarget` only once a concrete subtype of `receiver` is
+  // live, without emitting vtable entries on concrete subclasses.
+  isFinalBase: Bool = false,
+  finalTarget: ?ReactiveModel.Instance = None(),
 )
 
 // Minimum obstack growth before collecting during the cold build of the
@@ -394,6 +415,16 @@ base class SpecNodeKey extends SKStore.Key {
     for (s in call.expectedReturns) {
       !h = (h, s.toString().hash()).hash()
     };
+    if (call.isFinalBase) {
+      !h = (h, 1).hash();
+      call.finalTarget.each(ft ->
+        !h = (
+          h,
+          ft.toString().hash(),
+          ReactiveModel.literalInstanceHash(ft),
+        ).hash()
+      )
+    };
     RNodeVirtual(call, callKey, h)
   }
 
@@ -445,6 +476,7 @@ class JoinDispatchFile(
   target: ?ReactiveModel.Instance,
   callKey: String,
   expectedReturns: Array<ReactiveIR.Scalar>,
+  isFinalBase: Bool = false,
 ) extends SKStore.File {
   static fun castFile(f: SKStore.File): JoinDispatchFile {
     f match {
@@ -735,15 +767,19 @@ private fun joinClassAndVirtual(
     if (!isSubtypeCached(context, converter, hierarchy, live, call.receiver)) {
       return SKStore.FixpointJoinResult(Array[], Array[])
     };
-    targetOpt = lookupMethodCached(
-      context,
-      converter,
-      hierarchy,
-      live,
-      call.method,
-      call.source,
-      call.targs,
-    );
+    targetOpt = if (call.isFinalBase) {
+      call.finalTarget
+    } else {
+      lookupMethodCached(
+        context,
+        converter,
+        hierarchy,
+        live,
+        call.method,
+        call.source,
+        call.targs,
+      )
+    };
     selector = ReactiveModel.selector(
       call.method,
       call.targs.map(t -> t.toString()),
@@ -761,6 +797,7 @@ private fun joinClassAndVirtual(
           targetOpt,
           callKey,
           call.expectedReturns,
+          call.isFinalBase,
         ),
       ],
     )
@@ -788,13 +825,17 @@ private fun joinClassAndVirtualBatch(
     | (RNodeClass(live, liveId, _), RNodeVirtual(call, callKey, _)) ->
       if (liveId == call.receiverId) continue;
       if (!subtyping.isSubtype(context, live, call.receiver)) continue;
-      targetOpt = subtyping.methodInstance(
-        context,
-        live,
-        call.method,
-        call.source,
-        call.targs,
-      );
+      targetOpt = if (call.isFinalBase) {
+        call.finalTarget
+      } else {
+        subtyping.methodInstance(
+          context,
+          live,
+          call.method,
+          call.source,
+          call.targs,
+        )
+      };
       selector = ReactiveModel.selector(
         call.method,
         call.targs.map(t -> t.toString()),
@@ -815,6 +856,7 @@ private fun joinClassAndVirtualBatch(
                 targetOpt,
                 callKey,
                 call.expectedReturns,
+                call.isFinalBase,
               ),
             ],
           ),
@@ -931,7 +973,9 @@ fun graph(
     // entries of one class: `append`, not `set`.
     (_context, writer, _key, values) ~>
       for (jd in values) {
-        if (jd.target.isSome()) writer.append(SKStore.SID(jd.cls), jd)
+        if (!jd.isFinalBase && jd.target.isSome()) {
+          writer.append(SKStore.SID(jd.cls), jd)
+        }
       }
     ,
   );

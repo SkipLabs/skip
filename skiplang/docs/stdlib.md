@@ -109,9 +109,10 @@ value class Point(x: Int, y: Int) uses Orderable, Hashable, Show {
 ### `Iterator<+T>` & `Sequence<+T>`
 
 - **`mutable base class Iterator<+T>`**:
-  - Core: `next(): ?T`, `sizeHint(): ?Int`, `collect(Concrete<C>)`, `toArray(): Array<T>`.
+  - Core: `next(): ?T` (abstract), `sizeHint(): ?Int`, `collect(Concrete<C>)`, `toArray(): Array<T>`.
   - Lazy combinators: `map`, `flatMap`, `flatten`, `concat`, `filter`, `filterNone`, `filterMap`, `unique`, `zip`, `zipLongest`, `zipWith`, `zipSorted`, `zipSortedBy`, `drop`, `dropWhile`, `take`, `takeWhile`, `enumerated()`.
   - Consumers: `each`, `eachWithIndex`, `find`, `findMap`, `all`, `any`, `reduce(f, init)`, `min{default}`.
+  - Subclasses implement `next()` and may only override `sizeHint`, `toArray`, `drop`, and `take`; all other combinators and consumers are final so calls on `mutable Iterator<T>` devirtualize directly.
 - **`mutable base class Sequence<+T> uses IntoIterator<T>`**:
   - Provides `size()`, `isEmpty()`, `values()`, `collect(C)`, `toArray()`, `map`, `mapWithIndex`, `mapAcc`, `flatMap`, `filter`, `filterNone`, `zip`, `zipWith`, `unzip`, `reversed`, `sorted`, `sortedBy`, `isSorted`, `find`, `findMap`, `findIndex`, `all`, `any`, `reduce`, `sumInt`, `sumFloat`, `min`, `minBy`, `max`, `maxBy`, `join`, `first`.
 

@@ -2846,12 +2846,18 @@ class Converter private (
       };
       timap.chill()
     };
+    isCppVirtual = annotationsContainParam(
+      in_.annotations,
+      "@cpp_virtual",
+      pos,
+    ).isSome();
     (
       name,
       GMethodDef{
         function => methodFunction.map(lazy ~> ((_, _) ~> lazy)),
         tparams => methodTparams,
         tparamInherit,
+        isFinal => in_.is_final && methodFunction.isSome() && !isCppVirtual,
         pos,
       },
     )

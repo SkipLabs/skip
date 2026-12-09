@@ -446,6 +446,11 @@ fun emitCallInstr(
       rawTargs,
     );
     gclass = b.converter.getGClass(b.context, recv.generic, FileRange.builtin);
+    callKey =
+      ReactiveTypes.classIdentity(recv) +
+      "::" +
+      method +
+      ReactiveModel.typesToString(concreteTargs);
     (callee, targetOpt) = if (gclass.kind.isFinal()) {
       ReactiveTypes.methodInstance(
         b.context,
@@ -466,18 +471,27 @@ fun emitCallInstr(
         );
         return void
       }
+    } else if (
+      ReactiveTypes.isMethodFinal(b.context, b.converter, recv, method)
+    ) {
+      // Final method on a KBase receiver: devirtualized directly to the host
+      // once at least one concrete subtype of `recv` is live; otherwise the
+      // receiver cannot exist at runtime.
+      b.devirtualized.maybeGet(b.context, SKStore.SID(callKey)) match {
+      | Some(d) -> (IR.Direct(IR.FunId::fromInstance(d.target)), Some(d.target))
+      | None() ->
+        b.set(
+          call,
+          b.unreachable(
+            `Final method ${method} called on uninhabited base class ${recv}`,
+          ),
+        );
+        return void
+      }
     } else {
       // A single implementation among the live classes: a direct call,
       // as the existing optimizer does (the call key of the traversal).
-      b.devirtualized.maybeGet(
-        b.context,
-        SKStore.SID(
-          ReactiveTypes.classIdentity(recv) +
-            "::" +
-            method +
-            ReactiveModel.typesToString(concreteTargs),
-        ),
-      ) match {
+      b.devirtualized.maybeGet(b.context, SKStore.SID(callKey)) match {
       | Some(d) -> (IR.Direct(IR.FunId::fromInstance(d.target)), Some(d.target))
       | None() ->
         (IR.Virtual(method, concreteTargs.map(t -> t.toString())), None())
