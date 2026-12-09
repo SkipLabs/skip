@@ -4476,6 +4476,42 @@ fun instantiate_object_with_targs(
  * For example, P<T> with C extends P<Int>, C2 extends P<String> and we want
  * the children for P<Int> we get {C}
  */
+const kOpenWitnessPrefix: String = "<open>:";
+
+fun is_open_witness(name: String): Bool {
+  name.startsWith(kOpenWitnessPrefix)
+}
+
+fun open_witness_name(baseName: String): String {
+  kOpenWitnessPrefix + baseName
+}
+
+fun is_open_base_class(cd: N.Class_def): Bool {
+  (cd.kind is Ast.KBase()) && cd.open_.isSome()
+}
+
+fun open_witnesses_of_base(
+  context: mutable SKStore.Context,
+  cd: N.Class_def,
+): SSet {
+  res = if (is_open_base_class(cd)) {
+    SSet[open_witness_name(cd.name.i1)]
+  } else {
+    SSet[]
+  };
+  cd.children_.reduce(
+    (acc, childName) -> {
+      childCd = SkipNaming.getClass(context, (cd.name.i0, childName));
+      if (is_open_base_class(childCd)) {
+        acc.set(open_witness_name(childName))
+      } else {
+        acc
+      }
+    },
+    res,
+  )
+}
+
 fun build_match_class_set(
   context: mutable SKStore.Context,
   next_id: () -> Int,
@@ -4487,7 +4523,8 @@ fun build_match_class_set(
     cd.kind match {
     | Ast.KTrait() -> SSet[]
     | Ast.KClass() -> SSet[cd.name.i1]
-    | Ast.KBase() -> cd.concrete_children
+    | Ast.KBase() ->
+      cd.concrete_children.union(open_witnesses_of_base(context, cd))
     }
   };
   unfolded_ty = Types.unfold_type(acc.subst, ty);
@@ -4502,7 +4539,9 @@ fun build_match_class_set(
     cd = SkipNaming.getClass(context, n);
     // if the parent has no type arguments. ALL children must be valid
     if (tyl.isEmpty()) {
-      !known_valid_members = known_valid_members.union(cd.concrete_children);
+      !known_valid_members = known_valid_members
+        .union(cd.concrete_children)
+        .union(open_witnesses_of_base(context, cd));
     };
     tapply_children(cd)
   };
@@ -4591,6 +4630,11 @@ fun valid_child_for_match(
   ty: N.Type_,
   child_name: String,
 ): Bool {
+  actual_name = if (is_open_witness(child_name)) {
+    child_name.stripPrefix(kOpenWitnessPrefix)
+  } else {
+    child_name
+  };
   try {
     !ty = contra_promote(context, env, acc, ty);
     instantiate_pattern_object_exn_only(
@@ -4600,7 +4644,7 @@ fun valid_child_for_match(
       env,
       acc,
       ty,
-      (ty.i0, child_name),
+      (ty.i0, actual_name),
     );
     true
   } catch {

@@ -1,0 +1,147 @@
+module Runtime_OpenBaseClass;
+
+// 1. Closed parent whose ONLY children are 0-child open base classes
+//    (mirrors SKStore's Postponable / UPostponable / FPostponable without Dummy*)
+base class Postponable {
+  fun kind(): String;
+}
+
+open base class UPostponable extends Postponable
+
+open base class FPostponable extends Postponable
+
+fun classifyPostponable(p: Postponable): String {
+  p match {
+  | u @ UPostponable _ -> "u:" + u.kind()
+  | f @ FPostponable _ -> "f:" + f.kind()
+  }
+}
+
+// 2. open base class with 0 children extending a closed base class that DOES
+//    have another concrete child
+base class Root
+open base class EmptyOpen extends Root
+class ConcreteLeaf(v: Int) extends Root
+
+fun matchRoot(r: Root): String {
+  r match {
+  | EmptyOpen _ -> "empty"
+  | ConcreteLeaf(v) -> "leaf:" + v
+  }
+}
+
+// 3. open base class with concrete children (requires fallback arm)
+open base class Plugin {
+  fun name(): String;
+}
+
+class PlugA() extends Plugin {
+  fun name(): String {
+    "A"
+  }
+}
+
+class PlugB() extends Plugin {
+  fun name(): String {
+    "B"
+  }
+}
+
+fun matchPluginWildcard(p: Plugin): String {
+  p match {
+  | PlugA() -> "a"
+  | PlugB() -> "b"
+  | _ -> "other:" + p.name()
+  }
+}
+
+fun matchPluginBase(p: Plugin): String {
+  p match {
+  | PlugA() -> "a"
+  | Plugin _ -> "open:" + p.name()
+  }
+}
+
+// 4. Generic open base class with 0 children
+open base class Hook<-T> {
+  fun run(x: T): Int;
+}
+
+fun optHook(h: ?Hook<Int>): Int {
+  h match {
+  | Some(hk) -> hk.run(1)
+  | None() -> 0
+  }
+}
+
+// 5. Closed parent with an open sub-base that also has concrete grandchildren
+base class Hierarchy
+class HClosed() extends Hierarchy
+open base class HOpenSub extends Hierarchy {
+  fun label(): String;
+}
+class HGrandchild() extends HOpenSub {
+  fun label(): String {
+    "gc"
+  }
+}
+class HGrandchild2() extends HOpenSub {
+  fun label(): String {
+    "gc2"
+  }
+}
+
+fun matchHierarchy(h: Hierarchy): String {
+  h match {
+  | HClosed() -> "closed"
+  | HGrandchild() -> "gc"
+  | sub @ HOpenSub _ -> "open:" + sub.label()
+  }
+}
+
+fun main(): void {
+  // Containers holding 0-child open base classes
+  arrU = Array<UPostponable>[];
+  optF: ?FPostponable = None();
+  optP: ?Postponable = None();
+  resP = optP match {
+  | Some(p) -> classifyPostponable(p)
+  | None() -> "none"
+  };
+
+  leaf: Root = ConcreteLeaf(42);
+  print_string(
+    "empty: " +
+      arrU.size() +
+      "," +
+      optF.isSome() +
+      "," +
+      resP +
+      "," +
+      matchRoot(leaf) +
+      "," +
+      (leaf is EmptyOpen _) +
+      "," +
+      optHook(None()),
+  );
+  print_string(
+    "plugin: " +
+      matchPluginWildcard(PlugA()) +
+      "," +
+      matchPluginWildcard(PlugB()) +
+      "," +
+      matchPluginBase(PlugA()) +
+      "," +
+      matchPluginBase(PlugB()),
+  );
+  print_string(
+    "hier: " +
+      matchHierarchy(HClosed()) +
+      "," +
+      matchHierarchy(HGrandchild()) +
+      "," +
+      matchHierarchy(HGrandchild2()),
+  )
+}
+
+module end;

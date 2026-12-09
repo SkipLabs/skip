@@ -359,18 +359,25 @@ value class ClassSet(private inner: SSet) {
     this.inner.contains(n.i1) ||
       {
         cd = SkipNaming.getClass(context, n);
-        (cd.kind is A.KBase()) && this.containsCd(cd)
+        (cd.kind is A.KBase()) && this.containsCd(context, cd)
       }
   }
 
-  // true iff we contain the given concrete class, or a concrete child of
-  // the given base class
-  fun containsCd(cd: N.Class_def): Bool {
+  // true iff we contain the given concrete class, or a concrete child / open
+  // witness of the given base class
+  fun containsCd(context: mutable SKStore.Context, cd: N.Class_def): Bool {
     cd.kind match {
     | A.KTrait() -> invariant_violation("ICE KTrait pattern")
     | A.KClass() -> this.inner.contains(cd.name.i1)
-    | A.KBase() -> cd.concrete_children.any(this.inner.contains)
+    | A.KBase() ->
+      cd.concrete_children.any(this.inner.contains) ||
+        TUtils.open_witnesses_of_base(context, cd).any(this.inner.contains)
     }
+  }
+
+  fun hasOpenWitness(context: mutable SKStore.Context, cd: N.Class_def): Bool {
+    (cd.kind is A.KBase()) &&
+      TUtils.open_witnesses_of_base(context, cd).any(this.inner.contains)
   }
 
   fun isEmpty(): Bool {
@@ -870,6 +877,14 @@ private fun skel_pattern_of_class(
   pos: FileRange,
   name: String,
 ): TAst.Pattern {
+  if (TUtils.is_open_witness(name)) {
+    baseName = name.stripPrefix(TUtils.kOpenWitnessPrefix);
+    ty = ((pos, N.Tanything()) : TAst.Type_);
+    return (
+      ty,
+      (pos, TAst.Pat_type(TAst.Tid_object((pos, baseName)), ty, None())),
+    )
+  };
   SkipNaming.maybeGetClass(context, name) match {
   | Some(cd) ->
     ty = ((pos, N.Tanything()) : TAst.Type_);
@@ -1621,7 +1636,11 @@ fun concretize_ctors(
       tid = resolve_tid(orig_tid);
       (is_abstract_ty, _) = class_def_of_tid(context, env, orig_tid);
       cd = SkipNaming.getClass(context, tid);
-      if (class_set.containsCd(cd) && cd.kind == A.KBase() && !is_abstract_ty) {
+      if (
+        class_set.containsCd(context, cd) &&
+        cd.kind == A.KBase() &&
+        !is_abstract_ty
+      ) {
         orig_has_targs = orig_tid match {
         | TAst.Tid_object(_, true) -> true
         | _ -> false
@@ -1629,7 +1648,10 @@ fun concretize_ctors(
         valid_children = if (orig_has_targs) {
           cast_class_set = build_class_set(context, next_id, env, castType);
           cast_class_set.validChildren(cd).filter(n ->
-            class_set.containsCd(SkipNaming.getClass(context, (pos, n)))
+            class_set.containsCd(
+              context,
+              SkipNaming.getClass(context, (pos, n)),
+            )
           )
         } else {
           class_set.validChildren(cd)
@@ -1656,11 +1678,20 @@ fun concretize_ctors(
           (acc, elt) -> List.Cons((child_pat(elt), index), acc),
           empty_list,
         );
-        child_pats match {
+        concretized_kids = child_pats match {
         /* In the case where this is a base class without any children */
         | List.Nil() -> List[(ppat, index)]
         /* Recurse all the way down into the children */
         | _ -> concretize_ctors(context, next_id, env, class_set, child_pats)
+        };
+        if (!child_pats.isEmpty() && class_set.hasOpenWitness(context, cd)) {
+          new_ppat = (
+            ty,
+            (pos, TAst.Pat_type(orig_tid, castType, parent_params)),
+          );
+          List.Cons((new_ppat, index), concretized_kids)
+        } else {
+          concretized_kids
         }
       } else {
         expanded_params = expand_no_params(context, pos, orig_tid, params);
@@ -1844,8 +1875,14 @@ fun remove_exhausted(
       cd = SkipNaming.getClass(context, name);
       (new_seen, class_set_contains) = cd.kind match {
       | A.KTrait() -> invariant_violation("ICE KTrait pattern")
-      | A.KClass() -> (SSet[n], class_set.containsCd(cd))
-      | A.KBase() -> (cd.concrete_children, class_set.containsCd(cd))
+      | A.KClass() -> (SSet[n], class_set.containsCd(context, cd))
+      | A.KBase() ->
+        (
+          cd.concrete_children.union(
+            TUtils.open_witnesses_of_base(context, cd),
+          ),
+          class_set.containsCd(context, cd),
+        )
       };
       if (class_set_contains) {
         remove_exhausted(
@@ -2194,7 +2231,7 @@ fun is_rest_pat_useful(
   base_constr = TAstUtils.pattern_of__(ctor);
   possiblyUseful = base_constr match {
   | TAst.Pat_type(TAst.Tid_object(name, has_targs), _, _) ->
-    if (class_set.containsCd(SkipNaming.getClass(context, name))) {
+    if (class_set.containsCd(context, SkipNaming.getClass(context, name))) {
       true
     } else if (has_targs) {
       top_ty = Types.fill_vars(env.typing_acc.subst, ty_pop(curr_ty).i0);
@@ -2206,11 +2243,11 @@ fun is_rest_pat_useful(
   | TAst.Pat_type(TAst.Tid_static(nthis_nconst, nobject), _, _) ->
     nobjectCd = SkipNaming.getClass(context, nobject);
     nobjectCd.kind match {
-    | A.KClass() -> class_set.containsCd(nobjectCd)
+    | A.KClass() -> class_set.containsCd(context, nobjectCd)
     | _ ->
       tid = TAst.Tid_static(nthis_nconst, nobject);
       (is_abstract_ty, cd) = class_def_of_tid(context, env, tid);
-      is_abstract_ty || class_set.containsCd(cd)
+      is_abstract_ty || class_set.containsCd(context, cd)
     }
   | _ -> true
   };

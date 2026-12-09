@@ -382,6 +382,14 @@ fun check_const_private_abstract(con: N.Const_def): void {
 }
 
 fun check_class_rules(cla: N.Class_def): void {
+  cla.open_ match {
+  | Some(pos) if (!(cla.kind is A.KBase())) ->
+    SkipError.error(
+      pos,
+      "The 'open' modifier can only be applied to a base class",
+    )
+  | _ -> void
+  };
   if (
     annotationsContainParam(
       cla.annotations,
@@ -1621,6 +1629,7 @@ fun class_def(
     depth => cd.depth,
     native_ => cd.native_,
     kind => cd.kind,
+    open_ => cd.open_,
     value => cd.value,
     data => cd.data,
     mutable_ => cd.mutable_,
