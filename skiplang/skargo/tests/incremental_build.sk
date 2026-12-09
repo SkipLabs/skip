@@ -557,4 +557,123 @@ fun test_one_shot_test(): void {
   T.expectTrue(!res.stderr.contains("--data "), res.stderr);
   T.expectTrue(res.stdout.contains("test_answer"), res.stdout)
 }
+
+// One-shot builds bypass `state.db`, so they must use a disjoint artifact hash
+// from incremental builds: editing + building with `--one-shot` and reverting
+// must not leave a stale one-shot binary or clobber incremental `link-args`,
+// and `skargo check --release` must retain its `state.db` across `--one-shot`.
+@test
+fun test_one_shot_does_not_clobber_incremental_state_or_binary(): void {
+  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  | Some(executable) -> executable
+  | None() ->
+    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
+    Environ.current_exe()
+  };
+  root = Path.join(kManifestDir, "target/it-one-shot-isolation");
+  T.expectTrue(
+    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
+  );
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  source = root + "/src/lib.sk";
+  template = "module OneShotIsolation; fun value(): Int { VALUE } untracked fun main(): void { print_raw(value().toString()) } module end;\n";
+  write_file(
+    root + "/Skargo.toml",
+    `[package]\nname = "one-shot-isolation"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n[[bin]]\nname = "probe"\nmain = "OneShotIsolation.main"\n`,
+  );
+  write_file(source, template.replace("VALUE", "1"));
+
+  // 1. Incremental dev build caches v1 in state.db and its own link-args.
+  initial = build(skargo, root);
+  T.expectTrue(initial.stderr.contains("--init "), initial.stderr);
+  run_probe(root, "1");
+
+  // 2. Edit to v2 and build with `--one-shot` (does not touch state.db).
+  write_file(source, template.replace("VALUE", "2"));
+  T.expectTrue(
+    System.subprocess(Array["touch", "-t", "200001010000.01", source])
+      .fromSuccess()
+      .success(),
+  );
+  oneShot = build(skargo, root, false, Array["--one-shot"]);
+  T.expectTrue(oneShot.stderr.contains("--one-shot"), oneShot.stderr);
+  T.expectTrue(!oneShot.stderr.contains("--init "), oneShot.stderr);
+  T.expectTrue(!oneShot.stderr.contains("--data "), oneShot.stderr);
+  run_probe(root, "2");
+
+  // 3. Revert to v1 and switch back to incremental. `state.db` already holds
+  //    v1 so `skc` emits no new link plan; the incremental binary must still
+  //    be restored instead of leaving the v2 one-shot binary in place.
+  write_file(source, template.replace("VALUE", "1"));
+  T.expectTrue(
+    System.subprocess(Array["touch", "-t", "200001010000.02", source])
+      .fromSuccess()
+      .success(),
+  );
+  reverted = build(skargo, root);
+  T.expectTrue(reverted.stderr.contains("--data "), reverted.stderr);
+  run_probe(root, "1");
+
+  // 4. Removing primary binaries and rebuilding incrementally must replay the
+  //    incremental link-args (v1), not the one-shot build's link-args (v2).
+  artifacts = FileSystem.readFilesRecursive(
+    root + "/target/host/dev/deps",
+    path ->
+      Path.basename(path).startsWith("__merged-") &&
+        !path.endsWith(".ll") &&
+        !path.endsWith(".o") &&
+        !path.contains(".objs/") &&
+        !path.contains(".llvm/")
+    ,
+  ).toArray();
+  T.expectTrue(artifacts.size() >= 2, artifacts.join(" "));
+  for (artifact in artifacts) {
+    T.expectTrue(
+      System.subprocess(Array["rm", artifact]).fromSuccess().success(),
+    )
+  };
+  _ = build(skargo, root);
+  run_probe(root, "1");
+
+  // 5. `skargo check --release` keeps its state.db across `--release --one-shot`.
+  check = () -> {
+    result = System.popen{
+      args => Array[skargo, "check", "--release", "-v"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(root),
+    }.fromSuccess();
+    T.expectTrue(result.success(), result.stderr);
+    result
+  };
+  firstCheck = check();
+  checks = firstCheck.stderr
+    .split("\n")
+    .filter(line -> line.contains("--check"))
+    .collect(Array);
+  T.expectEq(checks.size(), 1, firstCheck.stderr);
+  database = checks[0].split("--init ")[1].split(" ")[0];
+  T.expectTrue(FileSystem.exists(database), database);
+
+  releaseOneShot = build(skargo, root, false, Array["--release", "--one-shot"]);
+  T.expectTrue(
+    releaseOneShot.stderr.contains("--one-shot"),
+    releaseOneShot.stderr,
+  );
+  T.expectTrue(
+    !releaseOneShot.stderr.contains("--init ") &&
+      !releaseOneShot.stderr.contains("--data "),
+    releaseOneShot.stderr,
+  );
+  releaseProbe = System.popen{
+    args => Array[root + "/target/host/release/probe"],
+  }.fromSuccess();
+  T.expectTrue(releaseProbe.success(), releaseProbe.stderr);
+  T.expectEq(releaseProbe.stdout, "1");
+
+  secondCheck = check();
+  T.expectTrue(
+    secondCheck.stderr.contains("--data " + database),
+    secondCheck.stderr,
+  )
+}
 module end;
