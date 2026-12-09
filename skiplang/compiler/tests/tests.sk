@@ -446,7 +446,12 @@ private fun incrementalFailedSteps(): void {
 // check in a loop over Range(0, arr.size()). Compile a probe with the pass
 // enabled and with --no-bounds, and assert the emitted LLVM IR references
 // throwOutOfBounds strictly fewer times with the pass enabled — i.e. the
-// pass actually eliminates a check, not just that programs stay correct.
+// The bounds pass (--bounds, default on) should remove provably redundant
+// array bounds checks (Range loops, unsigned guards, ZeroExtend indices,
+// while-increment loops) while preserving checks when safety is not proven
+// (signed negative indices, off-by-one increments, facts lost at joins).
+// Verify both per-function emitted LLVM IR (with --verify) and in-process
+// runtime behavior (zero extra subprocesses).
 private fun boundsPassEliminatesCheck(): void {
   temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
   T.expectTrue(temp.success(), temp.stderr);
@@ -456,44 +461,182 @@ private fun boundsPassEliminatesCheck(): void {
   offLl = dir + "/off.ll";
   FileSystem.writeTextFile(
     source,
-    "fun sumIt(arr: Array<Int>): Int {\n" +
+    "@export(\"bounds_sum_range\")\n" +
+      "fun bounds_sum_range(arr: Array<Int>): Int {\n" +
       "  s = 0;\n" +
       "  for (i in Range(0, arr.size())) {\n" +
       "    !s = s + arr.get(i)\n" +
       "  };\n" +
       "  s\n" +
       "}\n" +
-      "untracked fun main(): void {\n" +
-      "  print_string(sumIt(Array[1, 2, 3]).toString())\n" +
-      "}\n",
+      "@export(\"bounds_guarded_unsigned\")\n" +
+      "fun bounds_guarded_unsigned(arr: Array<Int>, i: Int): Int {\n" +
+      "  if (i.ult(arr.size())) arr.get(i) else -1\n" +
+      "}\n" +
+      "@export(\"bounds_guarded_u8\")\n" +
+      "fun bounds_guarded_u8(arr: Array<Int>, u: UInt8): Int {\n" +
+      "  idx = u.toInt();\n" +
+      "  if (idx < arr.size()) arr.get(idx) else -1\n" +
+      "}\n" +
+      "@export(\"bounds_while_inc\")\n" +
+      "fun bounds_while_inc(arr: Array<Int>): Int {\n" +
+      "  s = 0;\n" +
+      "  i = 0;\n" +
+      "  while (i < arr.size()) {\n" +
+      "    !s = s + arr.get(i);\n" +
+      "    !i = i + 1\n" +
+      "  };\n" +
+      "  s\n" +
+      "}\n" +
+      "@export(\"bounds_keep_neg_signed\")\n" +
+      "fun bounds_keep_neg_signed(arr: Array<Int>, i: Int): Int {\n" +
+      "  if (i < arr.size()) arr.get(i) else -1\n" +
+      "}\n" +
+      "@export(\"bounds_keep_off_by_one\")\n" +
+      "fun bounds_keep_off_by_one(arr: Array<Int>): Int {\n" +
+      "  s = 0;\n" +
+      "  for (i in Range(0, arr.size())) {\n" +
+      "    !s = s + arr.get(i + 1)\n" +
+      "  };\n" +
+      "  s\n" +
+      "}\n" +
+      "@export(\"bounds_keep_after_join\")\n" +
+      "fun bounds_keep_after_join(arr: Array<Int>, i: Int, cond: Bool): Int {\n" +
+      "  s = 0;\n" +
+      "  if (cond) {\n" +
+      "    if (i.ult(arr.size())) !s = s + 1\n" +
+      "  };\n" +
+      "  s + arr.get(i)\n" +
+      "}\n" +
+      "fun main(): void { void }\n",
   );
-  compile = (output, extra) ~>
-    System.subprocess(
-      kSkcDispatch
-        .concat(
-          Array[
-            "skc",
-            "--no-incremental-backend",
-            "--emit=llvm-ir",
-            "-o",
-            output,
-          ],
-        )
-        .concat(extra)
-        .concat(Array[source]),
-    ).fromSuccess();
-  on = compile(onLl, Array<String>[]);
-  T.expectTrue(on.success(), "compile with bounds: " + on.stderr);
-  off = compile(offLl, Array["--no-bounds"]);
-  T.expectTrue(off.success(), "compile with --no-bounds: " + off.stderr);
-  countRefs = (path) ~>
-    FileSystem.readTextFile(path).split("throwOutOfBounds").size() - 1;
-  onRefs = countRefs(onLl);
-  offRefs = countRefs(offLl);
-  T.expectTrue(
-    onRefs < offRefs,
-    `bounds pass eliminated nothing: ${onRefs} throwOutOfBounds refs with --bounds vs ${offRefs} with --no-bounds`,
-  );
+  try {
+    compile = (output, extra) ~>
+      System.subprocess(
+        kSkcDispatch
+          .concat(
+            Array[
+              "skc",
+              "--no-incremental-backend",
+              "--verify",
+              "-O0",
+              "--emit=llvm-ir",
+              "-o",
+              output,
+            ],
+          )
+          .concat(extra)
+          .concat(Array[source]),
+      ).fromSuccess();
+    on = compile(onLl, Array<String>[]);
+    T.expectTrue(on.success(), "compile with bounds: " + on.stderr);
+    off = compile(offLl, Array["--no-bounds"]);
+    T.expectTrue(off.success(), "compile with --no-bounds: " + off.stderr);
+    boundsSyms = Array[
+      "bounds_sum_range",
+      "bounds_guarded_unsigned",
+      "bounds_guarded_u8",
+      "bounds_while_inc",
+      "bounds_keep_neg_signed",
+      "bounds_keep_off_by_one",
+      "bounds_keep_after_join",
+    ];
+    onFns = extractLLVMFunctionsFromFile(onLl, boundsSyms).i0;
+    offFns = extractLLVMFunctionsFromFile(offLl, boundsSyms).i0;
+    countInFn = (fns: Map<String, String>, sym: String) -> {
+      fnBody = fns.maybeGet(sym).fromSome(`missing @${sym} in LLVM IR`);
+      fnBody.split("throwOutOfBounds").size() - 1
+    };
+    for (sym in Array[
+      "bounds_sum_range",
+      "bounds_guarded_unsigned",
+      "bounds_guarded_u8",
+      "bounds_while_inc",
+    ]) {
+      onRefs = countInFn(onFns, sym);
+      offRefs = countInFn(offFns, sym);
+      T.expectEq(
+        onRefs,
+        0,
+        `${sym} should eliminate bounds check, got ${onRefs} throwOutOfBounds refs`,
+      );
+      T.expectTrue(
+        offRefs >= 1,
+        `${sym} with --no-bounds should keep check, got ${offRefs}`,
+      )
+    };
+    for (sym in Array[
+      "bounds_keep_neg_signed",
+      "bounds_keep_off_by_one",
+      "bounds_keep_after_join",
+    ]) {
+      onRefs = countInFn(onFns, sym);
+      T.expectTrue(
+        onRefs >= 1,
+        `${sym} must NOT eliminate bounds check, got ${onRefs}`,
+      )
+    };
+
+    // Runtime soundness check in-process (compiled by the tested skc with --bounds).
+    a = Array[10, 20, 30];
+    sumRange = (arr: Array<Int>) -> {
+      s = 0;
+      for (i in Range(0, arr.size())) !s = s + arr.get(i);
+      s
+    };
+    guardedUnsigned = (arr: Array<Int>, i: Int) ->
+      if (i.ult(arr.size())) arr.get(i) else -1;
+    guardedU8 = (arr: Array<Int>, u: UInt8) -> {
+      idx = u.toInt();
+      if (idx < arr.size()) arr.get(idx) else -1
+    };
+    whileInc = (arr: Array<Int>) -> {
+      s = 0;
+      i = 0;
+      while (i < arr.size()) {
+        !s = s + arr.get(i);
+        !i = i + 1
+      };
+      s
+    };
+    keepNegSigned = (arr: Array<Int>, i: Int) ->
+      if (i < arr.size()) arr.get(i) else -1;
+    keepOffByOne = (arr: Array<Int>) -> {
+      s = 0;
+      for (i in Range(0, arr.size())) !s = s + arr.get(i + 1);
+      s
+    };
+    keepAfterJoin = (arr: Array<Int>, i: Int, cond: Bool) -> {
+      s = 0;
+      if (cond) {
+        if (i.ult(arr.size())) !s = s + 1
+      };
+      s + arr.get(i)
+    };
+    T.expectEq(sumRange(a), 60);
+    T.expectEq(guardedUnsigned(a, 2), 30);
+    T.expectEq(guardedUnsigned(a, -1), -1);
+    T.expectEq(guardedU8(a, UInt8::truncate(1)), 20);
+    T.expectEq(whileInc(a), 60);
+    for ((label, thunk) in Array[
+      ("neg_signed", () -> keepNegSigned(a, -1)),
+      ("off_by_one", () -> keepOffByOne(a)),
+      ("after_join", () -> keepAfterJoin(a, 5, true)),
+    ]) {
+      threw = try {
+        _ = thunk();
+        false
+      } catch {
+      | OutOfBounds _ -> true
+      | _ -> false
+      };
+      T.expectTrue(threw, `${label} must throw OutOfBounds`)
+    };
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-r", dir]);
+    throw exn
+  };
   removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
   T.expectTrue(removed.success(), removed.stderr);
 }
@@ -880,6 +1023,39 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
   };
   removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
   T.expectTrue(removed.success(), removed.stderr);
+}
+
+// Single-pass @gc helper: reads an emitted .ll file, checks for an optional
+// forbidden substring, and extracts only the requested `@symbol(` definitions
+// into a compact Map<String, String>. Running inside `@gc` lets the obstack
+// reclaim the multi-MB .ll text and split vector immediately on return instead
+// of retaining gigabytes of intermediate strings in `--one-shot` test workers.
+@gc
+private fun extractLLVMFunctionsFromFile(
+  path: String,
+  symbols: Array<String>,
+  forbidden: String = "",
+): (Map<String, String>, Bool) {
+  llText = FileSystem.readTextFile(path);
+  hasForbidden = !forbidden.isEmpty() && llText.contains(forbidden);
+  wanted = Set::createFromItems(symbols);
+  result = mutable Map<String, String>[];
+  chunks = llText.split("\ndefine ");
+  for (i in Range(1, chunks.size())) {
+    chunk = chunks[i];
+    header = chunk.splitFirst("\n").i0;
+    if (header.contains("@")) {
+      afterAt = header.splitFirst("@").i1;
+      if (afterAt.contains("(")) {
+        sym = afterAt.splitFirst("(").i0;
+        if (wanted.contains(sym)) {
+          body = chunk.splitFirst("\n}\n").i0;
+          result.set(sym, "define " + body + "\n}\n");
+        }
+      }
+    }
+  };
+  (result.chill(), hasForbidden)
 }
 
 private fun extractLLVMFunctionInstrs(
