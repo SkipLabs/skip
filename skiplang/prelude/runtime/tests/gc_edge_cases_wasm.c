@@ -407,14 +407,12 @@ int test_w7_runWithGc_region_reclaim(void) {
   uint64_t freed0 = g_gc_heap.region_destroy_freed_blocks;
   uint64_t merged0 = g_gc_heap.region_merge_calls;
 
-  // Verify the fixed order (clear pins BEFORE destroy) vs current sk_types.ts
-  // order (destroy BEFORE clear pins):
-  SKIP_destroy_Obstack(obsPos);
+  // Clear pins BEFORE destroying the outermost runWithGc obstack so the
+  // region reclaims its blocks in O(1) instead of falling back to a merge.
   SKIP_gc_clear_pins();
-  // PINNED BUG: destroying before clearing pins forced a merge (0 blocks
-  // freed).
-  return (g_gc_heap.region_destroy_freed_blocks == freed0 &&
-          g_gc_heap.region_merge_calls == merged0 + 1)
+  SKIP_destroy_Obstack(obsPos);
+  return (g_gc_heap.region_destroy_freed_blocks >= freed0 + 32 &&
+          g_gc_heap.region_merge_calls == merged0)
              ? 0
              : 1;
 }
