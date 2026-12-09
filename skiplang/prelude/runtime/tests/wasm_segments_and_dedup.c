@@ -198,5 +198,16 @@ int check_wasm_segments_and_dedup(void) {
   }
   sk_memory_set_gc_oom_hook(NULL);
 
+  // 5. Large (> 64 KiB) blocks (e.g. 1 MiB obstack pages) stay intact on the
+  //    per-slot free list so multiple freed pages are reused in O(1) without
+  //    advancing bump_pointer.
+  void* pages[4];
+  for (int i = 0; i < 4; i++) pages[i] = sk_malloc(1024 * 1024);
+  unsigned char* bump_after_pages = bump_pointer;
+  for (int i = 0; i < 4; i++) sk_free_size(pages[i], 1024 * 1024);
+  for (int i = 0; i < 4; i++) pages[i] = sk_malloc(1024 * 1024);
+  if (bump_pointer != bump_after_pages) return 18;
+  for (int i = 0; i < 4; i++) sk_free_size(pages[i], 1024 * 1024);
+
   return 0;
 }

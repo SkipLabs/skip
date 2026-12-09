@@ -182,21 +182,32 @@ void sk_memory_release_persistent_quarantine(void) {
     void** blk = (void**)sk32_p_large_free[s];
     if (blk == NULL) continue;
     sk32_p_large_free[s] = NULL;
-    size_t chunk_sz = sk_size_of_slot((slot_t)s);
-    size_t ext_bytes = (chunk_sz + SK32_SEG_MASK) & ~SK32_SEG_MASK;
     while (blk != NULL) {
       void** next = (void**)*blk;
-      if (sk32_large_free[s] == NULL) {
-        *blk = NULL;
-        sk_persistent_write((char*)blk, sizeof(void*));
-        sk32_large_free[s] = blk;
-      } else {
-        sk32_reclaim_large_block_to(blk, ext_bytes, &sk32_free_segs,
-                                    &sk32_free_seg_count);
-      }
+      *blk = sk32_large_free[s];
+      sk_persistent_write((char*)blk, sizeof(void*));
+      sk32_large_free[s] = blk;
       blk = next;
     }
   }
+}
+
+static void* sk32_pop_larger_block(void** table, slot_t slot, size_t ext_bytes,
+                                   sk32_seg_t** rem_segs, uint32_t* rem_count) {
+  for (size_t s = (size_t)slot + 1; s < SK_ALLOC_SLOT_COUNT; s++) {
+    void** blk = (void**)table[s];
+    if (blk == NULL) continue;
+    size_t big_chunk = sk_size_of_slot((slot_t)s);
+    size_t big_ext = (big_chunk + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+    if (big_ext < ext_bytes) continue;
+    table[s] = *blk;
+    if (big_ext > ext_bytes) {
+      sk32_reclaim_large_block_to((char*)blk + ext_bytes, big_ext - ext_bytes,
+                                  rem_segs, rem_count);
+    }
+    return blk;
+  }
+  return NULL;
 }
 
 static void* sk32_bump_segs(size_t bytes, int is_persistent) {
@@ -342,13 +353,35 @@ static void* sk32_alloc_pool(size_t size, int is_noscan, int is_persistent) {
     oom_would_hit =
         ext_bytes > UINTPTR_MAX - aligned_bp || aligned_bp + ext_bytes > lim;
   }
-  if (oom_would_hit && sk32_gc_oom_hook != NULL) {
-    sk32_gc_oom_hook();
-    lptr = sk32_large_free[slot];
-    if (lptr != NULL) {
-      sk32_large_free[slot] = *lptr;
+  if (oom_would_hit) {
+    if (is_persistent) {
+      void* split = sk32_pop_larger_block(sk32_p_large_free, slot, ext_bytes,
+                                          &sk32_quarantine_p_segs, NULL);
+      if (split != NULL) {
+        total_size += chunk_sz;
+        return split;
+      }
+    }
+    void* split = sk32_pop_larger_block(sk32_large_free, slot, ext_bytes,
+                                        &sk32_free_segs, &sk32_free_seg_count);
+    if (split != NULL) {
       total_size += chunk_sz;
-      return lptr;
+      return split;
+    }
+    if (sk32_gc_oom_hook != NULL) {
+      sk32_gc_oom_hook();
+      lptr = sk32_large_free[slot];
+      if (lptr != NULL) {
+        sk32_large_free[slot] = *lptr;
+        total_size += chunk_sz;
+        return lptr;
+      }
+      split = sk32_pop_larger_block(sk32_large_free, slot, ext_bytes,
+                                    &sk32_free_segs, &sk32_free_seg_count);
+      if (split != NULL) {
+        total_size += chunk_sz;
+        return split;
+      }
     }
   }
   void* res = sk32_bump_segs(ext_bytes, is_persistent);
@@ -398,15 +431,15 @@ static void sk32_free_pool(void* ptr, size_t size, int is_persistent) {
     sk_persistent_write((char*)seg, sizeof(sk32_seg_t));
     *dst_segs = seg;
     if (dst_count != NULL) (*dst_count)++;
-  } else if (dst_large[slot] == NULL) {
-    // Keep at most 1 cached block per large size class for immediate reuse;
-    // split additional freed blocks back into 64 KiB segments so Wasm32
-    // linear memory never fragments across transient large arrays.
-    *(void**)ptr = NULL;
+  } else {
+    // Keep freed large blocks intact on the per-slot free list so obstack
+    // pages (`PAGE_SIZE = 1 MiB`) and large arrays are reused in O(1) without
+    // shattering linear memory; `sk32_bump_segs()` and `sk32_pop_larger_block`
+    // split them back into 64 KiB segments on demand when `bump_pointer` hits
+    // the linear memory limit.
+    *(void**)ptr = dst_large[slot];
     sk_persistent_write((char*)ptr, sizeof(void*));
     dst_large[slot] = ptr;
-  } else {
-    sk32_reclaim_large_block_to(ptr, ext_bytes, dst_segs, dst_count);
   }
 }
 
