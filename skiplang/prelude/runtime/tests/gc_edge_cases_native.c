@@ -246,9 +246,9 @@ static void test_region_id_wraparound(void) {
   SKIP_gc_region_exit_void(tok2);
 
   int still_present = (sk_gc_find_large_obj((void*)outer_large) != NULL);
+  int data_intact = (still_present && outer_large[0] == 0x42);
   SKIP_gc_region_exit_void(tok1);
-  // PINNED BUG: id2 wrapped to 1 and freed tok1's live large object.
-  assert(id2 == 1 && !still_present);
+  assert(id2 != 0 && id2 != 1 && still_present && data_intact);
 }
 
 // 7. Pinning > 64 objects via SKIP_gc_pin must not evict earlier roots.

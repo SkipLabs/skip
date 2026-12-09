@@ -3154,6 +3154,22 @@ static int sk_gc_region_is_token(void* saved) {
   return p >= lo && p < hi;
 }
 
+static uint32_t sk_gc_alloc_region_id(uint32_t exclude_id) {
+  for (;;) {
+    g_gc_heap.next_region_id++;
+    uint32_t cand = g_gc_heap.next_region_id;
+    if (cand == 0 || cand == exclude_id) continue;
+    int collision = 0;
+    for (uint32_t d = 1; d <= g_gc_heap.region_depth; d++) {
+      if (g_gc_heap.region_stack[d].id == cand) {
+        collision = 1;
+        break;
+      }
+    }
+    if (!collision) return cand;
+  }
+}
+
 static void* sk_gc_region_push_internal(int allow_nested) {
   if (!sk_gc_is_active()) return NULL;
   if (!allow_nested && g_gc_heap.region_depth >= 1) {
@@ -3186,9 +3202,7 @@ static void* sk_gc_region_push_internal(int allow_nested) {
   g_gc_heap.region_depth++;
   sk_gc_region_t* reg = &g_gc_heap.region_stack[g_gc_heap.region_depth];
   memset(reg, 0, sizeof(*reg));
-  g_gc_heap.next_region_id++;
-  if (g_gc_heap.next_region_id == 0) g_gc_heap.next_region_id = 1;
-  reg->id = g_gc_heap.next_region_id;
+  reg->id = sk_gc_alloc_region_id(0);
   reg->is_obstack_region = (uint8_t)(!allow_nested);
   return (void*)reg;
 }
@@ -3987,9 +4001,7 @@ static int sk_gc_region_collect_with_value(void* saved, void* root_val,
 
   sk_gc_region_t old_reg = *reg;
   memset(reg, 0, sizeof(*reg));
-  g_gc_heap.next_region_id++;
-  if (g_gc_heap.next_region_id == 0) g_gc_heap.next_region_id = 1;
-  reg->id = g_gc_heap.next_region_id;
+  reg->id = sk_gc_alloc_region_id(old_reg.id);
   reg->is_obstack_region = old_reg.is_obstack_region;
   size_t evac_bytes = 0;
   void* res = sk_gc_region_evacuate_root(root_val, old_reg.id, &old_reg, reg,
