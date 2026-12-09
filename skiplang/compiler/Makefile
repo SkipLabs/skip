@@ -283,10 +283,17 @@ install: stage$(STAGE)
 	install -d $(bindir)
 	install -m 755 stage$(STAGE)/bin/skc stage$(STAGE)/bin/skfmt stage$(STAGE)/bin/skargo $(bindir)
 
-.PHONY: clean
+.PHONY: clean clean-stages
 clean:
 	OUT_DIR=$$(realpath ./build) $(MAKE) -C ../prelude clean
 	rm -Rf stage* build
+
+# Remove stage directories and unpacked bootstrap IR while keeping the
+# compiled prelude C runtime and libbacktrace archives in build/ (and
+# ../prelude/build/) so a rebuild from freshly promoted bootstrap/*.ll.gz
+# does not re-run libbacktrace's configure+make.
+clean-stages:
+	rm -Rf stage* build/*.ll
 
 .PHONY: test
 test: stage$(STAGE)

@@ -220,6 +220,22 @@ class BootstrapModuleTests(unittest.TestCase):
         )
         self.assertEqual(prereqs(no_deps, "stage3/bin/skc"), [])
 
+    def test_clean_stages_preserves_prelude_archives(self):
+        build = self.root / "build"
+        build.mkdir()
+        (build / "skc_out64.ll").write_text("; ir\n")
+        (build / "libskip_runtime64.a").write_bytes(b"rt")
+        (build / "libbacktrace.a").write_bytes(b"bt")
+        (self.root / "stage0/bin").mkdir(parents=True)
+        (self.root / "stage0/bin/skc").write_bytes(b"bin")
+        result = self.make("clean-stages")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "stage0").exists())
+        self.assertFalse((self.root / "stage1").exists())
+        self.assertFalse((build / "skc_out64.ll").exists())
+        self.assertTrue((build / "libskip_runtime64.a").exists())
+        self.assertTrue((build / "libbacktrace.a").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
