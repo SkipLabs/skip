@@ -8,9 +8,9 @@
 #   1. Build stage1 with the current (old) bootstrap and promote its IR into the
 #      bootstrap submodule -- bootstrap/{skc,skargo,skfmt}_out64.ll.gz and
 #      their optional _vtables64.ll.gz modules.
-#   2. Verify the NEW bootstrap in isolation: a clean rebuild from those files,
-#      through stage3, must satisfy the self-hosting fixpoint (the compiler
-#      recompiles itself to an identical result), and the full test suite must
+#   2. Verify the NEW bootstrap in isolation: a clean rebuild from those files
+#      through stage1 and stage2 must satisfy the self-hosting fixpoint (falling
+#      back to stage3 if stage1 and stage2 differ), and the full test suite must
 #      pass.
 #
 # On success the bootstrap/*.ll.gz files are left modified (promoted) and
@@ -31,71 +31,66 @@ cd "$SCRIPT_DIR/../skiplang/compiler"
 commit=$(git rev-parse --short HEAD)
 echo "==> Rebuilding bootstrap for source commit $commit"
 
+shopt -s nullglob
+
+same_ir() {
+    local a="$1" b="$2"
+    local sa=() sb=() ir
+    for ir in "$a"/target/host/release/deps/skc-*.ll; do
+        [[ $ir == *.vtables.ll ]] || sa+=("$ir")
+    done
+    for ir in "$b"/target/host/release/deps/skc-*.ll; do
+        [[ $ir == *.vtables.ll ]] || sb+=("$ir")
+    done
+    local da=("$a"/target/host/release/deps/skc-*.objs)
+    local db=("$b"/target/host/release/deps/skc-*.objs)
+    if [[ ${#sa[@]} -eq 1 && ${#sb[@]} -eq 1 ]]; then
+        diff -q "${sa[0]}" "${sb[0]}" >/dev/null || return 1
+        local table_a=${sa[0]%.ll}.vtables.ll table_b=${sb[0]%.ll}.vtables.ll
+        if [[ -f $table_a || -f $table_b ]]; then
+            diff -q "$table_a" "$table_b" >/dev/null || return 1
+        fi
+        return 0
+    fi
+    if [[ ${#da[@]} -eq 1 && ${#db[@]} -eq 1 ]]; then
+        local lla=("${da[0]}"/*.ll)
+        [[ ${#lla[@]} -gt 0 ]] || return 1
+        diff -rq --exclude='*.o' --exclude='*.stamp' --exclude='thinlto-cache' \
+            "${da[0]}" "${db[0]}" >/dev/null || return 1
+        return 0
+    fi
+    return 1
+}
+
+ir_counts() {
+    local a="$1" b="$2"
+    local sa=() sb=() ir
+    for ir in "$a"/target/host/release/deps/skc-*.ll; do
+        [[ $ir == *.vtables.ll ]] || sa+=("$ir")
+    done
+    for ir in "$b"/target/host/release/deps/skc-*.ll; do
+        [[ $ir == *.vtables.ll ]] || sb+=("$ir")
+    done
+    local da=("$a"/target/host/release/deps/skc-*.objs)
+    local db=("$b"/target/host/release/deps/skc-*.objs)
+    printf 'matched %d+%d .ll, %d+%d .objs' "${#sa[@]}" "${#sb[@]}" "${#da[@]}" "${#db[@]}"
+}
+
 # 1. Build stage1 with the current bootstrap and promote its IR. `make promote`
 #    builds stage1 (from the old bootstrap's stage0) first. Start clean so the
 #    skc-*.ll glob promote copies from is unambiguous.
 make clean
 make promote
 
-# 2. Verify the promoted bootstrap on its own. `make clean` removes stage*/build
-#    but leaves the freshly promoted bootstrap/*.ll.gz, so this rebuild starts
-#    from the NEW IR. Clean rather than incremental so the verification is a
-#    true from-scratch bootstrap, and so the skc-*.ll glob above stays
-#    unambiguous -- not because the stages would otherwise go stale: the stage
-#    aggregates are phony and the stage rules key off real inputs, so a warm
-#    tree rebuilds exactly what changed and nothing else.
-make clean
-make stage3
+# 2. Verify the promoted bootstrap on its own. `make clean-stages` removes
+#    stage* and unpacked build/*.ll while leaving the freshly promoted
+#    bootstrap/*.ll.gz and the already-compiled prelude C runtime / libbacktrace
+#    archives intact, so this rebuild starts from the NEW IR without re-running
+#    libbacktrace's configure+make.
+make clean-stages
+make stage1
 
-# 2a. Fixpoint: the new compiler should recompile itself to the same IR at
-#     stage2 and stage3. skargo writes that IR to target/host/release/deps/
-#     skc-*.ll (the exact file `make promote` ships); it does NOT emit
-#     stage*/bin/skc.ll, which is why the Makefile's built-in
-#     `-diff stage2/bin/skc.ll stage3/bin/skc.ll` silently no-ops on a missing
-#     file. Compare the real artifacts instead.
-#
-#     Reported, not enforced -- matching the Makefile's deliberately-ignored
-#     `-diff`. A byte difference here has not been shown to mean a miscompile
-#     (it can be benign codegen non-determinism), and the full test suite below
-#     is the gate that actually blocks a bad bootstrap. Enforce it later if a
-#     real run shows the IR is reliably identical.
-shopt -s nullglob
-s2=()
-s3=()
-for ir in stage2/target/host/release/deps/skc-*.ll; do
-    [[ $ir == *.vtables.ll ]] || s2+=("$ir")
-done
-for ir in stage3/target/host/release/deps/skc-*.ll; do
-    [[ $ir == *.vtables.ll ]] || s3+=("$ir")
-done
-d2=(stage2/target/host/release/deps/skc-*.objs)
-d3=(stage3/target/host/release/deps/skc-*.objs)
-same_ir() {
-    if [[ ${#s2[@]} -eq 1 && ${#s3[@]} -eq 1 ]]; then
-        diff -q "${s2[0]}" "${s3[0]}" >/dev/null || return 1
-        local table2=${s2[0]%.ll}.vtables.ll table3=${s3[0]%.ll}.vtables.ll
-        if [[ -f $table2 || -f $table3 ]]; then
-            diff -q "$table2" "$table3" >/dev/null || return 1
-        fi
-        return 0
-    fi
-    if [[ ${#d2[@]} -eq 1 && ${#d3[@]} -eq 1 ]]; then
-        local ll2=("${d2[0]}"/*.ll)
-        [[ ${#ll2[@]} -gt 0 ]] || return 1
-        diff -rq --exclude='*.o' --exclude='*.stamp' --exclude='thinlto-cache' \
-            "${d2[0]}" "${d3[0]}" >/dev/null || return 1
-        return 0
-    fi
-    return 1
-}
-if same_ir; then
-    echo "==> Fixpoint OK: stage2 and stage3 skc IR are identical"
-else
-    echo "==> Fixpoint NOTE: stage2/stage3 skc IR not confirmed identical" \
-         "(matched ${#s2[@]}+${#s3[@]} .ll, ${#d2[@]}+${#d3[@]} .objs); the test suite is the gate" >&2
-fi
-
-# 2b. Sanity: stage0, now built from the promoted IR, should report this commit.
+# 2a. Sanity: stage0, now built from the promoted IR, should report this commit.
 #     Informational -- the fixpoint and tests are the real gates -- so a version
 #     string that does not mention the commit warns rather than fails.
 version=$(stage0/bin/skc --version 2>/dev/null || true)
@@ -104,6 +99,30 @@ case "$version" in
     *"$commit"*) ;;
     *) echo "WARNING: stage0 --version does not mention $commit; double-check the promoted IR" >&2 ;;
 esac
+
+# 2b. Fixpoint: new stage0 is already the new compiler (compiled from the
+#     promoted IR), so stage1 and stage2 are both emitted by the new compiler.
+#     Build only stage2/bin/skc (skipping skfmt, skargo, libstd.sklib) and check
+#     stage1 == stage2 first; only fall back to stage3 when they differ.
+#
+#     Reported, not enforced -- matching the Makefile's deliberately-ignored
+#     `-diff`. A byte difference here has not been shown to mean a miscompile
+#     (it can be benign codegen non-determinism), and the full test suite below
+#     is the gate that actually blocks a bad bootstrap.
+make STAGE_DEPS=0 stage2/bin/skc
+if same_ir stage1 stage2; then
+    echo "==> Fixpoint OK: stage1 and stage2 skc IR are identical (skipping stage3)"
+else
+    echo "==> Fixpoint NOTE: stage1 and stage2 skc IR differ ($(ir_counts stage1 stage2)); building stage3 to check stage2 vs stage3" >&2
+    make STAGE_DEPS=0 stage2/bin/skargo stage2/lib/libstd.sklib
+    make STAGE_DEPS=0 stage3/bin/skc
+    if same_ir stage2 stage3; then
+        echo "==> Fixpoint OK: stage2 and stage3 skc IR are identical"
+    else
+        echo "==> Fixpoint NOTE: stage2/stage3 skc IR not confirmed identical" \
+             "($(ir_counts stage2 stage3)); the test suite is the gate" >&2
+    fi
+fi
 
 # 3. Full compiler test suite against the newly bootstrapped compiler.
 # Use the release profile with --one-shot (matching CI's compiler-tests):
