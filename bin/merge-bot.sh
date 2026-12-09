@@ -54,15 +54,19 @@
 #                        "disabled auto-merge" when it does): auto-merge is
 #                        re-enabled for them first (MERGE_BOT_INCLUDE_UNAUTOD=1)
 #   status <pr>          Print the PR's current state as JSON
-#   board                One-shot dashboard: bot alive?, scheduling decision,
+#   board                One-shot plain-text dashboard: bot alive?, decision,
 #                        queue (per-PR bucket: rebase / wait-merge / ci-running /
-#                        ignored-red), in-flight worktrees, recent log lines
-#   watch [seconds]      Full-screen TUI dashboard (default 5s refresh, q or
-#                        Ctrl-C to stop); falls back to the plain refreshing
-#                        board when stdout/stdin is not a terminal or NO_COLOR
-#                        is set. `run`/`process` also self-update: when a newer
-#                        version of this script is pushed to origin/main, the
-#                        bot re-execs it (disable with MERGE_BOT_NO_SELF_UPDATE=1)
+#                        stacked / ignored-red), in-flight worktrees, recent log
+#   ui [--start] [sec]   Unified interactive TUI (also launched by bare
+#   watch [sec]          `bin/merge-bot.sh` on a TTY, or `run` on a TTY with
+#                        --start): shows the live dashboard + lets you control
+#                        the bot (s: start/stop, d: detach, q: quit) and run
+#                        user-facing actions (↑/↓ select, l: enqueue PR #,
+#                        u: unauto, a: abort, o: open in browser, P: process,
+#                        R/U: retry-red, r: refresh, ?: help). Falls back to
+#                        the plain refreshing board when not a TTY or NO_COLOR
+#                        is set. `run`/`process` also self-update when a newer
+#                        version lands on origin/main (MERGE_BOT_NO_SELF_UPDATE=1)
 #   prepare <pr>         Rebase the PR onto origin/main in the bot's worktree.
 #                        Conflicts that only touch `version = "..."` lines in
 #                        Skargo.toml files are resolved automatically (the PR's
@@ -83,9 +87,13 @@
 #                        (main moved while waiting and CI on the head is
 #                        complete; caller should re-rebase)
 #   comment <pr> <file>  Post a comment from a body file
-#   unauto <pr>          Disable auto-merge on the PR (GraphQL)
+#   enqueue <pr>         Enable auto-merge on the PR, or add the `merge-queue`
+#                        label when GitHub auto-merge is unavailable (e.g. clean)
+#   unauto <pr>          Disable auto-merge and remove `merge-queue` on the PR
 #   process <pr>         prepare [+ conflict fixer] + push + wait/fix-CI loop
-#   run                  Loop forever following `pick`'s decision
+#   run [--headless]     Start the bot: on a TTY launches the unified UI with
+#                        auto-start; pass --headless (or non-TTY) to run the
+#                        daemon loop without a UI
 #   --selftest           Unit-test the readiness/CI-estimate jq logic and exit
 #
 # Options (also settable via env vars):
