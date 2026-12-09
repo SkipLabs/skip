@@ -347,138 +347,127 @@ class TLazyDir{
     | None() -> void
     | Some(dirtyReaders) ->
       for (dirtyReaderDirName => dirtyReaderKeys in dirtyReaders) {
-        // Dependency removal rebuilds reverse-index trees. Collect between
-        // complete keys so invalidating many cached values does not retain
-        // every obsolete tree version until the entire arrow finishes.
-        !this = withRegionFold(
-          Some(context),
-          this.castKeySet(dirtyReaderKeys).values(),
-          this,
-          (contextOpt, key, dir) ~> {
-            ctx = contextOpt.fromSome();
-            oldValue = dir.data.maybeGet(key);
-            if (ctx.debugMode && oldValue.isSome()) {
-              path = Path::create(dirtyReaderDirName, key);
-              print_string(`INVALIDATED LAZY: ${path} (dependency changed)`)
+        for (key in this.castKeySet(dirtyReaderKeys)) {
+          oldValue = this.data.maybeGet(key);
+          if (context.debugMode && oldValue.isSome()) {
+            path = Path::create(dirtyReaderDirName, key);
+            print_string(`INVALIDATED LAZY: ${path} (dependency changed)`)
+          };
+          if (this.compareOnUpdate || this.storage == DSTransientHashed()) {
+            // compareOnUpdate / DSTransientHashed path: remove old deps
+            // before eager recomputation registers new deps, then only
+            // propagate to downstream readers when the recomputed value (or
+            // its canonical BLAKE3-256 digest) actually changed.
+            oldDigest = this.digests.maybeGet(key);
+            this.entryBytes.maybeGet(key).each(b -> {
+              nextTotal = this.cachedTotalBytes - b;
+              !this.cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal;
+              context.adjustLazyCachedBytes(-b)
+            });
+            !this.entryBytes = this.entryBytes.remove(key);
+            !this.definedKeys = this.definedKeys.remove(key);
+            oldValue match {
+            | Some(LDefined(_, reads))
+            | Some(LRemoved(reads)) ->
+              arrow = TArrowKey::create{
+                parentName => this.dirName,
+                childName => this.dirName,
+                key,
+              };
+              context.removeDeps(arrow, reads.iterator())
+            | _ -> void
             };
-            if (dir.compareOnUpdate || dir.storage == DSTransientHashed()) {
-              // compareOnUpdate / DSTransientHashed path: remove old deps
-              // before eager recomputation registers new deps, then only
-              // propagate to downstream readers when the recomputed value (or
-              // its canonical BLAKE3-256 digest) actually changed.
-              oldDigest = dir.digests.maybeGet(key);
-              dir.entryBytes.maybeGet(key).each(b -> {
-                nextTotal = dir.cachedTotalBytes - b;
-                !dir.cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal;
-                ctx.adjustLazyCachedBytes(-b)
-              });
-              !dir.entryBytes = dir.entryBytes.remove(key);
-              !dir.definedKeys = dir.definedKeys.remove(key);
-              oldValue match {
-              | Some(LDefined(_, reads))
-              | Some(LRemoved(reads)) ->
-                arrow = TArrowKey::create{
-                  parentName => dir.dirName,
-                  childName => dir.dirName,
-                  key,
-                };
-                ctx.removeDeps(arrow, reads.iterator())
-              | _ -> void
-              };
-              !dir.data = dir.data.remove(key);
-              shouldRecompute = if (oldValue is Some(LDefined _)) {
+            !this.data = this.data.remove(key);
+            shouldRecompute = if (oldValue is Some(LDefined _)) {
+              true
+            } else if (
+              this.storage == DSTransientHashed() &&
+              oldDigest.isSome()
+            ) {
+              if (context.hasReaders(Path::create(this.dirName, key))) {
                 true
-              } else if (
-                dir.storage == DSTransientHashed() &&
-                oldDigest.isSome()
-              ) {
-                if (ctx.hasReaders(Path::create(dir.dirName, key))) {
-                  true
-                } else {
-                  // No downstream readers remain: retire stale digest instead
-                  // of recomputing an unused LRemoved entry forever.
-                  !dir.digests = dir.digests.remove(key);
-                  false
-                }
               } else {
+                // No downstream readers remain: retire stale digest instead
+                // of recomputing an unused LRemoved entry forever.
+                !this.digests = this.digests.remove(key);
                 false
-              };
-              changed = if (shouldRecompute) {
-                // Eagerly recompute and compare. Skip when the old value was
-                // LRemoved (GC'd) without a digest — no point recomputing an
-                // entry nobody is reading; it will be recomputed on demand.
-                ctx.setDir(dir);
-                arrowKey = TArrowKey::create{
-                  parentName => dir.dirName,
-                  childName => dir.dirName,
-                  key,
-                };
-                ctx.enter(arrowKey, dir.timeStack);
-                newResult = try {
-                  dir.doGet(ctx, key)
-                } catch {
-                | exn ->
-                  // Keep arrowStack balanced when compute throws (doGet has
-                  // already cached LAbsent, so the entry recomputes on demand).
-                  ctx.leave(arrowKey);
-                  throw exn
-                };
-                ctx.leave(arrowKey);
-                !dir = ctx.unsafeGetLazyDir(dir.dirName).typed();
-                (oldValue, oldDigest, newResult) match {
-                | (Some(LDefined(old, _)), _, LDefined(new_, _)) ->
-                  !equalFileArrays(old, new_)
-                | (_, Some(prevDigest), LDefined(new_, _)) ->
-                  nextDigest = dir.digests.maybeGet(key) match {
-                  | Some(d) -> d
-                  | None() ->
-                    d = canonicalBlake3(new_);
-                    !dir.digests = dir.digests.set(key, d);
-                    d
-                  };
-                  nextDigest != prevDigest
-                | (Some(LDefined _), _, LAbsent())
-                | (_, Some _, LAbsent())
-                | (_, _, LDefined _) ->
-                  !dir.digests = dir.digests.remove(key);
-                  true
-                | (_, None(), LAbsent()) -> false
-                }
-              } else {
-                true
-              };
-              if (changed) {
-                ctx.updateDirtyReaders(Path::create(dirtyReaderDirName, key))
-              };
-              dir
+              }
             } else {
-              // Default path: keep origin/main's exact operation order
-              // (data.remove -> updateDirtyReaders -> removeDeps) and
-              // unconditionally propagate.
-              dir.entryBytes.maybeGet(key).each(b -> {
-                nextTotal = dir.cachedTotalBytes - b;
-                !dir.cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal;
-                ctx.adjustLazyCachedBytes(-b)
-              });
-              !dir.entryBytes = dir.entryBytes.remove(key);
-              !dir.definedKeys = dir.definedKeys.remove(key);
-              !dir.data = dir.data.remove(key);
-              ctx.updateDirtyReaders(Path::create(dirtyReaderDirName, key));
-              oldValue match {
-              | Some(LDefined(_, reads))
-              | Some(LRemoved(reads)) ->
-                arrow = TArrowKey::create{
-                  parentName => dir.dirName,
-                  childName => dir.dirName,
-                  key,
-                };
-                ctx.removeDeps(arrow, reads.iterator())
-              | _ -> void
+              false
+            };
+            changed = if (shouldRecompute) {
+              // Eagerly recompute and compare. Skip when the old value was
+              // LRemoved (GC'd) without a digest — no point recomputing an
+              // entry nobody is reading; it will be recomputed on demand.
+              context.setDir(this);
+              arrowKey = TArrowKey::create{
+                parentName => this.dirName,
+                childName => this.dirName,
+                key,
               };
-              dir
+              context.enter(arrowKey, this.timeStack);
+              newResult = try {
+                this.doGet(context, key)
+              } catch {
+              | exn ->
+                // Keep arrowStack balanced when compute throws (doGet has
+                // already cached LAbsent, so the entry recomputes on demand).
+                context.leave(arrowKey);
+                throw exn
+              };
+              context.leave(arrowKey);
+              !this = context.unsafeGetLazyDir(this.dirName).typed();
+              (oldValue, oldDigest, newResult) match {
+              | (Some(LDefined(old, _)), _, LDefined(new_, _)) ->
+                !equalFileArrays(old, new_)
+              | (_, Some(prevDigest), LDefined(new_, _)) ->
+                nextDigest = this.digests.maybeGet(key) match {
+                | Some(d) -> d
+                | None() ->
+                  d = canonicalBlake3(new_);
+                  !this.digests = this.digests.set(key, d);
+                  d
+                };
+                nextDigest != prevDigest
+              | (Some(LDefined _), _, LAbsent())
+              | (_, Some _, LAbsent())
+              | (_, _, LDefined _) ->
+                !this.digests = this.digests.remove(key);
+                true
+              | (_, None(), LAbsent()) -> false
+              }
+            } else {
+              true
+            };
+            if (changed) {
+              context.updateDirtyReaders(Path::create(dirtyReaderDirName, key))
             }
-          },
-        )
+          } else {
+            // Default path: keep origin/main's exact operation order
+            // (data.remove -> updateDirtyReaders -> removeDeps) and
+            // unconditionally propagate.
+            this.entryBytes.maybeGet(key).each(b -> {
+              nextTotal = this.cachedTotalBytes - b;
+              !this.cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal;
+              context.adjustLazyCachedBytes(-b)
+            });
+            !this.entryBytes = this.entryBytes.remove(key);
+            !this.definedKeys = this.definedKeys.remove(key);
+            !this.data = this.data.remove(key);
+            context.updateDirtyReaders(Path::create(dirtyReaderDirName, key));
+            oldValue match {
+            | Some(LDefined(_, reads))
+            | Some(LRemoved(reads)) ->
+              arrow = TArrowKey::create{
+                parentName => this.dirName,
+                childName => this.dirName,
+                key,
+              };
+              context.removeDeps(arrow, reads.iterator())
+            | _ -> void
+            }
+          }
+        }
       }
     };
 

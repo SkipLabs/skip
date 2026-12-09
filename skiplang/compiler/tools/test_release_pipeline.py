@@ -245,7 +245,10 @@ untracked fun main(): void {
         (n, previous) = state;
         if (n > 0) invariant(previous[123] == n - 1);
         if (n == 12) throw PipelineError(previous);
-        values = SKStore.withRegionValue(() ~> Array::fill(10000, n));
+        SKStore.withRegionVoid(() ~> {
+          _ = Array::fill(10000, n)
+        });
+        values = Array::fill(10000, n);
         Some((n + 1, values))
       })
     } catch {

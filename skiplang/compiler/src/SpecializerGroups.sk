@@ -262,29 +262,16 @@ fun publishClassGroups(
   accepted = SortedMap<String, ClassGroupAttempt>[];
   passes = 0;
   loop {
-    // A lazy lookup registers its dependency edges after compute returns.
-    // Collect around the complete lookup sequence as well as construction:
-    // otherwise obsolete reverse-index tree nodes accumulate for the whole
-    // class round, outside the individual attempt's region.
-    current = SKStore.withRegionFold(
-      Some(context),
-      groups.items(),
-      SortedMap<String, ClassGroupAttempt>[],
-      (contextOpt, entry, current) ~>
-        current.set(
-          entry.i0,
-          attempts.getArray(
-            contextOpt.fromSome(),
-            ClassGroupKey(round, entry.i1),
-          )[0],
-        )
-      ,
-    );
+    current = SortedMap<String, ClassGroupAttempt>[];
+    for (name => group in groups) {
+      !current = current.set(
+        name,
+        attempts.getArray(context, ClassGroupKey(round, group))[0],
+      )
+    };
     !passes = passes + 1;
     joined = runCompilerPhase("specialization/class_conflicts", () ->
-      SKStore.withRegionValue(() ~>
-        joinClassGroups(current, config.streamClassConflicts)
-      )
+      joinClassGroups(current, config.streamClassConflicts)
     );
     if (joined.size() == groups.size()) {
       !accepted = current;

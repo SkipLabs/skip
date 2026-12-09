@@ -1894,60 +1894,58 @@ fun eval(
   params: Map<String, P.Value>,
   requireFinalSemicolon: Bool = false,
 ): Result<void, Error> {
-  SKStore.withRegionValue(() ~> {
-    SQLContext::withContext(options.sync, (ctx) ~> {
-      parser = P.Parser::create(sql);
+  SQLContext::withContext(options.sync, (ctx) ~> {
+    parser = P.Parser::create(sql);
+    loop {
+      isTransaction = false;
+      statements = mutable Vector[];
       loop {
-        isTransaction = false;
-        statements = mutable Vector[];
-        loop {
-          parser.next_stmt(requireFinalSemicolon) match {
-          | Failure(err) ->
-            return (Failure(ParserError(err)) : Result<void, Error>)
-          | Success(None()) ->
+        parser.next_stmt(requireFinalSemicolon) match {
+        | Failure(err) ->
+          return (Failure(ParserError(err)) : Result<void, Error>)
+        | Success(None()) ->
+          if (isTransaction) {
+            return Failure(UnfinishedTransactionError(sql.length()))
+          };
+          if (statements.isEmpty()) {
+            return (Success(void) : Result<void, Error>)
+          }
+        | Success(Some(stmt)) ->
+          stmt match {
+          | P.BeginTransaction{pos} ->
             if (isTransaction) {
-              return Failure(UnfinishedTransactionError(sql.length()))
+              return Failure(SqlError(pos, "Nested transaction"))
             };
-            if (statements.isEmpty()) {
-              return (Success(void) : Result<void, Error>)
-            }
-          | Success(Some(stmt)) ->
-            stmt match {
-            | P.BeginTransaction{pos} ->
-              if (isTransaction) {
-                return Failure(SqlError(pos, "Nested transaction"))
-              };
-              !isTransaction = true
-            | P.EndTransaction{pos} ->
-              if (!isTransaction) {
-                return (Failure(
-                  SqlError(pos, "Unexpected COMMIT/END TRANSACTION"),
-                ) : Result<void, Error>)
-              };
+            !isTransaction = true
+          | P.EndTransaction{pos} ->
+            if (!isTransaction) {
+              return (Failure(
+                SqlError(pos, "Unexpected COMMIT/END TRANSACTION"),
+              ) : Result<void, Error>)
+            };
+            break void
+          | _ ->
+            statements.push(stmt);
+            if (!isTransaction) {
               break void
-            | _ ->
-              statements.push(stmt);
-              if (!isTransaction) {
-                break void
-              }
             }
           }
-        };
-
-        result = try {
-          ctx.eval(statements.toArray(), options, params, isTransaction)
-        } catch {
-        | err @ Error _ -> Failure(err)
-        | ex -> throw ex
-        };
-
-        result match {
-        | res @ Failure _ -> break res
-        | Success _ -> void
         }
+      };
+
+      result = try {
+        ctx.eval(statements.toArray(), options, params, isTransaction)
+      } catch {
+      | err @ Error _ -> Failure(err)
+      | ex -> throw ex
+      };
+
+      result match {
+      | res @ Failure _ -> break res
+      | Success _ -> void
       }
-    })
-  });
+    }
+  })
 }
 
 fun slurpStmts(_options: Options): Array<P.Stmt> {

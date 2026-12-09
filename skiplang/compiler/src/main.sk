@@ -250,10 +250,6 @@ fun main(): void {
       | Success(config) -> config
       | Failure(exn) -> throw exn
       }
-    } else if (oneShot) {
-      // Archive decoding has its own temporary trees and byte buffers. Only
-      // the resulting configuration belongs to the compilation's parent heap.
-      SKStore.withRegionValue(() ~> Config.Config::make(results))
     } else {
       Config.Config::make(results)
     }

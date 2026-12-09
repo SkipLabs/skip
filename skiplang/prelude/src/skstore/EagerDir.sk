@@ -1210,91 +1210,89 @@ base class EagerDir protected {
   }
 
   protected fun flattenData(limit: Tick): FixedDataMap<Key, File> {
-    withRegionValue(() ~> {
-      fixedIter = FixedDataMapIterator::create(this.fixedData.getIterAll());
-      data = Vector::mcreate(
-        this.fixedData.data.size() + 1.shl(this.data.data.getHeight()),
-      );
-      tombs = Vector::mcreate(
-        this.fixedData.tombs.size() + 1.shl(this.data.tombs.getHeight()),
-      );
-      lastOpt: ?(Tick, Path, Path, Key, Array<File>) = None();
+    fixedIter = FixedDataMapIterator::create(this.fixedData.getIterAll());
+    data = Vector::mcreate(
+      this.fixedData.data.size() + 1.shl(this.data.data.getHeight()),
+    );
+    tombs = Vector::mcreate(
+      this.fixedData.tombs.size() + 1.shl(this.data.tombs.getHeight()),
+    );
+    lastOpt: ?(Tick, Path, Path, Key, Array<File>) = None();
 
-      addHelper = lastRow -> {
-        if (lastRow.i4.size() > 0) {
-          data.push(
-            FixedRow(
-              lastRow.i3,
-              lastRow.i4,
-              lastRow.i1,
-              TickRange::create(lastRow.i0),
-            ),
-          );
-        } else if (lastRow.i0 > limit) {
-          tombs.push(
-            FixedRow(
-              lastRow.i3,
-              lastRow.i2,
-              lastRow.i1,
-              TickRange::create(lastRow.i0),
-            ),
-          );
-        }
+    addHelper = lastRow -> {
+      if (lastRow.i4.size() > 0) {
+        data.push(
+          FixedRow(
+            lastRow.i3,
+            lastRow.i4,
+            lastRow.i1,
+            TickRange::create(lastRow.i0),
+          ),
+        );
+      } else if (lastRow.i0 > limit) {
+        tombs.push(
+          FixedRow(
+            lastRow.i3,
+            lastRow.i2,
+            lastRow.i1,
+            TickRange::create(lastRow.i0),
+          ),
+        );
+      }
+    };
+
+    add = fixedRow -> {
+      lastOpt match {
+      | Some(
+        lastRow,
+      ) if (fixedRow.i3 != lastRow.i3 || fixedRow.i1 != lastRow.i1) ->
+        addHelper(lastRow)
+      | _ -> void
       };
+      !lastOpt = Some(fixedRow)
+    };
 
-      add = fixedRow -> {
-        lastOpt match {
-        | Some(
-          lastRow,
-        ) if (fixedRow.i3 != lastRow.i3 || fixedRow.i1 != lastRow.i1) ->
-          addHelper(lastRow)
-        | _ -> void
-        };
-        !lastOpt = Some(fixedRow)
-      };
-
-      for (key => map in this.data) {
-        while (!fixedIter.isEnd() && fixedIter.current().i3 < key) {
-          add(fixedIter.current());
-          fixedIter.next();
-        };
-        for (tickSourceValues in map.items()) {
-          (tick, source, writer, values) = tickSourceValues;
-          while (
-            !fixedIter.isEnd() &&
-            fixedIter.current().i3 == key &&
-            fixedIter.current().i1 < source
-          ) {
-            add(fixedIter.current());
-            fixedIter.next();
-          };
-          add((tick, source, writer, key, values));
-          while (
-            !fixedIter.isEnd() &&
-            fixedIter.current().i3 == key &&
-            fixedIter.current().i1 == source
-          ) {
-            fixedIter.next();
-          };
-        };
-        while (!fixedIter.isEnd() && fixedIter.current().i3 == key) {
-          add(fixedIter.current());
-          fixedIter.next();
-        };
-      };
-
-      while (!fixedIter.isEnd()) {
+    for (key => map in this.data) {
+      while (!fixedIter.isEnd() && fixedIter.current().i3 < key) {
         add(fixedIter.current());
         fixedIter.next();
       };
-
-      lastOpt match {
-      | None() -> void
-      | Some(lastRow) -> addHelper(lastRow)
+      for (tickSourceValues in map.items()) {
+        (tick, source, writer, values) = tickSourceValues;
+        while (
+          !fixedIter.isEnd() &&
+          fixedIter.current().i3 == key &&
+          fixedIter.current().i1 < source
+        ) {
+          add(fixedIter.current());
+          fixedIter.next();
+        };
+        add((tick, source, writer, key, values));
+        while (
+          !fixedIter.isEnd() &&
+          fixedIter.current().i3 == key &&
+          fixedIter.current().i1 == source
+        ) {
+          fixedIter.next();
+        };
       };
+      while (!fixedIter.isEnd() && fixedIter.current().i3 == key) {
+        add(fixedIter.current());
+        fixedIter.next();
+      };
+    };
 
-      FixedDataMap::create(data, tombs)
-    });
+    while (!fixedIter.isEnd()) {
+      add(fixedIter.current());
+      fixedIter.next();
+    };
+
+    lastOpt match {
+    | None() -> void
+    | Some(lastRow) -> addHelper(lastRow)
+    };
+
+    FixedDataMap::create(data, tombs)
   }
 
   fun purge(limit: Tick): this {
@@ -2140,8 +2138,7 @@ base class EagerDir protected {
       contextDirtyReaders.maybeGet(childName) match {
       | None() -> void
       | Some(dirtyKeys) ->
-        keys = parent.typed().castKeySet(dirtyKeys).values();
-        !dirty = withRegionFold(None(), keys, dirty, (_, key, dirtyInRegion) ~> {
+        for (key in parent.typed().castKeySet(dirtyKeys)) {
           for (p in parentMaps) {
             p.ranges match {
             | Some(
@@ -2150,122 +2147,113 @@ base class EagerDir protected {
               !ranges.any(range -> range.start <= key && key <= range.end)
             ) ->
               void
-            | _ -> !dirtyInRegion = dirtyInRegion.set(key)
+            | _ -> !dirty = dirty.set(key)
             }
-          };
-          dirtyInRegion;
-        })
+          }
+        }
       }
     };
     parentDirtyOpt match {
     | None() -> void
     | Some(dirtyKeys) ->
-      keys = parent.typed().castKeySet(dirtyKeys).values();
-      !dirty = withRegionFold(None(), keys, dirty, (_, key, dirtyInRegion) ~> {
+      for (key in parent.typed().castKeySet(dirtyKeys)) {
         for (p in parentMaps) {
           p.ranges match {
           | Some(
             ranges,
           ) if (!ranges.any(range -> range.start <= key && key <= range.end)) ->
             void
-          | _ -> !dirtyInRegion = dirtyInRegion.set(key)
+          | _ -> !dirty = dirty.set(key)
           }
-        };
-        dirtyInRegion;
-      })
+        }
+      }
     };
 
     runRows = (
-      context: mutable Context,
+      ctx: mutable Context,
       rowIter: mutable Iterator<Key>,
       preparedMaps: Array<Parent>,
       initialChild: EagerDir,
     ) ~> {
-      withRegionFold(
-        Some(context),
-        rowIter,
-        initialChild,
-        (contextOpt, key, child) ~> {
-          ctx = contextOpt.fromSome();
-          arrow = TArrowKey::create{parentName, childName, key};
-          ctx.enter(arrow, timeStack);
-          path = Path::create(parentName, key);
-          oldInfo = child.getOld(path);
-          newDirsCopy = ctx.newDirs;
-          readsCopy = ctx.reads;
-          ctx.!newDirs = SortedSet<DirName>[];
-          ctx.!reads = SortedSet<Path>[];
+      child = initialChild;
+      for (key in rowIter) {
+        arrow = TArrowKey::create{parentName, childName, key};
+        ctx.enter(arrow, timeStack);
+        path = Path::create(parentName, key);
+        oldInfo = child.getOld(path);
+        newDirsCopy = ctx.newDirs;
+        readsCopy = ctx.reads;
+        ctx.!newDirs = SortedSet<DirName>[];
+        ctx.!reads = SortedSet<Path>[];
 
-          writes = if (preparedMaps.size() == 1) {
-            // A single map already groups its writes by output key. Reuse its
-            // arrays instead of collecting them into vectors and copying again.
+        writes = if (preparedMaps.size() == 1) {
+          // A single map already groups its writes by output key. Reuse its
+          // arrays instead of collecting them into vectors and copying again.
+          writer = mutable Writer{};
+          preparedMaps[0].mapper.map(
+            ctx,
+            writer,
+            key,
+            parent.getIterForUpdate(ctx, key),
+          );
+          writer.writes
+        } else {
+          // Multiple maps from the same parent contribute in callback order.
+          mvalues = SortedMap<Key, mutable Vector<File>>[];
+          for (p in preparedMaps) {
             writer = mutable Writer{};
-            preparedMaps[0].mapper.map(
-              ctx,
-              writer,
-              key,
-              parent.getIterForUpdate(ctx, key),
-            );
-            writer.writes
-          } else {
-            // Multiple maps from the same parent contribute in callback order.
-            mvalues = SortedMap<Key, mutable Vector<File>>[];
-            for (p in preparedMaps) {
-              writer = mutable Writer{};
-              p.mapper.map(ctx, writer, key, parent.getIterForUpdate(ctx, key));
-              for (k => rvalues in writer.writes) {
-                if (!mvalues.containsKey(k)) {
-                  !mvalues = mvalues.set(k, mutable Vector[]);
-                };
-                mvalues[k].extend(rvalues);
+            p.mapper.map(ctx, writer, key, parent.getIterForUpdate(ctx, key));
+            for (k => rvalues in writer.writes) {
+              if (!mvalues.containsKey(k)) {
+                !mvalues = mvalues.set(k, mutable Vector[]);
               };
-            };
-            mvalues.map((_, values) -> values.toArray())
-          };
-
-          newDirs = ctx.newDirs;
-          reads = ctx.getReads();
-          ctx.!newDirs = newDirsCopy;
-          ctx.!reads = readsCopy;
-
-          !child = child.updateNewDirs(ctx, path, newDirs);
-
-          ctx.replaceDeps(arrow, oldInfo.getReads(), reads);
-
-          for (k => values in writes) {
-            !child = child.writeEntry(ctx, path, path, k, values);
-          };
-
-          // Let's remove the keys that no longer exist.
-          for (k in oldInfo.getKeys()) {
-            if (!writes.containsKey(k)) {
-              !child = child.writeEntry(ctx, path, path, k, Array[]);
+              mvalues[k].extend(rvalues);
             };
           };
+          mvalues.map((_, values) -> values.toArray())
+        };
 
-          // We need to remember what keys we produced for the next
-          // time around. Forwarding a single key needs no temporary key array.
-          minfo = if (
-            writes.size() == 1 &&
-            newDirs.isEmpty() &&
-            reads.isEmpty()
-          ) {
-            MInfoSingle(writes.minimum().fromSome().i0)
-          } else {
-            MInfo::create(
-              writes.keys().collect(Array),
-              newDirs.toArray(),
-              reads.toArray(),
-            )
+        newDirs = ctx.newDirs;
+        reads = ctx.getReads();
+        ctx.!newDirs = newDirsCopy;
+        ctx.!reads = readsCopy;
+
+        !child = child.updateNewDirs(ctx, path, newDirs);
+
+        ctx.replaceDeps(arrow, oldInfo.getReads(), reads);
+
+        for (k => values in writes) {
+          !child = child.writeEntry(ctx, path, path, k, values);
+        };
+
+        // Let's remove the keys that no longer exist.
+        for (k in oldInfo.getKeys()) {
+          if (!writes.containsKey(k)) {
+            !child = child.writeEntry(ctx, path, path, k, Array[]);
           };
-          // The source cannot be removed from old here
-          // => prevent getting fixed data minfo on multiple call during update
-          !child.old[path] = minfo;
-          ctx.leave(arrow);
-          child
-        },
-        preparedMaps.all(p -> p.mapper.collectsRows()),
-      );
+        };
+
+        // We need to remember what keys we produced for the next
+        // time around. Forwarding a single key needs no temporary key array.
+        minfo = if (
+          writes.size() == 1 &&
+          newDirs.isEmpty() &&
+          reads.isEmpty()
+        ) {
+          MInfoSingle(writes.minimum().fromSome().i0)
+        } else {
+          MInfo::create(
+            writes.keys().collect(Array),
+            newDirs.toArray(),
+            reads.toArray(),
+          )
+        };
+        // The source cannot be removed from old here
+        // => prevent getting fixed data minfo on multiple call during update
+        !child.old[path] = minfo;
+        ctx.leave(arrow)
+      };
+      child
     };
     if (!parentMaps.any(p -> p.mapper is ParallelMapper _)) {
       // Ordinary maps retain their original single iterator and region policy.

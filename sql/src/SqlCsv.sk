@@ -485,46 +485,38 @@ fun applyDiffStrategy(
 
     dir = newRoot.unsafeGetEagerDir(table.dirName);
 
-    !dir = SKStore.withRegionFoldRec(
-      Some(newRoot),
-      rows,
-      dir,
-      (optContext, row, newDir) ~> {
-        ctx = optContext.fromSome();
-        key: SKStore.Key = SKDB.RowKey::create(row.setRepeat(1), table.kinds);
-        for ((tick, source, _) in newDir.unsafeGetDataIterWithoutTombs(key)) {
-          if (tick.value < snapshot.default(0) || source == writer) {
-            !newDir = newDir.writeEntry(
-              ctx,
-              source,
-              writer,
-              key,
-              Array<SKStore.File>[],
-              true,
-            );
-          }
-        };
-
-        if (row.repeat > 0) {
-          !newDir = newDir.writeEntry(
-            ctx,
+    for (row in rows) {
+      key: SKStore.Key = SKDB.RowKey::create(row.setRepeat(1), table.kinds);
+      for ((tick, source, _) in dir.unsafeGetDataIterWithoutTombs(key)) {
+        if (tick.value < snapshot.default(0) || source == writer) {
+          !dir = dir.writeEntry(
+            newRoot,
+            source,
             writer,
-            writer,
-            SKDB.RowKey::create(row, table.kinds),
-            Array[row],
+            key,
+            Array<SKStore.File>[],
             true,
           );
-        };
+        }
+      };
 
-        // update incrementally to keep memory usage down. this has a
-        // significant effect for large write sets and negligible
-        // impact on performance
-        ctx.setDir(newDir);
-        ctx.update();
+      if (row.repeat > 0) {
+        !dir = dir.writeEntry(
+          newRoot,
+          writer,
+          writer,
+          SKDB.RowKey::create(row, table.kinds),
+          Array[row],
+          true,
+        );
+      };
 
-        newDir
-      },
-    );
+      // update incrementally to keep memory usage down. this has a
+      // significant effect for large write sets and negligible
+      // impact on performance
+      newRoot.setDir(dir);
+      newRoot.update();
+    };
 
     newRoot.setDir(dir);
     newRoot.update();
@@ -557,57 +549,42 @@ fun applyDiffStrategy(
 
     dir = newRoot.unsafeGetEagerDir(table.dirName);
 
-    !dir = SKStore.withRegionFoldRec(
-      Some(newRoot),
-      rows,
-      dir,
-      (optContext, row, newDir) ~> {
-        ctx = optContext.fromSome();
-        if (row.repeat < 1) {
-          key: SKStore.Key = SKDB.RowKey::create(row.setRepeat(1), table.kinds);
-          for ((tick, source, _) in newDir.unsafeGetDataIterWithoutTombs(key)) {
-            if (tick.value < snapshot.default(0) || source == writer) {
-              !newDir = newDir.writeEntry(
-                ctx,
-                source,
-                writer,
-                key,
-                Array[],
-                true,
-              );
-            }
-          };
-        } else {
-          for (edit in lwwEdits(
-            table,
-            snapshot.default(0),
-            writer,
-            primaryIdx,
-            ctx,
-            newDir,
-            row,
-          )) {
-            (editKey, (editSrc, editWriter, editFiles)) = edit;
-            !newDir = newDir.writeEntry(
-              ctx,
-              editSrc,
-              editWriter,
-              editKey,
-              editFiles,
-              true,
-            );
-          };
+    for (row in rows) {
+      if (row.repeat < 1) {
+        key: SKStore.Key = SKDB.RowKey::create(row.setRepeat(1), table.kinds);
+        for ((tick, source, _) in dir.unsafeGetDataIterWithoutTombs(key)) {
+          if (tick.value < snapshot.default(0) || source == writer) {
+            !dir = dir.writeEntry(newRoot, source, writer, key, Array[], true);
+          }
         };
+      } else {
+        for (edit in lwwEdits(
+          table,
+          snapshot.default(0),
+          writer,
+          primaryIdx,
+          newRoot,
+          dir,
+          row,
+        )) {
+          (editKey, (editSrc, editWriter, editFiles)) = edit;
+          !dir = dir.writeEntry(
+            newRoot,
+            editSrc,
+            editWriter,
+            editKey,
+            editFiles,
+            true,
+          );
+        };
+      };
 
-        // update incrementally to keep memory usage down. this has a
-        // significant effect for large write sets and negligible
-        // impact on performance
-        ctx.setDir(newDir);
-        ctx.update();
-
-        newDir
-      },
-    );
+      // update incrementally to keep memory usage down. this has a
+      // significant effect for large write sets and negligible
+      // impact on performance
+      newRoot.setDir(dir);
+      newRoot.update();
+    };
 
     newRoot.setDir(dir);
     newRoot.update();
@@ -671,58 +648,56 @@ fun parseTableChange(
   table: SKDB.DirDescr,
   line: String,
 ): Array<SKDB.RowValues> {
-  SKStore.withRegionValue(() ~> {
-    if (line.startsWith("^") || line.startsWith(":") || line.startsWith("\t")) {
-      invariant_violation("Not a table change")
-    };
+  if (line.startsWith("^") || line.startsWith(":") || line.startsWith("\t")) {
+    invariant_violation("Not a table change")
+  };
 
-    chars: mutable Vector<Char> = mutable Vector[];
-    iter = line.getIter();
-    repeat = loop {
-      c = iter.next() match {
-      | None() ->
-        print_error("Error: unexpected end of line");
-        skipExit(23)
-      | Some(x) -> x
-      };
-      if (c == '\t') {
-        break String::fromChars(chars.toArray()).toInt()
-      };
-      if (c < '0' || c > '9') {
-        print_error("Error: expected an integer");
-        skipExit(23)
-      };
-      chars.push(c);
+  chars: mutable Vector<Char> = mutable Vector[];
+  iter = line.getIter();
+  repeat = loop {
+    c = iter.next() match {
+    | None() ->
+      print_error("Error: unexpected end of line");
+      skipExit(23)
+    | Some(x) -> x
     };
+    if (c == '\t') {
+      break String::fromChars(chars.toArray()).toInt()
+    };
+    if (c < '0' || c > '9') {
+      print_error("Error: expected an integer");
+      skipExit(23)
+    };
+    chars.push(c);
+  };
 
-    // parse out the remainder of the line - the csv values
-    str = line.sub(iter, line.length() - chars.size() - 1);
-    values = mutable Vector[];
-    strIter = str.getIter();
-    next = () -> {
-      val = strIter.next();
-      val match {
-      | None() -> '\n'
-      | Some(x) -> x
-      }
-    };
-    for (value in lex(next)) {
-      values.push(value);
-    };
-    cvalues = values.map(parseCSVValue);
-    // empty params since no placeholders in skdb diff write-csv
-    params: Map<String, P.Value> = Map[];
-    SKDB.computeInsert(
-      context.mclone(),
-      params,
-      false,
-      0,
-      None(),
-      Array[cvalues.toArray()],
-      table,
-      repeat,
-    );
-  })
+  // parse out the remainder of the line - the csv values
+  str = line.sub(iter, line.length() - chars.size() - 1);
+  values = mutable Vector[];
+  strIter = str.getIter();
+  next = () -> {
+    val = strIter.next();
+    val match {
+    | None() -> '\n'
+    | Some(x) -> x
+    }
+  };
+  for (value in lex(next)) {
+    values.push(value);
+  };
+  cvalues = values.map(parseCSVValue);
+  // empty params since no placeholders in skdb diff write-csv
+  params: Map<String, P.Value> = Map[];
+  SKDB.computeInsert(
+    context.mclone(),
+    params,
+    false,
+    0,
+    None(),
+    Array[cvalues.toArray()],
+    table,
+    repeat,
+  )
 }
 
 class FinalTableDiff(
