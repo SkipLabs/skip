@@ -128,7 +128,7 @@ static char* SKIP_intern_obj(sk_stack_t* st, char* obj) {
         for (i = 0; i < refMaskWordBitSize && size > 0; i++) {
           if ((ty->m_refMask[mask_slot] >> i) & 1) {
             void** ptr = (void**)ohead;
-            if (*ptr != NULL) {
+            if (*ptr != NULL && !sk_is_tagged_int(*ptr)) {
               void** slot = (void**)rhead;
               sk_stack_push(st, ptr, slot);
             }
@@ -274,8 +274,8 @@ void sk_intern_abort_cleanup(void) {
 #endif
 
 void* SKIP_intern_shared(void* obj) {
-  if (obj == NULL) {
-    return NULL;
+  if (obj == NULL || sk_is_tagged_int(obj)) {
+    return obj;
   }
 
 #ifdef SKIP32
@@ -320,6 +320,9 @@ void* SKIP_intern_shared(void* obj) {
   while (st->head > 0) {
     sk_value_t delayed = sk_stack_pop(st);
     void* toCopy = *delayed.value;
+    if (sk_is_tagged_int(toCopy)) {
+      continue;
+    }
     size_t obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
     int gc_owned = (obstack_idx >= nbr_pages && sk_intern_gc_owns_hook != NULL)
                        ? sk_intern_gc_owns_hook(toCopy)

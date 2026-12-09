@@ -1277,6 +1277,9 @@ static int sk_is_blob_ptr(void* ptr) {
 }
 
 int sk_is_static(void* ptr) {
+  if (sk_is_tagged_int(ptr)) {
+    return 1;
+  }
   uintptr_t p = (uintptr_t)ptr;
   int in_graph =
       (ginfo != NULL && (uintptr_t)ginfo <= p && p < (uintptr_t)ginfo->end);

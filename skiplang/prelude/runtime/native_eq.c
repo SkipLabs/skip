@@ -92,6 +92,11 @@ SkipInt SKIP_native_eq_helper(sk_stack_t* st, char* obj1, char* obj2) {
     return 1;
   }
 
+  if (sk_is_tagged_int(obj1) || sk_is_tagged_int(obj2) ||
+      (uintptr_t)obj1 >= (uintptr_t)-64 || (uintptr_t)obj2 >= (uintptr_t)-64) {
+    return 1;
+  }
+
   uint32_t isString1 = SKIP_is_string(obj1);
   uint32_t isString2 = SKIP_is_string(obj2);
 

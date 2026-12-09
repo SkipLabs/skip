@@ -77,6 +77,8 @@ class ClassLayout(
   sourceUnit: String = "",
   // Target pointer size in bytes (4 for wasm32, 8 for 64-bit native).
   ptrSize: Int = 8,
+  // 1-word 63-bit tagged immediate integer representation (@tagged_int, 64-bit only).
+  isTaggedInt: Bool = false,
 ) {
   fun slot(path: String): Slot {
     this.slots.find(s -> s.path == path) match {
@@ -657,6 +659,24 @@ fun layoutOf(
   } else {
     max(ptrSize, slotsSize(slots, ptrSize, ptrSize))
   };
+  hasTaggedIntAnn = annotationsContain(
+    gclass.annotations,
+    "@tagged_int",
+    gclass.pos,
+  );
+  if (hasTaggedIntAnn) {
+    if (
+      kind != LObject() ||
+      slots.size() != 1 ||
+      slots[0].scalar != IR.SInt(64)
+    ) {
+      SkipError.error(
+        gclass.pos,
+        "@tagged_int class must be a final class with a single Int field",
+      )
+    }
+  };
+  isTaggedInt = hasTaggedIntAnn && ptrSize == 8;
   path = gclass.pos.file.path;
   sourceUnit = if (t.targs.isEmpty() && path != "<builtin>") path else "";
   ClassLayout(
@@ -669,6 +689,7 @@ fun layoutOf(
     identity,
     sourceUnit,
     ptrSize,
+    isTaggedInt,
   )
 }
 

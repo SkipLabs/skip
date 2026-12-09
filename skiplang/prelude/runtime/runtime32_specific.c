@@ -62,6 +62,9 @@ void SKIP_skstore_end_of_init() {
 }
 
 int sk_is_static(void* ptr) {
+  if (sk_is_tagged_int(ptr)) {
+    return 1;
+  }
   return (char*)ptr < end_of_static;
 }
 

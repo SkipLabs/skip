@@ -95,7 +95,9 @@ fun optionStyle(
     optionStyle(context, converter, asApply(t.targs[0])) match {
     | FlagStyle() -> FlagStyle()
     | SentinelStyle(path, ptr) ->
-      SentinelStyle(dotJoin("valueIfSome.value", path), ptr - 1)
+      // Decrement by 2 so all Option sentinels (0, -2, -4, ...) remain even
+      // and never collide with odd 1-word tagged immediate pointers ((n << 1) | 1).
+      SentinelStyle(dotJoin("valueIfSome.value", path), ptr - 2)
     }
   | _ ->
     gclass = converter.getGClass(context, t.generic, FileRange.builtin);

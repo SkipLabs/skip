@@ -238,8 +238,9 @@ SkipInt SKIP_estimate_bytes(char* root) {
     char* obj = work[--sp];
     if (obj == NULL) continue;
     uintptr_t key = (uintptr_t)obj;
-    // Ignore sentinel values (e.g. FastOption.SentinelOption = -1, -2, ...).
-    if (key < 64 || key >= (uintptr_t)-64) continue;
+    // Ignore sentinel values (e.g. FastOption.SentinelOption = -2, -4, ...)
+    // and 1-word tagged immediate ints (bit 0 set).
+    if (key < 64 || key >= (uintptr_t)-64 || sk_is_tagged_int(obj)) continue;
 
     // Open-addressed visited check (capacity 1024).
     size_t idx = ((key >> 3) ^ (key >> 13)) & 1023;
@@ -393,7 +394,7 @@ char* SKIP_canonical_blake3(char* root) {
         continue;
       }
       uintptr_t key = (uintptr_t)cur;
-      if (key < 64 || key >= (uintptr_t)-64) {
+      if (key < 64 || key >= (uintptr_t)-64 || sk_is_tagged_int(cur)) {
         uint8_t buf[9];
         buf[0] = 0x04;
         uint64_t v = (uint64_t)(int64_t)(intptr_t)key;

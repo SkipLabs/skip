@@ -51,6 +51,11 @@ void sk_print_ctx_table(void);
   ((type*)((char*)ptr_is_a_type_member_array(ptr, type, member) - \
            offsetof(type, member)))
 
+// 1-word 63-bit tagged immediate integers use bit 0 = 1 ((n << 1) | 1).
+// All Skip heap objects are 8-byte aligned (bit 0 = 0), and Option sentinels
+// are even (0, -2, -4, ...), so odd pointers are always tagged immediates.
+#define sk_is_tagged_int(ptr) (((uintptr_t)(ptr) & 1) != 0)
+
 /*****************************************************************************/
 /* The error code thrown by the runtime. */
 /*****************************************************************************/

@@ -34,7 +34,7 @@ void free_intern(char* obj, size_t memsize, size_t leftsize) {
 }
 
 void sk_free_obj(sk_stack_t* st, char* obj) {
-  if (obj == NULL) {
+  if (obj == NULL || sk_is_tagged_int(obj)) {
     return;
   }
 
