@@ -40,7 +40,7 @@ root.
 | Inlined code in the debugger | Positions of the callee (`InlinedPos`) | Position of the call; the callee's variables are not described |
 | `@debug` (no CSE of calls) | Respected by the optimizer | Respected (`CSE.sk`) |
 | CSE of calls | Same rule (`peephole.sk`, canCSECall), also on virtual calls whose implementations all allow it | Direct calls only, not on invokes; not on intrinsics, which LLVM merges once expanded |
-| `@cpp_virtual` (no devirtualization) | Respected | Ignored: calls on final receivers, and on receivers built in the function after inlining, are devirtualized |
+| `@cpp_virtual` (no devirtualization) | Respected | Respected for final base-class method devirtualization (`Convert.sk`); calls on final receivers, receivers built in the function after inlining, and single-live-subtype virtual calls are still devirtualized |
 | `@no_return`, `@no_throw`, `@may_alloc` on natives | Used by the optimizer and the GC analysis | Same (`Effects.sk`, `Alloc.sk`) |
 | Whether a function returns, throws | Computed per body after optimization (`returns`, `canThrow`); calls that do not return end their block (`ipa.sk`); `noreturn`/`nounwind` on definitions, `noreturn` on calls | Computed per body before inlining, by strongly connected components (`Effects.sk`); same uses, and invokes of functions that do not throw become calls. Virtual calls: the union of the method tables' targets (the existing backend assumes they return and throw) |
 | Inlining cost of the paths that never return (`throw`, `invariant_violation`) | Counted | Free (`ReactiveInline.coldBlocks`): `Int::chr` is inlined |

@@ -2402,6 +2402,10 @@ mutable class Specializer{
       )
     };
     if (!this.subtypes.containsValue(context, super.sclass.id, sub.sclass.id)) {
+      hadConcrete =
+        sub.sclass.kind.isKClass() &&
+        !super.sclass.kind.isFinal() &&
+        this.hasConcreteSubtype(super.sclass.id);
       this.subtypesAdd(super.sclass.id, sub.sclass.id);
       this.supertypesAdd(sub.sclass.id, super.sclass.id);
 
@@ -2414,10 +2418,21 @@ mutable class Specializer{
 
       // Track all methods callable on concrete classes (by casting to some
       // supertype) so we know what to compile for them. We don't need to do
-      // this for base classes or value classes.
-      if (sub.sclass.kind.isKClass()) {
+      // this for base classes or value classes, nor for methods that are
+      // devirtualized directly on `super` (final classes or non-overridable
+      // concrete methods with no per-subclass copydown). For final methods on
+      // a KBase `super`, request the host implementation once `super` gains
+      // its first live concrete subtype so uninhabited or polymorphically
+      // recursive base classes do not diverge during specialization.
+      if (sub.sclass.kind.isKClass() && !super.sclass.kind.isFinal()) {
         for (m => _ in super.methods) {
-          !sub = this.noteCalledMethod(context, sub, m)
+          if (this.isMethodFinalOn(super, m.name)) {
+            if (!hadConcrete) {
+              !super = this.addMethod(context, super, m, true)
+            }
+          } else {
+            !sub = this.noteCalledMethod(context, sub, m)
+          }
         }
       }
     };
@@ -3544,6 +3559,29 @@ mutable class Specializer{
     }
   }
 
+  mutable fun hasConcreteSubtype(id: SClassID): Bool {
+    this.trackedSubtypesGet(id).any(subID ->
+      this.trackedSClassGet(subID).sclass.kind.isKClass()
+    )
+  }
+
+  mutable fun isMethodFinalOn(info: readonly SClassInfo, method: String): Bool {
+    this.findMethod(info, method) match {
+    | Some((_, gmethod)) -> gmethod.isFinal
+    | None() -> false
+    }
+  }
+
+  mutable fun finalMethodHost(
+    info: readonly SClassInfo,
+    method: String,
+  ): ?SClassID {
+    this.findMethod(info, method) match {
+    | Some((hostID, gmethod)) if (gmethod.isFinal) -> Some(hostID)
+    | _ -> None()
+    }
+  }
+
   // add entry to info's method map, and optionally request
   // implementation function
   private mutable fun addMethod(
@@ -3555,7 +3593,9 @@ mutable class Specializer{
     this.findMethod(info, m.name) match {
     | Some((hostID, gmethod)) ->
       // add mapping from method name to host sclass id
-      !info = info.setMethods(this, info.methods.set(m, hostID));
+      if (!info.methods.containsKey(m)) {
+        !info = info.setMethods(this, info.methods.set(m, hostID))
+      };
       // optionally request implementation
       if (requestImpl) {
         gmethod.function match {
@@ -3596,29 +3636,33 @@ mutable class Specializer{
       // calls into "unreachable". This is important because tAny is a "bottom"
       // type that claims to implement all methods, but this is a lie.
       void
+    } else if (receiver.sclass.kind.isFinal()) {
+      // Final class: the call will be devirtualized directly during
+      // specialization, so we do not need to compile per-subtype copies for
+      // vtable entries.
+      if (!receiver.methods.containsKey(m)) {
+        !receiver = this.addMethod(context, receiver, m, true)
+      }
+    } else if (this.isMethodFinalOn(receiver, m.name)) {
+      // Non-overridable concrete method with no per-subclass copydown on a
+      // KBase receiver: devirtualize directly to the host without fanning out
+      // to subclasses or emitting vtable slots, but only request compilation
+      // once `receiver` has at least one live concrete subtype so uninhabited
+      // or polymorphically recursive base classes do not diverge.
+      hasConcrete = this.hasConcreteSubtype(receiver.sclass.id);
+      if (hasConcrete || !receiver.methods.containsKey(m)) {
+        !receiver = this.addMethod(context, receiver, m, hasConcrete)
+      }
     } else if (!receiver.methods.containsKey(m)) {
       // Tell all concrete subtypes, including itself if appropriate, about
       // the method.
       // Whenever we notice a method being callable on a final class, we
       // force whatever implementation it inherits to be compiled, since
       // we might need it at runtime.
-      // But as an exception to this rule, if receiver is
-      // a final class, we know the call will be devirtualized during
-      // specialization, so we don't need to compile any other versions
-      // to make sure there's a vtable entry at runtime. For example,
-      // if we have a call to MyFinalClass<Animal>::someMethod, we do not
-      // need compile MyFinalClass<Cow>::someMethod, even though it's
-      // technically a subtype. If someone casts MyFinalClass<Cow> to
-      // MyFinalClass<Animal> and calls this method, it will just invoke
-      // the devirtualized implementation directly.
-      if (receiver.sclass.kind.isFinal()) {
-        !receiver = this.addMethod(context, receiver, m, true)
-      } else {
-        for (subID in this.trackedSubtypesGet(receiver.sclass.id)) {
-          info = this.trackedSClassGet(subID);
-          if (!info.methods.containsKey(m)) {
-            _ = this.addMethod(context, info, m, info.sclass.kind.isFinal())
-          }
+      for (subID in this.trackedSubtypesGet(receiver.sclass.id)) {
+        info = this.trackedSClassGet(subID);
+        if (!info.methods.containsKey(m)) {
+          _ = this.addMethod(context, info, m, info.sclass.kind.isFinal())
         }
       }
     };
@@ -5047,6 +5091,19 @@ mutable class FunSpecializer{
     for (c in this.callers) {
       tc = objType.typeInSuperposition(c);
       info = this.specializer.trackedSClassGet(tc.sclassID);
+      if (
+        !info.sclass.kind.isFinal() &&
+        !this.specializer.hasConcreteSubtype(info.sclass.id)
+      ) {
+        this.setValueFromID(
+          callID,
+          this.unreachable(
+            pos,
+            `Method ${method} called on uninhabited base class ${info.sclass}`,
+          ),
+        );
+        return void
+      };
       msposn = msmap[c];
       methodKey = MethodKey(method, msposn);
       sclassID = info.methods.maybeGet(methodKey) match {
@@ -5255,9 +5312,24 @@ mutable class FunSpecializer{
     // classes with different methods and need to use a virtual dispatch.
     // But for now this is expedient to guarantee Array::size gets
     // divirtualized etc.
-    isFinal = objType.forEachTclass(t ->
-      this.getSClass(t.sclassID).kind.isFinal()
-    );
+    isFinal =
+      objType.forEachTclass(t -> this.getSClass(t.sclassID).kind.isFinal()) ||
+      {
+        hostID = (None() : ?SClassID);
+        objType.forEachTclass(t -> {
+          info = this.specializer.trackedSClassGet(t.sclassID);
+          this.specializer.finalMethodHost(info, call.method) match {
+          | Some(id) ->
+            hostID match {
+            | None() ->
+              !hostID = Some(id);
+              true
+            | Some(prev) -> prev == id
+            }
+          | None() -> false
+          }
+        })
+      };
 
     // Figure out what the targs are. See comments for
     // computeMethodTargs for why we need to do this.

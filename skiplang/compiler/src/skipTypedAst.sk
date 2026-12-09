@@ -109,6 +109,9 @@ base class Callable_def{
 class Method_def{
   visibility: (FileRange, Visibility),
   overridable_: ?FileRange,
+  // True when no subclass can override this method or receive a per-subclass
+  // copydown copy, so calls on a base-class receiver can devirtualize directly.
+  is_final: Bool = false,
   kind: SkipNamedAst.FieldKind,
   from_: Name,
   /* source for the body of the method */

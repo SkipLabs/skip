@@ -412,6 +412,18 @@ fun findMethod(
   }
 }
 
+fun isMethodFinal(
+  context: mutable SKStore.Context,
+  converter: O.Converter,
+  t: O.GTapply,
+  method: String,
+): Bool {
+  findMethod(context, converter, t, method) match {
+  | Some((_, gmethod)) -> gmethod.isFinal
+  | None() -> false
+  }
+}
+
 // Method type arguments after `tparamInherit`: a call compiled against
 // `source::method` (e.g. a trait method with zero tparams) may dispatch to a
 // class method that takes its own tparams (or vice versa). Mirrors
