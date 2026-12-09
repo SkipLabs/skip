@@ -187,6 +187,34 @@ mutable class MutCat(mutable c: Cat) extends MutCov<Cat> {
   }
 }
 
+// Inherited `tparamInherit`: trait Grand<Int>::pick takes 0 method tparams,
+// Parent overrides it with 1 method tparam, and Mid inherits Parent's final
+// method without copying it down. Calling via a generic bound on Grand<Int>
+// with M = Mid must resolve Parent's tparamInherit in both backends.
+trait TparamGrand<T> {
+  fun pick(x: T): T;
+}
+
+base class TparamParent uses TparamGrand<Int> {
+  fun pick<U: Int>(x: U): U {
+    x
+  }
+}
+
+base class TparamMid extends TparamParent
+class TparamLeafA() extends TparamMid
+class TparamLeafB<K>(_k: K) extends TparamMid
+
+@no_inline
+fun callTparamPick<M: TparamGrand<Int>>(m: M, v: Int): Int {
+  m.pick(v)
+}
+
+@no_inline
+fun hideTparamMid(m: TparamMid): TparamMid {
+  m
+}
+
 // Base class mentioning `this` type (is_self_parameterized == true) and
 // base class with an abstract associated type (copydownSourceAllowsOmission == false):
 // neither may mis-devirtualize across subclasses.
@@ -417,7 +445,12 @@ fun main(): void {
   print_string(r.sizeHint().toString());
   print_string(r.toArray().map(n -> n.toString()).join(","));
   si = "abcdef".getIter().drop(2);
-  print_string(si.collect(Array).map(c -> c.toString()).join(""))
+  print_string(si.collect(Array).map(c -> c.toString()).join(""));
+
+  // 12. Inherited tparamInherit on a final base-class method
+  tp1 = callTparamPick(hideTparamMid(TparamLeafA()), 41);
+  tp2 = callTparamPick(hideTparamMid(TparamLeafB("k")), 42);
+  print_string(`${tp1},${tp2}`)
 }
 
 module end;

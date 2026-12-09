@@ -1767,11 +1767,10 @@ mutable class Specializer{
   ): T {
     tparamEnv = tparamEnvOrig;
     objTypeInfo = sp.trackedSClassGet(objType.sclassID);
-    objTypeGClass = objTypeInfo.gclass;
 
     gtargs = call.targs;
-    objTypeGClass.methods.maybeGet(call.method) match {
-    | Some(gmethod) ->
+    sp.findMethod(objTypeInfo, call.method) match {
+    | Some((hostID, gmethod)) ->
       gmethod.tparamInherit.maybeGet(call.source) match {
       | Some(replacement) ->
         // We've got a tricky case like a call on a Trait that
@@ -1779,7 +1778,13 @@ mutable class Specializer{
         // needs one. So we use this table to figure out what
         // the actual targs are.
 
-        env2 = makeTypeMap(objTypeGClass.tparams, sp.getTargs(objType), pos);
+        hostInfo = sp.trackedSClassGet(hostID);
+        hostTclass = Tclass(hostID, objType.mutability);
+        env2 = makeTypeMap(
+          hostInfo.gclass.tparams,
+          sp.getTargs(hostTclass),
+          pos,
+        );
         if (gtargs.isEmpty()) {
           k(context, sp, (replacement, env2))
         } else {
