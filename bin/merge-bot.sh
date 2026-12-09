@@ -493,11 +493,12 @@ JQ_SCAN_RED_NOAUTO="$JQ_DEFS"'
 ] | sort_by(.expectedCiSeconds, .number)'
 
 # Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
-# Output: auto-merge PRs that are NOT behind and currently have CI running
-# (possibly about to be merged by GitHub). Checked once on startup in cmd_run
-# so we don't immediately rebase another PR into a race with an already
-# in-flight merge. Label-only PRs (without autoMergeRequest) are excluded here
-# because GitHub will not merge them on its own.
+# Output: auto-merge PRs that are NOT behind and currently have non-red CI
+# running (possibly about to be merged by GitHub, e.g. someone else merging).
+# Checked before every `pick` in cmd_run so we don't rebase another PR into a
+# race with an already in-flight merge. Label-only PRs (without
+# autoMergeRequest) are excluded here because GitHub will not merge them on
+# its own.
 # shellcheck disable=SC2016
 JQ_INFLIGHT="$JQ_DEFS"'
 ([ .[] | {key: (.number | tostring), value: true} ] | from_entries) as $by_num |
@@ -508,7 +509,7 @@ JQ_INFLIGHT="$JQ_DEFS"'
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
   | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
   | select((needs_rebase | not) and (ci_state == "pending"))
-  | { number, title, branch: .headRefName, mergeStateStatus }
+  | { number, title, branch: .headRefName, headRefOid, mergeStateStatus }
 ] | sort_by(.number)'
 
 # Input: scan output array. Output: scheduling decision.
@@ -1914,22 +1915,35 @@ cmd_run() {
     acquire_lock
     ensure_clone
     log "merge-bot run: repo=$REPO poll=${POLL_SECONDS}s ci-timeout=${CI_TIMEOUT}s ci-fix-attempts=$CI_FIX_ATTEMPTS dry-run=$DRY_RUN agent=${AGENT_CMD:-<default vibe>}"
-    # Startup guard (only on start): if an up-to-date auto-merge PR already has
-    # CI running, wait for it to settle before picking another PR to rebase.
-    local inflight ipr irc
-    if inflight=$(scan_json "$JQ_INFLIGHT"); then
-        ipr=$(jq -r '.[0].number // empty' <<<"$inflight")
-        if [ -n "$ipr" ]; then
-            log "startup: PR $ipr is auto-merge + up-to-date with CI running; waiting up to ${CI_TIMEOUT}s before picking another PR"
-            irc=0
-            cmd_wait "$ipr" "$CI_TIMEOUT" || irc=$?
-            log "startup: finished waiting on PR $ipr (rc=$irc); entering normal loop"
-        fi
-    fi
+    local inflight_timed_out=""
     while :; do
-        local dec action pr via_label rc
+        local dec action pr via_label rc inflight ipr ihead cand_pr cand_head irc
         rotate_log_if_large
         maybe_self_update # re-exec if a newer bot version was pushed to origin/$BASE_BRANCH
+        # Before picking another PR, wait if any up-to-date auto-merge PR
+        # already has non-red CI running (e.g. someone else merging something).
+        if inflight=$(scan_json "$JQ_INFLIGHT"); then
+            ipr=""
+            ihead=""
+            while IFS=$'\t' read -r cand_pr cand_head; do
+                [ -n "$cand_pr" ] || continue
+                if [[ "$inflight_timed_out" != *" ${cand_pr}:${cand_head} "* ]]; then
+                    ipr=$cand_pr
+                    ihead=$cand_head
+                    break
+                fi
+            done < <(jq -r '.[] | [(.number | tostring), (.headRefOid // "")] | @tsv' <<<"$inflight")
+            if [ -n "$ipr" ]; then
+                log "PR $ipr is auto-merge + up-to-date with non-red CI running; waiting up to ${CI_TIMEOUT}s before picking another PR"
+                irc=0
+                cmd_wait "$ipr" "$CI_TIMEOUT" || irc=$?
+                log "finished waiting on in-flight PR $ipr (rc=$irc)"
+                if [ "$irc" = "$EXIT_TIMEOUT" ]; then
+                    inflight_timed_out="${inflight_timed_out} ${ipr}:${ihead} "
+                fi
+                continue
+            fi
+        fi
         dec=$(cmd_pick) || {
             log "pick failed (transient gh/network error?); sleeping ${POLL_SECONDS}s"
             sleep "$POLL_SECONDS"
@@ -2296,9 +2310,16 @@ cmd_selftest() {
       {number: 32, title: "pending on non-main base", baseRefName: "feat/other", headRefName: "f32",
        headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false,
        autoMergeRequest: {mergeMethod: "MERGE"}, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE",
-       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}], files: []}
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}], files: []},
+      {number: 33, title: "red and still running", baseRefName: "main", headRefName: "f33",
+       headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false,
+       autoMergeRequest: {mergeMethod: "MERGE"}, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE",
+       statusCheckRollup: [
+         {__typename: "StatusContext", context: "ci/circleci: lint", state: "FAILURE"},
+         {__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}
+       ], files: []}
     ]' <<<"$fx")
-    check "startup inflight: selects only auto-merge + up-to-date + pending CI PR (#30, ignoring BEHIND #10 / no-auto #31 / non-main #32)" \
+    check "inflight: selects only auto-merge + up-to-date + non-red pending CI PR (#30, ignoring BEHIND #10 / no-auto #31 / non-main #32 / red+running #33)" \
         "[30]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_INFLIGHT" <<<"$fx_inflight" | jq -c '[.[].number]')"
 
     # wait evaluation: post-push lag guards against stale DIRTY / stale CI failure
