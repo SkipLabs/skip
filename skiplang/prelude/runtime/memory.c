@@ -42,13 +42,22 @@ typedef struct sk32_seg {
   void* free_list;
   struct sk32_seg* prev;
   struct sk32_seg* next;
-  uint32_t reserved[2];
+  uint8_t is_persistent;
+  uint8_t pad[3];
+  uint32_t reserved;
 } sk32_seg_t;
 _Static_assert(sizeof(sk32_seg_t) == SK32_SEG_HDR_SIZE,
                "sk32_seg_t must be 32 bytes");
 
-static sk32_seg_t* sk32_graph_partial[SK32_SMALL_SLOT_COUNT] = {0};
+static sk32_seg_t* sk32_p_graph_partial[SK32_SMALL_SLOT_COUNT] = {0};
+static sk32_seg_t* sk32_m_graph_partial[SK32_SMALL_SLOT_COUNT] = {0};
 static sk32_seg_t* sk32_noscan_partial[SK32_SMALL_SLOT_COUNT] = {0};
+
+static inline sk32_seg_t** sk32_partial_table(int is_noscan,
+                                              int is_persistent) {
+  if (is_noscan) return sk32_noscan_partial;
+  return is_persistent ? sk32_p_graph_partial : sk32_m_graph_partial;
+}
 static void* sk32_large_free[SK_ALLOC_SLOT_COUNT] = {0};
 static void* sk32_p_large_free[SK_ALLOC_SLOT_COUNT] = {0};
 static sk32_seg_t* sk32_free_segs = NULL;
@@ -266,7 +275,7 @@ static void* sk32_alloc_pool(size_t size, int is_noscan, int is_persistent) {
   size_t chunk_sz = sk_size_of_slot(slot);
 
   if (chunk_sz <= SK32_SEG_SMALL_MAX) {
-    sk32_seg_t** table = is_noscan ? sk32_noscan_partial : sk32_graph_partial;
+    sk32_seg_t** table = sk32_partial_table(is_noscan, is_persistent);
     sk32_seg_t* seg = table[slot];
     if (seg != NULL) {
       void* ptr;
@@ -299,6 +308,7 @@ static void* sk32_alloc_pool(size_t size, int is_noscan, int is_persistent) {
     seg->slot = (uint16_t)slot;
     seg->in_partial = 0;
     seg->is_noscan = (uint8_t)(is_noscan ? 1 : 0);
+    seg->is_persistent = (uint8_t)(is_persistent ? 1 : 0);
     seg->live_count = 1;
     seg->bump_off = (uint32_t)(SK32_SEG_HDR_SIZE + chunk_sz);
     seg->free_list = NULL;
@@ -401,8 +411,11 @@ static void sk32_free_pool(void* ptr, size_t size, int is_persistent) {
 
   if (chunk_sz <= SK32_SEG_SMALL_MAX) {
     sk32_seg_t* seg = (sk32_seg_t*)((uintptr_t)ptr & ~SK32_SEG_MASK);
-    sk32_seg_t** table =
-        seg->is_noscan ? sk32_noscan_partial : sk32_graph_partial;
+    sk32_seg_t** table = sk32_partial_table(seg->is_noscan, seg->is_persistent);
+    if (seg->is_persistent && sk32_gc_oom_hook != NULL) {
+      dst_segs = &sk32_quarantine_p_segs;
+      dst_count = NULL;
+    }
     int was_full = !seg->in_partial;
     *(void**)ptr = seg->free_list;
     sk_persistent_write((char*)ptr, sizeof(void*));

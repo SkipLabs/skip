@@ -200,8 +200,7 @@ int test_w1_quarantine_isolation(void) {
   int bypassed = (reused != NULL && sk_gc_find_block(O->a) == reused &&
                   reused->has_young == 1 && SKIP_gc_major_collections() == 0);
   SKIP_gc_pop_frame(&frame.hdr);
-  // PINNED BUG: bypassed == 1 because sk_palloc and sk_malloc shared a segment.
-  return bypassed ? 0 : 1;
+  return (!bypassed && ((uintptr_t)M & ~SK32_SEG_MASK) != segP) ? 0 : 1;
 }
 
 // W2: sk_gc_obtain_fresh_block_gen must not return a freed block on OOM GC.
@@ -222,7 +221,7 @@ int test_w2_fresh_block_reentrant_oom(void) {
     sk32_free_seg_count--;
   }
   slot_t sl = sk_slot_of_size(512 * sizeof(uintptr_t));
-  sk32_graph_partial[sl] = NULL;
+  sk32_m_graph_partial[sl] = NULL;
 
   uintptr_t cur = ((uintptr_t)bump_pointer + SK32_SEG_MASK) & ~SK32_SEG_MASK;
   bump_pointer = (unsigned char*)cur;
@@ -253,7 +252,7 @@ int test_w3_large_alloc_reentrant_oom(void) {
     (void)sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
   }
   slot_t sl512 = sk_slot_of_size(128 * sizeof(sk_gc_large_t*));
-  sk32_graph_partial[sl512] = NULL;
+  sk32_m_graph_partial[sl512] = NULL;
   for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) sk32_large_free[s] = NULL;
   sk32_free_segs = NULL;
   sk32_free_seg_count = 0;
@@ -308,7 +307,7 @@ int test_w4_write_barrier_no_reentrant_gc(void) {
     (void)sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
   }
   slot_t sl1024 = sk_slot_of_size(256 * sizeof(void*));
-  sk32_graph_partial[sl1024] = NULL;
+  sk32_m_graph_partial[sl1024] = NULL;
   sk32_free_segs = NULL;
   sk32_free_seg_count = 0;
 
@@ -350,7 +349,8 @@ void test_w5_intern_oom_trigger(void) {
   sk32_free_segs = NULL;
   sk32_free_seg_count = 0;
   for (size_t s = 0; s < SK32_SMALL_SLOT_COUNT; s++) {
-    sk32_graph_partial[s] = NULL;
+    sk32_p_graph_partial[s] = NULL;
+    sk32_m_graph_partial[s] = NULL;
     sk32_noscan_partial[s] = NULL;
   }
 
@@ -438,7 +438,7 @@ void test_w8_void_exit_oom_trigger(void) {
   g_freed_lg = sk_gc_find_large_obj(r1_lg);
 
   slot_t sl256 = sk_slot_of_size(64 * sizeof(sk_gc_large_t*));
-  sk32_graph_partial[sl256] = NULL;
+  sk32_m_graph_partial[sl256] = NULL;
   sk32_free_segs = NULL;
   sk32_free_seg_count = 0;
   uintptr_t bp = ((uintptr_t)bump_pointer + SK32_SEG_MASK) & ~SK32_SEG_MASK;
@@ -494,7 +494,8 @@ int test_w9_copy_roots_inflight_obj(void) {
     (void)sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
   }
   for (size_t s = 0; s < SK32_SMALL_SLOT_COUNT; s++) {
-    sk32_graph_partial[s] = NULL;
+    sk32_p_graph_partial[s] = NULL;
+    sk32_m_graph_partial[s] = NULL;
     sk32_noscan_partial[s] = NULL;
   }
   for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) sk32_large_free[s] = NULL;
@@ -553,7 +554,7 @@ void test_w10_major_early_oom_trigger(void) {
     g_gc_heap.mark_stack.cap = 0;
   }
   slot_t sl = sk_slot_of_size(STACK_INIT_CAPACITY * sizeof(void*));
-  sk32_graph_partial[sl] = NULL;
+  sk32_m_graph_partial[sl] = NULL;
   sk32_free_segs = NULL;
   sk32_free_seg_count = 0;
   uintptr_t bp = ((uintptr_t)bump_pointer + SK32_SEG_MASK) & ~SK32_SEG_MASK;
