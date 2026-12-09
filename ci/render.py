@@ -580,7 +580,7 @@ def _bk_sidecars(
                 {"name": k, "value": str(v)} for k, v in env_map.items()
             ]
         containers.append(container)
-    plugins = [{"kubernetes": {"podSpecPatch": {"containers": containers}}}]
+    plugins = [{"kubernetes": {"sidecars": containers}}]
     return plugins, forwarded_env
 
 

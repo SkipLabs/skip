@@ -386,9 +386,7 @@ def test_buildkite_render_all_features() -> None:
             == "mirror.example/hub/cimg/base:2025.01"
         )
         # Sidecars inherit mirror prefix & PG env forwarded to main step
-        sidecars = by_key["skipruntime"]["plugins"][0]["kubernetes"][
-            "podSpecPatch"
-        ]["containers"]
+        sidecars = by_key["skipruntime"]["plugins"][0]["kubernetes"]["sidecars"]
         assert [c["image"] for c in sidecars] == [
             "mirror.example/hub/cimg/postgres:17.0",
             "mirror.example/hub/apache/kafka:4.1.1",
