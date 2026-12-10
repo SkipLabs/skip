@@ -123,6 +123,29 @@ fun evalExpr(e: Expr): Int {
   }
 }
 
+// Identical-offset GetField arms in TypeSwitch coalesce to one shared block
+// (TsA/TsC/TsE all have `pos` at offset 0; TsB/TsD both have `pos` at offset 8
+// because pointer fields are packed before scalars).
+base class TsNode {
+  children =
+  | TsA(pos: Int, x: Int)
+  | TsB(pos: Int, name: String)
+  | TsC(pos: Int, flag: Bool)
+  | TsD(extra: Int, pos: Int)
+  | TsE(pos: Int, f: Float)
+}
+
+@no_inline
+fun tsPos(n: TsNode): Int {
+  n match {
+  | TsA(p, _) -> p
+  | TsB(p, _) -> p
+  | TsC(p, _) -> p
+  | TsD(_, p) -> p
+  | TsE(p, _) -> p
+  }
+}
+
 // A match on strings: a switch on the string header (size and hash), then
 // one comparison. Cases of the same size, the empty string, non-ASCII text.
 @no_inline
@@ -201,6 +224,11 @@ fun main(): void {
   print_raw(`${readId(item)} ${readTag(item)} ${item.label}\n`);
   print_raw(
     `${evalExpr(ELit(5))} ${evalExpr(EAdd(1, 2))} ${evalExpr(EOther())}\n`,
+  );
+  print_raw(
+    `${tsPos(TsA(11, 1))} ${tsPos(TsB(22, "b"))} ${tsPos(TsC(33, true))} ${tsPos(
+      TsD(0, 44),
+    )} ${tsPos(TsE(55, 1.5))}\n`,
   );
   // String.split is a generator (String::splitIterator).
   print_raw("x=1;y=2".split(";").collect(Array).toString() + "\n");

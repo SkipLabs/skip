@@ -5,5 +5,12 @@ in sk.kind: = 0 @sk_backend_has_ancestor\(
 in sk.kind: = 1 switch i64 %
 in sk.evalExpr: = 0 @sk_backend_has_ancestor\(
 in sk.evalExpr: = 1 switch i64 %
+in sk.tsPos: = 0 @sk_backend_has_ancestor\(
+in sk.tsPos: = 1 switch i64 %
+# 1 classHash load + 2 coalesced field loads (offset 0 for TsA/TsC/TsE, offset 8
+# for TsB/TsD) + 2 canonical pattern-Ref relay loads + 1 result Ref load = 6
+# (down from 12 without coalescing), and 4 value stores (down from 10).
+in sk.tsPos: = 6 load i64, ptr %
+in sk.tsPos: = 4 store i64 %v
 in sk.useScalarConsts: = 0 sk\.constinit\.
 
