@@ -311,12 +311,18 @@ set_bot_action() { # $1 = short human-readable status of what the running bot is
 # with `$p` (the array of changed file paths) in scope, returning the expected
 # CI seconds.
 default_path_est_body() {
+    # Calibrated from recent CircleCI wall-clock runs on SkipLabs/skip:
+    # docs ~0-65s, bin/fast-checks ~92-109s, sql ~172-271s,
+    # skipruntime-ts/examples ~242-384s, prelude ~707-924s,
+    # compiler/skargo ~1066-1684s.
     # shellcheck disable=SC2016 # single quotes intentional: jq program, not shell
     printf '%s' 'if ($p | length) == 0 then 600
-   elif ($p | all(test("\\.md$|^www/|^rfc/|^docs/|^\\.github/|^\\.circleci/|^CHANGELOG"))) then 120
-   elif ($p | any(test("^skiplang/compiler/"))) then 1500
-   elif ($p | any(test("^skiplang/|^skipruntime-ts/|^sql/|^packages/|^examples/|^Dockerfile|^docker-bake"))) then 900
-   else 300 end'
+   elif ($p | all(test("\\.md$|^www/|^rfc/|^docs/|^\\.github/|^\\.circleci/|^CHANGELOG"))) then 60
+   elif ($p | any(test("^skiplang/(compiler|skargo)/"))) then 1500
+   elif ($p | any(test("^skiplang/|^Dockerfile|^docker-bake"))) then 900
+   elif ($p | any(test("^skipruntime-ts/|^packages/|^examples/"))) then 360
+   elif ($p | any(test("^sql/"))) then 240
+   else 120 end'
 }
 
 build_jq_defs() { # $1 = path_est body; sets JQ_DEFS
@@ -343,7 +349,7 @@ def needs_rebase:
   (.mergeStateStatus | IN("BEHIND", "DIRTY", "UNKNOWN")) or (.mergeable == "CONFLICTING");
 def pipeline_wall:
   ([rollup[]? | (.startedAt // .createdAt // empty)] as $s |
-   [rollup[]? | (.completedAt // .createdAt // empty)] as $e |
+   [rollup[]? | (.completedAt // .createdAt // .startedAt // empty)] as $e |
    if (($s | length) > 0 and ($e | length) > 0)
    then (($e | max | fromdateiso8601) - ($s | min | fromdateiso8601))
    else null end);
@@ -2726,9 +2732,19 @@ cmd_selftest() {
     check "est: last pipeline wall (600s)" \
         "600" "$(jq "$JQ_EST" <<<"$(jq '.[1]' <<<"$fx")")"
     check "est: doc-only heuristic" \
-        "120" "$(jq "$JQ_EST" <<<"$(jq '.[10]' <<<"$fx")")"
+        "60" "$(jq "$JQ_EST" <<<"$(jq '.[10]' <<<"$fx")")"
     check "est: compiler heuristic" \
         "1500" "$(jq "$JQ_EST" <<<"$(jq '.[11]' <<<"$fx")")"
+    check "est: skargo / sql / skipruntime-ts / bin heuristics" \
+        "1500/240/360/120" "$(
+            printf '%s/%s/%s/%s' \
+                "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"skiplang/skargo/src/main.sk"}]}')" \
+                "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"sql/Makefile"}]}')" \
+                "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"skipruntime-ts/Makefile"}]}')" \
+                "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"bin/merge-bot.sh"}]}')"
+        )"
+    check "est: multi-StatusContext CircleCI wall time (startedAt span)" \
+        "104" "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"__typename":"StatusContext","context":"ci/circleci: ci/all-checks","state":"SUCCESS","startedAt":"2026-12-10T10:01:44Z"}],"files":[{"path":"bin/merge-bot.sh"}]}')"
 
     local scan
     scan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx")
