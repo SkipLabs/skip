@@ -1,0 +1,755 @@
+module Runtime_TaggedInt;
+
+// Single @tagged_int child under a base class (63-bit immediate encoding)
+base class SingleBase uses Hashable, Equality {
+  fun value(): Int;
+  fun kind(): String;
+  fun hash(): Int {
+    this match {
+    | SingleTag(n) -> (10, n).hash()
+    | SingleHeap(n, s) -> (11, n, s).hash()
+    }
+  }
+  fun ==(other: SingleBase): Bool {
+    (this, other) match {
+    | (SingleTag(a), SingleTag(b)) -> a == b
+    | (SingleHeap(a, sa), SingleHeap(b, sb)) -> a == b && sa == sb
+    | _ -> false
+    }
+  }
+}
+
+@tagged_int
+class SingleTag(
+  n: Int,
+) extends SingleBase {
+  fun value(): Int {
+    this.n
+  }
+  fun kind(): String {
+    "SingleTag"
+  }
+}
+
+class SingleHeap(n: Int, label: String) extends SingleBase {
+  fun value(): Int {
+    this.n
+  }
+  fun kind(): String {
+    `SingleHeap(${this.label})`
+  }
+}
+
+// Standalone @tagged_int class (no base class)
+@tagged_int
+class StandaloneTag(
+  x: Int,
+) uses Hashable, Equality {
+  fun get(): Int {
+    this.x
+  }
+}
+
+// 2 @tagged_int subclasses under a shared base class (+ heap subclass)
+base class TwoBase {
+  fun eval(): Int;
+  fun label(): String;
+}
+
+@tagged_int
+class TwoA(
+  v: Int,
+) extends TwoBase {
+  fun eval(): Int {
+    this.v + 1
+  }
+  fun label(): String {
+    "TwoA"
+  }
+}
+
+@tagged_int
+class TwoB(
+  v: Int,
+) extends TwoBase {
+  fun eval(): Int {
+    this.v * 2
+  }
+  fun label(): String {
+    "TwoB"
+  }
+}
+
+class TwoAdd(lhs: TwoBase, rhs: TwoBase) extends TwoBase {
+  fun eval(): Int {
+    this.lhs.eval() + this.rhs.eval()
+  }
+  fun label(): String {
+    "TwoAdd"
+  }
+}
+
+// 3 @tagged_int subclasses with an intermediate base class
+base class ThreeRoot {
+  fun tag(): String;
+  fun num(): Int;
+}
+
+base class ThreeMid extends ThreeRoot
+
+@tagged_int
+class ThreeA(
+  n: Int,
+) extends ThreeMid {
+  fun tag(): String {
+    "ThreeA"
+  }
+  fun num(): Int {
+    this.n
+  }
+}
+
+@tagged_int
+class ThreeB(
+  n: Int,
+) extends ThreeMid {
+  fun tag(): String {
+    "ThreeB"
+  }
+  fun num(): Int {
+    this.n
+  }
+}
+
+@tagged_int
+class ThreeC(
+  n: Int,
+) extends ThreeRoot {
+  fun tag(): String {
+    "ThreeC"
+  }
+  fun num(): Int {
+    this.n
+  }
+}
+
+// 4 @tagged_int subclasses under a shared base class with an inherited Int field
+base class FourBase{v: Int} uses Hashable, Equality {
+  fun eval(): Int;
+  fun tag(): String;
+  fun hash(): Int {
+    this match {
+    | FourA{v} -> (0, v).hash()
+    | FourB{v} -> (1, v).hash()
+    | FourC{v} -> (2, v).hash()
+    | FourD{v} -> (3, v).hash()
+    | FourHeap{v, s} -> (4, v, s).hash()
+    }
+  }
+  fun ==(other: FourBase): Bool {
+    (this, other) match {
+    | (FourA{v => x}, FourA{v => y}) -> x == y
+    | (FourB{v => x}, FourB{v => y}) -> x == y
+    | (FourC{v => x}, FourC{v => y}) -> x == y
+    | (FourD{v => x}, FourD{v => y}) -> x == y
+    | (FourHeap{v => x, s => s1}, FourHeap{v => y, s => s2}) ->
+      x == y && s1 == s2
+    | _ -> false
+    }
+  }
+}
+
+@tagged_int
+class FourA extends FourBase {
+  fun eval(): Int {
+    this.v + 1
+  }
+  fun tag(): String {
+    "A"
+  }
+}
+
+@tagged_int
+class FourB extends FourBase {
+  fun eval(): Int {
+    this.v + 2
+  }
+  fun tag(): String {
+    "B"
+  }
+}
+
+@tagged_int
+class FourC extends FourBase {
+  fun eval(): Int {
+    this.v + 3
+  }
+  fun tag(): String {
+    "C"
+  }
+}
+
+@tagged_int
+class FourD extends FourBase {
+  fun eval(): Int {
+    this.v + 4
+  }
+  fun tag(): String {
+    "D"
+  }
+}
+
+class FourHeap{s: String} extends FourBase {
+  fun eval(): Int {
+    this.v + this.s.length()
+  }
+  fun tag(): String {
+    `H(${this.s})`
+  }
+}
+
+const kSingleConst: Array<SingleBase> = Array[
+  SingleTag(0),
+  SingleTag(-1),
+  SingleTag(Int::max),
+  SingleHeap(7, "c"),
+];
+
+const kFourConst: Array<FourBase> = Array[
+  FourA{v => 0},
+  FourB{v => -1},
+  FourC{v => Int::max},
+  FourD{v => Int::min},
+  FourHeap{v => 5, s => "ok"},
+];
+
+@no_inline
+fun makeSingle(n: Int): SingleBase {
+  SingleTag(n)
+}
+
+@no_inline
+fun checkSingleOpt1(o: ?SingleBase): String {
+  o match {
+  | None() -> "None"
+  | Some(v) -> `Some(${v.kind()}:${v.value()})`
+  }
+}
+
+@no_inline
+fun checkSingleOpt2(o: ??SingleBase): String {
+  o match {
+  | None() -> "None"
+  | Some(None()) -> "Some(None)"
+  | Some(Some(v)) -> `Some(Some(${v.kind()}:${v.value()}))`
+  }
+}
+
+@no_inline
+fun checkSingleOpt3(o: ???SingleBase): String {
+  o match {
+  | None() -> "None"
+  | Some(None()) -> "Some(None)"
+  | Some(Some(None())) -> "Some(Some(None))"
+  | Some(Some(Some(v))) -> `Some(Some(Some(${v.value()})))`
+  }
+}
+
+@no_inline
+fun checkFourOpt2(o: ??FourBase): String {
+  o match {
+  | None() -> "None"
+  | Some(None()) -> "Some(None)"
+  | Some(Some(v)) -> `${v.tag()}(${v.v})`
+  }
+}
+
+@no_inline
+fun bumpFourBase(x: FourBase, nv: Int): FourBase {
+  x with {v => nv}
+}
+
+@no_inline
+fun readFourBaseV(x: FourBase): Int {
+  x.v
+}
+
+@no_inline
+fun checkThreeMid(x: ThreeRoot): String {
+  x match {
+  | m @ ThreeMid _ -> `mid:${m.tag()}(${m.num()})`
+  | ThreeC(n) -> `c:${n}`
+  }
+}
+
+fun testSingle(): void {
+  max63 = (1).shl(62) - 1;
+  min63 = -(1).shl(62);
+  overPos63 = (1).shl(62);
+  overNeg63 = -(1).shl(62) - 1;
+
+  inputs = Array[
+    0,
+    1,
+    -1,
+    -2,
+    max63,
+    min63,
+    overPos63,
+    overNeg63,
+    Int::max,
+    Int::min,
+  ];
+  vals: Array<SingleBase> = inputs.map(makeSingle);
+  for ((i, v) in vals.items()) {
+    expected = inputs[i];
+    invariant(v.value() == expected, `single value mismatch at ${i}`);
+    invariant(v.kind() == "SingleTag", `single kind mismatch at ${i}`);
+    v match {
+    | SingleTag(n) -> invariant(n == expected, `single match mismatch at ${i}`)
+    | SingleHeap _ -> invariant_violation("unexpected SingleHeap")
+    };
+  };
+
+  // Standalone @tagged_int
+  for (n in inputs) {
+    st = StandaloneTag(n);
+    invariant(st.get() == n, "standalone get mismatch");
+    st2 = st with {x => n + 1};
+    invariant(st2.get() == n + 1, "standalone with mismatch");
+  };
+
+  // Option / nested Option / triple-nested Option (verifying -1 vs even sentinels)
+  invariant(checkSingleOpt1(None()) == "None", "opt1 none");
+  invariant(
+    checkSingleOpt1(Some(makeSingle(-1))) == "Some(SingleTag:-1)",
+    "opt1 -1",
+  );
+  invariant(
+    checkSingleOpt1(Some(makeSingle(0))) == "Some(SingleTag:0)",
+    "opt1 0",
+  );
+  invariant(
+    checkSingleOpt1(Some(makeSingle(Int::min))) ==
+      `Some(SingleTag:${Int::min})`,
+    "opt1 min",
+  );
+
+  invariant(checkSingleOpt2(None()) == "None", "opt2 none");
+  invariant(checkSingleOpt2(Some(None())) == "Some(None)", "opt2 some none");
+  invariant(
+    checkSingleOpt2(Some(Some(makeSingle(-1)))) == "Some(Some(SingleTag:-1))",
+    "opt2 -1",
+  );
+  invariant(
+    checkSingleOpt2(Some(Some(makeSingle(-2)))) == "Some(Some(SingleTag:-2))",
+    "opt2 -2",
+  );
+  invariant(
+    checkSingleOpt2(Some(Some(makeSingle(0)))) == "Some(Some(SingleTag:0))",
+    "opt2 0",
+  );
+  invariant(
+    checkSingleOpt2(Some(Some(makeSingle(Int::max)))) ==
+      `Some(Some(SingleTag:${Int::max}))`,
+    "opt2 max",
+  );
+  invariant(
+    checkSingleOpt2(Some(Some(SingleHeap(9, "h")))) ==
+      "Some(Some(SingleHeap(h):9))",
+    "opt2 heap",
+  );
+
+  invariant(checkSingleOpt3(None()) == "None", "opt3 none");
+  invariant(checkSingleOpt3(Some(None())) == "Some(None)", "opt3 some none");
+  invariant(
+    checkSingleOpt3(Some(Some(None()))) == "Some(Some(None))",
+    "opt3 some some none",
+  );
+  invariant(
+    checkSingleOpt3(Some(Some(Some(makeSingle(-1))))) == "Some(Some(Some(-1)))",
+    "opt3 -1",
+  );
+  invariant(
+    checkSingleOpt3(Some(Some(Some(makeSingle(-2))))) == "Some(Some(Some(-2)))",
+    "opt3 -2",
+  );
+
+  // Concrete `with` across immediate <-> overflow transitions
+  t0 = SingleTag(5);
+  tOver = t0 with {n => Int::max};
+  tBack = tOver with {n => -1};
+  invariant(
+    t0.n == 5 && tOver.n == Int::max && tBack.n == -1,
+    "single concrete with",
+  );
+
+  // Map + Hashable + Equality
+  m = mutable Map<SingleBase, Int>[];
+  for ((i, v) in vals.items()) {
+    m.set(v, i);
+  };
+  m.set(SingleHeap(-1, "x"), 999);
+  for ((i, v) in vals.items()) {
+    invariant(m[v] == i, `single map lookup ${i}`);
+  };
+  invariant(m[SingleHeap(-1, "x")] == 999, "single map heap");
+
+  // native_eq
+  invariant(native_eq(makeSingle(0), makeSingle(0)) == 0, "neq 0");
+  invariant(native_eq(makeSingle(-1), makeSingle(-1)) == 0, "neq -1");
+  invariant(native_eq(makeSingle(-1), makeSingle(0)) != 0, "neq -1 vs 0");
+  invariant(
+    native_eq(makeSingle(Int::max), makeSingle(Int::max)) == 0,
+    "neq max",
+  );
+  invariant(
+    native_eq(makeSingle(Int::min), makeSingle(Int::min)) == 0,
+    "neq min",
+  );
+  invariant(
+    native_eq(makeSingle(-1), makeSingle(Int::max)) != 0,
+    "neq imm vs heap",
+  );
+  invariant(
+    native_eq(makeSingle(-1), SingleHeap(-1, "h")) != 0,
+    "neq tag vs heap",
+  );
+
+  // SKStore.withRegionValue + localGC + intern
+  regVals = SKStore.withRegionValue(() ~> {
+    Array<SingleBase>[
+      makeSingle(-1),
+      makeSingle(0),
+      makeSingle(max63),
+      makeSingle(min63),
+      makeSingle(overPos63),
+      makeSingle(overNeg63),
+      makeSingle(Int::max),
+      makeSingle(Int::min),
+      SingleHeap(42, "reg"),
+    ]
+  });
+  localGC();
+  interned = intern(regVals);
+  localGC();
+  invariant(native_eq(regVals, interned) == 0, "single region+intern eq");
+  invariant(
+    interned[0].value() == -1 &&
+      interned[2].value() == max63 &&
+      interned[3].value() == min63 &&
+      interned[6].value() == Int::max &&
+      interned[7].value() == Int::min &&
+      interned[8].kind() == "SingleHeap(reg)",
+    "single region+intern values",
+  );
+
+  // Const global
+  invariant(
+    kSingleConst[0].value() == 0 &&
+      kSingleConst[1].value() == -1 &&
+      kSingleConst[2].value() == Int::max &&
+      kSingleConst[3].kind() == "SingleHeap(c)",
+    "single const",
+  );
+}
+
+fun testTwoAndThree(): void {
+  max61 = (1).shl(60) - 1;
+  min61 = -(1).shl(60);
+  overPos61 = (1).shl(60);
+  overNeg61 = -(1).shl(60) - 1;
+
+  // 2 @tagged_int subclasses + heap subclass
+  twoVals: Array<TwoBase> = Array[
+    TwoA(0),
+    TwoA(-1),
+    TwoA(max61),
+    TwoA(min61),
+    TwoA(overPos61),
+    TwoA(overNeg61),
+    TwoB(0),
+    TwoB(-1),
+    TwoB(21),
+    TwoB(Int::min),
+    TwoAdd(TwoA(10), TwoB(5)),
+  ];
+  invariant(twoVals[0].eval() == 1 && twoVals[0].label() == "TwoA", "two 0");
+  invariant(twoVals[1].eval() == 0 && twoVals[1].label() == "TwoA", "two 1");
+  invariant(twoVals[2].eval() == max61 + 1, "two max61");
+  invariant(twoVals[3].eval() == min61 + 1, "two min61");
+  invariant(twoVals[4].eval() == overPos61 + 1, "two overPos61");
+  invariant(twoVals[5].eval() == overNeg61 + 1, "two overNeg61");
+  invariant(twoVals[6].eval() == 0 && twoVals[6].label() == "TwoB", "two 6");
+  invariant(twoVals[7].eval() == -2 && twoVals[7].label() == "TwoB", "two 7");
+  invariant(twoVals[8].eval() == 42, "two 8");
+  invariant(twoVals[9].eval() == 0, "two 9");
+  invariant(twoVals[10].eval() == 21, "two add");
+
+  // 3 @tagged_int subclasses with intermediate base class
+  threeVals: Array<ThreeRoot> = Array[
+    ThreeA(-1),
+    ThreeA(Int::max),
+    ThreeB(0),
+    ThreeB(Int::min),
+    ThreeC(42),
+    ThreeC(overNeg61),
+  ];
+  invariant(checkThreeMid(threeVals[0]) == "mid:ThreeA(-1)", "three A imm");
+  invariant(
+    checkThreeMid(threeVals[1]) == `mid:ThreeA(${Int::max})`,
+    "three A max",
+  );
+  invariant(checkThreeMid(threeVals[2]) == "mid:ThreeB(0)", "three B imm");
+  invariant(
+    checkThreeMid(threeVals[3]) == `mid:ThreeB(${Int::min})`,
+    "three B min",
+  );
+  invariant(checkThreeMid(threeVals[4]) == "c:42", "three C imm");
+  invariant(checkThreeMid(threeVals[5]) == `c:${overNeg61}`, "three C over");
+}
+
+fun testFour(): void {
+  max61 = (1).shl(60) - 1;
+  min61 = -(1).shl(60);
+  overPos61 = (1).shl(60);
+  overNeg61 = -(1).shl(60) - 1;
+
+  nums = Array[
+    0,
+    1,
+    -1,
+    -2,
+    max61,
+    min61,
+    overPos61,
+    overNeg61,
+    Int::max,
+    Int::min,
+  ];
+  all = mutable Vector<FourBase>[];
+  for (n in nums) {
+    all.push(FourA{v => n});
+    all.push(FourB{v => n});
+    all.push(FourC{v => n});
+    all.push(FourD{v => n});
+  };
+  all.push(FourHeap{v => -1, s => "hi"});
+  arr = all.toArray();
+
+  // Pattern match + virtual dispatch + base GetField
+  for ((i, n) in nums.items()) {
+    a = arr[i * 4];
+    b = arr[i * 4 + 1];
+    c = arr[i * 4 + 2];
+    d = arr[i * 4 + 3];
+    invariant(
+      readFourBaseV(a) == n && a.tag() == "A" && a.eval() == n + 1,
+      `four A ${i}`,
+    );
+    invariant(
+      readFourBaseV(b) == n && b.tag() == "B" && b.eval() == n + 2,
+      `four B ${i}`,
+    );
+    invariant(
+      readFourBaseV(c) == n && c.tag() == "C" && c.eval() == n + 3,
+      `four C ${i}`,
+    );
+    invariant(
+      readFourBaseV(d) == n && d.tag() == "D" && d.eval() == n + 4,
+      `four D ${i}`,
+    );
+    a match {
+    | FourA{v} -> invariant(v == n, "match A")
+    | _ -> invariant_violation("expected FourA")
+    };
+    b match {
+    | FourB{v} -> invariant(v == n, "match B")
+    | _ -> invariant_violation("expected FourB")
+    };
+    c match {
+    | FourC{v} -> invariant(v == n, "match C")
+    | _ -> invariant_violation("expected FourC")
+    };
+    d match {
+    | FourD{v} -> invariant(v == n, "match D")
+    | _ -> invariant_violation("expected FourD")
+    };
+  };
+  h = arr[arr.size() - 1];
+  invariant(
+    readFourBaseV(h) == -1 && h.tag() == "H(hi)" && h.eval() == 1,
+    "four heap",
+  );
+
+  // Polymorphic `with` on base class: imm->imm, imm->overflow, overflow->imm, heap->heap
+  wa1 = bumpFourBase(FourA{v => 10}, Int::max);
+  wa2 = bumpFourBase(wa1, -5);
+  wb1 = bumpFourBase(FourB{v => Int::min}, 99);
+  wc1 = bumpFourBase(FourC{v => -1}, overPos61);
+  wd1 = bumpFourBase(FourD{v => overNeg61}, -1);
+  wh1 = bumpFourBase(FourHeap{v => 1, s => "abc"}, 20);
+  invariant(wa1.tag() == "A" && readFourBaseV(wa1) == Int::max, "with A over");
+  invariant(wa2.tag() == "A" && readFourBaseV(wa2) == -5, "with A back");
+  invariant(wb1.tag() == "B" && readFourBaseV(wb1) == 99, "with B back");
+  invariant(wc1.tag() == "C" && readFourBaseV(wc1) == overPos61, "with C over");
+  invariant(wd1.tag() == "D" && readFourBaseV(wd1) == -1, "with D back");
+  invariant(
+    wh1.tag() == "H(abc)" && readFourBaseV(wh1) == 20 && wh1.eval() == 23,
+    "with heap",
+  );
+  // Re-tagged immediate matches fresh immediate via native_eq
+  invariant(native_eq(wa2, FourA{v => -5}) == 0, "with A canonical re-tag");
+  invariant(native_eq(wd1, FourD{v => -1}) == 0, "with D canonical re-tag");
+
+  // Nested Option with all 4 subtags at -1, 0, Int::min, Int::max
+  invariant(checkFourOpt2(None()) == "None", "four opt2 none");
+  invariant(checkFourOpt2(Some(None())) == "Some(None)", "four opt2 some none");
+  invariant(
+    checkFourOpt2(Some(Some(FourA{v => -1}))) == "A(-1)",
+    "four opt2 A(-1)",
+  );
+  invariant(
+    checkFourOpt2(Some(Some(FourB{v => -1}))) == "B(-1)",
+    "four opt2 B(-1)",
+  );
+  invariant(
+    checkFourOpt2(Some(Some(FourC{v => -1}))) == "C(-1)",
+    "four opt2 C(-1)",
+  );
+  invariant(
+    checkFourOpt2(Some(Some(FourD{v => -1}))) == "D(-1)",
+    "four opt2 D(-1)",
+  );
+  invariant(
+    checkFourOpt2(Some(Some(FourD{v => Int::min}))) == `D(${Int::min})`,
+    "four opt2 D(min)",
+  );
+
+  // native_eq across different subtags with same integer payload
+  invariant(native_eq(FourA{v => -1}, FourA{v => -1}) == 0, "four neq AA");
+  invariant(native_eq(FourA{v => -1}, FourB{v => -1}) != 0, "four neq AB");
+  invariant(native_eq(FourB{v => -1}, FourC{v => -1}) != 0, "four neq BC");
+  invariant(native_eq(FourC{v => -1}, FourD{v => -1}) != 0, "four neq CD");
+  invariant(
+    native_eq(FourD{v => Int::max}, FourD{v => Int::max}) == 0,
+    "four neq DD max",
+  );
+  invariant(
+    native_eq(FourD{v => Int::max}, FourC{v => Int::max}) != 0,
+    "four neq DC max",
+  );
+
+  // Map with all 4 subtags + overflow + heap
+  m = mutable Map<FourBase, Int>[];
+  for ((i, x) in arr.items()) {
+    m.set(x, i);
+  };
+  for ((i, x) in arr.items()) {
+    invariant(m[x] == i, `four map ${i}`);
+  };
+
+  // SKStore.withRegionValue + localGC + intern
+  regArr = SKStore.withRegionValue(() ~> {
+    Array<FourBase>[
+      FourA{v => -1},
+      FourB{v => 0},
+      FourC{v => max61},
+      FourD{v => min61},
+      FourA{v => overPos61},
+      FourB{v => overNeg61},
+      FourC{v => Int::max},
+      FourD{v => Int::min},
+      FourHeap{v => 7, s => "reg"},
+    ]
+  });
+  localGC();
+  interned = intern(regArr);
+  localGC();
+  invariant(native_eq(regArr, interned) == 0, "four region+intern eq");
+  invariant(
+    interned[0].tag() == "A" &&
+      interned[0].v == -1 &&
+      interned[3].tag() == "D" &&
+      interned[3].v == min61 &&
+      interned[6].tag() == "C" &&
+      interned[6].v == Int::max &&
+      interned[7].tag() == "D" &&
+      interned[7].v == Int::min &&
+      interned[8].tag() == "H(reg)",
+    "four region+intern values",
+  );
+
+  // Const global
+  invariant(
+    kFourConst[0].tag() == "A" &&
+      kFourConst[1].tag() == "B" &&
+      kFourConst[1].v == -1 &&
+      kFourConst[2].v == Int::max &&
+      kFourConst[3].v == Int::min &&
+      kFourConst[4].tag() == "H(ok)",
+    "four const",
+  );
+}
+
+fun testGCStress(): void {
+  // Exercise nursery evacuation, promotion, and write barriers on mutable
+  // arrays and objects holding mixed tagged immediates, overflowed heap boxes,
+  // and ordinary heap instances.
+  slots = Array<FourBase>::mfill(64, FourA{v => 0});
+  for (round in Range(0, 200)) {
+    idx = round % 64;
+    v: FourBase = (round % 5) match {
+    | 0 -> FourA{v => round - 100}
+    | 1 -> FourB{v => -round - 1}
+    | 2 -> FourC{v => Int::max - round}
+    | 3 -> FourD{v => Int::min + round}
+    | _ -> FourHeap{v => round, s => `r${round}`}
+    };
+    slots.set(idx, v);
+    if (round % 25 == 0) {
+      localGC();
+    };
+  };
+  localGC();
+  // Verify the final 64 entries (rounds 136..199)
+  for (round in Range(136, 200)) {
+    idx = round % 64;
+    v = slots[idx];
+    (round % 5) match {
+    | 0 ->
+      invariant(v.tag() == "A" && v.v == round - 100, `gc stress A ${round}`)
+    | 1 ->
+      invariant(v.tag() == "B" && v.v == -round - 1, `gc stress B ${round}`)
+    | 2 ->
+      invariant(
+        v.tag() == "C" && v.v == Int::max - round,
+        `gc stress C ${round}`,
+      )
+    | 3 ->
+      invariant(
+        v.tag() == "D" && v.v == Int::min + round,
+        `gc stress D ${round}`,
+      )
+    | _ ->
+      invariant(
+        v.tag() == `H(r${round})` && v.v == round,
+        `gc stress H ${round}`,
+      )
+    };
+  };
+}
+
+@exptest
+fun main(): void {
+  testSingle();
+  localGC();
+  testTwoAndThree();
+  localGC();
+  testFour();
+  localGC();
+  testGCStress();
+  print_string("Pass");
+}
+
+module end;
