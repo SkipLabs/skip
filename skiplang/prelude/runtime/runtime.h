@@ -504,6 +504,9 @@ void sk_memory_release_persistent_quarantine(void);
 void sk_intern_set_gc_owns_hook(int (*hook)(const void*));
 void sk_intern_set_gc_oom_pause_hooks(void (*pause_fn)(void),
                                       void (*resume_fn)(void));
+#ifdef SKIP32
+void sk_intern_abort_cleanup(void);
+#endif
 const void* sk_gc_get_current_heap(void);
 void sk_gc_set_parent_heap(const void* parent);
 #ifdef SKIP64
