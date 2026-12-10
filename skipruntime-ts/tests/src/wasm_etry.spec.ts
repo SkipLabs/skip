@@ -314,8 +314,8 @@ describe("Native Wasm EH boundary (unwrapWasmException / throwExternalException)
       "onException",
       "getMsg:live",
       "clearExn",
-      "destroyObstack",
       "clearPins",
+      "destroyObstack",
     ]);
   });
 
@@ -340,6 +340,7 @@ describe("Native Wasm EH boundary (unwrapWasmException / throwExternalException)
       "onException",
       "getMsg:live",
       "clearExn",
+      "clearPins",
     ]);
   });
 

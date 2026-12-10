@@ -345,7 +345,6 @@ export class Utils {
         throw this.unwrapWasmException(exn);
       } finally {
         if (this.runWithGcDepth === 0) {
-          this.exports.SKIP_clearExn?.();
           this.exports.SKIP_gc_clear_pins?.();
         }
       }
@@ -383,7 +382,6 @@ export class Utils {
         unwrapped = this.unwrapWasmException(exn);
       } finally {
         if (this.runWithGcDepth === 0) {
-          this.exports.SKIP_clearExn?.();
           this.exports.SKIP_gc_clear_pins?.();
         }
       }
@@ -864,22 +862,18 @@ export class Utils {
         this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
       }
       // Unwrap before destroying the obstack while skExc is still live, and
-      // always clear exn/pins + destroy obsPos even if unwrapping throws.
+      // always clear pins + destroy obsPos even if unwrapping throws.
       try {
         const unwrapped = this.unwrapWasmException(ex);
         throw unwrapped;
       } finally {
         if (this.runWithGcDepth === 1) {
-          this.exports.SKIP_clearExn?.();
           this.exports.SKIP_gc_clear_pins?.();
         }
         this.exports.SKIP_destroy_Obstack(obsPos);
       }
     } finally {
       this.runWithGcDepth--;
-      if (this.runWithGcDepth === 0) {
-        this.exports.SKIP_gc_clear_pins?.();
-      }
       if (this.stddebug.length > 0) {
         console.log(this.stddebug.join(""));
       }
