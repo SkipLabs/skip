@@ -652,15 +652,12 @@ fun test_one_shot_run(): void {
 
 // One-shot builds bypass `state.db`, so they must use a disjoint artifact hash
 // from incremental builds: editing + building with `--one-shot` and reverting
-// must not leave a stale one-shot binary or clobber incremental `link-args`,
-// and `skargo check --release` must retain its `state.db` across `--one-shot`.
+// must not leave a stale one-shot binary or clobber incremental `link-args`.
 @test
 fun test_one_shot_does_not_clobber_incremental_state_or_binary(): void {
-  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+  skargo = skargo_under_test() match {
   | Some(executable) -> executable
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
-    Environ.current_exe()
+  | None() -> return void
   };
   root = Path.join(kManifestDir, "target/it-one-shot-isolation");
   T.expectTrue(
@@ -726,8 +723,30 @@ fun test_one_shot_does_not_clobber_incremental_state_or_binary(): void {
   };
   _ = build(skargo, root);
   run_probe(root, "1");
+}
 
-  // 5. `skargo check --release` keeps its state.db across `--release --one-shot`.
+// `skargo check --release` must retain its `state.db` across a
+// `skargo build --release --one-shot` invocation in the same target dir.
+@test
+fun test_release_check_state_survives_one_shot_build(): void {
+  skargo = skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  root = Path.join(kManifestDir, "target/it-one-shot-release-check");
+  T.expectTrue(
+    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
+  );
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  write_file(
+    root + "/Skargo.toml",
+    `[package]\nname = "one-shot-isolation"\nversion = "0.1.0"\n[dependencies]\nstd = { path = "${prelude}" }\n[[bin]]\nname = "probe"\nmain = "OneShotIsolation.main"\n`,
+  );
+  write_file(
+    root + "/src/lib.sk",
+    "module OneShotIsolation; fun value(): Int { 1 } untracked fun main(): void { print_raw(value().toString()) } module end;\n",
+  );
+
   check = () -> {
     result = System.popen{
       args => Array[skargo, "check", "--release", "-v"],
