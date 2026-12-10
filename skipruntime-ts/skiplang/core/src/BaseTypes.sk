@@ -1,6 +1,6 @@
 module SkipRuntime;
 
-base class Reducer<V1: frozen, V2: frozen> extends
+open base class Reducer<V1: frozen, V2: frozen> extends
   SKStore.IReducer<SKStore.File>,
 {
   fun getInit(): V2;
@@ -49,7 +49,7 @@ base class Reducer<V1: frozen, V2: frozen> extends
  * @param values - the values mapped to by `key` in the input collection
  * @returns an iterable of key/value pairs to output for the given input(s)
  */
-base class Mapper extends SKStore.Mapper<SKStore.Key, SKStore.File> {
+open base class Mapper extends SKStore.Mapper<SKStore.Key, SKStore.File> {
   fun mapEntry(
     key: SKJSON.CJSON,
     values: mutable SKStore.NonEmptyIterator<SKJSON.CJSON>,
@@ -83,7 +83,9 @@ base class Mapper extends SKStore.Mapper<SKStore.Key, SKStore.File> {
   fun getName(): String;
 }
 
-base class LazyCompute extends SKStore.LazyCompute<SKStore.Key, SKStore.File> {
+open base class LazyCompute extends
+  SKStore.LazyCompute<SKStore.Key, SKStore.File>,
+{
   fun computeFor(self: LazyCollection, key: SKJSON.CJSON): Array<SKJSON.CJSON>;
 
   fun compute(
@@ -111,11 +113,11 @@ base class LazyCompute extends SKStore.LazyCompute<SKStore.Key, SKStore.File> {
 
 value class Waitable(value: Float)
 
-base class Resource {
+open base class Resource {
   fun instantiate(collections: Map<String, CollectionBase>): Collection;
 }
 
-base class Service {
+open base class Service {
   fun inputs(): Array<String>;
 
   fun initialData(name: String): Array<(SKJSON.CJSON, Array<SKJSON.CJSON>)>;
@@ -150,7 +152,7 @@ value class Values(
   watermark: String,
 )
 
-base class Notifier {
+open base class Notifier {
   fun subscribed(): void;
 
   fun notify(
