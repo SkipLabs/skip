@@ -810,9 +810,323 @@ fun testMultiParentOverflowGap(): void {
 @cpp_extern("SKIP_hash")
 native fun rawHash<T>(x: T): Int;
 
+@no_alloc
+@cpp_extern("SKIP_estimate_bytes")
+native fun estimateBytes<T>(x: T): Int;
+
 @may_alloc
 @cpp_extern("SKIP_canonical_blake3")
 native fun canonicalBlake3<T>(x: T): String;
+
+// --- Adversarial edge-case fixtures ---
+
+const kConstSmall: SingleTag = SingleTag(-1);
+const kConstMax: SingleTag = SingleTag(Int::max);
+const kConstArr: Array<FourBase> = Array[
+  FourA{v => 0},
+  FourB{v => -1},
+  FourC{v => Int::min},
+  FourD{v => Int::max},
+  FourHeap{v => 7, s => "const"},
+];
+
+@tagged_int
+class TaggedExn(
+  code: Int,
+) extends Exception {
+  fun getMessage(): String {
+    `TaggedExn(${this.code})`
+  }
+}
+
+@no_inline
+fun throwTaggedExn(code: Int): Int {
+  throw TaggedExn(code)
+}
+
+mutable base class MutBase{v: Int} {
+  readonly fun kind(): String;
+}
+
+@tagged_int
+class ImmChildOfMutBase extends MutBase {
+  fun kind(): String {
+    `imm:${this.v}`
+  }
+}
+
+mutable class MutChildOfMutBase{mutable extra: Int} extends MutBase {
+  readonly fun kind(): String {
+    `mut:${this.v}:${this.extra}`
+  }
+}
+
+@no_inline
+fun dispatchReadonlyMutBase(x: readonly MutBase): String {
+  matched = x match {
+  | ImmChildOfMutBase{v} -> `MImm(${v})`
+  | MutChildOfMutBase{v, extra} -> `MMut(${v},${extra})`
+  };
+  `${x.kind()}|${matched}|${x.v}`
+}
+
+base class InlineChildren {
+  children =
+  | @tagged_int
+  InlineA(
+    Int,
+  )
+  | @tagged_int
+  InlineB(
+    Int,
+  )
+  | InlineHeap(Int, String)
+}
+
+@no_inline
+fun evalInline(x: InlineChildren): String {
+  x match {
+  | InlineA(n) -> `IA(${n})`
+  | InlineB(n) -> `IB(${n})`
+  | InlineHeap(n, s) -> `IH(${n},${s})`
+  }
+}
+
+base class CovAnimal
+class CovDog() extends CovAnimal
+class CovCat() extends CovAnimal
+base class CovBox<+T>(v: Int)
+@tagged_int
+class CovDogBox extends CovBox<CovDog>
+@tagged_int
+class CovCatBox extends CovBox<CovCat>
+
+@no_inline
+fun matchCovBox(x: CovBox<CovAnimal>): String {
+  x match {
+  | b @ CovBox<CovDog> _ -> `dog:${b.v}`
+  | b @ CovBox<CovCat> _ -> `cat:${b.v}`
+  | _ -> "other"
+  }
+}
+
+value class WrapFour(inner: FourBase)
+
+@no_inline
+fun checkNestedWrap(x: ??WrapFour): String {
+  x match {
+  | None() -> "None"
+  | Some(None()) -> "Some(None)"
+  | Some(Some(WrapFour(inner))) -> `${inner.tag()}(${inner.v})`
+  }
+}
+
+fun genTaggedValues(seed: Int): mutable Iterator<FourBase> {
+  yield FourA{v => seed};
+  localGC();
+  yield FourB{v => -1};
+  localGC();
+  yield FourC{v => Int::max};
+  localGC();
+  yield FourD{v => Int::min};
+  yield FourHeap{v => seed, s => "gen"};
+}
+
+class StackPair(a: FourBase, b: FourBase)
+
+@no_inline
+fun stackLocalTagged(n: Int): Int {
+  t = SingleTag(n);
+  p = StackPair(FourA{v => n}, FourB{v => n});
+  localGC();
+  t.n + p.a.v + p.b.v
+}
+
+base class ConcBase{v: Int} {
+  static fun make(n: Int): this;
+  fun tag(): String;
+}
+
+@tagged_int
+class ConcA extends ConcBase {
+  static fun make(n: Int): this {
+    ConcA{v => n}
+  }
+  fun tag(): String {
+    "CA"
+  }
+}
+
+@tagged_int
+class ConcB extends ConcBase {
+  static fun make(n: Int): this {
+    ConcB{v => n}
+  }
+  fun tag(): String {
+    "CB"
+  }
+}
+
+class ConcHeap{s: String} extends ConcBase {
+  static fun make(n: Int): this {
+    ConcHeap{v => n, s => "conc"}
+  }
+  fun tag(): String {
+    `CH(${this.s})`
+  }
+}
+
+@no_inline
+fun makeViaConcrete(cls: Concrete<ConcBase>, n: Int): ConcBase {
+  cls::make(n)
+}
+
+@no_inline
+fun extractCoalescedFourV(x: FourBase): Int {
+  // Exercises TypeSwitch GetField arm coalescing at -O2: FourHeap (heap load)
+  // must not coalesce with @tagged_int arms, while sibling @tagged_int arms
+  // that coalesce must have their tagged switch targets redirected.
+  x match {
+  | FourHeap{v, s => _} -> v
+  | FourA{v} -> v
+  | FourB{v} -> v
+  | FourC{v} -> v
+  | FourD{v} -> v
+  }
+}
+
+fun testAdversarialEdgeCases(): void {
+  // 1. const globals + inspect()
+  invariant(kConstSmall.n == -1, "const small");
+  invariant(kConstMax.n == Int::max, "const max");
+  invariant(kConstArr[1].tag() == "B" && kConstArr[1].v == -1, "const arr B");
+  invariant(
+    kConstArr[2].tag() == "C" && kConstArr[2].v == Int::min,
+    "const arr C",
+  );
+  invariant(
+    kConstArr[3].tag() == "D" && kConstArr[3].v == Int::max,
+    "const arr D",
+  );
+  invariant(
+    inspect(kConstSmall).toString() == "Runtime_TaggedInt.SingleTag(-1)",
+    "inspect 1",
+  );
+  invariant(
+    inspect(kConstMax).toString() == `Runtime_TaggedInt.SingleTag(${Int::max})`,
+    "inspect 2",
+  );
+  invariant(
+    inspect(kConstArr[1]).toString() == "Runtime_TaggedInt.FourB{v=>-1,}",
+    "inspect 3",
+  );
+
+  // 2. @tagged_int Exception thrown/caught across GC
+  for (code in Array[0, -1, 42, Int::max, Int::min]) {
+    caught = try {
+      _ = throwTaggedExn(code);
+      "no-throw"
+    } catch {
+    | TaggedExn(c) ->
+      localGC();
+      `caught:${c}`
+    | _ -> "other-exn"
+    };
+    invariant(caught == `caught:${code}`, `exn ${code}`);
+  };
+
+  // 3. Immutable @tagged_int child of mutable base class via readonly
+  imm1: readonly MutBase = ImmChildOfMutBase{v => -1};
+  imm2: readonly MutBase = ImmChildOfMutBase{v => Int::max};
+  mut1 = mutable MutChildOfMutBase{v => 5, extra => 9};
+  mut1.!extra = 12;
+  invariant(
+    dispatchReadonlyMutBase(imm1) == "imm:-1|MImm(-1)|-1",
+    "mutbase imm1",
+  );
+  invariant(
+    dispatchReadonlyMutBase(imm2) ==
+      `imm:${Int::max}|MImm(${Int::max})|${Int::max}`,
+    "mutbase imm2",
+  );
+  invariant(
+    dispatchReadonlyMutBase(mut1) == "mut:5:12|MMut(5,12)|5",
+    "mutbase mut1",
+  );
+
+  // 4. Inline `children =` @tagged_int variants
+  invariant(evalInline(InlineA(-1)) == "IA(-1)", "inline A -1");
+  invariant(evalInline(InlineB(Int::max)) == `IB(${Int::max})`, "inline B max");
+  invariant(evalInline(InlineHeap(3, "x")) == "IH(3,x)", "inline H");
+
+  // 5. Covariant generic base TypeSwitch
+  invariant(matchCovBox(CovDogBox(-1)) == "dog:-1", "cov dog -1");
+  invariant(
+    matchCovBox(CovCatBox(Int::min)) == `cat:${Int::min}`,
+    "cov cat min",
+  );
+
+  // 6. Value class wrapping @tagged_int base inside nested ??WrapFour
+  invariant(checkNestedWrap(None()) == "None", "wrap none");
+  invariant(checkNestedWrap(Some(None())) == "Some(None)", "wrap some none");
+  invariant(
+    checkNestedWrap(Some(Some(WrapFour(FourB{v => -1})))) == "B(-1)",
+    "wrap B -1",
+  );
+  invariant(
+    checkNestedWrap(Some(Some(WrapFour(FourD{v => Int::max})))) ==
+      `D(${Int::max})`,
+    "wrap D max",
+  );
+
+  // 7. Generator yielding @tagged_int across localGC()
+  genOut = genTaggedValues(77).collect(Array);
+  invariant(genOut.size() == 5, "gen size");
+  invariant(genOut[0].tag() == "A" && genOut[0].v == 77, "gen 0");
+  invariant(genOut[1].tag() == "B" && genOut[1].v == -1, "gen 1");
+  invariant(genOut[2].tag() == "C" && genOut[2].v == Int::max, "gen 2");
+  invariant(genOut[3].tag() == "D" && genOut[3].v == Int::min, "gen 3");
+  invariant(genOut[4].tag() == "H(gen)" && genOut[4].v == 77, "gen 4");
+
+  // 8. Stack-local non-escaping @tagged_int across localGC()
+  invariant(stackLocalTagged(-1) == -3, "stack -1");
+  invariant(stackLocalTagged(10) == 30, "stack 10");
+
+  // 9. Concrete<ConcBase> dynamic constructor dispatch
+  invariant(makeViaConcrete(ConcA, -1).tag() == "CA", "conc A");
+  invariant(makeViaConcrete(ConcB, Int::min).v == Int::min, "conc B min");
+  invariant(makeViaConcrete(ConcHeap, 9).tag() == "CH(conc)", "conc H");
+
+  // 10. SKIP_estimate_bytes & SKIP_canonical_blake3 on tagged immediates
+  invariant(estimateBytes(SingleTag(Int::max)) > 0, "estimate overflow");
+  invariant(
+    estimateBytes(SingleTag(-1)) <= estimateBytes(SingleTag(Int::max)),
+    "estimate imm",
+  );
+  invariant(
+    canonicalBlake3(FourA{v => -1}) == canonicalBlake3(FourA{v => -1}),
+    "blake3 eq",
+  );
+  invariant(
+    canonicalBlake3(FourA{v => -1}) != canonicalBlake3(FourB{v => -1}),
+    "blake3 subtag neq",
+  );
+  // 11. TypeSwitch GetField arm coalescing at -O2 (heap arm vs @tagged_int arms)
+  invariant(
+    extractCoalescedFourV(FourHeap{v => 123, s => "h"}) == 123,
+    "coalesce heap",
+  );
+  invariant(extractCoalescedFourV(FourA{v => -1}) == -1, "coalesce A -1");
+  invariant(extractCoalescedFourV(FourB{v => 42}) == 42, "coalesce B 42");
+  invariant(
+    extractCoalescedFourV(FourC{v => Int::max}) == Int::max,
+    "coalesce C max",
+  );
+  invariant(
+    extractCoalescedFourV(FourD{v => Int::min}) == Int::min,
+    "coalesce D min",
+  );
+}
 
 @exptest
 fun main(): void {
@@ -825,6 +1139,8 @@ fun main(): void {
   testGCStress();
   localGC();
   testMultiParentOverflowGap();
+  localGC();
+  testAdversarialEdgeCases();
   print_string("Pass");
 }
 
