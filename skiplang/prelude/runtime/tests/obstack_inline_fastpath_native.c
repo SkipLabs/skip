@@ -36,10 +36,9 @@ void sk_free_size(void* value, size_t size) {
 }
 
 void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
-  (void)obj;
   (void)nbr_pages;
   (void)pages;
-  abort();
+  return obj;
 }
 SKIP_gc_type_t* get_gc_type(char* obj) {
   (void)obj;
@@ -257,7 +256,10 @@ static void test_pre_gc_nested_obstack_destroy_preserves_gc_invariant(void) {
   // SKIP_obstack_head/SKIP_obstack_end while the GC hook is active.
   sk_saved_obstack_t* outer = SKIP_new_Obstack();
   (void)test_preamble_obstack_alloc(32);
-  sk_saved_obstack_t* inner = SKIP_new_Obstack();
+  sk_saved_obstack_t* inner1 = SKIP_new_Obstack();
+  (void)test_preamble_obstack_alloc(32);
+  sk_saved_obstack_t* inner2 = SKIP_new_Obstack();
+  sk_new_page();
   (void)test_preamble_obstack_alloc(32);
 
   g_gc_hook_calls = 0;
@@ -265,7 +267,23 @@ static void test_pre_gc_nested_obstack_destroy_preserves_gc_invariant(void) {
   sk_obstack_set_gc_hook(fake_gc_alloc);
   assert(SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
 
-  SKIP_destroy_Obstack(inner);
+  // SKIP_should_GC, SKIP_switch_to_parent, and SKIP_restore_from_parent on a
+  // pre-GC multi-page region must stay safe (no NULL pointer subtraction UB)
+  // and must preserve SKIP_obstack_head == SKIP_obstack_end == NULL.
+  assert(SKIP_should_GC(inner2) == 0);
+  sk_obstack_t* leading = SKIP_switch_to_parent(inner2);
+  assert(leading == NULL);
+  assert(SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
+  SKIP_restore_from_parent(inner2, leading);
+  assert(SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
+
+  // Destroying pre-GC nested regions (both with value and void) must keep
+  // head/end NULL while the GC hook is active.
+  void* sentinel = (void*)(uintptr_t)0x1234;
+  assert(SKIP_destroy_Obstack_with_value(inner2, sentinel) == sentinel);
+  assert(SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
+
+  SKIP_destroy_Obstack(inner1);
   assert(SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
 
   char* r = test_preamble_obstack_alloc(20);
@@ -273,7 +291,10 @@ static void test_pre_gc_nested_obstack_destroy_preserves_gc_invariant(void) {
   assert(g_gc_hook_calls == 1);
   assert(g_gc_hook_last_size == 20);
 
+  // Clearing the GC hook while outer still has pages leaves head/end NULL;
+  // SKIP_should_GC must still avoid NULL pointer subtraction.
   sk_obstack_set_gc_hook(NULL);
+  assert(SKIP_should_GC(outer) == 0);
   SKIP_destroy_Obstack(outer);
   SKIP_Obstack_trim_pool();
 }

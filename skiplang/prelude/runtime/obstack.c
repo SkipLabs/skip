@@ -128,6 +128,8 @@ void sk_obstack_set_gc_hook(char* (*hook)(size_t)) {
     // branch on the obstack fast path.
     SKIP_obstack_head = NULL;
     SKIP_obstack_end = NULL;
+  } else {
+    sk_gc_region_depth = 0;
   }
 }
 
@@ -614,8 +616,13 @@ static void* sk_compact_region(sk_saved_obstack_t* saved, void* root,
                                sk_cell_t* pages, size_t count,
                                sk_region_page_t* stats) {
   page = saved->page;
-  SKIP_obstack_head = saved->head;
-  SKIP_obstack_end = saved->end;
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL, 0)) {
+    SKIP_obstack_head = NULL;
+    SKIP_obstack_end = NULL;
+  } else {
+    SKIP_obstack_head = saved->head;
+    SKIP_obstack_end = saved->end;
+  }
   sk_new_page();
   const size_t prefix_bytes = SK_REGION_BITMAP_WORDS * sizeof(uint32_t);
   for (size_t i = 0; i < count; i++) {
@@ -842,7 +849,8 @@ void SKIP_restore_from_parent(sk_saved_obstack_t* saved,
   SKIP_obstack_end = saved_end;
 }
 uint32_t SKIP_should_GC(sk_saved_obstack_t* saved) {
-  if (__builtin_expect(saved == &sk_gc_bypass_saved ||
+  if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL ||
+                           saved == &sk_gc_bypass_saved ||
                            (sk_obstack_gc_region_is_token_hook != NULL &&
                             sk_obstack_gc_region_is_token_hook(saved)),
                        0)) {
@@ -853,8 +861,9 @@ uint32_t SKIP_should_GC(sk_saved_obstack_t* saved) {
   while (cursor != NULL && cursor != saved->page) {
     cursor = cursor->previous;
     nbr_page++;
-    if (nbr_page > 3 || (nbr_page > 1 && (SKIP_obstack_head - page->user_data >
-                                          (2 * PAGE_SIZE / 3)))) {
+    if (nbr_page > 3 ||
+        (nbr_page > 1 && SKIP_obstack_head != NULL &&
+         (SKIP_obstack_head - page->user_data > (2 * PAGE_SIZE / 3)))) {
       return 1;
     }
   }
