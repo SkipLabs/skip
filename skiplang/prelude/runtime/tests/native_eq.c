@@ -315,6 +315,28 @@ int main(void) {
   assert(SKIP_isEq((char*)cur_a, (char*)cur_d) == 1);
   assert(malloc_calls - m_before == free_calls - f_before);
 
+  // 5b. Flipped/symmetric 40-level diamond DAG: each level crosses
+  // (a[i], b[i]) -> (b[i-1], a[i-1]) so (a, b) and (b, a) alternate, exercising
+  // canonical pair deduplication in the visited set.
+  test_pair_t sym_a[DAG_DEPTH];
+  test_pair_t sym_b[DAG_DEPTH];
+  void* sa = p_leaf_a;
+  void* sb = p_leaf_b;
+  for (int i = 0; i < DAG_DEPTH; i++) {
+    void* next_a = make_pair(&sym_a[i], sa, sb);
+    void* next_b = make_pair(&sym_b[i], sb, sa);
+    sa = next_a;
+    sb = next_b;
+  }
+  m_before = malloc_calls;
+  f_before = free_calls;
+  assert(SKIP_isEq((char*)sa, (char*)sb) == 0);
+  assert(malloc_calls - m_before == free_calls - f_before);
+  leaf_b.value = 99999;
+  assert(SKIP_isEq((char*)sa, (char*)sb) == 1);
+  assert(malloc_calls - m_before == free_calls - f_before);
+  leaf_b.value = 12345;
+
   // 6. Cyclic graphs: structurally equal 2-cycles terminate and return 0;
   // differing cyclic graphs return 1.
   test_mixed_t cyc_a1, cyc_a2, cyc_b1, cyc_b2, cyc_c1, cyc_c2;

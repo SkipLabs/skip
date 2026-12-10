@@ -113,9 +113,15 @@ static void sk_eq_visited_grow(sk_eq_visited_t* v) {
   v->cap = ncap;
 }
 
-// Returns 1 if (a, b) was already seen, 0 otherwise (and records it if under
-// the bounded capacity limit).
+// Returns 1 if {a, b} was already seen, 0 otherwise (and records it if under
+// the bounded capacity limit). Canonicalizes (a, b) by pointer order since
+// equality is symmetric, deduplicating flipped pairs (a, b) and (b, a).
 static int sk_eq_visited_seen_or_add(sk_eq_visited_t* v, void* a, void* b) {
+  if ((uintptr_t)a > (uintptr_t)b) {
+    void* tmp = a;
+    a = b;
+    b = tmp;
+  }
   if (v->cap == 0) {
     sk_eq_visited_grow(v);
   } else if ((v->len + 1) * 10 >= v->cap * 7 &&
@@ -227,14 +233,16 @@ SkipInt SKIP_native_eq_obj(sk_stack_t* st, char* obj1, char* obj2) {
     while (ohead1 < end) {
       size_t rem_words = words;
       size_t mask_slot = 0;
+      char* c1 = ohead1;
+      char* c2 = ohead2;
       while (rem_words > 0) {
         size_t chunk = rem_words < 64 ? rem_words : 64;
         uint64_t full_mask =
             chunk == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << chunk) - 1);
         uint64_t ref_bits = ref_mask[mask_slot] & full_mask;
         uint64_t scalar_bits = full_mask & ~ref_bits;
-        void** w1 = (void**)ohead1;
-        void** w2 = (void**)ohead2;
+        void** w1 = (void**)c1;
+        void** w2 = (void**)c2;
 
         uint64_t sm = scalar_bits;
         while (sm != 0) {
@@ -255,11 +263,13 @@ SkipInt SKIP_native_eq_obj(sk_stack_t* st, char* obj1, char* obj2) {
           }
         }
 
-        ohead1 += chunk * sizeof(void*);
-        ohead2 += chunk * sizeof(void*);
+        c1 += chunk * sizeof(void*);
+        c2 += chunk * sizeof(void*);
         rem_words -= chunk;
         mask_slot++;
       }
+      ohead1 += step;
+      ohead2 += step;
     }
   }
 
