@@ -239,12 +239,12 @@ def test_circleci_render_parity() -> None:
         assert "compiler" in by_name[cand_job]["requires"]
     # native-addon-unreleased builds its own toolchain in Docker -> no requires
     assert by_name["native-addon-unreleased"] == {}
-    # skargo uses candidate_compiler + xlarge.gen2 + 8 test_jobs
+    # skargo uses candidate_compiler + xlarge.gen2 + 12 test_jobs
     tpl, skargo_cfg = by_name["skargo"]
     assert tpl == "skip-package-tests"
     assert skargo_cfg["candidate_compiler"] is True
     assert skargo_cfg["resource_class"] == "xlarge.gen2"
-    assert skargo_cfg["test_jobs"] == 8
+    assert skargo_cfg["test_jobs"] == 12
     assert skargo_cfg["requires"] == ["compiler"]
     # Regular package uses candidate_toolchain
     tpl, semver_cfg = by_name["semver"]

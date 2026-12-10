@@ -510,13 +510,13 @@ PACKAGE_MODES = {
             "--junit-dir {junit_dir}"
         ),
         "candidate_compiler_flag": " --candidate-compiler",
-        # skargo's 13 integration tests compile sample packages with the
+        # skargo's integration tests compile sample packages with the
         # candidate compiler and sit on the critical path behind `compiler`
-        # (#1955).
+        # (#1955). Match compiler-tests' 12 workers on xlarge (16 vCPU).
         "overrides": {
             "skiplang/skargo": {
                 "size": "xlarge",
-                "test_jobs": 8,
+                "test_jobs": 12,
                 "candidate_compiler": True,
                 "timeout_minutes": 30,
             },
