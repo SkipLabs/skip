@@ -77,6 +77,10 @@ jobs:
       - name: Initialise bootstrap and libbacktrace submodules (shallow)
         shell: bash
         run: |
+          # Container runs as root while the Actions checkout is owned by the
+          # host runner user, so git rejects the workspace and submodules
+          # without a safe.directory entry.
+          git config --global --add safe.directory '*'
           git -c protocol.version=2 submodule update --init --depth 1 \
             skiplang/compiler/bootstrap skiplang/prelude/libbacktrace
       - name: Build stage1 skc and promote its IR
@@ -104,6 +108,7 @@ jobs:
       - name: Initialise bootstrap and libbacktrace submodules (shallow)
         shell: bash
         run: |
+          git config --global --add safe.directory '*'
           git -c protocol.version=2 submodule update --init --depth 1 \
             skiplang/compiler/bootstrap skiplang/prelude/libbacktrace
       - name: Build stage1 skfmt and skargo and promote their IR
