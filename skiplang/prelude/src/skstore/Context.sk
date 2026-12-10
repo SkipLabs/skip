@@ -13,11 +13,11 @@ module SKStore;
 
 base class Postponable
 
-base class UPostponable extends Postponable {
+open base class UPostponable extends Postponable {
   fun perform(context: mutable Context): void;
 }
 
-base class FPostponable(created: Tick) extends Postponable {
+open base class FPostponable(created: Tick) extends Postponable {
   protected fun perform(context: Context): void;
 
   fun check(context: Context, forkStart: ?Tick): ?(() ~> void) {
@@ -49,7 +49,7 @@ base class NWatch{
   dirNameGetter: readonly Context ~> DirName,
   from: Tick,
   close: () ~> void,
-} extends CmdKind uses Unsafe.Downcastable
+} extends CmdKind
 
 class TNWatch<K: Key, F: File>{
   fn: (Array<(K, Array<F>)>, Tick, Bool) ~> void,
@@ -129,7 +129,7 @@ value class Arrow(parentName: DirName, childName: DirName) uses Orderable
 base class ArrowKey protected {
   parentName: DirName,
   childName: DirName,
-} uses Orderable, Unsafe.Downcastable, Show {
+} uses Orderable, Show {
   fun getKeyString(): String;
 }
 
@@ -151,7 +151,7 @@ class TArrowKey<K: Orderable & Show>{key: K} extends ArrowKey {
     | EQ() -> void
     | neq -> return neq
     };
-    tOther = Unsafe.cast(other, static);
+    tOther = other as TArrowKey<K> _;
     this.key.compare(tOther.key)
   }
 
@@ -4490,20 +4490,6 @@ fun removeFork(name: String, isSync: Bool = false): void {
 
 fun forkExists(name: String): Bool {
   gUnsafeContextsGet().forks.containsKey(name)
-}
-
-// Allow to match with UPostponable
-class DummyUPostponable() extends UPostponable {
-  fun perform(_context: mutable Context): void {
-    invariant_violation("dummy")
-  }
-}
-
-// Allow to match with FPostponable
-class DummyFPostponable extends FPostponable {
-  protected fun perform(_context: readonly Context): void {
-    invariant_violation("dummy")
-  }
 }
 
 module end;

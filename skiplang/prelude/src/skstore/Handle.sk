@@ -167,9 +167,9 @@ mutable class TWriter<K: Key, V: File> private {
 /* Typed version of the Reducer. */
 /*****************************************************************************/
 
-base class ReducerBase<V2: frozen, V3: File>{
+open base class ReducerBase<V2: frozen, V3: File>{
   type: File ~> V3,
-} uses Unsafe.Downcastable, Equality {
+} uses Equality {
   fun doinit(mutable Iterator<V2>): Array<V3>;
   fun doupdate(Array<V3>, Array<V2>, Array<V2>): ?Array<V3>;
 }
@@ -188,8 +188,8 @@ class EReducer<V2: frozen, V3: File>{
   }
 
   fun ==(other: ReducerBase<V2, V3>): Bool {
-    Unsafe.maybeCast(other, EReducer<V2, V3>) match {
-    | Some(o) ->
+    other match {
+    | o @ EReducer<V2, V3> _ ->
       native_eq(this.init, o.init) == 0 && native_eq(this.update, o.update) == 0
     | _ -> false
     }
@@ -218,8 +218,8 @@ class IReducerBase<V2: frozen, V3: File>(
   }
 
   fun ==(other: IReducer<File>): Bool {
-    Unsafe.maybeCast(other, IReducerBase<V2, V3>) match {
-    | Some(o) -> this.reducer == o.reducer
+    other match {
+    | o @ IReducerBase<V2, V3> _ -> this.reducer == o.reducer
     | _ -> false
     }
   }

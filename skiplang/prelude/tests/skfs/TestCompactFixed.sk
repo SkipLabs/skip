@@ -437,4 +437,68 @@ fun testCompactFixedConstructionOwnsArrays(): void {
   }
 }
 
+@test
+fun testFixedDataMapFactorySpecialization(): void {
+  dir = SKStore.DirName::create("/fixed-data-map-factory/");
+  key: SKStore.Key = SKStore.IID(1);
+  file: SKStore.File = SKStore.IntFile(10);
+  untypedRows: mutable Vector<
+    SKStore.FixedRow<SKStore.Key, Array<SKStore.File>>,
+  > = mutable Vector[
+    SKStore.FixedRow(
+      key,
+      Array[file],
+      SKStore.Path::create(dir, key),
+      SKStore.TickRange::create(SKStore.Tick(1)),
+    ),
+  ];
+  untypedMap = SKStore.FixedDataMap::create(untypedRows);
+  SKTest.expectTrue(
+    untypedMap.data is SKStore.SingletonFixedDir _,
+    "FixedDataMap<Key, File> should select CompactFixedDir",
+  );
+
+  typedRows: mutable Vector<
+    SKStore.FixedRow<SKStore.IID, Array<SKStore.IntFile>>,
+  > = mutable Vector[
+    SKStore.FixedRow(
+      SKStore.IID(1),
+      Array[SKStore.IntFile(10)],
+      SKStore.Path::iid(dir, 1),
+      SKStore.TickRange::create(SKStore.Tick(1)),
+    ),
+  ];
+  typedMap = SKStore.FixedDataMap::create(typedRows);
+  SKTest.expectEq(typedMap.data.size(), 1);
+  SKTest.expectEq(typedMap.data.get(0).value[0].value, 10);
+
+  // Mixed specializations (only K == Key or only F == File) must NOT select CompactFixedDir.
+  mixedKeyRows: mutable Vector<
+    SKStore.FixedRow<SKStore.Key, Array<SKStore.IntFile>>,
+  > = mutable Vector[
+    SKStore.FixedRow(
+      key,
+      Array[SKStore.IntFile(42)],
+      SKStore.Path::create(dir, key),
+      SKStore.TickRange::create(SKStore.Tick(1)),
+    ),
+  ];
+  mixedKeyMap = SKStore.FixedDataMap::create(mixedKeyRows);
+  SKTest.expectEq(mixedKeyMap.data.size(), 1);
+  SKTest.expectEq(mixedKeyMap.data.get(0).value[0].value, 42);
+
+  mixedFileRows: mutable Vector<
+    SKStore.FixedRow<SKStore.IID, Array<SKStore.File>>,
+  > = mutable Vector[
+    SKStore.FixedRow(
+      SKStore.IID(2),
+      Array[file],
+      SKStore.Path::iid(dir, 2),
+      SKStore.TickRange::create(SKStore.Tick(1)),
+    ),
+  ];
+  mixedFileMap = SKStore.FixedDataMap::create(mixedFileRows);
+  SKTest.expectEq(mixedFileMap.data.size(), 1)
+}
+
 module end;
