@@ -362,15 +362,55 @@ define void @SKIP_Obstack_store(ptr %obj, ptr %val) alwaysinline nounwind uwtabl
 
 ; String
 
+declare i32 @memcmp(ptr captures(none) readonly, ptr captures(none) readonly, i64) memory(argmem: read) willreturn nounwind
 declare noalias align 8 ptr @SKIP_String_concat2(ptr readonly captures(none), ptr readonly captures(none)) willreturn
 declare i64 @SKIP_String_cmp(ptr captures(none), ptr captures(none)) memory(argmem: read) willreturn nounwind
-declare i64 @SKIP_String_hash(ptr captures(none)) memory(argmem: read) willreturn nounwind
 declare align 8 ptr @SKIP_Float_toString(double)
 
-define i1 @SKIP_String_eq(ptr captures(none) %0, ptr captures(none) %1) nounwind willreturn memory(argmem: read) {
-  %3 = call i64 @SKIP_String_cmp(ptr %0, ptr %1)
-  %4 = icmp eq i64 %3, 0
-  ret i1 %4
+; On SKIP64 (little-endian), sk_string_t precedes the string data pointer with
+; { uint32_t hash @ -8, uint32_t size @ -4 } (8-byte aligned).
+define linkonce_odr i64 @SKIP_String_hash(ptr captures(none) %s) inlinehint memory(argmem: read) willreturn nounwind {
+  %p = getelementptr inbounds i8, ptr %s, i64 -8
+  %h32 = load i32, ptr %p, align 8
+  %h = zext i32 %h32 to i64
+  ret i64 %h
+}
+
+define linkonce_odr i32 @SKIP_String_byteSize(ptr captures(none) %s) inlinehint memory(argmem: read) willreturn nounwind {
+  %p = getelementptr inbounds i8, ptr %s, i64 -4
+  %sz = load i32, ptr %p, align 4
+  ret i32 %sz
+}
+
+define linkonce_odr zeroext i8 @SKIP_String_getByte(ptr captures(none) %s, i64 %i) inlinehint memory(argmem: read) willreturn nounwind {
+  %p = getelementptr inbounds i8, ptr %s, i64 %i
+  %b = load i8, ptr %p, align 1
+  ret i8 %b
+}
+
+define linkonce_odr i1 @SKIP_String_eq(ptr captures(none) %0, ptr captures(none) %1) inlinehint nounwind willreturn memory(argmem: read) {
+entry:
+  %same = icmp eq ptr %0, %1
+  br i1 %same, label %ret_true, label %check_hdr
+check_hdr:
+  %h0p = getelementptr inbounds i8, ptr %0, i64 -8
+  %h1p = getelementptr inbounds i8, ptr %1, i64 -8
+  %h0 = load i64, ptr %h0p, align 8
+  %h1 = load i64, ptr %h1p, align 8
+  %hdr_eq = icmp eq i64 %h0, %h1
+  br i1 %hdr_eq, label %check_bytes, label %ret_false
+check_bytes:
+  %sz = lshr i64 %h0, 32
+  %empty = icmp eq i64 %sz, 0
+  br i1 %empty, label %ret_true, label %cmp_bytes
+cmp_bytes:
+  %cmp = tail call i32 @memcmp(ptr %0, ptr %1, i64 %sz)
+  %eq = icmp eq i32 %cmp, 0
+  ret i1 %eq
+ret_true:
+  ret i1 true
+ret_false:
+  ret i1 false
 }
 
 

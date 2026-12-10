@@ -119,6 +119,58 @@ for runtime_test_opt in -O0 -O2; do
   "$runtime_test_dir/obstack-inline-fastpath-native"
 done
 
+{
+  cat "$runtime_test_sources/../../preamble/preamble64.ll"
+  cat << 'EOF'
+
+define i1 @test_preamble_string_eq(ptr %a, ptr %b) {
+  %r = call i1 @SKIP_String_eq(ptr %a, ptr %b)
+  ret i1 %r
+}
+define i64 @test_preamble_string_hash(ptr %s) {
+  %r = call i64 @SKIP_String_hash(ptr %s)
+  ret i64 %r
+}
+define i32 @test_preamble_string_byte_size(ptr %s) {
+  %r = call i32 @SKIP_String_byteSize(ptr %s)
+  ret i32 %r
+}
+define zeroext i8 @test_preamble_string_get_byte(ptr %s, i64 %i) {
+  %r = call zeroext i8 @SKIP_String_getByte(ptr %s, i64 %i)
+  ret i8 %r
+}
+EOF
+} > "$runtime_test_dir/string_inline_caller.ll"
+clang -O2 -S -emit-llvm -Wno-override-module \
+  "$runtime_test_dir/string_inline_caller.ll" \
+  -o "$runtime_test_dir/string_inline_caller_opt.ll"
+for fn in \
+  "test_preamble_string_eq:@SKIP_String_eq(" \
+  "test_preamble_string_hash:@SKIP_String_hash(" \
+  "test_preamble_string_byte_size:@SKIP_String_byteSize(" \
+  "test_preamble_string_get_byte:@SKIP_String_getByte("; do
+  wrapper="${fn%%:*}"
+  callee="${fn#*:}"
+  if awk -v w="@${wrapper}(" '$0 ~ "^define .*" && index($0, w) > 0 { p = 1 } p; /^}/ { p = 0 }' \
+    "$runtime_test_dir/string_inline_caller_opt.ll" | grep -qF -- "$callee"; then
+    echo "error: preamble64.ll $callee was not inlined into $wrapper at -O2" >&2
+    exit 1
+  fi
+done
+for runtime_test_opt in -O0 -O2; do
+  clang "$runtime_test_opt" -Wno-override-module -c \
+    "$runtime_test_dir/string_inline_caller.ll" \
+    -o "$runtime_test_dir/string_inline_caller.o"
+  clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
+    -I"$runtime_test_sources/.." \
+    -ffunction-sections -fdata-sections "$gensym_gc_flag" \
+    -fsanitize=undefined -fsanitize-trap=all \
+    "$runtime_test_sources/string_fastpath_native.c" \
+    "$runtime_test_dir/string_inline_caller.o" \
+    -o "$runtime_test_dir/string-fastpath-native"
+  "$runtime_test_dir/string-fastpath-native"
+done
+
 if [ "$(uname -s)" = Darwin ]; then
   lbt_cfg_dir="$runtime_test_sources/../libbacktrace_config/darwin"
   lbt_fmt_src="$runtime_test_sources/../../libbacktrace/macho.c"

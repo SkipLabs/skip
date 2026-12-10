@@ -375,6 +375,15 @@ and that `sk_obstack_set_gc_hook` clears `SKIP_obstack_head`/`SKIP_obstack_end`
 so GC mode routes every inline allocation through the GC hook with the exact
 unaligned size.
 
+# String fast paths (`string_fastpath_native`)
+
+`string_fastpath_native.c` compiles `preamble64.ll` with thin IR callers at
+`-O0` and `-O2` (asserting inlining of `@SKIP_String_eq`, `@SKIP_String_hash`,
+`@SKIP_String_byteSize`, and `@SKIP_String_getByte` at `-O2`) and links against
+`string.c`. It verifies pointer equality, 8-byte `(hash, size)` header reject,
+empty-string short-circuit, synthetic hash-collision fallback to `memcmp`,
+unsigned 32-to-64 zero extension of `SKIP_String_hash`, and unsigned byte reads.
+
 # Wasm standardized exception handling (`wasm_eh` and `wasm_etry_gc`)
 
 `wasm_eh.ll` / `wasm_eh.mjs` verifies LLVM's standardized Wasm EH (`try_table`)
