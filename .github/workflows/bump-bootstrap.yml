@@ -6,11 +6,15 @@ name: bump-bootstrap
 # needs a language feature the current bootstrap lacks), so a human triggers it;
 # the automation just removes the toil and guarantees the verification runs.
 #
+# Pipeline:
+#   preflight -> (promote-skc || promote-aux) -> build-stage0
+#             -> (verify-fixpoint || verify-tests || verify-skfmt) -> publish
+#
 # The bump is only ever published if the rebuilt compiler passes, on a clean
-# rebuild from the promoted IR, both the self-hosting fixpoint check and the
-# full compiler test suite (see bin/bump_bootstrap.sh). Those two checks run in
-# parallel after stage1 is built. Merging the resulting PR -- the step that
-# actually changes what everyone builds from -- stays a human decision.
+# stage0 built from the promoted IR, the self-hosting fixpoint check, the
+# skfmt build, and the full compiler test suite (see bin/bump_bootstrap.sh).
+# Merging the resulting PR -- the step that actually changes what everyone
+# builds from -- stays a human decision.
 on:
   workflow_dispatch:
     inputs:
@@ -29,7 +33,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  preflight:
     # Never publish a bootstrap from a fork.
     if: github.repository == 'SkipLabs/skip'
     # Gate the cross-repo token behind an environment whose deployment-branch
@@ -37,11 +41,30 @@ jobs:
     # scripts it calls from the SELECTED ref with full access to secrets, so
     # without this a user with write access could dispatch a crafted branch that
     # exfiltrates BOOTSTRAP_BUMP_TOKEN (which can write the compiler everyone
-    # builds from). The main-only policy blocks the job -- and the secret -- for
-    # any other ref. The token MUST be stored as an environment secret here, not
-    # a repo/org secret (a repo secret is not gated by the environment).
+    # builds from). The main-only policy blocks this job -- and the whole
+    # pipeline -- for any other ref, and keeps secrets out of the build/verify
+    # jobs. The token MUST be stored as an environment secret here, not a
+    # repo/org secret (a repo secret is not gated by the environment).
     environment: bootstrap-publish
     runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 1
+      - name: Check the token can push before building
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
+        run: ./bin/check_bootstrap_token.sh
+
+  promote-skc:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    # Reuse the toolchain and prebuilt stage0 in skiplabs/skiplang:latest when
+    # its version matches the pinned bootstrap commit (falls back to building
+    # stage0 from bootstrap/*.ll.gz automatically if the image lags behind).
+    container: skiplabs/skiplang:latest
     steps:
       - uses: actions/checkout@v5
         with:
@@ -51,16 +74,79 @@ jobs:
           # of skiplang-bootstrap or the unused www/docs_site submodule.
           submodules: false
           fetch-depth: 0
-      - name: Check the token can push before building
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
-        run: ./bin/check_bootstrap_token.sh
       - name: Initialise bootstrap and libbacktrace submodules (shallow)
         shell: bash
         run: |
           git -c protocol.version=2 submodule update --init --depth 1 \
             skiplang/compiler/bootstrap skiplang/prelude/libbacktrace
+      - name: Build stage1 skc and promote its IR
+        shell: bash
+        env:
+          STAGE0_PREBUILT_PREFIX: /usr
+        run: ./bin/bump_bootstrap.sh --phase promote-skc
+      - name: Upload promoted skc bootstrap IR
+        uses: actions/upload-artifact@v7
+        with:
+          name: bootstrap-ir-skc
+          path: skiplang/compiler/bootstrap/skc_*.ll.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  promote-aux:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    container: skiplabs/skiplang:latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 0
+      - name: Initialise bootstrap and libbacktrace submodules (shallow)
+        shell: bash
+        run: |
+          git -c protocol.version=2 submodule update --init --depth 1 \
+            skiplang/compiler/bootstrap skiplang/prelude/libbacktrace
+      - name: Build stage1 skfmt and skargo and promote their IR
+        shell: bash
+        env:
+          STAGE0_PREBUILT_PREFIX: /usr
+        run: ./bin/bump_bootstrap.sh --phase promote-aux
+      - name: Upload promoted skargo and skfmt bootstrap IR
+        uses: actions/upload-artifact@v7
+        with:
+          name: bootstrap-ir-aux
+          path: |
+            skiplang/compiler/bootstrap/skargo_*.ll.gz
+            skiplang/compiler/bootstrap/skfmt_*.ll.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  build-stage0:
+    needs: [promote-skc, promote-aux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 0
+      - name: Initialise bootstrap and libbacktrace submodules (shallow)
+        shell: bash
+        run: |
+          git -c protocol.version=2 submodule update --init --depth 1 \
+            skiplang/compiler/bootstrap skiplang/prelude/libbacktrace
+          # Clear old IR before restoring the promoted set so removed optional
+          # *_vtables64.ll.gz files do not survive into the stage0 build.
+          rm -f skiplang/compiler/bootstrap/*.ll.gz
+      - name: Restore promoted skc bootstrap IR
+        uses: actions/download-artifact@v8
+        with:
+          name: bootstrap-ir-skc
+          path: skiplang/compiler/bootstrap
+      - name: Restore promoted skargo and skfmt bootstrap IR
+        uses: actions/download-artifact@v8
+        with:
+          name: bootstrap-ir-aux
+          path: skiplang/compiler/bootstrap
       - name: Install the skiplang build toolchain
         shell: bash
         run: |
@@ -76,45 +162,37 @@ jobs:
             sudo update-alternatives --remove-all "$alt" 2>/dev/null || true
           done
           sudo ./bin/apt-install.sh skiplang-build-deps
-      - name: Promote bootstrap IR and rebuild new stage0 + stage1
+      - name: Build new stage0 cleanly from promoted bootstrap IR
         shell: bash
-        run: ./bin/bump_bootstrap.sh --phase build
-      - name: Package stage1 toolchain for parallel verification
+        run: ./bin/bump_bootstrap.sh --phase stage0
+      - name: Package new stage0 toolchain for parallel verification
         shell: bash
         run: |
-          shopt -s nullglob
-          ir=(
-            skiplang/compiler/stage1/target/host/release/deps/skc-*.ll
-            skiplang/compiler/stage1/target/host/release/deps/skc-*.objs
-          )
-          if [[ ${#ir[@]} -eq 0 ]]; then
-            echo "ERROR: no stage1 skc IR artifacts found to package" >&2
+          if [[ ! -f skiplang/compiler/build/skc_out64.ll ]]; then
+            echo "ERROR: build/skc_out64.ll missing after stage0 build" >&2
             exit 1
           fi
-          # Tar preserves executable bits on stage1/bin/* across artifact handoff.
-          tar -cf /tmp/stage1-toolchain.tar \
-            skiplang/compiler/stage1/bin \
-            skiplang/compiler/stage1/lib \
+          promoted=(skiplang/compiler/build/skc_out64.ll)
+          if [[ -f skiplang/compiler/build/skc_vtables64.ll ]]; then
+            promoted+=(skiplang/compiler/build/skc_vtables64.ll)
+          fi
+          # Tar preserves executable bits on stage0/bin/* across artifact handoff.
+          tar -cf /tmp/stage0-toolchain.tar \
+            skiplang/compiler/stage0/bin \
+            skiplang/compiler/stage0/lib \
             skiplang/prelude/build/libbacktrace.a \
-            "${ir[@]}"
-      - name: Upload promoted bootstrap IR
+            "${promoted[@]}"
+      - name: Upload new stage0 toolchain
         uses: actions/upload-artifact@v7
         with:
-          name: bootstrap-ir
-          path: skiplang/compiler/bootstrap/*.ll.gz
-          retention-days: 1
-          if-no-files-found: error
-      - name: Upload stage1 toolchain
-        uses: actions/upload-artifact@v7
-        with:
-          name: stage1-toolchain
-          path: /tmp/stage1-toolchain.tar
+          name: stage0-toolchain
+          path: /tmp/stage0-toolchain.tar
           compression-level: 1
           retention-days: 1
           if-no-files-found: error
 
   verify-fixpoint:
-    needs: build
+    needs: build-stage0
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -134,29 +212,29 @@ jobs:
             sudo update-alternatives --remove-all "$alt" 2>/dev/null || true
           done
           sudo ./bin/apt-install.sh skiplang-build-deps
-      - name: Restore promoted bootstrap IR
+      - name: Restore promoted skc bootstrap IR
         # Makefile checks `wildcard bootstrap/skc_vtables64.ll.gz` for SKC_ARGS,
-        # so restore the promoted files so stage2 receives identical flags.
+        # so restore the promoted files so stage1/stage2 receive identical flags.
         uses: actions/download-artifact@v8
         with:
-          name: bootstrap-ir
+          name: bootstrap-ir-skc
           path: skiplang/compiler/bootstrap
-      - name: Download stage1 toolchain
+      - name: Download new stage0 toolchain
         uses: actions/download-artifact@v8
         with:
-          name: stage1-toolchain
+          name: stage0-toolchain
           path: /tmp
-      - name: Extract stage1 toolchain
+      - name: Extract new stage0 toolchain
         shell: bash
         run: |
-          tar -xf /tmp/stage1-toolchain.tar
-          rm -f /tmp/stage1-toolchain.tar
+          tar -xf /tmp/stage0-toolchain.tar
+          rm -f /tmp/stage0-toolchain.tar
       - name: Verify self-hosting fixpoint
         shell: bash
         run: ./bin/bump_bootstrap.sh --phase fixpoint
 
   verify-tests:
-    needs: build
+    needs: build-stage0
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -176,22 +254,62 @@ jobs:
             sudo update-alternatives --remove-all "$alt" 2>/dev/null || true
           done
           sudo ./bin/apt-install.sh skiplang-build-deps
-      - name: Download stage1 toolchain
+      - name: Download new stage0 toolchain
         uses: actions/download-artifact@v8
         with:
-          name: stage1-toolchain
+          name: stage0-toolchain
           path: /tmp
-      - name: Extract stage1 toolchain
+      - name: Extract new stage0 toolchain
         shell: bash
         run: |
-          tar -xf /tmp/stage1-toolchain.tar
-          rm -f /tmp/stage1-toolchain.tar
+          tar -xf /tmp/stage0-toolchain.tar
+          rm -f /tmp/stage0-toolchain.tar
       - name: Run full compiler test suite
         shell: bash
         run: ./bin/bump_bootstrap.sh --phase test
 
+  verify-skfmt:
+    needs: build-stage0
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 0
+      - name: Initialise libbacktrace submodule (shallow)
+        shell: bash
+        run: |
+          git -c protocol.version=2 submodule update --init --depth 1 \
+            skiplang/prelude/libbacktrace
+      - name: Install the skiplang build toolchain
+        shell: bash
+        run: |
+          for alt in clang clang++ clang-format ld.lld llc lld llvm-ar \
+                     llvm-config llvm-link opt wasm-ld; do
+            sudo update-alternatives --remove-all "$alt" 2>/dev/null || true
+          done
+          sudo ./bin/apt-install.sh skiplang-build-deps
+      - name: Restore promoted skc bootstrap IR
+        uses: actions/download-artifact@v8
+        with:
+          name: bootstrap-ir-skc
+          path: skiplang/compiler/bootstrap
+      - name: Download new stage0 toolchain
+        uses: actions/download-artifact@v8
+        with:
+          name: stage0-toolchain
+          path: /tmp
+      - name: Extract new stage0 toolchain
+        shell: bash
+        run: |
+          tar -xf /tmp/stage0-toolchain.tar
+          rm -f /tmp/stage0-toolchain.tar
+      - name: Verify new stage0 compiles skfmt
+        shell: bash
+        run: ./bin/bump_bootstrap.sh --phase skfmt
+
   publish:
-    needs: [build, verify-fixpoint, verify-tests]
+    needs: [build-stage0, verify-fixpoint, verify-tests, verify-skfmt]
     if: ${{ success() && !inputs.dry_run }}
     environment: bootstrap-publish
     runs-on: ubuntu-24.04
@@ -213,10 +331,15 @@ jobs:
           # Clear old IR before restoring the promoted set so removed optional
           # *_vtables64.ll.gz files do not survive into the commit.
           rm -f skiplang/compiler/bootstrap/*.ll.gz
-      - name: Restore promoted bootstrap IR
+      - name: Restore promoted skc bootstrap IR
         uses: actions/download-artifact@v8
         with:
-          name: bootstrap-ir
+          name: bootstrap-ir-skc
+          path: skiplang/compiler/bootstrap
+      - name: Restore promoted skargo and skfmt bootstrap IR
+        uses: actions/download-artifact@v8
+        with:
+          name: bootstrap-ir-aux
           path: skiplang/compiler/bootstrap
       - name: Push the new bootstrap IR
         id: push
@@ -258,10 +381,11 @@ jobs:
             Produced by the `bump-bootstrap` workflow, which published the new IR
             only after it passed, on a clean rebuild from that IR:
 
-            - a clean self-hosting rebuild and fixpoint check (**stage1** == **stage2**, with **stage3** fallback), and
+            - a clean self-hosting rebuild and fixpoint check (**stage0** == **stage1** when codegen is unchanged, otherwise **stage1** == **stage2** with **stage3** fallback),
+            - a clean **skfmt** build, and
             - the **full compiler test suite**.
 
-            Merging is the human gate: CI re-runs both against this pointer before it lands.
+            Merging is the human gate: CI re-runs all checks against this pointer before it lands.
         run: |
           commit=$(git rev-parse --short HEAD)
           branch="bump-bootstrap-$commit"

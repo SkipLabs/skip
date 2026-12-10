@@ -44,6 +44,7 @@ cmd_refresh() {
   cd ../../compiler
   if [ -d build ]; then
     find build -type f -exec touch {} +
+    find build -maxdepth 1 -name '*.o' -exec touch {} +
     find build -maxdepth 1 -name '*.a' -exec touch {} +
   fi
   # On a stage0 cache hit, Makefile's build/libbacktrace.a rule does not run,
