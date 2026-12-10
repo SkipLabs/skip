@@ -887,6 +887,10 @@ static void sk_gc_block_set_remove(sk_gc_block_t* blk) {
       }
       g_gc_heap.block_set[hole] = 0;
       g_gc_heap.block_set_len--;
+      if (g_gc_heap.block_set_len == 0) {
+        g_gc_heap.block_min_addr = 0;
+        g_gc_heap.block_max_addr = 0;
+      }
       return;
     }
     idx = (idx + 1) & mask;
@@ -1019,6 +1023,10 @@ static void sk_gc_large_set_remove(sk_gc_large_t* lg) {
       }
       g_gc_heap.large_set[hole] = NULL;
       g_gc_heap.large_set_len--;
+      if (g_gc_heap.large_set_len == 0) {
+        g_gc_heap.large_min_addr = 0;
+        g_gc_heap.large_max_addr = 0;
+      }
       return;
     }
     idx = (idx + 1) & mask;
@@ -1522,9 +1530,9 @@ static void sk_gc_push_obj_children(const sk_gc_heap_t* h,
                                     SKIP_gc_type_t* ty) {
   if (ty == NULL || (ty->m_refsHintMask & 1) == 0) return;
   uintptr_t bmin = h->block_min_addr;
-  uintptr_t bspan = h->block_max_addr - bmin;
+  uintptr_t bspan = h->block_set_len > 0 ? (h->block_max_addr - bmin) : 0;
   uintptr_t lmin = h->large_min_addr;
-  uintptr_t lspan = h->large_max_addr - lmin;
+  uintptr_t lspan = h->large_set_len > 0 ? (h->large_max_addr - lmin) : 0;
   SK_GC_FOR_EACH_REF_SLOT(obj, ty, slot, {
     void* child = *slot;
     uintptr_t p = (uintptr_t)child;

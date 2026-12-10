@@ -772,6 +772,30 @@ static void test_copy_forward_bounds_and_sizes(void) {
   SKIP_gc_clear_pins();
 }
 
+__attribute__((noinline)) static void alloc_ephemeral_large(void) {
+  volatile char* lg = alloc_large_bytes(16384, 0x5A);
+  assert(lg != NULL && g_gc_heap.large_set_len == 1 &&
+         g_gc_heap.large_min_addr != 0 &&
+         g_gc_heap.large_max_addr > g_gc_heap.large_min_addr);
+}
+
+__attribute__((noinline)) static void scrub_stack(void) {
+  volatile char buf[2048];
+  memset((void*)buf, 0, sizeof(buf));
+}
+
+// 15. Removing the last block or large object must reset block_min/max_addr
+//     and large_min/max_addr to 0 so range pre-filters never retain stale
+//     bounds.
+static void test_empty_set_resets_addr_bounds(void) {
+  SKIP_gc_enable();
+  alloc_ephemeral_large();
+  scrub_stack();
+  SKIP_gc_collect();
+  assert(g_gc_heap.large_set_len == 0);
+  assert(g_gc_heap.large_min_addr == 0 && g_gc_heap.large_max_addr == 0);
+}
+
 static void run_isolated(const char* name, void (*fn)(void)) {
   fflush(stdout);
   fflush(stderr);
@@ -812,6 +836,8 @@ int main(void) {
                test_worker_transfer_stress_wb_verify);
   run_isolated("test_copy_forward_bounds_and_sizes",
                test_copy_forward_bounds_and_sizes);
-  printf("GC native edge-case checks: OK (14 cases)\n");
+  run_isolated("test_empty_set_resets_addr_bounds",
+               test_empty_set_resets_addr_bounds);
+  printf("GC native edge-case checks: OK (15 cases)\n");
   return 0;
 }
