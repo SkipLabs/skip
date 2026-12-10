@@ -885,23 +885,30 @@ static void sk_gc_block_set_remove(sk_gc_block_t* blk) {
   }
 }
 
-static inline sk_gc_block_t* sk_gc_find_block_in(const sk_gc_heap_t* h,
-                                                 const void* ptr) {
-  uintptr_t p = (uintptr_t)ptr;
-  if ((uintptr_t)(p - h->block_min_addr) >=
-      (uintptr_t)(h->block_max_addr - h->block_min_addr)) {
+static inline sk_gc_block_t* sk_gc_block_set_find(const uintptr_t* set,
+                                                  size_t cap,
+                                                  uintptr_t min_addr,
+                                                  uintptr_t max_addr,
+                                                  uintptr_t p) {
+  if ((uintptr_t)(p - min_addr) >= (uintptr_t)(max_addr - min_addr)) {
     return NULL;
   }
   uintptr_t base = p & ~SK_GC_BLOCK_MASK;
-  size_t mask = h->block_set_cap - 1;
+  size_t mask = cap - 1;
   size_t idx = sk_gc_ptr_hash(base >> 16) & mask;
-  while (h->block_set[idx] != 0) {
-    if (h->block_set[idx] == base) {
+  while (set[idx] != 0) {
+    if (set[idx] == base) {
       return (sk_gc_block_t*)base;
     }
     idx = (idx + 1) & mask;
   }
   return NULL;
+}
+
+static inline sk_gc_block_t* sk_gc_find_block_in(const sk_gc_heap_t* h,
+                                                 const void* ptr) {
+  return sk_gc_block_set_find(h->block_set, h->block_set_cap, h->block_min_addr,
+                              h->block_max_addr, (uintptr_t)ptr);
 }
 
 static inline sk_gc_block_t* sk_gc_find_block_cached(const sk_gc_heap_t* h,
@@ -1010,40 +1017,47 @@ static void sk_gc_large_set_remove(sk_gc_large_t* lg) {
   }
 }
 
-static inline sk_gc_large_t* sk_gc_find_large_in(const sk_gc_heap_t* h,
-                                                 void* mem) {
-  if (h->large_set == NULL) return NULL;
-  uintptr_t key = (uintptr_t)mem;
-  size_t mask = h->large_set_cap - 1;
+static inline sk_gc_large_t* sk_gc_large_set_find(sk_gc_large_t* const* set,
+                                                  size_t cap, uintptr_t key) {
+  if (set == NULL) return NULL;
+  size_t mask = cap - 1;
   size_t idx = sk_gc_ptr_hash(key >> 4) & mask;
-  while (h->large_set[idx] != NULL) {
-    sk_gc_large_t* lg = h->large_set[idx];
+  while (set[idx] != NULL) {
+    sk_gc_large_t* lg = set[idx];
     if ((uintptr_t)(lg + 1) == key) return lg;
     idx = (idx + 1) & mask;
   }
   return NULL;
 }
 
-static inline sk_gc_large_t* sk_gc_find_large_obj_in(const sk_gc_heap_t* h,
-                                                     const void* obj) {
-  if (h->large_set_len == 0) return NULL;
-  uintptr_t p = (uintptr_t)obj;
-  if ((uintptr_t)(p - h->large_min_addr) >=
-          (uintptr_t)(h->large_max_addr - h->large_min_addr) ||
+static inline sk_gc_large_t* sk_gc_large_set_find_obj(sk_gc_large_t* const* set,
+                                                      size_t cap, size_t len,
+                                                      uintptr_t min_addr,
+                                                      uintptr_t max_addr,
+                                                      uintptr_t p) {
+  if (len == 0 ||
+      (uintptr_t)(p - min_addr) >= (uintptr_t)(max_addr - min_addr) ||
       p < sizeof(sk_array_t)) {
     return NULL;
   }
   sk_gc_large_t* lg =
-      sk_gc_find_large_in(h, (void*)(p - offsetof(sk_class_inst_t, data)));
+      sk_gc_large_set_find(set, cap, p - offsetof(sk_class_inst_t, data));
   if (lg != NULL) return lg;
-  lg = sk_gc_find_large_in(h, (void*)(p - offsetof(sk_array_t, data)));
+  lg = sk_gc_large_set_find(set, cap, p - offsetof(sk_array_t, data));
   if (lg != NULL) return lg;
   if (sk_string_header_size != offsetof(sk_class_inst_t, data) &&
       sk_string_header_size != offsetof(sk_array_t, data)) {
-    lg = sk_gc_find_large_in(h, (void*)(p - sk_string_header_size));
+    lg = sk_gc_large_set_find(set, cap, p - sk_string_header_size);
     if (lg != NULL) return lg;
   }
   return NULL;
+}
+
+static inline sk_gc_large_t* sk_gc_find_large_obj_in(const sk_gc_heap_t* h,
+                                                     const void* obj) {
+  return sk_gc_large_set_find_obj(h->large_set, h->large_set_cap,
+                                  h->large_set_len, h->large_min_addr,
+                                  h->large_max_addr, (uintptr_t)obj);
 }
 
 static inline sk_gc_large_t* sk_gc_find_large_obj(const void* obj) {
@@ -4086,9 +4100,13 @@ typedef struct {
   sk_gc_large_t* large_list;
   uintptr_t* block_set;
   size_t block_set_cap;
+  uintptr_t block_min_addr;
+  uintptr_t block_max_addr;
   sk_gc_large_t** large_set;
   size_t large_set_cap;
   size_t large_set_len;
+  uintptr_t large_min_addr;
+  uintptr_t large_max_addr;
 } sk_gc_detached_heap_t;
 
 void SKIP_gc_worker_enable(void) {
@@ -4113,9 +4131,13 @@ void* SKIP_gc_worker_detach(void) {
   det->large_list = g_gc_heap.large_list;
   det->block_set = g_gc_heap.block_set;
   det->block_set_cap = g_gc_heap.block_set_cap;
+  det->block_min_addr = g_gc_heap.block_min_addr;
+  det->block_max_addr = g_gc_heap.block_max_addr;
   det->large_set = g_gc_heap.large_set;
   det->large_set_cap = g_gc_heap.large_set_cap;
   det->large_set_len = g_gc_heap.large_set_len;
+  det->large_min_addr = g_gc_heap.large_min_addr;
+  det->large_max_addr = g_gc_heap.large_max_addr;
 
   if (g_gc_heap.remset_set != NULL) {
     sk_gc_sys_free(g_gc_heap.remset_set,
@@ -4143,32 +4165,12 @@ static int sk_gc_detached_owns_ptr(const sk_gc_detached_heap_t* det,
                                    const void* ptr) {
   uintptr_t p = (uintptr_t)ptr;
   if (p < SK_GC_BLOCK_SIZE || (p >> 63) != 0) return 0;
-  if (det->block_set != NULL) {
-    uintptr_t base = p & ~SK_GC_BLOCK_MASK;
-    size_t mask = det->block_set_cap - 1;
-    size_t idx = sk_gc_ptr_hash(base >> 16) & mask;
-    while (det->block_set[idx] != 0) {
-      if (det->block_set[idx] == base) return 1;
-      idx = (idx + 1) & mask;
-    }
-  }
-  if (det->large_set != NULL && det->large_set_len > 0) {
-    size_t mask = det->large_set_cap - 1;
-    const size_t offs[3] = {
-        offsetof(sk_class_inst_t, data),
-        offsetof(sk_array_t, data),
-        sk_string_header_size,
-    };
-    for (size_t i = 0; i < 3; i++) {
-      uintptr_t key = p - offs[i];
-      size_t idx = sk_gc_ptr_hash(key >> 4) & mask;
-      while (det->large_set[idx] != NULL) {
-        if ((uintptr_t)(det->large_set[idx] + 1) == key) return 1;
-        idx = (idx + 1) & mask;
-      }
-    }
-  }
-  return 0;
+  return sk_gc_block_set_find(det->block_set, det->block_set_cap,
+                              det->block_min_addr, det->block_max_addr,
+                              p) != NULL ||
+         sk_gc_large_set_find_obj(det->large_set, det->large_set_cap,
+                                  det->large_set_len, det->large_min_addr,
+                                  det->large_max_addr, p) != NULL;
 }
 
 static char* sk_gc_worker_transfer_obj(const sk_gc_detached_heap_t* det,
