@@ -3195,18 +3195,8 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
   g_gc_heap.young_large = lg;
   sk_gc_large_set_insert(lg);
 #ifdef SKIP64
-  {
-    uintptr_t lstart = (uintptr_t)(lg + 1);
-    uintptr_t lend = lstart + alloc_sz;
-    if (g_gc_heap.large_min_addr == 0 || lstart < g_gc_heap.large_min_addr) {
-      g_gc_heap.large_min_addr = lstart;
-    }
-    if (lend > g_gc_heap.large_max_addr) {
-      g_gc_heap.large_max_addr = lend;
-    }
-    ((uint64_t*)(lg + 1))[0] = 0;
-    ((uint64_t*)(lg + 1))[1] = 0;
-  }
+  ((uint64_t*)(lg + 1))[0] = 0;
+  ((uint64_t*)(lg + 1))[1] = 0;
 #endif
   if (kind == SK_GC_KIND_SCAN) {
     g_gc_heap.last_young_large_mem = (uintptr_t)(lg + 1);
@@ -3486,14 +3476,6 @@ static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
   return 0;
 }
 
-static int sk_gc_region_has_external_root(const sk_gc_region_t* reg,
-                                          void* ignore_root) {
-  if (ignore_root == NULL) {
-    return sk_gc_region_has_external_root_multi(reg, NULL, 0);
-  }
-  return sk_gc_region_has_external_root_multi(reg, &ignore_root, 1);
-}
-
 static void sk_gc_region_free_detached(sk_gc_region_t* reg) {
   uint32_t rid = reg->id;
   sk_gc_remset_prune_region(rid);
@@ -3757,19 +3739,6 @@ static size_t sk_gc_region_evacuate_roots(void** roots, uint32_t count,
   return evac_bytes;
 }
 
-static void* sk_gc_region_evacuate_root(void* root, uint32_t src_rid,
-                                        sk_gc_region_t* src_reg,
-                                        sk_gc_region_t* dst_reg,
-                                        size_t* out_evac_bytes) {
-  if (root == NULL) {
-    *out_evac_bytes = 0;
-    return NULL;
-  }
-  *out_evac_bytes =
-      sk_gc_region_evacuate_roots(&root, 1, src_rid, src_reg, dst_reg);
-  return root;
-}
-
 static void sk_gc_collect_with_roots(void** roots, uint32_t count) {
 #ifdef SKIP64
   if (sk_gc_stack_top == NULL) {
@@ -3888,7 +3857,8 @@ static int sk_gc_region_collect_with_value(void* saved, void* root_val,
   if (reg->escaped || g_gc_heap.pin_all_depth > 0 ||
       (reg->block_count < SK_GC_REGION_EVAC_MIN_BLOCKS &&
        reg->large_count == 0) ||
-      sk_gc_region_has_external_root(reg, root_val)) {
+      sk_gc_region_has_external_root_multi(reg, root_val ? &root_val : NULL,
+                                           root_val ? 1 : 0)) {
     *out = root_val;
     return 1;
   }
@@ -3902,9 +3872,10 @@ static int sk_gc_region_collect_with_value(void* saved, void* root_val,
   memset(reg, 0, sizeof(*reg));
   reg->id = sk_gc_alloc_region_id(old_reg.id);
   reg->is_obstack_region = old_reg.is_obstack_region;
-  size_t evac_bytes = 0;
-  void* res = sk_gc_region_evacuate_root(root_val, old_reg.id, &old_reg, reg,
-                                         &evac_bytes);
+  void* res = root_val;
+  size_t evac_bytes = res != NULL ? sk_gc_region_evacuate_roots(
+                                        &res, 1, old_reg.id, &old_reg, reg)
+                                  : 0;
   sk_gc_region_free_detached(&old_reg);
   g_gc_heap.old_bytes_since_major += evac_bytes;
   sk_gc_in_collect = 0;
@@ -3925,22 +3896,18 @@ void SKIP_gc_region_exit_void(void* token) {
   sk_gc_region_exit_common(token, NULL, 0, 0, 0);
 }
 
-void* SKIP_gc_region_exit_ptr(void* token, void* root) {
-  if (!sk_gc_region_is_token(token)) return root;
-  void* res = root;
-  size_t min_blocks = g_gc_heap.region_evac_min_blocks > 0
-                          ? (size_t)g_gc_heap.region_evac_min_blocks
-                          : SK_GC_REGION_EVAC_MIN_BLOCKS;
-  sk_gc_region_exit_common(token, &res, 1, min_blocks, 0);
-  return res;
-}
-
 void SKIP_gc_region_exit_ptrs(void* token, void** roots, uint32_t count) {
   if (!sk_gc_region_is_token(token)) return;
   size_t min_blocks = g_gc_heap.region_evac_min_blocks > 0
                           ? (size_t)g_gc_heap.region_evac_min_blocks
                           : SK_GC_REGION_EVAC_MIN_BLOCKS;
   sk_gc_region_exit_common(token, roots, count, min_blocks, 0);
+}
+
+void* SKIP_gc_region_exit_ptr(void* token, void* root) {
+  void* res = root;
+  SKIP_gc_region_exit_ptrs(token, &res, 1);
+  return res;
 }
 
 void SKIP_gc_region_unwind(void* token) {
