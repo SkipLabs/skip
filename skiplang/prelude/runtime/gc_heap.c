@@ -1419,9 +1419,9 @@ static int sk_gc_find_next_hole(sk_gc_block_t* blk, size_t min_bytes,
 /* Object traversal & marking helpers. */
 /*****************************************************************************/
 
-static char* sk_gc_obj_mem_and_size(char* obj, int* out_is_string,
-                                    SKIP_gc_type_t** out_ty,
-                                    size_t* out_total_bytes) {
+static inline char* sk_gc_obj_mem_and_size(char* obj, int* out_is_string,
+                                           SKIP_gc_type_t** out_ty,
+                                           size_t* out_total_bytes) {
   if (SKIP_is_string(obj)) {
     *out_is_string = 1;
     *out_ty = NULL;
@@ -1434,9 +1434,15 @@ static char* sk_gc_obj_mem_and_size(char* obj, int* out_is_string,
   *out_is_string = 0;
   SKIP_gc_type_t* ty = get_gc_type(obj);
   *out_ty = ty;
-  size_t left = uninterned_metadata_byte_size(ty);
-  size_t len = skip_object_len(ty, obj);
-  size_t total = left + (size_t)ty->m_userByteSize * len;
+  size_t left;
+  size_t total;
+  if (__builtin_expect(!ty_is_array(ty), 1)) {
+    left = offsetof(sk_class_inst_t, data);
+    total = left + (size_t)ty->m_userByteSize;
+  } else {
+    left = offsetof(sk_array_t, data);
+    total = left + (size_t)ty->m_userByteSize * skip_array_len(obj);
+  }
   if (total < SK_GC_MIN_ALLOC) total = SK_GC_MIN_ALLOC;
   *out_total_bytes = total;
   return obj - left;
@@ -2270,16 +2276,9 @@ static void sk_gc_collect_major_internal(void);
 static sk_gc_block_t* sk_gc_obtain_fresh_block_gen(uint8_t kind, int is_young,
                                                    uint32_t rid);
 
-static char* sk_gc_evac_alloc_reg(size_t alloc_sz, uint8_t kind,
-                                  sk_gc_region_t* reg,
-                                  sk_gc_block_t** out_blk) {
-  char* p = reg->evac_ptr[kind];
-  char* e = reg->evac_end[kind];
-  if (__builtin_expect(p != NULL && (size_t)(e - p) >= alloc_sz, 1)) {
-    reg->evac_ptr[kind] = p + alloc_sz;
-    *out_blk = reg->evac_blk[kind];
-    return p;
-  }
+__attribute__((noinline)) static char* sk_gc_evac_alloc_reg_slow(
+    size_t alloc_sz, uint8_t kind, sk_gc_region_t* reg,
+    sk_gc_block_t** out_blk) {
   char* hole_ptr = NULL;
   char* hole_end = NULL;
   sk_gc_block_t* cur = reg->evac_blk[kind];
@@ -2308,6 +2307,41 @@ static char* sk_gc_evac_alloc_reg(size_t alloc_sz, uint8_t kind,
   reg->evac_end[kind] = hole_end;
   *out_blk = blk;
   return hole_ptr;
+}
+
+static inline char* sk_gc_evac_alloc_reg(size_t alloc_sz, uint8_t kind,
+                                         sk_gc_region_t* reg,
+                                         sk_gc_block_t** out_blk) {
+  char* p = reg->evac_ptr[kind];
+  char* e = reg->evac_end[kind];
+  if (__builtin_expect(p != NULL && (size_t)(e - p) >= alloc_sz, 1)) {
+    reg->evac_ptr[kind] = p + alloc_sz;
+    *out_blk = reg->evac_blk[kind];
+    return p;
+  }
+  return sk_gc_evac_alloc_reg_slow(alloc_sz, kind, reg, out_blk);
+}
+
+// Fast inline copy for 8-byte aligned GC objects (`alloc_sz` is a multiple of
+// 8, `>= 24`, and fits within both `src` and `dst` blocks). Avoids a libc
+// `memcpy` call and caller-saved register spills for the ~90% of objects
+// `<= 64` bytes.
+static inline void sk_gc_copy_obj_bytes(char* __restrict dst,
+                                        const char* __restrict src,
+                                        size_t total_bytes, size_t alloc_sz) {
+  if (__builtin_expect(alloc_sz <= 48, 1)) {
+    memcpy(dst, src, 24);
+    if (alloc_sz > 24) {
+      memcpy(dst + alloc_sz - 24, src + alloc_sz - 24, 24);
+    }
+    return;
+  }
+  if (alloc_sz <= 64) {
+    memcpy(dst, src, 32);
+    memcpy(dst + alloc_sz - 32, src + alloc_sz - 32, 32);
+    return;
+  }
+  memcpy(dst, src, total_bytes);
 }
 
 static inline void sk_gc_mark_evac_dest(sk_gc_block_t* dst_blk, char* new_mem,
@@ -2353,11 +2387,10 @@ static inline char* sk_gc_copy_forward_obj(sk_gc_mark_stack_t* scan_q,
       return obj;
     }
     size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
-    if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
     sk_gc_block_t* dst_blk = NULL;
     char* new_mem =
         sk_gc_evac_alloc_reg(alloc_sz, SK_GC_KIND_NOSCAN, dst_reg, &dst_blk);
-    memcpy(new_mem, mem, total_bytes);
+    sk_gc_copy_obj_bytes(new_mem, mem, total_bytes, alloc_sz);
     char* new_obj = new_mem + sk_string_header_size;
     sk_gc_mark_evac_dest(dst_blk, new_mem, new_obj, alloc_sz);
     s->size = (uint32_t)-1;
@@ -2369,9 +2402,16 @@ static inline char* sk_gc_copy_forward_obj(sk_gc_mark_stack_t* scan_q,
     return (char*)(tag & ~(uintptr_t)1);
   }
   SKIP_gc_type_t* ty = get_gc_type(obj);
-  size_t left = uninterned_metadata_byte_size(ty);
-  size_t len = skip_object_len(ty, obj);
-  size_t total_bytes = left + (size_t)ty->m_userByteSize * len;
+  int is_arr = ty_is_array(ty);
+  size_t left;
+  size_t total_bytes;
+  if (__builtin_expect(!is_arr, 1)) {
+    left = offsetof(sk_class_inst_t, data);
+    total_bytes = left + (size_t)ty->m_userByteSize;
+  } else {
+    left = offsetof(sk_array_t, data);
+    total_bytes = left + (size_t)ty->m_userByteSize * skip_array_len(obj);
+  }
   if (total_bytes < SK_GC_MIN_ALLOC) total_bytes = SK_GC_MIN_ALLOC;
   char* mem = obj - left;
   if ((uintptr_t)mem < base + SK_GC_DATA_START ||
@@ -2379,15 +2419,14 @@ static inline char* sk_gc_copy_forward_obj(sk_gc_mark_stack_t* scan_q,
     return obj;
   }
 #ifdef SKIP64
-  sk_gc_record_vtable(tag, ty_is_array(ty));
+  sk_gc_record_vtable(tag, is_arr);
 #endif
   size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
-  if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
   uint8_t dst_kind =
       ((ty->m_refsHintMask & 1) != 0) ? SK_GC_KIND_SCAN : SK_GC_KIND_NOSCAN;
   sk_gc_block_t* dst_blk = NULL;
   char* new_mem = sk_gc_evac_alloc_reg(alloc_sz, dst_kind, dst_reg, &dst_blk);
-  memcpy(new_mem, mem, total_bytes);
+  sk_gc_copy_obj_bytes(new_mem, mem, total_bytes, alloc_sz);
   char* new_obj = new_mem + left;
   sk_gc_mark_evac_dest(dst_blk, new_mem, new_obj, alloc_sz);
   container_of(obj, sk_class_inst_t, data)->vtable =
@@ -2407,6 +2446,7 @@ typedef struct {
   sk_gc_block_t* last_blk;
   int pin_all;
   size_t evac_bytes;
+  uint64_t evac_objs;
 } sk_gc_minor_ctx_t;
 
 static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
@@ -2430,7 +2470,7 @@ static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
         if (alloc_sz > 0) {
           dst_reg->old_bytes += alloc_sz;
           mctx->evac_bytes += alloc_sz;
-          g_gc_heap.total_evac_objs++;
+          mctx->evac_objs++;
         }
         return new_obj;
       }
@@ -2538,6 +2578,7 @@ static void sk_gc_collect_minor_internal(void) {
   mctx.last_blk = NULL;
   mctx.pin_all = (g_gc_heap.pin_all_depth > 0);
   mctx.evac_bytes = 0;
+  mctx.evac_objs = 0;
 
   // 1. Reset young_blocks pin flags and compute exact [young_min, young_max)
   //    bounds. Defer zeroing `young_line_bits` and `mark_bits` until after
@@ -2697,6 +2738,7 @@ static void sk_gc_collect_minor_internal(void) {
   g_gc_heap.old_bytes_since_major += promoted_bytes;
   g_gc_heap.old_live_bytes += promoted_bytes;
   g_gc_heap.total_promoted_bytes += promoted_bytes;
+  g_gc_heap.total_evac_objs += mctx.evac_objs;
   g_gc_heap.minor_collections++;
   if (g_gc_heap.stats_enabled) {
     g_gc_heap.minor_ns += sk_gc_now_ns() - t_minor_start;
