@@ -188,13 +188,7 @@ fun transform(
       | _ -> false
       })
   );
-  isExit = (t: IR.Terminator) ->
-    t match {
-    | IR.Return _
-    | IR.Throw _ ->
-      true
-    | _ -> false
-    };
+  isExit = (t: IR.Terminator) -> t is (IR.Return _ | IR.Throw _);
   needNote = callsLocalGC || (hasGC && f.blocks.any(b -> isExit(b.terminator)));
   shouldGC =
     (!noGC && autogc && amount == ReactiveAlloc.Unbounded()) ||
@@ -475,7 +469,7 @@ fun transformLocalGCNative(f: IR.Function): IR.Function {
       })
   );
   if (!hasGC && !callsLocalGC) return f;
-  isExit = (t: IR.Terminator) -> t is IR.Return _ || t is IR.Throw _;
+  isExit = (t: IR.Terminator) -> t is (IR.Return _ | IR.Throw _);
   nextValue = 0;
   for (p in f.params) !nextValue = max(nextValue, p.value.id + 1);
   for (b in f.blocks) {
@@ -565,7 +559,7 @@ fun transformLocalGC(
   callsLocalGC = false;
   noGC = ReactiveAlloc.hasAnnotation(f, "@no_gc");
   hasGC = !noGC && ReactiveAlloc.hasAnnotation(f, "@gc");
-  isExit = (t: IR.Terminator) -> t is IR.Return _ || t is IR.Throw _;
+  isExit = (t: IR.Terminator) -> t is (IR.Return _ | IR.Throw _);
   stackBoxes = mutable UnorderedSet<Int>[];
   escapingStackBoxes = mutable UnorderedSet<Int>[];
   for (b in f.blocks) {

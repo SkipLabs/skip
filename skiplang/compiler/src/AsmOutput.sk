@@ -3361,8 +3361,7 @@ private fun llvmWriteStore(
     // for refcounting, but we're unlikely to ever need it.
     // Use value ScalarType as a proxy for field type, which was lowered away.
     (orig, t.kind, storeValue.isConstant()) match {
-    | (ObstackStore _, GCPointerScalarKind _, false)
-    | (ArrayUnsafeSet _, GCPointerScalarKind _, false) ->
+    | (ObstackStore _ | ArrayUnsafeSet _, GCPointerScalarKind _, false) ->
       asm.print(
         "  call void @%s(ptr %%%s, %N), %D\n" %
           orig match {

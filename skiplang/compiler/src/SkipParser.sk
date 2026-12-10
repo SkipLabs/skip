@@ -1272,12 +1272,7 @@ mutable class SkipParser{
   }
 
   mutable fun peekClassSpecifier(): Bool {
-    this.peek() match {
-    | TokenKind.PERIOD()
-    | TokenKind.TYPE_IDENTIFIER() ->
-      true
-    | _ -> false
-    }
+    this.peek() is (TokenKind.PERIOD() | TokenKind.TYPE_IDENTIFIER())
   }
 
   // class-type-specifier:
@@ -1488,13 +1483,9 @@ mutable class SkipParser{
   }
 
   mutable fun peekConstructorModifier(): Bool {
-    this.peek() match {
-    | TokenKind.FINAL()
-    | TokenKind.PRIVATE()
-    | TokenKind.PROTECTED() ->
-      true
-    | _ -> false
-    }
+    this.peek() is (
+      TokenKind.FINAL() | TokenKind.PRIVATE() | TokenKind.PROTECTED()
+    )
   }
 
   mutable fun checkNoModifiersOnClassBody(modifiers: ParseTree): void {
@@ -2194,14 +2185,12 @@ mutable class SkipParser{
 
   // 10.2 Type Parameters
   mutable fun peekTypeParameter(): Bool {
-    this.peek() match {
-    | TokenKind.PLUS()
-    | TokenKind.MINUS()
-    | TokenKind.STAR()
-    | TokenKind.TYPE_IDENTIFIER() ->
-      true
-    | _ -> false
-    }
+    this.peek() is (
+      TokenKind.PLUS()
+      | TokenKind.MINUS()
+      | TokenKind.STAR()
+      | TokenKind.TYPE_IDENTIFIER()
+    )
   }
 
   mutable fun peekWhenTypeClause(): Bool {
@@ -2388,15 +2377,13 @@ mutable class SkipParser{
   }
 
   mutable fun peekParameterModifier(): Bool {
-    this.peek() match {
-    | TokenKind.AT()
-    | TokenKind.PRIVATE()
-    | TokenKind.PROTECTED()
-    | TokenKind.DEFERRED()
-    | TokenKind.MUTABLE() ->
-      true
-    | _ -> false
-    }
+    this.peek() is (
+      TokenKind.AT()
+      | TokenKind.PRIVATE()
+      | TokenKind.PROTECTED()
+      | TokenKind.DEFERRED()
+      | TokenKind.MUTABLE()
+    )
   }
 
   mutable fun parseParameterModifiers(): ParseTree {
@@ -2510,16 +2497,14 @@ mutable class SkipParser{
   }
 
   mutable fun peekNamedCtorParameter(): Bool {
-    this.peek() match {
-    | TokenKind.PROTECTED()
-    | TokenKind.PRIVATE()
-    | TokenKind.DEFERRED()
-    | TokenKind.MUTABLE()
-    | TokenKind.AT()
-    | TokenKind.NONTYPE_IDENTIFIER() ->
-      true
-    | _ -> false
-    }
+    this.peek() is (
+      TokenKind.PROTECTED()
+      | TokenKind.PRIVATE()
+      | TokenKind.DEFERRED()
+      | TokenKind.MUTABLE()
+      | TokenKind.AT()
+      | TokenKind.NONTYPE_IDENTIFIER()
+    )
   }
 
   // default-value:
@@ -2972,12 +2957,9 @@ mutable class SkipParser{
         !scanDepth = scanDepth + scanDelta;
         if (scanDepth <= 0) {
           scanArrowKind = this.peekOffset(scanI + 1);
-          !scanFound = scanArrowKind match {
-          | TokenKind.ARROW()
-          | TokenKind.TILDE_ARROW() ->
-            true
-          | _ -> false
-          };
+          !scanFound = scanArrowKind is (
+            TokenKind.ARROW() | TokenKind.TILDE_ARROW()
+          );
           !scanDone = true
         } else {
           !scanI = scanI + 1;
@@ -5731,12 +5713,7 @@ fun isUnderscoreTree(tree: ParseTree): Bool {
 }
 
 fun isBindLValue(tree: ParseTree): Bool {
-  tree match {
-  | ParseTree.TokenTree _
-  | ParseTree.TupleExpressionTree _ ->
-    true
-  | _ -> false
-  }
+  tree is (ParseTree.TokenTree _ | ParseTree.TupleExpressionTree _)
 }
 
 fun createRangeOfModifiers(

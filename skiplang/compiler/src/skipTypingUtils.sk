@@ -3599,12 +3599,7 @@ fun reconstrain_child(
   };
   effecitively_empty = id ~>
     acc.tparam_constraints.findUppers(id).all(ty ->
-      ty match {
-      | (_, N.Tfrozen _)
-      | (_, N.TnonNullable _) ->
-        true
-      | _ -> false
-      }
+      ty is (_, N.Tfrozen _ | N.TnonNullable _)
     );
   tparam_id match {
   // If the tparam does not have upper bounds

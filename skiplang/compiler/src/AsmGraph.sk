@@ -447,10 +447,12 @@ class GraphCache(nodes: SKStore.EHandle<GraphKey, GraphFile>) {
             // shareable data a content-derived name before global disambiguation.
             symbol => if (
               !node.forceExternal &&
-              !(key is GraphFunctionKey _) &&
-              !(key is GraphExternalKey _) &&
-              !(key is GraphMegaKey _) &&
-              !(key is GraphGlobalsKey _)
+              !(key is (
+                GraphFunctionKey _
+                | GraphExternalKey _
+                | GraphMegaKey _
+                | GraphGlobalsKey _
+              ))
             ) node.symbol + ".c" + key.hash().and(Int::max) else {
               node.symbol
             },

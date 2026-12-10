@@ -49,23 +49,14 @@ base class OptionStyle {
 }
 
 fun isOption(generic: O.LazyGClass): Bool {
-  generic match {
-  | O.FrontEndLazyGClass("Option")
-  | O.FrontEndLazyGClass("Some")
-  | O.FrontEndLazyGClass("None") ->
-    true
-  | _ -> false
-  }
+  generic is O.FrontEndLazyGClass("Option" | "Some" | "None")
 }
 
 // A canonical option: the fast class that implements Option, Some or None.
 fun isFastOption(generic: O.LazyGClass): Bool {
-  generic match {
-  | O.FrontEndLazyGClass("FastOption.FlagOption")
-  | O.FrontEndLazyGClass("FastOption.SentinelOption") ->
-    true
-  | _ -> false
-  }
+  generic is O.FrontEndLazyGClass(
+    "FastOption.FlagOption" | "FastOption.SentinelOption",
+  )
 }
 
 fun optionTag(generic: O.LazyGClass): O.GTapply {

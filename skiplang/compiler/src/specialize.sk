@@ -2828,13 +2828,7 @@ mutable class Specializer{
   }
 
   readonly fun isOption(lazyGClass: LazyGClass): Bool {
-    lazyGClass match {
-    | FrontEndLazyGClass("Option")
-    | FrontEndLazyGClass("Some")
-    | FrontEndLazyGClass("None") ->
-      true
-    | _ -> false
-    }
+    lazyGClass is FrontEndLazyGClass("Option" | "Some" | "None")
   }
 
   // Helper for getOptionStyle2(): takes the T in Option<T>, which must

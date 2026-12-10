@@ -97,10 +97,12 @@ private fun graphNodesIsomorphic(
 private fun graphSymbolHint(key: GraphKey, node: GraphDefinition): String {
   if (
     !node.forceExternal &&
-    !(key is GraphFunctionKey _) &&
-    !(key is GraphExternalKey _) &&
-    !(key is GraphMegaKey _) &&
-    !(key is GraphGlobalsKey _)
+    !(key is (
+      GraphFunctionKey _
+      | GraphExternalKey _
+      | GraphMegaKey _
+      | GraphGlobalsKey _
+    ))
   ) {
     node.symbol + ".c" + key.hash().and(Int::max)
   } else {

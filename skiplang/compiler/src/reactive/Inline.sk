@@ -196,20 +196,10 @@ fun returnCount(f: IR.Function): Int {
 fun hasFrameInstr(f: IR.Function): Bool {
   f.blocks.any(b ->
     b.instrs.any(i ->
-      i match {
-      | IR.Yield _
-      | IR.GcNote _
-      | IR.GcCollect _
-      | IR.Spill _
-      | IR.Reload _ ->
-        true
-      | _ -> false
-      }
-    ) ||
-      b.terminator match {
-      | IR.YieldBreak _ -> true
-      | _ -> false
-      }
+      i is (
+        IR.Yield _ | IR.GcNote _ | IR.GcCollect _ | IR.Spill _ | IR.Reload _
+      )
+    ) || b.terminator is IR.YieldBreak _
   )
 }
 

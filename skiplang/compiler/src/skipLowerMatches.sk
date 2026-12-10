@@ -1098,12 +1098,7 @@ mutable class MatchCompiler(
       };
       col0 = expandedRows.map(r ~> r.head);
       hasSpecializedCol = col0.any(p ->
-        p.pat match {
-        | PatType(O.TidSpecializedObject _, _, _)
-        | PatType(O.TidTparam _, _, _) ->
-          true
-        | _ -> false
-        }
+        p.pat is PatType(O.TidSpecializedObject _ | O.TidTparam _, _, _)
       );
       if (hasSpecializedCol) {
         (top, rest) = expandedRows match {
