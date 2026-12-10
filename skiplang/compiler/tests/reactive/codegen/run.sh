@@ -810,6 +810,20 @@ run_cli_no_gc() {
     echo "FAIL --no-gc escape: output"; return 1
   elif [ "$(cat "$out/escape-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.twoPairs\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_alloc\(')" != "1" ]; then
     echo "FAIL --no-gc escape: expected 1 coalesced SKIP_Obstack_alloc in sk.twoPairs"; return 1
+  fi
+  ensure_fixture gc
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --no-gc --sysroot "$skc_dir/deps" \
+      --export-function-as main=skip_main \
+      -O2 -o "gc-nogc.bin" gc.sk > "gc-nogc.log" 2>&1); then
+    echo "FAIL --no-gc gc: compilation (see $out/gc-nogc.log)"; return 1
+  elif ! "$out/gc-nogc.bin" > "$out/gc-nogc.out" 2>&1; then
+    echo "FAIL --no-gc gc: runtime exit status $? (see $out/gc-nogc.out)"; return 1
+  elif ! diff -u "$here/gc.expected" "$out/gc-nogc.out"; then
+    echo "FAIL --no-gc gc: output"; return 1
+  elif [ "$(cat "$out/gc-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.fillByScan\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_calloc\(')" != "0" ]; then
+    echo "FAIL --no-gc gc: expected 0 SKIP_Obstack_calloc in sk.fillByScan"; return 1
+  elif [ "$(cat "$out/gc-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.fillByScan\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_alloc\(')" = "0" ]; then
+    echo "FAIL --no-gc gc: expected SKIP_Obstack_alloc in sk.fillByScan"; return 1
   else
     echo "ok   --no-gc obstack fallback"
   fi

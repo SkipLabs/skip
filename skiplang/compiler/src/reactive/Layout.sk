@@ -93,6 +93,12 @@ class ClassLayout(
   fun hasRefs(): Bool {
     this.refMask.any(w -> w != 0)
   }
+
+  fun hasGaps(): Bool {
+    covered = 0;
+    for (s in this.slots) !covered = covered + s.size(this.ptrSize);
+    covered < this.byteSize
+  }
 }
 
 class LayoutFile(value: ClassLayout) extends SKStore.File

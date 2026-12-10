@@ -2483,7 +2483,9 @@ mutable class FunEmitter(
           )
         }
       }
-    | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make" ->
+    | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make"
+    | "Unsafe.array_make_uninit"
+    | "Array::.ConcreteMetaImpl::unsafe_make_nozero" ->
       l = this.layout(t0().cls);
       sizeArg = args[args.size() - 1];
       if (this.constInts.maybeGet(sizeArg.id) == Some(0)) {
@@ -2496,7 +2498,31 @@ mutable class FunEmitter(
         total = this.fresh();
         this.line(`${total} = add i64 ${bytes}, ${hdr}`);
         mem = this.fresh();
-        callocFn = if (this.localGC) {
+        // Skip redundant zero-fill when element layout has no alignment/tail
+        // padding gaps (preserving raw-byte native_eq/SKIP_hash invariants) and:
+        // - `Unsafe.array_make_uninit`: either `!localGC` or `!l.hasRefs()`
+        //   (under `--gc` with GC pointers, an initializer closure may trigger
+        //   GC mid-loop so uninitialized slots must remain null), OR
+        // - `Array::unsafe_make_nozero`: caller fills all slots in a
+        //   non-allocating loop with zero GC safepoints.
+        skipZero =
+          !l.hasGaps() &&
+          (id.name match {
+          | "Unsafe.array_make_uninit" -> !this.localGC || !l.hasRefs()
+          | "Array::.ConcreteMetaImpl::unsafe_make_nozero" -> true
+          | _ -> false
+          });
+        allocFn = if (skipZero) {
+          if (this.localGC) {
+            if (l.hasRefs()) {
+              "@SKIP_gc_alloc_scan_inl"
+            } else {
+              "@SKIP_gc_alloc_noscan_inl"
+            }
+          } else {
+            "@SKIP_Obstack_alloc"
+          }
+        } else if (this.localGC) {
           if (l.hasRefs()) "@SKIP_gc_calloc_scan" else "@SKIP_gc_calloc_noscan"
         } else {
           "@SKIP_Obstack_calloc"
@@ -2504,9 +2530,12 @@ mutable class FunEmitter(
         if (this.isWasm) {
           total32 = this.fresh();
           this.line(`${total32} = trunc i64 ${total} to i32`);
-          this.line(`${mem} = call ptr ${callocFn}(i32 ${total32})`)
+          this.line(`${mem} = call ptr ${allocFn}(i32 ${total32})`)
         } else {
-          this.line(`${mem} = call ptr ${callocFn}(i64 ${total})`)
+          this.line(`${mem} = call ptr ${allocFn}(i64 ${total})`)
+        };
+        if (skipZero && !this.isWasm) {
+          this.store("i32", "0", mem, 0)
         };
         len = this.fresh();
         this.line(`${len} = trunc i64 ${size} to i32`);
