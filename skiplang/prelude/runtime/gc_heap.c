@@ -2081,6 +2081,88 @@ static char* sk_gc_evac_alloc_reg(size_t alloc_sz, uint8_t kind,
   return hole_ptr;
 }
 
+static inline void sk_gc_mark_evac_dest(sk_gc_block_t* dst_blk, char* new_mem,
+                                        char* new_obj, size_t alloc_sz) {
+  uintptr_t dbase = (uintptr_t)dst_blk;
+#ifdef SKIP64
+  sk_bit_set(dst_blk->alloc_bits, ((uintptr_t)new_mem - dbase) >> 3);
+  sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_obj - dbase) >> 3);
+#else
+  (void)new_obj;
+  sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_mem - dbase) >> 3);
+#endif
+  sk_gc_mark_line_span(dst_blk->old_line_bits, dbase, (uintptr_t)new_mem,
+                       alloc_sz);
+}
+
+static inline char* sk_gc_copy_forward_obj(sk_gc_mark_stack_t* scan_q,
+                                           char* obj, uintptr_t base,
+                                           sk_gc_region_t* dst_reg,
+                                           size_t* out_alloc_sz) {
+  *out_alloc_sz = 0;
+  // Forwarding tag discrimination (vtable pointers are 8-byte aligned):
+  // - bit 1 set -> String (size == -1 => forwarded ptr in *(char**)obj)
+  // - bit 0 set (bit 1 clear) -> already-forwarded class/array
+  uintptr_t tag = (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
+  if ((tag & 0x2) != 0) {
+    sk_string_t* s = get_sk_string(obj);
+    if (s->size == (uint32_t)-1) {
+      return *(char**)obj;
+    }
+    size_t total_bytes = sk_string_header_size + (size_t)s->size + 1;
+    if (total_bytes < SK_GC_MIN_ALLOC) total_bytes = SK_GC_MIN_ALLOC;
+    char* mem = obj - sk_string_header_size;
+    if ((uintptr_t)mem < base + SK_GC_DATA_START ||
+        (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
+      return obj;
+    }
+    size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
+    if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
+    sk_gc_block_t* dst_blk = NULL;
+    char* new_mem =
+        sk_gc_evac_alloc_reg(alloc_sz, SK_GC_KIND_NOSCAN, dst_reg, &dst_blk);
+    memcpy(new_mem, mem, total_bytes);
+    char* new_obj = new_mem + sk_string_header_size;
+    sk_gc_mark_evac_dest(dst_blk, new_mem, new_obj, alloc_sz);
+    s->size = (uint32_t)-1;
+    *(char**)obj = new_obj;
+    *out_alloc_sz = alloc_sz;
+    return new_obj;
+  }
+  if ((tag & 0x1) != 0) {
+    return (char*)(tag & ~(uintptr_t)1);
+  }
+  SKIP_gc_type_t* ty = get_gc_type(obj);
+  size_t left = uninterned_metadata_byte_size(ty);
+  size_t len = skip_object_len(ty, obj);
+  size_t total_bytes = left + (size_t)ty->m_userByteSize * len;
+  if (total_bytes < SK_GC_MIN_ALLOC) total_bytes = SK_GC_MIN_ALLOC;
+  char* mem = obj - left;
+  if ((uintptr_t)mem < base + SK_GC_DATA_START ||
+      (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
+    return obj;
+  }
+#ifdef SKIP64
+  sk_gc_record_vtable(tag, ty_is_array(ty));
+#endif
+  size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
+  if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
+  uint8_t dst_kind =
+      ((ty->m_refsHintMask & 1) != 0) ? SK_GC_KIND_SCAN : SK_GC_KIND_NOSCAN;
+  sk_gc_block_t* dst_blk = NULL;
+  char* new_mem = sk_gc_evac_alloc_reg(alloc_sz, dst_kind, dst_reg, &dst_blk);
+  memcpy(new_mem, mem, total_bytes);
+  char* new_obj = new_mem + left;
+  sk_gc_mark_evac_dest(dst_blk, new_mem, new_obj, alloc_sz);
+  container_of(obj, sk_class_inst_t, data)->vtable =
+      (void*)((uintptr_t)new_obj | 1);
+  *out_alloc_sz = alloc_sz;
+  if (dst_kind == SK_GC_KIND_SCAN) {
+    sk_gc_mark_stack_push(scan_q, new_obj);
+  }
+  return new_obj;
+}
+
 typedef struct {
   uintptr_t young_min;
   uintptr_t young_max;
@@ -2104,89 +2186,14 @@ static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
       if (sk_bit_test(blk->old_line_bits, obj_line)) return obj;
 
       if (!mctx->pin_all && !blk->pinned) {
-        // Forwarding tag discrimination (vtable pointers are 8-byte aligned):
-        // - bit 1 set -> String (size == -1 => forwarded ptr in *(char**)obj)
-        // - bit 0 set (bit 1 clear) -> already-forwarded class/array
-        uintptr_t tag =
-            (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
-        if ((tag & 0x2) != 0) {
-          sk_string_t* s = get_sk_string(obj);
-          if (s->size == (uint32_t)-1) {
-            return *(char**)obj;
-          }
-          size_t total_bytes = sk_string_header_size + (size_t)s->size + 1;
-          if (total_bytes < SK_GC_MIN_ALLOC) total_bytes = SK_GC_MIN_ALLOC;
-          char* mem = obj - sk_string_header_size;
-          if ((uintptr_t)mem < base + SK_GC_DATA_START ||
-              (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
-            return obj;
-          }
-          size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
-          if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
-          sk_gc_region_t* dst_reg = sk_gc_find_region(blk->region_id);
-          sk_gc_block_t* dst_blk = NULL;
-          char* new_mem = sk_gc_evac_alloc_reg(alloc_sz, SK_GC_KIND_NOSCAN,
-                                               dst_reg, &dst_blk);
+        sk_gc_region_t* dst_reg = sk_gc_find_region(blk->region_id);
+        size_t alloc_sz = 0;
+        char* new_obj =
+            sk_gc_copy_forward_obj(scan_q, obj, base, dst_reg, &alloc_sz);
+        if (alloc_sz > 0) {
           dst_reg->old_bytes += alloc_sz;
-          memcpy(new_mem, mem, total_bytes);
-          char* new_obj = new_mem + sk_string_header_size;
-          uintptr_t dbase = (uintptr_t)dst_blk;
-#ifdef SKIP64
-          sk_bit_set(dst_blk->alloc_bits, ((uintptr_t)new_mem - dbase) >> 3);
-          sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_obj - dbase) >> 3);
-#else
-          sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_mem - dbase) >> 3);
-#endif
-          sk_gc_mark_line_span(dst_blk->old_line_bits, dbase,
-                               (uintptr_t)new_mem, alloc_sz);
-          s->size = (uint32_t)-1;
-          *(char**)obj = new_obj;
           mctx->evac_bytes += alloc_sz;
           g_gc_heap.total_evac_objs++;
-          return new_obj;
-        }
-        if ((tag & 0x1) != 0) {
-          return (char*)(tag & ~(uintptr_t)1);
-        }
-        SKIP_gc_type_t* ty = get_gc_type(obj);
-        size_t left = uninterned_metadata_byte_size(ty);
-        size_t len = skip_object_len(ty, obj);
-        size_t total_bytes = left + (size_t)ty->m_userByteSize * len;
-        if (total_bytes < SK_GC_MIN_ALLOC) total_bytes = SK_GC_MIN_ALLOC;
-        char* mem = obj - left;
-        if ((uintptr_t)mem < base + SK_GC_DATA_START ||
-            (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
-          return obj;
-        }
-#ifdef SKIP64
-        sk_gc_record_vtable(tag, ty_is_array(ty));
-#endif
-        size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
-        if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
-        uint8_t dst_kind = ((ty->m_refsHintMask & 1) != 0) ? SK_GC_KIND_SCAN
-                                                           : SK_GC_KIND_NOSCAN;
-        sk_gc_region_t* dst_reg = sk_gc_find_region(blk->region_id);
-        sk_gc_block_t* dst_blk = NULL;
-        char* new_mem =
-            sk_gc_evac_alloc_reg(alloc_sz, dst_kind, dst_reg, &dst_blk);
-        dst_reg->old_bytes += alloc_sz;
-        memcpy(new_mem, mem, total_bytes);
-        char* new_obj = new_mem + left;
-        uintptr_t dbase = (uintptr_t)dst_blk;
-#ifdef SKIP64
-        sk_bit_set(dst_blk->alloc_bits, ((uintptr_t)new_mem - dbase) >> 3);
-        sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_obj - dbase) >> 3);
-#else
-        sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_mem - dbase) >> 3);
-#endif
-        sk_gc_mark_line_span(dst_blk->old_line_bits, dbase, (uintptr_t)new_mem,
-                             alloc_sz);
-        container_of(obj, sk_class_inst_t, data)->vtable =
-            (void*)((uintptr_t)new_obj | 1);
-        mctx->evac_bytes += alloc_sz;
-        g_gc_heap.total_evac_objs++;
-        if (dst_kind == SK_GC_KIND_SCAN) {
-          sk_gc_mark_stack_push(scan_q, new_obj);
         }
         return new_obj;
       }
@@ -3782,80 +3789,10 @@ static char* sk_gc_region_evac_obj(sk_gc_mark_stack_t* scan_q, char* obj,
     uintptr_t off = (uintptr_t)obj - base;
     if (off < SK_GC_DATA_START + sizeof(void*)) return obj;
 
-    uintptr_t tag =
-        (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
-    if ((tag & 0x2) != 0) {
-      sk_string_t* s = get_sk_string(obj);
-      if (s->size == (uint32_t)-1) {
-        return *(char**)obj;
-      }
-      size_t total_bytes = sk_string_header_size + (size_t)s->size + 1;
-      if (total_bytes < SK_GC_MIN_ALLOC) total_bytes = SK_GC_MIN_ALLOC;
-      char* mem = obj - sk_string_header_size;
-      if ((uintptr_t)mem < base + SK_GC_DATA_START ||
-          (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
-        return obj;
-      }
-      size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
-      if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
-      sk_gc_block_t* dst_blk = NULL;
-      char* new_mem =
-          sk_gc_evac_alloc_reg(alloc_sz, SK_GC_KIND_NOSCAN, dst_reg, &dst_blk);
-      memcpy(new_mem, mem, total_bytes);
-      char* new_obj = new_mem + sk_string_header_size;
-      uintptr_t dbase = (uintptr_t)dst_blk;
-#ifdef SKIP64
-      sk_bit_set(dst_blk->alloc_bits, ((uintptr_t)new_mem - dbase) >> 3);
-      sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_obj - dbase) >> 3);
-#else
-      sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_mem - dbase) >> 3);
-#endif
-      sk_gc_mark_line_span(dst_blk->old_line_bits, dbase, (uintptr_t)new_mem,
-                           alloc_sz);
-      s->size = (uint32_t)-1;
-      *(char**)obj = new_obj;
-      *out_evac_bytes += alloc_sz;
-      return new_obj;
-    }
-    if ((tag & 0x1) != 0) {
-      return (char*)(tag & ~(uintptr_t)1);
-    }
-    SKIP_gc_type_t* ty = get_gc_type(obj);
-    size_t left = uninterned_metadata_byte_size(ty);
-    size_t len = skip_object_len(ty, obj);
-    size_t total_bytes = left + (size_t)ty->m_userByteSize * len;
-    if (total_bytes < SK_GC_MIN_ALLOC) total_bytes = SK_GC_MIN_ALLOC;
-    char* mem = obj - left;
-    if ((uintptr_t)mem < base + SK_GC_DATA_START ||
-        (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
-      return obj;
-    }
-#ifdef SKIP64
-    sk_gc_record_vtable(tag, ty_is_array(ty));
-#endif
-    size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
-    if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
-    uint8_t dst_kind =
-        ((ty->m_refsHintMask & 1) != 0) ? SK_GC_KIND_SCAN : SK_GC_KIND_NOSCAN;
-    sk_gc_block_t* dst_blk = NULL;
-    char* new_mem = sk_gc_evac_alloc_reg(alloc_sz, dst_kind, dst_reg, &dst_blk);
-    memcpy(new_mem, mem, total_bytes);
-    char* new_obj = new_mem + left;
-    uintptr_t dbase = (uintptr_t)dst_blk;
-#ifdef SKIP64
-    sk_bit_set(dst_blk->alloc_bits, ((uintptr_t)new_mem - dbase) >> 3);
-    sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_obj - dbase) >> 3);
-#else
-    sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_mem - dbase) >> 3);
-#endif
-    sk_gc_mark_line_span(dst_blk->old_line_bits, dbase, (uintptr_t)new_mem,
-                         alloc_sz);
-    container_of(obj, sk_class_inst_t, data)->vtable =
-        (void*)((uintptr_t)new_obj | 1);
+    size_t alloc_sz = 0;
+    char* new_obj =
+        sk_gc_copy_forward_obj(scan_q, obj, base, dst_reg, &alloc_sz);
     *out_evac_bytes += alloc_sz;
-    if (dst_kind == SK_GC_KIND_SCAN) {
-      sk_gc_mark_stack_push(scan_q, new_obj);
-    }
     return new_obj;
   }
 
