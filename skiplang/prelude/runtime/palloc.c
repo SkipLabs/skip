@@ -398,6 +398,9 @@ void SKIP_cond_init(pthread_cond_t* cond) {
 }
 
 void* SKIP_freeze_lock(void* x) {
+  if (sk_mutex_ty == NULL && x != NULL) {
+    sk_mutex_ty = get_gc_type((char*)x);
+  }
   return x;
 }
 
@@ -410,6 +413,9 @@ void* SKIP_unfreeze_lock(void* x) {
 }
 
 void* SKIP_freeze_cond(void* x) {
+  if (sk_cond_ty == NULL && x != NULL) {
+    sk_cond_ty = get_gc_type((char*)x);
+  }
   return x;
 }
 

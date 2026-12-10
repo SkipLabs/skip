@@ -635,6 +635,137 @@ static void test_noscan_dedup_compaction(void) {
   sk_cond_ty = saved_cond_ty;
 }
 
+static void test_noscan_dedup_edge_cases(void) {
+  sk_create_mapping(NULL, 64 * 1024 * 1024);
+
+  // 1. SKIP_freeze_lock / SKIP_freeze_cond must auto-register pinned types so
+  // direct SKIP_palloc_compact_if_needed calls cannot clone or dedup them even
+  // if SKIP_palloc_register_pinned_types was never called.
+  static SKIP_gc_type_t auto_mutex_type = {.m_refsHintMask = 0,
+                                           .m_kind = kSkipGcKindClass,
+                                           .m_hasName = 0,
+                                           .m_userByteSize = 40,
+                                           .m_typeIdentity = 611};
+  static SKIP_gc_type_t auto_cond_type = {.m_refsHintMask = 0,
+                                          .m_kind = kSkipGcKindClass,
+                                          .m_hasName = 0,
+                                          .m_userByteSize = 48,
+                                          .m_typeIdentity = 612};
+  static void* auto_mutex_vtable[2] = {NULL, &auto_mutex_type};
+  static void* auto_cond_vtable[2] = {NULL, &auto_cond_type};
+
+  SKIP_gc_type_t* saved_mutex_ty = sk_mutex_ty;
+  SKIP_gc_type_t* saved_cond_ty = sk_cond_ty;
+  sk_mutex_ty = NULL;
+  sk_cond_ty = NULL;
+
+  char* m1_raw =
+      (char*)sk_palloc_noscan(sizeof(uintptr_t) + sizeof(void*) + 40);
+  *(uintptr_t*)m1_raw = 1;
+  *(void**)(m1_raw + sizeof(uintptr_t)) = auto_mutex_vtable;
+  void* m1 = m1_raw + sizeof(uintptr_t) + sizeof(void*);
+  memset(m1, 0, 40);
+  assert(SKIP_freeze_lock(m1) == m1);
+
+  char* m2_raw =
+      (char*)sk_palloc_noscan(sizeof(uintptr_t) + sizeof(void*) + 40);
+  *(uintptr_t*)m2_raw = 1;
+  *(void**)(m2_raw + sizeof(uintptr_t)) = auto_mutex_vtable;
+  void* m2 = m2_raw + sizeof(uintptr_t) + sizeof(void*);
+  memset(m2, 0, 40);
+
+  char* c1_raw =
+      (char*)sk_palloc_noscan(sizeof(uintptr_t) + sizeof(void*) + 48);
+  *(uintptr_t*)c1_raw = 1;
+  *(void**)(c1_raw + sizeof(uintptr_t)) = auto_cond_vtable;
+  void* c1 = c1_raw + sizeof(uintptr_t) + sizeof(void*);
+  memset(c1, 0, 48);
+  assert(SKIP_freeze_cond(c1) == c1);
+
+  char* c2_raw =
+      (char*)sk_palloc_noscan(sizeof(uintptr_t) + sizeof(void*) + 48);
+  *(uintptr_t*)c2_raw = 1;
+  *(void**)(c2_raw + sizeof(uintptr_t)) = auto_cond_vtable;
+  void* c2 = c2_raw + sizeof(uintptr_t) + sizeof(void*);
+  memset(c2, 0, 48);
+
+  // 2. Exact SK_COMPACT_DEDUP_MAX_BYTES boundary: 4096 dedups, 4097 does not.
+  uint8_t* exact1 = alloc_persistent_u8_array(SK_COMPACT_DEDUP_MAX_BYTES, 0xab);
+  uint8_t* exact2 = alloc_persistent_u8_array(SK_COMPACT_DEDUP_MAX_BYTES, 0xab);
+  uint8_t* over1 =
+      alloc_persistent_u8_array(SK_COMPACT_DEDUP_MAX_BYTES + 1, 0xab);
+  uint8_t* over2 =
+      alloc_persistent_u8_array(SK_COMPACT_DEDUP_MAX_BYTES + 1, 0xab);
+
+  // 3. Bitwise float distinction: +0.0 vs -0.0 must NOT be merged.
+  int64_t pos_zero_bits = 0;
+  int64_t neg_zero_bits = (int64_t)(UINT64_C(1) << 63);
+  noscan_leaf_t* pz =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, pos_zero_bits, 0);
+  noscan_leaf_t* nz =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, neg_zero_bits, 0);
+
+  // 4. Dedup table resize (> 70% of initial 4096 capacity -> grows to 8192):
+  // 3500 unique leaves, each appearing twice as distinct allocations.
+  const size_t N_UNIQUE = 3500;
+  const size_t FIXED_SLOTS = 10;
+  void** root = alloc_persistent_ptr_array(FIXED_SLOTS + 2 * N_UNIQUE);
+  root[0] = m1;
+  root[1] = m2;
+  root[2] = c1;
+  root[3] = c2;
+  root[4] = exact1;
+  root[5] = exact2;
+  root[6] = over1;
+  root[7] = over2;
+  root[8] = pz;
+  root[9] = nz;
+  for (size_t i = 0; i < N_UNIQUE; i++) {
+    root[FIXED_SLOTS + 2 * i] =
+        alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, (int64_t)i, 777);
+    root[FIXED_SLOTS + 2 * i + 1] =
+        alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, (int64_t)i, 777);
+  }
+
+  ginfo->contexts = (char*)root;
+  assert(SKIP_palloc_compact_if_needed(1.0) == 1);
+
+  void** new_root = (void**)ginfo->contexts;
+  // Auto-registered Mutex/Condition pinned in place, never deduped.
+  assert(new_root[0] == m1 && new_root[1] == m2);
+  assert(new_root[2] == c1 && new_root[3] == c2);
+  assert(sk_get_ref_count(m1) == 1 && sk_get_ref_count(m2) == 1);
+  assert(sk_get_ref_count(c1) == 1 && sk_get_ref_count(c2) == 1);
+
+  // 4096B deduped (refcount 2), 4097B distinct (refcount 1 each).
+  assert(new_root[4] == new_root[5]);
+  assert(sk_get_ref_count(new_root[4]) == 2);
+  assert(new_root[6] != new_root[7]);
+  assert(sk_get_ref_count(new_root[6]) == 1);
+  assert(sk_get_ref_count(new_root[7]) == 1);
+
+  // +0.0 and -0.0 bit patterns remain distinct.
+  assert(new_root[8] != new_root[9]);
+  assert(((noscan_leaf_t*)new_root[8])->x == pos_zero_bits);
+  assert(((noscan_leaf_t*)new_root[9])->x == neg_zero_bits);
+
+  // Every duplicate pair across the resized dedup table merged with refcount 2.
+  for (size_t i = 0; i < N_UNIQUE; i++) {
+    noscan_leaf_t* a = (noscan_leaf_t*)new_root[FIXED_SLOTS + 2 * i];
+    noscan_leaf_t* b = (noscan_leaf_t*)new_root[FIXED_SLOTS + 2 * i + 1];
+    assert(a == b);
+    assert(a->x == (int64_t)i && a->y == 777);
+    assert(sk_get_ref_count(a) == 2);
+  }
+
+  sk_free_root(ginfo->contexts);
+  ginfo->contexts = NULL;
+  assert(SKIP_get_persistent_live_bytes() == 0);
+
+  sk_mutex_ty = saved_mutex_ty;
+  sk_cond_ty = saved_cond_ty;
+}
+
 static void test_anonymous_compaction(void) {
   // Anonymous (no-file) mapping lives at an OS-chosen address (not
   // BOTTOM_ADDR). Verify threshold compaction still triggers and is idempotent
@@ -669,6 +800,7 @@ int main(void) {
   test_anonymous_compaction();
   test_wide_refmask_and_ptr_array_compaction();
   test_noscan_dedup_compaction();
+  test_noscan_dedup_edge_cases();
   printf("persistent compact and canonical blake3: OK\n");
   return 0;
 }
