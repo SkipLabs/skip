@@ -311,12 +311,18 @@ set_bot_action() { # $1 = short human-readable status of what the running bot is
 # with `$p` (the array of changed file paths) in scope, returning the expected
 # CI seconds.
 default_path_est_body() {
+    # Calibrated from recent CircleCI wall-clock runs on SkipLabs/skip:
+    # docs ~0-65s, bin/fast-checks ~92-109s, sql ~172-271s,
+    # skipruntime-ts/examples ~242-384s, prelude ~707-924s,
+    # compiler/skargo ~1066-1684s.
     # shellcheck disable=SC2016 # single quotes intentional: jq program, not shell
     printf '%s' 'if ($p | length) == 0 then 600
-   elif ($p | all(test("\\.md$|^www/|^rfc/|^docs/|^\\.github/|^\\.circleci/|^CHANGELOG"))) then 120
-   elif ($p | any(test("^skiplang/compiler/"))) then 1500
-   elif ($p | any(test("^skiplang/|^skipruntime-ts/|^sql/|^packages/|^examples/|^Dockerfile|^docker-bake"))) then 900
-   else 300 end'
+   elif ($p | all(test("\\.md$|^www/|^rfc/|^docs/|^\\.github/|^\\.circleci/|^CHANGELOG"))) then 60
+   elif ($p | any(test("^skiplang/(compiler|skargo)/"))) then 1500
+   elif ($p | any(test("^skiplang/|^Dockerfile|^docker-bake"))) then 900
+   elif ($p | any(test("^skipruntime-ts/|^packages/|^examples/"))) then 360
+   elif ($p | any(test("^sql/"))) then 240
+   else 120 end'
 }
 
 build_jq_defs() { # $1 = path_est body; sets JQ_DEFS
@@ -343,7 +349,7 @@ def needs_rebase:
   (.mergeStateStatus | IN("BEHIND", "DIRTY", "UNKNOWN")) or (.mergeable == "CONFLICTING");
 def pipeline_wall:
   ([rollup[]? | (.startedAt // .createdAt // empty)] as $s |
-   [rollup[]? | (.completedAt // .createdAt // empty)] as $e |
+   [rollup[]? | (.completedAt // .createdAt // .startedAt // empty)] as $e |
    if (($s | length) > 0 and ($e | length) > 0)
    then (($e | max | fromdateiso8601) - ($s | min | fromdateiso8601))
    else null end);
@@ -763,7 +769,9 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     fi
     logj='[]'
     if [ -f "$LOG_FILE" ]; then
-        logj=$(tail -n 80 "$LOG_FILE" 2>/dev/null | perl -pe 's/^.*\r//' | jq -R . | jq -s .)
+        logj=$(tail -n 80 "$LOG_FILE" 2>/dev/null \
+            | perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\e\][^\a\e]*(?:\a|\e\\)//g; s/^.*\r//; s/\t/  /g; s/[\x00-\x08\x0b-\x1f\x7f]//g' \
+            | jq -R . | jq -s .)
     fi
     jq -n --arg now "$now" --arg repo "$REPO" --arg alive "$alive" --arg cur "$cur_act" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" \
@@ -816,6 +824,11 @@ cmd_board() {
 
 tui_fit() { # $1=string $2=width -> string truncated/padded to exactly width chars
     local s=$1 w=$2
+    # Expand tabs and strip CR/LF so terminal column width matches ${#s} and
+    # no line wraps past the box border and pushes the top off-screen.
+    s=${s//$'\t'/  }
+    s=${s//$'\r'/}
+    s=${s//$'\n'/ }
     if [ "${#s}" -gt "$w" ]; then s="${s:0:$w}"; fi
     printf '%s%*s' "$s" "$((w - ${#s}))" ""
 }
@@ -862,16 +875,22 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     ver=$(git -C "${MERGE_BOT_SOURCE_REPO:-$SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo '?')
     local -a frame=()
     local act pr est bucket num mss title line plain col wname head branch dirty
-    # current action line (what the running bot is actually doing right now)
-    local cur_act alive_str
+    # daemon status banner + current action line (what the running bot is doing right now)
+    local cur_act alive_str bot_badge="STOPPED" daemon_line
     cur_act=$(jq -r '.current_action // ""' <<<"$d")
     alive_str=$(jq -r '.alive // ""' <<<"$d")
-    if [ -n "$cur_act" ]; then
-        frame+=("│ ${C_CYAN}${C_BOLD}$(tui_fit "▶ current: $cur_act" "$cw")${C_RESET} │")
-    elif [[ "$alive_str" == RUNNING* ]]; then
-        frame+=("│ ${C_CYAN}$(tui_fit "▶ current: running" "$cw")${C_RESET} │")
+    if [[ "$alive_str" == RUNNING* ]]; then
+        bot_badge="RUNNING"
+        frame+=("│ ${C_GREEN}${C_BOLD}$(tui_fit "● DAEMON $alive_str  (press s to stop)" "$cw")${C_RESET} │")
+        if [ -n "$cur_act" ]; then
+            frame+=("│ ${C_CYAN}${C_BOLD}$(tui_fit "▶ current: $cur_act" "$cw")${C_RESET} │")
+        fi
     else
-        frame+=("│ ${C_DIM}$(tui_fit "▶ current: stopped (press s to start)" "$cw")${C_RESET} │")
+        daemon_line="○ DAEMON STOPPED — press s to start"
+        if [[ "$alive_str" == *"stale lock"* ]]; then
+            daemon_line="${daemon_line}  ${alive_str#not running }"
+        fi
+        frame+=("│ ${C_RED}${C_BOLD}$(tui_fit "$daemon_line" "$cw")${C_RESET} │")
     fi
     # next action line (what the scheduler will pick next)
     act=$(jq -r '.decision.action // "error"' <<<"$d")
@@ -1055,7 +1074,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     done
     # render: top border, body (exact height H-2), bottom border
     printf '\033[H'
-    printf '%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now // ""' <<<"$d")  bot: $(jq -r '.alive // "?"' <<<"$d")  v$ver " '┐' "$W")${C_RESET}"
+    printf '%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now // ""' <<<"$d")  [$bot_badge]  v$ver " '┐' "$W")${C_RESET}"
     local i
     for i in "${!frame[@]}"; do
         [ "$i" -ge "$body_h" ] && break
@@ -1158,8 +1177,11 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw
                 ui_stop_bot || true
                 UI_MSG="✓ Stopped merge-bot (pid $pid)"
             else
-                pid=$(ui_start_bot)
-                UI_MSG="✓ Started merge-bot (pid $pid)"
+                if pid=$(ui_start_bot); then
+                    UI_MSG="✓ Started merge-bot (pid $pid)"
+                else
+                    UI_MSG="⚠ Failed to start merge-bot (see LOG)"
+                fi
             fi
             return 0
             ;;
@@ -1269,9 +1291,10 @@ cmd_ui() { # [--start] [interval]
         spid=$(bot_pid)
         if [ -n "$spid" ]; then
             UI_MSG="Attached to running merge-bot (pid $spid)"
-        else
-            spid=$(ui_start_bot)
+        elif spid=$(ui_start_bot); then
             UI_MSG="✓ Started merge-bot (pid $spid)"
+        else
+            UI_MSG="⚠ Failed to start merge-bot (see LOG)"
         fi
     fi
     UI_STTY=$(stty -g <&0 2>/dev/null || true)
@@ -1280,16 +1303,24 @@ cmd_ui() { # [--start] [interval]
     trap 'UI_RESIZED=1' WINCH
     trap 'if [ -n "$UI_OWNED_BOT_PID" ]; then ui_stop_bot || true; fi; if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
     trap 'if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"' EXIT
-    tui_draw_loading "$interval"
+    tui_draw_loading "$interval" || true
     local d rc skip_fetch=0
     while :; do
         if [ "$skip_fetch" = "0" ] || [ -z "${d:-}" ]; then
             d=$(board_data 2>>"$LOG_FILE") || d='{"error":"board_data failed (gh/jq?)"}'
+            if [ -z "$d" ] || ! jq -e 'type == "object"' <<<"$d" >/dev/null 2>&1; then
+                d='{"error":"board_data returned invalid JSON"}'
+            fi
         fi
         skip_fetch=0
         UI_RESIZED=0
-        tui_draw "$d" "$interval"
-        tui_read_key "$interval"
+        if ! tui_draw "$d" "$interval" 2>>"$LOG_FILE"; then
+            log "ui: tui_draw failed; retrying"
+            UI_MSG="⚠ TUI draw error — retrying (see LOG)"
+            sleep 1
+            continue
+        fi
+        tui_read_key "$interval" || true
         if [ "$UI_RESIZED" = "1" ] && [ -z "$UI_KEY" ]; then
             skip_fetch=1
             continue
@@ -1407,6 +1438,18 @@ self_update_plan() { # echoes the remote blob sha when an update is available; e
     echo "$remote_blob"
 }
 
+IN_HEADLESS_RUN=0
+
+self_update_exec_args() { # sets SELF_UPDATE_ARGS array for maybe_self_update re-exec
+    if [ "${IN_HEADLESS_RUN:-0}" = "1" ]; then
+        # A running daemon must never re-exec into interactive cmd_ui (e.g. if
+        # originally started as `run` without `--headless` on a TTY).
+        SELF_UPDATE_ARGS=(${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} run --headless)
+    else
+        SELF_UPDATE_ARGS=(${SELF_ARGS[@]+"${SELF_ARGS[@]}"})
+    fi
+}
+
 maybe_self_update() {
     [ -n "${MERGE_BOT_NO_SELF_UPDATE:-}" ] && return 0
     local blob srepo script_rel next tmp local_blob
@@ -1425,6 +1468,9 @@ maybe_self_update() {
         rm -f "$tmp"
         return 0
     fi
+    # Hash the currently running script BEFORE mv -f overwrites $next (which is
+    # $0 on multi-hop self-updates).
+    local_blob=$(git hash-object "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" 2>/dev/null || echo '?')
     mv -f "$tmp" "$next"
     # the re-exec'd copy lives in the state dir, outside the repo: preserve
     # any caller-provided MERGE_BOT_REFERENCES_DIR (e.g. skjs wrapper), keep
@@ -1435,9 +1481,9 @@ maybe_self_update() {
     export MERGE_BOT_UPDATED_BLOB="$blob"
     export MERGE_BOT_STATE_DIR="$STATE_DIR"
     export MERGE_BOT_REPO="$REPO"
-    local_blob=$(git hash-object "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" 2>/dev/null || echo '?')
+    self_update_exec_args
     log "self-update: $local_blob -> $blob ($script_rel @ $srepo origin/$BASE_BRANCH); re-exec"
-    exec bash "$next" "${SELF_ARGS[@]}"
+    exec bash "$next" ${SELF_UPDATE_ARGS[@]+"${SELF_UPDATE_ARGS[@]}"}
 }
 
 pr_guard() { # $1 = pr json; sets PR_BRANCH/PR_BASE/PR_FORK/PR_HEAD_URL; exits NOT_READY when not processable
@@ -1932,6 +1978,9 @@ is_repo_maintainer() { # $1=login; rc 0 iff admin/maintain/write collaborator on
 remove_queue_label() { # $1=pr — remove $QUEUE_LABEL if set; respects DRY_RUN
     local n=$1
     [ -n "$QUEUE_LABEL" ] || return 0
+    if ! ghw pr view "$n" --json labels 2>/dev/null | jq -e --arg ql "$QUEUE_LABEL" '([.labels[]?.name // ""] | index($ql)) != null' >/dev/null 2>&1; then
+        return 0
+    fi
     if [ "$DRY_RUN" = "1" ]; then
         log "DRY-RUN: would remove label '$QUEUE_LABEL' from PR $n"
         return 0
@@ -2342,8 +2391,8 @@ cmd_process() {
                 log "PR $n: kept getting staled; giving up"
                 body=$(mktemp)
                 comment_timeout "$n" "$(jq -r '.head // "?"' <<<"$out")" >"$body"
-                cmd_comment "$n" "$body"
-                cmd_unauto "$n"
+                cmd_comment "$n" "$body" || log "PR $n: failed to post stale-timeout comment"
+                cmd_unauto "$n" || log "PR $n: failed to disable auto-merge after stale timeout"
                 rm -f "$body"
                 cmd_abort "$n" >/dev/null 2>&1 || true
                 return "$EXIT_TIMEOUT"
@@ -2362,6 +2411,7 @@ cmd_run() {
             *) die "run: unknown argument: $1" ;;
         esac
     done
+    IN_HEADLESS_RUN=1
     resolve_repo
     acquire_lock
     ensure_clone
@@ -2391,7 +2441,9 @@ cmd_run() {
                 irc=0
                 cmd_wait "$ipr" "$CI_TIMEOUT" || irc=$?
                 log "finished waiting on in-flight PR $ipr (rc=$irc)"
-                if [ "$irc" = "$EXIT_TIMEOUT" ]; then
+                if [ "$irc" = "0" ]; then
+                    remove_queue_label "$ipr"
+                elif [ "$irc" = "$EXIT_TIMEOUT" ]; then
                     inflight_timed_out="${inflight_timed_out} ${ipr}:${ihead} "
                 fi
                 continue
@@ -2439,15 +2491,19 @@ cmd_run() {
                 rc=0
                 cmd_wait "$pr" "$MERGE_WAIT" || rc=$?
                 case $rc in
-                    0) log "PR $pr merged" ;;
+                    0)
+                        log "PR $pr merged"
+                        remove_queue_label "$pr"
+                        ;;
                     "$EXIT_STALE") log "PR $pr went BEHIND while waiting; it becomes a rebase candidate" ;;
                     "$EXIT_CI_FAILED") log "PR $pr: CI went red while waiting; not considering it anymore" ;;
                     "$EXIT_TIMEOUT")
-                        local body
+                        local body head_oid
                         body=$(mktemp)
-                        comment_timeout "$pr" "$(ghw pr view "$pr" --json headRefOid --jq .headRefOid)" >"$body"
-                        cmd_comment "$pr" "$body"
-                        cmd_unauto "$pr"
+                        head_oid=$(ghw pr view "$pr" --json headRefOid --jq .headRefOid 2>>"$LOG_FILE" || echo "?")
+                        comment_timeout "$pr" "$head_oid" >"$body"
+                        cmd_comment "$pr" "$body" || log "PR $pr: failed to post timeout comment"
+                        cmd_unauto "$pr" || log "PR $pr: failed to disable auto-merge after timeout"
                         rm -f "$body"
                         ;;
                     *) log "PR $pr: wait rc=$rc" ;;
@@ -2459,17 +2515,19 @@ cmd_run() {
                     if ! verify_queue_label_maintainer "$pr"; then
                         continue
                     fi
-                    log "PR $pr is behind and queued via '$QUEUE_LABEL': enabling auto-merge and removing label"
+                    log "PR $pr is behind and queued via '$QUEUE_LABEL': enabling auto-merge (keeping label until merged)"
                     if ! enable_auto_merge "$pr"; then
                         log "PR $pr: failed to enable auto-merge; skipping for now"
                         continue
                     fi
-                    remove_queue_label "$pr"
                 fi
                 log "picked PR $pr (green+queued but needs rebase; fastest expected CI)"
                 rc=0
                 cmd_process "$pr" || rc=$?
                 log "PR $pr: process rc=$rc"
+                if [ "$rc" = "0" ]; then
+                    remove_queue_label "$pr"
+                fi
                 ;;
         esac
     done
@@ -2674,9 +2732,19 @@ cmd_selftest() {
     check "est: last pipeline wall (600s)" \
         "600" "$(jq "$JQ_EST" <<<"$(jq '.[1]' <<<"$fx")")"
     check "est: doc-only heuristic" \
-        "120" "$(jq "$JQ_EST" <<<"$(jq '.[10]' <<<"$fx")")"
+        "60" "$(jq "$JQ_EST" <<<"$(jq '.[10]' <<<"$fx")")"
     check "est: compiler heuristic" \
         "1500" "$(jq "$JQ_EST" <<<"$(jq '.[11]' <<<"$fx")")"
+    check "est: skargo / sql / skipruntime-ts / bin heuristics" \
+        "1500/240/360/120" "$(
+            printf '%s/%s/%s/%s' \
+                "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"skiplang/skargo/src/main.sk"}]}')" \
+                "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"sql/Makefile"}]}')" \
+                "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"skipruntime-ts/Makefile"}]}')" \
+                "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"bin/merge-bot.sh"}]}')"
+        )"
+    check "est: multi-StatusContext CircleCI wall time (startedAt span)" \
+        "104" "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"__typename":"StatusContext","context":"ci/circleci: ci/all-checks","state":"SUCCESS","startedAt":"2026-12-10T10:01:44Z"}],"files":[{"path":"bin/merge-bot.sh"}]}')"
 
     local scan
     scan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx")
@@ -3009,6 +3077,8 @@ EOF
     check "tui_fit truncates" "hel" "$(tui_fit "hello" 3)"
     check "tui_fit pads" "hi  " "$(tui_fit "hi" 4)"
     check "tui_fit exact" "abc" "$(tui_fit "abc" 3)"
+    check "tui_fit expands tabs so lines never wrap" "a  b  " "$(tui_fit $'a\tb' 6)"
+    check "tui_fit strips CR and flattens LF" "ab c  " "$(tui_fit $'a\rb\nc' 6)"
     check "tui_hline width (chars)" "20" "$(tui_hline '+' ' Q ' '+' 20 '-' | wc -m | tr -d ' ')"
     check "tui_hline corners" "+- Q  -------+" "$(tui_hline '+' ' Q ' '+' 14 '-')"
 
@@ -3035,6 +3105,16 @@ EOF
     check "tui_draw: renders current action separately from next decision" "1" "$(grep -c '▶ current: waiting for CI & merge on PR #2066' <<<"$td_inf_out")"
     check "tui_draw: shows wait-inflight racing count and next decision" "1" "$(grep -c 'next:    wait on 2 racing PRs (up-to-date + CI running) · then REBASE #2055 (est-CI 120s)' <<<"$td_inf_out")"
     check "tui_draw: renders RACING section with all racing PRs" "1/1/1" "$(grep -c 'RACING (up-to-date' <<<"$td_inf_out")/$(grep -c '#2066.*first racer' <<<"$td_inf_out")/$(grep -c '#2068.*second racer' <<<"$td_inf_out")"
+    check "tui_draw: renders prominent DAEMON RUNNING banner and header badge" "1/1" \
+        "$(grep -c '● DAEMON RUNNING (pid 1)' <<<"$td_inf_out")/$(grep -c '\[RUNNING\]' <<<"$td_inf_out")"
+    local td_stale td_stale_out td_err_out
+    td_stale='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skjs","alive":"not running (stale lock, pid 25289)","state_dir":"/tmp","decision":{"action":"rebase","pr":1341,"est":900},"dash":[],"work":[],"log":[]}'
+    td_stale_out=$(COLUMNS=100 LINES=24 tui_draw "$td_stale" 5 </dev/null)
+    check "tui_draw: renders prominent DAEMON STOPPED banner with stale lock info" "1/1" \
+        "$(grep -c '○ DAEMON STOPPED — press s to start  (stale lock, pid 25289)' <<<"$td_stale_out")/$(grep -c '\[STOPPED\]' <<<"$td_stale_out")"
+    td_err_out=$(COLUMNS=100 LINES=24 tui_draw '{"error":"board_data failed (gh/jq?)"}' 5 </dev/null)
+    check "tui_draw: renders error JSON cleanly without failing" "1" \
+        "$(grep -c 'board_data failed (gh/jq?)' <<<"$td_err_out")"
     UI_ROW_COUNT=2 UI_SEL_IDX=0 UI_HELP=0
     td_rc=0; tui_dispatch_key "DOWN" || td_rc=$?
     check "tui_dispatch_key DOWN: moves selection to index 1 (rc=3 local redraw)" "1/3" "$UI_SEL_IDX/$td_rc"
@@ -3132,6 +3212,24 @@ EOF
     # without MERGE_BOT_SOURCE_REPO (e.g. legacy state dir copy), stays safe
     unset MERGE_BOT_SOURCE_REPO MERGE_BOT_SOURCE_REL MERGE_BOT_UPDATED_BLOB
     check "self-update: loop breaker when state dir has no source repo" "" "$(self_update_plan)"
+    # self_update_exec_args: daemon always re-execs with run --headless
+    local -a saved_sa=("${SELF_ARGS[@]+"${SELF_ARGS[@]}"}")
+    local -a saved_sga=("${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"}")
+    local saved_ihr=$IN_HEADLESS_RUN
+    SELF_GLOBAL_ARGS=(--dry-run --poll-seconds 30)
+    SELF_ARGS=(--dry-run --poll-seconds 30 run)
+    IN_HEADLESS_RUN=1
+    self_update_exec_args
+    check "self-update: daemon re-exec forces --headless" \
+        "--dry-run --poll-seconds 30 run --headless" "${SELF_UPDATE_ARGS[*]}"
+    IN_HEADLESS_RUN=0
+    SELF_ARGS=(--dry-run process 42)
+    self_update_exec_args
+    check "self-update: non-daemon re-exec preserves SELF_ARGS" \
+        "--dry-run process 42" "${SELF_UPDATE_ARGS[*]}"
+    SELF_ARGS=("${saved_sa[@]+"${saved_sa[@]}"}")
+    SELF_GLOBAL_ARGS=("${saved_sga[@]+"${saved_sga[@]}"}")
+    IN_HEADLESS_RUN=$saved_ihr
     CLONE="$su/clone"
     SCRIPT_DIR=$saved_sd CLONE=$saved_clone STATE_DIR=$saved_state LOG_FILE="$tdir/selftest.log"
     rm -rf "$su"

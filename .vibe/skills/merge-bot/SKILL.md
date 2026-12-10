@@ -24,8 +24,9 @@ operator manual that drives it.
   a PR even when GitHub hides the "Enable auto-merge" button (e.g. already
   up-to-date + green, or stacked PRs): if added by a non-maintainer, the bot
   removes the label and posts a one-time notice; otherwise, if the PR is green
-  and up-to-date it merges it directly, and if behind it enables auto-merge,
-  removes the label, and rebases normally. Drafts and PRs in
+  and up-to-date it merges it directly and removes the label, and if behind it
+  enables auto-merge and rebases normally, keeping the label until the PR is
+  actually merged (or un-queued on failure). Drafts and PRs in
   `MERGE_BOT_SKIP_LABELS` are never touched. **Fork-headed PRs are handled only
   when they allow maintainer edits** ("Allow edits from maintainers",
   `maintainerCanModify: true`) — that grants us, as base-repo maintainers, push
