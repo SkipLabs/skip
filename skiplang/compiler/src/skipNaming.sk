@@ -411,6 +411,23 @@ fun check_class_rules(cla: N.Class_def): void {
     | N.NativeConstruct _ ->
       void
     | N.HasParams(params) ->
+      if (
+        (params.params is (Named _ | Mixed _)) &&
+        annotationsContainParam(
+          cla.annotations,
+          "@cpp_export",
+          cla.name.i0,
+        ).isSome()
+      ) {
+        SkipError.error(
+          cla.name.i0,
+          `@cpp_export value class '${
+            cla.name.i1
+          }' cannot have named fields because their FFI field order is unspecified; use positional fields 'value class ${
+            cla.name.i1
+          }(...)' instead`,
+        )
+      };
       params.params.each(param -> {
         param.mutable_ match {
         | Some(pos) ->

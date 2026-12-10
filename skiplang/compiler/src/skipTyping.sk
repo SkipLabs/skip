@@ -538,6 +538,11 @@ fun class_def(
     | Some(parent_mappings) -> met with {generic_mapping => parent_mappings}
     }
   });
+  if (annotationsContainParam(annotations, "@cpp_export", name.i0).isSome()) {
+    params1.each(cp ->
+      cp.params.each(p -> check_ffi_type(context, acc, p.type.i0, p.type))
+    )
+  };
   SkipTypedAstRename.class_def(
     TAst.Class_def{
       depth,
@@ -862,6 +867,86 @@ fun merge_extend(
   }
 }
 
+fun isFfiBoundary(annotations: SSet, pos: FileRange): Bool {
+  annotationsContainParam(annotations, "@cpp_export", pos).isSome() ||
+    annotationsContainParam(annotations, "@cpp_extern", pos).isSome() ||
+    annotationsContainParam(annotations, "@cpp_runtime", pos).isSome() ||
+    annotationsContainParam(annotations, "@wasm_export", pos).isSome() ||
+    annotationsContainParam(annotations, "@export", pos).isSome()
+}
+
+// Reject named-field value classes at FFI boundaries: named fields are
+// flattened in compiler-internal alphabetical order rather than declaration
+// order, which makes their ABI fragile and unspecified.
+fun check_ffi_type(
+  context: mutable SKStore.Context,
+  acc: TUtils.Acc,
+  usePos: FileRange,
+  ty: N.Type_,
+  seen: mutable UnorderedSet<String> = mutable UnorderedSet[],
+): void {
+  checkClass = (clsName: N.Name, targs: Array<N.Type_>) -> {
+    if (
+      clsName.i1 == "Option" ||
+      clsName.i1 == "FastOption.SentinelOption" ||
+      clsName.i1 == "FastOption.FlagOption"
+    ) {
+      if (!targs.isEmpty()) {
+        check_ffi_type(context, acc, usePos, targs[0], seen)
+      };
+      return void
+    };
+    SkipNaming.maybeGetClass(context, clsName.i1) match {
+    | None() -> void
+    | Some(cd) if (cd.value.isNone()) -> void
+    | Some(cd) ->
+      cd.params match {
+      | N.HasParams(cp) ->
+        cp.params match {
+        | Named _
+        | Mixed _ ->
+          SkipError.error(
+            usePos,
+            `FFI boundary cannot use value class '${
+              cd.name.i1
+            }' with named fields because their ABI field order is unspecified; use positional fields 'value class ${
+              cd.name.i1
+            }(...)' instead`,
+          )
+        | Positional(ps) ->
+          if (!seen.maybeInsert(cd.name.i1)) return void;
+          subst = if (cd.tparams.size() == targs.size() && !targs.isEmpty()) {
+            Some(N.make_subst(usePos, cd.tparams.map(N.tparam_ident), targs))
+          } else {
+            None()
+          };
+          for (p in ps) {
+            pty = subst match {
+            | Some(s) -> TUtils.type_subst(s, acc, p.type)
+            | None() -> p.type
+            };
+            check_ffi_type(context, acc, usePos, pty, seen)
+          };
+          _ = seen.maybeRemove(cd.name.i1)
+        }
+      | N.NoParams()
+      | N.NativeConstruct _ ->
+        void
+      }
+    }
+  };
+  ty.i1 match {
+  | N.Tnamed(_, inner)
+  | N.Tdefault(inner) ->
+    check_ffi_type(context, acc, usePos, inner, seen)
+  | N.Tapply(_, clsName, targs)
+  | N.Tpromoted(_, _, _, _, clsName, targs) ->
+    checkClass(clsName, targs)
+  | N.Tset(_, _, _, elts) -> for (elt in elts) checkClass(elt.name, elt.targs)
+  | _ -> void
+  }
+}
+
 fun fun_def(
   context: mutable SKStore.Context,
   funName: SkipAst.Name,
@@ -909,6 +994,11 @@ fun named_fun_def(
     body,
     fd.yields,
   );
+  return_ty = TUtils.expand_type(context, env, acc, return_);
+  if (isFfiBoundary(annotations, name.i0)) {
+    params2.each(p -> check_ffi_type(context, acc, p.type.i0, p.type));
+    check_ffi_type(context, acc, return_.i0, return_ty)
+  };
   res = SkipTypedAstRename.fun_def(
     TAst.Fun_def{
       native_,
@@ -919,7 +1009,7 @@ fun named_fun_def(
       name,
       tparams,
       params => params2,
-      return_ => TUtils.expand_type(context, env, acc, return_),
+      return_ => return_ty,
       body => body1,
       yields => fd.yields,
     },
@@ -1277,6 +1367,12 @@ fun method_def_(
     method_allows_copydown_omission(context, met) &&
     (met.overridable_.isNone() ||
       !SkipNaming.methodHasOverrides(context, met.source, met.name));
+  return_ty = TUtils.expand_type(context, env, acc, return_);
+  if (isFfiBoundary(annotations, pos)) {
+    this_type.each(_ -> check_ffi_type(context, acc, pos, implicit_param.i0));
+    params2.each(p -> check_ffi_type(context, acc, p.type.i0, p.type));
+    check_ffi_type(context, acc, return_.i0, return_ty)
+  };
   TAst.Method_def{
     visibility,
     annotations,
@@ -1292,7 +1388,7 @@ fun method_def_(
     tparams,
     whenparams,
     params => params2,
-    return_ => TUtils.expand_type(context, env, acc, return_),
+    return_ => return_ty,
     body => body1,
     algebraic,
     implicit_param,
