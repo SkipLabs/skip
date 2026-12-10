@@ -328,15 +328,24 @@ mutable class RadixTreeVector<+T> private {
 
   // Returns an Iterator that yields the values contained in this vector.
   readonly fun values(): mutable Iterator<T> {
-    // Snapshot all fields - appends (incl pushTail) after this won't be visible
-    root = this.root;
-    rootSize = this.rootSize;
-    shift = this.shift;
-    // todo: measure the cost of this snapshot copying overhead vs that of
-    // a RadixTreeVector-style generation field
-    tail = this.tail.chill();
-    tailSize = this.tailSize;
+    // Snapshot all fields eagerly so mutations (push/pop/set/clear) after
+    // calling values() — even before the first next() — are not visible.
+    static::valuesIterator(
+      this.root,
+      this.rootSize,
+      this.shift,
+      this.tail.chill(),
+      this.tailSize,
+    )
+  }
 
+  private static fun valuesIterator(
+    root: ?Node<T>,
+    rootSize: Index,
+    shift: Shift,
+    tail: Array<RawStorage<T>>,
+    tailSize: UInt8,
+  ): mutable Iterator<T> {
     // iterate the root
     root match {
     | Some(node) ->

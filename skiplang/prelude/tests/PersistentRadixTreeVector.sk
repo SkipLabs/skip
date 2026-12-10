@@ -195,4 +195,40 @@ fun testNegativeAndOutOfBoundsGetAndSet(): void {
   }
 }
 
+@test
+fun testValuesSnapshotBeforeAndDuringIteration(): void {
+  // Tail-only vector: mutations after values() and BEFORE first next()
+  v1 = makeVector(5);
+  it1 = v1.values();
+  v1.set(0, 999);
+  v1.push(100);
+  v1.push(101);
+  T.expectEq(it1.collect(Array), Array[0, 1, 2, 3, 4]);
+
+  // Multi-level vector: mutations before first next() and mid-iteration
+  v2 = makeVector(1050);
+  it2Before = v2.values();
+  it2Mid = v2.values();
+  T.expectEq(it2Mid.next(), Some(0));
+
+  v2.set(0, -1);
+  v2.set(500, -500);
+  v2.set(1049, -1049);
+  v2.push(2000);
+  v2.clear();
+  v2.push(777);
+
+  gotBefore = it2Before.collect(Array);
+  T.expectEq(gotBefore.size(), 1050);
+  for (i in Range(0, 1050)) {
+    T.expectEq(gotBefore[i], i);
+  };
+
+  gotMid = it2Mid.collect(Array);
+  T.expectEq(gotMid.size(), 1049);
+  for (i in Range(0, 1049)) {
+    T.expectEq(gotMid[i], i + 1);
+  };
+}
+
 module end;
