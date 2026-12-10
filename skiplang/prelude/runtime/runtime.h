@@ -138,6 +138,7 @@ SkipInt SKIP_get_persistent_mapped_bytes(void);
 SkipInt SKIP_get_persistent_punched_bytes(void);
 void SKIP_palloc_register_pinned_types(void* mutex_sample, void* cond_sample);
 SkipInt SKIP_palloc_compact_if_needed(double threshold);
+double SKIP_Float_fromBits(int64_t bits);
 SkipUInt128 SKIP_hash128(void* obj);
 size_t sk_get_nbr_pages(sk_obstack_t* from_page, sk_obstack_t* to_page);
 sk_cell_t* sk_get_pages(sk_obstack_t* from_page, size_t size);
