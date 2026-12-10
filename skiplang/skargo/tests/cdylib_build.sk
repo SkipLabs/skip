@@ -4,6 +4,15 @@ module SkargoCdylibBuildTests;
 
 const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
 
+private fun skargo_bin(): ?String {
+  Environ.varOpt("SKARGO_UNDER_TEST") match {
+  | some @ Some _ -> some
+  | None() ->
+    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return None();
+    Some(Environ.current_exe())
+  }
+}
+
 private fun write_file(path: String, contents: String): void {
   _ = system(`mkdir -p ${Path.dirname(path)}`);
   FileSystem.writeTextFile(path, contents)
@@ -45,41 +54,21 @@ private fun make_dep(
   dir
 }
 
-// Regression tests for `[lib] type = ["cdylib"]` packages:
-// - `skargo build --lib` (both non-merged and dev-with-bins) must compile each
-//   dependency and the package's internal `[lib]` unit only once (for `pic`),
-//   not a second time as a `static` root `sklib`, and must not export an
-//   undeclared `lib<pkg>.sklib`.
-// - `skargo check` and `skargo test` in dev mode on a `cdylib` + `[[bin]]`
-//   package must not compile both `static` and `pic` dependency subgraphs.
-// - `--bin`, `skargo test`, downstream packages depending on a `cdylib`
-//   package, bare `[lib]` without `type`, and explicit `type = ["sklib",
-//   "cdylib"]` must all keep working.
+// Pure `[lib] type = ["cdylib"]` package without bins (like
+// `skipruntime-ts/skiplang/ffi`): default incremental `skargo build --lib`
+// must compile each dependency and the internal `[lib]` unit only once (for
+// `pic`), without exporting an undeclared `.sklib`.
 @test
-fun test_cdylib_build_does_not_double_compile(): void {
-  skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {
+fun test_cdylib_lib_build_compiles_once(): void {
+  skargo = skargo_bin() match {
   | Some(executable) -> executable
-  | None() ->
-    if (Environ.varOpt("SKARGO_BIN") != Some("test")) return void;
-    Environ.current_exe()
+  | None() -> return void
   };
   prelude = Path.join(Path.dirname(kManifestDir), "prelude");
-  sktest = Path.join(Path.dirname(kManifestDir), "sktest");
-  root = Path.join(kManifestDir, "target", "it-cdylib-build");
+  root = Path.join(kManifestDir, "target", "it-cdylib-lib-only");
   _ = system(`rm -rf ${root}`);
 
-  // Share one target dir across sub-checks so `std` compiles at most once per
-  // relocation model, while each sub-check uses its own tiny dependency crate
-  // so its `Compiling:` count reflects exactly what that invocation compiles.
-  shared_target = Path.join(root, "target");
-
   _ = make_dep(root, "depffi", "DepFfi", prelude);
-  _ = make_dep(root, "depapp", "DepApp", prelude);
-  _ = make_dep(root, "depcheck", "DepCheck", prelude);
-  _ = make_dep(root, "deptest", "DepTest", prelude);
-
-  // 1. Pure cdylib package without bins (like skipruntime-ts/skiplang/ffi):
-  // exercises the non-merged `skargo build --lib` path.
   ffi_dir = Path.join(root, "ffi");
   write_file(
     Path.join(ffi_dir, "Skargo.toml"),
@@ -90,124 +79,131 @@ fun test_cdylib_build_does_not_double_compile(): void {
     "module CdylibFfi;\n@export(\"cdylib_ffi_val\")\nfun exported(): Int { DepFfi.base() + 2 }\nmodule end;\n",
   );
 
-  ffi_out = Path.join(root, "out-ffi");
-  ffi_build = run_skargo(
+  target_dir = Path.join(root, "target");
+  out_dir = Path.join(root, "out");
+  build = run_skargo(
     skargo,
     ffi_dir,
-    Array[
-      "build",
-      "--lib",
-      "--target-dir",
-      shared_target,
-      "--out-dir",
-      ffi_out,
-    ],
+    Array["build", "--lib", "--target-dir", target_dir, "--out-dir", out_dir],
   );
-  T.expectTrue(ffi_build.success(), ffi_build.stderr);
-  // Must compile only the pic cdylib subgraph (once), without a static sklib.
+  T.expectTrue(build.success(), build.stderr);
   T.expectEq(
-    count_lines_containing(ffi_build.stderr, "Compiling: depffi v0.1.0 [lib]"),
+    count_lines_containing(build.stderr, "Compiling: depffi v0.1.0 [lib]"),
     1,
-    ffi_build.stderr,
+    build.stderr,
+  );
+  T.expectEq(
+    count_lines_containing(build.stderr, "Compiling: cdylibffi v0.1.0 [lib]"),
+    1,
+    build.stderr,
   );
   T.expectEq(
     count_lines_containing(
-      ffi_build.stderr,
-      "Compiling: cdylibffi v0.1.0 [lib]",
-    ),
-    1,
-    ffi_build.stderr,
-  );
-  T.expectEq(
-    count_lines_containing(
-      ffi_build.stderr,
+      build.stderr,
       "Compiling: cdylibffi v0.1.0 [cdylib]",
     ),
     1,
-    ffi_build.stderr,
+    build.stderr,
   );
   T.expectTrue(
-    FileSystem.exists(Path.join(ffi_out, "libcdylibffi.so")),
-    ffi_build.stderr,
+    FileSystem.exists(Path.join(out_dir, "libcdylibffi.so")),
+    build.stderr,
   );
   T.expectFalse(
-    FileSystem.exists(Path.join(ffi_out, "libcdylibffi.sklib")),
-    ffi_build.stderr,
-  );
+    FileSystem.exists(Path.join(out_dir, "libcdylibffi.sklib")),
+    build.stderr,
+  )
+}
 
-  // 2. Dev-with-bins `skargo build --lib` on a `cdylib` + `[[bin]]` package
-  // (like `sql`).
+// `[lib] type = ["cdylib"]` package that also declares `[[bin]]` (like `sql`):
+// dev-mode `skargo build --lib` must compile only the `pic` `cdylib` subgraph
+// (once), without merging `__merged` or exporting an undeclared `.sklib`.
+@test
+fun test_cdylib_with_bin_lib_build_compiles_once(): void {
+  skargo = skargo_bin() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  root = Path.join(kManifestDir, "target", "it-cdylib-with-bin-lib");
+  _ = system(`rm -rf ${root}`);
+
+  _ = make_dep(root, "depapp", "DepApp", prelude);
   app_dir = Path.join(root, "app");
   write_file(
     Path.join(app_dir, "Skargo.toml"),
-    `[package]\nname = "cdylibapp"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\ndepapp = { path = "../depapp" }\n\n[dev-dependencies]\nsktest = { path = "${sktest}" }\n\n[[bin]]\nname = "appbin"\nmain = "CdylibApp.main"\n\n[lib]\ntype = ["cdylib"]\n`,
+    `[package]\nname = "cdylibapp"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\ndepapp = { path = "../depapp" }\n\n[[bin]]\nname = "appbin"\nmain = "CdylibApp.main"\n\n[lib]\ntype = ["cdylib"]\n`,
   );
   write_file(
     Path.join(app_dir, "src/lib.sk"),
     "module CdylibApp;\n@export(\"cdylib_app_val\")\nfun exported(): Int { DepApp.base() + 2 }\nuntracked fun main(): void { print_raw(exported().toString()) }\nmodule end;\n",
   );
-  write_file(
-    Path.join(app_dir, "tests/app_test.sk"),
-    "module alias T = SKTest;\nmodule CdylibAppTest;\n@test\nfun test_exported(): void { T.expectEq(CdylibApp.exported(), 42) }\nmodule end;\n",
-  );
 
-  app_lib_out = Path.join(root, "out-app-lib");
-  app_lib_build = run_skargo(
+  target_dir = Path.join(root, "target");
+  out_dir = Path.join(root, "out");
+  build = run_skargo(
     skargo,
     app_dir,
     Array[
       "build",
+      "--one-shot",
       "--lib",
       "--target-dir",
-      shared_target,
+      target_dir,
       "--out-dir",
-      app_lib_out,
+      out_dir,
     ],
   );
-  T.expectTrue(app_lib_build.success(), app_lib_build.stderr);
-  // Must compile only the pic cdylib subgraph (once), without __merged or sklib.
+  T.expectTrue(build.success(), build.stderr);
   T.expectEq(
-    count_lines_containing(
-      app_lib_build.stderr,
-      "Compiling: depapp v0.1.0 [lib]",
-    ),
+    count_lines_containing(build.stderr, "Compiling: depapp v0.1.0 [lib]"),
     1,
-    app_lib_build.stderr,
+    build.stderr,
+  );
+  T.expectEq(
+    count_lines_containing(build.stderr, "Compiling: cdylibapp v0.1.0 [lib]"),
+    1,
+    build.stderr,
   );
   T.expectEq(
     count_lines_containing(
-      app_lib_build.stderr,
-      "Compiling: cdylibapp v0.1.0 [lib]",
-    ),
-    1,
-    app_lib_build.stderr,
-  );
-  T.expectEq(
-    count_lines_containing(
-      app_lib_build.stderr,
+      build.stderr,
       "Compiling: cdylibapp v0.1.0 [cdylib]",
     ),
     1,
-    app_lib_build.stderr,
+    build.stderr,
   );
   T.expectEq(
     count_lines_containing(
-      app_lib_build.stderr,
+      build.stderr,
       "Compiling: cdylibapp v0.1.0 [__merged]",
     ),
     0,
-    app_lib_build.stderr,
+    build.stderr,
   );
   T.expectTrue(
-    FileSystem.exists(Path.join(app_lib_out, "libcdylibapp.so")),
-    app_lib_build.stderr,
+    FileSystem.exists(Path.join(out_dir, "libcdylibapp.so")),
+    build.stderr,
   );
   T.expectFalse(
-    FileSystem.exists(Path.join(app_lib_out, "libcdylibapp.sklib")),
-    app_lib_build.stderr,
-  );
+    FileSystem.exists(Path.join(out_dir, "libcdylibapp.sklib")),
+    build.stderr,
+  )
+}
 
-  // 3. `skargo check` (dev mode) on a `cdylib` + `[[bin]]` package.
+// `skargo check` in dev mode on a `cdylib` + `[[bin]]` package must compile
+// dependencies only once (for `cdylib`), skipping `__merged`'s static subgraph.
+@test
+fun test_cdylib_with_bin_check_compiles_once(): void {
+  skargo = skargo_bin() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  root = Path.join(kManifestDir, "target", "it-cdylib-check");
+  _ = system(`rm -rf ${root}`);
+
+  _ = make_dep(root, "depcheck", "DepCheck", prelude);
   check_dir = Path.join(root, "checkpkg");
   write_file(
     Path.join(check_dir, "Skargo.toml"),
@@ -217,23 +213,41 @@ fun test_cdylib_build_does_not_double_compile(): void {
     Path.join(check_dir, "src/lib.sk"),
     "module CdylibCheck;\nfun exported(): Int { DepCheck.base() + 2 }\nuntracked fun main(): void { print_raw(exported().toString()) }\nmodule end;\n",
   );
-  app_check = run_skargo(
+
+  target_dir = Path.join(root, "target");
+  check = run_skargo(
     skargo,
     check_dir,
-    Array["check", "--target-dir", shared_target],
+    Array["check", "--target-dir", target_dir],
   );
-  T.expectTrue(app_check.success(), app_check.stderr);
-  // Must compile depcheck only once (for cdylib), skipping __merged's static subgraph.
+  T.expectTrue(check.success(), check.stderr);
   T.expectEq(
-    count_lines_containing(
-      app_check.stderr,
-      "Compiling: depcheck v0.1.0 [lib]",
-    ),
+    count_lines_containing(check.stderr, "Compiling: depcheck v0.1.0 [lib]"),
     1,
-    app_check.stderr,
-  );
+    check.stderr,
+  )
+}
 
-  // 4. `skargo test` (dev mode) on a `cdylib` + `[[bin]]` package.
+// Static-subgraph scenarios on a `[lib] type = ["cdylib"]` + `[[bin]]` package
+// share one target dir so `std` (`static`) compiles once:
+// - dev-mode `skargo test` compiles dependencies once without building `cdylib`
+// - `skargo build --bin` builds and runs the binary
+// - a downstream package depending on the `cdylib` package links its internal `sklib`
+// - bare `[lib]` with omitted `type` still defaults to `["sklib"]`
+@test
+fun test_cdylib_test_bin_consumer_and_bare_lib(): void {
+  skargo = skargo_bin() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  sktest = Path.join(Path.dirname(kManifestDir), "sktest");
+  root = Path.join(kManifestDir, "target", "it-cdylib-static");
+  _ = system(`rm -rf ${root}`);
+
+  target_dir = Path.join(root, "target");
+  _ = make_dep(root, "deptest", "DepTest", prelude);
+
   test_dir = Path.join(root, "testpkg");
   write_file(
     Path.join(test_dir, "Skargo.toml"),
@@ -247,14 +261,14 @@ fun test_cdylib_build_does_not_double_compile(): void {
     Path.join(test_dir, "tests/test_pkg.sk"),
     "module alias T = SKTest;\nmodule CdylibTestSuite;\n@test\nfun test_exported(): void { T.expectEq(CdylibTest.exported(), 42) }\nmodule end;\n",
   );
+
   app_test = run_skargo(
     skargo,
     test_dir,
-    Array["test", "--target-dir", shared_target],
+    Array["test", "--one-shot", "--target-dir", target_dir],
   );
   T.expectTrue(app_test.success(), app_test.stderr + "\n" + app_test.stdout);
   T.expectTrue(app_test.stdout.contains("test_exported"), app_test.stdout);
-  // Must build only the merged static test binary without compiling cdylib (pic).
   T.expectEq(
     count_lines_containing(app_test.stderr, "Compiling: deptest v0.1.0 [lib]"),
     1,
@@ -269,77 +283,58 @@ fun test_cdylib_build_does_not_double_compile(): void {
     app_test.stderr,
   );
 
-  // 5. `skargo build --bin appbin` still works and runs.
+  // `skargo build --bin` still works and runs.
   app_bin = run_skargo(
     skargo,
-    app_dir,
-    Array["build", "--bin", "appbin", "--target-dir", shared_target],
+    test_dir,
+    Array[
+      "build",
+      "--one-shot",
+      "--bin",
+      "testbin",
+      "--target-dir",
+      target_dir,
+    ],
   );
   T.expectTrue(app_bin.success(), app_bin.stderr);
   run_app = System.popen{
-    args => Array[Path.join(shared_target, "host/dev/appbin")],
-    env => Map["SKARGO_BIN" => "appbin"],
+    args => Array[Path.join(target_dir, "host/dev/testbin")],
+    env => Map["SKARGO_BIN" => "testbin"],
   }.fromSuccess();
   T.expectTrue(run_app.success(), run_app.stderr);
   T.expectEq(run_app.stdout, "42");
 
-  // 6. Downstream package depending on `cdylibapp` still links its internal sklib.
+  // Downstream package depending on `cdylibtest` still links its internal sklib.
   consumer_dir = Path.join(root, "consumer");
   write_file(
     Path.join(consumer_dir, "Skargo.toml"),
-    `[package]\nname = "cdylibconsumer"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\ncdylibapp = { path = "../app" }\n\n[[bin]]\nname = "consumerbin"\nmain = "CdylibConsumer.main"\n`,
+    `[package]\nname = "cdylibconsumer"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\ncdylibtest = { path = "../testpkg" }\n\n[[bin]]\nname = "consumerbin"\nmain = "CdylibConsumer.main"\n`,
   );
   write_file(
     Path.join(consumer_dir, "src/lib.sk"),
-    "module CdylibConsumer;\nuntracked fun main(): void { print_raw(CdylibApp.exported().toString()) }\nmodule end;\n",
+    "module CdylibConsumer;\nuntracked fun main(): void { print_raw(CdylibTest.exported().toString()) }\nmodule end;\n",
   );
   consumer_build = run_skargo(
     skargo,
     consumer_dir,
-    Array["build", "--bin", "consumerbin", "--target-dir", shared_target],
+    Array[
+      "build",
+      "--one-shot",
+      "--bin",
+      "consumerbin",
+      "--target-dir",
+      target_dir,
+    ],
   );
   T.expectTrue(consumer_build.success(), consumer_build.stderr);
   run_consumer = System.popen{
-    args => Array[Path.join(shared_target, "host/dev/consumerbin")],
+    args => Array[Path.join(target_dir, "host/dev/consumerbin")],
     env => Map["SKARGO_BIN" => "consumerbin"],
   }.fromSuccess();
   T.expectTrue(run_consumer.success(), run_consumer.stderr);
   T.expectEq(run_consumer.stdout, "42");
 
-  // 7. Explicit `[lib] type = ["sklib", "cdylib"]` emits both artifacts.
-  both_dir = Path.join(root, "both");
-  write_file(
-    Path.join(both_dir, "Skargo.toml"),
-    `[package]\nname = "cdylibboth"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\ndepffi = { path = "../depffi" }\n\n[lib]\ntype = ["sklib", "cdylib"]\n`,
-  );
-  write_file(
-    Path.join(both_dir, "src/lib.sk"),
-    "module CdylibBoth;\n@export(\"cdylib_both_val\")\nfun exported(): Int { DepFfi.base() + 3 }\nmodule end;\n",
-  );
-  both_out = Path.join(root, "out-both");
-  both_build = run_skargo(
-    skargo,
-    both_dir,
-    Array[
-      "build",
-      "--lib",
-      "--target-dir",
-      shared_target,
-      "--out-dir",
-      both_out,
-    ],
-  );
-  T.expectTrue(both_build.success(), both_build.stderr);
-  T.expectTrue(
-    FileSystem.exists(Path.join(both_out, "libcdylibboth.so")),
-    both_build.stderr,
-  );
-  T.expectTrue(
-    FileSystem.exists(Path.join(both_out, "libcdylibboth.sklib")),
-    both_build.stderr,
-  );
-
-  // 8. Bare `[lib]` with omitted `type` still defaults to `["sklib"]`.
+  // Bare `[lib]` with omitted `type` still defaults to `["sklib"]`.
   bare_dir = Path.join(root, "bare");
   write_file(
     Path.join(bare_dir, "Skargo.toml"),
@@ -355,9 +350,10 @@ fun test_cdylib_build_does_not_double_compile(): void {
     bare_dir,
     Array[
       "build",
+      "--one-shot",
       "--lib",
       "--target-dir",
-      shared_target,
+      target_dir,
       "--out-dir",
       bare_out,
     ],
@@ -366,6 +362,53 @@ fun test_cdylib_build_does_not_double_compile(): void {
   T.expectTrue(
     FileSystem.exists(Path.join(bare_out, "libbarelib.sklib")),
     bare_build.stderr,
+  )
+}
+
+// Explicit `[lib] type = ["sklib", "cdylib"]` emits both artifacts.
+@test
+fun test_explicit_sklib_and_cdylib_emits_both(): void {
+  skargo = skargo_bin() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  root = Path.join(kManifestDir, "target", "it-cdylib-both");
+  _ = system(`rm -rf ${root}`);
+
+  both_dir = Path.join(root, "both");
+  write_file(
+    Path.join(both_dir, "Skargo.toml"),
+    `[package]\nname = "cdylibboth"\nversion = "0.1.0"\n\n[dependencies]\nstd = { path = "${prelude}" }\n\n[lib]\ntype = ["sklib", "cdylib"]\n`,
+  );
+  write_file(
+    Path.join(both_dir, "src/lib.sk"),
+    "module CdylibBoth;\n@export(\"cdylib_both_val\")\nfun exported(): Int { 43 }\nmodule end;\n",
+  );
+
+  target_dir = Path.join(root, "target");
+  out_dir = Path.join(root, "out");
+  build = run_skargo(
+    skargo,
+    both_dir,
+    Array[
+      "build",
+      "--one-shot",
+      "--lib",
+      "--target-dir",
+      target_dir,
+      "--out-dir",
+      out_dir,
+    ],
+  );
+  T.expectTrue(build.success(), build.stderr);
+  T.expectTrue(
+    FileSystem.exists(Path.join(out_dir, "libcdylibboth.so")),
+    build.stderr,
+  );
+  T.expectTrue(
+    FileSystem.exists(Path.join(out_dir, "libcdylibboth.sklib")),
+    build.stderr,
   )
 }
 
