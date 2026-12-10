@@ -257,10 +257,10 @@ fun main(): void {
   };
   if (
     (results.getBool("local-gc") || lastGCArg == Some("--gc")) &&
-    (oneShot || !results.getBool("incremental-backend"))
+    !results.getBool("incremental-backend")
   ) {
     print_error(
-      "--gc / --local-gc requires the reactive incremental backend and cannot be combined with --one-shot or --no-incremental-backend\n",
+      "--gc / --local-gc requires the reactive backend and cannot be combined with --no-incremental-backend\n",
     );
     skipExit(2)
   };
@@ -292,7 +292,7 @@ fun main(): void {
 
   batchManifest = results.maybeGetString("batch");
 
-  if (oneShot) {
+  if (oneShot && !config.incrementalBackend) {
     ReleaseBuild.run(config, debugSKStore);
     return void
   };

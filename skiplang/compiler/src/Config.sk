@@ -87,6 +87,8 @@ class Config{
   // Use the reactive incremental backend (src/reactive/) when true, or the
   // sequential backend when --no-incremental-backend is passed.
   incrementalBackend: Bool = true,
+  // Run without persistent state.db via one-shot SKStore Context.
+  oneShot: Bool = false,
   // Always false: the legacy incremental specializer mode was replaced by the
   // reactive backend. Kept as a field so legacy backend code remains intact.
   incrementalSpecialization: Bool = false,
@@ -250,7 +252,7 @@ class Config{
     stopAfterSpecialization = results.getBool("stop-after-specialization");
     incrementalBackend = results.getBool("incremental-backend");
     oneShot = results.getBool("one-shot") && !check;
-    localGC = incrementalBackend && !oneShot && results.getBool("gc");
+    localGC = incrementalBackend && results.getBool("gc");
 
     exportAs = mutable UnorderedMap[];
     for (f in exportedAsFunctions) {
@@ -360,6 +362,7 @@ class Config{
       no_link,
       stopAfterSpecialization,
       incrementalBackend,
+      oneShot,
       splitSupportModule => results.getBool("split-support-module"),
       codegenUnits,
       stackAlign,
