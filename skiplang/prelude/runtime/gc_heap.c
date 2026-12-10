@@ -1483,6 +1483,48 @@ static void sk_gc_recycle_or_free_block(sk_gc_block_t* blk) {
   g_gc_heap.freed_blocks++;
 }
 
+static void sk_gc_maybe_shrink_block_set(void) {
+  if (g_gc_heap.block_set_cap > 256 &&
+      g_gc_heap.block_set_len * 8 < g_gc_heap.block_set_cap) {
+    size_t target = 256;
+    while (target * 7 < (g_gc_heap.block_set_len + 1) * 10) target *= 2;
+    sk_gc_block_set_rebuild(target);
+  }
+}
+
+static void sk_gc_trim_empty_blocks(void) {
+#ifdef SKIP64
+  size_t keep_empty = g_gc_heap.nursery_budget / SK_GC_BLOCK_SIZE;
+  if (keep_empty < 64) keep_empty = 64;
+  if (keep_empty > 1024) keep_empty = 1024;
+  if (g_gc_heap.stress_mode) keep_empty = 4;
+#else
+  size_t keep_empty = 4;
+#endif
+  while (g_gc_heap.empty_block_count > keep_empty &&
+         g_gc_heap.empty_blocks != NULL) {
+    sk_gc_block_t* eb = g_gc_heap.empty_blocks;
+    g_gc_heap.empty_blocks = eb->next;
+    g_gc_heap.empty_block_count--;
+    sk_gc_free_block_os(eb);
+  }
+}
+
+static size_t sk_gc_compute_major_threshold(size_t live_bytes) {
+  size_t half_live = live_bytes / 2;
+  size_t next_thresh = (g_gc_heap.major_ratio_num > 0 &&
+                        half_live > SIZE_MAX / g_gc_heap.major_ratio_num)
+                           ? SIZE_MAX
+                           : half_live * g_gc_heap.major_ratio_num;
+  if (g_gc_heap.major_max_gap > 0 && next_thresh > g_gc_heap.major_max_gap) {
+    next_thresh = g_gc_heap.major_max_gap;
+  }
+  if (next_thresh < g_gc_heap.major_min_threshold) {
+    next_thresh = g_gc_heap.major_min_threshold;
+  }
+  return next_thresh;
+}
+
 /*****************************************************************************/
 /* Debug write-barrier verifier (`SK_GC_VERIFY_WB=1`, native 64-bit). */
 /*****************************************************************************/
@@ -2942,12 +2984,7 @@ static void sk_gc_collect_major_internal(void) {
     }
   }
   // Shrink block_set if heap shrank dramatically.
-  if (g_gc_heap.block_set_cap > 256 &&
-      g_gc_heap.block_set_len * 8 < g_gc_heap.block_set_cap) {
-    size_t target = 256;
-    while (target * 7 < (g_gc_heap.block_set_len + 1) * 10) target *= 2;
-    sk_gc_block_set_rebuild(target);
-  }
+  sk_gc_maybe_shrink_block_set();
 
   // 4. Sweep all large objects and promote survivors to OLD.
   int large_changed = 0;
@@ -2991,21 +3028,7 @@ static void sk_gc_collect_major_internal(void) {
   // Trim empty block cache on major GC so RSS returns promptly after peaks
   // while keeping enough cached blocks to serve the next nursery without
   // syscall/page-fault churn.
-#ifdef SKIP64
-  size_t keep_empty = g_gc_heap.nursery_budget / SK_GC_BLOCK_SIZE;
-  if (keep_empty < 64) keep_empty = 64;
-  if (keep_empty > 1024) keep_empty = 1024;
-  if (g_gc_heap.stress_mode) keep_empty = 4;
-#else
-  size_t keep_empty = 4;
-#endif
-  while (g_gc_heap.empty_block_count > keep_empty &&
-         g_gc_heap.empty_blocks != NULL) {
-    sk_gc_block_t* eb = g_gc_heap.empty_blocks;
-    g_gc_heap.empty_blocks = eb->next;
-    g_gc_heap.empty_block_count--;
-    sk_gc_free_block_os(eb);
-  }
+  sk_gc_trim_empty_blocks();
 
   sk_gc_remset_clear();
 #ifdef SKIP32
@@ -3017,18 +3040,7 @@ static void sk_gc_collect_major_internal(void) {
   g_gc_heap.young_bytes = 0;
   g_gc_heap.old_bytes_since_major = 0;
   g_gc_heap.old_live_bytes = live_bytes;
-  size_t half_live = live_bytes / 2;
-  size_t next_thresh = (g_gc_heap.major_ratio_num > 0 &&
-                        half_live > SIZE_MAX / g_gc_heap.major_ratio_num)
-                           ? SIZE_MAX
-                           : half_live * g_gc_heap.major_ratio_num;
-  if (g_gc_heap.major_max_gap > 0 && next_thresh > g_gc_heap.major_max_gap) {
-    next_thresh = g_gc_heap.major_max_gap;
-  }
-  if (next_thresh < g_gc_heap.major_min_threshold) {
-    next_thresh = g_gc_heap.major_min_threshold;
-  }
-  g_gc_heap.major_threshold = next_thresh;
+  g_gc_heap.major_threshold = sk_gc_compute_major_threshold(live_bytes);
 #ifdef SKIP64
   if (live_bytes > g_gc_heap.peak_live_bytes) {
     g_gc_heap.peak_live_bytes = live_bytes;
@@ -3607,47 +3619,17 @@ static void sk_gc_region_free_detached(sk_gc_region_t* reg) {
   // above the threshold set by the last major GC (otherwise newly evacuated
   // bytes added to old_live_bytes would chase major_threshold upward forever).
   if (freed_old_bytes > 0) {
-    size_t half_live = g_gc_heap.old_live_bytes / 2;
-    size_t next_thresh = (g_gc_heap.major_ratio_num > 0 &&
-                          half_live > SIZE_MAX / g_gc_heap.major_ratio_num)
-                             ? SIZE_MAX
-                             : half_live * g_gc_heap.major_ratio_num;
-    if (g_gc_heap.major_max_gap > 0 && next_thresh > g_gc_heap.major_max_gap) {
-      next_thresh = g_gc_heap.major_max_gap;
-    }
-    if (next_thresh < g_gc_heap.major_min_threshold) {
-      next_thresh = g_gc_heap.major_min_threshold;
-    }
+    size_t next_thresh =
+        sk_gc_compute_major_threshold(g_gc_heap.old_live_bytes);
     if (next_thresh < g_gc_heap.major_threshold) {
       g_gc_heap.major_threshold = next_thresh;
     }
   }
 
-  if (g_gc_heap.block_set_cap > 256 &&
-      g_gc_heap.block_set_len * 8 < g_gc_heap.block_set_cap) {
-    size_t target = 256;
-    while (target * 7 < (g_gc_heap.block_set_len + 1) * 10) target *= 2;
-    sk_gc_block_set_rebuild(target);
-  }
+  sk_gc_maybe_shrink_block_set();
   // Trim excess empty blocks back to nursery cache so OS/Wasm memory returns
   // promptly.
-  {
-#ifdef SKIP64
-    size_t keep_empty = g_gc_heap.nursery_budget / SK_GC_BLOCK_SIZE;
-    if (keep_empty < 64) keep_empty = 64;
-    if (keep_empty > 1024) keep_empty = 1024;
-    if (g_gc_heap.stress_mode) keep_empty = 4;
-#else
-    size_t keep_empty = 4;
-#endif
-    while (g_gc_heap.empty_block_count > keep_empty &&
-           g_gc_heap.empty_blocks != NULL) {
-      sk_gc_block_t* eb = g_gc_heap.empty_blocks;
-      g_gc_heap.empty_blocks = eb->next;
-      g_gc_heap.empty_block_count--;
-      sk_gc_free_block_os(eb);
-    }
-  }
+  sk_gc_trim_empty_blocks();
 }
 
 static void sk_gc_region_merge_into(sk_gc_region_t* src, sk_gc_region_t* dst) {
