@@ -707,6 +707,71 @@ static void test_worker_transfer_stress_wb_verify(void) {
   SKIP_gc_clear_pins();
 }
 
+// 14. sk_gc_copy_forward_obj must reject objects whose rounded `alloc_sz`
+//     extends past the 64 KiB block end (so sk_gc_copy_obj_bytes never
+//     overreads) and must preserve exact payload bytes across all small/medium
+//     sizes (0..80 B).
+static void test_copy_forward_bounds_and_sizes(void) {
+  SKIP_gc_enable();
+  g_gc_heap.min_nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.fixed_nursery = 1;
+
+  // Allocate an OLD holder node first (promoted via minor GC).
+  test_node_t* holder = alloc_node(NULL, NULL, 0);
+  SKIP_gc_pin(holder);
+  SKIP_gc_collect_minor();
+
+  // Verify small/medium byte arrays across all sizes 0..80 survive evacuation
+  // with byte-for-byte identical contents.
+  test_node_t* list = NULL;
+  for (size_t len = 0; len <= 80; len++) {
+    size_t total = offsetof(sk_array_t, data) + len;
+    char* mem = SKIP_gc_alloc_noscan(total);
+    sk_array_t* arr = (sk_array_t*)mem;
+    arr->length = (uint32_t)len;
+    arr->vtable = u8_arr_vtable;
+    for (size_t j = 0; j < len; j++) {
+      arr->data[j] = (char)((len * 31 + j * 7 + 1) & 0xFF);
+    }
+    list = alloc_node(arr->data, list, (int64_t)len);
+  }
+  holder->a = list;
+  SKIP_gc_write_barrier(holder, list);
+  list = NULL;
+  SKIP_gc_collect_minor();
+
+  test_node_t* cur = (test_node_t*)holder->a;
+  for (int len = 80; len >= 0; len--) {
+    assert(cur != NULL && cur->val == len);
+    char* data = (char*)cur->a;
+    assert(skip_array_len(data) == (uint32_t)len);
+    for (int j = 0; j < len; j++) {
+      assert((uint8_t)data[j] == (uint8_t)((len * 31 + j * 7 + 1) & 0xFF));
+    }
+    cur = (test_node_t*)cur->b;
+  }
+  assert(cur == NULL);
+
+  // Craft a misaligned string 28 bytes before the end of a fresh block with
+  // total_bytes = 26 (fits) but rounded alloc_sz = 32 (would overread 4 bytes
+  // past block end). sk_gc_copy_forward_obj must reject it without copying.
+  sk_gc_block_t* blk = sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
+  uintptr_t base = (uintptr_t)blk;
+  char* mem = (char*)(base + SK_GC_BLOCK_SIZE - 28);
+  sk_string_t* s = (sk_string_t*)mem;
+  s->size = 17;  // total_bytes = 8 + 17 + 1 = 26, alloc_sz = 32 > 28
+  s->hash = 0x80000002u;
+  sk_gc_mark_stack_t scan_q = {NULL, 0, 0};
+  sk_gc_mark_stack_init(&scan_q, 16);
+  size_t out_sz = 999;
+  char* res = sk_gc_copy_forward_obj(&scan_q, s->data, base,
+                                     &g_gc_heap.region_stack[0], &out_sz);
+  assert(res == s->data && out_sz == 0);
+  sk_gc_mark_stack_free(&scan_q);
+  SKIP_gc_clear_pins();
+}
+
 static void run_isolated(const char* name, void (*fn)(void)) {
   fflush(stdout);
   fflush(stderr);
@@ -745,6 +810,8 @@ int main(void) {
                test_worker_detach_clears_stack_top_and_reuse);
   run_isolated("test_worker_transfer_stress_wb_verify",
                test_worker_transfer_stress_wb_verify);
-  printf("GC native edge-case checks: OK (13 cases)\n");
+  run_isolated("test_copy_forward_bounds_and_sizes",
+               test_copy_forward_bounds_and_sizes);
+  printf("GC native edge-case checks: OK (14 cases)\n");
   return 0;
 }

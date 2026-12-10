@@ -575,3 +575,22 @@ int test_w11_string_alloc_overflow(void) {
   (void)sk_string_alloc(0xFFFFFFF7u);
   return 1;
 }
+
+// W12: sk_gc_copy_forward_obj must reject a 32-bit-wrapping string size
+//      (0xFFFFFFF7u => header + size + 1 wraps to 0) instead of clamping to
+//      SK_GC_MIN_ALLOC and copying past the bounds check.
+int test_w12_copy_forward_size_wrap(void) {
+  init_wasm_heap(4 * 1024 * 1024);
+  SKIP_gc_enable();
+  sk_gc_block_t* blk = sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
+  uintptr_t base = (uintptr_t)blk;
+  sk_string_t* s = (sk_string_t*)(base + SK_GC_DATA_START);
+  s->size = 0xFFFFFFF7u;
+  s->hash = 0x80000002u;
+  sk_gc_mark_stack_t scan_q = {NULL, 0, 0};
+  sk_gc_mark_stack_init(&scan_q, 16);
+  size_t out_sz = 999;
+  char* res = sk_gc_copy_forward_obj(&scan_q, s->data, base,
+                                     &g_gc_heap.region_stack[0], &out_sz);
+  return (res == s->data && out_sz == 0) ? 0 : 1;
+}

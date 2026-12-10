@@ -2351,6 +2351,9 @@ static inline char* sk_gc_evac_alloc_reg(size_t alloc_sz, uint8_t kind,
   return sk_gc_evac_alloc_reg_slow(alloc_sz, kind, reg, out_blk);
 }
 
+_Static_assert(SK_GC_MIN_ALLOC >= 24 && (SK_GC_MIN_ALLOC % 8) == 0,
+               "sk_gc_copy_obj_bytes requires 8-byte-aligned alloc_sz >= 24");
+
 // Fast inline copy for 8-byte aligned GC objects (`alloc_sz` is a multiple of
 // 8, `>= 24`, and fits within both `src` and `dst` blocks). Avoids a libc
 // `memcpy` call and caller-saved register spills for the ~90% of objects
@@ -2408,14 +2411,20 @@ static inline char* sk_gc_copy_forward_obj(sk_gc_mark_stack_t* scan_q,
     if (s->size == (uint32_t)-1) {
       return *(char**)obj;
     }
-    size_t total_bytes = sk_string_header_size + (size_t)s->size + 1;
-    if (total_bytes < SK_GC_MIN_ALLOC) total_bytes = SK_GC_MIN_ALLOC;
-    char* mem = obj - sk_string_header_size;
-    if ((uintptr_t)mem < base + SK_GC_DATA_START ||
-        (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
+    size_t slen = (size_t)s->size;
+    if (__builtin_expect(slen > SK_GC_BLOCK_SIZE - SK_GC_DATA_START -
+                                    sk_string_header_size - 1,
+                         0)) {
       return obj;
     }
+    size_t total_bytes = sk_string_header_size + slen + 1;
+    if (total_bytes < SK_GC_MIN_ALLOC) total_bytes = SK_GC_MIN_ALLOC;
     size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
+    char* mem = obj - sk_string_header_size;
+    if ((uintptr_t)mem < base + SK_GC_DATA_START ||
+        (uintptr_t)mem + alloc_sz > base + SK_GC_BLOCK_SIZE) {
+      return obj;
+    }
     sk_gc_block_t* dst_blk = NULL;
     char* new_mem =
         sk_gc_evac_alloc_reg(alloc_sz, SK_GC_KIND_NOSCAN, dst_reg, &dst_blk);
@@ -2436,21 +2445,32 @@ static inline char* sk_gc_copy_forward_obj(sk_gc_mark_stack_t* scan_q,
   size_t total_bytes;
   if (__builtin_expect(!is_arr, 1)) {
     left = offsetof(sk_class_inst_t, data);
+    if (__builtin_expect((size_t)ty->m_userByteSize >
+                             SK_GC_BLOCK_SIZE - SK_GC_DATA_START - left,
+                         0)) {
+      return obj;
+    }
     total_bytes = left + (size_t)ty->m_userByteSize;
   } else {
     left = offsetof(sk_array_t, data);
-    total_bytes = left + (size_t)ty->m_userByteSize * skip_array_len(obj);
+    size_t elem_sz = (size_t)ty->m_userByteSize;
+    size_t len = (size_t)skip_array_len(obj);
+    size_t max_payload = SK_GC_BLOCK_SIZE - SK_GC_DATA_START - left;
+    if (__builtin_expect(elem_sz > 0 && len > max_payload / elem_sz, 0)) {
+      return obj;
+    }
+    total_bytes = left + elem_sz * len;
   }
   if (total_bytes < SK_GC_MIN_ALLOC) total_bytes = SK_GC_MIN_ALLOC;
+  size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
   char* mem = obj - left;
   if ((uintptr_t)mem < base + SK_GC_DATA_START ||
-      (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
+      (uintptr_t)mem + alloc_sz > base + SK_GC_BLOCK_SIZE) {
     return obj;
   }
 #ifdef SKIP64
   sk_gc_record_vtable(tag, is_arr);
 #endif
-  size_t alloc_sz = (total_bytes + 7) & ~(size_t)7;
   uint8_t dst_kind =
       ((ty->m_refsHintMask & 1) != 0) ? SK_GC_KIND_SCAN : SK_GC_KIND_NOSCAN;
   sk_gc_block_t* dst_blk = NULL;
