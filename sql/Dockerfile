@@ -1,4 +1,11 @@
-FROM skiplabs/skip AS base
+# Default to skiplabs/skip so standalone `docker build -f sql/Dockerfile .`
+# works without bake. docker-bake.hcl sets SKIP_BASE_IMAGE=skiplabs/skip-base
+# and overrides the skiplang-toolchain context with target:skiplang-toolchain
+# so the heavy Java/Bun/Playwright/Gradle layer sits BELOW the small
+# COPY --link toolchain layers and stays cached across prelude/bootstrap edits.
+ARG SKIP_BASE_IMAGE=skiplabs/skip
+
+FROM ${SKIP_BASE_IMAGE} AS tools
 
 ARG TARGETARCH
 
@@ -35,6 +42,21 @@ RUN --mount=type=cache,id=apt-cache-$TARGETARCH,target=/var/cache/apt,sharing=lo
     touch /root/.sdkman/bin/sdkman-init.sh
 
 ENV JAVA_HOME=/usr/lib/jvm/temurin-21-jdk-${TARGETARCH}
+
+# Empty /usr/bin and /usr/lib fallback for standalone builds (where tools
+# already inherits the toolchain from skiplabs/skip); docker-bake.hcl
+# overrides the `skiplang-toolchain` context with `target:skiplang-toolchain`
+# without fetching skiplabs/skiplang metadata.
+FROM tools AS skiplang-toolchain-fallback
+RUN mkdir -p /empty/usr/bin /empty/usr/lib
+
+FROM scratch AS skiplang-toolchain
+COPY --from=skiplang-toolchain-fallback /empty/ /
+
+FROM tools AS base
+
+COPY --link --from=skiplang-toolchain /usr/bin/ /usr/bin/
+COPY --link --from=skiplang-toolchain /usr/lib/ /usr/lib/
 
 FROM base AS skdb
 

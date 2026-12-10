@@ -270,7 +270,11 @@ fi
 
 # Pass STAGE build arg to targets using the root Dockerfile
 if [[ -n "${STAGE:-}" ]]; then
-    BAKE_ARGS+=(--set "skiplang.args.STAGE=$STAGE" --set "skip.args.STAGE=$STAGE")
+    BAKE_ARGS+=(
+        --set "skiplang.args.STAGE=$STAGE"
+        --set "skip.args.STAGE=$STAGE"
+        --set "skiplang-toolchain.args.STAGE=$STAGE"
+    )
 fi
 
 # Forward SKIP_CAPACITY to targets that invoke the Skip toolchain at build
@@ -280,6 +284,8 @@ if [[ -n "${SKIP_CAPACITY:-}" ]]; then
     BAKE_ARGS+=(
         --set "skiplang.args.SKIP_CAPACITY=$SKIP_CAPACITY"
         --set "skip.args.SKIP_CAPACITY=$SKIP_CAPACITY"
+        --set "skip-base.args.SKIP_CAPACITY=$SKIP_CAPACITY"
+        --set "skiplang-toolchain.args.SKIP_CAPACITY=$SKIP_CAPACITY"
         --set "skiplang-bin-builder.args.SKIP_CAPACITY=$SKIP_CAPACITY"
         --set "skipruntime.args.SKIP_CAPACITY=$SKIP_CAPACITY"
     )

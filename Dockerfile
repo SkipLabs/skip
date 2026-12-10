@@ -57,13 +57,24 @@ RUN touch build/*.o && make STAGE=1
 
 FROM bootstrap-${STAGE} AS bootstrap
 
-FROM skiplang-base AS skiplang
+FROM scratch AS skiplang-toolchain
 
 ARG STAGE=0
-COPY --link --from=bootstrap /work/compiler/stage${STAGE}/bin/ /usr/bin/
-COPY --link --from=bootstrap /work/compiler/stage${STAGE}/lib/ /usr/lib/
+COPY --from=bootstrap /work/compiler/stage${STAGE}/bin/ /usr/bin/
+COPY --from=bootstrap /work/compiler/stage${STAGE}/lib/ /usr/lib/
 
-FROM skiplang AS skip
+FROM skiplang-base AS skiplang
+
+COPY --link --from=skiplang-toolchain /usr/bin/ /usr/bin/
+COPY --link --from=skiplang-toolchain /usr/lib/ /usr/lib/
+
+# Install skip's Node/Docker/Python tooling on skiplang-base (before copying
+# the frequently-changing stage0 binaries) so this layer builds in parallel
+# with bootstrap, stays cached across prelude/bootstrap edits, and is never
+# re-pushed to Docker Hub or re-pulled by CI when only the toolchain changes.
+FROM skiplang-base AS skip-base
+
+ARG TARGETARCH
 
 RUN --mount=type=bind,source=./bin/apt-install.sh,target=/tmp/apt-install.sh \
     --mount=type=bind,source=./requirements-dev.txt,target=/tmp/requirements-dev.txt \
@@ -72,3 +83,8 @@ RUN --mount=type=bind,source=./bin/apt-install.sh,target=/tmp/apt-install.sh \
     --mount=type=cache,target=/root/.npm,sharing=locked \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     /tmp/apt-install.sh skipruntime-deps other-CI-tools other-dev-tools
+
+FROM skip-base AS skip
+
+COPY --link --from=skiplang-toolchain /usr/bin/ /usr/bin/
+COPY --link --from=skiplang-toolchain /usr/lib/ /usr/lib/

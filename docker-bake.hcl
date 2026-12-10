@@ -70,6 +70,22 @@ target "stage0-objs" {
   target     = "stage0-objs-export"
 }
 
+# Compiled stage0 toolchain binaries and libraries only (scratch stage),
+# copied on top of skiplang-base, skip-base, and skdb-base via COPY --link
+# so heavy apt/npm/Java/Playwright layers stay below and remain cached across
+# prelude/bootstrap changes.
+target "skiplang-toolchain" {
+  dockerfile = "Dockerfile"
+  target     = "skiplang-toolchain"
+  contexts   = { "stage0-objs" = "target:stage0-objs" }
+}
+
+# Root Dockerfile — Node/Docker/Python tools layer without the stage0 binaries.
+target "skip-base" {
+  dockerfile = "Dockerfile"
+  target     = "skip-base"
+}
+
 # Root Dockerfile — skiplang target (compiler only)
 target "skiplang" {
   dockerfile = "Dockerfile"
@@ -84,27 +100,38 @@ target "skiplang-bin-builder" {
   tags       = ["skiplabs/skiplang-bin-builder:latest"]
 }
 
-# Root Dockerfile — full build (extends skiplang stage)
+# Root Dockerfile — full build (skip-base + COPY --link skiplang-toolchain)
 target "skip" {
   dockerfile = "Dockerfile"
+  target     = "skip"
   tags       = ["skiplabs/skip:latest"]
   contexts   = { "stage0-objs" = "target:stage0-objs" }
 }
 
-# sql/Dockerfile — base target (tools only, no source)
-# Depends on skip: "FROM skiplabs/skip" is intercepted by the named context.
+# sql/Dockerfile — base target (tools only, no source).
+# Built on skip-base (without stage0 binaries) with skiplang-toolchain copied
+# on top via COPY --link so the ~600 MB Java/Bun/Playwright/Gradle layer builds
+# in parallel with bootstrap and stays cached across toolchain rebuilds.
 target "skdb-base" {
   dockerfile = "sql/Dockerfile"
   target     = "base"
   tags       = ["skiplabs/skdb-base:latest"]
-  contexts   = { "skiplabs/skip" = "target:skip" }
+  args       = { SKIP_BASE_IMAGE = "skiplabs/skip-base" }
+  contexts = {
+    "skiplabs/skip-base" = "target:skip-base"
+    "skiplang-toolchain" = "target:skiplang-toolchain"
+  }
 }
 
 # sql/Dockerfile — full build (extends base, compiles skdb)
 target "skdb" {
   dockerfile = "sql/Dockerfile"
   tags       = ["skiplabs/skdb:latest"]
-  contexts   = { "skiplabs/skip" = "target:skip" }
+  args       = { SKIP_BASE_IMAGE = "skiplabs/skip-base" }
+  contexts = {
+    "skiplabs/skip-base" = "target:skip-base"
+    "skiplang-toolchain" = "target:skiplang-toolchain"
+  }
 }
 
 # Standalone Gradle build — not published, local/prod only
