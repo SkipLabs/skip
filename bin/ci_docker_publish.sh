@@ -26,14 +26,14 @@ cmd_build_arch() {
   # disagree with docker-bake.hcl about what we publish.
   bake_plan=$(docker buildx bake -f docker-bake.hcl --print ci)
   expected=$(jq '.group.ci.targets | length' <<< "$bake_plan")
-  mapfile -t tag_sets < <(
+  mapfile -t target_repos < <(
     jq -r '.group.ci.targets[] as $t
            | .target[$t].tags[0]
            | sub(":.*$"; "")
-           | "\($t).tags=docker.io/\(.)"' <<< "$bake_plan"
+           | "\($t)\t\(.)"' <<< "$bake_plan"
   )
-  if [ "${#tag_sets[@]}" -ne "$expected" ] || [ "$expected" -eq 0 ]; then
-    echo "ERROR: resolved ${#tag_sets[@]} tag override(s), expected $expected" >&2
+  if [ "${#target_repos[@]}" -ne "$expected" ] || [ "$expected" -eq 0 ]; then
+    echo "ERROR: resolved ${#target_repos[@]} target repo(s), expected $expected" >&2
     exit 1
   fi
 
@@ -43,16 +43,83 @@ cmd_build_arch() {
   local bake_args=(
     -f ./docker-bake.hcl
     --pull
-    --provenance=mode=max
-    --sbom=true
     --metadata-file "$raw_meta"
     --set "*.platform=$platform"
     --set "*.output=type=image,push-by-digest=true,name-canonical=true,push=true"
   )
-  local s
-  for s in "${tag_sets[@]}"; do
-    bake_args+=(--set "$s")
+
+  # Scope attestations and inline registry cache to the pushed targets only:
+  # - Per-target attestations prevent BuildKit from running syft SBOM scans
+  #   on internal cacheonly helper targets (stage0-objs, skip-base,
+  #   skiplang-toolchain, skdb-builder).
+  # - Inline cache embeds cache metadata directly into each pushed image
+  #   config (no extra Docker Hub tags) so both GHA and Buildkite reuse
+  #   unchanged base/tool layers from :latest.
+  local entry t repo
+  for entry in "${target_repos[@]}"; do
+    IFS=$'\t' read -r t repo <<< "$entry"
+    bake_args+=(
+      --set "$t.tags=docker.io/$repo"
+      --set "$t.attest=type=provenance,mode=max"
+      --set "$t.attest=type=sbom"
+      --set "$t.cache-from=type=registry,ref=docker.io/$repo:latest"
+      --set "$t.cache-to=type=inline"
+    )
   done
+
+  # Seed internal cacheonly helper targets from the published :latest images
+  # whose final layers contain their base stages.
+  local -A helper_registry_cache=(
+    [stage0-objs]="skiplabs/skiplang-bin-builder"
+    [skip-base]="skiplabs/skip"
+    [skiplang-toolchain]="skiplabs/skiplang"
+    [skdb-builder]="skiplabs/skiplang"
+  )
+  for t in "${!helper_registry_cache[@]}"; do
+    if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
+      bake_args+=(
+        --set "$t.cache-from=type=registry,ref=docker.io/${helper_registry_cache[$t]}:latest"
+      )
+    fi
+  done
+
+  # On GitHub Actions (when the Actions cache runtime env vars are exposed),
+  # also cache expensive intermediate builder stages (stage0-objs, C runtime
+  # archives, skdb-builder, Gradle deps/jar) in per-target GHA cache scopes.
+  # Deliberately skip GHA cache-to for skip-base, skip, and skdb-base: their
+  # large (~705 MB) tool layers are already cached via type=inline on Docker
+  # Hub :latest, keeping GHA cache usage well within the 10 GiB repo quota.
+  if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] &&
+     { [ -n "${ACTIONS_RESULTS_URL:-}" ] || [ -n "${ACTIONS_CACHE_URL:-}" ]; }; then
+    local gha_prefix="docker-publish-${arch}"
+    local -A gha_cache_to=(
+      [skiplang-bin-builder]="${gha_prefix}-skiplang-bin-builder"
+      [skiplang]="${gha_prefix}-skiplang"
+      [skdb-builder]="${gha_prefix}-skdb-builder"
+      [skdb-dev-server]="${gha_prefix}-skdb-dev-server"
+    )
+    local -A gha_cache_from=(
+      [skiplang-bin-builder]="${gha_prefix}-skiplang-bin-builder"
+      [stage0-objs]="${gha_prefix}-skiplang-bin-builder"
+      [skiplang]="${gha_prefix}-skiplang"
+      [skiplang-toolchain]="${gha_prefix}-skiplang"
+      [skip]="${gha_prefix}-skiplang"
+      [skdb-builder]="${gha_prefix}-skdb-builder"
+      [skdb-dev-server]="${gha_prefix}-skdb-dev-server"
+    )
+    for t in "${!gha_cache_from[@]}"; do
+      if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
+        bake_args+=(--set "$t.cache-from=type=gha,scope=${gha_cache_from[$t]}")
+      fi
+    done
+    for t in "${!gha_cache_to[@]}"; do
+      if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
+        bake_args+=(
+          --set "$t.cache-to=type=gha,mode=max,scope=${gha_cache_to[$t]},ignore-error=true"
+        )
+      fi
+    done
+  fi
 
   docker buildx bake "${bake_args[@]}" ci
 

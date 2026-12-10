@@ -80,18 +80,29 @@ jobs:
           # submodules checked out above nor .dockerignore.
           source: .
           files: ./docker-bake.hcl
-          # skdb only; its skip dependency builds as a cacheonly link and is
+          # skdb only; its helper dependencies build as cacheonly links and are
           # never pushed.
           targets: skdb
           pull: true
-          # Matches bin/docker_build.sh. mode=max records build args: do not
-          # pass secrets as build args.
-          provenance: mode=max
-          sbom: true
+          # Matches bin/ci_docker_publish.sh: scope attestations to skdb (not
+          # cacheonly helpers) and reuse cached layers from :latest + GHA cache.
           set: |
             *.platform=${{ matrix.platform }}
             *.output=type=image,push-by-digest=true,name-canonical=true,push=true
             skdb.tags=docker.io/${{ env.IMAGE }}
+            skdb.attest=type=provenance,mode=max
+            skdb.attest=type=sbom
+            skdb.cache-from=type=registry,ref=docker.io/skiplabs/skdb-base:latest
+            skdb.cache-from=type=registry,ref=docker.io/${{ env.IMAGE }}:latest
+            skdb.cache-from=type=gha,scope=docker-publish-${{ matrix.arch }}-skdb-builder
+            skdb.cache-to=type=inline
+            stage0-objs.cache-from=type=registry,ref=docker.io/skiplabs/skiplang-bin-builder:latest
+            stage0-objs.cache-from=type=gha,scope=docker-publish-${{ matrix.arch }}-skiplang-bin-builder
+            skip-base.cache-from=type=registry,ref=docker.io/skiplabs/skip:latest
+            skiplang.cache-from=type=registry,ref=docker.io/skiplabs/skiplang:latest
+            skiplang.cache-from=type=gha,scope=docker-publish-${{ matrix.arch }}-skiplang
+            skiplang-toolchain.cache-from=type=registry,ref=docker.io/skiplabs/skiplang:latest
+            skiplang-toolchain.cache-from=type=gha,scope=docker-publish-${{ matrix.arch }}-skiplang
       - name: Export digest
         shell: bash
         env:
