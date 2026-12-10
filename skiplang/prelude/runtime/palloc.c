@@ -95,6 +95,7 @@ typedef struct sk_pool {
   uint64_t large_free_bytes;
   uint64_t large_free_count;
   uint64_t punched_bytes;
+  uint64_t compact_unreclaimable_segs;
 } sk_pool_t;
 
 /*****************************************************************************/
@@ -718,8 +719,8 @@ typedef struct file_mapping file_mapping_t;
 // derives it from the linked contents, so it is stable when the same inputs
 // are rebuilt (e.g. in a fresh checkout) and changes with any change to code,
 // runtime, layouts, flags or toolchain (#1606).
-#define SK_MAPPING_MAGIC 0x33504d4e504b53ULL  // "SKPNMP3" (little-endian)
-#define SK_BLOBS_MAGIC 0x32424c42504b53ULL    // "SKPBLB2" (little-endian)
+#define SK_MAPPING_MAGIC 0x34504d4e504b53ULL  // "SKPNMP4" (little-endian)
+#define SK_BLOBS_MAGIC 0x33424c42504b53ULL    // "SKPBLB3" (little-endian)
 #define SK_BUILD_ID_MAX 64
 
 typedef struct {
@@ -1067,8 +1068,6 @@ static void sk_load_blob_mapping(const char* fileName, uint64_t expected_nonce,
 /* Creates a new file mapping. */
 /*****************************************************************************/
 
-static void sk_compact_reset_baseline(void);
-
 void sk_create_mapping(char* fileName, size_t icapacity) {
   file_mapping_t* mapping;
   file_mapping_header_t identity;
@@ -1168,7 +1167,6 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
   ginfo->end = end;
   ginfo->fileName = (fileName != NULL) ? persistent_fileName : NULL;
   ginfo->contexts = NULL;
-  sk_compact_reset_baseline();
   *gid = 1;
   *capacity = icapacity;  // the upper bound; the mapping grows up to this
   *pconsts = NULL;
@@ -1269,7 +1267,6 @@ void sk_load_mapping(char* fileName) {
       exit(ERROR_LOCKING);
     }
   }
-  sk_compact_reset_baseline();
 }
 
 /*****************************************************************************/
@@ -2673,14 +2670,6 @@ static size_t sk_pool_reclaimable_segs(sk_pool_t* pool) {
   return reclaimable;
 }
 
-static size_t sk_compact_unreclaimable_g_segs = 0;
-static size_t sk_compact_unreclaimable_b_segs = 0;
-
-static void sk_compact_reset_baseline(void) {
-  sk_compact_unreclaimable_g_segs = 0;
-  sk_compact_unreclaimable_b_segs = 0;
-}
-
 static size_t sk_palloc_occupied_bytes(void) {
   if (ginfo == NULL) return 0;
   file_mapping_t* m =
@@ -2764,8 +2753,11 @@ static void sk_reattach_surviving_partials(sk_pool_t* pool, sk_seg_t** list,
 // partial-segment fragmentation would drop occupied segment bytes below
 // `threshold * occupied_bytes` (or unconditionally when `threshold >= 1.0`),
 // reclaiming emptied segments via `FALLOC_FL_PUNCH_HOLE` / `MADV_DONTNEED`.
+// `sync` controls whether `sk_commit` synchronously flushes with `MS_SYNC`
+// (pass 0 for non-sync pipelines such as `SKStore.runPipeline` to avoid
+// multi-second `msync` stalls on incremental CLI builds).
 // Returns 1 if compacted, else 0.
-SkipInt SKIP_palloc_compact_if_needed(double threshold) {
+SkipInt SKIP_palloc_compact_if_needed_sync(double threshold, uint32_t sync) {
   if (ginfo == NULL) return 0;
   if (!(threshold > 0.0)) return 0;  // rejects <= 0 and NaN
   int acquired = 0;
@@ -2784,16 +2776,19 @@ SkipInt SKIP_palloc_compact_if_needed(double threshold) {
   }
   size_t g_reclaim = sk_pool_reclaimable_segs(&ginfo->pool);
   size_t b_reclaim = binfo != NULL ? sk_pool_reclaimable_segs(&binfo->pool) : 0;
-  if (g_reclaim < sk_compact_unreclaimable_g_segs) {
-    sk_compact_unreclaimable_g_segs = g_reclaim;
+  if (g_reclaim < (size_t)ginfo->pool.compact_unreclaimable_segs) {
+    ginfo->pool.compact_unreclaimable_segs = (uint64_t)g_reclaim;
   }
-  if (b_reclaim < sk_compact_unreclaimable_b_segs) {
-    sk_compact_unreclaimable_b_segs = b_reclaim;
+  if (binfo != NULL &&
+      b_reclaim < (size_t)binfo->pool.compact_unreclaimable_segs) {
+    binfo->pool.compact_unreclaimable_segs = (uint64_t)b_reclaim;
   }
   if (threshold < 1.0) {
     size_t net_reclaimable_segs =
-        (g_reclaim - sk_compact_unreclaimable_g_segs) +
-        (b_reclaim - sk_compact_unreclaimable_b_segs);
+        (g_reclaim - (size_t)ginfo->pool.compact_unreclaimable_segs) +
+        (binfo != NULL
+             ? (b_reclaim - (size_t)binfo->pool.compact_unreclaimable_segs)
+             : 0);
     size_t occupied = sk_palloc_occupied_bytes();
     if (net_reclaimable_segs == 0 || occupied == 0) {
       if (acquired) sk_global_unlock();
@@ -2815,19 +2810,35 @@ SkipInt SKIP_palloc_compact_if_needed(double threshold) {
       binfo != NULL ? sk_detach_partial_segs(&binfo->pool, &b_saved) : 0;
 
   void* new_root = sk_compact_clone_graph(old_root);
-  sk_commit((Contexts)new_root, 1);
+  sk_commit((Contexts)new_root, sync);
   sk_free_root(old_root);
 
   sk_reattach_surviving_partials(&ginfo->pool, g_saved, g_saved_len);
   if (binfo != NULL) {
     sk_reattach_surviving_partials(&binfo->pool, b_saved, b_saved_len);
   }
-  // Record per-pool partial-segment fragmentation that compaction could not
+  // Persist per-pool partial-segment fragmentation that compaction could not
   // shrink (e.g. deduplicated strings in `binfo` or pinned objects in `ginfo`)
-  // separately so freeing in one pool cannot mask fragmentation in the other.
-  sk_compact_unreclaimable_g_segs = sk_pool_reclaimable_segs(&ginfo->pool);
-  sk_compact_unreclaimable_b_segs =
-      binfo != NULL ? sk_pool_reclaimable_segs(&binfo->pool) : 0;
+  // in the mapped pool headers so fresh CLI processes do not re-trigger
+  // fruitless compactions on every subsequent `--data` run.
+  ginfo->pool.compact_unreclaimable_segs =
+      (uint64_t)sk_pool_reclaimable_segs(&ginfo->pool);
+  if (binfo != NULL) {
+    binfo->pool.compact_unreclaimable_segs =
+        (uint64_t)sk_pool_reclaimable_segs(&binfo->pool);
+  }
+  if (sync && ginfo->fileName != NULL) {
+    size_t g_hdr_len = (size_t)((char*)(&ginfo->pool + 1) - (char*)BOTTOM_ADDR);
+    msync(BOTTOM_ADDR, g_hdr_len, MS_SYNC);
+    if (binfo != NULL && blobs_base != NULL) {
+      size_t b_hdr_len = (size_t)((char*)(&binfo->pool + 1) - blobs_base);
+      msync(blobs_base, b_hdr_len, MS_SYNC);
+    }
+  }
   if (acquired) sk_global_unlock();
   return 1;
+}
+
+SkipInt SKIP_palloc_compact_if_needed(double threshold) {
+  return SKIP_palloc_compact_if_needed_sync(threshold, 1);
 }

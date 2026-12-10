@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../blake3.c"
@@ -766,6 +767,174 @@ static void test_noscan_dedup_edge_cases(void) {
   sk_cond_ty = saved_cond_ty;
 }
 
+static uint64_t now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+// Reopening a file-backed state.db across fresh CLI processes must preserve
+// `pool.compact_unreclaimable_segs` so pinned-string fragmentation in `binfo`
+// does not re-trigger fruitless full-heap compactions on every invocation.
+static void test_reopen_unreclaimable_pinned_strings_baseline(void) {
+  char dir[] = "/tmp/skip-reopen-baseline-XXXXXX";
+  assert(mkdtemp(dir) != NULL);
+  char path[256];
+  char bpath[256];
+#ifdef __APPLE__
+  char lpath[256];
+#endif
+  snprintf(path, sizeof(path), "%s/state.db", dir);
+  snprintf(bpath, sizeof(bpath), "%s/state.db.blobs", dir);
+#ifdef __APPLE__
+  snprintf(lpath, sizeof(lpath), "%s/state.db.lock", dir);
+#endif
+
+  sk_create_mapping(path, 64 * 1024 * 1024);
+#ifdef __APPLE__
+  sk_global_lock_open(path);
+#endif
+  sk_global_lock();
+
+  // Allocate 16,000 unique interned strings (~48-64 bytes each -> ~16+ 64 KiB
+  // segments in binfo->pool), then free 99% of them so ~16 partial segments
+  // each retain 1-2 pinned strings (> 95% unreclaimable fragmentation in
+  // binfo).
+  const size_t N_STRS = 16000;
+  const size_t STRIDE = 100;
+  const size_t N_LIVE = N_STRS / STRIDE;
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+  char** all_strs = (char**)malloc(N_STRS * sizeof(char*));
+  assert(all_strs != NULL);
+  for (size_t i = 0; i < N_STRS; i++) {
+    char buf[48];
+    int n =
+        snprintf(buf, sizeof(buf), "pinned-string-key-%08zu-pad-01234567", i);
+    char* tmp = sk_string_create(buf, (uint32_t)n);
+    all_strs[i] = sk_intern_string_palloc(tmp);
+  }
+  SKIP_destroy_Obstack(saved);
+
+  void** root = alloc_persistent_ptr_array(N_LIVE + 1);
+  size_t live_idx = 0;
+  for (size_t i = 0; i < N_STRS; i++) {
+    if (i % STRIDE == 0) {
+      root[live_idx++] = all_strs[i];
+    } else {
+      sk_free_root(all_strs[i]);
+    }
+  }
+  root[N_LIVE] = NULL;
+  free(all_strs);
+  ginfo->contexts = (char*)root;
+  sk_global_unlock();
+
+  // First compaction with sync=0 (matching SKStore.runPipeline) triggers once
+  // and persists the unreclaimable pinned-string baseline in binfo->pool.
+  assert(SKIP_palloc_compact_if_needed_sync(0.75, 0) == 1);
+  uint64_t persisted_b_baseline = binfo->pool.compact_unreclaimable_segs;
+  assert(persisted_b_baseline >= 10);
+
+  // Immediately calling again in the same process is a no-op.
+  assert(SKIP_palloc_compact_if_needed_sync(0.75, 0) == 0);
+
+  // Simulate a fresh CLI process reopening state.db + state.db.blobs.
+  close(sk_data_fd);
+  sk_data_fd = -1;
+  close(sk_blobs_fd);
+  sk_blobs_fd = -1;
+  sk_load_mapping(path);
+#ifdef __APPLE__
+  sk_global_lock_open(path);
+#endif
+
+  // Persisted baseline must survive reopen and suppress fruitless compaction.
+  assert(binfo->pool.compact_unreclaimable_segs == persisted_b_baseline);
+  uint64_t t0 = now_ns();
+  assert(SKIP_palloc_compact_if_needed_sync(0.75, 0) == 0);
+  uint64_t elapsed_ms = (now_ns() - t0) / UINT64_C(1000000);
+  assert(elapsed_ms < 50);
+
+  // Freeing every pinned string lets b_reclaim drop to 0, ratcheting the
+  // persisted baseline down to 0 so future real fragmentation compacts again.
+  sk_global_lock();
+  void** cur_root = (void**)ginfo->contexts;
+  for (size_t i = 0; i < N_LIVE; i++) {
+    sk_free_root((char*)cur_root[i]);
+    cur_root[i] = NULL;
+  }
+  // Create fresh reclaimable fragmentation in ginfo->pool.
+  const int N_PAIRS = 20000;
+  pair_obj_t** pairs = (pair_obj_t**)malloc((size_t)N_PAIRS * sizeof(*pairs));
+  assert(pairs != NULL);
+  for (int i = 0; i < N_PAIRS; i++) {
+    pairs[i] = alloc_persistent_pair(NULL, NULL, i);
+  }
+  pair_obj_t* head = NULL;
+  for (int i = 0; i < N_PAIRS; i++) {
+    if (i % 200 == 0) {
+      pairs[i]->a = head;
+      head = pairs[i];
+    } else {
+      sk_free_root((char*)pairs[i]);
+    }
+  }
+  free(pairs);
+  cur_root[N_LIVE] = head;
+  sk_global_unlock();
+
+  // Baseline ratchets down and new ginfo fragmentation triggers compaction.
+  assert(SKIP_palloc_compact_if_needed_sync(0.5, 0) == 1);
+  assert(binfo->pool.compact_unreclaimable_segs == 0);
+  assert(ginfo->pool.free_seg_count >= 5);
+  assert(SKIP_palloc_compact_if_needed_sync(0.5, 0) == 0);
+
+  unlink(path);
+  unlink(bpath);
+#ifdef __APPLE__
+  unlink(lpath);
+#endif
+  rmdir(dir);
+}
+
+// Throughput & dedup-ratio regression check for 40,000 immutable noscan leaves
+// (20,000 unique, 20,000 duplicates) with sync=0.
+static void test_compaction_dedup_throughput(void) {
+  sk_create_mapping(NULL, 64 * 1024 * 1024);
+
+  const size_t N_UNIQUE = 20000;
+  void** root = alloc_persistent_ptr_array(2 * N_UNIQUE);
+  for (size_t i = 0; i < N_UNIQUE; i++) {
+    root[2 * i] =
+        alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, (int64_t)i, 42);
+    root[2 * i + 1] =
+        alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, (int64_t)i, 42);
+  }
+  ginfo->contexts = (char*)root;
+  SkipInt live_before = SKIP_get_persistent_live_bytes();
+
+  uint64_t t0 = now_ns();
+  assert(SKIP_palloc_compact_if_needed_sync(1.0, 0) == 1);
+  uint64_t compact_ms = (now_ns() - t0) / UINT64_C(1000000);
+  SkipInt live_after = SKIP_get_persistent_live_bytes();
+
+  // Dedup must reclaim at least 30% of total live persistent bytes (half of the
+  // 40,000 noscan leaves).
+  assert(live_after * 10 < live_before * 7);
+  // Generous upper bound to catch accidental quadratic probing or regressions.
+  assert(compact_ms < 5000);
+
+  void** new_root = (void**)ginfo->contexts;
+  for (size_t i = 0; i < N_UNIQUE; i++) {
+    assert(new_root[2 * i] == new_root[2 * i + 1]);
+    assert(sk_get_ref_count(new_root[2 * i]) == 2);
+  }
+
+  sk_free_root(ginfo->contexts);
+  ginfo->contexts = NULL;
+  assert(SKIP_get_persistent_live_bytes() == 0);
+}
+
 static void test_anonymous_compaction(void) {
   // Anonymous (no-file) mapping lives at an OS-chosen address (not
   // BOTTOM_ADDR). Verify threshold compaction still triggers and is idempotent
@@ -801,6 +970,8 @@ int main(void) {
   test_wide_refmask_and_ptr_array_compaction();
   test_noscan_dedup_compaction();
   test_noscan_dedup_edge_cases();
+  test_reopen_unreclaimable_pinned_strings_baseline();
+  test_compaction_dedup_throughput();
   printf("persistent compact and canonical blake3: OK\n");
   return 0;
 }
