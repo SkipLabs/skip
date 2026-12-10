@@ -820,8 +820,8 @@ tui_size() { # sets TUI_W and TUI_H from current terminal size (handles resizes)
     fi
     TUI_W=${cols:-${COLUMNS:-80}}
     TUI_H=${lines:-${LINES:-24}}
-    [ "$TUI_W" -lt 40 ] && TUI_W=40
-    [ "$TUI_H" -lt 10 ] && TUI_H=10
+    if [ "$TUI_W" -lt 40 ]; then TUI_W=40; fi
+    if [ "$TUI_H" -lt 10 ]; then TUI_H=10; fi
 }
 
 UI_SEL_IDX=0
@@ -2877,6 +2877,14 @@ EOF
     check "tui_fit exact" "abc" "$(tui_fit "abc" 3)"
     check "tui_hline width (chars)" "20" "$(tui_hline '+' ' Q ' '+' 20 '-' | wc -m | tr -d ' ')"
     check "tui_hline corners" "+- Q  -------+" "$(tui_hline '+' ' Q ' '+' 14 '-')"
+
+    # tui_size: returns 0 under set -e for normal sizes and clamps tiny sizes
+    local ts_rc=0
+    COLUMNS=100 LINES=24 tui_size || ts_rc=$?
+    check "tui_size: normal terminal succeeds under set -e" "0/100/24" "$ts_rc/$TUI_W/$TUI_H"
+    ts_rc=0
+    COLUMNS=20 LINES=5 tui_size || ts_rc=$?
+    check "tui_size: clamps tiny terminal to 40x10" "0/40/10" "$ts_rc/$TUI_W/$TUI_H"
 
     # tui_draw + tui_dispatch_key: selection, status bar, and help overlay
     local td_json td_out td_rc
