@@ -42,6 +42,25 @@ before/after snippet when it helps.
 
 <!-- Newest entries first. Add yours at the top of this section. -->
 
+### Prefer nested or-patterns in `is`/`as` and heavy repetition, not stacked `match` arms
+
+Use nested or-patterns (`(...)`) to replace repeated `x is A _ || x is B _` chains and non-exhaustive wildcard boolean matches (`x match { | A _ | B _ -> true | _ -> false }`), and inside `match` arms only when factoring removes heavy repetition (e.g. duplicated match bodies or long repeated sibling fields/tuple elements). Keep stacked top-level `|` arms in `match` when the shared wrapper is trivial (`Some(' ')` / `Some('\t')`, `(_, P1)` / `(_, P2)`), and keep exhaustive `match` expressions (no `_` wildcard) as `match` so adding a new variant stays a compile error.
+
+    // better: collapse repeated `is` chains and wildcard boolean `match`es
+    kind is (KClass _ | KValue _)
+    isExit = t -> t is (IR.Return _ | IR.Throw _)
+
+    // better: keep trivial stacked `match` arms vertical for readability
+    | (_, N.Tapply(_, n, tyl))
+    | (_, N.Tpromoted(_, _, _, _, n, tyl)) ->
+      ...
+
+    // better: keep exhaustive boolean `match`es so new variants fail to compile
+    v match {
+    | I.Vnone _ -> false
+    | I.Vplus _ | I.Vminus _ -> true
+    }
+
 ### Use mixed parameters for primary subject(s) + named options/flags
 
 When a function, method, or constructor takes 1–2 obvious required inputs plus flags or configuration (especially `Bool`s), put the primary subject(s) positional and the options named (preserving mandatory-ness: don't add a default just because a parameter is named), and standardize on positional-first `(pos){named}` across declarations, calls, and patterns. Also use named parameters to disambiguate when several parameters share a type and their order is both **important** (unlike commutative operations such as `+`/`*`) and **non-obvious** (unlike `-`), as well as for config-only records (`Path.relativeTo{path, base}`, `Range::create{start, length}`); keep simple/pipe/callback APIs pure positional (mixed calls don't work with `|>` and closures can't omit defaults).
