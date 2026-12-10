@@ -75,8 +75,11 @@ static void check_regions(void) {
   }
   root = SKIP_destroy_Obstack_with_value(region, root);
   assert(root->right == root && root->left == parent && root->value == 199);
+  assert(SKIP_Obstack_allocated_bytes() == parent_bytes);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == parent_bytes);
   SKIP_destroy_Obstack(outer);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
   assert(SKIP_Obstack_allocated_bytes() == 0);
 }
@@ -93,6 +96,7 @@ static void check_empty_region(void) {
   assert(live_bytes == before);
   assert(SKIP_Obstack_allocated_bytes() == before);
   SKIP_destroy_Obstack(outer);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
   assert(SKIP_Obstack_allocated_bytes() == 0);
 }
@@ -122,6 +126,7 @@ static void check_large_pages(void) {
   }
   SKIP_destroy_Obstack(region);
   SKIP_destroy_Obstack(outer);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
 }
 
@@ -157,6 +162,7 @@ static void check_dense_pages(void) {
   assert(peak_bytes < before + PAGE_SIZE / 8);
   SKIP_destroy_Obstack(region);
   SKIP_destroy_Obstack(outer);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
 }
 
@@ -180,6 +186,7 @@ static void check_sparse_pages(void) {
   assert(root == parent && parent->value == 31);
   SKIP_destroy_Obstack(region);
   SKIP_destroy_Obstack(outer);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
 }
 
@@ -234,6 +241,7 @@ static void check_wide_masks_and_strings(void) {
   }
   SKIP_destroy_Obstack(region);
   SKIP_destroy_Obstack(outer);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
 }
 
@@ -267,6 +275,7 @@ static void check_bounded_evacuation(void) {
   assert(root == parent);
   SKIP_destroy_Obstack(region);
   SKIP_destroy_Obstack(outer);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
 }
 
@@ -313,6 +322,7 @@ static void check_retained_page_references(void) {
   assert(dense[11].left->value == 11);
   SKIP_destroy_Obstack(region);
   SKIP_destroy_Obstack(outer);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
 }
 

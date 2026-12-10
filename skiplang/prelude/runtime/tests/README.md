@@ -349,6 +349,21 @@ wasm-ld --no-entry --export-memory --gc-sections --export=run_string_hash_tests 
 node skiplang/prelude/runtime/tests/string_hash.mjs /tmp/string-hash.wasm
 ```
 
+# Obstack warm page pool (`obstack_pool_native`)
+
+`obstack_pool_native.c` exercises the `SKIP64` bounded warm obstack page pool
+(`obstack.c`) at `-O0` and `-O2` under UBSan: page reuse across regions,
+`SK_OBSTACK_POOL_CAP` (32 pages / 256 MiB) enforcement, direct freeing of
+large pages (`> PAGE_SIZE`), explicit `SKIP_Obstack_trim_pool()` reclamation,
+and multi-threaded contention.
+
+```sh
+clang -std=c2x -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,-dead_strip -fsanitize=undefined -fsanitize-trap=all -pthread \
+  skiplang/prelude/runtime/tests/obstack_pool_native.c -o /tmp/obstack-pool-native
+/tmp/obstack-pool-native
+```
+
 # Wasm standardized exception handling (`wasm_eh` and `wasm_etry_gc`)
 
 `wasm_eh.ll` / `wasm_eh.mjs` verifies LLVM's standardized Wasm EH (`try_table`)
