@@ -22,6 +22,12 @@ for runtime_test_opt in -O0 -O2; do
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -I"$runtime_test_sources/.." \
     -fsanitize=undefined -fsanitize-trap=all \
+    "$runtime_test_sources/native_eq.c" -o "$runtime_test_dir/native-eq"
+  "$runtime_test_dir/native-eq"
+
+  clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
+    -I"$runtime_test_sources/.." \
+    -fsanitize=undefined -fsanitize-trap=all \
     "$runtime_test_sources/string_hash.c" -o "$runtime_test_dir/string-hash"
   "$runtime_test_dir/string-hash"
 done
