@@ -227,27 +227,88 @@ static void sk_ro_fwd_put(sk_ro_fwd_t* m, void* src, void* dst) {
   m->len++;
 }
 
+#ifdef SKIP32
+// On single-threaded Wasm32, keep the traversal/restore stack headers in static
+// storage so if a recoverable Wasm OOM unwinds mid-intern,
+// `sk_intern_abort_cleanup()` (invoked by `SKIP_gc_restore_frame`) can still
+// restore every in-place forwarding header and free the heap-allocated stacks
+// without paying hash-table forwarding overhead on the normal fast path.
+static int sk32_intern_active = 0;
+static sk_stack_t sk32_intern_st;
+static sk_stack_t sk32_intern_restore;
+static sk_stack3_t sk32_intern_st3;
+static sk_cell_t* sk32_intern_pages = NULL;
+static size_t sk32_intern_nbr_pages = 0;
+
+void sk_intern_abort_cleanup(void) {
+  if (!sk32_intern_active) return;
+  sk32_intern_active = 0;
+  while (sk32_intern_restore.head > 0) {
+    sk_value_t cell = sk_stack_pop(&sk32_intern_restore);
+    *cell.value = cell.slot;
+  }
+  while (sk32_intern_st3.head > 0) {
+    sk_value3_t cell = sk_stack3_pop(&sk32_intern_st3);
+    void** toClean = cell.value1;
+    *toClean = cell.value2;
+    get_sk_string(cell.value1)->size = (uint32_t)(uintptr_t)cell.value3;
+  }
+  if (sk32_intern_pages != NULL) {
+    sk_free_size(sk32_intern_pages, sizeof(sk_cell_t) * sk32_intern_nbr_pages);
+    sk32_intern_pages = NULL;
+    sk32_intern_nbr_pages = 0;
+  }
+  if (sk32_intern_st.values != NULL) {
+    sk_stack_free(&sk32_intern_st);
+    sk32_intern_st.values = NULL;
+  }
+  if (sk32_intern_restore.values != NULL) {
+    sk_stack_free(&sk32_intern_restore);
+    sk32_intern_restore.values = NULL;
+  }
+  if (sk32_intern_st3.values != NULL) {
+    sk_stack3_free(&sk32_intern_st3);
+    sk32_intern_st3.values = NULL;
+  }
+}
+#endif
+
 void* SKIP_intern_shared(void* obj) {
   if (obj == NULL) {
     return NULL;
   }
 
 #ifdef SKIP32
-  // Pause OOM-triggered major GC BEFORE any metadata/stack allocation so an
-  // unrooted `obj` passed from C runtime code cannot be swept during setup,
-  // and so mid-intern allocations never trigger re-entrant collections.
+  // Clean up any prior aborted intern (defensive) and pause OOM-triggered
+  // major GC BEFORE any setup allocation so an unrooted `obj` passed from C
+  // runtime code cannot be swept during setup, and so mid-intern allocations
+  // never trigger re-entrant collections.
+  sk_intern_abort_cleanup();
   if (sk_intern_gc_oom_pause_hook != NULL) sk_intern_gc_oom_pause_hook();
-#endif
-
+  sk_stack_t* st = &sk32_intern_st;
+  sk_stack_t* restore = &sk32_intern_restore;
+  sk_stack3_t* st3 = &sk32_intern_st3;
+  memset(st, 0, sizeof(*st));
+  memset(restore, 0, sizeof(*restore));
+  memset(st3, 0, sizeof(*st3));
+  sk32_intern_pages = NULL;
+  sk32_intern_nbr_pages = 0;
+  sk32_intern_active = 1;
+#else
   sk_stack_t st_holder;
   sk_stack_t* st = &st_holder;
   sk_stack_t restore_holder;
   sk_stack_t* restore = &restore_holder;
   sk_stack3_t st3_holder;
   sk_stack3_t* st3 = &st3_holder;
+#endif
   sk_ro_fwd_t ro_fwd = {NULL, 0, 0};
   size_t nbr_pages = sk_get_nbr_pages(NULL, NULL);
   sk_cell_t* pages = sk_get_pages(NULL, nbr_pages);
+#ifdef SKIP32
+  sk32_intern_pages = pages;
+  sk32_intern_nbr_pages = nbr_pages;
+#endif
 
   sk_stack_init(st, STACK_INIT_CAPACITY);
   sk_stack_init(restore, STACK_INIT_CAPACITY);
@@ -273,15 +334,9 @@ void* SKIP_intern_shared(void* obj) {
     }
 
     // Read-only parent-thread GC objects (shared across concurrent
-    // `parallel_map` workers) — and all GC-owned objects on SKIP32 where a
-    // recoverable Wasm OOM can unwind mid-intern — must NEVER have their
-    // headers or string lengths mutated in place; track forwarding out-of-line
-    // in `ro_fwd`.
-#ifdef SKIP32
-    if (gc_owned != 0) {
-#else
+    // `parallel_map` workers) must NEVER have their headers or string lengths
+    // mutated in place; track forwarding out-of-line in `ro_fwd`.
     if (gc_owned == 2) {
-#endif
       void* existing = sk_ro_fwd_find(&ro_fwd, toCopy);
       if (existing != NULL) {
         *delayed.slot = existing;
@@ -355,6 +410,9 @@ void* SKIP_intern_shared(void* obj) {
   }
 
 #ifdef SKIP32
+  sk32_intern_active = 0;
+  sk32_intern_pages = NULL;
+  sk32_intern_nbr_pages = 0;
   if (sk_intern_gc_oom_resume_hook != NULL) sk_intern_gc_oom_resume_hook();
 #endif
 
@@ -365,6 +423,11 @@ void* SKIP_intern_shared(void* obj) {
   sk_stack_free(st);
   sk_stack_free(restore);
   sk_stack3_free(st3);
+#ifdef SKIP32
+  st->values = NULL;
+  restore->values = NULL;
+  st3->values = NULL;
+#endif
 
   return result;
 }

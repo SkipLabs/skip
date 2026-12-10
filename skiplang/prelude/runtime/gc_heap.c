@@ -340,6 +340,12 @@ void SKIP_gc_pin_all_pop(void) {
 
 void SKIP_gc_restore_frame(sk_gc_frame_t* frame) {
   sk_gc_stack_top = frame;
+#ifdef SKIP32
+  // If a recoverable Wasm32 OOM unwound out of SKIP_intern_shared(), restore
+  // all in-place forwarding headers and free its traversal stacks BEFORE
+  // re-enabling OOM-triggered GC.
+  sk_intern_abort_cleanup();
+#endif
   // Reset any transient C-helper pin / OOM-pause scopes unwound by an
   // exception/OOM throw so copying nursery evacuation, O(1) region reclaim,
   // and OOM fallback collection stay active.
