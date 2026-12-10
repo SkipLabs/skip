@@ -34,7 +34,7 @@ void free_intern(char* obj, size_t memsize, size_t leftsize) {
 }
 
 void sk_free_obj(sk_stack_t* st, char* obj) {
-  if (obj == NULL) {
+  if (obj == NULL || sk_is_tagged_int(obj)) {
     return;
   }
 
@@ -84,7 +84,9 @@ void sk_free_obj(sk_stack_t* st, char* obj) {
         for (i = 0; i < refMaskWordBitSize && size > 0; i++) {
           if ((ty->m_refMask[mask_slot] >> i) & 1) {
             void* ptr = *((void**)ohead);
-            sk_stack_push(st, ptr, ptr);
+            if (ptr != NULL && !sk_is_tagged_int(ptr)) {
+              sk_stack_push(st, ptr, ptr);
+            }
           }
           ohead += sizeof(void*);
           size -= sizeof(void*);
@@ -122,7 +124,7 @@ static void sk_free_stack_push(sk_free_stack_t* st, void* ptr) {
 }
 
 static void sk_free_obj_raw(sk_free_stack_t* st, char* obj) {
-  if (obj == NULL) return;
+  if (obj == NULL || sk_is_tagged_int(obj)) return;
   if (SKIP_is_string(obj)) {
     sk_unintern_string(obj);
     size_t memsize = get_sk_string(obj)->size + 1;
@@ -157,7 +159,7 @@ static void sk_free_obj_raw(sk_free_stack_t* st, char* obj) {
         for (unsigned int i = 0; i < refMaskWordBitSize && size > 0; i++) {
           if ((ty->m_refMask[mask_slot] >> i) & 1) {
             void* ptr = *((void**)ohead);
-            if (ptr != NULL) {
+            if (ptr != NULL && !sk_is_tagged_int(ptr)) {
               sk_free_stack_push(st, ptr);
             }
           }
@@ -173,6 +175,7 @@ static void sk_free_obj_raw(sk_free_stack_t* st, char* obj) {
 #endif
 
 void sk_free_root(char* obj) {
+  if (obj == NULL || sk_is_tagged_int(obj)) return;
 #ifdef SKIP64
   // Use raw realloc (aborting on OOM) so callers holding sk_global_lock or
   // detached compaction segments can never have a Skip exception unwind past

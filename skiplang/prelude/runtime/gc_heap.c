@@ -476,7 +476,7 @@ static void sk_gc_sys_free(void* p, size_t bytes) {
 }
 
 void SKIP_gc_pin(void* obj) {
-  if (obj == NULL) return;
+  if (obj == NULL || sk_is_tagged_int(obj)) return;
   if (g_gc_heap.pin_count < SK_GC_PIN_INLINE_CAP) {
     g_gc_heap.pin_inline[g_gc_heap.pin_count++] = obj;
     return;
@@ -1184,13 +1184,13 @@ void sk_gc_set_parent_heap(const void* parent) {
 }
 
 static int sk_gc_heap_owns_ptr(const sk_gc_heap_t* h, const void* ptr) {
-  if (h == NULL || ptr == NULL) return 0;
+  if (h == NULL || ptr == NULL || sk_is_tagged_int(ptr)) return 0;
   return sk_gc_find_block_in(h, ptr) != NULL ||
          sk_gc_find_large_obj_in(h, ptr) != NULL;
 }
 
 static int sk_gc_owns_ptr(const void* ptr) {
-  if (ptr == NULL) return 0;
+  if (ptr == NULL || sk_is_tagged_int(ptr)) return 0;
   if (sk_gc_enabled && sk_gc_heap_owns_ptr(&g_gc_heap, ptr)) return 1;
   // Return 2 for parent-thread GC heap pointers: read-only shared across
   // concurrent `parallel_map` workers so `SKIP_intern_shared` must NOT mutate
@@ -1203,7 +1203,7 @@ static int sk_gc_owns_ptr(const void* ptr) {
 
 #ifdef SKIP64
 static int sk_gc_is_young_ptr(const void* ptr) {
-  if (ptr == NULL) return 0;
+  if (ptr == NULL || sk_is_tagged_int(ptr)) return 0;
   uintptr_t p = (uintptr_t)ptr;
   if (sk_gc_young_scan_blk != 0 &&
       (p & ~SK_GC_BLOCK_MASK) == sk_gc_young_scan_blk) {
@@ -1238,7 +1238,9 @@ static void sk_gc_mark_region_escape(uint32_t owner_rid, uint32_t vrid) {
 }
 
 void SKIP_gc_write_barrier_slow(void* owner, void* val) {
-  if (__builtin_expect(!sk_gc_is_active() || owner == NULL || val == NULL, 0)) {
+  if (__builtin_expect(!sk_gc_is_active() || owner == NULL || val == NULL ||
+                           sk_is_tagged_int(owner) || sk_is_tagged_int(val),
+                       0)) {
     return;
   }
   // Once remset_overflow is set, the next minor GC escalates directly to a
@@ -1322,7 +1324,10 @@ void SKIP_gc_write_barrier_slow(void* owner, void* val) {
 }
 
 void SKIP_gc_write_barrier(void* owner, void* val) {
-  if (__builtin_expect(val == NULL, 0)) return;
+  if (__builtin_expect(
+          val == NULL || sk_is_tagged_int(val) || sk_is_tagged_int(owner), 0)) {
+    return;
+  }
   if (((uintptr_t)owner & ~SK_GC_BLOCK_MASK) == sk_gc_young_scan_blk &&
       sk_gc_young_scan_blk != 0) {
     return;
@@ -1535,9 +1540,11 @@ static void sk_gc_push_obj_children(const sk_gc_heap_t* h,
   uintptr_t lspan = h->large_set_len > 0 ? (h->large_max_addr - lmin) : 0;
   SK_GC_FOR_EACH_REF_SLOT(obj, ty, slot, {
     void* child = *slot;
-    uintptr_t p = (uintptr_t)child;
-    if ((uintptr_t)(p - bmin) < bspan || (uintptr_t)(p - lmin) < lspan) {
-      sk_gc_mark_stack_push(st, child);
+    if (!sk_is_tagged_int(child)) {
+      uintptr_t p = (uintptr_t)child;
+      if ((uintptr_t)(p - bmin) < bspan || (uintptr_t)(p - lmin) < lspan) {
+        sk_gc_mark_stack_push(st, child);
+      }
     }
   });
 }
@@ -1695,7 +1702,8 @@ static void sk_gc_verify_obj_edges(char* owner, int in_remset) {
   if (ty == NULL || (ty->m_refsHintMask & 1) == 0) return;
   SK_GC_FOR_EACH_REF_SLOT(owner, ty, slot, {
     void* child = *slot;
-    if (child != NULL && sk_gc_is_young_ptr(child) && !in_remset) {
+    if (child != NULL && !sk_is_tagged_int(child) &&
+        sk_gc_is_young_ptr(child) && !in_remset) {
       fprintf(stderr,
               "FATAL [SK_GC_VERIFY_WB]: missed write barrier! "
               "OLD owner=%p (kind=%u userSize=%zu elem=%zu word=%zu) "
@@ -2279,7 +2287,7 @@ static void sk_gc_push_roots(sk_gc_mark_stack_t* stack) {
   if (sk_gc_stack_top != NULL) {
     for (sk_gc_frame_t* f = sk_gc_stack_top; f != NULL; f = f->prev) {
       for (uint32_t i = 0; i < f->count; i++) {
-        if (f->roots[i] != NULL) {
+        if (f->roots[i] != NULL && !sk_is_tagged_int(f->roots[i])) {
           sk_gc_mark_stack_push(stack, f->roots[i]);
         }
       }
@@ -2295,18 +2303,19 @@ static void sk_gc_push_roots(sk_gc_mark_stack_t* stack) {
     abort();
   }
 #endif
-  if (sk_gc_exn_root != NULL) {
+  if (sk_gc_exn_root != NULL && !sk_is_tagged_int(sk_gc_exn_root)) {
     sk_gc_mark_stack_push(stack, sk_gc_exn_root);
   }
   for (size_t i = 0; i < g_gc_heap.pin_count; i++) {
     void* p = *sk_gc_pin_slot(i);
-    if (p != NULL) {
+    if (p != NULL && !sk_is_tagged_int(p)) {
       sk_gc_mark_stack_push(stack, p);
     }
   }
   {
     void* active_exn = SKIP_getExn();
-    if (active_exn != NULL && active_exn != sk_gc_exn_root) {
+    if (active_exn != NULL && active_exn != sk_gc_exn_root &&
+        !sk_is_tagged_int(active_exn)) {
       sk_gc_mark_stack_push(stack, active_exn);
     }
   }
@@ -2646,6 +2655,7 @@ static char* sk_gc_evacuate_or_mark_entry(sk_gc_mark_stack_t* scan_q, char* obj,
 
 static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
                                     sk_gc_minor_ctx_t* mctx) {
+  if (obj == NULL || sk_is_tagged_int(obj)) return obj;
   uintptr_t addr = (uintptr_t)obj;
   if ((uintptr_t)(addr - mctx->young_min) < mctx->young_span) {
     uintptr_t entry = sk_gc_find_young_entry(mctx, addr & ~SK_GC_BLOCK_MASK);
@@ -2661,7 +2671,7 @@ static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
 
 static void sk_gc_scan_and_update_children(sk_gc_mark_stack_t* scan_q,
                                            char* obj, sk_gc_minor_ctx_t* mctx) {
-  if (obj == NULL || SKIP_is_string(obj)) return;
+  if (obj == NULL || sk_is_tagged_int(obj) || SKIP_is_string(obj)) return;
   SKIP_gc_type_t* ty = get_gc_type(obj);
   if (ty == NULL || (ty->m_refsHintMask & 1) == 0) return;
   uintptr_t ymin = mctx->young_min;
@@ -2670,20 +2680,23 @@ static void sk_gc_scan_and_update_children(sk_gc_mark_stack_t* scan_q,
   uintptr_t lspan = mctx->ylg_span;
   SK_GC_FOR_EACH_REF_SLOT(obj, ty, slot, {
     void* child = *slot;
-    uintptr_t addr = (uintptr_t)child;
-    if ((uintptr_t)(addr - ymin) < yspan) {
-      uintptr_t entry = sk_gc_find_young_entry(mctx, addr & ~SK_GC_BLOCK_MASK);
-      if (entry != 0) {
-        void* updated =
-            sk_gc_evacuate_or_mark_entry(scan_q, (char*)child, entry, mctx);
-        if (updated != child) {
-          *slot = updated;
+    if (!sk_is_tagged_int(child)) {
+      uintptr_t addr = (uintptr_t)child;
+      if ((uintptr_t)(addr - ymin) < yspan) {
+        uintptr_t entry =
+            sk_gc_find_young_entry(mctx, addr & ~SK_GC_BLOCK_MASK);
+        if (entry != 0) {
+          void* updated =
+              sk_gc_evacuate_or_mark_entry(scan_q, (char*)child, entry, mctx);
+          if (updated != child) {
+            *slot = updated;
+          }
+        } else if (__builtin_expect((uintptr_t)(addr - lmin) < lspan, 0)) {
+          sk_gc_mark_young_large_slow(scan_q, (char*)child);
         }
       } else if (__builtin_expect((uintptr_t)(addr - lmin) < lspan, 0)) {
         sk_gc_mark_young_large_slow(scan_q, (char*)child);
       }
-    } else if (__builtin_expect((uintptr_t)(addr - lmin) < lspan, 0)) {
-      sk_gc_mark_young_large_slow(scan_q, (char*)child);
     }
   });
 }
@@ -3028,13 +3041,13 @@ static void* sk_gc_par_mark_worker(void* arg) {
     size_t end = start + chunk_size;
     if (end > job->frontier_end) end = job->frontier_end;
     for (size_t i = start; i < end; i++) {
-      if (job->roots[i] != NULL) {
+      if (job->roots[i] != NULL && !sk_is_tagged_int(job->roots[i])) {
         sk_gc_mark_stack_push(&stack, job->roots[i]);
       }
     }
     while (stack.head > 0) {
       char* obj = (char*)sk_gc_mark_stack_pop(&stack);
-      if (obj == NULL) continue;
+      if (obj == NULL || sk_is_tagged_int(obj)) continue;
       sk_gc_block_t* blk = sk_gc_find_block_cached(h, obj, &last_blk);
       if (blk != NULL) {
         uintptr_t base = (uintptr_t)blk;
@@ -3275,7 +3288,7 @@ static void sk_gc_collect_major_internal(void) {
   while (stack->head > 0) {
     char* obj = (char*)sk_gc_mark_stack_pop(stack);
 #endif
-    if (obj == NULL) continue;
+    if (obj == NULL || sk_is_tagged_int(obj)) continue;
 
     sk_gc_block_t* blk = sk_gc_find_block_cached(&g_gc_heap, obj, &last_blk);
     if (blk != NULL) {
@@ -3817,6 +3830,7 @@ static void sk_gc_region_restore_parent_cursors(sk_gc_region_t* parent) {
 }
 
 static inline int sk_gc_ptr_in_region(const void* p, uint32_t rid) {
+  if (p == NULL || sk_is_tagged_int(p)) return 0;
   sk_gc_block_t* blk = sk_gc_find_block(p);
   if (blk != NULL) return blk->region_id == rid;
   if (g_gc_heap.large_set_len > 0) {
@@ -4122,6 +4136,7 @@ static char* sk_gc_region_evac_obj(sk_gc_mark_stack_t* scan_q, char* obj,
                                    sk_gc_region_t* dst_reg,
                                    size_t* out_evac_bytes,
                                    int* out_points_to_young) {
+  if (obj == NULL || sk_is_tagged_int(obj)) return obj;
   sk_gc_block_t* blk = sk_gc_find_block(obj);
   if (blk != NULL) {
     if (blk->region_id != src_rid) {
@@ -4179,7 +4194,7 @@ static size_t sk_gc_region_evacuate_roots(void** roots, uint32_t count,
   size_t evac_bytes = 0;
   int dummy_young = 0;
   for (uint32_t i = 0; i < count; i++) {
-    if (roots[i] != NULL) {
+    if (roots[i] != NULL && !sk_is_tagged_int(roots[i])) {
       void* orig = roots[i];
       void* moved = sk_gc_region_evac_obj(scan_q, (char*)orig, src_rid, src_reg,
                                           dst_reg, &evac_bytes, &dummy_young);
@@ -4193,13 +4208,15 @@ static size_t sk_gc_region_evacuate_roots(void** roots, uint32_t count,
   }
   while (scan_q->head > 0) {
     char* owner = (char*)sk_gc_mark_stack_pop(scan_q);
-    if (owner == NULL || SKIP_is_string(owner)) continue;
+    if (owner == NULL || sk_is_tagged_int(owner) || SKIP_is_string(owner)) {
+      continue;
+    }
     SKIP_gc_type_t* ty = get_gc_type(owner);
     if (ty == NULL || (ty->m_refsHintMask & 1) == 0) continue;
     int has_young_child = 0;
     SK_GC_FOR_EACH_REF_SLOT(owner, ty, slot, {
       void* child = *slot;
-      if (child != NULL) {
+      if (child != NULL && !sk_is_tagged_int(child)) {
         void* updated =
             sk_gc_region_evac_obj(scan_q, (char*)child, src_rid, src_reg,
                                   dst_reg, &evac_bytes, &has_young_child);
@@ -4513,6 +4530,7 @@ void* SKIP_gc_worker_detach(void) {
 
 static int sk_gc_detached_owns_ptr(const sk_gc_detached_heap_t* det,
                                    const void* ptr) {
+  if (ptr == NULL || sk_is_tagged_int(ptr)) return 0;
   uintptr_t p = (uintptr_t)ptr;
   if (p < SK_GC_BLOCK_SIZE || (p >> 63) != 0) return 0;
   return sk_gc_block_set_find(det->block_set, det->block_set_cap,
@@ -4525,7 +4543,8 @@ static int sk_gc_detached_owns_ptr(const sk_gc_detached_heap_t* det,
 
 static char* sk_gc_worker_transfer_obj(const sk_gc_detached_heap_t* det,
                                        sk_gc_mark_stack_t* scan_q, char* obj) {
-  if (!sk_gc_detached_owns_ptr(det, obj)) {
+  if (obj == NULL || sk_is_tagged_int(obj) ||
+      !sk_gc_detached_owns_ptr(det, obj)) {
     return obj;
   }
   uintptr_t tag = (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
@@ -4564,7 +4583,7 @@ static char* sk_gc_worker_transfer_obj(const sk_gc_detached_heap_t* det,
 }
 
 void* SKIP_gc_worker_transfer(void* detached, void* root) {
-  if (detached == NULL || root == NULL) return root;
+  if (detached == NULL || root == NULL || sk_is_tagged_int(root)) return root;
   sk_gc_detached_heap_t* det = (sk_gc_detached_heap_t*)detached;
   if (det->all_blocks == NULL && det->large_list == NULL) return root;
 
@@ -4575,12 +4594,14 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
   void* new_root = sk_gc_worker_transfer_obj(det, &scan_q, (char*)root);
   while (scan_q.head > 0) {
     char* owner = (char*)sk_gc_mark_stack_pop(&scan_q);
-    if (owner == NULL || SKIP_is_string(owner)) continue;
+    if (owner == NULL || sk_is_tagged_int(owner) || SKIP_is_string(owner)) {
+      continue;
+    }
     SKIP_gc_type_t* ty = get_gc_type(owner);
     if (ty == NULL || (ty->m_refsHintMask & 1) == 0) continue;
     SK_GC_FOR_EACH_REF_SLOT(owner, ty, slot, {
       void* child = *slot;
-      if (child != NULL) {
+      if (child != NULL && !sk_is_tagged_int(child)) {
         void* moved = sk_gc_worker_transfer_obj(det, &scan_q, (char*)child);
         if (moved != child) {
           *slot = moved;
