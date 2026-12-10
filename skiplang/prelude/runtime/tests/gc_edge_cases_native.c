@@ -772,28 +772,117 @@ static void test_copy_forward_bounds_and_sizes(void) {
   SKIP_gc_clear_pins();
 }
 
-__attribute__((noinline)) static void alloc_ephemeral_large(void) {
-  volatile char* lg = alloc_large_bytes(16384, 0x5A);
-  assert(lg != NULL && g_gc_heap.large_set_len == 1 &&
-         g_gc_heap.large_min_addr != 0 &&
-         g_gc_heap.large_max_addr > g_gc_heap.large_min_addr);
-}
-
-__attribute__((noinline)) static void scrub_stack(void) {
-  volatile char buf[2048];
-  memset((void*)buf, 0, sizeof(buf));
-}
-
 // 15. Removing the last block or large object must reset block_min/max_addr
 //     and large_min/max_addr to 0 so range pre-filters never retain stale
 //     bounds.
 static void test_empty_set_resets_addr_bounds(void) {
   SKIP_gc_enable();
-  alloc_ephemeral_large();
-  scrub_stack();
+  sk_gc_frame_t empty_frame;
+  memset(&empty_frame, 0, sizeof(empty_frame));
+  SKIP_gc_push_frame(&empty_frame, 0);
+  (void)alloc_large_bytes(16384, 0x5A);
+  assert(g_gc_heap.large_set_len == 1 && g_gc_heap.large_min_addr != 0 &&
+         g_gc_heap.large_max_addr > g_gc_heap.large_min_addr);
   SKIP_gc_collect();
+  SKIP_gc_pop_frame(&empty_frame);
   assert(g_gc_heap.large_set_len == 0);
   assert(g_gc_heap.large_min_addr == 0 && g_gc_heap.large_max_addr == 0);
+}
+
+// 16. Parallel major GC (>= 512 blocks, gc_threads = 4) must preserve all
+//     reachable objects across:
+//     (a) a deep linear chain (> bfs_budget = 1024, frontier_n == 1),
+//     (b) a narrow multi-branch tree (2 <= frontier_n < nt * 16), and
+//     (c) > 1024 pinned roots (n_roots > bfs_budget),
+//     while sweeping unreferenced filler blocks.
+static void test_par_major_frontier_edge_cases(void) {
+  SKIP_gc_enable();
+  g_gc_heap.gc_threads = 4;
+  g_gc_heap.min_nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.fixed_nursery = 1;
+  g_gc_heap.stress_mode = 1;
+  sk_gc_frame_t empty_frame;
+  memset(&empty_frame, 0, sizeof(empty_frame));
+  SKIP_gc_push_frame(&empty_frame, 0);
+
+  // (a) Deep 2500-node linear chain rooted via pin table.
+  test_node_t* chain = NULL;
+  for (int i = 0; i < 2500; i++) {
+    chain = alloc_node(chain, NULL, 10000 + i);
+  }
+  SKIP_gc_pin(chain);
+  chain = NULL;
+
+  // Push >= 512 unreferenced filler blocks so parallel major GC activates.
+  for (int i = 0; i < 540; i++) {
+    (void)sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
+  }
+  assert(g_gc_heap.block_set_len >= 512);
+  SKIP_gc_collect();
+
+  // Verify entire 2500-node chain survived and dead filler blocks were swept.
+  test_node_t* cur = (test_node_t*)*sk_gc_pin_slot(0);
+  for (int i = 2499; i >= 0; i--) {
+    assert(cur != NULL && cur->val == 10000 + i);
+    cur = (test_node_t*)cur->a;
+  }
+  assert(cur == NULL);
+  assert(g_gc_heap.block_set_len < 32);
+
+  // (b) Narrow 8-branch tree (8 deep chains of 300 nodes each) + (c) 1200
+  //     pinned roots (> bfs_budget = 1024).
+  SKIP_gc_clear_pins();
+  test_node_t* branches[8];
+  for (int b = 0; b < 8; b++) {
+    test_node_t* head = NULL;
+    for (int i = 0; i < 300; i++) {
+      head = alloc_node(head, NULL, (int64_t)(b * 1000 + i));
+    }
+    branches[b] = head;
+  }
+  // Build a binary hub over the 8 branches so BFS reaches all 8 branches.
+  test_node_t* p0 = alloc_node(branches[0], branches[1], -1);
+  test_node_t* p1 = alloc_node(branches[2], branches[3], -2);
+  test_node_t* p2 = alloc_node(branches[4], branches[5], -3);
+  test_node_t* p3 = alloc_node(branches[6], branches[7], -4);
+  test_node_t* q0 = alloc_node(p0, p1, -5);
+  test_node_t* q1 = alloc_node(p2, p3, -6);
+  test_node_t* hub = alloc_node(q0, q1, -7);
+  SKIP_gc_pin(hub);
+  for (int i = 0; i < 1200; i++) {
+    test_node_t* leaf = alloc_node(NULL, NULL, 50000 + i);
+    SKIP_gc_pin(leaf);
+  }
+  for (int i = 0; i < 540; i++) {
+    (void)sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
+  }
+  assert(g_gc_heap.block_set_len >= 512);
+  SKIP_gc_collect();
+
+  // Verify all 1200 pinned roots survived.
+  for (int i = 0; i < 1200; i++) {
+    test_node_t* leaf = (test_node_t*)*sk_gc_pin_slot((size_t)(1 + i));
+    assert(leaf != NULL && leaf->val == 50000 + i);
+  }
+  // Verify all 8 deep branches survived.
+  test_node_t* h = (test_node_t*)*sk_gc_pin_slot(0);
+  assert(h != NULL && h->val == -7);
+  test_node_t* qs[2] = {(test_node_t*)h->a, (test_node_t*)h->b};
+  test_node_t* ps[4] = {(test_node_t*)qs[0]->a, (test_node_t*)qs[0]->b,
+                        (test_node_t*)qs[1]->a, (test_node_t*)qs[1]->b};
+  for (int b = 0; b < 8; b++) {
+    test_node_t* c =
+        (test_node_t*)((b & 1) == 0 ? ps[b >> 1]->a : ps[b >> 1]->b);
+    for (int i = 299; i >= 0; i--) {
+      assert(c != NULL && c->val == b * 1000 + i);
+      c = (test_node_t*)c->a;
+    }
+    assert(c == NULL);
+  }
+  assert(g_gc_heap.block_set_len < 64);
+  SKIP_gc_clear_pins();
+  SKIP_gc_pop_frame(&empty_frame);
 }
 
 static void run_isolated(const char* name, void (*fn)(void)) {
@@ -838,6 +927,8 @@ int main(void) {
                test_copy_forward_bounds_and_sizes);
   run_isolated("test_empty_set_resets_addr_bounds",
                test_empty_set_resets_addr_bounds);
-  printf("GC native edge-case checks: OK (15 cases)\n");
+  run_isolated("test_par_major_frontier_edge_cases",
+               test_par_major_frontier_edge_cases);
+  printf("GC native edge-case checks: OK (16 cases)\n");
   return 0;
 }

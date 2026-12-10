@@ -2968,6 +2968,7 @@ typedef struct {
   void** roots;
   size_t* shared_idx;
   size_t frontier_end;
+  size_t chunk_size;
   uintptr_t vt_4g[SK_GC_VT4G_MAX];
   uint32_t vt_4g_count;
   uintptr_t* arr_vts;
@@ -3019,10 +3020,12 @@ static void* sk_gc_par_mark_worker(void* arg) {
   sk_gc_mark_stack_t stack = {NULL, 0, 0};
   sk_gc_mark_stack_init(&stack, STACK_INIT_CAPACITY);
   sk_gc_block_t* last_blk = NULL;
+  size_t chunk_size = job->chunk_size;
   for (;;) {
-    size_t start = __atomic_fetch_add(job->shared_idx, 16, __ATOMIC_RELAXED);
+    size_t start =
+        __atomic_fetch_add(job->shared_idx, chunk_size, __ATOMIC_RELAXED);
     if (start >= job->frontier_end) break;
-    size_t end = start + 16;
+    size_t end = start + chunk_size;
     if (end > job->frontier_end) end = job->frontier_end;
     for (size_t i = start; i < end; i++) {
       if (job->roots[i] != NULL) {
@@ -3248,10 +3251,26 @@ static void sk_gc_collect_major_internal(void) {
 #ifdef SKIP64
   size_t bfs_idx = 0;
   const size_t bfs_budget = 1024;
-  while (use_parallel ? (bfs_idx < stack->head && bfs_idx < bfs_budget)
-                      : (stack->head > 0)) {
-    char* obj = (char*)(use_parallel ? stack->data[bfs_idx++]
-                                     : sk_gc_mark_stack_pop(stack));
+  int use_bfs = use_parallel;
+  for (;;) {
+    char* obj;
+    if (use_bfs) {
+      if (bfs_idx >= stack->head) break;
+      if (bfs_idx >= bfs_budget) {
+        if (stack->head - bfs_idx > 1) break;
+        // Single-item frontier (e.g. linear chain): finish serially in O(1)
+        // stack space without spawning a 1-thread atomic worker.
+        stack->data[0] = stack->data[bfs_idx];
+        stack->head = 1;
+        use_bfs = 0;
+        obj = (char*)sk_gc_mark_stack_pop(stack);
+      } else {
+        obj = (char*)stack->data[bfs_idx++];
+      }
+    } else {
+      if (stack->head == 0) break;
+      obj = (char*)sk_gc_mark_stack_pop(stack);
+    }
 #else
   while (stack->head > 0) {
     char* obj = (char*)sk_gc_mark_stack_pop(stack);
@@ -3319,13 +3338,16 @@ static void sk_gc_collect_major_internal(void) {
   }
 
 #ifdef SKIP64
-  if (use_parallel && bfs_idx < stack->head) {
+  if (use_bfs && bfs_idx < stack->head) {
     size_t frontier_end = stack->head;
     size_t frontier_n = frontier_end - bfs_idx;
     size_t shared_idx = bfs_idx;
     uint32_t nt = g_gc_heap.gc_threads;
     if (nt > frontier_n) nt = (uint32_t)frontier_n;
     if (nt > 16) nt = 16;
+    size_t chunk_size = frontier_n / ((size_t)nt * 8);
+    if (chunk_size < 1) chunk_size = 1;
+    if (chunk_size > 16) chunk_size = 16;
     pthread_t tids[16];
     int created[16];
     memset(created, 0, sizeof(created));
@@ -3336,6 +3358,7 @@ static void sk_gc_collect_major_internal(void) {
       jobs[t].roots = stack->data;
       jobs[t].shared_idx = &shared_idx;
       jobs[t].frontier_end = frontier_end;
+      jobs[t].chunk_size = chunk_size;
       if (t > 0) {
         if (pthread_create(&tids[t], NULL, sk_gc_par_mark_worker, &jobs[t]) ==
             0) {
