@@ -577,6 +577,7 @@ static void sk_gc_mark_stack_free(sk_gc_mark_stack_t* st) {
 #define SK_GC_BLOCK_POOL_HARD_MAX 65536U  // 4 GiB upper sanity bound
 #define SK_GC_BLOCK_POOL_IDLE_FLOOR 64U   // keep >= 4 MiB warm blocks
 #define SK_GC_BLOCK_POOL_IDLE_DECAY_CYCLES 4U
+#define SK_GC_BLOCK_POOL_REFILL_BATCH 8U
 
 static pthread_mutex_t g_gc_block_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static sk_gc_block_t* g_gc_block_pool_head = NULL;
@@ -735,24 +736,37 @@ static void sk_gc_free_block_chain_os(sk_gc_block_t* head, int by_all_next) {
     overflow = next;
   }
 }
-#endif
-
-static sk_gc_block_t* sk_gc_alloc_block_os(void) {
-#ifdef SKIP64
+static sk_gc_block_t* sk_gc_alloc_block_os_batch(sk_gc_block_t** extra_head,
+                                                 size_t* extra_count,
+                                                 size_t max_extra) {
   pthread_once(&g_gc_sync_once, sk_gc_sync_init);
+  sk_gc_block_t* extra = NULL;
+  size_t extra_n = 0;
   pthread_mutex_lock(&g_gc_block_pool_mu);
   sk_gc_block_t* blk = g_gc_block_pool_head;
   if (blk != NULL) {
     g_gc_block_pool_head = blk->next;
     g_gc_block_pool_count--;
+    while (extra_n < max_extra && g_gc_block_pool_head != NULL) {
+      sk_gc_block_t* b = g_gc_block_pool_head;
+      g_gc_block_pool_head = b->next;
+      g_gc_block_pool_count--;
+      b->next = extra;
+      extra = b;
+      extra_n++;
+    }
     if (g_gc_block_pool_count < g_gc_block_pool_min_count) {
       g_gc_block_pool_min_count = g_gc_block_pool_count;
     }
     pthread_mutex_unlock(&g_gc_block_pool_mu);
     blk->next = NULL;
+    if (extra_head != NULL) *extra_head = extra;
+    if (extra_count != NULL) *extra_count = extra_n;
     return blk;
   }
   pthread_mutex_unlock(&g_gc_block_pool_mu);
+  if (extra_head != NULL) *extra_head = NULL;
+  if (extra_count != NULL) *extra_count = 0;
   void* raw = NULL;
   if (posix_memalign(&raw, SK_GC_BLOCK_SIZE, SK_GC_BLOCK_SIZE) != 0 ||
       raw == NULL) {
@@ -760,6 +774,12 @@ static sk_gc_block_t* sk_gc_alloc_block_os(void) {
     exit(ERROR_OUT_OF_MEMORY);
   }
   return (sk_gc_block_t*)raw;
+}
+#endif
+
+static sk_gc_block_t* sk_gc_alloc_block_os(void) {
+#ifdef SKIP64
+  return sk_gc_alloc_block_os_batch(NULL, NULL, 0);
 #else
   return (sk_gc_block_t*)sk_malloc(SK_GC_BLOCK_SIZE);
 #endif
@@ -3715,7 +3735,25 @@ static sk_gc_block_t* sk_gc_obtain_fresh_block_gen(uint8_t kind, int is_young,
     g_gc_heap.empty_blocks = blk->next;
     g_gc_heap.empty_block_count--;
   } else {
+#ifdef SKIP64
+    size_t max_extra = g_gc_heap.empty_block_limit;
+    if (max_extra > SK_GC_BLOCK_POOL_REFILL_BATCH - 1) {
+      max_extra = SK_GC_BLOCK_POOL_REFILL_BATCH - 1;
+    }
+    if (max_extra > 0) {
+      sk_gc_block_t* extra_head = NULL;
+      size_t extra_count = 0;
+      blk = sk_gc_alloc_block_os_batch(&extra_head, &extra_count, max_extra);
+      if (extra_head != NULL) {
+        g_gc_heap.empty_blocks = extra_head;
+        g_gc_heap.empty_block_count = extra_count;
+      }
+    } else {
+      blk = sk_gc_alloc_block_os();
+    }
+#else
     blk = sk_gc_alloc_block_os();
+#endif
   }
   blk->kind = kind;
   blk->has_young = 0;
