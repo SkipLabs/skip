@@ -4125,6 +4125,7 @@ void* SKIP_gc_worker_detach(void) {
   sk_gc_enabled = 0;
   sk_gc_in_collect = 0;
   sk_gc_exn_root = NULL;
+  sk_gc_stack_top = NULL;
   sk_obstack_set_gc_hook(NULL);
   sk_obstack_set_gc_mem_hooks(NULL, NULL);
   sk_obstack_set_gc_region_hooks(NULL, NULL, NULL, NULL, NULL);

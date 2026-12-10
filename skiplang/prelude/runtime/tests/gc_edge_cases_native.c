@@ -519,6 +519,61 @@ static void test_worker_transfer_records_vt4g(void) {
   assert(g_gc_heap.vt_4g_count >= 1 && !swept && val == 0x5678);
 }
 
+static void* worker_detach_reset_entry(void* raw) {
+  const void* parent_gc = raw;
+  for (int round = 0; round < 4; round++) {
+    sk_gc_set_parent_heap(parent_gc);
+    SKIP_gc_worker_enable();
+    assert(sk_obstack_gc_enabled() == 1);
+    assert(sk_gc_stack_top == NULL);
+
+    // Simulate an unwound shadow-stack frame and open regions before detach.
+    union {
+      sk_gc_frame_t hdr;
+      struct {
+        sk_gc_frame_t* prev;
+        uint32_t count;
+        uint32_t reserved;
+        void* roots[1];
+      } body;
+    } frame;
+    frame.body.roots[0] = NULL;
+    SKIP_gc_push_frame(&frame.hdr, 1);
+    (void)SKIP_new_Obstack();
+    (void)SKIP_gc_region_enter();
+
+    char* s = sk_string_create("worker_reuse_str", 16);
+    assert(sk_gc_owns_ptr(s) == 1);
+
+    void* det = SKIP_gc_worker_detach();
+    assert(sk_gc_stack_top == NULL);
+    assert(sk_obstack_gc_enabled() == 0);
+    assert(page == NULL);
+    SKIP_gc_worker_release(det);
+    sk_gc_set_parent_heap(NULL);
+  }
+
+  // After detach, obstack APIs must cleanly fall back to thread-local obstack.
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+  char* post = sk_string_create("post_detach_obstack", 19);
+  assert(strcmp(post, "post_detach_obstack") == 0);
+  assert(page != NULL);
+  SKIP_destroy_Obstack(saved);
+  return NULL;
+}
+
+// 12. SKIP_gc_worker_detach() must clear sk_gc_stack_top and leave worker
+//     threads clean for reuse or post-detach obstack fallback.
+static void test_worker_detach_clears_stack_top_and_reuse(void) {
+  setenv("SK_GC_STRESS", "1", 1);
+  setenv("SK_GC_VERIFY_WB", "1", 1);
+  SKIP_gc_enable();
+  pthread_t tid;
+  assert(pthread_create(&tid, NULL, worker_detach_reset_entry,
+                        (void*)sk_gc_get_current_heap()) == 0);
+  assert(pthread_join(tid, NULL) == 0);
+}
+
 static void run_isolated(const char* name, void (*fn)(void)) {
   fflush(stdout);
   fflush(stderr);
@@ -553,6 +608,8 @@ int main(void) {
   run_isolated("test_worker_obstack_gc_hooks", test_worker_obstack_gc_hooks);
   run_isolated("test_worker_transfer_records_vt4g",
                test_worker_transfer_records_vt4g);
-  printf("GC native edge-case checks: OK (11 cases)\n");
+  run_isolated("test_worker_detach_clears_stack_top_and_reuse",
+               test_worker_detach_clears_stack_top_and_reuse);
+  printf("GC native edge-case checks: OK (12 cases)\n");
   return 0;
 }
