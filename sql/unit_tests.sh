@@ -346,9 +346,9 @@ else
     fail "MULTIPLE ID"
 fi
 
-for f in test/unit/checks/*.sql;
-do
-    base=$(basename "$f" .sql)
+run_select_check() {
+    local base
+    base=$(basename "$1" .sql)
     if diff -q <(cat "test/unit/checks/$base.sql" | $SKDB --always-allow-joins 2>&1) "test/unit/checks/$base.exp" > /dev/null 2>&1; then
         pass "SELECT CHECK - $base"
     else
@@ -360,7 +360,10 @@ do
         echo "Wanted:"
         cat "test/unit/checks/$base.exp"
     fi
-done
+}
+export SKDB
+export -f pass fail run_select_check
+parallel --keep-order run_select_check ::: test/unit/checks/*.sql
 
 if cat test/unit/test_alter_table_add_col.sql | $SKDB | tr '\n' 'S' | grep -q '1|1S3|3S3S1|1S3|3S3|5S5S1|1S3|3S3|5S3|9S9S' ; then
     pass "ALTER TABLE ADD COLUMN"
