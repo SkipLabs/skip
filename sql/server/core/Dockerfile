@@ -14,9 +14,9 @@ WORKDIR /skdb/sql/server/core
 RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
     ../gradlew dependencies --no-daemon --console plain
 
-# Copy remaining server source only so non-Java repo changes do not invalidate
-# the Gradle build.
-COPY sql/server/ /skdb/sql/server/
+# Copy only core Kotlin sources so edits to deploy/, dev/, pg/, test/, or
+# Dockerfiles do not invalidate the Gradle build.
+COPY sql/server/core/src/ /skdb/sql/server/core/src/
 
 # Build
 RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
