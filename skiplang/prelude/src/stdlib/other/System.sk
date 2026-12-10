@@ -98,7 +98,7 @@ fun print_error_ln<T: readonly Show>(value: T): void {
 class EndOfFile() extends Exception
 
 @export("SKIP_throw_EndOfFile")
-fun throwEndOfFile(): void {
+fun throwEndOfFile(): never {
   throw EndOfFile()
 }
 
@@ -109,22 +109,20 @@ fun throwEndOfFile(): void {
 native fun print_stack_trace(): void;
 
 @debug
-@no_return
 @cpp_runtime
 @no_alloc
-native fun print_last_exception_stack_trace_and_exit(Exception): void;
+native fun print_last_exception_stack_trace_and_exit(Exception): never;
 
 @debug
-fun skipExit<T>(res: Int): T {
+fun skipExit(res: Int): never {
   exit(res);
-  invariant_violation("never")
+  never
 }
 
 @debug
-@no_return
 @cpp_extern
 @no_alloc
-native fun exit(Int): void;
+native fun exit(Int): never;
 
 class DivisionByZeroException() extends Exception {
   fun getMessage(): String {
@@ -142,7 +140,7 @@ class InvariantViolation(msg: String) extends Exception {
 const print_stack_on_invariant_violation: Bool = false;
 
 @no_inline
-fun invariant_violation<T>(msg: String): T {
+fun invariant_violation(msg: String): never {
   ex = InvariantViolation(msg);
   if (print_stack_on_invariant_violation) {
     print_last_exception_stack_trace_and_exit(ex);

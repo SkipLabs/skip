@@ -109,11 +109,11 @@ untracked fun waitpid(pid: Int, nohang: Bool = false): Int {
 @allow_tracked_call
 @cpp_extern("SKIP_posix_execvp")
 @no_alloc
-untracked native fun internalExecvp(args: Array<String>): void;
+untracked native fun internalExecvp(args: Array<String>): never;
 
-fun execvp<T>(args: Array<String>): T {
+fun execvp(args: Array<String>): never {
   internalExecvp(args);
-  invariant_violation("unreachable")
+  never
 }
 
 @allow_tracked_call
