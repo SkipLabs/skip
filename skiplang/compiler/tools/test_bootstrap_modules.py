@@ -385,6 +385,35 @@ class BootstrapModuleTests(unittest.TestCase):
         (objs / "vtables.ll").write_text("; vtables changed\n")
         self.assertNotEqual(run_check().returncode, 0)
 
+    def test_skargo_no_link_probe_and_codegen_units_override(self):
+        default = self.make(
+            "-n", "STAGE_DEPS=0", "SKC_CODEGEN_UNITS=8", "stage1/bin/skc"
+        )
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertNotIn("--no-link", default.stdout)
+        self.assertIn("--codegen-units=8", default.stdout)
+
+        for stage, prev in ((1, 0), (2, 1), (3, 2)):
+            for target in (
+                f"stage{stage}/bin/skc",
+                f"stage{stage}/bin/skfmt",
+                f"stage{stage}/bin/skargo",
+            ):
+                res = self.make(
+                    "-n",
+                    "STAGE_DEPS=0",
+                    "SKC_CODEGEN_UNITS=8",
+                    "SKARGO_NO_LINK=1",
+                    target,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(
+                    f"stage{prev}/bin/skargo build --help", res.stdout
+                )
+                self.assertIn("echo --no-link", res.stdout)
+                self.assertIn("--codegen-units=1", res.stdout)
+                self.assertNotIn("--codegen-units=8", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
