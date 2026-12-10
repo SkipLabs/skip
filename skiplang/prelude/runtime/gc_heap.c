@@ -203,6 +203,8 @@ typedef struct {
   size_t block_count;
   size_t large_count;
   size_t old_bytes;
+  uintptr_t min_addr;
+  uintptr_t max_addr;
   sk_gc_block_t* blocks;
   sk_gc_block_t* recyclable[2];
   sk_gc_block_t* evac_blk[2];
@@ -1582,6 +1584,12 @@ static inline sk_gc_region_t* sk_gc_find_region(uint32_t rid) {
   return &g_gc_heap.region_stack[0];
 }
 
+static inline void sk_gc_reg_note_range(sk_gc_region_t* reg, uintptr_t start,
+                                        uintptr_t end) {
+  if (reg->min_addr == 0 || start < reg->min_addr) reg->min_addr = start;
+  if (end > reg->max_addr) reg->max_addr = end;
+}
+
 static inline void sk_gc_reg_link_block(sk_gc_region_t* reg,
                                         sk_gc_block_t* blk) {
   blk->region_id = reg->id;
@@ -1590,6 +1598,8 @@ static inline void sk_gc_reg_link_block(sk_gc_region_t* reg,
   if (reg->blocks != NULL) reg->blocks->reg_prev = blk;
   reg->blocks = blk;
   reg->block_count++;
+  sk_gc_reg_note_range(reg, (uintptr_t)blk + SK_GC_DATA_START,
+                       (uintptr_t)blk + SK_GC_BLOCK_SIZE);
 }
 
 static inline void sk_gc_reg_unlink_block(sk_gc_block_t* blk) {
@@ -3225,6 +3235,8 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
     sk_gc_region_t* cur_reg = &g_gc_heap.region_stack[g_gc_heap.region_depth];
     lg->region_id = cur_reg->id;
     cur_reg->large_count++;
+    sk_gc_reg_note_range(cur_reg, (uintptr_t)(lg + 1),
+                         (uintptr_t)(lg + 1) + alloc_sz);
   }
   lg->payload_size = alloc_sz;
   lg->obj_ptr = NULL;
@@ -3426,50 +3438,21 @@ static void sk_gc_remset_prune_region(uint32_t rid) {
 }
 
 #ifdef SKIP64
-__attribute__((noinline)) static int sk_gc_native_stack_has_region_root(
-    uint32_t rid, void* const* ignore_roots, uint32_t ignore_count) {
-#if defined(__x86_64__)
-  uintptr_t regs[6];
-  __asm__ volatile(
-      "movq %%rbx, %0\n\t"
-      "movq %%rbp, %1\n\t"
-      "movq %%r12, %2\n\t"
-      "movq %%r13, %3\n\t"
-      "movq %%r14, %4\n\t"
-      "movq %%r15, %5\n\t"
-      : "=m"(regs[0]), "=m"(regs[1]), "=m"(regs[2]), "=m"(regs[3]),
-        "=m"(regs[4]), "=m"(regs[5])
-      :
-      : "memory");
-  volatile uintptr_t lo_val = (uintptr_t)regs;
-#elif defined(__aarch64__)
-  uintptr_t regs[11];
-  __asm__ volatile(
-      "stp x19, x20, [%0, #0]\n\t"
-      "stp x21, x22, [%0, #16]\n\t"
-      "stp x23, x24, [%0, #32]\n\t"
-      "stp x25, x26, [%0, #48]\n\t"
-      "stp x27, x28, [%0, #64]\n\t"
-      "str x29, [%0, #80]\n\t"
-      :
-      : "r"(regs)
-      : "memory");
-  volatile uintptr_t lo_val = (uintptr_t)regs;
-#else
-  jmp_buf regs;
-  memset(&regs, 0, sizeof(regs));
-  (void)setjmp(regs);
-  volatile uintptr_t lo_val = (uintptr_t)&regs;
-#endif
-  uintptr_t lo = lo_val;
-  uintptr_t hi = g_gc_heap.stack_high;
-  if (hi <= lo) return 0;
+__attribute__((noinline)) static int sk_gc_scan_region_range(
+    const sk_gc_region_t* reg, uintptr_t lo, uintptr_t hi,
+    void* const* ignore_roots, uint32_t ignore_count) {
+  uintptr_t rmin = reg->min_addr;
+  uintptr_t rmax = reg->max_addr;
+  if (rmin == 0 || rmin >= rmax || hi <= lo) return 0;
+  uintptr_t rspan = rmax - rmin;
+  uint32_t rid = reg->id;
+  int has_large = reg->large_count > 0 && g_gc_heap.large_set_len > 0;
   lo = (lo + 7) & ~(uintptr_t)7;
   hi = hi & ~(uintptr_t)7;
   for (uintptr_t p = lo; p < hi; p += sizeof(uintptr_t)) {
     uintptr_t w;
     memcpy(&w, (const void*)p, sizeof(w));
-    if (w < SK_GC_BLOCK_SIZE) continue;
+    if (__builtin_expect((w - rmin) >= rspan, 1)) continue;
     int ignored = 0;
     for (uint32_t j = 0; j < ignore_count; j++) {
       if ((uintptr_t)ignore_roots[j] == w) {
@@ -3515,7 +3498,7 @@ __attribute__((noinline)) static int sk_gc_native_stack_has_region_root(
       }
       continue;
     }
-    if (g_gc_heap.large_set_len > 0) {
+    if (has_large) {
       sk_gc_large_t* lg = sk_gc_find_large_obj((const void*)w);
       if (lg != NULL && lg->region_id == rid) {
         size_t total_bytes = 0;
@@ -3537,12 +3520,56 @@ __attribute__((noinline)) static int sk_gc_native_stack_has_region_root(
   }
   return 0;
 }
+
+__attribute__((noinline)) static int sk_gc_native_stack_has_region_root(
+    const sk_gc_region_t* reg, void* const* ignore_roots,
+    uint32_t ignore_count) {
+#if defined(__x86_64__)
+  uintptr_t regs[6];
+  __asm__ volatile(
+      "movq %%rbx, %0\n\t"
+      "movq %%rbp, %1\n\t"
+      "movq %%r12, %2\n\t"
+      "movq %%r13, %3\n\t"
+      "movq %%r14, %4\n\t"
+      "movq %%r15, %5\n\t"
+      : "=m"(regs[0]), "=m"(regs[1]), "=m"(regs[2]), "=m"(regs[3]),
+        "=m"(regs[4]), "=m"(regs[5])
+      :
+      : "memory");
+  volatile uintptr_t lo_val = (uintptr_t)regs;
+#elif defined(__aarch64__)
+  uintptr_t regs[11];
+  __asm__ volatile(
+      "stp x19, x20, [%0, #0]\n\t"
+      "stp x21, x22, [%0, #16]\n\t"
+      "stp x23, x24, [%0, #32]\n\t"
+      "stp x25, x26, [%0, #48]\n\t"
+      "stp x27, x28, [%0, #64]\n\t"
+      "str x29, [%0, #80]\n\t"
+      :
+      : "r"(regs)
+      : "memory");
+  volatile uintptr_t lo_val = (uintptr_t)regs;
+#else
+  jmp_buf regs;
+  memset(&regs, 0, sizeof(regs));
+  (void)setjmp(regs);
+  volatile uintptr_t lo_val = (uintptr_t)&regs;
+#endif
+  // Keep `rmin`/`rmax` in the `noinline` callee's lower stack frame so the
+  // scan range `[lo_val, stack_high)` never sees its own `min_addr` bound.
+  return sk_gc_scan_region_range(reg, lo_val, g_gc_heap.stack_high,
+                                 ignore_roots, ignore_count);
+}
 #endif
 
 static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
                                                 void* const* ignore_roots,
                                                 uint32_t ignore_count) {
+  if (reg->block_count == 0 && reg->large_count == 0) return 0;
   uint32_t rid = reg->id;
+  int has_large = reg->large_count > 0 && g_gc_heap.large_set_len > 0;
   // Never ignore `sk_gc_exn_root` or `SKIP_getExn()`: region evacuation cannot
   // rewrite the runtime's `exn` global, so if an active exception lives in
   // `rid`, fall back to a safe merge instead of leaving `SKIP_getExn()`
@@ -3553,7 +3580,7 @@ static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
     if (p == NULL) continue;
     sk_gc_block_t* blk = sk_gc_find_block(p);
     if (blk != NULL && blk->region_id == rid) return 1;
-    if (g_gc_heap.large_set_len > 0) {
+    if (has_large) {
       sk_gc_large_t* lg = sk_gc_find_large_obj(p);
       if (lg != NULL && lg->region_id == rid) return 1;
     }
@@ -3571,7 +3598,7 @@ static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
     if (ignored) continue;
     sk_gc_block_t* blk = sk_gc_find_block(p);
     if (blk != NULL && blk->region_id == rid) return 1;
-    if (g_gc_heap.large_set_len > 0) {
+    if (has_large) {
       sk_gc_large_t* lg = sk_gc_find_large_obj(p);
       if (lg != NULL && lg->region_id == rid) return 1;
     }
@@ -3585,7 +3612,7 @@ static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
       if (p == NULL) continue;
       sk_gc_block_t* blk = sk_gc_find_block(p);
       if (blk != NULL && blk->region_id == rid) return 1;
-      if (g_gc_heap.large_set_len > 0) {
+      if (has_large) {
         sk_gc_large_t* lg = sk_gc_find_large_obj(p);
         if (lg != NULL && lg->region_id == rid) return 1;
       }
@@ -3600,7 +3627,7 @@ static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
   // and do not scan their own dead stack spill slots.)
   if (reg->is_obstack_region && sk_gc_stack_top == NULL &&
       g_gc_heap.stack_high != 0) {
-    if (sk_gc_native_stack_has_region_root(rid, ignore_roots, ignore_count)) {
+    if (sk_gc_native_stack_has_region_root(reg, ignore_roots, ignore_count)) {
       return 1;
     }
   }
@@ -3792,6 +3819,11 @@ static void sk_gc_region_merge_into(sk_gc_region_t* src, sk_gc_region_t* dst) {
   }
   dst->old_bytes += src->old_bytes;
   src->old_bytes = 0;
+  if (src->min_addr != 0) {
+    sk_gc_reg_note_range(dst, src->min_addr, src->max_addr);
+    src->min_addr = 0;
+    src->max_addr = 0;
+  }
   for (int k = 0; k < 2; k++) {
     while (src->recyclable[k] != NULL) {
       sk_gc_block_t* rb = sk_gc_reg_recyclable_pop(src, (uint8_t)k);
@@ -3908,6 +3940,8 @@ static char* sk_gc_region_evac_obj(sk_gc_mark_stack_t* scan_q, char* obj,
       lg->region_id = dst_reg->id;
       if (src_reg->large_count > 0) src_reg->large_count--;
       dst_reg->large_count++;
+      sk_gc_reg_note_range(dst_reg, (uintptr_t)(lg + 1),
+                           (uintptr_t)(lg + 1) + lg->payload_size);
       if (lg->gen == SK_GC_GEN_YOUNG) {
         *out_points_to_young = 1;
       } else {
