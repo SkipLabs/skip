@@ -1388,31 +1388,44 @@ static char* sk_gc_obj_mem_and_size(char* obj, int* out_is_string,
   return obj - left;
 }
 
+// Iterate every non-null/null reference slot in `owner` described by `ty`'s
+// `m_refMask` bitmap, binding `void** slot_var` (plus `_sk_e` / `_sk_w` for
+// diagnostics) inline with zero call overhead.
+#define SK_GC_FOR_EACH_REF_SLOT(owner_expr, ty_expr, slot_var, body)         \
+  do {                                                                       \
+    char* _sk_owner = (owner_expr);                                          \
+    SKIP_gc_type_t* _sk_ty = (ty_expr);                                      \
+    size_t _sk_len = skip_object_len(_sk_ty, _sk_owner);                     \
+    size_t _sk_elem_sz = (size_t)_sk_ty->m_userByteSize;                     \
+    size_t _sk_words = _sk_elem_sz / sizeof(void*);                          \
+    const size_t _sk_mask_bits = sizeof(_sk_ty->m_refMask[0]) * 8;           \
+    size_t _sk_mask_words = (_sk_words + _sk_mask_bits - 1) / _sk_mask_bits; \
+    for (size_t _sk_e = 0; _sk_e < _sk_len; _sk_e++) {                       \
+      char* _sk_elem = _sk_owner + _sk_e * _sk_elem_sz;                      \
+      for (size_t _sk_mi = 0; _sk_mi < _sk_mask_words; _sk_mi++) {           \
+        uint64_t _sk_m = (uint64_t)_sk_ty->m_refMask[_sk_mi];                \
+        size_t _sk_base_w = _sk_mi * _sk_mask_bits;                          \
+        while (_sk_m != 0) {                                                 \
+          unsigned _sk_bit = (unsigned)__builtin_ctzll(_sk_m);               \
+          _sk_m &= _sk_m - 1;                                                \
+          size_t _sk_w = _sk_base_w + _sk_bit;                               \
+          if (_sk_w >= _sk_words) break;                                     \
+          void** slot_var = (void**)(_sk_elem + _sk_w * sizeof(void*));      \
+          body                                                               \
+        }                                                                    \
+      }                                                                      \
+    }                                                                        \
+  } while (0)
+
 static void sk_gc_push_obj_children(sk_gc_mark_stack_t* st, char* obj,
                                     SKIP_gc_type_t* ty) {
   if (ty == NULL || (ty->m_refsHintMask & 1) == 0) return;
-  size_t len = skip_object_len(ty, obj);
-  size_t elem_sz = (size_t)ty->m_userByteSize;
-  size_t words = elem_sz / sizeof(void*);
-  const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
-  size_t mask_words = (words + mask_bits - 1) / mask_bits;
-  for (size_t e = 0; e < len; e++) {
-    char* elem = obj + e * elem_sz;
-    for (size_t mi = 0; mi < mask_words; mi++) {
-      uint64_t m = (uint64_t)ty->m_refMask[mi];
-      size_t base_w = mi * mask_bits;
-      while (m != 0) {
-        unsigned bit = (unsigned)__builtin_ctzll(m);
-        m &= m - 1;
-        size_t w = base_w + bit;
-        if (w >= words) break;
-        void* child = *(void**)(elem + w * sizeof(void*));
-        if (child != NULL) {
-          sk_gc_mark_stack_push(st, child);
-        }
-      }
+  SK_GC_FOR_EACH_REF_SLOT(obj, ty, slot, {
+    void* child = *slot;
+    if (child != NULL) {
+      sk_gc_mark_stack_push(st, child);
     }
-  }
+  });
 }
 
 static void sk_gc_mark_line_span(uint64_t bits[SK_GC_LINE_WORDS],
@@ -1479,26 +1492,18 @@ static void sk_gc_verify_obj_edges(char* owner, int in_remset) {
   if (SKIP_is_string(owner)) return;
   SKIP_gc_type_t* ty = get_gc_type(owner);
   if (ty == NULL || (ty->m_refsHintMask & 1) == 0) return;
-  size_t len = skip_object_len(ty, owner);
-  size_t elem_sz = (size_t)ty->m_userByteSize;
-  size_t words = elem_sz / sizeof(void*);
-  const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
-  for (size_t e = 0; e < len; e++) {
-    char* elem = owner + e * elem_sz;
-    for (size_t w = 0; w < words; w++) {
-      if ((ty->m_refMask[w / mask_bits] >> (w % mask_bits)) & 1) {
-        void* child = *(void**)(elem + w * sizeof(void*));
-        if (child != NULL && sk_gc_is_young_ptr(child) && !in_remset) {
-          fprintf(stderr,
-                  "FATAL [SK_GC_VERIFY_WB]: missed write barrier! "
-                  "OLD owner=%p (kind=%u userSize=%zu elem=%zu word=%zu) "
-                  "-> YOUNG child=%p\n",
-                  (void*)owner, (unsigned)ty->m_kind, elem_sz, e, w, child);
-          abort();
-        }
-      }
+  SK_GC_FOR_EACH_REF_SLOT(owner, ty, slot, {
+    void* child = *slot;
+    if (child != NULL && sk_gc_is_young_ptr(child) && !in_remset) {
+      fprintf(stderr,
+              "FATAL [SK_GC_VERIFY_WB]: missed write barrier! "
+              "OLD owner=%p (kind=%u userSize=%zu elem=%zu word=%zu) "
+              "-> YOUNG child=%p\n",
+              (void*)owner, (unsigned)ty->m_kind, (size_t)ty->m_userByteSize,
+              _sk_e, _sk_w, child);
+      abort();
     }
-  }
+  });
 }
 
 static void sk_gc_verify_write_barriers(void) {
@@ -2259,32 +2264,15 @@ static void sk_gc_scan_and_update_children(sk_gc_mark_stack_t* scan_q,
   if (obj == NULL || SKIP_is_string(obj)) return;
   SKIP_gc_type_t* ty = get_gc_type(obj);
   if (ty == NULL || (ty->m_refsHintMask & 1) == 0) return;
-  size_t len = skip_object_len(ty, obj);
-  size_t elem_sz = (size_t)ty->m_userByteSize;
-  size_t words = elem_sz / sizeof(void*);
-  const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
-  size_t mask_words = (words + mask_bits - 1) / mask_bits;
-  for (size_t e = 0; e < len; e++) {
-    char* elem = obj + e * elem_sz;
-    for (size_t mi = 0; mi < mask_words; mi++) {
-      uint64_t m = (uint64_t)ty->m_refMask[mi];
-      size_t base_w = mi * mask_bits;
-      while (m != 0) {
-        unsigned bit = (unsigned)__builtin_ctzll(m);
-        m &= m - 1;
-        size_t w = base_w + bit;
-        if (w >= words) break;
-        void** slot = (void**)(elem + w * sizeof(void*));
-        void* child = *slot;
-        if (child != NULL) {
-          void* updated = sk_gc_evacuate_or_mark(scan_q, (char*)child, mctx);
-          if (updated != child) {
-            *slot = updated;
-          }
-        }
+  SK_GC_FOR_EACH_REF_SLOT(obj, ty, slot, {
+    void* child = *slot;
+    if (child != NULL) {
+      void* updated = sk_gc_evacuate_or_mark(scan_q, (char*)child, mctx);
+      if (updated != child) {
+        *slot = updated;
       }
     }
-  }
+  });
 }
 
 static void sk_gc_collect_minor_internal(void) {
@@ -3854,34 +3842,17 @@ static size_t sk_gc_region_evacuate_roots(void** roots, uint32_t count,
     SKIP_gc_type_t* ty = get_gc_type(owner);
     if (ty == NULL || (ty->m_refsHintMask & 1) == 0) continue;
     int has_young_child = 0;
-    size_t len = skip_object_len(ty, owner);
-    size_t elem_sz = (size_t)ty->m_userByteSize;
-    size_t words = elem_sz / sizeof(void*);
-    const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
-    size_t mask_words = (words + mask_bits - 1) / mask_bits;
-    for (size_t e = 0; e < len; e++) {
-      char* elem = owner + e * elem_sz;
-      for (size_t mi = 0; mi < mask_words; mi++) {
-        uint64_t m = (uint64_t)ty->m_refMask[mi];
-        size_t base_w = mi * mask_bits;
-        while (m != 0) {
-          unsigned bit = (unsigned)__builtin_ctzll(m);
-          m &= m - 1;
-          size_t w = base_w + bit;
-          if (w >= words) break;
-          void** slot = (void**)(elem + w * sizeof(void*));
-          void* child = *slot;
-          if (child != NULL) {
-            void* updated =
-                sk_gc_region_evac_obj(scan_q, (char*)child, src_rid, src_reg,
-                                      dst_reg, &evac_bytes, &has_young_child);
-            if (updated != child) {
-              *slot = updated;
-            }
-          }
+    SK_GC_FOR_EACH_REF_SLOT(owner, ty, slot, {
+      void* child = *slot;
+      if (child != NULL) {
+        void* updated =
+            sk_gc_region_evac_obj(scan_q, (char*)child, src_rid, src_reg,
+                                  dst_reg, &evac_bytes, &has_young_child);
+        if (updated != child) {
+          *slot = updated;
         }
       }
-    }
+    });
     if (has_young_child) {
       sk_gc_block_t* oblk = sk_gc_find_block(owner);
       if (oblk != NULL) {
@@ -4263,33 +4234,16 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
     if (owner == NULL || SKIP_is_string(owner)) continue;
     SKIP_gc_type_t* ty = get_gc_type(owner);
     if (ty == NULL || (ty->m_refsHintMask & 1) == 0) continue;
-    size_t len = skip_object_len(ty, owner);
-    size_t elem_sz = (size_t)ty->m_userByteSize;
-    size_t words = elem_sz / sizeof(void*);
-    const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
-    size_t mask_words = (words + mask_bits - 1) / mask_bits;
-    for (size_t e = 0; e < len; e++) {
-      char* elem = owner + e * elem_sz;
-      for (size_t mi = 0; mi < mask_words; mi++) {
-        uint64_t m = (uint64_t)ty->m_refMask[mi];
-        size_t base_w = mi * mask_bits;
-        while (m != 0) {
-          unsigned bit = (unsigned)__builtin_ctzll(m);
-          m &= m - 1;
-          size_t w = base_w + bit;
-          if (w >= words) break;
-          void** slot = (void**)(elem + w * sizeof(void*));
-          void* child = *slot;
-          if (child != NULL) {
-            void* moved = sk_gc_worker_transfer_obj(det, &scan_q, (char*)child);
-            if (moved != child) {
-              *slot = moved;
-            }
-            SKIP_gc_write_barrier(owner, moved);
-          }
+    SK_GC_FOR_EACH_REF_SLOT(owner, ty, slot, {
+      void* child = *slot;
+      if (child != NULL) {
+        void* moved = sk_gc_worker_transfer_obj(det, &scan_q, (char*)child);
+        if (moved != child) {
+          *slot = moved;
         }
+        SKIP_gc_write_barrier(owner, moved);
       }
-    }
+    });
   }
 
   sk_gc_mark_stack_free(&scan_q);
