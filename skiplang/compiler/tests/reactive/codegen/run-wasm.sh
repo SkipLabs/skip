@@ -259,6 +259,170 @@ for opt in O0 O2; do
   echo "ok   wasm @gc region scope -$opt"
 done
 
+# Wasm32 Skip-level GC edge-case test (#2057): exercises exception payload
+# survival across @gc unwind (N2), OLD large-object region exit (N4), >64
+# nested @gc throws without region_depth leak (N9), live locals rooted across
+# @may_alloc try/catch Invoke (C1), and single-field mutable stack-box updated
+# across GC / try-catch (C2).
+cat > "$out/gc_edge_cases_wasm.sk" <<'EOF'
+class WPayload(tag: String, items: Array<Int>) uses Equality
+class WPayloadExn(payload: WPayload) extends Exception {
+  fun getMessage(): String {
+    `${this.payload.tag}:${this.payload.items.size()}`
+  }
+}
+mutable class WSingleRefBox(mutable value: String)
+
+@no_inline
+fun wAllocScratch(fill: Int): Int {
+  chunks = Array::fillBy(64, i -> Array::fill(1024, fill + i));
+  chunks.size()
+}
+
+@no_inline
+@gc
+fun wGcThrowPayload(tag: String, count: Int): Int {
+  n = wAllocScratch(5);
+  items = Array::fillBy(count, i -> i * 2 + n);
+  throw WPayloadExn(WPayload(`${tag}-${n}`, items))
+}
+
+@no_inline
+@gc
+fun wGcNestedThrow(depth: Int, tag: String): void {
+  _ = Array::fillBy(4, i -> `${tag}-${i}`);
+  if (depth <= 0) {
+    throw WPayloadExn(WPayload(tag, Array[depth, 1]))
+  };
+  wGcNestedThrow(depth - 1, tag)
+}
+
+@no_inline
+@gc
+fun wGcOldLargeExit(round: Int): Int {
+  // > 16 KiB large array promoted to OLD gen via localGC() before region exit.
+  big = Array::fill(4096, round);
+  _ = Array::fillBy(16, i -> Array::fill(1024, i));
+  localGC();
+  big.size()
+}
+
+@no_inline
+fun wAllocatingCallee(round: Int, shouldThrow: Bool): String {
+  _ = Array::fillBy(24, i -> Array::fill(1024, round + i));
+  localGC();
+  if (shouldThrow) {
+    throw WPayloadExn(WPayload(`err-${round}`, Array[round]))
+  };
+  `ok-${round}`
+}
+
+@export("run_smoke")
+fun run_smoke(arg: Int): Int {
+  // N2: exception carrying heap fields survives @gc unwind + overwrite
+  caught: ?WPayloadExn = None();
+  try {
+    _ = wGcThrowPayload("n2", arg + 3)
+  } catch {
+  | e @ WPayloadExn _ -> !caught = Some(e)
+  | exn -> throw exn
+  };
+  _ = wAllocScratch(99);
+  e = caught.fromSome();
+  n2Ok = if (
+    e.getMessage() == `n2-64:${arg + 3}` &&
+    e.payload.items[arg + 2] == (arg + 2) * 2 + 64
+  ) 1 else 0;
+
+  // N4: OLD large object freed on @gc exit
+  largeSum = 0;
+  for (r in Range(0, 6)) !largeSum = largeSum + wGcOldLargeExit(r);
+  n4Ok = if (largeSum == 6 * 4096) 1 else 0;
+
+  // N9: > 64 nested @gc throws must not leak region_depth
+  throws = 0;
+  for (i in Range(0, 72)) {
+    try {
+      wGcNestedThrow(2, `t-${i}`)
+    } catch {
+    | WPayloadExn _ -> !throws = throws + 1
+    | exn -> throw exn
+    }
+  };
+  n9Ok = if (throws == 72) 1 else 0;
+
+  // C1: live locals rooted across try/catch Invoke calling allocating helper
+  c1Ok = 1;
+  for (r in Range(0, 6)) {
+    liveStr = `keep-${r}-` + "x".repeat(32);
+    liveArr = Array::fillBy(4, i -> r * 10 + i);
+    out = try {
+      wAllocatingCallee(r, r % 2 == 1)
+    } catch {
+    | ex @ WPayloadExn _ -> ex.getMessage()
+    | exn -> throw exn
+    };
+    expected = if (r % 2 == 1) `err-${r}:1` else `ok-${r}`;
+    if (
+      liveStr != `keep-${r}-` + "x".repeat(32) ||
+      liveArr[3] != r * 10 + 3 ||
+      out != expected
+    ) {
+      !c1Ok = 0
+    }
+  };
+
+  // C2: single-field mutable stack-box updated across GC + try/catch
+  box = mutable WSingleRefBox("init-" + "a".repeat(16));
+  c2Ok = 1;
+  for (r in Range(0, 8)) {
+    _ = Array::fillBy(16, i -> Array::fill(1024, i));
+    localGC();
+    next = `box-${r}-` + "b".repeat(32);
+    box.!value = next;
+    _ = try {
+      wAllocatingCallee(r, r % 3 == 0)
+    } catch {
+    | WPayloadExn _ -> "caught"
+    | exn -> throw exn
+    };
+    if (box.value != `box-${r}-` + "b".repeat(32)) {
+      !c2Ok = 0
+    }
+  };
+
+  n2Ok * 10000 + n4Ok * 1000 + n9Ok * 100 + c1Ok * 10 + c2Ok
+}
+EOF
+
+for opt in O0 O2; do
+  wasm_edge="$out/gc_edge_cases_wasm-$opt.wasm"
+  if ! "$SKC" "-$opt" \
+      --target=wasm32-unknown-unknown --sysroot "$WASM_SYSROOT" \
+      -o "$wasm_edge" "$out/gc_edge_cases_wasm.sk" > "$out/gc_edge_cases_wasm-$opt.log" 2>&1; then
+    echo "FAIL wasm GC edge cases -$opt: compilation (see $out/gc_edge_cases_wasm-$opt.log)"
+    fail=1; continue
+  fi
+  for ll in "$wasm_edge.objs"/*.ll; do
+    if ! "$LLVM_DIR/opt" -passes=verify -disable-output "$ll" > "$out/gc_edge_cases_wasm-$opt.verify" 2>&1 ||
+       [ -s "$out/gc_edge_cases_wasm-$opt.verify" ]; then
+      echo "FAIL wasm GC edge cases -$opt: LLVM verifier on $ll"
+      fail=1; continue 2
+    fi
+  done
+  if [ -n "$NODE" ]; then
+    if ! got=$("$NODE" "$here/wasm/run-wasm.mjs" "$wasm_edge" 5); then
+      echo "FAIL wasm GC edge cases -$opt: node execution failed"
+      fail=1; continue
+    fi
+    if [ "$got" != "11111" ]; then
+      echo "FAIL wasm GC edge cases -$opt: got $got, expected 11111"
+      fail=1; continue
+    fi
+  fi
+  echo "ok   wasm GC edge cases -$opt"
+done
+
 if [ "$fail" -ne 0 ] && [ "$cleanup_out" = true ]; then
   trap - EXIT
   echo "Kept failing wasm test artifacts in $out" >&2

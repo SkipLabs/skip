@@ -1,0 +1,154 @@
+module Native_GcEdgeCases;
+
+// Skip-level compiler/runtime regression tests for hybrid generational GC
+// edge cases (#2057):
+// - N2: exception carrying heap fields thrown out of an @gc region
+// - N4: OLD-generation large objects freed on @gc region exit
+// - N5: repeated @gc region evacuation charging old_bytes_since_major
+// - N9: >64 nested @gc throws must not leak region_depth
+// - C1: live GC pointers rooted across @may_alloc Invoke (try/catch)
+// - C2: single-field mutable stack-box updated across GC / try-catch
+
+class Payload(tag: String, items: Array<Int>) uses Equality
+
+class EdgeExn(payload: Payload) extends Exception {
+  fun getMessage(): String {
+    `${this.payload.tag}:${this.payload.items.size()}`
+  }
+}
+
+mutable class SingleRefBox(mutable value: String)
+
+@no_inline
+fun allocScratch(fill: Int): Int {
+  chunks = Array::fillBy(320, i -> Array::fill(1024, fill + i));
+  chunks.size()
+}
+
+@no_inline
+@gc
+fun gcThrowPayload(tag: String, count: Int): String {
+  n = allocScratch(5);
+  items = Array::fillBy(count, i -> i * 2 + n);
+  throw EdgeExn(Payload(`${tag}-${n}`, items))
+}
+
+@no_inline
+@gc
+fun gcNestedThrow(depth: Int, tag: String): void {
+  _ = Array::fillBy(8, i -> `${tag}-${i}`);
+  if (depth <= 0) {
+    throw EdgeExn(Payload(tag, Array[depth, 1]))
+  };
+  gcNestedThrow(depth - 1, tag)
+}
+
+@no_inline
+@gc
+fun gcOldLargeExit(round: Int): Int {
+  big = Array::fill(4096, round);
+  _ = Array::fillBy(64, i -> Array::fill(1024, i));
+  localGC();
+  big.size()
+}
+
+@no_inline
+@gc
+fun gcEvacuate(round: Int): Array<Array<Int>> {
+  _ = allocScratch(round);
+  Array::fillBy(32, i -> Array::fill(1024, round + i))
+}
+
+@no_inline
+fun allocatingCallee(round: Int, shouldThrow: Bool): String {
+  _ = Array::fillBy(96, i -> Array::fill(1024, round + i));
+  localGC();
+  if (shouldThrow) {
+    throw EdgeExn(Payload(`err-${round}`, Array[round]))
+  };
+  `ok-${round}`
+}
+
+@exptest
+fun main(): void {
+  // N2: exception payload survives @gc unwind + subsequent scratch overwrite
+  caughtExn: ?EdgeExn = None();
+  try {
+    _ = gcThrowPayload("n2", 8)
+  } catch {
+  | e @ EdgeExn _ -> !caughtExn = Some(e)
+  | exn -> throw exn
+  };
+  _ = allocScratch(99);
+  e = caughtExn.fromSome();
+  print_string(`n2=${e.getMessage()} ${e.payload.items[7]}`);
+
+  // N4: OLD large object freed on @gc exit
+  largeSum = 0;
+  for (r in Range(0, 10)) !largeSum = largeSum + gcOldLargeExit(r);
+  print_string(`n4=${largeSum}`);
+
+  // N5: repeated @gc region evacuation
+  evacCheck = 0;
+  for (r in Range(0, 20)) {
+    kept = gcEvacuate(r);
+    !evacCheck = evacCheck + kept[0][0]
+  };
+  print_string(`n5=${evacCheck}`);
+
+  // N9: > 64 nested @gc throws
+  throwCount = 0;
+  for (i in Range(0, 80)) {
+    try {
+      gcNestedThrow(2, `t-${i}`)
+    } catch {
+    | EdgeExn _ -> !throwCount = throwCount + 1
+    | exn -> throw exn
+    }
+  };
+  print_string(`n9=${throwCount}`);
+
+  // C1: live locals rooted across try/catch Invoke calling allocating helper
+  c1Ok = true;
+  for (r in Range(0, 8)) {
+    liveStr = `keep-${r}-` + "x".repeat(64);
+    liveArr = Array::fillBy(4, i -> r * 10 + i);
+    out = try {
+      allocatingCallee(r, r % 2 == 1)
+    } catch {
+    | ex @ EdgeExn _ -> ex.getMessage()
+    | exn -> throw exn
+    };
+    expected = if (r % 2 == 1) `err-${r}:1` else `ok-${r}`;
+    if (
+      liveStr != `keep-${r}-` + "x".repeat(64) ||
+      liveArr[3] != r * 10 + 3 ||
+      out != expected
+    ) {
+      !c1Ok = false
+    }
+  };
+  print_string(`c1=${c1Ok}`);
+
+  // C2: single-field mutable stack-box updated across GC + try/catch
+  box = mutable SingleRefBox("init-" + "a".repeat(32));
+  c2Ok = true;
+  for (r in Range(0, 10)) {
+    _ = Array::fillBy(64, i -> Array::fill(1024, i));
+    localGC();
+    next = `box-${r}-` + "b".repeat(64);
+    box.!value = next;
+    _ = try {
+      allocatingCallee(r, r % 3 == 0)
+    } catch {
+    | EdgeExn _ -> "caught"
+    | exn -> throw exn
+    };
+    if (box.value != `box-${r}-` + "b".repeat(64)) {
+      !c2Ok = false
+    }
+  };
+  print_string(`c2=${c2Ok}`)
+}
+
+module end;
