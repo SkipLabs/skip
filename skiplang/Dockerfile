@@ -17,9 +17,11 @@ ARG TARGETARCH
 # Install LLVM via apt repository, signed by the LLVM key committed at
 # bin/llvm-snapshot.gpg.key (see bin/apt-install.sh for why it is not
 # downloaded). Retries match bin/apt-install.sh.
+# Use a bookworm-scoped cache mount ID so this Debian apt step never shares
+# (or blocks on) the Ubuntu noble apt cache lock used by the root Dockerfile.
 RUN --mount=type=bind,source=./bin/llvm-snapshot.gpg.key,target=/tmp/llvm-snapshot.gpg.key \
-    --mount=type=cache,id=apt-cache-$TARGETARCH,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=apt-lists-$TARGETARCH,target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=cache,id=apt-cache-bookworm-$TARGETARCH,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-bookworm-$TARGETARCH,target=/var/lib/apt/lists,sharing=locked \
     echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-retries && \
     apt-get update --quiet && \
     apt-get install --quiet --yes --no-install-recommends ca-certificates make && \
