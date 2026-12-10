@@ -868,9 +868,13 @@ mutable class BuildRunner(
     check: Bool,
   ): (mutable ProcessBuilder, Bool) {
     one_shot = this.bctx.build_config.one_shot && !check;
-    has_codegen_units_override = this.bctx.target_data.skc.extra_options.any(
-      o -> o == "--codegen-units" || o.startsWith("--codegen-units="),
-    );
+    has_codegen_units_override =
+      this.bctx.target_data.skc.extra_options.any(o ->
+        o == "--codegen-units" || o.startsWith("--codegen-units=")
+      ) ||
+      Environ.varOpt("SKC_CODEGEN_UNITS")
+        .map(v -> !v.trim().isEmpty())
+        .default(false);
     profile_options = skc_profile_options(unit.profile).concat(
       if (one_shot) {
         skc_one_shot_options(unit.profile){

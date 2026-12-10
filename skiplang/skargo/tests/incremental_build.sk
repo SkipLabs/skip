@@ -19,10 +19,13 @@ untracked fun build(
   dir: String,
   prolix: Bool = false,
   extra: Array<String> = Array[],
+  extraEnv: Map<String, String> = Map[],
 ): System.CompletedProcess {
+  env = mutable Map["SKARGO_BIN" => "skargo"];
+  for (k => v in extraEnv) env.set(k, v);
   result = System.popen{
     args => Array[skargo, "build", if (prolix) "-vv" else "-v"].concat(extra),
-    env => Map["SKARGO_BIN" => "skargo"],
+    env => env.chill(),
     cwd => Some(dir),
   }.fromSuccess();
   T.expectTrue(result.success(), result.stderr);
@@ -568,6 +571,24 @@ fun test_one_shot_build_keeps_no_state(): void {
   T.expectTrue(
     !overrideCommands[0].contains("--codegen-units=8"),
     overrideBuild.stderr,
+  );
+  envOverrideBuild = build(
+    skargo,
+    root,
+    false,
+    Array["--release", "--one-shot"],
+    Map["SKC_CODEGEN_UNITS" => "1"],
+  );
+  envOverrideCommands = envOverrideBuild.stderr
+    .split("\n")
+    .filter(line ->
+      line.contains("--export-function-as OneShotProbe.main=skip_main")
+    )
+    .collect(Array);
+  T.expectEq(envOverrideCommands.size(), 1, envOverrideBuild.stderr);
+  T.expectTrue(
+    !envOverrideCommands[0].contains("--codegen-units="),
+    envOverrideBuild.stderr,
   );
   incremental = build(skargo, root, false, Array["--release"]);
   T.expectTrue(
