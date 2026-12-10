@@ -787,14 +787,18 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         done
     fi
     logj='[]'
+    local log_age_s="null"
     if [ -f "$LOG_FILE" ]; then
+        log_age_s=$(perl -e 'my $m=(stat($ARGV[0]))[9]; print(defined($m) ? (time - $m) : "null")' "$LOG_FILE" 2>/dev/null || echo "null")
+        [[ "$log_age_s" =~ ^-?[0-9]+$ ]] && [ "$log_age_s" -lt 0 ] && log_age_s=0
+        [[ "$log_age_s" =~ ^[0-9]+$ ]] || log_age_s="null"
         logj=$(tail -n 80 "$LOG_FILE" 2>/dev/null \
             | perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\e\][^\a\e]*(?:\a|\e\\)//g; s/^.*\r//; s/\t/  /g; s/[\x00-\x08\x0b-\x1f\x7f]//g' \
             | jq -R . | jq -s .)
     fi
     jq -n --arg now "$now" --arg repo "$REPO" --arg alive "$alive" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
-        --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" \
-        '{now:$now, repo:$repo, alive:$alive, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log}'
+        --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" --argjson log_age "$log_age_s" \
+        '{now:$now, repo:$repo, alive:$alive, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age}'
 }
 
 cmd_board() {
@@ -901,6 +905,7 @@ UI_SEL_PR=""
 UI_ROW_COUNT=0
 UI_MSG=""
 UI_HELP=0
+UI_LOG_FULL=0
 UI_RESIZED=0
 UI_KEY=""
 UI_STTY=""
@@ -993,6 +998,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    a            Abort rebase & clean up worktree for selected PR"
             "    P            Process selected PR once in background (stop bot first)"
             "  Session:"
+            "    L            Toggle full-screen LOG view"
             "    d            Detach UI (leave bot running in background)"
             "    q            Quit UI (stops bot if started from this UI)"
             "    ? / h / Esc  Toggle / close this help screen"
@@ -1006,6 +1012,24 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         )
         for line in "${hlines[@]}"; do
             frame+=("│ $(tui_fit "$line" "$cw") │")
+        done
+    elif [ "$UI_LOG_FULL" = "1" ]; then
+        local log_age log_hdr=" LOG (press L or Esc to close) "
+        log_age=$(jq -r '.log_age_s // ""' <<<"$d")
+        if [[ "$log_age" =~ ^[0-9]+$ ]]; then
+            log_hdr=" LOG (last: $(tui_fmt_dur "$log_age") ago · press L or Esc to close) "
+        fi
+        local extra=0
+        [ -n "$UI_MSG" ] && extra=1
+        local logroom=$((H - 2 - ${#frame[@]} - 1 - extra))
+        [ "$logroom" -lt 0 ] && logroom=0
+        frame+=("$(tui_hline '├' "$log_hdr" '┤' "$W")")
+        local -a logrows=()
+        if [ "$logroom" -gt 0 ]; then
+            while IFS= read -r line; do logrows+=("$line"); done < <(jq -r '(.log // [])[]' <<<"$d" | tail -n "$logroom")
+        fi
+        for line in ${logrows[@]+"${logrows[@]}"}; do
+            frame+=("│ ${C_DIM}$(tui_fit "$line" "$cw")${C_RESET} │")
         done
     else
         local -a racing_rows=()
@@ -1138,7 +1162,12 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         [ -n "$UI_MSG" ] && extra=1
         local logroom=$((H - 2 - ${#frame[@]} - 1 - extra)) # -2 borders, -1 log separator
         [ "$logroom" -lt 0 ] && logroom=0
-        frame+=("$(tui_hline '├' ' LOG ' '┤' "$W")")
+        local log_age log_hdr=" LOG "
+        log_age=$(jq -r '.log_age_s // ""' <<<"$d")
+        if [[ "$log_age" =~ ^[0-9]+$ ]]; then
+            log_hdr=" LOG (last: $(tui_fmt_dur "$log_age") ago) "
+        fi
+        frame+=("$(tui_hline '├' "$log_hdr" '┤' "$W")")
         local -a logrows=()
         if [ "$logroom" -gt 0 ]; then
             while IFS= read -r line; do logrows+=("$line"); done < <(jq -r '(.log // [])[]' <<<"$d" | tail -n "$logroom")
@@ -1163,7 +1192,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         [ "$i" -ge "$body_h" ] && break
         printf '%s\n' "${frame[$i]}"
     done
-    local footer=" ↑/↓:sel · s:start/stop · l:enqueue · u:unauto · a:abort · o:open · R:retry-red · ?:help · q:quit (${interval}s) "
+    local footer=" ↑/↓:sel · s:start/stop · l:enqueue · u:unauto · o:open · R:retry-red · L:log · ?:help · q:quit (${interval}s) "
     printf '%s' "$(tui_hline '└' "$footer" '┘' "$W")"
     printf '\033[J'
 }
@@ -1229,11 +1258,21 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw
         d) return 2 ;;
         '?' | h)
             UI_HELP=$((1 - UI_HELP))
+            UI_LOG_FULL=0
+            return 3
+            ;;
+        L)
+            UI_LOG_FULL=$((1 - UI_LOG_FULL))
+            UI_HELP=0
             return 3
             ;;
         ESC)
             if [ "$UI_HELP" = "1" ]; then
                 UI_HELP=0
+                return 3
+            fi
+            if [ "$UI_LOG_FULL" = "1" ]; then
+                UI_LOG_FULL=0
                 return 3
             fi
             return 3
@@ -3213,7 +3252,15 @@ EOF
     check "tui_dispatch_key q: signals quit (rc=1)" "1" "$td_rc"
     td_rc=0; tui_dispatch_key "d" || td_rc=$?
     check "tui_dispatch_key d: signals detach (rc=2)" "2" "$td_rc"
-    UI_SEL_IDX=0 UI_SEL_PR="" UI_ROW_COUNT=0 UI_MSG="" UI_HELP=0
+    td_rc=0; tui_dispatch_key "L" || td_rc=$?
+    check "tui_dispatch_key L: toggles full-screen LOG (rc=3)" "1/3" "$UI_LOG_FULL/$td_rc"
+    local td_log_out
+    td_log_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":["line-a","line-b"],"log_age_s":12}' 5 </dev/null)
+    check "tui_draw: full-screen LOG shows freshness and hides QUEUE" "1/0/1" \
+        "$(grep -c 'LOG (last: 12s ago' <<<"$td_log_out")/$(grep -c 'QUEUE (' <<<"$td_log_out")/$(grep -c 'line-b' <<<"$td_log_out")"
+    td_rc=0; tui_dispatch_key "ESC" || td_rc=$?
+    check "tui_dispatch_key ESC: closes full-screen LOG (rc=3)" "0/3" "$UI_LOG_FULL/$td_rc"
+    UI_SEL_IDX=0 UI_SEL_PR="" UI_ROW_COUNT=0 UI_MSG="" UI_HELP=0 UI_LOG_FULL=0
 
     # bot_pid: empty with no lock, empty with stale lock, returns pid when alive
     local bpdir saved_bp_sd
