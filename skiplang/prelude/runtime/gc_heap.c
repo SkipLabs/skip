@@ -3321,6 +3321,75 @@ static void sk_gc_pool_dispatch_sweep(sk_gc_par_sweep_job_t* sjobs,
 }
 #endif
 
+static void sk_gc_serial_mark_drain(sk_gc_mark_stack_t* stack, size_t budget) {
+  size_t popped = 0;
+  sk_gc_block_t* last_blk = NULL;
+  while (stack->head > 0 && popped < budget) {
+    popped++;
+    char* obj = (char*)sk_gc_mark_stack_pop(stack);
+    if (obj == NULL) continue;
+
+    sk_gc_block_t* blk = sk_gc_find_block_cached(&g_gc_heap, obj, &last_blk);
+    if (blk != NULL) {
+      uintptr_t base = (uintptr_t)blk;
+      uintptr_t off = (uintptr_t)obj - base;
+      if (off < SK_GC_DATA_START + sizeof(void*)) continue;
+#ifdef SKIP64
+      size_t g = off >> 3;
+      if (sk_bit_test(blk->mark_bits, g)) continue;
+#endif
+      int is_str = 0;
+      SKIP_gc_type_t* ty = NULL;
+      size_t total_bytes = 0;
+      char* mem = sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
+      if ((uintptr_t)mem < base + SK_GC_DATA_START ||
+          (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
+        continue;
+      }
+#ifdef SKIP64
+      if (!is_str && ty != NULL) {
+        sk_gc_record_vtable(
+            (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
+            ty_is_array(ty));
+      }
+#else
+      size_t g = ((uintptr_t)mem - base) >> 3;
+      if (sk_bit_test(blk->mark_bits, g)) continue;
+#endif
+      sk_bit_set(blk->mark_bits, g);
+      sk_gc_mark_line_span(blk->old_line_bits, base, (uintptr_t)mem,
+                           total_bytes);
+      blk->live_count++;
+      if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
+        sk_gc_push_obj_children(stack, obj, ty);
+      }
+      continue;
+    }
+
+    if (g_gc_heap.large_set_len > 0) {
+      sk_gc_large_t* lg = sk_gc_find_large_obj(obj);
+      if (lg != NULL && !lg->marked) {
+        lg->marked = 1;
+        lg->obj_ptr = obj;
+        int is_str = 0;
+        SKIP_gc_type_t* ty = NULL;
+        size_t total_bytes = 0;
+        (void)sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
+#ifdef SKIP64
+        if (!is_str && ty != NULL) {
+          sk_gc_record_vtable(
+              (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
+              ty_is_array(ty));
+        }
+#endif
+        if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
+          sk_gc_push_obj_children(stack, obj, ty);
+        }
+      }
+    }
+  }
+}
+
 static void sk_gc_collect_major_internal(void) {
 #ifdef SKIP64
   uint64_t t_major_start = g_gc_heap.stats_enabled ? sk_gc_now_ns() : 0;
@@ -3386,75 +3455,10 @@ static void sk_gc_collect_major_internal(void) {
   size_t serial_budget = (size_t)-1;
 #endif
 
-  size_t popped = 0;
-  sk_gc_block_t* last_blk = NULL;
-  while (stack->head > 0 && popped < serial_budget) {
-    popped++;
-    char* obj = (char*)sk_gc_mark_stack_pop(stack);
-    if (obj == NULL) continue;
-
-    sk_gc_block_t* blk = sk_gc_find_block_cached(&g_gc_heap, obj, &last_blk);
-    if (blk != NULL) {
-      uintptr_t base = (uintptr_t)blk;
-      uintptr_t off = (uintptr_t)obj - base;
-      if (off < SK_GC_DATA_START + sizeof(void*)) continue;
-#ifdef SKIP64
-      size_t g = off >> 3;
-      if (sk_bit_test(blk->mark_bits, g)) continue;
-#endif
-      int is_str = 0;
-      SKIP_gc_type_t* ty = NULL;
-      size_t total_bytes = 0;
-      char* mem = sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
-      if ((uintptr_t)mem < base + SK_GC_DATA_START ||
-          (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
-        continue;
-      }
-#ifdef SKIP64
-      if (!is_str && ty != NULL) {
-        sk_gc_record_vtable(
-            (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
-            ty_is_array(ty));
-      }
-#else
-      size_t g = ((uintptr_t)mem - base) >> 3;
-      if (sk_bit_test(blk->mark_bits, g)) continue;
-#endif
-      sk_bit_set(blk->mark_bits, g);
-      sk_gc_mark_line_span(blk->old_line_bits, base, (uintptr_t)mem,
-                           total_bytes);
-      blk->live_count++;
-      if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
-        sk_gc_push_obj_children(stack, obj, ty);
-      }
-      continue;
-    }
-
-    if (g_gc_heap.large_set_len > 0) {
-      sk_gc_large_t* lg = sk_gc_find_large_obj(obj);
-      if (lg != NULL && !lg->marked) {
-        lg->marked = 1;
-        lg->obj_ptr = obj;
-        int is_str = 0;
-        SKIP_gc_type_t* ty = NULL;
-        size_t total_bytes = 0;
-        (void)sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
-#ifdef SKIP64
-        if (!is_str && ty != NULL) {
-          sk_gc_record_vtable(
-              (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
-              ty_is_array(ty));
-        }
-#endif
-        if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
-          sk_gc_push_obj_children(stack, obj, ty);
-        }
-      }
-    }
-  }
+  sk_gc_serial_mark_drain(stack, serial_budget);
 
 #ifdef SKIP64
-  if (stack->head > 0 && use_parallel) {
+  if (stack->head > 1 && use_parallel) {
     size_t frontier_n = stack->head;
     uint32_t nt = g_gc_heap.gc_threads;
     if (nt > frontier_n) nt = (uint32_t)frontier_n;
@@ -3479,6 +3483,8 @@ static void sk_gc_collect_major_internal(void) {
         sk_gc_sys_free(jobs[t].arr_vts, jobs[t].arr_vt_cap * sizeof(uintptr_t));
       }
     }
+  } else if (stack->head > 0) {
+    sk_gc_serial_mark_drain(stack, (size_t)-1);
   }
 #endif
   stack->head = 0;

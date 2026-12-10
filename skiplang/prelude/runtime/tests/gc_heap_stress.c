@@ -1164,6 +1164,34 @@ int main(void) {
     SKIP_gc_collect();
     assert(SKIP_gc_live_bytes() == 0);
     assert(g_gc_heap.all_blocks == NULL);
+
+    // Single-chain large heap (>= 512 blocks, frontier_n == 1): mark stays on
+    // the non-atomic serial path (only parallel sweep dispatches to the pool,
+    // advancing generation by 1) and preserves every node in the chain.
+    {
+      test_node_t* chain = NULL;
+      for (int i = 0; i < 8200; i++) {
+        char* s = alloc_sized_str(4096, 'C', i);
+        chain = alloc_node(chain, s, i);
+        pframe.f.roots[0] = chain;
+      }
+      assert(g_gc_heap.block_set_len >= 512);
+      g_gc_heap.gc_threads = 4;
+      uint64_t g0 = g_gc_pool.generation;
+      SKIP_gc_collect();
+      assert(g_gc_pool.generation == g0 + 1);
+      test_node_t* cur = (test_node_t*)pframe.f.roots[0];
+      for (int i = 8199; i >= 0; i--) {
+        assert(cur != NULL && cur->val == i);
+        assert(((char*)cur->b)[4095] == 'C');
+        cur = (test_node_t*)cur->a;
+      }
+      assert(cur == NULL);
+      pframe.f.roots[0] = NULL;
+      SKIP_gc_collect();
+      assert(SKIP_gc_live_bytes() == 0);
+    }
+
     SKIP_gc_pop_frame(&pframe.hdr);
   }
 
