@@ -157,10 +157,14 @@ mutable class BuildRunner(
     res.push(unit)
   }
 
-  mutable fun build_plan(): Array<Unit> {
+  mutable fun build_plan{check: Bool = false}: Array<Unit> {
     res = mutable Vector[];
 
     for (root in this.bctx.roots) {
+      // In check mode, bin roots are skipped — do not pull in their
+      // otherwise-unreferenced dependency subgraphs (e.g. a `static` subgraph
+      // alongside a `cdylib` root's `pic` subgraph).
+      if (check && root.target.kind is BinTarget _) continue;
       this.dfs(root, res)
     };
 
@@ -287,9 +291,9 @@ mutable class BuildRunner(
   mutable fun compile{check: Bool = false, jobs: Int = 1}: void {
     this.!sklib_needed = this.compute_sklib_needed(check);
     if (jobs > 1) {
-      this.compile_parallel(this.build_plan(), check, jobs)
+      this.compile_parallel(this.build_plan{check}, check, jobs)
     } else {
-      this.compile_serial(this.build_plan(), check)
+      this.compile_serial(this.build_plan{check}, check)
     }
   }
 
@@ -534,7 +538,7 @@ mutable class BuildRunner(
     check: Bool,
   ): mutable Map<Unit, Bool> {
     res = mutable Map[];
-    for (unit in this.build_plan()) {
+    for (unit in this.build_plan{check}) {
       if (
         check &&
         this.bctx.roots.contains(unit) &&

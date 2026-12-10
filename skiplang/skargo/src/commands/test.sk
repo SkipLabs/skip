@@ -76,10 +76,19 @@ fun test(): (Cli.Command, (GlobalContext, Cli.ParseResults) ~> void) {
 fun execTest(gctx: GlobalContext, args: Cli.ParseResults): void {
   ws = workspace(args, gctx);
   opts = compile_options(args);
-  // In merged mode, use the default filter (all bins+test->__merged).
-  // Otherwise, build just the test target.
-  if (!should_merge(opts.build_config.requested_profile, ws.package.manifest)) {
-    !opts.filter = CompileFilter::all_tests()
+  // In merged mode, build all bins + tests (into `__merged`) without pulling
+  // in unrelated root library targets such as `cdylib`. Otherwise, build just
+  // the test target.
+  !opts.filter = if (
+    should_merge(opts.build_config.requested_profile, ws.package.manifest)
+  ) {
+    CompileFilter::create{
+      rule_lib => LibRuleFalse(),
+      rule_bins => FilterRuleAll(),
+      rule_tests => FilterRuleAll(),
+    }
+  } else {
+    CompileFilter::all_tests()
   };
   bctx = create_bctx(gctx, ws, opts);
   jobs = args.getInt("jobs");

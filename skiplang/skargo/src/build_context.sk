@@ -156,14 +156,12 @@ private fun generate_root_units(
 
   targets = filter match {
   | CompileFilterDefault() ->
-    package.manifest.targets
-      .filter(t -> t.is_lib() || t.is_bin() || t.is_test())
-      .collect(Array)
+    package.manifest
+      .root_lib_targets()
+      .concat(package.manifest.targets.filter(t -> t.is_bin() || t.is_test()))
   | CompileFilterOnly{lib, bins, tests} ->
     if (lib is LibRuleTrue _) {
-      for (target in package.manifest.targets.filter(t -> t.is_lib())) {
-        res.push(target)
-      }
+      res.extend(package.manifest.root_lib_targets())
     };
     res.extend(
       list_rule_targets(
@@ -183,10 +181,12 @@ private fun generate_root_units(
     );
     res.collect(Array)
   };
-  // In dev mode with binaries, merge all bin+test targets into a single
-  // __merged binary. Each original bin/test becomes a HardlinkTarget.
+  // In dev mode with binaries, merge selected bin/test targets into a single
+  // __merged binary. Each original bin/test becomes a HardlinkTarget. Skip
+  // when no bin or test target is selected (e.g. `skargo build --lib`).
   !targets = if (
-    should_merge(build_config.requested_profile, package.manifest)
+    should_merge(build_config.requested_profile, package.manifest) &&
+    targets.any(t -> t.is_bin() || t.is_test())
   ) {
     merged = Target(BinTarget("SkipInternal.dispatch"), "__merged", Array[]);
 

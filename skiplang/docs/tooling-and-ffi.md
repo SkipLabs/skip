@@ -49,7 +49,7 @@ test-harness = "SKTest.main"    # optional, default "SKTest.main"
 tests = ["tests/custom.sk"]     # optional; overrides default tests/**/*.sk
 
 [lib]
-type = ["sklib", "cdylib"]      # "sklib" is implicit for src/**/*.sk; "cdylib" adds .so / .wasm
+type = ["sklib", "cdylib"]      # defaults to ["sklib"] if [lib] or type is omitted; "cdylib" emits .so / .wasm
 
 [[bin]]
 name = "my-bin"                 # required; "test" is FORBIDDEN (reserved)
@@ -65,7 +65,7 @@ sktest = { path = "../sktest" }
 cc = { path = "../cc" }
 ```
 
-- **Implicit targets**: `src/**/*.sk` -> `sklib`; `build.sk` -> host/dev build script; `tests/**/*.sk` -> `test`.
+- **Implicit targets**: `src/**/*.sk` -> internal `sklib` (also a root target unless `[lib].type` omits `"sklib"`, e.g. `type = ["cdylib"]` emits only `.so`/`.wasm` as a root artifact while keeping the internal `sklib` for same-package bins/tests and downstream dependents); `build.sk` -> host/dev build script; `tests/**/*.sk` -> `test`.
 - **Single-package**: no `[workspace]` multi-member table; `skargo` walks upward to find `Skargo.toml`.
 - **Hardcoded profiles** (no `[profile.*]` TOML section):
   - `dev` (default): `-O0 --no-inline --no-ipa`, using `skc`'s reactive incremental backend with per-unit `state.db`. When the root package has any `[[bin]]`, folds `tests/` + `SkipInternal.dispatch` into one merged binary copied to each bin and `test`.

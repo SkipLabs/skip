@@ -20,7 +20,7 @@ class TomlLibrary{type: Array<LibraryType>} {
     type = toml.maybeGetArray("type") match {
     | Some(arr) ->
       arr.map(s -> LibraryType::fromString(s.expectString())).collect(Array)
-    | None() -> Array[]
+    | None() -> Array[LibraryTypeSklib()]
     };
 
     TomlLibrary{type}
@@ -189,6 +189,7 @@ class Manifest(
   package_id: PackageId,
   dependencies: Array<Dependency>,
   targets: Array<Target>,
+  lib_types: Array<LibraryType>,
 ) {
   static fun read(path: String): Manifest {
     static::fromTomlManifest(TomlManifest::read(path), path)
@@ -219,11 +220,28 @@ class Manifest(
     );
     targets = manifest_targets(manifest, package_root);
 
-    Manifest(package_id, dependencies, targets)
+    Manifest(package_id, dependencies, targets, manifest.lib.type)
   }
 
   fun lib_target(): ?Target {
     this.targets.find(t -> t.kind == LibTarget(LibraryTypeSklib()))
+  }
+
+  // Library targets declared in `[lib].type` (defaulting to `["sklib"]`).
+  // `this.targets` always keeps an internal `sklib` target for `lib_target()`
+  // (linked by bins, tests, `cdylib`, and downstream dependents), so root
+  // target selection filters by `lib_types` rather than `t.is_lib()`.
+  fun root_lib_targets(): Array<Target> {
+    this.targets.filter(t ->
+      t.kind match {
+      | LibTarget(lib_type) -> this.lib_types.contains(lib_type)
+      | BinTarget _
+      | TestTarget _
+      | CustomBuildTarget _
+      | HardlinkTarget _ ->
+        false
+      }
+    )
   }
 
   fun build_script_target(): ?Target {
@@ -297,7 +315,10 @@ private fun manifest_targets(
     .map(f -> f.stripPrefix(package_root + "/"))
     .toArray();
 
-  // TODO: Only do this for explicitly specified `[lib]` sections.
+  // Always register an internal `sklib` target for `src/**/*.sk`: bins, tests,
+  // `cdylib` targets, and downstream dependents link against it via
+  // `Manifest::lib_target()`. Root target selection uses `root_lib_targets()`
+  // so `type = ["cdylib"]` packages do not also emit a `static` `sklib` root.
   res.push(Target(LibTarget(LibraryTypeSklib()), "lib", srcs));
   if (manifest.lib.type.any(t -> t is LibraryTypeCdylib _)) {
     res.push(Target(LibTarget(LibraryTypeCdylib()), "cdylib", Array[]))
