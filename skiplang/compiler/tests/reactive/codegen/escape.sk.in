@@ -87,6 +87,12 @@ fun twoPairs(x: Int): (Pair, Pair) {
 
 class WrapPair(tag: Int, p: Pair)
 
+// Two same-kind (SCAN) heap objects in straight-line code coalesce under --gc.
+@no_inline
+fun twoWraps(p: Pair): (WrapPair, WrapPair) {
+  (WrapPair(1, p), WrapPair(2, p))
+}
+
 // Nested non-escaping objects: both outer and inner go on the stack.
 @no_inline
 fun nestedLocal(x: Int): Int {
@@ -118,12 +124,17 @@ fun switchedLocal(cond: Bool, x: Int): Int {
 
 fun main(): void {
   (p1, p2) = twoPairs(10);
+  (w1, w2) = twoWraps(p1);
   w = nestedEscapes(4);
+  localGC();
   print_raw(
     `${sumTo(10)} ${applyTwice(3)} ${local(4)} ${made(5).a} ${passed(
       6,
     )} ${chain(5)} ${emptyStatics()} ${p1.a + p2.b} ${nestedLocal(4)} ${
       w.p.a + w.p.b
-    } ${switchedLocal(true, 5)} ${switchedLocal(false, 5)}\n`,
+    } ${switchedLocal(true, 5)} ${switchedLocal(false, 5)} ${w1.tag +
+      w2.tag +
+      w1.p.a +
+      w2.p.b}\n`,
   )
 }

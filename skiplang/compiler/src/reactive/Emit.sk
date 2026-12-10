@@ -513,6 +513,13 @@ fun computeConstValues(
   })
 }
 
+// Compute the byte stride of one piece in a coalesced allocation batch.
+// Under `--gc`, every heap object must be at least SK_GC_MIN_ALLOC (24) bytes
+// and aligned to an 8-byte GC granule on both 64-bit and wasm32.
+fun coalescedPieceSize(rawBytes: Int, localGC: Bool): Int {
+  if (localGC) max(24, L.roundUp(rawBytes, 8)) else rawBytes
+}
+
 mutable class FunEmitter(
   context: mutable SKStore.Context,
   f: IR.Function,
@@ -603,6 +610,11 @@ mutable class FunEmitter(
     (Int, Int),
   > = mutable UnorderedMap[],
   allocChunkReg: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
+  // Redirects duplicate trivial TypeSwitch arm blocks (e.g. identical-offset
+  // GetField loads jumping to the same join/return) to one canonical block,
+  // and tracks the arm + single-predecessor relay blocks omitted as dead.
+  typeSwitchRedirect: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
+  typeSwitchSkipped: mutable UnorderedSet<Int> = mutable UnorderedSet[],
   constStrings: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
   constInts: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
   scopes: mutable Map<String, Int> = mutable Map[],
@@ -945,6 +957,7 @@ mutable class FunEmitter(
     kLimit: Int,
   ): void {
     chunk = -1;
+    chunkHasRefs = false;
     size = 0;
     count = 0;
     flush = () -> {
@@ -955,6 +968,31 @@ mutable class FunEmitter(
         !count = 0
       }
     };
+    addPiece = (id: Int, rawBytes: Int, hasRefs: Bool) -> {
+      // Under `--gc`, every heap object must be at least SK_GC_MIN_ALLOC (24)
+      // bytes and 8-byte granule-aligned (matching preamble{32,64}.ll and
+      // gc_heap.c on both 64-bit and wasm32), and only same-kind (both SCAN or
+      // both NOSCAN) allocations share a bump cursor / 64 KiB block.
+      n = coalescedPieceSize(rawBytes, this.localGC);
+      if (n >= kLimit) {
+        flush()
+      } else {
+        if (
+          size + n >= kLimit ||
+          (this.localGC && chunk >= 0 && hasRefs != chunkHasRefs)
+        ) {
+          flush()
+        };
+        if (chunk < 0) {
+          !chunk = id;
+          !chunkHasRefs = hasRefs
+        } else {
+          this.allocChunkPiece.set(id, (chunk, size))
+        };
+        !size = size + n;
+        !count = count + 1
+      }
+    };
     cur: ?IR.Block = Some(start);
     while (cur is Some _) {
       b = cur.fromSome();
@@ -963,6 +1001,7 @@ mutable class FunEmitter(
         instr match {
         | IR.GcNote _
         | IR.GcCollect _
+        | IR.With _
         | IR.Yield _ ->
           flush()
         | IR.GetConst(_, _, name, _) ->
@@ -984,35 +1023,25 @@ mutable class FunEmitter(
         | IR.NewObject(r, ty, _, false) ->
           l = this.layout(ty.cls);
           if (!l.slots.isEmpty()) {
-            n = L.roundUp(this.objHeaderSize() + l.byteSize, this.ptrSize);
-            if (n < kLimit) {
-              if (size + n >= kLimit) flush();
-              if (chunk < 0) {
-                !chunk = r.id
-              } else {
-                this.allocChunkPiece.set(r.id, (chunk, size))
-              };
-              !size = size + n;
-              !count = count + 1
-            }
+            addPiece(
+              r.id,
+              L.roundUp(this.objHeaderSize() + l.byteSize, this.ptrSize),
+              l.hasRefs(),
+            )
           }
         | IR.NewArray(r, ty, _, elemCount) ->
           l = this.layout(ty.cls);
           if (elemCount > 0) {
-            n = L.roundUp(
-              this.arrayHeaderSize() + elemCount * l.byteSize,
-              this.ptrSize,
-            );
-            if (n < kLimit) {
-              if (size + n >= kLimit) flush();
-              if (chunk < 0) {
-                !chunk = r.id
-              } else {
-                this.allocChunkPiece.set(r.id, (chunk, size))
-              };
-              !size = size + n;
-              !count = count + 1
-            }
+            payloadBytes = if (l.slots.isEmpty()) {
+              0
+            } else {
+              elemCount * l.byteSize
+            };
+            addPiece(
+              r.id,
+              L.roundUp(this.arrayHeaderSize() + payloadBytes, this.ptrSize),
+              l.hasRefs(),
+            )
           }
         | _ -> void
         }
@@ -1041,30 +1070,293 @@ mutable class FunEmitter(
     bytes: Int,
     hasRefs: Bool = true,
   ): void {
-    if (this.localGC) {
-      fn = if (hasRefs) {
-        "@SKIP_gc_alloc_scan_inl"
-      } else {
-        "@SKIP_gc_alloc_noscan_inl"
-      };
-      this.line(`${mem} = call ptr ${fn}(${this.ptrIntTy()} ${bytes})`);
-      return void
-    };
     this.allocChunkPiece.maybeGet(valueId) match {
     | Some((chunkId, offset)) ->
       base = this.allocChunkReg[chunkId];
       this.line(
         `${mem} = getelementptr inbounds i8, ptr ${base}, i64 ${offset}`,
-      )
+      );
+      if (this.localGC && !this.isWasm) {
+        setBitFn = if (hasRefs) {
+          "@SKIP_gc_set_alloc_bit_scan_inl"
+        } else {
+          "@SKIP_gc_set_alloc_bit_noscan_inl"
+        };
+        this.line(`call void ${setBitFn}(ptr ${mem})`)
+      }
     | None() ->
       total = this.allocChunkSize.maybeGet(valueId).default(bytes);
-      this.line(
-        `${mem} = call ptr @SKIP_Obstack_alloc(${this.ptrIntTy()} ${total})`,
-      );
+      allocFn = if (this.localGC) {
+        if (hasRefs) {
+          "@SKIP_gc_alloc_scan_inl"
+        } else {
+          "@SKIP_gc_alloc_noscan_inl"
+        }
+      } else {
+        "@SKIP_Obstack_alloc"
+      };
+      this.line(`${mem} = call ptr ${allocFn}(${this.ptrIntTy()} ${total})`);
       if (this.allocChunkSize.containsKey(valueId)) {
         this.allocChunkReg.set(valueId, mem)
       }
     }
+  }
+
+  // Coalesce trivial TypeSwitch arm blocks that perform identical operations
+  // (e.g. loading a field at the same byte offset and type from sibling
+  // subclass layouts and storing to the same box + jumping to the same join
+  // block, possibly through a per-arm pattern-binding Ref relay block, or
+  // returning directly). Redirects duplicate targets to one shared canonical
+  // block so LLVM folds them cleanly and IR stays compact.
+  mutable fun planTypeSwitchCoalescing(): void {
+    if (this.optLevel == 0 || this.debugInfo || this.f.blocks.isEmpty()) {
+      return void
+    };
+    hasTypeSwitch = this.f.blocks.any(b -> b.terminator is IR.TypeSwitch _);
+    if (!hasTypeSwitch) return void;
+    byId = mutable UnorderedMap<Int, IR.Block>[];
+    predBlocks = mutable UnorderedMap<Int, mutable UnorderedSet<Int>>[];
+    irTypes = mutable UnorderedMap<Int, IR.Ty>[];
+    localObjs = mutable UnorderedSet<Int>[];
+    useBlocks = mutable UnorderedMap<Int, mutable UnorderedSet<Int>>[];
+    nonFieldUseValues = mutable UnorderedSet<Int>[];
+    for (p in this.f.params) irTypes.set(p.value.id, p.ty);
+    for (b in this.f.blocks) {
+      byId.set(b.id.id, b);
+      for (t in ReactiveVerify.targets(b.terminator)) {
+        predBlocks.getOrAdd(t.id, () -> mutable UnorderedSet[]).insert(b.id.id)
+      };
+      for (instr in b.instrs) {
+        instr match {
+        | IR.NewObject(r, _, _, true) -> localObjs.insert(r.id)
+        | _ -> void
+        };
+        for ((v, ty) in ReactiveGC.definitions(instr)) {
+          irTypes.set(v.id, ty)
+        };
+        if (!(instr is IR.DebugValue _)) {
+          for (v in ReactiveVerify.usedValues(instr)) {
+            useBlocks
+              .getOrAdd(v.id, () -> mutable UnorderedSet[])
+              .insert(b.id.id)
+          };
+          instr match {
+          | IR.GetField(_, _, _, _) -> void
+          | IR.SetField(_, _, value) -> nonFieldUseValues.insert(value.id)
+          | _ ->
+            for (v in ReactiveVerify.usedValues(instr)) {
+              nonFieldUseValues.insert(v.id)
+            }
+          }
+        }
+      };
+      b.terminator match {
+      | IR.Invoke(call, _, _) ->
+        for ((v, ty) in ReactiveGC.definitions(call)) {
+          irTypes.set(v.id, ty)
+        }
+      | _ -> void
+      };
+      for (v in ReactiveVerify.terminatorValues(b.terminator)) {
+        useBlocks.getOrAdd(v.id, () -> mutable UnorderedSet[]).insert(b.id.id);
+        nonFieldUseValues.insert(v.id)
+      }
+    };
+    entryId = this.f.blocks[0].id.id;
+    irTypesFrozen = irTypes.chill();
+    localObjsFrozen = localObjs.chill();
+    nonFieldUseFrozen = nonFieldUseValues.chill();
+    for (sw in this.f.blocks) {
+      sw.terminator match {
+      | IR.TypeSwitch(switchVal, _, _, targets) ->
+        seenKey = mutable UnorderedMap<String, Int>[];
+        processed = mutable UnorderedSet<Int>[];
+        for (t in targets) {
+          if (!processed.maybeInsert(t.id)) continue;
+          if (t.id == entryId) continue;
+          predsOpt = predBlocks.maybeGet(t.id);
+          if (
+            predsOpt match {
+            | Some(ps) -> ps.size() != 1 || !ps.contains(sw.id.id)
+            | None() -> true
+            }
+          ) {
+            continue
+          };
+          // Follow a short chain of single-predecessor Jump relay blocks
+          // (pattern-binding Ref relays lowered from `match` arms).
+          chain = mutable Vector<IR.Block>[];
+          chainIds = mutable UnorderedSet<Int>[];
+          curId = t.id;
+          prevId = sw.id.id;
+          while (chain.size() < 4) {
+            byId.maybeGet(curId) match {
+            | None() -> break void
+            | Some(cb) ->
+              if (chainIds.contains(cb.id.id)) break void;
+              if (chain.size() > 0) {
+                if (cb.id.id == entryId) break void;
+                cpreds = predBlocks.maybeGet(cb.id.id);
+                if (
+                  cpreds match {
+                  | Some(ps) -> ps.size() != 1 || !ps.contains(prevId)
+                  | None() -> true
+                  }
+                ) {
+                  break void
+                }
+              };
+              chain.push(cb);
+              chainIds.insert(cb.id.id);
+              cb.terminator match {
+              | IR.Jump(next) ->
+                !prevId = cb.id.id;
+                !curId = next.id
+              | _ -> break void
+              }
+            }
+          };
+          if (chain.isEmpty()) continue;
+          this.typeSwitchArmKey(
+            chain.toArray(),
+            chainIds.chill(),
+            switchVal,
+            irTypesFrozen,
+            localObjsFrozen,
+            nonFieldUseFrozen,
+            useBlocks,
+          ).each(key ->
+            seenKey.maybeGet(key) match {
+            | Some(canonId) ->
+              this.typeSwitchRedirect.set(t.id, canonId);
+              for (cb in chain) this.typeSwitchSkipped.insert(cb.id.id)
+            | None() -> seenKey.set(key, t.id)
+            }
+          )
+        }
+      | _ -> void
+      }
+    }
+  }
+
+  private mutable fun typeSwitchArmKey(
+    chain: Array<IR.Block>,
+    chainIds: readonly UnorderedSet<Int>,
+    switchVal: IR.ValueId,
+    irTypes: readonly UnorderedMap<Int, IR.Ty>,
+    localObjs: readonly UnorderedSet<Int>,
+    nonFieldUseValues: readonly UnorderedSet<Int>,
+    useBlocks: readonly UnorderedMap<Int, mutable UnorderedSet<Int>>,
+  ): ?String {
+    for (b in chain) {
+      for (instr in b.instrs) {
+        for (v in ReactiveVerify.definedValues(instr)) {
+          useBlocks.maybeGet(v.id) match {
+          | Some(ub) ->
+            for (bid in ub) {
+              if (!chainIds.contains(bid)) return None()
+            }
+          | None() -> void
+          }
+        }
+      }
+    };
+    isPrivateBox = (objId: Int) -> {
+      if (!localObjs.contains(objId) || nonFieldUseValues.contains(objId)) {
+        return false
+      };
+      useBlocks.maybeGet(objId) match {
+      | Some(ub) -> ub.all(bid -> chainIds.contains(bid))
+      | None() -> true
+      }
+    };
+    sym = mutable UnorderedMap<Int, String>[];
+    localBoxState = mutable UnorderedMap<String, String>[];
+    ops = mutable Vector<String>[];
+    resolve = (v: IR.ValueId) ->
+      sym.maybeGet(v.id) match {
+      | Some(s) -> s
+      | None() -> if (v.id == switchVal.id) "$SW" else `$EXT:${v.id}`
+      };
+    constKey = (c: IR.Constant) ->
+      c match {
+      | IR.CBool(v) -> `B:${v}`
+      | IR.CInt(ty, v) -> `I:${llvmType(ty)}:${v}`
+      | IR.CFloat(v) -> `F:${v.toBits()}`
+      | IR.CChar(v) -> `C:${v}`
+      | IR.CString(s) -> `S:${T.escapeBytes(s.utf8())}`
+      | IR.CPointer(ty, v) -> `P:${llvmType(ty)}:${v}`
+      | IR.CZero(ty) -> `Z:${llvmType(ty)}`
+      | IR.CVoid() -> "V"
+      };
+    for (b in chain) {
+      for (instr in b.instrs) {
+        instr match {
+        | IR.Cast(r, _, x)
+        | IR.Freeze(r, _, x) ->
+          sym.set(r.id, resolve(x))
+        | IR.Const(r, c) -> sym.set(r.id, "$K:" + constKey(c))
+        | IR.GetField(r, ty, obj, field) ->
+          if (isPrivateBox(obj.id)) {
+            localBoxState.maybeGet(`${obj.id}:${field}`) match {
+            | Some(valExpr) -> sym.set(r.id, valExpr)
+            | None() -> return None()
+            }
+          } else {
+            objTy = irTypes.maybeGet(obj.id) match {
+            | Some(t) -> t
+            | None() -> return None()
+            };
+            s = this.layout(objTy.cls).slot(field);
+            expr = `$LOAD(${resolve(obj)},${s.offset},${llvmType(ty)},${
+              s.scalar
+            })`;
+            sym.set(r.id, expr);
+            ops.push(expr)
+          }
+        | IR.SetField(obj, field, value) ->
+          if (sym.containsKey(obj.id)) return None();
+          if (isPrivateBox(obj.id)) {
+            localBoxState.set(`${obj.id}:${field}`, resolve(value))
+          } else {
+            objTy = irTypes.maybeGet(obj.id) match {
+            | Some(t) -> t
+            | None() -> return None()
+            };
+            valTy = irTypes.maybeGet(value.id) match {
+            | Some(t) -> t
+            | None() -> return None()
+            };
+            s = this.layout(objTy.cls).slot(field);
+            ops.push(
+              `$STORE(${obj.id},${s.offset},${llvmType(
+                valTy,
+              )},${s.scalar is IR.SGCPointer()},${resolve(value)})`,
+            )
+          }
+        | IR.Spill(slot, value) -> ops.push(`$SPILL(${slot},${resolve(value)})`)
+        | IR.DebugValue _ -> void
+        | _ -> return None()
+        }
+      }
+    };
+    chain[chain.size() - 1].terminator match {
+    | IR.Jump(target) -> ops.push(`$JMP(${target.id})`)
+    | IR.Return(values) ->
+      parts = mutable Vector<String>[];
+      for (v in values) {
+        vTy = irTypes.maybeGet(v.id) match {
+        | Some(t) -> t
+        | None() -> return None()
+        };
+        parts.push(
+          `${resolve(v)}:${llvmType(vTy)}:${ReactiveGC.isGCPointer(vTy)}`,
+        )
+      };
+      ops.push(`$RET(${parts.toArray().join(",")})`)
+    | _ -> return None()
+    };
+    Some(ops.toArray().join("|"))
   }
 
   mutable fun abort(why: String): void {
@@ -2221,7 +2513,9 @@ mutable class FunEmitter(
           )
         }
       }
-    | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make" ->
+    | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make"
+    | "Unsafe.array_make_uninit"
+    | "Array::.ConcreteMetaImpl::unsafe_make_nozero" ->
       l = this.layout(t0().cls);
       sizeArg = args[args.size() - 1];
       if (this.constInts.maybeGet(sizeArg.id) == Some(0)) {
@@ -2234,7 +2528,31 @@ mutable class FunEmitter(
         total = this.fresh();
         this.line(`${total} = add i64 ${bytes}, ${hdr}`);
         mem = this.fresh();
-        callocFn = if (this.localGC) {
+        // Skip redundant zero-fill when element layout has no alignment/tail
+        // padding gaps (preserving raw-byte native_eq/SKIP_hash invariants) and:
+        // - `Unsafe.array_make_uninit`: either `!localGC` or `!l.hasRefs()`
+        //   (under `--gc` with GC pointers, an initializer closure may trigger
+        //   GC mid-loop so uninitialized slots must remain null), OR
+        // - `Array::unsafe_make_nozero`: caller fills all slots in a
+        //   non-allocating loop with zero GC safepoints.
+        skipZero =
+          !l.hasGaps() &&
+          (id.name match {
+          | "Unsafe.array_make_uninit" -> !this.localGC || !l.hasRefs()
+          | "Array::.ConcreteMetaImpl::unsafe_make_nozero" -> true
+          | _ -> false
+          });
+        allocFn = if (skipZero) {
+          if (this.localGC) {
+            if (l.hasRefs()) {
+              "@SKIP_gc_alloc_scan_inl"
+            } else {
+              "@SKIP_gc_alloc_noscan_inl"
+            }
+          } else {
+            "@SKIP_Obstack_alloc"
+          }
+        } else if (this.localGC) {
           if (l.hasRefs()) "@SKIP_gc_calloc_scan" else "@SKIP_gc_calloc_noscan"
         } else {
           "@SKIP_Obstack_calloc"
@@ -2242,9 +2560,12 @@ mutable class FunEmitter(
         if (this.isWasm) {
           total32 = this.fresh();
           this.line(`${total32} = trunc i64 ${total} to i32`);
-          this.line(`${mem} = call ptr ${callocFn}(i32 ${total32})`)
+          this.line(`${mem} = call ptr ${allocFn}(i32 ${total32})`)
         } else {
-          this.line(`${mem} = call ptr ${callocFn}(i64 ${total})`)
+          this.line(`${mem} = call ptr ${allocFn}(i64 ${total})`)
+        };
+        if (skipZero && !this.isWasm) {
+          this.store("i32", "0", mem, 0)
         };
         len = this.fresh();
         this.line(`${len} = trunc i64 ${size} to i32`);
@@ -2915,6 +3236,8 @@ mutable class FunEmitter(
       };
       i = 0;
       n = classes.size();
+      targetOf = (bid: IR.BlockId) ->
+        this.typeSwitchRedirect.maybeGet(bid.id).default(bid.id);
       while (i < n) {
         if (isFinal[i]) {
           // Collect a maximal contiguous run of final cases.
@@ -2927,13 +3250,13 @@ mutable class FunEmitter(
               seenHashes.maybeInsert(h),
               `Class hash collision in TypeSwitch: ${classes[j].id}`,
             );
-            arms.push(`i64 ${h}, label %b${targets[j + 1].id}`);
+            arms.push(`i64 ${h}, label %b${targetOf(targets[j + 1])}`);
             !j = j + 1
           };
           fallthrough = if (j < n) {
             this.freshLabel("typecase")
           } else {
-            "b" + targets[0].id
+            "b" + targetOf(targets[0])
           };
           this.line(
             `switch i64 ${classHash}, label %${fallthrough} [ ${arms
@@ -2952,16 +3275,18 @@ mutable class FunEmitter(
           next = if (i + 1 < n) {
             this.freshLabel("typecase")
           } else {
-            "b" + targets[0].id
+            "b" + targetOf(targets[0])
           };
           this.line(
-            `br i1 ${test}, label %b${targets[i + 1].id}, label %${next}`,
+            `br i1 ${test}, label %b${targetOf(
+              targets[i + 1],
+            )}, label %${next}`,
           );
           if (i + 1 < n) this.label(next);
           !i = i + 1
         }
       };
-      if (n == 0) this.line(`br label %b${targets[0].id}`)
+      if (n == 0) this.line(`br label %b${targetOf(targets[0])}`)
     | IR.Invoke(IR.Call(results, callee, args, _), normal, landing) ->
       this.emitCall(results, callee, args, Some((normal, landing)))
     | IR.Invoke(call, _, _) -> invariant_violation(`Invoke of ${call}`)
@@ -3194,9 +3519,8 @@ mutable class FunEmitter(
           }
         }
       };
-      if (!this.localGC) {
-        this.planAllocCoalescing()
-      };
+      this.planAllocCoalescing();
+      this.planTypeSwitchCoalescing();
       liveBlocks: ?UnorderedSet<Int> = None();
       if (hasTco) {
         // Compute blocks still reachable once self-tail-call sites jump to
@@ -3261,6 +3585,7 @@ mutable class FunEmitter(
       this.line(`br label %b${f.blocks[0].id.id}`);
       for (b in f.blocks) {
         if (liveBlocks.map(s -> !s.contains(b.id.id)).default(false)) continue;
+        if (this.typeSwitchSkipped.contains(b.id.id)) continue;
         this.label("b" + b.id.id);
         this.atBlockStart.maybeGet(b.id.id).each(lines ->
           for (l in lines) {

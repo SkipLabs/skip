@@ -102,6 +102,37 @@ fun gen(n: Int): mutable Iterator<String> {
   }
 }
 
+@no_inline
+fun fillByNoscan(n: Int): Array<Int> {
+  Array::fillBy(n, i -> {
+    if (i == 2) localGC();
+    i * 3
+  })
+}
+
+@no_inline
+fun fillByScan(n: Int): Array<String> {
+  Array::fillBy(n, i -> {
+    if (i == 2) localGC();
+    "s" + i.toString()
+  })
+}
+
+@no_inline
+fun concatScan(a: Array<String>, b: Array<String>): Array<String> {
+  a.concat(b)
+}
+
+@no_inline
+fun sliceScan(a: Array<String>, lo: Int, hi: Int): Array<String> {
+  a.slice(lo, hi)
+}
+
+@no_inline
+fun fillGapped(n: Int): Array<(Int8, Int)> {
+  Array::fillBy(n, i -> (Int8::truncate(i), i * 10))
+}
+
 fun main(): void {
   print_raw(oneRoot(2) + "\n");
   print_raw(twoRoots(3) + "\n");
@@ -128,5 +159,16 @@ fun main(): void {
   (ga, gb) = withGcPair(6);
   print_raw(
     `${writeBarrierRef(rb, "updated")}:${writeBarrierScalar(sb, 9)}:${ga}:${gb}\n`,
+  );
+  ns = fillByNoscan(5);
+  ss = fillByScan(5);
+  cc = concatScan(ss, Array["z"]);
+  sl = sliceScan(cc, 2, 5);
+  gp1 = fillGapped(4);
+  gp2 = fillGapped(4);
+  localGC();
+  print_raw(
+    `${ns.toString()}|${ss.toString()}|${cc.size()}|${sl.toString()}|${gp1 ==
+      gp2}\n`,
   )
 }

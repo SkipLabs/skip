@@ -2844,6 +2844,120 @@ private fun rewritePreambleTargetTest(): void {
   T.expectTrue(
     unknown.contains("target triple = \"riscv64-unknown-linux-gnu\"\n"),
   );
+
+  // ELF non-PIE localexec TLS rewriting: enabled only for Linux non-PIE executables.
+  T.expectTrue(AsmOutput.isElfLocalExecTls("x86_64-unknown-linux-gnu", "link"));
+  T.expectTrue(
+    AsmOutput.isElfLocalExecTls("aarch64-unknown-linux-gnu", "llvm-ir"),
+  );
+  T.expectFalse(
+    AsmOutput.isElfLocalExecTls("x86_64-unknown-linux-gnu", "cdylib"),
+  );
+  T.expectFalse(
+    AsmOutput.isElfLocalExecTls("x86_64-unknown-linux-gnu", "sklib"),
+  );
+  for (flag in Array[
+    "-pie",
+    "-static-pie",
+    "-shared",
+    "-fPIC",
+    "-fpic",
+    "-fPIE",
+    "-fpie",
+    "-Wl,-pie",
+    "-Wl,--shared",
+    "-Wl,-z,relro,-shared",
+  ]) {
+    T.expectFalse(
+      AsmOutput.isElfLocalExecTls(
+        "x86_64-unknown-linux-gnu",
+        "link",
+        Array[flag],
+      ),
+      `expected ${flag} to disable localexec TLS`,
+    )
+  };
+  T.expectFalse(
+    AsmOutput.isElfLocalExecTls("arm64-apple-darwin25.6.0", "link"),
+  );
+  T.expectFalse(AsmOutput.isElfLocalExecTls("wasm32-unknown-unknown", "link"));
+  tlsSample =
+    "@sk_gc_scan_ptr = external thread_local global ptr\n" +
+    "; external thread_local global comment must stay untouched\n" +
+    "declare void @foo()\n";
+  elfLocalExec = AsmOutput.rewritePreambleTarget(
+    tlsSample,
+    "x86_64-unknown-linux-gnu",
+  ){localExecTls => true};
+  T.expectTrue(
+    elfLocalExec.contains(
+      "@sk_gc_scan_ptr = external thread_local(localexec) global ptr\n",
+    ),
+  );
+  T.expectTrue(
+    elfLocalExec.contains(
+      "; external thread_local global comment must stay untouched\n",
+    ),
+  );
+  elfCdylib = AsmOutput.rewritePreambleTarget(
+    tlsSample,
+    "x86_64-unknown-linux-gnu",
+  ){localExecTls => false};
+  T.expectFalse(elfCdylib.contains("thread_local(localexec)"));
+  T.expectTrue(
+    elfCdylib.contains("@sk_gc_scan_ptr = external thread_local global ptr\n"),
+  );
+  macTls = AsmOutput.rewritePreambleTarget(
+    tlsSample,
+    "arm64-apple-darwin25.6.0",
+  );
+  T.expectFalse(macTls.contains("thread_local(localexec)"));
+
+  // --mcpu / SKC_MCPU resolution (explicit empty --mcpu="" clears SKC_MCPU)
+  // and clang flag mapping per target architecture.
+  T.expectEq(Config.resolveMcpu(None(), None()), None());
+  T.expectEq(Config.resolveMcpu(None(), Some("znver3")), Some("znver3"));
+  T.expectEq(Config.resolveMcpu(None(), Some("  ")), None());
+  T.expectEq(
+    Config.resolveMcpu(Some("native"), Some("znver3")),
+    Some("native"),
+  );
+  T.expectEq(Config.resolveMcpu(Some(""), Some("znver3")), None());
+  T.expectEq(Config.resolveMcpu(Some("   "), Some("znver3")), None());
+  T.expectEq(
+    Config.clangCpuArgsForTarget("x86_64-unknown-linux-gnu", None()),
+    Array<String>[],
+  );
+  T.expectEq(
+    Config.clangCpuArgsForTarget("x86_64-unknown-linux-gnu", Some("znver3")),
+    Array["-march=znver3"],
+  );
+  T.expectEq(
+    Config.clangCpuArgsForTarget(
+      "aarch64-unknown-linux-gnu",
+      Some("neoverse-v1"),
+    ),
+    Array["-mcpu=neoverse-v1"],
+  );
+  T.expectEq(
+    Config.clangCpuArgsForTarget("arm64-apple-darwin25.6.0", Some("native")),
+    Array["-mcpu=native"],
+  );
+  T.expectEq(
+    Config.clangCpuArgsForTarget("wasm32-unknown-unknown", Some("mvp")),
+    Array["-mcpu=mvp"],
+  );
+
+  // Coalesced allocation piece stride: under --gc every piece must be at least
+  // SK_GC_MIN_ALLOC (24) bytes and 8-byte granule-aligned (including wasm32
+  // 4-byte-rounded object sizes such as 28 -> 32).
+  T.expectEq(ReactiveEmit.coalescedPieceSize(12, false), 12);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(28, false), 28);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(12, true), 24);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(24, true), 24);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(28, true), 32);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(32, true), 32);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(36, true), 40);
 }
 
 private fun backendModeSelection(): void {

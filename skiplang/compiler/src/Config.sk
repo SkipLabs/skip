@@ -71,6 +71,7 @@ class Config{
   emit: String,
   lib_name: ?String,
   target: String,
+  mcpu: ?String = None(),
   optLevel: Int,
   asan: Bool,
   autogc: Bool,
@@ -184,6 +185,10 @@ class Config{
       None()
     };
     target = results.maybeGetString("target").default(hostTarget());
+    mcpu = resolveMcpu(
+      results.maybeGetString("mcpu"),
+      Environ.varOpt("SKC_MCPU"),
+    );
     optLevel = results.getString("opt-level").toInt();
 
     basePath = Path.parentname(Path.dirname(Environ.current_exe()));
@@ -344,6 +349,7 @@ class Config{
       emit,
       lib_name,
       target,
+      mcpu,
       optLevel,
       asan,
       autogc,
@@ -376,6 +382,10 @@ class Config{
 
   fun isWasm(): Bool {
     this.target.startsWith("wasm32");
+  }
+
+  fun clangCpuArgs(): Array<String> {
+    clangCpuArgsForTarget(this.target, this.mcpu)
   }
 
   fun specializationConfig(): SpecializationConfig {
@@ -472,6 +482,42 @@ value class WorkingDirectory{
   /* Makes a path relative to this working directory. */
   fun makeRelative(path: String): String {
     Path.relativeTo{path, base => this.abs_cwd}
+  }
+}
+
+// Resolve `--mcpu` vs `SKC_MCPU`. An explicitly passed empty `--mcpu ""`
+// overrides `SKC_MCPU` and disables target CPU specialization.
+fun resolveMcpu(cliOpt: ?String, envOpt: ?String): ?String {
+  cliOpt match {
+  | Some(s) ->
+    trimmed = s.trim();
+    if (trimmed.isEmpty()) None() else Some(trimmed)
+  | None() ->
+    envOpt match {
+    | Some(s) ->
+      trimmed = s.trim();
+      if (trimmed.isEmpty()) None() else Some(trimmed)
+    | None() -> None()
+    }
+  }
+}
+
+// Map `--mcpu` / `SKC_MCPU` to the target CPU flag accepted by clang++:
+// x86/x86_64 reject `-mcpu=` and require `-march=<cpu>`, whereas
+// aarch64/arm64/wasm32 accept `-mcpu=<cpu>`.
+fun clangCpuArgsForTarget(target: String, mcpu: ?String): Array<String> {
+  mcpu match {
+  | Some(cpu) ->
+    if (
+      target.startsWith("x86_64") ||
+      target.startsWith("i386") ||
+      target.startsWith("i686")
+    ) {
+      Array[`-march=${cpu}`]
+    } else {
+      Array[`-mcpu=${cpu}`]
+    }
+  | None() -> Array[]
   }
 }
 

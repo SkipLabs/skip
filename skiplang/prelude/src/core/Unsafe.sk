@@ -72,6 +72,16 @@ mutable value class Ptr<T>(inner: Runtime.NonGCPointer) uses Show {
 @intrinsic
 native fun array_make<T>(size: Int): mutable Array<T>;
 
+// Allocate an Array of a given size without zero-initializing elements when
+// safe (noscan element types without padding gaps, or `--no-gc`). Under `--gc`
+// with GC-reference elements, elements are still zero-initialized so a GC
+// triggered during initialization never observes uninitialized pointers.
+// Callers must initialize every element before reading it.
+// Falls back to `array_make` on compilers without the intrinsic.
+fun array_make_uninit<T>(size: Int): mutable Array<T> {
+  array_make(size)
+}
+
 // Native function to get the element of a vector at the given index
 // Equivalent to calling Array.unsafe_get()
 @intrinsic

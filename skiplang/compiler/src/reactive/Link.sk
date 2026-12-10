@@ -453,7 +453,8 @@ fun linkConfig(config: Config.Config): LinkConfigFile {
       `--target=${config.target}`,
       "-Wno-override-module",
       "-c",
-    ].concat(if (config.isWasm()) kWasmCompileEHArgs else Array[])
+    ].concat(config.clangCpuArgs())
+      .concat(if (config.isWasm()) kWasmCompileEHArgs else Array[])
       .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
       .concat(if (debugInfo) Array["-g"] else Array[])
       .concat(if (config.optLevel > 0) kSectionArgs else Array[])
@@ -1083,7 +1084,7 @@ fun preamble(config: Config.Config): String {
   AsmOutput.rewritePreambleTarget(
     texts.collect(Array).join("\n"),
     config.target,
-  )
+  ){localExecTls => AsmOutput.useLocalExecTls(config)}
 }
 
 // Runs a command, failing the compilation with its output.
@@ -1258,7 +1259,12 @@ fun link(
       Array[
         `--lto-O${linkOptLevel(config)}`,
         `--thinlto-cache-dir=${config.output}.objs/thinlto-cache`,
-      ]
+      ].concat(
+        config.mcpu match {
+        | Some(cpu) -> Array["-mllvm", `-mcpu=${cpu}`]
+        | None() -> Array<String>[]
+        },
+      )
     } else {
       Array<String>[]
     };
@@ -1312,7 +1318,8 @@ fun link(
       "-fuse-ld=lld",
       "-o",
       config.output,
-    ].concat(modeArgs)
+    ].concat(config.clangCpuArgs())
+      .concat(modeArgs)
       .concat(buildIdArgs)
       .concat(if (ReactiveEmit.emitDebugInfo(config)) Array["-g"] else Array[])
       .concat(foldArgs)

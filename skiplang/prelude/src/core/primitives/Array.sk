@@ -25,6 +25,15 @@ mutable native class .Array<+T>
   @intrinsic
   native private static fun unsafe_make(Int): mutable Array<T>;
 
+  // Private fast path for non-allocating full-initialization loops inside
+  // Array (mfill, slice, concat, ...). Skips zero-fill even for GC-reference
+  // elements under `--gc` because no allocation or GC safepoint can occur
+  // between allocation and writing every element. Falls back to `unsafe_make`
+  // on compilers without the intrinsic.
+  private static fun unsafe_make_nozero(size: Int): mutable Array<T> {
+    static::unsafe_make(size)
+  }
+
   @intrinsic
   native private readonly fun sizeImpl(): Int;
 
@@ -60,12 +69,18 @@ mutable native class .Array<+T>
 
   static fun fill(count: Int, filler: T): Array<T> {
     invariant(count >= 0, "Called Array::fill with negative count.");
-    static::fillBy(count, _ -> filler)
+    unsafe_chill_trust_me(static::mfill(count, filler))
   }
 
   static fun mfill(count: Int, filler: T): mutable Array<T> {
     invariant(count >= 0, "Called Array::mfill with negative count.");
-    static::mfillBy(count, _ -> filler)
+    vec = static::unsafe_make_nozero(count);
+    idx = 0;
+    while (idx < count) {
+      vec.unsafe_set(idx, filler);
+      !idx = idx + 1
+    };
+    vec
   }
 
   static fun fillBy(size: Int, f: Int -> T): Array<T> {
@@ -74,7 +89,7 @@ mutable native class .Array<+T>
 
   static fun mfillBy(size: Int, f: Int -> T): mutable Array<T> {
     invariant(size >= 0, "Called Array::mfillBy with negative number");
-    vec = Array::unsafe_make(size);
+    vec = Unsafe.array_make_uninit(size);
     for (idx in Range(0, size)) vec.unsafe_set(idx, f(idx));
     vec
   }
@@ -165,7 +180,7 @@ mutable native class .Array<+T>
     sz = this.size();
     // Sort from a copy into the existing storage
     dest = this;
-    src = static::unsafe_make(sz);
+    src = static::unsafe_make_nozero(sz);
     dest.unsafeMoveSlice(0, sz, src, 0);
     this.sortSplit(selector, compare, src, 0, sz, dest);
   }
@@ -255,7 +270,13 @@ mutable native class .Array<+T>
       Array[]
     } else {
       capacity = end - start;
-      static::fillBy(capacity, i -> this.unsafe_get(start + i))
+      res = static::unsafe_make_nozero(capacity);
+      i = 0;
+      while (i < capacity) {
+        res.unsafe_set(i, this.unsafe_get(start + i));
+        !i = i + 1
+      };
+      unsafe_chill_trust_me(res)
     }
   }
 
@@ -351,7 +372,18 @@ mutable native class .Array<+T>
   }
 
   readonly fun toArray(): Array<T> {
-    Array::fillBy(this.size(), i -> this.unsafe_get(i))
+    sz = this.size();
+    if (sz == 0) {
+      Array[]
+    } else {
+      res = static::unsafe_make_nozero(sz);
+      i = 0;
+      while (i < sz) {
+        res.unsafe_set(i, this.unsafe_get(i));
+        !i = i + 1
+      };
+      unsafe_chill_trust_me(res)
+    }
   }
 
   frozen fun parallelMap<T2>(f: T ~> T2): Array<T2> {
@@ -426,15 +458,33 @@ mutable native class .Array<+T>
 
   readonly fun take(num: Int): Array<T> {
     !num = max(0, min(num, this.size()));
-    static::fillBy(num, i -> this[i])
+    if (num == 0) {
+      Array[]
+    } else {
+      res = static::unsafe_make_nozero(num);
+      i = 0;
+      while (i < num) {
+        res.unsafe_set(i, this.unsafe_get(i));
+        !i = i + 1
+      };
+      unsafe_chill_trust_me(res)
+    }
   }
 
   readonly fun drop(num: Int): Array<T> {
     !num = max(0, num);
-    if (num >= this.size()) {
+    sz = this.size();
+    if (num >= sz) {
       Array[]
     } else {
-      static::fillBy(this.size() - num, i -> this[num + i])
+      len = sz - num;
+      res = static::unsafe_make_nozero(len);
+      i = 0;
+      while (i < len) {
+        res.unsafe_set(i, this.unsafe_get(num + i));
+        !i = i + 1
+      };
+      unsafe_chill_trust_me(res)
     }
   }
 
@@ -474,19 +524,51 @@ mutable native class .Array<+T>
   readonly fun concat<T2>[T: T2](other: Array<T2>): Array<T2> {
     n = this.size();
     m = other.size();
-    (static : Concrete<Array<T2>>)::fillBy(n + m, i ->
-      if (i < n) (this : readonly Array<T2>)[i] else other[i - n]
-    )
+    if (n + m == 0) {
+      Array[]
+    } else {
+      res = (static : Concrete<Array<T2>>)::unsafe_make_nozero(n + m);
+      self: readonly Array<T2> = this;
+      i = 0;
+      while (i < n) {
+        res.unsafe_set(i, self.unsafe_get(i));
+        !i = i + 1
+      };
+      j = 0;
+      while (j < m) {
+        res.unsafe_set(n + j, other.unsafe_get(j));
+        !j = j + 1
+      };
+      unsafe_chill_trust_me(res)
+    }
   }
 
   readonly fun append<T2>[T: T2](elt: T2): Array<T2> {
     n = this.size();
-    Array::fillBy(n + 1, i -> if (i < n) this[i] else elt)
+    res = (static : Concrete<Array<T2>>)::unsafe_make_nozero(n + 1);
+    self: readonly Array<T2> = this;
+    i = 0;
+    while (i < n) {
+      res.unsafe_set(i, self.unsafe_get(i));
+      !i = i + 1
+    };
+    res.unsafe_set(n, elt);
+    unsafe_chill_trust_me(res)
   }
 
   readonly fun reversed(): Array<T> {
     size = this.size();
-    static::fillBy(size, i -> this.unsafe_get(size - i - 1))
+    if (size == 0) {
+      Array[]
+    } else {
+      res = static::unsafe_make_nozero(size);
+      i = 0;
+      while (i < size) {
+        res.unsafe_set(i, this.unsafe_get(size - i - 1));
+        !i = i + 1
+      };
+      unsafe_chill_trust_me(res)
+    }
   }
 
   // Returns a new collection representing the items of this collection in sorted
@@ -518,7 +600,7 @@ mutable native class .Array<+T>
       // Sort from/to minimally sized copies of internal storage: one copy (dest)
       // is for the result, the other (src) is the temporary storage required by
       // merge sort
-      src = static::unsafe_make(sz);
+      src = static::unsafe_make_nozero(sz);
       this.unsafeMoveSlice(0, sz, src, 0);
       dest = src.clone();
       this.sortSplit(selector, compare, src, 0, sz, dest);
@@ -555,7 +637,7 @@ mutable native class .Array<+T>
       0,
     );
     // Insert items into a return Array for which the predicate returned true
-    result = Unsafe.array_make(nextSz);
+    result = static::unsafe_make_nozero(nextSz);
     fromIndex = 0;
     toIndex = 0;
     // NOTE: The check for `fromIndex.ult(sz)` is skipped here because there
@@ -746,21 +828,26 @@ mutable native class .Array<+T>
     destStart: Int,
   ): void {
     shift = destStart - srcStart;
+    count = srcEnd - srcStart;
     if (shift > 0) {
       // Shifting right: start from the right and pull from the left
       srcBase = srcEnd - 1;
       destBase = srcBase + shift;
-      for (offset in Range(0, srcEnd - srcStart)) {
+      offset = 0;
+      while (offset < count) {
         v = this.unsafe_get(srcBase - offset);
-        dest.unsafe_set(destBase - offset, v)
+        dest.unsafe_set(destBase - offset, v);
+        !offset = offset + 1
       }
     } else {
       // Shifting left: start from the left and pull from the right
       // Note that items must be shifted even when shift == 0 because
       // src/dest may be different vectors.
-      for (offset in Range(0, srcEnd - srcStart)) {
+      offset = 0;
+      while (offset < count) {
         v = this.unsafe_get(srcStart + offset);
-        dest.unsafe_set(destStart + offset, v)
+        dest.unsafe_set(destStart + offset, v);
+        !offset = offset + 1
       }
     }
   }
@@ -825,7 +912,7 @@ private mutable class ValuesIterator<V>
     if (sz > 0) {
       base = this.i;
       this.!i = this.sz;
-      Array::fillBy(sz, j -> this.v[base + j])
+      this.v.slice(base, this.sz)
     } else {
       Array[]
     }

@@ -380,20 +380,44 @@ run_cli_debug_info() {
 }
 
 run_cli_no_link() {
+  local want_cpu_flag
   ensure_fixture min
   # --no-link prints link arguments without running the linker.
   rm -f "$out/min-nolink.bin"
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && unset SKC_MCPU && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
       --no-link --export-function-as main=skip_main \
       -O0 -o "min-nolink.bin" min.sk > "min-nolink.out" 2>&1); then
     echo "FAIL min --no-link: compilation (see $out/min-nolink.out)"; return 1
   elif ! grep -q '^---LINK_ARGS_BEGIN---$' "$out/min-nolink.out" ||
        ! grep -q '^---LINK_ARGS_END---$' "$out/min-nolink.out" ||
+       grep -qE '^-(mcpu|march)=' "$out/min-nolink.out" ||
        [ -e "$out/min-nolink.bin" ]; then
     echo "FAIL min --no-link: unexpected output or binary written"; return 1
-  else
-    echo "ok   min --no-link"
   fi
+  case "$(uname -m)" in
+    x86_64|amd64|i386|i686) want_cpu_flag="-march=native" ;;
+    *) want_cpu_flag="-mcpu=native" ;;
+  esac
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --no-link --mcpu native --export-function-as main=skip_main \
+      -O0 -o "min-mcpu.bin" min.sk > "min-mcpu.out" 2>&1); then
+    echo "FAIL min --mcpu: compilation (see $out/min-mcpu.out)"; return 1
+  elif ! grep -Fxq -- "$want_cpu_flag" "$out/min-mcpu.out"; then
+    echo "FAIL min --mcpu: expected $want_cpu_flag in link args (see $out/min-mcpu.out)"; return 1
+  elif ! (cd "$out" && SKC_MCPU=native run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --no-link --export-function-as main=skip_main \
+      -O0 -o "min-skc-mcpu.bin" min.sk > "min-skc-mcpu.out" 2>&1); then
+    echo "FAIL min SKC_MCPU: compilation (see $out/min-skc-mcpu.out)"; return 1
+  elif ! grep -Fxq -- "$want_cpu_flag" "$out/min-skc-mcpu.out"; then
+    echo "FAIL min SKC_MCPU: expected $want_cpu_flag in link args (see $out/min-skc-mcpu.out)"; return 1
+  elif ! (cd "$out" && SKC_MCPU=native run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --no-link --mcpu "" --export-function-as main=skip_main \
+      -O0 -o "min-mcpu-clear.bin" min.sk > "min-mcpu-clear.out" 2>&1); then
+    echo "FAIL min --mcpu clear: compilation (see $out/min-mcpu-clear.out)"; return 1
+  elif grep -qE '^-(mcpu|march)=' "$out/min-mcpu-clear.out"; then
+    echo "FAIL min --mcpu clear: expected --mcpu \"\" to override SKC_MCPU (see $out/min-mcpu-clear.out)"; return 1
+  fi
+  echo "ok   min --no-link (+ --mcpu / SKC_MCPU)"
 }
 
 run_cli_emit_sklib() {
@@ -441,6 +465,8 @@ EOF
   elif ! grep -q '^-shared$' "$out/cdylib.out" ||
        ! grep -q '^-fPIC$' "$out/cdylib.out"; then
     echo "FAIL --emit=cdylib: missing -fPIC or -shared in link args"; return 1
+  elif grep -q 'thread_local(localexec)' "$out/libcdylib.so.objs"/*.ll; then
+    echo "FAIL --emit=cdylib: unexpected thread_local(localexec) in shared library IR"; return 1
   else
     echo "ok   --emit=cdylib"
   fi
@@ -522,9 +548,22 @@ run_cli_emit_llvm_ir() {
        [ -s "$out/min-ll.verify" ] ||
        ls "$out/min.ll.objs"/*.o >/dev/null 2>&1; then
     echo "FAIL --emit=llvm-ir: invalid IR or unexpected .o files"; return 1
-  else
-    echo "ok   --emit=llvm-ir"
   fi
+  # Verify host TLS model in emitted IR: Linux ELF non-PIE uses localexec;
+  # macOS Mach-O must not.
+  case "$(uname -s)" in
+    Linux)
+      if ! grep -q 'external thread_local(localexec) global' "$out/min.ll"; then
+        echo "FAIL --emit=llvm-ir: expected thread_local(localexec) in Linux ELF non-PIE IR"; return 1
+      fi
+      ;;
+    Darwin)
+      if grep -q 'thread_local(localexec)' "$out/min.ll"; then
+        echo "FAIL --emit=llvm-ir: unexpected thread_local(localexec) on Mach-O target"; return 1
+      fi
+      ;;
+  esac
+  echo "ok   --emit=llvm-ir"
 }
 
 run_cli_disasm_function() {
@@ -810,6 +849,20 @@ run_cli_no_gc() {
     echo "FAIL --no-gc escape: output"; return 1
   elif [ "$(cat "$out/escape-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.twoPairs\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_alloc\(')" != "1" ]; then
     echo "FAIL --no-gc escape: expected 1 coalesced SKIP_Obstack_alloc in sk.twoPairs"; return 1
+  fi
+  ensure_fixture gc
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --no-gc --sysroot "$skc_dir/deps" \
+      --export-function-as main=skip_main \
+      -O2 -o "gc-nogc.bin" gc.sk > "gc-nogc.log" 2>&1); then
+    echo "FAIL --no-gc gc: compilation (see $out/gc-nogc.log)"; return 1
+  elif ! "$out/gc-nogc.bin" > "$out/gc-nogc.out" 2>&1; then
+    echo "FAIL --no-gc gc: runtime exit status $? (see $out/gc-nogc.out)"; return 1
+  elif ! diff -u "$here/gc.expected" "$out/gc-nogc.out"; then
+    echo "FAIL --no-gc gc: output"; return 1
+  elif [ "$(cat "$out/gc-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.fillByScan\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_calloc\(')" != "0" ]; then
+    echo "FAIL --no-gc gc: expected 0 SKIP_Obstack_calloc in sk.fillByScan"; return 1
+  elif [ "$(cat "$out/gc-nogc.bin.objs"/*.ll | awk '/^define / { p = index($0, "@\"sk.fillByScan\"(") > 0 } p; /^}/ { p = 0 }' | grep -Ec -- '@SKIP_Obstack_alloc\(')" = "0" ]; then
+    echo "FAIL --no-gc gc: expected SKIP_Obstack_alloc in sk.fillByScan"; return 1
   else
     echo "ok   --no-gc obstack fallback"
   fi

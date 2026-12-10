@@ -106,9 +106,6 @@ fast:
   %old_ab = load i64, ptr %ab_ptr, align 8
   %new_ab = or i64 %old_ab, %bit
   store i64 %new_ab, ptr %ab_ptr, align 8
-  store i64 0, ptr %p, align 8
-  %p8 = getelementptr inbounds i8, ptr %p, i64 8
-  store i64 0, ptr %p8, align 8
   ret ptr %p
 slow:
   %res = tail call ptr @SKIP_gc_alloc_scan_slow(i64 %alloc_sz)
@@ -149,9 +146,6 @@ fast:
   %old_ab = load i64, ptr %ab_ptr, align 8
   %new_ab = or i64 %old_ab, %bit
   store i64 %new_ab, ptr %ab_ptr, align 8
-  store i64 0, ptr %p, align 8
-  %p8 = getelementptr inbounds i8, ptr %p, i64 8
-  store i64 0, ptr %p8, align 8
   ret ptr %p
 slow:
   %res = tail call ptr @SKIP_gc_alloc_noscan_slow(i64 %alloc_sz)
@@ -159,6 +153,54 @@ slow:
 ovf_slow:
   %ores = tail call ptr @SKIP_gc_alloc_noscan_slow(i64 %size)
   ret ptr %ores
+}
+
+define linkonce_odr void @SKIP_gc_set_alloc_bit_scan_inl(ptr %p) inlinehint nounwind willreturn {
+entry:
+  %cur = load ptr, ptr @sk_gc_scan_ptr, align 8
+  %active = icmp ne ptr %cur, null
+  br i1 %active, label %set, label %done
+set:
+  %pi = ptrtoint ptr %p to i64
+  %blk_i = and i64 %pi, -65536
+  %off = and i64 %pi, 65535
+  %g = lshr i64 %off, 3
+  %wi = lshr i64 %g, 6
+  %bi = and i64 %g, 63
+  %bit = shl nuw i64 1, %bi
+  %blk = inttoptr i64 %blk_i to ptr
+  %ab_base = getelementptr inbounds i8, ptr %blk, i64 1216
+  %ab_ptr = getelementptr inbounds i64, ptr %ab_base, i64 %wi
+  %old_ab = load i64, ptr %ab_ptr, align 8
+  %new_ab = or i64 %old_ab, %bit
+  store i64 %new_ab, ptr %ab_ptr, align 8
+  ret void
+done:
+  ret void
+}
+
+define linkonce_odr void @SKIP_gc_set_alloc_bit_noscan_inl(ptr %p) inlinehint nounwind willreturn {
+entry:
+  %cur = load ptr, ptr @sk_gc_noscan_ptr, align 8
+  %active = icmp ne ptr %cur, null
+  br i1 %active, label %set, label %done
+set:
+  %pi = ptrtoint ptr %p to i64
+  %blk_i = and i64 %pi, -65536
+  %off = and i64 %pi, 65535
+  %g = lshr i64 %off, 3
+  %wi = lshr i64 %g, 6
+  %bi = and i64 %g, 63
+  %bit = shl nuw i64 1, %bi
+  %blk = inttoptr i64 %blk_i to ptr
+  %ab_base = getelementptr inbounds i8, ptr %blk, i64 1216
+  %ab_ptr = getelementptr inbounds i64, ptr %ab_base, i64 %wi
+  %old_ab = load i64, ptr %ab_ptr, align 8
+  %new_ab = or i64 %old_ab, %bit
+  store i64 %new_ab, ptr %ab_ptr, align 8
+  ret void
+done:
+  ret void
 }
 
 define linkonce_odr void @SKIP_gc_write_barrier_inl(ptr %owner, ptr %val) inlinehint nounwind willreturn {

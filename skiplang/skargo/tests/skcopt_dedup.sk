@@ -24,4 +24,19 @@ fun test_skcopt_kept_when_profile_lacks_it(): void {
   )
 }
 
+@test
+fun test_resolve_mcpu_precedence(): void {
+  SKTest.expectEq(Skargo.resolve_mcpu(None(), None()), None());
+  SKTest.expectEq(Skargo.resolve_mcpu(None(), Some("  ")), None());
+  SKTest.expectEq(Skargo.resolve_mcpu(Some("  "), Some("")), None());
+  SKTest.expectEq(Skargo.resolve_mcpu(None(), Some("znver3")), Some("znver3"));
+  SKTest.expectEq(
+    Skargo.resolve_mcpu(Some("native"), Some("znver3")),
+    Some("native"),
+  );
+  // Explicit empty --mcpu "" overrides SKC_MCPU instead of falling back to it.
+  SKTest.expectEq(Skargo.resolve_mcpu(Some(""), Some("znver3")), None());
+  SKTest.expectEq(Skargo.resolve_mcpu(Some("   "), Some("znver3")), None());
+}
+
 module end;
