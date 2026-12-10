@@ -131,7 +131,7 @@ jobs:
       - name: Build and push by digest
         shell: bash
         run: ./bin/ci_docker_publish.sh build-arch "${{ matrix.arch }}" "${{ matrix.platform }}" "/tmp/meta/${{ matrix.arch }}.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: metadata-${{ matrix.arch }}
           path: /tmp/meta/${{ matrix.arch }}.json
@@ -146,7 +146,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: /tmp/meta
           pattern: metadata-*
