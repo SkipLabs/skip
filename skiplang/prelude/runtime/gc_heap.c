@@ -1390,31 +1390,63 @@ static char* sk_gc_obj_mem_and_size(char* obj, int* out_is_string,
 
 // Iterate every non-null/null reference slot in `owner` described by `ty`'s
 // `m_refMask` bitmap, binding `void** slot_var` (plus `_sk_e` / `_sk_w` for
-// diagnostics) inline with zero call overhead.
-#define SK_GC_FOR_EACH_REF_SLOT(owner_expr, ty_expr, slot_var, body)         \
-  do {                                                                       \
-    char* _sk_owner = (owner_expr);                                          \
-    SKIP_gc_type_t* _sk_ty = (ty_expr);                                      \
-    size_t _sk_len = skip_object_len(_sk_ty, _sk_owner);                     \
-    size_t _sk_elem_sz = (size_t)_sk_ty->m_userByteSize;                     \
-    size_t _sk_words = _sk_elem_sz / sizeof(void*);                          \
-    const size_t _sk_mask_bits = sizeof(_sk_ty->m_refMask[0]) * 8;           \
-    size_t _sk_mask_words = (_sk_words + _sk_mask_bits - 1) / _sk_mask_bits; \
-    for (size_t _sk_e = 0; _sk_e < _sk_len; _sk_e++) {                       \
-      char* _sk_elem = _sk_owner + _sk_e * _sk_elem_sz;                      \
-      for (size_t _sk_mi = 0; _sk_mi < _sk_mask_words; _sk_mi++) {           \
-        uint64_t _sk_m = (uint64_t)_sk_ty->m_refMask[_sk_mi];                \
-        size_t _sk_base_w = _sk_mi * _sk_mask_bits;                          \
-        while (_sk_m != 0) {                                                 \
-          unsigned _sk_bit = (unsigned)__builtin_ctzll(_sk_m);               \
-          _sk_m &= _sk_m - 1;                                                \
-          size_t _sk_w = _sk_base_w + _sk_bit;                               \
-          if (_sk_w >= _sk_words) break;                                     \
-          void** slot_var = (void**)(_sk_elem + _sk_w * sizeof(void*));      \
-          body                                                               \
-        }                                                                    \
-      }                                                                      \
-    }                                                                        \
+// diagnostics) inline with zero call overhead. Specializes pointer arrays
+// (`m_userByteSize == sizeof(void*)`) and single-word ref masks (nearly all
+// Skip objects) to hoist mask loads out of the element loop.
+#define SK_GC_FOR_EACH_REF_SLOT(owner_expr, ty_expr, slot_var, body)           \
+  do {                                                                         \
+    char* _sk_owner = (owner_expr);                                            \
+    SKIP_gc_type_t* _sk_ty = (ty_expr);                                        \
+    const SkipInt* _sk_ref_mask = _sk_ty->m_refMask;                           \
+    size_t _sk_len = skip_object_len(_sk_ty, _sk_owner);                       \
+    size_t _sk_elem_sz = (size_t)_sk_ty->m_userByteSize;                       \
+    size_t _sk_words = _sk_elem_sz / sizeof(void*);                            \
+    const size_t _sk_mask_bits = sizeof(*_sk_ref_mask) * 8;                    \
+    if (_sk_elem_sz == sizeof(void*)) {                                        \
+      if ((_sk_ref_mask[0] & 1) != 0) {                                        \
+        void** _sk_slots = (void**)_sk_owner;                                  \
+        const size_t _sk_w = 0;                                                \
+        (void)_sk_w;                                                           \
+        for (size_t _sk_e = 0; _sk_e < _sk_len; _sk_e++) {                     \
+          void** slot_var = _sk_slots + _sk_e;                                 \
+          body                                                                 \
+        }                                                                      \
+      }                                                                        \
+    } else if (__builtin_expect(_sk_words <= _sk_mask_bits, 1)) {              \
+      uint64_t _sk_m0 = (uint64_t)_sk_ref_mask[0];                             \
+      if (_sk_words < 64) {                                                    \
+        _sk_m0 &= ((uint64_t)1 << _sk_words) - 1;                              \
+      }                                                                        \
+      if (_sk_m0 != 0) {                                                       \
+        for (size_t _sk_e = 0; _sk_e < _sk_len; _sk_e++) {                     \
+          char* _sk_elem = _sk_owner + _sk_e * _sk_elem_sz;                    \
+          uint64_t _sk_m = _sk_m0;                                             \
+          do {                                                                 \
+            size_t _sk_w = (size_t)__builtin_ctzll(_sk_m);                     \
+            _sk_m &= _sk_m - 1;                                                \
+            void** slot_var = (void**)(_sk_elem + _sk_w * sizeof(void*));      \
+            body                                                               \
+          } while (_sk_m != 0);                                                \
+        }                                                                      \
+      }                                                                        \
+    } else {                                                                   \
+      size_t _sk_mask_words = (_sk_words + _sk_mask_bits - 1) / _sk_mask_bits; \
+      for (size_t _sk_e = 0; _sk_e < _sk_len; _sk_e++) {                       \
+        char* _sk_elem = _sk_owner + _sk_e * _sk_elem_sz;                      \
+        for (size_t _sk_mi = 0; _sk_mi < _sk_mask_words; _sk_mi++) {           \
+          uint64_t _sk_m = (uint64_t)_sk_ref_mask[_sk_mi];                     \
+          size_t _sk_base_w = _sk_mi * _sk_mask_bits;                          \
+          while (_sk_m != 0) {                                                 \
+            unsigned _sk_bit = (unsigned)__builtin_ctzll(_sk_m);               \
+            _sk_m &= _sk_m - 1;                                                \
+            size_t _sk_w = _sk_base_w + _sk_bit;                               \
+            if (_sk_w >= _sk_words) break;                                     \
+            void** slot_var = (void**)(_sk_elem + _sk_w * sizeof(void*));      \
+            body                                                               \
+          }                                                                    \
+        }                                                                      \
+      }                                                                        \
+    }                                                                          \
   } while (0)
 
 static void sk_gc_push_obj_children(sk_gc_mark_stack_t* st, char* obj,
