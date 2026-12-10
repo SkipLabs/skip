@@ -1839,6 +1839,36 @@ static char* sk_gc_resolve_mem_to_obj(char* mem, size_t max_bytes, int is_large,
 // lands slightly below `lg + 1`.
 #define SK_GC_LSR_LOOKAHEAD_BYTES 512U
 
+// Resolve an exact, raw `mem`, or interior pointer `w` inside `blk` back to
+// its canonical object pointer using `alloc_bits` backward scan, or NULL if
+// `w` does not fall inside a live allocation in `blk`.
+static inline char* sk_gc_find_obj_in_block(sk_gc_block_t* blk, uintptr_t w) {
+  uintptr_t base = (uintptr_t)blk;
+  uintptr_t off = w - base;
+  if (off < SK_GC_DATA_START) return NULL;
+  size_t gmax = off >> 3;
+  size_t wi = gmax >> 6;
+  unsigned bi = (unsigned)(gmax & 63);
+  uint64_t mask = (bi == 63) ? ~0ULL : (((uint64_t)1 << (bi + 1)) - 1);
+  uint64_t word = blk->alloc_bits[wi] & mask;
+  while (word == 0 && wi > 0) {
+    wi--;
+    word = blk->alloc_bits[wi];
+  }
+  if (word == 0) return NULL;
+  size_t g = (wi << 6) + (size_t)(63 - __builtin_clzll(word));
+  uintptr_t mem_addr = base + (g << 3);
+  if (mem_addr < base + SK_GC_DATA_START) return NULL;
+  size_t max_bytes = (base + SK_GC_BLOCK_SIZE) - mem_addr;
+  size_t total_bytes = 0;
+  char* obj =
+      sk_gc_resolve_mem_to_obj((char*)mem_addr, max_bytes, 0, &total_bytes);
+  if (obj != NULL && w < mem_addr + total_bytes) {
+    return obj;
+  }
+  return NULL;
+}
+
 static void sk_gc_try_push_stack_word(sk_gc_mark_stack_t* stack, uintptr_t w) {
   if (w < SK_GC_BLOCK_SIZE) return;
   sk_gc_block_t* blk = sk_gc_find_block((const void*)w);
@@ -1850,29 +1880,9 @@ static void sk_gc_try_push_stack_word(sk_gc_mark_stack_t* stack, uintptr_t w) {
     // 1. Backward lookup: nearest live allocation start `g <= (off >> 3)` in
     //    `alloc_bits` (handles exact object pointers, raw `mem` pointers, and
     //    interior array/field/string pointers from LLVM LSR or C runtime code).
-    if (off >= SK_GC_DATA_START) {
-      size_t gmax = off >> 3;
-      size_t wi = gmax >> 6;
-      unsigned bi = (unsigned)(gmax & 63);
-      uint64_t mask = (bi == 63) ? ~0ULL : (((uint64_t)1 << (bi + 1)) - 1);
-      uint64_t word = blk->alloc_bits[wi] & mask;
-      while (word == 0 && wi > 0) {
-        wi--;
-        word = blk->alloc_bits[wi];
-      }
-      if (word != 0) {
-        size_t g = (wi << 6) + (size_t)(63 - __builtin_clzll(word));
-        uintptr_t mem_addr = base + (g << 3);
-        if (mem_addr >= base + SK_GC_DATA_START) {
-          size_t max_bytes = (base + SK_GC_BLOCK_SIZE) - mem_addr;
-          size_t total_bytes = 0;
-          char* obj = sk_gc_resolve_mem_to_obj((char*)mem_addr, max_bytes, 0,
-                                               &total_bytes);
-          if (obj != NULL && w < mem_addr + total_bytes) {
-            sk_gc_mark_stack_push(stack, obj);
-          }
-        }
-      }
+    char* obj = sk_gc_find_obj_in_block(blk, w);
+    if (obj != NULL) {
+      sk_gc_mark_stack_push(stack, obj);
     }
     // 2. Forward LSR lookahead: if `w` is an LLVM -O2 pre-decremented loop
     //    induction pointer (`arr - stride`), it can land in `[base,
@@ -1954,44 +1964,50 @@ static void sk_gc_try_push_stack_word(sk_gc_mark_stack_t* stack, uintptr_t w) {
   }
 }
 
+// Spill all callee-saved general-purpose registers explicitly in unmangled
+// form onto the current stack frame and bind `lo_var` to the start of the
+// spill buffer. Avoid relying on glibc `setjmp(regs)` on x86_64 and aarch64
+// where `PTR_MANGLE` scrambles `%rbp`/`x29` and hides live GC roots.
+#if defined(__x86_64__)
+#define SK_GC_SPILL_CALLEE_SAVED_REGS(lo_var)                    \
+  uintptr_t _sk_regs[6];                                         \
+  __asm__ volatile(                                              \
+      "movq %%rbx, %0\n\t"                                       \
+      "movq %%rbp, %1\n\t"                                       \
+      "movq %%r12, %2\n\t"                                       \
+      "movq %%r13, %3\n\t"                                       \
+      "movq %%r14, %4\n\t"                                       \
+      "movq %%r15, %5\n\t"                                       \
+      : "=m"(_sk_regs[0]), "=m"(_sk_regs[1]), "=m"(_sk_regs[2]), \
+        "=m"(_sk_regs[3]), "=m"(_sk_regs[4]), "=m"(_sk_regs[5])  \
+      :                                                          \
+      : "memory");                                               \
+  volatile uintptr_t lo_var = (uintptr_t)_sk_regs
+#elif defined(__aarch64__)
+#define SK_GC_SPILL_CALLEE_SAVED_REGS(lo_var) \
+  uintptr_t _sk_regs[11];                     \
+  __asm__ volatile(                           \
+      "stp x19, x20, [%0, #0]\n\t"            \
+      "stp x21, x22, [%0, #16]\n\t"           \
+      "stp x23, x24, [%0, #32]\n\t"           \
+      "stp x25, x26, [%0, #48]\n\t"           \
+      "stp x27, x28, [%0, #64]\n\t"           \
+      "str x29, [%0, #80]\n\t"                \
+      :                                       \
+      : "r"(_sk_regs)                         \
+      : "memory");                            \
+  volatile uintptr_t lo_var = (uintptr_t)_sk_regs
+#else
+#define SK_GC_SPILL_CALLEE_SAVED_REGS(lo_var) \
+  jmp_buf _sk_regs;                           \
+  memset(&_sk_regs, 0, sizeof(_sk_regs));     \
+  (void)setjmp(_sk_regs);                     \
+  volatile uintptr_t lo_var = (uintptr_t)&_sk_regs
+#endif
+
 __attribute__((noinline)) static void sk_gc_push_native_stack_roots(
     sk_gc_mark_stack_t* stack) {
-  // Spill all callee-saved general-purpose registers explicitly in unmangled
-  // form onto the stack. Avoid relying on glibc `setjmp(regs)` on x86_64 and
-  // aarch64 where `PTR_MANGLE` scrambles `%rbp`/`x29` and hides live GC roots.
-#if defined(__x86_64__)
-  uintptr_t regs[6];
-  __asm__ volatile(
-      "movq %%rbx, %0\n\t"
-      "movq %%rbp, %1\n\t"
-      "movq %%r12, %2\n\t"
-      "movq %%r13, %3\n\t"
-      "movq %%r14, %4\n\t"
-      "movq %%r15, %5\n\t"
-      : "=m"(regs[0]), "=m"(regs[1]), "=m"(regs[2]), "=m"(regs[3]),
-        "=m"(regs[4]), "=m"(regs[5])
-      :
-      : "memory");
-  volatile uintptr_t lo_val = (uintptr_t)regs;
-#elif defined(__aarch64__)
-  uintptr_t regs[11];
-  __asm__ volatile(
-      "stp x19, x20, [%0, #0]\n\t"
-      "stp x21, x22, [%0, #16]\n\t"
-      "stp x23, x24, [%0, #32]\n\t"
-      "stp x25, x26, [%0, #48]\n\t"
-      "stp x27, x28, [%0, #64]\n\t"
-      "str x29, [%0, #80]\n\t"
-      :
-      : "r"(regs)
-      : "memory");
-  volatile uintptr_t lo_val = (uintptr_t)regs;
-#else
-  jmp_buf regs;
-  memset(&regs, 0, sizeof(regs));
-  (void)setjmp(regs);
-  volatile uintptr_t lo_val = (uintptr_t)&regs;
-#endif
+  SK_GC_SPILL_CALLEE_SAVED_REGS(lo_val);
   uintptr_t lo = lo_val;
   uintptr_t hi = g_gc_heap.stack_high;
   if (hi <= lo) return;
@@ -3388,37 +3404,16 @@ __attribute__((noinline)) static int sk_gc_scan_region_range(
     sk_gc_block_t* blk = sk_gc_find_block((const void*)w);
     if (blk != NULL) {
       if (blk->region_id != rid) continue;
-      uintptr_t base = (uintptr_t)blk;
-      uintptr_t off = w - base;
-      if (off < SK_GC_DATA_START) continue;
-      size_t gmax = off >> 3;
-      size_t wi = gmax >> 6;
-      unsigned bi = (unsigned)(gmax & 63);
-      uint64_t mask = (bi == 63) ? ~0ULL : (((uint64_t)1 << (bi + 1)) - 1);
-      uint64_t word = blk->alloc_bits[wi] & mask;
-      while (word == 0 && wi > 0) {
-        wi--;
-        word = blk->alloc_bits[wi];
-      }
-      if (word != 0) {
-        size_t g = (wi << 6) + (size_t)(63 - __builtin_clzll(word));
-        uintptr_t mem_addr = base + (g << 3);
-        if (mem_addr >= base + SK_GC_DATA_START) {
-          size_t max_bytes = (base + SK_GC_BLOCK_SIZE) - mem_addr;
-          size_t total_bytes = 0;
-          char* obj = sk_gc_resolve_mem_to_obj((char*)mem_addr, max_bytes, 0,
-                                               &total_bytes);
-          if (obj != NULL && w < mem_addr + total_bytes) {
-            int obj_ignored = 0;
-            for (uint32_t j = 0; j < ignore_count; j++) {
-              if (ignore_roots[j] == obj) {
-                obj_ignored = 1;
-                break;
-              }
-            }
-            if (!obj_ignored) return 1;
+      char* obj = sk_gc_find_obj_in_block(blk, w);
+      if (obj != NULL) {
+        int obj_ignored = 0;
+        for (uint32_t j = 0; j < ignore_count; j++) {
+          if (ignore_roots[j] == obj) {
+            obj_ignored = 1;
+            break;
           }
         }
+        if (!obj_ignored) return 1;
       }
       continue;
     }
@@ -3448,39 +3443,7 @@ __attribute__((noinline)) static int sk_gc_scan_region_range(
 __attribute__((noinline)) static int sk_gc_native_stack_has_region_root(
     const sk_gc_region_t* reg, void* const* ignore_roots,
     uint32_t ignore_count) {
-#if defined(__x86_64__)
-  uintptr_t regs[6];
-  __asm__ volatile(
-      "movq %%rbx, %0\n\t"
-      "movq %%rbp, %1\n\t"
-      "movq %%r12, %2\n\t"
-      "movq %%r13, %3\n\t"
-      "movq %%r14, %4\n\t"
-      "movq %%r15, %5\n\t"
-      : "=m"(regs[0]), "=m"(regs[1]), "=m"(regs[2]), "=m"(regs[3]),
-        "=m"(regs[4]), "=m"(regs[5])
-      :
-      : "memory");
-  volatile uintptr_t lo_val = (uintptr_t)regs;
-#elif defined(__aarch64__)
-  uintptr_t regs[11];
-  __asm__ volatile(
-      "stp x19, x20, [%0, #0]\n\t"
-      "stp x21, x22, [%0, #16]\n\t"
-      "stp x23, x24, [%0, #32]\n\t"
-      "stp x25, x26, [%0, #48]\n\t"
-      "stp x27, x28, [%0, #64]\n\t"
-      "str x29, [%0, #80]\n\t"
-      :
-      : "r"(regs)
-      : "memory");
-  volatile uintptr_t lo_val = (uintptr_t)regs;
-#else
-  jmp_buf regs;
-  memset(&regs, 0, sizeof(regs));
-  (void)setjmp(regs);
-  volatile uintptr_t lo_val = (uintptr_t)&regs;
-#endif
+  SK_GC_SPILL_CALLEE_SAVED_REGS(lo_val);
   // Keep `rmin`/`rmax` in the `noinline` callee's lower stack frame so the
   // scan range `[lo_val, stack_high)` never sees its own `min_addr` bound.
   return sk_gc_scan_region_range(reg, lo_val, g_gc_heap.stack_high,
