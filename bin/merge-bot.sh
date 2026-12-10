@@ -288,7 +288,13 @@ acquire_lock() {
         mkdir "$lockdir" || die "cannot acquire lock $lockdir"
     fi
     echo $$ >"$lockdir/pid"
-    trap 'if [ "$(cat "'"$lockdir"'/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "'"$lockdir"'"; fi' EXIT
+    trap 'if [ "$(cat "'"$lockdir"'/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "'"$lockdir"'" "'"$STATE_DIR"'/current-action"; fi' EXIT
+}
+
+set_bot_action() { # $1 = short human-readable status of what the running bot is doing right now
+    [ -n "$STATE_DIR" ] || return 0
+    printf '%s\n' "$1" >"$STATE_DIR/current-action.tmp.$$" 2>/dev/null &&
+        mv -f "$STATE_DIR/current-action.tmp.$$" "$STATE_DIR/current-action" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -709,13 +715,17 @@ ui_stop_bot() { # stops the running bot cleanly via SIGTERM; returns 0 if stoppe
 
 board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/work/log
     resolve_repo
-    local now lockdir pid alive owner skip_json prs inflight ipr scan dec dash works w head branch dirty logj
+    local now lockdir pid alive cur_act owner skip_json prs inflight ipr scan dec dash works w head branch dirty logj
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     alive="not running (no lock)"
+    cur_act=""
     lockdir="$STATE_DIR/lock.d"
     pid=$(bot_pid)
     if [ -n "$pid" ]; then
         alive="RUNNING (pid $pid)"
+        if [ -f "$STATE_DIR/current-action" ]; then
+            cur_act=$(head -n 1 "$STATE_DIR/current-action" 2>/dev/null || true)
+        fi
     elif [ -d "$lockdir" ]; then
         pid=$(cat "$lockdir/pid" 2>/dev/null || true)
         alive="not running (stale lock, pid ${pid:-?})"
@@ -754,9 +764,9 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     if [ -f "$LOG_FILE" ]; then
         logj=$(tail -n 80 "$LOG_FILE" 2>/dev/null | perl -pe 's/^.*\r//' | jq -R . | jq -s .)
     fi
-    jq -n --arg now "$now" --arg repo "$REPO" --arg alive "$alive" --arg sd "$STATE_DIR" \
+    jq -n --arg now "$now" --arg repo "$REPO" --arg alive "$alive" --arg cur "$cur_act" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" \
-        '{now:$now, repo:$repo, alive:$alive, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log}'
+        '{now:$now, repo:$repo, alive:$alive, current_action:$cur, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log}'
 }
 
 cmd_board() {
@@ -2177,6 +2187,7 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
         wrc=0
         local head
         head=$(jq -r '.head // .new_head // ""' <<<"$out")
+        set_bot_action "waiting for CI & merge on PR #$n"
         wout=$(cmd_wait "$n" "" "$head") || wrc=$?
         case $wrc in
             0)
@@ -2201,6 +2212,7 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                     return "$EXIT_CI_FAILED"
                 fi
                 log "PR $n: CI red after our push (attempt $attempts/$CI_FIX_ATTEMPTS); spawning CI fixer"
+                set_bot_action "fixing CI on PR #$n (fixer agent, attempt $attempts/$CI_FIX_ATTEMPTS)"
                 cinfo=$(ci_fixer_info "$n")
                 if run_fixer fix-ci.md "$n" "$cinfo"; then
                     do_push "$n" 1 || return 1
@@ -2254,6 +2266,7 @@ cmd_process() {
     while :; do
         rattempts=$((rattempts + 1))
         maybe_self_update # re-exec if a newer bot version was pushed meanwhile
+        set_bot_action "rebasing PR #$n (attempt $rattempts/$REBASE_ATTEMPTS)"
         rc=0
         out=$(cmd_prepare "$n") || rc=$?
         case $rc in
@@ -2263,6 +2276,7 @@ cmd_process() {
                 return "$EXIT_NOT_READY"
                 ;;
             "$EXIT_CONFLICT")
+                set_bot_action "resolving conflicts on PR #$n (fixer agent)"
                 if run_fixer fix-conflicts.md "$n" "$out"; then
                     :
                 else
@@ -2281,6 +2295,7 @@ cmd_process() {
         # (e.g. lease rejected because PR head moved) retry via re-prepare.
         local comment_on_fail=0
         [ "$rattempts" -ge "$REBASE_ATTEMPTS" ] && comment_on_fail=1
+        set_bot_action "pushing PR #$n"
         if ! do_push "$n" "$comment_on_fail"; then
             if [ "$rattempts" -ge "$REBASE_ATTEMPTS" ]; then
                 log "PR $n: push kept failing after $rattempts attempt(s)"
@@ -2339,6 +2354,7 @@ cmd_run() {
         local dec action pr via_label rc inflight ipr ihead cand_pr cand_head irc
         rotate_log_if_large
         maybe_self_update # re-exec if a newer bot version was pushed to origin/$BASE_BRANCH
+        set_bot_action "checking queue"
         # Before picking another PR, wait if any up-to-date auto-merge PR
         # already has non-red CI running (e.g. someone else merging something).
         if inflight=$(scan_json "$JQ_INFLIGHT"); then
@@ -2354,6 +2370,7 @@ cmd_run() {
             done < <(jq -r '.[] | [(.number | tostring), (.headRefOid // "")] | @tsv' <<<"$inflight")
             if [ -n "$ipr" ]; then
                 log "PR $ipr is auto-merge + up-to-date with non-red CI running; waiting up to ${CI_TIMEOUT}s before picking another PR"
+                set_bot_action "waiting on in-flight PR #$ipr (CI running)"
                 irc=0
                 cmd_wait "$ipr" "$CI_TIMEOUT" || irc=$?
                 log "finished waiting on in-flight PR $ipr (rc=$irc)"
@@ -2365,6 +2382,7 @@ cmd_run() {
         fi
         dec=$(cmd_pick) || {
             log "pick failed (transient gh/network error?); sleeping ${POLL_SECONDS}s"
+            set_bot_action "pick failed; sleeping ${POLL_SECONDS}s"
             sleep "$POLL_SECONDS"
             continue
         }
@@ -2373,6 +2391,7 @@ cmd_run() {
         case "$action" in
             idle)
                 log "nothing ready (no green+queued PRs); sleeping ${POLL_SECONDS}s"
+                set_bot_action "idle (sleeping ${POLL_SECONDS}s)"
                 sleep "$POLL_SECONDS"
                 ;;
             wait)
@@ -2387,6 +2406,7 @@ cmd_run() {
                         continue
                     fi
                     log "PR $pr is green+up-to-date (queued via '$QUEUE_LABEL' without auto-merge): merging"
+                    set_bot_action "merging PR #$pr (queued via '$QUEUE_LABEL')"
                     if ghw pr merge "$pr" --merge >>"$LOG_FILE" 2>&1; then
                         remove_queue_label "$pr"
                         log "PR $pr: merged (queued via '$QUEUE_LABEL')"
@@ -2398,6 +2418,7 @@ cmd_run() {
                 # green+up-to-date PRs are merged by GitHub almost immediately,
                 # so only wait briefly before scheduling any rebase
                 log "PR $pr is green+auto-merge+up-to-date: waiting up to ${MERGE_WAIT}s for it to merge before scheduling any rebase"
+                set_bot_action "waiting for PR #$pr to merge"
                 rc=0
                 cmd_wait "$pr" "$MERGE_WAIT" || rc=$?
                 case $rc in
