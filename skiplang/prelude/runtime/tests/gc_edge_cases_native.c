@@ -451,6 +451,74 @@ static void test_worker_obstack_gc_hooks(void) {
   SKIP_gc_clear_pins();
 }
 
+typedef struct {
+  const void* parent_gc;
+  void** vt4g;
+  void* detached;
+  test_node_t* root;
+} worker_vt4g_arg_t;
+
+static void* worker_vt4g_entry(void* raw) {
+  worker_vt4g_arg_t* arg = (worker_vt4g_arg_t*)raw;
+  sk_gc_set_parent_heap(arg->parent_gc);
+  SKIP_gc_worker_enable();
+
+  char* mem = SKIP_gc_alloc_scan(sizeof(void*) + sizeof(test_node_t));
+  *(void**)mem = arg->vt4g;
+  test_node_t* n = (test_node_t*)(mem + sizeof(void*));
+  n->a = NULL;
+  n->b = NULL;
+  n->val = 0x5678;
+
+  arg->root = n;
+  arg->detached = SKIP_gc_worker_detach();
+  sk_gc_set_parent_heap(NULL);
+  return NULL;
+}
+
+// 11. SKIP_gc_worker_transfer() must record 4 GiB-aligned class vtables in the
+//     parent heap so conservative stack scanning retains transferred objects.
+static void test_worker_transfer_records_vt4g(void) {
+  setenv("SK_GC_STRESS", "1", 1);
+  SKIP_gc_enable();
+
+  void* vt_page = MAP_FAILED;
+  for (uintptr_t hint = 0x400000000ULL; hint <= 0x4000000000ULL;
+       hint += 0x100000000ULL) {
+    void* p = mmap((void*)hint, 4096, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p != MAP_FAILED && ((uint32_t)(uintptr_t)p) == 0) {
+      vt_page = p;
+      break;
+    }
+    if (p != MAP_FAILED) munmap(p, 4096);
+  }
+  if (vt_page == MAP_FAILED) return;
+
+  void** vt4g = (void**)vt_page;
+  vt4g[0] = NULL;
+  vt4g[1] = &node_ty;
+
+  worker_vt4g_arg_t arg = {
+      .parent_gc = sk_gc_get_current_heap(),
+      .vt4g = vt4g,
+  };
+  pthread_t tid;
+  assert(pthread_create(&tid, NULL, worker_vt4g_entry, &arg) == 0);
+  assert(pthread_join(tid, NULL) == 0);
+
+  test_node_t* volatile transferred =
+      (test_node_t*)SKIP_gc_worker_transfer(arg.detached, arg.root);
+  SKIP_gc_worker_release(arg.detached);
+
+  SKIP_gc_collect();
+
+  int swept = (sk_gc_find_block((void*)transferred) == NULL);
+  int64_t val = swept ? 0 : transferred->val;
+  munmap(vt_page, 4096);
+  assert(g_gc_heap.vt_4g_count >= 1 && !swept && val == 0x5678);
+}
+
 static void run_isolated(const char* name, void (*fn)(void)) {
   fflush(stdout);
   fflush(stderr);
@@ -483,6 +551,8 @@ int main(void) {
   run_isolated("test_gc_with_region_depth_no_leak",
                test_gc_with_region_depth_no_leak);
   run_isolated("test_worker_obstack_gc_hooks", test_worker_obstack_gc_hooks);
-  printf("GC native edge-case checks: OK (10 cases)\n");
+  run_isolated("test_worker_transfer_records_vt4g",
+               test_worker_transfer_records_vt4g);
+  printf("GC native edge-case checks: OK (11 cases)\n");
   return 0;
 }

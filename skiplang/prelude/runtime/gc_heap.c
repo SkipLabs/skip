@@ -4206,6 +4206,7 @@ static char* sk_gc_worker_transfer_obj(const sk_gc_detached_heap_t* det,
     return (char*)(tag & ~(uintptr_t)1);
   }
   SKIP_gc_type_t* ty = get_gc_type(obj);
+  sk_gc_record_vtable(tag, ty_is_array(ty));
   size_t left = uninterned_metadata_byte_size(ty);
   size_t len = skip_object_len(ty, obj);
   size_t total_bytes = left + (size_t)ty->m_userByteSize * len;
