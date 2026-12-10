@@ -2430,23 +2430,26 @@ static void sk_gc_collect_minor_internal(void) {
     }
   }
 
-  void** roots_copy = NULL;
-  if (n_roots > 0) {
-    roots_copy = (void**)sk_gc_sys_alloc(n_roots * sizeof(void*));
-    memcpy(roots_copy, root_stack->data, n_roots * sizeof(void*));
-  }
-  root_stack->head = 0;
-
+  // Process `root_stack->data[0 .. n_roots - 1]` in place while
+  // `sk_gc_evacuate_or_mark` appends surviving children starting at `n_roots`,
+  // avoiding a per-minor-GC `sk_gc_sys_alloc` / `sk_gc_sys_free` round trip.
+  // Re-index `root_stack->data[i]` on each iteration because pushes may grow
+  // the buffer.
   sk_gc_minor_ctx_t pin_mctx = mctx;
   pin_mctx.pin_all = 1;
   for (size_t i = 0; i < n_roots; i++) {
-    if (roots_copy[i] != NULL) {
-      (void)sk_gc_evacuate_or_mark(root_stack, (char*)roots_copy[i], &pin_mctx);
+    void* r = root_stack->data[i];
+    if (r != NULL) {
+      (void)sk_gc_evacuate_or_mark(root_stack, (char*)r, &pin_mctx);
     }
   }
-  if (roots_copy != NULL) {
-    sk_gc_sys_free(roots_copy, n_roots * sizeof(void*));
+  size_t n_pushed = root_stack->head - n_roots;
+  if (n_pushed > 0 && n_roots > 0) {
+    for (size_t i = 0; i < n_pushed; i++) {
+      root_stack->data[i] = root_stack->data[n_roots + i];
+    }
   }
+  root_stack->head = n_pushed;
 
   // 3. Phase B: Scan remembered-set OLD objects -> evacuate/mark YOUNG
   //    children and update their field slots in place. Once forwarding tags
