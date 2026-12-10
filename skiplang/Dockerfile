@@ -17,9 +17,11 @@ ARG TARGETARCH
 # Install LLVM via apt repository, signed by the LLVM key committed at
 # bin/llvm-snapshot.gpg.key (see bin/apt-install.sh for why it is not
 # downloaded). Retries match bin/apt-install.sh.
+# Use a bookworm-scoped cache mount ID so this Debian apt step never shares
+# (or blocks on) the Ubuntu noble apt cache lock used by the root Dockerfile.
 RUN --mount=type=bind,source=./bin/llvm-snapshot.gpg.key,target=/tmp/llvm-snapshot.gpg.key \
-    --mount=type=cache,id=apt-cache-$TARGETARCH,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=apt-lists-$TARGETARCH,target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=cache,id=apt-cache-bookworm-$TARGETARCH,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lists-bookworm-$TARGETARCH,target=/var/lib/apt/lists,sharing=locked \
     echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-retries && \
     apt-get update --quiet && \
     apt-get install --quiet --yes --no-install-recommends ca-certificates make && \
@@ -46,20 +48,47 @@ RUN --mount=type=bind,source=./bin/llvm-snapshot.gpg.key,target=/tmp/llvm-snapsh
 ENV CC=clang
 ENV CXX=clang++
 
+# Compile the OS-independent bootstrap LLVM IR modules into ELF object files
+# first, depending only on the compiler Makefile and bootstrap submodule.
+# Remove the unpacked .ll text (~200 MB) in the same layer so only the .o files
+# are cached; GNU Make skips re-unpacking .ll when .o already exists.
+FROM base AS stage0-objs
+
+COPY ./skiplang/compiler/Makefile /work/skiplang/compiler/Makefile
+COPY ./skiplang/compiler/bootstrap /work/skiplang/compiler/bootstrap
+
+WORKDIR /work/skiplang/compiler
+RUN make stage0-objs && rm -f build/*.ll
+
+# Export just the compiled .o files so the root Dockerfile can reuse them via
+# docker-bake.hcl without running the ~2 min LLVM IR compilation a second time.
+FROM scratch AS stage0-objs-export
+
+COPY --from=stage0-objs /work/skiplang/compiler/build/ /objs/
+
+FROM stage0-objs AS skiplang
+
 # Override at build time with --build-arg SKIP_CAPACITY=<value> to fit the
 # build host's memory budget. Empty (the default) preserves the runtime's
 # own default: a small initial mapping that grows on demand up to 64 GiB.
 ARG SKIP_CAPACITY=
 ENV SKIP_CAPACITY=$SKIP_CAPACITY
 
-FROM base AS skiplang
+# Build the Debian bookworm C runtime and libbacktrace before copying
+# prelude/src so Skip-only prelude edits reuse the compiled C runtime layer.
+COPY ./skiplang/prelude/Makefile /work/skiplang/prelude/Makefile
+COPY ./skiplang/prelude/libbacktrace /work/skiplang/prelude/libbacktrace
+COPY ./skiplang/prelude/preamble /work/skiplang/prelude/preamble
+COPY ./skiplang/prelude/runtime /work/skiplang/prelude/runtime
+RUN make build/libskip_runtime64.a build/libbacktrace.a
 
-COPY ./skiplang /work/skiplang
-
-WORKDIR /work/skiplang/compiler
-RUN make clean && make STAGE=0
+COPY ./skiplang/prelude/src /work/skiplang/prelude/src
+RUN make STAGE=0
 
 FROM base AS final
+
+ARG SKIP_CAPACITY=
+ENV SKIP_CAPACITY=$SKIP_CAPACITY
 
 COPY --link --from=skiplang /work/skiplang/compiler/stage0/bin/ /usr/bin/
 COPY --link --from=skiplang /work/skiplang/compiler/stage0/lib/ /usr/lib/

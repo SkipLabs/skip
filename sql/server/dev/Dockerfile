@@ -15,8 +15,10 @@ WORKDIR /skdb/sql/server/dev
 RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
     ../gradlew dependencies --no-daemon --console plain
 
-# Copy remaining source
-COPY . /skdb
+# Copy only core/dev Kotlin sources so edits to deploy/, pg/, test/,
+# start_dev.sh, or Dockerfiles do not invalidate the Gradle build.
+COPY sql/server/core/src/ /skdb/sql/server/core/src/
+COPY sql/server/dev/src/ /skdb/sql/server/dev/src/
 
 # Build
 RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
@@ -32,6 +34,6 @@ WORKDIR /skdb
 
 COPY --link --from=skdb /skdb/build ./build
 COPY --link --from=skgw /skdb/sql/server/dev/build/libs/dev.jar /skdb/build/server.jar
-COPY --link --from=skgw /skdb/sql/server/dev/start_dev.sh /skdb/build/start.sh
+COPY --link sql/server/dev/start_dev.sh /skdb/build/start.sh
 
 ENTRYPOINT ["/skdb/build/start.sh"]

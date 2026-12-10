@@ -58,10 +58,11 @@ to `:latest`: nothing refreshes it either, and it has not been rebuilt since
 group now keeps current. A pinned tag is only safer than a moving one if somebody
 re-cuts it.
 
-`skdb` is not in the group, so `skiplabs/skdb` is still published by hand. It is
-rebuilt on every publish anyway, as a link-only dependency of `skdb-dev-server`:
-bake forces such targets to `output=cacheonly`, so it is built fresh and consumed
-but never pushed.
+`skdb` is not in the group, so `skiplabs/skdb` is still published by hand.
+`skdb-builder` (which compiles the `skdb` binary directly on `skiplabs/skiplang`)
+is rebuilt on every publish as a link-only dependency of `skdb-dev-server`:
+bake forces such targets to `output=cacheonly`, so the binary is built fresh
+and consumed without assembling or pushing `skiplabs/skdb`.
 
 Adding an image to that group also needs the Docker Hub credentials to be able
 to push it — an existing repository is not enough if the token is scoped to a

@@ -26,14 +26,14 @@ cmd_build_arch() {
   # disagree with docker-bake.hcl about what we publish.
   bake_plan=$(docker buildx bake -f docker-bake.hcl --print ci)
   expected=$(jq '.group.ci.targets | length' <<< "$bake_plan")
-  mapfile -t tag_sets < <(
+  mapfile -t target_repos < <(
     jq -r '.group.ci.targets[] as $t
            | .target[$t].tags[0]
            | sub(":.*$"; "")
-           | "\($t).tags=docker.io/\(.)"' <<< "$bake_plan"
+           | "\($t)\t\(.)"' <<< "$bake_plan"
   )
-  if [ "${#tag_sets[@]}" -ne "$expected" ] || [ "$expected" -eq 0 ]; then
-    echo "ERROR: resolved ${#tag_sets[@]} tag override(s), expected $expected" >&2
+  if [ "${#target_repos[@]}" -ne "$expected" ] || [ "$expected" -eq 0 ]; then
+    echo "ERROR: resolved ${#target_repos[@]} target repo(s), expected $expected" >&2
     exit 1
   fi
 
@@ -43,16 +43,83 @@ cmd_build_arch() {
   local bake_args=(
     -f ./docker-bake.hcl
     --pull
-    --provenance=mode=max
-    --sbom=true
     --metadata-file "$raw_meta"
     --set "*.platform=$platform"
     --set "*.output=type=image,push-by-digest=true,name-canonical=true,push=true"
   )
-  local s
-  for s in "${tag_sets[@]}"; do
-    bake_args+=(--set "$s")
+
+  # Scope attestations and inline registry cache to the pushed targets only:
+  # - Per-target attestations prevent BuildKit from running syft SBOM scans
+  #   on internal cacheonly helper targets (stage0-objs, skip-base,
+  #   skiplang-toolchain, skdb-builder).
+  # - Inline cache embeds cache metadata directly into each pushed image
+  #   config (no extra Docker Hub tags) so both GHA and Buildkite reuse
+  #   unchanged base/tool layers from :latest.
+  local entry t repo
+  for entry in "${target_repos[@]}"; do
+    IFS=$'\t' read -r t repo <<< "$entry"
+    bake_args+=(
+      --set "$t.tags=docker.io/$repo"
+      --set "$t.attest=type=provenance,mode=max"
+      --set "$t.attest=type=sbom"
+      --set "$t.cache-from=type=registry,ref=docker.io/$repo:latest"
+      --set "$t.cache-to=type=inline"
+    )
   done
+
+  # Seed internal cacheonly helper targets from the published :latest images
+  # whose final layers contain their base stages.
+  local -A helper_registry_cache=(
+    [stage0-objs]="skiplabs/skiplang-bin-builder"
+    [skip-base]="skiplabs/skip"
+    [skiplang-toolchain]="skiplabs/skiplang"
+    [skdb-builder]="skiplabs/skiplang"
+  )
+  for t in "${!helper_registry_cache[@]}"; do
+    if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
+      bake_args+=(
+        --set "$t.cache-from=type=registry,ref=docker.io/${helper_registry_cache[$t]}:latest"
+      )
+    fi
+  done
+
+  # On GitHub Actions (when the Actions cache runtime env vars are exposed),
+  # also cache expensive intermediate builder stages (stage0-objs, C runtime
+  # archives, skdb-builder, Gradle deps/jar) in per-target GHA cache scopes.
+  # Deliberately skip GHA cache-to for skip-base, skip, and skdb-base: their
+  # large (~705 MB) tool layers are already cached via type=inline on Docker
+  # Hub :latest, keeping GHA cache usage well within the 10 GiB repo quota.
+  if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] &&
+     { [ -n "${ACTIONS_RESULTS_URL:-}" ] || [ -n "${ACTIONS_CACHE_URL:-}" ]; }; then
+    local gha_prefix="docker-publish-${arch}"
+    local -A gha_cache_to=(
+      [skiplang-bin-builder]="${gha_prefix}-skiplang-bin-builder"
+      [skiplang]="${gha_prefix}-skiplang"
+      [skdb-builder]="${gha_prefix}-skdb-builder"
+      [skdb-dev-server]="${gha_prefix}-skdb-dev-server"
+    )
+    local -A gha_cache_from=(
+      [skiplang-bin-builder]="${gha_prefix}-skiplang-bin-builder"
+      [stage0-objs]="${gha_prefix}-skiplang-bin-builder"
+      [skiplang]="${gha_prefix}-skiplang"
+      [skiplang-toolchain]="${gha_prefix}-skiplang"
+      [skip]="${gha_prefix}-skiplang"
+      [skdb-builder]="${gha_prefix}-skdb-builder"
+      [skdb-dev-server]="${gha_prefix}-skdb-dev-server"
+    )
+    for t in "${!gha_cache_from[@]}"; do
+      if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
+        bake_args+=(--set "$t.cache-from=type=gha,scope=${gha_cache_from[$t]}")
+      fi
+    done
+    for t in "${!gha_cache_to[@]}"; do
+      if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
+        bake_args+=(
+          --set "$t.cache-to=type=gha,mode=max,scope=${gha_cache_to[$t]},compression=zstd,ignore-error=true"
+        )
+      fi
+    done
+  fi
 
   docker buildx bake "${bake_args[@]}" ci
 
@@ -98,9 +165,10 @@ cmd_merge() {
     exit 2
   fi
   local meta_dir="$1"
-  local images_json
+  local images_json work_dir
   images_json=$(mktemp)
-  trap 'rm -f "$images_json"' RETURN
+  work_dir=$(mktemp -d)
+  trap 'rm -rf "$images_json" "$work_dir"' RETURN
 
   shopt -s nullglob
   local files=("$meta_dir"/*.json)
@@ -131,30 +199,67 @@ cmd_merge() {
     fi
   done < <(jq -r '.[] | "\(.image)\t\(.digests | join(" "))"' "$images_json")
 
+  # Each image lives in its own repository, so create all multi-arch tags
+  # concurrently and replay logs in deterministic order.
+  local -a create_pids=()
+  local idx=0
   while IFS=$'\t' read -r image digests; do
     read -r -a refs <<< "$digests"
     local args=() d
     for d in "${refs[@]}"; do
       args+=("$image@$d")
     done
-    docker buildx imagetools create -t "$image:latest" "${args[@]}"
+    (
+      docker buildx imagetools create -t "$image:latest" "${args[@]}"
+    ) >"$work_dir/create-$idx.log" 2>&1 &
+    create_pids+=("$!")
+    idx=$((idx + 1))
   done < <(jq -r '.[] | "\(.image)\t\(.digests | join(" "))"' "$images_json")
 
-  # Verify attestations survived the merge: each platform contributes its image
-  # manifest plus an attestation manifest.
-  local expected_manifests=$((platforms * 2)) raw total attested
-  while read -r image; do
-    raw=$(docker buildx imagetools inspect "$image:latest" --raw)
-    total=$(jq '.manifests | length' <<< "$raw")
-    attested=$(jq '[.manifests[]
-                    | select(.annotations["vnd.docker.reference.type"]
-                             == "attestation-manifest")] | length' <<< "$raw")
-    echo "$image: $total manifest(s), $attested attestation(s)"
-    if [ "$total" -ne "$expected_manifests" ] || [ "$attested" -ne "$platforms" ]; then
-      echo "ERROR: $image: expected $expected_manifests manifests and $platforms attestations" >&2
-      exit 1
+  local status=0 i
+  for i in "${!create_pids[@]}"; do
+    if ! wait "${create_pids[$i]}"; then
+      status=1
     fi
+    cat "$work_dir/create-$i.log"
+  done
+  if [ "$status" -ne 0 ]; then
+    exit 1
+  fi
+
+  # Verify attestations survived the merge concurrently: each platform
+  # contributes its image manifest plus an attestation manifest.
+  local expected_manifests=$((platforms * 2))
+  local -a inspect_pids=()
+  idx=0
+  while read -r image; do
+    (
+      set -euo pipefail
+      raw=$(docker buildx imagetools inspect "$image:latest" --raw)
+      total=$(jq '.manifests | length' <<< "$raw")
+      attested=$(jq '[.manifests[]
+                      | select(.annotations["vnd.docker.reference.type"]
+                               == "attestation-manifest")] | length' <<< "$raw")
+      echo "$image: $total manifest(s), $attested attestation(s)"
+      if [ "$total" -ne "$expected_manifests" ] || [ "$attested" -ne "$platforms" ]; then
+        echo "ERROR: $image: expected $expected_manifests manifests and $platforms attestations" >&2
+        exit 1
+      fi
+    ) >"$work_dir/inspect-$idx.log" 2>&1 &
+    inspect_pids+=("$!")
+    idx=$((idx + 1))
   done < <(jq -r '.[].image' "$images_json")
+
+  status=0
+  for i in "${!inspect_pids[@]}"; do
+    if ! wait "${inspect_pids[$i]}"; then
+      status=1
+    fi
+    cat "$work_dir/inspect-$i.log"
+  done
+  if [ "$status" -ne 0 ]; then
+    exit 1
+  fi
 }
 
 case "${1:-}" in

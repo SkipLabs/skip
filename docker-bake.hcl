@@ -37,10 +37,11 @@ group "default" {
 # Release-semantic tags (e.g. skdb-dev-server:quickstart) stay manual, via
 # bin/release_docker_skdb_dev_server.sh.
 #
-# skdb is absent but still gets rebuilt here, as a link-only dependency of
-# skdb-dev-server: bake forces such targets to output=cacheonly, so it is built
-# fresh and consumed but never pushed. Publishing skiplabs/skdb itself stays
-# manual.
+# skdb-builder is absent from the group but still gets rebuilt here as a
+# link-only dependency of skdb-dev-server: bake forces such targets to
+# output=cacheonly, so the skdb binary is built fresh directly on skiplang and
+# consumed without assembling or pushing skiplabs/skdb. Publishing
+# skiplabs/skdb itself stays manual.
 #
 # skiplang-bin-builder is published but never pulled by CI, which is why this
 # list cannot be derived from .circleci/ -- and why it went a year without a
@@ -62,11 +63,36 @@ group "local" {
 # Targets
 # ---------------------------------------------------------------------------
 
+# Precompiled bootstrap LLVM IR objects (pure ELF relocatable .o files,
+# independent of glibc). Built once on Debian bookworm (faster base apt
+# install) and shared with the Ubuntu root Dockerfile via named context.
+target "stage0-objs" {
+  dockerfile = "skiplang/Dockerfile"
+  target     = "stage0-objs-export"
+}
+
+# Compiled stage0 toolchain binaries and libraries only (scratch stage),
+# copied on top of skiplang-base, skip-base, and skdb-base via COPY --link
+# so heavy apt/npm/Java/Playwright layers stay below and remain cached across
+# prelude/bootstrap changes.
+target "skiplang-toolchain" {
+  dockerfile = "Dockerfile"
+  target     = "skiplang-toolchain"
+  contexts   = { "stage0-objs" = "target:stage0-objs" }
+}
+
+# Root Dockerfile — Node/Docker/Python tools layer without the stage0 binaries.
+target "skip-base" {
+  dockerfile = "Dockerfile"
+  target     = "skip-base"
+}
+
 # Root Dockerfile — skiplang target (compiler only)
 target "skiplang" {
   dockerfile = "Dockerfile"
   target     = "skiplang"
   tags       = ["skiplabs/skiplang:latest"]
+  contexts   = { "stage0-objs" = "target:stage0-objs" }
 }
 
 # Separate Dockerfile for the bin-builder image (debian-based)
@@ -75,26 +101,47 @@ target "skiplang-bin-builder" {
   tags       = ["skiplabs/skiplang-bin-builder:latest"]
 }
 
-# Root Dockerfile — full build (extends skiplang stage)
+# Root Dockerfile — full build (skip-base + COPY --link skiplang-toolchain)
 target "skip" {
   dockerfile = "Dockerfile"
+  target     = "skip"
   tags       = ["skiplabs/skip:latest"]
+  contexts   = { "stage0-objs" = "target:stage0-objs" }
 }
 
-# sql/Dockerfile — base target (tools only, no source)
-# Depends on skip: "FROM skiplabs/skip" is intercepted by the named context.
+# sql/Dockerfile — base target (tools only, no source).
+# Built on skip-base (without stage0 binaries) with skiplang-toolchain copied
+# on top via COPY --link so the ~600 MB Java/Bun/Playwright/Gradle layer builds
+# in parallel with bootstrap and stays cached across toolchain rebuilds.
 target "skdb-base" {
   dockerfile = "sql/Dockerfile"
   target     = "base"
   tags       = ["skiplabs/skdb-base:latest"]
-  contexts   = { "skiplabs/skip" = "target:skip" }
+  args       = { SKIP_BASE_IMAGE = "skiplabs/skip-base" }
+  contexts = {
+    "skiplabs/skip-base" = "target:skip-base"
+    "skiplang-toolchain" = "target:skiplang-toolchain"
+  }
 }
 
-# sql/Dockerfile — full build (extends base, compiles skdb)
+# sql/Dockerfile — compiled skdb binary + init.sql built directly on skiplang
+# (no wait on skdb-base's Java/Bun/Playwright/Gradle layer).
+target "skdb-builder" {
+  dockerfile = "sql/Dockerfile"
+  target     = "skdb-builder"
+  contexts   = { "skiplabs/skiplang" = "target:skiplang" }
+}
+
+# sql/Dockerfile — full build (skdb-base + COPY --link skdb-builder artifacts)
 target "skdb" {
   dockerfile = "sql/Dockerfile"
   tags       = ["skiplabs/skdb:latest"]
-  contexts   = { "skiplabs/skip" = "target:skip" }
+  args       = { SKIP_BASE_IMAGE = "skiplabs/skip-base" }
+  contexts = {
+    "skiplabs/skip-base" = "target:skip-base"
+    "skiplang-toolchain" = "target:skiplang-toolchain"
+    "skiplabs/skiplang"  = "target:skiplang"
+  }
 }
 
 # Standalone Gradle build — not published, local/prod only
@@ -103,11 +150,11 @@ target "server-core" {
   tags       = ["skiplabs/server-core:latest"]
 }
 
-# Multi-stage: copies artifacts from skdb + builds Gradle jar
+# Multi-stage: copies artifacts from skdb-builder + builds Gradle jar
 target "skdb-dev-server" {
   dockerfile = "sql/server/dev/Dockerfile"
   tags       = ["skiplabs/skdb-dev-server:latest"]
-  contexts   = { "skiplabs/skdb" = "target:skdb" }
+  contexts   = { "skiplabs/skdb" = "target:skdb-builder" }
 }
 
 # Native shared library for Skip runtime (opt-in, not in any group)

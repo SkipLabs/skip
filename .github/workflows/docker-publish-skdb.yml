@@ -2,8 +2,9 @@ name: docker-publish-skdb
 
 # Manual-only publish of skiplabs/skdb.
 #
-# skdb is not in the bake "ci" group, so docker-publish.yml never pushes it --
-# it only builds it as a cacheonly dependency of skdb-dev-server. skdb bakes in
+# skdb is not in the bake "ci" group, so docker-publish.yml never pushes it
+# (it builds the separate skdb-builder helper target as a cacheonly dependency
+# of skdb-dev-server instead). skdb bakes in
 # repo source, so publishing it is a release of main rather than a routine
 # toolchain rebuild; that is why it stays behind a manual trigger with no
 # schedule. The build machinery mirrors docker-publish.yml (native per-arch
@@ -34,9 +35,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          version: ${{ env.BUILDX_VERSION }}
       - name: Check the credentials can push skdb
         shell: bash
         env:
@@ -67,6 +65,7 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: ${{ env.BUILDX_VERSION }}
+          cleanup: false
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -82,18 +81,29 @@ jobs:
           # submodules checked out above nor .dockerignore.
           source: .
           files: ./docker-bake.hcl
-          # skdb only; its skip dependency builds as a cacheonly link and is
+          # skdb only; its helper dependencies build as cacheonly links and are
           # never pushed.
           targets: skdb
           pull: true
-          # Matches bin/docker_build.sh. mode=max records build args: do not
-          # pass secrets as build args.
-          provenance: mode=max
-          sbom: true
+          # Matches bin/ci_docker_publish.sh: scope attestations to skdb (not
+          # cacheonly helpers) and reuse cached layers from :latest + GHA cache.
           set: |
             *.platform=${{ matrix.platform }}
             *.output=type=image,push-by-digest=true,name-canonical=true,push=true
             skdb.tags=docker.io/${{ env.IMAGE }}
+            skdb.attest=type=provenance,mode=max
+            skdb.attest=type=sbom
+            skdb.cache-from=type=registry,ref=docker.io/skiplabs/skdb-base:latest
+            skdb.cache-from=type=registry,ref=docker.io/${{ env.IMAGE }}:latest
+            skdb.cache-from=type=gha,scope=docker-publish-${{ matrix.arch }}-skdb-builder
+            skdb.cache-to=type=inline
+            stage0-objs.cache-from=type=registry,ref=docker.io/skiplabs/skiplang-bin-builder:latest
+            stage0-objs.cache-from=type=gha,scope=docker-publish-${{ matrix.arch }}-skiplang-bin-builder
+            skip-base.cache-from=type=registry,ref=docker.io/skiplabs/skip:latest
+            skiplang.cache-from=type=registry,ref=docker.io/skiplabs/skiplang:latest
+            skiplang.cache-from=type=gha,scope=docker-publish-${{ matrix.arch }}-skiplang
+            skiplang-toolchain.cache-from=type=registry,ref=docker.io/skiplabs/skiplang:latest
+            skiplang-toolchain.cache-from=type=gha,scope=docker-publish-${{ matrix.arch }}-skiplang
       - name: Export digest
         shell: bash
         env:
@@ -138,8 +148,10 @@ jobs:
         with:
           # Load bearing: imagetools create runs from the CLI plugin this
           # installs, and it is what preserves or drops the per-platform
-          # attestations.
+          # attestations. driver=docker skips starting an unused container.
           version: ${{ env.BUILDX_VERSION }}
+          driver: docker
+          cleanup: false
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}

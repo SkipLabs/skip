@@ -18,29 +18,29 @@ on:
       # PRs whose jobs use the image's toolchain (candidate=false) never
       # compile against a stale image (#1373, #1749). The image's stage0
       # toolchain is built by `make STAGE=0` in the root Dockerfile from
-      # skiplang/compiler and the prelude it builds, so all of skiplang/prelude
-      # is an input. `skiplang/compiler/bootstrap` is a submodule gitlink
-      # (mode 160000), so match the path itself rather than `bootstrap/**`.
+      # skiplang/compiler and the prelude it builds (excluding tests, TS
+      # bindings, and docs, which are not baked into any image).
+      # `skiplang/compiler/bootstrap` is a submodule gitlink (mode 160000),
+      # so match the path itself rather than `bootstrap/**`.
       - 'skiplang/prelude/**'
+      - '!skiplang/prelude/tests/**'
+      - '!skiplang/prelude/runtime/tests/**'
+      - '!skiplang/prelude/ts/**'
+      - '!skiplang/prelude/**/*.md'
+      - '!skiplang/prelude/**/.gitignore'
       - 'skiplang/compiler/bootstrap'
       - 'skiplang/compiler/Makefile'
       - 'Dockerfile'
       - 'skiplang/Dockerfile'
       - 'docker-bake.hcl'
+      - '.dockerignore'
       - 'bin/apt-install.sh'
-      - 'bin/build_docker_images.sh'
-      - 'bin/build_prod_skdb_images.sh'
-      - 'bin/check_ci_images.sh'
       - 'bin/ci_docker_publish.sh'
       - 'bin/llvm-snapshot.gpg.key'
       - 'requirements-dev.txt'
       - 'sql/Dockerfile'
-      - 'sql/server/core/Dockerfile'
       - 'sql/server/dev/Dockerfile'
       - '.github/workflows/docker-publish.yml'
-      - '.github/workflows/docker-publish-on-label.yml'
-      - '.github/workflows/docker-publish-skdb.yml'
-      - '.github/workflows/docker-retag-latest.yml'
 
 permissions:
   contents: read
@@ -75,24 +75,23 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          version: ${{ env.BUILDX_VERSION }}
       - name: Check every image CircleCI pulls is published
         shell: bash
         run: ./bin/check_ci_images.sh
 
   check-push-access:
-    needs: [check-images]
-    # Needs the secrets, so it carries the same guard as build: fork PRs get
-    # none, and a skipped job skips build below it.
-    if: github.repository == 'SkipLabs/skip' && github.event_name != 'pull_request'
+    # Run in parallel with check-images (build waits on both). Needs the
+    # secrets and skips on fork PRs and mirror-synced main pushes.
+    if: >-
+      github.repository == 'SkipLabs/skip' &&
+      github.event_name != 'pull_request' &&
+      !(github.event_name == 'push' &&
+        github.ref == 'refs/heads/main' &&
+        vars.MIRROR_SYNC_ACTOR != '' &&
+        github.actor == vars.MIRROR_SYNC_ACTOR)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          version: ${{ env.BUILDX_VERSION }}
       - name: Check the credentials can push every published image
         shell: bash
         env:
@@ -124,6 +123,12 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: ${{ env.BUILDX_VERSION }}
+          # Ephemeral GitHub-hosted runner: skip removing the BuildKit container
+          # at job end (~16-22s saved on the critical path before merge starts).
+          cleanup: false
+      # Expose ACTIONS_RESULTS_URL and ACTIONS_RUNTIME_TOKEN so
+      # bin/ci_docker_publish.sh can use BuildKit's type=gha cache backend.
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -155,8 +160,11 @@ jobs:
         with:
           # Load bearing here, not just in build: imagetools create runs from
           # the CLI plugin this installs, and it is what preserves or drops the
-          # per-platform attestations.
+          # per-platform attestations. driver=docker installs the pinned CLI
+          # plugin without starting an unused BuildKit container.
           version: ${{ env.BUILDX_VERSION }}
+          driver: docker
+          cleanup: false
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
