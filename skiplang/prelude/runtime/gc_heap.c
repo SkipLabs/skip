@@ -30,6 +30,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -595,7 +596,7 @@ static void sk_gc_atfork_parent(void) {
 }
 
 static void sk_gc_atfork_child(void) {
-  pthread_mutex_unlock(&g_gc_block_pool_mu);
+  (void)pthread_mutex_init(&g_gc_block_pool_mu, NULL);
   sk_gc_pool_atfork_child();
 }
 
@@ -3129,7 +3130,7 @@ static void sk_gc_pool_atfork_child(void) {
   g_gc_pool.sweep_jobs = NULL;
   g_gc_pool.shutting_down = 0;
   g_gc_pool.atexit_done = 0;
-  pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
+  (void)pthread_mutex_init(&g_gc_pool.dispatch_mu, NULL);
 }
 
 static void sk_gc_pool_shutdown(void) {
@@ -3164,14 +3165,37 @@ static void sk_gc_pool_shutdown(void) {
 // `g_gc_pool.mu`. Returns the number of workers available to run (`<= needed`).
 static uint32_t sk_gc_pool_ensure_workers_locked(uint32_t needed) {
   if (needed > SK_GC_POOL_MAX_WORKERS) needed = SK_GC_POOL_MAX_WORKERS;
-  while (g_gc_pool.worker_count < needed) {
-    uint32_t id = g_gc_pool.worker_count;
-    g_gc_pool.worker_init_gen[id] = g_gc_pool.generation;
-    if (pthread_create(&g_gc_pool.threads[id], NULL, sk_gc_pool_worker_main,
-                       (void*)(uintptr_t)id) != 0) {
-      break;
+  if (g_gc_pool.worker_count < needed) {
+    // Mask asynchronous signals before spawning persistent GC workers so
+    // parked pool threads never intercept process-directed signals (SIGINT,
+    // SIGALRM, SIGCHLD, SIGUSR1, ...) meant for application threads.
+    sigset_t block_set;
+    sigset_t saved_set;
+    sigfillset(&block_set);
+    sigdelset(&block_set, SIGSEGV);
+    sigdelset(&block_set, SIGBUS);
+    sigdelset(&block_set, SIGFPE);
+    sigdelset(&block_set, SIGILL);
+    sigdelset(&block_set, SIGABRT);
+#ifdef SIGTRAP
+    sigdelset(&block_set, SIGTRAP);
+#endif
+#ifdef SIGSYS
+    sigdelset(&block_set, SIGSYS);
+#endif
+    int mask_ok = (pthread_sigmask(SIG_SETMASK, &block_set, &saved_set) == 0);
+    while (g_gc_pool.worker_count < needed) {
+      uint32_t id = g_gc_pool.worker_count;
+      g_gc_pool.worker_init_gen[id] = g_gc_pool.generation;
+      if (pthread_create(&g_gc_pool.threads[id], NULL, sk_gc_pool_worker_main,
+                         (void*)(uintptr_t)id) != 0) {
+        break;
+      }
+      g_gc_pool.worker_count++;
     }
-    g_gc_pool.worker_count++;
+    if (mask_ok) {
+      (void)pthread_sigmask(SIG_SETMASK, &saved_set, NULL);
+    }
   }
   return g_gc_pool.worker_count < needed ? g_gc_pool.worker_count : needed;
 }

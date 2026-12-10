@@ -173,6 +173,19 @@ static void* gc_worker_stress_entry(void* raw) {
   return NULL;
 }
 
+static pthread_t g_test_main_tid;
+static volatile sig_atomic_t g_sigusr1_main_hits = 0;
+static volatile sig_atomic_t g_sigusr1_wrong_thread = 0;
+
+static void test_sigusr1_handler(int sig) {
+  (void)sig;
+  if (pthread_equal(pthread_self(), g_test_main_tid)) {
+    g_sigusr1_main_hits++;
+  } else {
+    g_sigusr1_wrong_thread++;
+  }
+}
+
 static char* alloc_sized_str(size_t len, char fill, int64_t tag) {
   char* mem = SKIP_gc_alloc_noscan(sk_string_header_size + len + 1);
   sk_string_t* hdr = (sk_string_t*)mem;
@@ -1040,6 +1053,26 @@ int main(void) {
       void* moved = SKIP_gc_worker_transfer(warg.detached, warg.root);
       SKIP_gc_worker_release(warg.detached);
       assert(moved != NULL);
+    }
+
+    // Verify parked persistent GC workers mask asynchronous signals so
+    // process-directed signals (e.g. SIGUSR1) always deliver to the main
+    // thread rather than being stolen by a pool worker.
+    {
+      g_test_main_tid = pthread_self();
+      g_sigusr1_main_hits = 0;
+      g_sigusr1_wrong_thread = 0;
+      struct sigaction sa;
+      struct sigaction old_sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sa_handler = test_sigusr1_handler;
+      assert(sigaction(SIGUSR1, &sa, &old_sa) == 0);
+      for (int s = 0; s < 32; s++) {
+        assert(kill(getpid(), SIGUSR1) == 0);
+      }
+      assert(sigaction(SIGUSR1, &old_sa, NULL) == 0);
+      assert(g_sigusr1_wrong_thread == 0);
+      assert(g_sigusr1_main_hits == 32);
     }
 
     // Verify `pthread_atfork` resets persistent pool state in a forked child
