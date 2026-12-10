@@ -1060,10 +1060,10 @@ int main(void) {
     assert(g_gc_heap.block_set_len >= 512);
 
     uint64_t gen_before = g_gc_pool.generation;
-    // Pause 1: 4 threads (spawns 3 persistent workers, runs mark + sweep).
+    // Pause 1: 4 threads (spawns 3 persistent workers, runs clear+mark+sweep).
     SKIP_gc_collect();
     assert(g_gc_pool.worker_count == 3);
-    assert(g_gc_pool.generation == gen_before + 2);
+    assert(g_gc_pool.generation == gen_before + 3);
     for (uint32_t i = 0; i < n_subtrees; i++) {
       assert(verify_par_tree((test_node_t*)subtrees[i], tree_depth,
                              (int64_t)(i + 1)));
@@ -1072,19 +1072,19 @@ int main(void) {
     // Pause 2: same 4 threads (reuses existing 3 workers without respawn).
     SKIP_gc_collect();
     assert(g_gc_pool.worker_count == 3);
-    assert(g_gc_pool.generation == gen_before + 4);
+    assert(g_gc_pool.generation == gen_before + 6);
 
     // Pause 3: fewer threads (2 threads -> only 1 active worker, 2 parked).
     g_gc_heap.gc_threads = 2;
     SKIP_gc_collect();
     assert(g_gc_pool.worker_count == 3);
-    assert(g_gc_pool.generation == gen_before + 6);
+    assert(g_gc_pool.generation == gen_before + 9);
 
     // Pause 4: grow pool to 6 threads (lazily adds 2 workers -> 5 total).
     g_gc_heap.gc_threads = 6;
     SKIP_gc_collect();
     assert(g_gc_pool.worker_count == 5);
-    assert(g_gc_pool.generation == gen_before + 8);
+    assert(g_gc_pool.generation == gen_before + 12);
     for (uint32_t i = 0; i < n_subtrees; i++) {
       assert(verify_par_tree((test_node_t*)subtrees[i], tree_depth,
                              (int64_t)(i + 1)));
@@ -1139,7 +1139,7 @@ int main(void) {
       g_gc_heap.gc_threads = 3;
       SKIP_gc_collect();
       assert(g_gc_pool.worker_count == 2);
-      assert(g_gc_pool.generation == 2);
+      assert(g_gc_pool.generation == 3);
       assert(verify_par_tree((test_node_t*)subtrees[0], tree_depth, 1));
       _exit(0);
     }
@@ -1167,8 +1167,8 @@ int main(void) {
     assert(g_gc_heap.all_blocks == NULL);
 
     // Single-chain large heap (>= 512 blocks, frontier_n == 1): mark stays on
-    // the non-atomic serial path (only parallel sweep dispatches to the pool,
-    // advancing generation by 1) and preserves every node in the chain.
+    // the non-atomic serial path (parallel clear + sweep dispatch to the pool,
+    // advancing generation by 2) and preserves every node in the chain.
     {
       test_node_t* chain = NULL;
       for (int i = 0; i < 8200; i++) {
@@ -1180,7 +1180,7 @@ int main(void) {
       g_gc_heap.gc_threads = 4;
       uint64_t g0 = g_gc_pool.generation;
       SKIP_gc_collect();
-      assert(g_gc_pool.generation == g0 + 1);
+      assert(g_gc_pool.generation == g0 + 2);
       test_node_t* cur = (test_node_t*)pframe.f.roots[0];
       for (int i = 8199; i >= 0; i--) {
         assert(cur != NULL && cur->val == i);
