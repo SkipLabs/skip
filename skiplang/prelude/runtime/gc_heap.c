@@ -1171,14 +1171,17 @@ static int sk_gc_owns_ptr(const void* ptr) {
   return 0;
 }
 
+#ifdef SKIP64
 static int sk_gc_is_young_ptr(const void* ptr) {
   if (ptr == NULL) return 0;
+  uintptr_t p = (uintptr_t)ptr;
+  if (sk_gc_young_scan_blk != 0 &&
+      (p & ~SK_GC_BLOCK_MASK) == sk_gc_young_scan_blk) {
+    return (p - sk_gc_young_scan_blk) >= SK_GC_DATA_START;
+  }
   sk_gc_block_t* blk = sk_gc_find_block(ptr);
   if (blk != NULL) {
-    uintptr_t off = (uintptr_t)ptr - (uintptr_t)blk;
-    if (off < SK_GC_DATA_START) return 0;
-    size_t line = off >> SK_GC_LINE_SHIFT;
-    return !sk_bit_test(blk->old_line_bits, line);
+    return blk->has_young && (p - (uintptr_t)blk) >= SK_GC_DATA_START;
   }
   sk_gc_large_t* lg = sk_gc_find_large_obj(ptr);
   if (lg != NULL) {
@@ -1186,19 +1189,10 @@ static int sk_gc_is_young_ptr(const void* ptr) {
   }
   return 0;
 }
+#endif
 
-static void sk_gc_check_region_escape(uint32_t owner_rid, const void* val) {
+static void sk_gc_mark_region_escape(uint32_t owner_rid, uint32_t vrid) {
   uint32_t depth = g_gc_heap.region_depth;
-  if (__builtin_expect(depth == 0, 1)) return;
-  uint32_t vrid = 0;
-  sk_gc_block_t* vblk = sk_gc_find_block(val);
-  if (vblk != NULL) {
-    vrid = vblk->region_id;
-  } else if (g_gc_heap.large_set_len > 0) {
-    sk_gc_large_t* vlg = sk_gc_find_large_obj(val);
-    if (vlg != NULL) vrid = vlg->region_id;
-  }
-  if (vrid == 0 || vrid == owner_rid) return;
   uint32_t o_depth = 0;
   uint32_t v_depth = 0;
   for (uint32_t d = 1; d <= depth; d++) {
@@ -1239,35 +1233,61 @@ void SKIP_gc_write_barrier_slow(void* owner, void* val) {
   if (lmem != 0 && oi >= lmem && (oi - lmem) <= sizeof(sk_array_t)) {
     return;
   }
+
+  uint32_t owner_rid = 0;
+  int need_remset = 0;
+  sk_gc_large_t* olg = NULL;
   sk_gc_block_t* oblk = sk_gc_find_block(owner);
   if (oblk != NULL) {
-    if (__builtin_expect(
-            g_gc_heap.region_depth > 0 &&
-                oblk->region_id !=
-                    g_gc_heap.region_stack[g_gc_heap.region_depth].id,
-            0)) {
-      sk_gc_check_region_escape(oblk->region_id, val);
+    owner_rid = oblk->region_id;
+    if (!oblk->has_young) {
+      if (oi - (uintptr_t)oblk < SK_GC_DATA_START) return;
+      need_remset = 1;
     }
-    if (oblk->has_young) return;  // pure-young nursery block
-    uintptr_t off = oi - (uintptr_t)oblk;
-    if (off < SK_GC_DATA_START) return;
-    size_t line = off >> SK_GC_LINE_SHIFT;
-    if (!sk_bit_test(oblk->old_line_bits, line)) return;  // owner is YOUNG
-    if (sk_gc_is_young_ptr(val)) {
-      sk_gc_remset_insert(owner);
-    }
-    return;
+  } else {
+    olg = sk_gc_find_large_obj(owner);
+    if (olg == NULL) return;
+    owner_rid = olg->region_id;
+    need_remset = (olg->gen == SK_GC_GEN_OLD && !olg->in_remset);
   }
-  sk_gc_large_t* olg = sk_gc_find_large_obj(owner);
-  if (olg != NULL && g_gc_heap.region_depth > 0 &&
-      olg->region_id != g_gc_heap.region_stack[g_gc_heap.region_depth].id) {
-    sk_gc_check_region_escape(olg->region_id, val);
-  }
-  if (olg != NULL && olg->gen == SK_GC_GEN_OLD && !olg->in_remset) {
-    if (sk_gc_is_young_ptr(val)) {
-      sk_gc_remset_insert(owner);
-      olg->in_remset = 1;
+
+  uint32_t depth = g_gc_heap.region_depth;
+  int need_escape = __builtin_expect(
+      depth > 0 && owner_rid != g_gc_heap.region_stack[depth].id &&
+          !(depth == 1 && g_gc_heap.region_stack[1].escaped),
+      0);
+  if (!need_remset && !need_escape) return;
+
+  // Resolve `val` once for both region-escape and OLD->YOUNG remset checks.
+  uintptr_t vi = (uintptr_t)val;
+  uint32_t vrid = 0;
+  int val_is_young = 0;
+  if (sk_gc_young_scan_blk != 0 &&
+      (vi & ~SK_GC_BLOCK_MASK) == sk_gc_young_scan_blk) {
+    sk_gc_block_t* vblk = (sk_gc_block_t*)sk_gc_young_scan_blk;
+    vrid = vblk->region_id;
+    val_is_young = (vi - sk_gc_young_scan_blk) >= SK_GC_DATA_START;
+  } else {
+    sk_gc_block_t* vblk = sk_gc_find_block(val);
+    if (vblk != NULL) {
+      vrid = vblk->region_id;
+      val_is_young =
+          vblk->has_young && (vi - (uintptr_t)vblk) >= SK_GC_DATA_START;
+    } else if (g_gc_heap.large_set_len > 0) {
+      sk_gc_large_t* vlg = sk_gc_find_large_obj(val);
+      if (vlg != NULL) {
+        vrid = vlg->region_id;
+        val_is_young = (vlg->gen == SK_GC_GEN_YOUNG);
+      }
     }
+  }
+
+  if (need_escape && vrid != 0 && vrid != owner_rid) {
+    sk_gc_mark_region_escape(owner_rid, vrid);
+  }
+  if (need_remset && val_is_young) {
+    sk_gc_remset_insert(owner);
+    if (olg != NULL) olg->in_remset = 1;
   }
 }
 
