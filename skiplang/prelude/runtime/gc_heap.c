@@ -2312,16 +2312,23 @@ static char* sk_gc_evac_alloc_reg(size_t alloc_sz, uint8_t kind,
 
 static inline void sk_gc_mark_evac_dest(sk_gc_block_t* dst_blk, char* new_mem,
                                         char* new_obj, size_t alloc_sz) {
-  uintptr_t dbase = (uintptr_t)dst_blk;
 #ifdef SKIP64
+  uintptr_t dbase = (uintptr_t)dst_blk;
   sk_bit_set(dst_blk->alloc_bits, ((uintptr_t)new_mem - dbase) >> 3);
-  sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_obj - dbase) >> 3);
+  // `mark_bits` and `old_line_bits` on OLD evacuation destinations are never
+  // read before major GC clears and rebuilds them, except by the debug write-
+  // barrier verifier (`SK_GC_VERIFY_WB=1`).
+  if (__builtin_expect(g_gc_heap.verify_wb, 0)) {
+    sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_obj - dbase) >> 3);
+    sk_gc_mark_line_span(dst_blk->old_line_bits, dbase, (uintptr_t)new_mem,
+                         alloc_sz);
+  }
 #else
+  (void)dst_blk;
+  (void)new_mem;
   (void)new_obj;
-  sk_bit_set(dst_blk->mark_bits, ((uintptr_t)new_mem - dbase) >> 3);
+  (void)alloc_sz;
 #endif
-  sk_gc_mark_line_span(dst_blk->old_line_bits, dbase, (uintptr_t)new_mem,
-                       alloc_sz);
 }
 
 static inline char* sk_gc_copy_forward_obj(sk_gc_mark_stack_t* scan_q,
@@ -2414,8 +2421,6 @@ static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
       uintptr_t base = (uintptr_t)blk;
       uintptr_t off = addr - base;
       if (off < SK_GC_DATA_START + sizeof(void*)) return obj;
-      size_t obj_line = off >> SK_GC_LINE_SHIFT;
-      if (sk_bit_test(blk->old_line_bits, obj_line)) return obj;
 
       if (!mctx->pin_all && !blk->pinned) {
         sk_gc_region_t* dst_reg = sk_gc_find_region(blk->region_id);
@@ -3235,9 +3240,8 @@ static sk_gc_block_t* sk_gc_obtain_fresh_block_gen(uint8_t kind, int is_young,
   blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
   // Nursery blocks zero `young_line_bits` and `mark_bits` lazily in minor GC
   // only when pinned (major GC clears `mark_bits` on all blocks). OLD
-  // evacuation blocks need clean `mark_bits` so `sk_gc_mark_evac_dest`
-  // maintains exact bits for `SK_GC_VERIFY_WB`.
-  if (!is_young) {
+  // evacuation blocks only need clean `mark_bits` when `SK_GC_VERIFY_WB=1`.
+  if (!is_young && g_gc_heap.verify_wb) {
     memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
   }
 #ifdef SKIP64
