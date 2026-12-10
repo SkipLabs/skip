@@ -12,6 +12,9 @@ NPM_WORKSPACES=$(shell jq --raw-output "[.workspaces[] | select((startswith(\"sq
 # Use install-all when test-all or install-all is requested so `build` reuses
 # install-all instead of running a redundant `npm install $(NPM_WORKSPACES)`.
 INSTALL_TARGET?=$(if $(filter test-all install-all,$(MAKECMDGOALS)),install-all,install)
+# Pass -jN to internal sub-makes only when the caller did not already supply a
+# jobserver (-j), avoiding GNU Make's "resetting jobserver mode" warning.
+PARALLEL_J2=$(if $(filter -j% --jobserver-%,$(MAKEFLAGS)),,-j2)
 
 .PHONY: default
 default: install
@@ -46,6 +49,20 @@ libskipruntime:
 	  skargo build $(skargo_one_shot) --jobs $(SKARGO_JOBS) --release --lib --manifest-path=skiplang/ffi/Skargo.toml --out-dir=../build/skipruntime/; \
 	fi
 
+.PHONY: libskipruntime-wasm
+# Build libskipruntime.wasm into an isolated --target-dir under
+# skiplang/ffi/target/wasm so it can run concurrently with the host
+# libskipruntime build without racing on host build-scripts or per-unit
+# state.db under skiplang/ffi/target/.fingerprints/. Wasm32 builds deliberately
+# omit $(skargo_one_shot): the reactive backend compiles Wasm units in parallel
+# and preserves Wasm32 hybrid GC.
+libskipruntime-wasm:
+	@if [ -n "$$SKIP_NATIVE_BUILDS_IF_PRESENT" ] && [ -f wasm/dist/src/libskipruntime.wasm ]; then \
+	  echo "wasm/dist/src/libskipruntime.wasm present; skipping build (SKIP_NATIVE_BUILDS_IF_PRESENT)"; \
+	else \
+	  skargo build --jobs $(SKARGO_JOBS) --release --target wasm32-unknown-unknown --lib --manifest-path=skiplang/ffi/Skargo.toml --target-dir=skiplang/ffi/target/wasm --out-dir=wasm/dist/src/; \
+	fi
+
 .PHONY: install
 install: libskipruntime
 	../bin/cd_sh .. "npm install $(NPM_WORKSPACES)"
@@ -74,9 +91,14 @@ check-ts: install-all-no-native
 check-tscert: install-all-no-native
 	../bin/check-tscert.sh
 
+# Overlap the Wasm skargo build with the host libskipruntime build + npm install
+# (including the addon's node-gyp rebuild), then compile TS workspaces with
+# SKIP_NATIVE_BUILDS_IF_PRESENT=1 so @skipruntime/wasm reuses the freshly built
+# (or cached) libskipruntime.wasm without invoking skargo a second time.
 .PHONY: build
-build: $(INSTALL_TARGET)
-	../bin/cd_sh .. "npm run build $(NPM_WORKSPACES) --if-present"
+build:
+	$(MAKE) --no-print-directory $(PARALLEL_J2) $(INSTALL_TARGET) libskipruntime-wasm
+	SKIP_NATIVE_BUILDS_IF_PRESENT=1 ../bin/cd_sh .. "npm run build $(NPM_WORKSPACES) --if-present"
 
 .PHONY: docs
 docs: build
@@ -162,7 +184,7 @@ test-error-types: # Best-effort check that we don't throw generic JS errors; pre
 	--exclude-dir tests
 
 .PHONY: test-all
-test-all: install-all test build-examples test-wasm-examples test-native-examples test-error-types
+test-all: test build-examples test-wasm-examples test-native-examples test-error-types
 
 regen-%:
 	cd tests/examples && ./$*.sh ../tests/examples/$*.exp.out ../tests/examples/$*.exp.err
