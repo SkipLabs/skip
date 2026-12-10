@@ -2,9 +2,9 @@ name: bump-bootstrap
 
 # Rebuild the skiplang bootstrap compiler from the current main, verify it, push
 # the new IR to SkipLabs/skiplang-bootstrap, and open a PR bumping the submodule
-# pointer here. Manual only: whether to bump is a judgement call (the prelude
-# needs a language feature the current bootstrap lacks), so a human triggers it;
-# the automation just removes the toil and guarantees the verification runs.
+# pointer here. Runs nightly at 04:00 UTC and on manual dispatch, and stops
+# early whenever no bootstrap inputs (or promoted IR) have changed since the
+# pinned bootstrap.
 #
 # Pipeline:
 #   preflight -> (promote-skc || promote-aux) -> build-stage0
@@ -16,6 +16,9 @@ name: bump-bootstrap
 # Merging the resulting PR -- the step that actually changes what everyone
 # builds from -- stays a human decision.
 on:
+  schedule:
+    # Every night at 04:00 UTC.
+    - cron: '0 4 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
