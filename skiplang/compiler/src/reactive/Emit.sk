@@ -538,11 +538,6 @@ mutable class FunEmitter(
   // LLVM type and IR type of every value.
   types: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
   irTypes: mutable UnorderedMap<Int, IR.Ty> = mutable UnorderedMap[],
-  // Instructions to emit at the start of a block (invoke results).
-  atBlockStart: mutable UnorderedMap<
-    Int,
-    mutable Vector<String>,
-  > = mutable UnorderedMap[],
   notes: mutable Vector<String> = mutable Vector[],
   // Symbols of other chunks referred to (Chunk.refs).
   refs: mutable UnorderedSet<String> = mutable UnorderedSet[],
@@ -2164,16 +2159,24 @@ mutable class FunEmitter(
         `${lhs}call ${ret} ${target}(${this.argList(args)})${noreturn}`,
       );
       if (results.size() > 1) for (e in extracts) this.line(e)
+    | Some((normal, landing)) if (results.size() > 1) ->
+      cont = this.freshLabel("invoke.cont");
+      this.line(
+        `${lhs}invoke ${ret} ${target}(${this.argList(
+          args,
+        )}) to label %${cont} unwind label %b${landing.id}`,
+      );
+      this.label(cont);
+      if (returns) {
+        for (e in extracts) this.line(e)
+      };
+      this.line(`br label %b${normal.id}`)
     | Some((normal, landing)) ->
       this.line(
         `${lhs}invoke ${ret} ${target}(${this.argList(args)}) to label %b${
           normal.id
         } unwind label %b${landing.id}`,
-      );
-      if (results.size() > 1) {
-        pending = this.atBlockStart.getOrAdd(normal.id, () -> mutable Vector[]);
-        for (e in extracts) pending.push(e)
-      }
+      )
     }
   }
 
@@ -3287,8 +3290,8 @@ mutable class FunEmitter(
         }
       };
       if (n == 0) this.line(`br label %b${targetOf(targets[0])}`)
-    | IR.Invoke(IR.Call(results, callee, args, _), normal, landing) ->
-      this.emitCall(results, callee, args, Some((normal, landing)))
+    | IR.Invoke(IR.Call(results, callee, args, returns), normal, landing) ->
+      this.emitCall(results, callee, args, Some((normal, landing)), returns)
     | IR.Invoke(call, _, _) -> invariant_violation(`Invoke of ${call}`)
     | IR.Throw(e) ->
       if (this.hasGCFrame) {
@@ -3587,12 +3590,6 @@ mutable class FunEmitter(
         if (liveBlocks.map(s -> !s.contains(b.id.id)).default(false)) continue;
         if (this.typeSwitchSkipped.contains(b.id.id)) continue;
         this.label("b" + b.id.id);
-        this.atBlockStart.maybeGet(b.id.id).each(lines ->
-          for (l in lines) {
-            this.!loc = this.location(b.terminatorPos);
-            this.line(l)
-          }
-        );
         tcoJumped = false;
         for ((i, instr) in b.instrs.items()) {
           this.!instrPos = b.positions[i];
