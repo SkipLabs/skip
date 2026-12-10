@@ -20,11 +20,20 @@ SERVER_JAR=$(SRV_DIR)/build/server.jar
 
 default: build
 
+$(SKDB_DATABASES):
+	@mkdir -p $(SKDB_DATABASES)
+
 .PHONY: build_server
-build_server:
-	@source $(SDKMAN_INIT) && cd $(SERVER_DIR) && gradle --console plain build 1>&2 > $(SKDB_DATABASES)/build_server.log
-	@cd $(SKGW_DIR) && source $(SDKMAN_INIT) && ../gradlew jar --no-daemon --console plain 1>&2 > $(SKDB_DATABASES)/build_server.log
+build_server: $(SKDB_DATABASES)
+	@source $(SDKMAN_INIT) && cd $(SERVER_DIR) && \
+		(gradle --console plain build :dev:jar :dev:testClasses > $(SKDB_DATABASES)/build_server.log 2>&1 || \
+		{ cat $(SKDB_DATABASES)/build_server.log >&2; exit 1; })
 	cp $(SKGW_JAR) $(SERVER_JAR)
+
+.PHONY: start_server
+start_server: $(SDKMAN_INIT) $(SKGW_DIR) $(SRV_DIR)/build/skdb.conf
+	@mkdir -p $(SRV_DIR)/build
+	$(SRV_DIR)/service_server.sh $(SDKMAN_DIR) $(SKGW_DIR) $(SRV_DIR)/build/skdb.conf $(SKDB_DATABASES) $(SERVER_JAR)
 
 .PHONY: build
 build: build_server $(SDKMAN_INIT) $(SKGW_DIR) $(SRV_DIR)/build/skdb.conf
