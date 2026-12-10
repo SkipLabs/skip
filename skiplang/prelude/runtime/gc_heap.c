@@ -4280,6 +4280,14 @@ char* SKIP_gc_alloc_noscan_slow(size_t alloc_sz) {
   return (char*)sk_gc_alloc_slow(alloc_sz, SK_GC_KIND_NOSCAN);
 }
 
+void* SKIP_gc_calloc_scan_slow(size_t alloc_sz) {
+  return sk_gc_alloc_slow_ex(alloc_sz, SK_GC_KIND_SCAN, 1);
+}
+
+void* SKIP_gc_calloc_noscan_slow(size_t alloc_sz) {
+  return sk_gc_alloc_slow_ex(alloc_sz, SK_GC_KIND_NOSCAN, 1);
+}
+
 static inline void* sk_gc_alloc_kind(size_t size, uint8_t kind) {
   if (__builtin_expect(size > SIZE_MAX - sizeof(sk_gc_large_t) - 7, 0)) {
     SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
