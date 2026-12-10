@@ -9,9 +9,9 @@
 #      bootstrap submodule -- bootstrap/{skc,skargo,skfmt}_out64.ll.gz and
 #      their optional _vtables64.ll.gz modules.
 #   2. Verify the NEW bootstrap in isolation: a clean rebuild from those files
-#      through stage1 and stage2 must satisfy the self-hosting fixpoint (falling
-#      back to stage3 if stage1 and stage2 differ), and the full test suite must
-#      pass.
+#      must satisfy the self-hosting fixpoint (promoted stage0 == stage1 when
+#      codegen is unchanged, otherwise stage1 == stage2 with stage3 fallback),
+#      build skfmt cleanly, and pass the full compiler test suite.
 #
 # On success the bootstrap/*.ll.gz files are left modified (promoted) and
 # verified, and the submodule's HEAD is untouched -- the caller commits and
@@ -21,14 +21,22 @@
 # Must run from a full checkout with the bootstrap and libbacktrace submodules
 # initialised, and a skiplang build toolchain on PATH (clang, llvm, lld, make).
 #
-# Usage: bin/bump_bootstrap.sh [--phase all|build|fixpoint|test]
-#   all (default): run build, fixpoint, and test sequentially.
-#   build:         promote stage1 IR, then rebuild new stage0 and stage1.
-#   fixpoint:      build stage2/bin/skc from an existing stage1 and check
-#                  stage1 == stage2 IR (falling back to stage3 on mismatch).
-#   test:          run the full compiler test suite with an existing stage1.
+# Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test]
+#   all (default): run promote, stage0, fixpoint, skfmt, and test sequentially.
+#   promote-skc:   build stage1/bin/skc with old stage0 and promote skc IR.
+#   promote-aux:   build stage1/bin/{skfmt,skargo} with old stage0 and promote their IR.
+#   stage0:        clean-stages and build new stage0 from promoted bootstrap/*.ll.gz.
+#   build:         promote all IR, then rebuild new stage0 and stage1.
+#   fixpoint:      build new stage1 (if needed), check promoted == stage1 IR,
+#                  falling back to stage1 == stage2 and stage2 == stage3.
+#   skfmt:         verify new stage0 compiles stage1/bin/skfmt.
+#   test:          run the full compiler test suite (stage1 if present, else stage0).
 
 set -euo pipefail
+
+usage() {
+    echo "Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test]"
+}
 
 phase="all"
 while [[ $# -gt 0 ]]; do
@@ -43,21 +51,22 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            echo "Usage: bin/bump_bootstrap.sh [--phase all|build|fixpoint|test]"
+            usage
             exit 0
             ;;
         *)
             echo "ERROR: unknown argument: $1" >&2
-            echo "Usage: bin/bump_bootstrap.sh [--phase all|build|fixpoint|test]" >&2
+            usage >&2
             exit 2
             ;;
     esac
 done
 
 case "$phase" in
-    all|build|fixpoint|test) ;;
+    all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test) ;;
     *)
-        echo "ERROR: unknown phase '$phase' (expected all, build, fixpoint, or test)" >&2
+        echo "ERROR: unknown phase '$phase'" >&2
+        usage >&2
         exit 2
         ;;
 esac
@@ -98,6 +107,24 @@ same_ir() {
     return 1
 }
 
+# Compare unpacked promoted stage0 IR (build/skc_out64.ll + optional
+# build/skc_vtables64.ll) against a freshly compiled stage's skc IR.
+same_ir_with_promoted() {
+    local stage="$1"
+    [[ -f build/skc_out64.ll ]] || return 1
+    local s=() ir
+    for ir in "$stage"/target/host/release/deps/skc-*.ll; do
+        [[ $ir == *.vtables.ll ]] || s+=("$ir")
+    done
+    [[ ${#s[@]} -eq 1 ]] || return 1
+    diff -q build/skc_out64.ll "${s[0]}" >/dev/null || return 1
+    local table_stage=${s[0]%.ll}.vtables.ll
+    if [[ -f build/skc_vtables64.ll || -f $table_stage ]]; then
+        diff -q build/skc_vtables64.ll "$table_stage" >/dev/null || return 1
+    fi
+    return 0
+}
+
 ir_counts() {
     local a="$1" b="$2"
     local sa=() sb=() ir
@@ -112,33 +139,75 @@ ir_counts() {
     printf 'matched %d+%d .ll, %d+%d .objs' "${#sa[@]}" "${#sb[@]}" "${#da[@]}" "${#db[@]}"
 }
 
-require_stage1() {
-    if [[ ! -x stage1/bin/skc || ! -x stage1/bin/skargo ]]; then
-        echo "ERROR: stage1/bin/{skc,skargo} missing; run --phase build first" >&2
+# Reuse a prebuilt old stage0 (e.g. /usr inside skiplabs/skiplang:latest) when
+# its `skc --version` matches the pinned bootstrap submodule commit, avoiding
+# a ~2m stage0 rebuild in Phase 1. Falls back to `make stage0` on any mismatch.
+seed_prebuilt_stage0() {
+    local prefix="${STAGE0_PREBUILT_PREFIX:-}"
+    [[ -n "$prefix" ]] || return 1
+    if [[ ! -x "$prefix/bin/skc" || ! -x "$prefix/bin/skargo" || \
+          ! -x "$prefix/bin/skfmt" || ! -f "$prefix/lib/libstd.sklib" ]]; then
+        echo "==> Prebuilt stage0 not found under $prefix; building stage0 from bootstrap IR"
+        return 1
+    fi
+    local msg expected installed
+    msg=$(git -C bootstrap log -1 --format=%s 2>/dev/null || true)
+    expected=""
+    if [[ $msg =~ ^Update\ to\ ([0-9a-f]{7,})$ ]]; then
+        expected="${BASH_REMATCH[1]}"
+    fi
+    installed=$("$prefix/bin/skc" --version 2>/dev/null || true)
+    if [[ -z "$expected" || "$installed" != *"$expected"* ]]; then
+        echo "==> Prebuilt stage0 (${installed:-unknown}) does not match pinned bootstrap (${msg:-unknown}); building stage0 from bootstrap IR"
+        return 1
+    fi
+    echo "==> Reusing prebuilt stage0 from $prefix ($installed)"
+    mkdir -p stage0/bin stage0/lib
+    cp -p "$prefix/bin/skc" "$prefix/bin/skargo" "$prefix/bin/skfmt" stage0/bin/
+    cp -p "$prefix/lib/libstd.sklib" stage0/lib/
+    return 0
+}
+
+ensure_old_stage0() {
+    rm -Rf stage*
+    if ! seed_prebuilt_stage0; then
+        make stage0
+    fi
+}
+
+require_stage() {
+    local stage="$1"
+    if [[ ! -x "$stage/bin/skc" || ! -x "$stage/bin/skargo" ]]; then
+        echo "ERROR: $stage/bin/{skc,skargo} missing" >&2
         exit 1
     fi
 }
 
-phase_build() {
-    echo "==> Rebuilding bootstrap for source commit $commit"
+phase_promote_skc() {
+    echo "==> Promoting skc bootstrap IR for source commit $commit"
+    ensure_old_stage0
+    make STAGE_DEPS=0 stage1/bin/skc
+    make STAGE_DEPS=0 PROMOTE_BINS=skc promote
+}
 
-    # 1. Build stage1 with the current bootstrap and promote its IR. `make promote`
-    #    builds stage1 (from the old bootstrap's stage0) first. Start clean so the
-    #    skc-*.ll glob promote copies from is unambiguous.
-    make clean
-    make promote
+phase_promote_aux() {
+    echo "==> Promoting skargo and skfmt bootstrap IR for source commit $commit"
+    ensure_old_stage0
+    make STAGE_DEPS=0 stage1/bin/skfmt stage1/bin/skargo
+    make STAGE_DEPS=0 PROMOTE_BINS="skargo skfmt" promote
+}
 
-    # 2. Verify the promoted bootstrap on its own. `make clean-stages` removes
-    #    stage* and unpacked build/*.ll while leaving the freshly promoted
-    #    bootstrap/*.ll.gz and the already-compiled prelude C runtime / libbacktrace
-    #    archives intact, so this rebuild starts from the NEW IR without re-running
-    #    libbacktrace's configure+make.
+phase_stage0() {
+    echo "==> Building new stage0 from promoted bootstrap IR for $commit"
+    # `make clean-stages` removes stage* and unpacked/compiled build/*.{ll,o}
+    # while leaving the freshly promoted bootstrap/*.ll.gz and any already-
+    # compiled prelude runtime / libbacktrace archives intact.
     make clean-stages
-    make stage1
+    make stage0
 
-    # 2a. Sanity: stage0, now built from the promoted IR, should report this commit.
-    #     Informational -- the fixpoint and tests are the real gates -- so a version
-    #     string that does not mention the commit warns rather than fails.
+    # Sanity: stage0, now built from the promoted IR, should report this commit.
+    # Informational -- the fixpoint and tests are the real gates -- so a version
+    # string that does not mention the commit warns rather than fails.
     local version
     version=$(stage0/bin/skc --version 2>/dev/null || true)
     echo "==> New stage0 reports: ${version:-<no --version output>}"
@@ -148,17 +217,46 @@ phase_build() {
     esac
 }
 
+phase_build() {
+    echo "==> Rebuilding bootstrap for source commit $commit"
+    make clean
+    if seed_prebuilt_stage0; then
+        make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
+        make STAGE_DEPS=0 stage1/lib/libstd.sklib
+        make STAGE_DEPS=0 stage1/bin/skfmt
+        make STAGE_DEPS=0 promote
+    else
+        make promote
+    fi
+    phase_stage0
+    make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
+    make STAGE_DEPS=0 stage1/lib/libstd.sklib
+    make STAGE_DEPS=0 stage1/bin/skfmt
+}
+
 phase_fixpoint() {
-    require_stage1
-    # 2b. Fixpoint: new stage0 is already the new compiler (compiled from the
-    #     promoted IR), so stage1 and stage2 are both emitted by the new compiler.
-    #     Build only stage2/bin/skc (skipping skfmt, skargo, libstd.sklib) and check
-    #     stage1 == stage2 first; only fall back to stage3 when they differ.
+    if [[ ! -x stage1/bin/skc || ! -x stage1/bin/skargo ]]; then
+        require_stage stage0
+        make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
+        make STAGE_DEPS=0 stage1/lib/libstd.sklib
+    fi
+
+    # Fast path: if new stage1's IR is byte-identical to the promoted stage0 IR
+    # that compiled it, stage0 and stage1 are identical IR and stage2 is
+    # guaranteed to match -- fixpoint is already proved.
+    if same_ir_with_promoted stage1; then
+        echo "==> Fixpoint OK: promoted stage0 and stage1 skc IR are identical (skipping stage2 and stage3)"
+        return 0
+    fi
+
+    # Codegen changed since the previous bootstrap: build stage2/bin/skc alone
+    # (skipping skfmt, skargo, libstd.sklib) and check stage1 == stage2 first;
+    # only fall back to stage3 when they differ.
     #
-    #     Reported, not enforced -- matching the Makefile's deliberately-ignored
-    #     `-diff`. A byte difference here has not been shown to mean a miscompile
-    #     (it can be benign codegen non-determinism), and the full test suite
-    #     is the gate that actually blocks a bad bootstrap.
+    # Reported, not enforced -- matching the Makefile's deliberately-ignored
+    # `-diff`. A byte difference here has not been shown to mean a miscompile
+    # (it can be benign codegen non-determinism), and the full test suite
+    # is the gate that actually blocks a bad bootstrap.
     make STAGE_DEPS=0 stage2/bin/skc
     if same_ir stage1 stage2; then
         echo "==> Fixpoint OK: stage1 and stage2 skc IR are identical (skipping stage3)"
@@ -175,32 +273,69 @@ phase_fixpoint() {
     fi
 }
 
+phase_skfmt() {
+    require_stage stage0
+    make STAGE_DEPS=0 stage1/bin/skfmt
+}
+
 phase_test() {
-    require_stage1
-    # 3. Full compiler test suite against the newly bootstrapped compiler.
+    local bin_dir=""
+    if [[ -x stage1/bin/skc && -x stage1/bin/skargo ]]; then
+        bin_dir="stage1/bin"
+    elif [[ -x stage0/bin/skc && -x stage0/bin/skargo ]]; then
+        bin_dir="stage0/bin"
+    else
+        echo "ERROR: neither stage1/bin/{skc,skargo} nor stage0/bin/{skc,skargo} present" >&2
+        exit 1
+    fi
+    # Full compiler test suite against the newly bootstrapped compiler.
     # Use the release profile with --one-shot (matching CI's compiler-tests):
     # the dev profile merges skc, skfmt, and every test into one incremental binary
     # ([__merged]) that exceeds the 16 GiB GitHub Actions runner's memory budget,
     # and --one-shot avoids keeping persistent state.db overhead for a disposable
     # verification build.
-    PATH="$(realpath stage1/bin):$PATH" \
+    echo "==> Running full compiler test suite with $bin_dir"
+    PATH="$(realpath "$bin_dir"):$PATH" \
         skargo test --profile release --one-shot --jobs "${SKARGO_JOBS:-4}"
 }
 
 case "$phase" in
     all)
-        phase_build
+        echo "==> Rebuilding bootstrap for source commit $commit"
+        make clean
+        if seed_prebuilt_stage0; then
+            make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
+            make STAGE_DEPS=0 stage1/lib/libstd.sklib
+            make STAGE_DEPS=0 stage1/bin/skfmt
+            make STAGE_DEPS=0 promote
+        else
+            make promote
+        fi
+        phase_stage0
         phase_fixpoint
+        phase_skfmt
         phase_test
         echo ""
         echo "==> Bootstrap rebuilt and verified for $commit."
         echo "    Promoted, ready to commit: bootstrap/*_out64.ll.gz and optional *_vtables64.ll.gz"
+        ;;
+    promote-skc)
+        phase_promote_skc
+        ;;
+    promote-aux)
+        phase_promote_aux
+        ;;
+    stage0)
+        phase_stage0
         ;;
     build)
         phase_build
         ;;
     fixpoint)
         phase_fixpoint
+        ;;
+    skfmt)
+        phase_skfmt
         ;;
     test)
         phase_test
