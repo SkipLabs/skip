@@ -3079,9 +3079,15 @@ mutable class FunEmitter(
         this.line("call void @SKIP_gc_pop_frame_inl(ptr %gcframe)")
       };
       retVals = if (this.hasGCRegion) {
+        invariant(
+          values.size() == this.f.returnType.size(),
+          `Return arity mismatch in ${
+            this.f.id
+          }: ${values.size()} vs ${this.f.returnType.size()}`,
+        );
         gcIndices = mutable Vector<Int>[];
-        for ((i, v) in values.items()) {
-          if (ReactiveGC.isGCPointer(this.irTy(v))) gcIndices.push(i)
+        for ((i, retTy) in this.f.returnType.items()) {
+          if (ReactiveGC.isGCPointer(retTy)) gcIndices.push(i)
         };
         gcIndices.size() match {
         | 0 ->
