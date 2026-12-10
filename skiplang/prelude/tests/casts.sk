@@ -2,7 +2,7 @@ module alias T = SKTest;
 
 module CastsTest;
 
-base class Entry uses Unsafe.Downcastable
+base class Entry
 
 class TEntry<K: frozen & Orderable, V: frozen>{
   private key_: ?K = None(),
@@ -19,7 +19,7 @@ class TEntry<K: frozen & Orderable, V: frozen>{
 }
 
 fun instanceOfEntry<K: frozen & Orderable, V: frozen>(entry: Entry): Bool {
-  Unsafe.instanceOf(entry, TEntry<K, V>);
+  entry is TEntry<K, V> _;
 }
 
 value class VBox<U>(v: U)
