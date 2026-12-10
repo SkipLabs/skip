@@ -535,9 +535,9 @@ fun test_one_shot_build_keeps_no_state(): void {
     .collect(Array);
   T.expectEq(commands.size(), 1, first.stderr);
   T.expectTrue(commands[0].contains("--one-shot"), first.stderr);
-  T.expectTrue(commands[0].contains("--no-incremental-backend"), first.stderr);
-  T.expectTrue(commands[0].contains("--split-support-module"), first.stderr);
-  T.expectTrue(commands[0].contains("--codegen-units=8"), first.stderr);
+  T.expectTrue(!commands[0].contains("--no-incremental-backend"), first.stderr);
+  T.expectTrue(!commands[0].contains("--split-support-module"), first.stderr);
+  T.expectTrue(!commands[0].contains("--codegen-units="), first.stderr);
   T.expectTrue(!first.stderr.contains("--init "), first.stderr);
   T.expectTrue(!first.stderr.contains("--data "), first.stderr);
   probe = System.popen{
@@ -550,45 +550,6 @@ fun test_one_shot_build_keeps_no_state(): void {
     same.stderr.contains("Fresh: one-shot-probe") &&
       !same.stderr.contains("Compiling: one-shot-probe"),
     same.stderr,
-  );
-  overrideBuild = build(
-    skargo,
-    root,
-    false,
-    Array["--release", "--one-shot", "--skcopt", "--codegen-units=1"],
-  );
-  overrideCommands = overrideBuild.stderr
-    .split("\n")
-    .filter(line ->
-      line.contains("--export-function-as OneShotProbe.main=skip_main")
-    )
-    .collect(Array);
-  T.expectEq(overrideCommands.size(), 1, overrideBuild.stderr);
-  T.expectTrue(
-    overrideCommands[0].contains("--codegen-units=1"),
-    overrideBuild.stderr,
-  );
-  T.expectTrue(
-    !overrideCommands[0].contains("--codegen-units=8"),
-    overrideBuild.stderr,
-  );
-  envOverrideBuild = build(
-    skargo,
-    root,
-    false,
-    Array["--release", "--one-shot"],
-    Map["SKC_CODEGEN_UNITS" => "1"],
-  );
-  envOverrideCommands = envOverrideBuild.stderr
-    .split("\n")
-    .filter(line ->
-      line.contains("--export-function-as OneShotProbe.main=skip_main")
-    )
-    .collect(Array);
-  T.expectEq(envOverrideCommands.size(), 1, envOverrideBuild.stderr);
-  T.expectTrue(
-    !envOverrideCommands[0].contains("--codegen-units="),
-    envOverrideBuild.stderr,
   );
   incremental = build(skargo, root, false, Array["--release"]);
   T.expectTrue(
@@ -641,8 +602,7 @@ fun test_one_shot_test(): void {
   }.fromSuccess();
   T.expectTrue(res.success(), res.stderr);
   T.expectTrue(res.stderr.contains("--one-shot"), res.stderr);
-  T.expectTrue(res.stderr.contains("--no-incremental-backend"), res.stderr);
-  T.expectTrue(res.stderr.contains("--split-support-module"), res.stderr);
+  T.expectTrue(!res.stderr.contains("--no-incremental-backend"), res.stderr);
   T.expectTrue(!res.stderr.contains("--init "), res.stderr);
   T.expectTrue(!res.stderr.contains("--data "), res.stderr);
   T.expectTrue(res.stdout.contains("test_answer"), res.stdout)
@@ -686,8 +646,7 @@ fun test_one_shot_run(): void {
   }.fromSuccess();
   T.expectTrue(res.success(), res.stderr);
   T.expectTrue(res.stderr.contains("--one-shot"), res.stderr);
-  T.expectTrue(res.stderr.contains("--no-incremental-backend"), res.stderr);
-  T.expectTrue(res.stderr.contains("--split-support-module"), res.stderr);
+  T.expectTrue(!res.stderr.contains("--no-incremental-backend"), res.stderr);
   T.expectTrue(!res.stderr.contains("--init "), res.stderr);
   T.expectTrue(!res.stderr.contains("--data "), res.stderr);
   T.expectEq(res.stdout, "alpha,beta")

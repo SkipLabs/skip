@@ -869,21 +869,8 @@ mutable class BuildRunner(
     check: Bool,
   ): (mutable ProcessBuilder, Bool) {
     one_shot = this.bctx.build_config.one_shot && !check;
-    has_codegen_units_override =
-      this.bctx.target_data.skc.extra_options.any(o ->
-        o == "--codegen-units" || o.startsWith("--codegen-units=")
-      ) ||
-      Environ.varOpt("SKC_CODEGEN_UNITS")
-        .map(v -> !v.trim().isEmpty())
-        .default(false);
     profile_options = skc_profile_options(unit.profile).concat(
-      if (one_shot) {
-        skc_one_shot_options(unit.profile){
-          include_codegen_units => !has_codegen_units_override,
-        }
-      } else {
-        Array[]
-      },
+      if (one_shot) skc_one_shot_options() else Array[],
     );
     skc = this.bctx.target_data.skc.process(profile_options);
 
@@ -1396,25 +1383,11 @@ private fun skc_profile_options(profile: String): Array<String> {
   }
 }
 
-// The skc options of a one-shot build: the legacy backend, which owns one
-// live phase at a time and keeps no state between runs. Release also keeps
-// vtable data out of LLVM's function module and splits function definitions
-// across 8 parallel codegen units (unless the caller overrode `--codegen-units`
-// via `--skcopt`) to parallelize `clang++ -O2`.
-private fun skc_one_shot_options(
-  profile: String,
-){
-  include_codegen_units: Bool = true,
-}: Array<String> {
-  Array["--one-shot", "--no-incremental-backend"].concat(
-    if (profile == "release") {
-      Array["--split-support-module"].concat(
-        if (include_codegen_units) Array["--codegen-units=8"] else Array[],
-      )
-    } else {
-      Array[]
-    },
-  )
+// The skc options of a one-shot build: runs skc's reactive backend with a
+// disposable one-shot SKStore Context and hybrid local GC (--gc), keeping no
+// persistent state.db between runs.
+private fun skc_one_shot_options(): Array<String> {
+  Array["--one-shot"]
 }
 
 private fun hash_of(
