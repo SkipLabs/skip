@@ -78,25 +78,62 @@ commit=$(git rev-parse --short HEAD)
 
 shopt -s nullglob
 
+# Resolve a stage's monolithic `.ll` file, preferring a fixpoint-ir snapshot
+# saved before linking that stage with `--codegen-units=8` so `same_ir` always
+# compares apples-to-apples monolithic IR across stages.
+stage_ll_file() {
+    local stage="$1"
+    if [[ -f "$stage/fixpoint-ir/skc.ll" ]]; then
+        echo "$stage/fixpoint-ir/skc.ll"
+        return 0
+    fi
+    local s=() ir
+    for ir in "$stage"/target/host/release/deps/skc-*.ll; do
+        [[ $ir == *.vtables.ll ]] || s+=("$ir")
+    done
+    [[ ${#s[@]} -eq 1 ]] || return 1
+    echo "${s[0]}"
+}
+
+has_stage_ir() {
+    local stage="$1"
+    stage_ll_file "$stage" >/dev/null 2>&1 && return 0
+    local d=("$stage"/target/host/release/deps/skc-*.objs)
+    [[ ${#d[@]} -eq 1 && -d "${d[0]}" ]]
+}
+
+# Snapshot a stage's monolithic `.ll` (and optional `.vtables.ll`) before
+# linking that stage with `--codegen-units=8` (which replaces `skc-*.ll` with
+# `skc-*.objs/`).
+save_stage_ir() {
+    local stage="$1"
+    local ll=""
+    ll=$(stage_ll_file "$stage" 2>/dev/null) || return 0
+    [[ "$ll" == "$stage/fixpoint-ir/skc.ll" ]] && return 0
+    rm -rf "$stage/fixpoint-ir"
+    mkdir -p "$stage/fixpoint-ir"
+    cp "$ll" "$stage/fixpoint-ir/skc.ll"
+    local table="${ll%.ll}.vtables.ll"
+    if [[ -f "$table" ]]; then
+        cp "$table" "$stage/fixpoint-ir/skc.vtables.ll"
+    fi
+}
+
 same_ir() {
     local a="$1" b="$2"
-    local sa=() sb=() ir
-    for ir in "$a"/target/host/release/deps/skc-*.ll; do
-        [[ $ir == *.vtables.ll ]] || sa+=("$ir")
-    done
-    for ir in "$b"/target/host/release/deps/skc-*.ll; do
-        [[ $ir == *.vtables.ll ]] || sb+=("$ir")
-    done
-    local da=("$a"/target/host/release/deps/skc-*.objs)
-    local db=("$b"/target/host/release/deps/skc-*.objs)
-    if [[ ${#sa[@]} -eq 1 && ${#sb[@]} -eq 1 ]]; then
-        diff -q "${sa[0]}" "${sb[0]}" >/dev/null || return 1
-        local table_a=${sa[0]%.ll}.vtables.ll table_b=${sb[0]%.ll}.vtables.ll
+    local la="" lb=""
+    la=$(stage_ll_file "$a" 2>/dev/null || true)
+    lb=$(stage_ll_file "$b" 2>/dev/null || true)
+    if [[ -n "$la" && -n "$lb" ]]; then
+        diff -q "$la" "$lb" >/dev/null || return 1
+        local table_a="${la%.ll}.vtables.ll" table_b="${lb%.ll}.vtables.ll"
         if [[ -f $table_a || -f $table_b ]]; then
             diff -q "$table_a" "$table_b" >/dev/null || return 1
         fi
         return 0
     fi
+    local da=("$a"/target/host/release/deps/skc-*.objs)
+    local db=("$b"/target/host/release/deps/skc-*.objs)
     if [[ ${#da[@]} -eq 1 && ${#db[@]} -eq 1 ]]; then
         local lla=("${da[0]}"/*.ll)
         [[ ${#lla[@]} -gt 0 ]] || return 1
@@ -218,14 +255,14 @@ require_stage() {
 phase_promote_skc() {
     echo "==> Promoting skc bootstrap IR for source commit $commit"
     ensure_old_stage0
-    make STAGE_DEPS=0 stage1/bin/skc
+    make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skc
     make STAGE_DEPS=0 PROMOTE_BINS=skc promote
 }
 
 phase_promote_aux() {
     echo "==> Promoting skargo and skfmt bootstrap IR for source commit $commit"
     ensure_old_stage0
-    make STAGE_DEPS=0 stage1/bin/skfmt stage1/bin/skargo
+    make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skfmt stage1/bin/skargo
     make STAGE_DEPS=0 PROMOTE_BINS="skargo skfmt" promote
 }
 
@@ -253,12 +290,11 @@ phase_build() {
     echo "==> Rebuilding bootstrap for source commit $commit"
     make clean
     if seed_prebuilt_stage0; then
-        make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
-        make STAGE_DEPS=0 stage1/lib/libstd.sklib
-        make STAGE_DEPS=0 stage1/bin/skfmt
+        make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skc stage1/bin/skargo
+        make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skfmt
         make STAGE_DEPS=0 promote
     else
-        make promote
+        make SKARGO_NO_LINK=1 promote
     fi
     phase_stage0
     make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
@@ -267,10 +303,13 @@ phase_build() {
 }
 
 phase_fixpoint() {
-    if [[ ! -x stage1/bin/skc || ! -x stage1/bin/skargo ]]; then
+    # Build stage1 skc IR without linking first (when stage1 is not already
+    # present from --phase build): new stage0/bin/skargo supports --no-link and
+    # SKARGO_NO_LINK=1 forces --codegen-units=1, skipping clang++ when
+    # promoted == stage1.
+    if ! has_stage_ir stage1; then
         require_stage stage0
-        make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
-        make STAGE_DEPS=0 stage1/lib/libstd.sklib
+        make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skc
     fi
 
     # Fast path: if new stage1's IR is byte-identical to the promoted stage0 IR
@@ -281,21 +320,36 @@ phase_fixpoint() {
         return 0
     fi
 
-    # Codegen changed since the previous bootstrap: build stage2/bin/skc alone
-    # (skipping skfmt, skargo, libstd.sklib) and check stage1 == stage2 first;
-    # only fall back to stage3 when they differ.
+    # Codegen changed since the previous bootstrap: snapshot stage1's monolithic
+    # IR (if present) before linking runnable stage1 tools with parallel CGUs,
+    # then compile stage2 using the matching emission layout and check
+    # stage1 == stage2 before falling back to stage3.
     #
     # Reported, not enforced -- matching the Makefile's deliberately-ignored
     # `-diff`. A byte difference here has not been shown to mean a miscompile
     # (it can be benign codegen non-determinism), and the full test suite
     # is the gate that actually blocks a bad bootstrap.
-    make STAGE_DEPS=0 stage2/bin/skc
+    save_stage_ir stage1
+    if [[ ! -x stage1/bin/skc || ! -x stage1/bin/skargo || ! -f stage1/lib/libstd.sklib ]]; then
+        require_stage stage0
+        make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
+        make STAGE_DEPS=0 stage1/lib/libstd.sklib
+    fi
+    local next_no_link=1
+    if ! stage_ll_file stage1 >/dev/null 2>&1; then
+        # stage1 came prebuilt with `.objs/` shards (e.g. from `--phase build`);
+        # match its emission layout so `same_ir stage1 stage2` compares `.objs/`.
+        next_no_link=0
+    fi
+    make STAGE_DEPS=0 SKARGO_NO_LINK="$next_no_link" stage2/bin/skc
     if same_ir stage1 stage2; then
         echo "==> Fixpoint OK: stage1 and stage2 skc IR are identical (skipping stage3)"
     else
         echo "==> Fixpoint NOTE: stage1 and stage2 skc IR differ ($(ir_counts stage1 stage2)); building stage3 to check stage2 vs stage3" >&2
-        make STAGE_DEPS=0 stage2/bin/skargo stage2/lib/libstd.sklib
-        make STAGE_DEPS=0 stage3/bin/skc
+        save_stage_ir stage2
+        make STAGE_DEPS=0 stage2/bin/skc stage2/bin/skargo
+        make STAGE_DEPS=0 stage2/lib/libstd.sklib
+        make STAGE_DEPS=0 SKARGO_NO_LINK="$next_no_link" stage3/bin/skc
         if same_ir stage2 stage3; then
             echo "==> Fixpoint OK: stage2 and stage3 skc IR are identical"
         else
@@ -336,12 +390,11 @@ case "$phase" in
         echo "==> Rebuilding bootstrap for source commit $commit"
         make clean
         if seed_prebuilt_stage0; then
-            make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
-            make STAGE_DEPS=0 stage1/lib/libstd.sklib
-            make STAGE_DEPS=0 stage1/bin/skfmt
+            make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skc stage1/bin/skargo
+            make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skfmt
             make STAGE_DEPS=0 promote
         else
-            make promote
+            make SKARGO_NO_LINK=1 promote
         fi
         phase_stage0
         phase_fixpoint

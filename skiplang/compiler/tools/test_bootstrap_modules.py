@@ -414,6 +414,62 @@ class BootstrapModuleTests(unittest.TestCase):
                 self.assertIn("--codegen-units=1", res.stdout)
                 self.assertNotIn("--codegen-units=8", res.stdout)
 
+    def test_save_stage_ir_preserves_fixpoint_comparison_across_cgu_link(self):
+        script = (
+            Path(__file__).resolve().parents[3] / "bin" / "bump_bootstrap.sh"
+        ).read_text()
+        fns = []
+        for name in ("stage_ll_file", "save_stage_ir", "same_ir"):
+            match = re.search(
+                rf"(?ms)^{name}\(\) \{{.*?\n\}}$",
+                script,
+            )
+            self.assertIsNotNone(
+                match, f"{name} not found in bump_bootstrap.sh"
+            )
+            fns.append(match.group(0))
+        preamble = "shopt -s nullglob\n" + "\n".join(fns)
+
+        # Stage 1 starts with monolithic .ll + .vtables.ll (from SKARGO_NO_LINK=1).
+        (self.deps / "skc-123.vtables.ll").write_text("; skc tables\n")
+        stage2_deps = self.root / "stage2/target/host/release/deps"
+        stage2_deps.mkdir(parents=True)
+        (stage2_deps / "skc-999.ll").write_text("; skc functions\n")
+        (stage2_deps / "skc-999.vtables.ll").write_text("; skc tables\n")
+
+        # Snapshot stage1 IR, then simulate stage1 being relinked with
+        # --codegen-units=8 (replacing skc-*.ll with skc-*.objs/).
+        res = subprocess.run(
+            ["bash", "-c", f"{preamble}\nsave_stage_ir stage1"],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        (self.deps / "skc-123.ll").unlink()
+        (self.deps / "skc-123.vtables.ll").unlink()
+        objs = self.deps / "skc-123.objs"
+        objs.mkdir()
+        (objs / "cgu_0.ll").write_text("; cgu0\n")
+
+        # same_ir stage1 stage2 must still compare apples-to-apples via fixpoint-ir.
+        match_res = subprocess.run(
+            ["bash", "-c", f"{preamble}\nsame_ir stage1 stage2"],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(match_res.returncode, 0, match_res.stderr)
+
+        (stage2_deps / "skc-999.vtables.ll").write_text("; changed tables\n")
+        mismatch_res = subprocess.run(
+            ["bash", "-c", f"{preamble}\nsame_ir stage1 stage2"],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(mismatch_res.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
