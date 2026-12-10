@@ -372,6 +372,85 @@ static void test_gc_with_region_depth_no_leak(void) {
   assert(after == before);
 }
 
+typedef struct {
+  const void* parent_gc;
+  void* detached;
+  test_node_t* root;
+  void* orig_str;
+  void* orig_clone;
+  int enabled_during;
+  int enabled_after;
+  int str_owned_by_worker;
+  int clone_owned_by_worker;
+  int obstack_untouched;
+} worker_obstack_hook_arg_t;
+
+static void* worker_obstack_hook_entry(void* raw) {
+  worker_obstack_hook_arg_t* arg = (worker_obstack_hook_arg_t*)raw;
+  sk_gc_set_parent_heap(arg->parent_gc);
+  SKIP_gc_worker_enable();
+
+  arg->enabled_during = sk_obstack_gc_enabled();
+
+  const char* msg = "worker_obstack_hook_string";
+  char* s = sk_string_create(msg, (uint32_t)strlen(msg));
+  test_node_t* orig = alloc_node(s, NULL, 777);
+  test_node_t* clone =
+      (test_node_t*)SKIP_Obstack_shallowClone(sizeof(test_node_t), (char*)orig);
+  sk_saved_obstack_t* rtok = SKIP_new_Obstack();
+  (void)sk_string_create("ephemeral_region_str", 20);
+  SKIP_destroy_Obstack(rtok);
+
+  arg->str_owned_by_worker = (sk_gc_owns_ptr(s) == 1);
+  arg->clone_owned_by_worker = (sk_gc_owns_ptr(clone) == 1);
+  arg->orig_str = s;
+  arg->orig_clone = clone;
+  arg->root = alloc_node(clone, s, 888);
+
+  arg->detached = SKIP_gc_worker_detach();
+  arg->enabled_after = sk_obstack_gc_enabled();
+  arg->obstack_untouched = (page == NULL);
+  sk_gc_set_parent_heap(NULL);
+  return NULL;
+}
+
+// 10. Worker thread obstack GC hooks must be wired in SKIP_gc_worker_enable()
+//     and cleared in SKIP_gc_worker_detach().
+static void test_worker_obstack_gc_hooks(void) {
+  SKIP_gc_enable();
+  worker_obstack_hook_arg_t arg = {
+      .parent_gc = sk_gc_get_current_heap(),
+  };
+  pthread_t tid;
+  assert(pthread_create(&tid, NULL, worker_obstack_hook_entry, &arg) == 0);
+  assert(pthread_join(tid, NULL) == 0);
+  assert(arg.enabled_during == 1);
+  assert(arg.enabled_after == 0);
+  assert(arg.str_owned_by_worker == 1);
+  assert(arg.clone_owned_by_worker == 1);
+  assert(arg.obstack_untouched == 1);
+  assert(arg.detached != NULL && arg.root != NULL);
+
+  test_node_t* root =
+      (test_node_t*)SKIP_gc_worker_transfer(arg.detached, arg.root);
+  SKIP_gc_worker_release(arg.detached);
+
+  SKIP_gc_pin(root);
+  SKIP_gc_collect();
+  assert(sk_gc_owns_ptr(root) == 1);
+  assert(root->val == 888);
+  test_node_t* clone = (test_node_t*)root->a;
+  char* str = (char*)root->b;
+  assert(sk_gc_owns_ptr(clone) == 1);
+  assert(sk_gc_owns_ptr(str) == 1);
+  assert((void*)clone != arg.orig_clone);
+  assert((void*)str != arg.orig_str);
+  assert(clone->val == 777);
+  assert((char*)clone->a == str);
+  assert(strcmp(str, "worker_obstack_hook_string") == 0);
+  SKIP_gc_clear_pins();
+}
+
 static void run_isolated(const char* name, void (*fn)(void)) {
   fflush(stdout);
   fflush(stderr);
@@ -403,6 +482,7 @@ int main(void) {
   run_isolated("test_par_mark_records_vt4g", test_par_mark_records_vt4g);
   run_isolated("test_gc_with_region_depth_no_leak",
                test_gc_with_region_depth_no_leak);
-  printf("GC native edge-case checks: OK (9 cases)\n");
+  run_isolated("test_worker_obstack_gc_hooks", test_worker_obstack_gc_hooks);
+  printf("GC native edge-case checks: OK (10 cases)\n");
   return 0;
 }
