@@ -1500,15 +1500,60 @@ static void sk_gc_push_obj_children(sk_gc_mark_stack_t* st, char* obj,
   });
 }
 
-static void sk_gc_mark_line_span(uint64_t bits[SK_GC_LINE_WORDS],
-                                 uintptr_t base, uintptr_t start,
-                                 size_t total_bytes) {
+static inline void sk_gc_mark_line_span(uint64_t bits[SK_GC_LINE_WORDS],
+                                        uintptr_t base, uintptr_t start,
+                                        size_t total_bytes) {
   size_t l0 = (start - base) >> SK_GC_LINE_SHIFT;
   size_t l1 = (start + total_bytes - 1 - base) >> SK_GC_LINE_SHIFT;
-  for (size_t l = l0; l <= l1; l++) {
-    sk_bit_set(bits, l);
+  if (__builtin_expect(l0 == l1, 1)) {
+    sk_bit_set(bits, l0);
+    return;
+  }
+  size_t w0 = l0 >> 6;
+  size_t w1 = l1 >> 6;
+  uint64_t m0 = ~0ULL << (l0 & 63);
+  uint64_t m1 = ~0ULL >> (63 - (l1 & 63));
+  if (w0 == w1) {
+    bits[w0] |= (m0 & m1);
+  } else {
+    bits[w0] |= m0;
+    for (size_t w = w0 + 1; w < w1; w++) {
+      bits[w] = ~0ULL;
+    }
+    bits[w1] |= m1;
   }
 }
+
+#ifdef SKIP64
+static inline void sk_gc_mark_line_span_atomic(uint64_t bits[SK_GC_LINE_WORDS],
+                                               uintptr_t base, uintptr_t start,
+                                               size_t total_bytes) {
+  size_t l0 = (start - base) >> SK_GC_LINE_SHIFT;
+  size_t l1 = (start + total_bytes - 1 - base) >> SK_GC_LINE_SHIFT;
+  size_t w0 = l0 >> 6;
+  size_t w1 = l1 >> 6;
+  uint64_t m0 = ~0ULL << (l0 & 63);
+  uint64_t m1 = ~0ULL >> (63 - (l1 & 63));
+  if (__builtin_expect(w0 == w1, 1)) {
+    uint64_t m = m0 & m1;
+    if ((__atomic_load_n(&bits[w0], __ATOMIC_RELAXED) & m) != m) {
+      __atomic_fetch_or(&bits[w0], m, __ATOMIC_RELAXED);
+    }
+  } else {
+    if ((__atomic_load_n(&bits[w0], __ATOMIC_RELAXED) & m0) != m0) {
+      __atomic_fetch_or(&bits[w0], m0, __ATOMIC_RELAXED);
+    }
+    for (size_t w = w0 + 1; w < w1; w++) {
+      if (__atomic_load_n(&bits[w], __ATOMIC_RELAXED) != ~0ULL) {
+        __atomic_store_n(&bits[w], ~0ULL, __ATOMIC_RELAXED);
+      }
+    }
+    if ((__atomic_load_n(&bits[w1], __ATOMIC_RELAXED) & m1) != m1) {
+      __atomic_fetch_or(&bits[w1], m1, __ATOMIC_RELAXED);
+    }
+  }
+}
+#endif
 
 static inline void sk_gc_reset_active_cursors(void) {
   sk_gc_scan_ptr = NULL;
@@ -1780,13 +1825,17 @@ static inline void sk_gc_prune_alloc_bits(sk_gc_block_t* blk) {
   // (3 granules), `(mark_bits >> 1) | (mark_bits >> 2)` maps each live object's
   // mark bit back to its exact `mem` granule with zero overlap between objects,
   // clearing every dead object even inside live lines.
-  for (size_t w = 0; w < 128; w++) {
+  // Data starts at `SK_GC_DATA_START` (word 4); words 0..3 are always 0.
+  const size_t w0 = (SK_GC_DATA_START >> 3) >> 6;
+  for (size_t w = w0; w < 127; w++) {
     uint64_t m = blk->mark_bits[w];
-    uint64_t next_m = (w + 1 < 128) ? blk->mark_bits[w + 1] : 0;
+    uint64_t next_m = blk->mark_bits[w + 1];
     uint64_t m_shr1 = (m >> 1) | (next_m << 63);
     uint64_t m_shr2 = (m >> 2) | (next_m << 62);
     blk->alloc_bits[w] &= (m_shr1 | m_shr2);
   }
+  uint64_t m_last = blk->mark_bits[127];
+  blk->alloc_bits[127] &= ((m_last >> 1) | (m_last >> 2));
 #else
   (void)blk;
 #endif
@@ -2746,16 +2795,8 @@ static void* sk_gc_par_mark_worker(void* arg) {
           sk_gc_par_record_vtable(job, vt, is_arr);
         }
       }
-      size_t l0 = ((uintptr_t)mem - base) >> SK_GC_LINE_SHIFT;
-      size_t l1 = ((uintptr_t)mem + total_bytes - 1 - base) >> SK_GC_LINE_SHIFT;
-      for (size_t l = l0; l <= l1; l++) {
-        uint64_t lbit = (uint64_t)1 << (l & 63);
-        if ((__atomic_load_n(&blk->old_line_bits[l >> 6], __ATOMIC_RELAXED) &
-             lbit) == 0) {
-          __atomic_fetch_or(&blk->old_line_bits[l >> 6], lbit,
-                            __ATOMIC_RELAXED);
-        }
-      }
+      sk_gc_mark_line_span_atomic(blk->old_line_bits, base, (uintptr_t)mem,
+                                  total_bytes);
       if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
         sk_gc_push_obj_children(&stack, obj, ty);
       }
