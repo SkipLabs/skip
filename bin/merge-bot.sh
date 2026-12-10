@@ -625,6 +625,8 @@ JQ_DASH="$JQ_DEFS"'
       checksDone: ((rollup | length) - (pending_checks | length)),
       checksTotal: (rollup | length),
       est: ci_est,
+      hasAuto: (.autoMergeRequest != null),
+      hasLabel: has_queue_label($qlabel),
       viaLabel: ((.autoMergeRequest == null) and has_queue_label($qlabel)),
       stackedOn: $st.parent,
       stackedReason: $st.reason,
@@ -1034,8 +1036,23 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         fi
         frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge / merge-queue) ' '┤' "$W")")
         local -a rows=()
-        local sreason cdone ctot idx=0
-        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // "-"), ((.checksDone // 0)|tostring), ((.checksTotal // 0)|tostring), .title] | @tsv' <<<"$d")
+        local sreason cdone ctot failed_s via_s idx=0
+        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [
+            .bucket,
+            (.number|tostring),
+            ((.est // 0)|tostring),
+            .mss,
+            (.stackedReason // "-"),
+            ((.checksDone // 0)|tostring),
+            ((.checksTotal // 0)|tostring),
+            (if ((.failed // []) | length) > 0 then
+                ((.failed[0] | sub("^ci/circleci: "; "")) + (if ((.failed | length) > 1) then " +\((.failed | length) - 1)" else "" end))
+             else "-" end),
+            (if (.hasAuto // false) and (.hasLabel // false) then "auto+lbl"
+             elif (.viaLabel // false) or (.hasLabel // false) then "label"
+             else "auto" end),
+            .title
+        ] | @tsv' <<<"$d")
         UI_ROW_COUNT=${#rows[@]}
         if [ "$UI_ROW_COUNT" -eq 0 ]; then
             UI_SEL_IDX=0
@@ -1045,13 +1062,18 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             [ "$UI_SEL_IDX" -ge "$UI_ROW_COUNT" ] && UI_SEL_IDX=$((UI_ROW_COUNT - 1))
             [ "$UI_SEL_IDX" -lt 0 ] && UI_SEL_IDX=0
             # Compute column widths across all rows for clean alignment
-            local w_pr=4 w_bkt=11 w_det=8 w_mss=7 det
+            local w_pr=4 w_bkt=11 w_via=5 w_det=8 w_mss=7 det
             for line in ${rows[@]+"${rows[@]}"}; do
-                IFS=$'\t' read -r bucket num est mss sreason cdone ctot title <<<"$line"
+                IFS=$'\t' read -r bucket num est mss sreason cdone ctot failed_s via_s title <<<"$line"
                 [ $((${#num} + 1)) -gt "$w_pr" ] && w_pr=$((${#num} + 1))
                 [ "${#bucket}" -gt "$w_bkt" ] && w_bkt=${#bucket}
+                [ "${#via_s}" -gt "$w_via" ] && w_via=${#via_s}
                 if [ "$bucket" = "ignored-red" ]; then
-                    det="red"
+                    if [ -n "$failed_s" ] && [ "$failed_s" != "-" ]; then
+                        det="red: $failed_s"
+                    else
+                        det="red"
+                    fi
                 elif [ "$bucket" = "stacked" ]; then
                     det=$sreason
                     [ "$det" = "-" ] && det="stacked"
@@ -1064,10 +1086,10 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 [ "${#mss}" -gt "$w_mss" ] && w_mss=${#mss}
             done
             local hdr
-            printf -v hdr '  %-*s  %-*s  %-*s  %-*s  %s' "$w_pr" "PR" "$w_bkt" "BUCKET" "$w_det" "DETAIL" "$w_mss" "STATUS" "TITLE"
+            printf -v hdr '  %-*s  %-*s  %-*s  %-*s  %-*s  %s' "$w_pr" "PR" "$w_bkt" "BUCKET" "$w_via" "VIA" "$w_det" "DETAIL" "$w_mss" "STATUS" "TITLE"
             frame+=("│ ${C_DIM}$(tui_fit "$hdr" "$cw")${C_RESET} │")
             for line in ${rows[@]+"${rows[@]}"}; do
-                IFS=$'\t' read -r bucket num est mss sreason cdone ctot title <<<"$line"
+                IFS=$'\t' read -r bucket num est mss sreason cdone ctot failed_s via_s title <<<"$line"
                 local col="$C_RESET" prefix="  "
                 case "$bucket" in
                     rebase) col="$C_YELLOW" ;;
@@ -1082,7 +1104,11 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     col="${col}${C_REV}"
                 fi
                 if [ "$bucket" = "ignored-red" ]; then
-                    det="red"
+                    if [ -n "$failed_s" ] && [ "$failed_s" != "-" ]; then
+                        det="red: $failed_s"
+                    else
+                        det="red"
+                    fi
                 elif [ "$bucket" = "stacked" ]; then
                     det=$sreason
                     [ "$det" = "-" ] && det="stacked"
@@ -1091,7 +1117,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 else
                     det="est=$(tui_fmt_dur "$est")"
                 fi
-                printf -v plain '%s%-*s  %-*s  %-*s  %-*s  %s' "$prefix" "$w_pr" "#$num" "$w_bkt" "$bucket" "$w_det" "$det" "$w_mss" "$mss" "$title"
+                printf -v plain '%s%-*s  %-*s  %-*s  %-*s  %-*s  %s' "$prefix" "$w_pr" "#$num" "$w_bkt" "$bucket" "$w_via" "$via_s" "$w_det" "$det" "$w_mss" "$mss" "$title"
                 frame+=("│ ${col}$(tui_fit "$plain" "$cw")${C_RESET} │")
                 idx=$((idx + 1))
             done
@@ -3151,12 +3177,14 @@ EOF
 
     # tui_draw + tui_dispatch_key: selection, status bar, and help overlay
     local td_json td_out td_rc
-    td_json='{"now":"2026-12-09T00:00:00Z","repo":"SkipLabs/skip","alive":"not running","state_dir":"/tmp","decision":{"action":"rebase","pr":10,"est":120},"dash":[{"number":10,"bucket":"rebase","est":120,"mss":"BEHIND","title":"first"},{"number":11,"bucket":"wait-merge","est":60,"mss":"CLEAN","title":"second"}],"work":[],"log":[]}'
+    td_json='{"now":"2026-12-09T00:00:00Z","repo":"SkipLabs/skip","alive":"not running","state_dir":"/tmp","decision":{"action":"rebase","pr":10,"est":120},"dash":[{"number":10,"bucket":"rebase","est":120,"mss":"BEHIND","hasAuto":true,"hasLabel":false,"title":"first"},{"number":11,"bucket":"wait-merge","est":60,"mss":"CLEAN","hasAuto":false,"hasLabel":true,"viaLabel":true,"title":"second"},{"number":12,"bucket":"ignored-red","est":900,"mss":"DIRTY","hasAuto":true,"hasLabel":true,"failed":["ci/circleci: compiler-tests","actionlint"],"title":"broken"}],"work":[],"log":[]}'
     UI_SEL_IDX=0 UI_HELP=0 UI_MSG="hello"
-    td_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5 </dev/null)
+    td_out=$(COLUMNS=120 LINES=24 tui_draw "$td_json" 5 </dev/null)
     check "tui_draw: renders selected marker on first row" "1" "$(grep -c '▸ #10' <<<"$td_out")"
     check "tui_draw: renders PR title when stackedReason is empty" "1" "$(grep -c 'first' <<<"$td_out")"
-    check "tui_draw: aligns queue columns with header" "1" "$(grep -c 'PR.*BUCKET.*DETAIL.*STATUS.*TITLE' <<<"$td_out")"
+    check "tui_draw: aligns queue columns with header (incl. VIA)" "1" "$(grep -c 'PR.*BUCKET.*VIA.*DETAIL.*STATUS.*TITLE' <<<"$td_out")"
+    check "tui_draw: shows queue source (auto/label/auto+lbl) and failing check name" "1/1/1" \
+        "$(grep -c '#10.*auto.*est=2m' <<<"$td_out")/$(grep -c '#11.*label.*est=1m' <<<"$td_out")/$(grep -c '#12.*auto+lbl.*red: compiler-tests +1' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
     local td_inf td_inf_out
     td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","current_action":"waiting for CI & merge on PR #2066","current_action_elapsed_s":372,"state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"count":2,"next":{"action":"rebase","pr":2055,"est":120}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"},{"number":2068,"mergeStateStatus":"BLOCKED","checksDone":3,"checksTotal":5,"title":"second racer"}],"dash":[{"number":2066,"bucket":"ci-running","est":900,"mss":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"}],"work":[],"log":[]}'
