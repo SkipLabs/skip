@@ -1,0 +1,302 @@
+// Skip-level regression tests for hybrid generational GC edge cases (#2057).
+// These complement the C/JS runtime harness tests in
+// skiplang/prelude/runtime/tests/gc_edge_cases_{native,wasm}.c (which also
+// cover low-level fault injection such as deterministic Wasm OOM, raw C-stack
+// rooting, pin-table growth, and 4 GiB-aligned vtables).
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private class GcEdgePayload(tag: String, items: Array<Int>) uses Equality
+
+private class GcEdgeExn(payload: GcEdgePayload) extends Exception {
+  fun getMessage(): String {
+    `${this.payload.tag}:${this.payload.items.size()}`
+  }
+}
+
+private mutable class GcSingleRefBox(mutable value: String)
+
+// Allocate ~2.5 MiB (~40 blocks, >= SK_GC_REGION_EVAC_MIN_BLOCKS == 32) of
+// small-block objects so region exit takes the free/evacuation path.
+@no_inline
+private fun allocRegionScratchBlocks(fill: Int): Int {
+  chunks = Array::fillBy(320, i -> Array::fill(1024, fill + i));
+  chunks.size()
+}
+
+@no_inline
+@gc
+private fun gcThrowWithScratch(tag: String, count: Int): String {
+  n = allocRegionScratchBlocks(7);
+  items = Array::fillBy(count, i -> i * 3 + n);
+  payload = GcEdgePayload(`${tag}-${n}`, items);
+  throw GcEdgeExn(payload)
+}
+
+@no_inline
+@gc
+private fun gcNestedThrow(depth: Int, tag: String): void {
+  _ = Array::fillBy(8, i -> `${tag}-${i}`);
+  if (depth <= 0) {
+    throw GcEdgeExn(GcEdgePayload(tag, Array[depth, 1, 2]))
+  };
+  gcNestedThrow(depth - 1, tag)
+}
+
+@no_inline
+@gc
+private fun gcAllocOldLargeAndExit(round: Int): Int {
+  // Allocate large objects (> 16 KiB: 4096 * 8 = 32 KiB) inside the @gc
+  // region, then force a collection so they promote to OLD gen before exit.
+  big1 = Array::fill(4096, round);
+  big2 = Array::fill(4096, round + 1);
+  _ = Array::fillBy(64, i -> Array::fill(1024, i));
+  localGC();
+  big1.size() + big2.size()
+}
+
+@no_inline
+@gc
+private fun gcEvacuateSurvivor(round: Int): Array<Array<Int>> {
+  // Allocate >= 32 blocks of scratch, then return ~512 KiB of small-block
+  // objects (64 * 8 KiB) so region exit evacuates them into old gen and
+  // charges `old_bytes_since_major`.
+  _ = allocRegionScratchBlocks(round);
+  Array::fillBy(64, i -> Array::fill(1024, round + i))
+}
+
+// N2: Exception carrying heap fields thrown out of withRegion / @gc must stay
+// valid after the region exits and subsequent allocations overwrite freed blocks.
+@test
+fun testGcEdgeRegionExceptionPayloadSurvivesUnwind(): void {
+  // 1. Throw out of an @gc function
+  caughtGc: ?GcEdgeExn = None();
+  try {
+    _ = gcThrowWithScratch("gc", 16)
+  } catch {
+  | e @ GcEdgeExn _ -> !caughtGc = Some(e)
+  | exn -> throw exn
+  };
+  // Overwrite any recycled blocks with fresh allocations.
+  _ = allocRegionScratchBlocks(99);
+  e1 = caughtGc.fromSome();
+  T.expectEq(e1.getMessage(), "gc-320:16");
+  T.expectEq(e1.payload.items[0], 320);
+  T.expectEq(e1.payload.items[15], 15 * 3 + 320);
+
+  // 2. Throw out of SKStore.withRegion
+  context = SKStore.Context::mcreate{};
+  caughtRegion: ?GcEdgeExn = None();
+  try {
+    _ = SKStore.withRegion(context, (_, _) ~> {
+      n = allocRegionScratchBlocks(13);
+      items = Array::fillBy(12, i -> i + n);
+      throw GcEdgeExn(GcEdgePayload(`reg-${n}`, items))
+    })
+  } catch {
+  | e @ GcEdgeExn _ -> !caughtRegion = Some(e)
+  | exn -> throw exn
+  };
+  _ = allocRegionScratchBlocks(77);
+  e2 = caughtRegion.fromSome();
+  T.expectEq(e2.getMessage(), "reg-320:12");
+  T.expectEq(e2.payload.items[0], 320);
+  T.expectEq(e2.payload.items[11], 331)
+}
+
+// N4: Freeing a region that owns OLD-generation large objects must not
+// underflow old_live_bytes / cur_large_bytes accounting.
+@test
+fun testGcEdgeRegionOldLargeObjectAccounting(): void {
+  acc = 0;
+  for (round in Range(0, 20)) {
+    !acc = acc + gcAllocOldLargeAndExit(round);
+    SKStore.withRegionVoid(() ~> {
+      _big = Array::fill(4096, round);
+      _scratch = Array::fillBy(64, i -> Array::fill(1024, i));
+      localGC();
+      void
+    })
+  };
+  T.expectEq(acc, 20 * 8192);
+  if (SKStore.isLocalGCEnabled()) {
+    live = SKStore.obstackAllocatedBytes();
+    // An underflow in uint64/size_t accounting wraps to near 2^64.
+    T.expectTrue(
+      live >= 0 && live < 256 * 1024 * 1024,
+      `unexpected allocated bytes after OLD large region frees: ${live}`,
+    )
+  }
+}
+
+// N5: Repeated region evacuation into old gen must trigger Major GC once
+// old_bytes_since_major crosses the major threshold, keeping heap bounded.
+@test
+fun testGcEdgeRegionEvacuationTriggersMajorGc(): void {
+  context = SKStore.Context::mcreate{};
+  checksum = 0;
+  for (round in Range(0, 120)) {
+    s = SKStore.withRegion(context, (_, _) ~> {
+      _ = allocRegionScratchBlocks(round);
+      Array::fillBy(64, i -> Array::fill(1024, round + i))
+    });
+    !checksum = checksum + s[0][0];
+    g = gcEvacuateSurvivor(round);
+    !checksum = checksum + g[0][0]
+  };
+  T.expectTrue(checksum > 0);
+  if (SKStore.isLocalGCEnabled()) {
+    live = SKStore.obstackAllocatedBytes();
+    // 120 * 2 * 512 KiB = ~120 MiB evacuated into old gen; Major GC triggers
+    // around 64 MiB and keeps steady-state allocated bytes bounded.
+    T.expectTrue(
+      live >= 0 && live < 110 * 1024 * 1024,
+      `heap grew unbounded across region evacuations (allocated=${live})`,
+    )
+  }
+}
+
+@no_inline
+@gc
+private fun gcAllocScratchAndReturnPeak(): (String, Int) {
+  scratch = Array::fillBy(1024, i -> Array::fill(1024, i));
+  (`count=${scratch.size()}`, SKStore.obstackAllocatedBytes())
+}
+
+// N9: Throwing out of nested @gc / withRegion scopes more than
+// SK_GC_MAX_REGIONS (64) times must not leak region_depth or disable
+// subsequent O(1) region reclamation.
+@test
+fun testGcEdgeRegionDepthNoLeakAcrossThrows(): void {
+  caught = 0;
+  for (i in Range(0, 80)) {
+    try {
+      SKStore.withRegionVoid(() ~> {
+        gcNestedThrow(2, `iter-${i}`)
+      })
+    } catch {
+    | GcEdgeExn _ -> !caught = caught + 1
+    | exn -> throw exn
+    }
+  };
+  T.expectEq(caught, 80);
+
+  // After > 64 unwinds, a fresh @gc region must still reclaim its scratch in O(1).
+  (summary, peakBytes) = gcAllocScratchAndReturnPeak();
+  afterBytes = SKStore.obstackAllocatedBytes();
+  T.expectEq(summary, "count=1024");
+  if (SKStore.isLocalGCEnabled()) {
+    T.expectTrue(
+      afterBytes + 4 * 1024 * 1024 < peakBytes,
+      `region reclaim broken after 80 nested throws (peak=${peakBytes}, after=${afterBytes})`,
+    )
+  }
+}
+
+// W7: Returning a small value from an @gc / withRegion scope after large
+// scratch must reclaim the scratch on exit.
+@test
+fun testGcEdgeRegionExitValueReclaimsScratch(): void {
+  context = SKStore.Context::mcreate{};
+  (summary, peakBytes) = SKStore.withRegion(context, (_, _) ~> {
+    scratch = Array::fillBy(1024, i -> Array::fill(1024, i));
+    (`count=${scratch.size()}`, SKStore.obstackAllocatedBytes())
+  });
+  afterBytes = SKStore.obstackAllocatedBytes();
+  T.expectEq(summary, "count=1024");
+  if (SKStore.isLocalGCEnabled()) {
+    T.expectTrue(
+      afterBytes + 4 * 1024 * 1024 < peakBytes,
+      `expected withRegion scratch reclaim (peak=${peakBytes}, after=${afterBytes})`,
+    )
+  }
+}
+
+// W9: Interning / copying deep shared object graphs through SKStore under
+// repeated GC pressure must preserve graph integrity.
+@test
+fun testGcEdgeInternAndCopyUnderGcPressure(): void {
+  context = SKStore.Context::mcreate{};
+  for (round in Range(0, 30)) {
+    SKStore.withRegion(context, (_, ctx) ~> {
+      shared = "payload-" + round.toString() + "-" + "a".repeat(256);
+      parts = Array::fillBy(64, i -> `${shared}:${i}`);
+      joined = parts.join(",");
+      _scratch = Array::fillBy(128, i -> Array::fill(1024, i));
+      localGC();
+      ctx.setGlobal(`KEY_${round}`, SKStore.StringFile(joined));
+      void
+    })
+  };
+  for (round in Range(0, 30)) {
+    f = SKStore.StringFile::type(context.getGlobal(`KEY_${round}`).fromSome());
+    expectedPrefix = `payload-${round}-`;
+    T.expectTrue(f.value.startsWith(expectedPrefix))
+  }
+}
+
+@no_inline
+private fun mayAllocHelper(round: Int, shouldThrow: Bool): String {
+  _scratch = Array::fillBy(128, i -> Array::fill(1024, round + i));
+  localGC();
+  if (shouldThrow) {
+    throw GcEdgeExn(GcEdgePayload(`boom-${round}`, Array[round]))
+  };
+  `ok-${round}`
+}
+
+// Compiler C1: Live GC pointers held across a try/catch Invoke calling
+// @may_alloc functions must stay rooted across GC on both normal and unwind paths.
+@test
+fun testGcEdgeMayAllocInvokeRootsLiveLocals(): void {
+  for (round in Range(0, 16)) {
+    liveA = "alpha-" + round.toString() + "-" + "x".repeat(128);
+    liveB = Array::fillBy(8, i -> round * 10 + i);
+    liveC = GcEdgePayload(`keep-${round}`, liveB);
+
+    res = try {
+      SKStore.withRegionVoid(() ~> {
+        _ = Array::fillBy(128, i -> Array::fill(1024, i));
+        void
+      });
+      mayAllocHelper(round, round % 2 == 1)
+    } catch {
+    | e @ GcEdgeExn _ -> e.getMessage()
+    | exn -> throw exn
+    };
+
+    T.expectEq(liveA, "alpha-" + round.toString() + "-" + "x".repeat(128));
+    T.expectEq(liveB[7], round * 10 + 7);
+    T.expectEq(liveC.tag, `keep-${round}`);
+    if (round % 2 == 1) {
+      T.expectEq(res, `boom-${round}:1`)
+    } else {
+      T.expectEq(res, `ok-${round}`)
+    }
+  }
+}
+
+// Compiler C2: Single-field mutable stack-box updated across allocating calls
+// and localGC() must keep its updated reference properly rooted.
+@test
+fun testGcEdgeSingleFieldMutableStackBoxAcrossGc(): void {
+  box = mutable GcSingleRefBox("init-" + "a".repeat(64));
+  for (round in Range(0, 20)) {
+    _ = Array::fillBy(128, i -> Array::fill(1024, i));
+    localGC();
+    T.expectTrue(box.value.startsWith(if (round == 0) "init-" else "step-"));
+    updated = `step-${round}-` + "c".repeat(128);
+    box.!value = updated;
+    _ = try {
+      mayAllocHelper(round, round % 3 == 0)
+    } catch {
+    | GcEdgeExn _ -> "caught"
+    | exn -> throw exn
+    };
+    T.expectEq(box.value, `step-${round}-` + "c".repeat(128))
+  }
+}
+
+module end;
