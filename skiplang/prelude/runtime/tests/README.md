@@ -305,6 +305,7 @@ clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   skiplang/prelude/runtime/tests/gensym.c -o /tmp/gensym
 /tmp/gensym
 clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
+  -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false \
   -Wall -Wextra -Werror -Wno-c2x-extensions \
   -Iskiplang/prelude/runtime -c skiplang/prelude/runtime/runtime32_specific.c \
   -o /tmp/runtime32-specific.o
@@ -346,4 +347,29 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
 wasm-ld --no-entry --export-memory --gc-sections --export=run_string_hash_tests \
   /tmp/string-hash.o -o /tmp/string-hash.wasm
 node skiplang/prelude/runtime/tests/string_hash.mjs /tmp/string-hash.wasm
+```
+
+# Wasm standardized exception handling (`wasm_eh` and `wasm_etry_gc`)
+
+`wasm_eh.ll` / `wasm_eh.mjs` verifies LLVM's standardized Wasm EH (`try_table`)
+codegen for direct throw/catch, uncaught `WebAssembly.Exception` propagation
+with the exported `__cpp_exception` tag, and nested try/catch with rethrow.
+
+`wasm_etry_gc.c` / `wasm_etry_gc.mjs` links `preamble32.ll` and
+`runtime32_specific.c` directly to verify that `@SKIP_etry` roots its
+`onError` closure in a 1-slot `sk_gc_frame_t` across `invoke`, pops the shadow
+frame on normal return, unwinds nested frames via `SKIP_gc_restore_frame` on
+catch, and clears `exn` and `sk_gc_exn_root` via `SKIP_clearExn`.
+
+```sh
+llc -mtriple=wasm32-unknown-unknown \
+  -wasm-enable-eh -wasm-use-legacy-eh=false \
+  -exception-model=wasm -mattr=+exception-handling \
+  -O2 -filetype=obj skiplang/prelude/runtime/tests/wasm_eh.ll \
+  -o /tmp/wasm-eh.o
+wasm-ld --no-entry --gc-sections \
+  --export=wasm_eh_throw --export=wasm_eh_try_catch \
+  --export=wasm_eh_nested_rethrow --export-if-defined=__cpp_exception \
+  /tmp/wasm-eh.o -o /tmp/wasm-eh.wasm
+node skiplang/prelude/runtime/tests/wasm_eh.mjs /tmp/wasm-eh.wasm
 ```

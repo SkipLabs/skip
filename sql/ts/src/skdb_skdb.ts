@@ -298,12 +298,16 @@ class LinksImpl implements Links, ToWasm {
       funId: int,
       skParam: ptr<Internal.String>,
     ) => {
-      const res = this.state.call(
-        funId,
-        JSON.parse(utils.importString(skParam)) as object,
-      );
-      const strRes = JSON.stringify(res === undefined ? null : res);
-      return utils.exportString(strRes);
+      try {
+        const res = this.state.call(
+          funId,
+          JSON.parse(utils.importString(skParam)) as object,
+        );
+        const strRes = JSON.stringify(res === undefined ? null : res);
+        return utils.exportString(strRes);
+      } catch (exn) {
+        return utils.throwExternalException(exn);
+      }
     };
     this.SKIP_last_tick = (queryID: int) => {
       return this.funLastTick.get(queryID) ?? 0;
