@@ -1445,13 +1445,14 @@ mutable class FunEmitter(
     | 0 -> "null"
     | 1 -> leafType(this.meta, this.f.returnType[0], this.ptrSize)
     | _ ->
-      // Several results: an LLVM struct, laid out naturally.
+      // Several results: an LLVM struct, laid out in declaration order.
       slots = L.pack(
         Array[],
         this.f.returnType.mapWithIndex((i, t) ->
           IR.Leaf("" + i, t, L.scalarOf(t))
         ),
         this.ptrSize,
+        true,
       );
       name = "(" + this.f.returnType.map(t -> t.toString()).join(", ") + ")";
       structType(
