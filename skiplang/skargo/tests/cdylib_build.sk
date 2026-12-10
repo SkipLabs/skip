@@ -104,10 +104,10 @@ fun test_cdylib_build_does_not_double_compile(): void {
     ],
   );
   T.expectTrue(ffi_build.success(), ffi_build.stderr);
-  // Pinned current behavior (bug): compiles both static sklib and pic cdylib.
+  // Must compile only the pic cdylib subgraph (once), without a static sklib.
   T.expectEq(
     count_lines_containing(ffi_build.stderr, "Compiling: depffi v0.1.0 [lib]"),
-    2,
+    1,
     ffi_build.stderr,
   );
   T.expectEq(
@@ -115,7 +115,7 @@ fun test_cdylib_build_does_not_double_compile(): void {
       ffi_build.stderr,
       "Compiling: cdylibffi v0.1.0 [lib]",
     ),
-    2,
+    1,
     ffi_build.stderr,
   );
   T.expectEq(
@@ -130,7 +130,7 @@ fun test_cdylib_build_does_not_double_compile(): void {
     FileSystem.exists(Path.join(ffi_out, "libcdylibffi.so")),
     ffi_build.stderr,
   );
-  T.expectTrue(
+  T.expectFalse(
     FileSystem.exists(Path.join(ffi_out, "libcdylibffi.sklib")),
     ffi_build.stderr,
   );
@@ -165,13 +165,13 @@ fun test_cdylib_build_does_not_double_compile(): void {
     ],
   );
   T.expectTrue(app_lib_build.success(), app_lib_build.stderr);
-  // Pinned current behavior (bug): builds __merged + static sklib + pic cdylib.
+  // Must compile only the pic cdylib subgraph (once), without __merged or sklib.
   T.expectEq(
     count_lines_containing(
       app_lib_build.stderr,
       "Compiling: depapp v0.1.0 [lib]",
     ),
-    2,
+    1,
     app_lib_build.stderr,
   );
   T.expectEq(
@@ -179,7 +179,7 @@ fun test_cdylib_build_does_not_double_compile(): void {
       app_lib_build.stderr,
       "Compiling: cdylibapp v0.1.0 [lib]",
     ),
-    2,
+    1,
     app_lib_build.stderr,
   );
   T.expectEq(
@@ -195,14 +195,14 @@ fun test_cdylib_build_does_not_double_compile(): void {
       app_lib_build.stderr,
       "Compiling: cdylibapp v0.1.0 [__merged]",
     ),
-    1,
+    0,
     app_lib_build.stderr,
   );
   T.expectTrue(
     FileSystem.exists(Path.join(app_lib_out, "libcdylibapp.so")),
     app_lib_build.stderr,
   );
-  T.expectTrue(
+  T.expectFalse(
     FileSystem.exists(Path.join(app_lib_out, "libcdylibapp.sklib")),
     app_lib_build.stderr,
   );
@@ -223,13 +223,13 @@ fun test_cdylib_build_does_not_double_compile(): void {
     Array["check", "--target-dir", shared_target],
   );
   T.expectTrue(app_check.success(), app_check.stderr);
-  // Pinned current behavior (bug): compiles depcheck twice (static + pic).
+  // Must compile depcheck only once (for cdylib), skipping __merged's static subgraph.
   T.expectEq(
     count_lines_containing(
       app_check.stderr,
       "Compiling: depcheck v0.1.0 [lib]",
     ),
-    2,
+    1,
     app_check.stderr,
   );
 
@@ -254,10 +254,10 @@ fun test_cdylib_build_does_not_double_compile(): void {
   );
   T.expectTrue(app_test.success(), app_test.stderr + "\n" + app_test.stdout);
   T.expectTrue(app_test.stdout.contains("test_exported"), app_test.stdout);
-  // Pinned current behavior (bug): test also builds cdylib (pic) + deptest twice.
+  // Must build only the merged static test binary without compiling cdylib (pic).
   T.expectEq(
     count_lines_containing(app_test.stderr, "Compiling: deptest v0.1.0 [lib]"),
-    2,
+    1,
     app_test.stderr,
   );
   T.expectEq(
@@ -265,7 +265,7 @@ fun test_cdylib_build_does_not_double_compile(): void {
       app_test.stderr,
       "Compiling: cdylibtest v0.1.0 [cdylib]",
     ),
-    1,
+    0,
     app_test.stderr,
   );
 
