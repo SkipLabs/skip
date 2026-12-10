@@ -740,6 +740,80 @@ fun testGCStress(): void {
   };
 }
 
+base class GapP1{a: String}
+base class GapP2{v: Int}
+class GapOnlyP1a extends GapP1
+class GapOnlyP1b extends GapP1
+class GapBoth extends GapP1, GapP2
+@tagged_int
+class GapTaggedP2 extends GapP2
+
+@no_inline
+fun makeGapTagged(n: Int): GapTaggedP2 {
+  GapTaggedP2{v => n}
+}
+
+@no_inline
+fun dirtyNoscanRegion(seed: Int): Int {
+  SKStore.withRegionValue(() ~> {
+    v = mutable Vector<PairOfInts>[];
+    for (i in Range(0, 4000)) {
+      // Allocate 24-byte NOSCAN objects (vtable + 2 Ints) filled with non-zero
+      // bytes so reused obstack/GC pages expose any uninitialized padding gap.
+      v.push(
+        PairOfInts(
+          0x1122334400000000 + seed + i,
+          0x5566778800000000 - seed - i,
+        ),
+      );
+    };
+    v[0].x + v[v.size() - 1].y
+  })
+}
+
+class PairOfInts(x: Int, y: Int)
+
+fun testMultiParentOverflowGap(): void {
+  // Keep GapP1/GapBoth live so multi-parent field coloring places GapP2.v at
+  // byte offset 8, leaving a padding gap at bytes 0..7 in overflowed boxes.
+  g1 = GapOnlyP1a{a => "a"};
+  g2 = GapOnlyP1b{a => "b"};
+  gb = GapBoth{a => "c", v => 7};
+  invariant(g1.a == "a" && g2.a == "b" && gb.v == 7, "gap live");
+
+  fresh = makeGapTagged(Int::max);
+  _ = dirtyNoscanRegion(111111);
+  localGC();
+  reused = SKStore.withRegionValue(() ~>
+    Array::fillBy(50, _ -> makeGapTagged(Int::max))
+  );
+  for (i in Range(0, 50)) {
+    b = reused[i];
+    invariant(
+      fresh.v == Int::max && b.v == Int::max,
+      `gap overflow value ${i}`,
+    );
+    invariant(native_eq(fresh, b) == 0, `gap overflow native_eq ${i}`);
+    invariant(rawHash(fresh) == rawHash(b), `gap overflow rawHash ${i}`);
+    invariant(
+      canonicalBlake3(fresh) == canonicalBlake3(b),
+      `gap overflow canonicalBlake3 ${i}`,
+    );
+  };
+  // Small values still round-trip via tagged immediate
+  s = makeGapTagged(-1);
+  invariant(s.v == -1, "gap small");
+  invariant(native_eq(s, makeGapTagged(-1)) == 0, "gap small eq");
+}
+
+@no_alloc
+@cpp_extern("SKIP_hash")
+native fun rawHash<T>(x: T): Int;
+
+@may_alloc
+@cpp_extern("SKIP_canonical_blake3")
+native fun canonicalBlake3<T>(x: T): String;
+
 @exptest
 fun main(): void {
   testSingle();
@@ -749,6 +823,8 @@ fun main(): void {
   testFour();
   localGC();
   testGCStress();
+  localGC();
+  testMultiParentOverflowGap();
   print_string("Pass");
 }
 

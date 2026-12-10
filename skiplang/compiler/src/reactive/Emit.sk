@@ -2801,6 +2801,7 @@ mutable class FunEmitter(
       false,
     );
     this.store("ptr", this.vtable(cls), mem, 0);
+    this.zeroGaps(l, mem, hdr);
     boxPtr = this.fresh();
     this.line(`${boxPtr} = getelementptr inbounds i8, ptr ${mem}, i64 ${hdr}`);
     this.store("i64", intVal, boxPtr, l.slot(info.fieldPath).offset);
