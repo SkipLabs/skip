@@ -917,6 +917,26 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         else
             [ "$UI_SEL_IDX" -ge "$UI_ROW_COUNT" ] && UI_SEL_IDX=$((UI_ROW_COUNT - 1))
             [ "$UI_SEL_IDX" -lt 0 ] && UI_SEL_IDX=0
+            # Compute column widths across all rows for clean alignment
+            local w_pr=4 w_bkt=11 w_det=8 w_mss=7 det
+            for line in ${rows[@]+"${rows[@]}"}; do
+                IFS=$'\t' read -r bucket num est mss sreason title <<<"$line"
+                [ $((${#num} + 1)) -gt "$w_pr" ] && w_pr=$((${#num} + 1))
+                [ "${#bucket}" -gt "$w_bkt" ] && w_bkt=${#bucket}
+                if [ "$bucket" = "ignored-red" ]; then
+                    det="red"
+                elif [ "$bucket" = "stacked" ]; then
+                    det=$sreason
+                    [ "$det" = "-" ] && det="stacked"
+                else
+                    det="est=${est}s"
+                fi
+                [ "${#det}" -gt "$w_det" ] && w_det=${#det}
+                [ "${#mss}" -gt "$w_mss" ] && w_mss=${#mss}
+            done
+            local hdr
+            printf -v hdr '  %-*s  %-*s  %-*s  %-*s  %s' "$w_pr" "PR" "$w_bkt" "BUCKET" "$w_det" "DETAIL" "$w_mss" "STATUS" "TITLE"
+            frame+=("│ ${C_DIM}$(tui_fit "$hdr" "$cw")${C_RESET} │")
             for line in ${rows[@]+"${rows[@]}"}; do
                 IFS=$'\t' read -r bucket num est mss sreason title <<<"$line"
                 local col="$C_RESET" prefix="  "
@@ -933,13 +953,14 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     col="${col}${C_REV}"
                 fi
                 if [ "$bucket" = "ignored-red" ]; then
-                    plain="${prefix}#${num}  $bucket  mss=$mss  $title"
+                    det="red"
                 elif [ "$bucket" = "stacked" ]; then
-                    [ "$sreason" = "-" ] && sreason="stacked"
-                    plain="${prefix}#${num}  $bucket  ${sreason}  $title"
+                    det=$sreason
+                    [ "$det" = "-" ] && det="stacked"
                 else
-                    plain="${prefix}#${num}  $bucket  est=${est}s  mss=$mss  $title"
+                    det="est=${est}s"
                 fi
+                printf -v plain '%s%-*s  %-*s  %-*s  %-*s  %s' "$prefix" "$w_pr" "#$num" "$w_bkt" "$bucket" "$w_det" "$det" "$w_mss" "$mss" "$title"
                 frame+=("│ ${col}$(tui_fit "$plain" "$cw")${C_RESET} │")
                 idx=$((idx + 1))
             done
@@ -2940,6 +2961,7 @@ EOF
     td_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5 </dev/null)
     check "tui_draw: renders selected marker on first row" "1" "$(grep -c '▸ #10' <<<"$td_out")"
     check "tui_draw: renders PR title when stackedReason is empty" "1" "$(grep -c 'first' <<<"$td_out")"
+    check "tui_draw: aligns queue columns with header" "1" "$(grep -c 'PR.*BUCKET.*DETAIL.*STATUS.*TITLE' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
     local td_inf td_inf_out
     td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"next":{"action":"rebase","pr":2055,"est":120}},"dash":[],"work":[],"log":[]}'
