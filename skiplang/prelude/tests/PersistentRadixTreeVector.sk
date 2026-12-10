@@ -141,4 +141,58 @@ fun testSetPushPopCloneAcrossDepths(): void {
   T.expectEq(snap.values().collect(Array).size(), n);
 }
 
+fun expectOutOfBounds(f: () -> void, label: String): void {
+  threwOutOfBounds = try {
+    f();
+    false
+  } catch {
+  | OutOfBounds _ -> true
+  | e ->
+    T.fail(`${label}: expected OutOfBounds, got ${e.getMessage()}`);
+    false
+  };
+  T.expectTrue(threwOutOfBounds, `${label}: expected OutOfBounds`);
+}
+
+@test
+fun testNegativeAndOutOfBoundsGetAndSet(): void {
+  // Empty vector: get(-1), last(), first(), set(-1, ...), set(0, ...) must throw OutOfBounds
+  empty: mutable Persistent.RadixTreeVector<
+    Int,
+  > = Persistent.RadixTreeVector::mcreate();
+  expectOutOfBounds(() -> _ = empty.get(-1), "empty get(-1)");
+  expectOutOfBounds(() -> _ = empty.get(Int::min), "empty get(Int::min)");
+  expectOutOfBounds(() -> _ = empty.get(0), "empty get(0)");
+  expectOutOfBounds(() -> _ = empty.first(), "empty first()");
+  expectOutOfBounds(() -> _ = empty.last(), "empty last()");
+  expectOutOfBounds(() -> empty.set(-1, 42), "empty set(-1)");
+  expectOutOfBounds(() -> empty.set(Int::min, 42), "empty set(Int::min)");
+  expectOutOfBounds(() -> empty.set(0, 42), "empty set(0)");
+  T.expectEq(empty.maybeGet(-1), None());
+  T.expectEq(empty.maybeGet(Int::min), None());
+  T.expectEq(empty.maybeGet(0), None());
+
+  // Across tail-only, single-leaf, and multi-level sizes: negative and >= size
+  // indices must throw OutOfBounds without mutating any element.
+  for (n in Array[1, 5, 32, 33, 64, 1024, 1025]) {
+    v = makeVector(n);
+    badIndices = Array[-1, -32, -33, -1025, Int::min, n, n + 1, Int::max];
+    for (idx in badIndices) {
+      expectOutOfBounds(() -> _ = v.get(idx), `size=${n} get(${idx})`);
+      expectOutOfBounds(() -> v.set(idx, 999999), `size=${n} set(${idx})`);
+      T.expectEq(v.maybeGet(idx), None());
+    };
+    // Verify no element was corrupted by rejected set() calls
+    T.expectEq(v.size(), n);
+    T.expectEq(v[0], 0);
+    T.expectEq(v[n - 1], n - 1);
+    if (n >= 32) {
+      T.expectEq(v[31], 31);
+    };
+    if (n >= 1024) {
+      T.expectEq(v[1023], 1023);
+    };
+  }
+}
+
 module end;

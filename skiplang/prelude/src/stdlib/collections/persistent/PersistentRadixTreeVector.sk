@@ -208,16 +208,13 @@ mutable class RadixTreeVector<+T> private {
   readonly fun get(index: Int): T {
     if (index.ult(this.rootSize.i)) {
       this.root.fromSome()[this.shift, Index(index)]
+    } else if (index.ult(this.size())) {
+      unsafeGet(Unsafe.array_get(this.tail, index - this.rootSize.i))
     } else {
-      !index = index - this.rootSize.i;
-      if (index < this.tailSize) {
-        unsafeGet(Unsafe.array_get(this.tail, index))
-      } else {
-        if (debugEnableValidation) {
-          this.assertValid(index, "get() index out of bounds");
-        };
-        throwOutOfBounds()
-      }
+      if (debugEnableValidation) {
+        this.assertValid(index, "get() index out of bounds");
+      };
+      throwOutOfBounds()
     }
   }
 
@@ -237,20 +234,17 @@ mutable class RadixTreeVector<+T> private {
   // Set the value at the given index. Throws if the index is out of bounds.
   // NOTE: To add items to the end of a container use push().
   mutable fun set(index: Int, value: T): void {
-    if (index < this.rootSize.i) {
+    if (index.ult(this.rootSize.i)) {
       this.!root = Some(
         this.root.fromSome().set(this.shift, Index(index), value),
       );
+    } else if (index.ult(this.size())) {
+      Unsafe.array_set(this.tail, index - this.rootSize.i, unsafeMake(value))
     } else {
-      !index = index - this.rootSize.i;
-      if (index < this.tailSize) {
-        Unsafe.array_set(this.tail, index, unsafeMake(value))
-      } else {
-        if (debugEnableValidation) {
-          this.assertValid(index, "set() index out of bounds");
-        };
-        throwOutOfBounds()
-      }
+      if (debugEnableValidation) {
+        this.assertValid(index, "set() index out of bounds");
+      };
+      throwOutOfBounds()
     }
   }
 
