@@ -69,9 +69,17 @@ stage0 stage1 stage2 stage3 stageD:
 	mkdir -p $@
 	$(MAKE) $@/bin/skc $@/bin/skfmt $@/bin/skargo $@/lib/libstd.sklib
 
+.PRECIOUS: build/%.ll build/%.o
 build/%.ll: bootstrap/%.ll.gz | check-bootstrap
 	mkdir -p $(@D)
 	gunzip -c $< > $@
+
+# Compile each unpacked bootstrap LLVM IR module to a separate object file so
+# `skc_out64.o`, `skc_vtables64.o`, `skargo_*.o`, and `skfmt_*.o` compile in
+# parallel under `make -j` (and `skargo`/`skfmt` overlap `skc_out64.o` instead
+# of waiting for `stage0/lib/libstd.sklib`).
+build/%.o: build/%.ll
+	clang++ $(STAGE0_CFLAGS) $(CXXFLAGS) -c -o $@ $<
 
 # The compiler is bootstrapped from the pre-compiled IR shipped in the
 # `bootstrap` submodule. If that submodule is not at the commit recorded in this
@@ -128,29 +136,32 @@ stage0/lib/libstd.sklib: stage0/bin/skc $(shell find ../prelude/src -name '*.sk'
 # On macOS, link with lld: ld64 rejects the non-object members of .sklib
 # archives.
 ifeq ($(shell uname -s),Darwin)
+STAGE0_CFLAGS ?=
 STAGE0_LDFLAGS ?= -fuse-ld=lld
 else
-STAGE0_LDFLAGS ?= -no-pie -Wl,--build-id
+STAGE0_CFLAGS ?= -fno-pie
+STAGE0_LDFLAGS ?= -no-pie -fuse-ld=lld -Wl,--build-id
 endif
 
 bootstrap_vtable = $(patsubst bootstrap/%.gz,build/%,$(wildcard bootstrap/$(1)_vtables64.ll.gz))
+bootstrap_vtable_obj = $(patsubst %.ll,%.o,$(call bootstrap_vtable,$(1)))
 
-stage0/bin/skc: build/skc_out64.ll $(call bootstrap_vtable,skc) build/libskip_runtime64.a build/libbacktrace.a
+stage0/bin/skc: build/skc_out64.o $(call bootstrap_vtable_obj,skc) build/libskip_runtime64.a build/libbacktrace.a
 	mkdir -p $(@D)
-	clang++ $(STAGE0_LDFLAGS) $(CXXFLAGS) -o $@ $^ -lpthread
+	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 
-stage0/bin/skargo: build/skargo_out64.ll $(call bootstrap_vtable,skargo) stage0/lib/libstd.sklib
+stage0/bin/skargo: build/skargo_out64.o $(call bootstrap_vtable_obj,skargo) stage0/lib/libstd.sklib
 	mkdir -p $(@D)
-	clang++ $(STAGE0_LDFLAGS) $(CXXFLAGS) -o $@ $^ -lpthread
+	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 ifeq ($(shell uname -s),Darwin)
 # The bootstrap skargo crashes when nproc is missing, as on macOS.
 	printf '#!/bin/sh\nexec sysctl -n hw.ncpu\n' > $(@D)/nproc
 	chmod +x $(@D)/nproc
 endif
 
-stage0/bin/skfmt: build/skfmt_out64.ll $(call bootstrap_vtable,skfmt) stage0/lib/libstd.sklib
+stage0/bin/skfmt: build/skfmt_out64.o $(call bootstrap_vtable_obj,skfmt) stage0/lib/libstd.sklib
 	mkdir -p $(@D)
-	clang++ $(STAGE0_LDFLAGS) $(CXXFLAGS) -o $@ $^ -lpthread
+	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 
 # skc+skfmt are one grouped (&:) target: a single `skargo build --bins` run in
 # `stageN/target`. Once it finishes, `stageN/lib/libstd.sklib` runs `skargo
@@ -288,12 +299,12 @@ clean:
 	OUT_DIR=$$(realpath ./build) $(MAKE) -C ../prelude clean
 	rm -Rf stage* build
 
-# Remove stage directories and unpacked bootstrap IR while keeping the
-# compiled prelude C runtime and libbacktrace archives in build/ (and
+# Remove stage directories and unpacked/compiled bootstrap objects while keeping
+# the compiled prelude C runtime and libbacktrace archives in build/ (and
 # ../prelude/build/) so a rebuild from freshly promoted bootstrap/*.ll.gz
 # does not re-run libbacktrace's configure+make.
 clean-stages:
-	rm -Rf stage* build/*.ll
+	rm -Rf stage* build/*.ll build/*.o
 
 .PHONY: test
 test: stage$(STAGE)

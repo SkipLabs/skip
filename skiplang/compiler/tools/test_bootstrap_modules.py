@@ -155,18 +155,34 @@ class BootstrapModuleTests(unittest.TestCase):
         ]
         legacy = self.make(*args)
         self.assertEqual(legacy.returncode, 0, legacy.stderr)
-        self.assertNotIn("skc_vtables64.ll", legacy.stdout)
+        self.assertNotIn("skc_vtables64", legacy.stdout)
         (self.bootstrap / "skc_vtables64.ll.gz").write_bytes(b"image marker")
         (build / "skc_vtables64.ll").write_text("; tables\n")
         split = self.make(*args)
         self.assertEqual(split.returncode, 0, split.stderr)
-        link = next(
+        commands = [
             line
             for line in split.stdout.splitlines()
             if line.startswith("clang++ ")
+        ]
+        self.assertTrue(
+            any(
+                "-c -o build/skc_out64.o build/skc_out64.ll" in c
+                for c in commands
+            ),
+            commands,
         )
-        self.assertIn("build/skc_out64.ll", link)
-        self.assertIn("build/skc_vtables64.ll", link)
+        self.assertTrue(
+            any(
+                "-c -o build/skc_vtables64.o build/skc_vtables64.ll" in c
+                for c in commands
+            ),
+            commands,
+        )
+        link = next(c for c in commands if "-o stage0/bin/skc " in c)
+        self.assertIn("build/skc_out64.o", link)
+        self.assertIn("build/skc_vtables64.o", link)
+        self.assertIn("-fuse-ld=lld", link)
         self.assertNotIn("-g3", link)
 
     def test_fixpoint_stages_decouple_skc_from_skfmt_and_respect_stage_deps(
@@ -224,6 +240,7 @@ class BootstrapModuleTests(unittest.TestCase):
         build = self.root / "build"
         build.mkdir()
         (build / "skc_out64.ll").write_text("; ir\n")
+        (build / "skc_out64.o").write_bytes(b"obj")
         (build / "libskip_runtime64.a").write_bytes(b"rt")
         (build / "libbacktrace.a").write_bytes(b"bt")
         (self.root / "stage0/bin").mkdir(parents=True)
@@ -233,6 +250,7 @@ class BootstrapModuleTests(unittest.TestCase):
         self.assertFalse((self.root / "stage0").exists())
         self.assertFalse((self.root / "stage1").exists())
         self.assertFalse((build / "skc_out64.ll").exists())
+        self.assertFalse((build / "skc_out64.o").exists())
         self.assertTrue((build / "libskip_runtime64.a").exists())
         self.assertTrue((build / "libbacktrace.a").exists())
 
