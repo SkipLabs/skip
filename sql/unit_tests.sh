@@ -9,6 +9,9 @@ fi
 
 SKDB=$SKDB_BIN
 
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
 pass() { printf "%-76s OK\n" "TEST $1:"; }
 fail() { printf "%-76s FAILED\n" "TEST $1:"; }
 
@@ -41,8 +44,8 @@ else
     fail "DELETE"
 fi
 
-cat test/test_like.sql | $SKDB > /tmp/kk1
-diff /tmp/kk1 test/unit/test_like.expected > /dev/null
+cat test/test_like.sql | $SKDB > "$TMP_DIR/like.out"
+diff "$TMP_DIR/like.out" test/unit/test_like.expected > /dev/null
 
 if [ $? -eq 0 ]; then
     pass "LIKE"
@@ -118,10 +121,10 @@ else
     fail "FLOAT ROUNDTRIP"
 fi
 
-clang test/unit/utf8_string/make_utf8_insert_select.c -o /tmp/make_utf8_insert_select
-/tmp/make_utf8_insert_select | $SKDB > /tmp/kk1
+clang test/unit/utf8_string/make_utf8_insert_select.c -o "$TMP_DIR/make_utf8_insert_select"
+"$TMP_DIR/make_utf8_insert_select" | $SKDB > "$TMP_DIR/utf8.out"
 
-diff /tmp/kk1 test/unit/utf8_string/expected_string.txt > /dev/null
+diff "$TMP_DIR/utf8.out" test/unit/utf8_string/expected_string.txt > /dev/null
 
 if [ $? -eq 0 ]; then
     pass "UTF8"
@@ -131,8 +134,8 @@ fi
 
 ./test_notify.sh
 
-cat test/join_outside_of_reactive.sql | $SKDB 2> /tmp/kk1
-diff /tmp/kk1 test/unit/join_outside_of_reactive.exp > /dev/null
+cat test/join_outside_of_reactive.sql | $SKDB 2> "$TMP_DIR/reactive_join.err"
+diff "$TMP_DIR/reactive_join.err" test/unit/join_outside_of_reactive.exp > /dev/null
 
 if [ $? -eq 0 ]; then
     pass "REACTIVE JOIN"
@@ -244,16 +247,14 @@ else
     fail "CREATE INDEX IF NOT EXISTS"
 fi
 
-tmpfile=$(mktemp /tmp/testfile.XXXXXX)
-tmpfile_dump=$(mktemp /tmp/testfile.XXXXXX)
-rm -f "$tmpfile" "$tmpfile_dump"
+tmpfile="$TMP_DIR/dump_index.db"
+tmpfile_dump="$TMP_DIR/dump_index.out"
 $SKDB --init "$tmpfile"
 cat test/unit/test_dump_index.sql | $SKDB --data "$tmpfile"
 $SKDB dump --data "$tmpfile" > "$tmpfile_dump"
 
 diff "$tmpfile_dump" test/unit/test_dump_index.exp  > /dev/null
 if [ $? -eq 0 ]; then
-    rm "$tmpfile" "$tmpfile_dump"
     pass "DUMP INDEXES"
 else
     fail "DUMP INDEXES"

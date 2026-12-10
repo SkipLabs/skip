@@ -51,6 +51,7 @@ run_one_test () {
           echo "OK (both exited non-zero)"
       fi
   fi
+  rm -f "$out1" "$err1" "$out2" "$err2"
 }
 export -f run_one_test
 

@@ -3,10 +3,19 @@
 pass() { printf "%-32s OK\n" "TEST $1:"; }
 fail() { printf "%-32s FAILED\n" "TEST $1:"; }
 
-DBFILE=/tmp/test.db
-DBCOPYFILE=/tmp/test_copy.db
+TMP_DIR=$(mktemp -d)
+tailerID=""
+cleanup() {
+    if [ -n "$tailerID" ]; then
+        kill "$tailerID" 2>/dev/null || true
+        wait "$tailerID" 2>/dev/null || true
+    fi
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
-rm -f $DBFILE $DBCOPYFILE
+DBFILE="$TMP_DIR/test.db"
+DBCOPYFILE="$TMP_DIR/test_copy.db"
 
 if [ -z "$SKDB_BIN" ]; then
     if [ -z "$SKARGO_PROFILE" ]; then
@@ -17,8 +26,8 @@ fi
 
 SKDB_CMD=$SKDB_BIN
 
-$SKDB_CMD --init $DBFILE
-$SKDB_CMD --init $DBCOPYFILE
+$SKDB_CMD --init "$DBFILE"
+$SKDB_CMD --init "$DBCOPYFILE"
 
 SKDB="$SKDB_CMD --data $DBFILE"
 SKDB_COPY="$SKDB_CMD --data $DBCOPYFILE"
@@ -395,3 +404,4 @@ fi
 
 kill "$tailerID"
 wait
+tailerID=""

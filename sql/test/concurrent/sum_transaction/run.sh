@@ -12,20 +12,23 @@ fi
 
 SKDB=$SKDB_BIN
 
-rm -f /tmp/test.db
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+DBFILE="$TMP_DIR/test.db"
+RESULT="$TMP_DIR/test_result"
 
-$SKDB --init /tmp/test.db
+$SKDB --init "$DBFILE"
 
-cat create.sql | $SKDB --data /tmp/test.db
+cat create.sql | $SKDB --data "$DBFILE"
 
 for _ in {1..100}
 do
-    cat inserts.sql | $SKDB --data /tmp/test.db &
+    cat inserts.sql | $SKDB --data "$DBFILE" &
 done
 wait
 
-echo "SELECT * FROM t1;" | $SKDB --data /tmp/test.db  > /tmp/test_result
-sum=$(cat /tmp/test_result | grep -E '^[0-9]+$' | awk '{x += $1} END {print x}')
+echo "SELECT * FROM t1;" | $SKDB --data "$DBFILE" > "$RESULT"
+sum=$(cat "$RESULT" | grep -E '^[0-9]+$' | awk '{x += $1} END {print x}')
 
 if [[ sum -eq 2054 ]]
 then

@@ -3,9 +3,9 @@
 pass() { printf "%-32s OK\n" "TEST $1:"; }
 fail() { printf "%-32s FAILED\n" "TEST $1:"; }
 
-DBFILE=/tmp/test.db
-
-rm -f $DBFILE
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+DBFILE="$TMP_DIR/test.db"
 
 if [ -z "$SKDB_BIN" ]; then
     if [ -z "$SKARGO_PROFILE" ]; then
@@ -16,7 +16,7 @@ fi
 
 SKDB_CMD=$SKDB_BIN
 
-$SKDB_CMD --init $DBFILE
+$SKDB_CMD --init "$DBFILE"
 
 SKDB="$SKDB_CMD --data $DBFILE"
 

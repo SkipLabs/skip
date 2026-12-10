@@ -12,27 +12,28 @@ fi
 
 SKDB=$SKDB_BIN
 
-rm -f /tmp/test.db
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+DBFILE="$TMP_DIR/test.db"
+NOTIFY_FILE="$TMP_DIR/nn"
 
-$SKDB --init /tmp/test.db
+$SKDB --init "$DBFILE"
 
-echo "create table t1 (a INTEGER);" | $SKDB --data /tmp/test.db
+echo "create table t1 (a INTEGER);" | $SKDB --data "$DBFILE"
 
-rm -f /tmp/nn
+echo "create reactive view v1 as select * from t1;" | $SKDB --data "$DBFILE"
 
-echo "create reactive view v1 as select * from t1;" | $SKDB --data /tmp/test.db
+$SKDB subscribe v1 --connect --notify "$NOTIFY_FILE" --data "$DBFILE" > /dev/null
 
-$SKDB subscribe v1 --connect --notify /tmp/nn --data /tmp/test.db > /dev/null
+n1=$(cat "$NOTIFY_FILE")
 
-n1=$(cat /tmp/nn)
+echo "insert into t1 values(22);" | $SKDB --data "$DBFILE"
 
-echo "insert into t1 values(22);" | $SKDB --data /tmp/test.db
+n2=$(cat "$NOTIFY_FILE")
 
-n2=$(cat /tmp/nn)
+echo "insert into t1 values(23);" | $SKDB --data "$DBFILE"
 
-echo "insert into t1 values(23);" | $SKDB --data /tmp/test.db
-
-n3=$(cat /tmp/nn)
+n3=$(cat "$NOTIFY_FILE")
 
 if (( n1 < n2 ))
 then
