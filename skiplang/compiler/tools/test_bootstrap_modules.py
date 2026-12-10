@@ -139,6 +139,56 @@ class BootstrapModuleTests(unittest.TestCase):
         ) as promoted:
             self.assertEqual(promoted.read(), "; skargo tables\n")
 
+    @unittest.skipUnless(shutil.which("llvm-link"), "llvm-link is required")
+    def test_promote_objs_with_vtables_preserves_split_bootstrap(self):
+        for name in ("skc", "skargo", "skfmt"):
+            (self.deps / f"{name}-123.ll").unlink()
+            objs = self.deps / f"{name}-123.objs"
+            objs.mkdir()
+            (objs / "cgu_0.ll").write_text(
+                f"define void @{name}_a() {{\n  ret void\n}}\n"
+            )
+            (objs / "cgu_1.ll").write_text(
+                f"define void @{name}_b() {{\n  ret void\n}}\n"
+            )
+            (objs / "vtables.ll").write_text(f"; {name} vtables\n")
+        result = self.promote()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("skc", "skargo", "skfmt"):
+            with gzip.open(
+                self.bootstrap / f"{name}_out64.ll.gz", "rt"
+            ) as promoted:
+                ir = promoted.read()
+                self.assertIn(f"@{name}_a", ir)
+                self.assertIn(f"@{name}_b", ir)
+            with gzip.open(
+                self.bootstrap / f"{name}_vtables64.ll.gz", "rt"
+            ) as promoted:
+                self.assertEqual(promoted.read(), f"; {name} vtables\n")
+
+    def test_stage_recipes_gate_codegen_units_on_compiler_help(self):
+        database = self.make("-pRrq", "-n", "STAGE=1").stdout
+        self.assertIn("skc_codegen_units =", database)
+        self.assertIn("--codegen-units", database)
+        for target in (
+            "stage1/bin/skc",
+            "stage1/bin/skargo",
+            "stage1/lib/libstd.sklib",
+            "stage2/bin/skc",
+            "stage3/bin/skc",
+        ):
+            rule = re.search(
+                rf"^{re.escape(target)}: .*$", database, re.MULTILINE
+            )
+            self.assertIsNotNone(rule, f"no rule for {target}")
+            marked = re.search(
+                r"^#  recipe to execute.*$\n((?:\t[^\n]*\n?)+)",
+                database[rule.end() :],
+                re.MULTILINE,
+            )
+            self.assertIsNotNone(marked, f"no recipe for {target}")
+            self.assertIn("skc_codegen_units", marked.group(1))
+
     def test_stage0_links_optional_table_and_preserves_legacy_build(self):
         build = self.root / "build"
         build.mkdir()
