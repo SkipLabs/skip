@@ -2854,18 +2854,36 @@ private fun rewritePreambleTargetTest(): void {
     AsmOutput.isElfLocalExecTls("x86_64-unknown-linux-gnu", "cdylib"),
   );
   T.expectFalse(
-    AsmOutput.isElfLocalExecTls(
-      "x86_64-unknown-linux-gnu",
-      "link",
-      Array["-pie"],
-    ),
+    AsmOutput.isElfLocalExecTls("x86_64-unknown-linux-gnu", "sklib"),
   );
+  for (flag in Array[
+    "-pie",
+    "-static-pie",
+    "-shared",
+    "-fPIC",
+    "-fpic",
+    "-fPIE",
+    "-fpie",
+    "-Wl,-pie",
+    "-Wl,--shared",
+    "-Wl,-z,relro,-shared",
+  ]) {
+    T.expectFalse(
+      AsmOutput.isElfLocalExecTls(
+        "x86_64-unknown-linux-gnu",
+        "link",
+        Array[flag],
+      ),
+      `expected ${flag} to disable localexec TLS`,
+    )
+  };
   T.expectFalse(
     AsmOutput.isElfLocalExecTls("arm64-apple-darwin25.6.0", "link"),
   );
   T.expectFalse(AsmOutput.isElfLocalExecTls("wasm32-unknown-unknown", "link"));
   tlsSample =
     "@sk_gc_scan_ptr = external thread_local global ptr\n" +
+    "; external thread_local global comment must stay untouched\n" +
     "declare void @foo()\n";
   elfLocalExec = AsmOutput.rewritePreambleTarget(
     tlsSample,
@@ -2874,6 +2892,11 @@ private fun rewritePreambleTargetTest(): void {
   T.expectTrue(
     elfLocalExec.contains(
       "@sk_gc_scan_ptr = external thread_local(localexec) global ptr\n",
+    ),
+  );
+  T.expectTrue(
+    elfLocalExec.contains(
+      "; external thread_local global comment must stay untouched\n",
     ),
   );
   elfCdylib = AsmOutput.rewritePreambleTarget(
