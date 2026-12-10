@@ -1,6 +1,8 @@
 SHELL := /bin/bash
 
 SKARGO_PROFILE?=release
+SKARGO_JOBS?=4
+export SKARGO_JOBS
 # Opt-in one-shot compilation (e.g. SKARGO_ONE_SHOT=1 in ephemeral CI builds)
 # to avoid creating throwaway state.db / ThinLTO caches; gated on `skargo
 # build --help` so older toolchains without --one-shot degrade gracefully.
@@ -38,7 +40,7 @@ libskipruntime:
 	@if [ -n "$$SKIP_NATIVE_BUILDS_IF_PRESENT" ] && [ -f ../build/skipruntime/libskipruntime.so ]; then \
 	  echo "../build/skipruntime/libskipruntime.so present; skipping build (SKIP_NATIVE_BUILDS_IF_PRESENT)"; \
 	else \
-	  skargo build $(skargo_one_shot) --release --lib --manifest-path=skiplang/ffi/Skargo.toml --out-dir=../build/skipruntime/; \
+	  skargo build $(skargo_one_shot) --jobs $(SKARGO_JOBS) --release --lib --manifest-path=skiplang/ffi/Skargo.toml --out-dir=../build/skipruntime/; \
 	fi
 
 .PHONY: install
