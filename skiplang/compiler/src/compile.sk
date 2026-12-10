@@ -2239,6 +2239,164 @@ fun compile_llvm_ir(
   })
 }
 
+const kMaxCodegenWorkers: Int = 8;
+
+fun codegenWorkers(): Int {
+  Environ.varOpt("SKC_CODEGEN_WORKERS") match {
+  | None() -> kMaxCodegenWorkers
+  | Some(raw) ->
+    trimmed = raw.trim();
+    if (trimmed.isEmpty()) {
+      kMaxCodegenWorkers
+    } else {
+      trimmed.toIntOption() match {
+      | Some(n) if (n >= 1 && n <= 64) -> n
+      | _ ->
+        print_error(
+          `Invalid SKC_CODEGEN_WORKERS: ${raw} (expected integer in 1..64)\n`,
+        );
+        skipExit(2)
+      }
+    }
+  }
+}
+
+mutable class ActiveCodegenJob(
+  proc: mutable Posix.Process,
+  args: Array<String>,
+  logPath: String,
+)
+
+fun removeLogFiles(paths: readonly Vector<String>): void {
+  existing = paths.filter(FileSystem.exists).toArray();
+  if (!existing.isEmpty()) {
+    _ = System.subprocess(Array["rm", "-f"].concat(existing))
+  }
+}
+
+fun shouldCompileNativeModules(
+  inputs: Array<String>,
+  config: Config.Config,
+): Bool {
+  config.codegenUnits > 1 &&
+    !config.isWasm() &&
+    !inputs.isEmpty() &&
+    inputs.all(p -> p.endsWith(".ll"))
+}
+
+// Compile multi-module `.ll` shards to `.o` files concurrently with bounded
+// worker fan-out, launching largest `.ll` files first to minimize tail latency
+// while returning `.o` paths in the deterministic input order.
+fun compileNativeModules(
+  inputs: Array<String>,
+  config: Config.Config,
+): Array<String> {
+  if (!shouldCompileNativeModules(inputs, config)) return inputs;
+
+  baseArgs = Array[
+    "clang++",
+    `-O${config.optLevel}`,
+    `--target=${config.target}`,
+    "-Wno-override-module",
+    "-c",
+  ].concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[]);
+
+  objects = inputs.map(ll -> ll.stripSuffix(".ll") + ".o");
+  jobs = inputs
+    .mapWithIndex((idx, ll) -> {
+      size = FileSystem.stat(ll).map(st -> st.size).default(0);
+      (size, idx, ll, objects[idx])
+    })
+    .sortedBy(x ~>
+      Orderable.create(x, (a, b) ~> (b.i0, a.i1).compare((a.i0, b.i1)))
+    );
+
+  workers = min(jobs.size(), codegenWorkers());
+  env = Environ.vars().map(kv -> `${kv.i0}=${kv.i1}`).collect(Array);
+  active = mutable Vector<mutable ActiveCodegenJob>[];
+  logsToRemove = mutable Vector<String>[];
+  nextIdx = 0;
+
+  abortActive = (skipIdx: Int, message: String) -> {
+    for (j in Range(0, active.size())) {
+      if (j != skipIdx) {
+        if (active[j].proc.poll().isNone()) {
+          active[j].proc.kill();
+          _ = active[j].proc.wait()
+        };
+        logsToRemove.push(active[j].logPath)
+      }
+    };
+    removeLogFiles(logsToRemove);
+    print_error_raw(message);
+    skipExit(1)
+  };
+
+  while (nextIdx < jobs.size() || !active.isEmpty()) {
+    while (nextIdx < jobs.size() && active.size() < workers) {
+      (_, _, llPath, objPath) = jobs[nextIdx];
+      !nextIdx = nextIdx + 1;
+      args = baseArgs.concat(Array[llPath, "-o", objPath]);
+      if (config.verbose) {
+        print_error(">> " + args.join(" "))
+      };
+      logPath = objPath + ".log";
+      logFile = IO.File::open(
+        logPath,
+        IO.OpenOptions{write => true, create => true, truncate => true},
+      );
+      fileActions = Posix.SpawnFileActions::init();
+      fileActions.dup2(logFile.fileno, IO.stdout().fileno);
+      fileActions.dup2(logFile.fileno, IO.stderr().fileno);
+      fileActions.close(logFile.fileno);
+      spawned = Posix.spawnp(args, env, fileActions);
+      fileActions.destroy();
+      logFile.close();
+      spawned match {
+      | Success(proc) ->
+        active.push(mutable ActiveCodegenJob(proc, args, logPath))
+      | Failure(err) ->
+        logsToRemove.push(logPath);
+        abortActive(-1, `Failed to spawn ${args.join(" ")}: ${err}\n`)
+      }
+    };
+
+    progressed = false;
+    remaining = mutable Vector<mutable ActiveCodegenJob>[];
+    for (i in Range(0, active.size())) {
+      job = active[i];
+      job.proc.poll() match {
+      | None() -> remaining.push(job)
+      | Some(status) ->
+        !progressed = true;
+        log = if (FileSystem.exists(job.logPath)) {
+          FileSystem.readTextFile(job.logPath)
+        } else {
+          ""
+        };
+        logsToRemove.push(job.logPath);
+        if (!status.success()) {
+          msg = if (log.isEmpty()) {
+            `Native command failed: ${job.args.join(" ")}\n`
+          } else {
+            log
+          };
+          abortActive(i, msg)
+        } else if (config.verbose && !log.isEmpty()) {
+          print_error_raw(log)
+        }
+      }
+    };
+    !active = remaining;
+    if (!progressed && !active.isEmpty()) {
+      Time.sleep_ms(10)
+    }
+  };
+
+  removeLogFiles(logsToRemove);
+  objects
+}
+
 fun compile_binary(
   defs: readonly AsmOutput.AsmDefIDToAsmDef,
   conf: Config.Config,
@@ -2250,9 +2408,16 @@ fun compile_binary(
   inputs = runCompilerPhase("native/write_asm_files", () ->
     AsmOutput.writeNativeOutputFiles(defs, conf, positions)
   );
+  linkInputs = if (shouldCompileNativeModules(inputs, conf)) {
+    runCompilerPhase("native/compile_asm_files", () ->
+      compileNativeModules(inputs, conf)
+    )
+  } else {
+    inputs
+  };
 
   runCompilerPhase("native/link", () -> {
-    getLinkArgs(llFile, conf, exports, Some(inputs)).each(args -> {
+    getLinkArgs(llFile, conf, exports, Some(linkInputs)).each(args -> {
       if (conf.no_link) {
         print_string("---LINK_ARGS_BEGIN---");
         args.each(print_string);

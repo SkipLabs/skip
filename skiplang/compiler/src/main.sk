@@ -115,6 +115,11 @@ fun main(): void {
       ),
     )
     .arg(
+      Cli.Arg::string("codegen-units").about(
+        "Split native sequential/one-shot LLVM IR into N parallel codegen modules (1..256, default: 1).",
+      ),
+    )
+    .arg(
       Cli.Arg::bool("incremental-backend")
         .default(true)
         .negatable()
@@ -176,18 +181,28 @@ fun main(): void {
   rawArgv = Environ.args().drop(1).collect(Array);
   lastBackendArg: ?String = None();
   lastGCArg: ?String = None();
+  lastCodegenUnitsArg: ?String = None();
   argvVec = mutable Vector<String>[];
-  for (arg in rawArgv) {
+  argIdx = 0;
+  while (argIdx < rawArgv.size()) {
+    arg = rawArgv[argIdx];
     if (arg == "--incremental-backend" || arg == "--no-incremental-backend") {
       !lastBackendArg = Some(arg)
     } else if (arg == "--gc" || arg == "--no-gc") {
       !lastGCArg = Some(arg)
+    } else if (arg == "--codegen-units" && argIdx + 1 < rawArgv.size()) {
+      !lastCodegenUnitsArg = Some("--codegen-units=" + rawArgv[argIdx + 1]);
+      !argIdx = argIdx + 1
+    } else if (arg.startsWith("--codegen-units=")) {
+      !lastCodegenUnitsArg = Some(arg)
     } else {
       argvVec.push(arg)
-    }
+    };
+    !argIdx = argIdx + 1
   };
   lastBackendArg.each(a -> argvVec.push(a));
   lastGCArg.each(a -> argvVec.push(a));
+  lastCodegenUnitsArg.each(a -> argvVec.push(a));
   argv = argvVec.toArray();
   results = Cli.parseArgsFrom(cmd, argv);
   if (results.error.isNone() && results.getBool("help")) {

@@ -287,18 +287,28 @@ fun step(state: State): ?State {
       Some(Link(config, inputs, exports))
     }
   | Link(config, inputs, exports) ->
-    runCompilerPhase("native/link", () -> {
-      getLinkArgs(config.output + ".ll", config, exports, Some(inputs)).each(
-        args -> {
-          if (config.no_link) {
-            print_string("---LINK_ARGS_BEGIN---");
-            args.each(print_string);
-            print_string("---LINK_ARGS_END---")
-          } else {
-            runShell(args){verbose => config.verbose}
-          }
-        },
+    linkInputs = if (shouldCompileNativeModules(inputs, config)) {
+      runCompilerPhase("native/compile_asm_files", () ->
+        compileNativeModules(inputs, config)
       )
+    } else {
+      inputs
+    };
+    runCompilerPhase("native/link", () -> {
+      getLinkArgs(
+        config.output + ".ll",
+        config,
+        exports,
+        Some(linkInputs),
+      ).each(args -> {
+        if (config.no_link) {
+          print_string("---LINK_ARGS_BEGIN---");
+          args.each(print_string);
+          print_string("---LINK_ARGS_END---")
+        } else {
+          runShell(args){verbose => config.verbose}
+        }
+      })
     });
     None()
   }

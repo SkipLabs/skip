@@ -216,6 +216,103 @@ private fun declarationPreamble(text: String): ?String {
   if (body) None() else Some(out.toString())
 }
 
+private fun stripPreambleDefineLinkage(rest: String): String {
+  for (prefix in Array[
+    "linkonce_odr ",
+    "internal ",
+    "private ",
+    "available_externally ",
+    "weak_odr ",
+    "weak ",
+    "linkonce ",
+    "common ",
+    "appending ",
+    "extern_weak ",
+    "external ",
+  ]) {
+    if (rest.startsWith(prefix)) return rest.stripPrefix(prefix)
+  };
+  rest
+}
+
+private fun preambleDefineSignature(rest: String): String {
+  head = stripPreambleDefineLinkage(rest);
+  seenName = false;
+  depth = 0;
+  signature = mutable TextOutputStream.StringTextOutputStream{};
+  for (c in head.getIter()) {
+    signature.writeChar(c);
+    if (c == '@') !seenName = true;
+    if (seenName && c == '(') !depth = depth + 1;
+    if (seenName && c == ')') {
+      !depth = depth - 1;
+      if (depth == 0) break void
+    }
+  };
+  signature.toString()
+}
+
+// Like `declarationPreamble`, for secondary function-codegen modules that still
+// need LLVM to inline small preamble helpers (such as `@SKIP_Obstack_store`,
+// `@SKIP_Obstack_inl_collect*`, `@SKIP_String_eq`). Keeps `linkonce_odr` /
+// `internal` / `private` definitions intact and rewrites plain external
+// definitions to `available_externally` so LLVM can inline them without
+// emitting duplicate strong symbols into secondary `.o` files.
+private fun inlinableDeclarationPreamble(text: String): ?String {
+  out = mutable TextOutputStream.StringTextOutputStream{};
+  inBody = false;
+  skipBody = false;
+  for (line in text.split("\n")) {
+    if (inBody) {
+      if (!skipBody) out.write(line + "\n");
+      if (line.trim() == "}") {
+        !inBody = false;
+        !skipBody = false
+      }
+    } else if (line.trimLeft().startsWith("define ")) {
+      if (!line.trimRight().endsWith("{")) return None();
+      rest = line.trimLeft().stripPrefix("define ");
+      if (
+        rest.startsWith("linkonce_odr ") ||
+        rest.startsWith("internal ") ||
+        rest.startsWith("private ") ||
+        rest.startsWith("available_externally ")
+      ) {
+        out.write(line + "\n");
+        !inBody = true;
+        !skipBody = false
+      } else if (
+        rest.startsWith("weak ") ||
+        rest.startsWith("weak_odr ") ||
+        rest.startsWith("linkonce ") ||
+        rest.startsWith("common ") ||
+        rest.startsWith("appending ") ||
+        rest.startsWith("extern_weak ")
+      ) {
+        out.write("declare " + preambleDefineSignature(rest) + "\n");
+        !inBody = true;
+        !skipBody = true
+      } else {
+        bodyHead = if (rest.startsWith("external ")) {
+          rest.stripPrefix("external ")
+        } else {
+          rest
+        };
+        out.write("define available_externally " + bodyHead + "\n");
+        !inBody = true;
+        !skipBody = false
+      }
+    } else {
+      // Opaque user preambles with definitions need the monolithic fallback.
+      if (line.trimLeft().startsWith("@") && !line.contains(" = external ")) {
+        return None()
+      };
+      out.write(line + "\n")
+    }
+  };
+  if (inBody) None() else Some(out.toString())
+}
+
 private fun writeEmissionRefs(
   out: mutable TextOutputStream.StringTextOutputStream,
   text: String,

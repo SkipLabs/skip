@@ -1006,26 +1006,232 @@ fun assignFinalSymbols(
 }
 
 private class NativePartition(
-  vtables: Bool,
+  owner: Int,
+  owners: Array<Int>,
   preamble: String,
   externalDefs: UnorderedSet<AsmDefID>,
 )
+
+private const kOwnerUnassigned: Int = -1;
+private const kOwnerVTables: Int = -2;
+private const kOwnerShared: Int = -3;
 
 private fun isVTableDefinition(def: AsmDef): Bool {
   def.symbol == ".allVTables" || def.symbol.startsWith(".classVTable.")
 }
 
+private fun collectExternalDefs(
+  defs: readonly AsmDefIDToAsmDef,
+  owners: readonly Array<Int>,
+): UnorderedSet<AsmDefID> {
+  externalDefs = mutable UnorderedSet[];
+  for (def in defs) {
+    if (def.hasDefinition()) {
+      defOwner = owners[def.id.id];
+      for ((_, ref) in def.refs.take(def.numDefinitionRefs)) {
+        target = defs[ref];
+        if (target.hasDefinition() && owners[target.id.id] != defOwner) {
+          externalDefs.insert(ref)
+        }
+      }
+    }
+  };
+  externalDefs.chill()
+}
+
+// Deterministically partition definitions across `codegenUnits` function
+// shards (0..numShards-1) plus an optional vtables module (`kOwnerVTables`).
+// Functions are assigned by longest-processing-time (IR byte size descending,
+// symbol name tiebreak) to keep shards balanced across parallel `clang++ -c`
+// workers. Static images referenced by only one shard stay `private` in that
+// shard; shared images land in shard 0 with `hidden` visibility.
+private fun partitionCodegenUnits(
+  defs: readonly AsmDefIDToAsmDef,
+  codegenUnits: Int,
+): (Int, Array<Int>, Bool) {
+  owners = Array::mfill(defs.size(), kOwnerUnassigned);
+  funDefs = mutable Vector<AsmDef>[];
+  hasVTables = false;
+  for (def in defs) {
+    if (!def.hasDefinition()) continue;
+    if (isVTableDefinition(def)) {
+      owners.set(def.id.id, kOwnerVTables);
+      !hasVTables = true
+    } else if (def.isFunction()) {
+      funDefs.push(def)
+    } else if (
+      def.symbol == "skip.globals" ||
+      def.symbol == "SKIP_initializeSkip"
+    ) {
+      owners.set(def.id.id, 0)
+    }
+  };
+  numShards = min(codegenUnits, max(1, funDefs.size()));
+  funDefs.sortBy(x ~>
+    Orderable.create(x, (a, b) ~>
+      (b.text.length(), a.symbol).compare((a.text.length(), b.symbol))
+    )
+  );
+  shardLoads = Array::mfill(numShards, 0);
+  for (def in funDefs) {
+    best = 0;
+    bestLoad = shardLoads[0];
+    for (k in Range(1, numShards)) {
+      load = shardLoads[k];
+      if (load < bestLoad) {
+        !best = k;
+        !bestLoad = load
+      }
+    };
+    owners.set(def.id.id, best);
+    shardLoads.set(best, bestLoad + def.text.length())
+  };
+
+  // Propagate single-owner reachability to static images via a commutative
+  // join-semilattice: unassigned < {0..numShards-1, kOwnerVTables} < shared.
+  reach = Array::mfill(defs.size(), kOwnerUnassigned);
+  queue = mutable Vector<AsmDefID>[];
+  markReach = (targetID: AsmDefID, srcOwner: Int) -> {
+    target = defs[targetID];
+    if (target.hasDefinition() && owners[targetID.id] == kOwnerUnassigned) {
+      cur = reach[targetID.id];
+      next = if (cur == kOwnerUnassigned) {
+        srcOwner
+      } else if (cur == srcOwner) {
+        cur
+      } else {
+        kOwnerShared
+      };
+      if (next != cur) {
+        reach.set(targetID.id, next);
+        queue.push(targetID)
+      }
+    }
+  };
+  for (def in defs) {
+    if (def.hasDefinition() && owners[def.id.id] != kOwnerUnassigned) {
+      srcOwner = owners[def.id.id];
+      for ((_, ref) in def.refs.take(def.numDefinitionRefs)) {
+        markReach(ref, srcOwner)
+      }
+    }
+  };
+  while (!queue.isEmpty()) {
+    id = queue.pop();
+    cur = reach[id.id];
+    for ((_, ref) in defs[id].refs.take(defs[id].numDefinitionRefs)) {
+      markReach(ref, cur)
+    }
+  };
+  for (def in defs) {
+    if (def.hasDefinition() && owners[def.id.id] == kOwnerUnassigned) {
+      r = reach[def.id.id];
+      owners.set(def.id.id, if (r >= 0 || r == kOwnerVTables) r else 0)
+    }
+  };
+  (numShards, owners.chill(), hasVTables)
+}
+
+private fun removeIfExists(paths: Array<String>, verbose: Bool): void {
+  existing = paths.filter(FileSystem.exists);
+  if (!existing.isEmpty()) {
+    .runShell(Array["rm", "-f"].concat(existing)){verbose}
+  }
+}
+
+private fun removeDirIfExists(path: String, verbose: Bool): void {
+  if (FileSystem.exists(path)) {
+    .runShell(Array["rm", "-rf", path]){verbose}
+  }
+}
+
 // A function that refers to the mega table appears to LLVM's LazyCallGraph to
 // refer to every function in that table. Keep the data in a separate module to
-// avoid the quadratic reference graph, while leaving all function bodies in
-// one module for ordinary interprocedural optimization.
+// avoid the quadratic reference graph. When `--codegen-units=N` (N > 1) is
+// enabled on native targets, also partition function definitions across N
+// balanced `.ll` shards under `<output>.objs/` for parallel `clang++ -c`.
 fun writeNativeOutputFiles(
   defs: readonly AsmDefIDToAsmDef,
   config: Config.Config,
   positions: SourcePositions.Table,
 ): Array<String> {
   output = config.output + ".ll";
+  tableOutput = config.output + ".vtables.ll";
+  objsDir = config.output + ".objs";
   fullPreamble = nativePreamble(config);
+
+  if (config.codegenUnits > 1 && !config.isWasm()) {
+    (
+      declarationPreamble(fullPreamble),
+      inlinableDeclarationPreamble(fullPreamble),
+    ) match {
+    | (Some(dataPreamble), Some(inlinablePreamble)) ->
+      // Keep promotion and fixpoint checks unambiguous: never leave monolithic
+      // `.ll` artifacts alongside a `.objs/` directory.
+      removeIfExists(Array[output, tableOutput], config.verbose);
+      if (!FileSystem.exists(objsDir)) {
+        .runShell(Array["mkdir", "-p", objsDir]){verbose => config.verbose}
+      };
+      (numShards, owners, hasVTables) = partitionCodegenUnits(
+        defs,
+        config.codegenUnits,
+      );
+      exports = collectExternalDefs(defs, owners);
+      writtenNames = mutable UnorderedSet<String>[];
+      outputs = mutable Vector<String>[];
+      for (k in Range(0, numShards)) {
+        name = `cgu_${k}.ll`;
+        path = objsDir + "/" + name;
+        writtenNames.insert(name);
+        outputs.push(path);
+        writeOutputFile(
+          defs,
+          config.input_files,
+          path,
+          config,
+          positions,
+          Some(
+            NativePartition(
+              k,
+              owners,
+              if (k == 0) fullPreamble else inlinablePreamble,
+              exports,
+            ),
+          ),
+        )
+      };
+      if (hasVTables) {
+        name = "vtables.ll";
+        path = objsDir + "/" + name;
+        writtenNames.insert(name);
+        outputs.push(path);
+        writeOutputFile(
+          defs,
+          config.input_files,
+          path,
+          config,
+          positions,
+          Some(NativePartition(kOwnerVTables, owners, dataPreamble, exports)),
+        )
+      };
+      stale = mutable Vector<String>[];
+      for (entry in FileSystem.readDirectory(objsDir)) {
+        if (
+          (entry.endsWith(".ll") && !writtenNames.contains(entry)) ||
+          (entry.endsWith(".o") &&
+            !writtenNames.contains(entry.stripSuffix(".o") + ".ll")) ||
+          entry.endsWith(".log")
+        ) {
+          stale.push(objsDir + "/" + entry)
+        }
+      };
+      removeIfExists(stale.toArray(), config.verbose);
+      return outputs.toArray()
+    | _ -> void
+    }
+  };
+
+  removeDirIfExists(objsDir, config.verbose);
   declarations = if (config.splitSupportModule && !config.isWasm()) {
     declarationPreamble(fullPreamble)
   } else {
@@ -1036,33 +1242,24 @@ fun writeNativeOutputFiles(
     writeOutputFiles(defs, config.input_files, output, config, positions);
     // Promotion must never pair a monolithic output with an old table module
     // left behind by a previous split invocation.
-    tableOutput = config.output + ".vtables.ll";
-    if (FileSystem.exists(tableOutput)) {
-      .runShell(Array["rm", tableOutput]){verbose => config.verbose}
-    };
+    removeIfExists(Array[tableOutput], config.verbose);
     Array[output]
   | Some(dataPreamble) ->
-    externalDefs = mutable UnorderedSet[];
+    owners = Array::mfill(defs.size(), 0);
     for (def in defs) {
-      if (def.hasDefinition()) {
-        for ((_, ref) in def.refs.take(def.numDefinitionRefs)) {
-          target = defs[ref];
-          if (
-            target.hasDefinition() &&
-            isVTableDefinition(def) != isVTableDefinition(target)
-          ) externalDefs.insert(ref)
-        }
+      if (def.hasDefinition() && isVTableDefinition(def)) {
+        owners.set(def.id.id, kOwnerVTables)
       }
     };
-    exports = externalDefs.chill();
-    tableOutput = config.output + ".vtables.ll";
+    frozenOwners = owners.chill();
+    exports = collectExternalDefs(defs, frozenOwners);
     writeOutputFile(
       defs,
       config.input_files,
       output,
       config,
       positions,
-      Some(NativePartition(false, fullPreamble, exports)),
+      Some(NativePartition(0, frozenOwners, fullPreamble, exports)),
     );
     writeOutputFile(
       defs,
@@ -1070,7 +1267,7 @@ fun writeNativeOutputFiles(
       tableOutput,
       config,
       positions,
-      Some(NativePartition(true, dataPreamble, exports)),
+      Some(NativePartition(kOwnerVTables, frozenOwners, dataPreamble, exports)),
     );
     Array[output, tableOutput]
   }
@@ -1097,7 +1294,7 @@ private fun writeOutputFile(
   owns = def ->
     partition match {
     | None() -> true
-    | Some(part) -> part.vtables == isVTableDefinition(def)
+    | Some(part) -> part.owners[def.id.id] == part.owner
     };
   // Complexity of each def to be emitted.
   real = mutable Vector[];

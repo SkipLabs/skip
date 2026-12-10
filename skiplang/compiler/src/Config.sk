@@ -98,6 +98,7 @@ class Config{
   stableVTableSlots: Bool = false,
   vtableReceiverHints: Bool = false,
   splitSupportModule: Bool = false,
+  codegenUnits: Int = 1,
   balancedFunctionModules: Bool = false,
   collectionFunctions: Bool = false,
   collectionClasses: Bool = false,
@@ -303,6 +304,26 @@ class Config{
     };
     canonize_paths = results.getBool("canonize-paths");
     cwd = WorkingDirectory::create(canonize_paths);
+    codegenUnitsRaw = results.maybeGetString("codegen-units") match {
+    | Some(v) -> Some(v)
+    | None() ->
+      Environ.varOpt("SKC_CODEGEN_UNITS").flatMap(v -> {
+        trimmed = v.trim();
+        if (trimmed.isEmpty()) None() else Some(trimmed)
+      })
+    };
+    codegenUnits = codegenUnitsRaw match {
+    | None() -> 1
+    | Some(raw) ->
+      raw.toIntOption() match {
+      | Some(n) if (n >= 1 && n <= 256) -> n
+      | _ ->
+        print_error(
+          `Invalid --codegen-units: ${raw} (expected integer in 1..256)\n`,
+        );
+        skipExit(2)
+      }
+    };
     static{
       release,
       verbose,
@@ -334,6 +355,7 @@ class Config{
       stopAfterSpecialization,
       incrementalBackend,
       splitSupportModule => results.getBool("split-support-module"),
+      codegenUnits,
       stackAlign,
       stackAlignStr,
       ptrByteSize,
