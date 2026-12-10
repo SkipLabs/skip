@@ -15,8 +15,9 @@ WORKDIR /skdb/sql/server/dev
 RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
     ../gradlew dependencies --no-daemon --console plain
 
-# Copy remaining source
-COPY . /skdb
+# Copy remaining server source only so non-Java repo changes do not invalidate
+# the Gradle build.
+COPY sql/server/ /skdb/sql/server/
 
 # Build
 RUN --mount=type=cache,target=/root/.gradle,sharing=locked \

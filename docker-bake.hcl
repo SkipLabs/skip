@@ -37,10 +37,11 @@ group "default" {
 # Release-semantic tags (e.g. skdb-dev-server:quickstart) stay manual, via
 # bin/release_docker_skdb_dev_server.sh.
 #
-# skdb is absent but still gets rebuilt here, as a link-only dependency of
-# skdb-dev-server: bake forces such targets to output=cacheonly, so it is built
-# fresh and consumed but never pushed. Publishing skiplabs/skdb itself stays
-# manual.
+# skdb-builder is absent from the group but still gets rebuilt here as a
+# link-only dependency of skdb-dev-server: bake forces such targets to
+# output=cacheonly, so the skdb binary is built fresh directly on skiplang and
+# consumed without assembling or pushing skiplabs/skdb. Publishing
+# skiplabs/skdb itself stays manual.
 #
 # skiplang-bin-builder is published but never pulled by CI, which is why this
 # list cannot be derived from .circleci/ -- and why it went a year without a
@@ -123,7 +124,15 @@ target "skdb-base" {
   }
 }
 
-# sql/Dockerfile — full build (extends base, compiles skdb)
+# sql/Dockerfile — compiled skdb binary + init.sql built directly on skiplang
+# (no wait on skdb-base's Java/Bun/Playwright/Gradle layer).
+target "skdb-builder" {
+  dockerfile = "sql/Dockerfile"
+  target     = "skdb-builder"
+  contexts   = { "skiplabs/skiplang" = "target:skiplang" }
+}
+
+# sql/Dockerfile — full build (skdb-base + COPY --link skdb-builder artifacts)
 target "skdb" {
   dockerfile = "sql/Dockerfile"
   tags       = ["skiplabs/skdb:latest"]
@@ -131,6 +140,7 @@ target "skdb" {
   contexts = {
     "skiplabs/skip-base" = "target:skip-base"
     "skiplang-toolchain" = "target:skiplang-toolchain"
+    "skiplabs/skiplang"  = "target:skiplang"
   }
 }
 
@@ -140,11 +150,11 @@ target "server-core" {
   tags       = ["skiplabs/server-core:latest"]
 }
 
-# Multi-stage: copies artifacts from skdb + builds Gradle jar
+# Multi-stage: copies artifacts from skdb-builder + builds Gradle jar
 target "skdb-dev-server" {
   dockerfile = "sql/server/dev/Dockerfile"
   tags       = ["skiplabs/skdb-dev-server:latest"]
-  contexts   = { "skiplabs/skdb" = "target:skdb" }
+  contexts   = { "skiplabs/skdb" = "target:skdb-builder" }
 }
 
 # Native shared library for Skip runtime (opt-in, not in any group)

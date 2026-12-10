@@ -58,10 +58,37 @@ FROM tools AS base
 COPY --link --from=skiplang-toolchain /usr/bin/ /usr/bin/
 COPY --link --from=skiplang-toolchain /usr/lib/ /usr/lib/
 
-FROM base AS skdb
+# Build the skdb binary directly on skiplabs/skiplang (not skdb-base) so it
+# starts as soon as the toolchain is ready without waiting for the Java/Bun/
+# Playwright/Gradle layer, and copy only sql and its transitive Skargo path
+# dependencies so unrelated repo edits do not invalidate this build.
+FROM skiplabs/skiplang AS skdb-builder
 
-COPY . /skdb
+ARG SKARGO_JOBS=4
 
 WORKDIR /skdb
 
-RUN make clean && make -C skiplang/compiler clean && make build/skdb && make build/init.sql
+COPY skiplang/cc /skdb/skiplang/cc
+COPY skiplang/cli /skdb/skiplang/cli
+COPY skiplang/prelude /skdb/skiplang/prelude
+COPY skiplang/skdate /skdb/skiplang/skdate
+COPY skiplang/skjson /skdb/skiplang/skjson
+COPY skiplang/sktest /skdb/skiplang/sktest
+COPY skiplang/sqlparser /skdb/skiplang/sqlparser
+COPY sql/Skargo.toml /skdb/sql/Skargo.toml
+COPY sql/src /skdb/sql/src
+
+RUN cd sql && \
+    skargo build \
+      $(skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot) \
+      --jobs "$SKARGO_JOBS" --release --bin skdb && \
+    mkdir -p /skdb/build && \
+    cp target/host/release/skdb /skdb/build/skdb
+
+COPY sql/privacy/init.sql /skdb/build/init.sql
+
+FROM base AS skdb
+
+WORKDIR /skdb
+
+COPY --link --from=skdb-builder /skdb/build /skdb/build
