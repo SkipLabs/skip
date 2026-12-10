@@ -206,8 +206,14 @@ private fun declarationPreamble(text: String): ?String {
       out.write("declare " + signature.toString() + "\n");
       !body = true
     } else {
-      // Opaque user preambles with definitions need the monolithic fallback.
-      if (line.trimLeft().startsWith("@") && !line.contains(" = external ")) {
+      // Opaque user preambles with definitions or module-level inline assembly
+      // need the monolithic fallback so symbols are never duplicated across
+      // shards.
+      trimmed = line.trimLeft();
+      if (
+        (trimmed.startsWith("@") && !line.contains(" = external ")) ||
+        trimmed.startsWith("module asm ")
+      ) {
         return None()
       };
       out.write(line + "\n")
@@ -303,8 +309,14 @@ private fun inlinableDeclarationPreamble(text: String): ?String {
         !skipBody = false
       }
     } else {
-      // Opaque user preambles with definitions need the monolithic fallback.
-      if (line.trimLeft().startsWith("@") && !line.contains(" = external ")) {
+      // Opaque user preambles with definitions or module-level inline assembly
+      // need the monolithic fallback so symbols are never duplicated across
+      // shards.
+      trimmed = line.trimLeft();
+      if (
+        (trimmed.startsWith("@") && !line.contains(" = external ")) ||
+        trimmed.startsWith("module asm ")
+      ) {
         return None()
       };
       out.write(line + "\n")
