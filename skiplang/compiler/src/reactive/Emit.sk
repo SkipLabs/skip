@@ -1128,7 +1128,7 @@ mutable class FunEmitter(
       };
       for (instr in b.instrs) {
         instr match {
-        | IR.NewObject(r, _, _, _) -> localObjs.insert(r.id)
+        | IR.NewObject(r, _, _, true) -> localObjs.insert(r.id)
         | _ -> void
         };
         for ((v, ty) in ReactiveGC.definitions(instr)) {
@@ -1284,7 +1284,7 @@ mutable class FunEmitter(
       | IR.CInt(ty, v) -> `I:${llvmType(ty)}:${v}`
       | IR.CFloat(v) -> `F:${v.toBits()}`
       | IR.CChar(v) -> `C:${v}`
-      | IR.CString(s) -> `S:${s.utf8().size()}:${s}`
+      | IR.CString(s) -> `S:${T.escapeBytes(s.utf8())}`
       | IR.CPointer(ty, v) -> `P:${llvmType(ty)}:${v}`
       | IR.CZero(ty) -> `Z:${llvmType(ty)}`
       | IR.CVoid() -> "V"

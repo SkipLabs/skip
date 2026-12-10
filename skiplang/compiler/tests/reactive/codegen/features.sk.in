@@ -146,6 +146,19 @@ fun tsPos(n: TsNode): Int {
   }
 }
 
+// Distinct delimiter-containing string constants must never collide when
+// coalescing TypeSwitch arms, while identical string constants may share an arm.
+@no_inline
+fun tsDelim(n: TsNode): String {
+  n match {
+  | TsA _ -> "a|b"
+  | TsB _ -> "a,b"
+  | TsC _ -> "a:b"
+  | TsD _ -> "a|b"
+  | TsE _ -> "x"
+  }
+}
+
 // A match on strings: a switch on the string header (size and hash), then
 // one comparison. Cases of the same size, the empty string, non-ASCII text.
 @no_inline
@@ -226,9 +239,14 @@ fun main(): void {
     `${evalExpr(ELit(5))} ${evalExpr(EAdd(1, 2))} ${evalExpr(EOther())}\n`,
   );
   print_raw(
-    `${tsPos(TsA(11, 1))} ${tsPos(TsB(22, "b"))} ${tsPos(TsC(33, true))} ${tsPos(
-      TsD(0, 44),
-    )} ${tsPos(TsE(55, 1.5))}\n`,
+    `${tsPos(TsA(11, 1))} ${tsPos(TsB(22, "b"))} ${tsPos(
+      TsC(33, true),
+    )} ${tsPos(TsD(0, 44))} ${tsPos(TsE(55, 1.5))}\n`,
+  );
+  print_raw(
+    `${tsDelim(TsA(1, 1))} ${tsDelim(TsB(1, "b"))} ${tsDelim(
+      TsC(1, true),
+    )} ${tsDelim(TsD(0, 1))} ${tsDelim(TsE(1, 1.0))}\n`,
   );
   // String.split is a generator (String::splitIterator).
   print_raw("x=1;y=2".split(";").collect(Array).toString() + "\n");
