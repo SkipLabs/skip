@@ -271,6 +271,7 @@ typedef struct {
   uintptr_t* arr_vt_set;
   size_t arr_vt_cap;
   size_t arr_vt_len;
+  uintptr_t last_arr_vt;
 #endif
   // Deduplicated remembered set of OLD objects mutated to hold YOUNG pointers.
   uintptr_t* remset_set;
@@ -1862,41 +1863,63 @@ static inline void sk_gc_prune_alloc_bits(sk_gc_block_t* blk) {
 }
 
 #ifdef SKIP64
-static inline void sk_gc_record_array_vtable(uintptr_t vt) {
-  if (vt == 0) return;
-  if (g_gc_heap.arr_vt_set == NULL ||
-      (g_gc_heap.arr_vt_len + 1) * 10 >= g_gc_heap.arr_vt_cap * 7) {
-    size_t ncap = g_gc_heap.arr_vt_cap == 0 ? 64 : g_gc_heap.arr_vt_cap * 2;
-    uintptr_t* nt = (uintptr_t*)sk_gc_sys_alloc(ncap * sizeof(uintptr_t));
-    memset(nt, 0, ncap * sizeof(uintptr_t));
-    size_t mask = ncap - 1;
-    for (size_t i = 0; i < g_gc_heap.arr_vt_cap; i++) {
-      uintptr_t k = g_gc_heap.arr_vt_set[i];
-      if (k != 0) {
-        size_t idx = sk_gc_ptr_hash(k >> 3) & mask;
-        while (nt[idx] != 0) idx = (idx + 1) & mask;
-        nt[idx] = k;
+__attribute__((noinline)) static void sk_gc_record_array_vtable_slow(
+    uintptr_t vt) {
+  if (g_gc_heap.arr_vt_set != NULL) {
+    size_t mask = g_gc_heap.arr_vt_cap - 1;
+    size_t idx = sk_gc_ptr_hash(vt >> 3) & mask;
+    while (g_gc_heap.arr_vt_set[idx] != 0) {
+      if (g_gc_heap.arr_vt_set[idx] == vt) {
+        g_gc_heap.last_arr_vt = vt;
+        return;
       }
+      idx = (idx + 1) & mask;
     }
-    if (g_gc_heap.arr_vt_set != NULL) {
-      sk_gc_sys_free(g_gc_heap.arr_vt_set,
-                     g_gc_heap.arr_vt_cap * sizeof(uintptr_t));
+    if ((g_gc_heap.arr_vt_len + 1) * 10 < g_gc_heap.arr_vt_cap * 7) {
+      g_gc_heap.arr_vt_set[idx] = vt;
+      g_gc_heap.arr_vt_len++;
+      g_gc_heap.last_arr_vt = vt;
+      return;
     }
-    g_gc_heap.arr_vt_set = nt;
-    g_gc_heap.arr_vt_cap = ncap;
   }
-  size_t mask = g_gc_heap.arr_vt_cap - 1;
+  size_t ncap = g_gc_heap.arr_vt_cap == 0 ? 64 : g_gc_heap.arr_vt_cap * 2;
+  uintptr_t* nt = (uintptr_t*)sk_gc_sys_alloc(ncap * sizeof(uintptr_t));
+  memset(nt, 0, ncap * sizeof(uintptr_t));
+  size_t mask = ncap - 1;
+  for (size_t i = 0; i < g_gc_heap.arr_vt_cap; i++) {
+    uintptr_t k = g_gc_heap.arr_vt_set[i];
+    if (k != 0) {
+      size_t idx = sk_gc_ptr_hash(k >> 3) & mask;
+      while (nt[idx] != 0) idx = (idx + 1) & mask;
+      nt[idx] = k;
+    }
+  }
+  if (g_gc_heap.arr_vt_set != NULL) {
+    sk_gc_sys_free(g_gc_heap.arr_vt_set,
+                   g_gc_heap.arr_vt_cap * sizeof(uintptr_t));
+  }
+  g_gc_heap.arr_vt_set = nt;
+  g_gc_heap.arr_vt_cap = ncap;
   size_t idx = sk_gc_ptr_hash(vt >> 3) & mask;
-  while (g_gc_heap.arr_vt_set[idx] != 0) {
-    if (g_gc_heap.arr_vt_set[idx] == vt) return;
-    idx = (idx + 1) & mask;
-  }
-  g_gc_heap.arr_vt_set[idx] = vt;
+  while (nt[idx] != 0) idx = (idx + 1) & mask;
+  nt[idx] = vt;
   g_gc_heap.arr_vt_len++;
+  g_gc_heap.last_arr_vt = vt;
+}
+
+__attribute__((noinline)) static void sk_gc_record_4g_vtable_slow(
+    uintptr_t vt) {
+  for (uint32_t i = 0; i < g_gc_heap.vt_4g_count; i++) {
+    if (g_gc_heap.vt_4g[i] == vt) return;
+  }
+  if (g_gc_heap.vt_4g_count < SK_GC_VT4G_MAX) {
+    g_gc_heap.vt_4g[g_gc_heap.vt_4g_count++] = vt;
+  }
 }
 
 static inline int sk_gc_is_known_array_vtable(uintptr_t vt) {
   if (vt == 0 || g_gc_heap.arr_vt_set == NULL) return 0;
+  if (vt == g_gc_heap.last_arr_vt) return 1;
   size_t mask = g_gc_heap.arr_vt_cap - 1;
   size_t idx = sk_gc_ptr_hash(vt >> 3) & mask;
   while (g_gc_heap.arr_vt_set[idx] != 0) {
@@ -1907,17 +1930,13 @@ static inline int sk_gc_is_known_array_vtable(uintptr_t vt) {
 }
 
 static inline void sk_gc_record_vtable(uintptr_t vt, int is_array) {
-  if (is_array) {
-    sk_gc_record_array_vtable(vt);
+  if (__builtin_expect(!is_array, 1)) {
+    if (__builtin_expect((uint32_t)vt != 0 || vt == 0, 1)) return;
+    sk_gc_record_4g_vtable_slow(vt);
     return;
   }
-  if (__builtin_expect((uint32_t)vt != 0 || vt == 0, 1)) return;
-  for (uint32_t i = 0; i < g_gc_heap.vt_4g_count; i++) {
-    if (g_gc_heap.vt_4g[i] == vt) return;
-  }
-  if (g_gc_heap.vt_4g_count < SK_GC_VT4G_MAX) {
-    g_gc_heap.vt_4g[g_gc_heap.vt_4g_count++] = vt;
-  }
+  if (__builtin_expect(vt == g_gc_heap.last_arr_vt || vt == 0, 1)) return;
+  sk_gc_record_array_vtable_slow(vt);
 }
 
 static inline int sk_gc_is_known_4g_class_vtable(uintptr_t addr) {
