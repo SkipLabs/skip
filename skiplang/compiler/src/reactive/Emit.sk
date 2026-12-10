@@ -2127,7 +2127,7 @@ mutable class FunEmitter(
     };
     ret = returnType(resultTypes);
     // Several results come back as an LLVM struct; extract them right after
-    // the call, or at the start of the normal successor of an invoke.
+    // the call, or in a continuation block after an invoke.
     tmp = if (results.size() > 1) this.fresh() else "";
     extracts = results.mapWithIndex((i, r) ->
       `${this.define(r.i0, r.i1)} = extractvalue ${rawReturnType(
@@ -2150,17 +2150,15 @@ mutable class FunEmitter(
         )}) to label %${cont} unwind label %gcregion.unwind`,
       );
       this.label(cont);
-      if (!returns) {
-        this.line("unreachable")
-      } else if (results.size() > 1) {
+      if (returns && results.size() > 1) {
         for (e in extracts) this.line(e)
       }
     | None() ->
       this.line(
         `${lhs}call ${ret} ${target}(${this.argList(args)})${noreturn}`,
       );
-      if (results.size() > 1) for (e in extracts) this.line(e)
-    | Some((normal, landing)) if (results.size() > 1) ->
+      if (returns && results.size() > 1) for (e in extracts) this.line(e)
+    | Some((normal, landing)) if (returns && results.size() > 1) ->
       cont = this.freshLabel("invoke.cont");
       this.line(
         `${lhs}invoke ${ret} ${target}(${this.argList(
@@ -2168,9 +2166,7 @@ mutable class FunEmitter(
         )}) to label %${cont} unwind label %b${landing.id}`,
       );
       this.label(cont);
-      if (returns) {
-        for (e in extracts) this.line(e)
-      };
+      for (e in extracts) this.line(e);
       this.line(`br label %b${normal.id}`)
     | Some((normal, landing)) ->
       this.line(
