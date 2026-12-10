@@ -1407,6 +1407,18 @@ self_update_plan() { # echoes the remote blob sha when an update is available; e
     echo "$remote_blob"
 }
 
+IN_HEADLESS_RUN=0
+
+self_update_exec_args() { # sets SELF_UPDATE_ARGS array for maybe_self_update re-exec
+    if [ "${IN_HEADLESS_RUN:-0}" = "1" ]; then
+        # A running daemon must never re-exec into interactive cmd_ui (e.g. if
+        # originally started as `run` without `--headless` on a TTY).
+        SELF_UPDATE_ARGS=(${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} run --headless)
+    else
+        SELF_UPDATE_ARGS=(${SELF_ARGS[@]+"${SELF_ARGS[@]}"})
+    fi
+}
+
 maybe_self_update() {
     [ -n "${MERGE_BOT_NO_SELF_UPDATE:-}" ] && return 0
     local blob srepo script_rel next tmp local_blob
@@ -1425,6 +1437,9 @@ maybe_self_update() {
         rm -f "$tmp"
         return 0
     fi
+    # Hash the currently running script BEFORE mv -f overwrites $next (which is
+    # $0 on multi-hop self-updates).
+    local_blob=$(git hash-object "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" 2>/dev/null || echo '?')
     mv -f "$tmp" "$next"
     # the re-exec'd copy lives in the state dir, outside the repo: preserve
     # any caller-provided MERGE_BOT_REFERENCES_DIR (e.g. skjs wrapper), keep
@@ -1435,9 +1450,9 @@ maybe_self_update() {
     export MERGE_BOT_UPDATED_BLOB="$blob"
     export MERGE_BOT_STATE_DIR="$STATE_DIR"
     export MERGE_BOT_REPO="$REPO"
-    local_blob=$(git hash-object "$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" 2>/dev/null || echo '?')
+    self_update_exec_args
     log "self-update: $local_blob -> $blob ($script_rel @ $srepo origin/$BASE_BRANCH); re-exec"
-    exec bash "$next" "${SELF_ARGS[@]}"
+    exec bash "$next" ${SELF_UPDATE_ARGS[@]+"${SELF_UPDATE_ARGS[@]}"}
 }
 
 pr_guard() { # $1 = pr json; sets PR_BRANCH/PR_BASE/PR_FORK/PR_HEAD_URL; exits NOT_READY when not processable
@@ -2362,6 +2377,7 @@ cmd_run() {
             *) die "run: unknown argument: $1" ;;
         esac
     done
+    IN_HEADLESS_RUN=1
     resolve_repo
     acquire_lock
     ensure_clone
@@ -3132,6 +3148,24 @@ EOF
     # without MERGE_BOT_SOURCE_REPO (e.g. legacy state dir copy), stays safe
     unset MERGE_BOT_SOURCE_REPO MERGE_BOT_SOURCE_REL MERGE_BOT_UPDATED_BLOB
     check "self-update: loop breaker when state dir has no source repo" "" "$(self_update_plan)"
+    # self_update_exec_args: daemon always re-execs with run --headless
+    local -a saved_sa=("${SELF_ARGS[@]+"${SELF_ARGS[@]}"}")
+    local -a saved_sga=("${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"}")
+    local saved_ihr=$IN_HEADLESS_RUN
+    SELF_GLOBAL_ARGS=(--dry-run --poll-seconds 30)
+    SELF_ARGS=(--dry-run --poll-seconds 30 run)
+    IN_HEADLESS_RUN=1
+    self_update_exec_args
+    check "self-update: daemon re-exec forces --headless" \
+        "--dry-run --poll-seconds 30 run --headless" "${SELF_UPDATE_ARGS[*]}"
+    IN_HEADLESS_RUN=0
+    SELF_ARGS=(--dry-run process 42)
+    self_update_exec_args
+    check "self-update: non-daemon re-exec preserves SELF_ARGS" \
+        "--dry-run process 42" "${SELF_UPDATE_ARGS[*]}"
+    SELF_ARGS=("${saved_sa[@]+"${saved_sa[@]}"}")
+    SELF_GLOBAL_ARGS=("${saved_sga[@]+"${saved_sga[@]}"}")
+    IN_HEADLESS_RUN=$saved_ihr
     CLONE="$su/clone"
     SCRIPT_DIR=$saved_sd CLONE=$saved_clone STATE_DIR=$saved_state LOG_FILE="$tdir/selftest.log"
     rm -rf "$su"
