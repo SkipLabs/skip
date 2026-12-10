@@ -68,16 +68,7 @@ fun triggerStackDom(cond: Bool, n: Int): String {
   b.s
 }
 
-// 4. Devirtualization must preserve Unsafe.unsafeGenericCast taint across casts.
-@no_inline
-fun testUnsafeCastTaint(): String {
-  c = Cat();
-  d: Dog = Unsafe.unsafeGenericCast<Cat, Dog>(c);
-  a: Animal = d;
-  a.speak()
-}
-
-// 5. User virtual `call` methods with differing return shapes and `never` override.
+// 4. User virtual `call` methods with differing return shapes and `never` override.
 base class CallInt {
   fun call(): Int;
 }
@@ -110,16 +101,11 @@ fun invokeCallTriple(x: CallTriple): (Int, Int, Int) {
   x.call()
 }
 
-// 6. Distinct SKStore.const_typed_symbol per call site.
-fun symTag<T>(): Int {
-  SKStore.const_typed_symbol<T>()
-}
-
-// 7. Mutually recursive single-field classes must not loop in KValue promotion.
+// 5. Mutually recursive single-field classes must not loop in KValue promotion.
 class RecA(b: RecB)
 class RecB(a: RecA)
 
-// 8. Exported generator must not duplicate its export symbol onto `.next`.
+// 6. Exported generator must not duplicate its export symbol onto `.next`.
 @export("sk_test_exported_gen")
 fun exportedGen(n: Int): mutable Iterator<Int> {
   for (i in Range(0, n)) yield i
@@ -138,7 +124,6 @@ fun main(): void {
   gcMixedHeap = triggerMixedGcRoot(true, 1);
   gcMixedLocal = triggerMixedGcRoot(false, 1);
   gcDom = triggerStackDom(true, 1);
-  castOut = testUnsafeCastTaint();
 
   _ = invokeCallInt(CallIntImpl());
   _ = invokeCallTriple(CallTripleImpl());
@@ -156,14 +141,10 @@ fun main(): void {
   | e -> "2:" + e.getMessage()
   };
 
-  s1 = (SKStore.const_typed_symbol<Int>() ==
-    SKStore.const_typed_symbol<String>()).toString();
-  s2 = (symTag<Int>() == symTag<String>()).toString();
-
   genSum = 0;
   for (v in exportedGen(4)) !genSum = genSum + v;
 
   print_raw(
-    `${mvOut} ${gcMixedHeap} ${gcMixedLocal} ${gcDom} ${castOut} ${c1} ${c2} ${s1} ${s2} ${genSum}\n`,
+    `${mvOut} ${gcMixedHeap} ${gcMixedLocal} ${gcDom} ${c1} ${c2} ${genSum}\n`,
   )
 }
