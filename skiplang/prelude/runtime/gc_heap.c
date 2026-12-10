@@ -2849,10 +2849,6 @@ static void sk_gc_collect_major_internal(void) {
 #ifdef SKIP64
   if (stack->head > 0 && use_parallel) {
     size_t frontier_n = stack->head;
-    void** frontier = (void**)sk_gc_sys_alloc(frontier_n * sizeof(void*));
-    for (size_t i = 0; i < frontier_n; i++) {
-      frontier[i] = sk_gc_mark_stack_pop(stack);
-    }
     uint32_t nt = g_gc_heap.gc_threads;
     if (nt > frontier_n) nt = (uint32_t)frontier_n;
     if (nt > 16) nt = 16;
@@ -2863,7 +2859,7 @@ static void sk_gc_collect_major_internal(void) {
     memset(jobs, 0, sizeof(jobs));
     for (uint32_t t = 0; t < nt; t++) {
       jobs[t].heap = &g_gc_heap;
-      jobs[t].roots = frontier;
+      jobs[t].roots = stack->data;
       jobs[t].start = (frontier_n * t) / nt;
       jobs[t].end = (frontier_n * (t + 1)) / nt;
       if (t > 0) {
@@ -2892,7 +2888,6 @@ static void sk_gc_collect_major_internal(void) {
         sk_gc_sys_free(jobs[t].arr_vts, jobs[t].arr_vt_cap * sizeof(uintptr_t));
       }
     }
-    sk_gc_sys_free(frontier, frontier_n * sizeof(void*));
   }
 #endif
   stack->head = 0;
