@@ -2556,8 +2556,8 @@ typedef struct {
   size_t arr_vt_cap;
 } sk_gc_par_mark_job_t;
 
-static inline void sk_gc_par_record_vtable(sk_gc_par_mark_job_t* job,
-                                           uintptr_t vt, int is_array) {
+__attribute__((noinline)) static void sk_gc_par_record_vtable(
+    sk_gc_par_mark_job_t* job, uintptr_t vt, int is_array) {
   if (vt == 0) return;
   if (is_array) {
     const sk_gc_heap_t* h = job->heap;
@@ -2630,9 +2630,12 @@ static void* sk_gc_par_mark_worker(void* arg) {
         continue;
       }
       if (!is_str && ty != NULL) {
-        sk_gc_par_record_vtable(
-            job, (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
-            ty_is_array(ty));
+        uintptr_t vt =
+            (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
+        int is_arr = ty_is_array(ty);
+        if (__builtin_expect(is_arr || (vt != 0 && (uint32_t)vt == 0), 0)) {
+          sk_gc_par_record_vtable(job, vt, is_arr);
+        }
       }
       size_t l0 = ((uintptr_t)mem - base) >> SK_GC_LINE_SHIFT;
       size_t l1 = ((uintptr_t)mem + total_bytes - 1 - base) >> SK_GC_LINE_SHIFT;
@@ -2659,10 +2662,12 @@ static void* sk_gc_par_mark_worker(void* arg) {
         size_t total_bytes = 0;
         (void)sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
         if (!is_str && ty != NULL) {
-          sk_gc_par_record_vtable(
-              job,
-              (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
-              ty_is_array(ty));
+          uintptr_t vt =
+              (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
+          int is_arr = ty_is_array(ty);
+          if (__builtin_expect(is_arr || (vt != 0 && (uint32_t)vt == 0), 0)) {
+            sk_gc_par_record_vtable(job, vt, is_arr);
+          }
         }
         if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
           sk_gc_push_obj_children(&stack, obj, ty);
