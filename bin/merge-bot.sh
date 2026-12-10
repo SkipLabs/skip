@@ -293,8 +293,9 @@ acquire_lock() {
 
 set_bot_action() { # $1 = short human-readable status of what the running bot is doing right now
     [ -n "$STATE_DIR" ] || return 0
-    printf '%s\n' "$1" >"$STATE_DIR/current-action.tmp.$$" 2>/dev/null &&
+    if printf '%s\n' "$1" >"$STATE_DIR/current-action.tmp.$$" 2>/dev/null; then
         mv -f "$STATE_DIR/current-action.tmp.$$" "$STATE_DIR/current-action" 2>/dev/null || true
+    fi
 }
 
 # ---------------------------------------------------------------------------
