@@ -60,8 +60,12 @@ decode_payload() {
     printf '%s' "$payload" | tr '_-' '/+' | base64 -d 2>/dev/null
 }
 
-failed=()
-for repo in "${repos[@]}"; do
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+
+check_repo() {
+    local repo=$1
+    local response token granted
     response=$(curl -sS --max-time 30 -u "$DOCKERHUB_USERNAME:$DOCKERHUB_TOKEN" \
         "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull,push")
 
@@ -71,8 +75,7 @@ for repo in "${repos[@]}"; do
         # is a different failure from being granted too little.
         echo "  $repo: FAILED to obtain any token" >&2
         jq -r '.details // .errors // .' <<< "$response" 2>/dev/null | sed 's/^/    /' >&2
-        failed+=("$repo")
-        continue
+        return 1
     fi
 
     granted=$(decode_payload "$(cut -d. -f2 <<< "$token")" |
@@ -82,10 +85,26 @@ for repo in "${repos[@]}"; do
 
     if [[ ",$granted," == *",push,"* ]]; then
         echo "  $repo: push ok"
+        return 0
     else
         echo "  $repo: NO PUSH ACCESS (granted: ${granted:-none})" >&2
-        failed+=("$repo")
+        return 1
     fi
+}
+
+pids=()
+for i in "${!repos[@]}"; do
+    check_repo "${repos[$i]}" >"$work_dir/$i.out" 2>"$work_dir/$i.err" &
+    pids+=("$!")
+done
+
+failed=()
+for i in "${!repos[@]}"; do
+    if ! wait "${pids[$i]}"; then
+        failed+=("${repos[$i]}")
+    fi
+    cat "$work_dir/$i.out"
+    cat "$work_dir/$i.err" >&2
 done
 
 if [[ ${#failed[@]} -gt 0 ]]; then
