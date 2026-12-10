@@ -449,14 +449,13 @@ mutable class RadixTreeVector<+T> private {
   private mutable fun popTail(): T {
     this.root match {
     | Some(root) ->
-      // Find the total capacity of the root if depth was reduced by one layer
-      flattenedCapacity = branchFactor.shl(this.shift.decrement().i);
       shift = this.shift;
       nextRootSize = Index(this.rootSize.i - branchFactor);
       (nextRoot, leaf) = root.popTail(shift, nextRootSize);
       !nextRoot = if (
         nextRoot.isSome() &&
-        nextRootSize.i <= flattenedCapacity
+        shift.i > 0 &&
+        nextRootSize.i <= branchFactor.shl(shift.decrement().i)
       ) {
         // If removing the rightmost leaf would fit into a tree of reduced depth
         // then flatten
