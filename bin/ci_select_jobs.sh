@@ -562,25 +562,22 @@ fi
 extra_docker_publish=$extra_spec_docker_publish
 if ! raw_changed \
      skiplang/prelude \
+     :^skiplang/prelude/tests \
+     :^skiplang/prelude/runtime/tests \
+     :^skiplang/prelude/ts \
      skiplang/compiler/bootstrap \
      skiplang/compiler/Makefile \
      Dockerfile \
      skiplang/Dockerfile \
      docker-bake.hcl \
+     .dockerignore \
      bin/apt-install.sh \
-     bin/build_docker_images.sh \
-     bin/build_prod_skdb_images.sh \
-     bin/check_ci_images.sh \
      bin/ci_docker_publish.sh \
      bin/llvm-snapshot.gpg.key \
      requirements-dev.txt \
      sql/Dockerfile \
-     sql/server/core/Dockerfile \
      sql/server/dev/Dockerfile \
-     .github/workflows/docker-publish.yml \
-     .github/workflows/docker-publish-on-label.yml \
-     .github/workflows/docker-publish-skdb.yml \
-     .github/workflows/docker-retag-latest.yml; then
+     .github/workflows/docker-publish.yml; then
   extra_docker_publish=true
 fi
 

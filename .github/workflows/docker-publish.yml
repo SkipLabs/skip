@@ -18,29 +18,29 @@ on:
       # PRs whose jobs use the image's toolchain (candidate=false) never
       # compile against a stale image (#1373, #1749). The image's stage0
       # toolchain is built by `make STAGE=0` in the root Dockerfile from
-      # skiplang/compiler and the prelude it builds, so all of skiplang/prelude
-      # is an input. `skiplang/compiler/bootstrap` is a submodule gitlink
-      # (mode 160000), so match the path itself rather than `bootstrap/**`.
+      # skiplang/compiler and the prelude it builds (excluding tests, TS
+      # bindings, and docs, which are not baked into any image).
+      # `skiplang/compiler/bootstrap` is a submodule gitlink (mode 160000),
+      # so match the path itself rather than `bootstrap/**`.
       - 'skiplang/prelude/**'
+      - '!skiplang/prelude/tests/**'
+      - '!skiplang/prelude/runtime/tests/**'
+      - '!skiplang/prelude/ts/**'
+      - '!skiplang/prelude/**/*.md'
+      - '!skiplang/prelude/**/.gitignore'
       - 'skiplang/compiler/bootstrap'
       - 'skiplang/compiler/Makefile'
       - 'Dockerfile'
       - 'skiplang/Dockerfile'
       - 'docker-bake.hcl'
+      - '.dockerignore'
       - 'bin/apt-install.sh'
-      - 'bin/build_docker_images.sh'
-      - 'bin/build_prod_skdb_images.sh'
-      - 'bin/check_ci_images.sh'
       - 'bin/ci_docker_publish.sh'
       - 'bin/llvm-snapshot.gpg.key'
       - 'requirements-dev.txt'
       - 'sql/Dockerfile'
-      - 'sql/server/core/Dockerfile'
       - 'sql/server/dev/Dockerfile'
       - '.github/workflows/docker-publish.yml'
-      - '.github/workflows/docker-publish-on-label.yml'
-      - '.github/workflows/docker-publish-skdb.yml'
-      - '.github/workflows/docker-retag-latest.yml'
 
 permissions:
   contents: read

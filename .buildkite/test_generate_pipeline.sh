@@ -152,6 +152,26 @@ else
   failures=$((failures + 1))
 fi
 
+# Main push touching only prelude tests / runtime tests / ts bindings must NOT
+# schedule docker-publish (none of those are baked into any CI image).
+for non_image_path in \
+  skiplang/prelude/tests/skfs/TestGc.sk \
+  skiplang/prelude/runtime/tests/test_gc.c \
+  skiplang/prelude/ts/binding/src/index.ts; do
+  git checkout -q -B main main^
+  mkdir -p "$(dirname "$non_image_path")"
+  echo "// test" >> "$non_image_path"
+  git add "$non_image_path"
+  git commit -q -m "touch $non_image_path on main"
+  non_image_yaml=$(BUILDKITE_BRANCH=main _PIPELINE_RUNTYPE="" BUILDKITE_SOURCE=webhook .buildkite/generate_pipeline.sh)
+  if grep -q 'docker-publish-' <<< "$non_image_yaml"; then
+    echo "FAIL main push touching $non_image_path unexpectedly scheduled docker-publish"
+    failures=$((failures + 1))
+  else
+    echo "ok   main push touching $non_image_path does not schedule docker-publish"
+  fi
+done
+
 # Scheduled sync mode emits sync-from-upstream only.
 sync_yaml=$(BUILDKITE_BRANCH=main _PIPELINE_RUNTYPE=sync BUILDKITE_SOURCE=schedule .buildkite/generate_pipeline.sh)
 if grep -q 'key: sync-from-upstream' <<< "$sync_yaml"; then
