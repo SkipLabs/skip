@@ -1,0 +1,113 @@
+// String & Char escapes, multi-byte UTF-8 handling, template strings (multiline,
+// nested, literal `$`, escaped `\${`), and recursive / mutually recursive /
+// polymorphically recursive / mutable cyclic-or-linked types.
+
+module Runtime_StringsUtf8AndRecursiveTypes;
+
+// 1. Recursive rose tree (via Array<Rose<T>>).
+class Rose<+T>(val: T, kids: Array<Rose<T>>) {
+  fun sum[T: Int](): Int {
+    acc: Int = this.val;
+    for (c in this.kids) {
+      !acc = acc + c.sum()
+    };
+    acc
+  }
+}
+
+// 2. Mutually recursive AST (Expr <-> Stmt).
+base class Expr {
+  children =
+  | ENum(n: Int)
+  | EBlock(stmt: Stmt, tail: Expr)
+
+  fun eval(env: Int): Int
+  | ENum(n) -> n + env
+  | EBlock(stmt, tail) -> tail.eval(stmt.apply(env))
+}
+
+base class Stmt {
+  children =
+  | SAdd(e: Expr)
+  | SSeq(first: Stmt, second: Stmt)
+
+  fun apply(env: Int): Int
+  | SAdd(e) -> env + e.eval(env)
+  | SSeq(a, b) -> b.apply(a.apply(env))
+}
+
+// 3. Polymorphically recursive generic type: Nested<T> wraps Nested<(T, T)>.
+base class Nested<+T> {
+  children =
+  | NOne(v: T)
+  | NMore(inner: Nested<(T, T)>)
+
+  fun depth(): Int
+  | NOne(_) -> 0
+  | NMore(inner) -> 1 + inner.depth()
+}
+
+// 4. Recursive mutable linked list with in-place mutation.
+mutable class MNode(val: Int, mutable next: ?mutable MNode) {
+  readonly fun toStr(): String {
+    this.next match {
+    | Some(n) -> `${this.val}->${n.toStr()}`
+    | None() -> this.val.toString()
+    }
+  }
+}
+
+// 5. Mutually recursive functions.
+fun isEven(n: Int): Bool {
+  if (n == 0) true else isOdd(n - 1)
+}
+
+fun isOdd(n: Int): Bool {
+  if (n == 0) false else isEven(n - 1)
+}
+
+@exptest
+fun main(): void {
+  // 1. Char & String escapes + UTF-8 code points (1, 2, 3, 4 bytes)
+  cAscii = '\x41';
+  cTwo = '\u00E9';
+  cThree = '\u4E2D';
+  cFour = '\U0001F600';
+  sUtf8 = `${cAscii}${cTwo}${cThree}${cFour}`;
+  byteLen = sUtf8.utf8().size();
+  charLen = sUtf8.length();
+  esc = "a\tb\nc\\d\"e'f";
+  print_string(
+    `utf8:${sUtf8}|chars=${charLen}|bytes=${byteLen}|escLen=${esc.length()}`,
+  );
+
+  // 2. Template strings: expressions, nested templates, literal $, escaped \${, multiline
+  x = 6;
+  y = 7;
+  tmpl = `sum=${x + y},nested=${`[${x}*${y}=${x *
+    y}]`},dollar=$100,esc=\${raw}`;
+  multi = `line1
+line2`;
+  print_string(`tmpl:${tmpl}|lines=${multi.split("\n").size()}`);
+
+  // 3. Recursive rose tree
+  rose = Rose(1, Array[Rose(2, Array[]), Rose(3, Array[Rose(4, Array[])])]);
+  print_string(`rose:${rose.sum()}`);
+
+  // 4. Mutually recursive Expr <-> Stmt & functions
+  ast: Expr = EBlock(SSeq(SAdd(ENum(2)), SAdd(ENum(3))), ENum(10));
+  print_string(`mutual:${ast.eval(1)}|${isEven(6)},${isOdd(6)},${isOdd(7)}`);
+
+  // 5. Polymorphic recursion
+  poly: Nested<Int> = NMore(NMore(NOne(((1, 2), (3, 4)))));
+  print_string(`poly:${poly.depth()}`);
+
+  // 6. Mutable linked list
+  n3 = mutable MNode(3, None());
+  n2 = mutable MNode(2, Some(n3));
+  n1 = mutable MNode(1, Some(n2));
+  n3.!next = Some(mutable MNode(4, None()));
+  print_string(`list:${n1.toStr()}`)
+}
+
+module end;

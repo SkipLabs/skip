@@ -1,0 +1,121 @@
+// Active `#forEachField`, `#ThisClass`, `#thisClassName`, and `#forEachFunction`
+// edge cases: named, positional, mixed, empty, inherited, mutable, and value
+// classes, plus macro type expressions in constructor/static/collection/pattern
+// positions.
+
+module Expand_ForEachFieldAndMacroTypes;
+
+trait FieldInspector {
+  macro readonly fun fieldPairs(): String {
+    parts = mutable Vector<String>[];
+    #forEachField (#f, #fName) {
+      parts.push(`${#fName}=${this.#f}`)
+    };
+    `${#thisClassName}(${parts.join(",")})`
+  }
+
+  macro readonly fun fieldCount(): Int {
+    n = 0;
+    #forEachField (#_f) {
+      !n = n + 1
+    };
+    n
+  }
+}
+
+base class MacroBase {
+  macro fun isSameKind(other: MacroBase): Bool {
+    other is #ThisClass _
+  }
+}
+
+class MacroChildA() extends MacroBase
+class MacroChildB() extends MacroBase
+
+class EmptyRec() uses FieldInspector
+
+class PosRec(a: Int, b: String) uses FieldInspector
+
+class NamedRec{x: Int, y: Bool} uses FieldInspector
+
+class MixedRec(id: Int){label: String} uses FieldInspector
+
+base class BaseFields(baseA: Int)
+class InheritedRec(childB: String) extends BaseFields uses FieldInspector
+
+mutable class MutRec(mutable v: Int, tag: String) uses FieldInspector
+
+value class ValRec(p: Int, q: Int) uses FieldInspector {
+  macro fun valSummary(): String {
+    parts = mutable Vector<String>[];
+    #forEachField (#f, #fName) {
+      parts.push(`${#fName}:${this.#f}`)
+    };
+    `${#thisClassName}[${parts.join(";")}]`
+  }
+}
+
+// Macro type expression `#ThisClass` in constructor, static member,
+// collection literal, and `typeName<#ThisClass>()`.
+trait MacroSelfFactory {
+  const kTag: String;
+
+  macro static fun makeOne(x: Int): this {
+    #ThisClass(x)
+  }
+
+  macro static fun staticMeta(): String {
+    `${#ThisClass::kTag}:${typeName<#ThisClass>()}`
+  }
+
+  macro static fun singletonList(x: Int): Array<this> {
+    Array[#ThisClass(x)]
+  }
+}
+
+class Widget(v: Int) uses MacroSelfFactory {
+  const kTag: String = "W";
+}
+
+// `#forEachFunction` with a user-defined annotation.
+@my_custom_hook
+fun hookAlpha(): String {
+  "alpha"
+}
+
+@my_custom_hook
+fun hookBeta(): String {
+  "beta"
+}
+
+macro fun runCustomHooks(): Array<String> {
+  out = mutable Vector<String>[];
+  #forEachFunction (@my_custom_hook, #fn, #fnName) {
+    out.push(`${#fnName}=${#fn()}`)
+  };
+  out.toArray().sorted()
+}
+
+@exptest
+fun main(): void {
+  print_string(`empty:${EmptyRec().fieldPairs()}:${EmptyRec().fieldCount()}`);
+  print_string(`pos:${PosRec(1, "a").fieldPairs()}`);
+  print_string(`named:${NamedRec{x => 2, y => true}.fieldPairs()}`);
+  print_string(`mixed:${MixedRec(3){label => "m"}.fieldPairs()}`);
+  print_string(`inherited:${InheritedRec("c", 9).fieldPairs()}`);
+  mr = mutable MutRec(5, "t");
+  mr.!v = 6;
+  print_string(`mut:${mr.fieldPairs()}`);
+  print_string(`val:${ValRec(7, 8).valSummary()}`);
+  w = Widget::makeOne(42);
+  ws = Widget::singletonList(99);
+  print_string(`factory:${w.v}:${ws[0].v}:${Widget::staticMeta()}`);
+  ma: MacroBase = MacroChildA();
+  mb: MacroBase = MacroChildB();
+  print_string(
+    `thisclass:${ma.isSameKind(MacroChildA())},${ma.isSameKind(mb)}`,
+  );
+  print_string(`hooks:${runCustomHooks().join(",")}`)
+}
+
+module end;

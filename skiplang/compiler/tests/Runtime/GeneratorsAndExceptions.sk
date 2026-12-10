@@ -1,0 +1,184 @@
+// Generators (`yield`, `yield break`, empty generators, nested & recursive
+// generators, generator methods & lambdas, generator + exception interaction)
+// and Exceptions (custom hierarchy, pattern/or/guard/@ catch arms, rethrow,
+// nested try/catch, try/catch as expression).
+
+module Runtime_GeneratorsAndExceptions;
+
+base class AppError extends Exception {
+  fun code(): Int;
+}
+
+class ParseError(codeVal: Int, detail: String) extends AppError {
+  fun code(): Int {
+    this.codeVal
+  }
+  fun getMessage(): String {
+    `parse(${this.codeVal}):${this.detail}`
+  }
+}
+
+class IoError(codeVal: Int, retryable: Bool) extends AppError {
+  fun code(): Int {
+    this.codeVal
+  }
+  fun getMessage(): String {
+    `io(${this.codeVal}):${this.retryable}`
+  }
+}
+
+// 1. Empty generator (immediate yield break).
+fun emptyGen(): mutable Iterator<Int> {
+  if (true) yield break;
+  yield 1
+}
+
+// 2. Nested generator delegating to inner generator + mutable local across yields.
+fun rangeStep(start: Int, count: Int, step: Int): mutable Iterator<Int> {
+  cur = start;
+  i = 0;
+  while (i < count) {
+    yield cur;
+    !cur = cur + step;
+    !i = i + 1
+  }
+}
+
+fun flattenRanges(specs: Array<(Int, Int, Int)>): mutable Iterator<Int> {
+  for ((s, c, st) in specs) {
+    for (v in rangeStep(s, c, st)) {
+      yield v
+    }
+  }
+}
+
+// 3. Recursive generator traversing a binary tree in-order.
+base class Tree {
+  children =
+  | Leaf(v: Int)
+  | Branch(left: Tree, val: Int, right: Tree)
+
+  fun inOrder(): mutable Iterator<Int> {
+    this match {
+    | Leaf(v) -> yield v
+    | Branch(l, v, r) ->
+      for (x in l.inOrder()) yield x;
+      yield v;
+      for (x in r.inOrder()) yield x
+    }
+  }
+}
+
+// 4. Generator on a mutable class + generator lambda.
+mutable class CounterGen(mutable n: Int) {
+  mutable fun emitNext(k: Int): mutable Iterator<Int> {
+    i = 0;
+    while (i < k) {
+      this.!n = this.n + 1;
+      yield this.n;
+      !i = i + 1
+    }
+  }
+}
+
+// 5. Generator throwing an exception midway + generator with internal try/catch.
+fun genWithThrow(limit: Int): mutable Iterator<Int> {
+  i = 0;
+  while (i < limit) {
+    if (i == 2) throw ParseError(400, "bad-item");
+    yield i;
+    !i = i + 1
+  }
+}
+
+fun mayFail(x: Int): Int {
+  if (x == 0) throw IoError(503, true);
+  100 / x
+}
+
+fun genWithInternalTryCatch(xs: Array<Int>): mutable Iterator<Int> {
+  for (x in xs) {
+    val = try {
+      mayFail(x)
+    } catch {
+    | IoError(_, true) -> -1
+    | _ -> -99
+    };
+    yield val
+  }
+}
+
+// 6. Nested try/catch with pattern/or/guard/@ and rethrow.
+fun classifyError(exnToThrow: Exception): String {
+  try {
+    try {
+      throw exnToThrow
+    } catch {
+    | e @ (ParseError(400, _) | IoError(503, true)) -> `inner:${e.code()}`
+    | ParseError(c, msg) if (c >= 500) -> `inner-5xx:${c}:${msg}`
+    | e -> throw e
+    }
+  } catch {
+  | ParseError(c, msg) -> `outer-parse:${c}:${msg}`
+  | IoError(c, r) -> `outer-io:${c}:${r}`
+  | other -> `outer-other:${other.getMessage()}`
+  }
+}
+
+@exptest
+fun main(): void {
+  // Empty + nested + partial consumption via take()
+  e = emptyGen().collect(Array);
+  flat = flattenRanges(Array[(1, 3, 2), (10, 2, 5)]).collect(Array);
+  partial = rangeStep(0, 100, 3).take(4).collect(Array);
+  print_string(`gen:${e.size()}|${flat.join(",")}|${partial.join(",")}`);
+
+  // Recursive tree generator
+  tree: Tree = Branch(Branch(Leaf(1), 2, Leaf(3)), 4, Leaf(5));
+  print_string(`tree:${tree.inOrder().collect(Array).join(",")}`);
+
+  // Mutable class generator + generator lambda
+  cg = mutable CounterGen(10);
+  c1 = cg.emitNext(3).collect(Array);
+  c2 = cg.emitNext(2).collect(Array);
+  lamGen: Int -> mutable Iterator<Int> = n -> {
+    i = 1;
+    while (i <= n) {
+      yield i * i;
+      !i = i + 1
+    }
+  };
+  print_string(
+    `mutlam:${c1.join(",")}|${c2.join(",")}|${lamGen(4)
+      .collect(Array)
+      .join(",")}`,
+  );
+
+  // Generator throwing midway caught by caller
+  seen = mutable Vector<Int>[];
+  caughtMsg = try {
+    for (v in genWithThrow(5)) {
+      seen.push(v)
+    };
+    "none"
+  } catch {
+  | ParseError(c, d) -> `${c}:${d}`
+  | _ -> "other"
+  };
+  internalRes = genWithInternalTryCatch(Array[4, 0, 2]).collect(Array);
+  print_string(
+    `genexn:${seen.join(",")}|${caughtMsg}|${internalRes.join(",")}`,
+  );
+
+  // Nested try/catch, or-patterns, guards, @-bindings, rethrow
+  results = Array[
+    classifyError(ParseError(400, "x")),
+    classifyError(IoError(503, true)),
+    classifyError(ParseError(502, "gw")),
+    classifyError(ParseError(404, "missing")),
+    classifyError(IoError(500, false)),
+  ];
+  print_string(`exn:${results.join("|")}`)
+}
+
+module end;

@@ -1,0 +1,191 @@
+// Class member visibility across single, multi-level, generic, and diamond
+// inheritance, traits, `with` updates, pattern destructuring, mutable fields,
+// and constructor visibility widening.
+
+module Visibility_ClassMemberVisibility;
+
+// 1. Private fields initialized via public constructor, read/updated/matched
+//    inside declaring class, plus private mutable field mutation.
+mutable class Vault{private secret: Int, mutable private hits: Int} {
+  readonly fun reveal(): Int {
+    this.secret
+  }
+
+  readonly fun getHits(): Int {
+    this.hits
+  }
+
+  mutable fun bump(delta: Int): void {
+    this.!hits = this.hits + delta
+  }
+
+  fun withSecret(next: Int): Vault {
+    this with {secret => next}
+  }
+
+  readonly fun matchSecret(): Int {
+    this match {
+    | Vault{secret, hits} -> secret + hits
+    }
+  }
+}
+
+// 2. Multi-level inheritance (GrandParent -> Parent -> Child) with protected
+//    fields, methods, consts, static methods, and exact protected overrides.
+mutable base class GrandParent(
+  protected baseVal: Int,
+  mutable protected count: Int,
+) {
+  overridable protected const kFactor: Int = 2;
+
+  overridable protected readonly fun compute(): Int {
+    this.baseVal * static::kFactor + this.count
+  }
+
+  protected static fun tag(): String {
+    "GP"
+  }
+
+  private readonly fun ownSecret(): String {
+    "gp-priv"
+  }
+
+  readonly fun gpOwn(): String {
+    this.ownSecret()
+  }
+}
+
+mutable base class MidParent extends GrandParent {
+  protected const kFactor: Int = 3;
+
+  overridable protected readonly fun compute(): Int {
+    this.baseVal * static::kFactor + this.count
+  }
+
+  protected mutable fun addCount(n: Int): void {
+    this.!count = this.count + n
+  }
+}
+
+mutable class LeafChild extends MidParent {
+  protected readonly fun compute(): Int {
+    this.baseVal * static::kFactor + this.count + 1
+  }
+
+  private readonly fun leafSecret(): String {
+    "leaf-priv"
+  }
+
+  mutable fun runAll(): String {
+    this.addCount(5);
+    c = this.compute();
+    matched = this match {
+    | LeafChild(b, cnt) -> b + cnt
+    };
+    `${static::tag()}:${c}:${matched}:${this.gpOwn()}:${this.leafSecret()}`
+  }
+}
+
+// 3. Generic subclass accessing protected members and `with` on protected field.
+base class GenBase<+T>(protected item: T) {
+  protected fun getItem(): T {
+    this.item
+  }
+}
+
+class GenChild<T>(extra: Int) extends GenBase<T> {
+  fun describe[T: Show](): String {
+    `${this.getItem()}+${this.extra}`
+  }
+
+  fun replaceItem(next: T): GenChild<T> {
+    this with {item => next}
+  }
+}
+
+// 4. Diamond inheritance with protected fields/methods.
+base class DiamondTop(protected topVal: Int) {
+  protected fun readTop(): Int {
+    this.topVal
+  }
+}
+
+base class DiamondLeft extends DiamondTop
+base class DiamondRight extends DiamondTop
+
+class DiamondBottom extends DiamondLeft, DiamondRight {
+  fun sumTop(): Int {
+    this.topVal + this.readTop()
+  }
+}
+
+// 5. Trait with protected & private methods/consts and a trait macro accessing
+//    private & protected fields of the using class.
+trait Measurable {
+  protected const kBias: Int = 100;
+
+  private fun helperScale(n: Int): Int {
+    n * 2
+  }
+
+  protected fun biased(n: Int): Int {
+    this.helperScale(n) + static::kBias
+  }
+
+  macro fun fieldSummary(): String {
+    parts = mutable Vector<String>[];
+    #forEachField (#f, #name) {
+      parts.push(`${#name}=${this.#f}`)
+    };
+    parts.join(",")
+  }
+}
+
+class SecretRecord(private a: Int, protected b: String) uses Measurable {
+  fun report(): String {
+    `${this.biased(this.a)}|${this.fieldSummary()}`
+  }
+}
+
+// 6. Widening constructor visibility: private -> protected -> public, enabling
+//    external construction, `with`, and `!x.field = v` on concrete child.
+base class WidenRoot private (x: Int)
+base class WidenMid protected () extends WidenRoot
+class WidenLeaf(y: Int) extends WidenMid
+
+@exptest
+fun main(): void {
+  // 1. Vault
+  mv = mutable Vault{secret => 7, hits => 0};
+  mv.bump(3);
+  frozenV = Vault{secret => 7, hits => 2};
+  v2 = frozenV.withSecret(20);
+  print_string(
+    `vault:${mv.reveal()},${mv.getHits()},${mv.matchSecret()},${v2.reveal()}`,
+  );
+
+  // 2. Multi-level inheritance
+  leaf = mutable LeafChild(10, 1);
+  print_string(`leaf:${leaf.runAll()}`);
+
+  // 3. Generic subclass
+  gc = GenChild(4, "hi");
+  gc2 = gc.replaceItem("bye");
+  print_string(`gen:${gc.describe()},${gc2.describe()}`);
+
+  // 4. Diamond
+  db = DiamondBottom(9);
+  print_string(`diamond:${db.sumTop()}`);
+
+  // 5. Trait + macro on private/protected fields
+  sr = SecretRecord(6, "ok");
+  print_string(`trait:${sr.report()}`);
+
+  // 6. Constructor widening + with + !obj.field = v
+  w = WidenLeaf(2, 10);
+  !w.x = 25;
+  w2 = w with {y => 30};
+  print_string(`widen:${w.x},${w.y},${w2.x},${w2.y}`)
+}
+
+module end;

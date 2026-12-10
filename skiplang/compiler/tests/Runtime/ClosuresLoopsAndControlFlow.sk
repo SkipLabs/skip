@@ -1,0 +1,170 @@
+// Closures & mutable captures, loops (`loop`/`while`/`do-while`/`for` with
+// `else`, `break <expr>`, `continue`, nested loops, map iteration, tuple
+// destructuring), pipes, method-update shorthand (`=.`), and default/named/
+// mixed parameter evaluation order.
+
+module Runtime_ClosuresLoopsAndControlFlow;
+
+class Acc(n: Int) {
+  fun add(delta: Int): Acc {
+    Acc(this.n + delta)
+  }
+}
+
+// Mixed positional + named parameters with defaults and side-effect logging.
+mutable class MixedLogger(log: mutable Vector<String>) {
+  mutable fun mixedEval(
+    a: Int = {
+      this.log.push("def-a");
+      1
+    },
+  ){
+    b: Int = {
+      this.log.push("def-b");
+      2
+    },
+    c: Int = {
+      this.log.push("def-c");
+      3
+    },
+  }: Int {
+    a * 100 + b * 10 + c
+  }
+}
+
+fun recordArg(log: mutable Vector<String>, tag: String, v: Int): Int {
+  log.push(tag);
+  v
+}
+
+@exptest
+fun main(): void {
+  // 1. Multiple closures sharing a single mutable local
+  shared = 10;
+  inc = (d: Int) -> {
+    !shared = shared + d;
+    shared
+  };
+  dec = (d: Int) -> {
+    !shared = shared - d;
+    shared
+  };
+  get = () -> shared;
+  r1 = inc(5);
+  r2 = dec(3);
+  print_string(`shared:${r1},${r2},${get()}`);
+
+  // 2. Closures created inside a loop capturing per-iteration immutable binding
+  fns = mutable Vector<() -> Int>[];
+  for (i in Range(0, 4)) {
+    captured = i * 10;
+    fns.push(() -> captured + 1)
+  };
+  print_string(`loopclos:${fns.map(f -> f()).join(",")}`);
+
+  // 3. Pipe `|>` and method-update shorthand `=.`
+  mul4: Int -> Int = x -> x * 4;
+  add2: Int -> Int = x -> x + 2;
+  piped = 3 |> mul4 |> add2;
+  acc = Acc(1);
+  !acc=.add(5);
+  !acc=.add(10);
+  print_string(`pipe:${piped},${acc.n}`);
+
+  // 4. `loop`, `while ... else`, `do ... while ... else`, `for ... else`
+  loopVal = {
+    k = 0;
+    loop {
+      !k = k + 1;
+      if (k == 4) break k * 10
+    }
+  };
+  whileBreak = {
+    i = 0;
+    while (i < 10) {
+      if (i == 3) break "hit3";
+      !i = i + 1
+    } else {
+      "normal"
+    }
+  };
+  whileElse = {
+    i = 0;
+    while (i < 3) {
+      !i = i + 1
+    } else {
+      `done:${i}`
+    }
+  };
+  doBreak = {
+    i = 0;
+    do {
+      !i = i + 1;
+      if (i == 2) break i * 100
+    } while (i < 5) else {
+      -1
+    }
+  };
+  doElse = {
+    i = 0;
+    do {
+      !i = i + 1
+    } while (i < 2) else {
+      i + 50
+    }
+  };
+  forBreak = for (x in Array[2, 4, 7, 8]) {
+    if (x % 2 != 0) break x
+  } else {
+    -1
+  };
+  forElse = for (x in Array[2, 4, 6]) {
+    if (x % 2 != 0) break x
+  } else {
+    -1
+  };
+  print_string(
+    `loops:${loopVal}|${whileBreak}|${whileElse}|${doBreak}|${doElse}|${forBreak}|${forElse}`,
+  );
+
+  // 5. `for (k => v in map)`, tuple destructuring `for ((a, b) in pairs)`,
+  //    and nested loop `break`/`continue` scoping
+  m = Map["a" => 1, "b" => 2, "c" => 3];
+  mapParts = mutable Vector<String>[];
+  for (k => v in m) {
+    mapParts.push(`${k}=${v}`)
+  };
+  pairSum = 0;
+  for ((a, b) in Array[(1, 10), (2, 20), (3, 30)]) {
+    !pairSum = pairSum + a * b
+  };
+  nestedSum = 0;
+  for (i in Range(0, 4)) {
+    if (i == 1) continue;
+    for (j in Range(0, 4)) {
+      if (j == 2) break void;
+      !nestedSum = nestedSum + i * 10 + j
+    }
+  };
+  print_string(`for:${mapParts.join(",")}|${pairSum}|${nestedSum}`);
+
+  // 7. Mixed fresh-bind + reassign tuple destructuring and Tuple10
+  rebound = 0;
+  (fresh, !rebound) = (7, 8);
+  t10 = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+  print_string(`tuple:${fresh},${rebound}|${t10.i0}+${t10.i9}`);
+
+  // 6. Mixed parameter evaluation order (source order for args, declaration
+  //    order for omitted defaults) & both call group orders
+  log1 = mutable Vector<String>[];
+  ml1 = mutable MixedLogger(log1);
+  v1 = ml1.mixedEval{c => recordArg(log1, "arg-c", 9)}(
+    recordArg(log1, "arg-a", 4),
+  );
+  log2 = mutable Vector<String>[];
+  ml2 = mutable MixedLogger(log2);
+  v2 = ml2.mixedEval();
+  print_string(`mixed:${v1}:${log1.join(",")}|${v2}:${log2.join(",")}`)
+}
+
+module end;

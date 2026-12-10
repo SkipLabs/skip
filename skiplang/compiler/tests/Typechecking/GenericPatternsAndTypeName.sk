@@ -1,0 +1,120 @@
+// `typeName<T>()` edge cases, generic `is`/`as`/`match`, nested or-patterns,
+// `@`-bindings, guards, constants, tuples, mixed constructors, and `as`
+// throwing `InvalidCast`.
+
+module Typechecking_GenericPatternsAndTypeName;
+
+base class Pet {
+  fun tag(): String;
+}
+class Dog(name: String) extends Pet {
+  fun tag(): String {
+    `dog:${this.name}`
+  }
+}
+class Cat(name: String) extends Pet {
+  fun tag(): String {
+    `cat:${this.name}`
+  }
+}
+
+base class Box<+T> {
+  children =
+  | Full(v: T)
+  | Labeled(v: T){label: String}
+}
+
+value class ValPair(a: Int, b: Int)
+
+const Magic: Int = 42;
+
+fun nameOf<T>(): String {
+  typeName<T>()
+}
+
+fun castGeneric<T>(x: Box<Pet>): String {
+  try {
+    narrowed = x as Box<T> _;
+    `ok:${narrowed is Full<T> _}`
+  } catch {
+  | InvalidCast _ -> "invalid-cast"
+  | _ -> "other-exn"
+  }
+}
+
+fun matchNestedOr(pair: (?Int, Bool)): String {
+  pair match {
+  | (Some(1 | 2), true) -> "small-true"
+  | (Some(Magic), _) -> "magic"
+  | (Some(n), false) if (n > 10) -> `big-false:${n}`
+  | (Some(n), b) -> `other:${n}:${b}`
+  | (None(), true | false) -> "none"
+  }
+}
+
+fun matchMixedAndAt(b: Box<Pet>): String {
+  b match {
+  | whole @ (Full(Dog(name)) | Labeled(Dog(name)){label => "vip"}) ->
+    `dog-vip:${name}:${whole is Full _}`
+  | Labeled(Cat(name)){label} -> `cat-lbl:${name}:${label}`
+  | Full(Cat(name)) -> `cat:${name}`
+  | Labeled(Dog(name)){label} -> `dog-lbl:${name}:${label}`
+  }
+}
+
+@exptest
+fun main(): void {
+  // 1. typeName<T>() across primitives, narrow/wide ints, tuples, generics,
+  //    value classes, base classes, mutable/readonly, and never.
+  names = Array[
+    typeName<Int>(),
+    typeName<Bool>(),
+    typeName<String>(),
+    typeName<Void>(),
+    typeName<Int8>(),
+    typeName<UInt64>(),
+    typeName<Int128>(),
+    typeName<UInt128>(),
+    typeName<(Int, String)>(),
+    typeName<?Int>(),
+    typeName<ValPair>(),
+    typeName<Pet>(),
+    typeName<Box<Dog>>(),
+    nameOf<Array<Int>>(),
+    typeName<mutable Vector<Int>>(),
+    typeName<readonly Vector<Int>>(),
+    typeName<never>(),
+  ];
+  print_string(`names:${names.join("|")}`);
+
+  // 2. Generic `is`/`as` and InvalidCast handling
+  bd: Box<Pet> = Full(Dog("Rex"));
+  bc: Box<Pet> = Labeled(Cat("Whiskers")){label => "home"};
+  print_string(
+    `cast:${castGeneric<Dog>(bd)}|${castGeneric<Cat>(bd)}|${castGeneric<Cat>(
+      bc,
+    )}|${bd is Full<Dog> _}|${bd is Full<Cat> _}`,
+  );
+
+  // 3. Nested or-patterns, constants, guards, tuples
+  print_string(
+    `or:${matchNestedOr((Some(2), true))}|${matchNestedOr(
+      (Some(42), false),
+    )}|${matchNestedOr((Some(20), false))}|${matchNestedOr(
+      (Some(5), false),
+    )}|${matchNestedOr((None(), true))}`,
+  );
+
+  // 4. `@`-binding over or-pattern with mixed constructor
+  b1: Box<Pet> = Full(Dog("A"));
+  b2: Box<Pet> = Labeled(Dog("B")){label => "vip"};
+  b3: Box<Pet> = Labeled(Dog("C")){label => "std"};
+  b4: Box<Pet> = Full(Cat("D"));
+  print_string(
+    `at:${matchMixedAndAt(b1)}|${matchMixedAndAt(b2)}|${matchMixedAndAt(
+      b3,
+    )}|${matchMixedAndAt(b4)}|${matchMixedAndAt(bc)}`,
+  )
+}
+
+module end;

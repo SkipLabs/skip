@@ -1,0 +1,133 @@
+// Narrow & wide integer edge cases: Int8, Int16, Int32, UInt8, UInt16, UInt32,
+// Int, UInt64, Int128, UInt128 — boundaries, checked `::create` overflow,
+// `::truncate` wrapping, conversions, shifts, bitwise ops, signed vs unsigned
+// division/modulo/comparisons, string formatting/parsing, and generic containers.
+
+module Runtime_NarrowAndWideIntegers;
+
+fun expectThrows(f: () -> Int): String {
+  try {
+    `ok:${f()}`
+  } catch {
+  | _ -> "threw"
+  }
+}
+
+fun sumGeneric<I: Integral>(xs: Array<I>): Int {
+  s = 0;
+  for (x in xs) {
+    !s = s + x.toInt()
+  };
+  s
+}
+
+@exptest
+fun main(): void {
+  // 1. Int8 / Int16 / Int32 boundaries, checked create, truncate wrapping
+  i8Min = Int8::min.toInt();
+  i8Max = Int8::max.toInt();
+  i8WrapPos = Int8::truncate(128).toInt();
+  i8WrapNeg = Int8::truncate(-129).toInt();
+  i8OobHi = expectThrows(() -> Int8::create(128).toInt());
+  i8OobLo = expectThrows(() -> Int8::create(-129).toInt());
+
+  i16Min = Int16::min.toInt();
+  i16Max = Int16::max.toInt();
+  i16Wrap = Int16::truncate(32768).toInt();
+  i16Oob = expectThrows(() -> Int16::create(32768).toInt());
+
+  i32Min = Int32::min.toInt();
+  i32Max = Int32::max.toInt();
+  i32Wrap = Int32::truncate(2147483648).toInt();
+  i32Oob = expectThrows(() -> Int32::create(2147483648).toInt());
+  print_string(
+    `signed:${i8Min},${i8Max},${i8WrapPos},${i8WrapNeg},${i8OobHi},${i8OobLo}|${i16Min},${i16Max},${i16Wrap},${i16Oob}|${i32Min},${i32Max},${i32Wrap},${i32Oob}`,
+  );
+
+  // 2. UInt8 / UInt16 / UInt32 boundaries, checked create, truncate wrapping
+  u8Min = UInt8::min.toInt();
+  u8Max = UInt8::max.toInt();
+  u8WrapNeg = UInt8::truncate(-1).toInt();
+  u8WrapPos = UInt8::truncate(256).toInt();
+  u8OobNeg = expectThrows(() -> UInt8::create(-1).toInt());
+  u8OobHi = expectThrows(() -> UInt8::create(256).toInt());
+
+  u16Max = UInt16::max.toInt();
+  u16Wrap = UInt16::truncate(-1).toInt();
+  u16Oob = expectThrows(() -> UInt16::create(65536).toInt());
+
+  u32Max = UInt32::max.toInt();
+  u32Wrap = UInt32::truncate(-1).toInt();
+  u32Oob = expectThrows(() -> UInt32::create(-1).toInt());
+  print_string(
+    `unsigned:${u8Min},${u8Max},${u8WrapNeg},${u8WrapPos},${u8OobNeg},${u8OobHi}|${u16Max},${u16Wrap},${u16Oob}|${u32Max},${u32Wrap},${u32Oob}`,
+  );
+
+  // Generic container & sorting with narrow ints
+  sortedI8 = Array[Int8::create(5), Int8::create(-10), Int8::create(0)].sorted()
+    .map(x -> x.toInt().toString())
+    .join(",");
+  sortedU8 = Array[
+    UInt8::create(200),
+    UInt8::create(5),
+    UInt8::create(255),
+  ].sorted()
+    .map(x -> x.toInt().toString())
+    .join(",");
+  summed = sumGeneric(Array[UInt16::create(100), UInt16::create(65000)]);
+  print_string(`generic:${sortedI8}|${sortedU8}|${summed}`);
+
+  // 3. Int (64-bit) hex/octal literals, shifts, bitwise ops, div-by-zero
+  hexOct = 0xff + 0o755;
+  negShift = (-16).shr(2);
+  logShift = (-1).ushr(60);
+  divZero = expectThrows(() -> 10 / 0);
+  print_string(`i64:${hexOct},${negShift},${logShift},${divZero}`);
+
+  // 4. UInt64 wrapping, high-bit unsigned div/mod/ordering, bitwise, shifts, parsing
+  u64Max = UInt64::max;
+  u64WrapAdd = u64Max + UInt64::one;
+  u64WrapSub = UInt64::zero - UInt64::one;
+  u64Div = u64Max / UInt64::fromInt(2);
+  u64Mod = u64Max % UInt64::fromInt(10);
+  u64Cmp =
+    (u64Max > UInt64::zero) &&
+    (UInt64::truncate(-1) > UInt64::fromInt(1));
+  u64Shift = UInt64::one.shl(63).ushr(60);
+  u64Bits = `${u64Max.clz()},${u64Max.ctz()},${u64Max.popcount()}`;
+  u64ParsedOk =
+    UInt64::fromStringOption("18446744073709551615") == Some(u64Max);
+  u64ParsedOob = UInt64::fromStringOption("18446744073709551616").isNone();
+  u64ParsedNeg = UInt64::fromStringOption("-1").isNone();
+  u64DivZero = expectThrows(() -> (UInt64::one / UInt64::zero).toInt());
+  print_string(
+    `u64:${u64WrapAdd},${u64WrapSub ==
+      u64Max},${u64Div},${u64Mod},${u64Cmp},${u64Shift},${u64Bits},${u64ParsedOk},${u64ParsedOob},${u64ParsedNeg},${u64DivZero}`,
+  );
+
+  // 5. Int128 & UInt128 cross-half carry/borrow, shifts across 64-bit boundary,
+  //    signed vs unsigned div/mod, clz/ctz/popcount, hex formatting
+  one128 = UInt128::one();
+  hiBit = one128.shl(64);
+  crossAdd = UInt128::fromUInt64(u64Max) + one128;
+  crossSub = hiBit - one128;
+  u128ShiftBack = one128.shl(127).ushr(120);
+  u128Div = UInt128::max() / UInt128::fromUInt64(UInt64::fromInt(3));
+  u128Mod = UInt128::max() % UInt128::fromUInt64(UInt64::fromInt(3));
+
+  sNeg = Int128::fromInt(-100);
+  sDiv = sNeg / Int128::fromInt(7);
+  sMod = sNeg % Int128::fromInt(7);
+  sShr = Int128::fromInt(-16).shr(2);
+  sMinNeg = -Int128::min();
+  print_string(
+    `i128:${crossAdd == hiBit},${crossSub ==
+      UInt128::fromUInt64(u64Max)},${u128ShiftBack},${u128Div.hi() ==
+      UInt64::fromInt(
+        6148914691236517205,
+      )},${u128Mod},${sDiv},${sMod},${sShr},${sMinNeg ==
+      Int128::min()},${hiBit.clz()},${hiBit.ctz()},${hiBit.popcount()}`,
+  )
+}
+
+module end;

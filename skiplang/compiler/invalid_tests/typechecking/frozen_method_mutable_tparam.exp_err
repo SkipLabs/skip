@@ -1,0 +1,31 @@
+File "invalid_tests/typechecking/frozen_method_mutable_tparam.sk", line 11, characters 7-14:
+Constraint not satisfied
+ 9 | fun main(): void {
+10 |   h = Holder(mutable Cell(1));
+11 |   _ = h.show()
+   |       ^^^^^^^^
+12 | }
+
+File "invalid_tests/typechecking/frozen_method_mutable_tparam.sk", line 10, characters 14-28:
+The mutable type 'mutable Cell' appeared inside an immutable type.
+ 8 |
+ 9 | fun main(): void {
+10 |   h = Holder(mutable Cell(1));
+   |              ^^^^^^^^^^^^^^^
+11 |   _ = h.show()
+
+File "invalid_tests/typechecking/frozen_method_mutable_tparam.sk", line 4, characters 3-8:
+This type is immutable, and immutable types must be deeply frozen. To make it mutable, preface it with 'mutable', or for generics try removing any 'frozen' constraint.
+2 |
+3 | class Holder<T>(item: T) {
+4 |   frozen fun show(): String {
+  |   ^^^^^^
+5 |     "hi"
+
+File "invalid_tests/typechecking/frozen_method_mutable_tparam.sk", line 10, characters 14-28:
+To keep it immutable, try calling 'freeze' on any expression of this type, or try removing the 'mutable' modifier
+ 8 |
+ 9 | fun main(): void {
+10 |   h = Holder(mutable Cell(1));
+   |              ^^^^^^^^^^^^^^^
+11 |   _ = h.show()

@@ -1,0 +1,175 @@
+// Variance (`+T`/`-T`/invariant, double contravariance, higher-order function
+// variance, trait `inst`), `when` constraints (class & method level, multiple
+// bounds, nested generics, subtyping, `frozen`/`nonNullable`), and `never`
+// edge cases (`Result<T, never>`, covariant override, `e; never`).
+
+module Typechecking_VarianceAndWhenEdgeCases;
+
+base class Animal {
+  fun sound(): String;
+}
+
+class Dog(name: String) extends Animal {
+  fun sound(): String {
+    `woof:${this.name}`
+  }
+}
+
+class Cat(name: String) extends Animal {
+  fun sound(): String {
+    `meow:${this.name}`
+  }
+}
+
+// 1. Covariant, contravariant, and double-contravariant types.
+class Producer<+T>(item: T) {
+  fun get(): T {
+    this.item
+  }
+}
+
+class Sink<-T>(accept: T ~> String) {
+  fun send(x: T): String {
+    this.accept(x)
+  }
+}
+
+// Double contravariance: Sink<Sink<+T>> puts T in covariant position!
+class DoubleContra<+T>(apply: Sink<T> ~> String) {
+  fun feed(s: Sink<T>): String {
+    this.apply(s)
+  }
+}
+
+// Higher-order function variance: ((T ~> Int) ~> String) is covariant in T!
+class HigherOrderCov<+T>(run: (T ~> Int) ~> String) {
+  fun invoke(f: T ~> Int): String {
+    this.run(f)
+  }
+}
+
+// 2. Method-level `when` constraints: multiple bounds, nested generics,
+//    subtyping, `nonNullable`, and `frozen`.
+base class Wrapper<+T>(val: T) {
+  fun describe[T: Animal](): String {
+    this.val.sound()
+  }
+
+  fun showOrdered<U: Orderable & Show>[T: U](other: U): String {
+    `${this.val}:${this.val.compare(other)}`
+  }
+
+  fun nonNullTag[T: nonNullable](): String {
+    "non-null"
+  }
+
+  frozen fun frozenTag(): String {
+    "deeply-frozen"
+  }
+}
+
+class SubWrapper<+T>(extra: Int) extends Wrapper<T> {
+  fun subDescribe[T: Animal](): String {
+    `${this.describe()}+${this.extra}`
+  }
+}
+
+// Trait using `inst` in contravariant position.
+trait Mergeable {
+  fun merge(other: inst): inst;
+}
+
+class Counter(n: Int) uses Mergeable {
+  fun merge(other: Counter): Counter {
+    Counter(this.n + other.n)
+  }
+}
+
+// 3. `never` edge cases: covariant return override, trait/frozen/nonNullable
+//    constraints, generic type arguments, and `e; never` assertion.
+base class MaybeAbort {
+  fun step(): Int;
+}
+
+class AlwaysAbort() extends MaybeAbort {
+  fun step(): never {
+    throw RuntimeError("aborted")
+  }
+}
+
+fun requireTraits<T: Orderable & frozen & nonNullable>(opt: ?T): String {
+  opt match {
+  | Some(_) -> "some"
+  | None() -> "none"
+  }
+}
+
+fun unwrapInfallible(r: Result<Int, never>): Int {
+  r match {
+  | Success(v) -> v
+  | Failure(n) -> n
+  }
+}
+
+fun assertDiverges(flag: Bool): Int {
+  if (flag) {
+    throw RuntimeError("boom");
+    never
+  } else {
+    99
+  }
+}
+
+@exptest
+fun main(): void {
+  // Variance: Dog <: Animal => Producer<Dog> <: Producer<Animal>
+  pd: Producer<Dog> = Producer(Dog("Rex"));
+  pa: Producer<Animal> = pd;
+
+  // Contravariance: Sink<Animal> <: Sink<Dog>
+  sa: Sink<Animal> = Sink(a ~> a.sound());
+  sd: Sink<Dog> = sa;
+
+  // Double contravariance: DoubleContra<Dog> <: DoubleContra<Animal>
+  dcDog: DoubleContra<Dog> = DoubleContra(s ~> s.send(Dog("Max")));
+  dcAni: DoubleContra<Animal> = dcDog;
+
+  // Higher-order covariance: HigherOrderCov<Dog> <: HigherOrderCov<Animal>
+  hoDog: HigherOrderCov<Dog> = HigherOrderCov(f ~> `len=${f(Dog("Bo"))}`);
+  hoAni: HigherOrderCov<Animal> = hoDog;
+
+  // Method-level `when` constraints
+  sw = SubWrapper(3, Dog("Spot"));
+  wUp: Wrapper<Animal> = sw;
+  wInt = SubWrapper(1, 10);
+
+  // Trait `inst`
+  merged = Counter(4).merge(Counter(6));
+
+  // `never`
+  abortMsg = try {
+    m: MaybeAbort = AlwaysAbort();
+    m.step().toString()
+  } catch {
+  | RuntimeError(msg) -> msg
+  | _ -> "other"
+  };
+  okVal = unwrapInfallible(Success(77));
+  neverOpt = requireTraits<never>(None());
+  divVal = assertDiverges(false);
+
+  print_string(
+    `var:${pa.get().sound()}|${sd.send(Dog("Fido"))}|${dcAni.feed(
+      sa,
+    )}|${hoAni.invoke(a ~> a.sound().length())}`,
+  );
+  print_string(
+    `when:${sw.subDescribe()}|${wUp.describe()}|${wInt.showOrdered(
+      20,
+    )}|${wInt.nonNullTag()}|${wInt.frozenTag()}`,
+  );
+  print_string(`inst:${merged.n}`);
+  print_string(`never:${abortMsg}|${okVal}|${neverOpt}|${divVal}`)
+}
+
+module end;
