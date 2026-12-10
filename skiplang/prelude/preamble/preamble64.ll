@@ -45,7 +45,34 @@ define void @SKIP_awaitableThrow(ptr, ptr) {
 
 ; Obstack
 
-declare noalias align 8 ptr @SKIP_Obstack_alloc(i64) allocsize(0)
+@SKIP_obstack_head = external thread_local global ptr
+@SKIP_obstack_end = external thread_local global ptr
+declare noalias align 8 ptr @SKIP_Obstack_alloc_slow(i64) cold allocsize(0)
+
+define linkonce_odr noalias align 8 ptr @SKIP_Obstack_alloc(i64 %size) inlinehint allocsize(0) {
+entry:
+  %sz_m1 = add i64 %size, -1
+  %bad = icmp uge i64 %sz_m1, -8
+  br i1 %bad, label %slow, label %fast_check
+fast_check:
+  %sz7 = add nuw i64 %size, 7
+  %aligned = and i64 %sz7, -8
+  %h = load ptr, ptr @SKIP_obstack_head, align 8
+  %e = load ptr, ptr @SKIP_obstack_end, align 8
+  %hi = ptrtoint ptr %h to i64
+  %ei = ptrtoint ptr %e to i64
+  %rem = sub i64 %ei, %hi
+  %ok = icmp ugt i64 %rem, %aligned
+  br i1 %ok, label %fast, label %slow
+fast:
+  %next = getelementptr inbounds i8, ptr %h, i64 %aligned
+  store ptr %next, ptr @SKIP_obstack_head, align 8
+  ret ptr %h
+slow:
+  %sres = tail call ptr @SKIP_Obstack_alloc_slow(i64 %size)
+  ret ptr %sres
+}
+
 declare noalias align 8 ptr @SKIP_Obstack_calloc(i64) allocsize(0)
 declare noalias align 8 ptr @SKIP_gc_alloc_scan(i64) allocsize(0)
 declare noalias align 8 ptr @SKIP_gc_alloc_noscan(i64) allocsize(0)

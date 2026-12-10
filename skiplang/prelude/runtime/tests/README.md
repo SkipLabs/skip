@@ -364,6 +364,17 @@ clang -std=c2x -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
 /tmp/obstack-pool-native
 ```
 
+# Obstack inline fast path (`obstack_inline_fastpath_native`)
+
+`obstack_inline_fastpath_native.c` compiles `preamble64.ll` with a thin IR
+caller at `-O0` and `-O2` (asserting that `@SKIP_Obstack_alloc` inlines into
+the caller at `-O2`) and links against `obstack.c`. It verifies +8 spare-word
+preservation and 8-byte alignment, strict `rem > aligned` page-boundary
+fallback, large-page and size-overflow routing to `SKIP_Obstack_alloc_slow`,
+and that `sk_obstack_set_gc_hook` clears `SKIP_obstack_head`/`SKIP_obstack_end`
+so GC mode routes every inline allocation through the GC hook with the exact
+unaligned size.
+
 # Wasm standardized exception handling (`wasm_eh` and `wasm_etry_gc`)
 
 `wasm_eh.ll` / `wasm_eh.mjs` verifies LLVM's standardized Wasm EH (`try_table`)

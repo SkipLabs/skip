@@ -160,23 +160,28 @@ static void check_small_alloc_no_spare_word(void) {
   }
 
   SKIP_destroy_Obstack(region);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
 
   // First allocation on an uninitialized obstack (`page == NULL`) must work
   // for both small and large allocations without NULL pointer arithmetic UB or
   // NULL dereference in sk_obstack_attach_page.
-  assert(page == NULL && head == NULL && end == NULL);
+  assert(page == NULL && SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
   char* uninit_small = SKIP_Obstack_alloc(16);
   assert(uninit_small != NULL);
   memset(uninit_small, 0x11, 16);
   SKIP_destroy_Obstack(NULL);
-  assert(live_bytes == 0 && page == NULL && head == NULL && end == NULL);
+  SKIP_Obstack_trim_pool();
+  assert(live_bytes == 0 && page == NULL && SKIP_obstack_head == NULL &&
+         SKIP_obstack_end == NULL);
 
   char* uninit_large = SKIP_Obstack_alloc(PAGE_SIZE + 64);
   assert(uninit_large != NULL);
   memset(uninit_large, 0x22, PAGE_SIZE + 64);
   SKIP_destroy_Obstack(NULL);
-  assert(live_bytes == 0 && page == NULL && head == NULL && end == NULL);
+  SKIP_Obstack_trim_pool();
+  assert(live_bytes == 0 && page == NULL && SKIP_obstack_head == NULL &&
+         SKIP_obstack_end == NULL);
 }
 
 static void check_get_obstack_idx(void) {
@@ -234,6 +239,7 @@ static void check_get_obstack_idx(void) {
 
   sk_free_size(pages, sizeof(sk_cell_t) * count);
   SKIP_destroy_Obstack(region);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
 }
 
@@ -390,6 +396,7 @@ static void check_multipage_copy_and_large_page_cache_invalidation(void) {
   // Destroying outer must free every adopted large page and copied page cleanly
   // (catches double-attach / cycles in the destination obstack page list).
   SKIP_destroy_Obstack(outer);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
   assert(SKIP_Obstack_allocated_bytes() == 0);
 }
@@ -466,6 +473,7 @@ static void check_copy_edge_cases(void) {
          array_vtable);
 
   SKIP_destroy_Obstack(outer);
+  SKIP_Obstack_trim_pool();
   assert(live_bytes == 0);
   assert(SKIP_Obstack_allocated_bytes() == 0);
 }

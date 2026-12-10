@@ -93,6 +93,32 @@ for runtime_test_opt in -O0 -O2; do
     -o "$runtime_test_dir/obstack-pool-native"
   "$runtime_test_dir/obstack-pool-native"
 done
+
+{
+  cat "$runtime_test_sources/../../preamble/preamble64.ll"
+  printf '\ndefine ptr @test_preamble_obstack_alloc(i64 %%n) {\n  %%p = call ptr @SKIP_Obstack_alloc(i64 %%n)\n  ret ptr %%p\n}\n'
+} > "$runtime_test_dir/obstack_inline_caller.ll"
+clang -O2 -S -emit-llvm -Wno-override-module \
+  "$runtime_test_dir/obstack_inline_caller.ll" \
+  -o "$runtime_test_dir/obstack_inline_caller_opt.ll"
+if awk '/^define .*@test_preamble_obstack_alloc\(/ { p = 1 } p; /^}/ { p = 0 }' \
+  "$runtime_test_dir/obstack_inline_caller_opt.ll" | grep -q '@SKIP_Obstack_alloc('; then
+  echo "error: preamble64.ll @SKIP_Obstack_alloc was not inlined at -O2" >&2
+  exit 1
+fi
+for runtime_test_opt in -O0 -O2; do
+  clang "$runtime_test_opt" -Wno-override-module -c \
+    "$runtime_test_dir/obstack_inline_caller.ll" \
+    -o "$runtime_test_dir/obstack_inline_caller.o"
+  clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
+    -ffunction-sections -fdata-sections "$gensym_gc_flag" \
+    -fsanitize=undefined -fsanitize-trap=all \
+    "$runtime_test_sources/obstack_inline_fastpath_native.c" \
+    "$runtime_test_dir/obstack_inline_caller.o" \
+    -o "$runtime_test_dir/obstack-inline-fastpath-native"
+  "$runtime_test_dir/obstack-inline-fastpath-native"
+done
+
 if [ "$(uname -s)" = Darwin ]; then
   lbt_cfg_dir="$runtime_test_sources/../libbacktrace_config/darwin"
   lbt_fmt_src="$runtime_test_sources/../../libbacktrace/macho.c"
