@@ -910,6 +910,60 @@ UI_LOG_FULL=0
 UI_RESIZED=0
 UI_KEY=""
 UI_STTY=""
+UI_UPDATE_BLOB=""
+UI_UPDATE_CHECKED=0
+
+tui_check_update() { # throttled (60s) check for a newer bin/merge-bot.sh on origin/$BASE_BRANCH
+    [ -n "${MERGE_BOT_NO_SELF_UPDATE:-}" ] && return 0
+    local now_s
+    now_s=$(date +%s)
+    if [ $((now_s - UI_UPDATE_CHECKED)) -lt 60 ]; then
+        return 0
+    fi
+    UI_UPDATE_CHECKED=$now_s
+    UI_UPDATE_BLOB=$(self_update_plan 2>/dev/null || true)
+}
+
+tui_reload_self() { # fetches latest script and re-execs TUI cleanly without stopping the daemon
+    local blob srepo script_rel next tmp
+    blob=$(self_update_plan 2>/dev/null || true)
+    if [ -z "$blob" ]; then
+        UI_UPDATE_BLOB=""
+        UI_MSG="Already on latest version"
+        return 1
+    fi
+    srepo=$(self_update_repo 2>/dev/null || true)
+    script_rel=$(self_update_script_rel 2>/dev/null || true)
+    if [ -z "$srepo" ] || [ -z "$script_rel" ]; then
+        UI_MSG="⚠ Cannot locate source repo for reload"
+        return 1
+    fi
+    mkdir -p "$STATE_DIR"
+    next="$STATE_DIR/merge-bot-ui-next.sh"
+    tmp="$STATE_DIR/merge-bot-ui-next.tmp.$$"
+    if ! git -C "$srepo" show "origin/$BASE_BRANCH:$script_rel" >"$tmp" 2>>"$LOG_FILE"; then
+        rm -f "$tmp"
+        UI_MSG="⚠ Failed to fetch updated script (see LOG)"
+        return 1
+    fi
+    if ! bash -n "$tmp" 2>>"$LOG_FILE"; then
+        rm -f "$tmp"
+        UI_MSG="⚠ Updated script failed bash -n; staying on current version"
+        return 1
+    fi
+    mv -f "$tmp" "$next"
+    # Restore terminal state and leave any running daemon untouched across exec.
+    UI_OWNED_BOT_PID=""
+    if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi
+    printf '\033[?25h\033[?1049l'
+    export MERGE_BOT_REFERENCES_DIR="${REFERENCES_DIR:-$srepo/.vibe/skills/merge-bot/references}"
+    export MERGE_BOT_SOURCE_REPO="$srepo"
+    export MERGE_BOT_SOURCE_REL="$script_rel"
+    export MERGE_BOT_UPDATED_BLOB="$blob"
+    export MERGE_BOT_STATE_DIR="$STATE_DIR"
+    export MERGE_BOT_REPO="$REPO"
+    exec bash "$next" ${SELF_ARGS[@]+"${SELF_ARGS[@]}"}
+}
 
 tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen frame
     local d=$1 interval=$2 W H cw
@@ -1000,6 +1054,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    P            Process selected PR once in background (stop bot first)"
             "  Session:"
             "    L            Toggle full-screen LOG view"
+            "    !            Reload TUI with latest version from origin/${BASE_BRANCH}"
             "    d            Detach UI (leave bot running in background)"
             "    q            Quit UI (stops bot if started from this UI)"
             "    ? / h / Esc  Toggle / close this help screen"
@@ -1184,9 +1239,10 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         frame+=("│ $(tui_fit "" "$cw") │")
     done
     # render: assemble full frame into one buffer for flicker-free redraw
-    local out i footer
+    local out i footer upd_badge=""
+    [ -n "$UI_UPDATE_BLOB" ] && upd_badge="  [update: !]"
     footer=" ↑/↓:sel · s:start/stop · l:enqueue · u:unauto · o:open · R:retry-red · L:log · ?:help · q:quit (${interval}s) "
-    printf -v out '\033[H%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now_local // .now // ""' <<<"$d")  [$bot_badge]  v$ver " '┐' "$W")${C_RESET}"
+    printf -v out '\033[H%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now_local // .now // ""' <<<"$d")  [$bot_badge]  v$ver${upd_badge} " '┐' "$W")${C_RESET}"
     for i in "${!frame[@]}"; do
         [ "$i" -ge "$body_h" ] && break
         out+="${frame[$i]}"$'\n'
@@ -1249,11 +1305,12 @@ ui_run_bg() { # $1=label $2...=subcommand + args; runs in background when bot is
     return 0
 }
 
-tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw
+tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 4=reload
     local key=$1 pid pr
     case "$key" in
         q) return 1 ;;
         d) return 2 ;;
+        '!') return 4 ;;
         '?' | h)
             UI_HELP=$((1 - UI_HELP))
             UI_LOG_FULL=0
@@ -1431,6 +1488,7 @@ cmd_ui() { # [--start] [interval]
             if [ -z "$d" ] || ! jq -e 'type == "object"' <<<"$d" >/dev/null 2>&1; then
                 d='{"error":"board_data returned invalid JSON"}'
             fi
+            tui_check_update || true
         fi
         skip_fetch=0
         UI_RESIZED=0
@@ -1463,6 +1521,9 @@ cmd_ui() { # [--start] [interval]
                 break
                 ;;
             3) skip_fetch=1 ;;
+            4)
+                tui_reload_self || skip_fetch=1
+                ;;
         esac
     done
 }
@@ -3266,7 +3327,12 @@ EOF
         "$(grep -c 'LOG (last: 12s ago' <<<"$td_log_out")/$(grep -c 'QUEUE (' <<<"$td_log_out")/$(grep -c 'line-b' <<<"$td_log_out")"
     td_rc=0; tui_dispatch_key "ESC" || td_rc=$?
     check "tui_dispatch_key ESC: closes full-screen LOG (rc=3)" "0/3" "$UI_LOG_FULL/$td_rc"
-    UI_SEL_IDX=0 UI_SEL_PR="" UI_ROW_COUNT=0 UI_MSG="" UI_HELP=0 UI_LOG_FULL=0
+    td_rc=0; tui_dispatch_key "!" || td_rc=$?
+    check "tui_dispatch_key !: signals reload (rc=4)" "4" "$td_rc"
+    UI_UPDATE_BLOB="deadbeef"
+    td_log_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","now_local":"14:32:05","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: shows update badge in header when UI_UPDATE_BLOB is set" "1" "$(grep -c '\[update: !\]' <<<"$td_log_out")"
+    UI_SEL_IDX=0 UI_SEL_PR="" UI_ROW_COUNT=0 UI_MSG="" UI_HELP=0 UI_LOG_FULL=0 UI_UPDATE_BLOB=""
 
     # bot_pid: empty with no lock, empty with stale lock, returns pid when alive
     local bpdir saved_bp_sd
