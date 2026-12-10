@@ -100,7 +100,7 @@ export default defineConfig({
 
   /* Run your local dev server before starting the tests */
   webServer: {
-    command: "npx http-server ./ -p 8100",
+    command: "node ./dist/static-server.js 8100",
     port: 8100,
     reuseExistingServer: true,
   },
