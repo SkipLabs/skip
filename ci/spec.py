@@ -623,7 +623,8 @@ NAMED_PIPELINES = {
                     ".buildkite-artifacts/docker-meta/amd64.json"
                 ],
                 "command": (
-                    "git submodule update --init --recursive --depth=1\n"
+                    "git submodule update --init --depth=1 "
+                    "skiplang/compiler/bootstrap skiplang/prelude/libbacktrace\n"
                     "DOCKER_CONFIG=$(mktemp -d)\n"
                     "export DOCKER_CONFIG\n"
                     "trap 'docker logout >/dev/null 2>&1 || true; rm -rf \"$DOCKER_CONFIG\"' EXIT\n"
@@ -648,7 +649,8 @@ NAMED_PIPELINES = {
                     ".buildkite-artifacts/docker-meta/arm64.json"
                 ],
                 "command": (
-                    "git submodule update --init --recursive --depth=1\n"
+                    "git submodule update --init --depth=1 "
+                    "skiplang/compiler/bootstrap skiplang/prelude/libbacktrace\n"
                     "DOCKER_CONFIG=$(mktemp -d)\n"
                     "export DOCKER_CONFIG\n"
                     "trap 'docker logout >/dev/null 2>&1 || true; rm -rf \"$DOCKER_CONFIG\"' EXIT\n"
