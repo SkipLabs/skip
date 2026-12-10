@@ -354,7 +354,591 @@ class SetMetaClass<T: Hashable & Equality, C: MetaClass<T>>(
   }
 }
 
+extension class Void {
+  const meta: VoidMetaClass = VoidMetaClass();
+}
+
+class VoidMetaClass()
+  extends MetaClass<Void>
+  uses Serialization.Serializer<Void> {
+  fun description(): String {
+    `Void`
+  }
+
+  fun serialize(_value: Void, writer: mutable Serialization.Writer): void {
+    writer.writeVoid()
+  }
+
+  fun deserialize(reader: mutable Serialization.Reader): Void {
+    reader.readVoid()
+  }
+}
+
+extension class Char {
+  const meta: CharMetaClass = CharMetaClass();
+}
+
+class CharMetaClass()
+  extends MetaClass<Char>
+  uses Serialization.Serializer<Char> {
+  fun description(): String {
+    `Char`
+  }
+
+  fun serialize(value: Char, writer: mutable Serialization.Writer): void {
+    writer.writeString(value.toString())
+  }
+
+  fun deserialize(reader: mutable Serialization.Reader): Char {
+    s = reader.readString();
+    chars = s.chars();
+    if (chars.size() != 1) {
+      throw Serialization.InvalidValueError(
+        "Char",
+        `expected 1-character string, got length ${chars.size()}`,
+      )
+    };
+    chars[0]
+  }
+}
+
+extension class Int8 {
+  const meta: Int8MetaClass = Int8MetaClass();
+}
+
+class Int8MetaClass()
+  extends MetaClass<Int8>
+  uses Serialization.Serializer<Int8> {
+  fun description(): String {
+    `Int8`
+  }
+
+  fun serialize(value: Int8, writer: mutable Serialization.Writer): void {
+    writer.writeInt(value.toInt())
+  }
+
+  fun deserialize(reader: mutable Serialization.Reader): Int8 {
+    n = reader.readInt();
+    if (n < Int8::min.toInt() || n > Int8::max.toInt()) {
+      throw Serialization.InvalidValueError("Int8", `${n} out of range`)
+    };
+    Int8::truncate(n)
+  }
+}
+
+extension class Int16 {
+  const meta: Int16MetaClass = Int16MetaClass();
+}
+
+class Int16MetaClass()
+  extends MetaClass<Int16>
+  uses Serialization.Serializer<Int16> {
+  fun description(): String {
+    `Int16`
+  }
+
+  fun serialize(value: Int16, writer: mutable Serialization.Writer): void {
+    writer.writeInt(value.toInt())
+  }
+
+  fun deserialize(reader: mutable Serialization.Reader): Int16 {
+    n = reader.readInt();
+    if (n < Int16::min.toInt() || n > Int16::max.toInt()) {
+      throw Serialization.InvalidValueError("Int16", `${n} out of range`)
+    };
+    Int16::truncate(n)
+  }
+}
+
+extension class Int32 {
+  const meta: Int32MetaClass = Int32MetaClass();
+}
+
+class Int32MetaClass()
+  extends MetaClass<Int32>
+  uses Serialization.Serializer<Int32> {
+  fun description(): String {
+    `Int32`
+  }
+
+  fun serialize(value: Int32, writer: mutable Serialization.Writer): void {
+    writer.writeInt(value.toInt())
+  }
+
+  fun deserialize(reader: mutable Serialization.Reader): Int32 {
+    n = reader.readInt();
+    if (n < Int32::min.toInt() || n > Int32::max.toInt()) {
+      throw Serialization.InvalidValueError("Int32", `${n} out of range`)
+    };
+    Int32::truncate(n)
+  }
+}
+
+extension class UInt8 {
+  const meta: UInt8MetaClass = UInt8MetaClass();
+}
+
+class UInt8MetaClass()
+  extends MetaClass<UInt8>
+  uses Serialization.Serializer<UInt8> {
+  fun description(): String {
+    `UInt8`
+  }
+
+  fun serialize(value: UInt8, writer: mutable Serialization.Writer): void {
+    writer.writeInt(value.toInt())
+  }
+
+  fun deserialize(reader: mutable Serialization.Reader): UInt8 {
+    n = reader.readInt();
+    if (n < 0 || n > UInt8::max.toInt()) {
+      throw Serialization.InvalidValueError("UInt8", `${n} out of range`)
+    };
+    UInt8::truncate(n)
+  }
+}
+
+extension class UInt16 {
+  const meta: UInt16MetaClass = UInt16MetaClass();
+}
+
+class UInt16MetaClass()
+  extends MetaClass<UInt16>
+  uses Serialization.Serializer<UInt16> {
+  fun description(): String {
+    `UInt16`
+  }
+
+  fun serialize(value: UInt16, writer: mutable Serialization.Writer): void {
+    writer.writeInt(value.toInt())
+  }
+
+  fun deserialize(reader: mutable Serialization.Reader): UInt16 {
+    n = reader.readInt();
+    if (n < 0 || n > UInt16::max.toInt()) {
+      throw Serialization.InvalidValueError("UInt16", `${n} out of range`)
+    };
+    UInt16::truncate(n)
+  }
+}
+
+extension class UInt32 {
+  const meta: UInt32MetaClass = UInt32MetaClass();
+}
+
+class UInt32MetaClass()
+  extends MetaClass<UInt32>
+  uses Serialization.Serializer<UInt32> {
+  fun description(): String {
+    `UInt32`
+  }
+
+  fun serialize(value: UInt32, writer: mutable Serialization.Writer): void {
+    writer.writeInt(value.toInt())
+  }
+
+  fun deserialize(reader: mutable Serialization.Reader): UInt32 {
+    n = reader.readInt();
+    if (n < 0 || n > UInt32::max.toInt()) {
+      throw Serialization.InvalidValueError("UInt32", `${n} out of range`)
+    };
+    UInt32::truncate(n)
+  }
+}
+
+extension class UInt64 {
+  const meta: UInt64MetaClass = UInt64MetaClass();
+}
+
+class UInt64MetaClass()
+  extends MetaClass<UInt64>
+  uses Serialization.Serializer<UInt64> {
+  fun description(): String {
+    `UInt64`
+  }
+
+  fun serialize(value: UInt64, writer: mutable Serialization.Writer): void {
+    writer.writeString(value.toString())
+  }
+
+  fun deserialize(reader: mutable Serialization.Reader): UInt64 {
+    s = reader.readString();
+    UInt64::fromStringOption(s) match {
+    | Some(v) -> v
+    | None() -> throw Serialization.InvalidValueError("UInt64", `'${s}'`)
+    }
+  }
+}
+
+extension class Box {
+  static fun meta<U, C: MetaClass<U>>(itemClass: C): BoxMetaClass<U, C> {
+    BoxMetaClass(itemClass)
+  }
+}
+
+class BoxMetaClass<T, C: MetaClass<T>>(
+  itemClass: C,
+)
+  extends MetaClass<Box<T>>
+  uses Serialization.Serializer<Box<T>>[C: Serialization.Serializer<T>] {
+  fun description(): String {
+    `Box<${this.itemClass.description()}>`
+  }
+
+  fun serialize[C: Serialization.Serializer<T>](
+    value: Box<T>,
+    writer: mutable Serialization.Writer,
+  ): void {
+    this.itemClass.serialize(value.value, writer)
+  }
+
+  fun deserialize[C: Serialization.Serializer<T>](
+    reader: mutable Serialization.Reader,
+  ): Box<T> {
+    Box(this.itemClass.deserialize(reader))
+  }
+}
+
+extension base class Result {
+  static fun meta<T, Ct: MetaClass<T>, E, Ce: MetaClass<E>>(
+    okClass: Ct,
+    errClass: Ce,
+  ): ResultMetaClass<T, Ct, E, Ce> {
+    ResultMetaClass(okClass, errClass)
+  }
+}
+
+class ResultMetaClass<T, Ct: MetaClass<T>, E, Ce: MetaClass<E>>(
+  okClass: Ct,
+  errClass: Ce,
+)
+  extends MetaClass<Result<T, E>>
+  uses
+    Serialization.Serializer<Result<T, E>>[
+      Ct: Serialization.Serializer<T>,
+      Ce: Serialization.Serializer<E>,
+    ],
+   {
+  fun description(): String {
+    `Result<${this.okClass.description()}, ${this.errClass.description()}>`
+  }
+
+  fun serialize[
+    Ct: Serialization.Serializer<T>,
+    Ce: Serialization.Serializer<E>,
+  ](
+    value: Result<T, E>,
+    writer: mutable Serialization.Writer,
+  ): void {
+    value match {
+    | Success(v) -> writer.writeVariant("Success", v, this.okClass)
+    | Failure(e) -> writer.writeVariant("Failure", e, this.errClass)
+    }
+  }
+
+  fun deserialize[
+    Ct: Serialization.Serializer<T>,
+    Ce: Serialization.Serializer<E>,
+  ](
+    reader: mutable Serialization.Reader,
+  ): Result<T, E> {
+    (tag, valueReader, end) = reader.readVariant();
+    res = tag match {
+    | "Success" -> Success(this.okClass.deserialize(valueReader))
+    | "Failure" -> Failure(this.errClass.deserialize(valueReader))
+    | _ -> throw Serialization.NotChildClassError("Result", tag)
+    };
+    end();
+    res
+  }
+}
+
 module Serialization;
+
+// Encodes Array<UInt8> as a compact Base64 string.
+class BytesSerializer()
+  extends MetaClass<Array<UInt8>>
+  uses Serialization.Serializer<Array<UInt8>> {
+  fun description(): String {
+    `Bytes`
+  }
+
+  fun serialize(value: Array<UInt8>, writer: mutable Writer): void {
+    writer.writeString(Base64.encodeBytes(value))
+  }
+
+  fun deserialize(reader: mutable Reader): Array<UInt8> {
+    encoded = reader.readString();
+    try {
+      Base64.decode(encoded)
+    } catch {
+    | exn -> throw InvalidValueError("Bytes", exn.getMessage())
+    }
+  }
+}
+
+class Tuple2Serializer<T0, S0: Serializer<T0>, T1, S1: Serializer<T1>>(
+  s0: S0,
+  s1: S1,
+) extends MetaClass<(T0, T1)> uses Serializer<(T0, T1)> {
+  fun description(): String {
+    `(${typeName<T0>()}, ${typeName<T1>()})`
+  }
+
+  fun serialize(value: (T0, T1), writer: mutable Writer): void {
+    tup = writer.writeTuple(2);
+    tup.writeValue(value.i0, this.s0);
+    tup.writeValue(value.i1, this.s1);
+    tup.end()
+  }
+
+  fun deserialize(reader: mutable Reader): (T0, T1) {
+    tup = reader.readTuple(2);
+    v0 = tup.readValue(this.s0);
+    v1 = tup.readValue(this.s1);
+    tup.end();
+    (v0, v1)
+  }
+}
+
+class Tuple3Serializer<
+  T0,
+  S0: Serializer<T0>,
+  T1,
+  S1: Serializer<T1>,
+  T2,
+  S2: Serializer<T2>,
+>(
+  s0: S0,
+  s1: S1,
+  s2: S2,
+) extends MetaClass<(T0, T1, T2)> uses Serializer<(T0, T1, T2)> {
+  fun description(): String {
+    `(${typeName<T0>()}, ${typeName<T1>()}, ${typeName<T2>()})`
+  }
+
+  fun serialize(value: (T0, T1, T2), writer: mutable Writer): void {
+    tup = writer.writeTuple(3);
+    tup.writeValue(value.i0, this.s0);
+    tup.writeValue(value.i1, this.s1);
+    tup.writeValue(value.i2, this.s2);
+    tup.end()
+  }
+
+  fun deserialize(reader: mutable Reader): (T0, T1, T2) {
+    tup = reader.readTuple(3);
+    v0 = tup.readValue(this.s0);
+    v1 = tup.readValue(this.s1);
+    v2 = tup.readValue(this.s2);
+    tup.end();
+    (v0, v1, v2)
+  }
+}
+
+fun readRecord0(reader: mutable Reader){recordName: String = "Record"}: void {
+  record = reader.readRecord(Array[]);
+  record.readKey() match {
+  | None() -> void
+  | Some(k) -> throw FieldNotInClassError(k, Array[])
+  };
+  record.end()
+}
+
+fun readRecord1<T0, S0: Serializer<T0>>(
+  reader: mutable Reader,
+  f0: (String, S0),
+){
+  recordName: String = "Record",
+}: T0 {
+  fieldNames = Array[f0.i0];
+  record = reader.readRecord(fieldNames);
+  v0: ?T0 = None();
+  loop {
+    record.readKey() match {
+    | None() -> break void
+    | Some(k) if (k == f0.i0) ->
+      if (v0.isSome()) {
+        throw InvalidValueError(recordName, `duplicate field '${k}'`)
+      };
+      !v0 = Some(record.readValue(f0.i1))
+    | Some(k) -> throw FieldNotInClassError(k, fieldNames)
+    }
+  };
+  record.end();
+  v0 match {
+  | Some(x) -> x
+  | None() -> throw RecordMissingFieldError(recordName, f0.i0)
+  }
+}
+
+fun readRecord2<T0, S0: Serializer<T0>, T1, S1: Serializer<T1>>(
+  reader: mutable Reader,
+  f0: (String, S0),
+  f1: (String, S1),
+){
+  recordName: String = "Record",
+}: (T0, T1) {
+  fieldNames = Array[f0.i0, f1.i0];
+  record = reader.readRecord(fieldNames);
+  v0: ?T0 = None();
+  v1: ?T1 = None();
+  loop {
+    record.readKey() match {
+    | None() -> break void
+    | Some(k) if (k == f0.i0) ->
+      if (v0.isSome()) {
+        throw InvalidValueError(recordName, `duplicate field '${k}'`)
+      };
+      !v0 = Some(record.readValue(f0.i1))
+    | Some(k) if (k == f1.i0) ->
+      if (v1.isSome()) {
+        throw InvalidValueError(recordName, `duplicate field '${k}'`)
+      };
+      !v1 = Some(record.readValue(f1.i1))
+    | Some(k) -> throw FieldNotInClassError(k, fieldNames)
+    }
+  };
+  record.end();
+  (
+    v0 match {
+    | Some(x) -> x
+    | None() -> throw RecordMissingFieldError(recordName, f0.i0)
+    },
+    v1 match {
+    | Some(x) -> x
+    | None() -> throw RecordMissingFieldError(recordName, f1.i0)
+    },
+  )
+}
+
+fun readRecord3<
+  T0,
+  S0: Serializer<T0>,
+  T1,
+  S1: Serializer<T1>,
+  T2,
+  S2: Serializer<T2>,
+>(
+  reader: mutable Reader,
+  f0: (String, S0),
+  f1: (String, S1),
+  f2: (String, S2),
+){
+  recordName: String = "Record",
+}: (T0, T1, T2) {
+  fieldNames = Array[f0.i0, f1.i0, f2.i0];
+  record = reader.readRecord(fieldNames);
+  v0: ?T0 = None();
+  v1: ?T1 = None();
+  v2: ?T2 = None();
+  loop {
+    record.readKey() match {
+    | None() -> break void
+    | Some(k) if (k == f0.i0) ->
+      if (v0.isSome()) {
+        throw InvalidValueError(recordName, `duplicate field '${k}'`)
+      };
+      !v0 = Some(record.readValue(f0.i1))
+    | Some(k) if (k == f1.i0) ->
+      if (v1.isSome()) {
+        throw InvalidValueError(recordName, `duplicate field '${k}'`)
+      };
+      !v1 = Some(record.readValue(f1.i1))
+    | Some(k) if (k == f2.i0) ->
+      if (v2.isSome()) {
+        throw InvalidValueError(recordName, `duplicate field '${k}'`)
+      };
+      !v2 = Some(record.readValue(f2.i1))
+    | Some(k) -> throw FieldNotInClassError(k, fieldNames)
+    }
+  };
+  record.end();
+  (
+    v0 match {
+    | Some(x) -> x
+    | None() -> throw RecordMissingFieldError(recordName, f0.i0)
+    },
+    v1 match {
+    | Some(x) -> x
+    | None() -> throw RecordMissingFieldError(recordName, f1.i0)
+    },
+    v2 match {
+    | Some(x) -> x
+    | None() -> throw RecordMissingFieldError(recordName, f2.i0)
+    },
+  )
+}
+
+fun readRecord4<
+  T0,
+  S0: Serializer<T0>,
+  T1,
+  S1: Serializer<T1>,
+  T2,
+  S2: Serializer<T2>,
+  T3,
+  S3: Serializer<T3>,
+>(
+  reader: mutable Reader,
+  f0: (String, S0),
+  f1: (String, S1),
+  f2: (String, S2),
+  f3: (String, S3),
+){
+  recordName: String = "Record",
+}: (T0, T1, T2, T3) {
+  fieldNames = Array[f0.i0, f1.i0, f2.i0, f3.i0];
+  record = reader.readRecord(fieldNames);
+  v0: ?T0 = None();
+  v1: ?T1 = None();
+  v2: ?T2 = None();
+  v3: ?T3 = None();
+  loop {
+    record.readKey() match {
+    | None() -> break void
+    | Some(k) if (k == f0.i0) ->
+      if (v0.isSome()) {
+        throw InvalidValueError(recordName, `duplicate field '${k}'`)
+      };
+      !v0 = Some(record.readValue(f0.i1))
+    | Some(k) if (k == f1.i0) ->
+      if (v1.isSome()) {
+        throw InvalidValueError(recordName, `duplicate field '${k}'`)
+      };
+      !v1 = Some(record.readValue(f1.i1))
+    | Some(k) if (k == f2.i0) ->
+      if (v2.isSome()) {
+        throw InvalidValueError(recordName, `duplicate field '${k}'`)
+      };
+      !v2 = Some(record.readValue(f2.i1))
+    | Some(k) if (k == f3.i0) ->
+      if (v3.isSome()) {
+        throw InvalidValueError(recordName, `duplicate field '${k}'`)
+      };
+      !v3 = Some(record.readValue(f3.i1))
+    | Some(k) -> throw FieldNotInClassError(k, fieldNames)
+    }
+  };
+  record.end();
+  (
+    v0 match {
+    | Some(x) -> x
+    | None() -> throw RecordMissingFieldError(recordName, f0.i0)
+    },
+    v1 match {
+    | Some(x) -> x
+    | None() -> throw RecordMissingFieldError(recordName, f1.i0)
+    },
+    v2 match {
+    | Some(x) -> x
+    | None() -> throw RecordMissingFieldError(recordName, f2.i0)
+    },
+    v3 match {
+    | Some(x) -> x
+    | None() -> throw RecordMissingFieldError(recordName, f3.i0)
+    },
+  )
+}
 
 // Example of deserializing an object
 mutable class TestRecord{str: String, int: Int, opt: Bool} uses Show, Equality {

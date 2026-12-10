@@ -166,7 +166,8 @@ private mutable base class DefaultReader(
   }
 
   overridable mutable fun readVoid(): void {
-    throw Serialization.NotImplementedError(`readVoid()`)
+    eatWhitespace(this.iter);
+    eatString(this.iter, "null")
   }
 
   overridable mutable fun readOption<T, S: Serialization.Serializer<T>>(
@@ -433,7 +434,7 @@ private mutable base class DefaultWriter(
   }
 
   overridable mutable fun writeVoid(): void {
-    throw Serialization.NotImplementedError(`writeVoid()`)
+    this.jsonFormatter.writeRaw("null")
   }
 
   overridable mutable fun writeOption<T, S: Serialization.Serializer<T>>(
