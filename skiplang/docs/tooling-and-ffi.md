@@ -14,7 +14,7 @@ Companion docs:
 
 - **`SKARGO_BIN` leakage in dev tests**: `skargo test` sets `SKARGO_BIN=test`. When a test spawns another merged dev binary (`skc`, `skargo`, etc.), always override `SKARGO_BIN=<binary_name>` in the child env or the child will run its own test harness.
 - **No concurrent `skargo` on the same `--target-dir`**: per-unit `state.db` files will race. Use distinct `--target-dir` paths for parallel invocations.
-- **Every `@cpp_extern` / `@cpp_runtime` requires an allocation annotation** (`@no_alloc`, `@may_alloc`, or `@alloc("none"|"bounded"|"unbounded")`). `@intrinsic` must **not** carry one; non-native bodied functions cannot carry `@no_alloc`/`@may_alloc`/`@no_throw`/`@no_return`.
+- **Every `@cpp_extern` / `@cpp_runtime` requires an allocation annotation** (`@no_alloc`, `@may_alloc`, or `@alloc("none"|"bounded"|"unbounded")`). `@intrinsic` must **not** carry one; non-native bodied functions cannot carry `@no_alloc`/`@may_alloc`/`@no_throw`.
 - **Wasm32 `Bool` ABI trap**: C functions returning `uint32_t` must be declared `: Int32` in Skip (never `: Bool`, which emits `i1` and links as a trapping `bitcast_invalid` stub on `wasm32`). Wrap with an `@always_inline` helper returning `raw(...) != 0`.
 - **Wasm32 struct-return (`sret`) ABI trap**: never return a multi-field `value class` or tuple across a `@cpp_extern`, `@cpp_runtime`, or `@export` boundary. `skc` emits a multi-value LLVM aggregate return (`{ ptr, ptr }`), whereas Clang on `wasm32` lowers C struct returns to an `sret` out-parameter (`void (ptr sret(...), ...)`), silently disagreeing on the calling convention. Use a heap-allocated `class` (passed/returned as a single `ptr`) or explicit out-parameters instead.
 - **Wasm32 value-class erasure**: never pass value-class arguments (`void`, `Int`, `Bool`) to a generic pointer-signature `@cpp_extern` (like `SKIP_physEq(char*, char*)`); use an `@intrinsic` instead.
@@ -150,7 +150,7 @@ skfmt --assume-filename foo.sk < foo.sk  # stdin -> stdout
 | `@no_alloc` / `@alloc("none")` | `@cpp_extern`/`@cpp_runtime` | Promises zero Skip heap allocation. |
 | `@alloc("bounded")` | `@cpp_extern`/`@cpp_runtime` | Promises bounded Skip allocation. |
 | `@may_alloc` / `@alloc("unbounded")` | `@cpp_extern`/`@cpp_runtime` | Promises arbitrary Skip allocation. |
-| `@no_throw`, `@no_return` | `@cpp_extern`/`@cpp_runtime` | Optional exception / non-returning contracts. |
+| `@no_throw` | `@cpp_extern`/`@cpp_runtime` | Optional exception contract (use return type `: never` for non-returning natives). |
 | `@export("NAME")` | `fun` | Exports symbol `"NAME"` on **both** native and wasm32. |
 | `@cpp_export("NAME")` | `fun` or final rootless `class` | **Native only**: exports function `"NAME"`, or pins field layout in declaration order on a final rootless `class`. |
 | `@wasm_export("NAME")` | `fun` | **Wasm only**: exports `"NAME"` from `.wasm`. |

@@ -155,7 +155,7 @@ fun topKeys(m: Map<String, Int>, minCount: Int): Array<String> {
 
 ### Global Functions (`System.sk`, `Debug.sk`, `Util.sk`)
 
-- **Assertions & exits**: `invariant(cond, msg = "assert")`, `invariant_violation(msg)`, `assert(cond)`, `exit(code)`, `skipExit(code)` (`@no_return`).
+- **Assertions & exits**: `invariant(cond, msg = "assert")`, `invariant_violation(msg): never`, `assert(cond)`, `exit(code): never`, `skipExit(code): never`.
 - **Stdout / stderr / stdin**: `print_string(v)` (appends `\n`), `print_raw(s)`, `print_newline()`, `print_error(s)` (appends `\n`), `print_error_ln(v)` (appends `\n`), `print_error_raw(s)`, `flushStdout()`, `read_line(): ?String`, `read_to_end(): String`.
 - **Debug**: `debug(x)`, `debug_json(x)`, `inspect(x): Inspect`, `print_stack_trace()`.
 - **Utilities**: `min(a, b)`, `max(a, b)`, `id(x)`, `ignore(x)`, `intern(x)`, `localGC()`.
