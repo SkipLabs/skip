@@ -1,5 +1,6 @@
 """IR invariants and native runtime execution for multi-value `value class` FFI returns."""
 
+import concurrent.futures
 import os
 from pathlib import Path
 import re
@@ -829,6 +830,132 @@ class FfiValueClassReturnTests(unittest.TestCase):
             ["--no-incremental-backend", "-O2"],
             expect_bounded=False,
         )
+
+    def test_rejects_named_value_class_at_ffi_boundaries(self):
+        compiler = os.environ["SKC_FUNCTION_TEST_COMPILER"]
+        rejected = {
+            "cpp_export_ret": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                '@cpp_export("f") fun f(): NamedPair '
+                "{ NamedPair{z => 1, a => Int8::truncate(2)} }\n"
+                "fun main(): void { void }\n"
+            ),
+            "cpp_export_param": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                '@cpp_export("f") fun f(x: NamedPair): Int { x.z }\n'
+                "fun main(): void { void }\n"
+            ),
+            "cpp_extern_ret": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                '@cpp_extern("f") @no_alloc native fun f(): NamedPair;\n'
+                "fun main(): void { void }\n"
+            ),
+            "cpp_extern_param": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                '@cpp_extern("f") @no_alloc native fun f(x: NamedPair): Int;\n'
+                "fun main(): void { void }\n"
+            ),
+            "nested_in_positional": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                "value class Outer(x: Int, inner: NamedPair)\n"
+                '@cpp_export("f") fun f(): Outer '
+                "{ Outer(1, NamedPair{z => 1, a => Int8::truncate(2)}) }\n"
+                "fun main(): void { void }\n"
+            ),
+            "nested_in_tuple": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                '@cpp_export("f") fun f(): (Int, NamedPair) '
+                "{ (1, NamedPair{z => 1, a => Int8::truncate(2)}) }\n"
+                "fun main(): void { void }\n"
+            ),
+            "nested_in_option": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                '@cpp_export("f") fun f(): ?NamedPair { None() }\n'
+                "fun main(): void { void }\n"
+            ),
+            "nested_in_generic_value_class": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                "value class Wrap<T>(v: T)\n"
+                '@cpp_export("f") fun f(): Wrap<NamedPair> '
+                "{ Wrap(NamedPair{z => 1, a => Int8::truncate(2)}) }\n"
+                "fun main(): void { void }\n"
+            ),
+            "via_type_alias": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                "type Alias = NamedPair;\n"
+                '@cpp_export("f") fun f(): Alias '
+                "{ NamedPair{z => 1, a => Int8::truncate(2)} }\n"
+                "fun main(): void { void }\n"
+            ),
+            "cpp_export_value_class_decl": (
+                "@cpp_export\n"
+                "value class NamedPair{z: Int, a: Int8}\n"
+                "fun main(): void { void }\n"
+            ),
+            "cpp_export_class_field": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                "@cpp_export\n"
+                "class CStruct(p: NamedPair)\n"
+                "fun main(): void { void }\n"
+            ),
+            "cpp_export_method_receiver": (
+                "value class NamedPair{z: Int, a: Int8} {\n"
+                '  @cpp_export("m") fun m(): Int { this.z }\n'
+                "}\n"
+                "fun main(): void { void }\n"
+            ),
+            "wasm_export_ret": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                '@wasm_export("f") fun f(): NamedPair '
+                "{ NamedPair{z => 1, a => Int8::truncate(2)} }\n"
+                "fun main(): void { void }\n"
+            ),
+            "export_ret": (
+                "value class NamedPair{z: Int, a: Int8}\n"
+                '@export("f") fun f(): NamedPair '
+                "{ NamedPair{z => 1, a => Int8::truncate(2)} }\n"
+                "fun main(): void { void }\n"
+            ),
+        }
+
+        def check_rejected(item):
+            name, src = item
+            path = self.root / f"reject_{name}.sk"
+            path.write_text(src)
+            res = subprocess.run(
+                [compiler, "--check", str(path)],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            return name, res
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(check_rejected, rejected.items()))
+        for name, res in results:
+            self.assertNotEqual(
+                res.returncode,
+                0,
+                f"Expected rejection for {name}, but skc --check succeeded",
+            )
+            self.assertIn(
+                "named fields",
+                res.stderr,
+                f"Unexpected error for {name}:\n{res.stderr}",
+            )
+
+        # Heap classes wrapping an internal named value class remain opaque
+        # pointers across FFI and are still allowed.
+        ok_path = self.root / "allow_opaque_heap.sk"
+        ok_path.write_text(
+            "value class NamedInternal{z: Int, a: Int8}\n"
+            "class HeapBox(n: NamedInternal, extra: Int)\n"
+            "value class PosPair(a: Int, b: HeapBox)\n"
+            '@cpp_export("f") fun f(p: PosPair): PosPair { p }\n'
+            '@cpp_export("g") fun g(h: HeapBox): HeapBox { h }\n'
+            "fun main(): void { void }\n"
+        )
+        self.run_skc("--check", str(ok_path))
 
 
 if __name__ == "__main__":
