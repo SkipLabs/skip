@@ -447,6 +447,21 @@ static void* sk_gc_sys_alloc(size_t bytes) {
 #endif
 }
 
+static void* sk_gc_sys_calloc(size_t bytes) {
+#ifdef SKIP64
+  void* p = calloc(1, bytes);
+  if (p == NULL) {
+    fprintf(stderr, "Error: out of memory in GC metadata\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
+  return p;
+#else
+  void* p = sk_malloc(bytes);
+  memset(p, 0, bytes);
+  return p;
+#endif
+}
+
 static void* sk_gc_sys_alloc_no_oom_gc(size_t bytes) {
 #ifdef SKIP32
   sk_gc_oom_pause();
@@ -3648,20 +3663,45 @@ static inline void sk_gc_set_cursor(uint8_t kind, char* ptr, char* end) {
   }
 }
 
-static inline void sk_gc_record_alloc(sk_gc_block_t* blk, void* ptr) {
+static inline void sk_gc_record_alloc_bit(sk_gc_block_t* blk, void* ptr) {
 #ifdef SKIP64
   size_t g = ((uintptr_t)ptr - (uintptr_t)blk) >> 3;
   sk_bit_set(blk->alloc_bits, g);
-  // Zero first 16 bytes so uninitialized memory can never mimic a header.
-  ((uint64_t*)ptr)[0] = 0;
-  ((uint64_t*)ptr)[1] = 0;
 #else
   (void)blk;
   (void)ptr;
 #endif
 }
 
-static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
+static inline void sk_gc_record_alloc(sk_gc_block_t* blk, void* ptr) {
+  sk_gc_record_alloc_bit(blk, ptr);
+#ifdef SKIP64
+  // Zero first 16 bytes so uninitialized memory can never mimic a header.
+  ((uint64_t*)ptr)[0] = 0;
+  ((uint64_t*)ptr)[1] = 0;
+#endif
+}
+
+static inline void sk_gc_zero_small(void* ptr, size_t size, size_t alloc_sz) {
+#ifdef SKIP64
+  // Keep at least the first 16 bytes zeroed so a tiny (< 16 B) allocation
+  // can never leave stale header bits for native stack scanning.
+  if (__builtin_expect(alloc_sz <= 32, 1)) {
+    uint64_t* w = (uint64_t*)ptr;
+    w[0] = 0;
+    w[1] = 0;
+    w[2] = 0;
+    if (alloc_sz > 24) w[3] = 0;
+    return;
+  }
+  memset(ptr, 0, size < 16 ? 16 : size);
+#else
+  (void)alloc_sz;
+  memset(ptr, 0, size);
+#endif
+}
+
+static void* sk_gc_alloc_slow_ex(size_t alloc_sz, uint8_t kind, int zeroed) {
   if (sk_gc_in_collect) {
 #ifdef SKIP64
     fprintf(stderr, "Error: GC allocation attempted during collection\n");
@@ -3671,7 +3711,9 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
 #endif
   }
   if (!sk_gc_is_active()) {
-    return SKIP_Obstack_alloc(alloc_sz);
+    char* p = SKIP_Obstack_alloc(alloc_sz);
+    if (zeroed) memset(p, 0, alloc_sz);
+    return p;
   }
   if (alloc_sz > SIZE_MAX - sizeof(sk_gc_large_t) - 7) {
     SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
@@ -3697,17 +3739,25 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
     g_gc_heap.cur_blk[kind] = blk;
     if (kind == SK_GC_KIND_SCAN) sk_gc_young_scan_blk = (uintptr_t)blk;
     sk_gc_set_cursor(kind, hole_ptr + alloc_sz, hole_end);
-    sk_gc_record_alloc(blk, hole_ptr);
+    if (zeroed) {
+      sk_gc_record_alloc_bit(blk, hole_ptr);
+      sk_gc_zero_small(hole_ptr, alloc_sz, alloc_sz);
+    } else {
+      sk_gc_record_alloc(blk, hole_ptr);
+    }
     return hole_ptr;
   }
 
   // Large object (> 8 KiB): allocated directly, starts in YOUNG generation.
   // Ensure large_set can hold the new entry BEFORE allocating `lg` so any
   // SKIP32 OOM-triggered major GC runs before `lg` exists, and update byte
-  // counters only after allocation succeeds.
+  // counters only after allocation succeeds. When `zeroed`, `sk_gc_sys_calloc`
+  // obtains OS-zeroed pages directly on SKIP64, avoiding a redundant `memset`.
   sk_gc_large_set_ensure_capacity();
   sk_gc_large_t* lg =
-      (sk_gc_large_t*)sk_gc_sys_alloc(sizeof(sk_gc_large_t) + alloc_sz);
+      (sk_gc_large_t*)(zeroed
+                           ? sk_gc_sys_calloc(sizeof(sk_gc_large_t) + alloc_sz)
+                           : sk_gc_sys_alloc(sizeof(sk_gc_large_t) + alloc_sz));
   g_gc_heap.young_bytes += alloc_sz;
   g_gc_heap.cur_large_bytes += alloc_sz;
   if (g_gc_heap.cur_large_bytes > g_gc_heap.peak_large_bytes) {
@@ -3734,13 +3784,19 @@ static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
   g_gc_heap.young_large = lg;
   sk_gc_large_set_insert(lg);
 #ifdef SKIP64
-  ((uint64_t*)(lg + 1))[0] = 0;
-  ((uint64_t*)(lg + 1))[1] = 0;
+  if (!zeroed) {
+    ((uint64_t*)(lg + 1))[0] = 0;
+    ((uint64_t*)(lg + 1))[1] = 0;
+  }
 #endif
   if (kind == SK_GC_KIND_SCAN) {
     g_gc_heap.last_young_large_mem = (uintptr_t)(lg + 1);
   }
   return (void*)(lg + 1);
+}
+
+static void* sk_gc_alloc_slow(size_t alloc_sz, uint8_t kind) {
+  return sk_gc_alloc_slow_ex(alloc_sz, kind, 0);
 }
 
 char* SKIP_gc_alloc_scan_slow(size_t alloc_sz) {
@@ -3771,6 +3827,27 @@ static inline void* sk_gc_alloc_kind(size_t size, uint8_t kind) {
   return sk_gc_alloc_slow(alloc_sz, kind);
 }
 
+static inline void* sk_gc_calloc_kind(size_t size, uint8_t kind) {
+  if (__builtin_expect(size > SIZE_MAX - sizeof(sk_gc_large_t) - 7, 0)) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  size_t alloc_sz = (size + 7) & ~(size_t)7;
+  if (alloc_sz < SK_GC_MIN_ALLOC) alloc_sz = SK_GC_MIN_ALLOC;
+  char* p = (kind == SK_GC_KIND_SCAN) ? sk_gc_scan_ptr : sk_gc_noscan_ptr;
+  char* e = (kind == SK_GC_KIND_SCAN) ? sk_gc_scan_end : sk_gc_noscan_end;
+  if (__builtin_expect(p != NULL && (size_t)(e - p) >= alloc_sz, 1)) {
+    if (kind == SK_GC_KIND_SCAN) {
+      sk_gc_scan_ptr = p + alloc_sz;
+    } else {
+      sk_gc_noscan_ptr = p + alloc_sz;
+    }
+    sk_gc_record_alloc_bit(g_gc_heap.cur_blk[kind], p);
+    sk_gc_zero_small(p, size, alloc_sz);
+    return p;
+  }
+  return sk_gc_alloc_slow_ex(alloc_sz, kind, 1);
+}
+
 char* SKIP_gc_alloc_scan(size_t size) {
   return (char*)sk_gc_alloc_kind(size, SK_GC_KIND_SCAN);
 }
@@ -3780,15 +3857,11 @@ char* SKIP_gc_alloc_noscan(size_t size) {
 }
 
 void* SKIP_gc_calloc_scan(size_t size) {
-  char* p = SKIP_gc_alloc_scan(size);
-  memset(p, 0, size);
-  return p;
+  return sk_gc_calloc_kind(size, SK_GC_KIND_SCAN);
 }
 
 void* SKIP_gc_calloc_noscan(size_t size) {
-  char* p = SKIP_gc_alloc_noscan(size);
-  memset(p, 0, size);
-  return p;
+  return sk_gc_calloc_kind(size, SK_GC_KIND_NOSCAN);
 }
 
 /*****************************************************************************/
