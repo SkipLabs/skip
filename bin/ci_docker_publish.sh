@@ -115,7 +115,7 @@ cmd_build_arch() {
     for t in "${!gha_cache_to[@]}"; do
       if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
         bake_args+=(
-          --set "$t.cache-to=type=gha,mode=max,scope=${gha_cache_to[$t]},ignore-error=true"
+          --set "$t.cache-to=type=gha,mode=max,scope=${gha_cache_to[$t]},compression=zstd,ignore-error=true"
         )
       fi
     done
