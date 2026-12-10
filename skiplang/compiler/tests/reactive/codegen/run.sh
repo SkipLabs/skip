@@ -441,6 +441,8 @@ EOF
   elif ! grep -q '^-shared$' "$out/cdylib.out" ||
        ! grep -q '^-fPIC$' "$out/cdylib.out"; then
     echo "FAIL --emit=cdylib: missing -fPIC or -shared in link args"; return 1
+  elif grep -q 'thread_local(localexec)' "$out/libcdylib.so.objs"/*.ll; then
+    echo "FAIL --emit=cdylib: unexpected thread_local(localexec) in shared library IR"; return 1
   else
     echo "ok   --emit=cdylib"
   fi
@@ -522,9 +524,22 @@ run_cli_emit_llvm_ir() {
        [ -s "$out/min-ll.verify" ] ||
        ls "$out/min.ll.objs"/*.o >/dev/null 2>&1; then
     echo "FAIL --emit=llvm-ir: invalid IR or unexpected .o files"; return 1
-  else
-    echo "ok   --emit=llvm-ir"
   fi
+  # Verify host TLS model in emitted IR: Linux ELF non-PIE uses localexec;
+  # macOS Mach-O must not.
+  case "$(uname -s)" in
+    Linux)
+      if ! grep -q 'external thread_local(localexec) global' "$out/min.ll"; then
+        echo "FAIL --emit=llvm-ir: expected thread_local(localexec) in Linux ELF non-PIE IR"; return 1
+      fi
+      ;;
+    Darwin)
+      if grep -q 'thread_local(localexec)' "$out/min.ll"; then
+        echo "FAIL --emit=llvm-ir: unexpected thread_local(localexec) on Mach-O target"; return 1
+      fi
+      ;;
+  esac
+  echo "ok   --emit=llvm-ir"
 }
 
 run_cli_disasm_function() {

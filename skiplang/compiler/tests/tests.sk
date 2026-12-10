@@ -2844,6 +2844,51 @@ private fun rewritePreambleTargetTest(): void {
   T.expectTrue(
     unknown.contains("target triple = \"riscv64-unknown-linux-gnu\"\n"),
   );
+
+  // ELF non-PIE localexec TLS rewriting: enabled only for Linux non-PIE executables.
+  T.expectTrue(AsmOutput.isElfLocalExecTls("x86_64-unknown-linux-gnu", "link"));
+  T.expectTrue(
+    AsmOutput.isElfLocalExecTls("aarch64-unknown-linux-gnu", "llvm-ir"),
+  );
+  T.expectFalse(
+    AsmOutput.isElfLocalExecTls("x86_64-unknown-linux-gnu", "cdylib"),
+  );
+  T.expectFalse(
+    AsmOutput.isElfLocalExecTls(
+      "x86_64-unknown-linux-gnu",
+      "link",
+      Array["-pie"],
+    ),
+  );
+  T.expectFalse(
+    AsmOutput.isElfLocalExecTls("arm64-apple-darwin25.6.0", "link"),
+  );
+  T.expectFalse(AsmOutput.isElfLocalExecTls("wasm32-unknown-unknown", "link"));
+  tlsSample =
+    "@sk_gc_scan_ptr = external thread_local global ptr\n" +
+    "declare void @foo()\n";
+  elfLocalExec = AsmOutput.rewritePreambleTarget(
+    tlsSample,
+    "x86_64-unknown-linux-gnu",
+  ){localExecTls => true};
+  T.expectTrue(
+    elfLocalExec.contains(
+      "@sk_gc_scan_ptr = external thread_local(localexec) global ptr\n",
+    ),
+  );
+  elfCdylib = AsmOutput.rewritePreambleTarget(
+    tlsSample,
+    "x86_64-unknown-linux-gnu",
+  ){localExecTls => false};
+  T.expectFalse(elfCdylib.contains("thread_local(localexec)"));
+  T.expectTrue(
+    elfCdylib.contains("@sk_gc_scan_ptr = external thread_local global ptr\n"),
+  );
+  macTls = AsmOutput.rewritePreambleTarget(
+    tlsSample,
+    "arm64-apple-darwin25.6.0",
+  );
+  T.expectFalse(macTls.contains("thread_local(localexec)"));
 }
 
 private fun backendModeSelection(): void {
