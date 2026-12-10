@@ -216,6 +216,120 @@ fun graph(
         SKStore.TimeStack::create(context, SKStore.Time(Int::max)),
       ),
   );
+  // In one-shot mode, release heavy intermediate directories as soon as their
+  // downstream consumers drain (no-op in persistent/incremental contexts).
+  dumpMode =
+    Environ.varOpt("SKC_FULLY_TRACE").isSome() ||
+    Environ.varOpt("SKC_NEW_BACKEND_DUMP").isSome();
+  if (context.isOneShot() && !dumpMode) {
+    d = ReactiveModel.dirName;
+    afterBodies = Array[
+      layouts.dirName,
+      bodies.dirName,
+      selectorTargets.dirName,
+    ];
+    for (dir in Array[
+      SKStore.DirName::create("/outerDefs/"),
+      SKStore.DirName::create("/outerdeclarations/"),
+      frontend.funs.dirName,
+      frontend.consts.dirName,
+      roots.dirName,
+      templates.dirName,
+      d("hierarchy", "ancestors"),
+      d("hierarchy", "methods"),
+      instances.dirName,
+      classes.dirName,
+      devirtualized.dirName,
+      typeSwitchTargets.dirName,
+      d("specialize", "closure"),
+      d("specialize", "finalEntries"),
+      d("specialize", "joinEntries"),
+      d("specialize", "joinsByCall"),
+      d("specialize", "concreteById"),
+      d("specialize", "rawTypeSwitchTargets"),
+      d("layout", "fields"),
+      d("layout", "children"),
+      d("layout", "multi-seeds"),
+      d("layout", "by-generic"),
+      d("layout", "multi-closure"),
+      d("layout", "multi-offsets"),
+    ]) {
+      context.releaseAfter(dir, afterBodies)
+    };
+    for (dir in frontend.converter.dirNames()) {
+      context.releaseAfter(dir, afterBodies)
+    };
+    afterEffects = Array[effects.dirName, cut.dirName];
+    context.releaseAfter(bodies.dirName, afterEffects);
+    for (dir in Array[
+      d("effects", "summaries"),
+      d("effects", "funExists"),
+      d("effects", "selExists"),
+      d("effects", "domain"),
+      d("effects", "bool"),
+    ]) {
+      context.releaseAfter(dir, afterEffects)
+    };
+    afterInline = Array[functions.dirName];
+    context.releaseAfter(cut.dirName, afterInline);
+    for (dir in Array[
+      d("inline", "byId"),
+      d("inline", "calls"),
+      d("inline", "components"),
+      d("inline", "component"),
+      d("inline", "intrinsics"),
+      d("inline", "costs"),
+      d("inline", "decisions"),
+      d("inline", "inlined"),
+    ]) {
+      context.releaseAfter(dir, afterInline)
+    };
+    afterEscape = Array[framed.dirName];
+    context.releaseAfter(functions.dirName, afterEscape);
+    context.releaseAfter(pure.dirName, afterEscape);
+    context.releaseAfter(
+      selectorTargets.dirName,
+      Array[effects.dirName, cut.dirName, amounts.dirName],
+    );
+    afterAlloc = Array[amounts.dirName];
+    for (dir in Array[
+      d("alloc", "summaries"),
+      d("alloc", "funExists"),
+      d("alloc", "selExists"),
+      d("alloc", "domain"),
+      d("alloc", "allocates"),
+      d("alloc", "bounded"),
+    ]) {
+      context.releaseAfter(dir, afterAlloc)
+    };
+    afterEmit = Array[emit.classChunks.dirName, emit.functionChunks.dirName];
+    for (dir in Array[
+      framed.dirName,
+      layouts.dirName,
+      dispatch.dirName,
+      effects.dirName,
+      amounts.dirName,
+      SourcePositions.dir.dirName,
+      emit.signatures.dirName,
+      d("emit", "vtableSlots"),
+      d("emit", "constValues"),
+    ]) {
+      context.releaseAfter(dir, afterEmit)
+    };
+    afterLinkCompile = Array[link.objects.dirName, link.texts.dirName];
+    for (dir in Array[
+      emit.classChunks.dirName,
+      emit.functionChunks.dirName,
+      d("link", "links"),
+      d("link", "bySymbol"),
+      d("link", "kept-closure"),
+      d("link", "byUnit"),
+      d("link", "kept"),
+      d("link", "constInits"),
+    ]) {
+      context.releaseAfter(dir, afterLinkCompile)
+    }
+  };
   outputs
 }
 
@@ -762,7 +876,12 @@ fun drainSlice(
   context: mutable SKStore.Context,
   eligible: SKStore.DirName ~> Bool,
 ): Bool {
-  done = advance(context, eligible, stepSliceBytes());
+  sliceBytes = if (context.isOneShot()) {
+    Int::max
+  } else {
+    stepSliceBytes()
+  };
+  done = advance(context, eligible, sliceBytes);
   if (hasErrors(context)) {
     if (!done) _ = advance(context, eligible, Int::max);
     ReleaseBuild.throwErrors(context)
@@ -794,6 +913,7 @@ fun applyCompactThreshold(
   context: mutable SKStore.Context,
   compactState: Bool,
 ): void {
+  if (context.isOneShot()) return void;
   target = if (compactState) {
     t = compactThreshold();
     if (t > 0.0) t else 0.0
@@ -812,9 +932,42 @@ fun applyCompactThreshold(
   }
 }
 
-// Runs the pipeline in the global context, as runCompilerPipeline: each step
-// is committed (and persisted with --init/--data) before the next, so the
-// heap only holds the persisted context and the current step's allocations.
+private fun dropPreOuterFrontendDirs(context: mutable SKStore.Context): void {
+  for (dirName in Array[
+    SkipParse.astDirName,
+    SKStore.DirName::create("/astAndAccessedEnvVarsCache/"),
+    ChildMap.childDirName,
+    ModuleMap.moduleDirName1,
+    ModuleMap.moduleDirName,
+    SKStore.DirName::create("/moduleMembers/"),
+    SKStore.DirName::create("/moduleMap1/"),
+    SKStore.DirName::create("/moduleMap2/"),
+    SKStore.DirName::create("/moduleMap3/"),
+    SKStore.DirName::create("/checkCycle/"),
+    GlobalEnv.defMapDirName1,
+    GlobalEnv.defMapDirName,
+    SkipNaming.classesDirName,
+    SkipNaming.funsDirName,
+    SkipNaming.funsByAnnotationDirName,
+    SKStore.DirName::create("/namingConstTypes/"),
+    SKStore.DirName::create("/namingCopydownPolicy/"),
+    SKStore.DirName::create("/namingOverridableMethods/"),
+    SKStore.DirName::create("/namingMethodOverridesRaw/"),
+    SKStore.DirName::create("/namingMethodOverrides/"),
+    SKStore.DirName::create("/namingClassTypes/"),
+    SKStore.DirName::create("/namingClassMembers/"),
+    SkipInherit.classesDirName,
+    SkipTyping.dirName,
+  ]) {
+    context.dropDir(dirName)
+  };
+  context.collectOneShotGC()
+}
+
+// Runs the pipeline in the global context (or an ephemeral one-shot Context
+// when `config.oneShot` is set): each step is committed (and persisted with
+// --init/--data) before the next, so the heap only holds the live context and
+// the current step's allocations.
 fun run(
   config: Config.Config,
   debugStore: Bool,
@@ -823,8 +976,16 @@ fun run(
 }: void {
   ensureCompatibleLLVMVersion();
   start = Time.time_ns();
+  initCtx = if (config.oneShot) {
+    SKStore.Context::create{
+      memoryStrategy => SKStore.MSEphemeral(),
+      oneShot => true,
+    }
+  } else {
+    SKStore.Context::create{}
+  };
   SKStore.runPipeline(
-    SKStore.Context::create{},
+    initCtx,
     kStepKey,
     Array[
       context ~> {
@@ -839,10 +1000,16 @@ fun run(
           )
         );
         if (done) {
-          context.setGlobal(
-            kBackendKey,
-            SKStore.BoolFile(frontendDone(context, config)),
-          );
+          needBackend = frontendDone(context, config);
+          context.setGlobal(kBackendKey, SKStore.BoolFile(needBackend));
+          if (
+            context.isOneShot() &&
+            needBackend &&
+            Environ.varOpt("SKC_NEW_BACKEND_DUMP").isNone() &&
+            Environ.varOpt("SKC_FULLY_TRACE").isNone()
+          ) {
+            dropPreOuterFrontendDirs(context)
+          };
           trace(start, "frontend")
         };
         done
@@ -873,14 +1040,16 @@ fun run(
     },
     context ~> {
       context.removeGlobal(kBackendKey);
-      applyCompactThreshold(context, compactState)
+      if (!context.isOneShot()) {
+        applyCompactThreshold(context, compactState)
+      }
     },
     exn ~> {
       printFailure(exn);
       skipExit(2)
     },
   );
-  if (Environ.varOpt("SKC_STATE_BREAKDOWN").isSome()) {
+  if (!config.oneShot && Environ.varOpt("SKC_STATE_BREAKDOWN").isSome()) {
     SKStore.withContext(context -> context.dumpPersistentBreakdown())
   }
 }
