@@ -342,15 +342,18 @@ fun test_redirect_argv_does_not_interpret_paths(): void {
   T.expectEq(FileSystem.readTextFile(dir + "/stderr"), "err\n")
 }
 
-// `skargo test` compiles min(--jobs, 4) units at a time by default;
-// --build-jobs overrides that without changing the test runner's --jobs.
-@test
-fun test_skargo_test_build_jobs(): void {
-  skargo = skargo_under_test() match {
-  | Some(s) -> s
-  | None() -> return void
-  };
-  root = Path.join(kManifestDir, "target/it-parallel-build-jobs");
+// Runs `skargo test --one-shot --jobs 2` (with optional `--build-jobs`) on a
+// workspace whose independent deps `pa` and `pb` become ready together right
+// after `std`. The skc wrapper logs when each starts and ends; `pa`'s compile
+// also waits (up to 10s) for `pb`'s to start, so with two compile slots they
+// always overlap. Overlap is read from the log order, not from the wait timing
+// out.
+@allow_tracked_call
+untracked fun skargo_test_pa_pb_overlapped(
+  skargo: String,
+  root: String,
+  build_jobs: ?Int,
+): Bool {
   app = write_workspace(root);
   sktest = Path.join(Path.dirname(kManifestDir), "sktest");
   write_file(
@@ -362,10 +365,6 @@ fun test_skargo_test_build_jobs(): void {
     app + "/tests/probe.sk",
     "module AppTests; @test fun probe(): void { void } module end;\n",
   );
-  // `pa` and `pb` depend only on std, so they become ready together. The skc
-  // wrapper logs when each starts and ends; pa's compile also waits (up to
-  // 10s) for pb's to start, so with two compile slots they always overlap.
-  // Overlap is read from the log order, not from the wait timing out.
   events = root + "/events";
   tools = root + "/tools";
   real_skc = which("skc");
@@ -373,42 +372,57 @@ fun test_skargo_test_build_jobs(): void {
     tools + "/skc",
     `case " $* " in *" --sklib-name=pa "*) name=pa;; *" --sklib-name=pb "*) name=pb;; *) exec "${real_skc}" "$@";; esac\necho "start $name" >> "${events}"\nif [ $name = pa ]; then i=0; while ! grep -qx "start pb" "${events}" && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; fi\n"${real_skc}" "$@"; rc=$?\necho "end $name" >> "${events}"\nexit $rc\n`,
   );
-  // Whether the pa and pb compiles of a `skargo test` run overlapped.
-  overlapped = (build_jobs: ?Int) -> {
-    T.expectTrue(
-      System.subprocess(Array["rm", "-rf", app + "/target", events])
-        .fromSuccess()
-        .success(),
-    );
-    env = Map::mcreateFromItems(Array[("SKARGO_BIN", "skargo")]);
-    env.extend(Map["SKC" => tools + "/skc"]);
-    result = System.popen{
-      args => Array[
-        skargo,
-        "test",
-        "--release",
-        "--one-shot",
-        "--jobs",
-        "2",
-      ].concat(
-        build_jobs match {
-        | Some(n) -> Array["--build-jobs", n.toString()]
-        | None() -> Array[]
-        },
-      ),
-      env => env.chill(),
-      cwd => Some(app),
-    }.fromSuccess();
-    T.expectTrue(result.success(), result.stderr);
-    log = FileSystem.readTextFile(events)
-      .split("\n")
-      .filter(line -> !line.isEmpty())
-      .collect(Array);
-    T.expectEq(log.size(), 4, log.join(", "));
-    log[0].startsWith("start") && log[1].startsWith("start")
+  env = Map[
+    "SKARGO_BIN" => "skargo",
+    "SKTEST_FILTERS" => "",
+    "SKC" => tools + "/skc",
+  ];
+  result = System.popen{
+    args => Array[skargo, "test", "--one-shot", "--jobs", "2"].concat(
+      build_jobs match {
+      | Some(n) -> Array["--build-jobs", n.toString()]
+      | None() -> Array[]
+      },
+    ),
+    env,
+    cwd => Some(app),
+  }.fromSuccess();
+  T.expectTrue(result.success(), result.stderr);
+  log = FileSystem.readTextFile(events)
+    .split("\n")
+    .filter(line -> !line.isEmpty())
+    .collect(Array);
+  T.expectEq(log.size(), 4, log.join(", "));
+  log[0].startsWith("start") && log[1].startsWith("start")
+}
+
+// `skargo test` compiles min(--jobs, 4) units at a time by default.
+@test
+fun test_skargo_test_default_build_jobs_overlaps(): void {
+  skargo = skargo_under_test() match {
+  | Some(s) -> s
+  | None() -> return void
   };
-  T.expectTrue(overlapped(None()), "pa and pb compiled one at a time");
-  T.expectTrue(!overlapped(Some(1)), "--build-jobs 1 overlapped pa and pb")
+  root = Path.join(kManifestDir, "target/it-parallel-build-jobs-default");
+  T.expectTrue(
+    skargo_test_pa_pb_overlapped(skargo, root, None()),
+    "pa and pb compiled one at a time",
+  )
+}
+
+// `--build-jobs 1` serializes compilation without changing the test runner's
+// `--jobs`.
+@test
+fun test_skargo_test_build_jobs_one_serializes(): void {
+  skargo = skargo_under_test() match {
+  | Some(s) -> s
+  | None() -> return void
+  };
+  root = Path.join(kManifestDir, "target/it-parallel-build-jobs-serial");
+  T.expectTrue(
+    !skargo_test_pa_pb_overlapped(skargo, root, Some(1)),
+    "--build-jobs 1 overlapped pa and pb",
+  )
 }
 
 // Once a heavy unit finishes `skc` and enters its external `clang++` link
