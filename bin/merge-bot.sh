@@ -1972,6 +1972,9 @@ is_repo_maintainer() { # $1=login; rc 0 iff admin/maintain/write collaborator on
 remove_queue_label() { # $1=pr — remove $QUEUE_LABEL if set; respects DRY_RUN
     local n=$1
     [ -n "$QUEUE_LABEL" ] || return 0
+    if ! ghw pr view "$n" --json labels 2>/dev/null | jq -e --arg ql "$QUEUE_LABEL" '([.labels[]?.name // ""] | index($ql)) != null' >/dev/null 2>&1; then
+        return 0
+    fi
     if [ "$DRY_RUN" = "1" ]; then
         log "DRY-RUN: would remove label '$QUEUE_LABEL' from PR $n"
         return 0
@@ -2432,7 +2435,9 @@ cmd_run() {
                 irc=0
                 cmd_wait "$ipr" "$CI_TIMEOUT" || irc=$?
                 log "finished waiting on in-flight PR $ipr (rc=$irc)"
-                if [ "$irc" = "$EXIT_TIMEOUT" ]; then
+                if [ "$irc" = "0" ]; then
+                    remove_queue_label "$ipr"
+                elif [ "$irc" = "$EXIT_TIMEOUT" ]; then
                     inflight_timed_out="${inflight_timed_out} ${ipr}:${ihead} "
                 fi
                 continue
@@ -2480,7 +2485,10 @@ cmd_run() {
                 rc=0
                 cmd_wait "$pr" "$MERGE_WAIT" || rc=$?
                 case $rc in
-                    0) log "PR $pr merged" ;;
+                    0)
+                        log "PR $pr merged"
+                        remove_queue_label "$pr"
+                        ;;
                     "$EXIT_STALE") log "PR $pr went BEHIND while waiting; it becomes a rebase candidate" ;;
                     "$EXIT_CI_FAILED") log "PR $pr: CI went red while waiting; not considering it anymore" ;;
                     "$EXIT_TIMEOUT")
@@ -2501,17 +2509,19 @@ cmd_run() {
                     if ! verify_queue_label_maintainer "$pr"; then
                         continue
                     fi
-                    log "PR $pr is behind and queued via '$QUEUE_LABEL': enabling auto-merge and removing label"
+                    log "PR $pr is behind and queued via '$QUEUE_LABEL': enabling auto-merge (keeping label until merged)"
                     if ! enable_auto_merge "$pr"; then
                         log "PR $pr: failed to enable auto-merge; skipping for now"
                         continue
                     fi
-                    remove_queue_label "$pr"
                 fi
                 log "picked PR $pr (green+queued but needs rebase; fastest expected CI)"
                 rc=0
                 cmd_process "$pr" || rc=$?
                 log "PR $pr: process rc=$rc"
+                if [ "$rc" = "0" ]; then
+                    remove_queue_label "$pr"
+                fi
                 ;;
         esac
     done
