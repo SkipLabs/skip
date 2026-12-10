@@ -813,10 +813,14 @@ tui_hline() { # $1=left $2=title (with spaces) $3=right $4=width [$5=dash char, 
 }
 
 tui_size() { # sets TUI_W and TUI_H from current terminal size (handles resizes)
-    local cols="" lines=""
-    if [ -t 1 ] && command -v tput >/dev/null 2>&1; then
-        cols=$(tput cols 2>/dev/null || true)
-        lines=$(tput lines 2>/dev/null || true)
+    local sz="" cols="" lines=""
+    if [ -t 1 ] && [ -t 0 ]; then
+        # Query kernel TIOCGWINSZ via stty size on stdin/tty (unlike `$(tput cols)`,
+        # which sees stdout as a pipe inside command substitution and falls back to 80x24).
+        sz=$(stty size <&0 2>/dev/null || stty size </dev/tty 2>/dev/null || true)
+        if [ -n "$sz" ]; then
+            read -r lines cols <<<"$sz"
+        fi
     fi
     TUI_W=${cols:-${COLUMNS:-80}}
     TUI_H=${lines:-${LINES:-24}}
@@ -829,6 +833,7 @@ UI_SEL_PR=""
 UI_ROW_COUNT=0
 UI_MSG=""
 UI_HELP=0
+UI_RESIZED=0
 
 tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen frame
     local d=$1 interval=$2 W H cw
@@ -949,16 +954,21 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     if [ -n "$UI_MSG" ]; then
         frame+=("│ ${C_BOLD}$(tui_fit "$UI_MSG" "$cw")${C_RESET} │")
     fi
-    # render: top border, body (truncated to H-2), bottom border
+    # pad body so the box fills the full window height (H - 2 inner rows)
+    local body_h=$((H - 2))
+    while [ "${#frame[@]}" -lt "$body_h" ]; do
+        frame+=("│ $(tui_fit "" "$cw") │")
+    done
+    # render: top border, body (exact height H-2), bottom border
     printf '\033[H'
     printf '%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now // ""' <<<"$d")  bot: $(jq -r '.alive // "?"' <<<"$d")  v$ver " '┐' "$W")${C_RESET}"
     local i
     for i in "${!frame[@]}"; do
-        [ "$i" -ge $((H - 2)) ] && break
+        [ "$i" -ge "$body_h" ] && break
         printf '%s\n' "${frame[$i]}"
     done
     local footer=" ↑/↓:sel · s:start/stop · l:enqueue · u:unauto · a:abort · o:open · R:retry-red · ?:help · q:quit (${interval}s) "
-    printf '%s\n' "$(tui_hline '└' "$footer" '┘' "$W")"
+    printf '%s' "$(tui_hline '└' "$footer" '┘' "$W")"
     printf '\033[J'
 }
 
@@ -1160,6 +1170,7 @@ cmd_ui() { # [--start] [interval]
         fi
     fi
     printf '\033[?1049h\033[?25l' # alternate screen, hide cursor
+    trap 'UI_RESIZED=1' WINCH
     trap 'if [ -n "$UI_OWNED_BOT_PID" ]; then ui_stop_bot || true; fi; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
     trap 'printf "\033[?25h\033[?1049l"' EXIT
     tui_draw_loading "$interval"
@@ -1169,8 +1180,13 @@ cmd_ui() { # [--start] [interval]
             d=$(board_data 2>>"$LOG_FILE") || d='{"error":"board_data failed (gh/jq?)"}'
         fi
         skip_fetch=0
+        UI_RESIZED=0
         tui_draw "$d" "$interval"
         key=$(tui_read_key "$interval")
+        if [ "$UI_RESIZED" = "1" ] && [ -z "$key" ]; then
+            skip_fetch=1
+            continue
+        fi
         [ -n "$key" ] || continue
         rc=0
         tui_dispatch_key "$key" || rc=$?
@@ -2880,10 +2896,10 @@ EOF
 
     # tui_size: returns 0 under set -e for normal sizes and clamps tiny sizes
     local ts_rc=0
-    COLUMNS=100 LINES=24 tui_size || ts_rc=$?
+    COLUMNS=100 LINES=24 tui_size </dev/null || ts_rc=$?
     check "tui_size: normal terminal succeeds under set -e" "0/100/24" "$ts_rc/$TUI_W/$TUI_H"
     ts_rc=0
-    COLUMNS=20 LINES=5 tui_size || ts_rc=$?
+    COLUMNS=20 LINES=5 tui_size </dev/null || ts_rc=$?
     check "tui_size: clamps tiny terminal to 40x10" "0/40/10" "$ts_rc/$TUI_W/$TUI_H"
 
     # tui_draw + tui_dispatch_key: selection, status bar, and help overlay
