@@ -1135,13 +1135,14 @@ private fun partitionCodegenUnits(
 private fun removeIfExists(paths: Array<String>, verbose: Bool): void {
   existing = paths.filter(FileSystem.exists);
   if (!existing.isEmpty()) {
-    .runShell(Array["rm", "-f"].concat(existing)){verbose}
+    .runShell(Array["rm", "-f", "--"].concat(existing)){verbose}
   }
 }
 
-private fun removeDirIfExists(path: String, verbose: Bool): void {
-  if (FileSystem.exists(path)) {
-    .runShell(Array["rm", "-rf", path]){verbose}
+private fun removeTreeIfExists(paths: Array<String>, verbose: Bool): void {
+  existing = paths.filter(FileSystem.exists);
+  if (!existing.isEmpty()) {
+    .runShell(Array["rm", "-rf", "--"].concat(existing)){verbose}
   }
 }
 
@@ -1170,7 +1171,9 @@ fun writeNativeOutputFiles(
       // `.ll` artifacts alongside a `.objs/` directory.
       removeIfExists(Array[output, tableOutput], config.verbose);
       if (!FileSystem.exists(objsDir)) {
-        .runShell(Array["mkdir", "-p", objsDir]){verbose => config.verbose}
+        .runShell(Array["mkdir", "-p", "--", objsDir]){
+          verbose => config.verbose,
+        }
       };
       (numShards, owners, hasVTables) = partitionCodegenUnits(
         defs,
@@ -1216,22 +1219,21 @@ fun writeNativeOutputFiles(
       };
       stale = mutable Vector<String>[];
       for (entry in FileSystem.readDirectory(objsDir)) {
-        if (
-          (entry.endsWith(".ll") && !writtenNames.contains(entry)) ||
+        keep =
+          writtenNames.contains(entry) ||
           (entry.endsWith(".o") &&
-            !writtenNames.contains(entry.stripSuffix(".o") + ".ll")) ||
-          entry.endsWith(".log")
-        ) {
+            writtenNames.contains(entry.stripSuffix(".o") + ".ll"));
+        if (!keep) {
           stale.push(objsDir + "/" + entry)
         }
       };
-      removeIfExists(stale.toArray(), config.verbose);
+      removeTreeIfExists(stale.toArray(), config.verbose);
       return outputs.toArray()
     | _ -> void
     }
   };
 
-  removeDirIfExists(objsDir, config.verbose);
+  removeTreeIfExists(Array[objsDir], config.verbose);
   declarations = if (config.splitSupportModule && !config.isWasm()) {
     declarationPreamble(fullPreamble)
   } else {
