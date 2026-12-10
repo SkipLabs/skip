@@ -4244,7 +4244,10 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
         if (moved != child) {
           *slot = moved;
         }
-        SKIP_gc_write_barrier(owner, moved);
+        if (sk_gc_young_scan_blk == 0 ||
+            ((uintptr_t)owner & ~SK_GC_BLOCK_MASK) != sk_gc_young_scan_blk) {
+          SKIP_gc_write_barrier(owner, moved);
+        }
       }
     });
   }
