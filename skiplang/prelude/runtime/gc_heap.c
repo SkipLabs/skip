@@ -1670,6 +1670,37 @@ static inline void sk_gc_unlink_all_block(sk_gc_block_t* blk) {
   sk_gc_reg_unlink_block(blk);
 }
 
+static inline void sk_gc_poison_dead_lines(sk_gc_block_t* blk) {
+  for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK; l++) {
+    if (!sk_bit_test(blk->old_line_bits, l)) {
+      memset((char*)blk + (l << SK_GC_LINE_SHIFT), 0xDE, SK_GC_LINE_SIZE);
+    }
+  }
+}
+
+static void sk_gc_unlink_and_free_large(sk_gc_large_t* lg,
+                                        int remove_from_set) {
+  if (lg->prev != NULL) {
+    lg->prev->next = lg->next;
+  } else {
+    g_gc_heap.large_list = lg->next;
+  }
+  if (lg->next != NULL) lg->next->prev = lg->prev;
+  if (remove_from_set) {
+    sk_gc_large_set_remove(lg);
+  }
+  if (g_gc_heap.stress_mode) {
+    memset(lg + 1, 0xDE, lg->payload_size);
+  }
+  if (g_gc_heap.cur_large_bytes >= lg->payload_size) {
+    g_gc_heap.cur_large_bytes -= lg->payload_size;
+  }
+  sk_gc_region_t* lreg = sk_gc_find_region(lg->region_id);
+  if (lreg->large_count > 0) lreg->large_count--;
+  sk_gc_sys_free(lg, sizeof(sk_gc_large_t) + lg->payload_size);
+  g_gc_heap.freed_large++;
+}
+
 static inline void sk_gc_prune_alloc_bits(sk_gc_block_t* blk) {
 #ifdef SKIP64
   // On SKIP64, `mark_bits` marks `obj` (`mem + 8` for class/string, `mem + 16`
@@ -2470,11 +2501,7 @@ static void sk_gc_collect_minor_internal(void) {
       sk_gc_recycle_or_free_block(blk);
     } else {
       if (g_gc_heap.stress_mode) {
-        for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK; l++) {
-          if (!sk_bit_test(blk->old_line_bits, l)) {
-            memset((char*)blk + (l << SK_GC_LINE_SHIFT), 0xDE, SK_GC_LINE_SIZE);
-          }
-        }
+        sk_gc_poison_dead_lines(blk);
       }
       sk_gc_prune_alloc_bits(blk);
       size_t free_lines = SK_GC_LINES_PER_BLOCK - occupied;
@@ -2494,25 +2521,7 @@ static void sk_gc_collect_minor_internal(void) {
     ylg = lg->young_next;
     lg->young_next = NULL;
     if (!lg->marked) {
-      if (lg->prev != NULL) {
-        lg->prev->next = lg->next;
-      } else {
-        g_gc_heap.large_list = lg->next;
-      }
-      if (lg->next != NULL) lg->next->prev = lg->prev;
-      sk_gc_large_set_remove(lg);
-      if (g_gc_heap.stress_mode) {
-        memset(lg + 1, 0xDE, lg->payload_size);
-      }
-      if (g_gc_heap.cur_large_bytes >= lg->payload_size) {
-        g_gc_heap.cur_large_bytes -= lg->payload_size;
-      }
-      {
-        sk_gc_region_t* lreg = sk_gc_find_region(lg->region_id);
-        if (lreg->large_count > 0) lreg->large_count--;
-      }
-      sk_gc_sys_free(lg, sizeof(sk_gc_large_t) + lg->payload_size);
-      g_gc_heap.freed_large++;
+      sk_gc_unlink_and_free_large(lg, 1);
     } else {
       lg->gen = SK_GC_GEN_OLD;
       promoted_bytes += lg->payload_size;
@@ -2700,11 +2709,7 @@ static void* sk_gc_par_sweep_worker(void* arg) {
     if (occupied > SK_GC_FIRST_DATA_LINE) {
       sk_gc_prune_alloc_bits(blk);
       if (job->stress_mode) {
-        for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK; l++) {
-          if (!sk_bit_test(blk->old_line_bits, l)) {
-            memset((char*)blk + (l << SK_GC_LINE_SHIFT), 0xDE, SK_GC_LINE_SIZE);
-          }
-        }
+        sk_gc_poison_dead_lines(blk);
       }
     }
   }
@@ -2966,13 +2971,7 @@ static void sk_gc_collect_major_internal(void) {
         sk_gc_find_region(blk->region_id)->old_bytes += bbytes;
         sk_gc_prune_alloc_bits(blk);
         if (g_gc_heap.stress_mode) {
-          for (size_t l = SK_GC_FIRST_DATA_LINE; l < SK_GC_LINES_PER_BLOCK;
-               l++) {
-            if (!sk_bit_test(blk->old_line_bits, l)) {
-              memset((char*)blk + (l << SK_GC_LINE_SHIFT), 0xDE,
-                     SK_GC_LINE_SIZE);
-            }
-          }
+          sk_gc_poison_dead_lines(blk);
         }
         size_t free_lines = SK_GC_LINES_PER_BLOCK - occupied;
         if (free_lines >= SK_GC_RECYCLE_MIN_LINES) {
@@ -2992,24 +2991,7 @@ static void sk_gc_collect_major_internal(void) {
   for (sk_gc_large_t* lg = g_gc_heap.large_list; lg != NULL;) {
     sk_gc_large_t* next_lg = lg->next;
     if (!lg->marked) {
-      if (lg->prev != NULL) {
-        lg->prev->next = next_lg;
-      } else {
-        g_gc_heap.large_list = next_lg;
-      }
-      if (next_lg != NULL) next_lg->prev = lg->prev;
-      if (g_gc_heap.stress_mode) {
-        memset(lg + 1, 0xDE, lg->payload_size);
-      }
-      if (g_gc_heap.cur_large_bytes >= lg->payload_size) {
-        g_gc_heap.cur_large_bytes -= lg->payload_size;
-      }
-      {
-        sk_gc_region_t* lreg = sk_gc_find_region(lg->region_id);
-        if (lreg->large_count > 0) lreg->large_count--;
-      }
-      sk_gc_sys_free(lg, sizeof(sk_gc_large_t) + lg->payload_size);
-      g_gc_heap.freed_large++;
+      sk_gc_unlink_and_free_large(lg, 0);
       large_changed = 1;
     } else {
       lg->gen = SK_GC_GEN_OLD;
@@ -3567,26 +3549,12 @@ static void sk_gc_region_free_detached(sk_gc_region_t* reg) {
     for (sk_gc_large_t* lg = g_gc_heap.large_list; lg != NULL;) {
       sk_gc_large_t* next_lg = lg->next;
       if (lg->region_id == rid) {
-        if (lg->prev != NULL) {
-          lg->prev->next = next_lg;
-        } else {
-          g_gc_heap.large_list = next_lg;
-        }
-        if (next_lg != NULL) next_lg->prev = lg->prev;
         if (lg->gen == SK_GC_GEN_YOUNG) {
           freed_young_bytes += lg->payload_size;
         }
-        if (g_gc_heap.cur_large_bytes >= lg->payload_size) {
-          g_gc_heap.cur_large_bytes -= lg->payload_size;
-        }
         // Remove in O(1) without allocating so freeing a region can never OOM
         // and leave freed pointers in `large_set` or a stuck `region_depth`.
-        sk_gc_large_set_remove(lg);
-        if (g_gc_heap.stress_mode) {
-          memset(lg + 1, 0xDE, lg->payload_size);
-        }
-        sk_gc_sys_free(lg, sizeof(sk_gc_large_t) + lg->payload_size);
-        g_gc_heap.freed_large++;
+        sk_gc_unlink_and_free_large(lg, 1);
       }
       lg = next_lg;
     }
