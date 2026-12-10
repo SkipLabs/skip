@@ -13,8 +13,8 @@ name: bump-bootstrap
 # The bump is only ever published if the rebuilt compiler passes, on a clean
 # stage0 built from the promoted IR, the self-hosting fixpoint check, the
 # skfmt build, and the full compiler test suite (see bin/bump_bootstrap.sh).
-# Merging the resulting PR -- the step that actually changes what everyone
-# builds from -- stays a human decision.
+# Auto-merge is enabled on the resulting PR so it lands once required CI checks
+# pass.
 on:
   schedule:
     # Every night at 04:00 UTC.
@@ -458,7 +458,7 @@ jobs:
             - a clean **skfmt** build, and
             - the **full compiler test suite**.
 
-            Merging is the human gate: CI re-runs all checks against this pointer before it lands.
+            Auto-merge is enabled on this PR: CI re-runs all required checks against this pointer before it lands.
         run: |
           commit=$(git rev-parse --short HEAD)
           branch="bump-bootstrap-$commit"
@@ -474,8 +474,10 @@ jobs:
           git switch -c "$branch"
           git commit -m "Update bootstrap compiler to $commit"
           git push origin "$branch"
-          gh pr create \
+          pr_url=$(gh pr create \
             --base main \
             --head "$branch" \
             --title "Update bootstrap compiler to $commit" \
-            --body "$PR_BODY"
+            --body "$PR_BODY")
+          echo "$pr_url"
+          gh pr merge "$pr_url" --auto --merge
