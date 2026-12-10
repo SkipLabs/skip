@@ -163,20 +163,21 @@ stage0/bin/skfmt: build/skfmt_out64.o $(call bootstrap_vtable_obj,skfmt) stage0/
 	mkdir -p $(@D)
 	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 
-# skc+skfmt are one grouped (&:) target: a single `skargo build --bins` run in
-# `stageN/target`. Once it finishes, `stageN/lib/libstd.sklib` runs `skargo
-# build --lib` against the same `stageN/target` (serialized after `skc` so they
-# never race on `state.db`, #1581), hitting `Fresh` on the already-compiled
-# `std [lib]` (#1985) and exporting `libstd.sklib` in <0.2s. `stageN/bin/skargo`
-# only needs `stage(N-1)` and gets its own target dir (`stageN/target-skargo`)
-# so it runs concurrently with `stageN/bin/skc` without racing on `state.db`.
-# It finishes in ~45s while `skc` is still in its early phase, well before
-# `skc` peaks near CI's 14 GiB RSS guard.
-stage1/bin/skc stage1/bin/skfmt &: stage0
-	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target
-stage1/lib/libstd.sklib: stage0 stage1/bin/skc
+# `stageN/bin/skc`, `stageN/lib/libstd.sklib`, and `stageN/bin/skfmt` are
+# serialized in `stageN/target` so they never race on `state.db` (#1581):
+# `libstd.sklib` hits `Fresh` on `std [lib]` (#1985) and exports in <0.2s, then
+# `skfmt` reuses the already-built dependencies. `stageN/bin/skargo` gets its
+# own `stageN/target-skargo` so it runs concurrently with `skc` (finishing in
+# ~45s, well before `skc` peaks near CI's 14 GiB RSS guard). Setting
+# `STAGE_DEPS=0` removes the inter-stage and `skc`->`skfmt` serialization so CI
+# can build `skc` and `skfmt`+`skargo` on separate runners in parallel.
+stage1/bin/skc: $(call stage_dep,0)
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage1/bin --target-dir stage1/target
+stage1/lib/libstd.sklib: $(call stage_dep,0) stage1/bin/skc
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --lib --out-dir stage1/lib --target-dir stage1/target --manifest-path ../prelude/Skargo.toml
-stage1/bin/skargo: stage0
+stage1/bin/skfmt: $(call stage_dep,0) $(if $(filter 1,$(STAGE_DEPS)),stage1/lib/libstd.sklib)
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage1/bin --target-dir stage1/target
+stage1/bin/skargo: $(call stage_dep,0)
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target-skargo --manifest-path ../skargo/Skargo.toml
 
 # Stage 2 and stage 3 build `skc` and `skfmt` as separate targets (serialized
@@ -253,38 +254,45 @@ stageD/bin/skargo: stageD/bin/skc stageD/lib/libstd.sklib
 stageD/bin/skfmt: stageD/bin/skc stageD/lib/libstd.sklib
 	PATH=$$(realpath stageD/bin):$(PATH) skargo build $(SKARGO_ARGS) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stageD/bin --target-dir stageD/target-skfmt
 
+PROMOTE_BINS ?= skc skargo skfmt
+
 .PHONY: promote
-promote: stage$(STAGE)
-	@set -eu; for name in skc skargo skfmt; do \
-	  target_dir=target; \
-	  if [ "$$name" = skargo ] && [ -d "stage$(STAGE)/target-skargo" ]; then target_dir=target-skargo; fi; \
-	  deps="stage$(STAGE)/$$target_dir/host/$(SKARGO_PROFILE)/deps"; \
-	  main=; for file in "$$deps"/$$name-*.ll; do \
-	    case "$$file" in *.vtables.ll) continue;; esac; \
-	    test -f "$$file" || continue; \
-	    test -z "$$main"; main=$$file; \
-	  done; \
-	  if [ -n "$$main" ]; then \
-	    cp "$$main" "bootstrap/$${name}_out64.ll"; \
-	    gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
-	    table=$${main%.ll}.vtables.ll; \
-	    if test -f "$$table"; then \
-	      cp "$$table" "bootstrap/$${name}_vtables64.ll"; \
-	      gzip --best --force --no-name "bootstrap/$${name}_vtables64.ll"; \
+promote: $(call stage_dep,$(STAGE))
+	@set -eu; pids=; for name in $(PROMOTE_BINS); do \
+	  ( \
+	    set -eu; \
+	    target_dir=target; \
+	    if [ "$$name" = skargo ] && [ -d "stage$(STAGE)/target-skargo" ]; then target_dir=target-skargo; fi; \
+	    deps="stage$(STAGE)/$$target_dir/host/$(SKARGO_PROFILE)/deps"; \
+	    main=; for file in "$$deps"/$$name-*.ll; do \
+	      case "$$file" in *.vtables.ll) continue;; esac; \
+	      test -f "$$file" || continue; \
+	      test -z "$$main"; main=$$file; \
+	    done; \
+	    if [ -n "$$main" ]; then \
+	      cp "$$main" "bootstrap/$${name}_out64.ll"; \
+	      gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
+	      table=$${main%.ll}.vtables.ll; \
+	      if test -f "$$table"; then \
+	        cp "$$table" "bootstrap/$${name}_vtables64.ll"; \
+	        gzip --best --force --no-name "bootstrap/$${name}_vtables64.ll"; \
+	      else \
+	        rm -f "bootstrap/$${name}_vtables64.ll.gz"; \
+	      fi; \
 	    else \
+	      objs=; for dir in "$$deps"/$$name-*.objs; do \
+	        test -d "$$dir" || continue; \
+	        test -z "$$objs"; objs=$$dir; \
+	      done; \
+	      test -n "$$objs"; \
+	      llvm-link -S "$$objs"/*.ll -o "bootstrap/$${name}_out64.ll"; \
+	      gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
 	      rm -f "bootstrap/$${name}_vtables64.ll.gz"; \
 	    fi; \
-	  else \
-	    objs=; for dir in "$$deps"/$$name-*.objs; do \
-	      test -d "$$dir" || continue; \
-	      test -z "$$objs"; objs=$$dir; \
-	    done; \
-	    test -n "$$objs"; \
-	    llvm-link -S "$$objs"/*.ll -o "bootstrap/$${name}_out64.ll"; \
-	    gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
-	    rm -f "bootstrap/$${name}_vtables64.ll.gz"; \
-	  fi; \
-	done
+	  ) & \
+	  pids="$$pids $$!"; \
+	done; \
+	status=0; for pid in $$pids; do wait "$$pid" || status=1; done; exit "$$status"
 	@echo "Push to bootstrap repository: cd $$(realpath ./bootstrap); git add -A; git commit -m 'Update to $(shell git describe --always)'; git push; cd -"
 
 .PHONY: install

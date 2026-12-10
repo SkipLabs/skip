@@ -210,7 +210,7 @@ class BootstrapModuleTests(unittest.TestCase):
             )
             return marked.group(1)
 
-        for n, prev in ((2, "stage1"), (3, "stage2")):
+        for n, prev in ((1, "stage0"), (2, "stage1"), (3, "stage2")):
             self.assertEqual(prereqs(database, f"stage{n}/bin/skc"), [prev])
             self.assertIn("--bin skc ", recipe(database, f"stage{n}/bin/skc"))
             self.assertNotIn("--bins", recipe(database, f"stage{n}/bin/skc"))
@@ -229,12 +229,25 @@ class BootstrapModuleTests(unittest.TestCase):
             )
 
         no_deps = self.make("-pRrq", "-n", "STAGE_DEPS=0").stdout
+        self.assertEqual(prereqs(no_deps, "stage1/bin/skc"), [])
+        self.assertEqual(prereqs(no_deps, "stage1/bin/skfmt"), [])
+        self.assertEqual(prereqs(no_deps, "stage1/bin/skargo"), [])
         self.assertEqual(prereqs(no_deps, "stage2/bin/skc"), [])
         self.assertEqual(prereqs(no_deps, "stage2/bin/skargo"), [])
         self.assertEqual(
             prereqs(no_deps, "stage2/lib/libstd.sklib"), ["stage2/bin/skc"]
         )
         self.assertEqual(prereqs(no_deps, "stage3/bin/skc"), [])
+
+    def test_selective_promote_bins(self):
+        result = self.make(
+            "STAGE_DEPS=0", "PROMOTE_BINS=skc", "promote", "STAGE=1"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            sorted(p.name for p in self.bootstrap.glob("*.gz")),
+            ["skc_out64.ll.gz"],
+        )
 
     def test_clean_stages_preserves_prelude_archives(self):
         build = self.root / "build"
