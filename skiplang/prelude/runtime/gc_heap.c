@@ -2293,7 +2293,12 @@ static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
       }
 
       // Pinned young block (or pin_all active): promote in place without
-      // moving.
+      // moving. On SKIP64, `mark_bits` is indexed by `obj`, so check it before
+      // dereferencing the object header / vtable / gctype.
+#ifdef SKIP64
+      size_t g = off >> 3;
+      if (sk_bit_test(blk->mark_bits, g)) return obj;
+#endif
       int is_str = 0;
       SKIP_gc_type_t* ty = NULL;
       size_t total_bytes = 0;
@@ -2308,17 +2313,15 @@ static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
             (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
             ty_is_array(ty));
       }
-      size_t g = (addr - base) >> 3;
 #else
       size_t g = ((uintptr_t)mem - base) >> 3;
+      if (sk_bit_test(blk->mark_bits, g)) return obj;
 #endif
-      if (!sk_bit_test(blk->mark_bits, g)) {
-        sk_bit_set(blk->mark_bits, g);
-        sk_gc_mark_line_span(blk->young_line_bits, base, (uintptr_t)mem,
-                             total_bytes);
-        if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
-          sk_gc_mark_stack_push(scan_q, obj);
-        }
+      sk_bit_set(blk->mark_bits, g);
+      sk_gc_mark_line_span(blk->young_line_bits, base, (uintptr_t)mem,
+                           total_bytes);
+      if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
+        sk_gc_mark_stack_push(scan_q, obj);
       }
       return obj;
     }
@@ -2641,17 +2644,17 @@ static void* sk_gc_par_mark_worker(void* arg) {
       uintptr_t base = (uintptr_t)blk;
       uintptr_t off = (uintptr_t)obj - base;
       if (off < SK_GC_DATA_START + sizeof(void*)) continue;
+      size_t g = off >> 3;
+      uint64_t gbit = (uint64_t)1 << (g & 63);
+      if (__atomic_load_n(&blk->mark_bits[g >> 6], __ATOMIC_RELAXED) & gbit) {
+        continue;
+      }
       int is_str = 0;
       SKIP_gc_type_t* ty = NULL;
       size_t total_bytes = 0;
       char* mem = sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
       if ((uintptr_t)mem < base + SK_GC_DATA_START ||
           (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
-        continue;
-      }
-      size_t g = ((uintptr_t)obj - base) >> 3;
-      uint64_t gbit = (uint64_t)1 << (g & 63);
-      if (__atomic_load_n(&blk->mark_bits[g >> 6], __ATOMIC_RELAXED) & gbit) {
         continue;
       }
       if (__atomic_fetch_or(&blk->mark_bits[g >> 6], gbit, __ATOMIC_RELAXED) &
@@ -2683,7 +2686,7 @@ static void* sk_gc_par_mark_worker(void* arg) {
     }
     if (h->large_set_len > 0) {
       sk_gc_large_t* lg = sk_gc_find_large_obj_in(h, obj);
-      if (lg != NULL &&
+      if (lg != NULL && __atomic_load_n(&lg->marked, __ATOMIC_RELAXED) == 0 &&
           __atomic_exchange_n(&lg->marked, 1, __ATOMIC_RELAXED) == 0) {
         lg->obj_ptr = obj;
         int is_str = 0;
@@ -2808,6 +2811,10 @@ static void sk_gc_collect_major_internal(void) {
       uintptr_t base = (uintptr_t)blk;
       uintptr_t off = (uintptr_t)obj - base;
       if (off < SK_GC_DATA_START + sizeof(void*)) continue;
+#ifdef SKIP64
+      size_t g = off >> 3;
+      if (sk_bit_test(blk->mark_bits, g)) continue;
+#endif
       int is_str = 0;
       SKIP_gc_type_t* ty = NULL;
       size_t total_bytes = 0;
@@ -2822,11 +2829,10 @@ static void sk_gc_collect_major_internal(void) {
             (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
             ty_is_array(ty));
       }
-      size_t g = ((uintptr_t)obj - base) >> 3;
 #else
       size_t g = ((uintptr_t)mem - base) >> 3;
-#endif
       if (sk_bit_test(blk->mark_bits, g)) continue;
+#endif
       sk_bit_set(blk->mark_bits, g);
       sk_gc_mark_line_span(blk->old_line_bits, base, (uintptr_t)mem,
                            total_bytes);
