@@ -1,0 +1,66 @@
+// Copyright (c) SkipLabs, Inc. and its affiliates. All rights reserved.
+// Licensed under the MIT License.
+//
+// Benchmark for skbigint (pure-Skip BigInt with 31-bit UInt32 limbs):
+// multi-limb multiply, Knuth Algorithm D divMod, pow, and decimal conversion.
+// Covers PRs #1731, #1740.
+
+fun emitMetric(name: String, value: Float, unit: String): void {
+  print_string(
+    `METRIC {"name":"${name}","value":${value},"unit":"${unit}","better":"lower","regression_pct":5.0}`,
+  )
+}
+
+fun elapsedMs(t0: Int, t1: Int): Float {
+  (t1 - t0).toFloat() / 1000000.0
+}
+
+fun main(): void {
+  args = Environ.args().collect(Array);
+  quick = args.size() >= 2 && args[1] == "--quick";
+
+  mulIters = if (quick) 2000 else 10000;
+  divIters = if (quick) 1000 else 5000;
+  strIters = if (quick) 100 else 500;
+
+  as_ = Array::fillBy(8, k -> SKBigInt.BigInt::fromInt(3).pow(480 + k * 7));
+  bs_ = Array::fillBy(8, k -> SKBigInt.BigInt::fromInt(7).pow(240 + k * 5));
+  bigs = Array::fillBy(8, k ->
+    SKBigInt.BigInt::fromInt(2)
+      .pow(1980 + k * 7)
+      .add(SKBigInt.BigInt::fromInt(123456789 + k))
+  );
+  divs = Array::fillBy(8, k ->
+    SKBigInt.BigInt::fromInt(10)
+      .pow(115 + k * 3)
+      .sub(SKBigInt.BigInt::fromInt(1 + k))
+  );
+
+  t0 = Time.time_ns();
+  acc = 0;
+  for (i in Range(0, mulIters)) {
+    prod = as_[i.and(7)].mul(bs_[(i + 3).and(7)]);
+    !acc = acc + prod.compare(SKBigInt.BigInt::zero).hash();
+  };
+  t1 = Time.time_ns();
+
+  t2 = Time.time_ns();
+  for (i in Range(0, divIters)) {
+    (q, r) = bigs[i.and(7)].divMod(divs[(i + 1).and(7)]);
+    !acc = acc + q.compare(r).hash();
+  };
+  t3 = Time.time_ns();
+
+  strs = bigs.map(x -> x.toString());
+  t4 = Time.time_ns();
+  for (i in Range(0, strIters)) {
+    parsed = SKBigInt.BigInt::fromString(strs[i.and(7)]).fromSome();
+    !acc = acc + parsed.toString().length();
+  };
+  t5 = Time.time_ns();
+
+  emitMetric("mul_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("divmod_ms", elapsedMs(t2, t3), "ms");
+  emitMetric("decimal_roundtrip_ms", elapsedMs(t4, t5), "ms");
+  if (acc == Int::min) print_error("sink")
+}
