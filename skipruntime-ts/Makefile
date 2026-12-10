@@ -9,6 +9,9 @@ export SKARGO_JOBS
 SKARGO_ONE_SHOT?=
 skargo_one_shot=$(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
 NPM_WORKSPACES=$(shell jq --raw-output "[.workspaces[] | select((startswith(\"sql\") or contains(\"examples\")) | not)] | map(\"-w \" + .) | .[]" ../package.json)
+# Use install-all when test-all or install-all is requested so `build` reuses
+# install-all instead of running a redundant `npm install $(NPM_WORKSPACES)`.
+INSTALL_TARGET?=$(if $(filter test-all install-all,$(MAKECMDGOALS)),install-all,install)
 
 .PHONY: default
 default: install
@@ -72,7 +75,7 @@ check-tscert: install-all-no-native
 	../bin/check-tscert.sh
 
 .PHONY: build
-build: install
+build: $(INSTALL_TARGET)
 	../bin/cd_sh .. "npm run build $(NPM_WORKSPACES) --if-present"
 
 .PHONY: docs
