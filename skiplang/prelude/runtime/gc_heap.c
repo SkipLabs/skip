@@ -2970,7 +2970,7 @@ static void sk_gc_collect_minor_internal(void) {
 
 #ifdef SKIP64
 #define SK_GC_PAR_CHUNK_SIZE 256U
-#define SK_GC_PAR_DONATE_THRESHOLD 512U
+#define SK_GC_PAR_DONATE_THRESHOLD 4U
 
 typedef struct sk_gc_par_chunk {
   struct sk_gc_par_chunk* next;
@@ -3065,8 +3065,17 @@ static void sk_gc_par_steal_donate(sk_gc_par_steal_t* steal,
   }
   size_t n = stack->head / 2;
   if (n > SK_GC_PAR_CHUNK_SIZE) n = SK_GC_PAR_CHUNK_SIZE;
-  stack->head -= n;
-  memcpy(chunk->items, stack->data + stack->head, n * sizeof(void*));
+  if (stack->head <= 512) {
+    // Donate the oldest (shallowest) entries from the bottom of the DFS stack
+    // so stolen work receives top-level subtrees rather than tiny leaves.
+    memcpy(chunk->items, stack->data, n * sizeof(void*));
+    size_t rem = stack->head - n;
+    memmove(stack->data, stack->data + n, rem * sizeof(void*));
+    stack->head = rem;
+  } else {
+    stack->head -= n;
+    memcpy(chunk->items, stack->data + stack->head, n * sizeof(void*));
+  }
   chunk->count = n;
   chunk->next = steal->head;
   steal->head = chunk;
