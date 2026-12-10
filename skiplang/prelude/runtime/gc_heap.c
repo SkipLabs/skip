@@ -3342,21 +3342,32 @@ static void sk_gc_region_restore_parent_cursors(sk_gc_region_t* parent) {
   sk_gc_clear_saved_cursors(parent);
 }
 
+static inline int sk_gc_ptr_in_region(const void* p, uint32_t rid) {
+  sk_gc_block_t* blk = sk_gc_find_block(p);
+  if (blk != NULL) return blk->region_id == rid;
+  if (g_gc_heap.large_set_len > 0) {
+    sk_gc_large_t* lg = sk_gc_find_large_obj(p);
+    if (lg != NULL && lg->region_id == rid) return 1;
+  }
+  return 0;
+}
+
+static inline int sk_gc_root_is_ignored(const void* p,
+                                        void* const* ignore_roots,
+                                        uint32_t ignore_count) {
+  for (uint32_t j = 0; j < ignore_count; j++) {
+    if (ignore_roots[j] == p) return 1;
+  }
+  return 0;
+}
+
 static void sk_gc_remset_prune_region(uint32_t rid) {
   if (g_gc_heap.remset_list_len == 0) return;
   size_t w = 0;
   int dropped = 0;
   for (size_t i = 0; i < g_gc_heap.remset_list_len; i++) {
     void* owner = g_gc_heap.remset_list[i];
-    int in_rid = 0;
-    sk_gc_block_t* blk = sk_gc_find_block(owner);
-    if (blk != NULL) {
-      if (blk->region_id == rid) in_rid = 1;
-    } else if (g_gc_heap.large_set_len > 0) {
-      sk_gc_large_t* lg = sk_gc_find_large_obj(owner);
-      if (lg != NULL && lg->region_id == rid) in_rid = 1;
-    }
-    if (in_rid) {
+    if (sk_gc_ptr_in_region(owner, rid)) {
       dropped = 1;
     } else {
       g_gc_heap.remset_list[w++] = owner;
@@ -3393,27 +3404,16 @@ __attribute__((noinline)) static int sk_gc_scan_region_range(
     uintptr_t w;
     memcpy(&w, (const void*)p, sizeof(w));
     if (__builtin_expect((w - rmin) >= rspan, 1)) continue;
-    int ignored = 0;
-    for (uint32_t j = 0; j < ignore_count; j++) {
-      if ((uintptr_t)ignore_roots[j] == w) {
-        ignored = 1;
-        break;
-      }
+    if (sk_gc_root_is_ignored((const void*)w, ignore_roots, ignore_count)) {
+      continue;
     }
-    if (ignored) continue;
     sk_gc_block_t* blk = sk_gc_find_block((const void*)w);
     if (blk != NULL) {
       if (blk->region_id != rid) continue;
       char* obj = sk_gc_find_obj_in_block(blk, w);
-      if (obj != NULL) {
-        int obj_ignored = 0;
-        for (uint32_t j = 0; j < ignore_count; j++) {
-          if (ignore_roots[j] == obj) {
-            obj_ignored = 1;
-            break;
-          }
-        }
-        if (!obj_ignored) return 1;
+      if (obj != NULL &&
+          !sk_gc_root_is_ignored(obj, ignore_roots, ignore_count)) {
+        return 1;
       }
       continue;
     }
@@ -3423,15 +3423,9 @@ __attribute__((noinline)) static int sk_gc_scan_region_range(
         size_t total_bytes = 0;
         char* obj = sk_gc_resolve_mem_to_obj((char*)(lg + 1), lg->payload_size,
                                              1, &total_bytes);
-        if (obj != NULL) {
-          int obj_ignored = 0;
-          for (uint32_t j = 0; j < ignore_count; j++) {
-            if (ignore_roots[j] == obj) {
-              obj_ignored = 1;
-              break;
-            }
-          }
-          if (obj_ignored) continue;
+        if (obj != NULL &&
+            sk_gc_root_is_ignored(obj, ignore_roots, ignore_count)) {
+          continue;
         }
         return 1;
       }
@@ -3456,7 +3450,6 @@ static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
                                                 uint32_t ignore_count) {
   if (reg->block_count == 0 && reg->large_count == 0) return 0;
   uint32_t rid = reg->id;
-  int has_large = reg->large_count > 0 && g_gc_heap.large_set_len > 0;
   // Never ignore `sk_gc_exn_root` or `SKIP_getExn()`: region evacuation cannot
   // rewrite the runtime's `exn` global, so if an active exception lives in
   // `rid`, fall back to a safe merge instead of leaving `SKIP_getExn()`
@@ -3464,31 +3457,14 @@ static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
   void* exn_checks[2] = {sk_gc_exn_root, SKIP_getExn()};
   for (size_t i = 0; i < 2; i++) {
     void* p = exn_checks[i];
-    if (p == NULL) continue;
-    sk_gc_block_t* blk = sk_gc_find_block(p);
-    if (blk != NULL && blk->region_id == rid) return 1;
-    if (has_large) {
-      sk_gc_large_t* lg = sk_gc_find_large_obj(p);
-      if (lg != NULL && lg->region_id == rid) return 1;
-    }
+    if (p != NULL && sk_gc_ptr_in_region(p, rid)) return 1;
   }
   for (size_t i = 0; i < g_gc_heap.pin_count; i++) {
     void* p = *sk_gc_pin_slot(i);
-    if (p == NULL) continue;
-    int ignored = 0;
-    for (uint32_t j = 0; j < ignore_count; j++) {
-      if (ignore_roots[j] == p) {
-        ignored = 1;
-        break;
-      }
+    if (p == NULL || sk_gc_root_is_ignored(p, ignore_roots, ignore_count)) {
+      continue;
     }
-    if (ignored) continue;
-    sk_gc_block_t* blk = sk_gc_find_block(p);
-    if (blk != NULL && blk->region_id == rid) return 1;
-    if (has_large) {
-      sk_gc_large_t* lg = sk_gc_find_large_obj(p);
-      if (lg != NULL && lg->region_id == rid) return 1;
-    }
+    if (sk_gc_ptr_in_region(p, rid)) return 1;
   }
   // Check exact shadow-stack roots (used on SKIP32): never free a region's
   // blocks while any live shadow-stack slot still points into it, or recycling
@@ -3496,13 +3472,7 @@ static int sk_gc_region_has_external_root_multi(const sk_gc_region_t* reg,
   for (sk_gc_frame_t* f = sk_gc_stack_top; f != NULL; f = f->prev) {
     for (uint32_t i = 0; i < f->count; i++) {
       void* p = f->roots[i];
-      if (p == NULL) continue;
-      sk_gc_block_t* blk = sk_gc_find_block(p);
-      if (blk != NULL && blk->region_id == rid) return 1;
-      if (has_large) {
-        sk_gc_large_t* lg = sk_gc_find_large_obj(p);
-        if (lg != NULL && lg->region_id == rid) return 1;
-      }
+      if (p != NULL && sk_gc_ptr_in_region(p, rid)) return 1;
     }
   }
 #ifdef SKIP64
