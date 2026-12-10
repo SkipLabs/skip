@@ -2504,90 +2504,106 @@ static inline uintptr_t sk_gc_find_young_entry(sk_gc_minor_ctx_t* mctx,
   }
 }
 
+__attribute__((noinline)) static void sk_gc_mark_pinned_young_slow(
+    sk_gc_mark_stack_t* scan_q, char* obj, uintptr_t base, uintptr_t off) {
+  // Pinned young block (or pin_all active): promote in place without moving.
+  // On SKIP64, `mark_bits` is indexed by `obj`, so check it before
+  // dereferencing the object header / vtable / gctype.
+  sk_gc_block_t* blk = (sk_gc_block_t*)base;
+#ifdef SKIP64
+  size_t g = off >> 3;
+  if (sk_bit_test(blk->mark_bits, g)) return;
+#else
+  (void)off;
+#endif
+  int is_str = 0;
+  SKIP_gc_type_t* ty = NULL;
+  size_t total_bytes = 0;
+  char* mem = sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
+  if ((uintptr_t)mem < base + SK_GC_DATA_START ||
+      (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
+    return;
+  }
+#ifdef SKIP64
+  if (!is_str && ty != NULL) {
+    sk_gc_record_vtable(
+        (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
+        ty_is_array(ty));
+  }
+#else
+  size_t g = ((uintptr_t)mem - base) >> 3;
+  if (sk_bit_test(blk->mark_bits, g)) return;
+#endif
+  sk_bit_set(blk->mark_bits, g);
+  sk_gc_mark_line_span(blk->young_line_bits, base, (uintptr_t)mem, total_bytes);
+  if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
+    sk_gc_mark_stack_push(scan_q, obj);
+  }
+}
+
+__attribute__((noinline)) static void sk_gc_mark_young_large_slow(
+    sk_gc_mark_stack_t* scan_q, char* obj) {
+  sk_gc_large_t* lg = sk_gc_find_large_obj(obj);
+  if (lg != NULL && lg->gen == SK_GC_GEN_YOUNG && !lg->marked) {
+    lg->marked = 1;
+    lg->obj_ptr = obj;
+    int is_str = 0;
+    SKIP_gc_type_t* ty = NULL;
+    size_t total_bytes = 0;
+    (void)sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
+#ifdef SKIP64
+    if (!is_str && ty != NULL) {
+      sk_gc_record_vtable(
+          (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
+          ty_is_array(ty));
+    }
+#endif
+    if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
+      sk_gc_mark_stack_push(scan_q, obj);
+    }
+  }
+}
+
+static char* sk_gc_evacuate_or_mark_entry(sk_gc_mark_stack_t* scan_q, char* obj,
+                                          uintptr_t entry,
+                                          sk_gc_minor_ctx_t* mctx) {
+  uintptr_t base = entry & ~SK_GC_BLOCK_MASK;
+  uintptr_t off = (uintptr_t)obj - base;
+  if (__builtin_expect(off < SK_GC_DATA_START + sizeof(void*), 0)) return obj;
+
+  if (__builtin_expect(!mctx->pin_all && (entry & 1) == 0, 1)) {
+    uintptr_t tag =
+        (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
+    if ((tag & 0x3) == 0x1) {
+      return (char*)(tag & ~(uintptr_t)1);
+    }
+    sk_gc_region_t* dst_reg = &g_gc_heap.region_stack[(entry >> 1) & 0xFF];
+    size_t alloc_sz = 0;
+    char* new_obj =
+        sk_gc_copy_forward_obj(scan_q, obj, base, dst_reg, &alloc_sz);
+    if (alloc_sz > 0) {
+      dst_reg->old_bytes += alloc_sz;
+      mctx->evac_bytes += alloc_sz;
+      mctx->evac_objs++;
+    }
+    return new_obj;
+  }
+
+  sk_gc_mark_pinned_young_slow(scan_q, obj, base, off);
+  return obj;
+}
+
 static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
                                     sk_gc_minor_ctx_t* mctx) {
   uintptr_t addr = (uintptr_t)obj;
   if ((uintptr_t)(addr - mctx->young_min) < mctx->young_span) {
-    uintptr_t base = addr & ~SK_GC_BLOCK_MASK;
-    uintptr_t entry = sk_gc_find_young_entry(mctx, base);
+    uintptr_t entry = sk_gc_find_young_entry(mctx, addr & ~SK_GC_BLOCK_MASK);
     if (entry != 0) {
-      uintptr_t off = addr - base;
-      if (off < SK_GC_DATA_START + sizeof(void*)) return obj;
-
-      if (!mctx->pin_all && (entry & 1) == 0) {
-        uintptr_t tag =
-            (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
-        if ((tag & 0x3) == 0x1) {
-          return (char*)(tag & ~(uintptr_t)1);
-        }
-        sk_gc_region_t* dst_reg = &g_gc_heap.region_stack[(entry >> 1) & 0xFF];
-        size_t alloc_sz = 0;
-        char* new_obj =
-            sk_gc_copy_forward_obj(scan_q, obj, base, dst_reg, &alloc_sz);
-        if (alloc_sz > 0) {
-          dst_reg->old_bytes += alloc_sz;
-          mctx->evac_bytes += alloc_sz;
-          mctx->evac_objs++;
-        }
-        return new_obj;
-      }
-
-      // Pinned young block (or pin_all active): promote in place without
-      // moving. On SKIP64, `mark_bits` is indexed by `obj`, so check it before
-      // dereferencing the object header / vtable / gctype.
-      sk_gc_block_t* blk = (sk_gc_block_t*)base;
-#ifdef SKIP64
-      size_t g = off >> 3;
-      if (sk_bit_test(blk->mark_bits, g)) return obj;
-#endif
-      int is_str = 0;
-      SKIP_gc_type_t* ty = NULL;
-      size_t total_bytes = 0;
-      char* mem = sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
-      if ((uintptr_t)mem < base + SK_GC_DATA_START ||
-          (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
-        return obj;
-      }
-#ifdef SKIP64
-      if (!is_str && ty != NULL) {
-        sk_gc_record_vtable(
-            (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
-            ty_is_array(ty));
-      }
-#else
-      size_t g = ((uintptr_t)mem - base) >> 3;
-      if (sk_bit_test(blk->mark_bits, g)) return obj;
-#endif
-      sk_bit_set(blk->mark_bits, g);
-      sk_gc_mark_line_span(blk->young_line_bits, base, (uintptr_t)mem,
-                           total_bytes);
-      if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
-        sk_gc_mark_stack_push(scan_q, obj);
-      }
-      return obj;
+      return sk_gc_evacuate_or_mark_entry(scan_q, obj, entry, mctx);
     }
   }
-
-  if ((uintptr_t)(addr - mctx->ylg_min) < mctx->ylg_span) {
-    sk_gc_large_t* lg = sk_gc_find_large_obj(obj);
-    if (lg != NULL && lg->gen == SK_GC_GEN_YOUNG && !lg->marked) {
-      lg->marked = 1;
-      lg->obj_ptr = obj;
-      int is_str = 0;
-      SKIP_gc_type_t* ty = NULL;
-      size_t total_bytes = 0;
-      (void)sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
-#ifdef SKIP64
-      if (!is_str && ty != NULL) {
-        sk_gc_record_vtable(
-            (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable),
-            ty_is_array(ty));
-      }
-#endif
-      if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
-        sk_gc_mark_stack_push(scan_q, obj);
-      }
-    }
+  if (__builtin_expect((uintptr_t)(addr - mctx->ylg_min) < mctx->ylg_span, 0)) {
+    sk_gc_mark_young_large_slow(scan_q, obj);
   }
   return obj;
 }
@@ -2604,11 +2620,19 @@ static void sk_gc_scan_and_update_children(sk_gc_mark_stack_t* scan_q,
   SK_GC_FOR_EACH_REF_SLOT(obj, ty, slot, {
     void* child = *slot;
     uintptr_t addr = (uintptr_t)child;
-    if ((uintptr_t)(addr - ymin) < yspan || (uintptr_t)(addr - lmin) < lspan) {
-      void* updated = sk_gc_evacuate_or_mark(scan_q, (char*)child, mctx);
-      if (updated != child) {
-        *slot = updated;
+    if ((uintptr_t)(addr - ymin) < yspan) {
+      uintptr_t entry = sk_gc_find_young_entry(mctx, addr & ~SK_GC_BLOCK_MASK);
+      if (entry != 0) {
+        void* updated =
+            sk_gc_evacuate_or_mark_entry(scan_q, (char*)child, entry, mctx);
+        if (updated != child) {
+          *slot = updated;
+        }
+      } else if (__builtin_expect((uintptr_t)(addr - lmin) < lspan, 0)) {
+        sk_gc_mark_young_large_slow(scan_q, (char*)child);
       }
+    } else if (__builtin_expect((uintptr_t)(addr - lmin) < lspan, 0)) {
+      sk_gc_mark_young_large_slow(scan_q, (char*)child);
     }
   });
 }
