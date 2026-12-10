@@ -291,4 +291,78 @@ fun testContextSyncRunsPostponedActions(): void {
   })
 }
 
+private fun restoreEnvVar(name: String, saved: ?String): void {
+  saved match {
+  | Some(v) -> Environ.set_var(name, v)
+  | None() -> Environ.remove_var(name)
+  }
+}
+
+@test
+fun testEnvFlagCacheAcrossPersistedSessions(): void {
+  savedProfile = Environ.varOpt("SKSTORE_PROFILE");
+  savedDelta = Environ.varOpt("SKSTORE_DELTA_LAZY_RETENTION");
+  savedParallel = Environ.varOpt("SKSTORE_PARALLEL_PROFILE");
+  try {
+    Environ.remove_var("SKSTORE_PROFILE");
+    Environ.remove_var("SKSTORE_DELTA_LAZY_RETENTION");
+    Environ.remove_var("SKSTORE_PARALLEL_PROFILE");
+
+    // Session 1: initialize persisted Context with all env flags unset.
+    SKStore.runLocked(SKStore.Context::create{}, context ~> {
+      SKTest.expectFalse(SKStore.skstoreProfileEnabled());
+      SKTest.expectFalse(SKStore.skstoreDeltaLazyRetentionEnabled());
+      SKTest.expectFalse(SKStore.skstoreParallelProfileEnabled());
+      _ = context.mkdir(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/env_cache_test/"),
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      );
+      context.update()
+    });
+
+    // Session 2: enable flags after Context is persisted; reopening the
+    // persisted Context via runLocked must see the updated flags (never stale
+    // values baked into the persisted Context).
+    Environ.set_var("SKSTORE_PROFILE", "1");
+    Environ.set_var("SKSTORE_DELTA_LAZY_RETENTION", "1");
+    Environ.set_var("SKSTORE_PARALLEL_PROFILE", "1");
+    SKStore.runLocked(SKStore.Context::create{}, context ~> {
+      SKTest.expectTrue(SKStore.skstoreProfileEnabled());
+      SKTest.expectTrue(SKStore.skstoreDeltaLazyRetentionEnabled());
+      SKTest.expectTrue(SKStore.skstoreParallelProfileEnabled());
+      // Repeated reads stay consistent without re-entering getenv.
+      SKTest.expectTrue(SKStore.skstoreProfileEnabled());
+      context.update()
+    });
+
+    // Session 3: clear flags again; reopening the persisted Context must not
+    // retain profile=true from Session 2 (including via runWithResult).
+    Environ.remove_var("SKSTORE_PROFILE");
+    Environ.remove_var("SKSTORE_DELTA_LAZY_RETENTION");
+    Environ.remove_var("SKSTORE_PARALLEL_PROFILE");
+    SKStore.runLocked(SKStore.Context::create{}, context ~> {
+      SKTest.expectFalse(SKStore.skstoreProfileEnabled());
+      SKTest.expectFalse(SKStore.skstoreDeltaLazyRetentionEnabled());
+      SKTest.expectFalse(SKStore.skstoreParallelProfileEnabled());
+      context.update()
+    });
+    _ = SKStore.runWithResult(context ~> {
+      SKTest.expectFalse(SKStore.skstoreProfileEnabled());
+      context.update()
+    }).fromSuccess();
+
+    restoreEnvVar("SKSTORE_PROFILE", savedProfile);
+    restoreEnvVar("SKSTORE_DELTA_LAZY_RETENTION", savedDelta);
+    restoreEnvVar("SKSTORE_PARALLEL_PROFILE", savedParallel)
+  } catch {
+  | exn ->
+    restoreEnvVar("SKSTORE_PROFILE", savedProfile);
+    restoreEnvVar("SKSTORE_DELTA_LAZY_RETENTION", savedDelta);
+    restoreEnvVar("SKSTORE_PARALLEL_PROFILE", savedParallel);
+    throw exn
+  }
+}
+
 module end;

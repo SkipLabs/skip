@@ -101,6 +101,41 @@ untracked native fun genSym(Int): Int;
 
 const debugMode: Bool = false;
 
+@allow_tracked_call
+@cpp_extern("SKIP_skstore_get_env_flags")
+@no_alloc
+private untracked native fun rawGetEnvFlags(): UInt32;
+
+@allow_tracked_call
+@cpp_extern("SKIP_skstore_set_env_flags")
+@no_alloc
+private untracked native fun rawSetEnvFlags(UInt32): void;
+
+private fun skstoreEnvFlags(): UInt32 {
+  flags = rawGetEnvFlags();
+  if (flags != UInt32::truncate(0)) return flags;
+  computed = UInt32::truncate(
+    1 +
+      (if (Environ.varOpt("SKSTORE_PROFILE").isSome()) 2 else 0) +
+      (if (Environ.varOpt("SKSTORE_DELTA_LAZY_RETENTION").isSome()) 4 else 0) +
+      (if (Environ.varOpt("SKSTORE_PARALLEL_PROFILE").isSome()) 8 else 0),
+  );
+  rawSetEnvFlags(computed);
+  computed
+}
+
+fun skstoreProfileEnabled(): Bool {
+  skstoreEnvFlags().and(UInt32::truncate(2)) != UInt32::truncate(0)
+}
+
+fun skstoreDeltaLazyRetentionEnabled(): Bool {
+  skstoreEnvFlags().and(UInt32::truncate(4)) != UInt32::truncate(0)
+}
+
+fun skstoreParallelProfileEnabled(): Bool {
+  skstoreEnvFlags().and(UInt32::truncate(8)) != UInt32::truncate(0)
+}
+
 /*****************************************************************************/
 /* The types used to manage dependencies. */
 /*****************************************************************************/
@@ -2087,7 +2122,7 @@ mutable class Context private {
     after: DirName ~> Bool,
     eligible: DirName ~> Bool,
   ): (Bool, Bool, Bool) {
-    profile = Environ.varOpt("SKSTORE_PROFILE").isSome();
+    profile = skstoreProfileEnabled();
     invariant(
       this.currentArrow().isNone(),
       "updateWithStatus cannot be called during update.",
@@ -3344,7 +3379,7 @@ fun runWithGcIntern(
   fork: ?String = None(),
   onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
 ): Contexts {
-  profile = Environ.varOpt("SKSTORE_PROFILE").isSome();
+  profile = skstoreProfileEnabled();
   sync = UInt32::truncate(if (isync) 1 else 0);
   if (!gHasContext(fork)) {
     gContextInit(initCtx, fork);
@@ -3730,7 +3765,7 @@ fun withRegionValue<T>(f: () ~> T): T {
 // A step must not publish region values through captured mutable state: every
 // region value needed by a later step must be reachable from the returned T.
 fun withRegionPipeline<T: frozen>(initial: T, step: T ~> ?T): void {
-  profile = Environ.varOpt("SKSTORE_PROFILE").isSome();
+  profile = skstoreProfileEnabled();
   state = initial;
   saved = newObstack();
   loop {
@@ -3795,7 +3830,7 @@ fun withCollectedRegion<T: frozen, R: frozen>(
       }
     }
   };
-  profile = Environ.varOpt("SKSTORE_PROFILE").isSome();
+  profile = skstoreProfileEnabled();
   saved = newObstack();
   state = (context.clone(), initial);
   loop {

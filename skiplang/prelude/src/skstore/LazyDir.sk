@@ -91,9 +91,7 @@ class TLazyDir{
   protected compareOnUpdate: Bool = false,
   // Fixed with the directory, including snapshots. This changes only cache
   // maintenance, never the retention window or dependency invalidation.
-  private deltaRetention: Bool = Environ.varOpt(
-    "SKSTORE_DELTA_LAZY_RETENTION",
-  ).isSome(),
+  private deltaRetention: Bool = skstoreDeltaLazyRetentionEnabled(),
 } extends LazyDir, TDir {
   fun totalEntryBytes(): Int {
     this.cachedTotalBytes

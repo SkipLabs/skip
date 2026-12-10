@@ -117,11 +117,28 @@ fun var(name: String): String {
 @allow_tracked_call
 @cpp_extern("SKIP_setenv")
 @no_alloc
-untracked native fun set_var(name: String, value: String): void;
+private untracked native fun rawSetVar(name: String, value: String): void;
 
 @allow_tracked_call
 @cpp_extern("SKIP_unsetenv")
 @no_alloc
-untracked native fun remove_var(name: String): void;
+private untracked native fun rawRemoveVar(name: String): void;
+
+@allow_tracked_call
+@cpp_extern("SKIP_skstore_invalidate_env_flags")
+@no_alloc
+private untracked native fun invalidateSkstoreEnvFlags(): void;
+
+@allow_tracked_call
+untracked fun set_var(name: String, value: String): void {
+  rawSetVar(name, value);
+  invalidateSkstoreEnvFlags()
+}
+
+@allow_tracked_call
+untracked fun remove_var(name: String): void {
+  rawRemoveVar(name);
+  invalidateSkstoreEnvFlags()
+}
 
 module end;
