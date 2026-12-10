@@ -90,7 +90,7 @@ static inline uint64_t sk_hash_chunk(sk_stack_t* st, uint64_t h, char* ohead,
 }
 
 static uint64_t sk_hash_obj(sk_stack_t* st, char* obj) {
-  if (obj < (char*)64) {
+  if ((uintptr_t)obj < 64) {
     return (uint64_t)(uintptr_t)obj;
   }
 
@@ -126,16 +126,18 @@ static uint64_t sk_hash_obj(sk_stack_t* st, char* obj) {
       while (ohead < end) {
         size_t rem_words = words;
         size_t mask_slot = 0;
+        char* co = ohead;
         while (rem_words > 0) {
           size_t chunk = rem_words < 64 ? rem_words : 64;
           uint64_t full_mask =
               chunk == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << chunk) - 1);
           uint64_t ref_bits = ref_mask[mask_slot] & full_mask;
-          h = sk_hash_chunk(st, h, ohead, chunk, ref_bits, full_mask);
-          ohead += chunk * sizeof(void*);
+          h = sk_hash_chunk(st, h, co, chunk, ref_bits, full_mask);
+          co += chunk * sizeof(void*);
           rem_words -= chunk;
           mask_slot++;
         }
+        ohead += step;
       }
     }
   }
@@ -158,7 +160,7 @@ static uint64_t sk_hash_obj(sk_stack_t* st, char* obj) {
 
 uint64_t SKIP_hash(void* obj) {
   char* root = (char*)obj;
-  if (root < (char*)64) {
+  if ((uintptr_t)root < 64) {
     return sk_hash_u64(SK_HASH_SEED, (uint64_t)(uintptr_t)root);
   }
   if (SKIP_is_string(root)) {
@@ -249,7 +251,7 @@ static inline void sk_hash128_chunk(sk_stack_t* st, sk_hash128_t* h,
 }
 
 static sk_hash128_t sk_hash_obj_128(sk_stack_t* st, char* obj) {
-  if (obj < (char*)64) {
+  if ((uintptr_t)obj < 64) {
     sk_hash128_t h = {SK_HASH_SEED, SK_HASH_SEED ^ sk_rapid_secret[2]};
     sk_hash128_mix_u64(&h, (uint64_t)(uintptr_t)obj);
     return h;
@@ -291,16 +293,18 @@ static sk_hash128_t sk_hash_obj_128(sk_stack_t* st, char* obj) {
       while (ohead < end) {
         size_t rem_words = words;
         size_t mask_slot = 0;
+        char* co = ohead;
         while (rem_words > 0) {
           size_t chunk = rem_words < 64 ? rem_words : 64;
           uint64_t full_mask =
               chunk == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << chunk) - 1);
           uint64_t ref_bits = ref_mask[mask_slot] & full_mask;
-          sk_hash128_chunk(st, &h, ohead, chunk, ref_bits, full_mask);
-          ohead += chunk * sizeof(void*);
+          sk_hash128_chunk(st, &h, co, chunk, ref_bits, full_mask);
+          co += chunk * sizeof(void*);
           rem_words -= chunk;
           mask_slot++;
         }
+        ohead += step;
       }
     }
   }
@@ -316,7 +320,7 @@ SkipUInt128 SKIP_hash128(void* obj) {
   sk_hash128_t h = {SK_HASH_SEED, SK_HASH_SEED ^ sk_rapid_secret[2]};
   char* root = (char*)obj;
 
-  if (root < (char*)64 || SKIP_is_string(root)) {
+  if ((uintptr_t)root < 64 || SKIP_is_string(root)) {
     sk_hash128_t obj_hash = sk_hash_obj_128(NULL, root);
     sk_hash128_mix_u64(&h, obj_hash.lo);
     sk_hash128_mix_u64(&h, obj_hash.hi);

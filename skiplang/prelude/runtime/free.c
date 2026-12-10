@@ -127,6 +127,7 @@ void sk_free_obj(sk_stack_t* st, char* obj) {
       while (ohead < end) {
         size_t rem_words = words;
         size_t mask_slot = 0;
+        char* co = ohead;
         while (rem_words > 0) {
           size_t chunk = rem_words < 64 ? rem_words : 64;
           uint64_t mask = ref_mask[mask_slot];
@@ -136,7 +137,7 @@ void sk_free_obj(sk_stack_t* st, char* obj) {
           while (mask != 0) {
             unsigned int bit = (unsigned int)__builtin_ctzll(mask);
             mask &= mask - 1;
-            void* ptr = *((void**)(ohead + (size_t)bit * sizeof(void*)));
+            void* ptr = *((void**)(co + (size_t)bit * sizeof(void*)));
 #ifndef SKIP64
             if (ptr != NULL && !sk_is_static(ptr))
 #endif
@@ -144,10 +145,11 @@ void sk_free_obj(sk_stack_t* st, char* obj) {
               sk_free_sk_stack_push(st, ptr, ptr);
             }
           }
-          ohead += chunk * sizeof(void*);
+          co += chunk * sizeof(void*);
           rem_words -= chunk;
           mask_slot++;
         }
+        ohead += step;
       }
     }
   }
@@ -203,6 +205,11 @@ static sk_free_tls_t* sk_free_tls_get(void) {
 }
 
 static void sk_free_stack_grow(sk_free_stack_t* st) {
+  if (st->cap > SIZE_MAX / (2 * sizeof(void*))) {
+    free(st->data);
+    fprintf(stderr, "Error: out of memory freeing persistent graph\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
   size_t ncap = st->cap == 0 ? STACK_INIT_CAPACITY : st->cap * 2;
   void** nd = (void**)realloc(st->data, ncap * sizeof(void*));
   if (nd == NULL) {
@@ -287,6 +294,7 @@ static void sk_free_obj_raw(sk_free_stack_t* st, char* obj) {
       while (ohead < end) {
         size_t rem_words = words;
         size_t mask_slot = 0;
+        char* co = ohead;
         while (rem_words > 0) {
           size_t chunk = rem_words < 64 ? rem_words : 64;
           uint64_t mask = ref_mask[mask_slot];
@@ -296,15 +304,16 @@ static void sk_free_obj_raw(sk_free_stack_t* st, char* obj) {
           while (mask != 0) {
             unsigned int bit = (unsigned int)__builtin_ctzll(mask);
             mask &= mask - 1;
-            void* ptr = *((void**)(ohead + (size_t)bit * sizeof(void*)));
+            void* ptr = *((void**)(co + (size_t)bit * sizeof(void*)));
             if (ptr != NULL && !sk_is_static(ptr)) {
               sk_free_stack_push(st, ptr);
             }
           }
-          ohead += chunk * sizeof(void*);
+          co += chunk * sizeof(void*);
           rem_words -= chunk;
           mask_slot++;
         }
+        ohead += step;
       }
     }
   }
@@ -419,9 +428,11 @@ void sk_free_external_pointers() {
 
   while (cursor != NULL) {
     sk_list_t* l = cursor;
-    uintptr_t count = sk_decr_ref_count(l->head);
-    if (count == 0) {
-      sk_free_obj_raw(st, l->head);
+    if (l->head != NULL && !sk_is_static(l->head)) {
+      uintptr_t count = sk_decr_ref_count(l->head);
+      if (count == 0) {
+        sk_free_obj_raw(st, l->head);
+      }
     }
     cursor = l->tail;
     sk_free_size(l, sizeof(sk_list_t));
@@ -453,9 +464,11 @@ void sk_free_external_pointers() {
 
   while (cursor != NULL) {
     sk_list_t* l = cursor;
-    uintptr_t count = sk_decr_ref_count(l->head);
-    if (count == 0) {
-      sk_free_obj(st, l->head);
+    if (l->head != NULL && !sk_is_static(l->head)) {
+      uintptr_t count = sk_decr_ref_count(l->head);
+      if (count == 0) {
+        sk_free_obj(st, l->head);
+      }
     }
     cursor = l->tail;
     sk_free_size(l, sizeof(sk_list_t));
