@@ -391,8 +391,75 @@ fun is_int_type(ty: N.Type_): Bool {
   }
 }
 
+private fun check_tagged_int_component(
+  context: mutable SKStore.Context,
+  childDir: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  cla: N.Class_def,
+): void {
+  // Walk shared ancestor base classes to find the transitive connected
+  // component of @tagged_int classes (matching reactive/Layout.sk).
+  visitedTagged = mutable UnorderedSet[cla.name.i1];
+  visitedBases = mutable UnorderedSet<String>[];
+  classQueue = mutable Vector[cla.name.i1];
+  baseQueue = mutable Vector<String>[];
+  anySingleBaseExceeds = false;
+  enqueueParents = (def: A.Class_def) -> {
+    for (ext in def.extends_) {
+      ext.parent.i0 match {
+      | A.Tclass((_, parentName)) ->
+        if (visitedBases.maybeInsert(parentName)) {
+          baseQueue.push(parentName)
+        }
+      | _ -> void
+      }
+    }
+  };
+  while (!classQueue.isEmpty() || !baseQueue.isEmpty()) {
+    while (!classQueue.isEmpty()) {
+      cName = classQueue.pop();
+      GlobalEnv.getClass(context, cName).each(enqueueParents)
+    };
+    while (!baseQueue.isEmpty()) {
+      bName = baseQueue.pop();
+      GlobalEnv.getClass(context, bName) match {
+      | Some(bDef) if (bDef.kind is A.KBase()) ->
+        enqueueParents(bDef);
+        directCount = 0;
+        for (childName in ChildMap.getChildren(context, childDir, bName)) {
+          GlobalEnv.getClass(context, childName) match {
+          | Some(
+            childDef,
+          ) if (
+            childDef.kind is A.KClass() &&
+            childDef.annotations.contains("@tagged_int")
+          ) ->
+            !directCount = directCount + 1;
+            if (visitedTagged.maybeInsert(childName)) {
+              classQueue.push(childName)
+            }
+          | _ -> void
+          }
+        };
+        if (directCount > 4) !anySingleBaseExceeds = true
+      | _ -> void
+      }
+    }
+  };
+  if (visitedTagged.size() > 4 && !anySingleBaseExceeds) {
+    sorted = visitedTagged.toArray().sorted();
+    if (cla.name.i1 == sorted[0]) {
+      SkipError.error(
+        cla.name.i0,
+        `Shared base-class hierarchy has ${sorted.size()} @tagged_int ` +
+          `subclasses (${sorted.join(", ")}); at most 4 are supported`,
+      )
+    }
+  }
+}
+
 fun check_class_rules(
   context: mutable SKStore.Context,
+  childDir: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
   cla: N.Class_def,
 ): void {
   cla.open_ match {
@@ -466,6 +533,9 @@ fun check_class_rules(
         cla.name.i0,
         "@tagged_int requires a single immutable Int field",
       )
+    };
+    if (cla.kind is A.KClass() && cla.value.isNone()) {
+      check_tagged_int_component(context, childDir, cla)
     }
   };
   if (cla.kind is A.KBase()) {
@@ -1826,7 +1896,7 @@ fun class_def(
     is_self_parameterized,
   };
   /* Checks that all the methods have valid implementations */
-  check_class_rules(context, cd1);
+  check_class_rules(context, childDir, cd1);
   /* check compatibility of ancestors, post-mutability propagation */
   !cd1 = SkipCheckVariance.class_def(context, cd1);
   cd1
