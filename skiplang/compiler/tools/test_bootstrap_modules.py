@@ -317,6 +317,74 @@ class BootstrapModuleTests(unittest.TestCase):
         self.assertTrue((build / "libskip_runtime64.a").exists())
         self.assertTrue((build / "libbacktrace.a").exists())
 
+    @unittest.skipUnless(shutil.which("llvm-link"), "llvm-link is required")
+    def test_same_ir_with_promoted_supports_cgu_objs(self):
+        script = (
+            Path(__file__).resolve().parents[3] / "bin" / "bump_bootstrap.sh"
+        ).read_text()
+        match = re.search(
+            r"^same_ir_with_promoted\(\) \{\n.*?\n\}\n",
+            script,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        fn_def = match.group(0)
+
+        # Replace monolithic skc IR with multi-module cgu_*.ll + vtables.ll.
+        for old in self.deps.glob("skc-*"):
+            old.unlink()
+        objs = self.deps / "skc-1.objs"
+        objs.mkdir()
+        (objs / "cgu_0.ll").write_text(
+            "define void @skc_a() {\n  ret void\n}\n"
+        )
+        (objs / "cgu_1.ll").write_text(
+            "define void @skc_b() {\n  ret void\n}\n"
+        )
+        (objs / "vtables.ll").write_text("; vtables\n")
+        promoted = self.make(
+            "STAGE_DEPS=0", "PROMOTE_BINS=skc", "promote", "STAGE=1"
+        )
+        self.assertEqual(promoted.returncode, 0, promoted.stderr)
+
+        build = self.root / "build"
+        build.mkdir()
+        (build / "skc_out64.ll").write_text(
+            gzip.decompress(
+                (self.bootstrap / "skc_out64.ll.gz").read_bytes()
+            ).decode()
+        )
+        (build / "skc_vtables64.ll").write_text(
+            gzip.decompress(
+                (self.bootstrap / "skc_vtables64.ll.gz").read_bytes()
+            ).decode()
+        )
+
+        def run_check():
+            return subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"shopt -s nullglob\n{fn_def}\nsame_ir_with_promoted stage1",
+                ],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+            )
+
+        self.assertEqual(run_check().returncode, 0)
+
+        # Mutating a cgu shard or vtables.ll must fail the promoted check.
+        (objs / "cgu_1.ll").write_text(
+            "define void @skc_b_changed() {\n  ret void\n}\n"
+        )
+        self.assertNotEqual(run_check().returncode, 0)
+        (objs / "cgu_1.ll").write_text(
+            "define void @skc_b() {\n  ret void\n}\n"
+        )
+        (objs / "vtables.ll").write_text("; vtables changed\n")
+        self.assertNotEqual(run_check().returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
