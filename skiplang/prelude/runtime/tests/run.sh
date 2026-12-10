@@ -252,6 +252,8 @@ clang --target=wasm32 -DSKIP32 -std=c2x -O2 -nostdlib -nostdlibinc -fno-builtin 
   --export=test_w10_major_early_oom_trigger \
   --export=test_w10_major_early_oom_check \
   --export=test_w11_string_alloc_overflow \
+  --export=test_w12_copy_forward_size_wrap \
+  --export=test_w13_minor_gc_oom_safe_young_set \
   "$runtime_test_dir/gc-edge-cases-wasm.o" "$runtime_test_dir/runtime32-specific.o" \
   -o "$runtime_test_dir/gc-edge-cases-wasm.wasm"
 node "$runtime_test_sources/gc_edge_cases_wasm.mjs" \

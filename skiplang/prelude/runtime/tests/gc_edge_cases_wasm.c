@@ -575,3 +575,93 @@ int test_w11_string_alloc_overflow(void) {
   (void)sk_string_alloc(0xFFFFFFF7u);
   return 1;
 }
+
+// W12: sk_gc_copy_forward_obj must reject a 32-bit-wrapping string size
+//      (0xFFFFFFF7u => header + size + 1 wraps to 0) instead of clamping to
+//      SK_GC_MIN_ALLOC and copying past the bounds check.
+int test_w12_copy_forward_size_wrap(void) {
+  init_wasm_heap(4 * 1024 * 1024);
+  SKIP_gc_enable();
+  sk_gc_block_t* blk = sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
+  uintptr_t base = (uintptr_t)blk;
+  sk_string_t* s = (sk_string_t*)(base + SK_GC_DATA_START);
+  s->size = 0xFFFFFFF7u;
+  s->hash = 0x80000002u;
+  sk_gc_mark_stack_t scan_q = {NULL, 0, 0};
+  sk_gc_mark_stack_init(&scan_q, 16);
+  size_t out_sz = 999;
+  char* res = sk_gc_copy_forward_obj(&scan_q, s->data, base,
+                                     &g_gc_heap.region_stack[0], &out_sz);
+  return (res == s->data && out_sz == 0) ? 0 : 1;
+}
+
+// W13: Minor GC must never fail with OOM while building its young_set cache
+//      on Wasm32 when linear memory is exhausted (both <= 128 and > 128 young
+//      blocks).
+int test_w13_minor_gc_oom_safe_young_set(void) {
+  init_wasm_heap(12 * 1024 * 1024);
+  SKIP_gc_enable();
+  g_gc_heap.min_nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.nursery_budget = 64 * 1024 * 1024;
+  g_gc_heap.fixed_nursery = 1;
+  // Pre-initialize mark_stack so only young_set could trigger an allocation.
+  sk_gc_mark_stack_init(&g_gc_heap.mark_stack, STACK_INIT_CAPACITY);
+
+  union {
+    sk_gc_frame_t hdr;
+    struct {
+      sk_gc_frame_t* prev;
+      uint32_t count;
+      uint32_t reserved;
+      void* roots[1];
+    } f;
+  } frame;
+  memset(&frame, 0, sizeof(frame));
+  SKIP_gc_push_frame(&frame.hdr, 1);
+
+  // Create 135 young blocks (> 32 and > 128) with one live chain in the first
+  // block (pinned) pointing to a child in an unpinned block (evacuated).
+  test_node_t* child = alloc_node(NULL, NULL, 777);
+  (void)sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
+  sk_gc_flush_cursors();
+  test_node_t* root = alloc_node(child, NULL, 888);
+  frame.f.roots[0] = root;
+  child = NULL;
+
+  // Allocate an OLD destination block beforehand so evacuation itself doesn't
+  // need OS memory, then allocate 135 dead young blocks.
+  sk_gc_block_t* pre_old = sk_gc_obtain_fresh_block_gen(SK_GC_KIND_SCAN, 0, 0);
+  g_gc_heap.region_stack[0].evac_blk[SK_GC_KIND_SCAN] = pre_old;
+  g_gc_heap.region_stack[0].evac_ptr[SK_GC_KIND_SCAN] =
+      (char*)pre_old + SK_GC_DATA_START;
+  g_gc_heap.region_stack[0].evac_end[SK_GC_KIND_SCAN] =
+      (char*)pre_old + SK_GC_BLOCK_SIZE;
+  for (int i = 0; i < 135; i++) {
+    (void)sk_gc_obtain_fresh_block(SK_GC_KIND_NOSCAN);
+  }
+  size_t blocks_before = g_gc_heap.block_set_len;
+
+  // Completely exhaust Wasm32 small-slot free lists and bump memory.
+  for (size_t s = 0; s < SK32_SMALL_SLOT_COUNT; s++) {
+    sk32_p_graph_partial[s] = NULL;
+    sk32_m_graph_partial[s] = NULL;
+    sk32_noscan_partial[s] = NULL;
+  }
+  for (size_t s = 0; s < SK_ALLOC_SLOT_COUNT; s++) sk32_large_free[s] = NULL;
+  sk32_free_segs = NULL;
+  sk32_free_seg_count = 0;
+  uintptr_t bp = ((uintptr_t)bump_pointer + SK32_SEG_MASK) & ~SK32_SEG_MASK;
+  bump_pointer = (unsigned char*)bp;
+  heap_end = (unsigned char*)bp;
+
+  // Minor GC must succeed without throwing OOM and reclaim the dead blocks.
+  SKIP_gc_collect_minor();
+  SKIP_gc_pop_frame(&frame.hdr);
+
+  test_node_t* r = (test_node_t*)frame.f.roots[0];
+  test_node_t* c = r != NULL ? (test_node_t*)r->a : NULL;
+  return (r != NULL && r->val == 888 && c != NULL && c->val == 777 &&
+          g_gc_heap.block_set_len < blocks_before - 100)
+             ? 0
+             : 1;
+}
