@@ -893,7 +893,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge / merge-queue) ' '┤' "$W")")
         local -a rows=()
         local sreason idx=0
-        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // ""), .title] | @tsv' <<<"$d")
+        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // "-"), .title] | @tsv' <<<"$d")
         UI_ROW_COUNT=${#rows[@]}
         if [ "$UI_ROW_COUNT" -eq 0 ]; then
             UI_SEL_IDX=0
@@ -920,7 +920,8 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 if [ "$bucket" = "ignored-red" ]; then
                     plain="${prefix}#${num}  $bucket  mss=$mss  $title"
                 elif [ "$bucket" = "stacked" ]; then
-                    plain="${prefix}#${num}  $bucket  ${sreason:-stacked}  $title"
+                    [ "$sreason" = "-" ] && sreason="stacked"
+                    plain="${prefix}#${num}  $bucket  ${sreason}  $title"
                 else
                     plain="${prefix}#${num}  $bucket  est=${est}s  mss=$mss  $title"
                 fi
@@ -975,23 +976,29 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
 }
 
 tui_read_key() { # $1=timeout seconds; sets UI_KEY (UP/DOWN/ESC/char/empty) without a subshell
-    local timeout=$1 key="" seq=""
+    local timeout=$1 key="" seq="" elapsed=0
     UI_KEY=""
-    if ! IFS= read -r -t "$timeout" -n 1 -s key; then
-        return 0
-    fi
-    if [ "$key" = $'\033' ]; then
-        # Bash 3.2 (macOS /bin/bash) requires an integer -t timeout; arrow keys
-        # send 2 bytes immediately (`[A`/`[B` or `OA`/`OB`) so -t 1 returns at once.
-        IFS= read -r -t 1 -n 2 -s seq || true
-        case "$seq" in
-            '[A' | 'OA') UI_KEY="UP" ;;
-            '[B' | 'OB') UI_KEY="DOWN" ;;
-            *) UI_KEY="ESC" ;;
-        esac
-    else
-        UI_KEY="$key"
-    fi
+    # Poll in 1s ticks so SIGWINCH (window resize) redraws within <=1s on
+    # Bash 3.2, where signals do not interrupt a multi-second `read -t`.
+    while [ "$elapsed" -lt "$timeout" ]; do
+        if IFS= read -r -t 1 -n 1 -s key; then
+            if [ "$key" = $'\033' ]; then
+                # Bash 3.2 (macOS /bin/bash) requires an integer -t timeout; arrow keys
+                # send 2 bytes immediately (`[A`/`[B` or `OA`/`OB`) so -t 1 returns at once.
+                IFS= read -r -t 1 -n 2 -s seq || true
+                case "$seq" in
+                    '[A' | 'OA') UI_KEY="UP" ;;
+                    '[B' | 'OB') UI_KEY="DOWN" ;;
+                    *) UI_KEY="ESC" ;;
+                esac
+            else
+                UI_KEY="$key"
+            fi
+            return 0
+        fi
+        [ "$UI_RESIZED" = "1" ] && return 0
+        elapsed=$((elapsed + 1))
+    done
 }
 
 tui_prompt_pr() { # $1=prompt text; reads PR number inline at bottom of screen
@@ -2915,8 +2922,9 @@ EOF
     local td_json td_out td_rc
     td_json='{"now":"2026-12-09T00:00:00Z","repo":"SkipLabs/skip","alive":"not running","state_dir":"/tmp","decision":{"action":"rebase","pr":10,"est":120},"dash":[{"number":10,"bucket":"rebase","est":120,"mss":"BEHIND","title":"first"},{"number":11,"bucket":"wait-merge","est":60,"mss":"CLEAN","title":"second"}],"work":[],"log":[]}'
     UI_SEL_IDX=0 UI_HELP=0 UI_MSG="hello"
-    td_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5)
+    td_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5 </dev/null)
     check "tui_draw: renders selected marker on first row" "1" "$(grep -c '▸ #10' <<<"$td_out")"
+    check "tui_draw: renders PR title when stackedReason is empty" "1" "$(grep -c 'first' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
     UI_ROW_COUNT=2 UI_SEL_IDX=0 UI_HELP=0
     td_rc=0; tui_dispatch_key "DOWN" || td_rc=$?
