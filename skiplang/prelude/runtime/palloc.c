@@ -34,6 +34,7 @@
 #endif
 
 #include "alloc_size_classes.h"
+#include "rapidhash.h"
 #include "runtime.h"
 
 // The default maximum mapping capacity: a persistent file grows on demand up
@@ -2290,6 +2291,19 @@ typedef struct {
   size_t len;
 } sk_compact_fwd_t;
 
+#define SK_COMPACT_DEDUP_MAX_BYTES ((size_t)4096)
+
+typedef struct {
+  uint64_t hash;
+  void* obj;
+} sk_compact_dedup_entry_t;
+
+typedef struct {
+  sk_compact_dedup_entry_t* entries;
+  size_t cap;
+  size_t len;
+} sk_compact_dedup_t;
+
 typedef struct {
   void** value;
   void** slot;
@@ -2370,6 +2384,94 @@ static void sk_compact_fwd_add(sk_compact_fwd_t* t, void* key, void* val) {
   t->len++;
 }
 
+static void sk_compact_dedup_init(sk_compact_dedup_t* t, size_t cap) {
+  t->entries = (sk_compact_dedup_entry_t*)calloc(cap, sizeof(*t->entries));
+  if (t->entries == NULL) {
+    fprintf(stderr,
+            "Error: out of memory initializing compaction dedup table\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
+  t->cap = cap;
+  t->len = 0;
+}
+
+static void sk_compact_dedup_grow(sk_compact_dedup_t* t) {
+  size_t ncap = t->cap * 2;
+  sk_compact_dedup_entry_t* ne =
+      (sk_compact_dedup_entry_t*)calloc(ncap, sizeof(*ne));
+  if (ne == NULL) {
+    fprintf(stderr, "Error: out of memory growing compaction dedup table\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
+  size_t mask = ncap - 1;
+  for (size_t i = 0; i < t->cap; i++) {
+    if (t->entries[i].obj != NULL) {
+      size_t idx = (size_t)t->entries[i].hash & mask;
+      while (ne[idx].obj != NULL) idx = (idx + 1) & mask;
+      ne[idx] = t->entries[i];
+    }
+  }
+  free(t->entries);
+  t->entries = ne;
+  t->cap = ncap;
+}
+
+static inline uint64_t sk_compact_dedup_hash(SKIP_gc_type_t* ty, void* vtable,
+                                             size_t len, const void* bytes,
+                                             size_t memsize) {
+  uint64_t type_tag = ty->m_typeIdentity != 0 ? (uint64_t)ty->m_typeIdentity
+                                              : (uint64_t)(uintptr_t)vtable;
+  uint64_t seed = SK_HASH_SEED ^ sk_rapid_mix(type_tag, (uint64_t)len);
+  seed = sk_rapid_mix(seed, (uint64_t)memsize);
+  return sk_rapidhash_bytes(bytes, memsize, seed);
+}
+
+static inline int sk_compact_dedup_equal(char* cand, char* src,
+                                         SKIP_gc_type_t* ty, void* vtable,
+                                         size_t len, size_t memsize) {
+  if (container_of(cand, sk_class_inst_t, data)->vtable != (void**)vtable) {
+    return 0;
+  }
+  if (skip_object_len(ty, cand) != len) {
+    return 0;
+  }
+  return memsize == 0 || memcmp(cand, src, memsize) == 0;
+}
+
+static void* sk_compact_dedup_find(sk_compact_dedup_t* t, uint64_t hash,
+                                   char* src, SKIP_gc_type_t* ty, void* vtable,
+                                   size_t len, size_t memsize) {
+  if (t->entries == NULL) return NULL;
+  size_t mask = t->cap - 1;
+  size_t idx = (size_t)hash & mask;
+  while (t->entries[idx].obj != NULL) {
+    if (t->entries[idx].hash == hash &&
+        sk_compact_dedup_equal((char*)t->entries[idx].obj, src, ty, vtable, len,
+                               memsize)) {
+      return t->entries[idx].obj;
+    }
+    idx = (idx + 1) & mask;
+  }
+  return NULL;
+}
+
+static void sk_compact_dedup_add(sk_compact_dedup_t* t, uint64_t hash,
+                                 void* obj) {
+  if (t->entries == NULL) {
+    sk_compact_dedup_init(t, 4096);
+  } else if ((t->len + 1) * 10 >= t->cap * 7) {
+    sk_compact_dedup_grow(t);
+  }
+  size_t mask = t->cap - 1;
+  size_t idx = (size_t)hash & mask;
+  while (t->entries[idx].obj != NULL) {
+    idx = (idx + 1) & mask;
+  }
+  t->entries[idx].hash = hash;
+  t->entries[idx].obj = obj;
+  t->len++;
+}
+
 static void sk_compact_stack_push(sk_compact_stack_t* st, void** value,
                                   void** slot) {
   if (st->len == st->cap) {
@@ -2397,6 +2499,7 @@ static void* sk_compact_clone_graph(void* root) {
 
   sk_compact_fwd_t fwd;
   sk_compact_fwd_init(&fwd, 4096);
+  sk_compact_dedup_t dedup = {NULL, 0, 0};
 
   sk_compact_stack_t st = {NULL, 0, 0};
 
@@ -2441,6 +2544,21 @@ static void* sk_compact_clone_graph(void* root) {
     size_t leftsize = uninterned_metadata_byte_size(ty);
     size_t alloc_size = memsize + leftsize + sizeof(uintptr_t);
     int is_noscan = ((ty->m_refsHintMask & 1) == 0);
+    int can_dedup = is_noscan && memsize <= SK_COMPACT_DEDUP_MAX_BYTES;
+    uint64_t dedup_hash = 0;
+    if (can_dedup) {
+      void* vtable = (void*)container_of(src, sk_class_inst_t, data)->vtable;
+      dedup_hash = sk_compact_dedup_hash(ty, vtable, len, src, memsize);
+      void* dup = sk_compact_dedup_find(&dedup, dedup_hash, src, ty, vtable,
+                                        len, memsize);
+      if (dup != NULL) {
+        sk_incr_ref_count(dup);
+        sk_compact_fwd_add(&fwd, src, dup);
+        *cell.slot = dup;
+        continue;
+      }
+    }
+
     char* raw = is_noscan ? (char*)sk_palloc_noscan(alloc_size)
                           : (char*)sk_palloc(alloc_size);
     *(uintptr_t*)raw = 1;  // initial refcount = 1
@@ -2448,6 +2566,9 @@ static void* sk_compact_clone_graph(void* root) {
     memcpy(dst_meta, src - leftsize, leftsize + memsize);
     char* dst = dst_meta + leftsize;
 
+    if (can_dedup) {
+      sk_compact_dedup_add(&dedup, dedup_hash, dst);
+    }
     sk_compact_fwd_add(&fwd, src, dst);
     *cell.slot = dst;
 
@@ -2516,6 +2637,7 @@ static void* sk_compact_clone_graph(void* root) {
 
   free(st.data);
   free(fwd.entries);
+  free(dedup.entries);
   return new_root;
 }
 

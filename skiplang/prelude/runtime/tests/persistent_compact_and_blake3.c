@@ -372,6 +372,269 @@ static void test_wide_refmask_and_ptr_array_compaction(void) {
   assert(SKIP_get_persistent_live_bytes() == 0);
 }
 
+typedef struct {
+  int64_t x;
+  int64_t y;
+} noscan_leaf_t;
+
+static SKIP_gc_type_t noscan_leaf_type_A = {
+    .m_refsHintMask = 0,
+    .m_kind = kSkipGcKindClass,
+    .m_hasName = 0,
+    .m_userByteSize = sizeof(noscan_leaf_t),
+    .m_typeIdentity = 501,
+};
+
+static SKIP_gc_type_t noscan_leaf_type_B = {
+    .m_refsHintMask = 0,
+    .m_kind = kSkipGcKindClass,
+    .m_hasName = 0,
+    .m_userByteSize = sizeof(noscan_leaf_t),
+    .m_typeIdentity = 502,
+};
+
+static SKIP_gc_type_t noscan_u8_array_type = {
+    .m_refsHintMask = 0,
+    .m_kind = kSkipGcKindArray,
+    .m_hasName = 0,
+    .m_userByteSize = sizeof(uint8_t),
+    .m_typeIdentity = 503,
+};
+
+static void* noscan_leaf_vtable_A[2] = {NULL, &noscan_leaf_type_A};
+static void* noscan_leaf_vtable_B[2] = {NULL, &noscan_leaf_type_B};
+static void* noscan_u8_array_vtable[2] = {NULL, &noscan_u8_array_type};
+
+static noscan_leaf_t* alloc_persistent_noscan_leaf(void** vtable, int64_t x,
+                                                   int64_t y) {
+  size_t total = sizeof(uintptr_t) + sizeof(void*) + sizeof(noscan_leaf_t);
+  char* raw = (char*)sk_palloc_noscan(total);
+  *(uintptr_t*)raw = 1;
+  char* meta = raw + sizeof(uintptr_t);
+  *(void**)meta = vtable;
+  noscan_leaf_t* leaf = (noscan_leaf_t*)(meta + sizeof(void*));
+  leaf->x = x;
+  leaf->y = y;
+  return leaf;
+}
+
+static uint8_t* alloc_persistent_u8_array(size_t len, uint8_t fill) {
+  size_t total = sizeof(uintptr_t) + sizeof(sk_array_t) + len;
+  char* raw = (char*)sk_palloc_noscan(total);
+  *(uintptr_t*)raw = 1;
+  sk_array_t* hdr = (sk_array_t*)(raw + sizeof(uintptr_t));
+  hdr->unused_padding = 0;
+  hdr->length = (uint32_t)len;
+  hdr->vtable = noscan_u8_array_vtable;
+  uint8_t* data = (uint8_t*)hdr->data;
+  if (len > 0) memset(data, fill, len);
+  return data;
+}
+
+static void** alloc_persistent_ptr_array(size_t len) {
+  size_t total = sizeof(uintptr_t) + sizeof(sk_array_t) + len * sizeof(void*);
+  char* raw = (char*)sk_palloc(total);
+  *(uintptr_t*)raw = 1;
+  sk_array_t* hdr = (sk_array_t*)(raw + sizeof(uintptr_t));
+  hdr->unused_padding = 0;
+  hdr->length = (uint32_t)len;
+  hdr->vtable = ptr_array_vtable;
+  void** data = (void**)hdr->data;
+  memset(data, 0, len * sizeof(void*));
+  return data;
+}
+
+static void test_noscan_dedup_compaction(void) {
+  sk_create_mapping(NULL, 64 * 1024 * 1024);
+
+  // Register pinned types (Mutex, Condition, ExternalPointer) that happen to
+  // have m_refsHintMask == 0 and identical payload bytes, to verify they are
+  // never deduplicated or moved.
+  static SKIP_gc_type_t fake_mutex_type = {.m_refsHintMask = 0,
+                                           .m_kind = kSkipGcKindClass,
+                                           .m_hasName = 0,
+                                           .m_userByteSize = 40,
+                                           .m_typeIdentity = 601};
+  static SKIP_gc_type_t fake_cond_type = {.m_refsHintMask = 0,
+                                          .m_kind = kSkipGcKindClass,
+                                          .m_hasName = 0,
+                                          .m_userByteSize = 48,
+                                          .m_typeIdentity = 602};
+  static SKIP_gc_type_t fake_ep_type = {.m_refsHintMask = 0,
+                                        .m_kind = kSkipGcKindClass,
+                                        .m_hasName = 0,
+                                        .m_userByteSize = sizeof(test_ep_t),
+                                        .m_typeIdentity = 603};
+  static void* fake_mutex_vtable[2] = {NULL, &fake_mutex_type};
+  static void* fake_cond_vtable[2] = {NULL, &fake_cond_type};
+  static void* fake_ep_vtable[2] = {NULL, &fake_ep_type};
+
+  SKIP_gc_type_t* saved_ep_ty = epointer_ty;
+  SKIP_gc_type_t* saved_mutex_ty = sk_mutex_ty;
+  SKIP_gc_type_t* saved_cond_ty = sk_cond_ty;
+
+  // Allocate two identical pinned objects of each kind.
+  char* mut1_raw =
+      (char*)sk_palloc_noscan(sizeof(uintptr_t) + sizeof(void*) + 40);
+  *(uintptr_t*)mut1_raw = 1;
+  *(void**)(mut1_raw + sizeof(uintptr_t)) = fake_mutex_vtable;
+  void* mut1 = mut1_raw + sizeof(uintptr_t) + sizeof(void*);
+  memset(mut1, 0, 40);
+
+  char* mut2_raw =
+      (char*)sk_palloc_noscan(sizeof(uintptr_t) + sizeof(void*) + 40);
+  *(uintptr_t*)mut2_raw = 1;
+  *(void**)(mut2_raw + sizeof(uintptr_t)) = fake_mutex_vtable;
+  void* mut2 = mut2_raw + sizeof(uintptr_t) + sizeof(void*);
+  memset(mut2, 0, 40);
+
+  char* cond1_raw =
+      (char*)sk_palloc_noscan(sizeof(uintptr_t) + sizeof(void*) + 48);
+  *(uintptr_t*)cond1_raw = 1;
+  *(void**)(cond1_raw + sizeof(uintptr_t)) = fake_cond_vtable;
+  void* cond1 = cond1_raw + sizeof(uintptr_t) + sizeof(void*);
+  memset(cond1, 0, 48);
+
+  char* cond2_raw =
+      (char*)sk_palloc_noscan(sizeof(uintptr_t) + sizeof(void*) + 48);
+  *(uintptr_t*)cond2_raw = 1;
+  *(void**)(cond2_raw + sizeof(uintptr_t)) = fake_cond_vtable;
+  void* cond2 = cond2_raw + sizeof(uintptr_t) + sizeof(void*);
+  memset(cond2, 0, 48);
+
+  char* ep1_raw =
+      (char*)sk_palloc(sizeof(uintptr_t) + sizeof(void*) + sizeof(test_ep_t));
+  *(uintptr_t*)ep1_raw = 1;
+  *(void**)(ep1_raw + sizeof(uintptr_t)) = fake_ep_vtable;
+  test_ep_t* ep1 = (test_ep_t*)(ep1_raw + sizeof(uintptr_t) + sizeof(void*));
+  ep1->magic = 234567;
+  ep1->value = 7;
+  ep1->destructor = NULL;
+
+  char* ep2_raw =
+      (char*)sk_palloc(sizeof(uintptr_t) + sizeof(void*) + sizeof(test_ep_t));
+  *(uintptr_t*)ep2_raw = 1;
+  *(void**)(ep2_raw + sizeof(uintptr_t)) = fake_ep_vtable;
+  test_ep_t* ep2 = (test_ep_t*)(ep2_raw + sizeof(uintptr_t) + sizeof(void*));
+  ep2->magic = 234567;
+  ep2->value = 7;
+  ep2->destructor = NULL;
+
+  sk_mutex_ty = NULL;
+  sk_cond_ty = NULL;
+  SKIP_palloc_register_pinned_types(mut1, cond1);
+  epointer_ty = &fake_ep_type;
+
+  // Duplicate immutable noscan class instances (with DAG sharing on both).
+  noscan_leaf_t* leaf_a1 =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 11, 22);
+  noscan_leaf_t* leaf_a2 =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 11, 22);
+  noscan_leaf_t* leaf_a_diff =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 11, 99);
+  noscan_leaf_t* leaf_b_same_bytes =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_B, 11, 22);
+
+  // Duplicate immutable noscan arrays: non-empty, empty, distinct, and > 4096B.
+  uint8_t* arr1 = alloc_persistent_u8_array(64, 0x5a);
+  uint8_t* arr2 = alloc_persistent_u8_array(64, 0x5a);
+  uint8_t* arr_diff_len = alloc_persistent_u8_array(32, 0x5a);
+  uint8_t* empty1 = alloc_persistent_u8_array(0, 0);
+  uint8_t* empty2 = alloc_persistent_u8_array(0, 0);
+  uint8_t* big1 = alloc_persistent_u8_array(5000, 0x33);
+  uint8_t* big2 = alloc_persistent_u8_array(5000, 0x33);
+
+  // Root pointer array holding all test objects.
+  void** root = alloc_persistent_ptr_array(19);
+  root[0] = leaf_a1;
+  root[1] = leaf_a1;
+  sk_incr_ref_count(leaf_a1);
+  root[2] = leaf_a2;
+  root[3] = leaf_a2;
+  sk_incr_ref_count(leaf_a2);
+  root[4] = leaf_a_diff;
+  root[5] = leaf_b_same_bytes;
+  root[6] = arr1;
+  root[7] = arr2;
+  root[8] = arr_diff_len;
+  root[9] = empty1;
+  root[10] = empty2;
+  root[11] = big1;
+  root[12] = big2;
+  root[13] = mut1;
+  root[14] = mut2;
+  root[15] = cond1;
+  root[16] = cond2;
+  root[17] = ep1;
+  root[18] = ep2;
+
+  ginfo->contexts = (char*)root;
+  SkipInt live_before = SKIP_get_persistent_live_bytes();
+
+  // Force compaction and verify deduplication occurred.
+  assert(SKIP_palloc_compact_if_needed(1.0) == 1);
+  SkipInt live_after = SKIP_get_persistent_live_bytes();
+  assert(live_after < live_before);
+
+  void** new_root = (void**)ginfo->contexts;
+  assert(new_root != root);
+
+  // All 4 references to identical leaf_a1 / leaf_a2 must share one object with
+  // exact refcount == 4.
+  noscan_leaf_t* dedup_leaf = (noscan_leaf_t*)new_root[0];
+  assert(dedup_leaf != leaf_a1 && dedup_leaf != leaf_a2);
+  assert(new_root[1] == dedup_leaf);
+  assert(new_root[2] == dedup_leaf);
+  assert(new_root[3] == dedup_leaf);
+  assert(dedup_leaf->x == 11 && dedup_leaf->y == 22);
+  assert(sk_get_ref_count(dedup_leaf) == 4);
+
+  // Different bytes or different type identity must NOT be deduplicated.
+  assert(new_root[4] != dedup_leaf);
+  assert(((noscan_leaf_t*)new_root[4])->y == 99);
+  assert(sk_get_ref_count(new_root[4]) == 1);
+  assert(new_root[5] != dedup_leaf);
+  assert(get_gc_type((char*)new_root[5]) == &noscan_leaf_type_B);
+  assert(sk_get_ref_count(new_root[5]) == 1);
+
+  // Identical small arrays (non-empty and empty) must be deduplicated.
+  assert(new_root[6] == new_root[7]);
+  assert(skip_array_len((char*)new_root[6]) == 64);
+  assert(((uint8_t*)new_root[6])[0] == 0x5a &&
+         ((uint8_t*)new_root[6])[63] == 0x5a);
+  assert(sk_get_ref_count(new_root[6]) == 2);
+  assert(new_root[8] != new_root[6]);
+  assert(skip_array_len((char*)new_root[8]) == 32);
+  assert(sk_get_ref_count(new_root[8]) == 1);
+  assert(new_root[9] == new_root[10]);
+  assert(skip_array_len((char*)new_root[9]) == 0);
+  assert(sk_get_ref_count(new_root[9]) == 2);
+
+  // Oversized noscan arrays (> SK_COMPACT_DEDUP_MAX_BYTES) are NOT deduped.
+  assert(new_root[11] != new_root[12]);
+  assert(sk_get_ref_count(new_root[11]) == 1);
+  assert(sk_get_ref_count(new_root[12]) == 1);
+
+  // Pinned types (Mutex, Condition, ExternalPointer) stay at original distinct
+  // addresses with refcount == 1.
+  assert(new_root[13] == mut1 && new_root[14] == mut2);
+  assert(sk_get_ref_count(mut1) == 1 && sk_get_ref_count(mut2) == 1);
+  assert(new_root[15] == cond1 && new_root[16] == cond2);
+  assert(sk_get_ref_count(cond1) == 1 && sk_get_ref_count(cond2) == 1);
+  assert(new_root[17] == ep1 && new_root[18] == ep2);
+  assert(sk_get_ref_count(ep1) == 1 && sk_get_ref_count(ep2) == 1);
+
+  // Freeing the compacted graph must release every object cleanly with zero
+  // leaks and zero double-frees.
+  sk_free_root(ginfo->contexts);
+  ginfo->contexts = NULL;
+  assert(SKIP_get_persistent_live_bytes() == 0);
+
+  epointer_ty = saved_ep_ty;
+  sk_mutex_ty = saved_mutex_ty;
+  sk_cond_ty = saved_cond_ty;
+}
+
 static void test_anonymous_compaction(void) {
   // Anonymous (no-file) mapping lives at an OS-chosen address (not
   // BOTTOM_ADDR). Verify threshold compaction still triggers and is idempotent
@@ -405,6 +668,7 @@ int main(void) {
   test_persistent_compaction();
   test_anonymous_compaction();
   test_wide_refmask_and_ptr_array_compaction();
+  test_noscan_dedup_compaction();
   printf("persistent compact and canonical blake3: OK\n");
   return 0;
 }
