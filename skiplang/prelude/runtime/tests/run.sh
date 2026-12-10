@@ -60,6 +60,11 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
   -o "$runtime_test_dir/gc-edge-cases-native"
 "$runtime_test_dir/gc-edge-cases-native"
 
+clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  "$gensym_gc_flag" -fsanitize=undefined -fsanitize-trap=all -pthread \
+  "$runtime_test_sources/gc_heap_stress.c" -o "$runtime_test_dir/gc-heap-stress"
+"$runtime_test_dir/gc-heap-stress"
+
 if [ "$(uname -s)" = Darwin ]; then
   lbt_cfg_dir="$runtime_test_sources/../libbacktrace_config/darwin"
   lbt_fmt_src="$runtime_test_sources/../../libbacktrace/macho.c"
@@ -162,11 +167,6 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
   -Wl,--gc-sections -pthread "$runtime_test_sources/persistent_segments_reclaim.c" \
   -o "$runtime_test_dir/segments-reclaim"
 "$runtime_test_dir/segments-reclaim"
-
-clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
-  -Wl,--gc-sections -fsanitize=undefined -fsanitize-trap=all -pthread \
-  "$runtime_test_sources/gc_heap_stress.c" -o "$runtime_test_dir/gc-heap-stress"
-"$runtime_test_dir/gc-heap-stress"
 
 clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   -Wl,--gc-sections -fsanitize=undefined -fsanitize-trap=all -pthread \
