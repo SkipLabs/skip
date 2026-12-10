@@ -245,7 +245,7 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
 - **Directory removal & persistent diagnostics/compaction**:
   - `context.dropDir(dirName)` — removes an `EagerDir` or `LazyDir`, clears its lazy retention/transient bookkeeping, and invalidates `dirTag` readers.
   - `context.persistentStats(): (Int, Int, Int)` — returns `(liveBytes, mappedBytes, punchedBytes)` across the main and `.blobs` persistent pools.
-  - `Context::compactPersistentHeap(threshold: Float = 0.5): Bool` and `context.compactPersistentIfNeeded(thresholdOpt: ?Float = None()): Bool` — clones `ginfo->contexts` into fresh dense 64 KiB segments and reclaims emptied segments via `FALLOC_FL_PUNCH_HOLE` / `MADV_DONTNEED` when reclaimable fragmentation justifies compaction (or unconditionally for `threshold >= 1.0`).
+  - `Context::compactPersistentHeap(threshold: Float = 0.5): Bool` and `context.compactPersistentIfNeeded(thresholdOpt: ?Float = None()): Bool` — clones `ginfo->contexts` into fresh dense 64 KiB segments (deduplicating immutable `noscan` leaves up to 4 KiB while pinning `ExternalPointer`, `Mutex`, and `Condition` objects in place) and reclaims emptied segments via `FALLOC_FL_PUNCH_HOLE` / `MADV_DONTNEED` when reclaimable fragmentation justifies compaction (or unconditionally for `threshold >= 1.0`).
   - `context.dumpPersistentBreakdown()` — walks the live persistent graph and prints per-directory scan/noscan/string/array breakdown lines (`##BREAKDOWN_DIR##`), enabled in `skc` via `SKC_STATE_BREAKDOWN=1`.
 
 ### Obstack Regions, Compact Storage & Large-Graph Tuning
