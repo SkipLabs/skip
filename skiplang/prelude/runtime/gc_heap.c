@@ -2459,9 +2459,9 @@ static inline char* sk_gc_copy_forward_obj(sk_gc_mark_stack_t* scan_q,
 
 typedef struct {
   uintptr_t young_min;
-  uintptr_t young_max;
+  uintptr_t young_span;
   uintptr_t ylg_min;
-  uintptr_t ylg_max;
+  uintptr_t ylg_span;
   sk_gc_block_t* last_blk;
   int pin_all;
   size_t evac_bytes;
@@ -2471,8 +2471,7 @@ typedef struct {
 static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
                                     sk_gc_minor_ctx_t* mctx) {
   uintptr_t addr = (uintptr_t)obj;
-  if ((uintptr_t)(addr - mctx->young_min) <
-      (uintptr_t)(mctx->young_max - mctx->young_min)) {
+  if ((uintptr_t)(addr - mctx->young_min) < mctx->young_span) {
     sk_gc_block_t* blk =
         sk_gc_find_block_cached(&g_gc_heap, obj, &mctx->last_blk);
     if (blk != NULL) {
@@ -2482,6 +2481,11 @@ static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
       if (off < SK_GC_DATA_START + sizeof(void*)) return obj;
 
       if (!mctx->pin_all && !blk->pinned) {
+        uintptr_t tag =
+            (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
+        if ((tag & 0x3) == 0x1) {
+          return (char*)(tag & ~(uintptr_t)1);
+        }
         sk_gc_region_t* dst_reg = sk_gc_find_region(blk->region_id);
         size_t alloc_sz = 0;
         char* new_obj =
@@ -2529,7 +2533,7 @@ static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
     }
   }
 
-  if (addr >= mctx->ylg_min && addr < mctx->ylg_max) {
+  if ((uintptr_t)(addr - mctx->ylg_min) < mctx->ylg_span) {
     sk_gc_large_t* lg = sk_gc_find_large_obj(obj);
     if (lg != NULL && lg->gen == SK_GC_GEN_YOUNG && !lg->marked) {
       lg->marked = 1;
@@ -2558,9 +2562,14 @@ static void sk_gc_scan_and_update_children(sk_gc_mark_stack_t* scan_q,
   if (obj == NULL || SKIP_is_string(obj)) return;
   SKIP_gc_type_t* ty = get_gc_type(obj);
   if (ty == NULL || (ty->m_refsHintMask & 1) == 0) return;
+  uintptr_t ymin = mctx->young_min;
+  uintptr_t yspan = mctx->young_span;
+  uintptr_t lmin = mctx->ylg_min;
+  uintptr_t lspan = mctx->ylg_span;
   SK_GC_FOR_EACH_REF_SLOT(obj, ty, slot, {
     void* child = *slot;
-    if (child != NULL) {
+    uintptr_t addr = (uintptr_t)child;
+    if ((uintptr_t)(addr - ymin) < yspan || (uintptr_t)(addr - lmin) < lspan) {
       void* updated = sk_gc_evacuate_or_mark(scan_q, (char*)child, mctx);
       if (updated != child) {
         *slot = updated;
@@ -2590,10 +2599,10 @@ static void sk_gc_collect_minor_internal(void) {
 #endif
 
   sk_gc_minor_ctx_t mctx;
-  mctx.young_min = 0;
-  mctx.young_max = 0;
-  mctx.ylg_min = 0;
-  mctx.ylg_max = 0;
+  uintptr_t young_min = 0;
+  uintptr_t young_max = 0;
+  uintptr_t ylg_min = 0;
+  uintptr_t ylg_max = 0;
   mctx.last_blk = NULL;
   mctx.pin_all = (g_gc_heap.pin_all_depth > 0);
   mctx.evac_bytes = 0;
@@ -2607,20 +2616,24 @@ static void sk_gc_collect_minor_internal(void) {
        blk = blk->young_next) {
     blk->pinned = 0;
     uintptr_t base = (uintptr_t)blk;
-    if (mctx.young_min == 0 || base < mctx.young_min) mctx.young_min = base;
-    if (base + SK_GC_BLOCK_SIZE > mctx.young_max) {
-      mctx.young_max = base + SK_GC_BLOCK_SIZE;
+    if (young_min == 0 || base < young_min) young_min = base;
+    if (base + SK_GC_BLOCK_SIZE > young_max) {
+      young_max = base + SK_GC_BLOCK_SIZE;
     }
   }
   for (sk_gc_large_t* lg = g_gc_heap.young_large; lg != NULL;
        lg = lg->young_next) {
     lg->marked = 0;
     uintptr_t start = (uintptr_t)(lg + 1);
-    if (mctx.ylg_min == 0 || start < mctx.ylg_min) mctx.ylg_min = start;
-    if (start + lg->payload_size > mctx.ylg_max) {
-      mctx.ylg_max = start + lg->payload_size;
+    if (ylg_min == 0 || start < ylg_min) ylg_min = start;
+    if (start + lg->payload_size > ylg_max) {
+      ylg_max = start + lg->payload_size;
     }
   }
+  mctx.young_min = young_min;
+  mctx.young_span = young_max - young_min;
+  mctx.ylg_min = ylg_min;
+  mctx.ylg_span = ylg_max - ylg_min;
 
   // 2. Phase A: Scan ALL roots (native stack/registers, shadow stack, exn,
   //    pin_ring) and PIN every directly referenced young block before moving
