@@ -29,72 +29,44 @@
 #   is green again and GitHub auto-merge actually MERGES the PR, and only then
 #   moves to the next one.
 #
-# Usage: bin/merge-bot.sh [options] <command> [args]
+# Usage: bin/merge-bot.sh [options] [command] [args]
 #
-# Commands:
-#   scan                 List ready PRs (auto-merge + green CI; JSON on stdout,
-#                        up-to-date first, then fastest expected CI first)
-#   pick                 Print the scheduling decision as JSON:
-#                        {"action":"wait","pr":N}   green+up-to-date, wait for
-#                                                    the merge
-#                        {"action":"rebase","pr":N} green but needs rebase,
-#                                                    fastest expected CI first
-#                        {"action":"idle"}         nothing ready
-#   retry-red [--include-unautod]
-#                        Retry PRs whose CI is currently RED (auto-merge on):
-#                        rebase each onto origin/main and push (the push
-#                        re-triggers CI on the new head), one at a time, then
-#                        run the normal process loop. Use after landing a CI
-#                        fix on main: red-CI PRs are otherwise never
-#                        considered. PRs already up-to-date whose CI is still
-#                        red need a manual CI re-run (head unchanged -> no
-#                        push -> no new CI); those are only reported.
-#                        --include-unautod also retries red-CI PRs whose
-#                        auto-merge the bot itself disabled (it comments
-#                        "disabled auto-merge" when it does): auto-merge is
-#                        re-enabled for them first (MERGE_BOT_INCLUDE_UNAUTOD=1)
-#   status <pr>          Print the PR's current state as JSON
-#   board                One-shot plain-text dashboard: bot alive?, decision,
-#                        queue (per-PR bucket: rebase / wait-merge / ci-running /
-#                        stacked / ignored-red), in-flight worktrees, recent log
-#   ui [--start] [sec]   Unified interactive TUI (also launched by bare
-#   watch [sec]          `bin/merge-bot.sh` on a TTY, or `run` on a TTY with
-#                        --start): shows the live dashboard + lets you control
-#                        the bot (s: start/stop, d: detach, q: quit) and run
-#                        user-facing actions (↑/↓ select, l: enqueue PR #,
-#                        u: unauto, a: abort, o: open in browser, P: process,
-#                        R/U: retry-red, r: refresh, ?: help). Falls back to
-#                        the plain refreshing board when not a TTY or NO_COLOR
-#                        is set. `run`/`process` also self-update when a newer
-#                        version lands on origin/main (MERGE_BOT_NO_SELF_UPDATE=1)
-#   prepare <pr>         Rebase the PR onto origin/main in the bot's worktree.
-#                        Conflicts that only touch `version = "..."` lines in
-#                        Skargo.toml files are resolved automatically (the PR's
-#                        intended bump kind vs the merge-base version is applied
-#                        on top of main's version) and the rebase is continued;
-#                        anything else is left for the conflict fixer
-#                        Exit 0 = rebased cleanly (JSON on stdout);
-#                        exit 10 = conflicts, worktree left mid-rebase (JSON
-#                        with worktree/conflicted/verdict_file on stdout);
-#                        exit 11 = not processable (draft, no auto-merge,
-#                        fork without maintainer edits)
-#   push <pr>            Push the prepared worktree head to the PR branch
-#                        (--force-with-lease; refuses a dirty worktree)
-#   abort <pr>           Abort any in-progress rebase and drop the worktree
-#   wait <pr> [timeout]  Wait until the PR is MERGED. Exit 0 = merged,
-#                        11 = closed, 12 = required CI failed, 13 = timeout,
-#                        14 = auto-merge was disabled meanwhile, 15 = staled
-#                        (main moved while waiting and CI on the head is
-#                        complete; caller should re-rebase)
-#   comment <pr> <file>  Post a comment from a body file
-#   enqueue <pr>         Enable auto-merge on the PR, or add the `merge-queue`
-#                        label when GitHub auto-merge is unavailable (e.g. clean)
+# Interactive UI (user-facing, on a TTY):
+#   (no command)         Launch the unified TUI dashboard + bot controller
+#   ui [--start] [sec]   Same as bare invocation (--start auto-starts the bot;
+#   watch [sec]          default 5s refresh; non-TTY/NO_COLOR falls back to board)
+#   run                  On a TTY, launches the unified UI with --start
+#
+#   UI keybindings:
+#     j / ↓, k / ↑       Select PR in queue
+#     s                  Start / stop the merge-bot daemon
+#     l                  Enqueue any PR # (auto-merge, or merge-queue label)
+#     o / u / a / P      Open in browser / unauto / abort worktree / process PR
+#     R / U              Run retry-red / retry-red --include-unautod
+#     r / ? / d / q      Refresh / help / detach (leave bot running) / quit
+#
+# Script-facing CLI commands (non-interactive, keep exact args):
+#   run --headless       Run the unattended daemon loop (auto-updates from main
+#                        unless MERGE_BOT_NO_SELF_UPDATE=1)
+#   board                One-shot plain-text dashboard (decision, queue, log)
+#   scan                 List ready PRs as JSON (up-to-date first, then fastest CI)
+#   pick                 Print scheduling decision as JSON (wait / rebase / idle)
+#   status <pr>          Print one PR's current state as JSON
+#   enqueue <pr>         Enable auto-merge, or add `merge-queue` if already clean
 #   unauto <pr>          Disable auto-merge and remove `merge-queue` on the PR
-#   process <pr>         prepare [+ conflict fixer] + push + wait/fix-CI loop
-#   run [--headless]     Start the bot: on a TTY launches the unified UI with
-#                        auto-start; pass --headless (or non-TTY) to run the
-#                        daemon loop without a UI
-#   --selftest           Unit-test the readiness/CI-estimate jq logic and exit
+#   prepare <pr>         Rebase PR onto origin/main in a worktree (auto-resolves
+#                        version-only Skargo.toml conflicts; exit 0 clean,
+#                        10 conflicts, 11 not processable)
+#   push <pr>            Force-with-lease push the prepared worktree head
+#   abort <pr>           Abort any in-progress rebase and drop the worktree
+#   wait <pr> [timeout]  Wait until MERGED (exit 0 merged, 11 closed, 12 CI red,
+#                        13 timeout, 14 auto-merge off, 15 staled/BEHIND)
+#   comment <pr> <file>  Post a PR comment from a file
+#   process <pr>         Run prepare [+ conflict fixer] + push + wait/fix-CI loop
+#   retry-red [--include-unautod]
+#                        Rebase & re-trigger CI on red-CI queued PRs (pass
+#                        --include-unautod to also retry bot-disabled PRs)
+#   --selftest           Run built-in jq, fast-path, and TUI unit tests and exit
 #
 # Options (also settable via env vars):
 #   --repo OWNER/REPO    Target repo (default: parsed from origin; MERGE_BOT_REPO)
@@ -901,26 +873,33 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             frame+=("│ $(tui_fit "▶ decision: $act" "$cw") │") ;;
     esac
     if [ "$UI_HELP" = "1" ]; then
-        frame+=("$(tui_hline '├' ' KEYBINDINGS (press ? or Esc to close) ' '┤' "$W")")
+        frame+=("$(tui_hline '├' ' HELP & KEYBINDINGS (press ?, h, or Esc to close) ' '┤' "$W")")
         local -a hlines=(
             "  Navigation:"
             "    j / ↓        Select next PR in queue"
             "    k / ↑        Select previous PR in queue"
-            "  Bot & Queue Actions:"
-            "    s            Start or stop the merge-bot daemon"
-            "    l            Enqueue any PR # (auto-merge or merge-queue label)"
-            "    r            Refresh dashboard now"
-            "    R            Run retry-red in background (when bot is stopped)"
-            "    U            Run retry-red --include-unautod in background"
-            "  Selected PR Actions:"
+            "  Bot & Queue:"
+            "    s            Start or stop the background merge-bot daemon"
+            "    l            Enqueue any PR # (enables auto-merge, or adds '${QUEUE_LABEL}' if clean)"
+            "    r            Refresh dashboard immediately"
+            "    R            Run retry-red in background (stop bot first)"
+            "    U            Run retry-red --include-unautod in background (stop bot first)"
+            "  Selected PR:"
             "    o            Open selected PR in browser"
-            "    u            Disable auto-merge & remove merge-queue label"
+            "    u            Remove selected PR from queue (disable auto-merge + '${QUEUE_LABEL}')"
             "    a            Abort rebase & clean up worktree for selected PR"
-            "    P            Process selected PR once (when bot is stopped)"
+            "    P            Process selected PR once in background (stop bot first)"
             "  Session:"
             "    d            Detach UI (leave bot running in background)"
             "    q            Quit UI (stops bot if started from this UI)"
-            "    ?            Toggle this help screen"
+            "    ? / h / Esc  Toggle / close this help screen"
+            ""
+            "  Queue Buckets (auto-merge enabled OR '${QUEUE_LABEL}' label set):"
+            "    wait-merge   Green + up-to-date — GitHub auto-merge (or bot for label) lands it"
+            "    ci-running   CI pending (bot waits if up-to-date + auto-merge before picking next)"
+            "    rebase       Green + behind/conflicting — picked fastest expected CI first"
+            "    stacked      Deferred until parent PR merges (non-main base or Stacked on #N)"
+            "    ignored-red  Red CI — skipped until fixed or retried with R / U"
         )
         for line in "${hlines[@]}"; do
             frame+=("│ $(tui_fit "$line" "$cw") │")
@@ -1070,7 +1049,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw
     case "$key" in
         q) return 1 ;;
         d) return 2 ;;
-        '?')
+        '?' | h)
             UI_HELP=$((1 - UI_HELP))
             return 3
             ;;
