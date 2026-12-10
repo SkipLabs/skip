@@ -34,8 +34,14 @@ $(SDKMAN_DIR)/candidates/java/20.0.2-tem: $(SDKMAN_DIR)
 $(SDKMAN_DIR)/candidates/gradle: $(SDKMAN_DIR)/candidates/java/20.0.2-tem
 	@source $(SDKMAN_INIT) && sdk install gradle 8.3 1>&2 > $(SKDB_DATABASES)/install_gradle.log
 
+.PHONY: install-deps
+install-deps: $(SDKMAN_DIR)/candidates/gradle $(SKDB_DATABASES)
+
+.PHONY: build-skdb
+build-skdb: $(SKDB_CMD)
+
 .PHONY: install
-install: $(SDKMAN_DIR)/candidates/gradle $(SKDB_CMD) $(SKDB_DATABASES)
+install: install-deps build-skdb
 
 $(SKDB_DATABASES):
 	@mkdir -p $(SKDB_DATABASES)
