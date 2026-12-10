@@ -4732,12 +4732,31 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
   sk_gc_mark_stack_t scan_q = {NULL, 0, 0};
   sk_gc_mark_stack_init(&scan_q, STACK_INIT_CAPACITY);
 
+  // If a shadow-stack frame is active (`sk_gc_stack_top != NULL`), native C
+  // stack scanning is bypassed; push a local frame so `new_root` and the
+  // current `owner` stay rooted if allocation triggers a GC mid-transfer.
+  int pushed_frame = 0;
+  struct {
+    sk_gc_frame_t* prev;
+    uint32_t count;
+    uint32_t reserved;
+    void* roots[2];
+  } frame;
+  frame.roots[0] = NULL;
+  frame.roots[1] = NULL;
+  if (sk_gc_stack_top != NULL) {
+    SKIP_gc_push_frame((sk_gc_frame_t*)&frame, 2);
+    pushed_frame = 1;
+  }
+
   uint64_t start_gc = g_gc_heap.minor_collections + g_gc_heap.major_collections;
   uintptr_t last_blk = 0;
   void* new_root =
       sk_gc_worker_transfer_obj(det, &scan_q, (char*)root, &last_blk);
+  frame.roots[0] = new_root;
   while (scan_q.head > 0) {
     char* owner = (char*)sk_gc_mark_stack_pop(&scan_q);
+    frame.roots[1] = owner;
     if (owner == NULL || SKIP_is_string(owner)) continue;
     SKIP_gc_type_t* ty = get_gc_type(owner);
     if (ty == NULL || (ty->m_refsHintMask & 1) == 0) continue;
@@ -4761,6 +4780,9 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
     });
   }
 
+  if (pushed_frame) {
+    SKIP_gc_pop_frame((sk_gc_frame_t*)&frame);
+  }
   sk_gc_mark_stack_free(&scan_q);
   SKIP_gc_pin_all_pop();
   return new_root;

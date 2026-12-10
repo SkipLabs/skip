@@ -881,6 +881,57 @@ int main(void) {
     assert(get_sk_string(large_s)->size == 10000);
     assert(large_s[0] == 'W' && large_s[9999] == 'W');
     SKIP_gc_clear_pins();
+
+    // Also verify `SKIP_gc_worker_transfer` when an active shadow-stack frame
+    // (`sk_gc_stack_top != NULL`) is pushed and a mid-transfer GC runs under
+    // `stress_mode = 1` (0xDE poisoning): `new_root` and `owner` must stay
+    // rooted in the shadow stack so the in-flight graph is never swept!
+    {
+      union {
+        sk_gc_frame_t hdr;
+        struct {
+          sk_gc_frame_t* prev;
+          uint32_t count;
+          uint32_t reserved;
+          void* roots[1];
+        } f;
+      } sframe;
+      memset(&sframe, 0, sizeof(sframe));
+      SKIP_gc_push_frame(&sframe.hdr, 1);
+      sframe.f.roots[0] = parent_n;
+      gc_worker_stress_arg_t warg2 = {
+          sk_gc_get_current_heap(),
+          parent_n,
+          NULL,
+          NULL,
+      };
+      pthread_t tid2;
+      assert(pthread_create(&tid2, NULL, gc_worker_stress_entry, &warg2) == 0);
+      assert(pthread_join(tid2, NULL) == 0);
+
+      int saved_stress = g_gc_heap.stress_mode;
+      g_gc_heap.stress_mode = 1;
+      g_gc_heap.min_nursery_budget = 64 * 1024;
+      g_gc_heap.nursery_budget = 64 * 1024;
+      uint64_t minors_before2 = SKIP_gc_minor_collections();
+      test_node_t* chain2 =
+          (test_node_t*)SKIP_gc_worker_transfer(warg2.detached, warg2.root);
+      SKIP_gc_worker_release(warg2.detached);
+      assert(SKIP_gc_minor_collections() > minors_before2);
+      sframe.f.roots[0] = chain2;
+      SKIP_gc_collect_minor();
+      SKIP_gc_collect();
+      test_node_t* cur2 = chain2;
+      for (int i = 2499; i >= 0; i--) {
+        assert(cur2 != NULL && cur2->val == i);
+        cur2 = (test_node_t*)cur2->a;
+      }
+      assert(cur2 == NULL);
+      g_gc_heap.stress_mode = saved_stress;
+      g_gc_heap.min_nursery_budget = saved_min_nb;
+      g_gc_heap.nursery_budget = saved_nb;
+      SKIP_gc_pop_frame(&sframe.hdr);
+    }
   }
 
   // 15. Warm 64 KiB GC block pool reuse & bounded eviction:
