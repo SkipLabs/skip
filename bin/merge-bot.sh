@@ -733,7 +733,9 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     dec=$(printf '%s' "$scan" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
     ipr=$(jq -r '.[0].number // empty' <<<"$inflight")
     if [ -n "$ipr" ]; then
-        dec=$(jq -nc --argjson pr "$ipr" --argjson next "$dec" '{action:"wait-inflight", pr:$pr, next:$next}')
+        local icount
+        icount=$(jq 'length' <<<"$inflight")
+        dec=$(jq -nc --argjson pr "$ipr" --argjson count "$icount" --argjson next "$dec" '{action:"wait-inflight", pr:$pr, count:$count, next:$next}')
     fi
     dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" "$JQ_DASH" 2>/dev/null || echo '[]')
     works='[]'
@@ -753,8 +755,8 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         logj=$(tail -n 80 "$LOG_FILE" 2>/dev/null | perl -pe 's/^.*\r//' | jq -R . | jq -s .)
     fi
     jq -n --arg now "$now" --arg repo "$REPO" --arg alive "$alive" --arg sd "$STATE_DIR" \
-        --argjson dec "$dec" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" \
-        '{now:$now, repo:$repo, alive:$alive, state_dir:$sd, decision:$dec, dash:$dash, work:$works, log:$log}'
+        --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" \
+        '{now:$now, repo:$repo, alive:$alive, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log}'
 }
 
 cmd_board() {
@@ -763,6 +765,11 @@ cmd_board() {
     echo "merge-bot board — $(jq -r '.now // ""' <<<"$d")  repo=$(jq -r '.repo // "?"' <<<"$d")"
     echo "bot: $(jq -r '.alive // "?"' <<<"$d")   state-dir: $(jq -r .state_dir <<<"$d")"
     echo "decision: $(jq -c .decision <<<"$d")"
+    if [ "$(jq '(.racing // []) | length' <<<"$d")" -gt 0 ]; then
+        echo
+        echo "racing (up-to-date + auto-merge + CI running):"
+        jq -r '(.racing // [])[] | "  #\(.number)\t\(.mergeStateStatus)\t\(.title)"' <<<"$d"
+    fi
     echo
     echo "queue (open PRs with auto-merge):"
     if [ "$(jq '.dash | length' <<<"$d")" = "0" ]; then
@@ -847,7 +854,8 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     case "$act" in
         wait-inflight)
             pr=$(jq -r '.decision.pr // "?"' <<<"$d")
-            local nact npr nest next_str=""
+            local rcnt nact npr nest next_str=""
+            rcnt=$(jq -r '.decision.count // 1' <<<"$d")
             nact=$(jq -r '.decision.next.action // "idle"' <<<"$d")
             case "$nact" in
                 rebase)
@@ -860,7 +868,11 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     next_str=" · next: WAIT #$npr"
                     ;;
             esac
-            frame+=("│ ${C_BLUE}$(tui_fit "▶ waiting on #$pr (up-to-date + CI running)${next_str}" "$cw")${C_RESET} │") ;;
+            if [ "$rcnt" -gt 1 ]; then
+                frame+=("│ ${C_BLUE}$(tui_fit "▶ waiting on ${rcnt} racing PRs (up-to-date + CI running)${next_str}" "$cw")${C_RESET} │")
+            else
+                frame+=("│ ${C_BLUE}$(tui_fit "▶ waiting on #$pr (up-to-date + CI running)${next_str}" "$cw")${C_RESET} │")
+            fi ;;
         rebase)
             pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
             frame+=("│ ${C_YELLOW}$(tui_fit "▶ decision: REBASE #$pr (est-CI ${est}s)" "$cw")${C_RESET} │") ;;
@@ -905,6 +917,22 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             frame+=("│ $(tui_fit "$line" "$cw") │")
         done
     else
+        local -a racing_rows=()
+        while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), .title] | @tsv' <<<"$d")
+        if [ "${#racing_rows[@]}" -gt 0 ]; then
+            frame+=("$(tui_hline '├' ' RACING (up-to-date + auto-merge + CI running) ' '┤' "$W")")
+            local w_rpr=4 w_rmss=7 rnum rmss rtitle rline
+            for line in "${racing_rows[@]}"; do
+                IFS=$'\t' read -r rnum rmss rtitle <<<"$line"
+                [ $((${#rnum} + 1)) -gt "$w_rpr" ] && w_rpr=$((${#rnum} + 1))
+                [ "${#rmss}" -gt "$w_rmss" ] && w_rmss=${#rmss}
+            done
+            for line in "${racing_rows[@]}"; do
+                IFS=$'\t' read -r rnum rmss rtitle <<<"$line"
+                printf -v rline '  %-*s  %-*s  %s' "$w_rpr" "#$rnum" "$w_rmss" "$rmss" "$rtitle"
+                frame+=("│ ${C_BLUE}$(tui_fit "$rline" "$cw")${C_RESET} │")
+            done
+        fi
         frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge / merge-queue) ' '┤' "$W")")
         local -a rows=()
         local sreason idx=0
@@ -2964,9 +2992,10 @@ EOF
     check "tui_draw: aligns queue columns with header" "1" "$(grep -c 'PR.*BUCKET.*DETAIL.*STATUS.*TITLE' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
     local td_inf td_inf_out
-    td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"next":{"action":"rebase","pr":2055,"est":120}},"dash":[],"work":[],"log":[]}'
+    td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"count":2,"next":{"action":"rebase","pr":2055,"est":120}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","title":"first racer"},{"number":2068,"mergeStateStatus":"BLOCKED","title":"second racer"}],"dash":[],"work":[],"log":[]}'
     td_inf_out=$(COLUMNS=120 LINES=24 tui_draw "$td_inf" 5 </dev/null)
-    check "tui_draw: shows wait-inflight PR and next decision" "1" "$(grep -c 'waiting on #2066 (up-to-date + CI running) · next: REBASE #2055 (est-CI 120s)' <<<"$td_inf_out")"
+    check "tui_draw: shows wait-inflight racing count and next decision" "1" "$(grep -c 'waiting on 2 racing PRs (up-to-date + CI running) · next: REBASE #2055 (est-CI 120s)' <<<"$td_inf_out")"
+    check "tui_draw: renders RACING section with all racing PRs" "1/1/1" "$(grep -c 'RACING (up-to-date' <<<"$td_inf_out")/$(grep -c '#2066.*first racer' <<<"$td_inf_out")/$(grep -c '#2068.*second racer' <<<"$td_inf_out")"
     UI_ROW_COUNT=2 UI_SEL_IDX=0 UI_HELP=0
     td_rc=0; tui_dispatch_key "DOWN" || td_rc=$?
     check "tui_dispatch_key DOWN: moves selection to index 1 (rc=3 local redraw)" "1/3" "$UI_SEL_IDX/$td_rc"
