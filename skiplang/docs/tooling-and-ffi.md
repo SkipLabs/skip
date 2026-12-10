@@ -189,7 +189,7 @@ fun physEq<T>(a: T, b: T): Bool {
 
 Non-empty `value class`es (and tuples) are recursively scalarized into their leaf scalar types `(T0, T1, ...)` across `@cpp_export` and `@cpp_extern` boundaries with zero heap allocation:
 
-- **Field order**: use **positional** `value class Foo(a: T0, b: T1, ...)` for FFI boundaries so scalar leaf order matches declaration order. Named `value class Foo{...}` fields are ordered alphabetically (required fields before optional fields).
+- **Field order (positional only)**: FFI `value class`es must use **positional** fields (`value class Foo(a: T0, b: T1, ...)`), so scalar leaf order always matches declaration order. Named-field `value class Foo{...}` types are rejected at FFI boundaries (`@cpp_export`, `@cpp_extern`, `@cpp_runtime`, `@wasm_export`, `@export`, and `@cpp_export` class fields), including when nested inside positional `value class`es, tuples, or `Option<T>`.
 - **Scalar unboxing**: single-scalar immutable final `class`es (e.g. `class Wrapper(x: Int)`) unbox to their scalar leaf (not `ptr`), and `Option<T>` lowers to a `SentinelOption` (reusing a pointer/bool slot) or a `FlagOption` (`i1` + payload). When writing a C or LLVM IR shim, inspect the exact lowered signatures with `skc --emit=llvm-ir`.
 - **Parameters**: a `value class` parameter is flattened into individual scalar parameters in leaf order (with `zeroext` on `i1`/`i8`/`i16` leaves; empty `value class`es contribute zero parameters).
 - **Return LLVM IR**:
