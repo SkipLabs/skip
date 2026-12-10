@@ -213,12 +213,13 @@ char* SKIP_Obstack_alloc(size_t size) {
     return sk_obstack_gc_alloc_hook(size);
   }
   char* result;
-  size += 8;
   size = (size + 7) & ~7;
 
   if (head + size >= end) {
-    if (size + sizeof(sk_obstack_t) > PAGE_SIZE) {
-      result = sk_large_page(size);
+    // Only large pages keep a spare word ahead of the object (they can be
+    // adopted by the persistent heap as they are, which needs a count there).
+    if (size + 8 + sizeof(sk_obstack_t) > PAGE_SIZE) {
+      result = sk_large_page(size + 8);
       result += 8;
       return result;
     } else {
@@ -228,8 +229,6 @@ char* SKIP_Obstack_alloc(size_t size) {
 
   result = head;
   head += size;
-
-  result += 8;
   return result;
 }
 
@@ -403,21 +402,22 @@ static void sk_mark_region(void* root, sk_cell_t* pages, size_t count,
     size_t index = sk_get_obstack_idx(obj, pages, count);
     if (index >= count) continue;
     sk_obstack_t* source = pages[index].key;
-    size_t bit =
-        sk_is_large_page(source) ? 0 : (obj - (char*)source) / sizeof(void*);
+    int is_large = sk_is_large_page(source);
+    size_t bit = is_large ? 0 : (obj - (char*)source) / sizeof(void*);
     unsigned char mask = (unsigned char)(1u << (bit % 8));
     if (stats[index].seen[bit / 8] & mask) continue;
     stats[index].seen[bit / 8] |= mask;
-    if (sk_is_large_page(source)) stats[index].large_object = obj;
+    size_t spare = is_large ? 8 : 0;
+    if (is_large) stats[index].large_object = obj;
     if (SKIP_is_string(obj)) {
       size_t bytes = sk_string_header_size + get_sk_string(obj)->size + 1;
-      stats[index].live += (bytes + 8 + 7) & ~(size_t)7;
+      stats[index].live += (bytes + spare + 7) & ~(size_t)7;
       continue;
     }
     SKIP_gc_type_t* ty = get_gc_type(obj);
     size_t bytes = ty->m_userByteSize * skip_object_len(ty, obj);
     stats[index].live +=
-        (bytes + uninterned_metadata_byte_size(ty) + 8 + 7) & ~(size_t)7;
+        (bytes + uninterned_metadata_byte_size(ty) + spare + 7) & ~(size_t)7;
     if ((ty->m_refsHintMask & 1) == 0) continue;
     const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
     char* cursor = obj;
