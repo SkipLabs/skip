@@ -410,9 +410,14 @@ run_cli_no_link() {
     echo "FAIL min SKC_MCPU: compilation (see $out/min-skc-mcpu.out)"; return 1
   elif ! grep -Fxq -- "$want_cpu_flag" "$out/min-skc-mcpu.out"; then
     echo "FAIL min SKC_MCPU: expected $want_cpu_flag in link args (see $out/min-skc-mcpu.out)"; return 1
-  else
-    echo "ok   min --no-link (+ --mcpu / SKC_MCPU)"
+  elif ! (cd "$out" && SKC_MCPU=native run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --no-link --mcpu "" --export-function-as main=skip_main \
+      -O0 -o "min-mcpu-clear.bin" min.sk > "min-mcpu-clear.out" 2>&1); then
+    echo "FAIL min --mcpu clear: compilation (see $out/min-mcpu-clear.out)"; return 1
+  elif grep -qE '^-(mcpu|march)=' "$out/min-mcpu-clear.out"; then
+    echo "FAIL min --mcpu clear: expected --mcpu \"\" to override SKC_MCPU (see $out/min-mcpu-clear.out)"; return 1
   fi
+  echo "ok   min --no-link (+ --mcpu / SKC_MCPU)"
 }
 
 run_cli_emit_sklib() {

@@ -185,14 +185,10 @@ class Config{
       None()
     };
     target = results.maybeGetString("target").default(hostTarget());
-    mcpu = results.maybeGetString("mcpu") match {
-    | Some(s) if (!s.trim().isEmpty()) -> Some(s.trim())
-    | _ ->
-      Environ.varOpt("SKC_MCPU") match {
-      | Some(s) if (!s.trim().isEmpty()) -> Some(s.trim())
-      | _ -> None()
-      }
-    };
+    mcpu = resolveMcpu(
+      results.maybeGetString("mcpu"),
+      Environ.varOpt("SKC_MCPU"),
+    );
     optLevel = results.getString("opt-level").toInt();
 
     basePath = Path.parentname(Path.dirname(Environ.current_exe()));
@@ -486,6 +482,23 @@ value class WorkingDirectory{
   /* Makes a path relative to this working directory. */
   fun makeRelative(path: String): String {
     Path.relativeTo{path, base => this.abs_cwd}
+  }
+}
+
+// Resolve `--mcpu` vs `SKC_MCPU`. An explicitly passed empty `--mcpu ""`
+// overrides `SKC_MCPU` and disables target CPU specialization.
+fun resolveMcpu(cliOpt: ?String, envOpt: ?String): ?String {
+  cliOpt match {
+  | Some(s) ->
+    trimmed = s.trim();
+    if (trimmed.isEmpty()) None() else Some(trimmed)
+  | None() ->
+    envOpt match {
+    | Some(s) ->
+      trimmed = s.trim();
+      if (trimmed.isEmpty()) None() else Some(trimmed)
+    | None() -> None()
+    }
   }
 }
 
