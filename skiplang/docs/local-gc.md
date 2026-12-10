@@ -75,10 +75,10 @@ Allocations exceeding `SK_GC_SMALL_MAX` (`8192` bytes) are allocated directly vi
 
 ### 4.1 Inlined Bump-Pointer Allocation
 
-`Emit.sk` lowers heap allocations to `SKIP_gc_alloc_{scan,noscan}_inl` (defined in `preamble64.ll` and `preamble32.ll`) and zeroed array allocations (`Array::unsafe_make`) to `SKIP_gc_calloc_{scan,noscan}`:
+`Emit.sk` lowers heap allocations to `SKIP_gc_alloc_{scan,noscan}_inl` and zeroed array allocations (`Array::unsafe_make`) to `SKIP_gc_calloc_{scan,noscan}_inl` (defined in `preamble64.ll` and `preamble32.ll`):
 
-- **Fast path**: aligns size to 8 bytes (minimum 24 bytes), checks `sk_gc_{scan,noscan}_end - sk_gc_{scan,noscan}_ptr >= alloc_sz`, bumps the TLS cursor, and (on `SKIP64`) sets the corresponding bit in `blk->alloc_bits` and zeroes the first 16 bytes (header/length guard for conservative stack scanning).
-- **Slow path** (`SKIP_gc_alloc_{scan,noscan}_slow`):
+- **Fast path**: aligns size to 8 bytes (minimum 24 bytes), checks `sk_gc_{scan,noscan}_end - sk_gc_{scan,noscan}_ptr >= alloc_sz`, bumps the TLS cursor, and (on `SKIP64`) sets the corresponding bit in `blk->alloc_bits` and zeroes the first 16 bytes (for `alloc_*_inl`) or the full `alloc_sz` span via `@llvm.memset` (for `calloc_*_inl`).
+- **Slow path** (`SKIP_gc_alloc_{scan,noscan}_slow`, `SKIP_gc_calloc_{scan,noscan}_slow`):
   - If `!sk_gc_enabled` (e.g., during early `sk.constinit.*` before `SKIP_gc_enable()`, or on a `parallel_map` worker thread using an obstack), falls back to `SKIP_Obstack_alloc`.
   - If `young_bytes >= nursery_budget`, runs a Minor GC (`sk_gc_collect_minor_internal()`).
   - For small objects (`<= 8 KiB`), obtains a fresh (or cached empty) 64 KiB nursery block — always a clean 63.2 KiB contiguous bump window with zero hole-scanning on the mutator path — and sets `sk_gc_young_scan_blk = (uintptr_t)blk` for `SCAN` blocks.
@@ -200,8 +200,9 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
   - `sk_intern_set_gc_owns_hook(sk_gc_owns_ptr)` classifies pointers as `0` (not GC), `1` (current thread's GC heap — may forward in place during interning), or `2` (parent thread's read-only GC heap during `parallel_map` — tracked in an out-of-line `ro_fwd` hash table so workers never mutate parent object headers).
   - On `SKIP32`, `SKIP_intern_shared` pauses the `memory.c` OOM-to-GC hook at entry (`sk_intern_set_gc_oom_pause_hooks` / `oom_pause_depth`) and keeps its restore/traversal stacks in static state so `SKIP_gc_restore_frame()` (`sk_intern_abort_cleanup()`) restores all in-place forwarding headers and frees the stacks if a recoverable Wasm OOM unwinds mid-intern.
 - **`parallel_map` (`parallel_map.cpp`, `gc_heap.c`)**:
-  - When the parent runs with `--gc` (`parent_gc != NULL`), each worker thread runs its own single-threaded thread-local GC heap (`SKIP_gc_worker_enable()`, compact 4–16 MiB nursery, `sk_gc_set_parent_heap(parent_gc)`), detaches it on exit (`SKIP_gc_worker_detach()`), transfers only worker-owned reachable objects into the parent's `SCAN`/`NOSCAN` spaces with `pin_all` + write barriers (`SKIP_gc_worker_transfer()`), and frees the worker heap (`SKIP_gc_worker_release()`).
-  - Under `--no-gc` / `--one-shot` (obstack mode), workers fall back to `SKIP_new_Obstack()` / `SKIP_detach_Obstack()` / `SKIP_transfer_Obstack()`.
+  - Uses a lazily grown persistent worker thread pool (up to 64 threads, signal-masked, `pthread_atfork`-safe, joined `atexit`).
+  - When the parent runs with `--gc` (`parent_gc != NULL`), each worker thread runs its own single-threaded thread-local GC heap (`SKIP_gc_worker_enable()`, compact 4–16 MiB nursery, `sk_gc_set_parent_heap(parent_gc)`) and detaches it on exit (`SKIP_gc_worker_detach()`). When `retain_arenas` is true, `SKIP_gc_worker_adopt()` splices the worker's 64 KiB blocks and large allocations into the parent's current region as `YOUNG` in O(blocks); otherwise `SKIP_gc_worker_transfer()` copies only worker-owned reachable objects into the parent's `SCAN`/`NOSCAN` spaces with `pin_all` + write barriers, and `SKIP_gc_worker_release()` frees the remaining metadata and returns blocks to the global warm pool.
+  - Under `--no-gc` / `--one-shot` (obstack mode), workers fall back to `SKIP_new_Obstack()` / `SKIP_detach_Obstack()` / `SKIP_adopt_Obstack()` / `SKIP_transfer_Obstack()`.
 - **String allocation (`string.c`)**:
   - `sk_string_alloc` immediately tags `obj->hash = 2` (bit 1 set) so the object is recognizable as a `String` even before `sk_string_set_hash` computes its final hash.
 
@@ -227,5 +228,6 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
 | `SK_GC_VERIFY_WB=1` | Scans every live `OLD` `SCAN` object before every minor GC and aborts immediately on any unrecorded `OLD -> YOUNG` edge. |
 | `SK_GC_NURSERY_KB` | Fixes the nursery budget to `<N>` KiB (disables adaptive nursery sizing). |
 | `SK_GC_THRESHOLD_KB` | Sets the Major GC floor threshold to `<N>` KiB. |
-| `SK_GC_THREADS` | Sets parallel Major GC mark/sweep worker count (`1..16`; default `min(ncpu, 4)`). |
+| `SK_GC_THREADS` | Sets parallel Major GC clear/mark/sweep worker count (`1..16`; default `min(ncpu, 4)`). |
+| `SK_GC_BLOCK_POOL_MB` | Overrides the global 64 KiB warm GC block pool cap in MiB (`0` disables pooling; default `256` MiB in `balanced`, `16` MiB in `memory`, `512` MiB in `speed`; idle surplus decays back toward a 4 MiB floor after 4 consecutive idle major GCs). |
 | `SK_GC_REGION_MIN_BLOCKS` | Sets minimum 64 KiB blocks before a value-returning `@gc` region evacuates instead of merging into its parent (default `32` = 2 MiB). |
