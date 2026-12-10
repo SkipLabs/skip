@@ -1,0 +1,155 @@
+module alias T = SKTest;
+
+module PersistentRadixTreeVectorTest;
+
+fun makeVector(n: Int): mutable Persistent.RadixTreeVector<Int> {
+  v = Persistent.RadixTreeVector::mcreate();
+  for (i in Range(0, n)) {
+    v.push(i);
+  };
+  v
+}
+
+fun checkSequence(v: readonly Persistent.RadixTreeVector<Int>, n: Int): void {
+  T.expectEq(v.size(), n);
+
+  // values()
+  idx = 0;
+  for (x in v.values()) {
+    T.expectEq(x, idx);
+    !idx = idx + 1;
+  };
+  T.expectEq(idx, n);
+
+  // toArray()
+  arr = v.toArray();
+  T.expectEq(arr.size(), n);
+  for (i in Range(0, n)) {
+    T.expectEq(arr[i], i);
+  };
+
+  // collect(Array)
+  collected = v.collect(Array);
+  T.expectEq(collected.size(), n);
+  for (i in Range(0, n)) {
+    T.expectEq(collected[i], i);
+  };
+
+  // List::createFromItems / List::createFromIterator
+  lst = List::createFromItems(v);
+  !idx = 0;
+  for (x in lst) {
+    T.expectEq(x, idx);
+    !idx = idx + 1;
+  };
+  T.expectEq(idx, n);
+
+  if (n <= 2048) {
+    lst2 = List::createFromIterator(v.values());
+    !idx = 0;
+    for (x in lst2) {
+      T.expectEq(x, idx);
+      !idx = idx + 1;
+    };
+    T.expectEq(idx, n);
+  };
+}
+
+@test
+fun testValuesAndConversionsAcrossDepths(): void {
+  // Depth 0 (tail only): 0, 1
+  // Depth 1 (single leaf + tail): 32, 33
+  for (n in Array[0, 1, 32, 33]) {
+    v = makeVector(n);
+    checkSequence(v, n);
+    checkSequence(v.chill(), n);
+  };
+
+  // BUG (pinned before fix): iterateNode uses rootSize.child(shift), which
+  // drops elements once the tree exceeds a single leaf (>= 1024 elements):
+  //   1024 -> 0, 1025 -> 1 (tail only), 2048 -> 0, 35000 -> 344.
+  for ((n, observedCount) in Array[
+    (1024, 0),
+    (1025, 1),
+    (2048, 0),
+    (35000, 344),
+  ]) {
+    v = makeVector(n);
+    T.expectEq(v.size(), n);
+    T.expectEq(v.toArray().size(), n);
+    T.expectEq(v.values().collect(Array).size(), observedCount);
+    T.expectEq(v.collect(Array).size(), observedCount);
+    T.expectEq(List::createFromItems(v).size(), observedCount);
+  }
+}
+
+@test
+fun testSetPushPopCloneAcrossDepths(): void {
+  // Build up to depth 3 (> 32^3 = 32768)
+  n = 35000;
+  v = makeVector(n);
+
+  // Clone before mutating and verify structural sharing / isolation
+  snap = v.clone();
+
+  // Mutate at boundaries across tail, depth 1, depth 2, depth 3
+  indices = Array[
+    0,
+    1,
+    31,
+    32,
+    33,
+    1023,
+    1024,
+    1025,
+    2047,
+    32767,
+    32768,
+    n - 1,
+  ];
+  for (i in indices) {
+    v.set(i, i * 10 + 7);
+  };
+  for (i in indices) {
+    T.expectEq(v[i], i * 10 + 7);
+    T.expectEq(snap[i], i);
+  };
+
+  // Push onto mutated vector and verify clone is unaffected
+  v.push(999999);
+  T.expectEq(v.size(), n + 1);
+  T.expectEq(v[n], 999999);
+  T.expectEq(snap.size(), n);
+
+  // BUG (pinned before fix): values() drops most elements at depth 3.
+  expected = Array::mfillBy(n + 1, i -> if (i == n) 999999 else i);
+  for (i in indices) {
+    expected![i] = i * 10 + 7;
+  };
+  T.expectEq(v.values().collect(Array).size(), 345);
+
+  // Pop across depth transitions: 35001 -> 2048 -> 1025 -> 1024 -> 33 -> 32 -> 1 -> 0
+  checkpoints = Array[2048, 1025, 1024, 33, 32, 1, 0];
+  cur = n + 1;
+  for (target in checkpoints) {
+    while (cur > target) {
+      !cur = cur - 1;
+      popped = v.pop();
+      T.expectEq(popped, expected[cur]);
+    };
+    T.expectEq(v.size(), target);
+    for (i in Range(0, target)) {
+      T.expectEq(v[i], expected[i]);
+    };
+  };
+  T.expectEq(v.maybePop(), None());
+
+  // Snapshot remains completely intact at original size and indexed values
+  T.expectEq(snap.size(), n);
+  T.expectEq(snap[0], 0);
+  T.expectEq(snap[1024], 1024);
+  T.expectEq(snap[32768], 32768);
+  T.expectEq(snap[n - 1], n - 1);
+}
+
+module end;
