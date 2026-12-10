@@ -3,3 +3,4 @@
 from __future__ import annotations
 
 from . import suite_runtime_gc  # noqa: F401
+from . import suite_runtime_obstack  # noqa: F401
