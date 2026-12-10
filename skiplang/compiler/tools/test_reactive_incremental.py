@@ -12,6 +12,7 @@ databases at both -O0 and --release -O2:
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -41,7 +42,7 @@ class ReactiveIncrementalTests(unittest.TestCase):
         os.utime(path, (stamp, stamp))
         return path
 
-    def build(self, sources, extra=(), expect_ok=True):
+    def build(self, sources, extra=(), expect_ok=True, env_extra=None):
         db_flag = "--data" if self.db.exists() else "--init"
         cmd = [
             self.compiler,
@@ -54,7 +55,10 @@ class ReactiveIncrementalTests(unittest.TestCase):
             *extra,
             *(str(s) for s in sources),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        env = dict(os.environ, **env_extra) if env_extra else None
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=300, env=env
+        )
         if expect_ok:
             self.assertEqual(
                 res.returncode, 0, f"{res.stdout}\n{res.stderr}".strip()
@@ -62,6 +66,20 @@ class ReactiveIncrementalTests(unittest.TestCase):
         else:
             self.assertNotEqual(res.returncode, 0, "expected compile failure")
         return res
+
+    def snapshot_obj_mtimes(self, pattern):
+        objs_dir = Path(str(self.binary) + ".objs")
+        mtimes = {
+            p.name: p.stat().st_mtime_ns for p in sorted(objs_dir.glob(pattern))
+        }
+        self.assertTrue(mtimes, f"expected object matching {pattern}")
+        return mtimes
+
+    def read_unit_ll(self, pattern):
+        objs_dir = Path(str(self.binary) + ".objs")
+        files = sorted(objs_dir.glob(pattern))
+        self.assertTrue(files, f"expected .ll matching {pattern}")
+        return "\n".join(p.read_text() for p in files)
 
     def run_binary(self):
         return subprocess.check_output([self.binary], text=True, timeout=60)
@@ -733,6 +751,646 @@ class ReactiveIncrementalTests(unittest.TestCase):
             p.name: p.stat().st_mtime_ns for p in objs_dir.glob("unrelated*.o")
         }
         self.assertEqual(before, after)
+
+    def test_cross_module_edit_granularity_and_final_method_transitions(self):
+        # Exercises cross-module edit invalidation granularity & O(|dirty|)
+        # `.o` reuse across:
+        # 1. private helper body edit (neither `caller` nor `untouched`
+        #    recompiles),
+        # 2. class field/layout + GC refMask edit with `with` shallow-clone,
+        # 3. trait default override + base-class `final` -> `overridable`
+        #    method transition,
+        # 4. `overridable` -> `final` revert + exported signature change.
+        flags = ["--release", "-O2", "--verify"]
+        untouched = self.write(
+            "untouched.sk",
+            (
+                "class UnrelatedBox(v: Int)\n"
+                "@no_inline fun steady(): Int { UnrelatedBox(1000).v }\n"
+            ),
+        )
+        api_v1 = (
+            "module Api;\n"
+            "private fun secretScale(x: Int): Int { x * 2 }\n"
+            "@no_inline fun compute(x: Int): Int { secretScale(x) + 1 }\n"
+            "class Record(a: Int, label: String)\n"
+            "trait Describable {\n"
+            "  fun tag(): String;\n"
+            '  overridable fun prefix(): String { "D" }\n'
+            "}\n"
+            "base class Item uses Describable {\n"
+            "  fun id(): Int;\n"
+            "  @no_inline fun score(): Int { this.id() * 10 }\n"
+            "}\n"
+            "class Widget(n: Int) extends Item {\n"
+            "  fun id(): Int { this.n }\n"
+            '  fun tag(): String { "W" }\n'
+            "}\n"
+            "class Gadget(n: Int) extends Item {\n"
+            "  fun id(): Int { this.n + 1 }\n"
+            '  fun tag(): String { "G" }\n'
+            "}\n"
+            "module end;\n"
+        )
+        caller_v1 = (
+            "@no_inline fun runApi(x: Int): String {\n"
+            '  r = Api.Record(x, "init-" + x.toString());\n'
+            "  r2 = r with {a => r.a + 1};\n"
+            "  localGC();\n"
+            "  items: Array<Api.Item> = Array[Api.Widget(2), Api.Gadget(3)];\n"
+            "  parts = items.map(it ->\n"
+            "    `${it.prefix()}:${it.tag()}:${it.score()}`\n"
+            "  );\n"
+            '  `${Api.compute(x)}|${r2.a}:${r2.label}|${parts.join(",")}`\n'
+            "}\n"
+        )
+        main = self.write(
+            "main.sk",
+            (
+                "untracked fun main(): void {\n"
+                "  print_raw(`${steady()}|${runApi(5)}`)\n"
+                "}\n"
+            ),
+        )
+        api = self.write("api.sk", api_v1)
+        caller = self.write("caller.sk", caller_v1)
+        files = [untouched, api, caller, main]
+
+        self.build(files, flags)
+        self.assertEqual(self.run_binary(), "1000|11|6:init-5|D:W:20,D:G:40")
+        untouched_before = self.snapshot_obj_mtimes("untouched*.o")
+        caller_before = self.snapshot_obj_mtimes("caller*.o")
+        # Final base-class method `Api.Item::score` must not occupy a vtable slot.
+        vtables_v1 = "\n".join(
+            re.findall(
+                r'^@"?sk\.vtable\.[^\n]+', self.read_unit_ll("*.ll"), re.M
+            )
+        )
+        self.assertNotIn("Api.Item::score", vtables_v1)
+
+        # 1. Private helper body-only edit in `api.sk`: neither `untouched` nor
+        # `@no_inline` caller should need recompilation.
+        self.write("api.sk", api_v1.replace("x * 2", "x * 3"))
+        self.build(files, flags)
+        self.assertEqual(self.run_binary(), "1000|16|6:init-5|D:W:20,D:G:40")
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+        self.assertEqual(self.snapshot_obj_mtimes("caller*.o"), caller_before)
+
+        # 2. Class field layout + GC refMask change (add String & Bool fields,
+        # reorder fields) + `with` clone; `untouched` must stay untouched.
+        api_v2 = api_v1.replace("x * 2", "x * 3").replace(
+            "class Record(a: Int, label: String)",
+            "class Record(extra: String, a: Int, flag: Bool, label: String)",
+        )
+        caller_v2 = (
+            "@no_inline fun runApi(x: Int): String {\n"
+            '  r = Api.Record("ex-" + x.toString(), x, true, "init-" + x.toString());\n'
+            '  r2 = r with {a => r.a + 2, extra => "up-" + x.toString()};\n'
+            "  localGC();\n"
+            "  items: Array<Api.Item> = Array[Api.Widget(2), Api.Gadget(3)];\n"
+            "  parts = items.map(it ->\n"
+            "    `${it.prefix()}:${it.tag()}:${it.score()}`\n"
+            "  );\n"
+            '  `${Api.compute(x)}|${r2.extra}:${r2.a}:${r2.flag}:${r2.label}|${parts.join(",")}`\n'
+            "}\n"
+        )
+        self.write("api.sk", api_v2)
+        self.write("caller.sk", caller_v2)
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "1000|16|up-5:7:true:init-5|D:W:20,D:G:40",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+
+        # 3. Base-class `final` -> `overridable` transition (`Item::score`) +
+        # subclass override + trait default override (`Describable::prefix`).
+        api_v3 = (
+            api_v2.replace(
+                "  @no_inline fun score(): Int { this.id() * 10 }\n",
+                "  @no_inline overridable fun score(): Int { this.id() * 10 }\n",
+            )
+            .replace(
+                '  fun tag(): String { "W" }\n',
+                '  fun tag(): String { "W" }\n'
+                '  fun prefix(): String { "PW" }\n',
+            )
+            .replace(
+                '  fun tag(): String { "G" }\n',
+                '  fun tag(): String { "G" }\n'
+                "  @no_inline fun score(): Int { this.id() * 100 }\n",
+            )
+        )
+        self.write("api.sk", api_v3)
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "1000|16|up-5:7:true:init-5|PW:W:20,D:G:400",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+        vtables_v3 = "\n".join(
+            re.findall(
+                r'^@"?sk\.vtable\.[^\n]+', self.read_unit_ll("*.ll"), re.M
+            )
+        )
+        self.assertIn("Api.Item::score", vtables_v3)
+        self.assertIn("Api.Gadget::score", vtables_v3)
+
+        # 4. Revert `Item::score` back to `final` (removing `Gadget::score`)
+        # and change exported signature of `Api.compute`.
+        api_v4 = api_v2.replace(
+            "@no_inline fun compute(x: Int): Int { secretScale(x) + 1 }",
+            "@no_inline fun compute(x: Int, y: Int): (Int, Int) { (secretScale(x) + y, y * 2) }",
+        ).replace(
+            '  fun tag(): String { "W" }\n',
+            '  fun tag(): String { "W" }\n' '  fun prefix(): String { "PW" }\n',
+        )
+        caller_v4 = caller_v2.replace(
+            "${Api.compute(x)}",
+            "${Api.compute(x, 4).i0}/${Api.compute(x, 4).i1}",
+        )
+        self.write("api.sk", api_v4)
+        self.write("caller.sk", caller_v4)
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "1000|19/8|up-5:7:true:init-5|PW:W:20,D:G:40",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+        vtables_v4 = "\n".join(
+            re.findall(
+                r'^@"?sk\.vtable\.[^\n]+', self.read_unit_ll("*.ll"), re.M
+            )
+        )
+        self.assertNotIn("Api.Item::score", vtables_v4)
+        self.assertNotIn("Api.Gadget::score", vtables_v4)
+
+    def test_open_base_removal_and_generic_is_as_match_invalidation(self):
+        # Exercises incremental invalidation for:
+        # 1. `#forEachConcreteChild` on an `open base class` when subclasses in
+        #    another file are removed and replaced,
+        # 2. generic `is` / `as` (including `InvalidCast`) / `match` patterns
+        #    as type-switch targets are added and removed,
+        # while keeping an unrelated unit's `.o` untouched.
+        flags = ["-O0", "--verify"]
+        untouched = self.write("untouched.sk", 'fun tag(): String { "ok" }\n')
+        base = self.write(
+            "base.sk",
+            (
+                "open base class Plugin {\n"
+                "  static fun label(): String;\n"
+                "}\n"
+                "class CoreA() extends Plugin {\n"
+                '  static fun label(): String { "A" }\n'
+                "}\n"
+                "base class AnyBox\n"
+                "class Wrap<+T>(v: T) extends AnyBox\n"
+            ),
+        )
+        ext = self.write(
+            "ext.sk",
+            (
+                "class ExtB() extends Plugin {\n"
+                '  static fun label(): String { "B" }\n'
+                "}\n"
+                "class ExtC() extends Plugin {\n"
+                '  static fun label(): String { "C" }\n'
+                "}\n"
+            ),
+        )
+        main = self.write(
+            "main.sk",
+            (
+                "macro fun plugins(): String {\n"
+                "  out = mutable Vector<String>[];\n"
+                "  #forEachConcreteChild(Plugin, #P) {\n"
+                "    out.push(#P::label())\n"
+                "  };\n"
+                '  out.sorted().join(",")\n'
+                "}\n"
+                "fun inspectBox(b: AnyBox): String {\n"
+                "  isInt = b is Wrap<Int> _;\n"
+                "  castRes = try {\n"
+                '    "asInt:" + (b as Wrap<Int> _).v.toString()\n'
+                "  } catch {\n"
+                '  | InvalidCast _ -> "noInt"\n'
+                "  | exn -> throw exn\n"
+                "  };\n"
+                "  matched = b match {\n"
+                '  | Wrap<Int>(n) -> "mInt:" + n.toString()\n'
+                '  | Wrap<String>(s) -> "mStr:" + s\n'
+                '  | _ -> "mOther"\n'
+                "  };\n"
+                "  `${isInt}/${castRes}/${matched}`\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                '  xs = Array<AnyBox>[(Wrap(7) : AnyBox), Wrap("hi"), Wrap(true)];\n'
+                '  res = xs.map(inspectBox).join(";");\n'
+                "  print_raw(`${tag()}|${plugins()}|${res}`)\n"
+                "}\n"
+            ),
+        )
+        files = [untouched, base, ext, main]
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "ok|A,B,C|true/asInt:7/mInt:7;false/noInt/mStr:hi;false/noInt/mOther",
+        )
+        untouched_before = self.snapshot_obj_mtimes("untouched*.o")
+
+        # Remove ExtC from `ext.sk` and add Wrap<Bool> to `is`/`as`/`match`.
+        self.write(
+            "ext.sk",
+            (
+                "class ExtB() extends Plugin {\n"
+                '  static fun label(): String { "B" }\n'
+                "}\n"
+            ),
+        )
+        self.write(
+            "main.sk",
+            (
+                "macro fun plugins(): String {\n"
+                "  out = mutable Vector<String>[];\n"
+                "  #forEachConcreteChild(Plugin, #P) {\n"
+                "    out.push(#P::label())\n"
+                "  };\n"
+                '  out.sorted().join(",")\n'
+                "}\n"
+                "fun inspectBox(b: AnyBox): String {\n"
+                "  isBool = b is Wrap<Bool> _;\n"
+                "  castRes = try {\n"
+                '    "asBool:" + (b as Wrap<Bool> _).v.toString()\n'
+                "  } catch {\n"
+                '  | InvalidCast _ -> "noBool"\n'
+                "  | exn -> throw exn\n"
+                "  };\n"
+                "  matched = b match {\n"
+                '  | Wrap<Int>(n) -> "mInt:" + n.toString()\n'
+                '  | Wrap<String>(s) -> "mStr:" + s\n'
+                '  | Wrap<Bool>(f) -> "mBool:" + f.toString()\n'
+                '  | _ -> "mOther"\n'
+                "  };\n"
+                "  `${isBool}/${castRes}/${matched}`\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                '  xs = Array<AnyBox>[(Wrap(7) : AnyBox), Wrap("hi"), Wrap(true)];\n'
+                '  res = xs.map(inspectBox).join(";");\n'
+                "  print_raw(`${tag()}|${plugins()}|${res}`)\n"
+                "}\n"
+            ),
+        )
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "ok|A,B|false/noBool/mInt:7;false/noBool/mStr:hi;true/asBool:true/mBool:true",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+
+        # Replace ExtB with ExtD and drop Wrap<Int> from `match`.
+        self.write(
+            "ext.sk",
+            (
+                "class ExtD() extends Plugin {\n"
+                '  static fun label(): String { "D" }\n'
+                "}\n"
+            ),
+        )
+        self.write(
+            "main.sk",
+            (
+                "macro fun plugins(): String {\n"
+                "  out = mutable Vector<String>[];\n"
+                "  #forEachConcreteChild(Plugin, #P) {\n"
+                "    out.push(#P::label())\n"
+                "  };\n"
+                '  out.sorted().join(",")\n'
+                "}\n"
+                "fun inspectBox(b: AnyBox): String {\n"
+                "  isStr = b is Wrap<String> _;\n"
+                "  castRes = try {\n"
+                '    "asStr:" + (b as Wrap<String> _).v\n'
+                "  } catch {\n"
+                '  | InvalidCast _ -> "noStr"\n'
+                "  | exn -> throw exn\n"
+                "  };\n"
+                "  matched = b match {\n"
+                '  | Wrap<String>(s) -> "mStr:" + s\n'
+                '  | Wrap<Bool>(f) -> "mBool:" + f.toString()\n'
+                '  | _ -> "mOther"\n'
+                "  };\n"
+                "  `${isStr}/${castRes}/${matched}`\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                '  xs = Array<AnyBox>[(Wrap(7) : AnyBox), Wrap("hi"), Wrap(true)];\n'
+                '  res = xs.map(inspectBox).join(";");\n'
+                "  print_raw(`${tag()}|${plugins()}|${res}`)\n"
+                "}\n"
+            ),
+        )
+        self.build(files, flags)
+        self.assertEqual(
+            self.run_binary(),
+            "ok|A,D|false/noStr/mOther;true/asStr:hi/mStr:hi;false/noStr/mBool:true",
+        )
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+
+    def test_effects_cse_and_inline_scc_invalidation(self):
+        # Exercises incremental invalidation of reactive optimizer passes at
+        # `--release -O2 --verify`:
+        # - `ReactiveEffects`: callee `nothrow` <-> `throws` (an invoke lowered
+        #   to a non-throwing call must be restored when the callee starts
+        #   throwing, or `try/catch` will abort instead of catching),
+        # - `ReactiveCSE`: callee tracked pure <-> `@debug` side-effecting
+        #   (duplicate calls must stop/resume coalescing),
+        # - `ReactiveInline`: callee non-recursive small <-> recursive SCC.
+        flags = ["--release", "-O2", "--verify"]
+        untouched = self.write(
+            "untouched.sk", "@no_inline fun steady(): Int { 7 }\n"
+        )
+        callees = self.write(
+            "callees.sk",
+            (
+                "class Boom() extends Exception {}\n"
+                "@no_inline fun maybeFail(flag: Bool): Int {\n"
+                "  if (flag) 10 else 20\n"
+                "}\n"
+                "@no_inline fun observed(x: Int): Int {\n"
+                "  x + 1\n"
+                "}\n"
+                "fun step(n: Int): Int {\n"
+                "  n + 5\n"
+                "}\n"
+            ),
+        )
+        main = self.write(
+            "main.sk",
+            (
+                "@no_inline fun wrapCall(flag: Bool): Int {\n"
+                "  maybeFail(flag)\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                "  a = try {\n"
+                "    wrapCall(true)\n"
+                "  } catch {\n"
+                "  | Boom _ -> -1\n"
+                "  | exn -> throw exn\n"
+                "  };\n"
+                "  b = observed(4) + observed(4);\n"
+                "  c = step(4);\n"
+                "  print_raw(`${steady()}|${a}|${b}|${c}`)\n"
+                "}\n"
+            ),
+        )
+        files = [untouched, callees, main]
+        self.build(files, flags)
+        self.assertEqual(self.run_binary(), "7|10|10|9")
+        untouched_before = self.snapshot_obj_mtimes("untouched*.o")
+        callees_ll_1 = self.read_unit_ll("callees-*.ll")
+        main_ll_1 = self.read_unit_ll("main-*.ll")
+        self.assertIsNotNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.maybeFail"\([^\n]*\bnounwind\b',
+                callees_ll_1,
+            )
+        )
+        self.assertIsNotNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.wrapCall"\([^\n]*\bnounwind\b',
+                main_ll_1,
+            )
+        )
+        self.assertEqual(
+            len(re.findall(r'\bcall\b[^\n]*@"sk\.observed"', main_ll_1)), 1
+        )
+        self.assertIsNone(
+            re.search(r'\b(?:call|invoke)\b[^\n]*@"sk\.step"', main_ll_1)
+        )
+
+        # Transition: maybeFail starts throwing, observed becomes @debug with
+        # observable side effect (must run twice, not CSE), step enters a
+        # recursive SCC.
+        self.write(
+            "callees.sk",
+            (
+                "class Boom() extends Exception {}\n"
+                "@no_inline fun maybeFail(flag: Bool): Int {\n"
+                "  if (flag) throw Boom() else 20\n"
+                "}\n"
+                "@no_inline\n"
+                "@debug\n"
+                "fun observed(x: Int): Int {\n"
+                '  print_raw("hit:");\n'
+                "  x + 2\n"
+                "}\n"
+                "fun step(n: Int): Int {\n"
+                "  if (n <= 0) 0 else n + step(n - 1)\n"
+                "}\n"
+            ),
+        )
+        self.build(files, flags)
+        self.assertEqual(self.run_binary(), "hit:hit:7|-1|12|10")
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+        callees_ll_2 = self.read_unit_ll("callees-*.ll")
+        main_ll_2 = self.read_unit_ll("main-*.ll")
+        self.assertIsNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.maybeFail"\([^\n]*\bnounwind\b',
+                callees_ll_2,
+            )
+        )
+        self.assertIsNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.wrapCall"\([^\n]*\bnounwind\b',
+                main_ll_2,
+            )
+        )
+        self.assertEqual(
+            len(
+                re.findall(
+                    r'\b(?:call|invoke)\b[^\n]*@"sk\.observed"', main_ll_2
+                )
+            ),
+            2,
+        )
+        self.assertIsNotNone(
+            re.search(r'\b(?:call|invoke)\b[^\n]*@"sk\.step"', main_ll_2)
+        )
+
+        # Transition back: maybeFail becomes nothrow again, observed becomes
+        # pure again, step leaves recursive SCC and becomes small inlinable.
+        self.write(
+            "callees.sk",
+            (
+                "class Boom() extends Exception {}\n"
+                "@no_inline fun maybeFail(flag: Bool): Int {\n"
+                "  if (flag) 30 else 20\n"
+                "}\n"
+                "@no_inline fun observed(x: Int): Int {\n"
+                "  x + 3\n"
+                "}\n"
+                "fun step(n: Int): Int {\n"
+                "  n * 3\n"
+                "}\n"
+            ),
+        )
+        self.build(files, flags)
+        self.assertEqual(self.run_binary(), "7|30|14|12")
+        self.assertEqual(
+            self.snapshot_obj_mtimes("untouched*.o"), untouched_before
+        )
+        callees_ll_3 = self.read_unit_ll("callees-*.ll")
+        main_ll_3 = self.read_unit_ll("main-*.ll")
+        self.assertIsNotNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.maybeFail"\([^\n]*\bnounwind\b',
+                callees_ll_3,
+            )
+        )
+        self.assertIsNotNone(
+            re.search(
+                r'define\b[^\n]*@"sk\.wrapCall"\([^\n]*\bnounwind\b',
+                main_ll_3,
+            )
+        )
+        self.assertEqual(
+            len(re.findall(r'\bcall\b[^\n]*@"sk\.observed"', main_ll_3)), 1
+        )
+        self.assertIsNone(
+            re.search(r'\b(?:call|invoke)\b[^\n]*@"sk\.step"', main_ll_3)
+        )
+
+    def test_multi_stage_error_recovery_and_sliced_db_integrity(self):
+        # Exercises multi-step error-then-recovery on `--init`/`--data` under
+        # `SKC_STEP_SLICE_BYTES=1` (committing every pipeline slice):
+        # syntax error, module-visibility error, inheritance error, repeated
+        # typing error, and mid-pipeline specialization error (polymorphic
+        # recursion > kMaxTypeDepth), verifying clean diagnostics, no stale
+        # binary output, and full recovery without corrupting `state.db`.
+        flags = ["-O0", "--verify"]
+        env_extra = {"SKC_STEP_SLICE_BYTES": "1"}
+        untouched = self.write("untouched.sk", 'fun tag(): String { "ok" }\n')
+        lib_ok = (
+            "module Lib;\n"
+            "private fun secret(): Int { 1 }\n"
+            "fun pubVal(): Int { secret() + 9 }\n"
+            "base class Base {\n"
+            "  fun required(): Int;\n"
+            "  fun locked(): Int { 5 }\n"
+            "}\n"
+            "class Impl() extends Base {\n"
+            "  fun required(): Int { 2 }\n"
+            "}\n"
+            "module end;\n"
+        )
+        main_ok = (
+            "untracked fun main(): void {\n"
+            "  print_raw(`${tag()}:${Lib.pubVal() + Lib.Impl().required()}`)\n"
+            "}\n"
+        )
+        lib = self.write("lib.sk", lib_ok)
+        main = self.write("main.sk", main_ok)
+        files = [untouched, lib, main]
+
+        self.build(files, flags, env_extra=env_extra)
+        self.assertEqual(self.run_binary(), "ok:12")
+
+        # Remove binary before introducing errors so we assert no stale/leaked
+        # output is emitted on any failed stage.
+        self.binary.unlink()
+
+        # 1. Syntax error.
+        self.write("main.sk", "untracked fun main(): void {\n  print_raw(\n")
+        res = self.build(files, flags, expect_ok=False, env_extra=env_extra)
+        self.assertIn("main.sk", res.stderr)
+        self.assertNotIn("Invariant violation", res.stderr)
+        self.assertFalse(self.binary.exists())
+
+        # 2. Visibility error (accessing private module function).
+        self.write(
+            "main.sk",
+            "untracked fun main(): void { print_raw(Lib.secret().toString()) }\n",
+        )
+        res = self.build(files, flags, expect_ok=False, env_extra=env_extra)
+        self.assertIn("private", res.stderr)
+        self.assertNotIn("Invariant violation", res.stderr)
+        self.assertFalse(self.binary.exists())
+
+        # 3. Inheritance error (overriding final method).
+        self.write("main.sk", main_ok)
+        self.write(
+            "lib.sk",
+            lib_ok.replace(
+                "  fun required(): Int { 2 }\n",
+                "  fun required(): Int { 2 }\n  fun locked(): Int { 9 }\n",
+            ),
+        )
+        res = self.build(files, flags, expect_ok=False, env_extra=env_extra)
+        self.assertIn("overridable", res.stderr)
+        self.assertNotIn("Invariant violation", res.stderr)
+        self.assertFalse(self.binary.exists())
+
+        # 4. Typing error, retried unchanged to confirm failed slice was not
+        # committed as clean.
+        self.write("lib.sk", lib_ok)
+        self.write(
+            "main.sk",
+            (
+                'fun bad(): Int { "nope" }\n'
+                "untracked fun main(): void { print_raw(bad().toString()) }\n"
+            ),
+        )
+        for _ in range(2):
+            res = self.build(files, flags, expect_ok=False, env_extra=env_extra)
+            self.assertIn("incompatible", res.stderr)
+            self.assertNotIn("Invariant violation", res.stderr)
+            self.assertFalse(self.binary.exists())
+
+        # 5. Mid-pipeline backend specialization error (unbounded polymorphic
+        # recursion), retried unchanged to confirm backend failure does not
+        # corrupt or falsely commit `state.db`.
+        self.write(
+            "main.sk",
+            (
+                "fun blowup<T>(x: T, n: Int): Int {\n"
+                "  if (n <= 0) 0 else blowup(Array[x], n - 1)\n"
+                "}\n"
+                "untracked fun main(): void {\n"
+                "  print_raw(blowup(1, 5).toString())\n"
+                "}\n"
+            ),
+        )
+        for _ in range(2):
+            res = self.build(files, flags, expect_ok=False, env_extra=env_extra)
+            self.assertIn("Polymorphic recursion", res.stderr)
+            self.assertNotIn("Invariant violation", res.stderr)
+            self.assertFalse(self.binary.exists())
+
+        # 6. Clean recovery with a new valid edit.
+        self.write(
+            "lib.sk",
+            lib_ok.replace(
+                "fun pubVal(): Int { secret() + 9 }",
+                "fun pubVal(): Int { secret() + 90 }",
+            ),
+        )
+        self.write("main.sk", main_ok)
+        self.build(files, flags, env_extra=env_extra)
+        self.assertEqual(self.run_binary(), "ok:93")
 
 
 if __name__ == "__main__":
