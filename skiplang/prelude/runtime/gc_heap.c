@@ -336,6 +336,7 @@ typedef struct {
   int stats_enabled;
   int stress_mode;
   int verify_wb;
+  int is_worker;
   int initialized;
 } sk_gc_heap_t;
 
@@ -581,11 +582,16 @@ static void sk_gc_mark_stack_free(sk_gc_mark_stack_t* st) {
 // `parallel_map` worker batches reuse already-faulted blocks without
 // `madvise(MADV_DONTNEED)` / `posix_memalign` / `free` churn.
 #define SK_GC_BLOCK_POOL_DEFAULT_MAX 4096U
+#define SK_GC_BLOCK_POOL_HARD_MAX 65536U  // 4 GiB upper sanity bound
+#define SK_GC_BLOCK_POOL_IDLE_FLOOR 64U   // keep >= 4 MiB warm blocks
+#define SK_GC_BLOCK_POOL_IDLE_DECAY_CYCLES 4U
 
 static pthread_mutex_t g_gc_block_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static sk_gc_block_t* g_gc_block_pool_head = NULL;
 static size_t g_gc_block_pool_count = 0;
 static size_t g_gc_block_pool_limit = SK_GC_BLOCK_POOL_DEFAULT_MAX;
+static size_t g_gc_block_pool_min_count = 0;
+static uint32_t g_gc_block_pool_idle_cycles = 0;
 static pthread_once_t g_gc_sync_once = PTHREAD_ONCE_INIT;
 
 static void sk_gc_pool_atfork_prepare(void);
@@ -605,6 +611,8 @@ static void sk_gc_atfork_parent(void) {
 
 static void sk_gc_atfork_child(void) {
   (void)pthread_mutex_init(&g_gc_block_pool_mu, NULL);
+  g_gc_block_pool_min_count = g_gc_block_pool_count;
+  g_gc_block_pool_idle_cycles = 0;
   sk_gc_pool_atfork_child();
 }
 
@@ -638,6 +646,51 @@ static void sk_gc_block_pool_set_limit(size_t new_limit) {
     blk->next = evict;
     evict = blk;
   }
+  if (g_gc_block_pool_min_count > g_gc_block_pool_count) {
+    g_gc_block_pool_min_count = g_gc_block_pool_count;
+  }
+  if (new_limit == 0) {
+    g_gc_block_pool_idle_cycles = 0;
+  }
+  pthread_mutex_unlock(&g_gc_block_pool_mu);
+  while (evict != NULL) {
+    sk_gc_block_t* next = evict->next;
+    sk_gc_free_block_os_raw(evict);
+    evict = next;
+  }
+}
+
+// Soft idle RSS decay: if blocks sit untouched in the global warm pool across
+// several consecutive major GCs above the warm floor, release half of the
+// untouched surplus back to the OS so transient spikes do not pin RSS forever.
+static void sk_gc_block_pool_trim_idle(void) {
+  pthread_once(&g_gc_sync_once, sk_gc_sync_init);
+  sk_gc_block_t* evict = NULL;
+  pthread_mutex_lock(&g_gc_block_pool_mu);
+  size_t floor = g_gc_block_pool_limit < SK_GC_BLOCK_POOL_IDLE_FLOOR
+                     ? g_gc_block_pool_limit
+                     : SK_GC_BLOCK_POOL_IDLE_FLOOR;
+  size_t untouched = g_gc_block_pool_min_count;
+  if (untouched > g_gc_block_pool_count) untouched = g_gc_block_pool_count;
+  if (untouched > floor) {
+    g_gc_block_pool_idle_cycles++;
+    if (g_gc_block_pool_idle_cycles >= SK_GC_BLOCK_POOL_IDLE_DECAY_CYCLES) {
+      size_t surplus = untouched - floor;
+      size_t to_evict = (surplus + 1) / 2;
+      while (to_evict > 0 && g_gc_block_pool_count > floor &&
+             g_gc_block_pool_head != NULL) {
+        sk_gc_block_t* blk = g_gc_block_pool_head;
+        g_gc_block_pool_head = blk->next;
+        g_gc_block_pool_count--;
+        blk->next = evict;
+        evict = blk;
+        to_evict--;
+      }
+    }
+  } else {
+    g_gc_block_pool_idle_cycles = 0;
+  }
+  g_gc_block_pool_min_count = g_gc_block_pool_count;
   pthread_mutex_unlock(&g_gc_block_pool_mu);
   while (evict != NULL) {
     sk_gc_block_t* next = evict->next;
@@ -700,6 +753,9 @@ static sk_gc_block_t* sk_gc_alloc_block_os(void) {
   if (blk != NULL) {
     g_gc_block_pool_head = blk->next;
     g_gc_block_pool_count--;
+    if (g_gc_block_pool_count < g_gc_block_pool_min_count) {
+      g_gc_block_pool_min_count = g_gc_block_pool_count;
+    }
     pthread_mutex_unlock(&g_gc_block_pool_mu);
     blk->next = NULL;
     return blk;
@@ -739,6 +795,7 @@ static void sk_gc_free_block_os(sk_gc_block_t* blk) {
 static void sk_gc_init_heap_internal(int is_worker) {
   if (g_gc_heap.initialized) return;
   g_gc_heap.initialized = 1;
+  g_gc_heap.is_worker = is_worker;
 #ifdef SKIP64
   if (is_worker) {
     g_gc_heap.min_nursery_budget = 4 * 1024 * 1024;
@@ -817,6 +874,18 @@ static void sk_gc_init_heap_internal(int is_worker) {
     if (threads_env != NULL && threads_env[0] != '\0') {
       long t = atol(threads_env);
       if (t >= 1 && t <= 16) g_gc_heap.gc_threads = (uint32_t)t;
+    }
+    const char* pool_mb = getenv("SK_GC_BLOCK_POOL_MB");
+    if (pool_mb != NULL && pool_mb[0] != '\0') {
+      char* end = NULL;
+      long mb = strtol(pool_mb, &end, 10);
+      if (end != pool_mb && *end == '\0' && mb >= 0) {
+        const size_t blocks_per_mb = 1024U * 1024U / SK_GC_BLOCK_SIZE;
+        const long max_mb = (long)(SK_GC_BLOCK_POOL_HARD_MAX / blocks_per_mb);
+        size_t blocks = (mb >= max_mb) ? SK_GC_BLOCK_POOL_HARD_MAX
+                                       : (size_t)mb * blocks_per_mb;
+        sk_gc_block_pool_set_limit(blocks);
+      }
     }
   }
 #ifdef MEMORY_CHECK
@@ -3907,6 +3976,11 @@ static void sk_gc_collect_major_internal(void) {
   // while keeping enough cached blocks to serve the next nursery without
   // syscall/page-fault churn.
   sk_gc_trim_empty_blocks();
+#ifdef SKIP64
+  if (!g_gc_heap.is_worker) {
+    sk_gc_block_pool_trim_idle();
+  }
+#endif
 
   sk_gc_remset_clear();
 #ifdef SKIP32
