@@ -685,10 +685,9 @@ class FixedDataMap<K: Orderable, F: frozen>{
     // selecting `CompactFixedDir` for supertypes such as
     // `FixedDataMap<Key, frozen>` or `FixedDataMap<Orderable, File>`.
     if (static is Concrete<FixedDataMap<Key, File>> _) {
-      (CompactFixedDir : Concrete<FixedDataFactory<Key, Array<File>>>) match {
-      | c @ Concrete<FixedDataFactory<K, Array<F>>> _ -> c
-      | _ -> FixedDir<K, Array<F>>
-      }
+      (CompactFixedDir : Concrete<
+        FixedDataFactory<Key, Array<File>>,
+      >) as Concrete<FixedDataFactory<K, Array<F>>> _
     } else {
       FixedDir<K, Array<F>>
     }
