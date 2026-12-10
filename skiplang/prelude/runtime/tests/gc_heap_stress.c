@@ -1196,6 +1196,196 @@ int main(void) {
     SKIP_gc_pop_frame(&pframe.hdr);
   }
 
+  // 17. Warm block pool idle RSS decay and batch-refill into empty_blocks.
+  {
+    size_t saved_limit = g_gc_block_pool_limit;
+    size_t saved_empty_limit = g_gc_heap.empty_block_limit;
+    sk_gc_block_pool_set_limit(0);
+    assert(g_gc_block_pool_count == 0);
+
+    // Seed pool with 160 warm blocks (> SK_GC_BLOCK_POOL_IDLE_FLOOR = 64).
+    sk_gc_block_pool_set_limit(256);
+    sk_gc_block_t* spike[160];
+    for (int i = 0; i < 160; i++) {
+      spike[i] = sk_gc_alloc_block_os();
+    }
+    for (int i = 0; i < 160; i++) {
+      sk_gc_free_block_os(spike[i]);
+    }
+    assert(g_gc_block_pool_count == 160);
+
+    // First idle trim initializes the min_count window; subsequent idle major
+    // GCs count toward SK_GC_BLOCK_POOL_IDLE_DECAY_CYCLES and then decay the
+    // untouched surplus exponentially back toward SK_GC_BLOCK_POOL_IDLE_FLOOR.
+    sk_gc_block_pool_trim_idle();
+    assert(g_gc_block_pool_count == 160);
+    for (uint32_t c = 0; c < SK_GC_BLOCK_POOL_IDLE_DECAY_CYCLES - 1; c++) {
+      sk_gc_block_pool_trim_idle();
+    }
+    assert(g_gc_block_pool_count == 160);
+    sk_gc_block_pool_trim_idle();
+    assert(g_gc_block_pool_count < 160 &&
+           g_gc_block_pool_count >= SK_GC_BLOCK_POOL_IDLE_FLOOR);
+    for (int c = 0; c < 12; c++) {
+      sk_gc_block_pool_trim_idle();
+    }
+    assert(g_gc_block_pool_count == SK_GC_BLOCK_POOL_IDLE_FLOOR);
+
+    // Batch-refill: drain thread-local empty_blocks, then request one fresh
+    // block and verify up to SK_GC_BLOCK_POOL_REFILL_BATCH - 1 extra blocks
+    // are prefetched into thread-local empty_blocks in a single pool pop.
+    while (g_gc_heap.empty_blocks != NULL) {
+      sk_gc_block_t* b = g_gc_heap.empty_blocks;
+      g_gc_heap.empty_blocks = b->next;
+      g_gc_heap.empty_block_count--;
+      sk_gc_free_block_os(b);
+    }
+    g_gc_heap.empty_block_limit = 64;
+    size_t pool_before = g_gc_block_pool_count;
+    assert(pool_before >= SK_GC_BLOCK_POOL_REFILL_BATCH);
+    sk_gc_block_t* got = sk_gc_obtain_fresh_block(SK_GC_KIND_SCAN);
+    assert(got != NULL);
+    assert(g_gc_heap.empty_block_count == SK_GC_BLOCK_POOL_REFILL_BATCH - 1);
+    assert(g_gc_block_pool_count ==
+           pool_before - SK_GC_BLOCK_POOL_REFILL_BATCH);
+    SKIP_gc_collect();
+
+    g_gc_heap.empty_block_limit = saved_empty_limit;
+    sk_gc_block_pool_set_limit(saved_limit);
+  }
+
+  // 18. Skewed-graph parallel major mark (BFS seeding + chunked work-stealing):
+  //     1 large deep balanced binary tree (depth 13 = 8,192 leaves * 4 KiB =
+  //     32 MiB >= 512 blocks) alongside 3 tiny leaf subtrees so idle workers
+  //     must steal work from the single heavy branch.
+  {
+    union {
+      sk_gc_frame_t hdr;
+      struct {
+        sk_gc_frame_t* prev;
+        uint32_t count;
+        uint32_t reserved;
+        void* roots[1];
+      } f;
+    } sframe;
+    memset(&sframe, 0, sizeof(sframe));
+    SKIP_gc_push_frame(&sframe.hdr, 1);
+
+    test_node_t* heavy = build_par_tree(13, 77);
+    test_node_t* tiny1 = build_par_tree(1, 2);
+    test_node_t* tiny2 = build_par_tree(1, 3);
+    test_node_t* tiny3 = build_par_tree(1, 4);
+    test_node_t* top = alloc_node(alloc_node(heavy, tiny1, 10),
+                                  alloc_node(tiny2, tiny3, 20), 30);
+    sframe.f.roots[0] = top;
+    assert(g_gc_heap.block_set_len >= 512);
+
+    g_gc_heap.gc_threads = 4;
+    uint64_t g0 = g_gc_pool.generation;
+    SKIP_gc_collect();
+    assert(g_gc_pool.generation == g0 + 3);
+    test_node_t* left = (test_node_t*)top->a;
+    test_node_t* right = (test_node_t*)top->b;
+    assert(verify_par_tree((test_node_t*)left->a, 13, 77));
+    assert(verify_par_tree((test_node_t*)left->b, 1, 2));
+    assert(verify_par_tree((test_node_t*)right->a, 1, 3));
+    assert(verify_par_tree((test_node_t*)right->b, 1, 4));
+
+    sframe.f.roots[0] = NULL;
+    SKIP_gc_collect();
+    assert(SKIP_gc_live_bytes() == 0);
+    SKIP_gc_pop_frame(&sframe.hdr);
+  }
+
+  // 19. O(blocks) `SKIP_gc_worker_adopt` + `SK_GC_VERIFY_WB=1` across minor &
+  //     major GC, verifying large objects, small blocks, parent references, and
+  //     idempotent `SKIP_gc_worker_release` after adopt.
+  {
+    union {
+      sk_gc_frame_t hdr;
+      struct {
+        sk_gc_frame_t* prev;
+        uint32_t count;
+        uint32_t reserved;
+        void* roots[2];
+      } f;
+    } aframe;
+    memset(&aframe, 0, sizeof(aframe));
+    SKIP_gc_push_frame(&aframe.hdr, 2);
+
+    test_node_t* parent_node = alloc_node(NULL, alloc_str("parent_adopt"), 909);
+    aframe.f.roots[0] = parent_node;
+    SKIP_gc_collect();  // promote parent_node to OLD
+
+    gc_worker_stress_arg_t warg = {
+        sk_gc_get_current_heap(),
+        parent_node,
+        NULL,
+        NULL,
+    };
+    pthread_t tid;
+    assert(pthread_create(&tid, NULL, gc_worker_stress_entry, &warg) == 0);
+    assert(pthread_join(tid, NULL) == 0);
+    assert(warg.detached != NULL && warg.root != NULL);
+
+    int saved_verify = g_gc_heap.verify_wb;
+    g_gc_heap.verify_wb = 1;
+
+    SKIP_gc_worker_adopt(warg.detached);
+    aframe.f.roots[1] = warg.root;
+    // Releasing after adopt must free only residual metadata, not adopted data.
+    SKIP_gc_worker_release(warg.detached);
+
+    // Store an adopted YOUNG pointer into an OLD parent node via write barrier
+    // and verify minor + major GC preserve the entire adopted graph intact.
+    parent_node->a = warg.root;
+    SKIP_gc_write_barrier(parent_node, warg.root);
+
+    SKIP_gc_collect_minor();
+    SKIP_gc_collect();
+
+    test_node_t* adopted = (test_node_t*)parent_node->a;
+    assert(adopted != NULL);
+    assert(adopted->val == 2499);
+    test_node_t* left = (test_node_t*)adopted->b;
+    assert(left != NULL && left->val == 101);
+    test_node_t* right = (test_node_t*)left->b;
+    assert(right != NULL && right->val == 202 && right->b == left);
+    test_node_t* shared = (test_node_t*)left->a;
+    assert(shared != NULL && shared == right->a && shared->val == 4242);
+    assert(shared->a == parent_node);
+    assert(shared->b != NULL && strlen((char*)shared->b) == 10000);
+    assert(((char*)shared->b)[0] == 'W' && ((char*)shared->b)[9999] == 'W');
+    test_node_t* cur = adopted;
+    for (int i = 2499; i >= 0; i--) {
+      assert(cur != NULL && cur->val == i);
+      cur = (test_node_t*)cur->a;
+    }
+    assert(cur == NULL);
+
+    g_gc_heap.verify_wb = saved_verify;
+    aframe.f.roots[0] = NULL;
+    aframe.f.roots[1] = NULL;
+    SKIP_gc_collect();
+    assert(SKIP_gc_live_bytes() == 0);
+    SKIP_gc_pop_frame(&aframe.hdr);
+  }
+
+  // 20. `SKIP_gc_calloc_{scan,noscan}_slow` direct zeroing checks (small fresh
+  //     nursery block and large > 8 KiB OS-calloc allocations).
+  {
+    char* s_small = (char*)SKIP_gc_calloc_scan_slow(64);
+    char* n_small = (char*)SKIP_gc_calloc_noscan_slow(128);
+    char* s_large = (char*)SKIP_gc_calloc_scan_slow(16384);
+    char* n_large = (char*)SKIP_gc_calloc_noscan_slow(24576);
+    for (size_t i = 0; i < 64; i++) assert(s_small[i] == 0);
+    for (size_t i = 0; i < 128; i++) assert(n_small[i] == 0);
+    for (size_t i = 0; i < 16384; i++) assert(s_large[i] == 0);
+    for (size_t i = 0; i < 24576; i++) assert(n_large[i] == 0);
+    SKIP_gc_collect();
+    assert(SKIP_gc_live_bytes() == 0);
+  }
+
   printf("gc heap stress: OK (minor=%" PRIu64 ", major=%" PRIu64
          ", freed_blocks=%" PRIu64 ", freed_large=%" PRIu64 ")\n",
          SKIP_gc_minor_collections(), SKIP_gc_major_collections(),
