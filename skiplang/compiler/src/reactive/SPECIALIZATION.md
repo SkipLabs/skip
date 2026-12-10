@@ -261,8 +261,7 @@ What could contradict this:
 1. **Structural identities.** Instantiations are identified by
    `(generic callable, type arguments)`, classes by
    `(generic class, type arguments)`. No result may depend on discovery order
-   or on a counter (today `SFunctionID` is sequential and
-   `const_typed_symbol` uses `genSym`).
+   or on a counter (today `SFunctionID` is sequential).
 2. **A body never reads another body**, only identities and templates.
    Otherwise mutually recursive functions hit `CyclicExn` in lazy directories.
 3. **Termination is checked in the traversal**, with an error that shows the

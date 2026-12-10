@@ -73,8 +73,8 @@ fun sumSeq<C: readonly Sequence<Int>>(xs: C): Int {
   acc
 }
 
-// Unsafe.unsafeSpecializeFactory uses Unsafe.unsafeGenericCast; Inline.ClassesOf
-// must not devirtualize the returned factory to the default concrete class.
+// Metaclass pattern specialization: Inline.ClassesOf must not devirtualize the
+// returned factory to the default concrete class.
 base class SpecFactory<+K, +V> {
   static fun tag(x: K, y: V): String;
 }
@@ -91,15 +91,14 @@ class SpecialSpecFactory() extends SpecFactory<Int, String> {
   }
 }
 
-class SpecHolder<K: frozen, V: frozen>() uses Unsafe.Downcastable {
+class SpecHolder<K: frozen, V: frozen>() {
   private static fun pickFactory(): Concrete<SpecFactory<K, V>> {
-    Unsafe.unsafeSpecializeFactory<
-      SpecHolder<K, V>,
-      SpecHolder<Int, String>,
-      SpecFactory<K, V>,
-      SpecialSpecFactory,
-      DefaultSpecFactory<K, V>,
-    >(static, SpecHolder, SpecialSpecFactory, DefaultSpecFactory<K, V>)
+    if (static is Concrete<SpecHolder<Int, String>> _) {
+      (SpecialSpecFactory : Concrete<SpecFactory<Int, String>>) as
+        Concrete<SpecFactory<K, V>> _
+    } else {
+      DefaultSpecFactory<K, V>
+    }
   }
 
   static fun run(x: K, y: V): String {
