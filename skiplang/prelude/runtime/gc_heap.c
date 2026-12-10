@@ -2875,8 +2875,8 @@ static void sk_gc_collect_minor_internal(void) {
 typedef struct {
   const sk_gc_heap_t* heap;
   void** roots;
-  size_t start;
-  size_t end;
+  size_t* shared_idx;
+  size_t frontier_end;
   uintptr_t vt_4g[SK_GC_VT4G_MAX];
   uint32_t vt_4g_count;
   uintptr_t* arr_vts;
@@ -2927,61 +2927,42 @@ static void* sk_gc_par_mark_worker(void* arg) {
   const sk_gc_heap_t* h = job->heap;
   sk_gc_mark_stack_t stack = {NULL, 0, 0};
   sk_gc_mark_stack_init(&stack, STACK_INIT_CAPACITY);
-  for (size_t i = job->start; i < job->end; i++) {
-    if (job->roots[i] != NULL) {
-      sk_gc_mark_stack_push(&stack, job->roots[i]);
-    }
-  }
   sk_gc_block_t* last_blk = NULL;
-  while (stack.head > 0) {
-    char* obj = (char*)sk_gc_mark_stack_pop(&stack);
-    if (obj == NULL) continue;
-    sk_gc_block_t* blk = sk_gc_find_block_cached(h, obj, &last_blk);
-    if (blk != NULL) {
-      uintptr_t base = (uintptr_t)blk;
-      uintptr_t off = (uintptr_t)obj - base;
-      if (off < SK_GC_DATA_START + sizeof(void*)) continue;
-      size_t g = off >> 3;
-      uint64_t gbit = (uint64_t)1 << (g & 63);
-      if (__atomic_load_n(&blk->mark_bits[g >> 6], __ATOMIC_RELAXED) & gbit) {
-        continue;
+  for (;;) {
+    size_t start = __atomic_fetch_add(job->shared_idx, 16, __ATOMIC_RELAXED);
+    if (start >= job->frontier_end) break;
+    size_t end = start + 16;
+    if (end > job->frontier_end) end = job->frontier_end;
+    for (size_t i = start; i < end; i++) {
+      if (job->roots[i] != NULL) {
+        sk_gc_mark_stack_push(&stack, job->roots[i]);
       }
-      int is_str = 0;
-      SKIP_gc_type_t* ty = NULL;
-      size_t total_bytes = 0;
-      char* mem = sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
-      if ((uintptr_t)mem < base + SK_GC_DATA_START ||
-          (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
-        continue;
-      }
-      if (__atomic_fetch_or(&blk->mark_bits[g >> 6], gbit, __ATOMIC_RELAXED) &
-          gbit) {
-        continue;
-      }
-      if (!is_str && ty != NULL) {
-        uintptr_t vt =
-            (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
-        int is_arr = ty_is_array(ty);
-        if (__builtin_expect(is_arr || (vt != 0 && (uint32_t)vt == 0), 0)) {
-          sk_gc_par_record_vtable(job, vt, is_arr);
-        }
-      }
-      sk_gc_mark_line_span_atomic(blk->old_line_bits, base, (uintptr_t)mem,
-                                  total_bytes);
-      if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
-        sk_gc_push_obj_children(h, &stack, obj, ty);
-      }
-      continue;
     }
-    if (h->large_set_len > 0) {
-      sk_gc_large_t* lg = sk_gc_find_large_obj_in(h, obj);
-      if (lg != NULL && __atomic_load_n(&lg->marked, __ATOMIC_RELAXED) == 0 &&
-          __atomic_exchange_n(&lg->marked, 1, __ATOMIC_RELAXED) == 0) {
-        lg->obj_ptr = obj;
+    while (stack.head > 0) {
+      char* obj = (char*)sk_gc_mark_stack_pop(&stack);
+      if (obj == NULL) continue;
+      sk_gc_block_t* blk = sk_gc_find_block_cached(h, obj, &last_blk);
+      if (blk != NULL) {
+        uintptr_t base = (uintptr_t)blk;
+        uintptr_t off = (uintptr_t)obj - base;
+        if (off < SK_GC_DATA_START + sizeof(void*)) continue;
+        size_t g = off >> 3;
+        uint64_t gbit = (uint64_t)1 << (g & 63);
+        if (__atomic_load_n(&blk->mark_bits[g >> 6], __ATOMIC_RELAXED) & gbit) {
+          continue;
+        }
         int is_str = 0;
         SKIP_gc_type_t* ty = NULL;
         size_t total_bytes = 0;
-        (void)sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
+        char* mem = sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
+        if ((uintptr_t)mem < base + SK_GC_DATA_START ||
+            (uintptr_t)mem + total_bytes > base + SK_GC_BLOCK_SIZE) {
+          continue;
+        }
+        if (__atomic_fetch_or(&blk->mark_bits[g >> 6], gbit, __ATOMIC_RELAXED) &
+            gbit) {
+          continue;
+        }
         if (!is_str && ty != NULL) {
           uintptr_t vt =
               (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
@@ -2990,8 +2971,33 @@ static void* sk_gc_par_mark_worker(void* arg) {
             sk_gc_par_record_vtable(job, vt, is_arr);
           }
         }
-        if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
+        sk_gc_mark_line_span_atomic(blk->old_line_bits, base, (uintptr_t)mem,
+                                    total_bytes);
+        if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
           sk_gc_push_obj_children(h, &stack, obj, ty);
+        }
+        continue;
+      }
+      if (h->large_set_len > 0) {
+        sk_gc_large_t* lg = sk_gc_find_large_obj_in(h, obj);
+        if (lg != NULL && __atomic_load_n(&lg->marked, __ATOMIC_RELAXED) == 0 &&
+            __atomic_exchange_n(&lg->marked, 1, __ATOMIC_RELAXED) == 0) {
+          lg->obj_ptr = obj;
+          int is_str = 0;
+          SKIP_gc_type_t* ty = NULL;
+          size_t total_bytes = 0;
+          (void)sk_gc_obj_mem_and_size(obj, &is_str, &ty, &total_bytes);
+          if (!is_str && ty != NULL) {
+            uintptr_t vt =
+                (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
+            int is_arr = ty_is_array(ty);
+            if (__builtin_expect(is_arr || (vt != 0 && (uint32_t)vt == 0), 0)) {
+              sk_gc_par_record_vtable(job, vt, is_arr);
+            }
+          }
+          if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
+            sk_gc_push_obj_children(h, &stack, obj, ty);
+          }
         }
       }
     }
@@ -3006,6 +3012,25 @@ typedef struct {
   size_t end;
   int stress_mode;
 } sk_gc_par_sweep_job_t;
+
+static void* sk_gc_par_clear_worker(void* arg) {
+  sk_gc_par_sweep_job_t* job = (sk_gc_par_sweep_job_t*)arg;
+  for (size_t i = job->start; i < job->end; i++) {
+    sk_gc_block_t* blk = job->blocks[i];
+    blk->live_count = 0;
+    blk->has_young = 0;
+    blk->young_prev = NULL;
+    blk->young_next = NULL;
+    blk->in_recyclable = 0;
+    blk->prev = NULL;
+    blk->next = NULL;
+    blk->next_scan_line = SK_GC_FIRST_DATA_LINE;
+    memset(blk->old_line_bits, 0, sizeof(blk->old_line_bits));
+    blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
+    memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
+  }
+  return NULL;
+}
 
 static void* sk_gc_par_sweep_worker(void* arg) {
   sk_gc_par_sweep_job_t* job = (sk_gc_par_sweep_job_t*)arg;
@@ -3056,20 +3081,66 @@ static void sk_gc_collect_major_internal(void) {
   g_gc_heap.young_blocks = NULL;
   g_gc_heap.young_large = NULL;
 
-  // 1. Clear all mark_bits and line_bits across the entire heap.
-  for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL;
-       blk = blk->all_next) {
-    blk->live_count = 0;
-    blk->has_young = 0;
-    blk->young_prev = NULL;
-    blk->young_next = NULL;
-    blk->in_recyclable = 0;
-    blk->prev = NULL;
-    blk->next = NULL;
-    blk->next_scan_line = SK_GC_FIRST_DATA_LINE;
-    memset(blk->old_line_bits, 0, sizeof(blk->old_line_bits));
-    blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
-    memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
+  // 1. Clear all mark_bits and line_bits across the entire heap. On SKIP64
+  //    with large heaps (>= 512 blocks = 32 MiB) and gc_threads > 1, build the
+  //    flat block array once and reuse it for both parallel clear and parallel
+  //    sweep.
+#ifdef SKIP64
+  int use_parallel = g_gc_heap.gc_threads > 1 && g_gc_heap.block_set_len >= 512;
+  sk_gc_block_t** par_blocks = NULL;
+  size_t par_nblk = 0;
+  size_t par_k = 0;
+  if (use_parallel) {
+    par_nblk = g_gc_heap.block_set_len;
+    par_blocks =
+        (sk_gc_block_t**)sk_gc_sys_alloc(par_nblk * sizeof(sk_gc_block_t*));
+    for (sk_gc_block_t* blk = g_gc_heap.all_blocks;
+         blk != NULL && par_k < par_nblk; blk = blk->all_next) {
+      par_blocks[par_k++] = blk;
+    }
+    uint32_t nt = g_gc_heap.gc_threads;
+    if (nt > 16) nt = 16;
+    pthread_t tids[16];
+    int created[16];
+    memset(created, 0, sizeof(created));
+    sk_gc_par_sweep_job_t cjobs[16];
+    for (uint32_t t = 0; t < nt; t++) {
+      cjobs[t].blocks = par_blocks;
+      cjobs[t].start = (par_k * t) / nt;
+      cjobs[t].end = (par_k * (t + 1)) / nt;
+      cjobs[t].stress_mode = 0;
+      if (t > 0) {
+        if (pthread_create(&tids[t], NULL, sk_gc_par_clear_worker, &cjobs[t]) ==
+            0) {
+          created[t] = 1;
+        }
+      }
+    }
+    sk_gc_par_clear_worker(&cjobs[0]);
+    for (uint32_t t = 1; t < nt; t++) {
+      if (created[t]) {
+        pthread_join(tids[t], NULL);
+      } else {
+        sk_gc_par_clear_worker(&cjobs[t]);
+      }
+    }
+  } else
+#endif
+  {
+    for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL;
+         blk = blk->all_next) {
+      blk->live_count = 0;
+      blk->has_young = 0;
+      blk->young_prev = NULL;
+      blk->young_next = NULL;
+      blk->in_recyclable = 0;
+      blk->prev = NULL;
+      blk->next = NULL;
+      blk->next_scan_line = SK_GC_FIRST_DATA_LINE;
+      memset(blk->old_line_bits, 0, sizeof(blk->old_line_bits));
+      blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
+      memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
+    }
   }
   for (sk_gc_large_t* lg = g_gc_heap.large_list; lg != NULL; lg = lg->next) {
     lg->marked = 0;
@@ -3078,22 +3149,22 @@ static void sk_gc_collect_major_internal(void) {
 
   // 2. Full mark from shadow stack + in-flight exception root.
   //    On SKIP64 with large heaps (>= 512 blocks = 32 MiB) and gc_threads > 1,
-  //    expand a 256-pop BFS frontier serially then run parallel lock-free
-  //    atomic marking across Pthreads.
+  //    expand a breadth-first frontier across all roots serially, then drain
+  //    it in parallel across Pthreads with dynamic atomic chunk stealing.
   sk_gc_push_roots(stack);
 
-#ifdef SKIP64
-  int use_parallel = g_gc_heap.gc_threads > 1 && g_gc_heap.block_set_len >= 512;
-  size_t serial_budget = use_parallel ? 256 : (size_t)-1;
-#else
-  size_t serial_budget = (size_t)-1;
-#endif
-
-  size_t popped = 0;
   sk_gc_block_t* last_blk = NULL;
-  while (stack->head > 0 && popped < serial_budget) {
-    popped++;
+#ifdef SKIP64
+  size_t bfs_idx = 0;
+  const size_t bfs_budget = 1024;
+  while (use_parallel ? (bfs_idx < stack->head && bfs_idx < bfs_budget)
+                      : (stack->head > 0)) {
+    char* obj = (char*)(use_parallel ? stack->data[bfs_idx++]
+                                     : sk_gc_mark_stack_pop(stack));
+#else
+  while (stack->head > 0) {
     char* obj = (char*)sk_gc_mark_stack_pop(stack);
+#endif
     if (obj == NULL) continue;
 
     sk_gc_block_t* blk = sk_gc_find_block_cached(&g_gc_heap, obj, &last_blk);
@@ -3157,8 +3228,10 @@ static void sk_gc_collect_major_internal(void) {
   }
 
 #ifdef SKIP64
-  if (stack->head > 0 && use_parallel) {
-    size_t frontier_n = stack->head;
+  if (use_parallel && bfs_idx < stack->head) {
+    size_t frontier_end = stack->head;
+    size_t frontier_n = frontier_end - bfs_idx;
+    size_t shared_idx = bfs_idx;
     uint32_t nt = g_gc_heap.gc_threads;
     if (nt > frontier_n) nt = (uint32_t)frontier_n;
     if (nt > 16) nt = 16;
@@ -3170,8 +3243,8 @@ static void sk_gc_collect_major_internal(void) {
     for (uint32_t t = 0; t < nt; t++) {
       jobs[t].heap = &g_gc_heap;
       jobs[t].roots = stack->data;
-      jobs[t].start = (frontier_n * t) / nt;
-      jobs[t].end = (frontier_n * (t + 1)) / nt;
+      jobs[t].shared_idx = &shared_idx;
+      jobs[t].frontier_end = frontier_end;
       if (t > 0) {
         if (pthread_create(&tids[t], NULL, sk_gc_par_mark_worker, &jobs[t]) ==
             0) {
@@ -3206,15 +3279,7 @@ static void sk_gc_collect_major_internal(void) {
   //    heaps, then fast O(N) list maintenance).
   size_t live_bytes = 0;
 #ifdef SKIP64
-  if (use_parallel && g_gc_heap.block_set_len >= 512) {
-    size_t nblk = g_gc_heap.block_set_len;
-    sk_gc_block_t** arr =
-        (sk_gc_block_t**)sk_gc_sys_alloc(nblk * sizeof(sk_gc_block_t*));
-    size_t k = 0;
-    for (sk_gc_block_t* blk = g_gc_heap.all_blocks; blk != NULL && k < nblk;
-         blk = blk->all_next) {
-      arr[k++] = blk;
-    }
+  if (use_parallel) {
     uint32_t nt = g_gc_heap.gc_threads;
     if (nt > 16) nt = 16;
     pthread_t tids[16];
@@ -3222,9 +3287,9 @@ static void sk_gc_collect_major_internal(void) {
     memset(created, 0, sizeof(created));
     sk_gc_par_sweep_job_t sjobs[16];
     for (uint32_t t = 0; t < nt; t++) {
-      sjobs[t].blocks = arr;
-      sjobs[t].start = (k * t) / nt;
-      sjobs[t].end = (k * (t + 1)) / nt;
+      sjobs[t].blocks = par_blocks;
+      sjobs[t].start = (par_k * t) / nt;
+      sjobs[t].end = (par_k * (t + 1)) / nt;
       sjobs[t].stress_mode = g_gc_heap.stress_mode;
       if (t > 0) {
         if (pthread_create(&tids[t], NULL, sk_gc_par_sweep_worker, &sjobs[t]) ==
@@ -3241,8 +3306,8 @@ static void sk_gc_collect_major_internal(void) {
         sk_gc_par_sweep_worker(&sjobs[t]);
       }
     }
-    for (size_t i = 0; i < k; i++) {
-      sk_gc_block_t* blk = arr[i];
+    for (size_t i = 0; i < par_k; i++) {
+      sk_gc_block_t* blk = par_blocks[i];
       size_t occupied = blk->live_count;
       if (occupied <= SK_GC_FIRST_DATA_LINE) {
         sk_gc_unlink_all_block(blk);
@@ -3259,7 +3324,7 @@ static void sk_gc_collect_major_internal(void) {
         }
       }
     }
-    sk_gc_sys_free(arr, nblk * sizeof(sk_gc_block_t*));
+    sk_gc_sys_free(par_blocks, par_nblk * sizeof(sk_gc_block_t*));
   } else
 #endif
   {
