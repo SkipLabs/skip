@@ -1182,17 +1182,16 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     while [ "${#frame[@]}" -lt "$body_h" ]; do
         frame+=("│ $(tui_fit "" "$cw") │")
     done
-    # render: top border, body (exact height H-2), bottom border
-    printf '\033[H'
-    printf '%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now // ""' <<<"$d")  [$bot_badge]  v$ver " '┐' "$W")${C_RESET}"
-    local i
+    # render: assemble full frame into one buffer for flicker-free redraw
+    local out i footer
+    footer=" ↑/↓:sel · s:start/stop · l:enqueue · u:unauto · o:open · R:retry-red · L:log · ?:help · q:quit (${interval}s) "
+    printf -v out '\033[H%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now // ""' <<<"$d")  [$bot_badge]  v$ver " '┐' "$W")${C_RESET}"
     for i in "${!frame[@]}"; do
         [ "$i" -ge "$body_h" ] && break
-        printf '%s\n' "${frame[$i]}"
+        out+="${frame[$i]}"$'\n'
     done
-    local footer=" ↑/↓:sel · s:start/stop · l:enqueue · u:unauto · o:open · R:retry-red · L:log · ?:help · q:quit (${interval}s) "
-    printf '%s' "$(tui_hline '└' "$footer" '┘' "$W")"
-    printf '\033[J'
+    out+="$(tui_hline '└' "$footer" '┘' "$W")"$'\033[J'
+    printf '%s' "$out"
 }
 
 tui_read_key() { # $1=timeout seconds; sets UI_KEY (UP/DOWN/ESC/char/empty) without a subshell
