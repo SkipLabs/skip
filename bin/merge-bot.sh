@@ -813,10 +813,14 @@ tui_hline() { # $1=left $2=title (with spaces) $3=right $4=width [$5=dash char, 
 }
 
 tui_size() { # sets TUI_W and TUI_H from current terminal size (handles resizes)
-    local cols="" lines=""
-    if [ -t 1 ] && command -v tput >/dev/null 2>&1; then
-        cols=$(tput cols 2>/dev/null || true)
-        lines=$(tput lines 2>/dev/null || true)
+    local sz="" cols="" lines=""
+    if [ -t 1 ] && [ -t 0 ]; then
+        # Query kernel TIOCGWINSZ via stty size on stdin/tty (unlike `$(tput cols)`,
+        # which sees stdout as a pipe inside command substitution and falls back to 80x24).
+        sz=$(stty size <&0 2>/dev/null || stty size </dev/tty 2>/dev/null || true)
+        if [ -n "$sz" ]; then
+            read -r lines cols <<<"$sz"
+        fi
     fi
     TUI_W=${cols:-${COLUMNS:-80}}
     TUI_H=${lines:-${LINES:-24}}
@@ -829,6 +833,9 @@ UI_SEL_PR=""
 UI_ROW_COUNT=0
 UI_MSG=""
 UI_HELP=0
+UI_RESIZED=0
+UI_KEY=""
+UI_STTY=""
 
 tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen frame
     local d=$1 interval=$2 W H cw
@@ -886,7 +893,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge / merge-queue) ' '┤' "$W")")
         local -a rows=()
         local sreason idx=0
-        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // ""), .title] | @tsv' <<<"$d")
+        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // "-"), .title] | @tsv' <<<"$d")
         UI_ROW_COUNT=${#rows[@]}
         if [ "$UI_ROW_COUNT" -eq 0 ]; then
             UI_SEL_IDX=0
@@ -913,7 +920,8 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 if [ "$bucket" = "ignored-red" ]; then
                     plain="${prefix}#${num}  $bucket  mss=$mss  $title"
                 elif [ "$bucket" = "stacked" ]; then
-                    plain="${prefix}#${num}  $bucket  ${sreason:-stacked}  $title"
+                    [ "$sreason" = "-" ] && sreason="stacked"
+                    plain="${prefix}#${num}  $bucket  ${sreason}  $title"
                 else
                     plain="${prefix}#${num}  $bucket  est=${est}s  mss=$mss  $title"
                 fi
@@ -949,42 +957,58 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     if [ -n "$UI_MSG" ]; then
         frame+=("│ ${C_BOLD}$(tui_fit "$UI_MSG" "$cw")${C_RESET} │")
     fi
-    # render: top border, body (truncated to H-2), bottom border
+    # pad body so the box fills the full window height (H - 2 inner rows)
+    local body_h=$((H - 2))
+    while [ "${#frame[@]}" -lt "$body_h" ]; do
+        frame+=("│ $(tui_fit "" "$cw") │")
+    done
+    # render: top border, body (exact height H-2), bottom border
     printf '\033[H'
     printf '%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now // ""' <<<"$d")  bot: $(jq -r '.alive // "?"' <<<"$d")  v$ver " '┐' "$W")${C_RESET}"
     local i
     for i in "${!frame[@]}"; do
-        [ "$i" -ge $((H - 2)) ] && break
+        [ "$i" -ge "$body_h" ] && break
         printf '%s\n' "${frame[$i]}"
     done
     local footer=" ↑/↓:sel · s:start/stop · l:enqueue · u:unauto · a:abort · o:open · R:retry-red · ?:help · q:quit (${interval}s) "
-    printf '%s\n' "$(tui_hline '└' "$footer" '┘' "$W")"
+    printf '%s' "$(tui_hline '└' "$footer" '┘' "$W")"
     printf '\033[J'
 }
 
-tui_read_key() { # $1=timeout seconds; echoes normalized key name (UP/DOWN/ESC/char/empty)
-    local timeout=$1 key="" seq=""
-    if ! IFS= read -r -t "$timeout" -n 1 -s key; then
-        return 0
-    fi
-    if [ "$key" = $'\033' ]; then
-        IFS= read -r -t 0.05 -n 2 -s seq || true
-        case "$seq" in
-            '[A') printf 'UP' ;;
-            '[B') printf 'DOWN' ;;
-            *) printf 'ESC' ;;
-        esac
-    else
-        printf '%s' "$key"
-    fi
+tui_read_key() { # $1=timeout seconds; sets UI_KEY (UP/DOWN/ESC/char/empty) without a subshell
+    local timeout=$1 key="" seq="" elapsed=0
+    UI_KEY=""
+    # Poll in 1s ticks so SIGWINCH (window resize) redraws within <=1s on
+    # Bash 3.2, where signals do not interrupt a multi-second `read -t`.
+    while [ "$elapsed" -lt "$timeout" ]; do
+        if IFS= read -r -t 1 -n 1 -s key; then
+            if [ "$key" = $'\033' ]; then
+                # Bash 3.2 (macOS /bin/bash) requires an integer -t timeout; arrow keys
+                # send 2 bytes immediately (`[A`/`[B` or `OA`/`OB`) so -t 1 returns at once.
+                IFS= read -r -t 1 -n 2 -s seq || true
+                case "$seq" in
+                    '[A' | 'OA') UI_KEY="UP" ;;
+                    '[B' | 'OB') UI_KEY="DOWN" ;;
+                    *) UI_KEY="ESC" ;;
+                esac
+            else
+                UI_KEY="$key"
+            fi
+            return 0
+        fi
+        [ "$UI_RESIZED" = "1" ] && return 0
+        elapsed=$((elapsed + 1))
+    done
 }
 
 tui_prompt_pr() { # $1=prompt text; reads PR number inline at bottom of screen
     local prompt=$1 input=""
     tui_size
+    stty echo <&0 2>/dev/null || true
     printf '\033[%d;1H\033[2K\033[?25h%s' "$TUI_H" "$prompt" >&2
     IFS= read -r input || true
     printf '\033[?25l' >&2
+    stty -echo <&0 2>/dev/null || true
     input=${input#\#}
     input=$(printf '%s' "$input" | tr -d '[:space:]')
     if [[ "$input" =~ ^[0-9]+$ ]]; then
@@ -1159,21 +1183,29 @@ cmd_ui() { # [--start] [interval]
             UI_MSG="✓ Started merge-bot (pid $spid)"
         fi
     fi
+    UI_STTY=$(stty -g <&0 2>/dev/null || true)
+    stty -echo <&0 2>/dev/null || true
     printf '\033[?1049h\033[?25l' # alternate screen, hide cursor
-    trap 'if [ -n "$UI_OWNED_BOT_PID" ]; then ui_stop_bot || true; fi; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
-    trap 'printf "\033[?25h\033[?1049l"' EXIT
+    trap 'UI_RESIZED=1' WINCH
+    trap 'if [ -n "$UI_OWNED_BOT_PID" ]; then ui_stop_bot || true; fi; if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
+    trap 'if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"' EXIT
     tui_draw_loading "$interval"
-    local key d rc skip_fetch=0
+    local d rc skip_fetch=0
     while :; do
         if [ "$skip_fetch" = "0" ] || [ -z "${d:-}" ]; then
             d=$(board_data 2>>"$LOG_FILE") || d='{"error":"board_data failed (gh/jq?)"}'
         fi
         skip_fetch=0
+        UI_RESIZED=0
         tui_draw "$d" "$interval"
-        key=$(tui_read_key "$interval")
-        [ -n "$key" ] || continue
+        tui_read_key "$interval"
+        if [ "$UI_RESIZED" = "1" ] && [ -z "$UI_KEY" ]; then
+            skip_fetch=1
+            continue
+        fi
+        [ -n "$UI_KEY" ] || continue
         rc=0
-        tui_dispatch_key "$key" || rc=$?
+        tui_dispatch_key "$UI_KEY" || rc=$?
         case "$rc" in
             1)
                 if [ -n "$UI_OWNED_BOT_PID" ]; then
@@ -2880,18 +2912,19 @@ EOF
 
     # tui_size: returns 0 under set -e for normal sizes and clamps tiny sizes
     local ts_rc=0
-    COLUMNS=100 LINES=24 tui_size || ts_rc=$?
+    COLUMNS=100 LINES=24 tui_size </dev/null || ts_rc=$?
     check "tui_size: normal terminal succeeds under set -e" "0/100/24" "$ts_rc/$TUI_W/$TUI_H"
     ts_rc=0
-    COLUMNS=20 LINES=5 tui_size || ts_rc=$?
+    COLUMNS=20 LINES=5 tui_size </dev/null || ts_rc=$?
     check "tui_size: clamps tiny terminal to 40x10" "0/40/10" "$ts_rc/$TUI_W/$TUI_H"
 
     # tui_draw + tui_dispatch_key: selection, status bar, and help overlay
     local td_json td_out td_rc
     td_json='{"now":"2026-12-09T00:00:00Z","repo":"SkipLabs/skip","alive":"not running","state_dir":"/tmp","decision":{"action":"rebase","pr":10,"est":120},"dash":[{"number":10,"bucket":"rebase","est":120,"mss":"BEHIND","title":"first"},{"number":11,"bucket":"wait-merge","est":60,"mss":"CLEAN","title":"second"}],"work":[],"log":[]}'
     UI_SEL_IDX=0 UI_HELP=0 UI_MSG="hello"
-    td_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5)
+    td_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5 </dev/null)
     check "tui_draw: renders selected marker on first row" "1" "$(grep -c '▸ #10' <<<"$td_out")"
+    check "tui_draw: renders PR title when stackedReason is empty" "1" "$(grep -c 'first' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
     UI_ROW_COUNT=2 UI_SEL_IDX=0 UI_HELP=0
     td_rc=0; tui_dispatch_key "DOWN" || td_rc=$?
