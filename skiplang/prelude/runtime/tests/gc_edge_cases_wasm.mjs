@@ -29,6 +29,7 @@ for (const fn of [
   "test_w7_runWithGc_region_reclaim",
   "test_w9_copy_roots_inflight_obj",
   "test_w12_copy_forward_size_wrap",
+  "test_w13_minor_gc_oom_safe_young_set",
 ]) {
   const exp = freshInstance();
   assert.equal(exp[fn](), 0, `${fn} failed`);
@@ -98,4 +99,4 @@ for (const fn of [
   assert.equal(oomCode, 24, "W11 expected ERROR_OUT_OF_MEMORY (24)");
 }
 
-console.log("GC Wasm32 edge-case checks: OK (12 cases)");
+console.log("GC Wasm32 edge-case checks: OK (13 cases)");

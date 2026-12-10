@@ -254,10 +254,13 @@ typedef struct {
   size_t block_set_len;
   uintptr_t block_min_addr;
   uintptr_t block_max_addr;
+#ifdef SKIP64
   // Reusable compact open-addressed set of active young 64 KiB blocks for
-  // minor GC: each entry packs `base | (reg_idx << 1) | pinned`.
+  // minor GC when `n_young > 128` (smaller nurseries use a stack buffer).
+  // Each entry packs `base | (reg_idx << 1) | pinned`.
   uintptr_t* young_set;
   size_t young_set_cap;
+#endif
   // Open-addressed hash table of live large allocations: key = mem base.
   sk_gc_large_t** large_set;
   size_t large_set_cap;
@@ -2500,6 +2503,11 @@ typedef struct {
   uint64_t evac_objs;
 } sk_gc_minor_ctx_t;
 
+_Static_assert(SK_GC_MAX_REGIONS <= 128 &&
+                   (SK_GC_BLOCK_MASK >> 1) >= SK_GC_MAX_REGIONS,
+               "young_set entry packing requires reg_idx + pinned to fit in "
+               "64 KiB block alignment bits");
+
 // Look up a 64 KiB-aligned `base` in the minor GC's compact `young_set`.
 // Returns the packed entry `base | (reg_idx << 1) | pinned`, or 0 if not a
 // young block. Since `base >= SK_GC_BLOCK_SIZE > 0`, `last_entry == 0` never
@@ -2511,6 +2519,21 @@ static inline uintptr_t sk_gc_find_young_entry(sk_gc_minor_ctx_t* mctx,
     return cached;
   }
   const uintptr_t* ys = mctx->young_set;
+#ifdef SKIP32
+  if (__builtin_expect(ys == NULL, 0)) {
+    sk_gc_block_t* blk = sk_gc_find_block((const void*)base);
+    if (blk == NULL || !blk->has_young) return 0;
+    uint32_t reg_idx = 0;
+    if (g_gc_heap.region_depth > 0 && blk->region_id != 0) {
+      reg_idx = (uint32_t)(sk_gc_find_region(blk->region_id) -
+                           g_gc_heap.region_stack);
+    }
+    uintptr_t e =
+        base | ((uintptr_t)reg_idx << 1) | (uintptr_t)(blk->pinned & 1);
+    mctx->last_entry = e;
+    return e;
+  }
+#endif
   size_t mask = mctx->young_mask;
   size_t idx = sk_gc_ptr_hash(base >> 16) & mask;
   for (;;) {
@@ -2718,23 +2741,36 @@ static void sk_gc_collect_minor_internal(void) {
   mctx.ylg_min = ylg_min;
   mctx.ylg_span = ylg_max - ylg_min;
 
-  // Size the reusable compact `young_set` BEFORE entering evacuation
-  // (`sk_gc_in_collect = 2`) so a Wasm32 OOM leaves the heap intact. Use the
-  // smallest power-of-2 capacity >= 2 * n_young (<= 50% load factor) for this
-  // collection so small nurseries stay in a few L1 cache lines.
+  // Choose storage for the compact `young_set` (<= 50% load factor). Nurseries
+  // up to 128 blocks (8 MiB) fit directly in a stack buffer with zero heap
+  // allocation. On SKIP64, larger nurseries reuse `g_gc_heap.young_set`; on
+  // SKIP32, oversized nurseries leave `ys = NULL` and fall back to `block_set`
+  // so minor GC never triggers OOM while building its lookup cache.
+  uintptr_t stack_ys[256];
+  uintptr_t* ys = NULL;
   size_t ycap = 0;
   if (n_young > 0) {
-    ycap = 64;
-    while (ycap < n_young * 2) ycap <<= 1;
-    if (g_gc_heap.young_set_cap < ycap) {
-      uintptr_t* nys = (uintptr_t*)sk_gc_sys_alloc(ycap * sizeof(uintptr_t));
-      if (g_gc_heap.young_set != NULL) {
-        sk_gc_sys_free(g_gc_heap.young_set,
-                       g_gc_heap.young_set_cap * sizeof(uintptr_t));
-      }
-      g_gc_heap.young_set = nys;
-      g_gc_heap.young_set_cap = ycap;
+    if (n_young <= 128) {
+      ycap = 64;
+      while (ycap < n_young * 2) ycap <<= 1;
+      ys = stack_ys;
     }
+#ifdef SKIP64
+    else {
+      ycap = 512;
+      while (ycap < n_young * 2) ycap <<= 1;
+      if (g_gc_heap.young_set_cap < ycap) {
+        uintptr_t* nys = (uintptr_t*)sk_gc_sys_alloc(ycap * sizeof(uintptr_t));
+        if (g_gc_heap.young_set != NULL) {
+          sk_gc_sys_free(g_gc_heap.young_set,
+                         g_gc_heap.young_set_cap * sizeof(uintptr_t));
+        }
+        g_gc_heap.young_set = nys;
+        g_gc_heap.young_set_cap = ycap;
+      }
+      ys = g_gc_heap.young_set;
+    }
+#endif
   }
 
   // 2. Phase A: Scan ALL roots (native stack/registers, shadow stack, exn,
@@ -2758,27 +2794,30 @@ static void sk_gc_collect_minor_internal(void) {
   // blocks when `pin_all` is active); unpinned blocks are evacuated and
   // recycled in O(1) without touching either bitmap.
   if (n_young > 0) {
-    uintptr_t* ys = g_gc_heap.young_set;
-    size_t ymask = ycap - 1;
-    memset(ys, 0, ycap * sizeof(uintptr_t));
+    size_t ymask = ys != NULL ? (ycap - 1) : 0;
+    if (ys != NULL) {
+      memset(ys, 0, ycap * sizeof(uintptr_t));
+    }
     for (sk_gc_block_t* blk = g_gc_heap.young_blocks; blk != NULL;
          blk = blk->young_next) {
       if (mctx.pin_all || blk->pinned) {
         memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
         memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
       }
-      uint32_t reg_idx = 0;
-      if (__builtin_expect(g_gc_heap.region_depth > 0 && blk->region_id != 0,
-                           0)) {
-        sk_gc_region_t* r = sk_gc_find_region(blk->region_id);
-        reg_idx = (uint32_t)(r - g_gc_heap.region_stack);
+      if (ys != NULL) {
+        uint32_t reg_idx = 0;
+        if (__builtin_expect(g_gc_heap.region_depth > 0 && blk->region_id != 0,
+                             0)) {
+          sk_gc_region_t* r = sk_gc_find_region(blk->region_id);
+          reg_idx = (uint32_t)(r - g_gc_heap.region_stack);
+        }
+        uintptr_t base = (uintptr_t)blk;
+        uintptr_t entry =
+            base | ((uintptr_t)reg_idx << 1) | (uintptr_t)(blk->pinned & 1);
+        size_t idx = sk_gc_ptr_hash(base >> 16) & ymask;
+        while (ys[idx] != 0) idx = (idx + 1) & ymask;
+        ys[idx] = entry;
       }
-      uintptr_t base = (uintptr_t)blk;
-      uintptr_t entry =
-          base | ((uintptr_t)reg_idx << 1) | (uintptr_t)(blk->pinned & 1);
-      size_t idx = sk_gc_ptr_hash(base >> 16) & ymask;
-      while (ys[idx] != 0) idx = (idx + 1) & ymask;
-      ys[idx] = entry;
     }
     mctx.young_set = ys;
     mctx.young_mask = ymask;
