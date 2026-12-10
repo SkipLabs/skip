@@ -1425,7 +1425,7 @@ static void sk_gc_mark_line_span(uint64_t bits[SK_GC_LINE_WORDS],
   }
 }
 
-static void sk_gc_flush_cursors(void) {
+static inline void sk_gc_reset_active_cursors(void) {
   sk_gc_scan_ptr = NULL;
   sk_gc_scan_end = NULL;
   sk_gc_noscan_ptr = NULL;
@@ -1434,14 +1434,22 @@ static void sk_gc_flush_cursors(void) {
   g_gc_heap.cur_blk[0] = NULL;
   g_gc_heap.cur_blk[1] = NULL;
   g_gc_heap.last_young_large_mem = 0;
+}
+
+static inline void sk_gc_clear_saved_cursors(sk_gc_region_t* reg) {
+  reg->saved_cur_blk[0] = NULL;
+  reg->saved_cur_blk[1] = NULL;
+  reg->saved_scan_ptr = NULL;
+  reg->saved_scan_end = NULL;
+  reg->saved_noscan_ptr = NULL;
+  reg->saved_noscan_end = NULL;
+  reg->saved_young_scan_blk = 0;
+}
+
+static void sk_gc_flush_cursors(void) {
+  sk_gc_reset_active_cursors();
   for (uint32_t d = 0; d <= g_gc_heap.region_depth; d++) {
-    g_gc_heap.region_stack[d].saved_cur_blk[0] = NULL;
-    g_gc_heap.region_stack[d].saved_cur_blk[1] = NULL;
-    g_gc_heap.region_stack[d].saved_scan_ptr = NULL;
-    g_gc_heap.region_stack[d].saved_scan_end = NULL;
-    g_gc_heap.region_stack[d].saved_noscan_ptr = NULL;
-    g_gc_heap.region_stack[d].saved_noscan_end = NULL;
-    g_gc_heap.region_stack[d].saved_young_scan_blk = 0;
+    sk_gc_clear_saved_cursors(&g_gc_heap.region_stack[d]);
   }
 }
 
@@ -3297,14 +3305,7 @@ static void* sk_gc_region_push_internal(int allow_nested) {
   parent->saved_young_scan_blk = sk_gc_young_scan_blk;
 
   // Flush active TLS cursors while preserving parent's saved cursors.
-  sk_gc_scan_ptr = NULL;
-  sk_gc_scan_end = NULL;
-  sk_gc_noscan_ptr = NULL;
-  sk_gc_noscan_end = NULL;
-  sk_gc_young_scan_blk = 0;
-  g_gc_heap.cur_blk[0] = NULL;
-  g_gc_heap.cur_blk[1] = NULL;
-  g_gc_heap.last_young_large_mem = 0;
+  sk_gc_reset_active_cursors();
 
   g_gc_heap.region_depth++;
   sk_gc_region_t* reg = &g_gc_heap.region_stack[g_gc_heap.region_depth];
@@ -3327,13 +3328,7 @@ static void sk_gc_region_restore_parent_cursors(sk_gc_region_t* parent) {
   sk_gc_noscan_end = parent->saved_noscan_end;
   sk_gc_young_scan_blk = parent->saved_young_scan_blk;
   g_gc_heap.last_young_large_mem = 0;
-  parent->saved_cur_blk[0] = NULL;
-  parent->saved_cur_blk[1] = NULL;
-  parent->saved_scan_ptr = NULL;
-  parent->saved_scan_end = NULL;
-  parent->saved_noscan_ptr = NULL;
-  parent->saved_noscan_end = NULL;
-  parent->saved_young_scan_blk = 0;
+  sk_gc_clear_saved_cursors(parent);
 }
 
 static void sk_gc_remset_prune_region(uint32_t rid) {
@@ -4021,14 +4016,7 @@ static void sk_gc_region_exit_common(void* saved, void** roots, uint32_t count,
   uint32_t target_depth = (uint32_t)(target - &g_gc_heap.region_stack[0]);
   if (target_depth == 0 || target_depth > g_gc_heap.region_depth) return;
 
-  sk_gc_scan_ptr = NULL;
-  sk_gc_scan_end = NULL;
-  sk_gc_noscan_ptr = NULL;
-  sk_gc_noscan_end = NULL;
-  sk_gc_young_scan_blk = 0;
-  g_gc_heap.cur_blk[0] = NULL;
-  g_gc_heap.cur_blk[1] = NULL;
-  g_gc_heap.last_young_large_mem = 0;
+  sk_gc_reset_active_cursors();
 
   sk_gc_in_collect = 1;
   // Safely merge any skipped deeper regions (e.g. from exception unwind).
@@ -4114,14 +4102,7 @@ static int sk_gc_region_collect_with_value(void* saved, void* root_val,
     return 1;
   }
 
-  sk_gc_scan_ptr = NULL;
-  sk_gc_scan_end = NULL;
-  sk_gc_noscan_ptr = NULL;
-  sk_gc_noscan_end = NULL;
-  sk_gc_young_scan_blk = 0;
-  g_gc_heap.cur_blk[0] = NULL;
-  g_gc_heap.cur_blk[1] = NULL;
-  g_gc_heap.last_young_large_mem = 0;
+  sk_gc_reset_active_cursors();
 
   sk_gc_in_collect = 2;
   g_gc_heap.region_collect_calls++;
@@ -4178,14 +4159,7 @@ void SKIP_gc_region_unwind(void* token) {
   uint32_t target_depth = (uint32_t)(target - &g_gc_heap.region_stack[0]);
   if (target_depth == 0 || target_depth > g_gc_heap.region_depth) return;
 
-  sk_gc_scan_ptr = NULL;
-  sk_gc_scan_end = NULL;
-  sk_gc_noscan_ptr = NULL;
-  sk_gc_noscan_end = NULL;
-  sk_gc_young_scan_blk = 0;
-  g_gc_heap.cur_blk[0] = NULL;
-  g_gc_heap.cur_blk[1] = NULL;
-  g_gc_heap.last_young_large_mem = 0;
+  sk_gc_reset_active_cursors();
 
   sk_gc_in_collect = 1;
   // On C++ exception unwind, `skip::SkipException` already holds the raw
