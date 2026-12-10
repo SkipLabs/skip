@@ -1153,48 +1153,62 @@ test_user_privacy_control() {
 }
 
 # tests:
-run_test test_basic_replication_unique_rows
-run_test test_basic_replication_unique_rows_replayed
+TESTS=(
+    test_basic_replication_unique_rows
+    test_basic_replication_unique_rows_replayed
 
-run_test test_basic_replication_unique_rows_server_state_different
+    test_basic_replication_unique_rows_server_state_different
 
-run_test test_basic_replication_null_string
-run_test test_basic_replication_empty_string
-run_test test_basic_replication_escaped_string
-run_test test_basic_replication_escaped_string_alt
-run_test test_basic_replication_string_with_unicode
+    test_basic_replication_null_string
+    test_basic_replication_empty_string
+    test_basic_replication_escaped_string
+    test_basic_replication_escaped_string_alt
+    test_basic_replication_string_with_unicode
 
-run_test test_basic_replication_with_deletes
-run_test test_basic_replication_with_deletes_server_state_different
+    test_basic_replication_with_deletes
+    test_basic_replication_with_deletes_server_state_different
 
-# local updates
-run_test test_seen_insert_deleted
-run_test test_unseen_insert_not_deleted
-run_test test_unseen_insert_added_to
-run_test test_seen_insert_clobbered
-run_test test_seen_insert_clobbered_alt
-run_test test_unseen_insert_not_updated
-run_test test_unseen_update_is_updated
-run_test test_unseen_update_is_not_updated
-run_test test_unseen_insert_is_updated
-run_test test_unseen_delete_gets_clobbered
-run_test test_unseen_delete_does_not_affect_delete
-run_test test_concurrent_clients_updating_winner_gets_there_first
-run_test test_concurrent_clients_updating_winner_gets_there_second
-run_test test_user_privacy_control
+    # local updates
+    test_seen_insert_deleted
+    test_unseen_insert_not_deleted
+    test_unseen_insert_added_to
+    test_seen_insert_clobbered
+    test_seen_insert_clobbered_alt
+    test_unseen_insert_not_updated
+    test_unseen_update_is_updated
+    test_unseen_update_is_not_updated
+    test_unseen_insert_is_updated
+    test_unseen_delete_gets_clobbered
+    test_unseen_delete_does_not_affect_delete
+    test_concurrent_clients_updating_winner_gets_there_first
+    test_concurrent_clients_updating_winner_gets_there_second
+    test_user_privacy_control
 
-# still have idempotence and commutativity
-run_test test_reconnect_replayed
-run_test test_reconnect_replayed_with_update
-run_test test_replayed_with_more_local_data
-run_test test_replayed_with_further_updates
-run_test test_replayed_with_further_updates_lesser_row_value
-run_test test_reconnect_replayed_with_more_local_data
-run_test test_reconnect_replayed_with_further_updates
-run_test test_reconnect_replayed_with_further_updates_lesser_row_value
-run_test test_old_diff_replayed
-run_test test_reconnect_old_diff_replayed
-run_test test_old_diff_replayed_with_update
-run_test test_reconnect_old_diff_replayed_with_update
-run_test test_old_diff_replayed_with_update_lesser_row_value
-run_test test_reconnect_old_diff_replayed_with_update_lesser_row_value
+    # still have idempotence and commutativity
+    test_reconnect_replayed
+    test_reconnect_replayed_with_update
+    test_replayed_with_more_local_data
+    test_replayed_with_further_updates
+    test_replayed_with_further_updates_lesser_row_value
+    test_reconnect_replayed_with_more_local_data
+    test_reconnect_replayed_with_further_updates
+    test_reconnect_replayed_with_further_updates_lesser_row_value
+    test_old_diff_replayed
+    test_reconnect_old_diff_replayed
+    test_old_diff_replayed_with_update
+    test_reconnect_old_diff_replayed_with_update
+    test_old_diff_replayed_with_update_lesser_row_value
+    test_reconnect_old_diff_replayed_with_update_lesser_row_value
+)
+
+case "${1:-}" in
+    --list)
+        printf '%s\n' "${TESTS[@]}"
+        ;;
+    "")
+        parallel --keep-order "$0" ::: "${TESTS[@]}"
+        ;;
+    *)
+        run_test "$1"
+        ;;
+esac

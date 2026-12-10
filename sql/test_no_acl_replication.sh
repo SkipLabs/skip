@@ -104,5 +104,19 @@ test_server_tails_no_access_no_author_cols() {
     rm -f "$output"
 }
 
-run_test test_server_accepts_write_no_access_no_author_cols
-run_test test_server_tails_no_access_no_author_cols
+TESTS=(
+    test_server_accepts_write_no_access_no_author_cols
+    test_server_tails_no_access_no_author_cols
+)
+
+case "${1:-}" in
+    --list)
+        printf '%s\n' "${TESTS[@]}"
+        ;;
+    "")
+        parallel --keep-order "$0" ::: "${TESTS[@]}"
+        ;;
+    *)
+        run_test "$1"
+        ;;
+esac

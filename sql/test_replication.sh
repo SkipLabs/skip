@@ -2,21 +2,23 @@
 
 set -e
 
-# tests replicating a table with no constraints (e.g. no primary key).
-# this is the most general form of the replication. the semantics are
-# a multiset CRDT where concurrent inserts win over deletes. we use a
-# vector clock to ensure that we can detect concurrency and honour
-# 'you cannot modify what you haven't seen'.
-./test_replication_no_constraints.sh
-
-# tests replicating a table with a primary key. the semantics are
-# last-writer-wins as defined by the vector clock partial ordering -
-# NOT the order that the server sees updates. we form a total order by
-# tiebreaking concurrent updates using the row data.
-./test_replication_primary_key.sh
-
-# tests that we do not reflect updates due to replication causing cycles
-./test_cyclic_replication.sh
-
-# tests that the system works if no acls are defined
-./test_no_acl_replication.sh
+# Run all four replication suites in a single GNU parallel pool:
+# - test_replication_no_constraints.sh: multiset CRDT where concurrent inserts
+#   win over deletes (vector clock detects concurrency and honours 'you cannot
+#   modify what you haven't seen')
+# - test_replication_primary_key.sh: last-writer-wins defined by vector clock
+#   partial ordering with row-data tiebreaking
+# - test_cyclic_replication.sh: do not reflect updates causing replication cycles
+# - test_no_acl_replication.sh: replication when no ACLs are defined
+{
+    for script in \
+        ./test_replication_no_constraints.sh \
+        ./test_replication_primary_key.sh \
+        ./test_cyclic_replication.sh \
+        ./test_no_acl_replication.sh
+    do
+        "$script" --list | while IFS= read -r test_name; do
+            printf '%s\t%s\n' "$script" "$test_name"
+        done
+    done
+} | parallel --colsep '\t' '{1} {2}'

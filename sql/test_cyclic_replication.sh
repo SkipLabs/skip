@@ -99,7 +99,6 @@ test_write_csv_produces_updates() {
     assert_line_count "$LOCAL_UPDATES" hello 1
 }
 
-run_test test_write_csv_produces_updates
 
 test_write_csv_tombstones() {
     setup_server
@@ -129,7 +128,6 @@ test_write_csv_tombstones() {
     assert_line_count "$LOCAL_UPDATES" hello 2
 }
 
-run_test test_write_csv_tombstones
 
 
 ################################################################################
@@ -159,7 +157,6 @@ test_updates_filters_write_csv() {
     assert_line_count "$LOCAL_UPDATES" hello 0
 }
 
-run_test test_updates_filters_write_csv
 
 # write-csv; local insert: emits update
 test_updates_filters_write_csv_with_local_input() {
@@ -188,7 +185,6 @@ test_updates_filters_write_csv_with_local_input() {
     assert_line_count "$LOCAL_UPDATES" hello 1 # output my local change for replication
 }
 
-run_test test_updates_filters_write_csv_with_local_input
 
 # local insert; write-csv: emits update only after local insert
 test_updates_filters_write_csv_with_local_input_local_write_first() {
@@ -222,7 +218,6 @@ test_updates_filters_write_csv_with_local_input_local_write_first() {
     assert_line_count "$LOCAL_UPDATES" hello 2 # still just the same 2 updates
 }
 
-run_test test_updates_filters_write_csv_with_local_input_local_write_first
 
 # write-csv; delete local: emits update
 test_updates_with_tombstones_filters_write_csv() {
@@ -254,7 +249,6 @@ test_updates_with_tombstones_filters_write_csv() {
     assert_line_count "$LOCAL_UPDATES" hello 1
 }
 
-run_test test_updates_with_tombstones_filters_write_csv
 
 # write-csv; local insert; write-csv zeros out: only emit the insert
 test_updates_filters_write_csv_with_local_input_then_write_csv_zeros() {
@@ -301,7 +295,6 @@ test_updates_filters_write_csv_with_local_input_then_write_csv_zeros() {
     assert_line_count "$LOCAL_UPDATES" hello 2
 }
 
-run_test test_updates_filters_write_csv_with_local_input_then_write_csv_zeros
 
 # write-csv; local identity update: emit update
 test_updates_filters_write_csv_with_local_identity_update() {
@@ -330,7 +323,6 @@ test_updates_filters_write_csv_with_local_identity_update() {
     assert_line_count "$LOCAL_UPDATES" hello 1 # output my local change for replication
 }
 
-run_test test_updates_filters_write_csv_with_local_identity_update
 
 
 ################################################################################
@@ -361,7 +353,6 @@ test_diff_filters_write_csv() {
     assert_line_count "$LOCAL_DIFF" hello 0
 }
 
-run_test test_diff_filters_write_csv
 
 # write-csv; local insert: emit the row
 test_diff_filters_write_csv_mixed_with_local_input() {
@@ -396,7 +387,6 @@ test_diff_filters_write_csv_mixed_with_local_input() {
     assert_line_count "$LOCAL_DIFF" hello 1
 }
 
-run_test test_diff_filters_write_csv_mixed_with_local_input
 
 # local insert; write-csv: don't emit the row. the current state is due to replication.
 test_diff_filters_write_csv_mixed_with_local_input_write_first() {
@@ -436,7 +426,6 @@ test_diff_filters_write_csv_mixed_with_local_input_write_first() {
     assert_line_count "$LOCAL_DIFF" hello 1
 }
 
-run_test test_diff_filters_write_csv_mixed_with_local_input_write_first
 
 # write-csv; delete local: emit the row
 test_diff_filters_write_csv_mixed_with_local_delete() {
@@ -466,7 +455,6 @@ test_diff_filters_write_csv_mixed_with_local_delete() {
     assert_line_count "$LOCAL_DIFF" hello 1
 }
 
-run_test test_diff_filters_write_csv_mixed_with_local_delete
 
 # write-csv; local insert; write-csv zeros out: don't emit the row. the current state is due to replication.
 test_diff_filters_write_csv_mixed_with_local_input_then_write_csv_zeros() {
@@ -503,7 +491,6 @@ test_diff_filters_write_csv_mixed_with_local_input_then_write_csv_zeros() {
     assert_line_count "$LOCAL_DIFF" hello 1
 }
 
-run_test test_diff_filters_write_csv_mixed_with_local_input_then_write_csv_zeros
 
 # write-csv; local identity update: emit
 test_diff_filters_write_csv_mixed_with_local_update() {
@@ -533,7 +520,6 @@ test_diff_filters_write_csv_mixed_with_local_update() {
     assert_line_count "$LOCAL_DIFF" hello 1
 }
 
-run_test test_diff_filters_write_csv_mixed_with_local_update
 
 
 ################################################################################
@@ -563,4 +549,32 @@ test_server_tail_filters_write_csv() {
     assert_line_count "$SERVER_TAIL" hello 0
 }
 
-run_test test_server_tail_filters_write_csv
+TESTS=(
+    test_write_csv_produces_updates
+    test_write_csv_tombstones
+    test_updates_filters_write_csv
+    test_updates_filters_write_csv_with_local_input
+    test_updates_filters_write_csv_with_local_input_local_write_first
+    test_updates_with_tombstones_filters_write_csv
+    test_updates_filters_write_csv_with_local_input_then_write_csv_zeros
+    test_updates_filters_write_csv_with_local_identity_update
+    test_diff_filters_write_csv
+    test_diff_filters_write_csv_mixed_with_local_input
+    test_diff_filters_write_csv_mixed_with_local_input_write_first
+    test_diff_filters_write_csv_mixed_with_local_delete
+    test_diff_filters_write_csv_mixed_with_local_input_then_write_csv_zeros
+    test_diff_filters_write_csv_mixed_with_local_update
+    test_server_tail_filters_write_csv
+)
+
+case "${1:-}" in
+    --list)
+        printf '%s\n' "${TESTS[@]}"
+        ;;
+    "")
+        parallel --keep-order "$0" ::: "${TESTS[@]}"
+        ;;
+    *)
+        run_test "$1"
+        ;;
+esac

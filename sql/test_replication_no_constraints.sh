@@ -985,46 +985,60 @@ test_reconnect_old_diff_replayed() {
 
 
 # tests:
-run_test test_basic_replication_unique_rows
-run_test test_basic_replication_unique_rows_replayed
+TESTS=(
+    test_basic_replication_unique_rows
+    test_basic_replication_unique_rows_replayed
 
-run_test test_basic_replication_null_string
-run_test test_basic_replication_empty_string
+    test_basic_replication_null_string
+    test_basic_replication_empty_string
 
-run_test test_basic_replication_dup_rows
-run_test test_basic_replication_dup_rows_in_txn
-run_test test_basic_replication_dup_rows_replayed
-run_test test_basic_replication_dup_rows_diff_full_replay_using_diff
+    test_basic_replication_dup_rows
+    test_basic_replication_dup_rows_in_txn
+    test_basic_replication_dup_rows_replayed
+    test_basic_replication_dup_rows_diff_full_replay_using_diff
 
-run_test test_basic_replication_dup_rows_server_state_different
+    test_basic_replication_dup_rows_server_state_different
 
-run_test test_basic_replication_with_deletes
-run_test test_basic_replication_with_deletes_server_state_different
+    test_basic_replication_with_deletes
+    test_basic_replication_with_deletes_server_state_different
 
-run_test test_replication_with_a_row_that_has_a_higher_than_two_repeat_count
-run_test test_replication_with_a_row_that_has_a_higher_than_two_repeat_count_dups
+    test_replication_with_a_row_that_has_a_higher_than_two_repeat_count
+    test_replication_with_a_row_that_has_a_higher_than_two_repeat_count_dups
 
-run_test test_tailing_dups_uses_repeat
+    test_tailing_dups_uses_repeat
 
-run_test test_replication_privacy_rejection_and_feedback
+    test_replication_privacy_rejection_and_feedback
 
-run_test test_rebuild_behaviour_with_rebuilds_disabled
-run_test test_rebuild_watermark_behaviour_with_rebuilds_enabled
+    test_rebuild_behaviour_with_rebuilds_disabled
+    test_rebuild_watermark_behaviour_with_rebuilds_enabled
 
-# local updates
-run_test test_seen_insert_deleted
-run_test test_unseen_insert_not_deleted
-run_test test_unseen_insert_added_to
-run_test test_seen_insert_clobbered
-run_test test_unseen_insert_not_updated
-run_test test_unseen_update_is_not_updated
-run_test test_unseen_update_is_not_updated_reversed
-run_test test_unseen_delete_gets_clobbered
-run_test test_unseen_delete_does_not_affect_delete
+    # local updates
+    test_seen_insert_deleted
+    test_unseen_insert_not_deleted
+    test_unseen_insert_added_to
+    test_seen_insert_clobbered
+    test_unseen_insert_not_updated
+    test_unseen_update_is_not_updated
+    test_unseen_update_is_not_updated_reversed
+    test_unseen_delete_gets_clobbered
+    test_unseen_delete_does_not_affect_delete
 
-# still have idempotence and commutativity
-run_test test_reconnect_replayed
-run_test test_replayed_with_more_local_data
-run_test test_reconnect_replayed_with_more_local_data
-run_test test_old_diff_replayed
-run_test test_reconnect_old_diff_replayed
+    # still have idempotence and commutativity
+    test_reconnect_replayed
+    test_replayed_with_more_local_data
+    test_reconnect_replayed_with_more_local_data
+    test_old_diff_replayed
+    test_reconnect_old_diff_replayed
+)
+
+case "${1:-}" in
+    --list)
+        printf '%s\n' "${TESTS[@]}"
+        ;;
+    "")
+        parallel --keep-order "$0" ::: "${TESTS[@]}"
+        ;;
+    *)
+        run_test "$1"
+        ;;
+esac
