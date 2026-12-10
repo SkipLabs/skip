@@ -381,7 +381,20 @@ fun check_const_private_abstract(con: N.Const_def): void {
   }
 }
 
-fun check_class_rules(cla: N.Class_def): void {
+fun is_int_type(ty: N.Type_): Bool {
+  ty.i1 match {
+  | N.Tnamed(_, inner)
+  | N.Tdefault(inner) ->
+    is_int_type(inner)
+  | N.Tapply(_, (_, "Int"), tyl) -> tyl.isEmpty()
+  | _ -> false
+  }
+}
+
+fun check_class_rules(
+  context: mutable SKStore.Context,
+  cla: N.Class_def,
+): void {
   cla.open_ match {
   | Some(pos) if (!(cla.kind is A.KBase())) ->
     SkipError.error(
@@ -404,6 +417,74 @@ fun check_class_rules(cla: N.Class_def): void {
       cla.name.i0,
       "@cpp_export classes must be final and may not extend any base classes",
     )
+  };
+  if (annotationsContain(cla.annotations, "@tagged_int", cla.name.i0)) {
+    if (!(cla.kind is A.KClass()) || cla.value.isSome()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int can only be applied to a final non-value class",
+      )
+    };
+    if (cla.mutable_.isSome()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int cannot be applied to a mutable class",
+      )
+    };
+    if (cla.native_.isSome()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int cannot be applied to a native class",
+      )
+    };
+    if (
+      annotationsContainParam(
+        cla.annotations,
+        "@cpp_export",
+        cla.name.i0,
+      ).isSome()
+    ) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int cannot be combined with @cpp_export",
+      )
+    };
+    if (!cla.tparams.isEmpty()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int classes cannot have type parameters",
+      )
+    };
+    isSingleInt = cla.params match {
+    | N.HasParams(cp) if (cp.params.size() == 1) ->
+      p = cp.params.values().next().fromSome();
+      p.mutable_.isNone() && is_int_type(p.type)
+    | _ -> false
+    };
+    if (!isSingleInt) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int requires a single immutable Int field",
+      )
+    }
+  };
+  if (cla.kind is A.KBase()) {
+    taggedChildren = mutable Vector<String>[];
+    for (childName in cla.concrete_children) {
+      GlobalEnv.getClass(context, childName) match {
+      | Some(childDef) if (childDef.annotations.contains("@tagged_int")) ->
+        taggedChildren.push(childName)
+      | _ -> void
+      }
+    };
+    if (taggedChildren.size() > 4) {
+      sorted = taggedChildren.toArray().sorted();
+      SkipError.error(
+        cla.name.i0,
+        `Base class '${cla.name.i1}' has ${sorted.size()} @tagged_int ` +
+          `subclasses (${sorted.join(", ")}); at most 4 are supported`,
+      )
+    }
   };
   if (cla.value.isSome()) {
     cla.params match {
@@ -1745,7 +1826,7 @@ fun class_def(
     is_self_parameterized,
   };
   /* Checks that all the methods have valid implementations */
-  check_class_rules(cd1);
+  check_class_rules(context, cd1);
   /* check compatibility of ancestors, post-mutability propagation */
   !cd1 = SkipCheckVariance.class_def(context, cd1);
   cd1
