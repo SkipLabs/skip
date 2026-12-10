@@ -34,8 +34,8 @@ Skip separates ephemeral computation from shared immutable state:
 1. **Thread-Local Ephemeral GC Heap (`gc_heap.c`)**:
    - 100% thread-local (Skip's type system forbids sharing mutable objects across threads).
    - Zero synchronization on allocation, write barriers, minor GC, or region exit.
-   - Replaces bump-allocated obstacks when `--gc` is active (default in the reactive incremental backend).
-   - Under `--no-gc`, `--one-shot`, or `--no-incremental-backend`, `skc` falls back to the classic obstack allocator (`obstack.c`).
+   - Replaces bump-allocated obstacks when `--gc` is active (default in the reactive backend, including `--one-shot`).
+   - Under `--no-gc` or `--no-incremental-backend`, `skc` falls back to the classic obstack allocator (`obstack.c`).
 2. **Persistent / Interned Heap (`palloc.c` on `SKIP64`, `memory.c` on `SKIP32`)**:
    - Holds refcounted immutable `SKStore` state and interned constants.
    - **Address isolation**:
@@ -201,7 +201,7 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
   - On `SKIP32`, `SKIP_intern_shared` pauses the `memory.c` OOM-to-GC hook at entry (`sk_intern_set_gc_oom_pause_hooks` / `oom_pause_depth`) and keeps its restore/traversal stacks in static state so `SKIP_gc_restore_frame()` (`sk_intern_abort_cleanup()`) restores all in-place forwarding headers and frees the stacks if a recoverable Wasm OOM unwinds mid-intern.
 - **`parallel_map` (`parallel_map.cpp`, `gc_heap.c`)**:
   - When the parent runs with `--gc` (`parent_gc != NULL`), each worker thread runs its own single-threaded thread-local GC heap (`SKIP_gc_worker_enable()`, compact 4–16 MiB nursery, `sk_gc_set_parent_heap(parent_gc)`), detaches it on exit (`SKIP_gc_worker_detach()`), transfers only worker-owned reachable objects into the parent's `SCAN`/`NOSCAN` spaces with `pin_all` + write barriers (`SKIP_gc_worker_transfer()`), and frees the worker heap (`SKIP_gc_worker_release()`).
-  - Under `--no-gc` / `--one-shot` (obstack mode), workers fall back to `SKIP_new_Obstack()` / `SKIP_detach_Obstack()` / `SKIP_transfer_Obstack()`.
+  - Under `--no-gc` / `--no-incremental-backend` (obstack mode), workers fall back to `SKIP_new_Obstack()` / `SKIP_detach_Obstack()` / `SKIP_transfer_Obstack()`.
 - **String allocation (`string.c`)**:
   - `sk_string_alloc` immediately tags `obj->hash = 2` (bit 1 set) so the object is recognizable as a `String` even before `sk_string_set_hash` computes its final hash.
 
@@ -213,9 +213,9 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
 
 | Flag | Behavior |
 | --- | --- |
-| `--gc` *(default: on)* | Enables the hybrid generational GC in the reactive incremental backend (both `SKIP64` and `SKIP32`). |
+| `--gc` *(default: on)* | Enables the hybrid generational GC in the reactive backend (both `SKIP64` and `SKIP32`, including `--one-shot`). |
 | `--no-gc` | Disables local GC and falls back to the classic obstack runtime (last of `--gc` / `--no-gc` wins). |
-| `--local-gc` | Explicit alias for `--gc`; rejected when combined with `--no-gc`, `--one-shot`, or `--no-incremental-backend`. |
+| `--local-gc` | Explicit alias for `--gc`; rejected when combined with `--no-gc` or `--no-incremental-backend`. |
 
 ### Runtime Environment Variables (`SKIP64` only)
 
