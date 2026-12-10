@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -362,6 +363,109 @@ untracked fun main(): void {
         )
         self.assertEqual(bad_workers.returncode, 2)
         self.assertIn("Invalid SKC_CODEGEN_WORKERS", bad_workers.stderr)
+
+    def test_opaque_user_preamble_and_module_asm_fallback(self):
+        for label, snippet in (
+            ("global_def", "@cgu_opaque_global = global i64 0\n"),
+            ("module_asm", 'module asm ""\n'),
+        ):
+            with self.subTest(preamble=label):
+                preamble = self.root / f"preamble_{label}.ll"
+                preamble.write_text(snippet)
+                binary, result = self.compile(
+                    f"opaque_{label}",
+                    "--one-shot",
+                    "--codegen-units=4",
+                    extra_env={"SKC_PREAMBLE": str(preamble)},
+                )
+                self.assertEqual(
+                    subprocess.check_output([binary]), self.EXPECTED
+                )
+                self.assertTrue(Path(f"{binary}.ll").exists())
+                self.assertFalse(Path(f"{binary}.objs").exists())
+                self.assertFalse(Path(f"{binary}.o").exists())
+                self.assertNotIn("native/compile_asm_files", result.stderr)
+
+    def test_reactive_artifacts_cleaned_and_debug_info_supported(self):
+        binary = self.root / "from_reactive"
+        objs = Path(f"{binary}.objs")
+        (objs / "thinlto-cache").mkdir(parents=True)
+        (objs / "thinlto-cache" / "cached").write_bytes(b"x")
+        (objs / "unit-1234.stamp").write_text("stamp")
+        (objs / "unit-1234.ll").write_text("; old")
+        (objs / "unit-1234.o").write_bytes(b"old")
+
+        binary, _ = self.compile(
+            "from_reactive",
+            "--one-shot",
+            "--debug-info",
+            "--codegen-units=4",
+        )
+        self.assertEqual(subprocess.check_output([binary]), self.EXPECTED)
+        entries = {p.name for p in objs.iterdir()}
+        self.assertNotIn("thinlto-cache", entries)
+        self.assertNotIn("unit-1234.stamp", entries)
+        self.assertNotIn("unit-1234.ll", entries)
+        self.assertNotIn("unit-1234.o", entries)
+        self.assertIn("cgu_0.ll", entries)
+        self.assertIn("cgu_3.ll", entries)
+
+    def test_parallel_worker_failure_aborts_siblings_and_cleans_temp_files(
+        self,
+    ):
+        fake_bin = self.root / "fake_bin"
+        fake_bin.mkdir()
+        fake_clang = fake_bin / "clang++"
+        fake_clang.write_text(
+            "#!/bin/sh\n"
+            "out=''\n"
+            "src=''\n"
+            'for arg in "$@"; do\n'
+            '  if [ "$prev" = "-o" ]; then out="$arg"; fi\n'
+            '  case "$arg" in *.ll) src="$arg" ;; esac\n'
+            '  prev="$arg"\n'
+            "done\n"
+            'case "$src" in\n'
+            "  *cgu_0.ll)\n"
+            '    : > "$out"\n'
+            "    exit 0\n"
+            "    ;;\n"
+            "  *cgu_1.ll)\n"
+            '    : > "$out"\n'
+            "    sleep 0.15\n"
+            '    echo "synthetic clang boom" >&2\n'
+            "    exit 1\n"
+            "    ;;\n"
+            "  *)\n"
+            '    : > "$out"\n'
+            "    sleep 30\n"
+            "    exit 0\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        fake_clang.chmod(0o755)
+
+        start = time.monotonic()
+        binary, result = self.compile(
+            "worker_fail",
+            "--one-shot",
+            "--codegen-units=4",
+            success=False,
+            extra_env={
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "SKC_CODEGEN_WORKERS": "4",
+            },
+        )
+        elapsed = time.monotonic() - start
+        self.assertEqual(result.returncode, 1)
+        self.assertLess(elapsed, 20.0, "sibling clang++ worker was not aborted")
+        self.assertIn("Native command failed:", result.stderr)
+        self.assertIn("synthetic clang boom", result.stderr)
+        objs = Path(f"{binary}.objs")
+        self.assertEqual(list(objs.glob("*.log")), [])
+        self.assertFalse((objs / "cgu_1.o").exists())
+        self.assertFalse((objs / "cgu_2.o").exists())
+        self.assertFalse((objs / "cgu_3.o").exists())
 
 
 if __name__ == "__main__":
