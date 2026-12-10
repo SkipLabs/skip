@@ -820,37 +820,32 @@ sk_cell_t* sk_get_pages(sk_obstack_t* from_page, size_t nbr_pages) {
   return result;
 }
 
-size_t binarySearch(sk_cell_t* arr, size_t l, size_t r, char* x) {
-  if (l >= r) {
-    if ((char*)arr[l].key <= x && x < (char*)(arr[l].value)) {
-      return l;
-    } else {
-      return (size_t)-1;
-    }
-  }
-
-  size_t mid = l + (r - l) / 2;
-
-  if (x < (char*)arr[mid].key) {
-    if (mid <= l) {
-      // this happens when r = l + 1
-      return (size_t)-1;
-    } else {
-      return binarySearch(arr, l, mid - 1, x);
-    }
-  } else if (x >= (char*)(arr[mid].value)) {
-    return binarySearch(arr, mid + 1, r, x);
-  } else {
-    return mid;
-  }
-}
-
 size_t sk_get_obstack_idx(char* ptr, sk_cell_t* pages, size_t nbr_pages) {
   if (nbr_pages == 0 || pages == NULL) {
     return (size_t)-1;
   }
-  size_t result = binarySearch(pages, 0, nbr_pages - 1, ptr);
-  return result;
+  // Pages are sorted by address. Most pointers met while copying a region out
+  // refer to older data, outside the whole range: reject those at once.
+  // Compare as uintptr_t to avoid cross-allocation / NULL pointer comparison
+  // UB (ISO C §6.5.8).
+  uintptr_t addr = (uintptr_t)ptr;
+  if (addr < (uintptr_t)pages[0].key ||
+      addr >= (uintptr_t)pages[nbr_pages - 1].value) {
+    return (size_t)-1;
+  }
+  size_t low = 0;
+  size_t high = nbr_pages;
+  while (low < high) {
+    size_t mid = low + (high - low) / 2;
+    if (addr < (uintptr_t)pages[mid].key) {
+      high = mid;
+    } else if (addr >= (uintptr_t)pages[mid].value) {
+      low = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return (size_t)-1;
 }
 
 #ifdef SKIP64
