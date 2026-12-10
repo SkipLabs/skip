@@ -293,7 +293,7 @@ acquire_lock() {
 
 set_bot_action() { # $1 = short human-readable status of what the running bot is doing right now
     [ -n "$STATE_DIR" ] || return 0
-    if printf '%s\n' "$1" >"$STATE_DIR/current-action.tmp.$$" 2>/dev/null; then
+    if printf '%s\t%s\n' "$(date +%s)" "$1" >"$STATE_DIR/current-action.tmp.$$" 2>/dev/null; then
         mv -f "$STATE_DIR/current-action.tmp.$$" "$STATE_DIR/current-action" 2>/dev/null || true
     fi
 }
@@ -517,7 +517,11 @@ JQ_INFLIGHT="$JQ_DEFS"'
            or ([.labels[]?.name // ""] as $ls | $ls | all(. as $l | $skip | index($l) == null)))
   | select((stacked_info($by_num; $by_branch; $base) | .stacked) | not)
   | select((needs_rebase | not) and (ci_state == "pending"))
-  | { number, title, branch: .headRefName, headRefOid, mergeStateStatus }
+  | {
+      number, title, branch: .headRefName, headRefOid, mergeStateStatus,
+      checksDone: ((rollup | length) - (pending_checks | length)),
+      checksTotal: (rollup | length)
+    }
 ] | sort_by(.number)'
 
 # Input: scan output array. Output: scheduling decision.
@@ -618,6 +622,8 @@ JQ_DASH="$JQ_DEFS"'
       mss: .mergeStateStatus,
       ci: $cs,
       failed: failed_checks,
+      checksDone: ((rollup | length) - (pending_checks | length)),
+      checksTotal: (rollup | length),
       est: ci_est,
       viaLabel: ((.autoMergeRequest == null) and has_queue_label($qlabel)),
       stackedOn: $st.parent,
@@ -722,16 +728,27 @@ ui_stop_bot() { # stops the running bot cleanly via SIGTERM; returns 0 if stoppe
 
 board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/work/log
     resolve_repo
-    local now lockdir pid alive cur_act owner skip_json prs inflight ipr scan dec dash works w head branch dirty logj
+    local now lockdir pid alive cur_act cur_raw cur_ts cur_elapsed_s owner skip_json prs inflight ipr scan dec dash works w head branch dirty logj
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     alive="not running (no lock)"
     cur_act=""
+    cur_elapsed_s="null"
     lockdir="$STATE_DIR/lock.d"
     pid=$(bot_pid)
     if [ -n "$pid" ]; then
         alive="RUNNING (pid $pid)"
         if [ -f "$STATE_DIR/current-action" ]; then
-            cur_act=$(head -n 1 "$STATE_DIR/current-action" 2>/dev/null || true)
+            cur_raw=$(head -n 1 "$STATE_DIR/current-action" 2>/dev/null || true)
+            if [[ "$cur_raw" == *$'\t'* ]]; then
+                cur_ts=${cur_raw%%$'\t'*}
+                cur_act=${cur_raw#*$'\t'}
+                if [[ "$cur_ts" =~ ^[0-9]+$ ]]; then
+                    cur_elapsed_s=$(($(date +%s) - cur_ts))
+                    [ "$cur_elapsed_s" -lt 0 ] && cur_elapsed_s=0
+                fi
+            else
+                cur_act=$cur_raw
+            fi
         fi
     elif [ -d "$lockdir" ]; then
         pid=$(cat "$lockdir/pid" 2>/dev/null || true)
@@ -773,9 +790,9 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
             | perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\e\][^\a\e]*(?:\a|\e\\)//g; s/^.*\r//; s/\t/  /g; s/[\x00-\x08\x0b-\x1f\x7f]//g' \
             | jq -R . | jq -s .)
     fi
-    jq -n --arg now "$now" --arg repo "$REPO" --arg alive "$alive" --arg cur "$cur_act" --arg sd "$STATE_DIR" \
+    jq -n --arg now "$now" --arg repo "$REPO" --arg alive "$alive" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" \
-        '{now:$now, repo:$repo, alive:$alive, current_action:$cur, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log}'
+        '{now:$now, repo:$repo, alive:$alive, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log}'
 }
 
 cmd_board() {
@@ -819,6 +836,27 @@ cmd_board() {
         echo "  (no log yet)"
     else
         jq -r '.log[] | "  " + .' <<<"$d"
+    fi
+}
+
+tui_fmt_dur() { # $1=seconds -> human-readable duration (45s, 2m, 1m44s, 1h05m)
+    local s=$1
+    if ! [[ "$s" =~ ^[0-9]+$ ]]; then
+        printf '%s' "${s}s"
+        return 0
+    fi
+    if [ "$s" -lt 60 ]; then
+        printf '%ds' "$s"
+    elif [ "$s" -lt 3600 ]; then
+        local m=$((s / 60)) rem=$((s % 60))
+        if [ "$rem" -eq 0 ]; then
+            printf '%dm' "$m"
+        else
+            printf '%dm%ds' "$m" "$rem"
+        fi
+    else
+        local h=$((s / 3600)) m=$(((s % 3600) / 60))
+        printf '%dh%02dm' "$h" "$m"
     fi
 }
 
@@ -876,14 +914,19 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     local -a frame=()
     local act pr est bucket num mss title line plain col wname head branch dirty
     # daemon status banner + current action line (what the running bot is doing right now)
-    local cur_act alive_str bot_badge="STOPPED" daemon_line
+    local cur_act cur_el alive_str bot_badge="STOPPED" daemon_line
     cur_act=$(jq -r '.current_action // ""' <<<"$d")
+    cur_el=$(jq -r '.current_action_elapsed_s // ""' <<<"$d")
     alive_str=$(jq -r '.alive // ""' <<<"$d")
     if [[ "$alive_str" == RUNNING* ]]; then
         bot_badge="RUNNING"
         frame+=("│ ${C_GREEN}${C_BOLD}$(tui_fit "● DAEMON $alive_str  (press s to stop)" "$cw")${C_RESET} │")
         if [ -n "$cur_act" ]; then
-            frame+=("│ ${C_CYAN}${C_BOLD}$(tui_fit "▶ current: $cur_act" "$cw")${C_RESET} │")
+            if [[ "$cur_el" =~ ^[0-9]+$ ]]; then
+                frame+=("│ ${C_CYAN}${C_BOLD}$(tui_fit "▶ current: $cur_act ($(tui_fmt_dur "$cur_el"))" "$cw")${C_RESET} │")
+            else
+                frame+=("│ ${C_CYAN}${C_BOLD}$(tui_fit "▶ current: $cur_act" "$cw")${C_RESET} │")
+            fi
         fi
     else
         daemon_line="○ DAEMON STOPPED — press s to start"
@@ -907,7 +950,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 rebase)
                     npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
                     nest=$(jq -r '.decision.next.est // "?"' <<<"$d")
-                    next_str=" · then REBASE #$npr (est-CI ${nest}s)"
+                    next_str=" · then REBASE #$npr (est $(tui_fmt_dur "$nest"))"
                     ;;
                 wait)
                     npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
@@ -921,7 +964,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             fi ;;
         rebase)
             pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
-            frame+=("│ ${C_YELLOW}$(tui_fit "  next:    REBASE #$pr (est-CI ${est}s)" "$cw")${C_RESET} │") ;;
+            frame+=("│ ${C_YELLOW}$(tui_fit "  next:    REBASE #$pr (est $(tui_fmt_dur "$est"))" "$cw")${C_RESET} │") ;;
         wait)
             pr=$(jq -r '.decision.pr // "?"' <<<"$d")
             frame+=("│ ${C_GREEN}$(tui_fit "  next:    WAIT — #$pr is green+up-to-date, expecting merge" "$cw")${C_RESET} │") ;;
@@ -964,25 +1007,35 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         done
     else
         local -a racing_rows=()
-        while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), .title] | @tsv' <<<"$d")
+        while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), ((.checksDone // 0)|tostring), ((.checksTotal // 0)|tostring), .title] | @tsv' <<<"$d")
         if [ "${#racing_rows[@]}" -gt 0 ]; then
             frame+=("$(tui_hline '├' ' RACING (up-to-date + auto-merge + CI running) ' '┤' "$W")")
-            local w_rpr=4 w_rmss=7 rnum rmss rtitle rline
+            local w_rpr=4 w_rmss=7 w_rchk=0 rnum rmss rdone rtot rchk rtitle rline
             for line in "${racing_rows[@]}"; do
-                IFS=$'\t' read -r rnum rmss rtitle <<<"$line"
+                IFS=$'\t' read -r rnum rmss rdone rtot rtitle <<<"$line"
                 [ $((${#rnum} + 1)) -gt "$w_rpr" ] && w_rpr=$((${#rnum} + 1))
                 [ "${#rmss}" -gt "$w_rmss" ] && w_rmss=${#rmss}
+                if [ "${rtot:-0}" -gt 0 ]; then
+                    rchk="${rdone}/${rtot} checks"
+                    [ "${#rchk}" -gt "$w_rchk" ] && w_rchk=${#rchk}
+                fi
             done
             for line in "${racing_rows[@]}"; do
-                IFS=$'\t' read -r rnum rmss rtitle <<<"$line"
-                printf -v rline '  %-*s  %-*s  %s' "$w_rpr" "#$rnum" "$w_rmss" "$rmss" "$rtitle"
+                IFS=$'\t' read -r rnum rmss rdone rtot rtitle <<<"$line"
+                if [ "$w_rchk" -gt 0 ]; then
+                    rchk=""
+                    [ "${rtot:-0}" -gt 0 ] && rchk="${rdone}/${rtot} checks"
+                    printf -v rline '  %-*s  %-*s  %-*s  %s' "$w_rpr" "#$rnum" "$w_rchk" "$rchk" "$w_rmss" "$rmss" "$rtitle"
+                else
+                    printf -v rline '  %-*s  %-*s  %s' "$w_rpr" "#$rnum" "$w_rmss" "$rmss" "$rtitle"
+                fi
                 frame+=("│ ${C_BLUE}$(tui_fit "$rline" "$cw")${C_RESET} │")
             done
         fi
         frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge / merge-queue) ' '┤' "$W")")
         local -a rows=()
-        local sreason idx=0
-        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // "-"), .title] | @tsv' <<<"$d")
+        local sreason cdone ctot idx=0
+        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [.bucket, (.number|tostring), ((.est // 0)|tostring), .mss, (.stackedReason // "-"), ((.checksDone // 0)|tostring), ((.checksTotal // 0)|tostring), .title] | @tsv' <<<"$d")
         UI_ROW_COUNT=${#rows[@]}
         if [ "$UI_ROW_COUNT" -eq 0 ]; then
             UI_SEL_IDX=0
@@ -994,7 +1047,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             # Compute column widths across all rows for clean alignment
             local w_pr=4 w_bkt=11 w_det=8 w_mss=7 det
             for line in ${rows[@]+"${rows[@]}"}; do
-                IFS=$'\t' read -r bucket num est mss sreason title <<<"$line"
+                IFS=$'\t' read -r bucket num est mss sreason cdone ctot title <<<"$line"
                 [ $((${#num} + 1)) -gt "$w_pr" ] && w_pr=$((${#num} + 1))
                 [ "${#bucket}" -gt "$w_bkt" ] && w_bkt=${#bucket}
                 if [ "$bucket" = "ignored-red" ]; then
@@ -1002,8 +1055,10 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 elif [ "$bucket" = "stacked" ]; then
                     det=$sreason
                     [ "$det" = "-" ] && det="stacked"
+                elif [ "$bucket" = "ci-running" ] && [ "${ctot:-0}" -gt 0 ]; then
+                    det="${cdone}/${ctot} checks"
                 else
-                    det="est=${est}s"
+                    det="est=$(tui_fmt_dur "$est")"
                 fi
                 [ "${#det}" -gt "$w_det" ] && w_det=${#det}
                 [ "${#mss}" -gt "$w_mss" ] && w_mss=${#mss}
@@ -1012,7 +1067,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             printf -v hdr '  %-*s  %-*s  %-*s  %-*s  %s' "$w_pr" "PR" "$w_bkt" "BUCKET" "$w_det" "DETAIL" "$w_mss" "STATUS" "TITLE"
             frame+=("│ ${C_DIM}$(tui_fit "$hdr" "$cw")${C_RESET} │")
             for line in ${rows[@]+"${rows[@]}"}; do
-                IFS=$'\t' read -r bucket num est mss sreason title <<<"$line"
+                IFS=$'\t' read -r bucket num est mss sreason cdone ctot title <<<"$line"
                 local col="$C_RESET" prefix="  "
                 case "$bucket" in
                     rebase) col="$C_YELLOW" ;;
@@ -1031,8 +1086,10 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 elif [ "$bucket" = "stacked" ]; then
                     det=$sreason
                     [ "$det" = "-" ] && det="stacked"
+                elif [ "$bucket" = "ci-running" ] && [ "${ctot:-0}" -gt 0 ]; then
+                    det="${cdone}/${ctot} checks"
                 else
-                    det="est=${est}s"
+                    det="est=$(tui_fmt_dur "$est")"
                 fi
                 printf -v plain '%s%-*s  %-*s  %-*s  %-*s  %s' "$prefix" "$w_pr" "#$num" "$w_bkt" "$bucket" "$w_det" "$det" "$w_mss" "$mss" "$title"
                 frame+=("│ ${col}$(tui_fit "$plain" "$cw")${C_RESET} │")
@@ -3074,6 +3131,8 @@ EOF
 
     # TUI helpers (ASCII dash char: locale-independent — in the C locale bash
     # counts string length in bytes and multibyte box chars would break)
+    check "tui_fmt_dur formats seconds/minutes/hours" "45s/2m/1m44s/1h05m" \
+        "$(tui_fmt_dur 45)/$(tui_fmt_dur 120)/$(tui_fmt_dur 104)/$(tui_fmt_dur 3900)"
     check "tui_fit truncates" "hel" "$(tui_fit "hello" 3)"
     check "tui_fit pads" "hi  " "$(tui_fit "hi" 4)"
     check "tui_fit exact" "abc" "$(tui_fit "abc" 3)"
@@ -3100,11 +3159,11 @@ EOF
     check "tui_draw: aligns queue columns with header" "1" "$(grep -c 'PR.*BUCKET.*DETAIL.*STATUS.*TITLE' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
     local td_inf td_inf_out
-    td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","current_action":"waiting for CI & merge on PR #2066","state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"count":2,"next":{"action":"rebase","pr":2055,"est":120}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","title":"first racer"},{"number":2068,"mergeStateStatus":"BLOCKED","title":"second racer"}],"dash":[],"work":[],"log":[]}'
+    td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","current_action":"waiting for CI & merge on PR #2066","current_action_elapsed_s":372,"state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"count":2,"next":{"action":"rebase","pr":2055,"est":120}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"},{"number":2068,"mergeStateStatus":"BLOCKED","checksDone":3,"checksTotal":5,"title":"second racer"}],"dash":[{"number":2066,"bucket":"ci-running","est":900,"mss":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"}],"work":[],"log":[]}'
     td_inf_out=$(COLUMNS=120 LINES=24 tui_draw "$td_inf" 5 </dev/null)
-    check "tui_draw: renders current action separately from next decision" "1" "$(grep -c '▶ current: waiting for CI & merge on PR #2066' <<<"$td_inf_out")"
-    check "tui_draw: shows wait-inflight racing count and next decision" "1" "$(grep -c 'next:    wait on 2 racing PRs (up-to-date + CI running) · then REBASE #2055 (est-CI 120s)' <<<"$td_inf_out")"
-    check "tui_draw: renders RACING section with all racing PRs" "1/1/1" "$(grep -c 'RACING (up-to-date' <<<"$td_inf_out")/$(grep -c '#2066.*first racer' <<<"$td_inf_out")/$(grep -c '#2068.*second racer' <<<"$td_inf_out")"
+    check "tui_draw: renders current action with elapsed time" "1" "$(grep -c '▶ current: waiting for CI & merge on PR #2066 (6m12s)' <<<"$td_inf_out")"
+    check "tui_draw: shows wait-inflight racing count and human-readable next est" "1" "$(grep -c 'next:    wait on 2 racing PRs (up-to-date + CI running) · then REBASE #2055 (est 2m)' <<<"$td_inf_out")"
+    check "tui_draw: renders RACING & ci-running with check progress" "1/2/1" "$(grep -c 'RACING (up-to-date' <<<"$td_inf_out")/$(grep -c '#2066.*14/22 checks.*first racer' <<<"$td_inf_out")/$(grep -c '#2068.*3/5 checks.*second racer' <<<"$td_inf_out")"
     check "tui_draw: renders prominent DAEMON RUNNING banner and header badge" "1/1" \
         "$(grep -c '● DAEMON RUNNING (pid 1)' <<<"$td_inf_out")/$(grep -c '\[RUNNING\]' <<<"$td_inf_out")"
     local td_stale td_stale_out td_err_out
