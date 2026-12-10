@@ -21,21 +21,23 @@
 # Must run from a full checkout with the bootstrap and libbacktrace submodules
 # initialised, and a skiplang build toolchain on PATH (clang, llvm, lld, make).
 #
-# Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test]
+# Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|build-tests|run-tests|test]
 #   all (default): run promote, stage0, fixpoint, skfmt, and test sequentially.
-#   promote-skc:   build stage1/bin/skc with old stage0 and promote skc IR.
-#   promote-aux:   build stage1/bin/{skfmt,skargo} with old stage0 and promote their IR.
+#   promote-skc:   build stage1/bin/skc IR with old stage0 and promote skc IR.
+#   promote-aux:   build stage1/bin/{skfmt,skargo} IR with old stage0 and promote their IR.
 #   stage0:        clean-stages and build new stage0 from promoted bootstrap/*.ll.gz.
 #   build:         promote all IR, then rebuild new stage0 and stage1.
-#   fixpoint:      build new stage1 (if needed), check promoted == stage1 IR,
+#   fixpoint:      build new stage1 skc IR (if needed), check promoted == stage1 IR,
 #                  falling back to stage1 == stage2 and stage2 == stage3.
 #   skfmt:         verify new stage0 compiles stage1/bin/skfmt.
-#   test:          run the full compiler test suite (stage1 if present, else stage0).
+#   build-tests:   compile the release one-shot compiler test binary without running tests.
+#   run-tests:     execute the prebuilt compiler test binary (honors SKTEST_PARTITION).
+#   test:          run build-tests then run-tests.
 
 set -euo pipefail
 
 usage() {
-    echo "Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test]"
+    echo "Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|build-tests|run-tests|test]"
 }
 
 phase="all"
@@ -63,7 +65,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$phase" in
-    all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test) ;;
+    all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|build-tests|run-tests|test) ;;
     *)
         echo "ERROR: unknown phase '$phase'" >&2
         usage >&2
@@ -364,25 +366,48 @@ phase_skfmt() {
     make STAGE_DEPS=0 stage1/bin/skfmt
 }
 
-phase_test() {
-    local bin_dir=""
+resolve_test_bin_dir() {
     if [[ -x stage1/bin/skc && -x stage1/bin/skargo ]]; then
-        bin_dir="stage1/bin"
+        echo "stage1/bin"
     elif [[ -x stage0/bin/skc && -x stage0/bin/skargo ]]; then
-        bin_dir="stage0/bin"
+        echo "stage0/bin"
     else
         echo "ERROR: neither stage1/bin/{skc,skargo} nor stage0/bin/{skc,skargo} present" >&2
         exit 1
     fi
-    # Full compiler test suite against the newly bootstrapped compiler.
-    # Use the release profile with --one-shot (matching CI's compiler-tests):
-    # the dev profile merges skc, skfmt, and every test into one incremental binary
-    # ([__merged]) that exceeds the 16 GiB GitHub Actions runner's memory budget,
+}
+
+phase_build_tests() {
+    local bin_dir
+    bin_dir=$(resolve_test_bin_dir)
+    # Build the release one-shot compiler test binary once without executing
+    # tests so CI can fan out execution across sharded runners via
+    # SKTEST_PARTITION. Use release + --one-shot (matching CI's compiler-tests):
+    # dev merges skc, skfmt, and every test into one incremental binary
+    # ([__merged]) that exceeds the 16 GiB GitHub Actions runner memory budget,
     # and --one-shot avoids keeping persistent state.db overhead for a disposable
     # verification build.
-    echo "==> Running full compiler test suite with $bin_dir"
+    echo "==> Building compiler test binary with $bin_dir"
     PATH="$(realpath "$bin_dir"):$PATH" \
-        skargo test --profile release --one-shot --jobs "${SKARGO_JOBS:-4}"
+        skargo build --profile release --one-shot --tests --jobs "${SKARGO_JOBS:-4}"
+}
+
+phase_run_tests() {
+    local bin_dir
+    bin_dir=$(resolve_test_bin_dir)
+    local test_bin="target/host/release/test"
+    if [[ ! -x "$test_bin" ]]; then
+        echo "ERROR: $test_bin missing; run --phase build-tests first" >&2
+        exit 1
+    fi
+    echo "==> Running compiler tests with $bin_dir${SKTEST_PARTITION:+ (partition $SKTEST_PARTITION)}"
+    PATH="$(realpath "$bin_dir"):$PATH" \
+        "$test_bin" "-j${SKTEST_JOBS:-${SKARGO_JOBS:-4}}"
+}
+
+phase_test() {
+    phase_build_tests
+    phase_run_tests
 }
 
 case "$phase" in
@@ -421,6 +446,12 @@ case "$phase" in
         ;;
     skfmt)
         phase_skfmt
+        ;;
+    build-tests)
+        phase_build_tests
+        ;;
+    run-tests)
+        phase_run_tests
         ;;
     test)
         phase_test
