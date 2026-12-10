@@ -1495,13 +1495,31 @@ class ReactiveIncrementalTests(unittest.TestCase):
             res_compact.stderr,
         )
 
-        # Follow up with normal default-threshold (0.75) incremental --data
-        # edits to verify compacted state.db remains fully intact and reusable.
-        for r in range(5, 8):
-            self.write("churn.sk", make_churn_module(r, 25))
-            self.build(files, ["-O0"])
+        # Follow up with consecutive small incremental --data edits in fresh
+        # CLI processes under both an aggressive threshold (0.75) and the
+        # default threshold (0.5): the persisted unreclaimable baseline must
+        # keep subsequent small edits from re-triggering fruitless full-heap
+        # compactions on every invocation while keeping state.db healthy.
+        prev_punched = heap_after["punched"]
+        for r, extra_env in [
+            (5, {"SKC_COMPACT_THRESHOLD": "0.75", "SKC_STATE_BREAKDOWN": "1"}),
+            (6, {"SKC_COMPACT_THRESHOLD": "0.75", "SKC_STATE_BREAKDOWN": "1"}),
+            (7, {"SKC_STATE_BREAKDOWN": "1"}),
+        ]:
+            self.write("churn.sk", make_churn_module(r, 20))
+            res_follow = self.build(files, ["-O0"], env_extra=extra_env)
             expected = sum(1 + i + r for i in range(20))
             self.assertEqual(self.run_binary(), str(expected))
+            follow_heap = parse_breakdown(
+                res_follow.stderr, "##BREAKDOWN_HEAP##"
+            )
+            # No fruitless full-heap re-compaction burst on small edits.
+            self.assertLessEqual(
+                follow_heap["punched"],
+                prev_punched + 4 * 65536,
+                res_follow.stderr,
+            )
+            prev_punched = follow_heap["punched"]
 
 
 if __name__ == "__main__":
