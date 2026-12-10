@@ -222,11 +222,26 @@ die() { echo "error: $*" >&2; exit 1; }
 usage() { sed -n '3,/^set -euo pipefail/{/^set -euo pipefail/d;s/^#\{0,1\} \{0,1\}//;p;}' "$0"; }
 
 LOG_FILE=""
+LOG_STDERR_IS_FILE=0
+init_log_file() { # detect when stderr is already redirected to $LOG_FILE so log() never duplicates lines
+    LOG_STDERR_IS_FILE=0
+    if [ "${MERGE_BOT_STDERR_IS_LOG:-0}" = "1" ]; then
+        LOG_STDERR_IS_FILE=1
+        return 0
+    fi
+    if [ -n "$LOG_FILE" ] && [ -e "$LOG_FILE" ] && command -v perl >/dev/null 2>&1; then
+        if perl -e 'my @a=stat(STDERR); my @b=stat($ARGV[0]); exit((@a && @b && $a[0]==$b[0] && $a[1]==$b[1]) ? 0 : 1)' "$LOG_FILE"; then
+            LOG_STDERR_IS_FILE=1
+        fi
+    fi
+}
 log() {
     local line
     line="[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
     echo "$line" >&2
-    if [ -n "$LOG_FILE" ]; then echo "$line" >>"$LOG_FILE"; fi
+    if [ -n "$LOG_FILE" ] && [ "$LOG_STDERR_IS_FILE" != "1" ]; then
+        echo "$line" >>"$LOG_FILE"
+    fi
 }
 
 rotate_log_if_large() { # keep the log bounded (~2 MiB -> rotate once to .log.1)
@@ -691,7 +706,7 @@ ui_start_bot() { # starts headless `run --headless` in background; echoes PID on
         printf '%s' "$pid"
         return 0
     fi
-    nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} run --headless >>"$LOG_FILE" 2>&1 </dev/null &
+    MERGE_BOT_STDERR_IS_LOG=1 nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} run --headless >>"$LOG_FILE" 2>&1 </dev/null &
     UI_OWNED_BOT_PID=$!
     # wait briefly for lock acquisition so the header reflects RUNNING
     local i=0
@@ -1024,7 +1039,7 @@ ui_run_bg() { # $1=label $2...=subcommand + args; runs in background when bot is
         UI_MSG="⚠ Bot is running (pid $pid) — press s to stop it before running $label"
         return 1
     fi
-    nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+    MERGE_BOT_STDERR_IS_LOG=1 nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} "$@" >>"$LOG_FILE" 2>&1 </dev/null &
     UI_MSG="✓ Started $label (pid $!) — watch LOG"
     return 0
 }
@@ -2953,6 +2968,22 @@ EOF
     STATE_DIR=$saved_bp_sd
     rm -rf "$bpdir"
 
+    # log deduplication: when stderr is redirected to LOG_FILE, log() writes once (not twice)
+    local lfile saved_lf saved_lsif
+    lfile=$(mktemp)
+    saved_lf=$LOG_FILE saved_lsif=$LOG_STDERR_IS_FILE
+    (
+        LOG_FILE=$lfile
+        init_log_file
+        log "dedup-check"
+    ) 2>>"$lfile"
+    check "log: writes once when stderr is redirected to LOG_FILE" "1" "$(grep -c 'dedup-check' "$lfile")"
+    LOG_FILE=$lfile LOG_STDERR_IS_FILE=0
+    log "separate-check" 2>/dev/null
+    check "log: writes to LOG_FILE when stderr is separate" "1" "$(grep -c 'separate-check' "$lfile")"
+    LOG_FILE=$saved_lf LOG_STDERR_IS_FILE=$saved_lsif
+    rm -f "$lfile"
+
     # self-update plan: origin has a newer script than the running one
     local su saved_sd saved_clone saved_state
     su=$(mktemp -d)
@@ -3048,6 +3079,7 @@ main() {
     resolve_repo # resolves REPO and derives the default per-repo STATE_DIR
     mkdir -p "$STATE_DIR"
     LOG_FILE="$STATE_DIR/merge-bot.log"
+    init_log_file
     local cmd=${1:-}
     if [ $# -gt 0 ]; then shift; fi
     case "$cmd" in
