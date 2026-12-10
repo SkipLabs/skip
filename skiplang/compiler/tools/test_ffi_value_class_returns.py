@@ -67,6 +67,8 @@ declare { i8, ptr, ptr } @sk_gc_export_step(i8 zeroext, i64, ptr)
 declare { i8, ptr, ptr } @sk_gc_export_aliased(i8 zeroext, i64, ptr)
 declare { i8, ptr, ptr } @sk_gc_export_dag(i64)
 declare { i8, ptr, ptr } @sk_gc_export_opt_pair(i1 zeroext, i8 zeroext, i64)
+declare { ptr, ptr } @sk_gc_export_str_pair(i64)
+declare { i8, ptr, ptr } @sk_gc_export_mut_aliased(i64)
 declare { i1, i8, i16 } @sk_export_flags(i1 zeroext, i8 zeroext, i16 zeroext)
 declare { i64, ptr, i8 } @sk_export_nested(i64, ptr, i8 zeroext)
 declare zeroext i8 @sk_export_one_byte(i8 zeroext)
@@ -74,7 +76,7 @@ declare void @sk_export_empty()
 declare void @sk_throw_msg(ptr)
 declare void @sk_force_gc()
 
-define { i8, ptr, ptr } @ll_make_step(i8 zeroext %tag, ptr %v, ptr %s) {
+define { i8, ptr, ptr } @ll_make_step(i8 zeroext %tag, ptr %v, ptr %s) uwtable {
   %is_throw = icmp eq i8 %tag, 99
   br i1 %is_throw, label %do_throw, label %ok
 do_throw:
@@ -90,53 +92,63 @@ ok:
   ret { i8, ptr, ptr } %r2
 }
 
-define { i8, ptr, ptr } @ll_roundtrip_step(i8 zeroext %tag, ptr %v, ptr %s) {
+define { i8, ptr, ptr } @ll_roundtrip_step(i8 zeroext %tag, ptr %v, ptr %s) uwtable {
   %r = call { i8, ptr, ptr } @sk_export_step_passthrough(i8 zeroext %tag, ptr %s, ptr %v)
   ret { i8, ptr, ptr } %r
 }
 
-define { i1, i8, i16 } @ll_make_flags(i1 zeroext %f, i8 zeroext %b, i16 zeroext %s) {
+define { i1, i8, i16 } @ll_make_flags(i1 zeroext %f, i8 zeroext %b, i16 zeroext %s) uwtable {
   %r = call { i1, i8, i16 } @sk_export_flags(i1 zeroext %f, i8 zeroext %b, i16 zeroext %s)
   ret { i1, i8, i16 } %r
 }
 
-define { i64, ptr, i8 } @ll_call_sk_nested(i64 %a, ptr %label, i8 zeroext %e) {
+define { i64, ptr, i8 } @ll_call_sk_nested(i64 %a, ptr %label, i8 zeroext %e) uwtable {
   %r = call { i64, ptr, i8 } @sk_export_nested(i64 %a, ptr %label, i8 zeroext %e)
   ret { i64, ptr, i8 } %r
 }
 
-define zeroext i8 @ll_call_sk_one_byte(i8 zeroext %b) {
+define zeroext i8 @ll_call_sk_one_byte(i8 zeroext %b) uwtable {
   %r = call zeroext i8 @sk_export_one_byte(i8 zeroext %b)
   ret i8 %r
 }
 
-define void @ll_call_sk_empty() {
+define void @ll_call_sk_empty() uwtable {
   call void @sk_export_empty()
   ret void
 }
 
-define { i8, ptr, ptr } @ll_call_sk_export_step(i8 zeroext %tag, i64 %id, ptr %label) {
+define { i8, ptr, ptr } @ll_call_sk_export_step(i8 zeroext %tag, i64 %id, ptr %label) uwtable {
   %r = call { i8, ptr, ptr } @sk_export_step(i8 zeroext %tag, i64 %id, ptr %label)
   ret { i8, ptr, ptr } %r
 }
 
-define { i8, ptr, ptr } @ll_call_sk_gc_export_step(i8 zeroext %tag, i64 %id, ptr %label) {
+define { i8, ptr, ptr } @ll_call_sk_gc_export_step(i8 zeroext %tag, i64 %id, ptr %label) uwtable {
   %r = call { i8, ptr, ptr } @sk_gc_export_step(i8 zeroext %tag, i64 %id, ptr %label)
   ret { i8, ptr, ptr } %r
 }
 
-define { i8, ptr, ptr } @ll_call_sk_gc_export_aliased(i8 zeroext %tag, i64 %id, ptr %label) {
+define { i8, ptr, ptr } @ll_call_sk_gc_export_aliased(i8 zeroext %tag, i64 %id, ptr %label) uwtable {
   %r = call { i8, ptr, ptr } @sk_gc_export_aliased(i8 zeroext %tag, i64 %id, ptr %label)
   ret { i8, ptr, ptr } %r
 }
 
-define { i8, ptr, ptr } @ll_call_sk_gc_export_dag(i64 %iter) {
+define { i8, ptr, ptr } @ll_call_sk_gc_export_dag(i64 %iter) uwtable {
   %r = call { i8, ptr, ptr } @sk_gc_export_dag(i64 %iter)
   ret { i8, ptr, ptr } %r
 }
 
-define { i8, ptr, ptr } @ll_call_sk_gc_export_opt_pair(i1 zeroext %useNone, i8 zeroext %tag, i64 %id) {
+define { i8, ptr, ptr } @ll_call_sk_gc_export_opt_pair(i1 zeroext %useNone, i8 zeroext %tag, i64 %id) uwtable {
   %r = call { i8, ptr, ptr } @sk_gc_export_opt_pair(i1 zeroext %useNone, i8 zeroext %tag, i64 %id)
+  ret { i8, ptr, ptr } %r
+}
+
+define { ptr, ptr } @ll_call_sk_gc_export_str_pair(i64 %k) uwtable {
+  %r = call { ptr, ptr } @sk_gc_export_str_pair(i64 %k)
+  ret { ptr, ptr } %r
+}
+
+define { i8, ptr, ptr } @ll_call_sk_gc_export_mut_aliased(i64 %k) uwtable {
+  %r = call { i8, ptr, ptr } @sk_gc_export_mut_aliased(i64 %k)
   ret { i8, ptr, ptr } %r
 }
 """
@@ -144,6 +156,7 @@ define { i8, ptr, ptr } @ll_call_sk_gc_export_opt_pair(i1 zeroext %useNone, i8 z
 
 SKIP_SOURCE = r"""
 class Payload(id: Int, label: String, child: ?Payload = None())
+mutable class MutBox(mutable n: Int, label: String)
 class Boom(msg: String) extends Exception {
   fun getMessage(): String { this.msg }
 }
@@ -152,6 +165,7 @@ value class Empty()
 value class OneByte(b: Int8)
 value class Pair(a: Int, b: Payload)
 value class StepResult(tag: Int8, value: Payload, state: Payload)
+value class StrPair(shortStr: String, longStr: String)
 value class SmallFlags(flag: Bool, b: Int8, s: Int16)
 value class OptPair(tag: Int8, opt: ?Payload, p: Payload)
 value class Nested(inner: Pair, extra: Int8)
@@ -219,6 +233,16 @@ native fun llCallSkGcExportOptPair(
   tag: Int8,
   id: Int,
 ): OptPair;
+
+@cpp_extern("ll_call_sk_gc_export_str_pair")
+@may_alloc
+native fun llCallSkGcExportStrPair(k: Int): StrPair;
+
+@cpp_extern("ll_call_sk_gc_export_mut_aliased")
+@may_alloc
+native fun llCallSkGcExportMutAliased(
+  k: Int,
+): (Int8, mutable MutBox, mutable MutBox);
 
 @cpp_export("sk_alloc_payload")
 fun skAllocPayload(id: Int, label: String): Payload {
@@ -333,6 +357,42 @@ fun skGcExportOptPair(useNone: Bool, tag: Int8, id: Int): OptPair {
 }
 
 @gc
+@cpp_export("sk_gc_export_str_pair")
+fun skGcExportStrPair(k: Int): StrPair {
+  scratch = mutable Vector<String>[];
+  for (i in Range(0, 15000)) {
+    scratch.push("str_" + i.toString())
+  };
+  StrPair(
+    "s" + (k % 10).toString(),
+    "long_evacuated_string_" + k.toString() + "_" + scratch.size().toString(),
+  )
+}
+
+@gc
+@cpp_export("sk_gc_export_mut_aliased")
+fun skGcExportMutAliased(k: Int): (Int8, mutable MutBox, mutable MutBox) {
+  scratch = mutable Vector<String>[];
+  for (i in Range(0, 15000)) {
+    scratch.push("mut_" + i.toString())
+  };
+  box = mutable MutBox(k, "mut_" + scratch.size().toString());
+  (Int8::truncate(k), box, box)
+}
+
+@no_inline
+fun alwaysThrowStep(): StepResult {
+  throw Boom("always_throw_step")
+}
+
+@gc
+@cpp_export("sk_gc_noreturn_step")
+fun skGcNoreturnStep(): StepResult {
+  r = alwaysThrowStep();
+  StepResult(r.tag, r.value, r.state)
+}
+
+@gc
 fun gcCallsExtern(shouldThrow: Bool): StepResult {
   r = llMakeStep(
     if (shouldThrow) Int8::truncate(99) else Int8::truncate(4),
@@ -374,10 +434,21 @@ fun main(): void {
   o1 = llCallSkGcExportOptPair(true, Int8::truncate(11), 80);
   o2 = llCallSkGcExportOptPair(false, Int8::truncate(12), 81);
   skForceGc();
+  sp = llCallSkGcExportStrPair(7);
+  skForceGc();
+  (mtag, ma, mb) = llCallSkGcExportMutAliased(13);
+  skForceGc();
+  ma.!n = 913;
   r5 = gcCallsExtern(false);
   skForceGc();
   caught = try {
     _ = gcCallsExtern(true);
+    "no-throw"
+  } catch {
+  | e -> e.getMessage()
+  };
+  caughtNoreturn = try {
+    _ = skGcNoreturnStep();
     "no-throw"
   } catch {
   | e -> e.getMessage()
@@ -412,8 +483,10 @@ fun main(): void {
       `${r3.tag}:${r3.value.id}:${r3.value.label}:${r3.state.id}:${r3.state.label}\n` +
       `${r4.tag}:${r4.value.id}:${r4.value.label}:${r4.state.id}:${r4.state.label}\n` +
       `${o1.tag}:${o1s}:${o1.p.label}|${o2.tag}:${o2s}:${o2.p.label}\n` +
+      `${sp.shortStr}:${sp.longStr}\n` +
+      `${mtag}:${mb.n}:${mb.label}\n` +
       `${r5.tag}:${r5.value.id}:${r5.value.label}:${r5.state.id}:${r5.state.label}\n` +
-      `${caught}\n` +
+      `${caught}|${caughtNoreturn}\n` +
       `${lastDag}|bounded=${dagBounded}\n`,
   )
 }
@@ -430,8 +503,10 @@ EXPECTED_OUTPUT_PREFIX = (
     "9:60:gcexp_15000:70:gcexp_state\n"
     "10:70:ali_shared_15000:70:ali_shared_15000\n"
     "11:none:ok_15000|12:some:ok_15000\n"
+    "s7:long_evacuated_string_7_15000\n"
+    "13:913:mut_15000\n"
     "5:11:in_gc_v_15000:12:in_gc_s\n"
-    "boom:in_gc_v\n"
+    "boom:in_gc_v|always_throw_step\n"
     "9:v_9:leaf_50000|s_9:leaf_50000|"
 )
 
@@ -583,6 +658,27 @@ class FfiValueClassReturnTests(unittest.TestCase):
             "call void @SKIP_gc_region_unwind(ptr %gcregion)", gc_caller
         )
 
+        # @gc calling a noreturn multi-value callee must not emit a duplicate
+        # unreachable or synthesize an implicit unnamed dead block (e.g. `0:`).
+        gc_noreturn = extract_function_ir(ir, "sk_gc_noreturn_step")
+        self.assertIsNotNone(gc_noreturn)
+        self.assertRegex(
+            gc_noreturn,
+            r"invoke \{ i8, ptr, ptr \} @sk\.alwaysThrowStep\(\)\s+to label %gcregion\.cont\d+ unwind label %gcregion\.unwind",
+        )
+        self.assertNotRegex(gc_noreturn, r"(?m)^\d+:")
+        self.assertEqual(gc_noreturn.count("unreachable"), 1)
+        self.assertNotIn("extractvalue", gc_noreturn)
+
+        # @gc @cpp_export returning two Strings (short inline + long heap)
+        # evacuates both pointer slots via SKIP_gc_region_exit_ptrs(..., 2).
+        gc_str_body = extract_function_ir(ir, "sk_gc_export_str_pair")
+        self.assertIsNotNone(gc_str_body)
+        self.assertIn(
+            "call void @SKIP_gc_region_exit_ptrs(ptr %gcregion, ptr %gcregion.roots, i32 2)",
+            gc_str_body,
+        )
+
         # DWARF return struct for (Int8, Payload, Payload) preserves
         # declaration order (member "0" at offset 0, "1" at 64, "2" at 128).
         ret_match = re.search(
@@ -701,6 +797,14 @@ class FfiValueClassReturnTests(unittest.TestCase):
             match, f"Missing GC stats in stderr:\n{res.stderr}"
         )
         self.assertGreaterEqual(int(match.group(1)), 10)
+
+    def test_runtime_gc_cgu4_o2(self):
+        self._run_runtime_case(
+            "gc_cgu4_o2",
+            ["-O2", "--codegen-units=4"],
+            expect_bounded=True,
+            env_extra={"SK_GC_STRESS": "1", "SK_GC_VERIFY_WB": "1"},
+        )
 
     def test_runtime_nogc_o0(self):
         self._run_runtime_case(
