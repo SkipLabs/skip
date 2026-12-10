@@ -143,7 +143,52 @@ static void test_page_boundary_and_large_page(void) {
   big[0] = 0x12;
   big[big_sz - 1] = 0x34;
 
+  // Exact page-fill boundary: aligned + sizeof(sk_obstack_t) == PAGE_SIZE fits
+  // in a freshly allocated normal page (leaving head == end), and the next
+  // allocation must seamlessly roll over to another new page.
+  size_t exact_fill = PAGE_SIZE - sizeof(sk_obstack_t) - 8;
+  sk_obstack_t* before_exact = page;
+  char* full = test_preamble_obstack_alloc(exact_fill);
+  assert(page != before_exact);
+  assert(((uintptr_t)full & 7) == 0);
+  assert(SKIP_obstack_head == SKIP_obstack_end);
+  *(uint64_t*)(full - 8) = 0x0102030405060708ULL;
+  full[0] = 0x7A;
+  full[exact_fill - 1] = 0x7B;
+
+  sk_obstack_t* exact_page = page;
+  char* after_full = test_preamble_obstack_alloc(16);
+  assert(page != exact_page);
+  assert(((uintptr_t)after_full & 7) == 0);
+  assert(SKIP_obstack_head < SKIP_obstack_end);
+
   SKIP_destroy_Obstack(saved);
+  SKIP_Obstack_trim_pool();
+}
+
+static void test_large_alloc_without_active_page(void) {
+  // Large allocation when page == NULL (before SKIP_new_Obstack or after
+  // SKIP_detach_Obstack) must not dereference NULL in sk_obstack_attach_page.
+  assert(page == NULL && SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
+  size_t big_sz = PAGE_SIZE + 512;
+  char* big = test_preamble_obstack_alloc(big_sz);
+  assert(page != NULL);
+  assert(SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
+  assert(((uintptr_t)big & 7) == 0);
+  *(uint64_t*)(big - 8) = 0xFEEDFACECAFEBEEFULL;
+  big[0] = 0x33;
+  big[big_sz - 1] = 0x44;
+
+  // A subsequent small allocation opens a normal page linked ahead of the
+  // large page, and destroying NULL frees both.
+  sk_obstack_t* large_page = page;
+  char* small = test_preamble_obstack_alloc(32);
+  assert(page != large_page && page->previous == large_page);
+  assert(((uintptr_t)small & 7) == 0);
+  memset(small, 0x77, 32);
+
+  SKIP_destroy_Obstack(NULL);
+  assert(page == NULL && SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
   SKIP_Obstack_trim_pool();
 }
 
@@ -236,6 +281,7 @@ static void test_pre_gc_nested_obstack_destroy_preserves_gc_invariant(void) {
 int main(void) {
   test_fast_path_alignment_and_steps();
   test_page_boundary_and_large_page();
+  test_large_alloc_without_active_page();
   test_overflow_sizes_hit_slow_path();
   test_gc_hook_forces_slow_path();
   test_pre_gc_nested_obstack_destroy_preserves_gc_invariant();

@@ -234,6 +234,11 @@ void sk_obstack_attach_page(sk_obstack_t* lpage, sk_obstack_t* next) {
   if (next != NULL) {
     next->previous = lpage->previous;
   }
+  if (page == NULL) {
+    lpage->previous = NULL;
+    page = lpage;
+    return;
+  }
   lpage->previous = page->previous;
   page->previous = lpage;
 }
