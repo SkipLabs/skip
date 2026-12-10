@@ -86,7 +86,9 @@ fun optionStyle(
     optionStyle(context, converter, asApply(t.targs[0])) match {
     | FlagStyle() -> FlagStyle()
     | SentinelStyle(path, ptr) ->
-      SentinelStyle(dotJoin("valueIfSome.value", path), ptr - 1)
+      // Step by -2 (0, -2, -4, ...) so sentinels stay even and never collide
+      // with bit-0 tagged immediates (e.g. tagged -1 = 0xFFFFFFFFFFFFFFFF).
+      SentinelStyle(dotJoin("valueIfSome.value", path), ptr - 2)
     }
   | _ ->
     gclass = converter.getGClass(context, t.generic, FileRange.builtin);

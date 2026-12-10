@@ -2864,8 +2864,8 @@ mutable class FunEmitter(
       if (this.ty(value) == "ptr") {
         dst = llvmType(ty);
         if (this.isWasm && dst == "i64") {
-          // On wasm32, Option sentinels are `inttoptr (i32 -1 to ptr)`:
-          // sign-extend from i32 so sentinel values compare equal to i64 -1.
+          // On wasm32, Option sentinels are `inttoptr (i32 -2 to ptr)`:
+          // sign-extend from i32 so sentinel values compare equal to i64 -2.
           p32 = this.fresh();
           this.line(`${p32} = ptrtoint ptr ${this.v(value)} to i32`);
           this.line(`${this.define(r, ty)} = sext i32 ${p32} to i64`)
