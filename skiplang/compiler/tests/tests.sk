@@ -2914,6 +2914,17 @@ private fun rewritePreambleTargetTest(): void {
     Config.clangCpuArgsForTarget("wasm32-unknown-unknown", Some("mvp")),
     Array["-mcpu=mvp"],
   );
+
+  // Coalesced allocation piece stride: under --gc every piece must be at least
+  // SK_GC_MIN_ALLOC (24) bytes and 8-byte granule-aligned (including wasm32
+  // 4-byte-rounded object sizes such as 28 -> 32).
+  T.expectEq(ReactiveEmit.coalescedPieceSize(12, false), 12);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(28, false), 28);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(12, true), 24);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(24, true), 24);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(28, true), 32);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(32, true), 32);
+  T.expectEq(ReactiveEmit.coalescedPieceSize(36, true), 40);
 }
 
 private fun backendModeSelection(): void {

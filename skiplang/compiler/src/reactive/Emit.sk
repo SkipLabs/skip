@@ -513,6 +513,13 @@ fun computeConstValues(
   })
 }
 
+// Compute the byte stride of one piece in a coalesced allocation batch.
+// Under `--gc`, every heap object must be at least SK_GC_MIN_ALLOC (24) bytes
+// and aligned to an 8-byte GC granule on both 64-bit and wasm32.
+fun coalescedPieceSize(rawBytes: Int, localGC: Bool): Int {
+  if (localGC) max(24, L.roundUp(rawBytes, 8)) else rawBytes
+}
+
 mutable class FunEmitter(
   context: mutable SKStore.Context,
   f: IR.Function,
@@ -963,9 +970,10 @@ mutable class FunEmitter(
     };
     addPiece = (id: Int, rawBytes: Int, hasRefs: Bool) -> {
       // Under `--gc`, every heap object must be at least SK_GC_MIN_ALLOC (24)
-      // bytes and only same-kind (both SCAN or both NOSCAN) allocations share
-      // a bump cursor / 64 KiB block.
-      n = if (this.localGC) max(24, rawBytes) else rawBytes;
+      // bytes and 8-byte granule-aligned (matching preamble{32,64}.ll and
+      // gc_heap.c on both 64-bit and wasm32), and only same-kind (both SCAN or
+      // both NOSCAN) allocations share a bump cursor / 64 KiB block.
+      n = coalescedPieceSize(rawBytes, this.localGC);
       if (n >= kLimit) {
         flush()
       } else {
@@ -1024,12 +1032,14 @@ mutable class FunEmitter(
         | IR.NewArray(r, ty, _, elemCount) ->
           l = this.layout(ty.cls);
           if (elemCount > 0) {
+            payloadBytes = if (l.slots.isEmpty()) {
+              0
+            } else {
+              elemCount * l.byteSize
+            };
             addPiece(
               r.id,
-              L.roundUp(
-                this.arrayHeaderSize() + elemCount * l.byteSize,
-                this.ptrSize,
-              ),
+              L.roundUp(this.arrayHeaderSize() + payloadBytes, this.ptrSize),
               l.hasRefs(),
             )
           }
