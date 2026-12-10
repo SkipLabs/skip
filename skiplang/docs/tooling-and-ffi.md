@@ -190,6 +190,7 @@ fun physEq<T>(a: T, b: T): Bool {
 Non-empty `value class`es (and tuples) are recursively scalarized into their leaf scalar types `(T0, T1, ...)` across `@cpp_export` and `@cpp_extern` boundaries with zero heap allocation:
 
 - **Field order**: use **positional** `value class Foo(a: T0, b: T1, ...)` for FFI boundaries so scalar leaf order matches declaration order. Named `value class Foo{...}` fields are ordered alphabetically (required fields before optional fields).
+- **Scalar unboxing**: single-scalar immutable final `class`es (e.g. `class Wrapper(x: Int)`) unbox to their scalar leaf (not `ptr`), and `Option<T>` lowers to a `SentinelOption` (reusing a pointer/bool slot) or a `FlagOption` (`i1` + payload). When writing a C or LLVM IR shim, inspect the exact lowered signatures with `skc --emit=llvm-ir`.
 - **Parameters**: a `value class` parameter is flattened into individual scalar parameters in leaf order (with `zeroext` on `i1`/`i8`/`i16` leaves; empty `value class`es contribute zero parameters).
 - **Return LLVM IR**:
   - 0 leaves (`void`, empty `value class`): `void`
@@ -198,7 +199,7 @@ Non-empty `value class`es (and tuples) are recursively scalarized into their lea
 
 | Interop Boundary | Supported Shapes | ABI Details & Limits |
 | --- | --- | --- |
-| **LLVM IR ↔ LLVM IR** (native 64-bit) | Any `{ T0, T1, ... }` | Exact IR signature match for any arity (e.g. `{ i8, ptr, ptr }`, `{ i1, i8, i16 }`, `{ double, i64 }`). Returned in registers up to 3 integer/pointer slots on `x86_64` (`rax`, `rdx`, `rcx`; 4+ spill via hidden caller pointer) and up to 8 integer/pointer slots on `aarch64` (`x0`..`x7`). |
+| **LLVM IR ↔ LLVM IR** (native 64-bit) | Any `{ T0, T1, ... }` | Exact IR signature match for any arity (e.g. `{ i8, ptr, ptr }`, `{ i1, i8, i16 }`, `{ double, i64 }`). Returned in registers up to 3 integer/pointer slots on `x86_64` (`rax`, `rdx`, `rcx`; 4+ spill via hidden caller pointer) and up to 8 integer/pointer slots on `aarch64` (`x0`..`x7`). Mark foreign LLVM IR functions `uwtable` if Skip exceptions (`SKIP_throw`) may unwind through them. |
 | **`x86_64` SysV C** | 2-word structs `<= 16 B` | C `struct { int64_t; void*; }` (`{ i64, ptr }`) and `struct { double; int64_t; }` (`{ double, i64 }`) match directly. C structs `> 16 B` (e.g. 3-field `{ int8_t; void*; void*; }`) are lowered by Clang to `sret` and do **not** match Skip's `{ i8, ptr, ptr }`; use an LLVM IR shim, a heap `class`, or out-parameters. |
 | **`aarch64` / `arm64` AAPCS64 C** | 2-word integer/pointer structs `<= 16 B` | C `struct { int64_t; void*; }` (lowered by Clang to `[2 x i64]` in `x0, x1`) matches Skip's `{ i64, ptr }` at the machine ABI level (compile the C side without `-flto` so LLVM's LTO linker does not reject `[2 x i64]` vs `{ i64, ptr }`). Mixed float/int structs (`struct { double; int64_t; }`) do **not** match C (`x0, x1` in C vs `d0, x0` in LLVM `{ double, i64 }`), and C structs `> 16 B` use `sret` (`x8`). |
 | **`wasm32` C** | None (0 or 1 leaf only) | Clang lowers **every** multi-field C struct return to `sret`; never return multi-field `value class`es across C FFI on `wasm32`. |
