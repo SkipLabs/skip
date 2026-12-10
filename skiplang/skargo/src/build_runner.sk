@@ -1073,7 +1073,7 @@ mutable class BuildRunner(
     // skc commits its cache before the external linker runs. A failed link
     // must be retried even when an older executable still exists.
     FileSystem.writeTextFile(link_status_path, "pending");
-    Some(ProcessBuilder::create{cmd, args})
+    Some(parallel_split_ll_link_cmd(cmd, args))
   }
 
   private readonly fun run_cmd(
@@ -1350,6 +1350,101 @@ fun redirect_argv(
     stdout_path,
     stderr_path,
   ].concat(argv)
+}
+
+const kParallelSplitLinkScript: String = "set -eu; " +
+  "cc=$1; opt=$2; target=$3; reloc=$4; n=$5; shift 5; " +
+  "pids=''; i=0; " +
+  "while [ \"$i\" -lt \"$n\" ]; do " +
+  "  ll=$1; shift; " +
+  "  if [ -n \"$reloc\" ]; then " +
+  "    \"$cc\" \"$opt\" \"$target\" -Wno-override-module \"$reloc\" -c \"$ll\" -o \"$ll.o\" & " +
+  "  else " +
+  "    \"$cc\" \"$opt\" \"$target\" -Wno-override-module -c \"$ll\" -o \"$ll.o\" & " +
+  "  fi; " +
+  "  pids=\"$pids $!\"; i=$((i + 1)); " +
+  "done; " +
+  "status=0; for pid in $pids; do wait \"$pid\" || status=1; done; " +
+  "[ \"$status\" -eq 0 ] || exit \"$status\"; " +
+  "exec \"$cc\" \"$@\"";
+
+private fun is_unsupported_parallel_compile_flag(arg: String): Bool {
+  arg == "-g" ||
+    arg.startsWith("-g") ||
+    arg.startsWith("-fsanitize") ||
+    arg.startsWith("-flto") ||
+    arg.startsWith("-march=") ||
+    arg.startsWith("-mcpu=") ||
+    arg.startsWith("-mtune=") ||
+    arg == "-fpie" ||
+    arg == "-fPIE" ||
+    arg == "-Xclang" ||
+    arg == "-mllvm"
+}
+
+// When `skc --one-shot --split-support-module` emits multiple `.ll` inputs
+// (e.g. `<name>.ll` and `<name>.vtables.ll`, such as with `--codegen-units=1`
+// or an older bootstrap `skc`), a single `clang++` invocation compiles them
+// serially. Compile each distinct `.ll` input to `.ll.o` concurrently before
+// invoking the final link, bailing out conservatively when unsupported
+// compile-time flags are present.
+fun parallel_split_ll_link_cmd(
+  cmd: String,
+  args: Array<String>,
+): mutable ProcessBuilder {
+  if (cmd != "clang++" || args.any(is_unsupported_parallel_compile_flag)) {
+    return ProcessBuilder::create{cmd, args}
+  };
+  ll_files = mutable Vector<String>[];
+  ll_set = mutable UnorderedSet<String>[];
+  link_args = mutable Vector<String>[];
+  after_dash_o = false;
+  for (a in args) {
+    if (!after_dash_o && !a.startsWith("-") && a.endsWith(".ll")) {
+      if (ll_set.contains(a)) {
+        // Duplicate input path would race on `$ll.o`; keep single invocation.
+        return ProcessBuilder::create{cmd, args}
+      };
+      ll_set.insert(a);
+      ll_files.push(a);
+      link_args.push(a + ".o")
+    } else {
+      link_args.push(a)
+    };
+    !after_dash_o = !after_dash_o && a == "-o"
+  };
+  if (ll_files.size() < 2) {
+    return ProcessBuilder::create{cmd, args}
+  };
+  opt_opt = args.find(a -> a.startsWith("-O"));
+  target_opt = args.find(a -> a.startsWith("--target="));
+  (opt_opt, target_opt) match {
+  | (Some(opt), Some(target)) ->
+    reloc = if (args.contains("-fPIC")) {
+      "-fPIC"
+    } else if (
+      !target.contains("apple") &&
+      (args.contains("-fno-pie") || args.contains("-no-pie"))
+    ) {
+      "-fno-pie"
+    } else {
+      ""
+    };
+    ProcessBuilder::create{
+      cmd => "sh",
+      args => Array[
+        "-c",
+        kParallelSplitLinkScript,
+        "sh",
+        cmd,
+        opt,
+        target,
+        reloc,
+        ll_files.size().toString(),
+      ].concat(ll_files.toArray()).concat(link_args.toArray()),
+    }
+  | _ -> ProcessBuilder::create{cmd, args}
+  }
 }
 
 // Units compiling at least this many sources can grow a large heap (the

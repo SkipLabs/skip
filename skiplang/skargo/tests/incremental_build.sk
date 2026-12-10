@@ -830,4 +830,110 @@ fun test_release_check_state_survives_one_shot_build(): void {
     secondCheck.stderr,
   )
 }
+
+@test
+fun test_parallel_split_ll_link_cmd(): void {
+  // Single .ll module passes through unchanged.
+  single = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array["-O2", "--target=x86_64-pc-linux-gnu", "-o", "out", "a.ll"],
+  );
+  T.expectEq(single.get_cmd(), "clang++");
+  T.expectEq(
+    single.get_argv(),
+    Array[
+      "clang++",
+      "-O2",
+      "--target=x86_64-pc-linux-gnu",
+      "-o",
+      "out",
+      "a.ll",
+    ],
+  );
+
+  // Split .ll + .vtables.ll on Linux compiles concurrently with -fno-pie.
+  split = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array[
+      "-O2",
+      "--target=x86_64-pc-linux-gnu",
+      "-o",
+      "out",
+      "a.ll",
+      "a.vtables.ll",
+      "-no-pie",
+    ],
+  );
+  T.expectEq(split.get_cmd(), "sh");
+  argv = split.get_argv();
+  T.expectTrue(argv.contains("-fno-pie"));
+  T.expectTrue(argv.contains("a.ll"));
+  T.expectTrue(argv.contains("a.vtables.ll"));
+  T.expectTrue(argv.contains("a.ll.o"));
+  T.expectTrue(argv.contains("a.vtables.ll.o"));
+
+  // macOS (apple) targets must not pass -fno-pie to clang++ -c.
+  macos = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array[
+      "-O2",
+      "--target=arm64-apple-darwin",
+      "-o",
+      "out",
+      "a.ll",
+      "a.vtables.ll",
+      "-no-pie",
+    ],
+  );
+  T.expectEq(macos.get_cmd(), "sh");
+  T.expectFalse(macos.get_argv().contains("-fno-pie"));
+
+  // cdylib builds forward -fPIC.
+  cdylib = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array[
+      "-O2",
+      "--target=x86_64-pc-linux-gnu",
+      "-o",
+      "lib.so",
+      "a.ll",
+      "a.vtables.ll",
+      "-fPIC",
+      "-shared",
+    ],
+  );
+  T.expectEq(cdylib.get_cmd(), "sh");
+  T.expectTrue(cdylib.get_argv().contains("-fPIC"));
+
+  // Compile-affecting flags (-g, -flto, -fsanitize) bail out safely.
+  for (flag in Array["-g", "-g3", "-flto=thin", "-fsanitize=address"]) {
+    bailed = Skargo.parallel_split_ll_link_cmd(
+      "clang++",
+      Array[
+        "-O2",
+        "--target=x86_64-pc-linux-gnu",
+        flag,
+        "-o",
+        "out",
+        "a.ll",
+        "a.vtables.ll",
+      ],
+    );
+    T.expectEq(bailed.get_cmd(), "clang++", flag)
+  };
+
+  // `-o out.ll` must not be mistaken for a second .ll input, and duplicate .ll
+  // inputs bail out to avoid racing on the same .ll.o path.
+  outEndsLl = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array["-O2", "--target=x86_64-pc-linux-gnu", "-o", "out.ll", "a.ll"],
+  );
+  T.expectEq(outEndsLl.get_cmd(), "clang++");
+
+  dup = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array["-O2", "--target=x86_64-pc-linux-gnu", "-o", "out", "a.ll", "a.ll"],
+  );
+  T.expectEq(dup.get_cmd(), "clang++");
+}
 module end;
