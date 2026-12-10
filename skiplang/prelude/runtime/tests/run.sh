@@ -94,6 +94,12 @@ for runtime_test_opt in -O0 -O2; do
   "$runtime_test_dir/obstack-pool-native"
 done
 
+runtime_test_opt_tool=$(command -v opt || command -v opt-20 || true)
+if [ -z "$runtime_test_opt_tool" ] && [ "$(uname -s)" != Darwin ]; then
+  echo "opt not found" >&2
+  exit 1
+fi
+
 {
   cat "$runtime_test_sources/../../preamble/preamble64.ll"
   printf '\ndefine ptr @test_preamble_obstack_alloc(i64 %%n) {\n  %%p = call ptr @SKIP_Obstack_alloc(i64 %%n)\n  ret ptr %%p\n}\n'
@@ -106,9 +112,19 @@ if awk '/^define .*@test_preamble_obstack_alloc\(/ { p = 1 } p; /^}/ { p = 0 }' 
   echo "error: preamble64.ll @SKIP_Obstack_alloc was not inlined at -O2" >&2
   exit 1
 fi
-for runtime_test_opt in -O0 -O2; do
-  clang "$runtime_test_opt" -Wno-override-module -c \
+if [ -n "$runtime_test_opt_tool" ]; then
+  "$runtime_test_opt_tool" -S -passes=internalize,globaldce \
+    -internalize-public-api-list=test_preamble_obstack_alloc \
     "$runtime_test_dir/obstack_inline_caller.ll" \
+    -o "$runtime_test_dir/obstack_inline_caller_link.ll"
+else
+  cp "$runtime_test_dir/obstack_inline_caller.ll" \
+    "$runtime_test_dir/obstack_inline_caller_link.ll"
+fi
+for runtime_test_opt in -O0 -O2; do
+  clang "$runtime_test_opt" -fPIC -ffunction-sections -fdata-sections \
+    -Wno-override-module -c \
+    "$runtime_test_dir/obstack_inline_caller_link.ll" \
     -o "$runtime_test_dir/obstack_inline_caller.o"
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -ffunction-sections -fdata-sections "$gensym_gc_flag" \
@@ -157,9 +173,19 @@ for fn in \
     exit 1
   fi
 done
-for runtime_test_opt in -O0 -O2; do
-  clang "$runtime_test_opt" -Wno-override-module -c \
+if [ -n "$runtime_test_opt_tool" ]; then
+  "$runtime_test_opt_tool" -S -passes=internalize,globaldce \
+    -internalize-public-api-list=test_preamble_string_eq,test_preamble_string_hash,test_preamble_string_byte_size,test_preamble_string_get_byte \
     "$runtime_test_dir/string_inline_caller.ll" \
+    -o "$runtime_test_dir/string_inline_caller_link.ll"
+else
+  cp "$runtime_test_dir/string_inline_caller.ll" \
+    "$runtime_test_dir/string_inline_caller_link.ll"
+fi
+for runtime_test_opt in -O0 -O2; do
+  clang "$runtime_test_opt" -fPIC -ffunction-sections -fdata-sections \
+    -Wno-override-module -c \
+    "$runtime_test_dir/string_inline_caller_link.ll" \
     -o "$runtime_test_dir/string_inline_caller.o"
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -I"$runtime_test_sources/.." \

@@ -17,10 +17,10 @@
 
 #include "../obstack.c"
 
-// Defined in the LLVM IR wrapper compiled with preamble64.ll at -O2.
+// Defined in the LLVM IR wrapper compiled with preamble64.ll at -O0 and -O2.
 extern char* test_preamble_obstack_alloc(size_t size);
 
-static sigjmp_buf g_oom_jmp;
+static jmp_buf g_oom_jmp;
 static int g_expect_oom = 0;
 static int32_t g_last_err = 0;
 
@@ -76,7 +76,7 @@ sk_value_t sk_stack_pop(sk_stack_t* st) {
 __attribute__((noreturn)) void SKIP_throw_cruntime(int32_t code) {
   if (g_expect_oom) {
     g_last_err = code;
-    siglongjmp(g_oom_jmp, 1);
+    longjmp(g_oom_jmp, 1);
   }
   abort();
 }
@@ -147,6 +147,17 @@ static void test_page_boundary_and_large_page(void) {
   SKIP_Obstack_trim_pool();
 }
 
+static void expect_oom_alloc(size_t sz) {
+  g_expect_oom = 1;
+  g_last_err = 0;
+  if (setjmp(g_oom_jmp) == 0) {
+    (void)test_preamble_obstack_alloc(sz);
+    assert(!"expected ERROR_OUT_OF_MEMORY");
+  }
+  g_expect_oom = 0;
+  assert(g_last_err == ERROR_OUT_OF_MEMORY);
+}
+
 static void test_overflow_sizes_hit_slow_path(void) {
   sk_saved_obstack_t* saved = SKIP_new_Obstack();
   char* head_before = SKIP_obstack_head;
@@ -159,14 +170,7 @@ static void test_overflow_sizes_hit_slow_path(void) {
       SIZE_MAX - sizeof(sk_obstack_t) - 14,
   };
   for (size_t i = 0; i < sizeof(huge_sizes) / sizeof(huge_sizes[0]); i++) {
-    g_expect_oom = 1;
-    g_last_err = 0;
-    if (sigsetjmp(g_oom_jmp, 1) == 0) {
-      (void)test_preamble_obstack_alloc(huge_sizes[i]);
-      assert(!"expected ERROR_OUT_OF_MEMORY");
-    }
-    g_expect_oom = 0;
-    assert(g_last_err == ERROR_OUT_OF_MEMORY);
+    expect_oom_alloc(huge_sizes[i]);
     assert(SKIP_obstack_head == head_before);
   }
 
