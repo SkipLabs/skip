@@ -2104,7 +2104,12 @@ fun compilerPipeline(
 
 // Compiler policy only; SKStore owns checkpoint advancement, synchronization,
 // and temporary-memory reclamation between steps.
-fun runCompilerPipeline(config: Config.Config, debugSKStore: Bool): void {
+fun runCompilerPipeline(
+  config: Config.Config,
+  debugSKStore: Bool,
+){
+  compactState: Bool = false,
+}: void {
   SKStore.runPipeline(
     SKStore.Context::create{},
     pipelinePhaseKey,
@@ -2121,7 +2126,8 @@ fun runCompilerPipeline(config: Config.Config, debugSKStore: Bool): void {
     context ~> {
       context.removeGlobal(specializationWorkKey);
       context.removeGlobal(specializationProgressKey);
-      context.removeGlobal(Optimize.progressKey)
+      context.removeGlobal(Optimize.progressKey);
+      ReactivePipeline.applyCompactThreshold(context, compactState)
     },
     exn ~> {
       print_error(exn.getMessage());

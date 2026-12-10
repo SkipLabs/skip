@@ -788,11 +788,21 @@ fun compactThreshold(): Float {
   }
 }
 
-fun compactStateDb(): void {
-  threshold = compactThreshold();
-  if (threshold > 0.0) {
-    _ = SKStore.Context::compactPersistentHeap(threshold)
-  }
+fun applyCompactThreshold(
+  context: mutable SKStore.Context,
+  compactState: Bool,
+): void {
+  target = if (compactState) {
+    t = compactThreshold();
+    if (t > 0.0) t else 0.0
+  } else {
+    0.0
+  };
+  updated = context.getMemoryStrategy() match {
+  | s @ SKStore.MSPersistent _ -> s with {compactThreshold => target}
+  | _ -> SKStore.MSPersistent{compactThreshold => target}
+  };
+  context.setMemoryStrategy(updated)
 }
 
 // Runs the pipeline in the global context, as runCompilerPipeline: each step
@@ -854,15 +864,15 @@ fun run(
       context.!debugMode = debugStore;
       if (step == 0) context.!newDirs = SortedSet[]
     },
-    context ~> context.removeGlobal(kBackendKey),
+    context ~> {
+      context.removeGlobal(kBackendKey);
+      applyCompactThreshold(context, compactState)
+    },
     exn ~> {
       printFailure(exn);
       skipExit(2)
     },
   );
-  if (compactState) {
-    compactStateDb()
-  };
   if (Environ.varOpt("SKC_STATE_BREAKDOWN").isSome()) {
     SKStore.withContext(context -> context.dumpPersistentBreakdown())
   }

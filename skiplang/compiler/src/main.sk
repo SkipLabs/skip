@@ -312,10 +312,7 @@ fun main(): void {
     return void
   };
   if (batchManifest.isNone()) {
-    runCompilerPipeline(config, debugSKStore);
-    if (isData) {
-      ReactivePipeline.compactStateDb()
-    }
+    runCompilerPipeline(config, debugSKStore){compactState => isData}
   } else {
     SKStore.runWithGc(
       SKStore.Context::create{},

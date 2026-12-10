@@ -1438,16 +1438,26 @@ class ReactiveIncrementalTests(unittest.TestCase):
 
         # Several incremental --data edits with compaction disabled first to
         # build up partial-segment churn, verifying SKC_COMPACT_THRESHOLD=0
-        # stays valid.
+        # genuinely skips compaction.
+        res_uncompacted = None
         for r in range(1, 4):
             self.write("churn.sk", make_churn_module(r, 120 if r < 3 else 20))
-            self.build(
-                files,
-                ["-O0"],
-                env_extra={"SKC_COMPACT_THRESHOLD": "0"},
-            )
+            env_step = {"SKC_COMPACT_THRESHOLD": "0"}
+            if r == 3:
+                env_step["SKC_STATE_BREAKDOWN"] = "1"
+            res_uncompacted = self.build(files, ["-O0"], env_extra=env_step)
             expected = sum(1 + i + r for i in range(20))
             self.assertEqual(self.run_binary(), str(expected))
+
+        heap_before = parse_breakdown(
+            res_uncompacted.stderr, "##BREAKDOWN_HEAP##"
+        )
+        total_before = parse_breakdown(
+            res_uncompacted.stderr, "##BREAKDOWN_TOTAL##"
+        )
+        self.assertGreater(
+            heap_before["partial_free"], 0, res_uncompacted.stderr
+        )
 
         # Now run an incremental --data build with forced compaction
         # (SKC_COMPACT_THRESHOLD=1.0) and inspect the persistent heap stats.
@@ -1463,9 +1473,27 @@ class ReactiveIncrementalTests(unittest.TestCase):
         expected4 = sum(1 + i + 4 for i in range(20))
         self.assertEqual(self.run_binary(), str(expected4))
 
-        heap_stats = parse_breakdown(res_compact.stderr, "##BREAKDOWN_HEAP##")
-        self.assertGreater(heap_stats["free_segs"], 0, res_compact.stderr)
-        self.assertGreater(heap_stats["punched"], 0, res_compact.stderr)
+        heap_after = parse_breakdown(res_compact.stderr, "##BREAKDOWN_HEAP##")
+        total_after = parse_breakdown(res_compact.stderr, "##BREAKDOWN_TOTAL##")
+        self.assertGreater(
+            heap_after["free_segs"],
+            heap_before["free_segs"],
+            res_compact.stderr,
+        )
+        self.assertGreater(
+            heap_after["punched"], heap_before["punched"], res_compact.stderr
+        )
+        self.assertLess(
+            heap_after["partial_free"],
+            heap_before["partial_free"],
+            res_compact.stderr,
+        )
+        # Immutable noscan leaf deduplication shrinks live persistent bytes.
+        self.assertLess(
+            total_after["total_palloc"],
+            total_before["total_palloc"],
+            res_compact.stderr,
+        )
 
         # Follow up with normal default-threshold (0.75) incremental --data
         # edits to verify compacted state.db remains fully intact and reusable.
