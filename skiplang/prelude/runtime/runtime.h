@@ -477,6 +477,8 @@ char* SKIP_gc_alloc_scan_slow(size_t alloc_sz);
 char* SKIP_gc_alloc_noscan_slow(size_t alloc_sz);
 void* SKIP_gc_calloc_scan(size_t size);
 void* SKIP_gc_calloc_noscan(size_t size);
+void* SKIP_gc_calloc_scan_slow(size_t alloc_sz);
+void* SKIP_gc_calloc_noscan_slow(size_t alloc_sz);
 void sk_obstack_set_gc_hook(char* (*hook)(size_t));
 void sk_obstack_set_gc_mem_hooks(size_t (*bytes_fn)(void),
                                  void (*collect_fn)(void));
@@ -513,6 +515,7 @@ void sk_gc_set_parent_heap(const void* parent);
 void SKIP_gc_worker_enable(void);
 void* SKIP_gc_worker_detach(void);
 void* SKIP_gc_worker_transfer(void* detached, void* root);
+void SKIP_gc_worker_adopt(void* detached);
 void SKIP_gc_worker_release(void* detached);
 #endif
 

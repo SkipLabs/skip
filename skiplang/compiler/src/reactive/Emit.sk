@@ -2235,7 +2235,11 @@ mutable class FunEmitter(
         this.line(`${total} = add i64 ${bytes}, ${hdr}`);
         mem = this.fresh();
         callocFn = if (this.localGC) {
-          if (l.hasRefs()) "@SKIP_gc_calloc_scan" else "@SKIP_gc_calloc_noscan"
+          if (l.hasRefs()) {
+            "@SKIP_gc_calloc_scan_inl"
+          } else {
+            "@SKIP_gc_calloc_noscan_inl"
+          }
         } else {
           "@SKIP_Obstack_calloc"
         };
