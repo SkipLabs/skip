@@ -773,11 +773,17 @@ static uint64_t now_ns(void) {
   return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
-// Reopening a file-backed state.db across fresh CLI processes must preserve
-// `pool.compact_unreclaimable_segs` so pinned-string fragmentation in `binfo`
-// does not re-trigger fruitless full-heap compactions on every invocation.
-static void test_reopen_unreclaimable_pinned_strings_baseline(void) {
-  char dir[] = "/tmp/skip-reopen-baseline-XXXXXX";
+// Interned strings live in `binfo->str_partial`, isolated from ephemeral
+// `noscan` blobs in `binfo->pool`:
+//  1) Fragmented pinned interned strings never inflate
+//     `sk_pool_reclaimable_segs(&binfo->pool)` or trigger compaction.
+//  2) Ephemeral `noscan` blobs of the exact same size class allocate into
+//     disjoint 64 KiB segments and drain to `FALLOC_FL_PUNCH_HOLE` when freed
+//     even while pinned interned strings stay live.
+//  3) Closing and reopening `state.db` preserves live strings and frees them
+//     cleanly back into the shared `binfo->pool.free_segs`.
+static void test_str_pool_isolation_from_noscan_blobs(void) {
+  char dir[] = "/tmp/skip-str-pool-iso-XXXXXX";
   assert(mkdtemp(dir) != NULL);
   char path[256];
   char bpath[256];
@@ -797,9 +803,8 @@ static void test_reopen_unreclaimable_pinned_strings_baseline(void) {
   sk_global_lock();
 
   // Allocate 16,000 unique interned strings (~48-64 bytes each -> ~16+ 64 KiB
-  // segments in binfo->pool), then free 99% of them so ~16 partial segments
-  // each retain 1-2 pinned strings (> 95% unreclaimable fragmentation in
-  // binfo).
+  // segments in binfo->str_partial), then free 99% so ~16 string segments each
+  // retain 1-2 pinned strings.
   const size_t N_STRS = 16000;
   const size_t STRIDE = 100;
   const size_t N_LIVE = N_STRS / STRIDE;
@@ -815,25 +820,144 @@ static void test_reopen_unreclaimable_pinned_strings_baseline(void) {
   }
   SKIP_destroy_Obstack(saved);
 
-  void** root = alloc_persistent_ptr_array(N_LIVE + 1);
+  void** root = alloc_persistent_ptr_array(N_LIVE);
   size_t live_idx = 0;
   for (size_t i = 0; i < N_STRS; i++) {
     if (i % STRIDE == 0) {
+      sk_seg_t* sseg = (sk_seg_t*)((uintptr_t)all_strs[i] & ~SK_SEG_MASK);
+      assert((sseg->flags & SK_SEG_FLAG_STR_POOL) != 0);
       root[live_idx++] = all_strs[i];
     } else {
       sk_free_root(all_strs[i]);
     }
   }
-  root[N_LIVE] = NULL;
   free(all_strs);
+  ginfo->contexts = (char*)root;
+
+  // Fragmented interned strings live in `str_partial`, so `binfo->pool` reports
+  // ZERO reclaimable segments and compaction does NOT trigger even once.
+  assert(sk_pool_reclaimable_segs(&binfo->pool) == 0);
+  sk_global_unlock();
+  assert(SKIP_palloc_compact_if_needed_sync(0.75, 0) == 0);
+
+  // Allocate 8,000 ephemeral `noscan` arrays of matching size class (~64 B),
+  // verify every one sits in a non-string segment, then free them all: their
+  // 64 KiB segments must immediately empty and punch holes despite all pinned
+  // strings remaining live.
+  sk_global_lock();
+  const size_t N_BLOBS = 8000;
+  uint8_t** blobs = (uint8_t**)malloc(N_BLOBS * sizeof(uint8_t*));
+  assert(blobs != NULL);
+  for (size_t i = 0; i < N_BLOBS; i++) {
+    blobs[i] = alloc_persistent_u8_array(40, (uint8_t)(i & 0xff));
+    sk_seg_t* bseg = (sk_seg_t*)((uintptr_t)blobs[i] & ~SK_SEG_MASK);
+    assert((bseg->flags & SK_SEG_FLAG_STR_POOL) == 0);
+  }
+  uint64_t punched_before = binfo->pool.punched_bytes;
+  for (size_t i = 0; i < N_BLOBS; i++) {
+    sk_free_root((char*)blobs[i]);
+  }
+  free(blobs);
+  assert(binfo->pool.free_seg_count >= 5);
+  assert(binfo->pool.punched_bytes >=
+         punched_before + 5 * (uint64_t)(SK_SEG_SIZE - sk_os_page_size()));
+  sk_global_unlock();
+
+  // Reopen state.db and verify pinned strings survive and free cleanly back to
+  // shared `binfo->pool.free_segs` with zero leaks.
+  close(sk_data_fd);
+  sk_data_fd = -1;
+  close(sk_blobs_fd);
+  sk_blobs_fd = -1;
+  sk_load_mapping(path);
+#ifdef __APPLE__
+  sk_global_lock_open(path);
+#endif
+  assert(binfo->str_tab_len == N_LIVE);
+  sk_global_lock();
+  sk_free_root(ginfo->contexts);
+  ginfo->contexts = NULL;
+  assert(binfo->str_tab_len == 0);
+  assert(SKIP_get_persistent_live_bytes() == 0);
+  sk_global_unlock();
+
+  unlink(path);
+  unlink(bpath);
+#ifdef __APPLE__
+  unlink(lpath);
+#endif
+  rmdir(dir);
+}
+
+// Reopening a file-backed state.db across fresh CLI processes must preserve
+// `pool.compact_unreclaimable_segs` so pinned-object fragmentation in
+// `ginfo->pool` (e.g. `Mutex` objects) does not re-trigger fruitless full-heap
+// compactions on every invocation.
+static void test_reopen_unreclaimable_pinned_objects_baseline(void) {
+  char dir[] = "/tmp/skip-reopen-baseline-XXXXXX";
+  assert(mkdtemp(dir) != NULL);
+  char path[256];
+  char bpath[256];
+#ifdef __APPLE__
+  char lpath[256];
+#endif
+  snprintf(path, sizeof(path), "%s/state.db", dir);
+  snprintf(bpath, sizeof(bpath), "%s/state.db.blobs", dir);
+#ifdef __APPLE__
+  snprintf(lpath, sizeof(lpath), "%s/state.db.lock", dir);
+#endif
+
+  static SKIP_gc_type_t pinned_mut_type = {.m_refsHintMask = 1,
+                                           .m_kind = kSkipGcKindClass,
+                                           .m_hasName = 0,
+                                           .m_userByteSize = 40,
+                                           .m_typeIdentity = 621};
+  static void* pinned_mut_vtable[2] = {NULL, &pinned_mut_type};
+  SKIP_gc_type_t* saved_mutex_ty = sk_mutex_ty;
+
+  sk_create_mapping(path, 64 * 1024 * 1024);
+#ifdef __APPLE__
+  sk_global_lock_open(path);
+#endif
+  sk_global_lock();
+
+  // Allocate 16,000 pinned Mutex-typed objects in ginfo->pool (~56 B each ->
+  // ~16+ 64 KiB segments), then free 99% so ~16 partial segments each retain
+  // 1-2 pinned objects (> 95% unreclaimable fragmentation in ginfo->pool).
+  const size_t N_OBJS = 16000;
+  const size_t STRIDE = 100;
+  const size_t N_LIVE = N_OBJS / STRIDE;
+  void** all_objs = (void**)malloc(N_OBJS * sizeof(void*));
+  assert(all_objs != NULL);
+  for (size_t i = 0; i < N_OBJS; i++) {
+    char* raw = (char*)sk_palloc(sizeof(uintptr_t) + sizeof(void*) + 40);
+    *(uintptr_t*)raw = 1;
+    *(void**)(raw + sizeof(uintptr_t)) = pinned_mut_vtable;
+    void* obj = raw + sizeof(uintptr_t) + sizeof(void*);
+    memset(obj, 0, 40);
+    all_objs[i] = obj;
+  }
+  sk_mutex_ty = &pinned_mut_type;
+
+  void** root = alloc_persistent_ptr_array(N_LIVE + 1);
+  size_t live_idx = 0;
+  for (size_t i = 0; i < N_OBJS; i++) {
+    if (i % STRIDE == 0) {
+      root[live_idx++] = all_objs[i];
+    } else {
+      sk_free_root((char*)all_objs[i]);
+    }
+  }
+  root[N_LIVE] = NULL;
+  free(all_objs);
   ginfo->contexts = (char*)root;
   sk_global_unlock();
 
   // First compaction with sync=0 (matching SKStore.runPipeline) triggers once
-  // and persists the unreclaimable pinned-string baseline in binfo->pool.
+  // and persists the unreclaimable pinned-object baseline in ginfo->pool.
   assert(SKIP_palloc_compact_if_needed_sync(0.75, 0) == 1);
-  uint64_t persisted_b_baseline = binfo->pool.compact_unreclaimable_segs;
-  assert(persisted_b_baseline >= 10);
+  uint64_t persisted_g_baseline = ginfo->pool.compact_unreclaimable_segs;
+  assert(persisted_g_baseline >= 10);
 
   // Immediately calling again in the same process is a no-op.
   assert(SKIP_palloc_compact_if_needed_sync(0.75, 0) == 0);
@@ -849,13 +973,13 @@ static void test_reopen_unreclaimable_pinned_strings_baseline(void) {
 #endif
 
   // Persisted baseline must survive reopen and suppress fruitless compaction.
-  assert(binfo->pool.compact_unreclaimable_segs == persisted_b_baseline);
+  assert(ginfo->pool.compact_unreclaimable_segs == persisted_g_baseline);
   uint64_t t0 = now_ns();
   assert(SKIP_palloc_compact_if_needed_sync(0.75, 0) == 0);
   uint64_t elapsed_ms = (now_ns() - t0) / UINT64_C(1000000);
   assert(elapsed_ms < 50);
 
-  // Freeing every pinned string lets b_reclaim drop to 0, ratcheting the
+  // Freeing every pinned object lets g_reclaim drop to 0, ratcheting the
   // persisted baseline down to 0 so future real fragmentation compacts again.
   sk_global_lock();
   void** cur_root = (void**)ginfo->contexts;
@@ -885,9 +1009,11 @@ static void test_reopen_unreclaimable_pinned_strings_baseline(void) {
 
   // Baseline ratchets down and new ginfo fragmentation triggers compaction.
   assert(SKIP_palloc_compact_if_needed_sync(0.5, 0) == 1);
-  assert(binfo->pool.compact_unreclaimable_segs == 0);
+  assert(ginfo->pool.compact_unreclaimable_segs == 0);
   assert(ginfo->pool.free_seg_count >= 5);
   assert(SKIP_palloc_compact_if_needed_sync(0.5, 0) == 0);
+
+  sk_mutex_ty = saved_mutex_ty;
 
   unlink(path);
   unlink(bpath);
@@ -970,7 +1096,8 @@ int main(void) {
   test_wide_refmask_and_ptr_array_compaction();
   test_noscan_dedup_compaction();
   test_noscan_dedup_edge_cases();
-  test_reopen_unreclaimable_pinned_strings_baseline();
+  test_str_pool_isolation_from_noscan_blobs();
+  test_reopen_unreclaimable_pinned_objects_baseline();
   test_compaction_dedup_throughput();
   printf("persistent compact and canonical blake3: OK\n");
   return 0;
