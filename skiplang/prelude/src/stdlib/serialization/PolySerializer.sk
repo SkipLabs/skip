@@ -1,0 +1,719 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module Serialization;
+
+/*****************************************************************************/
+/* Polymorphic serialization errors */
+/*****************************************************************************/
+
+class DuplicateTagError(tag: String) extends SerializationError {
+  fun getMessage(): String {
+    `Tag '${this.tag}' is already registered.`
+  }
+  fun toString(): String {
+    `DuplicateTagError: ${this.getMessage()}`
+  }
+}
+
+class DuplicateTypeError(typeName: String) extends SerializationError {
+  fun getMessage(): String {
+    `Type '${this.typeName}' is already registered.`
+  }
+  fun toString(): String {
+    `DuplicateTypeError: ${this.getMessage()}`
+  }
+}
+
+class UnregisteredTypeError(typeName: String) extends SerializationError {
+  fun getMessage(): String {
+    `Type '${this.typeName}' is not registered in PolySerializer.`
+  }
+  fun toString(): String {
+    `UnregisteredTypeError: ${this.getMessage()}`
+  }
+}
+
+class UnknownTagError(tag: String) extends SerializationError {
+  fun getMessage(): String {
+    `Unknown polymorphic tag '${this.tag}'.`
+  }
+  fun toString(): String {
+    `UnknownTagError: ${this.getMessage()}`
+  }
+}
+
+class TypeMismatchError(
+  expected: String,
+  actual: String,
+) extends SerializationError {
+  fun getMessage(): String {
+    `Expected '${this.expected}', deserialized '${this.actual}'.`
+  }
+  fun toString(): String {
+    `TypeMismatchError: ${this.getMessage()}`
+  }
+}
+
+class UnknownAliasTargetError(
+  alias: String,
+  target: String,
+) extends SerializationError {
+  fun getMessage(): String {
+    `Cannot alias '${this.alias}' to unknown tag '${this.target}'.`
+  }
+  fun toString(): String {
+    `UnknownAliasTargetError: ${this.getMessage()}`
+  }
+}
+
+/*****************************************************************************/
+/* Erased & lazy serializers (for recursive hierarchies) */
+/*****************************************************************************/
+
+open base class BoxedSerializer<T> extends MetaClass<T> uses Serializer<T>
+
+class WrappedSerializer<T, S: Serializer<T>>(
+  inner: S,
+  private desc: String = typeName<T>(),
+) extends BoxedSerializer<T> {
+  fun description(): String {
+    this.desc
+  }
+
+  fun serialize(value: T, writer: mutable Writer): void {
+    this.inner.serialize(value, writer)
+  }
+
+  fun deserialize(reader: mutable Reader): T {
+    this.inner.deserialize(reader)
+  }
+}
+
+class LazySerializer<T>(
+  private factory: () ~> BoxedSerializer<T>,
+  private desc: String = typeName<T>(),
+) extends BoxedSerializer<T> {
+  fun description(): String {
+    this.desc
+  }
+
+  fun serialize(value: T, writer: mutable Writer): void {
+    this.factory().serialize(value, writer)
+  }
+
+  fun deserialize(reader: mutable Reader): T {
+    this.factory().deserialize(reader)
+  }
+}
+
+/*****************************************************************************/
+/* Polymorphic registry & serializer */
+/*****************************************************************************/
+
+private base class PolyEntry<Base> {
+  fun tag(): String;
+  fun canonicalTypeName(): String;
+  fun matches(value: Base): Bool;
+  fun serializeValue(value: Base, writer: mutable Writer): void;
+  fun deserializeValue(reader: mutable Reader): Base;
+}
+
+private class TypedPolyEntry<Base, T: Base, S: Serializer<T>>(
+  private entryTag: String,
+  private serializer: S,
+) extends PolyEntry<Base> {
+  fun tag(): String {
+    this.entryTag
+  }
+
+  fun canonicalTypeName(): String {
+    typeName<T>()
+  }
+
+  fun matches(value: Base): Bool {
+    value is T _
+  }
+
+  fun serializeValue(value: Base, writer: mutable Writer): void {
+    value match {
+    | v @ T _ -> this.serializer.serialize(v, writer)
+    | _ -> throw TypeMismatchError(typeName<T>(), typeName<Base>())
+    }
+  }
+
+  fun deserializeValue(reader: mutable Reader): Base {
+    this.serializer.deserialize(reader)
+  }
+}
+
+private class PolyEntryWriter<Base>(
+  private entry: PolyEntry<Base>,
+) uses Serializer<Base> {
+  fun serialize(value: Base, writer: mutable Writer): void {
+    this.entry.serializeValue(value, writer)
+  }
+
+  fun deserialize(_reader: mutable Reader): Base {
+    throw NotSupportedError("PolyEntryWriter.deserialize()")
+  }
+}
+
+mutable class PolyRegistry<Base> private (
+  private typeKey: ?(Base ~> String),
+  private entries: mutable Vector<PolyEntry<Base>> = mutable Vector[],
+  private byTag: mutable Map<String, PolyEntry<Base>> = mutable Map[],
+  private byType: mutable Map<String, PolyEntry<Base>> = mutable Map[],
+  private canonicalTags: mutable Vector<String> = mutable Vector[],
+) {
+  static fun mcreate(
+    typeKey: ?(Base ~> String) = None(),
+  ): mutable PolyRegistry<Base> {
+    mutable PolyRegistry(typeKey)
+  }
+
+  static fun mcreateIndexed[Base: HasTypeName](): mutable PolyRegistry<Base> {
+    mutable PolyRegistry(Some(v ~> v.getTypeName()))
+  }
+
+  mutable fun register<T: Base, S: Serializer<T>>(
+    serializer: S,
+  ){
+    tag: String = typeName<T>(),
+  }: void {
+    if (this.byTag.containsKey(tag)) {
+      throw DuplicateTagError(tag)
+    };
+    canonical = typeName<T>();
+    if (this.byType.containsKey(canonical)) {
+      throw DuplicateTypeError(canonical)
+    };
+    entry: PolyEntry<Base> = TypedPolyEntry<Base, T, S>(tag, serializer);
+    this.entries.push(entry);
+    this.canonicalTags.push(tag);
+    this.byTag.set(tag, entry);
+    this.byType.set(canonical, entry)
+  }
+
+  mutable fun registerAlias{alias: String, target: String}: void {
+    if (this.byTag.containsKey(alias)) {
+      throw DuplicateTagError(alias)
+    };
+    this.byTag.maybeGet(target) match {
+    | Some(entry) -> this.byTag.set(alias, entry)
+    | None() -> throw UnknownAliasTargetError(alias, target)
+    }
+  }
+
+  mutable fun build(): PolySerializer<Base> {
+    PolySerializer(
+      this.typeKey,
+      this.entries.toArray(),
+      this.byTag.chill(),
+      this.byType.chill(),
+      this.canonicalTags.toArray().sorted(),
+    )
+  }
+}
+
+fun mcreateIndexedRegistry<Base: HasTypeName>(): mutable PolyRegistry<Base> {
+  PolyRegistry::mcreateIndexed()
+}
+
+class PolySerializer<Base>(
+  private typeKey: ?(Base ~> String),
+  private entries: Array<PolyEntry<Base>>,
+  private byTag: Map<String, PolyEntry<Base>>,
+  private byType: Map<String, PolyEntry<Base>>,
+  private canonicalTags: Array<String>,
+) extends BoxedSerializer<Base> {
+  fun description(): String {
+    typeName<Base>()
+  }
+
+  fun registeredTags(): Array<String> {
+    this.canonicalTags
+  }
+
+  fun containsTag(tag: String): Bool {
+    this.byTag.containsKey(tag)
+  }
+
+  private fun lookupEntry(value: Base): ?PolyEntry<Base> {
+    this.typeKey match {
+    | Some(fn) ->
+      this.byType.maybeGet(fn(value)) match {
+      | s @ Some _ -> s
+      | None() -> this.entries.find(e -> e.matches(value))
+      }
+    | None() -> this.entries.find(e -> e.matches(value))
+    }
+  }
+
+  private fun describeValue(value: Base): String {
+    this.typeKey match {
+    | Some(fn) -> fn(value)
+    | None() ->
+      this.entries.find(e -> e.matches(value)) match {
+      | Some(e) -> e.canonicalTypeName()
+      | None() -> typeName<Base>()
+      }
+    }
+  }
+
+  fun serialize(value: Base, writer: mutable Writer): void {
+    this.lookupEntry(value) match {
+    | Some(entry) ->
+      writer.writeVariant(entry.tag(), value, PolyEntryWriter(entry))
+    | None() -> throw UnregisteredTypeError(this.describeValue(value))
+    }
+  }
+
+  fun deserialize(reader: mutable Reader): Base {
+    (tag, valueReader, end) = reader.readVariant();
+    result = this.byTag.maybeGet(tag) match {
+    | Some(entry) -> entry.deserializeValue(valueReader)
+    | None() -> throw UnknownTagError(tag)
+    };
+    end();
+    result
+  }
+
+  fun deserializeAs<Expected: Base>(reader: mutable Reader): Expected {
+    value = this.deserialize(reader);
+    value match {
+    | v @ Expected _ -> v
+    | _ ->
+      throw TypeMismatchError(typeName<Expected>(), this.describeValue(value))
+    }
+  }
+
+  fun narrow<Expected: Base>(): PolyNarrowSerializer<Base, Expected> {
+    PolyNarrowSerializer(this)
+  }
+}
+
+class PolyNarrowSerializer<Base, Expected: Base>(
+  private poly: PolySerializer<Base>,
+) extends BoxedSerializer<Expected> {
+  fun description(): String {
+    typeName<Expected>()
+  }
+
+  fun serialize(value: Expected, writer: mutable Writer): void {
+    this.poly.serialize(value, writer)
+  }
+
+  fun deserialize(reader: mutable Reader): Expected {
+    this.poly.deserializeAs<Expected>(reader)
+  }
+}
+
+/*****************************************************************************/
+/* #forEachField macro derivation for product classes */
+/*****************************************************************************/
+
+private class SerializableWriter<T: Serializable>() uses Serializer<T> {
+  fun serialize(value: T, writer: mutable Writer): void {
+    value.serializeTo(writer)
+  }
+
+  fun deserialize(_reader: mutable Reader): T {
+    throw NotSupportedError("SerializableWriter.deserialize()")
+  }
+}
+
+trait Serializable {
+  overridable macro fun serializeTo(writer: mutable Writer): void {
+    names = mutable Vector<String>[];
+    #forEachField (#_field, #fieldName) {
+      names.push(#fieldName)
+    };
+    record = writer.writeRecord(names.toArray());
+    #forEachField (#field, #fieldName) {
+      record.writeItem(#fieldName, this.#field, SerializableWriter())
+    };
+    record.end()
+  }
+}
+
+trait Serde extends Serializable {
+  static fun deserializeFrom(reader: mutable Reader): this;
+}
+
+class SerdeSerializer<T: Serde>(
+  private cls: Concrete<T>,
+) extends BoxedSerializer<T> {
+  fun description(): String {
+    typeName<T>()
+  }
+
+  fun serialize(value: T, writer: mutable Writer): void {
+    value.serializeTo(writer)
+  }
+
+  fun deserialize(reader: mutable Reader): T {
+    this.cls::deserializeFrom(reader)
+  }
+}
+
+module end;
+
+/*****************************************************************************/
+/* Standard library Serializable / Serde implementations */
+/*****************************************************************************/
+
+extension class Bool uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    writer.writeBool(this)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    reader.readBool()
+  }
+}
+
+extension class Int uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    writer.writeInt(this)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    reader.readInt()
+  }
+}
+
+extension class Float uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    writer.writeFloat(this)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    reader.readFloat()
+  }
+}
+
+extension class String uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    writer.writeString(this)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    reader.readString()
+  }
+}
+
+extension class Void uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    writer.writeVoid()
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    reader.readVoid()
+  }
+}
+
+extension class Char uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    Char::meta.serialize(this, writer)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    Char::meta.deserialize(reader)
+  }
+}
+
+extension class Int8 uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    Int8::meta.serialize(this, writer)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    Int8::meta.deserialize(reader)
+  }
+}
+
+extension class Int16 uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    Int16::meta.serialize(this, writer)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    Int16::meta.deserialize(reader)
+  }
+}
+
+extension class Int32 uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    Int32::meta.serialize(this, writer)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    Int32::meta.deserialize(reader)
+  }
+}
+
+extension class UInt8 uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    UInt8::meta.serialize(this, writer)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    UInt8::meta.deserialize(reader)
+  }
+}
+
+extension class UInt16 uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    UInt16::meta.serialize(this, writer)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    UInt16::meta.deserialize(reader)
+  }
+}
+
+extension class UInt32 uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    UInt32::meta.serialize(this, writer)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    UInt32::meta.deserialize(reader)
+  }
+}
+
+extension class UInt64 uses Serialization.Serde {
+  fun serializeTo(writer: mutable Serialization.Writer): void {
+    UInt64::meta.serialize(this, writer)
+  }
+
+  static fun deserializeFrom(reader: mutable Serialization.Reader): this {
+    UInt64::meta.deserialize(reader)
+  }
+}
+
+module FastOption;
+
+extension class SentinelOption uses
+  Serialization.Serializable[T: Serialization.Serializable],
+{
+  fun serializeTo[T: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    opt: ?T = if (this.isSome()) Some(this.unsafeFromSome()) else None();
+    writer.writeOption(opt, Serialization.SerializableMeta<T>())
+  }
+}
+
+extension class FlagOption uses
+  Serialization.Serializable[T: Serialization.Serializable],
+{
+  fun serializeTo[T: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    opt: ?T = if (this.isSome()) Some(this.unsafeFromSome()) else None();
+    writer.writeOption(opt, Serialization.SerializableMeta<T>())
+  }
+}
+
+module end;
+
+extension base class Option uses
+  Serialization.Serializable[T: Serialization.Serializable],
+{
+  fun serializeTo[T: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    writer.writeOption(this, Serialization.SerializableMeta<T>())
+  }
+}
+
+extension base class Result uses
+  Serialization.Serializable[
+    T: Serialization.Serializable,
+    E: Serialization.Serializable,
+  ],
+{
+  fun serializeTo[T: Serialization.Serializable, E: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    Result::meta(
+      Serialization.SerializableMeta<T>(),
+      Serialization.SerializableMeta<E>(),
+    ).serialize(this, writer)
+  }
+}
+
+extension class Box uses
+  Serialization.Serializable[T: Serialization.Serializable],
+{
+  fun serializeTo[T: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    this.value.serializeTo(writer)
+  }
+}
+
+extension class Array uses
+  Serialization.Serializable[T: Serialization.Serializable],
+{
+  fun serializeTo[T: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    Array::meta(Serialization.SerializableMeta<T>()).serialize(this, writer)
+  }
+}
+
+extension class Vector uses
+  Serialization.Serializable[T: Serialization.Serializable],
+{
+  fun serializeTo[T: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    Vector::meta(Serialization.SerializableMeta<T>()).serialize(this, writer)
+  }
+}
+
+extension class Set uses
+  Serialization.Serializable[T: Serialization.Serializable],
+{
+  fun serializeTo[T: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    Set::meta(Serialization.SerializableMeta<T>()).serialize(this, writer)
+  }
+}
+
+extension class Map uses
+  Serialization.Serializable[
+    K: Serialization.Serializable,
+    V: Serialization.Serializable,
+  ],
+{
+  fun serializeTo[K: Serialization.Serializable, V: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    Map::meta(
+      Serialization.SerializableMeta<K>(),
+      Serialization.SerializableMeta<V>(),
+    ).serialize(this, writer)
+  }
+}
+
+extension base class List uses
+  Serialization.Serializable[T: Serialization.Serializable],
+{
+  fun serializeTo[T: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    seq = writer.writeSequence(
+      Serialization.SerializableMeta<T>(),
+      Some(this.size()),
+    );
+    for (item in this) {
+      seq.writeValue(item)
+    };
+    seq.end()
+  }
+}
+
+extension class SortedSet uses
+  Serialization.Serializable[T: Serialization.Serializable],
+{
+  fun serializeTo[T: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    seq = writer.writeSequence(
+      Serialization.SerializableMeta<T>(),
+      Some(this.size()),
+    );
+    for (item in this) {
+      seq.writeValue(item)
+    };
+    seq.end()
+  }
+}
+
+extension base class SortedMap uses
+  Serialization.Serializable[
+    K: Serialization.Serializable,
+    V: Serialization.Serializable,
+  ],
+{
+  fun serializeTo[K: Serialization.Serializable, V: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    seq = writer.writeKeyedSequence(
+      Serialization.SerializableMeta<K>(),
+      Serialization.SerializableMeta<V>(),
+      Some(this.size()),
+    );
+    for (k => v in this) {
+      seq.writeItem(k, v)
+    };
+    seq.end()
+  }
+}
+
+extension class UnorderedSet uses
+  Serialization.Serializable[T: Serialization.Serializable],
+{
+  fun serializeTo[T: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    seq = writer.writeSequence(
+      Serialization.SerializableMeta<T>(),
+      Some(this.size()),
+    );
+    for (item in this) {
+      seq.writeValue(item)
+    };
+    seq.end()
+  }
+}
+
+extension class UnorderedMap uses
+  Serialization.Serializable[
+    K: Serialization.Serializable,
+    V: Serialization.Serializable,
+  ],
+{
+  fun serializeTo[K: Serialization.Serializable, V: Serialization.Serializable](
+    writer: mutable Serialization.Writer,
+  ): void {
+    seq = writer.writeKeyedSequence(
+      Serialization.SerializableMeta<K>(),
+      Serialization.SerializableMeta<V>(),
+      Some(this.size()),
+    );
+    for (k => v in this) {
+      seq.writeItem(k, v)
+    };
+    seq.end()
+  }
+}
+
+module Serialization;
+
+class SerializableMeta<T: Serializable>()
+  extends MetaClass<T>
+  uses Serializer<T> {
+  fun description(): String {
+    typeName<T>()
+  }
+
+  fun serialize(value: T, writer: mutable Writer): void {
+    value.serializeTo(writer)
+  }
+
+  fun deserialize(_reader: mutable Reader): T {
+    throw NotSupportedError("SerializableMeta.deserialize()")
+  }
+}
+
+module end;
