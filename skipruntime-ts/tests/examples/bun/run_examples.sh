@@ -42,14 +42,11 @@ BG_PIDS=()
 
 cleanup() {
     if [ ${#BG_PIDS[@]} -gt 0 ]; then
-        kill "${BG_PIDS[@]}" 2>/dev/null
-        wait "${BG_PIDS[@]}" 2>/dev/null
+        kill "${BG_PIDS[@]}" 2>/dev/null || true
+        wait "${BG_PIDS[@]}" 2>/dev/null || true
     fi
     BG_PIDS=()
 }
-
-# Cleanup if Ctrl+C or abnormal exit
-trap cleanup EXIT INT TERM
 
 # Poll a local TCP port until it accepts a connection, returns 1 if the port is not up within the timeout.
 wait_for_port() {
@@ -129,16 +126,128 @@ run_one_example() {
     return $fail
 }
 
+# Run one example inside an isolated subshell so concurrent lanes keep
+# separate BG_PIDS arrays and EXIT traps, buffering logs for clean output.
+run_example_isolated() {
+    local name="$1"
+    local log_file="$LOG_DIR/${name}.log"
+    (
+        BG_PIDS=()
+        trap cleanup EXIT INT TERM
+        run_one_example "$name"
+    ) >"$log_file" 2>&1
+}
+
+has_example() {
+    local target="$1"
+    local ex
+    for ex in "${EXAMPLES[@]}"; do
+        if [ "$ex" = "$target" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 if [ $# -eq 0 ]; then
     EXAMPLES=("${ALL_EXAMPLES[@]}")
 else
     EXAMPLES=("$@")
 fi
 
+LOG_DIR="$(mktemp -d)"
+LANE_PIDS=()
+
+# shellcheck disable=SC2317,SC2329 # invoked via trap
+cleanup_lanes() {
+    if [ ${#LANE_PIDS[@]} -gt 0 ]; then
+        kill "${LANE_PIDS[@]}" 2>/dev/null || true
+        wait "${LANE_PIDS[@]}" 2>/dev/null || true
+    fi
+    rm -rf "$LOG_DIR"
+}
+
+trap cleanup_lanes EXIT INT TERM
+
+# Partition known examples into three disjoint port/resource lanes:
+#   Lane 8080 (ports 8080-8082, ./db.sqlite): database -> groups (serialized)
+#   Lane 3587 (ports 3587-3591):              departures (3590-3591) & sum (3587-3588)
+#                                             in parallel -> remote (3587-3590)
+#   Lane 9998 (ports 9998-9999):              sheet
+# Any other example runs serially afterwards so it is never skipped and never
+# races on an undocumented port.
+(
+    trap - EXIT INT TERM
+    lane_fail=0
+    if has_example database; then
+        run_example_isolated database || lane_fail=1
+    fi
+    if has_example groups; then
+        run_example_isolated groups || lane_fail=1
+    fi
+    exit "$lane_fail"
+) &
+LANE_PIDS+=($!)
+
+(
+    trap - EXIT INT TERM
+    lane_fail=0
+    sub_pids=()
+    # shellcheck disable=SC2317,SC2329 # invoked via trap
+    cleanup_lane2() {
+        if [ ${#sub_pids[@]} -gt 0 ]; then
+            kill "${sub_pids[@]}" 2>/dev/null || true
+            wait "${sub_pids[@]}" 2>/dev/null || true
+        fi
+    }
+    trap cleanup_lane2 INT TERM
+    if has_example departures; then
+        run_example_isolated departures &
+        sub_pids+=($!)
+    fi
+    if has_example sum; then
+        run_example_isolated sum &
+        sub_pids+=($!)
+    fi
+    for pid in "${sub_pids[@]}"; do
+        wait "$pid" || lane_fail=1
+    done
+    sub_pids=()
+    if has_example remote; then
+        run_example_isolated remote || lane_fail=1
+    fi
+    exit "$lane_fail"
+) &
+LANE_PIDS+=($!)
+
+(
+    trap - EXIT INT TERM
+    lane_fail=0
+    if has_example sheet; then
+        run_example_isolated sheet || lane_fail=1
+    fi
+    exit "$lane_fail"
+) &
+LANE_PIDS+=($!)
+
 GLOBAL_FAIL=0
+for pid in "${LANE_PIDS[@]}"; do
+    wait "$pid" || GLOBAL_FAIL=1
+done
+LANE_PIDS=()
+
 for example in "${EXAMPLES[@]}"; do
-    if ! run_one_example "$example"; then
-        GLOBAL_FAIL=1
+    case "$example" in
+        database|departures|groups|remote|sheet|sum) ;;
+        *)
+            run_example_isolated "$example" || GLOBAL_FAIL=1
+            ;;
+    esac
+done
+
+for example in "${EXAMPLES[@]}"; do
+    if [ -f "$LOG_DIR/${example}.log" ]; then
+        cat "$LOG_DIR/${example}.log"
     fi
 done
 
