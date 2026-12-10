@@ -950,6 +950,7 @@ mutable class FunEmitter(
     kLimit: Int,
   ): void {
     chunk = -1;
+    chunkHasRefs = false;
     size = 0;
     count = 0;
     flush = () -> {
@@ -960,6 +961,30 @@ mutable class FunEmitter(
         !count = 0
       }
     };
+    addPiece = (id: Int, rawBytes: Int, hasRefs: Bool) -> {
+      // Under `--gc`, every heap object must be at least SK_GC_MIN_ALLOC (24)
+      // bytes and only same-kind (both SCAN or both NOSCAN) allocations share
+      // a bump cursor / 64 KiB block.
+      n = if (this.localGC) max(24, rawBytes) else rawBytes;
+      if (n >= kLimit) {
+        flush()
+      } else {
+        if (
+          size + n >= kLimit ||
+          (this.localGC && chunk >= 0 && hasRefs != chunkHasRefs)
+        ) {
+          flush()
+        };
+        if (chunk < 0) {
+          !chunk = id;
+          !chunkHasRefs = hasRefs
+        } else {
+          this.allocChunkPiece.set(id, (chunk, size))
+        };
+        !size = size + n;
+        !count = count + 1
+      }
+    };
     cur: ?IR.Block = Some(start);
     while (cur is Some _) {
       b = cur.fromSome();
@@ -968,6 +993,7 @@ mutable class FunEmitter(
         instr match {
         | IR.GcNote _
         | IR.GcCollect _
+        | IR.With _
         | IR.Yield _ ->
           flush()
         | IR.GetConst(_, _, name, _) ->
@@ -989,35 +1015,23 @@ mutable class FunEmitter(
         | IR.NewObject(r, ty, _, false) ->
           l = this.layout(ty.cls);
           if (!l.slots.isEmpty()) {
-            n = L.roundUp(this.objHeaderSize() + l.byteSize, this.ptrSize);
-            if (n < kLimit) {
-              if (size + n >= kLimit) flush();
-              if (chunk < 0) {
-                !chunk = r.id
-              } else {
-                this.allocChunkPiece.set(r.id, (chunk, size))
-              };
-              !size = size + n;
-              !count = count + 1
-            }
+            addPiece(
+              r.id,
+              L.roundUp(this.objHeaderSize() + l.byteSize, this.ptrSize),
+              l.hasRefs(),
+            )
           }
         | IR.NewArray(r, ty, _, elemCount) ->
           l = this.layout(ty.cls);
           if (elemCount > 0) {
-            n = L.roundUp(
-              this.arrayHeaderSize() + elemCount * l.byteSize,
-              this.ptrSize,
-            );
-            if (n < kLimit) {
-              if (size + n >= kLimit) flush();
-              if (chunk < 0) {
-                !chunk = r.id
-              } else {
-                this.allocChunkPiece.set(r.id, (chunk, size))
-              };
-              !size = size + n;
-              !count = count + 1
-            }
+            addPiece(
+              r.id,
+              L.roundUp(
+                this.arrayHeaderSize() + elemCount * l.byteSize,
+                this.ptrSize,
+              ),
+              l.hasRefs(),
+            )
           }
         | _ -> void
         }
@@ -1046,26 +1060,32 @@ mutable class FunEmitter(
     bytes: Int,
     hasRefs: Bool = true,
   ): void {
-    if (this.localGC) {
-      fn = if (hasRefs) {
-        "@SKIP_gc_alloc_scan_inl"
-      } else {
-        "@SKIP_gc_alloc_noscan_inl"
-      };
-      this.line(`${mem} = call ptr ${fn}(${this.ptrIntTy()} ${bytes})`);
-      return void
-    };
     this.allocChunkPiece.maybeGet(valueId) match {
     | Some((chunkId, offset)) ->
       base = this.allocChunkReg[chunkId];
       this.line(
         `${mem} = getelementptr inbounds i8, ptr ${base}, i64 ${offset}`,
-      )
+      );
+      if (this.localGC && !this.isWasm) {
+        setBitFn = if (hasRefs) {
+          "@SKIP_gc_set_alloc_bit_scan_inl"
+        } else {
+          "@SKIP_gc_set_alloc_bit_noscan_inl"
+        };
+        this.line(`call void ${setBitFn}(ptr ${mem})`)
+      }
     | None() ->
       total = this.allocChunkSize.maybeGet(valueId).default(bytes);
-      this.line(
-        `${mem} = call ptr @SKIP_Obstack_alloc(${this.ptrIntTy()} ${total})`,
-      );
+      allocFn = if (this.localGC) {
+        if (hasRefs) {
+          "@SKIP_gc_alloc_scan_inl"
+        } else {
+          "@SKIP_gc_alloc_noscan_inl"
+        }
+      } else {
+        "@SKIP_Obstack_alloc"
+      };
+      this.line(`${mem} = call ptr ${allocFn}(${this.ptrIntTy()} ${total})`);
       if (this.allocChunkSize.containsKey(valueId)) {
         this.allocChunkReg.set(valueId, mem)
       }
@@ -3489,9 +3509,7 @@ mutable class FunEmitter(
           }
         }
       };
-      if (!this.localGC) {
-        this.planAllocCoalescing()
-      };
+      this.planAllocCoalescing();
       this.planTypeSwitchCoalescing();
       liveBlocks: ?UnorderedSet<Int> = None();
       if (hasTco) {
