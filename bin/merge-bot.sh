@@ -730,8 +730,9 @@ ui_stop_bot() { # stops the running bot cleanly via SIGTERM; returns 0 if stoppe
 
 board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/work/log
     resolve_repo
-    local now lockdir pid alive cur_act cur_raw cur_ts cur_elapsed_s owner skip_json prs inflight ipr scan dec dash works w head branch dirty logj
+    local now now_local lockdir pid alive cur_act cur_raw cur_ts cur_elapsed_s owner skip_json prs inflight ipr scan dec dash works w head branch dirty logj
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    now_local=$(date +%H:%M:%S)
     alive="not running (no lock)"
     cur_act=""
     cur_elapsed_s="null"
@@ -796,9 +797,9 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
             | perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\e\][^\a\e]*(?:\a|\e\\)//g; s/^.*\r//; s/\t/  /g; s/[\x00-\x08\x0b-\x1f\x7f]//g' \
             | jq -R . | jq -s .)
     fi
-    jq -n --arg now "$now" --arg repo "$REPO" --arg alive "$alive" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
+    jq -n --arg now "$now" --arg now_local "$now_local" --arg repo "$REPO" --arg alive "$alive" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" --argjson log_age "$log_age_s" \
-        '{now:$now, repo:$repo, alive:$alive, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age}'
+        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age}'
 }
 
 cmd_board() {
@@ -1185,7 +1186,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     # render: assemble full frame into one buffer for flicker-free redraw
     local out i footer
     footer=" ↑/↓:sel · s:start/stop · l:enqueue · u:unauto · o:open · R:retry-red · L:log · ?:help · q:quit (${interval}s) "
-    printf -v out '\033[H%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now // ""' <<<"$d")  [$bot_badge]  v$ver " '┐' "$W")${C_RESET}"
+    printf -v out '\033[H%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now_local // .now // ""' <<<"$d")  [$bot_badge]  v$ver " '┐' "$W")${C_RESET}"
     for i in "${!frame[@]}"; do
         [ "$i" -ge "$body_h" ] && break
         out+="${frame[$i]}"$'\n'
@@ -1444,7 +1445,10 @@ cmd_ui() { # [--start] [interval]
             skip_fetch=1
             continue
         fi
-        [ -n "$UI_KEY" ] || continue
+        if [ -z "$UI_KEY" ]; then
+            UI_MSG=""
+            continue
+        fi
         rc=0
         tui_dispatch_key "$UI_KEY" || rc=$?
         case "$rc" in
@@ -3224,9 +3228,9 @@ EOF
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
     check "tui_draw: hides IN-FLIGHT WORKTREES when empty" "0" "$(grep -c 'IN-FLIGHT WORKTREES' <<<"$td_out")"
     local td_wt_out
-    td_wt_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[{"name":"pr-42","head":"abc1234","branch":"feat","dirty":"no"}],"log":[]}' 5 </dev/null)
-    check "tui_draw: shows IN-FLIGHT WORKTREES when non-empty" "1/1" \
-        "$(grep -c 'IN-FLIGHT WORKTREES' <<<"$td_wt_out")/$(grep -c 'pr-42  head=abc1234' <<<"$td_wt_out")"
+    td_wt_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","now_local":"14:32:05","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[{"name":"pr-42","head":"abc1234","branch":"feat","dirty":"no"}],"log":[]}' 5 </dev/null)
+    check "tui_draw: shows local clock in header and IN-FLIGHT WORKTREES when non-empty" "1/1/1" \
+        "$(grep -c '14:32:05' <<<"$td_wt_out")/$(grep -c 'IN-FLIGHT WORKTREES' <<<"$td_wt_out")/$(grep -c 'pr-42  head=abc1234' <<<"$td_wt_out")"
     local td_inf td_inf_out
     td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","current_action":"waiting for CI & merge on PR #2066","current_action_elapsed_s":372,"state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"count":2,"next":{"action":"rebase","pr":2055,"est":120}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"},{"number":2068,"mergeStateStatus":"BLOCKED","checksDone":3,"checksTotal":5,"title":"second racer"}],"dash":[{"number":2066,"bucket":"ci-running","est":900,"mss":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"}],"work":[],"log":[]}'
     td_inf_out=$(COLUMNS=120 LINES=24 tui_draw "$td_inf" 5 </dev/null)
