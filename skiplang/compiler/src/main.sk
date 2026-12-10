@@ -240,12 +240,11 @@ fun main(): void {
   };
 
   isInit = results.maybeGetString("init").isSome();
+  isData = results.maybeGetString("data").isSome();
   oneShot = results.getBool("one-shot") && !results.getBool("check");
   if (
     oneShot &&
-    (isInit ||
-      results.maybeGetString("data").isSome() ||
-      results.maybeGetString("batch").isSome())
+    (isInit || isData || results.maybeGetString("batch").isSome())
   ) {
     print_error(
       "--one-shot cannot be combined with --init, --data or --batch\n",
@@ -267,7 +266,7 @@ fun main(): void {
   };
   cacheMetadata =
     Environ.varOpt("SKC_ARCHIVE_METADATA_CACHE").isSome() &&
-    (isInit || results.maybeGetString("data").isSome());
+    (isInit || isData);
   config = runCompilerPhase("frontend/config_and_archives", () -> {
     if (cacheMetadata) {
       if (isInit || !SKStore.gHasContext()) {
@@ -307,12 +306,16 @@ fun main(): void {
     batchManifest match {
     | Some(manifest) ->
       ReactivePipeline.runBatch(config, debugSKStore, manifest)
-    | None() -> ReactivePipeline.run(config, debugSKStore)
+    | None() ->
+      ReactivePipeline.run(config, debugSKStore){compactState => isData}
     };
     return void
   };
   if (batchManifest.isNone()) {
-    runCompilerPipeline(config, debugSKStore)
+    runCompilerPipeline(config, debugSKStore);
+    if (isData) {
+      ReactivePipeline.compactStateDb()
+    }
   } else {
     SKStore.runWithGc(
       SKStore.Context::create{},

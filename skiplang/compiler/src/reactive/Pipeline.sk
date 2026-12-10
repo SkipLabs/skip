@@ -777,10 +777,33 @@ fun needsBackend(context: mutable SKStore.Context): Bool {
   }
 }
 
+const kDefaultCompactThreshold: Float = 0.75;
+
+fun compactThreshold(): Float {
+  Environ.varOpt("SKC_COMPACT_THRESHOLD").flatMap(s ->
+    s.trim().toFloatOption()
+  ) match {
+  | Some(t) if (!t.isNaN()) -> t
+  | _ -> kDefaultCompactThreshold
+  }
+}
+
+fun compactStateDb(): void {
+  threshold = compactThreshold();
+  if (threshold > 0.0) {
+    _ = SKStore.Context::compactPersistentHeap(threshold)
+  }
+}
+
 // Runs the pipeline in the global context, as runCompilerPipeline: each step
 // is committed (and persisted with --init/--data) before the next, so the
 // heap only holds the persisted context and the current step's allocations.
-fun run(config: Config.Config, debugStore: Bool): void {
+fun run(
+  config: Config.Config,
+  debugStore: Bool,
+){
+  compactState: Bool = false,
+}: void {
   ensureCompatibleLLVMVersion();
   start = Time.time_ns();
   SKStore.runPipeline(
@@ -837,6 +860,9 @@ fun run(config: Config.Config, debugStore: Bool): void {
       skipExit(2)
     },
   );
+  if (compactState) {
+    compactStateDb()
+  };
   if (Environ.varOpt("SKC_STATE_BREAKDOWN").isSome()) {
     SKStore.withContext(context -> context.dumpPersistentBreakdown())
   }

@@ -1392,6 +1392,89 @@ class ReactiveIncrementalTests(unittest.TestCase):
         self.build(files, flags, env_extra=env_extra)
         self.assertEqual(self.run_binary(), "ok:93")
 
+    def test_statedb_compaction_on_incremental_data_runs(self):
+        # Repeated incremental --data builds with churn across a large module
+        # followed by compaction must reclaim fragmented 64 KiB persistent
+        # segments and keep state.db healthy for further incremental edits.
+        def make_churn_module(round_idx, count):
+            lines = [f"class Churn{round_idx}(v: Int)"]
+            for i in range(count):
+                lines.append(
+                    f"fun helper_{round_idx}_{i}(x: Int): Int {{ x + {i + round_idx} }}"
+                )
+            terms = " + ".join(
+                f"helper_{round_idx}_{i}(1)" for i in range(min(count, 20))
+            )
+            lines.append(f"fun churnTotal(): Int {{ {terms} }}")
+            return "\n".join(lines) + "\n"
+
+        def parse_breakdown(stderr, prefix):
+            pattern = re.compile(rf"^{re.escape(prefix)}\s+(.*)$", re.MULTILINE)
+            match = pattern.search(stderr)
+            self.assertIsNotNone(match, f"missing {prefix} in:\n{stderr}")
+            out = {}
+            for tok in match.group(1).split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    if v.isdigit():
+                        out[k] = int(v)
+            return out
+
+        main = self.write(
+            "main.sk",
+            (
+                "untracked fun main(): void {\n"
+                "  print_raw(churnTotal().toString())\n"
+                "}\n"
+            ),
+        )
+        churn = self.write("churn.sk", make_churn_module(0, 120))
+        files = [churn, main]
+
+        # Cold --init build.
+        self.build(files, ["-O0"])
+        expected0 = sum(1 + i for i in range(20))
+        self.assertEqual(self.run_binary(), str(expected0))
+
+        # Several incremental --data edits with compaction disabled first to
+        # build up partial-segment churn, verifying SKC_COMPACT_THRESHOLD=0
+        # stays valid.
+        for r in range(1, 4):
+            self.write("churn.sk", make_churn_module(r, 120 if r < 3 else 20))
+            self.build(
+                files,
+                ["-O0"],
+                env_extra={"SKC_COMPACT_THRESHOLD": "0"},
+            )
+            expected = sum(1 + i + r for i in range(20))
+            self.assertEqual(self.run_binary(), str(expected))
+
+        # Now run an incremental --data build with forced compaction
+        # (SKC_COMPACT_THRESHOLD=1.0) and inspect the persistent heap stats.
+        self.write("churn.sk", make_churn_module(4, 20))
+        res_compact = self.build(
+            files,
+            ["-O0"],
+            env_extra={
+                "SKC_COMPACT_THRESHOLD": "1.0",
+                "SKC_STATE_BREAKDOWN": "1",
+            },
+        )
+        expected4 = sum(1 + i + 4 for i in range(20))
+        self.assertEqual(self.run_binary(), str(expected4))
+
+        heap_stats = parse_breakdown(res_compact.stderr, "##BREAKDOWN_HEAP##")
+        self.assertGreater(heap_stats["free_segs"], 0, res_compact.stderr)
+        self.assertGreater(heap_stats["punched"], 0, res_compact.stderr)
+
+        # Follow up with normal default-threshold (0.75) incremental --data
+        # edits to verify compacted state.db remains fully intact and reusable.
+        for r in range(5, 8):
+            self.write("churn.sk", make_churn_module(r, 25))
+            self.build(files, ["-O0"])
+            expected = sum(1 + i + r for i in range(20))
+            self.assertEqual(self.run_binary(), str(expected))
+
 
 if __name__ == "__main__":
     unittest.main()
