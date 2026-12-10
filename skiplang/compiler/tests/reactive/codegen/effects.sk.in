@@ -66,6 +66,49 @@ fun runAll(ops: Array<Op>, x: Int): Int {
   ops.foldl((acc, op) -> op.run(acc), x)
 }
 
+// Inside a @gc region, calls to nounwind functions stay plain `call` (no
+// unwind edge), while calls to throwing functions emit `invoke ... unwind`.
+@gc
+@no_inline
+fun gcCallsPure(x: Int): Int {
+  pure(x) + 1
+}
+
+@gc
+@no_inline
+fun gcCallsThrowing(x: Int): Int {
+  if (x < 0) fail("gc:" + x.toString()) else pure(x)
+}
+
+@no_inline
+fun checkedDeadTail(x: Int): Int {
+  if (x < 0) {
+    _ = fail(`dead ${x}`);
+    print_raw("never printed\n")
+  };
+  x + 1
+}
+
+// Virtual calls where all implementations are nounwind: selector is nounwind.
+base class PureOp {
+  fun apply(x: Int): Int;
+}
+class AddOne() extends PureOp {
+  fun apply(x: Int): Int {
+    x + 1
+  }
+}
+class MulTwo() extends PureOp {
+  fun apply(x: Int): Int {
+    x * 2
+  }
+}
+
+@no_inline
+fun runPureOp(op: PureOp, x: Int): Int {
+  op.apply(x)
+}
+
 fun main(): void {
   a = try {
     pure(4)
@@ -92,5 +135,15 @@ fun main(): void {
   | e -> print_raw(e.getMessage() + "\n");
     0
   };
-  print_raw(`${b} ${c} ${d}\n`)
+  g1 = gcCallsPure(3);
+  g2 = try {
+    gcCallsThrowing(-2)
+  } catch {
+  | _ -> 9
+  };
+  p1 = runPureOp(AddOne(), 5);
+  p2 = runPureOp(MulTwo(), 5);
+  print_raw(
+    `${b} ${c} ${d} ${g1} ${g2} ${checkedDeadTail(6)} ${p1} ${p2}\n`,
+  )
 }

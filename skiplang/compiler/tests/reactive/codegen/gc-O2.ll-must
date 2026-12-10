@@ -1,0 +1,18 @@
+# GC safepoint, @gc region scope, @no_gc suppression, exception root, and
+# generational write-barrier invariants (src/reactive/GC.sk, Emit.sk).
+in sk.oneRoot: = 1 call void @SKIP_gc_collect\(\)
+in sk.twoRoots: = 1 call void @SKIP_gc_collect\(\)
+in sk.shift: = 1 call void @SKIP_gc_collect\(\)
+in sk.withGc: = 1 call ptr @SKIP_gc_region_enter\(\)
+in sk.withGc: = 1 call ptr @SKIP_gc_region_exit_ptr\(
+in sk.withGc: = 1 call void @SKIP_gc_region_unwind\(
+in sk.withGcVoid: = 1 call ptr @SKIP_gc_region_enter\(\)
+in sk.withGcVoid: = 1 call void @SKIP_gc_region_exit_void\(
+in sk.withGcPair: = 1 call ptr @SKIP_gc_region_enter\(\)
+in sk.withGcPair: = 1 call void @SKIP_gc_region_exit_ptrs\(
+in sk.noGc: = 0 @SKIP_gc_region_enter
+in sk.noGc: = 0 @SKIP_gc_collect
+in sk.throwing: = 1 call void @SKIP_gc_set_exn_root\(
+in sk.throwing: = 1 call void @SKIP_throw\(
+in sk.writeBarrierRef: = 1 call void @SKIP_gc_write_barrier_inl\(
+in sk.writeBarrierScalar: = 0 @SKIP_gc_write_barrier

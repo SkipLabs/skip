@@ -10,6 +10,34 @@ class TooBig(n: Int) extends Exception {
   }
 }
 
+mutable class RefBox(mutable s: String)
+mutable class ScalarBox(mutable n: Int)
+
+@no_inline
+fun writeBarrierRef(b: mutable RefBox, s: String): String {
+  b.!s = s;
+  b.s
+}
+
+@no_inline
+fun writeBarrierScalar(b: mutable ScalarBox, n: Int): Int {
+  b.!n = n;
+  b.n
+}
+
+@gc
+@no_inline
+fun withGcVoid(n: Int): void {
+  _ = "tmp-" + n.toString();
+  void
+}
+
+@gc
+@no_inline
+fun withGcPair(n: Int): (String, String) {
+  ("a" + n.toString(), "b" + n.toString())
+}
+
 
 @no_inline
 fun oneRoot(n: Int): String {
@@ -93,5 +121,12 @@ fun main(): void {
     localGC();
     s
   };
-  print_raw(f(2) + "\n")
+  print_raw(f(2) + "\n");
+  rb = mutable RefBox("init");
+  sb = mutable ScalarBox(0);
+  withGcVoid(5);
+  (ga, gb) = withGcPair(6);
+  print_raw(
+    `${writeBarrierRef(rb, "updated")}:${writeBarrierScalar(sb, 9)}:${ga}:${gb}\n`,
+  )
 }

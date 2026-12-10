@@ -59,11 +59,36 @@ fun bumpTwice(c: mutable Counter): Int {
   bump(c) * 10 + bump(c)
 }
 
-fun main(): void {
+// Untracked function: both calls must be kept.
+untracked @no_inline
+fun untrackedRead(x: Int): Int {
+  x + 1
+}
+
+untracked @no_inline
+fun untrackedTwice(x: Int): Int {
+  untrackedRead(x) + untrackedRead(x)
+}
+
+// Constant arguments compared by value: CSE'd to one call.
+@no_inline
+fun constArgTwice(): Int {
+  checkedSquare(5) + checkedSquare(5)
+}
+
+// Dominated duplicate GetConst of a non-trivial global constant: reused.
+const kCseTable: Array<Int> = Array[10, 20, 30];
+
+@no_inline
+fun constTableTwice(): Int {
+  kCseTable[0] + kCseTable[2]
+}
+
+untracked fun main(): void {
   n = noisyTwice(4);
   print_raw(
     `${twice(3)} ${n} ${bumpTwice(mutable Counter(0))} ${branch(3)} ${sides(
       3,
-    )} ${sides(1)}\n`,
+    )} ${sides(1)} ${untrackedTwice(7)} ${constArgTwice()} ${constTableTwice()}\n`,
   )
 }
