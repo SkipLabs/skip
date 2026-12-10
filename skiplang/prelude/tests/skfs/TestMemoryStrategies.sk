@@ -643,4 +643,577 @@ fun testTransientCrossClassSourceHandoffAndChangesAfter(): void {
   T.expectEq(midM2O.size(ctx), 1);
 }
 
+@test
+fun testOneShotContextAndWriteAfterReadGuardrail(): void {
+  ctx = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  T.expectTrue(ctx.isOneShot());
+
+  // 1. EagerDir + LazyDir + FixpointDir + BoolFixpointDir work with zero deps.
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  lazyDir = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/os_lazy/"),
+    (_c, _self, k) ~> Array[SKStore.IntFile(k.value + 5)],
+  );
+  mid = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/os_mid/"),
+    (c, w, k, vs) ~>
+      w.set(k, SKStore.IntFile(vs.first.value + lazyDir.get(c, k).value))
+    ,
+  );
+  fp = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    inDir,
+    SKStore.DirName::create("/os_fp/"),
+    (k, _vs) ~> Array[k],
+    (_c, k) ~> {
+      edges = if (k.value < 3) Array[SKStore.IID(k.value + 1)] else Array[];
+      SKStore.FixpointStep(Array[SKStore.IntFile(k.value * 10)], edges)
+    },
+  );
+  boolFp = SKStore.FixpointDir::createBool(
+    SKStore.IID::keyType,
+    ctx,
+    fp,
+    SKStore.DirName::create("/os_bfp/"),
+    (_c, k, isTrue) ~> {
+      if (k.value == 3) true else isTrue(SKStore.IID(k.value + 1))
+    },
+  );
+  ctx.update();
+
+  T.expectEq(mid.get(ctx, SKStore.IID(1)).value, 16);
+  T.expectEq(fp.get(ctx, SKStore.IID(3)).value, 30);
+  T.expectEq(boolFp.get(ctx, SKStore.IID(1)).value, 1);
+  T.expectFalse(ctx.hasAnyReaders());
+
+  // 2. Dropping completed upstream dirs removes them without re-dirtying mid,
+  //    and subsequent reads of released dirs fail fast.
+  ctx.dropDir(inDir.dirName);
+  ctx.dropDir(lazyDir.dirName);
+  T.expectTrue(ctx.unsafeMaybeGetDir(inDir.dirName).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetDir(lazyDir.dirName).isNone());
+  T.expectThrow(() -> _ = ctx.getDir(inDir.dirName));
+  T.expectThrow(() -> _ = ctx.maybeGetDir(inDir.dirName));
+  T.expectThrow(() -> _ = ctx.unsafeGetDir(lazyDir.dirName));
+  T.expectThrow(() -> _ = inDir.get(ctx, SKStore.IID(1)));
+  T.expectTrue(ctx.getDirNames().contains(mid.dirName));
+  T.expectFalse(ctx.getDirNames().contains(inDir.dirName));
+  ctx.update();
+  T.expectEq(mid.get(ctx, SKStore.IID(1)).value, 16);
+
+  // Recreating a removed dir in one-shot mode clears both released-dir and
+  // read-dir tracking so subsequent writes succeed cleanly.
+  ctxRec = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  recSrc = ctxRec.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_rec/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  _recOut = recSrc.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxRec,
+    SKStore.DirName::create("/os_rec_out/"),
+    (c, w, k, _vs) ~> w.set(k, recSrc.get(c, k)),
+  );
+  ctxRec.update();
+  ctxRec.removeDir(recSrc.dirName);
+  T.expectThrow(() -> _ = ctxRec.maybeGetEagerDir(recSrc.dirName));
+  recSrc2 = ctxRec.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_rec/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(2))],
+  );
+  recSrc2.writeArray(ctxRec, SKStore.IID(1), Array[SKStore.IntFile(3)]);
+  T.expectEq(recSrc2.get(ctxRec, SKStore.IID(1)).value, 3);
+
+  // 3. Guardrail: writing to a directory after an arrow read it must throw,
+  //    including ParallelMapper worker context reads and explicit dep APIs.
+  ctx2 = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  side = ctx2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_side/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  src = ctx2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  _out = src.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx2,
+    SKStore.DirName::create("/os_out/"),
+    (c, w, k, _vs) ~> w.set(k, side.get(c, k)),
+  );
+  ctx2.update();
+  T.expectThrow(() -> {
+    side.writeArray(ctx2, SKStore.IID(1), Array[SKStore.IntFile(2)]);
+  });
+
+  // ParallelMapper worker context read + explicit updateNewDeps/deferNewDeps.
+  ctxPar = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  pSideCtx = ctxPar.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_par_side_ctx/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(11))],
+  );
+  pSideReq = ctxPar.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_par_side_req/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(22))],
+  );
+  pSrc = ctxPar.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_par_src/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(1)),
+      (SKStore.IID(2), SKStore.IntFile(2)),
+    ],
+  );
+  pOut = pSrc.parallelMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxPar,
+    SKStore.DirName::create("/os_par_out/"),
+    (reader, writer, k, vs) ~> {
+      wctx = reader.readContext();
+      a = pSideCtx.get(wctx, SKStore.IID(1)).value;
+      reader.recordContext(wctx);
+      b = reader.getArray(pSideReq, SKStore.IID(1))[0].value;
+      writer.set(k, SKStore.IntFile(vs[0].value + a + b))
+    },
+    None(),
+    2,
+  );
+  ctxPar.update();
+  T.expectEq(pOut.get(ctxPar, SKStore.IID(1)).value, 34);
+  T.expectThrow(() -> {
+    pSideCtx.writeArray(ctxPar, SKStore.IID(1), Array[SKStore.IntFile(99)])
+  });
+  T.expectThrow(() -> {
+    pSideReq.writeArray(ctxPar, SKStore.IID(1), Array[SKStore.IntFile(99)])
+  });
+
+  pExplicit1 = ctxPar.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_exp1/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  pExplicit2 = ctxPar.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_exp2/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(2))],
+  );
+  dummyArrow = SKStore.TArrowKey::create{
+    parentName => pSrc.dirName,
+    childName => pOut.dirName,
+    key => SKStore.IID(1),
+  };
+  ctxPar.updateNewDeps(
+    dummyArrow,
+    SortedSet[SKStore.Path::create(pExplicit1.dirName, SKStore.IID(1))],
+  );
+  ctxPar.deferNewDeps(
+    dummyArrow,
+    Array[SKStore.Path::create(pExplicit2.dirName, SKStore.IID(1))],
+  );
+  T.expectThrow(() -> {
+    pExplicit1.writeArray(ctxPar, SKStore.IID(1), Array[SKStore.IntFile(5)])
+  });
+  T.expectThrow(() -> {
+    pExplicit2.writeArray(ctxPar, SKStore.IID(1), Array[SKStore.IntFile(6)])
+  });
+
+  // 4. releaseAfter drops intermediate directories automatically once every
+  //    listed consumer and its upstream producers drain inside update().
+  ctx3 = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  sIn = ctx3.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ra_in/"),
+  );
+  sMid = sIn.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx3,
+    SKStore.DirName::create("/ra_mid/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+  );
+  sOut1 = sMid.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx3,
+    SKStore.DirName::create("/ra_out1/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 1)),
+  );
+  sOut2 = sMid.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx3,
+    SKStore.DirName::create("/ra_out2/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 2)),
+  );
+  ctx3.releaseAfter(sIn.dirName, Array[sMid.dirName]);
+  ctx3.releaseAfter(sMid.dirName, Array[sOut1.dirName, sOut2.dirName]);
+  sIn.writeArray(ctx3, SKStore.IID(1), Array[SKStore.IntFile(20)]);
+  ctx3.update();
+  T.expectEq(sOut1.get(ctx3, SKStore.IID(1)).value, 41);
+  T.expectEq(sOut2.get(ctx3, SKStore.IID(1)).value, 42);
+  T.expectTrue(ctx3.unsafeMaybeGetDir(sIn.dirName).isNone());
+  T.expectTrue(ctx3.unsafeMaybeGetDir(sMid.dirName).isNone());
+
+  // 5. Diamond multi-parent releaseAfter: even when one branch reaches the
+  //    consumer while a sibling upstream branch is still queued/held, the
+  //    target dir must stay alive until both branches drain.
+  ctxDia = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  dRoot = ctxDia.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/dia_root/"),
+  );
+  dTarget = ctxDia.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/dia_target/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(100))],
+  );
+  dP1 = dRoot.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxDia,
+    SKStore.DirName::create("/dia_p1/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 1)),
+  );
+  dP2 = dRoot.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxDia,
+    SKStore.DirName::create("/dia_p2/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 2)),
+  );
+  dConsumer = SKStore.EHandle::multiMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxDia,
+    Array[
+      (
+        dP1,
+        (
+          (c, w, k, vs) ~> {
+            base = dTarget.get(c, SKStore.IID(1)).value;
+            w.set(
+              SKStore.IID(k.value * 10 + 1),
+              SKStore.IntFile(base + vs.first.value),
+            )
+          },
+          None(),
+        ),
+      ),
+      (
+        dP2,
+        (
+          (c, w, k, vs) ~> {
+            base = dTarget.get(c, SKStore.IID(1)).value;
+            w.set(
+              SKStore.IID(k.value * 10 + 2),
+              SKStore.IntFile(base + vs.first.value),
+            )
+          },
+          None(),
+        ),
+      ),
+    ],
+    SKStore.DirName::create("/dia_consumer/"),
+  );
+  ctxDia.releaseAfter(dTarget.dirName, Array[dConsumer.dirName]);
+  dRoot.writeArray(ctxDia, SKStore.IID(1), Array[SKStore.IntFile(5)]);
+  // Drain P1 -> consumer while holding P2 deferred: dTarget MUST stay alive!
+  _ = ctxDia.updateUntilBoundary(
+    _ ~> false,
+    _ ~> false,
+    dir ~> dir != dP2.dirName,
+  );
+  T.expectTrue(ctxDia.unsafeMaybeGetDir(dTarget.dirName).isSome());
+  T.expectEq(dConsumer.get(ctxDia, SKStore.IID(11)).value, 106);
+  // Now drain P2 -> consumer: consumer reads dTarget safely, then dTarget drops.
+  ctxDia.update();
+  T.expectEq(dConsumer.get(ctxDia, SKStore.IID(12)).value, 107);
+  T.expectTrue(ctxDia.unsafeMaybeGetDir(dTarget.dirName).isNone());
+
+  // 6. FixpointDir & BoolFixpointDir repeated update() in one-shot mode must
+  //    trip the clean re-sync invariant (not a missing-key crash on depsName),
+  //    including when BoolFixpointDir produced zero output rows.
+  ctxFp = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  fpRoots = ctxFp.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_fp_roots/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  _fpRe = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxFp,
+    fpRoots,
+    SKStore.DirName::create("/os_fp_re/"),
+    (k, _vs) ~> Array[k],
+    (_c, k) ~> SKStore.FixpointStep(Array[SKStore.IntFile(k.value)], Array[]),
+  );
+  ctxFp.update();
+  fpRoots.writeArray(ctxFp, SKStore.IID(2), Array[SKStore.IntFile(2)]);
+  T.expectThrow(() -> ctxFp.update());
+
+  ctxBfp = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  bfpDom = ctxBfp.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_bfp_dom/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  bfpOut = SKStore.FixpointDir::createBool(
+    SKStore.IID::keyType,
+    ctxBfp,
+    bfpDom,
+    SKStore.DirName::create("/os_bfp_zero/"),
+    (_c, _k, _isTrue) ~> false,
+  );
+  ctxBfp.update();
+  T.expectEq(bfpOut.size(ctxBfp), 0);
+  bfpDom.writeArray(ctxBfp, SKStore.IID(2), Array[SKStore.IntFile(2)]);
+  T.expectThrow(() -> ctxBfp.update());
+
+  // 7. DSTransient / DSTransientHashed are normalized to DSPersisted in
+  //    one-shot mode so values stay readable without dep-backed recompute.
+  ctxTr = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  trIn = ctxTr.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_tr_in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(7))],
+  );
+  trMid = trIn.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxTr,
+    SKStore.DirName::create("/os_tr_mid/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 4)),
+    None(),
+    true,
+    SKStore.DSTransient(),
+  );
+  ctxTr.update();
+  ctxTr.dropDir(trIn.dirName);
+  T.expectEq(trMid.get(ctxTr, SKStore.IID(1)).value, 28);
+
+  // 8. releaseAfter(target, Array[]) with queued arrows waits until target
+  //    drains; releaseAfter with a never-triggered afterDir drops at quiescence.
+  ctxEdge = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  eTarget = ctxEdge.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_ra_empty_target/"),
+  );
+  eChild = eTarget.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxEdge,
+    SKStore.DirName::create("/os_ra_empty_child/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 10)),
+  );
+  eTarget.writeArray(ctxEdge, SKStore.IID(1), Array[SKStore.IntFile(5)]);
+  ctxEdge.releaseAfter(eTarget.dirName, Array[]);
+  // Arrow eTarget -> eChild is still queued, so eTarget must NOT be dropped yet.
+  T.expectTrue(ctxEdge.unsafeMaybeGetDir(eTarget.dirName).isSome());
+  eNeverTrigger = ctxEdge.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_ra_never_trigger/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  eQuiesceTarget = ctxEdge.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_ra_quiesce_target/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(9))],
+  );
+  ctxEdge.releaseAfter(eQuiesceTarget.dirName, Array[eNeverTrigger.dirName]);
+  ctxEdge.update();
+  T.expectEq(eChild.get(ctxEdge, SKStore.IID(1)).value, 15);
+  T.expectTrue(ctxEdge.unsafeMaybeGetDir(eTarget.dirName).isNone());
+  T.expectTrue(ctxEdge.unsafeMaybeGetDir(eQuiesceTarget.dirName).isNone());
+
+  // 9. Empty update() before inputs arrive must NOT prematurely release targets;
+  //    and manual dropDir + recreate must clear stale releaseAfter entries.
+  ctxEmpty = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  empIn = ctxEmpty.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_emp_in/"),
+  );
+  empTarget = ctxEmpty.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_emp_target/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(50))],
+  );
+  empOut = empIn.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxEmpty,
+    SKStore.DirName::create("/os_emp_out/"),
+    (c, w, k, vs) ~>
+      w.set(
+        k,
+        SKStore.IntFile(
+          vs.first.value + empTarget.get(c, SKStore.IID(1)).value,
+        ),
+      )
+    ,
+  );
+  ctxEmpty.releaseAfter(empTarget.dirName, Array[empOut.dirName]);
+  // Empty update before empIn has data must keep empTarget alive.
+  ctxEmpty.update();
+  T.expectTrue(ctxEmpty.unsafeMaybeGetDir(empTarget.dirName).isSome());
+  empIn.writeArray(ctxEmpty, SKStore.IID(1), Array[SKStore.IntFile(7)]);
+  ctxEmpty.update();
+  T.expectEq(empOut.get(ctxEmpty, SKStore.IID(1)).value, 57);
+  T.expectTrue(ctxEmpty.unsafeMaybeGetDir(empTarget.dirName).isNone());
+
+  ctxStale = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  stIn = ctxStale.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_st_in/"),
+  );
+  stTarget = ctxStale.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_st_target/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  stOut = stIn.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxStale,
+    SKStore.DirName::create("/os_st_out/"),
+    (_c, w, k, vs) ~> w.set(k, vs.first),
+  );
+  ctxStale.releaseAfter(stTarget.dirName, Array[stOut.dirName]);
+  ctxStale.dropDir(stTarget.dirName);
+  // Recreate stTarget under the same name; completing stOut must NOT drop it.
+  stTarget2 = ctxStale.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/os_st_target/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(2))],
+  );
+  stIn.writeArray(ctxStale, SKStore.IID(1), Array[SKStore.IntFile(9)]);
+  ctxStale.update();
+  T.expectEq(stTarget2.get(ctxStale, SKStore.IID(1)).value, 2);
+
+  SKStore.runPipeline(
+    SKStore.Context::create{
+      memoryStrategy => SKStore.MSEphemeral(),
+      oneShot => true,
+    },
+    "TEST_ONESHOT_STEP",
+    Array[
+      c ~> {
+        d = c.mkdir(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          SKStore.DirName::create("/rp_in/"),
+          Array[(SKStore.IID(1), SKStore.IntFile(7))],
+        );
+        _ = d.map(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          c,
+          SKStore.DirName::create("/rp_out/"),
+          (_ctx, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+        );
+        true
+      },
+      c ~> {
+        c.update();
+        out = SKStore.EHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          SKStore.DirName::create("/rp_out/"),
+        );
+        T.expectEq(out.get(c, SKStore.IID(1)).value, 21);
+        c.setGlobal("TEST_DONE", SKStore.IntFile(21));
+        true
+      },
+    ],
+    (_, _) ~> void,
+    c ~> {
+      T.expectEq(
+        c.getGlobal("TEST_DONE").map(f -> SKStore.IntFile::type(f).value),
+        Some(21),
+      );
+    },
+  );
+}
+
 module end;

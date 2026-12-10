@@ -1154,6 +1154,26 @@ mutable class Context private {
   /* Invariant: tick is only updated at the end of updateWithStatus */
   private mutable tick: Tick = Tick(1),
   private mutable memoryStrategy: MemoryStrategy = MSPersistent{},
+  private oneShot: Bool = false,
+  private mutable oneShotReadDirs: SortedSet<DirName> = SortedSet[],
+  private mutable oneShotReleasedDirs: SortedSet<DirName> = SortedSet[],
+  private mutable releaseTriggers: SortedMap<
+    DirName,
+    SortedSet<DirName>,
+  > = SortedMap[],
+  private mutable releasePending: SortedMap<
+    DirName,
+    SortedSet<DirName>,
+  > = SortedMap[],
+  private mutable releaseTriggered: SortedSet<DirName> = SortedSet[],
+  private mutable releaseReadyTargets: SortedSet<DirName> = SortedSet[],
+  private mutable releaseUpstream: SortedMap<
+    DirName,
+    SortedSet<DirName>,
+  > = SortedMap[],
+  private mutable queuedChildCounts: SortedMap<DirName, Int> = SortedMap[],
+  private mutable queuedParentCounts: SortedMap<DirName, Int> = SortedMap[],
+  private mutable oneShotLastGcBytes: Int = 0,
   private mutable lazyCapacity: Int = 10,
   private mutable lazyByteBudget: ?Int = None(),
   private mutable lazyCachedBytes: Int = 0,
@@ -1226,6 +1246,7 @@ mutable class Context private {
     blockReaders: Bool = Environ.varOpt("SKSTORE_BLOCK_READERS").isSome(),
     checkReducers: Bool = Environ.varOpt("SKSTORE_CHECK_REDUCERS").isSome(),
     memoryStrategy: MemoryStrategy = MSPersistent{},
+    oneShot: Bool = false,
   }: this {
     static{
       canReuse,
@@ -1233,6 +1254,7 @@ mutable class Context private {
       deps => Deps::empty(compactReaders, canonicalReadPaths, blockReaders),
       checkReducers,
       memoryStrategy,
+      oneShot,
       lazyCapacity => memoryStrategy.defaultLazyCapacity(),
       lazyByteBudget => memoryStrategy.defaultLazyByteBudget(),
     }
@@ -1247,14 +1269,247 @@ mutable class Context private {
     blockReaders: Bool = Environ.varOpt("SKSTORE_BLOCK_READERS").isSome(),
     checkReducers: Bool = Environ.varOpt("SKSTORE_CHECK_REDUCERS").isSome(),
     memoryStrategy: MemoryStrategy = MSPersistent{},
+    oneShot: Bool = false,
   }: mutable this {
     mutable static{
       dependencyMode,
       deps => Deps::empty(compactReaders, canonicalReadPaths, blockReaders),
       checkReducers,
       memoryStrategy,
+      oneShot,
       lazyCapacity => memoryStrategy.defaultLazyCapacity(),
       lazyByteBudget => memoryStrategy.defaultLazyByteBudget(),
+    }
+  }
+
+  readonly fun isOneShot(): Bool {
+    this.oneShot
+  }
+
+  readonly fun getDirNames(): Array<DirName> {
+    out = mutable Vector<DirName>[];
+    for (dir in this.dirs.values()) {
+      out.push(dir.getDirName())
+    };
+    out.toArray()
+  }
+
+  // In one-shot mode, record an implicit upstream dependency so `releaseAfter`
+  // waits for indirect producers (such as `FixpointDir` sink directories)
+  // before releasing upstream intermediates.
+  mutable fun addReleaseUpstream(dirName: DirName, upstreamDir: DirName): void {
+    if (!this.oneShot) return void;
+    this.requireWritable();
+    cur = this.releaseUpstream.maybeGet(dirName).default(SortedSet[]);
+    this.!releaseUpstream = this.releaseUpstream.set(
+      dirName,
+      cur.set(upstreamDir),
+    )
+  }
+
+  // Trigger a local GC in one-shot mode and refresh the high-water mark used
+  // by `releaseAfter` so subsequent trigger-based collections do not stall.
+  mutable fun collectOneShotGC(): void {
+    if (!this.oneShot || !isLocalGCEnabled()) return void;
+    localGC();
+    this.!oneShotLastGcBytes = obstackAllocatedBytes()
+  }
+
+  mutable fun recordOneShotReadDir(dirName: DirName): void {
+    if (this.oneShot && !this.oneShotReadDirs.contains(dirName)) {
+      this.!oneShotReadDirs = this.oneShotReadDirs.set(dirName)
+    }
+  }
+
+  private mutable fun incQueuedArrow(arrow: Arrow): void {
+    if (!this.oneShot) return void;
+    childCount = this.queuedChildCounts.maybeGet(arrow.childName).default(0);
+    this.!queuedChildCounts = this.queuedChildCounts.set(
+      arrow.childName,
+      childCount + 1,
+    );
+    parentCount = this.queuedParentCounts.maybeGet(arrow.parentName).default(0);
+    this.!queuedParentCounts = this.queuedParentCounts.set(
+      arrow.parentName,
+      parentCount + 1,
+    )
+  }
+
+  private mutable fun decQueuedArrow(arrow: Arrow): void {
+    if (!this.oneShot) return void;
+    this.queuedChildCounts.maybeGet(arrow.childName).each(count -> {
+      if (count <= 1) {
+        this.!queuedChildCounts = this.queuedChildCounts.remove(arrow.childName)
+      } else {
+        this.!queuedChildCounts = this.queuedChildCounts.set(
+          arrow.childName,
+          count - 1,
+        )
+      }
+    });
+    this.queuedParentCounts.maybeGet(arrow.parentName).each(count -> {
+      if (count <= 1) {
+        this.!queuedParentCounts = this.queuedParentCounts.remove(
+          arrow.parentName,
+        )
+      } else {
+        this.!queuedParentCounts = this.queuedParentCounts.set(
+          arrow.parentName,
+          count - 1,
+        )
+      }
+    })
+  }
+
+  private mutable fun clearReleaseTarget(targetDir: DirName): void {
+    this.!releaseReadyTargets = this.releaseReadyTargets.remove(targetDir);
+    this.releasePending.maybeGet(targetDir) match {
+    | None() -> void
+    | Some(pending) ->
+      this.!releasePending = this.releasePending.remove(targetDir);
+      for (after in pending) {
+        this.releaseTriggers.maybeGet(after).each(waiting -> {
+          next = waiting.remove(targetDir);
+          if (next.isEmpty()) {
+            this.!releaseTriggers = this.releaseTriggers.remove(after);
+            this.!releaseTriggered = this.releaseTriggered.remove(after)
+          } else {
+            this.!releaseTriggers = this.releaseTriggers.set(after, next)
+          }
+        })
+      }
+    }
+  }
+
+  // In one-shot mode, automatically drop `targetDir` as soon as every
+  // directory in `afterDirs` finishes draining in `updateWithBoundary`.
+  // No-op in persistent/incremental contexts so graph builders can declare
+  // disposable intermediates unconditionally.
+  mutable fun releaseAfter(
+    targetDir: DirName,
+    afterDirs: Array<DirName>,
+  ): void {
+    if (!this.oneShot) return void;
+    this.requireWritable();
+    if (afterDirs.isEmpty()) {
+      this.clearReleaseTarget(targetDir);
+      this.!releaseReadyTargets = this.releaseReadyTargets.set(targetDir);
+      if (this.currentArrow().isNone()) {
+        this.drainReadyReleases()
+      };
+      return void
+    };
+    pending = this.releasePending.maybeGet(targetDir).default(SortedSet[]);
+    for (after in afterDirs) {
+      !pending = pending.set(after);
+      waiting = this.releaseTriggers.maybeGet(after).default(SortedSet[]);
+      this.!releaseTriggers = this.releaseTriggers.set(
+        after,
+        waiting.set(targetDir),
+      )
+    };
+    this.!releasePending = this.releasePending.set(targetDir, pending)
+  }
+
+  private readonly fun hasQueuedUpstream(startDir: DirName): Bool {
+    if (this.queuedChildCounts.isEmpty()) return false;
+    visited = SortedSet[startDir];
+    queue = mutable Vector<DirName>[startDir];
+    qi = 0;
+    while (qi < queue.size()) {
+      cur = queue[qi];
+      !qi = qi + 1;
+      this.unsafeMaybeGetDir(cur) match {
+      | Some(dir @ EagerDir _) ->
+        for (parentName => _ in dir.parents) {
+          if (this.queuedChildCounts.containsKey(parentName)) return true;
+          if (!visited.contains(parentName)) {
+            !visited = visited.set(parentName);
+            queue.push(parentName)
+          }
+        }
+      | _ -> void
+      };
+      this.releaseUpstream.maybeGet(cur) match {
+      | Some(upstreams) ->
+        for (up in upstreams) {
+          if (this.queuedChildCounts.containsKey(up)) return true;
+          if (!visited.contains(up)) {
+            !visited = visited.set(up);
+            queue.push(up)
+          }
+        }
+      | None() -> void
+      }
+    };
+    false
+  }
+
+  private readonly fun canCompleteReleaseDir(dirName: DirName): Bool {
+    !this.queuedChildCounts.containsKey(dirName) &&
+      !this.hasQueuedUpstream(dirName)
+  }
+
+  private readonly fun canDropReleaseTarget(target: DirName): Bool {
+    !this.queuedChildCounts.containsKey(target) &&
+      !this.queuedParentCounts.containsKey(target) &&
+      !this.hasQueuedUpstream(target)
+  }
+
+  private mutable fun drainReadyReleases(): void {
+    if (this.releaseTriggered.isEmpty() && this.releaseReadyTargets.isEmpty()) {
+      return void
+    };
+    if (!this.releaseTriggered.isEmpty()) {
+      completed = mutable Vector<DirName>[];
+      for (dirName in this.releaseTriggered) {
+        if (this.canCompleteReleaseDir(dirName)) {
+          completed.push(dirName)
+        }
+      };
+      for (completedDir in completed) {
+        this.!releaseTriggered = this.releaseTriggered.remove(completedDir);
+        this.releaseTriggers.maybeGet(completedDir) match {
+        | None() -> void
+        | Some(targets) ->
+          this.!releaseTriggers = this.releaseTriggers.remove(completedDir);
+          for (target in targets) {
+            this.releasePending.maybeGet(target) match {
+            | None() -> void
+            | Some(pending) ->
+              next = pending.remove(completedDir);
+              if (next.isEmpty()) {
+                this.!releasePending = this.releasePending.remove(target);
+                this.!releaseReadyTargets = this.releaseReadyTargets.set(target)
+              } else {
+                this.!releasePending = this.releasePending.set(target, next)
+              }
+            }
+          }
+        }
+      }
+    };
+    if (this.releaseReadyTargets.isEmpty()) return void;
+    toDrop = mutable Vector<DirName>[];
+    for (target in this.releaseReadyTargets) {
+      if (this.canDropReleaseTarget(target)) {
+        toDrop.push(target)
+      }
+    };
+    if (toDrop.isEmpty()) return void;
+    for (target in toDrop) {
+      this.!releaseReadyTargets = this.releaseReadyTargets.remove(target);
+      this.dropDir(target)
+    };
+    if (isLocalGCEnabled()) {
+      allocated = obstackAllocatedBytes();
+      if (allocated < this.oneShotLastGcBytes) {
+        this.!oneShotLastGcBytes = allocated
+      };
+      if (allocated >= this.oneShotLastGcBytes + 256 * 1024 * 1024) {
+        localGC();
+        this.!oneShotLastGcBytes = obstackAllocatedBytes()
+      }
     }
   }
 
@@ -1349,13 +1604,19 @@ mutable class Context private {
   // drained (useful in MSEphemeral / one-shot pipelines).
   mutable fun dropDir(dirName: DirName): void {
     this.requireWritable();
+    if (this.oneShot) {
+      this.!oneShotReadDirs = this.oneShotReadDirs.remove(dirName);
+      this.clearReleaseTarget(dirName)
+    };
     this.unsafeMaybeGetDir(dirName) match {
     | Some(EagerDir _) ->
       this.removeDir(dirName);
       this.!transientDirs = this.transientDirs.remove(dirName);
       this.!dirty = this.dirty.remove(dirName);
       this.!dirtyReaders = this.dirtyReaders.remove(dirName);
-      this.updateDirtyReaders(Path::dirTag(dirName))
+      if (!this.oneShot) {
+        this.updateDirtyReaders(Path::dirTag(dirName))
+      }
     | Some(ldir @ LazyDir _) ->
       this.flushDeps();
       freed = ldir.totalEntryBytes();
@@ -1370,9 +1631,16 @@ mutable class Context private {
       );
       this.!dirtyReaders = this.dirtyReaders.remove(dirName);
       this.!deps = this.deps.removeDir(dirName);
-      this.!dirs = this.dirs.remove(dirName);
-      this.recordDeletedDir(dirName);
-      this.updateDirtyReaders(Path::dirTag(dirName))
+      if (this.oneShot) {
+        this.!dirs = this.dirs.remove(dirName);
+        this.!newDirs = this.newDirs.remove(dirName);
+        this.!oneShotReadDirs = this.oneShotReadDirs.remove(dirName);
+        this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName)
+      } else {
+        this.!dirs = this.dirs.remove(dirName);
+        this.recordDeletedDir(dirName);
+        this.updateDirtyReaders(Path::dirTag(dirName))
+      }
     | _ -> void
     }
   }
@@ -1437,7 +1705,7 @@ mutable class Context private {
 
   readonly fun parallelReadLog(): ParallelContextReads {
     invariant(this.parallelReadOnly);
-    ParallelContextReads(this.reads, this.parallelFilters)
+    ParallelContextReads(this.reads, this.parallelFilters, this.oneShotReadDirs)
   }
 
   fun withGlobals(globals: SortedMap<String, File>): this {
@@ -1531,7 +1799,19 @@ mutable class Context private {
     parentTime: Time,
     arrow: Arrow,
   ): void {
-    this.!toUpdate = this.toUpdate.set((timeStack, parentTime), arrow);
+    if (!this.oneShot) {
+      this.!toUpdate = this.toUpdate.set((timeStack, parentTime), arrow);
+      return void
+    };
+    key = (timeStack, parentTime);
+    this.toUpdate.maybeGet(key) match {
+    | Some(prev) ->
+      if (prev == arrow) return void;
+      this.decQueuedArrow(prev)
+    | None() -> void
+    };
+    this.!toUpdate = this.toUpdate.set(key, arrow);
+    this.incQueuedArrow(arrow)
   }
 
   readonly fun getSession(sessionId: String): ?Sub {
@@ -1586,6 +1866,17 @@ mutable class Context private {
       time => this.time,
       tick => this.tick,
       memoryStrategy => this.memoryStrategy,
+      oneShot => this.oneShot,
+      oneShotReadDirs => this.oneShotReadDirs,
+      oneShotReleasedDirs => this.oneShotReleasedDirs,
+      releaseTriggers => this.releaseTriggers,
+      releasePending => this.releasePending,
+      releaseTriggered => this.releaseTriggered,
+      releaseReadyTargets => this.releaseReadyTargets,
+      releaseUpstream => this.releaseUpstream,
+      queuedChildCounts => this.queuedChildCounts,
+      queuedParentCounts => this.queuedParentCounts,
+      oneShotLastGcBytes => this.oneShotLastGcBytes,
       lazyCapacity => this.lazyCapacity,
       lazyByteBudget => this.lazyByteBudget,
       lazyCachedBytes => this.lazyCachedBytes,
@@ -1642,6 +1933,17 @@ mutable class Context private {
     this.!time = ctx.time;
     this.!tick = ctx.tick;
     this.!memoryStrategy = ctx.memoryStrategy;
+    invariant(this.oneShot == ctx.oneShot);
+    this.!oneShotReadDirs = ctx.oneShotReadDirs;
+    this.!oneShotReleasedDirs = ctx.oneShotReleasedDirs;
+    this.!releaseTriggers = ctx.releaseTriggers;
+    this.!releasePending = ctx.releasePending;
+    this.!releaseTriggered = ctx.releaseTriggered;
+    this.!releaseReadyTargets = ctx.releaseReadyTargets;
+    this.!releaseUpstream = ctx.releaseUpstream;
+    this.!queuedChildCounts = ctx.queuedChildCounts;
+    this.!queuedParentCounts = ctx.queuedParentCounts;
+    this.!oneShotLastGcBytes = ctx.oneShotLastGcBytes;
     this.!lazyCapacity = ctx.lazyCapacity;
     this.!lazyByteBudget = ctx.lazyByteBudget;
     this.!lazyCachedBytes = ctx.lazyCachedBytes;
@@ -1731,6 +2033,10 @@ mutable class Context private {
   // Every method reading or changing `deps` flushes first (readonly ones use
   // depsWithPending), so pending reads behave exactly as recorded ones.
   mutable fun deferNewDeps(reader: ArrowKey, reads: Array<Path>): void {
+    if (this.oneShot) {
+      for (path in reads) this.recordOneShotReadDir(path.dirName);
+      return void
+    };
     if (reads.isEmpty()) return void;
     storedReads = if (this.deps.canonicalReadPaths) {
       canonicalReads: ?mutable Array<Path> = None();
@@ -1797,6 +2103,10 @@ mutable class Context private {
   }
 
   mutable fun updateNewDeps(reader: ArrowKey, reads: SortedSet<Path>): void {
+    if (this.oneShot) {
+      for (path in reads) this.recordOneShotReadDir(path.dirName);
+      return void
+    };
     if (reads.isEmpty()) return void;
     if (!this.pendingDeps.isEmpty()) {
       this.deferNewDeps(reader, reads.toArray());
@@ -1815,6 +2125,10 @@ mutable class Context private {
     oldReads: Array<Path>,
     newReads: SortedSet<Path>,
   ): void {
+    if (this.oneShot) {
+      for (path in newReads) this.recordOneShotReadDir(path.dirName);
+      return void
+    };
     this.flushDeps();
     if (this.dependencyMode.and(1) == 0) {
       this.updateNewDeps(reader, newReads);
@@ -1914,6 +2228,14 @@ mutable class Context private {
     path: Path,
     newValues: ?Array<File> = None(),
   ): void {
+    if (this.oneShot) {
+      if (this.oneShotReadDirs.contains(path.dirName)) {
+        invariant_violation(
+          `SKStore one-shot write after untracked read on ${path.dirName}`,
+        )
+      };
+      return void
+    };
     this.flushDeps();
     skipCurrent = path.baseName is DirTag _;
     current = if (skipCurrent) this.currentArrow() else None();
@@ -2047,7 +2369,7 @@ mutable class Context private {
   }
 
   private mutable fun purgeTransientDirs(): void {
-    if (this.transientDirs.isEmpty()) return void;
+    if (this.oneShot || this.transientDirs.isEmpty()) return void;
     dirsToPurge = this.transientDirs;
     this.!transientDirs = SortedSet[];
     for (dirName in dirsToPurge) {
@@ -2161,6 +2483,7 @@ mutable class Context private {
       }
     };
     heldUpdates: SortedMap<(TimeStack, Time), Arrow> = SortedMap[];
+    ranArrow = false;
 
     loop {
       this.toUpdate.removeMin() match {
@@ -2175,6 +2498,14 @@ mutable class Context private {
         withChanges = this.checkPostponables();
         this.flushFeeds();
         if (!withChanges) {
+          if (this.oneShot) {
+            if (ranArrow) {
+              for (triggerDir => _ in this.releaseTriggers) {
+                this.!releaseTriggered = this.releaseTriggered.set(triggerDir)
+              }
+            };
+            this.drainReadyReleases()
+          };
           this.purgeTransientDirs();
           if (
             (this.lazyCapacity <= 0 ||
@@ -2190,6 +2521,7 @@ mutable class Context private {
         break (withChanges, false, false)
       | Some((queuedTime, arrow @ Arrow(parentName, childName), toUpdate)) ->
         this.!toUpdate = toUpdate;
+        this.decQueuedArrow(arrow);
         // The child may have been deleted or recreated after this edge was
         // queued (including while an update was paused). Validate membership
         // before reprioritizing: its name alone does not identify the old map.
@@ -2225,11 +2557,12 @@ mutable class Context private {
         };
         if (!eligible(childName)) {
           !heldUpdates = heldUpdates.set(queuedTime, arrow);
+          this.incQueuedArrow(arrow);
           continue
         };
         if (before(childName)) {
           this.restoreDeferredUpdates(heldUpdates);
-          this.!toUpdate = this.toUpdate.set(queuedTime, arrow);
+          this.addToUpdate(queuedTime.i0, queuedTime.i1, arrow);
           this.!updatePaused = true;
           break (false, true, true)
         };
@@ -2271,6 +2604,19 @@ mutable class Context private {
             `##SPAN## ${arrowStart} ${Time.time_ns()} arrow ${childName}\n`,
           )
         };
+        if (this.oneShot) {
+          !ranArrow = true;
+          if (this.releaseTriggers.containsKey(childName)) {
+            this.!releaseTriggered = this.releaseTriggered.set(childName)
+          };
+          if (
+            !this.queuedChildCounts.containsKey(childName) &&
+            (!this.releaseTriggered.isEmpty() ||
+              !this.releaseReadyTargets.isEmpty())
+          ) {
+            this.drainReadyReleases()
+          }
+        };
         if (after(childName)) {
           this.restoreDeferredUpdates(heldUpdates);
           this.!updatePaused = true;
@@ -2284,6 +2630,9 @@ mutable class Context private {
     heldUpdates: SortedMap<(TimeStack, Time), Arrow>,
   ): void {
     for (priority => arrow in heldUpdates) {
+      if (this.oneShot) {
+        this.toUpdate.maybeGet(priority).each(prev -> this.decQueuedArrow(prev))
+      };
       this.!toUpdate = this.toUpdate.set(priority, arrow)
     }
   }
@@ -2429,6 +2778,9 @@ mutable class Context private {
   mutable fun setDir(dir: Dir): void {
     this.requireWritable();
     dirName = dir.getDirName();
+    if (this.oneShot) {
+      this.!oneShotReleasedDirs = this.oneShotReleasedDirs.remove(dirName)
+    };
     newDir = if (this.feedsByTarget.isEmpty()) {
       dir
     } else {
@@ -2809,18 +3161,30 @@ mutable class Context private {
     this.!dirtyFeeds = SortedMap[];
   }
 
+  private readonly fun checkNotReleasedInOneShot(dirName: DirName): void {
+    if (this.oneShot && this.oneShotReleasedDirs.contains(dirName)) {
+      invariant_violation(
+        `SKStore one-shot read of released directory ${dirName}`,
+      )
+    }
+  }
+
   mutable fun getDir(dirName: DirName): Dir {
+    this.checkNotReleasedInOneShot(dirName);
     this.addRead(Path::dirTag(dirName));
     this.unsafeGetDir(dirName)
   }
 
   mutable fun maybeGetDir<T: File>(dirName: DirName): ?Dir {
+    this.checkNotReleasedInOneShot(dirName);
     this.addRead(Path::dirTag(dirName));
     this.dirs.maybeGet(dirName);
   }
 
   readonly fun parallelSnapshot(): ParallelSnapshot {
     dirs = this.dirs;
+    oneShot = this.oneShot;
+    releasedDirs = this.oneShotReleasedDirs;
     template = static{
       dirs,
       tick => this.tick,
@@ -2830,6 +3194,8 @@ mutable class Context private {
       debugMode => this.debugMode,
       checkReducers => this.checkReducers,
       dependencyMode => this.dependencyMode,
+      oneShot,
+      oneShotReleasedDirs => releasedDirs,
       deps => Deps::empty(
         this.deps.compactReaders,
         this.deps.canonicalReadPaths,
@@ -2838,6 +3204,11 @@ mutable class Context private {
     };
     ParallelSnapshot(
       dirName ~> {
+        if (oneShot && releasedDirs.contains(dirName)) {
+          invariant_violation(
+            `SKStore one-shot read of released directory ${dirName}`,
+          )
+        };
         dirs.maybeGet(dirName) match {
         | Some(eager @ EagerDir _) -> eager
         | _ ->
@@ -2855,6 +3226,7 @@ mutable class Context private {
   }
 
   readonly fun unsafeGetDir(dirName: DirName): Dir {
+    this.checkNotReleasedInOneShot(dirName);
     if (this.parallelReadOnly) {
       return this.dirs.maybeGet(dirName) match {
       | Some(dir) -> dir
@@ -3001,8 +3373,15 @@ mutable class Context private {
       this.!deps = this.deps.removeDir(dirName);
       this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(dirName);
       this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
-      this.!dirs = this.dirs.remove(dirName);
-      this.recordDeletedDir(dirName)
+      if (this.oneShot) {
+        this.!dirs = this.dirs.remove(dirName);
+        this.!newDirs = this.newDirs.remove(dirName);
+        this.!oneShotReadDirs = this.oneShotReadDirs.remove(dirName);
+        this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName)
+      } else {
+        this.!dirs = this.dirs.remove(dirName);
+        this.recordDeletedDir(dirName)
+      }
     };
   }
 
@@ -3020,6 +3399,12 @@ mutable class Context private {
   }
 
   mutable fun addRead(path: Path): void {
+    if (this.oneShot) {
+      if (this.parallelReadOnly || this.currentArrow().isSome()) {
+        this.recordOneShotReadDir(path.dirName)
+      };
+      return void
+    };
     if (!this.reads.contains(path)) {
       this.!reads = this.reads.set(this.canonicalPath(path));
     };
@@ -3044,6 +3429,10 @@ mutable class Context private {
     project: File ~> File,
     value: Array<File>,
   ): void {
+    if (this.oneShot) {
+      this.addRead(path);
+      return void
+    };
     if (this.parallelReadOnly) {
       this.!parallelFilters = List.Cons(
         ParallelContextFilter(path, project, value),
@@ -4090,6 +4479,45 @@ fun runPipeline(
     throw exn
   },
 ): void {
+  if (initCtx.isOneShot()) {
+    // One-shot launch option on Context: runs the pipeline entirely in Layer 1
+    // (zero gContextInit / gContextSync / palloc / state.db). Under --gc,
+    // mutates one Context directly on the hybrid generational local GC (no
+    // retained pre-step snapshot pinning dropped dirs); under obstack mode,
+    // withRegionPipeline reclaims dead pages between steps.
+    try {
+      if (isLocalGCEnabled()) {
+        context = initCtx.mclone();
+        step = 0;
+        while (step < steps.size()) {
+          beforeStep(context, step);
+          if (steps[step](context)) !step = step + 1;
+        };
+        context.removeGlobal(progressKey);
+        onComplete(context)
+      } else {
+        stepFn = (pair: (Context, Int)) ~> {
+          (saved, step) = pair;
+          context = saved.mclone();
+          if (step < steps.size()) {
+            beforeStep(context, step);
+            if (steps[step](context)) !step = step + 1;
+          };
+          if (step == steps.size()) {
+            context.removeGlobal(progressKey);
+            onComplete(context);
+            None()
+          } else {
+            Some((context.clone(), step))
+          }
+        };
+        withRegionPipeline((initCtx, 0), stepFn)
+      }
+    } catch {
+    | exn -> onError(exn)
+    };
+    return void
+  };
   runWithGc(
     initCtx,
     context ~> {

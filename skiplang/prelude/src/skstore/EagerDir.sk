@@ -3318,6 +3318,9 @@ class TEagerDir extends EagerDir, TDir {
     unsafeSkipInit: Bool = false,
     storage: DirStorage = DSPersisted(),
   ): void {
+    // One-shot contexts skip dependency tracking and reclaim intermediates
+    // via `releaseAfter`/`dropDir`; transient purging + recompute is unsafe.
+    if (context.isOneShot()) !storage = DSPersisted();
     invariant(
       reducerOpt.isNone() || storage == DSPersisted(),
       "Transient EagerDir storage is not supported with reducers",
