@@ -2452,18 +2452,61 @@ static void* sk_compact_clone_graph(void* root) {
     *cell.slot = dst;
 
     if (!is_noscan) {
+      const SkipInt* ref_mask = ty->m_refMask;
       size_t elem_sz = (size_t)ty->m_userByteSize;
       size_t words = elem_sz / sizeof(void*);
-      const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
-      for (size_t e = 0; e < len; e++) {
-        char* se = src + e * elem_sz;
-        char* de = dst + e * elem_sz;
-        for (size_t w = 0; w < words; w++) {
-          if ((ty->m_refMask[w / mask_bits] >> (w % mask_bits)) & 1) {
-            void** sptr = (void**)(se + w * sizeof(void*));
-            if (*sptr != NULL) {
-              void** dslot = (void**)(de + w * sizeof(void*));
-              sk_compact_stack_push(&st, sptr, dslot);
+      const size_t mask_bits = sizeof(*ref_mask) * 8;
+      if (words > 0) {
+        if (elem_sz == sizeof(void*)) {
+          if ((ref_mask[0] & 1) != 0) {
+            void** sslots = (void**)src;
+            void** dslots = (void**)dst;
+            for (size_t e = 0; e < len; e++) {
+              if (sslots[e] != NULL) {
+                sk_compact_stack_push(&st, sslots + e, dslots + e);
+              }
+            }
+          }
+        } else if (__builtin_expect(words <= mask_bits, 1)) {
+          uint64_t m0 = (uint64_t)ref_mask[0];
+          if (words < 64) {
+            m0 &= ((uint64_t)1 << words) - 1;
+          }
+          if (m0 != 0) {
+            for (size_t e = 0; e < len; e++) {
+              char* se = src + e * elem_sz;
+              char* de = dst + e * elem_sz;
+              uint64_t m = m0;
+              do {
+                size_t w = (size_t)__builtin_ctzll(m);
+                m &= m - 1;
+                void** sptr = (void**)(se + w * sizeof(void*));
+                if (*sptr != NULL) {
+                  void** dslot = (void**)(de + w * sizeof(void*));
+                  sk_compact_stack_push(&st, sptr, dslot);
+                }
+              } while (m != 0);
+            }
+          }
+        } else {
+          size_t mask_words = (words + mask_bits - 1) / mask_bits;
+          for (size_t e = 0; e < len; e++) {
+            char* se = src + e * elem_sz;
+            char* de = dst + e * elem_sz;
+            for (size_t mi = 0; mi < mask_words; mi++) {
+              uint64_t m = (uint64_t)ref_mask[mi];
+              size_t base_w = mi * mask_bits;
+              while (m != 0) {
+                unsigned bit = (unsigned)__builtin_ctzll(m);
+                m &= m - 1;
+                size_t w = base_w + bit;
+                if (w >= words) break;
+                void** sptr = (void**)(se + w * sizeof(void*));
+                if (*sptr != NULL) {
+                  void** dslot = (void**)(de + w * sizeof(void*));
+                  sk_compact_stack_push(&st, sptr, dslot);
+                }
+              }
             }
           }
         }
