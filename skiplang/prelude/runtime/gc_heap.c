@@ -1510,12 +1510,18 @@ static inline char* sk_gc_obj_mem_and_size(char* obj, int* out_is_string,
     }                                                                          \
   } while (0)
 
-static void sk_gc_push_obj_children(sk_gc_mark_stack_t* st, char* obj,
+static void sk_gc_push_obj_children(const sk_gc_heap_t* h,
+                                    sk_gc_mark_stack_t* st, char* obj,
                                     SKIP_gc_type_t* ty) {
   if (ty == NULL || (ty->m_refsHintMask & 1) == 0) return;
+  uintptr_t bmin = h->block_min_addr;
+  uintptr_t bspan = h->block_max_addr - bmin;
+  uintptr_t lmin = h->large_min_addr;
+  uintptr_t lspan = h->large_max_addr - lmin;
   SK_GC_FOR_EACH_REF_SLOT(obj, ty, slot, {
     void* child = *slot;
-    if (child != NULL) {
+    uintptr_t p = (uintptr_t)child;
+    if ((uintptr_t)(p - bmin) < bspan || (uintptr_t)(p - lmin) < lspan) {
       sk_gc_mark_stack_push(st, child);
     }
   });
@@ -2891,7 +2897,7 @@ static void* sk_gc_par_mark_worker(void* arg) {
       sk_gc_mark_line_span_atomic(blk->old_line_bits, base, (uintptr_t)mem,
                                   total_bytes);
       if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
-        sk_gc_push_obj_children(&stack, obj, ty);
+        sk_gc_push_obj_children(h, &stack, obj, ty);
       }
       continue;
     }
@@ -2913,7 +2919,7 @@ static void* sk_gc_par_mark_worker(void* arg) {
           }
         }
         if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
-          sk_gc_push_obj_children(&stack, obj, ty);
+          sk_gc_push_obj_children(h, &stack, obj, ty);
         }
       }
     }
@@ -3050,7 +3056,7 @@ static void sk_gc_collect_major_internal(void) {
                            total_bytes);
       blk->live_count++;
       if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
-        sk_gc_push_obj_children(stack, obj, ty);
+        sk_gc_push_obj_children(&g_gc_heap, stack, obj, ty);
       }
       continue;
     }
@@ -3072,7 +3078,7 @@ static void sk_gc_collect_major_internal(void) {
         }
 #endif
         if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
-          sk_gc_push_obj_children(stack, obj, ty);
+          sk_gc_push_obj_children(&g_gc_heap, stack, obj, ty);
         }
       }
     }
