@@ -988,7 +988,8 @@ int main(void) {
     }
     SKIP_gc_collect();
 
-    const size_t sizes[] = {0, 8, 16, 24, 32, 64, 512, 4096, 16384, 65536};
+    const size_t sizes[] = {0,  8,  16,  24,   32,   40,    48,   56,
+                            64, 72, 512, 4096, 8192, 16384, 65536};
     for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
       size_t sz = sizes[si];
       unsigned char* p_scan = (unsigned char*)SKIP_gc_calloc_scan(sz);

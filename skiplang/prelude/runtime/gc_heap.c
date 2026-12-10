@@ -3715,13 +3715,12 @@ static inline void sk_gc_record_alloc(sk_gc_block_t* blk, void* ptr) {
 static inline void sk_gc_zero_small(void* ptr, size_t size, size_t alloc_sz) {
 #ifdef SKIP64
   // Keep at least the first 16 bytes zeroed so a tiny (< 16 B) allocation
-  // can never leave stale header bits for native stack scanning.
-  if (__builtin_expect(alloc_sz <= 32, 1)) {
+  // can never leave stale header bits for native stack scanning. Zero up to a
+  // full 64-byte cache line inline to avoid a `memset` call on small arrays.
+  if (__builtin_expect(alloc_sz <= 64, 1)) {
     uint64_t* w = (uint64_t*)ptr;
-    w[0] = 0;
-    w[1] = 0;
-    w[2] = 0;
-    if (alloc_sz > 24) w[3] = 0;
+    size_t n = alloc_sz >> 3;
+    for (size_t i = 0; i < n; i++) w[i] = 0;
     return;
   }
   memset(ptr, 0, size < 16 ? 16 : size);
