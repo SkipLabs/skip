@@ -1,7 +1,10 @@
 #include "runtime.h"
 
-#if defined(SKIP64) && defined(__GLIBC__)
+#ifdef SKIP64
+#include <pthread.h>
+#if defined(__GLIBC__)
 #include <malloc.h>
+#endif
 #endif
 
 /*****************************************************************************/
@@ -68,8 +71,9 @@ void reset_heap_end();
 static unsigned char sk_page_pool_lock = 0;
 static struct sk_obstack* sk_page_pool_head = NULL;
 static size_t sk_page_pool_count = 0;
+static pthread_once_t sk_page_pool_atfork_once = PTHREAD_ONCE_INIT;
 
-static inline void sk_page_pool_acquire(void) {
+static inline void sk_page_pool_acquire_raw(void) {
   while (__atomic_test_and_set(&sk_page_pool_lock, __ATOMIC_ACQUIRE)) {
     while (__atomic_load_n(&sk_page_pool_lock, __ATOMIC_RELAXED)) {
 #if defined(__x86_64__) || defined(__i386__)
@@ -83,6 +87,30 @@ static inline void sk_page_pool_acquire(void) {
 
 static inline void sk_page_pool_release(void) {
   __atomic_clear(&sk_page_pool_lock, __ATOMIC_RELEASE);
+}
+
+static void sk_page_pool_atfork_prepare(void) {
+  sk_page_pool_acquire_raw();
+}
+
+static void sk_page_pool_atfork_parent(void) {
+  sk_page_pool_release();
+}
+
+static void sk_page_pool_atfork_child(void) {
+  // The prepare handler held sk_page_pool_lock across fork(), so the pool list
+  // is consistent in the child; clear the lock so child threads never deadlock.
+  __atomic_clear(&sk_page_pool_lock, __ATOMIC_RELEASE);
+}
+
+static void sk_page_pool_register_atfork(void) {
+  (void)pthread_atfork(sk_page_pool_atfork_prepare, sk_page_pool_atfork_parent,
+                       sk_page_pool_atfork_child);
+}
+
+static inline void sk_page_pool_acquire(void) {
+  (void)pthread_once(&sk_page_pool_atfork_once, sk_page_pool_register_atfork);
+  sk_page_pool_acquire_raw();
 }
 #endif
 

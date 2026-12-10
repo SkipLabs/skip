@@ -4,6 +4,8 @@
 // - Frees large pages (> PAGE_SIZE) directly without pooling
 // - Releases all pooled pages on SKIP_Obstack_trim_pool()
 // - Thread-safe under concurrent region churn and trimming
+// - Fork-safe under concurrent pool contention (pthread_atfork)
+#define _DEFAULT_SOURCE
 #define SKIP64 1
 #include <assert.h>
 #include <pthread.h>
@@ -11,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "../obstack.c"
 
@@ -238,11 +242,82 @@ static void test_multithreaded_pool(void) {
   assert(g_live_bytes == 0);
 }
 
+static int g_fork_stop = 0;
+
+static void* fork_churn_worker(void* raw) {
+  int tid = *(int*)raw;
+  size_t iter = 0;
+  while (!__atomic_load_n(&g_fork_stop, __ATOMIC_ACQUIRE)) {
+    sk_saved_obstack_t* saved = SKIP_new_Obstack();
+    char* p = SKIP_Obstack_alloc(64);
+    p[0] = (char)(tid ^ (int)iter);
+    SKIP_destroy_Obstack(saved);
+    if (tid == 0 && (iter % 16) == 15) {
+      SKIP_Obstack_trim_pool();
+    }
+    iter++;
+  }
+  return NULL;
+}
+
+static void test_fork_under_contention(void) {
+  reset_counters();
+  __atomic_store_n(&g_fork_stop, 0, __ATOMIC_RELEASE);
+
+  enum { NTHREADS = 4, NFORKS = 24 };
+  pthread_t threads[NTHREADS];
+  int tids[NTHREADS];
+  for (int i = 0; i < NTHREADS; i++) {
+    tids[i] = i;
+    assert(pthread_create(&threads[i], NULL, fork_churn_worker, &tids[i]) == 0);
+  }
+
+  for (int i = 0; i < NFORKS; i++) {
+    // Exercise the pool on the parent thread too so atfork is registered before
+    // the first fork even if workers have not started yet.
+    sk_saved_obstack_t* psaved = SKIP_new_Obstack();
+    (void)SKIP_Obstack_alloc(32);
+    SKIP_destroy_Obstack(psaved);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      // Guard against deadlock hanging the test if sk_page_pool_lock were ever
+      // inherited locked in the child.
+      alarm(10);
+      sk_saved_obstack_t* csaved = SKIP_new_Obstack();
+      char* buf = SKIP_Obstack_alloc(128);
+      memset(buf, 0x5C, 128);
+      sk_new_page();
+      char* buf2 = SKIP_Obstack_alloc(64);
+      memset(buf2, 0x3A, 64);
+      SKIP_destroy_Obstack(csaved);
+      SKIP_Obstack_trim_pool();
+      _exit(0);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+
+  __atomic_store_n(&g_fork_stop, 1, __ATOMIC_RELEASE);
+  for (int i = 0; i < NTHREADS; i++) {
+    assert(pthread_join(threads[i], NULL) == 0);
+  }
+  assert(sk_page_pool_count <= SK_OBSTACK_POOL_CAP);
+
+  SKIP_Obstack_trim_pool();
+  assert(sk_page_pool_count == 0);
+  assert(g_live_bytes == 0);
+}
+
 int main(void) {
   test_page_reuse();
   test_cap_enforcement();
   test_large_page_bypass();
   test_multithreaded_pool();
+  test_fork_under_contention();
   puts("obstack pool native: OK");
   return 0;
 }

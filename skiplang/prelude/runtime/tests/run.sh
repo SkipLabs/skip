@@ -128,7 +128,7 @@ for runtime_test_opt in -O0 -O2; do
     -o "$runtime_test_dir/obstack_inline_caller.o"
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -ffunction-sections -fdata-sections "$gensym_gc_flag" \
-    -fsanitize=undefined -fsanitize-trap=all \
+    -fsanitize=undefined -fsanitize-trap=all -pthread \
     "$runtime_test_sources/obstack_inline_fastpath_native.c" \
     "$runtime_test_dir/obstack_inline_caller.o" \
     -o "$runtime_test_dir/obstack-inline-fastpath-native"
