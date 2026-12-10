@@ -50,6 +50,7 @@ EXPECTED_SECONDS = {
     "test_reactive_incremental": 136.0,
     "test_archive_index": 127.0,
     "test_release_pipeline": 77.2,
+    "test_codegen_units": 60.0,
     "test_sequential_checkpoints": 52.0,
     "test_reactive_mode_parity": 42.0,
     "test_subprocess_capture_pipes": 23.0,

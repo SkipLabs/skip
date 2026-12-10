@@ -108,7 +108,8 @@ same_ir() {
 }
 
 # Compare unpacked promoted stage0 IR (build/skc_out64.ll + optional
-# build/skc_vtables64.ll) against a freshly compiled stage's skc IR.
+# build/skc_vtables64.ll) against a freshly compiled stage's skc IR, supporting
+# both monolithic/split `.ll` outputs and multi-module `.objs/` shards.
 same_ir_with_promoted() {
     local stage="$1"
     [[ -f build/skc_out64.ll ]] || return 1
@@ -116,13 +117,44 @@ same_ir_with_promoted() {
     for ir in "$stage"/target/host/release/deps/skc-*.ll; do
         [[ $ir == *.vtables.ll ]] || s+=("$ir")
     done
-    [[ ${#s[@]} -eq 1 ]] || return 1
-    diff -q build/skc_out64.ll "${s[0]}" >/dev/null || return 1
-    local table_stage=${s[0]%.ll}.vtables.ll
-    if [[ -f build/skc_vtables64.ll || -f $table_stage ]]; then
-        diff -q build/skc_vtables64.ll "$table_stage" >/dev/null || return 1
+    if [[ ${#s[@]} -eq 1 ]]; then
+        diff -q build/skc_out64.ll "${s[0]}" >/dev/null || return 1
+        local table_stage=${s[0]%.ll}.vtables.ll
+        if [[ -f build/skc_vtables64.ll || -f $table_stage ]]; then
+            diff -q build/skc_vtables64.ll "$table_stage" >/dev/null || return 1
+        fi
+        return 0
     fi
-    return 0
+    local d=("$stage"/target/host/release/deps/skc-*.objs)
+    if [[ ${#d[@]} -eq 1 && -d "${d[0]}" ]]; then
+        local linked="" rc=0
+        if [[ -f "${d[0]}/vtables.ll" && -f "${d[0]}/cgu_0.ll" ]]; then
+            [[ -f build/skc_vtables64.ll ]] || return 1
+            diff -q build/skc_vtables64.ll "${d[0]}/vtables.ll" >/dev/null || return 1
+            linked=$(mktemp "${TMPDIR:-/tmp}/skip-fixpoint.XXXXXX.ll")
+            if llvm-link -S "${d[0]}"/cgu_*.ll -o "$linked" >/dev/null 2>&1 &&
+               diff -q build/skc_out64.ll "$linked" >/dev/null; then
+                rc=0
+            else
+                rc=1
+            fi
+            rm -f "$linked"
+            return "$rc"
+        fi
+        [[ ! -f build/skc_vtables64.ll ]] || return 1
+        local lls=("${d[0]}"/*.ll)
+        [[ ${#lls[@]} -gt 0 ]] || return 1
+        linked=$(mktemp "${TMPDIR:-/tmp}/skip-fixpoint.XXXXXX.ll")
+        if llvm-link -S "${lls[@]}" -o "$linked" >/dev/null 2>&1 &&
+           diff -q build/skc_out64.ll "$linked" >/dev/null; then
+            rc=0
+        else
+            rc=1
+        fi
+        rm -f "$linked"
+        return "$rc"
+    fi
+    return 1
 }
 
 ir_counts() {
