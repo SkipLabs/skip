@@ -341,7 +341,13 @@ export class Utils {
       if (savedGCFrame !== undefined) {
         this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
       }
-      throw this.unwrapWasmException(exn);
+      try {
+        throw this.unwrapWasmException(exn);
+      } finally {
+        if (this.runWithGcDepth === 0) {
+          this.exports.SKIP_gc_clear_pins?.();
+        }
+      }
     }
     if (this.stddebug.length > 0) {
       console.log(this.stddebug.join(""));
@@ -371,7 +377,14 @@ export class Utils {
       if (savedGCFrame !== undefined) {
         this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
       }
-      const unwrapped = this.unwrapWasmException(exn);
+      let unwrapped: unknown;
+      try {
+        unwrapped = this.unwrapWasmException(exn);
+      } finally {
+        if (this.runWithGcDepth === 0) {
+          this.exports.SKIP_gc_clear_pins?.();
+        }
+      }
       if (unwrapped instanceof SkRuntimeExit) {
         exitCode = unwrapped.code;
       } else {
@@ -839,21 +852,28 @@ export class Utils {
     try {
       // clone must be done before SKIP_destroy_Obstack
       const res = cloneIfProxy(fn());
+      if (this.runWithGcDepth === 1) {
+        this.exports.SKIP_gc_clear_pins?.();
+      }
       this.exports.SKIP_destroy_Obstack(obsPos);
       return res;
     } catch (ex) {
       if (savedGCFrame !== undefined) {
         this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
       }
-      // Unwrap before destroying the obstack while skExc is still live.
-      const unwrapped = this.unwrapWasmException(ex);
-      this.exports.SKIP_destroy_Obstack(obsPos);
-      throw unwrapped;
+      // Unwrap before destroying the obstack while skExc is still live, and
+      // always clear pins + destroy obsPos even if unwrapping throws.
+      try {
+        const unwrapped = this.unwrapWasmException(ex);
+        throw unwrapped;
+      } finally {
+        if (this.runWithGcDepth === 1) {
+          this.exports.SKIP_gc_clear_pins?.();
+        }
+        this.exports.SKIP_destroy_Obstack(obsPos);
+      }
     } finally {
       this.runWithGcDepth--;
-      if (this.runWithGcDepth === 0) {
-        this.exports.SKIP_gc_clear_pins?.();
-      }
       if (this.stddebug.length > 0) {
         console.log(this.stddebug.join(""));
       }

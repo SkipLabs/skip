@@ -56,11 +56,21 @@ SkipInt SKIP_String_hash(char* obj) {
   return (SkipInt)str->hash;
 }
 
+// Maximum byte length of a Skip String (excluding header and NUL terminator).
+// Keeps `sk_string_header_size + size + 1` free of uint32_t / 32-bit size_t
+// wraparound and keeps `size != (uint32_t)-1` (forwarding sentinel in
+// copy/intern).
+#define SK_STRING_MAX_BYTES \
+  ((uint32_t)(UINT32_MAX - (uint32_t)sk_string_header_size - 1u))
+
 // Allocates and nul-terminates a string (tagged with bit 1 in hash so GC
 // immediately recognizes it as a String before `sk_string_set_hash` runs).
 char* sk_string_alloc(uint32_t size) {
-  sk_string_t* obj =
-      (sk_string_t*)SKIP_Obstack_alloc(sk_string_header_size + size + 1);
+  if (__builtin_expect(size > SK_STRING_MAX_BYTES, 0)) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  sk_string_t* obj = (sk_string_t*)SKIP_Obstack_alloc(sk_string_header_size +
+                                                      (size_t)size + 1);
   obj->size = size;
   obj->hash = 2;
   char* str = &obj->data[0];
@@ -110,7 +120,7 @@ unsigned char* SKIP_String__fromChars(const unsigned char* /* dumb */,
   uint32_t* src = (uint32_t*)src_;
   uint32_t size = SKIP_getArraySize((char*)src_);
   SkipInt i;
-  size_t result_size = 0;
+  uint64_t result_size = 0;
   for (i = 0; i < size; i++) {
     uint32_t code = src[i];
     if (code < 0) {
@@ -127,10 +137,14 @@ unsigned char* SKIP_String__fromChars(const unsigned char* /* dumb */,
       SKIP_invalid_utf8();
     }
   }
+  if (__builtin_expect(result_size > SK_STRING_MAX_BYTES, 0)) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
   sk_string_pin_push();
-  unsigned char* result = (unsigned char*)sk_string_alloc(result_size);
+  unsigned char* result =
+      (unsigned char*)sk_string_alloc((uint32_t)result_size);
   sk_string_pin_pop();
-  int j = 0;
+  size_t j = 0;
   for (i = 0; i < size; i++) {
     uint32_t code = src[i];
     if (code < 0) {
@@ -170,8 +184,12 @@ unsigned char* SKIP_String__fromChars(const unsigned char* /* dumb */,
 char* SKIP_String_concat2(char* str1, char* str2) {
   uint32_t size1 = SKIP_String_byteSize(str1);
   uint32_t size2 = SKIP_String_byteSize(str2);
+  uint64_t total = (uint64_t)size1 + (uint64_t)size2;
+  if (__builtin_expect(total > SK_STRING_MAX_BYTES, 0)) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
   sk_string_pin_push();
-  char* result = sk_string_alloc(size1 + size2);
+  char* result = sk_string_alloc((uint32_t)total);
   sk_string_pin_pop();
   memcpy(result, (const char*)str1, size1);
   memcpy(result + size1, (const char*)str2, size2);
@@ -181,20 +199,24 @@ char* SKIP_String_concat2(char* str1, char* str2) {
 
 char* SKIP_String_concatN(char** arr) {
   uint32_t arr_size = SKIP_getArraySize((char*)arr);
-  SkipInt byte_size = 0;
+  uint64_t byte_size = 0;
   unsigned int i;
 
   for (i = 0; i < arr_size; i++) {
-    byte_size += SKIP_String_byteSize(arr[i]);
+    uint32_t s = SKIP_String_byteSize(arr[i]);
+    if (__builtin_expect(s > SK_STRING_MAX_BYTES - byte_size, 0)) {
+      SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+    }
+    byte_size += s;
   }
 
   sk_string_pin_push();
-  char* result = sk_string_alloc(byte_size);
+  char* result = sk_string_alloc((uint32_t)byte_size);
   sk_string_pin_pop();
   char* buffer = result;
 
   for (i = 0; i < arr_size; i++) {
-    SkipInt str_size = SKIP_String_byteSize(arr[i]);
+    uint32_t str_size = SKIP_String_byteSize(arr[i]);
     memcpy(buffer, (const char*)arr[i], str_size);
     buffer += str_size;
   }

@@ -232,6 +232,13 @@ void* SKIP_intern_shared(void* obj) {
     return NULL;
   }
 
+#ifdef SKIP32
+  // Pause OOM-triggered major GC BEFORE any metadata/stack allocation so an
+  // unrooted `obj` passed from C runtime code cannot be swept during setup,
+  // and so mid-intern allocations never trigger re-entrant collections.
+  if (sk_intern_gc_oom_pause_hook != NULL) sk_intern_gc_oom_pause_hook();
+#endif
+
   sk_stack_t st_holder;
   sk_stack_t* st = &st_holder;
   sk_stack_t restore_holder;
@@ -248,10 +255,6 @@ void* SKIP_intern_shared(void* obj) {
 
   void* result = obj;
   sk_stack_push(st, &obj, &result);
-
-#ifdef SKIP32
-  if (sk_intern_gc_oom_pause_hook != NULL) sk_intern_gc_oom_pause_hook();
-#endif
 
   while (st->head > 0) {
     sk_value_t delayed = sk_stack_pop(st);
@@ -270,9 +273,15 @@ void* SKIP_intern_shared(void* obj) {
     }
 
     // Read-only parent-thread GC objects (shared across concurrent
-    // `parallel_map` workers) must NEVER have their headers or string lengths
-    // mutated in place; track forwarding out-of-line in `ro_fwd`.
+    // `parallel_map` workers) — and all GC-owned objects on SKIP32 where a
+    // recoverable Wasm OOM can unwind mid-intern — must NEVER have their
+    // headers or string lengths mutated in place; track forwarding out-of-line
+    // in `ro_fwd`.
+#ifdef SKIP32
+    if (gc_owned != 0) {
+#else
     if (gc_owned == 2) {
+#endif
       void* existing = sk_ro_fwd_find(&ro_fwd, toCopy);
       if (existing != NULL) {
         *delayed.slot = existing;

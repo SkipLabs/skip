@@ -24,6 +24,10 @@ void sk_free_size(void* value, size_t size) {
   live_bytes -= size;
   free(value);
 }
+__attribute__((noreturn)) void SKIP_throw_cruntime(int32_t code) {
+  (void)code;
+  abort();
+}
 
 typedef struct Node {
   struct Node* left;

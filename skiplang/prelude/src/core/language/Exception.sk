@@ -145,6 +145,7 @@ fun throwExternalException(exc: UInt32): void {
 native fun etry<T>(f: () -> void, onError: () -> void): void;
 
 fun vtry<T>(f: () -> T, onError: Exception -> T): T {
+  prevExn = getExn();
   result: ?T = None();
   etry(
     () -> {
@@ -152,7 +153,7 @@ fun vtry<T>(f: () -> T, onError: Exception -> T): T {
     },
     () -> {
       !result = Some(onError(getExn()));
-      clearExn();
+      saveExn(prevExn);
     },
   );
   result.fromSome()

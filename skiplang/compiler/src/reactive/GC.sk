@@ -783,6 +783,7 @@ fun transformLocalGC(
   boxInitSlot = mutable UnorderedMap<(Int, Int), Int>[];
   boxFieldTys = mutable UnorderedMap<(Int, String), IR.Ty>[];
   boxInitTys = mutable UnorderedMap<(Int, Int), IR.Ty>[];
+  boxArgCount = mutable UnorderedMap<Int, Int>[];
   if (!liveStackBoxes.isEmpty()) {
     for (b in f.blocks) {
       for (i in b.instrs) {
@@ -794,6 +795,7 @@ fun transformLocalGC(
           | _ -> void
           }
         | IR.NewObject(r, _, args, true) if (liveStackBoxes.contains(r.id)) ->
+          boxArgCount.set(r.id, args.size());
           for ((ai, a) in args.items()) {
             types.maybeGet(a.id) match {
             | Some(aty) if (isGCPointer(aty)) -> boxInitTys.set((r.id, ai), aty)
@@ -853,13 +855,33 @@ fun transformLocalGC(
       slotTypes.push(types[id])
     }
   };
+  boxFieldSlotsByObj = mutable UnorderedMap<Int, mutable Vector<Int>>[];
   for (k in boxFieldTys.keys().collect(Array).sorted()) {
-    boxFieldSlot.set(k, slotTypes.size());
+    slot = slotTypes.size();
+    boxFieldSlot.set(k, slot);
+    boxFieldSlotsByObj.getOrAdd(k.i0, () -> mutable Vector[]).push(slot);
     slotTypes.push(boxFieldTys[k])
   };
   for (k in boxInitTys.keys().collect(Array).sorted()) {
-    boxInitSlot.set(k, slotTypes.size());
-    slotTypes.push(boxInitTys[k])
+    // A single-field stack box (such as a local mutable variable box) whose
+    // sole GC-pointer field is updated via `SetField` shares its `%gcframe`
+    // slot between `NewObject` initialization and `SetField` so overwriting
+    // the box releases the old value instead of pinning it for the entire
+    // function.
+    sharedSlot: ?Int = if (k.i1 == 0 && boxArgCount.maybeGet(k.i0) == Some(1)) {
+      boxFieldSlotsByObj.maybeGet(k.i0) match {
+      | Some(slots) if (slots.size() == 1) -> Some(slots[0])
+      | _ -> None()
+      }
+    } else {
+      None()
+    };
+    sharedSlot match {
+    | Some(slot) -> boxInitSlot.set(k, slot)
+    | None() ->
+      boxInitSlot.set(k, slotTypes.size());
+      slotTypes.push(boxInitTys[k])
+    }
   };
 
   // Invoke results are spilled at the start of their normal target block.

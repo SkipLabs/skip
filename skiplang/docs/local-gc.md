@@ -40,7 +40,7 @@ Skip separates ephemeral computation from shared immutable state:
    - Holds refcounted immutable `SKStore` state and interned constants.
    - **Address isolation**:
      - On `SKIP64`, persistent mappings (`mmap` at fixed base addresses + `.blobs`) and GC blocks (`posix_memalign`) occupy disjoint virtual address spaces.
-     - On `SKIP32`, both share the 1 GiB Wasm linear memory (`--initial-memory=1073741824`). To prevent a freed persistent 64 KiB segment from being immediately reused as a young GC block while a dead `OLD` GC object (or `remset` entry) still holds a stale pointer to that persistent address, `memory.c` quarantines segments and large blocks freed by `sk_pfree_size` (`sk32_quarantine_p_segs` / `sk32_p_large_free`). Quarantined segments are immediately reusable by `sk_palloc*`, and are released to `sk_malloc` (GC blocks) via `sk_memory_release_persistent_quarantine()` only after a Major GC sweeps all dead `OLD` GC objects and clears `remset`.
+     - On `SKIP32`, both share the 1 GiB Wasm linear memory (`--initial-memory=1073741824`). To prevent a freed persistent 64 KiB segment from being immediately reused as a young GC block while a dead `OLD` GC object (or `remset` entry) still holds a stale pointer to that persistent address, `memory.c` keeps persistent (`sk32_p_graph_partial` / `sk32_noscan_partial`) and ephemeral (`sk32_m_graph_partial`) small-segment pools disjoint and quarantines segments and large blocks freed from persistent pools (`sk32_quarantine_p_segs` / `sk32_p_large_free`). Quarantined segments are immediately reusable by `sk_palloc*`, and are released to `sk_malloc` (GC blocks) via `sk_memory_release_persistent_quarantine()` only after a Major GC sweeps all dead `OLD` GC objects and clears `remset`.
 
 ---
 
@@ -107,7 +107,7 @@ On `SKIP64`, `ReactiveGC.transformLocalGCNative` emits **zero shadow-stack frame
    - Uses `alloc_bits` (`__builtin_clzll`) to locate the nearest live allocation start `mem <= w` in O(1), handling exact object pointers, raw `mem` pointers, and interior pointers (LLVM LSR, string slices, C runtime locals).
    - Also performs a bounded forward lookahead (`(w, w + 512]`, `SK_GC_LSR_LOOKAHEAD_BYTES`) in `alloc_bits` (and for large objects `> 8 KiB`) so LLVM `-O2` LSR pre-decremented pointers (`arr - stride` landing in `[base, SK_GC_DATA_START)` or inside a preceding dead object) still mark the target array and update its evacuated children in place.
    - Resolves `mem` to a valid object header via `sk_gc_resolve_mem_to_obj` (discriminating strings by `(w0 & 2) != 0`, classes vs. arrays with safe 4 GiB-aligned vtable tracking `vt_4g` / `arr_vt_set`), and pushes `obj` only if `w < mem + total_bytes`.
-3. Also scans `sk_gc_exn_root`, `SKIP_getExn()`, and `pin_ring`.
+3. Also scans `sk_gc_exn_root`, `SKIP_getExn()`, and the growable pin table (`pin_inline[64]` + `pin_extra`).
 
 ### 5.2 Wasm32 (`SKIP32`): Exact Shadow Stack + C-Helper Pinning
 
@@ -118,7 +118,7 @@ Wasm linear memory cannot inspect the Wasm value stack, so `SKIP32` uses an exac
 - **Stack boxes**: `Escape.sk` (`demoteEscapingStackBoxes`) demotes escaping `onStack = true` boxes before `ReactiveAlloc` runs; non-escaping local-variable stack boxes mirror their GC-pointer fields into `%gcframe`.
 - **C/IR helper pinning**: C runtime helpers and LLVM support stubs that hold raw GC pointers across an allocation (`copy.c`, `string.c`, `obstack.c:SKIP_Obstack_shallowClone`, `Link.sk:@sk_backend_array_clone`) wrap the allocation with `SKIP_gc_pin_all_push()` / `SKIP_gc_pin_all_pop()`, forcing minor GC to promote in place while those C locals are live.
 - **C-to-Skip re-entry frames**: `context_sync.c` (`SKIP_context_sync_no_lock_v2`, `SKIP_context_sync_v2`), `runtime.c` (`sk_context_sync_prepare`), and `preamble32.ll` (`@SKIP_etry`, rooting `%onError.1` across `invoke`) push stack `sk_gc_frame_t` frames rooting locals across callbacks into Skip code.
-- **JS/Wasm boundary (`sk_types.ts`)**: JS-allocated arguments (`exportString`, `exportBytes`, `exportUInt32s`, `exportFloats`) are pinned via `SKIP_gc_pin` into the circular `pin_ring` (`SK_GC_PIN_RING_SIZE = 64`, cleared on top-level `runWithGc` exit). `Utils.{main,call,callWithException,etry,runWithGc,runCheckError,init}` save/restore `SKIP_gc_get_frame()` / `SKIP_gc_restore_frame()` on exception unwind, and `Utils.unwrapWasmException` calls `SKIP_clearExn()` after decoding an uncaught `WebAssembly.Exception` so `exn` and `sk_gc_exn_root` are never left dangling or pinning regions.
+- **JS/Wasm boundary (`sk_types.ts`)**: JS-allocated arguments (`exportString`, `exportBytes`, `exportUInt32s`, `exportFloats`) are pinned via `SKIP_gc_pin` into a growable pin table (`SK_GC_PIN_INLINE_CAP = 64` inline slots + dynamic `pin_extra`, cleared before `SKIP_destroy_Obstack` on outermost `runWithGc` exit). `Utils.{main,call,callWithException,etry,runWithGc,runCheckError,init}` save/restore `SKIP_gc_get_frame()` / `SKIP_gc_restore_frame()` on exception unwind, and `Utils.unwrapWasmException` / outermost `finally` blocks clear `exn`/`sk_gc_exn_root` (`SKIP_clearExn()`) and pins after decoding an uncaught `WebAssembly.Exception`.
 
 ---
 
@@ -176,7 +176,7 @@ On `SKIP32`, `sk_malloc` throws a recoverable Wasm exception (`ERROR_OUT_OF_MEMO
 - Entering at `region_depth == 0` pushes region slot `1` (`sk_gc_region_push`).
 - Nested `SKIP_new_Obstack()` calls at `region_depth >= 1` stay in the active region (`sk_gc_bypass_saved`, zero cursor flush), relying on the copying nursery to avoid flushing 64 KiB bump blocks on tiny inner `SKStore` regions.
 - Exiting calls `sk_gc_region_exit_common`:
-  - If `reg->escaped == 0`, `pin_all_depth == 0`, no external root (`sk_gc_exn_root`, `SKIP_getExn()`, `pin_ring`, or `sk_gc_stack_top` on `SKIP32`) points into `reg`, and (when returning a value) `reg` allocated enough blocks (`>= SK_GC_REGION_EVAC_MIN_BLOCKS = 32` or a large object): evacuates the return root into the parent region and frees all blocks/large objects of `reg` in O(1).
+  - If `reg->escaped == 0`, `pin_all_depth == 0`, no external root (`sk_gc_exn_root`, `SKIP_getExn()`, non-ignored pin entries, `sk_gc_stack_top` on `SKIP32`, or conservative native-stack roots for obstack-backed regions on `SKIP64`) points into `reg`, and (when returning a value) `reg` allocated enough blocks (`>= SK_GC_REGION_EVAC_MIN_BLOCKS = 32` or a large object): evacuates the return root into the parent region (updating any matching pin entries), frees all blocks/large objects of `reg` in O(1), and triggers a Major GC if `old_bytes_since_major >= major_threshold`.
   - Otherwise falls back to an O(1) **merge** into the parent region (`sk_gc_region_merge_into`), preserving all addresses safely.
 
 ### 8.2 Nestable `@gc` Function Region Scopes (`SKIP64` and `SKIP32`)
@@ -185,7 +185,7 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
 - **Entry**: `%gcregion = call ptr @SKIP_gc_region_enter()` (pushes up to depth 63).
 - **Normal `return`**: pops `%gcframe` first (on `SKIP32`), then calls `SKIP_gc_region_exit_void` (0 GC-pointer returns, reclaims even 1 block with zero copy), `SKIP_gc_region_exit_ptr` (1 GC-pointer return), or `SKIP_gc_region_exit_ptrs` (`N >= 2` GC-pointer returns via stack `%gcregion.roots`, preserving DAG sharing across returned pointers). Value-returning `@gc` scopes evacuate & reclaim in O(1) when the region allocated at least `SK_GC_REGION_MIN_BLOCKS` blocks (default `32` = 2 MiB) or any large object (and neither escaped nor is externally rooted), otherwise merging into the parent in O(1) with zero copying.
 - **Direct `throw`**: pops `%gcframe` first (on `SKIP32`), calls `SKIP_gc_region_exit_ptr(token, exn)` to evacuate the thrown exception into the parent region, updates `SKIP_gc_set_exn_root`, and throws.
-- **Caught exceptions (`vtry`)**: once `onError` returns normally (without re-throwing), `vtry` calls `SKIP_clearExn()` to clear `exn` and `sk_gc_exn_root` so a caught exception never pins enclosing regions.
+- **Caught exceptions (`vtry`)**: saves `prevExn = getExn()` before `etry` and restores it via `saveExn(prevExn)` once `onError` returns normally (clearing `exn` and `sk_gc_exn_root` to NULL at the top level while preserving any enclosing exception across nested `vtry`).
 - **Transitive exception unwind**: every potentially-throwing call inside a `@gc` function uses `invoke ... unwind label %gcregion.unwind`:
   - On `SKIP64`: Itanium `landingpad { ptr, i32 } cleanup` -> `SKIP_gc_region_unwind` -> `resume`.
   - On `SKIP32`: Wasm EH `cleanuppad` -> `SKIP_gc_region_unwind` -> `cleanupret`.
@@ -198,7 +198,7 @@ In `Emit.sk`, every non-intrinsic `@gc` function (without `@no_gc`) is marked `n
 
 - **Persistent Interning (`intern.c`)**:
   - `sk_intern_set_gc_owns_hook(sk_gc_owns_ptr)` classifies pointers as `0` (not GC), `1` (current thread's GC heap — may forward in place during interning), or `2` (parent thread's read-only GC heap during `parallel_map` — tracked in an out-of-line `ro_fwd` hash table so workers never mutate parent object headers).
-  - On `SKIP32`, `SKIP_intern_shared` pauses the `memory.c` OOM-to-GC hook (`sk_intern_set_gc_oom_pause_hooks` / `oom_pause_depth`) while temporarily forwarding GC headers in place, so a Major GC never observes `vtable | 1` forwarding tags from `intern.c`.
+  - On `SKIP32`, `SKIP_intern_shared` pauses the `memory.c` OOM-to-GC hook at entry (`sk_intern_set_gc_oom_pause_hooks` / `oom_pause_depth`) and tracks forwarding out-of-line in `ro_fwd` for all GC-owned objects so a recoverable mid-intern Wasm OOM never leaves mutated forwarding tags in live GC headers.
 - **`parallel_map` (`parallel_map.cpp`, `gc_heap.c`)**:
   - When the parent runs with `--gc` (`parent_gc != NULL`), each worker thread runs its own single-threaded thread-local GC heap (`SKIP_gc_worker_enable()`, compact 4–16 MiB nursery, `sk_gc_set_parent_heap(parent_gc)`), detaches it on exit (`SKIP_gc_worker_detach()`), transfers only worker-owned reachable objects into the parent's `SCAN`/`NOSCAN` spaces with `pin_all` + write barriers (`SKIP_gc_worker_transfer()`), and frees the worker heap (`SKIP_gc_worker_release()`).
   - Under `--no-gc` / `--one-shot` (obstack mode), workers fall back to `SKIP_new_Obstack()` / `SKIP_detach_Obstack()` / `SKIP_transfer_Obstack()`.

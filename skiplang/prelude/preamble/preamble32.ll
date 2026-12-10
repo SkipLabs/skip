@@ -51,9 +51,9 @@ declare void @SKIP_gc_enable() nounwind willreturn
 declare void @SKIP_gc_collect()
 declare void @SKIP_gc_collect_minor()
 declare ptr @SKIP_gc_region_enter() nounwind willreturn
-declare void @SKIP_gc_region_exit_void(ptr) nounwind willreturn
-declare ptr @SKIP_gc_region_exit_ptr(ptr, ptr) nounwind willreturn
-declare void @SKIP_gc_region_exit_ptrs(ptr, ptr, i32) nounwind willreturn
+declare void @SKIP_gc_region_exit_void(ptr) willreturn
+declare ptr @SKIP_gc_region_exit_ptr(ptr, ptr) willreturn
+declare void @SKIP_gc_region_exit_ptrs(ptr, ptr, i32) willreturn
 declare void @SKIP_gc_region_unwind(ptr) nounwind willreturn
 declare void @SKIP_gc_pin_all_push() nounwind willreturn
 declare void @SKIP_gc_pin_all_pop() nounwind willreturn
