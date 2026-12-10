@@ -132,7 +132,7 @@ build/libskip_runtime64.a build/libbacktrace.a &: $(PRELUDE_BUILD_SRCS)
 # the link must finish before the prelude sub-make looks for skc.
 # LIB_DIR points at the archive built for the stage0 links, so the prelude
 # Makefile copies it instead of running libbacktrace's configure again.
-stage0/lib/libstd.sklib: stage0/bin/skc $(shell find ../prelude/src -name '*.sk') ../prelude/preamble/preamble64.ll ../prelude/Makefile
+stage0/lib/libstd.sklib: stage0/bin/skc $(shell [ -d ../prelude/src ] && find ../prelude/src -name '*.sk') ../prelude/preamble/preamble64.ll ../prelude/Makefile
 	mkdir -p $(@D)
 	PATH=$$(realpath stage0/bin):$(PATH) OUT_DIR=$$(realpath stage0/lib) LIB_DIR=$$(realpath build) $(MAKE) -C ../prelude bootstrap
 
@@ -150,6 +150,16 @@ endif
 
 bootstrap_vtable = $(patsubst bootstrap/%.gz,build/%,$(wildcard bootstrap/$(1)_vtables64.ll.gz))
 bootstrap_vtable_obj = $(patsubst %.ll,%.o,$(call bootstrap_vtable,$(1)))
+
+STAGE0_OBJS = build/skc_out64.o $(call bootstrap_vtable_obj,skc) \
+	build/skargo_out64.o $(call bootstrap_vtable_obj,skargo) \
+	build/skfmt_out64.o $(call bootstrap_vtable_obj,skfmt)
+
+# Precompile the bootstrap LLVM IR modules into object files without requiring
+# prelude sources, so Docker builds can cache this ~2 min LLVM step across
+# prelude edits and share the OS-independent .o files across Debian and Ubuntu.
+.PHONY: stage0-objs
+stage0-objs: $(STAGE0_OBJS)
 
 stage0/bin/skc: build/skc_out64.o $(call bootstrap_vtable_obj,skc) build/libskip_runtime64.a build/libbacktrace.a
 	mkdir -p $(@D)
@@ -232,7 +242,7 @@ stage3/bin/skargo: $(call stage_dep,2)
 # compiler; skargo and skfmt are built using the skargo found in PATH and the
 # stageD compiler
 
-STAGED_SRC := $(shell find ../prelude/src ../arparser/src ../cli/src src -name '*.sk')
+STAGED_SRC = $(shell find ../prelude/src ../arparser/src ../cli/src src -name '*.sk' 2>/dev/null)
 
 stageD/bin/skc: $(STAGED_SRC) $(PRELUDE_BUILD_SRCS)
 	mkdir -p $(@D)

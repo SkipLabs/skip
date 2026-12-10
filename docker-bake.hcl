@@ -62,11 +62,20 @@ group "local" {
 # Targets
 # ---------------------------------------------------------------------------
 
+# Precompiled bootstrap LLVM IR objects (pure ELF relocatable .o files,
+# independent of glibc). Built once on Debian bookworm (faster base apt
+# install) and shared with the Ubuntu root Dockerfile via named context.
+target "stage0-objs" {
+  dockerfile = "skiplang/Dockerfile"
+  target     = "stage0-objs-export"
+}
+
 # Root Dockerfile — skiplang target (compiler only)
 target "skiplang" {
   dockerfile = "Dockerfile"
   target     = "skiplang"
   tags       = ["skiplabs/skiplang:latest"]
+  contexts   = { "stage0-objs" = "target:stage0-objs" }
 }
 
 # Separate Dockerfile for the bin-builder image (debian-based)
@@ -79,6 +88,7 @@ target "skiplang-bin-builder" {
 target "skip" {
   dockerfile = "Dockerfile"
   tags       = ["skiplabs/skip:latest"]
+  contexts   = { "stage0-objs" = "target:stage0-objs" }
 }
 
 # sql/Dockerfile — base target (tools only, no source)
