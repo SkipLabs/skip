@@ -462,7 +462,6 @@ int test_w8_void_exit_oom_check(void) {
 // grow.
 int test_w9_copy_roots_inflight_obj(void) {
   init_wasm_heap(14 * 1024 * 1024);
-  static uint32_t dummy_target[4] = {0, 0, 0, 0};
   size_t page_sz = 16384;
   sk_obstack_t* fake_page = (sk_obstack_t*)sk_malloc(page_sz);
   fake_page->size = page_sz;
@@ -470,8 +469,17 @@ int test_w9_copy_roots_inflight_obj(void) {
   sk_array_t* src_arr = (sk_array_t*)((char*)fake_page + sizeof(sk_obstack_t));
   src_arr->length = 1200;
   src_arr->vtable = ptr_arr_vtable;
+  // Place the shared target inside `fake_page` so range-filtered reference
+  // scanning still enqueues all 1200 slots and forces `st` to grow.
+  char* leaf_mem = (char*)fake_page + 8192;
+  *(void**)leaf_mem = node_vtable;
+  test_node_t* leaf = (test_node_t*)(leaf_mem + sizeof(void*));
+  leaf->a = NULL;
+  leaf->b = NULL;
+  leaf->val = 42;
+  leaf->pad = 0;
   void** elems = (void**)src_arr->data;
-  for (int i = 0; i < 1200; i++) elems[i] = &dummy_target[0];
+  for (int i = 0; i < 1200; i++) elems[i] = leaf;
   sk_cell_t page_cell;
   page_cell.key = fake_page;
   page_cell.value = (uint64_t)((uintptr_t)fake_page + page_sz);

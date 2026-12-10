@@ -182,14 +182,14 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
 
 for runtime_test_opt in -O0 -O2; do
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread \
     -fsanitize=undefined -fsanitize-trap=all \
     "$runtime_test_sources/region_checkpoint.c" -o "$runtime_test_dir/region-checkpoint"
   "$runtime_test_dir/region-checkpoint"
   # Keep every UBSan check, using traps so the optional diagnostic runtime is
   # not required by minimal LLVM installations such as the CI image.
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread \
     -fsanitize=undefined -fsanitize-trap=all \
     "$runtime_test_sources/reference_masks.c" -o "$runtime_test_dir/reference-masks"
   "$runtime_test_dir/reference-masks"
