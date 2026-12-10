@@ -895,19 +895,29 @@ mutable class BuildRunner(
     };
 
     if (unit.target.is_build_script()) {
-      if (this.bctx.build_config.requested_arch.isSome()) {
-        // Prevent a cross-target SKC_MCPU from breaking host build scripts.
+      if (
+        this.bctx.build_config.requested_arch.isSome() ||
+        (this.bctx.build_config.mcpu.isNone() &&
+          Environ.varOpt("SKC_MCPU").isSome())
+      ) {
+        // Prevent a cross-target or overridden SKC_MCPU from leaking into
+        // host build scripts.
         skc.env("SKC_MCPU", "")
       }
     } else {
-      this.bctx.build_config.mcpu.each(cpu -> {
-        hasExplicitMcpu = this.bctx.build_config.skc_extra_options.any(o ->
-          o == "--mcpu" || o.startsWith("--mcpu=")
-        );
-        if (!hasExplicitMcpu) {
-          skc.arg(`--mcpu=${cpu}`)
+      hasExplicitMcpu = this.bctx.build_config.skc_extra_options.any(o ->
+        o == "--mcpu" || o.startsWith("--mcpu=")
+      );
+      if (!hasExplicitMcpu) {
+        this.bctx.build_config.mcpu match {
+        | Some(cpu) -> skc.arg(`--mcpu=${cpu}`)
+        | None() ->
+          if (Environ.varOpt("SKC_MCPU").isSome()) {
+            // `--mcpu ""` explicitly cleared an inherited SKC_MCPU.
+            skc.env("SKC_MCPU", "")
+          }
         }
-      })
+      }
     };
 
     // TODO: Support this in a more generic way.

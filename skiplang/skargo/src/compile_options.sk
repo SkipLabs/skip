@@ -47,11 +47,15 @@ fun resolve_profile(profile_opt: ?String, release: Bool): ?String {
 
 fun resolve_mcpu(cli_opt: ?String, env_opt: ?String): ?String {
   cli_opt match {
-  | Some(s) if (!s.trim().isEmpty()) -> Some(s.trim())
-  | _ ->
+  | Some(s) ->
+    trimmed = s.trim();
+    if (trimmed.isEmpty()) None() else Some(trimmed)
+  | None() ->
     env_opt match {
-    | Some(s) if (!s.trim().isEmpty()) -> Some(s.trim())
-    | _ -> None()
+    | Some(s) ->
+      trimmed = s.trim();
+      if (trimmed.isEmpty()) None() else Some(trimmed)
+    | None() -> None()
     }
   }
 }
