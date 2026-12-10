@@ -183,10 +183,20 @@ fun main(): void {
   lastGCArg: ?String = None();
   lastCodegenUnitsArg: ?String = None();
   argvVec = mutable Vector<String>[];
+  trailingVec = mutable Vector<String>[];
+  afterDoubleDash = false;
   argIdx = 0;
   while (argIdx < rawArgv.size()) {
     arg = rawArgv[argIdx];
-    if (arg == "--incremental-backend" || arg == "--no-incremental-backend") {
+    if (afterDoubleDash) {
+      trailingVec.push(arg)
+    } else if (arg == "--") {
+      !afterDoubleDash = true;
+      trailingVec.push(arg)
+    } else if (
+      arg == "--incremental-backend" ||
+      arg == "--no-incremental-backend"
+    ) {
       !lastBackendArg = Some(arg)
     } else if (arg == "--gc" || arg == "--no-gc") {
       !lastGCArg = Some(arg)
@@ -203,6 +213,7 @@ fun main(): void {
   lastBackendArg.each(a -> argvVec.push(a));
   lastGCArg.each(a -> argvVec.push(a));
   lastCodegenUnitsArg.each(a -> argvVec.push(a));
+  trailingVec.each(a -> argvVec.push(a));
   argv = argvVec.toArray();
   results = Cli.parseArgsFrom(cmd, argv);
   if (results.error.isNone() && results.getBool("help")) {
