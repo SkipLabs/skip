@@ -29,72 +29,44 @@
 #   is green again and GitHub auto-merge actually MERGES the PR, and only then
 #   moves to the next one.
 #
-# Usage: bin/merge-bot.sh [options] <command> [args]
+# Usage: bin/merge-bot.sh [options] [command] [args]
 #
-# Commands:
-#   scan                 List ready PRs (auto-merge + green CI; JSON on stdout,
-#                        up-to-date first, then fastest expected CI first)
-#   pick                 Print the scheduling decision as JSON:
-#                        {"action":"wait","pr":N}   green+up-to-date, wait for
-#                                                    the merge
-#                        {"action":"rebase","pr":N} green but needs rebase,
-#                                                    fastest expected CI first
-#                        {"action":"idle"}         nothing ready
-#   retry-red [--include-unautod]
-#                        Retry PRs whose CI is currently RED (auto-merge on):
-#                        rebase each onto origin/main and push (the push
-#                        re-triggers CI on the new head), one at a time, then
-#                        run the normal process loop. Use after landing a CI
-#                        fix on main: red-CI PRs are otherwise never
-#                        considered. PRs already up-to-date whose CI is still
-#                        red need a manual CI re-run (head unchanged -> no
-#                        push -> no new CI); those are only reported.
-#                        --include-unautod also retries red-CI PRs whose
-#                        auto-merge the bot itself disabled (it comments
-#                        "disabled auto-merge" when it does): auto-merge is
-#                        re-enabled for them first (MERGE_BOT_INCLUDE_UNAUTOD=1)
-#   status <pr>          Print the PR's current state as JSON
-#   board                One-shot plain-text dashboard: bot alive?, decision,
-#                        queue (per-PR bucket: rebase / wait-merge / ci-running /
-#                        stacked / ignored-red), in-flight worktrees, recent log
-#   ui [--start] [sec]   Unified interactive TUI (also launched by bare
-#   watch [sec]          `bin/merge-bot.sh` on a TTY, or `run` on a TTY with
-#                        --start): shows the live dashboard + lets you control
-#                        the bot (s: start/stop, d: detach, q: quit) and run
-#                        user-facing actions (↑/↓ select, l: enqueue PR #,
-#                        u: unauto, a: abort, o: open in browser, P: process,
-#                        R/U: retry-red, r: refresh, ?: help). Falls back to
-#                        the plain refreshing board when not a TTY or NO_COLOR
-#                        is set. `run`/`process` also self-update when a newer
-#                        version lands on origin/main (MERGE_BOT_NO_SELF_UPDATE=1)
-#   prepare <pr>         Rebase the PR onto origin/main in the bot's worktree.
-#                        Conflicts that only touch `version = "..."` lines in
-#                        Skargo.toml files are resolved automatically (the PR's
-#                        intended bump kind vs the merge-base version is applied
-#                        on top of main's version) and the rebase is continued;
-#                        anything else is left for the conflict fixer
-#                        Exit 0 = rebased cleanly (JSON on stdout);
-#                        exit 10 = conflicts, worktree left mid-rebase (JSON
-#                        with worktree/conflicted/verdict_file on stdout);
-#                        exit 11 = not processable (draft, no auto-merge,
-#                        fork without maintainer edits)
-#   push <pr>            Push the prepared worktree head to the PR branch
-#                        (--force-with-lease; refuses a dirty worktree)
-#   abort <pr>           Abort any in-progress rebase and drop the worktree
-#   wait <pr> [timeout]  Wait until the PR is MERGED. Exit 0 = merged,
-#                        11 = closed, 12 = required CI failed, 13 = timeout,
-#                        14 = auto-merge was disabled meanwhile, 15 = staled
-#                        (main moved while waiting and CI on the head is
-#                        complete; caller should re-rebase)
-#   comment <pr> <file>  Post a comment from a body file
-#   enqueue <pr>         Enable auto-merge on the PR, or add the `merge-queue`
-#                        label when GitHub auto-merge is unavailable (e.g. clean)
+# Interactive UI (user-facing, on a TTY):
+#   (no command)         Launch the unified TUI dashboard + bot controller
+#   ui [--start] [sec]   Same as bare invocation (--start auto-starts the bot;
+#   watch [sec]          default 5s refresh; non-TTY/NO_COLOR falls back to board)
+#   run                  On a TTY, launches the unified UI with --start
+#
+#   UI keybindings:
+#     j / ↓, k / ↑       Select PR in queue
+#     s                  Start / stop the merge-bot daemon
+#     l                  Enqueue any PR # (auto-merge, or merge-queue label)
+#     o / u / a / P      Open in browser / unauto / abort worktree / process PR
+#     R / U              Run retry-red / retry-red --include-unautod
+#     r / ? / d / q      Refresh / help / detach (leave bot running) / quit
+#
+# Script-facing CLI commands (non-interactive, keep exact args):
+#   run --headless       Run the unattended daemon loop (auto-updates from main
+#                        unless MERGE_BOT_NO_SELF_UPDATE=1)
+#   board                One-shot plain-text dashboard (decision, queue, log)
+#   scan                 List ready PRs as JSON (up-to-date first, then fastest CI)
+#   pick                 Print scheduling decision as JSON (wait / rebase / idle)
+#   status <pr>          Print one PR's current state as JSON
+#   enqueue <pr>         Enable auto-merge, or add `merge-queue` if already clean
 #   unauto <pr>          Disable auto-merge and remove `merge-queue` on the PR
-#   process <pr>         prepare [+ conflict fixer] + push + wait/fix-CI loop
-#   run [--headless]     Start the bot: on a TTY launches the unified UI with
-#                        auto-start; pass --headless (or non-TTY) to run the
-#                        daemon loop without a UI
-#   --selftest           Unit-test the readiness/CI-estimate jq logic and exit
+#   prepare <pr>         Rebase PR onto origin/main in a worktree (auto-resolves
+#                        version-only Skargo.toml conflicts; exit 0 clean,
+#                        10 conflicts, 11 not processable)
+#   push <pr>            Force-with-lease push the prepared worktree head
+#   abort <pr>           Abort any in-progress rebase and drop the worktree
+#   wait <pr> [timeout]  Wait until MERGED (exit 0 merged, 11 closed, 12 CI red,
+#                        13 timeout, 14 auto-merge off, 15 staled/BEHIND)
+#   comment <pr> <file>  Post a PR comment from a file
+#   process <pr>         Run prepare [+ conflict fixer] + push + wait/fix-CI loop
+#   retry-red [--include-unautod]
+#                        Rebase & re-trigger CI on red-CI queued PRs (pass
+#                        --include-unautod to also retry bot-disabled PRs)
+#   --selftest           Run built-in jq, fast-path, and TUI unit tests and exit
 #
 # Options (also settable via env vars):
 #   --repo OWNER/REPO    Target repo (default: parsed from origin; MERGE_BOT_REPO)
@@ -222,11 +194,26 @@ die() { echo "error: $*" >&2; exit 1; }
 usage() { sed -n '3,/^set -euo pipefail/{/^set -euo pipefail/d;s/^#\{0,1\} \{0,1\}//;p;}' "$0"; }
 
 LOG_FILE=""
+LOG_STDERR_IS_FILE=0
+init_log_file() { # detect when stderr is already redirected to $LOG_FILE so log() never duplicates lines
+    LOG_STDERR_IS_FILE=0
+    if [ "${MERGE_BOT_STDERR_IS_LOG:-0}" = "1" ]; then
+        LOG_STDERR_IS_FILE=1
+        return 0
+    fi
+    if [ -n "$LOG_FILE" ] && [ -e "$LOG_FILE" ] && command -v perl >/dev/null 2>&1; then
+        if perl -e 'my @a=stat(STDERR); my @b=stat($ARGV[0]); exit((@a && @b && $a[0]==$b[0] && $a[1]==$b[1]) ? 0 : 1)' "$LOG_FILE"; then
+            LOG_STDERR_IS_FILE=1
+        fi
+    fi
+}
 log() {
     local line
     line="[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
     echo "$line" >&2
-    if [ -n "$LOG_FILE" ]; then echo "$line" >>"$LOG_FILE"; fi
+    if [ -n "$LOG_FILE" ] && [ "$LOG_STDERR_IS_FILE" != "1" ]; then
+        echo "$line" >>"$LOG_FILE"
+    fi
 }
 
 rotate_log_if_large() { # keep the log bounded (~2 MiB -> rotate once to .log.1)
@@ -691,7 +678,7 @@ ui_start_bot() { # starts headless `run --headless` in background; echoes PID on
         printf '%s' "$pid"
         return 0
     fi
-    nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} run --headless >>"$LOG_FILE" 2>&1 </dev/null &
+    MERGE_BOT_STDERR_IS_LOG=1 nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} run --headless >>"$LOG_FILE" 2>&1 </dev/null &
     UI_OWNED_BOT_PID=$!
     # wait briefly for lock acquisition so the header reflects RUNNING
     local i=0
@@ -722,7 +709,7 @@ ui_stop_bot() { # stops the running bot cleanly via SIGTERM; returns 0 if stoppe
 
 board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/work/log
     resolve_repo
-    local now lockdir pid alive owner skip_json prs scan dec dash works w head branch dirty logj
+    local now lockdir pid alive owner skip_json prs inflight ipr scan dec dash works w head branch dirty logj
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     alive="not running (no lock)"
     lockdir="$STATE_DIR/lock.d"
@@ -741,8 +728,15 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     fi
     prs=$(ghw pr list --state open --limit 100 \
         --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
+    inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
     scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     dec=$(printf '%s' "$scan" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
+    ipr=$(jq -r '.[0].number // empty' <<<"$inflight")
+    if [ -n "$ipr" ]; then
+        local icount
+        icount=$(jq 'length' <<<"$inflight")
+        dec=$(jq -nc --argjson pr "$ipr" --argjson count "$icount" --argjson next "$dec" '{action:"wait-inflight", pr:$pr, count:$count, next:$next}')
+    fi
     dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" "$JQ_DASH" 2>/dev/null || echo '[]')
     works='[]'
     if [ -d "$STATE_DIR/work" ]; then
@@ -761,8 +755,8 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         logj=$(tail -n 80 "$LOG_FILE" 2>/dev/null | perl -pe 's/^.*\r//' | jq -R . | jq -s .)
     fi
     jq -n --arg now "$now" --arg repo "$REPO" --arg alive "$alive" --arg sd "$STATE_DIR" \
-        --argjson dec "$dec" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" \
-        '{now:$now, repo:$repo, alive:$alive, state_dir:$sd, decision:$dec, dash:$dash, work:$works, log:$log}'
+        --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" \
+        '{now:$now, repo:$repo, alive:$alive, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log}'
 }
 
 cmd_board() {
@@ -771,6 +765,11 @@ cmd_board() {
     echo "merge-bot board — $(jq -r '.now // ""' <<<"$d")  repo=$(jq -r '.repo // "?"' <<<"$d")"
     echo "bot: $(jq -r '.alive // "?"' <<<"$d")   state-dir: $(jq -r .state_dir <<<"$d")"
     echo "decision: $(jq -c .decision <<<"$d")"
+    if [ "$(jq '(.racing // []) | length' <<<"$d")" -gt 0 ]; then
+        echo
+        echo "racing (up-to-date + auto-merge + CI running):"
+        jq -r '(.racing // [])[] | "  #\(.number)\t\(.mergeStateStatus)\t\(.title)"' <<<"$d"
+    fi
     echo
     echo "queue (open PRs with auto-merge):"
     if [ "$(jq '.dash | length' <<<"$d")" = "0" ]; then
@@ -853,6 +852,27 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         frame+=("│ ${C_RED}$(tui_fit "⚠ $(jq -r .error <<<"$d") — retrying; see $LOG_FILE" "$cw")${C_RESET} │")
     fi
     case "$act" in
+        wait-inflight)
+            pr=$(jq -r '.decision.pr // "?"' <<<"$d")
+            local rcnt nact npr nest next_str=""
+            rcnt=$(jq -r '.decision.count // 1' <<<"$d")
+            nact=$(jq -r '.decision.next.action // "idle"' <<<"$d")
+            case "$nact" in
+                rebase)
+                    npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
+                    nest=$(jq -r '.decision.next.est // "?"' <<<"$d")
+                    next_str=" · next: REBASE #$npr (est-CI ${nest}s)"
+                    ;;
+                wait)
+                    npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
+                    next_str=" · next: WAIT #$npr"
+                    ;;
+            esac
+            if [ "$rcnt" -gt 1 ]; then
+                frame+=("│ ${C_BLUE}$(tui_fit "▶ waiting on ${rcnt} racing PRs (up-to-date + CI running)${next_str}" "$cw")${C_RESET} │")
+            else
+                frame+=("│ ${C_BLUE}$(tui_fit "▶ waiting on #$pr (up-to-date + CI running)${next_str}" "$cw")${C_RESET} │")
+            fi ;;
         rebase)
             pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
             frame+=("│ ${C_YELLOW}$(tui_fit "▶ decision: REBASE #$pr (est-CI ${est}s)" "$cw")${C_RESET} │") ;;
@@ -865,31 +885,54 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             frame+=("│ $(tui_fit "▶ decision: $act" "$cw") │") ;;
     esac
     if [ "$UI_HELP" = "1" ]; then
-        frame+=("$(tui_hline '├' ' KEYBINDINGS (press ? or Esc to close) ' '┤' "$W")")
+        frame+=("$(tui_hline '├' ' HELP & KEYBINDINGS (press ?, h, or Esc to close) ' '┤' "$W")")
         local -a hlines=(
             "  Navigation:"
             "    j / ↓        Select next PR in queue"
             "    k / ↑        Select previous PR in queue"
-            "  Bot & Queue Actions:"
-            "    s            Start or stop the merge-bot daemon"
-            "    l            Enqueue any PR # (auto-merge or merge-queue label)"
-            "    r            Refresh dashboard now"
-            "    R            Run retry-red in background (when bot is stopped)"
-            "    U            Run retry-red --include-unautod in background"
-            "  Selected PR Actions:"
+            "  Bot & Queue:"
+            "    s            Start or stop the background merge-bot daemon"
+            "    l            Enqueue any PR # (enables auto-merge, or adds '${QUEUE_LABEL}' if clean)"
+            "    r            Refresh dashboard immediately"
+            "    R            Run retry-red in background (stop bot first)"
+            "    U            Run retry-red --include-unautod in background (stop bot first)"
+            "  Selected PR:"
             "    o            Open selected PR in browser"
-            "    u            Disable auto-merge & remove merge-queue label"
+            "    u            Remove selected PR from queue (disable auto-merge + '${QUEUE_LABEL}')"
             "    a            Abort rebase & clean up worktree for selected PR"
-            "    P            Process selected PR once (when bot is stopped)"
+            "    P            Process selected PR once in background (stop bot first)"
             "  Session:"
             "    d            Detach UI (leave bot running in background)"
             "    q            Quit UI (stops bot if started from this UI)"
-            "    ?            Toggle this help screen"
+            "    ? / h / Esc  Toggle / close this help screen"
+            ""
+            "  Queue Buckets (auto-merge enabled OR '${QUEUE_LABEL}' label set):"
+            "    wait-merge   Green + up-to-date — GitHub auto-merge (or bot for label) lands it"
+            "    ci-running   CI pending (bot waits if up-to-date + auto-merge before picking next)"
+            "    rebase       Green + behind/conflicting — picked fastest expected CI first"
+            "    stacked      Deferred until parent PR merges (non-main base or Stacked on #N)"
+            "    ignored-red  Red CI — skipped until fixed or retried with R / U"
         )
         for line in "${hlines[@]}"; do
             frame+=("│ $(tui_fit "$line" "$cw") │")
         done
     else
+        local -a racing_rows=()
+        while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), .title] | @tsv' <<<"$d")
+        if [ "${#racing_rows[@]}" -gt 0 ]; then
+            frame+=("$(tui_hline '├' ' RACING (up-to-date + auto-merge + CI running) ' '┤' "$W")")
+            local w_rpr=4 w_rmss=7 rnum rmss rtitle rline
+            for line in "${racing_rows[@]}"; do
+                IFS=$'\t' read -r rnum rmss rtitle <<<"$line"
+                [ $((${#rnum} + 1)) -gt "$w_rpr" ] && w_rpr=$((${#rnum} + 1))
+                [ "${#rmss}" -gt "$w_rmss" ] && w_rmss=${#rmss}
+            done
+            for line in "${racing_rows[@]}"; do
+                IFS=$'\t' read -r rnum rmss rtitle <<<"$line"
+                printf -v rline '  %-*s  %-*s  %s' "$w_rpr" "#$rnum" "$w_rmss" "$rmss" "$rtitle"
+                frame+=("│ ${C_BLUE}$(tui_fit "$rline" "$cw")${C_RESET} │")
+            done
+        fi
         frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge / merge-queue) ' '┤' "$W")")
         local -a rows=()
         local sreason idx=0
@@ -902,6 +945,26 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         else
             [ "$UI_SEL_IDX" -ge "$UI_ROW_COUNT" ] && UI_SEL_IDX=$((UI_ROW_COUNT - 1))
             [ "$UI_SEL_IDX" -lt 0 ] && UI_SEL_IDX=0
+            # Compute column widths across all rows for clean alignment
+            local w_pr=4 w_bkt=11 w_det=8 w_mss=7 det
+            for line in ${rows[@]+"${rows[@]}"}; do
+                IFS=$'\t' read -r bucket num est mss sreason title <<<"$line"
+                [ $((${#num} + 1)) -gt "$w_pr" ] && w_pr=$((${#num} + 1))
+                [ "${#bucket}" -gt "$w_bkt" ] && w_bkt=${#bucket}
+                if [ "$bucket" = "ignored-red" ]; then
+                    det="red"
+                elif [ "$bucket" = "stacked" ]; then
+                    det=$sreason
+                    [ "$det" = "-" ] && det="stacked"
+                else
+                    det="est=${est}s"
+                fi
+                [ "${#det}" -gt "$w_det" ] && w_det=${#det}
+                [ "${#mss}" -gt "$w_mss" ] && w_mss=${#mss}
+            done
+            local hdr
+            printf -v hdr '  %-*s  %-*s  %-*s  %-*s  %s' "$w_pr" "PR" "$w_bkt" "BUCKET" "$w_det" "DETAIL" "$w_mss" "STATUS" "TITLE"
+            frame+=("│ ${C_DIM}$(tui_fit "$hdr" "$cw")${C_RESET} │")
             for line in ${rows[@]+"${rows[@]}"}; do
                 IFS=$'\t' read -r bucket num est mss sreason title <<<"$line"
                 local col="$C_RESET" prefix="  "
@@ -918,13 +981,14 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     col="${col}${C_REV}"
                 fi
                 if [ "$bucket" = "ignored-red" ]; then
-                    plain="${prefix}#${num}  $bucket  mss=$mss  $title"
+                    det="red"
                 elif [ "$bucket" = "stacked" ]; then
-                    [ "$sreason" = "-" ] && sreason="stacked"
-                    plain="${prefix}#${num}  $bucket  ${sreason}  $title"
+                    det=$sreason
+                    [ "$det" = "-" ] && det="stacked"
                 else
-                    plain="${prefix}#${num}  $bucket  est=${est}s  mss=$mss  $title"
+                    det="est=${est}s"
                 fi
+                printf -v plain '%s%-*s  %-*s  %-*s  %-*s  %s' "$prefix" "$w_pr" "#$num" "$w_bkt" "$bucket" "$w_det" "$det" "$w_mss" "$mss" "$title"
                 frame+=("│ ${col}$(tui_fit "$plain" "$cw")${C_RESET} │")
                 idx=$((idx + 1))
             done
@@ -1024,7 +1088,7 @@ ui_run_bg() { # $1=label $2...=subcommand + args; runs in background when bot is
         UI_MSG="⚠ Bot is running (pid $pid) — press s to stop it before running $label"
         return 1
     fi
-    nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+    MERGE_BOT_STDERR_IS_LOG=1 nohup bash "$0" ${SELF_GLOBAL_ARGS[@]+"${SELF_GLOBAL_ARGS[@]}"} "$@" >>"$LOG_FILE" 2>&1 </dev/null &
     UI_MSG="✓ Started $label (pid $!) — watch LOG"
     return 0
 }
@@ -1034,7 +1098,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw
     case "$key" in
         q) return 1 ;;
         d) return 2 ;;
-        '?')
+        '?' | h)
             UI_HELP=$((1 - UI_HELP))
             return 3
             ;;
@@ -2925,7 +2989,13 @@ EOF
     td_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5 </dev/null)
     check "tui_draw: renders selected marker on first row" "1" "$(grep -c '▸ #10' <<<"$td_out")"
     check "tui_draw: renders PR title when stackedReason is empty" "1" "$(grep -c 'first' <<<"$td_out")"
+    check "tui_draw: aligns queue columns with header" "1" "$(grep -c 'PR.*BUCKET.*DETAIL.*STATUS.*TITLE' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
+    local td_inf td_inf_out
+    td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"count":2,"next":{"action":"rebase","pr":2055,"est":120}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","title":"first racer"},{"number":2068,"mergeStateStatus":"BLOCKED","title":"second racer"}],"dash":[],"work":[],"log":[]}'
+    td_inf_out=$(COLUMNS=120 LINES=24 tui_draw "$td_inf" 5 </dev/null)
+    check "tui_draw: shows wait-inflight racing count and next decision" "1" "$(grep -c 'waiting on 2 racing PRs (up-to-date + CI running) · next: REBASE #2055 (est-CI 120s)' <<<"$td_inf_out")"
+    check "tui_draw: renders RACING section with all racing PRs" "1/1/1" "$(grep -c 'RACING (up-to-date' <<<"$td_inf_out")/$(grep -c '#2066.*first racer' <<<"$td_inf_out")/$(grep -c '#2068.*second racer' <<<"$td_inf_out")"
     UI_ROW_COUNT=2 UI_SEL_IDX=0 UI_HELP=0
     td_rc=0; tui_dispatch_key "DOWN" || td_rc=$?
     check "tui_dispatch_key DOWN: moves selection to index 1 (rc=3 local redraw)" "1/3" "$UI_SEL_IDX/$td_rc"
@@ -2952,6 +3022,22 @@ EOF
     check "bot_pid: returns live pid" "$$" "$(bot_pid)"
     STATE_DIR=$saved_bp_sd
     rm -rf "$bpdir"
+
+    # log deduplication: when stderr is redirected to LOG_FILE, log() writes once (not twice)
+    local lfile saved_lf saved_lsif
+    lfile=$(mktemp)
+    saved_lf=$LOG_FILE saved_lsif=$LOG_STDERR_IS_FILE
+    (
+        LOG_FILE=$lfile
+        init_log_file
+        log "dedup-check"
+    ) 2>>"$lfile"
+    check "log: writes once when stderr is redirected to LOG_FILE" "1" "$(grep -c 'dedup-check' "$lfile")"
+    LOG_FILE=$lfile LOG_STDERR_IS_FILE=0
+    log "separate-check" 2>/dev/null
+    check "log: writes to LOG_FILE when stderr is separate" "1" "$(grep -c 'separate-check' "$lfile")"
+    LOG_FILE=$saved_lf LOG_STDERR_IS_FILE=$saved_lsif
+    rm -f "$lfile"
 
     # self-update plan: origin has a newer script than the running one
     local su saved_sd saved_clone saved_state
@@ -3048,6 +3134,7 @@ main() {
     resolve_repo # resolves REPO and derives the default per-repo STATE_DIR
     mkdir -p "$STATE_DIR"
     LOG_FILE="$STATE_DIR/merge-bot.log"
+    init_log_file
     local cmd=${1:-}
     if [ $# -gt 0 ]; then shift; fi
     case "$cmd" in
