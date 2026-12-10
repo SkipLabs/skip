@@ -171,9 +171,43 @@ mutable class BuildRunner(
     res.collect(Array)
   }
 
+  private readonly fun skips_link(unit: Unit): Bool {
+    is_wasm = unit.arch match {
+    | TargetArchTriple(t) -> t.isWasm32()
+    | _ -> false
+    };
+    this.bctx.build_config.no_link &&
+      !is_wasm &&
+      unit.target.kind is (
+        BinTarget _ | TestTarget _ | LibTarget(LibraryTypeCdylib())
+      )
+  }
+
   private mutable fun unit_is_dirty(unit: Unit): Bool {
-    if (this.outputs_for(unit).any(output -> !FileSystem.exists(output.path))) {
-      return true
+    if (this.skips_link(unit)) {
+      if (
+        !FileSystem.exists(this.link_plan_file_for(unit)) ||
+        this.outputs_for(unit).any(output ->
+          !FileSystem.exists(output.path + ".ll") &&
+            !FileSystem.exists(output.path + ".objs") &&
+            !FileSystem.exists(output.path + ".llvm")
+        )
+      ) {
+        return true
+      }
+    } else {
+      if (
+        this.outputs_for(unit).any(output -> !FileSystem.exists(output.path))
+      ) {
+        return true
+      };
+      link_status_path = this.link_status_file_for(unit);
+      if (
+        FileSystem.exists(link_status_path) &&
+        FileSystem.readTextFile(link_status_path) != "complete"
+      ) {
+        return true
+      }
     };
     fingerprint_file = this.fingerprint_file_for(unit);
     if (!FileSystem.exists(fingerprint_file)) {
@@ -305,7 +339,7 @@ mutable class BuildRunner(
 
       // Hardlink targets don't compile — just create the link.
       if (unit.target.kind is HardlinkTarget _) {
-        if (!check) {
+        if (!check && !this.bctx.build_config.no_link) {
           this.prepare_unit(unit);
           this.link_targets(unit)
         };
@@ -413,7 +447,7 @@ mutable class BuildRunner(
             !k = k + 1
           };
           if (!earlier_done) break void;
-          if (!check) {
+          if (!check && !this.bctx.build_config.no_link) {
             this.prepare_unit(unit);
             this.link_targets(unit)
           };
@@ -673,10 +707,10 @@ mutable class BuildRunner(
     };
     if (inf.separate_link) {
       this.link_cmd(inf.unit, p) match {
-      | Some(link_cmd) ->
+      | Some(link_cmd) if (!this.skips_link(inf.unit)) ->
         this.respawn(inf, link_cmd, true);
         return ReapRunning()
-      | None() -> void
+      | _ -> void
       }
     };
     // Check-mode roots only run `skc --check`: no link, no fingerprint.
@@ -721,6 +755,7 @@ mutable class BuildRunner(
   }
 
   private mutable fun link_targets(unit: Unit): void {
+    if (this.skips_link(unit)) return void;
     for (output in this.outputs_for(unit)) {
       for (dst_opt in Array[output.hardlink, output.export_path]) {
         dst_opt match {
@@ -878,7 +913,10 @@ mutable class BuildRunner(
     profile_options = skc_profile_options(unit.profile).concat(
       if (one_shot) {
         skc_one_shot_options(unit.profile){
-          include_codegen_units => !has_codegen_units_override,
+          // `--no-link` requests IR only; omitting default `--codegen-units=8`
+          // prevents `skc` from running internal `clang++ -c` object codegen.
+          include_codegen_units => !has_codegen_units_override &&
+            !this.bctx.build_config.no_link,
         }
       } else {
         Array[]
@@ -1015,15 +1053,19 @@ mutable class BuildRunner(
   ): void {
     if (!separate_link) return void;
     this.link_cmd(unit, p) match {
-    | Some(link_cmd) ->
+    | Some(link_cmd) if (!this.skips_link(unit)) ->
       _ = this.run_cmd(link_cmd);
       FileSystem.writeTextFile(this.link_status_file_for(unit), "complete")
-    | None() -> void
+    | _ -> void
     }
   }
 
   private mutable fun link_status_file_for(unit: Unit): String {
     Path.join(this.fingerprint_dir_for(unit), "link-status")
+  }
+
+  private mutable fun link_plan_file_for(unit: Unit): String {
+    Path.join(this.fingerprint_dir_for(unit), "link-args")
   }
 
   // The external link for `unit` after a `--no-link` skc run `p`, or None()
@@ -1047,7 +1089,7 @@ mutable class BuildRunner(
     };
     // A cached compiler backend has no new stdout side effect. Retain its
     // link plan per unit so an unchanged LLVM module can still be linked.
-    link_plan_path = Path.join(this.fingerprint_dir_for(unit), "link-args");
+    link_plan_path = this.link_plan_file_for(unit);
     link_output = if (
       !p.stdout.contains("---LINK_ARGS_BEGIN---") &&
       FileSystem.exists(link_plan_path)
@@ -1073,7 +1115,7 @@ mutable class BuildRunner(
     // skc commits its cache before the external linker runs. A failed link
     // must be retried even when an older executable still exists.
     FileSystem.writeTextFile(link_status_path, "pending");
-    Some(ProcessBuilder::create{cmd, args})
+    Some(parallel_split_ll_link_cmd(cmd, args))
   }
 
   private readonly fun run_cmd(
@@ -1350,6 +1392,101 @@ fun redirect_argv(
     stdout_path,
     stderr_path,
   ].concat(argv)
+}
+
+const kParallelSplitLinkScript: String = "set -eu; " +
+  "cc=$1; opt=$2; target=$3; reloc=$4; n=$5; shift 5; " +
+  "pids=''; i=0; " +
+  "while [ \"$i\" -lt \"$n\" ]; do " +
+  "  ll=$1; shift; " +
+  "  if [ -n \"$reloc\" ]; then " +
+  "    \"$cc\" \"$opt\" \"$target\" -Wno-override-module \"$reloc\" -c \"$ll\" -o \"$ll.o\" & " +
+  "  else " +
+  "    \"$cc\" \"$opt\" \"$target\" -Wno-override-module -c \"$ll\" -o \"$ll.o\" & " +
+  "  fi; " +
+  "  pids=\"$pids $!\"; i=$((i + 1)); " +
+  "done; " +
+  "status=0; for pid in $pids; do wait \"$pid\" || status=1; done; " +
+  "[ \"$status\" -eq 0 ] || exit \"$status\"; " +
+  "exec \"$cc\" \"$@\"";
+
+private fun is_unsupported_parallel_compile_flag(arg: String): Bool {
+  arg == "-g" ||
+    arg.startsWith("-g") ||
+    arg.startsWith("-fsanitize") ||
+    arg.startsWith("-flto") ||
+    arg.startsWith("-march=") ||
+    arg.startsWith("-mcpu=") ||
+    arg.startsWith("-mtune=") ||
+    arg == "-fpie" ||
+    arg == "-fPIE" ||
+    arg == "-Xclang" ||
+    arg == "-mllvm"
+}
+
+// When `skc --one-shot --split-support-module` emits multiple `.ll` inputs
+// (e.g. `<name>.ll` and `<name>.vtables.ll`, such as with `--codegen-units=1`
+// or an older bootstrap `skc`), a single `clang++` invocation compiles them
+// serially. Compile each distinct `.ll` input to `.ll.o` concurrently before
+// invoking the final link, bailing out conservatively when unsupported
+// compile-time flags are present.
+fun parallel_split_ll_link_cmd(
+  cmd: String,
+  args: Array<String>,
+): mutable ProcessBuilder {
+  if (cmd != "clang++" || args.any(is_unsupported_parallel_compile_flag)) {
+    return ProcessBuilder::create{cmd, args}
+  };
+  ll_files = mutable Vector<String>[];
+  ll_set = mutable UnorderedSet<String>[];
+  link_args = mutable Vector<String>[];
+  after_dash_o = false;
+  for (a in args) {
+    if (!after_dash_o && !a.startsWith("-") && a.endsWith(".ll")) {
+      if (ll_set.contains(a)) {
+        // Duplicate input path would race on `$ll.o`; keep single invocation.
+        return ProcessBuilder::create{cmd, args}
+      };
+      ll_set.insert(a);
+      ll_files.push(a);
+      link_args.push(a + ".o")
+    } else {
+      link_args.push(a)
+    };
+    !after_dash_o = !after_dash_o && a == "-o"
+  };
+  if (ll_files.size() < 2) {
+    return ProcessBuilder::create{cmd, args}
+  };
+  opt_opt = args.find(a -> a.startsWith("-O"));
+  target_opt = args.find(a -> a.startsWith("--target="));
+  (opt_opt, target_opt) match {
+  | (Some(opt), Some(target)) ->
+    reloc = if (args.contains("-fPIC")) {
+      "-fPIC"
+    } else if (
+      !target.contains("apple") &&
+      (args.contains("-fno-pie") || args.contains("-no-pie"))
+    ) {
+      "-fno-pie"
+    } else {
+      ""
+    };
+    ProcessBuilder::create{
+      cmd => "sh",
+      args => Array[
+        "-c",
+        kParallelSplitLinkScript,
+        "sh",
+        cmd,
+        opt,
+        target,
+        reloc,
+        ll_files.size().toString(),
+      ].concat(ll_files.toArray()).concat(link_args.toArray()),
+    }
+  | _ -> ProcessBuilder::create{cmd, args}
+  }
 }
 
 // Units compiling at least this many sources can grow a large heap (the

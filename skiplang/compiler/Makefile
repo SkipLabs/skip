@@ -18,11 +18,20 @@ SKARGO_JOBS ?= 4
 # a recipe, to `--one-shot` when stageN's skargo lists it in its help.
 SKARGO_ONE_SHOT ?= 1
 skargo_one_shot = $(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(stage$(1)/bin/skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
+# Set SKARGO_NO_LINK=1 for IR-only stage builds (bootstrap promote and fixpoint
+# verification) to skip external clang++ linking when stageN's skargo supports
+# `--no-link` and force `--codegen-units=1` so `skc` does not run internal
+# `clang++ -c` object codegen or require `llvm-link` to merge shards. Older
+# bootstrap binaries degrade gracefully to linking normally.
+SKARGO_NO_LINK ?= 0
+skargo_no_link = $(if $(filter 1,$(SKARGO_NO_LINK)),$$(stage$(1)/bin/skargo build --help 2>&1 | grep -q -- --no-link && echo --no-link))
 # Parallel native LLVM codegen shards for one-shot stage builds. Only a skc
 # that knows `--codegen-units` gets it, preserving stage0 bootstrap
-# compatibility across bumps. Set `SKC_CODEGEN_UNITS=1` to force monolithic IR.
+# compatibility across bumps. Set `SKC_CODEGEN_UNITS=1` to force monolithic IR;
+# `SKARGO_NO_LINK=1` forces 1 automatically so IR-only builds skip clang++.
 SKC_CODEGEN_UNITS ?= 8
-skc_codegen_units = $$(stage$(1)/bin/skc --help 2>&1 | grep -q -- --codegen-units && echo --skcopt --codegen-units=$(SKC_CODEGEN_UNITS))
+skc_codegen_units_val = $(if $(filter 1,$(SKARGO_NO_LINK)),1,$(SKC_CODEGEN_UNITS))
+skc_codegen_units = $$(stage$(1)/bin/skc --help 2>&1 | grep -q -- --codegen-units && echo --skcopt --codegen-units=$(skc_codegen_units_val))
 STAGE    ?= 1
 # Set STAGE_DEPS=0 when the previous stage is already present (e.g. restored
 # from a CI artifact or just built in the same script) so `make stage2/bin/skc`
@@ -177,13 +186,13 @@ stage0/bin/skfmt: build/skfmt_out64.o $(call bootstrap_vtable_obj,skfmt) stage0/
 # `STAGE_DEPS=0` removes the inter-stage and `skc`->`skfmt` serialization so CI
 # can build `skc` and `skfmt`+`skargo` on separate runners in parallel.
 stage1/bin/skc: $(call stage_dep,0)
-	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage1/bin --target-dir stage1/target
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) $(call skargo_no_link,0) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage1/bin --target-dir stage1/target
 stage1/lib/libstd.sklib: $(call stage_dep,0) stage1/bin/skc
 	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --lib --out-dir stage1/lib --target-dir stage1/target --manifest-path ../prelude/Skargo.toml
 stage1/bin/skfmt: $(call stage_dep,0) $(if $(filter 1,$(STAGE_DEPS)),stage1/lib/libstd.sklib)
-	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage1/bin --target-dir stage1/target
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) $(call skargo_no_link,0) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage1/bin --target-dir stage1/target
 stage1/bin/skargo: $(call stage_dep,0)
-	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target-skargo --manifest-path ../skargo/Skargo.toml
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) $(call skargo_no_link,0) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target-skargo --manifest-path ../skargo/Skargo.toml
 
 # Stage 2 and stage 3 build `skc` and `skfmt` as separate targets (serialized
 # in `stageN/target` through `stageN/lib/libstd.sklib` so they never race on
@@ -191,13 +200,13 @@ stage1/bin/skargo: $(call stage_dep,0)
 # four outputs while allowing fixpoint checks (`bin/bump_bootstrap.sh`) to
 # build only `stageN/bin/skc` without paying ~90s of serial `skfmt` build time.
 stage2/bin/skc: $(call stage_dep,1)
-	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage2/bin --target-dir stage2/target
+	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) $(call skargo_no_link,1) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage2/bin --target-dir stage2/target
 stage2/lib/libstd.sklib: $(call stage_dep,1) stage2/bin/skc
 	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --lib --out-dir stage2/lib --target-dir stage2/target --manifest-path ../prelude/Skargo.toml
 stage2/bin/skfmt: $(call stage_dep,1) stage2/lib/libstd.sklib
-	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage2/bin --target-dir stage2/target
+	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) $(call skargo_no_link,1) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage2/bin --target-dir stage2/target
 stage2/bin/skargo: $(call stage_dep,1)
-	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bins --out-dir stage2/bin --target-dir stage2/target-skargo --manifest-path ../skargo/Skargo.toml
+	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) $(call skargo_no_link,1) --jobs $(SKARGO_JOBS) --bins --out-dir stage2/bin --target-dir stage2/target-skargo --manifest-path ../skargo/Skargo.toml
 
 # skargo writes the self-hosted IR to stageN/target/host/$(SKARGO_PROFILE)/deps/skc-*.ll,
 # not to stageN/bin/skc.ll, so the old `-diff stage2/bin/skc.ll stage3/bin/skc.ll` silently
@@ -205,7 +214,7 @@ stage2/bin/skargo: $(call stage_dep,1)
 # before: a byte difference has not been shown to imply a miscompile, and
 # bin/bump_bootstrap.sh performs the same check.
 stage3/bin/skc: $(call stage_dep,2)
-	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage3/bin --target-dir stage3/target
+	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) $(call skargo_no_link,2) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage3/bin --target-dir stage3/target
 	-@s2=$$(ls stage2/target/host/$(SKARGO_PROFILE)/deps/skc-*.ll 2>/dev/null | grep -v '\.vtables\.ll'); \
 	 s3=$$(ls stage3/target/host/$(SKARGO_PROFILE)/deps/skc-*.ll 2>/dev/null | grep -v '\.vtables\.ll'); \
 	 d2=$$(ls -d stage2/target/host/$(SKARGO_PROFILE)/deps/skc-*.objs 2>/dev/null); \
@@ -222,9 +231,9 @@ stage3/bin/skc: $(call stage_dep,2)
 stage3/lib/libstd.sklib: $(call stage_dep,2) stage3/bin/skc
 	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --lib --out-dir stage3/lib --target-dir stage3/target --manifest-path ../prelude/Skargo.toml
 stage3/bin/skfmt: $(call stage_dep,2) stage3/lib/libstd.sklib
-	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage3/bin --target-dir stage3/target
+	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) $(call skargo_no_link,2) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage3/bin --target-dir stage3/target
 stage3/bin/skargo: $(call stage_dep,2)
-	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bins --out-dir stage3/bin --target-dir stage3/target-skargo --manifest-path ../skargo/Skargo.toml
+	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) $(call skargo_no_link,2) --jobs $(SKARGO_JOBS) --bins --out-dir stage3/bin --target-dir stage3/target-skargo --manifest-path ../skargo/Skargo.toml
 
 # stageD is a "direct" build mode, where skc is built from current compiler
 # and runtime sources using the skc found in PATH, without using skargo or

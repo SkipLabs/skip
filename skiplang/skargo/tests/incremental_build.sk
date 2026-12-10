@@ -830,4 +830,236 @@ fun test_release_check_state_survives_one_shot_build(): void {
     secondCheck.stderr,
   )
 }
+
+@test
+fun test_parallel_split_ll_link_cmd(): void {
+  // Single .ll module passes through unchanged.
+  single = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array["-O2", "--target=x86_64-pc-linux-gnu", "-o", "out", "a.ll"],
+  );
+  T.expectEq(single.get_cmd(), "clang++");
+  T.expectEq(
+    single.get_argv(),
+    Array[
+      "clang++",
+      "-O2",
+      "--target=x86_64-pc-linux-gnu",
+      "-o",
+      "out",
+      "a.ll",
+    ],
+  );
+
+  // Split .ll + .vtables.ll on Linux compiles concurrently with -fno-pie.
+  split = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array[
+      "-O2",
+      "--target=x86_64-pc-linux-gnu",
+      "-o",
+      "out",
+      "a.ll",
+      "a.vtables.ll",
+      "-no-pie",
+    ],
+  );
+  T.expectEq(split.get_cmd(), "sh");
+  argv = split.get_argv();
+  T.expectTrue(argv.contains("-fno-pie"));
+  T.expectTrue(argv.contains("a.ll"));
+  T.expectTrue(argv.contains("a.vtables.ll"));
+  T.expectTrue(argv.contains("a.ll.o"));
+  T.expectTrue(argv.contains("a.vtables.ll.o"));
+
+  // macOS (apple) targets must not pass -fno-pie to clang++ -c.
+  macos = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array[
+      "-O2",
+      "--target=arm64-apple-darwin",
+      "-o",
+      "out",
+      "a.ll",
+      "a.vtables.ll",
+      "-no-pie",
+    ],
+  );
+  T.expectEq(macos.get_cmd(), "sh");
+  T.expectFalse(macos.get_argv().contains("-fno-pie"));
+
+  // cdylib builds forward -fPIC.
+  cdylib = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array[
+      "-O2",
+      "--target=x86_64-pc-linux-gnu",
+      "-o",
+      "lib.so",
+      "a.ll",
+      "a.vtables.ll",
+      "-fPIC",
+      "-shared",
+    ],
+  );
+  T.expectEq(cdylib.get_cmd(), "sh");
+  T.expectTrue(cdylib.get_argv().contains("-fPIC"));
+
+  // Compile-affecting flags (-g, -flto, -fsanitize) bail out safely.
+  for (flag in Array["-g", "-g3", "-flto=thin", "-fsanitize=address"]) {
+    bailed = Skargo.parallel_split_ll_link_cmd(
+      "clang++",
+      Array[
+        "-O2",
+        "--target=x86_64-pc-linux-gnu",
+        flag,
+        "-o",
+        "out",
+        "a.ll",
+        "a.vtables.ll",
+      ],
+    );
+    T.expectEq(bailed.get_cmd(), "clang++", flag)
+  };
+
+  // `-o out.ll` must not be mistaken for a second .ll input, and duplicate .ll
+  // inputs bail out to avoid racing on the same .ll.o path.
+  outEndsLl = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array["-O2", "--target=x86_64-pc-linux-gnu", "-o", "out.ll", "a.ll"],
+  );
+  T.expectEq(outEndsLl.get_cmd(), "clang++");
+
+  dup = Skargo.parallel_split_ll_link_cmd(
+    "clang++",
+    Array["-O2", "--target=x86_64-pc-linux-gnu", "-o", "out", "a.ll", "a.ll"],
+  );
+  T.expectEq(dup.get_cmd(), "clang++");
+}
+
+// `skargo build --no-link` emits LLVM IR for binaries without running the
+// external clang++ link or default `--codegen-units=8` object codegen, stays
+// fresh on repeat unless its IR is deleted, and lets a follow-up normal build
+// relink (including over a stale pre-existing executable in incremental mode).
+@test
+fun test_no_link_build(): void {
+  skargo = skargo_under_test() match {
+  | Some(executable) -> executable
+  | None() -> return void
+  };
+  root = Path.join(kManifestDir, "target/it-no-link-build");
+  T.expectTrue(
+    System.subprocess(Array["rm", "-rf", root]).fromSuccess().success(),
+  );
+  prelude = Path.join(Path.dirname(kManifestDir), "prelude");
+  source = root + "/src/lib.sk";
+  write_file(
+    root + "/Skargo.toml",
+    `[package]
+name = "no-link-probe"
+version = "0.1.0"
+[dependencies]
+std = { path = "${prelude}" }
+[[bin]]
+name = "probe"
+main = "NoLinkProbe.main"
+`,
+  );
+  write_file(
+    source,
+    "module NoLinkProbe; untracked fun main(): void { print_raw(\"9\") } module end;\n",
+  );
+  binPath = root + "/target/host/release/probe";
+
+  // 1. `--no-link` omits `--codegen-units=8`, emits .ll IR, and skips clang++.
+  noLink = build(
+    skargo,
+    root,
+    false,
+    Array["--release", "--one-shot", "--no-link", "-j", "2"],
+    Map["SKC_CODEGEN_UNITS" => ""],
+  );
+  T.expectTrue(!FileSystem.exists(binPath), binPath);
+  T.expectTrue(!noLink.stderr.contains("clang++"), noLink.stderr);
+  T.expectTrue(!noLink.stderr.contains("--codegen-units=8"), noLink.stderr);
+  llFiles = FileSystem.readFilesRecursive(
+    root + "/target/host/release/deps",
+    path -> Path.basename(path).startsWith("probe-") && path.endsWith(".ll"),
+  ).toArray();
+  T.expectTrue(!llFiles.isEmpty(), noLink.stderr);
+
+  // 2. Repeating `--no-link` is fresh.
+  repeatNoLink = build(
+    skargo,
+    root,
+    false,
+    Array["--release", "--one-shot", "--no-link"],
+    Map["SKC_CODEGEN_UNITS" => ""],
+  );
+  T.expectTrue(
+    repeatNoLink.stderr.contains("Fresh: no-link-probe v0.1.0 [probe]"),
+    repeatNoLink.stderr,
+  );
+  T.expectTrue(!FileSystem.exists(binPath), binPath);
+
+  // 3. Deleting the emitted .ll invalidates freshness on a repeat `--no-link`.
+  for (f in llFiles) {
+    T.expectTrue(System.subprocess(Array["rm", f]).fromSuccess().success())
+  };
+  rebuiltIr = build(
+    skargo,
+    root,
+    false,
+    Array["--release", "--one-shot", "--no-link"],
+    Map["SKC_CODEGEN_UNITS" => ""],
+  );
+  T.expectTrue(
+    rebuiltIr.stderr.contains("Compiling: no-link-probe v0.1.0 [probe]"),
+    rebuiltIr.stderr,
+  );
+  T.expectTrue(!FileSystem.exists(binPath), binPath);
+
+  // 4. Follow-up normal build reuses fresh libraries and links the binary.
+  linked = build(skargo, root, false, Array["--release", "--one-shot"]);
+  T.expectTrue(
+    linked.stderr.contains("Fresh: no-link-probe v0.1.0 [lib]"),
+    linked.stderr,
+  );
+  T.expectTrue(
+    linked.stderr.contains("Compiling: no-link-probe v0.1.0 [probe]"),
+    linked.stderr,
+  );
+  T.expectTrue(FileSystem.exists(binPath), binPath);
+  probe = System.popen{args => Array[binPath]}.fromSuccess();
+  T.expectTrue(probe.success(), probe.stderr);
+  T.expectEq(probe.stdout, "9");
+
+  // 5. Incremental stale-binary recovery: build v1 normally, edit to v2 and
+  //    run `--no-link` (leaving v1 binary on disk with link-status=pending),
+  //    then run a normal build and verify v2 is linked and executed.
+  _ = build(skargo, root, false, Array["--release"]);
+  write_file(
+    source,
+    "module NoLinkProbe; untracked fun main(): void { print_raw(\"10\") } module end;\n",
+  );
+  T.expectTrue(
+    System.subprocess(Array["touch", "-t", "200001010000.05", source])
+      .fromSuccess()
+      .success(),
+  );
+  incNoLink = build(skargo, root, false, Array["--release", "--no-link"]);
+  T.expectTrue(!incNoLink.stderr.contains("clang++"), incNoLink.stderr);
+  staleProbe = System.popen{args => Array[binPath]}.fromSuccess();
+  T.expectTrue(staleProbe.success(), staleProbe.stderr);
+  T.expectEq(staleProbe.stdout, "9");
+
+  recovered = build(skargo, root, false, Array["--release"]);
+  T.expectTrue(
+    recovered.stderr.contains("Compiling: no-link-probe v0.1.0 [probe]"),
+    recovered.stderr,
+  );
+  updatedProbe = System.popen{args => Array[binPath]}.fromSuccess();
+  T.expectTrue(updatedProbe.success(), updatedProbe.stderr);
+  T.expectEq(updatedProbe.stdout, "10");
+}
 module end;

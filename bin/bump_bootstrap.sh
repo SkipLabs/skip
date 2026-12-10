@@ -21,21 +21,23 @@
 # Must run from a full checkout with the bootstrap and libbacktrace submodules
 # initialised, and a skiplang build toolchain on PATH (clang, llvm, lld, make).
 #
-# Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test]
+# Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|build-tests|run-tests|test]
 #   all (default): run promote, stage0, fixpoint, skfmt, and test sequentially.
-#   promote-skc:   build stage1/bin/skc with old stage0 and promote skc IR.
-#   promote-aux:   build stage1/bin/{skfmt,skargo} with old stage0 and promote their IR.
+#   promote-skc:   build stage1/bin/skc IR with old stage0 and promote skc IR.
+#   promote-aux:   build stage1/bin/{skfmt,skargo} IR with old stage0 and promote their IR.
 #   stage0:        clean-stages and build new stage0 from promoted bootstrap/*.ll.gz.
 #   build:         promote all IR, then rebuild new stage0 and stage1.
-#   fixpoint:      build new stage1 (if needed), check promoted == stage1 IR,
+#   fixpoint:      build new stage1 skc IR (if needed), check promoted == stage1 IR,
 #                  falling back to stage1 == stage2 and stage2 == stage3.
 #   skfmt:         verify new stage0 compiles stage1/bin/skfmt.
-#   test:          run the full compiler test suite (stage1 if present, else stage0).
+#   build-tests:   compile the release one-shot compiler test binary without running tests.
+#   run-tests:     execute the prebuilt compiler test binary (honors SKTEST_PARTITION).
+#   test:          run build-tests then run-tests.
 
 set -euo pipefail
 
 usage() {
-    echo "Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test]"
+    echo "Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|build-tests|run-tests|test]"
 }
 
 phase="all"
@@ -63,7 +65,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$phase" in
-    all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test) ;;
+    all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|build-tests|run-tests|test) ;;
     *)
         echo "ERROR: unknown phase '$phase'" >&2
         usage >&2
@@ -78,25 +80,62 @@ commit=$(git rev-parse --short HEAD)
 
 shopt -s nullglob
 
+# Resolve a stage's monolithic `.ll` file, preferring a fixpoint-ir snapshot
+# saved before linking that stage with `--codegen-units=8` so `same_ir` always
+# compares apples-to-apples monolithic IR across stages.
+stage_ll_file() {
+    local stage="$1"
+    if [[ -f "$stage/fixpoint-ir/skc.ll" ]]; then
+        echo "$stage/fixpoint-ir/skc.ll"
+        return 0
+    fi
+    local s=() ir
+    for ir in "$stage"/target/host/release/deps/skc-*.ll; do
+        [[ $ir == *.vtables.ll ]] || s+=("$ir")
+    done
+    [[ ${#s[@]} -eq 1 ]] || return 1
+    echo "${s[0]}"
+}
+
+has_stage_ir() {
+    local stage="$1"
+    stage_ll_file "$stage" >/dev/null 2>&1 && return 0
+    local d=("$stage"/target/host/release/deps/skc-*.objs)
+    [[ ${#d[@]} -eq 1 && -d "${d[0]}" ]]
+}
+
+# Snapshot a stage's monolithic `.ll` (and optional `.vtables.ll`) before
+# linking that stage with `--codegen-units=8` (which replaces `skc-*.ll` with
+# `skc-*.objs/`).
+save_stage_ir() {
+    local stage="$1"
+    local ll=""
+    ll=$(stage_ll_file "$stage" 2>/dev/null) || return 0
+    [[ "$ll" == "$stage/fixpoint-ir/skc.ll" ]] && return 0
+    rm -rf "$stage/fixpoint-ir"
+    mkdir -p "$stage/fixpoint-ir"
+    cp "$ll" "$stage/fixpoint-ir/skc.ll"
+    local table="${ll%.ll}.vtables.ll"
+    if [[ -f "$table" ]]; then
+        cp "$table" "$stage/fixpoint-ir/skc.vtables.ll"
+    fi
+}
+
 same_ir() {
     local a="$1" b="$2"
-    local sa=() sb=() ir
-    for ir in "$a"/target/host/release/deps/skc-*.ll; do
-        [[ $ir == *.vtables.ll ]] || sa+=("$ir")
-    done
-    for ir in "$b"/target/host/release/deps/skc-*.ll; do
-        [[ $ir == *.vtables.ll ]] || sb+=("$ir")
-    done
-    local da=("$a"/target/host/release/deps/skc-*.objs)
-    local db=("$b"/target/host/release/deps/skc-*.objs)
-    if [[ ${#sa[@]} -eq 1 && ${#sb[@]} -eq 1 ]]; then
-        diff -q "${sa[0]}" "${sb[0]}" >/dev/null || return 1
-        local table_a=${sa[0]%.ll}.vtables.ll table_b=${sb[0]%.ll}.vtables.ll
+    local la="" lb=""
+    la=$(stage_ll_file "$a" 2>/dev/null || true)
+    lb=$(stage_ll_file "$b" 2>/dev/null || true)
+    if [[ -n "$la" && -n "$lb" ]]; then
+        diff -q "$la" "$lb" >/dev/null || return 1
+        local table_a="${la%.ll}.vtables.ll" table_b="${lb%.ll}.vtables.ll"
         if [[ -f $table_a || -f $table_b ]]; then
             diff -q "$table_a" "$table_b" >/dev/null || return 1
         fi
         return 0
     fi
+    local da=("$a"/target/host/release/deps/skc-*.objs)
+    local db=("$b"/target/host/release/deps/skc-*.objs)
     if [[ ${#da[@]} -eq 1 && ${#db[@]} -eq 1 ]]; then
         local lla=("${da[0]}"/*.ll)
         [[ ${#lla[@]} -gt 0 ]] || return 1
@@ -218,14 +257,14 @@ require_stage() {
 phase_promote_skc() {
     echo "==> Promoting skc bootstrap IR for source commit $commit"
     ensure_old_stage0
-    make STAGE_DEPS=0 stage1/bin/skc
+    make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skc
     make STAGE_DEPS=0 PROMOTE_BINS=skc promote
 }
 
 phase_promote_aux() {
     echo "==> Promoting skargo and skfmt bootstrap IR for source commit $commit"
     ensure_old_stage0
-    make STAGE_DEPS=0 stage1/bin/skfmt stage1/bin/skargo
+    make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skfmt stage1/bin/skargo
     make STAGE_DEPS=0 PROMOTE_BINS="skargo skfmt" promote
 }
 
@@ -253,12 +292,11 @@ phase_build() {
     echo "==> Rebuilding bootstrap for source commit $commit"
     make clean
     if seed_prebuilt_stage0; then
-        make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
-        make STAGE_DEPS=0 stage1/lib/libstd.sklib
-        make STAGE_DEPS=0 stage1/bin/skfmt
+        make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skc stage1/bin/skargo
+        make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skfmt
         make STAGE_DEPS=0 promote
     else
-        make promote
+        make SKARGO_NO_LINK=1 promote
     fi
     phase_stage0
     make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
@@ -267,10 +305,13 @@ phase_build() {
 }
 
 phase_fixpoint() {
-    if [[ ! -x stage1/bin/skc || ! -x stage1/bin/skargo ]]; then
+    # Build stage1 skc IR without linking first (when stage1 is not already
+    # present from --phase build): new stage0/bin/skargo supports --no-link and
+    # SKARGO_NO_LINK=1 forces --codegen-units=1, skipping clang++ when
+    # promoted == stage1.
+    if ! has_stage_ir stage1; then
         require_stage stage0
-        make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
-        make STAGE_DEPS=0 stage1/lib/libstd.sklib
+        make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skc
     fi
 
     # Fast path: if new stage1's IR is byte-identical to the promoted stage0 IR
@@ -281,21 +322,36 @@ phase_fixpoint() {
         return 0
     fi
 
-    # Codegen changed since the previous bootstrap: build stage2/bin/skc alone
-    # (skipping skfmt, skargo, libstd.sklib) and check stage1 == stage2 first;
-    # only fall back to stage3 when they differ.
+    # Codegen changed since the previous bootstrap: snapshot stage1's monolithic
+    # IR (if present) before linking runnable stage1 tools with parallel CGUs,
+    # then compile stage2 using the matching emission layout and check
+    # stage1 == stage2 before falling back to stage3.
     #
     # Reported, not enforced -- matching the Makefile's deliberately-ignored
     # `-diff`. A byte difference here has not been shown to mean a miscompile
     # (it can be benign codegen non-determinism), and the full test suite
     # is the gate that actually blocks a bad bootstrap.
-    make STAGE_DEPS=0 stage2/bin/skc
+    save_stage_ir stage1
+    if [[ ! -x stage1/bin/skc || ! -x stage1/bin/skargo || ! -f stage1/lib/libstd.sklib ]]; then
+        require_stage stage0
+        make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
+        make STAGE_DEPS=0 stage1/lib/libstd.sklib
+    fi
+    local next_no_link=1
+    if ! stage_ll_file stage1 >/dev/null 2>&1; then
+        # stage1 came prebuilt with `.objs/` shards (e.g. from `--phase build`);
+        # match its emission layout so `same_ir stage1 stage2` compares `.objs/`.
+        next_no_link=0
+    fi
+    make STAGE_DEPS=0 SKARGO_NO_LINK="$next_no_link" stage2/bin/skc
     if same_ir stage1 stage2; then
         echo "==> Fixpoint OK: stage1 and stage2 skc IR are identical (skipping stage3)"
     else
         echo "==> Fixpoint NOTE: stage1 and stage2 skc IR differ ($(ir_counts stage1 stage2)); building stage3 to check stage2 vs stage3" >&2
-        make STAGE_DEPS=0 stage2/bin/skargo stage2/lib/libstd.sklib
-        make STAGE_DEPS=0 stage3/bin/skc
+        save_stage_ir stage2
+        make STAGE_DEPS=0 stage2/bin/skc stage2/bin/skargo
+        make STAGE_DEPS=0 stage2/lib/libstd.sklib
+        make STAGE_DEPS=0 SKARGO_NO_LINK="$next_no_link" stage3/bin/skc
         if same_ir stage2 stage3; then
             echo "==> Fixpoint OK: stage2 and stage3 skc IR are identical"
         else
@@ -310,25 +366,48 @@ phase_skfmt() {
     make STAGE_DEPS=0 stage1/bin/skfmt
 }
 
-phase_test() {
-    local bin_dir=""
+resolve_test_bin_dir() {
     if [[ -x stage1/bin/skc && -x stage1/bin/skargo ]]; then
-        bin_dir="stage1/bin"
+        echo "stage1/bin"
     elif [[ -x stage0/bin/skc && -x stage0/bin/skargo ]]; then
-        bin_dir="stage0/bin"
+        echo "stage0/bin"
     else
         echo "ERROR: neither stage1/bin/{skc,skargo} nor stage0/bin/{skc,skargo} present" >&2
         exit 1
     fi
-    # Full compiler test suite against the newly bootstrapped compiler.
-    # Use the release profile with --one-shot (matching CI's compiler-tests):
-    # the dev profile merges skc, skfmt, and every test into one incremental binary
-    # ([__merged]) that exceeds the 16 GiB GitHub Actions runner's memory budget,
+}
+
+phase_build_tests() {
+    local bin_dir
+    bin_dir=$(resolve_test_bin_dir)
+    # Build the release one-shot compiler test binary once without executing
+    # tests so CI can fan out execution across sharded runners via
+    # SKTEST_PARTITION. Use release + --one-shot (matching CI's compiler-tests):
+    # dev merges skc, skfmt, and every test into one incremental binary
+    # ([__merged]) that exceeds the 16 GiB GitHub Actions runner memory budget,
     # and --one-shot avoids keeping persistent state.db overhead for a disposable
     # verification build.
-    echo "==> Running full compiler test suite with $bin_dir"
+    echo "==> Building compiler test binary with $bin_dir"
     PATH="$(realpath "$bin_dir"):$PATH" \
-        skargo test --profile release --one-shot --jobs "${SKARGO_JOBS:-4}"
+        skargo build --profile release --one-shot --tests --jobs "${SKARGO_JOBS:-4}"
+}
+
+phase_run_tests() {
+    local bin_dir
+    bin_dir=$(resolve_test_bin_dir)
+    local test_bin="target/host/release/test"
+    if [[ ! -x "$test_bin" ]]; then
+        echo "ERROR: $test_bin missing; run --phase build-tests first" >&2
+        exit 1
+    fi
+    echo "==> Running compiler tests with $bin_dir${SKTEST_PARTITION:+ (partition $SKTEST_PARTITION)}"
+    PATH="$(realpath "$bin_dir"):$PATH" \
+        "$test_bin" "-j${SKTEST_JOBS:-${SKARGO_JOBS:-4}}"
+}
+
+phase_test() {
+    phase_build_tests
+    phase_run_tests
 }
 
 case "$phase" in
@@ -336,12 +415,11 @@ case "$phase" in
         echo "==> Rebuilding bootstrap for source commit $commit"
         make clean
         if seed_prebuilt_stage0; then
-            make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
-            make STAGE_DEPS=0 stage1/lib/libstd.sklib
-            make STAGE_DEPS=0 stage1/bin/skfmt
+            make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skc stage1/bin/skargo
+            make STAGE_DEPS=0 SKARGO_NO_LINK=1 stage1/bin/skfmt
             make STAGE_DEPS=0 promote
         else
-            make promote
+            make SKARGO_NO_LINK=1 promote
         fi
         phase_stage0
         phase_fixpoint
@@ -368,6 +446,12 @@ case "$phase" in
         ;;
     skfmt)
         phase_skfmt
+        ;;
+    build-tests)
+        phase_build_tests
+        ;;
+    run-tests)
+        phase_run_tests
         ;;
     test)
         phase_test

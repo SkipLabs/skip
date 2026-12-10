@@ -31,6 +31,64 @@ fun matchesFilters(
     (nameFilter == "" || `${testSuite}.${testName}`.contains(nameFilter))
 }
 
+// Parse `SKTEST_PARTITION=<i>/<N>` (0 <= i < N, N >= 1). Empty/unset returns
+// Success(None()); malformed or out-of-range values return Failure(msg).
+fun parsePartition(env: ?String): Result<?(Int, Int), String> {
+  env match {
+  | None() -> Success(None())
+  | Some(raw) ->
+    trimmed = raw.trim();
+    if (trimmed == "") return Success(None());
+    parts = trimmed.split("/");
+    if (parts.size() != 2) {
+      return Failure(
+        `Invalid SKTEST_PARTITION '${raw}': expected '<index>/<count>' (e.g. '0/4')`,
+      )
+    };
+    (parts[0].toIntOption(), parts[1].toIntOption()) match {
+    | (
+      Some(index),
+      Some(count),
+    ) if (count >= 1 && index >= 0 && index < count) ->
+      Success(Some((index, count)))
+    | _ ->
+      Failure(
+        `Invalid SKTEST_PARTITION '${raw}': expected '<index>/<count>' with 0 <= index < count and count >= 1`,
+      )
+    }
+  }
+}
+
+// Deterministic FNV-1a 64-bit hash with Murmur3/SplitMix64 avalanche finalizer
+// over UTF-8 bytes so partition assignment is identical across processes and
+// well-distributed even for power-of-two shard counts on similar test names.
+fun partitionHash(testSuite: String, testName: String): Int {
+  h = -3750763034362895579; // 0xcbf29ce484222325
+  for (b in testSuite.utf8()) {
+    !h = h.xor(b.toInt()) * 1099511628211
+  };
+  !h = h.xor(0) * 1099511628211;
+  for (b in testName.utf8()) {
+    !h = h.xor(b.toInt()) * 1099511628211
+  };
+  !h = h.xor(h.ushr(33)) * -49064778989728563;
+  !h = h.xor(h.ushr(33));
+  // Clear sign bit so `% count` is non-negative without overflow on Int::min.
+  h.ushr(1)
+}
+
+fun matchesPartition(
+  testSuite: String,
+  testName: String,
+  partition: ?(Int, Int),
+): Bool {
+  partition match {
+  | None() -> true
+  | Some((index, count)) ->
+    (partitionHash(testSuite, testName) % count) == index
+  }
+}
+
 fun flatten_tests(
   tests: readonly Map<String, readonly Sequence<Test>>,
 ): Array<(String, Test)> {
@@ -409,11 +467,13 @@ untracked fun test_harness(
     .parseArgs();
 
   // Worker subprocesses are re-exec'd with SKTEST_RANK set and read test
-  // indices from stdin. Clear SKTEST_RANK before running tests so nested
-  // sktest invocations spawned by a test without clear_env run as harnesses.
+  // indices from stdin. Clear SKTEST_RANK and SKTEST_PARTITION before running
+  // tests so nested sktest invocations spawned by a test without clear_env run
+  // as full harnesses.
   Environ.varOpt("SKTEST_RANK") match {
   | Some(_) ->
     Environ.remove_var("SKTEST_RANK");
+    Environ.remove_var("SKTEST_PARTITION");
     worker_njobs = Environ.varOpt("SKTEST_JOBS") match {
     | Some(s) -> max(1, s.toInt())
     | None() -> 1
@@ -431,6 +491,12 @@ untracked fun test_harness(
   // feeds back on a rerun) and select whole suites by exact name; the positional
   // filter is a substring convenience. Both empty = run everything.
   suiteFilters = parseSuiteFilters(Environ.varOpt("SKTEST_FILTERS"));
+  partition = parsePartition(Environ.varOpt("SKTEST_PARTITION")) match {
+  | Success(p) -> p
+  | Failure(msg) ->
+    print_error(msg);
+    skipExit(2)
+  };
 
   njobs = max(1, args.getInt("jobs"));
   nshards = args.maybeGetInt("shards") match {
@@ -456,18 +522,19 @@ untracked fun test_harness(
   );
 
   nameFilter = args.maybeGetString("filter").default("");
+  shouldRun = (suite: String, name: String) ~>
+    matchesFilters(suite, name, suiteFilters, nameFilter) &&
+      matchesPartition(suite, name, partition);
 
   // Parent-only, before forking: give the harness a chance to prepare shared
   // artifacts for the workers to read (only for the tests that will run).
-  parent_setup(njobs, (suite, name) ~>
-    matchesFilters(suite, name, suiteFilters, nameFilter)
-  );
+  parent_setup(njobs, shouldRun);
 
   flat_tests = flatten_tests(all_tests);
   work_queue = mutable Vector<Int>[];
   for ((idx, entry) in flat_tests.items()) {
     (testSuite, test) = entry;
-    if (matchesFilters(testSuite, test.name, suiteFilters, nameFilter)) {
+    if (shouldRun(testSuite, test.name)) {
       work_queue.push(idx)
     }
   };

@@ -8,7 +8,7 @@ name: bump-bootstrap
 #
 # Pipeline:
 #   preflight -> (promote-skc || promote-aux) -> build-stage0
-#             -> (verify-fixpoint || verify-tests || verify-skfmt) -> publish
+#             -> (verify-fixpoint || verify-skfmt || (build-tests -> run-tests[0..3])) -> publish
 #
 # The bump is only ever published if the rebuilt compiler passes, on a clean
 # stage0 built from the promoted IR, the self-hosting fixpoint check, the
@@ -238,7 +238,7 @@ jobs:
         shell: bash
         run: ./bin/bump_bootstrap.sh --phase fixpoint
 
-  verify-tests:
+  build-tests:
     needs: build-stage0
     runs-on: ubuntu-24.04
     steps:
@@ -269,9 +269,64 @@ jobs:
         run: |
           tar -xf /tmp/stage0-toolchain.tar
           rm -f /tmp/stage0-toolchain.tar
-      - name: Run full compiler test suite
+      - name: Build compiler test binary
         shell: bash
-        run: ./bin/bump_bootstrap.sh --phase test
+        run: ./bin/bump_bootstrap.sh --phase build-tests
+      - name: Package compiler test binary for sharded execution
+        shell: bash
+        run: |
+          tar -cf /tmp/compiler-test-binary.tar \
+            skiplang/compiler/target/host/release/test
+      - name: Upload compiler test binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: compiler-test-binary
+          path: /tmp/compiler-test-binary.tar
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  run-tests:
+    needs: [build-stage0, build-tests]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 1
+      - name: Install the skiplang build toolchain
+        shell: bash
+        run: |
+          for alt in clang clang++ clang-format ld.lld llc lld llvm-ar \
+                     llvm-config llvm-link opt wasm-ld; do
+            sudo update-alternatives --remove-all "$alt" 2>/dev/null || true
+          done
+          sudo ./bin/apt-install.sh skiplang-build-deps
+      - name: Download new stage0 toolchain
+        uses: actions/download-artifact@v8
+        with:
+          name: stage0-toolchain
+          path: /tmp
+      - name: Download compiler test binary
+        uses: actions/download-artifact@v8
+        with:
+          name: compiler-test-binary
+          path: /tmp
+      - name: Extract stage0 toolchain and compiler test binary
+        shell: bash
+        run: |
+          tar -xf /tmp/stage0-toolchain.tar
+          tar -xf /tmp/compiler-test-binary.tar
+          rm -f /tmp/stage0-toolchain.tar /tmp/compiler-test-binary.tar
+      - name: Run compiler tests (shard ${{ matrix.shard }}/4)
+        shell: bash
+        env:
+          SKTEST_PARTITION: ${{ matrix.shard }}/4
+        run: ./bin/bump_bootstrap.sh --phase run-tests
 
   verify-skfmt:
     needs: build-stage0
@@ -314,7 +369,7 @@ jobs:
         run: ./bin/bump_bootstrap.sh --phase skfmt
 
   publish:
-    needs: [build-stage0, verify-fixpoint, verify-tests, verify-skfmt]
+    needs: [build-stage0, verify-fixpoint, run-tests, verify-skfmt]
     if: ${{ success() && !inputs.dry_run }}
     environment: bootstrap-publish
     runs-on: ubuntu-24.04
