@@ -2261,16 +2261,18 @@ fun codegenWorkers(): Int {
   }
 }
 
-mutable class ActiveCodegenJob(
+mutable class ActiveCodegenJob{
   proc: mutable Posix.Process,
   args: Array<String>,
+  objPath: String,
   logPath: String,
-)
+  mutable done: Bool = false,
+}
 
-fun removeLogFiles(paths: readonly Vector<String>): void {
+fun removeTempFiles(paths: readonly Vector<String>): void {
   existing = paths.filter(FileSystem.exists).toArray();
   if (!existing.isEmpty()) {
-    _ = System.subprocess(Array["rm", "-f"].concat(existing))
+    _ = System.subprocess(Array["rm", "-f", "--"].concat(existing))
   }
 }
 
@@ -2280,7 +2282,7 @@ fun shouldCompileNativeModules(
 ): Bool {
   config.codegenUnits > 1 &&
     !config.isWasm() &&
-    !inputs.isEmpty() &&
+    inputs.size() > 1 &&
     inputs.all(p -> p.endsWith(".ll"))
 }
 
@@ -2293,13 +2295,20 @@ fun compileNativeModules(
 ): Array<String> {
   if (!shouldCompileNativeModules(inputs, config)) return inputs;
 
+  picArgs = if (config.emit == "cdylib") {
+    Array["-fPIC"]
+  } else if (!config.target.contains("apple")) {
+    Array["-fno-pie"]
+  } else {
+    Array[]
+  };
   baseArgs = Array[
     "clang++",
     `-O${config.optLevel}`,
     `--target=${config.target}`,
     "-Wno-override-module",
     "-c",
-  ].concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[]);
+  ].concat(picArgs);
 
   objects = inputs.map(ll -> ll.stripSuffix(".ll") + ".o");
   jobs = inputs
@@ -2317,17 +2326,19 @@ fun compileNativeModules(
   logsToRemove = mutable Vector<String>[];
   nextIdx = 0;
 
-  abortActive = (skipIdx: Int, message: String) -> {
-    for (j in Range(0, active.size())) {
-      if (j != skipIdx) {
-        if (active[j].proc.poll().isNone()) {
-          active[j].proc.kill();
-          _ = active[j].proc.wait()
+  abortActive = (message: String) -> {
+    for (job in active) {
+      if (!job.done) {
+        if (job.proc.poll().isNone()) {
+          job.proc.kill();
+          _ = job.proc.wait()
         };
-        logsToRemove.push(active[j].logPath)
+        job.!done = true;
+        logsToRemove.push(job.objPath);
+        logsToRemove.push(job.logPath)
       }
     };
-    removeLogFiles(logsToRemove);
+    removeTempFiles(logsToRemove);
     print_error_raw(message);
     skipExit(1)
   };
@@ -2354,20 +2365,20 @@ fun compileNativeModules(
       logFile.close();
       spawned match {
       | Success(proc) ->
-        active.push(mutable ActiveCodegenJob(proc, args, logPath))
+        active.push(mutable ActiveCodegenJob{proc, args, objPath, logPath})
       | Failure(err) ->
         logsToRemove.push(logPath);
-        abortActive(-1, `Failed to spawn ${args.join(" ")}: ${err}\n`)
+        abortActive(`Failed to spawn ${args.join(" ")}: ${err}\n`)
       }
     };
 
     progressed = false;
     remaining = mutable Vector<mutable ActiveCodegenJob>[];
-    for (i in Range(0, active.size())) {
-      job = active[i];
+    for (job in active) {
       job.proc.poll() match {
       | None() -> remaining.push(job)
       | Some(status) ->
+        job.!done = true;
         !progressed = true;
         log = if (FileSystem.exists(job.logPath)) {
           FileSystem.readTextFile(job.logPath)
@@ -2376,12 +2387,10 @@ fun compileNativeModules(
         };
         logsToRemove.push(job.logPath);
         if (!status.success()) {
-          msg = if (log.isEmpty()) {
-            `Native command failed: ${job.args.join(" ")}\n`
-          } else {
-            log
-          };
-          abortActive(i, msg)
+          logsToRemove.push(job.objPath);
+          header = `Native command failed: ${job.args.join(" ")}\n`;
+          msg = if (log.isEmpty()) header else header + log;
+          abortActive(msg)
         } else if (config.verbose && !log.isEmpty()) {
           print_error_raw(log)
         }
@@ -2393,7 +2402,7 @@ fun compileNativeModules(
     }
   };
 
-  removeLogFiles(logsToRemove);
+  removeTempFiles(logsToRemove);
   objects
 }
 
