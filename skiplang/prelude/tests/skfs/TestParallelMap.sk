@@ -13,6 +13,11 @@ fun parallelNative(): Bool {
   false
 }
 
+@debug
+@cpp_extern("sk_obstack_gc_enabled")
+@no_alloc
+native fun parallelObstackGcEnabled(): Int32;
+
 fun parallelName(name: String): SKStore.DirName {
   SKStore.DirName::create("/parallel/" + name + "/")
 }
@@ -738,6 +743,46 @@ fun testParallelContextPreservesDebugMode(): void {
     2,
   );
   invariant(output.get(context, SKStore.IID(0)).value == 1)
+}
+
+@test
+fun testParallelMapWorkerObstackGcHooks(): void {
+  context = SKStore.Context::mcreate{};
+  source = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parallelName("obstack-gc-source"),
+    Array::fillBy(64, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+  );
+  output = source.parallelMap(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    context,
+    parallelName("obstack-gc-output"),
+    (_, writer, key, values) ~> {
+      if (SKStore.isLocalGCEnabled()) {
+        invariant(parallelObstackGcEnabled() != 0);
+      };
+      // Exercise both string allocation (sk_string_alloc -> SKIP_Obstack_alloc)
+      // and region hooks (SKIP_new_Obstack / SKIP_destroy_Obstack_with_value)
+      // on worker threads.
+      v = values[0].value;
+      built = SKStore.withRegionValue(() ~> {
+        _scratch = Array::fillBy(32, j -> `scratch-${v}-${j}`);
+        `worker-${v}-${v * 3}`
+      });
+      writer.set(key, SKStore.StringFile(built));
+    },
+    None(),
+    4,
+  );
+  context.update();
+  localGC();
+  for (i in Range(0, 64)) {
+    invariant(
+      output.get(context, SKStore.IID(i)).value == `worker-${i}-${i * 3}`,
+    );
+  };
 }
 
 module end;

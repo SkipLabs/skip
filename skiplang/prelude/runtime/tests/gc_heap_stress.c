@@ -147,6 +147,52 @@ static void* gc_worker_stress_entry(void* raw) {
   return NULL;
 }
 
+typedef struct {
+  const void* parent_gc;
+  void* detached;
+  test_node_t* root;
+  void* orig_str;
+  void* orig_clone;
+  int enabled_during;
+  int enabled_after;
+  int str_owned_by_worker;
+  int clone_owned_by_worker;
+  int obstack_untouched;
+} gc_worker_obstack_arg_t;
+
+static void* gc_worker_obstack_entry(void* raw) {
+  gc_worker_obstack_arg_t* arg = (gc_worker_obstack_arg_t*)raw;
+  sk_gc_set_parent_heap(arg->parent_gc);
+  SKIP_gc_worker_enable();
+
+  arg->enabled_during = sk_obstack_gc_enabled();
+
+  // Exercise C runtime paths that allocate via SKIP_Obstack_alloc:
+  // sk_string_create -> sk_string_alloc -> SKIP_Obstack_alloc, and
+  // SKIP_Obstack_shallowClone -> SKIP_Obstack_alloc.
+  const char* msg = "worker_obstack_hook_string";
+  char* s = sk_string_create(msg, (uint32_t)strlen(msg));
+  test_node_t* orig = alloc_node(s, NULL, 777);
+  test_node_t* clone =
+      (test_node_t*)SKIP_Obstack_shallowClone(sizeof(test_node_t), (char*)orig);
+  // Also exercise obstack region hooks on the worker thread.
+  sk_saved_obstack_t* rtok = SKIP_new_Obstack();
+  (void)sk_string_create("ephemeral_region_str", 20);
+  SKIP_destroy_Obstack(rtok);
+
+  arg->str_owned_by_worker = (sk_gc_owns_ptr(s) == 1);
+  arg->clone_owned_by_worker = (sk_gc_owns_ptr(clone) == 1);
+  arg->orig_str = s;
+  arg->orig_clone = clone;
+  arg->root = alloc_node(clone, s, 888);
+
+  arg->detached = SKIP_gc_worker_detach();
+  arg->enabled_after = sk_obstack_gc_enabled();
+  arg->obstack_untouched = (page == NULL);
+  sk_gc_set_parent_heap(NULL);
+  return NULL;
+}
+
 int main(void) {
   setenv("SK_GC_STRESS", "1", 1);
   setenv("SK_GC_VERIFY_WB", "1", 1);
@@ -783,6 +829,45 @@ int main(void) {
     char* large_s = (char*)shared->b;
     assert(get_sk_string(large_s)->size == 10000);
     assert(large_s[0] == 'W' && large_s[9999] == 'W');
+    SKIP_gc_clear_pins();
+  }
+
+  // 15. Worker thread obstack GC hooks:
+  //     SKIP_gc_worker_enable() must wire the thread-local obstack hooks so
+  //     SKIP_Obstack_alloc / sk_string_alloc / SKIP_Obstack_shallowClone and
+  //     obstack regions route to the worker GC heap and transfer cleanly into
+  //     the parent GC heap, and SKIP_gc_worker_detach() must clear the hooks.
+  {
+    gc_worker_obstack_arg_t oarg = {
+        .parent_gc = sk_gc_get_current_heap(),
+    };
+    pthread_t tid;
+    assert(pthread_create(&tid, NULL, gc_worker_obstack_entry, &oarg) == 0);
+    assert(pthread_join(tid, NULL) == 0);
+    assert(oarg.enabled_during == 1);
+    assert(oarg.enabled_after == 0);
+    assert(oarg.str_owned_by_worker == 1);
+    assert(oarg.clone_owned_by_worker == 1);
+    assert(oarg.obstack_untouched == 1);
+    assert(oarg.detached != NULL && oarg.root != NULL);
+
+    test_node_t* root =
+        (test_node_t*)SKIP_gc_worker_transfer(oarg.detached, oarg.root);
+    SKIP_gc_worker_release(oarg.detached);
+
+    SKIP_gc_pin(root);
+    SKIP_gc_collect();
+    assert(sk_gc_owns_ptr(root) == 1);
+    assert(root->val == 888);
+    test_node_t* clone = (test_node_t*)root->a;
+    char* str = (char*)root->b;
+    assert(sk_gc_owns_ptr(clone) == 1);
+    assert(sk_gc_owns_ptr(str) == 1);
+    assert((void*)clone != oarg.orig_clone);
+    assert((void*)str != oarg.orig_str);
+    assert(clone->val == 777);
+    assert((char*)clone->a == str);
+    assert(strcmp(str, "worker_obstack_hook_string") == 0);
     SKIP_gc_clear_pins();
   }
 
