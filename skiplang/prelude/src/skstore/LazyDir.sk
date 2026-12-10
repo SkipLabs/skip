@@ -783,6 +783,9 @@ class TLazyDir{
     compareOnUpdate: Bool = false,
     storage: DirStorage = DSPersisted(),
   ): Dir {
+    // One-shot contexts skip dependency tracking and reclaim intermediates
+    // via `releaseAfter`/`dropDir`; transient purging + recompute is unsafe.
+    if (context.isOneShot()) !storage = DSPersisted();
     context.addRead(Path::dirTag(dirName));
     (fromExternal, existingOpt) = context.fromContext.flatMap(ctx ->
       ctx.unsafeMaybeGetLazyDir(dirName)
