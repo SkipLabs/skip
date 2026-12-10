@@ -1146,13 +1146,11 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 idx=$((idx + 1))
             done
         fi
-        frame+=("$(tui_hline '├' ' IN-FLIGHT WORKTREES ' '┤' "$W")")
         rows=()
         while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.work // [])[] | [.name, .head, .branch, .dirty] | @tsv' <<<"$d")
-        if [ "${#rows[@]}" = "0" ]; then
-            frame+=("│ $(tui_fit '  (none)' "$cw") │")
-        else
-            for line in ${rows[@]+"${rows[@]}"}; do
+        if [ "${#rows[@]}" -gt 0 ]; then
+            frame+=("$(tui_hline '├' ' IN-FLIGHT WORKTREES ' '┤' "$W")")
+            for line in "${rows[@]}"; do
                 IFS=$'\t' read -r wname head branch dirty <<<"$line"
                 frame+=("│ ${C_CYAN}$(tui_fit "  $wname  head=$head  branch=$branch  dirty=$dirty" "$cw")${C_RESET} │")
             done
@@ -3225,6 +3223,11 @@ EOF
     check "tui_draw: shows queue source (auto/label/auto+lbl) and failing check name" "1/1/1" \
         "$(grep -c '#10.*auto.*est=2m' <<<"$td_out")/$(grep -c '#11.*label.*est=1m' <<<"$td_out")/$(grep -c '#12.*auto+lbl.*red: compiler-tests +1' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
+    check "tui_draw: hides IN-FLIGHT WORKTREES when empty" "0" "$(grep -c 'IN-FLIGHT WORKTREES' <<<"$td_out")"
+    local td_wt_out
+    td_wt_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[{"name":"pr-42","head":"abc1234","branch":"feat","dirty":"no"}],"log":[]}' 5 </dev/null)
+    check "tui_draw: shows IN-FLIGHT WORKTREES when non-empty" "1/1" \
+        "$(grep -c 'IN-FLIGHT WORKTREES' <<<"$td_wt_out")/$(grep -c 'pr-42  head=abc1234' <<<"$td_wt_out")"
     local td_inf td_inf_out
     td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","current_action":"waiting for CI & merge on PR #2066","current_action_elapsed_s":372,"state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"count":2,"next":{"action":"rebase","pr":2055,"est":120}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"},{"number":2068,"mergeStateStatus":"BLOCKED","checksDone":3,"checksTotal":5,"title":"second racer"}],"dash":[{"number":2066,"bucket":"ci-running","est":900,"mss":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"}],"work":[],"log":[]}'
     td_inf_out=$(COLUMNS=120 LINES=24 tui_draw "$td_inf" 5 </dev/null)
