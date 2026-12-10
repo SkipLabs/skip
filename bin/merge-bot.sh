@@ -834,6 +834,8 @@ UI_ROW_COUNT=0
 UI_MSG=""
 UI_HELP=0
 UI_RESIZED=0
+UI_KEY=""
+UI_STTY=""
 
 tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen frame
     local d=$1 interval=$2 W H cw
@@ -972,29 +974,34 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     printf '\033[J'
 }
 
-tui_read_key() { # $1=timeout seconds; echoes normalized key name (UP/DOWN/ESC/char/empty)
+tui_read_key() { # $1=timeout seconds; sets UI_KEY (UP/DOWN/ESC/char/empty) without a subshell
     local timeout=$1 key="" seq=""
+    UI_KEY=""
     if ! IFS= read -r -t "$timeout" -n 1 -s key; then
         return 0
     fi
     if [ "$key" = $'\033' ]; then
-        IFS= read -r -t 0.05 -n 2 -s seq || true
+        # Bash 3.2 (macOS /bin/bash) requires an integer -t timeout; arrow keys
+        # send 2 bytes immediately (`[A`/`[B` or `OA`/`OB`) so -t 1 returns at once.
+        IFS= read -r -t 1 -n 2 -s seq || true
         case "$seq" in
-            '[A') printf 'UP' ;;
-            '[B') printf 'DOWN' ;;
-            *) printf 'ESC' ;;
+            '[A' | 'OA') UI_KEY="UP" ;;
+            '[B' | 'OB') UI_KEY="DOWN" ;;
+            *) UI_KEY="ESC" ;;
         esac
     else
-        printf '%s' "$key"
+        UI_KEY="$key"
     fi
 }
 
 tui_prompt_pr() { # $1=prompt text; reads PR number inline at bottom of screen
     local prompt=$1 input=""
     tui_size
+    stty echo <&0 2>/dev/null || true
     printf '\033[%d;1H\033[2K\033[?25h%s' "$TUI_H" "$prompt" >&2
     IFS= read -r input || true
     printf '\033[?25l' >&2
+    stty -echo <&0 2>/dev/null || true
     input=${input#\#}
     input=$(printf '%s' "$input" | tr -d '[:space:]')
     if [[ "$input" =~ ^[0-9]+$ ]]; then
@@ -1169,12 +1176,14 @@ cmd_ui() { # [--start] [interval]
             UI_MSG="✓ Started merge-bot (pid $spid)"
         fi
     fi
+    UI_STTY=$(stty -g <&0 2>/dev/null || true)
+    stty -echo <&0 2>/dev/null || true
     printf '\033[?1049h\033[?25l' # alternate screen, hide cursor
     trap 'UI_RESIZED=1' WINCH
-    trap 'if [ -n "$UI_OWNED_BOT_PID" ]; then ui_stop_bot || true; fi; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
-    trap 'printf "\033[?25h\033[?1049l"' EXIT
+    trap 'if [ -n "$UI_OWNED_BOT_PID" ]; then ui_stop_bot || true; fi; if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
+    trap 'if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"' EXIT
     tui_draw_loading "$interval"
-    local key d rc skip_fetch=0
+    local d rc skip_fetch=0
     while :; do
         if [ "$skip_fetch" = "0" ] || [ -z "${d:-}" ]; then
             d=$(board_data 2>>"$LOG_FILE") || d='{"error":"board_data failed (gh/jq?)"}'
@@ -1182,14 +1191,14 @@ cmd_ui() { # [--start] [interval]
         skip_fetch=0
         UI_RESIZED=0
         tui_draw "$d" "$interval"
-        key=$(tui_read_key "$interval")
-        if [ "$UI_RESIZED" = "1" ] && [ -z "$key" ]; then
+        tui_read_key "$interval"
+        if [ "$UI_RESIZED" = "1" ] && [ -z "$UI_KEY" ]; then
             skip_fetch=1
             continue
         fi
-        [ -n "$key" ] || continue
+        [ -n "$UI_KEY" ] || continue
         rc=0
-        tui_dispatch_key "$key" || rc=$?
+        tui_dispatch_key "$UI_KEY" || rc=$?
         case "$rc" in
             1)
                 if [ -n "$UI_OWNED_BOT_PID" ]; then
