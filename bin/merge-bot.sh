@@ -1158,8 +1158,11 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw
                 ui_stop_bot || true
                 UI_MSG="✓ Stopped merge-bot (pid $pid)"
             else
-                pid=$(ui_start_bot)
-                UI_MSG="✓ Started merge-bot (pid $pid)"
+                if pid=$(ui_start_bot); then
+                    UI_MSG="✓ Started merge-bot (pid $pid)"
+                else
+                    UI_MSG="⚠ Failed to start merge-bot (see LOG)"
+                fi
             fi
             return 0
             ;;
@@ -1269,9 +1272,10 @@ cmd_ui() { # [--start] [interval]
         spid=$(bot_pid)
         if [ -n "$spid" ]; then
             UI_MSG="Attached to running merge-bot (pid $spid)"
-        else
-            spid=$(ui_start_bot)
+        elif spid=$(ui_start_bot); then
             UI_MSG="✓ Started merge-bot (pid $spid)"
+        else
+            UI_MSG="⚠ Failed to start merge-bot (see LOG)"
         fi
     fi
     UI_STTY=$(stty -g <&0 2>/dev/null || true)
@@ -1280,16 +1284,24 @@ cmd_ui() { # [--start] [interval]
     trap 'UI_RESIZED=1' WINCH
     trap 'if [ -n "$UI_OWNED_BOT_PID" ]; then ui_stop_bot || true; fi; if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
     trap 'if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"' EXIT
-    tui_draw_loading "$interval"
+    tui_draw_loading "$interval" || true
     local d rc skip_fetch=0
     while :; do
         if [ "$skip_fetch" = "0" ] || [ -z "${d:-}" ]; then
             d=$(board_data 2>>"$LOG_FILE") || d='{"error":"board_data failed (gh/jq?)"}'
+            if [ -z "$d" ] || ! jq -e 'type == "object"' <<<"$d" >/dev/null 2>&1; then
+                d='{"error":"board_data returned invalid JSON"}'
+            fi
         fi
         skip_fetch=0
         UI_RESIZED=0
-        tui_draw "$d" "$interval"
-        tui_read_key "$interval"
+        if ! tui_draw "$d" "$interval" 2>>"$LOG_FILE"; then
+            log "ui: tui_draw failed; retrying"
+            UI_MSG="⚠ TUI draw error — retrying (see LOG)"
+            sleep 1
+            continue
+        fi
+        tui_read_key "$interval" || true
         if [ "$UI_RESIZED" = "1" ] && [ -z "$UI_KEY" ]; then
             skip_fetch=1
             continue
@@ -2357,8 +2369,8 @@ cmd_process() {
                 log "PR $n: kept getting staled; giving up"
                 body=$(mktemp)
                 comment_timeout "$n" "$(jq -r '.head // "?"' <<<"$out")" >"$body"
-                cmd_comment "$n" "$body"
-                cmd_unauto "$n"
+                cmd_comment "$n" "$body" || log "PR $n: failed to post stale-timeout comment"
+                cmd_unauto "$n" || log "PR $n: failed to disable auto-merge after stale timeout"
                 rm -f "$body"
                 cmd_abort "$n" >/dev/null 2>&1 || true
                 return "$EXIT_TIMEOUT"
@@ -2459,11 +2471,12 @@ cmd_run() {
                     "$EXIT_STALE") log "PR $pr went BEHIND while waiting; it becomes a rebase candidate" ;;
                     "$EXIT_CI_FAILED") log "PR $pr: CI went red while waiting; not considering it anymore" ;;
                     "$EXIT_TIMEOUT")
-                        local body
+                        local body head_oid
                         body=$(mktemp)
-                        comment_timeout "$pr" "$(ghw pr view "$pr" --json headRefOid --jq .headRefOid)" >"$body"
-                        cmd_comment "$pr" "$body"
-                        cmd_unauto "$pr"
+                        head_oid=$(ghw pr view "$pr" --json headRefOid --jq .headRefOid 2>>"$LOG_FILE" || echo "?")
+                        comment_timeout "$pr" "$head_oid" >"$body"
+                        cmd_comment "$pr" "$body" || log "PR $pr: failed to post timeout comment"
+                        cmd_unauto "$pr" || log "PR $pr: failed to disable auto-merge after timeout"
                         rm -f "$body"
                         ;;
                     *) log "PR $pr: wait rc=$rc" ;;
