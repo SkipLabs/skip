@@ -70,11 +70,31 @@ static test_gctype_t u8_arr_ty = {
 };
 static void* u8_arr_vtable[2] = {NULL, &u8_arr_ty};
 
+static test_gctype_t ref_arr_ty = {
+    .hdr = {.m_refsHintMask = 1,
+            .m_kind = kSkipGcKindArray,
+            .m_userByteSize = sizeof(void*)},
+    .mask = {0x1},
+};
+static void* ref_arr_vtable[2] = {NULL, &ref_arr_ty};
+
 typedef struct {
   void* a;
   void* b;
   int64_t val;
 } test_node_t;
+
+static void** alloc_ref_array(uint32_t len) {
+  size_t total = offsetof(sk_array_t, data) + (size_t)len * sizeof(void*);
+  char* mem = SKIP_gc_alloc_scan(total);
+  sk_array_t* hdr = (sk_array_t*)mem;
+  hdr->unused_padding = 0;
+  hdr->length = len;
+  hdr->vtable = ref_arr_vtable;
+  void** data = (void**)hdr->data;
+  memset(data, 0, (size_t)len * sizeof(void*));
+  return data;
+}
 
 static test_node_t* alloc_node(void* a, void* b, int64_t val) {
   char* mem = SKIP_gc_alloc_scan(sizeof(void*) + sizeof(test_node_t));
@@ -574,6 +594,119 @@ static void test_worker_detach_clears_stack_top_and_reuse(void) {
   assert(pthread_join(tid, NULL) == 0);
 }
 
+typedef struct {
+  const void* parent_gc;
+  test_node_t* parent_node;
+  void* detached;
+  void* root;
+} worker_wb_stress_arg_t;
+
+static void* worker_wb_stress_entry(void* raw) {
+  worker_wb_stress_arg_t* arg = (worker_wb_stress_arg_t*)raw;
+  sk_gc_set_parent_heap(arg->parent_gc);
+  SKIP_gc_worker_enable();
+
+  // Exercise worker obstack region evacuation with strings allocated via
+  // sk_string_create -> SKIP_Obstack_alloc.
+  sk_saved_obstack_t* rtok = SKIP_new_Obstack();
+  char* reg_str = sk_string_create("survives_worker_region", 22);
+  test_node_t* reg_node = alloc_node(reg_str, arg->parent_node, 1111);
+  alloc_scratch_blocks(36);
+  reg_node = (test_node_t*)SKIP_destroy_Obstack_with_value(rtok, reg_node);
+  assert(sk_gc_owns_ptr(reg_node) == 1);
+  assert(sk_gc_owns_ptr(reg_node->a) == 1);
+  assert(strcmp((char*)reg_node->a, "survives_worker_region") == 0);
+
+  // Edge-length strings (0, 1, 7, 20000 bytes) via sk_string_create.
+  char* s0 = sk_string_create("", 0);
+  char* s1 = sk_string_create("a", 1);
+  char* s7 = sk_string_create("1234567", 7);
+  char* big_buf = (char*)malloc(20000);
+  assert(big_buf != NULL);
+  memset(big_buf, 'Z', 20000);
+  char* sbig = sk_string_create(big_buf, 20000);
+  free(big_buf);
+
+  test_node_t* n_orig = alloc_node(s0, sbig, 555);
+  test_node_t* n_clone = (test_node_t*)SKIP_Obstack_shallowClone(
+      sizeof(test_node_t), (char*)n_orig);
+
+  // Large ref array (> 8 KiB) forcing parent minor/major GCs mid-transfer
+  // under SK_GC_STRESS=1 + SK_GC_VERIFY_WB=1.
+  uint32_t arr_len = 2500;
+  void** arr = alloc_ref_array(arr_len);
+  test_node_t* prev = reg_node;
+  for (uint32_t i = 0; i < arr_len; i++) {
+    void* leaf = (i % 4 == 0)   ? (void*)s0
+                 : (i % 4 == 1) ? (void*)s1
+                 : (i % 4 == 2) ? (void*)s7
+                                : (void*)sbig;
+    test_node_t* cur = alloc_node(prev, leaf, (int64_t)i);
+    if (i == 0) {
+      cur->a = n_clone;
+    } else if (i == 1) {
+      cur->a = arg->parent_node;
+    }
+    arr[i] = cur;
+    prev = cur;
+  }
+  ((test_node_t*)arr[arr_len - 1])->a = arr;
+  SKIP_gc_write_barrier(arr[arr_len - 1], arr);
+
+  arg->root = arr;
+  arg->detached = SKIP_gc_worker_detach();
+  assert(sk_obstack_gc_enabled() == 0);
+  assert(page == NULL);
+  sk_gc_set_parent_heap(NULL);
+  return NULL;
+}
+
+// 13. Stress SKIP_gc_worker_transfer() + write-barrier fast path under
+//     SK_GC_STRESS=1 and SK_GC_VERIFY_WB=1, including transfer inside an
+//     active parent @gc region followed by region evacuation.
+static void test_worker_transfer_stress_wb_verify(void) {
+  setenv("SK_GC_STRESS", "1", 1);
+  setenv("SK_GC_VERIFY_WB", "1", 1);
+  SKIP_gc_enable();
+
+  test_node_t* parent_node =
+      alloc_node(sk_string_create("parent_ok", 9), NULL, 9999);
+  SKIP_gc_pin(parent_node);
+  SKIP_gc_collect();
+
+  void* tok = SKIP_gc_region_enter();
+  alloc_scratch_blocks(36);
+
+  worker_wb_stress_arg_t arg = {
+      .parent_gc = sk_gc_get_current_heap(),
+      .parent_node = parent_node,
+  };
+  pthread_t tid;
+  assert(pthread_create(&tid, NULL, worker_wb_stress_entry, &arg) == 0);
+  assert(pthread_join(tid, NULL) == 0);
+
+  void** arr = (void**)SKIP_gc_worker_transfer(arg.detached, arg.root);
+  SKIP_gc_worker_release(arg.detached);
+
+  arr = (void**)SKIP_gc_region_exit_ptr(tok, arr);
+  SKIP_gc_pin(arr);
+  alloc_scratch_blocks(2);
+  SKIP_gc_collect();
+
+  assert(sk_gc_owns_ptr(arr) == 1);
+  test_node_t* n0 = (test_node_t*)arr[0];
+  test_node_t* n_clone = (test_node_t*)n0->a;
+  assert(n_clone->val == 555);
+  assert(strcmp((char*)n_clone->a, "") == 0);
+  assert(get_sk_string((char*)n_clone->b)->size == 20000);
+  assert(((char*)n_clone->b)[19999] == 'Z');
+  assert(n0->b == n_clone->a);
+  assert(((test_node_t*)arr[3])->b == n_clone->b);
+  assert(((test_node_t*)arr[1])->a == parent_node);
+  assert(((test_node_t*)arr[2499])->a == arr);
+  SKIP_gc_clear_pins();
+}
+
 static void run_isolated(const char* name, void (*fn)(void)) {
   fflush(stdout);
   fflush(stderr);
@@ -610,6 +743,8 @@ int main(void) {
                test_worker_transfer_records_vt4g);
   run_isolated("test_worker_detach_clears_stack_top_and_reuse",
                test_worker_detach_clears_stack_top_and_reuse);
-  printf("GC native edge-case checks: OK (12 cases)\n");
+  run_isolated("test_worker_transfer_stress_wb_verify",
+               test_worker_transfer_stress_wb_verify);
+  printf("GC native edge-case checks: OK (13 cases)\n");
   return 0;
 }
