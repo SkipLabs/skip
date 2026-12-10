@@ -2889,6 +2889,31 @@ private fun rewritePreambleTargetTest(): void {
     "arm64-apple-darwin25.6.0",
   );
   T.expectFalse(macTls.contains("thread_local(localexec)"));
+
+  // --mcpu / SKC_MCPU clang flag mapping per target architecture.
+  T.expectEq(
+    Config.clangCpuArgsForTarget("x86_64-unknown-linux-gnu", None()),
+    Array<String>[],
+  );
+  T.expectEq(
+    Config.clangCpuArgsForTarget("x86_64-unknown-linux-gnu", Some("znver3")),
+    Array["-march=znver3"],
+  );
+  T.expectEq(
+    Config.clangCpuArgsForTarget(
+      "aarch64-unknown-linux-gnu",
+      Some("neoverse-v1"),
+    ),
+    Array["-mcpu=neoverse-v1"],
+  );
+  T.expectEq(
+    Config.clangCpuArgsForTarget("arm64-apple-darwin25.6.0", Some("native")),
+    Array["-mcpu=native"],
+  );
+  T.expectEq(
+    Config.clangCpuArgsForTarget("wasm32-unknown-unknown", Some("mvp")),
+    Array["-mcpu=mvp"],
+  );
 }
 
 private fun backendModeSelection(): void {

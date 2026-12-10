@@ -71,6 +71,7 @@ class Config{
   emit: String,
   lib_name: ?String,
   target: String,
+  mcpu: ?String = None(),
   optLevel: Int,
   asan: Bool,
   autogc: Bool,
@@ -184,6 +185,14 @@ class Config{
       None()
     };
     target = results.maybeGetString("target").default(hostTarget());
+    mcpu = results.maybeGetString("mcpu") match {
+    | Some(s) if (!s.trim().isEmpty()) -> Some(s.trim())
+    | _ ->
+      Environ.varOpt("SKC_MCPU") match {
+      | Some(s) if (!s.trim().isEmpty()) -> Some(s.trim())
+      | _ -> None()
+      }
+    };
     optLevel = results.getString("opt-level").toInt();
 
     basePath = Path.parentname(Path.dirname(Environ.current_exe()));
@@ -344,6 +353,7 @@ class Config{
       emit,
       lib_name,
       target,
+      mcpu,
       optLevel,
       asan,
       autogc,
@@ -376,6 +386,10 @@ class Config{
 
   fun isWasm(): Bool {
     this.target.startsWith("wasm32");
+  }
+
+  fun clangCpuArgs(): Array<String> {
+    clangCpuArgsForTarget(this.target, this.mcpu)
   }
 
   fun specializationConfig(): SpecializationConfig {
@@ -472,6 +486,25 @@ value class WorkingDirectory{
   /* Makes a path relative to this working directory. */
   fun makeRelative(path: String): String {
     Path.relativeTo{path, base => this.abs_cwd}
+  }
+}
+
+// Map `--mcpu` / `SKC_MCPU` to the target CPU flag accepted by clang++:
+// x86/x86_64 reject `-mcpu=` and require `-march=<cpu>`, whereas
+// aarch64/arm64/wasm32 accept `-mcpu=<cpu>`.
+fun clangCpuArgsForTarget(target: String, mcpu: ?String): Array<String> {
+  mcpu match {
+  | Some(cpu) ->
+    if (
+      target.startsWith("x86_64") ||
+      target.startsWith("i386") ||
+      target.startsWith("i686")
+    ) {
+      Array[`-march=${cpu}`]
+    } else {
+      Array[`-mcpu=${cpu}`]
+    }
+  | None() -> Array[]
   }
 }
 

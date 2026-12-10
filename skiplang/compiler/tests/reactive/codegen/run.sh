@@ -380,19 +380,38 @@ run_cli_debug_info() {
 }
 
 run_cli_no_link() {
+  local want_cpu_flag
   ensure_fixture min
   # --no-link prints link arguments without running the linker.
   rm -f "$out/min-nolink.bin"
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && unset SKC_MCPU && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
       --no-link --export-function-as main=skip_main \
       -O0 -o "min-nolink.bin" min.sk > "min-nolink.out" 2>&1); then
     echo "FAIL min --no-link: compilation (see $out/min-nolink.out)"; return 1
   elif ! grep -q '^---LINK_ARGS_BEGIN---$' "$out/min-nolink.out" ||
        ! grep -q '^---LINK_ARGS_END---$' "$out/min-nolink.out" ||
+       grep -qE '^-(mcpu|march)=' "$out/min-nolink.out" ||
        [ -e "$out/min-nolink.bin" ]; then
     echo "FAIL min --no-link: unexpected output or binary written"; return 1
+  fi
+  case "$(uname -m)" in
+    x86_64|amd64|i386|i686) want_cpu_flag="-march=native" ;;
+    *) want_cpu_flag="-mcpu=native" ;;
+  esac
+  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --no-link --mcpu native --export-function-as main=skip_main \
+      -O0 -o "min-mcpu.bin" min.sk > "min-mcpu.out" 2>&1); then
+    echo "FAIL min --mcpu: compilation (see $out/min-mcpu.out)"; return 1
+  elif ! grep -Fxq -- "$want_cpu_flag" "$out/min-mcpu.out"; then
+    echo "FAIL min --mcpu: expected $want_cpu_flag in link args (see $out/min-mcpu.out)"; return 1
+  elif ! (cd "$out" && SKC_MCPU=native run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+      --no-link --export-function-as main=skip_main \
+      -O0 -o "min-skc-mcpu.bin" min.sk > "min-skc-mcpu.out" 2>&1); then
+    echo "FAIL min SKC_MCPU: compilation (see $out/min-skc-mcpu.out)"; return 1
+  elif ! grep -Fxq -- "$want_cpu_flag" "$out/min-skc-mcpu.out"; then
+    echo "FAIL min SKC_MCPU: expected $want_cpu_flag in link args (see $out/min-skc-mcpu.out)"; return 1
   else
-    echo "ok   min --no-link"
+    echo "ok   min --no-link (+ --mcpu / SKC_MCPU)"
   fi
 }
 

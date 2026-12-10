@@ -187,7 +187,8 @@ fun getLinkArgs(
         `--target=${config.target}`,
         "-o",
         config.output,
-      ].concat(nativeInputs.default(Array[llFile]))
+      ].concat(config.clangCpuArgs())
+        .concat(nativeInputs.default(Array[llFile]))
         .concat(flags)
         .concat(linker_args)
         .concat(static_libs),
@@ -2302,7 +2303,7 @@ fun compileNativeModules(
     `--target=${config.target}`,
     "-Wno-override-module",
     "-c",
-  ].concat(picArgs);
+  ].concat(config.clangCpuArgs()).concat(picArgs);
 
   objects = inputs.map(ll -> ll.stripSuffix(".ll") + ".o");
   jobs = inputs
@@ -2487,7 +2488,8 @@ fun compile_incremental_module(
     ll,
     "-o",
     temp,
-  ].concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
+  ].concat(config.clangCpuArgs())
+    .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
     .concat(config.link_args)
     .concat(
       config.dependencies.values().collect(Array).flatMap(dep -> dep.i1.links),
