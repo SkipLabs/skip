@@ -494,17 +494,11 @@ void SKIP_gc_pin(void* obj) {
 }
 
 void SKIP_gc_clear_pins(void) {
-  if (g_gc_heap.pin_extra != NULL) {
+  if (__builtin_expect(g_gc_heap.pin_extra != NULL, 0)) {
     sk_gc_sys_free(g_gc_heap.pin_extra,
                    g_gc_heap.pin_extra_cap * sizeof(void*));
     g_gc_heap.pin_extra = NULL;
     g_gc_heap.pin_extra_cap = 0;
-  }
-  size_t clear_inline = g_gc_heap.pin_count < SK_GC_PIN_INLINE_CAP
-                            ? g_gc_heap.pin_count
-                            : SK_GC_PIN_INLINE_CAP;
-  if (clear_inline > 0) {
-    memset(g_gc_heap.pin_inline, 0, clear_inline * sizeof(void*));
   }
   g_gc_heap.pin_count = 0;
 }
