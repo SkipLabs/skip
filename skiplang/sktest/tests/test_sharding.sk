@@ -154,4 +154,183 @@ fun test_sharded_harness_env_override(): void {
   T.expectTrue(output.contains("Failures: 0, successes: 4 (total: 4)"));
 }
 
+@test
+fun test_parse_partition_valid_and_invalid(): void {
+  T.expectEq(T.parsePartition(None()), Success(None()));
+  T.expectEq(T.parsePartition(Some("")), Success(None()));
+  T.expectEq(T.parsePartition(Some("  ")), Success(None()));
+  T.expectEq(T.parsePartition(Some("0/4")), Success(Some((0, 4))));
+  T.expectEq(T.parsePartition(Some("3/4")), Success(Some((3, 4))));
+  T.expectEq(T.parsePartition(Some("0/1")), Success(Some((0, 1))));
+  T.expectTrue(T.parsePartition(Some("4/4")).isFailure());
+  T.expectTrue(T.parsePartition(Some("-1/4")).isFailure());
+  T.expectTrue(T.parsePartition(Some("0/0")).isFailure());
+  T.expectTrue(T.parsePartition(Some("0/-4")).isFailure());
+  T.expectTrue(T.parsePartition(Some("0/ 4")).isFailure());
+  T.expectTrue(T.parsePartition(Some("0/9999999999999999999999")).isFailure());
+  T.expectTrue(T.parsePartition(Some("abc")).isFailure());
+  T.expectTrue(T.parsePartition(Some("0/1/2")).isFailure());
+}
+
+@test
+fun test_matches_partition_disjoint_complete_and_balanced(): void {
+  count = 4;
+  buckets = Array::mfill(count, 0);
+  for (i in Range(0, 100)) {
+    suite = if (i % 2 == 0) "SuiteA" else "SuiteB";
+    name = `test_${i}`;
+    hits = 0;
+    for (p in Range(0, count)) {
+      if (T.matchesPartition(suite, name, Some((p, count)))) {
+        !hits = hits + 1;
+        buckets![p] = buckets[p] + 1
+      }
+    };
+    T.expectEq(hits, 1, `expected ${suite}.${name} in exactly 1 partition`)
+  };
+  for (p in Range(0, count)) {
+    T.expectTrue(
+      buckets[p] >= 12,
+      `partition ${p}/${count} severely under-populated (${buckets[p]}/100)`,
+    )
+  }
+}
+
+@test
+fun test_partition_harness_splits_and_rejects_invalid(): void {
+  if (Environ.varOpt("SKTEST_SHARDING_SUBPROC").isSome()) {
+    return void
+  };
+  seen = mutable UnorderedSet<String>[];
+  for (p in Range(0, 3)) {
+    proc = Posix.Popen::create{
+      args => Array[
+        Environ.current_exe(),
+        "ShardingTests.test_sharded_sample",
+        "--shards",
+        "6",
+        "-j",
+        "2",
+      ],
+      env => Map[
+        "SKTEST_SHARDING_SUBPROC" => "1",
+        "SKTEST_PARTITION" => `${p}/3`,
+      ],
+      clear_env => true,
+      stdout => true,
+      stderr => true,
+    }.fromSuccess();
+    output = proc.stdout.fromSome().read_to_string().fromSuccess();
+    exitstatus = proc.wait();
+    T.expectTrue(exitstatus.success(), output);
+    for (s in Range(0, 6)) {
+      marker = `ShardingTests test_sharded_sample_${s}`;
+      if (output.contains(marker)) {
+        T.expectFalse(seen.contains(marker), `duplicate run of ${marker}`);
+        seen.insert(marker)
+      }
+    }
+  };
+  T.expectEq(seen.size(), 6);
+
+  // Empty partition (0 matching tests) exits 0 cleanly.
+  targetBucket =
+    T.partitionHash("ShardingTests", "test_shard_slice_single") % 4;
+  emptyBucket = (targetBucket + 1) % 4;
+  empty = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ShardingTests.test_shard_slice_single",
+      "-j",
+      "1",
+    ],
+    env => Map[
+      "SKTEST_SHARDING_SUBPROC" => "1",
+      "SKTEST_PARTITION" => `${emptyBucket}/4`,
+    ],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  emptyOut = empty.stdout.fromSome().read_to_string().fromSuccess();
+  emptyStatus = empty.wait();
+  T.expectTrue(emptyStatus.success(), emptyOut);
+  T.expectTrue(emptyOut.contains("Failures: 0, successes: 0 (total: 0)"));
+
+  // Invalid partition fails fast with non-zero status.
+  bad = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ShardingTests.test_sharded_sample",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_SHARDING_SUBPROC" => "1", "SKTEST_PARTITION" => "4/4"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  _ = bad.stdout.fromSome().read_to_string();
+  errOut = bad.stderr.fromSome().read_to_string().fromSuccess();
+  badStatus = bad.wait();
+  T.expectFalse(badStatus.success());
+  T.expectTrue(errOut.contains("Invalid SKTEST_PARTITION"), errOut);
+}
+
+// A worker clears SKTEST_PARTITION before executing a test, so a nested sktest
+// invocation spawned without clear_env runs all its selected tests rather than
+// inheriting the parent's partition filter.
+@test
+fun test_partition_cleared_in_nested_harness(): void {
+  if (Environ.varOpt("SKTEST_NESTED_PARTITION_PROBE").isSome()) {
+    // Nested child: spawn full sharded test without clear_env and require all 4.
+    nested = Posix.Popen::create{
+      args => Array[
+        Environ.current_exe(),
+        "ShardingTests.test_sharded_sample",
+        "--shards",
+        "4",
+        "-j",
+        "1",
+      ],
+      env => Map["SKTEST_SHARDING_SUBPROC" => "1"],
+      stdout => true,
+      stderr => true,
+    }.fromSuccess();
+    nestedOut = nested.stdout.fromSome().read_to_string().fromSuccess();
+    T.expectTrue(nested.wait().success(), nestedOut);
+    T.expectTrue(
+      nestedOut.contains("Failures: 0, successes: 4 (total: 4)"),
+      nestedOut,
+    );
+    return void
+  };
+  if (Environ.varOpt("SKTEST_SHARDING_SUBPROC").isSome()) {
+    return void
+  };
+  bucket =
+    T.partitionHash(
+      "ShardingTests",
+      "test_partition_cleared_in_nested_harness",
+    ) % 4;
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ShardingTests.test_partition_cleared_in_nested_harness",
+      "-j",
+      "1",
+    ],
+    env => Map[
+      "SKTEST_NESTED_PARTITION_PROBE" => "1",
+      "SKTEST_PARTITION" => `${bucket}/4`,
+    ],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  T.expectTrue(proc.wait().success(), output);
+  T.expectTrue(output.contains("Failures: 0, successes: 1 (total: 1)"), output);
+}
+
 module end;
