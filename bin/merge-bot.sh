@@ -737,7 +737,7 @@ ui_stop_bot() { # stops the running bot cleanly via SIGTERM; returns 0 if stoppe
 
 board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/work/log
     resolve_repo
-    local now lockdir pid alive owner skip_json prs scan dec dash works w head branch dirty logj
+    local now lockdir pid alive owner skip_json prs inflight ipr scan dec dash works w head branch dirty logj
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     alive="not running (no lock)"
     lockdir="$STATE_DIR/lock.d"
@@ -756,8 +756,13 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     fi
     prs=$(ghw pr list --state open --limit 100 \
         --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
+    inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
     scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     dec=$(printf '%s' "$scan" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
+    ipr=$(jq -r '.[0].number // empty' <<<"$inflight")
+    if [ -n "$ipr" ]; then
+        dec=$(jq -nc --argjson pr "$ipr" --argjson next "$dec" '{action:"wait-inflight", pr:$pr, next:$next}')
+    fi
     dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" "$JQ_DASH" 2>/dev/null || echo '[]')
     works='[]'
     if [ -d "$STATE_DIR/work" ]; then
@@ -868,6 +873,22 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         frame+=("│ ${C_RED}$(tui_fit "⚠ $(jq -r .error <<<"$d") — retrying; see $LOG_FILE" "$cw")${C_RESET} │")
     fi
     case "$act" in
+        wait-inflight)
+            pr=$(jq -r '.decision.pr // "?"' <<<"$d")
+            local nact npr nest next_str=""
+            nact=$(jq -r '.decision.next.action // "idle"' <<<"$d")
+            case "$nact" in
+                rebase)
+                    npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
+                    nest=$(jq -r '.decision.next.est // "?"' <<<"$d")
+                    next_str=" · next: REBASE #$npr (est-CI ${nest}s)"
+                    ;;
+                wait)
+                    npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
+                    next_str=" · next: WAIT #$npr"
+                    ;;
+            esac
+            frame+=("│ ${C_BLUE}$(tui_fit "▶ waiting on #$pr (up-to-date + CI running)${next_str}" "$cw")${C_RESET} │") ;;
         rebase)
             pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
             frame+=("│ ${C_YELLOW}$(tui_fit "▶ decision: REBASE #$pr (est-CI ${est}s)" "$cw")${C_RESET} │") ;;
@@ -2941,6 +2962,10 @@ EOF
     check "tui_draw: renders selected marker on first row" "1" "$(grep -c '▸ #10' <<<"$td_out")"
     check "tui_draw: renders PR title when stackedReason is empty" "1" "$(grep -c 'first' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
+    local td_inf td_inf_out
+    td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"next":{"action":"rebase","pr":2055,"est":120}},"dash":[],"work":[],"log":[]}'
+    td_inf_out=$(COLUMNS=120 LINES=24 tui_draw "$td_inf" 5 </dev/null)
+    check "tui_draw: shows wait-inflight PR and next decision" "1" "$(grep -c 'waiting on #2066 (up-to-date + CI running) · next: REBASE #2055 (est-CI 120s)' <<<"$td_inf_out")"
     UI_ROW_COUNT=2 UI_SEL_IDX=0 UI_HELP=0
     td_rc=0; tui_dispatch_key "DOWN" || td_rc=$?
     check "tui_dispatch_key DOWN: moves selection to index 1 (rc=3 local redraw)" "1/3" "$UI_SEL_IDX/$td_rc"
