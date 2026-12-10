@@ -64,7 +64,7 @@ COPY --link --from=skiplang-toolchain /usr/lib/ /usr/lib/
 # dependencies so unrelated repo edits do not invalidate this build.
 FROM skiplabs/skiplang AS skdb-builder
 
-ARG SKARGO_JOBS=4
+ARG SKARGO_JOBS=
 
 WORKDIR /skdb
 
@@ -78,10 +78,11 @@ COPY skiplang/sqlparser /skdb/skiplang/sqlparser
 COPY sql/Skargo.toml /skdb/sql/Skargo.toml
 COPY sql/src /skdb/sql/src
 
-RUN cd sql && \
+RUN jobs="${SKARGO_JOBS:-$(n=$(nproc 2>/dev/null || echo 4); echo $((n > 8 ? 8 : n)))}" && \
+    cd sql && \
     skargo build \
       $(skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot) \
-      --jobs "$SKARGO_JOBS" --release --bin skdb && \
+      --jobs "$jobs" --release --bin skdb && \
     mkdir -p /skdb/build && \
     cp target/host/release/skdb /skdb/build/skdb
 
