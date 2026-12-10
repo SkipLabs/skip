@@ -862,16 +862,22 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     ver=$(git -C "${MERGE_BOT_SOURCE_REPO:-$SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo '?')
     local -a frame=()
     local act pr est bucket num mss title line plain col wname head branch dirty
-    # current action line (what the running bot is actually doing right now)
-    local cur_act alive_str
+    # daemon status banner + current action line (what the running bot is doing right now)
+    local cur_act alive_str bot_badge="STOPPED" daemon_line
     cur_act=$(jq -r '.current_action // ""' <<<"$d")
     alive_str=$(jq -r '.alive // ""' <<<"$d")
-    if [ -n "$cur_act" ]; then
-        frame+=("│ ${C_CYAN}${C_BOLD}$(tui_fit "▶ current: $cur_act" "$cw")${C_RESET} │")
-    elif [[ "$alive_str" == RUNNING* ]]; then
-        frame+=("│ ${C_CYAN}$(tui_fit "▶ current: running" "$cw")${C_RESET} │")
+    if [[ "$alive_str" == RUNNING* ]]; then
+        bot_badge="RUNNING"
+        frame+=("│ ${C_GREEN}${C_BOLD}$(tui_fit "● DAEMON $alive_str  (press s to stop)" "$cw")${C_RESET} │")
+        if [ -n "$cur_act" ]; then
+            frame+=("│ ${C_CYAN}${C_BOLD}$(tui_fit "▶ current: $cur_act" "$cw")${C_RESET} │")
+        fi
     else
-        frame+=("│ ${C_DIM}$(tui_fit "▶ current: stopped (press s to start)" "$cw")${C_RESET} │")
+        daemon_line="○ DAEMON STOPPED — press s to start"
+        if [[ "$alive_str" == *"stale lock"* ]]; then
+            daemon_line="${daemon_line}  ${alive_str#not running }"
+        fi
+        frame+=("│ ${C_RED}${C_BOLD}$(tui_fit "$daemon_line" "$cw")${C_RESET} │")
     fi
     # next action line (what the scheduler will pick next)
     act=$(jq -r '.decision.action // "error"' <<<"$d")
@@ -1055,7 +1061,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     done
     # render: top border, body (exact height H-2), bottom border
     printf '\033[H'
-    printf '%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now // ""' <<<"$d")  bot: $(jq -r '.alive // "?"' <<<"$d")  v$ver " '┐' "$W")${C_RESET}"
+    printf '%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now // ""' <<<"$d")  [$bot_badge]  v$ver " '┐' "$W")${C_RESET}"
     local i
     for i in "${!frame[@]}"; do
         [ "$i" -ge "$body_h" ] && break
@@ -3064,6 +3070,16 @@ EOF
     check "tui_draw: renders current action separately from next decision" "1" "$(grep -c '▶ current: waiting for CI & merge on PR #2066' <<<"$td_inf_out")"
     check "tui_draw: shows wait-inflight racing count and next decision" "1" "$(grep -c 'next:    wait on 2 racing PRs (up-to-date + CI running) · then REBASE #2055 (est-CI 120s)' <<<"$td_inf_out")"
     check "tui_draw: renders RACING section with all racing PRs" "1/1/1" "$(grep -c 'RACING (up-to-date' <<<"$td_inf_out")/$(grep -c '#2066.*first racer' <<<"$td_inf_out")/$(grep -c '#2068.*second racer' <<<"$td_inf_out")"
+    check "tui_draw: renders prominent DAEMON RUNNING banner and header badge" "1/1" \
+        "$(grep -c '● DAEMON RUNNING (pid 1)' <<<"$td_inf_out")/$(grep -c '\[RUNNING\]' <<<"$td_inf_out")"
+    local td_stale td_stale_out td_err_out
+    td_stale='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skjs","alive":"not running (stale lock, pid 25289)","state_dir":"/tmp","decision":{"action":"rebase","pr":1341,"est":900},"dash":[],"work":[],"log":[]}'
+    td_stale_out=$(COLUMNS=100 LINES=24 tui_draw "$td_stale" 5 </dev/null)
+    check "tui_draw: renders prominent DAEMON STOPPED banner with stale lock info" "1/1" \
+        "$(grep -c '○ DAEMON STOPPED — press s to start  (stale lock, pid 25289)' <<<"$td_stale_out")/$(grep -c '\[STOPPED\]' <<<"$td_stale_out")"
+    td_err_out=$(COLUMNS=100 LINES=24 tui_draw '{"error":"board_data failed (gh/jq?)"}' 5 </dev/null)
+    check "tui_draw: renders error JSON cleanly without failing" "1" \
+        "$(grep -c 'board_data failed (gh/jq?)' <<<"$td_err_out")"
     UI_ROW_COUNT=2 UI_SEL_IDX=0 UI_HELP=0
     td_rc=0; tui_dispatch_key "DOWN" || td_rc=$?
     check "tui_dispatch_key DOWN: moves selection to index 1 (rc=3 local redraw)" "1/3" "$UI_SEL_IDX/$td_rc"
