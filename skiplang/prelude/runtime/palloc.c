@@ -2827,14 +2827,6 @@ SkipInt SKIP_palloc_compact_if_needed_sync(double threshold, uint32_t sync) {
     binfo->pool.compact_unreclaimable_segs =
         (uint64_t)sk_pool_reclaimable_segs(&binfo->pool);
   }
-  if (sync && ginfo->fileName != NULL) {
-    size_t g_hdr_len = (size_t)((char*)(&ginfo->pool + 1) - (char*)BOTTOM_ADDR);
-    msync(BOTTOM_ADDR, g_hdr_len, MS_SYNC);
-    if (binfo != NULL && blobs_base != NULL) {
-      size_t b_hdr_len = (size_t)((char*)(&binfo->pool + 1) - blobs_base);
-      msync(blobs_base, b_hdr_len, MS_SYNC);
-    }
-  }
   if (acquired) sk_global_unlock();
   return 1;
 }
