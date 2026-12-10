@@ -346,7 +346,7 @@ mutable class RadixTreeVector<+T> private {
     // iterate the root
     root match {
     | Some(node) ->
-      for (x in iterateNode(node, shift, rootSize)) {
+      for (x in iterateNode(node, shift, rootSize.i)) {
         yield x
       }
     | None() -> void
@@ -765,10 +765,12 @@ private fun unsafeUninitialized<T>(): RawStorage<T> {
   Unsafe.RawStorage::uninitialized()
 }
 
+// Yields the `size` elements below `node`, in order. A node at `shift` has
+// children of `2^shift` elements each; all are full except possibly the last.
 private fun iterateNode<T>(
   node: Node<T>,
   shift: Shift,
-  rootSize: Index,
+  size: Int,
 ): mutable Iterator<T> {
   node match {
   | Leaf(elements) ->
@@ -776,17 +778,23 @@ private fun iterateNode<T>(
       yield unsafeGet(x)
     }
   | Internal(elements) ->
-    for (i in Range(0, rootSize.child(shift))) {
+    perChild = branchFactor.shl(shift.i) / branchFactor;
+    remaining = size;
+    i = 0;
+    while (remaining > 0) {
+      below = min(remaining, perChild);
       Unsafe.array_get(elements, i) match {
       | Some(childNode) ->
-        for (x in iterateNode(childNode, shift.decrement(), rootSize)) {
+        for (x in iterateNode(childNode, shift.decrement(), below)) {
           yield x
         }
       | None() ->
         invariant_violation(
           `iterateNode: unexpected null node with shift=${shift.i}`,
         )
-      }
+      };
+      !remaining = remaining - below;
+      !i = i + 1
     }
   }
 }

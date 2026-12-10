@@ -59,27 +59,13 @@ fun checkSequence(v: readonly Persistent.RadixTreeVector<Int>, n: Int): void {
 fun testValuesAndConversionsAcrossDepths(): void {
   // Depth 0 (tail only): 0, 1
   // Depth 1 (single leaf + tail): 32, 33
-  for (n in Array[0, 1, 32, 33]) {
+  // Depth 2 (1-level internal -> leaves): 1024, 1025
+  // Depth 3 (2-level internal -> internal -> leaves): 2048
+  // Depth 4 (3-level internal, > 32^3 = 32768): 35000
+  for (n in Array[0, 1, 32, 33, 1024, 1025, 2048, 35000]) {
     v = makeVector(n);
     checkSequence(v, n);
     checkSequence(v.chill(), n);
-  };
-
-  // BUG (pinned before fix): iterateNode uses rootSize.child(shift), which
-  // drops elements once the tree exceeds a single leaf (>= 1024 elements):
-  //   1024 -> 0, 1025 -> 1 (tail only), 2048 -> 0, 35000 -> 344.
-  for ((n, observedCount) in Array[
-    (1024, 0),
-    (1025, 1),
-    (2048, 0),
-    (35000, 344),
-  ]) {
-    v = makeVector(n);
-    T.expectEq(v.size(), n);
-    T.expectEq(v.toArray().size(), n);
-    T.expectEq(v.values().collect(Array).size(), observedCount);
-    T.expectEq(v.collect(Array).size(), observedCount);
-    T.expectEq(List::createFromItems(v).size(), observedCount);
   }
 }
 
@@ -121,12 +107,12 @@ fun testSetPushPopCloneAcrossDepths(): void {
   T.expectEq(v[n], 999999);
   T.expectEq(snap.size(), n);
 
-  // BUG (pinned before fix): values() drops most elements at depth 3.
+  // Verify values() reflects the mutations in order across all depths
   expected = Array::mfillBy(n + 1, i -> if (i == n) 999999 else i);
   for (i in indices) {
     expected![i] = i * 10 + 7;
   };
-  T.expectEq(v.values().collect(Array).size(), 345);
+  T.expectEq(v.values().collect(Array), expected.chill());
 
   // Pop across depth transitions: 35001 -> 2048 -> 1025 -> 1024 -> 33 -> 32 -> 1 -> 0
   checkpoints = Array[2048, 1025, 1024, 33, 32, 1, 0];
@@ -138,18 +124,21 @@ fun testSetPushPopCloneAcrossDepths(): void {
       T.expectEq(popped, expected[cur]);
     };
     T.expectEq(v.size(), target);
+    arr = v.values().collect(Array);
+    T.expectEq(arr.size(), target);
     for (i in Range(0, target)) {
-      T.expectEq(v[i], expected[i]);
+      T.expectEq(arr[i], expected[i]);
     };
   };
   T.expectEq(v.maybePop(), None());
 
-  // Snapshot remains completely intact at original size and indexed values
+  // Snapshot remains completely intact at original size and values
   T.expectEq(snap.size(), n);
   T.expectEq(snap[0], 0);
   T.expectEq(snap[1024], 1024);
   T.expectEq(snap[32768], 32768);
   T.expectEq(snap[n - 1], n - 1);
+  T.expectEq(snap.values().collect(Array).size(), n);
 }
 
 module end;
