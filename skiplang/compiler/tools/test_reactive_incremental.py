@@ -1436,15 +1436,14 @@ class ReactiveIncrementalTests(unittest.TestCase):
         expected0 = sum(1 + i for i in range(20))
         self.assertEqual(self.run_binary(), str(expected0))
 
-        # Several incremental --data edits with compaction disabled first to
-        # build up partial-segment churn, verifying SKC_COMPACT_THRESHOLD=0
-        # genuinely skips compaction.
+        # Several incremental --data edits with default env (no
+        # SKC_COMPACT_THRESHOLD set): default compaction is off (0.0) so
+        # incremental builds incur 0 ms compaction pause while partial-segment
+        # churn accumulates.
         res_uncompacted = None
         for r in range(1, 4):
             self.write("churn.sk", make_churn_module(r, 120 if r < 3 else 20))
-            env_step = {"SKC_COMPACT_THRESHOLD": "0"}
-            if r == 3:
-                env_step["SKC_STATE_BREAKDOWN"] = "1"
+            env_step = {"SKC_STATE_BREAKDOWN": "1"} if r == 3 else None
             res_uncompacted = self.build(files, ["-O0"], env_extra=env_step)
             expected = sum(1 + i + r for i in range(20))
             self.assertEqual(self.run_binary(), str(expected))
@@ -1459,8 +1458,8 @@ class ReactiveIncrementalTests(unittest.TestCase):
             heap_before["partial_free"], 0, res_uncompacted.stderr
         )
 
-        # Now run an incremental --data build with forced compaction
-        # (SKC_COMPACT_THRESHOLD=1.0) and inspect the persistent heap stats.
+        # Now opt in to compaction via SKC_COMPACT_THRESHOLD=1.0 and inspect
+        # the persistent heap stats.
         self.write("churn.sk", make_churn_module(4, 20))
         res_compact = self.build(
             files,
@@ -1496,10 +1495,10 @@ class ReactiveIncrementalTests(unittest.TestCase):
         )
 
         # Follow up with consecutive small incremental --data edits in fresh
-        # CLI processes under both an aggressive threshold (0.75) and the
-        # default threshold (0.5): the persisted unreclaimable baseline must
-        # keep subsequent small edits from re-triggering fruitless full-heap
-        # compactions on every invocation while keeping state.db healthy.
+        # CLI processes: opt-in aggressive threshold (0.75) must not re-trigger
+        # fruitless compactions thanks to the persisted unreclaimable baseline
+        # and str_partial isolation, and unsetting SKC_COMPACT_THRESHOLD resets
+        # persisted compactThreshold back to 0.0 (opt-in off).
         prev_punched = heap_after["punched"]
         for r, extra_env in [
             (5, {"SKC_COMPACT_THRESHOLD": "0.75", "SKC_STATE_BREAKDOWN": "1"}),

@@ -777,7 +777,9 @@ fun needsBackend(context: mutable SKStore.Context): Bool {
   }
 }
 
-const kDefaultCompactThreshold: Float = 0.5;
+// Default 0.0 keeps incremental `--data` builds free of synchronous O(state.db)
+// compaction pauses; opt in explicitly via `SKC_COMPACT_THRESHOLD` (e.g. 0.5).
+const kDefaultCompactThreshold: Float = 0.0;
 
 fun compactThreshold(): Float {
   Environ.varOpt("SKC_COMPACT_THRESHOLD").flatMap(s ->
@@ -798,11 +800,16 @@ fun applyCompactThreshold(
   } else {
     0.0
   };
-  updated = context.getMemoryStrategy() match {
-  | s @ SKStore.MSPersistent _ -> s with {compactThreshold => target}
-  | _ -> SKStore.MSPersistent{compactThreshold => target}
-  };
-  context.setMemoryStrategy(updated)
+  context.getMemoryStrategy() match {
+  | s @ SKStore.MSPersistent _ ->
+    context.setMemoryStrategy(s with {compactThreshold => target})
+  | _ ->
+    if (target > 0.0) {
+      context.setMemoryStrategy(
+        SKStore.MSPersistent{compactThreshold => target},
+      )
+    }
+  }
 }
 
 // Runs the pipeline in the global context, as runCompilerPipeline: each step
@@ -928,7 +935,9 @@ fun runBatch(
   manifestPath: String,
 ): void {
   SKStore.runWithGc(
-    SKStore.Context::create{},
+    SKStore.Context::create{
+      memoryStrategy => SKStore.MSPersistent{compactThreshold => 0.0},
+    },
     _context ~> {
       SKStore.CStop(
         Some((context, _, _) ~> {
