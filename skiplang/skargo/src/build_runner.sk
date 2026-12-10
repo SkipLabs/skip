@@ -171,9 +171,43 @@ mutable class BuildRunner(
     res.collect(Array)
   }
 
+  private readonly fun skips_link(unit: Unit): Bool {
+    is_wasm = unit.arch match {
+    | TargetArchTriple(t) -> t.isWasm32()
+    | _ -> false
+    };
+    this.bctx.build_config.no_link &&
+      !is_wasm &&
+      unit.target.kind is (
+        BinTarget _ | TestTarget _ | LibTarget(LibraryTypeCdylib())
+      )
+  }
+
   private mutable fun unit_is_dirty(unit: Unit): Bool {
-    if (this.outputs_for(unit).any(output -> !FileSystem.exists(output.path))) {
-      return true
+    if (this.skips_link(unit)) {
+      if (
+        !FileSystem.exists(this.link_plan_file_for(unit)) ||
+        this.outputs_for(unit).any(output ->
+          !FileSystem.exists(output.path + ".ll") &&
+            !FileSystem.exists(output.path + ".objs") &&
+            !FileSystem.exists(output.path + ".llvm")
+        )
+      ) {
+        return true
+      }
+    } else {
+      if (
+        this.outputs_for(unit).any(output -> !FileSystem.exists(output.path))
+      ) {
+        return true
+      };
+      link_status_path = this.link_status_file_for(unit);
+      if (
+        FileSystem.exists(link_status_path) &&
+        FileSystem.readTextFile(link_status_path) != "complete"
+      ) {
+        return true
+      }
     };
     fingerprint_file = this.fingerprint_file_for(unit);
     if (!FileSystem.exists(fingerprint_file)) {
@@ -305,7 +339,7 @@ mutable class BuildRunner(
 
       // Hardlink targets don't compile — just create the link.
       if (unit.target.kind is HardlinkTarget _) {
-        if (!check) {
+        if (!check && !this.bctx.build_config.no_link) {
           this.prepare_unit(unit);
           this.link_targets(unit)
         };
@@ -413,7 +447,7 @@ mutable class BuildRunner(
             !k = k + 1
           };
           if (!earlier_done) break void;
-          if (!check) {
+          if (!check && !this.bctx.build_config.no_link) {
             this.prepare_unit(unit);
             this.link_targets(unit)
           };
@@ -673,10 +707,10 @@ mutable class BuildRunner(
     };
     if (inf.separate_link) {
       this.link_cmd(inf.unit, p) match {
-      | Some(link_cmd) ->
+      | Some(link_cmd) if (!this.skips_link(inf.unit)) ->
         this.respawn(inf, link_cmd, true);
         return ReapRunning()
-      | None() -> void
+      | _ -> void
       }
     };
     // Check-mode roots only run `skc --check`: no link, no fingerprint.
@@ -721,6 +755,7 @@ mutable class BuildRunner(
   }
 
   private mutable fun link_targets(unit: Unit): void {
+    if (this.skips_link(unit)) return void;
     for (output in this.outputs_for(unit)) {
       for (dst_opt in Array[output.hardlink, output.export_path]) {
         dst_opt match {
@@ -878,7 +913,10 @@ mutable class BuildRunner(
     profile_options = skc_profile_options(unit.profile).concat(
       if (one_shot) {
         skc_one_shot_options(unit.profile){
-          include_codegen_units => !has_codegen_units_override,
+          // `--no-link` requests IR only; omitting default `--codegen-units=8`
+          // prevents `skc` from running internal `clang++ -c` object codegen.
+          include_codegen_units => !has_codegen_units_override &&
+            !this.bctx.build_config.no_link,
         }
       } else {
         Array[]
@@ -1015,15 +1053,19 @@ mutable class BuildRunner(
   ): void {
     if (!separate_link) return void;
     this.link_cmd(unit, p) match {
-    | Some(link_cmd) ->
+    | Some(link_cmd) if (!this.skips_link(unit)) ->
       _ = this.run_cmd(link_cmd);
       FileSystem.writeTextFile(this.link_status_file_for(unit), "complete")
-    | None() -> void
+    | _ -> void
     }
   }
 
   private mutable fun link_status_file_for(unit: Unit): String {
     Path.join(this.fingerprint_dir_for(unit), "link-status")
+  }
+
+  private mutable fun link_plan_file_for(unit: Unit): String {
+    Path.join(this.fingerprint_dir_for(unit), "link-args")
   }
 
   // The external link for `unit` after a `--no-link` skc run `p`, or None()
@@ -1047,7 +1089,7 @@ mutable class BuildRunner(
     };
     // A cached compiler backend has no new stdout side effect. Retain its
     // link plan per unit so an unchanged LLVM module can still be linked.
-    link_plan_path = Path.join(this.fingerprint_dir_for(unit), "link-args");
+    link_plan_path = this.link_plan_file_for(unit);
     link_output = if (
       !p.stdout.contains("---LINK_ARGS_BEGIN---") &&
       FileSystem.exists(link_plan_path)

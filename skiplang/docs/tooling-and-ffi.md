@@ -32,7 +32,7 @@ Global flags: `-V`/`--version`, `-q`/`--quiet`, `-v`/`--verbose` (repeatable), `
 | Command | Alias | Key Flags & Behavior |
 | --- | --- | --- |
 | `skargo check` | `c` | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`, `--skcopt` (repeatable). Type-checks lib + tests; emits `.sklib` for lib deps. Runs `skfmt` first if `.skargoconfig` sets `"format-on-check": true`. |
-| `skargo build` | `b` | Same + `--out-dir`, `--lib`, `--bin <NAME>` (repeatable), `--bins`, `--tests`, `--all-targets`, `-j`/`--jobs <N>` (default `1`), `--one-shot` (see below). |
+| `skargo build` | `b` | Same + `--out-dir`, `--lib`, `--bin <NAME>` (repeatable), `--bins`, `--tests`, `--all-targets`, `-j`/`--jobs <N>` (default `1`), `--one-shot`, `--[no-]link` (see below). |
 | `skargo test [filter]` | `t` | Same + `-j`/`--jobs <N>` (default `nproc`), `--build-jobs <N>` (default `min(jobs, 4)`), `--list`, `--junitxml <PATH>`, `--one-shot`, `-- <ARGS>`. On `wasm32*`, builds `.wasm` test binary without executing it. |
 | `skargo run` | `r` | `--manifest-path`, `--target-dir`, `--profile`, `-r`/`--release`, `--bin <NAME>`, `--skcopt`, `--one-shot`, `-- <ARGS>`. Host only; `--bin` required when >1 `[[bin]]` exists. |
 | `skargo fmt` | — | Runs `skfmt -i` on all `*.sk` under package root (skips `target/` and `node_modules/`). |
@@ -77,6 +77,7 @@ cc = { path = "../cc" }
   - Stored per unit at `<target_dir>/.fingerprints/<pkg>-<hash>/state.db` alongside its companion binary-blobs mapping `state.db.blobs` (which stores deduplicated strings and `noscan` persistent allocations in separate 64 KiB segments).
   - On `skc` exit code `43` (compiler build-id / `LC_UUID` mismatch), `skargo` automatically deletes both `state.db` and `state.db.blobs` and retries with `--init`.
   - `skargo build --one-shot` / `skargo test --one-shot` / `skargo run --one-shot` keeps no compiler state: compiled units get `skc --one-shot --no-incremental-backend` (plus `--split-support-module` and `--codegen-units=8` in `release`, unless overridden via `--skcopt --codegen-units=...` or `SKC_CODEGEN_UNITS`) and no `--init`/`--data`, so `skc` runs its sequential backend and frees each phase once the next one has its input. It is opt-in, for builds that are never reused incrementally and must keep memory low (the compiler's `make` stage builds and CI test jobs use it). Units that are only checked keep their `state.db`. The mode is part of each unit's artifact hash (`deps/` and `.fingerprints/`), so one-shot and incremental builds never clobber each other's binaries, `state.db`, or saved `link-args`.
+  - `skargo build --no-link` emits LLVM IR and saves `link-args` for native binaries, tests, and `cdylib`s without invoking the external `clang++` link step (and omits default `--codegen-units=8` so `skc` does not compile CGU objects internally; libraries and `build.sk` build scripts still compile and link normally). Useful for IR-only bootstrap/fixpoint verification; a follow-up normal `skargo build` reuses fresh libraries and links the binary.
   - Units with `>= 100` source files compile serially ("heavy unit") even under `-j N` to cap peak RSS, releasing the lock once they enter their external `clang++` link step.
 
 ---

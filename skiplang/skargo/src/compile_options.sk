@@ -17,6 +17,10 @@ class BuildConfig{
   // builds whose state is never reused (bootstrap, CI) and must keep memory
   // low.
   one_shot: Bool = false,
+  // Emit LLVM IR and save link-args for native binaries/tests/cdylibs without
+  // running the external clang++ compile/link step. Libraries and build scripts
+  // still compile and link normally.
+  no_link: Bool = false,
 } uses Equality, Hashable
 
 class CompileOptions{
@@ -50,6 +54,7 @@ fun build_config{
   release: Bool,
   skc_extra_options: Array<String>,
   one_shot: Bool = false,
+  no_link: Bool = false,
 }: BuildConfig {
   BuildConfig{
     requested_arch => target_opt.map(t -> TargetTriple::fromString(t)),
@@ -59,6 +64,7 @@ fun build_config{
     export_dir => None(),
     skc_extra_options,
     one_shot,
+    no_link,
   };
 }
 
@@ -70,6 +76,7 @@ fun compile_options(args: Cli.ParseResults): CompileOptions {
     release => args.getBool("release"),
     skc_extra_options => args.getArray("skcopt", Some(Array[])),
     one_shot => args.getBool("one-shot", Some(false)),
+    no_link => !args.getBool("link", Some(true)),
   };
   filter = CompileFilter::from_raw_arguments(
     args.getBool("lib", Some(false)),
@@ -90,6 +97,13 @@ const kSkcOptArg: Cli.Arg = Cli.Arg::string("skcopt")
 const kOneShotArg: Cli.Arg = Cli.Arg::bool("one-shot").about(
   "Compile without persistent compiler state, freeing memory phase by phase (uses skc's legacy backend)",
 );
+
+const kNoLinkArg: Cli.Arg = Cli.Arg::bool("link")
+  .default(true)
+  .negatable()
+  .about(
+    "Link native binaries, tests, and cdylibs (use --no-link to emit LLVM IR only)",
+  );
 
 const kProfileArgs: Array<Cli.Arg> = Array[
   Cli.Arg::string("profile")
