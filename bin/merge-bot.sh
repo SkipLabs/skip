@@ -763,7 +763,9 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     fi
     logj='[]'
     if [ -f "$LOG_FILE" ]; then
-        logj=$(tail -n 80 "$LOG_FILE" 2>/dev/null | perl -pe 's/^.*\r//' | jq -R . | jq -s .)
+        logj=$(tail -n 80 "$LOG_FILE" 2>/dev/null \
+            | perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\e\][^\a\e]*(?:\a|\e\\)//g; s/^.*\r//; s/\t/  /g; s/[\x00-\x08\x0b-\x1f\x7f]//g' \
+            | jq -R . | jq -s .)
     fi
     jq -n --arg now "$now" --arg repo "$REPO" --arg alive "$alive" --arg cur "$cur_act" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" \
@@ -816,6 +818,11 @@ cmd_board() {
 
 tui_fit() { # $1=string $2=width -> string truncated/padded to exactly width chars
     local s=$1 w=$2
+    # Expand tabs and strip CR/LF so terminal column width matches ${#s} and
+    # no line wraps past the box border and pushes the top off-screen.
+    s=${s//$'\t'/  }
+    s=${s//$'\r'/}
+    s=${s//$'\n'/ }
     if [ "${#s}" -gt "$w" ]; then s="${s:0:$w}"; fi
     printf '%s%*s' "$s" "$((w - ${#s}))" ""
 }
@@ -3044,6 +3051,8 @@ EOF
     check "tui_fit truncates" "hel" "$(tui_fit "hello" 3)"
     check "tui_fit pads" "hi  " "$(tui_fit "hi" 4)"
     check "tui_fit exact" "abc" "$(tui_fit "abc" 3)"
+    check "tui_fit expands tabs so lines never wrap" "a  b  " "$(tui_fit $'a\tb' 6)"
+    check "tui_fit strips CR and flattens LF" "ab c  " "$(tui_fit $'a\rb\nc' 6)"
     check "tui_hline width (chars)" "20" "$(tui_hline '+' ' Q ' '+' 20 '-' | wc -m | tr -d ' ')"
     check "tui_hline corners" "+- Q  -------+" "$(tui_hline '+' ' Q ' '+' 14 '-')"
 
