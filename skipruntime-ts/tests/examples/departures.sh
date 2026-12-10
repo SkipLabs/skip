@@ -3,7 +3,14 @@ set -e
 cd ../../examples
 
 cleanup() {
-    jobs -p | xargs kill
+    local pids
+    pids=$(jobs -p)
+    if [ -n "$pids" ]; then
+        # shellcheck disable=SC2086 # word-split PID list
+        kill $pids 2>/dev/null || true
+        # shellcheck disable=SC2086 # word-split PID list
+        wait $pids 2>/dev/null || true
+    fi
 }
 
 trap cleanup EXIT
