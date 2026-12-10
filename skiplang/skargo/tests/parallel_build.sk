@@ -175,17 +175,17 @@ untracked fun write_app(app: String, offset: Int): void {
 // A bin target lists no sources: it compiles its package's lib. Its weight
 // must come from that lib, or the compiler's skc and skfmt bins would build
 // side by side under --jobs and exceed the memory budget.
+// Release keeps the bin a separate unit after its lib.
 @test
-fun test_parallel_heavy_bin_builds_alone(): void {
+fun test_parallel_heavy_bin_builds_alone_release(): void {
   skargo = skargo_under_test() match {
   | Some(s) -> s
   | None() -> return void
   };
   app = write_workspace(
-    Path.join(kManifestDir, "target/it-parallel-heavy"),
+    Path.join(kManifestDir, "target/it-parallel-heavy-release"),
     100,
   );
-  // Release keeps the bin a separate unit after its lib.
   result = build(skargo, app, Array["--release", "--one-shot"]);
   T.expectTrue(result.success(), result.stderr);
   T.expectTrue(
@@ -197,17 +197,36 @@ fun test_parallel_heavy_bin_builds_alone(): void {
     result.stderr,
   );
   T.expectTrue(!result.stderr.contains("Heavy: pa"), result.stderr);
-  T.expectEq(run(app + "/target/host/release/app"), "4");
+  T.expectEq(run(app + "/target/host/release/app"), "4")
+}
 
-  // Dev merges the bin into `__merged`, compiled from the same heavy lib.
+// Dev merges the bin into `__merged`, compiled from the same heavy lib.
+@test
+fun test_parallel_heavy_bin_builds_alone_dev(): void {
+  skargo = skargo_under_test() match {
+  | Some(s) -> s
+  | None() -> return void
+  };
+  app = write_workspace(
+    Path.join(kManifestDir, "target/it-parallel-heavy-dev"),
+    100,
+  );
   dev = build(skargo, app, Array["--one-shot"]);
   T.expectTrue(dev.success(), dev.stderr);
   T.expectTrue(
     dev.stderr.contains("Heavy: app [__merged] builds alone"),
     dev.stderr,
   );
-  T.expectEq(run(app + "/target/host/dev/app"), "4");
+  T.expectEq(run(app + "/target/host/dev/app"), "4")
+}
 
+// A package below the heavy-unit threshold must not trigger heavy scheduling.
+@test
+fun test_parallel_light_bin_not_heavy(): void {
+  skargo = skargo_under_test() match {
+  | Some(s) -> s
+  | None() -> return void
+  };
   light = write_workspace(Path.join(kManifestDir, "target/it-parallel-light"));
   lightResult = build(skargo, light, Array["--release", "--one-shot"]);
   T.expectTrue(lightResult.success(), lightResult.stderr);
