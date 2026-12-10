@@ -254,6 +254,10 @@ typedef struct {
   size_t block_set_len;
   uintptr_t block_min_addr;
   uintptr_t block_max_addr;
+  // Reusable compact open-addressed set of active young 64 KiB blocks for
+  // minor GC: each entry packs `base | (reg_idx << 1) | pinned`.
+  uintptr_t* young_set;
+  size_t young_set_cap;
   // Open-addressed hash table of live large allocations: key = mem base.
   sk_gc_large_t** large_set;
   size_t large_set_cap;
@@ -2468,31 +2472,55 @@ typedef struct {
   uintptr_t young_span;
   uintptr_t ylg_min;
   uintptr_t ylg_span;
-  sk_gc_block_t* last_blk;
+  const uintptr_t* young_set;
+  size_t young_mask;
+  uintptr_t last_entry;
   int pin_all;
   size_t evac_bytes;
   uint64_t evac_objs;
 } sk_gc_minor_ctx_t;
 
+// Look up a 64 KiB-aligned `base` in the minor GC's compact `young_set`.
+// Returns the packed entry `base | (reg_idx << 1) | pinned`, or 0 if not a
+// young block. Since `base >= SK_GC_BLOCK_SIZE > 0`, `last_entry == 0` never
+// matches.
+static inline uintptr_t sk_gc_find_young_entry(sk_gc_minor_ctx_t* mctx,
+                                               uintptr_t base) {
+  uintptr_t cached = mctx->last_entry;
+  if ((cached & ~SK_GC_BLOCK_MASK) == base) {
+    return cached;
+  }
+  const uintptr_t* ys = mctx->young_set;
+  size_t mask = mctx->young_mask;
+  size_t idx = sk_gc_ptr_hash(base >> 16) & mask;
+  for (;;) {
+    uintptr_t e = ys[idx];
+    if (e == 0) return 0;
+    if ((e & ~SK_GC_BLOCK_MASK) == base) {
+      mctx->last_entry = e;
+      return e;
+    }
+    idx = (idx + 1) & mask;
+  }
+}
+
 static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
                                     sk_gc_minor_ctx_t* mctx) {
   uintptr_t addr = (uintptr_t)obj;
   if ((uintptr_t)(addr - mctx->young_min) < mctx->young_span) {
-    sk_gc_block_t* blk =
-        sk_gc_find_block_cached(&g_gc_heap, obj, &mctx->last_blk);
-    if (blk != NULL) {
-      if (!blk->has_young) return obj;
-      uintptr_t base = (uintptr_t)blk;
+    uintptr_t base = addr & ~SK_GC_BLOCK_MASK;
+    uintptr_t entry = sk_gc_find_young_entry(mctx, base);
+    if (entry != 0) {
       uintptr_t off = addr - base;
       if (off < SK_GC_DATA_START + sizeof(void*)) return obj;
 
-      if (!mctx->pin_all && !blk->pinned) {
+      if (!mctx->pin_all && (entry & 1) == 0) {
         uintptr_t tag =
             (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
         if ((tag & 0x3) == 0x1) {
           return (char*)(tag & ~(uintptr_t)1);
         }
-        sk_gc_region_t* dst_reg = sk_gc_find_region(blk->region_id);
+        sk_gc_region_t* dst_reg = &g_gc_heap.region_stack[(entry >> 1) & 0xFF];
         size_t alloc_sz = 0;
         char* new_obj =
             sk_gc_copy_forward_obj(scan_q, obj, base, dst_reg, &alloc_sz);
@@ -2507,6 +2535,7 @@ static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
       // Pinned young block (or pin_all active): promote in place without
       // moving. On SKIP64, `mark_bits` is indexed by `obj`, so check it before
       // dereferencing the object header / vtable / gctype.
+      sk_gc_block_t* blk = (sk_gc_block_t*)base;
 #ifdef SKIP64
       size_t g = off >> 3;
       if (sk_bit_test(blk->mark_bits, g)) return obj;
@@ -2609,7 +2638,10 @@ static void sk_gc_collect_minor_internal(void) {
   uintptr_t young_max = 0;
   uintptr_t ylg_min = 0;
   uintptr_t ylg_max = 0;
-  mctx.last_blk = NULL;
+  size_t n_young = 0;
+  mctx.young_set = NULL;
+  mctx.young_mask = 0;
+  mctx.last_entry = 0;
   mctx.pin_all = (g_gc_heap.pin_all_depth > 0);
   mctx.evac_bytes = 0;
   mctx.evac_objs = 0;
@@ -2621,6 +2653,7 @@ static void sk_gc_collect_minor_internal(void) {
   for (sk_gc_block_t* blk = g_gc_heap.young_blocks; blk != NULL;
        blk = blk->young_next) {
     blk->pinned = 0;
+    n_young++;
     uintptr_t base = (uintptr_t)blk;
     if (young_min == 0 || base < young_min) young_min = base;
     if (base + SK_GC_BLOCK_SIZE > young_max) {
@@ -2641,6 +2674,25 @@ static void sk_gc_collect_minor_internal(void) {
   mctx.ylg_min = ylg_min;
   mctx.ylg_span = ylg_max - ylg_min;
 
+  // Size the reusable compact `young_set` BEFORE entering evacuation
+  // (`sk_gc_in_collect = 2`) so a Wasm32 OOM leaves the heap intact. Use the
+  // smallest power-of-2 capacity >= 2 * n_young (<= 50% load factor) for this
+  // collection so small nurseries stay in a few L1 cache lines.
+  size_t ycap = 0;
+  if (n_young > 0) {
+    ycap = 64;
+    while (ycap < n_young * 2) ycap <<= 1;
+    if (g_gc_heap.young_set_cap < ycap) {
+      uintptr_t* nys = (uintptr_t*)sk_gc_sys_alloc(ycap * sizeof(uintptr_t));
+      if (g_gc_heap.young_set != NULL) {
+        sk_gc_sys_free(g_gc_heap.young_set,
+                       g_gc_heap.young_set_cap * sizeof(uintptr_t));
+      }
+      g_gc_heap.young_set = nys;
+      g_gc_heap.young_set_cap = ycap;
+    }
+  }
+
   // 2. Phase A: Scan ALL roots (native stack/registers, shadow stack, exn,
   //    pin_ring) and PIN every directly referenced young block before moving
   //    any object.
@@ -2650,22 +2702,42 @@ static void sk_gc_collect_minor_internal(void) {
   size_t n_roots = root_stack->head;
   for (size_t i = 0; i < n_roots; i++) {
     void* r = root_stack->data[i];
-    if (r == NULL) continue;
+    if ((uintptr_t)((uintptr_t)r - mctx.young_min) >= mctx.young_span) continue;
     sk_gc_block_t* blk = sk_gc_find_block(r);
     if (blk != NULL && blk->has_young) {
       blk->pinned = 1;
     }
   }
 
-  // Zero `young_line_bits` and `mark_bits` only on pinned blocks (or all
-  // young blocks when `pin_all` is active); unpinned blocks are evacuated and
+  // Populate the compact `young_set` with `base | (reg_idx << 1) | pinned` and
+  // zero `young_line_bits` / `mark_bits` only on pinned blocks (or all young
+  // blocks when `pin_all` is active); unpinned blocks are evacuated and
   // recycled in O(1) without touching either bitmap.
-  for (sk_gc_block_t* blk = g_gc_heap.young_blocks; blk != NULL;
-       blk = blk->young_next) {
-    if (mctx.pin_all || blk->pinned) {
-      memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
-      memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
+  if (n_young > 0) {
+    uintptr_t* ys = g_gc_heap.young_set;
+    size_t ymask = ycap - 1;
+    memset(ys, 0, ycap * sizeof(uintptr_t));
+    for (sk_gc_block_t* blk = g_gc_heap.young_blocks; blk != NULL;
+         blk = blk->young_next) {
+      if (mctx.pin_all || blk->pinned) {
+        memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
+        memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
+      }
+      uint32_t reg_idx = 0;
+      if (__builtin_expect(g_gc_heap.region_depth > 0 && blk->region_id != 0,
+                           0)) {
+        sk_gc_region_t* r = sk_gc_find_region(blk->region_id);
+        reg_idx = (uint32_t)(r - g_gc_heap.region_stack);
+      }
+      uintptr_t base = (uintptr_t)blk;
+      uintptr_t entry =
+          base | ((uintptr_t)reg_idx << 1) | (uintptr_t)(blk->pinned & 1);
+      size_t idx = sk_gc_ptr_hash(base >> 16) & ymask;
+      while (ys[idx] != 0) idx = (idx + 1) & ymask;
+      ys[idx] = entry;
     }
+    mctx.young_set = ys;
+    mctx.young_mask = ymask;
   }
 
   // Process `root_stack->data[0 .. n_roots - 1]` in place while
@@ -4234,6 +4306,10 @@ void* SKIP_gc_worker_detach(void) {
   det->large_min_addr = g_gc_heap.large_min_addr;
   det->large_max_addr = g_gc_heap.large_max_addr;
 
+  if (g_gc_heap.young_set != NULL) {
+    sk_gc_sys_free(g_gc_heap.young_set,
+                   g_gc_heap.young_set_cap * sizeof(uintptr_t));
+  }
   if (g_gc_heap.remset_set != NULL) {
     sk_gc_sys_free(g_gc_heap.remset_set,
                    g_gc_heap.remset_set_cap * sizeof(uintptr_t));
