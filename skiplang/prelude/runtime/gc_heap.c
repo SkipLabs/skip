@@ -2392,12 +2392,13 @@ static void sk_gc_collect_minor_internal(void) {
   mctx.pin_all = (g_gc_heap.pin_all_depth > 0);
   mctx.evac_bytes = 0;
 
-  // 1. Reset young_blocks and compute exact [young_min, young_max) bounds.
+  // 1. Reset young_blocks pin flags and compute exact [young_min, young_max)
+  //    bounds. Defer zeroing `young_line_bits` and `mark_bits` until after
+  //    Phase A so non-pinned nursery blocks (~99%) never pay ~1 KiB of unused
+  //    bitmap zeroing.
   for (sk_gc_block_t* blk = g_gc_heap.young_blocks; blk != NULL;
        blk = blk->young_next) {
     blk->pinned = 0;
-    memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
-    memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
     uintptr_t base = (uintptr_t)blk;
     if (mctx.young_min == 0 || base < mctx.young_min) mctx.young_min = base;
     if (base + SK_GC_BLOCK_SIZE > mctx.young_max) {
@@ -2427,6 +2428,17 @@ static void sk_gc_collect_minor_internal(void) {
     sk_gc_block_t* blk = sk_gc_find_block(r);
     if (blk != NULL && blk->has_young) {
       blk->pinned = 1;
+    }
+  }
+
+  // Zero `young_line_bits` and `mark_bits` only on pinned blocks (or all
+  // young blocks when `pin_all` is active); unpinned blocks are evacuated and
+  // recycled in O(1) without touching either bitmap.
+  for (sk_gc_block_t* blk = g_gc_heap.young_blocks; blk != NULL;
+       blk = blk->young_next) {
+    if (mctx.pin_all || blk->pinned) {
+      memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
+      memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
     }
   }
 
@@ -2765,7 +2777,6 @@ static void sk_gc_collect_major_internal(void) {
     blk->next_scan_line = SK_GC_FIRST_DATA_LINE;
     memset(blk->old_line_bits, 0, sizeof(blk->old_line_bits));
     blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
-    memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
     memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
   }
   for (sk_gc_large_t* lg = g_gc_heap.large_list; lg != NULL; lg = lg->next) {
@@ -3083,9 +3094,16 @@ static sk_gc_block_t* sk_gc_obtain_fresh_block_gen(uint8_t kind, int is_young,
   blk->young_next = NULL;
   memset(blk->old_line_bits, 0, sizeof(blk->old_line_bits));
   blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
-  memset(blk->young_line_bits, 0, sizeof(blk->young_line_bits));
-  memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
+  // Nursery blocks zero `young_line_bits` and `mark_bits` lazily in minor GC
+  // only when pinned (major GC clears `mark_bits` on all blocks). OLD
+  // evacuation blocks need clean `mark_bits` so `sk_gc_mark_evac_dest`
+  // maintains exact bits for `SK_GC_VERIFY_WB`.
+  if (!is_young) {
+    memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
+  }
+#ifdef SKIP64
   memset(blk->alloc_bits, 0, sizeof(blk->alloc_bits));
+#endif
   if (is_young) sk_gc_mark_block_young(blk);
   sk_gc_reg_link_block(sk_gc_find_region(rid), blk);
   sk_gc_block_set_insert(blk);
