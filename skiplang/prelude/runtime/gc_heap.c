@@ -520,14 +520,19 @@ static void sk_gc_mark_stack_init(sk_gc_mark_stack_t* st, size_t cap) {
   st->cap = cap;
 }
 
+__attribute__((noinline)) static void sk_gc_mark_stack_grow(
+    sk_gc_mark_stack_t* st) {
+  size_t ncap = st->cap * 2;
+  void** nd = (void**)sk_gc_sys_alloc(ncap * sizeof(void*));
+  memcpy(nd, st->data, st->head * sizeof(void*));
+  sk_gc_sys_free(st->data, st->cap * sizeof(void*));
+  st->data = nd;
+  st->cap = ncap;
+}
+
 static inline void sk_gc_mark_stack_push(sk_gc_mark_stack_t* st, void* obj) {
-  if (st->head == st->cap) {
-    size_t ncap = st->cap * 2;
-    void** nd = (void**)sk_gc_sys_alloc(ncap * sizeof(void*));
-    memcpy(nd, st->data, st->head * sizeof(void*));
-    sk_gc_sys_free(st->data, st->cap * sizeof(void*));
-    st->data = nd;
-    st->cap = ncap;
+  if (__builtin_expect(st->head == st->cap, 0)) {
+    sk_gc_mark_stack_grow(st);
   }
   st->data[st->head++] = obj;
 }
@@ -883,7 +888,8 @@ static void sk_gc_block_set_remove(sk_gc_block_t* blk) {
 static inline sk_gc_block_t* sk_gc_find_block_in(const sk_gc_heap_t* h,
                                                  const void* ptr) {
   uintptr_t p = (uintptr_t)ptr;
-  if (h->block_set == NULL || p < h->block_min_addr || p >= h->block_max_addr) {
+  if ((uintptr_t)(p - h->block_min_addr) >=
+      (uintptr_t)(h->block_max_addr - h->block_min_addr)) {
     return NULL;
   }
   uintptr_t base = p & ~SK_GC_BLOCK_MASK;
@@ -896,6 +902,19 @@ static inline sk_gc_block_t* sk_gc_find_block_in(const sk_gc_heap_t* h,
     idx = (idx + 1) & mask;
   }
   return NULL;
+}
+
+static inline sk_gc_block_t* sk_gc_find_block_cached(const sk_gc_heap_t* h,
+                                                     const void* ptr,
+                                                     sk_gc_block_t** last_blk) {
+  uintptr_t base = (uintptr_t)ptr & ~SK_GC_BLOCK_MASK;
+  sk_gc_block_t* cached = *last_blk;
+  if (cached != NULL && base == (uintptr_t)cached) {
+    return cached;
+  }
+  sk_gc_block_t* blk = sk_gc_find_block_in(h, ptr);
+  if (blk != NULL) *last_blk = blk;
+  return blk;
 }
 
 static inline sk_gc_block_t* sk_gc_find_block(const void* ptr) {
@@ -1007,9 +1026,10 @@ static inline sk_gc_large_t* sk_gc_find_large_in(const sk_gc_heap_t* h,
 
 static inline sk_gc_large_t* sk_gc_find_large_obj_in(const sk_gc_heap_t* h,
                                                      const void* obj) {
-  if (h->large_set == NULL || h->large_set_len == 0) return NULL;
+  if (h->large_set_len == 0) return NULL;
   uintptr_t p = (uintptr_t)obj;
-  if (p < h->large_min_addr || p >= h->large_max_addr ||
+  if ((uintptr_t)(p - h->large_min_addr) >=
+          (uintptr_t)(h->large_max_addr - h->large_min_addr) ||
       p < sizeof(sk_array_t)) {
     return NULL;
   }
@@ -2294,6 +2314,7 @@ typedef struct {
   uintptr_t young_max;
   uintptr_t ylg_min;
   uintptr_t ylg_max;
+  sk_gc_block_t* last_blk;
   int pin_all;
   size_t evac_bytes;
 } sk_gc_minor_ctx_t;
@@ -2301,8 +2322,10 @@ typedef struct {
 static char* sk_gc_evacuate_or_mark(sk_gc_mark_stack_t* scan_q, char* obj,
                                     sk_gc_minor_ctx_t* mctx) {
   uintptr_t addr = (uintptr_t)obj;
-  if (addr >= mctx->young_min && addr < mctx->young_max) {
-    sk_gc_block_t* blk = sk_gc_find_block(obj);
+  if ((uintptr_t)(addr - mctx->young_min) <
+      (uintptr_t)(mctx->young_max - mctx->young_min)) {
+    sk_gc_block_t* blk =
+        sk_gc_find_block_cached(&g_gc_heap, obj, &mctx->last_blk);
     if (blk != NULL) {
       if (!blk->has_young) return obj;
       uintptr_t base = (uintptr_t)blk;
@@ -2424,6 +2447,7 @@ static void sk_gc_collect_minor_internal(void) {
   mctx.young_max = 0;
   mctx.ylg_min = 0;
   mctx.ylg_max = 0;
+  mctx.last_blk = NULL;
   mctx.pin_all = (g_gc_heap.pin_all_depth > 0);
   mctx.evac_bytes = 0;
 
@@ -2668,10 +2692,11 @@ static void* sk_gc_par_mark_worker(void* arg) {
       sk_gc_mark_stack_push(&stack, job->roots[i]);
     }
   }
+  sk_gc_block_t* last_blk = NULL;
   while (stack.head > 0) {
     char* obj = (char*)sk_gc_mark_stack_pop(&stack);
     if (obj == NULL) continue;
-    sk_gc_block_t* blk = sk_gc_find_block_in(h, obj);
+    sk_gc_block_t* blk = sk_gc_find_block_cached(h, obj, &last_blk);
     if (blk != NULL) {
       uintptr_t base = (uintptr_t)blk;
       uintptr_t off = (uintptr_t)obj - base;
@@ -2833,12 +2858,13 @@ static void sk_gc_collect_major_internal(void) {
 #endif
 
   size_t popped = 0;
+  sk_gc_block_t* last_blk = NULL;
   while (stack->head > 0 && popped < serial_budget) {
     popped++;
     char* obj = (char*)sk_gc_mark_stack_pop(stack);
     if (obj == NULL) continue;
 
-    sk_gc_block_t* blk = sk_gc_find_block(obj);
+    sk_gc_block_t* blk = sk_gc_find_block_cached(&g_gc_heap, obj, &last_blk);
     if (blk != NULL) {
       uintptr_t base = (uintptr_t)blk;
       uintptr_t off = (uintptr_t)obj - base;
