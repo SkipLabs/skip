@@ -98,14 +98,14 @@ jobs:
             skiplang/prelude/build/libbacktrace.a \
             "${ir[@]}"
       - name: Upload promoted bootstrap IR
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bootstrap-ir
           path: skiplang/compiler/bootstrap/*.ll.gz
           retention-days: 1
           if-no-files-found: error
       - name: Upload stage1 toolchain
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stage1-toolchain
           path: /tmp/stage1-toolchain.tar
@@ -137,12 +137,12 @@ jobs:
       - name: Restore promoted bootstrap IR
         # Makefile checks `wildcard bootstrap/skc_vtables64.ll.gz` for SKC_ARGS,
         # so restore the promoted files so stage2 receives identical flags.
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: bootstrap-ir
           path: skiplang/compiler/bootstrap
       - name: Download stage1 toolchain
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: stage1-toolchain
           path: /tmp
@@ -177,7 +177,7 @@ jobs:
           done
           sudo ./bin/apt-install.sh skiplang-build-deps
       - name: Download stage1 toolchain
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: stage1-toolchain
           path: /tmp
@@ -214,7 +214,7 @@ jobs:
           # *_vtables64.ll.gz files do not survive into the commit.
           rm -f skiplang/compiler/bootstrap/*.ll.gz
       - name: Restore promoted bootstrap IR
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: bootstrap-ir
           path: skiplang/compiler/bootstrap
