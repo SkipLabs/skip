@@ -391,8 +391,16 @@ node skiplang/prelude/runtime/tests/wasm_eh.mjs /tmp/wasm-eh.wasm
   `ExternalPointer`/`Mutex`/`Condition` preservation (both explicit and
   auto-registered on `SKIP_freeze_lock`/`SKIP_freeze_cond`), exact DAG
   refcounts, and leak-free `sk_free_root`.
+- Interned-string isolation in `binfo->str_partial`: verifies fragmented pinned
+  strings never inflate `sk_pool_reclaimable_segs(&binfo->pool)` or trigger
+  compaction, ephemeral `noscan` blobs of matching size class allocate into
+  disjoint 64 KiB segments and punch holes immediately on free, and strings
+  survive reopen and free cleanly back into `binfo->pool.free_segs`.
 - Cross-process reopen persistence of `pool.compact_unreclaimable_segs` with
-  heavily fragmented pinned strings in `binfo->pool`, verifying `sync = 0`
-  reopen checks return immediately (`0`, `< 50 ms`) without fruitless
-  re-compaction and ratchet down once pinned strings are freed.
+  heavily fragmented pinned `Mutex` objects in `ginfo->pool`, verifying
+  `sync = 0` reopen checks return immediately (`0`, `< 50 ms`) without
+  fruitless re-compaction and decrement/ratchet down once pinned objects free.
+- `O(1)` fill-ratio partial-bucket draining: verifies fresh allocations prefer
+  fuller segments (bucket 3) over sparse segments (bucket 0) so sparse segments
+  drain to `FALLOC_FL_PUNCH_HOLE` under churn with zero compaction.
 - Throughput and dedup-ratio regression check over `40,000` `noscan` leaves.
