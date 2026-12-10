@@ -21,8 +21,10 @@
 # Must run from a full checkout with the bootstrap and libbacktrace submodules
 # initialised, and a skiplang build toolchain on PATH (clang, llvm, lld, make).
 #
-# Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test]
+# Usage: bin/bump_bootstrap.sh [--phase all|check-changed|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test]
 #   all (default): run promote, stage0, fixpoint, skfmt, and test sequentially.
+#   check-changed: print `changed=true` or `changed=false` based on whether any
+#                  bootstrap input changed since the pinned bootstrap commit.
 #   promote-skc:   build stage1/bin/skc with old stage0 and promote skc IR.
 #   promote-aux:   build stage1/bin/{skfmt,skargo} with old stage0 and promote their IR.
 #   stage0:        clean-stages and build new stage0 from promoted bootstrap/*.ll.gz.
@@ -35,7 +37,7 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: bin/bump_bootstrap.sh [--phase all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test]"
+    echo "Usage: bin/bump_bootstrap.sh [--phase all|check-changed|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test]"
 }
 
 phase="all"
@@ -63,7 +65,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$phase" in
-    all|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test) ;;
+    all|check-changed|promote-skc|promote-aux|stage0|build|fixpoint|skfmt|test) ;;
     *)
         echo "ERROR: unknown phase '$phase'" >&2
         usage >&2
@@ -72,7 +74,8 @@ case "$phase" in
 esac
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
-cd "$SCRIPT_DIR/../skiplang/compiler"
+REPO_ROOT="${BUMP_BOOTSTRAP_REPO_ROOT:-$(cd -- "$SCRIPT_DIR/.." &>/dev/null && pwd)}"
+cd "$REPO_ROOT/skiplang/compiler"
 
 commit=$(git rev-parse --short HEAD)
 
@@ -171,6 +174,86 @@ ir_counts() {
     printf 'matched %d+%d .ll, %d+%d .objs' "${#sa[@]}" "${#sb[@]}" "${#da[@]}" "${#db[@]}"
 }
 
+# Paths whose changes can affect the promoted bootstrap IR
+# (bootstrap/{skc,skargo,skfmt}_{out,vtables}64.ll.gz) or the compiler's
+# embedded SKC_SRC_HASH. Excludes markdown docs, test suites, and the
+# bootstrap submodule pointer itself (whose update is the bump PR).
+BOOTSTRAP_INPUT_PATHSPECS=(
+    skiplang/compiler/Skargo.toml
+    skiplang/compiler/build.sk
+    skiplang/compiler/Makefile
+    skiplang/compiler/src
+    skiplang/compiler/tools/compiler_inputs.sh
+    skiplang/skargo/Skargo.toml
+    skiplang/skargo/build.sk
+    skiplang/skargo/src
+    skiplang/prelude/Skargo.toml
+    skiplang/prelude/build.sk
+    skiplang/prelude/Makefile
+    skiplang/prelude/src
+    skiplang/prelude/preamble
+    skiplang/prelude/runtime
+    skiplang/prelude/libbacktrace
+    skiplang/cli/Skargo.toml
+    skiplang/cli/src
+    skiplang/arparser/Skargo.toml
+    skiplang/arparser/src
+    skiplang/toml/Skargo.toml
+    skiplang/toml/src
+    skiplang/semver/Skargo.toml
+    skiplang/semver/src
+    skiplang/cc/Skargo.toml
+    skiplang/cc/src
+    bin/apt-install.sh
+    ':(exclude)skiplang/prelude/runtime/tests'
+    ':(glob,exclude)**/*.md'
+    ':(glob,exclude)**/*.mdx'
+)
+
+# Extract the skip source commit hash recorded in the pinned bootstrap
+# submodule's HEAD commit subject (`Update to <sha>`).
+pinned_bootstrap_commit() {
+    local msg
+    msg=$(git -C bootstrap log -1 --format=%s 2>/dev/null || true)
+    if [[ $msg =~ ^Update\ to\ ([0-9a-f]{7,})$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    return 1
+}
+
+phase_check_changed() {
+    local prev
+    if ! prev=$(pinned_bootstrap_commit); then
+        local msg
+        msg=$(git -C bootstrap log -1 --format=%s 2>/dev/null || true)
+        echo "==> Cannot parse pinned bootstrap source commit (message: '${msg:-unknown}'); proceeding with bump" >&2
+        echo "changed=true"
+        return 0
+    fi
+    if ! git -C "$REPO_ROOT" cat-file -e "${prev}^{commit}" 2>/dev/null ||
+       ! git -C "$REPO_ROOT" merge-base --is-ancestor "$prev" HEAD 2>/dev/null; then
+        echo "==> Pinned bootstrap source commit $prev is not an ancestor of HEAD ($commit); proceeding with bump" >&2
+        echo "changed=true"
+        return 0
+    fi
+    local changed_files
+    changed_files=$(git -C "$REPO_ROOT" diff --name-only "$prev"..HEAD -- "${BOOTSTRAP_INPUT_PATHSPECS[@]}")
+    if [[ -z "$changed_files" ]]; then
+        echo "==> No bootstrap inputs changed since $prev (HEAD is $commit); skipping bump" >&2
+        echo "changed=false"
+        return 0
+    fi
+    local count
+    count=$(printf '%s\n' "$changed_files" | wc -l | tr -d ' ')
+    echo "==> Bootstrap inputs changed since $prev ($count file(s)):" >&2
+    printf '%s\n' "$changed_files" | awk 'NR <= 20 { print "    " $0 }' >&2
+    if [[ "$count" -gt 20 ]]; then
+        echo "    ... ($((count - 20)) more)" >&2
+    fi
+    echo "changed=true"
+}
+
 # Reuse a prebuilt old stage0 (e.g. /usr inside skiplabs/skiplang:latest) when
 # its `skc --version` matches the pinned bootstrap submodule commit, avoiding
 # a ~2m stage0 rebuild in Phase 1. Falls back to `make stage0` on any mismatch.
@@ -182,14 +265,12 @@ seed_prebuilt_stage0() {
         echo "==> Prebuilt stage0 not found under $prefix; building stage0 from bootstrap IR"
         return 1
     fi
-    local msg expected installed
-    msg=$(git -C bootstrap log -1 --format=%s 2>/dev/null || true)
-    expected=""
-    if [[ $msg =~ ^Update\ to\ ([0-9a-f]{7,})$ ]]; then
-        expected="${BASH_REMATCH[1]}"
-    fi
+    local expected installed
+    expected=$(pinned_bootstrap_commit || true)
     installed=$("$prefix/bin/skc" --version 2>/dev/null || true)
     if [[ -z "$expected" || "$installed" != *"$expected"* ]]; then
+        local msg
+        msg=$(git -C bootstrap log -1 --format=%s 2>/dev/null || true)
         echo "==> Prebuilt stage0 (${installed:-unknown}) does not match pinned bootstrap (${msg:-unknown}); building stage0 from bootstrap IR"
         return 1
     fi
@@ -350,6 +431,9 @@ case "$phase" in
         echo ""
         echo "==> Bootstrap rebuilt and verified for $commit."
         echo "    Promoted, ready to commit: bootstrap/*_out64.ll.gz and optional *_vtables64.ll.gz"
+        ;;
+    check-changed)
+        phase_check_changed
         ;;
     promote-skc)
         phase_promote_skc
