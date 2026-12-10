@@ -5037,6 +5037,10 @@ typedef struct {
   size_t large_set_len;
   uintptr_t large_min_addr;
   uintptr_t large_max_addr;
+  uintptr_t vt_4g[SK_GC_VT4G_MAX];
+  uint32_t vt_4g_count;
+  uintptr_t* arr_vt_set;
+  size_t arr_vt_cap;
 } sk_gc_detached_heap_t;
 
 void SKIP_gc_worker_enable(void) {
@@ -5078,6 +5082,12 @@ void* SKIP_gc_worker_detach(void) {
   det->large_set_len = g_gc_heap.large_set_len;
   det->large_min_addr = g_gc_heap.large_min_addr;
   det->large_max_addr = g_gc_heap.large_max_addr;
+  det->vt_4g_count = g_gc_heap.vt_4g_count;
+  if (det->vt_4g_count > 0) {
+    memcpy(det->vt_4g, g_gc_heap.vt_4g, det->vt_4g_count * sizeof(uintptr_t));
+  }
+  det->arr_vt_set = g_gc_heap.arr_vt_set;
+  det->arr_vt_cap = g_gc_heap.arr_vt_cap;
 
   if (g_gc_heap.remset_set != NULL) {
     sk_gc_sys_free(g_gc_heap.remset_set,
@@ -5086,10 +5096,6 @@ void* SKIP_gc_worker_detach(void) {
   if (g_gc_heap.remset_list != NULL) {
     sk_gc_sys_free(g_gc_heap.remset_list,
                    g_gc_heap.remset_list_cap * sizeof(void*));
-  }
-  if (g_gc_heap.arr_vt_set != NULL) {
-    sk_gc_sys_free(g_gc_heap.arr_vt_set,
-                   g_gc_heap.arr_vt_cap * sizeof(uintptr_t));
   }
   if (g_gc_heap.pin_extra != NULL) {
     sk_gc_sys_free(g_gc_heap.pin_extra,
@@ -5237,6 +5243,101 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
   return new_root;
 }
 
+void SKIP_gc_worker_adopt(void* detached) {
+  if (detached == NULL) return;
+  if (!g_gc_heap.initialized) sk_gc_init_heap_internal(0);
+  sk_gc_detached_heap_t* det = (sk_gc_detached_heap_t*)detached;
+
+  if (det->empty_blocks != NULL) {
+    sk_gc_free_block_chain_os(det->empty_blocks, 0);
+    det->empty_blocks = NULL;
+  }
+
+  for (uint32_t i = 0; i < det->vt_4g_count; i++) {
+    sk_gc_record_vtable(det->vt_4g[i], 0);
+  }
+  det->vt_4g_count = 0;
+  if (det->arr_vt_set != NULL) {
+    for (size_t i = 0; i < det->arr_vt_cap; i++) {
+      if (det->arr_vt_set[i] != 0) {
+        sk_gc_record_vtable(det->arr_vt_set[i], 1);
+      }
+    }
+    sk_gc_sys_free(det->arr_vt_set, det->arr_vt_cap * sizeof(uintptr_t));
+    det->arr_vt_set = NULL;
+    det->arr_vt_cap = 0;
+  }
+
+  sk_gc_region_t* cur_reg = &g_gc_heap.region_stack[g_gc_heap.region_depth];
+  uint32_t rid = cur_reg->id;
+
+  // Splice every 64 KiB block from the detached worker directly into the
+  // parent's current region as a YOUNG block (`old_line_bits` cleared to the
+  // header mask, `alloc_bits` preserved). Because workers never mutate parent
+  // objects and all adopted objects enter YOUNG together, no remembered-set
+  // entries are needed and the next parent minor GC compacts/evacuates only
+  // live survivors.
+  sk_gc_block_t* blk = det->all_blocks;
+  det->all_blocks = NULL;
+  while (blk != NULL) {
+    sk_gc_block_t* next = blk->all_next;
+    sk_gc_block_set_ensure_capacity();
+    blk->has_young = 0;
+    blk->in_recyclable = 0;
+    blk->pinned = 0;
+    blk->live_count = 0;
+    blk->next_scan_line = SK_GC_LINES_PER_BLOCK;
+    blk->region_id = rid;
+    blk->prev = NULL;
+    blk->next = NULL;
+    blk->all_prev = NULL;
+    blk->all_next = g_gc_heap.all_blocks;
+    if (g_gc_heap.all_blocks != NULL) g_gc_heap.all_blocks->all_prev = blk;
+    g_gc_heap.all_blocks = blk;
+    blk->reg_prev = NULL;
+    blk->reg_next = NULL;
+    blk->young_prev = NULL;
+    blk->young_next = NULL;
+    memset(blk->old_line_bits, 0, sizeof(blk->old_line_bits));
+    blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
+    memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
+    sk_gc_mark_block_young(blk);
+    sk_gc_reg_link_block(cur_reg, blk);
+    sk_gc_block_set_insert(blk);
+    g_gc_heap.young_bytes += SK_GC_BLOCK_SIZE - SK_GC_DATA_START;
+    blk = next;
+  }
+
+  sk_gc_large_t* lg = det->large_list;
+  det->large_list = NULL;
+  while (lg != NULL) {
+    sk_gc_large_t* next = lg->next;
+    sk_gc_large_set_ensure_capacity();
+    lg->gen = SK_GC_GEN_YOUNG;
+    lg->marked = 0;
+    lg->in_remset = 0;
+    lg->region_id = rid;
+    lg->obj_ptr = NULL;
+    cur_reg->large_count++;
+    sk_gc_reg_note_range(cur_reg, (uintptr_t)(lg + 1),
+                         (uintptr_t)(lg + 1) + lg->payload_size);
+    lg->prev = NULL;
+    lg->next = g_gc_heap.large_list;
+    if (g_gc_heap.large_list != NULL) g_gc_heap.large_list->prev = lg;
+    g_gc_heap.large_list = lg;
+    lg->young_next = g_gc_heap.young_large;
+    g_gc_heap.young_large = lg;
+    sk_gc_large_set_insert(lg);
+    g_gc_heap.young_bytes += lg->payload_size;
+    g_gc_heap.cur_large_bytes += lg->payload_size;
+    if (g_gc_heap.cur_large_bytes > g_gc_heap.peak_large_bytes) {
+      g_gc_heap.peak_large_bytes = g_gc_heap.cur_large_bytes;
+    }
+    lg = next;
+  }
+  det->large_set_len = 0;
+}
+
 void SKIP_gc_worker_release(void* detached) {
   if (detached == NULL) return;
   sk_gc_detached_heap_t* det = (sk_gc_detached_heap_t*)detached;
@@ -5252,6 +5353,9 @@ void SKIP_gc_worker_release(void* detached) {
   }
   if (det->large_set != NULL) {
     sk_gc_sys_free(det->large_set, det->large_set_cap * sizeof(sk_gc_large_t*));
+  }
+  if (det->arr_vt_set != NULL) {
+    sk_gc_sys_free(det->arr_vt_set, det->arr_vt_cap * sizeof(uintptr_t));
   }
   free(det);
 }

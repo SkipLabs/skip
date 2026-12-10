@@ -124,7 +124,12 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
   for (auto& worker : state) {
     void* transferred;
     if (use_worker_gc) {
-      transferred = SKIP_gc_worker_transfer(worker.gc_heap, worker.results);
+      if (retain_arenas) {
+        SKIP_gc_worker_adopt(worker.gc_heap);
+        transferred = worker.results;
+      } else {
+        transferred = SKIP_gc_worker_transfer(worker.gc_heap, worker.results);
+      }
     } else if (retain_arenas) {
       SKIP_adopt_Obstack(worker.arena);
       transferred = worker.results;

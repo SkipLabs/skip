@@ -513,6 +513,7 @@ void sk_gc_set_parent_heap(const void* parent);
 void SKIP_gc_worker_enable(void);
 void* SKIP_gc_worker_detach(void);
 void* SKIP_gc_worker_transfer(void* detached, void* root);
+void SKIP_gc_worker_adopt(void* detached);
 void SKIP_gc_worker_release(void* detached);
 #endif
 
