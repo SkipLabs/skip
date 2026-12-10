@@ -13,10 +13,13 @@ fail() { printf "%-44s FAILED\n" "$1:"; }
 SKDB=$SKDB_BIN
 LC_TIME=C
 
-export SKDB LC_TIME
+DATE_TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$DATE_TMP_DIR"' EXIT
+
+export SKDB LC_TIME DATE_TMP_DIR
 
 mkdir -p "test/dates"
-rm -f "test/dates/*.diff"
+rm -f test/dates/*.diff
 
 if [ ! -f "test/dates/valid_date_list3.txt" ]; then
   for y in {1900..2100}; do
@@ -92,12 +95,15 @@ if [ ! -f "test/dates/minus_one_day.sql" ]; then
 fi
 
 run_test () {
-  cat "$1" | $SKDB --always-allow-joins | sort > "$1.out";
-  cat "$1" | sqlite3 | sort > "$1.res"
-  diff=$(diff -u "$1.out" "$1.res")
+  local base out res diff
+  base=$(basename "$1")
+  out="$DATE_TMP_DIR/$base.out"
+  res="$DATE_TMP_DIR/$base.res"
+  cat "$1" | $SKDB --always-allow-joins | sort > "$out"
+  cat "$1" | sqlite3 | sort > "$res"
+  diff=$(diff -u "$out" "$res")
   if [ "$diff" == "" ]; then
-      rm -f "$1.out"
-      rm -f "$1.res"
+      rm -f "$out" "$res"
       pass "$2"
   else
       echo "$diff" > "$1.diff"
@@ -117,47 +123,48 @@ run_date () {
 }
 
 run_date_test () {
-  rm -f "$1.out"
-  rm -f "$1.res"
-  run_date "$1" "A: %A" "$3"
-  run_date "$1" "a: %a" "$3"
-  run_date "$1" "B: %B" "$3"
-  run_date "$1" "b: %b" "$3"
-  run_date "$1" "C: %C" "$3"
-  run_date "$1" "D: %D" "$3"
-  run_date "$1" "d: %d" "$3"
-  run_date "$1" "e: %e" "$3"
-  run_date "$1" "F: %F" "$3"
-  run_date "$1" "H: %H" "$3"
-  run_date "$1" "h: %h" "$3"
-  run_date "$1" "I: %I" "$3"
-  run_date "$1" "j: %j" "$3"
-  run_date "$1" "k: %k" "$3"
-  run_date "$1" "L: %L" "$3"
-  run_date "$1" "l: %l" "$3"
-  run_date "$1" "M: %M" "$3"
-  run_date "$1" "m: %m" "$3"
-  run_date "$1" "n: line1%nn: line2" "$3"
-  run_date "$1" "P: %P" "$3"
-  run_date "$1" "p: %p" "$3"
-  run_date "$1" "Q: %Q" "$3"
-  run_date "$1" "R: %R" "$3"
-  run_date "$1" "S: %S" "$3"
-  run_date "$1" "T: %T" "$3"
-  run_date "$1" "t: a%tb" "$3"
-  run_date "$1" "U: %U" "$3"
-  run_date "$1" "u: %u" "$3"
-  run_date "$1" "V: %V" "$3"
-  run_date "$1" "W: %W" "$3"
-  run_date "$1" "w: %w" "$3"
-  run_date "$1" "Y: %Y" "$3"
-  run_date "$1" "y: %y" "$3"
-  run_l_date "$1" "z: %z" "$3"
-  run_l_date "$1" "Z: %Z" "$3"
-  diff=$(diff -u "$1.out" "$1.res")
+  local base prefix diff
+  base=$(basename "$1")
+  prefix="$DATE_TMP_DIR/$base"
+  rm -f "$prefix.out" "$prefix.res"
+  run_date "$prefix" "A: %A" "$3"
+  run_date "$prefix" "a: %a" "$3"
+  run_date "$prefix" "B: %B" "$3"
+  run_date "$prefix" "b: %b" "$3"
+  run_date "$prefix" "C: %C" "$3"
+  run_date "$prefix" "D: %D" "$3"
+  run_date "$prefix" "d: %d" "$3"
+  run_date "$prefix" "e: %e" "$3"
+  run_date "$prefix" "F: %F" "$3"
+  run_date "$prefix" "H: %H" "$3"
+  run_date "$prefix" "h: %h" "$3"
+  run_date "$prefix" "I: %I" "$3"
+  run_date "$prefix" "j: %j" "$3"
+  run_date "$prefix" "k: %k" "$3"
+  run_date "$prefix" "L: %L" "$3"
+  run_date "$prefix" "l: %l" "$3"
+  run_date "$prefix" "M: %M" "$3"
+  run_date "$prefix" "m: %m" "$3"
+  run_date "$prefix" "n: line1%nn: line2" "$3"
+  run_date "$prefix" "P: %P" "$3"
+  run_date "$prefix" "p: %p" "$3"
+  run_date "$prefix" "Q: %Q" "$3"
+  run_date "$prefix" "R: %R" "$3"
+  run_date "$prefix" "S: %S" "$3"
+  run_date "$prefix" "T: %T" "$3"
+  run_date "$prefix" "t: a%tb" "$3"
+  run_date "$prefix" "U: %U" "$3"
+  run_date "$prefix" "u: %u" "$3"
+  run_date "$prefix" "V: %V" "$3"
+  run_date "$prefix" "W: %W" "$3"
+  run_date "$prefix" "w: %w" "$3"
+  run_date "$prefix" "Y: %Y" "$3"
+  run_date "$prefix" "y: %y" "$3"
+  run_l_date "$prefix" "z: %z" "$3"
+  run_l_date "$prefix" "Z: %Z" "$3"
+  diff=$(diff -u "$prefix.out" "$prefix.res")
   if [ "$diff" == "" ]; then
-      rm -f "$1.out"
-      rm -f "$1.res"
+      rm -f "$prefix.out" "$prefix.res"
       pass "$2"
   else
       echo "$diff" > "$1.diff"
@@ -167,59 +174,37 @@ run_date_test () {
 }
 
 ##############################################################################
-# testing weeknumbers #
-##############################################################################
-
-##############################################################################
-# testing +1 day #
-##############################################################################
-
-##############################################################################
 # testing modifiers with hours #
 ##############################################################################
 
-run_hour_test () {
-    for i in {"23:00","23:30","00:00","00:30","01:00"}; do
-        tmp=${1/+/plus}
-        suffix=${tmp// /_}_${i//:/_}
-	if [ ! -f "test/dates/hour_$suffix.sql" ]; then
-          while IFS="" read -r d || [ -n "$d" ]
-          do
-            echo "select strftime('%Y-%m-%d %H:%M:%S', '$d $i', '$1');"
-          done < "test/dates/valid_date_list2.txt" > "test/dates/hour_$suffix.sql"
-	fi
-        run_test "test/dates/hour_$suffix.sql" "$1 (at hour $i)"
-    done
+run_hour_single () {
+    local mod="$1"
+    local hour="$2"
+    local tmp suffix file
+    tmp=${mod/+/plus}
+    tmp=${tmp/-/minus}
+    suffix=${tmp// /_}_${hour//:/_}
+    file="test/dates/hour_$suffix.sql"
+    if [ ! -f "$file" ]; then
+      while IFS="" read -r d || [ -n "$d" ]
+      do
+        echo "select strftime('%Y-%m-%d %H:%M:%S', '$d $hour', '$mod');"
+      done < "test/dates/valid_date_list2.txt" > "$file"
+    fi
+    run_test "$file" "$mod (at hour $hour)"
 }
-
-run_hour_test2 () {
-    for i in {"23:00","23:30","00:00","00:30","01:00"}; do
-        tmp=${1/-/minus}
-        suffix=${tmp// /_}_${i//:/_}
-	if [ ! -f "test/dates/hour_$suffix.sql" ]; then
-          while IFS="" read -r d || [ -n "$d" ]
-          do
-            echo "select strftime('%Y-%m-%d %H:%M:%S', '$d $i', '$1');"
-          done < "test/dates/valid_date_list2.txt" > "test/dates/hour_$suffix.sql"
-	fi
-        run_test "test/dates/hour_$suffix.sql" "$1 (at hour $i)"
-    done
-}
-
-##############################################################################
-# testing days #
-##############################################################################
 
 ##############################################################################
 # modify time #
 ##############################################################################
 
 run_modify_time () {
+  local date
   date=$(date +"%Y-%m-%d %H:%M:%S")
   if [ ! -f "test/dates/$1.sql" ]; then
     for i in {1..20500}; do
       echo "select strftime('%Y-%m-%d %H:%M:%S', '$date',  '$2$i $3');"
-    done  > "test/dates/$1.sql"
+    done > "test/dates/$1.sql"
   fi
   run_test "test/dates/$1.sql" "$1"
 }
@@ -229,73 +214,99 @@ run_modify_time () {
 ##############################################################################
 
 run_epoch_utc_test () {
-  rm -f "$1.out"
-  rm -f "$1.res"
-  while IFS="" read -r d || [ -n "$d" ]
-  do
-    run_date "$1" "%Y-%m-%d %H:%M:%S => %s" "$d"
-  done < "test/dates/valid_date_list2.txt"
+  local base out res diff
+  base=$(basename "$1")
+  out="$DATE_TMP_DIR/$base.out"
+  res="$DATE_TMP_DIR/$base.res"
+  sed "s/.*/select strftime('%Y-%m-%d %H:%M:%S => %s', '&');/" "test/dates/valid_date_list2.txt" | $SKDB > "$out"
+  date -u -f "test/dates/valid_date_list2.txt" +"%Y-%m-%d %H:%M:%S => %s" > "$res"
 
-  diff=$(diff -u "$1.out" "$1.res")
+  diff=$(diff -u "$out" "$res")
   if [ "$diff" == "" ]; then
-      rm -f "$1.out"
-      rm -f "$1.res"
+      rm -f "$out" "$res"
       pass "$2"
   else
-      echo "$diff" > "$1.diff";
+      echo "$diff" > "$1.diff"
       fail "$2"
       exit 2
   fi
 }
 
 run_epoch_locale_test () {
-  rm -f "$1.out"
-  rm -f "$1.res"
-  while IFS="" read -r d || [ -n "$d" ]
-  do
-    run_l_date "$1" "%Y-%m-%d %H:%M:%S => %s" "$d"
-  done < "test/dates/valid_date_list2.txt"
+  local base out res diff
+  base=$(basename "$1")
+  out="$DATE_TMP_DIR/$base.out"
+  res="$DATE_TMP_DIR/$base.res"
+  sed "s/.*/select strftime('%Y-%m-%d %H:%M:%S => %s', '&', 'islocal');/" "test/dates/valid_date_list2.txt" | $SKDB > "$out"
+  date -f "test/dates/valid_date_list2.txt" +"%Y-%m-%d %H:%M:%S => %s" > "$res"
 
-  diff=$(diff -u "$1.out" "$1.res")
+  diff=$(diff -u "$out" "$res")
   if [ "$diff" == "" ]; then
-      rm -f "$1.out"
-      rm -f "$1.res"
+      rm -f "$out" "$res"
       pass "$2"
   else
-      echo "$diff" > "$1.diff";
+      echo "$diff" > "$1.diff"
       fail "$2"
       exit 2
   fi
 }
 
+run_date_job () {
+  local kind="$1"
+  shift
+  case "$kind" in
+    test) run_test "$1" "$2" ;;
+    modify) run_modify_time "$1" "$2" "$3" ;;
+    date) run_date_test "$1" "$2" "$3" ;;
+    epoch_utc) run_epoch_utc_test "$1" "$2" ;;
+    epoch_locale) run_epoch_locale_test "$1" "$2" ;;
+    hour) run_hour_single "$1" "$2" ;;
+  esac
+}
+
 # Make functions defined in this file visible to parallel's sub-shells
-export -f pass fail run_date run_l_date run_hour_test run_hour_test2 run_date_test run_test run_modify_time
+export -f pass fail run_date run_l_date run_hour_single run_date_test run_test run_modify_time run_epoch_utc_test run_epoch_locale_test run_date_job
 
-run_hour_test2 "-365 day"
-run_hour_test2 "-366 day"
-
-seq 0 6 | parallel 'run_hour_test "weekday {}"'
-seq 0 13 | parallel 'run_hour_test "+{} month" ; run_hour_test2 "-{} month"'
-seq 0 32 | parallel 'run_hour_test "+{} day" ; run_hour_test2 "-{} day"'
-
-parallel -n3 run_date_test ::: \
-	 test/dates/formats_1.sql "formats 1" "2023-09-18 13:26:54" \
-	 test/dates/formats_2.sql "formats 2" "2021-01-27 08:52:03" \
-	 test/dates/formats_3.sql "formats 3" "1985-01-01 00:00:00" \
-	 test/dates/formats_4.sql "formats 4" "1963-12-31 00:00:00"
-
-
-parallel -n2 run_test ::: \
-	 test/dates/weeknumbers.sql "weeknumbers" \
-	 test/dates/plus_one_day.sql "+1 day (at hour 00:00)" \
-	 test/dates/minus_one_day.sql "-1 day (at hour 00:00)" \
-	 test/dates/days.sql "days"
-
-parallel -n3 run_modify_time ::: \
-	 "add_hours" "+" "hour" \
-	 "minus_hours" "-" "hour" \
-	 "add_minutes" "+" "minute" \
-	 "minus_minute" "-" "minute"
-
-run_epoch_utc_test "test/dates/epoch_utc.sql" "epoch_utc"
-run_epoch_locale_test "test/dates/epoch_locale.sql" "epoch_locale"
+# Run all date tests in a single GNU parallel pool, starting with the largest
+# SQL files (LPT scheduling) so no barrier or long tail leaves cores idle.
+{
+    printf 'test\t%s\t%s\n' "test/dates/days.sql" "days"
+    printf 'modify\t%s\t%s\t%s\n' \
+        "add_minutes" "+" "minute" \
+        "minus_minute" "-" "minute" \
+        "add_hours" "+" "hour" \
+        "minus_hours" "-" "hour"
+    printf 'test\t%s\t%s\n' \
+        "test/dates/plus_one_day.sql" "+1 day (at hour 00:00)" \
+        "test/dates/minus_one_day.sql" "-1 day (at hour 00:00)" \
+        "test/dates/weeknumbers.sql" "weeknumbers"
+    printf 'epoch_utc\t%s\t%s\n' "test/dates/epoch_utc.sql" "epoch_utc"
+    printf 'epoch_locale\t%s\t%s\n' "test/dates/epoch_locale.sql" "epoch_locale"
+    printf 'date\t%s\t%s\t%s\n' \
+        "test/dates/formats_1.sql" "formats 1" "2023-09-18 13:26:54" \
+        "test/dates/formats_2.sql" "formats 2" "2021-01-27 08:52:03" \
+        "test/dates/formats_3.sql" "formats 3" "1985-01-01 00:00:00" \
+        "test/dates/formats_4.sql" "formats 4" "1963-12-31 00:00:00"
+    for mod in "-365 day" "-366 day"; do
+        for hour in "23:00" "23:30" "00:00" "00:30" "01:00"; do
+            printf 'hour\t%s\t%s\n' "$mod" "$hour"
+        done
+    done
+    for n in $(seq 0 6); do
+        for hour in "23:00" "23:30" "00:00" "00:30" "01:00"; do
+            printf 'hour\tweekday %s\t%s\n' "$n" "$hour"
+        done
+    done
+    for n in $(seq 0 13); do
+        for hour in "23:00" "23:30" "00:00" "00:30" "01:00"; do
+            printf 'hour\t+%s month\t%s\n' "$n" "$hour"
+            printf 'hour\t-%s month\t%s\n' "$n" "$hour"
+        done
+    done
+    for n in $(seq 0 32); do
+        for hour in "23:00" "23:30" "00:00" "00:30" "01:00"; do
+            printf 'hour\t+%s day\t%s\n' "$n" "$hour"
+            printf 'hour\t-%s day\t%s\n' "$n" "$hour"
+        done
+    done
+} | parallel --colsep '\t' run_date_job

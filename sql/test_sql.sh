@@ -7,6 +7,7 @@ if [ -z "$SKDB_BIN" ]; then
     SKDB_BIN="skargo run -q --profile $SKARGO_PROFILE -- "
 fi
 
+export SKDB_BIN
 export SKDB=$SKDB_BIN
 
 run_one_test () {
@@ -51,6 +52,7 @@ run_one_test () {
           echo "OK (both exited non-zero)"
       fi
   fi
+  rm -f "$out1" "$err1" "$out2" "$err2"
 }
 export -f run_one_test
 
@@ -69,6 +71,43 @@ if [ -n "$1" ]; then
     exit 0
 fi
 
+RUN_TMP=$(mktemp -d)
+pid_tail=""
+pid_privacy=""
+pid_json=""
+cleanup() {
+    local p
+    for p in "$pid_tail" "$pid_privacy" "$pid_json"; do
+        if [ -n "$p" ]; then
+            kill "$p" 2>/dev/null || true
+        fi
+    done
+    rm -rf "$RUN_TMP"
+}
+trap cleanup EXIT
+
+finish_bg() {
+    local pid="$1"
+    local name="$2"
+    local status=0
+    wait "$pid" || status=$?
+    cat "$RUN_TMP/$name.out"
+    cat "$RUN_TMP/$name.err" >&2
+    if [ "$status" -ne 0 ] && ! grep -q 'FAIL' "$RUN_TMP/$name.out"; then
+        echo "FAILED ($name exited $status)"
+    fi
+}
+
+# Start low-CPU / sleep-bound sections in the background with per-section
+# buffered stdout/stderr so their wall time overlaps with the CPU-heavy suites
+# while preserving deterministic section order and clean stdout framing.
+./test_tail_filter_param.sh > "$RUN_TMP/tail.out" 2> "$RUN_TMP/tail.err" &
+pid_tail=$!
+./test_privacy.sh > "$RUN_TMP/privacy.out" 2> "$RUN_TMP/privacy.err" &
+pid_privacy=$!
+./test_json.sh > "$RUN_TMP/json.out" 2> "$RUN_TMP/json.err" &
+pid_json=$!
+
 echo ""
 echo "*******************************************************************************"
 echo "* UNIT TESTS *"
@@ -83,12 +122,14 @@ echo "* SKDB TESTS *"
 echo "*******************************************************************************"
 echo ""
 
-parallel run_test ::: \
+# Sort largest-first (LPT) so the heaviest SQL files start first.
+# shellcheck disable=SC2012
+ls -S \
     test/*.sql \
     test/random/expr/*.sql \
     test/random/select/*.sql \
     test/random/groupby/*.sql \
-    test/random/aggregates/*.sql
+    test/random/aggregates/*.sql | parallel run_test
 
 echo ""
 echo "*******************************************************************************"
@@ -96,8 +137,8 @@ echo "* SKDB TAIL TESTS *"
 echo "*******************************************************************************"
 echo ""
 
-./test_tail_filter_param.sh
-
+finish_bg "$pid_tail" tail
+pid_tail=""
 
 echo ""
 echo "*******************************************************************************"
@@ -121,10 +162,24 @@ echo "* SKDB CONCURRENCY TESTS *"
 echo "*******************************************************************************"
 echo ""
 
-for _ in {1..10}; do ./test_concurrent_sync.sh; done
-for _ in {1..10}; do (cd ./test/concurrent/inserts/ && ./run.sh); done
-for _ in {1..10}; do (cd ./test/concurrent/sum/ && ./run.sh); done
-for _ in {1..10}; do (cd ./test/concurrent/sum_transaction/ && ./run.sh); done
+NPROC=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+HEAVY_CONC_JOBS=$(( NPROC < 5 ? NPROC : 5 ))
+
+# inserts (4 procs/run) and sum (10 procs/run) are lightweight; run all 20
+# iterations in one GNU parallel pool.
+{
+    for _ in {1..10}; do echo "cd ./test/concurrent/inserts/ && ./run.sh"; done
+    for _ in {1..10}; do echo "cd ./test/concurrent/sum/ && ./run.sh"; done
+} | parallel
+
+# test_concurrent_sync.sh (101 procs/run) and sum_transaction/run.sh (100
+# procs/run) each spawn ~100 concurrent skdb processes against their own DB;
+# bound concurrent iterations to avoid process-count / memory thrashing while
+# still overlapping per-DB lock contention across independent DBs.
+{
+    for _ in {1..10}; do echo "./test_concurrent_sync.sh"; done
+    for _ in {1..10}; do echo "cd ./test/concurrent/sum_transaction/ && ./run.sh"; done
+} | parallel --jobs "$HEAVY_CONC_JOBS"
 
 echo ""
 echo "*******************************************************************************"
@@ -132,7 +187,8 @@ echo "* PRIVACY *"
 echo "*******************************************************************************"
 echo ""
 
-./test_privacy.sh
+finish_bg "$pid_privacy" privacy
+pid_privacy=""
 
 echo ""
 echo "*******************************************************************************"
@@ -140,7 +196,8 @@ echo "* JSON *"
 echo "*******************************************************************************"
 echo ""
 
-./test_json.sh
+finish_bg "$pid_json" json
+pid_json=""
 
 echo ""
 echo "*******************************************************************************"

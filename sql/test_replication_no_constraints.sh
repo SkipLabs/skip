@@ -9,14 +9,14 @@ fi
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 
-SERVER_DB=/tmp/server.db
-LOCAL_DB=/tmp/local.db
-UPDATES=/tmp/updates
-WRITE_OUTPUT=/tmp/write-out
-SESSION=/tmp/session
+SERVER_DB=""
+LOCAL_DB=""
+UPDATES=""
+WRITE_OUTPUT=""
+SESSION=""
 
 setup_server() {
-    db=$SERVER_DB
+    db="$SERVER_DB"
     rm -f "$db" "$WRITE_OUTPUT"
 
     SKDB="$SKDB_BIN --data $db"
@@ -30,7 +30,7 @@ setup_server() {
 
 setup_local() {
     table=$1
-    db=$LOCAL_DB
+    db="$LOCAL_DB"
     rm -f "$db" "$UPDATES"
 
     SKDB="$SKDB_BIN --data $db"
@@ -38,32 +38,45 @@ setup_local() {
 
     echo "CREATE TABLE test_without_pk (id INTEGER, note TEXT, skdb_access TEXT);" | $SKDB
 
-    $SKDB_BIN subscribe --data $LOCAL_DB --connect --format=csv --updates $UPDATES --ignore-source 9999 "$table" > $SESSION
+    $SKDB_BIN subscribe --data "$LOCAL_DB" --connect --format=csv --updates "$UPDATES" --ignore-source 9999 "$table" > "$SESSION"
 }
 
 replicate_to_local() {
     table=$1
-    sub=$($SKDB_BIN --data $SERVER_DB subscribe --connect --ignore-source 1234 "$table")
-    $SKDB_BIN --data $SERVER_DB tail --format=csv --since 0 "$sub" --user test_user |
-        $SKDB_BIN write-csv --data $LOCAL_DB --source 9999 > $WRITE_OUTPUT
+    sub=$($SKDB_BIN --data "$SERVER_DB" subscribe --connect --ignore-source 1234 "$table")
+    $SKDB_BIN --data "$SERVER_DB" tail --format=csv --since 0 "$sub" --user test_user |
+        $SKDB_BIN write-csv --data "$LOCAL_DB" --source 9999 > "$WRITE_OUTPUT"
 }
 
 replicate_to_server() {
     table=$1
-    cat $UPDATES | $SKDB_BIN write-csv --data $SERVER_DB --source 1234 --user test_user > $WRITE_OUTPUT
+    cat "$UPDATES" | $SKDB_BIN write-csv --data "$SERVER_DB" --source 1234 --user test_user > "$WRITE_OUTPUT"
 }
 
 replicate_diff_to_server() {
     table=$1
     since=$2
-    $SKDB_BIN --data $LOCAL_DB diff --format=csv --since "$since" "$(cat $SESSION)" |
-        $SKDB_BIN write-csv --data $SERVER_DB --source 1234 --user test_user > $WRITE_OUTPUT
+    $SKDB_BIN --data "$LOCAL_DB" diff --format=csv --since "$since" "$(cat "$SESSION")" |
+        $SKDB_BIN write-csv --data "$SERVER_DB" --source 1234 --user test_user > "$WRITE_OUTPUT"
 }
 
 run_test() {
-    printf '%-80s ' "$1"
-    eval "$1"
+    local test_name="$1"
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    SERVER_DB="$tmp_dir/server.db"
+    LOCAL_DB="$tmp_dir/local.db"
+    UPDATES="$tmp_dir/updates"
+    WRITE_OUTPUT="$tmp_dir/write-out"
+    SESSION="$tmp_dir/session"
+    # shellcheck disable=SC2064 # Intended immediate expansion
+    trap "rm -rf '$tmp_dir'" EXIT
+
+    printf '%-80s ' "$test_name"
+    "$test_name"
     echo "PASS"
+    rm -rf "$tmp_dir"
+    trap - EXIT
 }
 
 debug() {
@@ -72,16 +85,16 @@ debug() {
     echo "$1"
 
     echo current updates state:
-    cat $UPDATES
+    cat "$UPDATES"
 
     echo last write-csv response:
-    cat $WRITE_OUTPUT
+    cat "$WRITE_OUTPUT"
 
     echo local state:
-    $SKDB_BIN --data $LOCAL_DB <<< "select * from test_without_pk;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "select * from test_without_pk;"
 
     echo server state:
-    $SKDB_BIN --data $SERVER_DB <<< "select * from test_without_pk;"
+    $SKDB_BIN --data "$SERVER_DB" <<< "select * from test_without_pk;"
     echo --------------------------------------
 }
 
@@ -107,7 +120,7 @@ assert_server_rows_has() {
     expected=$1
     pattern=$2
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" "$pattern" "$expected"
     rm -f "$output"
 }
@@ -140,14 +153,14 @@ test_basic_replication_unique_rows() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(2,'baz', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(2,'baz', 'read-write');"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 1
     assert_line_count "$output" bar 1
     assert_line_count "$output" baz 1
@@ -158,14 +171,14 @@ test_basic_replication_unique_rows_replayed() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(2,'baz', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(2,'baz', 'read-write');"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 1
     assert_line_count "$output" bar 1
     assert_line_count "$output" baz 1
@@ -175,7 +188,7 @@ test_basic_replication_unique_rows_replayed() {
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 1
     assert_line_count "$output" bar 1
     assert_line_count "$output" baz 1
@@ -186,20 +199,20 @@ test_basic_replication_null_string() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "UPDATE test_without_pk SET note = NULL WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "UPDATE test_without_pk SET note = NULL WHERE id = 0;"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
 
-    $SKDB_BIN --data $SERVER_DB <<< "SELECT COUNT(*) FROM test_without_pk WHERE note is NULL;" > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< "SELECT COUNT(*) FROM test_without_pk WHERE note is NULL;" > "$output"
     assert_line_count "$output" 1 1
-    $SKDB_BIN --data $SERVER_DB <<< "SELECT COUNT(*) FROM test_without_pk WHERE note = '';" > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< "SELECT COUNT(*) FROM test_without_pk WHERE note = '';" > "$output"
     assert_line_count "$output" 0 1
 
-    session=$($SKDB_BIN --data $SERVER_DB subscribe test_without_pk --connect)
-    $SKDB_BIN tail --data $SERVER_DB --format=csv "$session" --since 0 --user test_user > "$output"
+    session=$($SKDB_BIN --data "$SERVER_DB" subscribe test_without_pk --connect)
+    $SKDB_BIN tail --data "$SERVER_DB" --format=csv "$session" --since 0 --user test_user > "$output"
     # we want the output to contain a null representation
     assert_line_count "$output" "1	0,,\"read-write\"$" 1
     rm -f "$output"
@@ -209,20 +222,20 @@ test_basic_replication_empty_string() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "UPDATE test_without_pk SET note = '' WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "UPDATE test_without_pk SET note = '' WHERE id = 0;"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
 
-    $SKDB_BIN --data $SERVER_DB <<< "SELECT COUNT(*) FROM test_without_pk WHERE note is NULL;" > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< "SELECT COUNT(*) FROM test_without_pk WHERE note is NULL;" > "$output"
     assert_line_count "$output" 0 1
-    $SKDB_BIN --data $SERVER_DB <<< "SELECT COUNT(*) FROM test_without_pk WHERE note = '';" > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< "SELECT COUNT(*) FROM test_without_pk WHERE note = '';" > "$output"
     assert_line_count "$output" 1 1
 
-    session=$($SKDB_BIN --data $SERVER_DB subscribe test_without_pk --connect)
-    $SKDB_BIN tail --data $SERVER_DB --format=csv "$session" --since 0 --user test_user > "$output"
+    session=$($SKDB_BIN --data "$SERVER_DB" subscribe test_without_pk --connect)
+    $SKDB_BIN tail --data "$SERVER_DB" --format=csv "$session" --since 0 --user test_user > "$output"
     # we want the output to contain an empty string
     assert_line_count "$output" '""' 1
     rm -f "$output"
@@ -232,12 +245,12 @@ test_basic_replication_dup_rows() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     output=$(mktemp)
-    $SKDB_BIN --data $LOCAL_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$LOCAL_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     assert_line_count "$output" bar 1
     rm -f "$output"
@@ -245,7 +258,7 @@ test_basic_replication_dup_rows() {
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     assert_line_count "$output" bar 1
     rm -f "$output"
@@ -255,23 +268,23 @@ test_basic_replication_dup_rows_in_txn() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
     (
         echo "BEGIN TRANSACTION;";
         echo "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');";
         echo "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');";
         echo "COMMIT;";
-    ) | $SKDB_BIN --data $LOCAL_DB
+    ) | $SKDB_BIN --data "$LOCAL_DB"
 
     output=$(mktemp)
-    $SKDB_BIN --data $LOCAL_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$LOCAL_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" bar 3
     rm -f "$output"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" bar 3
     rm -f "$output"
 }
@@ -280,14 +293,14 @@ test_basic_replication_dup_rows_replayed() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     assert_line_count "$output" bar 1
     rm -f "$output"
@@ -296,7 +309,7 @@ test_basic_replication_dup_rows_replayed() {
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     assert_line_count "$output" bar 1
     rm -f "$output"
@@ -309,12 +322,12 @@ test_basic_replication_dup_rows_diff_full_replay_using_diff() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     output=$(mktemp)
-    $SKDB_BIN --data $LOCAL_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$LOCAL_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     assert_line_count "$output" bar 1
     rm -f "$output"
@@ -322,7 +335,7 @@ test_basic_replication_dup_rows_diff_full_replay_using_diff() {
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     assert_line_count "$output" bar 1
     rm -f "$output"
@@ -330,11 +343,11 @@ test_basic_replication_dup_rows_diff_full_replay_using_diff() {
     # simulate reconnect using diff. this is different than just
     # replaying the original updates file. it just outputs a single
     # txn
-    $SKDB_BIN --data $LOCAL_DB diff --format=csv --since 0 "$(cat $SESSION)" > $UPDATES
+    $SKDB_BIN --data "$LOCAL_DB" diff --format=csv --since 0 "$(cat "$SESSION")" > "$UPDATES"
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     assert_line_count "$output" bar 1
     rm -f "$output"
@@ -344,18 +357,18 @@ test_basic_replication_dup_rows_server_state_different() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     output=$(mktemp)
-    $SKDB_BIN --data $LOCAL_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$LOCAL_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     rm -f "$output"
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 1
     rm -f "$output"
 
@@ -363,7 +376,7 @@ test_basic_replication_dup_rows_server_state_different() {
 
     # different writers so they combine
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 3
     rm -f "$output"
 }
@@ -372,41 +385,41 @@ test_basic_replication_with_deletes() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     replicate_to_server test_without_pk
     assert_server_rows_has 1 foo
 
-    $SKDB_BIN --data $LOCAL_DB <<< "DELETE FROM test_without_pk WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "DELETE FROM test_without_pk WHERE id = 0;"
     replicate_to_server test_without_pk
     assert_server_rows_has 0 foo
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "DELETE FROM test_without_pk WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "DELETE FROM test_without_pk WHERE id = 0;"
     replicate_to_server test_without_pk
     assert_server_rows_has 0 foo
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "DELETE FROM test_without_pk WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "DELETE FROM test_without_pk WHERE id = 0;"
     replicate_to_server test_without_pk
     assert_server_rows_has 0 foo
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "DELETE FROM test_without_pk WHERE id = 0;"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "DELETE FROM test_without_pk WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     replicate_to_server test_without_pk
     assert_server_rows_has 1 foo
 }
 
 test_basic_replication_with_deletes_server_state_different() {
     setup_server
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "DELETE FROM test_without_pk WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "DELETE FROM test_without_pk WHERE id = 0;"
     replicate_to_server test_without_pk
 
     # we still have the record as this was concurrently written
@@ -420,29 +433,29 @@ test_replication_with_a_row_that_has_a_higher_than_two_repeat_count() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo','read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo','read-write');"
 
     # ensure that the row is written to the server with a repeat of 2
-    $SKDB_BIN write-csv --data $SERVER_DB --source 1234 > $WRITE_OUTPUT <<EOF
+    $SKDB_BIN write-csv --data "$SERVER_DB" --source 1234 > "$WRITE_OUTPUT" <<EOF
 ^test_without_pk
 2	0,"foo","read-write"
 :1
 EOF
 
     output=$(mktemp)
-    $SKDB_BIN --data $LOCAL_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$LOCAL_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 1
     rm -f "$output"
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     rm -f "$output"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 1
     rm -f "$output"
 }
@@ -453,31 +466,31 @@ test_replication_with_a_row_that_has_a_higher_than_two_repeat_count_dups() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     # ensure that the row is written to the server with a repeat of 2
-    $SKDB_BIN write-csv --data $SERVER_DB --source 1234 > $WRITE_OUTPUT <<EOF
+    $SKDB_BIN write-csv --data "$SERVER_DB" --source 1234 > "$WRITE_OUTPUT" <<EOF
 ^test_without_pk
 2	0,"foo","read-write"
 :1
 EOF
 
     output=$(mktemp)
-    $SKDB_BIN --data $LOCAL_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$LOCAL_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 3
     rm -f "$output"
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     rm -f "$output"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 3
     rm -f "$output"
 }
@@ -498,21 +511,21 @@ test_tailing_dups_uses_repeat() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(1,'bar', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     assert_line_count "$output" bar 1
     rm -f "$output"
 
     output=$(mktemp)
-    session=$($SKDB_BIN --data $SERVER_DB subscribe test_without_pk --connect)
-    $SKDB_BIN tail --data $SERVER_DB --format=csv "$session" --since 0 --user test_user > "$output"
+    session=$($SKDB_BIN --data "$SERVER_DB" subscribe test_without_pk --connect)
+    $SKDB_BIN tail --data "$SERVER_DB" --format=csv "$session" --since 0 --user test_user > "$output"
     assert_line_count "$output" foo 1
     assert_line_count "$output" bar 1
     grep -q '2	0,"foo"' "$output" || fail
@@ -523,22 +536,22 @@ test_replication_privacy_rejection_and_feedback() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO skdb_group_permissions VALUES ('read-write', 'test_user', 4, 'root');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO skdb_group_permissions VALUES ('read-write', 'test_user', 4, 'root');"
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(37, 'good', 'test_user');"
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(42, 'bad', 'read-write');"
-    $SKDB_BIN --data $LOCAL_DB <<< "CREATE TABLE test_without_pk__skdb_mirror_feedback (id INTEGER, note TEXT, skdb_access TEXT);"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(37, 'good', 'test_user');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(42, 'bad', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "CREATE TABLE test_without_pk__skdb_mirror_feedback (id INTEGER, note TEXT, skdb_access TEXT);"
 
-    cat $UPDATES \
-	| $SKDB_BIN write-csv --data $SERVER_DB --source 1234 --user test_user 2>/dev/null \
-	| $SKDB_BIN write-csv --data $LOCAL_DB --source 9999 >/dev/null
+    cat "$UPDATES" \
+	| $SKDB_BIN write-csv --data "$SERVER_DB" --source 1234 --user test_user 2>/dev/null \
+	| $SKDB_BIN write-csv --data "$LOCAL_DB" --source 9999 >/dev/null
 
     server_rows=$(mktemp)
     local_rows=$(mktemp)
     local_feedback_rows=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$server_rows"
-    $SKDB_BIN --data $LOCAL_DB <<< 'SELECT * FROM test_without_pk;' > "$local_rows"
-    $SKDB_BIN --data $LOCAL_DB <<< 'SELECT * FROM test_without_pk__skdb_mirror_feedback;' > "$local_feedback_rows"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$server_rows"
+    $SKDB_BIN --data "$LOCAL_DB" <<< 'SELECT * FROM test_without_pk;' > "$local_rows"
+    $SKDB_BIN --data "$LOCAL_DB" <<< 'SELECT * FROM test_without_pk__skdb_mirror_feedback;' > "$local_feedback_rows"
 
     # server should reject privacy-violating 'bad' row, and client should write the rejected row to corresponding feedback table
     assert_line_count "$server_rows" good 1
@@ -553,7 +566,7 @@ test_replication_privacy_rejection_and_feedback() {
     #test_user can't manage permissions in read-write since they're not an admin
     perms_stderr=$(mktemp)
     perms_stdout=$(mktemp)
-    $SKDB_BIN write-csv --data $SERVER_DB --source 1234 --user test_user >"$perms_stdout" 2>"$perms_stderr" <<EOF
+    $SKDB_BIN write-csv --data "$SERVER_DB" --source 1234 --user test_user >"$perms_stdout" 2>"$perms_stderr" <<EOF
 ^skdb_group_permissions
 1	"read-write","test_user",7,"test_user"
 :1
@@ -566,19 +579,19 @@ test_rebuild_behaviour_with_rebuilds_disabled() {
     setup_server
     setup_local test_without_pk
 
-    watermark=$($SKDB_BIN --data $LOCAL_DB watermark --source 9999 test_without_pk)
+    watermark=$($SKDB_BIN --data "$LOCAL_DB" watermark --source 9999 test_without_pk)
     assert_equal "$watermark" 0
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0, 'foo', 'test_user');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0, 'foo', 'test_user');"
     replicate_to_local test_without_pk
 
-    watermark=$($SKDB_BIN --data $LOCAL_DB watermark --source 9999 test_without_pk)
+    watermark=$($SKDB_BIN --data "$LOCAL_DB" watermark --source 9999 test_without_pk)
     assert_gt "$watermark" 0
 
-    row_count=$($SKDB_BIN --data $LOCAL_DB <<< "select * from test_without_pk"|wc -l)
+    row_count=$($SKDB_BIN --data "$LOCAL_DB" <<< "select * from test_without_pk"|wc -l)
     assert_gt "$row_count" 0
 
-    $SKDB_BIN write-csv --data $LOCAL_DB --source 9999 > $WRITE_OUTPUT 2>&1 <<EOF
+    $SKDB_BIN write-csv --data "$LOCAL_DB" --source 9999 > "$WRITE_OUTPUT" 2>&1 <<EOF
 ^test_without_pk
 !rebuild
 :400
@@ -586,10 +599,10 @@ EOF
     assert_line_count "$WRITE_OUTPUT" "Invariant violation" 2
 
     # crucially: the data is still there
-    row_count=$($SKDB_BIN --data $LOCAL_DB <<< "select * from test_without_pk"|wc -l)
+    row_count=$($SKDB_BIN --data "$LOCAL_DB" <<< "select * from test_without_pk"|wc -l)
     assert_gt "$row_count" 0
 
-    watermark=$($SKDB_BIN --data $LOCAL_DB watermark --source 9999 test_without_pk)
+    watermark=$($SKDB_BIN --data "$LOCAL_DB" watermark --source 9999 test_without_pk)
     assert_gt "$watermark" 0
 }
 
@@ -597,52 +610,52 @@ test_rebuild_watermark_behaviour_with_rebuilds_enabled() {
     setup_server
     setup_local test_without_pk
 
-    watermark=$($SKDB_BIN --data $LOCAL_DB watermark --source 9999 test_without_pk)
+    watermark=$($SKDB_BIN --data "$LOCAL_DB" watermark --source 9999 test_without_pk)
     assert_equal "$watermark" 0
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0, 'foo', 'test_user');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0, 'foo', 'test_user');"
     replicate_to_local test_without_pk
 
-    watermark=$($SKDB_BIN --data $LOCAL_DB watermark --source 9999 test_without_pk)
+    watermark=$($SKDB_BIN --data "$LOCAL_DB" watermark --source 9999 test_without_pk)
     assert_gt "$watermark" 0
 
-    row_count=$($SKDB_BIN --data $LOCAL_DB <<< "select * from test_without_pk"|wc -l)
+    row_count=$($SKDB_BIN --data "$LOCAL_DB" <<< "select * from test_without_pk"|wc -l)
     assert_gt "$row_count" 0
 
-    $SKDB_BIN write-csv --data $LOCAL_DB --source 9999 --enable-rebuilds > $WRITE_OUTPUT <<EOF
+    $SKDB_BIN write-csv --data "$LOCAL_DB" --source 9999 --enable-rebuilds > "$WRITE_OUTPUT" <<EOF
 ^test_without_pk
 !rebuild
 :400
 EOF
 
-    watermark=$($SKDB_BIN --data $LOCAL_DB watermark --source 9999 test_without_pk)
+    watermark=$($SKDB_BIN --data "$LOCAL_DB" watermark --source 9999 test_without_pk)
     assert_equal "$watermark" 0
 
-    row_count=$($SKDB_BIN --data $LOCAL_DB <<< "select * from test_without_pk"|wc -l)
+    row_count=$($SKDB_BIN --data "$LOCAL_DB" <<< "select * from test_without_pk"|wc -l)
     assert_equal "$row_count" 0
 
     replicate_to_local test_without_pk
 
-    watermark=$($SKDB_BIN --data $LOCAL_DB watermark --source 9999 test_without_pk)
+    watermark=$($SKDB_BIN --data "$LOCAL_DB" watermark --source 9999 test_without_pk)
     assert_gt "$watermark" 0
 
-    row_count=$($SKDB_BIN --data $LOCAL_DB <<< "select * from test_without_pk"|wc -l)
+    row_count=$($SKDB_BIN --data "$LOCAL_DB" <<< "select * from test_without_pk"|wc -l)
     assert_gt "$row_count" 0
 
     # and just check once more
 
-    $SKDB_BIN write-csv --data $LOCAL_DB --source 9999 --enable-rebuilds > $WRITE_OUTPUT <<EOF
+    $SKDB_BIN write-csv --data "$LOCAL_DB" --source 9999 --enable-rebuilds > "$WRITE_OUTPUT" <<EOF
 ^test_without_pk 100
 !rebuild
 :400
 EOF
 
-    watermark=$($SKDB_BIN --data $LOCAL_DB watermark --source 9999 test_without_pk)
+    watermark=$($SKDB_BIN --data "$LOCAL_DB" watermark --source 9999 test_without_pk)
     assert_equal "$watermark" 0
 
     replicate_to_local test_without_pk
 
-    watermark=$($SKDB_BIN --data $LOCAL_DB watermark --source 9999 test_without_pk)
+    watermark=$($SKDB_BIN --data "$LOCAL_DB" watermark --source 9999 test_without_pk)
     assert_gt "$watermark" 0
 }
 
@@ -655,17 +668,17 @@ test_seen_insert_deleted() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
     # local has seen up to 0,'foo'
-    $SKDB_BIN --data $LOCAL_DB <<< "DELETE FROM test_without_pk WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "DELETE FROM test_without_pk WHERE id = 0;"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 0
     rm -f "$output"
 }
@@ -674,20 +687,20 @@ test_unseen_insert_not_deleted() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
     # local has seen up to 0,'foo'
     # but not this
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     # concurrently:
-    $SKDB_BIN --data $LOCAL_DB <<< "DELETE FROM test_without_pk WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "DELETE FROM test_without_pk WHERE id = 0;"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 1
     rm -f "$output"
 }
@@ -696,20 +709,20 @@ test_unseen_insert_added_to() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
     # local has seen up to 0,'foo'
     # but not this
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     # concurrently:
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 3
     rm -f "$output"
 }
@@ -718,17 +731,17 @@ test_seen_insert_clobbered() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
     # local has seen up to 0,'foo'
-    $SKDB_BIN --data $LOCAL_DB <<< "UPDATE test_without_pk SET note='bar' WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "UPDATE test_without_pk SET note='bar' WHERE id = 0;"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 0
     assert_line_count "$output" bar 1
     rm -f "$output"
@@ -738,20 +751,20 @@ test_unseen_insert_not_updated() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
     # local has seen up to 0,'foo'
     # but not this
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     # concurrently:
-    $SKDB_BIN --data $LOCAL_DB <<< "UPDATE test_without_pk SET note='bar' WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "UPDATE test_without_pk SET note='bar' WHERE id = 0;"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 1
     assert_line_count "$output" bar 1
     rm -f "$output"
@@ -761,20 +774,20 @@ test_unseen_update_is_not_updated() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
     # local has seen up to 0,'foo'
     # but not this
-    $SKDB_BIN --data $SERVER_DB <<< "UPDATE test_without_pk SET note='bar' WHERE id = 0;"
+    $SKDB_BIN --data "$SERVER_DB" <<< "UPDATE test_without_pk SET note='bar' WHERE id = 0;"
     # concurrently:
-    $SKDB_BIN --data $LOCAL_DB <<< "UPDATE test_without_pk SET note='baz' WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "UPDATE test_without_pk SET note='baz' WHERE id = 0;"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     # tiebreak the concurrency: foo wins because the foo row > bar row
     assert_line_count "$output" foo 0
     assert_line_count "$output" bar 1
@@ -786,20 +799,20 @@ test_unseen_update_is_not_updated_reversed() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
     # local has seen up to 0,'foo'
     # but not this
-    $SKDB_BIN --data $SERVER_DB <<< "UPDATE test_without_pk SET note='baz' WHERE id = 0;"
+    $SKDB_BIN --data "$SERVER_DB" <<< "UPDATE test_without_pk SET note='baz' WHERE id = 0;"
     # concurrently:
-    $SKDB_BIN --data $LOCAL_DB <<< "UPDATE test_without_pk SET note='bar' WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "UPDATE test_without_pk SET note='bar' WHERE id = 0;"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     # tiebreak the concurrency: foo wins because the foo row > bar row
     assert_line_count "$output" foo 0
     assert_line_count "$output" bar 1
@@ -811,15 +824,15 @@ test_unseen_delete_gets_clobbered() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
     # local has seen up to 0,'foo'
     # but not this
-    $SKDB_BIN --data $SERVER_DB <<< "DELETE FROM test_without_pk WHERE id = 0;"
+    $SKDB_BIN --data "$SERVER_DB" <<< "DELETE FROM test_without_pk WHERE id = 0;"
     # concurrently:
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_server test_without_pk
 
@@ -827,7 +840,7 @@ test_unseen_delete_gets_clobbered() {
     # model is that inserts always beat deletes and need to be
     # resolved.
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     rm -f "$output"
 }
@@ -836,20 +849,20 @@ test_unseen_delete_does_not_affect_delete() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
     # local has seen up to 0,'foo'
     # but not this
-    $SKDB_BIN --data $SERVER_DB <<< "DELETE FROM test_without_pk WHERE id = 0;"
+    $SKDB_BIN --data "$SERVER_DB" <<< "DELETE FROM test_without_pk WHERE id = 0;"
     # concurrently:
-    $SKDB_BIN --data $LOCAL_DB <<< "DELETE FROM test_without_pk WHERE id = 0;"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "DELETE FROM test_without_pk WHERE id = 0;"
 
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 0
     rm -f "$output"
 }
@@ -859,17 +872,17 @@ test_reconnect_replayed() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_server test_without_pk
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 2
     rm -f "$output"
 }
@@ -879,17 +892,17 @@ test_replayed_with_more_local_data() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     replicate_to_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     replicate_to_server test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 3
     rm -f "$output"
 }
@@ -899,19 +912,19 @@ test_reconnect_replayed_with_more_local_data() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
 
     replicate_to_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     replicate_to_server test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     # this is a reconnect, we figure out the diff
     replicate_diff_to_server test_without_pk 0
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 3
     rm -f "$output"
 }
@@ -921,23 +934,23 @@ test_old_diff_replayed() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     replicate_to_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     # stash what would have been sent up
     save=$(mktemp)
-    cp $UPDATES "$save"
+    cp "$UPDATES" "$save"
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     replicate_to_server test_without_pk
 
     # restore and replay
-    mv "$save" $UPDATES
+    mv "$save" "$UPDATES"
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 3
     rm -f "$output"
     rm -f "$save"
@@ -948,23 +961,23 @@ test_reconnect_old_diff_replayed() {
     setup_server
     setup_local test_without_pk
 
-    $SKDB_BIN --data $SERVER_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$SERVER_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     replicate_to_local test_without_pk
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     # stash what would have been sent up
     save=$(mktemp)
-    cp $UPDATES "$save"
+    cp "$UPDATES" "$save"
 
-    $SKDB_BIN --data $LOCAL_DB <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
+    $SKDB_BIN --data "$LOCAL_DB" <<< "INSERT INTO test_without_pk VALUES(0,'foo', 'read-write');"
     replicate_diff_to_server test_without_pk 0
 
     # restore and replay
-    mv "$save" $UPDATES
+    mv "$save" "$UPDATES"
     replicate_to_server test_without_pk
 
     output=$(mktemp)
-    $SKDB_BIN --data $SERVER_DB <<< 'SELECT * FROM test_without_pk;' > "$output"
+    $SKDB_BIN --data "$SERVER_DB" <<< 'SELECT * FROM test_without_pk;' > "$output"
     assert_line_count "$output" foo 3
     rm -f "$output"
     rm -f "$save"
@@ -972,46 +985,60 @@ test_reconnect_old_diff_replayed() {
 
 
 # tests:
-run_test test_basic_replication_unique_rows
-run_test test_basic_replication_unique_rows_replayed
+TESTS=(
+    test_basic_replication_unique_rows
+    test_basic_replication_unique_rows_replayed
 
-run_test test_basic_replication_null_string
-run_test test_basic_replication_empty_string
+    test_basic_replication_null_string
+    test_basic_replication_empty_string
 
-run_test test_basic_replication_dup_rows
-run_test test_basic_replication_dup_rows_in_txn
-run_test test_basic_replication_dup_rows_replayed
-run_test test_basic_replication_dup_rows_diff_full_replay_using_diff
+    test_basic_replication_dup_rows
+    test_basic_replication_dup_rows_in_txn
+    test_basic_replication_dup_rows_replayed
+    test_basic_replication_dup_rows_diff_full_replay_using_diff
 
-run_test test_basic_replication_dup_rows_server_state_different
+    test_basic_replication_dup_rows_server_state_different
 
-run_test test_basic_replication_with_deletes
-run_test test_basic_replication_with_deletes_server_state_different
+    test_basic_replication_with_deletes
+    test_basic_replication_with_deletes_server_state_different
 
-run_test test_replication_with_a_row_that_has_a_higher_than_two_repeat_count
-run_test test_replication_with_a_row_that_has_a_higher_than_two_repeat_count_dups
+    test_replication_with_a_row_that_has_a_higher_than_two_repeat_count
+    test_replication_with_a_row_that_has_a_higher_than_two_repeat_count_dups
 
-run_test test_tailing_dups_uses_repeat
+    test_tailing_dups_uses_repeat
 
-run_test test_replication_privacy_rejection_and_feedback
+    test_replication_privacy_rejection_and_feedback
 
-run_test test_rebuild_behaviour_with_rebuilds_disabled
-run_test test_rebuild_watermark_behaviour_with_rebuilds_enabled
+    test_rebuild_behaviour_with_rebuilds_disabled
+    test_rebuild_watermark_behaviour_with_rebuilds_enabled
 
-# local updates
-run_test test_seen_insert_deleted
-run_test test_unseen_insert_not_deleted
-run_test test_unseen_insert_added_to
-run_test test_seen_insert_clobbered
-run_test test_unseen_insert_not_updated
-run_test test_unseen_update_is_not_updated
-run_test test_unseen_update_is_not_updated_reversed
-run_test test_unseen_delete_gets_clobbered
-run_test test_unseen_delete_does_not_affect_delete
+    # local updates
+    test_seen_insert_deleted
+    test_unseen_insert_not_deleted
+    test_unseen_insert_added_to
+    test_seen_insert_clobbered
+    test_unseen_insert_not_updated
+    test_unseen_update_is_not_updated
+    test_unseen_update_is_not_updated_reversed
+    test_unseen_delete_gets_clobbered
+    test_unseen_delete_does_not_affect_delete
 
-# still have idempotence and commutativity
-run_test test_reconnect_replayed
-run_test test_replayed_with_more_local_data
-run_test test_reconnect_replayed_with_more_local_data
-run_test test_old_diff_replayed
-run_test test_reconnect_old_diff_replayed
+    # still have idempotence and commutativity
+    test_reconnect_replayed
+    test_replayed_with_more_local_data
+    test_reconnect_replayed_with_more_local_data
+    test_old_diff_replayed
+    test_reconnect_old_diff_replayed
+)
+
+case "${1:-}" in
+    --list)
+        printf '%s\n' "${TESTS[@]}"
+        ;;
+    "")
+        parallel --keep-order "$0" ::: "${TESTS[@]}"
+        ;;
+    *)
+        run_test "$1"
+        ;;
+esac

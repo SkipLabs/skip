@@ -9,25 +9,27 @@ fi
 
 SKDB=$SKDB_BIN
 
-rm -f /tmp/test.db
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+DBFILE="$TMP_DIR/test.db"
 
-$SKDB --init /tmp/test.db
+$SKDB --init "$DBFILE"
 
-echo "create table t1 (a INTEGER);" | $SKDB --data /tmp/test.db
+echo "create table t1 (a INTEGER);" | $SKDB --data "$DBFILE"
 
-(echo "begin transaction;"; for i in {1..2000}; do echo "insert into t1 values ($i);"; done; echo "commit;") | $SKDB --data /tmp/test.db
+(echo "begin transaction;"; for i in {1..2000}; do echo "insert into t1 values ($i);"; done; echo "commit;") | $SKDB --data "$DBFILE"
 
-size1=$($SKDB size --data /tmp/test.db)
+size1=$($SKDB size --data "$DBFILE")
 
-$SKDB compact --data /tmp/test.db
+$SKDB compact --data "$DBFILE"
 
-size2=$($SKDB size --data /tmp/test.db)
+size2=$($SKDB size --data "$DBFILE")
 
-echo "delete from t1 where a > 0;" | $SKDB --data /tmp/test.db
+echo "delete from t1 where a > 0;" | $SKDB --data "$DBFILE"
 
-$SKDB compact --data /tmp/test.db
+$SKDB compact --data "$DBFILE"
 
-size3=$($SKDB size --data /tmp/test.db)
+size3=$($SKDB size --data "$DBFILE")
 
 if (( size2 > size1 ));
 then

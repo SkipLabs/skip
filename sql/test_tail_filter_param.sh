@@ -3,12 +3,22 @@
 pass() { printf "%-40s OK\n" "$1:"; }
 fail() { printf "%-40s FAILED\n" "$1:"; }
 
-db=$(mktemp)
-db_copy=$(mktemp)
-rm -f "$db" "$db_copy"
-tailfile=$(mktemp)
-out1=$(mktemp)
-out2=$(mktemp)
+TMP_DIR=$(mktemp -d)
+tailerID=""
+cleanup() {
+    if [ -n "$tailerID" ]; then
+        kill "$tailerID" 2>/dev/null || true
+        wait "$tailerID" 2>/dev/null || true
+    fi
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+db="$TMP_DIR/db"
+db_copy="$TMP_DIR/db_copy"
+tailfile="$TMP_DIR/tailfile"
+out1="$TMP_DIR/out1"
+out2="$TMP_DIR/out2"
 
 if [ -z "$SKDB_BIN" ]; then
     if [ -z "$SKARGO_PROFILE" ]; then
@@ -27,14 +37,19 @@ echo "create table t1 (a INTEGER);" | $skdb_copy
 
 sessionID=$($skdb subscribe t1 --connect)
 
-echo '{"t1": {"filterExpr": "a > @bound", "filterParams": { "bound": 500 }, "expectedSchema": "(a INTEGER)"}}' \
-| $skdb tail "$sessionID" --follow --read-spec > "$tailfile" &
+$skdb tail "$sessionID" --follow --read-spec > "$tailfile" \
+    <<< '{"t1": {"filterExpr": "a > @bound", "filterParams": { "bound": 500 }, "expectedSchema": "(a INTEGER)"}}' &
+tailerID=$!
 
 for i in {1..1000}; do
     echo "insert into t1 values($i);"
 done | $skdb
 
 sleep 1
+
+kill "$tailerID" 2>/dev/null || true
+wait "$tailerID" 2>/dev/null || true
+tailerID=""
 
 cat "$tailfile" | $skdb_copy write-csv > /dev/null
 
