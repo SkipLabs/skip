@@ -74,9 +74,11 @@ _Static_assert(SK_ALLOC_SLOT_COUNT <= FTABLE_SIZE,
 #define SK_OS_PAGE_SIZE ((size_t)4096)
 
 #define SK_SEG_FLAG_STR_POOL ((uint16_t)1u)
+#define SK_PARTIAL_BUCKETS 4
 
 typedef struct sk_seg {
   uint16_t slot;
+  // 0 = not in partial list; 1..SK_PARTIAL_BUCKETS = in fill bucket (val - 1).
   uint16_t in_partial;
   uint32_t live_count;
   uint32_t bump_off;
@@ -90,8 +92,15 @@ typedef struct sk_seg {
 _Static_assert(sizeof(sk_seg_t) == SK_SEG_HDR_SIZE,
                "sk_seg_t must be 64 bytes");
 
+typedef struct sk_partial_lists {
+  // Fill-ratio buckets per small size class so allocation prefers fuller
+  // segments and sparse segments naturally drain to FALLOC_FL_PUNCH_HOLE in
+  // O(1): 0 = [0%, 25%), 1 = [25%, 50%), 2 = [50%, 75%), 3 = [75%, 100%).
+  sk_seg_t* buckets[SK_SMALL_SLOT_COUNT][SK_PARTIAL_BUCKETS];
+} sk_partial_lists_t;
+
 typedef struct sk_pool {
-  sk_seg_t* partial[SK_SMALL_SLOT_COUNT];
+  sk_partial_lists_t partial;
   void* large_free[FTABLE_SIZE];
   sk_seg_t* free_segs;
   uint64_t free_seg_count;
@@ -166,7 +175,7 @@ typedef struct binfo {
   // reused by ephemeral `noscan` blobs (and vice versa), while keeping pinned
   // interned strings out of `pool.partial` so they never trap ephemeral blobs
   // or inflate `sk_pool_reclaimable_segs(&binfo->pool)`.
-  sk_seg_t* str_partial[SK_SMALL_SLOT_COUNT];
+  sk_partial_lists_t str_partial;
   char* head;
   char* end;
   size_t total_palloc_size;
@@ -1353,21 +1362,33 @@ static void sk_pool_unpunch_bytes(sk_pool_t* pool, size_t extent_bytes) {
       pool->punched_bytes > tail ? (pool->punched_bytes - tail) : 0;
 }
 
-static void sk_partial_push(sk_seg_t** partial, slot_t slot, sk_seg_t* seg) {
-  sk_seg_t* head = partial[slot];
+static inline unsigned sk_seg_bucket(uint32_t live_count, uint16_t cap) {
+  size_t x = (size_t)live_count * SK_PARTIAL_BUCKETS;
+  size_t c = (size_t)cap;
+  if (x >= c * 3) return 3;
+  if (x >= c * 2) return 2;
+  if (x >= c) return 1;
+  return 0;
+}
+
+static void sk_partial_push(sk_partial_lists_t* partial, slot_t slot,
+                            unsigned bucket, sk_seg_t* seg) {
+  sk_seg_t* head = partial->buckets[slot][bucket];
   seg->prev = NULL;
   seg->next = head;
   if (head != NULL) head->prev = seg;
-  partial[slot] = seg;
-  seg->in_partial = 1;
+  partial->buckets[slot][bucket] = seg;
+  seg->in_partial = (uint16_t)(bucket + 1);
 }
 
-static void sk_partial_unlink(sk_seg_t** partial, slot_t slot, sk_seg_t* seg) {
+static void sk_partial_unlink(sk_partial_lists_t* partial, slot_t slot,
+                              sk_seg_t* seg) {
   if (!seg->in_partial) return;
+  unsigned bucket = (unsigned)(seg->in_partial - 1);
   if (seg->prev != NULL) {
     seg->prev->next = seg->next;
   } else {
-    partial[slot] = seg->next;
+    partial->buckets[slot][bucket] = seg->next;
   }
   if (seg->next != NULL) {
     seg->next->prev = seg->prev;
@@ -1392,7 +1413,7 @@ static void* sk_pool_bump_segs(char** head_ptr, char** end_ptr,
   return res;
 }
 
-static void* sk_pool_alloc_in(sk_pool_t* pool, sk_seg_t** partial,
+static void* sk_pool_alloc_in(sk_pool_t* pool, sk_partial_lists_t* partial,
                               uint16_t seg_flags, char** head_ptr,
                               char** end_ptr, int (*grow_fn)(size_t),
                               size_t size, size_t* out_slot_size,
@@ -1402,7 +1423,13 @@ static void* sk_pool_alloc_in(sk_pool_t* pool, sk_seg_t** partial,
   if (out_slot_size != NULL) *out_slot_size = chunk_sz;
 
   if (chunk_sz <= SK_SEG_SMALL_MAX) {
-    sk_seg_t* seg = partial[slot];
+    sk_seg_t* seg = NULL;
+    for (int b = SK_PARTIAL_BUCKETS - 1; b >= 0; b--) {
+      if (partial->buckets[slot][b] != NULL) {
+        seg = partial->buckets[slot][b];
+        break;
+      }
+    }
     if (seg != NULL) {
       void* ptr;
       if (seg->free_list != NULL) {
@@ -1415,6 +1442,12 @@ static void* sk_pool_alloc_in(sk_pool_t* pool, sk_seg_t** partial,
       seg->live_count++;
       if (seg->free_list == NULL && seg->bump_off + chunk_sz > SK_SEG_SIZE) {
         sk_partial_unlink(partial, slot, seg);
+      } else {
+        unsigned nb = sk_seg_bucket(seg->live_count, seg->cap);
+        if ((uint16_t)(nb + 1) != seg->in_partial) {
+          sk_partial_unlink(partial, slot, seg);
+          sk_partial_push(partial, slot, nb, seg);
+        }
       }
       return ptr;
     }
@@ -1438,7 +1471,7 @@ static void* sk_pool_alloc_in(sk_pool_t* pool, sk_seg_t** partial,
     seg->prev = NULL;
     seg->next = NULL;
     if (seg->bump_off + chunk_sz <= SK_SEG_SIZE) {
-      sk_partial_push(partial, slot, seg);
+      sk_partial_push(partial, slot, sk_seg_bucket(1, seg->cap), seg);
     }
     return (char*)seg + SK_SEG_HDR_SIZE;
   }
@@ -1466,11 +1499,11 @@ static void* sk_pool_alloc_in(sk_pool_t* pool, sk_seg_t** partial,
 static void* sk_pool_alloc(sk_pool_t* pool, char** head_ptr, char** end_ptr,
                            int (*grow_fn)(size_t), size_t size,
                            size_t* out_slot_size, const char* oom_msg) {
-  return sk_pool_alloc_in(pool, pool->partial, 0, head_ptr, end_ptr, grow_fn,
+  return sk_pool_alloc_in(pool, &pool->partial, 0, head_ptr, end_ptr, grow_fn,
                           size, out_slot_size, oom_msg);
 }
 
-static void sk_pool_free_in(sk_pool_t* pool, sk_seg_t** partial,
+static void sk_pool_free_in(sk_pool_t* pool, sk_partial_lists_t* partial,
                             void* base_addr, int fd, void* chunk, size_t size,
                             size_t* out_slot_size) {
   slot_t slot = sk_slot_of_size(size);
@@ -1479,13 +1512,12 @@ static void sk_pool_free_in(sk_pool_t* pool, sk_seg_t** partial,
 
   if (chunk_sz <= SK_SEG_SMALL_MAX) {
     sk_seg_t* seg = (sk_seg_t*)((uintptr_t)chunk & ~SK_SEG_MASK);
-    int was_full = !seg->in_partial;
     *(void**)chunk = seg->free_list;
     seg->free_list = chunk;
     seg->live_count--;
     if (seg->live_count == 0) {
       sk_partial_unlink(partial, slot, seg);
-      if (partial == pool->partial && pool->compact_unreclaimable_segs > 0) {
+      if (partial == &pool->partial && pool->compact_unreclaimable_segs > 0) {
         pool->compact_unreclaimable_segs--;
       }
       pool->punched_bytes +=
@@ -1494,8 +1526,14 @@ static void sk_pool_free_in(sk_pool_t* pool, sk_seg_t** partial,
       seg->prev = NULL;
       pool->free_segs = seg;
       pool->free_seg_count++;
-    } else if (was_full) {
-      sk_partial_push(partial, slot, seg);
+    } else {
+      unsigned nb = sk_seg_bucket(seg->live_count, seg->cap);
+      if (!seg->in_partial) {
+        sk_partial_push(partial, slot, nb, seg);
+      } else if ((uint16_t)(nb + 1) != seg->in_partial) {
+        sk_partial_unlink(partial, slot, seg);
+        sk_partial_push(partial, slot, nb, seg);
+      }
     }
     return;
   }
@@ -1518,7 +1556,7 @@ static void sk_pool_free_in(sk_pool_t* pool, sk_seg_t** partial,
 
 static void sk_pool_free(sk_pool_t* pool, void* base_addr, int fd, void* chunk,
                          size_t size, size_t* out_slot_size) {
-  sk_pool_free_in(pool, pool->partial, base_addr, fd, chunk, size,
+  sk_pool_free_in(pool, &pool->partial, base_addr, fd, chunk, size,
                   out_slot_size);
 }
 
@@ -1658,7 +1696,7 @@ static void* sk_palloc_str(size_t size) {
   if (binfo == NULL) return sk_palloc(size);
   size_t slot_sz = 0;
   void* ptr =
-      sk_pool_alloc_in(&binfo->pool, binfo->str_partial, SK_SEG_FLAG_STR_POOL,
+      sk_pool_alloc_in(&binfo->pool, &binfo->str_partial, SK_SEG_FLAG_STR_POOL,
                        &binfo->head, &binfo->end, sk_grow_blob_mapping, size,
                        &slot_sz, "Error: out of persistent blobs memory.\n");
   binfo->total_palloc_size += slot_sz;
@@ -1671,11 +1709,11 @@ void sk_pfree_size(void* chunk, size_t size) {
   if (sk_is_blob_ptr(chunk)) {
     slot_t slot = sk_slot_of_size(size);
     size_t chunk_sz = sk_size_of_slot(slot);
-    sk_seg_t** partial = binfo->pool.partial;
+    sk_partial_lists_t* partial = &binfo->pool.partial;
     if (chunk_sz <= SK_SEG_SMALL_MAX) {
       sk_seg_t* seg = (sk_seg_t*)((uintptr_t)chunk & ~SK_SEG_MASK);
       if ((seg->flags & SK_SEG_FLAG_STR_POOL) != 0) {
-        partial = binfo->str_partial;
+        partial = &binfo->str_partial;
       }
     }
     sk_pool_free_in(&binfo->pool, partial, blobs_base, sk_blobs_fd, chunk, size,
@@ -2130,19 +2168,22 @@ static void sk_pstats_walk_internal(void* root, const char* label,
 static pthread_mutex_t sk_pstats_mutex = PTHREAD_MUTEX_INITIALIZER;
 static __thread int sk_pstats_owner = 0;
 
-static void sk_partial_free_summary(sk_seg_t* const* partial,
+static void sk_partial_free_summary(const sk_partial_lists_t* partial,
                                     uint64_t* out_partial_free_bytes,
                                     uint64_t* out_partial_free_chunks) {
   uint64_t bytes = *out_partial_free_bytes;
   uint64_t chunks = *out_partial_free_chunks;
   for (size_t slot = 0; slot < SK_SMALL_SLOT_COUNT; slot++) {
     size_t sz = sk_size_of_slot(slot);
-    for (sk_seg_t* seg = partial[slot]; seg != NULL; seg = seg->next) {
-      void* cur = seg->free_list;
-      while (cur != NULL) {
-        chunks++;
-        bytes += sz;
-        cur = *(void**)cur;
+    for (unsigned b = 0; b < SK_PARTIAL_BUCKETS; b++) {
+      for (sk_seg_t* seg = partial->buckets[slot][b]; seg != NULL;
+           seg = seg->next) {
+        void* cur = seg->free_list;
+        while (cur != NULL) {
+          chunks++;
+          bytes += sz;
+          cur = *(void**)cur;
+        }
       }
     }
   }
@@ -2155,7 +2196,7 @@ static void sk_pool_free_summary(const sk_pool_t* pool,
                                  uint64_t* out_partial_free_chunks) {
   *out_partial_free_bytes = 0;
   *out_partial_free_chunks = 0;
-  sk_partial_free_summary(pool->partial, out_partial_free_bytes,
+  sk_partial_free_summary(&pool->partial, out_partial_free_bytes,
                           out_partial_free_chunks);
 }
 
@@ -2201,7 +2242,7 @@ void SKIP_palloc_stats_begin(void) {
   size_t b_str_tab_len = 0, b_str_tab_cap = 0, b_str_tab_bytes = 0;
   if (has_binfo) {
     sk_pool_free_summary(&binfo->pool, &bpartial_bytes, &bpartial_chunks);
-    sk_partial_free_summary(binfo->str_partial, &bpartial_bytes,
+    sk_partial_free_summary(&binfo->str_partial, &bpartial_bytes,
                             &bpartial_chunks);
     b_bumped = (uint64_t)(binfo->head - blobs_base);
     b_mapped = (uint64_t)(binfo->end - blobs_base);
@@ -2713,17 +2754,17 @@ static void* sk_compact_clone_graph(void* root) {
 static size_t sk_pool_reclaimable_segs(sk_pool_t* pool) {
   size_t reclaimable = 0;
   for (size_t s = 0; s < SK_SMALL_SLOT_COUNT; s++) {
-    sk_seg_t* seg = pool->partial[s];
-    if (seg == NULL) continue;
     size_t slot_sz = sk_size_of_slot(s);
     size_t cap_per_seg = (SK_SEG_SIZE - SK_SEG_HDR_SIZE) / slot_sz;
     if (cap_per_seg == 0) continue;
     size_t seg_count = 0;
     size_t live_objs = 0;
-    while (seg != NULL) {
-      seg_count++;
-      live_objs += (size_t)seg->live_count;
-      seg = seg->next;
+    for (unsigned b = 0; b < SK_PARTIAL_BUCKETS; b++) {
+      for (sk_seg_t* seg = pool->partial.buckets[s][b]; seg != NULL;
+           seg = seg->next) {
+        seg_count++;
+        live_objs += (size_t)seg->live_count;
+      }
     }
     if (seg_count > 1) {
       size_t min_segs = (live_objs + cap_per_seg - 1) / cap_per_seg;
@@ -2775,26 +2816,28 @@ static size_t sk_detach_partial_segs(sk_pool_t* pool, sk_seg_t*** out_list) {
     exit(ERROR_OUT_OF_MEMORY);
   }
   for (size_t s = 0; s < SK_SMALL_SLOT_COUNT; s++) {
-    sk_seg_t* seg = pool->partial[s];
-    pool->partial[s] = NULL;
-    while (seg != NULL) {
-      sk_seg_t* next = seg->next;
-      seg->prev = NULL;
-      seg->next = NULL;
-      seg->in_partial = 0;
-      if (len == cap) {
-        cap *= 2;
-        sk_seg_t** nl = (sk_seg_t**)realloc(list, cap * sizeof(sk_seg_t*));
-        if (nl == NULL) {
-          free(list);
-          fprintf(stderr,
-                  "Error: out of memory growing compaction segment list\n");
-          exit(ERROR_OUT_OF_MEMORY);
+    for (unsigned b = 0; b < SK_PARTIAL_BUCKETS; b++) {
+      sk_seg_t* seg = pool->partial.buckets[s][b];
+      pool->partial.buckets[s][b] = NULL;
+      while (seg != NULL) {
+        sk_seg_t* next = seg->next;
+        seg->prev = NULL;
+        seg->next = NULL;
+        seg->in_partial = 0;
+        if (len == cap) {
+          cap *= 2;
+          sk_seg_t** nl = (sk_seg_t**)realloc(list, cap * sizeof(sk_seg_t*));
+          if (nl == NULL) {
+            free(list);
+            fprintf(stderr,
+                    "Error: out of memory growing compaction segment list\n");
+            exit(ERROR_OUT_OF_MEMORY);
+          }
+          list = nl;
         }
-        list = nl;
+        list[len++] = seg;
+        seg = next;
       }
-      list[len++] = seg;
-      seg = next;
     }
   }
   *out_list = list;
@@ -2808,7 +2851,8 @@ static void sk_reattach_surviving_partials(sk_pool_t* pool, sk_seg_t** list,
     if (seg->live_count > 0 && !seg->in_partial) {
       size_t chunk_sz = sk_size_of_slot(seg->slot);
       if (seg->free_list != NULL || seg->bump_off + chunk_sz <= SK_SEG_SIZE) {
-        sk_partial_push(pool->partial, seg->slot, seg);
+        sk_partial_push(&pool->partial, seg->slot,
+                        sk_seg_bucket(seg->live_count, seg->cap), seg);
       }
     }
   }

@@ -1023,6 +1023,110 @@ static void test_reopen_unreclaimable_pinned_objects_baseline(void) {
   rmdir(dir);
 }
 
+// Fill-ratio partial buckets prefer fuller segments so sparse segments stop
+// receiving new allocations and naturally drain to FALLOC_FL_PUNCH_HOLE under
+// churn with zero compaction.
+static void test_partial_fill_buckets_drain_sparse_segments(void) {
+  char dir[] = "/tmp/skip-partial-drain-XXXXXX";
+  assert(mkdtemp(dir) != NULL);
+  char path[256];
+  char bpath[256];
+#ifdef __APPLE__
+  char lpath[256];
+#endif
+  snprintf(path, sizeof(path), "%s/state.db", dir);
+  snprintf(bpath, sizeof(bpath), "%s/state.db.blobs", dir);
+#ifdef __APPLE__
+  snprintf(lpath, sizeof(lpath), "%s/state.db.lock", dir);
+#endif
+
+  sk_create_mapping(path, 64 * 1024 * 1024);
+#ifdef __APPLE__
+  sk_global_lock_open(path);
+#endif
+  sk_global_lock();
+
+  const size_t CHUNK_SZ = 64;
+  const size_t PER_SEG = (SK_SEG_SIZE - SK_SEG_HDR_SIZE) / CHUNK_SZ;
+  const size_t N_SEGS = 20;
+  const size_t TOTAL = N_SEGS * PER_SEG;
+  void** chunks = (void**)malloc(TOTAL * sizeof(void*));
+  assert(chunks != NULL);
+  for (size_t i = 0; i < TOTAL; i++) {
+    chunks[i] = sk_palloc(CHUNK_SZ);
+  }
+
+  sk_seg_t* seg19 = (sk_seg_t*)((uintptr_t)chunks[19 * PER_SEG] & ~SK_SEG_MASK);
+
+  // Free 5% of segment 19 FIRST (95% full -> bucket 3), THEN free 90% of
+  // segments 0..18 (10% full -> bucket 0). Under the old LIFO partial list,
+  // sparse segment 18 would sit at the head and absorb new allocations!
+  size_t free19 = PER_SEG / 20;  // ~51 slots
+  for (size_t k = 0; k < free19; k++) {
+    sk_pfree_size(chunks[19 * PER_SEG + k], CHUNK_SZ);
+    chunks[19 * PER_SEG + k] = NULL;
+  }
+  size_t sparse_keep = PER_SEG / 10;  // ~102 surviving slots per sparse seg
+  for (size_t s = 0; s < N_SEGS - 1; s++) {
+    for (size_t k = sparse_keep; k < PER_SEG; k++) {
+      sk_pfree_size(chunks[s * PER_SEG + k], CHUNK_SZ);
+      chunks[s * PER_SEG + k] = NULL;
+    }
+  }
+  assert(seg19->in_partial == SK_PARTIAL_BUCKETS);  // bucket 3 (>= 75% full)
+  sk_seg_t* seg18 = (sk_seg_t*)((uintptr_t)chunks[18 * PER_SEG] & ~SK_SEG_MASK);
+  assert(seg18->in_partial == 1);  // bucket 0 (< 25% full)
+
+  // Allocate 40 fresh chunks: every single one must land in fuller segment 19
+  // (bucket 3), leaving sparse segments 0..18 untouched.
+  void* fresh[40];
+  for (size_t i = 0; i < 40; i++) {
+    fresh[i] = sk_palloc(CHUNK_SZ);
+    sk_seg_t* s = (sk_seg_t*)((uintptr_t)fresh[i] & ~SK_SEG_MASK);
+    assert(s == seg19);
+  }
+
+  // Churn segment 19 (staying in bucket 3) while draining the remaining 10%
+  // of sparse segments 0..17: sparse segments must empty and punch holes with
+  // zero compaction calls.
+  uint64_t punched_before = ginfo->pool.punched_bytes;
+  for (size_t s = 0; s < N_SEGS - 2; s++) {
+    // Interleave a fresh alloc/free cycle on the hot segment.
+    sk_pfree_size(fresh[s % 40], CHUNK_SZ);
+    fresh[s % 40] = sk_palloc(CHUNK_SZ);
+    assert((sk_seg_t*)((uintptr_t)fresh[s % 40] & ~SK_SEG_MASK) == seg19);
+    // Drain the remaining old objects from sparse segment `s`.
+    for (size_t k = 0; k < sparse_keep; k++) {
+      sk_pfree_size(chunks[s * PER_SEG + k], CHUNK_SZ);
+      chunks[s * PER_SEG + k] = NULL;
+    }
+  }
+  assert(ginfo->pool.free_seg_count >= N_SEGS - 2);
+  assert(ginfo->pool.punched_bytes >=
+         punched_before +
+             (N_SEGS - 2) * (uint64_t)(SK_SEG_SIZE - sk_os_page_size()));
+
+  // Clean up remaining live chunks and verify zero leaks.
+  for (size_t i = 0; i < 40; i++) {
+    sk_pfree_size(fresh[i], CHUNK_SZ);
+  }
+  for (size_t i = 0; i < TOTAL; i++) {
+    if (chunks[i] != NULL) {
+      sk_pfree_size(chunks[i], CHUNK_SZ);
+    }
+  }
+  free(chunks);
+  assert(SKIP_get_persistent_live_bytes() == 0);
+  sk_global_unlock();
+
+  unlink(path);
+  unlink(bpath);
+#ifdef __APPLE__
+  unlink(lpath);
+#endif
+  rmdir(dir);
+}
+
 // Throughput & dedup-ratio regression check for 40,000 immutable noscan leaves
 // (20,000 unique, 20,000 duplicates) with sync=0.
 static void test_compaction_dedup_throughput(void) {
@@ -1098,6 +1202,7 @@ int main(void) {
   test_noscan_dedup_edge_cases();
   test_str_pool_isolation_from_noscan_blobs();
   test_reopen_unreclaimable_pinned_objects_baseline();
+  test_partial_fill_buckets_drain_sparse_segments();
   test_compaction_dedup_throughput();
   printf("persistent compact and canonical blake3: OK\n");
   return 0;
