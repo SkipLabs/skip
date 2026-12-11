@@ -510,24 +510,46 @@ base class Signal {
   }
 }
 
-mutable class Process(pid: Int) {
+mutable class Process(
+  pid: Int,
+  private mutable cachedStatus: ?WExitStatus = None(),
+) {
   mutable fun kill(sig: Signal = SIGKILL()): void {
-    kill(this.pid, sig.osCode().default(sig.code()))
+    sig.osCode() match {
+    | Some(osSig) -> kill(this.pid, osSig)
+    | None() -> invariant_violation(`Signal ${sig} is unsupported on this OS`)
+    }
   }
 
   mutable fun tryKill(sig: Signal = SIGKILL()): Result<void, IO.Error> {
-    tryKill(this.pid, sig.osCode().default(sig.code()))
+    sig.osCode() match {
+    | Some(osSig) -> tryKill(this.pid, osSig)
+    | None() -> tryKill(this.pid, -1)
+    }
   }
 
   mutable fun poll(): ?WExitStatus {
-    waitpid(this.pid, /* nohang = */ true) match {
-    | -1 -> None()
-    | stat_loc -> Some(WExitStatus::create(stat_loc))
+    this.cachedStatus match {
+    | Some(status) -> Some(status)
+    | None() ->
+      waitpid(this.pid, /* nohang = */ true) match {
+      | -1 -> None()
+      | stat_loc ->
+        status = WExitStatus::create(stat_loc);
+        this.!cachedStatus = Some(status);
+        Some(status)
+      }
     }
   }
 
   mutable fun wait(): WExitStatus {
-    WExitStatus::create(waitpid(this.pid))
+    this.cachedStatus match {
+    | Some(status) -> status
+    | None() ->
+      status = WExitStatus::create(waitpid(this.pid));
+      this.!cachedStatus = Some(status);
+      status
+    }
   }
 }
 

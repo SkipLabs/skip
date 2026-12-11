@@ -36,14 +36,68 @@ fun testGetpidAndProcessExists(): void {
   T.expectTrue(Posix.processExists(pid));
   T.expectTrue(Posix.tryKill(pid, 0).isSuccess());
 
-  // Non-positive or already-exited PID should not exist.
+  // Non-positive, out-of-32-bit-range, or already-exited PID should not exist.
   T.expectFalse(Posix.processExists(0));
   T.expectFalse(Posix.processExists(-1));
+  T.expectFalse(Posix.processExists(4294967296)); // 0x100000000 -> must not truncate to 0
+  T.expectFalse(Posix.processExists(8589934591)); // 0x1FFFFFFFF -> must not truncate to -1
+  T.expectTrue(Posix.tryKill(4294967296, 0).isFailure());
+  T.expectTrue(Posix.tryKill(8589934591, 0).isFailure());
+  T.expectTrue(Posix.tryKill(pid, 4294967296).isFailure());
   child = Posix.Popen::create{args => Array["true"]}.fromSuccess();
   childPid = child.process.pid;
   _ = child.wait();
   T.expectFalse(Posix.processExists(childPid));
   T.expectTrue(Posix.tryKill(childPid, 0).isFailure());
+}
+
+@test
+fun testWaitpidSurvivesWatchedSignalAndPollClearsReventsOnEintr(): void {
+  sig = Posix.SIGUSR1();
+  osSig = sig.osCode().fromSome();
+  T.expectTrue(Posix.watchSignal(sig).isSuccess());
+
+  // Unwatching SIGKILL fails without crashing.
+  T.expectTrue(Posix.unwatchSignal(Posix.SIGKILL()).isFailure());
+
+  // Child sends SIGUSR1 to parent while parent is blocked in waitpid().
+  parentPid = Posix.getpid();
+  child = Posix.Popen::spawn{
+    args => Array[
+      "sh",
+      "-c",
+      `sleep 0.05; kill -${osSig} ${parentPid}; sleep 0.05; exit 3`,
+    ],
+  }.fromSuccess();
+  status = child.wait();
+  T.expectEq(status.exitcode(), 3);
+  T.expectTrue(Posix.takeSignal(sig));
+  // Calling poll() or wait() again after reaping returns the cached status.
+  T.expectEq(child.poll().fromSome().exitcode(), 3);
+  T.expectEq(child.wait().exitcode(), 3);
+
+  // Stale revents must be cleared when finite poll() returns 0 due to EINTR.
+  p = Posix.pipe();
+  pollfds = Array::mcreateFromItems(Array[Posix.Pollfd::create(p.output)]);
+  msg = "a".bytes();
+  _ = Posix.write(p.input, msg.ptr(), msg.size());
+  T.expectEq(Posix.poll(pollfds, 200), 1);
+  T.expectTrue(pollfds[0].pollin());
+  // Drain pipe so the next poll blocks until interrupted by SIGUSR1.
+  drain = Array::mfill(1, UInt8::truncate(0));
+  _ = Posix.read(p.output, drain.mbytes().mptr(), 1);
+  signaler = Posix.Popen::spawn{
+    args => Array["sh", "-c", `sleep 0.05; kill -${osSig} ${parentPid}`],
+  }.fromSuccess();
+  rv = Posix.poll(pollfds, 1000);
+  _ = signaler.wait();
+  T.expectEq(rv, 0);
+  T.expectFalse(pollfds[0].pollin());
+  T.expectTrue(Posix.takeSignal(sig));
+
+  Posix.close(p.output);
+  Posix.close(p.input);
+  T.expectTrue(Posix.unwatchSignal(sig).isSuccess());
 }
 
 @test
