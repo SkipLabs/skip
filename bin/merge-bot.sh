@@ -457,9 +457,18 @@ def ci_state:
   else "green" end;
 def needs_rebase:
   (.mergeStateStatus | IN("BEHIND", "DIRTY", "UNKNOWN")) or (.mergeable == "CONFLICTING");
+def wall_rollup:
+  # Exclude SKIPPED/NEUTRAL CheckRuns (e.g. docker-publish-on-label `dispatch`
+  # fired minutes/hours later when adding the `merge-queue` label) so they do
+  # not inflate pipeline_wall with label-delay wall time.
+  [ rollup[]? | select(
+      (.__typename != "CheckRun")
+      or ((.conclusion // "") | IN("SKIPPED", "NEUTRAL") | not)
+    ) ];
 def pipeline_wall:
-  ([rollup[]? | (.startedAt // .createdAt // empty)] as $s |
-   [rollup[]? | (.completedAt // .createdAt // .startedAt // empty)] as $e |
+  (wall_rollup as $r |
+   [$r[] | (.startedAt // .createdAt // empty)] as $s |
+   [$r[] | (.completedAt // .createdAt // .startedAt // empty)] as $e |
    if (($s | length) > 0 and ($e | length) > 0)
    then (($e | max | fromdateiso8601) - ($s | min | fromdateiso8601))
    else null end);
@@ -4073,6 +4082,8 @@ cmd_selftest() {
         )"
     check "est: multi-StatusContext CircleCI wall time (startedAt span)" \
         "104" "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"__typename":"StatusContext","context":"ci/circleci: ci/all-checks","state":"SUCCESS","startedAt":"2026-12-10T10:01:44Z"}],"files":[{"path":"bin/merge-bot.sh"}]}')"
+    check "est: ignores SKIPPED CheckRun fired later on label (e.g. docker-publish dispatch)" \
+        "112" "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-11T11:11:05Z"},{"__typename":"StatusContext","context":"ci/circleci: ci/all-checks","state":"SUCCESS","startedAt":"2026-12-11T11:12:57Z"},{"__typename":"CheckRun","name":"dispatch","conclusion":"SKIPPED","startedAt":"2026-12-11T11:35:10Z","completedAt":"2026-12-11T11:35:09Z"}],"files":[{"path":"bin/merge-bot.sh"}]}')"
 
     local scan
     scan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx")
