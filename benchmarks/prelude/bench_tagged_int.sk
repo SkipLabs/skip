@@ -1,0 +1,599 @@
+// Licensed under the MIT License.
+//
+// Microbenchmarks comparing @tagged_int 1-word immediate classes against
+// ordinary heap-boxed single-Int classes (PR #2103).
+//
+// Invoked as: bench_tagged_int <boxed|tagged> [--quick]
+
+fun emitMetric(
+  name: String,
+  value: Float,
+  unit: String,
+  better: String = "lower",
+  regPct: Float = 5.0,
+): void {
+  print_string(
+    `METRIC {"name":"${name}","value":${value},"unit":"${unit}","better":"${better}","regression_pct":${regPct}}`,
+  )
+}
+
+fun elapsedMs(t0: Int, t1: Int): Float {
+  (t1 - t0).toFloat() / 1000000.0
+}
+
+// ---------------------------------------------------------------------------
+// 1. Single-constructor hierarchy (63-bit immediate vs boxed heap object)
+//    Includes a second heap sibling so Array<*SingleBase> stays polymorphic.
+// ---------------------------------------------------------------------------
+
+base class BoxedSingleBase {
+  fun eval(): Int;
+}
+
+class BoxedSingle(v: Int) extends BoxedSingleBase {
+  fun eval(): Int {
+    this.v * 3 + 1
+  }
+}
+
+class BoxedSingleOther(a: Int, b: Int) extends BoxedSingleBase {
+  fun eval(): Int {
+    this.a + this.b
+  }
+}
+
+base class TaggedSingleBase {
+  fun eval(): Int;
+}
+
+@tagged_int
+class TaggedSingle(
+  v: Int,
+) extends TaggedSingleBase {
+  fun eval(): Int {
+    this.v * 3 + 1
+  }
+}
+
+class TaggedSingleOther(a: Int, b: Int) extends TaggedSingleBase {
+  fun eval(): Int {
+    this.a + this.b
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. 4-variant hierarchy (61-bit immediate with 2-bit subtag vs boxed objects)
+//    Includes a 5th heap sibling so the hierarchy mixes immediates & heap refs.
+// ---------------------------------------------------------------------------
+
+base class BoxedExpr uses Hashable, Equality {
+  fun eval(): Int;
+  fun hash(): Int {
+    this match {
+    | BoxedLit(v) -> Hashable.combine(1, v)
+    | BoxedVar(v) -> Hashable.combine(2, v)
+    | BoxedNeg(v) -> Hashable.combine(3, v)
+    | BoxedTag(v) -> Hashable.combine(4, v)
+    | BoxedPair(a, b) -> Hashable.combine(Hashable.combine(5, a), b)
+    }
+  }
+  fun ==(other: BoxedExpr): Bool {
+    this match {
+    | BoxedLit(a) ->
+      other match {
+      | BoxedLit(b) -> a == b
+      | _ -> false
+      }
+    | BoxedVar(a) ->
+      other match {
+      | BoxedVar(b) -> a == b
+      | _ -> false
+      }
+    | BoxedNeg(a) ->
+      other match {
+      | BoxedNeg(b) -> a == b
+      | _ -> false
+      }
+    | BoxedTag(a) ->
+      other match {
+      | BoxedTag(b) -> a == b
+      | _ -> false
+      }
+    | BoxedPair(a1, a2) ->
+      other match {
+      | BoxedPair(b1, b2) -> a1 == b1 && a2 == b2
+      | _ -> false
+      }
+    }
+  }
+}
+
+class BoxedLit(v: Int) extends BoxedExpr {
+  fun eval(): Int {
+    this.v + 1
+  }
+}
+
+class BoxedVar(v: Int) extends BoxedExpr {
+  fun eval(): Int {
+    this.v * 2
+  }
+}
+
+class BoxedNeg(v: Int) extends BoxedExpr {
+  fun eval(): Int {
+    -this.v
+  }
+}
+
+class BoxedTag(v: Int) extends BoxedExpr {
+  fun eval(): Int {
+    this.v.xor(0x55aa)
+  }
+}
+
+class BoxedPair(a: Int, b: Int) extends BoxedExpr {
+  fun eval(): Int {
+    this.a + this.b
+  }
+}
+
+base class TaggedExpr uses Hashable, Equality {
+  fun eval(): Int;
+  fun hash(): Int {
+    this match {
+    | TaggedLit(v) -> Hashable.combine(1, v)
+    | TaggedVar(v) -> Hashable.combine(2, v)
+    | TaggedNeg(v) -> Hashable.combine(3, v)
+    | TaggedTag(v) -> Hashable.combine(4, v)
+    | TaggedPair(a, b) -> Hashable.combine(Hashable.combine(5, a), b)
+    }
+  }
+  fun ==(other: TaggedExpr): Bool {
+    this match {
+    | TaggedLit(a) ->
+      other match {
+      | TaggedLit(b) -> a == b
+      | _ -> false
+      }
+    | TaggedVar(a) ->
+      other match {
+      | TaggedVar(b) -> a == b
+      | _ -> false
+      }
+    | TaggedNeg(a) ->
+      other match {
+      | TaggedNeg(b) -> a == b
+      | _ -> false
+      }
+    | TaggedTag(a) ->
+      other match {
+      | TaggedTag(b) -> a == b
+      | _ -> false
+      }
+    | TaggedPair(a1, a2) ->
+      other match {
+      | TaggedPair(b1, b2) -> a1 == b1 && a2 == b2
+      | _ -> false
+      }
+    }
+  }
+}
+
+@tagged_int
+class TaggedLit(
+  v: Int,
+) extends TaggedExpr {
+  fun eval(): Int {
+    this.v + 1
+  }
+}
+
+@tagged_int
+class TaggedVar(
+  v: Int,
+) extends TaggedExpr {
+  fun eval(): Int {
+    this.v * 2
+  }
+}
+
+@tagged_int
+class TaggedNeg(
+  v: Int,
+) extends TaggedExpr {
+  fun eval(): Int {
+    -this.v
+  }
+}
+
+@tagged_int
+class TaggedTag(
+  v: Int,
+) extends TaggedExpr {
+  fun eval(): Int {
+    this.v.xor(0x55aa)
+  }
+}
+
+class TaggedPair(a: Int, b: Int) extends TaggedExpr {
+  fun eval(): Int {
+    this.a + this.b
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Boxed workload runner
+// ---------------------------------------------------------------------------
+
+@no_inline
+fun makeBoxedSingle(i: Int, last: Int): BoxedSingleBase {
+  if (i == last) BoxedSingleOther(i, 1) else BoxedSingle(i - 250000)
+}
+
+@no_inline
+fun makeBoxedExpr(i: Int, last: Int): BoxedExpr {
+  if (i == last) {
+    BoxedPair(i, 1)
+  } else {
+    v = i - 250000;
+    i.and(3) match {
+    | 0 -> BoxedLit(v)
+    | 1 -> BoxedVar(v)
+    | 2 -> BoxedNeg(v)
+    | _ -> BoxedTag(v)
+    }
+  }
+}
+
+@no_inline
+fun buildBoxedExprArray(n: Int, seed: Int): Array<BoxedExpr> {
+  last = n - 1;
+  Array::fillBy(n, i -> makeBoxedExpr(i + seed, last))
+}
+
+@no_inline
+fun runBoxed(quick: Bool, runtimeZero: Int): Int {
+  n = if (quick) 100000 else 500000;
+  reps = if (quick) 4 else 20;
+  randReps = if (quick) 1 else 6;
+  mapN = if (quick) 20000 else 100000;
+  eqReps = if (quick) 2 else 6;
+  regN = if (quick) 20000 else 100000;
+  regReps = if (quick) 2 else 5;
+  gcReps = if (quick) 2 else 5;
+  last = n - 1;
+
+  // 1. Single-constructor array allocation
+  t0 = Time.time_ns();
+  singleArr = Array::fillBy(n, i -> makeBoxedSingle(i, last));
+  t1 = Time.time_ns();
+
+  // 2. Single-constructor match + GetField
+  t2 = Time.time_ns();
+  acc = 0;
+  for (_ in Range(0, reps)) {
+    for (x in singleArr) {
+      !acc =
+        acc +
+        (x match {
+        | BoxedSingle(v) -> v * 3 + 1
+        | BoxedSingleOther(a, b) -> a + b
+        });
+    };
+  };
+  t3 = Time.time_ns();
+
+  // 3. Single-constructor virtual dispatch
+  t4 = Time.time_ns();
+  for (_ in Range(0, reps)) {
+    for (x in singleArr) {
+      !acc = acc + x.eval();
+    };
+  };
+  t5 = Time.time_ns();
+
+  // 4. 4-variant array allocation
+  t6 = Time.time_ns();
+  exprArr = buildBoxedExprArray(n, 0);
+  t7 = Time.time_ns();
+
+  // 5. 4-variant match + GetField (sequential)
+  t8 = Time.time_ns();
+  for (_ in Range(0, reps)) {
+    for (e in exprArr) {
+      !acc =
+        acc +
+        (e match {
+        | BoxedLit(v) -> v + 1
+        | BoxedVar(v) -> v * 2
+        | BoxedNeg(v) -> -v
+        | BoxedTag(v) -> v.xor(0x55aa)
+        | BoxedPair(a, b) -> a + b
+        });
+    };
+  };
+  t9 = Time.time_ns();
+
+  // 5b. 4-variant match + GetField (strided / non-linear pointer chase)
+  t9a = Time.time_ns();
+  for (r in Range(0, randReps)) {
+    idx = r;
+    for (_ in Range(0, n)) {
+      !idx = (idx + 7919) % n;
+      e = exprArr[idx];
+      !acc =
+        acc +
+        (e match {
+        | BoxedLit(v) -> v + 1
+        | BoxedVar(v) -> v * 2
+        | BoxedNeg(v) -> -v
+        | BoxedTag(v) -> v.xor(0x55aa)
+        | BoxedPair(a, b) -> a + b
+        });
+    };
+  };
+  t9b = Time.time_ns();
+
+  // 6. 4-variant virtual dispatch
+  t10 = Time.time_ns();
+  for (_ in Range(0, reps)) {
+    for (e in exprArr) {
+      !acc = acc + e.eval();
+    };
+  };
+  t11 = Time.time_ns();
+
+  // 7. UnorderedMap insert + lookup (exercises hash, ==, Option<Expr>)
+  t12 = Time.time_ns();
+  m = mutable UnorderedMap[];
+  mapLast = mapN - 1;
+  for (i in Range(0, mapN)) {
+    m.set(makeBoxedExpr(i, mapLast), i);
+  };
+  for (i in Range(0, mapN)) {
+    !acc = acc + m.maybeGet(makeBoxedExpr(i, mapLast)).default(0);
+    !acc = acc + m.maybeGet(makeBoxedExpr(i + mapN, -1)).default(0);
+  };
+  t13 = Time.time_ns();
+
+  // 8. Structural native_eq on two distinct identical N-element arrays
+  exprArr2 = buildBoxedExprArray(n, runtimeZero);
+  t14 = Time.time_ns();
+  for (_ in Range(0, eqReps)) {
+    if (native_eq(exprArr, exprArr2) == 0) {
+      !acc = acc + 1;
+    };
+  };
+  t15 = Time.time_ns();
+
+  // 9. SKStore.withRegionValue copy out of obstack region
+  t16 = Time.time_ns();
+  for (_ in Range(0, regReps)) {
+    copied = SKStore.withRegionValue(() ~> buildBoxedExprArray(regN, 0));
+    !acc = acc + copied[0].eval() + copied[regN - 1].eval();
+  };
+  t17 = Time.time_ns();
+
+  // 10. Forced localGC() while holding 1.5M elements live
+  t18 = Time.time_ns();
+  for (_ in Range(0, gcReps)) {
+    localGC();
+  };
+  t19 = Time.time_ns();
+
+  // Keep arrays live through localGC().
+  !acc = acc + singleArr[0].eval() + exprArr[0].eval() + exprArr2[n - 1].eval();
+
+  emitMetric("single_alloc_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("single_match_ms", elapsedMs(t2, t3), "ms");
+  emitMetric("single_vcall_ms", elapsedMs(t4, t5), "ms");
+  emitMetric("multi_alloc_ms", elapsedMs(t6, t7), "ms");
+  emitMetric("multi_match_ms", elapsedMs(t8, t9), "ms");
+  emitMetric("multi_random_match_ms", elapsedMs(t9a, t9b), "ms");
+  emitMetric("multi_vcall_ms", elapsedMs(t10, t11), "ms");
+  emitMetric("multi_map_ms", elapsedMs(t12, t13), "ms");
+  emitMetric("native_eq_ms", elapsedMs(t14, t15), "ms");
+  emitMetric("region_copy_ms", elapsedMs(t16, t17), "ms");
+  emitMetric("gc_pause_ms", elapsedMs(t18, t19), "ms");
+  acc
+}
+
+// ---------------------------------------------------------------------------
+// Tagged (@tagged_int) workload runner
+// ---------------------------------------------------------------------------
+
+@no_inline
+fun makeTaggedSingle(i: Int, last: Int): TaggedSingleBase {
+  if (i == last) TaggedSingleOther(i, 1) else TaggedSingle(i - 250000)
+}
+
+@no_inline
+fun makeTaggedExpr(i: Int, last: Int): TaggedExpr {
+  if (i == last) {
+    TaggedPair(i, 1)
+  } else {
+    v = i - 250000;
+    i.and(3) match {
+    | 0 -> TaggedLit(v)
+    | 1 -> TaggedVar(v)
+    | 2 -> TaggedNeg(v)
+    | _ -> TaggedTag(v)
+    }
+  }
+}
+
+@no_inline
+fun buildTaggedExprArray(n: Int, seed: Int): Array<TaggedExpr> {
+  last = n - 1;
+  Array::fillBy(n, i -> makeTaggedExpr(i + seed, last))
+}
+
+@no_inline
+fun runTagged(quick: Bool, runtimeZero: Int): Int {
+  n = if (quick) 100000 else 500000;
+  reps = if (quick) 4 else 20;
+  randReps = if (quick) 1 else 6;
+  mapN = if (quick) 20000 else 100000;
+  eqReps = if (quick) 2 else 6;
+  regN = if (quick) 20000 else 100000;
+  regReps = if (quick) 2 else 5;
+  gcReps = if (quick) 2 else 5;
+  last = n - 1;
+
+  // 1. Single-constructor array allocation
+  t0 = Time.time_ns();
+  singleArr = Array::fillBy(n, i -> makeTaggedSingle(i, last));
+  t1 = Time.time_ns();
+
+  // 2. Single-constructor match + GetField
+  t2 = Time.time_ns();
+  acc = 0;
+  for (_ in Range(0, reps)) {
+    for (x in singleArr) {
+      !acc =
+        acc +
+        (x match {
+        | TaggedSingle(v) -> v * 3 + 1
+        | TaggedSingleOther(a, b) -> a + b
+        });
+    };
+  };
+  t3 = Time.time_ns();
+
+  // 3. Single-constructor virtual dispatch
+  t4 = Time.time_ns();
+  for (_ in Range(0, reps)) {
+    for (x in singleArr) {
+      !acc = acc + x.eval();
+    };
+  };
+  t5 = Time.time_ns();
+
+  // 4. 4-variant array allocation
+  t6 = Time.time_ns();
+  exprArr = buildTaggedExprArray(n, 0);
+  t7 = Time.time_ns();
+
+  // 5. 4-variant match + GetField (sequential)
+  t8 = Time.time_ns();
+  for (_ in Range(0, reps)) {
+    for (e in exprArr) {
+      !acc =
+        acc +
+        (e match {
+        | TaggedLit(v) -> v + 1
+        | TaggedVar(v) -> v * 2
+        | TaggedNeg(v) -> -v
+        | TaggedTag(v) -> v.xor(0x55aa)
+        | TaggedPair(a, b) -> a + b
+        });
+    };
+  };
+  t9 = Time.time_ns();
+
+  // 5b. 4-variant match + GetField (strided / non-linear pointer chase)
+  t9a = Time.time_ns();
+  for (r in Range(0, randReps)) {
+    idx = r;
+    for (_ in Range(0, n)) {
+      !idx = (idx + 7919) % n;
+      e = exprArr[idx];
+      !acc =
+        acc +
+        (e match {
+        | TaggedLit(v) -> v + 1
+        | TaggedVar(v) -> v * 2
+        | TaggedNeg(v) -> -v
+        | TaggedTag(v) -> v.xor(0x55aa)
+        | TaggedPair(a, b) -> a + b
+        });
+    };
+  };
+  t9b = Time.time_ns();
+
+  // 6. 4-variant virtual dispatch
+  t10 = Time.time_ns();
+  for (_ in Range(0, reps)) {
+    for (e in exprArr) {
+      !acc = acc + e.eval();
+    };
+  };
+  t11 = Time.time_ns();
+
+  // 7. UnorderedMap insert + lookup (exercises hash, ==, Option<Expr>)
+  t12 = Time.time_ns();
+  m = mutable UnorderedMap[];
+  mapLast = mapN - 1;
+  for (i in Range(0, mapN)) {
+    m.set(makeTaggedExpr(i, mapLast), i);
+  };
+  for (i in Range(0, mapN)) {
+    !acc = acc + m.maybeGet(makeTaggedExpr(i, mapLast)).default(0);
+    !acc = acc + m.maybeGet(makeTaggedExpr(i + mapN, -1)).default(0);
+  };
+  t13 = Time.time_ns();
+
+  // 8. Structural native_eq on two distinct identical N-element arrays
+  exprArr2 = buildTaggedExprArray(n, runtimeZero);
+  t14 = Time.time_ns();
+  for (_ in Range(0, eqReps)) {
+    if (native_eq(exprArr, exprArr2) == 0) {
+      !acc = acc + 1;
+    };
+  };
+  t15 = Time.time_ns();
+
+  // 9. SKStore.withRegionValue copy out of obstack region
+  t16 = Time.time_ns();
+  for (_ in Range(0, regReps)) {
+    copied = SKStore.withRegionValue(() ~> buildTaggedExprArray(regN, 0));
+    !acc = acc + copied[0].eval() + copied[regN - 1].eval();
+  };
+  t17 = Time.time_ns();
+
+  // 10. Forced localGC() while holding 1.5M elements live
+  t18 = Time.time_ns();
+  for (_ in Range(0, gcReps)) {
+    localGC();
+  };
+  t19 = Time.time_ns();
+
+  // Keep arrays live through localGC().
+  !acc = acc + singleArr[0].eval() + exprArr[0].eval() + exprArr2[n - 1].eval();
+
+  emitMetric("single_alloc_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("single_match_ms", elapsedMs(t2, t3), "ms");
+  emitMetric("single_vcall_ms", elapsedMs(t4, t5), "ms");
+  emitMetric("multi_alloc_ms", elapsedMs(t6, t7), "ms");
+  emitMetric("multi_match_ms", elapsedMs(t8, t9), "ms");
+  emitMetric("multi_random_match_ms", elapsedMs(t9a, t9b), "ms");
+  emitMetric("multi_vcall_ms", elapsedMs(t10, t11), "ms");
+  emitMetric("multi_map_ms", elapsedMs(t12, t13), "ms");
+  emitMetric("native_eq_ms", elapsedMs(t14, t15), "ms");
+  emitMetric("region_copy_ms", elapsedMs(t16, t17), "ms");
+  emitMetric("gc_pause_ms", elapsedMs(t18, t19), "ms");
+  acc
+}
+
+fun main(): void {
+  args = Environ.args().collect(Array);
+  if (args.size() < 2) {
+    print_error("Usage: bench_tagged_int <boxed|tagged> [--quick]");
+    skipExit(1)
+  };
+  mode = args[1];
+  quick = args.size() >= 3 && args[2] == "--quick";
+  runtimeZero = if (args.size() > 99) 1 else 0;
+
+  sink = mode match {
+  | "boxed" -> runBoxed(quick, runtimeZero)
+  | "tagged" -> runTagged(quick, runtimeZero)
+  | _ ->
+    print_error(`Unknown mode: ${mode}`);
+    skipExit(1)
+  };
+  if (sink == Int::min) {
+    print_error("sink");
+  }
+}

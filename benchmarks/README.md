@@ -117,6 +117,7 @@ Every benchmark carries its PR numbers (`./benchmarks/run.py list --pr <N>`).
 | #2096 | C runtime graph walkers (`copy`/`intern`/`free`/`native_eq`/`hash`) & SKStore env caching | `--suite runtime-graph`, `runtime-obstack/copy-*`, `skstore/lazy-update-churn` | `ns/op`, `time_us` (diamond DAG O(N)), `update_churn_ms` |
 | #2099 | `SKIP64` obstack warm page pool, inline alloc & string fast paths | `runtime-obstack/page-churn`, `runtime-obstack/alloc-small-*`, `prelude/string-*` | `us_per_cycle`, `ns_per_op`, `time_ms` |
 | #2101 | Reactive codegen optimizations (uninit arrays, alloc coalescing, `--mcpu`) | `prelude/array-fill-uninit`, `compiler/skc-vtable-and-ir-metrics` | `time_ms`, `peak_rss_mb`, `ir_mb` |
+| #2103 | `@tagged_int` 1-word tagged immediate classes (63-bit single & 61-bit 4-variant) | `prelude/tagged-int` | `{boxed,tagged}_{single,multi}_{alloc,match,vcall}_ms`, `multi_map_ms`, `native_eq_ms`, `region_copy_ms`, `gc_pause_ms`, `peak_rss_mb` |
 
 ## Adding a new benchmark
 

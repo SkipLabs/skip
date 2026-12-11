@@ -281,3 +281,92 @@ register(
         tags=["skip", "skjson"],
     )
 )
+
+
+# @tagged_int immediate vs boxed single-Int classes (PR #2103)
+def _prep_tagged_int(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
+    return build_skip_bench_binary(
+        cfg,
+        tc,
+        BENCH_ROOT / "prelude" / "bench_tagged_int.sk",
+        "bench_tagged_int",
+        tag=tag,
+    )
+
+
+def _run_tagged_int(
+    bin_path: Path, cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    out: Dict[str, MetricResult] = {}
+    for mode in ("boxed", "tagged"):
+        cmd = [str(bin_path), mode]
+        if cfg.quick:
+            cmd.append("--quick")
+        res = run_timed_subprocess(cmd, capture_gc_stats=True)
+        parsed = parse_json_metrics(res["stdout"])
+        for k, v in parsed.items():
+            out[f"{mode}_{k}"] = v
+        if res["peak_rss_mb"] is not None:
+            out[f"{mode}_peak_rss_mb"] = MetricResult.single(
+                res["peak_rss_mb"], "MB", better="lower", regression_pct=5.0
+            )
+        gc = res["gc_stats"]
+        if "gc_peak_live_mb" in gc:
+            out[f"{mode}_gc_peak_live_mb"] = MetricResult.single(
+                gc["gc_peak_live_mb"], "MB", better="lower", regression_pct=5.0
+            )
+        if "gc_evac_objs" in gc:
+            out[f"{mode}_gc_evac_objs"] = MetricResult.single(
+                gc["gc_evac_objs"], "objs", better="lower", regression_pct=5.0
+            )
+    return out
+
+
+register(
+    BenchmarkDef(
+        id="prelude/tagged-int",
+        suite="prelude",
+        description="@tagged_int 1-word immediates (63-bit single & 61-bit 4-variant) vs boxed single-Int classes",
+        source_paths=[
+            "skiplang/compiler/src/reactive/Layout.sk",
+            "skiplang/compiler/src/reactive/Emit.sk",
+            "skiplang/compiler/src/reactive/Types.sk",
+            "skiplang/compiler/src/specialize.sk",
+            "skiplang/compiler/src/skipNaming.sk",
+            "skiplang/prelude/runtime/runtime.h",
+            "skiplang/prelude/runtime/gc_heap.c",
+            "skiplang/prelude/runtime/native_eq.c",
+            "skiplang/prelude/runtime/copy.c",
+        ],
+        prs=[2103],
+        metrics_desc=[
+            "boxed_single_alloc_ms",
+            "tagged_single_alloc_ms",
+            "boxed_single_match_ms",
+            "tagged_single_match_ms",
+            "boxed_single_vcall_ms",
+            "tagged_single_vcall_ms",
+            "boxed_multi_alloc_ms",
+            "tagged_multi_alloc_ms",
+            "boxed_multi_match_ms",
+            "tagged_multi_match_ms",
+            "boxed_multi_random_match_ms",
+            "tagged_multi_random_match_ms",
+            "boxed_multi_vcall_ms",
+            "tagged_multi_vcall_ms",
+            "boxed_multi_map_ms",
+            "tagged_multi_map_ms",
+            "boxed_native_eq_ms",
+            "tagged_native_eq_ms",
+            "boxed_region_copy_ms",
+            "tagged_region_copy_ms",
+            "boxed_gc_pause_ms",
+            "tagged_gc_pause_ms",
+            "boxed_peak_rss_mb",
+            "tagged_peak_rss_mb",
+        ],
+        prepare_fn=_prep_tagged_int,
+        run_once_fn=_run_tagged_int,
+        tags=["skip", "prelude", "tagged-int"],
+    )
+)
