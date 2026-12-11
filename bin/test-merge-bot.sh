@@ -973,6 +973,78 @@ FAKENH
     h_rc=0; tui_dispatch_key "ESC" || h_rc=$?
     check "tui_dispatch_key ESC: closes Dependabot overlay" "0/3" "$UI_DEPENDABOT/$h_rc"
     UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
+
+    # remote CAS leader lease: acquire, standby, renew, release, crash takeover, fencing, clock-skew guard
+    local rl_dir rl_rc rl_oid_a1 rl_oid_a2 rl_oid_b saved_rl_clone saved_rl_sd saved_rl_id saved_rl_user saved_rl_host saved_rl_ttl saved_rl_run
+    rl_dir=$(mktemp -d)
+    git -C "$rl_dir" init -q --bare bare.git
+    git -C "$rl_dir" clone -q bare.git clone-a 2>/dev/null
+    git -C "$rl_dir" clone -q bare.git clone-b 2>/dev/null
+    saved_rl_clone=$CLONE saved_rl_sd=$STATE_DIR saved_rl_id=$INSTANCE_ID saved_rl_user=$LEASE_USER saved_rl_host=$LEASE_HOST saved_rl_ttl=$LEASE_TTL saved_rl_run=${IN_HEADLESS_RUN:-0}
+    mkdir -p "$rl_dir/state-a" "$rl_dir/state-b"
+
+    # Bot A acquires empty remote lease
+    CLONE="$rl_dir/clone-a" STATE_DIR="$rl_dir/state-a" INSTANCE_ID="alice@mac-a:1" LEASE_USER="alice" LEASE_HOST="mac-a" LEASE_TTL=180 LEASE_SEEN_OID="" LEASE_SEEN_AT=0 LEASE_LAST_CHANGED_AT=0
+    rl_rc=0; remote_lease_try_acquire "rebasing PR #1" || rl_rc=$?
+    rl_oid_a1=$(cat "$rl_dir/state-a/remote-lease-oid" 2>/dev/null || true)
+    check "remote-lease: Bot A acquires empty lock atomically" "0/1" "$rl_rc/$([ -n "$rl_oid_a1" ] && echo 1 || echo 0)"
+
+    # Bot B tries while Bot A is active -> standby (rc=1) + peer JSON populated
+    CLONE="$rl_dir/clone-b" STATE_DIR="$rl_dir/state-b" INSTANCE_ID="bob@mac-b:2" LEASE_USER="bob" LEASE_HOST="mac-b" LEASE_TTL=180 LEASE_SEEN_OID="" LEASE_SEEN_AT=0 LEASE_LAST_CHANGED_AT=0
+    rl_rc=0; remote_lease_try_acquire "starting" || rl_rc=$?
+    check "remote-lease: Bot B enters standby while Bot A holds active lease" "1/alice/rebasing PR #1" \
+        "$rl_rc/$(jq -r '.user // ""' "$rl_dir/state-b/remote-lease-peer.json" 2>/dev/null)/$(jq -r '.action // ""' "$rl_dir/state-b/remote-lease-peer.json" 2>/dev/null)"
+
+    # Bot A renews -> OID advances; Bot A verify succeeds
+    CLONE="$rl_dir/clone-a" STATE_DIR="$rl_dir/state-a" INSTANCE_ID="alice@mac-a:1" LEASE_USER="alice" LEASE_HOST="mac-a" LEASE_TTL=180
+    rl_rc=0; remote_lease_renew "waiting for CI on PR #1" || rl_rc=$?
+    rl_oid_a2=$(cat "$rl_dir/state-a/remote-lease-oid" 2>/dev/null || true)
+    check "remote-lease: Bot A renew advances OID atomically" "0/1" "$rl_rc/$([ "$rl_oid_a2" != "$rl_oid_a1" ] && [ -n "$rl_oid_a2" ] && echo 1 || echo 0)"
+
+    # Bot B cannot delete Bot A's lock even with A's stale OID
+    CLONE="$rl_dir/clone-b" STATE_DIR="$rl_dir/state-b" INSTANCE_ID="bob@mac-b:2"
+    printf '%s\n' "$rl_oid_a1" >"$rl_dir/state-b/remote-lease-oid"
+    remote_lease_release
+    CLONE="$rl_dir/clone-a" STATE_DIR="$rl_dir/state-a"
+    rl_rc=0; remote_lease_verify || rl_rc=$?
+    check "remote-lease: stale release by Bot B cannot remove Bot A's lease" "0" "$rl_rc"
+
+    # Bot A releases cleanly -> Bot B immediately acquires
+    remote_lease_release
+    CLONE="$rl_dir/clone-b" STATE_DIR="$rl_dir/state-b" INSTANCE_ID="bob@mac-b:2" LEASE_USER="bob" LEASE_HOST="mac-b" LEASE_TTL=0 LEASE_SEEN_OID="" LEASE_SEEN_AT=0 LEASE_LAST_CHANGED_AT=0
+    rl_rc=0; remote_lease_try_acquire "checking queue" || rl_rc=$?
+    rl_oid_b=$(cat "$rl_dir/state-b/remote-lease-oid" 2>/dev/null || true)
+    check "remote-lease: Bot B acquires immediately after Bot A clean release" "0/1" "$rl_rc/$([ -n "$rl_oid_b" ] && echo 1 || echo 0)"
+
+    # Simulated crash (Bot B had LEASE_TTL=0 -> already expired): Bot A takes over atomically
+    CLONE="$rl_dir/clone-a" STATE_DIR="$rl_dir/state-a" INSTANCE_ID="alice@mac-a:1" LEASE_USER="alice" LEASE_HOST="mac-a" LEASE_TTL=180 LEASE_SEEN_OID="" LEASE_SEEN_AT=0 LEASE_LAST_CHANGED_AT=0
+    rl_rc=0; remote_lease_try_acquire "taking over" || rl_rc=$?
+    check "remote-lease: Bot A atomically takes over expired lease after Bot B crash" "0" "$rl_rc"
+
+    # Simulated split-brain: Bot B wakes up with stale OID -> verify + guard + renew all detect loss!
+    CLONE="$rl_dir/clone-b" STATE_DIR="$rl_dir/state-b" INSTANCE_ID="bob@mac-b:2" IN_HEADLESS_RUN=1
+    local rl_vrc=0 rl_grc=0 rl_rrc=0
+    remote_lease_verify || rl_vrc=$?
+    rm -f "$rl_dir/state-b/remote-lease-lost"
+    printf '%s\n' "$rl_oid_b" >"$rl_dir/state-b/remote-lease-oid"
+    remote_lease_guard "push PR #1" || rl_grc=$?
+    rm -f "$rl_dir/state-b/remote-lease-lost"
+    printf '%s\n' "$rl_oid_b" >"$rl_dir/state-b/remote-lease-oid"
+    remote_lease_renew "still running" || rl_rrc=$?
+    check "remote-lease: fencing detects takeover on verify/guard/renew (rc 1/16/1)" "1/${EXIT_LEASE_LOST}/1" "$rl_vrc/$rl_grc/$rl_rrc"
+
+    # Clock-skew guard: bogus far-future expires_at still expires monotonically once unchanged for ttl + 30s
+    LEASE_SEEN_OID="deadbeef" LEASE_SEEN_AT=$((SECONDS - 100)) LEASE_LAST_CHANGED_AT=0
+    rl_rc=0; remote_lease_is_expired '{"oid":"deadbeef","expires_at":9999999999,"ttl_s":60}' || rl_rc=$?
+    check "remote-lease: monotonic fallback expires stale OID despite far-future clock skew" "0" "$rl_rc"
+    LEASE_SEEN_OID="deadbeef" LEASE_SEEN_AT=$SECONDS LEASE_LAST_CHANGED_AT=$SECONDS
+    rl_rc=0; remote_lease_is_expired '{"oid":"deadbeef","expires_at":1,"ttl_s":60}' || rl_rc=$?
+    check "remote-lease: recently advancing peer OID is treated as alive despite lagging clock" "1" "$rl_rc"
+
+    CLONE=$saved_rl_clone STATE_DIR=$saved_rl_sd INSTANCE_ID=$saved_rl_id LEASE_USER=$saved_rl_user LEASE_HOST=$saved_rl_host LEASE_TTL=$saved_rl_ttl IN_HEADLESS_RUN=$saved_rl_run
+    LEASE_SEEN_OID="" LEASE_SEEN_AT=0 LEASE_LAST_CHANGED_AT=0
+    rm -rf "$rl_dir"
+
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
