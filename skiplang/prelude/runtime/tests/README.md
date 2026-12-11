@@ -353,9 +353,9 @@ node skiplang/prelude/runtime/tests/string_hash.mjs /tmp/string-hash.wasm
 
 `obstack_pool_native.c` exercises the `SKIP64` bounded warm obstack page pool
 (`obstack.c`) at `-O0` and `-O2` under UBSan: page reuse across regions,
-`SK_OBSTACK_POOL_CAP` (32 pages / 256 MiB) enforcement, direct freeing of
+`SK_OBSTACK_POOL_CAP` (2 pages / 16 MiB) enforcement, direct freeing of
 large pages (`> PAGE_SIZE`), explicit `SKIP_Obstack_trim_pool()` reclamation,
-and multi-threaded contention.
+and multi-threaded contention (including `fork()` under contention).
 
 ```sh
 clang -std=c2x -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
@@ -368,12 +368,12 @@ clang -std=c2x -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
 
 `obstack_inline_fastpath_native.c` compiles `preamble64.ll` with a thin IR
 caller at `-O0` and `-O2` (asserting that `@SKIP_Obstack_alloc` inlines into
-the caller at `-O2`) and links against `obstack.c`. It verifies +8 spare-word
-preservation and 8-byte alignment, strict `rem > aligned` page-boundary
-fallback, large-page and size-overflow routing to `SKIP_Obstack_alloc_slow`,
-and that `sk_obstack_set_gc_hook` clears `SKIP_obstack_head`/`SKIP_obstack_end`
-so GC mode routes every inline allocation through the GC hook with the exact
-unaligned size.
+the caller at `-O2`) and links against `obstack.c`. It verifies 8-byte
+alignment, zero-size non-aliasing, strict `rem > aligned` page-boundary
+fallback, large-page (+8 spare prefix) and size-overflow routing to
+`SKIP_Obstack_alloc_slow`, and that `sk_obstack_set_gc_hook` clears
+`SKIP_obstack_head`/`SKIP_obstack_end` so GC mode routes every inline
+allocation through the GC hook with the exact unaligned size.
 
 # String fast paths (`string_fastpath_native`)
 

@@ -1,6 +1,6 @@
 // Standalone unit test for the SKIP64 bounded warm obstack page pool:
 // - Reuses PAGE_SIZE pages across region enter/exit without re-allocating
-// - Enforces SK_OBSTACK_POOL_CAP (32 pages / 256 MiB)
+// - Enforces SK_OBSTACK_POOL_CAP (2 pages / 16 MiB)
 // - Frees large pages (> PAGE_SIZE) directly without pooling
 // - Releases all pooled pages on SKIP_Obstack_trim_pool()
 // - Thread-safe under concurrent region churn and trimming

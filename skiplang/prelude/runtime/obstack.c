@@ -63,44 +63,30 @@ static struct sk_obstack* free_list = NULL;
 unsigned char* decr_heap_end(size_t size);
 void reset_heap_end();
 #else
-// Bounded thread-safe warm pool of PAGE_SIZE obstack pages (32 * 8 MiB =
-// 256 MiB max) to avoid repeated page faults and allocator contention across
-// regions. Large pages (> PAGE_SIZE) bypass the pool and are freed directly.
-#define SK_OBSTACK_POOL_CAP 32
+// Bounded thread-safe warm pool of PAGE_SIZE obstack pages (2 * 8 MiB =
+// 16 MiB max) to avoid repeated page faults and allocator contention across
+// regions without inflating RSS across multi-process obstack workloads.
+// Large pages (> PAGE_SIZE) bypass the pool and are freed directly.
+#define SK_OBSTACK_POOL_CAP 2
 
-static unsigned char sk_page_pool_lock = 0;
+static pthread_mutex_t sk_page_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct sk_obstack* sk_page_pool_head = NULL;
 static size_t sk_page_pool_count = 0;
 static pthread_once_t sk_page_pool_atfork_once = PTHREAD_ONCE_INIT;
 
-static inline void sk_page_pool_acquire_raw(void) {
-  while (__atomic_test_and_set(&sk_page_pool_lock, __ATOMIC_ACQUIRE)) {
-    while (__atomic_load_n(&sk_page_pool_lock, __ATOMIC_RELAXED)) {
-#if defined(__x86_64__) || defined(__i386__)
-      __builtin_ia32_pause();
-#elif defined(__aarch64__)
-      __asm__ volatile("yield");
-#endif
-    }
-  }
-}
-
-static inline void sk_page_pool_release(void) {
-  __atomic_clear(&sk_page_pool_lock, __ATOMIC_RELEASE);
-}
-
 static void sk_page_pool_atfork_prepare(void) {
-  sk_page_pool_acquire_raw();
+  pthread_mutex_lock(&sk_page_pool_mu);
 }
 
 static void sk_page_pool_atfork_parent(void) {
-  sk_page_pool_release();
+  pthread_mutex_unlock(&sk_page_pool_mu);
 }
 
 static void sk_page_pool_atfork_child(void) {
-  // The prepare handler held sk_page_pool_lock across fork(), so the pool list
-  // is consistent in the child; clear the lock so child threads never deadlock.
-  __atomic_clear(&sk_page_pool_lock, __ATOMIC_RELEASE);
+  // The prepare handler held sk_page_pool_mu across fork(), so the pool list
+  // is consistent in the child; reinitialize the mutex so child threads never
+  // deadlock.
+  (void)pthread_mutex_init(&sk_page_pool_mu, NULL);
 }
 
 static void sk_page_pool_register_atfork(void) {
@@ -110,7 +96,11 @@ static void sk_page_pool_register_atfork(void) {
 
 static inline void sk_page_pool_acquire(void) {
   (void)pthread_once(&sk_page_pool_atfork_once, sk_page_pool_register_atfork);
-  sk_page_pool_acquire_raw();
+  pthread_mutex_lock(&sk_page_pool_mu);
+}
+
+static inline void sk_page_pool_release(void) {
+  pthread_mutex_unlock(&sk_page_pool_mu);
 }
 #endif
 
