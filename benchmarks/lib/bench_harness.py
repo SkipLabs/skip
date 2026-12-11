@@ -1053,7 +1053,7 @@ def _run_git(cmd: List[str]) -> subprocess.CompletedProcess:
         text=True,
     )
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
+        detail = proc.stderr.strip() or proc.stdout.strip()
         raise RuntimeError(
             f"{' '.join(cmd)} failed (exit {proc.returncode})"
             + (f": {detail}" if detail else "")
