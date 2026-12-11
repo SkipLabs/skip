@@ -157,7 +157,7 @@ register(
         suite="compiler",
         description="skfmt formatting all .sk files in compiler+prelude+skargo (wall, CPU, RSS, GC)",
         source_paths=[
-            "skiplang/compiler/src/skfmt/*",
+            "skiplang/compiler/src/skfmt.sk",
             "skiplang/compiler/src/SkipParser.sk",
             "skiplang/compiler/src/SkipLexer.sk",
             "skiplang/prelude/runtime/gc_heap.c",
@@ -940,6 +940,359 @@ register(
         prepare_fn=_prep_skc_self,
         run_once_fn=_run_skc_self,
         tags=["compiler", "macro"],
+        heavy=True,
+        default_runs=1,
+        default_warmup=0,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# 10. compiler/skc-phase-timings (fine-grained per-phase compiler profiling)
+# ---------------------------------------------------------------------------
+
+
+def _parse_skc_phase_timings(stderr: str) -> Dict[str, float]:
+    """Parse ##TIME## and ##SPAN## lines emitted by skc with SKC_TIME_PHASES/SKSTORE_PROFILE."""
+    phases_ns: Dict[str, int] = {}
+    for m in re.finditer(r"^##TIME##\s+(\S+)\s+(\d+)\s*$", stderr, re.M):
+        name = m.group(1)
+        phases_ns[name] = phases_ns.get(name, 0) + int(m.group(2))
+
+    arrows_ns: Dict[str, int] = {}
+    for m in re.finditer(
+        r"^##SPAN##\s+(\d+)\s+(\d+)\s+arrow\s+(\S+)\s*$", stderr, re.M
+    ):
+        dur = max(0, int(m.group(2)) - int(m.group(1)))
+        name = m.group(3)
+        arrows_ns[name] = arrows_ns.get(name, 0) + dur
+
+    out: Dict[str, float] = {}
+
+    def add_ms(metric: str, ns: int) -> None:
+        if ns > 0:
+            out[metric] = ns / 1e6
+
+    # Frontend sub-phases from SKSTORE_PROFILE arrows
+    parse_ns = arrows_ns.get("/astandaccessedenvvarscache/", 0) + arrows_ns.get(
+        "/astcache/", 0
+    )
+    add_ms("parse_ms", parse_ns)
+
+    naming_ns = sum(v for k, v in arrows_ns.items() if k.startswith("/naming"))
+    add_ms("naming_ms", naming_ns)
+
+    add_ms("typecheck_ms", arrows_ns.get("/typing/", 0))
+
+    # Top-level compiler phases from SKC_TIME_PHASES
+    add_ms(
+        "frontend_ms",
+        phases_ns.get("release/frontend", phases_ns.get("next/frontend", 0)),
+    )
+    add_ms(
+        "outer_ms",
+        phases_ns.get("release/outer", phases_ns.get("outer/makeOuter", 0)),
+    )
+    add_ms("specialize_ms", phases_ns.get("release/specialize", 0))
+    add_ms("assemble_ms", phases_ns.get("release/assemble", 0))
+
+    opt_ns = sum(
+        v for k, v in phases_ns.items() if k.startswith("release/optimize-")
+    )
+    add_ms("optimize_ms", opt_ns)
+
+    lower_ns = phases_ns.get("native/lower_functions", 0) + phases_ns.get(
+        "native/layout_vtables", 0
+    )
+    add_ms("lower_ms", lower_ns)
+
+    codegen_ns = (
+        phases_ns.get("native/create_asm_graph", 0)
+        + phases_ns.get("native/merge_asm_graph", 0)
+        + phases_ns.get("native/create_asm_symbols", 0)
+        + phases_ns.get("native/write_asm_files", 0)
+        + phases_ns.get("native/compile_asm_files", 0)
+    )
+    add_ms("codegen_ms", codegen_ns)
+
+    add_ms(
+        "link_ms",
+        phases_ns.get("native/link", phases_ns.get("next/link", 0)),
+    )
+    return out
+
+
+def _prep_skc_phase_timings(
+    cfg: RunConfig, tc: Toolchain, tag: str
+) -> Tuple[Path, Path]:
+    skc, _ = ensure_skip_toolchain(cfg, tc)
+    work = cfg.build_dir / f"phase-timings-{tag}"
+    work.mkdir(parents=True, exist_ok=True)
+    return skc, work
+
+
+def _run_skc_phase_timings(
+    prep: Tuple[Path, Path], cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    skc, work = prep
+    out_bin = work / "bench_prelude"
+    out_bin.unlink(missing_ok=True)
+
+    lib_dir = skc.parent.parent / "lib"
+    cmd = [
+        str(skc),
+        "--one-shot",
+        "--release",
+        "-O2",
+        "--profile",
+        "-o",
+        str(out_bin),
+    ]
+    if (lib_dir / "libstd.sklib").is_file():
+        cmd.extend(["--sysroot", str(lib_dir)])
+    cmd.append(str(BENCH_ROOT / "prelude" / "bench_prelude.sk"))
+
+    env = {
+        "PATH": tc.env_path,
+        "SKC_TIME_PHASES": "1",
+        "SKSTORE_PROFILE": "1",
+    }
+    res = run_timed_subprocess(cmd, env=env, capture_gc_stats=True)
+    phases = _parse_skc_phase_timings(res["stderr"])
+
+    out: Dict[str, MetricResult] = {
+        "wall_s": MetricResult.single(res["wall_s"], "s", "lower", 5.0),
+    }
+    for k, val in phases.items():
+        out[k] = MetricResult.single(val, "ms", "lower", 5.0)
+    if res["peak_rss_mb"] is not None:
+        out["peak_rss_mb"] = MetricResult.single(
+            res["peak_rss_mb"], "MB", "lower", 5.0
+        )
+    for k in ("gc_minor_ms", "gc_major_ms", "gc_total_ms"):
+        if k in res["gc_stats"]:
+            out[k] = MetricResult.single(res["gc_stats"][k], "ms", "lower", 5.0)
+    return out
+
+
+register(
+    BenchmarkDef(
+        id="compiler/skc-phase-timings",
+        suite="compiler",
+        description="Per-phase skc --profile timings (parse, naming, typecheck, outer, specialize, optimize, lower, codegen, link)",
+        source_paths=[
+            "skiplang/compiler/src/*",
+            "skiplang/prelude/src/skstore/*",
+        ],
+        prs=[2017, 2035, 2036, 2082],
+        metrics_desc=[
+            "wall_s",
+            "parse_ms",
+            "naming_ms",
+            "typecheck_ms",
+            "frontend_ms",
+            "outer_ms",
+            "specialize_ms",
+            "assemble_ms",
+            "optimize_ms",
+            "lower_ms",
+            "codegen_ms",
+            "link_ms",
+            "peak_rss_mb",
+        ],
+        prepare_fn=_prep_skc_phase_timings,
+        run_once_fn=_run_skc_phase_timings,
+        tags=["compiler", "profiling"],
+        default_runs=3,
+        default_warmup=1,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# 11. compiler/skc-compiler-incremental-edit (heavy — 1-line edit inside skc)
+# ---------------------------------------------------------------------------
+
+
+def _edit_compiler_main_body(sk_file: Path, nonce: int) -> None:
+    """Apply a 1-line body edit inside fun main() of the scratch compiler copy."""
+    text = sk_file.read_text()
+    pattern = r'\.about\("Skip compiler[^"]*"\)'
+    replacement = f'.about("Skip compiler (bench {nonce})")'
+    new_text, count = re.subn(pattern, replacement, text, count=1)
+    if count == 1:
+        sk_file.write_text(new_text)
+    else:
+        _edit_function_body(sk_file, nonce)
+
+
+def _prep_skc_compiler_inc(
+    cfg: RunConfig, tc: Toolchain, tag: str
+) -> Dict[str, Any]:
+    skc, skargo = ensure_skip_toolchain(cfg, tc)
+    work_root = cfg.build_dir / f"compiler-{tag}" / "skc-incremental-edit"
+    pkg_dir = work_root / "pkg"
+    deps_target = work_root / "deps-target"
+
+    if pkg_dir.exists():
+        shutil.rmtree(pkg_dir)
+    src_pkg_dir = cfg.repo_root / "skiplang" / "compiler"
+    shutil.copytree(
+        src_pkg_dir,
+        pkg_dir,
+        ignore=shutil.ignore_patterns(
+            "target",
+            "tests",
+            "invalid_tests",
+            "bootstrap",
+            "stage*",
+            "build",
+            "runs",
+            "tools",
+            ".git",
+            "state.db*",
+        ),
+    )
+
+    manifest = pkg_dir / "Skargo.toml"
+    text = manifest.read_text()
+
+    def repl(m: re.Match[str]) -> str:
+        resolved = (src_pkg_dir / m.group(1)).resolve()
+        return f'path = "{resolved}"'
+
+    text = re.sub(r'path\s*=\s*"([^"]+)"', repl, text)
+    text = re.sub(r"^test-harness\s*=.*\n", "", text, flags=re.M)
+    manifest.write_text(text)
+
+    # Stub build.sk in the scratch copy so compiler_inputs.sh relative paths
+    # aren't needed and hashing the repo doesn't skew incremental edit timings.
+    (pkg_dir / "build.sk").write_text(
+        "fun main(): void {\n"
+        '  print_string("skargo:skc-env=GIT_COMMIT_HASH=bench0000");\n'
+        '  print_string("skargo:skc-env=SKC_SRC_HASH=0000000000000000");\n'
+        "}\n"
+    )
+
+    orig_main_text = (pkg_dir / "src" / "main.sk").read_text()
+
+    # Warm transitive dependencies (std, cli, arparser) once into deps_target.
+    env = os.environ.copy()
+    env["PATH"] = tc.env_path
+    for dep in ("cli", "arparser"):
+        subprocess.run(
+            [
+                str(skargo),
+                "build",
+                "--lib",
+                "--manifest-path",
+                str(cfg.repo_root / "skiplang" / dep / "Skargo.toml"),
+                "--target-dir",
+                str(deps_target),
+            ],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    return {
+        "skc": skc,
+        "skargo": skargo,
+        "pkg_dir": pkg_dir,
+        "deps_target": deps_target,
+        "work_root": work_root,
+        "orig_main_text": orig_main_text,
+    }
+
+
+def _run_skc_compiler_inc(
+    prep: Dict[str, Any], cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    skargo: Path = prep["skargo"]
+    pkg_dir: Path = prep["pkg_dir"]
+    run_target = prep["work_root"] / "run-target"
+    if run_target.exists():
+        shutil.rmtree(run_target)
+    shutil.copytree(prep["deps_target"], run_target)
+
+    main_sk = pkg_dir / "src" / "main.sk"
+    main_sk.write_text(prep["orig_main_text"])
+
+    env = {"PATH": tc.env_path}
+    cmd = [
+        str(skargo),
+        "build",
+        "--bin",
+        "skc",
+        "--manifest-path",
+        str(pkg_dir / "Skargo.toml"),
+        "--target-dir",
+        str(run_target),
+    ]
+
+    cold = run_timed_subprocess(cmd, env=env, capture_gc_stats=True)
+    state_mb = _find_state_db_mb(run_target)
+    bin_path = run_target / "host" / "dev" / "skc"
+    bin_mb = (
+        bin_path.stat().st_size / (1024.0 * 1024.0)
+        if bin_path.is_file()
+        else 0.0
+    )
+
+    nonce = int(cold["wall_s"] * 1e6) % 100000 + 13
+    _edit_compiler_main_body(main_sk, nonce)
+    edit = run_timed_subprocess(cmd, env=env, capture_gc_stats=True)
+
+    # Restore scratch main.sk so the copy remains clean between runs.
+    main_sk.write_text(prep["orig_main_text"])
+
+    out: Dict[str, MetricResult] = {
+        "cold_wall_s": MetricResult.single(cold["wall_s"], "s", "lower", 5.0),
+        "edit_wall_s": MetricResult.single(edit["wall_s"], "s", "lower", 5.0),
+        "state_db_mb": MetricResult.single(state_mb, "MB", "lower", 3.0),
+        "binary_mb": MetricResult.single(bin_mb, "MB", "lower", 2.0),
+    }
+    if cold["peak_rss_mb"] is not None:
+        out["cold_rss_mb"] = MetricResult.single(
+            cold["peak_rss_mb"], "MB", "lower", 5.0
+        )
+    if edit["peak_rss_mb"] is not None:
+        out["edit_rss_mb"] = MetricResult.single(
+            edit["peak_rss_mb"], "MB", "lower", 5.0
+        )
+    for k in ("gc_minor_ms", "gc_major_ms", "gc_total_ms"):
+        if k in edit["gc_stats"]:
+            out[f"edit_{k}"] = MetricResult.single(
+                edit["gc_stats"][k], "ms", "lower", 5.0
+            )
+    return out
+
+
+register(
+    BenchmarkDef(
+        id="compiler/skc-compiler-incremental-edit",
+        suite="compiler",
+        description="1-line body edit inside skiplang/compiler/src/ (cold --init + incremental --data rebuild)",
+        source_paths=[
+            "skiplang/compiler/src/*",
+            "skiplang/compiler/src/reactive/*",
+            "skiplang/prelude/src/skstore/*",
+            "skiplang/prelude/runtime/palloc.c",
+            "skiplang/prelude/runtime/gc_heap.c",
+        ],
+        prs=[2008, 2098],
+        metrics_desc=[
+            "cold_wall_s",
+            "cold_rss_mb",
+            "edit_wall_s",
+            "edit_rss_mb",
+            "state_db_mb",
+            "binary_mb",
+        ],
+        prepare_fn=_prep_skc_compiler_inc,
+        run_once_fn=_run_skc_compiler_inc,
+        tags=["compiler", "incremental", "macro"],
         heavy=True,
         default_runs=1,
         default_warmup=0,
