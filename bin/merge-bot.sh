@@ -519,10 +519,11 @@ JQ_INFLIGHT="$JQ_DEFS"'
   | select((needs_rebase | not) and (ci_state == "pending"))
   | {
       number, title, branch: .headRefName, headRefOid, mergeStateStatus,
+      expectedCiSeconds: ci_est,
       checksDone: ((rollup | length) - (pending_checks | length)),
       checksTotal: (rollup | length)
     }
-] | sort_by(.number)'
+] | sort_by(-(.expectedCiSeconds // 0), .number)'
 
 # Input: scan output array. Output: scheduling decision.
 # shellcheck disable=SC2016
@@ -2233,6 +2234,42 @@ cmd_unauto() {
     log "PR $n: auto-merge disabled"
 }
 
+demote_racing_pr() { # $1=pr $2=keeper_pr — move racing PR from auto-merge to $QUEUE_LABEL + comment
+    local n=$1 keeper=$2 id body
+    resolve_repo
+    if [ -z "$QUEUE_LABEL" ]; then
+        log "PR $n: QUEUE_LABEL is empty; cannot demote racing PR without dropping it from queue"
+        return 1
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY-RUN: would demote racing PR $n (keeping #$keeper): add '$QUEUE_LABEL', disable auto-merge, comment"
+        return 0
+    fi
+    # Add the queue label BEFORE disabling auto-merge so the PR never drops out of the queue.
+    if ! ghw pr edit "$n" --add-label "$QUEUE_LABEL" >/dev/null 2>>"$LOG_FILE"; then
+        log "PR $n: failed to add '$QUEUE_LABEL' while demoting racing PR; leaving auto-merge intact"
+        return 1
+    fi
+    id=$(ghw pr view "$n" --json id --jq .id 2>>"$LOG_FILE") || {
+        log "PR $n: failed to look up node id while demoting racing PR"
+        return 1
+    }
+    # shellcheck disable=SC2016 # single quotes intentional: GraphQL query
+    gha graphql \
+        -f query='mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){pullRequest{number}}}' \
+        -F id="$id" >/dev/null 2>>"$LOG_FILE" || {
+        log "PR $n: failed to disable auto-merge while demoting racing PR"
+        return 1
+    }
+    body=$(mktemp)
+    cat >"$body" <<EOF
+**merge-bot:** PR #$keeper is also up-to-date with CI running and has a longer expected CI. To avoid a rebase race, auto-merge has been disabled on this PR and the \`$QUEUE_LABEL\` label has been added so it stays in the merge queue and will be handled next.
+EOF
+    cmd_comment "$n" "$body" || log "PR $n: failed to post racing-demotion comment"
+    rm -f "$body"
+    log "PR $n: demoted racing PR (keeping #$keeper): disabled auto-merge, added '$QUEUE_LABEL', commented"
+}
+
 # ---------------------------------------------------------------------------
 # fixer sub-agents (conflicts / CI) and skip protocol
 # ---------------------------------------------------------------------------
@@ -2611,15 +2648,25 @@ cmd_run() {
         if inflight=$(scan_json "$JQ_INFLIGHT"); then
             ipr=""
             ihead=""
+            local -a racing_others=()
             while IFS=$'\t' read -r cand_pr cand_head; do
                 [ -n "$cand_pr" ] || continue
                 if [[ "$inflight_timed_out" != *" ${cand_pr}:${cand_head} "* ]]; then
-                    ipr=$cand_pr
-                    ihead=$cand_head
-                    break
+                    if [ -z "$ipr" ]; then
+                        ipr=$cand_pr
+                        ihead=$cand_head
+                    else
+                        racing_others+=("$cand_pr")
+                    fi
                 fi
             done < <(jq -r '.[] | [(.number | tostring), (.headRefOid // "")] | @tsv' <<<"$inflight")
             if [ -n "$ipr" ]; then
+                if [ "${#racing_others[@]}" -gt 0 ]; then
+                    local rpr
+                    for rpr in "${racing_others[@]}"; do
+                        demote_racing_pr "$rpr" "$ipr" || log "PR $rpr: failed to demote racing PR (keeping #$ipr)"
+                    done
+                fi
                 log "PR $ipr is auto-merge + up-to-date with non-red CI running; waiting up to ${CI_TIMEOUT}s before picking another PR"
                 set_bot_action "waiting on in-flight PR #$ipr (CI running)"
                 irc=0
@@ -3030,6 +3077,21 @@ cmd_selftest() {
     ]' <<<"$fx")
     check "inflight: selects only auto-merge + up-to-date + non-red pending CI PR (#30, ignoring BEHIND #10 / no-auto #31 / non-main #32 / red+running #33)" \
         "[30]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_INFLIGHT" <<<"$fx_inflight" | jq -c '[.[].number]')"
+    local fx_racing
+    fx_racing=$(jq '. + [
+      {number: 34, title: "racing compiler (1500s)", baseRefName: "main", headRefName: "f34",
+       headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false,
+       autoMergeRequest: {mergeMethod: "MERGE"}, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE",
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}],
+       files: [{path: "skiplang/compiler/src/foo.sk"}]},
+      {number: 35, title: "racing docs (60s)", baseRefName: "main", headRefName: "f35",
+       headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false,
+       autoMergeRequest: {mergeMethod: "MERGE"}, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE",
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}],
+       files: [{path: "README.md"}]}
+    ]' <<<"$fx_inflight")
+    check "inflight: sorts multiple racing PRs by longest expected CI first (#34 1500s, #30 600s, #35 60s)" \
+        "[34,30,35]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_INFLIGHT" <<<"$fx_racing" | jq -c '[.[].number]')"
 
     # wait evaluation: post-push lag guards against stale DIRTY / stale CI failure
     local w_old_dirty w_new_dirty w_old_fail w_new_fail w_new_behind w_merged

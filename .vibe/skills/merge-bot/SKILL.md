@@ -36,7 +36,10 @@ operator manual that drives it.
 - **Red CI → do not consider the PR at all** (no rebase, no comment, no
   un-auto-merge). Pending CI → not ready to rebase; however, if an up-to-date
   auto-merge PR already has non-red CI running, `run` waits for it to settle
-  before picking another PR (in case someone else is merging something).
+  before picking another PR (in case someone else is merging something). When
+  **several** PRs are racing concurrently, `run` keeps only the one with the
+  longest expected CI, adds the `merge-queue` label to the others, disables
+  their auto-merge, and comments on them so they stay queued without racing.
 - **Stacked PRs → deferred until their parent merges.** A PR whose
   `baseRefName` is not the target branch (`main`), or whose body declares
   `Stacked on #N` / `Based on #N` / `Depends on #N` while `#N` is still open,
