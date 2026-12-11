@@ -5,12 +5,16 @@ name: benchmarks
 #   2. PR label (`pull_request: [labeled]` when label == `run-benchmarks`),
 #      running an interleaved A/B comparison for the diff against the PR base
 #      and posting/updating a sticky Markdown comment on same-repo PRs.
-#   3. Weekly scheduled baseline on `main`, archiving a dated JSON snapshot
-#      with 90-day retention.
+#   3. Weekly scheduled baseline on `main`, running same-VM interleaved A/B
+#      against both the previous weekly baseline (`prev_sha`, catches spikes)
+#      and a ~4-week anchor baseline (`anchor_sha`, catches slow drift),
+#      archiving a dated JSON snapshot with 90-day retention, and opening or
+#      updating a deduplicated GitHub issue on confirmed regressions.
 #
 # Never uses `pull_request_target`; the job that executes benchmark code holds
-# only `contents: read`, while `pull-requests: write` is isolated to a separate
-# comment job guarded against fork PRs.
+# only read permissions (`contents: read`, `actions: read`), while write scopes
+# (`pull-requests: write`, `issues: write`) are isolated to separate reporting
+# jobs guarded against fork PRs.
 on:
   workflow_dispatch:
     inputs:
@@ -47,7 +51,7 @@ on:
   pull_request:
     types: [labeled]
   schedule:
-    # Weekly baseline on Sunday at 04:00 UTC.
+    # Weekly baseline + regression check on Sunday at 04:00 UTC.
     - cron: '0 4 * * 0'
 
 permissions:
@@ -65,7 +69,14 @@ jobs:
       (github.event_name == 'pull_request' && github.event.label.name == 'run-benchmarks')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # Read-only access to fetch prior `benchmarks-baseline-*` artifacts on schedule.
+      actions: read
     container: skiplabs/skip:latest
+    outputs:
+      date: ${{ steps.run.outputs.date }}
+      has_regression: ${{ steps.run.outputs.has_regression }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -76,6 +87,7 @@ jobs:
         id: run
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_SUITE: ${{ inputs.suite || '' }}
           INPUT_BENCHMARKS: ${{ inputs.benchmarks || '' }}
@@ -92,7 +104,7 @@ jobs:
           git config --global --add safe.directory '*'
 
           date_utc="$(date -u +%Y-%m-%d)"
-          echo "date=${date_utc}" >> "$GITHUB_OUTPUT"
+          has_regression="false"
 
           mkdir -p bench-out
           table_file="bench-out/table.md"
@@ -136,25 +148,449 @@ jobs:
             done < <(git diff --name-only "${base}...HEAD")
           }
 
-          head_sha="$(git rev-parse --short HEAD)"
+          # Discover prev_sha (most recent archived weekly baseline) and
+          # anchor_sha (oldest non-expired weekly baseline within ~35 days)
+          # via the GitHub Actions Artifacts API using stdlib Python.
+          discover_schedule_baselines() {
+            python3 - <<'PY'
+          import datetime
+          import io
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+          import zipfile
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          token = os.environ.get("GH_TOKEN", "")
+          if not repo or not token:
+              print(json.dumps({"prev": None, "anchor": None}))
+              sys.exit(0)
+
+          class StripAuthRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(
+                      req, fp, code, msg, headers, newurl
+                  )
+                  if new_req is not None:
+                      new_req.remove_header("Authorization")
+                  return new_req
+
+          opener = urllib.request.build_opener(StripAuthRedirect)
+
+          def api_get_json(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with opener.open(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def extract_sha_from_artifact(art):
+              url = art.get("archive_download_url")
+              if not url:
+                  return None
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              with opener.open(req, timeout=60) as resp:
+                  data = resp.read()
+              with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                  names = [
+                      n for n in zf.namelist()
+                      if n.endswith(".json") and "baseline-" in os.path.basename(n)
+                  ]
+                  if not names:
+                      names = [n for n in zf.namelist() if n.endswith(".json")]
+                  for name in sorted(names):
+                      try:
+                          payload = json.loads(zf.read(name).decode("utf-8"))
+                      except Exception:
+                          continue
+                      sha = payload.get("metadata", {}).get("git_sha")
+                      if sha:
+                          return str(sha).strip()
+              return None
+
+          def resolve_commit(sha):
+              if not sha:
+                  return None
+              res = subprocess.run(
+                  ["git", "rev-parse", "--verify", f"{sha}^{{commit}}"],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+              )
+              return res.stdout.strip() if res.returncode == 0 else None
+
+          artifacts = []
+          for page in range(1, 6):
+              try:
+                  data = api_get_json(
+                      f"https://api.github.com/repos/{repo}/actions/artifacts"
+                      f"?per_page=100&page={page}"
+                  )
+              except Exception as exc:
+                  print(f"warning: failed to list artifacts page {page}: {exc}", file=sys.stderr)
+                  break
+              batch = data.get("artifacts", [])
+              if not batch:
+                  break
+              for a in batch:
+                  if a.get("expired"):
+                      continue
+                  if str(a.get("name", "")).startswith("benchmarks-baseline-"):
+                      artifacts.append(a)
+              if len(batch) < 100:
+                  break
+
+          artifacts.sort(key=lambda a: a.get("created_at", ""), reverse=True)
+
+          prev_info = None
+          anchor_info = None
+          now = datetime.datetime.now(datetime.timezone.utc)
+          anchor_cutoff = now - datetime.timedelta(days=35)
+
+          for art in artifacts:
+              try:
+                  sha = resolve_commit(extract_sha_from_artifact(art))
+              except Exception as exc:
+                  print(f"warning: skipping artifact {art.get('name')}: {exc}", file=sys.stderr)
+                  continue
+              if not sha:
+                  continue
+              entry = {
+                  "sha": sha,
+                  "short": sha[:9],
+                  "artifact": art.get("name", ""),
+                  "created_at": art.get("created_at", ""),
+              }
+              if prev_info is None:
+                  prev_info = entry
+                  continue
+              try:
+                  created = datetime.datetime.fromisoformat(
+                      art.get("created_at", "").replace("Z", "+00:00")
+                  )
+              except Exception:
+                  continue
+              if created >= anchor_cutoff and sha != prev_info["sha"]:
+                  # Keep walking backwards so we pick the oldest valid baseline
+                  # within the 35-day drift window (~4 weeks).
+                  anchor_info = entry
+
+          print(json.dumps({"prev": prev_info, "anchor": anchor_info}))
+          PY
+          }
+
+          # Evaluate paired interleaved A/B JSON results with a noise- and
+          # drift-aware regression gate:
+          #   - Deterministic structural/size metrics: flag if past metric's
+          #     own regression_pct threshold.
+          #   - Timing / RSS metrics: require ALL THREE:
+          #       1. Practical effect size >= max(metric threshold, 8% timing / 5% RSS)
+          #       2. Paired round consistency across interleaved rounds
+          #          (all rounds degraded, or >= n-1 rounds when n>=5 and
+          #           |median_delta| > 3 * pooled_iqr)
+          #       3. Spread separation: |median_delta| > 2 * max(iqr_before, iqr_after)
+          evaluate_ab_regressions() {
+            local label="$1"
+            local base_sha="$2"
+            local before_json="$3"
+            local after_json="$4"
+            local out_json="$5"
+            python3 - "$label" "$base_sha" "$before_json" "$after_json" "$out_json" <<'PY'
+          import json
+          import math
+          import sys
+
+          label, base_sha, before_path, after_path, out_path = sys.argv[1:6]
+          with open(before_path, encoding="utf-8") as f:
+              before = json.load(f)
+          with open(after_path, encoding="utf-8") as f:
+              after = json.load(f)
+
+          DETERMINISTIC_UNITS = {"slots", "fns", "count", "pages"}
+          DETERMINISTIC_NAMES = {
+              "ir_mb",
+              "vtables_kb",
+              "defined_fns",
+              "vtable_slots",
+              "iterator_vtable_slots",
+              "iterator_map_fns",
+              "throw_oob_calls",
+              "page_count",
+              "footprint_mb",
+              "live_after_mb",
+              "mapped_after_mb",
+              "punched_mb",
+              "binary_kb",
+              "binary_mb",
+              "dev_wasm_kb",
+              "rel_wasm_kb",
+              "state_db_mb",
+          }
+
+          regressions = []
+          b_benches = before.get("benchmarks", {})
+          a_benches = after.get("benchmarks", {})
+
+          for bid in sorted(set(b_benches) & set(a_benches)):
+              if b_benches[bid].get("status") != "ok" or a_benches[bid].get("status") != "ok":
+                  continue
+              bm_map = b_benches[bid].get("metrics", {})
+              am_map = a_benches[bid].get("metrics", {})
+              for mname in sorted(set(bm_map) & set(am_map)):
+                  bm = bm_map[mname]
+                  am = am_map[mname]
+                  better = str(am.get("better", bm.get("better", "lower")))
+                  if better == "info":
+                      continue
+                  unit = str(am.get("unit", bm.get("unit", "")))
+                  bv = float(bm["value"])
+                  av = float(am["value"])
+                  if bv == 0.0:
+                      continue
+                  pct = ((av - bv) / abs(bv)) * 100.0
+                  signed_degradation = pct if better == "lower" else -pct
+
+                  is_deterministic = (
+                      mname in DETERMINISTIC_NAMES or unit in DETERMINISTIC_UNITS
+                  )
+                  base_thresh = float(am.get("regression_pct", 5.0))
+
+                  if is_deterministic:
+                      if signed_degradation > base_thresh:
+                          regressions.append({
+                              "baseline": label,
+                              "base_sha": base_sha,
+                              "benchmark": bid,
+                              "metric": mname,
+                              "kind": "structural",
+                              "unit": unit,
+                              "before": bv,
+                              "after": av,
+                              "pct": pct,
+                              "threshold_pct": base_thresh,
+                              "detail": f"deterministic > {base_thresh:.1f}%",
+                          })
+                      continue
+
+                  is_rss = "rss" in mname.lower()
+                  min_pct = max(base_thresh, 5.0 if is_rss else 8.0)
+                  if signed_degradation <= min_pct:
+                      continue
+
+                  b_samples = [float(x) for x in bm.get("samples", [bv])]
+                  a_samples = [float(x) for x in am.get("samples", [av])]
+                  n = min(len(b_samples), len(a_samples))
+                  if better == "lower":
+                      worse_pairs = sum(1 for i in range(n) if a_samples[i] > b_samples[i])
+                  else:
+                      worse_pairs = sum(1 for i in range(n) if a_samples[i] < b_samples[i])
+
+                  iqr_b = float(bm.get("iqr") or 0.0)
+                  iqr_a = float(am.get("iqr") or 0.0)
+                  pooled_iqr = max(iqr_b, iqr_a)
+                  delta_abs = abs(av - bv)
+
+                  # Gate 3: spread separation (> 2 * pooled IQR).
+                  if pooled_iqr > 0.0 and delta_abs <= 2.0 * pooled_iqr:
+                      continue
+
+                  # Gate 2: paired interleaved consistency.
+                  if n >= 5:
+                      if worse_pairs == n:
+                          pass
+                      elif worse_pairs == n - 1 and (
+                          pooled_iqr == 0.0 or delta_abs > 3.0 * pooled_iqr
+                      ):
+                          pass
+                      else:
+                          continue
+                  elif worse_pairs < n:
+                      continue
+
+                  iqr_ratio = (
+                      f"{delta_abs / pooled_iqr:.1f}x IQR"
+                      if pooled_iqr > 0.0
+                      else "0 IQR"
+                  )
+                  regressions.append({
+                      "baseline": label,
+                      "base_sha": base_sha,
+                      "benchmark": bid,
+                      "metric": mname,
+                      "kind": "rss" if is_rss else "timing",
+                      "unit": unit,
+                      "before": bv,
+                      "after": av,
+                      "pct": pct,
+                      "threshold_pct": min_pct,
+                      "detail": f"{worse_pairs}/{n} paired rounds worse, {iqr_ratio}",
+                  })
+
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(regressions, f, indent=2)
+          print(len(regressions))
+          PY
+          }
+
+          head_sha="$(git rev-parse HEAD)"
+          head_short="$(git rev-parse --short HEAD)"
           mode_desc=""
           repro_cmd=""
 
           if [[ "$EVENT_NAME" == "schedule" ]]; then
-            mode_desc="Weekly baseline on \`main\` (\`${head_sha}\`, ${date_utc})"
+            mode_desc="Weekly baseline & regression check on \`main\` (\`${head_short}\`, ${date_utc})"
             out_json="bench-out/baseline-${date_utc}.json"
-            repro_cmd="./benchmarks/run.py run --runs 3 --markdown ${curated_core[*]}"
-            python3 ./benchmarks/run.py run \
-              --runs 3 \
-              --markdown \
-              --save "$out_json" \
-              "${curated_core[@]}" | tee "$table_file"
+            baselines_json="$(discover_schedule_baselines)"
+            prev_sha="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print((d["prev"] or {}).get("sha", ""))' "$baselines_json")"
+            prev_art="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print((d["prev"] or {}).get("artifact", ""))' "$baselines_json")"
+            anchor_sha="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print((d["anchor"] or {}).get("sha", ""))' "$baselines_json")"
+            anchor_art="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print((d["anchor"] or {}).get("artifact", ""))' "$baselines_json")"
+
+            : > "$table_file"
+            echo "[]" > bench-out/regressions-prev.json
+            echo "[]" > bench-out/regressions-anchor.json
+
+            if [[ -z "$prev_sha" ]]; then
+              repro_cmd="./benchmarks/run.py run --runs 5 --markdown ${curated_core[*]}"
+              {
+                echo "### Initial weekly baseline (no prior archived baseline found)"
+                echo ""
+              } >> "$table_file"
+              python3 ./benchmarks/run.py run \
+                --runs 5 \
+                --warmup 1 \
+                --markdown \
+                --save "$out_json" \
+                "${curated_core[@]}" | tee -a "$table_file"
+
+            elif [[ "$prev_sha" == "$head_sha" ]]; then
+              repro_cmd="./benchmarks/run.py run --runs 5 --markdown ${curated_core[*]}"
+              {
+                printf "### No new commits on \`main\` since previous baseline (\`%s\`, %s)\n\n" "${prev_sha:0:9}" "$prev_art"
+                echo "Skipping A/B comparison and recording fresh weekly baseline snapshot."
+                echo ""
+              } >> "$table_file"
+              python3 ./benchmarks/run.py run \
+                --runs 5 \
+                --warmup 1 \
+                --markdown \
+                --save "$out_json" \
+                "${curated_core[@]}" | tee -a "$table_file"
+
+            else
+              prev_short="${prev_sha:0:9}"
+              repro_cmd="./benchmarks/run.py ab --base ${prev_short} --runs 5 --markdown ${curated_core[*]}"
+              {
+                printf "### Same-VM A/B vs previous weekly baseline (\`%s\` -> \`%s\`, %s)\n\n" "$prev_short" "$head_short" "$prev_art"
+              } >> "$table_file"
+              python3 ./benchmarks/run.py ab \
+                --base "$prev_sha" \
+                --runs 5 \
+                --warmup 1 \
+                --markdown \
+                --save-before bench-out/prev-before.json \
+                --save-after "$out_json" \
+                "${curated_core[@]}" | tee -a "$table_file"
+
+              prev_reg_count="$(evaluate_ab_regressions "previous weekly (${prev_art})" "$prev_sha" bench-out/prev-before.json "$out_json" bench-out/regressions-prev.json)"
+              if [[ "$prev_reg_count" -gt 0 ]]; then
+                has_regression="true"
+              fi
+
+              if [[ -n "$anchor_sha" && "$anchor_sha" != "$head_sha" && "$anchor_sha" != "$prev_sha" ]]; then
+                anchor_short="${anchor_sha:0:9}"
+                {
+                  echo ""
+                  printf "### Drift check: same-VM A/B vs ~4-week anchor (\`%s\` -> \`%s\`, %s)\n\n" "$anchor_short" "$head_short" "$anchor_art"
+                } >> "$table_file"
+                if python3 ./benchmarks/run.py ab \
+                  --base "$anchor_sha" \
+                  --runs 5 \
+                  --warmup 1 \
+                  --markdown \
+                  --save-before bench-out/anchor-before.json \
+                  --save-after bench-out/anchor-after.json \
+                  "${curated_core[@]}" | tee -a "$table_file"; then
+                  anchor_reg_count="$(evaluate_ab_regressions "4-week anchor (${anchor_art})" "$anchor_sha" bench-out/anchor-before.json bench-out/anchor-after.json bench-out/regressions-anchor.json)"
+                  if [[ "$anchor_reg_count" -gt 0 ]]; then
+                    has_regression="true"
+                  fi
+                else
+                  printf "\n_Note: anchor commit \`%s\` could not run against the current benchmark harness; skipped drift comparison._\n" "$anchor_short" >> "$table_file"
+                fi
+              fi
+            fi
+
+            if [[ "$has_regression" == "true" ]]; then
+              python3 - "$head_sha" "$date_utc" "$RUN_URL" "$GITHUB_REPOSITORY" <<'PY' > bench-out/issue.md
+          import json
+          import sys
+
+          head_sha, date_utc, run_url, repo = sys.argv[1:5]
+          with open("bench-out/regressions-prev.json", encoding="utf-8") as f:
+              regs = json.load(f)
+          with open("bench-out/regressions-anchor.json", encoding="utf-8") as f:
+              regs.extend(json.load(f))
+
+          print("<!-- skip-weekly-benchmark-regression -->")
+          print(f"## Confirmed Weekly Benchmark Regression ({date_utc})")
+          print("")
+          print(f"- **Head commit**: `{head_sha[:9]}` (`main`)")
+          print(f"- **Runner**: `ubuntu-24.04` (`skiplabs/skip:latest`), same-VM counterbalanced interleaved A/B (`--runs 5`)")
+          print(f"- **Workflow run**: [View logs & JSON artifacts]({run_url})")
+          print("")
+          print("### Confirmed regressions")
+          print("")
+          print("| Baseline | Commit range | Benchmark | Metric | Before | After | Delta | Evidence |")
+          print("| --- | --- | --- | --- | ---: | ---: | ---: | --- |")
+          benches_by_base = {}
+          for r in regs:
+              bsha = r["base_sha"]
+              benches_by_base.setdefault(bsha, set()).add(r["benchmark"])
+              cmp_url = f"https://github.com/{repo}/compare/{bsha[:9]}...{head_sha[:9]}"
+              unit = r["unit"]
+              bv = f"{r['before']:.4g} {unit}".strip()
+              av = f"{r['after']:.4g} {unit}".strip()
+              pct = f"{r['pct']:+.1f}%"
+              print(
+                  f"| {r['baseline']} | [`{bsha[:9]}...{head_sha[:9]}`]({cmp_url}) "
+                  f"| `{r['benchmark']}` | `{r['metric']}` | {bv} | {av} | **{pct}** | {r['detail']} |"
+              )
+          print("")
+          print("### Reproduce locally")
+          print("")
+          print("```bash")
+          for bsha, bids in benches_by_base.items():
+              print(f"./benchmarks/run.py ab --base {bsha[:9]} --runs 5 --markdown {' '.join(sorted(bids))}")
+          print("```")
+          print("")
+          print(
+              "_Gate: deterministic structural/size metrics must exceed their metric threshold; "
+              "timing/RSS metrics must exceed `max(metric_threshold, 8% timing / 5% RSS)`, "
+              "degrade consistently across paired interleaved rounds, and separate by `> 2x` pooled IQR._"
+          )
+          PY
+            fi
 
           elif [[ "$EVENT_NAME" == "pull_request" ]]; then
             base_ref="$PR_BASE_SHA"
             ensure_ref "$base_ref"
             base_short="$(git rev-parse --short "$base_ref")"
-            pr_head_short="$head_sha"
+            pr_head_short="$head_short"
             if [[ -n "$PR_HEAD_SHA" ]]; then
               pr_head_short="${PR_HEAD_SHA:0:9}"
             fi
@@ -222,7 +658,7 @@ jobs:
             if [[ -n "$INPUT_BASE_REF" ]]; then
               ensure_ref "$INPUT_BASE_REF"
               base_short="$(git rev-parse --short "$INPUT_BASE_REF")"
-              mode_desc="Manual A/B (\`${INPUT_BASE_REF}\` @ \`${base_short}\` -> \`${head_sha}\`)"
+              mode_desc="Manual A/B (\`${INPUT_BASE_REF}\` @ \`${base_short}\` -> \`${head_short}\`)"
 
               if [[ "$use_diff_selection" == "true" ]]; then
                 diff_path_args=()
@@ -258,7 +694,7 @@ jobs:
                   "${select_args[@]}" | tee "$table_file"
               fi
             else
-              mode_desc="Manual run (\`${head_sha}\`)"
+              mode_desc="Manual run (\`${head_short}\`)"
               repro_cmd="./benchmarks/run.py run ${exec_args[*]} ${select_args[*]}"
               python3 ./benchmarks/run.py run \
                 "${exec_args[@]}" \
@@ -280,6 +716,9 @@ jobs:
           } > "$summary_file"
 
           cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "date=${date_utc}" >> "$GITHUB_OUTPUT"
+          echo "has_regression=${has_regression}" >> "$GITHUB_OUTPUT"
 
       - name: Upload scheduled baseline JSON artifact (90-day retention)
         if: github.event_name == 'schedule'
@@ -368,4 +807,75 @@ jobs:
             gh api --method POST "/repos/${GITHUB_REPOSITORY}/issues/${pr_number}/comments" \
               -F "body=@${body_file}" >/dev/null
             echo "Posted sticky benchmark comment on PR #${pr_number}."
+          fi
+
+  report-regression:
+    needs: [benchmark]
+    # Schedule-only issue reporter: isolated from benchmark execution so PR runs
+    # never hold issues: write.
+    if: >-
+      github.event_name == 'schedule' &&
+      github.repository == 'SkipLabs/skip' &&
+      needs.benchmark.outputs.has_regression == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Download weekly benchmark results
+        uses: actions/download-artifact@v8
+        with:
+          name: benchmarks-baseline-${{ needs.benchmark.outputs.date }}
+          path: bench-out
+
+      - name: Open or update deduplicated perf-regression issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DATE_UTC: ${{ needs.benchmark.outputs.date }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          issue_file="bench-out/issue.md"
+          if [[ ! -s "$issue_file" ]]; then
+            echo "ERROR: expected non-empty ${issue_file}" >&2
+            exit 1
+          fi
+
+          body_file="bench-out/issue-body.md"
+          if [[ "$(wc -c < "$issue_file")" -gt 60000 ]]; then
+            head -c 59500 "$issue_file" > "$body_file"
+            printf '\n\n...(truncated; see full results in [workflow artifacts](%s))\n' "$RUN_URL" >> "$body_file"
+          else
+            cp "$issue_file" "$body_file"
+          fi
+
+          # Ensure the tracking label exists (best-effort so missing label never blocks reporting).
+          label_args=()
+          if gh label create perf-regression \
+            --repo "$GITHUB_REPOSITORY" \
+            --color d73a4a \
+            --description "Confirmed weekly benchmark regression" \
+            --force >/dev/null 2>&1; then
+            label_args=(--label perf-regression)
+          fi
+
+          existing_issue="$(
+            gh api --paginate --slurp \
+              "/repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" \
+              --jq 'add | map(select((.pull_request == null) and ((.body // "") | contains("<!-- skip-weekly-benchmark-regression -->"))) | .number) | first // empty'
+          )"
+
+          if [[ -n "$existing_issue" ]]; then
+            gh api --method POST "/repos/${GITHUB_REPOSITORY}/issues/${existing_issue}/comments" \
+              -F "body=@${body_file}" >/dev/null
+            echo "Appended weekly regression report to existing open issue #${existing_issue}."
+          else
+            gh issue create \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "perf: weekly benchmark regression detected (${DATE_UTC})" \
+              "${label_args[@]}" \
+              --body-file "$body_file"
           fi
