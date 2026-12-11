@@ -1194,12 +1194,24 @@ tui_push_wrapped() { # $1=ansi_prefix $2=text $3=width [$4=cont_indent]; appends
     done
 }
 
+tui_fmt_log_line() { # $1=log line -> shortens leading [YYYY-MM-DDTHH:MM:SSZ] to [HH:MM:SS] for TUI display
+    local s=$1 re='^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T([0-9]{2}:[0-9]{2}:[0-9]{2})Z\](.*)$'
+    if [[ "$s" =~ $re ]]; then
+        printf '[%s]%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    else
+        printf '%s' "$s"
+    fi
+}
+
 tui_emit_log_rows() { # $1=board_json $2=logroom $3=width; appends up to $logroom boxed LOG rows to caller's frame[]
-    local d=$1 logroom=$2 cw=$3 line seg
+    local d=$1 logroom=$2 cw=$3 line seg re='^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T([0-9]{2}:[0-9]{2}:[0-9]{2})Z\](.*)$'
     [ "$logroom" -gt 0 ] || return 0
     local -a raw_logs=() wrapped_logs=()
     while IFS= read -r line; do raw_logs+=("$line"); done < <(jq -r '(.log // [])[]' <<<"$d" | tail -n "$logroom")
     for line in ${raw_logs[@]+"${raw_logs[@]}"}; do
+        if [[ "$line" =~ $re ]]; then
+            line="[${BASH_REMATCH[1]}]${BASH_REMATCH[2]}"
+        fi
         tui_wrap "$line" "$cw" "  "
         for seg in ${TUI_WRAPPED[@]+"${TUI_WRAPPED[@]}"}; do
             wrapped_logs+=("$seg")
@@ -1706,8 +1718,13 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         else
             [ "$UI_SEL_IDX" -ge "$UI_ROW_COUNT" ] && UI_SEL_IDX=$((UI_ROW_COUNT - 1))
             [ "$UI_SEL_IDX" -lt 0 ] && UI_SEL_IDX=0
-            # Compute column widths across all rows for clean alignment
-            local w_pr=4 w_bkt=11 w_via=5 w_det=8 w_mss=7 det
+            # Compute column widths across all rows for clean alignment; cap DETAIL
+            # so a single long failing check name cannot starve every PR title, and
+            # drop low-signal columns on narrow terminals.
+            local w_pr=4 w_bkt=11 w_via=5 w_det=8 w_mss=7 det max_det=22
+            local show_via=1 show_mss=1
+            [ "$cw" -lt 88 ] && show_via=0
+            [ "$cw" -lt 74 ] && show_mss=0
             for line in ${rows[@]+"${rows[@]}"}; do
                 IFS=$'\t' read -r bucket num est mss sreason cdone ctot failed_s via_s title <<<"$line"
                 [ $((${#num} + 1)) -gt "$w_pr" ] && w_pr=$((${#num} + 1))
@@ -1727,11 +1744,23 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 else
                     det="est=$(tui_fmt_dur "$est")"
                 fi
+                [ "${#det}" -gt "$max_det" ] && det=$(tui_ellipsize "$det" "$max_det")
                 [ "${#det}" -gt "$w_det" ] && w_det=${#det}
                 [ "${#mss}" -gt "$w_mss" ] && w_mss=${#mss}
             done
-            local hdr
-            printf -v hdr '  %-*s  %-*s  %-*s  %-*s  %-*s  %s' "$w_pr" "PR" "$w_bkt" "BUCKET" "$w_via" "VIA" "$w_det" "DETAIL" "$w_mss" "STATUS" "TITLE"
+            [ "$w_det" -gt "$max_det" ] && w_det=$max_det
+            local hdr qindent meta_w
+            if [ "$show_via" = "1" ] && [ "$show_mss" = "1" ]; then
+                printf -v hdr '  %-*s  %-*s  %-*s  %-*s  %-*s  %s' "$w_pr" "PR" "$w_bkt" "BUCKET" "$w_via" "VIA" "$w_det" "DETAIL" "$w_mss" "STATUS" "TITLE"
+                meta_w=$((2 + w_pr + 2 + w_bkt + 2 + w_via + 2 + w_det + 2 + w_mss + 2))
+            elif [ "$show_mss" = "1" ]; then
+                printf -v hdr '  %-*s  %-*s  %-*s  %-*s  %s' "$w_pr" "PR" "$w_bkt" "BUCKET" "$w_det" "DETAIL" "$w_mss" "STATUS" "TITLE"
+                meta_w=$((2 + w_pr + 2 + w_bkt + 2 + w_det + 2 + w_mss + 2))
+            else
+                printf -v hdr '  %-*s  %-*s  %-*s  %s' "$w_pr" "PR" "$w_bkt" "BUCKET" "$w_det" "DETAIL" "TITLE"
+                meta_w=$((2 + w_pr + 2 + w_bkt + 2 + w_det + 2))
+            fi
+            printf -v qindent '%*s' "$meta_w" ""
             frame+=("│ ${C_DIM}$(tui_fit "$hdr" "$cw")${C_RESET} │")
             for line in ${rows[@]+"${rows[@]}"}; do
                 IFS=$'\t' read -r bucket num est mss sreason cdone ctot failed_s via_s title <<<"$line"
@@ -1762,8 +1791,15 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 else
                     det="est=$(tui_fmt_dur "$est")"
                 fi
-                printf -v plain '%s%-*s  %-*s  %-*s  %-*s  %-*s  %s' "$prefix" "$w_pr" "#$num" "$w_bkt" "$bucket" "$w_via" "$via_s" "$w_det" "$det" "$w_mss" "$mss" "$title"
-                frame+=("│ ${col}$(tui_fit "$plain" "$cw")${C_RESET} │")
+                [ "${#det}" -gt "$w_det" ] && det=$(tui_ellipsize "$det" "$w_det")
+                if [ "$show_via" = "1" ] && [ "$show_mss" = "1" ]; then
+                    printf -v plain '%s%-*s  %-*s  %-*s  %-*s  %-*s  %s' "$prefix" "$w_pr" "#$num" "$w_bkt" "$bucket" "$w_via" "$via_s" "$w_det" "$det" "$w_mss" "$mss" "$title"
+                elif [ "$show_mss" = "1" ]; then
+                    printf -v plain '%s%-*s  %-*s  %-*s  %-*s  %s' "$prefix" "$w_pr" "#$num" "$w_bkt" "$bucket" "$w_det" "$det" "$w_mss" "$mss" "$title"
+                else
+                    printf -v plain '%s%-*s  %-*s  %-*s  %s' "$prefix" "$w_pr" "#$num" "$w_bkt" "$bucket" "$w_det" "$det" "$title"
+                fi
+                tui_push_wrapped "$col" "$plain" "$cw" "$qindent"
                 idx=$((idx + 1))
             done
         fi
@@ -4656,9 +4692,17 @@ EOF
     check "tui_wrap: hard-breaks indented unbroken token without looping" "    superl|  ongunbro|  kentoken" \
         "$(IFS='|'; printf '%s' "${TUI_WRAPPED[*]}")"
     local td_wrap_out
-    td_wrap_out=$(COLUMNS=60 LINES=20 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":["very long log message that definitely exceeds fifty six columns and ends with SENTINEL_TAIL"]}' 5 </dev/null)
-    check "tui_draw: wraps long LOG lines instead of truncating their tail" "1/1" \
-        "$(grep -c 'very long log message' <<<"$td_wrap_out")/$(grep -c 'SENTINEL_TAIL' <<<"$td_wrap_out")"
+    td_wrap_out=$(COLUMNS=60 LINES=20 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":["[2026-12-11T12:54:06Z] very long log message that definitely exceeds fifty six columns and ends with SENTINEL_TAIL"]}' 5 </dev/null)
+    check "tui_fmt_log_line: shortens ISO UTC timestamps to [HH:MM:SS]" "[12:54:06] hi|plain" \
+        "$(tui_fmt_log_line "[2026-12-11T12:54:06Z] hi")|$(tui_fmt_log_line "plain")"
+    check "tui_draw: wraps long LOG lines and shortens timestamps instead of truncating" "1/1/1" \
+        "$(grep -c '\[12:54:06\] very long log' <<<"$td_wrap_out")/$(grep -c 'SENTINEL_TAIL' <<<"$td_wrap_out")/$(grep -vc '2026-12-11T12:54:06Z' <<<"$td_wrap_out" | awk '{print ($1 > 0) ? 1 : 0}')"
+    local td_narrow_json td_narrow_80 td_narrow_68
+    td_narrow_json='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[{"number":99,"bucket":"ignored-red","est":120,"mss":"BEHIND","hasAuto":true,"hasLabel":true,"failed":["ci/circleci: super-long-failing-check-name-that-would-starve-titles"],"title":"very long pull request title ending with TITLE_TAIL_OK"}],"work":[],"log":[]}'
+    td_narrow_80=$(COLUMNS=80 LINES=24 tui_draw "$td_narrow_json" 5 </dev/null)
+    td_narrow_68=$(COLUMNS=68 LINES=24 tui_draw "$td_narrow_json" 5 </dev/null)
+    check "tui_draw: hides VIA at 80 cols, hides VIA+STATUS at 68 cols, and wraps full PR title" "0/1/0/1" \
+        "$(grep -c '  VIA  ' <<<"$td_narrow_80")/$(grep -c 'STATUS' <<<"$td_narrow_80")/$(grep -c 'STATUS' <<<"$td_narrow_68")/$(grep -c 'TITLE_TAIL_OK' <<<"$td_narrow_68")"
 
     # tui_size: returns 0 under set -e for normal sizes and clamps tiny sizes
     local ts_rc=0
