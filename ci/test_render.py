@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from pathlib import Path
 import re
@@ -293,15 +294,18 @@ def test_buildkite_render_all_features() -> None:
             {
                 "CI_IMAGE_PREFIX": "mirror.example/hub",
                 "BUILDKITE_QUEUE_K8S": "k8s-q",
-                "BUILDKITE_QUEUE_DOCKER_SMALL": "dk-sm",
-                "BUILDKITE_QUEUE_DOCKER_LARGE": "dk-lg",
-                "BUILDKITE_QUEUE_DOCKER_ARM64": "dk-arm",
+                "BUILDKITE_QUEUE_ARM64": "arm64-q",
                 "BUILDKITE_RC_TINY": "tiny",
                 "BUILDKITE_RC_SETUP": "setup",
                 "BUILDKITE_RC_SMALL": "sm",
                 "BUILDKITE_RC_MEDIUM": "md",
                 "BUILDKITE_RC_LARGE": "lg",
                 "BUILDKITE_RC_XLARGE": "xl",
+                "BUILDKITE_RC_ARM64": "arm64",
+                "BUILDKITE_DOCKERD_IMAGE": "reg.example/docker:dind",
+                "BUILDKITE_DOCKERD_CONFIG_VOLUME": "dockerd-cfg",
+                "BUILDKITE_SIDECAR_WORKSPACE_VOLUME": "workspace",
+                "BUILDKITE_BUILDKITD_CONFIG_VOLUME": "buildkitd-cfg",
             }
         )
 
@@ -357,7 +361,6 @@ def test_buildkite_render_all_features() -> None:
         for extra in (
             "tree-sitter-skip",
             "check-ci-images",
-            "sync-to-upstream",
         ):
             step_list.append(
                 render._bk_job_step(
@@ -424,22 +427,58 @@ def test_buildkite_render_all_features() -> None:
                 assert not ap.startswith(
                     "/"
                 ), f"{key}: absolute artifact_path {ap}"
-        # native-addon-unreleased runs inside skiplabs/skip:latest on docker queue
-        # and captures _ci_root before cd so EXIT cleanup removes repo-root dirs
-        assert by_key["native-addon-unreleased"]["agents"] == {"queue": "dk-lg"}
-        assert "docker run --rm" in by_key["native-addon-unreleased"]["command"]
-        assert '_ci_root="$PWD"' in by_key["native-addon-unreleased"]["command"]
-        assert (
-            '"$_ci_root/build"' in by_key["native-addon-unreleased"]["command"]
-        )
-        assert (
-            "mirror.example/hub/skiplabs/skip:latest"
-            in by_key["native-addon-unreleased"]["command"]
-        )
-        # docker-publish queues, isolated DOCKER_CONFIG, and valid artifact download
-        assert by_key["docker-publish-amd64"]["agents"] == {"queue": "dk-lg"}
-        assert by_key["docker-publish-arm64"]["agents"] == {"queue": "dk-arm"}
-        assert by_key["docker-publish-merge"]["agents"] == {"queue": "dk-sm"}
+        # native-addon-unreleased and check-examples run on K8s queue with dockerd sidecar
+        for dk_key in ("native-addon-unreleased", "check-examples"):
+            assert by_key[dk_key]["agents"] == {
+                "queue": "k8s-q",
+                "resource_class": "lg",
+            }
+            assert (
+                by_key[dk_key]["env"]["DOCKER_HOST"] == "tcp://127.0.0.1:2375"
+            )
+            dk_sc = by_key[dk_key]["plugins"][0]["kubernetes"]["sidecars"][0]
+            assert dk_sc["name"] == "dockerd"
+            assert dk_sc["image"] == "reg.example/docker:dind"
+            assert dk_sc["securityContext"] == {"privileged": True}
+            assert "--config-file=/etc/docker/daemon.json" in dk_sc["args"]
+            mount_names = [m["name"] for m in dk_sc["volumeMounts"]]
+            assert mount_names == ["workspace", "workspace", "dockerd-cfg"]
+        # docker-publish runs on K8s/arm64 queues with rootless buildkitd sidecar
+        assert by_key["docker-publish-amd64"]["agents"] == {
+            "queue": "k8s-q",
+            "resource_class": "lg",
+        }
+        assert by_key["docker-publish-arm64"]["agents"] == {
+            "queue": "arm64-q",
+            "resource_class": "arm64",
+        }
+        assert by_key["docker-publish-merge"]["agents"] == {
+            "queue": "k8s-q",
+            "resource_class": "sm",
+        }
+        for arch_key in ("docker-publish-amd64", "docker-publish-arm64"):
+            assert (
+                by_key[arch_key]["env"]["BUILDKIT_HOST"]
+                == "tcp://localhost:1234"
+            )
+            bk_sc = by_key[arch_key]["plugins"][0]["kubernetes"]["sidecars"][0]
+            assert bk_sc["name"] == "buildkitd"
+            assert (
+                bk_sc["image"]
+                == "mirror.example/hub/moby/buildkit:v0.33.1-rootless"
+            )
+            assert "--config" in bk_sc["args"]
+            assert bk_sc["volumeMounts"] == [
+                {
+                    "name": "buildkitd-cfg",
+                    "mountPath": "/etc/buildkit",
+                    "readOnly": True,
+                }
+            ]
+            assert (
+                "docker buildx create --name ci-buildkit --driver remote"
+                in by_key[arch_key]["command"]
+            )
         for pub_key in (
             "docker-publish-amd64",
             "docker-publish-arm64",
@@ -451,11 +490,6 @@ def test_buildkite_render_all_features() -> None:
         assert (
             ".buildkite-artifacts/docker-meta"
             in by_key["docker-publish-merge"]["command"]
-        )
-        # sync-to-upstream carries concurrency & secret
-        assert by_key["sync-to-upstream"]["secrets"] == ["UPSTREAM_SYNC_TOKEN"]
-        assert (
-            by_key["sync-to-upstream"]["concurrency_group"] == "skip/repo-sync"
         )
     finally:
         os.environ.clear()
@@ -742,7 +776,30 @@ def test_circleci_pkg_override_preserves_candidate_toolchain() -> None:
 
 
 def test_buildkite_main_push_guards_and_ordering() -> None:
-    spec = render.load_spec(SPEC_PATH)
+    real_spec = render.load_spec(SPEC_PATH)
+    # Build a synthetic main_push spec copy to keep exercising renderer
+    # ordering guards even when main_push auto-publish/post-merge jobs are off.
+    spec = copy.deepcopy(real_spec)
+    spec["EXTRA_JOBS"]["post-merge-hook"] = {
+        "label": "post-merge-hook",
+        "image": "skiplabs/skip:latest",
+        "size": "setup",
+        "submodules": False,
+        "timeout_minutes": 10,
+        "steps": [{"name": "hook", "command": "true"}],
+    }
+    spec["PIPELINE"]["main_push"] = {
+        "branch": "main",
+        "extra_pipelines": [
+            {
+                "trigger_extra_job": "docker-publish",
+                "pipeline": "docker-publish",
+                "gate_key": "docker-publish-merge",
+            }
+        ],
+        "post_merge_extra_jobs": ["post-merge-hook"],
+        "skip_post_merge_sources": ["schedule"],
+    }
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         for rel in (
@@ -815,7 +872,7 @@ def test_buildkite_main_push_guards_and_ordering() -> None:
             if yaml is not None:
                 pr_doc = _parse_yaml(pr_yaml, "fork pr from main")
                 pr_keys = {s["key"] for s in pr_doc["steps"]}
-                assert "sync-to-upstream" not in pr_keys, pr_keys
+                assert "post-merge-hook" not in pr_keys, pr_keys
                 assert "docker-publish-merge" not in pr_keys, pr_keys
                 assert "all-checks" in pr_keys
 
@@ -830,7 +887,7 @@ def test_buildkite_main_push_guards_and_ordering() -> None:
             if yaml is not None:
                 pr_doc2 = _parse_yaml(pr_yaml2, "fork pr no override")
                 pr_keys2 = {s["key"] for s in pr_doc2["steps"]}
-                assert "sync-to-upstream" not in pr_keys2, pr_keys2
+                assert "post-merge-hook" not in pr_keys2, pr_keys2
                 assert "docker-publish-merge" not in pr_keys2, pr_keys2
 
             # 2. Scheduled build on main without _PIPELINE_RUNTYPE skips both publish and sync
@@ -844,7 +901,7 @@ def test_buildkite_main_push_guards_and_ordering() -> None:
                 assert sched_keys == {"all-checks"}, sched_keys
 
             # 3. Multi-commit main push with CI_BEFORE_COMMIT schedules docker-publish
-            #    AND makes sync-to-upstream depend on docker-publish-merge
+            #    AND makes post-merge-hook depend on docker-publish-merge
             os.environ["BUILDKITE_SOURCE"] = "webhook"
             os.environ["CI_BEFORE_COMMIT"] = base_sha
             main_yaml = render.render_buildkite(spec, tmp_path)
@@ -852,13 +909,80 @@ def test_buildkite_main_push_guards_and_ordering() -> None:
                 main_doc = _parse_yaml(main_yaml, "main multi-commit push")
                 by_key = {s["key"]: s for s in main_doc["steps"]}
                 assert "docker-publish-merge" in by_key, by_key.keys()
-                assert "sync-to-upstream" in by_key, by_key.keys()
-                assert "docker-publish-merge" in by_key["sync-to-upstream"].get(
+                assert "post-merge-hook" in by_key, by_key.keys()
+                assert "docker-publish-merge" in by_key["post-merge-hook"].get(
                     "depends_on", []
-                ), by_key["sync-to-upstream"]
+                ), by_key["post-merge-hook"]
+
+            # 4. Default spec emits only all-checks on main push
+            real_main_yaml = render.render_buildkite(real_spec, tmp_path)
+            if yaml is not None:
+                real_main_doc = _parse_yaml(real_main_yaml, "default main")
+                assert {s["key"] for s in real_main_doc["steps"]} == {
+                    "all-checks"
+                }
         finally:
             os.environ.clear()
             os.environ.update(env_backup)
+
+
+def test_buildkite_pre_submodule_cmd() -> None:
+    if yaml is None:
+        return
+    spec = render.load_spec(SPEC_PATH)
+    env_backup = dict(os.environ)
+    orig_selector = render.run_selector
+    try:
+        os.environ.update(
+            {
+                "BUILDKITE_QUEUE_K8S": "k8s-q",
+                "BUILDKITE_QUEUE_ARM64": "arm64-q",
+                "BUILDKITE_RC_SMALL": "sm",
+                "BUILDKITE_RC_LARGE": "lg",
+                "BUILDKITE_RC_ARM64": "arm64",
+                "BUILDKITE_PRE_SUBMODULE_CMD": (
+                    "git config --global url.https://example.invalid/.insteadOf "
+                    "https://github.com/"
+                ),
+                "BUILDKITE_BRANCH": "feat",
+                "BUILDKITE_PULL_REQUEST": "false",
+                "_PIPELINE_RUNTYPE": "",
+            }
+        )
+        render.run_selector = lambda *a, **kw: render.parse_selection(
+            "JOB compiler\nPKG skiplang/skjson skjson tests\n"
+        )
+        parsed = _parse_yaml(
+            render.render_buildkite(spec, REPO_ROOT), "pre-submodule-pr"
+        )
+        by_key = {s["key"]: s for s in parsed["steps"]}
+        for key in ("compiler", "skjson"):
+            cmd = by_key[key]["command"]
+            pre_idx = cmd.index("url.https://example.invalid/.insteadOf")
+            sub_idx = cmd.index("git submodule update --init")
+            assert pre_idx < sub_idx, key
+
+        os.environ["_PIPELINE_RUNTYPE"] = "docker-publish"
+        dp = _parse_yaml(
+            render.render_buildkite(spec, REPO_ROOT), "pre-submodule-dp"
+        )
+        dp_by_key = {s["key"]: s for s in dp["steps"]}
+        for key in ("docker-publish-amd64", "docker-publish-arm64"):
+            cmd = dp_by_key[key]["command"]
+            pre_idx = cmd.index("url.https://example.invalid/.insteadOf")
+            sub_idx = cmd.index(
+                "git submodule update --init --depth=1 "
+                "skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
+            )
+            assert pre_idx < sub_idx, key
+        assert (
+            "url.https://example.invalid/"
+            not in dp_by_key["check-ci-images"]["command"]
+        )
+    finally:
+        render.run_selector = orig_selector
+        os.environ.clear()
+        os.environ.update(env_backup)
 
 
 def main() -> int:
@@ -876,6 +1000,7 @@ def main() -> int:
         test_yaml_serializer_edge_cases,
         test_parse_selection_and_list_images_edge_cases,
         test_docker_publish_arches_run_in_parallel,
+        test_buildkite_pre_submodule_cmd,
     ]
     for fn in tests:
         fn()

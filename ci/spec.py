@@ -24,17 +24,12 @@ PIPELINE = {
         "main_message": "All main checks completed",
     },
     # Buildkite behavior on pushes to `main` (PR CI already validated the merge
-    # candidate): run matching named pipelines and post-merge sync.
+    # candidate). Mirror sync is disabled, and `docker-publish` stays manual
+    # (`_PIPELINE_RUNTYPE=docker-publish`) until registry push auth is wired.
     "main_push": {
         "branch": "main",
-        "extra_pipelines": [
-            {
-                "trigger_extra_job": "docker-publish",
-                "pipeline": "docker-publish",
-                "gate_key": "docker-publish-merge",
-            },
-        ],
-        "post_merge_extra_jobs": ["sync-to-upstream"],
+        "extra_pipelines": [],
+        "post_merge_extra_jobs": [],
         "skip_post_merge_sources": ["schedule"],
     },
 }
@@ -62,6 +57,10 @@ SIZES = {
     "xlarge": {
         "circleci": "xlarge.gen2",
         "buildkite_rc_env": "BUILDKITE_RC_XLARGE",
+    },
+    "arm64": {
+        "buildkite_queue_env": "BUILDKITE_QUEUE_ARM64",
+        "buildkite_rc_env": "BUILDKITE_RC_ARM64",
     },
 }
 
@@ -204,6 +203,111 @@ SERVICES = {
 
 # Core CI jobs scheduled by the selector and rendered for BOTH CircleCI and
 # Buildkite.
+# Kubernetes sidecars attached on Buildkite pods that have no host Docker
+# daemon. Default images come from Docker Hub (prefixed by CI_IMAGE_PREFIX if
+# set) and can be overridden with BUILDKITE_DOCKERD_IMAGE /
+# BUILDKITE_BUILDKITD_IMAGE; optional cluster ConfigMap/workspace mounts are
+# wired via BUILDKITE_{DOCKERD,BUILDKITD}_CONFIG_VOLUME and
+# BUILDKITE_SIDECAR_WORKSPACE_VOLUME.
+BUILDKITE_SIDECARS = {
+    "dockerd": {
+        "image": "docker:29.10.1-dind",
+        "image_env": "BUILDKITE_DOCKERD_IMAGE",
+        "env": {
+            "DOCKER_HOST": "tcp://127.0.0.1:2375",
+        },
+        "args": [
+            "dockerd",
+            "--host=unix:///var/run/docker.sock",
+            "--host=tcp://127.0.0.1:2375",
+            "--tls=false",
+        ],
+        "config_volume_env": "BUILDKITE_DOCKERD_CONFIG_VOLUME",
+        "config_mount_path": "/etc/docker",
+        "config_args": ["--config-file=/etc/docker/daemon.json"],
+        "workspace_volume_env": "BUILDKITE_SIDECAR_WORKSPACE_VOLUME",
+        "workspace_mounts": [
+            {
+                "mountPath": "/tmp",
+                "subPathExpr": "$(POD_NAME)/tmp",
+            },
+            {
+                "mountPath": "/var/lib/docker",
+                "subPathExpr": "$(POD_NAME)/dockerd",
+            },
+        ],
+        "securityContext": {
+            "privileged": True,
+        },
+        "resources": {
+            "requests": {
+                "cpu": "500m",
+                "memory": "1Gi",
+            },
+            "limits": {
+                "cpu": "4",
+                "memory": "8Gi",
+            },
+        },
+        "startupProbe": {
+            "exec": {
+                "command": [
+                    "docker",
+                    "--host",
+                    "tcp://127.0.0.1:2375",
+                    "info",
+                ],
+            },
+            "periodSeconds": 2,
+            "failureThreshold": 60,
+        },
+    },
+    "buildkitd": {
+        "image": "moby/buildkit:v0.33.1-rootless",
+        "image_env": "BUILDKITE_BUILDKITD_IMAGE",
+        "env": {
+            "BUILDKIT_HOST": "tcp://localhost:1234",
+        },
+        "args": [
+            "--addr",
+            "tcp://0.0.0.0:1234",
+            "--oci-worker-no-process-sandbox",
+        ],
+        "config_volume_env": "BUILDKITE_BUILDKITD_CONFIG_VOLUME",
+        "config_mount_path": "/etc/buildkit",
+        "config_args": ["--config", "/etc/buildkit/buildkitd.toml"],
+        "securityContext": {
+            "runAsUser": 1000,
+            "runAsGroup": 1000,
+            "seccompProfile": {"type": "Unconfined"},
+            "appArmorProfile": {"type": "Unconfined"},
+        },
+        "resources": {
+            "requests": {
+                "cpu": "500m",
+                "memory": "1Gi",
+            },
+            "limits": {
+                "cpu": "4",
+                "memory": "8Gi",
+            },
+        },
+        "startupProbe": {
+            "exec": {
+                "command": [
+                    "buildctl",
+                    "--addr",
+                    "tcp://localhost:1234",
+                    "debug",
+                    "workers",
+                ],
+            },
+            "periodSeconds": 2,
+            "failureThreshold": 60,
+        },
+    },
+}
+
 JOBS = {
     # Formatting and shell gate (`make check-fmt` + `make check-sh`). Scheduled
     # only when the diff touches a file those targets cover, so doc-only changes
@@ -396,17 +500,7 @@ JOBS = {
         "size": "large",
         "submodules": True,
         "remote_docker": True,
-        "docker_queue": "large",
-        # On Buildkite Docker-host queues, run inside the job's container image
-        # with /var/run/docker.sock mounted so node/npm/jq/docker buildx match
-        # CircleCI regardless of host packages.
-        "docker_run_in_image": True,
-        "docker_cleanup_paths": [
-            "build",
-            "node_modules",
-            "skipruntime-ts/node_modules",
-            "skipruntime-ts/tests/native_addon_unreleased/build",
-        ],
+        "buildkite_sidecars": ["dockerd"],
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
@@ -453,7 +547,7 @@ JOBS = {
         "size": "large",
         "submodules": True,
         "remote_docker": True,
-        "docker_queue": "large",
+        "buildkite_sidecars": ["dockerd"],
         "buildkite_image_env": {"CURL_IMAGE": "cimg/base:2025.01"},
         "timeout_minutes": 30,
         "steps": [
@@ -542,42 +636,12 @@ EXTRA_JOBS = {
     },
     "check-ci-images": {
         "label": ":mag: check-ci-images",
-        "docker_queue": "small",
+        "image": "skiplabs/skip:latest",
+        "size": "small",
         "submodules": False,
         "timeout_minutes": 10,
         "steps": [
             {"name": "Check CI images", "command": "./bin/check_ci_images.sh"},
-        ],
-    },
-    "sync-from-upstream": {
-        "label": ":arrows_counterclockwise: Sync upstream -> mirror (skip)",
-        "image": "skiplabs/skip:latest",
-        "size": "setup",
-        "submodules": False,
-        "timeout_minutes": 15,
-        "concurrency": 1,
-        "concurrency_group": "skip/repo-sync",
-        "steps": [
-            {
-                "name": "Sync upstream -> mirror",
-                "command": "bin/ci_sync_repos.sh --mode from-upstream --repo skip",
-            },
-        ],
-    },
-    "sync-to-upstream": {
-        "label": ":arrows_counterclockwise: Sync mirror -> upstream (skip)",
-        "image": "skiplabs/skip:latest",
-        "size": "setup",
-        "submodules": False,
-        "timeout_minutes": 15,
-        "concurrency": 1,
-        "concurrency_group": "skip/repo-sync",
-        "secrets": ["UPSTREAM_SYNC_TOKEN"],
-        "steps": [
-            {
-                "name": "Sync mirror -> upstream",
-                "command": "bin/ci_sync_repos.sh --mode to-upstream --repo skip",
-            },
         ],
     },
 }
@@ -585,16 +649,14 @@ EXTRA_JOBS = {
 # Named Buildkite pipelines invoked via `_PIPELINE_RUNTYPE=<name>` or triggered
 # on `main` pushes via `PIPELINE["main_push"]["extra_pipelines"]`.
 NAMED_PIPELINES = {
-    "sync": {
-        "extra_jobs": ["sync-from-upstream"],
-    },
     "docker-publish": {
         "diff_extra_jobs": ["check-ci-images", "docker-publish"],
         "steps": [
             {
                 "key": "check-ci-images",
                 "label": ":mag: Check CI Docker images",
-                "docker_queue": "small",
+                "image": "skiplabs/skip:latest",
+                "size": "small",
                 "timeout_minutes": 10,
                 "retry": True,
                 "command": "./bin/check_ci_images.sh",
@@ -602,7 +664,8 @@ NAMED_PIPELINES = {
             {
                 "key": "docker-publish-check-access",
                 "label": ":key: Check Docker Hub push access",
-                "docker_queue": "small",
+                "image": "skiplabs/skip:latest",
+                "size": "small",
                 "timeout_minutes": 10,
                 "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
                 "command": "./bin/check_push_access.sh",
@@ -614,7 +677,13 @@ NAMED_PIPELINES = {
                     "check-ci-images",
                     "docker-publish-check-access",
                 ],
-                "docker_queue": "large",
+                "image": "skiplabs/skip:latest",
+                "size": "large",
+                "buildkite_sidecars": ["buildkitd"],
+                "submodules": [
+                    "skiplang/compiler/bootstrap",
+                    "skiplang/prelude/libbacktrace",
+                ],
                 "timeout_minutes": 60,
                 "concurrency": 1,
                 "concurrency_group": "skip/docker-publish-amd64",
@@ -623,12 +692,11 @@ NAMED_PIPELINES = {
                     ".buildkite-artifacts/docker-meta/amd64.json"
                 ],
                 "command": (
-                    "git submodule update --init --depth=1 "
-                    "skiplang/compiler/bootstrap skiplang/prelude/libbacktrace\n"
                     "DOCKER_CONFIG=$(mktemp -d)\n"
                     "export DOCKER_CONFIG\n"
                     "trap 'docker logout >/dev/null 2>&1 || true; rm -rf \"$DOCKER_CONFIG\"' EXIT\n"
                     'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
+                    'docker buildx create --name ci-buildkit --driver remote "$BUILDKIT_HOST" --use\n'
                     "./bin/ci_docker_publish.sh build-arch amd64 linux/amd64 "
                     ".buildkite-artifacts/docker-meta/amd64.json"
                 ),
@@ -640,7 +708,13 @@ NAMED_PIPELINES = {
                     "check-ci-images",
                     "docker-publish-check-access",
                 ],
-                "docker_queue": "arm64",
+                "image": "skiplabs/skip:latest",
+                "size": "arm64",
+                "buildkite_sidecars": ["buildkitd"],
+                "submodules": [
+                    "skiplang/compiler/bootstrap",
+                    "skiplang/prelude/libbacktrace",
+                ],
                 "timeout_minutes": 60,
                 "concurrency": 1,
                 "concurrency_group": "skip/docker-publish-arm64",
@@ -649,12 +723,11 @@ NAMED_PIPELINES = {
                     ".buildkite-artifacts/docker-meta/arm64.json"
                 ],
                 "command": (
-                    "git submodule update --init --depth=1 "
-                    "skiplang/compiler/bootstrap skiplang/prelude/libbacktrace\n"
                     "DOCKER_CONFIG=$(mktemp -d)\n"
                     "export DOCKER_CONFIG\n"
                     "trap 'docker logout >/dev/null 2>&1 || true; rm -rf \"$DOCKER_CONFIG\"' EXIT\n"
                     'printf \'%s\' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin\n'
+                    'docker buildx create --name ci-buildkit --driver remote "$BUILDKIT_HOST" --use\n'
                     "./bin/ci_docker_publish.sh build-arch arm64 linux/arm64 "
                     ".buildkite-artifacts/docker-meta/arm64.json"
                 ),
@@ -668,7 +741,8 @@ NAMED_PIPELINES = {
                     "docker-publish-amd64",
                     "docker-publish-arm64",
                 ],
-                "docker_queue": "small",
+                "image": "skiplabs/skip:latest",
+                "size": "small",
                 "timeout_minutes": 15,
                 "concurrency": 1,
                 "concurrency_group": "skip/docker-publish-merge",
