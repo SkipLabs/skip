@@ -1128,6 +1128,159 @@ fun testAdversarialEdgeCases(): void {
   );
 }
 
+// 12. Direct-devirtualized @tagged_int virtual calls: invoke (throwing),
+//     multi-return tuple, void return, shared inherited method, and scrutinee
+//     local-box reassignment between matches.
+base class VCallBase {
+  fun checked(limit: Int): Int;
+  fun pair(): (Int, Int);
+  fun bump(out: mutable Vector<Int>): void;
+  overridable fun sharedOffset(): Int {
+    this match {
+    | VCallA(v) -> v + 10
+    | VCallB(v) -> v + 20
+    | VCallHeap(v, _) -> v + 30
+    }
+  }
+}
+
+@tagged_int
+class VCallA(
+  v: Int,
+) extends VCallBase {
+  fun checked(limit: Int): Int {
+    if (this.v > limit) throw TaggedExn(this.v);
+    this.v * 2
+  }
+  fun pair(): (Int, Int) {
+    (1, this.v)
+  }
+  fun bump(out: mutable Vector<Int>): void {
+    out.push(this.v + 1)
+  }
+}
+
+@tagged_int
+class VCallB(
+  v: Int,
+) extends VCallBase {
+  fun checked(limit: Int): Int {
+    if (this.v < -limit) throw TaggedExn(this.v);
+    this.v * 3
+  }
+  fun pair(): (Int, Int) {
+    (2, this.v)
+  }
+  fun bump(out: mutable Vector<Int>): void {
+    out.push(this.v + 2)
+  }
+}
+
+class VCallHeap(v: Int, tag: String) extends VCallBase {
+  fun checked(limit: Int): Int {
+    if (this.v == limit) throw TaggedExn(this.v);
+    this.v + 100
+  }
+  fun pair(): (Int, Int) {
+    (3, this.v)
+  }
+  fun bump(out: mutable Vector<Int>): void {
+    out.push(this.v + 3)
+  }
+}
+
+@no_inline
+fun callChecked(x: VCallBase, limit: Int): Int {
+  try {
+    x.checked(limit)
+  } catch {
+  | TaggedExn(c) -> -c
+  | _ -> -999
+  }
+}
+
+@no_inline
+fun callPair(x: VCallBase): (Int, Int) {
+  x.pair()
+}
+
+@no_inline
+fun callBump(x: VCallBase, out: mutable Vector<Int>): void {
+  x.bump(out)
+}
+
+@no_inline
+fun callShared(x: VCallBase): Int {
+  x.sharedOffset()
+}
+
+@no_inline
+fun matchAfterReassign(init: VCallBase, repl: VCallBase): Int {
+  cur = init;
+  a = cur match {
+  | VCallA(v) -> v
+  | VCallB(v) -> v * 2
+  | VCallHeap(v, _) -> v * 3
+  };
+  !cur = repl;
+  b = cur match {
+  | VCallA(v) -> v
+  | VCallB(v) -> v * 2
+  | VCallHeap(v, _) -> v * 3
+  };
+  a + b
+}
+
+fun testVirtualAndDispatchEdgeCases(): void {
+  // Throwing virtual calls (IR.Invoke) across tagged imm, overflow box, heap
+  invariant(callChecked(VCallA(5), 10) == 10, "invoke A ok");
+  invariant(callChecked(VCallA(15), 10) == -15, "invoke A throw");
+  invariant(
+    callChecked(VCallA(Int::max), 10) == -Int::max,
+    "invoke A overflow throw",
+  );
+  invariant(callChecked(VCallB(-5), 10) == -15, "invoke B ok");
+  invariant(callChecked(VCallB(-15), 10) == 15, "invoke B throw");
+  invariant(
+    callChecked(VCallB(Int::min), Int::max) == Int::min,
+    "invoke B overflow min",
+  );
+  invariant(callChecked(VCallHeap(7, "h"), 10) == 107, "invoke H ok");
+  invariant(callChecked(VCallHeap(10, "h"), 10) == -10, "invoke H throw");
+
+  // Multi-return (tuple) virtual call
+  invariant(callPair(VCallA(-1)) == (1, -1), "pair A -1");
+  invariant(callPair(VCallA(Int::max)) == (1, Int::max), "pair A max");
+  invariant(callPair(VCallB(42)) == (2, 42), "pair B 42");
+  invariant(callPair(VCallB(Int::min)) == (2, Int::min), "pair B min");
+  invariant(callPair(VCallHeap(9, "h")) == (3, 9), "pair H 9");
+
+  // Void-returning virtual call
+  out = mutable Vector<Int>[];
+  callBump(VCallA(-1), out);
+  callBump(VCallB(10), out);
+  callBump(VCallA(Int::min), out);
+  callBump(VCallHeap(5, "h"), out);
+  invariant(out.collect(Array) == Array[0, 12, Int::min + 1, 8], "void vcall");
+
+  // Shared non-overridden virtual method on multi-tagged hierarchy
+  invariant(callShared(VCallA(5)) == 15, "shared A");
+  invariant(callShared(VCallB(5)) == 25, "shared B");
+  invariant(callShared(VCallA(Int::max - 10)) == Int::max, "shared A ovf");
+  invariant(callShared(VCallHeap(5, "h")) == 35, "shared H");
+
+  // Scrutinee local-box reassignment between matches
+  invariant(matchAfterReassign(VCallA(7), VCallB(10)) == 27, "reassign A->B");
+  invariant(
+    matchAfterReassign(VCallA(Int::max), VCallA(1)) == Int::max + 1,
+    "reassign ovf->imm",
+  );
+  invariant(
+    matchAfterReassign(VCallHeap(4, "h"), VCallA(-3)) == 9,
+    "reassign H->A",
+  );
+}
+
 @exptest
 fun main(): void {
   testSingle();
@@ -1141,6 +1294,8 @@ fun main(): void {
   testMultiParentOverflowGap();
   localGC();
   testAdversarialEdgeCases();
+  localGC();
+  testVirtualAndDispatchEdgeCases();
   print_string("Pass");
 }
 
