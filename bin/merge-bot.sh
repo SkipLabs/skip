@@ -443,7 +443,7 @@ JQ_SCAN="$JQ_DEFS"'
       fork: ((.headRepositoryOwner.login // "") != $owner),
       headRepoUrl: ("https://github.com/" + (.headRepositoryOwner.login // "") + "/" + (.headRepository.name // "") + ".git")
     }
-] | sort_by(if .upToDate then 0 else 1 end, .expectedCiSeconds, .number)'
+] | sort_by(if .upToDate then [0, (if .viaLabel then 1 else 0 end), -(.expectedCiSeconds // 0), .number] else [1, 0, .expectedCiSeconds, .number] end)'
 
 # Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
 # Output: red-CI queued PRs (retry-red candidates), fastest expected CI first.
@@ -519,16 +519,17 @@ JQ_INFLIGHT="$JQ_DEFS"'
   | select((needs_rebase | not) and (ci_state == "pending"))
   | {
       number, title, branch: .headRefName, headRefOid, mergeStateStatus,
+      expectedCiSeconds: ci_est,
       checksDone: ((rollup | length) - (pending_checks | length)),
       checksTotal: (rollup | length)
     }
-] | sort_by(.number)'
+] | sort_by(-(.expectedCiSeconds // 0), .number)'
 
 # Input: scan output array. Output: scheduling decision.
 # shellcheck disable=SC2016
 JQ_PICK="$JQ_DEFS"'
 if ([.[] | select(.upToDate)] | length) > 0 then
-  ([.[] | select(.upToDate)] | min_by(.number)) as $p |
+  ([.[] | select(.upToDate)] | sort_by((if (.viaLabel // false) then 1 else 0 end), -(.expectedCiSeconds // 0), .number) | .[0]) as $p |
   (if ($p.viaLabel // false) then {action: "wait", pr: $p.number, viaLabel: true}
    else {action: "wait", pr: $p.number} end)
 elif ([.[] | select(.needsRebase)] | length) > 0 then
@@ -813,7 +814,7 @@ cmd_board() {
         echo "current: $cur"
     fi
     echo "next: $(jq -c .decision <<<"$d")"
-    if [ "$(jq '(.racing // []) | length' <<<"$d")" -gt 0 ]; then
+    if [ "$(jq '(.racing // []) | length' <<<"$d")" -gt 1 ]; then
         echo
         echo "racing (up-to-date + auto-merge + CI running):"
         jq -r '(.racing // [])[] | "  #\(.number)\t\(.mergeStateStatus)\t\(.title)"' <<<"$d"
@@ -1090,7 +1091,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     else
         local -a racing_rows=()
         while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), ((.checksDone // 0)|tostring), ((.checksTotal // 0)|tostring), .title] | @tsv' <<<"$d")
-        if [ "${#racing_rows[@]}" -gt 0 ]; then
+        if [ "${#racing_rows[@]}" -gt 1 ]; then
             frame+=("$(tui_hline '├' ' RACING (up-to-date + auto-merge + CI running) ' '┤' "$W")")
             local w_rpr=4 w_rmss=7 w_rchk=0 rnum rmss rdone rtot rchk rtitle rline
             for line in "${racing_rows[@]}"; do
@@ -2233,6 +2234,42 @@ cmd_unauto() {
     log "PR $n: auto-merge disabled"
 }
 
+demote_racing_pr() { # $1=pr $2=keeper_pr — move racing PR from auto-merge to $QUEUE_LABEL + comment
+    local n=$1 keeper=$2 id body
+    resolve_repo
+    if [ -z "$QUEUE_LABEL" ]; then
+        log "PR $n: QUEUE_LABEL is empty; cannot demote racing PR without dropping it from queue"
+        return 1
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY-RUN: would demote racing PR $n (keeping #$keeper): add '$QUEUE_LABEL', disable auto-merge, comment"
+        return 0
+    fi
+    # Add the queue label BEFORE disabling auto-merge so the PR never drops out of the queue.
+    if ! ghw pr edit "$n" --add-label "$QUEUE_LABEL" >/dev/null 2>>"$LOG_FILE"; then
+        log "PR $n: failed to add '$QUEUE_LABEL' while demoting racing PR; leaving auto-merge intact"
+        return 1
+    fi
+    id=$(ghw pr view "$n" --json id --jq .id 2>>"$LOG_FILE") || {
+        log "PR $n: failed to look up node id while demoting racing PR"
+        return 1
+    }
+    # shellcheck disable=SC2016 # single quotes intentional: GraphQL query
+    gha graphql \
+        -f query='mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){pullRequest{number}}}' \
+        -F id="$id" >/dev/null 2>>"$LOG_FILE" || {
+        log "PR $n: failed to disable auto-merge while demoting racing PR"
+        return 1
+    }
+    body=$(mktemp)
+    cat >"$body" <<EOF
+**merge-bot:** PR #$keeper is also up-to-date with CI running and has a longer expected CI. To avoid a rebase race, auto-merge has been disabled on this PR and the \`$QUEUE_LABEL\` label has been added so it stays in the merge queue and will be handled next.
+EOF
+    cmd_comment "$n" "$body" || log "PR $n: failed to post racing-demotion comment"
+    rm -f "$body"
+    log "PR $n: demoted racing PR (keeping #$keeper): disabled auto-merge, added '$QUEUE_LABEL', commented"
+}
+
 # ---------------------------------------------------------------------------
 # fixer sub-agents (conflicts / CI) and skip protocol
 # ---------------------------------------------------------------------------
@@ -2611,15 +2648,25 @@ cmd_run() {
         if inflight=$(scan_json "$JQ_INFLIGHT"); then
             ipr=""
             ihead=""
+            local -a racing_others=()
             while IFS=$'\t' read -r cand_pr cand_head; do
                 [ -n "$cand_pr" ] || continue
                 if [[ "$inflight_timed_out" != *" ${cand_pr}:${cand_head} "* ]]; then
-                    ipr=$cand_pr
-                    ihead=$cand_head
-                    break
+                    if [ -z "$ipr" ]; then
+                        ipr=$cand_pr
+                        ihead=$cand_head
+                    else
+                        racing_others+=("$cand_pr")
+                    fi
                 fi
             done < <(jq -r '.[] | [(.number | tostring), (.headRefOid // "")] | @tsv' <<<"$inflight")
             if [ -n "$ipr" ]; then
+                if [ "${#racing_others[@]}" -gt 0 ]; then
+                    local rpr
+                    for rpr in "${racing_others[@]}"; do
+                        demote_racing_pr "$rpr" "$ipr" || log "PR $rpr: failed to demote racing PR (keeping #$ipr)"
+                    done
+                fi
                 log "PR $ipr is auto-merge + up-to-date with non-red CI running; waiting up to ${CI_TIMEOUT}s before picking another PR"
                 set_bot_action "waiting on in-flight PR #$ipr (CI running)"
                 irc=0
@@ -2993,6 +3040,24 @@ cmd_selftest() {
         "[40,41]" "$(jq -c '[.[].number]' <<<"$qscan")"
     check "queue label: pick flags viaLabel on up-to-date PR (#40)" \
         '{"action":"wait","pr":40,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$qscan")"
+    local fx_qmulti qmulti_scan
+    fx_qmulti=$(jq '. + [
+      {"number": 43, "title": "clean compiler label (1500s)", "baseRefName": "main", "headRefName": "q43", "body": "",
+       "author": {"login": "x"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [{"name": "merge-queue"}], "isDraft": false, "autoMergeRequest": null, "maintainerCanModify": true,
+       "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "headRefOid": "q43",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}],
+       "files": [{"path": "skiplang/compiler/src/foo.sk"}]},
+      {"number": 44, "title": "clean docs label (60s)", "baseRefName": "main", "headRefName": "q44", "body": "",
+       "author": {"login": "x"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [{"name": "merge-queue"}], "isDraft": false, "autoMergeRequest": null, "maintainerCanModify": true,
+       "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "headRefOid": "q44",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}],
+       "files": [{"path": "README.md"}]}
+    ]' <<<"$fx_qlabel")
+    qmulti_scan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$fx_qmulti")
+    check "queue label: pick prefers longest expected CI among up-to-date green PRs (#43 1500s over #40 600s and #44 60s)" \
+        '{"action":"wait","pr":43,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$qmulti_scan")"
     check "queue label: pick flags viaLabel on behind PR (#41)" \
         '{"action":"rebase","pr":41,"est":600,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$(jq 'map(select(.number != 40))' <<<"$qscan")")"
     check "queue label: board shows clean #40, behind #41, and stacked #42" \
@@ -3030,6 +3095,21 @@ cmd_selftest() {
     ]' <<<"$fx")
     check "inflight: selects only auto-merge + up-to-date + non-red pending CI PR (#30, ignoring BEHIND #10 / no-auto #31 / non-main #32 / red+running #33)" \
         "[30]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_INFLIGHT" <<<"$fx_inflight" | jq -c '[.[].number]')"
+    local fx_racing
+    fx_racing=$(jq '. + [
+      {number: 34, title: "racing compiler (1500s)", baseRefName: "main", headRefName: "f34",
+       headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false,
+       autoMergeRequest: {mergeMethod: "MERGE"}, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE",
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}],
+       files: [{path: "skiplang/compiler/src/foo.sk"}]},
+      {number: 35, title: "racing docs (60s)", baseRefName: "main", headRefName: "f35",
+       headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false,
+       autoMergeRequest: {mergeMethod: "MERGE"}, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE",
+       statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}],
+       files: [{path: "README.md"}]}
+    ]' <<<"$fx_inflight")
+    check "inflight: sorts multiple racing PRs by longest expected CI first (#34 1500s, #30 600s, #35 60s)" \
+        "[34,30,35]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_INFLIGHT" <<<"$fx_racing" | jq -c '[.[].number]')"
 
     # wait evaluation: post-push lag guards against stale DIRTY / stale CI failure
     local w_old_dirty w_new_dirty w_old_fail w_new_fail w_new_behind w_merged
@@ -3298,6 +3378,9 @@ EOF
     check "tui_draw: renders current action with elapsed time" "1" "$(grep -c '▶ current: waiting for CI & merge on PR #2066 (6m12s)' <<<"$td_inf_out")"
     check "tui_draw: shows wait-inflight racing count and human-readable next est" "1" "$(grep -c 'next:    wait on 2 racing PRs (up-to-date + CI running) · then REBASE #2055 (est 2m)' <<<"$td_inf_out")"
     check "tui_draw: renders RACING & ci-running with check progress" "1/2/1" "$(grep -c 'RACING (up-to-date' <<<"$td_inf_out")/$(grep -c '#2066.*14/22 checks.*first racer' <<<"$td_inf_out")/$(grep -c '#2068.*3/5 checks.*second racer' <<<"$td_inf_out")"
+    local td_one_racer_out
+    td_one_racer_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"wait-inflight","pr":2066,"count":1,"next":{"action":"idle"}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"only racer"}],"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: hides RACING section when only 1 PR is in-flight" "0" "$(grep -c 'RACING (up-to-date' <<<"$td_one_racer_out")"
     check "tui_draw: renders prominent DAEMON RUNNING banner and header badge" "1/1" \
         "$(grep -c '● DAEMON RUNNING (pid 1)' <<<"$td_inf_out")/$(grep -c '\[RUNNING\]' <<<"$td_inf_out")"
     local td_stale td_stale_out td_err_out
