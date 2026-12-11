@@ -3,11 +3,12 @@ name: ci-sizing
 description: >-
   Audit CI job resource usage (CPU, RAM, durations, credits, critical path) to
   right-size machine classes (downsize over-provisioned jobs, migrate gen1 to
-  gen2 or ARM gen2, or upsize saturated jobs to bigger classes such as
-  2xlarge.gen2 / 2xlarge+.gen2) and uncover parallelization, sharding, and
-  job-splitting opportunities. Load when the user asks to adapt or tune CI
-  machine sizes, analyze CI RAM/CPU usage, cut CI wall time or credit spend,
-  evaluate bigger CI runners, or find CI parallelization opportunities.
+  gen2 or ARM gen2, or upsize saturated jobs up to the org's CircleCI plan
+  ceiling — e.g. xlarge.gen2 / arm.xlarge.gen2 on Performance) and uncover
+  parallelization, sharding, and job-splitting opportunities. Load when the
+  user asks to adapt or tune CI machine sizes, analyze CI RAM/CPU usage, cut CI
+  wall time or credit spend, evaluate bigger CI runners, or find CI
+  parallelization opportunities.
 ---
 
 # ci-sizing
@@ -23,9 +24,9 @@ Decide from the user's prompt and session context whether to stop at a report or
 apply changes:
 
 - **User explicitly asks to apply/migrate/open a PR** (e.g. "right-size CI and
-  open a PR", "migrate `compiler` to `2xlarge.gen2`"): run the audit, implement
-  the justified changes in a dedicated worktree/branch, validate locally, and
-  open a PR (never merge).
+  open a PR", "move `check-ts` to `large.gen2` and shard `skargo`"): run the
+  audit, implement the justified changes in a dedicated worktree/branch,
+  validate locally, and open a PR (never merge).
 - **User asks to analyze/check/audit, or intent is unclear**: produce a ranked
   **report only** (no edits), then explicitly suggest which clear wins could be
   applied in a follow-up PR and offer to open it.
@@ -131,10 +132,14 @@ command/script (`ci/spec.py` + `bin/ci_*.sh`, `.circleci/config.yml`,
      (e.g. `EXPECTED_SECONDS`) need refreshing or a monolithic test file needs
      splitting.
 4. **Scaling ceiling before upsizing**:
-   - Before recommending `2xlarge.gen2` (16 vCPU / 32 GB) or `2xlarge+.gen2`
-     (20 vCPU / 40 GB), verify the dominant step actually has ≥ 12–16 parallel
-     units of work (or is RAM-bound). Moving a 2-thread bottleneck from 8 to 16
-     vCPUs doubles credit cost for zero speedup.
+   - Check the org's CircleCI plan ceiling first (`SkipLabs` is on Performance,
+     where `2xlarge`, `2xlarge+`, and `arm.2xlarge` are **unavailable** — max
+     Docker classes are `xlarge.gen2` 8c/16G and `arm.xlarge.gen2` 8c/32G).
+   - Before upsizing any job (e.g. `medium.gen2` -> `large.gen2` or
+     `large.gen2` -> `xlarge.gen2`, or `2xlarge.gen2` on Scale plans), verify
+     the dominant step actually has enough parallel units of work (or is
+     RAM-bound). Moving a 1–2 thread bottleneck to 8 vCPUs doubles credit cost
+     for little speedup.
 
 Read `references/sizing-guide.md` for the full decision thresholds, CircleCI
 x86/ARM/VM tables, Buildkite tier alignment rules, and Skip/skjs invariants.
@@ -150,11 +155,11 @@ For each candidate job, evaluate:
    Gen2 is ~1.4x faster at +20% credits/min (often net faster *and* cheaper).
    Watch the gen2 cgroup virtual-memory limit (`SKIP_CAPACITY` for Skip
    binaries!).
-3. **Evaluate ARM gen2 (`arm.{medium,large,xlarge,2xlarge}.gen2`):**
+3. **Evaluate ARM gen2 (`arm.{medium,large,xlarge}.gen2` on Performance; `arm.2xlarge.gen2` on Scale only):**
    ARM gen2 Docker classes provide **2x RAM at 50% of x86 gen2 credits/min**
-   (e.g., `arm.2xlarge.gen2` is 16 vCPU / 64 GB for 48 cr/min — the same
-   credits/min as x86 `xlarge.gen2` 8 vCPU / 16 GB). Before recommending ARM
-   for a job:
+   (e.g., `arm.xlarge.gen2` is 8 vCPU / 32 GB for 24 cr/min — half the cost and
+   double the RAM of x86 `xlarge.gen2`, available on Performance plans). Before
+   recommending ARM for a job:
    - Verify every container image (primary + sidecars) publishes `linux/arm64`
      manifests (e.g. `docker manifest inspect` or `docker-bake.hcl`).
    - Exclude `remote_docker` jobs (CircleCI ARM Docker doesn't support standard
@@ -203,9 +208,10 @@ When implementing sizing or parallelization edits:
 1. **Work in a git worktree** on a dedicated branch; never edit the main
    checkout or push directly to `main`.
 2. **Keep repo-specific invariants in sync** (see `references/sizing-guide.md`):
-   - In `ci/spec.py` repos: add any new logical tiers (e.g. `"2xlarge"`,
-     `"2xlarge+"`, `"arm-xlarge"`) to `SIZES` with matching `buildkite_rc_env`
-     (`BUILDKITE_RC_2XLARGE`, etc.) so Buildkite rendering never breaks.
+   - In `ci/spec.py` repos: add any new logical tiers (e.g. `"arm-medium"`,
+     `"arm-large"`, `"arm-xlarge"`; `"2xlarge"` / `"2xlarge+"` only on Scale
+     plans) to `SIZES` with matching `buildkite_rc_env`
+     (`BUILDKITE_RC_ARM_XLARGE`, etc.) so Buildkite rendering never breaks.
    - Update `SKIP_CAPACITY` (~75% of container RAM) and `incremental_profile.py`
      `--rss-gib` (~RAM − 2 GiB) whenever a Skip job's container RAM changes.
    - Update worker counts (`SKTEST_JOBS`, `test_jobs`, `--jobs`, `JOBS`,

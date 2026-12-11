@@ -14,19 +14,19 @@ python3 scripts/collect.py --catalog
 
 ### Docker executor (x86 vs ARM, Gen1 vs Gen2)
 
-| Class | Arch | vCPUs | RAM | Credits/min | Suggested `SKIP_CAPACITY` | Suggested `--rss-gib` |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `small` / `small.gen2` | x86 | 1 | 2 GB | 5 / 6 | `1G` | `1` |
-| `medium` / `medium.gen2` | x86 | 2 | 4 GB | 10 / 12 | `3G` | `3` |
-| `medium+` / `medium+.gen2` | x86 | 3 | 6 GB | 15 / 18 | `4G` | `4` |
-| `large` / `large.gen2` | x86 | 4 | 8 GB | 20 / 24 | `6G` | `6` |
-| `xlarge` / `xlarge.gen2` | x86 | 8 | 16 GB | 40 / 48 | `12G` | `14` |
-| `2xlarge` / `2xlarge.gen2` | x86 | 16 | 32 GB | 80 / 96 | `24G` | `30` |
-| `2xlarge+` / `2xlarge+.gen2` | x86 | 20 | 40 GB | 100 / 120 | `30G` | `38` |
-| `arm.medium.gen2` | arm64 | 2 | 8 GB | 6 | `6G` | `6` |
-| `arm.large.gen2` | arm64 | 4 | 16 GB | 12 | `12G` | `14` |
-| `arm.xlarge.gen2` | arm64 | 8 | 32 GB | 24 | `24G` | `30` |
-| `arm.2xlarge.gen2` | arm64 | 16 | 64 GB | 48 | `48G` | `62` |
+| Class | Arch | Plan | vCPUs | RAM | Credits/min | Suggested `SKIP_CAPACITY` | Suggested `--rss-gib` |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `small` / `small.gen2` | x86 | Free / Perf+ | 1 | 2 GB | 5 / 6 | `1G` | `1` |
+| `medium` / `medium.gen2` | x86 | Free / Perf+ | 2 | 4 GB | 10 / 12 | `3G` | `3` |
+| `medium+` / `medium+.gen2` | x86 | Perf+ | 3 | 6 GB | 15 / 18 | `4G` | `4` |
+| `large` / `large.gen2` | x86 | Perf+ | 4 | 8 GB | 20 / 24 | `6G` | `6` |
+| `xlarge` / `xlarge.gen2` | x86 | Perf+ (max) | 8 | 16 GB | 40 / 48 | `12G` | `14` |
+| `2xlarge` / `2xlarge.gen2` | x86 | **Scale only** | 16 | 32 GB | 80 / 96 | `24G` | `30` |
+| `2xlarge+` / `2xlarge+.gen2` | x86 | **Scale only** | 20 | 40 GB | 100 / 120 | `30G` | `38` |
+| `arm.medium.gen2` | arm64 | Perf+ | 2 | 8 GB | 6 | `6G` | `6` |
+| `arm.large.gen2` | arm64 | Perf+ | 4 | 16 GB | 12 | `12G` | `14` |
+| `arm.xlarge.gen2` | arm64 | Perf+ (max) | 8 | 32 GB | 24 | `24G` | `30` |
+| `arm.2xlarge.gen2` | arm64 | **Scale only** | 16 | 64 GB | 48 | `48G` | `62` |
 
 Key facts that frequently trip people up:
 
@@ -58,8 +58,9 @@ Key facts that frequently trip people up:
   `ERROR (MAP FAILED): Cannot allocate memory` unless `SKIP_CAPACITY` is set
   below container RAM (~75% leaves OS/tooling headroom).
 - **ARM Gen2 economics:** `arm.<size>.gen2` costs **half** the credits/min of
-  x86 `<size>.gen2` while giving **2x RAM** (`arm.2xlarge.gen2` gives 16 vCPU /
-  64 GB for 48 cr/min — identical per-minute cost to x86 `xlarge.gen2`!).
+  x86 `<size>.gen2` while giving **2x RAM** (`arm.xlarge.gen2` gives 8 vCPU /
+  32 GB for 24 cr/min — half the cost and double the RAM of x86 `xlarge.gen2`,
+  and available on Performance plans).
   Caveats:
   1. Primary image and all sidecar images must have `linux/arm64` manifests.
      (`skiplabs/skip:latest`, `skiplabs/skiplang:latest`,
@@ -75,11 +76,17 @@ Key facts that frequently trip people up:
 
 ## 2. Decision Thresholds & Heuristics
 
-### When to upsize (including to `2xlarge.gen2` / `2xlarge+.gen2`)
+### When to upsize (within the plan ceiling)
 
-Consider upsizing when **any** of the following holds:
+Remember: on CircleCI **Performance** plans (including `SkipLabs`), `2xlarge`,
+`2xlarge+`, and `arm.2xlarge` are **unavailable** — Docker classes cap at
+`xlarge.gen2` (8c/16G) and `arm.xlarge.gen2` (8c/32G). Once a job is at the
+plan ceiling, scale horizontally via container sharding (`parallelism` /
+`shards`) or job splitting instead.
 
-- **RAM pressure (OOM risk):** peak RAM ≥ 80% of container RAM (or hitting
+Consider upsizing (within the plan ceiling) when **any** of the following holds:
+
+- **RAM pressure (OOM risk):** real peak RSS ≥ 80% of container RAM (or hitting
   `incremental_profile.py`'s `--rss-gib` guard). Note: if RAM is the only
   bottleneck and CPU is low, `arm.<same-cpu>.gen2` (2x RAM at 50% cost) can be
   a better fit than doubling x86 vCPUs.
@@ -89,8 +96,8 @@ Consider upsizing when **any** of the following holds:
   - **Scaling check (mandatory):** verify the dominant step has enough parallel
     work to use the extra vCPUs (and check if a hardcoded worker limit like
     `JOBS=8`, `SKARGO_JOBS=4`, `SKTEST_JOBS=12`, `--jobs 8` needs raising too).
-  - **Credit break-even:** moving `xlarge.gen2` (48 cr/min) -> `2xlarge.gen2`
-    (96 cr/min) doubles per-minute cost; if wall time drops by 45–50%, total
+  - **Credit break-even:** moving `large.gen2` (24 cr/min) -> `xlarge.gen2`
+    (48 cr/min) doubles per-minute cost; if wall time drops by 45–50%, total
     credits are nearly unchanged while critical-path latency is cut in half. On
     the critical path, even a 25–35% speedup can be worth modest extra credits
     if it brings the pipeline inside the 15–20 min CI budget.
@@ -216,15 +223,17 @@ In repos using `ci/spec.py` + `ci/render.py` (such as `SkipLabs/skip`):
 
 1. **Adding new size tiers to `SIZES` in `ci/spec.py`:**
    ```python
-   "2xlarge": {
-       "circleci": "2xlarge.gen2",
-       "buildkite_rc_env": "BUILDKITE_RC_2XLARGE",
+   "arm-large": {
+       "circleci": "arm.large.gen2",
+       "buildkite_rc_env": "BUILDKITE_RC_ARM_LARGE",
    },
-   "2xlarge+": {
-       "circleci": "2xlarge+.gen2",
-       "buildkite_rc_env": "BUILDKITE_RC_2XLARGE_PLUS",
+   "arm-xlarge": {
+       "circleci": "arm.xlarge.gen2",
+       "buildkite_rc_env": "BUILDKITE_RC_ARM_XLARGE",
    },
    ```
+   (Only add `"2xlarge"` / `"2xlarge+"` on CircleCI Scale/Custom orgs; they are
+   unavailable on Performance plans.)
    Every tier must define `buildkite_rc_env` (and CircleCI `circleci` when used
    by CircleCI jobs) so `ci/render.py` renders valid Buildkite pipelines even
    when `BUILDKITE_RC_*` env vars are unset in the bootstrap.
