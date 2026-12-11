@@ -81,15 +81,31 @@ mutable class Screen(
   private stdinFd: Int = 0,
   private stdoutFd: Int = 1,
   private mutable active: Bool = false,
+  private reader: mutable InputReader = mutable InputReader(0, 1),
 ) {
   @allow_tracked_call
   untracked static fun enter{
     stdinFd: Int = 0,
     stdoutFd: Int = 1,
   }: mutable Screen {
-    screen = mutable Screen(stdinFd, stdoutFd, false);
+    screen = mutable Screen(
+      stdinFd,
+      stdoutFd,
+      false,
+      mutable InputReader(stdinFd, stdoutFd),
+    );
     screen.activate();
     screen
+  }
+
+  @allow_tracked_call
+  untracked mutable fun pollEvent(
+    timeoutMs: Int,
+  ){
+    minCols: Int = 40,
+    minRows: Int = 10,
+  }: Event {
+    this.reader.pollEvent(timeoutMs){minCols, minRows}
   }
 
   private mutable fun activate(): void {
