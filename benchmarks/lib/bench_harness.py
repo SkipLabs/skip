@@ -1153,6 +1153,79 @@ def _unlink_worktree_submodule_symlinks(wt_path: Path) -> None:
             dst.mkdir(exist_ok=True)
 
 
+def materialize_worktree_submodule(
+    wt_path: Path, rel_path: str, reference_repo: Optional[Path] = None
+) -> None:
+    """Ensure ``wt_path / rel_path`` is a real submodule checkout, not a symlink.
+
+    Docker BuildKit cannot follow symlinks pointing outside the build context,
+    so suites that pass a temporary worktree as a build context must replace
+    symlinked submodules (and initialize absent ones) with real checkouts.
+    """
+    wt_path = wt_path.resolve()
+    dst = wt_path / rel_path
+    was_symlink = dst.is_symlink()
+    orig_target: Optional[Path] = None
+    ref_src: Optional[Path] = None
+
+    if was_symlink:
+        orig_target = Path(os.readlink(dst))
+        resolved_target = dst.resolve()
+        if _submodule_head_sha(resolved_target) is not None:
+            ref_src = resolved_target
+        dst.unlink()
+        dst.mkdir(exist_ok=True)
+        _run_git(
+            [
+                "git",
+                "-C",
+                str(wt_path),
+                "update-index",
+                "--no-assume-unchanged",
+                "--",
+                rel_path,
+            ]
+        )
+    elif reference_repo is not None:
+        candidate = (reference_repo.resolve() / rel_path).resolve()
+        if (
+            candidate != dst.resolve()
+            and _submodule_head_sha(candidate) is not None
+        ):
+            ref_src = candidate
+
+    cmd = ["git", "-C", str(wt_path), "submodule", "update", "--init"]
+    if ref_src is not None:
+        cmd.extend(["--reference", str(ref_src)])
+    cmd.extend(["--", rel_path])
+    try:
+        _run_git(cmd)
+    except BaseException:
+        if was_symlink and orig_target is not None:
+            try:
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst, ignore_errors=True)
+                if not dst.exists() and not dst.is_symlink():
+                    dst.symlink_to(orig_target)
+                    subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(wt_path),
+                            "update-index",
+                            "--assume-unchanged",
+                            "--",
+                            rel_path,
+                        ],
+                        check=False,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+            except OSError:
+                pass
+        raise
+
+
 def create_temp_worktree(repo_root: Path, git_ref: str) -> Path:
     repo_root = repo_root.resolve()
     tmp_dir = Path(tempfile.mkdtemp(prefix="skip-bench-ab-"))
