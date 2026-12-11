@@ -778,7 +778,7 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" "$JQ_DASH" 2>/dev/null || echo '[]')
     works='[]'
     if [ -d "$STATE_DIR/work" ]; then
-        for w in "$STATE_DIR/work"/*/; do
+        for w in "$STATE_DIR/work"/pr-*/; do
             [ -d "$w" ] || continue
             head=$(git -C "$w" rev-parse --short HEAD 2>/dev/null || echo '?')
             branch=$(git -C "$w" branch --show-current 2>/dev/null || true)
