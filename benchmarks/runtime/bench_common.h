@@ -123,58 +123,58 @@ static inline void bench_emit_metric(const char* name, double value,
   void sk_check_has_lock(void) {}
 
 // Extra stubs needed only when NOT linking palloc.o (pure GC/obstack benches).
-#define BENCH_DEFINE_MALLOC_STUBS()          \
-  void* sk_malloc(size_t size) {             \
-    void* p = malloc(size ? size : 1);       \
-    if (!p) abort();                         \
-    return p;                                \
-  }                                          \
-  void sk_free_size(void* p, size_t size) {  \
-    (void)size;                              \
-    free(p);                                 \
-  }                                          \
-  int sk_is_static(void* ptr) {              \
-    (void)ptr;                               \
-    return 0;                                \
-  }                                          \
-  int sk_is_const(void* ptr) {               \
-    (void)ptr;                               \
-    return 0;                                \
-  }                                          \
-  int sk_is_nofile_mode(void) {              \
-    return 1;                                \
-  }                                          \
-  char* sk_new_const(char* c) {              \
-    return c;                                \
-  }                                          \
-  void sk_incr_ref_count(void* p) {          \
-    (void)p;                                 \
-  }                                          \
-  uintptr_t sk_decr_ref_count(void* p) {     \
-    (void)p;                                 \
-    return 1;                                \
-  }                                          \
-  uintptr_t sk_get_ref_count(void* p) {      \
-    (void)p;                                 \
-    return 1;                                \
-  }                                          \
-  void sk_free_root(Contexts p) {            \
-    (void)p;                                 \
-  }                                          \
-  void* sk_palloc(size_t size) {             \
-    return sk_malloc(size);                  \
-  }                                          \
-  void* sk_palloc_noscan(size_t size) {      \
-    return sk_malloc(size);                  \
-  }                                          \
-  void sk_pfree_size(void* p, size_t size) { \
-    sk_free_size(p, size);                   \
-  }                                          \
-  char* sk_intern_string_palloc(char* o) {   \
-    return o;                                \
-  }                                          \
-  void sk_unintern_string(char* o) {         \
-    (void)o;                                 \
+#define BENCH_DEFINE_MALLOC_STUBS()                            \
+  void* sk_malloc(size_t size) {                               \
+    void* p = malloc(size ? size : 1);                         \
+    if (!p) abort();                                           \
+    return p;                                                  \
+  }                                                            \
+  void sk_free_size(void* p, size_t size) {                    \
+    (void)size;                                                \
+    free(p);                                                   \
+  }                                                            \
+  int sk_is_static(void* ptr) {                                \
+    (void)ptr;                                                 \
+    return 0;                                                  \
+  }                                                            \
+  int sk_is_const(void* ptr) {                                 \
+    (void)ptr;                                                 \
+    return 0;                                                  \
+  }                                                            \
+  int sk_is_nofile_mode(void) {                                \
+    return 1;                                                  \
+  }                                                            \
+  char* sk_new_const(char* c) {                                \
+    return c;                                                  \
+  }                                                            \
+  __attribute__((weak)) void sk_incr_ref_count(void* p) {      \
+    (void)p;                                                   \
+  }                                                            \
+  __attribute__((weak)) uintptr_t sk_decr_ref_count(void* p) { \
+    (void)p;                                                   \
+    return 1;                                                  \
+  }                                                            \
+  __attribute__((weak)) uintptr_t sk_get_ref_count(void* p) {  \
+    (void)p;                                                   \
+    return 1;                                                  \
+  }                                                            \
+  void sk_free_root(Contexts p) {                              \
+    (void)p;                                                   \
+  }                                                            \
+  void* sk_palloc(size_t size) {                               \
+    return sk_malloc(size);                                    \
+  }                                                            \
+  void* sk_palloc_noscan(size_t size) {                        \
+    return sk_malloc(size);                                    \
+  }                                                            \
+  void sk_pfree_size(void* p, size_t size) {                   \
+    sk_free_size(p, size);                                     \
+  }                                                            \
+  char* sk_intern_string_palloc(char* o) {                     \
+    return o;                                                  \
+  }                                                            \
+  void sk_unintern_string(char* o) {                           \
+    (void)o;                                                   \
   }
 
 #endif  // SKIP_BENCH_COMMON_H
