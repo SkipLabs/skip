@@ -1,5 +1,13 @@
 #include "runtime.h"
 
+#ifdef SKIP64
+#include <pthread.h>
+#include <stdlib.h>
+#endif
+
+extern void sk_stack_grow(sk_stack_t* st);
+extern void sk_stack3_grow(sk_stack3_t* st);
+
 /*****************************************************************************/
 /* Pointer to the type of external pointers. */
 /*****************************************************************************/
@@ -105,7 +113,174 @@ uintptr_t sk_get_ref_count(void* obj) {
   return *count;
 }
 
-static char* SKIP_intern_obj(sk_stack_t* st, char* obj) {
+static inline void sk_intern_stack_push(sk_stack_t* st, void** value,
+                                        void** slot) {
+  size_t head = st->head;
+  st->values[head].value = value;
+  st->values[head].slot = slot;
+  head++;
+  st->head = head;
+  if (__builtin_expect(head >= st->capacity, 0)) {
+    sk_stack_grow(st);
+  }
+}
+
+#ifdef SKIP64
+#define SK_INTERN_TLS_MAX_CAP (65536)
+
+typedef struct {
+  sk_stack_t st;
+  sk_stack_t restore;
+  sk_stack3_t st3;
+  int in_use;
+} sk_intern_tls_t;
+
+static pthread_key_t sk_intern_tls_key;
+static pthread_once_t sk_intern_tls_once = PTHREAD_ONCE_INIT;
+static __thread sk_intern_tls_t* sk_intern_tls = NULL;
+
+static void sk_intern_tls_destroy(void* arg) {
+  sk_intern_tls_t* tls = (sk_intern_tls_t*)arg;
+  if (tls == NULL) return;
+  free(tls->st.values);
+  free(tls->restore.values);
+  free(tls->st3.values);
+  free(tls);
+}
+
+static void sk_intern_tls_make_key(void) {
+  (void)pthread_key_create(&sk_intern_tls_key, sk_intern_tls_destroy);
+}
+
+static sk_intern_tls_t* sk_intern_tls_get(void) {
+  sk_intern_tls_t* tls = sk_intern_tls;
+  if (__builtin_expect(tls != NULL, 1)) {
+    return tls;
+  }
+  (void)pthread_once(&sk_intern_tls_once, sk_intern_tls_make_key);
+  tls = (sk_intern_tls_t*)calloc(1, sizeof(sk_intern_tls_t));
+  if (tls == NULL) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  sk_intern_tls = tls;
+  (void)pthread_setspecific(sk_intern_tls_key, tls);
+  return tls;
+}
+
+static void sk_intern_raw_stack_grow(sk_stack_t* st) {
+  if (st->capacity > SIZE_MAX / (2 * sizeof(sk_value_t))) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  size_t ncap = st->capacity == 0 ? STACK_INIT_CAPACITY : st->capacity * 2;
+  sk_value_t* nv = (sk_value_t*)realloc(st->values, sizeof(sk_value_t) * ncap);
+  if (nv == NULL) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  st->values = nv;
+  st->capacity = ncap;
+  st->is_inline = 0;
+}
+
+static void sk_intern_raw_stack3_grow(sk_stack3_t* st) {
+  if (st->capacity > SIZE_MAX / (2 * sizeof(sk_value3_t))) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  size_t ncap = st->capacity == 0 ? STACK_INIT_CAPACITY : st->capacity * 2;
+  sk_value3_t* nv =
+      (sk_value3_t*)realloc(st->values, sizeof(sk_value3_t) * ncap);
+  if (nv == NULL) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  st->values = nv;
+  st->capacity = ncap;
+}
+
+static inline void sk_intern_work_push(sk_stack_t* st, void** value,
+                                       void** slot) {
+  size_t head = st->head;
+  if (__builtin_expect(head >= st->capacity, 0)) {
+    sk_intern_raw_stack_grow(st);
+  }
+  st->values[head].value = value;
+  st->values[head].slot = slot;
+  st->head = head + 1;
+}
+
+static inline sk_value_t sk_intern_work_pop(sk_stack_t* st) {
+  size_t head = st->head - 1;
+  st->head = head;
+  return st->values[head];
+}
+
+static inline void sk_intern_stack3_push(sk_stack3_t* st, void* value1,
+                                         void* value2, void* value3) {
+  size_t head = st->head;
+  if (__builtin_expect(head >= st->capacity, 0)) {
+    sk_intern_raw_stack3_grow(st);
+  }
+  st->values[head].value1 = value1;
+  st->values[head].value2 = value2;
+  st->values[head].value3 = value3;
+  st->head = head + 1;
+}
+
+static inline sk_value3_t sk_intern_stack3_pop(sk_stack3_t* st) {
+  size_t head = st->head - 1;
+  st->head = head;
+  return st->values[head];
+}
+
+static void sk_intern_raw_stack_trim(sk_stack_t* st) {
+  st->head = 0;
+  if (st->capacity > SK_INTERN_TLS_MAX_CAP) {
+    free(st->values);
+    st->values = NULL;
+    st->capacity = 0;
+  }
+}
+
+static void sk_intern_raw_stack3_trim(sk_stack3_t* st) {
+  st->head = 0;
+  if (st->capacity > SK_INTERN_TLS_MAX_CAP) {
+    free(st->values);
+    st->values = NULL;
+    st->capacity = 0;
+  }
+}
+#else
+static inline void sk_intern_work_push(sk_stack_t* st, void** value,
+                                       void** slot) {
+  sk_intern_stack_push(st, value, slot);
+}
+
+static inline sk_value_t sk_intern_work_pop(sk_stack_t* st) {
+  size_t head = st->head - 1;
+  st->head = head;
+  return st->values[head];
+}
+
+static inline void sk_intern_stack3_push(sk_stack3_t* st, void* value1,
+                                         void* value2, void* value3) {
+  size_t head = st->head;
+  st->values[head].value1 = value1;
+  st->values[head].value2 = value2;
+  st->values[head].value3 = value3;
+  head++;
+  st->head = head;
+  if (__builtin_expect(head >= st->capacity, 0)) {
+    sk_stack3_grow(st);
+  }
+}
+
+static inline sk_value3_t sk_intern_stack3_pop(sk_stack3_t* st) {
+  size_t head = st->head - 1;
+  st->head = head;
+  return st->values[head];
+}
+#endif
+
+static char* SKIP_intern_obj_internal(sk_stack_t* st, char* obj,
+                                      int use_work_stack) {
   SKIP_gc_type_t* ty = get_gc_type(obj);
 
   size_t len = skip_object_len(ty, obj);
@@ -115,34 +290,80 @@ static char* SKIP_intern_obj(sk_stack_t* st, char* obj) {
   char* result = shallow_intern_with(obj, memsize, leftsize, is_noscan);
 
   if (ty != epointer_ty && (ty->m_refsHintMask & 1) != 0) {
-    const size_t refMaskWordBitSize = sizeof(ty->m_refMask[0]) * 8;
+    size_t step = (size_t)ty->m_userByteSize;
+    size_t words = step / sizeof(void*);
+    const SkipInt* ref_mask = ty->m_refMask;
     char* rhead = result;
     char* ohead = obj;
     char* end = obj + memsize;
 
-    while (ohead < end) {
-      size_t size = ty->m_userByteSize;
-      size_t mask_slot = 0;
-      while (size > 0) {
-        unsigned int i;
-        for (i = 0; i < refMaskWordBitSize && size > 0; i++) {
-          if ((ty->m_refMask[mask_slot] >> i) & 1) {
-            void** ptr = (void**)ohead;
+    if (__builtin_expect(words > 0 && words <= 64, 1)) {
+      uint64_t base_mask = ref_mask[0];
+      if (words < 64) {
+        base_mask &= (UINT64_C(1) << words) - 1;
+      }
+      if (base_mask != 0) {
+        while (ohead < end) {
+          uint64_t mask = base_mask;
+          while (mask != 0) {
+            unsigned int bit = (unsigned int)__builtin_ctzll(mask);
+            mask &= mask - 1;
+            void** ptr = (void**)(ohead + (size_t)bit * sizeof(void*));
             if (*ptr != NULL) {
-              void** slot = (void**)rhead;
-              sk_stack_push(st, ptr, slot);
+              void** slot = (void**)(rhead + (size_t)bit * sizeof(void*));
+              if (use_work_stack) {
+                sk_intern_work_push(st, ptr, slot);
+              } else {
+                sk_intern_stack_push(st, ptr, slot);
+              }
             }
           }
-          ohead += sizeof(void*);
-          rhead += sizeof(void*);
-          size -= sizeof(void*);
+          ohead += step;
+          rhead += step;
         }
-        mask_slot++;
+      }
+    } else if (words > 64) {
+      while (ohead < end) {
+        size_t rem_words = words;
+        size_t mask_slot = 0;
+        char* co = ohead;
+        char* cr = rhead;
+        while (rem_words > 0) {
+          size_t chunk = rem_words < 64 ? rem_words : 64;
+          uint64_t mask = ref_mask[mask_slot];
+          if (chunk < 64) {
+            mask &= (UINT64_C(1) << chunk) - 1;
+          }
+          while (mask != 0) {
+            unsigned int bit = (unsigned int)__builtin_ctzll(mask);
+            mask &= mask - 1;
+            void** ptr = (void**)(co + (size_t)bit * sizeof(void*));
+            if (*ptr != NULL) {
+              void** slot = (void**)(cr + (size_t)bit * sizeof(void*));
+              if (use_work_stack) {
+                sk_intern_work_push(st, ptr, slot);
+              } else {
+                sk_intern_stack_push(st, ptr, slot);
+              }
+            }
+          }
+          co += chunk * sizeof(void*);
+          cr += chunk * sizeof(void*);
+          rem_words -= chunk;
+          mask_slot++;
+        }
+        ohead += step;
+        rhead += step;
       }
     }
   }
 
   return result;
+}
+
+__attribute__((unused)) static char* SKIP_intern_obj(sk_stack_t* st,
+                                                     char* obj) {
+  return SKIP_intern_obj_internal(st, obj, 0);
 }
 
 static char* SKIP_intern_string(char* obj) {
@@ -273,17 +494,47 @@ void sk_intern_abort_cleanup(void) {
 }
 #endif
 
+typedef struct {
+  uint64_t start;
+  uint64_t end;
+  size_t idx;
+} sk_intern_page_cache_t;
+
 void* SKIP_intern_shared(void* obj) {
   if (obj == NULL) {
     return NULL;
   }
 
 #ifdef SKIP32
-  // Clean up any prior aborted intern (defensive) and pause OOM-triggered
-  // major GC BEFORE any setup allocation so an unrooted `obj` passed from C
-  // runtime code cannot be swept during setup, and so mid-intern allocations
-  // never trigger re-entrant collections.
+  // Clean up any prior aborted intern (defensive).
   sk_intern_abort_cleanup();
+  // On SKIP32, static objects (< end_of_static) are never in an obstack or GC
+  // heap and carry no refcount.
+  if (sk_is_static(obj)) {
+    return obj;
+  }
+#else
+  // On SKIP64, `!sk_is_static(obj)` holds iff `obj` is already in the
+  // persistent heap (disjoint from obstack pages and the Immix GC heap).
+  if (!sk_is_static(obj)) {
+    sk_incr_ref_count(obj);
+    return obj;
+  }
+#endif
+
+  size_t nbr_pages = sk_get_nbr_pages(NULL, NULL);
+  if (nbr_pages == 0 &&
+      (sk_intern_gc_owns_hook == NULL || sk_intern_gc_owns_hook(obj) == 0)) {
+#ifdef SKIP32
+    sk_incr_ref_count(obj);
+#endif
+    return obj;
+  }
+
+#ifdef SKIP32
+  // Pause OOM-triggered major GC BEFORE any setup allocation so an unrooted
+  // `obj` passed from C runtime code cannot be swept during setup, and so
+  // mid-intern allocations never trigger re-entrant collections.
   if (sk_intern_gc_oom_pause_hook != NULL) sk_intern_gc_oom_pause_hook();
   sk_stack_t* st = &sk32_intern_st;
   sk_stack_t* restore = &sk32_intern_restore;
@@ -294,33 +545,94 @@ void* SKIP_intern_shared(void* obj) {
   sk32_intern_pages = NULL;
   sk32_intern_nbr_pages = 0;
   sk32_intern_active = 1;
-#else
-  sk_stack_t st_holder;
-  sk_stack_t* st = &st_holder;
-  sk_stack_t restore_holder;
-  sk_stack_t* restore = &restore_holder;
-  sk_stack3_t st3_holder;
-  sk_stack3_t* st3 = &st3_holder;
 #endif
-  sk_ro_fwd_t ro_fwd = {NULL, 0, 0};
-  size_t nbr_pages = sk_get_nbr_pages(NULL, NULL);
-  sk_cell_t* pages = sk_get_pages(NULL, nbr_pages);
+
+  sk_cell_t* pages = nbr_pages > 0 ? sk_get_pages(NULL, nbr_pages) : NULL;
 #ifdef SKIP32
   sk32_intern_pages = pages;
   sk32_intern_nbr_pages = nbr_pages;
 #endif
 
+  uint64_t range_low = 0;
+  uint64_t range_span = 0;
+  if (nbr_pages > 0) {
+    range_low = (uint64_t)(uintptr_t)pages[0].key;
+    uint64_t range_high = pages[nbr_pages - 1].value;
+    range_span = range_high > range_low ? range_high - range_low : 0;
+    if ((uint64_t)(uintptr_t)obj - range_low >= range_span &&
+        (sk_intern_gc_owns_hook == NULL || sk_intern_gc_owns_hook(obj) == 0)) {
+      sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
+#ifdef SKIP32
+      sk32_intern_active = 0;
+      sk32_intern_pages = NULL;
+      sk32_intern_nbr_pages = 0;
+      if (sk_intern_gc_oom_resume_hook != NULL) sk_intern_gc_oom_resume_hook();
+      sk_incr_ref_count(obj);
+#endif
+      return obj;
+    }
+  }
+
+#ifdef SKIP64
+  sk_intern_tls_t local_holder;
+  sk_intern_tls_t* tls = sk_intern_tls_get();
+  int using_tls = !tls->in_use;
+  if (using_tls) {
+    tls->in_use = 1;
+  } else {
+    memset(&local_holder, 0, sizeof(local_holder));
+    tls = &local_holder;
+  }
+  sk_stack_t* st = &tls->st;
+  sk_stack_t* restore = &tls->restore;
+  sk_stack3_t* st3 = &tls->st3;
+  st->head = 0;
+  restore->head = 0;
+  st3->head = 0;
+#else
   sk_stack_init(st, STACK_INIT_CAPACITY);
   sk_stack_init(restore, STACK_INIT_CAPACITY);
   sk_stack3_init(st3, STACK_INIT_CAPACITY);
+#endif
+
+  sk_ro_fwd_t ro_fwd = {NULL, 0, 0};
+
+  sk_intern_page_cache_t pcache[4] = {
+      {0, 0, (size_t)-1},
+      {0, 0, (size_t)-1},
+      {0, 0, (size_t)-1},
+      {0, 0, (size_t)-1},
+  };
+  unsigned int pcache_next = 0;
 
   void* result = obj;
-  sk_stack_push(st, &obj, &result);
+  sk_intern_work_push(st, &obj, &result);
 
   while (st->head > 0) {
-    sk_value_t delayed = sk_stack_pop(st);
+    sk_value_t delayed = sk_intern_work_pop(st);
     void* toCopy = *delayed.value;
-    size_t obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
+
+    size_t obstack_idx = (size_t)-1;
+    uint64_t addr = (uint64_t)(uintptr_t)toCopy;
+    if (nbr_pages > 0 && addr - range_low < range_span) {
+      for (unsigned int ci = 0; ci < 4; ci++) {
+        if (addr >= pcache[ci].start && addr < pcache[ci].end) {
+          obstack_idx = pcache[ci].idx;
+          break;
+        }
+      }
+      if (obstack_idx == (size_t)-1) {
+        obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
+        if (obstack_idx < nbr_pages) {
+          pcache[pcache_next].start =
+              (uint64_t)(uintptr_t)pages[obstack_idx].key;
+          pcache[pcache_next].end = pages[obstack_idx].value;
+          pcache[pcache_next].idx = obstack_idx;
+          pcache_next = (pcache_next + 1) & 3;
+        }
+      }
+    }
+
     int gc_owned = (obstack_idx >= nbr_pages && sk_intern_gc_owns_hook != NULL)
                        ? sk_intern_gc_owns_hook(toCopy)
                        : 0;
@@ -343,8 +655,9 @@ void* SKIP_intern_shared(void* obj) {
         sk_incr_ref_count(existing);
         continue;
       }
-      void* interned_ptr = SKIP_is_string(toCopy) ? SKIP_intern_string(toCopy)
-                                                  : SKIP_intern_obj(st, toCopy);
+      void* interned_ptr = SKIP_is_string(toCopy)
+                               ? SKIP_intern_string(toCopy)
+                               : SKIP_intern_obj_internal(st, toCopy, 1);
       sk_ro_fwd_put(&ro_fwd, toCopy, interned_ptr);
       *delayed.slot = interned_ptr;
       continue;
@@ -368,8 +681,8 @@ void* SKIP_intern_shared(void* obj) {
         continue;
       }
       void* interned_ptr = SKIP_intern_string(toCopy);
-      sk_stack3_push(st3, (void**)toCopy, *(void**)toCopy,
-                     (void*)(uintptr_t)(str->size));
+      sk_intern_stack3_push(st3, (void**)toCopy, *(void**)toCopy,
+                            (void*)(uintptr_t)(str->size));
       str->size = (uint32_t)-1;
       *(void**)toCopy = interned_ptr;
       *delayed.slot = interned_ptr;
@@ -383,8 +696,8 @@ void* SKIP_intern_shared(void* obj) {
     // forwarding pointer to the copied object, with the lsb set to
     // distinguish it from vtable pointers
     if (((uintptr_t)vtable_ptr & 1) == 0) {
-      interned_ptr = SKIP_intern_obj(st, toCopy);
-      sk_stack_push(restore, (void**)addr_vtable_ptr, vtable_ptr);
+      interned_ptr = SKIP_intern_obj_internal(st, toCopy, 1);
+      sk_intern_work_push(restore, (void**)addr_vtable_ptr, vtable_ptr);
       *addr_vtable_ptr = (void*)((uintptr_t)interned_ptr | 1);
     } else {
       interned_ptr = (void*)((uintptr_t)vtable_ptr & ~1);
@@ -395,12 +708,12 @@ void* SKIP_intern_shared(void* obj) {
   }
 
   while (restore->head > 0) {
-    sk_value_t cell = sk_stack_pop(restore);
+    sk_value_t cell = sk_intern_work_pop(restore);
     *cell.value = cell.slot;
   }
 
   while (st3->head > 0) {
-    sk_value3_t cell = sk_stack3_pop(st3);
+    sk_value3_t cell = sk_intern_stack3_pop(st3);
     void** toClean = cell.value1;
     *toClean = cell.value2;
     {
@@ -419,11 +732,24 @@ void* SKIP_intern_shared(void* obj) {
   if (ro_fwd.entries != NULL) {
     sk_free_size(ro_fwd.entries, ro_fwd.cap * sizeof(sk_ro_fwd_entry_t));
   }
-  sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
+  if (pages != NULL) {
+    sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
+  }
+#ifdef SKIP64
+  if (using_tls) {
+    sk_intern_raw_stack_trim(st);
+    sk_intern_raw_stack_trim(restore);
+    sk_intern_raw_stack3_trim(st3);
+    tls->in_use = 0;
+  } else {
+    free(st->values);
+    free(restore->values);
+    free(st3->values);
+  }
+#else
   sk_stack_free(st);
   sk_stack_free(restore);
   sk_stack3_free(st3);
-#ifdef SKIP32
   st->values = NULL;
   restore->values = NULL;
   st3->values = NULL;

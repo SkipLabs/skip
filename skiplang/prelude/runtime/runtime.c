@@ -584,3 +584,23 @@ char* SKIP_canonical_blake3(char* root) {
   }
   return sk_string_create(hex, 64);
 }
+
+// Process-local lazy cache for SKStore hot-path environment flags:
+// bit 0 = initialized, bit 1 = SKSTORE_PROFILE,
+// bit 2 = SKSTORE_DELTA_LAZY_RETENTION, bit 3 = SKSTORE_PARALLEL_PROFILE.
+// Stored in process-local static memory (never persisted in state.db),
+// populated lazily on first use (after SKIP_initializeSkip / Wasm host
+// linking), and invalidated by Environ.set_var / Environ.remove_var.
+static uint32_t sk_skstore_env_flags = 0;
+
+uint32_t SKIP_skstore_get_env_flags(void) {
+  return __atomic_load_n(&sk_skstore_env_flags, __ATOMIC_RELAXED);
+}
+
+void SKIP_skstore_set_env_flags(uint32_t flags) {
+  __atomic_store_n(&sk_skstore_env_flags, flags | 1u, __ATOMIC_RELAXED);
+}
+
+void SKIP_skstore_invalidate_env_flags(void) {
+  __atomic_store_n(&sk_skstore_env_flags, 0u, __ATOMIC_RELAXED);
+}

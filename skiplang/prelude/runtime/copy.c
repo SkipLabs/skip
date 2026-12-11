@@ -1,5 +1,13 @@
 #include "runtime.h"
 
+#ifdef SKIP64
+#include <pthread.h>
+#include <stdlib.h>
+#endif
+
+extern void sk_stack_grow(sk_stack_t* st);
+extern void sk_stack3_grow(sk_stack3_t* st);
+
 /*****************************************************************************/
 /* Copying primitives. */
 /*****************************************************************************/
@@ -30,6 +38,172 @@ void sk_copy_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void)) {
   sk_copy_gc_pin_pop_hook = pop_fn;
 }
 
+static inline void sk_copy_stack_push(sk_stack_t* st, void** value,
+                                      void** slot) {
+  size_t head = st->head;
+  st->values[head].value = value;
+  st->values[head].slot = slot;
+  head++;
+  st->head = head;
+  if (__builtin_expect(head >= st->capacity, 0)) {
+    sk_stack_grow(st);
+  }
+}
+
+#ifdef SKIP64
+#define SK_COPY_TLS_MAX_CAP (65536)
+
+typedef struct {
+  sk_stack3_t st;
+  sk_stack_t restore;
+  sk_stack3_t st3;
+  int in_use;
+} sk_copy_tls_t;
+
+static pthread_key_t sk_copy_tls_key;
+static pthread_once_t sk_copy_tls_once = PTHREAD_ONCE_INIT;
+static __thread sk_copy_tls_t* sk_copy_tls = NULL;
+
+static void sk_copy_tls_destroy(void* arg) {
+  sk_copy_tls_t* tls = (sk_copy_tls_t*)arg;
+  if (tls == NULL) return;
+  free(tls->st.values);
+  free(tls->restore.values);
+  free(tls->st3.values);
+  free(tls);
+}
+
+static void sk_copy_tls_make_key(void) {
+  (void)pthread_key_create(&sk_copy_tls_key, sk_copy_tls_destroy);
+}
+
+static sk_copy_tls_t* sk_copy_tls_get(void) {
+  sk_copy_tls_t* tls = sk_copy_tls;
+  if (__builtin_expect(tls != NULL, 1)) {
+    return tls;
+  }
+  (void)pthread_once(&sk_copy_tls_once, sk_copy_tls_make_key);
+  tls = (sk_copy_tls_t*)calloc(1, sizeof(sk_copy_tls_t));
+  if (tls == NULL) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  sk_copy_tls = tls;
+  (void)pthread_setspecific(sk_copy_tls_key, tls);
+  return tls;
+}
+
+static void sk_copy_raw_stack_grow(sk_stack_t* st) {
+  if (st->capacity > SIZE_MAX / (2 * sizeof(sk_value_t))) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  size_t ncap = st->capacity == 0 ? STACK_INIT_CAPACITY : st->capacity * 2;
+  sk_value_t* nv = (sk_value_t*)realloc(st->values, sizeof(sk_value_t) * ncap);
+  if (nv == NULL) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  st->values = nv;
+  st->capacity = ncap;
+  st->is_inline = 0;
+}
+
+static void sk_copy_raw_stack3_grow(sk_stack3_t* st) {
+  if (st->capacity > SIZE_MAX / (2 * sizeof(sk_value3_t))) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  size_t ncap = st->capacity == 0 ? STACK_INIT_CAPACITY : st->capacity * 2;
+  sk_value3_t* nv =
+      (sk_value3_t*)realloc(st->values, sizeof(sk_value3_t) * ncap);
+  if (nv == NULL) {
+    SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+  }
+  st->values = nv;
+  st->capacity = ncap;
+}
+
+static inline void sk_copy_restore_push(sk_stack_t* st, void** value,
+                                        void** slot) {
+  size_t head = st->head;
+  if (__builtin_expect(head >= st->capacity, 0)) {
+    sk_copy_raw_stack_grow(st);
+  }
+  st->values[head].value = value;
+  st->values[head].slot = slot;
+  st->head = head + 1;
+}
+
+static inline sk_value_t sk_copy_restore_pop(sk_stack_t* st) {
+  size_t head = st->head - 1;
+  st->head = head;
+  return st->values[head];
+}
+
+static inline void sk_copy_stack3_push(sk_stack3_t* st, void* value1,
+                                       void* value2, void* value3) {
+  size_t head = st->head;
+  if (__builtin_expect(head >= st->capacity, 0)) {
+    sk_copy_raw_stack3_grow(st);
+  }
+  st->values[head].value1 = value1;
+  st->values[head].value2 = value2;
+  st->values[head].value3 = value3;
+  st->head = head + 1;
+}
+
+static inline sk_value3_t sk_copy_stack3_pop(sk_stack3_t* st) {
+  size_t head = st->head - 1;
+  st->head = head;
+  return st->values[head];
+}
+
+static void sk_copy_raw_stack_trim(sk_stack_t* st) {
+  st->head = 0;
+  if (st->capacity > SK_COPY_TLS_MAX_CAP) {
+    free(st->values);
+    st->values = NULL;
+    st->capacity = 0;
+  }
+}
+
+static void sk_copy_raw_stack3_trim(sk_stack3_t* st) {
+  st->head = 0;
+  if (st->capacity > SK_COPY_TLS_MAX_CAP) {
+    free(st->values);
+    st->values = NULL;
+    st->capacity = 0;
+  }
+}
+#else
+static inline void sk_copy_restore_push(sk_stack_t* st, void** value,
+                                        void** slot) {
+  sk_copy_stack_push(st, value, slot);
+}
+
+static inline sk_value_t sk_copy_restore_pop(sk_stack_t* st) {
+  size_t head = st->head - 1;
+  st->head = head;
+  return st->values[head];
+}
+
+static inline void sk_copy_stack3_push(sk_stack3_t* st, void* value1,
+                                       void* value2, void* value3) {
+  size_t head = st->head;
+  st->values[head].value1 = value1;
+  st->values[head].value2 = value2;
+  st->values[head].value3 = value3;
+  head++;
+  st->head = head;
+  if (__builtin_expect(head >= st->capacity, 0)) {
+    sk_stack3_grow(st);
+  }
+}
+
+static inline sk_value3_t sk_copy_stack3_pop(sk_stack3_t* st) {
+  size_t head = st->head - 1;
+  st->head = head;
+  return st->values[head];
+}
+#endif
+
 static char* shallow_copy(char* obj, size_t memsize, size_t leftsize,
                           sk_cell_t* large_page) {
   if (large_page != NULL) {
@@ -46,8 +220,8 @@ static char* shallow_copy(char* obj, size_t memsize, size_t leftsize,
 }
 
 static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
-                                    sk_cell_t* large_page,
-                                    void** inflight_root) {
+                                    sk_cell_t* large_page, void** inflight_root,
+                                    uint64_t range_low, uint64_t range_span) {
   SKIP_gc_type_t* ty = get_gc_type(obj);
 
   size_t len = skip_object_len(ty, obj);
@@ -59,33 +233,74 @@ static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
   }
 
   if ((ty->m_refsHintMask & 1) != 0) {
-    const size_t refMaskWordBitSize = sizeof(ty->m_refMask[0]) * 8;
+    size_t step = (size_t)ty->m_userByteSize;
+    size_t words = step / sizeof(void*);
+    const SkipInt* ref_mask = ty->m_refMask;
     char* rhead = result;
     char* ohead = obj;
     char* end = obj + memsize;
 
-    while (ohead < end) {
-      size_t size = ty->m_userByteSize;
-      size_t mask_slot = 0;
-      while (size > 0) {
-        unsigned int i;
-        for (i = 0; i < refMaskWordBitSize && size > 0; i++) {
-          if ((ty->m_refMask[mask_slot] >> i) & 1) {
-            void** ptr = (void**)ohead;
-            if (*ptr != NULL) {
-              void** slot = (void**)rhead;
+    if (__builtin_expect(words > 0 && words <= 64, 1)) {
+      uint64_t base_mask = ref_mask[0];
+      if (words < 64) {
+        base_mask &= (UINT64_C(1) << words) - 1;
+      }
+      if (base_mask != 0) {
+        while (ohead < end) {
+          uint64_t mask = base_mask;
+          while (mask != 0) {
+            unsigned int bit = (unsigned int)__builtin_ctzll(mask);
+            mask &= mask - 1;
+            void** ptr = (void**)(ohead + (size_t)bit * sizeof(void*));
+            void* child = *ptr;
+            if (child != NULL &&
+                (uint64_t)(uintptr_t)child - range_low < range_span) {
+              void** slot = (void**)(rhead + (size_t)bit * sizeof(void*));
               if (st3 != NULL) {
-                sk_stack3_push(st3, ptr, slot, result);
+                sk_copy_stack3_push(st3, ptr, slot, result);
               } else {
-                sk_stack_push(st, ptr, slot);
+                sk_copy_stack_push(st, ptr, slot);
               }
             }
           }
-          ohead += sizeof(void*);
-          rhead += sizeof(void*);
-          size -= sizeof(void*);
+          ohead += step;
+          rhead += step;
         }
-        mask_slot++;
+      }
+    } else if (words > 64) {
+      while (ohead < end) {
+        size_t rem_words = words;
+        size_t mask_slot = 0;
+        char* co = ohead;
+        char* cr = rhead;
+        while (rem_words > 0) {
+          size_t chunk = rem_words < 64 ? rem_words : 64;
+          uint64_t mask = ref_mask[mask_slot];
+          if (chunk < 64) {
+            mask &= (UINT64_C(1) << chunk) - 1;
+          }
+          while (mask != 0) {
+            unsigned int bit = (unsigned int)__builtin_ctzll(mask);
+            mask &= mask - 1;
+            void** ptr = (void**)(co + (size_t)bit * sizeof(void*));
+            void* child = *ptr;
+            if (child != NULL &&
+                (uint64_t)(uintptr_t)child - range_low < range_span) {
+              void** slot = (void**)(cr + (size_t)bit * sizeof(void*));
+              if (st3 != NULL) {
+                sk_copy_stack3_push(st3, ptr, slot, result);
+              } else {
+                sk_copy_stack_push(st, ptr, slot);
+              }
+            }
+          }
+          co += chunk * sizeof(void*);
+          cr += chunk * sizeof(void*);
+          rem_words -= chunk;
+          mask_slot++;
+        }
+        ohead += step;
+        rhead += step;
       }
     }
   }
@@ -95,7 +310,8 @@ static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
 
 __attribute__((unused)) static char* SKIP_copy_obj(sk_stack_t* st, char* obj,
                                                    sk_cell_t* large_page) {
-  return SKIP_copy_obj_internal(st, NULL, obj, large_page, NULL);
+  return SKIP_copy_obj_internal(st, NULL, obj, large_page, NULL, 0,
+                                ~UINT64_C(0));
 }
 
 static char* SKIP_copy_string(char* obj, sk_cell_t* large_page) {
@@ -104,11 +320,41 @@ static char* SKIP_copy_string(char* obj, sk_cell_t* large_page) {
   return result;
 }
 
+typedef struct {
+  uint64_t start;
+  uint64_t end;
+  size_t idx;
+} sk_copy_page_cache_t;
+
 void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
-  if (obj == NULL) {
-    return NULL;
+  if (obj == NULL || nbr_pages == 0) {
+    return obj;
   }
 
+  uint64_t range_low = (uint64_t)(uintptr_t)pages[0].key;
+  uint64_t range_high = pages[nbr_pages - 1].value;
+  uint64_t range_span = range_high > range_low ? range_high - range_low : 0;
+  if ((uint64_t)(uintptr_t)obj - range_low >= range_span) {
+    return obj;
+  }
+
+#ifdef SKIP64
+  sk_copy_tls_t local_holder;
+  sk_copy_tls_t* tls = sk_copy_tls_get();
+  int using_tls = !tls->in_use;
+  if (using_tls) {
+    tls->in_use = 1;
+  } else {
+    memset(&local_holder, 0, sizeof(local_holder));
+    tls = &local_holder;
+  }
+  sk_stack3_t* st = &tls->st;
+  sk_stack_t* restore = &tls->restore;
+  sk_stack3_t* st3 = &tls->st3;
+  st->head = 0;
+  restore->head = 0;
+  st3->head = 0;
+#else
   sk_stack3_t st_holder;
   sk_stack3_t* st = &st_holder;
   sk_stack_t restore_holder;
@@ -119,6 +365,7 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
   sk_stack3_init(st, STACK_INIT_CAPACITY);
   sk_stack_init(restore, STACK_INIT_CAPACITY);
   sk_stack3_init(st3, STACK_INIT_CAPACITY);
+#endif
 
   int gc_enabled = sk_obstack_gc_enabled();
   int gc_pinned = 0;
@@ -149,19 +396,40 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
     sk_copy_gc_push_frame_hook(&gc_frame.hdr, 2);
     pushed_gc_frame = 1;
   }
-  sk_stack3_push(st, &obj, &gc_frame.body.roots[0], NULL);
+  sk_copy_stack3_push(st, &obj, &gc_frame.body.roots[0], NULL);
   sk_cell_t* large_page = NULL;
 
+  sk_copy_page_cache_t pcache[4] = {
+      {0, 0, (size_t)-1},
+      {0, 0, (size_t)-1},
+      {0, 0, (size_t)-1},
+      {0, 0, (size_t)-1},
+  };
+  unsigned int pcache_next = 0;
+
   while (st->head > 0) {
-    sk_value3_t delayed = sk_stack3_pop(st);
+    sk_value3_t delayed = sk_copy_stack3_pop(st);
     void* toCopy = *(void**)delayed.value1;
     void** slot = (void**)delayed.value2;
     void* owner = delayed.value3;
 
-    size_t obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
-
-    if (obstack_idx >= nbr_pages) {
-      continue;
+    uint64_t addr = (uint64_t)(uintptr_t)toCopy;
+    size_t obstack_idx = (size_t)-1;
+    for (unsigned int ci = 0; ci < 4; ci++) {
+      if (addr >= pcache[ci].start && addr < pcache[ci].end) {
+        obstack_idx = pcache[ci].idx;
+        break;
+      }
+    }
+    if (obstack_idx == (size_t)-1) {
+      obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
+      if (obstack_idx >= nbr_pages) {
+        continue;
+      }
+      pcache[pcache_next].start = (uint64_t)(uintptr_t)pages[obstack_idx].key;
+      pcache[pcache_next].end = pages[obstack_idx].value;
+      pcache[pcache_next].idx = obstack_idx;
+      pcache_next = (pcache_next + 1) & 3;
     }
 
     large_page = NULL;
@@ -173,6 +441,13 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
       large_page = &pages[obstack_idx];
       sk_obstack_unlink_page(large_page, pages, nbr_pages);
       pages[obstack_idx].value = (uint64_t)pages[obstack_idx].key;
+      for (unsigned int ci = 0; ci < 4; ci++) {
+        if (pcache[ci].idx == obstack_idx) {
+          pcache[ci].start = 0;
+          pcache[ci].end = 0;
+          pcache[ci].idx = (size_t)-1;
+        }
+      }
     }
 
     void* copied_ptr;
@@ -190,8 +465,8 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
       }
       void* copied_ptr = SKIP_copy_string(toCopy, large_page);
       gc_frame.body.roots[1] = copied_ptr;
-      sk_stack3_push(st3, (void**)toCopy, *(void**)toCopy,
-                     (void*)(uintptr_t)(str->size));
+      sk_copy_stack3_push(st3, (void**)toCopy, *(void**)toCopy,
+                          (void*)(uintptr_t)(str->size));
       str->size = (uint32_t)-1;
       *(void**)toCopy = copied_ptr;
       *slot = copied_ptr;
@@ -210,8 +485,9 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
     // distinguish it from vtable pointers
     if (((uintptr_t)vtable_ptr & 1) == 0) {
       copied_ptr = SKIP_copy_obj_internal(NULL, st, toCopy, large_page,
-                                          &gc_frame.body.roots[1]);
-      sk_stack_push(restore, (void**)addr_vtable_ptr, vtable_ptr);
+                                          &gc_frame.body.roots[1], range_low,
+                                          range_span);
+      sk_copy_restore_push(restore, (void**)addr_vtable_ptr, vtable_ptr);
       *addr_vtable_ptr = (void*)((uintptr_t)copied_ptr | 1);
     } else {
       copied_ptr = (void*)((uintptr_t)vtable_ptr & ~1);
@@ -225,12 +501,12 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
   }
 
   while (restore->head > 0) {
-    sk_value_t cell = sk_stack_pop(restore);
+    sk_value_t cell = sk_copy_restore_pop(restore);
     *cell.value = cell.slot;
   }
 
   while (st3->head > 0) {
-    sk_value3_t cell = sk_stack3_pop(st3);
+    sk_value3_t cell = sk_copy_stack3_pop(st3);
     void** toClean = cell.value1;
     *toClean = cell.value2;
     {
@@ -245,9 +521,22 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
   if (gc_pinned) {
     sk_copy_gc_pin_pop_hook();
   }
+#ifdef SKIP64
+  if (using_tls) {
+    sk_copy_raw_stack3_trim(st);
+    sk_copy_raw_stack_trim(restore);
+    sk_copy_raw_stack3_trim(st3);
+    tls->in_use = 0;
+  } else {
+    free(st->values);
+    free(restore->values);
+    free(st3->values);
+  }
+#else
   sk_stack3_free(st);
   sk_stack_free(restore);
   sk_stack3_free(st3);
+#endif
 
   return gc_frame.body.roots[0];
 }
