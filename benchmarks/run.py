@@ -8,8 +8,9 @@ Examples:
   ./benchmarks/run.py for-diff origin/main
   ./benchmarks/run.py run --for-diff --save before.json
   ./benchmarks/run.py run runtime-gc/minor-evac-dag --runs 7 --markdown
-  ./benchmarks/run.py compare before.json after.json --markdown
-  ./benchmarks/run.py ab --base origin/main runtime-gc/minor-evac-dag
+  ./benchmarks/run.py compare before.json after.json --min-effect 2.0 --markdown
+  ./benchmarks/run.py ab --base origin/main --for-diff --markdown
+  ./benchmarks/run.py bisect --good <sha> --bad <sha> runtime-gc/minor-evac-dag --metric us_per_gc
 """
 
 from __future__ import annotations
@@ -31,19 +32,27 @@ from lib.bench_harness import (  # noqa: E402
     MetricResult,
     RunConfig,
     SkipBenchmark,
+    bisect_commits,
+    check_metadata_compatibility,
     collect_metadata,
     compare_results,
     create_temp_worktree,
+    diff_children_rusage,
     discover_toolchain,
+    ensure_stage1_toolchain_for_worktree,
+    format_value,
     load_json,
     remove_temp_worktree,
     render_compare_table,
     render_run_table,
+    resolve_git_sha,
     save_json,
+    snapshot_children_rusage,
 )
 from lib.catalog import (  # noqa: E402
     BenchmarkDef,
     filter_benchmarks,
+    get_benchmark,
     load_all_suites,
     suites,
 )
@@ -106,6 +115,26 @@ def _merge_round_metrics(
     return out
 
 
+def _run_one_round(
+    b: BenchmarkDef, prepared: Any, cfg: RunConfig, tc: Any
+) -> Dict[str, MetricResult]:
+    if not cfg.collect_rusage:
+        return b.run_once_fn(prepared, cfg, tc)
+    ru_before = snapshot_children_rusage()
+    res = b.run_once_fn(prepared, cfg, tc)
+    ru_after = snapshot_children_rusage()
+    for k, v in diff_children_rusage(ru_before, ru_after).items():
+        res.setdefault(k, v)
+    return res
+
+
+def _print_metadata_warnings(
+    before: Dict[str, Any], after: Dict[str, Any]
+) -> None:
+    for w in check_metadata_compatibility(before, after):
+        print(f"WARNING: {w}", file=sys.stderr)
+
+
 def execute_benchmark(
     b: BenchmarkDef, cfg: RunConfig, tc: Any, tag: str = "host"
 ) -> Dict[str, Any]:
@@ -134,7 +163,7 @@ def execute_benchmark(
 
     rounds: List[Dict[str, MetricResult]] = []
     for _ in range(n_runs):
-        rounds.append(b.run_once_fn(prepared, cfg, tc))
+        rounds.append(_run_one_round(b, prepared, cfg, tc))
 
     merged = _merge_round_metrics(rounds)
     return {
@@ -203,6 +232,31 @@ def cmd_for_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _make_run_config(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path,
+    build_dir: Path,
+    toolchain_dir: Optional[Path],
+) -> RunConfig:
+    return RunConfig(
+        repo_root=repo_root,
+        build_dir=build_dir,
+        runs=args.runs,
+        warmup=args.warmup,
+        quick=args.quick,
+        opt_level=args.opt_level,
+        toolchain_dir=toolchain_dir,
+        skip_mode=args.skip_mode,
+        extra_skc_opts=list(args.skcopt or []),
+        collect_rusage=bool(getattr(args, "rusage", False)),
+        collect_perf_stat=bool(getattr(args, "perf_stat", False)),
+        build_skdb_wasm=bool(getattr(args, "build_skdb_wasm", False)),
+        build_skipruntime=bool(getattr(args, "build_skipruntime", False)),
+        verbose=args.verbose,
+    )
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     paths = list(args.path or [])
     if args.for_diff is not None:
@@ -225,19 +279,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("No matching benchmarks to run.", file=sys.stderr)
         return 1
 
-    cfg = RunConfig(
+    cfg = _make_run_config(
+        args,
         repo_root=REPO_ROOT,
         build_dir=Path(args.build_dir).resolve(),
-        runs=args.runs,
-        warmup=args.warmup,
-        quick=args.quick,
-        opt_level=args.opt_level,
         toolchain_dir=(
             Path(args.toolchain).resolve() if args.toolchain else None
         ),
-        skip_mode=args.skip_mode,
-        extra_skc_opts=list(args.skcopt or []),
-        verbose=args.verbose,
     )
     tc = discover_toolchain(cfg.repo_root, cfg.toolchain_dir)
     meta = collect_metadata(cfg, tc)
@@ -261,7 +309,15 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     if args.compare:
         before = load_json(Path(args.compare))
-        rows = compare_results(before, out, threshold_override=args.threshold)
+        if not getattr(args, "ignore_metadata_warnings", False):
+            _print_metadata_warnings(before, out)
+        rows = compare_results(
+            before,
+            out,
+            threshold_override=args.threshold,
+            min_effect=args.min_effect,
+            alpha=args.alpha,
+        )
         print()
         print(
             render_compare_table(
@@ -283,7 +339,15 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_compare(args: argparse.Namespace) -> int:
     before = load_json(Path(args.before))
     after = load_json(Path(args.after))
-    rows = compare_results(before, after, threshold_override=args.threshold)
+    if not args.ignore_metadata_warnings:
+        _print_metadata_warnings(before, after)
+    rows = compare_results(
+        before,
+        after,
+        threshold_override=args.threshold,
+        min_effect=args.min_effect,
+        alpha=args.alpha,
+    )
     if not rows:
         print("No overlapping benchmark metrics found.", file=sys.stderr)
         return 1
@@ -303,9 +367,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
     )
     regs = [r for r in rows if r["status"] == "REGRESSION"]
     imps = [r for r in rows if r["status"] == "IMPROVED"]
+    noisy = [r for r in rows if r["status"] == "noisy"]
     print(
         f"\nSummary: {len(imps)} improved, {len(regs)} regression(s), "
-        f"{len(rows) - len(imps) - len(regs)} unchanged/info.",
+        f"{len(noisy)} noisy, "
+        f"{len(rows) - len(imps) - len(regs) - len(noisy)} unchanged/info.",
         file=sys.stderr,
     )
     if args.fail_on_regression and regs:
@@ -314,12 +380,21 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 def cmd_ab(args: argparse.Namespace) -> int:
+    base_ref = args.base
+    paths = list(args.path or [])
+    if args.for_diff is not None:
+        diff_base = args.for_diff if args.for_diff != "" else base_ref
+        paths.extend(git_changed_files(REPO_ROOT, diff_base))
+        if not paths:
+            print(f"No changed files relative to {diff_base}.", file=sys.stderr)
+            return 0
+
     items = filter_benchmarks(
         ids_or_globs=args.patterns,
         suite=args.suite,
         tags=args.tag or (),
         pr=args.pr,
-        paths=args.path or (),
+        paths=paths,
         search=args.search,
         include_heavy=args.include_heavy,
     )
@@ -327,21 +402,20 @@ def cmd_ab(args: argparse.Namespace) -> int:
         print("No matching benchmarks for A/B run.", file=sys.stderr)
         return 1
 
-    base_ref = args.base
     build_root = Path(args.build_dir).resolve()
-    cur_cfg = RunConfig(
+    cur_tc_dir = Path(args.toolchain).resolve() if args.toolchain else None
+    if args.ab_build_stage1 and cur_tc_dir is None:
+        cur_tc_dir = ensure_stage1_toolchain_for_worktree(
+            REPO_ROOT,
+            build_root,
+            repo_root=REPO_ROOT,
+            verbose=args.verbose,
+        )
+    cur_cfg = _make_run_config(
+        args,
         repo_root=REPO_ROOT,
         build_dir=build_root,
-        runs=args.runs,
-        warmup=args.warmup,
-        quick=args.quick,
-        opt_level=args.opt_level,
-        toolchain_dir=(
-            Path(args.toolchain).resolve() if args.toolchain else None
-        ),
-        skip_mode=args.skip_mode,
-        extra_skc_opts=list(args.skcopt or []),
-        verbose=args.verbose,
+        toolchain_dir=cur_tc_dir,
     )
     cur_tc = discover_toolchain(cur_cfg.repo_root, cur_cfg.toolchain_dir)
 
@@ -352,22 +426,23 @@ def cmd_ab(args: argparse.Namespace) -> int:
     )
     base_wt = create_temp_worktree(REPO_ROOT, base_ref)
     try:
-        base_tc_dir = (
-            Path(args.base_toolchain).resolve()
-            if args.base_toolchain
-            else (cur_tc.skc.parent if cur_tc.skc else None)
-        )
-        base_cfg = RunConfig(
+        if args.base_toolchain:
+            base_tc_dir: Optional[Path] = Path(args.base_toolchain).resolve()
+        elif args.ab_build_stage1:
+            base_tc_dir = ensure_stage1_toolchain_for_worktree(
+                base_wt,
+                build_root,
+                repo_root=REPO_ROOT,
+                verbose=args.verbose,
+            )
+        else:
+            base_tc_dir = cur_tc.skc.parent if cur_tc.skc else None
+
+        base_cfg = _make_run_config(
+            args,
             repo_root=base_wt,
             build_dir=build_root / "ab-base",
-            runs=args.runs,
-            warmup=args.warmup,
-            quick=args.quick,
-            opt_level=args.opt_level,
             toolchain_dir=base_tc_dir,
-            skip_mode=args.skip_mode,
-            extra_skc_opts=list(args.skcopt or []),
-            verbose=args.verbose,
         )
         base_tc = discover_toolchain(base_cfg.repo_root, base_cfg.toolchain_dir)
 
@@ -434,11 +509,15 @@ def cmd_ab(args: argparse.Namespace) -> int:
             for r in range(n_runs):
                 # Counterbalanced A/B ordering defeats thermal/frequency drift.
                 if r % 2 == 0:
-                    rounds_a.append(b.run_once_fn(prep_a, base_cfg, base_tc))
-                    rounds_b.append(b.run_once_fn(prep_b, cur_cfg, cur_tc))
+                    rounds_a.append(
+                        _run_one_round(b, prep_a, base_cfg, base_tc)
+                    )
+                    rounds_b.append(_run_one_round(b, prep_b, cur_cfg, cur_tc))
                 else:
-                    rounds_b.append(b.run_once_fn(prep_b, cur_cfg, cur_tc))
-                    rounds_a.append(b.run_once_fn(prep_a, base_cfg, base_tc))
+                    rounds_b.append(_run_one_round(b, prep_b, cur_cfg, cur_tc))
+                    rounds_a.append(
+                        _run_one_round(b, prep_a, base_cfg, base_tc)
+                    )
 
             merged_a = _merge_round_metrics(rounds_a)
             merged_b = _merge_round_metrics(rounds_b)
@@ -461,7 +540,11 @@ def cmd_ab(args: argparse.Namespace) -> int:
             save_json(Path(args.save_after), cur_out)
 
         rows = compare_results(
-            base_out, cur_out, threshold_override=args.threshold
+            base_out,
+            cur_out,
+            threshold_override=args.threshold,
+            min_effect=args.min_effect,
+            alpha=args.alpha,
         )
         print()
         print(
@@ -479,6 +562,153 @@ def cmd_ab(args: argparse.Namespace) -> int:
         return 0
     finally:
         remove_temp_worktree(REPO_ROOT, base_wt)
+
+
+def cmd_bisect(args: argparse.Namespace) -> int:
+    bench = get_benchmark(args.benchmark)
+    if bench is None:
+        print(f"Unknown benchmark ID: {args.benchmark}", file=sys.stderr)
+        return 1
+
+    good_sha = resolve_git_sha(REPO_ROOT, args.good)
+    bad_sha = resolve_git_sha(REPO_ROOT, args.bad)
+    rev_cmd = ["git", "-C", str(REPO_ROOT), "rev-list", "--reverse"]
+    if args.first_parent:
+        rev_cmd.append("--first-parent")
+    rev_cmd.append(f"{good_sha}..{bad_sha}")
+    rev_out = subprocess.check_output(rev_cmd, text=True)
+    tail_commits = [
+        line.strip() for line in rev_out.splitlines() if line.strip()
+    ]
+    if not tail_commits:
+        print(
+            f"No commits found between {good_sha} and {bad_sha}.",
+            file=sys.stderr,
+        )
+        return 1
+    commits = [good_sha] + [c[:12] for c in tail_commits]
+    print(
+        f"Bisecting {bench.id} metric `{args.metric}` across {len(commits)} "
+        f"commits ({commits[0]}..{commits[-1]})...",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    build_root = Path(args.build_dir).resolve()
+    host_tc = discover_toolchain(
+        REPO_ROOT,
+        Path(args.toolchain).resolve() if args.toolchain else None,
+    )
+    wt = create_temp_worktree(REPO_ROOT, good_sha)
+    detected_unit = ""
+    detected_better = "lower"
+
+    def measure_commit(sha: str) -> float:
+        nonlocal detected_unit, detected_better
+        print(
+            f"  [bisect] Measuring {sha}...",
+            file=sys.stderr,
+            flush=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(wt), "checkout", "--detach", "--force", sha],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if args.ab_build_stage1:
+            tc_dir: Optional[Path] = ensure_stage1_toolchain_for_worktree(
+                wt,
+                build_root,
+                repo_root=REPO_ROOT,
+                verbose=args.verbose,
+            )
+        else:
+            tc_dir = (
+                Path(args.toolchain).resolve()
+                if args.toolchain
+                else (host_tc.skc.parent if host_tc.skc else None)
+            )
+        cfg = _make_run_config(
+            args,
+            repo_root=wt,
+            build_dir=build_root / "bisect" / sha,
+            toolchain_dir=tc_dir,
+        )
+        tc = discover_toolchain(cfg.repo_root, cfg.toolchain_dir)
+        res = execute_benchmark(bench, cfg, tc, tag=f"bisect-{sha}")
+        if res.get("status") != "ok":
+            raise RuntimeError(
+                f"Benchmark skipped at {sha}: {res.get('reason', '')}"
+            )
+        metrics = res.get("metrics", {})
+        if args.metric not in metrics:
+            avail = ", ".join(sorted(metrics.keys()))
+            raise RuntimeError(
+                f"Metric `{args.metric}` not emitted by {bench.id} "
+                f"(available: {avail})"
+            )
+        m = metrics[args.metric]
+        detected_unit = str(m.get("unit", ""))
+        detected_better = str(m.get("better", "lower"))
+        val = float(m["value"])
+        print(
+            f"    -> {sha}: {format_value(val, detected_unit)} {detected_unit}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return val
+
+    try:
+        good_val = measure_commit(commits[0])
+        bad_val = measure_commit(commits[-1])
+        better = detected_better if args.direction == "auto" else args.direction
+        thresh = args.threshold if args.threshold is not None else 5.0
+        result = bisect_commits(
+            commits,
+            measure_commit,
+            good_val,
+            bad_val,
+            threshold_pct=thresh,
+            better=better,
+        )
+    finally:
+        remove_temp_worktree(REPO_ROOT, wt)
+
+    print()
+    if not result["found"]:
+        print(f"Bisect inconclusive: {result['reason']}")
+        return 1
+
+    culprit = result["culprit"]
+    last_good = result["last_good"]
+    subject = subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), "log", "-1", "--oneline", culprit],
+        text=True,
+    ).strip()
+    if args.markdown:
+        print(f"### Bisect result for `{bench.id}` (`{args.metric}`)")
+        print()
+        print(f"- **First bad commit:** `{subject}`")
+        print(f"- **Last good commit:** `{last_good}`")
+        print(f"- **Threshold:** `{thresh:.1f}%` (`{better}` is better)")
+        print()
+        print("| Step | Commit | Value | Regressed |")
+        print("| ---: | --- | ---: | --- |")
+        for step, p in enumerate(result["probes"], 1):
+            v = f"{format_value(p['value'], detected_unit)} {detected_unit}".strip()
+            flag = "**YES**" if p["regressed"] else "no"
+            print(f"| {step} | `{p['commit']}` | {v} | {flag} |")
+    else:
+        print(f"First bad commit: {subject}")
+        print(f"Last good commit: {last_good}")
+        print(f"Threshold: {thresh:.1f}% ({better} is better)")
+        print()
+        for step, p in enumerate(result["probes"], 1):
+            v = f"{format_value(p['value'], detected_unit)} {detected_unit}".strip()
+            status = "BAD" if p["regressed"] else "good"
+            print(f"  {step:>2}. {p['commit']}  {v:>14}  [{status}]")
+    return 0
 
 
 def _add_filter_args(p: argparse.ArgumentParser) -> None:
@@ -550,6 +780,26 @@ def _add_exec_args(p: argparse.ArgumentParser) -> None:
         help="Build cache directory (default: benchmarks/.build)",
     )
     p.add_argument(
+        "--rusage",
+        action="store_true",
+        help="Capture per-round child rusage metrics (user/sys ms, page faults, ctx switches)",
+    )
+    p.add_argument(
+        "--perf-stat",
+        action="store_true",
+        help="Capture Linux `perf stat` hardware counters when `perf` is available",
+    )
+    p.add_argument(
+        "--build-skdb-wasm",
+        action="store_true",
+        help="Auto-build sql/ts before running skdb/wasm-* benchmarks if missing",
+    )
+    p.add_argument(
+        "--build-skipruntime",
+        action="store_true",
+        help="Auto-build skipruntime-ts before running skipruntime/* benchmarks if missing",
+    )
+    p.add_argument(
         "--markdown",
         action="store_true",
         help="Format output as PR-ready GitHub-flavored Markdown",
@@ -558,6 +808,18 @@ def _add_exec_args(p: argparse.ArgumentParser) -> None:
         "--threshold",
         type=float,
         help="Override regression/improvement percent threshold",
+    )
+    p.add_argument(
+        "--min-effect",
+        type=float,
+        default=0.0,
+        help="Minimum percent effect floor below which deltas are treated as noise (default 0.0)",
+    )
+    p.add_argument(
+        "--alpha",
+        type=float,
+        default=0.05,
+        help="Significance level for Mann-Whitney U and bootstrap CI (default 0.05)",
     )
     p.add_argument(
         "--fail-on-regression",
@@ -608,6 +870,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--compare", help="Compare against a previously saved baseline JSON"
     )
+    p_run.add_argument(
+        "--ignore-metadata-warnings",
+        action="store_true",
+        help="Suppress host/flag mismatch warnings when using --compare",
+    )
     p_run.set_defaults(func=cmd_run)
 
     p_cmp = sub.add_parser(
@@ -619,6 +886,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--after-label", help="Column header for candidate")
     p_cmp.add_argument("--markdown", action="store_true")
     p_cmp.add_argument("--threshold", type=float)
+    p_cmp.add_argument("--min-effect", type=float, default=0.0)
+    p_cmp.add_argument("--alpha", type=float, default=0.05)
+    p_cmp.add_argument("--ignore-metadata-warnings", action="store_true")
     p_cmp.add_argument("--fail-on-regression", action="store_true")
     p_cmp.set_defaults(func=cmd_compare)
 
@@ -632,14 +902,60 @@ def build_parser() -> argparse.ArgumentParser:
         help="Git ref for baseline A (default: origin/main)",
     )
     p_ab.add_argument(
+        "--for-diff",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="BASE_REF",
+        help="Run benchmarks covering files changed vs BASE_REF (default: --base)",
+    )
+    p_ab.add_argument(
         "--base-toolchain",
         help="Optional toolchain bin dir for baseline A",
+    )
+    p_ab.add_argument(
+        "--ab-build-stage1",
+        action="store_true",
+        help="Build (and SHA-cache) stage1 skc/skargo in both base and current worktrees",
     )
     p_ab.add_argument("--save-before", help="Save baseline JSON to path")
     p_ab.add_argument("--save-after", help="Save candidate JSON to path")
     _add_filter_args(p_ab)
     _add_exec_args(p_ab)
     p_ab.set_defaults(func=cmd_ab)
+
+    p_bisect = sub.add_parser(
+        "bisect",
+        help="Binary-search a commit range to find the commit that introduced a regression",
+    )
+    p_bisect.add_argument("--good", required=True, help="Known-good git ref")
+    p_bisect.add_argument("--bad", default="HEAD", help="Known-bad git ref")
+    p_bisect.add_argument(
+        "benchmark", help="Exact benchmark ID (e.g. runtime-gc/minor-evac-dag)"
+    )
+    p_bisect.add_argument(
+        "--metric",
+        required=True,
+        help="Metric name emitted by the benchmark (e.g. us_per_gc)",
+    )
+    p_bisect.add_argument(
+        "--direction",
+        default="auto",
+        choices=["auto", "lower", "higher"],
+        help="Whether lower or higher is better (default: auto from metric)",
+    )
+    p_bisect.add_argument(
+        "--first-parent",
+        action="store_true",
+        help="Follow only first-parent merge commits in git rev-list",
+    )
+    p_bisect.add_argument(
+        "--ab-build-stage1",
+        action="store_true",
+        help="Build (and SHA-cache) stage1 skc/skargo for each probed commit",
+    )
+    _add_exec_args(p_bisect)
+    p_bisect.set_defaults(func=cmd_bisect)
 
     return parser
 

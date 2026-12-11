@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import math
 import os
 import platform
+import random
 import re
+import resource
 import shutil
 import statistics
 import subprocess
@@ -173,6 +176,10 @@ class RunConfig:
     toolchain_dir: Optional[Path] = None
     skip_mode: str = "default"  # "default" | "one-shot" | "no-gc"
     extra_skc_opts: List[str] = field(default_factory=list)
+    collect_rusage: bool = False
+    collect_perf_stat: bool = False
+    build_skdb_wasm: bool = False
+    build_skipruntime: bool = False
     verbose: bool = False
 
 
@@ -298,6 +305,18 @@ def _cmd_line(cmd: Sequence[str], cwd: Optional[Path] = None) -> str:
         return ""
 
 
+def _read_cpu_governor() -> str:
+    if platform.system() != "Linux":
+        return ""
+    gov_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    try:
+        if gov_path.is_file():
+            return gov_path.read_text().strip()
+    except Exception:
+        pass
+    return ""
+
+
 def collect_metadata(cfg: RunConfig, tc: Toolchain) -> Dict[str, Any]:
     cpu = platform.processor() or platform.machine()
     if platform.system() == "Darwin":
@@ -325,21 +344,118 @@ def collect_metadata(cfg: RunConfig, tc: Toolchain) -> Dict[str, Any]:
 
     return {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "hostname": platform.node(),
         "os": f"{platform.system()} {platform.release()}",
         "arch": platform.machine(),
         "cpu": cpu,
+        "cpu_governor": _read_cpu_governor(),
         "cores": os.cpu_count() or 1,
         "clang": clang_ver,
         "skc": skc_ver,
+        "skc_path": str(tc.skc) if tc.skc else "",
         "git_sha": git_sha,
         "git_branch": git_branch,
         "git_dirty": bool(dirty_out),
         "opt_level": cfg.opt_level,
         "skip_mode": cfg.skip_mode,
+        "skcopt": list(cfg.extra_skc_opts),
         "runs": cfg.runs,
         "warmup": cfg.warmup,
         "quick": cfg.quick,
     }
+
+
+def check_metadata_compatibility(
+    before: Dict[str, Any], after: Dict[str, Any]
+) -> List[str]:
+    """Return human-readable warnings if two benchmark JSONs aren't apples-to-apples."""
+    bm = before.get("metadata", {}) or {}
+    am = after.get("metadata", {}) or {}
+    warnings: List[str] = []
+
+    fields = [
+        ("cpu", "CPU"),
+        ("os", "OS"),
+        ("arch", "arch"),
+        ("opt_level", "opt_level"),
+        ("skip_mode", "skip_mode"),
+        ("quick", "--quick"),
+        ("skcopt", "--skcopt"),
+        ("clang", "clang"),
+        ("cpu_governor", "CPU governor"),
+    ]
+    for key, label in fields:
+        bv = bm.get(key)
+        av = am.get(key)
+        if bv is None or av is None:
+            continue
+        if bv == "" and av == "":
+            continue
+        if bv != av:
+            warnings.append(
+                f"Metadata mismatch ({label}): before={bv!r} vs after={av!r}"
+            )
+    if bm.get("git_dirty"):
+        warnings.append("Baseline run had uncommitted changes (git_dirty=true)")
+    if am.get("git_dirty"):
+        warnings.append(
+            "Candidate run had uncommitted changes (git_dirty=true)"
+        )
+    return warnings
+
+
+def snapshot_children_rusage() -> resource.struct_rusage:
+    return resource.getrusage(resource.RUSAGE_CHILDREN)
+
+
+def diff_children_rusage(
+    before: resource.struct_rusage, after: resource.struct_rusage
+) -> Dict[str, MetricResult]:
+    """Compute per-round child process rusage deltas as MetricResults."""
+    user_ms = max(0.0, (after.ru_utime - before.ru_utime) * 1000.0)
+    sys_ms = max(0.0, (after.ru_stime - before.ru_stime) * 1000.0)
+    minflt = max(0, after.ru_minflt - before.ru_minflt)
+    majflt = max(0, after.ru_majflt - before.ru_majflt)
+    nvcsw = max(0, after.ru_nvcsw - before.ru_nvcsw)
+    nivcsw = max(0, after.ru_nivcsw - before.ru_nivcsw)
+    return {
+        "rusage_user_ms": MetricResult.single(user_ms, "ms", better="lower"),
+        "rusage_sys_ms": MetricResult.single(sys_ms, "ms", better="lower"),
+        "rusage_minor_faults": MetricResult.single(
+            float(minflt), "count", better="info"
+        ),
+        "rusage_major_faults": MetricResult.single(
+            float(majflt), "count", better="lower"
+        ),
+        "rusage_ctx_switches": MetricResult.single(
+            float(nvcsw + nivcsw), "count", better="info"
+        ),
+    }
+
+
+def parse_perf_stat_csv(stderr: str) -> Dict[str, float]:
+    """Parse `perf stat -x,` CSV lines from stderr into hardware counter totals."""
+    out: Dict[str, float] = {}
+    name_map = {
+        "instructions": "perf_instructions",
+        "cycles": "perf_cycles",
+        "branches": "perf_branches",
+        "branch-misses": "perf_branch_misses",
+        "cache-misses": "perf_cache_misses",
+    }
+    for line in stderr.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        raw_val, _, event = parts[0], parts[1], parts[2]
+        base_event = event.split(":")[0]
+        if base_event not in name_map:
+            continue
+        try:
+            out[name_map[base_event]] = float(raw_val)
+        except ValueError:
+            continue
+    return out
 
 
 def run_timed_subprocess(
@@ -348,8 +464,9 @@ def run_timed_subprocess(
     cwd: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
     capture_gc_stats: bool = False,
+    capture_perf_stat: bool = False,
 ) -> Dict[str, Any]:
-    """Run a subprocess, capturing wall/user/sys time, peak RSS, and SK_GC_STATS."""
+    """Run a subprocess, capturing wall/user/sys time, peak RSS, rusage, perf, and SK_GC_STATS."""
     run_env = os.environ.copy()
     if env:
         run_env.update(env)
@@ -359,6 +476,20 @@ def run_timed_subprocess(
     system = platform.system()
     time_bin = "/usr/bin/time"
     wrapped = list(cmd)
+    use_perf = (
+        capture_perf_stat
+        and system == "Linux"
+        and shutil.which("perf") is not None
+    )
+    if use_perf:
+        wrapped = [
+            "perf",
+            "stat",
+            "-x,",
+            "-e",
+            "instructions,cycles,branches,branch-misses,cache-misses",
+            "--",
+        ] + wrapped
     use_time_flag = None
     if Path(time_bin).is_file():
         if system == "Darwin":
@@ -387,6 +518,10 @@ def run_timed_subprocess(
     user_s: Optional[float] = None
     sys_s: Optional[float] = None
     peak_rss_mb: Optional[float] = None
+    minor_faults: Optional[int] = None
+    major_faults: Optional[int] = None
+    voluntary_ctx_switches: Optional[int] = None
+    involuntary_ctx_switches: Optional[int] = None
 
     stderr = proc.stderr
     if use_time_flag == "darwin":
@@ -403,6 +538,22 @@ def run_timed_subprocess(
         if m_t:
             user_s = float(m_t.group(2))
             sys_s = float(m_t.group(3))
+        m_min = re.search(r"^\s*(\d+)\s+page reclaims", stderr, re.M)
+        if m_min:
+            minor_faults = int(m_min.group(1))
+        m_maj = re.search(r"^\s*(\d+)\s+page faults", stderr, re.M)
+        if m_maj:
+            major_faults = int(m_maj.group(1))
+        m_vcsw = re.search(
+            r"^\s*(\d+)\s+voluntary context switches", stderr, re.M
+        )
+        if m_vcsw:
+            voluntary_ctx_switches = int(m_vcsw.group(1))
+        m_icsw = re.search(
+            r"^\s*(\d+)\s+involuntary context switches", stderr, re.M
+        )
+        if m_icsw:
+            involuntary_ctx_switches = int(m_icsw.group(1))
     elif use_time_flag == "linux":
         m_rss = re.search(
             r"Maximum resident set size \(kbytes\):\s*(\d+)", stderr
@@ -415,17 +566,39 @@ def run_timed_subprocess(
             user_s = float(m_u.group(1))
         if m_s:
             sys_s = float(m_s.group(1))
+        m_min = re.search(
+            r"Minor \(reclaiming a frame\) page faults:\s*(\d+)", stderr
+        )
+        if m_min:
+            minor_faults = int(m_min.group(1))
+        m_maj = re.search(
+            r"Major \(requiring I/O\) page faults:\s*(\d+)", stderr
+        )
+        if m_maj:
+            major_faults = int(m_maj.group(1))
+        m_vcsw = re.search(r"Voluntary context switches:\s*(\d+)", stderr)
+        if m_vcsw:
+            voluntary_ctx_switches = int(m_vcsw.group(1))
+        m_icsw = re.search(r"Involuntary context switches:\s*(\d+)", stderr)
+        if m_icsw:
+            involuntary_ctx_switches = int(m_icsw.group(1))
 
     gc_stats = parse_sk_gc_stats(stderr) if capture_gc_stats else {}
+    perf_stats = parse_perf_stat_csv(stderr) if use_perf else {}
 
     return {
         "wall_s": wall_s,
         "user_s": user_s,
         "sys_s": sys_s,
         "peak_rss_mb": peak_rss_mb,
+        "minor_faults": minor_faults,
+        "major_faults": major_faults,
+        "voluntary_ctx_switches": voluntary_ctx_switches,
+        "involuntary_ctx_switches": involuntary_ctx_switches,
         "stdout": proc.stdout,
         "stderr": stderr,
         "gc_stats": gc_stats,
+        "perf_stats": perf_stats,
     }
 
 
@@ -834,11 +1007,121 @@ def format_value(val: float, unit: str) -> str:
     return f"{val:.4f}"
 
 
+def _exact_mann_whitney_cdf(n1: int, n2: int, u_max: int) -> float:
+    """Exact P(U <= u_max) for Mann-Whitney U without ties using DP."""
+    # dp[k][s] = number of subsets of size k from {0..n-1} with rank-sum offset s
+    dp = [[0] * (u_max + 1) for _ in range(n1 + 1)]
+    dp[0][0] = 1
+    for i in range(n1 + n2):
+        # Number of prior elements placed in group 2 if we pick i for group 1
+        # Iterate k downwards to reuse dp in place
+        max_k = min(n1, i + 1)
+        for k in range(max_k, 0, -1):
+            cost = i - (k - 1)  # elements already assigned to group 2
+            if cost > u_max:
+                continue
+            prev = dp[k - 1]
+            cur = dp[k]
+            for s in range(cost, u_max + 1):
+                cur[s] += prev[s - cost]
+    total = math.comb(n1 + n2, n1)
+    return sum(dp[n1]) / float(total)
+
+
+def mann_whitney_u_pvalue(
+    xs: Sequence[float], ys: Sequence[float]
+) -> Optional[float]:
+    """Two-sided Mann-Whitney U test p-value (returns None if len < 3)."""
+    n1, n2 = len(xs), len(ys)
+    if n1 < 3 or n2 < 3:
+        return None
+
+    combined = sorted(
+        [(float(v), 0) for v in xs] + [(float(v), 1) for v in ys],
+        key=lambda t: t[0],
+    )
+    n = n1 + n2
+    rank_sum_x = 0.0
+    tie_correction_sum = 0
+    has_ties = False
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and combined[j][0] == combined[i][0]:
+            j += 1
+        tie_len = j - i
+        if tie_len > 1:
+            has_ties = True
+            tie_correction_sum += tie_len * (tie_len * tie_len - 1)
+        avg_rank = 0.5 * ((i + 1) + j)
+        for k in range(i, j):
+            if combined[k][1] == 0:
+                rank_sum_x += avg_rank
+        i = j
+
+    u1 = rank_sum_x - n1 * (n1 + 1) / 2.0
+    u2 = n1 * n2 - u1
+    u_stat = min(u1, u2)
+
+    if not has_ties and n1 * n2 <= 400:
+        p_one = _exact_mann_whitney_cdf(n1, n2, int(round(u_stat)))
+        return min(1.0, max(0.0, 2.0 * p_one))
+
+    mean_u = n1 * n2 / 2.0
+    tie_term = tie_correction_sum / float(n * (n - 1)) if n > 1 else 0.0
+    var_u = (n1 * n2 / 12.0) * ((n + 1) - tie_term)
+    if var_u <= 0.0:
+        return 1.0
+    # Continuity correction
+    z = (abs(u_stat - mean_u) - 0.5) / math.sqrt(var_u)
+    if z <= 0.0:
+        return 1.0
+    p = math.erfc(z / math.sqrt(2.0))
+    return min(1.0, max(0.0, p))
+
+
+def bootstrap_median_delta_ci(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    *,
+    n_resamples: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 20261210,
+) -> Optional[Tuple[float, float]]:
+    """Deterministic bootstrap (1 - alpha) CI on median % delta ((y - x)/|x| * 100)."""
+    n1, n2 = len(xs), len(ys)
+    if n1 < 3 or n2 < 3:
+        return None
+    x_vals = [float(v) for v in xs]
+    y_vals = [float(v) for v in ys]
+    if statistics.median(x_vals) == 0.0:
+        return None
+
+    rng = random.Random(seed)
+    deltas: List[float] = []
+    for _ in range(n_resamples):
+        bx = [x_vals[rng.randrange(n1)] for _ in range(n1)]
+        by = [y_vals[rng.randrange(n2)] for _ in range(n2)]
+        mx = statistics.median(bx)
+        if mx == 0.0:
+            continue
+        my = statistics.median(by)
+        deltas.append(((my - mx) / abs(mx)) * 100.0)
+    if not deltas:
+        return None
+    deltas.sort()
+    lo = _percentile(deltas, 100.0 * (alpha / 2.0))
+    hi = _percentile(deltas, 100.0 * (1.0 - alpha / 2.0))
+    return (lo, hi)
+
+
 def compare_results(
     before: Dict[str, Any],
     after: Dict[str, Any],
     *,
     threshold_override: Optional[float] = None,
+    min_effect: float = 0.0,
+    alpha: float = 0.05,
 ) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     b_benches = before.get("benchmarks", {})
@@ -852,15 +1135,18 @@ def compare_results(
                 continue
             bv = float(bm[mname]["value"])
             av = float(am[mname]["value"])
+            b_samples = [float(x) for x in bm[mname].get("samples", [])]
+            a_samples = [float(x) for x in am[mname].get("samples", [])]
             unit = str(am[mname].get("unit", bm[mname].get("unit", "")))
             better = str(
                 am[mname].get("better", bm[mname].get("better", "lower"))
             )
-            thresh = (
+            base_thresh = (
                 threshold_override
                 if threshold_override is not None
                 else float(am[mname].get("regression_pct", 5.0))
             )
+            thresh = max(base_thresh, float(min_effect))
             if bv == 0.0:
                 pct = 0.0 if av == 0.0 else float("inf")
                 speedup = 1.0
@@ -871,20 +1157,29 @@ def compare_results(
                 else:
                     speedup = bv / av if av > 0 else float("inf")
 
+            p_value = mann_whitney_u_pvalue(b_samples, a_samples)
+            ci = bootstrap_median_delta_ci(b_samples, a_samples, alpha=alpha)
+            ci_low = ci[0] if ci is not None else None
+            ci_high = ci[1] if ci is not None else None
+            significant: Optional[bool] = None
+            if p_value is not None:
+                ci_excludes_zero = ci is None or (ci[0] > 0.0 or ci[1] < 0.0)
+                significant = bool(p_value < alpha and ci_excludes_zero)
+
             if better == "info":
                 status = "info"
             elif better == "lower":
                 if pct > thresh:
-                    status = "REGRESSION"
+                    status = "noisy" if significant is False else "REGRESSION"
                 elif pct < -thresh:
-                    status = "IMPROVED"
+                    status = "noisy" if significant is False else "IMPROVED"
                 else:
                     status = "same"
             else:  # higher is better
                 if pct < -thresh:
-                    status = "REGRESSION"
+                    status = "noisy" if significant is False else "REGRESSION"
                 elif pct > thresh:
-                    status = "IMPROVED"
+                    status = "noisy" if significant is False else "IMPROVED"
                 else:
                     status = "same"
 
@@ -899,6 +1194,12 @@ def compare_results(
                     "pct": pct,
                     "speedup": speedup,
                     "status": status,
+                    "p_value": p_value,
+                    "ci_low": ci_low,
+                    "ci_high": ci_high,
+                    "significant": significant,
+                    "n_before": len(b_samples),
+                    "n_after": len(a_samples),
                 }
             )
     rows.sort(key=lambda r: (r["benchmark"], r["metric"]))
@@ -972,6 +1273,24 @@ def render_run_table(results: Dict[str, Any], *, markdown: bool = False) -> str:
     return "\n".join(lines)
 
 
+def _format_ci_cell(r: Dict[str, Any]) -> str:
+    lo = r.get("ci_low")
+    hi = r.get("ci_high")
+    if lo is None or hi is None:
+        return "—"
+    return f"[{lo:+.1f}%, {hi:+.1f}%]"
+
+
+def _format_pval_cell(r: Dict[str, Any]) -> str:
+    p = r.get("p_value")
+    if p is None:
+        return "—"
+    sig = "*" if r.get("significant") else ""
+    if p < 0.001:
+        return f"<0.001{sig}"
+    return f"{p:.3f}{sig}"
+
+
 def render_compare_table(
     rows: Sequence[Dict[str, Any]],
     *,
@@ -979,12 +1298,22 @@ def render_compare_table(
     after_label: str = "After",
     markdown: bool = False,
 ) -> str:
+    has_stats = any(r.get("p_value") is not None for r in rows)
     lines: List[str] = []
     if markdown:
-        lines.append(
-            f"| Benchmark | Metric | {before_label} | {after_label} | Delta | Speedup | Status |"
-        )
-        lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- |")
+        if has_stats:
+            lines.append(
+                f"| Benchmark | Metric | {before_label} | {after_label} | "
+                f"Delta | 95% CI | p-val | Speedup | Status |"
+            )
+            lines.append(
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
+            )
+        else:
+            lines.append(
+                f"| Benchmark | Metric | {before_label} | {after_label} | Delta | Speedup | Status |"
+            )
+            lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- |")
         for r in rows:
             u = r["unit"]
             bv = f"{format_value(r['before'], u)} {u}".strip()
@@ -1000,15 +1329,28 @@ def render_compare_table(
                 st = "**IMPROVED**"
             elif st == "REGRESSION":
                 st = "**REGRESSION**"
-            lines.append(
-                f"| `{r['benchmark']}` | `{r['metric']}` | {bv} | {av} | {pct} | {sp} | {st} |"
-            )
+            if has_stats:
+                lines.append(
+                    f"| `{r['benchmark']}` | `{r['metric']}` | {bv} | {av} | "
+                    f"{pct} | {_format_ci_cell(r)} | {_format_pval_cell(r)} | {sp} | {st} |"
+                )
+            else:
+                lines.append(
+                    f"| `{r['benchmark']}` | `{r['metric']}` | {bv} | {av} | {pct} | {sp} | {st} |"
+                )
         return "\n".join(lines)
 
-    hdr = (
-        f"{'BENCHMARK':<34} {'METRIC':<20} {before_label:>14} "
-        f"{after_label:>14} {'DELTA':>9} {'SPEEDUP':>8} {'STATUS':<11}"
-    )
+    if has_stats:
+        hdr = (
+            f"{'BENCHMARK':<34} {'METRIC':<20} {before_label:>14} "
+            f"{after_label:>14} {'DELTA':>8} {'95% CI':>18} {'P-VAL':>8} "
+            f"{'SPEEDUP':>8} {'STATUS':<11}"
+        )
+    else:
+        hdr = (
+            f"{'BENCHMARK':<34} {'METRIC':<20} {before_label:>14} "
+            f"{after_label:>14} {'DELTA':>9} {'SPEEDUP':>8} {'STATUS':<11}"
+        )
     lines.append(hdr)
     lines.append("-" * len(hdr))
     for r in rows:
@@ -1021,10 +1363,17 @@ def render_compare_table(
             if math.isfinite(r["speedup"]) and r["better"] != "info"
             else "-"
         )
-        lines.append(
-            f"{r['benchmark']:<34} {r['metric']:<20} {bv:>14} "
-            f"{av:>14} {pct:>9} {sp:>8} {r['status']:<11}"
-        )
+        if has_stats:
+            lines.append(
+                f"{r['benchmark']:<34} {r['metric']:<20} {bv:>14} "
+                f"{av:>14} {pct:>8} {_format_ci_cell(r):>18} "
+                f"{_format_pval_cell(r):>8} {sp:>8} {r['status']:<11}"
+            )
+        else:
+            lines.append(
+                f"{r['benchmark']:<34} {r['metric']:<20} {bv:>14} "
+                f"{av:>14} {pct:>9} {sp:>8} {r['status']:<11}"
+            )
     return "\n".join(lines)
 
 
@@ -1038,8 +1387,187 @@ def load_json(path: Path) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Interleaved A/B worktree helper
+# Interleaved A/B worktree, SHA toolchain cache, and bisect helpers
 # ---------------------------------------------------------------------------
+
+
+def resolve_git_sha(repo_root: Path, git_ref: str) -> str:
+    out = subprocess.check_output(
+        ["git", "-C", str(repo_root), "rev-parse", "--short=12", git_ref],
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return out.strip()
+
+
+def _init_worktree_submodules(repo_root: Path, wt_path: Path) -> None:
+    """Populate required submodules in a temporary worktree using local references."""
+    for sub in ("skiplang/compiler/bootstrap", "skiplang/prelude/libbacktrace"):
+        ref_sub = repo_root / sub
+        wt_sub = wt_path / sub
+        if (wt_sub / ".git").exists() or any(
+            wt_sub.iterdir() if wt_sub.is_dir() else []
+        ):
+            continue
+        cmd = ["git", "-C", str(wt_path), "submodule", "update", "--init"]
+        if ref_sub.is_dir():
+            cmd.extend(["--reference", str(ref_sub)])
+        cmd.append(sub)
+        subprocess.run(
+            cmd,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+
+def ensure_stage1_toolchain_for_worktree(
+    wt_path: Path,
+    cache_root: Path,
+    *,
+    repo_root: Path = REPO_ROOT,
+    verbose: bool = False,
+) -> Path:
+    """Build (or reuse cached) stage1 toolchain for a worktree, keyed by commit SHA."""
+    sha = resolve_git_sha(wt_path, "HEAD")
+    dirty_diff = _cmd_line(["git", "status", "--porcelain"], wt_path)
+    if dirty_diff:
+        full_diff = subprocess.check_output(
+            ["git", "-C", str(wt_path), "diff", "HEAD"],
+            stderr=subprocess.DEVNULL,
+        )
+        digest = hashlib.sha256(full_diff).hexdigest()[:10]
+        cache_key = f"{sha}-dirty-{digest}"
+    else:
+        cache_key = sha
+
+    tc_root = cache_root / "toolchains" / cache_key
+    tc_bin = tc_root / "bin"
+    if (tc_bin / "skc").is_file() and (tc_bin / "skargo").is_file():
+        if verbose:
+            print(f"[toolchain-cache] Reusing {tc_bin}", file=sys.stderr)
+        return tc_bin
+
+    # If the worktree already has a built stage1, cache it directly.
+    wt_stage1 = wt_path / "skiplang" / "compiler" / "stage1"
+    if not (
+        (wt_stage1 / "bin" / "skc").is_file()
+        and (wt_stage1 / "bin" / "skargo").is_file()
+    ):
+        _init_worktree_submodules(repo_root, wt_path)
+        print(
+            f"[toolchain-cache] Building stage1 for {cache_key}...",
+            file=sys.stderr,
+            flush=True,
+        )
+        env = os.environ.copy()
+        llvm20 = Path("/opt/homebrew/opt/llvm@20/bin")
+        if llvm20.is_dir():
+            env["PATH"] = f"{llvm20}{os.pathsep}{env.get('PATH', '')}"
+        subprocess.run(
+            ["make", "-C", str(wt_path / "skiplang" / "compiler"), "STAGE=1"],
+            env=env,
+            check=True,
+            stdout=None if verbose else subprocess.PIPE,
+            stderr=None if verbose else subprocess.PIPE,
+        )
+
+    if tc_root.exists():
+        shutil.rmtree(tc_root)
+    tc_root.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(wt_stage1, tc_root, symlinks=True)
+    return tc_bin
+
+
+def bisect_commits(
+    commits: Sequence[str],
+    measure_fn: Callable[[str], float],
+    good_val: float,
+    bad_val: float,
+    *,
+    threshold_pct: float = 5.0,
+    better: str = "lower",
+) -> Dict[str, Any]:
+    """Binary-search a linear list of commits [good, ..., bad] for a regression.
+
+    Returns a dict with culprit commit, previous good commit, threshold value,
+    and full probe history.
+    """
+    if len(commits) < 2:
+        raise ValueError(
+            "bisect_commits requires at least 2 commits [good, bad]"
+        )
+
+    if good_val == 0.0:
+        pct_change = float("inf") if bad_val != 0.0 else 0.0
+    else:
+        pct_change = ((bad_val - good_val) / abs(good_val)) * 100.0
+
+    def is_regressed(val: float) -> bool:
+        if good_val == 0.0:
+            return val > 0.0 if better == "lower" else val < 0.0
+        delta = ((val - good_val) / abs(good_val)) * 100.0
+        if better == "higher":
+            return delta < -threshold_pct
+        return delta > threshold_pct
+
+    probes: List[Dict[str, Any]] = [
+        {
+            "index": 0,
+            "commit": commits[0],
+            "value": good_val,
+            "regressed": False,
+        },
+        {
+            "index": len(commits) - 1,
+            "commit": commits[-1],
+            "value": bad_val,
+            "regressed": is_regressed(bad_val),
+        },
+    ]
+
+    if not is_regressed(bad_val):
+        return {
+            "found": False,
+            "reason": (
+                f"bad commit value ({bad_val:.4g}) did not regress past "
+                f"{threshold_pct:.1f}% vs good ({good_val:.4g}, delta {pct_change:+.1f}%)"
+            ),
+            "culprit": None,
+            "last_good": commits[0],
+            "probes": probes,
+        }
+
+    lo = 0
+    hi = len(commits) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        sha = commits[mid]
+        val = float(measure_fn(sha))
+        reg = is_regressed(val)
+        probes.append(
+            {
+                "index": mid,
+                "commit": sha,
+                "value": val,
+                "regressed": reg,
+            }
+        )
+        if reg:
+            hi = mid
+        else:
+            lo = mid
+
+    return {
+        "found": True,
+        "culprit": commits[hi],
+        "culprit_index": hi,
+        "last_good": commits[lo],
+        "last_good_index": lo,
+        "good_val": good_val,
+        "bad_val": bad_val,
+        "probes": probes,
+    }
 
 
 def create_temp_worktree(repo_root: Path, git_ref: str) -> Path:
