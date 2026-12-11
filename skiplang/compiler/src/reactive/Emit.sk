@@ -1512,23 +1512,95 @@ mutable class FunEmitter(
     if (!this.localGC || this.optLevel == 0 || this.f.blocks.isEmpty()) {
       return void
     };
+    // Fast early exit: most functions either never allocate on the heap or
+    // never perform a non-stack SetField / array element write. Skip building
+    // CFG maps and dataflow sets when no write barrier can possibly be elided.
+    hasHeapAlloc = false;
+    hasArrayWrite = false;
+    hasAnySetField = false;
+    for (b in this.f.blocks) {
+      for (instr in b.instrs) {
+        instr match {
+        | IR.NewObject(_, ty, _, false) ->
+          if (!this.layout(ty.cls).slots.isEmpty()) !hasHeapAlloc = true
+        | IR.NewArray(_, _, _, count) -> if (count > 0) !hasHeapAlloc = true
+        | IR.SetField _ -> !hasAnySetField = true
+        | IR.Call(_, IR.Direct(f), _, _) ->
+          f.name match {
+          | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make"
+          | "Unsafe.array_make_uninit"
+          | "Array::.ConcreteMetaImpl::unsafe_make_nozero" ->
+            !hasHeapAlloc = true
+          | "Unsafe.array_set" | "Array::unsafe_set" | "Unsafe.array_blit" ->
+            !hasArrayWrite = true
+          | _ -> void
+          }
+        | _ -> void
+        }
+      }
+    };
+    if (!hasHeapAlloc || (!hasArrayWrite && !hasAnySetField)) {
+      return void
+    };
+
+    // Track unescaped stack-allocated boxes (e.g. local Ref boxes) so a young
+    // array/object stored in a local variable remains known-young across a
+    // non-allocating fill loop, and bail out early if every SetField targets a
+    // stack box (no heap writes exist).
+    stackBoxes = mutable UnorderedSet<Int>[];
+    for (b in this.f.blocks) {
+      for (instr in b.instrs) {
+        instr match {
+        | IR.NewObject(r, _, _, true) -> stackBoxes.insert(r.id)
+        | _ -> void
+        }
+      }
+    };
+    if (!hasArrayWrite) {
+      hasHeapSetField = false;
+      for (b in this.f.blocks) {
+        for (instr in b.instrs) {
+          instr match {
+          | IR.SetField(obj, _, _) if (!stackBoxes.contains(obj.id)) ->
+            !hasHeapSetField = true;
+            break void
+          | _ -> void
+          }
+        };
+        if (hasHeapSetField) break void
+      };
+      if (!hasHeapSetField) return void
+    };
+
     byId = mutable UnorderedMap<Int, IR.Block>[];
     for (b in this.f.blocks) byId.set(b.id.id, b);
     entryId = this.f.blocks[0].id.id;
 
-    // Collect reachable blocks from entry in reverse-postorder-like order and
-    // build predecessor lists over reachable blocks only.
+    // Collect reachable blocks in Reverse Postorder (RPO) so acyclic CFGs
+    // (including long chains of sequential if/else diamonds) converge in a
+    // single forward pass rather than O(diamonds) iterations.
     reachable = mutable UnorderedSet<Int>[];
-    order = mutable Vector<IR.Block>[];
-    stack = mutable Vector<Int>[entryId];
-    while (!stack.isEmpty()) {
-      bid = stack.pop();
-      if (!reachable.maybeInsert(bid)) continue;
-      byId.maybeGet(bid).each(b -> {
-        order.push(b);
-        for (t in ReactiveVerify.targets(b.terminator)) stack.push(t.id)
-      })
+    postorder = mutable Vector<IR.Block>[];
+    dfs = mutable Vector<(Int, Bool)>[(entryId, false)];
+    while (!dfs.isEmpty()) {
+      (bid, expanded) = dfs.pop();
+      if (expanded) {
+        byId.maybeGet(bid).each(b -> postorder.push(b))
+      } else if (reachable.maybeInsert(bid)) {
+        dfs.push((bid, true));
+        byId.maybeGet(bid).each(b -> {
+          ts = ReactiveVerify.targets(b.terminator);
+          i = ts.size() - 1;
+          while (i >= 0) {
+            tid = ts[i].id;
+            if (!reachable.contains(tid)) dfs.push((tid, false));
+            !i = i - 1
+          }
+        })
+      }
     };
+    postorder.reverse();
+    order = postorder;
     preds = mutable UnorderedMap<Int, mutable Vector<Int>>[];
     for (b in order) {
       for (t in ReactiveVerify.targets(b.terminator)) {
@@ -1538,18 +1610,14 @@ mutable class FunEmitter(
       }
     };
 
-    // Track unescaped stack-allocated boxes (e.g. local Ref boxes) so a young
-    // array/object stored in a local variable remains known-young across a
-    // non-allocating fill loop. Also track statically zero integer constants
-    // so `array_make(0)` (which aliases a static empty array) is never marked
-    // young.
-    stackBoxes = mutable UnorderedSet<Int>[];
+    // Track non-field uses of stack boxes and statically zero integer
+    // constants so `array_make(0)` (which aliases a static empty array) is
+    // never marked young.
     nonFieldUses = mutable UnorderedSet<Int>[];
     zeroIntVals = mutable UnorderedSet<Int>[];
     for (b in order) {
       for (instr in b.instrs) {
         instr match {
-        | IR.NewObject(r, _, _, true) -> stackBoxes.insert(r.id)
         | IR.Const(r, IR.CInt(_, 0)) -> zeroIntVals.insert(r.id)
         | _ -> void
         };
@@ -1572,15 +1640,16 @@ mutable class FunEmitter(
       stackBoxes.contains(id) && !nonFieldUses.contains(id);
 
     // State per block: (youngVals, youngBoxFields, youngSlots).
-    // Represented as compact sets of Int / String / Int.
     outVals = mutable UnorderedMap<Int, UnorderedSet<Int>>[];
-    outBox = mutable UnorderedMap<Int, UnorderedSet<String>>[];
+    outBox = mutable UnorderedMap<Int, UnorderedSet<(Int, String)>>[];
     outSlots = mutable UnorderedMap<Int, UnorderedSet<Int>>[];
+    emptyInt = UnorderedSet<Int>[];
+    emptyBox = UnorderedSet<(Int, String)>[];
 
     transfer = (
       b: IR.Block,
       inV: UnorderedSet<Int>,
-      inB: UnorderedSet<String>,
+      inB: UnorderedSet<(Int, String)>,
       inS: UnorderedSet<Int>,
       record: Bool,
     ) -> {
@@ -1588,9 +1657,9 @@ mutable class FunEmitter(
       yBox = inB.clone();
       ySlots = inS.clone();
       killAll = () -> {
-        yVals.clear();
-        yBox.clear();
-        ySlots.clear()
+        if (!yVals.isEmpty()) yVals.clear();
+        if (!yBox.isEmpty()) yBox.clear();
+        if (!ySlots.isEmpty()) ySlots.clear()
       };
       for ((idx, instr) in b.instrs.items()) {
         instr match {
@@ -1605,28 +1674,29 @@ mutable class FunEmitter(
         | IR.Freeze(r, _, x) ->
           if (yVals.contains(x.id)) {
             yVals.insert(r.id)
-          } else {
+          } else if (!yVals.isEmpty()) {
             _ = yVals.maybeRemove(r.id)
           }
         | IR.Spill(slot, val) ->
           if (yVals.contains(val.id)) {
             ySlots.insert(slot)
-          } else {
+          } else if (!ySlots.isEmpty()) {
             _ = ySlots.maybeRemove(slot)
           }
         | IR.Reload(r, _, slot) ->
           if (ySlots.contains(slot)) {
             yVals.insert(r.id)
-          } else {
+          } else if (!yVals.isEmpty()) {
             _ = yVals.maybeRemove(r.id)
           }
         | IR.GetField(r, _, obj, field) ->
           if (
+            !yBox.isEmpty() &&
             isPrivateStackBox(obj.id) &&
-            yBox.contains(`${obj.id}:${field}`)
+            yBox.contains((obj.id, field))
           ) {
             yVals.insert(r.id)
-          } else {
+          } else if (!yVals.isEmpty()) {
             _ = yVals.maybeRemove(r.id)
           }
         | IR.SetField(obj, field, val) ->
@@ -1634,22 +1704,23 @@ mutable class FunEmitter(
             this.youngWrites.insert((b.id.id, idx))
           };
           if (isPrivateStackBox(obj.id)) {
-            bk = `${obj.id}:${field}`;
             if (yVals.contains(val.id)) {
-              yBox.insert(bk)
-            } else {
-              _ = yBox.maybeRemove(bk)
+              yBox.insert((obj.id, field))
+            } else if (!yBox.isEmpty()) {
+              _ = yBox.maybeRemove((obj.id, field))
             }
           }
         | IR.NewObject(r, ty, args, true) ->
-          if (isPrivateStackBox(r.id)) {
+          if (
+            isPrivateStackBox(r.id) &&
+            (!yVals.isEmpty() || !yBox.isEmpty())
+          ) {
             l = this.layout(ty.cls);
             for ((fi, s) in l.slots.items()) {
-              bk = `${r.id}:${s.path}`;
               if (fi < args.size() && yVals.contains(args[fi].id)) {
-                yBox.insert(bk)
-              } else {
-                _ = yBox.maybeRemove(bk)
+                yBox.insert((r.id, s.path))
+              } else if (!yBox.isEmpty()) {
+                _ = yBox.maybeRemove((r.id, s.path))
               }
             }
           }
@@ -1680,6 +1751,8 @@ mutable class FunEmitter(
               if (!zeroIntVals.contains(sizeArg.id)) {
                 killAll();
                 if (!results.isEmpty()) yVals.insert(results[0].i0.id)
+              } else if (!results.isEmpty() && !yVals.isEmpty()) {
+                _ = yVals.maybeRemove(results[0].i0.id)
               }
             | "Unsafe.array_set" | "Array::unsafe_set" | "Unsafe.array_blit" ->
               if (record && !args.isEmpty() && yVals.contains(args[0].id)) {
@@ -1703,36 +1776,45 @@ mutable class FunEmitter(
       | IR.Invoke _ -> killAll()
       | _ -> void
       };
-      (yVals.chill(), yBox.chill(), ySlots.chill())
+      (
+        if (yVals.isEmpty()) emptyInt else yVals.chill(),
+        if (yBox.isEmpty()) emptyBox else yBox.chill(),
+        if (ySlots.isEmpty()) emptyInt else ySlots.chill(),
+      )
     };
 
     intersectInt = (a: UnorderedSet<Int>, b: UnorderedSet<Int>) -> {
+      if (a.isEmpty() || b.isEmpty()) return emptyInt;
+      (small, big) = if (a.size() <= b.size()) (a, b) else (b, a);
       out = mutable UnorderedSet<Int>[];
-      for (x in a) if (b.contains(x)) out.insert(x);
-      out.chill()
+      for (x in small) if (big.contains(x)) out.insert(x);
+      if (out.isEmpty()) emptyInt else out.chill()
     };
-    intersectStr = (a: UnorderedSet<String>, b: UnorderedSet<String>) -> {
-      out = mutable UnorderedSet<String>[];
-      for (x in a) if (b.contains(x)) out.insert(x);
-      out.chill()
+    intersectBox = (
+      a: UnorderedSet<(Int, String)>,
+      b: UnorderedSet<(Int, String)>,
+    ) -> {
+      if (a.isEmpty() || b.isEmpty()) return emptyBox;
+      (small, big) = if (a.size() <= b.size()) (a, b) else (b, a);
+      out = mutable UnorderedSet<(Int, String)>[];
+      for (x in small) if (big.contains(x)) out.insert(x);
+      if (out.isEmpty()) emptyBox else out.chill()
     };
     eqInt = (a: UnorderedSet<Int>, b: UnorderedSet<Int>) ->
-      a.size() == b.size() && a.all(x -> b.contains(x));
-    eqStr = (a: UnorderedSet<String>, b: UnorderedSet<String>) ->
-      a.size() == b.size() && a.all(x -> b.contains(x));
+      a.size() == b.size() && (a.isEmpty() || a.all(x -> b.contains(x)));
+    eqBox = (a: UnorderedSet<(Int, String)>, b: UnorderedSet<(Int, String)>) ->
+      a.size() == b.size() && (a.isEmpty() || a.all(x -> b.contains(x)));
 
-    emptyInt = UnorderedSet<Int>[];
-    emptyStr = UnorderedSet<String>[];
     computeIn = (bid: Int) -> {
       if (bid == entryId) {
-        return (emptyInt, emptyStr, emptyInt)
+        return (emptyInt, emptyBox, emptyInt)
       };
       ps = preds.maybeGet(bid) match {
       | Some(v) -> v
-      | None() -> return (emptyInt, emptyStr, emptyInt)
+      | None() -> return (emptyInt, emptyBox, emptyInt)
       };
       inV: ?UnorderedSet<Int> = None();
-      inB: ?UnorderedSet<String> = None();
+      inB: ?UnorderedSet<(Int, String)> = None();
       inS: ?UnorderedSet<Int> = None();
       for (pid in ps) {
         outVals.maybeGet(pid) match {
@@ -1740,6 +1822,9 @@ mutable class FunEmitter(
         | Some(pv) ->
           pb = outBox[pid];
           psl = outSlots[pid];
+          if (pv.isEmpty() && pb.isEmpty() && psl.isEmpty()) {
+            return (emptyInt, emptyBox, emptyInt)
+          };
           !inV = Some(
             inV match {
             | None() -> pv
@@ -1749,7 +1834,7 @@ mutable class FunEmitter(
           !inB = Some(
             inB match {
             | None() -> pb
-            | Some(cur) -> intersectStr(cur, pb)
+            | Some(cur) -> intersectBox(cur, pb)
             },
           );
           !inS = Some(
@@ -1760,7 +1845,7 @@ mutable class FunEmitter(
           )
         }
       };
-      (inV.default(emptyInt), inB.default(emptyStr), inS.default(emptyInt))
+      (inV.default(emptyInt), inB.default(emptyBox), inS.default(emptyInt))
     };
 
     changed = true;
@@ -1775,7 +1860,7 @@ mutable class FunEmitter(
         | None() -> true
         | Some(ov) ->
           !eqInt(ov, nv) ||
-            !eqStr(outBox[b.id.id], nb) ||
+            !eqBox(outBox[b.id.id], nb) ||
             !eqInt(outSlots[b.id.id], ns)
         };
         if (prevChanged) {

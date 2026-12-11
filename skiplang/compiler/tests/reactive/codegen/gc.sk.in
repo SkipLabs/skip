@@ -40,6 +40,19 @@ fun writeBarrierAfterSafepoint(s: String): mutable RefBox {
   b
 }
 
+@no_inline
+fun writeBarrierBranchJoin(flag: Bool, a: String, c: String): mutable RefBox {
+  b = mutable RefBox("init");
+  if (flag) {
+    b.!s = a
+  } else {
+    b.!s = c
+  };
+  if (flag) localGC();
+  b.!s = c;
+  b
+}
+
 @gc
 @no_inline
 fun withGcVoid(n: Int): void {
@@ -182,7 +195,7 @@ fun main(): void {
       9,
     )}:${ga}:${gb}:${writeBarrierYoung("y").s}:${
       writeBarrierAfterSafepoint("z").s
-    }\n`,
+    }:${writeBarrierBranchJoin(true, "a", "b").s}\n`,
   );
   ns = fillByNoscan(5);
   ss = fillByScan(5);
