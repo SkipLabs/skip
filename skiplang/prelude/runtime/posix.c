@@ -256,6 +256,12 @@ void SKIP_posix_kill(int64_t pid, int64_t sig) {
 }
 
 int64_t SKIP_posix_try_kill(int64_t pid, int64_t sig) {
+  if ((int64_t)(pid_t)pid != pid) {
+    return (int64_t)(-ESRCH);
+  }
+  if ((int64_t)(int)sig != sig) {
+    return (int64_t)(-EINVAL);
+  }
   int rv = kill((pid_t)pid, (int)sig);
   if (rv != 0) {
     return (int64_t)(-errno);
@@ -264,7 +270,7 @@ int64_t SKIP_posix_try_kill(int64_t pid, int64_t sig) {
 }
 
 int64_t SKIP_posix_process_exists(int64_t pid) {
-  if (pid <= 0) {
+  if (pid <= 0 || (int64_t)(pid_t)pid != pid) {
     return 0;
   }
   if (kill((pid_t)pid, 0) == 0) {
@@ -371,7 +377,9 @@ int64_t SKIP_posix_signal_watch(int64_t os_sig) {
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = skip_signal_flag_handler;
   sigemptyset(&sa.sa_mask);
-  sa.sa_flags = 0;  // Do not set SA_RESTART so poll()/read() wake promptly.
+  // SA_RESTART keeps blocking syscalls (read/write/waitpid) resilient while
+  // poll(2) still returns EINTR promptly on both Linux and macOS.
+  sa.sa_flags = SA_RESTART;
   if (sigaction((int)os_sig, &sa, NULL) != 0) {
     return (int64_t)(-errno);
   }
@@ -382,7 +390,6 @@ int64_t SKIP_posix_signal_unwatch(int64_t os_sig) {
   if (os_sig <= 0 || os_sig >= SKIP_MAX_SIGNAL_SLOTS) {
     return (int64_t)(-EINVAL);
   }
-  __atomic_store_n(&skip_signal_flags[os_sig], 0, __ATOMIC_RELAXED);
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = SIG_DFL;
@@ -390,6 +397,7 @@ int64_t SKIP_posix_signal_unwatch(int64_t os_sig) {
   if (sigaction((int)os_sig, &sa, NULL) != 0) {
     return (int64_t)(-errno);
   }
+  __atomic_store_n(&skip_signal_flags[os_sig], 0, __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -397,7 +405,6 @@ int64_t SKIP_posix_signal_ignore(int64_t os_sig) {
   if (os_sig <= 0 || os_sig >= SKIP_MAX_SIGNAL_SLOTS) {
     return (int64_t)(-EINVAL);
   }
-  __atomic_store_n(&skip_signal_flags[os_sig], 0, __ATOMIC_RELAXED);
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = SIG_IGN;
@@ -405,6 +412,7 @@ int64_t SKIP_posix_signal_ignore(int64_t os_sig) {
   if (sigaction((int)os_sig, &sa, NULL) != 0) {
     return (int64_t)(-errno);
   }
+  __atomic_store_n(&skip_signal_flags[os_sig], 0, __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -432,7 +440,10 @@ int64_t SKIP_posix_waitpid(int64_t pid, bool nohang) {
   if (nohang) {
     opts |= WNOHANG;
   }
-  int rv = waitpid((int)pid, &stat_loc, opts);
+  int rv;
+  do {
+    rv = waitpid((int)pid, &stat_loc, opts);
+  } while (rv == -1 && errno == EINTR);
   if (rv == -1) {
     perror("waitpid");
     exit(EXIT_FAILURE);
@@ -486,19 +497,24 @@ int64_t SKIP_posix_poll(char* pollfds) {
 
 int64_t SKIP_posix_poll_timeout(char* pollfds, int64_t timeout_ms) {
   unsigned int nfds = skip_array_len(pollfds);
+  struct pollfd* fds = (struct pollfd*)pollfds;
   int timeout = -1;
   if (timeout_ms >= 0) {
     timeout = (timeout_ms > (int64_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
   }
 
   for (;;) {
-    int rv = poll((struct pollfd*)pollfds, nfds, timeout);
+    int rv = poll(fds, nfds, timeout);
     if (rv == -1) {
       if (errno == EINTR) {
         // Finite polls return 0 immediately on EINTR so event loops can inspect
         // signal flags (e.g. SIGWINCH / SIGINT); infinite polls retry like
-        // SKIP_posix_poll.
+        // SKIP_posix_poll. Clear revents so reused arrays never retain stale
+        // readiness bits from an earlier call.
         if (timeout >= 0) {
+          for (unsigned int i = 0; i < nfds; i++) {
+            fds[i].revents = 0;
+          }
           return 0;
         }
         continue;
