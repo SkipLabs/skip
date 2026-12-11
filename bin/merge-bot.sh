@@ -443,7 +443,7 @@ JQ_SCAN="$JQ_DEFS"'
       fork: ((.headRepositoryOwner.login // "") != $owner),
       headRepoUrl: ("https://github.com/" + (.headRepositoryOwner.login // "") + "/" + (.headRepository.name // "") + ".git")
     }
-] | sort_by(if .upToDate then 0 else 1 end, .expectedCiSeconds, .number)'
+] | sort_by(if .upToDate then [0, (if .viaLabel then 1 else 0 end), -(.expectedCiSeconds // 0), .number] else [1, 0, .expectedCiSeconds, .number] end)'
 
 # Input: array of PR objects; args: --arg owner, --arg base, --arg qlabel, --argjson skip.
 # Output: red-CI queued PRs (retry-red candidates), fastest expected CI first.
@@ -529,7 +529,7 @@ JQ_INFLIGHT="$JQ_DEFS"'
 # shellcheck disable=SC2016
 JQ_PICK="$JQ_DEFS"'
 if ([.[] | select(.upToDate)] | length) > 0 then
-  ([.[] | select(.upToDate)] | min_by(.number)) as $p |
+  ([.[] | select(.upToDate)] | sort_by((if (.viaLabel // false) then 1 else 0 end), -(.expectedCiSeconds // 0), .number) | .[0]) as $p |
   (if ($p.viaLabel // false) then {action: "wait", pr: $p.number, viaLabel: true}
    else {action: "wait", pr: $p.number} end)
 elif ([.[] | select(.needsRebase)] | length) > 0 then
@@ -3040,6 +3040,24 @@ cmd_selftest() {
         "[40,41]" "$(jq -c '[.[].number]' <<<"$qscan")"
     check "queue label: pick flags viaLabel on up-to-date PR (#40)" \
         '{"action":"wait","pr":40,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$qscan")"
+    local fx_qmulti qmulti_scan
+    fx_qmulti=$(jq '. + [
+      {"number": 43, "title": "clean compiler label (1500s)", "baseRefName": "main", "headRefName": "q43", "body": "",
+       "author": {"login": "x"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [{"name": "merge-queue"}], "isDraft": false, "autoMergeRequest": null, "maintainerCanModify": true,
+       "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "headRefOid": "q43",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}],
+       "files": [{"path": "skiplang/compiler/src/foo.sk"}]},
+      {"number": 44, "title": "clean docs label (60s)", "baseRefName": "main", "headRefName": "q44", "body": "",
+       "author": {"login": "x"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [{"name": "merge-queue"}], "isDraft": false, "autoMergeRequest": null, "maintainerCanModify": true,
+       "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "headRefOid": "q44",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}],
+       "files": [{"path": "README.md"}]}
+    ]' <<<"$fx_qlabel")
+    qmulti_scan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$fx_qmulti")
+    check "queue label: pick prefers longest expected CI among up-to-date green PRs (#43 1500s over #40 600s and #44 60s)" \
+        '{"action":"wait","pr":43,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$qmulti_scan")"
     check "queue label: pick flags viaLabel on behind PR (#41)" \
         '{"action":"rebase","pr":41,"est":600,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$(jq 'map(select(.number != 40))' <<<"$qscan")")"
     check "queue label: board shows clean #40, behind #41, and stacked #42" \
