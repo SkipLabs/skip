@@ -1052,6 +1052,14 @@ FAKENH
     dependabot_has_nudge_marker "$dn_comments" "999999999999" || dn_miss=$?
     check "dependabot: remote nudge marker matches exact head_oid only" "0/1" "$dn_hit/$dn_miss"
 
+    # TUI standby and leader banner rendering
+    local td_standby_out td_leader_out
+    td_standby_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 42)","lease_role":"standby","current_action":"standby — active: alice@mac-a (waiting for CI on PR #2126 · TTL 2m10s)","decision":{"action":"idle"},"dash":[{"number":2126,"bucket":"ci-running","est":120,"mss":"BLOCKED","title":"peer active pr"}],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: renders STANDBY badge/banner and keeps peer PR visible in QUEUE" "1/1/1" \
+        "$(grep -c '\[STANDBY\]' <<<"$td_standby_out")/$(grep -c '◎ DAEMON STANDBY' <<<"$td_standby_out")/$(grep -c '#2126.*ci-running' <<<"$td_standby_out")"
+    td_leader_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 42)","lease_role":"leader","decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: shows [leader] tag when holding remote lease" "1" "$(grep -c 'DAEMON RUNNING (pid 42) \[leader\]' <<<"$td_leader_out")"
+
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL

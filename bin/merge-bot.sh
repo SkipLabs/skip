@@ -1279,8 +1279,9 @@ tui_active_pr_phase() { # $1=current_action -> sets TUI_ACT_PR and TUI_ACT_PHASE
     TUI_ACT_PR=""
     TUI_ACT_PHASE=""
     [ -n "$a" ] || return 0
-    # Dependabot review is a side pass, not an active merge-queue PR.
+    # Dependabot review and standby peer notices are not local active merge PRs.
     [[ "$a" == *"Dependabot"* ]] && return 0
+    [[ "$a" == standby* ]] && return 0
     if [[ "$a" =~ $re ]]; then
         TUI_ACT_PR=${BASH_REMATCH[1]}
         case "$a" in
@@ -1396,12 +1397,19 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
             failed: ([.[] | select(.date == $d and .outcome != "merged")] | length)
         }' "$STATE_DIR/history.jsonl" 2>/dev/null || echo '{"merged":0,"failed":0}')
     fi
-    local paused_j=false
+    local paused_j=false lease_role="local"
     is_paused && paused_j=true
-    jq -n --arg now "$now" --arg now_local "$now_local" --arg repo "$REPO" --arg alive "$alive" --argjson paused "$paused_j" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
+    if [ -n "$pid" ] && [ "$REMOTE_LOCK" = "1" ]; then
+        if [ -f "$STATE_DIR/remote-lease-oid" ] && [ ! -f "$STATE_DIR/remote-lease-lost" ]; then
+            lease_role="leader"
+        elif [ -f "$STATE_DIR/remote-lease-peer.json" ] || [[ "$cur_act" == standby* ]]; then
+            lease_role="standby"
+        fi
+    fi
+    jq -n --arg now "$now" --arg now_local "$now_local" --arg repo "$REPO" --arg alive "$alive" --argjson paused "$paused_j" --arg lease_role "$lease_role" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" --argjson log_age "$log_age_s" \
         --argjson history "$histj" --argjson today "$today_j" --argjson dep_open "${dep_open:-0}" \
-        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today, dependabot_open:$dep_open}'
+        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, lease_role:$lease_role, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today, dependabot_open:$dep_open}'
 }
 
 cmd_board() {
@@ -1777,12 +1785,13 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     local -a frame=()
     local act pr est bucket num mss title line plain col wname head branch dirty
     # daemon status banner + current action line (what the running bot is doing right now)
-    local cur_act cur_el alive_str paused_str bot_badge="STOPPED" daemon_line
+    local cur_act cur_el alive_str paused_str lease_role bot_badge="STOPPED" daemon_line
     local t_merged t_failed dep_open_cnt today_str=""
     cur_act=$(jq -r '.current_action // ""' <<<"$d")
     cur_el=$(jq -r '.current_action_elapsed_s // ""' <<<"$d")
     alive_str=$(jq -r '.alive // ""' <<<"$d")
     paused_str=$(jq -r '.paused // false' <<<"$d")
+    lease_role=$(jq -r '.lease_role // ""' <<<"$d")
     t_merged=$(jq -r '.today_stats.merged // 0' <<<"$d")
     t_failed=$(jq -r '.today_stats.failed // 0' <<<"$d")
     dep_open_cnt=$(jq -r '.dependabot_open // 0' <<<"$d")
@@ -1797,9 +1806,14 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         if [ "$paused_str" = "true" ]; then
             bot_badge="PAUSED"
             tui_push_wrapped "${C_YELLOW}${C_BOLD}" "⏸ DAEMON PAUSED (${alive_str#RUNNING }) — press p to resume${today_str}" "$cw" "  "
+        elif [ "$lease_role" = "standby" ] || [[ "$cur_act" == standby* ]]; then
+            bot_badge="STANDBY"
+            tui_push_wrapped "${C_BLUE}${C_BOLD}" "◎ DAEMON STANDBY (${alive_str#RUNNING }) — auto-failover ready (s:stop)${today_str}" "$cw" "  "
         else
             bot_badge="RUNNING"
-            tui_push_wrapped "${C_GREEN}${C_BOLD}" "● DAEMON $alive_str  (s:stop · p:pause)${today_str}" "$cw" "  "
+            local role_tag=""
+            [ "$lease_role" = "leader" ] && role_tag=" [leader]"
+            tui_push_wrapped "${C_GREEN}${C_BOLD}" "● DAEMON $alive_str${role_tag}  (s:stop · p:pause)${today_str}" "$cw" "  "
         fi
         if [ -n "$cur_act" ]; then
             if [[ "$cur_el" =~ ^[0-9]+$ ]]; then
