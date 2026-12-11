@@ -212,13 +212,23 @@ char* SKIP_Obstack_alloc(size_t size) {
   if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL, 0)) {
     return sk_obstack_gc_alloc_hook(size);
   }
+  if (__builtin_expect(size - 1 >= SIZE_MAX - 8 - sizeof(sk_obstack_t) - 7,
+                       0)) {
+    if (size == 0) {
+      size = 8;
+    } else {
+      SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+    }
+  }
   char* result;
-  size += 8;
-  size = (size + 7) & ~7;
+  size = (size + 7) & ~(size_t)7;
 
-  if (head + size >= end) {
-    if (size + sizeof(sk_obstack_t) > PAGE_SIZE) {
-      result = sk_large_page(size);
+  if (size >= (size_t)(end - head)) {
+    // Only large pages keep a spare word ahead of the object (they can be
+    // adopted by the persistent heap as they are, which needs a count there).
+    if (size > PAGE_SIZE - 8 - sizeof(sk_obstack_t)) {
+      if (page == NULL) sk_new_page();
+      result = sk_large_page(size + 8);
       result += 8;
       return result;
     } else {
@@ -228,8 +238,6 @@ char* SKIP_Obstack_alloc(size_t size) {
 
   result = head;
   head += size;
-
-  result += 8;
   return result;
 }
 
@@ -403,21 +411,22 @@ static void sk_mark_region(void* root, sk_cell_t* pages, size_t count,
     size_t index = sk_get_obstack_idx(obj, pages, count);
     if (index >= count) continue;
     sk_obstack_t* source = pages[index].key;
-    size_t bit =
-        sk_is_large_page(source) ? 0 : (obj - (char*)source) / sizeof(void*);
+    int is_large = sk_is_large_page(source);
+    size_t bit = is_large ? 0 : (obj - (char*)source) / sizeof(void*);
     unsigned char mask = (unsigned char)(1u << (bit % 8));
     if (stats[index].seen[bit / 8] & mask) continue;
     stats[index].seen[bit / 8] |= mask;
-    if (sk_is_large_page(source)) stats[index].large_object = obj;
+    size_t spare = is_large ? 8 : 0;
+    if (is_large) stats[index].large_object = obj;
     if (SKIP_is_string(obj)) {
       size_t bytes = sk_string_header_size + get_sk_string(obj)->size + 1;
-      stats[index].live += (bytes + 8 + 7) & ~(size_t)7;
+      stats[index].live += (bytes + spare + 7) & ~(size_t)7;
       continue;
     }
     SKIP_gc_type_t* ty = get_gc_type(obj);
     size_t bytes = ty->m_userByteSize * skip_object_len(ty, obj);
     stats[index].live +=
-        (bytes + uninterned_metadata_byte_size(ty) + 8 + 7) & ~(size_t)7;
+        (bytes + uninterned_metadata_byte_size(ty) + spare + 7) & ~(size_t)7;
     if ((ty->m_refsHintMask & 1) == 0) continue;
     const size_t mask_bits = sizeof(ty->m_refMask[0]) * 8;
     char* cursor = obj;
@@ -820,37 +829,32 @@ sk_cell_t* sk_get_pages(sk_obstack_t* from_page, size_t nbr_pages) {
   return result;
 }
 
-size_t binarySearch(sk_cell_t* arr, size_t l, size_t r, char* x) {
-  if (l >= r) {
-    if ((char*)arr[l].key <= x && x < (char*)(arr[l].value)) {
-      return l;
-    } else {
-      return (size_t)-1;
-    }
-  }
-
-  size_t mid = l + (r - l) / 2;
-
-  if (x < (char*)arr[mid].key) {
-    if (mid <= l) {
-      // this happens when r = l + 1
-      return (size_t)-1;
-    } else {
-      return binarySearch(arr, l, mid - 1, x);
-    }
-  } else if (x >= (char*)(arr[mid].value)) {
-    return binarySearch(arr, mid + 1, r, x);
-  } else {
-    return mid;
-  }
-}
-
 size_t sk_get_obstack_idx(char* ptr, sk_cell_t* pages, size_t nbr_pages) {
   if (nbr_pages == 0 || pages == NULL) {
     return (size_t)-1;
   }
-  size_t result = binarySearch(pages, 0, nbr_pages - 1, ptr);
-  return result;
+  // Pages are sorted by address. Most pointers met while copying a region out
+  // refer to older data, outside the whole range: reject those at once.
+  // Compare as uintptr_t to avoid cross-allocation / NULL pointer comparison
+  // UB (ISO C §6.5.8).
+  uintptr_t addr = (uintptr_t)ptr;
+  if (addr < (uintptr_t)pages[0].key ||
+      addr >= (uintptr_t)pages[nbr_pages - 1].value) {
+    return (size_t)-1;
+  }
+  size_t low = 0;
+  size_t high = nbr_pages;
+  while (low < high) {
+    size_t mid = low + (high - low) / 2;
+    if (addr < (uintptr_t)pages[mid].key) {
+      high = mid;
+    } else if (addr >= (uintptr_t)pages[mid].value) {
+      low = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return (size_t)-1;
 }
 
 #ifdef SKIP64

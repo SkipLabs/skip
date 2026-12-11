@@ -66,6 +66,14 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
   -o "$runtime_test_dir/gc-edge-cases-native"
 "$runtime_test_dir/gc-edge-cases-native"
 
+for runtime_test_opt in -O0 -O2; do
+  clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
+    -ffunction-sections -fdata-sections "$gensym_gc_flag" -pthread \
+    -fsanitize=undefined -fsanitize-trap=all \
+    "$runtime_test_sources/obstack_copy.c" -o "$runtime_test_dir/obstack-copy"
+  "$runtime_test_dir/obstack-copy"
+done
+
 if [ "$(uname -s)" = Darwin ]; then
   lbt_cfg_dir="$runtime_test_sources/../libbacktrace_config/darwin"
   lbt_fmt_src="$runtime_test_sources/../../libbacktrace/macho.c"
