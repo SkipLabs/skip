@@ -1,0 +1,144 @@
+// Copyright (c) SkipLabs, Inc. and its affiliates. All rights reserved.
+// Licensed under the MIT License.
+//
+// Benchmark for skiplang/toml: parsing realistic multi-section TOML manifests
+// with tables, inline tables, arrays of tables, strings, integers, floats,
+// booleans, and RFC 3339 dates/times.
+
+fun emitMetric(
+  name: String,
+  value: Float,
+  unit: String,
+  better: String = "lower",
+): void {
+  print_string(
+    `METRIC {"name":"${name}","value":${value},"unit":"${unit}","better":"${better}","regression_pct":5.0}`,
+  )
+}
+
+fun elapsedMs(t0: Int, t1: Int): Float {
+  (t1 - t0).toFloat() / 1000000.0
+}
+
+fun buildTomlDocument(variant: Int): String {
+  lines = mutable Vector<String>[];
+
+  lines.push("# Synthetic workspace and service manifest for TOML benchmark");
+  lines.push("[package]");
+  lines.push(`name = "skip-reactive-workspace-${variant}"`);
+  lines.push(`version = "1.${variant}.2"`);
+  lines.push("edition = \"2026\"");
+  lines.push(`variant = ${variant}`);
+  lines.push("published = true");
+  lines.push(
+    `release-date = 2026-03-${((variant % 28) + 1).toString().padLeft(2, '0')}`,
+  );
+  lines.push("build-time = 14:30:45.125");
+  lines.push("updated-at = 2026-03-15T14:30:45+02:00");
+  lines.push(
+    "authors = [\"Alice <alice@example.com>\", \"Bob <bob@example.com>\"]",
+  );
+  lines.push(
+    "keywords = [\"skip\", \"reactive\", \"incremental\", \"wasm\", \"native\"]",
+  );
+  lines.push(
+    "description = \"\"\"Multi-line package description with escaped \\\"quotes\\\" and\\nline breaks for lexer throughput.\"\"\"",
+  );
+  lines.push("");
+
+  lines.push("[profile.release]");
+  lines.push("opt-level = 3");
+  lines.push("codegen-units = 4");
+  lines.push("lto = true");
+  lines.push("debug-assertions = false");
+  lines.push("memory-limit-bytes = 1_073_741_824");
+  lines.push("sample-rate = 0.0125");
+  lines.push("hex-mask = 0xDEAD_BEEF");
+  lines.push("");
+
+  lines.push("[dependencies]");
+  for (i in Range(0, 32)) {
+    lines.push(
+      `pkg_${i} = { path = "../packages/pkg_${i}", version = "0.${i +
+        variant}.1", optional = ${if ((i + variant) % 4 == 0) "true" else {
+        "false"
+      }}, features = ["std", "fast-${i % 3}", "metrics"] }`,
+    );
+  };
+  lines.push("");
+
+  for (i in Range(0, 20)) {
+    lines.push("[[bin]]");
+    lines.push(`name = "worker-${i}"`);
+    lines.push(`main = "Worker${i}.main"`);
+    lines.push(`path = "src/workers/worker_${i}.sk"`);
+    lines.push(`threads = ${((i + variant) % 8) + 1}`);
+    lines.push(`timeout-sec = ${(i + 1).toFloat() * 15.5}`);
+    lines.push(
+      `created = 2026-01-${((i % 28) + 1)
+        .toString()
+        .padLeft(2, '0')}T09:00:00Z`,
+    );
+    lines.push(
+      `env = { LOG_LEVEL = "info", SHARD = ${i + variant}, RETRY = true }`,
+    );
+    lines.push("");
+  };
+
+  for (i in Range(0, 16)) {
+    lines.push("[[service]]");
+    lines.push(`id = "svc-${i}"`);
+    lines.push(`endpoint = 'https://api-${i}.internal.example.com/v1/stream'`);
+    lines.push(`ports = [${8000 + i + variant}, ${9000 + i}, ${10000 + i}]`);
+    lines.push(`tags = ["prod", "tier-${i % 3}", "region-${i % 4}"]`);
+    lines.push("");
+    lines.push("[service.limits]");
+    lines.push(`max-connections = ${(i + 1) * 250}`);
+    lines.push(`max-payload-kb = ${(i + 1) * 64}`);
+    lines.push(`burst-ratio = 1.${(i % 9) + 1}5`);
+    lines.push(`enable-compression = ${if (i % 2 == 0) "true" else "false"}`);
+    lines.push("");
+  };
+
+  lines.join("\n") + "\n"
+}
+
+fun main(): void {
+  args = Environ.args().collect(Array);
+  quick = args.size() >= 2 && args[1] == "--quick";
+  iters = if (quick) 48 else 240;
+
+  // Pre-build distinct document variants so the compiler cannot hoist
+  // TOML.decode out of the timed loop via LICM.
+  docs = Array::fillBy(16, v -> buildTomlDocument(v));
+  docSizes = docs.map(d -> d.bytes().size());
+
+  // Warmup and sanity check
+  warm = TOML.decode(docs[0]);
+  invariant(
+    warm.getTable("package").getString("name") == "skip-reactive-workspace-0",
+    "Unexpected parsed TOML package name",
+  );
+
+  acc = 0;
+  totalBytes = 0;
+  t0 = Time.time_ns();
+  for (i in Range(0, iters)) {
+    idx = (i + acc.and(1)) % docs.size();
+    tbl = TOML.decode(docs[idx]);
+    !acc =
+      acc +
+      tbl.getTable("package").getInt("variant") +
+      tbl.rawMap().size();
+    !totalBytes = totalBytes + docSizes[idx]
+  };
+  t1 = Time.time_ns();
+
+  ms = elapsedMs(t0, t1);
+  totalMb = totalBytes.toFloat() / (1024.0 * 1024.0);
+  mbPerSec = if (ms > 0.0) totalMb / (ms / 1000.0) else 0.0;
+
+  emitMetric("parse_ms", ms, "ms", "lower");
+  emitMetric("mb_per_s", mbPerSec, "MB/s", "higher");
+  if (acc == Int::min) print_error("sink")
+}

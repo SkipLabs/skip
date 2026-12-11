@@ -1,0 +1,222 @@
+// Copyright (c) SkipLabs, Inc. and its affiliates. All rights reserved.
+// Licensed under the MIT License.
+//
+// Benchmark for skiplang/sqlparser: parsing complex SQL scripts covering
+// CREATE TABLE/VIEW/INDEX, multi-way JOINs, derived-table subqueries,
+// CASE expressions, UNION ALL, GROUP BY/HAVING/ORDER BY/LIMIT, and batch
+// multi-row INSERTs with ON CONFLICT upserts.
+
+fun emitMetric(
+  name: String,
+  value: Float,
+  unit: String,
+  better: String = "lower",
+): void {
+  print_string(
+    `METRIC {"name":"${name}","value":${value},"unit":"${unit}","better":"${better}","regression_pct":5.0}`,
+  )
+}
+
+fun elapsedMs(t0: Int, t1: Int): Float {
+  (t1 - t0).toFloat() / 1000000.0
+}
+
+fun buildSqlWorkload(variant: Int): String {
+  stmts = mutable Vector<String>[];
+
+  // 1. DDL: tables, indexes, regular & reactive views
+  stmts.push(
+    "CREATE TABLE IF NOT EXISTS organizations (" +
+      "id INTEGER PRIMARY KEY, " +
+      "slug TEXT NOT NULL UNIQUE, " +
+      "tier_plan TEXT NOT NULL DEFAULT 'free', " +
+      "seats INTEGER NOT NULL DEFAULT 5, " +
+      "created_at INTEGER NOT NULL" +
+      ");",
+  );
+  stmts.push(
+    "CREATE TABLE IF NOT EXISTS users (" +
+      "id INTEGER PRIMARY KEY, " +
+      "org_id INTEGER NOT NULL, " +
+      "email TEXT NOT NULL UNIQUE, " +
+      "role TEXT NOT NULL DEFAULT 'member', " +
+      "active INTEGER NOT NULL DEFAULT 1, " +
+      "score FLOAT NOT NULL DEFAULT 0.0" +
+      ");",
+  );
+  stmts.push(
+    "CREATE TABLE IF NOT EXISTS orders (" +
+      "id INTEGER PRIMARY KEY, " +
+      "user_id INTEGER NOT NULL, " +
+      "org_id INTEGER NOT NULL, " +
+      "region TEXT NOT NULL, " +
+      "status TEXT NOT NULL, " +
+      "amount FLOAT NOT NULL, " +
+      "discount FLOAT NOT NULL DEFAULT 0.0, " +
+      "created_at INTEGER NOT NULL" +
+      ");",
+  );
+  stmts.push(
+    "CREATE TABLE IF NOT EXISTS line_items (" +
+      "id INTEGER PRIMARY KEY, " +
+      "order_id INTEGER NOT NULL, " +
+      "sku TEXT NOT NULL, " +
+      "qty INTEGER NOT NULL, " +
+      "unit_price FLOAT NOT NULL" +
+      ");",
+  );
+  stmts.push(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_org_email " +
+      "ON users(org_id ASC, email ASC) WHERE active = 1;",
+  );
+  stmts.push(
+    "CREATE INDEX IF NOT EXISTS idx_orders_org_status_ts " +
+      "ON orders(org_id, status, created_at DESC);",
+  );
+  stmts.push(
+    "CREATE REACTIVE VIEW IF NOT EXISTS org_revenue_summary AS " +
+      "SELECT o.org_id, o.region, count(*) AS order_cnt, " +
+      "sum(o.amount * (1.0 - o.discount)) AS net_revenue " +
+      "FROM orders o " +
+      "INNER JOIN organizations g ON g.id = o.org_id " +
+      "WHERE o.status IN ('paid', 'shipped') " +
+      "GROUP BY o.org_id, o.region;",
+  );
+  stmts.push(
+    "CREATE VIEW IF NOT EXISTS active_user_tiers AS " +
+      "SELECT u.id, u.org_id, u.email, " +
+      "CASE WHEN u.score >= 90.0 THEN 'platinum' " +
+      "WHEN u.score >= 70.0 THEN 'gold' " +
+      "WHEN u.score >= 40.0 THEN 'silver' " +
+      "ELSE 'bronze' END AS tier " +
+      "FROM users u WHERE u.active = 1;",
+  );
+
+  // 2. Multi-way JOIN + nested CASE + GROUP BY / HAVING / ORDER BY / LIMIT
+  for (i in Range(0, 6)) {
+    minAmt = (i + variant + 1) * 25;
+    stmts.push(
+      "SELECT g.slug, u.role, o.region, " +
+        "count(DISTINCT o.id) AS orders_count, " +
+        "sum(li.qty * li.unit_price) AS gross_total, " +
+        "sum(CASE WHEN o.status = 'refunded' THEN -o.amount " +
+        "WHEN o.discount > 0.25 THEN o.amount * 0.75 " +
+        "ELSE o.amount * (1.0 - o.discount) END) AS adjusted_total, " +
+        "CASE WHEN sum(o.amount) > 10000.0 THEN 'enterprise' " +
+        "WHEN sum(o.amount) > 2500.0 THEN 'growth' " +
+        "ELSE 'starter' END AS segment " +
+        "FROM organizations g " +
+        "INNER JOIN users u ON u.org_id = g.id AND u.active = 1 " +
+        "INNER JOIN orders o ON o.user_id = u.id AND o.org_id = g.id " +
+        "LEFT OUTER JOIN line_items li ON li.order_id = o.id " +
+        `WHERE o.amount >= ${minAmt}.0 ` +
+        "AND o.status NOT IN ('cancelled', 'draft') " +
+        "AND (g.tier_plan = 'pro' OR g.tier_plan = 'enterprise' OR g.seats >= 10) " +
+        "GROUP BY g.slug, u.role, o.region " +
+        "HAVING count(*) >= 2 AND sum(o.amount) > 500.0 " +
+        "ORDER BY adjusted_total DESC, g.slug ASC " +
+        "LIMIT 100;",
+    );
+  };
+
+  // 3. Derived-table subqueries (inline views) + UNION ALL + EXISTS
+  for (i in Range(0, 4)) {
+    cutoff = 1700000000 + i * 86400;
+    stmts.push(
+      "SELECT sub.org_id, sub.region, sub.net_rev, g.tier_plan " +
+        "FROM (" +
+        "SELECT o.org_id, o.region, " +
+        "sum(o.amount * (1.0 - o.discount)) AS net_rev " +
+        "FROM orders o " +
+        `WHERE o.created_at >= ${cutoff} AND o.status = 'paid' ` +
+        "GROUP BY o.org_id, o.region" +
+        ") AS sub " +
+        "INNER JOIN organizations g ON g.id = sub.org_id " +
+        "WHERE EXISTS (" +
+        "SELECT 1 FROM users u WHERE u.org_id = sub.org_id AND u.role = 'admin'" +
+        ") " +
+        "UNION ALL " +
+        "SELECT g2.id, 'global', 0.0, g2.tier_plan " +
+        "FROM organizations g2 " +
+        "WHERE g2.tier_plan = 'enterprise' AND NOT EXISTS (" +
+        `SELECT 1 FROM orders o2 WHERE o2.org_id = g2.id AND o2.created_at >= ${cutoff}` +
+        ") " +
+        "ORDER BY sub.net_rev DESC LIMIT 50;",
+    );
+  };
+
+  // 4. Batch multi-row INSERTs + ON CONFLICT upsert + UPDATE / DELETE
+  for (b in Range(0, 4)) {
+    rows = mutable Vector<String>[];
+    for (r in Range(0, 25)) {
+      id = b * 100 + r + 1;
+      orgId = (id % 16) + 1;
+      userId = (id % 64) + 1;
+      amt = (r + 1).toFloat() * 19.95;
+      disc = if (r % 5 == 0) "0.15" else "0.0";
+      rows.push(
+        `(${id}, ${userId}, ${orgId}, 'us-east', 'paid', ${amt}, ${disc}, ${1700000000 +
+          id * 60})`,
+      );
+    };
+    stmts.push(
+      "INSERT INTO orders (id, user_id, org_id, region, status, amount, discount, created_at) VALUES " +
+        rows.join(", ") +
+        " ON CONFLICT (id) DO UPDATE SET status = excluded.status, amount = excluded.amount;",
+    );
+  };
+
+  stmts.push(
+    "UPDATE users SET score = score + 5.0 " +
+      "WHERE active = 1 AND org_id IN (SELECT id FROM organizations WHERE tier_plan = 'enterprise');",
+  );
+  stmts.push(
+    "DELETE FROM orders WHERE status = 'cancelled' AND created_at < 1690000000;",
+  );
+
+  stmts.join("\n")
+}
+
+fun main(): void {
+  args = Environ.args().collect(Array);
+  quick = args.size() >= 2 && args[1] == "--quick";
+  iters = if (quick) 40 else 200;
+
+  workloads = Array::fillBy(8, v -> buildSqlWorkload(v));
+
+  // Warmup and sanity-check every statement parses cleanly.
+  warmupStmts = 0;
+  wp = SQLParser.Parser::create(workloads[0]);
+  loop {
+    wp.next_stmt() match {
+    | Success(Some(_)) -> !warmupStmts = warmupStmts + 1
+    | Success(None()) -> break void
+    | Failure(err) ->
+      invariant_violation(`SQLParser failed on workload: ${err.getMessage()}`)
+    }
+  };
+  invariant(warmupStmts > 0, "Expected at least one parsed SQL statement");
+
+  totalStmts = 0;
+  t0 = Time.time_ns();
+  for (i in Range(0, iters)) {
+    idx = (i + totalStmts.and(1)) % workloads.size();
+    p = SQLParser.Parser::create(workloads[idx]);
+    loop {
+      p.next_stmt() match {
+      | Success(Some(_)) -> !totalStmts = totalStmts + 1
+      | Success(None()) -> break void
+      | Failure(err) ->
+        invariant_violation(`SQLParser failed: ${err.getMessage()}`)
+      }
+    }
+  };
+  t1 = Time.time_ns();
+
+  ms = elapsedMs(t0, t1);
+  qps = if (ms > 0.0) (totalStmts.toFloat() * 1000.0) / ms else 0.0;
+
+  emitMetric("parse_ms", ms, "ms", "lower");
+  emitMetric("queries_per_s", qps, "q/s", "higher");
+  if (totalStmts == Int::min) print_error("sink")
+}
