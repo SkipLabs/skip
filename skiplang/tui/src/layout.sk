@@ -1,0 +1,198 @@
+/*
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module Tui;
+
+@cpp_extern("SKIP_tui_char_width")
+@no_alloc
+private native fun rawCharWidth(codepoint: Int): Int;
+
+value class Size(cols: Int, rows: Int) uses Equality, Show {
+  fun toString(): String {
+    `${this.cols}x${this.rows}`
+  }
+
+  fun clamp{minCols: Int = 1, minRows: Int = 1}: Size {
+    Size(max(this.cols, minCols), max(this.rows, minRows))
+  }
+}
+
+fun charWidth(c: Char): Int {
+  rawCharWidth(c.code())
+}
+
+fun displayWidth(s: String): Int {
+  width = 0;
+  for (c in s) {
+    !width = width + charWidth(c)
+  };
+  width
+}
+
+// Flatten a string to a single terminal line (tabs -> 2 spaces, CR dropped,
+// LF -> space) so rendering never wraps past a box border.
+fun sanitizeSingleLine(s: String): String {
+  out = mutable Vector<Char>[];
+  for (c in s) {
+    if (c == '\t') {
+      out.push(' ');
+      out.push(' ');
+    } else if (c == '\r') {
+      void
+    } else if (c == '\n') {
+      out.push(' ');
+    } else {
+      out.push(c);
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+// Truncate `s` so its display width is at most `maxCols`.
+fun truncate(s: String, maxCols: Int): String {
+  if (maxCols <= 0) return "";
+  out = mutable Vector<Char>[];
+  used = 0;
+  for (c in s) {
+    w = charWidth(c);
+    if (used + w > maxCols) break void;
+    out.push(c);
+    !used = used + w;
+  };
+  String::fromChars(out.toArray())
+}
+
+// Sanitize, truncate, and right-pad `s` to exactly `width` display columns.
+fun fit(s: String, width: Int): String {
+  if (width <= 0) return "";
+  clean = sanitizeSingleLine(s);
+  out = mutable Vector<Char>[];
+  used = 0;
+  for (c in clean) {
+    w = charWidth(c);
+    if (used + w > width) break void;
+    out.push(c);
+    !used = used + w;
+  };
+  while (used < width) {
+    out.push(' ');
+    !used = used + 1;
+  };
+  String::fromChars(out.toArray())
+}
+
+// Draw a horizontal box rule of exact display width `width`:
+// e.g. `┌─ title ──────┐`.
+fun hline(
+  left: String,
+  title: String,
+  right: String,
+  width: Int,
+){
+  fill: Char = '─',
+}: String {
+  if (width <= 0) return "";
+  leftW = displayWidth(left);
+  rightW = displayWidth(right);
+  inner = max(0, width - leftW - rightW);
+  fillStr = fill.toString();
+  fillW = max(1, charWidth(fill));
+
+  prefix = if (title.isEmpty()) {
+    ""
+  } else {
+    truncate(`${fillStr}${title} `, inner)
+  };
+  used = displayWidth(prefix);
+  rem = inner - used;
+  pad = mutable Vector<Char>[];
+  while (rem >= fillW) {
+    pad.push(fill);
+    !rem = rem - fillW;
+  };
+  while (rem > 0) {
+    pad.push(' ');
+    !rem = rem - 1;
+  };
+  `${left}${prefix}${String::fromChars(pad.toArray())}${right}`
+}
+
+// Double-buffered full-screen framed layout.
+// Assemble lines via pushLine / pushDivider / pushRaw, then emit the complete
+// screen update in a single string via render().
+mutable class Frame(
+  size: Size,
+  private rows: mutable Vector<String> = mutable Vector[],
+){
+  color: Bool = true,
+} {
+  readonly fun innerWidth(): Int {
+    // `│ ` + content + ` │` = 4 columns of chrome
+    max(0, this.size.cols - 4)
+  }
+
+  readonly fun bodyHeight(): Int {
+    // Top border + bottom border = 2 rows
+    max(0, this.size.rows - 2)
+  }
+
+  readonly fun bodyUsed(): Int {
+    this.rows.size()
+  }
+
+  readonly fun remainingBodyRows(): Int {
+    max(0, this.bodyHeight() - this.rows.size())
+  }
+
+  mutable fun pushLine(content: String){style: Style = Style{}}: void {
+    fitted = fit(content, this.innerWidth());
+    styled = style.apply(fitted){color => this.color};
+    this.rows.push(`│ ${styled} │`)
+  }
+
+  mutable fun pushDivider(title: String){fill: Char = '─'}: void {
+    this.rows.push(hline("├", title, "┤", this.size.cols){fill})
+  }
+
+  mutable fun pushRaw(line: String): void {
+    this.rows.push(line)
+  }
+
+  readonly fun render{
+    header: String,
+    footer: String,
+    headerStyle: Style = Style{bold => true},
+    footerStyle: Style = Style{},
+    fill: Char = '─',
+  }: String {
+    parts = mutable Vector<String>[];
+    topLine = headerStyle.apply(hline("┌", header, "┐", this.size.cols){fill}){
+      color => this.color,
+    };
+    parts.push(`\x1b[H${topLine}\n`);
+
+    bodyH = this.bodyHeight();
+    emitted = min(this.rows.size(), bodyH);
+    for (i in Range(0, emitted)) {
+      parts.push(`${this.rows[i]}\n`);
+    };
+    if (emitted < bodyH) {
+      blank = `│ ${fit("", this.innerWidth())} │\n`;
+      for (_ in Range(emitted, bodyH)) {
+        parts.push(blank);
+      }
+    };
+
+    botLine = footerStyle.apply(hline("└", footer, "┘", this.size.cols){fill}){
+      color => this.color,
+    };
+    parts.push(`${botLine}\x1b[J`);
+    parts.join("")
+  }
+}
+
+module end;

@@ -1,0 +1,212 @@
+/*
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module Tui;
+
+base class Key uses Equality, Show {
+  children =
+  | CharKey(c: Char)
+  | CtrlKey(c: Char)
+  | Up()
+  | Down()
+  | Left()
+  | Right()
+  | Home()
+  | End()
+  | PageUp()
+  | PageDown()
+  | Enter()
+  | Tab()
+  | Backspace()
+  | Delete()
+  | Escape()
+  | UnknownKey(raw: Array<UInt8>)
+
+  fun toString(): String
+  | CharKey(c) -> `CharKey('${c}')`
+  | CtrlKey(c) -> `CtrlKey('${c}')`
+  | Up() -> "Up"
+  | Down() -> "Down"
+  | Left() -> "Left"
+  | Right() -> "Right"
+  | Home() -> "Home"
+  | End() -> "End"
+  | PageUp() -> "PageUp"
+  | PageDown() -> "PageDown"
+  | Enter() -> "Enter"
+  | Tab() -> "Tab"
+  | Backspace() -> "Backspace"
+  | Delete() -> "Delete"
+  | Escape() -> "Escape"
+  | UnknownKey(raw) -> `UnknownKey(${raw.size()} bytes)`
+}
+
+base class Event uses Equality {
+  children =
+  | KeyEvent(key: Key)
+  | ResizeEvent(size: Size)
+  | InterruptEvent()
+  | TimeoutEvent()
+}
+
+// Parse raw terminal input bytes (ASCII, UTF-8, CSI/SS3 escape sequences) into
+// a structured Key.
+fun parseKeyBytes(bytes: readonly Bytes): Key {
+  n = bytes.size();
+  if (n == 0) return UnknownKey(Array[]);
+  b0 = bytes[0].toInt();
+
+  if (b0 == 0x1B) {
+    if (n == 1) return Escape();
+    b1 = bytes[1].toInt();
+    // CSI: ESC [ ...
+    if (b1 == '['.code() && n >= 3) {
+      b2 = bytes[2].toInt();
+      if (n == 3) {
+        return b2 match {
+        | 0x41 ->
+          Up() // A
+        | 0x42 ->
+          Down() // B
+        | 0x43 ->
+          Right() // C
+        | 0x44 ->
+          Left() // D
+        | 0x48 ->
+          Home() // H
+        | 0x46 ->
+          End() // F
+        | _ -> UnknownKey(bytes.toArray())
+        }
+      };
+      if (n == 4 && bytes[3].toInt() == '~'.code()) {
+        return b2 match {
+        | 0x31 ->
+          Home() // 1~
+        | 0x33 ->
+          Delete() // 3~
+        | 0x34 ->
+          End() // 4~
+        | 0x35 ->
+          PageUp() // 5~
+        | 0x36 ->
+          PageDown() // 6~
+        | 0x37 ->
+          Home() // 7~
+        | 0x38 ->
+          End() // 8~
+        | _ -> UnknownKey(bytes.toArray())
+        }
+      };
+      return UnknownKey(bytes.toArray())
+    };
+    // SS3: ESC O ...
+    if (b1 == 'O'.code() && n == 3) {
+      return bytes[2].toInt() match {
+      | 0x41 -> Up()
+      | 0x42 -> Down()
+      | 0x43 -> Right()
+      | 0x44 -> Left()
+      | 0x48 -> Home()
+      | 0x46 -> End()
+      | _ -> UnknownKey(bytes.toArray())
+      }
+    };
+    return Escape()
+  };
+
+  if (n == 1) {
+    return b0 match {
+    | 0x0D
+    | 0x0A ->
+      Enter()
+    | 0x09 -> Tab()
+    | 0x7F
+    | 0x08 ->
+      Backspace()
+    | c if (c >= 1 && c <= 26) -> CtrlKey(Char::fromCode('a'.code() + c - 1))
+    | c if (c >= 0x20 && c < 0x7F) -> CharKey(Char::fromCode(c))
+    | _ -> UnknownKey(bytes.toArray())
+    }
+  };
+
+  // Multi-byte UTF-8 character.
+  try {
+    s = String::fromUtf8(bytes.toArray());
+    iter = s.getIter();
+    iter.next() match {
+    | Some(ch) -> CharKey(ch)
+    | None() -> UnknownKey(bytes.toArray())
+    }
+  } catch {
+  | _ -> UnknownKey(bytes.toArray())
+  }
+}
+
+private fun checkPendingSignals{minCols: Int, minRows: Int}: ?Event {
+  if (Posix.takeSignal(Posix.SIGINT()) || Posix.takeSignal(Posix.SIGTERM())) {
+    return Some(InterruptEvent())
+  };
+  if (Posix.takeSignal(Posix.SIGWINCH())) {
+    return Some(ResizeEvent(size{minCols, minRows}))
+  };
+  None()
+}
+
+// Wait up to `timeoutMs` milliseconds for a keypress, terminal resize, or
+// interrupt signal. Returns TimeoutEvent() when the deadline expires.
+fun pollEvent(
+  timeoutMs: Int,
+){
+  minCols: Int = 40,
+  minRows: Int = 10,
+  stdinFd: Int = 0,
+}: Event {
+  checkPendingSignals{minCols, minRows} match {
+  | Some(ev) -> return ev
+  | None() -> void
+  };
+
+  pollfds = Array::mcreateFromItems(Array[Posix.Pollfd::create(stdinFd)]);
+  rv = Posix.poll(pollfds, timeoutMs);
+
+  checkPendingSignals{minCols, minRows} match {
+  | Some(ev) -> return ev
+  | None() -> void
+  };
+
+  if (rv <= 0 || !pollfds[0].pollin()) {
+    return TimeoutEvent()
+  };
+
+  buf = Array::mfill(16, UInt8::truncate(0));
+  n = Posix.read(stdinFd, buf.mbytes().mptr(), 16);
+  if (n <= 0) {
+    return TimeoutEvent()
+  };
+
+  // If a lone ESC arrived, wait briefly (25ms) for the rest of a CSI/SS3
+  // escape sequence so arrow keys are decoded reliably while bare Esc feels
+  // instantaneous.
+  if (n == 1 && buf[0].toInt() == 0x1B) {
+    seqPoll = Array::mcreateFromItems(Array[Posix.Pollfd::create(stdinFd)]);
+    if (Posix.poll(seqPoll, 25) > 0 && seqPoll[0].pollin()) {
+      extra = Array::mfill(15, UInt8::truncate(0));
+      m = Posix.read(stdinFd, extra.mbytes().mptr(), 15);
+      if (m > 0) {
+        for (i in Range(0, m)) {
+          buf.set(1 + i, extra[i]);
+        };
+        !n = 1 + m;
+      }
+    }
+  };
+
+  KeyEvent(parseKeyBytes(buf.bytes().slice(0, n)))
+}
+
+module end;
