@@ -520,6 +520,28 @@ fun coalescedPieceSize(rawBytes: Int, localGC: Bool): Int {
   if (localGC) max(24, L.roundUp(rawBytes, 8)) else rawBytes
 }
 
+// Group 8-byte-aligned coalesced sub-object byte offsets (`> 0`) into 512-byte
+// (64-granule) windows for batched `alloc_bits` updates. Each entry is
+// `(windowByteOffset, relGranuleMask, pieceCount, firstByteOffset)`.
+fun coalescedAllocBitWindows(offsets: Array<Int>): Array<(Int, Int, Int, Int)> {
+  windows = mutable Vector<(Int, Int, Int, Int)>[];
+  for (off in offsets) {
+    win = (off / 512) * 512;
+    bit = (off - win) / 8;
+    maskBit = 1.shl(bit);
+    if (!windows.isEmpty() && windows[windows.size() - 1].i0 == win) {
+      prev = windows[windows.size() - 1];
+      windows.set(
+        windows.size() - 1,
+        (prev.i0, prev.i1.or(maskBit), prev.i2 + 1, prev.i3),
+      )
+    } else {
+      windows.push((win, maskBit, 1, off))
+    }
+  };
+  windows.toArray()
+}
+
 mutable class FunEmitter(
   context: mutable SKStore.Context,
   f: IR.Function,
@@ -600,6 +622,10 @@ mutable class FunEmitter(
   // allocation's value id to its combined chunk size, and each subsequent
   // allocation in the batch to (chunkBaseReg, byteOffset).
   allocChunkSize: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
+  allocChunkOffsets: mutable UnorderedMap<
+    Int,
+    Array<Int>,
+  > = mutable UnorderedMap[],
   allocChunkPiece: mutable UnorderedMap<
     Int,
     (Int, Int),
@@ -961,12 +987,17 @@ mutable class FunEmitter(
     chunkHasRefs = false;
     size = 0;
     count = 0;
+    offsets = mutable Vector<Int>[];
     flush = () -> {
       if (chunk >= 0) {
-        if (count > 1) this.allocChunkSize.set(chunk, size);
+        if (count > 1) {
+          this.allocChunkSize.set(chunk, size);
+          this.allocChunkOffsets.set(chunk, offsets.toArray())
+        };
         !chunk = -1;
         !size = 0;
-        !count = 0
+        !count = 0;
+        offsets.clear()
       }
     };
     addPiece = (id: Int, rawBytes: Int, hasRefs: Bool) -> {
@@ -988,7 +1019,8 @@ mutable class FunEmitter(
           !chunk = id;
           !chunkHasRefs = hasRefs
         } else {
-          this.allocChunkPiece.set(id, (chunk, size))
+          this.allocChunkPiece.set(id, (chunk, size));
+          offsets.push(size)
         };
         !size = size + n;
         !count = count + 1
@@ -1076,15 +1108,7 @@ mutable class FunEmitter(
       base = this.allocChunkReg[chunkId];
       this.line(
         `${mem} = getelementptr inbounds i8, ptr ${base}, i64 ${offset}`,
-      );
-      if (this.localGC && !this.isWasm) {
-        setBitFn = if (hasRefs) {
-          "@SKIP_gc_set_alloc_bit_scan_inl"
-        } else {
-          "@SKIP_gc_set_alloc_bit_noscan_inl"
-        };
-        this.line(`call void ${setBitFn}(ptr ${mem})`)
-      }
+      )
     | None() ->
       total = this.allocChunkSize.maybeGet(valueId).default(bytes);
       allocFn = if (this.localGC) {
@@ -1098,7 +1122,46 @@ mutable class FunEmitter(
       };
       this.line(`${mem} = call ptr ${allocFn}(${this.ptrIntTy()} ${total})`);
       if (this.allocChunkSize.containsKey(valueId)) {
-        this.allocChunkReg.set(valueId, mem)
+        this.allocChunkReg.set(valueId, mem);
+        if (this.localGC && !this.isWasm) {
+          this.allocChunkOffsets.maybeGet(valueId).each(offs -> {
+            singleFn = if (hasRefs) {
+              "@SKIP_gc_set_alloc_bit_scan_inl"
+            } else {
+              "@SKIP_gc_set_alloc_bit_noscan_inl"
+            };
+            maskFn = if (hasRefs) {
+              "@SKIP_gc_set_alloc_bits_mask_scan_inl"
+            } else {
+              "@SKIP_gc_set_alloc_bits_mask_noscan_inl"
+            };
+            for ((
+              winOff,
+              mask,
+              pieceCount,
+              firstOff,
+            ) in coalescedAllocBitWindows(offs)) {
+              if (pieceCount == 1) {
+                p = this.fresh();
+                this.line(
+                  `${p} = getelementptr inbounds i8, ptr ${mem}, i64 ${firstOff}`,
+                );
+                this.line(`call void ${singleFn}(ptr ${p})`)
+              } else {
+                winBase = if (winOff == 0) {
+                  mem
+                } else {
+                  wb = this.fresh();
+                  this.line(
+                    `${wb} = getelementptr inbounds i8, ptr ${mem}, i64 ${winOff}`,
+                  );
+                  wb
+                };
+                this.line(`call void ${maskFn}(ptr ${winBase}, i64 ${mask})`)
+              }
+            }
+          })
+        }
       }
     }
   }

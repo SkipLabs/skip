@@ -203,6 +203,80 @@ done:
   ret void
 }
 
+define linkonce_odr void @SKIP_gc_set_alloc_bits_mask_scan_inl(ptr %base, i64 %rel_mask) inlinehint nounwind willreturn {
+entry:
+  %cur = load ptr, ptr @sk_gc_scan_ptr, align 8
+  %active = icmp ne ptr %cur, null
+  br i1 %active, label %set, label %done
+set:
+  %pi = ptrtoint ptr %base to i64
+  %blk_i = and i64 %pi, -65536
+  %off = and i64 %pi, 65535
+  %g = lshr i64 %off, 3
+  %wi = lshr i64 %g, 6
+  %bi = and i64 %g, 63
+  %lo_mask = shl i64 %rel_mask, %bi
+  %blk = inttoptr i64 %blk_i to ptr
+  %ab_base = getelementptr inbounds i8, ptr %blk, i64 1216
+  %ab_ptr = getelementptr inbounds i64, ptr %ab_base, i64 %wi
+  %old_lo = load i64, ptr %ab_ptr, align 8
+  %new_lo = or i64 %old_lo, %lo_mask
+  store i64 %new_lo, ptr %ab_ptr, align 8
+  %zero_bi = icmp eq i64 %bi, 0
+  br i1 %zero_bi, label %done, label %chk_hi
+chk_hi:
+  %rshift = sub nuw nsw i64 64, %bi
+  %hi_mask = lshr i64 %rel_mask, %rshift
+  %has_hi = icmp ne i64 %hi_mask, 0
+  br i1 %has_hi, label %set_hi, label %done
+set_hi:
+  %wi1 = add nuw nsw i64 %wi, 1
+  %ab_ptr1 = getelementptr inbounds i64, ptr %ab_base, i64 %wi1
+  %old_hi = load i64, ptr %ab_ptr1, align 8
+  %new_hi = or i64 %old_hi, %hi_mask
+  store i64 %new_hi, ptr %ab_ptr1, align 8
+  ret void
+done:
+  ret void
+}
+
+define linkonce_odr void @SKIP_gc_set_alloc_bits_mask_noscan_inl(ptr %base, i64 %rel_mask) inlinehint nounwind willreturn {
+entry:
+  %cur = load ptr, ptr @sk_gc_noscan_ptr, align 8
+  %active = icmp ne ptr %cur, null
+  br i1 %active, label %set, label %done
+set:
+  %pi = ptrtoint ptr %base to i64
+  %blk_i = and i64 %pi, -65536
+  %off = and i64 %pi, 65535
+  %g = lshr i64 %off, 3
+  %wi = lshr i64 %g, 6
+  %bi = and i64 %g, 63
+  %lo_mask = shl i64 %rel_mask, %bi
+  %blk = inttoptr i64 %blk_i to ptr
+  %ab_base = getelementptr inbounds i8, ptr %blk, i64 1216
+  %ab_ptr = getelementptr inbounds i64, ptr %ab_base, i64 %wi
+  %old_lo = load i64, ptr %ab_ptr, align 8
+  %new_lo = or i64 %old_lo, %lo_mask
+  store i64 %new_lo, ptr %ab_ptr, align 8
+  %zero_bi = icmp eq i64 %bi, 0
+  br i1 %zero_bi, label %done, label %chk_hi
+chk_hi:
+  %rshift = sub nuw nsw i64 64, %bi
+  %hi_mask = lshr i64 %rel_mask, %rshift
+  %has_hi = icmp ne i64 %hi_mask, 0
+  br i1 %has_hi, label %set_hi, label %done
+set_hi:
+  %wi1 = add nuw nsw i64 %wi, 1
+  %ab_ptr1 = getelementptr inbounds i64, ptr %ab_base, i64 %wi1
+  %old_hi = load i64, ptr %ab_ptr1, align 8
+  %new_hi = or i64 %old_hi, %hi_mask
+  store i64 %new_hi, ptr %ab_ptr1, align 8
+  ret void
+done:
+  ret void
+}
+
 define linkonce_odr void @SKIP_gc_write_barrier_inl(ptr %owner, ptr %val) inlinehint nounwind willreturn {
 entry:
   %vnull = icmp eq ptr %val, null
