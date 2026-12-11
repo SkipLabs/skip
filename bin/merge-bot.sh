@@ -2365,7 +2365,7 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
     local start_s=$SECONDS
     local deadline=$((SECONDS + timeout))
     local head_seen=0
-    local settle_deadline=0 last_wait_sig="" last_wait_log_s=-300
+    local settle_deadline=0 last_wait_sig="" last_wait_log_s=-300 last_dedup_s=$SECONDS
     if [ -n "$head" ]; then
         settle_deadline=$((start_s + PUSH_SETTLE_SECONDS))
     fi
@@ -2442,6 +2442,10 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
             log "PR $n: waiting for merge (state=$state mss=$mss $chk_str, $(tui_fmt_dur $((deadline - SECONDS))) left)"
             last_wait_sig=$wait_sig
             last_wait_log_s=$SECONDS
+        fi
+        if [ "${IN_HEADLESS_RUN:-0}" = "1" ] && [ $((SECONDS - last_dedup_s)) -ge 60 ]; then
+            last_dedup_s=$SECONDS
+            dedup_midwait_racers "$n" || true
         fi
         sleep "$s"
     done
@@ -2588,6 +2592,16 @@ EOF
     cmd_comment "$n" "$body" || log "PR $n: failed to post racing-demotion comment"
     rm -f "$body"
     log "PR $n: demoted racing PR (keeping #$keeper): disabled auto-merge, added '$QUEUE_LABEL', commented"
+}
+
+dedup_midwait_racers() { # $1=active_pr — demote any other auto-merge PRs that started racing while waiting on $1
+    local active_pr=$1 inflight rpr
+    inflight=$(scan_json "$JQ_INFLIGHT" 2>>"$LOG_FILE") || return 0
+    while IFS= read -r rpr; do
+        [ -n "$rpr" ] || continue
+        [ "$rpr" = "$active_pr" ] && continue
+        demote_racing_pr "$rpr" "$active_pr" || log "PR $rpr: failed to demote mid-wait racing PR (keeping #$active_pr)"
+    done < <(jq -r '.[] | (.number | tostring)' <<<"$inflight")
 }
 
 # ---------------------------------------------------------------------------
