@@ -10,8 +10,10 @@ from .bench_harness import (
     BENCH_ROOT,
     MetricResult,
     RunConfig,
+    SkipBenchmark,
     Toolchain,
     build_c_bench_binary,
+    build_wasm_bench_module,
     parse_json_metrics,
 )
 from .catalog import BenchmarkDef, register
@@ -175,4 +177,125 @@ _make_gc_bench(
     [2045, 2089, 2093],
     ["transfer_ms", "batch_ms", "peak_rss_mb"],
     extra_paths=["skiplang/prelude/runtime/parallel_map.cpp"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Wasm32 (SKIP32) hybrid generational GC benchmarks
+# ---------------------------------------------------------------------------
+
+_WASM_GC_EXPORTS = [
+    "bench_init_heap",
+    "bench_minor_alloc_churn",
+    "bench_minor_evac_dag",
+    "bench_major_tree_setup",
+    "bench_major_dag_setup",
+    "bench_major_collect",
+    "bench_major_teardown",
+    "bench_region_enter_exit",
+    "bench_region_evac",
+    "bench_linear_pressure",
+    "bench_get_minor_gcs",
+    "bench_get_major_gcs",
+    "bench_get_region_evacs",
+    "bench_get_live_bytes",
+    "bench_get_linear_used_bytes",
+]
+
+_WASM_GC_PATHS = [
+    "skiplang/prelude/runtime/gc_heap.c",
+    "skiplang/prelude/runtime/memory.c",
+    "skiplang/prelude/runtime/obstack.c",
+    "skiplang/prelude/runtime/runtime.h",
+    "skiplang/prelude/runtime/runtime32_specific.c",
+    "skiplang/prelude/preamble/preamble32.ll",
+]
+
+
+def _make_wasm_gc_bench(
+    case: str,
+    desc: str,
+    prs: List[int],
+    metrics: List[str],
+    extra_paths: List[str] | None = None,
+) -> None:
+    def prepare(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
+        if not tc.wasm_ld or not tc.node:
+            raise SkipBenchmark("requires wasm-ld and node")
+        return build_wasm_bench_module(
+            cfg,
+            tc,
+            BENCH_ROOT / "runtime" / "bench_wasm_gc.c",
+            "bench_wasm_gc",
+            _WASM_GC_EXPORTS,
+            tag=tag,
+        )
+
+    def run_once(
+        wasm_path: Path, cfg: RunConfig, tc: Toolchain
+    ) -> Dict[str, MetricResult]:
+        assert tc.node is not None
+        cmd = [
+            tc.node,
+            str(BENCH_ROOT / "runtime" / "bench_wasm_gc.mjs"),
+            str(wasm_path),
+            case,
+        ]
+        if cfg.quick:
+            cmd.append("--quick")
+        out = subprocess.check_output(cmd, text=True)
+        return parse_json_metrics(out)
+
+    register(
+        BenchmarkDef(
+            id=f"runtime-gc/{case}",
+            suite="runtime-gc",
+            description=desc,
+            source_paths=_WASM_GC_PATHS + (extra_paths or []),
+            prs=prs,
+            metrics_desc=metrics,
+            prepare_fn=prepare,
+            run_once_fn=run_once,
+            tags=["wasm", "runtime", "gc"],
+        )
+    )
+
+
+_make_wasm_gc_bench(
+    "wasm-minor-evac",
+    "Wasm32 (SKIP32) nursery churn (2M allocs) + 150 minor GC DAG evacuations",
+    [2035, 2052, 2057, 2066, 2081, 2092],
+    [
+        "churn_ms",
+        "churn_ns_per_alloc",
+        "evac_ms",
+        "evac_us_per_gc",
+        "minor_gcs",
+        "linear_mem_mb",
+    ],
+)
+_make_wasm_gc_bench(
+    "wasm-major-mark",
+    "Wasm32 (SKIP32) serial Major GC mark/sweep on 262K tree & 250K shared DAG",
+    [2035, 2057, 2081, 2092],
+    ["tree_ms_per_gc", "tree_live_mb", "dag_ms_per_gc", "dag_live_mb"],
+)
+_make_wasm_gc_bench(
+    "wasm-region-evac",
+    "Wasm32 (SKIP32) @gc region enter/exit & 40x multi-block survivor evacuations",
+    [2036, 2057, 2066, 2070, 2092],
+    [
+        "enter_exit_ns",
+        "evac_ms",
+        "ms_per_evac",
+        "region_evacs",
+        "linear_mem_mb",
+    ],
+)
+_make_wasm_gc_bench(
+    "wasm-linear-pressure",
+    "Wasm32 (SKIP32) 16 MiB linear-memory pressure triggering OOM-hook major GC & segment reuse",
+    [2035, 2057, 2066, 2081, 2092],
+    ["time_ms", "ms_per_round", "major_gcs", "minor_gcs", "linear_mem_mb"],
+    extra_paths=["skiplang/prelude/runtime/alloc_size_classes.h"],
 )
