@@ -1673,13 +1673,18 @@ cmd_watch() {
 # git mechanics (dedicated clone + worktrees under $STATE_DIR)
 # ---------------------------------------------------------------------------
 
+CLONE_LOGGED=0
+
 ensure_clone() {
     # Prefer reusing the current checkout when it is a clone of REPO: the bot
     # then works in git worktrees under $STATE_DIR/work (they only register
     # under .git/worktrees — the checkout's working tree is never touched).
     if [ -n "$REPO_DIR" ] && [ -d "$REPO_DIR/.git" ]; then
         CLONE=$REPO_DIR
-        log "using existing checkout $CLONE (worktrees under $STATE_DIR/work)"
+        if [ "$CLONE_LOGGED" = "0" ]; then
+            CLONE_LOGGED=1
+            log "using existing checkout $CLONE (worktrees under $STATE_DIR/work)"
+        fi
         return 0
     fi
     CLONE="$STATE_DIR/clone"
@@ -2076,7 +2081,7 @@ cmd_prepare() {
     fi
     git -C "$CLONE" worktree remove --force "$work" 2>/dev/null || rm -rf "$work"
     git -C "$CLONE" worktree prune
-    git -C "$CLONE" worktree add --detach "$work" "$ref" >>"$LOG_FILE" 2>&1
+    git -C "$CLONE" worktree add --quiet --detach "$work" "$ref" >>"$LOG_FILE" 2>&1
     local old new rc conflicted
     old=$(git -C "$work" rev-parse HEAD)
     rc=0
@@ -2203,7 +2208,7 @@ cmd_abort() {
     ensure_clone
     local work="$STATE_DIR/work/pr-$n"
     if [ -d "$work" ]; then
-        git -C "$work" rebase --abort >>"$LOG_FILE" 2>&1 || true
+        git -C "$work" rebase --abort >/dev/null 2>&1 || true
         git -C "$CLONE" worktree remove --force "$work" 2>/dev/null || rm -rf "$work"
     fi
     git -C "$CLONE" worktree prune
