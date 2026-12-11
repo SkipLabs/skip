@@ -1,0 +1,349 @@
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private class TickedIntFile(value: Int, tick: Int) extends SKStore.File
+
+private fun countSinceTick(
+  ctx: mutable SKStore.Context,
+  dir: SKStore.EHandle<SKStore.IID, TickedIntFile>,
+  minTick: Int,
+): Int {
+  cnt = 0;
+  for ((_, vs) in dir.items(ctx)) {
+    arr = vs.collect(Array);
+    if (arr.isEmpty()) continue;
+    T.expectEq(arr.size(), 1);
+    if (arr[0].tick >= minTick) !cnt = cnt + 1
+  };
+  cnt
+}
+
+@test
+fun testIncrementalInvariantsSingleEditRecomputesOnlyDelta(): void {
+  ctx = SKStore.Context::mcreate{};
+  n = 1000;
+  initRows = Array::fillBy(n, i ->
+    (SKStore.IID(i), SKStore.IntFile((i + 1) * 10))
+  );
+  input = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/inv_in/"),
+    initRows,
+  );
+  // 1-to-1 downstream stages stamping the tick at which each key was computed.
+  stage1 = input.map(
+    SKStore.IID::keyType,
+    TickedIntFile::type,
+    ctx,
+    SKStore.DirName::create("/inv_s1/"),
+    (c, w, k, vs) ~> {
+      w.set(k, TickedIntFile(vs.first.value + 1, c.getTick().value))
+    },
+  );
+  stage2 = stage1.map(
+    SKStore.IID::keyType,
+    TickedIntFile::type,
+    ctx,
+    SKStore.DirName::create("/inv_s2/"),
+    (c, w, k, vs) ~> {
+      w.set(k, TickedIntFile(vs.first.value * 2, c.getTick().value))
+    },
+  );
+  // 10 buckets of 100 keys each with an incremental reducer.
+  buckets = input.mapReduce(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/inv_buckets/"),
+    (_c, w, k, vs) ~> {
+      w.set(SKStore.IID(k.value / 100), vs.first)
+    },
+    SKStore.sumReducer(),
+  );
+  bucketOut = buckets.map(
+    SKStore.IID::keyType,
+    TickedIntFile::type,
+    ctx,
+    SKStore.DirName::create("/inv_bucket_out/"),
+    (c, w, k, vs) ~> w.set(k, TickedIntFile(vs.first.value, c.getTick().value)),
+  );
+  // 200 disjoint chains of length 5 in a FixpointDir (1,000 nodes total).
+  // Edges k -> k+1 are active iff input[k] > 0, so toggling a node's value to
+  // 0 exercises DRed edge deletion and restoring it exercises forward edge
+  // propagation along that single chain only.
+  fpRoots = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/inv_fp_roots/"),
+    Array::fillBy(200, g -> (SKStore.IID(g * 5), SKStore.IntFile(1))),
+  );
+  fp = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    TickedIntFile::type,
+    ctx,
+    fpRoots,
+    SKStore.DirName::create("/inv_fp/"),
+    (k, _vs) ~> Array[k],
+    (c, k) ~> {
+      val = input.get(c, k).value;
+      edges = if (val > 0 && k.value % 5 < 4) {
+        Array[SKStore.IID(k.value + 1)]
+      } else {
+        Array[]
+      };
+      SKStore.FixpointStep(Array[TickedIntFile(val, c.getTick().value)], edges)
+    },
+  );
+
+  ctx.update();
+  T.expectEq(fp.size(ctx), n);
+
+  // 1. Edit key 420 keeping edges intact (bucket 4, chain 84): strictly 1 key
+  //    recomputed in every downstream stage and in FixpointDir.
+  editTick = ctx.getTick().value;
+  input.writeArray(ctx, SKStore.IID(420), Array[SKStore.IntFile(9999)]);
+  ctx.update();
+
+  T.expectEq(countSinceTick(ctx, stage1, editTick), 1, "stage1 edit1");
+  T.expectEq(countSinceTick(ctx, stage2, editTick), 1, "stage2 edit1");
+  T.expectEq(countSinceTick(ctx, bucketOut, editTick), 1, "bucketOut edit1");
+  T.expectEq(countSinceTick(ctx, fp, editTick), 1, "fp edit1");
+  T.expectEq(stage2.get(ctx, SKStore.IID(420)).value, (9999 + 1) * 2);
+  T.expectEq(fp.get(ctx, SKStore.IID(420)).value, 9999);
+
+  // 2. Drop outgoing edge 420 -> 421 by setting input[420] = 0: DRed removes
+  //    421..424 in chain 84 only, leaving the other 199 chains untouched.
+  edgeRemoveTick = ctx.getTick().value;
+  input.writeArray(ctx, SKStore.IID(420), Array[SKStore.IntFile(0)]);
+  ctx.update();
+
+  T.expectEq(fp.size(ctx), n - 4, "fp size after edge remove");
+  T.expectEq(fp.get(ctx, SKStore.IID(420)).value, 0, "fp[420] after remove");
+  for (offset in Range(1, 5)) {
+    T.expectTrue(fp.getArray(ctx, SKStore.IID(420 + offset)).isEmpty())
+  };
+  T.expectEq(countSinceTick(ctx, fp, edgeRemoveTick), 1, "fp edit2");
+
+  // 3. Re-add edge 420 -> 421: forward propagation recomputes only the 5 nodes
+  //    of chain 84 (420..424) out of 1,000 total nodes.
+  edgeAddTick = ctx.getTick().value;
+  input.writeArray(ctx, SKStore.IID(420), Array[SKStore.IntFile(4210)]);
+  ctx.update();
+
+  T.expectEq(fp.size(ctx), n, "fp size after edge add");
+  T.expectEq(fp.get(ctx, SKStore.IID(424)).value, 4250, "fp[424] after add");
+  T.expectEq(countSinceTick(ctx, fp, edgeAddTick), 5, "fp edit3");
+}
+
+@test
+fun testIncrementalInvariantsNoOpAndSameValueCutOffZeroWork(): void {
+  ctx = SKStore.Context::mcreate{};
+  input = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/noop_in/"),
+    Array::fillBy(200, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+  );
+  // Normalization layer whose output is invariant under x -> x + 1000.
+  norm = input.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/noop_norm/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value % 1000)),
+  );
+  // Sibling probe over `input` proving that `input` edits actually fire child
+  // mappers even when `norm` cuts off propagation to `downstream`.
+  normProbe = input.map(
+    SKStore.IID::keyType,
+    TickedIntFile::type,
+    ctx,
+    SKStore.DirName::create("/noop_norm_probe/"),
+    (c, w, k, vs) ~>
+      w.set(k, TickedIntFile(vs.first.value % 1000, c.getTick().value))
+    ,
+  );
+  downstream = norm.map(
+    SKStore.IID::keyType,
+    TickedIntFile::type,
+    ctx,
+    SKStore.DirName::create("/noop_down/"),
+    (c, w, k, vs) ~> w.set(k, TickedIntFile(vs.first.value, c.getTick().value)),
+  );
+  ctx.update();
+
+  initTick = downstream.get(ctx, SKStore.IID(17)).tick;
+  assertAllAtInitTick = () -> {
+    for ((_, vs) in downstream.items(ctx)) {
+      arr = vs.collect(Array);
+      T.expectEq(arr.size(), 1);
+      T.expectEq(arr[0].tick, initTick)
+    }
+  };
+  assertAllAtInitTick();
+
+  // 1. Empty update (true no-op) must recompute 0 downstream keys.
+  tNoOp = ctx.getTick().value;
+  ctx.update();
+  T.expectEq(countSinceTick(ctx, downstream, tNoOp), 0);
+  T.expectEq(countSinceTick(ctx, normProbe, tNoOp), 0);
+  assertAllAtInitTick();
+
+  // 2. Identical write must recompute 0 downstream keys.
+  tIdentical = ctx.getTick().value;
+  input.writeArray(ctx, SKStore.IID(17), Array[SKStore.IntFile(17)]);
+  ctx.update();
+  T.expectEq(countSinceTick(ctx, downstream, tIdentical), 0);
+  T.expectEq(countSinceTick(ctx, normProbe, tIdentical), 0);
+  assertAllAtInitTick();
+
+  // 3. Value-changing input with identical normalized output must trigger
+  //    input's direct children (`norm`/`normProbe`) on key 17 while cutting
+  //    off before `downstream` (0 downstream recomputations).
+  tCutOff = ctx.getTick().value;
+  input.writeArray(ctx, SKStore.IID(17), Array[SKStore.IntFile(1017)]);
+  ctx.update();
+  T.expectEq(countSinceTick(ctx, normProbe, tCutOff), 1);
+  T.expectEq(norm.get(ctx, SKStore.IID(17)).value, 17);
+  T.expectEq(countSinceTick(ctx, downstream, tCutOff), 0);
+  assertAllAtInitTick();
+
+  // 4. Positive control: a real normalized-value change must recompute
+  //    exactly key 17 in `downstream`.
+  tReal = ctx.getTick().value;
+  input.writeArray(ctx, SKStore.IID(17), Array[SKStore.IntFile(18)]);
+  ctx.update();
+  T.expectEq(countSinceTick(ctx, downstream, tReal), 1);
+  T.expectEq(downstream.get(ctx, SKStore.IID(17)).value, 18);
+  T.expectTrue(downstream.get(ctx, SKStore.IID(17)).tick >= tReal);
+}
+
+@test
+fun testIncrementalInvariantsLongTrajectoryBoundedAndMatchesCold(): void {
+  budget = 32768;
+  ctx = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSInMemory{
+      lazyCapacity => 100,
+      lazyByteBudget => Some(budget),
+    },
+  };
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/traj_in/"),
+  );
+  mid = inDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/traj_mid/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3 + 1)),
+    None(),
+    true,
+    SKStore.DSTransientHashed(),
+  );
+  out = mid.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/traj_out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 7)),
+  );
+  bigPad = String::fromChars(Array::fill(4096, 'x'));
+  lazyDir = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    SKStore.DirName::create("/traj_lazy/"),
+    (_c, _self, k) ~> Array[SKStore.StringFile(k.value.toString() + bigPad)],
+  );
+
+  expected = mutable Map<Int, Int>[];
+  // 50 rounds of inserts, updates, deletes, and reverts.
+  for (round in Range(0, 50)) {
+    for (j in Range(0, 10)) {
+      k = (round * 7 + j * 13) % 60;
+      if ((round + j) % 4 == 0) {
+        inDir.writeArray(ctx, SKStore.IID(k), Array[]);
+        _ = expected.maybeRemove(k)
+      } else {
+        v = round * 100 + j;
+        inDir.writeArray(ctx, SKStore.IID(k), Array[SKStore.IntFile(v)]);
+        expected.set(k, v)
+      }
+    };
+    // Touch lazy cache every round and verify byte accounting is active and
+    // stays strictly within budget (non-zero and <= budget).
+    _ = lazyDir.get(ctx, SKStore.IID(round));
+    T.expectTrue(ctx.getLazyCachedBytes() > 0);
+    ctx.update();
+    cached = ctx.getLazyCachedBytes();
+    T.expectTrue(
+      cached > 0 && cached <= budget,
+      `round ${round}: lazyCachedBytes=${cached} not in (0, ${budget}]`,
+    );
+    T.expectEq(inDir.size(ctx), expected.size());
+    T.expectEq(out.size(ctx), expected.size());
+    // Periodically verify mid-trajectory parity on both `mid` and `out`.
+    if (round % 10 == 9) {
+      for (k in Range(0, 60)) {
+        expected.maybeGet(k) match {
+        | None() ->
+          T.expectTrue(mid.getArray(ctx, SKStore.IID(k)).isEmpty());
+          T.expectTrue(out.getArray(ctx, SKStore.IID(k)).isEmpty())
+        | Some(v) ->
+          T.expectEq(mid.get(ctx, SKStore.IID(k)).value, v * 3 + 1);
+          T.expectEq(out.get(ctx, SKStore.IID(k)).value, v * 3 + 8)
+        }
+      }
+    }
+  };
+
+  // Verify final incremental state matches a fresh cold build with matching
+  // `DSTransientHashed` storage on `coldMid`.
+  cold = SKStore.Context::mcreate{};
+  coldIn = cold.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/traj_in/"),
+    expected
+      .items()
+      .map(p -> (SKStore.IID(p.i0), SKStore.IntFile(p.i1)))
+      .collect(Array),
+  );
+  coldMid = coldIn.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    cold,
+    SKStore.DirName::create("/traj_mid/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3 + 1)),
+    None(),
+    true,
+    SKStore.DSTransientHashed(),
+  );
+  coldOut = coldMid.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    cold,
+    SKStore.DirName::create("/traj_out/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 7)),
+  );
+  cold.update();
+
+  T.expectEq(mid.size(ctx), coldMid.size(cold));
+  T.expectEq(out.size(ctx), coldOut.size(cold));
+  for (k in Range(0, 60)) {
+    T.expectEq(
+      mid.getArray(ctx, SKStore.IID(k)).map(x -> x.value),
+      coldMid.getArray(cold, SKStore.IID(k)).map(x -> x.value),
+    );
+    T.expectEq(
+      out.getArray(ctx, SKStore.IID(k)).map(x -> x.value),
+      coldOut.getArray(cold, SKStore.IID(k)).map(x -> x.value),
+    );
+  };
+}
+
+module end;
