@@ -207,6 +207,34 @@ fun benchArrayFillUninit(quick: Bool): Int {
   acc
 }
 
+// 6b. array-small-alloc: tight loop of small Array<Int> (noscan) and
+// Array<String> (scan) allocations exercising inline SKIP_gc_calloc_{scan,noscan}_inl
+// lowered from Array::unsafe_make (#2106).
+@no_inline
+fun benchArraySmallAlloc(quick: Bool): Int {
+  n = if (quick) 200000 else 1000000;
+
+  t0 = Time.time_ns();
+  acc = 0;
+  for (i in Range(0, n)) {
+    a = Array::mfill(8, i);
+    !acc = acc + a[0] + a[7];
+  };
+  t1 = Time.time_ns();
+
+  seed = "bench";
+  t2 = Time.time_ns();
+  for (i in Range(0, n)) {
+    a = Array::mfill(4, seed);
+    !acc = acc + a[0].length() + i.and(1);
+  };
+  t3 = Time.time_ns();
+
+  emitMetric("noscan_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("scan_ms", elapsedMs(t2, t3), "ms");
+  acc
+}
+
 // 7. float-negate: tight loop of `-x` (Float.negate -> fneg) (#1866).
 @no_inline
 fun benchFloatNegate(quick: Bool): Int {
@@ -404,6 +432,7 @@ fun main(): void {
   | "sequence-join" -> benchSequenceJoin(quick)
   | "array-bounds-loop" -> benchArrayBoundsLoop(quick)
   | "array-fill-uninit" -> benchArrayFillUninit(quick)
+  | "array-small-alloc" -> benchArraySmallAlloc(quick)
   | "float-negate" -> benchFloatNegate(quick)
   | "int-conversions" -> benchIntConversions(quick)
   | "hashable-map-highbits" -> benchHashableMapHighbits(quick)

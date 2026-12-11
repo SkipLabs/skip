@@ -135,6 +135,17 @@ _make_prelude_bench(
     capture_rss=True,
 )
 _make_prelude_bench(
+    "array-small-alloc",
+    "1M small Array<Int> (noscan) and Array<String> (scan) allocations (inline SKIP_gc_calloc_*_inl)",
+    [2106],
+    ["noscan_ms", "scan_ms"],
+    [
+        "skiplang/prelude/preamble/preamble64.ll",
+        "skiplang/prelude/runtime/gc_heap.c",
+        "skiplang/compiler/src/reactive/Emit.sk",
+    ],
+)
+_make_prelude_bench(
     "float-negate",
     "100M unary `-x` on Float (Float.negate -> LLVM fneg)",
     [1866],
