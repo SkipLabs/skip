@@ -2263,6 +2263,27 @@ value class TparamConstraints private {
     this.uppers.maybeGet(id).default(Array[])
   }
 
+  // True when `target_id` is reachable from `from_id` along top-level Tparam
+  // upper-bound edges. Used to keep `tparam_constraints` acyclic when pattern
+  // refinement equates type parameters.
+  fun reaches(
+    subst: IMap<N.Type_>,
+    from_id: String,
+    target_id: String,
+    visited: SSet = SSet[],
+  ): Bool {
+    if (from_id == target_id) return true;
+    if (visited.contains(from_id)) return false;
+    next_visited = visited.set(from_id);
+    this.findUppers(from_id).any(ty ->
+      Types.unfold_type(subst, ty) match {
+      | (_, N.Tparam(_, _, next_id, _)) ->
+        this.reaches(subst, next_id, target_id, next_visited)
+      | _ -> false
+      }
+    )
+  }
+
   // addition encapsoilate any changes needed for canonicalized constraints
   fun addAdditionalTparamConstraints(
     context: mutable SKStore.Context,
@@ -3484,8 +3505,22 @@ fun reconstrain_parent(
       (pos, N.Tparam(fr, var, tparam_id, tparam_name)),
     );
     acc
-  // | (_, N.Tparam(_, _, tparam_id2, _)) if (tparam_id == tparam_id2) ->
-  //   acc
+  | (_, N.Tparam(fr2, _, tparam_id2, _)) if (tparam_id == tparam_id2) ->
+    // Same tparam unified with itself (e.g. when a promoted Tset mentions
+    // `tparam_id` in multiple ancestors such as `Option<T>` and
+    // `IntoIterator<T>`). Preserve its existing upper bounds rather than
+    // overwriting them with a self-cycle `T: T`.
+    (fr, fr2) match {
+    | (None(), Some(fpos)) ->
+      add_additional_tparam_constraints(
+        context,
+        env,
+        acc,
+        tparam_id,
+        Array[(fpos, N.Tfrozen(Ast.Vplus()))],
+      )
+    | _ -> acc
+    }
   | ty ->
     unfolded_ty = Types.unfold_type(acc.subst, ty);
     prom_ty = promote(context, env, acc, ty);
@@ -3522,16 +3557,55 @@ fun reconstrain_parent(
           },
         acc,
       );
-    // The new upper is a subtype of EVERY current upper bound
-    // Thus, we can just replace the upper bound with that type
-    new_uppers.push(ty);
-    reset_tparam_constraints(
-      context,
-      env,
-      folded_acc,
-      tparam_id,
-      new_uppers.toArray(),
-    )
+    unfolded_ty match {
+    | (
+      _,
+      N.Tparam(_, _, tparam_id2, _),
+    ) if (
+      folded_acc.tparam_constraints.reaches(
+        folded_acc.subst,
+        tparam_id2,
+        tparam_id,
+      )
+    ) ->
+      // `tparam_id2 <: ... <: tparam_id` already holds, so replacing
+      // `tparam_id`'s bounds with `[tparam_id2]` would create a cycle in
+      // `tparam_constraints` and discard `tparam_id`'s existing upper bounds.
+      // Keep `tparam_id`'s bounds and propagate any non-cyclic bounds from
+      // `tparam_id2`.
+      extra_uppers = folded_acc.tparam_constraints
+        .findUppers(tparam_id2)
+        .filter(u ->
+          Types.unfold_type(folded_acc.subst, u) match {
+          | (_, N.Tparam(_, _, uid, _)) ->
+            uid != tparam_id &&
+              !folded_acc.tparam_constraints.reaches(
+                folded_acc.subst,
+                uid,
+                tparam_id,
+              )
+          | _ -> true
+          }
+        );
+      add_additional_tparam_constraints(
+        context,
+        env,
+        folded_acc,
+        tparam_id,
+        extra_uppers,
+      )
+    | _ ->
+      // The new upper is a subtype of EVERY current upper bound
+      // Thus, we can just replace the upper bound with that type
+      new_uppers.push(ty);
+      reset_tparam_constraints(
+        context,
+        env,
+        folded_acc,
+        tparam_id,
+        new_uppers.toArray(),
+      )
+    }
   }
 }
 
