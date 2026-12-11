@@ -72,10 +72,29 @@ untracked fun rmdir(path: String): Result<void, IO.Error> {
   if (rc == 0) Success(void) else Failure(IO.Error(-rc))
 }
 
+private mutable class MkdtempErr(mutable errno: Int = 0)
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_mkdtemp_with_err")
+@alloc("bounded")
+private untracked native fun rawMkdtempWithErr(
+  template: String,
+  errOut: mutable MkdtempErr,
+): ?String;
+
 @allow_tracked_call
 @cpp_extern("SKIP_posix_mkdtemp")
 @alloc("bounded")
 untracked native fun mkdtemp(template: String): ?String;
+
+@allow_tracked_call
+untracked fun tryMkdtemp(template: String): Result<String, IO.Error> {
+  errOut = mutable MkdtempErr(0);
+  rawMkdtempWithErr(template, errOut) match {
+  | Some(dir) -> Success(dir)
+  | None() -> Failure(IO.Error(errOut.errno))
+  }
+}
 
 @allow_tracked_call
 @cpp_extern("SKIP_posix_close")

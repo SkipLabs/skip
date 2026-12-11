@@ -89,6 +89,66 @@ fun testStrftimeUtc(): void {
     Time.strftimeUtc("%Y-%m-%dT%H:%M:%SZ", 1700000000),
     "2023-11-14T22:13:20Z",
   );
+  // Empty format and out-of-range timestamps must return "" cleanly (no UB).
+  T.expectEq(Time.strftimeUtc("", 0), "");
+  T.expectEq(Time.strftimeUtc("%Y", Int::max), "");
+  T.expectEq(Time.strftimeUtc("%Y", Int::min), "");
+}
+
+@test
+fun testFileSystemEdgeCases(): void {
+  // mkdirAll("") must fail with ENOENT rather than silently succeeding.
+  T.expectTrue(FileSystem.mkdirAll("").isFailure());
+
+  // fstat must reject negative and 64-bit-overflowing fds (must not truncate
+  // 0x100000000 to fd 0).
+  T.expectTrue(FileSystem.fstat(-1).isNone());
+  T.expectTrue(FileSystem.fstat(4294967296).isNone());
+
+  // mkdtemp must preserve real errno (ENOENT = 2, not EPERM = 1) and reject
+  // templates without 6 trailing X's cross-platform.
+  FileSystem.mkdtemp("/nonexistent-skip-parent-xyz/p-") match {
+  | Failure(IO.Error(code)) -> T.expectEq(code, 2)
+  | Success _ -> T.fail("expected mkdtemp in nonexistent parent to fail")
+  };
+  T.expectTrue(Posix.mkdtemp("/tmp/skip-no-xs").isNone());
+
+  // removeDirAll on "symlink_to_dir/" (with trailing slash) must unlink the
+  // symlink and preserve the target directory contents.
+  root = FileSystem.mkdtemp("sk-rm-edge-").fromSuccess();
+  target = FileSystem.mkdtemp("sk-rm-target-").fromSuccess();
+  targetFile = Path.join(target, "keep.txt");
+  T.expectTrue(
+    FileSystem.tryWriteTextFile(targetFile, "still-here").isSuccess(),
+  );
+  linkPath = Path.join(root, "dirlink");
+  _ = System.subprocess(Array["ln", "-s", target, linkPath]);
+  T.expectTrue(FileSystem.removeDirAll(`${linkPath}/`).isSuccess());
+  T.expectTrue(FileSystem.lstat(linkPath).isNone());
+  T.expectEq(
+    FileSystem.tryReadTextFile(targetFile).fromSuccess(),
+    "still-here",
+  );
+
+  // removeDirAll on an unreadable directory must return Failure cleanly
+  // (no segfault on readdir(NULL)).
+  lockedDir = Path.join(root, "locked");
+  T.expectTrue(FileSystem.mkdir(lockedDir, 0o700).isSuccess());
+  T.expectTrue(
+    FileSystem.tryWriteTextFile(
+      Path.join(lockedDir, "secret"),
+      "x",
+    ).isSuccess(),
+  );
+  _ = System.subprocess(Array["chmod", "000", lockedDir]);
+  // Note: running as root (uid 0) bypasses chmod 000, so only assert Failure
+  // when tryReadDirectory actually fails.
+  if (FileSystem.tryReadDirectory(lockedDir).isFailure()) {
+    T.expectTrue(FileSystem.removeDirAll(lockedDir).isFailure());
+  };
+  _ = System.subprocess(Array["chmod", "700", lockedDir]);
+  T.expectTrue(FileSystem.removeDirAll(root).isSuccess());
+  T.expectTrue(FileSystem.removeDirAll(target).isSuccess());
 }
 
 module end;

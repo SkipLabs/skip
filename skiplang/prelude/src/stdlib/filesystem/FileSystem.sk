@@ -172,6 +172,38 @@ untracked fun fstat(fd: Int): ?FileStat {
   if (rc < 0) None() else Some(unsafe_chill_trust_me(result))
 }
 
+private mutable class DirHandleOut(mutable handle: Int = 0)
+
+@allow_tracked_call
+untracked fun tryReadDirectory(
+  dirname: String,
+): Result<Array<String>, IO.Error> {
+  out = mutable DirHandleOut(0);
+  rc = tryOpendir(out, dirname);
+  if (rc != 0) {
+    return Failure(IO.Error(-rc))
+  };
+  dh = out.handle;
+  res = mutable Vector[];
+  try {
+    loop {
+      fn = readdir(dh);
+      if (fn == "") {
+        break void
+      } else if (fn == "." || fn == "..") {
+        continue
+      };
+      res.push(fn)
+    };
+  } catch {
+  | exn ->
+    closedir(dh);
+    throw exn
+  };
+  closedir(dh);
+  Success(res.toArray().sorted())
+}
+
 @allow_tracked_call
 untracked fun mkdir(path: String, mode: Int = 0o777): Result<void, IO.Error> {
   Posix.mkdir(path, mode)
@@ -182,6 +214,9 @@ untracked fun mkdirAll(
   path: String,
   mode: Int = 0o777,
 ): Result<void, IO.Error> {
+  if (path == "") {
+    return Posix.mkdir("", mode)
+  };
   normalized = Path.normalize(path);
   if (normalized == "" || isDirectory(normalized)) {
     return Success(void)
@@ -227,15 +262,20 @@ untracked fun removeDir(path: String): Result<void, IO.Error> {
 
 @allow_tracked_call
 untracked fun removeDirAll(path: String): Result<void, IO.Error> {
-  lstat(path) match {
-  | None() -> Posix.unlink(path)
+  // Trim trailing slashes (preserving "/") before lstat so a symlink to a
+  // directory passed as "link/" is unlinked rather than dereferenced.
+  clean = Path.trimTrailingSeparators(path);
+  lstat(clean) match {
+  | None() -> Posix.unlink(clean)
   | Some(st) ->
     st.kind() match {
     | FKDirectory() ->
-      for (entry in readDirectory(path)) {
-        removeDirAll(Path.join(path, entry))?;
+      entries = tryReadDirectory(clean)?;
+      for (entry in entries) {
+        child = if (clean == "/") `/${entry}` else `${clean}/${entry}`;
+        removeDirAll(child)?;
       };
-      Posix.rmdir(path)
+      Posix.rmdir(clean)
     | FKRegular()
     | FKSymlink()
     | FKCharDevice()
@@ -243,7 +283,7 @@ untracked fun removeDirAll(path: String): Result<void, IO.Error> {
     | FKFifo()
     | FKSocket()
     | FKUnknown() ->
-      Posix.unlink(path)
+      Posix.unlink(clean)
     }
   }
 }
@@ -253,20 +293,25 @@ untracked fun mkdtemp(prefix: String = "skip-"): Result<String, IO.Error> {
   template = if (prefix.contains("/")) {
     `${prefix}XXXXXX`
   } else {
-    Path.join(Environ.temp_dir(), `${prefix}XXXXXX`)
+    tmp = Environ.temp_dir();
+    baseDir = if (tmp == "") "/tmp" else tmp;
+    Path.join(baseDir, `${prefix}XXXXXX`)
   };
-  Posix.mkdtemp(template) match {
-  | Some(dir) -> Success(dir)
-  | None() -> Failure(IO.Error(1))
-  }
+  Posix.tryMkdtemp(template)
 }
 
 @allow_tracked_call
 untracked fun tryReadTextFile(path: String): Result<String, IO.Error> {
   file = IO.File::tryOpen(path, IO.OpenOptions{read => true})?;
-  res = file.read_to_string();
-  file.close();
-  res
+  try {
+    res = file.read_to_string();
+    file.close();
+    res
+  } catch {
+  | exn ->
+    file.close();
+    throw exn
+  }
 }
 
 @allow_tracked_call
@@ -283,9 +328,15 @@ untracked fun tryWriteTextFile(
       mode => 0o644,
     },
   )?;
-  res = file.write_all(contents.bytes());
-  file.close();
-  res
+  try {
+    res = file.write_all(contents.bytes());
+    file.close();
+    res
+  } catch {
+  | exn ->
+    file.close();
+    throw exn
+  }
 }
 
 @allow_tracked_call
@@ -302,9 +353,15 @@ untracked fun tryAppendTextFile(
       mode => 0o644,
     },
   )?;
-  res = file.write_all(contents.bytes());
-  file.close();
-  res
+  try {
+    res = file.write_all(contents.bytes());
+    file.close();
+    res
+  } catch {
+  | exn ->
+    file.close();
+    throw exn
+  }
 }
 
 @allow_tracked_call
@@ -352,6 +409,14 @@ private untracked native fun is_directory(filename: String): Bool;
 @cpp_extern("SKIP_opendir")
 @no_alloc
 private untracked native fun opendir(dirname: String): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_try_opendir")
+@no_alloc
+private untracked native fun tryOpendir(
+  handleOut: mutable DirHandleOut,
+  dirname: String,
+): Int;
 
 @allow_tracked_call
 @cpp_extern("SKIP_readdir")
