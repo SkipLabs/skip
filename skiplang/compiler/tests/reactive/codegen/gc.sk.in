@@ -207,6 +207,8 @@ fun main(): void {
   localGC();
   freshSrc = Array["y0" + "!", "y1" + "!"];
   blitIntoOld(oldArr, freshSrc);
+  youngParamArr = Array::mfill(4, "y");
+  blitIntoOld(youngParamArr, freshSrc);
   // Overlapping shift on a mutable array (both directions).
   ov = Array::mfillBy(5, i -> "v" + i.toString());
   Unsafe.array_blit(ov, 1, ov, 0, 4);
@@ -214,6 +216,6 @@ fun main(): void {
   localGC();
   print_raw(
     `${ns.toString()}|${ss.toString()}|${cc.size()}|${sl.toString()}|${gp1 ==
-      gp2}|${oldArr.toString()}|${ov.toString()}\n`,
+      gp2}|${oldArr.toString()}|${youngParamArr.toString()}|${ov.toString()}\n`,
   )
 }

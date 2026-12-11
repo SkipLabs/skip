@@ -3060,10 +3060,12 @@ mutable class FunEmitter(
       l = this.layout(this.irTy(args[0]).cls);
       srcLayout = this.layout(this.irTy(args[2]).cls);
       invariant(
-        l.byteSize == srcLayout.byteSize,
-        `Unsafe.array_blit layout mismatch: ${l.cls} (${l.byteSize}B) vs ${
-          srcLayout.cls
-        } (${srcLayout.byteSize}B)`,
+        l.byteSize == srcLayout.byteSize && l.hasRefs() == srcLayout.hasRefs(),
+        `Unsafe.array_blit layout mismatch: ${l.cls} (${
+          l.byteSize
+        }B, refs=${l.hasRefs()}) vs ${srcLayout.cls} (${
+          srcLayout.byteSize
+        }B, refs=${srcLayout.hasRefs()})`,
       );
       if (!l.slots.isEmpty()) {
         dst = a(0);
@@ -3097,7 +3099,27 @@ mutable class FunEmitter(
           idx = this.fresh();
           nextIdx = this.fresh();
           cond = this.fresh();
-          this.line(`br label %${wbHdr}`);
+          if (!this.isWasm) {
+            // Hoist the active-young-block fast check (matching
+            // SKIP_gc_write_barrier_inl) out of the per-element loop so
+            // dynamically young parameter arrays (e.g. Vector::resize /
+            // Array::unsafeMoveSlice) skip the O(N) barrier loop in O(1).
+            oi = this.fresh();
+            base = this.fresh();
+            yblk = this.fresh();
+            ynz = this.fresh();
+            eq = this.fresh();
+            isY = this.fresh();
+            this.line(`${oi} = ptrtoint ptr ${dst} to i64`);
+            this.line(`${base} = and i64 ${oi}, -65536`);
+            this.line(`${yblk} = load i64, ptr @sk_gc_young_scan_blk, align 8`);
+            this.line(`${ynz} = icmp ne i64 ${yblk}, 0`);
+            this.line(`${eq} = icmp eq i64 ${base}, ${yblk}`);
+            this.line(`${isY} = and i1 ${ynz}, ${eq}`);
+            this.line(`br i1 ${isY}, label %${doneLabel}, label %${wbHdr}`)
+          } else {
+            this.line(`br label %${wbHdr}`)
+          };
           this.label(wbHdr);
           this.line(
             `${idx} = phi i64 [ 0, %${goLabel} ], [ ${nextIdx}, %${wbBody} ]`,
