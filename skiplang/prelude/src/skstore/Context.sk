@@ -1321,6 +1321,14 @@ mutable class Context private {
     }
   }
 
+  private mutable fun clearOneShotReadDir(dirName: DirName): void {
+    if (!this.oneShot) return void;
+    this.!oneShotReadDirs = this.oneShotReadDirs.remove(dirName)
+      .remove(dirName.tag())
+      .remove(dirName.size())
+      .remove(dirName.files())
+  }
+
   private mutable fun incQueuedArrow(arrow: Arrow): void {
     if (!this.oneShot) return void;
     childCount = this.queuedChildCounts.maybeGet(arrow.childName).default(0);
@@ -1434,6 +1442,51 @@ mutable class Context private {
       | Some(upstreams) ->
         for (up in upstreams) {
           if (this.queuedChildCounts.containsKey(up)) return true;
+          if (!visited.contains(up)) {
+            !visited = visited.set(up);
+            queue.push(up)
+          }
+        }
+      | None() -> void
+      }
+    };
+    false
+  }
+
+  private readonly fun hasRanUpstream(
+    startDir: DirName,
+    ranDirs: SortedSet<DirName>,
+  ): Bool {
+    if (ranDirs.isEmpty()) return false;
+    if (ranDirs.contains(startDir)) return true;
+    visited = SortedSet[startDir];
+    queue = mutable Vector<DirName>[startDir];
+    qi = 0;
+    while (qi < queue.size()) {
+      cur = queue[qi];
+      !qi = qi + 1;
+      this.unsafeMaybeGetDir(cur) match {
+      | Some(dir @ EagerDir _) ->
+        for (parentName => _ in dir.parents) {
+          if (
+            ranDirs.contains(parentName) ||
+            this.oneShotReleasedDirs.contains(parentName)
+          ) {
+            return true
+          };
+          if (!visited.contains(parentName)) {
+            !visited = visited.set(parentName);
+            queue.push(parentName)
+          }
+        }
+      | _ -> void
+      };
+      this.releaseUpstream.maybeGet(cur) match {
+      | Some(upstreams) ->
+        for (up in upstreams) {
+          if (ranDirs.contains(up) || this.oneShotReleasedDirs.contains(up)) {
+            return true
+          };
           if (!visited.contains(up)) {
             !visited = visited.set(up);
             queue.push(up)
@@ -1605,7 +1658,7 @@ mutable class Context private {
   mutable fun dropDir(dirName: DirName): void {
     this.requireWritable();
     if (this.oneShot) {
-      this.!oneShotReadDirs = this.oneShotReadDirs.remove(dirName);
+      this.clearOneShotReadDir(dirName);
       this.clearReleaseTarget(dirName)
     };
     this.unsafeMaybeGetDir(dirName) match {
@@ -1634,7 +1687,7 @@ mutable class Context private {
       if (this.oneShot) {
         this.!dirs = this.dirs.remove(dirName);
         this.!newDirs = this.newDirs.remove(dirName);
-        this.!oneShotReadDirs = this.oneShotReadDirs.remove(dirName);
+        this.clearOneShotReadDir(dirName);
         this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName)
       } else {
         this.!dirs = this.dirs.remove(dirName);
@@ -2483,7 +2536,7 @@ mutable class Context private {
       }
     };
     heldUpdates: SortedMap<(TimeStack, Time), Arrow> = SortedMap[];
-    ranArrow = false;
+    ranDirs = SortedSet<DirName>[];
 
     loop {
       this.toUpdate.removeMin() match {
@@ -2499,9 +2552,11 @@ mutable class Context private {
         this.flushFeeds();
         if (!withChanges) {
           if (this.oneShot) {
-            if (ranArrow) {
+            if (!ranDirs.isEmpty()) {
               for (triggerDir => _ in this.releaseTriggers) {
-                this.!releaseTriggered = this.releaseTriggered.set(triggerDir)
+                if (this.hasRanUpstream(triggerDir, ranDirs)) {
+                  this.!releaseTriggered = this.releaseTriggered.set(triggerDir)
+                }
               }
             };
             this.drainReadyReleases()
@@ -2556,8 +2611,16 @@ mutable class Context private {
         | _ -> void
         };
         if (!eligible(childName)) {
-          !heldUpdates = heldUpdates.set(queuedTime, arrow);
-          this.incQueuedArrow(arrow);
+          heldUpdates.maybeGet(queuedTime) match {
+          | Some(prev) if (prev == arrow) -> void
+          | Some(prev) ->
+            this.decQueuedArrow(prev);
+            !heldUpdates = heldUpdates.set(queuedTime, arrow);
+            this.incQueuedArrow(arrow)
+          | None() ->
+            !heldUpdates = heldUpdates.set(queuedTime, arrow);
+            this.incQueuedArrow(arrow)
+          };
           continue
         };
         if (before(childName)) {
@@ -2605,7 +2668,7 @@ mutable class Context private {
           )
         };
         if (this.oneShot) {
-          !ranArrow = true;
+          !ranDirs = ranDirs.set(parentName).set(childName);
           if (this.releaseTriggers.containsKey(childName)) {
             this.!releaseTriggered = this.releaseTriggered.set(childName)
           };
@@ -3376,7 +3439,7 @@ mutable class Context private {
       if (this.oneShot) {
         this.!dirs = this.dirs.remove(dirName);
         this.!newDirs = this.newDirs.remove(dirName);
-        this.!oneShotReadDirs = this.oneShotReadDirs.remove(dirName);
+        this.clearOneShotReadDir(dirName);
         this.!oneShotReleasedDirs = this.oneShotReleasedDirs.set(dirName)
       } else {
         this.!dirs = this.dirs.remove(dirName);
