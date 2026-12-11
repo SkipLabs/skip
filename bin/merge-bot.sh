@@ -2244,6 +2244,61 @@ cmd_abort() {
     log "PR $n: worktree and temp refs cleaned up"
 }
 
+LAST_PRUNE_EPOCH=0
+
+prune_orphaned_worktrees() { # cleans up pr-* worktrees and mergebot/pr-* refs for MERGED/CLOSED PRs (throttled to 1/hour)
+    [ -n "${CLONE:-}" ] && [ -d "$CLONE" ] || return 0
+    local now_s
+    now_s=$(date +%s)
+    if [ "${1:-}" != "--force" ] && [ $((now_s - LAST_PRUNE_EPOCH)) -lt 3600 ]; then
+        return 0
+    fi
+    LAST_PRUNE_EPOCH=$now_s
+    local -a cand_prs=()
+    local w bn r n seen=" "
+    if [ -d "$STATE_DIR/work" ]; then
+        for w in "$STATE_DIR/work"/pr-*; do
+            [ -d "$w" ] || continue
+            bn=$(basename "$w")
+            n=${bn#pr-}
+            if [[ "$n" =~ ^[0-9]+$ ]] && [[ "$seen" != *" $n "* ]]; then
+                seen="${seen}${n} "
+                cand_prs+=("$n")
+            fi
+        done
+    fi
+    while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        n=${r#refs/remotes/mergebot/pr-}
+        n=${n%-head}
+        if [[ "$n" =~ ^[0-9]+$ ]] && [[ "$seen" != *" $n "* ]]; then
+            seen="${seen}${n} "
+            cand_prs+=("$n")
+        fi
+    done < <(git -C "$CLONE" for-each-ref --format='%(refname)' 'refs/remotes/mergebot/pr-*-head' 2>/dev/null)
+    [ "${#cand_prs[@]}" -gt 0 ] || return 0
+    local open_prs st pruned=0
+    open_prs=$(ghw pr list --state open --limit 100 --json number --jq '.[].number' 2>/dev/null || true)
+    open_prs=" $(printf '%s' "$open_prs" | tr '\n' ' ') "
+    for n in "${cand_prs[@]}"; do
+        [[ "$open_prs" == *" $n "* ]] && continue
+        st=$(ghw pr view "$n" --json state --jq .state 2>/dev/null || true)
+        if [ "$st" = "MERGED" ] || [ "$st" = "CLOSED" ]; then
+            if [ -d "$STATE_DIR/work/pr-$n" ]; then
+                git -C "$STATE_DIR/work/pr-$n" rebase --abort >/dev/null 2>&1 || true
+                git -C "$CLONE" worktree remove --force "$STATE_DIR/work/pr-$n" 2>/dev/null || rm -rf "$STATE_DIR/work/pr-$n"
+            fi
+            git -C "$CLONE" update-ref -d "refs/remotes/mergebot/pr-$n-head" 2>/dev/null || true
+            git -C "$CLONE" branch -D "mergebot-fix-pr-$n" >/dev/null 2>&1 || true
+            pruned=$((pruned + 1))
+        fi
+    done
+    if [ "$pruned" -gt 0 ]; then
+        git -C "$CLONE" worktree prune 2>/dev/null || true
+        log "pruned $pruned orphaned worktree(s)/ref(s) for merged/closed PRs"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # GitHub side: wait / comment / unauto
 # ---------------------------------------------------------------------------
@@ -2839,6 +2894,7 @@ cmd_run() {
         local dec action pr via_label rc inflight ipr ihead cand_pr cand_head irc
         rotate_log_if_large
         maybe_self_update # re-exec if a newer bot version was pushed to origin/$BASE_BRANCH
+        prune_orphaned_worktrees || true
         set_bot_action "checking queue"
         # Before picking another PR, wait if any up-to-date auto-merge PR
         # already has non-red CI running (e.g. someone else merging something).
@@ -3783,6 +3839,34 @@ FAKEGH
     check "pr_guard: rejects empty JSON with rc 1 (not EXIT_NOT_READY)" "1" "$pg_rc"
     check "tui_effective_interval: active/idle/backoff/cap" "5/15/10/20/60" \
         "$(tui_effective_interval 5 0 0)/$(tui_effective_interval 5 0 1)/$(tui_effective_interval 5 1 0)/$(tui_effective_interval 5 2 0)/$(tui_effective_interval 5 5 0)"
+    # prune_orphaned_worktrees: removes merged PR 102 worktree+ref, keeps open PR 101
+    local po_dir="$tdir/prune-test"
+    mkdir -p "$po_dir/state/work"
+    git init -q -b main "$po_dir/repo"
+    printf 'x\n' >"$po_dir/repo/f"
+    $g -C "$po_dir/repo" add f && $g -C "$po_dir/repo" commit -qm init
+    local po_sha
+    po_sha=$(git -C "$po_dir/repo" rev-parse HEAD)
+    git -C "$po_dir/repo" update-ref refs/remotes/mergebot/pr-101-head "$po_sha"
+    git -C "$po_dir/repo" update-ref refs/remotes/mergebot/pr-102-head "$po_sha"
+    git -C "$po_dir/repo" worktree add --quiet --detach "$po_dir/state/work/pr-101" "$po_sha"
+    git -C "$po_dir/repo" worktree add --quiet --detach "$po_dir/state/work/pr-102" "$po_sha"
+    cat >"$po_dir/fake-gh" <<'FAKEPO'
+#!/usr/bin/env bash
+case "$*" in
+    *"pr list"*) echo "101" ;;
+    *"pr view 102"*) echo "MERGED" ;;
+    *"pr view 101"*) echo "OPEN" ;;
+esac
+FAKEPO
+    chmod +x "$po_dir/fake-gh"
+    local saved_cl=$CLONE saved_st=$STATE_DIR saved_gh2=$GH_BIN saved_repo=$REPO
+    CLONE="$po_dir/repo" STATE_DIR="$po_dir/state" GH_BIN="$po_dir/fake-gh" REPO="SkipLabs/skip"
+    prune_orphaned_worktrees --force
+    check "prune_orphaned_worktrees: keeps open PR 101, removes merged PR 102" \
+        "1/0/1/0" "$([ -d "$po_dir/state/work/pr-101" ] && echo 1 || echo 0)/$([ -d "$po_dir/state/work/pr-102" ] && echo 1 || echo 0)/$(git -C "$po_dir/repo" show-ref --verify --quiet refs/remotes/mergebot/pr-101-head && echo 1 || echo 0)/$(git -C "$po_dir/repo" show-ref --verify --quiet refs/remotes/mergebot/pr-102-head && echo 1 || echo 0)"
+    CLONE=$saved_cl STATE_DIR=$saved_st GH_BIN=$saved_gh2 REPO=$saved_repo
+    rm -rf "$po_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
     if [ "$fails" -gt 0 ]; then
