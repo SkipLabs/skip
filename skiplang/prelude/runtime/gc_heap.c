@@ -4511,21 +4511,41 @@ void* SKIP_gc_worker_detach(void) {
   return det;
 }
 
-static int sk_gc_detached_owns_ptr(const sk_gc_detached_heap_t* det,
-                                   const void* ptr) {
+static inline int sk_gc_detached_owns_ptr(const sk_gc_detached_heap_t* det,
+                                          const void* ptr,
+                                          uintptr_t* last_blk) {
   uintptr_t p = (uintptr_t)ptr;
   if (p < SK_GC_BLOCK_SIZE || (p >> 63) != 0) return 0;
-  return sk_gc_block_set_find(det->block_set, det->block_set_cap,
-                              det->block_min_addr, det->block_max_addr,
-                              p) != NULL ||
-         sk_gc_large_set_find_obj(det->large_set, det->large_set_cap,
-                                  det->large_set_len, det->large_min_addr,
-                                  det->large_max_addr, p) != NULL;
+  if (det->all_blocks != NULL &&
+      (uintptr_t)(p - det->block_min_addr) <
+          (uintptr_t)(det->block_max_addr - det->block_min_addr)) {
+    uintptr_t base = p & ~SK_GC_BLOCK_MASK;
+    if (*last_blk != 0 && base == *last_blk) {
+      return 1;
+    }
+    if (sk_gc_block_set_find(det->block_set, det->block_set_cap,
+                             det->block_min_addr, det->block_max_addr,
+                             p) != NULL) {
+      *last_blk = base;
+      return 1;
+    }
+  }
+  if (det->large_set_len != 0 &&
+      (uintptr_t)(p - det->large_min_addr) <
+          (uintptr_t)(det->large_max_addr - det->large_min_addr)) {
+    if (sk_gc_large_set_find_obj(det->large_set, det->large_set_cap,
+                                 det->large_set_len, det->large_min_addr,
+                                 det->large_max_addr, p) != NULL) {
+      return 1;
+    }
+  }
+  return 0;
 }
 
 static char* sk_gc_worker_transfer_obj(const sk_gc_detached_heap_t* det,
-                                       sk_gc_mark_stack_t* scan_q, char* obj) {
-  if (!sk_gc_detached_owns_ptr(det, obj)) {
+                                       sk_gc_mark_stack_t* scan_q, char* obj,
+                                       uintptr_t* last_blk) {
+  if (!sk_gc_detached_owns_ptr(det, obj, last_blk)) {
     return obj;
   }
   uintptr_t tag = (uintptr_t)(container_of(obj, sk_class_inst_t, data)->vtable);
@@ -4572,7 +4592,10 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
   sk_gc_mark_stack_t scan_q = {NULL, 0, 0};
   sk_gc_mark_stack_init(&scan_q, STACK_INIT_CAPACITY);
 
-  void* new_root = sk_gc_worker_transfer_obj(det, &scan_q, (char*)root);
+  uint64_t start_gc = g_gc_heap.minor_collections + g_gc_heap.major_collections;
+  uintptr_t last_blk = 0;
+  void* new_root =
+      sk_gc_worker_transfer_obj(det, &scan_q, (char*)root, &last_blk);
   while (scan_q.head > 0) {
     char* owner = (char*)sk_gc_mark_stack_pop(&scan_q);
     if (owner == NULL || SKIP_is_string(owner)) continue;
@@ -4581,12 +4604,17 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
     SK_GC_FOR_EACH_REF_SLOT(owner, ty, slot, {
       void* child = *slot;
       if (child != NULL) {
-        void* moved = sk_gc_worker_transfer_obj(det, &scan_q, (char*)child);
+        void* moved =
+            sk_gc_worker_transfer_obj(det, &scan_q, (char*)child, &last_blk);
         if (moved != child) {
           *slot = moved;
         }
-        if (sk_gc_young_scan_blk == 0 ||
-            ((uintptr_t)owner & ~SK_GC_BLOCK_MASK) != sk_gc_young_scan_blk) {
+        // Every `owner` in `scan_q` was freshly allocated as YOUNG during
+        // this transfer; skip write barriers unless a GC ran mid-transfer
+        // and may have promoted earlier owners to OLD.
+        if (__builtin_expect((g_gc_heap.minor_collections +
+                              g_gc_heap.major_collections) != start_gc,
+                             0)) {
           SKIP_gc_write_barrier(owner, moved);
         }
       }
