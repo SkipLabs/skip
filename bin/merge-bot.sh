@@ -1599,6 +1599,10 @@ cmd_ui() { # [--start] [interval]
         fi
         if [ -z "$UI_KEY" ]; then
             UI_MSG=""
+            if [ -n "$UI_UPDATE_BLOB" ] && [ -z "${MERGE_BOT_NO_SELF_UPDATE:-}" ] &&
+                [ "$UI_HELP" = "0" ] && [ "$UI_LOG_FULL" = "0" ] && [ "$UI_DETAIL" = "0" ]; then
+                tui_reload_self || true
+            fi
             continue
         fi
         rc=0
