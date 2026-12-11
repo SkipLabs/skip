@@ -25,6 +25,34 @@ fun writeBarrierScalar(b: mutable ScalarBox, n: Int): Int {
   b.n
 }
 
+@no_inline
+fun writeBarrierYoung(s: String): mutable RefBox {
+  b = mutable RefBox("init");
+  b.!s = s;
+  b
+}
+
+@no_inline
+fun writeBarrierAfterSafepoint(s: String): mutable RefBox {
+  b = mutable RefBox("init");
+  localGC();
+  b.!s = s;
+  b
+}
+
+@no_inline
+fun writeBarrierBranchJoin(flag: Bool, a: String, c: String): mutable RefBox {
+  b = mutable RefBox("init");
+  if (flag) {
+    b.!s = a
+  } else {
+    b.!s = c
+  };
+  if (flag) localGC();
+  b.!s = c;
+  b
+}
+
 @gc
 @no_inline
 fun withGcVoid(n: Int): void {
@@ -37,7 +65,6 @@ fun withGcVoid(n: Int): void {
 fun withGcPair(n: Int): (String, String) {
   ("a" + n.toString(), "b" + n.toString())
 }
-
 
 @no_inline
 fun oneRoot(n: Int): String {
@@ -133,6 +160,11 @@ fun fillGapped(n: Int): Array<(Int8, Int)> {
   Array::fillBy(n, i -> (Int8::truncate(i), i * 10))
 }
 
+@no_inline
+fun blitIntoOld(dst: mutable Array<String>, src: Array<String>): void {
+  Unsafe.array_blit(dst, 1, src, 0, 2)
+}
+
 fun main(): void {
   print_raw(oneRoot(2) + "\n");
   print_raw(twoRoots(3) + "\n");
@@ -158,7 +190,12 @@ fun main(): void {
   withGcVoid(5);
   (ga, gb) = withGcPair(6);
   print_raw(
-    `${writeBarrierRef(rb, "updated")}:${writeBarrierScalar(sb, 9)}:${ga}:${gb}\n`,
+    `${writeBarrierRef(rb, "updated")}:${writeBarrierScalar(
+      sb,
+      9,
+    )}:${ga}:${gb}:${writeBarrierYoung("y").s}:${
+      writeBarrierAfterSafepoint("z").s
+    }:${writeBarrierBranchJoin(true, "a", "b").s}\n`,
   );
   ns = fillByNoscan(5);
   ss = fillByScan(5);
@@ -166,9 +203,19 @@ fun main(): void {
   sl = sliceScan(cc, 2, 5);
   gp1 = fillGapped(4);
   gp2 = fillGapped(4);
+  oldArr = Array::mfill(4, "old");
+  localGC();
+  freshSrc = Array["y0" + "!", "y1" + "!"];
+  blitIntoOld(oldArr, freshSrc);
+  youngParamArr = Array::mfill(4, "y");
+  blitIntoOld(youngParamArr, freshSrc);
+  // Overlapping shift on a mutable array (both directions).
+  ov = Array::mfillBy(5, i -> "v" + i.toString());
+  Unsafe.array_blit(ov, 1, ov, 0, 4);
+  Unsafe.array_blit(ov, 0, ov, 2, 3);
   localGC();
   print_raw(
     `${ns.toString()}|${ss.toString()}|${cc.size()}|${sl.toString()}|${gp1 ==
-      gp2}\n`,
+      gp2}|${oldArr.toString()}|${youngParamArr.toString()}|${ov.toString()}\n`,
   )
 }

@@ -37,6 +37,49 @@ fun test_resolve_mcpu_precedence(): void {
   // Explicit empty --mcpu "" overrides SKC_MCPU instead of falling back to it.
   SKTest.expectEq(Skargo.resolve_mcpu(Some(""), Some("znver3")), None());
   SKTest.expectEq(Skargo.resolve_mcpu(Some("   "), Some("znver3")), None());
+  // Profile mcpu fallback and precedence: CLI > SKC_MCPU > [profile.<name>].mcpu.
+  SKTest.expectEq(
+    Skargo.resolve_mcpu(None(), None(), Some("neoverse-v2")),
+    Some("neoverse-v2"),
+  );
+  SKTest.expectEq(
+    Skargo.resolve_mcpu(None(), Some("znver3"), Some("neoverse-v2")),
+    Some("znver3"),
+  );
+  SKTest.expectEq(
+    Skargo.resolve_mcpu(Some("native"), Some("znver3"), Some("neoverse-v2")),
+    Some("native"),
+  );
+  SKTest.expectEq(
+    Skargo.resolve_mcpu(Some(""), Some("znver3"), Some("neoverse-v2")),
+    None(),
+  );
+}
+
+@test
+fun test_manifest_profile_mcpu(): void {
+  tmp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  SKTest.expectTrue(tmp.success());
+  dir = tmp.stdout.trim();
+  _ = System.subprocess(Array["mkdir", "-p", Path.join(dir, "src")]);
+  manifestPath = Path.join(dir, "Skargo.toml");
+  FileSystem.writeTextFile(
+    manifestPath,
+    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n" +
+      "[profile.release]\nmcpu = \"znver4\"\n\n" +
+      "[profile.dev]\nmcpu = \"   \"\n",
+  );
+  try {
+    manifest = Skargo.Manifest::read(manifestPath);
+    SKTest.expectEq(manifest.profile_mcpu("release"), Some("znver4"));
+    SKTest.expectEq(manifest.profile_mcpu("dev"), None());
+    SKTest.expectEq(manifest.profile_mcpu("other"), None());
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-rf", dir]);
+    throw exn
+  };
+  _ = System.subprocess(Array["rm", "-rf", dir]);
 }
 
 module end;

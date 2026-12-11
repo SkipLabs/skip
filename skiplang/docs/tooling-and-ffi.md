@@ -31,7 +31,7 @@ Global flags: `-V`/`--version`, `-q`/`--quiet`, `-v`/`--verbose` (repeatable), `
 
 | Command | Alias | Key Flags & Behavior |
 | --- | --- | --- |
-| `skargo check` | `c` | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`, `--skcopt` (repeatable). Type-checks lib + tests; emits `.sklib` for lib deps. Runs `skfmt` first if `.skargoconfig` sets `"format-on-check": true`. |
+| `skargo check` | `c` | `--manifest-path`, `--target`, `--target-dir`, `--profile`, `-r`/`--release`, `--skcopt` (repeatable), `--mcpu <CPU>`. Type-checks lib + tests; emits `.sklib` for lib deps. Runs `skfmt` first if `.skargoconfig` sets `"format-on-check": true`. |
 | `skargo build` | `b` | Same + `--out-dir`, `--lib`, `--bin <NAME>` (repeatable), `--bins`, `--tests`, `--all-targets`, `-j`/`--jobs <N>` (default `1`), `--mcpu <CPU>`, `--one-shot` (see below). |
 | `skargo test [filter]` | `t` | Same + `-j`/`--jobs <N>` (default `nproc`), `--build-jobs <N>` (default `min(jobs, 4)`), `--list`, `--junitxml <PATH>`, `--mcpu <CPU>`, `--one-shot`, `-- <ARGS>`. On `wasm32*`, builds `.wasm` test binary without executing it. |
 | `skargo run` | `r` | `--manifest-path`, `--target-dir`, `--profile`, `-r`/`--release`, `--bin <NAME>`, `--skcopt`, `--mcpu <CPU>`, `--one-shot`, `-- <ARGS>`. Host only; `--bin` required when >1 `[[bin]]` exists. |
@@ -63,13 +63,17 @@ sktest = { path = "../sktest" }
 
 [build-dependencies]
 cc = { path = "../cc" }
+
+[profile.release]
+mcpu = "znver3"                 # optional target CPU forwarded to skc (CLI --mcpu and SKC_MCPU override)
 ```
 
 - **Implicit targets**: `src/**/*.sk` -> internal `sklib` (also a root target unless `[lib].type` omits `"sklib"`, e.g. `type = ["cdylib"]` emits only `.so`/`.wasm` as a root artifact while keeping the internal `sklib` for same-package bins/tests and downstream dependents); `build.sk` -> host/dev build script; `tests/**/*.sk` -> `test`.
 - **Single-package**: no `[workspace]` multi-member table; `skargo` walks upward to find `Skargo.toml`.
-- **Hardcoded profiles** (no `[profile.*]` TOML section):
+- **Profiles** (optional `[profile.<name>]` table supports `mcpu`):
   - `dev` (default): `-O0 --no-inline --no-ipa`, using `skc`'s reactive incremental backend with per-unit `state.db`. When the root package has any `[[bin]]`, folds `tests/` + `SkipInternal.dispatch` into one merged binary copied to each bin and `test`.
   - `release` (`-r`/`--release`): `--release -O2`, using `skc`'s reactive incremental backend (with cross-unit ThinLTO + cache) and per-unit `state.db` for both `build` and `check`.
+  - `mcpu` precedence: `--mcpu <CPU>` (explicit `--mcpu ""` clears) > `SKC_MCPU` > `[profile.<name>].mcpu` > omitted (portable default).
 - **Environment & config**:
   - `SKC` overrides the `skc` executable; `skargo` defaults `SKIP_CAPACITY=64G` if unset.
   - `.skargoconfig` (JSON searched upward): `"format-on-check"`, `"auto-remove-state"`, `"repositories"`.

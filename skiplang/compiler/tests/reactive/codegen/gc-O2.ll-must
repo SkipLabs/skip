@@ -16,16 +16,26 @@ in sk.throwing: = 1 call void @SKIP_gc_set_exn_root\(
 in sk.throwing: = 1 call void @SKIP_throw\(
 in sk.writeBarrierRef: = 1 call void @SKIP_gc_write_barrier_inl\(
 in sk.writeBarrierScalar: = 0 @SKIP_gc_write_barrier
+in sk.writeBarrierYoung: = 0 @SKIP_gc_write_barrier
+in sk.writeBarrierAfterSafepoint: = 1 call void @SKIP_gc_write_barrier_inl\(
+in sk.writeBarrierBranchJoin: = 1 call void @SKIP_gc_write_barrier_inl\(
 # Uninitialized array allocation fast path + GC safety invariants:
 # - noscan mfillBy skips calloc even under --gc
 # - scan mfillBy with arbitrary closure keeps SKIP_gc_calloc_scan under --gc
-# - non-allocating concat/slice skip calloc even for scan arrays under --gc
+# - non-allocating concat/slice skip calloc and young write barriers even for scan arrays under --gc
 # - gapped element layouts keep calloc so padding bytes stay zeroed
 in sk.fillByNoscan: = 0 @SKIP_gc_calloc_noscan
 in sk.fillByNoscan: @SKIP_gc_alloc_noscan_inl\(
 in sk.fillByScan: @SKIP_gc_calloc_scan\(
 in sk.Array::concat<String, String>: = 0 @SKIP_gc_calloc_scan
 in sk.Array::concat<String, String>: @SKIP_gc_alloc_scan_inl\(
+in sk.Array::concat<String, String>: = 0 @SKIP_gc_write_barrier
+in sk.Array::concat<String, String>: @llvm\.memmove\.p0\.p0\.i64\(
 in sk.Array::slice<String>: = 0 @SKIP_gc_calloc_scan
 in sk.Array::slice<String>: @SKIP_gc_alloc_scan_inl\(
+in sk.Array::slice<String>: = 0 @SKIP_gc_write_barrier
+in sk.Array::slice<String>: @llvm\.memmove\.p0\.p0\.i64\(
+in sk.blitIntoOld: @llvm\.memmove\.p0\.p0\.i64\(
+in sk.blitIntoOld: @sk_gc_young_scan_blk
+in sk.blitIntoOld: @SKIP_gc_write_barrier_inl\(
 in sk.fillGapped: @SKIP_gc_calloc_noscan\(

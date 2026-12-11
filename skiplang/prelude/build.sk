@@ -92,7 +92,15 @@ fun main(): void {
       "runtime/posix.c",
     ];
     native_srcs.each(f -> print_string(`skargo:rerun-if-changed=${f}`));
-    cfg.files(native_srcs).define("SKIP64").compile("skip_runtime");
+    // Match skc's ELF localexec TLS model for non-PIC Linux executable builds
+    // so C/C++ runtime TLS accesses (gc_heap.c, obstack.c) use direct
+    // thread-pointer-relative loads instead of __tls_get_addr calls.
+    use_localexec_tls = !pic && target.contains("linux");
+    native_c_cfg = cfg.files(native_srcs).define("SKIP64");
+    if (use_localexec_tls) {
+      !native_c_cfg = native_c_cfg.flag("-ftls-model=local-exec")
+    };
+    native_c_cfg.compile("skip_runtime");
 
     native_cpp_srcs = Array[
       "runtime/runtime64_specific.cpp",
@@ -110,6 +118,9 @@ fun main(): void {
       .include("libbacktrace");
     if (is_release) {
       !cpp_cfg = cpp_cfg.define("SKIP_RELEASE")
+    };
+    if (use_localexec_tls) {
+      !cpp_cfg = cpp_cfg.flag("-ftls-model=local-exec")
     };
     cpp_cfg.compile("skip_runtime64");
     print_string("skargo:skc-preamble=preamble/preamble64.ll");

@@ -134,10 +134,19 @@ fun create_bctx(
   );
   unit_graph = build_unit_dependencies(roots, resolved_packages, ws.package);
   target_dir = ws.target_dir();
+  effective_mcpu = if (opts.build_config.mcpu_explicit) {
+    opts.build_config.mcpu
+  } else {
+    resolve_mcpu(
+      None(),
+      None(),
+      ws.package.manifest.profile_mcpu(opts.build_config.requested_profile),
+    )
+  };
   BuildContext{
     ws,
     gctx,
-    build_config => opts.build_config,
+    build_config => opts.build_config with {mcpu => effective_mcpu},
     roots,
     unit_graph,
     target_dir,

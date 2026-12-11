@@ -181,7 +181,7 @@ mutable native class .Array<+T>
     // Sort from a copy into the existing storage
     dest = this;
     src = static::unsafe_make_nozero(sz);
-    dest.unsafeMoveSlice(0, sz, src, 0);
+    Unsafe.array_blit(src, 0, dest, 0, sz);
     this.sortSplit(selector, compare, src, 0, sz, dest);
   }
 
@@ -271,11 +271,7 @@ mutable native class .Array<+T>
     } else {
       capacity = end - start;
       res = static::unsafe_make_nozero(capacity);
-      i = 0;
-      while (i < capacity) {
-        res.unsafe_set(i, this.unsafe_get(start + i));
-        !i = i + 1
-      };
+      Unsafe.array_blit(res, 0, this, start, capacity);
       unsafe_chill_trust_me(res)
     }
   }
@@ -377,11 +373,7 @@ mutable native class .Array<+T>
       Array[]
     } else {
       res = static::unsafe_make_nozero(sz);
-      i = 0;
-      while (i < sz) {
-        res.unsafe_set(i, this.unsafe_get(i));
-        !i = i + 1
-      };
+      Unsafe.array_blit(res, 0, this, 0, sz);
       unsafe_chill_trust_me(res)
     }
   }
@@ -462,11 +454,7 @@ mutable native class .Array<+T>
       Array[]
     } else {
       res = static::unsafe_make_nozero(num);
-      i = 0;
-      while (i < num) {
-        res.unsafe_set(i, this.unsafe_get(i));
-        !i = i + 1
-      };
+      Unsafe.array_blit(res, 0, this, 0, num);
       unsafe_chill_trust_me(res)
     }
   }
@@ -479,11 +467,7 @@ mutable native class .Array<+T>
     } else {
       len = sz - num;
       res = static::unsafe_make_nozero(len);
-      i = 0;
-      while (i < len) {
-        res.unsafe_set(i, this.unsafe_get(num + i));
-        !i = i + 1
-      };
+      Unsafe.array_blit(res, 0, this, num, len);
       unsafe_chill_trust_me(res)
     }
   }
@@ -529,16 +513,8 @@ mutable native class .Array<+T>
     } else {
       res = (static : Concrete<Array<T2>>)::unsafe_make_nozero(n + m);
       self: readonly Array<T2> = this;
-      i = 0;
-      while (i < n) {
-        res.unsafe_set(i, self.unsafe_get(i));
-        !i = i + 1
-      };
-      j = 0;
-      while (j < m) {
-        res.unsafe_set(n + j, other.unsafe_get(j));
-        !j = j + 1
-      };
+      Unsafe.array_blit(res, 0, self, 0, n);
+      Unsafe.array_blit(res, n, other, 0, m);
       unsafe_chill_trust_me(res)
     }
   }
@@ -547,11 +523,7 @@ mutable native class .Array<+T>
     n = this.size();
     res = (static : Concrete<Array<T2>>)::unsafe_make_nozero(n + 1);
     self: readonly Array<T2> = this;
-    i = 0;
-    while (i < n) {
-      res.unsafe_set(i, self.unsafe_get(i));
-      !i = i + 1
-    };
+    Unsafe.array_blit(res, 0, self, 0, n);
     res.unsafe_set(n, elt);
     unsafe_chill_trust_me(res)
   }
@@ -601,7 +573,7 @@ mutable native class .Array<+T>
       // is for the result, the other (src) is the temporary storage required by
       // merge sort
       src = static::unsafe_make_nozero(sz);
-      this.unsafeMoveSlice(0, sz, src, 0);
+      Unsafe.array_blit(src, 0, this, 0, sz);
       dest = src.clone();
       this.sortSplit(selector, compare, src, 0, sz, dest);
       unsafe_chill_trust_me(dest)
@@ -827,29 +799,8 @@ mutable native class .Array<+T>
     dest: mutable .Array<U>,
     destStart: Int,
   ): void {
-    shift = destStart - srcStart;
-    count = srcEnd - srcStart;
-    if (shift > 0) {
-      // Shifting right: start from the right and pull from the left
-      srcBase = srcEnd - 1;
-      destBase = srcBase + shift;
-      offset = 0;
-      while (offset < count) {
-        v = this.unsafe_get(srcBase - offset);
-        dest.unsafe_set(destBase - offset, v);
-        !offset = offset + 1
-      }
-    } else {
-      // Shifting left: start from the left and pull from the right
-      // Note that items must be shifted even when shift == 0 because
-      // src/dest may be different vectors.
-      offset = 0;
-      while (offset < count) {
-        v = this.unsafe_get(srcStart + offset);
-        dest.unsafe_set(destStart + offset, v);
-        !offset = offset + 1
-      }
-    }
+    self: readonly .Array<U> = this;
+    Unsafe.array_blit(dest, destStart, self, srcStart, srcEnd - srcStart)
   }
 }
 

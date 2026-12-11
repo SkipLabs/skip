@@ -520,6 +520,75 @@ fun coalescedPieceSize(rawBytes: Int, localGC: Bool): Int {
   if (localGC) max(24, L.roundUp(rawBytes, 8)) else rawBytes
 }
 
+// Group 8-byte-aligned coalesced sub-object byte offsets (`> 0`) into 512-byte
+// (64-granule) windows for batched `alloc_bits` updates. Each entry is
+// `(windowByteOffset, relGranuleMask, pieceCount, firstByteOffset)`.
+fun coalescedAllocBitWindows(offsets: Array<Int>): Array<(Int, Int, Int, Int)> {
+  windows = mutable Vector<(Int, Int, Int, Int)>[];
+  for (off in offsets) {
+    win = (off / 512) * 512;
+    bit = (off - win) / 8;
+    maskBit = 1.shl(bit);
+    if (!windows.isEmpty() && windows[windows.size() - 1].i0 == win) {
+      prev = windows[windows.size() - 1];
+      windows.set(
+        windows.size() - 1,
+        (prev.i0, prev.i1.or(maskBit), prev.i2 + 1, prev.i3),
+      )
+    } else {
+      windows.push((win, maskBit, 1, off))
+    }
+  };
+  windows.toArray()
+}
+
+// Pure, non-trapping scalar intrinsics safe to include in coalesced TypeSwitch
+// arm keys (no division/remainder, no memory/GC effects, no calls).
+const kPureTypeSwitchIntrinsics: SSet = SSet[
+  "Bool::!",
+  "Bool::==",
+  "Bool::!=",
+  "Bool::<",
+  "Bool::<=",
+  "Bool::>",
+  "Bool::>=",
+  "Float::==",
+  "Float::!=",
+  "Float::<",
+  "Float::<=",
+  "Float::>",
+  "Float::>=",
+  "Float::+",
+  "Float::-",
+  "Float::*",
+  "Float::/",
+  "Float::toBits",
+  "Float::toInt",
+  "Float::negate",
+  "Int::eqImpl",
+  "Int::neImpl",
+  "Int::ltImpl",
+  "Int::leImpl",
+  "Int::gtImpl",
+  "Int::geImpl",
+  "Int::uleImpl",
+  "Int::ultImpl",
+  "Int::ugeImpl",
+  "Int::ugtImpl",
+  "Int::plusImpl",
+  "Int::minusImpl",
+  "Int::timesImpl",
+  "Int::andImpl",
+  "Int::orImpl",
+  "Int::xorImpl",
+  "Int::shlImpl",
+  "Int::shrImpl",
+  "Int::ushrImpl",
+  "Int::clzImpl",
+  "Int::ctzImpl",
+  "Int::popcountImpl",
+];
+
 mutable class FunEmitter(
   context: mutable SKStore.Context,
   f: IR.Function,
@@ -600,6 +669,10 @@ mutable class FunEmitter(
   // allocation's value id to its combined chunk size, and each subsequent
   // allocation in the batch to (chunkBaseReg, byteOffset).
   allocChunkSize: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
+  allocChunkOffsets: mutable UnorderedMap<
+    Int,
+    Array<Int>,
+  > = mutable UnorderedMap[],
   allocChunkPiece: mutable UnorderedMap<
     Int,
     (Int, Int),
@@ -610,6 +683,12 @@ mutable class FunEmitter(
   // and tracks the arm + single-predecessor relay blocks omitted as dead.
   typeSwitchRedirect: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
   typeSwitchSkipped: mutable UnorderedSet<Int> = mutable UnorderedSet[],
+  // (blockId, instrIdx) sites where the mutated target object/array is
+  // provably freshly allocated in the young generation with no intervening GC
+  // safepoint, allowing generational write-barrier elision under `--gc`.
+  youngWrites: mutable UnorderedSet<(Int, Int)> = mutable UnorderedSet[],
+  mutable curBlockId: Int = -1,
+  mutable curInstrIdx: Int = -1,
   constStrings: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
   constInts: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
   scopes: mutable Map<String, Int> = mutable Map[],
@@ -955,12 +1034,17 @@ mutable class FunEmitter(
     chunkHasRefs = false;
     size = 0;
     count = 0;
+    offsets = mutable Vector<Int>[];
     flush = () -> {
       if (chunk >= 0) {
-        if (count > 1) this.allocChunkSize.set(chunk, size);
+        if (count > 1) {
+          this.allocChunkSize.set(chunk, size);
+          this.allocChunkOffsets.set(chunk, offsets.toArray())
+        };
         !chunk = -1;
         !size = 0;
-        !count = 0
+        !count = 0;
+        offsets.clear()
       }
     };
     addPiece = (id: Int, rawBytes: Int, hasRefs: Bool) -> {
@@ -982,7 +1066,8 @@ mutable class FunEmitter(
           !chunk = id;
           !chunkHasRefs = hasRefs
         } else {
-          this.allocChunkPiece.set(id, (chunk, size))
+          this.allocChunkPiece.set(id, (chunk, size));
+          offsets.push(size)
         };
         !size = size + n;
         !count = count + 1
@@ -1070,15 +1155,7 @@ mutable class FunEmitter(
       base = this.allocChunkReg[chunkId];
       this.line(
         `${mem} = getelementptr inbounds i8, ptr ${base}, i64 ${offset}`,
-      );
-      if (this.localGC && !this.isWasm) {
-        setBitFn = if (hasRefs) {
-          "@SKIP_gc_set_alloc_bit_scan_inl"
-        } else {
-          "@SKIP_gc_set_alloc_bit_noscan_inl"
-        };
-        this.line(`call void ${setBitFn}(ptr ${mem})`)
-      }
+      )
     | None() ->
       total = this.allocChunkSize.maybeGet(valueId).default(bytes);
       allocFn = if (this.localGC) {
@@ -1092,7 +1169,46 @@ mutable class FunEmitter(
       };
       this.line(`${mem} = call ptr ${allocFn}(${this.ptrIntTy()} ${total})`);
       if (this.allocChunkSize.containsKey(valueId)) {
-        this.allocChunkReg.set(valueId, mem)
+        this.allocChunkReg.set(valueId, mem);
+        if (this.localGC && !this.isWasm) {
+          this.allocChunkOffsets.maybeGet(valueId).each(offs -> {
+            singleFn = if (hasRefs) {
+              "@SKIP_gc_set_alloc_bit_scan_inl"
+            } else {
+              "@SKIP_gc_set_alloc_bit_noscan_inl"
+            };
+            maskFn = if (hasRefs) {
+              "@SKIP_gc_set_alloc_bits_mask_scan_inl"
+            } else {
+              "@SKIP_gc_set_alloc_bits_mask_noscan_inl"
+            };
+            for ((
+              winOff,
+              mask,
+              pieceCount,
+              firstOff,
+            ) in coalescedAllocBitWindows(offs)) {
+              if (pieceCount == 1) {
+                p = this.fresh();
+                this.line(
+                  `${p} = getelementptr inbounds i8, ptr ${mem}, i64 ${firstOff}`,
+                );
+                this.line(`call void ${singleFn}(ptr ${p})`)
+              } else {
+                winBase = if (winOff == 0) {
+                  mem
+                } else {
+                  wb = this.fresh();
+                  this.line(
+                    `${wb} = getelementptr inbounds i8, ptr ${mem}, i64 ${winOff}`,
+                  );
+                  wb
+                };
+                this.line(`call void ${maskFn}(ptr ${winBase}, i64 ${mask})`)
+              }
+            }
+          })
+        }
       }
     }
   }
@@ -1107,8 +1223,13 @@ mutable class FunEmitter(
     if (this.optLevel == 0 || this.debugInfo || this.f.blocks.isEmpty()) {
       return void
     };
-    hasTypeSwitch = this.f.blocks.any(b -> b.terminator is IR.TypeSwitch _);
-    if (!hasTypeSwitch) return void;
+    hasMultiArmTypeSwitch = this.f.blocks.any(b ->
+      b.terminator match {
+      | IR.TypeSwitch(_, _, _, targets) -> targets.size() > 2
+      | _ -> false
+      }
+    );
+    if (!hasMultiArmTypeSwitch) return void;
     byId = mutable UnorderedMap<Int, IR.Block>[];
     predBlocks = mutable UnorderedMap<Int, mutable UnorderedSet<Int>>[];
     irTypes = mutable UnorderedMap<Int, IR.Ty>[];
@@ -1124,6 +1245,16 @@ mutable class FunEmitter(
       for (instr in b.instrs) {
         instr match {
         | IR.NewObject(r, _, _, true) -> localObjs.insert(r.id)
+        | IR.GcCollect(_, _, stackObjects, _, _) ->
+          // ReactiveVerify.usedValues(GcCollect) omits stackObjects; record
+          // them so a stack box scanned outside an arm chain is never treated
+          // as arm-private.
+          for (so in stackObjects) {
+            useBlocks
+              .getOrAdd(so.id, () -> mutable UnorderedSet[])
+              .insert(b.id.id);
+            nonFieldUseValues.insert(so.id)
+          }
         | _ -> void
         };
         for ((v, ty) in ReactiveGC.definitions(instr)) {
@@ -1178,13 +1309,14 @@ mutable class FunEmitter(
           ) {
             continue
           };
-          // Follow a short chain of single-predecessor Jump relay blocks
-          // (pattern-binding Ref relays lowered from `match` arms).
+          // Follow a bounded chain of single-predecessor Jump relay blocks
+          // (pattern-binding Ref relays and inlined scalar-op chains lowered
+          // from `match` arms).
           chain = mutable Vector<IR.Block>[];
           chainIds = mutable UnorderedSet<Int>[];
           curId = t.id;
           prevId = sw.id.id;
-          while (chain.size() < 4) {
+          while (chain.size() < 24) {
             byId.maybeGet(curId) match {
             | None() -> break void
             | Some(cb) ->
@@ -1291,6 +1423,36 @@ mutable class FunEmitter(
         | IR.Freeze(r, _, x) ->
           sym.set(r.id, resolve(x))
         | IR.Const(r, c) -> sym.set(r.id, "$K:" + constKey(c))
+        | IR.NewObject(r, ty, args, true) ->
+          if (!isPrivateBox(r.id)) return None();
+          l = this.layout(ty.cls);
+          for ((fi, s) in l.slots.items()) {
+            localBoxState.set(`${r.id}:${s.path}`, resolve(args[fi]))
+          }
+        | IR.NewObject(r, ty, _, false) ->
+          l = this.layout(ty.cls);
+          if (!l.slots.isEmpty()) return None();
+          sym.set(r.id, `$STATIC(${l.cls.value})`)
+        | IR.ZeroExtend(r, ty, x) ->
+          sym.set(r.id, `$ZEXT(${llvmType(ty)},${resolve(x)})`)
+        | IR.Reinterpret(r, ty, x) ->
+          sym.set(r.id, `$REINT(${llvmType(ty)},${resolve(x)})`)
+        | IR.IntNe(r, lhs, rhs) ->
+          sym.set(r.id, `$INTNE(${resolve(lhs)},${resolve(rhs)})`)
+        | IR.Call(results, IR.Direct(f), args, _) ->
+          if (
+            results.size() == 1 &&
+            this.signature(f).kind == SIntrinsic() &&
+            kPureTypeSwitchIntrinsics.contains(f.name)
+          ) {
+            argExprs = args.map(resolve).join(",");
+            sym.set(
+              results[0].i0.id,
+              `$OP(${f.name},${llvmType(results[0].i1)},${argExprs})`,
+            )
+          } else {
+            return None()
+          }
         | IR.GetField(r, ty, obj, field) ->
           if (isPrivateBox(obj.id)) {
             localBoxState.maybeGet(`${obj.id}:${field}`) match {
@@ -1352,6 +1514,386 @@ mutable class FunEmitter(
     | _ -> return None()
     };
     Some(ops.toArray().join("|"))
+  }
+
+  // Forward must-dataflow analysis under `--gc` finding `(blockId, instrIdx)`
+  // write sites (`SetField`, `Unsafe.array_set`, `Array::unsafe_set`,
+  // `Unsafe.array_blit`) whose target object/array is guaranteed to be freshly
+  // allocated in the young generation with no intervening GC safepoint.
+  // Any potential allocation, call, `Invoke`, or `GcCollect` conservatively
+  // clears all previously tracked young values so an object that may have been
+  // promoted to OLD never skips its generational write barrier.
+  mutable fun planYoungWrites(): void {
+    if (!this.localGC || this.optLevel == 0 || this.f.blocks.isEmpty()) {
+      return void
+    };
+    // Fast early exit: most functions either never allocate on the heap or
+    // never perform a non-stack SetField / array element write. Skip building
+    // CFG maps and dataflow sets when no write barrier can possibly be elided.
+    hasHeapAlloc = false;
+    hasArrayWrite = false;
+    hasAnySetField = false;
+    for (b in this.f.blocks) {
+      for (instr in b.instrs) {
+        instr match {
+        | IR.NewObject(_, ty, _, false) ->
+          if (!this.layout(ty.cls).slots.isEmpty()) !hasHeapAlloc = true
+        | IR.NewArray(_, _, _, count) -> if (count > 0) !hasHeapAlloc = true
+        | IR.SetField _ -> !hasAnySetField = true
+        | IR.Call(_, IR.Direct(f), _, _) ->
+          f.name match {
+          | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make"
+          | "Unsafe.array_make_uninit"
+          | "Array::.ConcreteMetaImpl::unsafe_make_nozero" ->
+            !hasHeapAlloc = true
+          | "Unsafe.array_set" | "Array::unsafe_set" | "Unsafe.array_blit" ->
+            !hasArrayWrite = true
+          | _ -> void
+          }
+        | _ -> void
+        }
+      }
+    };
+    if (!hasHeapAlloc || (!hasArrayWrite && !hasAnySetField)) {
+      return void
+    };
+
+    // Track unescaped stack-allocated boxes (e.g. local Ref boxes) so a young
+    // array/object stored in a local variable remains known-young across a
+    // non-allocating fill loop, and bail out early if every SetField targets a
+    // stack box (no heap writes exist).
+    stackBoxes = mutable UnorderedSet<Int>[];
+    for (b in this.f.blocks) {
+      for (instr in b.instrs) {
+        instr match {
+        | IR.NewObject(r, _, _, true) -> stackBoxes.insert(r.id)
+        | _ -> void
+        }
+      }
+    };
+    if (!hasArrayWrite) {
+      hasHeapSetField = false;
+      for (b in this.f.blocks) {
+        for (instr in b.instrs) {
+          instr match {
+          | IR.SetField(obj, _, _) if (!stackBoxes.contains(obj.id)) ->
+            !hasHeapSetField = true;
+            break void
+          | _ -> void
+          }
+        };
+        if (hasHeapSetField) break void
+      };
+      if (!hasHeapSetField) return void
+    };
+
+    byId = mutable UnorderedMap<Int, IR.Block>[];
+    for (b in this.f.blocks) byId.set(b.id.id, b);
+    entryId = this.f.blocks[0].id.id;
+
+    // Collect reachable blocks in Reverse Postorder (RPO) so acyclic CFGs
+    // (including long chains of sequential if/else diamonds) converge in a
+    // single forward pass rather than O(diamonds) iterations.
+    reachable = mutable UnorderedSet<Int>[];
+    postorder = mutable Vector<IR.Block>[];
+    dfs = mutable Vector<(Int, Bool)>[(entryId, false)];
+    while (!dfs.isEmpty()) {
+      (bid, expanded) = dfs.pop();
+      if (expanded) {
+        byId.maybeGet(bid).each(b -> postorder.push(b))
+      } else if (reachable.maybeInsert(bid)) {
+        dfs.push((bid, true));
+        byId.maybeGet(bid).each(b -> {
+          ts = ReactiveVerify.targets(b.terminator);
+          i = ts.size() - 1;
+          while (i >= 0) {
+            tid = ts[i].id;
+            if (!reachable.contains(tid)) dfs.push((tid, false));
+            !i = i - 1
+          }
+        })
+      }
+    };
+    postorder.reverse();
+    order = postorder;
+    preds = mutable UnorderedMap<Int, mutable Vector<Int>>[];
+    for (b in order) {
+      for (t in ReactiveVerify.targets(b.terminator)) {
+        if (reachable.contains(t.id)) {
+          preds.getOrAdd(t.id, () -> mutable Vector[]).push(b.id.id)
+        }
+      }
+    };
+
+    // Track non-field uses of stack boxes and statically zero integer
+    // constants so `array_make(0)` (which aliases a static empty array) is
+    // never marked young.
+    nonFieldUses = mutable UnorderedSet<Int>[];
+    zeroIntVals = mutable UnorderedSet<Int>[];
+    for (b in order) {
+      for (instr in b.instrs) {
+        instr match {
+        | IR.Const(r, IR.CInt(_, 0)) -> zeroIntVals.insert(r.id)
+        | _ -> void
+        };
+        if (!(instr is IR.DebugValue _)) {
+          instr match {
+          | IR.GetField(_, _, _, _) -> void
+          | IR.SetField(_, _, val) -> nonFieldUses.insert(val.id)
+          | _ ->
+            for (v in ReactiveVerify.usedValues(instr)) {
+              nonFieldUses.insert(v.id)
+            }
+          }
+        }
+      };
+      for (v in ReactiveVerify.terminatorValues(b.terminator)) {
+        nonFieldUses.insert(v.id)
+      }
+    };
+    isPrivateStackBox = (id: Int) ->
+      stackBoxes.contains(id) && !nonFieldUses.contains(id);
+
+    // State per block: (youngVals, youngBoxFields, youngSlots).
+    outVals = mutable UnorderedMap<Int, UnorderedSet<Int>>[];
+    outBox = mutable UnorderedMap<Int, UnorderedSet<(Int, String)>>[];
+    outSlots = mutable UnorderedMap<Int, UnorderedSet<Int>>[];
+    emptyInt = UnorderedSet<Int>[];
+    emptyBox = UnorderedSet<(Int, String)>[];
+
+    transfer = (
+      b: IR.Block,
+      inV: UnorderedSet<Int>,
+      inB: UnorderedSet<(Int, String)>,
+      inS: UnorderedSet<Int>,
+      record: Bool,
+    ) -> {
+      yVals = inV.clone();
+      yBox = inB.clone();
+      ySlots = inS.clone();
+      killAll = () -> {
+        if (!yVals.isEmpty()) yVals.clear();
+        if (!yBox.isEmpty()) yBox.clear();
+        if (!ySlots.isEmpty()) ySlots.clear()
+      };
+      for ((idx, instr) in b.instrs.items()) {
+        instr match {
+        | IR.Const _
+        | IR.ZeroExtend _
+        | IR.Reinterpret _
+        | IR.IntNe _
+        | IR.DebugValue _
+        | IR.GcNote _ ->
+          void
+        | IR.Cast(r, _, x)
+        | IR.Freeze(r, _, x) ->
+          if (yVals.contains(x.id)) {
+            yVals.insert(r.id)
+          } else if (!yVals.isEmpty()) {
+            _ = yVals.maybeRemove(r.id)
+          }
+        | IR.Spill(slot, val) ->
+          if (yVals.contains(val.id)) {
+            ySlots.insert(slot)
+          } else if (!ySlots.isEmpty()) {
+            _ = ySlots.maybeRemove(slot)
+          }
+        | IR.Reload(r, _, slot) ->
+          if (ySlots.contains(slot)) {
+            yVals.insert(r.id)
+          } else if (!yVals.isEmpty()) {
+            _ = yVals.maybeRemove(r.id)
+          }
+        | IR.GetField(r, _, obj, field) ->
+          if (
+            !yBox.isEmpty() &&
+            isPrivateStackBox(obj.id) &&
+            yBox.contains((obj.id, field))
+          ) {
+            yVals.insert(r.id)
+          } else if (!yVals.isEmpty()) {
+            _ = yVals.maybeRemove(r.id)
+          }
+        | IR.SetField(obj, field, val) ->
+          if (record && yVals.contains(obj.id)) {
+            this.youngWrites.insert((b.id.id, idx))
+          };
+          if (isPrivateStackBox(obj.id)) {
+            if (yVals.contains(val.id)) {
+              yBox.insert((obj.id, field))
+            } else if (!yBox.isEmpty()) {
+              _ = yBox.maybeRemove((obj.id, field))
+            }
+          }
+        | IR.NewObject(r, ty, args, true) ->
+          if (
+            isPrivateStackBox(r.id) &&
+            (!yVals.isEmpty() || !yBox.isEmpty())
+          ) {
+            l = this.layout(ty.cls);
+            for ((fi, s) in l.slots.items()) {
+              if (fi < args.size() && yVals.contains(args[fi].id)) {
+                yBox.insert((r.id, s.path))
+              } else if (!yBox.isEmpty()) {
+                _ = yBox.maybeRemove((r.id, s.path))
+              }
+            }
+          }
+        | IR.NewObject(r, ty, _, false) ->
+          l = this.layout(ty.cls);
+          if (!l.slots.isEmpty()) {
+            if (!this.allocChunkPiece.containsKey(r.id)) killAll();
+            yVals.insert(r.id)
+          }
+        | IR.NewArray(r, _, _, count) ->
+          if (count > 0) {
+            if (!this.allocChunkPiece.containsKey(r.id)) killAll();
+            yVals.insert(r.id)
+          }
+        | IR.GetConst(_, _, name, _) ->
+          if (
+            this.constValues.maybeGet(this.context, SKStore.SID(name)).isNone()
+          ) {
+            killAll()
+          }
+        | IR.Call(results, IR.Direct(f), args, _) ->
+          if (this.signature(f).kind == SIntrinsic()) {
+            f.name match {
+            | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make"
+            | "Unsafe.array_make_uninit"
+            | "Array::.ConcreteMetaImpl::unsafe_make_nozero" ->
+              sizeArg = args[args.size() - 1];
+              if (!zeroIntVals.contains(sizeArg.id)) {
+                killAll();
+                if (!results.isEmpty()) yVals.insert(results[0].i0.id)
+              } else if (!results.isEmpty() && !yVals.isEmpty()) {
+                _ = yVals.maybeRemove(results[0].i0.id)
+              }
+            | "Unsafe.array_set" | "Array::unsafe_set" | "Unsafe.array_blit" ->
+              if (record && !args.isEmpty() && yVals.contains(args[0].id)) {
+                this.youngWrites.insert((b.id.id, idx))
+              }
+            | _ if (
+              !ReactiveAlloc.kAllocatingIntrinsics.contains(f.name) &&
+              f.name != "localGC" &&
+              f.name != "intern"
+            ) ->
+              void
+            | _ -> killAll()
+            }
+          } else {
+            killAll()
+          }
+        | _ -> killAll()
+        }
+      };
+      b.terminator match {
+      | IR.Invoke _ -> killAll()
+      | _ -> void
+      };
+      (
+        if (yVals.isEmpty()) emptyInt else yVals.chill(),
+        if (yBox.isEmpty()) emptyBox else yBox.chill(),
+        if (ySlots.isEmpty()) emptyInt else ySlots.chill(),
+      )
+    };
+
+    intersectInt = (a: UnorderedSet<Int>, b: UnorderedSet<Int>) -> {
+      if (a.isEmpty() || b.isEmpty()) return emptyInt;
+      (small, big) = if (a.size() <= b.size()) (a, b) else (b, a);
+      out = mutable UnorderedSet<Int>[];
+      for (x in small) if (big.contains(x)) out.insert(x);
+      if (out.isEmpty()) emptyInt else out.chill()
+    };
+    intersectBox = (
+      a: UnorderedSet<(Int, String)>,
+      b: UnorderedSet<(Int, String)>,
+    ) -> {
+      if (a.isEmpty() || b.isEmpty()) return emptyBox;
+      (small, big) = if (a.size() <= b.size()) (a, b) else (b, a);
+      out = mutable UnorderedSet<(Int, String)>[];
+      for (x in small) if (big.contains(x)) out.insert(x);
+      if (out.isEmpty()) emptyBox else out.chill()
+    };
+    eqInt = (a: UnorderedSet<Int>, b: UnorderedSet<Int>) ->
+      a.size() == b.size() && (a.isEmpty() || a.all(x -> b.contains(x)));
+    eqBox = (a: UnorderedSet<(Int, String)>, b: UnorderedSet<(Int, String)>) ->
+      a.size() == b.size() && (a.isEmpty() || a.all(x -> b.contains(x)));
+
+    computeIn = (bid: Int) -> {
+      if (bid == entryId) {
+        return (emptyInt, emptyBox, emptyInt)
+      };
+      ps = preds.maybeGet(bid) match {
+      | Some(v) -> v
+      | None() -> return (emptyInt, emptyBox, emptyInt)
+      };
+      inV: ?UnorderedSet<Int> = None();
+      inB: ?UnorderedSet<(Int, String)> = None();
+      inS: ?UnorderedSet<Int> = None();
+      for (pid in ps) {
+        outVals.maybeGet(pid) match {
+        | None() -> void
+        | Some(pv) ->
+          pb = outBox[pid];
+          psl = outSlots[pid];
+          if (pv.isEmpty() && pb.isEmpty() && psl.isEmpty()) {
+            return (emptyInt, emptyBox, emptyInt)
+          };
+          !inV = Some(
+            inV match {
+            | None() -> pv
+            | Some(cur) -> intersectInt(cur, pv)
+            },
+          );
+          !inB = Some(
+            inB match {
+            | None() -> pb
+            | Some(cur) -> intersectBox(cur, pb)
+            },
+          );
+          !inS = Some(
+            inS match {
+            | None() -> psl
+            | Some(cur) -> intersectInt(cur, psl)
+            },
+          )
+        }
+      };
+      (inV.default(emptyInt), inB.default(emptyBox), inS.default(emptyInt))
+    };
+
+    changed = true;
+    iter = 0;
+    while (changed && iter < 32) {
+      !changed = false;
+      !iter = iter + 1;
+      for (b in order) {
+        (inV, inB, inS) = computeIn(b.id.id);
+        (nv, nb, ns) = transfer(b, inV, inB, inS, false);
+        prevChanged = outVals.maybeGet(b.id.id) match {
+        | None() -> true
+        | Some(ov) ->
+          !eqInt(ov, nv) ||
+            !eqBox(outBox[b.id.id], nb) ||
+            !eqInt(outSlots[b.id.id], ns)
+        };
+        if (prevChanged) {
+          outVals.set(b.id.id, nv);
+          outBox.set(b.id.id, nb);
+          outSlots.set(b.id.id, ns);
+          !changed = true
+        }
+      }
+    };
+
+    // Only record elidable sites if the fixpoint converged.
+    if (!changed) {
+      for (b in order) {
+        (inV, inB, inS) = computeIn(b.id.id);
+        _ = transfer(b, inV, inB, inS, true)
+      }
+    }
   }
 
   mutable fun abort(why: String): void {
@@ -2504,6 +3046,7 @@ mutable class FunEmitter(
         if (
           this.localGC &&
           s.scalar is IR.SGCPointer() &&
+          !this.youngWrites.contains((this.curBlockId, this.curInstrIdx)) &&
           v != "null" &&
           !v.startsWith("@") &&
           !v.startsWith("inttoptr")
@@ -2512,6 +3055,94 @@ mutable class FunEmitter(
             `call void @SKIP_gc_write_barrier_inl(ptr ${a(0)}, ptr ${v})`,
           )
         }
+      }
+    | "Unsafe.array_blit" ->
+      l = this.layout(this.irTy(args[0]).cls);
+      srcLayout = this.layout(this.irTy(args[2]).cls);
+      invariant(
+        l.byteSize == srcLayout.byteSize && l.hasRefs() == srcLayout.hasRefs(),
+        `Unsafe.array_blit layout mismatch: ${l.cls} (${
+          l.byteSize
+        }B, refs=${l.hasRefs()}) vs ${srcLayout.cls} (${
+          srcLayout.byteSize
+        }B, refs=${srcLayout.hasRefs()})`,
+      );
+      if (!l.slots.isEmpty()) {
+        dst = a(0);
+        dstOff = a(1);
+        src = a(2);
+        srcOff = a(3);
+        count = a(4);
+        isYoungDst = this.youngWrites.contains(
+          (this.curBlockId, this.curInstrIdx),
+        );
+        goLabel = this.freshLabel("blit.go");
+        doneLabel = this.freshLabel("blit.done");
+        pos = this.fresh();
+        this.line(`${pos} = icmp sgt i64 ${count}, 0`);
+        this.line(`br i1 ${pos}, label %${goLabel}, label %${doneLabel}`);
+        this.label(goLabel);
+        dstPtr = this.element(l, dst, dstOff);
+        srcPtr = this.element(l, src, srcOff);
+        bytes = this.fresh();
+        this.line(`${bytes} = mul i64 ${count}, ${l.byteSize}`);
+        this.decls.set(
+          "llvm.memmove.p0.p0.i64",
+          "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)",
+        );
+        this.line(
+          `call void @llvm.memmove.p0.p0.i64(ptr ${dstPtr}, ptr ${srcPtr}, i64 ${bytes}, i1 false)`,
+        );
+        if (this.localGC && l.hasRefs() && !isYoungDst) {
+          wbHdr = this.freshLabel("blit.wb");
+          wbBody = this.freshLabel("blit.wb.body");
+          idx = this.fresh();
+          nextIdx = this.fresh();
+          cond = this.fresh();
+          if (!this.isWasm) {
+            // Hoist the active-young-block fast check (matching
+            // SKIP_gc_write_barrier_inl) out of the per-element loop so
+            // dynamically young parameter arrays (e.g. Vector::resize /
+            // Array::unsafeMoveSlice) skip the O(N) barrier loop in O(1).
+            oi = this.fresh();
+            base = this.fresh();
+            yblk = this.fresh();
+            ynz = this.fresh();
+            eq = this.fresh();
+            isY = this.fresh();
+            this.line(`${oi} = ptrtoint ptr ${dst} to i64`);
+            this.line(`${base} = and i64 ${oi}, -65536`);
+            this.line(`${yblk} = load i64, ptr @sk_gc_young_scan_blk, align 8`);
+            this.line(`${ynz} = icmp ne i64 ${yblk}, 0`);
+            this.line(`${eq} = icmp eq i64 ${base}, ${yblk}`);
+            this.line(`${isY} = and i1 ${ynz}, ${eq}`);
+            this.line(`br i1 ${isY}, label %${doneLabel}, label %${wbHdr}`)
+          } else {
+            this.line(`br label %${wbHdr}`)
+          };
+          this.label(wbHdr);
+          this.line(
+            `${idx} = phi i64 [ 0, %${goLabel} ], [ ${nextIdx}, %${wbBody} ]`,
+          );
+          this.line(`${cond} = icmp slt i64 ${idx}, ${count}`);
+          this.line(`br i1 ${cond}, label %${wbBody}, label %${doneLabel}`);
+          this.label(wbBody);
+          elemPtr = this.element(l, dstPtr, idx);
+          for (s in l.slots) {
+            if (s.scalar is IR.SGCPointer()) {
+              v = this.fresh();
+              this.load(v, "ptr", elemPtr, s.offset);
+              this.line(
+                `call void @SKIP_gc_write_barrier_inl(ptr ${dst}, ptr ${v})`,
+              )
+            }
+          };
+          this.line(`${nextIdx} = add nuw nsw i64 ${idx}, 1`);
+          this.line(`br label %${wbHdr}`)
+        } else {
+          this.line(`br label %${doneLabel}`)
+        };
+        this.label(doneLabel)
       }
     | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make"
     | "Unsafe.array_make_uninit"
@@ -2783,6 +3414,7 @@ mutable class FunEmitter(
         s.scalar is IR.SGCPointer() &&
         !this.stackBoxes.containsKey(obj.id) &&
         !this.stackAllocated.contains(obj.id) &&
+        !this.youngWrites.contains((this.curBlockId, this.curInstrIdx)) &&
         v != "null" &&
         !v.startsWith("@") &&
         !v.startsWith("inttoptr")
@@ -3526,6 +4158,7 @@ mutable class FunEmitter(
         }
       };
       this.planAllocCoalescing();
+      this.planYoungWrites();
       this.planTypeSwitchCoalescing();
       liveBlocks: ?UnorderedSet<Int> = None();
       if (hasTco) {
@@ -3595,6 +4228,8 @@ mutable class FunEmitter(
         this.label("b" + b.id.id);
         tcoJumped = false;
         for ((i, instr) in b.instrs.items()) {
+          this.!curBlockId = b.id.id;
+          this.!curInstrIdx = i;
           this.!instrPos = b.positions[i];
           this.!instrScope = b.scopes[i];
           this.!loc = this.location(b.positions[i], b.scopes[i]);

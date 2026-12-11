@@ -146,6 +146,18 @@ fun tsPos(n: TsNode): Int {
   }
 }
 
+// Pure scalar arithmetic inside TypeSwitch arms also coalesces by field offset.
+@no_inline
+fun tsPosPlus(n: TsNode): Int {
+  n match {
+  | TsA(p, _) -> p + 1
+  | TsB(p, _) -> p + 1
+  | TsC(p, _) -> p + 1
+  | TsD(_, p) -> p + 1
+  | TsE(p, _) -> p + 1
+  }
+}
+
 // Distinct delimiter-containing string constants must never collide when
 // coalescing TypeSwitch arms, while identical string constants may share an arm.
 @no_inline
@@ -242,6 +254,11 @@ fun main(): void {
     `${tsPos(TsA(11, 1))} ${tsPos(TsB(22, "b"))} ${tsPos(
       TsC(33, true),
     )} ${tsPos(TsD(0, 44))} ${tsPos(TsE(55, 1.5))}\n`,
+  );
+  print_raw(
+    `${tsPosPlus(TsA(11, 1))} ${tsPosPlus(TsB(22, "b"))} ${tsPosPlus(
+      TsC(33, true),
+    )} ${tsPosPlus(TsD(0, 44))} ${tsPosPlus(TsE(55, 1.5))}\n`,
   );
   print_raw(
     `${tsDelim(TsA(1, 1))} ${tsDelim(TsB(1, "b"))} ${tsDelim(

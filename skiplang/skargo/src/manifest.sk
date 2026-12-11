@@ -119,6 +119,16 @@ class TomlBinary(name: String, main: String) uses Equality {
   }
 }
 
+class TomlProfile{mcpu: ?String = None()} uses Equality {
+  static fun fromTOML(toml: TOML.Table): TomlProfile {
+    mcpu = toml.maybeGetString("mcpu").flatMap(s -> {
+      trimmed = s.trim();
+      if (trimmed.isEmpty()) None() else Some(trimmed)
+    });
+    TomlProfile{mcpu}
+  }
+}
+
 class TomlManifest{
   name: String,
   version: String,
@@ -129,6 +139,7 @@ class TomlManifest{
   build_dependencies: Map<String, TomlDependency>,
   bin: Array<TomlBinary>,
   lib: TomlLibrary,
+  profiles: Map<String, TomlProfile> = Map[],
 } {
   static fun read(path: String): TomlManifest {
     basePath = Path.dirname(path);
@@ -171,6 +182,12 @@ class TomlManifest{
     | None() -> Array[]
     };
 
+    profiles = toml.maybeGetTable("profile") match {
+    | Some(TOML.Table(t)) ->
+      t.map((_, v) -> TomlProfile::fromTOML(v.expectTable()))
+    | None() -> Map[]
+    };
+
     TomlManifest{
       name,
       version,
@@ -181,6 +198,7 @@ class TomlManifest{
       build_dependencies,
       lib,
       bin,
+      profiles,
     }
   }
 }
@@ -190,6 +208,7 @@ class Manifest(
   dependencies: Array<Dependency>,
   targets: Array<Target>,
   lib_types: Array<LibraryType>,
+  profiles: Map<String, TomlProfile> = Map[],
 ) {
   static fun read(path: String): Manifest {
     static::fromTomlManifest(TomlManifest::read(path), path)
@@ -220,7 +239,17 @@ class Manifest(
     );
     targets = manifest_targets(manifest, package_root);
 
-    Manifest(package_id, dependencies, targets, manifest.lib.type)
+    Manifest(
+      package_id,
+      dependencies,
+      targets,
+      manifest.lib.type,
+      manifest.profiles,
+    )
+  }
+
+  fun profile_mcpu(profile: String): ?String {
+    this.profiles.maybeGet(profile).flatMap(p -> p.mcpu)
   }
 
   fun lib_target(): ?Target {
