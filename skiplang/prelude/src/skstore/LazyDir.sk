@@ -293,6 +293,159 @@ class TLazyDir{
     this with {data}
   }
 
+  // Evicts a batch of keys from this lazy directory, reclaiming cached `File`
+  // values and (when no downstream readers remain) removing their entries,
+  // digests, and reverse dependency edges from `context`.
+  //
+  // Coherence guarantees:
+  // - `LCycle()` entries currently executing on the call stack are skipped.
+  // - Keys with active downstream readers (or any key evicted while inside a
+  //   reactive callback, where enclosing arrows may hold uncommitted reads)
+  //   downgrade `LDefined(_, reads)` to `LRemoved(reads)` so cached values and
+  //   byte-budget accounting are reclaimed while reverse dependency edges and
+  //   digests stay intact for downstream invalidation.
+  // - Keys with no active readers are removed completely along with their
+  //   `digests` and reverse dependency edges; if evicting one key in `keys`
+  //   drops the last reader of another key in `keys`, that key is also fully
+  //   removed.
+  fun evictKeys(context: mutable Context, keys: Array<Key>): Int {
+    context.requireWritable();
+    if (keys.isEmpty()) return 0;
+    dir = context.unsafeMaybeGetLazyDir(this.dirName) match {
+    | Some(d) if (d.getTimeStack() == this.timeStack) -> d.typed()
+    | _ -> return 0
+    };
+    inCallback = context.currentArrow().isSome();
+    if (!inCallback) context.flushDeps();
+    data = dir.data;
+    entryBytes = dir.entryBytes;
+    definedKeys = dir.definedKeys;
+    digests = dir.digests;
+    freedBytes = 0;
+    evicted = 0;
+    // Keys skipped/downgraded in pass 1 due to active readers: maps key ->
+    // alreadyCounted (true if LDefined was already downgraded to LRemoved).
+    pendingMap = SortedMap<Key, Bool>[];
+    ready = mutable Vector<Key>[];
+
+    for (key in keys) {
+      data.maybeGet(key) match {
+      | None()
+      | Some(LCycle()) ->
+        void
+      | Some(oldValue) ->
+        hasReaders =
+          inCallback ||
+          context.hasReaders(Path::create(this.dirName, key));
+        if (!hasReaders) {
+          alreadyCounted = pendingMap.maybeGet(key).default(false);
+          !pendingMap = pendingMap.remove(key);
+          !data = data.remove(key);
+          entryBytes.maybeGet(key).each(b -> !freedBytes = freedBytes + b);
+          !entryBytes = entryBytes.remove(key);
+          !definedKeys = definedKeys.remove(key);
+          !digests = digests.remove(key);
+          if (!alreadyCounted) !evicted = evicted + 1;
+          oldValue match {
+          | LDefined(_, reads)
+          | LRemoved(reads) ->
+            arrow = TArrowKey::create{
+              parentName => this.dirName,
+              childName => this.dirName,
+              key,
+            };
+            context.removeDeps(arrow, reads.iterator());
+            if (!pendingMap.isEmpty()) {
+              for (readPath in reads) {
+                if (
+                  readPath.dirName == this.dirName &&
+                  pendingMap.containsKey(readPath.baseName)
+                ) {
+                  ready.push(readPath.baseName)
+                }
+              }
+            }
+          | LAbsent()
+          | LCycle() ->
+            void
+          }
+        } else {
+          downgraded = oldValue match {
+          | LDefined(_, reads) ->
+            !data = data.set(key, LRemoved(reads));
+            entryBytes.maybeGet(key).each(b -> !freedBytes = freedBytes + b);
+            !entryBytes = entryBytes.remove(key);
+            !definedKeys = definedKeys.remove(key);
+            !evicted = evicted + 1;
+            true
+          | LRemoved _
+          | LAbsent()
+          | LCycle() ->
+            false
+          };
+          if (!inCallback && !pendingMap.containsKey(key)) {
+            !pendingMap = pendingMap.set(key, downgraded)
+          }
+        }
+      }
+    };
+
+    // O(|batch| + |removed edges|) worklist: only re-check pending keys that
+    // actually lost a reader from an evicted key in this batch.
+    readyIdx = 0;
+    while (readyIdx < ready.size()) {
+      key = ready[readyIdx];
+      !readyIdx = readyIdx + 1;
+      pendingMap.maybeGet(key) match {
+      | None() -> void
+      | Some(alreadyCounted) ->
+        if (!context.hasReaders(Path::create(this.dirName, key))) {
+          !pendingMap = pendingMap.remove(key);
+          data.maybeGet(key) match {
+          | Some(oldValue) ->
+            !data = data.remove(key);
+            !digests = digests.remove(key);
+            if (!alreadyCounted) !evicted = evicted + 1;
+            oldValue match {
+            | LDefined(_, reads)
+            | LRemoved(reads) ->
+              arrow = TArrowKey::create{
+                parentName => this.dirName,
+                childName => this.dirName,
+                key,
+              };
+              context.removeDeps(arrow, reads.iterator());
+              if (!pendingMap.isEmpty()) {
+                for (readPath in reads) {
+                  if (
+                    readPath.dirName == this.dirName &&
+                    pendingMap.containsKey(readPath.baseName)
+                  ) {
+                    ready.push(readPath.baseName)
+                  }
+                }
+              }
+            | LAbsent()
+            | LCycle() ->
+              void
+            }
+          | None() -> void
+          }
+        }
+      }
+    };
+
+    if (evicted > 0) {
+      nextTotal = dir.cachedTotalBytes - freedBytes;
+      cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal;
+      context.setDir(
+        dir with {data, entryBytes, cachedTotalBytes, definedKeys, digests},
+      );
+      if (freedBytes > 0) context.adjustLazyCachedBytes(-freedBytes)
+    };
+    evicted
+  }
+
   fun keys(): SortedSet<Key> {
     keys = SortedSet[];
     for (newKey => value in this.data) {

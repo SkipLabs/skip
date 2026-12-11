@@ -123,6 +123,21 @@ _make_skstore_bench(
     ],
 )
 _make_skstore_bench(
+    "lazy-evict-keys",
+    "TLazyDir.evictKeys dead-key batch eviction, post-evict update speedup, and chain/active-reader eviction",
+    [2087],
+    [
+        "evict_dead_ms",
+        "unevicted_update_ms",
+        "post_evict_update_ms",
+        "evict_chain_ms",
+    ],
+    [
+        "skiplang/prelude/src/skstore/LazyDir.sk",
+        "skiplang/prelude/src/skstore/Context.sk",
+    ],
+)
+_make_skstore_bench(
     "parallel-map",
     "EHandle.parallelMap (4 workers) vs serial map on 16k rows",
     [2045, 2089, 2093, 2096],
