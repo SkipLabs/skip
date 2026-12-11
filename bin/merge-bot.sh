@@ -347,6 +347,21 @@ set_bot_action() { # [--keep-ts] $1 = short human-readable status of what the ru
     fi
 }
 
+is_paused() { [ -n "${STATE_DIR:-}" ] && [ -f "$STATE_DIR/paused" ]; }
+
+cmd_pause() {
+    resolve_repo
+    mkdir -p "$STATE_DIR"
+    date -u +%Y-%m-%dT%H:%M:%SZ >"$STATE_DIR/paused"
+    log "merge-bot paused (will finish current PR, then hold)"
+}
+
+cmd_resume() {
+    resolve_repo
+    rm -f "$STATE_DIR/paused"
+    log "merge-bot resumed"
+}
+
 # ---------------------------------------------------------------------------
 # jq programs (shared by scan/pick and --selftest)
 #
@@ -856,9 +871,11 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
             | perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\e\][^\a\e]*(?:\a|\e\\)//g; s/^.*\r//; s/\t/  /g; s/[\x00-\x08\x0b-\x1f\x7f]//g' \
             | jq -R . | jq -s .)
     fi
-    jq -n --arg now "$now" --arg now_local "$now_local" --arg repo "$REPO" --arg alive "$alive" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
+    local paused_j=false
+    is_paused && paused_j=true
+    jq -n --arg now "$now" --arg now_local "$now_local" --arg repo "$REPO" --arg alive "$alive" --argjson paused "$paused_j" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" --argjson log_age "$log_age_s" \
-        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age}'
+        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age}'
 }
 
 cmd_board() {
@@ -1036,13 +1053,19 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     local -a frame=()
     local act pr est bucket num mss title line plain col wname head branch dirty
     # daemon status banner + current action line (what the running bot is doing right now)
-    local cur_act cur_el alive_str bot_badge="STOPPED" daemon_line
+    local cur_act cur_el alive_str paused_str bot_badge="STOPPED" daemon_line
     cur_act=$(jq -r '.current_action // ""' <<<"$d")
     cur_el=$(jq -r '.current_action_elapsed_s // ""' <<<"$d")
     alive_str=$(jq -r '.alive // ""' <<<"$d")
+    paused_str=$(jq -r '.paused // false' <<<"$d")
     if [[ "$alive_str" == RUNNING* ]]; then
-        bot_badge="RUNNING"
-        frame+=("│ ${C_GREEN}${C_BOLD}$(tui_fit "● DAEMON $alive_str  (press s to stop)" "$cw")${C_RESET} │")
+        if [ "$paused_str" = "true" ]; then
+            bot_badge="PAUSED"
+            frame+=("│ ${C_YELLOW}${C_BOLD}$(tui_fit "⏸ DAEMON PAUSED (${alive_str#RUNNING }) — finishes current PR, press p to resume" "$cw")${C_RESET} │")
+        else
+            bot_badge="RUNNING"
+            frame+=("│ ${C_GREEN}${C_BOLD}$(tui_fit "● DAEMON $alive_str  (press s to stop · p to pause)" "$cw")${C_RESET} │")
+        fi
         if [ -n "$cur_act" ]; then
             if [[ "$cur_el" =~ ^[0-9]+$ ]]; then
                 frame+=("│ ${C_CYAN}${C_BOLD}$(tui_fit "▶ current: $cur_act ($(tui_fmt_dur "$cur_el"))" "$cw")${C_RESET} │")
@@ -1103,6 +1126,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    k / ↑        Select previous PR in queue"
             "  Bot & Queue:"
             "    s            Start or stop the background merge-bot daemon"
+            "    p            Pause or resume daemon gracefully (finishes current PR)"
             "    l            Enqueue any PR # (enables auto-merge, or adds '${QUEUE_LABEL}' if clean)"
             "    r            Refresh dashboard immediately"
             "    R            Run retry-red in background (stop bot first)"
@@ -1365,7 +1389,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     # render: assemble full frame into one buffer for flicker-free redraw
     local out i footer upd_badge=""
     [ -n "$UI_UPDATE_BLOB" ] && upd_badge="  [update: !]"
-    footer=" ↑/↓:sel · s:start/stop · l:enqueue · u:unauto · o:open · R:retry-red · L:log · ?:help · q:quit (${interval}s) "
+    footer=" ↑/↓:sel · s:start/stop · p:pause · l:enqueue · u:unauto · o:open · L:log · ?:help · q:quit (${interval}s) "
     printf -v out '\033[H%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now_local // .now // ""' <<<"$d")  [$bot_badge]  v$ver${upd_badge} " '┐' "$W")${C_RESET}"
     for i in "${!frame[@]}"; do
         [ "$i" -ge "$body_h" ] && break
@@ -1501,6 +1525,19 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
                 else
                     UI_MSG="⚠ Failed to start merge-bot (see LOG)"
                 fi
+            fi
+            return 0
+            ;;
+        p)
+            if is_paused; then
+                rm -f "$STATE_DIR/paused"
+                log "merge-bot resumed (via TUI)"
+                UI_MSG="▶ Resumed merge-bot"
+            else
+                mkdir -p "$STATE_DIR"
+                date -u +%Y-%m-%dT%H:%M:%SZ >"$STATE_DIR/paused"
+                log "merge-bot paused (via TUI; current PR will finish)"
+                UI_MSG="⏸ Paused merge-bot (current PR will finish)"
             fi
             return 0
             ;;
@@ -2952,6 +2989,14 @@ cmd_run() {
         rotate_log_if_large
         maybe_self_update # re-exec if a newer bot version was pushed to origin/$BASE_BRANCH
         prune_orphaned_worktrees || true
+        if is_paused; then
+            set_bot_action "paused (press p to resume)"
+            while is_paused; do
+                sleep 5
+                maybe_self_update
+            done
+            log "merge-bot resuming after pause"
+        fi
         set_bot_action "checking queue"
         # Before picking another PR, wait if any up-to-date auto-merge PR
         # already has non-red CI running (e.g. someone else merging something).
@@ -3947,6 +3992,15 @@ FAKENH
     set_bot_action --keep-ts "waiting on PR #42 (3/5 checks · checked 12:34:56)"
     check "set_bot_action --keep-ts preserves start timestamp" \
         $'1700000000\twaiting on PR #42 (3/5 checks · checked 12:34:56)' "$(cat "$sba_dir/current-action")"
+    # pause/resume: TUI key p toggles $STATE_DIR/paused and banner shows PAUSED
+    local td_pause_out p_rc=0
+    td_pause_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","paused":true,"decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: renders DAEMON PAUSED banner and [PAUSED] badge" "1/1" \
+        "$(grep -c '⏸ DAEMON PAUSED' <<<"$td_pause_out")/$(grep -c '\[PAUSED\]' <<<"$td_pause_out")"
+    tui_dispatch_key "p" || p_rc=$?
+    check "tui_dispatch_key p: creates paused marker" "0/1" "$p_rc/$([ -f "$sba_dir/paused" ] && echo 1 || echo 0)"
+    p_rc=0; tui_dispatch_key "p" || p_rc=$?
+    check "tui_dispatch_key p: removes paused marker on second press" "0/0" "$p_rc/$([ -f "$sba_dir/paused" ] && echo 1 || echo 0)"
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
@@ -4003,6 +4057,8 @@ main() {
         comment) cmd_comment "$@" ;;
         enqueue) cmd_enqueue "$@" ;;
         unauto) cmd_unauto "$@" ;;
+        pause) cmd_pause "$@" ;;
+        resume) cmd_resume "$@" ;;
         process) cmd_process "$@" ;;
         retry-red) cmd_retry_red "$@" ;;
         run)
