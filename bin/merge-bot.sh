@@ -1233,6 +1233,27 @@ tui_hline() { # $1=left $2=title (with spaces) $3=right $4=width [$5=dash char, 
     printf '%s%s%s%s' "$left" "$t" "$(printf '%*s' "$((w - 2 - ${#t}))" '' | tr ' ' "$dash")" "$right"
 }
 
+tui_footer() { # $1=interval $2=width -> adaptive footer text (with surrounding spaces) that never chops mid-word
+    local interval=$1 w=$2 sep=" · " cand
+    local max=$((w - 4))
+    [ "$max" -lt 10 ] && max=10
+    local -a tiers=(
+        " ↑/↓:sel${sep}s:start/stop${sep}p:pause${sep}i:detail${sep}l:enqueue${sep}u:unauto${sep}o:open${sep}R:retry-red${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
+        " ↑/↓:sel${sep}s:start/stop${sep}p:pause${sep}i:detail${sep}l:enqueue${sep}u:unauto${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
+        " ↑/↓:sel${sep}s:start/stop${sep}i:detail${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
+        " ↑/↓:sel${sep}s:bot${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
+        " s:bot${sep}L:log${sep}?:help${sep}q:quit "
+        " ?:help${sep}q:quit "
+    )
+    for cand in "${tiers[@]}"; do
+        if [ "${#cand}" -le "$max" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    printf ' q:quit '
+}
+
 tui_size() { # sets TUI_W and TUI_H from current terminal size (handles resizes)
     local sz="" cols="" lines=""
     if [ -t 1 ] && [ -t 0 ]; then
@@ -1836,7 +1857,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     # render: assemble full frame into one buffer for flicker-free redraw
     local out i footer upd_badge=""
     [ -n "$UI_UPDATE_BLOB" ] && upd_badge="  [update: !]"
-    footer=" ↑/↓:sel · s:start/stop · p:pause · l:enqueue · u:unauto · o:open · L:log · ?:help · q:quit (${interval}s) "
+    footer=$(tui_footer "$interval" "$W")
     printf -v out '\033[H%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now_local // .now // ""' <<<"$d")  [$bot_badge]  v$ver${upd_badge} " '┐' "$W")${C_RESET}"
     for i in "${!frame[@]}"; do
         [ "$i" -ge "$body_h" ] && break
@@ -4703,6 +4724,12 @@ EOF
     td_narrow_68=$(COLUMNS=68 LINES=24 tui_draw "$td_narrow_json" 5 </dev/null)
     check "tui_draw: hides VIA at 80 cols, hides VIA+STATUS at 68 cols, and wraps full PR title" "0/1/0/1" \
         "$(grep -c '  VIA  ' <<<"$td_narrow_80")/$(grep -c 'STATUS' <<<"$td_narrow_80")/$(grep -c 'STATUS' <<<"$td_narrow_68")/$(grep -c 'TITLE_TAIL_OK' <<<"$td_narrow_68")"
+    local tf140 tf80 tf45
+    tf140=$(tui_footer 5 140)
+    tf80=$(tui_footer 5 80)
+    tf45=$(tui_footer 5 45)
+    check "tui_footer: adapts cleanly to terminal width without overflowing" "1/1/1/1" \
+        "$(( ${#tf140} <= 136 ))/$(( ${#tf80} <= 76 ))/$(( ${#tf45} <= 41 ))/$(grep -c 'q:quit' <<<"$tf45")"
 
     # tui_size: returns 0 under set -e for normal sizes and clamps tiny sizes
     local ts_rc=0
