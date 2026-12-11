@@ -294,15 +294,18 @@ def test_buildkite_render_all_features() -> None:
             {
                 "CI_IMAGE_PREFIX": "mirror.example/hub",
                 "BUILDKITE_QUEUE_K8S": "k8s-q",
-                "BUILDKITE_QUEUE_DOCKER_SMALL": "dk-sm",
-                "BUILDKITE_QUEUE_DOCKER_LARGE": "dk-lg",
-                "BUILDKITE_QUEUE_DOCKER_ARM64": "dk-arm",
+                "BUILDKITE_QUEUE_ARM64": "arm64-q",
                 "BUILDKITE_RC_TINY": "tiny",
                 "BUILDKITE_RC_SETUP": "setup",
                 "BUILDKITE_RC_SMALL": "sm",
                 "BUILDKITE_RC_MEDIUM": "md",
                 "BUILDKITE_RC_LARGE": "lg",
                 "BUILDKITE_RC_XLARGE": "xl",
+                "BUILDKITE_RC_ARM64": "arm64",
+                "BUILDKITE_DOCKERD_IMAGE": "reg.example/docker:dind",
+                "BUILDKITE_DOCKERD_CONFIG_VOLUME": "dockerd-cfg",
+                "BUILDKITE_SIDECAR_WORKSPACE_VOLUME": "workspace",
+                "BUILDKITE_BUILDKITD_CONFIG_VOLUME": "buildkitd-cfg",
             }
         )
 
@@ -424,22 +427,58 @@ def test_buildkite_render_all_features() -> None:
                 assert not ap.startswith(
                     "/"
                 ), f"{key}: absolute artifact_path {ap}"
-        # native-addon-unreleased runs inside skiplabs/skip:latest on docker queue
-        # and captures _ci_root before cd so EXIT cleanup removes repo-root dirs
-        assert by_key["native-addon-unreleased"]["agents"] == {"queue": "dk-lg"}
-        assert "docker run --rm" in by_key["native-addon-unreleased"]["command"]
-        assert '_ci_root="$PWD"' in by_key["native-addon-unreleased"]["command"]
-        assert (
-            '"$_ci_root/build"' in by_key["native-addon-unreleased"]["command"]
-        )
-        assert (
-            "mirror.example/hub/skiplabs/skip:latest"
-            in by_key["native-addon-unreleased"]["command"]
-        )
-        # docker-publish queues, isolated DOCKER_CONFIG, and valid artifact download
-        assert by_key["docker-publish-amd64"]["agents"] == {"queue": "dk-lg"}
-        assert by_key["docker-publish-arm64"]["agents"] == {"queue": "dk-arm"}
-        assert by_key["docker-publish-merge"]["agents"] == {"queue": "dk-sm"}
+        # native-addon-unreleased and check-examples run on K8s queue with dockerd sidecar
+        for dk_key in ("native-addon-unreleased", "check-examples"):
+            assert by_key[dk_key]["agents"] == {
+                "queue": "k8s-q",
+                "resource_class": "lg",
+            }
+            assert (
+                by_key[dk_key]["env"]["DOCKER_HOST"] == "tcp://127.0.0.1:2375"
+            )
+            dk_sc = by_key[dk_key]["plugins"][0]["kubernetes"]["sidecars"][0]
+            assert dk_sc["name"] == "dockerd"
+            assert dk_sc["image"] == "reg.example/docker:dind"
+            assert dk_sc["securityContext"] == {"privileged": True}
+            assert "--config-file=/etc/docker/daemon.json" in dk_sc["args"]
+            mount_names = [m["name"] for m in dk_sc["volumeMounts"]]
+            assert mount_names == ["workspace", "workspace", "dockerd-cfg"]
+        # docker-publish runs on K8s/arm64 queues with rootless buildkitd sidecar
+        assert by_key["docker-publish-amd64"]["agents"] == {
+            "queue": "k8s-q",
+            "resource_class": "lg",
+        }
+        assert by_key["docker-publish-arm64"]["agents"] == {
+            "queue": "arm64-q",
+            "resource_class": "arm64",
+        }
+        assert by_key["docker-publish-merge"]["agents"] == {
+            "queue": "k8s-q",
+            "resource_class": "sm",
+        }
+        for arch_key in ("docker-publish-amd64", "docker-publish-arm64"):
+            assert (
+                by_key[arch_key]["env"]["BUILDKIT_HOST"]
+                == "tcp://localhost:1234"
+            )
+            bk_sc = by_key[arch_key]["plugins"][0]["kubernetes"]["sidecars"][0]
+            assert bk_sc["name"] == "buildkitd"
+            assert (
+                bk_sc["image"]
+                == "mirror.example/hub/moby/buildkit:v0.33.1-rootless"
+            )
+            assert "--config" in bk_sc["args"]
+            assert bk_sc["volumeMounts"] == [
+                {
+                    "name": "buildkitd-cfg",
+                    "mountPath": "/etc/buildkit",
+                    "readOnly": True,
+                }
+            ]
+            assert (
+                "docker buildx create --name ci-buildkit --driver remote"
+                in by_key[arch_key]["command"]
+            )
         for pub_key in (
             "docker-publish-amd64",
             "docker-publish-arm64",

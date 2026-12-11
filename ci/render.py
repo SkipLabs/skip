@@ -618,8 +618,16 @@ def _bk_retry() -> dict[str, Any]:
     }
 
 
-def _bk_k8s_agents(rc_env: str | None) -> dict[str, str]:
-    agents = {"queue": os.environ.get("BUILDKITE_QUEUE_K8S") or "default"}
+def _bk_k8s_agents(
+    rc_env: str | None, queue_env: str | None = None
+) -> dict[str, str]:
+    q_env = queue_env or "BUILDKITE_QUEUE_K8S"
+    queue = (
+        os.environ.get(q_env)
+        or os.environ.get("BUILDKITE_QUEUE_K8S")
+        or "default"
+    )
+    agents = {"queue": queue}
     if rc_env:
         rc = os.environ.get(rc_env, "")
         if rc:
@@ -636,8 +644,54 @@ def _bk_docker_queue(tier: str) -> str:
     return large
 
 
+def _bk_build_sidecar_container(
+    sc_name: str, sc: dict[str, Any], image_prefix: str
+) -> dict[str, Any]:
+    img_env = sc.get("image_env")
+    img = (os.environ.get(img_env, "") if img_env else "") or _bk_image(
+        sc["image"], image_prefix
+    )
+    container: dict[str, Any] = {
+        "name": sc.get("name", sc_name),
+        "image": img,
+    }
+    args = list(sc.get("args", []))
+    mounts: list[dict[str, Any]] = [dict(m) for m in sc.get("volumeMounts", [])]
+
+    ws_env = sc.get("workspace_volume_env")
+    ws_vol = os.environ.get(ws_env, "") if ws_env else ""
+    if ws_vol:
+        for wm in sc.get("workspace_mounts", []):
+            mount = {"name": ws_vol, **wm}
+            mounts.append(mount)
+
+    cfg_env = sc.get("config_volume_env")
+    cfg_vol = os.environ.get(cfg_env, "") if cfg_env else ""
+    if cfg_vol:
+        mounts.append(
+            {
+                "name": cfg_vol,
+                "mountPath": sc["config_mount_path"],
+                "readOnly": True,
+            }
+        )
+        args.extend(sc.get("config_args", []))
+
+    if args:
+        container["args"] = args
+    for field in ("securityContext", "resources", "startupProbe"):
+        if field in sc:
+            container[field] = sc[field]
+    if mounts:
+        container["volumeMounts"] = mounts
+    return container
+
+
 def _bk_sidecars(
-    service_names: list[str], spec: dict[str, Any], image_prefix: str
+    service_names: list[str],
+    bk_sidecar_names: list[str],
+    spec: dict[str, Any],
+    image_prefix: str,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     containers: list[dict[str, Any]] = []
     forwarded_env: dict[str, str] = {}
@@ -658,7 +712,15 @@ def _bk_sidecars(
                 {"name": k, "value": str(v)} for k, v in env_map.items()
             ]
         containers.append(container)
-    plugins = [{"kubernetes": {"sidecars": containers}}]
+    bk_sidecars = spec.get("BUILDKITE_SIDECARS", {})
+    for sc_name in bk_sidecar_names:
+        sc = bk_sidecars[sc_name]
+        containers.append(
+            _bk_build_sidecar_container(sc_name, sc, image_prefix)
+        )
+        for k, v in sc.get("env", {}).items():
+            forwarded_env[k] = str(v)
+    plugins = [{"kubernetes": {"sidecars": containers}}] if containers else []
     return plugins, forwarded_env
 
 
@@ -686,14 +748,34 @@ def _bk_named_pipeline_steps(
         if "concurrency" in raw:
             step["concurrency"] = raw["concurrency"]
             step["concurrency_group"] = raw["concurrency_group"]
+        env_map: dict[str, str] = {
+            k: str(v) for k, v in raw.get("env", {}).items()
+        }
+        plugins: list[dict[str, Any]] = []
+        if raw.get("services") or raw.get("buildkite_sidecars"):
+            plugins, forwarded = _bk_sidecars(
+                raw.get("services", []),
+                raw.get("buildkite_sidecars", []),
+                spec,
+                image_prefix,
+            )
+            for k, v in forwarded.items():
+                env_map.setdefault(k, v)
+        if env_map:
+            step["env"] = env_map
         if raw.get("docker_queue"):
             step["agents"] = {"queue": _bk_docker_queue(raw["docker_queue"])}
         else:
-            rc_env = spec["SIZES"][raw["size"]].get("buildkite_rc_env")
-            step["agents"] = _bk_k8s_agents(rc_env)
+            size_cfg = spec["SIZES"][raw["size"]]
+            step["agents"] = _bk_k8s_agents(
+                size_cfg.get("buildkite_rc_env"),
+                size_cfg.get("buildkite_queue_env"),
+            )
             step["image"] = _bk_image(raw["image"], image_prefix)
         if raw.get("secrets"):
             step["secrets"] = list(raw["secrets"])
+        if plugins:
+            step["plugins"] = plugins
         if raw.get("retry"):
             step["retry"] = _bk_retry()
         if raw.get("artifact_paths"):
@@ -770,8 +852,13 @@ def _bk_job_step(
         env_map[env_key] = _bk_image(img_ref, image_prefix)
 
     plugins: list[dict[str, Any]] | None = None
-    if job.get("services"):
-        plugins, forwarded = _bk_sidecars(job["services"], spec, image_prefix)
+    if job.get("services") or job.get("buildkite_sidecars"):
+        plugins, forwarded = _bk_sidecars(
+            job.get("services", []),
+            job.get("buildkite_sidecars", []),
+            spec,
+            image_prefix,
+        )
         for k, v in forwarded.items():
             env_map.setdefault(k, v)
 
@@ -782,8 +869,11 @@ def _bk_job_step(
     if docker_queue:
         step["agents"] = {"queue": _bk_docker_queue(docker_queue)}
     else:
-        rc_env = sizes[job["size"]].get("buildkite_rc_env")
-        step["agents"] = _bk_k8s_agents(rc_env)
+        size_cfg = sizes[job["size"]]
+        step["agents"] = _bk_k8s_agents(
+            size_cfg.get("buildkite_rc_env"),
+            size_cfg.get("buildkite_queue_env"),
+        )
         step["image"] = _bk_image(job["image"], image_prefix)
 
     if job.get("secrets"):
@@ -1232,6 +1322,8 @@ def list_images(
     for pipe in spec.get("NAMED_PIPELINES", {}).values():
         for step in pipe.get("steps", []):
             record(step.get("image", ""))
+    for sc in spec.get("BUILDKITE_SIDECARS", {}).values():
+        record(sc.get("image", ""))
 
     if prefix:
         pat = re.compile(
@@ -1294,6 +1386,7 @@ def diff_spec_jobs(
         "PACKAGE_MODES",
         "EXTRA_JOBS",
         "SERVICES",
+        "BUILDKITE_SIDECARS",
         "CACHES",
         "WORKSPACE",
         "NAMED_PIPELINES",
@@ -1335,6 +1428,29 @@ def diff_spec_jobs(
         for job_name, job in new.get("JOBS", {}).items():
             if changed_svcs & set(job.get("services", [])):
                 changed.add(job_name)
+
+    # Buildkite sidecar changes affect only jobs/extra/named pipelines declaring them.
+    old_bk_sc = old.get("BUILDKITE_SIDECARS", {})
+    new_bk_sc = new.get("BUILDKITE_SIDECARS", {})
+    changed_bk_sc = {
+        s
+        for s in set(old_bk_sc) | set(new_bk_sc)
+        if not _strict_eq(old_bk_sc.get(s), new_bk_sc.get(s))
+    }
+    if changed_bk_sc:
+        for job_name, job in new.get("JOBS", {}).items():
+            if changed_bk_sc & set(job.get("buildkite_sidecars", [])):
+                changed.add(job_name)
+        for extra_name, extra in new.get("EXTRA_JOBS", {}).items():
+            if changed_bk_sc & set(extra.get("buildkite_sidecars", [])):
+                changed.add(f"extra:{extra_name}")
+        for pipe_name, pipe in new.get("NAMED_PIPELINES", {}).items():
+            if any(
+                changed_bk_sc & set(st.get("buildkite_sidecars", []))
+                for st in pipe.get("steps", [])
+            ):
+                for trigger in pipe.get("diff_extra_jobs", [pipe_name]):
+                    changed.add(f"extra:{trigger}")
 
     # Cache changes affect only jobs declaring that cache.
     old_caches = old.get("CACHES", {})
