@@ -117,7 +117,7 @@ Every benchmark carries its PR numbers (`./benchmarks/run.py list --pr <N>`).
 | #2040, #2048 | Base-class & unoverridden `overridable` devirtualization | `compiler/skc-vtable-and-ir-metrics`, `prelude/iterator-pipeline`, `compiler/skc-self-compile` | `ir_mb`, `vtables_kb`, `defined_fns`, `vtable_slots`, `iterator_vtable_slots`, `iterator_map_fns` |
 | #2082 | Parallel native LLVM codegen units (`--codegen-units`) | `compiler/skc-codegen-units` | `cgu1_wall_s`, `cgu4_wall_s`, `cgu8_wall_s`, `binary_kb` |
 | #2087 | `TLazyDir.evictKeys` & lazy churn | `skstore/lazy-evict-keys`, `skstore/lazy-update-churn` | `evict_dead_ms`, `unevicted_update_ms`, `post_evict_update_ms`, `evict_chain_ms`, `cold_reads_ms`, `update_churn_ms`, `peak_rss_mb` |
-| #2090 | `Persistent.RadixTreeVector` `copyNode` & `values()` | `prelude/radix-tree-vector` | `push_ms`, `set_ms`, `clone_tail_set_ms`, `values_iter_ms` |
+| #2090 | `Persistent.RadixTreeVector` `copyNode` & `values()` | `prelude/radix-tree-vector` | `push_ms`, `set_ms`, `clone_tail_set_ms`, `pop_ms`, `values_iter_ms`, `values_iter_ns_per_elem`, `values_count` |
 | #2091 | Obstack small-alloc footprint, iterative `sk_get_obstack_idx`, `SKIP_copy_with_pages` | `--suite runtime-obstack` | `ns_per_op`, `footprint_mb`, `page_count`, `mobjs_s` |
 | #2096 | C runtime graph walkers (`copy`/`intern`/`free`/`native_eq`/`hash`) & SKStore env caching | `--suite runtime-graph`, `runtime-obstack/copy-*`, `skstore/lazy-update-churn` | `ns/op`, `time_us` (diamond DAG O(N)), `update_churn_ms` |
 | #2099 | `SKIP64` obstack warm page pool, inline alloc & string fast paths | `runtime-obstack/page-churn`, `runtime-obstack/alloc-small-*`, `prelude/string-*` | `us_per_cycle`, `ns_per_op`, `time_ms` |

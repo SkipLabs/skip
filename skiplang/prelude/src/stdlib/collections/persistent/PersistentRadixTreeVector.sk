@@ -208,16 +208,13 @@ mutable class RadixTreeVector<+T> private {
   readonly fun get(index: Int): T {
     if (index.ult(this.rootSize.i)) {
       this.root.fromSome()[this.shift, Index(index)]
+    } else if (index.ult(this.size())) {
+      unsafeGet(Unsafe.array_get(this.tail, index - this.rootSize.i))
     } else {
-      !index = index - this.rootSize.i;
-      if (index < this.tailSize) {
-        unsafeGet(Unsafe.array_get(this.tail, index))
-      } else {
-        if (debugEnableValidation) {
-          this.assertValid(index, "get() index out of bounds");
-        };
-        throwOutOfBounds()
-      }
+      if (debugEnableValidation) {
+        this.assertValid(index, "get() index out of bounds");
+      };
+      throwOutOfBounds()
     }
   }
 
@@ -237,20 +234,17 @@ mutable class RadixTreeVector<+T> private {
   // Set the value at the given index. Throws if the index is out of bounds.
   // NOTE: To add items to the end of a container use push().
   mutable fun set(index: Int, value: T): void {
-    if (index < this.rootSize.i) {
+    if (index.ult(this.rootSize.i)) {
       this.!root = Some(
         this.root.fromSome().set(this.shift, Index(index), value),
       );
+    } else if (index.ult(this.size())) {
+      Unsafe.array_set(this.tail, index - this.rootSize.i, unsafeMake(value))
     } else {
-      !index = index - this.rootSize.i;
-      if (index < this.tailSize) {
-        Unsafe.array_set(this.tail, index, unsafeMake(value))
-      } else {
-        if (debugEnableValidation) {
-          this.assertValid(index, "set() index out of bounds");
-        };
-        throwOutOfBounds()
-      }
+      if (debugEnableValidation) {
+        this.assertValid(index, "set() index out of bounds");
+      };
+      throwOutOfBounds()
     }
   }
 
@@ -334,19 +328,28 @@ mutable class RadixTreeVector<+T> private {
 
   // Returns an Iterator that yields the values contained in this vector.
   readonly fun values(): mutable Iterator<T> {
-    // Snapshot all fields - appends (incl pushTail) after this won't be visible
-    root = this.root;
-    rootSize = this.rootSize;
-    shift = this.shift;
-    // todo: measure the cost of this snapshot copying overhead vs that of
-    // a RadixTreeVector-style generation field
-    tail = this.tail.chill();
-    tailSize = this.tailSize;
+    // Snapshot all fields eagerly so mutations (push/pop/set/clear) after
+    // calling values() — even before the first next() — are not visible.
+    static::valuesIterator(
+      this.root,
+      this.rootSize,
+      this.shift,
+      this.tail.chill(),
+      this.tailSize,
+    )
+  }
 
+  private static fun valuesIterator(
+    root: ?Node<T>,
+    rootSize: Index,
+    shift: Shift,
+    tail: Array<RawStorage<T>>,
+    tailSize: UInt8,
+  ): mutable Iterator<T> {
     // iterate the root
     root match {
     | Some(node) ->
-      for (x in iterateNode(node, shift, rootSize)) {
+      for (x in iterateNode(node, shift, rootSize.i)) {
         yield x
       }
     | None() -> void
@@ -446,14 +449,13 @@ mutable class RadixTreeVector<+T> private {
   private mutable fun popTail(): T {
     this.root match {
     | Some(root) ->
-      // Find the total capacity of the root if depth was reduced by one layer
-      flattenedCapacity = branchFactor.shl(this.shift.decrement().i);
       shift = this.shift;
       nextRootSize = Index(this.rootSize.i - branchFactor);
       (nextRoot, leaf) = root.popTail(shift, nextRootSize);
       !nextRoot = if (
         nextRoot.isSome() &&
-        nextRootSize.i <= flattenedCapacity
+        shift.i > 0 &&
+        nextRootSize.i <= branchFactor.shl(shift.decrement().i)
       ) {
         // If removing the rightmost leaf would fit into a tree of reduced depth
         // then flatten
@@ -660,10 +662,7 @@ base class Node<+T> {
       }
     };
     // build a new internal node with updated elements
-    // todo: `nextElements = elements.clone()` should work...
-    nextElements = Array::mfillBy(branchFactor, i ->
-      (Unsafe.array_get(elements, i) : ?Node<T2>)
-    );
+    nextElements = copyNode((elements : Array<?Node<T2>>));
     nextElements![child] = Some(tailNode);
     Internal(unsafe_chill_trust_me(nextElements))
 
@@ -720,10 +719,7 @@ base class Node<+T> {
   ): Node<T2>
   | Leaf(elements) ->
     child = index.leafChild();
-    // todo: `nextElements = elements.clone()` should work...
-    nextElements = Array::mfillBy(branchFactor, i ->
-      (Unsafe.array_get(elements, i) : RawStorage<T2>)
-    );
+    nextElements = copyNode((elements : Array<RawStorage<T2>>));
     Unsafe.array_set(nextElements, child, unsafeMake(value));
     Leaf(unsafe_chill_trust_me(nextElements))
   | Internal(elements) ->
@@ -731,10 +727,7 @@ base class Node<+T> {
     Unsafe.array_get(elements, child) match {
     | Some(childNode) ->
       nextChildNode = childNode.set(shift.decrement(), index, value);
-      // todo: `nextElements = elements.clone()` should work...
-      nextElements = Array::mfillBy(branchFactor, i ->
-        (Unsafe.array_get(elements, i) : ?Node<T2>)
-      );
+      nextElements = copyNode((elements : Array<?Node<T2>>));
       Unsafe.array_set(nextElements, child, Some(nextChildNode));
       Internal(unsafe_chill_trust_me(nextElements))
     | None() ->
@@ -765,10 +758,27 @@ private fun unsafeUninitialized<T>(): RawStorage<T> {
   Unsafe.RawStorage::uninitialized()
 }
 
+// A mutable copy of a node's array widened from `T` to `T2` (`[T: T2]`). Uses
+// a direct loop with `Unsafe.array_make_uninit` instead of `Array::mfillBy` to
+// avoid closure overhead at every level of `set` and `push`. Call sites where
+// the element type is unchanged (`clone`, `popTail`) keep `Array::clone`,
+// which compiles to an intrinsic `alloc + memcpy` with no per-element GC write
+// barriers.
+private fun copyNode<T>(elements: readonly Array<T>): mutable Array<T> {
+  size = elements.size();
+  copy: mutable Array<T> = Unsafe.array_make_uninit(size);
+  for (i in Range(0, size)) {
+    Unsafe.array_set(copy, i, Unsafe.array_get(elements, i))
+  };
+  copy
+}
+
+// Yields the `size` elements below `node`, in order. A node at `shift` has
+// children of `2^shift` elements each; all are full except possibly the last.
 private fun iterateNode<T>(
   node: Node<T>,
   shift: Shift,
-  rootSize: Index,
+  size: Int,
 ): mutable Iterator<T> {
   node match {
   | Leaf(elements) ->
@@ -776,17 +786,23 @@ private fun iterateNode<T>(
       yield unsafeGet(x)
     }
   | Internal(elements) ->
-    for (i in Range(0, rootSize.child(shift))) {
+    perChild = branchFactor.shl(shift.i) / branchFactor;
+    remaining = size;
+    i = 0;
+    while (remaining > 0) {
+      below = min(remaining, perChild);
       Unsafe.array_get(elements, i) match {
       | Some(childNode) ->
-        for (x in iterateNode(childNode, shift.decrement(), rootSize)) {
+        for (x in iterateNode(childNode, shift.decrement(), below)) {
           yield x
         }
       | None() ->
         invariant_violation(
           `iterateNode: unexpected null node with shift=${shift.i}`,
         )
-      }
+      };
+      !remaining = remaining - below;
+      !i = i + 1
     }
   }
 }

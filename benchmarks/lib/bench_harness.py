@@ -1060,11 +1060,39 @@ def create_temp_worktree(repo_root: Path, git_ref: str) -> Path:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    # `git worktree add` leaves submodules uninitialized; native prelude builds
+    # require `skiplang/prelude/libbacktrace`. Reuse the parent checkout's
+    # read-only submodule via symlink when present, else initialize it.
+    wt_lbt = wt_path / "skiplang" / "prelude" / "libbacktrace"
+    src_lbt = repo_root / "skiplang" / "prelude" / "libbacktrace"
+    if not (wt_lbt / "backtrace.h").is_file():
+        if (src_lbt / "backtrace.h").is_file():
+            if wt_lbt.is_dir() and not wt_lbt.is_symlink():
+                shutil.rmtree(wt_lbt)
+            wt_lbt.symlink_to(src_lbt)
+        else:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(wt_path),
+                    "submodule",
+                    "update",
+                    "--init",
+                    "skiplang/prelude/libbacktrace",
+                ],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
     return wt_path
 
 
 def remove_temp_worktree(repo_root: Path, wt_path: Path) -> None:
     try:
+        wt_lbt = wt_path / "skiplang" / "prelude" / "libbacktrace"
+        if wt_lbt.is_symlink():
+            wt_lbt.unlink()
         subprocess.run(
             [
                 "git",

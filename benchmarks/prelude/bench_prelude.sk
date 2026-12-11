@@ -320,7 +320,7 @@ fun benchSortedNoopSet(quick: Bool): Int {
 }
 
 // 11. radix-tree-vector: Persistent.RadixTreeVector push_100k, set_50k_on_100k,
-// clone_and_tail_set_100k, values_iterate_100k (reproduces PR #2090!).
+// clone_and_tail_set_100k, pop_100k, values_iterate_100k (PR #2090).
 @no_inline
 fun benchRadixTreeVector(quick: Bool): Int {
   n = if (quick) 25000 else 100000;
@@ -350,16 +350,33 @@ fun benchRadixTreeVector(quick: Bool): Int {
   };
   t5 = Time.time_ns();
 
+  toPop = base.clone();
   t6 = Time.time_ns();
-  for (x in base.values()) {
-    !acc = acc + x;
+  for (_ in Range(0, n)) {
+    !acc = acc + toPop.pop();
   };
   t7 = Time.time_ns();
+
+  t8 = Time.time_ns();
+  valCount = 0;
+  for (x in base.values()) {
+    !acc = acc + x;
+    !valCount = valCount + 1;
+  };
+  t9 = Time.time_ns();
 
   emitMetric("push_ms", elapsedMs(t0, t1), "ms");
   emitMetric("set_ms", elapsedMs(t2, t3), "ms");
   emitMetric("clone_tail_set_ms", elapsedMs(t4, t5), "ms");
-  emitMetric("values_iter_ms", elapsedMs(t6, t7), "ms");
+  emitMetric("pop_ms", elapsedMs(t6, t7), "ms");
+  emitMetric("values_iter_ms", elapsedMs(t8, t9), "ms");
+  nsPerElem = if (valCount > 0) {
+    (t9 - t8).toFloat() / valCount.toFloat()
+  } else {
+    0.0
+  };
+  emitMetric("values_iter_ns_per_elem", nsPerElem, "ns/elem");
+  emitMetric("values_count", valCount.toFloat(), "count", "info", 0.0);
   acc
 }
 

@@ -1,0 +1,407 @@
+module alias T = SKTest;
+
+module PersistentRadixTreeVectorTest;
+
+fun makeVector(n: Int): mutable Persistent.RadixTreeVector<Int> {
+  v = Persistent.RadixTreeVector::mcreate();
+  for (i in Range(0, n)) {
+    v.push(i);
+  };
+  v
+}
+
+fun checkSequence(v: readonly Persistent.RadixTreeVector<Int>, n: Int): void {
+  T.expectEq(v.size(), n);
+
+  // values()
+  idx = 0;
+  for (x in v.values()) {
+    T.expectEq(x, idx);
+    !idx = idx + 1;
+  };
+  T.expectEq(idx, n);
+
+  // toArray()
+  arr = v.toArray();
+  T.expectEq(arr.size(), n);
+  for (i in Range(0, n)) {
+    T.expectEq(arr[i], i);
+  };
+
+  // collect(Array)
+  collected = v.collect(Array);
+  T.expectEq(collected.size(), n);
+  for (i in Range(0, n)) {
+    T.expectEq(collected[i], i);
+  };
+
+  // List::createFromItems / List::createFromIterator
+  lst = List::createFromItems(v);
+  !idx = 0;
+  for (x in lst) {
+    T.expectEq(x, idx);
+    !idx = idx + 1;
+  };
+  T.expectEq(idx, n);
+
+  if (n <= 2048) {
+    lst2 = List::createFromIterator(v.values());
+    !idx = 0;
+    for (x in lst2) {
+      T.expectEq(x, idx);
+      !idx = idx + 1;
+    };
+    T.expectEq(idx, n);
+  };
+}
+
+@test
+fun testValuesAndConversionsAcrossDepths(): void {
+  // Depth 0 (tail only): 0, 1
+  // Depth 1 (single leaf + tail): 32, 33
+  // Depth 2 (1-level internal -> leaves): 1024, 1025
+  // Depth 3 (2-level internal -> internal -> leaves): 2048
+  // Depth 4 (3-level internal, > 32^3 = 32768): 35000
+  for (n in Array[0, 1, 32, 33, 1024, 1025, 2048, 35000]) {
+    v = makeVector(n);
+    checkSequence(v, n);
+    checkSequence(v.chill(), n);
+  }
+}
+
+@test
+fun testSetPushPopCloneAcrossDepths(): void {
+  // Build up to depth 3 (> 32^3 = 32768)
+  n = 35000;
+  v = makeVector(n);
+
+  // Clone before mutating and verify structural sharing / isolation
+  snap = v.clone();
+
+  // Mutate at boundaries across tail, depth 1, depth 2, depth 3
+  indices = Array[
+    0,
+    1,
+    31,
+    32,
+    33,
+    1023,
+    1024,
+    1025,
+    2047,
+    32767,
+    32768,
+    n - 1,
+  ];
+  for (i in indices) {
+    v.set(i, i * 10 + 7);
+  };
+  for (i in indices) {
+    T.expectEq(v[i], i * 10 + 7);
+    T.expectEq(snap[i], i);
+  };
+
+  // Push onto mutated vector and verify clone is unaffected
+  v.push(999999);
+  T.expectEq(v.size(), n + 1);
+  T.expectEq(v[n], 999999);
+  T.expectEq(snap.size(), n);
+
+  // Verify values() reflects the mutations in order across all depths
+  expected = Array::mfillBy(n + 1, i -> if (i == n) 999999 else i);
+  for (i in indices) {
+    expected![i] = i * 10 + 7;
+  };
+  T.expectEq(v.values().collect(Array), expected.chill());
+
+  // Pop across depth transitions: 35001 -> 2048 -> 1025 -> 1024 -> 33 -> 32 -> 1 -> 0
+  checkpoints = Array[2048, 1025, 1024, 33, 32, 1, 0];
+  cur = n + 1;
+  for (target in checkpoints) {
+    while (cur > target) {
+      !cur = cur - 1;
+      popped = v.pop();
+      T.expectEq(popped, expected[cur]);
+    };
+    T.expectEq(v.size(), target);
+    arr = v.values().collect(Array);
+    T.expectEq(arr.size(), target);
+    for (i in Range(0, target)) {
+      T.expectEq(arr[i], expected[i]);
+    };
+  };
+  T.expectEq(v.maybePop(), None());
+
+  // Snapshot remains completely intact at original size and values
+  T.expectEq(snap.size(), n);
+  T.expectEq(snap[0], 0);
+  T.expectEq(snap[1024], 1024);
+  T.expectEq(snap[32768], 32768);
+  T.expectEq(snap[n - 1], n - 1);
+  T.expectEq(snap.values().collect(Array).size(), n);
+}
+
+fun expectOutOfBounds(f: () -> void, label: String): void {
+  threwOutOfBounds = try {
+    f();
+    false
+  } catch {
+  | OutOfBounds _ -> true
+  | e ->
+    T.fail(`${label}: expected OutOfBounds, got ${e.getMessage()}`);
+    false
+  };
+  T.expectTrue(threwOutOfBounds, `${label}: expected OutOfBounds`);
+}
+
+@test
+fun testNegativeAndOutOfBoundsGetAndSet(): void {
+  // Empty vector: get(-1), last(), first(), set(-1, ...), set(0, ...) must throw OutOfBounds
+  empty: mutable Persistent.RadixTreeVector<
+    Int,
+  > = Persistent.RadixTreeVector::mcreate();
+  expectOutOfBounds(() -> _ = empty.get(-1), "empty get(-1)");
+  expectOutOfBounds(() -> _ = empty.get(Int::min), "empty get(Int::min)");
+  expectOutOfBounds(() -> _ = empty.get(0), "empty get(0)");
+  expectOutOfBounds(() -> _ = empty.first(), "empty first()");
+  expectOutOfBounds(() -> _ = empty.last(), "empty last()");
+  expectOutOfBounds(() -> empty.set(-1, 42), "empty set(-1)");
+  expectOutOfBounds(() -> empty.set(Int::min, 42), "empty set(Int::min)");
+  expectOutOfBounds(() -> empty.set(0, 42), "empty set(0)");
+  T.expectEq(empty.maybeGet(-1), None());
+  T.expectEq(empty.maybeGet(Int::min), None());
+  T.expectEq(empty.maybeGet(0), None());
+
+  // Across tail-only, single-leaf, and multi-level sizes: negative and >= size
+  // indices must throw OutOfBounds without mutating any element.
+  for (n in Array[1, 5, 32, 33, 64, 1024, 1025]) {
+    v = makeVector(n);
+    badIndices = Array[-1, -32, -33, -1025, Int::min, n, n + 1, Int::max];
+    for (idx in badIndices) {
+      expectOutOfBounds(() -> _ = v.get(idx), `size=${n} get(${idx})`);
+      expectOutOfBounds(() -> v.set(idx, 999999), `size=${n} set(${idx})`);
+      T.expectEq(v.maybeGet(idx), None());
+    };
+    // Verify no element was corrupted by rejected set() calls
+    T.expectEq(v.size(), n);
+    T.expectEq(v[0], 0);
+    T.expectEq(v[n - 1], n - 1);
+    if (n >= 32) {
+      T.expectEq(v[31], 31);
+    };
+    if (n >= 1024) {
+      T.expectEq(v[1023], 1023);
+    };
+  }
+}
+
+@test
+fun testValuesSnapshotBeforeAndDuringIteration(): void {
+  // Tail-only vector: mutations after values() and BEFORE first next()
+  v1 = makeVector(5);
+  it1 = v1.values();
+  v1.set(0, 999);
+  v1.push(100);
+  v1.push(101);
+  T.expectEq(it1.collect(Array), Array[0, 1, 2, 3, 4]);
+
+  // Multi-level vector: mutations before first next() and mid-iteration
+  v2 = makeVector(1050);
+  it2Before = v2.values();
+  it2Mid = v2.values();
+  T.expectEq(it2Mid.next(), Some(0));
+
+  v2.set(0, -1);
+  v2.set(500, -500);
+  v2.set(1049, -1049);
+  v2.push(2000);
+  v2.clear();
+  v2.push(777);
+
+  gotBefore = it2Before.collect(Array);
+  T.expectEq(gotBefore.size(), 1050);
+  for (i in Range(0, 1050)) {
+    T.expectEq(gotBefore[i], i);
+  };
+
+  gotMid = it2Mid.collect(Array);
+  T.expectEq(gotMid.size(), 1049);
+  for (i in Range(0, 1049)) {
+    T.expectEq(gotMid[i], i + 1);
+  };
+}
+
+@test
+fun testEqualityCompareHashBeyond1024(): void {
+  // Vectors of size >= 1024 differing only at late indices must compare unequal
+  // (before the iterateNode fix, values() dropped root elements so == returned true).
+  for ((n, diffIdx) in Array[
+    (1024, 0),
+    (1024, 1023),
+    (1025, 1023),
+    (1025, 1024),
+    (2048, 1500),
+    (2048, 2047),
+  ]) {
+    a = makeVector(n);
+    b = a.clone();
+    T.expectEq(a == b, true);
+    T.expectEq(a != b, false);
+    T.expectEq(a.compare(b), EQ());
+    T.expectEq(a.hash(), b.hash());
+    T.expectEq(a.chill() == b.chill(), true);
+
+    b.set(diffIdx, diffIdx + 1);
+    T.expectEq(a == b, false);
+    T.expectEq(a != b, true);
+    T.expectEq(a < b, true);
+    T.expectEq(a <= b, true);
+    T.expectEq(b > a, true);
+    T.expectEq(b >= a, true);
+    T.expectEq(a.compare(b), LT());
+    T.expectEq(b.compare(a), GT());
+  }
+}
+
+@test
+fun testPushPopOscillationAndClearResize(): void {
+  v = Persistent.RadixTreeVector::mcreate();
+  // Oscillate across exact depth transitions (32, 64, 1024, 1056, 32768, 32800)
+  targets = Array[
+    32,
+    31,
+    33,
+    31,
+    64,
+    63,
+    65,
+    63,
+    1024,
+    1023,
+    1025,
+    1023,
+    1056,
+    1055,
+    1057,
+    1055,
+    32768,
+    32767,
+    32769,
+    32767,
+    32800,
+    32799,
+    32801,
+    32767,
+    1023,
+    31,
+    0,
+  ];
+  for (target in targets) {
+    while (v.size() < target) {
+      v.push(v.size());
+    };
+    while (v.size() > target) {
+      expectedPop = v.size() - 1;
+      T.expectEq(v.pop(), expectedPop);
+    };
+    T.expectEq(v.size(), target);
+    if (target > 0) {
+      T.expectEq(v.first(), 0);
+      T.expectEq(v.last(), target - 1);
+    };
+    if (target <= 2048) {
+      arr = v.values().collect(Array);
+      T.expectEq(arr.size(), target);
+      for (i in Range(0, target)) {
+        T.expectEq(arr[i], i);
+      };
+    };
+  };
+
+  // clear() must leave prior clones intact and allow reuse past depth 2
+  for (i in Range(0, 1100)) v.push(i);
+  snap = v.clone();
+  v.clear();
+  T.expectEq(v.size(), 0);
+  T.expectEq(v.values().collect(Array), Array[]);
+  T.expectEq(snap.size(), 1100);
+  T.expectEq(snap[1099], 1099);
+
+  // resize() up across depth boundaries and back down
+  v.resize(1060, 7);
+  T.expectEq(v.size(), 1060);
+  vals = v.values().collect(Array);
+  T.expectEq(vals.size(), 1060);
+  T.expectEq(vals[0], 7);
+  T.expectEq(vals[1059], 7);
+  v.resize(30, 0);
+  T.expectEq(v.size(), 30);
+  T.expectEq(v.values().collect(Array).size(), 30);
+}
+
+base class CovBase uses Equality {
+  children =
+  | CovA(n: Int)
+  | CovB(s: String)
+}
+
+@test
+fun testReferenceVoidTupleAndCovariantTypes(): void {
+  // Heap-allocated String elements across depth boundaries + empty last() safety
+  emptyStr: mutable Persistent.RadixTreeVector<
+    String,
+  > = Persistent.RadixTreeVector::mcreate();
+  expectOutOfBounds(() -> _ = emptyStr.last(), "empty String last()");
+  expectOutOfBounds(() -> _ = emptyStr.get(-1), "empty String get(-1)");
+
+  sv: mutable Persistent.RadixTreeVector<
+    String,
+  > = Persistent.RadixTreeVector::mcreate();
+  for (i in Range(0, 1060)) sv.push(`s${i}`);
+  svSnap = sv.clone();
+  sv.set(1024, "updated");
+  T.expectEq(sv[1024], "updated");
+  T.expectEq(svSnap[1024], "s1024");
+  sArr = sv.values().collect(Array);
+  T.expectEq(sArr.size(), 1060);
+  T.expectEq(sArr[0], "s0");
+  T.expectEq(sArr[1024], "updated");
+  T.expectEq(sArr[1059], "s1059");
+
+  // Zero-sized void elements
+  vv: mutable Persistent.RadixTreeVector<
+    void,
+  > = Persistent.RadixTreeVector::mcreate();
+  for (_ in Range(0, 1060)) vv.push(void);
+  T.expectEq(vv.size(), 1060);
+  T.expectEq(vv.values().collect(Array).size(), 1060);
+  T.expectEq(vv.clone().size(), 1060);
+  _ = vv.pop();
+  T.expectEq(vv.size(), 1059);
+
+  // Tuple (multi-word value class) elements
+  tv: mutable Persistent.RadixTreeVector<
+    (Int, String),
+  > = Persistent.RadixTreeVector::mcreate();
+  for (i in Range(0, 1060)) tv.push((i, `t${i}`));
+  tArr = tv.values().collect(Array);
+  T.expectEq(tArr.size(), 1060);
+  T.expectEq(tArr[1024], (1024, "t1024"));
+  T.expectEq(tArr[1059], (1059, "t1059"));
+
+  // Covariant upcast: RadixTreeVector<CovA> -> readonly RadixTreeVector<CovBase>
+  ca: mutable Persistent.RadixTreeVector<
+    CovA,
+  > = Persistent.RadixTreeVector::mcreate();
+  for (i in Range(0, 1060)) ca.push(CovA(i));
+  up: readonly Persistent.RadixTreeVector<CovBase> = ca;
+  upArr = up.values().collect(Array);
+  T.expectEq(upArr.size(), 1060);
+  T.expectEq(upArr[0], CovA(0));
+  T.expectEq(upArr[1024], CovA(1024));
+  T.expectEq(upArr[1059], CovA(1059));
+  upClone = up.clone();
+  T.expectEq(upClone == up, true);
+}
+
+module end;
