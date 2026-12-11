@@ -321,7 +321,7 @@ acquire_lock() {
         mkdir "$lockdir" || die "cannot acquire lock $lockdir"
     fi
     echo $$ >"$lockdir/pid"
-    trap 'if [ "$(cat "'"$lockdir"'/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "'"$lockdir"'" "'"$STATE_DIR"'/current-action"; fi' EXIT
+    trap 'rc=$?; if [ "${IN_HEADLESS_RUN:-0}" = "1" ] && [ "$rc" -ne 0 ]; then log "merge-bot daemon exiting (rc=$rc)"; fi; if [ "$(cat "'"$lockdir"'/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "'"$lockdir"'" "'"$STATE_DIR"'/current-action"; fi' EXIT
 }
 
 set_bot_action() { # $1 = short human-readable status of what the running bot is doing right now
@@ -690,7 +690,10 @@ scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes 
         skip_json='[]'
     fi
     prs=$(ghw pr list --state open --limit 100 \
-        --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
+        --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body) || return 1
+    if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
+        return 1
+    fi
     printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$jqprog"
 }
 
@@ -800,7 +803,10 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         skip_json='[]'
     fi
     prs=$(ghw pr list --state open --limit 100 \
-        --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
+        --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body) || return 1
+    if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
+        return 1
+    fi
     inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
     scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     dec=$(printf '%s' "$scan" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
@@ -1803,6 +1809,10 @@ maybe_self_update() {
 
 pr_guard() { # $1 = pr json; sets PR_BRANCH/PR_BASE/PR_FORK/PR_HEAD_URL; exits NOT_READY when not processable
     local j=$1 n=$2
+    if [ -z "$j" ] || ! jq -e 'type == "object" and (.headRefName // "") != "" and (.headRepositoryOwner.login // "") != ""' <<<"$j" >/dev/null 2>&1; then
+        log "PR $n: empty or invalid PR metadata (transient GitHub API error?); aborting"
+        return 1
+    fi
     PR_BRANCH=$(jq -r .headRefName <<<"$j")
     PR_BASE=$(jq -r .baseRefName <<<"$j")
     local head_owner
@@ -2134,7 +2144,14 @@ cmd_push() {
     local work="$STATE_DIR/work/pr-$n"
     [ -d "$work" ] || die "no worktree for PR $n (run: prepare $n)"
     local branch ref old new push_remote pj state
-    pj=$(ghw pr view "$n" --json state,headRefName,headRepository,headRepositoryOwner,maintainerCanModify)
+    pj=$(ghw pr view "$n" --json state,headRefName,headRepository,headRepositoryOwner,maintainerCanModify) || {
+        log "PR $n: gh pr view failed before push (transient GitHub API error?)"
+        return 1
+    }
+    if [ -z "$pj" ] || ! jq -e 'type == "object" and (.state // "") != ""' <<<"$pj" >/dev/null 2>&1; then
+        log "PR $n: empty or invalid PR metadata before push (transient GitHub API error?)"
+        return 1
+    fi
     state=$(jq -r .state <<<"$pj")
     if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ]; then
         log "PR $n: already $state; skipping push"
@@ -3729,6 +3746,9 @@ FAKEGH
     check "gh_retry: does not retry HTTP 404" "1/1" "$gr_rc/$(cat "$gr_dir/c404")"
     GH_BIN=$saved_gh GH_RETRIES=$saved_gr GH_RETRY_BASE_SLEEP=$saved_gs
     rm -rf "$gr_dir"
+    local pg_rc=0
+    (REPO="SkipLabs/skip" pr_guard "" 99 >/dev/null 2>&1) || pg_rc=$?
+    check "pr_guard: rejects empty JSON with rc 1 (not EXIT_NOT_READY)" "1" "$pg_rc"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
     if [ "$fails" -gt 0 ]; then
