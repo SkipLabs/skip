@@ -53,6 +53,7 @@ EXPECTED_SECONDS = {
     "test_codegen_units": 60.0,
     "test_sequential_checkpoints": 52.0,
     "test_reactive_mode_parity": 42.0,
+    "test_ffi_value_class_returns": 66.0,
     "test_subprocess_capture_pipes": 23.0,
     "test_reactive_sklib_incremental": 20.0,
     "test_final_base_devirt": 15.0,

@@ -538,11 +538,6 @@ mutable class FunEmitter(
   // LLVM type and IR type of every value.
   types: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
   irTypes: mutable UnorderedMap<Int, IR.Ty> = mutable UnorderedMap[],
-  // Instructions to emit at the start of a block (invoke results).
-  atBlockStart: mutable UnorderedMap<
-    Int,
-    mutable Vector<String>,
-  > = mutable UnorderedMap[],
   notes: mutable Vector<String> = mutable Vector[],
   // Symbols of other chunks referred to (Chunk.refs).
   refs: mutable UnorderedSet<String> = mutable UnorderedSet[],
@@ -1450,13 +1445,14 @@ mutable class FunEmitter(
     | 0 -> "null"
     | 1 -> leafType(this.meta, this.f.returnType[0], this.ptrSize)
     | _ ->
-      // Several results: an LLVM struct, laid out naturally.
+      // Several results: an LLVM struct, laid out in declaration order.
       slots = L.pack(
         Array[],
         this.f.returnType.mapWithIndex((i, t) ->
           IR.Leaf("" + i, t, L.scalarOf(t))
         ),
         this.ptrSize,
+        true,
       );
       name = "(" + this.f.returnType.map(t -> t.toString()).join(", ") + ")";
       structType(
@@ -2131,7 +2127,7 @@ mutable class FunEmitter(
     };
     ret = returnType(resultTypes);
     // Several results come back as an LLVM struct; extract them right after
-    // the call, or at the start of the normal successor of an invoke.
+    // the call, or in a continuation block after an invoke.
     tmp = if (results.size() > 1) this.fresh() else "";
     extracts = results.mapWithIndex((i, r) ->
       `${this.define(r.i0, r.i1)} = extractvalue ${rawReturnType(
@@ -2154,26 +2150,30 @@ mutable class FunEmitter(
         )}) to label %${cont} unwind label %gcregion.unwind`,
       );
       this.label(cont);
-      if (!returns) {
-        this.line("unreachable")
-      } else if (results.size() > 1) {
+      if (returns && results.size() > 1) {
         for (e in extracts) this.line(e)
       }
     | None() ->
       this.line(
         `${lhs}call ${ret} ${target}(${this.argList(args)})${noreturn}`,
       );
-      if (results.size() > 1) for (e in extracts) this.line(e)
+      if (returns && results.size() > 1) for (e in extracts) this.line(e)
+    | Some((normal, landing)) if (returns && results.size() > 1) ->
+      cont = this.freshLabel("invoke.cont");
+      this.line(
+        `${lhs}invoke ${ret} ${target}(${this.argList(
+          args,
+        )}) to label %${cont} unwind label %b${landing.id}`,
+      );
+      this.label(cont);
+      for (e in extracts) this.line(e);
+      this.line(`br label %b${normal.id}`)
     | Some((normal, landing)) ->
       this.line(
         `${lhs}invoke ${ret} ${target}(${this.argList(args)}) to label %b${
           normal.id
         } unwind label %b${landing.id}`,
-      );
-      if (results.size() > 1) {
-        pending = this.atBlockStart.getOrAdd(normal.id, () -> mutable Vector[]);
-        for (e in extracts) pending.push(e)
-      }
+      )
     }
   }
 
@@ -3076,9 +3076,15 @@ mutable class FunEmitter(
         this.line("call void @SKIP_gc_pop_frame_inl(ptr %gcframe)")
       };
       retVals = if (this.hasGCRegion) {
+        invariant(
+          values.size() == this.f.returnType.size(),
+          `Return arity mismatch in ${
+            this.f.id
+          }: ${values.size()} vs ${this.f.returnType.size()}`,
+        );
         gcIndices = mutable Vector<Int>[];
-        for ((i, v) in values.items()) {
-          if (ReactiveGC.isGCPointer(this.irTy(v))) gcIndices.push(i)
+        for ((i, retTy) in this.f.returnType.items()) {
+          if (ReactiveGC.isGCPointer(retTy)) gcIndices.push(i)
         };
         gcIndices.size() match {
         | 0 ->
@@ -3287,8 +3293,8 @@ mutable class FunEmitter(
         }
       };
       if (n == 0) this.line(`br label %b${targetOf(targets[0])}`)
-    | IR.Invoke(IR.Call(results, callee, args, _), normal, landing) ->
-      this.emitCall(results, callee, args, Some((normal, landing)))
+    | IR.Invoke(IR.Call(results, callee, args, returns), normal, landing) ->
+      this.emitCall(results, callee, args, Some((normal, landing)), returns)
     | IR.Invoke(call, _, _) -> invariant_violation(`Invoke of ${call}`)
     | IR.Throw(e) ->
       if (this.hasGCFrame) {
@@ -3587,12 +3593,6 @@ mutable class FunEmitter(
         if (liveBlocks.map(s -> !s.contains(b.id.id)).default(false)) continue;
         if (this.typeSwitchSkipped.contains(b.id.id)) continue;
         this.label("b" + b.id.id);
-        this.atBlockStart.maybeGet(b.id.id).each(lines ->
-          for (l in lines) {
-            this.!loc = this.location(b.terminatorPos);
-            this.line(l)
-          }
-        );
         tcoJumped = false;
         for ((i, instr) in b.instrs.items()) {
           this.!instrPos = b.positions[i];

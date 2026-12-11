@@ -411,6 +411,23 @@ fun check_class_rules(cla: N.Class_def): void {
     | N.NativeConstruct _ ->
       void
     | N.HasParams(params) ->
+      if (
+        (params.params is (Named _ | Mixed _)) &&
+        annotationsContainParam(
+          cla.annotations,
+          "@cpp_export",
+          cla.name.i0,
+        ).isSome()
+      ) {
+        SkipError.error(
+          cla.name.i0,
+          `@cpp_export value class '${
+            cla.name.i1
+          }' cannot have named fields because their FFI field order is unspecified; use positional fields 'value class ${
+            cla.name.i1
+          }(...)' instead`,
+        )
+      };
       params.params.each(param -> {
         param.mutable_ match {
         | Some(pos) ->
@@ -1452,6 +1469,191 @@ fun getClassMembers(
   entries[0].value
 }
 
+// Position-free projection of a value class's field types for FFI validation.
+// Stripping FileRange ensures comments, blank lines, and formatting edits
+// produce identical entries in valueClassFfiInfoDir.
+private base class FfiFieldType {
+  children =
+  | FftParam(id: String)
+  | FftApply(name: String, targs: Array<FfiFieldType>)
+  | FftUnion(elts: Array<FfiFieldType>)
+  | FftOther()
+}
+
+private fun toFfiFieldType(ty: N.Type_): FfiFieldType {
+  ty.i1 match {
+  | N.Tnamed(_, inner)
+  | N.Tdefault(inner) ->
+    toFfiFieldType(inner)
+  | N.Tparam(_, _, id, _) -> FftParam(id)
+  | N.Tapply(_, clsName, targs)
+  | N.Tpromoted(_, _, _, _, clsName, targs) ->
+    FftApply(clsName.i1, targs.map(toFfiFieldType))
+  | N.Tset(_, _, _, elts) ->
+    FftUnion(elts.map(e -> FftApply(e.name.i1, e.targs.map(toFfiFieldType))))
+  | _ -> FftOther()
+  }
+}
+
+// Narrow projection for FFI value-class validation: populated only for value
+// classes so method-body, comment, or subclass edits never invalidate FFI
+// functions.
+private base class ValueClassFfiInfo {
+  children =
+  | VCNamed()
+  | VCPositional(tparamIdents: Array<String>, fieldTypes: Array<FfiFieldType>)
+}
+private class ValueClassFfiInfoFile(
+  value: ValueClassFfiInfo,
+) extends SKStore.File
+private const valueClassFfiInfoDirName: SKStore.DirName = SKStore.DirName::create(
+  "/namingValueClassFfiInfo/",
+);
+private const valueClassFfiInfoDir: SKStore.EHandle<
+  SKStore.SID,
+  ValueClassFfiInfoFile,
+> = SKStore.EHandle(
+  SKStore.SID::keyType,
+  ValueClassFfiInfoFile::type,
+  valueClassFfiInfoDirName,
+);
+
+// Memoized per-class FFI value-class summary (MHandle): evaluated lazily only
+// for classes actually referenced at FFI boundaries, and cuts off downstream
+// invalidation when a field-type edit leaves the summary unchanged.
+base class FfiValueClassSummary {
+  children =
+  | FfiOpaque()
+  | FfiNamed(name: String)
+  | FfiPositional(usedTparams: Array<Int>)
+}
+private class FfiValueClassSummaryFile(
+  value: FfiValueClassSummary,
+) extends SKStore.File
+private const ffiValueClassSummaryDirName: SKStore.DirName = SKStore.DirName::create(
+  "/namingFfiValueClassSummary/",
+);
+private const ffiValueClassSummaryDir: SKStore.MHandle<
+  SKStore.SID,
+  FfiValueClassSummaryFile,
+> = SKStore.MHandle(
+  SKStore.SID::keyType,
+  FfiValueClassSummaryFile::type,
+  ffiValueClassSummaryDirName,
+);
+
+private fun scanFfiValueClassType(
+  context: mutable SKStore.Context,
+  ty: FfiFieldType,
+  tparamMap: readonly UnorderedMap<String, Int>,
+  outUsed: mutable UnorderedSet<Int>,
+  seen: mutable UnorderedSet<String>,
+): ?String {
+  scanClass = (clsName: String, targs: Array<FfiFieldType>) -> {
+    if (
+      clsName == "Option" ||
+      clsName == "FastOption.SentinelOption" ||
+      clsName == "FastOption.FlagOption"
+    ) {
+      if (!targs.isEmpty()) {
+        return scanFfiValueClassType(
+          context,
+          targs[0],
+          tparamMap,
+          outUsed,
+          seen,
+        )
+      };
+      return None()
+    };
+    valueClassFfiInfoDir.maybeGet(context, SKStore.SID(clsName)) match {
+    | None() -> None()
+    | Some(ValueClassFfiInfoFile(VCNamed())) -> Some(clsName)
+    | Some(ValueClassFfiInfoFile(VCPositional(subTparams, subFieldTypes))) ->
+      if (!seen.maybeInsert(clsName)) return None();
+      subMap = mutable UnorderedMap<String, Int>[];
+      for ((i, id) in subTparams.items()) subMap.set(id, i);
+      subUsed = mutable UnorderedSet<Int>[];
+      for (ft in subFieldTypes) {
+        scanFfiValueClassType(context, ft, subMap, subUsed, seen) match {
+        | Some(bad) ->
+          _ = seen.maybeRemove(clsName);
+          return Some(bad)
+        | None() -> void
+        }
+      };
+      _ = seen.maybeRemove(clsName);
+      for (idx in subUsed) {
+        if (idx < targs.size()) {
+          scanFfiValueClassType(
+            context,
+            targs[idx],
+            tparamMap,
+            outUsed,
+            seen,
+          ) match {
+          | Some(bad) -> return Some(bad)
+          | None() -> void
+          }
+        }
+      };
+      None()
+    }
+  };
+  ty match {
+  | FftParam(id) ->
+    tparamMap.maybeGet(id).each(i -> outUsed.insert(i));
+    None()
+  | FftApply(clsName, targs) -> scanClass(clsName, targs)
+  | FftUnion(elts) ->
+    for (elt in elts) {
+      scanFfiValueClassType(context, elt, tparamMap, outUsed, seen) match {
+      | Some(bad) -> return Some(bad)
+      | None() -> void
+      }
+    };
+    None()
+  | FftOther() -> None()
+  }
+}
+
+private fun computeFfiValueClassSummary(
+  context: mutable SKStore.Context,
+  className: String,
+): FfiValueClassSummary {
+  if (
+    className == "Option" ||
+    className == "FastOption.SentinelOption" ||
+    className == "FastOption.FlagOption"
+  ) {
+    return FfiPositional(Array[0])
+  };
+  valueClassFfiInfoDir.maybeGet(context, SKStore.SID(className)) match {
+  | None() -> FfiOpaque()
+  | Some(ValueClassFfiInfoFile(VCNamed())) -> FfiNamed(className)
+  | Some(ValueClassFfiInfoFile(VCPositional(tparamIdents, fieldTypes))) ->
+    tparamMap = mutable UnorderedMap<String, Int>[];
+    for ((i, id) in tparamIdents.items()) tparamMap.set(id, i);
+    used = mutable UnorderedSet<Int>[];
+    seen = mutable UnorderedSet<String>[className];
+    for (ft in fieldTypes) {
+      scanFfiValueClassType(context, ft, tparamMap, used, seen) match {
+      | Some(bad) -> return FfiNamed(bad)
+      | None() -> void
+      }
+    };
+    FfiPositional(used.toArray().sorted())
+  }
+}
+
+fun getFfiValueClassSummary(
+  context: mutable SKStore.Context,
+  className: String,
+): FfiValueClassSummary {
+  entries = ffiValueClassSummaryDir.getArray(context, SKStore.SID(className));
+  if (entries.isEmpty()) FfiOpaque() else entries[0].value
+}
+
 fun populateClasses(
   context: mutable SKStore.Context,
   defDir: SKStore.EHandle<SKStore.SID, GlobalEnv.ExpandedDefFile>,
@@ -1606,6 +1808,55 @@ fun populateClasses(
         ),
       )
     },
+  );
+  _ = classesDir.map(
+    SKStore.SID::keyType,
+    ValueClassFfiInfoFile::type,
+    context,
+    valueClassFfiInfoDirName,
+    (_context, writer, key, values) ~> {
+      cd = values.first.value;
+      if (cd.value.isNone()) return void;
+      cd.params match {
+      | N.HasParams(cp) ->
+        cp.params match {
+        | Named _
+        | Mixed _ ->
+          writer.set(key, ValueClassFfiInfoFile(VCNamed()))
+        | Positional(ps) if (!ps.isEmpty()) ->
+          writer.set(
+            key,
+            ValueClassFfiInfoFile(
+              VCPositional(
+                cd.tparams.map(N.tparam_ident),
+                ps.map(p -> toFfiFieldType(p.type)),
+              ),
+            ),
+          )
+        | Positional _ -> void
+        }
+      | N.NoParams()
+      | N.NativeConstruct _ ->
+        void
+      }
+    },
+  );
+  _ = SKStore.MHandle::create(
+    SKStore.SID::keyType,
+    FfiValueClassSummaryFile::type,
+    context,
+    ffiValueClassSummaryDirName,
+    (context, _self, key) ~> {
+      className = key match {
+      | SKStore.SID(x) -> x
+      };
+      Array[
+        FfiValueClassSummaryFile(
+          computeFfiValueClassSummary(context, className),
+        ),
+      ]
+    },
+    false,
   );
 }
 

@@ -538,6 +538,11 @@ fun class_def(
     | Some(parent_mappings) -> met with {generic_mapping => parent_mappings}
     }
   });
+  if (annotationsContainParam(annotations, "@cpp_export", name.i0).isSome()) {
+    params1.each(cp ->
+      cp.params.each(p -> check_ffi_type(context, p.type.i0, p.type))
+    )
+  };
   SkipTypedAstRename.class_def(
     TAst.Class_def{
       depth,
@@ -862,6 +867,52 @@ fun merge_extend(
   }
 }
 
+fun isFfiBoundary(annotations: SSet, pos: FileRange): Bool {
+  annotationsContainParam(annotations, "@cpp_export", pos).isSome() ||
+    annotationsContainParam(annotations, "@cpp_extern", pos).isSome() ||
+    annotationsContainParam(annotations, "@cpp_runtime", pos).isSome() ||
+    annotationsContainParam(annotations, "@wasm_export", pos).isSome() ||
+    annotationsContainParam(annotations, "@export", pos).isSome()
+}
+
+// Reject named-field value classes at FFI boundaries: named fields are
+// flattened in compiler-internal alphabetical order rather than declaration
+// order, which makes their ABI fragile and unspecified. Queries the memoized
+// per-class LazyDir summary in SkipNaming so unrelated method/subclass edits
+// never invalidate FFI functions.
+fun check_ffi_type(
+  context: mutable SKStore.Context,
+  usePos: FileRange,
+  ty: N.Type_,
+): void {
+  checkClass = (clsName: N.Name, targs: Array<N.Type_>) -> {
+    SkipNaming.getFfiValueClassSummary(context, clsName.i1) match {
+    | SkipNaming.FfiOpaque() -> void
+    | SkipNaming.FfiNamed(badName) ->
+      SkipError.error(
+        usePos,
+        `FFI boundary cannot use value class '${badName}' with named fields because their ABI field order is unspecified; use positional fields 'value class ${badName}(...)' instead`,
+      )
+    | SkipNaming.FfiPositional(usedTparams) ->
+      for (idx in usedTparams) {
+        if (idx < targs.size()) {
+          check_ffi_type(context, usePos, targs[idx])
+        }
+      }
+    }
+  };
+  ty.i1 match {
+  | N.Tnamed(_, inner)
+  | N.Tdefault(inner) ->
+    check_ffi_type(context, usePos, inner)
+  | N.Tapply(_, clsName, targs)
+  | N.Tpromoted(_, _, _, _, clsName, targs) ->
+    checkClass(clsName, targs)
+  | N.Tset(_, _, _, elts) -> for (elt in elts) checkClass(elt.name, elt.targs)
+  | _ -> void
+  }
+}
+
 fun fun_def(
   context: mutable SKStore.Context,
   funName: SkipAst.Name,
@@ -909,6 +960,11 @@ fun named_fun_def(
     body,
     fd.yields,
   );
+  return_ty = TUtils.expand_type(context, env, acc, return_);
+  if (isFfiBoundary(annotations, name.i0)) {
+    params2.each(p -> check_ffi_type(context, p.type.i0, p.type));
+    check_ffi_type(context, return_.i0, return_ty)
+  };
   res = SkipTypedAstRename.fun_def(
     TAst.Fun_def{
       native_,
@@ -919,7 +975,7 @@ fun named_fun_def(
       name,
       tparams,
       params => params2,
-      return_ => TUtils.expand_type(context, env, acc, return_),
+      return_ => return_ty,
       body => body1,
       yields => fd.yields,
     },
@@ -1277,6 +1333,12 @@ fun method_def_(
     method_allows_copydown_omission(context, met) &&
     (met.overridable_.isNone() ||
       !SkipNaming.methodHasOverrides(context, met.source, met.name));
+  return_ty = TUtils.expand_type(context, env, acc, return_);
+  if (isFfiBoundary(annotations, pos)) {
+    this_type.each(_ -> check_ffi_type(context, pos, implicit_param.i0));
+    params2.each(p -> check_ffi_type(context, p.type.i0, p.type));
+    check_ffi_type(context, return_.i0, return_ty)
+  };
   TAst.Method_def{
     visibility,
     annotations,
@@ -1292,7 +1354,7 @@ fun method_def_(
     tparams,
     whenparams,
     params => params2,
-    return_ => TUtils.expand_type(context, env, acc, return_),
+    return_ => return_ty,
     body => body1,
     algebraic,
     implicit_param,
