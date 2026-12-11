@@ -724,6 +724,21 @@ def _bk_sidecars(
     return plugins, forwarded_env
 
 
+def _bk_submodule_lines(submodules: Any) -> list[str]:
+    if not submodules:
+        return []
+    lines: list[str] = []
+    pre_cmd = os.environ.get("BUILDKITE_PRE_SUBMODULE_CMD", "").strip()
+    if pre_cmd:
+        lines.append(pre_cmd)
+    if isinstance(submodules, list):
+        paths = " ".join(shlex.quote(p) for p in submodules)
+        lines.append(f"git submodule update --init --depth=1 {paths}")
+    else:
+        lines.append("git submodule update --init --recursive --depth=1")
+    return lines
+
+
 def _bk_named_pipeline_steps(
     pipeline_name: str, spec: dict[str, Any], image_prefix: str
 ) -> list[dict[str, Any]]:
@@ -780,7 +795,10 @@ def _bk_named_pipeline_steps(
             step["retry"] = _bk_retry()
         if raw.get("artifact_paths"):
             step["artifact_paths"] = list(raw["artifact_paths"])
-        step["command"] = "set -euo pipefail\n" + raw["command"] + "\n"
+        cmd_lines = ["set -euo pipefail"]
+        cmd_lines.extend(_bk_submodule_lines(raw.get("submodules")))
+        cmd_lines.append(raw["command"])
+        step["command"] = "\n".join(cmd_lines) + "\n"
         steps.append(step)
 
     return steps
@@ -902,8 +920,7 @@ def _bk_job_step(
         step["artifact_paths"] = artifact_paths
 
     cmd_lines: list[str] = ["set -euo pipefail"]
-    if job.get("submodules"):
-        cmd_lines.append("git submodule update --init --recursive --depth=1")
+    cmd_lines.extend(_bk_submodule_lines(job.get("submodules")))
 
     if job.get("consumes_workspace") or use_candidate:
         cmd_lines.append(f'buildkite-agent artifact download "{ws_archive}" .')
@@ -1008,8 +1025,7 @@ def _bk_pkg_step(
         step["artifact_paths"] = [f"{junit_dir}/*.xml"]
 
     cmd_lines = ["set -euo pipefail"]
-    if tpl.get("submodules"):
-        cmd_lines.append("git submodule update --init --recursive --depth=1")
+    cmd_lines.extend(_bk_submodule_lines(tpl.get("submodules")))
     if candidate_compiler or use_candidate:
         cmd_lines.append(f'buildkite-agent artifact download "{ws_archive}" .')
         cmd_lines.append(f"tar -xzf {shlex.quote(ws_archive)}")

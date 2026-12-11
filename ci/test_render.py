@@ -926,6 +926,65 @@ def test_buildkite_main_push_guards_and_ordering() -> None:
             os.environ.update(env_backup)
 
 
+def test_buildkite_pre_submodule_cmd() -> None:
+    if yaml is None:
+        return
+    spec = render.load_spec(SPEC_PATH)
+    env_backup = dict(os.environ)
+    orig_selector = render.run_selector
+    try:
+        os.environ.update(
+            {
+                "BUILDKITE_QUEUE_K8S": "k8s-q",
+                "BUILDKITE_QUEUE_ARM64": "arm64-q",
+                "BUILDKITE_RC_SMALL": "sm",
+                "BUILDKITE_RC_LARGE": "lg",
+                "BUILDKITE_RC_ARM64": "arm64",
+                "BUILDKITE_PRE_SUBMODULE_CMD": (
+                    "git config --global url.https://example.invalid/.insteadOf "
+                    "https://github.com/"
+                ),
+                "BUILDKITE_BRANCH": "feat",
+                "BUILDKITE_PULL_REQUEST": "false",
+                "_PIPELINE_RUNTYPE": "",
+            }
+        )
+        render.run_selector = lambda *a, **kw: render.parse_selection(
+            "JOB compiler\nPKG skiplang/skjson skjson tests\n"
+        )
+        parsed = _parse_yaml(
+            render.render_buildkite(spec, REPO_ROOT), "pre-submodule-pr"
+        )
+        by_key = {s["key"]: s for s in parsed["steps"]}
+        for key in ("compiler", "skjson"):
+            cmd = by_key[key]["command"]
+            pre_idx = cmd.index("url.https://example.invalid/.insteadOf")
+            sub_idx = cmd.index("git submodule update --init")
+            assert pre_idx < sub_idx, key
+
+        os.environ["_PIPELINE_RUNTYPE"] = "docker-publish"
+        dp = _parse_yaml(
+            render.render_buildkite(spec, REPO_ROOT), "pre-submodule-dp"
+        )
+        dp_by_key = {s["key"]: s for s in dp["steps"]}
+        for key in ("docker-publish-amd64", "docker-publish-arm64"):
+            cmd = dp_by_key[key]["command"]
+            pre_idx = cmd.index("url.https://example.invalid/.insteadOf")
+            sub_idx = cmd.index(
+                "git submodule update --init --depth=1 "
+                "skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
+            )
+            assert pre_idx < sub_idx, key
+        assert (
+            "url.https://example.invalid/"
+            not in dp_by_key["check-ci-images"]["command"]
+        )
+    finally:
+        render.run_selector = orig_selector
+        os.environ.clear()
+        os.environ.update(env_backup)
+
+
 def main() -> int:
     tests = [
         test_render_is_repo_agnostic,
@@ -941,6 +1000,7 @@ def main() -> int:
         test_yaml_serializer_edge_cases,
         test_parse_selection_and_list_images_edge_cases,
         test_docker_publish_arches_run_in_parallel,
+        test_buildkite_pre_submodule_cmd,
     ]
     for fn in tests:
         fn()

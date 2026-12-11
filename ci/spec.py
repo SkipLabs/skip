@@ -680,6 +680,10 @@ NAMED_PIPELINES = {
                 "image": "skiplabs/skip:latest",
                 "size": "large",
                 "buildkite_sidecars": ["buildkitd"],
+                "submodules": [
+                    "skiplang/compiler/bootstrap",
+                    "skiplang/prelude/libbacktrace",
+                ],
                 "timeout_minutes": 60,
                 "concurrency": 1,
                 "concurrency_group": "skip/docker-publish-amd64",
@@ -688,8 +692,6 @@ NAMED_PIPELINES = {
                     ".buildkite-artifacts/docker-meta/amd64.json"
                 ],
                 "command": (
-                    "git submodule update --init --depth=1 "
-                    "skiplang/compiler/bootstrap skiplang/prelude/libbacktrace\n"
                     "DOCKER_CONFIG=$(mktemp -d)\n"
                     "export DOCKER_CONFIG\n"
                     "trap 'docker logout >/dev/null 2>&1 || true; rm -rf \"$DOCKER_CONFIG\"' EXIT\n"
@@ -709,6 +711,10 @@ NAMED_PIPELINES = {
                 "image": "skiplabs/skip:latest",
                 "size": "arm64",
                 "buildkite_sidecars": ["buildkitd"],
+                "submodules": [
+                    "skiplang/compiler/bootstrap",
+                    "skiplang/prelude/libbacktrace",
+                ],
                 "timeout_minutes": 60,
                 "concurrency": 1,
                 "concurrency_group": "skip/docker-publish-arm64",
@@ -717,8 +723,6 @@ NAMED_PIPELINES = {
                     ".buildkite-artifacts/docker-meta/arm64.json"
                 ],
                 "command": (
-                    "git submodule update --init --depth=1 "
-                    "skiplang/compiler/bootstrap skiplang/prelude/libbacktrace\n"
                     "DOCKER_CONFIG=$(mktemp -d)\n"
                     "export DOCKER_CONFIG\n"
                     "trap 'docker logout >/dev/null 2>&1 || true; rm -rf \"$DOCKER_CONFIG\"' EXIT\n"
