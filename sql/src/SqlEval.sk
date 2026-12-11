@@ -1599,7 +1599,6 @@ class Evaluator{options: Options, user: ?UserFile} {
     };
 
     _ = context.mkdir(RowKey::keyType, RowValues::type, dirName);
-    _ = SKStore.FeedDir::bindForTarget(context, dirName, 1000);
 
     context.writeChecker match {
     | None() -> void
@@ -2241,6 +2240,11 @@ fun getReactiveQueryHandle(
 ) {
   context.maybeGetDir(reactiveQueriesDirName) match {
   | None() ->
+    // Ensure global index directories live at top-level context rather than
+    // being created inside the first reactive query mapper (where deleting
+    // that query would tear them down).
+    _ = getIndexByColNbr(context);
+    _ = getIndexByName(context);
     handle = context.mkdir(
       SKStore.IID::keyType,
       QueryInfoFile::type,
