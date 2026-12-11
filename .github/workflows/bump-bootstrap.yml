@@ -53,6 +53,19 @@ jobs:
     outputs:
       should_run: ${{ steps.changes.outputs.changed == 'true' && steps.existing_pr.outputs.exists != 'true' }}
     steps:
+      - name: Require repository admin for manual dispatch
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
+        run: |
+          actor="${GITHUB_TRIGGERING_ACTOR:-$GITHUB_ACTOR}"
+          perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$actor/permission" --jq '.permission')
+          if [[ "$perm" != "admin" ]]; then
+            echo "ERROR: manual bump-bootstrap dispatch requires admin permission on $GITHUB_REPOSITORY (@$actor has '$perm')" >&2
+            exit 1
+          fi
+          echo "OK: @$actor has admin permission on $GITHUB_REPOSITORY"
       - uses: actions/checkout@v5
         with:
           # Full history on the main repo (~6s) so check-changed can diff
