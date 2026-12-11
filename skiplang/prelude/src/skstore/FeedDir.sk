@@ -64,12 +64,13 @@ class FeedDir{
       context.attachFeedTarget(feedName, targetDirName);
       context.setDir(targetDir.addFeed(feedName));
       curTick = context.getTick();
+      isFreshEmpty = targetDir.unsafeIsEmpty() && targetDir.created == curTick;
       feed = FeedDir{
         dirName => feedName,
         target => Some(targetDirName),
         created => curTick,
         lastChangedTick => curTick,
-        tombLimit => Some(curTick.prev()),
+        tombLimit => if (isFreshEmpty) None() else Some(curTick.prev()),
         minRetainedTicks,
         maxJournalKeys,
       };
@@ -216,7 +217,16 @@ class FeedDir{
           (true, dir.keys())
         } else {
           (isReset, changed) = this.changesAfterRaw(context.getTick(), start);
-          if (isReset) (true, dir.keys()) else (false, changed)
+          if (isReset) {
+            (true, dir.keys())
+          } else {
+            if (context.getTick() >= start) {
+              context.dirtyKeysForFeed(this.dirName).each(dirtyKeys ->
+                !changed = changed.union(dirtyKeys)
+              )
+            };
+            (false, changed)
+          }
         };
         if (init || !keys.isEmpty()) {
           result = mutable Vector[];
@@ -349,6 +359,11 @@ class FeedHandle<K: Key, V: File>(
     if (isReset) {
       FeedReset(curTick)
     } else {
+      if (curTick >= since) {
+        context.dirtyKeysForFeed(this.dirName).each(dirtyKeys ->
+          !rawKeys = rawKeys.union(dirtyKeys)
+        )
+      };
       typedKeys = SortedSet<K>[];
       for (k in rawKeys) {
         !typedKeys = typedKeys.set(this.keyType(k))
@@ -391,6 +406,12 @@ class NFeedWatch{
     start: Tick,
     _changedDirNames: SortedSet<DirName>,
   ): Bool {
+    if (
+      context.getTick() >= start &&
+      context.dirtyKeysForFeed(this.feedName).isSome()
+    ) {
+      return true
+    };
     context
       .maybeGetFeedDir(this.feedName)
       .map(feed -> feed.hasChangesSince(start))

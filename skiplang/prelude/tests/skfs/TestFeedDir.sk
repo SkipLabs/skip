@@ -392,7 +392,7 @@ fun testFeedDispatcherSyncAndAsyncCoalescedWithContextsSnapshots(): void {
     SKStore.DMAsyncCoalesced(),
     (snap, changed, _tick) -> {
       asyncCalls.set(asyncCalls.get() + 1);
-      T.expectEq(Array[feedAName, feedBName], changed.collect(Array));
+      T.expectEq(changed, SortedSet[feedAName, feedBName]);
       feedA.changesAfter(snap, startTick) match {
       | SKStore.FeedDelta(ks, _) -> for (k in ks) asyncKeysA.push(k)
       | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset on A")
@@ -439,13 +439,17 @@ fun testFeedDispatcherSyncAndAsyncCoalescedWithContextsSnapshots(): void {
   SKStore.withContextSnapshot("commit3", s -> dispatcher.onCommit(s.context));
 
   // `pin_test` still pins minActiveTick at startTick while main advanced +3 ticks!
-  T.expectEq(startTick, SKStore.getMinActiveTick());
+  T.expectEq(startTick, SKStore.getMinActiveTick(), "pinned minActiveTick");
   SKStore.releaseContextSnapshot("pin_test");
-  T.expectEq(startTick.value + 3, SKStore.getMinActiveTick().value);
+  T.expectEq(
+    startTick.value + 3,
+    SKStore.getMinActiveTick().value,
+    "released minActiveTick",
+  );
 
   // Sync subscriber fired twice (ticks 1 & 3 where A changed); async has NOT fired yet.
-  T.expectEq(2, syncCalls.get());
-  T.expectEq(0, asyncCalls.get());
+  T.expectEq(2, syncCalls.get(), "syncCalls");
+  T.expectEq(0, asyncCalls.get(), "asyncCalls before flush");
 
   // Single coalesced async flush over borrowed `Contexts` snapshot delivers
   // BOTH feeds atomically in 1 callback with merged deltas {1, 3} and {2}!
@@ -519,6 +523,61 @@ fun testDeletedDirsJournalAndMinActiveTickPurge(): void {
   SKStore.withContextSnapshot("check_purged", s -> {
     T.expectEq(0, s.context.deletedDirsCount());
   });
+}
+
+@test
+fun testFeedDirUnflushedDirtyKeysAndInputChangesAfter(): void {
+  context = SKStore.Context::mcreate{};
+  input = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/unflushed_in/"),
+    Array[],
+  );
+  _ = SKStore.FeedDir::bindForTarget(context, input.dirName, 10);
+  feed = SKStore.FeedHandle::create(
+    context,
+    SKStore.DirName::create("/feeds/unflushed/"),
+    input,
+    10,
+  );
+  context.update();
+
+  // Write without calling `context.update()`: unflushed dirty keys must still
+  // be visible via `feedChangesAfter` and `FeedHandle.changesAfter`.
+  tWrite = context.getTick();
+  input.writeArray(context, SKStore.IID(7), Array[SKStore.IntFile(70)]);
+  (isReset, rawChanged) = context.feedChangesAfter(input.dirName, tWrite);
+  T.expectFalse(isReset);
+  T.expectEq(Array[SKStore.IID(7)], rawChanged.collect(Array));
+  feed.changesAfter(context, tWrite) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.IID(7)], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+
+  // Input dir supports `inputChangesAfter`, derived dir rejects it.
+  (inReset, inKeys) = context
+    .unsafeGetEagerDir(input.dirName)
+    .inputChangesAfter(tWrite);
+  T.expectFalse(inReset);
+  T.expectEq(Array[SKStore.IID(7)], inKeys.collect(Array));
+
+  derived = input.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    SKStore.DirName::create("/unflushed_derived/"),
+    (_ctx, w, k, vals) ~> w.set(k, vals.first),
+  );
+  context.update();
+  threw = false;
+  try {
+    _ = context.unsafeGetEagerDir(derived.dirName).inputChangesAfter(tWrite);
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectTrue(threw);
 }
 
 module end;

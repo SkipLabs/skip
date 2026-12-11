@@ -580,7 +580,7 @@ class DataMap<K: Orderable> private {
 
   // The modified values of `k` by source, without its tombs: reads only need
   // these (see EagerDir.getArrayRaw).
-  fun maybeGetValues(k: K): ?DMap<Path, (Path, Array<File>)> {
+  fun maybeGetValues(k: K): ?DMap<Path, Array<File>> {
     this.data.maybeGet(k)
   }
 
@@ -620,6 +620,10 @@ class DataMap<K: Orderable> private {
         !right = tombsIter.next()
       }
     }
+  }
+
+  fun getChangesAfter(tick: Tick): SortedSet<K> {
+    this.data.getChangesAfter(tick).union(this.tombs.getChangesAfter(tick))
   }
 
   fun items(): mutable Iterator<(K, DataMapValue)> {
@@ -695,6 +699,10 @@ class FixedDataMap<K: Orderable, F: frozen>{
 
   fun size(): Int {
     this.data.size() + this.tombs.size()
+  }
+
+  fun getChangesAfter(tick: Tick): SortedSet<K> {
+    this.data.getChangesAfter(tick).union(this.tombs.getChangesAfter(tick))
   }
 
   fun getIterAll(): mutable Iterator<(Tick, Path, Path, K, Array<F>)> {
@@ -1294,6 +1302,28 @@ base class EagerDir protected {
       }
     });
     result
+  }
+
+  // Delta query restricted to input directories (which retain per-entry ticks
+  // and tombstones) for cross-context synchronization (`import` / SKDB
+  // `importNext`). Derived directories strip ticks and tombstones and must be
+  // observed via `FeedDir`.
+  fun inputChangesAfter(tick: Tick): (Bool, SortedSet<Key>) {
+    invariant(
+      this.input,
+      "inputChangesAfter is only valid on input directories; use FeedDir for derived directories",
+    );
+    this.tombLimit match {
+    | Some(limit) if (tick.value <= limit.value) ->
+      return (true, this.getAllKeysWithValues())
+    | _ -> void
+    };
+    (
+      false,
+      this.data.getChangesAfter(tick).union(
+        this.fixedData.getChangesAfter(tick),
+      ),
+    )
   }
 
   protected static fun fixedMapData(
@@ -1918,7 +1948,7 @@ base class EagerDir protected {
     this.data.maybeGetValues(key) match {
     | None() -> this.fixedData.getFilesExcept(key, None())
     | Some(
-      Node{key => source, value => (_, files), left => Nil(), right => Nil()},
+      Node{key => source, value => files, left => Nil(), right => Nil()},
     ) ->
       if (files.isEmpty()) {
         this.fixedData.getFilesExcept(key, Some(source))
@@ -2497,6 +2527,7 @@ base class EagerDir protected {
                   !map = map.set(
                     context.getTick(),
                     false,
+                    this.input,
                     opkSrc,
                     opkSrc,
                     out.toArray(),
@@ -2537,7 +2568,7 @@ base class EagerDir protected {
         } else {
           first: ?Array<File> = None();
           acc: ?mutable Vector<File> = None();
-          for ((_, arr) in map.map.values()) {
+          for (arr in map.map.values()) {
             if (arr.isEmpty()) continue;
             acc match {
             | Some(v) -> for (f in arr) v.push(f)
@@ -2574,10 +2605,10 @@ base class EagerDir protected {
               for (f in arr) v.push(f)
             };
             !left = fixedIter.next()
-          | (None(), Some((_, entry))) ->
-            for (f in entry.i1) v.push(f);
+          | (None(), Some((_, arr))) ->
+            for (f in arr) v.push(f);
             !right = mapIter.next()
-          | (Some((_, src1, arr1)), Some((src2, entry2))) ->
+          | (Some((_, src1, arr1)), Some((src2, arr2))) ->
             src1.compare(src2) match {
             | LT() ->
               if (!map.map.containsKey(src1) && !map.tombs.containsKey(src1)) {
@@ -2585,10 +2616,10 @@ base class EagerDir protected {
               };
               !left = fixedIter.next()
             | GT() ->
-              for (f in entry2.i1) v.push(f);
+              for (f in arr2) v.push(f);
               !right = mapIter.next()
             | EQ() ->
-              for (f in entry2.i1) v.push(f);
+              for (f in arr2) v.push(f);
               !left = fixedIter.next();
               !right = mapIter.next()
             }
@@ -2618,8 +2649,8 @@ base class EagerDir protected {
                   !srcs = srcs.set(src.baseName)
                 }
               };
-              for ((src, entry) in map.map.items()) {
-                if (!entry.i1.isEmpty()) {
+              for ((src, arr) in map.map.items()) {
+                if (!arr.isEmpty()) {
                   !srcs = srcs.set(src.baseName)
                 }
               };
@@ -3152,6 +3183,10 @@ base class EagerDir protected {
     this.totalSize == 0
   }
 
+  fun unsafeIsEmpty(): Bool {
+    this.totalSize == 0
+  }
+
   fun write(context: mutable Context, baseName: Key, value: File): void {
     this.checkWritable(context);
     this.unsafeWrite(context, baseName, value);
@@ -3170,20 +3205,12 @@ base class EagerDir protected {
     this.unsafeWriteArray(context, baseName, Array[]);
   }
 
-  fun import{
-    sourceCtx: readonly Context,
-    targetCtx: mutable Context,
-    tick: Tick,
-  }: void {
+  fun import{targetCtx: mutable Context, tick: Tick}: void {
     if (!this.input || this.creator is Some _) {
       return void
     };
 
-    (isReset, changedKeys) = sourceCtx.feedChangesAfter(
-      this.dirName,
-      tick,
-      true,
-    );
+    (isReset, changedKeys) = this.inputChangesAfter(tick);
     targetCtx.unsafeMaybeGetDir(this.dirName) match {
     | None() -> void
     | Some(EagerDir{input => true}) ->

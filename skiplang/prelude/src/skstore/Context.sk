@@ -2411,32 +2411,38 @@ mutable class Context private {
   mutable fun setDir(dir: Dir): void {
     this.requireWritable();
     dirName = dir.getDirName();
-    newDir = dir match {
-    | eager @ EagerDir _ ->
-      this.feedsByTarget.maybeGet(dirName) match {
-      | Some(attached) if (!attached.isEmpty()) ->
-        replaced = this.unsafeMaybeGetEagerDir(dirName) match {
-        | None() -> true
-        | Some(oldDir) -> oldDir.created != eager.created
-        };
-        if (replaced) {
-          for (feedName in attached) {
-            this.maybeGetFeedDir(feedName).each(feed -> {
-              this.clearDirtyFeed(feedName);
-              this.setFeedDir(feed.resetAt(this.tick, Some(dirName)));
-              this.markFeedChanged(feedName)
-            })
+    newDir = if (this.feedsByTarget.isEmpty()) {
+      dir
+    } else {
+      dir match {
+      | eager @ EagerDir _ ->
+        this.feedsByTarget.maybeGet(dirName) match {
+        | Some(attached) if (!attached.isEmpty()) ->
+          replaced = this.unsafeMaybeGetEagerDir(dirName) match {
+          | None() -> true
+          | Some(oldDir) -> oldDir.created != eager.created
           };
-          eager.withFeeds(eager.feeds.union(attached))
-        } else {
-          dir
+          if (replaced) {
+            for (feedName in attached) {
+              this.maybeGetFeedDir(feedName).each(feed -> {
+                this.clearDirtyFeed(feedName);
+                this.setFeedDir(feed.resetAt(this.tick, Some(dirName)));
+                this.markFeedChanged(feedName)
+              })
+            };
+            eager.withFeeds(eager.feeds.union(attached))
+          } else {
+            dir
+          }
+        | _ -> dir
         }
       | _ -> dir
       }
-    | _ -> dir
     };
     this.!dirs = this.dirs.set(this.tick, dirName, newDir);
-    this.unrecordDeletedDir(dirName);
+    if (!this.deletedDirs.isEmpty()) {
+      this.unrecordDeletedDir(dirName)
+    };
   }
 
   mutable fun attachFeedTarget(feedName: DirName, targetName: DirName): void {
@@ -2472,8 +2478,15 @@ mutable class Context private {
         | None() -> SortedSet[]
         };
         (true, allKeys)
+      } else if (isReset) {
+        (true, keys)
       } else {
-        (isReset, keys)
+        if (this.tick >= since) {
+          this.dirtyFeeds.maybeGet(feedName).each(dirtyKeys ->
+            !keys = keys.union(dirtyKeys)
+          )
+        };
+        (false, keys)
       }
     | None() ->
       if (includeAllOnReset) {
@@ -2486,6 +2499,10 @@ mutable class Context private {
         (true, SortedSet[])
       }
     }
+  }
+
+  readonly fun dirtyKeysForFeed(feedName: DirName): ?SortedSet<Key> {
+    this.dirtyFeeds.maybeGet(feedName)
   }
 
   readonly fun maybeGetFeedDir(feedName: DirName): ?FeedDir {
@@ -2984,7 +3001,7 @@ fun import(
   for (dirName in changedDirNames) {
     sourceCtx.unsafeMaybeGetDir(dirName) match {
     | None() -> targetCtx.removeDir(dirName)
-    | Some(dir @ EagerDir _) -> dir.import{sourceCtx, targetCtx, tick}
+    | Some(dir @ EagerDir _) -> dir.import{targetCtx, tick}
     | _ -> void
     }
   };
@@ -3464,7 +3481,11 @@ fun gContextInit(context: Context, fork: ?String = None()): void {
 // `Contexts.snapshots`. While registered, `sk_context_sync_commit` preserves
 // the snapshot in shared memory with zero copying and `minActiveTick()` stays
 // pinned at or below `snap.tick`.
-fun acquireContextSnapshot(
+// Untracked because these read/mutate global `Contexts` state outside tracked
+// dependencies (preventing CSE from merging calls); `@allow_tracked_call`
+// keeps tracked callers such as `FeedDispatcher.flushFromContexts` compiling.
+@allow_tracked_call
+untracked fun acquireContextSnapshot(
   name: String,
   from: ?String = None(),
   isSync: Bool = false,
@@ -3484,7 +3505,8 @@ fun acquireContextSnapshot(
   snap
 }
 
-fun releaseContextSnapshot(name: String, isSync: Bool = false): void {
+@allow_tracked_call
+untracked fun releaseContextSnapshot(name: String, isSync: Bool = false): void {
   gGlobalLock();
   contexts = gContextsGetNoLock();
   if (!contexts.snapshots.containsKey(name)) {
@@ -3499,7 +3521,8 @@ fun releaseContextSnapshot(name: String, isSync: Bool = false): void {
   gGlobalUnlock();
 }
 
-fun withContextSnapshot<T>(
+@allow_tracked_call
+untracked fun withContextSnapshot<T>(
   name: String,
   f: ContextSnapshot -> T,
   from: ?String = None(),
@@ -3516,7 +3539,8 @@ fun withContextSnapshot<T>(
   }
 }
 
-fun getMinActiveTick(): Tick {
+@allow_tracked_call
+untracked fun getMinActiveTick(): Tick {
   gGlobalLock();
   contexts = gContextsGetNoLock();
   minTick = contexts.minActiveTick();
