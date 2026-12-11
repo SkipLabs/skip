@@ -1182,8 +1182,38 @@ tui_wrap() { # $1=text $2=width [$3=cont_indent]; populates TUI_WRAPPED array wi
     done
 }
 
+tui_slice_pan() { # $1=text $2=width $3=pan -> single-line slice shifted right by pan cols with ellipsis
+    local s=$1 w=$2 pan=${3:-0} lead="‹"
+    s=${s//$'\t'/  }
+    s=${s//$'\r'/}
+    s=${s//$'\n'/ }
+    [ "$w" -le 0 ] && return 0
+    if [ "$pan" -le 0 ]; then
+        tui_ellipsize "$s" "$w"
+        return 0
+    fi
+    if [ "${#s}" -le "$pan" ]; then
+        return 0
+    fi
+    [ "${#lead}" -gt 1 ] && lead="<"
+    if [ "$w" -le "${#lead}" ]; then
+        printf '%s' "${s:$pan:$w}"
+    else
+        printf '%s%s' "$lead" "$(tui_ellipsize "${s:$pan}" "$((w - ${#lead}))")"
+    fi
+}
+
 tui_push_wrapped() { # $1=ansi_prefix $2=text $3=width [$4=cont_indent]; appends boxed rows to caller's frame[]
     local pfx=$1 text=$2 w=$3 indent=${4:-} seg
+    if [ "${UI_WRAP:-1}" = "0" ]; then
+        seg=$(tui_slice_pan "$text" "$w" "${UI_PAN:-0}")
+        if [ -n "$pfx" ]; then
+            frame+=("│ ${pfx}$(tui_fit "$seg" "$w")${C_RESET} │")
+        else
+            frame+=("│ $(tui_fit "$seg" "$w") │")
+        fi
+        return 0
+    fi
     tui_wrap "$text" "$w" "$indent"
     for seg in ${TUI_WRAPPED[@]+"${TUI_WRAPPED[@]}"}; do
         if [ -n "$pfx" ]; then
@@ -1212,10 +1242,14 @@ tui_emit_log_rows() { # $1=board_json $2=logroom $3=width; appends up to $logroo
         if [[ "$line" =~ $re ]]; then
             line="[${BASH_REMATCH[1]}]${BASH_REMATCH[2]}"
         fi
-        tui_wrap "$line" "$cw" "  "
-        for seg in ${TUI_WRAPPED[@]+"${TUI_WRAPPED[@]}"}; do
-            wrapped_logs+=("$seg")
-        done
+        if [ "${UI_WRAP:-1}" = "0" ]; then
+            wrapped_logs+=("$(tui_slice_pan "$line" "$cw" "${UI_PAN:-0}")")
+        else
+            tui_wrap "$line" "$cw" "  "
+            for seg in ${TUI_WRAPPED[@]+"${TUI_WRAPPED[@]}"}; do
+                wrapped_logs+=("$seg")
+            done
+        fi
     done
     local total=${#wrapped_logs[@]} start=0 i
     if [ "$total" -gt "$logroom" ]; then
@@ -1238,10 +1272,10 @@ tui_footer() { # $1=interval $2=width -> adaptive footer text (with surrounding 
     local max=$((w - 4))
     [ "$max" -lt 10 ] && max=10
     local -a tiers=(
-        " ↑/↓:sel${sep}s:start/stop${sep}p:pause${sep}i:detail${sep}l:enqueue${sep}u:unauto${sep}o:open${sep}R:retry-red${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
-        " ↑/↓:sel${sep}s:start/stop${sep}p:pause${sep}i:detail${sep}l:enqueue${sep}u:unauto${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
-        " ↑/↓:sel${sep}s:start/stop${sep}i:detail${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
-        " ↑/↓:sel${sep}s:bot${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
+        " ↑/↓:sel${sep}s:start/stop${sep}p:pause${sep}i:detail${sep}l:enqueue${sep}u:unauto${sep}o:open${sep}R:retry-red${sep}w:wrap${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
+        " ↑/↓:sel${sep}s:start/stop${sep}p:pause${sep}i:detail${sep}l:enqueue${sep}u:unauto${sep}w:wrap${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
+        " ↑/↓:sel${sep}s:start/stop${sep}i:detail${sep}w:wrap${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
+        " ↑/↓:sel${sep}s:bot${sep}w:wrap${sep}L:log${sep}?:help${sep}q:quit (${interval}s) "
         " s:bot${sep}L:log${sep}?:help${sep}q:quit "
         " ?:help${sep}q:quit "
     )
@@ -1290,6 +1324,8 @@ UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
 UI_DEP_IDX=0
 UI_DEP_PR=""
 UI_DEP_COUNT=0
+UI_WRAP=1
+UI_PAN=0
 UI_RESIZED=0
 
 fetch_bot_disabled_prs() { # on-demand query for open un-queued PRs whose auto-merge the bot disabled
@@ -1453,6 +1489,8 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "  Navigation:"
             "    j / ↓        Select next PR in queue"
             "    k / ↑        Select previous PR in queue"
+            "    w            Toggle line wrapping (on by default)"
+            "    ← / → (< / >) Pan horizontally by 12 cols (switches to nowrap; 0 resets)"
             "  Bot & Queue:"
             "    s            Start or stop the background merge-bot daemon"
             "    p            Pause or resume daemon gracefully (finishes current PR)"
@@ -1782,7 +1820,11 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 meta_w=$((2 + w_pr + 2 + w_bkt + 2 + w_det + 2))
             fi
             printf -v qindent '%*s' "$meta_w" ""
-            frame+=("│ ${C_DIM}$(tui_fit "$hdr" "$cw")${C_RESET} │")
+            if [ "${UI_WRAP:-1}" = "0" ]; then
+                frame+=("│ ${C_DIM}$(tui_fit "$(tui_slice_pan "$hdr" "$cw" "${UI_PAN:-0}")" "$cw")${C_RESET} │")
+            else
+                frame+=("│ ${C_DIM}$(tui_fit "$hdr" "$cw")${C_RESET} │")
+            fi
             for line in ${rows[@]+"${rows[@]}"}; do
                 IFS=$'\t' read -r bucket num est mss sreason cdone ctot failed_s via_s title <<<"$line"
                 local col="$C_RESET" prefix="  "
@@ -1855,10 +1897,24 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         frame+=("│ $(tui_fit "" "$cw") │")
     done
     # render: assemble full frame into one buffer for flicker-free redraw
-    local out i footer upd_badge=""
+    local out i footer upd_badge="" mode_badge=""
     [ -n "$UI_UPDATE_BLOB" ] && upd_badge="  [update: !]"
+    if [ "${UI_WRAP:-1}" = "0" ]; then
+        if [ "${UI_PAN:-0}" -gt 0 ]; then
+            mode_badge="  [pan +${UI_PAN}]"
+        else
+            mode_badge="  [nowrap]"
+        fi
+    fi
     footer=$(tui_footer "$interval" "$W")
-    printf -v out '\033[H%s\n' "${C_BOLD}$(tui_hline '┌' " merge-bot  $(jq -r '.repo // "?"' <<<"$d")  $(jq -r '.now_local // .now // ""' <<<"$d")  [$bot_badge]  v$ver${upd_badge} " '┐' "$W")${C_RESET}"
+    local hdr_repo hdr_ts hdr_title
+    hdr_repo=$(jq -r '.repo // "?"' <<<"$d")
+    hdr_ts=$(jq -r '.now_local // .now // ""' <<<"$d")
+    hdr_title=" merge-bot  ${hdr_repo}  ${hdr_ts}  [${bot_badge}]${mode_badge}${upd_badge}  v${ver} "
+    if [ "${#hdr_title}" -gt $((W - 4)) ]; then
+        hdr_title=" ${hdr_repo#*/}  ${hdr_ts}  [${bot_badge}]${mode_badge}${upd_badge} "
+    fi
+    printf -v out '\033[H%s\n' "${C_BOLD}$(tui_hline '┌' "$hdr_title" '┐' "$W")${C_RESET}"
     for i in "${!frame[@]}"; do
         [ "$i" -ge "$body_h" ] && break
         out+="${frame[$i]}"$'\n'
@@ -1867,7 +1923,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     printf '%s' "$out"
 }
 
-tui_read_key() { # $1=timeout seconds; sets UI_KEY (UP/DOWN/ESC/char/empty) without a subshell
+tui_read_key() { # $1=timeout seconds; sets UI_KEY (UP/DOWN/LEFT/RIGHT/ESC/char/empty) without a subshell
     local timeout=$1 key="" seq="" elapsed=0
     UI_KEY=""
     # Poll in 1s ticks so SIGWINCH (window resize) redraws within <=1s on
@@ -1876,11 +1932,13 @@ tui_read_key() { # $1=timeout seconds; sets UI_KEY (UP/DOWN/ESC/char/empty) with
         if IFS= read -r -t 1 -n 1 -s key; then
             if [ "$key" = $'\033' ]; then
                 # Bash 3.2 (macOS /bin/bash) requires an integer -t timeout; arrow keys
-                # send 2 bytes immediately (`[A`/`[B` or `OA`/`OB`) so -t 1 returns at once.
+                # send 2 bytes immediately (`[A`/`[B`/`[C`/`[D` or `OA`-`OD`) so -t 1 returns at once.
                 IFS= read -r -t 1 -n 2 -s seq || true
                 case "$seq" in
                     '[A' | 'OA') UI_KEY="UP" ;;
                     '[B' | 'OB') UI_KEY="DOWN" ;;
+                    '[C' | 'OC') UI_KEY="RIGHT" ;;
+                    '[D' | 'OD') UI_KEY="LEFT" ;;
                     *) UI_KEY="ESC" ;;
                 esac
             elif [ -z "$key" ] || [ "$key" = $'\n' ] || [ "$key" = $'\r' ]; then
@@ -2143,6 +2201,41 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             if [ "$UI_LOG_FULL" = "1" ]; then
                 UI_LOG_SCROLL=0
                 return 3
+            fi
+            return 3
+            ;;
+        w)
+            UI_WRAP=$((1 - UI_WRAP))
+            UI_PAN=0
+            if [ "$UI_WRAP" = "1" ]; then
+                UI_MSG="Wrap: ON"
+            else
+                UI_MSG="Wrap: OFF (←/→ pan · 0 reset)"
+            fi
+            return 3
+            ;;
+        RIGHT | '>')
+            UI_WRAP=0
+            UI_PAN=$((UI_PAN + 12))
+            UI_MSG="Pan +${UI_PAN} (←/→ pan · 0 reset · w wrap)"
+            return 3
+            ;;
+        LEFT | '<')
+            if [ "$UI_PAN" -gt 0 ]; then
+                UI_PAN=$((UI_PAN - 12))
+                [ "$UI_PAN" -lt 0 ] && UI_PAN=0
+                if [ "$UI_PAN" -gt 0 ]; then
+                    UI_MSG="Pan +${UI_PAN} (←/→ pan · 0 reset · w wrap)"
+                else
+                    UI_MSG="Pan reset (w to re-enable wrap)"
+                fi
+            fi
+            return 3
+            ;;
+        0)
+            if [ "$UI_PAN" -gt 0 ]; then
+                UI_PAN=0
+                UI_MSG="Pan reset"
             fi
             return 3
             ;;
@@ -4815,7 +4908,21 @@ EOF
     UI_UPDATE_BLOB="deadbeef"
     td_log_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","now_local":"14:32:05","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
     check "tui_draw: shows update badge in header when UI_UPDATE_BLOB is set" "1" "$(grep -c '\[update: !\]' <<<"$td_log_out")"
-    UI_SEL_IDX=0 UI_SEL_PR="" UI_ROW_COUNT=0 UI_MSG="" UI_HELP=0 UI_LOG_FULL=0 UI_UPDATE_BLOB=""
+    check "tui_slice_pan: shifts right with leading indicator and ellipsizes" "<567890" \
+        "$(tui_slice_pan "01234567890" 10 5)"
+    td_rc=0; tui_dispatch_key "w" || td_rc=$?
+    check "tui_dispatch_key w: toggles wrap off (rc=3)" "0/0/3" "$UI_WRAP/$UI_PAN/$td_rc"
+    td_rc=0; tui_dispatch_key "RIGHT" || td_rc=$?
+    check "tui_dispatch_key RIGHT: pans +12 in nowrap mode (rc=3)" "0/12/3" "$UI_WRAP/$UI_PAN/$td_rc"
+    local td_pan_out
+    td_pan_out=$(COLUMNS=60 LINES=20 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":["01234567890123456789012345678901234567890123456789012345PAN_VISIBLE"]}' 5 </dev/null)
+    check "tui_draw: shows [pan +12] badge and reveals panned tail" "1/1" \
+        "$(grep -c '\[pan +12\]' <<<"$td_pan_out")/$(grep -c 'PAN_VISIBLE' <<<"$td_pan_out")"
+    td_rc=0; tui_dispatch_key "LEFT" || td_rc=$?
+    check "tui_dispatch_key LEFT: pans back to 0 (rc=3)" "0/3" "$UI_PAN/$td_rc"
+    td_rc=0; tui_dispatch_key "w" || td_rc=$?
+    check "tui_dispatch_key w: toggles wrap back on (rc=3)" "1/0/3" "$UI_WRAP/$UI_PAN/$td_rc"
+    UI_SEL_IDX=0 UI_SEL_PR="" UI_ROW_COUNT=0 UI_MSG="" UI_HELP=0 UI_LOG_FULL=0 UI_WRAP=1 UI_PAN=0 UI_UPDATE_BLOB=""
 
     # bot_pid: empty with no lock, empty with stale lock, returns pid when alive
     local bpdir saved_bp_sd
