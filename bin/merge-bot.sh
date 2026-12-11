@@ -619,7 +619,9 @@ JQ_DASH="$JQ_DEFS"'
   | (stacked_info($by_num; $by_branch; $base)) as $st
   | {
       number, title,
+      author: (.author.login // ""),
       branch: .headRefName,
+      head: ((.headRefOid // "") | .[0:8]),
       mss: .mergeStateStatus,
       ci: $cs,
       failed: failed_checks,
@@ -908,6 +910,7 @@ UI_ROW_COUNT=0
 UI_MSG=""
 UI_HELP=0
 UI_LOG_FULL=0
+UI_DETAIL=0
 UI_RESIZED=0
 UI_KEY=""
 UI_STTY=""
@@ -1049,6 +1052,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    R            Run retry-red in background (stop bot first)"
             "    U            Run retry-red --include-unautod in background (stop bot first)"
             "  Selected PR:"
+            "    i / Enter    Toggle inline detail view for selected PR"
             "    o            Open selected PR in browser"
             "    u            Remove selected PR from queue (disable auto-merge + '${QUEUE_LABEL}')"
             "    a            Abort rebase & clean up worktree for selected PR"
@@ -1088,6 +1092,56 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         for line in ${logrows[@]+"${logrows[@]}"}; do
             frame+=("│ ${C_DIM}$(tui_fit "$line" "$cw")${C_RESET} │")
         done
+    elif [ "$UI_DETAIL" = "1" ] && [ -n "$UI_SEL_PR" ]; then
+        frame+=("$(tui_hline '├' " PR #$UI_SEL_PR DETAIL (press i, Enter, or Esc to close) " '┤' "$W")")
+        local dj
+        dj=$(jq -c --argjson n "$UI_SEL_PR" '(.dash // [])[] | select(.number == $n)' <<<"$d" 2>/dev/null | head -n 1 || true)
+        if [ -z "$dj" ]; then
+            frame+=("│ $(tui_fit "  PR #$UI_SEL_PR is no longer in the queue" "$cw") │")
+        else
+            local d_title d_author d_branch d_head d_bkt d_mss d_ci d_est d_cdone d_ctot d_via d_sreason
+            d_title=$(jq -r '.title // ""' <<<"$dj")
+            d_author=$(jq -r '.author // "?"' <<<"$dj")
+            d_branch=$(jq -r '.branch // "?"' <<<"$dj")
+            d_head=$(jq -r '.head // "?"' <<<"$dj")
+            d_bkt=$(jq -r '.bucket // "?"' <<<"$dj")
+            d_mss=$(jq -r '.mss // "?"' <<<"$dj")
+            d_ci=$(jq -r '.ci // "?"' <<<"$dj")
+            d_est=$(jq -r '.est // 0' <<<"$dj")
+            d_cdone=$(jq -r '.checksDone // 0' <<<"$dj")
+            d_ctot=$(jq -r '.checksTotal // 0' <<<"$dj")
+            d_sreason=$(jq -r '.stackedReason // ""' <<<"$dj")
+            d_via=$(jq -r 'if (.hasAuto // false) and (.hasLabel // false) then "auto+label" elif (.viaLabel // false) or (.hasLabel // false) then "label" else "auto" end' <<<"$dj")
+            frame+=("│ ${C_BOLD}$(tui_fit "  #$UI_SEL_PR  $d_title" "$cw")${C_RESET} │")
+            frame+=("│ $(tui_fit "  Author: @$d_author   Branch: $d_branch   Head: $d_head" "$cw") │")
+            frame+=("│ $(tui_fit "  Bucket: $d_bkt   Queue: $d_via   Merge: $d_mss" "$cw") │")
+            frame+=("│ $(tui_fit "  CI: $d_ci (${d_cdone}/${d_ctot} checks)   Est: $(tui_fmt_dur "$d_est")" "$cw") │")
+            if [ -n "$d_sreason" ]; then
+                frame+=("│ ${C_CYAN}$(tui_fit "  Stacked: $d_sreason" "$cw")${C_RESET} │")
+            fi
+            local -a dfails=()
+            while IFS= read -r line; do [ -n "$line" ] && dfails+=("$line"); done < <(jq -r '(.failed // [])[]' <<<"$dj")
+            if [ "${#dfails[@]}" -gt 0 ]; then
+                frame+=("│ ${C_RED}$(tui_fit "  Failing checks (${#dfails[@]}):" "$cw")${C_RESET} │")
+                for line in "${dfails[@]}"; do
+                    frame+=("│ ${C_RED}$(tui_fit "    - $line" "$cw")${C_RESET} │")
+                done
+            fi
+            # Show latest fixer verdict if present on disk
+            if [ -n "${STATE_DIR:-}" ] && [ -d "$STATE_DIR/verdicts" ]; then
+                local vfile="" vf vline
+                for vf in "$STATE_DIR/verdicts/pr-${UI_SEL_PR}-"*; do
+                    [ -f "$vf" ] || continue
+                    if [ -z "$vfile" ] || [ "$vf" -nt "$vfile" ]; then
+                        vfile=$vf
+                    fi
+                done
+                if [ -n "$vfile" ]; then
+                    vline=$(head -n 1 "$vfile" 2>/dev/null || true)
+                    frame+=("│ ${C_YELLOW}$(tui_fit "  Last fixer verdict: $vline" "$cw")${C_RESET} │")
+                fi
+            fi
+        fi
     else
         local -a racing_rows=()
         while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), ((.checksDone // 0)|tostring), ((.checksTotal // 0)|tostring), .title] | @tsv' <<<"$d")
@@ -1115,7 +1169,6 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 frame+=("│ ${C_BLUE}$(tui_fit "$rline" "$cw")${C_RESET} │")
             done
         fi
-        frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge / merge-queue) ' '┤' "$W")")
         local -a rows=()
         local sreason cdone ctot failed_s via_s idx=0
         while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [
@@ -1135,6 +1188,19 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             .title
         ] | @tsv' <<<"$d")
         UI_ROW_COUNT=${#rows[@]}
+        local q_hdr=" QUEUE "
+        if [ "$UI_ROW_COUNT" -gt 0 ]; then
+            local q_est_sum=0
+            q_est_sum=$(jq -r '[(.dash // [])[] | select(.bucket | IN("rebase","wait-merge","ci-running")) | (.est // 0)] | add // 0' <<<"$d" 2>/dev/null || echo 0)
+            local q_plural="PRs"
+            [ "$UI_ROW_COUNT" -eq 1 ] && q_plural="PR"
+            if [ "${q_est_sum:-0}" -gt 0 ]; then
+                q_hdr=" QUEUE (${UI_ROW_COUNT} ${q_plural} · ~$(tui_fmt_dur "$q_est_sum") est) "
+            else
+                q_hdr=" QUEUE (${UI_ROW_COUNT} ${q_plural}) "
+            fi
+        fi
+        frame+=("$(tui_hline '├' "$q_hdr" '┤' "$W")")
         if [ "$UI_ROW_COUNT" -eq 0 ]; then
             UI_SEL_IDX=0
             UI_SEL_PR=""
@@ -1268,6 +1334,8 @@ tui_read_key() { # $1=timeout seconds; sets UI_KEY (UP/DOWN/ESC/char/empty) with
                     '[B' | 'OB') UI_KEY="DOWN" ;;
                     *) UI_KEY="ESC" ;;
                 esac
+            elif [ -z "$key" ] || [ "$key" = $'\n' ] || [ "$key" = $'\r' ]; then
+                UI_KEY="ENTER"
             else
                 UI_KEY="$key"
             fi
@@ -1315,11 +1383,23 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
         '?' | h)
             UI_HELP=$((1 - UI_HELP))
             UI_LOG_FULL=0
+            UI_DETAIL=0
             return 3
             ;;
         L)
             UI_LOG_FULL=$((1 - UI_LOG_FULL))
             UI_HELP=0
+            UI_DETAIL=0
+            return 3
+            ;;
+        i | ENTER)
+            if [ -z "$UI_SEL_PR" ]; then
+                UI_MSG="No PR selected"
+                return 3
+            fi
+            UI_DETAIL=$((1 - UI_DETAIL))
+            UI_HELP=0
+            UI_LOG_FULL=0
             return 3
             ;;
         ESC)
@@ -1329,6 +1409,10 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             fi
             if [ "$UI_LOG_FULL" = "1" ]; then
                 UI_LOG_FULL=0
+                return 3
+            fi
+            if [ "$UI_DETAIL" = "1" ]; then
+                UI_DETAIL=0
                 return 3
             fi
             return 3
@@ -3384,6 +3468,8 @@ EOF
     check "tui_draw: aligns queue columns with header (incl. VIA)" "1" "$(grep -c 'PR.*BUCKET.*VIA.*DETAIL.*STATUS.*TITLE' <<<"$td_out")"
     check "tui_draw: shows queue source (auto/label/auto+lbl) and failing check name" "1/1/1" \
         "$(grep -c '#10.*auto.*est=2m' <<<"$td_out")/$(grep -c '#11.*label.*est=1m' <<<"$td_out")/$(grep -c '#12.*auto+lbl.*red: compiler-tests +1' <<<"$td_out")"
+    check "tui_draw: shows queue PR count and active est total in header" "1" \
+        "$(grep -c 'QUEUE (3 PRs · ~3m est)' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
     check "tui_draw: hides IN-FLIGHT WORKTREES when empty" "0" "$(grep -c 'IN-FLIGHT WORKTREES' <<<"$td_out")"
     local td_wt_out
@@ -3428,6 +3514,15 @@ EOF
         "$(grep -c 'LOG (last: 12s ago' <<<"$td_log_out")/$(grep -c 'QUEUE (' <<<"$td_log_out")/$(grep -c 'line-b' <<<"$td_log_out")"
     td_rc=0; tui_dispatch_key "ESC" || td_rc=$?
     check "tui_dispatch_key ESC: closes full-screen LOG (rc=3)" "0/3" "$UI_LOG_FULL/$td_rc"
+    UI_SEL_PR="12"
+    td_rc=0; tui_dispatch_key "ENTER" || td_rc=$?
+    check "tui_dispatch_key ENTER: toggles PR detail view (rc=3)" "1/3" "$UI_DETAIL/$td_rc"
+    local td_det_out
+    td_det_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5 </dev/null)
+    check "tui_draw: inline PR detail shows failing checks" "1/1/1" \
+        "$(grep -c 'PR #12 DETAIL' <<<"$td_det_out")/$(grep -c 'ci/circleci: compiler-tests' <<<"$td_det_out")/$(grep -c 'actionlint' <<<"$td_det_out")"
+    td_rc=0; tui_dispatch_key "ESC" || td_rc=$?
+    check "tui_dispatch_key ESC: closes PR detail view (rc=3)" "0/3" "$UI_DETAIL/$td_rc"
     td_rc=0; tui_dispatch_key "!" || td_rc=$?
     check "tui_dispatch_key !: signals reload (rc=4)" "4" "$td_rc"
     UI_UPDATE_BLOB="deadbeef"
