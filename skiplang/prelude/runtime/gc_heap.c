@@ -29,6 +29,7 @@
 #ifdef SKIP64
 #include <inttypes.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -3217,12 +3218,43 @@ static void sk_gc_collect_minor_internal(void) {
 }
 
 #ifdef SKIP64
+static inline void sk_gc_cpu_relax(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ __volatile__("isb" ::: "memory");
+#else
+  __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+#define SK_GC_PAR_CHUNK_SIZE 256U
+#define SK_GC_PAR_DONATE_THRESHOLD 10U
+
+typedef struct sk_gc_par_chunk {
+  struct sk_gc_par_chunk* next;
+  size_t count;
+  void* items[SK_GC_PAR_CHUNK_SIZE];
+} sk_gc_par_chunk_t;
+
+typedef struct {
+  pthread_mutex_t mu;
+  sk_gc_par_chunk_t* head;
+  sk_gc_par_chunk_t* free_list;
+  uint32_t total_workers;
+  // Packed atomic state: (avail_chunks << 32) | active_workers.
+  // Marking terminates iff state == 0 (no active workers and no queued chunks),
+  // avoiding any mutex/condvar traffic on the balanced completion path.
+  __attribute__((aligned(64))) uint64_t state;
+} sk_gc_par_steal_t;
+
 typedef struct {
   const sk_gc_heap_t* heap;
   void** roots;
   size_t* shared_idx;
   size_t frontier_end;
   size_t chunk_size;
+  sk_gc_par_steal_t* steal;
   uintptr_t vt_4g[SK_GC_VT4G_MAX];
   uint32_t vt_4g_count;
   uintptr_t* arr_vts;
@@ -3268,9 +3300,129 @@ __attribute__((noinline)) static void sk_gc_par_record_vtable(
   }
 }
 
+static void sk_gc_par_steal_donate(sk_gc_par_steal_t* steal,
+                                   sk_gc_mark_stack_t* stack) {
+  if (pthread_mutex_trylock(&steal->mu) != 0) return;
+  uint64_t st = __atomic_load_n(&steal->state, __ATOMIC_RELAXED);
+  uint32_t active = (uint32_t)st;
+  uint32_t avail = (uint32_t)(st >> 32);
+  if (active >= steal->total_workers ||
+      avail >= (steal->total_workers - active) ||
+      stack->head < SK_GC_PAR_DONATE_THRESHOLD) {
+    pthread_mutex_unlock(&steal->mu);
+    return;
+  }
+  sk_gc_par_chunk_t* chunk = steal->free_list;
+  if (chunk != NULL) {
+    steal->free_list = chunk->next;
+  } else {
+    pthread_mutex_unlock(&steal->mu);
+    chunk = (sk_gc_par_chunk_t*)sk_gc_sys_alloc(sizeof(sk_gc_par_chunk_t));
+    pthread_mutex_lock(&steal->mu);
+    st = __atomic_load_n(&steal->state, __ATOMIC_RELAXED);
+    active = (uint32_t)st;
+    avail = (uint32_t)(st >> 32);
+    if (active >= steal->total_workers ||
+        avail >= (steal->total_workers - active) ||
+        stack->head < SK_GC_PAR_DONATE_THRESHOLD) {
+      chunk->next = steal->free_list;
+      steal->free_list = chunk;
+      pthread_mutex_unlock(&steal->mu);
+      return;
+    }
+  }
+  size_t n;
+  if (stack->head <= 64) {
+    // Donate the single shallowest entry (the largest top-level subtree) so
+    // each idle thief receives a coarse disjoint subtree instead of draining
+    // half the stack into one thief and triggering a donation storm.
+    n = 1;
+    chunk->items[0] = stack->data[0];
+    memmove(stack->data, stack->data + 1, (stack->head - 1) * sizeof(void*));
+    stack->head--;
+  } else {
+    n = stack->head / 2;
+    if (n > SK_GC_PAR_CHUNK_SIZE) n = SK_GC_PAR_CHUNK_SIZE;
+    if (stack->head <= 512) {
+      // Donate the oldest (shallowest) entries from the bottom of the DFS stack
+      // so stolen work receives top-level subtrees rather than tiny leaves.
+      memcpy(chunk->items, stack->data, n * sizeof(void*));
+      size_t rem = stack->head - n;
+      memmove(stack->data, stack->data + n, rem * sizeof(void*));
+      stack->head = rem;
+    } else {
+      stack->head -= n;
+      memcpy(chunk->items, stack->data + stack->head, n * sizeof(void*));
+    }
+  }
+  chunk->count = n;
+  chunk->next = steal->head;
+  steal->head = chunk;
+  __atomic_fetch_add(&steal->state, (uint64_t)1 << 32, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&steal->mu);
+}
+
+static int sk_gc_par_steal_take(sk_gc_par_steal_t* steal,
+                                sk_gc_mark_stack_t* stack) {
+  void* tmp[SK_GC_PAR_CHUNK_SIZE];
+  uint64_t st = __atomic_sub_fetch(&steal->state, 1ULL, __ATOMIC_ACQ_REL);
+  uint32_t spins = 0;
+  for (;;) {
+    if (st == 0) {
+      return 0;
+    }
+    if ((st >> 32) > 0) {
+      pthread_mutex_lock(&steal->mu);
+      if (steal->head != NULL) {
+        sk_gc_par_chunk_t* chunk = steal->head;
+        steal->head = chunk->next;
+        size_t n = chunk->count;
+        memcpy(tmp, chunk->items, n * sizeof(void*));
+        chunk->next = steal->free_list;
+        steal->free_list = chunk;
+        // Atomically transition avail_chunks -= 1 and active_workers += 1
+        // without state ever passing through 0.
+        __atomic_fetch_add(&steal->state, (uint64_t)1 - ((uint64_t)1 << 32),
+                           __ATOMIC_ACQ_REL);
+        pthread_mutex_unlock(&steal->mu);
+        for (size_t i = 0; i < n; i++) {
+          sk_gc_mark_stack_push(stack, tmp[i]);
+        }
+        return 1;
+      }
+      pthread_mutex_unlock(&steal->mu);
+    }
+    if (++spins < 1024U) {
+      sk_gc_cpu_relax();
+    } else {
+      sched_yield();
+      spins = 0;
+    }
+    st = __atomic_load_n(&steal->state, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void sk_gc_par_steal_free_chunks(sk_gc_par_steal_t* steal) {
+  sk_gc_par_chunk_t* c = steal->head;
+  while (c != NULL) {
+    sk_gc_par_chunk_t* next = c->next;
+    sk_gc_sys_free(c, sizeof(sk_gc_par_chunk_t));
+    c = next;
+  }
+  steal->head = NULL;
+  c = steal->free_list;
+  while (c != NULL) {
+    sk_gc_par_chunk_t* next = c->next;
+    sk_gc_sys_free(c, sizeof(sk_gc_par_chunk_t));
+    c = next;
+  }
+  steal->free_list = NULL;
+}
+
 static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
                                sk_gc_mark_stack_t* persistent_stack) {
   const sk_gc_heap_t* h = job->heap;
+  sk_gc_par_steal_t* steal = job->steal;
   // Copy the persistent mark-stack header into a local variable so its
   // `data`/`head`/`cap` fields stay in registers and never false-share with
   // `g_gc_pool` state during parallel marking.
@@ -3278,18 +3430,44 @@ static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
   sk_gc_mark_stack_init(&stack, STACK_INIT_CAPACITY);
   sk_gc_block_t* last_blk = NULL;
   size_t chunk_size = job->chunk_size;
+  uint32_t pops = 0;
+  int frontier_done = 0;
   for (;;) {
-    size_t start =
-        __atomic_fetch_add(job->shared_idx, chunk_size, __ATOMIC_RELAXED);
-    if (start >= job->frontier_end) break;
-    size_t end = start + chunk_size;
-    if (end > job->frontier_end) end = job->frontier_end;
-    for (size_t i = start; i < end; i++) {
-      if (job->roots[i] != NULL) {
-        sk_gc_mark_stack_push(&stack, job->roots[i]);
+    if (!frontier_done) {
+      size_t start =
+          __atomic_fetch_add(job->shared_idx, chunk_size, __ATOMIC_RELAXED);
+      if (start < job->frontier_end) {
+        size_t end = start + chunk_size;
+        if (end > job->frontier_end) end = job->frontier_end;
+        for (size_t i = start; i < end; i++) {
+          if (job->roots[i] != NULL) {
+            sk_gc_mark_stack_push(&stack, job->roots[i]);
+          }
+        }
+      } else {
+        frontier_done = 1;
+      }
+    }
+    if (stack.head == 0) {
+      if (!frontier_done) continue;
+      if (steal == NULL || !sk_gc_par_steal_take(steal, &stack)) {
+        break;
       }
     }
     while (stack.head > 0) {
+      if (steal != NULL &&
+          __builtin_expect(
+              (++pops & 31U) == 0 && stack.head >= SK_GC_PAR_DONATE_THRESHOLD,
+              0)) {
+        uint64_t st = __atomic_load_n(&steal->state, __ATOMIC_RELAXED);
+        uint32_t active = (uint32_t)st;
+        uint32_t avail = (uint32_t)(st >> 32);
+        if (__builtin_expect(active < steal->total_workers &&
+                                 avail < (steal->total_workers - active),
+                             0)) {
+          sk_gc_par_steal_donate(steal, &stack);
+        }
+      }
       char* obj = (char*)sk_gc_mark_stack_pop(&stack);
       if (obj == NULL) continue;
       sk_gc_block_t* blk = sk_gc_find_block_cached(h, obj, &last_blk);
@@ -3394,16 +3572,6 @@ static void sk_gc_par_sweep_run(sk_gc_par_sweep_job_t* job) {
   }
 }
 
-static inline void sk_gc_cpu_relax(void) {
-#if defined(__x86_64__) || defined(_M_X64)
-  __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(_M_ARM64)
-  __asm__ __volatile__("isb" ::: "memory");
-#else
-  __asm__ __volatile__("" ::: "memory");
-#endif
-}
-
 #define SK_GC_PAR_MAX_THREADS 16U
 #define SK_GC_POOL_MAX_WORKERS (SK_GC_PAR_MAX_THREADS - 1U)
 #define SK_GC_POOL_MARK_STACK_KEEP_CAP 65536U
@@ -3433,6 +3601,7 @@ typedef struct {
   sk_gc_par_mark_job_t* mark_jobs;
   sk_gc_par_sweep_job_t* sweep_jobs;
   sk_gc_mark_stack_t main_mark_stack;
+  sk_gc_par_steal_t steal;
   int shutting_down;
   int atexit_done;
 } sk_gc_pool_t;
@@ -3442,6 +3611,7 @@ static sk_gc_pool_t g_gc_pool = {
     .mu = PTHREAD_MUTEX_INITIALIZER,
     .work_cv = PTHREAD_COND_INITIALIZER,
     .done_cv = PTHREAD_COND_INITIALIZER,
+    .steal = {.mu = PTHREAD_MUTEX_INITIALIZER},
 };
 
 static void* sk_gc_pool_worker_main(void* arg) {
@@ -3559,6 +3729,10 @@ static void sk_gc_pool_atfork_child(void) {
   g_gc_pool.sweep_jobs = NULL;
   g_gc_pool.shutting_down = 0;
   g_gc_pool.atexit_done = 0;
+  (void)pthread_mutex_init(&g_gc_pool.steal.mu, NULL);
+  g_gc_pool.steal.head = NULL;
+  g_gc_pool.steal.total_workers = 0;
+  __atomic_store_n(&g_gc_pool.steal.state, 0, __ATOMIC_RELAXED);
   (void)pthread_mutex_init(&g_gc_pool.dispatch_mu, NULL);
 }
 
@@ -3588,6 +3762,7 @@ static void sk_gc_pool_shutdown(void) {
   __atomic_store_n(&g_gc_pool.atomic_shutdown, 0, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&g_gc_pool.mu);
 
+  sk_gc_par_steal_free_chunks(&g_gc_pool.steal);
   sk_gc_mark_stack_free(&g_gc_pool.main_mark_stack);
   pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
 }
@@ -3660,6 +3835,12 @@ static void sk_gc_pool_dispatch_mark(sk_gc_par_mark_job_t* jobs, uint32_t nt) {
 
   uint32_t run_workers = sk_gc_pool_ensure_workers_locked(nt - 1);
   if (run_workers > 0) {
+    g_gc_pool.steal.total_workers = 1 + run_workers;
+    __atomic_store_n(&g_gc_pool.steal.state, (uint64_t)(1 + run_workers),
+                     __ATOMIC_RELEASE);
+    for (uint32_t t = 0; t <= run_workers; t++) {
+      jobs[t].steal = &g_gc_pool.steal;
+    }
     g_gc_pool.mark_jobs = &jobs[1];
     g_gc_pool.sweep_jobs = NULL;
     g_gc_pool.generation++;
