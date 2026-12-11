@@ -117,11 +117,13 @@ fun testFeedDirWatermarksRetentionAndMaxJournalKeys(): void {
   | SKStore.FeedReset _ -> invariant_violation("Watermark should pin t1")
   };
 
-  // Remove watermark and write t3 -> minRetainedTicks = 1 keeps only t3, evicts t1 & t2.
+  // Remove watermark, write t3, and purge -> minRetainedTicks = 1 keeps only
+  // t3 and evicts t1 & t2.
   feed.removeWatermark(context, "s1");
   t3 = context.getTick();
   input.writeArray(context, SKStore.IID(3), Array[SKStore.IntFile(3)]);
   context.update();
+  context.purgeFeeds(context.getTick());
 
   feed.changesAfter(context, t1) match {
   | SKStore.FeedReset _ -> void
@@ -578,6 +580,188 @@ fun testFeedDirUnflushedDirtyKeysAndInputChangesAfter(): void {
   | _ -> !threw = true
   };
   T.expectTrue(threw);
+}
+
+@test
+fun testFeedDirReviewEdgeCasesSnapshotsTombLimitRecreatedAndTransient(): void {
+  // 1. Finding #3: FeedHandle::create / FeedDir::bind on an existing non-empty
+  //    dir at curTick must set tombLimit = Some(curTick) so changesAfter(curTick)
+  //    returns FeedReset instead of silently dropping pre-existing rows.
+  ctx3 = SKStore.Context::mcreate{};
+  preDir = ctx3.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pre_existing/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(42))],
+  );
+  curTick = ctx3.getTick();
+  preFeed = SKStore.FeedHandle::create(
+    ctx3,
+    SKStore.DirName::create("/feeds/pre_existing/"),
+    preDir,
+  );
+  preFeed.changesAfter(ctx3, curTick) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation(
+      "Expected FeedReset for changesAfter(curTick) on pre-populated dir",
+    )
+  };
+  _ = SKStore.FeedDir::bindForTarget(ctx3, preDir.dirName);
+  (bindReset, _) = ctx3.feedChangesAfter(preDir.dirName, curTick);
+  T.expectTrue(bindReset);
+
+  // 2. Finding #4: hasDeletedDir returns false after a deleted dir is recreated
+  //    at a later tick, and unrecordDeletedDir clears across older ticks.
+  ctx4 = SKStore.Context::mcreate{};
+  reName = SKStore.DirName::create("/recreate_me/");
+  _ = ctx4.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    reName,
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  ctx4.update();
+  ctx4.removeDir(reName);
+  T.expectTrue(ctx4.hasDeletedDir(reName));
+  ctx4.update();
+  // Simulate next transaction recreating the dir at a later tick while
+  // deletedDirs still holds the T1 deletion.
+  ctx4.!newDirs = SortedSet[];
+  _ = ctx4.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    reName,
+    Array[(SKStore.IID(1), SKStore.IntFile(2))],
+  );
+  T.expectFalse(ctx4.hasDeletedDir(reName));
+  T.expectEq(0, ctx4.deletedDirsCount());
+
+  // 3. Finding #6: setDir with same `created` tick preserves attached feeds.
+  ctx6 = SKStore.Context::mcreate{};
+  s6 = ctx6.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/setdir_preserve/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  staleSnapshot = ctx6.unsafeGetEagerDir(s6.dirName);
+  feed6 = SKStore.FeedHandle::create(
+    ctx6,
+    SKStore.DirName::create("/feeds/setdir_preserve/"),
+    s6,
+  );
+  // Install pre-bind snapshot (same `created` tick, empty `feeds`).
+  ctx6.setDir(staleSnapshot);
+  T.expectTrue(
+    ctx6.unsafeGetEagerDir(s6.dirName).feeds.contains(feed6.dirName),
+  );
+
+  // 4. Finding #7: FeedDir.notifyWatch recomputes purged DSTransient dirs.
+  ctx7 = SKStore.Context::mcreate{};
+  trIn = ctx7.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/watch_tr_in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(7))],
+  );
+  trMid = trIn.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx7,
+    SKStore.DirName::create("/watch_tr_mid/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+    None(),
+    true,
+    SKStore.DSTransient(),
+  );
+  trFeedName = SKStore.DirName::create("/feeds/watch_tr/");
+  _ = SKStore.FeedHandle::create(ctx7, trFeedName, trMid);
+  ctx7.update();
+  T.expectThrow(() -> {
+    ctx7
+      .getFeedDir(trFeedName)
+      .notifyWatch(ctx7, SKStore.Tick(0), SKStore.Tick(0), (rows, _, _) ~> {
+        T.expectEq(1, rows.size());
+        T.expectEq(1, rows[0].i1.size());
+        T.expectEq(21, SKStore.IntFile::type(rows[0].i1[0]).value);
+        invariant_violation("notifyWatch_ran")
+      })
+  });
+
+  // 5. Findings #1 & #2: Contexts.check purges FeedDir journals respecting
+  //    minActiveTick (minRetainedTicks=1 does NOT evict while snapshot is pinned),
+  //    and duplicate acquireContextSnapshot names throw without deadlocking.
+  dirPinName = SKStore.DirName::create("/pin_feed_dir/");
+  feedPinName = SKStore.DirName::create("/feeds/pin_feed/");
+  dirPin = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirPinName,
+  );
+  feedPin = SKStore.FeedHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    feedPinName,
+  );
+  initCtx = SKStore.Context::mcreate{};
+  hPin = initCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirPinName,
+    Array[],
+  );
+  _ = SKStore.FeedHandle::create(initCtx, feedPinName, hPin, 1, 1000);
+  initCtx.update();
+  tStart = initCtx.getTick();
+  SKStore.gContextInit(initCtx.clone());
+
+  _ = SKStore.acquireContextSnapshot("dup_snap");
+  dupThrew = false;
+  try {
+    _ = SKStore.acquireContextSnapshot("dup_snap")
+  } catch {
+  | _ -> !dupThrew = true
+  };
+  T.expectTrue(dupThrew);
+
+  // Commit 2 ticks with minRetainedTicks=1 while "dup_snap" pins tStart.
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirPin.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirPin.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  // Both ticks must still be retained (FeedDelta, not FeedReset)!
+  SKStore.withContextSnapshot("check_retained", s -> {
+    feedPin.changesAfter(s.context, tStart) match {
+    | SKStore.FeedDelta(ks, _) ->
+      T.expectEq(Array[SKStore.IID(1), SKStore.IID(2)], ks.collect(Array))
+    | SKStore.FeedReset _ ->
+      invariant_violation(
+        "Pinned snapshot must prevent FeedDir eviction across commits",
+      )
+    }
+  });
+
+  // Release snapshot and commit -> Contexts.check now purges old ticks!
+  SKStore.releaseContextSnapshot("dup_snap");
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirPin.writeArray(ctx, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.withContextSnapshot("check_evicted", s -> {
+    feedPin.changesAfter(s.context, tStart) match {
+    | SKStore.FeedReset _ -> void
+    | SKStore.FeedDelta _ ->
+      invariant_violation("Expected FeedReset after snapshot release + purge")
+    }
+  });
 }
 
 module end;

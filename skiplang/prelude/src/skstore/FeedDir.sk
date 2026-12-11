@@ -70,7 +70,7 @@ class FeedDir{
         target => Some(targetDirName),
         created => curTick,
         lastChangedTick => curTick,
-        tombLimit => if (isFreshEmpty) None() else Some(curTick.prev()),
+        tombLimit => if (isFreshEmpty) None() else Some(curTick),
         minRetainedTicks,
         maxJournalKeys,
       };
@@ -101,6 +101,20 @@ class FeedDir{
       );
       context.markFeedChanged(feedName)
     }
+  }
+
+  static fun unbind(context: mutable Context, feedName: DirName): void {
+    context.requireWritable();
+    context.maybeGetFeedDir(feedName).each(feed -> {
+      feed.target.each(targetName -> {
+        context.detachFeedTarget(feedName, targetName);
+        context.unsafeMaybeGetEagerDir(targetName).each(dir -> {
+          context.setDir(dir.removeFeed(feedName))
+        })
+      });
+      context.clearDirtyFeed(feedName);
+      context.removeFeedDir(feedName)
+    })
   }
 
   fun hasChangesSince(start: Tick): Bool {
@@ -140,6 +154,25 @@ class FeedDir{
     this with {watermarks => this.watermarks.remove(sessionId)}
   }
 
+  fun enforceMaxJournalKeys(): this {
+    if (this.journalKeyCount <= this.maxJournalKeys || this.journal.isEmpty()) {
+      return this
+    };
+    journal = this.journal;
+    journalKeyCount = this.journalKeyCount;
+    tombLimit = this.tombLimit;
+    while (journalKeyCount > this.maxJournalKeys && !journal.isEmpty()) {
+      journal.minimum() match {
+      | Some((oldestTick, oldestKeys)) ->
+        !journal = journal.remove(oldestTick);
+        !journalKeyCount = journalKeyCount - oldestKeys.size();
+        !tombLimit = static::maxTickOpt(tombLimit, oldestTick)
+      | None() -> break void
+      }
+    };
+    this with {journal, journalKeyCount, tombLimit}
+  }
+
   fun purge(currentTick: Tick, minActiveTickOpt: ?Tick = None()): this {
     minActiveTick = minActiveTickOpt.default(currentTick.next());
     retentionFloor = if (this.minRetainedTicks <= 0) {
@@ -168,17 +201,7 @@ class FeedDir{
     };
 
     // 2. Enforce bounded memory guardrail (`maxJournalKeys`).
-    while (journalKeyCount > this.maxJournalKeys && !journal.isEmpty()) {
-      journal.minimum() match {
-      | Some((oldestTick, oldestKeys)) ->
-        !journal = journal.remove(oldestTick);
-        !journalKeyCount = journalKeyCount - oldestKeys.size();
-        !tombLimit = static::maxTickOpt(tombLimit, oldestTick)
-      | None() -> break void
-      }
-    };
-
-    this with {journal, journalKeyCount, tombLimit}
+    (this with {journal, journalKeyCount, tombLimit}).enforceMaxJournalKeys()
   }
 
   fun changesAfterRaw(currentTick: Tick, since: Tick): (Bool, SortedSet<Key>) {
@@ -190,10 +213,8 @@ class FeedDir{
       return (true, SortedSet[])
     };
     acc = SortedSet<Key>[];
-    for (tick => keys in this.journal) {
-      if (tick >= since) {
-        !acc = acc.union(keys)
-      }
+    for ((_, keys) in this.journal.itemsAfter(Some(since))) {
+      !acc = acc.union(keys)
     };
     _ = currentTick;
     (false, acc)
@@ -229,9 +250,18 @@ class FeedDir{
           }
         };
         if (init || !keys.isEmpty()) {
+          ctxOpt = if (dir.isPurgedTransient()) {
+            Some(context.mclone())
+          } else {
+            None()
+          };
           result = mutable Vector[];
           for (key in keys) {
-            result.push((key, dir.getArrayRaw(key)))
+            values = ctxOpt match {
+            | Some(ctx) -> dir.getArrayOrRecomputeRaw(ctx, key)
+            | None() -> dir.getArrayRaw(key)
+            };
+            result.push((key, values))
           };
           fn(result.toArray(), context.getTick(), !init)
         }
@@ -261,12 +291,13 @@ class FeedHandle<K: Key, V: File>(
     context.attachFeedTarget(feedName, target.dirName);
     context.setDir(targetDir.addFeed(feedName));
     curTick = context.getTick();
+    isFreshEmpty = targetDir.unsafeIsEmpty() && targetDir.created == curTick;
     feed = FeedDir{
       dirName => feedName,
       target => Some(target.dirName),
       created => curTick,
       lastChangedTick => curTick,
-      tombLimit => Some(curTick.prev()),
+      tombLimit => if (isFreshEmpty) None() else Some(curTick),
       minRetainedTicks,
       maxJournalKeys,
     };
@@ -306,17 +337,7 @@ class FeedHandle<K: Key, V: File>(
   }
 
   fun close(context: mutable Context): void {
-    context.requireWritable();
-    context.maybeGetFeedDir(this.dirName).each(feed -> {
-      feed.target.each(targetName -> {
-        context.detachFeedTarget(this.dirName, targetName);
-        context.unsafeMaybeGetEagerDir(targetName).each(dir -> {
-          context.setDir(dir.removeFeed(this.dirName))
-        })
-      });
-      context.clearDirtyFeed(this.dirName);
-      context.removeFeedDir(this.dirName);
-    })
+    FeedDir::unbind(context, this.dirName)
   }
 
   fun getArray(context: readonly Context, key: K): Array<V> {
@@ -391,7 +412,8 @@ class FeedHandle<K: Key, V: File>(
   fun purge(context: mutable Context, minActiveTick: ?Tick = None()): void {
     context.requireWritable();
     feed = context.getFeedDir(this.dirName);
-    context.setFeedDir(feed.purge(context.getTick(), minActiveTick));
+    lastTick = Tick(max(1, context.getTick().value - 1));
+    context.setFeedDir(feed.purge(lastTick, minActiveTick));
   }
 }
 
@@ -533,8 +555,9 @@ mutable class FeedDispatcher(
     snapshotName: String = "__feed_notifier__",
     from: ?String = None(),
   ): Int {
+    uniqueName = `${snapshotName}_${genSym(0)}`;
     withContextSnapshot(
-      snapshotName,
+      uniqueName,
       snap -> this.flushPending(snap.context),
       from,
     )

@@ -2431,6 +2431,8 @@ mutable class Context private {
               })
             };
             eager.withFeeds(eager.feeds.union(attached))
+          } else if (attached.any(f -> !eager.feeds.contains(f))) {
+            eager.withFeeds(eager.feeds.union(attached))
           } else {
             dir
           }
@@ -2555,12 +2557,36 @@ mutable class Context private {
   mutable fun purgeFeeds(minActiveTick: Tick): void {
     this.requireWritable();
     if (this.feeds.isEmpty()) return void;
+    lastTick = Tick(max(1, this.tick.value - 1));
     for (_ => feed in this.feeds) {
-      this.setFeedDir(feed.purge(this.tick, Some(minActiveTick)))
+      this.setFeedDir(feed.purge(lastTick, Some(minActiveTick)))
     }
   }
 
-  private mutable fun flushFeeds(minActiveTickOpt: ?Tick = None()): void {
+  fun withPurgedFeeds(minActiveTick: Tick): this {
+    if (this.feeds.isEmpty()) return this;
+    lastTick = Tick(max(1, this.tick.value - 1));
+    feeds = this.feeds;
+    for (feedName => feed in this.feeds) {
+      !feeds = feeds.set(feedName, feed.purge(lastTick, Some(minActiveTick)))
+    };
+    this with {feeds}
+  }
+
+  readonly fun minFeedWatermark(): ?Tick {
+    acc: ?Tick = None();
+    for (_ => feed in this.feeds) {
+      for (_ => wm in feed.watermarks) {
+        !acc = acc match {
+        | None() -> Some(wm)
+        | Some(prev) -> Some(min(prev, wm))
+        }
+      }
+    };
+    acc
+  }
+
+  private mutable fun flushFeeds(): void {
     if (this.changedFeedsTick != this.tick) {
       this.!changedFeeds = SortedSet[];
       this.!changedFeedsTick = this.tick
@@ -2568,9 +2594,7 @@ mutable class Context private {
     if (this.dirtyFeeds.isEmpty()) return void;
     for (feedName => keys in this.dirtyFeeds) {
       this.maybeGetFeedDir(feedName).each(feed -> {
-        updated = feed
-          .recordChanges(this.tick, keys)
-          .purge(this.tick, minActiveTickOpt);
+        updated = feed.recordChanges(this.tick, keys).enforceMaxJournalKeys();
         this.setFeedDir(updated);
         this.markFeedChanged(feedName)
       })
@@ -2689,6 +2713,7 @@ mutable class Context private {
   }
 
   readonly fun hasDeletedDir(dirName: DirName): Bool {
+    if (this.unsafeMaybeGetDir(dirName).isSome()) return false;
     for (_ => names in this.deletedDirs) {
       if (names.contains(dirName)) return true
     };
@@ -2701,16 +2726,18 @@ mutable class Context private {
   }
 
   private mutable fun unrecordDeletedDir(dirName: DirName): void {
-    this.deletedDirs.maybeGet(this.tick).each(cur -> {
+    updated = this.deletedDirs;
+    for (tick => cur in this.deletedDirs) {
       if (cur.contains(dirName)) {
         next = cur.remove(dirName);
-        this.!deletedDirs = if (next.isEmpty()) {
-          this.deletedDirs.remove(this.tick)
+        !updated = if (next.isEmpty()) {
+          updated.remove(tick)
         } else {
-          this.deletedDirs.set(this.tick, next)
+          updated.set(tick, next)
         }
       }
-    })
+    };
+    this.!deletedDirs = updated
   }
 
   fun purgeDeletedDirs(minActiveTick: Tick): this {
@@ -2896,10 +2923,8 @@ mutable class Context private {
 
   readonly fun getDirsChangesAfter(start: Tick): SortedSet<DirName> {
     acc = this.dirs.getChangesAfter(start);
-    for (tick => names in this.deletedDirs) {
-      if (tick >= start) {
-        !acc = acc.union(names)
-      }
+    for ((_, names) in this.deletedDirs.itemsAfter(Some(start))) {
+      !acc = acc.union(names)
     };
     acc
   }
@@ -3199,6 +3224,10 @@ class Contexts(
     name: String,
     from: ?String = None(),
   ): (Contexts, ContextSnapshot) {
+    invariant(
+      !this.snapshots.containsKey(name),
+      `ContextSnapshot '${name}' is already active.`,
+    );
     ctx = this.get(from);
     snap = ContextSnapshot(ctx, ctx.getTick());
     (this with {snapshots => this.snapshots.set(name, snap)}, snap)
@@ -3233,7 +3262,13 @@ class Contexts(
     | _ ->
       invariant(remaining.isEmpty(), "No actions can be postponed on main");
       !this.main = context;
-      !this.main = this.main.purgeDeletedDirs(this.minActiveTick())
+      minTick = this.minActiveTick();
+      deletedKeepTick = this.main.minFeedWatermark()
+        .map(wm -> min(minTick, wm))
+        .default(minTick);
+      !this.main = this.main.purgeDeletedDirs(deletedKeepTick).withPurgedFeeds(
+        minTick,
+      )
     };
     ContextsWithActions(this, unsafe_chill_trust_me(todo))
   }
@@ -3496,6 +3531,11 @@ untracked fun acquireContextSnapshot(
     gUnsafeFree(contexts);
     gGlobalUnlock();
     invariant_violation(`Source context '${from}' doesn't exist.`)
+  };
+  if (contexts.snapshots.containsKey(name)) {
+    gUnsafeFree(contexts);
+    gGlobalUnlock();
+    invariant_violation(`ContextSnapshot '${name}' is already active.`)
   };
   (new_contexts, snap) = contexts.withSnapshot(name, from);
   gUnsafeFree(contexts);
