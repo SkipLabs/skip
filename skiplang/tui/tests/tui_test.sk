@@ -36,6 +36,16 @@ fun testStripAnsiAndSanitizeLogLine(): void {
   // Carriage-return overwrite keeps only the final visible segment; tabs -> 2 spaces.
   raw = "\x1b[32mprogress 10%\r\x1b[32mprogress\t100%\x07";
   T.expectEq(Tui.sanitizeLogLine(raw), "progress  100%");
+
+  // CRLF trailing '\r' must NOT erase the line; C1 controls must be dropped.
+  T.expectEq(Tui.sanitizeLogLine("keep me\r"), "keep me");
+  T.expectEq(Tui.sanitizeLogLine("a\u009bb"), "ab");
+
+  // Malformed/truncated CSI must not devour trailing text across newlines;
+  // nF charset and DCS must strip cleanly.
+  T.expectEq(Tui.stripAnsi("\x1b[31\nhello"), "\nhello");
+  T.expectEq(Tui.stripAnsi("\x1b(Bhello"), "hello");
+  T.expectEq(Tui.stripAnsi("\x1bPignored\x1b\\kept"), "kept");
 }
 
 @test
@@ -44,6 +54,12 @@ fun testDisplayWidthTruncateAndFit(): void {
   T.expectEq(Tui.displayWidth("─▸"), 2);
   T.expectEq(Tui.displayWidth("🤖"), 2);
   T.expectEq(Tui.displayWidth("a🤖b"), 4);
+  // Common BMP status emoji must report width 2.
+  T.expectEq(Tui.displayWidth("✅"), 2);
+  T.expectEq(Tui.displayWidth("❌"), 2);
+  T.expectEq(Tui.displayWidth("⏳"), 2);
+  T.expectEq(Tui.displayWidth("⚡"), 2);
+  T.expectEq(Tui.displayWidth("⭐"), 2);
 
   T.expectEq(Tui.truncate("hello", 3), "hel");
   // Wide emoji (2 cols) must not overflow a 2-col budget after 1 ASCII char.
@@ -55,7 +71,20 @@ fun testDisplayWidthTruncateAndFit(): void {
   T.expectEq(Tui.fit("abc", 3), "abc");
   T.expectEq(Tui.fit("a\tb", 6), "a  b  ");
   T.expectEq(Tui.fit("a\rb\nc", 6), "ab c  ");
+  // ANSI escapes and control chars are stripped before fitting.
+  T.expectEq(Tui.fit("\x1b[31mhi\x1b[0m", 4), "hi  ");
   T.expectEq(Tui.displayWidth(Tui.fit("a🤖", 4)), 4);
+
+  // Tiny hline and Frame sizes must never overflow cols or rows.
+  T.expectEq(Tui.displayWidth(Tui.hline("┌", "hdr", "┐", 1)), 1);
+  tiny = mutable Tui.Frame(Tui.Size(2, 1)){color => false};
+  tiny.pushLine("hello");
+  tinyOut = tiny
+    .render{header => "H", footer => "F"}
+    .stripPrefix("\x1b[H")
+    .stripSuffix("\x1b[J");
+  T.expectFalse(tinyOut.contains("\n"));
+  T.expectEq(Tui.displayWidth(tinyOut), 2);
 }
 
 @test
@@ -214,6 +243,57 @@ fun testWithScreenAndPromptLine(): void {
 
   Posix.close(inPipe.output);
   Posix.close(inPipe.input);
+}
+
+@test
+fun testInputReaderBurstSplitInvalidUtf8AndEof(): void {
+  // Invalid UTF-8 sequences and Alt+key must produce UnknownKey, never bogus
+  // chars, Escape, or stderr invariant violations.
+  T.expectTrue(Tui.parseKeyBytes("\x1bq".bytes()) is Tui.UnknownKey _);
+  bad1 = Array[UInt8::truncate(0xC3), UInt8::truncate(0x20)];
+  T.expectTrue(Tui.parseKeyBytes(bad1.bytes()) is Tui.UnknownKey _);
+  badSurrogate = Array[
+    UInt8::truncate(0xED),
+    UInt8::truncate(0xA0),
+    UInt8::truncate(0x80),
+  ];
+  T.expectTrue(Tui.parseKeyBytes(badSurrogate.bytes()) is Tui.UnknownKey _);
+  badHigh = Array[
+    UInt8::truncate(0xF4),
+    UInt8::truncate(0x90),
+    UInt8::truncate(0x80),
+    UInt8::truncate(0x80),
+  ];
+  T.expectTrue(Tui.parseKeyBytes(badHigh.bytes()) is Tui.UnknownKey _);
+
+  p = Posix.pipe();
+  reader = mutable Tui.InputReader(p.output, 1);
+
+  // Rapid burst of mixed ASCII, Enter, and back-to-back arrow keys must yield
+  // every key in order with none dropped.
+  burst = "jk\r\x1b[A\x1b[B".bytes();
+  _ = Posix.write(p.input, burst.ptr(), burst.size());
+  T.expectEq(reader.pollEvent(200), Tui.KeyEvent(Tui.CharKey('j')));
+  T.expectEq(reader.pollEvent(200), Tui.KeyEvent(Tui.CharKey('k')));
+  T.expectEq(reader.pollEvent(200), Tui.KeyEvent(Tui.Enter()));
+  T.expectEq(reader.pollEvent(200), Tui.KeyEvent(Tui.Up()));
+  T.expectEq(reader.pollEvent(200), Tui.KeyEvent(Tui.Down()));
+
+  // Indefinite timeout (-1) must wake promptly on SIGWINCH.
+  T.expectTrue(Posix.watchSignal(Posix.SIGWINCH()).isSuccess());
+  osWinch = Posix.SIGWINCH().osCode().fromSome();
+  signaler = Posix.Popen::spawn{
+    args => Array["sh", "-c", `sleep 0.03; kill -${osWinch} ${Posix.getpid()}`],
+  }.fromSuccess();
+  evSig = reader.pollEvent(-1);
+  _ = signaler.wait();
+  T.expectTrue(evSig is Tui.ResizeEvent _);
+  T.expectTrue(Posix.unwatchSignal(Posix.SIGWINCH()).isSuccess());
+
+  // Closed write end must return EofEvent (not busy-spin TimeoutEvent).
+  Posix.close(p.input);
+  T.expectEq(reader.pollEvent(200), Tui.EofEvent());
+  Posix.close(p.output);
 }
 
 module end;

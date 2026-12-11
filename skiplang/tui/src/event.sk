@@ -51,6 +51,7 @@ base class Event uses Equality {
   | ResizeEvent(size: Size)
   | InterruptEvent()
   | TimeoutEvent()
+  | EofEvent()
 }
 
 // Strictly decode one UTF-8 scalar value starting at `offset`.
@@ -103,74 +104,116 @@ fun decodeUtf8Char(bytes: readonly Bytes, offset: Int): ?(Char, Int) {
   None()
 }
 
-// Parse raw terminal input bytes (ASCII, UTF-8, CSI/SS3 escape sequences) into
-// a structured Key.
-fun parseKeyBytes(bytes: readonly Bytes): Key {
+private fun sliceBytes(
+  bytes: readonly Bytes,
+  start: Int,
+  len: Int,
+): Array<UInt8> {
+  bytes.slice(start, start + len).toArray()
+}
+
+private fun decodeCsiKey(bytes: readonly Bytes, start: Int, len: Int): Key {
+  if (len == 3) {
+    return bytes[start + 2].toInt() match {
+    | 0x41 ->
+      Up() // A
+    | 0x42 ->
+      Down() // B
+    | 0x43 ->
+      Right() // C
+    | 0x44 ->
+      Left() // D
+    | 0x48 ->
+      Home() // H
+    | 0x46 ->
+      End() // F
+    | _ -> UnknownKey(sliceBytes(bytes, start, len))
+    }
+  };
+  if (len == 4 && bytes[start + 3].toInt() == '~'.code()) {
+    return bytes[start + 2].toInt() match {
+    | 0x31 ->
+      Home() // 1~
+    | 0x33 ->
+      Delete() // 3~
+    | 0x34 ->
+      End() // 4~
+    | 0x35 ->
+      PageUp() // 5~
+    | 0x36 ->
+      PageDown() // 6~
+    | 0x37 ->
+      Home() // 7~
+    | 0x38 ->
+      End() // 8~
+    | _ -> UnknownKey(sliceBytes(bytes, start, len))
+    }
+  };
+  UnknownKey(sliceBytes(bytes, start, len))
+}
+
+// Parse one complete key token starting at `offset`.
+// When `allowIncomplete` is true, returns None() if the available bytes form a
+// valid incomplete prefix of a CSI, SS3, or multi-byte UTF-8 sequence.
+fun parseNextKey(
+  bytes: readonly Bytes,
+  offset: Int,
+  allowIncomplete: Bool = false,
+): ?(Key, Int) {
   n = bytes.size();
-  if (n == 0) return UnknownKey(Array[]);
-  b0 = bytes[0].toInt();
+  if (offset < 0 || offset >= n) return None();
+  rem = n - offset;
+  b0 = bytes[offset].toInt();
 
   if (b0 == 0x1B) {
-    if (n == 1) return Escape();
-    b1 = bytes[1].toInt();
-    // CSI: ESC [ ...
-    if (b1 == '['.code() && n >= 3) {
-      b2 = bytes[2].toInt();
-      if (n == 3) {
-        return b2 match {
-        | 0x41 ->
-          Up() // A
-        | 0x42 ->
-          Down() // B
-        | 0x43 ->
-          Right() // C
-        | 0x44 ->
-          Left() // D
-        | 0x48 ->
-          Home() // H
-        | 0x46 ->
-          End() // F
-        | _ -> UnknownKey(bytes.toArray())
-        }
-      };
-      if (n == 4 && bytes[3].toInt() == '~'.code()) {
-        return b2 match {
-        | 0x31 ->
-          Home() // 1~
-        | 0x33 ->
-          Delete() // 3~
-        | 0x34 ->
-          End() // 4~
-        | 0x35 ->
-          PageUp() // 5~
-        | 0x36 ->
-          PageDown() // 6~
-        | 0x37 ->
-          Home() // 7~
-        | 0x38 ->
-          End() // 8~
-        | _ -> UnknownKey(bytes.toArray())
-        }
-      };
-      return UnknownKey(bytes.toArray())
+    if (rem == 1) {
+      return if (allowIncomplete) None() else Some((Escape(), 1))
     };
-    // SS3: ESC O ...
-    if (b1 == 'O'.code() && n == 3) {
-      return bytes[2].toInt() match {
+    b1 = bytes[offset + 1].toInt();
+    // CSI: ESC [ <params 0x30..0x3F>* <interm 0x20..0x2F>* <final 0x40..0x7E>
+    if (b1 == '['.code()) {
+      i = offset + 2;
+      while (i < n && bytes[i].toInt() >= 0x30 && bytes[i].toInt() <= 0x3F) {
+        !i = i + 1;
+      };
+      while (i < n && bytes[i].toInt() >= 0x20 && bytes[i].toInt() <= 0x2F) {
+        !i = i + 1;
+      };
+      if (i < n && bytes[i].toInt() >= 0x40 && bytes[i].toInt() <= 0x7E) {
+        seqLen = i - offset + 1;
+        return Some((decodeCsiKey(bytes, offset, seqLen), seqLen))
+      };
+      if (i == n && allowIncomplete && rem < 32) {
+        return None()
+      };
+      // Malformed or truncated CSI: consume up to `i` (at least ESC [).
+      seqLen = max(2, i - offset);
+      return Some((UnknownKey(sliceBytes(bytes, offset, seqLen)), seqLen))
+    };
+    // SS3: ESC O <final>
+    if (b1 == 'O'.code()) {
+      if (rem < 3) {
+        return if (allowIncomplete) None() else {
+          Some((UnknownKey(sliceBytes(bytes, offset, rem)), rem))
+        }
+      };
+      key = bytes[offset + 2].toInt() match {
       | 0x41 -> Up()
       | 0x42 -> Down()
       | 0x43 -> Right()
       | 0x44 -> Left()
       | 0x48 -> Home()
       | 0x46 -> End()
-      | _ -> UnknownKey(bytes.toArray())
-      }
+      | _ -> UnknownKey(sliceBytes(bytes, offset, 3))
+      };
+      return Some((key, 3))
     };
-    return Escape()
+    // ESC followed by another byte (e.g. Alt+<key>): do not misreport as Escape.
+    return Some((UnknownKey(sliceBytes(bytes, offset, 2)), 2))
   };
 
-  if (n == 1) {
-    return b0 match {
+  if (b0 < 0x80) {
+    key = b0 match {
     | 0x0D
     | 0x0A ->
       Enter()
@@ -180,36 +223,194 @@ fun parseKeyBytes(bytes: readonly Bytes): Key {
       Backspace()
     | c if (c >= 1 && c <= 26) -> CtrlKey(Char::fromCode('a'.code() + c - 1))
     | c if (c >= 0x20 && c < 0x7F) -> CharKey(Char::fromCode(c))
-    | _ -> UnknownKey(bytes.toArray())
+    | _ -> UnknownKey(sliceBytes(bytes, offset, 1))
+    };
+    return Some((key, 1))
+  };
+
+  // Multi-byte UTF-8 sequence.
+  if (b0 >= 0xC2 && b0 <= 0xF4) {
+    expected = if (b0 < 0xE0) 2 else if (b0 < 0xF0) 3 else 4;
+    if (rem < expected && allowIncomplete) {
+      validPrefix = true;
+      for (j in Range(1, rem)) {
+        if (bytes[offset + j].toInt().and(0xC0) != 0x80) {
+          !validPrefix = false;
+          break void
+        }
+      };
+      if (validPrefix) return None()
+    };
+    decodeUtf8Char(bytes, offset) match {
+    | Some((ch, byteLen)) -> return Some((CharKey(ch), byteLen))
+    | None() -> void
     }
   };
 
-  // Multi-byte UTF-8 character.
-  try {
-    s = String::fromUtf8(bytes.toArray());
-    iter = s.getIter();
-    iter.next() match {
-    | Some(ch) -> CharKey(ch)
-    | None() -> UnknownKey(bytes.toArray())
-    }
-  } catch {
-  | _ -> UnknownKey(bytes.toArray())
+  Some((UnknownKey(sliceBytes(bytes, offset, 1)), 1))
+}
+
+// Parse raw terminal input bytes (ASCII, UTF-8, CSI/SS3 escape sequences) into
+// a structured Key.
+fun parseKeyBytes(bytes: readonly Bytes): Key {
+  parseNextKey(bytes, 0, false) match {
+  | Some((key, _)) -> key
+  | None() -> UnknownKey(Array[])
   }
 }
 
 @allow_tracked_call
-private untracked fun checkPendingSignals{minCols: Int, minRows: Int}: ?Event {
+private untracked fun checkPendingSignals{
+  minCols: Int,
+  minRows: Int,
+  stdoutFd: Int = 1,
+}: ?Event {
   if (Posix.takeSignal(Posix.SIGINT()) || Posix.takeSignal(Posix.SIGTERM())) {
     return Some(InterruptEvent())
   };
   if (Posix.takeSignal(Posix.SIGWINCH())) {
-    return Some(ResizeEvent(size{minCols, minRows}))
+    return Some(ResizeEvent(size{fd => stdoutFd, minCols, minRows}))
   };
   None()
 }
 
-// Wait up to `timeoutMs` milliseconds for a keypress, terminal resize, or
+// Buffered terminal input reader that preserves multi-key bursts, key-repeat,
+// pastes, and split CSI/SS3/UTF-8 sequences across pollEvent calls.
+mutable class InputReader(
+  stdinFd: Int = 0,
+  stdoutFd: Int = 1,
+  private buf: mutable Vector<UInt8> = mutable Vector[],
+) {
+  private mutable fun dropFront(count: Int): void {
+    if (count <= 0) return void;
+    n = this.buf.size();
+    if (count >= n) {
+      this.buf.clear();
+      return void
+    };
+    for (i in Range(count, n)) {
+      this.buf.set(i - count, this.buf[i]);
+    };
+    for (_ in Range(0, count)) {
+      _ = this.buf.pop();
+    }
+  }
+
+  private mutable fun readMore(timeoutMs: Int): Int {
+    pollfds = Array::mcreateFromItems(
+      Array[Posix.Pollfd::create(this.stdinFd)],
+    );
+    rv = Posix.poll(pollfds, timeoutMs);
+    if (rv <= 0) return 0;
+    if (!pollfds[0].pollin()) return -1;
+    tmp = Array::mfill(64, UInt8::truncate(0));
+    n = Posix.read(this.stdinFd, tmp.mbytes().mptr(), 64);
+    if (n == 0) return -1;
+    if (n < 0) return 0;
+    for (i in Range(0, n)) {
+      this.buf.push(tmp[i]);
+    };
+    n
+  }
+
+  @allow_tracked_call
+  untracked mutable fun pollEvent(
+    timeoutMs: Int,
+  ){
+    minCols: Int = 40,
+    minRows: Int = 10,
+  }: Event {
+    checkPendingSignals{minCols, minRows, stdoutFd => this.stdoutFd} match {
+    | Some(ev) -> return ev
+    | None() -> void
+    };
+
+    if (!this.buf.isEmpty()) {
+      parseNextKey(this.buf.toArray().bytes(), 0, true) match {
+      | Some((key, consumed)) ->
+        this.dropFront(consumed);
+        return KeyEvent(key)
+      | None() ->
+        // Incomplete escape or UTF-8 prefix: wait briefly for remaining bytes.
+        _ = this.readMore(25);
+        parseNextKey(this.buf.toArray().bytes(), 0, false) match {
+        | Some((key, consumed)) ->
+          this.dropFront(consumed);
+          return KeyEvent(key)
+        | None() -> void
+        }
+      }
+    };
+
+    // Poll in bounded slices when timeoutMs < 0 so watched signals still wake
+    // the event loop promptly.
+    pollfds = Array::mcreateFromItems(
+      Array[Posix.Pollfd::create(this.stdinFd)],
+    );
+    rv = if (timeoutMs < 0) {
+      res = 0;
+      loop {
+        !res = Posix.poll(pollfds, 50);
+        checkPendingSignals{minCols, minRows, stdoutFd => this.stdoutFd} match {
+        | Some(ev) -> return ev
+        | None() -> void
+        };
+        if (res != 0) break void;
+      };
+      res
+    } else {
+      Posix.poll(pollfds, timeoutMs)
+    };
+
+    checkPendingSignals{minCols, minRows, stdoutFd => this.stdoutFd} match {
+    | Some(ev) -> return ev
+    | None() -> void
+    };
+
+    if (rv <= 0) {
+      return TimeoutEvent()
+    };
+    if (!pollfds[0].pollin()) {
+      return EofEvent()
+    };
+
+    tmp = Array::mfill(64, UInt8::truncate(0));
+    n = Posix.read(this.stdinFd, tmp.mbytes().mptr(), 64);
+    if (n == 0) {
+      return EofEvent()
+    };
+    if (n < 0) {
+      checkPendingSignals{minCols, minRows, stdoutFd => this.stdoutFd} match {
+      | Some(ev) -> return ev
+      | None() -> return TimeoutEvent()
+      }
+    };
+    for (i in Range(0, n)) {
+      this.buf.push(tmp[i]);
+    };
+
+    parseNextKey(this.buf.toArray().bytes(), 0, true) match {
+    | Some((key, consumed)) ->
+      this.dropFront(consumed);
+      KeyEvent(key)
+    | None() ->
+      // Lone ESC or split CSI/SS3/UTF-8 sequence: wait briefly (25ms) for the
+      // remaining bytes so arrow keys decode reliably while bare Esc feels fast.
+      _ = this.readMore(25);
+      parseNextKey(this.buf.toArray().bytes(), 0, false) match {
+      | Some((key, consumed)) ->
+        this.dropFront(consumed);
+        KeyEvent(key)
+      | None() -> TimeoutEvent()
+      }
+    }
+  }
+}
+
+// Wait up to `timeoutMs` milliseconds for a keypress, terminal resize, EOF, or
 // interrupt signal. Returns TimeoutEvent() when the deadline expires.
+// For persistent buffering of rapid key bursts across calls, prefer
+// `screen.pollEvent(...)` or `InputReader`.
 @allow_tracked_call
 untracked fun pollEvent(
   timeoutMs: Int,
@@ -217,48 +418,10 @@ untracked fun pollEvent(
   minCols: Int = 40,
   minRows: Int = 10,
   stdinFd: Int = 0,
+  stdoutFd: Int = 1,
 }: Event {
-  checkPendingSignals{minCols, minRows} match {
-  | Some(ev) -> return ev
-  | None() -> void
-  };
-
-  pollfds = Array::mcreateFromItems(Array[Posix.Pollfd::create(stdinFd)]);
-  rv = Posix.poll(pollfds, timeoutMs);
-
-  checkPendingSignals{minCols, minRows} match {
-  | Some(ev) -> return ev
-  | None() -> void
-  };
-
-  if (rv <= 0 || !pollfds[0].pollin()) {
-    return TimeoutEvent()
-  };
-
-  buf = Array::mfill(16, UInt8::truncate(0));
-  n = Posix.read(stdinFd, buf.mbytes().mptr(), 16);
-  if (n <= 0) {
-    return TimeoutEvent()
-  };
-
-  // If a lone ESC arrived, wait briefly (25ms) for the rest of a CSI/SS3
-  // escape sequence so arrow keys are decoded reliably while bare Esc feels
-  // instantaneous.
-  if (n == 1 && buf[0].toInt() == 0x1B) {
-    seqPoll = Array::mcreateFromItems(Array[Posix.Pollfd::create(stdinFd)]);
-    if (Posix.poll(seqPoll, 25) > 0 && seqPoll[0].pollin()) {
-      extra = Array::mfill(15, UInt8::truncate(0));
-      m = Posix.read(stdinFd, extra.mbytes().mptr(), 15);
-      if (m > 0) {
-        for (i in Range(0, m)) {
-          buf.set(1 + i, extra[i]);
-        };
-        !n = 1 + m;
-      }
-    }
-  };
-
-  KeyEvent(parseKeyBytes(buf.bytes().slice(0, n)))
+  reader = mutable InputReader(stdinFd, stdoutFd);
+  reader.pollEvent(timeoutMs){minCols, minRows}
 }
 
 module end;

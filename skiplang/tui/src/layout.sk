@@ -7,10 +7,6 @@
 
 module Tui;
 
-@cpp_extern("SKIP_tui_char_width")
-@no_alloc
-private native fun rawCharWidth(codepoint: Int): Int;
-
 value class Size(cols: Int, rows: Int) uses Equality, Show {
   fun toString(): String {
     `${this.cols}x${this.rows}`
@@ -21,8 +17,88 @@ value class Size(cols: Int, rows: Int) uses Equality, Show {
   }
 }
 
+private fun isZeroWidthCodepoint(cp: Int): Bool {
+  cp == 0 ||
+    cp == 0x00AD ||
+    (cp >= 0x0300 && cp <= 0x036F) ||
+    (cp >= 0x0591 && cp <= 0x05BD) ||
+    (cp >= 0x0610 && cp <= 0x061A) ||
+    (cp >= 0x064B && cp <= 0x065F) ||
+    (cp >= 0x0900 && cp <= 0x0902) ||
+    cp == 0x0E31 ||
+    (cp >= 0x0E34 && cp <= 0x0E3A) ||
+    (cp >= 0x0E47 && cp <= 0x0E4E) ||
+    (cp >= 0x1160 && cp <= 0x11FF) ||
+    (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+    (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+    (cp >= 0x200B && cp <= 0x200F) ||
+    (cp >= 0x202A && cp <= 0x202E) ||
+    (cp >= 0x2060 && cp <= 0x206F) ||
+    (cp >= 0x20D0 && cp <= 0x20FF) ||
+    (cp >= 0xFE00 && cp <= 0xFE0F) ||
+    (cp >= 0xFE20 && cp <= 0xFE2F) ||
+    cp == 0xFEFF ||
+    (cp >= 0xE0100 && cp <= 0xE01EF)
+}
+
+private fun isWideCodepoint(cp: Int): Bool {
+  (cp >= 0x1100 && cp <= 0x115F) ||
+    (cp >= 0x231A && cp <= 0x231B) ||
+    cp == 0x2329 ||
+    cp == 0x232A ||
+    (cp >= 0x23E9 && cp <= 0x23F3) ||
+    (cp >= 0x23F8 && cp <= 0x23FA) ||
+    (cp >= 0x25FD && cp <= 0x25FE) ||
+    (cp >= 0x2614 && cp <= 0x2615) ||
+    (cp >= 0x2648 && cp <= 0x2653) ||
+    cp == 0x267F ||
+    cp == 0x2693 ||
+    cp == 0x26A1 ||
+    (cp >= 0x26AA && cp <= 0x26AB) ||
+    (cp >= 0x26BD && cp <= 0x26BE) ||
+    (cp >= 0x26C4 && cp <= 0x26C5) ||
+    cp == 0x26CE ||
+    cp == 0x26D4 ||
+    cp == 0x26EA ||
+    (cp >= 0x26F2 && cp <= 0x26F3) ||
+    cp == 0x26F5 ||
+    cp == 0x26FA ||
+    cp == 0x26FD ||
+    cp == 0x2705 ||
+    (cp >= 0x270A && cp <= 0x270B) ||
+    cp == 0x2728 ||
+    cp == 0x274C ||
+    cp == 0x274E ||
+    (cp >= 0x2753 && cp <= 0x2755) ||
+    cp == 0x2757 ||
+    (cp >= 0x2795 && cp <= 0x2797) ||
+    cp == 0x27B0 ||
+    cp == 0x27BF ||
+    (cp >= 0x2B1B && cp <= 0x2B1C) ||
+    cp == 0x2B50 ||
+    cp == 0x2B55 ||
+    (cp >= 0x2E80 && cp <= 0x303E) ||
+    (cp >= 0x3040 && cp <= 0xA4CF) ||
+    (cp >= 0xAC00 && cp <= 0xD7A3) ||
+    (cp >= 0xF900 && cp <= 0xFAFF) ||
+    (cp >= 0xFE10 && cp <= 0xFE19) ||
+    (cp >= 0xFE30 && cp <= 0xFE6F) ||
+    (cp >= 0xFF00 && cp <= 0xFF60) ||
+    (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+    (cp >= 0x1F300 && cp <= 0x1F9FF) ||
+    (cp >= 0x1FA00 && cp <= 0x1FAFF) ||
+    (cp >= 0x20000 && cp <= 0x2FFFD) ||
+    (cp >= 0x30000 && cp <= 0x3FFFD)
+}
+
+// Locale-independent Unicode terminal column width (0, 1, or 2).
 fun charWidth(c: Char): Int {
-  rawCharWidth(c.code())
+  cp = c.code();
+  if (cp >= 0x20 && cp <= 0x7E) return 1;
+  if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return 0;
+  if (isZeroWidthCodepoint(cp)) return 0;
+  if (isWideCodepoint(cp)) return 2;
+  1
 }
 
 fun displayWidth(s: String): Int {
@@ -33,19 +109,22 @@ fun displayWidth(s: String): Int {
   width
 }
 
-// Flatten a string to a single terminal line (tabs -> 2 spaces, CR dropped,
-// LF -> space) so rendering never wraps past a box border.
+// Flatten a string to a single terminal line (strip ANSI escapes, tabs -> 2
+// spaces, LF -> space, drop CR and C0/DEL/C1 control characters) so rendering
+// never wraps past or corrupts a box border.
 fun sanitizeSingleLine(s: String): String {
+  plain = stripAnsi(s);
   out = mutable Vector<Char>[];
-  for (c in s) {
+  for (c in plain) {
+    code = c.code();
     if (c == '\t') {
       out.push(' ');
       out.push(' ');
-    } else if (c == '\r') {
-      void
     } else if (c == '\n') {
       out.push(' ');
-    } else {
+    } else if (c == '\r') {
+      void
+    } else if (code >= 0x20 && code != 0x7F && (code < 0x80 || code > 0x9F)) {
       out.push(c);
     }
   };
@@ -96,29 +175,36 @@ fun hline(
   fill: Char = '─',
 }: String {
   if (width <= 0) return "";
-  leftW = displayWidth(left);
-  rightW = displayWidth(right);
-  inner = max(0, width - leftW - rightW);
-  fillStr = fill.toString();
-  fillW = max(1, charWidth(fill));
+  cleanLeft = sanitizeSingleLine(left);
+  cleanRight = sanitizeSingleLine(right);
+  cleanTitle = sanitizeSingleLine(title);
+  leftW = displayWidth(cleanLeft);
+  rightW = displayWidth(cleanRight);
+  if (width < leftW + rightW) {
+    return fit(`${cleanLeft}${cleanRight}`, width)
+  };
+  inner = width - leftW - rightW;
+  effFill = if (charWidth(fill) > 0) fill else ' ';
+  fillStr = effFill.toString();
+  fillW = charWidth(effFill);
 
-  prefix = if (title.isEmpty()) {
+  prefix = if (cleanTitle.isEmpty()) {
     ""
   } else {
-    truncate(`${fillStr}${title} `, inner)
+    truncate(`${fillStr}${cleanTitle} `, inner)
   };
   used = displayWidth(prefix);
   rem = inner - used;
   pad = mutable Vector<Char>[];
   while (rem >= fillW) {
-    pad.push(fill);
+    pad.push(effFill);
     !rem = rem - fillW;
   };
   while (rem > 0) {
     pad.push(' ');
     !rem = rem - 1;
   };
-  `${left}${prefix}${String::fromChars(pad.toArray())}${right}`
+  `${cleanLeft}${prefix}${String::fromChars(pad.toArray())}${cleanRight}`
 }
 
 // Double-buffered full-screen framed layout.
@@ -149,9 +235,14 @@ mutable class Frame(
   }
 
   mutable fun pushLine(content: String){style: Style = Style{}}: void {
-    fitted = fit(content, this.innerWidth());
-    styled = style.apply(fitted){color => this.color};
-    this.rows.push(`│ ${styled} │`)
+    if (this.size.cols < 4) {
+      fitted = fit(content, this.size.cols);
+      this.rows.push(style.apply(fitted){color => this.color})
+    } else {
+      fitted = fit(content, this.innerWidth());
+      styled = style.apply(fitted){color => this.color};
+      this.rows.push(`│ ${styled} │`)
+    }
   }
 
   mutable fun pushDivider(title: String){fill: Char = '─'}: void {
@@ -169,10 +260,16 @@ mutable class Frame(
     footerStyle: Style = Style{},
     fill: Char = '─',
   }: String {
-    parts = mutable Vector<String>[];
+    if (this.size.rows <= 0) {
+      return "\x1b[H\x1b[J"
+    };
     topLine = headerStyle.apply(hline("┌", header, "┐", this.size.cols){fill}){
       color => this.color,
     };
+    if (this.size.rows == 1) {
+      return `\x1b[H${topLine}\x1b[J`
+    };
+    parts = mutable Vector<String>[];
     parts.push(`\x1b[H${topLine}\n`);
 
     bodyH = this.bodyHeight();
@@ -181,7 +278,11 @@ mutable class Frame(
       parts.push(`${this.rows[i]}\n`);
     };
     if (emitted < bodyH) {
-      blank = `│ ${fit("", this.innerWidth())} │\n`;
+      blank = if (this.size.cols < 4) {
+        `${fit("", this.size.cols)}\n`
+      } else {
+        `│ ${fit("", this.innerWidth())} │\n`
+      };
       for (_ in Range(emitted, bodyH)) {
         parts.push(blank);
       }
