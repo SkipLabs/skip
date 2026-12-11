@@ -4029,11 +4029,24 @@ static inline void sk_gc_zero_small(void* ptr, size_t size, size_t alloc_sz) {
 #ifdef SKIP64
   // Keep at least the first 16 bytes zeroed so a tiny (< 16 B) allocation
   // can never leave stale header bits for native stack scanning. Zero up to a
-  // full 64-byte cache line inline to avoid a `memset` call on small arrays.
+  // full 64-byte cache line with unrolled overlapping stores so LLVM does not
+  // lower a loop into a `memset`/`bzero` call on small arrays.
+  // (`alloc_sz >= SK_GC_MIN_ALLOC == 24` and is 8-byte aligned.)
   if (__builtin_expect(alloc_sz <= 64, 1)) {
     uint64_t* w = (uint64_t*)ptr;
-    size_t n = alloc_sz >> 3;
-    for (size_t i = 0; i < n; i++) w[i] = 0;
+    uint64_t* end = (uint64_t*)((char*)ptr + alloc_sz);
+    w[0] = 0;
+    w[1] = 0;
+    w[2] = 0;
+    if (alloc_sz > 24) {
+      end[-2] = 0;
+      end[-1] = 0;
+      if (alloc_sz > 40) {
+        w[3] = 0;
+        w[4] = 0;
+        end[-3] = 0;
+      }
+    }
     return;
   }
   memset(ptr, 0, size < 16 ? 16 : size);
