@@ -150,6 +150,15 @@ ARM_GEN2_LADDER = [
     "arm.2xlarge.gen2",
 ]
 
+# CircleCI plan ceilings for Docker executors.
+# Performance plans cap at xlarge.gen2 (8c/16G) and arm.xlarge.gen2 (8c/32G);
+# 2xlarge / 2xlarge+ / arm.2xlarge require Scale/Custom plans.
+PLAN_CEILINGS: dict[str, dict[str, str]] = {
+    "free": {"x86": "medium", "arm": "arm.medium"},
+    "performance": {"x86": "xlarge.gen2", "arm": "arm.xlarge.gen2"},
+    "scale": {"x86": "2xlarge+.gen2", "arm": "arm.2xlarge.gen2"},
+}
+
 
 def normalize_resource_class(name: str | None) -> str | None:
     """Normalize CircleCI picard names (e.g. `large-gen2` -> `large.gen2`)."""
@@ -748,6 +757,8 @@ def evaluate_job_signals(
     cpu_sat_pct: float | None,
     cpu_sat_streak_s: float | None,
     ram_max_mb: float | None,
+    ram_rss_max_mb: float | None = None,
+    plan: str = "performance",
     image: str | None,
     remote_docker: bool,
     top_steps: list[dict[str, Any]],
@@ -763,15 +774,23 @@ def evaluate_job_signals(
     alloc_ram_mb = rc_spec.get("ram_mb") if rc_spec else None
     credits_per_min = rc_spec.get("credits_per_min") if rc_spec else None
     is_critical = on_critical_path_ratio >= 0.3
+    ceilings = PLAN_CEILINGS.get(plan, PLAN_CEILINGS["performance"])
 
-    if cpu_avg is None and ram_max_mb is None:
+    # Prefer real summed RSS (`incremental_profile.py`) over CircleCI cgroup
+    # `memory_bytes`, which includes reclaimable Linux page cache.
+    effective_ram_mb = (
+        ram_rss_max_mb if ram_rss_max_mb is not None else ram_max_mb
+    )
+    ram_is_cgroup_only = ram_rss_max_mb is None and ram_max_mb is not None
+
+    if cpu_avg is None and effective_ram_mb is None:
         signals.append(
             {
                 "kind": "NO_CPU_RAM_TELEMETRY",
                 "severity": "info",
                 "reason": (
-                    "No CPU/RAM samples available (set CIRCLE_TOKEN for "
-                    "CircleCI v3 resource-usage metrics, or inspect job "
+                    "No CPU/RAM samples available (configure a CircleCI "
+                    "Personal API Token for v3 metrics, or inspect the job "
                     "Resources tab in CircleCI UI)."
                 ),
             }
@@ -783,7 +802,7 @@ def evaluate_job_signals(
                 "severity": "info",
                 "reason": (
                     "RAM peak measured from incremental_profile.py artifacts, "
-                    "but CPU telemetry requires CIRCLE_TOKEN (CircleCI v3)."
+                    "but CPU telemetry requires a CircleCI Personal API Token."
                 ),
             }
         )
@@ -793,6 +812,7 @@ def evaluate_job_signals(
         and rc_name
         and not rc_name.endswith(".gen2")
         and not rc_name.startswith("arm.")
+        and plan != "free"
     ):
         gen2_name = f"{rc_name}.gen2"
         if gen2_name in docker_cat and (p50_s or 0) >= 60:
@@ -813,9 +833,14 @@ def evaluate_job_signals(
             )
 
     ram_pressure = (
-        ram_max_mb is not None
+        ram_rss_max_mb is not None
         and alloc_ram_mb
-        and (ram_max_mb / alloc_ram_mb) >= 0.80
+        and (ram_rss_max_mb / alloc_ram_mb) >= 0.80
+    )
+    cgroup_mem_high = (
+        ram_is_cgroup_only
+        and alloc_ram_mb
+        and (ram_max_mb / alloc_ram_mb) >= 0.92
     )
     cpu_saturated = (
         (cpu_sat_pct is not None and cpu_sat_pct >= 30.0)
@@ -825,37 +850,40 @@ def evaluate_job_signals(
     if (
         executor == "docker"
         and rc_name
-        and (ram_pressure or (cpu_saturated and (p50_s or 0) >= 120))
+        and (ram_pressure or (cpu_saturated and (p50_s or 0) >= 60))
     ):
-        ladder = (
-            ARM_GEN2_LADDER if rc_name.startswith("arm.") else X86_GEN2_LADDER
+        is_arm = rc_name.startswith("arm.")
+        ladder = ARM_GEN2_LADDER if is_arm else X86_GEN2_LADDER
+        ceil_name = ceilings["arm" if is_arm else "x86"]
+        max_idx = (
+            ladder.index(ceil_name) if ceil_name in ladder else len(ladder) - 1
         )
         norm_for_ladder = rc_name if rc_name in ladder else f"{rc_name}.gen2"
         if norm_for_ladder in ladder:
             idx = ladder.index(norm_for_ladder)
-            if idx + 1 < len(ladder):
+            reasons = []
+            if ram_pressure and alloc_ram_mb and ram_rss_max_mb is not None:
+                reasons.append(
+                    f"peak RSS {ram_rss_max_mb/1024:.1f} GiB is "
+                    f"{100*ram_rss_max_mb/alloc_ram_mb:.0f}% of "
+                    f"{alloc_ram_mb/1024:.0f} GiB"
+                )
+            if cpu_saturated and alloc_cpu:
+                if cpu_sat_pct is not None:
+                    reasons.append(
+                        f"CPU >=85% of {alloc_cpu} vCPU for "
+                        f"{cpu_sat_pct:.0f}% of samples "
+                        f"(max streak {cpu_sat_streak_s or 0:.0f}s)"
+                    )
+                elif cpu_avg is not None:
+                    reasons.append(
+                        f"avg CPU {cpu_avg:.1f}/{alloc_cpu} vCPU "
+                        f"({100*cpu_avg/alloc_cpu:.0f}%)"
+                    )
+            if idx + 1 <= max_idx:
                 nxt = ladder[idx + 1]
                 nxt_spec = docker_cat.get(nxt)
                 if nxt_spec:
-                    reasons = []
-                    if ram_pressure and alloc_ram_mb:
-                        reasons.append(
-                            f"peak RAM {ram_max_mb/1024:.1f} GiB is "
-                            f"{100*ram_max_mb/alloc_ram_mb:.0f}% of "
-                            f"{alloc_ram_mb/1024:.0f} GiB"
-                        )
-                    if cpu_saturated and alloc_cpu:
-                        if cpu_sat_pct is not None:
-                            reasons.append(
-                                f"CPU >=85% of {alloc_cpu} vCPU for "
-                                f"{cpu_sat_pct:.0f}% of samples "
-                                f"(max streak {cpu_sat_streak_s or 0:.0f}s)"
-                            )
-                        elif cpu_avg is not None:
-                            reasons.append(
-                                f"avg CPU {cpu_avg:.1f}/{alloc_cpu} vCPU "
-                                f"({100*cpu_avg/alloc_cpu:.0f}%)"
-                            )
                     extra = []
                     if has_skip_capacity:
                         cap = recommended_skip_capacity_gb(nxt_spec["ram_mb"])
@@ -890,6 +918,40 @@ def evaluate_job_signals(
                             ),
                         }
                     )
+            else:
+                signals.append(
+                    {
+                        "kind": "PLAN_CEILING_SHARD_CANDIDATE",
+                        "severity": "high" if is_critical else "medium",
+                        "reason": "; ".join(reasons)
+                        + (
+                            f", already at `{plan}` plan ceiling (`{ceil_name}`). "
+                            "Scale horizontally via container sharding "
+                            "(`parallelism` / `shards`) or job splitting"
+                            + (
+                                " (or `arm.xlarge.gen2` for 2x RAM / 50% "
+                                "credits if multi-arch & arch-compatible)"
+                                if not is_arm
+                                else ""
+                            )
+                            + "."
+                        ),
+                    }
+                )
+    elif cgroup_mem_high and alloc_ram_mb and ram_max_mb is not None:
+        signals.append(
+            {
+                "kind": "VERIFY_RSS_MEMORY",
+                "severity": "low",
+                "reason": (
+                    f"CircleCI cgroup peak memory is {ram_max_mb/1024:.1f}/"
+                    f"{alloc_ram_mb/1024:.0f} GiB "
+                    f"({100*ram_max_mb/alloc_ram_mb:.0f}%), which includes "
+                    "reclaimable Linux page cache; verify actual RSS or OOM "
+                    "history before upsizing for RAM."
+                ),
+            }
+        )
 
     if (
         executor == "docker"
@@ -897,11 +959,10 @@ def evaluate_job_signals(
         and alloc_cpu
         and alloc_ram_mb
         and cpu_max is not None
-        and ram_max_mb is not None
+        and effective_ram_mb is not None
     ):
-        ladder = (
-            ARM_GEN2_LADDER if rc_name.startswith("arm.") else X86_GEN2_LADDER
-        )
+        is_arm = rc_name.startswith("arm.")
+        ladder = ARM_GEN2_LADDER if is_arm else X86_GEN2_LADDER
         norm_for_ladder = rc_name if rc_name in ladder else f"{rc_name}.gen2"
         if norm_for_ladder in ladder:
             idx = ladder.index(norm_for_ladder)
@@ -912,7 +973,7 @@ def evaluate_job_signals(
                     continue
                 if (
                     cpu_max <= 0.70 * cs["cpu"]
-                    and ram_max_mb <= 0.70 * cs["ram_mb"]
+                    and effective_ram_mb <= 0.70 * cs["ram_mb"]
                 ):
                     best_smaller = cand
                     break
@@ -920,7 +981,7 @@ def evaluate_job_signals(
                 cs = docker_cat[best_smaller]
                 note = (
                     f"Peak CPU {cpu_max:.2f}/{alloc_cpu} vCPU and peak RAM "
-                    f"{ram_max_mb/1024:.2f}/{alloc_ram_mb/1024:.0f} GiB "
+                    f"{effective_ram_mb/1024:.2f}/{alloc_ram_mb/1024:.0f} GiB "
                     f"fit comfortably in `{best_smaller}` "
                     f"({cs['cpu']} vCPU, {cs['ram_mb']//1024} GB, "
                     f"{cs['credits_per_min']} cr/min vs "
@@ -947,9 +1008,16 @@ def evaluate_job_signals(
         and alloc_cpu
         and alloc_cpu >= 2
         and (p50_s or 0) >= 90
+        and plan != "free"
     ):
+        arm_ceil = ceilings["arm"]
+        arm_max_idx = (
+            ARM_GEN2_LADDER.index(arm_ceil)
+            if arm_ceil in ARM_GEN2_LADDER
+            else len(ARM_GEN2_LADDER) - 1
+        )
         arm_equiv = None
-        for ac in ARM_GEN2_LADDER:
+        for ac in ARM_GEN2_LADDER[: arm_max_idx + 1]:
             spec = docker_cat.get(ac)
             if spec and spec["cpu"] >= alloc_cpu:
                 arm_equiv = (ac, spec)
@@ -968,8 +1036,8 @@ def evaluate_job_signals(
                             f"{ac_spec['ram_mb']//1024} GB for "
                             f"{ac_spec['credits_per_min']} cr/min vs "
                             f"{credits_per_min} cr/min on `{rc_name}` "
-                            "(verify multi-arch image support and x86-only "
-                            "assumptions before migrating)."
+                            "(verify multi-arch image support, workspace arch "
+                            "coupling, and x86-only assumptions first)."
                         ),
                     }
                 )

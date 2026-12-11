@@ -30,8 +30,25 @@ python3 scripts/collect.py --catalog
 
 Key facts that frequently trip people up:
 
+- **CircleCI plan ceilings:** `SkipLabs` runs on the **Performance** plan, which
+  caps Docker x86 at `xlarge.gen2` (8 vCPU / 16 GB) and Docker ARM at
+  `arm.xlarge.gen2` (8 vCPU / 32 GB). `2xlarge` / `2xlarge+` / `arm.2xlarge`
+  require a **Scale** or Custom plan (`collect.py --plan scale`). On Performance
+  plans, scale CPU-saturated `xlarge.gen2` jobs horizontally via container
+  sharding (`parallelism` / `shards`) or job splitting.
+- **CircleCI v3 `memory_bytes` includes Linux page cache:** Disk-heavy builds
+  and test suites naturally fill container memory up to 90–100% with
+  reclaimable page cache. Always compare against real summed RSS (e.g.
+  `incremental_profile.py` `sampled_peak_summed_rss`, which can be ~7 GiB while
+  CircleCI reports 14–16 GiB) or actual OOM failures before upsizing for RAM
+  alone.
 - **`xlarge.gen2` is 8 vCPU / 16 GB**, not 16 vCPU / 32 GB (`2xlarge.gen2` is
   16 vCPU / 32 GB). Always check `picard.resource_class` or `--catalog`.
+- **Workspace architecture coupling:** Any jobs that share compiled ELF
+  binaries via CircleCI workspaces (`produces_workspace` / `consumes_workspace`
+  / `candidate_toolchain`) must use the same CPU architecture (`x86` or
+  `arm64`). Standalone jobs (e.g. `fast-checks`, `check-ts`) can pilot
+  `arm.*.gen2` independently.
 - **Remote Docker (`setup_remote_docker`) runs on Linux VM specs**, where
   `large.gen2` gets 4 vCPU / 16 GB at 36 credits/min (not 8 GB / 24 cr/min),
   and `small.gen2` is not supported for remote Docker (minimum `medium.gen2`).

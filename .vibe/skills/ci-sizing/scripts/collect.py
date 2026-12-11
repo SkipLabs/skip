@@ -34,6 +34,7 @@ from analyze import (  # noqa: E402
     FALLBACK_DOCKER_CATALOG,
     GIB,
     MIB,
+    PLAN_CEILINGS,
     analyze_workflow_critical_path,
     evaluate_job_signals,
     inspect_repo_ci_config,
@@ -239,6 +240,7 @@ def collect_report(
     max_samples_per_job: int,
     token: str | None,
     token_source: str = "none",
+    plan: str = "performance",
 ) -> dict[str, Any]:
     client = CircleCIClient(token=token)
     repo_cfg = inspect_repo_ci_config(repo_root)
@@ -641,6 +643,9 @@ def collect_report(
             prof_summary.get("rss_limit_gib") is not None
         )
 
+        prof_rss_max_mb = (
+            prof_summary.get("ram_max_mb") if prof_summary else None
+        )
         signals = evaluate_job_signals(
             name,
             rc_name=observed_rc,
@@ -656,6 +661,8 @@ def collect_report(
             cpu_sat_pct=cpu_sat_pct,
             cpu_sat_streak_s=cpu_sat_streak_s,
             ram_max_mb=ram_max_mb,
+            ram_rss_max_mb=prof_rss_max_mb,
+            plan=plan,
             image=cfg.get("image"),
             remote_docker=bool(cfg.get("remote_docker", False)),
             top_steps=top_steps,
@@ -719,6 +726,7 @@ def collect_report(
         "project_id": project_id,
         "window": window,
         "branch": branch or "all-branches",
+        "plan": plan,
         "workflows": target_wfs,
         "circle_token_present": bool(token),
         "circle_token_source": token_source,
@@ -751,7 +759,10 @@ def format_markdown(report: dict[str, Any]) -> str:
             else ""
         )
     )
-    lines.append(f"- **Workflows:** {', '.join(report['workflows']) or 'none'}")
+    lines.append(
+        f"- **Workflows:** {', '.join(report['workflows']) or 'none'} "
+        f"| **CircleCI plan:** `{report.get('plan', 'performance')}`"
+    )
     tok_src = report.get("circle_token_source") or (
         "set" if report["circle_token_present"] else "none"
     )
@@ -1084,6 +1095,7 @@ workflows:
     assert dag["wall_s"] == 930.0
 
     cat = {"docker": FALLBACK_DOCKER_CATALOG}
+    # On Scale plan, saturated xlarge.gen2 recommends 2xlarge.gen2
     sigs_up = evaluate_job_signals(
         "compiler",
         rc_name="xlarge.gen2",
@@ -1099,6 +1111,8 @@ workflows:
         cpu_sat_pct=65.0,
         cpu_sat_streak_s=180.0,
         ram_max_mb=13500.0,
+        ram_rss_max_mb=13500.0,
+        plan="scale",
         image="skiplabs/skip:latest",
         remote_docker=False,
         top_steps=[{"name": "Build stage1", "s": 580.0}],
@@ -1110,6 +1124,33 @@ workflows:
     assert up_kinds["UPSIZE_CANDIDATE"]["target"] == "2xlarge.gen2"
     assert "SKIP_CAPACITY=24G" in up_kinds["UPSIZE_CANDIDATE"]["reason"]
     assert "--rss-gib to 30" in up_kinds["UPSIZE_CANDIDATE"]["reason"]
+
+    # On Performance plan (default), saturated xlarge.gen2 hits plan ceiling -> shard
+    sigs_ceil = evaluate_job_signals(
+        "skargo",
+        rc_name="xlarge.gen2",
+        executor="docker",
+        catalog=cat,
+        p50_s=300,
+        p95_s=360,
+        parallelism=1,
+        on_critical_path_ratio=1.0,
+        cpu_avg=5.2,
+        cpu_p95=8.0,
+        cpu_max=8.1,
+        cpu_sat_pct=60.0,
+        cpu_sat_streak_s=225.0,
+        ram_max_mb=16384.0,
+        plan="performance",
+        image="skiplabs/skip:latest",
+        remote_docker=False,
+        top_steps=[],
+        has_skip_capacity=False,
+        has_rss_guard=False,
+    )
+    ceil_kinds = {s["kind"] for s in sigs_ceil}
+    assert "PLAN_CEILING_SHARD_CANDIDATE" in ceil_kinds
+    assert "UPSIZE_CANDIDATE" not in ceil_kinds
 
     sigs_down = evaluate_job_signals(
         "lint",
@@ -1233,6 +1274,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Print live CircleCI resource-class catalog and exit.",
     )
     parser.add_argument(
+        "--plan",
+        choices=sorted(PLAN_CEILINGS),
+        default="performance",
+        help=(
+            "CircleCI plan ceiling for recommendations (default: performance, "
+            "which caps at xlarge.gen2 / arm.xlarge.gen2; use 'scale' to "
+            "allow 2xlarge/2xlarge+)."
+        ),
+    )
+    parser.add_argument(
         "--no-token-fallback",
         action="store_true",
         help=(
@@ -1293,6 +1344,7 @@ def main(argv: list[str] | None = None) -> int:
         max_samples_per_job=args.max_samples_per_job,
         token=token,
         token_source=token_source,
+        plan=args.plan,
     )
 
     if args.out:

@@ -54,6 +54,10 @@ python3 "$COLLECT" --window last-7-days --out /tmp/ci-sizing-report.json
 Useful options:
 
 - `--project gh/<Org>/<Repo>` — override auto-detected git remote slug.
+- `--plan free|performance|scale` — CircleCI plan ceiling for upsize
+  recommendations (default: `performance`, which caps Docker at `xlarge.gen2` /
+  `arm.xlarge.gen2` — `SkipLabs` is on Performance; pass `--plan scale` only on
+  Scale/Custom orgs that allow `2xlarge` / `2xlarge+`).
 - `--window last-7-days|last-30-days|last-90-days` — wider window for infrequent
   jobs (e.g. `check-examples`, `check-ts`, package builds).
 - `--branch main` — restrict to one branch (default is all branches, which is
@@ -158,18 +162,22 @@ For each candidate job, evaluate:
      npm native addons without arm64 wheels, or x86-only tools.
    - Recommend benchmarking one job or PR first to confirm single-thread speed
      matches or beats x86 for that workload.
-4. **Upsize to bigger machines (`xlarge.gen2` -> `2xlarge.gen2` /
-   `2xlarge+.gen2`, or `large.gen2` -> `xlarge.gen2`):**
-   Justified when:
-   - Peak RAM ≥ 80% of container RAM (OOM risk), OR
-   - Sustained CPU saturation (≥ 85% of allocated vCPUs for ≥ 30% of runtime or
-     ≥ 30s continuous streak) on a critical-path or long (≥ 2 min) job whose
-     workload scales with more cores (and raising worker counts alongside the
-     bigger class unlocks real speedup).
+4. **Upsize to bigger machines (within the org's CircleCI plan ceiling):**
+   - Check the org's plan first (`SkipLabs` uses **Performance**, which caps
+     Docker x86 at `xlarge.gen2` 8c/16G and Docker ARM at `arm.xlarge.gen2`
+     8c/32G; `2xlarge` / `2xlarge+` require Scale/Custom plans).
+   - Justified when real peak RSS ≥ 80% of container RAM (note: CircleCI v3
+     `memory_bytes` includes reclaimable Linux page cache — prefer
+     `incremental_profile.py` RSS when available, and verify OOM history before
+     upsizing solely for cgroup memory), OR sustained CPU saturation (≥ 85% of
+     allocated vCPUs for ≥ 30% of runtime or ≥ 30s continuous streak) on a
+     critical-path or long job whose workload scales with more cores.
+   - When a CPU-saturated job is **already at the plan ceiling** (e.g.
+     `xlarge.gen2` on Performance), scale horizontally via **container sharding
+     (`parallelism` / `shards`)** or job splitting rather than proposing an
+     unavailable class.
    - Estimate both wall-time savings (especially vs the repo's CI time budget,
-     e.g. < 15–20 min in `HACKING.md`) and net credit delta (if 2x cores cut
-     wall time by ~1.7–2x, total credits stay nearly flat while cutting merge
-     latency!).
+     e.g. < 15–20 min in `HACKING.md`) and net credit delta.
 
 ## Step 4 — Report format
 
