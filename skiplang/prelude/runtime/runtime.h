@@ -51,6 +51,14 @@ void sk_print_ctx_table(void);
   ((type*)((char*)ptr_is_a_type_member_array(ptr, type, member) - \
            offsetof(type, member)))
 
+/* Tagged immediate integer objects (@tagged_int) carry bit 0 = 1 in their
+ * pointer word. Heap/static object pointers are aligned (>= 4/8 bytes) and
+ * FastOption.SentinelOption sentinels are even (0, -2, -4, ...), so bit 0
+ * unambiguously identifies a tagged immediate. */
+static inline int sk_is_tagged_int(const void* ptr) {
+  return (((uintptr_t)ptr) & (uintptr_t)1) != 0;
+}
+
 /*****************************************************************************/
 /* The error code thrown by the runtime. */
 /*****************************************************************************/

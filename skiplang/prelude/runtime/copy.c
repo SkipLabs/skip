@@ -72,7 +72,7 @@ static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
         for (i = 0; i < refMaskWordBitSize && size > 0; i++) {
           if ((ty->m_refMask[mask_slot] >> i) & 1) {
             void** ptr = (void**)ohead;
-            if (*ptr != NULL) {
+            if (*ptr != NULL && !sk_is_tagged_int(*ptr)) {
               void** slot = (void**)rhead;
               if (st3 != NULL) {
                 sk_stack3_push(st3, ptr, slot, result);
@@ -105,8 +105,8 @@ static char* SKIP_copy_string(char* obj, sk_cell_t* large_page) {
 }
 
 void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
-  if (obj == NULL) {
-    return NULL;
+  if (obj == NULL || sk_is_tagged_int(obj)) {
+    return obj;
   }
 
   sk_stack3_t st_holder;
@@ -157,6 +157,10 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
     void* toCopy = *(void**)delayed.value1;
     void** slot = (void**)delayed.value2;
     void* owner = delayed.value3;
+
+    if (toCopy == NULL || sk_is_tagged_int(toCopy)) {
+      continue;
+    }
 
     size_t obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
 

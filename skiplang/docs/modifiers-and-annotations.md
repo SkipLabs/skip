@@ -546,6 +546,68 @@ extend a base class — violating that is a compile error during naming (caught 
 `skargo check`):
 `@cpp_export classes must be final and may not extend any base classes`.
 
+### Data representation
+
+**`@tagged_int`** opts an immutable, final, non-generic class with a single
+immutable `Int` field into a 1-word tagged immediate representation on 64-bit
+native targets, avoiding heap allocation when stored polymorphically (for
+example, under a `base class` or inside an `Option`/collection).
+
+```skip
+base class Expr {
+  fun eval(): Int;
+}
+
+@tagged_int
+class Lit(n: Int) extends Expr {
+  fun eval(): Int {
+    this.n
+  }
+}
+
+@tagged_int
+class Var(id: Int) extends Expr {
+  fun eval(): Int {
+    this.id
+  }
+}
+
+class Add(lhs: Expr, rhs: Expr) extends Expr {
+  fun eval(): Int {
+    this.lhs.eval() + this.rhs.eval()
+  }
+}
+```
+
+**Constraints** (checked during naming):
+
+- The class must be final, non-`value`, non-`mutable`, non-`native`, and
+  non-generic (no type parameters).
+- It must declare (or inherit) exactly one field, and that field must be
+  immutable and of type `Int`.
+- It cannot take annotation arguments (`@tagged_int(...)`) and cannot be
+  combined with `@cpp_export`.
+- At most 4 `@tagged_int` subclasses may share a `base class` (or a transitive
+  connected component of shared `base class`es). Ordinary heap subclasses may
+  freely coexist under the same `base class`.
+
+**Encoding and overflow semantics** (64-bit native targets):
+
+- **Single `@tagged_int` class** in its base-class component (or standalone):
+  signed 63-bit integers (`-(1 << 62)` .. `(1 << 62) - 1`) are encoded inline in
+  the pointer word as `(n << 1) | 1` and decoded with an arithmetic right shift
+  by 1.
+- **2–4 `@tagged_int` subclasses** sharing a `base class` component: classes are
+  assigned deterministic subtags `0..3` sorted by class name, and signed 61-bit
+  integers (`-(1 << 60)` .. `(1 << 60) - 1`) are encoded as
+  `(n << 3) | (subtag << 1) | 1` and decoded with an arithmetic right shift by 3.
+- **Overflow fallback:** values outside the inline range seamlessly allocate a
+  normal NOSCAN heap object of the same class; `with` updates re-encode back to
+  an immediate whenever the updated `Int` fits, preserving a canonical
+  representation.
+- **32-bit targets (e.g. `wasm32`):** `@tagged_int` transparently falls back to
+  normal heap allocation with identical semantics.
+
 ### Garbage collection
 
 | Annotation | Effect |

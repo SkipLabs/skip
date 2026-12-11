@@ -28,6 +28,13 @@
 
 SkipInt SKIP_native_eq_obj(sk_stack_t* st, char* obj1, char* obj2) {
   if (obj1 == obj2) return 0;
+  uintptr_t u1 = (uintptr_t)obj1;
+  uintptr_t u2 = (uintptr_t)obj2;
+  if (__builtin_expect(((u1 | u2) & 1) != 0 || (uintptr_t)(u1 + 64) < 128 ||
+                           (uintptr_t)(u2 + 64) < 128,
+                       0)) {
+    return 1;
+  }
 
   SKIP_gc_type_t* ty1 = get_gc_type(obj1);
   SKIP_gc_type_t* ty2 = get_gc_type(obj2);
@@ -88,7 +95,11 @@ SkipInt SKIP_native_eq_helper(sk_stack_t* st, char* obj1, char* obj2) {
     return 0;
   }
 
-  if (obj1 == NULL || obj2 == NULL) {
+  uintptr_t u1 = (uintptr_t)obj1;
+  uintptr_t u2 = (uintptr_t)obj2;
+  if (__builtin_expect(((u1 | u2) & 1) != 0 || (uintptr_t)(u1 + 64) < 128 ||
+                           (uintptr_t)(u2 + 64) < 128,
+                       0)) {
     return 1;
   }
 
