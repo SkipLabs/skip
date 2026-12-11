@@ -264,8 +264,41 @@ resolve_repo() {
     fi
 }
 
-ghw() { gh -R "$REPO" "$@"; }
-gha() { gh api "$@"; } # gh api takes no -R; endpoints carry repos/$REPO explicitly
+GH_BIN=${MERGE_BOT_GH_BIN:-gh}
+GH_RETRIES=${MERGE_BOT_GH_RETRIES:-3}
+GH_RETRY_BASE_SLEEP=${MERGE_BOT_GH_RETRY_BASE_SLEEP:-2}
+
+gh_is_transient_err() { # $1 = stderr text; rc 0 iff retryable 5xx / network failure
+    grep -qiE 'HTTP 50[0234]\b|50[0234] (Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|error connecting to|connection reset|TLS handshake timeout|unexpected EOF|i/o timeout|temporarily unavailable' <<<"$1"
+}
+
+gh_retry() { # runs $GH_BIN "$@" with short exponential backoff on transient 5xx / network errors
+    local attempt=1 rc=0 errfile errtxt delay
+    errfile=$(mktemp)
+    while :; do
+        rc=0
+        "$GH_BIN" "$@" 2>"$errfile" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            [ -s "$errfile" ] && cat "$errfile" >&2
+            rm -f "$errfile"
+            return 0
+        fi
+        errtxt=$(cat "$errfile" 2>/dev/null || true)
+        if [ "$attempt" -lt "$GH_RETRIES" ] && gh_is_transient_err "$errtxt"; then
+            delay=$((GH_RETRY_BASE_SLEEP * attempt))
+            log "gh transient error (attempt $attempt/$GH_RETRIES; retrying in ${delay}s): $(head -n 1 "$errfile" 2>/dev/null || true)"
+            [ "$delay" -gt 0 ] && sleep "$delay"
+            attempt=$((attempt + 1))
+            continue
+        fi
+        [ -s "$errfile" ] && cat "$errfile" >&2
+        rm -f "$errfile"
+        return "$rc"
+    done
+}
+
+ghw() { gh_retry -R "$REPO" "$@"; }
+gha() { gh_retry api "$@"; } # gh api takes no -R; endpoints carry repos/$REPO explicitly
 
 acquire_lock() {
     # Portable single-instance lock (flock is not available on macOS):
@@ -3668,6 +3701,34 @@ EOF
     check "clean_worktree_build_artifacts: removes .d/.o/ignored and keeps untracked .sk" \
         "?? keep.sk" "$(git -C "$cw_dir" status --porcelain)"
     rm -rf "$cw_dir"
+    # gh_retry: retries transient HTTP 504 and succeeds; does not retry HTTP 404
+    local gr_dir="$tdir/gh-retry-test" gr_out gr_rc
+    mkdir -p "$gr_dir"
+    cat >"$gr_dir/fake-gh" <<'FAKEGH'
+#!/usr/bin/env bash
+cfile=$1; mode=$2
+n=$(cat "$cfile" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" >"$cfile"
+if [ "$mode" = "504" ] && [ "$n" -lt 3 ]; then
+    echo "HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)" >&2
+    exit 1
+elif [ "$mode" = "404" ]; then
+    echo "HTTP 404: Not Found" >&2
+    exit 1
+fi
+echo '{"ok":true}'
+FAKEGH
+    chmod +x "$gr_dir/fake-gh"
+    local saved_gh=$GH_BIN saved_gr=$GH_RETRIES saved_gs=$GH_RETRY_BASE_SLEEP
+    GH_BIN="$gr_dir/fake-gh" GH_RETRIES=3 GH_RETRY_BASE_SLEEP=0
+    gr_out=$(gh_retry "$gr_dir/c504" 504 2>/dev/null)
+    check "gh_retry: retries HTTP 504 and succeeds on 3rd attempt" '{"ok":true}/3' "$gr_out/$(cat "$gr_dir/c504")"
+    gr_rc=0
+    gh_retry "$gr_dir/c404" 404 >/dev/null 2>&1 || gr_rc=$?
+    check "gh_retry: does not retry HTTP 404" "1/1" "$gr_rc/$(cat "$gr_dir/c404")"
+    GH_BIN=$saved_gh GH_RETRIES=$saved_gr GH_RETRY_BASE_SLEEP=$saved_gs
+    rm -rf "$gr_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
     if [ "$fails" -gt 0 ]; then
