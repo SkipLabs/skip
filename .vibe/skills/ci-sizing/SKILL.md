@@ -76,7 +76,16 @@ The collector merges every available source automatically:
      executor), parallelism, queue wait, and per-step wall times
    - Public `incremental_profile.py` artifacts (`run.json`, `resources.jsonl`)
      when a job uploads them (gives real summed peak/p95 RSS and guard margin)
-2. **Full CPU & RAM timeseries (when `CIRCLE_TOKEN` or `CIRCLECI_TOKEN` is set):**
+2. **Full CPU & RAM timeseries (when a CircleCI Personal API Token is available):**
+   `collect.py` looks up the token automatically in this order (never printing
+   or saving the secret; pass `--no-token-fallback` to disable file/Keychain
+   lookups):
+   1. `CIRCLE_TOKEN` or `CIRCLECI_TOKEN` environment variable
+   2. `~/.circleci/cli.yml` (`token:` field from CircleCI CLI)
+   3. macOS Keychain generic password `circleci-token` (override service name
+      with `CIRCLE_KEYCHAIN_SERVICE`; store once via
+      `security add-generic-password -a "$USER" -s circleci-token -w`)
+   With a token, it fetches:
    - CircleCI v3 aggregated usage (`POST /api/v3/analysis/usage`,
      `analysis: "usage.job"`) — `avg_cpu_used`, `peak_cpu_used`,
      `avg_memory_bytes`, `peak_memory_bytes`, utilization ratios
@@ -84,10 +93,11 @@ The collector merges every available source automatically:
      per-execution CPU & RAM samples, `% samples >= 85% CPU`, and longest
      sustained CPU saturation streak
 
-**Never fabricate CPU or RAM numbers.** If `CIRCLE_TOKEN` is unset and a job has
-no `incremental_profile.py` artifact, mark its CPU/RAM usage as unmeasured, base
+**Never fabricate CPU or RAM numbers.** If no token is found and a job has no
+`incremental_profile.py` artifact, mark its CPU/RAM usage as unmeasured, base
 observations only on durations/steps/code inspection, and tell the user that
-exporting `CIRCLE_TOKEN` (or pasting CircleCI UI *Job -> Resources* stats) will
+storing a CircleCI Personal API Token (env, `~/.circleci/cli.yml`, or macOS
+Keychain `circleci-token`) or pasting CircleCI UI *Job -> Resources* stats will
 unlock exact CPU/RAM sizing.
 
 ## Step 2 — Inspect the code behind top jobs

@@ -158,17 +158,25 @@ When inspecting slow jobs, check these layers from cheapest to deepest:
 
 ## 4. Obtaining CPU & RAM Telemetry
 
-### Preferred: `CIRCLE_TOKEN` (CircleCI v3 API)
+### Preferred: CircleCI Personal API Token (CircleCI v3 API)
 
 Create a Personal API Token in CircleCI (*User Settings -> Personal API
-Tokens*) and export it in your shell before running `collect.py`:
+Tokens*). `collect.py` resolves it automatically in order:
 
-```bash
-export CIRCLE_TOKEN=...
-python3 .vibe/skills/ci-sizing/scripts/collect.py --window last-7-days
-```
+1. `CIRCLE_TOKEN` or `CIRCLECI_TOKEN` environment variable
+2. `~/.circleci/cli.yml` (`token:` field, as written by `circleci setup`)
+3. macOS Keychain generic password `circleci-token` (override service name with
+   `CIRCLE_KEYCHAIN_SERVICE`):
+   ```bash
+   # Store once (prompts securely without echoing to shell history):
+   security add-generic-password -a "$USER" -s circleci-token -w
+   ```
 
-`collect.py` automatically uses `Authorization: Bearer $CIRCLE_TOKEN` for:
+Pass `--no-token-fallback` to skip `~/.circleci/cli.yml` and Keychain lookups.
+`collect.py` never prints or writes the token value; it only records the source
+label (e.g. `keychain:circleci-token`) in the report.
+
+`collect.py` uses `Authorization: Bearer <token>` for:
 - `POST /api/v3/analysis/usage` (`analysis: "usage.job"`) — window-wide avg/peak
   CPU & RAM and utilization per job.
 - `GET /api/v3/jobs/{job_uuid}/resource-usage` — per-execution timeseries used
