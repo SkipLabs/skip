@@ -476,8 +476,13 @@ def path_est:
   ([.files[]?.path // empty] as $p |
    '"$1"');
 def ci_est:
-  (pipeline_wall as $w |
-   if ($w // 0) > 0 then (if $w < 60 then 60 else $w end) else path_est end);
+  # Use pipeline_wall only once CI has finished (green or red); while pending,
+  # partial timestamps would under-estimate a running pipeline. Fall back to
+  # any previously observed completed CI duration for this PR, then path_est.
+  (if ci_state != "pending" then pipeline_wall else null end) as $w |
+  if ($w // 0) > 0 then (if $w < 60 then 60 else $w end)
+  elif (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 60 then 60 else .observedCiSeconds end)
+  else path_est end;
 def has_queue_label($ql):
   ($ql != "") and (([.labels[]?.name // ""] | index($ql)) != null);
 def is_queued($ql):
@@ -812,6 +817,42 @@ build_jq_programs
 # read-only commands
 # ---------------------------------------------------------------------------
 
+read_ci_observed() { # echoes JSON object {"<pr>": <seconds>, ...} from $STATE_DIR/ci-observed.json
+    local f="$STATE_DIR/ci-observed.json"
+    if [ -f "$f" ] && jq -e 'type == "object"' "$f" >/dev/null 2>&1; then
+        cat "$f"
+    else
+        printf '{}'
+    fi
+}
+
+record_ci_duration() { # $1 = pr, $2 = elapsed seconds
+    local n=$1 sec=$2 f="$STATE_DIR/ci-observed.json" cur tmp
+    [[ "$n" =~ ^[0-9]+$ && "$sec" =~ ^[0-9]+$ ]] || return 0
+    [ "$sec" -ge 30 ] || return 0
+    mkdir -p "$STATE_DIR"
+    cur=$(read_ci_observed)
+    tmp="$f.tmp.$$"
+    # Keep the latest 200 entries so the cache stays bounded.
+    if printf '%s' "$cur" | jq -c --arg k "$n" --argjson v "$sec" \
+        '.[$k] = $v | if (keys | length) > 200 then (to_entries | .[-200:] | from_entries) else . end' \
+        >"$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+attach_observed_ci() { # stdin = PR array JSON; attaches .observedCiSeconds from $STATE_DIR/ci-observed.json
+    local obs
+    obs=$(read_ci_observed)
+    if [ "$obs" = '{}' ]; then
+        cat
+    else
+        jq --argjson obs "$obs" '[.[] | . + {observedCiSeconds: ($obs[(.number | tostring)] // null)}]'
+    fi
+}
+
 scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes the selected PR array
     local jqprog=$1 owner skip_json prs
     owner=${REPO%%/*}
@@ -825,6 +866,7 @@ scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes 
     if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
         return 1
     fi
+    prs=$(printf '%s' "$prs" | attach_observed_ci)
     printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$jqprog"
 }
 
@@ -938,6 +980,7 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
         return 1
     fi
+    prs=$(printf '%s' "$prs" | attach_observed_ci)
     inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
     scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     dec=$(printf '%s' "$scan" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
@@ -2826,8 +2869,15 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         if [ -n "$head" ] && [ "$head_matches" = "true" ]; then
             head_seen=1
         fi
+        local obs_s=""
         case "$act" in
             merged)
+                if [ -n "$head" ]; then
+                    obs_s=$((SECONDS - start_s))
+                else
+                    obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
+                fi
+                [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
                 log "PR $n: MERGED"
                 jq -nc --argjson pr "$n" '{pr:$pr, result:"merged"}'
                 return 0
@@ -2843,11 +2893,25 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
                 return "$EXIT_AUTO_OFF"
                 ;;
             ci-failed)
+                if [ -n "$head" ]; then
+                    obs_s=$((SECONDS - start_s))
+                else
+                    obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
+                fi
+                [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
                 log "PR $n: CI failed on head: $failed"
                 jq -nc --argjson pr "$n" --arg failed "$failed" '{pr:$pr, result:"ci-failed", failed:$failed}'
                 return "$EXIT_CI_FAILED"
                 ;;
             stale)
+                if [ "$pending" = "0" ]; then
+                    if [ -n "$head" ]; then
+                        obs_s=$((SECONDS - start_s))
+                    else
+                        obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
+                    fi
+                    [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
+                fi
                 log "PR $n: staled/dirty while waiting (mergeStateStatus=$mss mergeable=$mergeable pending=$pending)"
                 jq -nc --argjson pr "$n" '{pr:$pr, result:"stale"}'
                 return "$EXIT_STALE"
@@ -4084,6 +4148,24 @@ cmd_selftest() {
         "104" "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-10T10:00:00Z"},{"__typename":"StatusContext","context":"ci/circleci: ci/all-checks","state":"SUCCESS","startedAt":"2026-12-10T10:01:44Z"}],"files":[{"path":"bin/merge-bot.sh"}]}')"
     check "est: ignores SKIPPED CheckRun fired later on label (e.g. docker-publish dispatch)" \
         "112" "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-11T11:11:05Z"},{"__typename":"StatusContext","context":"ci/circleci: ci/all-checks","state":"SUCCESS","startedAt":"2026-12-11T11:12:57Z"},{"__typename":"CheckRun","name":"dispatch","conclusion":"SKIPPED","startedAt":"2026-12-11T11:35:10Z","completedAt":"2026-12-11T11:35:09Z"}],"files":[{"path":"bin/merge-bot.sh"}]}')"
+    check "est: ignores partial pipeline_wall while CI is pending (falls back to observedCiSeconds then path_est)" \
+        "840/1500" "$(
+            printf '%s/%s' \
+                "$(jq "$JQ_EST" <<<'{"observedCiSeconds":840,"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-11T11:00:00Z"},{"__typename":"StatusContext","context":"ci/circleci: compiler","state":"PENDING","startedAt":"2026-12-11T11:00:10Z"}],"files":[{"path":"skiplang/compiler/src/foo.sk"}]}')" \
+                "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-11T11:00:00Z"},{"__typename":"StatusContext","context":"ci/circleci: compiler","state":"PENDING","startedAt":"2026-12-11T11:00:10Z"}],"files":[{"path":"skiplang/compiler/src/foo.sk"}]}')"
+        )"
+    check "est: uses observedCiSeconds when pipeline_wall is 0 (single-StatusContext repo like skjs)" \
+        "275" "$(jq "$JQ_EST" <<<'{"observedCiSeconds":275,"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: build","state":"SUCCESS","startedAt":"2026-12-11T11:00:00Z"}],"files":[{"path":"src/index.ts"}]}')"
+    local obs_td obs_saved_state
+    obs_td=$(mktemp -d)
+    obs_saved_state=$STATE_DIR
+    STATE_DIR=$obs_td
+    record_ci_duration 42 15
+    record_ci_duration 43 245
+    check "observed-ci: records >=30s durations and attaches observedCiSeconds" \
+        "null/245" "$(printf '[{"number":42},{"number":43}]' | attach_observed_ci | jq -r '(.[0].observedCiSeconds|tostring) + "/" + (.[1].observedCiSeconds|tostring)')"
+    STATE_DIR=$obs_saved_state
+    rm -rf "$obs_td"
 
     local scan
     scan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx")
