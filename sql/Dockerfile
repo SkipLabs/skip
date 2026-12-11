@@ -84,13 +84,14 @@ COPY skiplang/sqlparser /skdb/skiplang/sqlparser
 COPY sql/Skargo.toml /skdb/sql/Skargo.toml
 COPY sql/src /skdb/sql/src
 
+# Let `skargo build --one-shot` manage `--split-support-module` and
+# `--codegen-units` per unit profile (release units get parallel codegen
+# shards while dev-profile build scripts stay single-module; forcing those
+# flags globally via --skcopt slows build scripts by ~16s locally / ~26s on CI).
 RUN jobs="${SKARGO_JOBS:-$(n=$(nproc 2>/dev/null || echo 4); echo $((n > 8 ? 8 : n)))}" && \
-    skc_help=$(skc --help 2>&1 || true) && \
     cd sql && \
     skargo build \
       $(skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot) \
-      $(printf '%s\n' "$skc_help" | grep -q -- --split-support-module && echo --skcopt --split-support-module) \
-      $(printf '%s\n' "$skc_help" | grep -q -- --codegen-units && echo --skcopt "--codegen-units=$jobs") \
       --jobs "$jobs" --release --bin skdb && \
     mkdir -p /skdb/build && \
     cp target/host/release/skdb /skdb/build/skdb
