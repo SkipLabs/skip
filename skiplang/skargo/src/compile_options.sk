@@ -13,6 +13,7 @@ class BuildConfig{
   export_dir: ?String,
   skc_extra_options: Array<String>,
   mcpu: ?String = None(),
+  mcpu_explicit: Bool = false,
   // Compile without persistent compiler state, with skc's legacy one-shot
   // backend, which frees each phase once the next one has its input. For
   // builds whose state is never reused (bootstrap, CI) and must keep memory
@@ -45,17 +46,23 @@ fun resolve_profile(profile_opt: ?String, release: Bool): ?String {
   }
 }
 
-fun resolve_mcpu(cli_opt: ?String, env_opt: ?String): ?String {
+fun resolve_mcpu(
+  cli_opt: ?String,
+  env_opt: ?String,
+  profile_opt: ?String = None(),
+): ?String {
   cli_opt match {
   | Some(s) ->
     trimmed = s.trim();
     if (trimmed.isEmpty()) None() else Some(trimmed)
   | None() ->
     env_opt match {
-    | Some(s) ->
-      trimmed = s.trim();
-      if (trimmed.isEmpty()) None() else Some(trimmed)
-    | None() -> None()
+    | Some(s) if (!s.trim().isEmpty()) -> Some(s.trim())
+    | _ ->
+      profile_opt match {
+      | Some(s) if (!s.trim().isEmpty()) -> Some(s.trim())
+      | _ -> None()
+      }
     }
   }
 }
@@ -66,6 +73,7 @@ fun build_config{
   release: Bool,
   skc_extra_options: Array<String>,
   mcpu: ?String = None(),
+  mcpu_explicit: Bool = false,
   one_shot: Bool = false,
 }: BuildConfig {
   BuildConfig{
@@ -76,21 +84,28 @@ fun build_config{
     export_dir => None(),
     skc_extra_options,
     mcpu,
+    mcpu_explicit,
     one_shot,
   };
 }
 
 // TODO: Return Result<...>.
 fun compile_options(args: Cli.ParseResults): CompileOptions {
+  cli_mcpu = args.maybeGetString("mcpu", false);
+  env_mcpu = Environ.varOpt("SKC_MCPU");
+  mcpu_explicit =
+    cli_mcpu.isSome() ||
+    (env_mcpu match {
+    | Some(s) -> !s.trim().isEmpty()
+    | None() -> false
+    });
   build_config = build_config{
     target_opt => args.maybeGetString("target", false),
     profile_opt => args.maybeGetString("profile"),
     release => args.getBool("release"),
     skc_extra_options => args.getArray("skcopt", Some(Array[])),
-    mcpu => resolve_mcpu(
-      args.maybeGetString("mcpu", false),
-      Environ.varOpt("SKC_MCPU"),
-    ),
+    mcpu => resolve_mcpu(cli_mcpu, env_mcpu),
+    mcpu_explicit,
     one_shot => args.getBool("one-shot", Some(false)),
   };
   filter = CompileFilter::from_raw_arguments(
