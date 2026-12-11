@@ -42,6 +42,7 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 | Test Skip runtime (Node / Bun) | `make test-skipruntime-ts` / `make test-skipruntime-ts-bun` |
 | Test SKDB (native / Wasm+TS) | `make test-native` / `make test-wasm` |
 | Top-level dev test bundle | `make test` (prelude, skjson, skipruntime-ts, skdb native + wasm) |
+| Discover / A-B benchmarks for diff | `./benchmarks/run.py for-diff` / `./benchmarks/run.py ab --base origin/main --for-diff --markdown` |
 
 ## Do / don't
 
@@ -52,6 +53,7 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
   - `skiplang/prelude/src/skstore/` -> `SKStore.md`
   - `skiplang/skargo/`, `skiplang/sktest/`, `skiplang/prelude/{runtime,preamble,ts}/` -> `tooling-and-ffi.md`
 - **Keep syntax grammars in sync**: whenever a PR changes Skiplang syntax, keywords, literals, operators, annotations, or parser rules (`skiplang/compiler/src/{SkipLexer,SkipParser,TokenKind,keywords}.sk`), update `skiplang/tree-sitter-skip/` (`grammar.js`, `queries/`, and tests; verify with `npx tree-sitter generate && npx tree-sitter test` and parsing all valid repo `.sk` files) in the same PR and open a matching PR on [SkipLabs/vscode-skip](https://github.com/SkipLabs/vscode-skip) (`syntaxes/skip.tmLanguage.json`).
+- **Keep `benchmarks/` in sync for perf, memory, or size work**: whenever a PR targets or claims a performance, memory/RSS, GC pause, binary/Wasm size, IR/vtable, or throughput improvement — or modifies a hot path — run the matching benchmarks (`./benchmarks/run.py for-diff` / `ab --base origin/main --for-diff --markdown`) and report the reproducible command and before/after numbers in the PR body. If no existing benchmark isolates the new measure you care about, add a fine-grained benchmark under `benchmarks/` in the same PR (following [benchmarks/README.md](benchmarks/README.md#adding-a-new-benchmark): register accurate `source_paths` globs + PR number in `benchmarks/lib/suite_*.py`, update `benchmarks/README.md`, and never commit a `Skargo.toml` under `benchmarks/`).
 - **Tests**: add or update tests with every code change. Run only the narrowest relevant suite locally; don't run full CI unless needed.
 - **Incremental hot-path & performance PR gate**: never add `O(|total_graph|)` work (synchronous full-heap compaction, whole-directory scans, unconditional `MS_SYNC`, full table rebuilds) onto the incremental hot path (`SKStore` commit / `skc --data` edit / `SKDB` update / `skipruntime` update). Any performance or memory optimization touching `SKStore`, `skiplang/prelude/runtime/` (`palloc`, `gc_heap`, `intern`, `copy`, `obstack`), or `skiplang/compiler/src/reactive/` must include a reproducible A/B benchmark on real large graphs (`skc`, `skargo`, `skdb`, and/or `skipruntime`) measuring cold build **and** incremental edit latency (p50/p99), peak RSS, and multi-edit `state.db` growth — tiny synthetic microbenchmarks alone are not sufficient.
 - **Never commit build artifacts or caches**: `skiplang/compiler/{build,stage*,runs,tools/runs}/`, `**/state.db`, `target/`, `build/`, `.env` — all gitignored.
