@@ -354,7 +354,7 @@ acquire_lock() {
         mkdir "$lockdir" || die "cannot acquire lock $lockdir"
     fi
     echo $$ >"$lockdir/pid"
-    trap 'rc=$?; if [ "${IN_HEADLESS_RUN:-0}" = "1" ] && [ "$rc" -ne 0 ]; then log "merge-bot daemon exiting (rc=$rc)"; fi; if [ "$(cat "'"$lockdir"'/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "'"$lockdir"'" "'"$STATE_DIR"'/current-action"; fi' EXIT
+    trap 'rc=$?; if [ "${IN_HEADLESS_RUN:-0}" = "1" ] && [ "$rc" -ne 0 ]; then log "merge-bot daemon exiting (rc=$rc)"; fi; if [ "$(cat "'"$lockdir"'/pid" 2>/dev/null || true)" = "$$" ]; then if [ "${SELF_UPDATING:-0}" != "1" ]; then remote_lease_heartbeat_stop; remote_lease_release; fi; rm -rf "'"$lockdir"'" "'"$STATE_DIR"'/current-action" "'"$STATE_DIR"'/remote-lease-peer.json"; fi' EXIT
 }
 
 set_bot_action() { # [--keep-ts] $1 = short human-readable status of what the running bot is doing right now
@@ -668,6 +668,49 @@ remote_lease_heartbeat_start() { # starts background lease renewer tied to $$
         done
     ) </dev/null >/dev/null 2>&1 &
     LEASE_HEARTBEAT_PID=$!
+}
+
+remote_lease_ensure_leader() { # rc 0 = we hold active remote lease (or disabled/dry-run); rc 1 = standby
+    [ "$REMOTE_LOCK" = "1" ] || return 0
+    [ "$DRY_RUN" = "1" ] && return 0
+    if [ -f "$STATE_DIR/remote-lease-oid" ] && [ ! -f "$STATE_DIR/remote-lease-lost" ]; then
+        if remote_lease_verify; then
+            if [ -z "$LEASE_HEARTBEAT_PID" ] || ! kill -0 "$LEASE_HEARTBEAT_PID" 2>/dev/null; then
+                remote_lease_heartbeat_start
+            fi
+            return 0
+        fi
+        remote_lease_heartbeat_stop
+        log "remote-lease: leadership lost; dropping to standby"
+    fi
+    local rc=0
+    remote_lease_try_acquire "checking queue" || rc=$?
+    if [ "$rc" = "0" ]; then
+        log "remote-lease: acquired leadership ($INSTANCE_ID)"
+        remote_lease_heartbeat_start
+        return 0
+    fi
+    remote_lease_heartbeat_stop
+    if [ "$rc" = "1" ] && [ -f "$STATE_DIR/remote-lease-peer.json" ]; then
+        local pj p_user p_host p_act p_exp now rem_s detail=""
+        pj=$(cat "$STATE_DIR/remote-lease-peer.json" 2>/dev/null || true)
+        p_user=$(jq -r '.user // "unknown"' <<<"$pj" 2>/dev/null || echo "unknown")
+        p_host=$(jq -r '.host // "unknown"' <<<"$pj" 2>/dev/null || echo "unknown")
+        p_act=$(jq -r '.action // ""' <<<"$pj" 2>/dev/null || true)
+        p_exp=$(jq -r '.expires_at // 0' <<<"$pj" 2>/dev/null || echo 0)
+        now=$(date -u +%s)
+        rem_s=$((p_exp - now))
+        [ "$rem_s" -lt 0 ] && rem_s=0
+        if [ -n "$p_act" ]; then
+            detail=" ($p_act · TTL $(tui_fmt_dur "$rem_s"))"
+        else
+            detail=" (TTL $(tui_fmt_dur "$rem_s"))"
+        fi
+        set_bot_action "standby — active: ${p_user}@${p_host}${detail}"
+    else
+        set_bot_action "standby — remote lease check failed; retrying"
+    fi
+    return 1
 }
 
 record_history() { # $1=pr $2=outcome $3=detail [$4=duration_s]
@@ -3020,6 +3063,11 @@ maybe_self_update() {
     export MERGE_BOT_UPDATED_BLOB="$blob"
     export MERGE_BOT_STATE_DIR="$STATE_DIR"
     export MERGE_BOT_REPO="$REPO"
+    if [ -n "$INSTANCE_ID" ]; then
+        export MERGE_BOT_INSTANCE_ID="$INSTANCE_ID"
+    fi
+    SELF_UPDATING=1
+    remote_lease_heartbeat_stop
     self_update_exec_args
     log "self-update: $local_blob -> $blob ($script_rel @ $srepo origin/$BASE_BRANCH); re-exec"
     exec bash "$next" ${SELF_UPDATE_ARGS[@]+"${SELF_UPDATE_ARGS[@]}"}
@@ -3409,6 +3457,7 @@ cmd_push() {
         jq -nc --argjson pr "$n" --arg head "$new" '{pr:$pr, pushed:false, dry_run:true, head:$head}'
         return 0
     fi
+    remote_lease_guard "push PR #$n" || return $?
     git -C "$work" push --force-with-lease="refs/heads/$branch:$old" "$push_remote" "HEAD:refs/heads/$branch" >>"$LOG_FILE" 2>&1
     log "PR $n: pushed $new to $push_remote $branch (lease $old)"
     jq -nc --argjson pr "$n" --arg head "$new" '{pr:$pr, pushed:true, head:$head}'
@@ -3503,6 +3552,11 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         settle_deadline=$((start_s + PUSH_SETTLE_SECONDS))
     fi
     while :; do
+        if [ "${IN_HEADLESS_RUN:-0}" = "1" ] && [ "$REMOTE_LOCK" = "1" ] && [ "$DRY_RUN" != "1" ] && [ -f "$STATE_DIR/remote-lease-lost" ]; then
+            log "PR $n: remote lease lost while waiting; yielding to standby"
+            jq -nc --argjson pr "$n" '{pr:$pr, result:"lease-lost"}'
+            return "$EXIT_LEASE_LOST"
+        fi
         local j ev act failed mss mergeable pending checks_done rlen head_matches push_lag
         if ! j=$(ghw pr view "$n" --json state,mergeStateStatus,mergeable,autoMergeRequest,statusCheckRollup,headRefOid,labels 2>>"$LOG_FILE"); then
             log "PR $n: gh pr view failed (transient network error?); retrying in 15s"
@@ -3573,6 +3627,7 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
                         return 0
                     fi
                     log "PR $n is up-to-date + green with '$QUEUE_LABEL': merging directly"
+                    remote_lease_guard "merge PR #$n" || return $?
                     set_bot_action "merging PR #$n (queued via '$QUEUE_LABEL')"
                     if ghw pr merge "$n" --merge >>"$LOG_FILE" 2>&1; then
                         log "PR $n: MERGED (via '$QUEUE_LABEL')"
@@ -3641,6 +3696,7 @@ cmd_comment() {
         sed 's/^/    /' "$body" >&2
         return 0
     fi
+    remote_lease_guard "comment PR #$n" || return $?
     ghw pr comment "$n" --body-file "$body"
     log "PR $n: comment posted"
 }
@@ -3729,6 +3785,7 @@ cmd_unauto() {
         log "DRY-RUN: would disable auto-merge and remove '$QUEUE_LABEL' on PR $n"
         return 0
     fi
+    remote_lease_guard "unauto PR #$n" || return $?
     local id
     id=$(ghw pr view "$n" --json id --jq .id)
     # shellcheck disable=SC2016 # single quotes intentional: GraphQL query
@@ -3750,6 +3807,7 @@ demote_racing_pr() { # $1=pr $2=keeper_pr — move racing PR from auto-merge to 
         log "DRY-RUN: would demote racing PR $n (keeping #$keeper): add '$QUEUE_LABEL', disable auto-merge, comment"
         return 0
     fi
+    remote_lease_guard "demote racing PR #$n" || return $?
     # Add the queue label BEFORE disabling auto-merge so the PR never drops out of the queue.
     if ! ghw pr edit "$n" --add-label "$QUEUE_LABEL" >/dev/null 2>>"$LOG_FILE"; then
         log "PR $n: failed to add '$QUEUE_LABEL' while demoting racing PR; leaving auto-merge intact"
@@ -3986,14 +4044,18 @@ do_push() { # $1=pr [$2=comment_on_fail (default 1)]; on success sets PUSH_OUT t
     local n=$1 comment_on_fail=${2:-1} prc body
     prc=0
     PUSH_OUT=$(cmd_push "$n") || prc=$?
+    if [ "$prc" = "$EXIT_LEASE_LOST" ]; then
+        cmd_abort "$n" >/dev/null 2>&1 || true
+        return "$EXIT_LEASE_LOST"
+    fi
     if [ "$prc" -ne 0 ]; then
         if [ "$comment_on_fail" = "1" ]; then
             log "PR $n: push failed rc=$prc; commenting + disabling auto-merge"
             body=$(mktemp)
             comment_push_failed "$n" "$prc" >"$body"
             cmd_abort "$n" >/dev/null 2>&1 || true
-            cmd_comment "$n" "$body"
-            cmd_unauto "$n"
+            cmd_comment "$n" "$body" || true
+            cmd_unauto "$n" || true
             rm -f "$body"
             notify_human "merge-bot ($REPO)" "PR #$n push failed (auto-merge disabled)"
         else
@@ -4037,10 +4099,17 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                     return "$EXIT_CI_FAILED"
                 fi
                 log "PR $n: CI red after our push (attempt $attempts/$CI_FIX_ATTEMPTS); spawning CI fixer"
+                if ! remote_lease_guard "spawn CI fixer on PR #$n"; then
+                    cmd_abort "$n" >/dev/null 2>&1 || true
+                    return "$EXIT_LEASE_LOST"
+                fi
                 set_bot_action "fixing CI on PR #$n (fixer agent, attempt $attempts/$CI_FIX_ATTEMPTS)"
                 cinfo=$(ci_fixer_info "$n")
                 if run_fixer fix-ci.md "$n" "$cinfo"; then
-                    do_push "$n" 1 || return 1
+                    local drc=0
+                    do_push "$n" 1 || drc=$?
+                    if [ "$drc" = "$EXIT_LEASE_LOST" ]; then return "$EXIT_LEASE_LOST"; fi
+                    if [ "$drc" -ne 0 ]; then return 1; fi
                     out=$PUSH_OUT
                     # If the fixer made no new commit (e.g. PR already merged or
                     # already green on the same head, or nothing left to fix),
@@ -4103,10 +4172,18 @@ cmd_process() {
                 return "$EXIT_NOT_READY"
                 ;;
             "$EXIT_CONFLICT")
+                if ! remote_lease_guard "spawn conflict fixer on PR #$n"; then
+                    cmd_abort "$n" >/dev/null 2>&1 || true
+                    return "$EXIT_LEASE_LOST"
+                fi
                 set_bot_action "resolving conflicts on PR #$n (fixer agent)"
                 if run_fixer fix-conflicts.md "$n" "$out"; then
                     :
                 else
+                    if ! remote_lease_guard "skip non-trivial PR #$n"; then
+                        cmd_abort "$n" >/dev/null 2>&1 || true
+                        return "$EXIT_LEASE_LOST"
+                    fi
                     skip_nontrivial "$n" "$out"
                     return "$EXIT_CONFLICT"
                 fi
@@ -4120,10 +4197,14 @@ cmd_process() {
         esac
         # Only comment + unauto on the final push attempt; earlier failures
         # (e.g. lease rejected because PR head moved) retry via re-prepare.
-        local comment_on_fail=0
+        local comment_on_fail=0 drc=0
         [ "$rattempts" -ge "$REBASE_ATTEMPTS" ] && comment_on_fail=1
         set_bot_action "pushing PR #$n"
-        if ! do_push "$n" "$comment_on_fail"; then
+        do_push "$n" "$comment_on_fail" || drc=$?
+        if [ "$drc" = "$EXIT_LEASE_LOST" ]; then
+            return "$EXIT_LEASE_LOST"
+        fi
+        if [ "$drc" -ne 0 ]; then
             if [ "$rattempts" -ge "$REBASE_ATTEMPTS" ]; then
                 log "PR $n: push kept failing after $rattempts attempt(s)"
                 return 1
@@ -4177,7 +4258,7 @@ cmd_run() {
     resolve_repo
     acquire_lock
     ensure_clone
-    log "merge-bot run: repo=$REPO poll=${POLL_SECONDS}s ci-timeout=${CI_TIMEOUT}s ci-fix-attempts=$CI_FIX_ATTEMPTS dry-run=$DRY_RUN agent=${AGENT_CMD:-<default vibe>}"
+    log "merge-bot run: repo=$REPO poll=${POLL_SECONDS}s ci-timeout=${CI_TIMEOUT}s ci-fix-attempts=$CI_FIX_ATTEMPTS dry-run=$DRY_RUN remote-lock=$REMOTE_LOCK agent=${AGENT_CMD:-<default vibe>}"
     local inflight_timed_out=""
     while :; do
         local dec action pr via_label rc inflight ipr ihead cand_pr cand_head irc
@@ -4186,12 +4267,22 @@ cmd_run() {
         # shellcheck disable=SC2119
         prune_orphaned_worktrees || true
         if is_paused; then
+            # Release remote lease immediately while paused so another user's
+            # standby instance can take over instead of stalling the queue.
+            remote_lease_heartbeat_stop
+            remote_lease_release
             set_bot_action "paused (press p to resume)"
             while is_paused; do
                 sleep 5
                 maybe_self_update
             done
             log "merge-bot resuming after pause"
+        fi
+        if ! remote_lease_ensure_leader; then
+            local standby_s=$POLL_SECONDS
+            [ "$standby_s" -gt 30 ] && standby_s=30
+            sleep "$standby_s"
+            continue
         fi
         maybe_run_dependabot_watch || true
         set_bot_action "checking queue"
@@ -4262,6 +4353,7 @@ cmd_run() {
                         continue
                     fi
                     log "PR $pr is green+up-to-date with '$QUEUE_LABEL': merging directly"
+                    remote_lease_guard "merge PR #$pr" || continue
                     set_bot_action "merging PR #$pr (queued via '$QUEUE_LABEL')"
                     if ghw pr merge "$pr" --merge >>"$LOG_FILE" 2>&1; then
                         remove_queue_label "$pr"
@@ -4308,6 +4400,7 @@ cmd_run() {
                         continue
                     fi
                     log "PR $pr is behind and queued via '$QUEUE_LABEL': enabling auto-merge (keeping label until merged)"
+                    remote_lease_guard "enable auto-merge on PR #$pr" || continue
                     if ! enable_auto_merge "$pr"; then
                         log "PR $pr: failed to enable auto-merge; skipping for now"
                         continue
@@ -4323,6 +4416,9 @@ cmd_run() {
                     0)
                         remove_queue_label "$pr"
                         record_history "$pr" "merged" "rebase" "$pdur"
+                        ;;
+                    "$EXIT_LEASE_LOST")
+                        log "PR $pr: yielded due to lost remote lease; returning to standby"
                         ;;
                     "$EXIT_CONFLICT") record_history "$pr" "conflict-skipped" "non-trivial" "$pdur" ;;
                     "$EXIT_CI_FAILED") record_history "$pr" "ci-failed" "red-after-fix" "$pdur" ;;
@@ -4441,6 +4537,7 @@ dependabot_post_review() { # $1=pr $2=body-file-or-dash — backtick-safe JSON c
         log "DRY-RUN: would post Dependabot review comment on PR $n ($REPO)"
         return 0
     fi
+    remote_lease_guard "post Dependabot review on PR #$n" || return $?
     local url
     url=$(jq -nc --arg body "$body" '{body:$body}' \
         | gha "repos/$REPO/issues/$n/comments" --input - --jq .html_url) || return 1
@@ -4454,6 +4551,7 @@ dependabot_arm_auto_merge() { # $1=pr — arm auto-merge (--rebase if allowed by
         log "DRY-RUN: would arm auto-merge on Dependabot PR $n ($REPO)"
         return 0
     fi
+    remote_lease_guard "arm auto-merge on Dependabot PR #$n" || return $?
     rebase_ok=$(gh_retry repo view "$REPO" --json rebaseMergeAllowed --jq .rebaseMergeAllowed 2>>"$LOG_FILE" || echo "false")
     if [ "$rebase_ok" = "true" ]; then
         method="--rebase"
@@ -4511,6 +4609,7 @@ dependabot_nudge() { # $1=pr [$2=head_oid] — post `@dependabot rebase` (dedupe
         log "DRY-RUN: would post '@dependabot rebase' on PR $n ($REPO)"
         return 0
     fi
+    remote_lease_guard "nudge Dependabot PR #$n" || return $?
     jq -nc '{body:"@dependabot rebase"}' \
         | gha "repos/$REPO/issues/$n/comments" --input - >/dev/null || return 1
     [ -n "$oid" ] && dependabot_mark_nudged "$n" "$oid"
@@ -4521,6 +4620,7 @@ dependabot_run_review() { # $1=pr — run review sub-agent, post review comment,
     local n=$1
     resolve_repo
     ensure_clone
+    remote_lease_guard "review Dependabot PR #$n" || return $?
     mkdir -p "$STATE_DIR/prompts" "$STATE_DIR/verdicts" "$STATE_DIR/agent-runs" "$STATE_DIR/dependabot"
     local ref_file=""
     if [ -n "$REFERENCES_DIR" ] && [ -f "$REFERENCES_DIR/review-dependabot.md" ]; then
