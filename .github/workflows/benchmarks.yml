@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: 'Optional benchmark suite (e.g. runtime-gc, runtime-obstack, runtime-graph, prelude, skstore, compiler, skdb, skipruntime)'
+        description: 'Optional benchmark suite (e.g. runtime-gc, runtime-obstack, runtime-graph, prelude, skstore, compiler, skdb, skipruntime, packages)'
         required: false
         type: string
         default: ''
@@ -68,7 +68,7 @@ jobs:
       (github.event_name == 'schedule' && github.repository == 'SkipLabs/skip') ||
       (github.event_name == 'pull_request' && github.event.label.name == 'run-benchmarks')
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: read
       # Read-only access to fetch prior `benchmarks-baseline-*` artifacts on schedule.
@@ -97,6 +97,9 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Auto-build JS/Wasm artifacts when running skdb/wasm-ojs-* or skipruntime/* benchmarks.
+          BENCH_BUILD_SKDB_WASM: '1'
+          BENCH_BUILD_SKIPRUNTIME: '1'
         run: |
           set -euo pipefail
 
@@ -109,20 +112,6 @@ jobs:
           mkdir -p bench-out
           table_file="bench-out/table.md"
           summary_file="bench-out/summary.md"
-
-          curated_core=(
-            runtime-gc/minor-evac-dag
-            runtime-gc/major-serial-dag
-            runtime-obstack/alloc-small-32
-            runtime-obstack/page-churn
-            runtime-graph/intern-sparse-graph
-            runtime-graph/native-eq-diamond-dag
-            runtime-graph/palloc-compact
-            prelude/iterator-pipeline
-            prelude/string-eq
-            skstore/fixpoint-cold-and-inc
-            compiler/skc-vtable-and-ir-metrics
-          )
 
           ensure_ref() {
             local ref="$1"
@@ -339,6 +328,11 @@ jobs:
               "dev_wasm_kb",
               "rel_wasm_kb",
               "state_db_mb",
+              "db_before_kb",
+              "db_after_kb",
+              "linear_mem_mb",
+              "major_gcs",
+              "minor_gcs",
           }
 
           regressions = []
@@ -465,37 +459,35 @@ jobs:
             echo "[]" > bench-out/regressions-anchor.json
 
             if [[ -z "$prev_sha" ]]; then
-              repro_cmd="./benchmarks/run.py run --runs 5 --markdown ${curated_core[*]}"
+              repro_cmd="./benchmarks/run.py run --runs 5 --warmup 1 --markdown"
               {
-                echo "### Initial weekly baseline (no prior archived baseline found)"
+                echo "### Initial weekly baseline — all non-heavy benchmarks (no prior archived baseline found)"
                 echo ""
               } >> "$table_file"
               python3 ./benchmarks/run.py run \
                 --runs 5 \
                 --warmup 1 \
                 --markdown \
-                --save "$out_json" \
-                "${curated_core[@]}" | tee -a "$table_file"
+                --save "$out_json" | tee -a "$table_file"
 
             elif [[ "$prev_sha" == "$head_sha" ]]; then
-              repro_cmd="./benchmarks/run.py run --runs 5 --markdown ${curated_core[*]}"
+              repro_cmd="./benchmarks/run.py run --runs 5 --warmup 1 --markdown"
               {
                 printf "### No new commits on \`main\` since previous baseline (\`%s\`, %s)\n\n" "${prev_sha:0:9}" "$prev_art"
-                echo "Skipping A/B comparison and recording fresh weekly baseline snapshot."
+                echo "Skipping A/B comparison and recording fresh weekly baseline snapshot across all non-heavy benchmarks."
                 echo ""
               } >> "$table_file"
               python3 ./benchmarks/run.py run \
                 --runs 5 \
                 --warmup 1 \
                 --markdown \
-                --save "$out_json" \
-                "${curated_core[@]}" | tee -a "$table_file"
+                --save "$out_json" | tee -a "$table_file"
 
             else
               prev_short="${prev_sha:0:9}"
-              repro_cmd="./benchmarks/run.py ab --base ${prev_short} --runs 5 --markdown ${curated_core[*]}"
+              repro_cmd="./benchmarks/run.py ab --base ${prev_short} --runs 5 --warmup 1 --markdown"
               {
-                printf "### Same-VM A/B vs previous weekly baseline (\`%s\` -> \`%s\`, %s)\n\n" "$prev_short" "$head_short" "$prev_art"
+                printf "### Same-VM A/B vs previous weekly baseline — all non-heavy benchmarks (\`%s\` -> \`%s\`, %s)\n\n" "$prev_short" "$head_short" "$prev_art"
               } >> "$table_file"
               python3 ./benchmarks/run.py ab \
                 --base "$prev_sha" \
@@ -503,8 +495,7 @@ jobs:
                 --warmup 1 \
                 --markdown \
                 --save-before bench-out/prev-before.json \
-                --save-after "$out_json" \
-                "${curated_core[@]}" | tee -a "$table_file"
+                --save-after "$out_json" | tee -a "$table_file"
 
               prev_reg_count="$(evaluate_ab_regressions "previous weekly (${prev_art})" "$prev_sha" bench-out/prev-before.json "$out_json" bench-out/regressions-prev.json)"
               if [[ "$prev_reg_count" -gt 0 ]]; then
@@ -515,7 +506,7 @@ jobs:
                 anchor_short="${anchor_sha:0:9}"
                 {
                   echo ""
-                  printf "### Drift check: same-VM A/B vs ~4-week anchor (\`%s\` -> \`%s\`, %s)\n\n" "$anchor_short" "$head_short" "$anchor_art"
+                  printf "### Drift check: same-VM A/B vs ~4-week anchor — all non-heavy benchmarks (\`%s\` -> \`%s\`, %s)\n\n" "$anchor_short" "$head_short" "$anchor_art"
                 } >> "$table_file"
                 if python3 ./benchmarks/run.py ab \
                   --base "$anchor_sha" \
@@ -523,8 +514,7 @@ jobs:
                   --warmup 1 \
                   --markdown \
                   --save-before bench-out/anchor-before.json \
-                  --save-after bench-out/anchor-after.json \
-                  "${curated_core[@]}" | tee -a "$table_file"; then
+                  --save-after bench-out/anchor-after.json | tee -a "$table_file"; then
                   anchor_reg_count="$(evaluate_ab_regressions "4-week anchor (${anchor_art})" "$anchor_sha" bench-out/anchor-before.json bench-out/anchor-after.json bench-out/regressions-anchor.json)"
                   if [[ "$anchor_reg_count" -gt 0 ]]; then
                     has_regression="true"
@@ -651,8 +641,6 @@ jobs:
               select_args=(--suite "$INPUT_SUITE")
             elif [[ -n "$INPUT_BASE_REF" ]]; then
               use_diff_selection="true"
-            else
-              select_args=("${curated_core[@]}")
             fi
 
             if [[ -n "$INPUT_BASE_REF" ]]; then
@@ -695,11 +683,18 @@ jobs:
               fi
             else
               mode_desc="Manual run (\`${head_short}\`)"
-              repro_cmd="./benchmarks/run.py run ${exec_args[*]} ${select_args[*]}"
-              python3 ./benchmarks/run.py run \
-                "${exec_args[@]}" \
-                --save bench-out/results.json \
-                "${select_args[@]}" | tee "$table_file"
+              if [[ "${#select_args[@]}" -gt 0 ]]; then
+                repro_cmd="./benchmarks/run.py run ${exec_args[*]} ${select_args[*]}"
+                python3 ./benchmarks/run.py run \
+                  "${exec_args[@]}" \
+                  --save bench-out/results.json \
+                  "${select_args[@]}" | tee "$table_file"
+              else
+                repro_cmd="./benchmarks/run.py run ${exec_args[*]}"
+                python3 ./benchmarks/run.py run \
+                  "${exec_args[@]}" \
+                  --save bench-out/results.json | tee "$table_file"
+              fi
             fi
           fi
 
