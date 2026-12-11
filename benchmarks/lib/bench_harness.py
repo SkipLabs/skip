@@ -1102,6 +1102,17 @@ def _submodule_head_sha(sub_dir: Path) -> Optional[str]:
     return sha or None
 
 
+def _is_git_repo_clean(repo_dir: Path) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "status", "--porcelain"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return proc.returncode == 0 and not proc.stdout.strip()
+
+
 def _populate_worktree_submodules(repo_root: Path, wt_path: Path) -> None:
     repo_root = repo_root.resolve()
     for rel in _WORKTREE_REQUIRED_SUBMODULES:
@@ -1112,7 +1123,7 @@ def _populate_worktree_submodules(repo_root: Path, wt_path: Path) -> None:
         src_populated = src.is_dir() and any(src.iterdir())
         wt_sha = _gitlink_sha(wt_path, rel)
         src_sha = _submodule_head_sha(src) if src_populated else None
-        if wt_sha is not None and src_sha == wt_sha:
+        if wt_sha is not None and src_sha == wt_sha and _is_git_repo_clean(src):
             dst.rmdir()
             dst.symlink_to(src)
             _run_git(
