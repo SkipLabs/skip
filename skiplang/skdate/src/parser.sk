@@ -114,7 +114,8 @@ fun parseDate(iter: mutable Iterator<Char>, year: Int, tz: TZKind): ?Entity {
   iter.next() match {
   | None() -> return Some(Date::create(year, month, day))
   | Some(' ')
-  | Some('T') ->
+  | Some('T')
+  | Some('t') ->
     void
   | _ -> return None()
   };
@@ -160,6 +161,15 @@ fun parseTime(
   if (minutes >= 60) return None();
   iter.next() match {
   | None() -> return Some((Time::create(hours, minutes), tz))
+  | Some('Z')
+  | Some('z') ->
+    if (iter.next().isSome()) return None();
+    return Some((Time::create(hours, minutes), utc))
+  | Some(s @ '+')
+  | Some(s @ '-') ->
+    return parseTimezone(iter, s).map(t ->
+      (Time::create(hours, minutes), TZ(t))
+    )
   | Some(':') -> void
   | _ -> return None()
   };
@@ -185,19 +195,28 @@ fun parseTime(
   | _ -> return None()
   };
   mseconds = if (ms) {
-    msecond1 = iter.next() match {
-    | Some(x) if (x >= '0' && x <= '9') -> x
-    | _ -> return None()
+    fracMs = 0;
+    digits = 0;
+    afterFrac: ?Char = None();
+    loop {
+      iter.next() match {
+      | Some(x) if (x >= '0' && x <= '9') ->
+        d = x.code() - '0'.code();
+        if (digits == 0) {
+          !fracMs = fracMs + d * 100
+        } else if (digits == 1) {
+          !fracMs = fracMs + d * 10
+        } else if (digits == 2) {
+          !fracMs = fracMs + d
+        };
+        !digits = digits + 1
+      | other ->
+        !afterFrac = other;
+        break void
+      }
     };
-    msecond2 = iter.next() match {
-    | Some(x) if (x >= '0' && x <= '9') -> x
-    | _ -> return None()
-    };
-    msecond3 = iter.next() match {
-    | Some(x) if (x >= '0' && x <= '9') -> x
-    | _ -> return None()
-    };
-    iter.next() match {
+    if (digits == 0) return None();
+    afterFrac match {
     | None() -> void
     | Some('+') -> !sign = Some('+')
     | Some('-') -> !sign = Some('-')
@@ -207,7 +226,7 @@ fun parseTime(
       !isUtc = true
     | _ -> return None()
     };
-    Some(toInt(Vector[msecond1, msecond2, msecond3]));
+    Some(fracMs)
   } else {
     None()
   };
@@ -236,9 +255,22 @@ fun parseTimeZone(str: String): ?TimeZone {
   };
 }
 
+private fun parseTwoDigits(iter: mutable Iterator<Char>): ?Int {
+  d1 = iter.next() match {
+  | Some(x) if (x >= '0' && x <= '9') -> x
+  | _ -> return None()
+  };
+  d2 = iter.next() match {
+  | Some(x) if (x >= '0' && x <= '9') -> x
+  | _ -> return None()
+  };
+  Some(toInt2(d1, d2))
+}
+
 /*
 ±T
 ±TT
+±TTT
 ±TTTT
 ±TT:TT
 ±TT:TT:TT
@@ -246,31 +278,54 @@ fun parseTimeZone(str: String): ?TimeZone {
 fun parseTimezone(iter: mutable Iterator<Char>, sign: Char): ?TimeZone {
   neg = sign == '-';
   v1 = iter.next() match {
-  | Some(' ') -> return None()
   | Some(x) if (x >= '0' && x <= '9') -> x
   | _ -> return None()
   };
   v2 = iter.next() match {
+  | None() -> return Some(TimeZone::create(neg, toInt1(v1)))
   | Some(x) if (x >= '0' && x <= '9') -> x
-  | _ -> return Some(TimeZone::create(neg, toInt1(v1)))
+  | _ -> return None()
   };
   v3 = iter.next() match {
-  | Some(x) if (x >= '0' && x <= '9') -> x
+  | None() ->
+    hours = toInt2(v1, v2);
+    if (hours > 23) return None();
+    return Some(TimeZone::create(neg, hours))
   | Some(':') ->
-    return parseTime(iter, toInt2(v1, v2), TZLocal()).map(time ->
-      TimeZone::create(
-        neg,
-        time.i0.getHours(),
-        time.i0.getMinutes(),
-        time.i0.getSeconds(),
-      )
-    )
-  | _ -> return Some(TimeZone::create(neg, toInt2(v1, v2)))
+    hours = toInt2(v1, v2);
+    if (hours > 23) return None();
+    minutes = parseTwoDigits(iter) match {
+    | Some(m) if (m < 60) -> m
+    | _ -> return None()
+    };
+    seconds = iter.next() match {
+    | None() -> 0
+    | Some(':') ->
+      s = parseTwoDigits(iter) match {
+      | Some(sec) if (sec < 60) -> sec
+      | _ -> return None()
+      };
+      if (iter.next().isSome()) return None();
+      s
+    | _ -> return None()
+    };
+    return Some(TimeZone::create(neg, hours, minutes, seconds))
+  | Some(x) if (x >= '0' && x <= '9') -> x
+  | _ -> return None()
   };
   iter.next() match {
+  | None() ->
+    hours = toInt1(v1);
+    minutes = toInt2(v2, v3);
+    if (minutes >= 60) return None();
+    Some(TimeZone::create(neg, hours, minutes))
   | Some(x) if (x >= '0' && x <= '9') ->
-    Some(TimeZone::create(neg, toInt2(v1, v2), toInt2(v3, x)))
-  | _ -> Some(TimeZone::create(neg, toInt1(v1), toInt2(v2, v3)))
+    if (iter.next().isSome()) return None();
+    hours = toInt2(v1, v2);
+    minutes = toInt2(v3, x);
+    if (hours > 23 || minutes >= 60) return None();
+    Some(TimeZone::create(neg, hours, minutes))
+  | _ -> None()
   }
 }
 
