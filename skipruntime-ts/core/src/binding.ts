@@ -231,6 +231,7 @@ export interface FromBinding {
   // initService
   SkipRuntime_initService(
     service: Pointer<Internal.Service>,
+    checkReducers: boolean,
   ): Pointer<Internal.CJSON>;
 
   // closeClose
@@ -252,4 +253,10 @@ export interface FromBinding {
     identifier: string,
     params: Pointer<Internal.CJObject>,
   ): string;
+}
+
+export function isEnvEnabled(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false";
 }

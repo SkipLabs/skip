@@ -13,6 +13,7 @@ import type {
   AllInputDefs,
   AllSharedCollections,
   ServiceInstance,
+  ServiceOptions,
   SkipService,
 } from "@skipruntime/core";
 import { eraseService } from "@skipruntime/core/binding.js";
@@ -47,10 +48,11 @@ export async function initServiceFor<
 >(
   createEnvironment: EnvCreator,
   service: SkipService<InputDefs, ResourceInputs>,
+  options?: ServiceOptions,
 ): Promise<ServiceInstance> {
   const data = await run(wasmUrl, modules, [], createEnvironment);
   const factory = data.environment.shared.get(
     "ServiceInstanceFactory",
   ) as ServiceInstanceFactory;
-  return factory.initService(eraseService(service));
+  return factory.initService(eraseService(service), options);
 }

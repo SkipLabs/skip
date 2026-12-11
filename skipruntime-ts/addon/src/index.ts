@@ -4,10 +4,12 @@ import {
   type AllInputDefs,
   type AllSharedCollections,
   type ServiceInstance,
+  type ServiceOptions,
   type SkipService,
 } from "@skipruntime/core";
 import {
   eraseService,
+  isEnvEnabled,
   type FromBinding as SkipRuntimeFromBinding,
 } from "@skipruntime/core/binding.js";
 import {
@@ -41,10 +43,21 @@ const tobinding = new ToBinding(
 export function initService<
   InputDefs extends AllInputDefs<InputDefs>,
   ResourceInputs extends AllSharedCollections<ResourceInputs>,
->(service: SkipService<InputDefs, ResourceInputs>): Promise<ServiceInstance> {
+>(
+  service: SkipService<InputDefs, ResourceInputs>,
+  options?: ServiceOptions,
+): Promise<ServiceInstance> {
   skip_runtime.initSkipRuntimeToBinding(tobinding);
+  const resolvedOptions: ServiceOptions = {
+    ...options,
+    checkReducers:
+      options?.checkReducers ??
+      isEnvEnabled(process.env["SKIP_CHECK_REDUCERS"]),
+  };
   try {
-    return Promise.resolve(tobinding.initService(eraseService(service)));
+    return Promise.resolve(
+      tobinding.initService(eraseService(service), resolvedOptions),
+    );
   } catch (e: unknown) {
     return Promise.reject<ServiceInstance>(e as Error);
   }
