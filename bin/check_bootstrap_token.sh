@@ -11,13 +11,17 @@
 # same grant toggled alongside Contents on the fine-grained PAT, and the branch
 # push already needs Contents: write here.
 #
-# Usage: GH_TOKEN=<token> check_bootstrap_token.sh
+# Usage: GH_TOKEN=<token> check_bootstrap_token.sh [owner/repo ...]
 
 set -euo pipefail
 
 : "${GH_TOKEN:?GH_TOKEN must be set (the BOOTSTRAP_BUMP_TOKEN environment secret)}"
 
-repos=(SkipLabs/skiplang-bootstrap SkipLabs/skip)
+if [[ $# -gt 0 ]]; then
+    repos=("$@")
+else
+    repos=(SkipLabs/skiplang-bootstrap SkipLabs/skip)
+fi
 failed=()
 for repo in "${repos[@]}"; do
     push=$(gh api "repos/$repo" --jq '.permissions.push // false' 2>/dev/null || echo unreachable)
@@ -42,10 +46,10 @@ if [[ ${#failed[@]} -gt 0 ]]; then
 Error: the token cannot push to ${#failed[@]} of ${#repos[@]} required repositories:
 $(printf '  %s\n' "${failed[@]}")
 
-Fix the fine-grained PAT behind the BOOTSTRAP_BUMP_TOKEN environment secret:
-resource owner SkipLabs, BOTH repositories selected, Repository permissions
-Contents: Read and write (and Pull requests: Read and write on skip). If the org
-requires approval for fine-grained tokens, an owner must approve it first.
+Fix the token behind GH_TOKEN / BOOTSTRAP_BUMP_TOKEN so it grants
+Contents: Read and write on every target repository (and Pull requests: Read
+and write on the main repo). If the org requires approval for fine-grained
+tokens, an owner must approve it first.
 EOF
     exit 1
 fi
