@@ -212,13 +212,22 @@ char* SKIP_Obstack_alloc(size_t size) {
   if (__builtin_expect(sk_obstack_gc_alloc_hook != NULL, 0)) {
     return sk_obstack_gc_alloc_hook(size);
   }
+  if (__builtin_expect(size - 1 >= SIZE_MAX - 8 - sizeof(sk_obstack_t) - 7,
+                       0)) {
+    if (size == 0) {
+      size = 8;
+    } else {
+      SKIP_throw_cruntime(ERROR_OUT_OF_MEMORY);
+    }
+  }
   char* result;
-  size = (size + 7) & ~7;
+  size = (size + 7) & ~(size_t)7;
 
-  if (head + size >= end) {
+  if (size >= (size_t)(end - head)) {
     // Only large pages keep a spare word ahead of the object (they can be
     // adopted by the persistent heap as they are, which needs a count there).
-    if (size + 8 + sizeof(sk_obstack_t) > PAGE_SIZE) {
+    if (size > PAGE_SIZE - 8 - sizeof(sk_obstack_t)) {
+      if (page == NULL) sk_new_page();
       result = sk_large_page(size + 8);
       result += 8;
       return result;
