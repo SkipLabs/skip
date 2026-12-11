@@ -10,23 +10,477 @@ base class FeedDiff<K: Key> {
   | FeedReset(tick: Tick)
 }
 
+private fun maxTickOpt(a: ?Tick, b: Tick): ?Tick {
+  a match {
+  | None() -> Some(b)
+  | Some(prev) -> Some(max(prev, b))
+  }
+}
+
+private fun binarySearchKey(arr: readonly Array<Key>, key: Key): Bool {
+  lo = 0;
+  hi = arr.size();
+  while (lo < hi) {
+    mid = lo + (hi - lo) / 2;
+    arr[mid].compare(key) match {
+    | EQ() -> return true
+    | LT() -> !lo = mid + 1
+    | GT() -> !hi = mid
+    }
+  };
+  false
+}
+
+private fun sortDedupKeys(vec: mutable Vector<Key>): Array<Key> {
+  n = vec.size();
+  if (n == 0) return Array[];
+  if (n == 1) return Array[vec[0]];
+  if (!vec.isSorted()) vec.sort();
+  w = 1;
+  for (i in Range(1, n)) {
+    if (vec[i] != vec[w - 1]) {
+      if (w != i) vec.set(w, vec[i]);
+      !w = w + 1
+    }
+  };
+  if (w == n) vec.toArray() else Array::fillBy(w, i -> vec[i])
+}
+
+fun mergeSortedDistinctKeys(a: Array<Key>, b: Array<Key>): Array<Key> {
+  if (a.isEmpty()) return b;
+  if (b.isEmpty()) return a;
+  na = a.size();
+  nb = b.size();
+  res = Vector::mcreate(na + nb);
+  i = 0;
+  j = 0;
+  while (i < na && j < nb) {
+    a[i].compare(b[j]) match {
+    | LT() ->
+      res.push(a[i]);
+      !i = i + 1
+    | GT() ->
+      res.push(b[j]);
+      !j = j + 1
+    | EQ() ->
+      res.push(a[i]);
+      !i = i + 1;
+      !j = j + 1
+    }
+  };
+  while (i < na) {
+    res.push(a[i]);
+    !i = i + 1
+  };
+  while (j < nb) {
+    res.push(b[j]);
+    !j = j + 1
+  };
+  res.toArray()
+}
+
+// Persistent O(1)-append per-tick dirty-key buffer for a single FeedDir.
+// Avoids O(N log N) persistent BST node allocations during writes while
+// enforcing the exact distinct-key `maxJournalKeys` cap.
+class DirtyFeedKeys{
+  deduped: Array<Key> = Array[],
+  pending: List<Key> = List[],
+  pendingCount: Int = 0,
+} {
+  static fun empty(): this {
+    static{}
+  }
+
+  fun isEmpty(): Bool {
+    this.deduped.isEmpty() && this.pendingCount == 0
+  }
+
+  // Returns `None()` if adding `key` causes the distinct key count to exceed
+  // `limit`, signalling the caller to trip `dirtyFeedResets`.
+  fun add(key: Key, limit: Int): ?this {
+    if (limit <= 0) return None();
+    if (this.deduped.size() + this.pendingCount < limit) {
+      return Some(
+        this with {
+          pending => List.Cons(key, this.pending),
+          pendingCount => this.pendingCount + 1,
+        },
+      )
+    };
+    if (!this.deduped.isEmpty() && binarySearchKey(this.deduped, key)) {
+      return Some(this)
+    };
+    if (this.pendingCount == 0) {
+      return None()
+    };
+    pendVec = Vector::mcreate(this.pendingCount + 1);
+    for (k in this.pending) pendVec.push(k);
+    pendVec.push(key);
+    pendSorted = sortDedupKeys(pendVec);
+    if (this.deduped.isEmpty()) {
+      if (pendSorted.size() > limit) return None();
+      return Some(
+        DirtyFeedKeys{
+          deduped => pendSorted,
+          pending => List[],
+          pendingCount => 0,
+        },
+      )
+    };
+    trulyNewVec = mutable Vector<Key>[];
+    for (k in pendSorted) {
+      if (!binarySearchKey(this.deduped, k)) {
+        trulyNewVec.push(k)
+      }
+    };
+    totalUnique = this.deduped.size() + trulyNewVec.size();
+    if (totalUnique > limit) return None();
+    if (trulyNewVec.isEmpty()) {
+      return Some(
+        DirtyFeedKeys{
+          deduped => this.deduped,
+          pending => List[],
+          pendingCount => 0,
+        },
+      )
+    };
+    trulyNew = trulyNewVec.toArray();
+    if (totalUnique == limit || trulyNew.size() * 2 >= this.deduped.size()) {
+      merged = mergeSortedDistinctKeys(this.deduped, trulyNew);
+      Some(
+        DirtyFeedKeys{deduped => merged, pending => List[], pendingCount => 0},
+      )
+    } else {
+      newPending: List<Key> = List[];
+      for (k in trulyNew) {
+        !newPending = List.Cons(k, newPending)
+      };
+      Some(
+        DirtyFeedKeys{
+          deduped => this.deduped,
+          pending => newPending,
+          pendingCount => trulyNew.size(),
+        },
+      )
+    }
+  }
+
+  fun toSortedDistinctArray(): Array<Key> {
+    if (this.pendingCount == 0) return this.deduped;
+    pendVec = Vector::mcreate(this.pendingCount);
+    for (k in this.pending) pendVec.push(k);
+    pendSorted = sortDedupKeys(pendVec);
+    mergeSortedDistinctKeys(this.deduped, pendSorted)
+  }
+}
+
+class FeedJournalEntry(tick: Tick, keys: Array<Key>)
+
+// Compact persistent FIFO stream of per-tick sorted distinct `Array<Key>`
+// deltas. Keeps 1 contiguous array allocation per tick (instead of a
+// persistent BST node per key) while giving O(1) monotonic append, O(1) oldest
+// tick lookup, amortized O(1) front eviction, and O(1) tail-only `keysAfter`.
+class FeedJournal{
+  // Invariant:
+  // - Entries are strictly ascending by `tick`: `front` (oldest..newer),
+  //   followed by `backRev.reversed()`, followed by `tail` (newest, if Some).
+  // - If `front` is empty, `backRev` is empty and `frontMaxTick == Tick(0)`.
+  // - If `front` is non-empty, `frontMaxTick` is the tick of its last element.
+  // - If `tail` is None, `front` and `backRev` are empty and `keyCount == 0`.
+  private front: List<FeedJournalEntry> = List[],
+  private frontMaxTick: Tick = Tick(0),
+  private backRev: List<FeedJournalEntry> = List[],
+  private tail: ?FeedJournalEntry = None(),
+  keyCount: Int = 0,
+} {
+  static fun empty(): this {
+    static{}
+  }
+
+  private static fun fromSortedEntries(
+    entries: readonly Vector<FeedJournalEntry>,
+  ): FeedJournal {
+    n = entries.size();
+    if (n == 0) return static::empty();
+    total = 0;
+    for (e in entries) !total = total + e.keys.size();
+    if (n == 1) {
+      return FeedJournal{tail => Some(entries[0]), keyCount => total}
+    };
+    front: List<FeedJournalEntry> = List[];
+    i = n - 2;
+    while (i >= 0) {
+      !front = List.Cons(entries[i], front);
+      !i = i - 1
+    };
+    FeedJournal{
+      front,
+      frontMaxTick => entries[n - 2].tick,
+      backRev => List[],
+      tail => Some(entries[n - 1]),
+      keyCount => total,
+    }
+  }
+
+  fun isEmpty(): Bool {
+    this.tail.isNone()
+  }
+
+  fun oldestEntry(): ?FeedJournalEntry {
+    this.front match {
+    | List.Cons(h, _) -> Some(h)
+    | List.Nil() -> this.tail
+    }
+  }
+
+  fun oldestTick(): ?Tick {
+    this.oldestEntry().map(e -> e.tick)
+  }
+
+  fun popOldest(): ?(this, FeedJournalEntry) {
+    this.front match {
+    | List.Cons(h, rest) ->
+      nextKeyCount = this.keyCount - h.keys.size();
+      rest match {
+      | List.Cons _ ->
+        Some((this with {front => rest, keyCount => nextKeyCount}, h))
+      | List.Nil() ->
+        this.backRev match {
+        | List.Nil() ->
+          Some(
+            (
+              this with {
+                front => List[],
+                frontMaxTick => Tick(0),
+                keyCount => nextKeyCount,
+              },
+              h,
+            ),
+          )
+        | List.Cons(newestBack, _) ->
+          Some(
+            (
+              this with {
+                front => this.backRev.reversed(),
+                frontMaxTick => newestBack.tick,
+                backRev => List[],
+                keyCount => nextKeyCount,
+              },
+              h,
+            ),
+          )
+        }
+      }
+    | List.Nil() ->
+      this.tail match {
+      | None() -> None()
+      | Some(t) -> Some((static::empty(), t))
+      }
+    }
+  }
+
+  // Record a strictly ascending distinct `Array<Key>` at `tick`.
+  fun recordSortedKeys(tick: Tick, keys: Array<Key>): this {
+    if (keys.isEmpty()) return this;
+    this.tail match {
+    | None() ->
+      FeedJournal{
+        tail => Some(FeedJournalEntry(tick, keys)),
+        keyCount => keys.size(),
+      }
+    | Some(last) ->
+      tick.compare(last.tick) match {
+      | GT() ->
+        nextKeyCount = this.keyCount + keys.size();
+        this.front match {
+        | List.Nil() ->
+          FeedJournal{
+            front => List[last],
+            frontMaxTick => last.tick,
+            backRev => List[],
+            tail => Some(FeedJournalEntry(tick, keys)),
+            keyCount => nextKeyCount,
+          }
+        | List.Cons _ ->
+          this with {
+            backRev => List.Cons(last, this.backRev),
+            tail => Some(FeedJournalEntry(tick, keys)),
+            keyCount => nextKeyCount,
+          }
+        }
+      | EQ() ->
+        merged = mergeSortedDistinctKeys(last.keys, keys);
+        added = merged.size() - last.keys.size();
+        this with {
+          tail => Some(FeedJournalEntry(tick, merged)),
+          keyCount => this.keyCount + added,
+        }
+      | LT() ->
+        entries = mutable Vector<FeedJournalEntry>[];
+        inserted = false;
+        for (e in this.front) {
+          if (!inserted && tick <= e.tick) {
+            !inserted = true;
+            if (tick == e.tick) {
+              entries.push(
+                FeedJournalEntry(tick, mergeSortedDistinctKeys(e.keys, keys)),
+              );
+              continue
+            } else {
+              entries.push(FeedJournalEntry(tick, keys))
+            }
+          };
+          entries.push(e)
+        };
+        for (e in this.backRev.reversed()) {
+          if (!inserted && tick <= e.tick) {
+            !inserted = true;
+            if (tick == e.tick) {
+              entries.push(
+                FeedJournalEntry(tick, mergeSortedDistinctKeys(e.keys, keys)),
+              );
+              continue
+            } else {
+              entries.push(FeedJournalEntry(tick, keys))
+            }
+          };
+          entries.push(e)
+        };
+        if (!inserted) {
+          entries.push(FeedJournalEntry(tick, keys))
+        };
+        entries.push(last);
+        static::fromSortedEntries(entries)
+      }
+    }
+  }
+
+  fun enforceMaxKeys(
+    maxJournalKeys: Int,
+    tombLimit: ?Tick,
+  ): (this, ?Tick, Bool) {
+    if (this.keyCount <= maxJournalKeys || this.isEmpty()) {
+      return (this, tombLimit, false)
+    };
+    cur = this;
+    limit = tombLimit;
+    while (cur.keyCount > maxJournalKeys) {
+      cur.popOldest() match {
+      | Some((next, oldest)) ->
+        !cur = next;
+        !limit = maxTickOpt(limit, oldest.tick)
+      | None() -> break void
+      }
+    };
+    (cur, limit, true)
+  }
+
+  fun purge(
+    keepFrom: Tick,
+    maxJournalKeys: Int,
+    tombLimit: ?Tick,
+  ): (this, ?Tick, Bool) {
+    this.oldestEntry() match {
+    | None() -> return (this, tombLimit, false)
+    | Some(oldest) ->
+      if (oldest.tick >= keepFrom && this.keyCount <= maxJournalKeys) {
+        return (this, tombLimit, false)
+      }
+    };
+    cur = this;
+    limit = tombLimit;
+    // 1. Evict ticks strictly older than `keepFrom`.
+    loop {
+      cur.oldestEntry() match {
+      | Some(oldest) if (oldest.tick < keepFrom) ->
+        cur.popOldest() match {
+        | Some((next, evicted)) ->
+          !cur = next;
+          !limit = maxTickOpt(limit, evicted.tick)
+        | None() -> break void
+        }
+      | _ -> break void
+      }
+    };
+    // 2. Enforce bounded memory guardrail (`maxJournalKeys`).
+    while (cur.keyCount > maxJournalKeys) {
+      cur.popOldest() match {
+      | Some((next, evicted)) ->
+        !cur = next;
+        !limit = maxTickOpt(limit, evicted.tick)
+      | None() -> break void
+      }
+    };
+    (cur, limit, true)
+  }
+
+  // Returns all distinct keys recorded at ticks >= `since` (matching
+  // `SortedMap.itemsAfter(Some(since))` inclusive semantics).
+  fun keysAfter(since: Tick): Array<Key> {
+    last = this.tail match {
+    | None() -> return Array[]
+    | Some(t) -> t
+    };
+    if (last.tick < since) return Array[];
+
+    backHasAfter = this.backRev match {
+    | List.Cons(e, _) -> e.tick >= since
+    | List.Nil() -> false
+    };
+    frontHasAfter = !this.front.isEmpty() && this.frontMaxTick >= since;
+    if (!backHasAfter && !frontHasAfter) {
+      return last.keys
+    };
+
+    slices = mutable Vector<Array<Key>>[last.keys];
+    totalKeys = last.keys.size();
+    if (backHasAfter) {
+      for (e in this.backRev) {
+        if (e.tick < since) break void;
+        slices.push(e.keys);
+        !totalKeys = totalKeys + e.keys.size()
+      }
+    };
+    if (frontHasAfter) {
+      for (e in this.front) {
+        if (e.tick >= since) {
+          slices.push(e.keys);
+          !totalKeys = totalKeys + e.keys.size()
+        }
+      }
+    };
+
+    if (slices.size() == 1) {
+      slices[0]
+    } else if (slices.size() == 2) {
+      mergeSortedDistinctKeys(slices[0], slices[1])
+    } else {
+      all = Vector::mcreate(totalKeys);
+      for (s in slices) {
+        for (k in s) all.push(k)
+      };
+      sortDedupKeys(all)
+    }
+  }
+}
+
 class FeedDir{
   dirName: DirName,
   target: ?DirName,
   created: Tick,
   lastChangedTick: Tick,
   tombLimit: ?Tick = None(),
-  journal: SortedMap<Tick, SortedSet<Key>> = SortedMap[],
-  journalKeyCount: Int = 0,
+  journal: FeedJournal = FeedJournal::empty(),
   watermarks: SortedMap<String, Tick> = SortedMap[],
   minRetainedTicks: Int = 1,
   maxJournalKeys: Int = 100000,
 } {
-  private static fun maxTickOpt(a: ?Tick, b: Tick): ?Tick {
-    a match {
-    | None() -> Some(b)
-    | Some(prev) -> Some(max(prev, b))
-    }
+  fun oldestJournalTick(): ?Tick {
+    this.journal.oldestTick()
+  }
+
+  fun journalKeyCount(): Int {
+    this.journal.keyCount
   }
 
   static fun feedNameForTarget(targetDirName: DirName): DirName {
@@ -121,28 +575,25 @@ class FeedDir{
     this.lastChangedTick >= start
   }
 
-  fun recordChanges(tick: Tick, keys: SortedSet<Key>): this {
+  fun recordChangesArray(tick: Tick, keys: Array<Key>): this {
     if (keys.isEmpty()) return this;
-    (merged, added) = this.journal.maybeGet(tick) match {
-    | None() -> (keys, keys.size())
-    | Some(existing) ->
-      combined = existing.union(keys);
-      (combined, combined.size() - existing.size())
-    };
     this with {
       lastChangedTick => max(this.lastChangedTick, tick),
-      journal => this.journal.set(tick, merged),
-      journalKeyCount => this.journalKeyCount + added,
+      journal => this.journal.recordSortedKeys(tick, keys),
     }
+  }
+
+  fun recordChanges(tick: Tick, keys: SortedSet<Key>): this {
+    if (keys.isEmpty()) return this;
+    this.recordChangesArray(tick, keys.collect(Array))
   }
 
   fun resetAt(tick: Tick, newTarget: ?DirName = this.target): this {
     this with {
       target => newTarget,
       lastChangedTick => max(this.lastChangedTick, tick),
-      tombLimit => static::maxTickOpt(this.tombLimit, tick),
-      journal => SortedMap[],
-      journalKeyCount => 0,
+      tombLimit => maxTickOpt(this.tombLimit, tick),
+      journal => FeedJournal::empty(),
     }
   }
 
@@ -155,22 +606,12 @@ class FeedDir{
   }
 
   fun enforceMaxJournalKeys(): this {
-    if (this.journalKeyCount <= this.maxJournalKeys || this.journal.isEmpty()) {
-      return this
-    };
-    journal = this.journal;
-    journalKeyCount = this.journalKeyCount;
-    tombLimit = this.tombLimit;
-    while (journalKeyCount > this.maxJournalKeys && !journal.isEmpty()) {
-      journal.minimum() match {
-      | Some((oldestTick, oldestKeys)) ->
-        !journal = journal.remove(oldestTick);
-        !journalKeyCount = journalKeyCount - oldestKeys.size();
-        !tombLimit = static::maxTickOpt(tombLimit, oldestTick)
-      | None() -> break void
-      }
-    };
-    this with {journal, journalKeyCount, tombLimit}
+    (journal, tombLimit, changed) = this.journal.enforceMaxKeys(
+      this.maxJournalKeys,
+      this.tombLimit,
+    );
+    if (!changed) return this;
+    this with {journal, tombLimit}
   }
 
   fun purge(currentTick: Tick, minActiveTickOpt: ?Tick = None()): this {
@@ -185,54 +626,57 @@ class FeedDir{
     for (_ => wm in this.watermarks) {
       !keepFrom = min(keepFrom, wm)
     };
-
-    journal = this.journal;
-    journalKeyCount = this.journalKeyCount;
-    tombLimit = this.tombLimit;
-    changed = false;
-
-    // 1. Evict ticks strictly older than `keepFrom`.
-    loop {
-      journal.minimum() match {
-      | Some((oldestTick, oldestKeys)) if (oldestTick < keepFrom) ->
-        !journal = journal.remove(oldestTick);
-        !journalKeyCount = journalKeyCount - oldestKeys.size();
-        !tombLimit = static::maxTickOpt(tombLimit, oldestTick);
-        !changed = true
-      | _ -> break void
-      }
-    };
-
-    // 2. Enforce bounded memory guardrail (`maxJournalKeys`).
-    while (journalKeyCount > this.maxJournalKeys && !journal.isEmpty()) {
-      journal.minimum() match {
-      | Some((oldestTick, oldestKeys)) ->
-        !journal = journal.remove(oldestTick);
-        !journalKeyCount = journalKeyCount - oldestKeys.size();
-        !tombLimit = static::maxTickOpt(tombLimit, oldestTick);
-        !changed = true
-      | None() -> break void
-      }
-    };
-
+    (journal, tombLimit, changed) = this.journal.purge(
+      keepFrom,
+      this.maxJournalKeys,
+      this.tombLimit,
+    );
     if (!changed) return this;
-    this with {journal, journalKeyCount, tombLimit}
+    this with {journal, tombLimit}
   }
 
-  fun changesAfterRaw(currentTick: Tick, since: Tick): (Bool, SortedSet<Key>) {
+  fun changesAfterRawArray(currentTick: Tick, since: Tick): (Bool, Array<Key>) {
     this.tombLimit match {
-    | Some(limit) if (since.value <= limit.value) -> return (true, SortedSet[])
+    | Some(limit) if (since.value <= limit.value) -> return (true, Array[])
     | _ -> void
     };
     if (since.value <= 0) {
-      return (true, SortedSet[])
-    };
-    acc = SortedSet<Key>[];
-    for ((_, keys) in this.journal.itemsAfter(Some(since))) {
-      !acc = acc.union(keys)
+      return (true, Array[])
     };
     _ = currentTick;
-    (false, acc)
+    (false, this.journal.keysAfter(since))
+  }
+
+  fun changesAfterRaw(currentTick: Tick, since: Tick): (Bool, SortedSet<Key>) {
+    (isReset, keys) = this.changesAfterRawArray(currentTick, since);
+    if (isReset || keys.isEmpty()) {
+      (isReset, SortedSet[])
+    } else {
+      (false, SortedSet::createFromSortedDistinct(keys))
+    }
+  }
+
+  private static fun emitWatch(
+    context: readonly Context,
+    dir: EagerDir,
+    keysIter: mutable Iterator<Key>,
+    isUpdate: Bool,
+    fn: (Array<(Key, Array<File>)>, Tick, Bool) ~> void,
+  ): void {
+    ctxOpt = if (dir.isPurgedTransient()) {
+      Some(context.mclone())
+    } else {
+      None()
+    };
+    result = mutable Vector[];
+    for (key in keysIter) {
+      values = ctxOpt match {
+      | Some(ctx) -> dir.getArrayOrRecomputeRaw(ctx, key)
+      | None() -> dir.getArrayRaw(key)
+      };
+      result.push((key, values))
+    };
+    fn(result.toArray(), context.getTick(), isUpdate)
   }
 
   fun notifyWatch(
@@ -245,41 +689,31 @@ class FeedDir{
     | None() -> void
     | Some(targetName) ->
       context.unsafeMaybeGetEagerDir(targetName).each(dir -> {
-        (init, keys) = if (
+        forceInit =
           this.created >= start ||
           dir.created >= start ||
           start <= from ||
-          (context.getTick() >= start && context.isFeedDirtyReset(this.dirName))
-        ) {
-          (true, dir.keys())
+          (context.getTick() >= start &&
+            context.isFeedDirtyReset(this.dirName));
+        if (forceInit) {
+          static::emitWatch(context, dir, dir.keys().values(), false, fn)
         } else {
-          (isReset, changed) = this.changesAfterRaw(context.getTick(), start);
+          (isReset, changed) = this.changesAfterRawArray(
+            context.getTick(),
+            start,
+          );
           if (isReset) {
-            (true, dir.keys())
+            static::emitWatch(context, dir, dir.keys().values(), false, fn)
           } else {
             if (context.getTick() >= start) {
-              context.dirtyKeysForFeed(this.dirName).each(dirtyKeys ->
-                !changed = changed.union(dirtyKeys)
+              context.dirtyKeysArrayForFeed(this.dirName).each(dirtyKeys ->
+                !changed = mergeSortedDistinctKeys(changed, dirtyKeys)
               )
             };
-            (false, changed)
+            if (!changed.isEmpty()) {
+              static::emitWatch(context, dir, changed.values(), true, fn)
+            }
           }
-        };
-        if (init || !keys.isEmpty()) {
-          ctxOpt = if (dir.isPurgedTransient()) {
-            Some(context.mclone())
-          } else {
-            None()
-          };
-          result = mutable Vector[];
-          for (key in keys) {
-            values = ctxOpt match {
-            | Some(ctx) -> dir.getArrayOrRecomputeRaw(ctx, key)
-            | None() -> dir.getArrayRaw(key)
-            };
-            result.push((key, values))
-          };
-          fn(result.toArray(), context.getTick(), !init)
         }
       })
     }
@@ -395,18 +829,19 @@ class FeedHandle<K: Key, V: File>(
     if (curTick >= since && context.isFeedDirtyReset(this.dirName)) {
       return FeedReset(curTick)
     };
-    (isReset, rawKeys) = feed.changesAfterRaw(curTick, since);
+    (isReset, rawKeys) = feed.changesAfterRawArray(curTick, since);
     if (isReset) {
       FeedReset(curTick)
     } else {
       if (curTick >= since) {
-        context.dirtyKeysForFeed(this.dirName).each(dirtyKeys ->
-          !rawKeys = rawKeys.union(dirtyKeys)
+        context.dirtyKeysArrayForFeed(this.dirName).each(dirtyKeys ->
+          !rawKeys = mergeSortedDistinctKeys(rawKeys, dirtyKeys)
         )
       };
-      typedKeys = SortedSet<K>[];
-      for (k in rawKeys) {
-        !typedKeys = typedKeys.set(this.keyType(k))
+      typedKeys = if (rawKeys.isEmpty()) {
+        SortedSet<K>[]
+      } else {
+        SortedSet::createFromSortedDistinct(rawKeys.map(this.keyType))
       };
       FeedDelta(typedKeys, curTick)
     }
@@ -450,7 +885,7 @@ class NFeedWatch{
     if (
       context.getTick() >= start &&
       (context.isFeedDirtyReset(this.feedName) ||
-        context.dirtyKeysForFeed(this.feedName).isSome())
+        context.hasDirtyKeysForFeed(this.feedName))
     ) {
       return true
     };

@@ -844,4 +844,153 @@ fun testFeedDirReviewEdgeCasesSnapshotsTombLimitRecreatedAndTransient(): void {
   T.expectEq(Array[SKStore.IID(42)], inpKeys.collect(Array));
 }
 
+@test
+fun testFeedJournalAndDirtyFeedKeys(): void {
+  // 1. FeedJournal: empty, monotonic append, O(1) tail-only keysAfter,
+  //    backRev + front queries, same-tick merge, popOldest reversal,
+  //    out-of-order insertion, and zero-alloc no-op purge.
+  j0 = SKStore.FeedJournal::empty();
+  T.expectTrue(j0.isEmpty());
+  T.expectEq(None(), j0.oldestTick());
+  T.expectEq(0, j0.keyCount);
+  T.expectEq(Array<SKStore.Key>[], j0.keysAfter(SKStore.Tick(0)));
+  (j0Purged, l0, ch0) = j0.purge(SKStore.Tick(10), 100, None());
+  T.expectFalse(ch0);
+  T.expectEq(None(), l0);
+  T.expectTrue(Runtime.phys_eq(j0Purged, j0));
+
+  j = j0;
+  tailKeys = Array<SKStore.Key>[SKStore.IID(100), SKStore.IID(200)];
+  for (t in Range(1, 10)) {
+    !j = j.recordSortedKeys(
+      SKStore.Tick(t),
+      Array<SKStore.Key>[SKStore.IID(t), SKStore.IID(t + 10)],
+    )
+  };
+  !j = j.recordSortedKeys(SKStore.Tick(10), tailKeys);
+  T.expectEq(Some(SKStore.Tick(1)), j.oldestTick());
+  T.expectEq(20, j.keyCount);
+
+  // Tail-only query returns the exact stored Array<Key> without copying.
+  after10 = j.keysAfter(SKStore.Tick(10));
+  T.expectTrue(Runtime.phys_eq(after10, tailKeys));
+  T.expectEq(Array<SKStore.Key>[], j.keysAfter(SKStore.Tick(11)));
+
+  // Multi-tick query spanning backRev + tail deduplicates and stays sorted.
+  after8 = j.keysAfter(SKStore.Tick(8));
+  T.expectEq(
+    Array<SKStore.Key>[
+      SKStore.IID(8),
+      SKStore.IID(9),
+      SKStore.IID(18),
+      SKStore.IID(19),
+      SKStore.IID(100),
+      SKStore.IID(200),
+    ],
+    after8,
+  );
+
+  // Same-tick merge updates tail in place with accurate keyCount delta.
+  !j = j.recordSortedKeys(
+    SKStore.Tick(10),
+    Array<SKStore.Key>[SKStore.IID(100), SKStore.IID(150)],
+  );
+  T.expectEq(21, j.keyCount);
+  T.expectEq(
+    Array<SKStore.Key>[SKStore.IID(100), SKStore.IID(150), SKStore.IID(200)],
+    j.keysAfter(SKStore.Tick(10)),
+  );
+
+  // Purge ticks < 5 forces front drain + backRev reversal; verify frontMaxTick
+  // stays exact and tail-only query remains accurate.
+  (jAfterPurge, lim1, ch1) = j.purge(SKStore.Tick(5), 100, None());
+  T.expectTrue(ch1);
+  T.expectEq(Some(SKStore.Tick(4)), lim1);
+  T.expectEq(Some(SKStore.Tick(5)), jAfterPurge.oldestTick());
+  T.expectEq(13, jAfterPurge.keyCount);
+  T.expectEq(
+    Array<SKStore.Key>[SKStore.IID(100), SKStore.IID(150), SKStore.IID(200)],
+    jAfterPurge.keysAfter(SKStore.Tick(10)),
+  );
+  T.expectEq(
+    Array<SKStore.Key>[
+      SKStore.IID(8),
+      SKStore.IID(9),
+      SKStore.IID(18),
+      SKStore.IID(19),
+      SKStore.IID(100),
+      SKStore.IID(150),
+      SKStore.IID(200),
+    ],
+    jAfterPurge.keysAfter(SKStore.Tick(8)),
+  );
+
+  // No-op purge returns physically identical journal.
+  (jNoop, limNoop, chNoop) = jAfterPurge.purge(SKStore.Tick(5), 100, lim1);
+  T.expectFalse(chNoop);
+  T.expectEq(lim1, limNoop);
+  T.expectTrue(Runtime.phys_eq(jNoop, jAfterPurge));
+
+  // Out-of-order insertion (both new tick and merging into existing tick).
+  jOoo = jAfterPurge
+    .recordSortedKeys(SKStore.Tick(3), Array<SKStore.Key>[SKStore.IID(300)])
+    .recordSortedKeys(
+      SKStore.Tick(6),
+      Array<SKStore.Key>[SKStore.IID(6), SKStore.IID(600)],
+    );
+  T.expectEq(Some(SKStore.Tick(3)), jOoo.oldestTick());
+  T.expectEq(15, jOoo.keyCount);
+  T.expectTrue(jOoo.keysAfter(SKStore.Tick(5)).contains(SKStore.IID(600)));
+
+  // maxJournalKeys guardrail evicts oldest entries until keyCount <= limit.
+  (jCapped, limCap, chCap) = jOoo.enforceMaxKeys(5, lim1);
+  T.expectTrue(chCap);
+  T.expectTrue(jCapped.keyCount <= 5);
+  T.expectTrue(limCap.fromSome() >= SKStore.Tick(8));
+
+  // 2. DirtyFeedKeys: O(1) append, duplicate deduplication at/near capacity,
+  //    zero-alloc hit when full, and immediate overflow on (limit+1)-th key.
+  d0 = SKStore.DirtyFeedKeys::empty();
+  T.expectTrue(d0.add(SKStore.IID(1), 0).isNone());
+
+  d = d0;
+  for (round in Range(0, 10)) {
+    _ = round;
+    for (k in Range(0, 4)) {
+      !d = d.add(SKStore.IID(k), 4).fromSome()
+    }
+  };
+  T.expectEq(
+    Array<SKStore.Key>[
+      SKStore.IID(0),
+      SKStore.IID(1),
+      SKStore.IID(2),
+      SKStore.IID(3),
+    ],
+    d.toSortedDistinctArray(),
+  );
+  // Once full and deduplicated, re-adding an existing key is a zero-alloc no-op.
+  dSame = d.add(SKStore.IID(2), 4).fromSome();
+  T.expectTrue(Runtime.phys_eq(dSame, d));
+  // Adding a 5th distinct key trips overflow immediately.
+  T.expectTrue(d.add(SKStore.IID(4), 4).isNone());
+
+  // Duplicate writes near limit with partial deduped + pending.
+  dNear = SKStore.DirtyFeedKeys::empty();
+  for (k in Range(0, 8)) {
+    !dNear = dNear.add(SKStore.IID(k), 10).fromSome()
+  };
+  // Force first dedup by repeating existing keys past pending budget.
+  for (_ in Range(0, 5)) {
+    !dNear = dNear.add(SKStore.IID(0), 10).fromSome()
+  };
+  // Now write a 9th key repeatedly, then a 10th key, then overflow on 11th.
+  for (_ in Range(0, 10)) {
+    !dNear = dNear.add(SKStore.IID(8), 10).fromSome()
+  };
+  !dNear = dNear.add(SKStore.IID(9), 10).fromSome();
+  T.expectEq(10, dNear.toSortedDistinctArray().size());
+  T.expectTrue(dNear.add(SKStore.IID(10), 10).isNone());
+}
+
 module end;

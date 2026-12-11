@@ -1207,7 +1207,7 @@ mutable class Context private {
     SortedSet<DirName>,
   > = SortedMap[],
   private mutable feedsWithWatermarks: SortedSet<DirName> = SortedSet[],
-  private mutable dirtyFeeds: SortedMap<DirName, SortedSet<Key>> = SortedMap[],
+  private mutable dirtyFeeds: SortedMap<DirName, DirtyFeedKeys> = SortedMap[],
   private mutable dirtyFeedResets: SortedSet<DirName> = SortedSet[],
   private mutable changedFeeds: SortedSet<DirName> = SortedSet[],
   private mutable changedFeedsTick: Tick = Tick(0),
@@ -2494,10 +2494,10 @@ mutable class Context private {
       dirtyReset =
         this.tick >= since &&
         this.dirtyFeedResets.contains(feedName);
-      (isReset, keys) = if (dirtyReset) {
-        (true, SortedSet[])
+      (isReset, keysArr) = if (dirtyReset) {
+        (true, Array[])
       } else {
-        feed.changesAfterRaw(this.tick, since)
+        feed.changesAfterRawArray(this.tick, since)
       };
       if (isReset && includeAllOnReset) {
         allKeys = this.unsafeMaybeGetEagerDir(targetDirName) match {
@@ -2506,12 +2506,17 @@ mutable class Context private {
         };
         (true, allKeys)
       } else if (isReset) {
-        (true, keys)
+        (true, SortedSet[])
       } else {
         if (this.tick >= since) {
-          this.dirtyFeeds.maybeGet(feedName).each(dirtyKeys ->
-            !keys = keys.union(dirtyKeys)
+          this.dirtyKeysArrayForFeed(feedName).each(dirtyKeys ->
+            !keysArr = mergeSortedDistinctKeys(keysArr, dirtyKeys)
           )
+        };
+        keys = if (keysArr.isEmpty()) {
+          SortedSet[]
+        } else {
+          SortedSet::createFromSortedDistinct(keysArr)
         };
         (false, keys)
       }
@@ -2530,8 +2535,22 @@ mutable class Context private {
     }
   }
 
+  readonly fun hasDirtyKeysForFeed(feedName: DirName): Bool {
+    this.dirtyFeeds.containsKey(feedName)
+  }
+
+  readonly fun dirtyKeysArrayForFeed(feedName: DirName): ?Array<Key> {
+    this.dirtyFeeds.maybeGet(feedName).map(d -> d.toSortedDistinctArray())
+  }
+
   readonly fun dirtyKeysForFeed(feedName: DirName): ?SortedSet<Key> {
-    this.dirtyFeeds.maybeGet(feedName)
+    this.dirtyKeysArrayForFeed(feedName).map(keys ->
+      if (keys.isEmpty()) {
+        SortedSet[]
+      } else {
+        SortedSet::createFromSortedDistinct(keys)
+      }
+    )
   }
 
   readonly fun isFeedDirtyReset(feedName: DirName): Bool {
@@ -2550,8 +2569,7 @@ mutable class Context private {
   }
 
   private static fun feedDueTick(feed: FeedDir): ?Tick {
-    feed.journal.minimum().map(entry -> {
-      oldestTick = entry.i0;
+    feed.oldestJournalTick().map(oldestTick -> {
       if (feed.minRetainedTicks <= 0) {
         oldestTick
       } else {
@@ -2647,15 +2665,20 @@ mutable class Context private {
     this.requireWritable();
     for (feedName in feedNames) {
       if (this.dirtyFeedResets.contains(feedName)) continue;
-      existing = this.dirtyFeeds.maybeGet(feedName).default(SortedSet[]);
+      existing = this.dirtyFeeds.maybeGet(feedName).default(
+        DirtyFeedKeys::empty(),
+      );
       limit = this.feeds.maybeGet(feedName)
         .map(f -> f.maxJournalKeys)
         .default(100000);
-      if (existing.size() >= limit && !existing.contains(key)) {
+      existing.add(key, limit) match {
+      | None() ->
         this.!dirtyFeeds = this.dirtyFeeds.remove(feedName);
         this.!dirtyFeedResets = this.dirtyFeedResets.set(feedName)
-      } else {
-        this.!dirtyFeeds = this.dirtyFeeds.set(feedName, existing.set(key))
+      | Some(next) ->
+        if (!Runtime.phys_eq(next, existing)) {
+          this.!dirtyFeeds = this.dirtyFeeds.set(feedName, next)
+        }
       }
     }
   }
@@ -2778,9 +2801,12 @@ mutable class Context private {
       })
     };
     this.!dirtyFeedResets = SortedSet[];
-    for (feedName => keys in this.dirtyFeeds) {
+    for (feedName => dirty in this.dirtyFeeds) {
       this.maybeGetFeedDir(feedName).each(feed -> {
-        updated = feed.recordChanges(this.tick, keys).enforceMaxJournalKeys();
+        keys = dirty.toSortedDistinctArray();
+        updated = feed
+          .recordChangesArray(this.tick, keys)
+          .enforceMaxJournalKeys();
         this.setFeedDir(updated);
         this.markFeedChanged(feedName)
       })
