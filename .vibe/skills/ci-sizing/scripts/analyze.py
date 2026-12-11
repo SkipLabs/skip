@@ -224,6 +224,27 @@ def recommended_rss_guard_gib(ram_mb: int) -> int:
     return max(1, int(math.floor(ram_gb - 2.0)))
 
 
+def parse_circleci_cli_yml(text: str) -> str | None:
+    """Extract the top-level `token:` value from `~/.circleci/cli.yml`."""
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if raw.startswith((" ", "\t")):
+            continue
+        if stripped.startswith("token:"):
+            val = stripped.split(":", 1)[1].strip()
+            if val and val[0] in ("'", '"') and len(val) >= 2:
+                q = val[0]
+                end = val.find(q, 1)
+                val = val[1:end] if end != -1 else val.strip(q)
+            else:
+                val = val.split("#", 1)[0].strip()
+            if val and val.lower() not in ("null", "~", "none"):
+                return val
+    return None
+
+
 def load_ci_spec_py(spec_path: Path) -> dict[str, Any]:
     """Safely parse literal top-level assignments from `ci/spec.py`."""
     tree = ast.parse(

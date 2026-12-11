@@ -39,6 +39,7 @@ from analyze import (  # noqa: E402
     inspect_repo_ci_config,
     lookup_catalog_spec,
     normalize_resource_class,
+    parse_circleci_cli_yml,
     parse_circleci_yaml_basic,
     parse_incremental_profile_artifacts,
     parse_iso_ts,
@@ -54,6 +55,56 @@ WINDOW_DAYS = {
     "last-30-days": 30,
     "last-90-days": 90,
 }
+
+
+def resolve_circle_token(
+    *, allow_fallback: bool = True
+) -> tuple[str | None, str]:
+    """Resolve CircleCI token from env, ~/.circleci/cli.yml, or macOS Keychain.
+
+    Returns `(token, source_label)` without ever embedding the token in the
+    source label.
+    """
+    for env_name in ("CIRCLE_TOKEN", "CIRCLECI_TOKEN"):
+        val = (os.environ.get(env_name) or "").strip()
+        if val:
+            return val, f"env:{env_name}"
+
+    if not allow_fallback:
+        return None, "none"
+
+    cli_yml = Path.home() / ".circleci" / "cli.yml"
+    try:
+        if cli_yml.is_file():
+            tok = parse_circleci_cli_yml(cli_yml.read_text(encoding="utf-8"))
+            if tok:
+                return tok, "file:~/.circleci/cli.yml"
+    except OSError:
+        pass
+
+    if sys.platform == "darwin":
+        service = (
+            os.environ.get("CIRCLE_KEYCHAIN_SERVICE") or "circleci-token"
+        ).strip()
+        user = os.environ.get("USER") or ""
+        cmd = ["security", "find-generic-password", "-s", service, "-w"]
+        if user:
+            cmd[2:2] = ["-a", user]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            tok = proc.stdout.strip()
+            if proc.returncode == 0 and tok:
+                return tok, f"keychain:{service}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return None, "none"
 
 
 def detect_repo_root(start: Path | None = None) -> Path:
@@ -187,6 +238,7 @@ def collect_report(
     sample_pipelines: int,
     max_samples_per_job: int,
     token: str | None,
+    token_source: str = "none",
 ) -> dict[str, Any]:
     client = CircleCIClient(token=token)
     repo_cfg = inspect_repo_ci_config(repo_root)
@@ -259,40 +311,48 @@ def collect_report(
                 break
 
     v3_usage_by_job: dict[str, dict[str, Any]] = {}
-    v3_analysis_status = "skipped (no CIRCLE_TOKEN)"
+    v3_analysis_status = "skipped (no token)"
     if token and project_id:
         now = datetime.now(timezone.utc)
         days = WINDOW_DAYS.get(window, 7)
         start = now - timedelta(days=days)
-        body = {
-            "analysis": "usage.job",
-            "filter": "",
-            "order_by": "avg_cpu_used desc",
-            "page": {"cursor": "", "limit": 100},
-            "scope": {
-                "from": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "to": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "project_ids": [project_id],
-            },
-        }
-        st_u, u_data = client.request_json(
-            "https://circleci.com/api/v3/analysis/usage",
-            method="POST",
-            body=body,
-            auth_style="bearer",
-        )
-        if st_u == 200 and isinstance(u_data, dict):
-            v3_analysis_status = "ok"
-            for item in u_data.get("data", []):
-                attrs = item.get("attributes") or {}
-                name = attrs.get("name")
-                if name:
-                    v3_usage_by_job[name] = attrs
-        else:
-            v3_analysis_status = f"http {st_u}"
-            client.warnings.append(
-                f"CircleCI v3 /analysis/usage returned {st_u}."
+        cursor: str | None = None
+        for _ in range(10):
+            page_obj: dict[str, Any] = {"limit": 20}
+            if cursor:
+                page_obj["cursor"] = cursor
+            body: dict[str, Any] = {
+                "analysis": "usage.job",
+                "order_by": "avg_cpu_used desc",
+                "page": page_obj,
+                "scope": {
+                    "from": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "to": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "project_ids": [project_id],
+                },
+            }
+            st_u, u_data = client.request_json(
+                "https://circleci.com/api/v3/analysis/usage",
+                method="POST",
+                body=body,
+                auth_style="bearer",
             )
+            if st_u == 200 and isinstance(u_data, dict):
+                v3_analysis_status = "ok"
+                for item in u_data.get("data", []):
+                    attrs = item.get("attributes") or {}
+                    name = attrs.get("name")
+                    if name:
+                        v3_usage_by_job[name] = attrs
+                cursor = (u_data.get("page") or {}).get("next")
+                if not cursor:
+                    break
+            else:
+                v3_analysis_status = f"http {st_u}"
+                client.warnings.append(
+                    f"CircleCI v3 /analysis/usage returned {st_u}."
+                )
+                break
 
     pipe_url = f"https://circleci.com/api/v2/project/{project_slug}/pipeline"
     if branch:
@@ -525,20 +585,22 @@ def collect_report(
 
         if v3_agg:
             telemetry_sources.append("circleci-v3-analysis")
-            if cpu_avg is None and v3_agg.get("avg_cpu_used") is not None:
+            if v3_agg.get("avg_cpu_used") is not None:
                 cpu_avg = round(float(v3_agg["avg_cpu_used"]), 3)
-            if cpu_max is None and v3_agg.get("peak_cpu_used") is not None:
-                cpu_max = round(float(v3_agg["peak_cpu_used"]), 3)
-            if (
-                ram_avg_mb is None
-                and v3_agg.get("avg_memory_bytes") is not None
-            ):
+            if v3_agg.get("peak_cpu_used") is not None:
+                v3_peak_c = round(float(v3_agg["peak_cpu_used"]), 3)
+                cpu_max = (
+                    v3_peak_c if cpu_max is None else max(cpu_max, v3_peak_c)
+                )
+            if v3_agg.get("avg_memory_bytes") is not None:
                 ram_avg_mb = round(float(v3_agg["avg_memory_bytes"]) / MIB, 1)
-            if (
-                ram_max_mb is None
-                and v3_agg.get("peak_memory_bytes") is not None
-            ):
-                ram_max_mb = round(float(v3_agg["peak_memory_bytes"]) / MIB, 1)
+            if v3_agg.get("peak_memory_bytes") is not None:
+                v3_peak_r = round(float(v3_agg["peak_memory_bytes"]) / MIB, 1)
+                ram_max_mb = (
+                    v3_peak_r
+                    if ram_max_mb is None
+                    else max(ram_max_mb, v3_peak_r)
+                )
 
         if prof_summary:
             telemetry_sources.append("incremental_profile.py")
@@ -659,6 +721,7 @@ def collect_report(
         "branch": branch or "all-branches",
         "workflows": target_wfs,
         "circle_token_present": bool(token),
+        "circle_token_source": token_source,
         "v3_analysis_status": v3_analysis_status,
         "repo_config": {
             "layout": repo_cfg["layout"],
@@ -689,10 +752,13 @@ def format_markdown(report: dict[str, Any]) -> str:
         )
     )
     lines.append(f"- **Workflows:** {', '.join(report['workflows']) or 'none'}")
+    tok_src = report.get("circle_token_source") or (
+        "set" if report["circle_token_present"] else "none"
+    )
     lines.append(
         f"- **CircleCI v3 CPU/RAM telemetry:** "
         f"{report['v3_analysis_status']} "
-        f"(CIRCLE_TOKEN={'set' if report['circle_token_present'] else 'unset'})"
+        f"(token: `{tok_src}`)"
     )
     for w in report["warnings"]:
         lines.append(f"- **Warning:** {w}")
@@ -915,6 +981,18 @@ workflows:
         ]
         == 36
     )
+
+    assert (
+        parse_circleci_cli_yml("host: https://circleci.com\ntoken: abc123\n")
+        == "abc123"
+    )
+    assert (
+        parse_circleci_cli_yml('token: "quoted-tok" # trailing\n')
+        == "quoted-tok"
+    )
+    assert parse_circleci_cli_yml("token: 'single-tok'\n") == "single-tok"
+    assert parse_circleci_cli_yml("nested:\n  token: ignore-me\n") is None
+    assert parse_circleci_cli_yml("token: null\n") is None
 
     ts = summarize_v3_timeseries(
         {
@@ -1155,6 +1233,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Print live CircleCI resource-class catalog and exit.",
     )
     parser.add_argument(
+        "--no-token-fallback",
+        action="store_true",
+        help=(
+            "Do not read ~/.circleci/cli.yml or macOS Keychain when "
+            "CIRCLE_TOKEN/CIRCLECI_TOKEN are unset."
+        ),
+    )
+    parser.add_argument(
         "--selftest",
         action="store_true",
         help="Run built-in unit tests and exit.",
@@ -1164,7 +1250,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.selftest:
         return run_selftest()
 
-    token = os.environ.get("CIRCLE_TOKEN") or os.environ.get("CIRCLECI_TOKEN")
+    token, token_source = resolve_circle_token(
+        allow_fallback=not args.no_token_fallback
+    )
 
     if args.catalog:
         client = CircleCIClient(token=token)
@@ -1204,6 +1292,7 @@ def main(argv: list[str] | None = None) -> int:
         sample_pipelines=args.sample_pipelines,
         max_samples_per_job=args.max_samples_per_job,
         token=token,
+        token_source=token_source,
     )
 
     if args.out:
