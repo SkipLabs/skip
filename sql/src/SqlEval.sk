@@ -2646,6 +2646,9 @@ extension base class EagerDir {
     targetDirName: DirName,
   }: void {
     (isReset, changedKeys) = this.inputChangesAfter(tick);
+    hasSourceFeed = sourceCtx
+      .maybeGetFeedDir(FeedDir::feedNameForTarget(this.dirName))
+      .isSome();
     inputDir = targetCtx.unsafeMaybeGetEagerDir(targetDirName) match {
     | None() ->
       time = targetCtx.timeStamp();
@@ -2657,15 +2660,17 @@ extension base class EagerDir {
         creator => None(),
       };
       targetCtx.setDir(targetDir);
-      if (
-        sourceCtx
-          .maybeGetFeedDir(FeedDir::feedNameForTarget(this.dirName))
-          .isSome()
-      ) {
-        _ = FeedDir::bindForTarget(targetCtx, targetDirName, 1000)
-      };
       targetCtx.unsafeGetEagerDir(targetDirName)
     | Some(d) -> d
+    };
+    if (
+      hasSourceFeed &&
+      targetCtx
+        .maybeGetFeedDir(FeedDir::feedNameForTarget(targetDirName))
+        .isNone()
+    ) {
+      _ = FeedDir::bindForTarget(targetCtx, targetDirName, 1000);
+      !inputDir = targetCtx.unsafeGetEagerDir(targetDirName)
     };
     entries = mutable Vector[];
     for (key in changedKeys) {

@@ -440,10 +440,10 @@ class NMultipleDirs(
           write => true,
           create => true,
           append => true,
-          mode => 0o777,
+          mode => 0o640,
         },
       );
-      o = x -> _ = file.write_all(x.bytes());
+      o = x -> file.write_all(x.bytes()).fromSuccess();
       writer = mutable Debug.BufferedWriter(o, 4096);
 
       producedAnyOutput = false;

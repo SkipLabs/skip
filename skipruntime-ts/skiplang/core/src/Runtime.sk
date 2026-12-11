@@ -78,7 +78,7 @@ fun initCtx(): SKStore.Context {
 class Input(name: String, values: Array<(SKJSON.CJSON, Array<SKJSON.CJSON>)>)
 
 fun resourceFeedName(resourceId: String): SKStore.DirName {
-  SKStore.DirName::create(`/sk_prv/feeds/${resourceId}/`)
+  SKStore.DirName::create(`/sk_prv/feeds/${xxHash(resourceId)}/`)
 }
 
 fun buildResourcesGraph(
@@ -1147,18 +1147,33 @@ fun checkGarbage(context: mutable SKStore.Context): void {
   );
   time = Time.time_ms();
   destroyed = mutable Vector[];
+  destroyedDefs = mutable Vector<ResourceDef>[];
   garbageHdl.items(context).each(kf -> {
     kf.i1.next().each(f -> {
       suppressed = f.value;
       if (time - suppressed > kGarbageMillis) {
         key = kf.i0;
         destroyed.push(key);
+        resourceHdl.maybeGet(context, key).each(def -> destroyedDefs.push(def));
         resourceHdl.writeArray(context, key, Array[]);
       }
     })
   });
   destroyed.each(key -> garbageHdl.writeArray(context, key, Array[]));
-  if (!destroyed.isEmpty()) context.update();
+  if (!destroyed.isEmpty()) {
+    context.update();
+    resourcesCollectionsHdl = SKStore.EHandle(
+      ResourceDef::keyType,
+      ResourceInfo::type,
+      kResourceCollectionsDir,
+    );
+    for (def in destroyedDefs) {
+      if (resourcesCollectionsHdl.maybeGet(context, def).isNone()) {
+        resourceId = toResourceId(def.name, def.params);
+        SKStore.FeedDir::unbind(context, resourceFeedName(resourceId))
+      }
+    }
+  };
 }
 
 fun updateContext(context: mutable SKStore.Context): void {
