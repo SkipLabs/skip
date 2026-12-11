@@ -173,14 +173,16 @@ fun parseTime(
   };
   seconds = toInt(Vector[second1, second2]);
   if (seconds >= 60) return None();
-  (ms, sign) = iter.next() match {
+  (ms, sign, isUtc) = iter.next() match {
   | None() -> return Some((Time::create(hours, minutes, seconds), tz))
-  | Some('.') -> (true, None())
-  | Some('+') -> (false, Some('+'))
-  | Some('-') -> (false, Some('-'))
-  | c ->
-    debug((c, hours, minutes, seconds));
-    return None()
+  | Some('.') -> (true, None(), false)
+  | Some('+') -> (false, Some('+'), false)
+  | Some('-') -> (false, Some('-'), false)
+  | Some('Z')
+  | Some('z') ->
+    if (iter.next().isSome()) return None();
+    (false, None(), true)
+  | _ -> return None()
   };
   mseconds = if (ms) {
     msecond1 = iter.next() match {
@@ -195,22 +197,33 @@ fun parseTime(
     | Some(x) if (x >= '0' && x <= '9') -> x
     | _ -> return None()
     };
-    !sign = iter.next() match {
-    | Some('+') -> Some('+')
-    | Some('-') -> Some('-')
-    | _ -> None()
+    iter.next() match {
+    | None() -> void
+    | Some('+') -> !sign = Some('+')
+    | Some('-') -> !sign = Some('-')
+    | Some('Z')
+    | Some('z') ->
+      if (iter.next().isSome()) return None();
+      !isUtc = true
+    | _ -> return None()
     };
     Some(toInt(Vector[msecond1, msecond2, msecond3]));
   } else {
     None()
   };
-  stimezone = sign.flatMap(s -> parseTimezone(iter, s));
-  Some(
-    (
-      Time::create(hours, minutes, seconds, mseconds.default(0)),
-      stimezone.map(t -> TZ(t)).default(tz),
-    ),
-  )
+  resolvedTz = if (isUtc) {
+    utc
+  } else {
+    sign match {
+    | Some(s) ->
+      parseTimezone(iter, s) match {
+      | Some(t) -> TZ(t)
+      | None() -> return None()
+      }
+    | None() -> tz
+    }
+  };
+  Some((Time::create(hours, minutes, seconds, mseconds.default(0)), resolvedTz))
 }
 
 fun parseTimeZone(str: String): ?TimeZone {
