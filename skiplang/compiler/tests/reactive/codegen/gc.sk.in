@@ -25,6 +25,21 @@ fun writeBarrierScalar(b: mutable ScalarBox, n: Int): Int {
   b.n
 }
 
+@no_inline
+fun writeBarrierYoung(s: String): mutable RefBox {
+  b = mutable RefBox("init");
+  b.!s = s;
+  b
+}
+
+@no_inline
+fun writeBarrierAfterSafepoint(s: String): mutable RefBox {
+  b = mutable RefBox("init");
+  localGC();
+  b.!s = s;
+  b
+}
+
 @gc
 @no_inline
 fun withGcVoid(n: Int): void {
@@ -37,7 +52,6 @@ fun withGcVoid(n: Int): void {
 fun withGcPair(n: Int): (String, String) {
   ("a" + n.toString(), "b" + n.toString())
 }
-
 
 @no_inline
 fun oneRoot(n: Int): String {
@@ -158,7 +172,12 @@ fun main(): void {
   withGcVoid(5);
   (ga, gb) = withGcPair(6);
   print_raw(
-    `${writeBarrierRef(rb, "updated")}:${writeBarrierScalar(sb, 9)}:${ga}:${gb}\n`,
+    `${writeBarrierRef(rb, "updated")}:${writeBarrierScalar(
+      sb,
+      9,
+    )}:${ga}:${gb}:${writeBarrierYoung("y").s}:${
+      writeBarrierAfterSafepoint("z").s
+    }\n`,
   );
   ns = fillByNoscan(5);
   ss = fillByScan(5);

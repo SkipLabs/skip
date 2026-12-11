@@ -610,6 +610,12 @@ mutable class FunEmitter(
   // and tracks the arm + single-predecessor relay blocks omitted as dead.
   typeSwitchRedirect: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
   typeSwitchSkipped: mutable UnorderedSet<Int> = mutable UnorderedSet[],
+  // (blockId, instrIdx) sites where the mutated target object/array is
+  // provably freshly allocated in the young generation with no intervening GC
+  // safepoint, allowing generational write-barrier elision under `--gc`.
+  youngWrites: mutable UnorderedSet<(Int, Int)> = mutable UnorderedSet[],
+  mutable curBlockId: Int = -1,
+  mutable curInstrIdx: Int = -1,
   constStrings: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
   constInts: mutable UnorderedMap<Int, Int> = mutable UnorderedMap[],
   scopes: mutable Map<String, Int> = mutable Map[],
@@ -1352,6 +1358,301 @@ mutable class FunEmitter(
     | _ -> return None()
     };
     Some(ops.toArray().join("|"))
+  }
+
+  // Forward must-dataflow analysis under `--gc` finding `(blockId, instrIdx)`
+  // write sites (`SetField`, `Unsafe.array_set`, `Array::unsafe_set`,
+  // `Unsafe.array_blit`) whose target object/array is guaranteed to be freshly
+  // allocated in the young generation with no intervening GC safepoint.
+  // Any potential allocation, call, `Invoke`, or `GcCollect` conservatively
+  // clears all previously tracked young values so an object that may have been
+  // promoted to OLD never skips its generational write barrier.
+  mutable fun planYoungWrites(): void {
+    if (!this.localGC || this.optLevel == 0 || this.f.blocks.isEmpty()) {
+      return void
+    };
+    byId = mutable UnorderedMap<Int, IR.Block>[];
+    for (b in this.f.blocks) byId.set(b.id.id, b);
+    entryId = this.f.blocks[0].id.id;
+
+    // Collect reachable blocks from entry in reverse-postorder-like order and
+    // build predecessor lists over reachable blocks only.
+    reachable = mutable UnorderedSet<Int>[];
+    order = mutable Vector<IR.Block>[];
+    stack = mutable Vector<Int>[entryId];
+    while (!stack.isEmpty()) {
+      bid = stack.pop();
+      if (!reachable.maybeInsert(bid)) continue;
+      byId.maybeGet(bid).each(b -> {
+        order.push(b);
+        for (t in ReactiveVerify.targets(b.terminator)) stack.push(t.id)
+      })
+    };
+    preds = mutable UnorderedMap<Int, mutable Vector<Int>>[];
+    for (b in order) {
+      for (t in ReactiveVerify.targets(b.terminator)) {
+        if (reachable.contains(t.id)) {
+          preds.getOrAdd(t.id, () -> mutable Vector[]).push(b.id.id)
+        }
+      }
+    };
+
+    // Track unescaped stack-allocated boxes (e.g. local Ref boxes) so a young
+    // array/object stored in a local variable remains known-young across a
+    // non-allocating fill loop. Also track statically zero integer constants
+    // so `array_make(0)` (which aliases a static empty array) is never marked
+    // young.
+    stackBoxes = mutable UnorderedSet<Int>[];
+    nonFieldUses = mutable UnorderedSet<Int>[];
+    zeroIntVals = mutable UnorderedSet<Int>[];
+    for (b in order) {
+      for (instr in b.instrs) {
+        instr match {
+        | IR.NewObject(r, _, _, true) -> stackBoxes.insert(r.id)
+        | IR.Const(r, IR.CInt(_, 0)) -> zeroIntVals.insert(r.id)
+        | _ -> void
+        };
+        if (!(instr is IR.DebugValue _)) {
+          instr match {
+          | IR.GetField(_, _, _, _) -> void
+          | IR.SetField(_, _, val) -> nonFieldUses.insert(val.id)
+          | _ ->
+            for (v in ReactiveVerify.usedValues(instr)) {
+              nonFieldUses.insert(v.id)
+            }
+          }
+        }
+      };
+      for (v in ReactiveVerify.terminatorValues(b.terminator)) {
+        nonFieldUses.insert(v.id)
+      }
+    };
+    isPrivateStackBox = (id: Int) ->
+      stackBoxes.contains(id) && !nonFieldUses.contains(id);
+
+    // State per block: (youngVals, youngBoxFields, youngSlots).
+    // Represented as compact sets of Int / String / Int.
+    outVals = mutable UnorderedMap<Int, UnorderedSet<Int>>[];
+    outBox = mutable UnorderedMap<Int, UnorderedSet<String>>[];
+    outSlots = mutable UnorderedMap<Int, UnorderedSet<Int>>[];
+
+    transfer = (
+      b: IR.Block,
+      inV: UnorderedSet<Int>,
+      inB: UnorderedSet<String>,
+      inS: UnorderedSet<Int>,
+      record: Bool,
+    ) -> {
+      yVals = inV.clone();
+      yBox = inB.clone();
+      ySlots = inS.clone();
+      killAll = () -> {
+        yVals.clear();
+        yBox.clear();
+        ySlots.clear()
+      };
+      for ((idx, instr) in b.instrs.items()) {
+        instr match {
+        | IR.Const _
+        | IR.ZeroExtend _
+        | IR.Reinterpret _
+        | IR.IntNe _
+        | IR.DebugValue _
+        | IR.GcNote _ ->
+          void
+        | IR.Cast(r, _, x)
+        | IR.Freeze(r, _, x) ->
+          if (yVals.contains(x.id)) {
+            yVals.insert(r.id)
+          } else {
+            _ = yVals.maybeRemove(r.id)
+          }
+        | IR.Spill(slot, val) ->
+          if (yVals.contains(val.id)) {
+            ySlots.insert(slot)
+          } else {
+            _ = ySlots.maybeRemove(slot)
+          }
+        | IR.Reload(r, _, slot) ->
+          if (ySlots.contains(slot)) {
+            yVals.insert(r.id)
+          } else {
+            _ = yVals.maybeRemove(r.id)
+          }
+        | IR.GetField(r, _, obj, field) ->
+          if (
+            isPrivateStackBox(obj.id) &&
+            yBox.contains(`${obj.id}:${field}`)
+          ) {
+            yVals.insert(r.id)
+          } else {
+            _ = yVals.maybeRemove(r.id)
+          }
+        | IR.SetField(obj, field, val) ->
+          if (record && yVals.contains(obj.id)) {
+            this.youngWrites.insert((b.id.id, idx))
+          };
+          if (isPrivateStackBox(obj.id)) {
+            bk = `${obj.id}:${field}`;
+            if (yVals.contains(val.id)) {
+              yBox.insert(bk)
+            } else {
+              _ = yBox.maybeRemove(bk)
+            }
+          }
+        | IR.NewObject(r, ty, args, true) ->
+          if (isPrivateStackBox(r.id)) {
+            l = this.layout(ty.cls);
+            for ((fi, s) in l.slots.items()) {
+              bk = `${r.id}:${s.path}`;
+              if (fi < args.size() && yVals.contains(args[fi].id)) {
+                yBox.insert(bk)
+              } else {
+                _ = yBox.maybeRemove(bk)
+              }
+            }
+          }
+        | IR.NewObject(r, ty, _, false) ->
+          l = this.layout(ty.cls);
+          if (!l.slots.isEmpty()) {
+            if (!this.allocChunkPiece.containsKey(r.id)) killAll();
+            yVals.insert(r.id)
+          }
+        | IR.NewArray(r, _, _, count) ->
+          if (count > 0) {
+            if (!this.allocChunkPiece.containsKey(r.id)) killAll();
+            yVals.insert(r.id)
+          }
+        | IR.GetConst(_, _, name, _) ->
+          if (
+            this.constValues.maybeGet(this.context, SKStore.SID(name)).isNone()
+          ) {
+            killAll()
+          }
+        | IR.Call(results, IR.Direct(f), args, _) ->
+          if (this.signature(f).kind == SIntrinsic()) {
+            f.name match {
+            | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make"
+            | "Unsafe.array_make_uninit"
+            | "Array::.ConcreteMetaImpl::unsafe_make_nozero" ->
+              sizeArg = args[args.size() - 1];
+              if (!zeroIntVals.contains(sizeArg.id)) {
+                killAll();
+                if (!results.isEmpty()) yVals.insert(results[0].i0.id)
+              }
+            | "Unsafe.array_set" | "Array::unsafe_set" | "Unsafe.array_blit" ->
+              if (record && !args.isEmpty() && yVals.contains(args[0].id)) {
+                this.youngWrites.insert((b.id.id, idx))
+              }
+            | _ if (
+              !ReactiveAlloc.kAllocatingIntrinsics.contains(f.name) &&
+              f.name != "localGC" &&
+              f.name != "intern"
+            ) ->
+              void
+            | _ -> killAll()
+            }
+          } else {
+            killAll()
+          }
+        | _ -> killAll()
+        }
+      };
+      b.terminator match {
+      | IR.Invoke _ -> killAll()
+      | _ -> void
+      };
+      (yVals.chill(), yBox.chill(), ySlots.chill())
+    };
+
+    intersectInt = (a: UnorderedSet<Int>, b: UnorderedSet<Int>) -> {
+      out = mutable UnorderedSet<Int>[];
+      for (x in a) if (b.contains(x)) out.insert(x);
+      out.chill()
+    };
+    intersectStr = (a: UnorderedSet<String>, b: UnorderedSet<String>) -> {
+      out = mutable UnorderedSet<String>[];
+      for (x in a) if (b.contains(x)) out.insert(x);
+      out.chill()
+    };
+    eqInt = (a: UnorderedSet<Int>, b: UnorderedSet<Int>) ->
+      a.size() == b.size() && a.all(x -> b.contains(x));
+    eqStr = (a: UnorderedSet<String>, b: UnorderedSet<String>) ->
+      a.size() == b.size() && a.all(x -> b.contains(x));
+
+    emptyInt = UnorderedSet<Int>[];
+    emptyStr = UnorderedSet<String>[];
+    computeIn = (bid: Int) -> {
+      if (bid == entryId) {
+        return (emptyInt, emptyStr, emptyInt)
+      };
+      ps = preds.maybeGet(bid) match {
+      | Some(v) -> v
+      | None() -> return (emptyInt, emptyStr, emptyInt)
+      };
+      inV: ?UnorderedSet<Int> = None();
+      inB: ?UnorderedSet<String> = None();
+      inS: ?UnorderedSet<Int> = None();
+      for (pid in ps) {
+        outVals.maybeGet(pid) match {
+        | None() -> void
+        | Some(pv) ->
+          pb = outBox[pid];
+          psl = outSlots[pid];
+          !inV = Some(
+            inV match {
+            | None() -> pv
+            | Some(cur) -> intersectInt(cur, pv)
+            },
+          );
+          !inB = Some(
+            inB match {
+            | None() -> pb
+            | Some(cur) -> intersectStr(cur, pb)
+            },
+          );
+          !inS = Some(
+            inS match {
+            | None() -> psl
+            | Some(cur) -> intersectInt(cur, psl)
+            },
+          )
+        }
+      };
+      (inV.default(emptyInt), inB.default(emptyStr), inS.default(emptyInt))
+    };
+
+    changed = true;
+    iter = 0;
+    while (changed && iter < 32) {
+      !changed = false;
+      !iter = iter + 1;
+      for (b in order) {
+        (inV, inB, inS) = computeIn(b.id.id);
+        (nv, nb, ns) = transfer(b, inV, inB, inS, false);
+        prevChanged = outVals.maybeGet(b.id.id) match {
+        | None() -> true
+        | Some(ov) ->
+          !eqInt(ov, nv) ||
+            !eqStr(outBox[b.id.id], nb) ||
+            !eqInt(outSlots[b.id.id], ns)
+        };
+        if (prevChanged) {
+          outVals.set(b.id.id, nv);
+          outBox.set(b.id.id, nb);
+          outSlots.set(b.id.id, ns);
+          !changed = true
+        }
+      }
+    };
+
+    // Only record elidable sites if the fixpoint converged.
+    if (!changed) {
+      for (b in order) {
+        (inV, inB, inS) = computeIn(b.id.id);
+        _ = transfer(b, inV, inB, inS, true)
+      }
+    }
   }
 
   mutable fun abort(why: String): void {
@@ -2504,6 +2805,7 @@ mutable class FunEmitter(
         if (
           this.localGC &&
           s.scalar is IR.SGCPointer() &&
+          !this.youngWrites.contains((this.curBlockId, this.curInstrIdx)) &&
           v != "null" &&
           !v.startsWith("@") &&
           !v.startsWith("inttoptr")
@@ -2783,6 +3085,7 @@ mutable class FunEmitter(
         s.scalar is IR.SGCPointer() &&
         !this.stackBoxes.containsKey(obj.id) &&
         !this.stackAllocated.contains(obj.id) &&
+        !this.youngWrites.contains((this.curBlockId, this.curInstrIdx)) &&
         v != "null" &&
         !v.startsWith("@") &&
         !v.startsWith("inttoptr")
@@ -3526,6 +3829,7 @@ mutable class FunEmitter(
         }
       };
       this.planAllocCoalescing();
+      this.planYoungWrites();
       this.planTypeSwitchCoalescing();
       liveBlocks: ?UnorderedSet<Int> = None();
       if (hasTco) {
@@ -3595,6 +3899,8 @@ mutable class FunEmitter(
         this.label("b" + b.id.id);
         tcoJumped = false;
         for ((i, instr) in b.instrs.items()) {
+          this.!curBlockId = b.id.id;
+          this.!curInstrIdx = i;
           this.!instrPos = b.positions[i];
           this.!instrScope = b.scopes[i];
           this.!loc = this.location(b.positions[i], b.scopes[i]);
