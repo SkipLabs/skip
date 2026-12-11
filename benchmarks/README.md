@@ -60,6 +60,10 @@ snapshots or via counterbalanced interleaved A/B runs.
   built `skc` + `skargo` + `skfmt` (`mkdir -p skiplang/compiler/build && gmake -C skiplang/compiler STAGE=0` or `STAGE=1`, or installed in `PATH`).
 - **SKDB Wasm OJS** (`skdb/wasm-ojs-*`): `cd sql/ts && npm run build` (gracefully
   skipped if not built yet).
+- **Docker CI suite** (`docker/*`): Docker daemon + `docker buildx` + `jq`
+  (gracefully skipped if Docker is unavailable). `docker/ci-image-sizes` and
+  `docker/ci-rebuild-scenarios` are marked `heavy=True` (`--include-heavy` or
+  explicit ID).
 
 ## Finding the right benchmark for your change
 
@@ -80,6 +84,7 @@ or consult the path lookup table below:
 | `skiplang/compiler/src/{AsmOutput,AsmEmit,compile,ReleaseBuild}.sk`, `reactive/` | `compiler/skc-compile-skargo-*`, `compiler/skc-codegen-units`, `compiler/skc-check-skargo`, `compiler/wasm-lto-size-and-time`, `compiler/skc-self-compile` | Cold vs 1-line incremental wall time, peak RSS, `state.db` size, binary/Wasm size, `--codegen-units=1/4/8` scaling, `SK_GC_STATS` breakdown |
 | `skiplang/skargo/src/` | `compiler/skargo-shared-target-dir` | Shared `--target-dir` build-script reuse (`cli` → `prelude` → `cli`) |
 | `sql/src/`, `sql/ts/src/skdb_skdb.ts` | `--suite skdb` | Wasm OJS `FLOAT` (raw f64) & `INT64` (raw i64) row marshalling, native bulk insert + `GROUP BY` + reactive view + RSS |
+| `Dockerfile`, `skiplang/Dockerfile`, `sql/**/Dockerfile`, `docker-bake.hcl`, `.dockerignore`, `bin/apt-install.sh`, `bin/ci_docker_publish.sh` | `docker/ci-context-size`, `docker/ci-image-sizes`, `docker/ci-rebuild-scenarios` | Effective BuildKit context size (`.dockerignore`), content & unpacked sizes across all 5 CI images, warm incremental rebuild wall times (`prelude`, `sql`, `init-sql`, `server-dev`) |
 
 ## Suites & PR coverage index (October 2026 onward)
 
@@ -117,6 +122,7 @@ Every benchmark carries its PR numbers (`./benchmarks/run.py list --pr <N>`).
 | #2096 | C runtime graph walkers (`copy`/`intern`/`free`/`native_eq`/`hash`) & SKStore env caching | `--suite runtime-graph`, `runtime-obstack/copy-*`, `skstore/lazy-update-churn` | `ns/op`, `time_us` (diamond DAG O(N)), `update_churn_ms` |
 | #2099 | `SKIP64` obstack warm page pool, inline alloc & string fast paths | `runtime-obstack/page-churn`, `runtime-obstack/alloc-small-*`, `prelude/string-*` | `us_per_cycle`, `ns_per_op`, `time_ms` |
 | #2101 | Reactive codegen optimizations (uninit arrays, alloc coalescing, `--mcpu`) | `prelude/array-fill-uninit`, `compiler/skc-vtable-and-ir-metrics` | `time_ms`, `peak_rss_mb`, `ir_mb` |
+| #2094, #2121 | `docker-publish` build, caching, slim CI images & `skdb-builder` efficiency | `docker/ci-context-size`, `docker/ci-image-sizes`, `docker/ci-rebuild-scenarios` | `context_mib`, `total_content_mb`, `total_unpacked_mb`, `*_wall_s` |
 
 ## Adding a new benchmark
 

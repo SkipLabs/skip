@@ -66,6 +66,9 @@ jobs:
         with:
           version: ${{ env.BUILDX_VERSION }}
           cleanup: false
+      # Expose ACTIONS_RESULTS_URL and ACTIONS_RUNTIME_TOKEN so the bake
+      # step's type=gha cache-from entries can read docker-publish caches.
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
