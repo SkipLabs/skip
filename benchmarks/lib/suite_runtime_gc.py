@@ -124,6 +124,24 @@ _make_gc_bench(
     ["time_ms", "ms_per_gc", "live_mb"],
 )
 _make_gc_bench(
+    "major-parallel-pool-4t",
+    "60 parallel Major GCs (4 threads) on ~550-block leaf-heavy forest",
+    [2093],
+    ["time_ms", "ms_per_gc", "live_mb"],
+)
+_make_gc_bench(
+    "major-parallel-pool-8t",
+    "60 parallel Major GCs (8 threads) on ~550-block leaf-heavy forest",
+    [2093],
+    ["time_ms", "ms_per_gc", "live_mb"],
+)
+_make_gc_bench(
+    "major-parallel-pool-12t",
+    "60 parallel Major GCs (12 threads) on ~550-block leaf-heavy forest",
+    [2093],
+    ["time_ms", "ms_per_gc", "live_mb"],
+)
+_make_gc_bench(
     "write-barrier-old",
     "5M slow-path OLD->YOUNG write barriers inside active @gc region",
     [2081],
@@ -176,6 +194,13 @@ _make_gc_bench(
     "parallel_map worker GC heaps: 15x 100k-node transfer + 40x 4-worker batches",
     [2045, 2089, 2093],
     ["transfer_ms", "batch_ms", "peak_rss_mb"],
+    extra_paths=["skiplang/prelude/runtime/parallel_map.cpp"],
+)
+_make_gc_bench(
+    "block-pool-worker-batches",
+    "40x 4-worker parallel_map batches (~2 MiB/worker) exercising warm 64 KiB block pool",
+    [2093],
+    ["time_ms", "ms_per_batch", "peak_rss_mb"],
     extra_paths=["skiplang/prelude/runtime/parallel_map.cpp"],
 )
 

@@ -649,6 +649,111 @@ static void bench_worker_transfer(int quick) {
   bench_emit_metric("peak_rss_mb", bench_peak_rss_mb(), "MB", "lower", 5.0);
 }
 
+// 17-19. major-parallel-pool-{4,8,12}t: 60 parallel Major GCs on a ~550-block
+// (~35 MiB) leaf-heavy forest, isolating persistent worker thread pool reuse
+// across clear/mark/sweep phases (#2093).
+static node_t* build_shallow_tree(int depth, int64_t id) {
+  if (depth == 0) {
+    char* leaf = alloc_large_u8_array(4000);
+    leaf[0] = (char)id;
+    return alloc_node(NULL, leaf, id);
+  }
+  node_t* l = build_shallow_tree(depth - 1, id * 2);
+  node_t* r = build_shallow_tree(depth - 1, id * 2 + 1);
+  return alloc_node(l, r, id);
+}
+
+static void bench_major_parallel_pool(int quick) {
+  const uint32_t n_subtrees = 68;
+  const int depth = 7;  // 128 * 4 KiB leaves = ~512 KiB/subtree -> ~35 MiB live
+  const int gcs = quick ? 12 : 60;
+
+  GC_FRAME_DECL(f, 1);
+  void** roots = alloc_ptr_array(n_subtrees);
+  f.roots[0] = roots;
+  SKIP_gc_push_frame(GC_FRAME_PTR(f), 1);
+
+  for (uint32_t i = 0; i < n_subtrees; i++) {
+    node_t* sub = build_shallow_tree(depth, (int64_t)(i + 1));
+    roots = (void**)f.roots[0];
+    SKIP_gc_write_barrier(roots, sub);
+    roots[i] = sub;
+  }
+  SKIP_gc_collect();  // promote forest to OLD and warm thread pool
+
+  uint64_t t0 = bench_now_ns();
+  for (int i = 0; i < gcs; i++) {
+    SKIP_gc_collect();
+  }
+  uint64_t t1 = bench_now_ns();
+  size_t live = SKIP_gc_live_bytes();
+  SKIP_gc_pop_frame(GC_FRAME_PTR(f));
+
+  double ms = bench_elapsed_ms(t0, t1);
+  bench_emit_metric("time_ms", ms, "ms", "lower", 5.0);
+  bench_emit_metric("ms_per_gc", ms / (double)gcs, "ms/op", "lower", 5.0);
+  bench_emit_metric("live_mb", (double)live / (1024.0 * 1024.0), "MB", "info",
+                    0.0);
+}
+
+// 20. block-pool-worker-batches: 40x 4-worker parallel_map batches where each
+// worker allocates ~2 MiB (~32 x 64 KiB blocks) before detaching and releasing,
+// exercising the global warm 64 KiB GC block pool (#2093).
+typedef struct {
+  const void* parent_heap;
+  uint32_t n_bufs;
+  void* detached;
+  void* root;
+} block_pool_worker_arg_t;
+
+static void* worker_alloc_blocks(void* vp) {
+  block_pool_worker_arg_t* arg = (block_pool_worker_arg_t*)vp;
+  sk_gc_set_parent_heap(arg->parent_heap);
+  SKIP_gc_worker_enable();
+
+  char* last = NULL;
+  for (uint32_t i = 0; i < arg->n_bufs; i++) {
+    char* buf = alloc_large_u8_array(4000);
+    buf[0] = (char)i;
+    buf[3999] = (char)(i >> 8);
+    last = buf;
+  }
+  arg->root = alloc_node(NULL, last, (int64_t)arg->n_bufs);
+  arg->detached = SKIP_gc_worker_detach();
+  return NULL;
+}
+
+static void bench_block_pool_worker_batches(int quick) {
+  const int batches = quick ? 10 : 40;
+  const int n_workers = 4;
+  const uint32_t n_bufs = 512;  // ~2 MiB (~32 blocks) per worker
+
+  const void* parent_heap = sk_gc_get_current_heap();
+  uint64_t t0 = bench_now_ns();
+  for (int it = 0; it < batches; it++) {
+    pthread_t ths[4];
+    block_pool_worker_arg_t args[4];
+    for (int w = 0; w < n_workers; w++) {
+      args[w] = (block_pool_worker_arg_t){parent_heap, n_bufs, NULL, NULL};
+      pthread_create(&ths[w], NULL, worker_alloc_blocks, &args[w]);
+    }
+    for (int w = 0; w < n_workers; w++) {
+      pthread_join(ths[w], NULL);
+      void* moved = SKIP_gc_worker_transfer(args[w].detached, args[w].root);
+      bench_sink_ptr = moved;
+      SKIP_gc_worker_release(args[w].detached);
+    }
+    if ((it & 7) == 7) SKIP_gc_collect();
+  }
+  uint64_t t1 = bench_now_ns();
+
+  double ms = bench_elapsed_ms(t0, t1);
+  bench_emit_metric("time_ms", ms, "ms", "lower", 5.0);
+  bench_emit_metric("ms_per_batch", ms / (double)batches, "ms/op", "lower",
+                    5.0);
+  bench_emit_metric("peak_rss_mb", bench_peak_rss_mb(), "MB", "lower", 5.0);
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "Usage: %s <bench_name> [--quick]\n", argv[0]);
@@ -657,10 +762,14 @@ int main(int argc, char** argv) {
   const char* name = argv[1];
   int quick = (argc >= 3 && strcmp(argv[2], "--quick") == 0);
 
-  if (strcmp(name, "major-parallel-dag") == 0) {
+  if (strcmp(name, "major-parallel-dag") == 0 ||
+      strcmp(name, "major-parallel-pool-4t") == 0) {
     setenv("SK_GC_THREADS", "4", 0);
-  } else if (strcmp(name, "major-parallel-8t") == 0) {
+  } else if (strcmp(name, "major-parallel-8t") == 0 ||
+             strcmp(name, "major-parallel-pool-8t") == 0) {
     setenv("SK_GC_THREADS", "8", 0);
+  } else if (strcmp(name, "major-parallel-pool-12t") == 0) {
+    setenv("SK_GC_THREADS", "12", 0);
   } else if (strcmp(name, "major-serial-tree") == 0 ||
              strcmp(name, "major-serial-dag") == 0 ||
              strcmp(name, "major-ptr-arrays") == 0) {
@@ -683,6 +792,10 @@ int main(int argc, char** argv) {
     bench_major_parallel(quick, 10, 800000u);
   } else if (strcmp(name, "major-parallel-8t") == 0) {
     bench_major_parallel(quick, 30, 800000u);
+  } else if (strcmp(name, "major-parallel-pool-4t") == 0 ||
+             strcmp(name, "major-parallel-pool-8t") == 0 ||
+             strcmp(name, "major-parallel-pool-12t") == 0) {
+    bench_major_parallel_pool(quick);
   } else if (strcmp(name, "write-barrier-old") == 0) {
     bench_write_barrier_old(quick);
   } else if (strcmp(name, "gc-region-enter-exit") == 0) {
@@ -701,6 +814,8 @@ int main(int argc, char** argv) {
     bench_calloc_large(quick);
   } else if (strcmp(name, "worker-transfer") == 0) {
     bench_worker_transfer(quick);
+  } else if (strcmp(name, "block-pool-worker-batches") == 0) {
+    bench_block_pool_worker_batches(quick);
   } else {
     fprintf(stderr, "Unknown runtime-gc benchmark: %s\n", name);
     return 1;
