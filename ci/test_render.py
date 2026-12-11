@@ -203,6 +203,7 @@ def test_circleci_render_parity() -> None:
     assert jobs["all-checks"] == {"type": "no-op"}
     assert jobs["fast-checks"]["resource_class"] == "medium.gen2"
     assert jobs["fast-checks"]["environment"] == {"SKIP_CAPACITY": "3G"}
+    assert jobs["check-ts"]["resource_class"] == "large.gen2"
     assert jobs["compiler"]["resource_class"] == "xlarge.gen2"
     assert jobs["compiler"]["environment"] == {"SKIP_CAPACITY": "12G"}
     assert (

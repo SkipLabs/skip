@@ -327,7 +327,7 @@ JOBS = {
     "check-ts": {
         "label": ":typescript: check-ts",
         "image": "skiplabs/skip:latest",
-        "size": "medium",
+        "size": "large",
         "submodules": True,
         "caches": ["npm"],
         "timeout_minutes": 30,
