@@ -867,7 +867,7 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         log_age_s=$(perl -e 'my $m=(stat($ARGV[0]))[9]; print(defined($m) ? (time - $m) : "null")' "$LOG_FILE" 2>/dev/null || echo "null")
         [[ "$log_age_s" =~ ^-?[0-9]+$ ]] && [ "$log_age_s" -lt 0 ] && log_age_s=0
         [[ "$log_age_s" =~ ^[0-9]+$ ]] || log_age_s="null"
-        logj=$(tail -n 80 "$LOG_FILE" 2>/dev/null \
+        logj=$(tail -n 500 "$LOG_FILE" 2>/dev/null \
             | perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\e\][^\a\e]*(?:\a|\e\\)//g; s/^.*\r//; s/\t/  /g; s/[\x00-\x08\x0b-\x1f\x7f]//g' \
             | jq -R . | jq -s .)
     fi
@@ -983,6 +983,8 @@ UI_ROW_COUNT=0
 UI_MSG=""
 UI_HELP=0
 UI_LOG_FULL=0
+UI_LOG_SCROLL=0
+UI_LOG_TOTAL=0
 UI_DETAIL=0
 UI_RESIZED=0
 UI_KEY=""
@@ -1139,7 +1141,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    f            Retry selected red-CI PR in background (stop bot first)"
             "    P            Process selected PR once in background (stop bot first)"
             "  Session:"
-            "    L            Toggle full-screen LOG view"
+            "    L            Toggle scrollable full-screen LOG view (j/k/b/f/g/G)"
             "    !            Reload TUI with latest version from origin/${BASE_BRANCH}"
             "    d            Detach UI (leave bot running in background)"
             "    q            Quit UI (stops bot if started from this UI)"
@@ -1156,23 +1158,38 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             frame+=("│ $(tui_fit "$line" "$cw") │")
         done
     elif [ "$UI_LOG_FULL" = "1" ]; then
-        local log_age log_hdr=" LOG (press L or Esc to close) "
+        local log_age log_hdr
         log_age=$(jq -r '.log_age_s // ""' <<<"$d")
-        if [[ "$log_age" =~ ^[0-9]+$ ]]; then
-            log_hdr=" LOG (last: $(tui_fmt_dur "$log_age") ago · press L or Esc to close) "
-        fi
         local extra=0
         [ -n "$UI_MSG" ] && extra=1
         local logroom=$((H - 2 - ${#frame[@]} - 1 - extra))
         [ "$logroom" -lt 0 ] && logroom=0
-        frame+=("$(tui_hline '├' "$log_hdr" '┤' "$W")")
-        local -a logrows=()
-        if [ "$logroom" -gt 0 ]; then
-            while IFS= read -r line; do logrows+=("$line"); done < <(jq -r '(.log // [])[]' <<<"$d" | tail -n "$logroom")
+        local -a all_logrows=()
+        while IFS= read -r line; do all_logrows+=("$line"); done < <(jq -r '(.log // [])[]' <<<"$d")
+        UI_LOG_TOTAL=${#all_logrows[@]}
+        local max_scroll=$((UI_LOG_TOTAL - logroom))
+        [ "$max_scroll" -lt 0 ] && max_scroll=0
+        [ "$UI_LOG_SCROLL" -gt "$max_scroll" ] && UI_LOG_SCROLL=$max_scroll
+        [ "$UI_LOG_SCROLL" -lt 0 ] && UI_LOG_SCROLL=0
+        local scroll_str="tail"
+        [ "$UI_LOG_SCROLL" -gt 0 ] && scroll_str="-${UI_LOG_SCROLL} lines"
+        if [[ "$log_age" =~ ^[0-9]+$ ]]; then
+            log_hdr=" LOG (last: $(tui_fmt_dur "$log_age") ago · ${scroll_str} · j/k/g/G · L/Esc:close) "
+        else
+            log_hdr=" LOG (${scroll_str} · j/k/g/G · L/Esc:close) "
         fi
-        for line in ${logrows[@]+"${logrows[@]}"}; do
-            frame+=("│ ${C_DIM}$(tui_fit "$line" "$cw")${C_RESET} │")
-        done
+        frame+=("$(tui_hline '├' "$log_hdr" '┤' "$W")")
+        if [ "$logroom" -gt 0 ] && [ "$UI_LOG_TOTAL" -gt 0 ]; then
+            local s_idx=$((UI_LOG_TOTAL - logroom - UI_LOG_SCROLL))
+            [ "$s_idx" -lt 0 ] && s_idx=0
+            local e_idx=$((s_idx + logroom))
+            [ "$e_idx" -gt "$UI_LOG_TOTAL" ] && e_idx=$UI_LOG_TOTAL
+            local li=$s_idx
+            while [ "$li" -lt "$e_idx" ]; do
+                frame+=("│ ${C_DIM}$(tui_fit "${all_logrows[$li]}" "$cw")${C_RESET} │")
+                li=$((li + 1))
+            done
+        fi
     elif [ "$UI_DETAIL" = "1" ] && [ -n "$UI_SEL_PR" ]; then
         frame+=("$(tui_hline '├' " PR #$UI_SEL_PR DETAIL (press i, Enter, or Esc to close) " '┤' "$W")")
         local dj
@@ -1469,6 +1486,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             ;;
         L)
             UI_LOG_FULL=$((1 - UI_LOG_FULL))
+            UI_LOG_SCROLL=0
             UI_HELP=0
             UI_DETAIL=0
             return 3
@@ -1481,6 +1499,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_DETAIL=$((1 - UI_DETAIL))
             UI_HELP=0
             UI_LOG_FULL=0
+            UI_LOG_SCROLL=0
             return 3
             ;;
         ESC)
@@ -1490,6 +1509,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             fi
             if [ "$UI_LOG_FULL" = "1" ]; then
                 UI_LOG_FULL=0
+                UI_LOG_SCROLL=0
                 return 3
             fi
             if [ "$UI_DETAIL" = "1" ]; then
@@ -1499,14 +1519,51 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             return 3
             ;;
         j | DOWN)
+            if [ "$UI_LOG_FULL" = "1" ]; then
+                [ "$UI_LOG_SCROLL" -gt 0 ] && UI_LOG_SCROLL=$((UI_LOG_SCROLL - 1))
+                return 3
+            fi
             if [ "$UI_ROW_COUNT" -gt 0 ] && [ "$UI_SEL_IDX" -lt $((UI_ROW_COUNT - 1)) ]; then
                 UI_SEL_IDX=$((UI_SEL_IDX + 1))
             fi
             return 3
             ;;
         k | UP)
+            if [ "$UI_LOG_FULL" = "1" ]; then
+                UI_LOG_SCROLL=$((UI_LOG_SCROLL + 1))
+                return 3
+            fi
             if [ "$UI_SEL_IDX" -gt 0 ]; then
                 UI_SEL_IDX=$((UI_SEL_IDX - 1))
+            fi
+            return 3
+            ;;
+        b | '[')
+            if [ "$UI_LOG_FULL" = "1" ]; then
+                UI_LOG_SCROLL=$((UI_LOG_SCROLL + 15))
+                return 3
+            fi
+            return 3
+            ;;
+        ']')
+            if [ "$UI_LOG_FULL" = "1" ]; then
+                UI_LOG_SCROLL=$((UI_LOG_SCROLL - 15))
+                [ "$UI_LOG_SCROLL" -lt 0 ] && UI_LOG_SCROLL=0
+                return 3
+            fi
+            return 3
+            ;;
+        g)
+            if [ "$UI_LOG_FULL" = "1" ]; then
+                UI_LOG_SCROLL=99999
+                return 3
+            fi
+            return 3
+            ;;
+        G)
+            if [ "$UI_LOG_FULL" = "1" ]; then
+                UI_LOG_SCROLL=0
+                return 3
             fi
             return 3
             ;;
@@ -1599,6 +1656,11 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             return 0
             ;;
         f)
+            if [ "$UI_LOG_FULL" = "1" ]; then
+                UI_LOG_SCROLL=$((UI_LOG_SCROLL - 15))
+                [ "$UI_LOG_SCROLL" -lt 0 ] && UI_LOG_SCROLL=0
+                return 3
+            fi
             if [ -z "$UI_SEL_PR" ]; then
                 UI_MSG="No PR selected"
                 return 3
@@ -3786,9 +3848,15 @@ EOF
     td_rc=0; tui_dispatch_key "L" || td_rc=$?
     check "tui_dispatch_key L: toggles full-screen LOG (rc=3)" "1/3" "$UI_LOG_FULL/$td_rc"
     local td_log_out
-    td_log_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":["line-a","line-b"],"log_age_s":12}' 5 </dev/null)
-    check "tui_draw: full-screen LOG shows freshness and hides QUEUE" "1/0/1" \
-        "$(grep -c 'LOG (last: 12s ago' <<<"$td_log_out")/$(grep -c 'QUEUE (' <<<"$td_log_out")/$(grep -c 'line-b' <<<"$td_log_out")"
+    td_log_out=$(COLUMNS=100 LINES=10 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":["line-1","line-2","line-3","line-4","line-5","line-6","line-7","line-8","line-9","line-10"],"log_age_s":12}' 5 </dev/null)
+    check "tui_draw: full-screen LOG shows freshness and tail, hides QUEUE" "1/0/1" \
+        "$(grep -c 'LOG (last: 12s ago' <<<"$td_log_out")/$(grep -c 'QUEUE (' <<<"$td_log_out")/$(grep -c 'line-10' <<<"$td_log_out")"
+    td_rc=0; tui_dispatch_key "g" || td_rc=$?
+    td_log_out=$(COLUMNS=100 LINES=10 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":["line-1","line-2","line-3","line-4","line-5","line-6","line-7","line-8","line-9","line-10"],"log_age_s":12}' 5 </dev/null)
+    check "tui_draw: scrolling to top (g) shows oldest line-1 and hides line-10" "1/0" \
+        "$(grep -c 'line-1 ' <<<"$td_log_out")/$(grep -c 'line-10' <<<"$td_log_out")"
+    td_rc=0; tui_dispatch_key "G" || td_rc=$?
+    check "tui_dispatch_key G: jumps back to tail (UI_LOG_SCROLL=0)" "0/3" "$UI_LOG_SCROLL/$td_rc"
     td_rc=0; tui_dispatch_key "ESC" || td_rc=$?
     check "tui_dispatch_key ESC: closes full-screen LOG (rc=3)" "0/3" "$UI_LOG_FULL/$td_rc"
     UI_SEL_PR="12"
