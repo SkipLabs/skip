@@ -1223,8 +1223,13 @@ mutable class FunEmitter(
     if (this.optLevel == 0 || this.debugInfo || this.f.blocks.isEmpty()) {
       return void
     };
-    hasTypeSwitch = this.f.blocks.any(b -> b.terminator is IR.TypeSwitch _);
-    if (!hasTypeSwitch) return void;
+    hasMultiArmTypeSwitch = this.f.blocks.any(b ->
+      b.terminator match {
+      | IR.TypeSwitch(_, _, _, targets) -> targets.size() > 2
+      | _ -> false
+      }
+    );
+    if (!hasMultiArmTypeSwitch) return void;
     byId = mutable UnorderedMap<Int, IR.Block>[];
     predBlocks = mutable UnorderedMap<Int, mutable UnorderedSet<Int>>[];
     irTypes = mutable UnorderedMap<Int, IR.Ty>[];
@@ -1240,6 +1245,16 @@ mutable class FunEmitter(
       for (instr in b.instrs) {
         instr match {
         | IR.NewObject(r, _, _, true) -> localObjs.insert(r.id)
+        | IR.GcCollect(_, _, stackObjects, _, _) ->
+          // ReactiveVerify.usedValues(GcCollect) omits stackObjects; record
+          // them so a stack box scanned outside an arm chain is never treated
+          // as arm-private.
+          for (so in stackObjects) {
+            useBlocks
+              .getOrAdd(so.id, () -> mutable UnorderedSet[])
+              .insert(b.id.id);
+            nonFieldUseValues.insert(so.id)
+          }
         | _ -> void
         };
         for ((v, ty) in ReactiveGC.definitions(instr)) {
