@@ -315,8 +315,9 @@ JOBS = {
     "fast-checks": {
         "label": ":lint-roller: fast-checks",
         "image": "skiplabs/skip:latest",
-        "size": "small",
+        "size": "medium",
         "submodules": False,
+        "env": {"SKIP_CAPACITY": "3G"},
         "timeout_minutes": 15,
         "steps": [
             {"name": "Check code is formatted", "command": "make check-fmt"},
@@ -326,7 +327,7 @@ JOBS = {
     "check-ts": {
         "label": ":typescript: check-ts",
         "image": "skiplabs/skip:latest",
-        "size": "medium",
+        "size": "large",
         "submodules": True,
         "caches": ["npm"],
         "timeout_minutes": 30,
@@ -419,13 +420,14 @@ JOBS = {
     "skdb": {
         "label": ":database: skdb",
         "image": "skiplabs/skdb-base:latest",
-        # xlarge (16 vCPU) rather than large (8): the SQL and diff suites scale
-        # with core count.
+        # xlarge.gen2 (8 vCPU / 16 GB) rather than large.gen2 (4 vCPU / 8 GB):
+        # the SQL and diff suites scale with core count.
         "size": "xlarge",
         "submodules": True,
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
         },
         "candidate_toolchain": True,
         "caches": ["skdb-bin"],
@@ -443,7 +445,10 @@ JOBS = {
     "skdb-wasm": {
         "label": ":globe_with_meridians: skdb-wasm",
         "image": "skiplabs/skdb-base:latest",
-        # xlarge (16 vCPU) so playwright runs 8 workers instead of 4.
+        # xlarge.gen2 (8 vCPU / 16 GB) so playwright runs 8 workers instead of 4.
+        # Keeps sql/Makefile's default SKARGO_JOBS=4 because `make test-wasm`
+        # runs wasm32 and native skargo builds concurrently (`make -j4`) alongside
+        # the Java server build.
         "size": "xlarge",
         "submodules": True,
         "env": {
@@ -566,8 +571,9 @@ PACKAGE_MODES = {
     "build": {
         "job": "skip-package-build",
         "image": "skiplabs/skiplang:latest",
-        "size": "medium-legacy",
+        "size": "medium",
         "submodules": True,
+        "env": {"SKIP_CAPACITY": "3G"},
         "candidate_toolchain": True,
         "timeout_minutes": 20,
         "label_template": ":package: {name} (build)",
@@ -578,8 +584,9 @@ PACKAGE_MODES = {
     "tests": {
         "job": "skip-package-tests",
         "image": "skiplabs/skiplang:latest",
-        "size": "medium-legacy",
+        "size": "medium",
         "submodules": True,
+        "env": {"SKIP_CAPACITY": "3G"},
         "candidate_toolchain": True,
         "supports_candidate_compiler": True,
         "supports_test_jobs": True,
@@ -606,10 +613,12 @@ PACKAGE_MODES = {
         "candidate_compiler_flag": " --candidate-compiler",
         # skargo's integration tests compile sample packages with the
         # candidate compiler and sit on the critical path behind `compiler`
-        # (#1955). Match compiler-tests' 12 workers on xlarge (16 vCPU).
+        # (#1955). Match compiler-tests' 12 workers on xlarge.gen2
+        # (8 vCPU / 16 GB).
         "overrides": {
             "skiplang/skargo": {
                 "size": "xlarge",
+                "env": {"SKIP_CAPACITY": "12G"},
                 "test_jobs": 12,
                 "candidate_compiler": True,
                 "timeout_minutes": 30,

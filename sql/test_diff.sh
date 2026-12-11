@@ -98,7 +98,7 @@ export -f run_diff pass fail
 MAXIMUM_RESIDENT_SET_SIZE_MB=700
 LIMITING=(--memsuspend "${MAXIMUM_RESIDENT_SET_SIZE_MB}M" --memfree "${MAXIMUM_RESIDENT_SET_SIZE_MB}M")
 if ${CIRCLECI:-false}; then
-    # Scale with the runner's cores (the skdb job runs on xlarge.gen2 = 16).
+    # Scale with the runner's cores (the skdb job runs on xlarge.gen2 = 8 vCPU).
     LIMITING+=(--jobs "$(nproc)")
 fi
 

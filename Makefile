@@ -117,18 +117,7 @@ check-tscert:
 
 .PHONY: check-sh
 check-sh:
-	find . -name node_modules -not -prune -or \
-	       -name libbacktrace -not -prune -or \
-		   -name tnt-tpch -not -prune -or \
-		   -name "*.sh" | xargs shellcheck --exclude SC2181 --exclude SC2002
-	bin/merge-bot.sh --selftest
-	bin/ci_sync_repos.sh --selftest
-	python3 ci/test_render.py
-	python3 bin/ci_benchmarks.py selftest
-	python3 benchmarks/run.py list >/dev/null
-	python3 benchmarks/test_harness.py
-	.circleci/test_generate_config.sh
-	.buildkite/test_generate_pipeline.sh
+	bin/check-sh.sh
 
 .PHONY: clean
 clean:
@@ -161,9 +150,11 @@ fmt-py: # Keep in sync with bin/git_hooks/check_format.sh
 .PHONY: fmt
 fmt: fmt-sk fmt-c fmt-js fmt-py # Keep in sync with bin/git_hooks/check_format.sh
 
+FMT_PARALLEL=$(if $(filter -j% --jobserver-%,$(MAKEFLAGS)),,-j2)
+
 .PHONY: check-fmt
 check-fmt:
-	${MAKE} fmt
+	${MAKE} $(FMT_PARALLEL) fmt
 	if ! git diff --quiet --exit-code; then echo "make fmt changed some files:"; git status --porcelain; exit 1; fi
 
 # regenerate api docs served by docs-run from ts sources

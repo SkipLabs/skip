@@ -1,0 +1,145 @@
+#!/bin/bash
+#
+# check-sh.sh — run the independent read-only shell/CI verification checks in
+# parallel with per-check log capture and deterministic output ordering.
+# Called by `make check-sh` (and CI's `fast-checks` job).
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
+REPO="$SCRIPT_DIR/.."
+cd "$REPO"
+
+detect_jobs() {
+  local cpus=""
+  if command -v nproc >/dev/null 2>&1; then
+    cpus=$(nproc)
+  elif command -v sysctl >/dev/null 2>&1; then
+    cpus=$(sysctl -n hw.ncpu 2>/dev/null || true)
+  fi
+  case "$cpus" in
+    '' | *[!0-9]* | 0) cpus=2 ;;
+  esac
+  if [ "$cpus" -gt 9 ]; then
+    cpus=9
+  fi
+  echo "$cpus"
+}
+
+MAX_JOBS="${CHECK_SH_JOBS:-$(detect_jobs)}"
+case "$MAX_JOBS" in
+  '' | *[!0-9]* | 0)
+    echo "check-sh.sh: invalid CHECK_SH_JOBS='$MAX_JOBS'" >&2
+    exit 2
+    ;;
+esac
+
+run_shellcheck() {
+  find . \( -name node_modules -o -name libbacktrace -o -name tnt-tpch \) -prune -o \
+    -name "*.sh" -print0 | xargs -0 shellcheck --exclude SC2181 --exclude SC2002
+}
+
+run_merge_bot_selftest() {
+  bin/merge-bot.sh --selftest
+}
+
+run_ci_sync_repos_selftest() {
+  bin/ci_sync_repos.sh --selftest
+}
+
+run_ci_test_render() {
+  PYTHONDONTWRITEBYTECODE=1 python3 ci/test_render.py
+}
+
+run_ci_benchmarks_selftest() {
+  PYTHONDONTWRITEBYTECODE=1 python3 bin/ci_benchmarks.py selftest
+}
+
+run_benchmarks_list() {
+  PYTHONDONTWRITEBYTECODE=1 python3 benchmarks/run.py list >/dev/null
+}
+
+run_benchmarks_test_harness() {
+  PYTHONDONTWRITEBYTECODE=1 python3 benchmarks/test_harness.py
+}
+
+run_circleci_test_generate() {
+  .circleci/test_generate_config.sh
+}
+
+run_buildkite_test_generate() {
+  .buildkite/test_generate_pipeline.sh
+}
+
+# Ordered longest-first (LPT) so slower selftests start immediately and overlap
+# with shorter checks on 2-core runners (medium.gen2). All checks are read-only
+# on the repository and isolate temporary files in their own temp directories.
+CHECK_NAMES=(
+  "ci_sync_repos --selftest"
+  "merge-bot --selftest"
+  ".buildkite/test_generate_pipeline.sh"
+  ".circleci/test_generate_config.sh"
+  "shellcheck"
+  "ci/test_render.py"
+  "benchmarks/test_harness.py"
+  "bin/ci_benchmarks.py selftest"
+  "benchmarks/run.py list"
+)
+CHECK_FUNCS=(
+  run_ci_sync_repos_selftest
+  run_merge_bot_selftest
+  run_buildkite_test_generate
+  run_circleci_test_generate
+  run_shellcheck
+  run_ci_test_render
+  run_benchmarks_test_harness
+  run_ci_benchmarks_selftest
+  run_benchmarks_list
+)
+
+logdir=$(mktemp -d)
+trap 'rm -rf "$logdir"' EXIT
+
+pids=()
+active=()
+
+wait_for_slot() {
+  while [ "${#active[@]}" -ge "$MAX_JOBS" ]; do
+    local next=() p
+    for p in "${active[@]}"; do
+      if kill -0 "$p" 2>/dev/null; then
+        next+=("$p")
+      fi
+    done
+    active=("${next[@]+"${next[@]}"}")
+    if [ "${#active[@]}" -ge "$MAX_JOBS" ]; then
+      sleep 0.1
+    fi
+  done
+}
+
+for i in "${!CHECK_FUNCS[@]}"; do
+  wait_for_slot
+  "${CHECK_FUNCS[$i]}" >"$logdir/$i.log" 2>&1 &
+  pid=$!
+  pids+=("$pid")
+  active+=("$pid")
+done
+
+failed=()
+for i in "${!CHECK_FUNCS[@]}"; do
+  rc=0
+  wait "${pids[$i]}" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "=== check-sh: ${CHECK_NAMES[$i]} (ok) ==="
+  else
+    echo "=== check-sh: ${CHECK_NAMES[$i]} (FAILED, exit $rc) ==="
+    failed+=("${CHECK_NAMES[$i]}")
+  fi
+  cat "$logdir/$i.log"
+done
+
+if [ "${#failed[@]}" -gt 0 ]; then
+  echo "check-sh.sh: failed checks: ${failed[*]}" >&2
+  exit 1
+fi

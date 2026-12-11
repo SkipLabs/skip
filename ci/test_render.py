@@ -201,17 +201,29 @@ def test_circleci_render_parity() -> None:
 
     jobs = doc["jobs"]
     assert jobs["all-checks"] == {"type": "no-op"}
+    assert jobs["fast-checks"]["resource_class"] == "medium.gen2"
+    assert jobs["fast-checks"]["environment"] == {"SKIP_CAPACITY": "3G"}
+    assert jobs["check-ts"]["resource_class"] == "large.gen2"
+    assert jobs["skdb"]["environment"]["SKARGO_JOBS"] == "8"
     assert jobs["compiler"]["resource_class"] == "xlarge.gen2"
     assert jobs["compiler"]["environment"] == {"SKIP_CAPACITY": "12G"}
     assert (
         jobs["backend-regressions"]["parallelism"] == "<< parameters.shards >>"
     )
     assert jobs["backend-regressions"]["parameters"]["shards"]["default"] == 2
-    assert jobs["skip-package-build"]["resource_class"] == "medium"
+    assert jobs["skip-package-build"]["resource_class"] == "medium.gen2"
+    assert jobs["skip-package-build"]["environment"] == {"SKIP_CAPACITY": "3G"}
     assert (
         jobs["skip-package-tests"]["parameters"]["resource_class"]["default"]
-        == "medium"
+        == "medium.gen2"
     )
+    assert jobs["skip-package-tests"]["environment"] == {
+        "SKIP_CAPACITY": "<< parameters.env_skip_capacity >>"
+    }
+    assert jobs["skip-package-tests"]["parameters"]["env_skip_capacity"] == {
+        "type": "string",
+        "default": "3G",
+    }
     # Sidecars on skipruntime & skipruntime-bun
     for rt_job in ("skipruntime", "skipruntime-bun"):
         imgs = [d["image"] for d in jobs[rt_job]["docker"]]
@@ -240,17 +252,19 @@ def test_circleci_render_parity() -> None:
         assert "compiler" in by_name[cand_job]["requires"]
     # native-addon-unreleased builds its own toolchain in Docker -> no requires
     assert by_name["native-addon-unreleased"] == {}
-    # skargo uses candidate_compiler + xlarge.gen2 + 12 test_jobs
+    # skargo uses candidate_compiler + xlarge.gen2 + 12 test_jobs + 12G capacity
     tpl, skargo_cfg = by_name["skargo"]
     assert tpl == "skip-package-tests"
     assert skargo_cfg["candidate_compiler"] is True
     assert skargo_cfg["resource_class"] == "xlarge.gen2"
     assert skargo_cfg["test_jobs"] == 12
+    assert skargo_cfg["env_skip_capacity"] == "12G"
     assert skargo_cfg["requires"] == ["compiler"]
-    # Regular package uses candidate_toolchain
+    # Regular package uses candidate_toolchain and inherits 3G default capacity
     tpl, semver_cfg = by_name["semver"]
     assert tpl == "skip-package-tests"
     assert semver_cfg["candidate_toolchain"] is True
+    assert "env_skip_capacity" not in semver_cfg
     assert semver_cfg["requires"] == ["compiler"]
     tpl, cli_cfg = by_name["cli"]
     assert tpl == "skip-package-build"
@@ -491,6 +505,11 @@ def test_buildkite_render_all_features() -> None:
             ".buildkite-artifacts/docker-meta"
             in by_key["docker-publish-merge"]["command"]
         )
+        # Package jobs carry gen2 SKIP_CAPACITY without capping skargo's xlarge
+        assert by_key["semver"]["env"] == {"SKIP_CAPACITY": "3G"}
+        assert by_key["cli"]["env"] == {"SKIP_CAPACITY": "3G"}
+        assert by_key["skargo"]["env"] == {"SKIP_CAPACITY": "12G"}
+        assert by_key["fast-checks"]["env"] == {"SKIP_CAPACITY": "3G"}
     finally:
         os.environ.clear()
         os.environ.update(env_backup)
@@ -985,10 +1004,94 @@ def test_buildkite_pre_submodule_cmd() -> None:
         os.environ.update(env_backup)
 
 
+def test_package_mode_env_and_overrides() -> None:
+    """Package mode templates forward env and allow per-package overrides."""
+    synthetic = {
+        "PIPELINE": {
+            "default_image": "acme/runner:1",
+            "all_checks": {"key": "gate", "size": "med"},
+        },
+        "SIZES": {
+            "med": {"circleci": "medium.gen2", "buildkite_rc_env": "BK_MED"},
+            "xl": {"circleci": "xlarge.gen2", "buildkite_rc_env": "BK_XL"},
+        },
+        "JOBS": {},
+        "PACKAGE_MODES": {
+            "build": {
+                "job": "pkg-build",
+                "image": "acme/runner:1",
+                "size": "med",
+                "env": {"HEAP_LIMIT": "3G"},
+                "timeout_minutes": 10,
+                "circleci_step_name": "Build << parameters.dir >>",
+                "circleci_command": "build '<< parameters.dir >>'",
+                "buildkite_command": "build {dir_q}",
+            },
+            "tests": {
+                "job": "pkg-tests",
+                "image": "acme/runner:1",
+                "size": "med",
+                "env": {"HEAP_LIMIT": "3G", "STATIC_VAR": "on"},
+                "timeout_minutes": 10,
+                "circleci_step_name": "Test << parameters.dir >>",
+                "circleci_command": "test '<< parameters.dir >>'",
+                "buildkite_command": "test {dir_q}",
+                "overrides": {
+                    "pkgs/heavy": {
+                        "size": "xl",
+                        "env": {"HEAP_LIMIT": "12G"},
+                    }
+                },
+            },
+        },
+    }
+    sel = render.parse_selection(
+        "CANDIDATE=false\n"
+        "PKG pkgs/light light tests\n"
+        "PKG pkgs/heavy heavy tests\n"
+        "PKG pkgs/lib lib build\n"
+    )
+    cc_yaml = render.render_circleci(synthetic, sel, REPO_ROOT)
+    if yaml is not None:
+        doc = _parse_yaml(cc_yaml, "pkg env circleci")
+        assert doc["jobs"]["pkg-build"]["environment"] == {"HEAP_LIMIT": "3G"}
+        assert "env_heap_limit" not in doc["jobs"]["pkg-build"]["parameters"]
+        assert doc["jobs"]["pkg-tests"]["environment"] == {
+            "HEAP_LIMIT": "<< parameters.env_heap_limit >>",
+            "STATIC_VAR": "on",
+        }
+        assert doc["jobs"]["pkg-tests"]["parameters"]["env_heap_limit"] == {
+            "type": "string",
+            "default": "3G",
+        }
+        wf = {
+            next(iter(item.values()))["name"]: next(iter(item.values()))
+            for item in doc["workflows"]["ci"]["jobs"]
+            if isinstance(item, dict) and "gate" not in item
+        }
+        assert "env_heap_limit" not in wf["light"]
+        assert wf["heavy"]["env_heap_limit"] == "12G"
+        assert wf["heavy"]["resource_class"] == "xlarge.gen2"
+
+    bk_light = render._bk_pkg_step(
+        "pkgs/light", "light", "tests", synthetic, False, ""
+    )
+    bk_heavy = render._bk_pkg_step(
+        "pkgs/heavy", "heavy", "tests", synthetic, False, ""
+    )
+    bk_lib = render._bk_pkg_step(
+        "pkgs/lib", "lib", "build", synthetic, False, ""
+    )
+    assert bk_light["env"] == {"HEAP_LIMIT": "3G", "STATIC_VAR": "on"}
+    assert bk_heavy["env"] == {"HEAP_LIMIT": "12G", "STATIC_VAR": "on"}
+    assert bk_lib["env"] == {"HEAP_LIMIT": "3G"}
+
+
 def main() -> int:
     tests = [
         test_render_is_repo_agnostic,
         test_render_synthetic_non_skip_spec,
+        test_package_mode_env_and_overrides,
         test_buildkite_main_push_guards_and_ordering,
         test_circleci_shards_and_candidate_params_compose,
         test_circleci_pkg_override_preserves_candidate_toolchain,

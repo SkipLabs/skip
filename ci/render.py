@@ -337,6 +337,10 @@ def _circleci_cache_steps(
     return list(caches[cache].get(phase, []))
 
 
+def _pkg_env_param_name(env_key: str) -> str:
+    return "env_" + re.sub(r"[^a-z0-9_]", "_", env_key.lower())
+
+
 def _circleci_package_template_def(
     tpl: dict[str, Any], spec: dict[str, Any]
 ) -> dict[str, Any]:
@@ -369,6 +373,29 @@ def _circleci_package_template_def(
         job_param["type"] = "integer"
         job_param["default"] = tpl.get("default_test_jobs", 2)
         params["test_jobs"] = job_param
+
+    base_env: dict[str, str] = {
+        k: str(v) for k, v in tpl.get("env", {}).items()
+    }
+    overridden_env_keys = sorted(
+        {
+            k
+            for ovr in tpl.get("overrides", {}).values()
+            for k in ovr.get("env", {})
+        }
+    )
+    env_out: dict[str, str] = dict(base_env)
+    for k in overridden_env_keys:
+        pname = _pkg_env_param_name(k)
+        if pname in params:
+            raise ValueError(
+                f"Package template env parameter collision: {pname!r} for {k!r}"
+            )
+        params[pname] = {
+            "type": "string",
+            "default": base_env.get(k, ""),
+        }
+        env_out[k] = f"<< parameters.{pname} >>"
 
     steps: list[Any] = []
     if tpl.get("submodules"):
@@ -403,12 +430,15 @@ def _circleci_package_template_def(
     if tpl.get("test_results"):
         steps.append({"store_test_results": {"path": test_results_dir}})
 
-    return {
+    out: dict[str, Any] = {
         "docker": [{"image": tpl["image"]}],
         "resource_class": resource_class,
-        "parameters": params,
-        "steps": steps,
     }
+    if env_out:
+        out["environment"] = env_out
+    out["parameters"] = params
+    out["steps"] = steps
+    return out
 
 
 def _circleci_job_def(
@@ -576,6 +606,8 @@ def render_circleci(
             entry["resource_class"] = sizes[override["size"]]["circleci"]
         if "test_jobs" in override:
             entry["test_jobs"] = override["test_jobs"]
+        for k, v in sorted(override.get("env", {}).items()):
+            entry[_pkg_env_param_name(k)] = str(v)
         if (use_cc or use_cand) and producer:
             entry["requires"] = [producer]
         wf_jobs.append({tpl["job"]: entry})
@@ -1017,6 +1049,11 @@ def _bk_pkg_step(
         step["depends_on"] = [producer]
 
     step["timeout_in_minutes"] = timeout
+    env_map: dict[str, str] = {k: str(v) for k, v in tpl.get("env", {}).items()}
+    for k, v in override.get("env", {}).items():
+        env_map[k] = str(v)
+    if env_map:
+        step["env"] = env_map
     step["agents"] = _bk_k8s_agents(sizes[size].get("buildkite_rc_env"))
     step["image"] = _bk_image(tpl["image"], image_prefix)
     step["retry"] = _bk_retry()
