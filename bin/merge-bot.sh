@@ -729,6 +729,20 @@ JQ_DASH="$JQ_DEFS"'
                else "rebase" end)
     }
 ] | sort_by((.bucket as $b | {"rebase": 0, "wait-merge": 1, "ci-running": 2, "stacked": 3, "ignored-red": 4}[$b]), .est, .number)'
+
+# Input: array of open PRs with comments; args: --arg qlabel.
+# Output: open un-queued PRs whose auto-merge was disabled by merge-bot.
+# shellcheck disable=SC2016
+JQ_BOT_DISABLED="$JQ_DEFS"'
+[ .[]
+  | select((.isDraft // false | not) and (is_queued($qlabel) | not))
+  | select(([.comments[]? | select((.body // "") | test("merge-bot") and test("disabled auto-merge"))] | length) > 0)
+  | {
+      number, title,
+      mss: (.mergeStateStatus // ""),
+      ci: ci_state
+    }
+] | sort_by(.number)'
 }
 
 build_jq_programs
@@ -1022,7 +1036,23 @@ UI_LOG_SCROLL=0
 UI_LOG_TOTAL=0
 UI_DETAIL=0
 UI_HISTORY=0
+UI_SKIPPED=0
+UI_SKIPPED_JSON='[]'
+UI_SKIPPED_IDX=0
+UI_SKIPPED_PR=""
+UI_SKIPPED_COUNT=0
 UI_RESIZED=0
+
+fetch_bot_disabled_prs() { # on-demand query for open un-queued PRs whose auto-merge the bot disabled
+    resolve_repo
+    local raw
+    if ! raw=$(ghw pr list --state open --limit 100 \
+        --json number,title,isDraft,mergeStateStatus,statusCheckRollup,autoMergeRequest,labels,comments 2>>"$LOG_FILE"); then
+        UI_SKIPPED_JSON='[]'
+        return 1
+    fi
+    UI_SKIPPED_JSON=$(jq -c --arg qlabel "$QUEUE_LABEL" "$JQ_BOT_DISABLED" <<<"$raw" 2>/dev/null || echo '[]')
+}
 UI_KEY=""
 UI_STTY=""
 UI_UPDATE_BLOB=""
@@ -1174,6 +1204,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    s            Start or stop the background merge-bot daemon"
             "    p            Pause or resume daemon gracefully (finishes current PR)"
             "    l            Enqueue any PR # (enables auto-merge, or adds '${QUEUE_LABEL}' if clean)"
+            "    e            Inspect & re-enqueue PRs whose auto-merge the bot disabled"
             "    r            Refresh dashboard immediately"
             "    R            Run retry-red in background (stop bot first)"
             "    U            Run retry-red --include-unautod in background (stop bot first)"
@@ -1305,6 +1336,39 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 esac
                 printf -v hline '  %-10s  %-8s  %-6s  %-16s  %-7s  %s' "$hdt" "$htm" "#$hpr" "$hout" "$(tui_fmt_dur "$hdur")" "$hdet"
                 frame+=("│ ${hcol}$(tui_fit "$hline" "$cw")${C_RESET} │")
+            done
+        fi
+    elif [ "$UI_SKIPPED" = "1" ]; then
+        frame+=("$(tui_hline '├' ' BOT-DISABLED PRs (Enter: re-enqueue · o: open · e/Esc: close) ' '┤' "$W")")
+        local -a srows=()
+        while IFS= read -r line; do [ -n "$line" ] && srows+=("$line"); done < <(jq -r '(. // [])[] | [(.number|tostring), (.ci // ""), (.mss // ""), .title] | @tsv' <<<"$UI_SKIPPED_JSON")
+        UI_SKIPPED_COUNT=${#srows[@]}
+        if [ "$UI_SKIPPED_COUNT" -eq 0 ]; then
+            UI_SKIPPED_IDX=0
+            UI_SKIPPED_PR=""
+            frame+=("│ $(tui_fit '  (none — no open un-queued PRs were disabled by merge-bot)' "$cw") │")
+        else
+            [ "$UI_SKIPPED_IDX" -ge "$UI_SKIPPED_COUNT" ] && UI_SKIPPED_IDX=$((UI_SKIPPED_COUNT - 1))
+            [ "$UI_SKIPPED_IDX" -lt 0 ] && UI_SKIPPED_IDX=0
+            local shdr snum sci smss stitle sline scol spfx sidx=0
+            printf -v shdr '  %-6s  %-7s  %-8s  %s' "PR" "CI" "STATUS" "TITLE"
+            frame+=("│ ${C_DIM}$(tui_fit "$shdr" "$cw")${C_RESET} │")
+            for line in "${srows[@]}"; do
+                IFS=$'\t' read -r snum sci smss stitle <<<"$line"
+                scol="$C_RESET" spfx="  "
+                case "$sci" in
+                    green) scol="$C_GREEN" ;;
+                    pending) scol="$C_BLUE" ;;
+                    red) scol="$C_RED" ;;
+                esac
+                if [ "$sidx" -eq "$UI_SKIPPED_IDX" ]; then
+                    UI_SKIPPED_PR=$snum
+                    spfx="▸ "
+                    scol="${scol}${C_REV}"
+                fi
+                printf -v sline '%s%-6s  %-7s  %-8s  %s' "$spfx" "#$snum" "$sci" "$smss" "$stitle"
+                frame+=("│ ${scol}$(tui_fit "$sline" "$cw")${C_RESET} │")
+                sidx=$((sidx + 1))
             done
         fi
     else
@@ -1550,6 +1614,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_LOG_FULL=0
             UI_DETAIL=0
             UI_HISTORY=0
+            UI_SKIPPED=0
             return 3
             ;;
         H)
@@ -1558,6 +1623,24 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_LOG_FULL=0
             UI_LOG_SCROLL=0
             UI_DETAIL=0
+            UI_SKIPPED=0
+            return 3
+            ;;
+        e)
+            if [ "$UI_SKIPPED" = "1" ]; then
+                UI_SKIPPED=0
+                return 3
+            fi
+            UI_SKIPPED=1
+            UI_SKIPPED_IDX=0
+            UI_HELP=0
+            UI_LOG_FULL=0
+            UI_LOG_SCROLL=0
+            UI_DETAIL=0
+            UI_HISTORY=0
+            if ! fetch_bot_disabled_prs; then
+                UI_MSG="⚠ Failed to fetch bot-disabled PRs (see LOG)"
+            fi
             return 3
             ;;
         L)
@@ -1566,9 +1649,23 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_HELP=0
             UI_DETAIL=0
             UI_HISTORY=0
+            UI_SKIPPED=0
             return 3
             ;;
         i | ENTER)
+            if [ "$UI_SKIPPED" = "1" ] && [ "$key" = "ENTER" ]; then
+                if [ -z "$UI_SKIPPED_PR" ]; then
+                    UI_MSG="No bot-disabled PR selected"
+                    return 3
+                fi
+                if cmd_enqueue "$UI_SKIPPED_PR" >>"$LOG_FILE" 2>&1; then
+                    UI_MSG="✓ Re-enqueued PR #$UI_SKIPPED_PR"
+                    fetch_bot_disabled_prs || true
+                else
+                    UI_MSG="⚠ Failed to re-enqueue PR #$UI_SKIPPED_PR (see LOG)"
+                fi
+                return 0
+            fi
             if [ -z "$UI_SEL_PR" ]; then
                 UI_MSG="No PR selected"
                 return 3
@@ -1578,6 +1675,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_LOG_FULL=0
             UI_LOG_SCROLL=0
             UI_HISTORY=0
+            UI_SKIPPED=0
             return 3
             ;;
         ESC)
@@ -1598,11 +1696,21 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
                 UI_HISTORY=0
                 return 3
             fi
+            if [ "$UI_SKIPPED" = "1" ]; then
+                UI_SKIPPED=0
+                return 3
+            fi
             return 3
             ;;
         j | DOWN)
             if [ "$UI_LOG_FULL" = "1" ]; then
                 [ "$UI_LOG_SCROLL" -gt 0 ] && UI_LOG_SCROLL=$((UI_LOG_SCROLL - 1))
+                return 3
+            fi
+            if [ "$UI_SKIPPED" = "1" ]; then
+                if [ "$UI_SKIPPED_COUNT" -gt 0 ] && [ "$UI_SKIPPED_IDX" -lt $((UI_SKIPPED_COUNT - 1)) ]; then
+                    UI_SKIPPED_IDX=$((UI_SKIPPED_IDX + 1))
+                fi
                 return 3
             fi
             if [ "$UI_ROW_COUNT" -gt 0 ] && [ "$UI_SEL_IDX" -lt $((UI_ROW_COUNT - 1)) ]; then
@@ -1613,6 +1721,12 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
         k | UP)
             if [ "$UI_LOG_FULL" = "1" ]; then
                 UI_LOG_SCROLL=$((UI_LOG_SCROLL + 1))
+                return 3
+            fi
+            if [ "$UI_SKIPPED" = "1" ]; then
+                if [ "$UI_SKIPPED_IDX" -gt 0 ]; then
+                    UI_SKIPPED_IDX=$((UI_SKIPPED_IDX - 1))
+                fi
                 return 3
             fi
             if [ "$UI_SEL_IDX" -gt 0 ]; then
@@ -1718,14 +1832,16 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             return 0
             ;;
         o)
-            if [ -z "$UI_SEL_PR" ]; then
+            local open_pr=$UI_SEL_PR
+            [ "$UI_SKIPPED" = "1" ] && open_pr=$UI_SKIPPED_PR
+            if [ -z "$open_pr" ]; then
                 UI_MSG="No PR selected"
                 return 3
             fi
-            if ghw pr view "$UI_SEL_PR" --web >>"$LOG_FILE" 2>&1; then
-                UI_MSG="✓ Opened PR #$UI_SEL_PR in browser"
+            if ghw pr view "$open_pr" --web >>"$LOG_FILE" 2>&1; then
+                UI_MSG="✓ Opened PR #$open_pr in browser"
             else
-                UI_MSG="⚠ Failed to open PR #$UI_SEL_PR"
+                UI_MSG="⚠ Failed to open PR #$open_pr"
             fi
             return 3
             ;;
@@ -1864,7 +1980,7 @@ cmd_ui() { # [--start] [interval]
         if [ -z "$UI_KEY" ]; then
             UI_MSG=""
             if [ -n "$UI_UPDATE_BLOB" ] && [ -z "${MERGE_BOT_NO_SELF_UPDATE:-}" ] &&
-                [ "$UI_HELP" = "0" ] && [ "$UI_LOG_FULL" = "0" ] && [ "$UI_DETAIL" = "0" ] && [ "$UI_HISTORY" = "0" ]; then
+                [ "$UI_HELP" = "0" ] && [ "$UI_LOG_FULL" = "0" ] && [ "$UI_DETAIL" = "0" ] && [ "$UI_HISTORY" = "0" ] && [ "$UI_SKIPPED" = "0" ]; then
                 tui_reload_self || true
             fi
             continue
@@ -4193,6 +4309,22 @@ FAKENH
         "$h_rc/$(grep -c 'today: 4 merged, 1 failed' <<<"$td_hist_out")/$(grep -c 'RECENT MERGE HISTORY' <<<"$td_hist_out")/$(grep -c '#2116.*merged.*3m5s' <<<"$td_hist_out")"
     h_rc=0; tui_dispatch_key "ESC" || h_rc=$?
     check "tui_dispatch_key ESC: closes history overlay" "0/3" "$UI_HISTORY/$h_rc"
+    # JQ_BOT_DISABLED + UI_SKIPPED overlay
+    local fx_bd bd_out td_sk_out
+    fx_bd='[
+      {"number": 71, "title": "bot disabled me", "isDraft": false, "autoMergeRequest": null, "labels": [], "mergeStateStatus": "BEHIND", "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: build", "state": "SUCCESS"}], "comments": [{"body": "**merge-bot:** disabled auto-merge due to conflict"}]},
+      {"number": 72, "title": "still auto-merged", "isDraft": false, "autoMergeRequest": {"mergeMethod": "MERGE"}, "labels": [], "mergeStateStatus": "BEHIND", "statusCheckRollup": [], "comments": [{"body": "**merge-bot:** disabled auto-merge"}]},
+      {"number": 73, "title": "no bot comment", "isDraft": false, "autoMergeRequest": null, "labels": [], "mergeStateStatus": "CLEAN", "statusCheckRollup": [], "comments": [{"body": "looks good"}]}
+    ]'
+    bd_out=$(jq -c --arg qlabel merge-queue "$JQ_BOT_DISABLED" <<<"$fx_bd")
+    check "JQ_BOT_DISABLED: selects only open un-queued PRs with merge-bot disabled comment" "[71]" "$(jq -c '[.[].number]' <<<"$bd_out")"
+    UI_SKIPPED=1 UI_SKIPPED_JSON="$bd_out" UI_SKIPPED_IDX=0
+    td_sk_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: renders BOT-DISABLED PRs overlay" "1/1" \
+        "$(grep -c 'BOT-DISABLED PRs' <<<"$td_sk_out")/$(grep -c '▸ #71.*green.*BEHIND.*bot disabled me' <<<"$td_sk_out")"
+    h_rc=0; tui_dispatch_key "ESC" || h_rc=$?
+    check "tui_dispatch_key ESC: closes bot-disabled overlay" "0/3" "$UI_SKIPPED/$h_rc"
+    UI_SKIPPED_JSON='[]'
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
