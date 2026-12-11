@@ -18,20 +18,27 @@ snapshots or via counterbalanced interleaved A/B runs.
 # 2. Run only the benchmarks matching your current diff
 ./benchmarks/run.py run --for-diff --markdown
 
-# 3. Interleaved A/B comparison against a base ref (PR-ready Markdown table)
-./benchmarks/run.py ab --base origin/main runtime-gc/minor-evac-dag runtime-gc/major-serial-dag --markdown
+# 3. Interleaved A/B comparison against a base ref (PR-ready Markdown table with 95% CI & Mann-Whitney U)
+./benchmarks/run.py ab --base origin/main --for-diff --markdown
+./benchmarks/run.py ab --base origin/main --ab-build-stage1 compiler/skc-check-skargo --markdown
 
 # 4. Save a baseline, make edits, then compare
 ./benchmarks/run.py run --suite runtime-obstack --save /tmp/before.json
 # ... edit code ...
 ./benchmarks/run.py run --suite runtime-obstack --save /tmp/after.json
-./benchmarks/run.py compare /tmp/before.json /tmp/after.json --markdown
+./benchmarks/run.py compare /tmp/before.json /tmp/after.json --min-effect 2.0 --markdown
 
-# 5. Find benchmarks by changed file path, PR number, suite, or keyword
+# 5. Bisect a regression across commits
+./benchmarks/run.py bisect --good <good-sha> --bad HEAD runtime-gc/minor-evac-dag --metric us_per_gc --threshold 10
+
+# 6. Find benchmarks by changed file path, PR number, suite, or keyword
 ./benchmarks/run.py list --path skiplang/prelude/runtime/gc_heap.c
 ./benchmarks/run.py list --pr 2081
 ./benchmarks/run.py list --suite skstore
 ./benchmarks/run.py list --search vtable
+
+# 7. Run harness unit tests
+python3 -m unittest discover -s benchmarks/tests -v
 ```
 
 ### Useful flags
@@ -45,10 +52,22 @@ snapshots or via counterbalanced interleaved A/B runs.
 | `--skcopt <flag>` | Extra flag forwarded to `skc` (repeatable, e.g. `--skcopt=--mcpu=native`) |
 | `--toolchain <dir>` | Directory containing `skc`/`skargo`/`skfmt` (default: `stage1/bin`, `stage0/bin`, `PATH`) |
 | `--base-toolchain <dir>` | Toolchain directory for baseline A in `ab` mode (compare two compiler stages) |
+| `--ab-build-stage1` | Build & SHA-cache `stage1` toolchains (`benchmarks/.build/toolchains/<sha>`) for `ab` / `bisect` |
+| `--rusage` | Capture per-round child `rusage` counters (user/sys ms, minor/major page faults, context switches) |
+| `--perf-stat` | Capture Linux `perf stat` hardware counters (instructions, cycles, branches, misses) when `perf` is available |
+| `--build-skdb-wasm` / `--build-skipruntime` | Auto-build `sql/ts` or `skipruntime-ts` when optional JS/Wasm benchmark artifacts are missing |
 | `--markdown` | Print PR-ready GitHub-flavored Markdown tables |
 | `--threshold <pct>` | Override regression/improvement percentage threshold |
+| `--min-effect <pct>` | Minimum percent effect floor below which deltas are treated as noise (default `0.0`) |
+| `--alpha <p>` | Significance level for Mann-Whitney U and bootstrap CI when `n >= 3` (default `0.05`) |
+| `--ignore-metadata-warnings` | Suppress host/flag mismatch warnings in `compare` / `run --compare` |
 | `--fail-on-regression` | Exit with code `2` if any metric regresses past threshold |
 | `--include-heavy` | Include heavy macrobenchmarks (e.g. `compiler/skc-self-compile`) |
+
+### Statistical rigor & metadata checks
+
+- When both baseline and candidate have `>= 3` samples per metric, `compare` and `ab` compute a **two-sided Mann-Whitney U test** and a deterministic **bootstrap 95% CI** on the median percentage delta. Changes exceeding the threshold that are not statistically significant (`p >= alpha` or CI straddling `0%`) are reported as `noisy` instead of false-positive regressions.
+- Every saved JSON captures host OS/arch/CPU, Linux CPU governor, clang/`skc` versions, git SHA/dirty state, and execution flags (`--opt-level`, `--skip-mode`, `--skcopt`, `--quick`). `compare` automatically warns when two files were collected under mismatched environments or flags.
 
 ### Prerequisites
 
