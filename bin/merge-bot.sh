@@ -108,6 +108,9 @@
 #                            fix-ci.md) overriding the bundled
 #                            .vibe/skills/merge-bot/references/ (missing files
 #                            fall back to the bundled ones)
+#   MERGE_BOT_NOTIFY         Optional alert when a PR is un-queued for human
+#                            intervention: 1 (macOS Notification / notify-send),
+#                            bell (terminal BEL), or 0 (default: off)
 #   -h, --help           Show this help
 #
 # Exit codes: 0 ok/merged, 1 usage error, 10 conflicts or non-trivial skip,
@@ -155,6 +158,7 @@ AGENT_CMD=${MERGE_BOT_AGENT_CMD:-}
 DRY_RUN=${MERGE_BOT_DRY_RUN:-0}
 SKIP_LABELS=${MERGE_BOT_SKIP_LABELS:-}
 QUEUE_LABEL=${MERGE_BOT_QUEUE_LABEL:-merge-queue}
+NOTIFY=${MERGE_BOT_NOTIFY:-0}
 BASE_BRANCH=main
 PUSH_SETTLE_SECONDS=${MERGE_BOT_PUSH_SETTLE_SECONDS:-15} # grace window for GitHub to recompute mergeability after a push
 # Branch protection on main requires the `ci/circleci: setup` and
@@ -2661,6 +2665,26 @@ will pick it up again.
 EOF
 }
 
+notify_human() { # $1=title $2=message — best-effort opt-in alert (MERGE_BOT_NOTIFY=1|bell)
+    local title=$1 msg=$2
+    case "${NOTIFY:-0}" in
+        0 | "" | false | off) return 0 ;;
+        bell)
+            printf '\a' >/dev/tty 2>/dev/null || true
+            return 0
+            ;;
+    esac
+    if [ -n "${MERGE_BOT_NOTIFY_CMD:-}" ]; then
+        "$MERGE_BOT_NOTIFY_CMD" "$title" "$msg" >/dev/null 2>&1 || true
+    elif command -v osascript >/dev/null 2>&1; then
+        osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' "$title" "$msg" >/dev/null 2>&1 || true
+    elif command -v notify-send >/dev/null 2>&1; then
+        notify-send "$title" "$msg" >/dev/null 2>&1 || true
+    else
+        printf '\a' >/dev/tty 2>/dev/null || true
+    fi
+}
+
 skip_nontrivial() { # $1=pr $2=prepare-info-json
     local n=$1 info=$2
     local body files
@@ -2671,6 +2695,7 @@ skip_nontrivial() { # $1=pr $2=prepare-info-json
     cmd_comment "$n" "$body"
     cmd_unauto "$n"
     rm -f "$body"
+    notify_human "merge-bot ($REPO)" "PR #$n needs manual conflict resolution (auto-merge disabled)"
     log "PR $n: skipped (non-trivial conflicts), auto-merge disabled"
 }
 
@@ -2711,6 +2736,7 @@ do_push() { # $1=pr [$2=comment_on_fail (default 1)]; on success sets PUSH_OUT t
             cmd_comment "$n" "$body"
             cmd_unauto "$n"
             rm -f "$body"
+            notify_human "merge-bot ($REPO)" "PR #$n push failed (auto-merge disabled)"
         else
             log "PR $n: push failed rc=$prc (will retry)"
         fi
@@ -2747,6 +2773,7 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                     cmd_unauto "$n"
                     rm -f "$body"
                     cmd_abort "$n" >/dev/null 2>&1 || true
+                    notify_human "merge-bot ($REPO)" "PR #$n CI still red after $CI_FIX_ATTEMPTS fix attempt(s) (auto-merge disabled)"
                     log "PR $n: CI still red after $CI_FIX_ATTEMPTS fix attempt(s); commented + auto-merge disabled"
                     return "$EXIT_CI_FAILED"
                 fi
@@ -2778,6 +2805,7 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                 cmd_unauto "$n"
                 rm -f "$body"
                 cmd_abort "$n" >/dev/null 2>&1 || true
+                notify_human "merge-bot ($REPO)" "PR #$n CI failure needs manual fix (auto-merge disabled)"
                 return "$EXIT_CI_FAILED"
                 ;;
             "$EXIT_TIMEOUT")
@@ -2787,6 +2815,7 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                 cmd_unauto "$n"
                 rm -f "$body"
                 cmd_abort "$n" >/dev/null 2>&1 || true
+                notify_human "merge-bot ($REPO)" "PR #$n timed out waiting for CI/merge (auto-merge disabled)"
                 return "$EXIT_TIMEOUT"
                 ;;
             *)
@@ -2868,6 +2897,7 @@ cmd_process() {
                 cmd_unauto "$n" || log "PR $n: failed to disable auto-merge after stale timeout"
                 rm -f "$body"
                 cmd_abort "$n" >/dev/null 2>&1 || true
+                notify_human "merge-bot ($REPO)" "PR #$n kept getting staled after $rattempts attempts (auto-merge disabled)"
                 return "$EXIT_TIMEOUT"
             fi
             log "PR $n: staled while waiting (main moved); re-rebasing (attempt $rattempts/$REBASE_ATTEMPTS)"
@@ -2989,6 +3019,7 @@ cmd_run() {
                         cmd_comment "$pr" "$body" || log "PR $pr: failed to post timeout comment"
                         cmd_unauto "$pr" || log "PR $pr: failed to disable auto-merge after timeout"
                         rm -f "$body"
+                        notify_human "merge-bot ($REPO)" "PR #$pr timed out waiting to merge (auto-merge disabled)"
                         ;;
                     *) log "PR $pr: wait rc=$rc" ;;
                 esac
@@ -3867,6 +3898,20 @@ FAKEPO
         "1/0/1/0" "$([ -d "$po_dir/state/work/pr-101" ] && echo 1 || echo 0)/$([ -d "$po_dir/state/work/pr-102" ] && echo 1 || echo 0)/$(git -C "$po_dir/repo" show-ref --verify --quiet refs/remotes/mergebot/pr-101-head && echo 1 || echo 0)/$(git -C "$po_dir/repo" show-ref --verify --quiet refs/remotes/mergebot/pr-102-head && echo 1 || echo 0)"
     CLONE=$saved_cl STATE_DIR=$saved_st GH_BIN=$saved_gh2 REPO=$saved_repo
     rm -rf "$po_dir"
+    # notify_human: no-op when disabled, invokes custom command when enabled
+    local nh_out="$tdir/notify.out" nh_cmd="$tdir/fake-notify.sh" saved_notify=$NOTIFY
+    cat >"$nh_cmd" <<FAKENH
+#!/usr/bin/env bash
+printf '%s|%s\n' "\$1" "\$2" >"$nh_out"
+FAKENH
+    chmod +x "$nh_cmd"
+    NOTIFY=0 MERGE_BOT_NOTIFY_CMD="$nh_cmd" notify_human "t" "m"
+    check "notify_human: no-op when NOTIFY=0" "0" "$([ -f "$nh_out" ] && echo 1 || echo 0)"
+    NOTIFY=1 MERGE_BOT_NOTIFY_CMD="$nh_cmd" notify_human "merge-bot" "PR #99 failed"
+    check "notify_human: invokes MERGE_BOT_NOTIFY_CMD when NOTIFY=1" "merge-bot|PR #99 failed" "$(cat "$nh_out" 2>/dev/null || true)"
+    NOTIFY=$saved_notify
+    unset MERGE_BOT_NOTIFY_CMD
+    rm -f "$nh_out" "$nh_cmd"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
     if [ "$fails" -gt 0 ]; then
