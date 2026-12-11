@@ -1,0 +1,371 @@
+name: benchmarks
+
+# Strictly non-gating, off the PR critical path. Runs only on:
+#   1. Manual dispatch (`workflow_dispatch`) with suite/benchmark/A-B options.
+#   2. PR label (`pull_request: [labeled]` when label == `run-benchmarks`),
+#      running an interleaved A/B comparison for the diff against the PR base
+#      and posting/updating a sticky Markdown comment on same-repo PRs.
+#   3. Weekly scheduled baseline on `main`, archiving a dated JSON snapshot
+#      with 90-day retention.
+#
+# Never uses `pull_request_target`; the job that executes benchmark code holds
+# only `contents: read`, while `pull-requests: write` is isolated to a separate
+# comment job guarded against fork PRs.
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Optional benchmark suite (e.g. runtime-gc, runtime-obstack, runtime-graph, prelude, skstore, compiler, skdb, skipruntime)'
+        required: false
+        type: string
+        default: ''
+      benchmarks:
+        description: 'Optional space-separated benchmark IDs or globs (overrides suite)'
+        required: false
+        type: string
+        default: ''
+      base_ref:
+        description: 'Base git ref for A/B comparison (leave empty for single run)'
+        required: false
+        type: string
+        default: 'origin/main'
+      quick:
+        description: 'Fast smoke mode (--quick)'
+        required: false
+        type: boolean
+        default: true
+      runs:
+        description: 'Timed runs per benchmark (used when quick is false)'
+        required: false
+        type: string
+        default: '3'
+      pr_number:
+        description: 'Optional PR number to post/update sticky Markdown results comment on'
+        required: false
+        type: string
+        default: ''
+  pull_request:
+    types: [labeled]
+  schedule:
+    # Weekly baseline on Sunday at 04:00 UTC.
+    - cron: '0 4 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  benchmark:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && github.repository == 'SkipLabs/skip') ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'run-benchmarks')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: skiplabs/skip:latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 0
+
+      - name: Run benchmarks
+        id: run
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SUITE: ${{ inputs.suite || '' }}
+          INPUT_BENCHMARKS: ${{ inputs.benchmarks || '' }}
+          INPUT_BASE_REF: ${{ inputs.base_ref || '' }}
+          INPUT_QUICK: ${{ inputs.quick == true && 'true' || 'false' }}
+          INPUT_RUNS: ${{ inputs.runs || '3' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          # Container runs as root while the workspace is owned by the runner user.
+          git config --global --add safe.directory '*'
+
+          date_utc="$(date -u +%Y-%m-%d)"
+          echo "date=${date_utc}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p bench-out
+          table_file="bench-out/table.md"
+          summary_file="bench-out/summary.md"
+
+          curated_core=(
+            runtime-gc/minor-evac-dag
+            runtime-gc/major-serial-dag
+            runtime-obstack/alloc-small-32
+            runtime-obstack/page-churn
+            runtime-graph/intern-sparse-graph
+            runtime-graph/native-eq-diamond-dag
+            runtime-graph/palloc-compact
+            prelude/iterator-pipeline
+            prelude/string-eq
+            skstore/fixpoint-cold-and-inc
+            compiler/skc-vtable-and-ir-metrics
+          )
+
+          ensure_ref() {
+            local ref="$1"
+            if ! git rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
+              git fetch --no-tags origin "$ref" >/dev/null 2>&1 || true
+            fi
+            if ! git rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
+              echo "ERROR: base_ref '${ref}' could not be resolved to a commit" >&2
+              exit 1
+            fi
+          }
+
+          ab_supports_for_diff() {
+            python3 ./benchmarks/run.py ab --help | grep -q -- '--for-diff'
+          }
+
+          collect_diff_path_args() {
+            local base="$1"
+            local -n out_arr="$2"
+            out_arr=()
+            while IFS= read -r changed_file; do
+              [[ -n "$changed_file" ]] && out_arr+=(--path "$changed_file")
+            done < <(git diff --name-only "${base}...HEAD")
+          }
+
+          head_sha="$(git rev-parse --short HEAD)"
+          mode_desc=""
+          repro_cmd=""
+
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            mode_desc="Weekly baseline on \`main\` (\`${head_sha}\`, ${date_utc})"
+            out_json="bench-out/baseline-${date_utc}.json"
+            repro_cmd="./benchmarks/run.py run --runs 3 --markdown ${curated_core[*]}"
+            python3 ./benchmarks/run.py run \
+              --runs 3 \
+              --markdown \
+              --save "$out_json" \
+              "${curated_core[@]}" | tee "$table_file"
+
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base_ref="$PR_BASE_SHA"
+            ensure_ref "$base_ref"
+            base_short="$(git rev-parse --short "$base_ref")"
+            pr_head_short="$head_sha"
+            if [[ -n "$PR_HEAD_SHA" ]]; then
+              pr_head_short="${PR_HEAD_SHA:0:9}"
+            fi
+            mode_desc="PR diff A/B (\`${base_short}\` -> \`${pr_head_short}\`)"
+
+            diff_path_args=()
+            collect_diff_path_args "$base_ref" diff_path_args
+
+            if [[ "${#diff_path_args[@]}" -eq 0 ]] || \
+               ! python3 ./benchmarks/run.py list "${diff_path_args[@]}" >/dev/null 2>&1; then
+              repro_cmd="./benchmarks/run.py for-diff ${base_short}"
+              cat > "$table_file" <<'EOF'
+          No registered benchmarks cover the files changed in this PR.
+
+          To run a specific suite or benchmark set manually, trigger the **benchmarks** workflow via **Actions -> benchmarks -> Run workflow** (optionally passing this PR number in `pr_number`).
+          EOF
+            else
+              if ab_supports_for_diff; then
+                repro_cmd="./benchmarks/run.py ab --base ${base_short} --for-diff --runs 3 --markdown"
+                python3 ./benchmarks/run.py ab \
+                  --base "$base_ref" \
+                  --for-diff \
+                  --runs 3 \
+                  --markdown \
+                  --save-before bench-out/before.json \
+                  --save-after bench-out/after.json | tee "$table_file"
+              else
+                repro_cmd="./benchmarks/run.py ab --base ${base_short} --runs 3 --markdown <diff-paths>"
+                python3 ./benchmarks/run.py ab \
+                  --base "$base_ref" \
+                  --runs 3 \
+                  --markdown \
+                  --save-before bench-out/before.json \
+                  --save-after bench-out/after.json \
+                  "${diff_path_args[@]}" | tee "$table_file"
+              fi
+            fi
+
+          else
+            # workflow_dispatch
+            if [[ ! "$INPUT_RUNS" =~ ^[1-9][0-9]*$ ]]; then
+              echo "ERROR: runs input must be a positive integer, got '${INPUT_RUNS}'" >&2
+              exit 1
+            fi
+
+            exec_args=(--markdown)
+            if [[ "$INPUT_QUICK" == "true" ]]; then
+              exec_args+=(--quick)
+            else
+              exec_args+=(--runs "$INPUT_RUNS")
+            fi
+
+            select_args=()
+            use_diff_selection="false"
+            if [[ -n "$INPUT_BENCHMARKS" ]]; then
+              read -ra select_args <<< "$INPUT_BENCHMARKS"
+            elif [[ -n "$INPUT_SUITE" ]]; then
+              select_args=(--suite "$INPUT_SUITE")
+            elif [[ -n "$INPUT_BASE_REF" ]]; then
+              use_diff_selection="true"
+            else
+              select_args=("${curated_core[@]}")
+            fi
+
+            if [[ -n "$INPUT_BASE_REF" ]]; then
+              ensure_ref "$INPUT_BASE_REF"
+              base_short="$(git rev-parse --short "$INPUT_BASE_REF")"
+              mode_desc="Manual A/B (\`${INPUT_BASE_REF}\` @ \`${base_short}\` -> \`${head_sha}\`)"
+
+              if [[ "$use_diff_selection" == "true" ]]; then
+                diff_path_args=()
+                collect_diff_path_args "$INPUT_BASE_REF" diff_path_args
+                if [[ "${#diff_path_args[@]}" -eq 0 ]] || \
+                   ! python3 ./benchmarks/run.py list "${diff_path_args[@]}" >/dev/null 2>&1; then
+                  repro_cmd="./benchmarks/run.py for-diff ${INPUT_BASE_REF}"
+                  printf "No registered benchmarks cover the files changed relative to \`%s\`.\n" "$INPUT_BASE_REF" > "$table_file"
+                elif ab_supports_for_diff; then
+                  repro_cmd="./benchmarks/run.py ab --base ${INPUT_BASE_REF} --for-diff ${exec_args[*]}"
+                  python3 ./benchmarks/run.py ab \
+                    --base "$INPUT_BASE_REF" \
+                    --for-diff \
+                    "${exec_args[@]}" \
+                    --save-before bench-out/before.json \
+                    --save-after bench-out/after.json | tee "$table_file"
+                else
+                  repro_cmd="./benchmarks/run.py ab --base ${INPUT_BASE_REF} ${exec_args[*]} <diff-paths>"
+                  python3 ./benchmarks/run.py ab \
+                    --base "$INPUT_BASE_REF" \
+                    "${exec_args[@]}" \
+                    --save-before bench-out/before.json \
+                    --save-after bench-out/after.json \
+                    "${diff_path_args[@]}" | tee "$table_file"
+                fi
+              else
+                repro_cmd="./benchmarks/run.py ab --base ${INPUT_BASE_REF} ${exec_args[*]} ${select_args[*]}"
+                python3 ./benchmarks/run.py ab \
+                  --base "$INPUT_BASE_REF" \
+                  "${exec_args[@]}" \
+                  --save-before bench-out/before.json \
+                  --save-after bench-out/after.json \
+                  "${select_args[@]}" | tee "$table_file"
+              fi
+            else
+              mode_desc="Manual run (\`${head_sha}\`)"
+              repro_cmd="./benchmarks/run.py run ${exec_args[*]} ${select_args[*]}"
+              python3 ./benchmarks/run.py run \
+                "${exec_args[@]}" \
+                --save bench-out/results.json \
+                "${select_args[@]}" | tee "$table_file"
+            fi
+          fi
+
+          {
+            echo "<!-- skip-benchmarks-comment -->"
+            echo "## Skip Benchmarks"
+            echo ""
+            echo "- **Mode**: ${mode_desc}"
+            echo "- **Runner**: \`ubuntu-24.04\` (\`skiplabs/skip:latest\`)"
+            echo "- **Command**: \`${repro_cmd}\`"
+            echo "- **Workflow run**: [View logs & JSON artifacts](${RUN_URL})"
+            echo ""
+            cat "$table_file"
+          } > "$summary_file"
+
+          cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scheduled baseline JSON artifact (90-day retention)
+        if: github.event_name == 'schedule'
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmarks-baseline-${{ steps.run.outputs.date }}
+          path: bench-out/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload benchmark results artifact
+        if: github.event_name != 'schedule'
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmarks-results
+          path: bench-out/
+          retention-days: 30
+          if-no-files-found: error
+
+  comment:
+    needs: [benchmark]
+    # Only post comments for same-repo PRs (fork PRs still get artifacts and the
+    # job summary above, without needing or exposing pull-requests: write).
+    if: >-
+      (github.event_name == 'pull_request' &&
+        github.event.label.name == 'run-benchmarks' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' &&
+        inputs.pr_number != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Download benchmark results
+        uses: actions/download-artifact@v8
+        with:
+          name: benchmarks-results
+          path: bench-out
+
+      - name: Post or update sticky PR comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER_EVENT: ${{ github.event.pull_request.number || '' }}
+          PR_NUMBER_INPUT: ${{ inputs.pr_number || '' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            pr_number="$PR_NUMBER_EVENT"
+          else
+            pr_number="$PR_NUMBER_INPUT"
+          fi
+
+          if [[ ! "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: invalid PR number '${pr_number}'" >&2
+            exit 1
+          fi
+
+          body_file="bench-out/comment.md"
+          summary_file="bench-out/summary.md"
+
+          # Keep comfortably under GitHub's 65,536-character comment limit.
+          if [[ "$(wc -c < "$summary_file")" -gt 60000 ]]; then
+            head -c 59500 "$summary_file" > "$body_file"
+            printf '\n\n...(truncated; see full results in [workflow artifacts](%s))\n' "$RUN_URL" >> "$body_file"
+          else
+            cp "$summary_file" "$body_file"
+          fi
+
+          existing_id="$(
+            gh api --paginate --slurp \
+              "/repos/${GITHUB_REPOSITORY}/issues/${pr_number}/comments?per_page=100" \
+              --jq 'add | map(select((.body // "") | contains("<!-- skip-benchmarks-comment -->")) | .id) | first // empty'
+          )"
+
+          if [[ -n "$existing_id" ]]; then
+            gh api --method PATCH "/repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" \
+              -F "body=@${body_file}" >/dev/null
+            echo "Updated sticky benchmark comment #${existing_id} on PR #${pr_number}."
+          else
+            gh api --method POST "/repos/${GITHUB_REPOSITORY}/issues/${pr_number}/comments" \
+              -F "body=@${body_file}" >/dev/null
+            echo "Posted sticky benchmark comment on PR #${pr_number}."
+          fi
