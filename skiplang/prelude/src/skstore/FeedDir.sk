@@ -174,6 +174,7 @@ class FeedDir{
   }
 
   fun purge(currentTick: Tick, minActiveTickOpt: ?Tick = None()): this {
+    if (this.journal.isEmpty()) return this;
     minActiveTick = minActiveTickOpt.default(currentTick.next());
     retentionFloor = if (this.minRetainedTicks <= 0) {
       currentTick.next()
@@ -188,6 +189,7 @@ class FeedDir{
     journal = this.journal;
     journalKeyCount = this.journalKeyCount;
     tombLimit = this.tombLimit;
+    changed = false;
 
     // 1. Evict ticks strictly older than `keepFrom`.
     loop {
@@ -195,13 +197,26 @@ class FeedDir{
       | Some((oldestTick, oldestKeys)) if (oldestTick < keepFrom) ->
         !journal = journal.remove(oldestTick);
         !journalKeyCount = journalKeyCount - oldestKeys.size();
-        !tombLimit = static::maxTickOpt(tombLimit, oldestTick)
+        !tombLimit = static::maxTickOpt(tombLimit, oldestTick);
+        !changed = true
       | _ -> break void
       }
     };
 
     // 2. Enforce bounded memory guardrail (`maxJournalKeys`).
-    (this with {journal, journalKeyCount, tombLimit}).enforceMaxJournalKeys()
+    while (journalKeyCount > this.maxJournalKeys && !journal.isEmpty()) {
+      journal.minimum() match {
+      | Some((oldestTick, oldestKeys)) ->
+        !journal = journal.remove(oldestTick);
+        !journalKeyCount = journalKeyCount - oldestKeys.size();
+        !tombLimit = static::maxTickOpt(tombLimit, oldestTick);
+        !changed = true
+      | None() -> break void
+      }
+    };
+
+    if (!changed) return this;
+    this with {journal, journalKeyCount, tombLimit}
   }
 
   fun changesAfterRaw(currentTick: Tick, since: Tick): (Bool, SortedSet<Key>) {
@@ -233,7 +248,8 @@ class FeedDir{
         (init, keys) = if (
           this.created >= start ||
           dir.created >= start ||
-          start <= from
+          start <= from ||
+          (context.getTick() >= start && context.isFeedDirtyReset(this.dirName))
         ) {
           (true, dir.keys())
         } else {
@@ -376,6 +392,9 @@ class FeedHandle<K: Key, V: File>(
   fun changesAfter(context: readonly Context, since: Tick): FeedDiff<K> {
     feed = context.getFeedDir(this.dirName);
     curTick = context.getTick();
+    if (curTick >= since && context.isFeedDirtyReset(this.dirName)) {
+      return FeedReset(curTick)
+    };
     (isReset, rawKeys) = feed.changesAfterRaw(curTick, since);
     if (isReset) {
       FeedReset(curTick)
@@ -430,7 +449,8 @@ class NFeedWatch{
   ): Bool {
     if (
       context.getTick() >= start &&
-      context.dirtyKeysForFeed(this.feedName).isSome()
+      (context.isFeedDirtyReset(this.feedName) ||
+        context.dirtyKeysForFeed(this.feedName).isSome())
     ) {
       return true
     };

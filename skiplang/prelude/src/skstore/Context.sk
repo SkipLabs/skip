@@ -1201,7 +1201,14 @@ mutable class Context private {
     DirName,
     SortedSet<DirName>,
   > = SortedMap[],
+  private mutable feedNextPurge: SortedMap<DirName, Tick> = SortedMap[],
+  private mutable feedPurgeQueue: SortedMap<
+    Tick,
+    SortedSet<DirName>,
+  > = SortedMap[],
+  private mutable feedsWithWatermarks: SortedSet<DirName> = SortedSet[],
   private mutable dirtyFeeds: SortedMap<DirName, SortedSet<Key>> = SortedMap[],
+  private mutable dirtyFeedResets: SortedSet<DirName> = SortedSet[],
   private mutable changedFeeds: SortedSet<DirName> = SortedSet[],
   private mutable changedFeedsTick: Tick = Tick(0),
   private mutable deletedDirs: SortedMap<
@@ -1613,7 +1620,11 @@ mutable class Context private {
       fromContext => this.fromContext,
       feeds => this.feeds,
       feedsByTarget => this.feedsByTarget,
+      feedNextPurge => this.feedNextPurge,
+      feedPurgeQueue => this.feedPurgeQueue,
+      feedsWithWatermarks => this.feedsWithWatermarks,
       dirtyFeeds => this.dirtyFeeds,
+      dirtyFeedResets => this.dirtyFeedResets,
       changedFeeds => this.changedFeeds,
       changedFeedsTick => this.changedFeedsTick,
       deletedDirs => this.deletedDirs,
@@ -1665,7 +1676,11 @@ mutable class Context private {
     this.!fromContext = ctx.fromContext;
     this.!feeds = ctx.feeds;
     this.!feedsByTarget = ctx.feedsByTarget;
+    this.!feedNextPurge = ctx.feedNextPurge;
+    this.!feedPurgeQueue = ctx.feedPurgeQueue;
+    this.!feedsWithWatermarks = ctx.feedsWithWatermarks;
     this.!dirtyFeeds = ctx.dirtyFeeds;
+    this.!dirtyFeedResets = ctx.dirtyFeedResets;
     this.!changedFeeds = ctx.changedFeeds;
     this.!changedFeedsTick = ctx.changedFeedsTick;
     this.!deletedDirs = ctx.deletedDirs;
@@ -1900,7 +1915,10 @@ mutable class Context private {
     newValues: ?Array<File> = None(),
   ): void {
     this.flushDeps();
+    skipCurrent = path.baseName is DirTag _;
+    current = if (skipCurrent) this.currentArrow() else None();
     for (reader in this.getDeps(path)) {
+      if (skipCurrent && current == Some(reader)) continue;
       if (this.debugMode) {
         print_string(`DIRTY READER: ${reader} (dependency: ${path})`);
       };
@@ -2473,7 +2491,14 @@ mutable class Context private {
     feedName = FeedDir::feedNameForTarget(targetDirName);
     this.maybeGetFeedDir(feedName) match {
     | Some(feed) ->
-      (isReset, keys) = feed.changesAfterRaw(this.tick, since);
+      dirtyReset =
+        this.tick >= since &&
+        this.dirtyFeedResets.contains(feedName);
+      (isReset, keys) = if (dirtyReset) {
+        (true, SortedSet[])
+      } else {
+        feed.changesAfterRaw(this.tick, since)
+      };
       if (isReset && includeAllOnReset) {
         allKeys = this.unsafeMaybeGetEagerDir(targetDirName) match {
         | Some(dir) -> dir.getAllKeysWithValues()
@@ -2491,20 +2516,26 @@ mutable class Context private {
         (false, keys)
       }
     | None() ->
-      if (includeAllOnReset) {
-        allKeys = this.unsafeMaybeGetEagerDir(targetDirName) match {
-        | Some(dir) -> dir.getAllKeysWithValues()
-        | None() -> SortedSet[]
-        };
-        (true, allKeys)
-      } else {
-        (true, SortedSet[])
+      this.unsafeMaybeGetEagerDir(targetDirName) match {
+      | Some(dir) if (dir.input) ->
+        (isReset, keys) = dir.inputChangesAfter(since);
+        if (isReset && !includeAllOnReset) {
+          (true, SortedSet[])
+        } else {
+          (isReset, keys)
+        }
+      | Some(dir) if (includeAllOnReset) -> (true, dir.getAllKeysWithValues())
+      | _ -> (true, SortedSet[])
       }
     }
   }
 
   readonly fun dirtyKeysForFeed(feedName: DirName): ?SortedSet<Key> {
     this.dirtyFeeds.maybeGet(feedName)
+  }
+
+  readonly fun isFeedDirtyReset(feedName: DirName): Bool {
+    this.dirtyFeedResets.contains(feedName)
   }
 
   readonly fun maybeGetFeedDir(feedName: DirName): ?FeedDir {
@@ -2518,14 +2549,77 @@ mutable class Context private {
     }
   }
 
+  private static fun feedDueTick(feed: FeedDir): ?Tick {
+    feed.journal.minimum().map(entry -> {
+      oldestTick = entry.i0;
+      if (feed.minRetainedTicks <= 0) {
+        oldestTick
+      } else {
+        Tick(oldestTick.value + feed.minRetainedTicks)
+      }
+    })
+  }
+
+  private static fun updateFeedPurgeIndex(
+    feedNextPurge: SortedMap<DirName, Tick>,
+    feedPurgeQueue: SortedMap<Tick, SortedSet<DirName>>,
+    feedName: DirName,
+    nextDueOpt: ?Tick,
+  ): (SortedMap<DirName, Tick>, SortedMap<Tick, SortedSet<DirName>>) {
+    prevDueOpt = feedNextPurge.maybeGet(feedName);
+    if (prevDueOpt == nextDueOpt) return (feedNextPurge, feedPurgeQueue);
+    prevDueOpt.each(oldTick -> {
+      feedPurgeQueue.maybeGet(oldTick).each(bucket -> {
+        trimmed = bucket.remove(feedName);
+        !feedPurgeQueue = if (trimmed.isEmpty()) {
+          feedPurgeQueue.remove(oldTick)
+        } else {
+          feedPurgeQueue.set(oldTick, trimmed)
+        }
+      })
+    });
+    nextDueOpt match {
+    | None() -> !feedNextPurge = feedNextPurge.remove(feedName)
+    | Some(newTick) ->
+      !feedNextPurge = feedNextPurge.set(feedName, newTick);
+      bucket = feedPurgeQueue.maybeGet(newTick).default(SortedSet[]);
+      !feedPurgeQueue = feedPurgeQueue.set(newTick, bucket.set(feedName))
+    };
+    (feedNextPurge, feedPurgeQueue)
+  }
+
   mutable fun setFeedDir(feed: FeedDir): void {
     this.requireWritable();
     this.!feeds = this.feeds.set(feed.dirName, feed);
+    (this.!feedNextPurge, this.!feedPurgeQueue) = static::updateFeedPurgeIndex(
+      this.feedNextPurge,
+      this.feedPurgeQueue,
+      feed.dirName,
+      static::feedDueTick(feed),
+    );
+    if (feed.watermarks.isEmpty()) {
+      if (this.feedsWithWatermarks.contains(feed.dirName)) {
+        this.!feedsWithWatermarks = this.feedsWithWatermarks.remove(
+          feed.dirName,
+        )
+      }
+    } else if (!this.feedsWithWatermarks.contains(feed.dirName)) {
+      this.!feedsWithWatermarks = this.feedsWithWatermarks.set(feed.dirName)
+    }
   }
 
   mutable fun removeFeedDir(feedName: DirName): void {
     this.requireWritable();
     this.!feeds = this.feeds.remove(feedName);
+    (this.!feedNextPurge, this.!feedPurgeQueue) = static::updateFeedPurgeIndex(
+      this.feedNextPurge,
+      this.feedPurgeQueue,
+      feedName,
+      None(),
+    );
+    if (this.feedsWithWatermarks.contains(feedName)) {
+      this.!feedsWithWatermarks = this.feedsWithWatermarks.remove(feedName)
+    }
   }
 
   readonly fun getChangedFeeds(): SortedSet<DirName> {
@@ -2544,44 +2638,127 @@ mutable class Context private {
   mutable fun clearDirtyFeed(feedName: DirName): void {
     this.requireWritable();
     this.!dirtyFeeds = this.dirtyFeeds.remove(feedName);
+    if (this.dirtyFeedResets.contains(feedName)) {
+      this.!dirtyFeedResets = this.dirtyFeedResets.remove(feedName)
+    }
   }
 
   mutable fun markFeedsDirty(feedNames: SortedSet<DirName>, key: Key): void {
     this.requireWritable();
     for (feedName in feedNames) {
+      if (this.dirtyFeedResets.contains(feedName)) continue;
       existing = this.dirtyFeeds.maybeGet(feedName).default(SortedSet[]);
-      this.!dirtyFeeds = this.dirtyFeeds.set(feedName, existing.set(key))
+      limit = this.feeds.maybeGet(feedName)
+        .map(f -> f.maxJournalKeys)
+        .default(100000);
+      if (existing.size() >= limit && !existing.contains(key)) {
+        this.!dirtyFeeds = this.dirtyFeeds.remove(feedName);
+        this.!dirtyFeedResets = this.dirtyFeedResets.set(feedName)
+      } else {
+        this.!dirtyFeeds = this.dirtyFeeds.set(feedName, existing.set(key))
+      }
     }
   }
 
   mutable fun purgeFeeds(minActiveTick: Tick): void {
     this.requireWritable();
-    if (this.feeds.isEmpty()) return void;
+    if (this.feedPurgeQueue.isEmpty()) return void;
     lastTick = Tick(max(1, this.tick.value - 1));
-    for (_ => feed in this.feeds) {
-      this.setFeedDir(feed.purge(lastTick, Some(minActiveTick)))
+    loop {
+      this.feedPurgeQueue.minimum() match {
+      | Some((dueTick, names)) if (dueTick <= lastTick) ->
+        for (feedName in names) {
+          this.feeds.maybeGet(feedName) match {
+          | None() ->
+            (
+              this.!feedNextPurge,
+              this.!feedPurgeQueue,
+            ) = static::updateFeedPurgeIndex(
+              this.feedNextPurge,
+              this.feedPurgeQueue,
+              feedName,
+              None(),
+            )
+          | Some(feed) ->
+            purged = feed.purge(lastTick, Some(minActiveTick));
+            if (!Runtime.phys_eq(purged, feed)) {
+              this.!feeds = this.feeds.set(feedName, purged)
+            };
+            nextDue = static::feedDueTick(purged).map(t ->
+              max(t, lastTick.next())
+            );
+            (
+              this.!feedNextPurge,
+              this.!feedPurgeQueue,
+            ) = static::updateFeedPurgeIndex(
+              this.feedNextPurge,
+              this.feedPurgeQueue,
+              feedName,
+              nextDue,
+            )
+          }
+        }
+      | _ -> break void
+      }
     }
   }
 
   fun withPurgedFeeds(minActiveTick: Tick): this {
-    if (this.feeds.isEmpty()) return this;
+    if (this.feedPurgeQueue.isEmpty()) return this;
     lastTick = Tick(max(1, this.tick.value - 1));
-    feeds = this.feeds;
-    for (feedName => feed in this.feeds) {
-      !feeds = feeds.set(feedName, feed.purge(lastTick, Some(minActiveTick)))
+    this.feedPurgeQueue.minimum() match {
+    | Some((dueTick, _)) if (dueTick <= lastTick) -> void
+    | _ -> return this
     };
-    this with {feeds}
+    feeds = this.feeds;
+    feedNextPurge = this.feedNextPurge;
+    feedPurgeQueue = this.feedPurgeQueue;
+    loop {
+      feedPurgeQueue.minimum() match {
+      | Some((dueTick, names)) if (dueTick <= lastTick) ->
+        for (feedName in names) {
+          feeds.maybeGet(feedName) match {
+          | None() ->
+            (!feedNextPurge, !feedPurgeQueue) = static::updateFeedPurgeIndex(
+              feedNextPurge,
+              feedPurgeQueue,
+              feedName,
+              None(),
+            )
+          | Some(feed) ->
+            purged = feed.purge(lastTick, Some(minActiveTick));
+            if (!Runtime.phys_eq(purged, feed)) {
+              !feeds = feeds.set(feedName, purged)
+            };
+            nextDue = static::feedDueTick(purged).map(t ->
+              max(t, lastTick.next())
+            );
+            (!feedNextPurge, !feedPurgeQueue) = static::updateFeedPurgeIndex(
+              feedNextPurge,
+              feedPurgeQueue,
+              feedName,
+              nextDue,
+            )
+          }
+        }
+      | _ -> break void
+      }
+    };
+    this with {feeds, feedNextPurge, feedPurgeQueue}
   }
 
   readonly fun minFeedWatermark(): ?Tick {
+    if (this.feedsWithWatermarks.isEmpty()) return None();
     acc: ?Tick = None();
-    for (_ => feed in this.feeds) {
-      for (_ => wm in feed.watermarks) {
-        !acc = acc match {
-        | None() -> Some(wm)
-        | Some(prev) -> Some(min(prev, wm))
+    for (feedName in this.feedsWithWatermarks) {
+      this.feeds.maybeGet(feedName).each(feed -> {
+        for (_ => wm in feed.watermarks) {
+          !acc = acc match {
+          | None() -> Some(wm)
+          | Some(prev) -> Some(min(prev, wm))
+          }
         }
-      }
+      })
     };
     acc
   }
@@ -2591,7 +2768,16 @@ mutable class Context private {
       this.!changedFeeds = SortedSet[];
       this.!changedFeedsTick = this.tick
     };
-    if (this.dirtyFeeds.isEmpty()) return void;
+    if (this.dirtyFeeds.isEmpty() && this.dirtyFeedResets.isEmpty()) {
+      return void
+    };
+    for (feedName in this.dirtyFeedResets) {
+      this.maybeGetFeedDir(feedName).each(feed -> {
+        this.setFeedDir(feed.resetAt(this.tick));
+        this.markFeedChanged(feedName)
+      })
+    };
+    this.!dirtyFeedResets = SortedSet[];
     for (feedName => keys in this.dirtyFeeds) {
       this.maybeGetFeedDir(feedName).each(feed -> {
         updated = feed.recordChanges(this.tick, keys).enforceMaxJournalKeys();

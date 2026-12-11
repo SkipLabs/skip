@@ -762,6 +762,86 @@ fun testFeedDirReviewEdgeCasesSnapshotsTombLimitRecreatedAndTransient(): void {
       invariant_violation("Expected FeedReset after snapshot release + purge")
     }
   });
+
+  // 6. O(1) feedPurgeQueue fast-path: with 200 feeds whose minRetainedTicks is
+  //    far in the future, withPurgedFeeds must return the exact same Context
+  //    reference without rewriting any FeedDir.
+  ctxMany = SKStore.Context::mcreate{};
+  for (i in Range(0, 200)) {
+    d = ctxMany.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create(`/many_feed_${i}/`),
+      Array[],
+    );
+    _ = SKStore.FeedHandle::create(
+      ctxMany,
+      SKStore.DirName::create(`/feeds/many_${i}/`),
+      d,
+      100,
+      1000,
+    );
+    if (i < 50) {
+      d.writeArray(ctxMany, SKStore.IID(1), Array[SKStore.IntFile(i)])
+    }
+  };
+  ctxMany.update();
+  snapMany = ctxMany.clone();
+  purgedMany = snapMany.withPurgedFeeds(snapMany.getTick());
+  T.expectTrue(Runtime.phys_eq(purgedMany, snapMany));
+
+  // 7. Single-tick dirtyFeeds overflow short-circuits into dirtyFeedResets
+  //    when more than maxJournalKeys distinct keys are written in one tick.
+  ctxOv = SKStore.Context::mcreate{};
+  ovIn = ctxOv.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_in/"),
+    Array[],
+  );
+  ovFeed = SKStore.FeedHandle::create(
+    ctxOv,
+    SKStore.DirName::create("/feeds/ov/"),
+    ovIn,
+    10,
+    4,
+  );
+  ctxOv.update();
+  tOv = ctxOv.getTick();
+  for (i in Range(0, 10)) {
+    ovIn.writeArray(ctxOv, SKStore.IID(i), Array[SKStore.IntFile(i)])
+  };
+  T.expectTrue(ctxOv.isFeedDirtyReset(ovFeed.dirName));
+  ovFeed.changesAfter(ctxOv, tOv) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation(
+      "Expected FeedReset on single-tick maxJournalKeys overflow",
+    )
+  };
+  ctxOv.update();
+  ovFeed.changesAfter(ctxOv, tOv) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset after flushing overflowed feed")
+  };
+
+  // 8. Input dir without a FeedDir falls back cleanly to inputChangesAfter in
+  //    feedChangesAfter without needing a redundant FeedDir.
+  ctxInp = SKStore.Context::mcreate{};
+  inpOnly = ctxInp.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/input_only/"),
+    Array[],
+  );
+  ctxInp.update();
+  tInp = ctxInp.getTick();
+  inpOnly.writeArray(ctxInp, SKStore.IID(42), Array[SKStore.IntFile(420)]);
+  ctxInp.update();
+  (inpReset, inpKeys) = ctxInp.feedChangesAfter(inpOnly.dirName, tInp);
+  T.expectFalse(inpReset);
+  T.expectEq(Array[SKStore.IID(42)], inpKeys.collect(Array));
 }
 
 module end;
