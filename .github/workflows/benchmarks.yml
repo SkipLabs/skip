@@ -1,0 +1,193 @@
+name: benchmarks
+
+# Strictly non-gating, off the PR critical path. Runs only on:
+#   1. Manual dispatch (`workflow_dispatch`) with suite/benchmark/A-B options.
+#   2. PR label (`pull_request: [labeled]` when label == `run-benchmarks`),
+#      running an interleaved A/B comparison for the diff against the PR base
+#      and posting/updating a sticky Markdown comment on same-repo PRs.
+#   3. Weekly scheduled baseline on `main`, running same-VM interleaved A/B
+#      across all non-heavy benchmarks against both the previous weekly baseline
+#      (`prev_sha`) and a ~4-week anchor (`anchor_sha`), archiving a dated JSON
+#      snapshot with 90-day retention, and opening/updating a deduplicated
+#      GitHub issue on confirmed regressions.
+#
+# All orchestration, baseline discovery, regression gating, and GitHub API
+# reporting live in `bin/ci_benchmarks.py` (formatted and tested separately).
+# Never uses `pull_request_target`; write permissions are isolated to dedicated
+# reporting jobs guarded against fork PRs.
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Optional benchmark suite (e.g. runtime-gc, runtime-obstack, runtime-graph, prelude, skstore, compiler, skdb, skipruntime, packages)'
+        required: false
+        type: string
+        default: ''
+      benchmarks:
+        description: 'Optional space-separated benchmark IDs or globs (overrides suite)'
+        required: false
+        type: string
+        default: ''
+      base_ref:
+        description: 'Base git ref for A/B comparison (leave empty for single run)'
+        required: false
+        type: string
+        default: 'origin/main'
+      quick:
+        description: 'Fast smoke mode (--quick)'
+        required: false
+        type: boolean
+        default: true
+      runs:
+        description: 'Timed runs per benchmark (used when quick is false)'
+        required: false
+        type: string
+        default: '3'
+      pr_number:
+        description: 'Optional PR number to post/update sticky Markdown results comment on'
+        required: false
+        type: string
+        default: ''
+  pull_request:
+    types: [labeled]
+  schedule:
+    # Weekly baseline + regression check on Sunday at 04:00 UTC.
+    - cron: '0 4 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  benchmark:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && github.repository == 'SkipLabs/skip') ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'run-benchmarks')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      # Read-only access to fetch prior `benchmarks-baseline-*` artifacts on schedule.
+      actions: read
+    container: skiplabs/skip:latest
+    outputs:
+      date: ${{ steps.run.outputs.date }}
+      has_regression: ${{ steps.run.outputs.has_regression }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          fetch-depth: 0
+
+      - name: Run benchmarks
+        id: run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SUITE: ${{ inputs.suite || '' }}
+          INPUT_BENCHMARKS: ${{ inputs.benchmarks || '' }}
+          INPUT_BASE_REF: ${{ inputs.base_ref || '' }}
+          INPUT_QUICK: ${{ inputs.quick == true && 'true' || 'false' }}
+          INPUT_RUNS: ${{ inputs.runs || '3' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Auto-build JS/Wasm artifacts when running skdb/wasm-ojs-* or skipruntime/* benchmarks.
+          BENCH_BUILD_SKDB_WASM: '1'
+          BENCH_BUILD_SKIPRUNTIME: '1'
+        run: python3 bin/ci_benchmarks.py run
+
+      - name: Upload scheduled baseline JSON artifact (90-day retention)
+        if: github.event_name == 'schedule'
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmarks-baseline-${{ steps.run.outputs.date }}
+          path: bench-out/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload benchmark results artifact
+        if: github.event_name != 'schedule'
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmarks-results
+          path: bench-out/
+          retention-days: 30
+          if-no-files-found: error
+
+  comment:
+    needs: [benchmark]
+    # Only post comments for same-repo PRs (fork PRs still get artifacts and the
+    # job summary above, without needing or exposing pull-requests: write).
+    if: >-
+      (github.event_name == 'pull_request' &&
+        github.event.label.name == 'run-benchmarks' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' &&
+        inputs.pr_number != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          sparse-checkout: bin/ci_benchmarks.py
+          sparse-checkout-cone-mode: false
+
+      - name: Download benchmark results
+        uses: actions/download-artifact@v8
+        with:
+          name: benchmarks-results
+          path: bench-out
+
+      - name: Post or update sticky PR comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER_EVENT: ${{ github.event.pull_request.number || '' }}
+          PR_NUMBER_INPUT: ${{ inputs.pr_number || '' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 bin/ci_benchmarks.py comment
+
+  report-regression:
+    needs: [benchmark]
+    # Schedule-only issue reporter: isolated from benchmark execution so PR runs
+    # never hold issues: write.
+    if: >-
+      github.event_name == 'schedule' &&
+      github.repository == 'SkipLabs/skip' &&
+      needs.benchmark.outputs.has_regression == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: false
+          sparse-checkout: bin/ci_benchmarks.py
+          sparse-checkout-cone-mode: false
+
+      - name: Download weekly benchmark results
+        uses: actions/download-artifact@v8
+        with:
+          name: benchmarks-baseline-${{ needs.benchmark.outputs.date }}
+          path: bench-out
+
+      - name: Open or update deduplicated perf-regression issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DATE_UTC: ${{ needs.benchmark.outputs.date }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 bin/ci_benchmarks.py report-regression

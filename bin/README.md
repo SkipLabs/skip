@@ -26,6 +26,7 @@ Convenience wrappers are provided for common workflows:
 - `release_docker_skdb_dev_server.sh` — interactive push of dev server
 - `check_ci_images.sh` — check that every image CircleCI or Buildkite pulls is one we publish
 - `check_push_access.sh` — check the Docker Hub credentials can push every published image
+- `ci_benchmarks.py` — driver for `.github/workflows/benchmarks.yml` (on-demand PR/dispatch runs, weekly same-VM A/B regression detection, and sticky comment/issue reporting)
 - `ci_docker_publish.sh` — shared multi-arch Docker Hub bake + imagetools merge helper used by both GHA and Buildkite
 - `ci_select_jobs.sh` — shared change-impact job selector used by both `.circleci/generate_config.sh` and `.buildkite/generate_pipeline.sh`
 - `ci_sync_repos.sh` — bidirectional upstream ⇄ mirror sync helper (shared with `skjs`)

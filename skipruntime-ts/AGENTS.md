@@ -30,6 +30,7 @@ Always use `make` targets rather than bare `npm` commands — `Makefile` exports
 | Single Wasm / native example | `make -C skipruntime-ts test-wasm-example-<name>` / `test-native-example-<name>` |
 | Native-addon release rehearsal (Docker) | `cd skipruntime-ts/tests/native_addon_unreleased && ./run.sh` |
 | Regenerate API docs (TypeDoc) | `make docs` |
+| Benchmarks ([benchmarks/README.md](../benchmarks/README.md)) | `./benchmarks/run.py run --suite skipruntime` or `./benchmarks/run.py ab --base origin/main --for-diff --markdown` |
 
 ## Gotchas
 

@@ -34,6 +34,7 @@
   `python3 tools/run_backend_tests.py --compiler stage1/bin/skc --sysroot stage1/target/host/release/deps --legacy-compiler stage0/bin/skc --scratch /tmp/skc-backend-checks`
   Do not run `python3 -m unittest` directly without the wrapper env vars — it skips compiler regressions.
 - **Runtime C/Wasm tests**: `bash ../prelude/runtime/tests/run.sh`
+- **Benchmarks** (from repo root): `./benchmarks/run.py run --suite compiler` or `./benchmarks/run.py ab --base origin/main --for-diff --markdown` (add `--include-heavy` for `compiler/skc-self-compile`; see [benchmarks/README.md](../../benchmarks/README.md)).
 
 ## Gotchas
 
