@@ -427,6 +427,7 @@ JOBS = {
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
         },
         "candidate_toolchain": True,
         "caches": ["skdb-bin"],
@@ -445,6 +446,9 @@ JOBS = {
         "label": ":globe_with_meridians: skdb-wasm",
         "image": "skiplabs/skdb-base:latest",
         # xlarge.gen2 (8 vCPU / 16 GB) so playwright runs 8 workers instead of 4.
+        # Keeps sql/Makefile's default SKARGO_JOBS=4 because `make test-wasm`
+        # runs wasm32 and native skargo builds concurrently (`make -j4`) alongside
+        # the Java server build.
         "size": "xlarge",
         "submodules": True,
         "env": {
