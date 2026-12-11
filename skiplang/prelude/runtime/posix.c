@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/errno.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -57,6 +58,69 @@ int64_t SKIP_posix_open(char* path, int64_t oflag, int64_t mode) {
   }
 
   return (int64_t)fd;
+}
+
+int64_t SKIP_posix_try_open(char* path, int64_t oflag, int64_t mode) {
+  sk_string_check_c_safe(path);
+  int fd = open(path, (int)oflag, (mode_t)mode);
+  if (fd == -1) {
+    return (int64_t)(-errno);
+  }
+  return (int64_t)fd;
+}
+
+int64_t SKIP_posix_mkdir(char* path, int64_t mode) {
+  sk_string_check_c_safe(path);
+  if (mkdir(path, (mode_t)mode) != 0) {
+    return (int64_t)(-errno);
+  }
+  return 0;
+}
+
+int64_t SKIP_posix_rename(char* oldpath, char* newpath) {
+  sk_string_check_c_safe(oldpath);
+  sk_string_check_c_safe(newpath);
+  if (rename(oldpath, newpath) != 0) {
+    return (int64_t)(-errno);
+  }
+  return 0;
+}
+
+int64_t SKIP_posix_unlink(char* path) {
+  sk_string_check_c_safe(path);
+  if (unlink(path) != 0) {
+    return (int64_t)(-errno);
+  }
+  return 0;
+}
+
+int64_t SKIP_posix_rmdir(char* path) {
+  sk_string_check_c_safe(path);
+  if (rmdir(path) != 0) {
+    return (int64_t)(-errno);
+  }
+  return 0;
+}
+
+char* sk_create_string_option(char* str);
+char* sk_create_none_string_option(void);
+
+char* SKIP_posix_mkdtemp(char* template) {
+  sk_string_check_c_safe(template);
+  size_t len = SKIP_String_byteSize(template);
+  char* copy = (char*)malloc(len + 1);
+  if (copy == NULL) {
+    return sk_create_none_string_option();
+  }
+  memcpy(copy, template, len + 1);
+  char* res = mkdtemp(copy);
+  if (res == NULL) {
+    free(copy);
+    return sk_create_none_string_option();
+  }
+  char* sk_str = sk_string_create(res, strlen(res));
+  free(copy);
+  return sk_create_string_option(sk_str);
 }
 
 int64_t SKIP_posix_open_flags(int64_t read, int64_t write, int64_t append,

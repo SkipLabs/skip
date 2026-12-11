@@ -1,0 +1,87 @@
+module alias T = SKTest;
+
+module FileSystemTest;
+
+@test
+fun testMkdirRenameAndRemove(): void {
+  root = FileSystem.mkdtemp("sk-fs-test-").fromSuccess();
+  T.expectTrue(FileSystem.isDirectory(root));
+
+  // Atomic mkdir succeeds once and fails when the directory already exists.
+  lockDir = Path.join(root, "lock.d");
+  T.expectTrue(FileSystem.mkdir(lockDir).isSuccess());
+  T.expectTrue(FileSystem.mkdir(lockDir).isFailure());
+
+  // mkdirAll creates nested directories and is idempotent.
+  nested = Path.join(root, "a/b/c");
+  T.expectTrue(FileSystem.mkdirAll(nested).isSuccess());
+  T.expectTrue(FileSystem.isDirectory(nested));
+  T.expectTrue(FileSystem.mkdirAll(nested).isSuccess());
+
+  // Fallible write / append / read / rename / removeFile.
+  p1 = Path.join(nested, "one.txt");
+  p2 = Path.join(nested, "two.txt");
+  T.expectTrue(FileSystem.tryReadTextFile(p1).isFailure());
+  T.expectTrue(FileSystem.tryWriteTextFile(p1, "hello").isSuccess());
+  T.expectTrue(FileSystem.tryAppendTextFile(p1, " world").isSuccess());
+  T.expectEq(FileSystem.tryReadTextFile(p1).fromSuccess(), "hello world");
+
+  T.expectTrue(FileSystem.rename{from => p1, to => p2}.isSuccess());
+  T.expectFalse(FileSystem.exists(p1));
+  T.expectEq(FileSystem.tryReadTextFile(p2).fromSuccess(), "hello world");
+
+  T.expectTrue(FileSystem.removeFile(p2).isSuccess());
+  T.expectFalse(FileSystem.exists(p2));
+
+  // Recursive cleanup removes everything cleanly.
+  T.expectTrue(
+    FileSystem.tryWriteTextFile(Path.join(nested, "x"), "1").isSuccess(),
+  );
+  T.expectTrue(FileSystem.removeDirAll(root).isSuccess());
+  T.expectFalse(FileSystem.exists(root));
+}
+
+@test
+fun testStatLstatFstatDevIno(): void {
+  root = FileSystem.mkdtemp("sk-stat-test-").fromSuccess();
+  p = Path.join(root, "file.txt");
+  T.expectTrue(FileSystem.tryWriteTextFile(p, "abcdef").isSuccess());
+
+  st = FileSystem.stat(p).fromSome();
+  T.expectEq(st.size, 6);
+  T.expectEq(st.kind(), FKRegular());
+  T.expectTrue(st.ino != 0);
+
+  file = IO.File::tryOpen(p, IO.OpenOptions{read => true}).fromSuccess();
+  fst = FileSystem.fstat(file.fileno).fromSome();
+  file.close();
+  T.expectEq(fst.dev, st.dev);
+  T.expectEq(fst.ino, st.ino);
+  T.expectEq(fst.size, 6);
+
+  // lstat identifies symlinks without dereferencing, and removeDirAll unlinks
+  // them without touching the symlink target.
+  target = FileSystem.mkdtemp("sk-stat-target-").fromSuccess();
+  targetFile = Path.join(target, "keep.txt");
+  T.expectTrue(FileSystem.tryWriteTextFile(targetFile, "keep").isSuccess());
+  linkPath = Path.join(root, "link");
+  _ = System.subprocess(Array["ln", "-s", target, linkPath]);
+  lst = FileSystem.lstat(linkPath).fromSome();
+  T.expectEq(lst.kind(), FKSymlink());
+
+  T.expectTrue(FileSystem.removeDirAll(root).isSuccess());
+  T.expectFalse(FileSystem.exists(root));
+  T.expectEq(FileSystem.tryReadTextFile(targetFile).fromSuccess(), "keep");
+  T.expectTrue(FileSystem.removeDirAll(target).isSuccess());
+}
+
+@test
+fun testStrftimeUtc(): void {
+  T.expectEq(Time.strftimeUtc("%Y-%m-%dT%H:%M:%SZ", 0), "1970-01-01T00:00:00Z");
+  T.expectEq(
+    Time.strftimeUtc("%Y-%m-%dT%H:%M:%SZ", 1700000000),
+    "2023-11-14T22:13:20Z",
+  );
+}
+
+module end;

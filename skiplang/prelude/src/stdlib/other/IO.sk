@@ -139,6 +139,15 @@ mutable class File(
     mutable File(Posix.open(path, opts.flags(), opts.mode), path)
   }
 
+  static fun tryOpen(
+    path: String,
+    opts: OpenOptions,
+  ): Result<mutable File, Error> {
+    Posix.tryOpen(path, opts.flags(), opts.mode).map(fd ->
+      mutable File(fd, path)
+    )
+  }
+
   readonly fun isatty(): Bool {
     Posix.isatty(this.fileno)
   }
