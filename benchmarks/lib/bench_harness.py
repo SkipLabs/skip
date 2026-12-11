@@ -1041,59 +1041,124 @@ def load_json(path: Path) -> Dict[str, Any]:
 # Interleaved A/B worktree helper
 # ---------------------------------------------------------------------------
 
+_WORKTREE_REQUIRED_SUBMODULES = ("skiplang/prelude/libbacktrace",)
 
-def create_temp_worktree(repo_root: Path, git_ref: str) -> Path:
-    tmp_dir = Path(tempfile.mkdtemp(prefix="skip-bench-ab-"))
-    wt_path = tmp_dir / "base"
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "worktree",
-            "add",
-            "--detach",
-            str(wt_path),
-            git_ref,
-        ],
-        check=True,
+
+def _run_git(cmd: List[str]) -> subprocess.CompletedProcess:
+    proc = subprocess.run(
+        cmd,
+        check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        text=True,
     )
-    # `git worktree add` leaves submodules uninitialized; native prelude builds
-    # require `skiplang/prelude/libbacktrace`. Reuse the parent checkout's
-    # read-only submodule via symlink when present, else initialize it.
-    wt_lbt = wt_path / "skiplang" / "prelude" / "libbacktrace"
-    src_lbt = repo_root / "skiplang" / "prelude" / "libbacktrace"
-    if not (wt_lbt / "backtrace.h").is_file():
-        if (src_lbt / "backtrace.h").is_file():
-            if wt_lbt.is_dir() and not wt_lbt.is_symlink():
-                shutil.rmtree(wt_lbt)
-            wt_lbt.symlink_to(src_lbt)
-        else:
-            subprocess.run(
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(
+            f"{' '.join(cmd)} failed (exit {proc.returncode})"
+            + (f": {detail}" if detail else "")
+        )
+    return proc
+
+
+def _gitlink_sha(repo_dir: Path, rel_path: str) -> Optional[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", f"HEAD:{rel_path}"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
+def _submodule_head_sha(sub_dir: Path) -> Optional[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(sub_dir), "rev-parse", "HEAD"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
+def _populate_worktree_submodules(repo_root: Path, wt_path: Path) -> None:
+    repo_root = repo_root.resolve()
+    for rel in _WORKTREE_REQUIRED_SUBMODULES:
+        dst = wt_path / rel
+        if not dst.is_dir() or any(dst.iterdir()):
+            continue
+        src = (repo_root / rel).resolve()
+        src_populated = src.is_dir() and any(src.iterdir())
+        wt_sha = _gitlink_sha(wt_path, rel)
+        src_sha = _submodule_head_sha(src) if src_populated else None
+        if wt_sha is not None and src_sha == wt_sha:
+            dst.rmdir()
+            dst.symlink_to(src)
+            _run_git(
                 [
                     "git",
                     "-C",
                     str(wt_path),
-                    "submodule",
-                    "update",
-                    "--init",
-                    "skiplang/prelude/libbacktrace",
-                ],
-                check=False,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                    "update-index",
+                    "--assume-unchanged",
+                    "--",
+                    rel,
+                ]
             )
+            continue
+        cmd = ["git", "-C", str(wt_path), "submodule", "update", "--init"]
+        if src_populated:
+            cmd.extend(["--reference", str(src)])
+        cmd.extend(["--", rel])
+        _run_git(cmd)
+
+
+def _unlink_worktree_submodule_symlinks(wt_path: Path) -> None:
+    for rel in _WORKTREE_REQUIRED_SUBMODULES:
+        dst = wt_path / rel
+        if dst.is_symlink():
+            dst.unlink()
+            dst.mkdir(exist_ok=True)
+
+
+def create_temp_worktree(repo_root: Path, git_ref: str) -> Path:
+    repo_root = repo_root.resolve()
+    tmp_dir = Path(tempfile.mkdtemp(prefix="skip-bench-ab-"))
+    wt_path = tmp_dir / "base"
+    try:
+        _run_git(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "worktree",
+                "add",
+                "--detach",
+                str(wt_path),
+                git_ref,
+            ]
+        )
+        _populate_worktree_submodules(repo_root, wt_path)
+    except BaseException:
+        remove_temp_worktree(repo_root, wt_path)
+        raise
     return wt_path
 
 
 def remove_temp_worktree(repo_root: Path, wt_path: Path) -> None:
+    repo_root = repo_root.resolve()
+    removed = False
     try:
-        wt_lbt = wt_path / "skiplang" / "prelude" / "libbacktrace"
-        if wt_lbt.is_symlink():
-            wt_lbt.unlink()
-        subprocess.run(
+        _unlink_worktree_submodule_symlinks(wt_path)
+        proc = subprocess.run(
             [
                 "git",
                 "-C",
@@ -1101,11 +1166,20 @@ def remove_temp_worktree(repo_root: Path, wt_path: Path) -> None:
                 "worktree",
                 "remove",
                 "--force",
+                "--force",
                 str(wt_path),
             ],
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        removed = proc.returncode == 0
     finally:
         shutil.rmtree(wt_path.parent, ignore_errors=True)
+        if not removed:
+            subprocess.run(
+                ["git", "-C", str(repo_root), "worktree", "prune"],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
