@@ -2,6 +2,9 @@
 #define _GNU_SOURCE
 #endif
 
+#if defined(__APPLE__)
+#include <AvailabilityMacros.h>
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -565,25 +568,50 @@ void SKIP_posix_spawn_file_actions_addclose(void* file_actionsp, int64_t fd) {
   }
 }
 
-void SKIP_posix_spawn_file_actions_addopen(void* file_actionsp, int64_t fildes,
-                                           char* path, int64_t oflag,
-                                           int64_t mode) {
+int64_t SKIP_posix_dup_min_cloexec(int64_t fd, int64_t min_fd) {
+  if (fd < 0 || fd > INT_MAX) {
+    return (int64_t)(-EBADF);
+  }
+  if (min_fd < 0 || min_fd > INT_MAX) {
+    return (int64_t)(-EINVAL);
+  }
+  int dup_fd = fcntl((int)fd, F_DUPFD_CLOEXEC, (int)min_fd);
+  if (dup_fd == -1) {
+    return (int64_t)(-errno);
+  }
+  return (int64_t)dup_fd;
+}
+
+int64_t SKIP_posix_spawn_file_actions_addopen(void* file_actionsp,
+                                              int64_t fildes, char* path,
+                                              int64_t oflag, int64_t mode) {
   sk_string_check_c_safe(path);
+  if (fildes < 0 || fildes > INT_MAX) {
+    return (int64_t)(-EBADF);
+  }
   int rv = (int)posix_spawn_file_actions_addopen(
       (posix_spawn_file_actions_t*)file_actionsp, (int)fildes, path, (int)oflag,
       (mode_t)mode);
   if (rv != 0) {
-    errno = rv;
-    perror("posix_spawn_file_actions_addopen");
-    exit(EXIT_FAILURE);
+    return (int64_t)(-rv);
   }
+  return 0;
 }
 
 int64_t SKIP_posix_spawn_file_actions_addchdir(void* file_actionsp,
                                                char* path) {
   sk_string_check_c_safe(path);
-#if defined(__APPLE__) ||  \
-    (defined(__GLIBC__) && \
+#if defined(__APPLE__) && defined(__MAC_26_0) && \
+    defined(__MAC_OS_X_VERSION_MIN_REQUIRED) &&  \
+    __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
+  int rv = (int)posix_spawn_file_actions_addchdir(
+      (posix_spawn_file_actions_t*)file_actionsp, path);
+  if (rv != 0) {
+    return (int64_t)(-rv);
+  }
+  return 0;
+#elif defined(__APPLE__) || \
+    (defined(__GLIBC__) &&  \
      (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29)))
   int rv = (int)posix_spawn_file_actions_addchdir_np(
       (posix_spawn_file_actions_t*)file_actionsp, path);
@@ -629,6 +657,9 @@ char** create_argv(char* skargv) {
 
 int64_t SKIP_posix_spawnp_ex(char* skargv, char* skenvp, char* file_actionsp,
                              int64_t detach) {
+  if (skip_array_len(skargv) == 0) {
+    return (int64_t)(-EINVAL);
+  }
   char** argv = create_argv(skargv);
   char** envp = create_argv(skenvp);
 

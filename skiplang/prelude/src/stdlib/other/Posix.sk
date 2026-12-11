@@ -563,13 +563,19 @@ base class Stdio {
   | StdioFd(fd: Int)
 }
 
+@allow_tracked_call
+@cpp_extern("SKIP_posix_dup_min_cloexec")
+@no_alloc
+private untracked native fun rawDupMinCloexec(fd: Int, minFd: Int): Int;
+
 mutable class Popen(
   process: mutable Process,
   stdin: ?mutable IO.File,
   stdout: ?mutable IO.File,
   stderr: ?mutable IO.File,
 ) {
-  static fun create{
+  @allow_tracked_call
+  untracked static fun create{
     args: Array<String>,
     env: Map<String, String> = Map[],
     clear_env: Bool = false,
@@ -589,50 +595,91 @@ mutable class Popen(
     }
   }
 
+  private static fun liftFdAboveStdio(fd: Int): Result<Int, IO.Error> {
+    if (fd >= 3) return Success(fd);
+    lifted = rawDupMinCloexec(fd, 3);
+    close(fd);
+    if (lifted < 0) Failure(IO.Error(-lifted)) else Success(lifted)
+  }
+
+  private static fun liftPipeAboveStdio(pipe: Pipe): Result<Pipe, IO.Error> {
+    outFd = Popen::liftFdAboveStdio(pipe.output) match {
+    | Success(fd) -> fd
+    | Failure(err) ->
+      close(pipe.input);
+      return Failure(err)
+    };
+    inFd = Popen::liftFdAboveStdio(pipe.input) match {
+    | Success(fd) -> fd
+    | Failure(err) ->
+      close(outFd);
+      return Failure(err)
+    };
+    Success(Pipe(outFd, inFd))
+  }
+
+  private static fun stageStdio(
+    spec: Stdio,
+    stagedFds: mutable Vector<Int>,
+  ): Result<Stdio, IO.Error> {
+    spec match {
+    | StdioFd(fd) ->
+      // Stage through a CLOEXEC fd >= 3 before queueing any file actions so
+      // swapping/aliasing 0/1/2 never collides, invalid fds return EBADF
+      // cleanly, and dup2(staged, targetFd) always clears FD_CLOEXEC.
+      staged = rawDupMinCloexec(fd, 3);
+      if (staged < 0) {
+        Failure(IO.Error(-staged))
+      } else {
+        stagedFds.push(staged);
+        Success(StdioFd(staged))
+      }
+    | _ -> Success(spec)
+    }
+  }
+
   private static fun configureStdio(
     file_actions: mutable SpawnFileActions,
     spec: Stdio,
     targetFd: Int,
     isInput: Bool,
-  ): ?Pipe {
+  ): Result<?Pipe, IO.Error> {
     spec match {
-    | StdioInherit() -> None()
+    | StdioInherit() -> Success(None())
     | StdioPipe() ->
-      pipe = capturePipe();
+      pipe = Popen::liftPipeAboveStdio(capturePipe())?;
       childFd = if (isInput) pipe.output else pipe.input;
       file_actions.dup2(childFd, targetFd);
       file_actions.close(pipe.input);
       file_actions.close(pipe.output);
-      Some(pipe)
+      Success(Some(pipe))
     | StdioNull() ->
       flags = if (isInput) {
         open_flags(1, 0, 0, 0, 0, 0)
       } else {
         open_flags(0, 1, 0, 0, 0, 0)
       };
-      file_actions.open(targetFd, "/dev/null", flags, 0);
-      None()
+      rc = file_actions.rawOpen(targetFd, "/dev/null", flags, 0);
+      if (rc == 0) Success(None()) else Failure(IO.Error(-rc))
     | StdioFile(path) ->
       flags = if (isInput) {
         open_flags(1, 0, 0, 0, 0, 0)
       } else {
         open_flags(0, 1, 0, 1, 1, 0)
       };
-      file_actions.open(targetFd, path, flags, 0o666);
-      None()
+      rc = file_actions.rawOpen(targetFd, path, flags, 0o666);
+      if (rc == 0) Success(None()) else Failure(IO.Error(-rc))
     | StdioAppendFile(path) ->
       flags = if (isInput) {
         open_flags(1, 0, 0, 0, 0, 0)
       } else {
         open_flags(0, 1, 1, 0, 1, 0)
       };
-      file_actions.open(targetFd, path, flags, 0o666);
-      None()
+      rc = file_actions.rawOpen(targetFd, path, flags, 0o666);
+      if (rc == 0) Success(None()) else Failure(IO.Error(-rc))
     | StdioFd(fd) ->
-      if (fd != targetFd) {
-        file_actions.dup2(fd, targetFd)
-      };
-      None()
+      file_actions.dup2(fd, targetFd);
+      Success(None())
     }
   }
 
@@ -647,25 +694,73 @@ mutable class Popen(
     stderr: Stdio = StdioInherit(),
     detach: Bool = false,
   }: Result<mutable Popen, IO.Error> {
+    if (args.isEmpty()) {
+      return Failure(IO.Error(22))
+    };
+
+    stagedFds = mutable Vector<Int>[];
+    closeStaged = () -> {
+      for (fd in stagedFds) {
+        close(fd)
+      }
+    };
+
+    stagedStdin = Popen::stageStdio(stdin, stagedFds) match {
+    | Success(s) -> s
+    | Failure(err) ->
+      closeStaged();
+      return Failure(err)
+    };
+    stagedStdout = Popen::stageStdio(stdout, stagedFds) match {
+    | Success(s) -> s
+    | Failure(err) ->
+      closeStaged();
+      return Failure(err)
+    };
+    stagedStderr = Popen::stageStdio(stderr, stagedFds) match {
+    | Success(s) -> s
+    | Failure(err) ->
+      closeStaged();
+      return Failure(err)
+    };
+
     file_actions = SpawnFileActions::init();
-    stdin_pipe = Popen::configureStdio(
+    stdin_pipe: ?Pipe = None();
+    stdout_pipe: ?Pipe = None();
+    stderr_pipe: ?Pipe = None();
+    setupErr: ?IO.Error = None();
+
+    Popen::configureStdio(
       file_actions,
-      stdin,
+      stagedStdin,
       IO.stdin().fileno,
       true,
-    );
-    stdout_pipe = Popen::configureStdio(
-      file_actions,
-      stdout,
-      IO.stdout().fileno,
-      false,
-    );
-    stderr_pipe = Popen::configureStdio(
-      file_actions,
-      stderr,
-      IO.stderr().fileno,
-      false,
-    );
+    ) match {
+    | Success(p) -> !stdin_pipe = p
+    | Failure(err) -> !setupErr = Some(err)
+    };
+    if (setupErr.isNone()) {
+      Popen::configureStdio(
+        file_actions,
+        stagedStdout,
+        IO.stdout().fileno,
+        false,
+      ) match {
+      | Success(p) -> !stdout_pipe = p
+      | Failure(err) -> !setupErr = Some(err)
+      }
+    };
+    if (setupErr.isNone()) {
+      Popen::configureStdio(
+        file_actions,
+        stagedStderr,
+        IO.stderr().fileno,
+        false,
+      ) match {
+      | Success(p) -> !stderr_pipe = p
+      | Failure(err) -> !setupErr = Some(err)
+      }
+    };
 
     !env = if (clear_env) {
       env
@@ -676,27 +771,29 @@ mutable class Popen(
     };
     new_env = env.items().map(e -> `${e.i0}=${e.i1}`).collect(Array);
 
-    chdirErr: ?IO.Error = None();
-    cwd match {
-    | Some(path) ->
-      rc = file_actions.rawChdir(path);
-      if (rc != 0) {
-        // Fallback for systems without posix_spawn_file_actions_addchdir_np.
-        // ENOSYS is 38 on Linux and 78 on macOS.
-        if (rc == -38 || rc == -78) {
-          !args = Array["env", "-C", path].concat(args)
-        } else {
-          !chdirErr = Some(IO.Error(-rc))
+    if (setupErr.isNone()) {
+      cwd match {
+      | Some(path) ->
+        rc = file_actions.rawChdir(path);
+        if (rc != 0) {
+          // Fallback for systems without posix_spawn_file_actions_addchdir_np.
+          // ENOSYS is 38 on Linux and 78 on macOS.
+          if (rc == -38 || rc == -78) {
+            !args = Array["env", "-C", path, "--"].concat(args)
+          } else {
+            !setupErr = Some(IO.Error(-rc))
+          }
         }
+      | None() -> void
       }
-    | None() -> void
     };
 
-    p = chdirErr match {
+    p = setupErr match {
     | Some(err) -> Failure(err)
     | None() -> spawnpEx(args, new_env, file_actions, detach)
     };
     file_actions.destroy();
+    closeStaged();
 
     stdin_pipe.each(pipe -> close(pipe.output));
     stdout_pipe.each(pipe -> close(pipe.input));
@@ -802,7 +899,7 @@ mutable native class SpawnFileActions {
 
   @cpp_extern("SKIP_posix_spawn_file_actions_addopen")
   @no_alloc
-  mutable native fun open(fd: Int, path: String, oflag: Int, mode: Int): void;
+  mutable native fun rawOpen(fd: Int, path: String, oflag: Int, mode: Int): Int;
 
   @cpp_extern("SKIP_posix_spawn_file_actions_addchdir")
   @no_alloc
@@ -828,7 +925,8 @@ untracked native fun internalSpawnpEx(
   detach: Int,
 ): Int;
 
-fun spawnp(
+@allow_tracked_call
+untracked fun spawnp(
   argv: Array<String>,
   env: Array<String>,
   file_actions: readonly SpawnFileActions,

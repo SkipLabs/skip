@@ -189,4 +189,50 @@ fun testPopenPortableCwdAndDetach(): void {
   T.expectEq(out.trim(), "detached");
 }
 
+@test
+fun testPopenSpawnEdgeCases(): void {
+  // Empty args must fail cleanly instead of segfaulting.
+  T.expectTrue(Posix.Popen::spawn{args => Array[]}.isFailure());
+
+  // Invalid StdioFd must return Failure instead of aborting.
+  T.expectTrue(
+    Posix.Popen::spawn{
+      args => Array["true"],
+      stdout => Posix.StdioFd(-1),
+    }.isFailure(),
+  );
+
+  // Closing stdin pipe manually before wait() must not double-close or abort.
+  cat = Posix.Popen::spawn{
+    args => Array["cat"],
+    stdin => Posix.StdioPipe(),
+    stdout => Posix.StdioPipe(),
+  }.fromSuccess();
+  _ = cat.stdin.fromSome().write_all("hello-stdin\n".bytes()).fromSuccess();
+  cat.stdin.fromSome().close();
+  out = cat.stdout.fromSome().read_to_string().fromSuccess();
+  T.expectTrue(cat.wait().success());
+  T.expectEq(out, "hello-stdin\n");
+
+  // Swapping/redirecting fds via StdioFd (including CLOEXEC pipes) must not
+  // collide or close descriptors on exec.
+  pOut = Posix.pipe();
+  pErr = Posix.pipe();
+  p = Posix.Popen::spawn{
+    args => Array["sh", "-c", "printf 'to-out'; printf 'to-err' >&2"],
+    stdin => Posix.StdioNull(),
+    stdout => Posix.StdioFd(pOut.input),
+    stderr => Posix.StdioFd(pErr.input),
+  }.fromSuccess();
+  Posix.close(pOut.input);
+  Posix.close(pErr.input);
+  T.expectTrue(p.wait().success());
+  outFile = mutable IO.File(pOut.output);
+  errFile = mutable IO.File(pErr.output);
+  T.expectEq(outFile.read_to_string().fromSuccess(), "to-out");
+  T.expectEq(errFile.read_to_string().fromSuccess(), "to-err");
+  outFile.close();
+  errFile.close();
+}
+
 module end;
