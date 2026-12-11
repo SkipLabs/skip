@@ -35,8 +35,8 @@ fun flatten_tests(
   tests: readonly Map<String, readonly Sequence<Test>>,
 ): Array<(String, Test)> {
   result = mutable Vector[];
-  for (testSuite in tests.keys()) {
-    for (test in tests[testSuite]) {
+  for (testSuite in tests.keys().collect(Array).sorted()) {
+    for (test in tests[testSuite].collect(Array).sortedBy(t ~> t.name)) {
       result.push((testSuite, test))
     }
   };
@@ -435,6 +435,13 @@ untracked fun test_harness(
           "Number of shards for @test_sharded tests (defaults to min(jobs, 8))",
         ),
     )
+    .arg(
+      Cli.Arg::string("shard")
+        .long("shard")
+        .about(
+          "Run only container shard <index>/<total> (0-based, overrides SKTEST_SHARD)",
+        ),
+    )
     .arg(Cli.Arg::string("junitxml").about("Generate a JUnit XML report"))
     .arg(
       Cli.Arg::bool("verbose")
@@ -451,9 +458,9 @@ untracked fun test_harness(
     .parseArgs();
 
   // Worker subprocesses are re-exec'd with SKTEST_RANK set and read test
-  // indices from stdin. Clear SKTEST_RANK / SKTEST_JOBS / SKTEST_SHARDS before
-  // running tests so nested sktest invocations spawned by a test without
-  // clear_env run as independent harnesses.
+  // indices from stdin. Clear SKTEST_RANK / SKTEST_JOBS / SKTEST_SHARDS /
+  // SKTEST_SHARD before running tests so nested sktest invocations spawned by a
+  // test without clear_env run as independent harnesses.
   Environ.varOpt("SKTEST_RANK") match {
   | Some(_) ->
     worker_njobs = Environ.varOpt("SKTEST_JOBS") match {
@@ -471,6 +478,7 @@ untracked fun test_harness(
     Environ.remove_var("SKTEST_RANK");
     Environ.remove_var("SKTEST_JOBS");
     Environ.remove_var("SKTEST_SHARDS");
+    Environ.remove_var("SKTEST_SHARD");
     worker_tests = mergeShardedTests(tests, sharded_tests, worker_nshards);
     run_worker(flatten_tests(worker_tests))
   | None() -> void
@@ -486,10 +494,14 @@ untracked fun test_harness(
   | Some(s) -> max(1, s)
   | None() -> parseShardsEnv(Environ.varOpt("SKTEST_SHARDS"), njobs)
   };
+  containerShard = args.maybeGetString("shard") match {
+  | Some(s) -> parseContainerShardEnv(Some(s))
+  | None() -> parseContainerShardEnv(Environ.varOpt("SKTEST_SHARD"))
+  };
   all_tests = mergeShardedTests(tests, sharded_tests, nshards);
 
   if (args.getBool("list")) {
-    all_tests.keys().each(print_string);
+    all_tests.keys().collect(Array).sorted().each(print_string);
     skipExit(0)
   };
 
@@ -502,24 +514,42 @@ untracked fun test_harness(
 
   nameFilter = args.maybeGetString("filter").default("");
 
-  // Parent-only, before forking: give the harness a chance to prepare shared
-  // artifacts for the workers to read (only for the tests that will run).
-  parent_setup(njobs, (suite, name) ~>
-    matchesFilters(suite, name, suiteFilters, nameFilter)
-  );
-
   flat_tests = flatten_tests(all_tests);
-  work_queue = mutable Vector<Int>[];
+  matching = mutable Vector<Int>[];
   for ((idx, entry) in flat_tests.items()) {
     (testSuite, test) = entry;
     if (matchesFilters(testSuite, test.name, suiteFilters, nameFilter)) {
-      work_queue.push(idx)
+      matching.push(idx)
     }
   };
+  work_queue = containerShard match {
+  | Some(shard) -> shard.slice(matching)
+  | None() -> matching.toArray()
+  };
+
+  selected = containerShard match {
+  | Some(_) ->
+    s = mutable UnorderedSet<(String, String)>[];
+    for (idx in work_queue) {
+      (testSuite, test) = flat_tests[idx];
+      s.insert((testSuite, test.name))
+    };
+    Some(s.chill())
+  | None() -> None()
+  };
+
+  // Parent-only, before forking: give the harness a chance to prepare shared
+  // artifacts for the workers to read (only for the tests that will run).
+  parent_setup(njobs, (suite, name) ~>
+    selected match {
+    | Some(set) -> set.contains((suite, name))
+    | None() -> matchesFilters(suite, name, suiteFilters, nameFilter)
+    }
+  );
 
   success = WorkQueue::create(
     flat_tests,
-    work_queue.toArray(),
+    work_queue,
     njobs,
     nshards,
     reporters,

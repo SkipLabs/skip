@@ -1,6 +1,33 @@
 module SKTest;
 
 value class Shard{index: Int, count: Int} uses Equality, Show {
+  static fun parse(raw: String): Shard {
+    trimmed = raw.trim();
+    (indexStr, rest) = trimmed.splitFirst("/");
+    if (rest == "" || rest.contains("/")) {
+      invariant_violation(
+        `Invalid shard '${raw}': expected '<index>/<count>' (e.g. '0/2')`,
+      )
+    };
+    index = indexStr.trim().toIntOption() match {
+    | Some(n) -> n
+    | None() ->
+      invariant_violation(
+        `Invalid shard '${raw}': expected integer index before '/'`,
+      )
+    };
+    count = rest.trim().toIntOption() match {
+    | Some(n) -> n
+    | None() ->
+      invariant_violation(
+        `Invalid shard '${raw}': expected integer count after '/'`,
+      )
+    };
+    shard = Shard{index, count};
+    shard.validateBounds();
+    shard
+  }
+
   fun toString(): String {
     `${this.index}/${this.count}`
   }
@@ -114,6 +141,19 @@ fun parseShardsEnv(env: ?String, njobs: Int): Int {
       | Some(n) -> max(1, n)
       | None() -> invariant_violation(`Invalid SKTEST_SHARDS value: '${raw}'`)
       }
+    }
+  }
+}
+
+fun parseContainerShardEnv(env: ?String): ?Shard {
+  env match {
+  | None() -> None()
+  | Some(raw) ->
+    trimmed = raw.trim();
+    if (trimmed == "") {
+      None()
+    } else {
+      Some(Shard::parse(trimmed))
     }
   }
 }
