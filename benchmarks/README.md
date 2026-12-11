@@ -5,9 +5,11 @@ Fine-grained, reproducible benchmarks for reproducing numbers cited on PRs
 codegen regressions before merging.
 
 Benchmarks are **not run on CI** (no `Skargo.toml` is tracked under
-`benchmarks/`). They are designed so any contributor can find and run the exact
-subset relevant to a diff in seconds, either as saved before/after JSON
-snapshots or via counterbalanced interleaved A/B runs.
+`benchmarks/`; `make check-sh` / `fast-checks` only runs fast stdlib catalog
+and harness checks: `benchmarks/run.py list`, `benchmarks/test_harness.py`, and
+`bin/ci_benchmarks.py selftest`). They are designed so any contributor can find
+and run the exact subset relevant to a diff in seconds, either as saved
+before/after JSON snapshots or via counterbalanced interleaved A/B runs.
 
 ## Quick start
 
@@ -131,3 +133,4 @@ Every benchmark carries its PR numbers (`./benchmarks/run.py list --pr <N>`).
 2. Register a `BenchmarkDef` in the matching `benchmarks/lib/suite_*.py` module with accurate `source_paths` globs (so `for-diff` discovers it) and `prs` numbers.
 3. Verify with `./benchmarks/run.py run <your-bench-id> --quick` and `./benchmarks/run.py ab --base origin/main <your-bench-id>`.
 4. Never commit a `Skargo.toml` under `benchmarks/` (the runner generates scratch manifests under `benchmarks/.build/`, keeping CI unaffected).
+5. Adding or editing a benchmark workload (`suite_*.py`, `*.c`, `*.sk`, `*.mjs`) does **not** require unit tests — verify locally with `--quick` (or apply the `run-benchmarks` PR label). Changes to harness plumbing (`benchmarks/lib/{bench_harness,catalog}.py`, `benchmarks/run.py`, `bin/ci_benchmarks.py`) should keep `benchmarks/test_harness.py` / `bin/ci_benchmarks.py selftest` up to date.
