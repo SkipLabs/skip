@@ -421,6 +421,136 @@ fun benchParallelMap(quick: Bool): Int {
     ser.getArray(ctx, SKStore.IID(0))[0].value
 }
 
+// 7. lazy-evict-keys: TLazyDir.evictKeys batch eviction throughput,
+// post-eviction upstream update speedup vs unevicted dead keys, and
+// O(|batch| + |removed edges|) reverse-chain + active-reader eviction (#2087).
+fun benchLazyEvictKeys(quick: Bool): Int {
+  n = if (quick) 2000 else 10000;
+  rows = Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(i)));
+  allKeys: Array<SKStore.Key> = Array::fillBy(n, i -> SKStore.IID(i));
+
+  // Context A: un-evicted dead keys — mutating upstream must invalidate all n.
+  ctxUn = SKStore.Context::mcreate{};
+  inUn = ctxUn.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ev_un_in/"),
+    rows,
+  );
+  lzUn = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxUn,
+    SKStore.DirName::create("/ev_un_lz/"),
+    (c, _self, k) ~> Array[SKStore.IntFile(inUn.getArray(c, k)[0].value * 3)],
+    false,
+  );
+  acc = 0;
+  for (i in Range(0, n)) !acc = acc + lzUn.get(ctxUn, SKStore.IID(i)).value;
+  ctxUn.update();
+
+  tUn0 = Time.time_ns();
+  for (i in Range(0, n)) {
+    inUn.writeArray(ctxUn, SKStore.IID(i), Array[SKStore.IntFile(i + 1)])
+  };
+  ctxUn.update();
+  tUn1 = Time.time_ns();
+
+  // Context B: evict all n dead keys first, then mutate upstream.
+  ctxEv = SKStore.Context::mcreate{};
+  inEv = ctxEv.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ev_ev_in/"),
+    rows,
+  );
+  lzEvName = SKStore.DirName::create("/ev_ev_lz/");
+  lzEv = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxEv,
+    lzEvName,
+    (c, _self, k) ~> Array[SKStore.IntFile(inEv.getArray(c, k)[0].value * 3)],
+    false,
+  );
+  for (i in Range(0, n)) !acc = acc + lzEv.get(ctxEv, SKStore.IID(i)).value;
+  ctxEv.update();
+
+  tEv0 = Time.time_ns();
+  evicted = ctxEv.unsafeGetLazyDir(lzEvName).typed().evictKeys(ctxEv, allKeys);
+  tEv1 = Time.time_ns();
+
+  tPost0 = Time.time_ns();
+  for (i in Range(0, n)) {
+    inEv.writeArray(ctxEv, SKStore.IID(i), Array[SKStore.IntFile(i + 1)])
+  };
+  ctxEv.update();
+  tPost1 = Time.time_ns();
+
+  // Context C: reverse-ordered dependency chain alongside externally-read keys.
+  chainLen = if (quick) 500 else 2000;
+  ctxCh = SKStore.Context::mcreate{};
+  inCh = ctxCh.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ev_ch_in/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  reqCh = ctxCh.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ev_ch_req/"),
+    Array::fillBy(chainLen, i ->
+      (SKStore.IID(chainLen + i), SKStore.IntFile(i))
+    ),
+  );
+  lzChName = SKStore.DirName::create("/ev_ch_lz/");
+  lzCh = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxCh,
+    lzChName,
+    (c, self, k) ~> {
+      if (k.value == 0) {
+        inCh.getArray(c, SKStore.IID(0))
+      } else if (k.value < chainLen) {
+        Array[SKStore.IntFile(self.get(c, SKStore.IID(k.value - 1)).value + 1)]
+      } else {
+        Array[
+          SKStore.IntFile(inCh.getArray(c, SKStore.IID(0))[0].value + k.value),
+        ]
+      }
+    },
+    false,
+  );
+  _outCh = reqCh.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxCh,
+    SKStore.DirName::create("/ev_ch_out/"),
+    (c, w, k, _vs) ~> w.setArray(k, lzCh.getArray(c, k)),
+  );
+  !acc = acc + lzCh.get(ctxCh, SKStore.IID(chainLen - 1)).value;
+  ctxCh.update();
+
+  // Pass externally-read keys + reverse-ordered chain [0..chainLen-1].
+  batchKeys: Array<SKStore.Key> = Array::fillBy(chainLen * 2, i -> {
+    if (i < chainLen) SKStore.IID(chainLen + i) else SKStore.IID(i - chainLen)
+  });
+  tCh0 = Time.time_ns();
+  evictedChain = ctxCh
+    .unsafeGetLazyDir(lzChName)
+    .typed()
+    .evictKeys(ctxCh, batchKeys);
+  tCh1 = Time.time_ns();
+
+  emitMetric("evict_dead_ms", elapsedMs(tEv0, tEv1), "ms");
+  emitMetric("unevicted_update_ms", elapsedMs(tUn0, tUn1), "ms");
+  emitMetric("post_evict_update_ms", elapsedMs(tPost0, tPost1), "ms");
+  emitMetric("evict_chain_ms", elapsedMs(tCh0, tCh1), "ms");
+  acc + evicted + evictedChain
+}
+
 fun main(): void {
   args = Environ.args().collect(Array);
   if (args.size() < 2) {
@@ -437,6 +567,7 @@ fun main(): void {
   | "mhandle-unchanged" -> benchMHandleUnchanged(quick)
   | "lazy-update-churn" -> benchLazyUpdateChurn(quick)
   | "parallel-map" -> benchParallelMap(quick)
+  | "lazy-evict-keys" -> benchLazyEvictKeys(quick)
   | _ ->
     print_error(`Unknown skstore benchmark: ${name}`);
     skipExit(1)
