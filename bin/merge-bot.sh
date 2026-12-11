@@ -1109,6 +1109,111 @@ tui_fit() { # $1=string $2=width -> string truncated/padded to exactly width cha
     printf '%s%*s' "$s" "$((w - ${#s}))" ""
 }
 
+tui_ellipsize() { # $1=string $2=width -> string trimmed to <= width chars with ellipsis if truncated
+    local s=$1 w=$2 ell="…"
+    s=${s//$'\t'/  }
+    s=${s//$'\r'/}
+    s=${s//$'\n'/ }
+    [ "$w" -le 0 ] && return 0
+    if [ "${#s}" -le "$w" ]; then
+        printf '%s' "$s"
+        return 0
+    fi
+    # In single-byte locales (e.g. LC_ALL=C), UTF-8 ellipsis counts as 3 bytes.
+    [ "${#ell}" -gt 1 ] && ell="..."
+    if [ "$w" -le "${#ell}" ]; then
+        printf '%s' "${s:0:$w}"
+    else
+        printf '%s%s' "${s:0:$((w - ${#ell}))}" "$ell"
+    fi
+}
+
+TUI_WRAPPED=()
+tui_wrap() { # $1=text $2=width [$3=cont_indent]; populates TUI_WRAPPED array without forks
+    local s=$1 w=$2 indent=${3:-}
+    TUI_WRAPPED=()
+    s=${s//$'\t'/  }
+    s=${s//$'\r'/}
+    s=${s//$'\n'/ }
+    if [ "$w" -lt 1 ]; then w=1; fi
+    if [ "${#s}" -le "$w" ]; then
+        TUI_WRAPPED=("$s")
+        return 0
+    fi
+    local first=1 avail chunk pre nextc
+    while [ -n "$s" ]; do
+        if [ "$first" = "1" ]; then
+            avail=$w
+        else
+            if [ $((w - ${#indent})) -lt 8 ]; then
+                indent=""
+            fi
+            avail=$((w - ${#indent}))
+        fi
+        if [ "${#s}" -le "$avail" ]; then
+            if [ "$first" = "1" ]; then
+                TUI_WRAPPED+=("$s")
+            else
+                TUI_WRAPPED+=("${indent}${s}")
+            fi
+            break
+        fi
+        chunk=${s:0:$avail}
+        nextc=${s:$avail:1}
+        if [ "$nextc" = " " ]; then
+            s=${s:$((avail + 1))}
+            while [ "${s:0:1}" = " " ]; do s=${s:1}; done
+        else
+            pre=${chunk% *}
+            if [ "$pre" != "$chunk" ] && [ -n "${pre// /}" ]; then
+                chunk=$pre
+                s=${s:$((${#pre} + 1))}
+                while [ "${s:0:1}" = " " ]; do s=${s:1}; done
+            else
+                s=${s:$avail}
+            fi
+        fi
+        if [ "$first" = "1" ]; then
+            TUI_WRAPPED+=("$chunk")
+            first=0
+        else
+            TUI_WRAPPED+=("${indent}${chunk}")
+        fi
+    done
+}
+
+tui_push_wrapped() { # $1=ansi_prefix $2=text $3=width [$4=cont_indent]; appends boxed rows to caller's frame[]
+    local pfx=$1 text=$2 w=$3 indent=${4:-} seg
+    tui_wrap "$text" "$w" "$indent"
+    for seg in ${TUI_WRAPPED[@]+"${TUI_WRAPPED[@]}"}; do
+        if [ -n "$pfx" ]; then
+            frame+=("│ ${pfx}$(tui_fit "$seg" "$w")${C_RESET} │")
+        else
+            frame+=("│ $(tui_fit "$seg" "$w") │")
+        fi
+    done
+}
+
+tui_emit_log_rows() { # $1=board_json $2=logroom $3=width; appends up to $logroom boxed LOG rows to caller's frame[]
+    local d=$1 logroom=$2 cw=$3 line seg
+    [ "$logroom" -gt 0 ] || return 0
+    local -a raw_logs=() wrapped_logs=()
+    while IFS= read -r line; do raw_logs+=("$line"); done < <(jq -r '(.log // [])[]' <<<"$d" | tail -n "$logroom")
+    for line in ${raw_logs[@]+"${raw_logs[@]}"}; do
+        tui_wrap "$line" "$cw" "  "
+        for seg in ${TUI_WRAPPED[@]+"${TUI_WRAPPED[@]}"}; do
+            wrapped_logs+=("$seg")
+        done
+    done
+    local total=${#wrapped_logs[@]} start=0 i
+    if [ "$total" -gt "$logroom" ]; then
+        start=$((total - logroom))
+    fi
+    for ((i = start; i < total; i++)); do
+        frame+=("│ ${C_DIM}$(tui_fit "${wrapped_logs[$i]}" "$cw")${C_RESET} │")
+    done
+}
+
 tui_hline() { # $1=left $2=title (with spaces) $3=right $4=width [$5=dash char, default ─]
     local left=$1 title=$2 right=$3 w=$4 dash=${5:-─} t
     t="$dash$title "
@@ -1251,16 +1356,16 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     if [[ "$alive_str" == RUNNING* ]]; then
         if [ "$paused_str" = "true" ]; then
             bot_badge="PAUSED"
-            frame+=("│ ${C_YELLOW}${C_BOLD}$(tui_fit "⏸ DAEMON PAUSED (${alive_str#RUNNING }) — press p to resume${today_str}" "$cw")${C_RESET} │")
+            tui_push_wrapped "${C_YELLOW}${C_BOLD}" "⏸ DAEMON PAUSED (${alive_str#RUNNING }) — press p to resume${today_str}" "$cw" "  "
         else
             bot_badge="RUNNING"
-            frame+=("│ ${C_GREEN}${C_BOLD}$(tui_fit "● DAEMON $alive_str  (s:stop · p:pause)${today_str}" "$cw")${C_RESET} │")
+            tui_push_wrapped "${C_GREEN}${C_BOLD}" "● DAEMON $alive_str  (s:stop · p:pause)${today_str}" "$cw" "  "
         fi
         if [ -n "$cur_act" ]; then
             if [[ "$cur_el" =~ ^[0-9]+$ ]]; then
-                frame+=("│ ${C_CYAN}${C_BOLD}$(tui_fit "▶ current: $cur_act ($(tui_fmt_dur "$cur_el"))" "$cw")${C_RESET} │")
+                tui_push_wrapped "${C_CYAN}${C_BOLD}" "▶ current: $cur_act ($(tui_fmt_dur "$cur_el"))" "$cw" "           "
             else
-                frame+=("│ ${C_CYAN}${C_BOLD}$(tui_fit "▶ current: $cur_act" "$cw")${C_RESET} │")
+                tui_push_wrapped "${C_CYAN}${C_BOLD}" "▶ current: $cur_act" "$cw" "           "
             fi
         fi
     else
@@ -1269,12 +1374,12 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             daemon_line="${daemon_line}  ${alive_str#not running }"
         fi
         daemon_line="${daemon_line}${today_str}"
-        frame+=("│ ${C_RED}${C_BOLD}$(tui_fit "$daemon_line" "$cw")${C_RESET} │")
+        tui_push_wrapped "${C_RED}${C_BOLD}" "$daemon_line" "$cw" "  "
     fi
     # next action line (what the scheduler will pick next)
     act=$(jq -r '.decision.action // "error"' <<<"$d")
     if [ "$act" = "error" ] && jq -e 'has("error")' <<<"$d" >/dev/null 2>&1; then
-        frame+=("│ ${C_RED}$(tui_fit "⚠ $(jq -r .error <<<"$d") — retrying; see $LOG_FILE" "$cw")${C_RESET} │")
+        tui_push_wrapped "${C_RED}" "⚠ $(jq -r .error <<<"$d") — retrying; see $LOG_FILE" "$cw" "  "
     fi
     case "$act" in
         wait-inflight)
@@ -1294,20 +1399,20 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     ;;
             esac
             if [ "$rcnt" -gt 1 ]; then
-                frame+=("│ ${C_BLUE}$(tui_fit "  next:    wait on ${rcnt} racing PRs (up-to-date + CI running)${next_str}" "$cw")${C_RESET} │")
+                tui_push_wrapped "${C_BLUE}" "  next:    wait on ${rcnt} racing PRs (up-to-date + CI running)${next_str}" "$cw" "           "
             else
-                frame+=("│ ${C_BLUE}$(tui_fit "  next:    wait on #$pr (up-to-date + CI running)${next_str}" "$cw")${C_RESET} │")
+                tui_push_wrapped "${C_BLUE}" "  next:    wait on #$pr (up-to-date + CI running)${next_str}" "$cw" "           "
             fi ;;
         rebase)
             pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
-            frame+=("│ ${C_YELLOW}$(tui_fit "  next:    REBASE #$pr (est $(tui_fmt_dur "$est"))" "$cw")${C_RESET} │") ;;
+            tui_push_wrapped "${C_YELLOW}" "  next:    REBASE #$pr (est $(tui_fmt_dur "$est"))" "$cw" "           " ;;
         wait)
             pr=$(jq -r '.decision.pr // "?"' <<<"$d")
-            frame+=("│ ${C_GREEN}$(tui_fit "  next:    WAIT — #$pr is green+up-to-date, expecting merge" "$cw")${C_RESET} │") ;;
+            tui_push_wrapped "${C_GREEN}" "  next:    WAIT — #$pr is green+up-to-date, expecting merge" "$cw" "           " ;;
         idle)
-            frame+=("│ ${C_DIM}$(tui_fit "  next:    idle — no green+queued PRs right now" "$cw")${C_RESET} │") ;;
+            tui_push_wrapped "${C_DIM}" "  next:    idle — no green+queued PRs right now" "$cw" "           " ;;
         *)
-            frame+=("│ $(tui_fit "  next:    $act" "$cw") │") ;;
+            tui_push_wrapped "" "  next:    $act" "$cw" "           " ;;
     esac
     if [ "$UI_HELP" = "1" ]; then
         frame+=("$(tui_hline '├' ' HELP & KEYBINDINGS (press ?, h, or Esc to close) ' '┤' "$W")")
@@ -1357,7 +1462,13 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         local logroom=$((H - 2 - ${#frame[@]} - 1 - extra))
         [ "$logroom" -lt 0 ] && logroom=0
         local -a all_logrows=()
-        while IFS= read -r line; do all_logrows+=("$line"); done < <(jq -r '(.log // [])[]' <<<"$d")
+        local seg
+        while IFS= read -r line; do
+            tui_wrap "$line" "$cw" "  "
+            for seg in ${TUI_WRAPPED[@]+"${TUI_WRAPPED[@]}"}; do
+                all_logrows+=("$seg")
+            done
+        done < <(jq -r '(.log // [])[]' <<<"$d")
         UI_LOG_TOTAL=${#all_logrows[@]}
         local max_scroll=$((UI_LOG_TOTAL - logroom))
         [ "$max_scroll" -lt 0 ] && max_scroll=0
@@ -1387,7 +1498,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         local dj
         dj=$(jq -c --argjson n "$UI_SEL_PR" '(.dash // [])[] | select(.number == $n)' <<<"$d" 2>/dev/null | head -n 1 || true)
         if [ -z "$dj" ]; then
-            frame+=("│ $(tui_fit "  PR #$UI_SEL_PR is no longer in the queue" "$cw") │")
+            tui_push_wrapped "" "  PR #$UI_SEL_PR is no longer in the queue" "$cw" "  "
         else
             local d_title d_author d_branch d_head d_bkt d_mss d_ci d_est d_cdone d_ctot d_via d_sreason
             d_title=$(jq -r '.title // ""' <<<"$dj")
@@ -1402,19 +1513,19 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             d_ctot=$(jq -r '.checksTotal // 0' <<<"$dj")
             d_sreason=$(jq -r '.stackedReason // ""' <<<"$dj")
             d_via=$(jq -r 'if (.hasAuto // false) and (.hasLabel // false) then "auto+label" elif (.viaLabel // false) or (.hasLabel // false) then "label" else "auto" end' <<<"$dj")
-            frame+=("│ ${C_BOLD}$(tui_fit "  #$UI_SEL_PR  $d_title" "$cw")${C_RESET} │")
-            frame+=("│ $(tui_fit "  Author: @$d_author   Branch: $d_branch   Head: $d_head" "$cw") │")
-            frame+=("│ $(tui_fit "  Bucket: $d_bkt   Queue: $d_via   Merge: $d_mss" "$cw") │")
-            frame+=("│ $(tui_fit "  CI: $d_ci (${d_cdone}/${d_ctot} checks)   Est: $(tui_fmt_dur "$d_est")" "$cw") │")
+            tui_push_wrapped "${C_BOLD}" "  #$UI_SEL_PR  $d_title" "$cw" "    "
+            tui_push_wrapped "" "  Author: @$d_author   Branch: $d_branch   Head: $d_head" "$cw" "    "
+            tui_push_wrapped "" "  Bucket: $d_bkt   Queue: $d_via   Merge: $d_mss" "$cw" "    "
+            tui_push_wrapped "" "  CI: $d_ci (${d_cdone}/${d_ctot} checks)   Est: $(tui_fmt_dur "$d_est")" "$cw" "    "
             if [ -n "$d_sreason" ]; then
-                frame+=("│ ${C_CYAN}$(tui_fit "  Stacked: $d_sreason" "$cw")${C_RESET} │")
+                tui_push_wrapped "${C_CYAN}" "  Stacked: $d_sreason" "$cw" "    "
             fi
             local -a dfails=()
             while IFS= read -r line; do [ -n "$line" ] && dfails+=("$line"); done < <(jq -r '(.failed // [])[]' <<<"$dj")
             if [ "${#dfails[@]}" -gt 0 ]; then
-                frame+=("│ ${C_RED}$(tui_fit "  Failing checks (${#dfails[@]}):" "$cw")${C_RESET} │")
+                tui_push_wrapped "${C_RED}" "  Failing checks (${#dfails[@]}):" "$cw" "    "
                 for line in "${dfails[@]}"; do
-                    frame+=("│ ${C_RED}$(tui_fit "    - $line" "$cw")${C_RESET} │")
+                    tui_push_wrapped "${C_RED}" "    - $line" "$cw" "      "
                 done
             fi
             # Show latest fixer verdict if present on disk
@@ -1428,7 +1539,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 done
                 if [ -n "$vfile" ]; then
                     vline=$(head -n 1 "$vfile" 2>/dev/null || true)
-                    frame+=("│ ${C_YELLOW}$(tui_fit "  Last fixer verdict: $vline" "$cw")${C_RESET} │")
+                    tui_push_wrapped "${C_YELLOW}" "  Last fixer verdict: $vline" "$cw" "    "
                 fi
             fi
         fi
@@ -1529,7 +1640,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), ((.checksDone // 0)|tostring), ((.checksTotal // 0)|tostring), .title] | @tsv' <<<"$d")
         if [ "${#racing_rows[@]}" -gt 1 ]; then
             frame+=("$(tui_hline '├' ' RACING (up-to-date + auto-merge + CI running) ' '┤' "$W")")
-            local w_rpr=4 w_rmss=7 w_rchk=0 rnum rmss rdone rtot rchk rtitle rline
+            local w_rpr=4 w_rmss=7 w_rchk=0 rnum rmss rdone rtot rchk rtitle rline rindent
             for line in "${racing_rows[@]}"; do
                 IFS=$'\t' read -r rnum rmss rdone rtot rtitle <<<"$line"
                 [ $((${#rnum} + 1)) -gt "$w_rpr" ] && w_rpr=$((${#rnum} + 1))
@@ -1539,6 +1650,11 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     [ "${#rchk}" -gt "$w_rchk" ] && w_rchk=${#rchk}
                 fi
             done
+            if [ "$w_rchk" -gt 0 ]; then
+                printf -v rindent '%*s' "$((2 + w_rpr + 2 + w_rchk + 2 + w_rmss + 2))" ""
+            else
+                printf -v rindent '%*s' "$((2 + w_rpr + 2 + w_rmss + 2))" ""
+            fi
             for line in "${racing_rows[@]}"; do
                 IFS=$'\t' read -r rnum rmss rdone rtot rtitle <<<"$line"
                 if [ "$w_rchk" -gt 0 ]; then
@@ -1548,7 +1664,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 else
                     printf -v rline '  %-*s  %-*s  %s' "$w_rpr" "#$rnum" "$w_rmss" "$rmss" "$rtitle"
                 fi
-                frame+=("│ ${C_BLUE}$(tui_fit "$rline" "$cw")${C_RESET} │")
+                tui_push_wrapped "${C_BLUE}" "$rline" "$cw" "$rindent"
             done
         fi
         local -a rows=()
@@ -1657,7 +1773,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             frame+=("$(tui_hline '├' ' IN-FLIGHT WORKTREES ' '┤' "$W")")
             for line in "${rows[@]}"; do
                 IFS=$'\t' read -r wname head branch dirty <<<"$line"
-                frame+=("│ ${C_CYAN}$(tui_fit "  $wname  head=$head  branch=$branch  dirty=$dirty" "$cw")${C_RESET} │")
+                tui_push_wrapped "${C_CYAN}" "  $wname  head=$head  branch=$branch  dirty=$dirty" "$cw" "    "
             done
         fi
         # log fills whatever height remains (reserve 1 row if a status message is active)
@@ -1671,16 +1787,10 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             log_hdr=" LOG (last: $(tui_fmt_dur "$log_age") ago) "
         fi
         frame+=("$(tui_hline '├' "$log_hdr" '┤' "$W")")
-        local -a logrows=()
-        if [ "$logroom" -gt 0 ]; then
-            while IFS= read -r line; do logrows+=("$line"); done < <(jq -r '(.log // [])[]' <<<"$d" | tail -n "$logroom")
-        fi
-        for line in ${logrows[@]+"${logrows[@]}"}; do
-            frame+=("│ ${C_DIM}$(tui_fit "$line" "$cw")${C_RESET} │")
-        done
+        tui_emit_log_rows "$d" "$logroom" "$cw"
     fi
     if [ -n "$UI_MSG" ]; then
-        frame+=("│ ${C_BOLD}$(tui_fit "$UI_MSG" "$cw")${C_RESET} │")
+        frame+=("│ ${C_BOLD}$(tui_fit "$(tui_ellipsize "$UI_MSG" "$cw")" "$cw")${C_RESET} │")
     fi
     # pad body so the box fills the full window height (H - 2 inner rows)
     local body_h=$((H - 2))
@@ -4537,6 +4647,18 @@ EOF
     check "tui_fit strips CR and flattens LF" "ab c  " "$(tui_fit $'a\rb\nc' 6)"
     check "tui_hline width (chars)" "20" "$(tui_hline '+' ' Q ' '+' 20 '-' | wc -m | tr -d ' ')"
     check "tui_hline corners" "+- Q  -------+" "$(tui_hline '+' ' Q ' '+' 14 '-')"
+    check "tui_ellipsize: keeps short strings and adds ellipsis when truncated" "hi/hello..." \
+        "$(tui_ellipsize "hi" 8)/$(tui_ellipsize "hello world" 8)"
+    tui_wrap "alpha beta gamma delta" 12 "  "
+    check "tui_wrap: word-breaks with continuation indent" "alpha beta|  gamma|  delta" \
+        "$(IFS='|'; printf '%s' "${TUI_WRAPPED[*]}")"
+    tui_wrap "    superlongunbrokentoken" 10 "  "
+    check "tui_wrap: hard-breaks indented unbroken token without looping" "    superl|  ongunbro|  kentoken" \
+        "$(IFS='|'; printf '%s' "${TUI_WRAPPED[*]}")"
+    local td_wrap_out
+    td_wrap_out=$(COLUMNS=60 LINES=20 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":["very long log message that definitely exceeds fifty six columns and ends with SENTINEL_TAIL"]}' 5 </dev/null)
+    check "tui_draw: wraps long LOG lines instead of truncating their tail" "1/1" \
+        "$(grep -c 'very long log message' <<<"$td_wrap_out")/$(grep -c 'SENTINEL_TAIL' <<<"$td_wrap_out")"
 
     # tui_size: returns 0 under set -e for normal sizes and clamps tiny sizes
     local ts_rc=0
