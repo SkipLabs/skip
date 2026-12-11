@@ -53,6 +53,56 @@ base class Event uses Equality {
   | TimeoutEvent()
 }
 
+// Strictly decode one UTF-8 scalar value starting at `offset`.
+// Returns Some((char, byteLen)) on valid UTF-8, or None() on invalid/truncated
+// sequences (overlong encodings, surrogates, > U+10FFFF, bad continuation bytes).
+fun decodeUtf8Char(bytes: readonly Bytes, offset: Int): ?(Char, Int) {
+  n = bytes.size();
+  if (offset < 0 || offset >= n) return None();
+  b0 = bytes[offset].toInt();
+  if (b0 < 0x80) {
+    return Some((Char::fromCode(b0), 1))
+  };
+  if (b0 >= 0xC2 && b0 <= 0xDF) {
+    if (offset + 1 >= n) return None();
+    b1 = bytes[offset + 1].toInt();
+    if (b1.and(0xC0) != 0x80) return None();
+    cp = b0.and(0x1F).shl(6).or(b1.and(0x3F));
+    return Some((Char::fromCode(cp), 2))
+  };
+  if (b0 >= 0xE0 && b0 <= 0xEF) {
+    if (offset + 2 >= n) return None();
+    b1 = bytes[offset + 1].toInt();
+    b2 = bytes[offset + 2].toInt();
+    if (b1.and(0xC0) != 0x80 || b2.and(0xC0) != 0x80) return None();
+    // Reject overlong 3-byte sequences and UTF-16 surrogates (U+D800..U+DFFF).
+    if (b0 == 0xE0 && b1 < 0xA0) return None();
+    if (b0 == 0xED && b1 >= 0xA0) return None();
+    cp = b0.and(0x0F).shl(12).or(b1.and(0x3F).shl(6)).or(b2.and(0x3F));
+    return Some((Char::fromCode(cp), 3))
+  };
+  if (b0 >= 0xF0 && b0 <= 0xF4) {
+    if (offset + 3 >= n) return None();
+    b1 = bytes[offset + 1].toInt();
+    b2 = bytes[offset + 2].toInt();
+    b3 = bytes[offset + 3].toInt();
+    if (b1.and(0xC0) != 0x80 || b2.and(0xC0) != 0x80 || b3.and(0xC0) != 0x80) {
+      return None()
+    };
+    // Reject overlong 4-byte sequences and codepoints > U+10FFFF.
+    if (b0 == 0xF0 && b1 < 0x90) return None();
+    if (b0 == 0xF4 && b1 > 0x8F) return None();
+    cp = b0
+      .and(0x07)
+      .shl(18)
+      .or(b1.and(0x3F).shl(12))
+      .or(b2.and(0x3F).shl(6))
+      .or(b3.and(0x3F));
+    return Some((Char::fromCode(cp), 4))
+  };
+  None()
+}
+
 // Parse raw terminal input bytes (ASCII, UTF-8, CSI/SS3 escape sequences) into
 // a structured Key.
 fun parseKeyBytes(bytes: readonly Bytes): Key {

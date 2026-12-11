@@ -185,4 +185,35 @@ fun testSizeEnvFallbackAndClamp(): void {
   Posix.close(p.input);
 }
 
+@test
+fun testWithScreenAndPromptLine(): void {
+  inPipe = Posix.pipe();
+  outPipe = Posix.pipe();
+
+  // Write typed text with a backspace and Enter, plus a Ctrl-D line after.
+  typed = "ab\x7fcé\r\x04".bytes();
+  _ = Posix.write(inPipe.input, typed.ptr(), typed.size());
+
+  // withScreen must accept untracked lambdas and custom fds, and restore on exit.
+  (line1, line2) = Tui.withScreen(untracked (screen: mutable Tui.Screen) -> {
+    l1 = screen.promptLine("> ");
+    l2 = screen.promptLine("> ");
+    (l1, l2)
+  }){stdinFd => inPipe.output, stdoutFd => outPipe.input};
+
+  T.expectEq(line1, Some("acé"));
+  T.expectEq(line2, None());
+
+  Posix.close(outPipe.input);
+  outFile = mutable IO.File(outPipe.output);
+  rendered = outFile.read_to_string().fromSuccess();
+  outFile.close();
+  // Verify enter-alt-screen and restore-alt-screen sequences were emitted.
+  T.expectTrue(rendered.contains("\x1b[?1049h\x1b[?25l"));
+  T.expectTrue(rendered.contains("\x1b[0m\x1b[?25h\x1b[?1049l"));
+
+  Posix.close(inPipe.output);
+  Posix.close(inPipe.input);
+}
+
 module end;
