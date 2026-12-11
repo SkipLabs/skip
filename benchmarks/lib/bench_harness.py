@@ -1060,11 +1060,25 @@ def create_temp_worktree(repo_root: Path, git_ref: str) -> Path:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    # `git worktree add` leaves submodules empty; symlink initialized runtime
+    # submodules (e.g. libbacktrace) so `skargo build` succeeds in the base
+    # worktree without touching git state.
+    for sub in ("skiplang/prelude/libbacktrace",):
+        src_sub = repo_root / sub
+        dst_sub = wt_path / sub
+        if src_sub.is_dir() and any(src_sub.iterdir()) and dst_sub.is_dir():
+            if not any(dst_sub.iterdir()):
+                dst_sub.rmdir()
+                dst_sub.symlink_to(src_sub)
     return wt_path
 
 
 def remove_temp_worktree(repo_root: Path, wt_path: Path) -> None:
     try:
+        for sub in ("skiplang/prelude/libbacktrace",):
+            dst_sub = wt_path / sub
+            if dst_sub.is_symlink():
+                dst_sub.unlink()
         subprocess.run(
             [
                 "git",
