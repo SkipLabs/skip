@@ -940,6 +940,35 @@ ui_stop_bot() { # stops the running bot cleanly via SIGTERM; returns 0 if stoppe
     return 0
 }
 
+TUI_ACT_PR=""
+TUI_ACT_PHASE=""
+tui_active_pr_phase() { # $1=current_action -> sets TUI_ACT_PR and TUI_ACT_PHASE (pre-ci|waiting-ci|merging|"")
+    local a=$1 re='PR #([0-9]+)'
+    TUI_ACT_PR=""
+    TUI_ACT_PHASE=""
+    [ -n "$a" ] || return 0
+    # Dependabot review is a side pass, not an active merge-queue PR.
+    [[ "$a" == *"Dependabot"* ]] && return 0
+    if [[ "$a" =~ $re ]]; then
+        TUI_ACT_PR=${BASH_REMATCH[1]}
+        case "$a" in
+            "fixing CI"* | "rebasing "* | "resolving conflicts"* | "pushing "*)
+                TUI_ACT_PHASE="pre-ci"
+                ;;
+            "waiting for merge"* | "waiting for PR "*" to merge"* | "merging "*)
+                TUI_ACT_PHASE="merging"
+                ;;
+            "waiting"*)
+                TUI_ACT_PHASE="waiting-ci"
+                ;;
+            *)
+                TUI_ACT_PR=""
+                TUI_ACT_PHASE=""
+                ;;
+        esac
+    fi
+}
+
 board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/work/log
     resolve_repo
     local now now_local lockdir pid alive cur_act cur_raw cur_ts cur_elapsed_s owner skip_json prs inflight ipr scan dec dash works w head branch dirty logj
@@ -983,14 +1012,24 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     prs=$(printf '%s' "$prs" | attach_observed_ci)
     inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
     scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
-    dec=$(printf '%s' "$scan" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
-    ipr=$(jq -r '.[0].number // empty' <<<"$inflight")
+    local act_pr=""
+    if [ -n "$pid" ]; then
+        tui_active_pr_phase "$cur_act"
+        act_pr=$TUI_ACT_PR
+    fi
+    local scan_next=$scan inflight_next=$inflight
+    if [ -n "$act_pr" ]; then
+        scan_next=$(printf '%s' "$scan" | jq --arg p "$act_pr" '[.[] | select((.number | tostring) != $p)]' 2>/dev/null || echo '[]')
+        inflight_next=$(printf '%s' "$inflight" | jq --arg p "$act_pr" '[.[] | select((.number | tostring) != $p)]' 2>/dev/null || echo '[]')
+    fi
+    dec=$(printf '%s' "$scan_next" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
+    ipr=$(jq -r '.[0].number // empty' <<<"$inflight_next")
     if [ -n "$ipr" ]; then
         local icount
-        icount=$(jq 'length' <<<"$inflight")
+        icount=$(jq 'length' <<<"$inflight_next")
         dec=$(jq -nc --argjson pr "$ipr" --argjson count "$icount" --argjson next "$dec" '{action:"wait-inflight", pr:$pr, count:$count, next:$next}')
     fi
-    dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" "$JQ_DASH" 2>/dev/null || echo '[]')
+    dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --arg act_pr "$act_pr" "$JQ_DASH"' | map(select(($act_pr == "") or ((.number | tostring) != $act_pr)))' 2>/dev/null || echo '[]')
     local dep_open=0
     dep_open=$(printf '%s' "$prs" | jq '[.[] | select((.isDraft // false | not) and ((.author.login // "") | IN("app/dependabot", "dependabot[bot]")))] | length' 2>/dev/null || echo 0)
     works='[]'
@@ -1445,44 +1484,111 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         daemon_line="${daemon_line}${today_str}"
         tui_push_wrapped "${C_RED}${C_BOLD}" "$daemon_line" "$cw" "  "
     fi
-    # next action line (what the scheduler will pick next)
+    # next action line (phase-aware when a PR is actively in progress; otherwise scheduler decision)
+    local act_pr="" act_phase=""
+    if [[ "$alive_str" == RUNNING* ]]; then
+        tui_active_pr_phase "$cur_act"
+        act_pr=$TUI_ACT_PR
+        act_phase=$TUI_ACT_PHASE
+    fi
     act=$(jq -r '.decision.action // "error"' <<<"$d")
     if [ "$act" = "error" ] && jq -e 'has("error")' <<<"$d" >/dev/null 2>&1; then
         tui_push_wrapped "${C_RED}" "⚠ $(jq -r .error <<<"$d") — retrying; see $LOG_FILE" "$cw" "  "
     fi
-    case "$act" in
-        wait-inflight)
-            pr=$(jq -r '.decision.pr // "?"' <<<"$d")
-            local rcnt nact npr nest next_str=""
-            rcnt=$(jq -r '.decision.count // 1' <<<"$d")
-            nact=$(jq -r '.decision.next.action // "idle"' <<<"$d")
-            case "$nact" in
-                rebase)
-                    npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
-                    nest=$(jq -r '.decision.next.est // "?"' <<<"$d")
-                    next_str=" · then REBASE #$npr (est $(tui_fmt_dur "$nest"))"
-                    ;;
-                wait)
-                    npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
-                    next_str=" · then WAIT #$npr"
-                    ;;
-            esac
-            if [ "$rcnt" -gt 1 ]; then
-                tui_push_wrapped "${C_BLUE}" "  next:    wait on ${rcnt} racing PRs (up-to-date + CI running)${next_str}" "$cw" "           "
+    local after_str=""
+    if [ -n "$act_pr" ]; then
+        local d_pr d_act d_est d_via
+        d_act=$act
+        d_pr=$(jq -r '.decision.pr // ""' <<<"$d")
+        d_est=$(jq -r '.decision.est // ""' <<<"$d")
+        d_via=$(jq -r '(.decision.mergeViaLabel // .decision.viaLabel // false)' <<<"$d")
+        # If .decision still points at the active PR (e.g. wait-inflight), unwrap .decision.next
+        if [ "$d_pr" = "$act_pr" ]; then
+            if [ "$d_act" = "wait-inflight" ]; then
+                d_act=$(jq -r '.decision.next.action // "idle"' <<<"$d")
+                d_pr=$(jq -r '.decision.next.pr // ""' <<<"$d")
+                d_est=$(jq -r '.decision.next.est // ""' <<<"$d")
+                d_via=$(jq -r '(.decision.next.mergeViaLabel // .decision.next.viaLabel // false)' <<<"$d")
             else
-                tui_push_wrapped "${C_BLUE}" "  next:    wait on #$pr (up-to-date + CI running)${next_str}" "$cw" "           "
-            fi ;;
-        rebase)
-            pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
-            tui_push_wrapped "${C_YELLOW}" "  next:    REBASE #$pr (est $(tui_fmt_dur "$est"))" "$cw" "           " ;;
-        wait)
-            pr=$(jq -r '.decision.pr // "?"' <<<"$d")
-            tui_push_wrapped "${C_GREEN}" "  next:    WAIT — #$pr is green+up-to-date, expecting merge" "$cw" "           " ;;
-        idle)
-            tui_push_wrapped "${C_DIM}" "  next:    idle — no green+queued PRs right now" "$cw" "           " ;;
-        *)
-            tui_push_wrapped "" "  next:    $act" "$cw" "           " ;;
-    esac
+                d_act="idle"
+                d_pr=""
+            fi
+        fi
+        case "$d_act" in
+            wait-inflight)
+                [ -n "$d_pr" ] && [ "$d_pr" != "$act_pr" ] && after_str="wait on #$d_pr (CI running)"
+                ;;
+            rebase)
+                [ -n "$d_pr" ] && [ "$d_pr" != "$act_pr" ] && after_str="REBASE #$d_pr (est $(tui_fmt_dur "$d_est"))"
+                ;;
+            wait)
+                if [ -n "$d_pr" ] && [ "$d_pr" != "$act_pr" ]; then
+                    if [ "$d_via" = "true" ]; then
+                        after_str="MERGE #$d_pr"
+                    else
+                        after_str="WAIT #$d_pr"
+                    fi
+                fi
+                ;;
+        esac
+    fi
+    if [ "$act_phase" = "pre-ci" ]; then
+        if [ -n "$after_str" ]; then
+            tui_push_wrapped "${C_BLUE}" "  next:    waiting for CI on PR #$act_pr · then $after_str" "$cw" "           "
+        else
+            tui_push_wrapped "${C_BLUE}" "  next:    waiting for CI on PR #$act_pr" "$cw" "           "
+        fi
+    elif [ "$act_phase" = "waiting-ci" ]; then
+        if [ -n "$after_str" ]; then
+            tui_push_wrapped "${C_GREEN}" "  next:    waiting for merge on PR #$act_pr · then $after_str" "$cw" "           "
+        else
+            tui_push_wrapped "${C_GREEN}" "  next:    waiting for merge on PR #$act_pr" "$cw" "           "
+        fi
+    elif [ "$act_phase" = "merging" ]; then
+        if [ -n "$after_str" ]; then
+            tui_push_wrapped "${C_YELLOW}" "  next:    $after_str" "$cw" "           "
+        else
+            tui_push_wrapped "${C_DIM}" "  next:    idle — no other queued PRs right now" "$cw" "           "
+        fi
+    else
+        case "$act" in
+            wait-inflight)
+                pr=$(jq -r '.decision.pr // "?"' <<<"$d")
+                local rcnt nact npr nest next_str=""
+                rcnt=$(jq -r '.decision.count // 1' <<<"$d")
+                nact=$(jq -r '.decision.next.action // "idle"' <<<"$d")
+                case "$nact" in
+                    rebase)
+                        npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
+                        nest=$(jq -r '.decision.next.est // "?"' <<<"$d")
+                        next_str=" · then REBASE #$npr (est $(tui_fmt_dur "$nest"))"
+                        ;;
+                    wait)
+                        npr=$(jq -r '.decision.next.pr // "?"' <<<"$d")
+                        next_str=" · then WAIT #$npr"
+                        ;;
+                esac
+                if [ "$rcnt" -gt 1 ]; then
+                    tui_push_wrapped "${C_BLUE}" "  next:    wait on ${rcnt} racing PRs (up-to-date + CI running)${next_str}" "$cw" "           "
+                else
+                    tui_push_wrapped "${C_BLUE}" "  next:    wait on #$pr (up-to-date + CI running)${next_str}" "$cw" "           "
+                fi ;;
+            rebase)
+                pr=$(jq -r '.decision.pr // "?"' <<<"$d"); est=$(jq -r '.decision.est // "?"' <<<"$d")
+                tui_push_wrapped "${C_YELLOW}" "  next:    REBASE #$pr (est $(tui_fmt_dur "$est"))" "$cw" "           " ;;
+            wait)
+                pr=$(jq -r '.decision.pr // "?"' <<<"$d")
+                if [ "$(jq -r '(.decision.mergeViaLabel // .decision.viaLabel // false)' <<<"$d")" = "true" ]; then
+                    tui_push_wrapped "${C_GREEN}" "  next:    MERGE #$pr (green+up-to-date, queued via '$QUEUE_LABEL')" "$cw" "           "
+                else
+                    tui_push_wrapped "${C_GREEN}" "  next:    WAIT — #$pr is green+up-to-date, expecting merge" "$cw" "           "
+                fi ;;
+            idle)
+                tui_push_wrapped "${C_DIM}" "  next:    idle — no green+queued PRs right now" "$cw" "           " ;;
+            *)
+                tui_push_wrapped "" "  next:    $act" "$cw" "           " ;;
+        esac
+    fi
     if [ "$UI_HELP" = "1" ]; then
         frame+=("$(tui_hline '├' ' HELP & KEYBINDINGS (press ?, h, or Esc to close) ' '┤' "$W")")
         local -a hlines=(
@@ -1740,7 +1846,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         fi
         local -a rows=()
         local sreason cdone ctot failed_s via_s idx=0
-        while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [
+        while IFS= read -r line; do rows+=("$line"); done < <(jq -r --arg act_pr "$act_pr" '(.dash // [])[] | select(($act_pr == "") or ((.number | tostring) != $act_pr)) | [
             .bucket,
             (.number|tostring),
             ((.est // 0)|tostring),
@@ -1760,7 +1866,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         local q_hdr=" QUEUE "
         if [ "$UI_ROW_COUNT" -gt 0 ]; then
             local q_est_sum=0
-            q_est_sum=$(jq -r '[(.dash // [])[] | select(.bucket | IN("rebase","wait-merge","ci-running")) | (.est // 0)] | add // 0' <<<"$d" 2>/dev/null || echo 0)
+            q_est_sum=$(jq -r --arg act_pr "$act_pr" '[(.dash // [])[] | select((($act_pr == "") or ((.number | tostring) != $act_pr)) and (.bucket | IN("rebase","wait-merge","ci-running"))) | (.est // 0)] | add // 0' <<<"$d" 2>/dev/null || echo 0)
             local q_plural="PRs"
             [ "$UI_ROW_COUNT" -eq 1 ] && q_plural="PR"
             if [ "${q_est_sum:-0}" -gt 0 ]; then
@@ -3194,7 +3300,11 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
             chk_str="waiting for checks"
         fi
         checked_at=$(date +%H:%M:%S)
-        set_bot_action --keep-ts "waiting on PR #$n ($chk_str · checked $checked_at)"
+        if [ "${pending:-0}" -gt 0 ] || [ "${rlen:-0}" -eq 0 ]; then
+            set_bot_action --keep-ts "waiting for CI on PR #$n ($chk_str · checked $checked_at)"
+        else
+            set_bot_action --keep-ts "waiting for merge on PR #$n ($chk_str · checked $checked_at)"
+        fi
         wait_sig="$state|$mss|$checks_done/$rlen"
         if [ "$wait_sig" != "$last_wait_sig" ] || [ $((SECONDS - last_wait_log_s)) -ge 300 ]; then
             log "PR $n: waiting for merge (state=$state mss=$mss $chk_str, $(tui_fmt_dur $((deadline - SECONDS))) left)"
@@ -3588,7 +3698,7 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
         wrc=0
         local head
         head=$(jq -r '.head // .new_head // ""' <<<"$out")
-        set_bot_action "waiting for CI & merge on PR #$n"
+        set_bot_action "waiting for CI on PR #$n"
         wout=$(cmd_wait "$n" "" "$head") || wrc=$?
         case $wrc in
             0)
@@ -3796,7 +3906,7 @@ cmd_run() {
                     done
                 fi
                 log "PR $ipr is auto-merge + up-to-date with non-red CI running; waiting up to ${CI_TIMEOUT}s before picking another PR"
-                set_bot_action "waiting on in-flight PR #$ipr (CI running)"
+                set_bot_action "waiting for CI on PR #$ipr"
                 local istart=$SECONDS
                 irc=0
                 cmd_wait "$ipr" "$CI_TIMEOUT" || irc=$?
@@ -3849,7 +3959,7 @@ cmd_run() {
                 # green+up-to-date PRs are merged by GitHub almost immediately,
                 # so only wait briefly before scheduling any rebase
                 log "PR $pr is green+auto-merge+up-to-date: waiting up to ${MERGE_WAIT}s for it to merge before scheduling any rebase"
-                set_bot_action "waiting for PR #$pr to merge"
+                set_bot_action "waiting for merge on PR #$pr"
                 local wstart=$SECONDS
                 rc=0
                 cmd_wait "$pr" "$MERGE_WAIT" || rc=$?
@@ -4853,11 +4963,22 @@ EOF
     check "tui_draw: shows local clock in header and IN-FLIGHT WORKTREES when non-empty" "1/1/1" \
         "$(grep -c '14:32:05' <<<"$td_wt_out")/$(grep -c 'IN-FLIGHT WORKTREES' <<<"$td_wt_out")/$(grep -c 'pr-42  head=abc1234' <<<"$td_wt_out")"
     local td_inf td_inf_out
-    td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","current_action":"waiting for CI & merge on PR #2066","current_action_elapsed_s":372,"state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"count":2,"next":{"action":"rebase","pr":2055,"est":120}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"},{"number":2068,"mergeStateStatus":"BLOCKED","checksDone":3,"checksTotal":5,"title":"second racer"}],"dash":[{"number":2066,"bucket":"ci-running","est":900,"mss":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"}],"work":[],"log":[]}'
+    td_inf='{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","current_action":"waiting for CI on PR #2066","current_action_elapsed_s":372,"state_dir":"/tmp","decision":{"action":"wait-inflight","pr":2066,"count":2,"next":{"action":"rebase","pr":2055,"est":120}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"},{"number":2068,"mergeStateStatus":"BLOCKED","checksDone":3,"checksTotal":5,"title":"second racer"}],"dash":[{"number":2066,"bucket":"ci-running","est":900,"mss":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"},{"number":2055,"bucket":"rebase","est":120,"mss":"BEHIND","title":"queued next"}],"work":[],"log":[]}'
     td_inf_out=$(COLUMNS=120 LINES=24 tui_draw "$td_inf" 5 </dev/null)
-    check "tui_draw: renders current action with elapsed time" "1" "$(grep -c '▶ current: waiting for CI & merge on PR #2066 (6m12s)' <<<"$td_inf_out")"
-    check "tui_draw: shows wait-inflight racing count and human-readable next est" "1" "$(grep -c 'next:    wait on 2 racing PRs (up-to-date + CI running) · then REBASE #2055 (est 2m)' <<<"$td_inf_out")"
-    check "tui_draw: renders RACING & ci-running with check progress" "1/2/1" "$(grep -c 'RACING (up-to-date' <<<"$td_inf_out")/$(grep -c '#2066.*14/22 checks.*first racer' <<<"$td_inf_out")/$(grep -c '#2068.*3/5 checks.*second racer' <<<"$td_inf_out")"
+    check "tui_draw: renders current action with elapsed time" "1" "$(grep -c '▶ current: waiting for CI on PR #2066 (6m12s)' <<<"$td_inf_out")"
+    check "tui_draw: waiting for CI shows next=waiting for merge then queued PR, and excludes active PR from QUEUE" "1/0/1" \
+        "$(grep -c 'next:    waiting for merge on PR #2066 · then REBASE #2055 (est 2m)' <<<"$td_inf_out")/$(grep -c '#2066.*ci-running' <<<"$td_inf_out")/$(grep -c 'QUEUE (1 PR · ~2m est)' <<<"$td_inf_out")"
+    check "tui_draw: renders RACING with check progress for both racers" "1/1/1" "$(grep -c 'RACING (up-to-date' <<<"$td_inf_out")/$(grep -c '#2066.*14/22 checks.*first racer' <<<"$td_inf_out")/$(grep -c '#2068.*3/5 checks.*second racer' <<<"$td_inf_out")"
+    local td_fix_out td_mrg_out td_idle_inf_out
+    td_fix_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","current_action":"fixing CI on PR #2126 (fixer agent, attempt 1/2)","current_action_elapsed_s":45,"decision":{"action":"idle"},"dash":[{"number":2126,"bucket":"ignored-red","est":120,"mss":"BLOCKED","title":"being fixed"}],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: fixing CI shows next=waiting for CI and excludes active PR from QUEUE" "1/0" \
+        "$(grep -c 'next:    waiting for CI on PR #2126' <<<"$td_fix_out")/$(grep -c '#2126.*ignored-red' <<<"$td_fix_out")"
+    td_mrg_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","current_action":"waiting for merge on PR #2126","decision":{"action":"rebase","pr":2055,"est":120},"dash":[{"number":2126,"bucket":"wait-merge","est":60,"mss":"CLEAN","title":"merging now"},{"number":2055,"bucket":"rebase","est":120,"mss":"BEHIND","title":"next pr"}],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: waiting for merge shows next queued PR and excludes active PR from QUEUE" "1/0/1" \
+        "$(grep -c 'next:    REBASE #2055 (est 2m)' <<<"$td_mrg_out")/$(grep -c '#2126.*wait-merge' <<<"$td_mrg_out")/$(grep -c '#2055.*rebase' <<<"$td_mrg_out")"
+    td_idle_inf_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"not running","decision":{"action":"wait-inflight","pr":2066,"count":2,"next":{"action":"rebase","pr":2055,"est":120}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"first racer"},{"number":2068,"mergeStateStatus":"BLOCKED","checksDone":3,"checksTotal":5,"title":"second racer"}],"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: when stopped, wait-inflight shows racing count and next est" "1" \
+        "$(grep -c 'next:    wait on 2 racing PRs (up-to-date + CI running) · then REBASE #2055 (est 2m)' <<<"$td_idle_inf_out")"
     local td_one_racer_out
     td_one_racer_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"wait-inflight","pr":2066,"count":1,"next":{"action":"idle"}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"only racer"}],"dash":[],"work":[],"log":[]}' 5 </dev/null)
     check "tui_draw: hides RACING section when only 1 PR is in-flight" "0" "$(grep -c 'RACING (up-to-date' <<<"$td_one_racer_out")"
