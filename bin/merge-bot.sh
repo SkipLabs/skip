@@ -1979,6 +1979,23 @@ cmd_prepare() {
         '{pr:$pr, worktree:$worktree, branch:$branch, base:$base, old_head:$old_head, new_head:$new_head, up_to_date:$up_to_date}'
 }
 
+clean_worktree_build_artifacts() { # $1 = worktree; removes gitignored files + stray untracked compiler artifacts
+    local work=$1 f removed=0
+    git -C "$work" clean -fdX >>"$LOG_FILE" 2>&1 || true
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        case "$f" in
+            *.d | *.o | *.obj | *.a | *.so | *.dylib | *.wasm | *.ll | *.bc | *.gcno | *.gcda)
+                rm -f -- "$work/$f"
+                removed=$((removed + 1))
+                ;;
+        esac
+    done < <(git -C "$work" ls-files --others --exclude-standard 2>/dev/null)
+    if [ "$removed" -gt 0 ]; then
+        log "cleaned $removed untracked build artifact(s) in $work before push"
+    fi
+}
+
 cmd_push() {
     local n=$1
     resolve_repo
@@ -2010,6 +2027,7 @@ cmd_push() {
         return 1
     fi
     old=$(git -C "$CLONE" rev-parse "$ref")
+    clean_worktree_build_artifacts "$work"
     if [ -n "$(git -C "$work" status --porcelain)" ] ||
         [ -d "$(git -C "$work" rev-parse --git-path rebase-merge)" ] ||
         [ -d "$(git -C "$work" rev-parse --git-path rebase-apply)" ]; then
@@ -3522,6 +3540,17 @@ EOF
     CLONE="$su/clone"
     SCRIPT_DIR=$saved_sd CLONE=$saved_clone STATE_DIR=$saved_state LOG_FILE="$tdir/selftest.log"
     rm -rf "$su"
+    # clean_worktree_build_artifacts: removes untracked *.d/*.o and ignored files, keeps source files
+    local cw_dir="$tdir/cw-test"
+    git init -q -b main "$cw_dir"
+    printf 'ignored.tmp\n' >"$cw_dir/.gitignore"
+    printf 'int main(){}\n' >"$cw_dir/main.c"
+    $g -C "$cw_dir" add .gitignore main.c && $g -C "$cw_dir" commit -qm init
+    touch "$cw_dir/gc_heap.d" "$cw_dir/gc_heap.o" "$cw_dir/ignored.tmp" "$cw_dir/keep.sk"
+    clean_worktree_build_artifacts "$cw_dir"
+    check "clean_worktree_build_artifacts: removes .d/.o/ignored and keeps untracked .sk" \
+        "?? keep.sk" "$(git -C "$cw_dir" status --porcelain)"
+    rm -rf "$cw_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
     if [ "$fails" -gt 0 ]; then

@@ -46,6 +46,8 @@ rebase conflicts. Read `AGENTS.md` at the repo root first and follow it.
 - Never push, never force-push, never create or switch branches, never touch
   `__BASE__`/main. The bot pushes; you only resolve and continue the rebase.
 - Never commit build artifacts or caches (see the don't list in AGENTS.md).
+  Put any temporary compile/test outputs in `/tmp` and ensure `git status` is
+  completely clean before writing the `OK` verdict.
 - Keep the original commits' authorship (rebase preserves it). If you make
   substantive changes while resolving, amend the commit and add the
   `Co-Authored-By: Mistral Vibe <vibe@mistral.ai>` trailer per AGENTS.md.
