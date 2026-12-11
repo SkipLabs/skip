@@ -1,0 +1,928 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias S = Serialization;
+
+module SerializationTest;
+
+/*****************************************************************************/
+/* Helper: round-trip through both JSON and Binary */
+/*****************************************************************************/
+
+private fun expectRoundTrip<V: Equality, Ser: S.Serializer<V>>(
+  value: V,
+  serializer: Ser,
+  label: String,
+): void {
+  jStr = JSON.serialize(value, serializer).fromSuccess();
+  jOut = JSON.deserialize(jStr, serializer).fromSuccess();
+  SKTest.expectTrue(jOut == value, `JSON round-trip failed for ${label}`);
+
+  bBytes = Binary.serialize(value, serializer).fromSuccess();
+  bOut = Binary.deserialize(bBytes, serializer).fromSuccess();
+  SKTest.expectTrue(bOut == value, `Binary round-trip failed for ${label}`)
+}
+
+/*****************************************************************************/
+/* 1. Standard serializers & Binary wire format */
+/*****************************************************************************/
+
+@test
+fun testStandardSerializersJSONAndBinary(): void {
+  expectRoundTrip(void, Void::meta, "Void");
+  expectRoundTrip(true, Bool::meta, "Bool true");
+  expectRoundTrip(false, Bool::meta, "Bool false");
+
+  for (n in Array[
+    0,
+    1,
+    -1,
+    63,
+    -64,
+    64,
+    -65,
+    127,
+    -128,
+    1000000,
+    -1000000,
+    Int::max,
+    Int::min,
+  ]) {
+    expectRoundTrip(n, Int::meta, `Int ${n}`)
+  };
+
+  for (f in Array[0.0, 1.5, -3.141592653589793, 1e100, -1e-100]) {
+    expectRoundTrip(f, Float::meta, `Float ${f}`)
+  };
+
+  // Binary float edge cases: -0.0, Infinity, -Infinity, NaN
+  negZero = Binary.deserialize(
+    Binary.serialize(-0.0, Float::meta).fromSuccess(),
+    Float::meta,
+  ).fromSuccess();
+  SKTest.expectTrue(
+    negZero == 0.0 && negZero.toBits() < 0,
+    "Binary -0.0 sign bit",
+  );
+  SKTest.expectEq(
+    Binary.deserialize(
+      Binary.serialize(Float::inf, Float::meta).fromSuccess(),
+      Float::meta,
+    ).fromSuccess(),
+    Float::inf,
+  );
+  SKTest.expectEq(
+    Binary.deserialize(
+      Binary.serialize(-Float::inf, Float::meta).fromSuccess(),
+      Float::meta,
+    ).fromSuccess(),
+    -Float::inf,
+  );
+  SKTest.expectTrue(
+    Binary.deserialize(
+      Binary.serialize(Float::nan, Float::meta).fromSuccess(),
+      Float::meta,
+    )
+      .fromSuccess()
+      .isNaN(),
+    "Binary NaN",
+  );
+
+  for (s in Array["", "hello", "héllo 🌍\n\"quote\"\\slash"]) {
+    expectRoundTrip(s, String::meta, `String ${s}`)
+  };
+
+  for (c in Array['a', '\n', 'é', '🚀']) {
+    expectRoundTrip(c, Char::meta, `Char ${c}`)
+  };
+
+  expectRoundTrip(Int8::min, Int8::meta, "Int8::min");
+  expectRoundTrip(Int8::max, Int8::meta, "Int8::max");
+  expectRoundTrip(Int16::min, Int16::meta, "Int16::min");
+  expectRoundTrip(Int16::max, Int16::meta, "Int16::max");
+  expectRoundTrip(Int32::min, Int32::meta, "Int32::min");
+  expectRoundTrip(Int32::max, Int32::meta, "Int32::max");
+  expectRoundTrip(UInt8::min, UInt8::meta, "UInt8::min");
+  expectRoundTrip(UInt8::max, UInt8::meta, "UInt8::max");
+  expectRoundTrip(UInt16::min, UInt16::meta, "UInt16::min");
+  expectRoundTrip(UInt16::max, UInt16::meta, "UInt16::max");
+  expectRoundTrip(UInt32::min, UInt32::meta, "UInt32::min");
+  expectRoundTrip(UInt32::max, UInt32::meta, "UInt32::max");
+  expectRoundTrip(UInt64::zero, UInt64::meta, "UInt64::zero");
+  expectRoundTrip(UInt64::max, UInt64::meta, "UInt64::max");
+
+  rawBytes = Array::fillBy(256, i -> UInt8::truncate(i));
+  expectRoundTrip(Array<UInt8>[], S.BytesSerializer(), "empty Bytes");
+  expectRoundTrip(rawBytes, S.BytesSerializer(), "256 Bytes");
+
+  bJson = JSON.deserialize(
+    JSON.serialize(Box(42), Box::meta(Int::meta)).fromSuccess(),
+    Box::meta(Int::meta),
+  ).fromSuccess();
+  SKTest.expectEq(bJson.value, 42);
+  bBin = Binary.deserialize(
+    Binary.serialize(Box(42), Box::meta(Int::meta)).fromSuccess(),
+    Box::meta(Int::meta),
+  ).fromSuccess();
+  SKTest.expectEq(bBin.value, 42);
+
+  resSer = Result::meta(Int::meta, String::meta);
+  expectRoundTrip((Success(99) : Result<Int, String>), resSer, "Success");
+  expectRoundTrip((Failure("boom") : Result<Int, String>), resSer, "Failure");
+
+  optSer = Option::meta(String::meta);
+  expectRoundTrip((None() : ?String), optSer, "None");
+  expectRoundTrip((Some("ok") : ?String), optSer, "Some");
+
+  // Nested Option<Option<Int>> round-trips losslessly on Binary
+  nestedOptSer = Option::meta(Option::meta(Int::meta));
+  for (v in Array<?(?Int)>[
+    None(),
+    Some(None()),
+    Some(Some(0)),
+    Some(Some(-7)),
+  ]) {
+    encoded = Binary.serialize(v, nestedOptSer).fromSuccess();
+    decoded = Binary.deserialize(encoded, nestedOptSer).fromSuccess();
+    SKTest.expectTrue(decoded == v, "Binary nested Option<Option<Int>>")
+  };
+
+  expectRoundTrip(Array[1, 2, 3], Array::meta(Int::meta), "Array<Int>");
+  expectRoundTrip(Vector["a", "b"], Vector::meta(String::meta), "Vector");
+  expectRoundTrip(Set[1, 2, 3], Set::meta(Int::meta), "Set<Int>");
+  expectRoundTrip(
+    Map["x" => 1, "y" => 2],
+    Map::meta(String::meta, Int::meta),
+    "Map<String, Int>",
+  );
+
+  tup2Ser = S.Tuple2Serializer(Int::meta, String::meta);
+  t2j = JSON.deserialize(
+    JSON.serialize((7, "seven"), tup2Ser).fromSuccess(),
+    tup2Ser,
+  ).fromSuccess();
+  SKTest.expectEq(t2j.i0, 7);
+  SKTest.expectEq(t2j.i1, "seven");
+  t2b = Binary.deserialize(
+    Binary.serialize((7, "seven"), tup2Ser).fromSuccess(),
+    tup2Ser,
+  ).fromSuccess();
+  SKTest.expectEq(t2b.i0, 7);
+  SKTest.expectEq(t2b.i1, "seven");
+
+  tup3Ser = S.Tuple3Serializer(Bool::meta, Int::meta, String::meta);
+  t3b = Binary.deserialize(
+    Binary.serialize((true, -5, "ok"), tup3Ser).fromSuccess(),
+    tup3Ser,
+  ).fromSuccess();
+  SKTest.expectEq(t3b.i0, true);
+  SKTest.expectEq(t3b.i1, -5);
+  SKTest.expectEq(t3b.i2, "ok")
+}
+
+@test
+fun testStandardSerializerAndBinaryErrors(): void {
+  // Out of range Int8 / UInt8 / invalid Char / invalid UInt64
+  SKTest.expectTrue(
+    JSON.deserialize("200", Int8::meta) is Failure(S.InvalidValueError _),
+    "Int8 overflow",
+  );
+  SKTest.expectTrue(
+    JSON.deserialize("-1", UInt8::meta) is Failure(S.InvalidValueError _),
+    "UInt8 negative",
+  );
+  SKTest.expectTrue(
+    JSON.deserialize("\"ab\"", Char::meta) is Failure(S.InvalidValueError _),
+    "Char too long",
+  );
+  SKTest.expectTrue(
+    JSON.deserialize("\"-5\"", UInt64::meta) is Failure(S.InvalidValueError _),
+    "UInt64 negative",
+  );
+
+  // Binary wire errors
+  SKTest.expectTrue(
+    Binary.deserialize(Array<UInt8>[], Int::meta) is Failure(
+      Binary.UnexpectedEOFError _,
+    ),
+    "Binary EOF",
+  );
+  strBytes = Binary.serialize("hi", String::meta).fromSuccess();
+  SKTest.expectTrue(
+    Binary.deserialize(strBytes, Int::meta) is Failure(
+      Binary.UnexpectedTagError _,
+    ),
+    "Binary tag mismatch",
+  );
+  withTrailing = strBytes.concat(Array[UInt8::truncate(0)]);
+  SKTest.expectTrue(
+    Binary.deserialize(withTrailing, String::meta) is Failure(
+      Binary.TrailingDataError _,
+    ),
+    "Binary trailing data",
+  );
+
+  // Adversarial corrupt binary inputs: length overflow, huge counts, bad UTF-8, bad Float
+  // kTagString (0x05) + uvarint(Int::max) = 9 bytes of 0xFF, 0x7F
+  hugeLenStr = Array[
+    UInt8::truncate(0x05),
+    UInt8::truncate(0xFF),
+    UInt8::truncate(0xFF),
+    UInt8::truncate(0xFF),
+    UInt8::truncate(0xFF),
+    UInt8::truncate(0xFF),
+    UInt8::truncate(0xFF),
+    UInt8::truncate(0xFF),
+    UInt8::truncate(0xFF),
+    UInt8::truncate(0x7F),
+  ];
+  SKTest.expectTrue(
+    Binary.deserialize(hugeLenStr, String::meta) is Failure(
+      Binary.UnexpectedEOFError _,
+    ),
+    "Binary Int::max string length rejected without overflow",
+  );
+
+  // kTagSequence (0x08) + uvarint(1_000_000_000)
+  hugeSeq = Array[
+    UInt8::truncate(0x08),
+    UInt8::truncate(0x80),
+    UInt8::truncate(0x94),
+    UInt8::truncate(0xEB),
+    UInt8::truncate(0xDC),
+    UInt8::truncate(0x03),
+  ];
+  SKTest.expectTrue(
+    Binary.deserialize(hugeSeq, Array::meta(Int::meta)) is Failure(
+      Binary.UnexpectedEOFError _,
+    ),
+    "Binary huge sequence count rejected before allocation",
+  );
+
+  // kTagKeyedSequence (0x0A) + uvarint(1_000_000_000)
+  hugeMap = Array[
+    UInt8::truncate(0x0A),
+    UInt8::truncate(0x80),
+    UInt8::truncate(0x94),
+    UInt8::truncate(0xEB),
+    UInt8::truncate(0xDC),
+    UInt8::truncate(0x03),
+  ];
+  SKTest.expectTrue(
+    Binary.deserialize(hugeMap, Map::meta(String::meta, Int::meta)) is Failure(
+      Binary.UnexpectedEOFError _,
+    ),
+    "Binary huge map count rejected before allocation",
+  );
+
+  // kTagString (0x05) + len 2 + invalid UTF-8 [0xFF, 0xFE]
+  badUtf8 = Array[
+    UInt8::truncate(0x05),
+    UInt8::truncate(0x02),
+    UInt8::truncate(0xFF),
+    UInt8::truncate(0xFE),
+  ];
+  SKTest.expectTrue(
+    Binary.deserialize(badUtf8, String::meta) is Failure(S.InvalidValueError _),
+    "Binary invalid UTF-8 returns Failure(InvalidValueError)",
+  );
+
+  // Truncated IEEE 754 float (kTagFloat + only 4 bytes instead of 8)
+  shortFloat = Array[
+    UInt8::truncate(0x04),
+    UInt8::truncate(0x01),
+    UInt8::truncate(0x02),
+    UInt8::truncate(0x03),
+    UInt8::truncate(0x04),
+  ];
+  SKTest.expectTrue(
+    Binary.deserialize(shortFloat, Float::meta) is Failure(
+      Binary.UnexpectedEOFError _,
+    ),
+    "Binary truncated 8-byte float returns Failure(UnexpectedEOFError)",
+  );
+
+  // Exact 9-byte IEEE 754 float encoding (1 tag + 8 bytes LE), including subnormal
+  subnormal = Float::fromBits(1);
+  subBytes = Binary.serialize(subnormal, Float::meta).fromSuccess();
+  SKTest.expectEq(subBytes.size(), 9, "Binary Float is 1 tag + 8 LE bytes");
+  SKTest.expectEq(
+    Binary.deserialize(subBytes, Float::meta).fromSuccess().toBits(),
+    1,
+    "Binary Float subnormal bit-exact round-trip",
+  );
+
+  // Recursion depth limit on crafted deeply nested binary payload (200x kTagVariant "neg")
+  deepVec = mutable Vector<UInt8>[];
+  for (_ in Range(0, 200)) {
+    deepVec.push(UInt8::truncate(0x0D));
+    deepVec.push(UInt8::truncate(0x03));
+    deepVec.push(UInt8::truncate(0x6E));
+    deepVec.push(UInt8::truncate(0x65));
+    deepVec.push(UInt8::truncate(0x67));
+  };
+  deepVec.push(UInt8::truncate(0x0D));
+  deepVec.push(UInt8::truncate(0x03));
+  deepVec.push(UInt8::truncate(0x6C));
+  deepVec.push(UInt8::truncate(0x69));
+  deepVec.push(UInt8::truncate(0x74));
+  deepVec.push(UInt8::truncate(0x03));
+  deepVec.push(UInt8::truncate(0x00));
+  SKTest.expectTrue(
+    Binary.deserialize(deepVec.toArray(), kExprSerializer) is Failure(
+      Binary.MaxDepthExceededError _,
+    ),
+    "Binary deeply nested variant returns Failure(MaxDepthExceededError)",
+  )
+}
+
+/*****************************************************************************/
+/* 2. #forEachField Serde derivation & readRecord0..4 */
+/*****************************************************************************/
+
+private class UnitRec() uses S.Serde, Equality {
+  static fun deserializeFrom(r: mutable S.Reader): this {
+    S.readRecord0(r){recordName => "UnitRec"};
+    UnitRec()
+  }
+}
+
+private class Profile(
+  name: String,
+  age: Int,
+  nick: ?String,
+  scores: Array<Int>,
+) uses S.Serde, Equality {
+  static fun deserializeFrom(r: mutable S.Reader): this {
+    (name, age, nick, scores) = S.readRecord4(
+      r,
+      ("name", String::meta),
+      ("age", Int::meta),
+      ("nick", Option::meta(String::meta)),
+      ("scores", Array::meta(Int::meta)),
+    ){recordName => "Profile"};
+    Profile(name, age, nick, scores)
+  }
+}
+
+private class RichRecord(
+  optInt: ?Int,
+  outcome: Result<Int, String>,
+  counts: Map<String, Int>,
+) uses S.Serde, Equality {
+  static fun deserializeFrom(r: mutable S.Reader): this {
+    (optInt, outcome, counts) = S.readRecord3(
+      r,
+      ("optInt", Option::meta(Int::meta)),
+      ("outcome", Result::meta(Int::meta, String::meta)),
+      ("counts", Map::meta(String::meta, Int::meta)),
+    ){recordName => "RichRecord"};
+    RichRecord(optInt, outcome, counts)
+  }
+}
+
+@test
+fun testSerdeMacroDerivationAndReadRecord(): void {
+  expectRoundTrip(UnitRec(), S.SerdeSerializer(UnitRec), "UnitRec");
+
+  expectRoundTrip(
+    RichRecord(Some(7), Success(42), Map["a" => 1, "b" => 2]),
+    S.SerdeSerializer(RichRecord),
+    "RichRecord Some/Success",
+  );
+  expectRoundTrip(
+    RichRecord(None(), Failure("err"), Map[]),
+    S.SerdeSerializer(RichRecord),
+    "RichRecord None/Failure",
+  );
+
+  p1 = Profile("Ada", 36, Some("countess"), Array[10, 20, 30]);
+  p2 = Profile("Bob", 25, None(), Array[]);
+  expectRoundTrip(p1, S.SerdeSerializer(Profile), "Profile with nick");
+  expectRoundTrip(p2, S.SerdeSerializer(Profile), "Profile without nick");
+
+  // Out-of-order JSON fields
+  reordered = JSON.deserialize(
+    `{"scores":[1,2],"nick":null,"age":40,"name":"Carl"}`,
+    S.SerdeSerializer(Profile),
+  ).fromSuccess();
+  SKTest.expectTrue(
+    reordered == Profile("Carl", 40, None(), Array[1, 2]),
+    "Out-of-order JSON fields",
+  );
+
+  // Missing field error
+  SKTest.expectTrue(
+    JSON.deserialize(
+      `{"name":"Carl","age":40,"nick":null}`,
+      S.SerdeSerializer(Profile),
+    ) is Failure(S.RecordMissingFieldError _),
+    "Missing field error",
+  );
+
+  // Unknown field error
+  SKTest.expectTrue(
+    JSON.deserialize(
+      `{"name":"Carl","age":40,"nick":null,"scores":[],"extra":1}`,
+      S.SerdeSerializer(Profile),
+    ) is Failure(S.FieldNotInClassError _),
+    "Unexpected field error",
+  )
+}
+
+/*****************************************************************************/
+/* 3. PolyRegistry & PolySerializer (HasTypeName, aliases, generics, errors) */
+/*****************************************************************************/
+
+open base class Animal uses HasTypeName, S.Serde, Equality
+
+class Dog(name: String, loud: Bool) extends Animal {
+  static fun deserializeFrom(r: mutable S.Reader): this {
+    (name, loud) = S.readRecord2(
+      r,
+      ("name", String::meta),
+      ("loud", Bool::meta),
+    ){recordName => "Dog"};
+    Dog(name, loud)
+  }
+}
+
+class Cat(name: String, lives: Int) extends Animal {
+  static fun deserializeFrom(r: mutable S.Reader): this {
+    (name, lives) = S.readRecord2(
+      r,
+      ("name", String::meta),
+      ("lives", Int::meta),
+    ){recordName => "Cat"};
+    Cat(name, lives)
+  }
+}
+
+class UnregisteredBird(name: String) extends Animal {
+  static fun deserializeFrom(r: mutable S.Reader): this {
+    name = S.readRecord1(r, ("name", String::meta)){
+      recordName => "UnregisteredBird",
+    };
+    UnregisteredBird(name)
+  }
+}
+
+class TaggedBox<T: S.Serializable & Equality>(item: T) extends Animal {
+  fun ==(other: Animal): Bool {
+    other match {
+    | o @ TaggedBox<T> _ -> this.item == o.item
+    | _ -> false
+    }
+  }
+
+  static fun serializer<Ser: S.Serializer<T>>(
+    itemSer: Ser,
+  ): TaggedBoxSerializer<T, Ser> {
+    TaggedBoxSerializer(itemSer)
+  }
+
+  static fun deserializeFrom(_r: mutable S.Reader): this {
+    invariant_violation("use TaggedBox::serializer")
+  }
+}
+
+class TaggedBoxSerializer<T: S.Serializable & Equality, Ser: S.Serializer<T>>(
+  private itemSer: Ser,
+) extends S.BoxedSerializer<TaggedBox<T>> {
+  fun description(): String {
+    typeName<TaggedBox<T>>()
+  }
+
+  fun serialize(value: TaggedBox<T>, writer: mutable S.Writer): void {
+    rec = writer.writeRecord(Array["item"]);
+    rec.writeItem("item", value.item, this.itemSer);
+    rec.end()
+  }
+
+  fun deserialize(reader: mutable S.Reader): TaggedBox<T> {
+    item = S.readRecord1(reader, ("item", this.itemSer)){
+      recordName => "TaggedBox",
+    };
+    TaggedBox(item)
+  }
+}
+
+// Non-HasTypeName base class (exercises linear `is T _` fallback)
+open base class PlainShape uses Equality
+
+class Circle(r: Int) extends PlainShape
+class Rect(w: Int, h: Int) extends PlainShape
+
+class CircleSer() extends S.BoxedSerializer<Circle> {
+  fun description(): String {
+    "Circle"
+  }
+  fun serialize(value: Circle, writer: mutable S.Writer): void {
+    writer.writeInt(value.r)
+  }
+  fun deserialize(reader: mutable S.Reader): Circle {
+    Circle(reader.readInt())
+  }
+}
+
+class RectSer() extends S.BoxedSerializer<Rect> {
+  fun description(): String {
+    "Rect"
+  }
+  fun serialize(value: Rect, writer: mutable S.Writer): void {
+    tup = writer.writeTuple(2);
+    tup.writeValue(value.w, Int::meta);
+    tup.writeValue(value.h, Int::meta);
+    tup.end()
+  }
+  fun deserialize(reader: mutable S.Reader): Rect {
+    tup = reader.readTuple(2);
+    w = tup.readValue(Int::meta);
+    h = tup.readValue(Int::meta);
+    tup.end();
+    Rect(w, h)
+  }
+}
+
+@test
+fun testPolyRegistryIndexedAliasesGenericsAndErrors(): void {
+  reg = S.mcreateIndexedRegistry<Animal>();
+  reg.register(S.SerdeSerializer(Dog)){tag => "dog"};
+  reg.register(S.SerdeSerializer(Cat)){tag => "cat"};
+  reg.register(TaggedBox::serializer(S.SerdeSerializer(Dog)));
+  reg.register(TaggedBox::serializer(S.SerdeSerializer(Cat)));
+  reg.registerAlias{alias => "legacy_dog", target => "dog"};
+  poly = reg.build();
+
+  SKTest.expectTrue(poly.containsTag("dog"));
+  SKTest.expectTrue(poly.containsTag("legacy_dog"));
+  SKTest.expectFalse(poly.containsTag("unknown"));
+  SKTest.expectEq(poly.registeredTags().size(), 4);
+
+  items: Array<Animal> = Array[
+    Dog("Rex", true),
+    Cat("Mimi", 9),
+    TaggedBox(Dog("Pup", false)),
+    TaggedBox(Cat("Luna", 7)),
+  ];
+  expectRoundTrip(items, Array::meta(poly), "Array<Animal> with generics");
+
+  // Alias decodes as Dog, re-encodes with canonical "dog" tag
+  fromAlias = JSON.deserialize(
+    `{"legacy_dog":{"name":"OldRex","loud":true}}`,
+    poly,
+  ).fromSuccess();
+  SKTest.expectTrue(fromAlias == Dog("OldRex", true), "Alias decode");
+  reencoded = JSON.serialize(fromAlias, poly).fromSuccess();
+  SKTest.expectTrue(
+    reencoded.contains("\"dog\""),
+    "Re-encode uses canonical tag",
+  );
+
+  // Narrowing via poly.narrow<Expected>() (concrete and generic!)
+  dogBytes = Binary.serialize(
+    (Dog("Spot", false) : Animal),
+    poly,
+  ).fromSuccess();
+  narrowDog = Binary.deserialize(dogBytes, poly.narrow<Dog>()).fromSuccess();
+  SKTest.expectTrue(narrowDog == Dog("Spot", false), "narrow<Dog> succeeds");
+  SKTest.expectTrue(
+    Binary.deserialize(dogBytes, poly.narrow<Cat>()) is Failure(
+      S.TypeMismatchError _,
+    ),
+    "narrow<Cat> fails on Dog with TypeMismatchError",
+  );
+
+  boxDogJson = JSON.serialize(
+    (TaggedBox(Dog("Boxed", true)) : Animal),
+    poly,
+  ).fromSuccess();
+  narrowBoxDog = JSON.deserialize(
+    boxDogJson,
+    poly.narrow<TaggedBox<Dog>>(),
+  ).fromSuccess();
+  SKTest.expectTrue(
+    narrowBoxDog == TaggedBox(Dog("Boxed", true)),
+    "narrow<TaggedBox<Dog>> succeeds",
+  );
+  SKTest.expectTrue(
+    JSON.deserialize(boxDogJson, poly.narrow<TaggedBox<Cat>>()) is Failure(
+      S.TypeMismatchError _,
+    ),
+    "narrow<TaggedBox<Cat>> fails on TaggedBox<Dog>",
+  );
+
+  // UnregisteredTypeError & UnknownTagError
+  SKTest.expectTrue(
+    JSON.serialize((UnregisteredBird("Tweety") : Animal), poly) is Failure(
+      S.UnregisteredTypeError _,
+    ),
+    "UnregisteredTypeError",
+  );
+  SKTest.expectTrue(
+    JSON.deserialize(`{"ghost":{}}`, poly) is Failure(S.UnknownTagError _),
+    "UnknownTagError",
+  );
+
+  // Registry validation errors
+  reg2 = S.mcreateIndexedRegistry<Animal>();
+  reg2.register(S.SerdeSerializer(Dog)){tag => "dup"};
+  dupTagCaught = try {
+    reg2.register(S.SerdeSerializer(Cat)){tag => "dup"};
+    false
+  } catch {
+  | S.DuplicateTagError _ -> true
+  | _ -> false
+  };
+  SKTest.expectTrue(dupTagCaught, "DuplicateTagError");
+
+  dupTypeCaught = try {
+    reg2.register(S.SerdeSerializer(Dog)){tag => "dog2"};
+    false
+  } catch {
+  | S.DuplicateTypeError _ -> true
+  | _ -> false
+  };
+  SKTest.expectTrue(dupTypeCaught, "DuplicateTypeError");
+
+  unknownAliasCaught = try {
+    reg2.registerAlias{alias => "a", target => "missing"};
+    false
+  } catch {
+  | S.UnknownAliasTargetError _ -> true
+  | _ -> false
+  };
+  SKTest.expectTrue(unknownAliasCaught, "UnknownAliasTargetError");
+
+  // Non-HasTypeName fallback registry
+  shapeReg: mutable S.PolyRegistry<PlainShape> = S.PolyRegistry::mcreate();
+  shapeReg.register(CircleSer()){tag => "circle"};
+  shapeReg.register(RectSer()){tag => "rect"};
+  shapePoly = shapeReg.build();
+  shapes: Array<PlainShape> = Array[Circle(5), Rect(3, 4)];
+  expectRoundTrip(shapes, Array::meta(shapePoly), "PlainShape fallback")
+}
+
+/*****************************************************************************/
+/* 4. Recursive polymorphic hierarchy via LazySerializer */
+/*****************************************************************************/
+
+open base class Expr uses HasTypeName, Equality
+
+class Lit(n: Int) extends Expr
+class Neg(inner: Expr) extends Expr
+class Sum(items: Array<Expr>) extends Expr
+
+private class LitSer() extends S.BoxedSerializer<Lit> {
+  fun description(): String {
+    "Lit"
+  }
+  fun serialize(v: Lit, w: mutable S.Writer): void {
+    w.writeInt(v.n)
+  }
+  fun deserialize(r: mutable S.Reader): Lit {
+    Lit(r.readInt())
+  }
+}
+
+private class NegSer(
+  private exprSer: S.LazySerializer<Expr>,
+) extends S.BoxedSerializer<Neg> {
+  fun description(): String {
+    "Neg"
+  }
+  fun serialize(v: Neg, w: mutable S.Writer): void {
+    this.exprSer.serialize(v.inner, w)
+  }
+  fun deserialize(r: mutable S.Reader): Neg {
+    Neg(this.exprSer.deserialize(r))
+  }
+}
+
+private class SumSer(
+  private exprSer: S.LazySerializer<Expr>,
+) extends S.BoxedSerializer<Sum> {
+  fun description(): String {
+    "Sum"
+  }
+  fun serialize(v: Sum, w: mutable S.Writer): void {
+    Array::meta(this.exprSer).serialize(v.items, w)
+  }
+  fun deserialize(r: mutable S.Reader): Sum {
+    Sum(Array::meta(this.exprSer).deserialize(r))
+  }
+}
+
+const kExprSerializer: S.PolySerializer<Expr> = buildExprSerializer();
+
+private fun buildExprSerializer(): S.PolySerializer<Expr> {
+  self = S.LazySerializer(() ~> kExprSerializer);
+  reg = S.mcreateIndexedRegistry<Expr>();
+  reg.register(LitSer()){tag => "lit"};
+  reg.register(NegSer(self)){tag => "neg"};
+  reg.register(SumSer(self)){tag => "sum"};
+  reg.build()
+}
+
+@test
+fun testRecursivePolymorphicLazySerializer(): void {
+  tree: Expr = Sum(
+    Array[Lit(1), Neg(Sum(Array[Lit(2), Neg(Lit(-3)), Sum(Array[])]))],
+  );
+  expectRoundTrip(tree, kExprSerializer, "Recursive Expr tree")
+}
+
+/*****************************************************************************/
+/* 5. Hybrid auto-registration: #forEachConcreteChild + #forEachFunction */
+/*****************************************************************************/
+
+open base class PluginEvent uses HasTypeName, S.Serde, Equality
+
+class EvPing() extends PluginEvent {
+  static fun deserializeFrom(r: mutable S.Reader): this {
+    S.readRecord0(r){recordName => "EvPing"};
+    EvPing()
+  }
+}
+
+class EvClick(x: Int, y: Int) extends PluginEvent {
+  static fun deserializeFrom(r: mutable S.Reader): this {
+    (x, y) = S.readRecord2(r, ("x", Int::meta), ("y", Int::meta)){
+      recordName => "EvClick",
+    };
+    EvClick(x, y)
+  }
+}
+
+class EvPayload<T: S.Serializable & Equality>(value: T) extends PluginEvent {
+  fun ==(other: PluginEvent): Bool {
+    other match {
+    | o @ EvPayload<T> _ -> this.value == o.value
+    | _ -> false
+    }
+  }
+
+  static fun deserializeFrom(_r: mutable S.Reader): this {
+    invariant_violation("use EvPayloadSerializer")
+  }
+}
+
+private class EvPayloadSerializer<
+  T: S.Serializable & Equality,
+  Ser: S.Serializer<T>,
+>(
+  private valSer: Ser,
+) extends S.BoxedSerializer<EvPayload<T>> {
+  fun description(): String {
+    typeName<EvPayload<T>>()
+  }
+  fun serialize(v: EvPayload<T>, w: mutable S.Writer): void {
+    this.valSer.serialize(v.value, w)
+  }
+  fun deserialize(r: mutable S.Reader): EvPayload<T> {
+    EvPayload(this.valSer.deserialize(r))
+  }
+}
+
+@plugin_event_registrar
+fun registerGenericPluginEvents(
+  reg: mutable S.PolyRegistry<PluginEvent>,
+): void {
+  reg.register(EvPayloadSerializer(Int::meta));
+  reg.register(EvPayloadSerializer(String::meta))
+}
+
+private macro fun buildPluginEventSerializer(): S.PolySerializer<PluginEvent> {
+  reg = S.mcreateIndexedRegistry<PluginEvent>();
+  #forEachConcreteChild (PluginEvent, #Child) {
+    reg.register(S.SerdeSerializer(#Child))
+  };
+  #forEachFunction (@plugin_event_registrar, #fn) {
+    #fn(reg)
+  };
+  reg.build()
+}
+
+@test
+fun testHybridAutoRegistrationForEachConcreteChildAndForEachFunction(): void {
+  poly = buildPluginEventSerializer();
+  SKTest.expectEq(poly.registeredTags().size(), 4);
+
+  events: Array<PluginEvent> = Array[
+    EvPing(),
+    EvClick(10, 20),
+    EvPayload(42),
+    EvPayload("hello"),
+  ];
+  expectRoundTrip(events, Array::meta(poly), "Hybrid auto-registered events");
+
+  // Narrow generic specialization from hybrid registry
+  strEvBytes = Binary.serialize(
+    (EvPayload("world") : PluginEvent),
+    poly,
+  ).fromSuccess();
+  narrowed = Binary.deserialize(
+    strEvBytes,
+    poly.narrow<EvPayload<String>>(),
+  ).fromSuccess();
+  SKTest.expectTrue(
+    narrowed == EvPayload("world"),
+    "narrow<EvPayload<String>>",
+  );
+  SKTest.expectTrue(
+    Binary.deserialize(strEvBytes, poly.narrow<EvPayload<Int>>()) is Failure(
+      S.TypeMismatchError _,
+    ),
+    "narrow<EvPayload<Int>> rejects EvPayload<String>",
+  )
+}
+
+private class BadRecordReaderOrder()
+  extends MetaClass<Int>
+  uses S.Serializer<Int> {
+  fun description(): String {
+    "BadRecordReaderOrder"
+  }
+  fun serialize(_v: Int, _w: mutable S.Writer): void {
+    void
+  }
+  fun deserialize(r: mutable S.Reader): Int {
+    rec = r.readRecord(Array["x", "y"]);
+    _ = rec.readKey();
+    // Out-of-order second readKey() without reading value must fail
+    _ = rec.readKey();
+    rec.end();
+    0
+  }
+}
+
+private class CollectionSerdeRec(
+  items: List<Int>,
+  sset: SortedSet<Int>,
+  smap: SortedMap<String, Int>,
+  uset: UnorderedSet<Int>,
+  umap: UnorderedMap<String, Int>,
+) uses S.Serializable
+
+@test
+fun testHardeningRecordOrderAndExtendedCollectionSerializable(): void {
+  recBytes = Binary.serialize(
+    EvClick(1, 2),
+    S.SerdeSerializer(EvClick),
+  ).fromSuccess();
+  SKTest.expectTrue(
+    Binary.deserialize(recBytes, BadRecordReaderOrder()) is Failure(
+      S.InvalidValueError _,
+    ),
+    "BinaryRecordReader rejects readKey() before reading previous value",
+  );
+
+  crec = CollectionSerdeRec(
+    List[1, 2, 3],
+    SortedSet[10, 20],
+    SortedMap["a" => 1, "b" => 2],
+    UnorderedSet[7],
+    UnorderedMap["k" => 9],
+  );
+  json = JSON.serialize(
+    crec,
+    S.SerializableMeta<CollectionSerdeRec>(),
+  ).fromSuccess();
+  obj = JSON.decode(json).expectObject();
+  SKTest.expectEq(
+    obj["items"].expectArray().value.map(v -> v.expectInt()).toArray(),
+    Array[1, 2, 3],
+    "List Serializable",
+  );
+  SKTest.expectEq(
+    obj["sset"].expectArray().value.map(v -> v.expectInt()).toArray(),
+    Array[10, 20],
+    "SortedSet Serializable",
+  );
+  SKTest.expectEq(
+    obj["smap"].expectObject()["a"].expectInt(),
+    1,
+    "SortedMap Serializable",
+  );
+  SKTest.expectEq(
+    obj["uset"].expectArray().value.map(v -> v.expectInt()).toArray(),
+    Array[7],
+    "UnorderedSet Serializable",
+  );
+  SKTest.expectEq(
+    obj["umap"].expectObject()["k"].expectInt(),
+    9,
+    "UnorderedMap Serializable",
+  );
+  bin = Binary.serialize(
+    crec,
+    S.SerializableMeta<CollectionSerdeRec>(),
+  ).fromSuccess();
+  SKTest.expectTrue(bin.size() > 0, "Binary Serializable extended collections")
+}
+
+module end;

@@ -102,6 +102,10 @@ native value class Float uses Number {
   /** Returns the raw IEEE 754 bit representation as an Int. */
   @intrinsic
   native fun toBits(): Int;
+  /** Reinterprets a raw 64-bit IEEE 754 bit pattern as a Float. */
+  static fun fromBits(bits: Int): Float {
+    floatFromBitsRaw(bits)
+  }
   /** Truncates this float to an Int, discarding the fractional part.
    * Behavior is undefined for NaN, infinity, and values outside the
    * representable Int range (lowers to LLVM fptosi).
@@ -155,6 +159,10 @@ native fun toStringShortest(value: Float): String;
  * Handles special cases (NaN, infinity, negative zero) and formats the
  * result with scientific notation for very large or very small values.
  */
+@cpp_extern("SKIP_Float_fromBits")
+@no_alloc
+native fun floatFromBitsRaw(bits: Int): Float;
+
 @export("SKIP_floatToString")
 fun floatToString(value: Float): String {
   if (value.isNaN()) {

@@ -345,6 +345,12 @@ double SKIP_Float_negate(double x) {
   return -x;
 }
 
+double SKIP_Float_fromBits(int64_t bits) {
+  double d;
+  memcpy(&d, &bits, sizeof(d));
+  return d;
+}
+
 #ifdef SKIP32
 // Implemented by the JS host (sk_runtime.ts) with Number(), which is correctly
 // rounded for every input.
