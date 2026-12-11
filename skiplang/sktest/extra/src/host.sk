@@ -43,6 +43,48 @@ fun flatten_tests(
   result.toArray()
 }
 
+private native base class WorkerObstack
+
+@cpp_extern("SKIP_new_Obstack")
+@alloc("bounded")
+private native fun newWorkerObstack(): WorkerObstack;
+
+@cpp_extern("SKIP_destroy_Obstack_with_value")
+@may_alloc
+private native fun destroyWorkerObstackWithValue<T>(
+  WorkerObstack,
+  Box<T>,
+): Box<T>;
+
+// Run a single test inside a child obstack when the process uses the obstack
+// allocator (i.e. `--one-shot` / `--no-gc`), copying only the `TestResult` back
+// to the worker's root obstack so per-test allocations do not accumulate across
+// the worker loop. When local GC is enabled, run directly so region-depth
+// assertions in local-GC tests are unaffected.
+untracked fun runTestReclaimingObstack(
+  test: Test,
+  initial: TestResult,
+): TestResult {
+  if (SKStore.isLocalGCEnabled()) {
+    return run_test(test, initial)
+  };
+  optSaved: ?WorkerObstack = None();
+  try {
+    !optSaved = Some(newWorkerObstack());
+    res = run_test(test, initial);
+    destroyWorkerObstackWithValue(optSaved.fromSome(), Box(res)).unbox()
+  } catch {
+  | exn ->
+    optSaved match {
+    | Some(saved) ->
+      cexn = destroyWorkerObstackWithValue(saved, Box(exn)).unbox();
+      replaceExn(cexn);
+      throw cexn
+    | None() -> throw exn
+    }
+  }
+}
+
 untracked fun run_worker(flat_tests: Array<(String, Test)>): never {
   cmd_in = mutable IO.BufferedReader(
     mutable IO.File(Posix.dup(IO.stdin().fileno)),
@@ -70,7 +112,7 @@ untracked fun run_worker(flat_tests: Array<(String, Test)>): never {
     stderr_file = Posix.mkstemp(Path.join(Environ.temp_dir(), "XXXXXX"));
     Posix.dup2(stderr_file.fileno, IO.stderr().fileno);
 
-    res = run_test(
+    res = runTestReclaimingObstack(
       test,
       TestResult{
         name => test.name,

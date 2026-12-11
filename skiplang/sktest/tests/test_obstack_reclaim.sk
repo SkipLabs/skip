@@ -1,0 +1,89 @@
+module alias T = SKTest;
+
+module ObstackReclaimTests;
+
+fun readLinuxVmRssKiB(): ?Int {
+  if (!FileSystem.exists("/proc/self/status")) {
+    return None()
+  };
+  for (line in FileSystem.readTextFile("/proc/self/status").split("\n")) {
+    if (line.startsWith("VmRSS:")) {
+      rest = line.stripPrefix("VmRSS:").trim();
+      (numStr, _) = rest.splitFirst(" ");
+      return numStr.trim().toIntOption()
+    }
+  };
+  None()
+}
+
+@test_sharded
+fun test_worker_reclaims_obstack_between_tests(shard: T.Shard): void {
+  if (Environ.varOpt("SKTEST_OBSTACK_RECLAIM_SUBPROC").isNone()) {
+    return void
+  };
+  // Allocate 32 MiB per test (4M Ints). Across 16 sequential tests in one
+  // worker, retaining obstack memory would exceed 512 MiB; reclaiming between
+  // tests keeps VmRSS bounded well below 300 MiB.
+  arr = Array::fill(4 * 1024 * 1024, shard.index);
+  T.expectEq(arr[0], shard.index);
+  T.expectEq(arr[arr.size() - 1], shard.index);
+  readLinuxVmRssKiB().each(rssKiB ->
+    T.expectTrue(
+      rssKiB < 300 * 1024,
+      `expected worker VmRSS < 300 MiB during ${
+        shard.count
+      } x 32 MiB tests, got ${rssKiB} KiB`,
+    )
+  )
+}
+
+@test
+fun test_worker_reclaims_obstack_on_failure_and_continues(): void {
+  if (Environ.varOpt("SKTEST_OBSTACK_RECLAIM_FAIL_SUBPROC").isSome()) {
+    arr = Array::fill(4 * 1024 * 1024, 7);
+    T.expectEq(arr[0], 7);
+    T.expectEq(1, 2, "intentional failure after allocation");
+    return void
+  };
+  if (Environ.varOpt("SKTEST_OBSTACK_RECLAIM_SUBPROC").isSome()) {
+    return void
+  };
+
+  proc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ObstackReclaimTests.test_worker_reclaims_obstack_between_tests",
+      "--shards",
+      "16",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_OBSTACK_RECLAIM_SUBPROC" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  output = proc.stdout.fromSome().read_to_string().fromSuccess();
+  stderr = proc.stderr.fromSome().read_to_string().fromSuccess();
+  T.expectTrue(proc.wait().success(), `${output}\n${stderr}`);
+  T.expectTrue(output.contains("Failures: 0, successes: 16 (total: 16)"));
+
+  failProc = Posix.Popen::create{
+    args => Array[
+      Environ.current_exe(),
+      "ObstackReclaimTests.test_worker_reclaims_obstack_on_failure_and_continues",
+      "-j",
+      "1",
+    ],
+    env => Map["SKTEST_OBSTACK_RECLAIM_FAIL_SUBPROC" => "1"],
+    clear_env => true,
+    stdout => true,
+    stderr => true,
+  }.fromSuccess();
+  failOut = failProc.stdout.fromSome().read_to_string().fromSuccess();
+  T.expectFalse(failProc.wait().success());
+  T.expectTrue(failOut.contains("intentional failure after allocation"));
+  T.expectTrue(failOut.contains("Failures: 1, successes: 0 (total: 1)"));
+}
+
+module end;
