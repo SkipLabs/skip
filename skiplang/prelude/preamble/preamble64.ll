@@ -2,6 +2,8 @@
 ; (AsmOutput.rewritePreambleTarget) for the configured `--target`.
 
 declare void @SKIP_print_last_exception_stack_trace_and_exit(ptr) noreturn cold
+; Called by assertions that only a development build keeps.
+declare void @SKIP_print_stack_trace()
 declare void @SKIP_throw(ptr) noreturn cold
 declare void @SKIP_unreachableMethodCall(ptr, ptr) noreturn cold
 declare void @SKIP_unreachableWithExplanation(ptr) noreturn cold
@@ -68,6 +70,8 @@ declare void @SKIP_gc_write_barrier(ptr, ptr) nounwind willreturn
 declare void @SKIP_gc_write_barrier_slow(ptr, ptr) cold nounwind willreturn
 declare noalias align 8 ptr @SKIP_gc_alloc_scan_slow(i64) cold allocsize(0)
 declare noalias align 8 ptr @SKIP_gc_alloc_noscan_slow(i64) cold allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_calloc_scan_slow(i64) cold allocsize(0)
+declare noalias align 8 ptr @SKIP_gc_calloc_noscan_slow(i64) cold allocsize(0)
 
 @sk_gc_scan_ptr = external thread_local global ptr
 @sk_gc_scan_end = external thread_local global ptr
@@ -275,6 +279,88 @@ set_hi:
   ret void
 done:
   ret void
+}
+
+define linkonce_odr noalias align 8 ptr @SKIP_gc_calloc_scan_inl(i64 %size) inlinehint allocsize(0) {
+entry:
+  %ovf = icmp ugt i64 %size, -128
+  br i1 %ovf, label %ovf_slow, label %align
+align:
+  %sz7 = add i64 %size, 7
+  %aligned = and i64 %sz7, -8
+  %lt24 = icmp ult i64 %aligned, 24
+  %alloc_sz = select i1 %lt24, i64 24, i64 %aligned
+  %p = load ptr, ptr @sk_gc_scan_ptr, align 8
+  %e = load ptr, ptr @sk_gc_scan_end, align 8
+  %pi = ptrtoint ptr %p to i64
+  %ei = ptrtoint ptr %e to i64
+  %rem = sub i64 %ei, %pi
+  %ok = icmp uge i64 %rem, %alloc_sz
+  br i1 %ok, label %fast, label %slow
+fast:
+  %next = getelementptr inbounds i8, ptr %p, i64 %alloc_sz
+  store ptr %next, ptr @sk_gc_scan_ptr, align 8
+  %blk_i = and i64 %pi, -65536
+  %off = and i64 %pi, 65535
+  %g = lshr i64 %off, 3
+  %wi = lshr i64 %g, 6
+  %bi = and i64 %g, 63
+  %bit = shl nuw i64 1, %bi
+  %blk = inttoptr i64 %blk_i to ptr
+  %ab_base = getelementptr inbounds i8, ptr %blk, i64 1216
+  %ab_ptr = getelementptr inbounds i64, ptr %ab_base, i64 %wi
+  %old_ab = load i64, ptr %ab_ptr, align 8
+  %new_ab = or i64 %old_ab, %bit
+  store i64 %new_ab, ptr %ab_ptr, align 8
+  call void @llvm.memset.p0.i64(ptr align 8 %p, i8 0, i64 %alloc_sz, i1 false)
+  ret ptr %p
+slow:
+  %res = tail call ptr @SKIP_gc_calloc_scan_slow(i64 %alloc_sz)
+  ret ptr %res
+ovf_slow:
+  %ores = tail call ptr @SKIP_gc_calloc_scan_slow(i64 %size)
+  ret ptr %ores
+}
+
+define linkonce_odr noalias align 8 ptr @SKIP_gc_calloc_noscan_inl(i64 %size) inlinehint allocsize(0) {
+entry:
+  %ovf = icmp ugt i64 %size, -128
+  br i1 %ovf, label %ovf_slow, label %align
+align:
+  %sz7 = add i64 %size, 7
+  %aligned = and i64 %sz7, -8
+  %lt24 = icmp ult i64 %aligned, 24
+  %alloc_sz = select i1 %lt24, i64 24, i64 %aligned
+  %p = load ptr, ptr @sk_gc_noscan_ptr, align 8
+  %e = load ptr, ptr @sk_gc_noscan_end, align 8
+  %pi = ptrtoint ptr %p to i64
+  %ei = ptrtoint ptr %e to i64
+  %rem = sub i64 %ei, %pi
+  %ok = icmp uge i64 %rem, %alloc_sz
+  br i1 %ok, label %fast, label %slow
+fast:
+  %next = getelementptr inbounds i8, ptr %p, i64 %alloc_sz
+  store ptr %next, ptr @sk_gc_noscan_ptr, align 8
+  %blk_i = and i64 %pi, -65536
+  %off = and i64 %pi, 65535
+  %g = lshr i64 %off, 3
+  %wi = lshr i64 %g, 6
+  %bi = and i64 %g, 63
+  %bit = shl nuw i64 1, %bi
+  %blk = inttoptr i64 %blk_i to ptr
+  %ab_base = getelementptr inbounds i8, ptr %blk, i64 1216
+  %ab_ptr = getelementptr inbounds i64, ptr %ab_base, i64 %wi
+  %old_ab = load i64, ptr %ab_ptr, align 8
+  %new_ab = or i64 %old_ab, %bit
+  store i64 %new_ab, ptr %ab_ptr, align 8
+  call void @llvm.memset.p0.i64(ptr align 8 %p, i8 0, i64 %alloc_sz, i1 false)
+  ret ptr %p
+slow:
+  %res = tail call ptr @SKIP_gc_calloc_noscan_slow(i64 %alloc_sz)
+  ret ptr %res
+ovf_slow:
+  %ores = tail call ptr @SKIP_gc_calloc_noscan_slow(i64 %size)
+  ret ptr %ores
 }
 
 define linkonce_odr void @SKIP_gc_write_barrier_inl(ptr %owner, ptr %val) inlinehint nounwind willreturn {

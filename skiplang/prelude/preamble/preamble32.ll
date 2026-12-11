@@ -61,6 +61,8 @@ declare void @SKIP_gc_write_barrier(ptr, ptr) willreturn
 declare void @SKIP_gc_write_barrier_slow(ptr, ptr) cold willreturn
 declare noalias align 4 ptr @SKIP_gc_alloc_scan_slow(i32) cold allocsize(0)
 declare noalias align 4 ptr @SKIP_gc_alloc_noscan_slow(i32) cold allocsize(0)
+declare noalias align 4 ptr @SKIP_gc_calloc_scan_slow(i32) cold allocsize(0)
+declare noalias align 4 ptr @SKIP_gc_calloc_noscan_slow(i32) cold allocsize(0)
 
 @sk_gc_stack_top = external global ptr
 @sk_gc_scan_ptr = external global ptr
@@ -139,6 +141,66 @@ slow:
   ret ptr %res
 ovf_slow:
   %ores = tail call ptr @SKIP_gc_alloc_noscan_slow(i32 %size)
+  ret ptr %ores
+}
+
+define linkonce_odr noalias align 4 ptr @SKIP_gc_calloc_scan_inl(i32 %size) inlinehint allocsize(0) {
+entry:
+  %ovf = icmp ugt i32 %size, -8
+  br i1 %ovf, label %ovf_slow, label %align
+align:
+  %sz7 = add i32 %size, 7
+  %aligned = and i32 %sz7, -8
+  %lt24 = icmp ult i32 %aligned, 24
+  %alloc_sz = select i1 %lt24, i32 24, i32 %aligned
+  %p = load ptr, ptr @sk_gc_scan_ptr, align 4
+  %e = load ptr, ptr @sk_gc_scan_end, align 4
+  %pi = ptrtoint ptr %p to i32
+  %ei = ptrtoint ptr %e to i32
+  %rem = sub i32 %ei, %pi
+  %ok = icmp uge i32 %rem, %alloc_sz
+  br i1 %ok, label %fast, label %slow
+fast:
+  %next = getelementptr inbounds i8, ptr %p, i32 %alloc_sz
+  store ptr %next, ptr @sk_gc_scan_ptr, align 4
+  %alloc_sz64 = zext i32 %alloc_sz to i64
+  call void @llvm.memset.p0.i64(ptr align 4 %p, i8 0, i64 %alloc_sz64, i1 false)
+  ret ptr %p
+slow:
+  %res = tail call ptr @SKIP_gc_calloc_scan_slow(i32 %alloc_sz)
+  ret ptr %res
+ovf_slow:
+  %ores = tail call ptr @SKIP_gc_calloc_scan_slow(i32 %size)
+  ret ptr %ores
+}
+
+define linkonce_odr noalias align 4 ptr @SKIP_gc_calloc_noscan_inl(i32 %size) inlinehint allocsize(0) {
+entry:
+  %ovf = icmp ugt i32 %size, -8
+  br i1 %ovf, label %ovf_slow, label %align
+align:
+  %sz7 = add i32 %size, 7
+  %aligned = and i32 %sz7, -8
+  %lt24 = icmp ult i32 %aligned, 24
+  %alloc_sz = select i1 %lt24, i32 24, i32 %aligned
+  %p = load ptr, ptr @sk_gc_noscan_ptr, align 4
+  %e = load ptr, ptr @sk_gc_noscan_end, align 4
+  %pi = ptrtoint ptr %p to i32
+  %ei = ptrtoint ptr %e to i32
+  %rem = sub i32 %ei, %pi
+  %ok = icmp uge i32 %rem, %alloc_sz
+  br i1 %ok, label %fast, label %slow
+fast:
+  %next = getelementptr inbounds i8, ptr %p, i32 %alloc_sz
+  store ptr %next, ptr @sk_gc_noscan_ptr, align 4
+  %alloc_sz64 = zext i32 %alloc_sz to i64
+  call void @llvm.memset.p0.i64(ptr align 4 %p, i8 0, i64 %alloc_sz64, i1 false)
+  ret ptr %p
+slow:
+  %res = tail call ptr @SKIP_gc_calloc_noscan_slow(i32 %alloc_sz)
+  ret ptr %res
+ovf_slow:
+  %ores = tail call ptr @SKIP_gc_calloc_noscan_slow(i32 %size)
   ret ptr %ores
 }
 
