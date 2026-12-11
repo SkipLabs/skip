@@ -923,6 +923,8 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         dec=$(jq -nc --argjson pr "$ipr" --argjson count "$icount" --argjson next "$dec" '{action:"wait-inflight", pr:$pr, count:$count, next:$next}')
     fi
     dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" "$JQ_DASH" 2>/dev/null || echo '[]')
+    local dep_open=0
+    dep_open=$(printf '%s' "$prs" | jq '[.[] | select((.isDraft // false | not) and ((.author.login // "") | IN("app/dependabot", "dependabot[bot]")))] | length' 2>/dev/null || echo 0)
     works='[]'
     if [ -d "$STATE_DIR/work" ]; then
         for w in "$STATE_DIR/work"/pr-*/; do
@@ -959,8 +961,8 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     is_paused && paused_j=true
     jq -n --arg now "$now" --arg now_local "$now_local" --arg repo "$REPO" --arg alive "$alive" --argjson paused "$paused_j" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" --argjson log_age "$log_age_s" \
-        --argjson history "$histj" --argjson today "$today_j" \
-        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today}'
+        --argjson history "$histj" --argjson today "$today_j" --argjson dep_open "${dep_open:-0}" \
+        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today, dependabot_open:$dep_open}'
 }
 
 cmd_board() {
@@ -1077,6 +1079,11 @@ UI_SKIPPED_JSON='[]'
 UI_SKIPPED_IDX=0
 UI_SKIPPED_PR=""
 UI_SKIPPED_COUNT=0
+UI_DEPENDABOT=0
+UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
+UI_DEP_IDX=0
+UI_DEP_PR=""
+UI_DEP_COUNT=0
 UI_RESIZED=0
 
 fetch_bot_disabled_prs() { # on-demand query for open un-queued PRs whose auto-merge the bot disabled
@@ -1158,16 +1165,20 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     local act pr est bucket num mss title line plain col wname head branch dirty
     # daemon status banner + current action line (what the running bot is doing right now)
     local cur_act cur_el alive_str paused_str bot_badge="STOPPED" daemon_line
-    local t_merged t_failed today_str=""
+    local t_merged t_failed dep_open_cnt today_str=""
     cur_act=$(jq -r '.current_action // ""' <<<"$d")
     cur_el=$(jq -r '.current_action_elapsed_s // ""' <<<"$d")
     alive_str=$(jq -r '.alive // ""' <<<"$d")
     paused_str=$(jq -r '.paused // false' <<<"$d")
     t_merged=$(jq -r '.today_stats.merged // 0' <<<"$d")
     t_failed=$(jq -r '.today_stats.failed // 0' <<<"$d")
+    dep_open_cnt=$(jq -r '.dependabot_open // 0' <<<"$d")
     if [ "${t_merged:-0}" -gt 0 ] || [ "${t_failed:-0}" -gt 0 ]; then
         today_str="  · today: ${t_merged} merged"
         [ "${t_failed:-0}" -gt 0 ] && today_str="${today_str}, ${t_failed} failed"
+    fi
+    if [ "${dep_open_cnt:-0}" -gt 0 ]; then
+        today_str="${today_str}  · dependabot: ${dep_open_cnt} (D)"
     fi
     if [[ "$alive_str" == RUNNING* ]]; then
         if [ "$paused_str" = "true" ]; then
@@ -1241,6 +1252,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    p            Pause or resume daemon gracefully (finishes current PR)"
             "    l            Enqueue any PR # (enables auto-merge, or adds '${QUEUE_LABEL}' if clean)"
             "    e            Inspect & re-enqueue PRs whose auto-merge the bot disabled"
+            "    D            Inspect & review/nudge open Dependabot PRs"
             "    r            Refresh dashboard immediately"
             "    R            Run retry-red in background (stop bot first)"
             "    U            Run retry-red --include-unautod in background (stop bot first)"
@@ -1405,6 +1417,43 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 printf -v sline '%s%-6s  %-7s  %-8s  %s' "$spfx" "#$snum" "$sci" "$smss" "$stitle"
                 frame+=("│ ${scol}$(tui_fit "$sline" "$cw")${C_RESET} │")
                 sidx=$((sidx + 1))
+            done
+        fi
+    elif [ "$UI_DEPENDABOT" = "1" ]; then
+        frame+=("$(tui_hline '├' ' DEPENDABOT PRs (Enter: review · n: nudge · o: open · D/Esc: close) ' '┤' "$W")")
+        local -a drows=()
+        while IFS= read -r line; do [ -n "$line" ] && drows+=("$line"); done < <(jq -r '
+            ((.new // [])[]   | ["NEW",   (.number|tostring), (.ci // ""), (.mergeStateStatus // ""), .title]),
+            ((.retry // [])[] | ["RETRY", (.number|tostring), (.ci // ""), (.mergeStateStatus // ""), .title]),
+            ((.other // [])[] | ["OTHER", (.number|tostring), (.ci // ""), (.mergeStateStatus // ""), .title])
+            | @tsv' <<<"$UI_DEP_JSON")
+        UI_DEP_COUNT=${#drows[@]}
+        if [ "$UI_DEP_COUNT" -eq 0 ]; then
+            UI_DEP_IDX=0
+            UI_DEP_PR=""
+            frame+=("│ $(tui_fit '  (no open Dependabot PRs)' "$cw") │")
+        else
+            [ "$UI_DEP_IDX" -ge "$UI_DEP_COUNT" ] && UI_DEP_IDX=$((UI_DEP_COUNT - 1))
+            [ "$UI_DEP_IDX" -lt 0 ] && UI_DEP_IDX=0
+            local dhdr dkind dnum dci dmss dtitle dline dcol dpfx didx=0
+            printf -v dhdr '  %-5s  %-6s  %-7s  %-8s  %s' "QUEUE" "PR" "CI" "STATUS" "TITLE"
+            frame+=("│ ${C_DIM}$(tui_fit "$dhdr" "$cw")${C_RESET} │")
+            for line in "${drows[@]}"; do
+                IFS=$'\t' read -r dkind dnum dci dmss dtitle <<<"$line"
+                dcol="$C_RESET" dpfx="  "
+                case "$dkind" in
+                    NEW) dcol="$C_YELLOW" ;;
+                    RETRY) dcol="$C_BLUE" ;;
+                    OTHER) dcol="$C_DIM" ;;
+                esac
+                if [ "$didx" -eq "$UI_DEP_IDX" ]; then
+                    UI_DEP_PR=$dnum
+                    dpfx="▸ "
+                    dcol="${dcol}${C_REV}"
+                fi
+                printf -v dline '%s%-5s  %-6s  %-7s  %-8s  %s' "$dpfx" "$dkind" "#$dnum" "$dci" "$dmss" "$dtitle"
+                frame+=("│ ${dcol}$(tui_fit "$dline" "$cw")${C_RESET} │")
+                didx=$((didx + 1))
             done
         fi
     else
@@ -1651,6 +1700,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_DETAIL=0
             UI_HISTORY=0
             UI_SKIPPED=0
+            UI_DEPENDABOT=0
             return 3
             ;;
         H)
@@ -1660,6 +1710,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_LOG_SCROLL=0
             UI_DETAIL=0
             UI_SKIPPED=0
+            UI_DEPENDABOT=0
             return 3
             ;;
         e)
@@ -1674,8 +1725,43 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_LOG_SCROLL=0
             UI_DETAIL=0
             UI_HISTORY=0
+            UI_DEPENDABOT=0
             if ! fetch_bot_disabled_prs; then
                 UI_MSG="⚠ Failed to fetch bot-disabled PRs (see LOG)"
+            fi
+            return 3
+            ;;
+        D)
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                UI_DEPENDABOT=0
+                return 3
+            fi
+            UI_DEPENDABOT=1
+            UI_DEP_IDX=0
+            UI_HELP=0
+            UI_LOG_FULL=0
+            UI_LOG_SCROLL=0
+            UI_DETAIL=0
+            UI_HISTORY=0
+            UI_SKIPPED=0
+            if ! UI_DEP_JSON=$(dependabot_scan_json 2>>"$LOG_FILE"); then
+                UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
+                UI_MSG="⚠ Failed to fetch Dependabot PRs (see LOG)"
+            fi
+            return 3
+            ;;
+        n)
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                if [ -z "$UI_DEP_PR" ]; then
+                    UI_MSG="No Dependabot PR selected"
+                    return 3
+                fi
+                if dependabot_nudge "$UI_DEP_PR" >>"$LOG_FILE" 2>&1; then
+                    UI_MSG="✓ Posted @dependabot rebase on PR #$UI_DEP_PR"
+                else
+                    UI_MSG="⚠ Failed to nudge PR #$UI_DEP_PR (see LOG)"
+                fi
+                return 3
             fi
             return 3
             ;;
@@ -1686,9 +1772,18 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_DETAIL=0
             UI_HISTORY=0
             UI_SKIPPED=0
+            UI_DEPENDABOT=0
             return 3
             ;;
         i | ENTER)
+            if [ "$UI_DEPENDABOT" = "1" ] && [ "$key" = "ENTER" ]; then
+                if [ -z "$UI_DEP_PR" ]; then
+                    UI_MSG="No Dependabot PR selected"
+                    return 3
+                fi
+                ui_run_bg "dependabot review #$UI_DEP_PR" dependabot review "$UI_DEP_PR" || true
+                return 0
+            fi
             if [ "$UI_SKIPPED" = "1" ] && [ "$key" = "ENTER" ]; then
                 if [ -z "$UI_SKIPPED_PR" ]; then
                     UI_MSG="No bot-disabled PR selected"
@@ -1712,6 +1807,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_LOG_SCROLL=0
             UI_HISTORY=0
             UI_SKIPPED=0
+            UI_DEPENDABOT=0
             return 3
             ;;
         ESC)
@@ -1736,6 +1832,10 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
                 UI_SKIPPED=0
                 return 3
             fi
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                UI_DEPENDABOT=0
+                return 3
+            fi
             return 3
             ;;
         j | DOWN)
@@ -1746,6 +1846,12 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             if [ "$UI_SKIPPED" = "1" ]; then
                 if [ "$UI_SKIPPED_COUNT" -gt 0 ] && [ "$UI_SKIPPED_IDX" -lt $((UI_SKIPPED_COUNT - 1)) ]; then
                     UI_SKIPPED_IDX=$((UI_SKIPPED_IDX + 1))
+                fi
+                return 3
+            fi
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                if [ "$UI_DEP_COUNT" -gt 0 ] && [ "$UI_DEP_IDX" -lt $((UI_DEP_COUNT - 1)) ]; then
+                    UI_DEP_IDX=$((UI_DEP_IDX + 1))
                 fi
                 return 3
             fi
@@ -1762,6 +1868,12 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             if [ "$UI_SKIPPED" = "1" ]; then
                 if [ "$UI_SKIPPED_IDX" -gt 0 ]; then
                     UI_SKIPPED_IDX=$((UI_SKIPPED_IDX - 1))
+                fi
+                return 3
+            fi
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                if [ "$UI_DEP_IDX" -gt 0 ]; then
+                    UI_DEP_IDX=$((UI_DEP_IDX - 1))
                 fi
                 return 3
             fi
@@ -1870,6 +1982,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
         o)
             local open_pr=$UI_SEL_PR
             [ "$UI_SKIPPED" = "1" ] && open_pr=$UI_SKIPPED_PR
+            [ "$UI_DEPENDABOT" = "1" ] && open_pr=$UI_DEP_PR
             if [ -z "$open_pr" ]; then
                 UI_MSG="No PR selected"
                 return 3
@@ -2016,7 +2129,7 @@ cmd_ui() { # [--start] [interval]
         if [ -z "$UI_KEY" ]; then
             UI_MSG=""
             if [ -n "$UI_UPDATE_BLOB" ] && [ -z "${MERGE_BOT_NO_SELF_UPDATE:-}" ] &&
-                [ "$UI_HELP" = "0" ] && [ "$UI_LOG_FULL" = "0" ] && [ "$UI_DETAIL" = "0" ] && [ "$UI_HISTORY" = "0" ] && [ "$UI_SKIPPED" = "0" ]; then
+                [ "$UI_HELP" = "0" ] && [ "$UI_LOG_FULL" = "0" ] && [ "$UI_DETAIL" = "0" ] && [ "$UI_HISTORY" = "0" ] && [ "$UI_SKIPPED" = "0" ] && [ "$UI_DEPENDABOT" = "0" ]; then
                 tui_reload_self || true
             fi
             continue
@@ -4667,6 +4780,15 @@ FAKENH
     ]'
     check "JQ_SCAN: never hand-rebases behind Dependabot PRs (#91 skipped, clean #92 kept)" "[92]" \
         "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$fx_depscan" | jq -c '[.[].number]')"
+    # UI_DEPENDABOT overlay + dependabot_open badge
+    UI_DEPENDABOT=1 UI_DEP_JSON="$dep_out" UI_DEP_IDX=0
+    local td_dep_out
+    td_dep_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"SkipLabs/skjs","alive":"RUNNING (pid 1)","dependabot_open":3,"decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: shows dependabot_open badge and DEPENDABOT PRs overlay" "1/1/1/1" \
+        "$(grep -c 'dependabot: 3 (D)' <<<"$td_dep_out")/$(grep -c 'DEPENDABOT PRs' <<<"$td_dep_out")/$(grep -c '▸ NEW.*#81.*bump foo' <<<"$td_dep_out")/$(grep -c 'RETRY.*#82.*bump bar' <<<"$td_dep_out")"
+    h_rc=0; tui_dispatch_key "ESC" || h_rc=$?
+    check "tui_dispatch_key ESC: closes Dependabot overlay" "0/3" "$UI_DEPENDABOT/$h_rc"
+    UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
