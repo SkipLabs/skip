@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 
 #include "../copy.c"
 #include "../gc_heap.c"
@@ -117,7 +118,10 @@ typedef struct {
 static void* gc_worker_stress_entry(void* raw) {
   gc_worker_stress_arg_t* arg = (gc_worker_stress_arg_t*)raw;
   sk_gc_set_parent_heap(arg->parent_gc);
+  assert(sk_obstack_gc_enabled() == 0);
   SKIP_gc_worker_enable();
+  assert(sk_obstack_gc_enabled() == 1);
+  assert(g_gc_heap.gc_threads == 1);
   // Verify sk_gc_owns_ptr classifies parent object as 2 (read-only parent).
   assert(sk_gc_owns_ptr(arg->parent_node) == 2);
 
@@ -126,7 +130,9 @@ static void* gc_worker_stress_entry(void* raw) {
     (void)alloc_node(NULL, alloc_str("worker_scratch"), i);
   }
 
-  // Build shared cyclic DAG + large string (> 8 KiB) + borrowed parent ptr.
+  // Build shared cyclic DAG + large string (> 8 KiB) + borrowed parent ptr +
+  // a chain of 2500 nodes so a tight parent nursery exercises mid-transfer
+  // minor GC write barriers under SK_GC_VERIFY_WB=1.
   char* lmem = SKIP_gc_alloc_noscan(sk_string_header_size + 10001);
   sk_string_t* lstr = (sk_string_t*)lmem;
   lstr->size = 10000;
@@ -135,16 +141,75 @@ static void* gc_worker_stress_entry(void* raw) {
   large_s[10000] = '\0';
   sk_string_set_hash(large_s);
 
+  test_node_t* chain = NULL;
+  for (int i = 0; i < 2500; i++) {
+    chain = alloc_node(chain, NULL, i);
+  }
   test_node_t* shared = alloc_node(arg->parent_node, large_s, 4242);
   test_node_t* left = alloc_node(shared, NULL, 101);
   test_node_t* right = alloc_node(shared, left, 202);
   left->b = right;  // cycle
   SKIP_gc_write_barrier(left, right);
+  chain->b = left;
+  SKIP_gc_write_barrier(chain, left);
 
-  arg->root = left;
+  arg->root = chain;
   arg->detached = SKIP_gc_worker_detach();
+  assert(sk_obstack_gc_enabled() == 0);
   sk_gc_set_parent_heap(NULL);
   return NULL;
+}
+
+static pthread_t g_test_main_tid;
+static volatile sig_atomic_t g_sigusr1_main_hits = 0;
+static volatile sig_atomic_t g_sigusr1_wrong_thread = 0;
+
+static void test_sigusr1_handler(int sig) {
+  (void)sig;
+  if (pthread_equal(pthread_self(), g_test_main_tid)) {
+    g_sigusr1_main_hits++;
+  } else {
+    g_sigusr1_wrong_thread++;
+  }
+}
+
+static char* alloc_sized_str(size_t len, char fill, int64_t tag) {
+  char* mem = SKIP_gc_alloc_noscan(sk_string_header_size + len + 1);
+  sk_string_t* hdr = (sk_string_t*)mem;
+  hdr->size = (uint32_t)len;
+  char* s = mem + sk_string_header_size;
+  memset(s, fill, len);
+  int n = snprintf(s, len + 1, "tag_%" PRId64 "_", tag);
+  if (n > 0 && (size_t)n < len) {
+    s[n] = fill;
+  }
+  s[len] = '\0';
+  sk_string_set_hash(s);
+  return s;
+}
+
+static test_node_t* build_par_tree(int depth, int64_t base_id) {
+  if (depth == 0) {
+    char* leaf_s = alloc_sized_str(4096, (char)('A' + (base_id % 26)), base_id);
+    return alloc_node(NULL, leaf_s, base_id);
+  }
+  test_node_t* l = build_par_tree(depth - 1, base_id * 2);
+  test_node_t* r = build_par_tree(depth - 1, base_id * 2 + 1);
+  return alloc_node(l, r, base_id);
+}
+
+static int verify_par_tree(test_node_t* n, int depth, int64_t base_id) {
+  if (n == NULL || n->val != base_id) return 0;
+  if (depth == 0) {
+    char* s = (char*)n->b;
+    if (s == NULL || get_sk_string(s)->size != 4096) return 0;
+    char prefix[32];
+    int plen = snprintf(prefix, sizeof(prefix), "tag_%" PRId64 "_", base_id);
+    return memcmp(s, prefix, (size_t)plen) == 0 &&
+           s[4095] == (char)('A' + (base_id % 26));
+  }
+  return verify_par_tree((test_node_t*)n->a, depth - 1, base_id * 2) &&
+         verify_par_tree((test_node_t*)n->b, depth - 1, base_id * 2 + 1);
 }
 
 typedef struct {
@@ -808,14 +873,33 @@ int main(void) {
     assert(pthread_join(tid, NULL) == 0);
     assert(warg.detached != NULL && warg.root != NULL);
 
-    test_node_t* left =
+    // Use a tight parent nursery so transferring the 2500-node chain triggers
+    // at least one parent minor GC mid-transfer while SK_GC_VERIFY_WB=1 checks
+    // every OLD->YOUNG edge.
+    size_t saved_nb = g_gc_heap.nursery_budget;
+    size_t saved_min_nb = g_gc_heap.min_nursery_budget;
+    g_gc_heap.min_nursery_budget = 64 * 1024;
+    g_gc_heap.nursery_budget = 64 * 1024;
+    uint64_t minors_before_xfer = SKIP_gc_minor_collections();
+    test_node_t* chain =
         (test_node_t*)SKIP_gc_worker_transfer(warg.detached, warg.root);
     SKIP_gc_worker_release(warg.detached);
+    assert(SKIP_gc_minor_collections() > minors_before_xfer);
+    g_gc_heap.min_nursery_budget = saved_min_nb;
+    g_gc_heap.nursery_budget = saved_nb;
 
-    // Keep `left` alive across a parent Major GC and verify DAG + cycle +
-    // parent pointer preservation + large string contents.
-    SKIP_gc_pin(left);
+    // Keep `chain` alive across a parent Minor + Major GC (with WB verifier!)
+    // and verify the full chain, DAG, cycle, parent pointer, and large string.
+    SKIP_gc_pin(chain);
+    SKIP_gc_collect_minor();
     SKIP_gc_collect();
+    test_node_t* left = (test_node_t*)chain->b;
+    test_node_t* cur = chain;
+    for (int i = 2499; i >= 0; i--) {
+      assert(cur != NULL && cur->val == i);
+      cur = (test_node_t*)cur->a;
+    }
+    assert(cur == NULL);
     assert(left->val == 101);
     test_node_t* right = (test_node_t*)left->b;
     assert(right->val == 202);
@@ -830,6 +914,57 @@ int main(void) {
     assert(get_sk_string(large_s)->size == 10000);
     assert(large_s[0] == 'W' && large_s[9999] == 'W');
     SKIP_gc_clear_pins();
+
+    // Also verify `SKIP_gc_worker_transfer` when an active shadow-stack frame
+    // (`sk_gc_stack_top != NULL`) is pushed and a mid-transfer GC runs under
+    // `stress_mode = 1` (0xDE poisoning): `new_root` and `owner` must stay
+    // rooted in the shadow stack so the in-flight graph is never swept.
+    {
+      union {
+        sk_gc_frame_t hdr;
+        struct {
+          sk_gc_frame_t* prev;
+          uint32_t count;
+          uint32_t reserved;
+          void* roots[1];
+        } f;
+      } sframe;
+      memset(&sframe, 0, sizeof(sframe));
+      SKIP_gc_push_frame(&sframe.hdr, 1);
+      sframe.f.roots[0] = parent_n;
+      gc_worker_stress_arg_t warg2 = {
+          sk_gc_get_current_heap(),
+          parent_n,
+          NULL,
+          NULL,
+      };
+      pthread_t tid2;
+      assert(pthread_create(&tid2, NULL, gc_worker_stress_entry, &warg2) == 0);
+      assert(pthread_join(tid2, NULL) == 0);
+
+      int saved_stress = g_gc_heap.stress_mode;
+      g_gc_heap.stress_mode = 1;
+      g_gc_heap.min_nursery_budget = 64 * 1024;
+      g_gc_heap.nursery_budget = 64 * 1024;
+      uint64_t minors_before2 = SKIP_gc_minor_collections();
+      test_node_t* chain2 =
+          (test_node_t*)SKIP_gc_worker_transfer(warg2.detached, warg2.root);
+      SKIP_gc_worker_release(warg2.detached);
+      assert(SKIP_gc_minor_collections() > minors_before2);
+      sframe.f.roots[0] = chain2;
+      SKIP_gc_collect_minor();
+      SKIP_gc_collect();
+      test_node_t* cur2 = chain2;
+      for (int i = 2499; i >= 0; i--) {
+        assert(cur2 != NULL && cur2->val == i);
+        cur2 = (test_node_t*)cur2->a;
+      }
+      assert(cur2 == NULL);
+      g_gc_heap.stress_mode = saved_stress;
+      g_gc_heap.min_nursery_budget = saved_min_nb;
+      g_gc_heap.nursery_budget = saved_nb;
+      SKIP_gc_pop_frame(&sframe.hdr);
+    }
   }
 
   // 15. Worker thread obstack GC hooks:
@@ -869,6 +1004,240 @@ int main(void) {
     assert((char*)clone->a == str);
     assert(strcmp(str, "worker_obstack_hook_string") == 0);
     SKIP_gc_clear_pins();
+  }
+
+  // 16. Warm 64 KiB GC block pool reuse & bounded eviction:
+  //     Verify freed blocks enter the global warm pool up to its cap, excess
+  //     blocks are evicted cleanly, popped blocks reuse warm addresses with
+  //     clean headers, and lowering the pool cap evicts surplus blocks.
+  {
+    SKIP_gc_collect();
+    size_t saved_pool_limit = g_gc_block_pool_limit;
+    size_t saved_empty_limit = g_gc_heap.empty_block_limit;
+    sk_gc_block_pool_set_limit(0);
+    assert(g_gc_block_pool_count == 0);
+    sk_gc_block_pool_set_limit(8);
+    g_gc_heap.empty_block_limit = 0;
+
+    sk_gc_block_t* batch[16];
+    for (int i = 0; i < 16; i++) {
+      batch[i] = sk_gc_alloc_block_os();
+      batch[i]->live_count = (uint32_t)(i + 1);
+      batch[i]->region_id = 77;
+    }
+    for (int i = 0; i < 16; i++) {
+      sk_gc_free_block_os(batch[i]);
+    }
+    // Pool must hold exactly 8 warm blocks; the other 8 were evicted.
+    assert(g_gc_block_pool_count == 8);
+    sk_gc_block_t* top = g_gc_block_pool_head;
+    assert(top != NULL);
+    sk_gc_block_t* reused = sk_gc_alloc_block_os();
+    assert(reused == top);
+    assert(g_gc_block_pool_count == 7);
+    assert(reused->live_count == 0);
+    assert(reused->region_id == 0);
+    assert(reused->next == NULL);
+    sk_gc_free_block_os(reused);
+    assert(g_gc_block_pool_count == 8);
+
+    // Lowering the limit must evict excess blocks down to the new cap.
+    sk_gc_block_pool_set_limit(2);
+    assert(g_gc_block_pool_count == 2);
+    sk_gc_block_pool_set_limit(saved_pool_limit);
+    g_gc_heap.empty_block_limit = saved_empty_limit;
+  }
+
+  // 17. Fast-path `SKIP_gc_calloc_{scan,noscan}` across tiny, medium, and
+  //     large allocations, including after stress-mode 0xDE poisoning of
+  //     recycled blocks so dirty blocks can never leak non-zero bytes.
+  {
+    int saved_stress = g_gc_heap.stress_mode;
+    g_gc_heap.stress_mode = 1;
+    // Allocate and collect scratch to populate 0xDE-poisoned recycled blocks.
+    for (int i = 0; i < 4000; i++) {
+      (void)alloc_node(NULL, alloc_str("poison_seed"), i);
+    }
+    SKIP_gc_collect();
+
+    const size_t sizes[] = {0,  8,  16,  24,   32,   40,    48,   56,
+                            64, 72, 512, 4096, 8192, 16384, 65536};
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+      size_t sz = sizes[si];
+      unsigned char* p_scan = (unsigned char*)SKIP_gc_calloc_scan(sz);
+      unsigned char* p_noscan = (unsigned char*)SKIP_gc_calloc_noscan(sz);
+      size_t check_sz = sz < 16 ? 16 : sz;
+      for (size_t b = 0; b < check_sz; b++) {
+        assert(p_scan[b] == 0);
+        assert(p_noscan[b] == 0);
+      }
+    }
+    g_gc_heap.stress_mode = saved_stress;
+    SKIP_gc_collect();
+  }
+
+  // 18. Persistent worker thread pool for parallel major GC clear/mark/sweep:
+  //     Build a > 32 MiB (>= 512 blocks) multi-subtree forest so major GC runs
+  //     parallel clear, mark, and sweep across multiple pauses with varying
+  //     thread counts, verify worker threads are reused across pauses, verify
+  //     async signals deliver to the main thread, and verify `pthread_atfork`
+  //     resets pool state cleanly in a forked child.
+  {
+    static struct {
+      SKIP_gc_type_t hdr;
+      SkipInt mask[1];
+    } ptr_arr_ty_full = {.hdr = {.m_refsHintMask = 1,
+                                 .m_kind = kSkipGcKindArray,
+                                 .m_hasName = 0,
+                                 .m_userByteSize = sizeof(void*),
+                                 .m_typeIdentity = 101},
+                         .mask = {0x1}};
+    static void* ptr_arr_vtable[2] = {NULL, &ptr_arr_ty_full.hdr};
+
+    g_gc_heap.stress_mode = 0;
+    g_gc_heap.min_nursery_budget = 64 * 1024 * 1024;
+    g_gc_heap.max_nursery_budget = 64 * 1024 * 1024;
+    g_gc_heap.nursery_budget = 64 * 1024 * 1024;
+    g_gc_heap.major_min_threshold = 128 * 1024 * 1024;
+    g_gc_heap.major_threshold = 128 * 1024 * 1024;
+    g_gc_heap.gc_threads = 4;
+
+    union {
+      sk_gc_frame_t hdr;
+      struct {
+        sk_gc_frame_t* prev;
+        uint32_t count;
+        uint32_t reserved;
+        void* roots[1];
+      } f;
+    } pframe;
+    memset(&pframe, 0, sizeof(pframe));
+    SKIP_gc_push_frame(&pframe.hdr, 1);
+
+    const uint32_t n_subtrees = 68;
+    const int tree_depth = 7;  // 128 leaves * 4 KiB = 512 KiB per subtree
+    size_t arr_bytes =
+        offsetof(sk_array_t, data) + (size_t)n_subtrees * sizeof(void*);
+    char* arr_mem = SKIP_gc_calloc_scan(arr_bytes);
+    sk_array_t* arr_hdr = (sk_array_t*)arr_mem;
+    arr_hdr->unused_padding = 0;
+    arr_hdr->length = n_subtrees;
+    arr_hdr->vtable = ptr_arr_vtable;
+    void** subtrees = (void**)arr_hdr->data;
+    pframe.f.roots[0] = subtrees;
+
+    for (uint32_t i = 0; i < n_subtrees; i++) {
+      subtrees[i] = build_par_tree(tree_depth, (int64_t)(i + 1));
+    }
+    assert(g_gc_heap.block_set_len >= 512);
+
+    uint64_t gen_before = g_gc_pool.generation;
+    // Pause 1: 4 threads (spawns 3 persistent workers, runs clear+mark+sweep).
+    SKIP_gc_collect();
+    assert(g_gc_pool.worker_count == 3);
+    assert(g_gc_pool.generation == gen_before + 3);
+    for (uint32_t i = 0; i < n_subtrees; i++) {
+      assert(verify_par_tree((test_node_t*)subtrees[i], tree_depth,
+                             (int64_t)(i + 1)));
+    }
+
+    // Pause 2: same 4 threads (reuses existing 3 workers without respawn).
+    SKIP_gc_collect();
+    assert(g_gc_pool.worker_count == 3);
+    assert(g_gc_pool.generation == gen_before + 6);
+
+    // Pause 3: fewer threads (2 threads -> only 1 active worker, 2 parked).
+    g_gc_heap.gc_threads = 2;
+    SKIP_gc_collect();
+    assert(g_gc_pool.worker_count == 3);
+    assert(g_gc_pool.generation == gen_before + 9);
+
+    // Pause 4: grow pool to 6 threads (lazily adds 2 workers -> 5 total).
+    g_gc_heap.gc_threads = 6;
+    SKIP_gc_collect();
+    assert(g_gc_pool.worker_count == 5);
+    assert(g_gc_pool.generation == gen_before + 12);
+    for (uint32_t i = 0; i < n_subtrees; i++) {
+      assert(verify_par_tree((test_node_t*)subtrees[i], tree_depth,
+                             (int64_t)(i + 1)));
+    }
+
+    // Interleave a `parallel_map` worker thread while the persistent pool is
+    // live, verifying zero interference.
+    {
+      gc_worker_stress_arg_t warg = {
+          sk_gc_get_current_heap(),
+          (test_node_t*)subtrees[0],
+          NULL,
+          NULL,
+      };
+      pthread_t tid;
+      assert(pthread_create(&tid, NULL, gc_worker_stress_entry, &warg) == 0);
+      assert(pthread_join(tid, NULL) == 0);
+      void* moved = SKIP_gc_worker_transfer(warg.detached, warg.root);
+      SKIP_gc_worker_release(warg.detached);
+      assert(moved != NULL);
+    }
+
+    // Verify parked persistent GC workers mask asynchronous signals so
+    // process-directed signals (e.g. SIGUSR1) always deliver to the main
+    // thread rather than being stolen by a pool worker.
+    {
+      g_test_main_tid = pthread_self();
+      g_sigusr1_main_hits = 0;
+      g_sigusr1_wrong_thread = 0;
+      struct sigaction sa;
+      struct sigaction old_sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sa_handler = test_sigusr1_handler;
+      assert(sigaction(SIGUSR1, &sa, &old_sa) == 0);
+      for (int s = 0; s < 32; s++) {
+        assert(kill(getpid(), SIGUSR1) == 0);
+      }
+      assert(sigaction(SIGUSR1, &old_sa, NULL) == 0);
+      assert(g_sigusr1_wrong_thread == 0);
+      assert(g_sigusr1_main_hits == 32);
+    }
+
+    // Verify `pthread_atfork` resets persistent pool state in a forked child
+    // and allows the child to lazily spawn its own pool workers for parallel
+    // major GC without hanging.
+    fflush(stdout);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      assert(g_gc_pool.worker_count == 0);
+      assert(g_gc_pool.generation == 0);
+      g_gc_heap.gc_threads = 3;
+      SKIP_gc_collect();
+      assert(g_gc_pool.worker_count == 2);
+      assert(g_gc_pool.generation == 3);
+      assert(verify_par_tree((test_node_t*)subtrees[0], tree_depth, 1));
+      _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // Drop half the subtrees, run parallel major GC, verify dead blocks freed
+    // and remaining half intact.
+    size_t blocks_full = g_gc_heap.block_set_len;
+    for (uint32_t i = n_subtrees / 2; i < n_subtrees; i++) {
+      subtrees[i] = NULL;
+    }
+    g_gc_heap.gc_threads = 4;
+    SKIP_gc_collect();
+    assert(g_gc_heap.block_set_len < blocks_full / 2 + 32);
+    for (uint32_t i = 0; i < n_subtrees / 2; i++) {
+      assert(verify_par_tree((test_node_t*)subtrees[i], tree_depth,
+                             (int64_t)(i + 1)));
+    }
+
+    pframe.f.roots[0] = NULL;
+    SKIP_gc_collect();
+    assert(SKIP_gc_live_bytes() == 0);
+    assert(g_gc_heap.all_blocks == NULL);
+    SKIP_gc_pop_frame(&pframe.hdr);
   }
 
   printf("gc heap stress: OK (minor=%" PRIu64 ", major=%" PRIu64
