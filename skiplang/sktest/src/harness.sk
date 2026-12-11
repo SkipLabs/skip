@@ -5,12 +5,22 @@ value class Shard{index: Int, count: Int} uses Equality, Show {
     `${this.index}/${this.count}`
   }
 
+  fun validateBounds(): void {
+    invariant(
+      this.count >= 1 && this.index >= 0 && this.index < this.count,
+      `Invalid shard ${this.index}/${
+        this.count
+      }: expected 0 <= index < count and count >= 1`,
+    )
+  }
+
   // Deterministic modulo slice: returns items whose 0-based index satisfies
   // `i % count == index`. Callers should pass a deterministically ordered
   // sequence (e.g. `.sorted()`) so shards partition the input without gaps or
   // duplicates.
   fun slice<T>(items: readonly Sequence<T>): Array<T> {
-    if (this.count <= 1) {
+    this.validateBounds();
+    if (this.count == 1) {
       return items.collect(Array)
     };
     items
@@ -29,7 +39,8 @@ value class Shard{index: Int, count: Int} uses Equality, Show {
     items: readonly Sequence<T>,
     key: T -> K,
   ): Array<T> {
-    if (this.count <= 1) {
+    this.validateBounds();
+    if (this.count == 1) {
       return items.collect(Array)
     };
     groupIdx = mutable Map<K, Int>[];
@@ -89,6 +100,22 @@ class ShardedTest{
 
 fun defaultShards(njobs: Int): Int {
   max(1, min(njobs, 8))
+}
+
+fun parseShardsEnv(env: ?String, njobs: Int): Int {
+  env match {
+  | None() -> defaultShards(njobs)
+  | Some(raw) ->
+    trimmed = raw.trim();
+    if (trimmed == "") {
+      defaultShards(njobs)
+    } else {
+      trimmed.toIntOption() match {
+      | Some(n) -> max(1, n)
+      | None() -> invariant_violation(`Invalid SKTEST_SHARDS value: '${raw}'`)
+      }
+    }
+  }
 }
 
 fun mergeShardedTests(

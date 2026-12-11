@@ -409,19 +409,26 @@ untracked fun test_harness(
     .parseArgs();
 
   // Worker subprocesses are re-exec'd with SKTEST_RANK set and read test
-  // indices from stdin. Clear SKTEST_RANK before running tests so nested
-  // sktest invocations spawned by a test without clear_env run as harnesses.
+  // indices from stdin. Clear SKTEST_RANK / SKTEST_JOBS / SKTEST_SHARDS before
+  // running tests so nested sktest invocations spawned by a test without
+  // clear_env run as independent harnesses.
   Environ.varOpt("SKTEST_RANK") match {
   | Some(_) ->
-    Environ.remove_var("SKTEST_RANK");
     worker_njobs = Environ.varOpt("SKTEST_JOBS") match {
-    | Some(s) -> max(1, s.toInt())
+    | Some(s) ->
+      s.trim().toIntOption() match {
+      | Some(n) -> max(1, n)
+      | None() -> 1
+      }
     | None() -> 1
     };
-    worker_nshards = Environ.varOpt("SKTEST_SHARDS") match {
-    | Some(s) -> max(1, s.toInt())
-    | None() -> defaultShards(worker_njobs)
-    };
+    worker_nshards = parseShardsEnv(
+      Environ.varOpt("SKTEST_SHARDS"),
+      worker_njobs,
+    );
+    Environ.remove_var("SKTEST_RANK");
+    Environ.remove_var("SKTEST_JOBS");
+    Environ.remove_var("SKTEST_SHARDS");
     worker_tests = mergeShardedTests(tests, sharded_tests, worker_nshards);
     run_worker(flatten_tests(worker_tests))
   | None() -> void
@@ -435,11 +442,7 @@ untracked fun test_harness(
   njobs = max(1, args.getInt("jobs"));
   nshards = args.maybeGetInt("shards") match {
   | Some(s) -> max(1, s)
-  | None() ->
-    Environ.varOpt("SKTEST_SHARDS") match {
-    | Some(s) -> max(1, s.toInt())
-    | None() -> defaultShards(njobs)
-    }
+  | None() -> parseShardsEnv(Environ.varOpt("SKTEST_SHARDS"), njobs)
   };
   all_tests = mergeShardedTests(tests, sharded_tests, nshards);
 
