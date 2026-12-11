@@ -12,8 +12,8 @@ export default defineConfig({
   forbidOnly: !!process.env["CI"],
   /* Retry on CI only */
   retries: process.env["CI"] ? 2 : 0,
-  /* The skdb-wasm job runs on xlarge.gen2 (16 vCPU); run 8 playwright workers
-     alongside the service containers. */
+  /* The skdb-wasm job runs on xlarge.gen2 (8 vCPU / 16 GB); run 8 playwright
+     workers alongside the service containers. */
   workers: process.env["CI"] ? 8 : undefined,
   /* Reporter to use. See https://playwright.dev/docs/test-reporters */
   reporter: "html",

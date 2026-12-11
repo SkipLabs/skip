@@ -419,8 +419,8 @@ JOBS = {
     "skdb": {
         "label": ":database: skdb",
         "image": "skiplabs/skdb-base:latest",
-        # xlarge (16 vCPU) rather than large (8): the SQL and diff suites scale
-        # with core count.
+        # xlarge.gen2 (8 vCPU / 16 GB) rather than large.gen2 (4 vCPU / 8 GB):
+        # the SQL and diff suites scale with core count.
         "size": "xlarge",
         "submodules": True,
         "env": {
@@ -443,7 +443,7 @@ JOBS = {
     "skdb-wasm": {
         "label": ":globe_with_meridians: skdb-wasm",
         "image": "skiplabs/skdb-base:latest",
-        # xlarge (16 vCPU) so playwright runs 8 workers instead of 4.
+        # xlarge.gen2 (8 vCPU / 16 GB) so playwright runs 8 workers instead of 4.
         "size": "xlarge",
         "submodules": True,
         "env": {
@@ -606,7 +606,8 @@ PACKAGE_MODES = {
         "candidate_compiler_flag": " --candidate-compiler",
         # skargo's integration tests compile sample packages with the
         # candidate compiler and sit on the critical path behind `compiler`
-        # (#1955). Match compiler-tests' 12 workers on xlarge (16 vCPU).
+        # (#1955). Match compiler-tests' 12 workers on xlarge.gen2
+        # (8 vCPU / 16 GB).
         "overrides": {
             "skiplang/skargo": {
                 "size": "xlarge",
