@@ -813,7 +813,7 @@ cmd_board() {
         echo "current: $cur"
     fi
     echo "next: $(jq -c .decision <<<"$d")"
-    if [ "$(jq '(.racing // []) | length' <<<"$d")" -gt 0 ]; then
+    if [ "$(jq '(.racing // []) | length' <<<"$d")" -gt 1 ]; then
         echo
         echo "racing (up-to-date + auto-merge + CI running):"
         jq -r '(.racing // [])[] | "  #\(.number)\t\(.mergeStateStatus)\t\(.title)"' <<<"$d"
@@ -1090,7 +1090,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     else
         local -a racing_rows=()
         while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), ((.checksDone // 0)|tostring), ((.checksTotal // 0)|tostring), .title] | @tsv' <<<"$d")
-        if [ "${#racing_rows[@]}" -gt 0 ]; then
+        if [ "${#racing_rows[@]}" -gt 1 ]; then
             frame+=("$(tui_hline '├' ' RACING (up-to-date + auto-merge + CI running) ' '┤' "$W")")
             local w_rpr=4 w_rmss=7 w_rchk=0 rnum rmss rdone rtot rchk rtitle rline
             for line in "${racing_rows[@]}"; do
@@ -3298,6 +3298,9 @@ EOF
     check "tui_draw: renders current action with elapsed time" "1" "$(grep -c '▶ current: waiting for CI & merge on PR #2066 (6m12s)' <<<"$td_inf_out")"
     check "tui_draw: shows wait-inflight racing count and human-readable next est" "1" "$(grep -c 'next:    wait on 2 racing PRs (up-to-date + CI running) · then REBASE #2055 (est 2m)' <<<"$td_inf_out")"
     check "tui_draw: renders RACING & ci-running with check progress" "1/2/1" "$(grep -c 'RACING (up-to-date' <<<"$td_inf_out")/$(grep -c '#2066.*14/22 checks.*first racer' <<<"$td_inf_out")/$(grep -c '#2068.*3/5 checks.*second racer' <<<"$td_inf_out")"
+    local td_one_racer_out
+    td_one_racer_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"wait-inflight","pr":2066,"count":1,"next":{"action":"idle"}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"only racer"}],"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: hides RACING section when only 1 PR is in-flight" "0" "$(grep -c 'RACING (up-to-date' <<<"$td_one_racer_out")"
     check "tui_draw: renders prominent DAEMON RUNNING banner and header badge" "1/1" \
         "$(grep -c '● DAEMON RUNNING (pid 1)' <<<"$td_inf_out")/$(grep -c '\[RUNNING\]' <<<"$td_inf_out")"
     local td_stale td_stale_out td_err_out
