@@ -28,7 +28,9 @@ RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
 # Build the development image by copying out artifacts
 ################################################################################
 
-FROM eclipse-temurin:21 AS dev
+# Runtime stage only invokes `java -jar` and `/skdb/build/skdb`, so the JRE
+# image suffices (~268 MB smaller than the JDK image with the same OS/glibc).
+FROM eclipse-temurin:21-jre AS dev
 
 WORKDIR /skdb
 
