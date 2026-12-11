@@ -1076,6 +1076,19 @@ def _gitlink_sha(repo_dir: Path, rel_path: str) -> Optional[str]:
 
 
 def _submodule_head_sha(sub_dir: Path) -> Optional[str]:
+    if not (sub_dir / ".git").exists():
+        return None
+    top = subprocess.run(
+        ["git", "-C", str(sub_dir), "rev-parse", "--show-toplevel"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if top.returncode != 0:
+        return None
+    if Path(top.stdout.strip()).resolve() != sub_dir.resolve():
+        return None
     proc = subprocess.run(
         ["git", "-C", str(sub_dir), "rev-parse", "HEAD"],
         check=False,
@@ -1093,7 +1106,7 @@ def _populate_worktree_submodules(repo_root: Path, wt_path: Path) -> None:
     repo_root = repo_root.resolve()
     for rel in _WORKTREE_REQUIRED_SUBMODULES:
         dst = wt_path / rel
-        if not dst.is_dir() or any(dst.iterdir()):
+        if not dst.is_dir() or dst.is_symlink() or any(dst.iterdir()):
             continue
         src = (repo_root / rel).resolve()
         src_populated = src.is_dir() and any(src.iterdir())
@@ -1115,7 +1128,7 @@ def _populate_worktree_submodules(repo_root: Path, wt_path: Path) -> None:
             )
             continue
         cmd = ["git", "-C", str(wt_path), "submodule", "update", "--init"]
-        if src_populated:
+        if src_sha is not None:
             cmd.extend(["--reference", str(src)])
         cmd.extend(["--", rel])
         _run_git(cmd)
