@@ -995,43 +995,43 @@ fun graph(
       )
     ,
   );
-  taggedSeeds = classes.map(
+  taggedSeeds = fields.map(
     SKStore.SID::keyType,
     TaggedSeedFile::type,
     context,
     ReactiveModel.dirName("layout", "tagged-seeds"),
     (context, writer, _key, values) ~> {
-      live = values.first;
-      if (!live.concrete || !live.typ.targs.isEmpty()) return void;
-      gclass = converter.getGClass(
-        context,
-        live.typ.generic,
-        FileRange.builtin,
-      );
+      cf = values.first;
+      if (
+        !cf.typ.targs.isEmpty() ||
+        cf.fields.size() != 1 ||
+        cf.fields[0].i1 != IR.SInt(64)
+      ) {
+        return void
+      };
+      gclass = converter.getGClass(context, cf.typ.generic, FileRange.builtin);
       if (
         !gclass.annotations.contains("@tagged_int") ||
+        gclass.kind.isBaseClass() ||
         gclass.kind.isValueClass() ||
         gclass.isMutable
       ) {
         return void
       };
-      leaves = fieldLeaves(context, converter, live.typ);
-      if (leaves.size() != 1 || leaves[0].scalar != IR.SInt(64)) return void;
-      classId = ReactiveModel.classIdentity(live.typ);
       baseSet = mutable UnorderedSet<String>[];
-      for (anc in ReactiveTypes.extendsClosure(context, converter, live.typ)) {
-        if (anc.generic.name() != live.typ.generic.name()) {
+      for (anc in ReactiveTypes.extendsClosure(context, converter, cf.typ)) {
+        if (anc.generic.name() != cf.typ.generic.name()) {
           _ = baseSet.maybeInsert(anc.generic.nameStr())
         }
       };
       writer.set(
-        SKStore.SID(classId),
+        SKStore.SID(cf.cls),
         TaggedSeedFile(
-          IR.ClassId::fromType(live.typ),
-          live.typ,
-          classId,
+          IR.ClassId::fromType(cf.typ),
+          cf.typ,
+          cf.cls,
           gclass.name.id,
-          leaves[0].path,
+          cf.fields[0].i0,
           baseSet.toArray().sorted(),
           gclass.pos,
         ),
