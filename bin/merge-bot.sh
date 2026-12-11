@@ -132,6 +132,22 @@
 #
 set -euo pipefail
 
+# macOS shells often inherit a tiny soft open-file limit (256), which causes
+# Vibe fixer sub-agents to hit `[Errno 24] Too many open files` (EMFILE).
+# Raise the soft limit up to 4096 (clamped to the hard limit) on startup.
+raise_nofile_limit() {
+    local cur hard target=4096
+    cur=$(ulimit -Sn 2>/dev/null || echo 0)
+    [[ "$cur" =~ ^[0-9]+$ ]] || return 0
+    [ "$cur" -ge "$target" ] && return 0
+    hard=$(ulimit -Hn 2>/dev/null || echo unlimited)
+    if [[ "$hard" =~ ^[0-9]+$ ]] && [ "$hard" -lt "$target" ]; then
+        target=$hard
+    fi
+    ulimit -Sn "$target" 2>/dev/null || true
+}
+raise_nofile_limit
+
 # The TUI draws box-drawing (multibyte) characters; in the C locale bash string
 # ops are byte-based and would mangle them, so switch to C.UTF-8 when the
 # current locale is not UTF-8 and the locale exists.
