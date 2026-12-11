@@ -224,6 +224,10 @@ def test_circleci_render_parity() -> None:
         "type": "string",
         "default": "3G",
     }
+    assert (
+        jobs["skip-package-tests"]["parallelism"] == "<< parameters.shards >>"
+    )
+    assert jobs["skip-package-tests"]["parameters"]["shards"]["default"] == 1
     # Sidecars on skipruntime & skipruntime-bun
     for rt_job in ("skipruntime", "skipruntime-bun"):
         imgs = [d["image"] for d in jobs[rt_job]["docker"]]
@@ -252,12 +256,13 @@ def test_circleci_render_parity() -> None:
         assert "compiler" in by_name[cand_job]["requires"]
     # native-addon-unreleased builds its own toolchain in Docker -> no requires
     assert by_name["native-addon-unreleased"] == {}
-    # skargo uses candidate_compiler + xlarge.gen2 + 12 test_jobs + 12G capacity
+    # skargo uses candidate_compiler + xlarge.gen2 + 2 shards + 8 test_jobs + 12G capacity
     tpl, skargo_cfg = by_name["skargo"]
     assert tpl == "skip-package-tests"
     assert skargo_cfg["candidate_compiler"] is True
     assert skargo_cfg["resource_class"] == "xlarge.gen2"
-    assert skargo_cfg["test_jobs"] == 12
+    assert skargo_cfg["shards"] == 2
+    assert skargo_cfg["test_jobs"] == 8
     assert skargo_cfg["env_skip_capacity"] == "12G"
     assert skargo_cfg["requires"] == ["compiler"]
     # Regular package uses candidate_toolchain and inherits 3G default capacity
@@ -510,6 +515,11 @@ def test_buildkite_render_all_features() -> None:
         assert by_key["cli"]["env"] == {"SKIP_CAPACITY": "3G"}
         assert by_key["skargo"]["env"] == {"SKIP_CAPACITY": "12G"}
         assert by_key["fast-checks"]["env"] == {"SKIP_CAPACITY": "3G"}
+        # skargo package step uses 2 parallel shards with (%n/%t) label
+        assert by_key["skargo"]["parallelism"] == 2
+        assert by_key["skargo"]["label"] == ":package: skargo (%n/%t)"
+        assert "--jobs 8" in by_key["skargo"]["command"]
+        assert "parallelism" not in by_key["semver"]
     finally:
         os.environ.clear()
         os.environ.update(env_backup)
