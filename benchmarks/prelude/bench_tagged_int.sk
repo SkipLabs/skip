@@ -246,10 +246,37 @@ fun makeBoxedExpr(i: Int, last: Int): BoxedExpr {
   }
 }
 
+fun mixVariant(i: Int): Int {
+  h0 = i.xor(i.shr(17)) * 0x2545f4914f6cdd1d;
+  h1 = h0.xor(h0.shr(31)) * 0x94d049bb133111eb;
+  h1.xor(h1.shr(29)).and(3)
+}
+
+@no_inline
+fun makeBoxedExprMixed(i: Int, last: Int): BoxedExpr {
+  if (i == last) {
+    BoxedPair(i, 1)
+  } else {
+    v = i - 250000;
+    mixVariant(i) match {
+    | 0 -> BoxedLit(v)
+    | 1 -> BoxedVar(v)
+    | 2 -> BoxedNeg(v)
+    | _ -> BoxedTag(v)
+    }
+  }
+}
+
 @no_inline
 fun buildBoxedExprArray(n: Int, seed: Int): Array<BoxedExpr> {
   last = n - 1;
   Array::fillBy(n, i -> makeBoxedExpr(i + seed, last))
+}
+
+@no_inline
+fun buildBoxedExprMixedArray(n: Int): Array<BoxedExpr> {
+  last = n - 1;
+  Array::fillBy(n, i -> makeBoxedExprMixed(i, last))
 }
 
 @no_inline
@@ -315,7 +342,25 @@ fun runBoxed(quick: Bool, runtimeZero: Int): Int {
   };
   t9 = Time.time_ns();
 
-  // 5b. 4-variant match + GetField (strided / non-linear pointer chase)
+  // 5b. 4-variant match + GetField (non-periodic / mixed variants)
+  mixedArr = buildBoxedExprMixedArray(n);
+  t9m0 = Time.time_ns();
+  for (_ in Range(0, reps)) {
+    for (e in mixedArr) {
+      !acc =
+        acc +
+        (e match {
+        | BoxedLit(v) -> v + 1
+        | BoxedVar(v) -> v * 2
+        | BoxedNeg(v) -> -v
+        | BoxedTag(v) -> v.xor(0x55aa)
+        | BoxedPair(a, b) -> a + b
+        });
+    };
+  };
+  t9m1 = Time.time_ns();
+
+  // 5c. 4-variant match + GetField (strided / non-linear pointer chase)
   t9a = Time.time_ns();
   for (r in Range(0, randReps)) {
     idx = r;
@@ -390,6 +435,7 @@ fun runBoxed(quick: Bool, runtimeZero: Int): Int {
   emitMetric("single_vcall_ms", elapsedMs(t4, t5), "ms");
   emitMetric("multi_alloc_ms", elapsedMs(t6, t7), "ms");
   emitMetric("multi_match_ms", elapsedMs(t8, t9), "ms");
+  emitMetric("multi_mixed_match_ms", elapsedMs(t9m0, t9m1), "ms");
   emitMetric("multi_random_match_ms", elapsedMs(t9a, t9b), "ms");
   emitMetric("multi_vcall_ms", elapsedMs(t10, t11), "ms");
   emitMetric("multi_map_ms", elapsedMs(t12, t13), "ms");
@@ -424,9 +470,30 @@ fun makeTaggedExpr(i: Int, last: Int): TaggedExpr {
 }
 
 @no_inline
+fun makeTaggedExprMixed(i: Int, last: Int): TaggedExpr {
+  if (i == last) {
+    TaggedPair(i, 1)
+  } else {
+    v = i - 250000;
+    mixVariant(i) match {
+    | 0 -> TaggedLit(v)
+    | 1 -> TaggedVar(v)
+    | 2 -> TaggedNeg(v)
+    | _ -> TaggedTag(v)
+    }
+  }
+}
+
+@no_inline
 fun buildTaggedExprArray(n: Int, seed: Int): Array<TaggedExpr> {
   last = n - 1;
   Array::fillBy(n, i -> makeTaggedExpr(i + seed, last))
+}
+
+@no_inline
+fun buildTaggedExprMixedArray(n: Int): Array<TaggedExpr> {
+  last = n - 1;
+  Array::fillBy(n, i -> makeTaggedExprMixed(i, last))
 }
 
 @no_inline
@@ -492,7 +559,25 @@ fun runTagged(quick: Bool, runtimeZero: Int): Int {
   };
   t9 = Time.time_ns();
 
-  // 5b. 4-variant match + GetField (strided / non-linear pointer chase)
+  // 5b. 4-variant match + GetField (non-periodic / mixed variants)
+  mixedArr = buildTaggedExprMixedArray(n);
+  t9m0 = Time.time_ns();
+  for (_ in Range(0, reps)) {
+    for (e in mixedArr) {
+      !acc =
+        acc +
+        (e match {
+        | TaggedLit(v) -> v + 1
+        | TaggedVar(v) -> v * 2
+        | TaggedNeg(v) -> -v
+        | TaggedTag(v) -> v.xor(0x55aa)
+        | TaggedPair(a, b) -> a + b
+        });
+    };
+  };
+  t9m1 = Time.time_ns();
+
+  // 5c. 4-variant match + GetField (strided / non-linear pointer chase)
   t9a = Time.time_ns();
   for (r in Range(0, randReps)) {
     idx = r;
@@ -567,6 +652,7 @@ fun runTagged(quick: Bool, runtimeZero: Int): Int {
   emitMetric("single_vcall_ms", elapsedMs(t4, t5), "ms");
   emitMetric("multi_alloc_ms", elapsedMs(t6, t7), "ms");
   emitMetric("multi_match_ms", elapsedMs(t8, t9), "ms");
+  emitMetric("multi_mixed_match_ms", elapsedMs(t9m0, t9m1), "ms");
   emitMetric("multi_random_match_ms", elapsedMs(t9a, t9b), "ms");
   emitMetric("multi_vcall_ms", elapsedMs(t10, t11), "ms");
   emitMetric("multi_map_ms", elapsedMs(t12, t13), "ms");

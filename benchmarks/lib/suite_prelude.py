@@ -350,6 +350,8 @@ register(
             "tagged_multi_alloc_ms",
             "boxed_multi_match_ms",
             "tagged_multi_match_ms",
+            "boxed_multi_mixed_match_ms",
+            "tagged_multi_mixed_match_ms",
             "boxed_multi_random_match_ms",
             "tagged_multi_random_match_ms",
             "boxed_multi_vcall_ms",
