@@ -1,0 +1,254 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module Tui;
+
+base class Color uses Equality, Show {
+  children =
+  | Default()
+  | Black()
+  | Red()
+  | Green()
+  | Yellow()
+  | Blue()
+  | Magenta()
+  | Cyan()
+  | White()
+  | BrightBlack()
+  | BrightRed()
+  | BrightGreen()
+  | BrightYellow()
+  | BrightBlue()
+  | BrightMagenta()
+  | BrightCyan()
+  | BrightWhite()
+
+  fun fgCode(): ?Int
+  | Default() -> None()
+  | Black() -> Some(30)
+  | Red() -> Some(31)
+  | Green() -> Some(32)
+  | Yellow() -> Some(33)
+  | Blue() -> Some(34)
+  | Magenta() -> Some(35)
+  | Cyan() -> Some(36)
+  | White() -> Some(37)
+  | BrightBlack() -> Some(90)
+  | BrightRed() -> Some(91)
+  | BrightGreen() -> Some(92)
+  | BrightYellow() -> Some(93)
+  | BrightBlue() -> Some(94)
+  | BrightMagenta() -> Some(95)
+  | BrightCyan() -> Some(96)
+  | BrightWhite() -> Some(97)
+
+  fun bgCode(): ?Int
+  | Default() -> None()
+  | Black() -> Some(40)
+  | Red() -> Some(41)
+  | Green() -> Some(42)
+  | Yellow() -> Some(43)
+  | Blue() -> Some(44)
+  | Magenta() -> Some(45)
+  | Cyan() -> Some(46)
+  | White() -> Some(47)
+  | BrightBlack() -> Some(100)
+  | BrightRed() -> Some(101)
+  | BrightGreen() -> Some(102)
+  | BrightYellow() -> Some(103)
+  | BrightBlue() -> Some(104)
+  | BrightMagenta() -> Some(105)
+  | BrightCyan() -> Some(106)
+  | BrightWhite() -> Some(107)
+
+  fun toString(): String
+  | Default() -> "Default"
+  | Black() -> "Black"
+  | Red() -> "Red"
+  | Green() -> "Green"
+  | Yellow() -> "Yellow"
+  | Blue() -> "Blue"
+  | Magenta() -> "Magenta"
+  | Cyan() -> "Cyan"
+  | White() -> "White"
+  | BrightBlack() -> "BrightBlack"
+  | BrightRed() -> "BrightRed"
+  | BrightGreen() -> "BrightGreen"
+  | BrightYellow() -> "BrightYellow"
+  | BrightBlue() -> "BrightBlue"
+  | BrightMagenta() -> "BrightMagenta"
+  | BrightCyan() -> "BrightCyan"
+  | BrightWhite() -> "BrightWhite"
+}
+
+value class Style{
+  fg: Color = Default(),
+  bg: Color = Default(),
+  bold: Bool = false,
+  dim: Bool = false,
+  underline: Bool = false,
+  reverse: Bool = false,
+} uses Equality {
+  fun isPlain(): Bool {
+    this.fg == Default() &&
+      this.bg == Default() &&
+      !this.bold &&
+      !this.dim &&
+      !this.underline &&
+      !this.reverse
+  }
+
+  fun withFg(fg: Color): Style {
+    this with {fg}
+  }
+
+  fun withBg(bg: Color): Style {
+    this with {bg}
+  }
+
+  fun withBold(bold: Bool = true): Style {
+    this with {bold}
+  }
+
+  fun withDim(dim: Bool = true): Style {
+    this with {dim}
+  }
+
+  fun withUnderline(underline: Bool = true): Style {
+    this with {underline}
+  }
+
+  fun withReverse(reverse: Bool = true): Style {
+    this with {reverse}
+  }
+
+  fun prefix(): String {
+    codes = mutable Vector<String>[];
+    if (this.bold) codes.push("1");
+    if (this.dim) codes.push("2");
+    if (this.underline) codes.push("4");
+    if (this.reverse) codes.push("7");
+    this.fg.fgCode().each(c -> codes.push(c.toString()));
+    this.bg.bgCode().each(c -> codes.push(c.toString()));
+    if (codes.isEmpty()) "" else `\x1b[${codes.join(";")}m`
+  }
+
+  fun apply(text: String){color: Bool = true}: String {
+    if (!color || this.isPlain()) {
+      text
+    } else {
+      `${this.prefix()}${text}\x1b[0m`
+    }
+  }
+}
+
+// Strip ANSI CSI (`\x1b[...`), OSC (`\x1b]...\a` / `\x1b]...\x1b\\`),
+// string sequences (DCS/SOS/PM/APC), and nF charset escapes (`\x1b(B`) from a
+// string.
+fun stripAnsi(s: String): String {
+  chars = s.chars();
+  n = chars.size();
+  out = mutable Vector<Char>[];
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    if (c == '\x1b') {
+      if (i + 1 >= n) {
+        !i = i + 1;
+      } else {
+        next = chars[i + 1];
+        nextCode = next.code();
+        if (next == '[') {
+          // CSI sequence: ESC [ <params 0x30..0x3F>* <interm 0x20..0x2F>* <final 0x40..0x7E>
+          !i = i + 2;
+          while (i < n && chars[i].code() >= 0x30 && chars[i].code() <= 0x3F) {
+            !i = i + 1;
+          };
+          while (i < n && chars[i].code() >= 0x20 && chars[i].code() <= 0x2F) {
+            !i = i + 1;
+          };
+          if (i < n && chars[i].code() >= 0x40 && chars[i].code() <= 0x7E) {
+            !i = i + 1;
+          };
+        } else if (next == ']') {
+          // OSC sequence: terminated by BEL (\x07) or ST (ESC \)
+          !i = i + 2;
+          while (i < n) {
+            if (chars[i] == '\x07') {
+              !i = i + 1;
+              break void;
+            };
+            if (chars[i] == '\x1b' && i + 1 < n && chars[i + 1] == '\\') {
+              !i = i + 2;
+              break void;
+            };
+            !i = i + 1;
+          };
+        } else if (next == 'P' || next == 'X' || next == '^' || next == '_') {
+          // DCS / SOS / PM / APC string sequence: terminated by ST (ESC \)
+          !i = i + 2;
+          while (i < n) {
+            if (chars[i] == '\x1b' && i + 1 < n && chars[i + 1] == '\\') {
+              !i = i + 2;
+              break void;
+            };
+            !i = i + 1;
+          };
+        } else if (nextCode >= 0x20 && nextCode <= 0x2F) {
+          // nF escape sequence (e.g. ESC ( B): intermediate bytes + final byte.
+          !i = i + 2;
+          while (i < n && chars[i].code() >= 0x20 && chars[i].code() <= 0x2F) {
+            !i = i + 1;
+          };
+          if (i < n && chars[i].code() >= 0x30 && chars[i].code() <= 0x7E) {
+            !i = i + 1;
+          };
+        } else {
+          // Two-byte escape sequence.
+          !i = i + 2;
+        }
+      }
+    } else {
+      out.push(c);
+      !i = i + 1;
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+// Clean a raw log line for safe TUI rendering: strip ANSI escapes, ignore
+// trailing CRs (CRLF line endings), keep only content after the last interior
+// carriage return (terminal progress-bar overwrites), expand tabs to two
+// spaces, and drop C0/DEL/C1 control characters.
+fun sanitizeLogLine(s: String): String {
+  plain = stripAnsi(s);
+  chars = plain.chars();
+  endIdx = chars.size();
+  while (endIdx > 0 && chars[endIdx - 1] == '\r') {
+    !endIdx = endIdx - 1
+  };
+  start = 0;
+  for (idx in Range(0, endIdx)) {
+    if (chars[idx] == '\r') {
+      !start = idx + 1
+    }
+  };
+  out = mutable Vector<Char>[];
+  for (idx in Range(start, endIdx)) {
+    c = chars[idx];
+    code = c.code();
+    if (c == '\t') {
+      out.push(' ');
+      out.push(' ');
+    } else if (code >= 0x20 && code != 0x7F && (code < 0x80 || code > 0x9F)) {
+      out.push(c);
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+module end;

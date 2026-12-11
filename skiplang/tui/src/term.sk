@@ -1,0 +1,269 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module Tui;
+
+@allow_tracked_call
+@cpp_extern("SKIP_tui_winsize")
+@no_alloc
+private untracked native fun rawWinsize(fd: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_tui_enter_cbreak")
+@no_alloc
+private untracked native fun rawEnterCbreak(fd: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_tui_leave_cbreak")
+@no_alloc
+private untracked native fun rawLeaveCbreak(fd: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_tui_set_alt_screen")
+@no_alloc
+private untracked native fun rawSetAltScreen(fd: Int, active: Int): void;
+
+@allow_tracked_call
+@cpp_extern("SKIP_tui_write_all")
+@no_alloc
+private untracked native fun rawWriteAll(
+  fd: Int,
+  buf: Unsafe.Ptr<UInt8>,
+  len: Int,
+): Int;
+
+@allow_tracked_call
+private untracked fun writeStrAll(fd: Int, s: String): void {
+  b = s.bytes();
+  if (b.size() > 0) {
+    _ = rawWriteAll(fd, b.ptr(), b.size())
+  }
+}
+
+@allow_tracked_call
+untracked fun colorEnabled(): Bool {
+  IO.stdout().isatty() &&
+    Environ.varOpt("TERM").default("") != "dumb" &&
+    Environ.varOpt("NO_COLOR").default("") == "" &&
+    Environ.varOpt("CLICOLOR").default("") != "0"
+}
+
+@allow_tracked_call
+untracked fun isInteractive(): Bool {
+  IO.stdin().isatty() &&
+    IO.stdout().isatty() &&
+    Environ.varOpt("TERM").default("") != "dumb"
+}
+
+// Query current terminal dimensions via TIOCGWINSZ, falling back to
+// COLUMNS/LINES env vars and finally 80x24, clamped to >= (minCols, minRows).
+@allow_tracked_call
+untracked fun size{fd: Int = 1, minCols: Int = 40, minRows: Int = 10}: Size {
+  packed = rawWinsize(fd);
+  if (packed > 0) {
+    cols = packed.and(0xFFFFFFFF);
+    rows = packed.ushr(32);
+    return Size(cols, rows).clamp{minCols, minRows}
+  };
+  envCols = Environ.varOpt("COLUMNS").flatMap(s -> s.toIntOption()).default(80);
+  envRows = Environ.varOpt("LINES").flatMap(s -> s.toIntOption()).default(24);
+  Size(envCols, envRows).clamp{minCols, minRows}
+}
+
+// Managed alternate-screen TUI session: enters cbreak/no-echo mode, switches to
+// the alternate screen buffer, hides the cursor, watches SIGINT/SIGTERM/SIGWINCH,
+// and restores everything cleanly on exit.
+mutable class Screen(
+  private stdinFd: Int = 0,
+  private stdoutFd: Int = 1,
+  private mutable active: Bool = false,
+  private reader: mutable InputReader = mutable InputReader(0, 1),
+) {
+  @allow_tracked_call
+  untracked static fun enter{
+    stdinFd: Int = 0,
+    stdoutFd: Int = 1,
+  }: mutable Screen {
+    screen = mutable Screen(
+      stdinFd,
+      stdoutFd,
+      false,
+      mutable InputReader(stdinFd, stdoutFd),
+    );
+    screen.activate();
+    screen
+  }
+
+  @allow_tracked_call
+  untracked mutable fun pollEvent(
+    timeoutMs: Int,
+  ){
+    minCols: Int = 40,
+    minRows: Int = 10,
+  }: Event {
+    this.reader.pollEvent(timeoutMs){minCols, minRows}
+  }
+
+  private mutable fun activate(): void {
+    if (this.active) return void;
+    _ = Posix.watchSignal(Posix.SIGWINCH());
+    _ = Posix.watchSignal(Posix.SIGINT());
+    _ = Posix.watchSignal(Posix.SIGTERM());
+    _ = rawEnterCbreak(this.stdinFd);
+    rawSetAltScreen(this.stdoutFd, 1);
+    // Enter alternate screen buffer and hide cursor.
+    writeStrAll(this.stdoutFd, "\x1b[?1049h\x1b[?25l");
+    this.!active = true;
+  }
+
+  @allow_tracked_call
+  untracked readonly fun currentSize{
+    minCols: Int = 40,
+    minRows: Int = 10,
+  }: Size {
+    size{fd => this.stdoutFd, minCols, minRows}
+  }
+
+  mutable fun draw(frameBuffer: String): void {
+    writeStrAll(this.stdoutFd, frameBuffer);
+  }
+
+  // Temporarily show the cursor on the bottom line to read a line directly
+  // from `this.stdinFd`, then restore the hidden cursor. Reads unbuffered via
+  // Posix.read so custom fds work cleanly and Ctrl-D/SIGINT never poison stdin.
+  mutable fun promptLine(prompt: String): ?String {
+    if (!this.active) return None();
+    sz = this.currentSize{};
+    writeStrAll(this.stdoutFd, `\x1b[${sz.rows};1H\x1b[2K\x1b[?25h${prompt}`);
+    try {
+      chars = mutable Vector<Char>[];
+      byteBuf = Array::mfill(1, UInt8::truncate(0));
+      result: ?String = None();
+      loop {
+        if (
+          Posix.takeSignal(Posix.SIGINT()) ||
+          Posix.takeSignal(Posix.SIGTERM())
+        ) {
+          !result = None();
+          break void
+        };
+        pollfds = Array::mcreateFromItems(
+          Array[Posix.Pollfd::create(this.stdinFd)],
+        );
+        rv = Posix.poll(pollfds, 100);
+        if (
+          Posix.takeSignal(Posix.SIGINT()) ||
+          Posix.takeSignal(Posix.SIGTERM())
+        ) {
+          !result = None();
+          break void
+        };
+        if (rv == 0) continue;
+        if (!pollfds[0].pollin()) {
+          !result = if (chars.isEmpty()) None() else {
+            Some(String::fromChars(chars.toArray()))
+          };
+          break void
+        };
+        n = Posix.read(this.stdinFd, byteBuf.mbytes().mptr(), 1);
+        if (n <= 0) {
+          !result = if (chars.isEmpty()) None() else {
+            Some(String::fromChars(chars.toArray()))
+          };
+          break void
+        };
+        b = byteBuf[0].toInt();
+        if (b == 0x0D || b == 0x0A) {
+          !result = Some(String::fromChars(chars.toArray()));
+          break void
+        } else if (b == 0x03 || b == 0x1B) {
+          !result = None();
+          break void
+        } else if (b == 0x04) {
+          !result = if (chars.isEmpty()) None() else {
+            Some(String::fromChars(chars.toArray()))
+          };
+          break void
+        } else if (b == 0x7F || b == 0x08) {
+          if (!chars.isEmpty()) {
+            _ = chars.pop();
+            writeStrAll(this.stdoutFd, "\x08 \x08");
+          }
+        } else if (b == 0x15) {
+          while (!chars.isEmpty()) {
+            _ = chars.pop();
+            writeStrAll(this.stdoutFd, "\x08 \x08");
+          }
+        } else if (b >= 0x20 && b < 0x7F) {
+          ch = Char::fromCode(b);
+          chars.push(ch);
+          writeStrAll(this.stdoutFd, ch.toString());
+        } else if (b >= 0xC2 && b <= 0xF4) {
+          // Read remaining UTF-8 continuation bytes.
+          expected = if (b < 0xE0) 2 else if (b < 0xF0) 3 else 4;
+          utf = mutable Vector<UInt8>[byteBuf[0]];
+          ok = true;
+          for (_ in Range(1, expected)) {
+            m = Posix.read(this.stdinFd, byteBuf.mbytes().mptr(), 1);
+            if (m != 1) {
+              !ok = false;
+              break void
+            };
+            utf.push(byteBuf[0]);
+          };
+          if (ok) {
+            decodeUtf8Char(utf.toArray().bytes(), 0) match {
+            | Some((ch, _)) ->
+              chars.push(ch);
+              writeStrAll(this.stdoutFd, ch.toString())
+            | None() -> void
+            }
+          }
+        }
+      };
+      writeStrAll(this.stdoutFd, "\x1b[?25l");
+      result
+    } catch {
+    | exn ->
+      writeStrAll(this.stdoutFd, "\x1b[?25l");
+      throw exn
+    }
+  }
+
+  mutable fun restore(): void {
+    if (!this.active) return void;
+    this.!active = false;
+    // Reset attributes, show cursor, and leave alternate screen buffer.
+    writeStrAll(this.stdoutFd, "\x1b[0m\x1b[?25h\x1b[?1049l");
+    rawSetAltScreen(this.stdoutFd, 0);
+    _ = rawLeaveCbreak(this.stdinFd);
+    _ = Posix.unwatchSignal(Posix.SIGWINCH());
+    _ = Posix.unwatchSignal(Posix.SIGINT());
+    _ = Posix.unwatchSignal(Posix.SIGTERM());
+  }
+}
+
+@allow_tracked_call
+untracked fun withScreen<T>(
+  f: untracked (mutable Screen) -> T,
+){
+  stdinFd: Int = 0,
+  stdoutFd: Int = 1,
+}: T {
+  screen = Screen::enter{stdinFd, stdoutFd};
+  try {
+    res = f(screen);
+    screen.restore();
+    res
+  } catch {
+  | exn ->
+    screen.restore();
+    throw exn
+  }
+}
+
+module end;

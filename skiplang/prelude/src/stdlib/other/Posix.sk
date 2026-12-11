@@ -10,6 +10,93 @@ fun open(path: String, oflag: Int, mode: Int = 0): Int {
 }
 
 @allow_tracked_call
+@cpp_extern("SKIP_posix_try_open")
+@no_alloc
+private untracked native fun rawTryOpen(
+  path: String,
+  oflag: Int,
+  mode: Int,
+): Int;
+
+@allow_tracked_call
+untracked fun tryOpen(
+  path: String,
+  oflag: Int,
+  mode: Int = 0,
+): Result<Int, IO.Error> {
+  fd = rawTryOpen(path, oflag, mode);
+  if (fd >= 0) Success(fd) else Failure(IO.Error(-fd))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_mkdir")
+@no_alloc
+private untracked native fun rawMkdir(path: String, mode: Int): Int;
+
+@allow_tracked_call
+untracked fun mkdir(path: String, mode: Int = 0o777): Result<void, IO.Error> {
+  rc = rawMkdir(path, mode);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_rename")
+@no_alloc
+private untracked native fun rawRename(oldpath: String, newpath: String): Int;
+
+@allow_tracked_call
+untracked fun rename{from: String, to: String}: Result<void, IO.Error> {
+  rc = rawRename(from, to);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_unlink")
+@no_alloc
+private untracked native fun rawUnlink(path: String): Int;
+
+@allow_tracked_call
+untracked fun unlink(path: String): Result<void, IO.Error> {
+  rc = rawUnlink(path);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_rmdir")
+@no_alloc
+private untracked native fun rawRmdir(path: String): Int;
+
+@allow_tracked_call
+untracked fun rmdir(path: String): Result<void, IO.Error> {
+  rc = rawRmdir(path);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
+private mutable class MkdtempErr(mutable errno: Int = 0)
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_mkdtemp_with_err")
+@alloc("bounded")
+private untracked native fun rawMkdtempWithErr(
+  template: String,
+  errOut: mutable MkdtempErr,
+): ?String;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_mkdtemp")
+@alloc("bounded")
+untracked native fun mkdtemp(template: String): ?String;
+
+@allow_tracked_call
+untracked fun tryMkdtemp(template: String): Result<String, IO.Error> {
+  errOut = mutable MkdtempErr(0);
+  rawMkdtempWithErr(template, errOut) match {
+  | Some(dir) -> Success(dir)
+  | None() -> Failure(IO.Error(errOut.errno))
+  }
+}
+
+@allow_tracked_call
 @cpp_extern("SKIP_posix_close")
 @no_alloc
 untracked native fun close(fd: Int): void;
@@ -92,9 +179,110 @@ native fun wtermsig(stat_loc: Int): Int;
 native fun wstopsig(stat_loc: Int): Int;
 
 @allow_tracked_call
+@cpp_extern("SKIP_posix_getpid")
+@no_alloc
+untracked native fun getpid(): Int;
+
+@allow_tracked_call
 @cpp_extern("SKIP_posix_kill")
 @no_alloc
 untracked native fun kill(pid: Int, sig: Int): void;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_try_kill")
+@no_alloc
+private untracked native fun rawTryKill(pid: Int, sig: Int): Int;
+
+@allow_tracked_call
+untracked fun tryKill(pid: Int, sig: Int): Result<void, IO.Error> {
+  rc = rawTryKill(pid, sig);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_process_exists")
+@no_alloc
+private untracked native fun rawProcessExists(pid: Int): Int;
+
+@allow_tracked_call
+untracked fun processExists(pid: Int): Bool {
+  rawProcessExists(pid) != 0
+}
+
+@cpp_extern("SKIP_posix_signal_os_code")
+@no_alloc
+private native fun rawSignalOsCode(portableCode: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_signal_watch")
+@no_alloc
+private untracked native fun rawSignalWatch(osSig: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_signal_unwatch")
+@no_alloc
+private untracked native fun rawSignalUnwatch(osSig: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_signal_ignore")
+@no_alloc
+private untracked native fun rawSignalIgnore(osSig: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_signal_take")
+@no_alloc
+private untracked native fun rawSignalTake(osSig: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_signal_peek")
+@no_alloc
+private untracked native fun rawSignalPeek(osSig: Int): Int;
+
+@allow_tracked_call
+untracked fun watchSignal(sig: Signal): Result<void, IO.Error> {
+  sig.osCode() match {
+  | Some(osSig) ->
+    rc = rawSignalWatch(osSig);
+    if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+  | None() -> Failure(IO.Error(22))
+  }
+}
+
+@allow_tracked_call
+untracked fun unwatchSignal(sig: Signal): Result<void, IO.Error> {
+  sig.osCode() match {
+  | Some(osSig) ->
+    rc = rawSignalUnwatch(osSig);
+    if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+  | None() -> Failure(IO.Error(22))
+  }
+}
+
+@allow_tracked_call
+untracked fun ignoreSignal(sig: Signal): Result<void, IO.Error> {
+  sig.osCode() match {
+  | Some(osSig) ->
+    rc = rawSignalIgnore(osSig);
+    if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+  | None() -> Failure(IO.Error(22))
+  }
+}
+
+@allow_tracked_call
+untracked fun takeSignal(sig: Signal): Bool {
+  sig.osCode() match {
+  | Some(osSig) -> rawSignalTake(osSig) != 0
+  | None() -> false
+  }
+}
+
+@allow_tracked_call
+untracked fun peekSignal(sig: Signal): Bool {
+  sig.osCode() match {
+  | Some(osSig) -> rawSignalPeek(osSig) != 0
+  | None() -> false
+  }
+}
 
 @allow_tracked_call
 @cpp_extern("SKIP_posix_waitpid")
@@ -117,9 +305,20 @@ fun execvp(args: Array<String>): never {
 }
 
 @allow_tracked_call
-@cpp_extern("SKIP_posix_poll")
+@cpp_extern("SKIP_posix_poll_timeout")
 @no_alloc
-untracked native fun poll(pollfds: mutable Array<mutable Pollfd>): Int;
+private untracked native fun rawPoll(
+  pollfds: mutable Array<mutable Pollfd>,
+  timeoutMs: Int,
+): Int;
+
+@allow_tracked_call
+untracked fun poll(
+  pollfds: mutable Array<mutable Pollfd>,
+  timeoutMs: Int = -1,
+): Int {
+  rawPoll(pollfds, timeoutMs)
+}
 
 @allow_tracked_call
 @cpp_extern("SKIP_posix_isatty")
@@ -254,6 +453,11 @@ base class Signal {
   | SIGUSR1() -> 30
   | SIGUSR2() -> 31
 
+  fun osCode(): ?Int {
+    c = rawSignalOsCode(this.code());
+    if (c < 0) None() else Some(c)
+  }
+
   fun toString(): String
   | SIGHUP() -> "SIGHUP"
   | SIGINT() -> "SIGINT"
@@ -325,31 +529,72 @@ base class Signal {
   }
 }
 
-mutable class Process(pid: Int) {
+mutable class Process(
+  pid: Int,
+  private mutable cachedStatus: ?WExitStatus = None(),
+) {
   mutable fun kill(sig: Signal = SIGKILL()): void {
-    kill(this.pid, sig.code())
+    sig.osCode() match {
+    | Some(osSig) -> kill(this.pid, osSig)
+    | None() -> invariant_violation(`Signal ${sig} is unsupported on this OS`)
+    }
+  }
+
+  mutable fun tryKill(sig: Signal = SIGKILL()): Result<void, IO.Error> {
+    sig.osCode() match {
+    | Some(osSig) -> tryKill(this.pid, osSig)
+    | None() -> tryKill(this.pid, -1)
+    }
   }
 
   mutable fun poll(): ?WExitStatus {
-    waitpid(this.pid, /* nohang = */ true) match {
-    | -1 -> None()
-    | stat_loc -> Some(WExitStatus::create(stat_loc))
+    this.cachedStatus match {
+    | Some(status) -> Some(status)
+    | None() ->
+      waitpid(this.pid, /* nohang = */ true) match {
+      | -1 -> None()
+      | stat_loc ->
+        status = WExitStatus::create(stat_loc);
+        this.!cachedStatus = Some(status);
+        Some(status)
+      }
     }
   }
 
   mutable fun wait(): WExitStatus {
-    WExitStatus::create(waitpid(this.pid))
+    this.cachedStatus match {
+    | Some(status) -> status
+    | None() ->
+      status = WExitStatus::create(waitpid(this.pid));
+      this.!cachedStatus = Some(status);
+      status
+    }
   }
 }
 
-// TODO: Properly handle redirecting to /dev/null.
+base class Stdio {
+  children =
+  | StdioInherit()
+  | StdioPipe()
+  | StdioNull()
+  | StdioFile(path: String)
+  | StdioAppendFile(path: String)
+  | StdioFd(fd: Int)
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_dup_min_cloexec")
+@no_alloc
+private untracked native fun rawDupMinCloexec(fd: Int, minFd: Int): Int;
+
 mutable class Popen(
   process: mutable Process,
   stdin: ?mutable IO.File,
   stdout: ?mutable IO.File,
   stderr: ?mutable IO.File,
 ) {
-  static fun create{
+  @allow_tracked_call
+  untracked static fun create{
     args: Array<String>,
     env: Map<String, String> = Map[],
     clear_env: Bool = false,
@@ -358,25 +603,183 @@ mutable class Popen(
     stdout: Bool = false,
     stderr: Bool = false,
   }: Result<mutable Popen, IO.Error> {
+    Popen::spawn{
+      args,
+      env,
+      clear_env,
+      cwd,
+      stdin => if (stdin) StdioPipe() else StdioInherit(),
+      stdout => if (stdout) StdioPipe() else StdioInherit(),
+      stderr => if (stderr) StdioPipe() else StdioInherit(),
+    }
+  }
+
+  private static fun liftFdAboveStdio(fd: Int): Result<Int, IO.Error> {
+    if (fd >= 3) return Success(fd);
+    lifted = rawDupMinCloexec(fd, 3);
+    close(fd);
+    if (lifted < 0) Failure(IO.Error(-lifted)) else Success(lifted)
+  }
+
+  private static fun liftPipeAboveStdio(pipe: Pipe): Result<Pipe, IO.Error> {
+    outFd = Popen::liftFdAboveStdio(pipe.output) match {
+    | Success(fd) -> fd
+    | Failure(err) ->
+      close(pipe.input);
+      return Failure(err)
+    };
+    inFd = Popen::liftFdAboveStdio(pipe.input) match {
+    | Success(fd) -> fd
+    | Failure(err) ->
+      close(outFd);
+      return Failure(err)
+    };
+    Success(Pipe(outFd, inFd))
+  }
+
+  private static fun stageStdio(
+    spec: Stdio,
+    stagedFds: mutable Vector<Int>,
+  ): Result<Stdio, IO.Error> {
+    spec match {
+    | StdioFd(fd) ->
+      // Stage through a CLOEXEC fd >= 3 before queueing any file actions so
+      // swapping/aliasing 0/1/2 never collides, invalid fds return EBADF
+      // cleanly, and dup2(staged, targetFd) always clears FD_CLOEXEC.
+      staged = rawDupMinCloexec(fd, 3);
+      if (staged < 0) {
+        Failure(IO.Error(-staged))
+      } else {
+        stagedFds.push(staged);
+        Success(StdioFd(staged))
+      }
+    | _ -> Success(spec)
+    }
+  }
+
+  private static fun configureStdio(
+    file_actions: mutable SpawnFileActions,
+    spec: Stdio,
+    targetFd: Int,
+    isInput: Bool,
+  ): Result<?Pipe, IO.Error> {
+    spec match {
+    | StdioInherit() -> Success(None())
+    | StdioPipe() ->
+      pipe = Popen::liftPipeAboveStdio(capturePipe())?;
+      childFd = if (isInput) pipe.output else pipe.input;
+      file_actions.dup2(childFd, targetFd);
+      file_actions.close(pipe.input);
+      file_actions.close(pipe.output);
+      Success(Some(pipe))
+    | StdioNull() ->
+      flags = if (isInput) {
+        open_flags(1, 0, 0, 0, 0, 0)
+      } else {
+        open_flags(0, 1, 0, 0, 0, 0)
+      };
+      rc = file_actions.rawOpen(targetFd, "/dev/null", flags, 0);
+      if (rc == 0) Success(None()) else Failure(IO.Error(-rc))
+    | StdioFile(path) ->
+      flags = if (isInput) {
+        open_flags(1, 0, 0, 0, 0, 0)
+      } else {
+        open_flags(0, 1, 0, 1, 1, 0)
+      };
+      rc = file_actions.rawOpen(targetFd, path, flags, 0o666);
+      if (rc == 0) Success(None()) else Failure(IO.Error(-rc))
+    | StdioAppendFile(path) ->
+      flags = if (isInput) {
+        open_flags(1, 0, 0, 0, 0, 0)
+      } else {
+        open_flags(0, 1, 1, 0, 1, 0)
+      };
+      rc = file_actions.rawOpen(targetFd, path, flags, 0o666);
+      if (rc == 0) Success(None()) else Failure(IO.Error(-rc))
+    | StdioFd(fd) ->
+      file_actions.dup2(fd, targetFd);
+      Success(None())
+    }
+  }
+
+  @allow_tracked_call
+  untracked static fun spawn{
+    args: Array<String>,
+    env: Map<String, String> = Map[],
+    clear_env: Bool = false,
+    cwd: ?String = None(),
+    stdin: Stdio = StdioInherit(),
+    stdout: Stdio = StdioInherit(),
+    stderr: Stdio = StdioInherit(),
+    detach: Bool = false,
+  }: Result<mutable Popen, IO.Error> {
+    if (args.isEmpty()) {
+      return Failure(IO.Error(22))
+    };
+
+    stagedFds = mutable Vector<Int>[];
+    closeStaged = () -> {
+      for (fd in stagedFds) {
+        close(fd)
+      }
+    };
+
+    stagedStdin = Popen::stageStdio(stdin, stagedFds) match {
+    | Success(s) -> s
+    | Failure(err) ->
+      closeStaged();
+      return Failure(err)
+    };
+    stagedStdout = Popen::stageStdio(stdout, stagedFds) match {
+    | Success(s) -> s
+    | Failure(err) ->
+      closeStaged();
+      return Failure(err)
+    };
+    stagedStderr = Popen::stageStdio(stderr, stagedFds) match {
+    | Success(s) -> s
+    | Failure(err) ->
+      closeStaged();
+      return Failure(err)
+    };
+
     file_actions = SpawnFileActions::init();
-    stdin_pipe = if (stdin) Some(capturePipe()) else None();
-    stdout_pipe = if (stdout) Some(capturePipe()) else None();
-    stderr_pipe = if (stderr) Some(capturePipe()) else None();
-    stdin_pipe.each(pipe -> {
-      file_actions.dup2(pipe.output, IO.stdin().fileno);
-      file_actions.close(pipe.input);
-      file_actions.close(pipe.output)
-    });
-    stdout_pipe.each(pipe -> {
-      file_actions.dup2(pipe.input, IO.stdout().fileno);
-      file_actions.close(pipe.input);
-      file_actions.close(pipe.output)
-    });
-    stderr_pipe.each(pipe -> {
-      file_actions.dup2(pipe.input, IO.stderr().fileno);
-      file_actions.close(pipe.input);
-      file_actions.close(pipe.output)
-    });
+    stdin_pipe: ?Pipe = None();
+    stdout_pipe: ?Pipe = None();
+    stderr_pipe: ?Pipe = None();
+    setupErr: ?IO.Error = None();
+
+    Popen::configureStdio(
+      file_actions,
+      stagedStdin,
+      IO.stdin().fileno,
+      true,
+    ) match {
+    | Success(p) -> !stdin_pipe = p
+    | Failure(err) -> !setupErr = Some(err)
+    };
+    if (setupErr.isNone()) {
+      Popen::configureStdio(
+        file_actions,
+        stagedStdout,
+        IO.stdout().fileno,
+        false,
+      ) match {
+      | Success(p) -> !stdout_pipe = p
+      | Failure(err) -> !setupErr = Some(err)
+      }
+    };
+    if (setupErr.isNone()) {
+      Popen::configureStdio(
+        file_actions,
+        stagedStderr,
+        IO.stderr().fileno,
+        false,
+      ) match {
+      | Success(p) -> !stderr_pipe = p
+      | Failure(err) -> !setupErr = Some(err)
+      }
+    };
 
     !env = if (clear_env) {
       env
@@ -387,28 +790,50 @@ mutable class Popen(
     };
     new_env = env.items().map(e -> `${e.i0}=${e.i1}`).collect(Array);
 
-    // NOTE: Since `posix_spawn()` does not provide a way for changing the
-    // working directory of the child process, we rely on GNU env.
-    cwd match {
-    | Some(path) -> !args = Array["env", "-C", path].concat(args)
-    | None() -> void
+    if (setupErr.isNone()) {
+      cwd match {
+      | Some(path) ->
+        rc = file_actions.rawChdir(path);
+        if (rc != 0) {
+          // Fallback for systems without posix_spawn_file_actions_addchdir_np.
+          // ENOSYS is 38 on Linux and 78 on macOS.
+          if (rc == -38 || rc == -78) {
+            !args = Array["env", "-C", path, "--"].concat(args)
+          } else {
+            !setupErr = Some(IO.Error(-rc))
+          }
+        }
+      | None() -> void
+      }
     };
 
-    p = spawnp(args, new_env, file_actions);
+    p = setupErr match {
+    | Some(err) -> Failure(err)
+    | None() -> spawnpEx(args, new_env, file_actions, detach)
+    };
     file_actions.destroy();
+    closeStaged();
 
     stdin_pipe.each(pipe -> close(pipe.output));
     stdout_pipe.each(pipe -> close(pipe.input));
     stderr_pipe.each(pipe -> close(pipe.input));
 
-    p.map(p ->
-      mutable Popen(
-        p,
-        stdin_pipe.map(pipe -> mutable IO.File(pipe.input)),
-        stdout_pipe.map(pipe -> mutable IO.File(pipe.output)),
-        stderr_pipe.map(pipe -> mutable IO.File(pipe.output)),
+    p match {
+    | Failure(err) ->
+      stdin_pipe.each(pipe -> close(pipe.input));
+      stdout_pipe.each(pipe -> close(pipe.output));
+      stderr_pipe.each(pipe -> close(pipe.output));
+      Failure(err)
+    | Success(proc) ->
+      Success(
+        mutable Popen(
+          proc,
+          stdin_pipe.map(pipe -> mutable IO.File(pipe.input)),
+          stdout_pipe.map(pipe -> mutable IO.File(pipe.output)),
+          stderr_pipe.map(pipe -> mutable IO.File(pipe.output)),
+        ),
       )
-    )
+    }
   }
 
   mutable fun kill(sig: Signal = SIGKILL()): void {
@@ -490,6 +915,14 @@ mutable native class SpawnFileActions {
   @cpp_extern("SKIP_posix_spawn_file_actions_addclose")
   @no_alloc
   mutable native fun close(fd: Int): void;
+
+  @cpp_extern("SKIP_posix_spawn_file_actions_addopen")
+  @no_alloc
+  mutable native fun rawOpen(fd: Int, path: String, oflag: Int, mode: Int): Int;
+
+  @cpp_extern("SKIP_posix_spawn_file_actions_addchdir")
+  @no_alloc
+  mutable native fun rawChdir(path: String): Int;
 }
 
 @allow_tracked_call
@@ -501,12 +934,38 @@ untracked native fun internalSpawnp(
   file_actions: readonly SpawnFileActions,
 ): Int;
 
-fun spawnp(
+@allow_tracked_call
+@cpp_extern("SKIP_posix_spawnp_ex")
+@no_alloc
+untracked native fun internalSpawnpEx(
+  argv: Array<String>,
+  env: Array<String>,
+  file_actions: readonly SpawnFileActions,
+  detach: Int,
+): Int;
+
+@allow_tracked_call
+untracked fun spawnp(
   argv: Array<String>,
   env: Array<String>,
   file_actions: readonly SpawnFileActions,
 ): Result<mutable Process, IO.Error> {
   pid = internalSpawnp(argv, env, file_actions);
+  if (pid < 0) {
+    return Failure(IO.Error(-pid))
+  };
+
+  Success(mutable Process(pid))
+}
+
+@allow_tracked_call
+untracked fun spawnpEx(
+  argv: Array<String>,
+  env: Array<String>,
+  file_actions: readonly SpawnFileActions,
+  detach: Bool = false,
+): Result<mutable Process, IO.Error> {
+  pid = internalSpawnpEx(argv, env, file_actions, if (detach) 1 else 0);
   if (pid < 0) {
     return Failure(IO.Error(-pid))
   };

@@ -1,0 +1,21 @@
+/**
+ * Copyright (c) Mistral AI.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+fun main(): void {
+  target = Environ.var("TARGET");
+  isWasm32 = target.startsWith("wasm32");
+
+  if (!isWasm32) {
+    src = "extern/src/tui.c";
+    print_string(`skargo:rerun-if-changed=${src}`);
+    Cc.Build()
+      .pic(Environ.varOpt("RELOCATION_MODEL") == Some("pic"))
+      .flags(Cc.kRecommendedCflags)
+      .file(src)
+      .compile("tui")
+  }
+}

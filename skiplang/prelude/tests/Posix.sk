@@ -29,4 +29,210 @@ fun testWaitpidNohangTrueReturnsMinusOneWhileRunning(): void {
   T.expectTrue(status.success());
 }
 
+@test
+fun testGetpidAndProcessExists(): void {
+  pid = Posix.getpid();
+  T.expectTrue(pid > 0);
+  T.expectTrue(Posix.processExists(pid));
+  T.expectTrue(Posix.tryKill(pid, 0).isSuccess());
+
+  // Non-positive, out-of-32-bit-range, or already-exited PID should not exist.
+  T.expectFalse(Posix.processExists(0));
+  T.expectFalse(Posix.processExists(-1));
+  T.expectFalse(Posix.processExists(4294967296)); // 0x100000000 -> must not truncate to 0
+  T.expectFalse(Posix.processExists(8589934591)); // 0x1FFFFFFFF -> must not truncate to -1
+  T.expectTrue(Posix.tryKill(4294967296, 0).isFailure());
+  T.expectTrue(Posix.tryKill(8589934591, 0).isFailure());
+  T.expectTrue(Posix.tryKill(pid, 4294967296).isFailure());
+  child = Posix.Popen::create{args => Array["true"]}.fromSuccess();
+  childPid = child.process.pid;
+  _ = child.wait();
+  T.expectFalse(Posix.processExists(childPid));
+  T.expectTrue(Posix.tryKill(childPid, 0).isFailure());
+}
+
+@test
+fun testWaitpidSurvivesWatchedSignalAndPollClearsReventsOnEintr(): void {
+  sig = Posix.SIGUSR1();
+  osSig = sig.osCode().fromSome();
+  T.expectTrue(Posix.watchSignal(sig).isSuccess());
+
+  // Unwatching SIGKILL fails without crashing.
+  T.expectTrue(Posix.unwatchSignal(Posix.SIGKILL()).isFailure());
+
+  // Child sends SIGUSR1 to parent while parent is blocked in waitpid().
+  parentPid = Posix.getpid();
+  child = Posix.Popen::spawn{
+    args => Array[
+      "sh",
+      "-c",
+      `sleep 0.05; kill -${osSig} ${parentPid}; sleep 0.05; exit 3`,
+    ],
+  }.fromSuccess();
+  status = child.wait();
+  T.expectEq(status.exitcode(), 3);
+  T.expectTrue(Posix.takeSignal(sig));
+  // Calling poll() or wait() again after reaping returns the cached status.
+  T.expectEq(child.poll().fromSome().exitcode(), 3);
+  T.expectEq(child.wait().exitcode(), 3);
+
+  // Stale revents must be cleared when finite poll() returns 0 due to EINTR.
+  p = Posix.pipe();
+  pollfds = Array::mcreateFromItems(Array[Posix.Pollfd::create(p.output)]);
+  msg = "a".bytes();
+  _ = Posix.write(p.input, msg.ptr(), msg.size());
+  T.expectEq(Posix.poll(pollfds, 200), 1);
+  T.expectTrue(pollfds[0].pollin());
+  // Drain pipe so the next poll blocks until interrupted by SIGUSR1.
+  drain = Array::mfill(1, UInt8::truncate(0));
+  _ = Posix.read(p.output, drain.mbytes().mptr(), 1);
+  signaler = Posix.Popen::spawn{
+    args => Array["sh", "-c", `sleep 0.05; kill -${osSig} ${parentPid}`],
+  }.fromSuccess();
+  rv = Posix.poll(pollfds, 1000);
+  _ = signaler.wait();
+  T.expectEq(rv, 0);
+  T.expectFalse(pollfds[0].pollin());
+  T.expectTrue(Posix.takeSignal(sig));
+
+  Posix.close(p.output);
+  Posix.close(p.input);
+  T.expectTrue(Posix.unwatchSignal(sig).isSuccess());
+}
+
+@test
+fun testPollTimeoutReturnsZeroOnIdlePipe(): void {
+  p = Posix.pipe();
+  pollfds = Array::mcreateFromItems(Array[Posix.Pollfd::create(p.output)]);
+  t0 = Time.time_ms();
+  rv = Posix.poll(pollfds, 40);
+  elapsed = Time.time_ms() - t0;
+  T.expectEq(rv, 0);
+  T.expectTrue(elapsed >= 25);
+
+  // Writing a byte makes poll return immediately with POLLIN.
+  msg = "x".bytes();
+  _ = Posix.write(p.input, msg.ptr(), msg.size());
+  rv2 = Posix.poll(pollfds, 500);
+  T.expectEq(rv2, 1);
+  T.expectTrue(pollfds[0].pollin());
+
+  Posix.close(p.output);
+  Posix.close(p.input);
+}
+
+@test
+fun testWatchAndTakeSignal(): void {
+  sig = Posix.SIGUSR1();
+  osSig = sig.osCode().fromSome();
+  T.expectTrue(Posix.watchSignal(sig).isSuccess());
+  T.expectFalse(Posix.peekSignal(sig));
+  T.expectFalse(Posix.takeSignal(sig));
+
+  T.expectTrue(Posix.tryKill(Posix.getpid(), osSig).isSuccess());
+  T.expectTrue(Posix.peekSignal(sig));
+  T.expectTrue(Posix.takeSignal(sig));
+  // Flag must be cleared after takeSignal.
+  T.expectFalse(Posix.peekSignal(sig));
+  T.expectFalse(Posix.takeSignal(sig));
+
+  T.expectTrue(Posix.unwatchSignal(sig).isSuccess());
+}
+
+@test
+fun testPopenSpawnFileAndAppendAndNull(): void {
+  tmpPath = Path.join(
+    Environ.temp_dir(),
+    `sk-posix-spawn-test-${Posix.getpid()}.txt`,
+  );
+
+  p1 = Posix.Popen::spawn{
+    args => Array["sh", "-c", "printf 'first\\n'"],
+    stdin => Posix.StdioNull(),
+    stdout => Posix.StdioFile(tmpPath),
+    stderr => Posix.StdioNull(),
+  }.fromSuccess();
+  T.expectTrue(p1.wait().success());
+
+  p2 = Posix.Popen::spawn{
+    args => Array["sh", "-c", "printf 'second\\n'"],
+    stdin => Posix.StdioNull(),
+    stdout => Posix.StdioAppendFile(tmpPath),
+    stderr => Posix.StdioNull(),
+  }.fromSuccess();
+  T.expectTrue(p2.wait().success());
+
+  content = FileSystem.readTextFile(tmpPath);
+  T.expectEq(content, "first\nsecond\n");
+
+  // Clean up via rm (FileSystem.removeFile lands in the next commit).
+  _ = System.subprocess(Array["rm", "-f", tmpPath]);
+}
+
+@test
+fun testPopenPortableCwdAndDetach(): void {
+  tmpDir = FileSystem.realpath(Environ.temp_dir()).default(Environ.temp_dir());
+  res = System.popen{args => Array["pwd"], cwd => Some(tmpDir)}.fromSuccess();
+  T.expectTrue(res.success());
+  T.expectEq(res.stdout.trim(), tmpDir);
+
+  // Detached process succeeds and runs in its own session/process group.
+  p = Posix.Popen::spawn{
+    args => Array["sh", "-c", "echo detached"],
+    stdin => Posix.StdioNull(),
+    stdout => Posix.StdioPipe(),
+    stderr => Posix.StdioNull(),
+    detach => true,
+  }.fromSuccess();
+  out = p.stdout.fromSome().read_to_string().fromSuccess();
+  T.expectTrue(p.wait().success());
+  T.expectEq(out.trim(), "detached");
+}
+
+@test
+fun testPopenSpawnEdgeCases(): void {
+  // Empty args must fail cleanly instead of segfaulting.
+  T.expectTrue(Posix.Popen::spawn{args => Array[]}.isFailure());
+
+  // Invalid StdioFd must return Failure instead of aborting.
+  T.expectTrue(
+    Posix.Popen::spawn{
+      args => Array["true"],
+      stdout => Posix.StdioFd(-1),
+    }.isFailure(),
+  );
+
+  // Closing stdin pipe manually before wait() must not double-close or abort.
+  cat = Posix.Popen::spawn{
+    args => Array["cat"],
+    stdin => Posix.StdioPipe(),
+    stdout => Posix.StdioPipe(),
+  }.fromSuccess();
+  _ = cat.stdin.fromSome().write_all("hello-stdin\n".bytes()).fromSuccess();
+  cat.stdin.fromSome().close();
+  out = cat.stdout.fromSome().read_to_string().fromSuccess();
+  T.expectTrue(cat.wait().success());
+  T.expectEq(out, "hello-stdin\n");
+
+  // Swapping/redirecting fds via StdioFd (including CLOEXEC pipes) must not
+  // collide or close descriptors on exec.
+  pOut = Posix.pipe();
+  pErr = Posix.pipe();
+  p = Posix.Popen::spawn{
+    args => Array["sh", "-c", "printf 'to-out'; printf 'to-err' >&2"],
+    stdin => Posix.StdioNull(),
+    stdout => Posix.StdioFd(pOut.input),
+    stderr => Posix.StdioFd(pErr.input),
+  }.fromSuccess();
+  Posix.close(pOut.input);
+  Posix.close(pErr.input);
+  T.expectTrue(p.wait().success());
+  outFile = mutable IO.File(pOut.output);
+  errFile = mutable IO.File(pErr.output);
+  T.expectEq(outFile.read_to_string().fromSuccess(), "to-out");
+  T.expectEq(errFile.read_to_string().fromSuccess(), "to-err");
+  outFile.close();
+  errFile.close();
+}
+
 module end;

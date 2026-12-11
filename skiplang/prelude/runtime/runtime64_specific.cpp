@@ -435,23 +435,63 @@ void SKIP_sleep_ms(uint64_t ms) {
 }
 
 char* SKIP_unix_strftime(char* formatp, char* timep) {
+  sk_string_check_c_safe(formatp);
   struct tm* tm = (struct tm*)timep;
   char buffer[1024];
   char cformat[1024];
   uint32_t byteSize = SKIP_String_byteSize(formatp);
+  if (byteSize == 0) {
+    return sk_string_create("", 0);
+  }
   if (byteSize >= 1024) {
     fprintf(stderr, "format string too large");
     exit(ERROR_INVALID_STRING);
   }
   cformat[byteSize] = 0;
   memcpy(cformat, formatp, byteSize);
-  size_t size = strftime(buffer, 1024, cformat, tm);
-  return sk_string_create(buffer, size);
+  size_t size = strftime(buffer, sizeof(buffer), cformat, tm);
+  if (size > 0) {
+    return sk_string_create(buffer, size);
+  }
+  // Retry with progressively larger buffers when a valid format expands past
+  // 1024 bytes (e.g. "%2000Y").
+  for (size_t cap = 2048; cap <= 65536; cap *= 2) {
+    char* dyn = (char*)malloc(cap);
+    if (dyn == NULL) {
+      break;
+    }
+    size = strftime(dyn, cap, cformat, tm);
+    if (size > 0) {
+      char* out = sk_string_create(dyn, size);
+      free(dyn);
+      return out;
+    }
+    free(dyn);
+  }
+  return sk_string_create("", 0);
 }
 
 char* SKIP_strftime(char* formatp, int64_t timestamp) {
-  struct tm tm;
-  localtime_r((time_t*)&timestamp, &tm);
+  time_t t = (time_t)timestamp;
+  if ((int64_t)t != timestamp) {
+    return sk_string_create("", 0);
+  }
+  struct tm tm = {};
+  if (localtime_r(&t, &tm) == NULL) {
+    return sk_string_create("", 0);
+  }
+  return SKIP_unix_strftime(formatp, (char*)&tm);
+}
+
+char* SKIP_strftime_utc(char* formatp, int64_t timestamp) {
+  time_t t = (time_t)timestamp;
+  if ((int64_t)t != timestamp) {
+    return sk_string_create("", 0);
+  }
+  struct tm tm = {};
+  if (gmtime_r(&t, &tm) == NULL) {
+    return sk_string_create("", 0);
+  }
   return SKIP_unix_strftime(formatp, (char*)&tm);
 }
 
@@ -517,7 +557,7 @@ bool SKIP_is_directory(char* path) {
   return st.st_mode & S_IFDIR;
 }
 
-// Must match FileStat field layout: mode, size, mtime, atime, ctime
+// Must match legacy 5-field FileStat layout for stage0 bootstrap binaries.
 typedef struct {
   int64_t mode;
   int64_t size;
@@ -525,6 +565,28 @@ typedef struct {
   int64_t atime;
   int64_t ctime;
 } sk_file_stat_t;
+
+// Must match FileStat field layout: mode, size, mtime, atime, ctime, dev, ino.
+typedef struct {
+  int64_t mode;
+  int64_t size;
+  int64_t mtime;
+  int64_t atime;
+  int64_t ctime;
+  int64_t dev;
+  int64_t ino;
+} sk_file_stat_ex_t;
+
+static void fill_file_stat_ex(sk_file_stat_ex_t* result,
+                              const struct stat* st) {
+  result->mode = st->st_mode;
+  result->size = st->st_size;
+  result->mtime = st->st_mtime;
+  result->atime = st->st_atime;
+  result->ctime = st->st_ctime;
+  result->dev = (int64_t)st->st_dev;
+  result->ino = (int64_t)st->st_ino;
+}
 
 int64_t SKIP_file_stat(sk_file_stat_t* result, char* path) {
   struct stat st;
@@ -537,6 +599,41 @@ int64_t SKIP_file_stat(sk_file_stat_t* result, char* path) {
   result->mtime = st.st_mtime;
   result->atime = st.st_atime;
   result->ctime = st.st_ctime;
+  return 0;
+}
+
+int64_t SKIP_file_stat_ex(sk_file_stat_ex_t* result, char* path) {
+  sk_string_check_c_safe(path);
+  struct stat st;
+  int rc = stat(path, &st);
+  if (rc < 0) {
+    return rc;
+  }
+  fill_file_stat_ex(result, &st);
+  return 0;
+}
+
+int64_t SKIP_file_lstat_ex(sk_file_stat_ex_t* result, char* path) {
+  sk_string_check_c_safe(path);
+  struct stat st;
+  int rc = lstat(path, &st);
+  if (rc < 0) {
+    return rc;
+  }
+  fill_file_stat_ex(result, &st);
+  return 0;
+}
+
+int64_t SKIP_file_fstat_ex(sk_file_stat_ex_t* result, int64_t fd) {
+  if (fd < 0 || fd > INT_MAX) {
+    return -1;
+  }
+  struct stat st;
+  int rc = fstat((int)fd, &st);
+  if (rc < 0) {
+    return rc;
+  }
+  fill_file_stat_ex(result, &st);
   return 0;
 }
 
@@ -555,6 +652,22 @@ int64_t SKIP_opendir(char* path) {
   }
 
   return (int64_t)res;
+}
+
+int64_t SKIP_try_opendir(int64_t* handle_out, char* path) {
+  sk_string_check_c_safe(path);
+
+  DIR* res = opendir(path);
+  if (res == NULL) {
+    if (handle_out != NULL) {
+      *handle_out = 0;
+    }
+    return (int64_t)(-errno);
+  }
+  if (handle_out != NULL) {
+    *handle_out = (int64_t)res;
+  }
+  return 0;
 }
 
 char* SKIP_readdir(int64_t dir_handle) {
