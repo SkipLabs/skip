@@ -786,14 +786,19 @@ class TLazyDir{
     // One-shot contexts skip dependency tracking and reclaim intermediates
     // via `releaseAfter`/`dropDir`; transient purging + recompute is unsafe.
     if (context.isOneShot()) !storage = DSPersisted();
-    context.addRead(Path::dirTag(dirName));
+    // In one-shot mode, defer recording `dirTag` until after creation so a
+    // brand-new LazyDir created inside an arrow does not self-trip the
+    // write-after-read guardrail in `updateDirtyReaders` below.
+    if (!context.isOneShot()) {
+      context.addRead(Path::dirTag(dirName))
+    };
     (fromExternal, existingOpt) = context.fromContext.flatMap(ctx ->
       ctx.unsafeMaybeGetLazyDir(dirName)
     ) match {
     | d @ Some _ -> (true, d)
     | None() -> (false, context.unsafeMaybeGetLazyDir(dirName))
     };
-    existingOpt match {
+    res = existingOpt match {
     // Reuse only when the flags match too: compareOnUpdate and storage change
     // update()/retention behavior.
     | Some(
@@ -871,7 +876,11 @@ class TLazyDir{
       context.updateDirtyReaders(Path::dirTag(dirName));
       context.setDir(newDir);
       newDir
-    }
+    };
+    if (context.isOneShot()) {
+      context.addRead(Path::dirTag(dirName))
+    };
+    res
   }
 }
 

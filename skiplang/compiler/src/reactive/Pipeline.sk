@@ -876,7 +876,7 @@ fun drainSlice(
   context: mutable SKStore.Context,
   eligible: SKStore.DirName ~> Bool,
 ): Bool {
-  sliceBytes = if (context.isOneShot()) {
+  sliceBytes = if (context.isOneShot() && SKStore.isLocalGCEnabled()) {
     Int::max
   } else {
     stepSliceBytes()
