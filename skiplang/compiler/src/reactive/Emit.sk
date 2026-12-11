@@ -542,6 +542,53 @@ fun coalescedAllocBitWindows(offsets: Array<Int>): Array<(Int, Int, Int, Int)> {
   windows.toArray()
 }
 
+// Pure, non-trapping scalar intrinsics safe to include in coalesced TypeSwitch
+// arm keys (no division/remainder, no memory/GC effects, no calls).
+const kPureTypeSwitchIntrinsics: SSet = SSet[
+  "Bool::!",
+  "Bool::==",
+  "Bool::!=",
+  "Bool::<",
+  "Bool::<=",
+  "Bool::>",
+  "Bool::>=",
+  "Float::==",
+  "Float::!=",
+  "Float::<",
+  "Float::<=",
+  "Float::>",
+  "Float::>=",
+  "Float::+",
+  "Float::-",
+  "Float::*",
+  "Float::/",
+  "Float::toBits",
+  "Float::toInt",
+  "Float::negate",
+  "Int::eqImpl",
+  "Int::neImpl",
+  "Int::ltImpl",
+  "Int::leImpl",
+  "Int::gtImpl",
+  "Int::geImpl",
+  "Int::uleImpl",
+  "Int::ultImpl",
+  "Int::ugeImpl",
+  "Int::ugtImpl",
+  "Int::plusImpl",
+  "Int::minusImpl",
+  "Int::timesImpl",
+  "Int::andImpl",
+  "Int::orImpl",
+  "Int::xorImpl",
+  "Int::shlImpl",
+  "Int::shrImpl",
+  "Int::ushrImpl",
+  "Int::clzImpl",
+  "Int::ctzImpl",
+  "Int::popcountImpl",
+];
+
 mutable class FunEmitter(
   context: mutable SKStore.Context,
   f: IR.Function,
@@ -1247,13 +1294,14 @@ mutable class FunEmitter(
           ) {
             continue
           };
-          // Follow a short chain of single-predecessor Jump relay blocks
-          // (pattern-binding Ref relays lowered from `match` arms).
+          // Follow a bounded chain of single-predecessor Jump relay blocks
+          // (pattern-binding Ref relays and inlined scalar-op chains lowered
+          // from `match` arms).
           chain = mutable Vector<IR.Block>[];
           chainIds = mutable UnorderedSet<Int>[];
           curId = t.id;
           prevId = sw.id.id;
-          while (chain.size() < 4) {
+          while (chain.size() < 24) {
             byId.maybeGet(curId) match {
             | None() -> break void
             | Some(cb) ->
@@ -1360,6 +1408,36 @@ mutable class FunEmitter(
         | IR.Freeze(r, _, x) ->
           sym.set(r.id, resolve(x))
         | IR.Const(r, c) -> sym.set(r.id, "$K:" + constKey(c))
+        | IR.NewObject(r, ty, args, true) ->
+          if (!isPrivateBox(r.id)) return None();
+          l = this.layout(ty.cls);
+          for ((fi, s) in l.slots.items()) {
+            localBoxState.set(`${r.id}:${s.path}`, resolve(args[fi]))
+          }
+        | IR.NewObject(r, ty, _, false) ->
+          l = this.layout(ty.cls);
+          if (!l.slots.isEmpty()) return None();
+          sym.set(r.id, `$STATIC(${l.cls.value})`)
+        | IR.ZeroExtend(r, ty, x) ->
+          sym.set(r.id, `$ZEXT(${llvmType(ty)},${resolve(x)})`)
+        | IR.Reinterpret(r, ty, x) ->
+          sym.set(r.id, `$REINT(${llvmType(ty)},${resolve(x)})`)
+        | IR.IntNe(r, lhs, rhs) ->
+          sym.set(r.id, `$INTNE(${resolve(lhs)},${resolve(rhs)})`)
+        | IR.Call(results, IR.Direct(f), args, _) ->
+          if (
+            results.size() == 1 &&
+            this.signature(f).kind == SIntrinsic() &&
+            kPureTypeSwitchIntrinsics.contains(f.name)
+          ) {
+            argExprs = args.map(resolve).join(",");
+            sym.set(
+              results[0].i0.id,
+              `$OP(${f.name},${llvmType(results[0].i1)},${argExprs})`,
+            )
+          } else {
+            return None()
+          }
         | IR.GetField(r, ty, obj, field) ->
           if (isPrivateBox(obj.id)) {
             localBoxState.maybeGet(`${obj.id}:${field}`) match {
