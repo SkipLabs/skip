@@ -1056,6 +1056,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    o            Open selected PR in browser"
             "    u            Remove selected PR from queue (disable auto-merge + '${QUEUE_LABEL}')"
             "    a            Abort rebase & clean up worktree for selected PR"
+            "    f            Retry selected red-CI PR in background (stop bot first)"
             "    P            Process selected PR once in background (stop bot first)"
             "  Session:"
             "    L            Toggle full-screen LOG view"
@@ -1502,6 +1503,14 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
                 return 3
             fi
             ui_run_bg "process #$UI_SEL_PR" process "$UI_SEL_PR" || true
+            return 0
+            ;;
+        f)
+            if [ -z "$UI_SEL_PR" ]; then
+                UI_MSG="No PR selected"
+                return 3
+            fi
+            ui_run_bg "retry-red #$UI_SEL_PR" retry-red "$UI_SEL_PR" || true
             return 0
             ;;
         R)
@@ -2885,23 +2894,32 @@ enable_auto_merge() { # $1=pr — re-enable auto-merge (MERGE); respects DRY_RUN
     log "PR $n: auto-merge re-enabled"
 }
 
-cmd_retry_red() { # [--include-unautod]
+cmd_retry_red() { # [--include-unautod] [pr]
     resolve_repo
     acquire_lock
     ensure_clone
-    local include_unautod=${MERGE_BOT_INCLUDE_UNAUTOD:-0}
+    local include_unautod=${MERGE_BOT_INCLUDE_UNAUTOD:-0} target_pr=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --include-unautod) include_unautod=1; shift ;;
+            [0-9]*)
+                [ -z "$target_pr" ] || die "retry-red: unexpected extra argument: $1"
+                target_pr=$1; shift ;;
             *) die "retry-red: unknown argument: $1" ;;
         esac
     done
     local prs noauto item n rc unautod="" to_retry up_to_date
     prs=$(scan_json "$JQ_SCAN_RED")
+    if [ -n "$target_pr" ]; then
+        prs=$(jq --argjson n "$target_pr" '[.[] | select(.number == $n)]' <<<"$prs")
+    fi
     if [ "$include_unautod" = "1" ]; then
         # also PRs whose auto-merge the bot itself disabled (it comments
         # "disabled auto-merge" when it does): re-enable, then retry
         noauto=$(scan_json "$JQ_SCAN_RED_NOAUTO")
+        if [ -n "$target_pr" ]; then
+            noauto=$(jq --argjson n "$target_pr" '[.[] | select(.number == $n)]' <<<"$noauto")
+        fi
         while IFS= read -r item; do
             [ -n "$item" ] || continue
             n=$(jq -r .number <<<"$item")
