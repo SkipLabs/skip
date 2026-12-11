@@ -29,4 +29,60 @@ fun testWaitpidNohangTrueReturnsMinusOneWhileRunning(): void {
   T.expectTrue(status.success());
 }
 
+@test
+fun testGetpidAndProcessExists(): void {
+  pid = Posix.getpid();
+  T.expectTrue(pid > 0);
+  T.expectTrue(Posix.processExists(pid));
+  T.expectTrue(Posix.tryKill(pid, 0).isSuccess());
+
+  // Non-positive or already-exited PID should not exist.
+  T.expectFalse(Posix.processExists(0));
+  T.expectFalse(Posix.processExists(-1));
+  child = Posix.Popen::create{args => Array["true"]}.fromSuccess();
+  childPid = child.process.pid;
+  _ = child.wait();
+  T.expectFalse(Posix.processExists(childPid));
+  T.expectTrue(Posix.tryKill(childPid, 0).isFailure());
+}
+
+@test
+fun testPollTimeoutReturnsZeroOnIdlePipe(): void {
+  p = Posix.pipe();
+  pollfds = Array::mcreateFromItems(Array[Posix.Pollfd::create(p.output)]);
+  t0 = Time.time_ms();
+  rv = Posix.poll(pollfds, 40);
+  elapsed = Time.time_ms() - t0;
+  T.expectEq(rv, 0);
+  T.expectTrue(elapsed >= 25);
+
+  // Writing a byte makes poll return immediately with POLLIN.
+  msg = "x".bytes();
+  _ = Posix.write(p.input, msg.ptr(), msg.size());
+  rv2 = Posix.poll(pollfds, 500);
+  T.expectEq(rv2, 1);
+  T.expectTrue(pollfds[0].pollin());
+
+  Posix.close(p.output);
+  Posix.close(p.input);
+}
+
+@test
+fun testWatchAndTakeSignal(): void {
+  sig = Posix.SIGUSR1();
+  osSig = sig.osCode().fromSome();
+  T.expectTrue(Posix.watchSignal(sig).isSuccess());
+  T.expectFalse(Posix.peekSignal(sig));
+  T.expectFalse(Posix.takeSignal(sig));
+
+  T.expectTrue(Posix.tryKill(Posix.getpid(), osSig).isSuccess());
+  T.expectTrue(Posix.peekSignal(sig));
+  T.expectTrue(Posix.takeSignal(sig));
+  // Flag must be cleared after takeSignal.
+  T.expectFalse(Posix.peekSignal(sig));
+  T.expectFalse(Posix.takeSignal(sig));
+
+  T.expectTrue(Posix.unwatchSignal(sig).isSuccess());
+}
+
 module end;

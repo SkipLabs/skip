@@ -92,9 +92,110 @@ native fun wtermsig(stat_loc: Int): Int;
 native fun wstopsig(stat_loc: Int): Int;
 
 @allow_tracked_call
+@cpp_extern("SKIP_posix_getpid")
+@no_alloc
+untracked native fun getpid(): Int;
+
+@allow_tracked_call
 @cpp_extern("SKIP_posix_kill")
 @no_alloc
 untracked native fun kill(pid: Int, sig: Int): void;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_try_kill")
+@no_alloc
+private untracked native fun rawTryKill(pid: Int, sig: Int): Int;
+
+@allow_tracked_call
+untracked fun tryKill(pid: Int, sig: Int): Result<void, IO.Error> {
+  rc = rawTryKill(pid, sig);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_process_exists")
+@no_alloc
+private untracked native fun rawProcessExists(pid: Int): Int;
+
+@allow_tracked_call
+untracked fun processExists(pid: Int): Bool {
+  rawProcessExists(pid) != 0
+}
+
+@cpp_extern("SKIP_posix_signal_os_code")
+@no_alloc
+private native fun rawSignalOsCode(portableCode: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_signal_watch")
+@no_alloc
+private untracked native fun rawSignalWatch(osSig: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_signal_unwatch")
+@no_alloc
+private untracked native fun rawSignalUnwatch(osSig: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_signal_ignore")
+@no_alloc
+private untracked native fun rawSignalIgnore(osSig: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_signal_take")
+@no_alloc
+private untracked native fun rawSignalTake(osSig: Int): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_signal_peek")
+@no_alloc
+private untracked native fun rawSignalPeek(osSig: Int): Int;
+
+@allow_tracked_call
+untracked fun watchSignal(sig: Signal): Result<void, IO.Error> {
+  sig.osCode() match {
+  | Some(osSig) ->
+    rc = rawSignalWatch(osSig);
+    if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+  | None() -> Failure(IO.Error(22))
+  }
+}
+
+@allow_tracked_call
+untracked fun unwatchSignal(sig: Signal): Result<void, IO.Error> {
+  sig.osCode() match {
+  | Some(osSig) ->
+    rc = rawSignalUnwatch(osSig);
+    if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+  | None() -> Failure(IO.Error(22))
+  }
+}
+
+@allow_tracked_call
+untracked fun ignoreSignal(sig: Signal): Result<void, IO.Error> {
+  sig.osCode() match {
+  | Some(osSig) ->
+    rc = rawSignalIgnore(osSig);
+    if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+  | None() -> Failure(IO.Error(22))
+  }
+}
+
+@allow_tracked_call
+untracked fun takeSignal(sig: Signal): Bool {
+  sig.osCode() match {
+  | Some(osSig) -> rawSignalTake(osSig) != 0
+  | None() -> false
+  }
+}
+
+@allow_tracked_call
+untracked fun peekSignal(sig: Signal): Bool {
+  sig.osCode() match {
+  | Some(osSig) -> rawSignalPeek(osSig) != 0
+  | None() -> false
+  }
+}
 
 @allow_tracked_call
 @cpp_extern("SKIP_posix_waitpid")
@@ -117,9 +218,20 @@ fun execvp<T>(args: Array<String>): T {
 }
 
 @allow_tracked_call
-@cpp_extern("SKIP_posix_poll")
+@cpp_extern("SKIP_posix_poll_timeout")
 @no_alloc
-untracked native fun poll(pollfds: mutable Array<mutable Pollfd>): Int;
+private untracked native fun rawPoll(
+  pollfds: mutable Array<mutable Pollfd>,
+  timeoutMs: Int,
+): Int;
+
+@allow_tracked_call
+untracked fun poll(
+  pollfds: mutable Array<mutable Pollfd>,
+  timeoutMs: Int = -1,
+): Int {
+  rawPoll(pollfds, timeoutMs)
+}
 
 @allow_tracked_call
 @cpp_extern("SKIP_posix_isatty")
@@ -254,6 +366,11 @@ base class Signal {
   | SIGUSR1() -> 30
   | SIGUSR2() -> 31
 
+  fun osCode(): ?Int {
+    c = rawSignalOsCode(this.code());
+    if (c < 0) None() else Some(c)
+  }
+
   fun toString(): String
   | SIGHUP() -> "SIGHUP"
   | SIGINT() -> "SIGINT"
@@ -327,7 +444,11 @@ base class Signal {
 
 mutable class Process(pid: Int) {
   mutable fun kill(sig: Signal = SIGKILL()): void {
-    kill(this.pid, sig.code())
+    kill(this.pid, sig.osCode().default(sig.code()))
+  }
+
+  mutable fun tryKill(sig: Signal = SIGKILL()): Result<void, IO.Error> {
+    tryKill(this.pid, sig.osCode().default(sig.code()))
   }
 
   mutable fun poll(): ?WExitStatus {
