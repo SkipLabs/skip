@@ -147,7 +147,8 @@ fun parseKeyBytes(bytes: readonly Bytes): Key {
   }
 }
 
-private fun checkPendingSignals{minCols: Int, minRows: Int}: ?Event {
+@allow_tracked_call
+private untracked fun checkPendingSignals{minCols: Int, minRows: Int}: ?Event {
   if (Posix.takeSignal(Posix.SIGINT()) || Posix.takeSignal(Posix.SIGTERM())) {
     return Some(InterruptEvent())
   };
@@ -159,7 +160,8 @@ private fun checkPendingSignals{minCols: Int, minRows: Int}: ?Event {
 
 // Wait up to `timeoutMs` milliseconds for a keypress, terminal resize, or
 // interrupt signal. Returns TimeoutEvent() when the deadline expires.
-fun pollEvent(
+@allow_tracked_call
+untracked fun pollEvent(
   timeoutMs: Int,
 ){
   minCols: Int = 40,

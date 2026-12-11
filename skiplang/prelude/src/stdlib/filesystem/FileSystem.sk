@@ -85,7 +85,8 @@ untracked native fun appendTextFile(filename: String, contents: String): void;
 @no_alloc
 untracked native fun exists(filename: String): Bool;
 
-fun isDirectory(filename: String): Bool {
+@allow_tracked_call
+untracked fun isDirectory(filename: String): Bool {
   is_directory(filename);
 }
 
@@ -150,29 +151,37 @@ fun readFilesRecursive(
   result.chill();
 }
 
-fun stat(path: String): ?FileStat {
+@allow_tracked_call
+untracked fun stat(path: String): ?FileStat {
   result = mutable FileStat(0, 0, 0, 0, 0, 0, 0);
   rc = fillStatEx(result, path);
   if (rc < 0) None() else Some(unsafe_chill_trust_me(result))
 }
 
-fun lstat(path: String): ?FileStat {
+@allow_tracked_call
+untracked fun lstat(path: String): ?FileStat {
   result = mutable FileStat(0, 0, 0, 0, 0, 0, 0);
   rc = fillLstatEx(result, path);
   if (rc < 0) None() else Some(unsafe_chill_trust_me(result))
 }
 
-fun fstat(fd: Int): ?FileStat {
+@allow_tracked_call
+untracked fun fstat(fd: Int): ?FileStat {
   result = mutable FileStat(0, 0, 0, 0, 0, 0, 0);
   rc = fillFstatEx(result, fd);
   if (rc < 0) None() else Some(unsafe_chill_trust_me(result))
 }
 
-fun mkdir(path: String, mode: Int = 0o777): Result<void, IO.Error> {
+@allow_tracked_call
+untracked fun mkdir(path: String, mode: Int = 0o777): Result<void, IO.Error> {
   Posix.mkdir(path, mode)
 }
 
-fun mkdirAll(path: String, mode: Int = 0o777): Result<void, IO.Error> {
+@allow_tracked_call
+untracked fun mkdirAll(
+  path: String,
+  mode: Int = 0o777,
+): Result<void, IO.Error> {
   normalized = Path.normalize(path);
   if (normalized == "" || isDirectory(normalized)) {
     return Success(void)
@@ -201,19 +210,23 @@ fun mkdirAll(path: String, mode: Int = 0o777): Result<void, IO.Error> {
   Success(void)
 }
 
-fun rename{from: String, to: String}: Result<void, IO.Error> {
+@allow_tracked_call
+untracked fun rename{from: String, to: String}: Result<void, IO.Error> {
   Posix.rename{from, to}
 }
 
-fun removeFile(path: String): Result<void, IO.Error> {
+@allow_tracked_call
+untracked fun removeFile(path: String): Result<void, IO.Error> {
   Posix.unlink(path)
 }
 
-fun removeDir(path: String): Result<void, IO.Error> {
+@allow_tracked_call
+untracked fun removeDir(path: String): Result<void, IO.Error> {
   Posix.rmdir(path)
 }
 
-fun removeDirAll(path: String): Result<void, IO.Error> {
+@allow_tracked_call
+untracked fun removeDirAll(path: String): Result<void, IO.Error> {
   lstat(path) match {
   | None() -> Posix.unlink(path)
   | Some(st) ->
@@ -235,7 +248,8 @@ fun removeDirAll(path: String): Result<void, IO.Error> {
   }
 }
 
-fun mkdtemp(prefix: String = "skip-"): Result<String, IO.Error> {
+@allow_tracked_call
+untracked fun mkdtemp(prefix: String = "skip-"): Result<String, IO.Error> {
   template = if (prefix.contains("/")) {
     `${prefix}XXXXXX`
   } else {
@@ -247,14 +261,19 @@ fun mkdtemp(prefix: String = "skip-"): Result<String, IO.Error> {
   }
 }
 
-fun tryReadTextFile(path: String): Result<String, IO.Error> {
+@allow_tracked_call
+untracked fun tryReadTextFile(path: String): Result<String, IO.Error> {
   file = IO.File::tryOpen(path, IO.OpenOptions{read => true})?;
   res = file.read_to_string();
   file.close();
   res
 }
 
-fun tryWriteTextFile(path: String, contents: String): Result<void, IO.Error> {
+@allow_tracked_call
+untracked fun tryWriteTextFile(
+  path: String,
+  contents: String,
+): Result<void, IO.Error> {
   file = IO.File::tryOpen(
     path,
     IO.OpenOptions{
@@ -269,7 +288,11 @@ fun tryWriteTextFile(path: String, contents: String): Result<void, IO.Error> {
   res
 }
 
-fun tryAppendTextFile(path: String, contents: String): Result<void, IO.Error> {
+@allow_tracked_call
+untracked fun tryAppendTextFile(
+  path: String,
+  contents: String,
+): Result<void, IO.Error> {
   file = IO.File::tryOpen(
     path,
     IO.OpenOptions{
