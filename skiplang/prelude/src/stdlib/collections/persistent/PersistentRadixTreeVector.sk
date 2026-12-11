@@ -660,10 +660,7 @@ base class Node<+T> {
       }
     };
     // build a new internal node with updated elements
-    // todo: `nextElements = elements.clone()` should work...
-    nextElements = Array::mfillBy(branchFactor, i ->
-      (Unsafe.array_get(elements, i) : ?Node<T2>)
-    );
+    nextElements = copyNode((elements : Array<?Node<T2>>));
     nextElements![child] = Some(tailNode);
     Internal(unsafe_chill_trust_me(nextElements))
 
@@ -720,10 +717,7 @@ base class Node<+T> {
   ): Node<T2>
   | Leaf(elements) ->
     child = index.leafChild();
-    // todo: `nextElements = elements.clone()` should work...
-    nextElements = Array::mfillBy(branchFactor, i ->
-      (Unsafe.array_get(elements, i) : RawStorage<T2>)
-    );
+    nextElements = copyNode((elements : Array<RawStorage<T2>>));
     Unsafe.array_set(nextElements, child, unsafeMake(value));
     Leaf(unsafe_chill_trust_me(nextElements))
   | Internal(elements) ->
@@ -731,10 +725,7 @@ base class Node<+T> {
     Unsafe.array_get(elements, child) match {
     | Some(childNode) ->
       nextChildNode = childNode.set(shift.decrement(), index, value);
-      // todo: `nextElements = elements.clone()` should work...
-      nextElements = Array::mfillBy(branchFactor, i ->
-        (Unsafe.array_get(elements, i) : ?Node<T2>)
-      );
+      nextElements = copyNode((elements : Array<?Node<T2>>));
       Unsafe.array_set(nextElements, child, Some(nextChildNode));
       Internal(unsafe_chill_trust_me(nextElements))
     | None() ->
@@ -763,6 +754,21 @@ private fun unsafeMake<T>(value: T): RawStorage<T> {
 @always_inline
 private fun unsafeUninitialized<T>(): RawStorage<T> {
   Unsafe.RawStorage::uninitialized()
+}
+
+// A mutable copy of a node's array widened from `T` to `T2` (`[T: T2]`). Uses
+// a direct loop with `Unsafe.array_make_uninit` instead of `Array::mfillBy` to
+// avoid closure overhead at every level of `set` and `push`. Call sites where
+// the element type is unchanged (`clone`, `popTail`) keep `Array::clone`,
+// which compiles to an intrinsic `alloc + memcpy` with no per-element GC write
+// barriers.
+private fun copyNode<T>(elements: readonly Array<T>): mutable Array<T> {
+  size = elements.size();
+  copy: mutable Array<T> = Unsafe.array_make_uninit(size);
+  for (i in Range(0, size)) {
+    Unsafe.array_set(copy, i, Unsafe.array_get(elements, i))
+  };
+  copy
 }
 
 // Yields the `size` elements below `node`, in order. A node at `shift` has
