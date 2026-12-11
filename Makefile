@@ -124,6 +124,9 @@ check-sh:
 	bin/merge-bot.sh --selftest
 	bin/ci_sync_repos.sh --selftest
 	python3 ci/test_render.py
+	python3 bin/ci_benchmarks.py selftest
+	python3 benchmarks/run.py list >/dev/null
+	python3 benchmarks/test_harness.py
 	.circleci/test_generate_config.sh
 	.buildkite/test_generate_pipeline.sh
 
