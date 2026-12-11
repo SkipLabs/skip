@@ -24,18 +24,21 @@ fires the watch. After each run, report briefly what was found and done.
 
 ## CLI entry point
 
-`bin/dependabot-watch.sh` (repo root) is the command-line wrapper, like
-`bin/merge-bot.sh`:
+The Dependabot watch is integrated into **`bin/merge-bot.sh dependabot`** (and
+runs automatically inside `bin/merge-bot.sh run` every
+`MERGE_BOT_DEPENDABOT_INTERVAL` seconds, default 1800s, across both
+`SkipLabs/skip` and `SkipLabs/skjs`). `bin/dependabot-watch.sh` remains as a
+thin compatibility wrapper delegating to `bin/merge-bot.sh dependabot`:
 
 ```bash
-bin/dependabot-watch.sh                  # scan: print NEW / RETRY queues
-bin/dependabot-watch.sh new|retry        # one queue
+bin/merge-bot.sh dependabot              # scan: print NEW / RETRY queues
+bin/merge-bot.sh dependabot new|retry    # one queue
+bin/merge-bot.sh dependabot review N [f] # review PR (or post review file.md)
+bin/merge-bot.sh dependabot auto-merge N # arm auto-merge (--rebase/--merge)
+bin/merge-bot.sh dependabot nudge N      # @dependabot rebase a stuck PR
+bin/merge-bot.sh dependabot run          # headless full watch (LLM review)
 bin/dependabot-watch.sh triage [N...]    # triage PRs (default: all NEW)
-bin/dependabot-watch.sh review N file.md # post review comment (+signature)
-bin/dependabot-watch.sh auto-merge N     # arm auto-merge, REBASE only
-bin/dependabot-watch.sh nudge N          # @dependabot rebase a stuck PR
 bin/dependabot-watch.sh locks [--fix]    # lockfile hygiene over all locks
-bin/dependabot-watch.sh run              # headless full watch (LLM review)
 ```
 
 ## Scripts (mechanical steps are scripted, not prompt prose)
