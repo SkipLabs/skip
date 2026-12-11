@@ -85,4 +85,54 @@ fun testWatchAndTakeSignal(): void {
   T.expectTrue(Posix.unwatchSignal(sig).isSuccess());
 }
 
+@test
+fun testPopenSpawnFileAndAppendAndNull(): void {
+  tmpPath = Path.join(
+    Environ.temp_dir(),
+    `sk-posix-spawn-test-${Posix.getpid()}.txt`,
+  );
+
+  p1 = Posix.Popen::spawn{
+    args => Array["sh", "-c", "printf 'first\\n'"],
+    stdin => Posix.StdioNull(),
+    stdout => Posix.StdioFile(tmpPath),
+    stderr => Posix.StdioNull(),
+  }.fromSuccess();
+  T.expectTrue(p1.wait().success());
+
+  p2 = Posix.Popen::spawn{
+    args => Array["sh", "-c", "printf 'second\\n'"],
+    stdin => Posix.StdioNull(),
+    stdout => Posix.StdioAppendFile(tmpPath),
+    stderr => Posix.StdioNull(),
+  }.fromSuccess();
+  T.expectTrue(p2.wait().success());
+
+  content = FileSystem.readTextFile(tmpPath);
+  T.expectEq(content, "first\nsecond\n");
+
+  // Clean up via rm (FileSystem.removeFile lands in the next commit).
+  _ = System.subprocess(Array["rm", "-f", tmpPath]);
+}
+
+@test
+fun testPopenPortableCwdAndDetach(): void {
+  tmpDir = FileSystem.realpath(Environ.temp_dir()).default(Environ.temp_dir());
+  res = System.popen{args => Array["pwd"], cwd => Some(tmpDir)}.fromSuccess();
+  T.expectTrue(res.success());
+  T.expectEq(res.stdout.trim(), tmpDir);
+
+  // Detached process succeeds and runs in its own session/process group.
+  p = Posix.Popen::spawn{
+    args => Array["sh", "-c", "echo detached"],
+    stdin => Posix.StdioNull(),
+    stdout => Posix.StdioPipe(),
+    stderr => Posix.StdioNull(),
+    detach => true,
+  }.fromSuccess();
+  out = p.stdout.fromSome().read_to_string().fromSuccess();
+  T.expectTrue(p.wait().success());
+  T.expectEq(out.trim(), "detached");
+}
+
 module end;

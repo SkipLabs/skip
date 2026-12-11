@@ -485,6 +485,39 @@ void SKIP_posix_spawn_file_actions_addclose(void* file_actionsp, int64_t fd) {
   }
 }
 
+void SKIP_posix_spawn_file_actions_addopen(void* file_actionsp, int64_t fildes,
+                                           char* path, int64_t oflag,
+                                           int64_t mode) {
+  sk_string_check_c_safe(path);
+  int rv = (int)posix_spawn_file_actions_addopen(
+      (posix_spawn_file_actions_t*)file_actionsp, (int)fildes, path, (int)oflag,
+      (mode_t)mode);
+  if (rv != 0) {
+    errno = rv;
+    perror("posix_spawn_file_actions_addopen");
+    exit(EXIT_FAILURE);
+  }
+}
+
+int64_t SKIP_posix_spawn_file_actions_addchdir(void* file_actionsp,
+                                               char* path) {
+  sk_string_check_c_safe(path);
+#if defined(__APPLE__) ||  \
+    (defined(__GLIBC__) && \
+     (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29)))
+  int rv = (int)posix_spawn_file_actions_addchdir_np(
+      (posix_spawn_file_actions_t*)file_actionsp, path);
+  if (rv != 0) {
+    return (int64_t)(-rv);
+  }
+  return 0;
+#else
+  (void)file_actionsp;
+  (void)path;
+  return (int64_t)(-ENOSYS);
+#endif
+}
+
 void SKIP_posix_spawn_file_actions_destroy(void* file_actionsp) {
   int rv = (int)posix_spawn_file_actions_destroy(
       (posix_spawn_file_actions_t*)file_actionsp);
@@ -514,9 +547,36 @@ char** create_argv(char* skargv) {
   return argv;
 }
 
-int64_t SKIP_posix_spawnp(char* skargv, char* skenvp, char* file_actionsp) {
+int64_t SKIP_posix_spawnp_ex(char* skargv, char* skenvp, char* file_actionsp,
+                             int64_t detach) {
   char** argv = create_argv(skargv);
   char** envp = create_argv(skenvp);
+
+  posix_spawnattr_t attr;
+  posix_spawnattr_t* attrp = NULL;
+  if (detach != 0) {
+    int init_rv = posix_spawnattr_init(&attr);
+    if (init_rv != 0) {
+      free(argv);
+      free(envp);
+      return (int64_t)(-init_rv);
+    }
+    short flags = 0;
+#ifdef POSIX_SPAWN_SETSID
+    flags |= POSIX_SPAWN_SETSID;
+#else
+    flags |= POSIX_SPAWN_SETPGROUP;
+    posix_spawnattr_setpgroup(&attr, 0);
+#endif
+    int flag_rv = posix_spawnattr_setflags(&attr, flags);
+    if (flag_rv != 0) {
+      posix_spawnattr_destroy(&attr);
+      free(argv);
+      free(envp);
+      return (int64_t)(-flag_rv);
+    }
+    attrp = &attr;
+  }
 
   pid_t pid = -1;
 
@@ -525,10 +585,13 @@ int64_t SKIP_posix_spawnp(char* skargv, char* skenvp, char* file_actionsp) {
 #endif
   int rv =
       posix_spawnp(&pid, argv[0], (posix_spawn_file_actions_t*)file_actionsp,
-                   NULL, argv, envp);
+                   attrp, argv, envp);
 #if !SKIP_ATOMIC_CAPTURE_PIPE
   capture_pipe_unlock();
 #endif
+  if (attrp != NULL) {
+    posix_spawnattr_destroy(attrp);
+  }
   free(argv);
   free(envp);
 
@@ -537,6 +600,10 @@ int64_t SKIP_posix_spawnp(char* skargv, char* skenvp, char* file_actionsp) {
   }
 
   return (int64_t)pid;
+}
+
+int64_t SKIP_posix_spawnp(char* skargv, char* skenvp, char* file_actionsp) {
+  return SKIP_posix_spawnp_ex(skargv, skenvp, file_actionsp, 0);
 }
 
 void SKIP_posix_execvp(char* skargv) {
