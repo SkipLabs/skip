@@ -1193,6 +1193,76 @@ static void test_anonymous_compaction(void) {
   assert(SKIP_palloc_compact_if_needed(0.5) == 0);
 }
 
+static void assert_active_matches_buckets(const sk_partial_lists_t* partial,
+                                          slot_t slot) {
+  sk_seg_t* expected = NULL;
+  for (int b = SK_PARTIAL_BUCKETS - 1; b >= 0; b--) {
+    if (partial->buckets[slot][b] != NULL) {
+      expected = partial->buckets[slot][b];
+      break;
+    }
+  }
+  assert(partial->active[slot] == expected);
+}
+
+static void test_partial_active_and_bucket_thresholds(void) {
+  sk_create_mapping(NULL, 64 * 1024 * 1024);
+
+  // Exercise both the smallest small-segment capacity (`cap == 3` at 16 KiB)
+  // and a medium slot (`cap == 511` at 128 B) across every single alloc/free
+  // transition to verify `active[slot]`, `in_partial`, `lo_thresh`, and
+  // `hi_thresh` stay exact at every bucket boundary.
+  const size_t sizes[2] = {16384, 128};
+  for (size_t si = 0; si < 2; si++) {
+    size_t sz = sizes[si];
+    slot_t slot = sk_slot_of_size(sz);
+    size_t chunk_sz = sk_size_of_slot(slot);
+    size_t cap = (SK_SEG_SIZE - SK_SEG_HDR_SIZE) / chunk_sz;
+    void** ptrs = (void**)malloc(2 * cap * sizeof(void*));
+    assert(ptrs != NULL);
+
+    assert(ginfo->pool.partial.active[slot] == NULL);
+    for (size_t i = 0; i < 2 * cap; i++) {
+      ptrs[i] = sk_palloc(sz);
+      sk_seg_t* seg = (sk_seg_t*)((uintptr_t)ptrs[i] & ~SK_SEG_MASK);
+      assert_active_matches_buckets(&ginfo->pool.partial, slot);
+      if (seg->live_count < seg->cap) {
+        unsigned b = sk_seg_bucket(seg->live_count, seg->cap);
+        assert(seg->in_partial == b + 1);
+        assert(seg->live_count >= seg->lo_thresh);
+        assert(seg->live_count < seg->hi_thresh);
+      } else {
+        assert(seg->in_partial == 0);
+        assert(seg->lo_thresh == seg->cap);
+        assert(seg->hi_thresh == seg->cap);
+      }
+    }
+    assert(ginfo->pool.partial.active[slot] == NULL);
+
+    // Free segment 0 completely while leaving segment 1 half-full, then free
+    // segment 1 completely; check `active[slot]` on every step.
+    for (size_t i = 0; i < cap; i++) {
+      sk_pfree_size(ptrs[i], sz);
+      assert_active_matches_buckets(&ginfo->pool.partial, slot);
+      if (i + 1 < cap) {
+        sk_seg_t* seg = (sk_seg_t*)((uintptr_t)ptrs[i] & ~SK_SEG_MASK);
+        unsigned b = sk_seg_bucket(seg->live_count, seg->cap);
+        assert(seg->in_partial == b + 1);
+        assert(seg->live_count >= seg->lo_thresh);
+        assert(seg->live_count < seg->hi_thresh);
+      }
+    }
+    assert(ginfo->pool.partial.active[slot] == NULL);
+    for (size_t i = cap; i < 2 * cap; i++) {
+      sk_pfree_size(ptrs[i], sz);
+      assert_active_matches_buckets(&ginfo->pool.partial, slot);
+    }
+    assert(ginfo->pool.partial.active[slot] == NULL);
+    free(ptrs);
+  }
+  assert(SKIP_get_persistent_live_bytes() == 0);
+}
+
 int main(void) {
   test_estimate_and_blake3();
   test_persistent_compaction();
@@ -1203,6 +1273,7 @@ int main(void) {
   test_str_pool_isolation_from_noscan_blobs();
   test_reopen_unreclaimable_pinned_objects_baseline();
   test_partial_fill_buckets_drain_sparse_segments();
+  test_partial_active_and_bucket_thresholds();
   test_compaction_dedup_throughput();
   printf("persistent compact and canonical blake3: OK\n");
   return 0;
