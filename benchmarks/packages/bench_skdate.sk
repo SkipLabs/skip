@@ -1,0 +1,118 @@
+// Copyright (c) SkipLabs, Inc. and its affiliates. All rights reserved.
+// Licensed under the MIT License.
+//
+// Benchmark for skiplang/skdate: ISO-8601 date/timestamp parsing, date
+// arithmetic, and formatted string rendering.
+
+fun emitMetric(
+  name: String,
+  value: Float,
+  unit: String,
+  better: String = "lower",
+): void {
+  print_string(
+    `METRIC {"name":"${name}","value":${value},"unit":"${unit}","better":"${better}","regression_pct":5.0}`,
+  )
+}
+
+fun elapsedMs(t0: Int, t1: Int): Float {
+  (t1 - t0).toFloat() / 1000000.0
+}
+
+fun buildInputs(): Array<String> {
+  Array[
+    "2024-02-29",
+    "2025-01-15",
+    "2026-12-31",
+    "1999-07-04 08:30",
+    "2023-09-19 18:02:45",
+    "2024-06-15T12:34:56",
+    "2025-11-03T23:59:59.987",
+    "2026-03-29 01:45:12.125+0200",
+    "2024-08-20T09:15:00.500-0530",
+    "2022-04-10T16:20:30+09:00",
+    "2021-10-01 00:00:00-04:00",
+    "2027-05-18T14:22:08.042+00:00",
+  ]
+}
+
+fun main(): void {
+  args = Environ.args().collect(Array);
+  quick = args.size() >= 2 && args[1] == "--quick";
+
+  parseIters = if (quick) 2000 else 10000;
+  arithIters = if (quick) 2000 else 10000;
+  formatIters = if (quick) 400 else 2000;
+
+  inputs = buildInputs();
+
+  // Warmup and collect parsed Calendars for arithmetic & format phases.
+  calendars = mutable Vector<SKDate.Calendar>[];
+  for (s in inputs) {
+    SKDate.Calendar::parse(s, SKDate.utc) match {
+    | Some(cal) -> calendars.push(cal)
+    | None() -> invariant_violation(`SKDate failed to parse: ${s}`)
+    }
+  };
+  cals = calendars.toArray();
+
+  // 1. Parse ISO-8601 dates & timestamps
+  acc = 0;
+  nInputs = inputs.size();
+  t0 = Time.time_ns();
+  for (i in Range(0, parseIters)) {
+    start = (i + acc.and(1)) % nInputs;
+    for (j in Range(0, nInputs)) {
+      s = inputs[(start + j) % nInputs];
+      SKDate.Calendar::parse(s, SKDate.utc) match {
+      | Some(cal) -> !acc = acc + cal.date.getDayOfMonth()
+      | None() -> invariant_violation(`Parse failed: ${s}`)
+      }
+    }
+  };
+  t1 = Time.time_ns();
+
+  // 2. Date/time arithmetic, epoch conversion, and ISO week calculations
+  t2 = Time.time_ns();
+  for (i in Range(0, arithIters)) {
+    delta = (i % 30) - 15;
+    for (cal in cals) {
+      shifted = cal
+        .addYears(1)
+        .addMonths(delta)
+        .addDays(45)
+        .addHours(7)
+        .addMinutes(35)
+        .addSeconds(20);
+      wd = shifted.date.getWeekDate();
+      !acc = acc + wd.week + (shifted.toEpoch(true) % 97)
+    }
+  };
+  t3 = Time.time_ns();
+
+  // 3. Formatting into ISO-8601 and extended date/time strings
+  formats = Array[
+    "%Y-%m-%d",
+    "%Y-%m-%dT%H:%M:%S%:z",
+    "%:c",
+    "%Y-W%V-%u %H:%M:%f",
+  ];
+  nCals = cals.size();
+  t4 = Time.time_ns();
+  for (i in Range(0, formatIters)) {
+    start = (i + acc.and(1)) % nCals;
+    for (j in Range(0, nCals)) {
+      cal = cals[(start + j) % nCals];
+      for (fmt in formats) {
+        rendered = SKDate.format(fmt, cal);
+        !acc = acc + rendered.length()
+      }
+    }
+  };
+  t5 = Time.time_ns();
+
+  emitMetric("parse_ms", elapsedMs(t0, t1), "ms", "lower");
+  emitMetric("arith_ms", elapsedMs(t2, t3), "ms", "lower");
+  emitMetric("format_ms", elapsedMs(t4, t5), "ms", "lower");
+  if (acc == Int::min) print_error("sink")
+}
