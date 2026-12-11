@@ -4797,7 +4797,9 @@ EOF
     check "tui_fit strips CR and flattens LF" "ab c  " "$(tui_fit $'a\rb\nc' 6)"
     check "tui_hline width (chars)" "20" "$(tui_hline '+' ' Q ' '+' 20 '-' | wc -m | tr -d ' ')"
     check "tui_hline corners" "+- Q  -------+" "$(tui_hline '+' ' Q ' '+' 14 '-')"
-    check "tui_ellipsize: keeps short strings and adds ellipsis when truncated" "hi/hello..." \
+    local ell_exp="hello w…" ell_probe="…"
+    [ "${#ell_probe}" -gt 1 ] && ell_exp="hello..."
+    check "tui_ellipsize: keeps short strings and adds ellipsis when truncated" "hi/${ell_exp}" \
         "$(tui_ellipsize "hi" 8)/$(tui_ellipsize "hello world" 8)"
     tui_wrap "alpha beta gamma delta" 12 "  "
     check "tui_wrap: word-breaks with continuation indent" "alpha beta|  gamma|  delta" \
@@ -4908,7 +4910,9 @@ EOF
     UI_UPDATE_BLOB="deadbeef"
     td_log_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","now_local":"14:32:05","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
     check "tui_draw: shows update badge in header when UI_UPDATE_BLOB is set" "1" "$(grep -c '\[update: !\]' <<<"$td_log_out")"
-    check "tui_slice_pan: shifts right with leading indicator and ellipsizes" "<567890" \
+    local lead_exp="‹567890" lead_probe="‹"
+    [ "${#lead_probe}" -gt 1 ] && lead_exp="<567890"
+    check "tui_slice_pan: shifts right with leading indicator and ellipsizes" "$lead_exp" \
         "$(tui_slice_pan "01234567890" 10 5)"
     td_rc=0; tui_dispatch_key "w" || td_rc=$?
     check "tui_dispatch_key w: toggles wrap off (rc=3)" "0/0/3" "$UI_WRAP/$UI_PAN/$td_rc"
