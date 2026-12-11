@@ -1281,6 +1281,80 @@ fun testVirtualAndDispatchEdgeCases(): void {
   );
 }
 
+@no_inline
+fun partialZeroMatch(x: FourBase): Int {
+  x match {
+  | FourHeap{v, s} -> v + s.length()
+  | _ -> -99
+  }
+}
+
+@no_inline
+fun partialOneMatch(x: FourBase): Int {
+  x match {
+  | FourC{v} -> v * 3
+  | _ -> -77
+  }
+}
+
+@no_inline
+fun partialTwoAC(x: FourBase): Int {
+  // Subtags {0, 2}: exercises `loConds.isEmpty()` in overflow subtag rebuild
+  x match {
+  | FourA{v} -> v + 10
+  | FourC{v} -> v + 30
+  | _ -> -55
+  }
+}
+
+@no_inline
+fun partialTwoAB(x: FourBase): Int {
+  // Subtags {0, 1}: exercises `hiConds.isEmpty()` in overflow subtag rebuild
+  x match {
+  | FourA{v} -> v + 10
+  | FourB{v} -> v + 20
+  | _ -> -44
+  }
+}
+
+@no_inline
+fun testPartialTypeSwitchCases(): void {
+  // 0-match: only heap sibling matched
+  invariant(partialZeroMatch(FourA{v => 5}) == -99, "0-match imm A");
+  invariant(partialZeroMatch(FourA{v => Int::max}) == -99, "0-match ovf A");
+  invariant(partialZeroMatch(FourD{v => Int::min}) == -99, "0-match ovf D");
+  invariant(partialZeroMatch(FourHeap{v => 10, s => "abc"}) == 13, "0-match H");
+
+  // 1-match: only FourC (subtag 2) matched
+  invariant(partialOneMatch(FourC{v => 7}) == 21, "1-match imm C");
+  invariant(
+    partialOneMatch(FourC{v => Int::min + 5}) == (Int::min + 5) * 3,
+    "1-match ovf C",
+  );
+  invariant(partialOneMatch(FourA{v => 7}) == -77, "1-match imm A");
+  invariant(partialOneMatch(FourA{v => Int::max}) == -77, "1-match ovf A");
+  invariant(partialOneMatch(FourHeap{v => 7, s => "x"}) == -77, "1-match H");
+
+  // 2-match {0, 2} (FourA, FourC)
+  invariant(partialTwoAC(FourA{v => 5}) == 15, "2-AC imm A");
+  invariant(partialTwoAC(FourA{v => Int::max - 10}) == Int::max, "2-AC ovf A");
+  invariant(partialTwoAC(FourC{v => 5}) == 35, "2-AC imm C");
+  invariant(partialTwoAC(FourC{v => Int::min}) == Int::min + 30, "2-AC ovf C");
+  invariant(partialTwoAC(FourB{v => 5}) == -55, "2-AC imm B");
+  invariant(partialTwoAC(FourB{v => Int::max}) == -55, "2-AC ovf B");
+  invariant(partialTwoAC(FourD{v => -1}) == -55, "2-AC imm D");
+  invariant(partialTwoAC(FourHeap{v => 1, s => "a"}) == -55, "2-AC H");
+
+  // 2-match {0, 1} (FourA, FourB)
+  invariant(partialTwoAB(FourA{v => 5}) == 15, "2-AB imm A");
+  invariant(partialTwoAB(FourA{v => Int::max - 10}) == Int::max, "2-AB ovf A");
+  invariant(partialTwoAB(FourB{v => 5}) == 25, "2-AB imm B");
+  invariant(partialTwoAB(FourB{v => Int::min}) == Int::min + 20, "2-AB ovf B");
+  invariant(partialTwoAB(FourC{v => 5}) == -44, "2-AB imm C");
+  invariant(partialTwoAB(FourC{v => Int::max}) == -44, "2-AB ovf C");
+  invariant(partialTwoAB(FourHeap{v => 1, s => "a"}) == -44, "2-AB H");
+}
+
 @exptest
 fun main(): void {
   testSingle();
@@ -1296,6 +1370,8 @@ fun main(): void {
   testAdversarialEdgeCases();
   localGC();
   testVirtualAndDispatchEdgeCases();
+  localGC();
+  testPartialTypeSwitchCases();
   print_string("Pass");
 }
 

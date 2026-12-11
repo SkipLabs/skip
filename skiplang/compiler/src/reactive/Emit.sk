@@ -3884,6 +3884,7 @@ mutable class FunEmitter(
       | None() -> valLayout.taggedSubclasses
       };
       if (!taggedSubs.isEmpty()) {
+        defBid = targetOf(targets[0]);
         targetFor = (sub: L.TaggedIntSubclass) -> {
           subAncestors = this.layout(sub.cls).ancestors;
           for (k in Range(0, classes.size())) {
@@ -3897,103 +3898,209 @@ mutable class FunEmitter(
             targets[0]
           }
         };
-        pi = this.fresh();
-        bit0 = this.fresh();
-        isImm = this.fresh();
-        this.line(`${pi} = ptrtoint ptr ${v} to i64`);
-        this.line(`${bit0} = and i64 ${pi}, 1`);
-        this.line(`${isImm} = icmp ne i64 ${bit0}, 0`);
-        isImmExp = this.expectTrue(isImm);
-        immLbl = this.freshLabel("ti_ts_imm");
-        heapLbl = this.freshLabel("ti_ts_heap");
-        allTaggedOff0 = taggedSubs.all(sub ->
-          this.layout(sub.cls).slot(sub.info.fieldPath).offset ==
-            this.layout(taggedSubs[0].cls).slot(taggedSubs[0].info.fieldPath)
-              .offset
+        matchedTagged = taggedSubs.filter(sub ->
+          targetOf(targetFor(sub)) != defBid
         );
-        if (isFinal.all(x -> x) && allTaggedOff0) {
-          // Unified tagged+overflow dispatch: immediate values (`immLbl`) and
-          // overflowed heap-boxed @tagged_int values (`ovfLbl`) merge at one
-          // `dispLbl` with their decoded `i64` field value and `i2` subtag.
-          // Using a single shared `ovfLbl` (with a `select` chain on
-          // `classHash` instead of per-subclass constant-phi blocks) keeps
-          // LLVM JumpThreading from duplicating edges into the arm blocks, so
-          // every tagged arm keeps a single predecessor and LLVM folds small
-          // arms into branchless `csneg`/`csel`.
-          dispLbl = this.freshLabel("ti_ts_disp");
-          ovfLbl = this.freshLabel("ti_ts_ovf");
-          shift = taggedSubs[0].info.shift;
-          fieldOff = this.layout(taggedSubs[0].cls).slot(
-            taggedSubs[0].info.fieldPath,
-          ).offset;
-          this.line(`br i1 ${isImmExp}, label %${immLbl}, label %${heapLbl}`);
+        pi = this.fresh();
+        this.line(`${pi} = ptrtoint ptr ${v} to i64`);
+        heapLbl = this.freshLabel("ti_ts_heap");
+        if (matchedTagged.isEmpty()) {
+          // No tagged subclass matches any explicit case: all immediates go
+          // straight to the default arm without decoding or touching vtables.
+          bit0 = this.fresh();
+          isImm = this.fresh();
+          this.line(`${bit0} = and i64 ${pi}, 1`);
+          this.line(`${isImm} = icmp ne i64 ${bit0}, 0`);
+          isImmExp = this.expectTrue(isImm);
+          this.line(`br i1 ${isImmExp}, label %b${defBid}, label %${heapLbl}`);
+          this.label(heapLbl)
+        } else if (matchedTagged.size() == 1) {
+          // Exactly one tagged subclass is matched (e.g. single-child hierarchy
+          // or inner `other match { | Variant(b) -> ... | _ -> false }`): test
+          // `(pi & tagMask) == tagBits` in one instruction (since `tagBits` is
+          // odd and heap pointers have bit 0 clear). Other tagged immediates
+          // route directly to `defBid` without loading any vtable.
+          sub = matchedTagged[0];
+          armBid = targetOf(targetFor(sub));
+          tagMasked = this.fresh();
+          isMatchImm = this.fresh();
+          this.line(`${tagMasked} = and i64 ${pi}, ${sub.info.tagMask}`);
+          this.line(
+            `${isMatchImm} = icmp eq i64 ${tagMasked}, ${sub.info.tagBits}`,
+          );
+          immLbl = this.freshLabel("ti_ts_imm");
+          if (taggedSubs.size() == 1) {
+            isMatchExp = this.expectTrue(isMatchImm);
+            this.line(
+              `br i1 ${isMatchExp}, label %${immLbl}, label %${heapLbl}`,
+            )
+          } else {
+            notMatchLbl = this.freshLabel("ti_ts_other");
+            this.line(
+              `br i1 ${isMatchImm}, label %${immLbl}, label %${notMatchLbl}`,
+            );
+            this.label(notMatchLbl);
+            bit0 = this.fresh();
+            isOtherImm = this.fresh();
+            this.line(`${bit0} = and i64 ${pi}, 1`);
+            this.line(`${isOtherImm} = icmp ne i64 ${bit0}, 0`);
+            isOtherExp = this.expectTrue(isOtherImm);
+            this.line(
+              `br i1 ${isOtherExp}, label %b${defBid}, label %${heapLbl}`,
+            )
+          };
+          if (isFinal.all(x -> x)) {
+            dispLbl = this.freshLabel("ti_ts_disp");
+            ovfLbl = this.freshLabel("ti_ts_ovf");
+            fieldOff = this.layout(sub.cls).slot(sub.info.fieldPath).offset;
+            this.label(immLbl);
+            valImm = this.fresh();
+            this.line(`${valImm} = ashr i64 ${pi}, ${sub.info.shift}`);
+            this.line(`br label %${dispLbl}`);
+            this.label(heapLbl);
+            vtp = this.fresh();
+            this.line(
+              `${vtp} = getelementptr inbounds i8, ptr ${v}, i64 ${-this.objHeaderSize()}`,
+            );
+            vt = this.fresh();
+            this.line(`${vt} = load ptr, ptr ${vtp}, align ${this.ptrSize}`);
+            hp = this.fresh();
+            this.line(
+              `${hp} = getelementptr inbounds i8, ptr ${vt}, i64 ${this.vtableHashOffset()}`,
+            );
+            classHash = this.fresh();
+            this.line(`${classHash} = load i64, ptr ${hp}, align 8`);
+            seenHashes = mutable UnorderedSet<Int>[];
+            subHash = T.fnv(sub.genericName);
+            _ = seenHashes.maybeInsert(subHash);
+            heapArms = mutable Vector<String>[
+              `i64 ${subHash}, label %${ovfLbl}`,
+            ];
+            heapSharedTargets = mutable UnorderedSet<Int>[];
+            heapSharedTargets.insert(defBid);
+            for (j in Range(0, classes.size())) {
+              h = T.fnv(classes[j].id);
+              if (h == subHash) continue;
+              invariant(
+                seenHashes.maybeInsert(h),
+                `Class hash collision in TypeSwitch: ${classes[j].id}`,
+              );
+              tBid = targetOf(targets[j + 1]);
+              heapSharedTargets.insert(tBid);
+              heapArms.push(`i64 ${h}, label %b${tBid}`)
+            };
+            this.line(
+              `switch i64 ${classHash}, label %b${defBid} [ ${heapArms
+                .toArray()
+                .join(" ")} ]`,
+            );
+            this.label(ovfLbl);
+            valHeap = this.fresh();
+            this.load(valHeap, "i64", v, fieldOff);
+            this.line(`br label %${dispLbl}`);
+            this.label(dispLbl);
+            fieldVal = this.fresh();
+            this.line(
+              `${fieldVal} = phi i64 [ ${valImm}, %${immLbl} ], [ ${valHeap}, %${ovfLbl} ]`,
+            );
+            swBoxSrc = this.boxSourceOf.maybeGet(value.id);
+            if (
+              !heapSharedTargets.contains(armBid) &&
+              this.singlePredOf.maybeGet(armBid) == Some(this.currentBlockId)
+            ) {
+              this.taggedSwitchFieldVal.set(armBid, (v, swBoxSrc, fieldVal))
+            };
+            this.line(`br label %b${armBid}`);
+            return void
+          };
           this.label(immLbl);
-          valImm = this.fresh();
-          this.line(`${valImm} = ashr i64 ${pi}, ${shift}`);
-          subImm = if (taggedSubs.size() == 1) {
-            ""
-          } else {
+          this.line(`br label %b${armBid}`);
+          this.label(heapLbl)
+        } else {
+          bit0 = this.fresh();
+          isImm = this.fresh();
+          this.line(`${bit0} = and i64 ${pi}, 1`);
+          this.line(`${isImm} = icmp ne i64 ${bit0}, 0`);
+          isImmExp = this.expectTrue(isImm);
+          immLbl = this.freshLabel("ti_ts_imm");
+          allMatchedSameOff = matchedTagged.all(sub ->
+            this.layout(sub.cls).slot(sub.info.fieldPath).offset ==
+              this.layout(matchedTagged[0].cls).slot(
+                matchedTagged[0].info.fieldPath,
+              ).offset
+          );
+          if (isFinal.all(x -> x) && allMatchedSameOff) {
+            // Unified tagged+overflow dispatch: immediate values (`immLbl`) and
+            // overflowed heap-boxed @tagged_int values (`ovfLbl`) merge at one
+            // `dispLbl` with their decoded `i64` field value and `i32` subtag
+            // (masking in `immLbl` so AArch64 combines `lshr` + `and 3` into a
+            // single `ubfx`). Using bitwise OR of per-bit hash matches in
+            // `ovfLbl` keeps LLVM JumpThreading from peeling off one constant
+            // arm and breaking single-predecessor branchless `csneg`/`csel`
+            // folding on the hot tagged path.
+            dispLbl = this.freshLabel("ti_ts_disp");
+            ovfLbl = this.freshLabel("ti_ts_ovf");
+            shift = matchedTagged[0].info.shift;
+            fieldOff = this.layout(matchedTagged[0].cls).slot(
+              matchedTagged[0].info.fieldPath,
+            ).offset;
+            this.line(`br i1 ${isImmExp}, label %${immLbl}, label %${heapLbl}`);
+            this.label(immLbl);
+            valImm = this.fresh();
+            this.line(`${valImm} = ashr i64 ${pi}, ${shift}`);
             subShr = this.fresh();
-            subT = this.fresh();
+            subMask = this.fresh();
+            subImm = this.fresh();
             this.line(`${subShr} = lshr i64 ${pi}, 1`);
-            this.line(`${subT} = trunc i64 ${subShr} to i2`);
-            subT
-          };
-          this.line(`br label %${dispLbl}`);
-          this.label(heapLbl);
-          vtp = this.fresh();
-          this.line(
-            `${vtp} = getelementptr inbounds i8, ptr ${v}, i64 ${-this.objHeaderSize()}`,
-          );
-          vt = this.fresh();
-          this.line(`${vt} = load ptr, ptr ${vtp}, align ${this.ptrSize}`);
-          hp = this.fresh();
-          this.line(
-            `${hp} = getelementptr inbounds i8, ptr ${vt}, i64 ${this.vtableHashOffset()}`,
-          );
-          classHash = this.fresh();
-          this.line(`${classHash} = load i64, ptr ${hp}, align 8`);
-          seenHashes = mutable UnorderedSet<Int>[];
-          taggedHashes = mutable UnorderedSet<Int>[];
-          heapArms = mutable Vector<String>[];
-          for (sub in taggedSubs) {
-            h = T.fnv(sub.genericName);
-            invariant(
-              seenHashes.maybeInsert(h),
-              `Class hash collision in TypeSwitch: ${sub.genericName}`,
+            this.line(`${subMask} = and i64 ${subShr}, 3`);
+            this.line(`${subImm} = trunc i64 ${subMask} to i32`);
+            this.line(`br label %${dispLbl}`);
+            this.label(heapLbl);
+            vtp = this.fresh();
+            this.line(
+              `${vtp} = getelementptr inbounds i8, ptr ${v}, i64 ${-this.objHeaderSize()}`,
             );
-            taggedHashes.insert(h);
-            heapArms.push(`i64 ${h}, label %${ovfLbl}`)
-          };
-          heapSharedTargets = mutable UnorderedSet<Int>[];
-          defBid = targetOf(targets[0]);
-          heapSharedTargets.insert(defBid);
-          for (j in Range(0, classes.size())) {
-            h = T.fnv(classes[j].id);
-            if (taggedHashes.contains(h)) continue;
-            invariant(
-              seenHashes.maybeInsert(h),
-              `Class hash collision in TypeSwitch: ${classes[j].id}`,
+            vt = this.fresh();
+            this.line(`${vt} = load ptr, ptr ${vtp}, align ${this.ptrSize}`);
+            hp = this.fresh();
+            this.line(
+              `${hp} = getelementptr inbounds i8, ptr ${vt}, i64 ${this.vtableHashOffset()}`,
             );
-            tBid = targetOf(targets[j + 1]);
-            heapSharedTargets.insert(tBid);
-            heapArms.push(`i64 ${h}, label %b${tBid}`)
-          };
-          this.line(
-            `switch i64 ${classHash}, label %b${defBid} [ ${heapArms
-              .toArray()
-              .join(" ")} ]`,
-          );
-          this.label(ovfLbl);
-          valHeap = this.fresh();
-          this.load(valHeap, "i64", v, fieldOff);
-          subHeap = if (taggedSubs.size() == 1) {
-            ""
-          } else {
-            // Compute the 2-bit subtag via bitwise OR of per-bit matches
-            // rather than a `select` chain so LLVM JumpThreading does not
-            // peel off one constant arm and break single-predecessor folding
-            // (`csneg`/`csel`) on the hot tagged path.
+            classHash = this.fresh();
+            this.line(`${classHash} = load i64, ptr ${hp}, align 8`);
+            seenHashes = mutable UnorderedSet<Int>[];
+            taggedHashes = mutable UnorderedSet<Int>[];
+            heapArms = mutable Vector<String>[];
+            for (sub in matchedTagged) {
+              h = T.fnv(sub.genericName);
+              invariant(
+                seenHashes.maybeInsert(h),
+                `Class hash collision in TypeSwitch: ${sub.genericName}`,
+              );
+              taggedHashes.insert(h);
+              heapArms.push(`i64 ${h}, label %${ovfLbl}`)
+            };
+            heapSharedTargets = mutable UnorderedSet<Int>[];
+            heapSharedTargets.insert(defBid);
+            for (j in Range(0, classes.size())) {
+              h = T.fnv(classes[j].id);
+              if (taggedHashes.contains(h)) continue;
+              invariant(
+                seenHashes.maybeInsert(h),
+                `Class hash collision in TypeSwitch: ${classes[j].id}`,
+              );
+              tBid = targetOf(targets[j + 1]);
+              heapSharedTargets.insert(tBid);
+              heapArms.push(`i64 ${h}, label %b${tBid}`)
+            };
+            this.line(
+              `switch i64 ${classHash}, label %b${defBid} [ ${heapArms
+                .toArray()
+                .join(" ")} ]`,
+            );
+            this.label(ovfLbl);
+            valHeap = this.fresh();
+            this.load(valHeap, "i64", v, fieldOff);
             orAll = (conds: Array<String>) -> {
               if (conds.isEmpty()) {
                 "false"
@@ -4009,7 +4116,7 @@ mutable class FunEmitter(
             };
             loConds = mutable Vector<String>[];
             hiConds = mutable Vector<String>[];
-            for (sub in taggedSubs) {
+            for (sub in matchedTagged) {
               st = sub.info.subtag;
               if (st == 0) continue;
               cmp = this.fresh();
@@ -4019,77 +4126,97 @@ mutable class FunEmitter(
               if (st.and(1) != 0) loConds.push(cmp);
               if (st.and(2) != 0) hiConds.push(cmp)
             };
-            loBit = orAll(loConds.toArray());
-            lo2 = this.fresh();
-            this.line(`${lo2} = zext i1 ${loBit} to i2`);
-            if (hiConds.isEmpty()) {
-              lo2
-            } else {
+            subHeap = if (hiConds.isEmpty()) {
+              loBit = orAll(loConds.toArray());
+              lo32 = this.fresh();
+              this.line(`${lo32} = zext i1 ${loBit} to i32`);
+              lo32
+            } else if (loConds.isEmpty()) {
               hiBit = orAll(hiConds.toArray());
-              hi2 = this.fresh();
+              hi32 = this.fresh();
               hiShl = this.fresh();
-              res2 = this.fresh();
-              this.line(`${hi2} = zext i1 ${hiBit} to i2`);
-              this.line(`${hiShl} = shl i2 ${hi2}, 1`);
-              this.line(`${res2} = or i2 ${hiShl}, ${lo2}`);
-              res2
-            }
-          };
-          this.line(`br label %${dispLbl}`);
-          this.label(dispLbl);
-          fieldVal = this.fresh();
-          this.line(
-            `${fieldVal} = phi i64 [ ${valImm}, %${immLbl} ], [ ${valHeap}, %${ovfLbl} ]`,
-          );
-          swBoxSrc = this.boxSourceOf.maybeGet(value.id);
-          for (sub in taggedSubs) {
-            armBid = targetOf(targetFor(sub));
-            if (
-              !heapSharedTargets.contains(armBid) &&
-              this.singlePredOf.maybeGet(armBid) == Some(this.currentBlockId)
-            ) {
-              this.taggedSwitchFieldVal.set(armBid, (v, swBoxSrc, fieldVal))
-            }
-          };
-          if (taggedSubs.size() == 1) {
-            this.line(`br label %b${targetOf(targetFor(taggedSubs[0]))}`)
-          } else {
+              this.line(`${hi32} = zext i1 ${hiBit} to i32`);
+              this.line(`${hiShl} = shl i32 ${hi32}, 1`);
+              hiShl
+            } else {
+              loBit = orAll(loConds.toArray());
+              lo32 = this.fresh();
+              this.line(`${lo32} = zext i1 ${loBit} to i32`);
+              hiBit = orAll(hiConds.toArray());
+              hi32 = this.fresh();
+              hiShl = this.fresh();
+              res32 = this.fresh();
+              this.line(`${hi32} = zext i1 ${hiBit} to i32`);
+              this.line(`${hiShl} = shl i32 ${hi32}, 1`);
+              this.line(`${res32} = or i32 ${hiShl}, ${lo32}`);
+              res32
+            };
+            this.line(`br label %${dispLbl}`);
+            this.label(dispLbl);
+            fieldVal = this.fresh();
+            this.line(
+              `${fieldVal} = phi i64 [ ${valImm}, %${immLbl} ], [ ${valHeap}, %${ovfLbl} ]`,
+            );
+            swBoxSrc = this.boxSourceOf.maybeGet(value.id);
+            for (sub in matchedTagged) {
+              armBid = targetOf(targetFor(sub));
+              if (
+                !heapSharedTargets.contains(armBid) &&
+                this.singlePredOf.maybeGet(armBid) == Some(this.currentBlockId)
+              ) {
+                this.taggedSwitchFieldVal.set(armBid, (v, swBoxSrc, fieldVal))
+              }
+            };
             subTag = this.fresh();
             this.line(
-              `${subTag} = phi i2 [ ${subImm}, %${immLbl} ], [ ${subHeap}, %${ovfLbl} ]`,
+              `${subTag} = phi i32 [ ${subImm}, %${immLbl} ], [ ${subHeap}, %${ovfLbl} ]`,
             );
+            arms = matchedTagged.map(sub ->
+              `i32 ${sub.info.subtag}, label %b${targetOf(targetFor(sub))}`
+            );
+            if (matchedTagged.size() == taggedSubs.size()) {
+              unreachLbl = this.freshLabel("ti_ts_unreach");
+              this.line(
+                `switch i32 ${subTag}, label %${unreachLbl} [ ${arms.join(
+                  " ",
+                )} ]`,
+              );
+              this.label(unreachLbl);
+              this.line("unreachable")
+            } else {
+              this.line(
+                `switch i32 ${subTag}, label %b${defBid} [ ${arms.join(" ")} ]`,
+              )
+            };
+            return void
+          };
+          this.line(`br i1 ${isImmExp}, label %${immLbl}, label %${heapLbl}`);
+          this.label(immLbl);
+          subShr = this.fresh();
+          subMask = this.fresh();
+          subTag = this.fresh();
+          this.line(`${subShr} = lshr i64 ${pi}, 1`);
+          this.line(`${subMask} = and i64 ${subShr}, 3`);
+          this.line(`${subTag} = trunc i64 ${subMask} to i32`);
+          arms = matchedTagged.map(sub ->
+            `i32 ${sub.info.subtag}, label %b${targetOf(targetFor(sub))}`
+          );
+          if (matchedTagged.size() == taggedSubs.size()) {
             unreachLbl = this.freshLabel("ti_ts_unreach");
-            arms = taggedSubs.map(sub ->
-              `i2 ${sub.info.subtag}, label %b${targetOf(targetFor(sub))}`
-            );
             this.line(
-              `switch i2 ${subTag}, label %${unreachLbl} [ ${arms.join(" ")} ]`,
+              `switch i32 ${subTag}, label %${unreachLbl} [ ${arms.join(
+                " ",
+              )} ]`,
             );
             this.label(unreachLbl);
             this.line("unreachable")
+          } else {
+            this.line(
+              `switch i32 ${subTag}, label %b${defBid} [ ${arms.join(" ")} ]`,
+            )
           };
-          return void
-        };
-        this.line(`br i1 ${isImmExp}, label %${immLbl}, label %${heapLbl}`);
-        this.label(immLbl);
-        if (taggedSubs.size() == 1) {
-          this.line(`br label %b${targetOf(targetFor(taggedSubs[0]))}`)
-        } else {
-          subShr = this.fresh();
-          subTag = this.fresh();
-          this.line(`${subShr} = lshr i64 ${pi}, 1`);
-          this.line(`${subTag} = trunc i64 ${subShr} to i2`);
-          unreachLbl = this.freshLabel("ti_ts_unreach");
-          arms = taggedSubs.map(sub ->
-            `i2 ${sub.info.subtag}, label %b${targetOf(targetFor(sub))}`
-          );
-          this.line(
-            `switch i2 ${subTag}, label %${unreachLbl} [ ${arms.join(" ")} ]`,
-          );
-          this.label(unreachLbl);
-          this.line("unreachable")
-        };
-        this.label(heapLbl)
+          this.label(heapLbl)
+        }
       };
       hasFinal = isFinal.any(x -> x);
       classHash = if (hasFinal) {
