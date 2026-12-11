@@ -586,6 +586,10 @@ PACKAGE_MODES = {
         "test_jobs_description": (
             "Test suites to run concurrently (sktest --jobs)."
         ),
+        "supports_shards": True,
+        "shards_description": (
+            "Containers to split the package tests across (CircleCI parallelism)."
+        ),
         "test_results": True,
         "default_test_jobs": 2,
         "timeout_minutes": 20,
@@ -605,12 +609,15 @@ PACKAGE_MODES = {
         ),
         "candidate_compiler_flag": " --candidate-compiler",
         # skargo's integration tests compile sample packages with the
-        # candidate compiler and sit on the critical path behind `compiler`
-        # (#1955). Match compiler-tests' 12 workers on xlarge (16 vCPU).
+        # candidate compiler and sit on the Wave-2 critical path behind
+        # `compiler` (#1955). Split across 2 xlarge.gen2 containers (8 vCPU /
+        # 16 GB each) with 8 workers per shard to eliminate CPU oversubscription
+        # and finish alongside compiler-tests.
         "overrides": {
             "skiplang/skargo": {
                 "size": "xlarge",
-                "test_jobs": 12,
+                "shards": 2,
+                "test_jobs": 8,
                 "candidate_compiler": True,
                 "timeout_minutes": 30,
             },
