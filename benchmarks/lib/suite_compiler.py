@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .bench_harness import (
     BENCH_ROOT,
@@ -20,6 +20,12 @@ from .bench_harness import (
     run_timed_subprocess,
 )
 from .catalog import BenchmarkDef, register
+from .ir_metrics import (
+    analyze_llvm_ir_files,
+    analyze_llvm_ir_text,
+    analyze_static_never,
+    collect_target_ll_files,
+)
 
 
 def _dir_size_mb(path: Path) -> float:
@@ -511,17 +517,52 @@ register(
 
 def _prep_vtable_ir(
     cfg: RunConfig, tc: Toolchain, tag: str
-) -> Tuple[Path, Path]:
-    skc, _ = ensure_skip_toolchain(cfg, tc)
+) -> Tuple[Path, Path, Optional[Path]]:
+    skc, skargo = ensure_skip_toolchain(cfg, tc)
     work = cfg.build_dir / f"ir-metrics-{tag}"
     work.mkdir(parents=True, exist_ok=True)
-    return skc, work
+
+    # Locate libstd.sklib matching `cfg.repo_root`. When running `ab` against a
+    # base worktree, the toolchain's adjacent `lib/libstd.sklib` belongs to the
+    # HEAD checkout rather than the base repo, so rebuild `libstd.sklib` from
+    # `cfg.repo_root/skiplang/prelude` into `work/lib`.
+    adj_lib = skc.parent.parent / "lib"
+    repo_resolved = cfg.repo_root.resolve()
+    same_repo = repo_resolved in skc.resolve().parents
+    if same_repo and (adj_lib / "libstd.sklib").is_file():
+        return skc, work, adj_lib
+
+    std_out_dir = work / "lib"
+    std_out_dir.mkdir(parents=True, exist_ok=True)
+    if not (std_out_dir / "libstd.sklib").is_file():
+        env = os.environ.copy()
+        env["PATH"] = tc.env_path
+        subprocess.run(
+            [
+                str(skargo),
+                "build",
+                "--release",
+                "--one-shot",
+                "--lib",
+                "--out-dir",
+                str(std_out_dir),
+                "--manifest-path",
+                str(cfg.repo_root / "skiplang" / "prelude" / "Skargo.toml"),
+                "--target-dir",
+                str(work / "std-target"),
+            ],
+            env=env,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    return skc, work, std_out_dir
 
 
 def _run_vtable_ir(
-    prep: Tuple[Path, Path], cfg: RunConfig, tc: Toolchain
+    prep: Tuple[Path, Path, Optional[Path]], cfg: RunConfig, tc: Toolchain
 ) -> Dict[str, MetricResult]:
-    skc, work = prep
+    skc, work, lib_dir = prep
     env = {"PATH": tc.env_path}
     # Compile bench_prelude.sk (exercises Iterator combinators, Array bounds
     # loops, String intrinsics, SortedMap/SortedSet, RadixTreeVector) with
@@ -531,8 +572,6 @@ def _run_vtable_ir(
     for p in (ll_out, vt_out):
         p.unlink(missing_ok=True)
 
-    # Locate libstd.sklib adjacent to skc (stage0/lib or stage1/lib).
-    lib_dir = skc.parent.parent / "lib"
     cmd = [
         str(skc),
         "--one-shot",
@@ -544,7 +583,7 @@ def _run_vtable_ir(
         "-o",
         str(ll_out),
     ]
-    if (lib_dir / "libstd.sklib").is_file():
+    if lib_dir is not None and (lib_dir / "libstd.sklib").is_file():
         cmd.extend(["--sysroot", str(lib_dir)])
     cmd.append(str(BENCH_ROOT / "prelude" / "bench_prelude.sk"))
 
@@ -562,7 +601,8 @@ def _run_vtable_ir(
     )
     vt_kb = len(vt_text.encode("utf-8")) / 1024.0
 
-    defined_fns = len(re.findall(r"^define\b", ll_text, re.M))
+    ir_stats = analyze_llvm_ir_text(ll_text)
+    sym_counts = ir_stats["symbol_counts"]
     vtable_slots = len(re.findall(r"\bptr @", vt_text))
     iter_vtable_slots = len(re.findall(r"\bptr @[^\s,]*Iterator", vt_text))
     iter_map_fns = len(
@@ -573,8 +613,28 @@ def _run_vtable_ir(
     return {
         "emit_wall_s": MetricResult.single(res["wall_s"], "s", "lower", 5.0),
         "ir_mb": MetricResult.single(ir_mb, "MB", "lower", 1.0),
+        "ir_lines": MetricResult.single(
+            ir_stats["ir_lines"], "lines", "lower", 1.0
+        ),
         "vtables_kb": MetricResult.single(vt_kb, "KB", "lower", 1.0),
-        "defined_fns": MetricResult.single(defined_fns, "fns", "lower", 0.5),
+        "defined_fns": MetricResult.single(
+            ir_stats["define_count"], "fns", "lower", 0.5
+        ),
+        "generic_defined_fns": MetricResult.single(
+            ir_stats["generic_define_count"], "fns", "lower", 0.5
+        ),
+        "noreturn_defined_fns": MetricResult.single(
+            ir_stats["noreturn_define_count"], "fns", "lower", 0.5
+        ),
+        "invariant_violation_fns": MetricResult.single(
+            sym_counts["invariant_violation"]["total"], "fns", "lower", 0.5
+        ),
+        "skip_exit_fns": MetricResult.single(
+            sym_counts["skipExit"]["total"], "fns", "lower", 0.5
+        ),
+        "throw_key_not_found_fns": MetricResult.single(
+            sym_counts["throwKeyNotFound"]["total"], "fns", "lower", 0.5
+        ),
         "vtable_slots": MetricResult.single(
             vtable_slots, "slots", "lower", 0.5
         ),
@@ -594,7 +654,10 @@ register(
     BenchmarkDef(
         id="compiler/skc-vtable-and-ir-metrics",
         suite="compiler",
-        description="Deterministic LLVM IR size, vtable slots, Iterator slots, defined fns, OOB checks",
+        description=(
+            "Deterministic LLVM IR size, monomorphization, noreturn defines, "
+            "vtable slots, Iterator slots, and OOB checks"
+        ),
         source_paths=[
             "skiplang/compiler/src/specialize.sk",
             "skiplang/compiler/src/optinfo.sk",
@@ -602,14 +665,21 @@ register(
             "skiplang/compiler/src/skipNaming.sk",
             "skiplang/compiler/src/skipTyping.sk",
             "skiplang/compiler/src/AsmOutput.sk",
+            "skiplang/prelude/src/core/*",
             "skiplang/prelude/src/core/language/Iterator.sk",
         ],
-        prs=[1730, 2040, 2048, 2060, 2101],
+        prs=[1730, 2010, 2040, 2048, 2060, 2101],
         metrics_desc=[
             "emit_wall_s",
             "ir_mb",
+            "ir_lines",
             "vtables_kb",
             "defined_fns",
+            "generic_defined_fns",
+            "noreturn_defined_fns",
+            "invariant_violation_fns",
+            "skip_exit_fns",
+            "throw_key_not_found_fns",
             "vtable_slots",
             "iterator_vtable_slots",
             "iterator_map_fns",
@@ -940,6 +1010,336 @@ register(
         prepare_fn=_prep_skc_self,
         run_once_fn=_run_skc_self,
         tags=["compiler", "macro"],
+        heavy=True,
+        default_runs=1,
+        default_warmup=0,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# 10. compiler/static-never-audit (PR #1979, #2010)
+# Fast deterministic static source audit of @no_return / unbound generics / never.
+# ---------------------------------------------------------------------------
+
+
+def _prep_static_never(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
+    return cfg.repo_root
+
+
+def _run_static_never(
+    repo_root: Path, cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    stats = analyze_static_never(repo_root)
+    return {
+        "no_return_annotations": MetricResult.single(
+            stats["no_return_annotations"], "count", "lower", 0.0
+        ),
+        "unbound_generic_diverging": MetricResult.single(
+            stats["unbound_generic_diverging"], "count", "lower", 0.0
+        ),
+        "never_return_functions": MetricResult.single(
+            stats["never_return_functions"], "count", "info"
+        ),
+        "never_statements": MetricResult.single(
+            stats["never_statements"], "count", "info"
+        ),
+    }
+
+
+register(
+    BenchmarkDef(
+        id="compiler/static-never-audit",
+        suite="compiler",
+        description=(
+            "Static repo audit of @no_return annotations, unbound generic "
+            "diverging workarounds, : never functions, and never statements"
+        ),
+        source_paths=[
+            "skiplang/compiler/src/*",
+            "skiplang/prelude/src/*",
+            "skiplang/skargo/src/*",
+            "skiplang/sktest/src/*",
+            "skiplang/skjson/src/*",
+            "skiplang/sqlparser/src/*",
+            "sql/src/*",
+            "skipruntime-ts/skiplang/ffi/src/*",
+        ],
+        prs=[1979, 2010],
+        metrics_desc=[
+            "no_return_annotations",
+            "unbound_generic_diverging",
+            "never_return_functions",
+            "never_statements",
+        ],
+        prepare_fn=_prep_static_never,
+        run_once_fn=_run_static_never,
+        tags=["compiler", "structural"],
+        default_runs=1,
+        default_warmup=0,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# 11. compiler/skc-package-ir-and-size (heavy — PR #2010)
+# Clean-build LLVM IR monomorphization/noreturn counts, IR size, binary/Wasm
+# size, wall time, and peak RSS across real workspace packages.
+# ---------------------------------------------------------------------------
+
+_PACKAGE_IR_TARGETS: List[Dict[str, Any]] = [
+    {
+        "key": "skargo_dev",
+        "manifest_dir": "skiplang/skargo",
+        "profile": "dev",
+        "triple": "host",
+        "target_flag": ["--bin", "skargo"],
+        "artifact_rel": "host/dev/skargo",
+        "artifact_stem": "skargo",
+        "one_shot": False,
+        "quick": True,
+        "symbols": ("invariant_violation", "skipExit", "throwKeyNotFound"),
+    },
+    {
+        "key": "skargo_rel",
+        "manifest_dir": "skiplang/skargo",
+        "profile": "release",
+        "triple": "host",
+        "target_flag": ["--bin", "skargo"],
+        "artifact_rel": "host/release/skargo",
+        "artifact_stem": "skargo",
+        "one_shot": True,
+        "quick": True,
+        "symbols": ("invariant_violation", "skipExit", "throwKeyNotFound"),
+    },
+    {
+        "key": "skdb_dev",
+        "manifest_dir": "sql",
+        "profile": "dev",
+        "triple": "host",
+        "target_flag": ["--bin", "skdb"],
+        "artifact_rel": "host/dev/skdb",
+        "artifact_stem": "skdb",
+        "one_shot": False,
+        "quick": False,
+        "symbols": (
+            "invariant_violation",
+            "skipExit",
+            "throwKeyNotFound",
+            "SKDB.error",
+            "SKDB.errorNbr",
+        ),
+    },
+    {
+        "key": "skdb_rel",
+        "manifest_dir": "sql",
+        "profile": "release",
+        "triple": "host",
+        "target_flag": ["--bin", "skdb"],
+        "artifact_rel": "host/release/skdb",
+        "artifact_stem": "skdb",
+        "one_shot": True,
+        "quick": False,
+        "symbols": (
+            "invariant_violation",
+            "skipExit",
+            "throwKeyNotFound",
+            "SKDB.error",
+            "SKDB.errorNbr",
+        ),
+    },
+    {
+        "key": "skdb_wasm",
+        "manifest_dir": "sql",
+        "profile": "release",
+        "triple": "wasm32-unknown-unknown",
+        "target_flag": ["--lib"],
+        "artifact_rel": "wasm32-unknown-unknown/release/libskdb.wasm",
+        "artifact_stem": "skdb",
+        "one_shot": False,
+        "quick": False,
+        "symbols": (
+            "invariant_violation",
+            "skipExit",
+            "throwKeyNotFound",
+            "SKDB.error",
+            "SKDB.errorNbr",
+        ),
+    },
+    {
+        "key": "skipruntime_wasm",
+        "manifest_dir": "skipruntime-ts/skiplang/ffi",
+        "profile": "release",
+        "triple": "wasm32-unknown-unknown",
+        "target_flag": ["--lib"],
+        "artifact_rel": "wasm32-unknown-unknown/release/libskipruntime.wasm",
+        "artifact_stem": "skipruntime",
+        "one_shot": False,
+        "quick": False,
+        "symbols": ("invariant_violation", "skipExit", "throwKeyNotFound"),
+    },
+    {
+        "key": "skc_rel",
+        "manifest_dir": "skiplang/compiler",
+        "profile": "release",
+        "triple": "host",
+        "target_flag": ["--bin", "skc"],
+        "artifact_rel": "host/release/skc",
+        "artifact_stem": "skc",
+        "one_shot": True,
+        "quick": False,
+        "symbols": ("invariant_violation", "skipExit", "throwKeyNotFound"),
+    },
+]
+
+
+def _sym_metric_suffix(family: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", family.lower()).strip("_")
+
+
+def _prep_package_ir_and_size(
+    cfg: RunConfig, tc: Toolchain, tag: str
+) -> Tuple[Path, Path]:
+    _, skargo = ensure_skip_toolchain(cfg, tc)
+    work = cfg.build_dir / f"pkg-ir-size-{tag}"
+    work.mkdir(parents=True, exist_ok=True)
+    return skargo, work
+
+
+def _run_package_ir_and_size(
+    prep: Tuple[Path, Path], cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    skargo, work = prep
+    env = {"PATH": tc.env_path}
+    out: Dict[str, MetricResult] = {}
+
+    for spec in _PACKAGE_IR_TARGETS:
+        if cfg.quick and not spec["quick"]:
+            continue
+        is_wasm = spec["triple"].startswith("wasm")
+        if is_wasm and not tc.wasm_ld:
+            continue
+
+        key = spec["key"]
+        manifest = cfg.repo_root / spec["manifest_dir"] / "Skargo.toml"
+        if not manifest.is_file():
+            continue
+
+        target_dir = Path(
+            tempfile.mkdtemp(prefix=f"pkg-ir-{key}-", dir=str(work))
+        )
+        try:
+            cmd = [
+                str(skargo),
+                "build",
+                "--jobs",
+                "4",
+                "--manifest-path",
+                str(manifest),
+                "--target-dir",
+                str(target_dir),
+            ]
+            if spec["profile"] == "release":
+                cmd.append("--release")
+            if spec["one_shot"]:
+                cmd.append("--one-shot")
+            if is_wasm:
+                cmd.extend(["--target", spec["triple"]])
+            cmd.extend(spec["target_flag"])
+            for opt in cfg.extra_skc_opts:
+                cmd.append(f"--skcopt={opt}")
+
+            res = run_timed_subprocess(cmd, env=env)
+            artifact = target_dir / spec["artifact_rel"]
+            if not artifact.is_file() and is_wasm:
+                cands = sorted(
+                    (target_dir / spec["triple"] / spec["profile"]).glob(
+                        "*.wasm"
+                    )
+                )
+                if cands:
+                    artifact = cands[0]
+            bin_kb = (
+                artifact.stat().st_size / 1024.0 if artifact.is_file() else 0.0
+            )
+
+            ll_files = collect_target_ll_files(
+                target_dir,
+                spec["triple"],
+                spec["profile"],
+                spec["artifact_stem"],
+            )
+            ir = analyze_llvm_ir_files(ll_files)
+
+            out[f"{key}_defined_fns"] = MetricResult.single(
+                ir["define_count"], "fns", "lower", 0.5
+            )
+            out[f"{key}_generic_fns"] = MetricResult.single(
+                ir["generic_define_count"], "fns", "lower", 0.5
+            )
+            out[f"{key}_noreturn_fns"] = MetricResult.single(
+                ir["noreturn_define_count"], "fns", "lower", 0.5
+            )
+            out[f"{key}_ir_kb"] = MetricResult.single(
+                ir["ir_bytes"] / 1024.0, "KB", "lower", 1.0
+            )
+            out[f"{key}_ir_lines"] = MetricResult.single(
+                ir["ir_lines"], "lines", "lower", 1.0
+            )
+            out[f"{key}_binary_kb"] = MetricResult.single(
+                bin_kb, "KB", "lower", 1.0
+            )
+            out[f"{key}_wall_s"] = MetricResult.single(
+                res["wall_s"], "s", "lower", 5.0
+            )
+            if res["peak_rss_mb"] is not None:
+                out[f"{key}_rss_mb"] = MetricResult.single(
+                    res["peak_rss_mb"], "MB", "lower", 5.0
+                )
+            for fam in spec["symbols"]:
+                sc = ir["symbol_counts"].get(fam, {"total": 0})
+                out[f"{key}_{_sym_metric_suffix(fam)}_fns"] = (
+                    MetricResult.single(sc["total"], "fns", "lower", 0.5)
+                )
+        finally:
+            shutil.rmtree(target_dir, ignore_errors=True)
+
+    return out
+
+
+register(
+    BenchmarkDef(
+        id="compiler/skc-package-ir-and-size",
+        suite="compiler",
+        description=(
+            "Multi-package LLVM IR monomorphization/noreturn defines, IR size, "
+            "native/Wasm binary size, wall time, and peak RSS "
+            "(skargo, skdb native/wasm, skipruntime wasm, skc)"
+        ),
+        source_paths=[
+            "skiplang/compiler/src/*",
+            "skiplang/prelude/src/*",
+            "skiplang/skargo/src/*",
+            "skiplang/skjson/src/*",
+            "skiplang/sqlparser/src/*",
+            "sql/src/*",
+            "skipruntime-ts/skiplang/ffi/src/*",
+        ],
+        prs=[2010],
+        metrics_desc=[
+            "skargo_dev_defined_fns",
+            "skargo_rel_defined_fns",
+            "skargo_rel_binary_kb",
+            "skdb_dev_defined_fns",
+            "skdb_rel_binary_kb",
+            "skdb_wasm_binary_kb",
+            "skipruntime_wasm_binary_kb",
+            "skc_rel_defined_fns",
+            "skc_rel_binary_kb",
+        ],
+        prepare_fn=_prep_package_ir_and_size,
+        run_once_fn=_run_package_ir_and_size,
+        tags=["compiler", "size", "structural", "macro"],
         heavy=True,
         default_runs=1,
         default_warmup=0,
