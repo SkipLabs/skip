@@ -1,0 +1,103 @@
+module Typechecking_PatternReconstrainParentCycle;
+
+class TestExn() extends Exception
+
+// 1. Unannotated join of ?T and None() via if/else (SkipLabs/skip#2033).
+fun matchJoinedOptionIf<T>(flag: Bool, x: ?T): Int {
+  result = if (flag) {
+    x
+  } else {
+    None()
+  };
+  result match {
+  | None() -> 0
+  | Some(_) -> 1
+  }
+}
+
+// 2. Unannotated join of ?T and None() via try/catch (SkipLabs/skip#2033).
+fun matchJoinedOptionTry<T>(read: () -> ?T): Int {
+  result = try {
+    read()
+  } catch {
+  | TestExn() -> None()
+  | exn -> throw exn
+  };
+  result match {
+  | None() -> 0
+  | Some(_) -> 1
+  }
+}
+
+// 3. Bounded <T: Show> must retain its Show upper bound across pattern matching
+// on a promoted Tset joining ?T and None().
+fun matchJoinedBoundedOption<T: Show>(flag: Bool, x: ?T): String {
+  result = if (flag) {
+    x
+  } else {
+    None()
+  };
+  result match {
+  | Some(v) -> v.toString()
+  | None() -> "none"
+  }
+}
+
+// 4. Custom generic trait on a covariant base class with `is`.
+trait CustomTr<+T>{}
+base class CustomBase<+T> uses CustomTr<T> {
+  children =
+  | CustomEmpty{}
+  | CustomVal{v: T}
+}
+fun isJoinedCustom<T>(flag: Bool, x: CustomBase<T>): Bool {
+  r = if (flag) {
+    x
+  } else {
+    CustomEmpty{}
+  };
+  r is CustomVal _
+}
+
+// 5. GADT pattern equating two type parameters where T: U already holds must
+// neither create a T <-> U cycle nor drop U's upper bound K.
+base class K {
+  children =
+  | K1()
+  | K2()
+}
+base class Pair<+A, +B> {
+  children =
+  | Diff(a: A, b: B)
+}
+class Same<+A>(x: A) extends Pair<A, A>
+
+fun matchEquatedTparams<U: K, T: U>(p: Pair<T, U>): Int {
+  k: K = p match {
+  | Same(v) -> v
+  | Diff(_, u) -> u
+  };
+  k match {
+  | K1() -> 10
+  | K2() -> 20
+  }
+}
+
+@exptest
+fun main(): void {
+  print_string(
+    `${matchJoinedOptionIf(true, Some(1))}` +
+      `,${matchJoinedOptionIf(false, Some(1))}` +
+      `,${matchJoinedOptionTry(() -> Some(1))}` +
+      `,${matchJoinedOptionTry(() -> {
+        if (true) throw TestExn();
+        Some(1)
+      })}` +
+      `,${matchJoinedBoundedOption(true, Some(42))}` +
+      `,${matchJoinedBoundedOption(false, Some(42))}` +
+      `,${isJoinedCustom(true, CustomVal{v => 1})}` +
+      `,${matchEquatedTparams(Same(K1()))}` +
+      `,${matchEquatedTparams(Same(K2()))}`,
+  )
+}
+module end;

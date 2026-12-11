@@ -518,9 +518,12 @@ fun verify_freezable_tparam(
   subst: IMap<N.Type_>,
   bounds: TU.TparamConstraints,
   id: String,
+  visited: SSet = SSet[],
 ): void {
+  if (visited.contains(id)) return void;
+  next_visited = visited.set(id);
   for (ty in bounds.findUppers(id)) {
-    verify_freezable_type_(caller_pos, subst, bounds, ty)
+    verify_freezable_type_(caller_pos, subst, bounds, ty, next_visited)
   }
 }
 
@@ -529,10 +532,11 @@ fun verify_freezable_type_(
   subst: IMap<N.Type_>,
   bounds: TU.TparamConstraints,
   ty: N.Type_,
+  visited: SSet = SSet[],
 ): void {
   unfold_type(subst, ty).i1 match {
   | N.Tparam(_, _, id, _) ->
-    verify_freezable_tparam(caller_pos, subst, bounds, id)
+    verify_freezable_tparam(caller_pos, subst, bounds, id, visited)
   | N.Tlambda(_, _, modifiers, _)
   | N.Tfun(_, modifiers, _, _, _) ->
     freeze_modifiers(caller_pos, ty.i0, modifiers.purity)
@@ -885,9 +889,12 @@ fun verify_readonly_tparam(
   subst: IMap<N.Type_>,
   bounds: TU.TparamConstraints,
   id: String,
+  visited: SSet = SSet[],
 ): void {
+  if (visited.contains(id)) return void;
+  next_visited = visited.set(id);
   for (ty in bounds.findUppers(id)) {
-    verify_readonly_type_(caller_pos, subst, bounds, ty)
+    verify_readonly_type_(caller_pos, subst, bounds, ty, next_visited)
   }
 }
 
@@ -896,10 +903,11 @@ fun verify_readonly_type_(
   subst: IMap<N.Type_>,
   bounds: TU.TparamConstraints,
   ty: N.Type_,
+  visited: SSet = SSet[],
 ): void {
   unfold_type(subst, ty).i1 match {
   | N.Tparam(_, _, id, _) ->
-    verify_readonly_tparam(caller_pos, subst, bounds, id)
+    verify_readonly_tparam(caller_pos, subst, bounds, id, visited)
   | N.Tlambda(_, _, modifiers, _)
   | N.Tfun(_, modifiers, _, _, _) ->
     to_readonly_modifiers(caller_pos, ty.i0, modifiers.purity)
