@@ -23,18 +23,40 @@ private untracked native fun rawEnterCbreak(fd: Int): Int;
 private untracked native fun rawLeaveCbreak(fd: Int): Int;
 
 @allow_tracked_call
-@cpp_extern("SKIP_tui_set_canonical_echo")
+@cpp_extern("SKIP_tui_set_alt_screen")
 @no_alloc
-private untracked native fun rawSetCanonicalEcho(fd: Int, enabled: Int): Int;
+private untracked native fun rawSetAltScreen(fd: Int, active: Int): void;
+
+@allow_tracked_call
+@cpp_extern("SKIP_tui_write_all")
+@no_alloc
+private untracked native fun rawWriteAll(
+  fd: Int,
+  buf: Unsafe.Ptr<UInt8>,
+  len: Int,
+): Int;
+
+@allow_tracked_call
+private untracked fun writeStrAll(fd: Int, s: String): void {
+  b = s.bytes();
+  if (b.size() > 0) {
+    _ = rawWriteAll(fd, b.ptr(), b.size())
+  }
+}
 
 @allow_tracked_call
 untracked fun colorEnabled(): Bool {
-  IO.stdout().isatty() && Environ.varOpt("NO_COLOR").default("") == ""
+  IO.stdout().isatty() &&
+    Environ.varOpt("TERM").default("") != "dumb" &&
+    Environ.varOpt("NO_COLOR").default("") == "" &&
+    Environ.varOpt("CLICOLOR").default("") != "0"
 }
 
 @allow_tracked_call
 untracked fun isInteractive(): Bool {
-  IO.stdin().isatty() && IO.stdout().isatty() && colorEnabled()
+  IO.stdin().isatty() &&
+    IO.stdout().isatty() &&
+    Environ.varOpt("TERM").default("") != "dumb"
 }
 
 // Query current terminal dimensions via TIOCGWINSZ, falling back to
@@ -76,9 +98,9 @@ mutable class Screen(
     _ = Posix.watchSignal(Posix.SIGINT());
     _ = Posix.watchSignal(Posix.SIGTERM());
     _ = rawEnterCbreak(this.stdinFd);
-    out = mutable IO.File(this.stdoutFd);
+    rawSetAltScreen(this.stdoutFd, 1);
     // Enter alternate screen buffer and hide cursor.
-    _ = out.write_all("\x1b[?1049h\x1b[?25l".bytes());
+    writeStrAll(this.stdoutFd, "\x1b[?1049h\x1b[?25l");
     this.!active = true;
   }
 
@@ -91,29 +113,117 @@ mutable class Screen(
   }
 
   mutable fun draw(frameBuffer: String): void {
-    out = mutable IO.File(this.stdoutFd);
-    _ = out.write_all(frameBuffer.bytes());
+    writeStrAll(this.stdoutFd, frameBuffer);
   }
 
-  // Temporarily show the cursor and enable canonical+echo input on the bottom
-  // line to read a line from the user, then restore TUI cbreak/no-echo mode.
+  // Temporarily show the cursor on the bottom line to read a line directly
+  // from `this.stdinFd`, then restore the hidden cursor. Reads unbuffered via
+  // Posix.read so custom fds work cleanly and Ctrl-D/SIGINT never poison stdin.
   mutable fun promptLine(prompt: String): ?String {
+    if (!this.active) return None();
     sz = this.currentSize{};
-    out = mutable IO.File(this.stdoutFd);
-    _ = rawSetCanonicalEcho(this.stdinFd, 1);
-    _ = out.write_all(`\x1b[${sz.rows};1H\x1b[2K\x1b[?25h${prompt}`.bytes());
-    line = read_line();
-    _ = out.write_all("\x1b[?25l".bytes());
-    _ = rawSetCanonicalEcho(this.stdinFd, 0);
-    line
+    writeStrAll(this.stdoutFd, `\x1b[${sz.rows};1H\x1b[2K\x1b[?25h${prompt}`);
+    try {
+      chars = mutable Vector<Char>[];
+      byteBuf = Array::mfill(1, UInt8::truncate(0));
+      result: ?String = None();
+      loop {
+        if (
+          Posix.takeSignal(Posix.SIGINT()) ||
+          Posix.takeSignal(Posix.SIGTERM())
+        ) {
+          !result = None();
+          break void
+        };
+        pollfds = Array::mcreateFromItems(
+          Array[Posix.Pollfd::create(this.stdinFd)],
+        );
+        rv = Posix.poll(pollfds, 100);
+        if (
+          Posix.takeSignal(Posix.SIGINT()) ||
+          Posix.takeSignal(Posix.SIGTERM())
+        ) {
+          !result = None();
+          break void
+        };
+        if (rv == 0) continue;
+        if (!pollfds[0].pollin()) {
+          !result = if (chars.isEmpty()) None() else {
+            Some(String::fromChars(chars.toArray()))
+          };
+          break void
+        };
+        n = Posix.read(this.stdinFd, byteBuf.mbytes().mptr(), 1);
+        if (n <= 0) {
+          !result = if (chars.isEmpty()) None() else {
+            Some(String::fromChars(chars.toArray()))
+          };
+          break void
+        };
+        b = byteBuf[0].toInt();
+        if (b == 0x0D || b == 0x0A) {
+          !result = Some(String::fromChars(chars.toArray()));
+          break void
+        } else if (b == 0x03 || b == 0x1B) {
+          !result = None();
+          break void
+        } else if (b == 0x04) {
+          !result = if (chars.isEmpty()) None() else {
+            Some(String::fromChars(chars.toArray()))
+          };
+          break void
+        } else if (b == 0x7F || b == 0x08) {
+          if (!chars.isEmpty()) {
+            _ = chars.pop();
+            writeStrAll(this.stdoutFd, "\x08 \x08");
+          }
+        } else if (b == 0x15) {
+          while (!chars.isEmpty()) {
+            _ = chars.pop();
+            writeStrAll(this.stdoutFd, "\x08 \x08");
+          }
+        } else if (b >= 0x20 && b < 0x7F) {
+          ch = Char::fromCode(b);
+          chars.push(ch);
+          writeStrAll(this.stdoutFd, ch.toString());
+        } else if (b >= 0xC2 && b <= 0xF4) {
+          // Read remaining UTF-8 continuation bytes.
+          expected = if (b < 0xE0) 2 else if (b < 0xF0) 3 else 4;
+          utf = mutable Vector<UInt8>[byteBuf[0]];
+          ok = true;
+          for (_ in Range(1, expected)) {
+            m = Posix.read(this.stdinFd, byteBuf.mbytes().mptr(), 1);
+            if (m != 1) {
+              !ok = false;
+              break void
+            };
+            utf.push(byteBuf[0]);
+          };
+          if (ok) {
+            decodeUtf8Char(utf.toArray().bytes(), 0) match {
+            | Some((ch, _)) ->
+              chars.push(ch);
+              writeStrAll(this.stdoutFd, ch.toString())
+            | None() -> void
+            }
+          }
+        }
+      };
+      writeStrAll(this.stdoutFd, "\x1b[?25l");
+      result
+    } catch {
+    | exn ->
+      writeStrAll(this.stdoutFd, "\x1b[?25l");
+      throw exn
+    }
   }
 
   mutable fun restore(): void {
     if (!this.active) return void;
     this.!active = false;
-    out = mutable IO.File(this.stdoutFd);
-    // Show cursor and leave alternate screen buffer.
-    _ = out.write_all("\x1b[?25h\x1b[?1049l".bytes());
+    // Reset attributes, show cursor, and leave alternate screen buffer.
+    writeStrAll(this.stdoutFd, "\x1b[0m\x1b[?25h\x1b[?1049l");
+    rawSetAltScreen(this.stdoutFd, 0);
     _ = rawLeaveCbreak(this.stdinFd);
     _ = Posix.unwatchSignal(Posix.SIGWINCH());
     _ = Posix.unwatchSignal(Posix.SIGINT());
@@ -122,8 +232,13 @@ mutable class Screen(
 }
 
 @allow_tracked_call
-untracked fun withScreen<T>(f: (mutable Screen) -> T): T {
-  screen = Screen::enter{};
+untracked fun withScreen<T>(
+  f: untracked (mutable Screen) -> T,
+){
+  stdinFd: Int = 0,
+  stdoutFd: Int = 1,
+}: T {
+  screen = Screen::enter{stdinFd, stdoutFd};
   try {
     res = f(screen);
     screen.restore();
