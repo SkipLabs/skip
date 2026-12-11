@@ -165,13 +165,13 @@ fun topKeys(m: Map<String, Int>, minCount: Int): Array<String> {
 
 | Module | Key APIs |
 | --- | --- |
-| `FileSystem` | `readTextFile(path)`, `writeTextFile(path, s)`, `appendTextFile(path, s)`, `exists(path)`, `isDirectory(path)`, `readDirectory(path): Array<String>`, `readFilesRecursive(dir, filter?, dirFilter?): Vector<String>`, `findNearestFile(dir, filename): ?String`, `stat(path): ?FileStat`, `realpath(path): ?String`, `getLastModificationTime(path): Int`. |
+| `FileSystem` | `readTextFile`/`tryReadTextFile`, `writeTextFile`/`tryWriteTextFile`, `appendTextFile`/`tryAppendTextFile`, `exists`, `isDirectory`, `readDirectory(path): Array<String>`, `readFilesRecursive(dir, filter?, dirFilter?): Vector<String>`, `findNearestFile(dir, filename): ?String`, `stat`/`lstat`/`fstat` (`FileStat` with `mode`/`size`/`mtime`/`atime`/`ctime`/`dev`/`ino`), `mkdir`, `mkdirAll`, `rename{from, to}`, `removeFile`, `removeDir`, `removeDirAll`, `mkdtemp(prefix?)`, `realpath(path): ?String`, `getLastModificationTime(path): Int`. |
 | `Path` | `join(p1, p2, p3 = "")` (max 3 args), `resolve(p1, p2?, p3?)`, `dirname`, `basename`, `extname`, `split`, `normalize`, `isAbsolute`, `isRelative`, `relativeTo{path, base}`. |
 | `Environ` | `args(): mutable Iterator<String>`, `vars()`, `varOpt(name): ?String`, `var(name)` (throws `Environ.VarError`), `set_var`, `remove_var`, `current_exe()`, `current_dir()`, `set_current_dir`, `temp_dir()`. |
 | `System` | `System.subprocess(args, stdout?, stderr?)`, `System.popen{args, env?, clear_env?, stdout?, stderr?, cwd?}: Result<System.CompletedProcess, IO.Error>`. |
-| `IO` | `IO.stdin()`/`stdout()`/`stderr()`, `IO.File`, `IO.BufferedReader`, `IO.OpenOptions`, `IO.Error`, `IO.copy`, traits `IO.Read`/`Write`/`Seek`/`BufRead`/`IsTerminal`. |
-| `Posix` | Low-level syscalls (`open`, `close`, `read`, `write`, `pipe`, `dup2`, `execvp`, `spawnp`, `waitpid`, `poll`, `kill`, `isatty`, `mkstemp`). |
-| Other `stdlib/other/` | `Math`, `Random` (`Random.next()`, `class Random` Xoroshiro128+), `Time` (`time`, `time_ms`, `time_ns`, `sleep_ms`, `strftime`), `Base64`, `Ksuid`, `DirectedGraph`, `IndentedWriter`, `TermColor`, `Logger`. |
+| `IO` | `IO.stdin()`/`stdout()`/`stderr()`, `IO.File` (`open`/`tryOpen`), `IO.BufferedReader`, `IO.OpenOptions`, `IO.Error`, `IO.copy`, traits `IO.Read`/`Write`/`Seek`/`BufRead`/`IsTerminal`. |
+| `Posix` | Low-level syscalls (`open`/`tryOpen`, `close`, `read`, `write`, `pipe`, `dup2`, `execvp`, `spawnp`/`spawnpEx`, `Popen::create`/`Popen::spawn` with `Stdio` redirection + `detach` + portable `cwd`, `waitpid`, `poll(pollfds, timeoutMs?)`, `getpid`, `kill`/`tryKill`/`processExists`, `watchSignal`/`unwatchSignal`/`ignoreSignal`/`takeSignal`/`peekSignal`, `mkdir`/`rename`/`unlink`/`rmdir`/`mkdtemp`, `isatty`, `mkstemp`). |
+| Other `stdlib/other/` | `Math`, `Random` (`Random.next()`, `class Random` Xoroshiro128+), `Time` (`time`, `time_ms`, `time_ns`, `sleep_ms`, `strftime`, `strftimeUtc`), `Base64`, `Ksuid`, `DirectedGraph`, `IndentedWriter`, `TermColor`, `Logger`. |
 
 ### Parsing & Prelude `JSON` / `Serialization`
 
@@ -205,6 +205,7 @@ Add to `Skargo.toml` via `{ path = "../<pkg>" }`:
 | `skbigint` | `SKBigInt` | Pure-Skip arbitrary-precision `BigInt` / `UBigInt` (`fromInt`, `fromUInt64`, `fromString`, `fromStringRadix`, `toInt`, `toUInt64`, `add`, `sub`, `mul`, `div`, `mod`, `divMod`, `pow`, `gcd`). **Uses named methods (`add`/`sub`/…), not `+`/`-` operators.** |
 | `skdate` | `SKDate` | Calendar/date/time/timezone (`Date`, `Time`, `Calendar`, `TimeZone`, `SKDate.utc`, `format`, `parseFullDate`). |
 | `cli` | `Cli` | Builder CLI parser (`Cli.Command`, `Cli.Arg::string/int/bool`, `.help()`, `.runtimeArgs()`, `.parseArgs()`). |
+| `tui` | `Tui` | Full-screen terminal UI helpers (`Tui.Screen`/`withScreen`, `Tui.size`, `Tui.pollEvent`/`Key`/`Event`, `Tui.Style`/`Color`, `Tui.stripAnsi`/`sanitizeLogLine`, `Tui.displayWidth`/`fit`/`hline`/`Frame`). |
 | `toml` | `TOML` | TOML v1.0.0 decoder (`TOML.decode(s): TOML.Table`, `expect*`, `get*`/`maybeGet*`). Decoder-only. |
 | `semver` | `Semver` | SemVer 2.0 `Version` & `VersionReq` (`Version::fromString`, `VersionReq::fromString`, `matches`). Use `compare_precedence` (ignores build metadata) rather than `compare`. |
 | `cc` / `pkg-config` | `Cc` / `PkgConfig` | Build-script (`build.sk`) helpers for compiling C/C++ libraries and probing system packages. |

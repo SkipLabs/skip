@@ -15,7 +15,7 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 | `skiplang/compiler/` | `skc` compiler, `skfmt`, language suite (`tests/`, `invalid_tests/`), `bootstrap` submodule |
 | `skiplang/prelude/` | `std` library (`src/core/`, `src/stdlib/`, `src/skstore/`), C/Wasm runtime (`runtime/`), TS bindings (`ts/`) |
 | `skiplang/skargo/` | `skargo` build/test driver (`src/`, `tests/`) |
-| `skiplang/{arparser,cc,cli,pkg-config,semver,skbigint,skdate,skjson,sktest,sqlparser,toml}/` | Supporting Skiplang packages |
+| `skiplang/{arparser,cc,cli,pkg-config,semver,skbigint,skdate,skjson,sktest,sqlparser,toml,tui}/` | Supporting Skiplang packages |
 | `skiplang/tree-sitter-skip/` | Tree-sitter grammar, highlight/tag queries, and corpus tests for Skiplang |
 | `skiplang/docs/` | Agent-oriented Skiplang references: [language.md](skiplang/docs/language.md), [stdlib.md](skiplang/docs/stdlib.md), [tooling-and-ffi.md](skiplang/docs/tooling-and-ffi.md), [SKStore.md](skiplang/docs/SKStore.md), [modifiers-and-annotations.md](skiplang/docs/modifiers-and-annotations.md), [patterns.md](skiplang/docs/patterns.md), plus compiler internals |
 | `skipruntime-ts/` | `@skipruntime/*`, `@skip-adapter/*`, `@skiplabs/skip` workspaces + `skiplang/{core,ffi}/` |
