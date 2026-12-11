@@ -360,6 +360,12 @@ void*(memset)(void* b, int c, size_t len);
 #endif
 
 char* SKIP_Obstack_alloc(size_t size);
+char* SKIP_Obstack_alloc_slow(size_t size);
+#ifdef SKIP64
+extern __thread char* SKIP_obstack_head;
+extern __thread char* SKIP_obstack_end;
+void SKIP_Obstack_trim_pool(void);
+#endif
 uint32_t SKIP_String_byteSize(char* str);
 void sk_obstack_unlink_page(sk_cell_t*, sk_cell_t*, size_t);
 void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages);

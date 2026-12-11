@@ -85,6 +85,118 @@ clang -std=c2x -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
   -o "$runtime_test_dir/gc-heap-stress-opt"
 "$runtime_test_dir/gc-heap-stress-opt"
 
+for runtime_test_opt in -O0 -O2; do
+  clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
+    -ffunction-sections -fdata-sections "$gensym_gc_flag" \
+    -fsanitize=undefined -fsanitize-trap=all -pthread \
+    "$runtime_test_sources/obstack_pool_native.c" \
+    -o "$runtime_test_dir/obstack-pool-native"
+  "$runtime_test_dir/obstack-pool-native"
+done
+
+runtime_test_opt_tool=$(command -v opt || command -v opt-20 || true)
+if [ -z "$runtime_test_opt_tool" ] && [ "$(uname -s)" != Darwin ]; then
+  echo "opt not found" >&2
+  exit 1
+fi
+
+{
+  cat "$runtime_test_sources/../../preamble/preamble64.ll"
+  printf '\ndefine ptr @test_preamble_obstack_alloc(i64 %%n) {\n  %%p = call ptr @SKIP_Obstack_alloc(i64 %%n)\n  ret ptr %%p\n}\n'
+} > "$runtime_test_dir/obstack_inline_caller.ll"
+clang -O2 -S -emit-llvm -Wno-override-module \
+  "$runtime_test_dir/obstack_inline_caller.ll" \
+  -o "$runtime_test_dir/obstack_inline_caller_opt.ll"
+if awk '/^define .*@test_preamble_obstack_alloc\(/ { p = 1 } p; /^}/ { p = 0 }' \
+  "$runtime_test_dir/obstack_inline_caller_opt.ll" | grep -q '@SKIP_Obstack_alloc('; then
+  echo "error: preamble64.ll @SKIP_Obstack_alloc was not inlined at -O2" >&2
+  exit 1
+fi
+if [ -n "$runtime_test_opt_tool" ]; then
+  "$runtime_test_opt_tool" -S -passes=internalize,globaldce \
+    -internalize-public-api-list=test_preamble_obstack_alloc \
+    "$runtime_test_dir/obstack_inline_caller.ll" \
+    -o "$runtime_test_dir/obstack_inline_caller_link.ll"
+else
+  cp "$runtime_test_dir/obstack_inline_caller.ll" \
+    "$runtime_test_dir/obstack_inline_caller_link.ll"
+fi
+for runtime_test_opt in -O0 -O2; do
+  clang "$runtime_test_opt" -fPIC -ffunction-sections -fdata-sections \
+    -Wno-override-module -c \
+    "$runtime_test_dir/obstack_inline_caller_link.ll" \
+    -o "$runtime_test_dir/obstack_inline_caller.o"
+  clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
+    -ffunction-sections -fdata-sections "$gensym_gc_flag" \
+    -fsanitize=undefined -fsanitize-trap=all -pthread \
+    "$runtime_test_sources/obstack_inline_fastpath_native.c" \
+    "$runtime_test_dir/obstack_inline_caller.o" \
+    -o "$runtime_test_dir/obstack-inline-fastpath-native"
+  "$runtime_test_dir/obstack-inline-fastpath-native"
+done
+
+{
+  cat "$runtime_test_sources/../../preamble/preamble64.ll"
+  cat << 'EOF'
+
+define i1 @test_preamble_string_eq(ptr %a, ptr %b) {
+  %r = call i1 @SKIP_String_eq(ptr %a, ptr %b)
+  ret i1 %r
+}
+define i64 @test_preamble_string_hash(ptr %s) {
+  %r = call i64 @SKIP_String_hash(ptr %s)
+  ret i64 %r
+}
+define i32 @test_preamble_string_byte_size(ptr %s) {
+  %r = call i32 @SKIP_String_byteSize(ptr %s)
+  ret i32 %r
+}
+define zeroext i8 @test_preamble_string_get_byte(ptr %s, i64 %i) {
+  %r = call zeroext i8 @SKIP_String_getByte(ptr %s, i64 %i)
+  ret i8 %r
+}
+EOF
+} > "$runtime_test_dir/string_inline_caller.ll"
+clang -O2 -S -emit-llvm -Wno-override-module \
+  "$runtime_test_dir/string_inline_caller.ll" \
+  -o "$runtime_test_dir/string_inline_caller_opt.ll"
+for fn in \
+  "test_preamble_string_eq:@SKIP_String_eq(" \
+  "test_preamble_string_hash:@SKIP_String_hash(" \
+  "test_preamble_string_byte_size:@SKIP_String_byteSize(" \
+  "test_preamble_string_get_byte:@SKIP_String_getByte("; do
+  wrapper="${fn%%:*}"
+  callee="${fn#*:}"
+  if awk -v w="@${wrapper}(" '$0 ~ "^define .*" && index($0, w) > 0 { p = 1 } p; /^}/ { p = 0 }' \
+    "$runtime_test_dir/string_inline_caller_opt.ll" | grep -qF -- "$callee"; then
+    echo "error: preamble64.ll $callee was not inlined into $wrapper at -O2" >&2
+    exit 1
+  fi
+done
+if [ -n "$runtime_test_opt_tool" ]; then
+  "$runtime_test_opt_tool" -S -passes=internalize,globaldce \
+    -internalize-public-api-list=test_preamble_string_eq,test_preamble_string_hash,test_preamble_string_byte_size,test_preamble_string_get_byte \
+    "$runtime_test_dir/string_inline_caller.ll" \
+    -o "$runtime_test_dir/string_inline_caller_link.ll"
+else
+  cp "$runtime_test_dir/string_inline_caller.ll" \
+    "$runtime_test_dir/string_inline_caller_link.ll"
+fi
+for runtime_test_opt in -O0 -O2; do
+  clang "$runtime_test_opt" -fPIC -ffunction-sections -fdata-sections \
+    -Wno-override-module -c \
+    "$runtime_test_dir/string_inline_caller_link.ll" \
+    -o "$runtime_test_dir/string_inline_caller.o"
+  clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
+    -I"$runtime_test_sources/.." \
+    -ffunction-sections -fdata-sections "$gensym_gc_flag" \
+    -fsanitize=undefined -fsanitize-trap=all \
+    "$runtime_test_sources/string_fastpath_native.c" \
+    "$runtime_test_dir/string_inline_caller.o" \
+    -o "$runtime_test_dir/string-fastpath-native"
+  "$runtime_test_dir/string-fastpath-native"
+done
+
 if [ "$(uname -s)" = Darwin ]; then
   lbt_cfg_dir="$runtime_test_sources/../libbacktrace_config/darwin"
   lbt_fmt_src="$runtime_test_sources/../../libbacktrace/macho.c"
