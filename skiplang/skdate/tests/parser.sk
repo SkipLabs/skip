@@ -80,4 +80,25 @@ fun parse8(): void {
   T.expectCmp(got, Some(expected), eqEntityOpt)
 }
 
+@test
+fun parseIso8601UtcZ(): void {
+  got = SKDate.parseFullDate("2026-11-20T10:02:30Z");
+  expected = SKDate.Calendar::create(
+    SKDate.Date::create(2026, 11, 20),
+    SKDate.Time::create(10, 2, 30),
+    SKDate.utc,
+  );
+  T.expectCmp(got, Some(expected), eqEntityOpt);
+
+  gotMs = SKDate.parseFullDate("2026-11-20T10:02:30.456z");
+  expectedMs = SKDate.Calendar::create(
+    SKDate.Date::create(2026, 11, 20),
+    SKDate.Time::create(10, 2, 30, 456),
+    SKDate.utc,
+  );
+  T.expectCmp(gotMs, Some(expectedMs), eqEntityOpt);
+
+  T.expectTrue(SKDate.parseFullDate("2026-11-20T10:02:30Zx").isNone());
+}
+
 module end;
