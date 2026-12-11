@@ -540,7 +540,7 @@ fun class_def(
   });
   if (annotationsContainParam(annotations, "@cpp_export", name.i0).isSome()) {
     params1.each(cp ->
-      cp.params.each(p -> check_ffi_type(context, acc, p.type.i0, p.type))
+      cp.params.each(p -> check_ffi_type(context, p.type.i0, p.type))
     )
   };
   SkipTypedAstRename.class_def(
@@ -877,68 +877,34 @@ fun isFfiBoundary(annotations: SSet, pos: FileRange): Bool {
 
 // Reject named-field value classes at FFI boundaries: named fields are
 // flattened in compiler-internal alphabetical order rather than declaration
-// order, which makes their ABI fragile and unspecified.
+// order, which makes their ABI fragile and unspecified. Queries the memoized
+// per-class LazyDir summary in SkipNaming so unrelated method/subclass edits
+// never invalidate FFI functions.
 fun check_ffi_type(
   context: mutable SKStore.Context,
-  acc: TUtils.Acc,
   usePos: FileRange,
   ty: N.Type_,
-  seen: mutable UnorderedSet<String> = mutable UnorderedSet[],
 ): void {
   checkClass = (clsName: N.Name, targs: Array<N.Type_>) -> {
-    if (
-      clsName.i1 == "Option" ||
-      clsName.i1 == "FastOption.SentinelOption" ||
-      clsName.i1 == "FastOption.FlagOption"
-    ) {
-      if (!targs.isEmpty()) {
-        check_ffi_type(context, acc, usePos, targs[0], seen)
-      };
-      return void
-    };
-    SkipNaming.maybeGetClass(context, clsName.i1) match {
-    | None() -> void
-    | Some(cd) if (cd.value.isNone()) -> void
-    | Some(cd) ->
-      cd.params match {
-      | N.HasParams(cp) ->
-        cp.params match {
-        | Named _
-        | Mixed _ ->
-          SkipError.error(
-            usePos,
-            `FFI boundary cannot use value class '${
-              cd.name.i1
-            }' with named fields because their ABI field order is unspecified; use positional fields 'value class ${
-              cd.name.i1
-            }(...)' instead`,
-          )
-        | Positional(ps) ->
-          if (!seen.maybeInsert(cd.name.i1)) return void;
-          subst = if (cd.tparams.size() == targs.size() && !targs.isEmpty()) {
-            Some(N.make_subst(usePos, cd.tparams.map(N.tparam_ident), targs))
-          } else {
-            None()
-          };
-          for (p in ps) {
-            pty = subst match {
-            | Some(s) -> TUtils.type_subst(s, acc, p.type)
-            | None() -> p.type
-            };
-            check_ffi_type(context, acc, usePos, pty, seen)
-          };
-          _ = seen.maybeRemove(cd.name.i1)
+    SkipNaming.getFfiValueClassSummary(context, clsName.i1) match {
+    | SkipNaming.FfiOpaque() -> void
+    | SkipNaming.FfiNamed(badName) ->
+      SkipError.error(
+        usePos,
+        `FFI boundary cannot use value class '${badName}' with named fields because their ABI field order is unspecified; use positional fields 'value class ${badName}(...)' instead`,
+      )
+    | SkipNaming.FfiPositional(usedTparams) ->
+      for (idx in usedTparams) {
+        if (idx < targs.size()) {
+          check_ffi_type(context, usePos, targs[idx])
         }
-      | N.NoParams()
-      | N.NativeConstruct _ ->
-        void
       }
     }
   };
   ty.i1 match {
   | N.Tnamed(_, inner)
   | N.Tdefault(inner) ->
-    check_ffi_type(context, acc, usePos, inner, seen)
+    check_ffi_type(context, usePos, inner)
   | N.Tapply(_, clsName, targs)
   | N.Tpromoted(_, _, _, _, clsName, targs) ->
     checkClass(clsName, targs)
@@ -996,8 +962,8 @@ fun named_fun_def(
   );
   return_ty = TUtils.expand_type(context, env, acc, return_);
   if (isFfiBoundary(annotations, name.i0)) {
-    params2.each(p -> check_ffi_type(context, acc, p.type.i0, p.type));
-    check_ffi_type(context, acc, return_.i0, return_ty)
+    params2.each(p -> check_ffi_type(context, p.type.i0, p.type));
+    check_ffi_type(context, return_.i0, return_ty)
   };
   res = SkipTypedAstRename.fun_def(
     TAst.Fun_def{
@@ -1369,9 +1335,9 @@ fun method_def_(
       !SkipNaming.methodHasOverrides(context, met.source, met.name));
   return_ty = TUtils.expand_type(context, env, acc, return_);
   if (isFfiBoundary(annotations, pos)) {
-    this_type.each(_ -> check_ffi_type(context, acc, pos, implicit_param.i0));
-    params2.each(p -> check_ffi_type(context, acc, p.type.i0, p.type));
-    check_ffi_type(context, acc, return_.i0, return_ty)
+    this_type.each(_ -> check_ffi_type(context, pos, implicit_param.i0));
+    params2.each(p -> check_ffi_type(context, p.type.i0, p.type));
+    check_ffi_type(context, return_.i0, return_ty)
   };
   TAst.Method_def{
     visibility,
