@@ -3184,7 +3184,11 @@ mutable class FunEmitter(
             "@SKIP_Obstack_alloc"
           }
         } else if (this.localGC) {
-          if (l.hasRefs()) "@SKIP_gc_calloc_scan" else "@SKIP_gc_calloc_noscan"
+          if (l.hasRefs()) {
+            "@SKIP_gc_calloc_scan_inl"
+          } else {
+            "@SKIP_gc_calloc_noscan_inl"
+          }
         } else {
           "@SKIP_Obstack_calloc"
         };
