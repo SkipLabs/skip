@@ -362,6 +362,30 @@ cmd_resume() {
     log "merge-bot resumed"
 }
 
+record_history() { # $1=pr $2=outcome $3=detail [$4=duration_s]
+    [ -n "${STATE_DIR:-}" ] || return 0
+    local pr=$1 outcome=$2 detail=${3:-} dur=${4:-0} hf="$STATE_DIR/history.jsonl"
+    [[ "$pr" =~ ^[0-9]+$ ]] || return 0
+    [[ "$dur" =~ ^[0-9]+$ ]] || dur=0
+    mkdir -p "$STATE_DIR"
+    local ts dt tm
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    dt=$(date -u +%Y-%m-%d)
+    tm=$(date +%H:%M:%S)
+    jq -nc --arg ts "$ts" --arg date "$dt" --arg time "$tm" \
+        --argjson pr "$pr" --arg outcome "$outcome" --arg detail "$detail" --argjson dur_s "$dur" \
+        '{ts:$ts, date:$date, time:$time, pr:$pr, outcome:$outcome, detail:$detail, dur_s:$dur_s}' >>"$hf" 2>/dev/null || true
+    local nlines
+    nlines=$(wc -l <"$hf" 2>/dev/null | tr -d ' ' || echo 0)
+    if [ "${nlines:-0}" -gt 600 ]; then
+        if tail -n 500 "$hf" >"$hf.tmp.$$" 2>/dev/null; then
+            mv -f "$hf.tmp.$$" "$hf" 2>/dev/null || rm -f "$hf.tmp.$$"
+        else
+            rm -f "$hf.tmp.$$"
+        fi
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # jq programs (shared by scan/pick and --selftest)
 #
@@ -871,11 +895,22 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
             | perl -pe 's/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\e\][^\a\e]*(?:\a|\e\\)//g; s/^.*\r//; s/\t/  /g; s/[\x00-\x08\x0b-\x1f\x7f]//g' \
             | jq -R . | jq -s .)
     fi
+    local histj='[]' today_j='{"merged":0,"failed":0}'
+    if [ -f "$STATE_DIR/history.jsonl" ]; then
+        local today_d
+        today_d=$(date -u +%Y-%m-%d)
+        histj=$(tail -n 50 "$STATE_DIR/history.jsonl" 2>/dev/null | jq -sc 'reverse' 2>/dev/null || echo '[]')
+        today_j=$(jq -sc --arg d "$today_d" '{
+            merged: ([.[] | select(.date == $d and .outcome == "merged")] | length),
+            failed: ([.[] | select(.date == $d and .outcome != "merged")] | length)
+        }' "$STATE_DIR/history.jsonl" 2>/dev/null || echo '{"merged":0,"failed":0}')
+    fi
     local paused_j=false
     is_paused && paused_j=true
     jq -n --arg now "$now" --arg now_local "$now_local" --arg repo "$REPO" --arg alive "$alive" --argjson paused "$paused_j" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" --argjson log_age "$log_age_s" \
-        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age}'
+        --argjson history "$histj" --argjson today "$today_j" \
+        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today}'
 }
 
 cmd_board() {
@@ -986,6 +1021,7 @@ UI_LOG_FULL=0
 UI_LOG_SCROLL=0
 UI_LOG_TOTAL=0
 UI_DETAIL=0
+UI_HISTORY=0
 UI_RESIZED=0
 UI_KEY=""
 UI_STTY=""
@@ -1056,17 +1092,24 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     local act pr est bucket num mss title line plain col wname head branch dirty
     # daemon status banner + current action line (what the running bot is doing right now)
     local cur_act cur_el alive_str paused_str bot_badge="STOPPED" daemon_line
+    local t_merged t_failed today_str=""
     cur_act=$(jq -r '.current_action // ""' <<<"$d")
     cur_el=$(jq -r '.current_action_elapsed_s // ""' <<<"$d")
     alive_str=$(jq -r '.alive // ""' <<<"$d")
     paused_str=$(jq -r '.paused // false' <<<"$d")
+    t_merged=$(jq -r '.today_stats.merged // 0' <<<"$d")
+    t_failed=$(jq -r '.today_stats.failed // 0' <<<"$d")
+    if [ "${t_merged:-0}" -gt 0 ] || [ "${t_failed:-0}" -gt 0 ]; then
+        today_str="  · today: ${t_merged} merged"
+        [ "${t_failed:-0}" -gt 0 ] && today_str="${today_str}, ${t_failed} failed"
+    fi
     if [[ "$alive_str" == RUNNING* ]]; then
         if [ "$paused_str" = "true" ]; then
             bot_badge="PAUSED"
-            frame+=("│ ${C_YELLOW}${C_BOLD}$(tui_fit "⏸ DAEMON PAUSED (${alive_str#RUNNING }) — finishes current PR, press p to resume" "$cw")${C_RESET} │")
+            frame+=("│ ${C_YELLOW}${C_BOLD}$(tui_fit "⏸ DAEMON PAUSED (${alive_str#RUNNING }) — press p to resume${today_str}" "$cw")${C_RESET} │")
         else
             bot_badge="RUNNING"
-            frame+=("│ ${C_GREEN}${C_BOLD}$(tui_fit "● DAEMON $alive_str  (press s to stop · p to pause)" "$cw")${C_RESET} │")
+            frame+=("│ ${C_GREEN}${C_BOLD}$(tui_fit "● DAEMON $alive_str  (s:stop · p:pause)${today_str}" "$cw")${C_RESET} │")
         fi
         if [ -n "$cur_act" ]; then
             if [[ "$cur_el" =~ ^[0-9]+$ ]]; then
@@ -1080,6 +1123,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         if [[ "$alive_str" == *"stale lock"* ]]; then
             daemon_line="${daemon_line}  ${alive_str#not running }"
         fi
+        daemon_line="${daemon_line}${today_str}"
         frame+=("│ ${C_RED}${C_BOLD}$(tui_fit "$daemon_line" "$cw")${C_RESET} │")
     fi
     # next action line (what the scheduler will pick next)
@@ -1142,6 +1186,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    P            Process selected PR once in background (stop bot first)"
             "  Session:"
             "    L            Toggle scrollable full-screen LOG view (j/k/b/f/g/G)"
+            "    H            Toggle recent merge history view"
             "    !            Reload TUI with latest version from origin/${BASE_BRANCH}"
             "    d            Detach UI (leave bot running in background)"
             "    q            Quit UI (stops bot if started from this UI)"
@@ -1239,6 +1284,28 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                     frame+=("│ ${C_YELLOW}$(tui_fit "  Last fixer verdict: $vline" "$cw")${C_RESET} │")
                 fi
             fi
+        fi
+    elif [ "$UI_HISTORY" = "1" ]; then
+        frame+=("$(tui_hline '├' ' RECENT MERGE HISTORY (press H or Esc to close) ' '┤' "$W")")
+        local -a hrows=()
+        while IFS= read -r line; do [ -n "$line" ] && hrows+=("$line"); done < <(jq -r '(.history // [])[] | [(.date // ""), (.time // ""), (.pr|tostring), (.outcome // ""), ((.dur_s // 0)|tostring), (.detail // "")] | @tsv' <<<"$d")
+        if [ "${#hrows[@]}" -eq 0 ]; then
+            frame+=("│ $(tui_fit '  (no history recorded yet)' "$cw") │")
+        else
+            local hhdr hdt htm hpr hout hdur hdet hline hcol
+            printf -v hhdr '  %-10s  %-8s  %-6s  %-16s  %-7s  %s' "DATE" "TIME" "PR" "OUTCOME" "DUR" "DETAIL"
+            frame+=("│ ${C_DIM}$(tui_fit "$hhdr" "$cw")${C_RESET} │")
+            for line in "${hrows[@]}"; do
+                IFS=$'\t' read -r hdt htm hpr hout hdur hdet <<<"$line"
+                hcol="$C_RESET"
+                case "$hout" in
+                    merged) hcol="$C_GREEN" ;;
+                    conflict-skipped | timeout) hcol="$C_YELLOW" ;;
+                    ci-failed | failed) hcol="$C_RED" ;;
+                esac
+                printf -v hline '  %-10s  %-8s  %-6s  %-16s  %-7s  %s' "$hdt" "$htm" "#$hpr" "$hout" "$(tui_fmt_dur "$hdur")" "$hdet"
+                frame+=("│ ${hcol}$(tui_fit "$hline" "$cw")${C_RESET} │")
+            done
         fi
     else
         local -a racing_rows=()
@@ -1482,6 +1549,15 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_HELP=$((1 - UI_HELP))
             UI_LOG_FULL=0
             UI_DETAIL=0
+            UI_HISTORY=0
+            return 3
+            ;;
+        H)
+            UI_HISTORY=$((1 - UI_HISTORY))
+            UI_HELP=0
+            UI_LOG_FULL=0
+            UI_LOG_SCROLL=0
+            UI_DETAIL=0
             return 3
             ;;
         L)
@@ -1489,6 +1565,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_LOG_SCROLL=0
             UI_HELP=0
             UI_DETAIL=0
+            UI_HISTORY=0
             return 3
             ;;
         i | ENTER)
@@ -1500,6 +1577,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_HELP=0
             UI_LOG_FULL=0
             UI_LOG_SCROLL=0
+            UI_HISTORY=0
             return 3
             ;;
         ESC)
@@ -1514,6 +1592,10 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             fi
             if [ "$UI_DETAIL" = "1" ]; then
                 UI_DETAIL=0
+                return 3
+            fi
+            if [ "$UI_HISTORY" = "1" ]; then
+                UI_HISTORY=0
                 return 3
             fi
             return 3
@@ -1782,7 +1864,7 @@ cmd_ui() { # [--start] [interval]
         if [ -z "$UI_KEY" ]; then
             UI_MSG=""
             if [ -n "$UI_UPDATE_BLOB" ] && [ -z "${MERGE_BOT_NO_SELF_UPDATE:-}" ] &&
-                [ "$UI_HELP" = "0" ] && [ "$UI_LOG_FULL" = "0" ] && [ "$UI_DETAIL" = "0" ]; then
+                [ "$UI_HELP" = "0" ] && [ "$UI_LOG_FULL" = "0" ] && [ "$UI_DETAIL" = "0" ] && [ "$UI_HISTORY" = "0" ]; then
                 tui_reload_self || true
             fi
             continue
@@ -3100,11 +3182,13 @@ cmd_run() {
                 fi
                 log "PR $ipr is auto-merge + up-to-date with non-red CI running; waiting up to ${CI_TIMEOUT}s before picking another PR"
                 set_bot_action "waiting on in-flight PR #$ipr (CI running)"
+                local istart=$SECONDS
                 irc=0
                 cmd_wait "$ipr" "$CI_TIMEOUT" || irc=$?
                 log "finished waiting on in-flight PR $ipr (rc=$irc)"
                 if [ "$irc" = "0" ]; then
                     remove_queue_label "$ipr"
+                    record_history "$ipr" "merged" "in-flight" $((SECONDS - istart))
                 elif [ "$irc" = "$EXIT_TIMEOUT" ]; then
                     inflight_timed_out="${inflight_timed_out} ${ipr}:${ihead} "
                 fi
@@ -3140,6 +3224,7 @@ cmd_run() {
                     set_bot_action "merging PR #$pr (queued via '$QUEUE_LABEL')"
                     if ghw pr merge "$pr" --merge >>"$LOG_FILE" 2>&1; then
                         remove_queue_label "$pr"
+                        record_history "$pr" "merged" "label" 0
                         log "PR $pr: merged (queued via '$QUEUE_LABEL')"
                     else
                         log "PR $pr: direct merge failed (may have gone BEHIND or CI changed); will re-evaluate on next pick"
@@ -3150,12 +3235,14 @@ cmd_run() {
                 # so only wait briefly before scheduling any rebase
                 log "PR $pr is green+auto-merge+up-to-date: waiting up to ${MERGE_WAIT}s for it to merge before scheduling any rebase"
                 set_bot_action "waiting for PR #$pr to merge"
+                local wstart=$SECONDS
                 rc=0
                 cmd_wait "$pr" "$MERGE_WAIT" || rc=$?
                 case $rc in
                     0)
                         log "PR $pr merged"
                         remove_queue_label "$pr"
+                        record_history "$pr" "merged" "auto-merge" $((SECONDS - wstart))
                         ;;
                     "$EXIT_STALE") log "PR $pr went BEHIND while waiting; it becomes a rebase candidate" ;;
                     "$EXIT_CI_FAILED") log "PR $pr: CI went red while waiting; not considering it anymore" ;;
@@ -3168,6 +3255,7 @@ cmd_run() {
                         cmd_unauto "$pr" || log "PR $pr: failed to disable auto-merge after timeout"
                         rm -f "$body"
                         notify_human "merge-bot ($REPO)" "PR #$pr timed out waiting to merge (auto-merge disabled)"
+                        record_history "$pr" "timeout" "wait-merge" $((SECONDS - wstart))
                         ;;
                     *) log "PR $pr: wait rc=$rc" ;;
                 esac
@@ -3185,12 +3273,22 @@ cmd_run() {
                     fi
                 fi
                 log "picked PR $pr (green+queued but needs rebase; fastest expected CI)"
+                local pstart=$SECONDS
                 rc=0
                 cmd_process "$pr" || rc=$?
                 log "PR $pr: process rc=$rc"
-                if [ "$rc" = "0" ]; then
-                    remove_queue_label "$pr"
-                fi
+                local pdur=$((SECONDS - pstart))
+                case $rc in
+                    0)
+                        remove_queue_label "$pr"
+                        record_history "$pr" "merged" "rebase" "$pdur"
+                        ;;
+                    "$EXIT_CONFLICT") record_history "$pr" "conflict-skipped" "non-trivial" "$pdur" ;;
+                    "$EXIT_CI_FAILED") record_history "$pr" "ci-failed" "red-after-fix" "$pdur" ;;
+                    "$EXIT_TIMEOUT") record_history "$pr" "timeout" "rebase/ci" "$pdur" ;;
+                    "$EXIT_NOT_READY" | "$EXIT_AUTO_OFF") : ;;
+                    *) record_history "$pr" "failed" "rc=$rc" "$pdur" ;;
+                esac
                 ;;
         esac
     done
@@ -4083,6 +4181,18 @@ FAKENH
     check "tui_dispatch_key p: creates paused marker" "0/1" "$p_rc/$([ -f "$sba_dir/paused" ] && echo 1 || echo 0)"
     p_rc=0; tui_dispatch_key "p" || p_rc=$?
     check "tui_dispatch_key p: removes paused marker on second press" "0/0" "$p_rc/$([ -f "$sba_dir/paused" ] && echo 1 || echo 0)"
+    # record_history + H history overlay + today_stats banner
+    record_history 2116 "merged" "rebase" 185
+    record_history 2055 "ci-failed" "red-after-fix" 420
+    check "record_history: appends valid JSONL entries" "2/2116/ci-failed" \
+        "$(wc -l <"$sba_dir/history.jsonl" | tr -d ' ')/$(head -n 1 "$sba_dir/history.jsonl" | jq -r .pr)/$(tail -n 1 "$sba_dir/history.jsonl" | jq -r .outcome)"
+    local h_rc=0 td_hist_out
+    tui_dispatch_key "H" || h_rc=$?
+    td_hist_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","today_stats":{"merged":4,"failed":1},"history":[{"date":"2026-12-11","time":"11:05:00","pr":2116,"outcome":"merged","dur_s":185,"detail":"rebase"}],"decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: shows today_stats on daemon banner and H history overlay" "3/1/1/1" \
+        "$h_rc/$(grep -c 'today: 4 merged, 1 failed' <<<"$td_hist_out")/$(grep -c 'RECENT MERGE HISTORY' <<<"$td_hist_out")/$(grep -c '#2116.*merged.*3m5s' <<<"$td_hist_out")"
+    h_rc=0; tui_dispatch_key "ESC" || h_rc=$?
+    check "tui_dispatch_key ESC: closes history overlay" "0/3" "$UI_HISTORY/$h_rc"
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
