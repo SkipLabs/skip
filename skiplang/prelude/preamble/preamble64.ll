@@ -49,10 +49,15 @@ define void @SKIP_awaitableThrow(ptr, ptr) {
 
 declare noalias align 8 ptr @SKIP_Obstack_alloc(i64) allocsize(0)
 declare noalias align 8 ptr @SKIP_Obstack_calloc(i64) allocsize(0)
-declare noalias align 8 ptr @SKIP_gc_alloc_scan(i64) allocsize(0)
-declare noalias align 8 ptr @SKIP_gc_alloc_noscan(i64) allocsize(0)
-declare noalias align 8 ptr @SKIP_gc_calloc_scan(i64) allocsize(0)
-declare noalias align 8 ptr @SKIP_gc_calloc_noscan(i64) allocsize(0)
+; Do not mark GC allocators `noalias`: conservative 64-bit stack scanning
+; inspects every `alloc_bits`-recorded slot via its block base, so LLVM DSE
+; must not eliminate a caller's vtable store while keeping field stores on
+; non-escaping allocations (which could make a class slot look like a 0-length
+; array with a bogus vtable at offset 8).
+declare align 8 ptr @SKIP_gc_alloc_scan(i64) allocsize(0)
+declare align 8 ptr @SKIP_gc_alloc_noscan(i64) allocsize(0)
+declare align 8 ptr @SKIP_gc_calloc_scan(i64) allocsize(0)
+declare align 8 ptr @SKIP_gc_calloc_noscan(i64) allocsize(0)
 declare void @SKIP_gc_push_frame(ptr, i32) nounwind willreturn
 declare void @SKIP_gc_pop_frame(ptr) nounwind willreturn
 declare ptr @SKIP_gc_get_frame() nounwind willreturn
@@ -68,8 +73,8 @@ declare void @SKIP_gc_region_exit_ptrs(ptr, ptr, i32) nounwind willreturn
 declare void @SKIP_gc_region_unwind(ptr) nounwind willreturn
 declare void @SKIP_gc_write_barrier(ptr, ptr) nounwind willreturn
 declare void @SKIP_gc_write_barrier_slow(ptr, ptr) cold nounwind willreturn
-declare noalias align 8 ptr @SKIP_gc_alloc_scan_slow(i64) cold allocsize(0)
-declare noalias align 8 ptr @SKIP_gc_alloc_noscan_slow(i64) cold allocsize(0)
+declare align 8 ptr @SKIP_gc_alloc_scan_slow(i64) cold allocsize(0)
+declare align 8 ptr @SKIP_gc_alloc_noscan_slow(i64) cold allocsize(0)
 
 @sk_gc_scan_ptr = external thread_local global ptr
 @sk_gc_scan_end = external thread_local global ptr
@@ -77,7 +82,10 @@ declare noalias align 8 ptr @SKIP_gc_alloc_noscan_slow(i64) cold allocsize(0)
 @sk_gc_noscan_end = external thread_local global ptr
 @sk_gc_young_scan_blk = external thread_local global i64
 
-define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_scan_inl(i64 %size) inlinehint allocsize(0) {
+; Zero the first 16 bytes of every `alloc_bits`-recorded slot (matching
+; `sk_gc_record_alloc` in `gc_heap.c`) so stale words in recycled nursery
+; blocks never mimic an object header during conservative stack scanning.
+define linkonce_odr align 8 ptr @SKIP_gc_alloc_scan_inl(i64 %size) inlinehint allocsize(0) {
 entry:
   %ovf = icmp ugt i64 %size, -128
   br i1 %ovf, label %ovf_slow, label %align
@@ -108,6 +116,9 @@ fast:
   %old_ab = load i64, ptr %ab_ptr, align 8
   %new_ab = or i64 %old_ab, %bit
   store i64 %new_ab, ptr %ab_ptr, align 8
+  store i64 0, ptr %p, align 8
+  %p8 = getelementptr inbounds i8, ptr %p, i64 8
+  store i64 0, ptr %p8, align 8
   ret ptr %p
 slow:
   %res = tail call ptr @SKIP_gc_alloc_scan_slow(i64 %alloc_sz)
@@ -117,7 +128,7 @@ ovf_slow:
   ret ptr %ores
 }
 
-define linkonce_odr noalias align 8 ptr @SKIP_gc_alloc_noscan_inl(i64 %size) inlinehint allocsize(0) {
+define linkonce_odr align 8 ptr @SKIP_gc_alloc_noscan_inl(i64 %size) inlinehint allocsize(0) {
 entry:
   %ovf = icmp ugt i64 %size, -128
   br i1 %ovf, label %ovf_slow, label %align
@@ -148,6 +159,9 @@ fast:
   %old_ab = load i64, ptr %ab_ptr, align 8
   %new_ab = or i64 %old_ab, %bit
   store i64 %new_ab, ptr %ab_ptr, align 8
+  store i64 0, ptr %p, align 8
+  %p8 = getelementptr inbounds i8, ptr %p, i64 8
+  store i64 0, ptr %p8, align 8
   ret ptr %p
 slow:
   %res = tail call ptr @SKIP_gc_alloc_noscan_slow(i64 %alloc_sz)
@@ -176,6 +190,9 @@ set:
   %old_ab = load i64, ptr %ab_ptr, align 8
   %new_ab = or i64 %old_ab, %bit
   store i64 %new_ab, ptr %ab_ptr, align 8
+  store i64 0, ptr %p, align 8
+  %p8 = getelementptr inbounds i8, ptr %p, i64 8
+  store i64 0, ptr %p8, align 8
   ret void
 done:
   ret void
@@ -200,6 +217,9 @@ set:
   %old_ab = load i64, ptr %ab_ptr, align 8
   %new_ab = or i64 %old_ab, %bit
   store i64 %new_ab, ptr %ab_ptr, align 8
+  store i64 0, ptr %p, align 8
+  %p8 = getelementptr inbounds i8, ptr %p, i64 8
+  store i64 0, ptr %p8, align 8
   ret void
 done:
   ret void
@@ -225,19 +245,34 @@ set:
   %new_lo = or i64 %old_lo, %lo_mask
   store i64 %new_lo, ptr %ab_ptr, align 8
   %zero_bi = icmp eq i64 %bi, 0
-  br i1 %zero_bi, label %done, label %chk_hi
+  br i1 %zero_bi, label %zero_check, label %chk_hi
 chk_hi:
   %rshift = sub nuw nsw i64 64, %bi
   %hi_mask = lshr i64 %rel_mask, %rshift
   %has_hi = icmp ne i64 %hi_mask, 0
-  br i1 %has_hi, label %set_hi, label %done
+  br i1 %has_hi, label %set_hi, label %zero_check
 set_hi:
   %wi1 = add nuw nsw i64 %wi, 1
   %ab_ptr1 = getelementptr inbounds i64, ptr %ab_base, i64 %wi1
   %old_hi = load i64, ptr %ab_ptr1, align 8
   %new_hi = or i64 %old_hi, %hi_mask
   store i64 %new_hi, ptr %ab_ptr1, align 8
-  ret void
+  br label %zero_check
+zero_check:
+  %has_bits = icmp ne i64 %rel_mask, 0
+  br i1 %has_bits, label %zero_loop, label %done
+zero_loop:
+  %m = phi i64 [ %rel_mask, %zero_check ], [ %m_next, %zero_loop ]
+  %tz = call i64 @llvm.cttz.i64(i64 %m, i1 true)
+  %byte_off = shl nuw nsw i64 %tz, 3
+  %obj = getelementptr inbounds i8, ptr %base, i64 %byte_off
+  store i64 0, ptr %obj, align 8
+  %obj8 = getelementptr inbounds i8, ptr %obj, i64 8
+  store i64 0, ptr %obj8, align 8
+  %m_minus1 = add i64 %m, -1
+  %m_next = and i64 %m, %m_minus1
+  %more = icmp ne i64 %m_next, 0
+  br i1 %more, label %zero_loop, label %done
 done:
   ret void
 }
@@ -262,19 +297,34 @@ set:
   %new_lo = or i64 %old_lo, %lo_mask
   store i64 %new_lo, ptr %ab_ptr, align 8
   %zero_bi = icmp eq i64 %bi, 0
-  br i1 %zero_bi, label %done, label %chk_hi
+  br i1 %zero_bi, label %zero_check, label %chk_hi
 chk_hi:
   %rshift = sub nuw nsw i64 64, %bi
   %hi_mask = lshr i64 %rel_mask, %rshift
   %has_hi = icmp ne i64 %hi_mask, 0
-  br i1 %has_hi, label %set_hi, label %done
+  br i1 %has_hi, label %set_hi, label %zero_check
 set_hi:
   %wi1 = add nuw nsw i64 %wi, 1
   %ab_ptr1 = getelementptr inbounds i64, ptr %ab_base, i64 %wi1
   %old_hi = load i64, ptr %ab_ptr1, align 8
   %new_hi = or i64 %old_hi, %hi_mask
   store i64 %new_hi, ptr %ab_ptr1, align 8
-  ret void
+  br label %zero_check
+zero_check:
+  %has_bits = icmp ne i64 %rel_mask, 0
+  br i1 %has_bits, label %zero_loop, label %done
+zero_loop:
+  %m = phi i64 [ %rel_mask, %zero_check ], [ %m_next, %zero_loop ]
+  %tz = call i64 @llvm.cttz.i64(i64 %m, i1 true)
+  %byte_off = shl nuw nsw i64 %tz, 3
+  %obj = getelementptr inbounds i8, ptr %base, i64 %byte_off
+  store i64 0, ptr %obj, align 8
+  %obj8 = getelementptr inbounds i8, ptr %obj, i64 8
+  store i64 0, ptr %obj8, align 8
+  %m_minus1 = add i64 %m, -1
+  %m_next = and i64 %m, %m_minus1
+  %more = icmp ne i64 %m_next, 0
+  br i1 %more, label %zero_loop, label %done
 done:
   ret void
 }

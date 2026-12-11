@@ -66,6 +66,43 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
   -o "$runtime_test_dir/gc-edge-cases-native"
 "$runtime_test_dir/gc-edge-cases-native"
 
+cat "$runtime_test_sources/../../preamble/preamble64.ll" > "$runtime_test_dir/preamble64-inline-test.ll"
+cat >> "$runtime_test_dir/preamble64-inline-test.ll" <<'EOF'
+define ptr @test_gc_alloc_scan_inl(i64 %size) noinline {
+  %p = call ptr @SKIP_gc_alloc_scan_inl(i64 %size)
+  ret ptr %p
+}
+define ptr @test_gc_alloc_noscan_inl(i64 %size) noinline {
+  %p = call ptr @SKIP_gc_alloc_noscan_inl(i64 %size)
+  ret ptr %p
+}
+define void @test_gc_set_alloc_bit_scan_inl(ptr %p) noinline {
+  call void @SKIP_gc_set_alloc_bit_scan_inl(ptr %p)
+  ret void
+}
+define void @test_gc_set_alloc_bit_noscan_inl(ptr %p) noinline {
+  call void @SKIP_gc_set_alloc_bit_noscan_inl(ptr %p)
+  ret void
+}
+define void @test_gc_set_alloc_bits_mask_scan_inl(ptr %base, i64 %rel_mask) noinline {
+  call void @SKIP_gc_set_alloc_bits_mask_scan_inl(ptr %base, i64 %rel_mask)
+  ret void
+}
+define void @test_gc_set_alloc_bits_mask_noscan_inl(ptr %base, i64 %rel_mask) noinline {
+  call void @SKIP_gc_set_alloc_bits_mask_noscan_inl(ptr %base, i64 %rel_mask)
+  ret void
+}
+EOF
+clang -O2 -Wno-override-module -ffunction-sections -fdata-sections \
+  -c "$runtime_test_dir/preamble64-inline-test.ll" \
+  -o "$runtime_test_dir/preamble64-inline-test.o"
+clang -std=c2x -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  "$gensym_gc_flag" -fsanitize=undefined -fsanitize-trap=all -pthread \
+  "$runtime_test_sources/gc_inline_alloc_header.c" \
+  "$runtime_test_dir/preamble64-inline-test.o" \
+  -o "$runtime_test_dir/gc-inline-alloc-header"
+"$runtime_test_dir/gc-inline-alloc-header"
+
 for runtime_test_opt in -O0 -O2; do
   clang -std=c2x "$runtime_test_opt" -g -Wall -Wextra -Werror \
     -ffunction-sections -fdata-sections "$gensym_gc_flag" -pthread \
