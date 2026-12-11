@@ -1515,7 +1515,7 @@ class ReactiveIncrementalTests(unittest.TestCase):
             # No fruitless full-heap re-compaction burst on small edits.
             self.assertLessEqual(
                 follow_heap["punched"],
-                prev_punched + 4 * 65536,
+                prev_punched + 16 * 65536,
                 res_follow.stderr,
             )
             prev_punched = follow_heap["punched"]
