@@ -565,6 +565,7 @@ JQ_SCAN="$JQ_DEFS"'
       needsRebase: $nr,
       upToDate: ($nr | not),
       viaLabel: ((.autoMergeRequest == null) and has_queue_label($qlabel)),
+      hasQueueLabel: has_queue_label($qlabel),
       failed_checks: ($pr | failed_checks),
       expectedCiSeconds: ($pr | ci_est),
       headOwner: .headRepositoryOwner.login,
@@ -659,6 +660,7 @@ JQ_PICK="$JQ_DEFS"'
 if ([.[] | select(.upToDate)] | length) > 0 then
   ([.[] | select(.upToDate)] | sort_by((if (.viaLabel // false) then 1 else 0 end), -(.expectedCiSeconds // 0), .number) | .[0]) as $p |
   (if ($p.viaLabel // false) then {action: "wait", pr: $p.number, viaLabel: true}
+   elif ($p.hasQueueLabel // false) then {action: "wait", pr: $p.number, hasQueueLabel: true}
    else {action: "wait", pr: $p.number} end)
 elif ([.[] | select(.needsRebase)] | length) > 0 then
   ([.[] | select(.needsRebase)] | sort_by(.expectedCiSeconds, .number) | .[0]) as $p |
@@ -721,6 +723,7 @@ def wait_failed:
  elif (($fail | length) > 0 and ($push_lag == 0)) then "ci-failed"
  elif (($mbl == "CONFLICTING" or $mss == "DIRTY") and ($push_lag == 0)) then "stale"
  elif ($pend == 0 and $mss == "BEHIND" and $rlen > 0 and $head_ok and ($push_lag == 0)) then "stale"
+ elif ($pend == 0 and ($mss | IN("CLEAN", "HAS_HOOKS")) and $rlen > 0 and $head_ok and ($push_lag == 0) and has_queue_label($qlabel)) then "ready-to-merge"
  else "wait" end) as $act |
 {
   action: $act,
@@ -1501,14 +1504,14 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         d_act=$act
         d_pr=$(jq -r '.decision.pr // ""' <<<"$d")
         d_est=$(jq -r '.decision.est // ""' <<<"$d")
-        d_via=$(jq -r '(.decision.mergeViaLabel // .decision.viaLabel // false)' <<<"$d")
+        d_via=$(jq -r '(.decision.hasQueueLabel // .decision.viaLabel // false)' <<<"$d")
         # If .decision still points at the active PR (e.g. wait-inflight), unwrap .decision.next
         if [ "$d_pr" = "$act_pr" ]; then
             if [ "$d_act" = "wait-inflight" ]; then
                 d_act=$(jq -r '.decision.next.action // "idle"' <<<"$d")
                 d_pr=$(jq -r '.decision.next.pr // ""' <<<"$d")
                 d_est=$(jq -r '.decision.next.est // ""' <<<"$d")
-                d_via=$(jq -r '(.decision.next.mergeViaLabel // .decision.next.viaLabel // false)' <<<"$d")
+                d_via=$(jq -r '(.decision.next.hasQueueLabel // .decision.next.viaLabel // false)' <<<"$d")
             else
                 d_act="idle"
                 d_pr=""
@@ -1578,7 +1581,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 tui_push_wrapped "${C_YELLOW}" "  next:    REBASE #$pr (est $(tui_fmt_dur "$est"))" "$cw" "           " ;;
             wait)
                 pr=$(jq -r '.decision.pr // "?"' <<<"$d")
-                if [ "$(jq -r '(.decision.mergeViaLabel // .decision.viaLabel // false)' <<<"$d")" = "true" ]; then
+                if [ "$(jq -r '(.decision.hasQueueLabel // .decision.viaLabel // false)' <<<"$d")" = "true" ]; then
                     tui_push_wrapped "${C_GREEN}" "  next:    MERGE #$pr (green+up-to-date, queued via '$QUEUE_LABEL')" "$cw" "           "
                 else
                     tui_push_wrapped "${C_GREEN}" "  next:    WAIT — #$pr is green+up-to-date, expecting merge" "$cw" "           "
@@ -3269,6 +3272,29 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
                 jq -nc --argjson pr "$n" --arg failed "$failed" '{pr:$pr, result:"ci-failed", failed:$failed}'
                 return "$EXIT_CI_FAILED"
                 ;;
+            ready-to-merge)
+                if verify_queue_label_maintainer "$n"; then
+                    if [ -n "$head" ]; then
+                        obs_s=$((SECONDS - start_s))
+                    else
+                        obs_s=$(jq -r "$JQ_DEFS"'pipeline_wall // empty | floor' <<<"$j" 2>/dev/null || true)
+                    fi
+                    [ -n "$obs_s" ] && record_ci_duration "$n" "$obs_s"
+                    if [ "$DRY_RUN" = "1" ]; then
+                        log "DRY-RUN: would merge PR $n (up-to-date + green + '$QUEUE_LABEL')"
+                        jq -nc --argjson pr "$n" '{pr:$pr, result:"merged"}'
+                        return 0
+                    fi
+                    log "PR $n is up-to-date + green with '$QUEUE_LABEL': merging directly"
+                    set_bot_action "merging PR #$n (queued via '$QUEUE_LABEL')"
+                    if ghw pr merge "$n" --merge >>"$LOG_FILE" 2>&1; then
+                        log "PR $n: MERGED (via '$QUEUE_LABEL')"
+                        jq -nc --argjson pr "$n" '{pr:$pr, result:"merged"}'
+                        return 0
+                    fi
+                    log "PR $n: direct merge failed (may have already merged or gone stale); continuing to poll"
+                fi
+                ;;
             stale)
                 if [ "$pending" = "0" ]; then
                     if [ -n "$head" ]; then
@@ -3928,6 +3954,8 @@ cmd_run() {
         }
         action=$(jq -r .action <<<"$dec")
         via_label=$(jq -r '.viaLabel // false' <<<"$dec")
+        local has_qlabel
+        has_qlabel=$(jq -r '(.hasQueueLabel // .viaLabel // false)' <<<"$dec")
         case "$action" in
             idle)
                 log "nothing ready (no green+queued PRs); sleeping ${POLL_SECONDS}s"
@@ -3936,7 +3964,7 @@ cmd_run() {
                 ;;
             wait)
                 pr=$(jq -r .pr <<<"$dec")
-                if [ "$via_label" = "true" ]; then
+                if [ "$has_qlabel" = "true" ]; then
                     if ! verify_queue_label_maintainer "$pr"; then
                         continue
                     fi
@@ -3945,7 +3973,7 @@ cmd_run() {
                         sleep "$POLL_SECONDS"
                         continue
                     fi
-                    log "PR $pr is green+up-to-date (queued via '$QUEUE_LABEL' without auto-merge): merging"
+                    log "PR $pr is green+up-to-date with '$QUEUE_LABEL': merging directly"
                     set_bot_action "merging PR #$pr (queued via '$QUEUE_LABEL')"
                     if ghw pr merge "$pr" --merge >>"$LOG_FILE" 2>&1; then
                         remove_queue_label "$pr"
@@ -4697,10 +4725,22 @@ cmd_selftest() {
         "merged" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 0 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_merged")"
     check "wait-eval: if head was already seen and later force-pushed dirty, reports stale" \
         "stale" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_old_dirty")"
-    local w_qlabel
+    local w_qlabel w_qclean w_auto_clean
     w_qlabel='{"state":"OPEN","mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","autoMergeRequest":null,"labels":[{"name":"merge-queue"}],"headRefOid":"newsha","statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: build","state":"PENDING"}]}'
-    check "wait-eval: PR queued via merge-queue label (no autoMergeRequest) stays in wait" \
+    w_qclean='{"state":"OPEN","mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","autoMergeRequest":null,"labels":[{"name":"merge-queue"}],"headRefOid":"newsha","statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: build","state":"SUCCESS"}]}'
+    w_auto_clean='{"state":"OPEN","mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","autoMergeRequest":{"mergeMethod":"MERGE"},"labels":[],"headRefOid":"newsha","statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: build","state":"SUCCESS"}]}'
+    check "wait-eval: PR queued via merge-queue label (no autoMergeRequest) stays in wait while CI pending" \
         "wait" "$(jq -r --arg head "" --arg qlabel merge-queue --argjson head_seen 0 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_qlabel")"
+    check "wait-eval: up-to-date CLEAN green PR with merge-queue label triggers ready-to-merge after settle" \
+        "ready-to-merge/wait/wait" "$(
+            printf '%s/%s/%s' \
+                "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_qclean")" \
+                "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_qclean")" \
+                "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_auto_clean")"
+        )"
+    check "pick: up-to-date green PR with both auto-merge and merge-queue label flags hasQueueLabel for direct merge" \
+        '{"action":"wait","pr":50,"hasQueueLabel":true}' \
+        "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<'[{"number":50,"title":"both auto and label","baseRefName":"main","headRefName":"b50","author":{"login":"x"},"headRepositoryOwner":{"login":"SkipLabs"},"headRepository":{"name":"skip"},"labels":[{"name":"merge-queue"}],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","headRefOid":"h50","statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: build","state":"SUCCESS"}],"files":[]}]' | jq -c "$JQ_PICK")"
 
     check "scan-red keeps only red-CI auto-merge PRs (fixture #3)" \
         "[3]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN_RED" <<<"$fx" | jq -c '[.[].number]')"
