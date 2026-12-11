@@ -162,6 +162,7 @@ DRY_RUN=${MERGE_BOT_DRY_RUN:-0}
 SKIP_LABELS=${MERGE_BOT_SKIP_LABELS:-}
 QUEUE_LABEL=${MERGE_BOT_QUEUE_LABEL:-merge-queue}
 NOTIFY=${MERGE_BOT_NOTIFY:-0}
+DEPENDABOT_INTERVAL=${MERGE_BOT_DEPENDABOT_INTERVAL:-1800} # seconds between daemon Dependabot watch passes (0 = disabled)
 DEPENDABOT_REVIEW_MARKER='AI-generated review by Mistral Vibe'
 DEPENDABOT_REVIEW_SIGNATURE='-- AI-generated review by Mistral Vibe; model version not pinned in this session.'
 BASE_BRANCH=main
@@ -523,6 +524,8 @@ JQ_SCAN="$JQ_DEFS"'
   | ($pr | ci_state) as $cs
   | select($cs == "green")
   | ($pr | needs_rebase) as $nr
+  # Never hand-rebase / force-push Dependabot branches; @dependabot rebase handles them.
+  | select((($pr | is_dependabot) and $nr) | not)
   | {
       number, title,
       branch: .headRefName,
@@ -3304,6 +3307,7 @@ cmd_run() {
             done
             log "merge-bot resuming after pause"
         fi
+        maybe_run_dependabot_watch || true
         set_bot_action "checking queue"
         # Before picking another PR, wait if any up-to-date auto-merge PR
         # already has non-red CI running (e.g. someone else merging something).
@@ -3775,6 +3779,22 @@ cmd_dependabot() { # [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <p
             die "dependabot: unknown subcommand '$sub' (expected: scan|new|retry|review|auto-merge|nudge|run)"
             ;;
     esac
+}
+
+maybe_run_dependabot_watch() { # throttled periodic Dependabot pass inside cmd_run
+    [ "${DEPENDABOT_INTERVAL:-0}" -gt 0 ] || return 0
+    local stamp_file="$STATE_DIR/dependabot-last-check" now_s last_s=0
+    now_s=$(date +%s)
+    if [ -f "$stamp_file" ]; then
+        last_s=$(cat "$stamp_file" 2>/dev/null || echo 0)
+        [[ "$last_s" =~ ^[0-9]+$ ]] || last_s=0
+    fi
+    if [ $((now_s - last_s)) -lt "$DEPENDABOT_INTERVAL" ]; then
+        return 0
+    fi
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$now_s" >"$stamp_file" 2>/dev/null || true
+    cmd_dependabot run || log "dependabot: periodic watch pass failed (will retry next interval)"
 }
 
 # ---------------------------------------------------------------------------
@@ -4632,6 +4652,21 @@ FAKENH
     dependabot_mark_nudged 82 "bbb222"
     check "dependabot_already_nudged: dedupes same pr:head_oid and allows new head" "0/1" \
         "$(dependabot_already_nudged 82 bbb222 && echo 0 || echo 1)/$(dependabot_already_nudged 82 bbb333 && echo 0 || echo 1)"
+    local fx_depscan
+    fx_depscan='[
+      {"number": 91, "title": "dep behind", "baseRefName": "main", "headRefName": "dep/1", "body": "",
+       "author": {"login": "app/dependabot"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [], "isDraft": false, "autoMergeRequest": {"mergeMethod": "REBASE"}, "maintainerCanModify": true,
+       "mergeStateStatus": "BEHIND", "mergeable": "MERGEABLE", "headRefOid": "d91",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}], "files": []},
+      {"number": 92, "title": "dep clean", "baseRefName": "main", "headRefName": "dep/2", "body": "",
+       "author": {"login": "app/dependabot"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [], "isDraft": false, "autoMergeRequest": {"mergeMethod": "REBASE"}, "maintainerCanModify": true,
+       "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "headRefOid": "d92",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}], "files": []}
+    ]'
+    check "JQ_SCAN: never hand-rebases behind Dependabot PRs (#91 skipped, clean #92 kept)" "[92]" \
+        "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$fx_depscan" | jq -c '[.[].number]')"
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
@@ -4664,6 +4699,7 @@ main() {
             --push-settle) PUSH_SETTLE_SECONDS=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
             --agent-cmd) AGENT_CMD=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
             --skip-labels) SKIP_LABELS=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --dependabot-interval) DEPENDABOT_INTERVAL=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
             --selftest) cmd_selftest; return $? ;;
             -h | --help) usage; return 0 ;;
             *) break ;;
