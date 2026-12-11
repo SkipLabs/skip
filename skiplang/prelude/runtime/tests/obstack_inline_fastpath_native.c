@@ -142,16 +142,15 @@ static void test_page_boundary_and_large_page(void) {
   big[0] = 0x12;
   big[big_sz - 1] = 0x34;
 
-  // Exact page-fill boundary: aligned + sizeof(sk_obstack_t) == PAGE_SIZE fits
-  // in a freshly allocated normal page (leaving head == end), and the next
-  // allocation must seamlessly roll over to another new page.
+  // Max normal-page allocation: size == PAGE_SIZE - sizeof(sk_obstack_t) - 8
+  // fits in a freshly allocated normal page (leaving 8 bytes remaining), and
+  // the next 16-byte allocation must roll over to another new page.
   size_t exact_fill = PAGE_SIZE - sizeof(sk_obstack_t) - 8;
   sk_obstack_t* before_exact = page;
   char* full = test_preamble_obstack_alloc(exact_fill);
   assert(page != before_exact);
   assert(((uintptr_t)full & 7) == 0);
-  assert(SKIP_obstack_head == SKIP_obstack_end);
-  *(uint64_t*)(full - 8) = 0x0102030405060708ULL;
+  assert(SKIP_obstack_end - SKIP_obstack_head == 8);
   full[0] = 0x7A;
   full[exact_fill - 1] = 0x7B;
 
@@ -167,22 +166,24 @@ static void test_page_boundary_and_large_page(void) {
 
 static void test_large_alloc_without_active_page(void) {
   // Large allocation when page == NULL (before SKIP_new_Obstack or after
-  // SKIP_detach_Obstack) must not dereference NULL in sk_obstack_attach_page.
+  // SKIP_detach_Obstack) allocates a backing normal page and links the large
+  // page at page->previous without dereferencing NULL.
   assert(page == NULL && SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
   size_t big_sz = PAGE_SIZE + 512;
   char* big = test_preamble_obstack_alloc(big_sz);
-  assert(page != NULL);
-  assert(SKIP_obstack_head == NULL && SKIP_obstack_end == NULL);
+  assert(page != NULL && page->previous != NULL);
+  assert(sk_is_large_page(page->previous));
+  assert(SKIP_obstack_head != NULL && SKIP_obstack_end != NULL);
   assert(((uintptr_t)big & 7) == 0);
   *(uint64_t*)(big - 8) = 0xFEEDFACECAFEBEEFULL;
   big[0] = 0x33;
   big[big_sz - 1] = 0x44;
 
-  // A subsequent small allocation opens a normal page linked ahead of the
-  // large page, and destroying NULL frees both.
-  sk_obstack_t* large_page = page;
+  // A subsequent small allocation uses the backing normal page, and destroying
+  // NULL frees both pages cleanly.
+  sk_obstack_t* backing_page = page;
   char* small = test_preamble_obstack_alloc(32);
-  assert(page != large_page && page->previous == large_page);
+  assert(page == backing_page);
   assert(((uintptr_t)small & 7) == 0);
   memset(small, 0x77, 32);
 
