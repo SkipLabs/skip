@@ -343,13 +343,14 @@ class ObjectFile(
   notes: Array<String> = Array[],
 ) extends SKStore.File
 
-// The text and object of a unit, as the compiling worker needs them.
+// Inputs needed by a compiling worker to assemble, write, and compile one
+// unit's `.ll` without materializing all unit texts in memory during prepare.
 class ObjectJobFile(
-  text: String,
+  unitName: String,
+  chunks: Array<T.Chunk>,
+  link: LinkConfigFile,
   base: String,
-  compileArgs: Array<String>,
   revision: Int,
-  stamp: String,
   notes: Array<String> = Array[],
 ) extends SKStore.File
 
@@ -567,16 +568,16 @@ fun writeInputs(
   }
 }
 
-// Operation: assembles the module text and emission notes of one unit from its
-// kept chunks.
-fun assembleUnitText(
+// Collects the sorted kept chunks and emission notes of one unit from `byUnit`
+// (and `keptConstInits` for the support unit `""`).
+private fun collectUnitChunks(
   context: mutable SKStore.Context,
   key: SKStore.SID,
   items: readonly Sequence<UnitKeptItem>,
   link: LinkConfigFile,
   byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
   keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
-): (String, Array<String>) {
+): (Array<T.Chunk>, Array<String>) {
   keptSymbols = mutable UnorderedSet<String>[];
   for (item in items) {
     for (s in item.defines) keptSymbols.insert(s)
@@ -628,35 +629,64 @@ fun assembleUnitText(
     );
     chunks0.concat(Array[initChunk])
   };
-  isClassBucket = key.value.startsWith(kClassesUnitPrefix);
+  (chunks, notes)
+}
+
+private fun assembleUnitFromChunks(
+  unitName: String,
+  chunks: Array<T.Chunk>,
+  link: LinkConfigFile,
+): String {
+  isClassBucket = unitName.startsWith(kClassesUnitPrefix);
   unitPre = if (isClassBucket) {
     classUnitPreamble(link.preamble)
   } else {
     unitPreamble(link.preamble)
   };
-  text = assembleUnit(
+  assembleUnit(
     unitPre,
     if (isClassBucket) UnorderedSet[] else preambleSymbols(link.preamble),
     link.debugInfo,
     link.cwd,
-    if (key.value == "" || isClassBucket) {
+    if (unitName == "" || isClassBucket) {
       link.mainFile
     } else {
-      key.value
+      unitName
     },
     chunks,
     "",
     !isClassBucket,
     link.isWasm,
     link.localGC,
+  )
+}
+
+// Operation: assembles the module text and emission notes of one unit from its
+// kept chunks.
+fun assembleUnitText(
+  context: mutable SKStore.Context,
+  key: SKStore.SID,
+  items: readonly Sequence<UnitKeptItem>,
+  link: LinkConfigFile,
+  byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
+  keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+): (String, Array<String>) {
+  (chunks, notes) = collectUnitChunks(
+    context,
+    key,
+    items,
+    link,
+    byUnit,
+    keptConstInits,
   );
+  text = assembleUnitFromChunks(key.value, chunks, link);
   (text, notes)
 }
 
 // Operation: persists the module text of one unit only when `--emit=llvm-ir`
-// requests it (`!link.compileObjects`). Normal object builds assemble the text
-// transiently inside `objects`'s prepare callback so hundreds of MB of `.ll`
-// strings are never persisted in `state.db.blobs`.
+// requests it (`!link.compileObjects`). Normal object builds assemble each
+// unit's text on demand inside the `objects` worker threads so `.ll` strings
+// are neither persisted in `state.db.blobs` nor retained together in memory.
 fun computeUnitText(
   context: mutable SKStore.Context,
   writer: mutable SKStore.TWriter<SKStore.SID, UnitTextFile>,
@@ -679,22 +709,32 @@ fun computeUnitText(
   writer.set(key, UnitTextFile(text, notes))
 }
 
-// Worker: writes the text of a unit when it changed, compiles it, and
-// records the object. Runs on a parallelMap thread: no context.
+// Assembles one unit's `.ll`, writes it to disk when changed, and returns its
+// content+flags stamp. Marked `@gc` so the module text and temporary assembly
+// buffers are reclaimed by the region before `clang++` runs.
+@gc
+private fun writeUnitLlAndStamp(job: ObjectJobFile, ll: String): String {
+  text = assembleUnitFromChunks(job.unitName, job.chunks, job.link);
+  if (!FileSystem.exists(ll) || FileSystem.readTextFile(ll) != text) {
+    FileSystem.writeTextFile(ll, text)
+  };
+  unitStamp(text, job.link.compileArgs)
+}
+
+// Worker: assembles and writes the text of a unit when it changed, compiles
+// it, and records the object. Runs on a parallelMap thread: no context.
 @gc
 fun compileUnit(job: ObjectJobFile): ObjectFile {
   ll = job.base + ".ll";
   object = job.base + ".o";
   stampPath = objectStampPath(object);
-  if (!FileSystem.exists(ll) || FileSystem.readTextFile(ll) != job.text) {
-    FileSystem.writeTextFile(ll, job.text)
-  };
+  stamp = writeUnitLlAndStamp(job, ll);
   // Invalidate any previous stamp before overwriting `object` so a failed or
   // interrupted build never leaves a matching stamp alongside a different `.o`.
   if (FileSystem.exists(stampPath)) {
     FileSystem.writeTextFile(stampPath, "")
   };
-  args = job.compileArgs.concat(Array["-o", object, ll]);
+  args = job.link.compileArgs.concat(Array["-o", object, ll]);
   output = mutable Vector<String>[];
   p = System.subprocess(
     args,
@@ -708,8 +748,8 @@ fun compileUnit(job: ObjectJobFile): ObjectFile {
         .join("")}`,
     }
   };
-  FileSystem.writeTextFile(stampPath, job.stamp);
-  ObjectFile(object, job.revision, job.stamp, job.notes)
+  FileSystem.writeTextFile(stampPath, stamp);
+  ObjectFile(object, job.revision, stamp, job.notes)
 }
 
 fun linksOf(
@@ -914,8 +954,10 @@ fun graph(
       )
     ,
   );
-  // Compiles the units in parallel directly from `keptByUnit`, assembling each
-  // unit's `.ll` text transiently in `prepare` so it is never persisted.
+  // Compiles the units in parallel directly from `keptByUnit`. `prepare`
+  // collects only the chunk references and reads needed for incremental
+  // dependency tracking; each worker assembles and writes its `.ll` on demand
+  // so the full set of unit IR texts is never materialized in memory at once.
   jobs: SKStore.EHandle<SKStore.SID, SKStore.File> = SKStore.EHandle(
     SKStore.SID::keyType,
     (f: SKStore.File) ~> f,
@@ -942,7 +984,7 @@ fun graph(
         run(Array["mkdir", "-p", link.objectsDir], false)
       };
       items = values.map(UnitKeptItem::type);
-      (text, notes) = assembleUnitText(
+      (chunks, notes) = collectUnitChunks(
         context,
         key,
         items,
@@ -952,11 +994,11 @@ fun graph(
       );
       Array[
         ObjectJobFile(
-          text,
+          key.value,
+          chunks,
+          link,
           link.objectsDir + "/" + unitFileName(key.value),
-          link.compileArgs,
           context.timeStamp().value,
-          unitStamp(text, link.compileArgs),
           notes,
         ),
       ]
