@@ -232,7 +232,7 @@ static char* SKIP_copy_obj_internal(sk_stack_t* st, sk_stack3_t* st3, char* obj,
     *inflight_root = result;
   }
 
-  if ((ty->m_refsHintMask & 1) != 0) {
+  if ((ty->m_refsHintMask & 1) != 0 && len > 0) {
     size_t step = (size_t)ty->m_userByteSize;
     size_t words = step / sizeof(void*);
     const SkipInt* ref_mask = ty->m_refMask;
@@ -323,11 +323,10 @@ static char* SKIP_copy_string(char* obj, sk_cell_t* large_page) {
 typedef struct {
   uint64_t start;
   uint64_t end;
-  size_t idx;
 } sk_copy_page_cache_t;
 
 void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
-  if (obj == NULL || nbr_pages == 0) {
+  if (obj == NULL || nbr_pages == 0 || pages == NULL) {
     return obj;
   }
 
@@ -399,11 +398,16 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
   sk_copy_stack3_push(st, &obj, &gc_frame.body.roots[0], NULL);
   sk_cell_t* large_page = NULL;
 
+  // 4-slot recent-page cache to cut `sk_get_obstack_idx` binary searches
+  // when traversing objects spread across several obstack pages. Under
+  // `!gc_enabled`, adopted large pages are never inserted into the cache so
+  // subsequent references miss straight to `sk_get_obstack_idx` (whose range
+  // has been collapsed) and cache hits never need `sk_is_large_page`.
   sk_copy_page_cache_t pcache[4] = {
-      {0, 0, (size_t)-1},
-      {0, 0, (size_t)-1},
-      {0, 0, (size_t)-1},
-      {0, 0, (size_t)-1},
+      {0, 0},
+      {0, 0},
+      {0, 0},
+      {0, 0},
   };
   unsigned int pcache_next = 0;
 
@@ -413,40 +417,27 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages) {
     void** slot = (void**)delayed.value2;
     void* owner = delayed.value3;
 
+    large_page = NULL;
     uint64_t addr = (uint64_t)(uintptr_t)toCopy;
-    size_t obstack_idx = (size_t)-1;
-    for (unsigned int ci = 0; ci < 4; ci++) {
-      if (addr >= pcache[ci].start && addr < pcache[ci].end) {
-        obstack_idx = pcache[ci].idx;
-        break;
-      }
-    }
-    if (obstack_idx == (size_t)-1) {
-      obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
+    if (!((addr >= pcache[0].start && addr < pcache[0].end) ||
+          (addr >= pcache[1].start && addr < pcache[1].end) ||
+          (addr >= pcache[2].start && addr < pcache[2].end) ||
+          (addr >= pcache[3].start && addr < pcache[3].end))) {
+      size_t obstack_idx = sk_get_obstack_idx(toCopy, pages, nbr_pages);
       if (obstack_idx >= nbr_pages) {
         continue;
       }
-      pcache[pcache_next].start = (uint64_t)(uintptr_t)pages[obstack_idx].key;
-      pcache[pcache_next].end = pages[obstack_idx].value;
-      pcache[pcache_next].idx = obstack_idx;
-      pcache_next = (pcache_next + 1) & 3;
-    }
-
-    large_page = NULL;
-
-    // Under --local-gc the target thread uses the Immix GC heap rather than an
-    // obstack page list (its obstack `page` is NULL), so worker large pages
-    // must be copied into the GC heap rather than attached directly.
-    if (!gc_enabled && sk_is_large_page(pages[obstack_idx].key)) {
-      large_page = &pages[obstack_idx];
-      sk_obstack_unlink_page(large_page, pages, nbr_pages);
-      pages[obstack_idx].value = (uint64_t)pages[obstack_idx].key;
-      for (unsigned int ci = 0; ci < 4; ci++) {
-        if (pcache[ci].idx == obstack_idx) {
-          pcache[ci].start = 0;
-          pcache[ci].end = 0;
-          pcache[ci].idx = (size_t)-1;
-        }
+      // Under --local-gc the target thread uses the Immix GC heap rather than
+      // an obstack page list (its obstack `page` is NULL), so worker large
+      // pages must be copied into the GC heap rather than attached directly.
+      if (!gc_enabled && sk_is_large_page(pages[obstack_idx].key)) {
+        large_page = &pages[obstack_idx];
+        sk_obstack_unlink_page(large_page, pages, nbr_pages);
+        pages[obstack_idx].value = (uint64_t)pages[obstack_idx].key;
+      } else {
+        pcache[pcache_next].start = (uint64_t)(uintptr_t)pages[obstack_idx].key;
+        pcache[pcache_next].end = pages[obstack_idx].value;
+        pcache_next = (pcache_next + 1) & 3;
       }
     }
 
