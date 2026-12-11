@@ -41,15 +41,14 @@ private fun makeRuntimeError(msg: String): RuntimeError {
 
 @no_inline
 @cpp_export("SKIP_throwRuntimeError")
-private fun throwRuntimeError(msg: String): void {
+private fun throwRuntimeError(msg: String): never {
   throw RuntimeError(msg);
 }
 
-// Provide a version of throwOutOfBounds() for use by C++ (can't @cpp_export
-// Exception's throwOutOfBounds() because it returns `_`)
+// Provide a C++-exported wrapper for throwOutOfBounds().
 @no_inline
 @cpp_export("SKIP_throwOutOfBounds")
-private fun throwOutOfBounds(): void {
+private fun throwOutOfBounds(): never {
   .throwOutOfBounds();
 }
 
@@ -64,7 +63,7 @@ private fun createIntVector(size: Int): mutable Array<Int> {
 }
 
 @cpp_export("SKIP_throwInvariantViolation")
-private fun throwInvariantViolation(msg: String): void {
+private fun throwInvariantViolation(msg: String): never {
   invariant_violation(msg);
 }
 

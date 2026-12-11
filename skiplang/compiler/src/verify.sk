@@ -803,7 +803,7 @@ mutable private class Verifier(
     }
   }
 
-  private readonly fun die(msg: String): _ {
+  private readonly fun die(msg: String): never {
     errorMsg =
       "Encountered fatal error: " +
       msg +
@@ -848,7 +848,7 @@ private class VerificationFailure(
   fun report(
     positions: SourcePositions.Table,
     diagnosticEnv: ?GlobalEnv = None(),
-  ): _ {
+  ): never {
     print_error("" + this.pos + ": Internal error: " + this.message);
     print_error("Function causing the error:\n");
     this.f.dump(

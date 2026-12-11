@@ -292,12 +292,12 @@ mutable class Parser(tokens: mutable Tokenizer) {
 
   // Errors
 
-  private mutable fun errorUnexpectedToken<T>(reason: String): T {
+  private mutable fun errorUnexpectedToken(reason: String): never {
     tok = this.peek_token_with_pos();
     throw UnexpectedTokenError(tok.token, reason, tok.position)
   }
 
-  private mutable fun errorNotImplemented<T>(): T {
+  private mutable fun errorNotImplemented(): never {
     throw NotImplementedError(this.current_pos())
   }
 }

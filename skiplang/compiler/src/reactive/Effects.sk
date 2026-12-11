@@ -2,9 +2,9 @@
  * Whether each function may return and may throw (src/optimize.sk's
  * `returns` and `canThrow`, src/ipa.sk), and their use on the bodies.
  *
- * - natives: they return unless marked @no_return, and throw unless marked
- *   @no_throw; intrinsics return and do not throw; generators and async
- *   functions are assumed to do both;
+ * - natives: they return unless their return type is uninhabited (such as
+ *   `never`), and throw unless marked @no_throw; intrinsics return and do not
+ *   throw; generators and async functions are assumed to do both;
  * - bodies: computed, as in the existing optimizer. A function returns when
  *   a `return` is reachable from its entry, and throws when a reachable
  *   `throw`, constant initialization, or call (not an invoke) of a
@@ -152,12 +152,7 @@ fun summarize(f: IR.Function): Summary {
   if (f.kind == IR.KNative() || f.blocks.isEmpty()) {
     return Summary(
       id,
-      Some(
-        Effect(
-          f.returnTypeCanInstantiate && !hasAnnotation("@no_return"),
-          !hasAnnotation("@no_throw"),
-        ),
-      ),
+      Some(Effect(f.returnTypeCanInstantiate, !hasAnnotation("@no_throw"))),
       Array[],
     )
   };

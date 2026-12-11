@@ -852,7 +852,7 @@ class LocalMutableConstraint(
 
   private fun error_local_mutable_contstraint(
     mutability: N.EffectiveNotFrozen,
-  ): void {
+  ): never {
     this.level match {
     | LPureLambda(pos_closure, _) ->
       local_msg = (this.fr, check_mutable_local_msg);
@@ -1817,7 +1817,7 @@ fun suggested_join_fix(
   }
 }
 
-fun types_error<T>(
+fun types_error(
   context: mutable SKStore.Context,
   next_id: () -> Int,
   solving_constraints: Bool,
@@ -1826,7 +1826,7 @@ fun types_error<T>(
   pos: FileRange,
   msg: String,
   x: Types.Exception,
-): T {
+): never {
   x match {
   // A mutable was found in a place where an immutable type was expected
   | Types.Join((ty @ (mpos, _)), tf @ (fpos, N.Tfrozen _))

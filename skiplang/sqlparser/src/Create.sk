@@ -7,9 +7,9 @@ extension class Parser {
     if (this.parse_keyword(TTemp()) || this.parse_keyword(TTemporary())) {
       this.expect_one_of_keywords(
         Map[
-          TTable() => this.errorNotImplemented,
-          TIndex() => this.errorNotImplemented,
-          TView() => this.errorNotImplemented,
+          TTable() => () -> this.errorNotImplemented(),
+          TIndex() => () -> this.errorNotImplemented(),
+          TView() => () -> this.errorNotImplemented(),
         ],
       )
     } else if (this.parse_keyword(TReactive())) {
@@ -266,11 +266,11 @@ extension class Parser {
         TDefault() => this.parseColumnConstraintDefault,
         TNot() => this.parseColumnConstraintNotNull,
         TConstraint() => this.parseColumnConstraintNamedConstraint,
-        TCheck() => this.errorNotImplemented,
-        TCollate() => this.errorNotImplemented,
-        TGenerated() => this.errorNotImplemented,
-        TReferences() => this.errorNotImplemented,
-        TAs() => this.errorNotImplemented,
+        TCheck() => () -> this.errorNotImplemented(),
+        TCollate() => () -> this.errorNotImplemented(),
+        TGenerated() => () -> this.errorNotImplemented(),
+        TReferences() => () -> this.errorNotImplemented(),
+        TAs() => () -> this.errorNotImplemented(),
       ],
     );
   }
