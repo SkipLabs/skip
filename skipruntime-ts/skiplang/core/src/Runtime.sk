@@ -77,6 +77,10 @@ fun initCtx(): SKStore.Context {
 
 class Input(name: String, values: Array<(SKJSON.CJSON, Array<SKJSON.CJSON>)>)
 
+fun resourceFeedName(resourceId: String): SKStore.DirName {
+  SKStore.DirName::create(`/sk_prv/feeds/${xxHash(resourceId)}/`)
+}
+
 fun buildResourcesGraph(
   context: mutable SKStore.Context,
   definitionHdl: SKStore.EHandle<SKStore.UnitID, ServiceDefinition>,
@@ -139,6 +143,12 @@ fun buildResourcesGraph(
         resource = service.buildResource(key.name, key.params);
         collections = servicesHdl.get(context, SKStore.SID(runId)).value;
         collection = resource.instantiate(collections);
+        SKStore.FeedDir::bind(
+          context,
+          resourceFeedName(resourceId),
+          collection.dirName,
+          1000,
+        );
         writer.set(key, ResourceInfo(resourceId, collection, runId));
         popContext()
       } catch {
@@ -352,11 +362,7 @@ fun closeReactiveSessions(
   // TODO check global lock
   sessions.each(session -> {
     context.getSession(session).each(sub -> {
-      close = sub.cmd match {
-      | SKStore.NWatch{close} -> close
-      | _ -> invariant_violation("Not manage session kind")
-      };
-      close();
+      sub.cmd.close();
       context.unsubscribe(session);
     })
   })
@@ -971,13 +977,13 @@ fun subscribe(
       | _ -> 0
       },
     );
+    feedName = resourceFeedName(info.name);
+    SKStore.FeedDir::bind(context, feedName, info.collection.dirName, 1000);
     notifier.subscribed();
     context.subscribe(
       identifier,
-      SKStore.TNWatch<SKStore.Key, SKStore.File>{
-        dirNameGetter => ctx ~> {
-          resourcesCollectionsHdl.unsafeGet(ctx, definition).collection.dirName
-        },
+      SKStore.NFeedWatch{
+        feedName,
         from,
         fn => (values, tick, update) ~> {
           notifier.notify(
@@ -991,7 +997,7 @@ fun subscribe(
             update,
           )
         },
-        close => notifier.close,
+        onClose => notifier.close,
       },
       None(),
       Some(from),
@@ -1012,11 +1018,7 @@ fun unsubscribe(
   update: Bool = true,
 ): void {
   context.getSession(session).each(sub -> {
-    close = sub.cmd match {
-    | SKStore.NWatch{close} -> close
-    | _ -> invariant_violation("Not manage session kind")
-    };
-    close();
+    sub.cmd.close();
     context.unsubscribe(session);
     closeReactiveResource(context, session, update);
   });
@@ -1145,18 +1147,33 @@ fun checkGarbage(context: mutable SKStore.Context): void {
   );
   time = Time.time_ms();
   destroyed = mutable Vector[];
+  destroyedDefs = mutable Vector<ResourceDef>[];
   garbageHdl.items(context).each(kf -> {
     kf.i1.next().each(f -> {
       suppressed = f.value;
       if (time - suppressed > kGarbageMillis) {
         key = kf.i0;
         destroyed.push(key);
+        resourceHdl.maybeGet(context, key).each(def -> destroyedDefs.push(def));
         resourceHdl.writeArray(context, key, Array[]);
       }
     })
   });
   destroyed.each(key -> garbageHdl.writeArray(context, key, Array[]));
-  if (!destroyed.isEmpty()) context.update();
+  if (!destroyed.isEmpty()) {
+    context.update();
+    resourcesCollectionsHdl = SKStore.EHandle(
+      ResourceDef::keyType,
+      ResourceInfo::type,
+      kResourceCollectionsDir,
+    );
+    for (def in destroyedDefs) {
+      if (resourcesCollectionsHdl.maybeGet(context, def).isNone()) {
+        resourceId = toResourceId(def.name, def.params);
+        SKStore.FeedDir::unbind(context, resourceFeedName(resourceId))
+      }
+    }
+  };
 }
 
 fun updateContext(context: mutable SKStore.Context): void {

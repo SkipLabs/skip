@@ -52,7 +52,8 @@ Always use typed `Handle` subclasses rather than untyped `Dir`:
 
 | Handle | Construction | Purpose |
 | --- | --- | --- |
-| `EHandle<K, V>` | `ctx.mkdir(...)`, `ctx.mkdirMulti(...)`, `.map(...)`, `.mapReduce(...)`, `.parallelMap(...)`, `.filter(...)`, `EHandle::multiMap(...)` | Materialized eager directory. Supports push pipelines, subscriptions, `getChangesAfter`, `getArrayFilter`, `pre`. |
+| `EHandle<K, V>` | `ctx.mkdir(...)`, `ctx.mkdirMulti(...)`, `.map(...)`, `.mapReduce(...)`, `.parallelMap(...)`, `.filter(...)`, `EHandle::multiMap(...)` | Materialized eager directory. Supports push pipelines, `getArrayFilter`, and `FeedHandle` observation. |
+| `FeedHandle<K, V>` | `FeedHandle::create(ctx, feedName, target)` | Versioned observation port & bounded delta journal over an `EagerDir` (`changesAfter` -> `FeedDelta` / `FeedReset`, `rebind`, durable `watermarks`, `FeedDispatcher`). |
 | `LHandle<K, +V>` | `SKStore.LHandle::create(K::keyType, V::type, ctx, dirName, (ctx, self, key) ~> Array<V>, collect = true)` | Pull-based demand cache with automatic invalidation. Supports recursion via `self`. Auto-evicts keys unread for >10 ticks (`lazyCapacity = 10`) unless `collect => false`. |
 | `MHandle<K, +V>` | `SKStore.MHandle::create(K::keyType, V::type, ctx, dirName, (ctx, self, key) ~> Array<V>, collect = true)` | Memoizing lazy cache (`compareOnUpdate => true`). Lazy on first read; on dependency change, **eagerly recomputes** live cached entries during `update()` and cuts off downstream invalidation when `equalFileArrays(old, new)`. |
 
@@ -224,10 +225,10 @@ Creating derived dirs (`.map`, `LHandle::create`, `MHandle::create`) inside an `
   - Writes (`writeArray`, `write`, `remove`) on input dirs are forbidden during `update()` (`InputDirCannotBeWrittenDuringUpdate`).
   - Call `context.update()` after batching input writes to propagate all dirty arrows to a consistent fixpoint.
 
-### Diffing (`getChangesAfter`) & Purging
+### Diffing (`FeedHandle` / `changesAfter`) & Purging
 
-- Capture **`startTick = context.getTick()` *before* writing inputs**, write inputs, call `context.update()`, then call `context.unsafeGetEagerDir(handle.dirName).getChangesAfter(startTick)` -> `(isReset: Bool, changedKeys: SortedSet<Key>)`.
-  - **Gotcha**: `getChangesAfter` matches ticks `>= startTick`, and `update()` increments `tick` at the end. Capturing `tick` *after* `update()` misses the changes from that update!
+- Attach a `FeedHandle<K, V>` (`FeedHandle::create(ctx, feedName, handle)`), capture **`startTick = context.getTick()` *before* writing inputs**, write inputs, call `context.update()`, then call `feed.changesAfter(context, startTick)` -> `FeedDelta(keys, tick)` | `FeedReset(tick)`.
+  - **Gotcha**: `changesAfter` matches ticks `>= startTick`, and `update()` increments `tick` at the end. Capturing `tick` *after* `update()` misses the changes from that update!
   - If `startTick <= dir.tombLimit` (old tombstones were purged), `isReset` is `true` and `changedKeys` contains all live keys.
 - Purging runs automatically when delta entries exceed `fixedData.size()`, flattening delta `DMap`s into compact `FixedDataMap`s and dropping tombstones older than `purgeFrom` (default `tick - 1000`).
 

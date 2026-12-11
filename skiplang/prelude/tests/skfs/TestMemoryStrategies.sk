@@ -541,14 +541,14 @@ fun testTransientCrossClassSourceHandoffAndChangesAfter(): void {
   T.expectEq(midHandoff.getArray(ctx, SKStore.IID(1))[0].value, 10);
   T.expectEq(outHandoff.getArray(ctx, SKStore.IID(1))[0].value, 11);
 
-  // 3. Incremental getChangesAfter(startTick) on a purged transient EagerDir
-  //    must still report keys modified during that tick.
+  // 3. Incremental FeedDir changesAfter(startTick) on a purged transient
+  //    EagerDir must still report keys modified during that tick.
+  _ = SKStore.FeedDir::bindForTarget(ctx, midCross.dirName);
+  ctx.update();
   startTick = ctx.getTick();
   inCross.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(99)]);
   ctx.update();
-  (isReset, changed) = ctx
-    .unsafeGetEagerDir(midCross.dirName)
-    .getChangesAfter(startTick);
+  (isReset, changed) = ctx.feedChangesAfter(midCross.dirName, startTick);
   T.expectFalse(isReset);
   T.expectTrue(changed.contains(SKStore.DirName::create("/k2/")));
 

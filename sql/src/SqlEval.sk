@@ -2042,7 +2042,7 @@ fun importNext(
   hasMultipleVersions = false;
   for (dirName in changedDirNames) {
     sourceCtx.unsafeMaybeGetDir(dirName) match {
-    | Some(SKStore.DeletedDir{}) -> targetCtx.removeDir(dirName)
+    | None() -> targetCtx.removeDir(dirName)
     | Some(dir @ SKStore.EagerDir{input => true}) ->
       (targetDirName, version) = makeInputDirName(dirName);
       !hasMultipleVersions = hasMultipleVersions || version != 0;
@@ -2055,7 +2055,7 @@ fun importNext(
   };
   for (targetDirName => src in updates) {
     (_version, dir) = src;
-    dir.importNext{targetCtx, tick, targetDirName}
+    dir.importNext{sourceCtx, targetCtx, tick, targetDirName}
   };
   hasMultipleVersions
 }
@@ -2240,6 +2240,11 @@ fun getReactiveQueryHandle(
 ) {
   context.maybeGetDir(reactiveQueriesDirName) match {
   | None() ->
+    // Ensure global index directories live at top-level context rather than
+    // being created inside the first reactive query mapper (where deleting
+    // that query would tear them down).
+    _ = getIndexByColNbr(context);
+    _ = getIndexByName(context);
     handle = context.mkdir(
       SKStore.IID::keyType,
       QueryInfoFile::type,
@@ -2286,6 +2291,7 @@ fun getReactiveQueryHandle(
             cselect.params,
           );
           fieldNames = schema.map(x -> x.name.origName);
+          _ = SKStore.FeedDir::bindForTarget(context, selectDir.dirName, 1000);
           printReactiveQueryResult(context, selectDir.dirName, fieldNames);
           if (queryInfo.onlyChanges) printTick(context.getTick().next());
           SKStore.EagerDir::apply(
@@ -2350,7 +2356,7 @@ fun printReactiveQueryChanges(
   lastTick = lastTick(UInt32::truncate(queryID));
   tick = SKStore.Tick(lastTick.toInt());
   edir = context.unsafeGetEagerDir(dirName);
-  (isReset, changes) = edir.getChangesAfter(tick);
+  (isReset, changes) = context.feedChangesAfter(dirName, tick);
   if (isReset) {
     printReactiveQueryResult(context, dirName, fieldNames)
   } else {
@@ -2638,11 +2644,15 @@ extension base class EagerDir {
   }
 
   fun importNext{
+    sourceCtx: readonly Context,
     targetCtx: mutable Context,
     tick: Tick,
     targetDirName: DirName,
   }: void {
-    (isReset, changedKeys) = this.getChangesAfter(tick);
+    (isReset, changedKeys) = this.inputChangesAfter(tick);
+    hasSourceFeed = sourceCtx
+      .maybeGetFeedDir(FeedDir::feedNameForTarget(this.dirName))
+      .isSome();
     inputDir = targetCtx.unsafeMaybeGetEagerDir(targetDirName) match {
     | None() ->
       time = targetCtx.timeStamp();
@@ -2654,8 +2664,17 @@ extension base class EagerDir {
         creator => None(),
       };
       targetCtx.setDir(targetDir);
-      targetDir
+      targetCtx.unsafeGetEagerDir(targetDirName)
     | Some(d) -> d
+    };
+    if (
+      hasSourceFeed &&
+      targetCtx
+        .maybeGetFeedDir(FeedDir::feedNameForTarget(targetDirName))
+        .isNone()
+    ) {
+      _ = FeedDir::bindForTarget(targetCtx, targetDirName, 1000);
+      !inputDir = targetCtx.unsafeGetEagerDir(targetDirName)
     };
     entries = mutable Vector[];
     for (key in changedKeys) {
@@ -2677,7 +2696,7 @@ extension base class EagerDir {
     tick: SKStore.Tick,
     writer: mutable Debug.BufferedWriter,
   ): Bool {
-    (shouldRebuild, changes) = this.getChangesAfter(tick);
+    (shouldRebuild, changes) = context.feedChangesAfter(this.dirName, tick);
     producedOutput = this.writeDiff(
       shouldRebuild,
       changes.iterator(),

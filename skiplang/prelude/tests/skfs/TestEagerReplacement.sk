@@ -87,7 +87,7 @@ private fun replacementParentCase(
   };
   context.update();
   T.expectEq(child.get(context, key).value, 20);
-  T.expectTrue(context.getDir(ownedName) is SKStore.DeletedDir _);
+  T.expectTrue(context.maybeGetDir(ownedName).isNone());
   // This is a separate tick: fixing only an already queued arrow is not enough.
   left.writeArray(context, key, Array[SKStore.IntFile(12)]);
   context.update();

@@ -143,7 +143,7 @@ fun tailShouldWake(
     context.unsafeMaybeGetEagerDir(dirName) match {
     | None() -> void
     | Some(dir) ->
-      if (dir.changesAfterIsResetOrNonEmpty(tick)) {
+      if (dir.changesAfterIsResetOrNonEmpty(context, tick)) {
         return true
       }
     }
@@ -392,26 +392,199 @@ module end;
 
 module SKStore;
 
+// Untracked because it writes the notification file: the write IS the
+// notification, so two identical calls must not be merged into one.
+@allow_tracked_call
+@cpp_extern("SKIP_notify")
+@no_alloc
+untracked native fun unixNotify(String, Int32): Int32;
+
+base class CmdMultipleDirs {
+  children =
+  | NUpdates{fileName: String}
+  | NNotify{fileName: String}
+  | NTail()
+}
+
+class DirSub(
+  dirName: DirName,
+  entity: String,
+  format: OutputFormat,
+  // the watermark is per-dir because tables can be added and removed
+  // from the mirror-set: they don't necessarily all move forward in
+  // lock-step.
+  getDestinationWatermark: (readonly Context) ~> ?Tick,
+  // this is a dir-specific filter
+  filter: (readonly Context, Bool, DirName) ~> (Key -> Bool) = (_, _, _) ~>
+    (_ -> true),
+)
+
+class NMultipleDirs(
+  cmd: CmdMultipleDirs,
+  dirSubs: Array<DirSub>,
+) extends CmdKind {
+  fun isAffected(
+    _context: readonly Context,
+    _start: Tick,
+    changedDirNames: SortedSet<DirName>,
+  ): Bool {
+    this.dirSubs.any(dirSub -> changedDirNames.contains(dirSub.dirName))
+  }
+
+  fun notify(context: readonly Context, sub: Sub, start: Tick): void {
+    this.cmd match {
+    | NUpdates{fileName} ->
+      file = IO.File::open(
+        fileName,
+        IO.OpenOptions{
+          write => true,
+          create => true,
+          append => true,
+          mode => 0o640,
+        },
+      );
+      o = x -> file.write_all(x.bytes()).fromSuccess();
+      writer = mutable Debug.BufferedWriter(o, 4096);
+
+      producedAnyOutput = false;
+      for (dirSub in this.dirSubs) {
+        dirName = dirSub.dirName;
+        context.unsafeMaybeGetDir(dirName) match {
+        | Some(dir @ EagerDir _) ->
+          startOpt = if (start.value > 0) Some(start) else None();
+          producedOutput = dir.notifySubUpdates(
+            context,
+            startOpt,
+            writer,
+            dirSub.entity,
+            dirSub.format,
+            dirSub.filter(context, false, dirName),
+            dirSub.getDestinationWatermark(context),
+          );
+          !producedAnyOutput = producedAnyOutput || producedOutput
+        | _ -> void
+        }
+      };
+      if (producedAnyOutput) {
+        // then we need to produce a checkpoint for flushing and committing
+        writer.write(`:${context.getTick()}\n`);
+        writer.flush();
+        flushStdout();
+      };
+
+      file.close()
+    | NNotify{fileName} ->
+      _ = unixNotify(fileName, Int32::truncate(start.value))
+    | NTail() ->
+      cond = unfreezeCond(sub.cond);
+      _ = condBroadcast(cond)
+    }
+  }
+}
+
 extension class Sub {
   fun dirSubs(): Array<DirSub> {
     this.cmd match {
-    | NWatch _ -> Array[]
     | NMultipleDirs(_, dirSubs) -> dirSubs
+    | _ -> Array[]
     }
+  }
+
+  fun dirNames(_context: readonly Context): mutable Iterator<DirName> {
+    this.dirSubs().iterator().map(dirSub -> dirSub.dirName)
   }
 
   fun mapDirSubs(f: DirSub -> DirSub): this {
     this.cmd match {
-    | NWatch _ -> this
     | NMultipleDirs(c, dirSubs) ->
       this with {cmd => NMultipleDirs(c, dirSubs.map(f))}
+    | _ -> this
     }
   }
 }
 
 extension base class EagerDir {
-  fun changesAfterIsResetOrNonEmpty(tick: Tick): Bool {
-    (isReset, changes) = this.getChangesAfter(tick);
+  fun writeDiff(
+    isReset: Bool,
+    changes: mutable Iterator<Key>,
+    writer: mutable Debug.BufferedWriter,
+    entity: String, // the name that this dir goes under during replication
+    format: OutputFormat,
+    filter: (Key -> Bool),
+    destinationTime: ?Tick,
+    checkpointInterval: Int = Int::max,
+  ): Bool {
+    if (isReset) {
+      theirTime = destinationTime match {
+      | None() -> ""
+      | Some(t) -> ` ${t.value}`
+      };
+      writer.write(`^${entity}${theirTime}\n`);
+      writer.write("!rebuild\n");
+      return true
+    };
+
+    changesWritten = 0;
+
+    for (key in changes) {
+      if (!filter(key)) continue;
+      if (changesWritten % checkpointInterval == 0) {
+        // output a header for the dir
+        theirTime = destinationTime match {
+        | None() -> ""
+        | Some(t) -> ` ${t.value}`
+        };
+        writer.write(`^${entity}${theirTime}\n`)
+      };
+      values = this.getArrayRaw(key);
+      if (values.size() == 0) {
+        writer.write(key.toKVStringRemove(format))
+      } else {
+        key.writeKVString(writer.write, format, values);
+      };
+      !changesWritten = changesWritten + 1;
+      if (changesWritten % checkpointInterval == 0) {
+        writer.write(":0\n");
+        writer.flush();
+        flushStdout();
+      };
+    };
+
+    changesWritten > 0
+  }
+
+  fun notifySubUpdates(
+    context: readonly Context,
+    startOpt: ?Tick,
+    writer: mutable Debug.BufferedWriter,
+    entity: String,
+    format: OutputFormat,
+    filter: (Key -> Bool),
+    destinationTime: ?Tick,
+  ): Bool {
+    (shouldRebuild, changes) = startOpt match {
+    | Some(start) ->
+      (shouldRebuild, changes) = context.feedChangesAfter(this.dirName, start);
+      (shouldRebuild, changes.iterator())
+    | None() ->
+      (false, this.unsafeGetFileIterNoReducer(None()).map(pair -> pair.i0))
+    };
+    this.writeDiff(
+      shouldRebuild,
+      changes,
+      writer,
+      entity,
+      format,
+      filter,
+      destinationTime,
+    )
+  }
+
+  fun changesAfterIsResetOrNonEmpty(
+    context: readonly Context,
+    tick: Tick,
+  ): Bool {
+    (isReset, changes) = context.feedChangesAfter(this.dirName, tick);
     isReset || !changes.isEmpty()
   }
 
@@ -447,7 +620,7 @@ extension base class EagerDir {
       // zero-checkpoint chunk - otherwise it won't be applied
       // TODO: optimisation, request all 0 tables first
       !chunkingDisabled = true;
-      (shouldRebuild, changes) = this.getChangesAfter(since);
+      (shouldRebuild, changes) = context.feedChangesAfter(this.dirName, since);
       (shouldRebuild, changes.iterator())
     };
 

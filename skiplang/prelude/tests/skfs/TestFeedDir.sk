@@ -1,0 +1,1061 @@
+/*****************************************************************************/
+/* Unit tests for FeedDir / FeedHandle. */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+@test
+fun testFeedDirBasicDeltasAndDerivedMap(): void {
+  context = SKStore.Context::mcreate{};
+  input = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/feed_input/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  doubled = input.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    SKStore.DirName::create("/feed_doubled/"),
+    (_ctx, writer, key, values) ~> {
+      writer.set(key, SKStore.IntFile(values.first.value * 2))
+    },
+  );
+  feedName = SKStore.DirName::create("/feeds/doubled/");
+  feed = SKStore.FeedHandle::create(context, feedName, doubled);
+
+  // Initial snapshot reads through target.
+  T.expectEq(Some(SKStore.IntFile(20)), feed.maybeGet(context, SKStore.IID(1)));
+  T.expectEq(
+    Array[(SKStore.IID(1), 20), (SKStore.IID(2), 40)],
+    feed.items(context).map(p -> (p.i0, p.i1[0].value)).collect(Array),
+  );
+  context.update();
+
+  // since = Tick(0) triggers FeedReset (initial full load).
+  feed.changesAfter(context, SKStore.Tick(0)) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ -> invariant_violation("Expected FeedReset for Tick(0)")
+  };
+
+  // Write-equality no-op must not mark the feed dirty.
+  tNoop = context.getTick();
+  input.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  context.update();
+  T.expectEq(
+    Array<SKStore.DirName>[],
+    context.getChangedFeeds().collect(Array),
+  );
+  feed.changesAfter(context, tNoop) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array<SKStore.IID>[], keys.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("Unexpected FeedReset after no-op")
+  };
+
+  // Insert, update, delete, and multi-touch within a single tick.
+  t1 = context.getTick();
+  input.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(15)]);
+  input.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(16)]);
+  input.writeArray(context, SKStore.IID(2), Array[]);
+  input.writeArray(context, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+  context.update();
+
+  T.expectEq(Array[feedName], context.getChangedFeeds().collect(Array));
+  feed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(
+      Array[SKStore.IID(1), SKStore.IID(2), SKStore.IID(3)],
+      keys.collect(Array),
+    )
+  | SKStore.FeedReset _ -> invariant_violation("Expected FeedDelta at t1")
+  };
+  T.expectEq(Some(SKStore.IntFile(32)), feed.maybeGet(context, SKStore.IID(1)));
+  T.expectEq(None(), feed.maybeGet(context, SKStore.IID(2)));
+  T.expectEq(Some(SKStore.IntFile(60)), feed.maybeGet(context, SKStore.IID(3)));
+}
+
+@test
+fun testFeedDirWatermarksRetentionAndMaxJournalKeys(): void {
+  context = SKStore.Context::mcreate{};
+  input = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/feed_wm_input/"),
+    Array[],
+  );
+  // Default minRetainedTicks = 1, maxJournalKeys = 5.
+  feed = SKStore.FeedHandle::create(
+    context,
+    SKStore.DirName::create("/feeds/wm/"),
+    input,
+    1,
+    5,
+  );
+  context.update();
+
+  // Pin watermark at t1 so multi-tick deltas survive across t1 and t2.
+  t1 = context.getTick();
+  feed.setWatermark(context, "s1", t1);
+  input.writeArray(context, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+  context.update();
+
+  t2 = context.getTick();
+  input.writeArray(context, SKStore.IID(2), Array[SKStore.IntFile(2)]);
+  context.update();
+
+  // Watermark pinned t1 -> both key 1 and key 2 are returned.
+  feed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array[SKStore.IID(1), SKStore.IID(2)], keys.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Watermark should pin t1")
+  };
+
+  // Remove watermark, write t3, and purge -> minRetainedTicks = 1 keeps only
+  // t3 and evicts t1 & t2.
+  feed.removeWatermark(context, "s1");
+  t3 = context.getTick();
+  input.writeArray(context, SKStore.IID(3), Array[SKStore.IntFile(3)]);
+  context.update();
+  context.purgeFeeds(context.getTick());
+
+  feed.changesAfter(context, t1) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset after eviction of t1")
+  };
+  feed.changesAfter(context, t2) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset after eviction of t2")
+  };
+  feed.changesAfter(context, t3) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array[SKStore.IID(3)], keys.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("minRetainedTicks=1 should retain t3")
+  };
+
+  // Exceed maxJournalKeys (5) even with an active watermark -> forced eviction + FeedReset!
+  t4 = context.getTick();
+  feed.setWatermark(context, "stalled", t4);
+  for (i in Range(10, 14)) {
+    input.writeArray(context, SKStore.IID(i), Array[SKStore.IntFile(i)]);
+  };
+  context.update();
+  t5 = context.getTick();
+  for (i in Range(20, 24)) {
+    input.writeArray(context, SKStore.IID(i), Array[SKStore.IntFile(i)]);
+  };
+  context.update();
+
+  // Total keys would be 8 > maxJournalKeys (5): oldest tick t4 evicted!
+  feed.changesAfter(context, t4) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation(
+      "Expected FeedReset when maxJournalKeys guardrail evicts t4",
+    )
+  };
+  feed.changesAfter(context, t5) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(
+      Array[SKStore.IID(20), SKStore.IID(21), SKStore.IID(22), SKStore.IID(23)],
+      keys.collect(Array),
+    )
+  | SKStore.FeedReset _ ->
+    invariant_violation("t5 (4 keys <= 5) should remain retained")
+  };
+}
+
+@test
+fun testFeedDirRebindRemoveReplaceAndClose(): void {
+  context = SKStore.Context::mcreate{};
+  dirA = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/feed_a/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(100))],
+  );
+  dirB = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/feed_b/"),
+    Array[(SKStore.IID(2), SKStore.IntFile(200))],
+  );
+  feedName = SKStore.DirName::create("/feeds/switchable/");
+  feed = SKStore.FeedHandle::create(context, feedName, dirA);
+  feed.setWatermark(context, "sub", context.getTick());
+  context.update();
+
+  // 1. Rebind A -> B preserves watermark, resets delta stream, stops tracking A.
+  tRebind = context.getTick();
+  feed.rebind(context, dirB);
+  context.update();
+  T.expectEq(Some(dirB.dirName), feed.targetDirName(context));
+  T.expectEq(Array[feedName], context.getChangedFeeds().collect(Array));
+  T.expectEq(true, context.getFeedDir(feedName).watermarks.containsKey("sub"));
+  feed.changesAfter(context, tRebind) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset after rebind")
+  };
+  T.expectEq(
+    Some(SKStore.IntFile(200)),
+    feed.maybeGet(context, SKStore.IID(2)),
+  );
+
+  tAfterRebind = context.getTick();
+  dirA.writeArray(context, SKStore.IID(99), Array[SKStore.IntFile(999)]);
+  dirB.writeArray(context, SKStore.IID(3), Array[SKStore.IntFile(300)]);
+  context.update();
+  feed.changesAfter(context, tAfterRebind) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array[SKStore.IID(3)], keys.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected FeedDelta on new target B")
+  };
+
+  // 2. Replacing a derived target at the same DirName (via parent mapper)
+  //    re-attaches feeds automatically & triggers FeedReset.
+  derivedName = SKStore.DirName::create("/feed_derived/");
+  control = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/feed_control/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  _owner = control.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    SKStore.DirName::create("/feed_owner/"),
+    (ctx, _writer, _k, vs) ~> {
+      offset = vs.first.value;
+      _ = dirB.map(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        ctx,
+        derivedName,
+        (_c, w, k, vals) ~>
+          w.set(k, SKStore.IntFile(vals.first.value + offset))
+        ,
+      )
+    },
+  );
+  derivedHandle = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    derivedName,
+  );
+  feed.rebind(context, derivedHandle);
+  context.update();
+  T.expectEq(
+    Some(SKStore.IntFile(201)),
+    feed.maybeGet(context, SKStore.IID(2)),
+  );
+
+  tReplace = context.getTick();
+  control.writeArray(context, SKStore.IID(0), Array[SKStore.IntFile(10)]);
+  context.update();
+  feed.changesAfter(context, tReplace) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset when target dir is replaced")
+  };
+  T.expectEq(
+    Some(SKStore.IntFile(210)),
+    feed.maybeGet(context, SKStore.IID(2)),
+  );
+
+  tPostReplace = context.getTick();
+  dirB.writeArray(context, SKStore.IID(8), Array[SKStore.IntFile(800)]);
+  context.update();
+  feed.changesAfter(context, tPostReplace) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array[SKStore.IID(8)], keys.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation(
+      "Transferred feed should track writes on replaced target",
+    )
+  };
+  T.expectEq(
+    Some(SKStore.IntFile(810)),
+    feed.maybeGet(context, SKStore.IID(8)),
+  );
+
+  // 3. Removing target marks target not live (returns empty, triggers FeedReset).
+  tRemove = context.getTick();
+  context.removeDir(derivedName);
+  context.update();
+  T.expectEq(false, feed.hasLiveTarget(context));
+  T.expectEq(Array<SKStore.IntFile>[], feed.getArray(context, SKStore.IID(8)));
+  feed.changesAfter(context, tRemove) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset when target removed")
+  };
+
+  // 4. Rebind back to dirA and then close(): detaches cleanly from dirA.feeds.
+  feed.rebind(context, dirA);
+  context.update();
+  T.expectEq(
+    true,
+    context.unsafeGetEagerDir(dirA.dirName).feeds.contains(feedName),
+  );
+  feed.close(context);
+  T.expectEq(true, context.maybeGetFeedDir(feedName).isNone());
+  T.expectEq(
+    false,
+    context.unsafeGetEagerDir(dirA.dirName).feeds.contains(feedName),
+  );
+}
+
+@test
+fun testFeedDispatcherSyncAndAsyncCoalescedWithContextsSnapshots(): void {
+  dirAName = SKStore.DirName::create("/async_a/");
+  dirBName = SKStore.DirName::create("/async_b/");
+  dirCName = SKStore.DirName::create("/async_c/");
+  feedAName = SKStore.DirName::create("/feeds/async_a/");
+  feedBName = SKStore.DirName::create("/feeds/async_b/");
+  feedCName = SKStore.DirName::create("/feeds/async_c/");
+  dirA = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, dirAName);
+  dirB = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, dirBName);
+  feedA = SKStore.FeedHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    feedAName,
+  );
+  feedB = SKStore.FeedHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    feedBName,
+  );
+
+  // Initialize global `Contexts` with 3 directories + 3 feeds.
+  initCtx = SKStore.Context::mcreate{};
+  hA = initCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirAName,
+    Array[],
+  );
+  hB = initCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirBName,
+    Array[],
+  );
+  hC = initCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirCName,
+    Array[],
+  );
+  _ = SKStore.FeedHandle::create(initCtx, feedAName, hA, 10, 1000);
+  _ = SKStore.FeedHandle::create(initCtx, feedBName, hB, 10, 1000);
+  _ = SKStore.FeedHandle::create(initCtx, feedCName, hC, 10, 1000);
+  initCtx.update();
+  startTick = initCtx.getTick();
+  SKStore.gContextInit(initCtx.clone());
+
+  // 1. Verify `acquireContextSnapshot` pins `minActiveTick()` and
+  //    `releaseContextSnapshot` releases it.
+  snap0 = SKStore.acquireContextSnapshot("pin_test");
+  T.expectEq(startTick, snap0.tick);
+  T.expectEq(startTick, SKStore.getMinActiveTick());
+
+  // Commit 3 ticks into global `Contexts` while `pin_test` is held.
+  dispatcher = mutable SKStore.FeedDispatcher();
+  syncCalls = mutable Ref(0);
+  asyncCalls = mutable Ref(0);
+  asyncKeysA = mutable Vector<SKStore.IID>[];
+  asyncKeysB = mutable Vector<SKStore.IID>[];
+  untouchedCalls = mutable Ref(0);
+  closedFlag = mutable Ref(false);
+
+  _ = dispatcher.subscribe(
+    "sync_a",
+    Array[feedAName],
+    SKStore.DMSync(),
+    (_ctx, _changed, _tick) -> syncCalls.set(syncCalls.get() + 1),
+    () -> closedFlag.set(true),
+    startTick,
+  );
+  _ = dispatcher.subscribe(
+    "async_ab",
+    Array[feedAName, feedBName],
+    SKStore.DMAsyncCoalesced(),
+    (snap, changed, _tick) -> {
+      asyncCalls.set(asyncCalls.get() + 1);
+      T.expectEq(changed, SortedSet[feedAName, feedBName]);
+      feedA.changesAfter(snap, startTick) match {
+      | SKStore.FeedDelta(ks, _) -> for (k in ks) asyncKeysA.push(k)
+      | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset on A")
+      };
+      feedB.changesAfter(snap, startTick) match {
+      | SKStore.FeedDelta(ks, _) -> for (k in ks) asyncKeysB.push(k)
+      | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset on B")
+      }
+    },
+    () -> void,
+    startTick,
+  );
+  _ = dispatcher.subscribe(
+    "async_c",
+    Array[feedCName],
+    SKStore.DMAsyncCoalesced(),
+    (_ctx, _changed, _tick) -> untouchedCalls.set(untouchedCalls.get() + 1),
+    () -> void,
+    startTick,
+  );
+
+  // Tick 1: write key 1 to A.
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirA.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.withContextSnapshot("commit1", s -> dispatcher.onCommit(s.context));
+
+  // Tick 2: write key 2 to B.
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirB.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.withContextSnapshot("commit2", s -> dispatcher.onCommit(s.context));
+
+  // Tick 3: write key 3 to A.
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirA.writeArray(ctx, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.withContextSnapshot("commit3", s -> dispatcher.onCommit(s.context));
+
+  // `pin_test` still pins minActiveTick at startTick while main advanced +3 ticks!
+  T.expectEq(startTick, SKStore.getMinActiveTick(), "pinned minActiveTick");
+  SKStore.releaseContextSnapshot("pin_test");
+  T.expectEq(
+    startTick.value + 3,
+    SKStore.getMinActiveTick().value,
+    "released minActiveTick",
+  );
+
+  // Sync subscriber fired twice (ticks 1 & 3 where A changed); async has NOT fired yet.
+  T.expectEq(2, syncCalls.get(), "syncCalls");
+  T.expectEq(0, asyncCalls.get(), "asyncCalls before flush");
+
+  // Single coalesced async flush over borrowed `Contexts` snapshot delivers
+  // BOTH feeds atomically in 1 callback with merged deltas {1, 3} and {2}!
+  notified = dispatcher.flushFromContexts();
+  T.expectEq(1, notified);
+  T.expectEq(1, asyncCalls.get());
+  T.expectEq(0, untouchedCalls.get());
+  T.expectEq(Array[SKStore.IID(1), SKStore.IID(3)], asyncKeysA.toArray());
+  T.expectEq(Array[SKStore.IID(2)], asyncKeysB.toArray());
+
+  // Second flush with no new commits is a no-op.
+  T.expectEq(0, dispatcher.flushFromContexts());
+
+  // Exception inside `withContextSnapshot` must still release the snapshot!
+  caught = false;
+  try {
+    SKStore.withContextSnapshot("err_snap", _s -> {
+      invariant_violation("boom")
+    })
+  } catch {
+  | _ -> !caught = true
+  };
+  T.expectEq(true, caught);
+  ctxs = SKStore.gUnsafeContextsGet();
+  T.expectEq(false, ctxs.snapshots.containsKey("err_snap"));
+  SKStore.gUnsafeFree(ctxs);
+
+  // Unsubscribe invokes onClose cleanly.
+  dispatcher.unsubscribe("sync_a");
+  T.expectEq(true, closedFlag.get());
+  T.expectEq(false, dispatcher.hasSubscription("sync_a"));
+}
+
+@test
+fun testDeletedDirsJournalAndMinActiveTickPurge(): void {
+  dirName = SKStore.DirName::create("/ephemeral_dir/");
+  initCtx = SKStore.Context::mcreate{};
+  _ = initCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirName,
+    Array[(SKStore.IID(1), SKStore.IntFile(42))],
+  );
+  initCtx.update();
+  tBefore = initCtx.getTick();
+  SKStore.gContextInit(initCtx.clone());
+
+  // Pin an active snapshot at tBefore so deletion at tBefore must be retained.
+  _ = SKStore.acquireContextSnapshot("tx_reader");
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    ctx.removeDir(dirName);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+
+  // Directory is actually gone from `dirs` (no DeletedDir tombstone!), yet
+  // `getDirsChangesAfter(tBefore)` reports it for the concurrent snapshot!
+  SKStore.withContextSnapshot("check_pinned", s -> {
+    T.expectTrue(s.context.unsafeMaybeGetDir(dirName).isNone());
+    T.expectTrue(s.context.getDirsChangesAfter(tBefore).contains(dirName));
+    T.expectEq(1, s.context.deletedDirsCount());
+  });
+
+  // Release the pinned snapshot and commit -> `minActiveTick()` advances and
+  // `deletedDirs` is automatically purged to 0 entries (zero leaks!).
+  SKStore.releaseContextSnapshot("tx_reader");
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.withContextSnapshot("check_purged", s -> {
+    T.expectEq(0, s.context.deletedDirsCount());
+  });
+}
+
+@test
+fun testFeedDirUnflushedDirtyKeysAndInputChangesAfter(): void {
+  context = SKStore.Context::mcreate{};
+  input = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/unflushed_in/"),
+    Array[],
+  );
+  _ = SKStore.FeedDir::bindForTarget(context, input.dirName, 10);
+  feed = SKStore.FeedHandle::create(
+    context,
+    SKStore.DirName::create("/feeds/unflushed/"),
+    input,
+    10,
+  );
+  context.update();
+
+  // Write without calling `context.update()`: unflushed dirty keys must still
+  // be visible via `feedChangesAfter` and `FeedHandle.changesAfter`.
+  tWrite = context.getTick();
+  input.writeArray(context, SKStore.IID(7), Array[SKStore.IntFile(70)]);
+  (isReset, rawChanged) = context.feedChangesAfter(input.dirName, tWrite);
+  T.expectFalse(isReset);
+  T.expectEq(Array[SKStore.IID(7)], rawChanged.collect(Array));
+  feed.changesAfter(context, tWrite) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.IID(7)], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+
+  // Input dir supports `inputChangesAfter`, derived dir rejects it.
+  (inReset, inKeys) = context
+    .unsafeGetEagerDir(input.dirName)
+    .inputChangesAfter(tWrite);
+  T.expectFalse(inReset);
+  T.expectEq(Array[SKStore.IID(7)], inKeys.collect(Array));
+
+  derived = input.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    context,
+    SKStore.DirName::create("/unflushed_derived/"),
+    (_ctx, w, k, vals) ~> w.set(k, vals.first),
+  );
+  context.update();
+  threw = false;
+  try {
+    _ = context.unsafeGetEagerDir(derived.dirName).inputChangesAfter(tWrite);
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectTrue(threw);
+}
+
+@test
+fun testFeedDirReviewEdgeCasesSnapshotsTombLimitRecreatedAndTransient(): void {
+  // 1. Finding #3: FeedHandle::create / FeedDir::bind on an existing non-empty
+  //    dir at curTick must set tombLimit = Some(curTick) so changesAfter(curTick)
+  //    returns FeedReset instead of silently dropping pre-existing rows.
+  ctx3 = SKStore.Context::mcreate{};
+  preDir = ctx3.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pre_existing/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(42))],
+  );
+  curTick = ctx3.getTick();
+  preFeed = SKStore.FeedHandle::create(
+    ctx3,
+    SKStore.DirName::create("/feeds/pre_existing/"),
+    preDir,
+  );
+  preFeed.changesAfter(ctx3, curTick) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation(
+      "Expected FeedReset for changesAfter(curTick) on pre-populated dir",
+    )
+  };
+  _ = SKStore.FeedDir::bindForTarget(ctx3, preDir.dirName);
+  (bindReset, _) = ctx3.feedChangesAfter(preDir.dirName, curTick);
+  T.expectTrue(bindReset);
+
+  // 2. Finding #4: hasDeletedDir returns false after a deleted dir is recreated
+  //    at a later tick, and unrecordDeletedDir clears across older ticks.
+  ctx4 = SKStore.Context::mcreate{};
+  reName = SKStore.DirName::create("/recreate_me/");
+  _ = ctx4.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    reName,
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  ctx4.update();
+  ctx4.removeDir(reName);
+  T.expectTrue(ctx4.hasDeletedDir(reName));
+  ctx4.update();
+  // Simulate next transaction recreating the dir at a later tick while
+  // deletedDirs still holds the T1 deletion.
+  ctx4.!newDirs = SortedSet[];
+  _ = ctx4.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    reName,
+    Array[(SKStore.IID(1), SKStore.IntFile(2))],
+  );
+  T.expectFalse(ctx4.hasDeletedDir(reName));
+  T.expectEq(0, ctx4.deletedDirsCount());
+
+  // 3. Finding #6: setDir with same `created` tick preserves attached feeds.
+  ctx6 = SKStore.Context::mcreate{};
+  s6 = ctx6.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/setdir_preserve/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  staleSnapshot = ctx6.unsafeGetEagerDir(s6.dirName);
+  feed6 = SKStore.FeedHandle::create(
+    ctx6,
+    SKStore.DirName::create("/feeds/setdir_preserve/"),
+    s6,
+  );
+  // Install pre-bind snapshot (same `created` tick, empty `feeds`).
+  ctx6.setDir(staleSnapshot);
+  T.expectTrue(
+    ctx6.unsafeGetEagerDir(s6.dirName).feeds.contains(feed6.dirName),
+  );
+
+  // 4. Finding #7: FeedDir.notifyWatch recomputes purged DSTransient dirs.
+  ctx7 = SKStore.Context::mcreate{};
+  trIn = ctx7.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/watch_tr_in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(7))],
+  );
+  trMid = trIn.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx7,
+    SKStore.DirName::create("/watch_tr_mid/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 3)),
+    None(),
+    true,
+    SKStore.DSTransient(),
+  );
+  trFeedName = SKStore.DirName::create("/feeds/watch_tr/");
+  _ = SKStore.FeedHandle::create(ctx7, trFeedName, trMid);
+  ctx7.update();
+  T.expectThrow(() -> {
+    ctx7
+      .getFeedDir(trFeedName)
+      .notifyWatch(ctx7, SKStore.Tick(0), SKStore.Tick(0), (rows, _, _) ~> {
+        T.expectEq(1, rows.size());
+        T.expectEq(1, rows[0].i1.size());
+        T.expectEq(21, SKStore.IntFile::type(rows[0].i1[0]).value);
+        invariant_violation("notifyWatch_ran")
+      })
+  });
+
+  // 5. Findings #1 & #2: Contexts.check purges FeedDir journals respecting
+  //    minActiveTick (minRetainedTicks=1 does NOT evict while snapshot is pinned),
+  //    and duplicate acquireContextSnapshot names throw without deadlocking.
+  dirPinName = SKStore.DirName::create("/pin_feed_dir/");
+  feedPinName = SKStore.DirName::create("/feeds/pin_feed/");
+  dirPin = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirPinName,
+  );
+  feedPin = SKStore.FeedHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    feedPinName,
+  );
+  initCtx = SKStore.Context::mcreate{};
+  hPin = initCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dirPinName,
+    Array[],
+  );
+  _ = SKStore.FeedHandle::create(initCtx, feedPinName, hPin, 1, 1000);
+  initCtx.update();
+  tStart = initCtx.getTick();
+  SKStore.gContextInit(initCtx.clone());
+
+  _ = SKStore.acquireContextSnapshot("dup_snap");
+  dupThrew = false;
+  try {
+    _ = SKStore.acquireContextSnapshot("dup_snap")
+  } catch {
+  | _ -> !dupThrew = true
+  };
+  T.expectTrue(dupThrew);
+
+  // Commit 2 ticks with minRetainedTicks=1 while "dup_snap" pins tStart.
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirPin.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirPin.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  // Both ticks must still be retained (FeedDelta, not FeedReset)!
+  SKStore.withContextSnapshot("check_retained", s -> {
+    feedPin.changesAfter(s.context, tStart) match {
+    | SKStore.FeedDelta(ks, _) ->
+      T.expectEq(Array[SKStore.IID(1), SKStore.IID(2)], ks.collect(Array))
+    | SKStore.FeedReset _ ->
+      invariant_violation(
+        "Pinned snapshot must prevent FeedDir eviction across commits",
+      )
+    }
+  });
+
+  // Release snapshot and commit -> Contexts.check now purges old ticks!
+  SKStore.releaseContextSnapshot("dup_snap");
+  SKStore.runWithGc(SKStore.Context::create{}, ctx ~> {
+    dirPin.writeArray(ctx, SKStore.IID(3), Array[SKStore.IntFile(30)]);
+    ctx.update();
+    SKStore.CStop(None())
+  });
+  SKStore.withContextSnapshot("check_evicted", s -> {
+    feedPin.changesAfter(s.context, tStart) match {
+    | SKStore.FeedReset _ -> void
+    | SKStore.FeedDelta _ ->
+      invariant_violation("Expected FeedReset after snapshot release + purge")
+    }
+  });
+
+  // 6. O(1) feedPurgeQueue fast-path: with 200 feeds whose minRetainedTicks is
+  //    far in the future, withPurgedFeeds must return the exact same Context
+  //    reference without rewriting any FeedDir.
+  ctxMany = SKStore.Context::mcreate{};
+  for (i in Range(0, 200)) {
+    d = ctxMany.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create(`/many_feed_${i}/`),
+      Array[],
+    );
+    _ = SKStore.FeedHandle::create(
+      ctxMany,
+      SKStore.DirName::create(`/feeds/many_${i}/`),
+      d,
+      100,
+      1000,
+    );
+    if (i < 50) {
+      d.writeArray(ctxMany, SKStore.IID(1), Array[SKStore.IntFile(i)])
+    }
+  };
+  ctxMany.update();
+  snapMany = ctxMany.clone();
+  purgedMany = snapMany.withPurgedFeeds(snapMany.getTick());
+  T.expectTrue(Runtime.phys_eq(purgedMany, snapMany));
+
+  // 7. Single-tick dirtyFeeds overflow short-circuits into dirtyFeedResets
+  //    when more than maxJournalKeys distinct keys are written in one tick.
+  ctxOv = SKStore.Context::mcreate{};
+  ovIn = ctxOv.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/ov_in/"),
+    Array[],
+  );
+  ovFeed = SKStore.FeedHandle::create(
+    ctxOv,
+    SKStore.DirName::create("/feeds/ov/"),
+    ovIn,
+    10,
+    4,
+  );
+  ctxOv.update();
+  tOv = ctxOv.getTick();
+  for (i in Range(0, 10)) {
+    ovIn.writeArray(ctxOv, SKStore.IID(i), Array[SKStore.IntFile(i)])
+  };
+  T.expectTrue(ctxOv.isFeedDirtyReset(ovFeed.dirName));
+  ovFeed.changesAfter(ctxOv, tOv) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation(
+      "Expected FeedReset on single-tick maxJournalKeys overflow",
+    )
+  };
+  ctxOv.update();
+  ovFeed.changesAfter(ctxOv, tOv) match {
+  | SKStore.FeedReset _ -> void
+  | SKStore.FeedDelta _ ->
+    invariant_violation("Expected FeedReset after flushing overflowed feed")
+  };
+
+  // 8. Input dir without a FeedDir falls back cleanly to inputChangesAfter in
+  //    feedChangesAfter without needing a redundant FeedDir.
+  ctxInp = SKStore.Context::mcreate{};
+  inpOnly = ctxInp.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/input_only/"),
+    Array[],
+  );
+  ctxInp.update();
+  tInp = ctxInp.getTick();
+  inpOnly.writeArray(ctxInp, SKStore.IID(42), Array[SKStore.IntFile(420)]);
+  ctxInp.update();
+  (inpReset, inpKeys) = ctxInp.feedChangesAfter(inpOnly.dirName, tInp);
+  T.expectFalse(inpReset);
+  T.expectEq(Array[SKStore.IID(42)], inpKeys.collect(Array));
+}
+
+@test
+fun testFeedJournalAndDirtyFeedKeys(): void {
+  // 1. FeedJournal: empty, monotonic append, O(1) tail-only keysAfter,
+  //    backRev + front queries, same-tick merge, popOldest reversal,
+  //    out-of-order insertion, and zero-alloc no-op purge.
+  j0 = SKStore.FeedJournal::empty();
+  T.expectTrue(j0.isEmpty());
+  T.expectEq(None(), j0.oldestTick());
+  T.expectEq(0, j0.keyCount);
+  T.expectEq(Array<SKStore.Key>[], j0.keysAfter(SKStore.Tick(0)));
+  (j0Purged, l0, ch0) = j0.purge(SKStore.Tick(10), 100, None());
+  T.expectFalse(ch0);
+  T.expectEq(None(), l0);
+  T.expectTrue(Runtime.phys_eq(j0Purged, j0));
+
+  j = j0;
+  tailKeys = Array<SKStore.Key>[SKStore.IID(100), SKStore.IID(200)];
+  for (t in Range(1, 10)) {
+    !j = j.recordSortedKeys(
+      SKStore.Tick(t),
+      Array<SKStore.Key>[SKStore.IID(t), SKStore.IID(t + 10)],
+    )
+  };
+  !j = j.recordSortedKeys(SKStore.Tick(10), tailKeys);
+  T.expectEq(Some(SKStore.Tick(1)), j.oldestTick());
+  T.expectEq(20, j.keyCount);
+
+  // Tail-only query returns the exact stored Array<Key> without copying.
+  after10 = j.keysAfter(SKStore.Tick(10));
+  T.expectTrue(Runtime.phys_eq(after10, tailKeys));
+  T.expectEq(Array<SKStore.Key>[], j.keysAfter(SKStore.Tick(11)));
+
+  // Multi-tick query spanning backRev + tail deduplicates and stays sorted.
+  after8 = j.keysAfter(SKStore.Tick(8));
+  T.expectEq(
+    Array<SKStore.Key>[
+      SKStore.IID(8),
+      SKStore.IID(9),
+      SKStore.IID(18),
+      SKStore.IID(19),
+      SKStore.IID(100),
+      SKStore.IID(200),
+    ],
+    after8,
+  );
+
+  // Same-tick merge updates tail in place with accurate keyCount delta.
+  !j = j.recordSortedKeys(
+    SKStore.Tick(10),
+    Array<SKStore.Key>[SKStore.IID(100), SKStore.IID(150)],
+  );
+  T.expectEq(21, j.keyCount);
+  T.expectEq(
+    Array<SKStore.Key>[SKStore.IID(100), SKStore.IID(150), SKStore.IID(200)],
+    j.keysAfter(SKStore.Tick(10)),
+  );
+
+  // Purge ticks < 5 forces front drain + backRev reversal; verify frontMaxTick
+  // stays exact and tail-only query remains accurate.
+  (jAfterPurge, lim1, ch1) = j.purge(SKStore.Tick(5), 100, None());
+  T.expectTrue(ch1);
+  T.expectEq(Some(SKStore.Tick(4)), lim1);
+  T.expectEq(Some(SKStore.Tick(5)), jAfterPurge.oldestTick());
+  T.expectEq(13, jAfterPurge.keyCount);
+  T.expectEq(
+    Array<SKStore.Key>[SKStore.IID(100), SKStore.IID(150), SKStore.IID(200)],
+    jAfterPurge.keysAfter(SKStore.Tick(10)),
+  );
+  T.expectEq(
+    Array<SKStore.Key>[
+      SKStore.IID(8),
+      SKStore.IID(9),
+      SKStore.IID(18),
+      SKStore.IID(19),
+      SKStore.IID(100),
+      SKStore.IID(150),
+      SKStore.IID(200),
+    ],
+    jAfterPurge.keysAfter(SKStore.Tick(8)),
+  );
+
+  // No-op purge returns physically identical journal.
+  (jNoop, limNoop, chNoop) = jAfterPurge.purge(SKStore.Tick(5), 100, lim1);
+  T.expectFalse(chNoop);
+  T.expectEq(lim1, limNoop);
+  T.expectTrue(Runtime.phys_eq(jNoop, jAfterPurge));
+
+  // Out-of-order insertion (both new tick and merging into existing tick).
+  jOoo = jAfterPurge
+    .recordSortedKeys(SKStore.Tick(3), Array<SKStore.Key>[SKStore.IID(300)])
+    .recordSortedKeys(
+      SKStore.Tick(6),
+      Array<SKStore.Key>[SKStore.IID(6), SKStore.IID(600)],
+    );
+  T.expectEq(Some(SKStore.Tick(3)), jOoo.oldestTick());
+  T.expectEq(15, jOoo.keyCount);
+  T.expectTrue(jOoo.keysAfter(SKStore.Tick(5)).contains(SKStore.IID(600)));
+
+  // maxJournalKeys guardrail evicts oldest entries until keyCount <= limit.
+  (jCapped, limCap, chCap) = jOoo.enforceMaxKeys(5, lim1);
+  T.expectTrue(chCap);
+  T.expectTrue(jCapped.keyCount <= 5);
+  T.expectTrue(limCap.fromSome() >= SKStore.Tick(8));
+
+  // 2. DirtyFeedKeys: O(1) append, duplicate deduplication at/near capacity,
+  //    zero-alloc hit when full, and immediate overflow on (limit+1)-th key.
+  d0 = SKStore.DirtyFeedKeys::empty();
+  T.expectTrue(d0.add(SKStore.IID(1), 0).isNone());
+
+  d = d0;
+  for (round in Range(0, 10)) {
+    _ = round;
+    for (k in Range(0, 4)) {
+      !d = d.add(SKStore.IID(k), 4).fromSome()
+    }
+  };
+  T.expectEq(
+    Array<SKStore.Key>[
+      SKStore.IID(0),
+      SKStore.IID(1),
+      SKStore.IID(2),
+      SKStore.IID(3),
+    ],
+    d.toSortedDistinctArray(),
+  );
+  // Once full and deduplicated, re-adding an existing key is a zero-alloc no-op.
+  dSame = d.add(SKStore.IID(2), 4).fromSome();
+  T.expectTrue(Runtime.phys_eq(dSame, d));
+  // Adding a 5th distinct key trips overflow immediately.
+  T.expectTrue(d.add(SKStore.IID(4), 4).isNone());
+
+  // Duplicate writes near limit with partial deduped + pending.
+  dNear = SKStore.DirtyFeedKeys::empty();
+  for (k in Range(0, 8)) {
+    !dNear = dNear.add(SKStore.IID(k), 10).fromSome()
+  };
+  // Force first dedup by repeating existing keys past pending budget.
+  for (_ in Range(0, 5)) {
+    !dNear = dNear.add(SKStore.IID(0), 10).fromSome()
+  };
+  // Now write a 9th key repeatedly, then a 10th key, then overflow on 11th.
+  for (_ in Range(0, 10)) {
+    !dNear = dNear.add(SKStore.IID(8), 10).fromSome()
+  };
+  !dNear = dNear.add(SKStore.IID(9), 10).fromSome();
+  T.expectEq(10, dNear.toSortedDistinctArray().size());
+  T.expectTrue(dNear.add(SKStore.IID(10), 10).isNone());
+
+  // 3. DirtyFeedKeys anti-thrashing: when `deduped` holds 70% of `limit` and
+  //    `pending` accumulates 29% more distinct keys (consuming >= half of
+  //    remaining capacity), compaction must merge into `deduped` rather than
+  //    rebuilding a 29%-sized `pending` list with only 1 free slot left.
+  dThrash = SKStore.DirtyFeedKeys::empty();
+  for (k in Range(0, 70)) {
+    !dThrash = dThrash.add(SKStore.IID(k), 100).fromSome()
+  };
+  for (_ in Range(0, 31)) {
+    !dThrash = dThrash.add(SKStore.IID(0), 100).fromSome()
+  };
+  T.expectEq(70, dThrash.deduped.size());
+  T.expectEq(0, dThrash.pendingCount);
+  for (k in Range(70, 99)) {
+    !dThrash = dThrash.add(SKStore.IID(k), 100).fromSome()
+  };
+  // Push past the 100-item pending threshold with a duplicate from `pending`.
+  !dThrash = dThrash.add(SKStore.IID(70), 100).fromSome();
+  !dThrash = dThrash.add(SKStore.IID(70), 100).fromSome();
+  T.expectEq(99, dThrash.deduped.size());
+  T.expectEq(0, dThrash.pendingCount);
+  // Adding a 100th key fills pending to capacity; re-adding a key already in
+  // `deduped` is already a zero-alloc no-op (`phys_eq`), and re-adding the
+  // pending key compacts `deduped` to 100.
+  !dThrash = dThrash.add(SKStore.IID(99), 100).fromSome();
+  dThrashZeroAlloc = dThrash.add(SKStore.IID(70), 100).fromSome();
+  T.expectTrue(Runtime.phys_eq(dThrashZeroAlloc, dThrash));
+  !dThrash = dThrash.add(SKStore.IID(99), 100).fromSome();
+  T.expectEq(100, dThrash.deduped.size());
+  dThrashAgain = dThrash.add(SKStore.IID(70), 100).fromSome();
+  T.expectTrue(Runtime.phys_eq(dThrashAgain, dThrash));
+  T.expectTrue(dThrash.add(SKStore.IID(100), 100).isNone());
+
+  // 4. Input dir reset via `inputChangesAfter` respects `includeAllOnReset`
+  //    without materializing keys when `includeAllOnReset == false`.
+  ctxInReset = SKStore.Context::mcreate{};
+  inDir = ctxInReset.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/in_reset_opt/"),
+    Array[],
+  );
+  inDir.writeArray(ctxInReset, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  ctxInReset.update();
+  tBeforePurge = ctxInReset.getTick();
+  inDir.writeArray(ctxInReset, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  inDir.writeArray(ctxInReset, SKStore.IID(1), Array[]);
+  ctxInReset.update();
+  tPurge = ctxInReset.getTick();
+  ctxInReset.setDir(ctxInReset.unsafeGetEagerDir(inDir.dirName).purge(tPurge));
+  (rFalse, kFalse) = ctxInReset.feedChangesAfter(
+    inDir.dirName,
+    tBeforePurge,
+    false,
+  );
+  T.expectTrue(rFalse);
+  T.expectEq(Array<SKStore.Key>[], kFalse.collect(Array));
+  (rTrue, kTrue) = ctxInReset.feedChangesAfter(
+    inDir.dirName,
+    tBeforePurge,
+    true,
+  );
+  T.expectTrue(rTrue);
+  T.expectEq(Array<SKStore.Key>[SKStore.IID(2)], kTrue.collect(Array));
+}
+
+module end;

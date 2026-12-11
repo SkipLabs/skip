@@ -433,19 +433,12 @@ base class MInfo {
 /* The class used for subscriptions. */
 /*****************************************************************************/
 
-// Untracked because it writes the notification file: the write IS the
-// notification, so two identical calls must not be merged into one.
-@allow_tracked_call
-@cpp_extern("SKIP_notify")
-@no_alloc
-untracked native fun unixNotify(String, Int32): Int32;
-
 /*****************************************************************************/
 /* The map containing the new data. */
 /*****************************************************************************/
 
 class DataMapValue{
-  map: DMap<Path, (Path, Array<File>)> = DMap::empty(),
+  map: DMap<Path, Array<File>> = DMap::empty(),
   tombs: DMap<Path, Path> = DMap::empty(),
 } {
   static fun empty(): this {
@@ -459,26 +452,29 @@ class DataMapValue{
   fun set(
     tick: Tick,
     isMasking: Bool,
+    keepTombs: Bool,
     origSource: Path,
-    writer: Path, // different to origSource when explicitly tombstoning
+    writer: Path, // different to origSource when explicitly tombstoning inputs
     files: Array<File>,
   ): this {
     if (files.isEmpty()) {
       if (isMasking) {
         // mask out fixed data, for when you're iterating without tombs.
-        !this.map = this.map.set(tick, origSource, (writer, files))
+        !this.map = this.map.set(tick, origSource, files)
       } else {
         this.map.maybeGet(origSource) match {
         | None() -> void
         | Some _ -> !this.map = this.map.remove(origSource)
         };
       };
-      !this.tombs = this.tombs.set(tick, origSource, writer);
+      if (keepTombs) {
+        !this.tombs = this.tombs.set(tick, origSource, writer);
+      }
     } else {
-      if (this.tombs.containsKey(origSource)) {
+      if (keepTombs && this.tombs.containsKey(origSource)) {
         !this.tombs = this.tombs.remove(origSource)
       };
-      !this.map = this.map.set(tick, origSource, (origSource, files));
+      !this.map = this.map.set(tick, origSource, files);
     };
     this
   }
@@ -496,11 +492,11 @@ class DataMapValue{
       | (None(), Some((tick, v, w))) ->
         yield (tick, v, w, Array[]);
         !right = tombsIter.next()
-      | (Some((tick, k, (w, v))), None()) ->
-        yield (tick, k, w, v);
+      | (Some((tick, k, v)), None()) ->
+        yield (tick, k, k, v);
         !left = mapIter.next()
-      | (Some((tick, k, (w, v))), Some((_, k2, _))) if (k < k2) ->
-        yield (tick, k, w, v);
+      | (Some((tick, k, v)), Some((_, k2, _))) if (k < k2) ->
+        yield (tick, k, k, v);
         !left = mapIter.next()
       | (Some((t1, k1, _)), Some((t2, k2, w))) if (k1 == k2 && t1 == t2) ->
         yield (t2, k2, w, Array[]);
@@ -524,13 +520,13 @@ class DataMapValue{
       | (None(), Some((v, w, tick))) ->
         yield (tick.current, v, w, Array[]);
         !right = tombsIter.next()
-      | (Some((k, (w, v), tick)), None()) ->
-        yield (tick.current, k, w, v);
+      | (Some((k, v, tick)), None()) ->
+        yield (tick.current, k, k, v);
         !left = mapIter.next()
-      | (Some((k, (w, v), tick)), Some((k2, _, _))) if (k < k2) ->
-        yield (tick.current, k, w, v);
+      | (Some((k, v, tick)), Some((k2, _, _))) if (k < k2) ->
+        yield (tick.current, k, k, v);
         !left = mapIter.next()
-      | (Some((k, (w, v), tick)), Some((k2, _, _))) if (k == k2) ->
+      | (Some((k, v, tick)), Some((k2, w, _))) if (k == k2) ->
         yield (tick.current, k, w, v);
         !left = mapIter.next();
         !right = tombsIter.next()
@@ -544,13 +540,13 @@ class DataMapValue{
   fun maybeGet(source: Path): ?Array<File> {
     this.map.maybeGet(source) match {
     | None() -> if (this.tombs.containsKey(source)) Some(Array[]) else None()
-    | Some(x) -> Some(x.i1)
+    | Some(x) -> Some(x)
     }
   }
 }
 
 class DataMap<K: Orderable> private {
-  data: DMap<K, DMap<Path, (Path, Array<File>)>> = Nil(),
+  data: DMap<K, DMap<Path, Array<File>>> = Nil(),
   tombs: DMap<K, DMap<Path, Path>> = Nil(),
   nbrEntries: Int = 0,
 } {
@@ -584,7 +580,7 @@ class DataMap<K: Orderable> private {
 
   // The modified values of `k` by source, without its tombs: reads only need
   // these (see EagerDir.getArrayRaw).
-  fun maybeGetValues(k: K): ?DMap<Path, (Path, Array<File>)> {
+  fun maybeGetValues(k: K): ?DMap<Path, Array<File>> {
     this.data.maybeGet(k)
   }
 
@@ -891,6 +887,7 @@ base class EagerDir protected {
   protected purgedSources: SortedMap<Key, SortedSet<Key>> = SortedMap[],
   protected purgedTicks: DMap<Key, Bool> = DMap::empty(),
   protected digests: SortedMap<Key, String> = SortedMap[],
+  feeds: SortedSet<DirName> = SortedSet[],
 } extends Dir {
   fun isPurgedTransient(): Bool {
     this.purged && this.storage != DSPersisted()
@@ -1002,6 +999,18 @@ base class EagerDir protected {
   }
   fun withTimeStack(timeStack: TimeStack): this {
     this with {timeStack}
+  }
+
+  fun withFeeds(feeds: SortedSet<DirName>): this {
+    this with {feeds}
+  }
+
+  fun addFeed(feedName: DirName): this {
+    this with {feeds => this.feeds.set(feedName)}
+  }
+
+  fun removeFeed(feedName: DirName): this {
+    this with {feeds => this.feeds.remove(feedName)}
   }
 
   // Count physical buffers separately from compacted rows: newer entries can
@@ -1126,59 +1135,6 @@ base class EagerDir protected {
     this
   }
 
-  protected fun writeDiff(
-    isReset: Bool,
-    changes: mutable Iterator<Key>,
-    writer: mutable Debug.BufferedWriter,
-    entity: String, // the name that this dir goes under during replication
-    format: OutputFormat,
-    filter: (Key -> Bool),
-    destinationTime: ?Tick,
-    checkpointInterval: Int = Int::max,
-    contextOpt: ?mutable Context = None(),
-  ): Bool {
-    if (isReset) {
-      theirTime = destinationTime match {
-      | None() -> ""
-      | Some(t) -> ` ${t.value}`
-      };
-      writer.write(`^${entity}${theirTime}\n`);
-      writer.write("!rebuild\n");
-      return true
-    };
-
-    changesWritten = 0;
-
-    for (key in changes) {
-      if (!filter(key)) continue;
-      if (changesWritten % checkpointInterval == 0) {
-        // output a header for the dir
-        theirTime = destinationTime match {
-        | None() -> ""
-        | Some(t) -> ` ${t.value}`
-        };
-        writer.write(`^${entity}${theirTime}\n`)
-      };
-      values = contextOpt match {
-      | Some(ctx) -> this.getArrayOrRecomputeRaw(ctx, key)
-      | None() -> this.getArrayRaw(key)
-      };
-      if (values.size() == 0) {
-        writer.write(key.toKVStringRemove(format))
-      } else {
-        key.writeKVString(writer.write, format, values);
-      };
-      !changesWritten = changesWritten + 1;
-      if (changesWritten % checkpointInterval == 0) {
-        writer.write(":0\n");
-        writer.flush();
-        flushStdout();
-      };
-    };
-
-    changesWritten > 0
-  }
-
   protected fun purgeOld(): FixedSourceMap {
     current = 0;
     acc = mutable Vector[];
@@ -1219,21 +1175,26 @@ base class EagerDir protected {
         this.fixedData.data.size() + 1.shl(this.data.data.getHeight()),
       );
       tombs = Vector::mcreate(
-        this.fixedData.tombs.size() + 1.shl(this.data.tombs.getHeight()),
+        if (this.input) {
+          this.fixedData.tombs.size() + 1.shl(this.data.tombs.getHeight())
+        } else {
+          0
+        },
       );
       lastOpt: ?(Tick, Path, Path, Key, Array<File>) = None();
 
       addHelper = lastRow -> {
         if (lastRow.i4.size() > 0) {
+          rowTick = if (this.input) lastRow.i0 else Tick(0);
           data.push(
             FixedRow(
               lastRow.i3,
               lastRow.i4,
               lastRow.i1,
-              TickRange::create(lastRow.i0),
+              TickRange::create(rowTick),
             ),
           );
-        } else if (lastRow.i0 > limit) {
+        } else if (this.input && lastRow.i0 > limit) {
           tombs.push(
             FixedRow(
               lastRow.i3,
@@ -1328,7 +1289,7 @@ base class EagerDir protected {
     }
   }
 
-  protected fun getAllKeysWithValues(): SortedSet<Key> {
+  fun getAllKeysWithValues(): SortedSet<Key> {
     if (this.isPurgedTransient()) {
       return this.keys()
     };
@@ -1343,19 +1304,32 @@ base class EagerDir protected {
     result
   }
 
-  fun getChangesAfter(tick: Tick): (Bool, SortedSet<Key>) {
+  // Delta query restricted to input directories (which retain per-entry ticks
+  // and tombstones) for cross-context synchronization (`import` / SKDB
+  // `importNext`). Derived directories strip ticks and tombstones and must be
+  // observed via `FeedDir`.
+  fun inputChangesAfter(
+    tick: Tick,
+    includeAllOnReset: Bool = true,
+  ): (Bool, SortedSet<Key>) {
+    invariant(
+      this.input,
+      "inputChangesAfter is only valid on input directories; use FeedDir for derived directories",
+    );
     this.tombLimit match {
     | Some(limit) if (tick.value <= limit.value) ->
-      return (true, this.getAllKeysWithValues())
+      return (
+        true,
+        if (includeAllOnReset) this.getAllKeysWithValues() else SortedSet[],
+      )
     | _ -> void
     };
-    new = this.data.getChangesAfter(tick);
-    old = this.fixedData.getChangesAfter(tick);
-    result = new.union(old);
-    if (!this.purgedTicks.isEmpty()) {
-      !result = result.union(this.purgedTicks.getChangesAfter(tick))
-    };
-    (false, result)
+    (
+      false,
+      this.data.getChangesAfter(tick).union(
+        this.fixedData.getChangesAfter(tick),
+      ),
+    )
   }
 
   protected static fun fixedMapData(
@@ -1980,7 +1954,7 @@ base class EagerDir protected {
     this.data.maybeGetValues(key) match {
     | None() -> this.fixedData.getFilesExcept(key, None())
     | Some(
-      Node{key => source, value => (_, files), left => Nil(), right => Nil()},
+      Node{key => source, value => files, left => Nil(), right => Nil()},
     ) ->
       if (files.isEmpty()) {
         this.fixedData.getFilesExcept(key, Some(source))
@@ -2057,7 +2031,7 @@ base class EagerDir protected {
       fixed = FixedDataMapIterator::create(fixedIter);
 
       for (sourceFilesTick in modified.map.itemsWithTick()) {
-        (source, (_writer, files), tickRange) = sourceFilesTick;
+        (source, files, tickRange) = sourceFilesTick;
         tick = tickRange.current;
         while (!fixed.isEnd() && fixed.current().i1 < source) {
           if (fixed.current().i3.size() > 0) {
@@ -2559,6 +2533,7 @@ base class EagerDir protected {
                   !map = map.set(
                     context.getTick(),
                     false,
+                    this.input,
                     opkSrc,
                     opkSrc,
                     out.toArray(),
@@ -2582,7 +2557,14 @@ base class EagerDir protected {
       origSource,
       k,
     ).next() is Some _;
-    !map = map.set(context.getTick(), isMasking, origSource, writer, rvalues);
+    !map = map.set(
+      context.getTick(),
+      isMasking,
+      this.input,
+      origSource,
+      writer,
+      rvalues,
+    );
 
     mergedTransient: ?Array<File> = None();
     if (this.storage != DSPersisted()) {
@@ -2592,7 +2574,7 @@ base class EagerDir protected {
         } else {
           first: ?Array<File> = None();
           acc: ?mutable Vector<File> = None();
-          for ((_, arr) in map.map.values()) {
+          for (arr in map.map.values()) {
             if (arr.isEmpty()) continue;
             acc match {
             | Some(v) -> for (f in arr) v.push(f)
@@ -2629,10 +2611,10 @@ base class EagerDir protected {
               for (f in arr) v.push(f)
             };
             !left = fixedIter.next()
-          | (None(), Some((_, entry))) ->
-            for (f in entry.i1) v.push(f);
+          | (None(), Some((_, arr))) ->
+            for (f in arr) v.push(f);
             !right = mapIter.next()
-          | (Some((_, src1, arr1)), Some((src2, entry2))) ->
+          | (Some((_, src1, arr1)), Some((src2, arr2))) ->
             src1.compare(src2) match {
             | LT() ->
               if (!map.map.containsKey(src1) && !map.tombs.containsKey(src1)) {
@@ -2640,10 +2622,10 @@ base class EagerDir protected {
               };
               !left = fixedIter.next()
             | GT() ->
-              for (f in entry2.i1) v.push(f);
+              for (f in arr2) v.push(f);
               !right = mapIter.next()
             | EQ() ->
-              for (f in entry2.i1) v.push(f);
+              for (f in arr2) v.push(f);
               !left = fixedIter.next();
               !right = mapIter.next()
             }
@@ -2673,8 +2655,8 @@ base class EagerDir protected {
                   !srcs = srcs.set(src.baseName)
                 }
               };
-              for ((src, entry) in map.map.items()) {
-                if (!entry.i1.isEmpty()) {
+              for ((src, arr) in map.map.items()) {
+                if (!arr.isEmpty()) {
                   !srcs = srcs.set(src.baseName)
                 }
               };
@@ -2778,6 +2760,9 @@ base class EagerDir protected {
     };
 
     context.addDirty(this.typed(), k);
+    if (!this.feeds.isEmpty()) {
+      context.markFeedsDirty(this.feeds, k);
+    };
     path = Path::create(this.dirName, k);
 
     if (this.totalSize != totalSize) {
@@ -3204,6 +3189,10 @@ base class EagerDir protected {
     this.totalSize == 0
   }
 
+  fun unsafeIsEmpty(): Bool {
+    this.totalSize == 0
+  }
+
   fun write(context: mutable Context, baseName: Key, value: File): void {
     this.checkWritable(context);
     this.unsafeWrite(context, baseName, value);
@@ -3222,71 +3211,12 @@ base class EagerDir protected {
     this.unsafeWriteArray(context, baseName, Array[]);
   }
 
-  fun notifySubWatch(
-    start: Tick,
-    tick: Tick,
-    nWatch: NWatch,
-    contextOpt: ?mutable Context = None(),
-  ): void {
-    (init, keys) = if (this.created >= start || start <= nWatch.from) {
-      (true, this.keys())
-    } else {
-      this.getChangesAfter(start)
-    };
-    if (init || !keys.isEmpty()) {
-      result = mutable Vector[];
-      for (key in keys) {
-        values = contextOpt match {
-        | Some(ctx) -> this.getArrayOrRecomputeRaw(ctx, key)
-        | None() -> this.getArrayRaw(key)
-        };
-        result.push((key, values))
-      };
-      fn = (nWatch as TNWatch<Key, File> _).fn;
-      fn(result.toArray(), tick, !init)
-    }
-  }
-
-  fun notifySubUpdates(
-    startOpt: ?Tick,
-    writer: mutable Debug.BufferedWriter,
-    entity: String,
-    format: OutputFormat,
-    filter: (Key -> Bool),
-    destinationTime: ?Tick,
-    contextOpt: ?mutable Context = None(),
-  ): Bool {
-    (shouldRebuild, changes) = startOpt match {
-    | Some(start) ->
-      (shouldRebuild, changes) = this.getChangesAfter(start);
-      (shouldRebuild, changes.iterator())
-    | None() ->
-      if (this.isPurgedTransient()) {
-        (false, this.keys().iterator())
-      } else {
-        (false, this.unsafeGetFileIterNoReducer(None()).map(pair -> pair.i0))
-      }
-    };
-    producedOutput = this.writeDiff(
-      shouldRebuild,
-      changes,
-      writer,
-      entity,
-      format,
-      filter,
-      destinationTime,
-      Int::max,
-      contextOpt,
-    );
-    producedOutput
-  }
-
   fun import{targetCtx: mutable Context, tick: Tick}: void {
     if (!this.input || this.creator is Some _) {
       return void
     };
 
-    (isReset, changedKeys) = this.getChangesAfter(tick);
+    (isReset, changedKeys) = this.inputChangesAfter(tick);
     targetCtx.unsafeMaybeGetDir(this.dirName) match {
     | None() -> void
     | Some(EagerDir{input => true}) ->

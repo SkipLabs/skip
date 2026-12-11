@@ -34,53 +34,25 @@ open base class FPostponable(created: Tick) extends Postponable {
 /* Sessions. */
 /*****************************************************************************/
 
-base class CmdMultipleDirs {
-  children =
-  | NUpdates{fileName: String}
-  | NNotify{fileName: String}
-  | NTail()
+base class CmdKind {
+  fun isAffected(
+    context: readonly Context,
+    start: Tick,
+    changedDirNames: SortedSet<DirName>,
+  ): Bool;
+
+  fun notify(context: readonly Context, sub: Sub, start: Tick): void;
+
+  overridable fun close(): void {
+    void
+  }
 }
-
-base class CmdKind
-
-class NMultipleDirs(CmdMultipleDirs, Array<DirSub>) extends CmdKind
-
-base class NWatch{
-  dirNameGetter: readonly Context ~> DirName,
-  from: Tick,
-  close: () ~> void,
-} extends CmdKind
-
-class TNWatch<K: Key, F: File>{
-  fn: (Array<(K, Array<F>)>, Tick, Bool) ~> void,
-} extends NWatch
 
 value class Sub(
   lock: Mutex,
   cond: Condition,
   cmd: CmdKind,
   destinationSource: ?Int,
-) {
-  fun dirNames(context: readonly Context): mutable Iterator<DirName> {
-    this.cmd match {
-    | NWatch{dirNameGetter} -> Some(dirNameGetter(context)).iterator()
-    | NMultipleDirs(_, dirSubs) ->
-      dirSubs.iterator().map(dirSub -> dirSub.dirName)
-    }
-  }
-}
-
-class DirSub(
-  dirName: DirName,
-  entity: String,
-  format: OutputFormat,
-  // the watermark is per-dir because tables can be added and removed
-  // from the mirror-set: they don't necessarily all move forward in
-  // lock-step.
-  getDestinationWatermark: (readonly Context) ~> ?Tick,
-  // this is a dir-specific filter
-  filter: (readonly Context, Bool, DirName) ~> (Key -> Bool) = (_, _, _) ~>
-    (_ -> true),
 )
 
 /*****************************************************************************/
@@ -1224,6 +1196,25 @@ mutable class Context private {
     Tick(ctx.getTick().value - 1000),
   mutable sourceOverride: ?Path = None(),
   mutable fromContext: ?Context = None(),
+  private mutable feeds: SortedMap<DirName, FeedDir> = SortedMap[],
+  private mutable feedsByTarget: SortedMap<
+    DirName,
+    SortedSet<DirName>,
+  > = SortedMap[],
+  private mutable feedNextPurge: SortedMap<DirName, Tick> = SortedMap[],
+  private mutable feedPurgeQueue: SortedMap<
+    Tick,
+    SortedSet<DirName>,
+  > = SortedMap[],
+  private mutable feedsWithWatermarks: SortedSet<DirName> = SortedSet[],
+  private mutable dirtyFeeds: SortedMap<DirName, DirtyFeedKeys> = SortedMap[],
+  private mutable dirtyFeedResets: SortedSet<DirName> = SortedSet[],
+  private mutable changedFeeds: SortedSet<DirName> = SortedSet[],
+  private mutable changedFeedsTick: Tick = Tick(0),
+  private mutable deletedDirs: SortedMap<
+    Tick,
+    SortedSet<DirName>,
+  > = SortedMap[],
 } {
   static fun create{
     canReuse: CanReuse = CRIfMatch(),
@@ -1379,7 +1370,8 @@ mutable class Context private {
       );
       this.!dirtyReaders = this.dirtyReaders.remove(dirName);
       this.!deps = this.deps.removeDir(dirName);
-      this.setDir(DeletedDir::ofDir(ldir));
+      this.!dirs = this.dirs.remove(dirName);
+      this.recordDeletedDir(dirName);
       this.updateDirtyReaders(Path::dirTag(dirName))
     | _ -> void
     }
@@ -1456,9 +1448,9 @@ mutable class Context private {
     if (this.unsafeMaybeGetEagerDir(dirName).isSome()) {
       throw DirAlreadyExists(dirName)
     };
-    from.unsafeGetDir(dirName) match {
-    | DeletedDir _ -> false
-    | lazy @ LazyDir _ ->
+    from.unsafeMaybeGetDir(dirName) match {
+    | None() -> false
+    | Some(lazy @ LazyDir _) ->
       if (this.lazyByteBudget.isSome()) {
         oldBytes = this.unsafeMaybeGetLazyDir(dirName)
           .map(d -> d.totalEntryBytes())
@@ -1480,7 +1472,7 @@ mutable class Context private {
         this.setDir(if (lazy.isBytesTracked()) lazy.clearEntryBytes() else lazy)
       };
       true
-    | eager @ EagerDir _ ->
+    | Some(eager @ EagerDir _) ->
       if (eager.input) {
         this.setDir(eager)
       } else {
@@ -1626,6 +1618,16 @@ mutable class Context private {
       purgeFrom => this.purgeFrom,
       sourceOverride => this.sourceOverride,
       fromContext => this.fromContext,
+      feeds => this.feeds,
+      feedsByTarget => this.feedsByTarget,
+      feedNextPurge => this.feedNextPurge,
+      feedPurgeQueue => this.feedPurgeQueue,
+      feedsWithWatermarks => this.feedsWithWatermarks,
+      dirtyFeeds => this.dirtyFeeds,
+      dirtyFeedResets => this.dirtyFeedResets,
+      changedFeeds => this.changedFeeds,
+      changedFeedsTick => this.changedFeedsTick,
+      deletedDirs => this.deletedDirs,
     }
   }
 
@@ -1672,6 +1674,16 @@ mutable class Context private {
     this.!purgeFrom = ctx.purgeFrom;
     this.!sourceOverride = ctx.sourceOverride;
     this.!fromContext = ctx.fromContext;
+    this.!feeds = ctx.feeds;
+    this.!feedsByTarget = ctx.feedsByTarget;
+    this.!feedNextPurge = ctx.feedNextPurge;
+    this.!feedPurgeQueue = ctx.feedPurgeQueue;
+    this.!feedsWithWatermarks = ctx.feedsWithWatermarks;
+    this.!dirtyFeeds = ctx.dirtyFeeds;
+    this.!dirtyFeedResets = ctx.dirtyFeedResets;
+    this.!changedFeeds = ctx.changedFeeds;
+    this.!changedFeedsTick = ctx.changedFeedsTick;
+    this.!deletedDirs = ctx.deletedDirs;
   }
 
   readonly fun getReads(): SortedSet<Path> {
@@ -1903,7 +1915,10 @@ mutable class Context private {
     newValues: ?Array<File> = None(),
   ): void {
     this.flushDeps();
+    skipCurrent = path.baseName is DirTag _;
+    current = if (skipCurrent) this.currentArrow() else None();
     for (reader in this.getDeps(path)) {
+      if (skipCurrent && current == Some(reader)) continue;
       if (this.debugMode) {
         print_string(`DIRTY READER: ${reader} (dependency: ${path})`);
       };
@@ -2158,6 +2173,7 @@ mutable class Context private {
         this.!dirty = SortedMap[];
         this.!dirtyReaders = SortedMap[];
         withChanges = this.checkPostponables();
+        this.flushFeeds();
         if (!withChanges) {
           this.purgeTransientDirs();
           if (
@@ -2219,9 +2235,7 @@ mutable class Context private {
         };
         arrowStart = if (profile) Time.time_ns() else 0;
         this.unsafeMaybeGetDir(childName) match {
-        | None()
-        | Some(DeletedDir _) ->
-          void
+        | None() -> void
         | Some(dir @ LazyDir _) ->
           invariant(parentName == childName);
           // This lazy directory may be invalidated several times before the
@@ -2277,69 +2291,7 @@ mutable class Context private {
   private readonly fun notifySub(sub: Sub, start: Tick): void {
     lock = unfreezeLock(sub.lock);
     mutexLock(lock);
-    sub.cmd match {
-    | NMultipleDirs(NUpdates{fileName}, dirSubs) ->
-      file = IO.File::open(
-        fileName,
-        IO.OpenOptions{
-          write => true,
-          create => true,
-          append => true,
-          mode => 0o777,
-        },
-      );
-      o = x -> _ = file.write_all(x.bytes());
-      writer = mutable Debug.BufferedWriter(o, 4096);
-
-      producedAnyOutput = false;
-      for (dirSub in dirSubs) {
-        dirName = dirSub.dirName;
-        this.unsafeMaybeGetDir(dirName) match {
-        | Some(dir @ EagerDir _) ->
-          startOpt = if (start.value > 0) Some(start) else None();
-          ctxOpt = if (dir.isPurgedTransient()) {
-            Some(this.mclone())
-          } else {
-            None()
-          };
-          producedOutput = dir.notifySubUpdates(
-            startOpt,
-            writer,
-            dirSub.entity,
-            dirSub.format,
-            dirSub.filter(this, false, dirName),
-            dirSub.getDestinationWatermark(this),
-            ctxOpt,
-          );
-          !producedAnyOutput = producedAnyOutput || producedOutput
-        | _ -> void
-        }
-      };
-      if (producedAnyOutput) {
-        // then we need to produce a checkpoint for flushing and committing
-        writer.write(`:${this.tick}\n`);
-        writer.flush();
-        flushStdout();
-      };
-
-      file.close()
-    | NMultipleDirs(NNotify{fileName}, _) ->
-      _ = unixNotify(fileName, Int32::truncate(start.value))
-    | NMultipleDirs(NTail(), _) ->
-      cond = unfreezeCond(sub.cond);
-      _ = condBroadcast(cond)
-    | nWatch @ NWatch{dirNameGetter} ->
-      this.unsafeMaybeGetDir(dirNameGetter(this)) match {
-      | Some(dir @ EagerDir _) ->
-        ctxOpt = if (dir.isPurgedTransient()) {
-          Some(this.mclone())
-        } else {
-          None()
-        };
-        dir.notifySubWatch(start, this.tick, nWatch, ctxOpt)
-      | _ -> void
-      }
-    };
+    sub.cmd.notify(this, sub, start);
     mutexUnlock(lock)
   }
 
@@ -2347,22 +2299,20 @@ mutable class Context private {
     start: Tick,
     ignoredSessions: Set<String> = Set[],
   ): void {
+    if (this.tick == start || this.sessions.isEmpty()) return void;
     changedDirNames = this.getGlobal("CHANGED_DIRS") match {
     | None() -> this.getDirsChangesAfter(start)
     | Some(x @ ChangedDirs _) -> x.value
     | _ -> invariant_violation("Wrong type for CHANGED_DIRS")
     };
-    if (this.tick == start) return void;
     readOnlyWithRegionFold(
       Some(this),
       this.sessions.filter((k, _) -> !ignoredSessions.contains(k)).values(),
       void,
       (ctx, sub, _) ~> {
-        affected = sub.dirNames(ctx.fromSome()).any(dirName ->
-          changedDirNames.contains(dirName)
-        );
-        if (!affected) return void;
-        ctx.fromSome().notifySub(sub, start);
+        c = ctx.fromSome();
+        if (!sub.cmd.isAffected(c, start, changedDirNames)) return void;
+        c.notifySub(sub, start);
       },
     )
   }
@@ -2479,7 +2429,384 @@ mutable class Context private {
   mutable fun setDir(dir: Dir): void {
     this.requireWritable();
     dirName = dir.getDirName();
-    this.!dirs = this.dirs.set(this.tick, dirName, dir);
+    newDir = if (this.feedsByTarget.isEmpty()) {
+      dir
+    } else {
+      dir match {
+      | eager @ EagerDir _ ->
+        this.feedsByTarget.maybeGet(dirName) match {
+        | Some(attached) if (!attached.isEmpty()) ->
+          replaced = this.unsafeMaybeGetEagerDir(dirName) match {
+          | None() -> true
+          | Some(oldDir) -> oldDir.created != eager.created
+          };
+          if (replaced) {
+            for (feedName in attached) {
+              this.maybeGetFeedDir(feedName).each(feed -> {
+                this.clearDirtyFeed(feedName);
+                this.setFeedDir(feed.resetAt(this.tick, Some(dirName)));
+                this.markFeedChanged(feedName)
+              })
+            };
+            eager.withFeeds(eager.feeds.union(attached))
+          } else if (attached.any(f -> !eager.feeds.contains(f))) {
+            eager.withFeeds(eager.feeds.union(attached))
+          } else {
+            dir
+          }
+        | _ -> dir
+        }
+      | _ -> dir
+      }
+    };
+    this.!dirs = this.dirs.set(this.tick, dirName, newDir);
+    if (!this.deletedDirs.isEmpty()) {
+      this.unrecordDeletedDir(dirName)
+    };
+  }
+
+  mutable fun attachFeedTarget(feedName: DirName, targetName: DirName): void {
+    this.requireWritable();
+    cur = this.feedsByTarget.maybeGet(targetName).default(SortedSet[]);
+    this.!feedsByTarget = this.feedsByTarget.set(targetName, cur.set(feedName));
+  }
+
+  mutable fun detachFeedTarget(feedName: DirName, targetName: DirName): void {
+    this.requireWritable();
+    this.feedsByTarget.maybeGet(targetName).each(cur -> {
+      next = cur.remove(feedName);
+      this.!feedsByTarget = if (next.isEmpty()) {
+        this.feedsByTarget.remove(targetName)
+      } else {
+        this.feedsByTarget.set(targetName, next)
+      }
+    })
+  }
+
+  readonly fun feedChangesAfter(
+    targetDirName: DirName,
+    since: Tick,
+    includeAllOnReset: Bool = false,
+  ): (Bool, SortedSet<Key>) {
+    feedName = FeedDir::feedNameForTarget(targetDirName);
+    this.maybeGetFeedDir(feedName) match {
+    | Some(feed) ->
+      dirtyReset =
+        this.tick >= since &&
+        this.dirtyFeedResets.contains(feedName);
+      (isReset, keysArr) = if (dirtyReset) {
+        (true, Array[])
+      } else {
+        feed.changesAfterRawArray(this.tick, since)
+      };
+      if (isReset && includeAllOnReset) {
+        allKeys = this.unsafeMaybeGetEagerDir(targetDirName) match {
+        | Some(dir) -> dir.getAllKeysWithValues()
+        | None() -> SortedSet[]
+        };
+        (true, allKeys)
+      } else if (isReset) {
+        (true, SortedSet[])
+      } else {
+        if (this.tick >= since) {
+          this.dirtyKeysArrayForFeed(feedName).each(dirtyKeys ->
+            !keysArr = mergeSortedDistinctKeys(keysArr, dirtyKeys)
+          )
+        };
+        keys = if (keysArr.isEmpty()) {
+          SortedSet[]
+        } else {
+          SortedSet::createFromSortedDistinct(keysArr)
+        };
+        (false, keys)
+      }
+    | None() ->
+      this.unsafeMaybeGetEagerDir(targetDirName) match {
+      | Some(dir) if (dir.input) ->
+        dir.inputChangesAfter(since, includeAllOnReset)
+      | Some(dir) if (includeAllOnReset) -> (true, dir.getAllKeysWithValues())
+      | _ -> (true, SortedSet[])
+      }
+    }
+  }
+
+  readonly fun hasDirtyKeysForFeed(feedName: DirName): Bool {
+    this.dirtyFeeds.containsKey(feedName)
+  }
+
+  readonly fun dirtyKeysArrayForFeed(feedName: DirName): ?Array<Key> {
+    this.dirtyFeeds.maybeGet(feedName).map(d -> d.toSortedDistinctArray())
+  }
+
+  readonly fun dirtyKeysForFeed(feedName: DirName): ?SortedSet<Key> {
+    this.dirtyKeysArrayForFeed(feedName).map(keys ->
+      if (keys.isEmpty()) {
+        SortedSet[]
+      } else {
+        SortedSet::createFromSortedDistinct(keys)
+      }
+    )
+  }
+
+  readonly fun isFeedDirtyReset(feedName: DirName): Bool {
+    this.dirtyFeedResets.contains(feedName)
+  }
+
+  readonly fun maybeGetFeedDir(feedName: DirName): ?FeedDir {
+    this.feeds.maybeGet(feedName)
+  }
+
+  readonly fun getFeedDir(feedName: DirName): FeedDir {
+    this.feeds.maybeGet(feedName) match {
+    | None() -> invariant_violation(`FeedDir ${feedName} does not exist`)
+    | Some(feed) -> feed
+    }
+  }
+
+  private static fun feedDueTick(feed: FeedDir): ?Tick {
+    feed.oldestJournalTick().map(oldestTick -> {
+      if (feed.minRetainedTicks <= 0) {
+        oldestTick
+      } else {
+        Tick(oldestTick.value + feed.minRetainedTicks)
+      }
+    })
+  }
+
+  private static fun updateFeedPurgeIndex(
+    feedNextPurge: SortedMap<DirName, Tick>,
+    feedPurgeQueue: SortedMap<Tick, SortedSet<DirName>>,
+    feedName: DirName,
+    nextDueOpt: ?Tick,
+  ): (SortedMap<DirName, Tick>, SortedMap<Tick, SortedSet<DirName>>) {
+    prevDueOpt = feedNextPurge.maybeGet(feedName);
+    if (prevDueOpt == nextDueOpt) return (feedNextPurge, feedPurgeQueue);
+    prevDueOpt.each(oldTick -> {
+      feedPurgeQueue.maybeGet(oldTick).each(bucket -> {
+        trimmed = bucket.remove(feedName);
+        !feedPurgeQueue = if (trimmed.isEmpty()) {
+          feedPurgeQueue.remove(oldTick)
+        } else {
+          feedPurgeQueue.set(oldTick, trimmed)
+        }
+      })
+    });
+    nextDueOpt match {
+    | None() -> !feedNextPurge = feedNextPurge.remove(feedName)
+    | Some(newTick) ->
+      !feedNextPurge = feedNextPurge.set(feedName, newTick);
+      bucket = feedPurgeQueue.maybeGet(newTick).default(SortedSet[]);
+      !feedPurgeQueue = feedPurgeQueue.set(newTick, bucket.set(feedName))
+    };
+    (feedNextPurge, feedPurgeQueue)
+  }
+
+  mutable fun setFeedDir(feed: FeedDir): void {
+    this.requireWritable();
+    this.!feeds = this.feeds.set(feed.dirName, feed);
+    (this.!feedNextPurge, this.!feedPurgeQueue) = static::updateFeedPurgeIndex(
+      this.feedNextPurge,
+      this.feedPurgeQueue,
+      feed.dirName,
+      static::feedDueTick(feed),
+    );
+    if (feed.watermarks.isEmpty()) {
+      if (this.feedsWithWatermarks.contains(feed.dirName)) {
+        this.!feedsWithWatermarks = this.feedsWithWatermarks.remove(
+          feed.dirName,
+        )
+      }
+    } else if (!this.feedsWithWatermarks.contains(feed.dirName)) {
+      this.!feedsWithWatermarks = this.feedsWithWatermarks.set(feed.dirName)
+    }
+  }
+
+  mutable fun removeFeedDir(feedName: DirName): void {
+    this.requireWritable();
+    this.!feeds = this.feeds.remove(feedName);
+    (this.!feedNextPurge, this.!feedPurgeQueue) = static::updateFeedPurgeIndex(
+      this.feedNextPurge,
+      this.feedPurgeQueue,
+      feedName,
+      None(),
+    );
+    if (this.feedsWithWatermarks.contains(feedName)) {
+      this.!feedsWithWatermarks = this.feedsWithWatermarks.remove(feedName)
+    }
+  }
+
+  readonly fun getChangedFeeds(): SortedSet<DirName> {
+    this.changedFeeds
+  }
+
+  mutable fun markFeedChanged(feedName: DirName): void {
+    this.requireWritable();
+    if (this.changedFeedsTick != this.tick) {
+      this.!changedFeeds = SortedSet[];
+      this.!changedFeedsTick = this.tick
+    };
+    this.!changedFeeds = this.changedFeeds.set(feedName);
+  }
+
+  mutable fun clearDirtyFeed(feedName: DirName): void {
+    this.requireWritable();
+    this.!dirtyFeeds = this.dirtyFeeds.remove(feedName);
+    if (this.dirtyFeedResets.contains(feedName)) {
+      this.!dirtyFeedResets = this.dirtyFeedResets.remove(feedName)
+    }
+  }
+
+  mutable fun markFeedsDirty(feedNames: SortedSet<DirName>, key: Key): void {
+    this.requireWritable();
+    for (feedName in feedNames) {
+      if (this.dirtyFeedResets.contains(feedName)) continue;
+      existing = this.dirtyFeeds.maybeGet(feedName).default(
+        DirtyFeedKeys::empty(),
+      );
+      limit = this.feeds.maybeGet(feedName)
+        .map(f -> f.maxJournalKeys)
+        .default(100000);
+      existing.add(key, limit) match {
+      | None() ->
+        this.!dirtyFeeds = this.dirtyFeeds.remove(feedName);
+        this.!dirtyFeedResets = this.dirtyFeedResets.set(feedName)
+      | Some(next) ->
+        if (!Runtime.phys_eq(next, existing)) {
+          this.!dirtyFeeds = this.dirtyFeeds.set(feedName, next)
+        }
+      }
+    }
+  }
+
+  mutable fun purgeFeeds(minActiveTick: Tick): void {
+    this.requireWritable();
+    if (this.feedPurgeQueue.isEmpty()) return void;
+    lastTick = Tick(max(1, this.tick.value - 1));
+    loop {
+      this.feedPurgeQueue.minimum() match {
+      | Some((dueTick, names)) if (dueTick <= lastTick) ->
+        for (feedName in names) {
+          this.feeds.maybeGet(feedName) match {
+          | None() ->
+            (
+              this.!feedNextPurge,
+              this.!feedPurgeQueue,
+            ) = static::updateFeedPurgeIndex(
+              this.feedNextPurge,
+              this.feedPurgeQueue,
+              feedName,
+              None(),
+            )
+          | Some(feed) ->
+            purged = feed.purge(lastTick, Some(minActiveTick));
+            if (!Runtime.phys_eq(purged, feed)) {
+              this.!feeds = this.feeds.set(feedName, purged)
+            };
+            nextDue = static::feedDueTick(purged).map(t ->
+              max(t, lastTick.next())
+            );
+            (
+              this.!feedNextPurge,
+              this.!feedPurgeQueue,
+            ) = static::updateFeedPurgeIndex(
+              this.feedNextPurge,
+              this.feedPurgeQueue,
+              feedName,
+              nextDue,
+            )
+          }
+        }
+      | _ -> break void
+      }
+    }
+  }
+
+  fun withPurgedFeeds(minActiveTick: Tick): this {
+    if (this.feedPurgeQueue.isEmpty()) return this;
+    lastTick = Tick(max(1, this.tick.value - 1));
+    this.feedPurgeQueue.minimum() match {
+    | Some((dueTick, _)) if (dueTick <= lastTick) -> void
+    | _ -> return this
+    };
+    feeds = this.feeds;
+    feedNextPurge = this.feedNextPurge;
+    feedPurgeQueue = this.feedPurgeQueue;
+    loop {
+      feedPurgeQueue.minimum() match {
+      | Some((dueTick, names)) if (dueTick <= lastTick) ->
+        for (feedName in names) {
+          feeds.maybeGet(feedName) match {
+          | None() ->
+            (!feedNextPurge, !feedPurgeQueue) = static::updateFeedPurgeIndex(
+              feedNextPurge,
+              feedPurgeQueue,
+              feedName,
+              None(),
+            )
+          | Some(feed) ->
+            purged = feed.purge(lastTick, Some(minActiveTick));
+            if (!Runtime.phys_eq(purged, feed)) {
+              !feeds = feeds.set(feedName, purged)
+            };
+            nextDue = static::feedDueTick(purged).map(t ->
+              max(t, lastTick.next())
+            );
+            (!feedNextPurge, !feedPurgeQueue) = static::updateFeedPurgeIndex(
+              feedNextPurge,
+              feedPurgeQueue,
+              feedName,
+              nextDue,
+            )
+          }
+        }
+      | _ -> break void
+      }
+    };
+    this with {feeds, feedNextPurge, feedPurgeQueue}
+  }
+
+  readonly fun minFeedWatermark(): ?Tick {
+    if (this.feedsWithWatermarks.isEmpty()) return None();
+    acc: ?Tick = None();
+    for (feedName in this.feedsWithWatermarks) {
+      this.feeds.maybeGet(feedName).each(feed -> {
+        for (_ => wm in feed.watermarks) {
+          !acc = acc match {
+          | None() -> Some(wm)
+          | Some(prev) -> Some(min(prev, wm))
+          }
+        }
+      })
+    };
+    acc
+  }
+
+  private mutable fun flushFeeds(): void {
+    if (this.changedFeedsTick != this.tick) {
+      this.!changedFeeds = SortedSet[];
+      this.!changedFeedsTick = this.tick
+    };
+    if (this.dirtyFeeds.isEmpty() && this.dirtyFeedResets.isEmpty()) {
+      return void
+    };
+    for (feedName in this.dirtyFeedResets) {
+      this.maybeGetFeedDir(feedName).each(feed -> {
+        this.setFeedDir(feed.resetAt(this.tick));
+        this.markFeedChanged(feedName)
+      })
+    };
+    this.!dirtyFeedResets = SortedSet[];
+    for (feedName => dirty in this.dirtyFeeds) {
+      this.maybeGetFeedDir(feedName).each(feed -> {
+        keys = dirty.toSortedDistinctArray();
+        updated = feed
+          .recordChangesArray(this.tick, keys)
+          .enforceMaxJournalKeys();
+        this.setFeedDir(updated);
+        this.markFeedChanged(feedName)
+      })
+    };
+    this.!dirtyFeeds = SortedMap[];
   }
 
   mutable fun getDir(dirName: DirName): Dir {
@@ -2560,9 +2887,7 @@ mutable class Context private {
 
   readonly fun unsafeMaybeGetEagerDir(dirName: DirName): ?EagerDir {
     this.unsafeMaybeGetDir(dirName) match {
-    | None()
-    | Some(DeletedDir _) ->
-      None()
+    | None() -> None()
     | Some(d @ EagerDir _) -> Some(d)
     | Some(LazyDir _) ->
       invariant_violation("unsafeMaybeGetEagerDir: Was expecting EagerDir")
@@ -2578,9 +2903,7 @@ mutable class Context private {
 
   mutable fun maybeGetLazyDir(dirName: DirName): ?LazyDir {
     this.maybeGetDir(dirName) match {
-    | None()
-    | Some(DeletedDir _) ->
-      None()
+    | None() -> None()
     | Some(d @ LazyDir _) -> Some(d)
     | Some(EagerDir _) ->
       invariant_violation("maybeGetLazyDir: Was expecting LazyDir")
@@ -2589,13 +2912,58 @@ mutable class Context private {
 
   mutable fun maybeGetEagerDir(dirName: DirName): ?EagerDir {
     this.maybeGetDir(dirName) match {
-    | None()
-    | Some(DeletedDir _) ->
-      None()
+    | None() -> None()
     | Some(d @ EagerDir _) -> Some(d)
     | Some(LazyDir _) ->
       invariant_violation("maybeGetEagerDir: Was expecting EagerDir")
     }
+  }
+
+  readonly fun hasDeletedDir(dirName: DirName): Bool {
+    if (this.unsafeMaybeGetDir(dirName).isSome()) return false;
+    for (_ => names in this.deletedDirs) {
+      if (names.contains(dirName)) return true
+    };
+    false
+  }
+
+  private mutable fun recordDeletedDir(dirName: DirName): void {
+    cur = this.deletedDirs.maybeGet(this.tick).default(SortedSet[]);
+    this.!deletedDirs = this.deletedDirs.set(this.tick, cur.set(dirName));
+  }
+
+  private mutable fun unrecordDeletedDir(dirName: DirName): void {
+    updated = this.deletedDirs;
+    for (tick => cur in this.deletedDirs) {
+      if (cur.contains(dirName)) {
+        next = cur.remove(dirName);
+        !updated = if (next.isEmpty()) {
+          updated.remove(tick)
+        } else {
+          updated.set(tick, next)
+        }
+      }
+    };
+    this.!deletedDirs = updated
+  }
+
+  fun purgeDeletedDirs(minActiveTick: Tick): this {
+    if (this.deletedDirs.isEmpty()) return this;
+    deletedDirs = this.deletedDirs;
+    loop {
+      deletedDirs.minimum() match {
+      | Some((oldestTick, _)) if (oldestTick < minActiveTick) ->
+        !deletedDirs = deletedDirs.remove(oldestTick)
+      | _ -> break void
+      }
+    };
+    this with {deletedDirs}
+  }
+
+  readonly fun deletedDirsCount(): Int {
+    acc = 0;
+    for (_ => names in this.deletedDirs) !acc = acc + names.size();
+    acc
   }
 
   mutable fun removeDir(dirName: DirName): void {
@@ -2605,6 +2973,15 @@ mutable class Context private {
     this.unsafeMaybeGetEagerDir(dirName) match {
     | None() -> void
     | Some(dir) ->
+      this.feedsByTarget.maybeGet(dirName).each(attached -> {
+        for (feedName in attached) {
+          this.maybeGetFeedDir(feedName).each(feed -> {
+            this.clearDirtyFeed(feedName);
+            this.setFeedDir(feed.resetAt(this.tick));
+            this.markFeedChanged(feedName)
+          })
+        }
+      });
       for (parentName => _ in dir.parents) {
         this.unsafeMaybeGetEagerDir(parentName) match {
         | None() -> continue
@@ -2615,11 +2992,7 @@ mutable class Context private {
       // Do not perform deletion if source corresponding dir is already deleted
       if (
         this.fromContext match {
-        | Some(from) ->
-          from.unsafeMaybeGetDir(dirName) match {
-          | Some(DeletedDir _) -> false
-          | _ -> true
-          }
+        | Some(from) -> !from.hasDeletedDir(dirName)
         | _ -> true
         }
       ) dir.optOnDelete.each(this.postpone);
@@ -2628,7 +3001,8 @@ mutable class Context private {
       this.!deps = this.deps.removeDir(dirName);
       this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(dirName);
       this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
-      this.setDir(DeletedDir::ofDir(dir))
+      this.!dirs = this.dirs.remove(dirName);
+      this.recordDeletedDir(dirName)
     };
   }
 
@@ -2755,7 +3129,11 @@ mutable class Context private {
   }
 
   readonly fun getDirsChangesAfter(start: Tick): SortedSet<DirName> {
-    this.dirs.getChangesAfter(start)
+    acc = this.dirs.getChangesAfter(start);
+    for ((_, names) in this.deletedDirs.itemsAfter(Some(start))) {
+      !acc = acc.union(names)
+    };
+    acc
   }
 
   mutable fun addToPurge(dirName: DirName): void {
@@ -2814,6 +3192,10 @@ private class Dirs{private state: DMap<DirName, Dir> = DMap::empty()} {
     !this.state = this.state.set(tick, key, value);
     this
   }
+  fun remove(key: DirName): this {
+    !this.state = this.state.remove(key);
+    this
+  }
   fun maybeGet(key: DirName): ?Dir {
     this.state.maybeGet(key)
   }
@@ -2850,7 +3232,7 @@ fun import(
   changedDirNames = sourceCtx.getDirsChangesAfter(tick);
   for (dirName in changedDirNames) {
     sourceCtx.unsafeMaybeGetDir(dirName) match {
-    | Some(DeletedDir{}) -> targetCtx.removeDir(dirName)
+    | None() -> targetCtx.removeDir(dirName)
     | Some(dir @ EagerDir _) -> dir.import{targetCtx, tick}
     | _ -> void
     }
@@ -3023,13 +3405,43 @@ class Fork(
   postponables: Queue<FPostponable> = Queue[],
 )
 
-class Contexts(main: Context, forks: SortedMap<String, Fork> = SortedMap[]) {
+class ContextSnapshot(context: Context, tick: Tick)
+
+class Contexts(
+  main: Context,
+  forks: SortedMap<String, Fork> = SortedMap[],
+  snapshots: SortedMap<String, ContextSnapshot> = SortedMap[],
+) {
   //
   fun get(optName: ?String): Context {
     optName match {
     | Some(name) -> this.forks[name].context
     | _ -> this.main
     }
+  }
+
+  fun minActiveTick(): Tick {
+    acc = this.main.getTick();
+    for (_ => fork in this.forks) !acc = min(acc, fork.from);
+    for (_ => snap in this.snapshots) !acc = min(acc, snap.tick);
+    acc
+  }
+
+  fun withSnapshot(
+    name: String,
+    from: ?String = None(),
+  ): (Contexts, ContextSnapshot) {
+    invariant(
+      !this.snapshots.containsKey(name),
+      `ContextSnapshot '${name}' is already active.`,
+    );
+    ctx = this.get(from);
+    snap = ContextSnapshot(ctx, ctx.getTick());
+    (this with {snapshots => this.snapshots.set(name, snap)}, snap)
+  }
+
+  fun withoutSnapshot(name: String): Contexts {
+    this with {snapshots => this.snapshots.remove(name)}
   }
 
   fun check(
@@ -3056,7 +3468,14 @@ class Contexts(main: Context, forks: SortedMap<String, Fork> = SortedMap[]) {
       !this.forks = this.forks.set(name, fork)
     | _ ->
       invariant(remaining.isEmpty(), "No actions can be postponed on main");
-      !this.main = context
+      !this.main = context;
+      minTick = this.minActiveTick();
+      deletedKeepTick = this.main.minFeedWatermark()
+        .map(wm -> min(minTick, wm))
+        .default(minTick);
+      !this.main = this.main.purgeDeletedDirs(deletedKeepTick).withPurgedFeeds(
+        minTick,
+      )
     };
     ContextsWithActions(this, unsafe_chill_trust_me(todo))
   }
@@ -3298,6 +3717,83 @@ native fun pallocCompactIfNeededSync(threshold: Float, sync: UInt32): Int;
 fun gContextInit(context: Context, fork: ?String = None()): void {
   invariant(fork.isNone(), "Init can only be used to init main context");
   gContextsInit(Contexts(context))
+}
+
+// Borrow an immutable snapshot of `from` (default: main) by registering it in
+// `Contexts.snapshots`. While registered, `sk_context_sync_commit` preserves
+// the snapshot in shared memory with zero copying and `minActiveTick()` stays
+// pinned at or below `snap.tick`.
+// Untracked because these read/mutate global `Contexts` state outside tracked
+// dependencies (preventing CSE from merging calls); `@allow_tracked_call`
+// keeps tracked callers such as `FeedDispatcher.flushFromContexts` compiling.
+@allow_tracked_call
+untracked fun acquireContextSnapshot(
+  name: String,
+  from: ?String = None(),
+  isSync: Bool = false,
+): ContextSnapshot {
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
+  if (!contexts.has(from)) {
+    gUnsafeFree(contexts);
+    gGlobalUnlock();
+    invariant_violation(`Source context '${from}' doesn't exist.`)
+  };
+  if (contexts.snapshots.containsKey(name)) {
+    gUnsafeFree(contexts);
+    gGlobalUnlock();
+    invariant_violation(`ContextSnapshot '${name}' is already active.`)
+  };
+  (new_contexts, snap) = contexts.withSnapshot(name, from);
+  gUnsafeFree(contexts);
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gContextsReplaceNoLock(new_contexts, sync);
+  gGlobalUnlock();
+  snap
+}
+
+@allow_tracked_call
+untracked fun releaseContextSnapshot(name: String, isSync: Bool = false): void {
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
+  if (!contexts.snapshots.containsKey(name)) {
+    gUnsafeFree(contexts);
+    gGlobalUnlock();
+    return void
+  };
+  new_contexts = contexts.withoutSnapshot(name);
+  gUnsafeFree(contexts);
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gContextsReplaceNoLock(new_contexts, sync);
+  gGlobalUnlock();
+}
+
+@allow_tracked_call
+untracked fun withContextSnapshot<T>(
+  name: String,
+  f: ContextSnapshot -> T,
+  from: ?String = None(),
+): T {
+  snap = acquireContextSnapshot(name, from);
+  try {
+    res = f(snap);
+    releaseContextSnapshot(name);
+    res
+  } catch {
+  | exn ->
+    releaseContextSnapshot(name);
+    throw exn
+  }
+}
+
+@allow_tracked_call
+untracked fun getMinActiveTick(): Tick {
+  gGlobalLock();
+  contexts = gContextsGetNoLock();
+  minTick = contexts.minActiveTick();
+  gUnsafeFree(contexts);
+  gGlobalUnlock();
+  minTick
 }
 
 @debug
