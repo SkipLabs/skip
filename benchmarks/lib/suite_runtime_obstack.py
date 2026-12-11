@@ -10,8 +10,10 @@ from .bench_harness import (
     BENCH_ROOT,
     MetricResult,
     RunConfig,
+    SkipBenchmark,
     Toolchain,
     build_c_bench_binary,
+    build_wasm_bench_module,
     parse_json_metrics,
 )
 from .catalog import BenchmarkDef, register
@@ -138,4 +140,81 @@ _make_obstack_bench(
     "SKIP_copy_with_pages on 138k-obj sparse 16w/72w multi-page graph (80%/10% outer)",
     [2091, 2096],
     ["outer80_ms", "outer10_ms"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Wasm32 (SKIP32) obstack allocation & SKIP_copy_with_pages benchmark
+# ---------------------------------------------------------------------------
+
+_WASM_OBSTACK_EXPORTS = [
+    "bench_init",
+    "bench_alloc_small",
+    "bench_copy_external_root",
+    "bench_copy_graph_setup",
+    "bench_copy_graph_run",
+    "bench_copy_graph_teardown",
+    "bench_get_last_pages",
+    "bench_get_last_footprint_bytes",
+    "bench_get_copy_inner_pages",
+]
+
+
+def _prep_wasm_obstack(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
+    if not tc.wasm_ld or not tc.node:
+        raise SkipBenchmark("requires wasm-ld and node")
+    return build_wasm_bench_module(
+        cfg,
+        tc,
+        BENCH_ROOT / "runtime" / "bench_wasm_obstack.c",
+        "bench_wasm_obstack",
+        _WASM_OBSTACK_EXPORTS,
+        tag=tag,
+    )
+
+
+def _run_wasm_obstack(
+    wasm_path: Path, cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    assert tc.node is not None
+    cmd = [
+        tc.node,
+        str(BENCH_ROOT / "runtime" / "bench_wasm_obstack.mjs"),
+        str(wasm_path),
+    ]
+    if cfg.quick:
+        cmd.append("--quick")
+    out = subprocess.check_output(cmd, text=True)
+    return parse_json_metrics(out)
+
+
+register(
+    BenchmarkDef(
+        id="runtime-obstack/wasm-obstack-alloc-copy",
+        suite="runtime-obstack",
+        description="Wasm32 (SKIP32) small-object obstack alloc latency/footprint & multi-page SKIP_copy_with_pages",
+        source_paths=[
+            "skiplang/prelude/runtime/obstack.c",
+            "skiplang/prelude/runtime/copy.c",
+            "skiplang/prelude/runtime/memory.c",
+            "skiplang/prelude/runtime/stack.c",
+            "skiplang/prelude/runtime/runtime.h",
+            "skiplang/prelude/runtime/runtime32_specific.c",
+            "skiplang/prelude/preamble/preamble32.ll",
+        ],
+        prs=[1684, 2057, 2091, 2096, 2099],
+        metrics_desc=[
+            "alloc_16b_ns",
+            "alloc_32b_ns",
+            "alloc_32b_footprint_mb",
+            "alloc_32b_pages",
+            "copy_ext_root_ns",
+            "copy_graph_ms",
+            "copy_mobjs_s",
+            "copy_pages",
+        ],
+        prepare_fn=_prep_wasm_obstack,
+        run_once_fn=_run_wasm_obstack,
+        tags=["wasm", "runtime", "obstack"],
+    )
 )
