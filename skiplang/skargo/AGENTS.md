@@ -18,6 +18,7 @@
   With a locally built stage1 compiler:
   `PATH="$PWD/../compiler/stage1/bin:$PATH" SKTEST_SKCOPT=--release SKTEST_JOBS=4 ../../bin/run-sktest.sh`
   Filter one suite: `skargo test <filter>` (e.g. `skargo test incremental_build`).
+- **Benchmarks** (from repo root): `./benchmarks/run.py run compiler/skargo-shared-target-dir` (`--suite compiler` for broader `skargo` compile/check runs) or `./benchmarks/run.py ab --base origin/main --for-diff --markdown` (see [benchmarks/README.md](../../benchmarks/README.md)).
 
 ## Gotchas
 

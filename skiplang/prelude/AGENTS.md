@@ -21,6 +21,7 @@ Standard library (`std`), SKStore reactive engine, C/C++ native + Wasm runtime, 
 - **Standalone runtime C/Wasm tests**: `bash runtime/tests/run.sh` (runs native + Wasm checks on Linux; native portable + macOS persistent-heap/growth checks on macOS).
 - **Wasm compile check**: `skargo test --target wasm32-unknown-unknown` builds (does not execute) the Wasm test target.
 - **TS bindings**: from repo root, `make check-ts`.
+- **Benchmarks** (from repo root): `./benchmarks/run.py run --suite <runtime-gc|runtime-obstack|runtime-graph|prelude|skstore>` or `./benchmarks/run.py ab --base origin/main --for-diff --markdown` (see [benchmarks/README.md](../../benchmarks/README.md)).
 
 ## Gotchas
 

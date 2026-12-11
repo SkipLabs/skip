@@ -22,6 +22,7 @@ SKDB: reactive SQL database implemented in Skiplang (`src/`), compiled to native
 | Wasm + Playwright + server suite (CI `skdb-wasm` job) | `make test-wasm` |
 | Client-only Playwright tests (Node / Browser / both) | `make -C sql test-client-node` / `test-client-browser` / `test-client` |
 | Lint SKDB TS (`skdb` + `skdb-tests`) | `make -C sql check-all` (or `make check-ts` from root) |
+| Benchmarks ([benchmarks/README.md](../benchmarks/README.md)) | `./benchmarks/run.py run --suite skdb` or `./benchmarks/run.py ab --base origin/main --for-diff --markdown` |
 
 ## Gotchas
 
