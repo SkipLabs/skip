@@ -3180,9 +3180,13 @@ __attribute__((noinline)) static void sk_gc_par_record_vtable(
 }
 
 static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
-                               sk_gc_mark_stack_t* stack) {
+                               sk_gc_mark_stack_t* persistent_stack) {
   const sk_gc_heap_t* h = job->heap;
-  sk_gc_mark_stack_init(stack, STACK_INIT_CAPACITY);
+  // Copy the persistent mark-stack header into a local variable so its
+  // `data`/`head`/`cap` fields stay in registers and never false-share with
+  // `g_gc_pool` state during parallel marking.
+  sk_gc_mark_stack_t stack = *persistent_stack;
+  sk_gc_mark_stack_init(&stack, STACK_INIT_CAPACITY);
   sk_gc_block_t* last_blk = NULL;
   size_t chunk_size = job->chunk_size;
   for (;;) {
@@ -3193,11 +3197,11 @@ static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
     if (end > job->frontier_end) end = job->frontier_end;
     for (size_t i = start; i < end; i++) {
       if (job->roots[i] != NULL) {
-        sk_gc_mark_stack_push(stack, job->roots[i]);
+        sk_gc_mark_stack_push(&stack, job->roots[i]);
       }
     }
-    while (stack->head > 0) {
-      char* obj = (char*)sk_gc_mark_stack_pop(stack);
+    while (stack.head > 0) {
+      char* obj = (char*)sk_gc_mark_stack_pop(&stack);
       if (obj == NULL) continue;
       sk_gc_block_t* blk = sk_gc_find_block_cached(h, obj, &last_blk);
       if (blk != NULL) {
@@ -3232,7 +3236,7 @@ static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
         sk_gc_mark_line_span_atomic(blk->old_line_bits, base, (uintptr_t)mem,
                                     total_bytes);
         if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
-          sk_gc_push_obj_children(h, stack, obj, ty);
+          sk_gc_push_obj_children(h, &stack, obj, ty);
         }
         continue;
       }
@@ -3254,12 +3258,13 @@ static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
             }
           }
           if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
-            sk_gc_push_obj_children(h, stack, obj, ty);
+            sk_gc_push_obj_children(h, &stack, obj, ty);
           }
         }
       }
     }
   }
+  *persistent_stack = stack;
 }
 
 typedef struct {
