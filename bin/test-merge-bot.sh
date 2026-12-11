@@ -1045,6 +1045,13 @@ FAKENH
     LEASE_SEEN_OID="" LEASE_SEEN_AT=0 LEASE_LAST_CHANGED_AT=0
     rm -rf "$rl_dir"
 
+    # remote Dependabot nudge dedup marker detection
+    local dn_comments dn_hit=0 dn_miss=0
+    dn_comments='[{"body":"@dependabot rebase\n<!-- merge-bot:dependabot-nudge:abc123def456 -->"}]'
+    dependabot_has_nudge_marker "$dn_comments" "abc123def456" || dn_hit=$?
+    dependabot_has_nudge_marker "$dn_comments" "999999999999" || dn_miss=$?
+    check "dependabot: remote nudge marker matches exact head_oid only" "0/1" "$dn_hit/$dn_miss"
+
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL

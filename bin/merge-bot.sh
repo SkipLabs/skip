@@ -3458,7 +3458,18 @@ cmd_push() {
         return 0
     fi
     remote_lease_guard "push PR #$n" || return $?
-    git -C "$work" push --force-with-lease="refs/heads/$branch:$old" "$push_remote" "HEAD:refs/heads/$branch" >>"$LOG_FILE" 2>&1
+    local push_out push_rc=0 cur_remote_head
+    push_out=$(git -C "$work" push --force-with-lease="refs/heads/$branch:$old" "$push_remote" "HEAD:refs/heads/$branch" 2>&1) || push_rc=$?
+    [ -n "$push_out" ] && printf '%s\n' "$push_out" >>"$LOG_FILE"
+    if [ "$push_rc" -ne 0 ]; then
+        cur_remote_head=$(git -C "$CLONE" ls-remote "$push_remote" "refs/heads/$branch" 2>/dev/null | awk '{print $1; exit}' || true)
+        if [[ "$push_out" == *"stale info"* ]] || [[ "$push_out" == *"non-fast-forward"* ]] ||
+            { [ -n "$cur_remote_head" ] && [ "$cur_remote_head" != "$old" ]; }; then
+            log "PR $n: push rejected by --force-with-lease (remote branch moved from $old to ${cur_remote_head:-?}); treating as stale"
+            return "$EXIT_STALE"
+        fi
+        return "$push_rc"
+    fi
     log "PR $n: pushed $new to $push_remote $branch (lease $old)"
     jq -nc --argjson pr "$n" --arg head "$new" '{pr:$pr, pushed:true, head:$head}'
 }
@@ -4048,6 +4059,10 @@ do_push() { # $1=pr [$2=comment_on_fail (default 1)]; on success sets PUSH_OUT t
         cmd_abort "$n" >/dev/null 2>&1 || true
         return "$EXIT_LEASE_LOST"
     fi
+    if [ "$prc" = "$EXIT_STALE" ]; then
+        log "PR $n: remote branch moved before push (stale lease); keeping auto-merge intact"
+        return "$EXIT_STALE"
+    fi
     if [ "$prc" -ne 0 ]; then
         if [ "$comment_on_fail" = "1" ]; then
             log "PR $n: push failed rc=$prc; commenting + disabling auto-merge"
@@ -4109,6 +4124,10 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                     local drc=0
                     do_push "$n" 1 || drc=$?
                     if [ "$drc" = "$EXIT_LEASE_LOST" ]; then return "$EXIT_LEASE_LOST"; fi
+                    if [ "$drc" = "$EXIT_STALE" ]; then
+                        cmd_abort "$n" >/dev/null 2>&1 || true
+                        return "$EXIT_STALE"
+                    fi
                     if [ "$drc" -ne 0 ]; then return 1; fi
                     out=$PUSH_OUT
                     # If the fixer made no new commit (e.g. PR already merged or
@@ -4203,6 +4222,15 @@ cmd_process() {
         do_push "$n" "$comment_on_fail" || drc=$?
         if [ "$drc" = "$EXIT_LEASE_LOST" ]; then
             return "$EXIT_LEASE_LOST"
+        fi
+        if [ "$drc" = "$EXIT_STALE" ]; then
+            if [ "$rattempts" -ge "$REBASE_ATTEMPTS" ]; then
+                log "PR $n: remote branch kept moving before push; leaving queue state intact"
+                cmd_abort "$n" >/dev/null 2>&1 || true
+                return "$EXIT_STALE"
+            fi
+            log "PR $n: remote branch moved before push; re-preparing (attempt $rattempts/$REBASE_ATTEMPTS)"
+            continue
         fi
         if [ "$drc" -ne 0 ]; then
             if [ "$rattempts" -ge "$REBASE_ATTEMPTS" ]; then
@@ -4576,10 +4604,29 @@ dependabot_arm_auto_merge() { # $1=pr — arm auto-merge (--rebase if allowed by
     return 1
 }
 
-dependabot_already_nudged() { # $1=pr $2=head_oid — rc 0 iff we already nudged this pr:head_oid
-    local n=$1 oid=$2 f="$STATE_DIR/dependabot-nudged"
-    [ -n "$oid" ] && [ -f "$f" ] || return 1
-    grep -Fxq "${n}:${oid}" "$f" 2>/dev/null
+dependabot_has_nudge_marker() { # $1=comments_json_array $2=head_oid -> rc 0 iff marker for head_oid exists in comments
+    local comments=$1 oid=$2
+    [ -n "$oid" ] && [ -n "$comments" ] || return 1
+    local marker="<!-- merge-bot:dependabot-nudge:${oid} -->"
+    jq -e --arg m "$marker" '[.[]? | select((.body // "") | contains($m))] | length > 0' <<<"$comments" >/dev/null 2>&1
+}
+
+dependabot_already_nudged() { # $1=pr $2=head_oid — rc 0 iff we (or any peer bot) already nudged this pr:head_oid
+    local n=$1 oid=$2 f="$STATE_DIR/dependabot-nudged" comments
+    [ -n "$oid" ] || return 1
+    if [ -f "$f" ] && grep -Fxq "${n}:${oid}" "$f" 2>/dev/null; then
+        return 0
+    fi
+    # Check GitHub comments too so failover / multi-user bots never double-nudge
+    # the same head SHA even without sharing local $STATE_DIR.
+    if [ -n "${REPO:-}" ]; then
+        comments=$(gha "repos/$REPO/issues/$n/comments?per_page=100" --paginate 2>/dev/null | jq -cs 'add // []' 2>/dev/null || true)
+        if dependabot_has_nudge_marker "$comments" "$oid"; then
+            dependabot_mark_nudged "$n" "$oid"
+            return 0
+        fi
+    fi
+    return 1
 }
 
 dependabot_mark_nudged() { # $1=pr $2=head_oid
@@ -4598,8 +4645,8 @@ dependabot_mark_nudged() { # $1=pr $2=head_oid
     fi
 }
 
-dependabot_nudge() { # $1=pr [$2=head_oid] — post `@dependabot rebase` (deduped per head_oid)
-    local n=$1 oid=${2:-}
+dependabot_nudge() { # $1=pr [$2=head_oid] — post `@dependabot rebase` (deduped locally + remotely per head_oid)
+    local n=$1 oid=${2:-} body
     resolve_repo
     if [ -n "$oid" ] && dependabot_already_nudged "$n" "$oid"; then
         log "dependabot: PR $n already nudged for head ${oid:0:8}; skipping duplicate @dependabot rebase"
@@ -4610,7 +4657,11 @@ dependabot_nudge() { # $1=pr [$2=head_oid] — post `@dependabot rebase` (dedupe
         return 0
     fi
     remote_lease_guard "nudge Dependabot PR #$n" || return $?
-    jq -nc '{body:"@dependabot rebase"}' \
+    body="@dependabot rebase"
+    if [ -n "$oid" ]; then
+        body="@dependabot rebase"$'\n'"<!-- merge-bot:dependabot-nudge:${oid} -->"
+    fi
+    jq -nc --arg body "$body" '{body:$body}' \
         | gha "repos/$REPO/issues/$n/comments" --input - >/dev/null || return 1
     [ -n "$oid" ] && dependabot_mark_nudged "$n" "$oid"
     log "dependabot: posted '@dependabot rebase' on PR $n ($REPO)"
