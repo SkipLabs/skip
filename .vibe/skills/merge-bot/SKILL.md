@@ -183,6 +183,25 @@ logs, prompts, verdicts) also lives under the state dir, outside the repo.
   `${XDG_CACHE_HOME:-~/.cache}/<repo>-merge-bot` (e.g. `~/.cache/skip-merge-bot` here; `--state-dir` to override),
   never in your own checkout.
 
+## Integrated Dependabot watch
+
+`bin/merge-bot.sh` also includes the Dependabot security-PR watch (repo-agnostic,
+working identically on `SkipLabs/skip`, `SkipLabs/skjs`, and any repo wrapping
+`bin/merge-bot.sh`):
+
+- `bin/merge-bot.sh dependabot [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <pr>|run]`
+- The daemon (`run`) automatically runs a Dependabot watch pass every
+  `MERGE_BOT_DEPENDABOT_INTERVAL` seconds (default `1800`s = 30m; `0` disables):
+  - **NEW** unreviewed Dependabot PRs are reviewed via `references/review-dependabot.md`,
+    commented with the standard AI review signature, and armed with auto-merge
+    (`--rebase` if the repo allows rebase-merge, else `--merge`; or `$QUEUE_LABEL`
+    if already clean) only when the verdict is `TRIVIAL_OK`.
+  - **RETRY** reviewed Dependabot PRs that are `BEHIND` with auto-merge are
+    nudged once per head SHA with `@dependabot rebase` — merge-bot never
+    hand-rebases or force-pushes Dependabot branches.
+- In the TUI, press `D` to inspect open Dependabot PRs, trigger a review, or
+  nudge `@dependabot rebase`.
+
 ## Reference
 
 - `bin/merge-bot.sh --help` — commands and exit codes (10 conflicts /
@@ -190,4 +209,5 @@ logs, prompts, verdicts) also lives under the state dir, outside the repo.
   timeout, 14 auto-merge off, 15 staled/`BEHIND`).
 - `references/fix-conflicts.md` — conflict-fixer brief.
 - `references/fix-ci.md` — CI-fixer brief.
+- `references/review-dependabot.md` — Dependabot security-bump review brief.
 - this repo's contributor docs, "Merge bot" section (HACKING.md here).

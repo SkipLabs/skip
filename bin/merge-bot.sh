@@ -63,9 +63,12 @@
 #                        13 timeout, 14 auto-merge off, 15 staled/BEHIND)
 #   comment <pr> <file>  Post a PR comment from a file
 #   process <pr>         Run prepare [+ conflict fixer] + push + wait/fix-CI loop
-#   retry-red [--include-unautod]
-#                        Rebase & re-trigger CI on red-CI queued PRs (pass
-#                        --include-unautod to also retry bot-disabled PRs)
+#   retry-red [--include-unautod] [pr]
+#                        Rebase & re-trigger CI on red-CI queued PRs (optional
+#                        single PR #; --include-unautod also retries bot-disabled)
+#   dependabot [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <pr>|run]
+#                        Integrated Dependabot security-PR watch for this repo
+#   pause | resume       Gracefully pause/resume the running daemon
 #   --selftest           Run built-in jq, fast-path, and TUI unit tests and exit
 #
 # Options (also settable via env vars):
@@ -159,6 +162,9 @@ DRY_RUN=${MERGE_BOT_DRY_RUN:-0}
 SKIP_LABELS=${MERGE_BOT_SKIP_LABELS:-}
 QUEUE_LABEL=${MERGE_BOT_QUEUE_LABEL:-merge-queue}
 NOTIFY=${MERGE_BOT_NOTIFY:-0}
+DEPENDABOT_INTERVAL=${MERGE_BOT_DEPENDABOT_INTERVAL:-1800} # seconds between daemon Dependabot watch passes (0 = disabled)
+DEPENDABOT_REVIEW_MARKER='AI-generated review by Mistral Vibe'
+DEPENDABOT_REVIEW_SIGNATURE='-- AI-generated review by Mistral Vibe; model version not pinned in this session.'
 BASE_BRANCH=main
 PUSH_SETTLE_SECONDS=${MERGE_BOT_PUSH_SETTLE_SECONDS:-15} # grace window for GitHub to recompute mergeability after a push
 # Branch protection on main requires the `ci/circleci: setup` and
@@ -451,6 +457,8 @@ def has_queue_label($ql):
   ($ql != "") and (([.labels[]?.name // ""] | index($ql)) != null);
 def is_queued($ql):
   (.autoMergeRequest != null) or has_queue_label($ql);
+def is_dependabot:
+  ((.author.login // "") | IN("app/dependabot", "dependabot[bot]"));
 def stacked_info($by_num; $by_branch; $base):
   . as $pr |
   ($pr.baseRefName // $base) as $b |
@@ -516,6 +524,8 @@ JQ_SCAN="$JQ_DEFS"'
   | ($pr | ci_state) as $cs
   | select($cs == "green")
   | ($pr | needs_rebase) as $nr
+  # Never hand-rebase / force-push Dependabot branches; @dependabot rebase handles them.
+  | select((($pr | is_dependabot) and $nr) | not)
   | {
       number, title,
       branch: .headRefName,
@@ -743,6 +753,32 @@ JQ_BOT_DISABLED="$JQ_DEFS"'
       ci: ci_state
     }
 ] | sort_by(.number)'
+
+# Input: array of open PRs with comments; args: --arg marker.
+# Output: {new: [...], retry: [...], other: [...]} for open non-draft Dependabot PRs.
+#   new   = no review comment containing $marker yet
+#   retry = reviewed, auto-merge enabled, mergeStateStatus == BEHIND
+#   other = reviewed, not needing retry
+# shellcheck disable=SC2016
+JQ_DEPENDABOT="$JQ_DEFS"'
+([ .[]
+  | select((.isDraft // false | not) and is_dependabot)
+  | (([.comments[]? | select((.body // "") | contains($marker))] | length) > 0) as $rev
+  | {
+      number, title,
+      head: (.headRefName // ""),
+      headRefOid: (.headRefOid // ""),
+      mergeStateStatus: (.mergeStateStatus // ""),
+      auto_merge: (.autoMergeRequest != null),
+      ci: ci_state,
+      reviewed: $rev
+    }
+] | sort_by(.number)) as $all |
+{
+  new:   [$all[] | select(.reviewed | not)],
+  retry: [$all[] | select(.reviewed and .auto_merge and (.mergeStateStatus == "BEHIND"))],
+  other: [$all[] | select(.reviewed and ((.auto_merge and (.mergeStateStatus == "BEHIND")) | not))]
+}'
 }
 
 build_jq_programs
@@ -887,6 +923,8 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         dec=$(jq -nc --argjson pr "$ipr" --argjson count "$icount" --argjson next "$dec" '{action:"wait-inflight", pr:$pr, count:$count, next:$next}')
     fi
     dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" "$JQ_DASH" 2>/dev/null || echo '[]')
+    local dep_open=0
+    dep_open=$(printf '%s' "$prs" | jq '[.[] | select((.isDraft // false | not) and ((.author.login // "") | IN("app/dependabot", "dependabot[bot]")))] | length' 2>/dev/null || echo 0)
     works='[]'
     if [ -d "$STATE_DIR/work" ]; then
         for w in "$STATE_DIR/work"/pr-*/; do
@@ -923,8 +961,8 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     is_paused && paused_j=true
     jq -n --arg now "$now" --arg now_local "$now_local" --arg repo "$REPO" --arg alive "$alive" --argjson paused "$paused_j" --arg cur "$cur_act" --argjson cur_el "$cur_elapsed_s" --arg sd "$STATE_DIR" \
         --argjson dec "$dec" --argjson racing "$inflight" --argjson dash "$dash" --argjson works "$works" --argjson log "$logj" --argjson log_age "$log_age_s" \
-        --argjson history "$histj" --argjson today "$today_j" \
-        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today}'
+        --argjson history "$histj" --argjson today "$today_j" --argjson dep_open "${dep_open:-0}" \
+        '{now:$now, now_local:$now_local, repo:$repo, alive:$alive, paused:$paused, current_action:$cur, current_action_elapsed_s:$cur_el, state_dir:$sd, decision:$dec, racing:$racing, dash:$dash, work:$works, log:$log, log_age_s:$log_age, history:$history, today_stats:$today, dependabot_open:$dep_open}'
 }
 
 cmd_board() {
@@ -1041,6 +1079,11 @@ UI_SKIPPED_JSON='[]'
 UI_SKIPPED_IDX=0
 UI_SKIPPED_PR=""
 UI_SKIPPED_COUNT=0
+UI_DEPENDABOT=0
+UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
+UI_DEP_IDX=0
+UI_DEP_PR=""
+UI_DEP_COUNT=0
 UI_RESIZED=0
 
 fetch_bot_disabled_prs() { # on-demand query for open un-queued PRs whose auto-merge the bot disabled
@@ -1122,16 +1165,20 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     local act pr est bucket num mss title line plain col wname head branch dirty
     # daemon status banner + current action line (what the running bot is doing right now)
     local cur_act cur_el alive_str paused_str bot_badge="STOPPED" daemon_line
-    local t_merged t_failed today_str=""
+    local t_merged t_failed dep_open_cnt today_str=""
     cur_act=$(jq -r '.current_action // ""' <<<"$d")
     cur_el=$(jq -r '.current_action_elapsed_s // ""' <<<"$d")
     alive_str=$(jq -r '.alive // ""' <<<"$d")
     paused_str=$(jq -r '.paused // false' <<<"$d")
     t_merged=$(jq -r '.today_stats.merged // 0' <<<"$d")
     t_failed=$(jq -r '.today_stats.failed // 0' <<<"$d")
+    dep_open_cnt=$(jq -r '.dependabot_open // 0' <<<"$d")
     if [ "${t_merged:-0}" -gt 0 ] || [ "${t_failed:-0}" -gt 0 ]; then
         today_str="  · today: ${t_merged} merged"
         [ "${t_failed:-0}" -gt 0 ] && today_str="${today_str}, ${t_failed} failed"
+    fi
+    if [ "${dep_open_cnt:-0}" -gt 0 ]; then
+        today_str="${today_str}  · dependabot: ${dep_open_cnt} (D)"
     fi
     if [[ "$alive_str" == RUNNING* ]]; then
         if [ "$paused_str" = "true" ]; then
@@ -1205,6 +1252,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    p            Pause or resume daemon gracefully (finishes current PR)"
             "    l            Enqueue any PR # (enables auto-merge, or adds '${QUEUE_LABEL}' if clean)"
             "    e            Inspect & re-enqueue PRs whose auto-merge the bot disabled"
+            "    D            Inspect & review/nudge open Dependabot PRs"
             "    r            Refresh dashboard immediately"
             "    R            Run retry-red in background (stop bot first)"
             "    U            Run retry-red --include-unautod in background (stop bot first)"
@@ -1369,6 +1417,43 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 printf -v sline '%s%-6s  %-7s  %-8s  %s' "$spfx" "#$snum" "$sci" "$smss" "$stitle"
                 frame+=("│ ${scol}$(tui_fit "$sline" "$cw")${C_RESET} │")
                 sidx=$((sidx + 1))
+            done
+        fi
+    elif [ "$UI_DEPENDABOT" = "1" ]; then
+        frame+=("$(tui_hline '├' ' DEPENDABOT PRs (Enter: review · n: nudge · o: open · D/Esc: close) ' '┤' "$W")")
+        local -a drows=()
+        while IFS= read -r line; do [ -n "$line" ] && drows+=("$line"); done < <(jq -r '
+            ((.new // [])[]   | ["NEW",   (.number|tostring), (.ci // ""), (.mergeStateStatus // ""), .title]),
+            ((.retry // [])[] | ["RETRY", (.number|tostring), (.ci // ""), (.mergeStateStatus // ""), .title]),
+            ((.other // [])[] | ["OTHER", (.number|tostring), (.ci // ""), (.mergeStateStatus // ""), .title])
+            | @tsv' <<<"$UI_DEP_JSON")
+        UI_DEP_COUNT=${#drows[@]}
+        if [ "$UI_DEP_COUNT" -eq 0 ]; then
+            UI_DEP_IDX=0
+            UI_DEP_PR=""
+            frame+=("│ $(tui_fit '  (no open Dependabot PRs)' "$cw") │")
+        else
+            [ "$UI_DEP_IDX" -ge "$UI_DEP_COUNT" ] && UI_DEP_IDX=$((UI_DEP_COUNT - 1))
+            [ "$UI_DEP_IDX" -lt 0 ] && UI_DEP_IDX=0
+            local dhdr dkind dnum dci dmss dtitle dline dcol dpfx didx=0
+            printf -v dhdr '  %-5s  %-6s  %-7s  %-8s  %s' "QUEUE" "PR" "CI" "STATUS" "TITLE"
+            frame+=("│ ${C_DIM}$(tui_fit "$dhdr" "$cw")${C_RESET} │")
+            for line in "${drows[@]}"; do
+                IFS=$'\t' read -r dkind dnum dci dmss dtitle <<<"$line"
+                dcol="$C_RESET" dpfx="  "
+                case "$dkind" in
+                    NEW) dcol="$C_YELLOW" ;;
+                    RETRY) dcol="$C_BLUE" ;;
+                    OTHER) dcol="$C_DIM" ;;
+                esac
+                if [ "$didx" -eq "$UI_DEP_IDX" ]; then
+                    UI_DEP_PR=$dnum
+                    dpfx="▸ "
+                    dcol="${dcol}${C_REV}"
+                fi
+                printf -v dline '%s%-5s  %-6s  %-7s  %-8s  %s' "$dpfx" "$dkind" "#$dnum" "$dci" "$dmss" "$dtitle"
+                frame+=("│ ${dcol}$(tui_fit "$dline" "$cw")${C_RESET} │")
+                didx=$((didx + 1))
             done
         fi
     else
@@ -1615,6 +1700,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_DETAIL=0
             UI_HISTORY=0
             UI_SKIPPED=0
+            UI_DEPENDABOT=0
             return 3
             ;;
         H)
@@ -1624,6 +1710,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_LOG_SCROLL=0
             UI_DETAIL=0
             UI_SKIPPED=0
+            UI_DEPENDABOT=0
             return 3
             ;;
         e)
@@ -1638,8 +1725,43 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_LOG_SCROLL=0
             UI_DETAIL=0
             UI_HISTORY=0
+            UI_DEPENDABOT=0
             if ! fetch_bot_disabled_prs; then
                 UI_MSG="⚠ Failed to fetch bot-disabled PRs (see LOG)"
+            fi
+            return 3
+            ;;
+        D)
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                UI_DEPENDABOT=0
+                return 3
+            fi
+            UI_DEPENDABOT=1
+            UI_DEP_IDX=0
+            UI_HELP=0
+            UI_LOG_FULL=0
+            UI_LOG_SCROLL=0
+            UI_DETAIL=0
+            UI_HISTORY=0
+            UI_SKIPPED=0
+            if ! UI_DEP_JSON=$(dependabot_scan_json 2>>"$LOG_FILE"); then
+                UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
+                UI_MSG="⚠ Failed to fetch Dependabot PRs (see LOG)"
+            fi
+            return 3
+            ;;
+        n)
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                if [ -z "$UI_DEP_PR" ]; then
+                    UI_MSG="No Dependabot PR selected"
+                    return 3
+                fi
+                if dependabot_nudge "$UI_DEP_PR" >>"$LOG_FILE" 2>&1; then
+                    UI_MSG="✓ Posted @dependabot rebase on PR #$UI_DEP_PR"
+                else
+                    UI_MSG="⚠ Failed to nudge PR #$UI_DEP_PR (see LOG)"
+                fi
+                return 3
             fi
             return 3
             ;;
@@ -1650,9 +1772,18 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_DETAIL=0
             UI_HISTORY=0
             UI_SKIPPED=0
+            UI_DEPENDABOT=0
             return 3
             ;;
         i | ENTER)
+            if [ "$UI_DEPENDABOT" = "1" ] && [ "$key" = "ENTER" ]; then
+                if [ -z "$UI_DEP_PR" ]; then
+                    UI_MSG="No Dependabot PR selected"
+                    return 3
+                fi
+                ui_run_bg "dependabot review #$UI_DEP_PR" dependabot review "$UI_DEP_PR" || true
+                return 0
+            fi
             if [ "$UI_SKIPPED" = "1" ] && [ "$key" = "ENTER" ]; then
                 if [ -z "$UI_SKIPPED_PR" ]; then
                     UI_MSG="No bot-disabled PR selected"
@@ -1676,6 +1807,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             UI_LOG_SCROLL=0
             UI_HISTORY=0
             UI_SKIPPED=0
+            UI_DEPENDABOT=0
             return 3
             ;;
         ESC)
@@ -1700,6 +1832,10 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
                 UI_SKIPPED=0
                 return 3
             fi
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                UI_DEPENDABOT=0
+                return 3
+            fi
             return 3
             ;;
         j | DOWN)
@@ -1710,6 +1846,12 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             if [ "$UI_SKIPPED" = "1" ]; then
                 if [ "$UI_SKIPPED_COUNT" -gt 0 ] && [ "$UI_SKIPPED_IDX" -lt $((UI_SKIPPED_COUNT - 1)) ]; then
                     UI_SKIPPED_IDX=$((UI_SKIPPED_IDX + 1))
+                fi
+                return 3
+            fi
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                if [ "$UI_DEP_COUNT" -gt 0 ] && [ "$UI_DEP_IDX" -lt $((UI_DEP_COUNT - 1)) ]; then
+                    UI_DEP_IDX=$((UI_DEP_IDX + 1))
                 fi
                 return 3
             fi
@@ -1726,6 +1868,12 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             if [ "$UI_SKIPPED" = "1" ]; then
                 if [ "$UI_SKIPPED_IDX" -gt 0 ]; then
                     UI_SKIPPED_IDX=$((UI_SKIPPED_IDX - 1))
+                fi
+                return 3
+            fi
+            if [ "$UI_DEPENDABOT" = "1" ]; then
+                if [ "$UI_DEP_IDX" -gt 0 ]; then
+                    UI_DEP_IDX=$((UI_DEP_IDX - 1))
                 fi
                 return 3
             fi
@@ -1834,6 +1982,7 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
         o)
             local open_pr=$UI_SEL_PR
             [ "$UI_SKIPPED" = "1" ] && open_pr=$UI_SKIPPED_PR
+            [ "$UI_DEPENDABOT" = "1" ] && open_pr=$UI_DEP_PR
             if [ -z "$open_pr" ]; then
                 UI_MSG="No PR selected"
                 return 3
@@ -1980,7 +2129,7 @@ cmd_ui() { # [--start] [interval]
         if [ -z "$UI_KEY" ]; then
             UI_MSG=""
             if [ -n "$UI_UPDATE_BLOB" ] && [ -z "${MERGE_BOT_NO_SELF_UPDATE:-}" ] &&
-                [ "$UI_HELP" = "0" ] && [ "$UI_LOG_FULL" = "0" ] && [ "$UI_DETAIL" = "0" ] && [ "$UI_HISTORY" = "0" ] && [ "$UI_SKIPPED" = "0" ]; then
+                [ "$UI_HELP" = "0" ] && [ "$UI_LOG_FULL" = "0" ] && [ "$UI_DETAIL" = "0" ] && [ "$UI_HISTORY" = "0" ] && [ "$UI_SKIPPED" = "0" ] && [ "$UI_DEPENDABOT" = "0" ]; then
                 tui_reload_self || true
             fi
             continue
@@ -3271,6 +3420,7 @@ cmd_run() {
             done
             log "merge-bot resuming after pause"
         fi
+        maybe_run_dependabot_watch || true
         set_bot_action "checking queue"
         # Before picking another PR, wait if any up-to-date auto-merge PR
         # already has non-red CI running (e.g. someone else merging something).
@@ -3482,6 +3632,282 @@ cmd_retry_red() { # [--include-unautod] [pr]
         log "PR $n: retry process rc=$rc"
     done
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# dependabot watch (repo-agnostic: works for SkipLabs/skip, SkipLabs/skjs, ...)
+# ---------------------------------------------------------------------------
+
+dependabot_scan_json() { # echoes {new:[...], retry:[...], other:[...]} JSON for $REPO
+    resolve_repo
+    local raw
+    raw=$(ghw pr list --state open --limit 100 \
+        --json number,title,author,isDraft,headRefName,headRefOid,mergeStateStatus,autoMergeRequest,statusCheckRollup,comments) || return 1
+    if [ -z "$raw" ] || ! jq -e 'type == "array"' <<<"$raw" >/dev/null 2>&1; then
+        return 1
+    fi
+    jq -c --arg marker "$DEPENDABOT_REVIEW_MARKER" "$JQ_DEPENDABOT" <<<"$raw"
+}
+
+dependabot_post_review() { # $1=pr $2=body-file-or-dash — backtick-safe JSON comment + signature
+    local n=$1 src=${2:--} body
+    resolve_repo
+    if [ "$src" = "-" ]; then
+        body=$(cat)
+    else
+        [ -f "$src" ] || die "dependabot review: body file not found: $src"
+        body=$(cat "$src")
+    fi
+    # Append the standard AI review signature if missing
+    if [[ "$body" != *"$DEPENDABOT_REVIEW_SIGNATURE"* ]]; then
+        body="${body}"$'\n\n'"${DEPENDABOT_REVIEW_SIGNATURE}"
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY-RUN: would post Dependabot review comment on PR $n ($REPO)"
+        return 0
+    fi
+    local url
+    url=$(jq -nc --arg body "$body" '{body:$body}' \
+        | gha "repos/$REPO/issues/$n/comments" --input - --jq .html_url) || return 1
+    log "dependabot: posted review comment on PR $n: $url"
+}
+
+dependabot_arm_auto_merge() { # $1=pr — arm auto-merge (--rebase if allowed by repo, else --merge; fallback $QUEUE_LABEL if clean)
+    local n=$1 rebase_ok method errfile errtxt
+    resolve_repo
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY-RUN: would arm auto-merge on Dependabot PR $n ($REPO)"
+        return 0
+    fi
+    rebase_ok=$(gh_retry repo view "$REPO" --json rebaseMergeAllowed --jq .rebaseMergeAllowed 2>>"$LOG_FILE" || echo "false")
+    if [ "$rebase_ok" = "true" ]; then
+        method="--rebase"
+    else
+        method="--merge"
+    fi
+    errfile=$(mktemp)
+    if ghw pr merge "$n" --auto "$method" >"$errfile" 2>&1; then
+        rm -f "$errfile"
+        log "dependabot: armed auto-merge ($method) on PR $n ($REPO)"
+        return 0
+    fi
+    errtxt=$(cat "$errfile" 2>/dev/null || true)
+    rm -f "$errfile"
+    if [ -n "$QUEUE_LABEL" ] && grep -qiE 'clean status|auto-merge is not allowed|enableAutoMerge' <<<"$errtxt"; then
+        if ghw pr edit "$n" --add-label "$QUEUE_LABEL" >/dev/null 2>>"$LOG_FILE"; then
+            log "dependabot: PR $n is already clean; added '$QUEUE_LABEL' label instead of --auto"
+            return 0
+        fi
+    fi
+    log "dependabot: failed to arm auto-merge ($method) on PR $n: $errtxt"
+    return 1
+}
+
+dependabot_already_nudged() { # $1=pr $2=head_oid — rc 0 iff we already nudged this pr:head_oid
+    local n=$1 oid=$2 f="$STATE_DIR/dependabot-nudged"
+    [ -n "$oid" ] && [ -f "$f" ] || return 1
+    grep -Fxq "${n}:${oid}" "$f" 2>/dev/null
+}
+
+dependabot_mark_nudged() { # $1=pr $2=head_oid
+    local n=$1 oid=$2 f="$STATE_DIR/dependabot-nudged"
+    [ -n "$oid" ] || return 0
+    mkdir -p "$STATE_DIR"
+    printf '%s:%s\n' "$n" "$oid" >>"$f" 2>/dev/null || true
+    local nlines
+    nlines=$(wc -l <"$f" 2>/dev/null | tr -d ' ' || echo 0)
+    if [ "${nlines:-0}" -gt 200 ]; then
+        if tail -n 100 "$f" >"$f.tmp.$$" 2>/dev/null; then
+            mv -f "$f.tmp.$$" "$f" 2>/dev/null || rm -f "$f.tmp.$$"
+        else
+            rm -f "$f.tmp.$$"
+        fi
+    fi
+}
+
+dependabot_nudge() { # $1=pr [$2=head_oid] — post `@dependabot rebase` (deduped per head_oid)
+    local n=$1 oid=${2:-}
+    resolve_repo
+    if [ -n "$oid" ] && dependabot_already_nudged "$n" "$oid"; then
+        log "dependabot: PR $n already nudged for head ${oid:0:8}; skipping duplicate @dependabot rebase"
+        return 0
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY-RUN: would post '@dependabot rebase' on PR $n ($REPO)"
+        return 0
+    fi
+    jq -nc '{body:"@dependabot rebase"}' \
+        | gha "repos/$REPO/issues/$n/comments" --input - >/dev/null || return 1
+    [ -n "$oid" ] && dependabot_mark_nudged "$n" "$oid"
+    log "dependabot: posted '@dependabot rebase' on PR $n ($REPO)"
+}
+
+dependabot_run_review() { # $1=pr — run review sub-agent, post review comment, arm auto-merge if TRIVIAL_OK
+    local n=$1
+    resolve_repo
+    ensure_clone
+    mkdir -p "$STATE_DIR/prompts" "$STATE_DIR/verdicts" "$STATE_DIR/agent-runs" "$STATE_DIR/dependabot"
+    local ref_file=""
+    if [ -n "$REFERENCES_DIR" ] && [ -f "$REFERENCES_DIR/review-dependabot.md" ]; then
+        ref_file="$REFERENCES_DIR/review-dependabot.md"
+    elif [ -f "$SCRIPT_DIR/../.vibe/skills/merge-bot/references/review-dependabot.md" ]; then
+        ref_file="$SCRIPT_DIR/../.vibe/skills/merge-bot/references/review-dependabot.md"
+    elif [ -n "${MERGE_BOT_SOURCE_REPO:-}" ] && [ -f "$MERGE_BOT_SOURCE_REPO/.vibe/skills/merge-bot/references/review-dependabot.md" ]; then
+        ref_file="$MERGE_BOT_SOURCE_REPO/.vibe/skills/merge-bot/references/review-dependabot.md"
+    else
+        log "dependabot: review-dependabot.md reference not found; cannot review PR $n"
+        return 1
+    fi
+    local ts stamp triage_file comment_file verdict_file prompt_file fixer_home cmd
+    ts=$(date +%s)
+    stamp="pr-${n}-${ts}"
+    triage_file="$STATE_DIR/dependabot/triage-${stamp}.json"
+    comment_file="$STATE_DIR/dependabot/review-${stamp}.md"
+    verdict_file="$STATE_DIR/verdicts/dependabot-${stamp}.txt"
+    prompt_file="$STATE_DIR/prompts/dependabot-${stamp}.md"
+    fixer_home="$STATE_DIR/fixer-home"
+    mkdir -p "$fixer_home"
+    rm -f "$comment_file" "$verdict_file"
+    # Pre-collect triage data if dependabot-review's triage.py is installed; else fall back to gh pr view
+    if [ -f "$HOME/.vibe/skills/dependabot-review/scripts/triage.py" ]; then
+        python3 "$HOME/.vibe/skills/dependabot-review/scripts/triage.py" "$REPO" "$n" --json >"$triage_file" 2>>"$LOG_FILE" || true
+    fi
+    if [ ! -s "$triage_file" ]; then
+        ghw pr view "$n" --json number,title,body,author,baseRefName,headRefName,headRefOid,mergeStateStatus,files,statusCheckRollup >"$triage_file" 2>>"$LOG_FILE" || echo '{}' >"$triage_file"
+    fi
+    python3 - "$ref_file" "$prompt_file" "$REPO" "$n" "$BASE_BRANCH" "$CLONE" "$verdict_file" "$comment_file" "$triage_file" <<'PYEOF'
+import sys
+src, dst, repo, pr, base, wt, vf, cf, tf = sys.argv[1:]
+text = open(src).read()
+for k, v in [
+    ("__REPO__", repo), ("__PR__", pr), ("__BASE__", base),
+    ("__WORKTREE__", wt), ("__VERDICT_FILE__", vf),
+    ("__COMMENT_FILE__", cf), ("__TRIAGE_FILE__", tf),
+]:
+    text = text.replace(k, v)
+open(dst, "w").write(text)
+PYEOF
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY-RUN: would run Dependabot review agent for PR $n ($REPO) with prompt $prompt_file"
+        return 0
+    fi
+    cmd=${AGENT_CMD:-$DEFAULT_AGENT_CMD}
+    cmd=${cmd//__FIXER_HOME__/$fixer_home}
+    cmd=${cmd//__WORKTREE__/$CLONE}
+    cmd=${cmd//__PROMPT__/$prompt_file}
+    cmd=${cmd//__STATE_DIR__/$STATE_DIR}
+    cmd=${cmd//__PR__/dependabot-$n}
+    log "dependabot: spawning review agent for PR $n ($REPO)"
+    set_bot_action "reviewing Dependabot PR #$n"
+    local arc=0
+    bash -c "$cmd" >>"$LOG_FILE" 2>&1 || arc=$?
+    if [ "$arc" -ne 0 ] || [ ! -s "$comment_file" ]; then
+        log "dependabot: review agent failed or produced no comment for PR $n (rc=$arc)"
+        return 1
+    fi
+    dependabot_post_review "$n" "$comment_file" || return 1
+    local verdict=""
+    if [ -f "$verdict_file" ]; then
+        verdict=$(head -n 1 "$verdict_file" 2>/dev/null | tr -d '\r' || true)
+    fi
+    log "dependabot: PR $n verdict: ${verdict:-<none>}"
+    if [ "$verdict" = "TRIVIAL_OK" ]; then
+        dependabot_arm_auto_merge "$n" || true
+    fi
+    return 0
+}
+
+cmd_dependabot() { # [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <pr>|run]
+    local sub=${1:-scan}
+    shift || true
+    resolve_repo
+    case "$sub" in
+        scan | new | retry)
+            local as_json=0
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --json) as_json=1; shift ;;
+                    *) die "dependabot $sub: unknown argument: $1" ;;
+                esac
+            done
+            local dj
+            dj=$(dependabot_scan_json) || die "dependabot $sub: failed to query $REPO"
+            if [ "$as_json" = "1" ]; then
+                case "$sub" in
+                    scan) jq . <<<"$dj" ;;
+                    new) jq '.new' <<<"$dj" ;;
+                    retry) jq '.retry' <<<"$dj" ;;
+                esac
+                return 0
+            fi
+            if [ "$sub" = "scan" ] || [ "$sub" = "new" ]; then
+                [ "$sub" = "scan" ] && echo "NEW (need review): $(jq '.new | length' <<<"$dj")"
+                jq -r '.new[] | "  NEW   #\(.number) [\(.mergeStateStatus)] (\(.ci)) \(.title)"' <<<"$dj"
+            fi
+            if [ "$sub" = "scan" ] || [ "$sub" = "retry" ]; then
+                [ "$sub" = "scan" ] && echo "RETRY (reviewed, auto-merge, BEHIND): $(jq '.retry | length' <<<"$dj")"
+                jq -r '.retry[] | "  RETRY #\(.number) [\(.mergeStateStatus)] (\(.ci)) \(.title)"' <<<"$dj"
+            fi
+            if [ "$sub" = "scan" ]; then
+                echo "OTHER (reviewed): $(jq '.other | length' <<<"$dj")"
+                jq -r '.other[] | "  OTHER #\(.number) [\(.mergeStateStatus)] auto_merge=\(.auto_merge) (\(.ci)) \(.title)"' <<<"$dj"
+            fi
+            ;;
+        review)
+            [ $# -ge 1 ] || die "usage: dependabot review <pr> [body-file]"
+            local n=$1
+            shift
+            if [ $# -ge 1 ]; then
+                dependabot_post_review "$n" "$1"
+            else
+                dependabot_run_review "$n"
+            fi
+            ;;
+        auto-merge)
+            [ $# -eq 1 ] || die "usage: dependabot auto-merge <pr>"
+            dependabot_arm_auto_merge "$1"
+            ;;
+        nudge)
+            [ $# -eq 1 ] || die "usage: dependabot nudge <pr>"
+            dependabot_nudge "$1"
+            ;;
+        run)
+            local dj n oid
+            dj=$(dependabot_scan_json) || {
+                log "dependabot run: failed to scan $REPO (transient GitHub error?)"
+                return 1
+            }
+            # Job A: review NEW Dependabot PRs
+            while IFS= read -r n; do
+                [ -n "$n" ] || continue
+                dependabot_run_review "$n" || log "dependabot: review of PR $n failed; leaving open"
+            done < <(jq -r '.new[].number' <<<"$dj")
+            # Job B: nudge RETRY (reviewed + auto-merge + BEHIND) Dependabot PRs
+            while IFS=$'\t' read -r n oid; do
+                [ -n "$n" ] || continue
+                dependabot_nudge "$n" "$oid" || log "dependabot: failed to nudge PR $n"
+            done < <(jq -r '.retry[] | [(.number|tostring), (.headRefOid // "")] | @tsv' <<<"$dj")
+            ;;
+        *)
+            die "dependabot: unknown subcommand '$sub' (expected: scan|new|retry|review|auto-merge|nudge|run)"
+            ;;
+    esac
+}
+
+maybe_run_dependabot_watch() { # throttled periodic Dependabot pass inside cmd_run
+    [ "${DEPENDABOT_INTERVAL:-0}" -gt 0 ] || return 0
+    local stamp_file="$STATE_DIR/dependabot-last-check" now_s last_s=0
+    now_s=$(date +%s)
+    if [ -f "$stamp_file" ]; then
+        last_s=$(cat "$stamp_file" 2>/dev/null || echo 0)
+        [[ "$last_s" =~ ^[0-9]+$ ]] || last_s=0
+    fi
+    if [ $((now_s - last_s)) -lt "$DEPENDABOT_INTERVAL" ]; then
+        return 0
+    fi
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$now_s" >"$stamp_file" 2>/dev/null || true
+    cmd_dependabot run || log "dependabot: periodic watch pass failed (will retry next interval)"
 }
 
 # ---------------------------------------------------------------------------
@@ -4325,6 +4751,44 @@ FAKENH
     h_rc=0; tui_dispatch_key "ESC" || h_rc=$?
     check "tui_dispatch_key ESC: closes bot-disabled overlay" "0/3" "$UI_SKIPPED/$h_rc"
     UI_SKIPPED_JSON='[]'
+    # JQ_DEPENDABOT + dependabot_already_nudged
+    local fx_dep dep_out
+    fx_dep='[
+      {"number": 81, "title": "bump foo", "author": {"login": "app/dependabot"}, "isDraft": false, "headRefName": "dependabot/npm/foo", "headRefOid": "aaa111", "mergeStateStatus": "BEHIND", "autoMergeRequest": null, "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: build", "state": "SUCCESS"}], "comments": []},
+      {"number": 82, "title": "bump bar", "author": {"login": "dependabot[bot]"}, "isDraft": false, "headRefName": "dependabot/npm/bar", "headRefOid": "bbb222", "mergeStateStatus": "BEHIND", "autoMergeRequest": {"mergeMethod": "REBASE"}, "statusCheckRollup": [], "comments": [{"body": "looks safe\n\n-- AI-generated review by Mistral Vibe; model version not pinned in this session."}]},
+      {"number": 83, "title": "bump baz", "author": {"login": "app/dependabot"}, "isDraft": false, "headRefName": "dependabot/npm/baz", "headRefOid": "ccc333", "mergeStateStatus": "CLEAN", "autoMergeRequest": null, "statusCheckRollup": [], "comments": [{"body": "hold\n\n-- AI-generated review by Mistral Vibe"}]},
+      {"number": 84, "title": "human pr", "author": {"login": "mbouaziz"}, "isDraft": false, "headRefName": "feat/x", "headRefOid": "ddd444", "mergeStateStatus": "BEHIND", "autoMergeRequest": null, "statusCheckRollup": [], "comments": []}
+    ]'
+    dep_out=$(jq -c --arg marker "$DEPENDABOT_REVIEW_MARKER" "$JQ_DEPENDABOT" <<<"$fx_dep")
+    check "JQ_DEPENDABOT: classifies new/retry/other and ignores human PRs" "[81]/[82]/[83]" \
+        "$(jq -c '[.new[].number]' <<<"$dep_out")/$(jq -c '[.retry[].number]' <<<"$dep_out")/$(jq -c '[.other[].number]' <<<"$dep_out")"
+    dependabot_mark_nudged 82 "bbb222"
+    check "dependabot_already_nudged: dedupes same pr:head_oid and allows new head" "0/1" \
+        "$(dependabot_already_nudged 82 bbb222 && echo 0 || echo 1)/$(dependabot_already_nudged 82 bbb333 && echo 0 || echo 1)"
+    local fx_depscan
+    fx_depscan='[
+      {"number": 91, "title": "dep behind", "baseRefName": "main", "headRefName": "dep/1", "body": "",
+       "author": {"login": "app/dependabot"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [], "isDraft": false, "autoMergeRequest": {"mergeMethod": "REBASE"}, "maintainerCanModify": true,
+       "mergeStateStatus": "BEHIND", "mergeable": "MERGEABLE", "headRefOid": "d91",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}], "files": []},
+      {"number": 92, "title": "dep clean", "baseRefName": "main", "headRefName": "dep/2", "body": "",
+       "author": {"login": "app/dependabot"}, "headRepositoryOwner": {"login": "SkipLabs"}, "headRepository": {"name": "skip"},
+       "labels": [], "isDraft": false, "autoMergeRequest": {"mergeMethod": "REBASE"}, "maintainerCanModify": true,
+       "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "headRefOid": "d92",
+       "statusCheckRollup": [{"__typename": "StatusContext", "context": "ci/circleci: setup", "state": "SUCCESS"}], "files": []}
+    ]'
+    check "JQ_SCAN: never hand-rebases behind Dependabot PRs (#91 skipped, clean #92 kept)" "[92]" \
+        "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$fx_depscan" | jq -c '[.[].number]')"
+    # UI_DEPENDABOT overlay + dependabot_open badge
+    UI_DEPENDABOT=1 UI_DEP_JSON="$dep_out" UI_DEP_IDX=0
+    local td_dep_out
+    td_dep_out=$(COLUMNS=100 LINES=24 tui_draw '{"now":"2026-12-11T00:00:00Z","repo":"SkipLabs/skjs","alive":"RUNNING (pid 1)","dependabot_open":3,"decision":{"action":"idle"},"dash":[],"work":[],"log":[]}' 5 </dev/null)
+    check "tui_draw: shows dependabot_open badge and DEPENDABOT PRs overlay" "1/1/1/1" \
+        "$(grep -c 'dependabot: 3 (D)' <<<"$td_dep_out")/$(grep -c 'DEPENDABOT PRs' <<<"$td_dep_out")/$(grep -c '▸ NEW.*#81.*bump foo' <<<"$td_dep_out")/$(grep -c 'RETRY.*#82.*bump bar' <<<"$td_dep_out")"
+    h_rc=0; tui_dispatch_key "ESC" || h_rc=$?
+    check "tui_dispatch_key ESC: closes Dependabot overlay" "0/3" "$UI_DEPENDABOT/$h_rc"
+    UI_DEP_JSON='{"new":[],"retry":[],"other":[]}'
     STATE_DIR=$saved_sd_sba
     rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
@@ -4357,6 +4821,7 @@ main() {
             --push-settle) PUSH_SETTLE_SECONDS=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
             --agent-cmd) AGENT_CMD=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
             --skip-labels) SKIP_LABELS=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
+            --dependabot-interval) DEPENDABOT_INTERVAL=$2; SELF_GLOBAL_ARGS+=("$1" "$2"); shift 2 ;;
             --selftest) cmd_selftest; return $? ;;
             -h | --help) usage; return 0 ;;
             *) break ;;
@@ -4385,6 +4850,7 @@ main() {
         resume) cmd_resume "$@" ;;
         process) cmd_process "$@" ;;
         retry-red) cmd_retry_red "$@" ;;
+        dependabot) cmd_dependabot "$@" ;;
         run)
             local headless=0 arg
             for arg in "$@"; do
