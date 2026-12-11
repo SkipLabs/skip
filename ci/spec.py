@@ -567,8 +567,9 @@ PACKAGE_MODES = {
     "build": {
         "job": "skip-package-build",
         "image": "skiplabs/skiplang:latest",
-        "size": "medium-legacy",
+        "size": "medium",
         "submodules": True,
+        "env": {"SKIP_CAPACITY": "3G"},
         "candidate_toolchain": True,
         "timeout_minutes": 20,
         "label_template": ":package: {name} (build)",
@@ -579,8 +580,9 @@ PACKAGE_MODES = {
     "tests": {
         "job": "skip-package-tests",
         "image": "skiplabs/skiplang:latest",
-        "size": "medium-legacy",
+        "size": "medium",
         "submodules": True,
+        "env": {"SKIP_CAPACITY": "3G"},
         "candidate_toolchain": True,
         "supports_candidate_compiler": True,
         "supports_test_jobs": True,
@@ -612,6 +614,7 @@ PACKAGE_MODES = {
         "overrides": {
             "skiplang/skargo": {
                 "size": "xlarge",
+                "env": {"SKIP_CAPACITY": "12G"},
                 "test_jobs": 12,
                 "candidate_compiler": True,
                 "timeout_minutes": 30,

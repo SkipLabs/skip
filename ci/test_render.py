@@ -209,11 +209,19 @@ def test_circleci_render_parity() -> None:
         jobs["backend-regressions"]["parallelism"] == "<< parameters.shards >>"
     )
     assert jobs["backend-regressions"]["parameters"]["shards"]["default"] == 2
-    assert jobs["skip-package-build"]["resource_class"] == "medium"
+    assert jobs["skip-package-build"]["resource_class"] == "medium.gen2"
+    assert jobs["skip-package-build"]["environment"] == {"SKIP_CAPACITY": "3G"}
     assert (
         jobs["skip-package-tests"]["parameters"]["resource_class"]["default"]
-        == "medium"
+        == "medium.gen2"
     )
+    assert jobs["skip-package-tests"]["environment"] == {
+        "SKIP_CAPACITY": "<< parameters.env_skip_capacity >>"
+    }
+    assert jobs["skip-package-tests"]["parameters"]["env_skip_capacity"] == {
+        "type": "string",
+        "default": "3G",
+    }
     # Sidecars on skipruntime & skipruntime-bun
     for rt_job in ("skipruntime", "skipruntime-bun"):
         imgs = [d["image"] for d in jobs[rt_job]["docker"]]
@@ -242,17 +250,19 @@ def test_circleci_render_parity() -> None:
         assert "compiler" in by_name[cand_job]["requires"]
     # native-addon-unreleased builds its own toolchain in Docker -> no requires
     assert by_name["native-addon-unreleased"] == {}
-    # skargo uses candidate_compiler + xlarge.gen2 + 12 test_jobs
+    # skargo uses candidate_compiler + xlarge.gen2 + 12 test_jobs + 12G capacity
     tpl, skargo_cfg = by_name["skargo"]
     assert tpl == "skip-package-tests"
     assert skargo_cfg["candidate_compiler"] is True
     assert skargo_cfg["resource_class"] == "xlarge.gen2"
     assert skargo_cfg["test_jobs"] == 12
+    assert skargo_cfg["env_skip_capacity"] == "12G"
     assert skargo_cfg["requires"] == ["compiler"]
-    # Regular package uses candidate_toolchain
+    # Regular package uses candidate_toolchain and inherits 3G default capacity
     tpl, semver_cfg = by_name["semver"]
     assert tpl == "skip-package-tests"
     assert semver_cfg["candidate_toolchain"] is True
+    assert "env_skip_capacity" not in semver_cfg
     assert semver_cfg["requires"] == ["compiler"]
     tpl, cli_cfg = by_name["cli"]
     assert tpl == "skip-package-build"
@@ -493,6 +503,11 @@ def test_buildkite_render_all_features() -> None:
             ".buildkite-artifacts/docker-meta"
             in by_key["docker-publish-merge"]["command"]
         )
+        # Package jobs carry gen2 SKIP_CAPACITY without capping skargo's xlarge
+        assert by_key["semver"]["env"] == {"SKIP_CAPACITY": "3G"}
+        assert by_key["cli"]["env"] == {"SKIP_CAPACITY": "3G"}
+        assert by_key["skargo"]["env"] == {"SKIP_CAPACITY": "12G"}
+        assert by_key["fast-checks"]["env"] == {"SKIP_CAPACITY": "3G"}
     finally:
         os.environ.clear()
         os.environ.update(env_backup)
