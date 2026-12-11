@@ -74,6 +74,17 @@ for runtime_test_opt in -O0 -O2; do
   "$runtime_test_dir/obstack-copy"
 done
 
+clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  "$gensym_gc_flag" -fsanitize=undefined -fsanitize-trap=all -pthread \
+  "$runtime_test_sources/gc_heap_stress.c" -o "$runtime_test_dir/gc-heap-stress"
+"$runtime_test_dir/gc-heap-stress"
+
+clang -std=c2x -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  "$gensym_gc_flag" -fsanitize=undefined -fsanitize-trap=all -pthread \
+  "$runtime_test_sources/gc_heap_stress.c" \
+  -o "$runtime_test_dir/gc-heap-stress-opt"
+"$runtime_test_dir/gc-heap-stress-opt"
+
 if [ "$(uname -s)" = Darwin ]; then
   lbt_cfg_dir="$runtime_test_sources/../libbacktrace_config/darwin"
   lbt_fmt_src="$runtime_test_sources/../../libbacktrace/macho.c"
@@ -182,11 +193,6 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
   -Wl,--gc-sections -pthread "$runtime_test_sources/persistent_segments_reclaim.c" \
   -o "$runtime_test_dir/segments-reclaim"
 "$runtime_test_dir/segments-reclaim"
-
-clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
-  -Wl,--gc-sections -fsanitize=undefined -fsanitize-trap=all -pthread \
-  "$runtime_test_sources/gc_heap_stress.c" -o "$runtime_test_dir/gc-heap-stress"
-"$runtime_test_dir/gc-heap-stress"
 
 clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   -Wl,--gc-sections -fsanitize=undefined -fsanitize-trap=all -pthread \
