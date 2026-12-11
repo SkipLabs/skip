@@ -10,6 +10,74 @@ fun open(path: String, oflag: Int, mode: Int = 0): Int {
 }
 
 @allow_tracked_call
+@cpp_extern("SKIP_posix_try_open")
+@no_alloc
+private untracked native fun rawTryOpen(
+  path: String,
+  oflag: Int,
+  mode: Int,
+): Int;
+
+@allow_tracked_call
+untracked fun tryOpen(
+  path: String,
+  oflag: Int,
+  mode: Int = 0,
+): Result<Int, IO.Error> {
+  fd = rawTryOpen(path, oflag, mode);
+  if (fd >= 0) Success(fd) else Failure(IO.Error(-fd))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_mkdir")
+@no_alloc
+private untracked native fun rawMkdir(path: String, mode: Int): Int;
+
+@allow_tracked_call
+untracked fun mkdir(path: String, mode: Int = 0o777): Result<void, IO.Error> {
+  rc = rawMkdir(path, mode);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_rename")
+@no_alloc
+private untracked native fun rawRename(oldpath: String, newpath: String): Int;
+
+@allow_tracked_call
+untracked fun rename{from: String, to: String}: Result<void, IO.Error> {
+  rc = rawRename(from, to);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_unlink")
+@no_alloc
+private untracked native fun rawUnlink(path: String): Int;
+
+@allow_tracked_call
+untracked fun unlink(path: String): Result<void, IO.Error> {
+  rc = rawUnlink(path);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_rmdir")
+@no_alloc
+private untracked native fun rawRmdir(path: String): Int;
+
+@allow_tracked_call
+untracked fun rmdir(path: String): Result<void, IO.Error> {
+  rc = rawRmdir(path);
+  if (rc == 0) Success(void) else Failure(IO.Error(-rc))
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_posix_mkdtemp")
+@alloc("bounded")
+untracked native fun mkdtemp(template: String): ?String;
+
+@allow_tracked_call
 @cpp_extern("SKIP_posix_close")
 @no_alloc
 untracked native fun close(fd: Int): void;

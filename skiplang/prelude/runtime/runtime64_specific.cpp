@@ -455,6 +455,12 @@ char* SKIP_strftime(char* formatp, int64_t timestamp) {
   return SKIP_unix_strftime(formatp, (char*)&tm);
 }
 
+char* SKIP_strftime_utc(char* formatp, int64_t timestamp) {
+  struct tm tm;
+  gmtime_r((time_t*)&timestamp, &tm);
+  return SKIP_unix_strftime(formatp, (char*)&tm);
+}
+
 char* SKIP_getcwd() {
   char path[PATH_MAX];
   char* res = getcwd(path, PATH_MAX);
@@ -517,7 +523,7 @@ bool SKIP_is_directory(char* path) {
   return st.st_mode & S_IFDIR;
 }
 
-// Must match FileStat field layout: mode, size, mtime, atime, ctime
+// Must match legacy 5-field FileStat layout for stage0 bootstrap binaries.
 typedef struct {
   int64_t mode;
   int64_t size;
@@ -525,6 +531,28 @@ typedef struct {
   int64_t atime;
   int64_t ctime;
 } sk_file_stat_t;
+
+// Must match FileStat field layout: mode, size, mtime, atime, ctime, dev, ino.
+typedef struct {
+  int64_t mode;
+  int64_t size;
+  int64_t mtime;
+  int64_t atime;
+  int64_t ctime;
+  int64_t dev;
+  int64_t ino;
+} sk_file_stat_ex_t;
+
+static void fill_file_stat_ex(sk_file_stat_ex_t* result,
+                              const struct stat* st) {
+  result->mode = st->st_mode;
+  result->size = st->st_size;
+  result->mtime = st->st_mtime;
+  result->atime = st->st_atime;
+  result->ctime = st->st_ctime;
+  result->dev = (int64_t)st->st_dev;
+  result->ino = (int64_t)st->st_ino;
+}
 
 int64_t SKIP_file_stat(sk_file_stat_t* result, char* path) {
   struct stat st;
@@ -537,6 +565,38 @@ int64_t SKIP_file_stat(sk_file_stat_t* result, char* path) {
   result->mtime = st.st_mtime;
   result->atime = st.st_atime;
   result->ctime = st.st_ctime;
+  return 0;
+}
+
+int64_t SKIP_file_stat_ex(sk_file_stat_ex_t* result, char* path) {
+  sk_string_check_c_safe(path);
+  struct stat st;
+  int rc = stat(path, &st);
+  if (rc < 0) {
+    return rc;
+  }
+  fill_file_stat_ex(result, &st);
+  return 0;
+}
+
+int64_t SKIP_file_lstat_ex(sk_file_stat_ex_t* result, char* path) {
+  sk_string_check_c_safe(path);
+  struct stat st;
+  int rc = lstat(path, &st);
+  if (rc < 0) {
+    return rc;
+  }
+  fill_file_stat_ex(result, &st);
+  return 0;
+}
+
+int64_t SKIP_file_fstat_ex(sk_file_stat_ex_t* result, int64_t fd) {
+  struct stat st;
+  int rc = fstat((int)fd, &st);
+  if (rc < 0) {
+    return rc;
+  }
+  fill_file_stat_ex(result, &st);
   return 0;
 }
 
