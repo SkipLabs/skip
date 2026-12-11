@@ -134,6 +134,7 @@ trait IsTerminal {
 mutable class File(
   fileno: Int,
   path: String = "unknown",
+  private mutable isClosed: Bool = false,
 ) uses Read, Write, Seek, IsTerminal {
   static fun open(path: String, opts: OpenOptions): mutable File {
     mutable File(Posix.open(path, opts.flags(), opts.mode), path)
@@ -186,6 +187,8 @@ mutable class File(
   }
 
   mutable fun close(): void {
+    if (this.isClosed) return void;
+    this.!isClosed = true;
     Posix.close(this.fileno)
   }
 }
