@@ -1574,6 +1574,24 @@ tui_draw_loading() { # $1=refresh seconds; immediate frame so the screen is neve
     printf '\033[J'
 }
 
+tui_effective_interval() { # $1=base_s $2=err_streak $3=idle_or_stopped (0|1) -> effective poll seconds
+    local base=$1 errs=$2 idle=$3 eff
+    if [ "$errs" -gt 0 ]; then
+        local mult=1 i=0
+        while [ "$i" -lt "$errs" ] && [ "$mult" -lt 16 ]; do
+            mult=$((mult * 2))
+            i=$((i + 1))
+        done
+        eff=$((base * mult))
+        [ "$eff" -gt 60 ] && eff=60
+        printf '%d' "$eff"
+    elif [ "$idle" = "1" ] && [ "$base" -lt 15 ]; then
+        printf '%d' 15
+    else
+        printf '%d' "$base"
+    fi
+}
+
 cmd_ui() { # [--start] [interval]
     local start_bot=0 interval=5
     while [ $# -gt 0 ]; do
@@ -1614,24 +1632,33 @@ cmd_ui() { # [--start] [interval]
     trap 'if [ -n "$UI_OWNED_BOT_PID" ]; then ui_stop_bot || true; fi; if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
     trap 'if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"' EXIT
     tui_draw_loading "$interval" || true
-    local d rc skip_fetch=0
+    local d rc skip_fetch=0 err_streak=0 eff_interval="$interval" is_idle=0
     while :; do
         if [ "$skip_fetch" = "0" ] || [ -z "${d:-}" ]; then
-            d=$(board_data 2>>"$LOG_FILE") || d='{"error":"board_data failed (gh/jq?)"}'
-            if [ -z "$d" ] || ! jq -e 'type == "object"' <<<"$d" >/dev/null 2>&1; then
-                d='{"error":"board_data returned invalid JSON"}'
+            if d=$(board_data 2>>"$LOG_FILE") && [ -n "$d" ] && jq -e 'type == "object"' <<<"$d" >/dev/null 2>&1; then
+                err_streak=0
+                if jq -e '((.alive // "") | startswith("RUNNING") | not) or (((.dash // []) | length) == 0 and ((.racing // []) | length) == 0)' <<<"$d" >/dev/null 2>&1; then
+                    is_idle=1
+                else
+                    is_idle=0
+                fi
+            else
+                d='{"error":"board_data failed (gh/jq?)"}'
+                err_streak=$((err_streak + 1))
+                is_idle=0
             fi
+            eff_interval=$(tui_effective_interval "$interval" "$err_streak" "$is_idle")
             tui_check_update || true
         fi
         skip_fetch=0
         UI_RESIZED=0
-        if ! tui_draw "$d" "$interval" 2>>"$LOG_FILE"; then
+        if ! tui_draw "$d" "$eff_interval" 2>>"$LOG_FILE"; then
             log "ui: tui_draw failed; retrying"
             UI_MSG="⚠ TUI draw error — retrying (see LOG)"
             sleep 1
             continue
         fi
-        tui_read_key "$interval" || true
+        tui_read_key "$eff_interval" || true
         if [ "$UI_RESIZED" = "1" ] && [ -z "$UI_KEY" ]; then
             skip_fetch=1
             continue
@@ -3754,6 +3781,8 @@ FAKEGH
     local pg_rc=0
     (REPO="SkipLabs/skip" pr_guard "" 99 >/dev/null 2>&1) || pg_rc=$?
     check "pr_guard: rejects empty JSON with rc 1 (not EXIT_NOT_READY)" "1" "$pg_rc"
+    check "tui_effective_interval: active/idle/backoff/cap" "5/15/10/20/60" \
+        "$(tui_effective_interval 5 0 0)/$(tui_effective_interval 5 0 1)/$(tui_effective_interval 5 1 0)/$(tui_effective_interval 5 2 0)/$(tui_effective_interval 5 5 0)"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
     if [ "$fails" -gt 0 ]; then
