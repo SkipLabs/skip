@@ -315,8 +315,9 @@ JOBS = {
     "fast-checks": {
         "label": ":lint-roller: fast-checks",
         "image": "skiplabs/skip:latest",
-        "size": "small",
+        "size": "medium",
         "submodules": False,
+        "env": {"SKIP_CAPACITY": "3G"},
         "timeout_minutes": 15,
         "steps": [
             {"name": "Check code is formatted", "command": "make check-fmt"},
