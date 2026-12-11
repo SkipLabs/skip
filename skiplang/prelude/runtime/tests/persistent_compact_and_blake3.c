@@ -1263,6 +1263,90 @@ static void test_partial_active_and_bucket_thresholds(void) {
   assert(SKIP_get_persistent_live_bytes() == 0);
 }
 
+// Verify lazy forwarding table (`src_rc == 1` bypass vs `src_rc > 1` DAG
+// sharing), single-probe dedup on mixed unique/shared leaves, and inline stack
+// overflow (> 256 pending work items) keep refcounts exact with zero leaks.
+static void test_compaction_mixed_unique_and_shared_dag(void) {
+  sk_create_mapping(NULL, 64 * 1024 * 1024);
+
+  // Build a wide root array of 400 slots (> 256 inline stack capacity) holding:
+  // - 390 unique `src_rc == 1` pair nodes (each pointing to a unique leaf)
+  // - a shared DAG pair (`src_rc == 3`) referenced from slots 390..392, whose
+  //   children include a shared `noscan` leaf (`src_rc == 2`)
+  // - duplicate `noscan` leaves with the same payload at `src_rc == 1` and
+  //   `src_rc == 2` across slots 393..399
+  const size_t N = 400;
+  void** root = alloc_persistent_ptr_array(N);
+
+  noscan_leaf_t* shared_leaf =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+  pair_obj_t* shared_pair = alloc_persistent_pair(shared_leaf, shared_leaf, 99);
+  sk_incr_ref_count(shared_leaf);  // 2 refs from shared_pair
+
+  for (size_t i = 0; i < 390; i++) {
+    noscan_leaf_t* lf =
+        alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, (int64_t)i, 1);
+    root[i] = alloc_persistent_pair(lf, NULL, (int64_t)i);
+  }
+  root[390] = shared_pair;
+  root[391] = shared_pair;
+  root[392] = shared_pair;
+  sk_incr_ref_count(shared_pair);
+  sk_incr_ref_count(shared_pair);  // src_rc == 3
+
+  // Identical payload to `shared_leaf` (777, 888):
+  //   - slot 393: unique copy (src_rc == 1)
+  //   - slots 394..396: shared copy (src_rc == 3)
+  //   - slots 397..399: another unique copy each (src_rc == 1)
+  root[393] = alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+  noscan_leaf_t* dup_shared =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+  root[394] = dup_shared;
+  root[395] = dup_shared;
+  root[396] = dup_shared;
+  sk_incr_ref_count(dup_shared);
+  sk_incr_ref_count(dup_shared);  // src_rc == 3
+  root[397] = alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+  root[398] = alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+  root[399] = alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+
+  ginfo->contexts = (char*)root;
+  assert(SKIP_palloc_compact_if_needed_sync(1.0, 0) == 1);
+
+  void** nr = (void**)ginfo->contexts;
+  assert(nr != root);
+
+  // Unique pairs stay distinct with refcount == 1 and intact payloads.
+  for (size_t i = 0; i < 390; i++) {
+    pair_obj_t* p = (pair_obj_t*)nr[i];
+    assert(p->val == (int64_t)i);
+    assert(sk_get_ref_count(p) == 1);
+    noscan_leaf_t* lf = (noscan_leaf_t*)p->a;
+    assert(lf->x == (int64_t)i && lf->y == 1);
+    assert(sk_get_ref_count(lf) == 1);
+  }
+
+  // Shared DAG pair stays shared across slots 390..392 with refcount == 3.
+  pair_obj_t* np = (pair_obj_t*)nr[390];
+  assert(nr[391] == np && nr[392] == np);
+  assert(np->val == 99);
+  assert(sk_get_ref_count(np) == 3);
+  assert(np->a == np->b);
+
+  // All 9 incoming edges to (777, 888) — 2 inside `np` + 7 in slots 393..399 —
+  // must converge on the exact same deduplicated leaf with refcount == 9.
+  noscan_leaf_t* canon = (noscan_leaf_t*)np->a;
+  assert(canon->x == 777 && canon->y == 888);
+  for (size_t i = 393; i < 400; i++) {
+    assert(nr[i] == canon);
+  }
+  assert(sk_get_ref_count(canon) == 9);
+
+  sk_free_root(ginfo->contexts);
+  ginfo->contexts = NULL;
+  assert(SKIP_get_persistent_live_bytes() == 0);
+}
+
 int main(void) {
   test_estimate_and_blake3();
   test_persistent_compaction();
@@ -1274,6 +1358,7 @@ int main(void) {
   test_reopen_unreclaimable_pinned_objects_baseline();
   test_partial_fill_buckets_drain_sparse_segments();
   test_partial_active_and_bucket_thresholds();
+  test_compaction_mixed_unique_and_shared_dag();
   test_compaction_dedup_throughput();
   printf("persistent compact and canonical blake3: OK\n");
   return 0;

@@ -2560,6 +2560,7 @@ static void sk_compact_fwd_grow(sk_compact_fwd_t* t) {
 }
 
 static void* sk_compact_fwd_find(sk_compact_fwd_t* t, void* key) {
+  if (t->entries == NULL) return NULL;
   size_t mask = t->cap - 1;
   size_t idx = sk_compact_ptr_hash(key) & mask;
   while (t->entries[idx].key != NULL) {
@@ -2570,7 +2571,9 @@ static void* sk_compact_fwd_find(sk_compact_fwd_t* t, void* key) {
 }
 
 static void sk_compact_fwd_add(sk_compact_fwd_t* t, void* key, void* val) {
-  if ((t->len + 1) * 10 >= t->cap * 7) {
+  if (t->entries == NULL) {
+    sk_compact_fwd_init(t, 1024);
+  } else if ((t->len + 1) * 10 >= t->cap * 7) {
     sk_compact_fwd_grow(t);
   }
   size_t mask = t->cap - 1;
@@ -2641,10 +2644,18 @@ static inline int sk_compact_dedup_equal(char* cand, char* src,
   return memsize == 0 || memcmp(cand, src, memsize) == 0;
 }
 
-static void* sk_compact_dedup_find(sk_compact_dedup_t* t, uint64_t hash,
-                                   char* src, SKIP_gc_type_t* ty, void* vtable,
-                                   size_t len, size_t memsize) {
-  if (t->entries == NULL) return NULL;
+// Single-probe lookup-or-reserve in the dedup table. Ensures headroom before
+// probing so on a miss `*out_idx` is ready for direct insertion without a
+// second probe.
+static inline void* sk_compact_dedup_probe(sk_compact_dedup_t* t, uint64_t hash,
+                                           char* src, SKIP_gc_type_t* ty,
+                                           void* vtable, size_t len,
+                                           size_t memsize, size_t* out_idx) {
+  if (__builtin_expect(t->entries == NULL, 0)) {
+    sk_compact_dedup_init(t, 512);
+  } else if (__builtin_expect((t->len + 1) * 10 >= t->cap * 7, 0)) {
+    sk_compact_dedup_grow(t);
+  }
   size_t mask = t->cap - 1;
   size_t idx = (size_t)hash & mask;
   while (t->entries[idx].obj != NULL) {
@@ -2655,38 +2666,35 @@ static void* sk_compact_dedup_find(sk_compact_dedup_t* t, uint64_t hash,
     }
     idx = (idx + 1) & mask;
   }
+  *out_idx = idx;
   return NULL;
 }
 
-static void sk_compact_dedup_add(sk_compact_dedup_t* t, uint64_t hash,
-                                 void* obj) {
-  if (t->entries == NULL) {
-    sk_compact_dedup_init(t, 4096);
-  } else if ((t->len + 1) * 10 >= t->cap * 7) {
-    sk_compact_dedup_grow(t);
+__attribute__((noinline)) static void sk_compact_stack_grow(
+    sk_compact_stack_t* st, sk_compact_work_t* inline_buf) {
+  size_t ncap = st->cap * 2;
+  sk_compact_work_t* nd;
+  if (st->data == inline_buf) {
+    nd = (sk_compact_work_t*)malloc(ncap * sizeof(*nd));
+    if (nd != NULL) {
+      memcpy(nd, inline_buf, st->len * sizeof(*nd));
+    }
+  } else {
+    nd = (sk_compact_work_t*)realloc(st->data, ncap * sizeof(*nd));
   }
-  size_t mask = t->cap - 1;
-  size_t idx = (size_t)hash & mask;
-  while (t->entries[idx].obj != NULL) {
-    idx = (idx + 1) & mask;
+  if (nd == NULL) {
+    fprintf(stderr, "Error: out of memory growing compaction stack\n");
+    exit(ERROR_OUT_OF_MEMORY);
   }
-  t->entries[idx].hash = hash;
-  t->entries[idx].obj = obj;
-  t->len++;
+  st->data = nd;
+  st->cap = ncap;
 }
 
-static void sk_compact_stack_push(sk_compact_stack_t* st, void** value,
-                                  void** slot) {
-  if (st->len == st->cap) {
-    size_t ncap = st->cap == 0 ? 4096 : st->cap * 2;
-    sk_compact_work_t* nd =
-        (sk_compact_work_t*)realloc(st->data, ncap * sizeof(*nd));
-    if (nd == NULL) {
-      fprintf(stderr, "Error: out of memory growing compaction stack\n");
-      exit(ERROR_OUT_OF_MEMORY);
-    }
-    st->data = nd;
-    st->cap = ncap;
+static inline void sk_compact_stack_push(sk_compact_stack_t* st,
+                                         sk_compact_work_t* inline_buf,
+                                         void** value, void** slot) {
+  if (__builtin_expect(st->len == st->cap, 0)) {
+    sk_compact_stack_grow(st, inline_buf);
   }
   st->data[st->len].value = value;
   st->data[st->len].slot = slot;
@@ -2700,14 +2708,14 @@ static void sk_compact_stack_push(sk_compact_stack_t* st, void** value,
 static void* sk_compact_clone_graph(void* root) {
   if (root == NULL || sk_is_static(root)) return root;
 
-  sk_compact_fwd_t fwd;
-  sk_compact_fwd_init(&fwd, 4096);
+  sk_compact_fwd_t fwd = {NULL, 0, 0};
   sk_compact_dedup_t dedup = {NULL, 0, 0};
 
-  sk_compact_stack_t st = {NULL, 0, 0};
+  sk_compact_work_t inline_st[256];
+  sk_compact_stack_t st = {inline_st, 0, 256};
 
   void* new_root = root;
-  sk_compact_stack_push(&st, &root, &new_root);
+  sk_compact_stack_push(&st, inline_st, &root, &new_root);
 
   while (st.len > 0) {
     sk_compact_work_t cell = st.data[--st.len];
@@ -2719,44 +2727,54 @@ static void* sk_compact_clone_graph(void* root) {
 
     // Deduplicated strings live in `binfo` and stay shared via refcount.
     if (SKIP_is_string(src)) {
-      sk_incr_ref_count(src);
+      (*((uintptr_t*)src - 2))++;
       *cell.slot = src;
       continue;
     }
 
     SKIP_gc_type_t* ty = get_gc_type(src);
+    size_t leftsize = uninterned_metadata_byte_size(ty);
     // Never duplicate ExternalPointer, Mutex, or Condition objects in place:
     // destructors must run once and POSIX mutexes/condvars cannot be memcpy'd.
-    if (ty == epointer_ty || (sk_mutex_ty != NULL && ty == sk_mutex_ty) ||
-        (sk_cond_ty != NULL && ty == sk_cond_ty)) {
-      sk_incr_ref_count(src);
+    if (__builtin_expect(ty == epointer_ty ||
+                             (sk_mutex_ty != NULL && ty == sk_mutex_ty) ||
+                             (sk_cond_ty != NULL && ty == sk_cond_ty),
+                         0)) {
+      (*(uintptr_t*)(src - leftsize - sizeof(uintptr_t)))++;
       *cell.slot = src;
       continue;
     }
 
-    // Check DAG forwarding map.
-    void* existing = sk_compact_fwd_find(&fwd, src);
-    if (existing != NULL) {
-      sk_incr_ref_count(existing);
-      *cell.slot = existing;
-      continue;
+    // Objects with refcount == 1 have a single incoming pointer in the entire
+    // persistent graph (`old_root` has refcount == 1), so they can never be
+    // revisited during cloning — skip the forwarding hash table completely.
+    uintptr_t src_rc = *(uintptr_t*)(src - leftsize - sizeof(uintptr_t));
+    if (src_rc > 1) {
+      void* existing = sk_compact_fwd_find(&fwd, src);
+      if (existing != NULL) {
+        (*(uintptr_t*)((char*)existing - leftsize - sizeof(uintptr_t)))++;
+        *cell.slot = existing;
+        continue;
+      }
     }
 
     size_t len = skip_object_len(ty, src);
     size_t memsize = (size_t)ty->m_userByteSize * len;
-    size_t leftsize = uninterned_metadata_byte_size(ty);
     size_t alloc_size = memsize + leftsize + sizeof(uintptr_t);
     int is_noscan = ((ty->m_refsHintMask & 1) == 0);
     int can_dedup = is_noscan && memsize <= SK_COMPACT_DEDUP_MAX_BYTES;
     uint64_t dedup_hash = 0;
+    size_t dedup_idx = 0;
     if (can_dedup) {
       void* vtable = (void*)container_of(src, sk_class_inst_t, data)->vtable;
       dedup_hash = sk_compact_dedup_hash(ty, vtable, len, src, memsize);
-      void* dup = sk_compact_dedup_find(&dedup, dedup_hash, src, ty, vtable,
-                                        len, memsize);
+      void* dup = sk_compact_dedup_probe(&dedup, dedup_hash, src, ty, vtable,
+                                         len, memsize, &dedup_idx);
       if (dup != NULL) {
-        sk_incr_ref_count(dup);
-        sk_compact_fwd_add(&fwd, src, dup);
+        (*(uintptr_t*)((char*)dup - leftsize - sizeof(uintptr_t)))++;
+        if (src_rc > 1) {
+          sk_compact_fwd_add(&fwd, src, dup);
+        }
         *cell.slot = dup;
         continue;
       }
@@ -2770,9 +2788,13 @@ static void* sk_compact_clone_graph(void* root) {
     char* dst = dst_meta + leftsize;
 
     if (can_dedup) {
-      sk_compact_dedup_add(&dedup, dedup_hash, dst);
+      dedup.entries[dedup_idx].hash = dedup_hash;
+      dedup.entries[dedup_idx].obj = dst;
+      dedup.len++;
     }
-    sk_compact_fwd_add(&fwd, src, dst);
+    if (src_rc > 1) {
+      sk_compact_fwd_add(&fwd, src, dst);
+    }
     *cell.slot = dst;
 
     if (!is_noscan) {
@@ -2787,7 +2809,7 @@ static void* sk_compact_clone_graph(void* root) {
             void** dslots = (void**)dst;
             for (size_t e = 0; e < len; e++) {
               if (sslots[e] != NULL) {
-                sk_compact_stack_push(&st, sslots + e, dslots + e);
+                sk_compact_stack_push(&st, inline_st, sslots + e, dslots + e);
               }
             }
           }
@@ -2807,7 +2829,7 @@ static void* sk_compact_clone_graph(void* root) {
                 void** sptr = (void**)(se + w * sizeof(void*));
                 if (*sptr != NULL) {
                   void** dslot = (void**)(de + w * sizeof(void*));
-                  sk_compact_stack_push(&st, sptr, dslot);
+                  sk_compact_stack_push(&st, inline_st, sptr, dslot);
                 }
               } while (m != 0);
             }
@@ -2828,7 +2850,7 @@ static void* sk_compact_clone_graph(void* root) {
                 void** sptr = (void**)(se + w * sizeof(void*));
                 if (*sptr != NULL) {
                   void** dslot = (void**)(de + w * sizeof(void*));
-                  sk_compact_stack_push(&st, sptr, dslot);
+                  sk_compact_stack_push(&st, inline_st, sptr, dslot);
                 }
               }
             }
@@ -2838,7 +2860,7 @@ static void* sk_compact_clone_graph(void* root) {
     }
   }
 
-  free(st.data);
+  if (st.data != inline_st) free(st.data);
   free(fwd.entries);
   free(dedup.entries);
   return new_root;
