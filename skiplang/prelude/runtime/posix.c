@@ -108,22 +108,43 @@ int64_t SKIP_posix_rmdir(char* path) {
 char* sk_create_string_option(char* str);
 char* sk_create_none_string_option(void);
 
-char* SKIP_posix_mkdtemp(char* template) {
+char* SKIP_posix_mkdtemp_with_err(char* template, int64_t* err_out) {
   sk_string_check_c_safe(template);
   size_t len = SKIP_String_byteSize(template);
-  char* copy = (char*)malloc(len + 1);
-  if (copy == NULL) {
+  if (len < 6 || memcmp(template + len - 6, "XXXXXX", 6) != 0) {
+    if (err_out != NULL) {
+      *err_out = EINVAL;
+    }
     return sk_create_none_string_option();
   }
-  memcpy(copy, template, len + 1);
+  char* copy = (char*)malloc(len + 1);
+  if (copy == NULL) {
+    if (err_out != NULL) {
+      *err_out = ENOMEM;
+    }
+    return sk_create_none_string_option();
+  }
+  memcpy(copy, template, len);
+  copy[len] = '\0';
   char* res = mkdtemp(copy);
   if (res == NULL) {
+    int err = errno;
     free(copy);
+    if (err_out != NULL) {
+      *err_out = err;
+    }
     return sk_create_none_string_option();
+  }
+  if (err_out != NULL) {
+    *err_out = 0;
   }
   char* sk_str = sk_string_create(res, strlen(res));
   free(copy);
   return sk_create_string_option(sk_str);
+}
+
+char* SKIP_posix_mkdtemp(char* template) {
+  return SKIP_posix_mkdtemp_with_err(template, NULL);
 }
 
 int64_t SKIP_posix_open_flags(int64_t read, int64_t write, int64_t append,
