@@ -12,10 +12,12 @@ from typing import Dict
 
 from .bench_harness import (
     BENCH_ROOT,
+    REPO_ROOT,
     MetricResult,
     RunConfig,
     SkipBenchmark,
     Toolchain,
+    materialize_worktree_submodule,
 )
 from .catalog import BenchmarkDef, register
 
@@ -57,29 +59,26 @@ def _ensure_docker_buildx() -> None:
         raise SkipBenchmark("docker buildx plugin is not available")
 
 
+_REQUIRED_SUBMODULES = (
+    ("skiplang/compiler/bootstrap", "skc_out64.ll.gz"),
+    ("skiplang/prelude/libbacktrace", "backtrace.h"),
+)
+
+
 def _ensure_submodules(repo_root: Path) -> None:
-    """Initialize required submodules in temporary A/B worktrees if absent."""
-    needed = []
-    if not (
-        repo_root / "skiplang" / "compiler" / "bootstrap" / "skc_out64.ll.gz"
-    ).is_file():
-        needed.append("skiplang/compiler/bootstrap")
-    if not (
-        repo_root / "skiplang" / "prelude" / "libbacktrace" / "backtrace.h"
-    ).is_file():
-        needed.append("skiplang/prelude/libbacktrace")
-    if not needed:
-        return
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "submodule", "update", "--init", *needed],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    if res.returncode != 0:
-        raise SkipBenchmark(
-            f"failed to initialize submodules {needed}: {res.stderr.strip()}"
-        )
+    """Ensure required submodules are real checkouts (not symlinks or empty)."""
+    for rel, sentinel in _REQUIRED_SUBMODULES:
+        sub_dir = repo_root / rel
+        if not sub_dir.is_symlink() and (sub_dir / sentinel).is_file():
+            continue
+        try:
+            materialize_worktree_submodule(
+                repo_root, rel, reference_repo=REPO_ROOT
+            )
+        except RuntimeError as exc:
+            raise SkipBenchmark(
+                f"failed to initialize submodule {rel}: {exc}"
+            ) from exc
 
 
 def _parse_human_size_mb(size_str: str) -> float:
@@ -133,6 +132,7 @@ def _run_bench_script(repo_root: Path, extra_args: list[str]) -> dict:
 
 def _prep_docker_context(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
     _ensure_docker_buildx()
+    _ensure_submodules(cfg.repo_root)
     return cfg.repo_root
 
 

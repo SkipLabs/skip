@@ -1053,7 +1053,7 @@ def _run_git(cmd: List[str]) -> subprocess.CompletedProcess:
         text=True,
     )
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
+        detail = proc.stderr.strip() or proc.stdout.strip()
         raise RuntimeError(
             f"{' '.join(cmd)} failed (exit {proc.returncode})"
             + (f": {detail}" if detail else "")
@@ -1076,6 +1076,19 @@ def _gitlink_sha(repo_dir: Path, rel_path: str) -> Optional[str]:
 
 
 def _submodule_head_sha(sub_dir: Path) -> Optional[str]:
+    if not (sub_dir / ".git").exists():
+        return None
+    top = subprocess.run(
+        ["git", "-C", str(sub_dir), "rev-parse", "--show-toplevel"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if top.returncode != 0:
+        return None
+    if Path(top.stdout.strip()).resolve() != sub_dir.resolve():
+        return None
     proc = subprocess.run(
         ["git", "-C", str(sub_dir), "rev-parse", "HEAD"],
         check=False,
@@ -1089,17 +1102,28 @@ def _submodule_head_sha(sub_dir: Path) -> Optional[str]:
     return sha or None
 
 
+def _is_git_repo_clean(repo_dir: Path) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "status", "--porcelain"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return proc.returncode == 0 and not proc.stdout.strip()
+
+
 def _populate_worktree_submodules(repo_root: Path, wt_path: Path) -> None:
     repo_root = repo_root.resolve()
     for rel in _WORKTREE_REQUIRED_SUBMODULES:
         dst = wt_path / rel
-        if not dst.is_dir() or any(dst.iterdir()):
+        if not dst.is_dir() or dst.is_symlink() or any(dst.iterdir()):
             continue
         src = (repo_root / rel).resolve()
         src_populated = src.is_dir() and any(src.iterdir())
         wt_sha = _gitlink_sha(wt_path, rel)
         src_sha = _submodule_head_sha(src) if src_populated else None
-        if wt_sha is not None and src_sha == wt_sha:
+        if wt_sha is not None and src_sha == wt_sha and _is_git_repo_clean(src):
             dst.rmdir()
             dst.symlink_to(src)
             _run_git(
@@ -1115,7 +1139,7 @@ def _populate_worktree_submodules(repo_root: Path, wt_path: Path) -> None:
             )
             continue
         cmd = ["git", "-C", str(wt_path), "submodule", "update", "--init"]
-        if src_populated:
+        if src_sha is not None:
             cmd.extend(["--reference", str(src)])
         cmd.extend(["--", rel])
         _run_git(cmd)
@@ -1127,6 +1151,79 @@ def _unlink_worktree_submodule_symlinks(wt_path: Path) -> None:
         if dst.is_symlink():
             dst.unlink()
             dst.mkdir(exist_ok=True)
+
+
+def materialize_worktree_submodule(
+    wt_path: Path, rel_path: str, reference_repo: Optional[Path] = None
+) -> None:
+    """Ensure ``wt_path / rel_path`` is a real submodule checkout, not a symlink.
+
+    Docker BuildKit cannot follow symlinks pointing outside the build context,
+    so suites that pass a temporary worktree as a build context must replace
+    symlinked submodules (and initialize absent ones) with real checkouts.
+    """
+    wt_path = wt_path.resolve()
+    dst = wt_path / rel_path
+    was_symlink = dst.is_symlink()
+    orig_target: Optional[Path] = None
+    ref_src: Optional[Path] = None
+
+    if was_symlink:
+        orig_target = Path(os.readlink(dst))
+        resolved_target = dst.resolve()
+        if _submodule_head_sha(resolved_target) is not None:
+            ref_src = resolved_target
+        dst.unlink()
+        dst.mkdir(exist_ok=True)
+        _run_git(
+            [
+                "git",
+                "-C",
+                str(wt_path),
+                "update-index",
+                "--no-assume-unchanged",
+                "--",
+                rel_path,
+            ]
+        )
+    elif reference_repo is not None:
+        candidate = (reference_repo.resolve() / rel_path).resolve()
+        if (
+            candidate != dst.resolve()
+            and _submodule_head_sha(candidate) is not None
+        ):
+            ref_src = candidate
+
+    cmd = ["git", "-C", str(wt_path), "submodule", "update", "--init"]
+    if ref_src is not None:
+        cmd.extend(["--reference", str(ref_src)])
+    cmd.extend(["--", rel_path])
+    try:
+        _run_git(cmd)
+    except BaseException:
+        if was_symlink and orig_target is not None:
+            try:
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst, ignore_errors=True)
+                if not dst.exists() and not dst.is_symlink():
+                    dst.symlink_to(orig_target)
+                    subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(wt_path),
+                            "update-index",
+                            "--assume-unchanged",
+                            "--",
+                            rel_path,
+                        ],
+                        check=False,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+            except OSError:
+                pass
+        raise
 
 
 def create_temp_worktree(repo_root: Path, git_ref: str) -> Path:
