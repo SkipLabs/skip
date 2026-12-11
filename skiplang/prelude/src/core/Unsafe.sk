@@ -92,6 +92,33 @@ native fun array_get<T>(v: readonly Array<T>, i: Int): T;
 @intrinsic
 native fun array_set<T>(v: mutable Array<T>, i: Int, x: T): void;
 
+// Copy `count` elements from `src[srcOff..srcOff+count)` into
+// `dst[dstOff..dstOff+count)` (overlapping ranges supported, like memmove).
+// Callers must guarantee both ranges are in bounds and `count >= 0`.
+// Falls back to an element-wise loop on compilers without the intrinsic.
+fun array_blit<T>(
+  dst: mutable Array<T>,
+  dstOff: Int,
+  src: readonly Array<T>,
+  srcOff: Int,
+  count: Int,
+): void {
+  if (count <= 0) return void;
+  if (dstOff > srcOff) {
+    i = count - 1;
+    while (i >= 0) {
+      array_set(dst, dstOff + i, array_get(src, srcOff + i));
+      !i = i - 1
+    }
+  } else {
+    i = 0;
+    while (i < count) {
+      array_set(dst, dstOff + i, array_get(src, srcOff + i));
+      !i = i + 1
+    }
+  }
+}
+
 @cpp_extern
 @no_alloc
 native fun array_ptr<T>(

@@ -147,6 +147,11 @@ fun fillGapped(n: Int): Array<(Int8, Int)> {
   Array::fillBy(n, i -> (Int8::truncate(i), i * 10))
 }
 
+@no_inline
+fun blitIntoOld(dst: mutable Array<String>, src: Array<String>): void {
+  Unsafe.array_blit(dst, 1, src, 0, 2)
+}
+
 fun main(): void {
   print_raw(oneRoot(2) + "\n");
   print_raw(twoRoots(3) + "\n");
@@ -185,9 +190,17 @@ fun main(): void {
   sl = sliceScan(cc, 2, 5);
   gp1 = fillGapped(4);
   gp2 = fillGapped(4);
+  oldArr = Array::mfill(4, "old");
+  localGC();
+  freshSrc = Array["y0" + "!", "y1" + "!"];
+  blitIntoOld(oldArr, freshSrc);
+  // Overlapping shift on a mutable array (both directions).
+  ov = Array::mfillBy(5, i -> "v" + i.toString());
+  Unsafe.array_blit(ov, 1, ov, 0, 4);
+  Unsafe.array_blit(ov, 0, ov, 2, 3);
   localGC();
   print_raw(
     `${ns.toString()}|${ss.toString()}|${cc.size()}|${sl.toString()}|${gp1 ==
-      gp2}\n`,
+      gp2}|${oldArr.toString()}|${ov.toString()}\n`,
   )
 }

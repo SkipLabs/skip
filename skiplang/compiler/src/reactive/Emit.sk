@@ -2815,6 +2815,72 @@ mutable class FunEmitter(
           )
         }
       }
+    | "Unsafe.array_blit" ->
+      l = this.layout(this.irTy(args[0]).cls);
+      srcLayout = this.layout(this.irTy(args[2]).cls);
+      invariant(
+        l.byteSize == srcLayout.byteSize,
+        `Unsafe.array_blit layout mismatch: ${l.cls} (${l.byteSize}B) vs ${
+          srcLayout.cls
+        } (${srcLayout.byteSize}B)`,
+      );
+      if (!l.slots.isEmpty()) {
+        dst = a(0);
+        dstOff = a(1);
+        src = a(2);
+        srcOff = a(3);
+        count = a(4);
+        isYoungDst = this.youngWrites.contains(
+          (this.curBlockId, this.curInstrIdx),
+        );
+        goLabel = this.freshLabel("blit.go");
+        doneLabel = this.freshLabel("blit.done");
+        pos = this.fresh();
+        this.line(`${pos} = icmp sgt i64 ${count}, 0`);
+        this.line(`br i1 ${pos}, label %${goLabel}, label %${doneLabel}`);
+        this.label(goLabel);
+        dstPtr = this.element(l, dst, dstOff);
+        srcPtr = this.element(l, src, srcOff);
+        bytes = this.fresh();
+        this.line(`${bytes} = mul i64 ${count}, ${l.byteSize}`);
+        this.decls.set(
+          "llvm.memmove.p0.p0.i64",
+          "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)",
+        );
+        this.line(
+          `call void @llvm.memmove.p0.p0.i64(ptr ${dstPtr}, ptr ${srcPtr}, i64 ${bytes}, i1 false)`,
+        );
+        if (this.localGC && l.hasRefs() && !isYoungDst) {
+          wbHdr = this.freshLabel("blit.wb");
+          wbBody = this.freshLabel("blit.wb.body");
+          idx = this.fresh();
+          nextIdx = this.fresh();
+          cond = this.fresh();
+          this.line(`br label %${wbHdr}`);
+          this.label(wbHdr);
+          this.line(
+            `${idx} = phi i64 [ 0, %${goLabel} ], [ ${nextIdx}, %${wbBody} ]`,
+          );
+          this.line(`${cond} = icmp slt i64 ${idx}, ${count}`);
+          this.line(`br i1 ${cond}, label %${wbBody}, label %${doneLabel}`);
+          this.label(wbBody);
+          elemPtr = this.element(l, dstPtr, idx);
+          for (s in l.slots) {
+            if (s.scalar is IR.SGCPointer()) {
+              v = this.fresh();
+              this.load(v, "ptr", elemPtr, s.offset);
+              this.line(
+                `call void @SKIP_gc_write_barrier_inl(ptr ${dst}, ptr ${v})`,
+              )
+            }
+          };
+          this.line(`${nextIdx} = add nuw nsw i64 ${idx}, 1`);
+          this.line(`br label %${wbHdr}`)
+        } else {
+          this.line(`br label %${doneLabel}`)
+        };
+        this.label(doneLabel)
+      }
     | "Unsafe.array_make" | "Array::.ConcreteMetaImpl::unsafe_make"
     | "Unsafe.array_make_uninit"
     | "Array::.ConcreteMetaImpl::unsafe_make_nozero" ->
