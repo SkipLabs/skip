@@ -24,17 +24,12 @@ PIPELINE = {
         "main_message": "All main checks completed",
     },
     # Buildkite behavior on pushes to `main` (PR CI already validated the merge
-    # candidate): run matching named pipelines and post-merge sync.
+    # candidate). Mirror sync is disabled, and `docker-publish` stays manual
+    # (`_PIPELINE_RUNTYPE=docker-publish`) until registry push auth is wired.
     "main_push": {
         "branch": "main",
-        "extra_pipelines": [
-            {
-                "trigger_extra_job": "docker-publish",
-                "pipeline": "docker-publish",
-                "gate_key": "docker-publish-merge",
-            },
-        ],
-        "post_merge_extra_jobs": ["sync-to-upstream"],
+        "extra_pipelines": [],
+        "post_merge_extra_jobs": [],
         "skip_post_merge_sources": ["schedule"],
     },
 }
@@ -549,45 +544,11 @@ EXTRA_JOBS = {
             {"name": "Check CI images", "command": "./bin/check_ci_images.sh"},
         ],
     },
-    "sync-from-upstream": {
-        "label": ":arrows_counterclockwise: Sync upstream -> mirror (skip)",
-        "image": "skiplabs/skip:latest",
-        "size": "setup",
-        "submodules": False,
-        "timeout_minutes": 15,
-        "concurrency": 1,
-        "concurrency_group": "skip/repo-sync",
-        "steps": [
-            {
-                "name": "Sync upstream -> mirror",
-                "command": "bin/ci_sync_repos.sh --mode from-upstream --repo skip",
-            },
-        ],
-    },
-    "sync-to-upstream": {
-        "label": ":arrows_counterclockwise: Sync mirror -> upstream (skip)",
-        "image": "skiplabs/skip:latest",
-        "size": "setup",
-        "submodules": False,
-        "timeout_minutes": 15,
-        "concurrency": 1,
-        "concurrency_group": "skip/repo-sync",
-        "secrets": ["UPSTREAM_SYNC_TOKEN"],
-        "steps": [
-            {
-                "name": "Sync mirror -> upstream",
-                "command": "bin/ci_sync_repos.sh --mode to-upstream --repo skip",
-            },
-        ],
-    },
 }
 
 # Named Buildkite pipelines invoked via `_PIPELINE_RUNTYPE=<name>` or triggered
 # on `main` pushes via `PIPELINE["main_push"]["extra_pipelines"]`.
 NAMED_PIPELINES = {
-    "sync": {
-        "extra_jobs": ["sync-from-upstream"],
-    },
     "docker-publish": {
         "diff_extra_jobs": ["check-ci-images", "docker-publish"],
         "steps": [

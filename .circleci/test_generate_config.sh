@@ -134,15 +134,15 @@ else
   failures=$((failures + 1))
 fi
 
-# Editing a Buildkite-only sync job in ci/spec.py runs fast-checks only on CircleCI.
+# Editing a Buildkite-only extra job in ci/spec.py runs fast-checks only on CircleCI.
 git checkout -q -B case main
-sed -i 's/"concurrency_group": "skip\/repo-sync"/"concurrency_group": "skip\/repo-sync-v2"/' ci/spec.py
-git commit -q -am "edit sync-to-upstream extra job"
+sed -i 's/:evergreen_tree: tree-sitter-skip/:evergreen_tree: tree-sitter-skip v2/' ci/spec.py
+git commit -q -am "edit tree-sitter-skip extra job"
 got=$(scheduled_jobs)
 if [ "$got" = "fast-checks" ]; then
-  echo "ok   sync extra job edit does not schedule all core jobs"
+  echo "ok   extra job edit does not schedule all core jobs"
 else
-  echo "FAIL sync extra job edit"
+  echo "FAIL extra job edit"
   echo "       expected: fast-checks"
   echo "       got:      $got"
   failures=$((failures + 1))

@@ -123,7 +123,7 @@ if python3 -c 'import yaml' 2>/dev/null; then
   echo "ok   full candidate-toolchain + examples + tree-sitter YAML valid"
 fi
 
-# Main push with Dockerfile change schedules docker-publish + sync-to-upstream.
+# Main push emits all-checks only (sync dropped, docker-publish manual).
 git checkout -q -B main main
 echo "# touch" >> Dockerfile
 git add Dockerfile
@@ -134,21 +134,16 @@ if python3 -c 'import yaml' 2>/dev/null; then
 import sys, yaml
 doc = yaml.safe_load(sys.stdin)
 by_key = {s["key"]: s for s in doc["steps"]}
-assert "docker-publish-merge" in by_key["sync-to-upstream"].get("depends_on", []), by_key["sync-to-upstream"]
-assert "--flat" not in by_key["docker-publish-merge"]["command"]
 print(" ".join(sorted(k for k in by_key if k != "all-checks")))
 ' <<< "$main_yaml")
 else
   main_keys=$(awk '/^    key: / && $2 != "all-checks" { print $2 }' <<< "$main_yaml" \
     | sort | tr '\n' ' ' | sed 's/ $//')
 fi
-want_main="check-ci-images docker-publish-amd64 docker-publish-arm64 docker-publish-check-access docker-publish-merge sync-to-upstream"
-if [ "$main_keys" = "$want_main" ]; then
-  echo "ok   main push with Dockerfile change schedules docker-publish + sync"
+if [ "$main_keys" = "" ]; then
+  echo "ok   main push emits all-checks only"
 else
-  echo "FAIL main push with Dockerfile change"
-  echo "       expected: $want_main"
-  echo "       got:      $main_keys"
+  echo "FAIL main push expected empty non-gate keys, got: $main_keys"
   failures=$((failures + 1))
 fi
 
@@ -172,12 +167,27 @@ for non_image_path in \
   fi
 done
 
-# Scheduled sync mode emits sync-from-upstream only.
-sync_yaml=$(BUILDKITE_BRANCH=main _PIPELINE_RUNTYPE=sync BUILDKITE_SOURCE=schedule .buildkite/generate_pipeline.sh)
-if grep -q 'key: sync-from-upstream' <<< "$sync_yaml"; then
-  echo "ok   _PIPELINE_RUNTYPE=sync emits sync-from-upstream"
+# Manual docker-publish mode renders all publish steps without --flat.
+pub_yaml=$(BUILDKITE_BRANCH=main _PIPELINE_RUNTYPE=docker-publish BUILDKITE_SOURCE=ui .buildkite/generate_pipeline.sh)
+if python3 -c 'import yaml' 2>/dev/null; then
+  pub_keys=$(python3 -c '
+import sys, yaml
+doc = yaml.safe_load(sys.stdin)
+by_key = {s["key"]: s for s in doc["steps"]}
+assert "--flat" not in by_key["docker-publish-merge"]["command"]
+print(" ".join(sorted(by_key)))
+' <<< "$pub_yaml")
 else
-  echo "FAIL _PIPELINE_RUNTYPE=sync did not emit sync-from-upstream"
+  pub_keys=$(awk '/^    key: / { print $2 }' <<< "$pub_yaml" \
+    | sort | tr '\n' ' ' | sed 's/ $//')
+fi
+want_pub="check-ci-images docker-publish-amd64 docker-publish-arm64 docker-publish-check-access docker-publish-merge"
+if [ "$pub_keys" = "$want_pub" ]; then
+  echo "ok   _PIPELINE_RUNTYPE=docker-publish renders publish pipeline"
+else
+  echo "FAIL _PIPELINE_RUNTYPE=docker-publish"
+  echo "       expected: $want_pub"
+  echo "       got:      $pub_keys"
   failures=$((failures + 1))
 fi
 

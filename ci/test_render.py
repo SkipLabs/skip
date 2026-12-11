@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from pathlib import Path
 import re
@@ -357,7 +358,6 @@ def test_buildkite_render_all_features() -> None:
         for extra in (
             "tree-sitter-skip",
             "check-ci-images",
-            "sync-to-upstream",
         ):
             step_list.append(
                 render._bk_job_step(
@@ -451,11 +451,6 @@ def test_buildkite_render_all_features() -> None:
         assert (
             ".buildkite-artifacts/docker-meta"
             in by_key["docker-publish-merge"]["command"]
-        )
-        # sync-to-upstream carries concurrency & secret
-        assert by_key["sync-to-upstream"]["secrets"] == ["UPSTREAM_SYNC_TOKEN"]
-        assert (
-            by_key["sync-to-upstream"]["concurrency_group"] == "skip/repo-sync"
         )
     finally:
         os.environ.clear()
@@ -742,7 +737,30 @@ def test_circleci_pkg_override_preserves_candidate_toolchain() -> None:
 
 
 def test_buildkite_main_push_guards_and_ordering() -> None:
-    spec = render.load_spec(SPEC_PATH)
+    real_spec = render.load_spec(SPEC_PATH)
+    # Build a synthetic main_push spec copy to keep exercising renderer
+    # ordering guards even when main_push auto-publish/post-merge jobs are off.
+    spec = copy.deepcopy(real_spec)
+    spec["EXTRA_JOBS"]["post-merge-hook"] = {
+        "label": "post-merge-hook",
+        "image": "skiplabs/skip:latest",
+        "size": "setup",
+        "submodules": False,
+        "timeout_minutes": 10,
+        "steps": [{"name": "hook", "command": "true"}],
+    }
+    spec["PIPELINE"]["main_push"] = {
+        "branch": "main",
+        "extra_pipelines": [
+            {
+                "trigger_extra_job": "docker-publish",
+                "pipeline": "docker-publish",
+                "gate_key": "docker-publish-merge",
+            }
+        ],
+        "post_merge_extra_jobs": ["post-merge-hook"],
+        "skip_post_merge_sources": ["schedule"],
+    }
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         for rel in (
@@ -815,7 +833,7 @@ def test_buildkite_main_push_guards_and_ordering() -> None:
             if yaml is not None:
                 pr_doc = _parse_yaml(pr_yaml, "fork pr from main")
                 pr_keys = {s["key"] for s in pr_doc["steps"]}
-                assert "sync-to-upstream" not in pr_keys, pr_keys
+                assert "post-merge-hook" not in pr_keys, pr_keys
                 assert "docker-publish-merge" not in pr_keys, pr_keys
                 assert "all-checks" in pr_keys
 
@@ -830,7 +848,7 @@ def test_buildkite_main_push_guards_and_ordering() -> None:
             if yaml is not None:
                 pr_doc2 = _parse_yaml(pr_yaml2, "fork pr no override")
                 pr_keys2 = {s["key"] for s in pr_doc2["steps"]}
-                assert "sync-to-upstream" not in pr_keys2, pr_keys2
+                assert "post-merge-hook" not in pr_keys2, pr_keys2
                 assert "docker-publish-merge" not in pr_keys2, pr_keys2
 
             # 2. Scheduled build on main without _PIPELINE_RUNTYPE skips both publish and sync
@@ -844,7 +862,7 @@ def test_buildkite_main_push_guards_and_ordering() -> None:
                 assert sched_keys == {"all-checks"}, sched_keys
 
             # 3. Multi-commit main push with CI_BEFORE_COMMIT schedules docker-publish
-            #    AND makes sync-to-upstream depend on docker-publish-merge
+            #    AND makes post-merge-hook depend on docker-publish-merge
             os.environ["BUILDKITE_SOURCE"] = "webhook"
             os.environ["CI_BEFORE_COMMIT"] = base_sha
             main_yaml = render.render_buildkite(spec, tmp_path)
@@ -852,10 +870,18 @@ def test_buildkite_main_push_guards_and_ordering() -> None:
                 main_doc = _parse_yaml(main_yaml, "main multi-commit push")
                 by_key = {s["key"]: s for s in main_doc["steps"]}
                 assert "docker-publish-merge" in by_key, by_key.keys()
-                assert "sync-to-upstream" in by_key, by_key.keys()
-                assert "docker-publish-merge" in by_key["sync-to-upstream"].get(
+                assert "post-merge-hook" in by_key, by_key.keys()
+                assert "docker-publish-merge" in by_key["post-merge-hook"].get(
                     "depends_on", []
-                ), by_key["sync-to-upstream"]
+                ), by_key["post-merge-hook"]
+
+            # 4. Default spec emits only all-checks on main push
+            real_main_yaml = render.render_buildkite(real_spec, tmp_path)
+            if yaml is not None:
+                real_main_doc = _parse_yaml(real_main_yaml, "default main")
+                assert {s["key"] for s in real_main_doc["steps"]} == {
+                    "all-checks"
+                }
         finally:
             os.environ.clear()
             os.environ.update(env_backup)

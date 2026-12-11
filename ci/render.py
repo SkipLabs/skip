@@ -1135,6 +1135,9 @@ def render_buildkite(
         ep["trigger_extra_job"]
         for ep in (main_cfg or {}).get("extra_pipelines", [])
     }
+    for np_cfg in spec.get("NAMED_PIPELINES", {}).values():
+        main_only_triggers.update(np_cfg.get("diff_extra_jobs", []))
+    main_only_triggers -= set(spec.get("EXTRA_JOBS", {}).keys())
     for extra_name in selection["extra_jobs"]:
         if extra_name in main_only_triggers:
             continue
