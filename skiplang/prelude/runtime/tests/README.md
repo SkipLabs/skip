@@ -373,3 +373,34 @@ wasm-ld --no-entry --gc-sections \
   /tmp/wasm-eh.o -o /tmp/wasm-eh.wasm
 node skiplang/prelude/runtime/tests/wasm_eh.mjs /tmp/wasm-eh.wasm
 ```
+
+# Persistent compaction, immutable `noscan` dedup, and canonical BLAKE3
+
+`persistent_compact_and_blake3.c` (run under UBSan on both Linux and macOS in
+`run.sh`) exercises `SKIP_estimate_bytes`, `SKIP_canonical_blake3`, and
+`SKIP_palloc_compact_if_needed` / `SKIP_palloc_compact_if_needed_sync`:
+
+- Fragmented 64 KiB segment reclamation and hole punching on both file-backed
+  and anonymous persistent heaps.
+- Pointer-array and multi-word (`> 64` words) `m_refMask` compaction via
+  `__builtin_ctzll` fast paths.
+- Content-addressed deduplication of immutable `noscan` leaves (`<= 4096` B):
+  class instances, non-empty and empty arrays, exact `4096`/`4097` B size
+  boundary, `+0.0`/`-0.0` bitwise separation, nominal `m_typeIdentity`/vtable
+  separation, dedup hash table growth (`3500` unique duplicate pairs), pinned
+  `ExternalPointer`/`Mutex`/`Condition` preservation (both explicit and
+  auto-registered on `SKIP_freeze_lock`/`SKIP_freeze_cond`), exact DAG
+  refcounts, and leak-free `sk_free_root`.
+- Interned-string isolation in `binfo->str_partial`: verifies fragmented pinned
+  strings never inflate `sk_pool_reclaimable_segs(&binfo->pool)` or trigger
+  compaction, ephemeral `noscan` blobs of matching size class allocate into
+  disjoint 64 KiB segments and punch holes immediately on free, and strings
+  survive reopen and free cleanly back into `binfo->pool.free_segs`.
+- Cross-process reopen persistence of `pool.compact_unreclaimable_segs` with
+  heavily fragmented pinned `Mutex` objects in `ginfo->pool`, verifying
+  `sync = 0` reopen checks return immediately (`0`, `< 50 ms`) without
+  fruitless re-compaction and decrement/ratchet down once pinned objects free.
+- `O(1)` fill-ratio partial-bucket draining: verifies fresh allocations prefer
+  fuller segments (bucket 3) over sparse segments (bucket 0) so sparse segments
+  drain to `FALLOC_FL_PUNCH_HOLE` under churn with zero compaction.
+- Throughput and dedup-ratio regression check over `40,000` `noscan` leaves.

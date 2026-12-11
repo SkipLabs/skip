@@ -49,7 +49,9 @@ int main(void) {
   assert(ginfo->pool.free_seg_count >= 50);
   assert(ginfo->pool.punched_bytes >= 50 * (SK_SEG_SIZE - sk_os_page_size()));
   for (size_t s = 0; s < SK_SMALL_SLOT_COUNT; s++) {
-    assert(ginfo->pool.partial[s] == NULL);
+    for (unsigned b = 0; b < SK_PARTIAL_BUCKETS; b++) {
+      assert(ginfo->pool.partial.buckets[s][b] == NULL);
+    }
   }
 
   // 2. Cross-class reuse: allocate 4096-byte chunks into those exact segments!

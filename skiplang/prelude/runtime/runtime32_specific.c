@@ -292,6 +292,12 @@ SkipInt SKIP_palloc_compact_if_needed(double threshold) {
   return 0;
 }
 
+SkipInt SKIP_palloc_compact_if_needed_sync(double threshold, uint32_t sync) {
+  (void)threshold;
+  (void)sync;
+  return 0;
+}
+
 void SKIP_time() {
   // Not implemented
 }

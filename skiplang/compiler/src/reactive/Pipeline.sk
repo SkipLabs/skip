@@ -777,10 +777,50 @@ fun needsBackend(context: mutable SKStore.Context): Bool {
   }
 }
 
+// Default 0.0 keeps incremental `--data` builds free of synchronous O(state.db)
+// compaction pauses; opt in explicitly via `SKC_COMPACT_THRESHOLD` (e.g. 0.5).
+const kDefaultCompactThreshold: Float = 0.0;
+
+fun compactThreshold(): Float {
+  Environ.varOpt("SKC_COMPACT_THRESHOLD").flatMap(s ->
+    s.trim().toFloatOption()
+  ) match {
+  | Some(t) if (!t.isNaN()) -> t
+  | _ -> kDefaultCompactThreshold
+  }
+}
+
+fun applyCompactThreshold(
+  context: mutable SKStore.Context,
+  compactState: Bool,
+): void {
+  target = if (compactState) {
+    t = compactThreshold();
+    if (t > 0.0) t else 0.0
+  } else {
+    0.0
+  };
+  context.getMemoryStrategy() match {
+  | s @ SKStore.MSPersistent _ ->
+    context.setMemoryStrategy(s with {compactThreshold => target})
+  | _ ->
+    if (target > 0.0) {
+      context.setMemoryStrategy(
+        SKStore.MSPersistent{compactThreshold => target},
+      )
+    }
+  }
+}
+
 // Runs the pipeline in the global context, as runCompilerPipeline: each step
 // is committed (and persisted with --init/--data) before the next, so the
 // heap only holds the persisted context and the current step's allocations.
-fun run(config: Config.Config, debugStore: Bool): void {
+fun run(
+  config: Config.Config,
+  debugStore: Bool,
+){
+  compactState: Bool = false,
+}: void {
   ensureCompatibleLLVMVersion();
   start = Time.time_ns();
   SKStore.runPipeline(
@@ -831,7 +871,10 @@ fun run(config: Config.Config, debugStore: Bool): void {
       context.!debugMode = debugStore;
       if (step == 0) context.!newDirs = SortedSet[]
     },
-    context ~> context.removeGlobal(kBackendKey),
+    context ~> {
+      context.removeGlobal(kBackendKey);
+      applyCompactThreshold(context, compactState)
+    },
     exn ~> {
       printFailure(exn);
       skipExit(2)
@@ -892,7 +935,9 @@ fun runBatch(
   manifestPath: String,
 ): void {
   SKStore.runWithGc(
-    SKStore.Context::create{},
+    SKStore.Context::create{
+      memoryStrategy => SKStore.MSPersistent{compactThreshold => 0.0},
+    },
     _context ~> {
       SKStore.CStop(
         Some((context, _, _) ~> {

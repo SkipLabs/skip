@@ -116,6 +116,12 @@ if [ "$(uname -s)" = Darwin ]; then
     -Wl,-dead_strip -pthread "$runtime_test_sources/mapping_growth.c" \
     -o "$runtime_test_dir/mapping-growth"
   "$runtime_test_dir/mapping-growth"
+
+  clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+    -Wl,-dead_strip -fsanitize=undefined -fsanitize-trap=all -pthread \
+    "$runtime_test_sources/persistent_compact_and_blake3.c" \
+    -o "$runtime_test_dir/persistent-compact-blake3"
+  "$runtime_test_dir/persistent-compact-blake3"
 fi
 
 if [ "$(uname -s)" != Darwin ]; then

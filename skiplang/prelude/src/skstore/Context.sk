@@ -1354,15 +1354,26 @@ mutable class Context private {
     (persistentLiveBytes(), persistentMappedBytes(), persistentPunchedBytes())
   }
 
-  static fun compactPersistentHeap(threshold: Float = 0.5): Bool {
+  static fun compactPersistentHeap(
+    threshold: Float = 0.5,
+  ){
+    sync: Bool = true,
+  }: Bool {
     pallocRegisterPinnedTypes(
       Mutex(0, 0, 0, 0, 0),
       Condition(0, 0, 0, 0, 0, 0),
     );
-    pallocCompactIfNeeded(threshold) != 0
+    pallocCompactIfNeededSync(
+      threshold,
+      UInt32::truncate(if (sync) 1 else 0),
+    ) != 0
   }
 
-  mutable fun compactPersistentIfNeeded(thresholdOpt: ?Float = None()): Bool {
+  mutable fun compactPersistentIfNeeded(
+    thresholdOpt: ?Float = None(),
+  ){
+    sync: Bool = true,
+  }: Bool {
     this.requireWritable();
     threshold = thresholdOpt match {
     | Some(t) -> t
@@ -1372,7 +1383,7 @@ mutable class Context private {
       | _ -> 0.5
       }
     };
-    Context::compactPersistentHeap(threshold)
+    Context::compactPersistentHeap(threshold){sync}
   }
 
   readonly fun isParallelReadOnly(): Bool {
@@ -3245,6 +3256,10 @@ native fun pallocRegisterPinnedTypes(m: Mutex, c: Condition): void;
 @no_alloc
 native fun pallocCompactIfNeeded(threshold: Float): Int;
 
+@cpp_extern("SKIP_palloc_compact_if_needed_sync")
+@no_alloc
+native fun pallocCompactIfNeededSync(threshold: Float, sync: UInt32): Int;
+
 fun gContextInit(context: Context, fork: ?String = None()): void {
   invariant(fork.isNone(), "Init can only be used to init main context");
   gContextsInit(Contexts(context))
@@ -3423,7 +3438,7 @@ fun runWithGcIntern(
         gUnsafeFree(contexts);
         destroyObstack(pos);
         if (compactThreshold > 0.0) {
-          if (Context::compactPersistentHeap(compactThreshold)) {
+          if (Context::compactPersistentHeap(compactThreshold){sync => isync}) {
             !contexts = gUnsafeContextsGet();
             gUnsafeFree(contexts)
           }
@@ -3448,7 +3463,7 @@ fun runWithGcIntern(
         gUnsafeFree(contexts);
         destroyObstack(pos);
         if (compactThreshold > 0.0) {
-          if (Context::compactPersistentHeap(compactThreshold)) {
+          if (Context::compactPersistentHeap(compactThreshold){sync => isync}) {
             !contexts = gUnsafeContextsGet();
             gUnsafeFree(contexts)
           }
