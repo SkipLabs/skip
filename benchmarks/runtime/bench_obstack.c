@@ -13,8 +13,9 @@ BENCH_DEFINE_MALLOC_STUBS()
 typedef struct sk_saved_obstack sk_saved_obstack_t;
 extern sk_saved_obstack_t* SKIP_new_Obstack(void);
 extern void SKIP_destroy_Obstack(sk_saved_obstack_t* saved);
-extern void* SKIP_collect_Obstack_with_value(sk_saved_obstack_t* saved,
+extern void* SKIP_destroy_Obstack_with_value(sk_saved_obstack_t* saved,
                                              void* root);
+extern void sk_new_page(void);
 extern SkipInt SKIP_Obstack_allocated_bytes(void);
 
 // Object types for multi-page copy benchmarks.
@@ -281,13 +282,14 @@ static void bench_copy_external_root(int quick) {
                     "lower", 5.0);
 }
 
-// 10. copy-graph-mixed: Graph A from #2091 (multi-page small+wide+string graph
-// + older detached arena, 60% outer refs).
+// 10. copy-graph-mixed: Graph A from #2091 (multi-page small+wide+string+large
+// graph + older detached arena, 60% outer refs).
 static void bench_copy_graph_mixed(int quick) {
   const uint32_t n_small = quick ? 45000u : 180000u;
   const uint32_t n_wide = quick ? 500u : 2000u;
   const uint32_t n_str = quick ? 4000u : 16000u;
-  const uint32_t total_objs = n_small + n_wide + n_str + 3;
+  const uint32_t page_stride = n_small / 16u;
+  const uint32_t total_objs = n_small + n_wide + n_str + 5u;
 
   // Older arena objects (outside the inner copied region).
   sk_saved_obstack_t* outer = SKIP_new_Obstack();
@@ -300,6 +302,8 @@ static void bench_copy_graph_mixed(int quick) {
   void** smalls = alloc_ptr_array_obstack(n_small);
   void** wides = alloc_ptr_array_obstack(n_wide);
   void** strs = alloc_ptr_array_obstack(n_str);
+  char* large_str = sk_string_alloc(PAGE_SIZE + 64u);
+  large_str[0] = 'L';
 
   bench_rng_t rng;
   bench_rng_seed(&rng, 0xABCD1234EF567890ULL);
@@ -310,11 +314,16 @@ static void bench_copy_graph_mixed(int quick) {
     strs[i] = sk_string_create(buf, (uint32_t)len);
   }
   for (uint32_t i = 0; i < n_small; i++) {
+    if (i > 0 && (i % page_stride) == 0) {
+      sk_new_page();
+    }
     uint64_t r = bench_rng_next(&rng);
     void* a = (r % 10 < 6) ? outer_pool[r & 1023]
                            : (i > 0 ? smalls[(r >> 8) % i] : strs[i % n_str]);
-    void* b =
-        ((r >> 16) % 10 < 6) ? outer_pool[(r >> 24) & 1023] : strs[i % n_str];
+    void* b = ((i & 127u) == 0)
+                  ? (void*)large_str
+                  : (((r >> 16) % 10 < 6) ? outer_pool[(r >> 24) & 1023]
+                                          : strs[i % n_str]);
     smalls[i] = alloc_node4(a, b, i);
   }
   for (uint32_t i = 0; i < n_wide; i++) {
@@ -323,15 +332,16 @@ static void bench_copy_graph_mixed(int quick) {
                             strs[i % n_str], i);
   }
 
-  void** root = alloc_ptr_array_obstack(3);
+  void** root = alloc_ptr_array_obstack(4);
   root[0] = smalls;
   root[1] = wides;
   root[2] = strs;
+  root[3] = large_str;
 
-  // Measure SKIP_collect_Obstack_with_value (which calls SKIP_copy_with_pages
+  // Measure SKIP_destroy_Obstack_with_value (which calls SKIP_copy_with_pages
   // over all inner pages and frees the old region).
   uint64_t t0 = bench_now_ns();
-  void* copied = SKIP_collect_Obstack_with_value(inner, root);
+  void* copied = SKIP_destroy_Obstack_with_value(inner, root);
   uint64_t t1 = bench_now_ns();
   bench_sink_ptr = copied;
 
@@ -349,6 +359,7 @@ static double run_sparse_copy(int quick, int outer_pct) {
   const uint32_t n_sparse = quick ? 30000u : 120000u;
   const uint32_t n_wide = quick ? 1500u : 6000u;
   const uint32_t n_str = quick ? 3000u : 12000u;
+  const uint32_t page_stride = n_sparse / 16u;
 
   sk_saved_obstack_t* outer = SKIP_new_Obstack();
   void** outer_pool = alloc_ptr_array_obstack(1024);
@@ -370,6 +381,9 @@ static double run_sparse_copy(int quick, int outer_pct) {
     strs[i] = sk_string_create(buf, (uint32_t)len);
   }
   for (uint32_t i = 0; i < n_sparse; i++) {
+    if (i > 0 && (i % page_stride) == 0) {
+      sk_new_page();
+    }
     uint64_t r = bench_rng_next(&rng);
     void* r0 = ((int)(r % 100) < outer_pct)
                    ? outer_pool[r & 1023]
@@ -391,7 +405,7 @@ static double run_sparse_copy(int quick, int outer_pct) {
   root[2] = strs;
 
   uint64_t t0 = bench_now_ns();
-  void* copied = SKIP_collect_Obstack_with_value(inner, root);
+  void* copied = SKIP_destroy_Obstack_with_value(inner, root);
   uint64_t t1 = bench_now_ns();
   bench_sink_ptr = copied;
 
