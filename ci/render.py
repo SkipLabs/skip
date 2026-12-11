@@ -351,6 +351,9 @@ def _circleci_package_template_def(
     )
     has_cc = bool(tpl.get("supports_candidate_compiler"))
     has_jobs = bool(tpl.get("supports_test_jobs"))
+    has_shards = bool(tpl.get("supports_shards")) or any(
+        "shards" in ovr for ovr in tpl.get("overrides", {}).values()
+    )
 
     params: dict[str, Any] = {}
     if tpl.get("candidate_toolchain"):
@@ -358,7 +361,7 @@ def _circleci_package_template_def(
     params["dir"] = {"type": "string"}
     if has_cc:
         params["candidate_compiler"] = {"type": "boolean", "default": False}
-    if has_cc or has_jobs or tpl.get("overrides"):
+    if has_cc or has_jobs or has_shards or tpl.get("overrides"):
         params["resource_class"] = {
             "type": "string",
             "default": sizes[tpl["size"]]["circleci"],
@@ -373,6 +376,13 @@ def _circleci_package_template_def(
         job_param["type"] = "integer"
         job_param["default"] = tpl.get("default_test_jobs", 2)
         params["test_jobs"] = job_param
+    if has_shards:
+        shard_param: dict[str, Any] = {}
+        if "shards_description" in tpl:
+            shard_param["description"] = tpl["shards_description"]
+        shard_param["type"] = "integer"
+        shard_param["default"] = tpl.get("default_shards", 1)
+        params["shards"] = shard_param
 
     base_env: dict[str, str] = {
         k: str(v) for k, v in tpl.get("env", {}).items()
@@ -438,6 +448,8 @@ def _circleci_package_template_def(
         out["environment"] = env_out
     out["parameters"] = params
     out["steps"] = steps
+    if has_shards:
+        out["parallelism"] = "<< parameters.shards >>"
     return out
 
 
@@ -606,6 +618,8 @@ def render_circleci(
             entry["resource_class"] = sizes[override["size"]]["circleci"]
         if "test_jobs" in override:
             entry["test_jobs"] = override["test_jobs"]
+        if "shards" in override:
+            entry["shards"] = override["shards"]
         for k, v in sorted(override.get("env", {}).items()):
             entry[_pkg_env_param_name(k)] = str(v)
         if (use_cc or use_cand) and producer:
@@ -1039,14 +1053,20 @@ def _bk_pkg_step(
     size = override.get("size", tpl["size"])
     timeout = override.get("timeout_minutes", tpl["timeout_minutes"])
     test_jobs = override.get("test_jobs", tpl.get("default_test_jobs", 2))
+    shards = override.get("shards", tpl.get("default_shards", 1))
 
     label = tpl.get("label_template", "{name}").format(
         name=pkg_name, dir=pkg_dir, mode=mode
     )
+    if shards > 1:
+        label = f"{label} (%n/%t)"
     step: dict[str, Any] = {"label": label, "key": pkg_name}
 
     if (candidate_compiler or use_candidate) and producer:
         step["depends_on"] = [producer]
+
+    if shards > 1:
+        step["parallelism"] = shards
 
     step["timeout_in_minutes"] = timeout
     env_map: dict[str, str] = {k: str(v) for k, v in tpl.get("env", {}).items()}
