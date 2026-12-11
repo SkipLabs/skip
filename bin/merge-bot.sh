@@ -619,7 +619,9 @@ JQ_DASH="$JQ_DEFS"'
   | (stacked_info($by_num; $by_branch; $base)) as $st
   | {
       number, title,
+      author: (.author.login // ""),
       branch: .headRefName,
+      head: ((.headRefOid // "") | .[0:8]),
       mss: .mergeStateStatus,
       ci: $cs,
       failed: failed_checks,
@@ -778,7 +780,7 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     dash=$(printf '%s' "$prs" | jq --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" "$JQ_DASH" 2>/dev/null || echo '[]')
     works='[]'
     if [ -d "$STATE_DIR/work" ]; then
-        for w in "$STATE_DIR/work"/*/; do
+        for w in "$STATE_DIR/work"/pr-*/; do
             [ -d "$w" ] || continue
             head=$(git -C "$w" rev-parse --short HEAD 2>/dev/null || echo '?')
             branch=$(git -C "$w" branch --show-current 2>/dev/null || true)
@@ -908,6 +910,7 @@ UI_ROW_COUNT=0
 UI_MSG=""
 UI_HELP=0
 UI_LOG_FULL=0
+UI_DETAIL=0
 UI_RESIZED=0
 UI_KEY=""
 UI_STTY=""
@@ -1049,9 +1052,11 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             "    R            Run retry-red in background (stop bot first)"
             "    U            Run retry-red --include-unautod in background (stop bot first)"
             "  Selected PR:"
+            "    i / Enter    Toggle inline detail view for selected PR"
             "    o            Open selected PR in browser"
             "    u            Remove selected PR from queue (disable auto-merge + '${QUEUE_LABEL}')"
             "    a            Abort rebase & clean up worktree for selected PR"
+            "    f            Retry selected red-CI PR in background (stop bot first)"
             "    P            Process selected PR once in background (stop bot first)"
             "  Session:"
             "    L            Toggle full-screen LOG view"
@@ -1088,6 +1093,56 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         for line in ${logrows[@]+"${logrows[@]}"}; do
             frame+=("│ ${C_DIM}$(tui_fit "$line" "$cw")${C_RESET} │")
         done
+    elif [ "$UI_DETAIL" = "1" ] && [ -n "$UI_SEL_PR" ]; then
+        frame+=("$(tui_hline '├' " PR #$UI_SEL_PR DETAIL (press i, Enter, or Esc to close) " '┤' "$W")")
+        local dj
+        dj=$(jq -c --argjson n "$UI_SEL_PR" '(.dash // [])[] | select(.number == $n)' <<<"$d" 2>/dev/null | head -n 1 || true)
+        if [ -z "$dj" ]; then
+            frame+=("│ $(tui_fit "  PR #$UI_SEL_PR is no longer in the queue" "$cw") │")
+        else
+            local d_title d_author d_branch d_head d_bkt d_mss d_ci d_est d_cdone d_ctot d_via d_sreason
+            d_title=$(jq -r '.title // ""' <<<"$dj")
+            d_author=$(jq -r '.author // "?"' <<<"$dj")
+            d_branch=$(jq -r '.branch // "?"' <<<"$dj")
+            d_head=$(jq -r '.head // "?"' <<<"$dj")
+            d_bkt=$(jq -r '.bucket // "?"' <<<"$dj")
+            d_mss=$(jq -r '.mss // "?"' <<<"$dj")
+            d_ci=$(jq -r '.ci // "?"' <<<"$dj")
+            d_est=$(jq -r '.est // 0' <<<"$dj")
+            d_cdone=$(jq -r '.checksDone // 0' <<<"$dj")
+            d_ctot=$(jq -r '.checksTotal // 0' <<<"$dj")
+            d_sreason=$(jq -r '.stackedReason // ""' <<<"$dj")
+            d_via=$(jq -r 'if (.hasAuto // false) and (.hasLabel // false) then "auto+label" elif (.viaLabel // false) or (.hasLabel // false) then "label" else "auto" end' <<<"$dj")
+            frame+=("│ ${C_BOLD}$(tui_fit "  #$UI_SEL_PR  $d_title" "$cw")${C_RESET} │")
+            frame+=("│ $(tui_fit "  Author: @$d_author   Branch: $d_branch   Head: $d_head" "$cw") │")
+            frame+=("│ $(tui_fit "  Bucket: $d_bkt   Queue: $d_via   Merge: $d_mss" "$cw") │")
+            frame+=("│ $(tui_fit "  CI: $d_ci (${d_cdone}/${d_ctot} checks)   Est: $(tui_fmt_dur "$d_est")" "$cw") │")
+            if [ -n "$d_sreason" ]; then
+                frame+=("│ ${C_CYAN}$(tui_fit "  Stacked: $d_sreason" "$cw")${C_RESET} │")
+            fi
+            local -a dfails=()
+            while IFS= read -r line; do [ -n "$line" ] && dfails+=("$line"); done < <(jq -r '(.failed // [])[]' <<<"$dj")
+            if [ "${#dfails[@]}" -gt 0 ]; then
+                frame+=("│ ${C_RED}$(tui_fit "  Failing checks (${#dfails[@]}):" "$cw")${C_RESET} │")
+                for line in "${dfails[@]}"; do
+                    frame+=("│ ${C_RED}$(tui_fit "    - $line" "$cw")${C_RESET} │")
+                done
+            fi
+            # Show latest fixer verdict if present on disk
+            if [ -n "${STATE_DIR:-}" ] && [ -d "$STATE_DIR/verdicts" ]; then
+                local vfile="" vf vline
+                for vf in "$STATE_DIR/verdicts/pr-${UI_SEL_PR}-"*; do
+                    [ -f "$vf" ] || continue
+                    if [ -z "$vfile" ] || [ "$vf" -nt "$vfile" ]; then
+                        vfile=$vf
+                    fi
+                done
+                if [ -n "$vfile" ]; then
+                    vline=$(head -n 1 "$vfile" 2>/dev/null || true)
+                    frame+=("│ ${C_YELLOW}$(tui_fit "  Last fixer verdict: $vline" "$cw")${C_RESET} │")
+                fi
+            fi
+        fi
     else
         local -a racing_rows=()
         while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), ((.checksDone // 0)|tostring), ((.checksTotal // 0)|tostring), .title] | @tsv' <<<"$d")
@@ -1115,7 +1170,6 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 frame+=("│ ${C_BLUE}$(tui_fit "$rline" "$cw")${C_RESET} │")
             done
         fi
-        frame+=("$(tui_hline '├' ' QUEUE (open PRs with auto-merge / merge-queue) ' '┤' "$W")")
         local -a rows=()
         local sreason cdone ctot failed_s via_s idx=0
         while IFS= read -r line; do rows+=("$line"); done < <(jq -r '(.dash // [])[] | [
@@ -1135,6 +1189,19 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             .title
         ] | @tsv' <<<"$d")
         UI_ROW_COUNT=${#rows[@]}
+        local q_hdr=" QUEUE "
+        if [ "$UI_ROW_COUNT" -gt 0 ]; then
+            local q_est_sum=0
+            q_est_sum=$(jq -r '[(.dash // [])[] | select(.bucket | IN("rebase","wait-merge","ci-running")) | (.est // 0)] | add // 0' <<<"$d" 2>/dev/null || echo 0)
+            local q_plural="PRs"
+            [ "$UI_ROW_COUNT" -eq 1 ] && q_plural="PR"
+            if [ "${q_est_sum:-0}" -gt 0 ]; then
+                q_hdr=" QUEUE (${UI_ROW_COUNT} ${q_plural} · ~$(tui_fmt_dur "$q_est_sum") est) "
+            else
+                q_hdr=" QUEUE (${UI_ROW_COUNT} ${q_plural}) "
+            fi
+        fi
+        frame+=("$(tui_hline '├' "$q_hdr" '┤' "$W")")
         if [ "$UI_ROW_COUNT" -eq 0 ]; then
             UI_SEL_IDX=0
             UI_SEL_PR=""
@@ -1268,6 +1335,8 @@ tui_read_key() { # $1=timeout seconds; sets UI_KEY (UP/DOWN/ESC/char/empty) with
                     '[B' | 'OB') UI_KEY="DOWN" ;;
                     *) UI_KEY="ESC" ;;
                 esac
+            elif [ -z "$key" ] || [ "$key" = $'\n' ] || [ "$key" = $'\r' ]; then
+                UI_KEY="ENTER"
             else
                 UI_KEY="$key"
             fi
@@ -1315,11 +1384,23 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
         '?' | h)
             UI_HELP=$((1 - UI_HELP))
             UI_LOG_FULL=0
+            UI_DETAIL=0
             return 3
             ;;
         L)
             UI_LOG_FULL=$((1 - UI_LOG_FULL))
             UI_HELP=0
+            UI_DETAIL=0
+            return 3
+            ;;
+        i | ENTER)
+            if [ -z "$UI_SEL_PR" ]; then
+                UI_MSG="No PR selected"
+                return 3
+            fi
+            UI_DETAIL=$((1 - UI_DETAIL))
+            UI_HELP=0
+            UI_LOG_FULL=0
             return 3
             ;;
         ESC)
@@ -1329,6 +1410,10 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             fi
             if [ "$UI_LOG_FULL" = "1" ]; then
                 UI_LOG_FULL=0
+                return 3
+            fi
+            if [ "$UI_DETAIL" = "1" ]; then
+                UI_DETAIL=0
                 return 3
             fi
             return 3
@@ -1420,6 +1505,14 @@ tui_dispatch_key() { # $1=key; rc: 0=refresh, 1=quit, 2=detach, 3=local-redraw, 
             ui_run_bg "process #$UI_SEL_PR" process "$UI_SEL_PR" || true
             return 0
             ;;
+        f)
+            if [ -z "$UI_SEL_PR" ]; then
+                UI_MSG="No PR selected"
+                return 3
+            fi
+            ui_run_bg "retry-red #$UI_SEL_PR" retry-red "$UI_SEL_PR" || true
+            return 0
+            ;;
         R)
             ui_run_bg "retry-red" retry-red || true
             return 0
@@ -1506,6 +1599,10 @@ cmd_ui() { # [--start] [interval]
         fi
         if [ -z "$UI_KEY" ]; then
             UI_MSG=""
+            if [ -n "$UI_UPDATE_BLOB" ] && [ -z "${MERGE_BOT_NO_SELF_UPDATE:-}" ] &&
+                [ "$UI_HELP" = "0" ] && [ "$UI_LOG_FULL" = "0" ] && [ "$UI_DETAIL" = "0" ]; then
+                tui_reload_self || true
+            fi
             continue
         fi
         rc=0
@@ -1979,6 +2076,23 @@ cmd_prepare() {
         '{pr:$pr, worktree:$worktree, branch:$branch, base:$base, old_head:$old_head, new_head:$new_head, up_to_date:$up_to_date}'
 }
 
+clean_worktree_build_artifacts() { # $1 = worktree; removes gitignored files + stray untracked compiler artifacts
+    local work=$1 f removed=0
+    git -C "$work" clean -fdX >>"$LOG_FILE" 2>&1 || true
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        case "$f" in
+            *.d | *.o | *.obj | *.a | *.so | *.dylib | *.wasm | *.ll | *.bc | *.gcno | *.gcda)
+                rm -f -- "$work/$f"
+                removed=$((removed + 1))
+                ;;
+        esac
+    done < <(git -C "$work" ls-files --others --exclude-standard 2>/dev/null)
+    if [ "$removed" -gt 0 ]; then
+        log "cleaned $removed untracked build artifact(s) in $work before push"
+    fi
+}
+
 cmd_push() {
     local n=$1
     resolve_repo
@@ -2010,6 +2124,7 @@ cmd_push() {
         return 1
     fi
     old=$(git -C "$CLONE" rev-parse "$ref")
+    clean_worktree_build_artifacts "$work"
     if [ -n "$(git -C "$work" status --porcelain)" ] ||
         [ -d "$(git -C "$work" rev-parse --git-path rebase-merge)" ] ||
         [ -d "$(git -C "$work" rev-parse --git-path rebase-apply)" ]; then
@@ -2783,23 +2898,32 @@ enable_auto_merge() { # $1=pr — re-enable auto-merge (MERGE); respects DRY_RUN
     log "PR $n: auto-merge re-enabled"
 }
 
-cmd_retry_red() { # [--include-unautod]
+cmd_retry_red() { # [--include-unautod] [pr]
     resolve_repo
     acquire_lock
     ensure_clone
-    local include_unautod=${MERGE_BOT_INCLUDE_UNAUTOD:-0}
+    local include_unautod=${MERGE_BOT_INCLUDE_UNAUTOD:-0} target_pr=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --include-unautod) include_unautod=1; shift ;;
+            [0-9]*)
+                [ -z "$target_pr" ] || die "retry-red: unexpected extra argument: $1"
+                target_pr=$1; shift ;;
             *) die "retry-red: unknown argument: $1" ;;
         esac
     done
     local prs noauto item n rc unautod="" to_retry up_to_date
     prs=$(scan_json "$JQ_SCAN_RED")
+    if [ -n "$target_pr" ]; then
+        prs=$(jq --argjson n "$target_pr" '[.[] | select(.number == $n)]' <<<"$prs")
+    fi
     if [ "$include_unautod" = "1" ]; then
         # also PRs whose auto-merge the bot itself disabled (it comments
         # "disabled auto-merge" when it does): re-enable, then retry
         noauto=$(scan_json "$JQ_SCAN_RED_NOAUTO")
+        if [ -n "$target_pr" ]; then
+            noauto=$(jq --argjson n "$target_pr" '[.[] | select(.number == $n)]' <<<"$noauto")
+        fi
         while IFS= read -r item; do
             [ -n "$item" ] || continue
             n=$(jq -r .number <<<"$item")
@@ -3366,6 +3490,8 @@ EOF
     check "tui_draw: aligns queue columns with header (incl. VIA)" "1" "$(grep -c 'PR.*BUCKET.*VIA.*DETAIL.*STATUS.*TITLE' <<<"$td_out")"
     check "tui_draw: shows queue source (auto/label/auto+lbl) and failing check name" "1/1/1" \
         "$(grep -c '#10.*auto.*est=2m' <<<"$td_out")/$(grep -c '#11.*label.*est=1m' <<<"$td_out")/$(grep -c '#12.*auto+lbl.*red: compiler-tests +1' <<<"$td_out")"
+    check "tui_draw: shows queue PR count and active est total in header" "1" \
+        "$(grep -c 'QUEUE (3 PRs · ~3m est)' <<<"$td_out")"
     check "tui_draw: renders status message" "1" "$(grep -c 'hello' <<<"$td_out")"
     check "tui_draw: hides IN-FLIGHT WORKTREES when empty" "0" "$(grep -c 'IN-FLIGHT WORKTREES' <<<"$td_out")"
     local td_wt_out
@@ -3410,6 +3536,15 @@ EOF
         "$(grep -c 'LOG (last: 12s ago' <<<"$td_log_out")/$(grep -c 'QUEUE (' <<<"$td_log_out")/$(grep -c 'line-b' <<<"$td_log_out")"
     td_rc=0; tui_dispatch_key "ESC" || td_rc=$?
     check "tui_dispatch_key ESC: closes full-screen LOG (rc=3)" "0/3" "$UI_LOG_FULL/$td_rc"
+    UI_SEL_PR="12"
+    td_rc=0; tui_dispatch_key "ENTER" || td_rc=$?
+    check "tui_dispatch_key ENTER: toggles PR detail view (rc=3)" "1/3" "$UI_DETAIL/$td_rc"
+    local td_det_out
+    td_det_out=$(COLUMNS=100 LINES=24 tui_draw "$td_json" 5 </dev/null)
+    check "tui_draw: inline PR detail shows failing checks" "1/1/1" \
+        "$(grep -c 'PR #12 DETAIL' <<<"$td_det_out")/$(grep -c 'ci/circleci: compiler-tests' <<<"$td_det_out")/$(grep -c 'actionlint' <<<"$td_det_out")"
+    td_rc=0; tui_dispatch_key "ESC" || td_rc=$?
+    check "tui_dispatch_key ESC: closes PR detail view (rc=3)" "0/3" "$UI_DETAIL/$td_rc"
     td_rc=0; tui_dispatch_key "!" || td_rc=$?
     check "tui_dispatch_key !: signals reload (rc=4)" "4" "$td_rc"
     UI_UPDATE_BLOB="deadbeef"
@@ -3522,6 +3657,17 @@ EOF
     CLONE="$su/clone"
     SCRIPT_DIR=$saved_sd CLONE=$saved_clone STATE_DIR=$saved_state LOG_FILE="$tdir/selftest.log"
     rm -rf "$su"
+    # clean_worktree_build_artifacts: removes untracked *.d/*.o and ignored files, keeps source files
+    local cw_dir="$tdir/cw-test"
+    git init -q -b main "$cw_dir"
+    printf 'ignored.tmp\n' >"$cw_dir/.gitignore"
+    printf 'int main(){}\n' >"$cw_dir/main.c"
+    $g -C "$cw_dir" add .gitignore main.c && $g -C "$cw_dir" commit -qm init
+    touch "$cw_dir/gc_heap.d" "$cw_dir/gc_heap.o" "$cw_dir/ignored.tmp" "$cw_dir/keep.sk"
+    clean_worktree_build_artifacts "$cw_dir"
+    check "clean_worktree_build_artifacts: removes .d/.o/ignored and keeps untracked .sk" \
+        "?? keep.sk" "$(git -C "$cw_dir" status --porcelain)"
+    rm -rf "$cw_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
     if [ "$fails" -gt 0 ]; then

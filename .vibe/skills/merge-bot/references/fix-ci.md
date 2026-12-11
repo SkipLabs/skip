@@ -63,6 +63,8 @@ follow it.
 - Never push, never force-push, never touch `__BASE__`/main. The bot pushes
   your committed HEAD back to `__BRANCH__` if the verdict is `OK`.
 - Never commit build artifacts or caches (see the don't list in AGENTS.md).
+  Put any temporary compile/test outputs in `/tmp` and ensure `git status` is
+  completely clean before writing the `OK` verdict.
 - Do not modify `.github/`, `.circleci/`, branch protection, `bin/merge-bot.sh`,
   or this file.
 - Do not "fix" CI by weakening tests, deleting assertions, or editing CI
