@@ -30,6 +30,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -572,21 +573,30 @@ static size_t g_gc_block_pool_count = 0;
 static size_t g_gc_block_pool_limit = SK_GC_BLOCK_POOL_DEFAULT_MAX;
 static pthread_once_t g_gc_sync_once = PTHREAD_ONCE_INIT;
 
+static void sk_gc_pool_atfork_prepare(void);
+static void sk_gc_pool_atfork_parent(void);
+static void sk_gc_pool_atfork_child(void);
+static void sk_gc_pool_shutdown(void);
+
 static void sk_gc_atfork_prepare(void) {
+  sk_gc_pool_atfork_prepare();
   pthread_mutex_lock(&g_gc_block_pool_mu);
 }
 
 static void sk_gc_atfork_parent(void) {
   pthread_mutex_unlock(&g_gc_block_pool_mu);
+  sk_gc_pool_atfork_parent();
 }
 
 static void sk_gc_atfork_child(void) {
   (void)pthread_mutex_init(&g_gc_block_pool_mu, NULL);
+  sk_gc_pool_atfork_child();
 }
 
 static void sk_gc_sync_init(void) {
   (void)pthread_atfork(sk_gc_atfork_prepare, sk_gc_atfork_parent,
                        sk_gc_atfork_child);
+  (void)atexit(sk_gc_pool_shutdown);
 }
 
 static inline void sk_gc_block_pool_clear_header(sk_gc_block_t* blk) {
@@ -3154,11 +3164,10 @@ __attribute__((noinline)) static void sk_gc_par_record_vtable(
   }
 }
 
-static void* sk_gc_par_mark_worker(void* arg) {
-  sk_gc_par_mark_job_t* job = (sk_gc_par_mark_job_t*)arg;
+static void sk_gc_par_mark_run(sk_gc_par_mark_job_t* job,
+                               sk_gc_mark_stack_t* stack) {
   const sk_gc_heap_t* h = job->heap;
-  sk_gc_mark_stack_t stack = {NULL, 0, 0};
-  sk_gc_mark_stack_init(&stack, STACK_INIT_CAPACITY);
+  sk_gc_mark_stack_init(stack, STACK_INIT_CAPACITY);
   sk_gc_block_t* last_blk = NULL;
   size_t chunk_size = job->chunk_size;
   for (;;) {
@@ -3169,11 +3178,11 @@ static void* sk_gc_par_mark_worker(void* arg) {
     if (end > job->frontier_end) end = job->frontier_end;
     for (size_t i = start; i < end; i++) {
       if (job->roots[i] != NULL) {
-        sk_gc_mark_stack_push(&stack, job->roots[i]);
+        sk_gc_mark_stack_push(stack, job->roots[i]);
       }
     }
-    while (stack.head > 0) {
-      char* obj = (char*)sk_gc_mark_stack_pop(&stack);
+    while (stack->head > 0) {
+      char* obj = (char*)sk_gc_mark_stack_pop(stack);
       if (obj == NULL) continue;
       sk_gc_block_t* blk = sk_gc_find_block_cached(h, obj, &last_blk);
       if (blk != NULL) {
@@ -3208,7 +3217,7 @@ static void* sk_gc_par_mark_worker(void* arg) {
         sk_gc_mark_line_span_atomic(blk->old_line_bits, base, (uintptr_t)mem,
                                     total_bytes);
         if (blk->kind == SK_GC_KIND_SCAN && !is_str) {
-          sk_gc_push_obj_children(h, &stack, obj, ty);
+          sk_gc_push_obj_children(h, stack, obj, ty);
         }
         continue;
       }
@@ -3230,14 +3239,12 @@ static void* sk_gc_par_mark_worker(void* arg) {
             }
           }
           if (lg->kind == SK_GC_KIND_SCAN && !is_str) {
-            sk_gc_push_obj_children(h, &stack, obj, ty);
+            sk_gc_push_obj_children(h, stack, obj, ty);
           }
         }
       }
     }
   }
-  sk_gc_mark_stack_free(&stack);
-  return NULL;
 }
 
 typedef struct {
@@ -3247,8 +3254,7 @@ typedef struct {
   int stress_mode;
 } sk_gc_par_sweep_job_t;
 
-static void* sk_gc_par_clear_worker(void* arg) {
-  sk_gc_par_sweep_job_t* job = (sk_gc_par_sweep_job_t*)arg;
+static void sk_gc_par_clear_run(sk_gc_par_sweep_job_t* job) {
   for (size_t i = job->start; i < job->end; i++) {
     sk_gc_block_t* blk = job->blocks[i];
     blk->live_count = 0;
@@ -3263,11 +3269,9 @@ static void* sk_gc_par_clear_worker(void* arg) {
     blk->old_line_bits[0] = SK_GC_HEADER_LINES_MASK;
     memset(blk->mark_bits, 0, sizeof(blk->mark_bits));
   }
-  return NULL;
 }
 
-static void* sk_gc_par_sweep_worker(void* arg) {
-  sk_gc_par_sweep_job_t* job = (sk_gc_par_sweep_job_t*)arg;
+static void sk_gc_par_sweep_run(sk_gc_par_sweep_job_t* job) {
   for (size_t i = job->start; i < job->end; i++) {
     sk_gc_block_t* blk = job->blocks[i];
     size_t occupied = sk_gc_count_lines(blk->old_line_bits);
@@ -3279,7 +3283,301 @@ static void* sk_gc_par_sweep_worker(void* arg) {
       }
     }
   }
+}
+
+#define SK_GC_PAR_MAX_THREADS 16U
+#define SK_GC_POOL_MAX_WORKERS (SK_GC_PAR_MAX_THREADS - 1U)
+#define SK_GC_POOL_MARK_STACK_KEEP_CAP 65536U
+
+typedef enum {
+  SK_GC_POOL_TASK_NONE = 0,
+  SK_GC_POOL_TASK_CLEAR = 1,
+  SK_GC_POOL_TASK_MARK = 2,
+  SK_GC_POOL_TASK_SWEEP = 3,
+} sk_gc_pool_task_kind_t;
+
+typedef struct {
+  pthread_mutex_t dispatch_mu;
+  pthread_mutex_t mu;
+  pthread_cond_t work_cv;
+  pthread_cond_t done_cv;
+  pthread_t threads[SK_GC_POOL_MAX_WORKERS];
+  uint64_t worker_init_gen[SK_GC_POOL_MAX_WORKERS];
+  uint32_t worker_count;
+  uint64_t generation;
+  uint32_t active_workers;
+  uint32_t remaining;
+  sk_gc_pool_task_kind_t task_kind;
+  sk_gc_par_mark_job_t* mark_jobs;
+  sk_gc_par_sweep_job_t* sweep_jobs;
+  sk_gc_mark_stack_t main_mark_stack;
+  int shutting_down;
+  int atexit_done;
+} sk_gc_pool_t;
+
+static sk_gc_pool_t g_gc_pool = {
+    .dispatch_mu = PTHREAD_MUTEX_INITIALIZER,
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .work_cv = PTHREAD_COND_INITIALIZER,
+    .done_cv = PTHREAD_COND_INITIALIZER,
+};
+
+static void* sk_gc_pool_worker_main(void* arg) {
+  uint32_t id = (uint32_t)(uintptr_t)arg;
+  sk_gc_mark_stack_t mark_stack = {NULL, 0, 0};
+
+  pthread_mutex_lock(&g_gc_pool.mu);
+  uint64_t seen_gen = g_gc_pool.worker_init_gen[id];
+  for (;;) {
+    while (!g_gc_pool.shutting_down && g_gc_pool.generation == seen_gen) {
+      pthread_cond_wait(&g_gc_pool.work_cv, &g_gc_pool.mu);
+    }
+    if (g_gc_pool.shutting_down) {
+      pthread_mutex_unlock(&g_gc_pool.mu);
+      break;
+    }
+    seen_gen = g_gc_pool.generation;
+    if (id >= g_gc_pool.active_workers) {
+      continue;
+    }
+    sk_gc_pool_task_kind_t kind = g_gc_pool.task_kind;
+    sk_gc_par_mark_job_t* mjob =
+        (kind == SK_GC_POOL_TASK_MARK) ? &g_gc_pool.mark_jobs[id] : NULL;
+    sk_gc_par_sweep_job_t* sjob =
+        (kind == SK_GC_POOL_TASK_CLEAR || kind == SK_GC_POOL_TASK_SWEEP)
+            ? &g_gc_pool.sweep_jobs[id]
+            : NULL;
+    pthread_mutex_unlock(&g_gc_pool.mu);
+
+    if (kind == SK_GC_POOL_TASK_CLEAR) {
+      sk_gc_par_clear_run(sjob);
+    } else if (kind == SK_GC_POOL_TASK_MARK) {
+      sk_gc_par_mark_run(mjob, &mark_stack);
+      if (mark_stack.cap > SK_GC_POOL_MARK_STACK_KEEP_CAP) {
+        sk_gc_mark_stack_free(&mark_stack);
+      }
+    } else if (kind == SK_GC_POOL_TASK_SWEEP) {
+      sk_gc_par_sweep_run(sjob);
+    }
+
+    pthread_mutex_lock(&g_gc_pool.mu);
+    if (--g_gc_pool.remaining == 0) {
+      pthread_cond_signal(&g_gc_pool.done_cv);
+    }
+  }
+  sk_gc_mark_stack_free(&mark_stack);
   return NULL;
+}
+
+static void sk_gc_pool_atfork_prepare(void) {
+  pthread_mutex_lock(&g_gc_pool.dispatch_mu);
+  pthread_mutex_lock(&g_gc_pool.mu);
+}
+
+static void sk_gc_pool_atfork_parent(void) {
+  pthread_mutex_unlock(&g_gc_pool.mu);
+  pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
+}
+
+static void sk_gc_pool_atfork_child(void) {
+  // Worker threads do not survive `fork()`; reset pool state so the child
+  // lazily spawns its own workers on its next parallel major GC.
+  (void)pthread_mutex_init(&g_gc_pool.mu, NULL);
+  (void)pthread_cond_init(&g_gc_pool.work_cv, NULL);
+  (void)pthread_cond_init(&g_gc_pool.done_cv, NULL);
+  g_gc_pool.worker_count = 0;
+  g_gc_pool.generation = 0;
+  g_gc_pool.active_workers = 0;
+  g_gc_pool.remaining = 0;
+  g_gc_pool.task_kind = SK_GC_POOL_TASK_NONE;
+  g_gc_pool.mark_jobs = NULL;
+  g_gc_pool.sweep_jobs = NULL;
+  g_gc_pool.shutting_down = 0;
+  g_gc_pool.atexit_done = 0;
+  (void)pthread_mutex_init(&g_gc_pool.dispatch_mu, NULL);
+}
+
+static void sk_gc_pool_shutdown(void) {
+  if (pthread_mutex_trylock(&g_gc_pool.dispatch_mu) != 0) {
+    // A parallel GC is active during `exit()` (e.g., OOM); skip joining to
+    // avoid deadlocking and let process teardown reap worker threads.
+    return;
+  }
+  pthread_mutex_lock(&g_gc_pool.mu);
+  g_gc_pool.atexit_done = 1;
+  g_gc_pool.shutting_down = 1;
+  uint32_t n = g_gc_pool.worker_count;
+  if (n > 0) {
+    pthread_cond_broadcast(&g_gc_pool.work_cv);
+  }
+  pthread_mutex_unlock(&g_gc_pool.mu);
+
+  for (uint32_t i = 0; i < n; i++) {
+    (void)pthread_join(g_gc_pool.threads[i], NULL);
+  }
+
+  pthread_mutex_lock(&g_gc_pool.mu);
+  g_gc_pool.worker_count = 0;
+  g_gc_pool.shutting_down = 0;
+  pthread_mutex_unlock(&g_gc_pool.mu);
+
+  sk_gc_mark_stack_free(&g_gc_pool.main_mark_stack);
+  pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
+}
+
+// Lazily grow the persistent worker pool up to `needed` workers while holding
+// `g_gc_pool.mu`. Returns the number of workers available to run (`<= needed`).
+static uint32_t sk_gc_pool_ensure_workers_locked(uint32_t needed) {
+  if (needed > SK_GC_POOL_MAX_WORKERS) needed = SK_GC_POOL_MAX_WORKERS;
+  if (g_gc_pool.worker_count < needed) {
+    // Mask asynchronous signals before spawning persistent GC workers so
+    // parked pool threads never intercept process-directed signals (SIGINT,
+    // SIGALRM, SIGCHLD, SIGUSR1, ...) meant for application threads.
+    sigset_t block_set;
+    sigset_t saved_set;
+    sigfillset(&block_set);
+    sigdelset(&block_set, SIGSEGV);
+    sigdelset(&block_set, SIGBUS);
+    sigdelset(&block_set, SIGFPE);
+    sigdelset(&block_set, SIGILL);
+    sigdelset(&block_set, SIGABRT);
+#ifdef SIGTRAP
+    sigdelset(&block_set, SIGTRAP);
+#endif
+#ifdef SIGSYS
+    sigdelset(&block_set, SIGSYS);
+#endif
+    int mask_ok = (pthread_sigmask(SIG_SETMASK, &block_set, &saved_set) == 0);
+    while (g_gc_pool.worker_count < needed) {
+      uint32_t id = g_gc_pool.worker_count;
+      g_gc_pool.worker_init_gen[id] = g_gc_pool.generation;
+      if (pthread_create(&g_gc_pool.threads[id], NULL, sk_gc_pool_worker_main,
+                         (void*)(uintptr_t)id) != 0) {
+        break;
+      }
+      g_gc_pool.worker_count++;
+    }
+    if (mask_ok) {
+      (void)pthread_sigmask(SIG_SETMASK, &saved_set, NULL);
+    }
+  }
+  return g_gc_pool.worker_count < needed ? g_gc_pool.worker_count : needed;
+}
+
+static void sk_gc_pool_dispatch_mark(sk_gc_par_mark_job_t* jobs, uint32_t nt) {
+  if (nt <= 1) {
+    if (nt == 1) {
+      sk_gc_mark_stack_t local = {NULL, 0, 0};
+      sk_gc_par_mark_run(&jobs[0], &local);
+      sk_gc_mark_stack_free(&local);
+    }
+    return;
+  }
+  pthread_once(&g_gc_sync_once, sk_gc_sync_init);
+  if (pthread_mutex_trylock(&g_gc_pool.dispatch_mu) != 0) {
+    sk_gc_mark_stack_t local = {NULL, 0, 0};
+    sk_gc_par_mark_run(&jobs[0], &local);
+    sk_gc_mark_stack_free(&local);
+    return;
+  }
+
+  pthread_mutex_lock(&g_gc_pool.mu);
+  if (g_gc_pool.atexit_done || g_gc_pool.shutting_down) {
+    pthread_mutex_unlock(&g_gc_pool.mu);
+    pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
+    sk_gc_mark_stack_t local = {NULL, 0, 0};
+    sk_gc_par_mark_run(&jobs[0], &local);
+    sk_gc_mark_stack_free(&local);
+    return;
+  }
+
+  uint32_t run_workers = sk_gc_pool_ensure_workers_locked(nt - 1);
+  if (run_workers > 0) {
+    g_gc_pool.task_kind = SK_GC_POOL_TASK_MARK;
+    g_gc_pool.mark_jobs = &jobs[1];
+    g_gc_pool.sweep_jobs = NULL;
+    g_gc_pool.active_workers = run_workers;
+    g_gc_pool.remaining = run_workers;
+    g_gc_pool.generation++;
+    pthread_cond_broadcast(&g_gc_pool.work_cv);
+  }
+  pthread_mutex_unlock(&g_gc_pool.mu);
+
+  sk_gc_par_mark_run(&jobs[0], &g_gc_pool.main_mark_stack);
+  if (g_gc_pool.main_mark_stack.cap > SK_GC_POOL_MARK_STACK_KEEP_CAP) {
+    sk_gc_mark_stack_free(&g_gc_pool.main_mark_stack);
+  }
+
+  if (run_workers > 0) {
+    pthread_mutex_lock(&g_gc_pool.mu);
+    while (g_gc_pool.remaining > 0) {
+      pthread_cond_wait(&g_gc_pool.done_cv, &g_gc_pool.mu);
+    }
+    g_gc_pool.task_kind = SK_GC_POOL_TASK_NONE;
+    g_gc_pool.mark_jobs = NULL;
+    g_gc_pool.active_workers = 0;
+    pthread_mutex_unlock(&g_gc_pool.mu);
+  }
+  pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
+}
+
+static void sk_gc_pool_dispatch_blocks(sk_gc_par_sweep_job_t* jobs, uint32_t nt,
+                                       sk_gc_pool_task_kind_t kind) {
+  void (*run_fn)(sk_gc_par_sweep_job_t*) = (kind == SK_GC_POOL_TASK_CLEAR)
+                                               ? sk_gc_par_clear_run
+                                               : sk_gc_par_sweep_run;
+  if (nt <= 1) {
+    if (nt == 1) {
+      run_fn(&jobs[0]);
+    }
+    return;
+  }
+  pthread_once(&g_gc_sync_once, sk_gc_sync_init);
+  if (pthread_mutex_trylock(&g_gc_pool.dispatch_mu) != 0) {
+    for (uint32_t t = 0; t < nt; t++) {
+      run_fn(&jobs[t]);
+    }
+    return;
+  }
+
+  pthread_mutex_lock(&g_gc_pool.mu);
+  if (g_gc_pool.atexit_done || g_gc_pool.shutting_down) {
+    pthread_mutex_unlock(&g_gc_pool.mu);
+    pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
+    for (uint32_t t = 0; t < nt; t++) {
+      run_fn(&jobs[t]);
+    }
+    return;
+  }
+
+  uint32_t run_workers = sk_gc_pool_ensure_workers_locked(nt - 1);
+  if (run_workers > 0) {
+    g_gc_pool.task_kind = kind;
+    g_gc_pool.mark_jobs = NULL;
+    g_gc_pool.sweep_jobs = &jobs[1];
+    g_gc_pool.active_workers = run_workers;
+    g_gc_pool.remaining = run_workers;
+    g_gc_pool.generation++;
+    pthread_cond_broadcast(&g_gc_pool.work_cv);
+  }
+  pthread_mutex_unlock(&g_gc_pool.mu);
+
+  run_fn(&jobs[0]);
+  for (uint32_t t = run_workers + 1; t < nt; t++) {
+    run_fn(&jobs[t]);
+  }
+
+  if (run_workers > 0) {
+    pthread_mutex_lock(&g_gc_pool.mu);
+    while (g_gc_pool.remaining > 0) {
+      pthread_cond_wait(&g_gc_pool.done_cv, &g_gc_pool.mu);
+    }
+    g_gc_pool.task_kind = SK_GC_POOL_TASK_NONE;
+    g_gc_pool.sweep_jobs = NULL;
+    g_gc_pool.active_workers = 0;
+    pthread_mutex_unlock(&g_gc_pool.mu);
+  }
+  pthread_mutex_unlock(&g_gc_pool.dispatch_mu);
 }
 #endif
 
@@ -3333,31 +3631,16 @@ static void sk_gc_collect_major_internal(void) {
       par_blocks[par_k++] = blk;
     }
     uint32_t nt = g_gc_heap.gc_threads;
-    if (nt > 16) nt = 16;
-    pthread_t tids[16];
-    int created[16];
-    memset(created, 0, sizeof(created));
-    sk_gc_par_sweep_job_t cjobs[16];
+    if (nt > par_k) nt = (uint32_t)par_k;
+    if (nt > SK_GC_PAR_MAX_THREADS) nt = SK_GC_PAR_MAX_THREADS;
+    sk_gc_par_sweep_job_t cjobs[SK_GC_PAR_MAX_THREADS];
     for (uint32_t t = 0; t < nt; t++) {
       cjobs[t].blocks = par_blocks;
       cjobs[t].start = (par_k * t) / nt;
       cjobs[t].end = (par_k * (t + 1)) / nt;
       cjobs[t].stress_mode = 0;
-      if (t > 0) {
-        if (pthread_create(&tids[t], NULL, sk_gc_par_clear_worker, &cjobs[t]) ==
-            0) {
-          created[t] = 1;
-        }
-      }
     }
-    sk_gc_par_clear_worker(&cjobs[0]);
-    for (uint32_t t = 1; t < nt; t++) {
-      if (created[t]) {
-        pthread_join(tids[t], NULL);
-      } else {
-        sk_gc_par_clear_worker(&cjobs[t]);
-      }
-    }
+    sk_gc_pool_dispatch_blocks(cjobs, nt, SK_GC_POOL_TASK_CLEAR);
   } else
 #endif
   {
@@ -3484,14 +3767,11 @@ static void sk_gc_collect_major_internal(void) {
     size_t shared_idx = bfs_idx;
     uint32_t nt = g_gc_heap.gc_threads;
     if (nt > frontier_n) nt = (uint32_t)frontier_n;
-    if (nt > 16) nt = 16;
+    if (nt > SK_GC_PAR_MAX_THREADS) nt = SK_GC_PAR_MAX_THREADS;
     size_t chunk_size = frontier_n / ((size_t)nt * 8);
     if (chunk_size < 1) chunk_size = 1;
     if (chunk_size > 16) chunk_size = 16;
-    pthread_t tids[16];
-    int created[16];
-    memset(created, 0, sizeof(created));
-    sk_gc_par_mark_job_t jobs[16];
+    sk_gc_par_mark_job_t jobs[SK_GC_PAR_MAX_THREADS];
     memset(jobs, 0, sizeof(jobs));
     for (uint32_t t = 0; t < nt; t++) {
       jobs[t].heap = &g_gc_heap;
@@ -3499,21 +3779,8 @@ static void sk_gc_collect_major_internal(void) {
       jobs[t].shared_idx = &shared_idx;
       jobs[t].frontier_end = frontier_end;
       jobs[t].chunk_size = chunk_size;
-      if (t > 0) {
-        if (pthread_create(&tids[t], NULL, sk_gc_par_mark_worker, &jobs[t]) ==
-            0) {
-          created[t] = 1;
-        }
-      }
     }
-    sk_gc_par_mark_worker(&jobs[0]);
-    for (uint32_t t = 1; t < nt; t++) {
-      if (created[t]) {
-        pthread_join(tids[t], NULL);
-      } else {
-        sk_gc_par_mark_worker(&jobs[t]);
-      }
-    }
+    sk_gc_pool_dispatch_mark(jobs, nt);
     for (uint32_t t = 0; t < nt; t++) {
       for (uint32_t i = 0; i < jobs[t].vt_4g_count; i++) {
         sk_gc_record_vtable(jobs[t].vt_4g[i], 0);
@@ -3535,31 +3802,16 @@ static void sk_gc_collect_major_internal(void) {
 #ifdef SKIP64
   if (use_parallel) {
     uint32_t nt = g_gc_heap.gc_threads;
-    if (nt > 16) nt = 16;
-    pthread_t tids[16];
-    int created[16];
-    memset(created, 0, sizeof(created));
-    sk_gc_par_sweep_job_t sjobs[16];
+    if (nt > par_k) nt = (uint32_t)par_k;
+    if (nt > SK_GC_PAR_MAX_THREADS) nt = SK_GC_PAR_MAX_THREADS;
+    sk_gc_par_sweep_job_t sjobs[SK_GC_PAR_MAX_THREADS];
     for (uint32_t t = 0; t < nt; t++) {
       sjobs[t].blocks = par_blocks;
       sjobs[t].start = (par_k * t) / nt;
       sjobs[t].end = (par_k * (t + 1)) / nt;
       sjobs[t].stress_mode = g_gc_heap.stress_mode;
-      if (t > 0) {
-        if (pthread_create(&tids[t], NULL, sk_gc_par_sweep_worker, &sjobs[t]) ==
-            0) {
-          created[t] = 1;
-        }
-      }
     }
-    sk_gc_par_sweep_worker(&sjobs[0]);
-    for (uint32_t t = 1; t < nt; t++) {
-      if (created[t]) {
-        pthread_join(tids[t], NULL);
-      } else {
-        sk_gc_par_sweep_worker(&sjobs[t]);
-      }
-    }
+    sk_gc_pool_dispatch_blocks(sjobs, nt, SK_GC_POOL_TASK_SWEEP);
     for (size_t i = 0; i < par_k; i++) {
       sk_gc_block_t* blk = par_blocks[i];
       size_t occupied = blk->live_count;
