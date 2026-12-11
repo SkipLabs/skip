@@ -108,6 +108,9 @@
 #                            fix-ci.md) overriding the bundled
 #                            .vibe/skills/merge-bot/references/ (missing files
 #                            fall back to the bundled ones)
+#   MERGE_BOT_NOTIFY         Optional alert when a PR is un-queued for human
+#                            intervention: 1 (macOS Notification / notify-send),
+#                            bell (terminal BEL), or 0 (default: off)
 #   -h, --help           Show this help
 #
 # Exit codes: 0 ok/merged, 1 usage error, 10 conflicts or non-trivial skip,
@@ -155,6 +158,7 @@ AGENT_CMD=${MERGE_BOT_AGENT_CMD:-}
 DRY_RUN=${MERGE_BOT_DRY_RUN:-0}
 SKIP_LABELS=${MERGE_BOT_SKIP_LABELS:-}
 QUEUE_LABEL=${MERGE_BOT_QUEUE_LABEL:-merge-queue}
+NOTIFY=${MERGE_BOT_NOTIFY:-0}
 BASE_BRANCH=main
 PUSH_SETTLE_SECONDS=${MERGE_BOT_PUSH_SETTLE_SECONDS:-15} # grace window for GitHub to recompute mergeability after a push
 # Branch protection on main requires the `ci/circleci: setup` and
@@ -264,8 +268,41 @@ resolve_repo() {
     fi
 }
 
-ghw() { gh -R "$REPO" "$@"; }
-gha() { gh api "$@"; } # gh api takes no -R; endpoints carry repos/$REPO explicitly
+GH_BIN=${MERGE_BOT_GH_BIN:-gh}
+GH_RETRIES=${MERGE_BOT_GH_RETRIES:-3}
+GH_RETRY_BASE_SLEEP=${MERGE_BOT_GH_RETRY_BASE_SLEEP:-2}
+
+gh_is_transient_err() { # $1 = stderr text; rc 0 iff retryable 5xx / network failure
+    grep -qiE 'HTTP 50[0234]\b|50[0234] (Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)|error connecting to|connection reset|TLS handshake timeout|unexpected EOF|i/o timeout|temporarily unavailable' <<<"$1"
+}
+
+gh_retry() { # runs $GH_BIN "$@" with short exponential backoff on transient 5xx / network errors
+    local attempt=1 rc=0 errfile errtxt delay
+    errfile=$(mktemp)
+    while :; do
+        rc=0
+        "$GH_BIN" "$@" 2>"$errfile" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            [ -s "$errfile" ] && cat "$errfile" >&2
+            rm -f "$errfile"
+            return 0
+        fi
+        errtxt=$(cat "$errfile" 2>/dev/null || true)
+        if [ "$attempt" -lt "$GH_RETRIES" ] && gh_is_transient_err "$errtxt"; then
+            delay=$((GH_RETRY_BASE_SLEEP * attempt))
+            log "gh transient error (attempt $attempt/$GH_RETRIES; retrying in ${delay}s): $(head -n 1 "$errfile" 2>/dev/null || true)"
+            [ "$delay" -gt 0 ] && sleep "$delay"
+            attempt=$((attempt + 1))
+            continue
+        fi
+        [ -s "$errfile" ] && cat "$errfile" >&2
+        rm -f "$errfile"
+        return "$rc"
+    done
+}
+
+ghw() { gh_retry -R "$REPO" "$@"; }
+gha() { gh_retry api "$@"; } # gh api takes no -R; endpoints carry repos/$REPO explicitly
 
 acquire_lock() {
     # Portable single-instance lock (flock is not available on macOS):
@@ -288,7 +325,7 @@ acquire_lock() {
         mkdir "$lockdir" || die "cannot acquire lock $lockdir"
     fi
     echo $$ >"$lockdir/pid"
-    trap 'if [ "$(cat "'"$lockdir"'/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "'"$lockdir"'" "'"$STATE_DIR"'/current-action"; fi' EXIT
+    trap 'rc=$?; if [ "${IN_HEADLESS_RUN:-0}" = "1" ] && [ "$rc" -ne 0 ]; then log "merge-bot daemon exiting (rc=$rc)"; fi; if [ "$(cat "'"$lockdir"'/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "'"$lockdir"'" "'"$STATE_DIR"'/current-action"; fi' EXIT
 }
 
 set_bot_action() { # $1 = short human-readable status of what the running bot is doing right now
@@ -657,7 +694,10 @@ scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes 
         skip_json='[]'
     fi
     prs=$(ghw pr list --state open --limit 100 \
-        --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
+        --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body) || return 1
+    if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
+        return 1
+    fi
     printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$jqprog"
 }
 
@@ -767,7 +807,10 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
         skip_json='[]'
     fi
     prs=$(ghw pr list --state open --limit 100 \
-        --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body)
+        --json number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,author,isDraft,autoMergeRequest,maintainerCanModify,mergeStateStatus,mergeable,headRefOid,statusCheckRollup,files,labels,body) || return 1
+    if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
+        return 1
+    fi
     inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
     scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     dec=$(printf '%s' "$scan" | jq "$JQ_PICK" 2>/dev/null || echo '{"action":"error"}')
@@ -1535,6 +1578,24 @@ tui_draw_loading() { # $1=refresh seconds; immediate frame so the screen is neve
     printf '\033[J'
 }
 
+tui_effective_interval() { # $1=base_s $2=err_streak $3=idle_or_stopped (0|1) -> effective poll seconds
+    local base=$1 errs=$2 idle=$3 eff
+    if [ "$errs" -gt 0 ]; then
+        local mult=1 i=0
+        while [ "$i" -lt "$errs" ] && [ "$mult" -lt 16 ]; do
+            mult=$((mult * 2))
+            i=$((i + 1))
+        done
+        eff=$((base * mult))
+        [ "$eff" -gt 60 ] && eff=60
+        printf '%d' "$eff"
+    elif [ "$idle" = "1" ] && [ "$base" -lt 15 ]; then
+        printf '%d' 15
+    else
+        printf '%d' "$base"
+    fi
+}
+
 cmd_ui() { # [--start] [interval]
     local start_bot=0 interval=5
     while [ $# -gt 0 ]; do
@@ -1575,24 +1636,33 @@ cmd_ui() { # [--start] [interval]
     trap 'if [ -n "$UI_OWNED_BOT_PID" ]; then ui_stop_bot || true; fi; if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"; echo; exit 0' INT TERM
     trap 'if [ -n "$UI_STTY" ]; then stty "$UI_STTY" <&0 2>/dev/null || true; fi; printf "\033[?25h\033[?1049l"' EXIT
     tui_draw_loading "$interval" || true
-    local d rc skip_fetch=0
+    local d rc skip_fetch=0 err_streak=0 eff_interval="$interval" is_idle=0
     while :; do
         if [ "$skip_fetch" = "0" ] || [ -z "${d:-}" ]; then
-            d=$(board_data 2>>"$LOG_FILE") || d='{"error":"board_data failed (gh/jq?)"}'
-            if [ -z "$d" ] || ! jq -e 'type == "object"' <<<"$d" >/dev/null 2>&1; then
-                d='{"error":"board_data returned invalid JSON"}'
+            if d=$(board_data 2>>"$LOG_FILE") && [ -n "$d" ] && jq -e 'type == "object"' <<<"$d" >/dev/null 2>&1; then
+                err_streak=0
+                if jq -e '((.alive // "") | startswith("RUNNING") | not) or (((.dash // []) | length) == 0 and ((.racing // []) | length) == 0)' <<<"$d" >/dev/null 2>&1; then
+                    is_idle=1
+                else
+                    is_idle=0
+                fi
+            else
+                d='{"error":"board_data failed (gh/jq?)"}'
+                err_streak=$((err_streak + 1))
+                is_idle=0
             fi
+            eff_interval=$(tui_effective_interval "$interval" "$err_streak" "$is_idle")
             tui_check_update || true
         fi
         skip_fetch=0
         UI_RESIZED=0
-        if ! tui_draw "$d" "$interval" 2>>"$LOG_FILE"; then
+        if ! tui_draw "$d" "$eff_interval" 2>>"$LOG_FILE"; then
             log "ui: tui_draw failed; retrying"
             UI_MSG="⚠ TUI draw error — retrying (see LOG)"
             sleep 1
             continue
         fi
-        tui_read_key "$interval" || true
+        tui_read_key "$eff_interval" || true
         if [ "$UI_RESIZED" = "1" ] && [ -z "$UI_KEY" ]; then
             skip_fetch=1
             continue
@@ -1634,13 +1704,18 @@ cmd_watch() {
 # git mechanics (dedicated clone + worktrees under $STATE_DIR)
 # ---------------------------------------------------------------------------
 
+CLONE_LOGGED=0
+
 ensure_clone() {
     # Prefer reusing the current checkout when it is a clone of REPO: the bot
     # then works in git worktrees under $STATE_DIR/work (they only register
     # under .git/worktrees — the checkout's working tree is never touched).
     if [ -n "$REPO_DIR" ] && [ -d "$REPO_DIR/.git" ]; then
         CLONE=$REPO_DIR
-        log "using existing checkout $CLONE (worktrees under $STATE_DIR/work)"
+        if [ "$CLONE_LOGGED" = "0" ]; then
+            CLONE_LOGGED=1
+            log "using existing checkout $CLONE (worktrees under $STATE_DIR/work)"
+        fi
         return 0
     fi
     CLONE="$STATE_DIR/clone"
@@ -1770,6 +1845,10 @@ maybe_self_update() {
 
 pr_guard() { # $1 = pr json; sets PR_BRANCH/PR_BASE/PR_FORK/PR_HEAD_URL; exits NOT_READY when not processable
     local j=$1 n=$2
+    if [ -z "$j" ] || ! jq -e 'type == "object" and (.headRefName // "") != "" and (.headRepositoryOwner.login // "") != ""' <<<"$j" >/dev/null 2>&1; then
+        log "PR $n: empty or invalid PR metadata (transient GitHub API error?); aborting"
+        return 1
+    fi
     PR_BRANCH=$(jq -r .headRefName <<<"$j")
     PR_BASE=$(jq -r .baseRefName <<<"$j")
     local head_owner
@@ -2033,7 +2112,7 @@ cmd_prepare() {
     fi
     git -C "$CLONE" worktree remove --force "$work" 2>/dev/null || rm -rf "$work"
     git -C "$CLONE" worktree prune
-    git -C "$CLONE" worktree add --detach "$work" "$ref" >>"$LOG_FILE" 2>&1
+    git -C "$CLONE" worktree add --quiet --detach "$work" "$ref" >>"$LOG_FILE" 2>&1
     local old new rc conflicted
     old=$(git -C "$work" rev-parse HEAD)
     rc=0
@@ -2101,7 +2180,14 @@ cmd_push() {
     local work="$STATE_DIR/work/pr-$n"
     [ -d "$work" ] || die "no worktree for PR $n (run: prepare $n)"
     local branch ref old new push_remote pj state
-    pj=$(ghw pr view "$n" --json state,headRefName,headRepository,headRepositoryOwner,maintainerCanModify)
+    pj=$(ghw pr view "$n" --json state,headRefName,headRepository,headRepositoryOwner,maintainerCanModify) || {
+        log "PR $n: gh pr view failed before push (transient GitHub API error?)"
+        return 1
+    }
+    if [ -z "$pj" ] || ! jq -e 'type == "object" and (.state // "") != ""' <<<"$pj" >/dev/null 2>&1; then
+        log "PR $n: empty or invalid PR metadata before push (transient GitHub API error?)"
+        return 1
+    fi
     state=$(jq -r .state <<<"$pj")
     if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ]; then
         log "PR $n: already $state; skipping push"
@@ -2153,13 +2239,68 @@ cmd_abort() {
     ensure_clone
     local work="$STATE_DIR/work/pr-$n"
     if [ -d "$work" ]; then
-        git -C "$work" rebase --abort >>"$LOG_FILE" 2>&1 || true
+        git -C "$work" rebase --abort >/dev/null 2>&1 || true
         git -C "$CLONE" worktree remove --force "$work" 2>/dev/null || rm -rf "$work"
     fi
     git -C "$CLONE" worktree prune
     git -C "$CLONE" update-ref -d "refs/remotes/mergebot/pr-$n-head" 2>/dev/null || true
     git -C "$CLONE" branch -D "mergebot-fix-pr-$n" >/dev/null 2>&1 || true
     log "PR $n: worktree and temp refs cleaned up"
+}
+
+LAST_PRUNE_EPOCH=0
+
+prune_orphaned_worktrees() { # cleans up pr-* worktrees and mergebot/pr-* refs for MERGED/CLOSED PRs (throttled to 1/hour)
+    [ -n "${CLONE:-}" ] && [ -d "$CLONE" ] || return 0
+    local now_s
+    now_s=$(date +%s)
+    if [ "${1:-}" != "--force" ] && [ $((now_s - LAST_PRUNE_EPOCH)) -lt 3600 ]; then
+        return 0
+    fi
+    LAST_PRUNE_EPOCH=$now_s
+    local -a cand_prs=()
+    local w bn r n seen=" "
+    if [ -d "$STATE_DIR/work" ]; then
+        for w in "$STATE_DIR/work"/pr-*; do
+            [ -d "$w" ] || continue
+            bn=$(basename "$w")
+            n=${bn#pr-}
+            if [[ "$n" =~ ^[0-9]+$ ]] && [[ "$seen" != *" $n "* ]]; then
+                seen="${seen}${n} "
+                cand_prs+=("$n")
+            fi
+        done
+    fi
+    while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        n=${r#refs/remotes/mergebot/pr-}
+        n=${n%-head}
+        if [[ "$n" =~ ^[0-9]+$ ]] && [[ "$seen" != *" $n "* ]]; then
+            seen="${seen}${n} "
+            cand_prs+=("$n")
+        fi
+    done < <(git -C "$CLONE" for-each-ref --format='%(refname)' 'refs/remotes/mergebot/pr-*-head' 2>/dev/null)
+    [ "${#cand_prs[@]}" -gt 0 ] || return 0
+    local open_prs st pruned=0
+    open_prs=$(ghw pr list --state open --limit 100 --json number --jq '.[].number' 2>/dev/null || true)
+    open_prs=" $(printf '%s' "$open_prs" | tr '\n' ' ') "
+    for n in "${cand_prs[@]}"; do
+        [[ "$open_prs" == *" $n "* ]] && continue
+        st=$(ghw pr view "$n" --json state --jq .state 2>/dev/null || true)
+        if [ "$st" = "MERGED" ] || [ "$st" = "CLOSED" ]; then
+            if [ -d "$STATE_DIR/work/pr-$n" ]; then
+                git -C "$STATE_DIR/work/pr-$n" rebase --abort >/dev/null 2>&1 || true
+                git -C "$CLONE" worktree remove --force "$STATE_DIR/work/pr-$n" 2>/dev/null || rm -rf "$STATE_DIR/work/pr-$n"
+            fi
+            git -C "$CLONE" update-ref -d "refs/remotes/mergebot/pr-$n-head" 2>/dev/null || true
+            git -C "$CLONE" branch -D "mergebot-fix-pr-$n" >/dev/null 2>&1 || true
+            pruned=$((pruned + 1))
+        fi
+    done
+    if [ "$pruned" -gt 0 ]; then
+        git -C "$CLONE" worktree prune 2>/dev/null || true
+        log "pruned $pruned orphaned worktree(s)/ref(s) for merged/closed PRs"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2524,6 +2665,26 @@ will pick it up again.
 EOF
 }
 
+notify_human() { # $1=title $2=message — best-effort opt-in alert (MERGE_BOT_NOTIFY=1|bell)
+    local title=$1 msg=$2
+    case "${NOTIFY:-0}" in
+        0 | "" | false | off) return 0 ;;
+        bell)
+            printf '\a' >/dev/tty 2>/dev/null || true
+            return 0
+            ;;
+    esac
+    if [ -n "${MERGE_BOT_NOTIFY_CMD:-}" ]; then
+        "$MERGE_BOT_NOTIFY_CMD" "$title" "$msg" >/dev/null 2>&1 || true
+    elif command -v osascript >/dev/null 2>&1; then
+        osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' "$title" "$msg" >/dev/null 2>&1 || true
+    elif command -v notify-send >/dev/null 2>&1; then
+        notify-send "$title" "$msg" >/dev/null 2>&1 || true
+    else
+        printf '\a' >/dev/tty 2>/dev/null || true
+    fi
+}
+
 skip_nontrivial() { # $1=pr $2=prepare-info-json
     local n=$1 info=$2
     local body files
@@ -2534,6 +2695,7 @@ skip_nontrivial() { # $1=pr $2=prepare-info-json
     cmd_comment "$n" "$body"
     cmd_unauto "$n"
     rm -f "$body"
+    notify_human "merge-bot ($REPO)" "PR #$n needs manual conflict resolution (auto-merge disabled)"
     log "PR $n: skipped (non-trivial conflicts), auto-merge disabled"
 }
 
@@ -2574,6 +2736,7 @@ do_push() { # $1=pr [$2=comment_on_fail (default 1)]; on success sets PUSH_OUT t
             cmd_comment "$n" "$body"
             cmd_unauto "$n"
             rm -f "$body"
+            notify_human "merge-bot ($REPO)" "PR #$n push failed (auto-merge disabled)"
         else
             log "PR $n: push failed rc=$prc (will retry)"
         fi
@@ -2610,6 +2773,7 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                     cmd_unauto "$n"
                     rm -f "$body"
                     cmd_abort "$n" >/dev/null 2>&1 || true
+                    notify_human "merge-bot ($REPO)" "PR #$n CI still red after $CI_FIX_ATTEMPTS fix attempt(s) (auto-merge disabled)"
                     log "PR $n: CI still red after $CI_FIX_ATTEMPTS fix attempt(s); commented + auto-merge disabled"
                     return "$EXIT_CI_FAILED"
                 fi
@@ -2641,6 +2805,7 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                 cmd_unauto "$n"
                 rm -f "$body"
                 cmd_abort "$n" >/dev/null 2>&1 || true
+                notify_human "merge-bot ($REPO)" "PR #$n CI failure needs manual fix (auto-merge disabled)"
                 return "$EXIT_CI_FAILED"
                 ;;
             "$EXIT_TIMEOUT")
@@ -2650,6 +2815,7 @@ wait_phase() { # $1=pr $2=pushed-info-json; rc: 0 merged, STALE, CI_FAILED, TIME
                 cmd_unauto "$n"
                 rm -f "$body"
                 cmd_abort "$n" >/dev/null 2>&1 || true
+                notify_human "merge-bot ($REPO)" "PR #$n timed out waiting for CI/merge (auto-merge disabled)"
                 return "$EXIT_TIMEOUT"
                 ;;
             *)
@@ -2731,6 +2897,7 @@ cmd_process() {
                 cmd_unauto "$n" || log "PR $n: failed to disable auto-merge after stale timeout"
                 rm -f "$body"
                 cmd_abort "$n" >/dev/null 2>&1 || true
+                notify_human "merge-bot ($REPO)" "PR #$n kept getting staled after $rattempts attempts (auto-merge disabled)"
                 return "$EXIT_TIMEOUT"
             fi
             log "PR $n: staled while waiting (main moved); re-rebasing (attempt $rattempts/$REBASE_ATTEMPTS)"
@@ -2757,6 +2924,7 @@ cmd_run() {
         local dec action pr via_label rc inflight ipr ihead cand_pr cand_head irc
         rotate_log_if_large
         maybe_self_update # re-exec if a newer bot version was pushed to origin/$BASE_BRANCH
+        prune_orphaned_worktrees || true
         set_bot_action "checking queue"
         # Before picking another PR, wait if any up-to-date auto-merge PR
         # already has non-red CI running (e.g. someone else merging something).
@@ -2851,6 +3019,7 @@ cmd_run() {
                         cmd_comment "$pr" "$body" || log "PR $pr: failed to post timeout comment"
                         cmd_unauto "$pr" || log "PR $pr: failed to disable auto-merge after timeout"
                         rm -f "$body"
+                        notify_human "merge-bot ($REPO)" "PR #$pr timed out waiting to merge (auto-merge disabled)"
                         ;;
                     *) log "PR $pr: wait rc=$rc" ;;
                 esac
@@ -3668,6 +3837,81 @@ EOF
     check "clean_worktree_build_artifacts: removes .d/.o/ignored and keeps untracked .sk" \
         "?? keep.sk" "$(git -C "$cw_dir" status --porcelain)"
     rm -rf "$cw_dir"
+    # gh_retry: retries transient HTTP 504 and succeeds; does not retry HTTP 404
+    local gr_dir="$tdir/gh-retry-test" gr_out gr_rc
+    mkdir -p "$gr_dir"
+    cat >"$gr_dir/fake-gh" <<'FAKEGH'
+#!/usr/bin/env bash
+cfile=$1; mode=$2
+n=$(cat "$cfile" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" >"$cfile"
+if [ "$mode" = "504" ] && [ "$n" -lt 3 ]; then
+    echo "HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)" >&2
+    exit 1
+elif [ "$mode" = "404" ]; then
+    echo "HTTP 404: Not Found" >&2
+    exit 1
+fi
+echo '{"ok":true}'
+FAKEGH
+    chmod +x "$gr_dir/fake-gh"
+    local saved_gh=$GH_BIN saved_gr=$GH_RETRIES saved_gs=$GH_RETRY_BASE_SLEEP
+    GH_BIN="$gr_dir/fake-gh" GH_RETRIES=3 GH_RETRY_BASE_SLEEP=0
+    gr_out=$(gh_retry "$gr_dir/c504" 504 2>/dev/null)
+    check "gh_retry: retries HTTP 504 and succeeds on 3rd attempt" '{"ok":true}/3' "$gr_out/$(cat "$gr_dir/c504")"
+    gr_rc=0
+    gh_retry "$gr_dir/c404" 404 >/dev/null 2>&1 || gr_rc=$?
+    check "gh_retry: does not retry HTTP 404" "1/1" "$gr_rc/$(cat "$gr_dir/c404")"
+    GH_BIN=$saved_gh GH_RETRIES=$saved_gr GH_RETRY_BASE_SLEEP=$saved_gs
+    rm -rf "$gr_dir"
+    local pg_rc=0
+    (REPO="SkipLabs/skip" pr_guard "" 99 >/dev/null 2>&1) || pg_rc=$?
+    check "pr_guard: rejects empty JSON with rc 1 (not EXIT_NOT_READY)" "1" "$pg_rc"
+    check "tui_effective_interval: active/idle/backoff/cap" "5/15/10/20/60" \
+        "$(tui_effective_interval 5 0 0)/$(tui_effective_interval 5 0 1)/$(tui_effective_interval 5 1 0)/$(tui_effective_interval 5 2 0)/$(tui_effective_interval 5 5 0)"
+    # prune_orphaned_worktrees: removes merged PR 102 worktree+ref, keeps open PR 101
+    local po_dir="$tdir/prune-test"
+    mkdir -p "$po_dir/state/work"
+    git init -q -b main "$po_dir/repo"
+    printf 'x\n' >"$po_dir/repo/f"
+    $g -C "$po_dir/repo" add f && $g -C "$po_dir/repo" commit -qm init
+    local po_sha
+    po_sha=$(git -C "$po_dir/repo" rev-parse HEAD)
+    git -C "$po_dir/repo" update-ref refs/remotes/mergebot/pr-101-head "$po_sha"
+    git -C "$po_dir/repo" update-ref refs/remotes/mergebot/pr-102-head "$po_sha"
+    git -C "$po_dir/repo" worktree add --quiet --detach "$po_dir/state/work/pr-101" "$po_sha"
+    git -C "$po_dir/repo" worktree add --quiet --detach "$po_dir/state/work/pr-102" "$po_sha"
+    cat >"$po_dir/fake-gh" <<'FAKEPO'
+#!/usr/bin/env bash
+case "$*" in
+    *"pr list"*) echo "101" ;;
+    *"pr view 102"*) echo "MERGED" ;;
+    *"pr view 101"*) echo "OPEN" ;;
+esac
+FAKEPO
+    chmod +x "$po_dir/fake-gh"
+    local saved_cl=$CLONE saved_st=$STATE_DIR saved_gh2=$GH_BIN saved_repo=$REPO
+    CLONE="$po_dir/repo" STATE_DIR="$po_dir/state" GH_BIN="$po_dir/fake-gh" REPO="SkipLabs/skip"
+    prune_orphaned_worktrees --force
+    check "prune_orphaned_worktrees: keeps open PR 101, removes merged PR 102" \
+        "1/0/1/0" "$([ -d "$po_dir/state/work/pr-101" ] && echo 1 || echo 0)/$([ -d "$po_dir/state/work/pr-102" ] && echo 1 || echo 0)/$(git -C "$po_dir/repo" show-ref --verify --quiet refs/remotes/mergebot/pr-101-head && echo 1 || echo 0)/$(git -C "$po_dir/repo" show-ref --verify --quiet refs/remotes/mergebot/pr-102-head && echo 1 || echo 0)"
+    CLONE=$saved_cl STATE_DIR=$saved_st GH_BIN=$saved_gh2 REPO=$saved_repo
+    rm -rf "$po_dir"
+    # notify_human: no-op when disabled, invokes custom command when enabled
+    local nh_out="$tdir/notify.out" nh_cmd="$tdir/fake-notify.sh" saved_notify=$NOTIFY
+    cat >"$nh_cmd" <<FAKENH
+#!/usr/bin/env bash
+printf '%s|%s\n' "\$1" "\$2" >"$nh_out"
+FAKENH
+    chmod +x "$nh_cmd"
+    NOTIFY=0 MERGE_BOT_NOTIFY_CMD="$nh_cmd" notify_human "t" "m"
+    check "notify_human: no-op when NOTIFY=0" "0" "$([ -f "$nh_out" ] && echo 1 || echo 0)"
+    NOTIFY=1 MERGE_BOT_NOTIFY_CMD="$nh_cmd" notify_human "merge-bot" "PR #99 failed"
+    check "notify_human: invokes MERGE_BOT_NOTIFY_CMD when NOTIFY=1" "merge-bot|PR #99 failed" "$(cat "$nh_out" 2>/dev/null || true)"
+    NOTIFY=$saved_notify
+    unset MERGE_BOT_NOTIFY_CMD
+    rm -f "$nh_out" "$nh_cmd"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
     if [ "$fails" -gt 0 ]; then
