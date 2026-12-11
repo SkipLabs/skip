@@ -319,9 +319,10 @@ class TLazyDir{
     digests = this.digests;
     freedBytes = 0;
     evicted = 0;
-    removedAnyDeps = false;
-    pending = mutable Vector<(Key, Bool)>[];
-    seenPending = SortedSet<Key>[];
+    // Keys skipped/downgraded in pass 1 due to active readers: maps key ->
+    // alreadyCounted (true if LDefined was already downgraded to LRemoved).
+    pendingMap = SortedMap<Key, Bool>[];
+    ready = mutable Vector<Key>[];
 
     for (key in keys) {
       data.maybeGet(key) match {
@@ -333,12 +334,14 @@ class TLazyDir{
           inCallback ||
           context.hasReaders(Path::create(this.dirName, key));
         if (!hasReaders) {
+          alreadyCounted = pendingMap.maybeGet(key).default(false);
+          !pendingMap = pendingMap.remove(key);
           !data = data.remove(key);
           entryBytes.maybeGet(key).each(b -> !freedBytes = freedBytes + b);
           !entryBytes = entryBytes.remove(key);
           !definedKeys = definedKeys.remove(key);
           !digests = digests.remove(key);
-          !evicted = evicted + 1;
+          if (!alreadyCounted) !evicted = evicted + 1;
           oldValue match {
           | LDefined(_, reads)
           | LRemoved(reads) ->
@@ -348,7 +351,16 @@ class TLazyDir{
               key,
             };
             context.removeDeps(arrow, reads.iterator());
-            !removedAnyDeps = true
+            if (!pendingMap.isEmpty()) {
+              for (readPath in reads) {
+                if (
+                  readPath.dirName == this.dirName &&
+                  pendingMap.containsKey(readPath.baseName)
+                ) {
+                  ready.push(readPath.baseName)
+                }
+              }
+            }
           | LAbsent()
           | LCycle() ->
             void
@@ -367,19 +379,24 @@ class TLazyDir{
           | LCycle() ->
             false
           };
-          if (!inCallback && !seenPending.contains(key)) {
-            !seenPending = seenPending.set(key);
-            pending.push((key, downgraded))
+          if (!inCallback && !pendingMap.containsKey(key)) {
+            !pendingMap = pendingMap.set(key, downgraded)
           }
         }
       }
     };
 
-    while (!inCallback && removedAnyDeps && !pending.isEmpty()) {
-      !removedAnyDeps = false;
-      nextPending = mutable Vector<(Key, Bool)>[];
-      for ((key, alreadyCounted) in pending) {
+    // O(|batch| + |removed edges|) worklist: only re-check pending keys that
+    // actually lost a reader from an evicted key in this batch.
+    readyIdx = 0;
+    while (readyIdx < ready.size()) {
+      key = ready[readyIdx];
+      !readyIdx = readyIdx + 1;
+      pendingMap.maybeGet(key) match {
+      | None() -> void
+      | Some(alreadyCounted) ->
         if (!context.hasReaders(Path::create(this.dirName, key))) {
+          !pendingMap = pendingMap.remove(key);
           data.maybeGet(key) match {
           | Some(oldValue) ->
             !data = data.remove(key);
@@ -394,18 +411,24 @@ class TLazyDir{
                 key,
               };
               context.removeDeps(arrow, reads.iterator());
-              !removedAnyDeps = true
+              if (!pendingMap.isEmpty()) {
+                for (readPath in reads) {
+                  if (
+                    readPath.dirName == this.dirName &&
+                    pendingMap.containsKey(readPath.baseName)
+                  ) {
+                    ready.push(readPath.baseName)
+                  }
+                }
+              }
             | LAbsent()
             | LCycle() ->
               void
             }
           | None() -> void
           }
-        } else {
-          nextPending.push((key, alreadyCounted))
         }
-      };
-      !pending = nextPending
+      }
     };
 
     if (evicted > 0) {

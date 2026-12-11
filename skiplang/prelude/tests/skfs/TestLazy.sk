@@ -884,10 +884,17 @@ fun testLazyEvictKeysPreservesCoherenceWithActiveReaders(): void {
   );
   T.expectEq(nestLazy.get(ctx, SKStore.IID(1)).value, 14);
 
-  // Evicting BOTH inner(0) and outer(1) in [inner, outer] order in one call
-  // removes both entries and all reverse deps completely.
+  // Evicting BOTH inner(0) and outer(1) in [inner, outer, inner] order in one
+  // call removes both entries and all reverse deps completely without
+  // double-counting the repeated inner key.
   nestRaw1 = ctx.unsafeGetLazyDir(nestLazyName).typed();
-  T.expectEq(nestRaw1.evictKeys(ctx, Array[SKStore.IID(0), SKStore.IID(1)]), 2);
+  T.expectEq(
+    nestRaw1.evictKeys(
+      ctx,
+      Array[SKStore.IID(0), SKStore.IID(1), SKStore.IID(0)],
+    ),
+    2,
+  );
   nestRawAfter = ctx.unsafeGetLazyDir(nestLazyName).typed();
   T.expectEq(nestRawAfter.keys().size(), 0);
   T.expectEq(nestRawAfter.retentionCounts()["lazy_removed"], 0);
@@ -896,6 +903,46 @@ fun testLazyEvictKeysPreservesCoherenceWithActiveReaders(): void {
     ctx.hasReaders(SKStore.Path::create(nestInName, SKStore.IID(0))),
   );
   T.expectTrue(ctx.maybeGetReads(nestLazyName, nestLazyName).isEmpty());
+
+  // 3. Long reverse-ordered chain [0..63] where key i+1 reads key i: worklist
+  //    eviction removes the entire chain in one call without quadratic rescan.
+  chainLen = 64;
+  chainInName = SKStore.DirName::create("/evict-chain/input/");
+  chainLazyName = SKStore.DirName::create("/evict-chain/lazy/");
+  chainIn = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    chainInName,
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  chainLazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    chainLazyName,
+    (c, self, k) ~> {
+      if (k.value == 0) {
+        chainIn.getArray(c, SKStore.IID(0))
+      } else {
+        Array[SKStore.IntFile(self.get(c, SKStore.IID(k.value - 1)).value + 1)]
+      }
+    },
+    false,
+  );
+  T.expectEq(chainLazy.get(ctx, SKStore.IID(chainLen - 1)).value, chainLen);
+  chainKeys: Array<SKStore.Key> = Array::fillBy(chainLen, i -> SKStore.IID(i));
+  T.expectEq(
+    ctx.unsafeGetLazyDir(chainLazyName).typed().evictKeys(ctx, chainKeys),
+    chainLen,
+  );
+  chainAfter = ctx.unsafeGetLazyDir(chainLazyName).typed();
+  T.expectEq(chainAfter.keys().size(), 0);
+  T.expectEq(chainAfter.retentionCounts()["lazy_removed"], 0);
+  T.expectEq(chainAfter.retentionCounts()["lazy_read_paths"], 0);
+  T.expectFalse(
+    ctx.hasReaders(SKStore.Path::create(chainInName, SKStore.IID(0))),
+  );
+  T.expectTrue(ctx.maybeGetReads(chainLazyName, chainLazyName).isEmpty());
 }
 
 @test
