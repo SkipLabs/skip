@@ -311,12 +311,16 @@ class TLazyDir{
   fun evictKeys(context: mutable Context, keys: Array<Key>): Int {
     context.requireWritable();
     if (keys.isEmpty()) return 0;
+    dir = context.unsafeMaybeGetLazyDir(this.dirName) match {
+    | Some(d) if (d.getTimeStack() == this.timeStack) -> d.typed()
+    | _ -> return 0
+    };
     inCallback = context.currentArrow().isSome();
     if (!inCallback) context.flushDeps();
-    data = this.data;
-    entryBytes = this.entryBytes;
-    definedKeys = this.definedKeys;
-    digests = this.digests;
+    data = dir.data;
+    entryBytes = dir.entryBytes;
+    definedKeys = dir.definedKeys;
+    digests = dir.digests;
     freedBytes = 0;
     evicted = 0;
     // Keys skipped/downgraded in pass 1 due to active readers: maps key ->
@@ -432,10 +436,10 @@ class TLazyDir{
     };
 
     if (evicted > 0) {
-      nextTotal = this.cachedTotalBytes - freedBytes;
+      nextTotal = dir.cachedTotalBytes - freedBytes;
       cachedTotalBytes = if (nextTotal < 0) 0 else nextTotal;
       context.setDir(
-        this with {data, entryBytes, cachedTotalBytes, definedKeys, digests},
+        dir with {data, entryBytes, cachedTotalBytes, definedKeys, digests},
       );
       if (freedBytes > 0) context.adjustLazyCachedBytes(-freedBytes)
     };

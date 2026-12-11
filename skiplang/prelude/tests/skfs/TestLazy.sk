@@ -1021,4 +1021,67 @@ fun testLazyEvictKeysInsideReactiveCallback(): void {
   );
 }
 
+@test
+fun testLazyEvictKeysStaleHandleAndDroppedDir(): void {
+  ctx = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSInMemory{
+      lazyCapacity => 100,
+      lazyByteBudget => Some(1024 * 1024),
+    },
+  };
+  lazyName = SKStore.DirName::create("/evict-stale/lazy/");
+  payload = Array::fill(8192, 's').map(c -> c.toString()).join("");
+  lhandle = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    lazyName,
+    (_c, _self, k) ~> Array[SKStore.StringFile(k.value.toString() + payload)],
+  );
+
+  // 1. Stale TLazyDir receiver after another key is read must operate on the
+  //    live directory and NOT clobber the newer key or corrupt byte accounting.
+  _ = lhandle.get(ctx, SKStore.IID(0));
+  staleDir = ctx.unsafeGetLazyDir(lazyName).typed();
+  _ = lhandle.get(ctx, SKStore.IID(1));
+  bytesBoth = ctx.getLazyCachedBytes();
+  T.expectTrue(bytesBoth >= 2 * 8192);
+
+  T.expectEq(staleDir.evictKeys(ctx, Array[SKStore.IID(0)]), 1);
+  liveDir = ctx.unsafeGetLazyDir(lazyName).typed();
+  T.expectTrue(liveDir.getArrayRaw(SKStore.IID(0)).isEmpty());
+  T.expectFalse(liveDir.getArrayRaw(SKStore.IID(1)).isEmpty());
+  T.expectEq(liveDir.totalEntryBytes(), ctx.getLazyCachedBytes());
+  T.expectTrue(liveDir.totalEntryBytes() >= 8192);
+
+  // 2. Replaced directory at the same DirName: stale receiver from the old
+  //    directory instance must return 0 and leave the replacement untouched.
+  lhandle2 = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    lazyName,
+    (_c, _self, k) ~>
+      Array[SKStore.StringFile("v2:" + k.value.toString() + payload)]
+    ,
+  );
+  _ = lhandle2.get(ctx, SKStore.IID(1));
+  T.expectEq(staleDir.evictKeys(ctx, Array[SKStore.IID(1)]), 0);
+  T.expectFalse(
+    ctx
+      .unsafeGetLazyDir(lazyName)
+      .typed()
+      .getArrayRaw(SKStore.IID(1))
+      .isEmpty(),
+  );
+
+  // 3. Dropped directory: stale receiver must return 0 and NOT resurrect it.
+  liveBeforeDrop = ctx.unsafeGetLazyDir(lazyName).typed();
+  ctx.dropDir(lazyName);
+  T.expectTrue(ctx.unsafeMaybeGetLazyDir(lazyName).isNone());
+  T.expectEq(liveBeforeDrop.evictKeys(ctx, Array[SKStore.IID(1)]), 0);
+  T.expectTrue(ctx.unsafeMaybeGetLazyDir(lazyName).isNone());
+  T.expectEq(ctx.getLazyCachedBytes(), 0);
+}
+
 module end;
