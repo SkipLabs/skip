@@ -179,9 +179,17 @@ _make_prelude_bench(
 )
 _make_prelude_bench(
     "radix-tree-vector",
-    "Persistent.RadixTreeVector push_100k, set_50k, clone+tail_set, values() iter",
+    "Persistent.RadixTreeVector push_100k, set_50k, clone+tail_set, pop_100k, values() iter",
     [2090],
-    ["push_ms", "set_ms", "clone_tail_set_ms", "values_iter_ms"],
+    [
+        "push_ms",
+        "set_ms",
+        "clone_tail_set_ms",
+        "pop_ms",
+        "values_iter_ms",
+        "values_iter_ns_per_elem",
+        "values_count",
+    ],
     [
         "skiplang/prelude/src/stdlib/collections/persistent/PersistentRadixTreeVector.sk",
     ],
