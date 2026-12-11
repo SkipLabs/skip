@@ -328,9 +328,21 @@ acquire_lock() {
     trap 'rc=$?; if [ "${IN_HEADLESS_RUN:-0}" = "1" ] && [ "$rc" -ne 0 ]; then log "merge-bot daemon exiting (rc=$rc)"; fi; if [ "$(cat "'"$lockdir"'/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "'"$lockdir"'" "'"$STATE_DIR"'/current-action"; fi' EXIT
 }
 
-set_bot_action() { # $1 = short human-readable status of what the running bot is doing right now
+set_bot_action() { # [--keep-ts] $1 = short human-readable status of what the running bot is doing right now
     [ -n "$STATE_DIR" ] || return 0
-    if printf '%s\t%s\n' "$(date +%s)" "$1" >"$STATE_DIR/current-action.tmp.$$" 2>/dev/null; then
+    local keep_ts=0 ts="" cur_raw
+    if [ "${1:-}" = "--keep-ts" ]; then
+        keep_ts=1
+        shift
+    fi
+    if [ "$keep_ts" = "1" ] && [ -f "$STATE_DIR/current-action" ]; then
+        cur_raw=$(head -n 1 "$STATE_DIR/current-action" 2>/dev/null || true)
+        if [[ "$cur_raw" == *$'\t'* ]]; then
+            ts=${cur_raw%%$'\t'*}
+        fi
+    fi
+    [[ "$ts" =~ ^[0-9]+$ ]] || ts=$(date +%s)
+    if printf '%s\t%s\n' "$ts" "$1" >"$STATE_DIR/current-action.tmp.$$" 2>/dev/null; then
         mv -f "$STATE_DIR/current-action.tmp.$$" "$STATE_DIR/current-action" 2>/dev/null || true
     fi
 }
@@ -637,6 +649,7 @@ def wait_failed:
   mss: $mss,
   mergeable: $mbl,
   pending: $pend,
+  checks_done: ($rlen - $pend),
   head_matches: $head_ok,
   rollup_len: $rlen
 }'
@@ -2315,12 +2328,12 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
     local start_s=$SECONDS
     local deadline=$((SECONDS + timeout))
     local head_seen=0
-    local settle_deadline=0
+    local settle_deadline=0 last_wait_sig="" last_wait_log_s=-300
     if [ -n "$head" ]; then
         settle_deadline=$((start_s + PUSH_SETTLE_SECONDS))
     fi
     while :; do
-        local j ev act failed mss mergeable pending head_matches push_lag
+        local j ev act failed mss mergeable pending checks_done rlen head_matches push_lag
         if ! j=$(ghw pr view "$n" --json state,mergeStateStatus,mergeable,autoMergeRequest,statusCheckRollup,headRefOid,labels 2>>"$LOG_FILE"); then
             log "PR $n: gh pr view failed (transient network error?); retrying in 15s"
             sleep 15
@@ -2335,6 +2348,8 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         mss=$(jq -r .mss <<<"$ev")
         mergeable=$(jq -r .mergeable <<<"$ev")
         pending=$(jq -r .pending <<<"$ev")
+        checks_done=$(jq -r '.checks_done // 0' <<<"$ev")
+        rlen=$(jq -r '.rollup_len // 0' <<<"$ev")
         failed=$(jq -r .failed <<<"$ev")
         head_matches=$(jq -r .head_matches <<<"$ev")
         if [ -n "$head" ] && [ "$head_matches" = "true" ]; then
@@ -2376,9 +2391,21 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         if [ "$s" -gt 30 ]; then s=30; fi
         # Poll quickly while waiting for GitHub to pick up a just-pushed head
         if [ "$push_lag" = "1" ] && [ "$s" -gt 5 ]; then s=5; fi
-        local state
+        local state chk_str checked_at wait_sig
         state=$(jq -r .state <<<"$j")
-        log "PR $n: waiting for merge (state=$state mergeStateStatus=$mss, $((deadline - SECONDS))s left)"
+        if [ "${rlen:-0}" -gt 0 ]; then
+            chk_str="${checks_done}/${rlen} checks"
+        else
+            chk_str="waiting for checks"
+        fi
+        checked_at=$(date +%H:%M:%S)
+        set_bot_action --keep-ts "waiting on PR #$n ($chk_str · checked $checked_at)"
+        wait_sig="$state|$mss|$checks_done/$rlen"
+        if [ "$wait_sig" != "$last_wait_sig" ] || [ $((SECONDS - last_wait_log_s)) -ge 300 ]; then
+            log "PR $n: waiting for merge (state=$state mss=$mss $chk_str, $(tui_fmt_dur $((deadline - SECONDS))) left)"
+            last_wait_sig=$wait_sig
+            last_wait_log_s=$SECONDS
+        fi
         sleep "$s"
     done
 }
@@ -3912,6 +3939,16 @@ FAKENH
     NOTIFY=$saved_notify
     unset MERGE_BOT_NOTIFY_CMD
     rm -f "$nh_out" "$nh_cmd"
+    # set_bot_action --keep-ts: preserves original epoch while updating text
+    local sba_dir="$tdir/sba" saved_sd_sba=$STATE_DIR
+    mkdir -p "$sba_dir"
+    STATE_DIR="$sba_dir"
+    printf '1700000000\tinitial action\n' >"$sba_dir/current-action"
+    set_bot_action --keep-ts "waiting on PR #42 (3/5 checks · checked 12:34:56)"
+    check "set_bot_action --keep-ts preserves start timestamp" \
+        $'1700000000\twaiting on PR #42 (3/5 checks · checked 12:34:56)' "$(cat "$sba_dir/current-action")"
+    STATE_DIR=$saved_sd_sba
+    rm -rf "$sba_dir"
     unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
     if [ "$fails" -gt 0 ]; then
