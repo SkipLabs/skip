@@ -133,7 +133,10 @@ apt_pkgs=()
 if [ "$want_skiplang" = true ]; then
     # gzip and tar ship in the ubuntu base with fixable CVEs; listing them here
     # upgrades them to the patched Noble security versions in the same dpkg pass.
-    apt_pkgs+=(automake "clang-$LLVM_VERSION" file gawk git gzip "lld-$LLVM_VERSION" "llvm-$LLVM_VERSION" "llvm-$LLVM_VERSION-dev" make openssh-client tar)
+    # llvm-$LLVM_VERSION already provides llc, opt, llvm-ar, llvm-link, and
+    # llvm-config; llvm-$LLVM_VERSION-dev (~440 MB of C++ headers/static libs)
+    # is unused by Skiplang, skipruntime, SKDB, and skjs.
+    apt_pkgs+=(automake "clang-$LLVM_VERSION" file gawk git gzip "lld-$LLVM_VERSION" "llvm-$LLVM_VERSION" make openssh-client tar)
 fi
 if [ "$want_skipruntime" = true ]; then
     apt_pkgs+=(nodejs jq)
@@ -143,7 +146,9 @@ if [ "$want_ci_tools" = true ]; then
     # against a current Go toolchain (Ubuntu's lag, carrying Go stdlib/x-crypto
     # CVEs), and they install only the client. CI talks to a remote daemon via
     # setup_remote_docker, so dockerd/containerd/runc are never used.
-    apt_pkgs+=("clang-format-$LLVM_VERSION" docker-ce-cli docker-buildx-plugin parallel pip shellcheck)
+    # python3-yaml is used by Buildkite pipeline tests in SkipLabs/skip and
+    # downstream SkipLabs/skjs (previously pulled in accidentally via llvm-dev).
+    apt_pkgs+=("clang-format-$LLVM_VERSION" docker-ce-cli docker-buildx-plugin parallel pip python3-yaml shellcheck)
 fi
 if [ "$want_dev_tools" = true ]; then
     apt_pkgs+=(rsync)

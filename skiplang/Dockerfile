@@ -31,7 +31,6 @@ RUN --mount=type=bind,source=./bin/llvm-snapshot.gpg.key,target=/tmp/llvm-snapsh
     apt-get install --quiet --yes --no-install-recommends \
         clang-${LLVM_VERSION} \
         llvm-${LLVM_VERSION} \
-        llvm-${LLVM_VERSION}-dev \
         lld-${LLVM_VERSION} && \
     update-alternatives \
       --install /usr/bin/clang clang /usr/bin/clang-${LLVM_VERSION} 101 \
