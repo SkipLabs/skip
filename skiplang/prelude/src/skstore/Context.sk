@@ -2523,12 +2523,7 @@ mutable class Context private {
     | None() ->
       this.unsafeMaybeGetEagerDir(targetDirName) match {
       | Some(dir) if (dir.input) ->
-        (isReset, keys) = dir.inputChangesAfter(since);
-        if (isReset && !includeAllOnReset) {
-          (true, SortedSet[])
-        } else {
-          (isReset, keys)
-        }
+        dir.inputChangesAfter(since, includeAllOnReset)
       | Some(dir) if (includeAllOnReset) -> (true, dir.getAllKeysWithValues())
       | _ -> (true, SortedSet[])
       }

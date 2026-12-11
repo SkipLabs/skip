@@ -991,6 +991,71 @@ fun testFeedJournalAndDirtyFeedKeys(): void {
   !dNear = dNear.add(SKStore.IID(9), 10).fromSome();
   T.expectEq(10, dNear.toSortedDistinctArray().size());
   T.expectTrue(dNear.add(SKStore.IID(10), 10).isNone());
+
+  // 3. DirtyFeedKeys anti-thrashing: when `deduped` holds 70% of `limit` and
+  //    `pending` accumulates 29% more distinct keys (consuming >= half of
+  //    remaining capacity), compaction must merge into `deduped` rather than
+  //    rebuilding a 29%-sized `pending` list with only 1 free slot left.
+  dThrash = SKStore.DirtyFeedKeys::empty();
+  for (k in Range(0, 70)) {
+    !dThrash = dThrash.add(SKStore.IID(k), 100).fromSome()
+  };
+  for (_ in Range(0, 31)) {
+    !dThrash = dThrash.add(SKStore.IID(0), 100).fromSome()
+  };
+  T.expectEq(70, dThrash.deduped.size());
+  T.expectEq(0, dThrash.pendingCount);
+  for (k in Range(70, 99)) {
+    !dThrash = dThrash.add(SKStore.IID(k), 100).fromSome()
+  };
+  // Push past the 100-item pending threshold with a duplicate from `pending`.
+  !dThrash = dThrash.add(SKStore.IID(70), 100).fromSome();
+  !dThrash = dThrash.add(SKStore.IID(70), 100).fromSome();
+  T.expectEq(99, dThrash.deduped.size());
+  T.expectEq(0, dThrash.pendingCount);
+  // Adding a 100th key fills pending to capacity; re-adding a key already in
+  // `deduped` is already a zero-alloc no-op (`phys_eq`), and re-adding the
+  // pending key compacts `deduped` to 100.
+  !dThrash = dThrash.add(SKStore.IID(99), 100).fromSome();
+  dThrashZeroAlloc = dThrash.add(SKStore.IID(70), 100).fromSome();
+  T.expectTrue(Runtime.phys_eq(dThrashZeroAlloc, dThrash));
+  !dThrash = dThrash.add(SKStore.IID(99), 100).fromSome();
+  T.expectEq(100, dThrash.deduped.size());
+  dThrashAgain = dThrash.add(SKStore.IID(70), 100).fromSome();
+  T.expectTrue(Runtime.phys_eq(dThrashAgain, dThrash));
+  T.expectTrue(dThrash.add(SKStore.IID(100), 100).isNone());
+
+  // 4. Input dir reset via `inputChangesAfter` respects `includeAllOnReset`
+  //    without materializing keys when `includeAllOnReset == false`.
+  ctxInReset = SKStore.Context::mcreate{};
+  inDir = ctxInReset.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/in_reset_opt/"),
+    Array[],
+  );
+  inDir.writeArray(ctxInReset, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  ctxInReset.update();
+  tBeforePurge = ctxInReset.getTick();
+  inDir.writeArray(ctxInReset, SKStore.IID(2), Array[SKStore.IntFile(20)]);
+  inDir.writeArray(ctxInReset, SKStore.IID(1), Array[]);
+  ctxInReset.update();
+  tPurge = ctxInReset.getTick();
+  ctxInReset.setDir(ctxInReset.unsafeGetEagerDir(inDir.dirName).purge(tPurge));
+  (rFalse, kFalse) = ctxInReset.feedChangesAfter(
+    inDir.dirName,
+    tBeforePurge,
+    false,
+  );
+  T.expectTrue(rFalse);
+  T.expectEq(Array<SKStore.Key>[], kFalse.collect(Array));
+  (rTrue, kTrue) = ctxInReset.feedChangesAfter(
+    inDir.dirName,
+    tBeforePurge,
+    true,
+  );
+  T.expectTrue(rTrue);
+  T.expectEq(Array<SKStore.Key>[SKStore.IID(2)], kTrue.collect(Array));
 }
 
 module end;

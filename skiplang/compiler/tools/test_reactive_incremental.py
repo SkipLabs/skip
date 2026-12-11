@@ -1513,6 +1513,9 @@ class ReactiveIncrementalTests(unittest.TestCase):
                 res_follow.stderr, "##BREAKDOWN_HEAP##"
             )
             # No fruitless full-heap re-compaction burst on small edits.
+            # Normal refcount segment reclamation can punch a handful of 64 KiB
+            # segments (~5 segments = 307 KiB), still ~200x below a ~237 MiB
+            # full-heap compaction.
             self.assertLessEqual(
                 follow_heap["punched"],
                 prev_punched + 16 * 65536,

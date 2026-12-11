@@ -145,7 +145,11 @@ class DirtyFeedKeys{
       )
     };
     trulyNew = trulyNewVec.toArray();
-    if (totalUnique == limit || trulyNew.size() * 2 >= this.deduped.size()) {
+    if (
+      totalUnique == limit ||
+      trulyNew.size() * 2 >= this.deduped.size() ||
+      trulyNew.size() * 2 >= limit - this.deduped.size()
+    ) {
       merged = mergeSortedDistinctKeys(this.deduped, trulyNew);
       Some(
         DirtyFeedKeys{deduped => merged, pending => List[], pendingCount => 0},

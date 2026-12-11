@@ -1308,14 +1308,20 @@ base class EagerDir protected {
   // and tombstones) for cross-context synchronization (`import` / SKDB
   // `importNext`). Derived directories strip ticks and tombstones and must be
   // observed via `FeedDir`.
-  fun inputChangesAfter(tick: Tick): (Bool, SortedSet<Key>) {
+  fun inputChangesAfter(
+    tick: Tick,
+    includeAllOnReset: Bool = true,
+  ): (Bool, SortedSet<Key>) {
     invariant(
       this.input,
       "inputChangesAfter is only valid on input directories; use FeedDir for derived directories",
     );
     this.tombLimit match {
     | Some(limit) if (tick.value <= limit.value) ->
-      return (true, this.getAllKeysWithValues())
+      return (
+        true,
+        if (includeAllOnReset) this.getAllKeysWithValues() else SortedSet[],
+      )
     | _ -> void
     };
     (
