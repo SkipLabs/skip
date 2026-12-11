@@ -614,7 +614,8 @@ mutable class Popen(
     }
   }
 
-  static fun spawn{
+  @allow_tracked_call
+  untracked static fun spawn{
     args: Array<String>,
     env: Map<String, String> = Map[],
     clear_env: Bool = false,
@@ -818,7 +819,8 @@ fun spawnp(
   Success(mutable Process(pid))
 }
 
-fun spawnpEx(
+@allow_tracked_call
+untracked fun spawnpEx(
   argv: Array<String>,
   env: Array<String>,
   file_actions: readonly SpawnFileActions,

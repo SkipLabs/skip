@@ -27,17 +27,20 @@ private untracked native fun rawLeaveCbreak(fd: Int): Int;
 @no_alloc
 private untracked native fun rawSetCanonicalEcho(fd: Int, enabled: Int): Int;
 
-fun colorEnabled(): Bool {
+@allow_tracked_call
+untracked fun colorEnabled(): Bool {
   IO.stdout().isatty() && Environ.varOpt("NO_COLOR").default("") == ""
 }
 
-fun isInteractive(): Bool {
+@allow_tracked_call
+untracked fun isInteractive(): Bool {
   IO.stdin().isatty() && IO.stdout().isatty() && colorEnabled()
 }
 
 // Query current terminal dimensions via TIOCGWINSZ, falling back to
 // COLUMNS/LINES env vars and finally 80x24, clamped to >= (minCols, minRows).
-fun size{fd: Int = 1, minCols: Int = 40, minRows: Int = 10}: Size {
+@allow_tracked_call
+untracked fun size{fd: Int = 1, minCols: Int = 40, minRows: Int = 10}: Size {
   packed = rawWinsize(fd);
   if (packed > 0) {
     cols = packed.and(0xFFFFFFFF);
@@ -57,7 +60,11 @@ mutable class Screen(
   private stdoutFd: Int = 1,
   private mutable active: Bool = false,
 ) {
-  static fun enter{stdinFd: Int = 0, stdoutFd: Int = 1}: mutable Screen {
+  @allow_tracked_call
+  untracked static fun enter{
+    stdinFd: Int = 0,
+    stdoutFd: Int = 1,
+  }: mutable Screen {
     screen = mutable Screen(stdinFd, stdoutFd, false);
     screen.activate();
     screen
@@ -75,7 +82,11 @@ mutable class Screen(
     this.!active = true;
   }
 
-  readonly fun currentSize{minCols: Int = 40, minRows: Int = 10}: Size {
+  @allow_tracked_call
+  untracked readonly fun currentSize{
+    minCols: Int = 40,
+    minRows: Int = 10,
+  }: Size {
     size{fd => this.stdoutFd, minCols, minRows}
   }
 
@@ -110,7 +121,8 @@ mutable class Screen(
   }
 }
 
-fun withScreen<T>(f: (mutable Screen) -> T): T {
+@allow_tracked_call
+untracked fun withScreen<T>(f: (mutable Screen) -> T): T {
   screen = Screen::enter{};
   try {
     res = f(screen);
