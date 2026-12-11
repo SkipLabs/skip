@@ -3,6 +3,7 @@
 #endif
 
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -178,12 +179,187 @@ void SKIP_posix_dup2(int64_t oldfd, int64_t newfd) {
   }
 }
 
+int64_t SKIP_posix_getpid(void) {
+  return (int64_t)getpid();
+}
+
 void SKIP_posix_kill(int64_t pid, int64_t sig) {
   int rv = kill((int)pid, (int)sig);
   if (rv != 0) {
     perror("kill");
     exit(EXIT_FAILURE);
   }
+}
+
+int64_t SKIP_posix_try_kill(int64_t pid, int64_t sig) {
+  int rv = kill((pid_t)pid, (int)sig);
+  if (rv != 0) {
+    return (int64_t)(-errno);
+  }
+  return 0;
+}
+
+int64_t SKIP_posix_process_exists(int64_t pid) {
+  if (pid <= 0) {
+    return 0;
+  }
+  if (kill((pid_t)pid, 0) == 0) {
+    return 1;
+  }
+  return (errno == EPERM) ? 1 : 0;
+}
+
+// Map Posix.Signal.code() (BSD-style portable numbering in Posix.sk) to the
+// host OS signal number from <signal.h>. Returns -1 when a signal does not
+// exist on this OS (e.g. SIGEMT/SIGINFO on Linux).
+int64_t SKIP_posix_signal_os_code(int64_t portable_code) {
+  switch (portable_code) {
+    case 1:
+      return SIGHUP;
+    case 2:
+      return SIGINT;
+    case 3:
+      return SIGQUIT;
+    case 4:
+      return SIGILL;
+    case 5:
+      return SIGTRAP;
+    case 6:
+      return SIGABRT;
+    case 7:
+#ifdef SIGEMT
+      return SIGEMT;
+#else
+      return -1;
+#endif
+    case 8:
+      return SIGFPE;
+    case 9:
+      return SIGKILL;
+    case 10:
+      return SIGBUS;
+    case 11:
+      return SIGSEGV;
+    case 12:
+      return SIGSYS;
+    case 13:
+      return SIGPIPE;
+    case 14:
+      return SIGALRM;
+    case 15:
+      return SIGTERM;
+    case 16:
+      return SIGURG;
+    case 17:
+      return SIGSTOP;
+    case 18:
+      return SIGTSTP;
+    case 19:
+      return SIGCONT;
+    case 20:
+      return SIGCHLD;
+    case 21:
+      return SIGTTIN;
+    case 22:
+      return SIGTTOU;
+    case 23:
+      return SIGIO;
+    case 24:
+      return SIGXCPU;
+    case 25:
+      return SIGXFSZ;
+    case 26:
+      return SIGVTALRM;
+    case 27:
+      return SIGPROF;
+    case 28:
+      return SIGWINCH;
+    case 29:
+#ifdef SIGINFO
+      return SIGINFO;
+#else
+      return -1;
+#endif
+    case 30:
+      return SIGUSR1;
+    case 31:
+      return SIGUSR2;
+    default:
+      return -1;
+  }
+}
+
+#define SKIP_MAX_SIGNAL_SLOTS 64
+static volatile sig_atomic_t skip_signal_flags[SKIP_MAX_SIGNAL_SLOTS];
+
+static void skip_signal_flag_handler(int sig) {
+  if (sig > 0 && sig < SKIP_MAX_SIGNAL_SLOTS) {
+    __atomic_store_n(&skip_signal_flags[sig], 1, __ATOMIC_RELEASE);
+  }
+}
+
+int64_t SKIP_posix_signal_watch(int64_t os_sig) {
+  if (os_sig <= 0 || os_sig >= SKIP_MAX_SIGNAL_SLOTS) {
+    return (int64_t)(-EINVAL);
+  }
+  __atomic_store_n(&skip_signal_flags[os_sig], 0, __ATOMIC_RELAXED);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = skip_signal_flag_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;  // Do not set SA_RESTART so poll()/read() wake promptly.
+  if (sigaction((int)os_sig, &sa, NULL) != 0) {
+    return (int64_t)(-errno);
+  }
+  return 0;
+}
+
+int64_t SKIP_posix_signal_unwatch(int64_t os_sig) {
+  if (os_sig <= 0 || os_sig >= SKIP_MAX_SIGNAL_SLOTS) {
+    return (int64_t)(-EINVAL);
+  }
+  __atomic_store_n(&skip_signal_flags[os_sig], 0, __ATOMIC_RELAXED);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = SIG_DFL;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction((int)os_sig, &sa, NULL) != 0) {
+    return (int64_t)(-errno);
+  }
+  return 0;
+}
+
+int64_t SKIP_posix_signal_ignore(int64_t os_sig) {
+  if (os_sig <= 0 || os_sig >= SKIP_MAX_SIGNAL_SLOTS) {
+    return (int64_t)(-EINVAL);
+  }
+  __atomic_store_n(&skip_signal_flags[os_sig], 0, __ATOMIC_RELAXED);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = SIG_IGN;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction((int)os_sig, &sa, NULL) != 0) {
+    return (int64_t)(-errno);
+  }
+  return 0;
+}
+
+int64_t SKIP_posix_signal_take(int64_t os_sig) {
+  if (os_sig <= 0 || os_sig >= SKIP_MAX_SIGNAL_SLOTS) {
+    return 0;
+  }
+  return __atomic_exchange_n(&skip_signal_flags[os_sig], 0, __ATOMIC_ACQ_REL) !=
+                 0
+             ? 1
+             : 0;
+}
+
+int64_t SKIP_posix_signal_peek(int64_t os_sig) {
+  if (os_sig <= 0 || os_sig >= SKIP_MAX_SIGNAL_SLOTS) {
+    return 0;
+  }
+  return __atomic_load_n(&skip_signal_flags[os_sig], __ATOMIC_ACQUIRE) != 0 ? 1
+                                                                            : 0;
 }
 
 int64_t SKIP_posix_waitpid(int64_t pid, bool nohang) {
@@ -239,6 +415,32 @@ int64_t SKIP_posix_poll(char* pollfds) {
         perror("poll");
         exit(EXIT_FAILURE);
       }
+    }
+    return (int64_t)rv;
+  }
+}
+
+int64_t SKIP_posix_poll_timeout(char* pollfds, int64_t timeout_ms) {
+  unsigned int nfds = skip_array_len(pollfds);
+  int timeout = -1;
+  if (timeout_ms >= 0) {
+    timeout = (timeout_ms > (int64_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
+  }
+
+  for (;;) {
+    int rv = poll((struct pollfd*)pollfds, nfds, timeout);
+    if (rv == -1) {
+      if (errno == EINTR) {
+        // Finite polls return 0 immediately on EINTR so event loops can inspect
+        // signal flags (e.g. SIGWINCH / SIGINT); infinite polls retry like
+        // SKIP_posix_poll.
+        if (timeout >= 0) {
+          return 0;
+        }
+        continue;
+      }
+      perror("poll");
+      exit(EXIT_FAILURE);
     }
     return (int64_t)rv;
   }
