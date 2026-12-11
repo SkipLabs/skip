@@ -1,6 +1,7 @@
 """Bootstrap promotion must preserve paired LLVM modules and old bootstraps."""
 
 import gzip
+import os
 from pathlib import Path
 import re
 import shutil
@@ -384,6 +385,123 @@ class BootstrapModuleTests(unittest.TestCase):
         )
         (objs / "vtables.ll").write_text("; vtables changed\n")
         self.assertNotEqual(run_check().returncode, 0)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class BootstrapCheckChangedTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="skip-bootstrap-chg-")
+        self.addCleanup(temporary.cleanup)
+        self.repo = Path(temporary.name) / "repo"
+        self.repo.mkdir()
+        self.bootstrap = self.repo / "skiplang/compiler/bootstrap"
+        self.bootstrap.mkdir(parents=True)
+        self.script = (
+            Path(__file__).resolve().parents[3] / "bin" / "bump_bootstrap.sh"
+        )
+        self._git(self.repo, "init")
+        self._git(self.repo, "config", "user.name", "Test")
+        self._git(self.repo, "config", "user.email", "test@example.com")
+        self._git(self.bootstrap, "init")
+        self._git(self.bootstrap, "config", "user.name", "Test")
+        self._git(self.bootstrap, "config", "user.email", "test@example.com")
+        self.base_commit = self._commit_repo(
+            {
+                "README.md": "init\n",
+                "skiplang/compiler/src/main.sk": "fun main(): void { void }\n",
+                "skiplang/compiler/Makefile": "all:\n",
+                "skiplang/skargo/src/main.sk": "fun main(): void { void }\n",
+                "skiplang/prelude/src/Runtime.sk": "module Runtime;\n",
+                "skiplang/prelude/runtime/gc_heap.c": "int gc = 0;\n",
+                "skiplang/prelude/runtime/tests/t.c": "int t = 0;\n",
+                "skiplang/toml/src/toml.sk": "module TOML;\n",
+                "bin/apt-install.sh": "#!/bin/sh\n",
+            },
+            "Initial commit",
+        )
+        self._commit_bootstrap(f"Update to {self.base_commit}")
+
+    def _git(self, cwd, *args):
+        res = subprocess.run(
+            [
+                "git",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.fsync=none",
+                *args,
+            ],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    def _commit_repo(self, files, message):
+        for rel, content in files.items():
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+            self._git(self.repo, "add", rel)
+        self._git(self.repo, "commit", "-m", message)
+        return self._git(self.repo, "rev-parse", "--short", "HEAD")
+
+    def _commit_bootstrap(self, message):
+        (self.bootstrap / "skc_out64.ll.gz").write_bytes(message.encode())
+        self._git(self.bootstrap, "add", "skc_out64.ll.gz")
+        self._git(self.bootstrap, "commit", "-m", message)
+
+    def _run_check(self):
+        env = os.environ.copy()
+        env["BUMP_BOOTSTRAP_REPO_ROOT"] = str(self.repo)
+        res = subprocess.run(
+            ["bash", str(self.script), "--phase", "check-changed"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout.strip()
+
+    def test_unchanged_at_exact_pinned_commit(self):
+        self.assertEqual(self._run_check(), "changed=false")
+
+    def test_unchanged_for_non_bootstrap_paths(self):
+        self._commit_repo(
+            {
+                "README.md": "updated\n",
+                "www/index.ts": "export {};\n",
+                "skiplang/compiler/tests/Foo.sk": "fun main(): void { void }\n",
+                "skiplang/compiler/src/README.md": "# notes\n",
+                "skiplang/prelude/runtime/tests/t.c": "int t = 1;\n",
+            },
+            "Unrelated changes",
+        )
+        self.assertEqual(self._run_check(), "changed=false")
+
+    def test_changed_for_compiler_skargo_prelude_and_deps(self):
+        for path in (
+            "skiplang/compiler/src/main.sk",
+            "skiplang/compiler/Makefile",
+            "skiplang/skargo/src/main.sk",
+            "skiplang/prelude/src/Runtime.sk",
+            "skiplang/prelude/runtime/gc_heap.c",
+            "skiplang/toml/src/toml.sk",
+            "bin/apt-install.sh",
+        ):
+            with self.subTest(path=path):
+                head = self._commit_repo({path: f"// {path}\n"}, f"Edit {path}")
+                self.assertEqual(self._run_check(), "changed=true")
+                self._commit_bootstrap(f"Update to {head}")
+                self.assertEqual(self._run_check(), "changed=false")
+
+    def test_unparseable_or_unknown_commit_defaults_to_changed(self):
+        self._commit_bootstrap("Manual bootstrap snapshot")
+        self.assertEqual(self._run_check(), "changed=true")
+
+        self._commit_bootstrap("Update to deadbeef0")
+        self.assertEqual(self._run_check(), "changed=true")
 
 
 if __name__ == "__main__":

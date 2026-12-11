@@ -2,9 +2,9 @@ name: bump-bootstrap
 
 # Rebuild the skiplang bootstrap compiler from the current main, verify it, push
 # the new IR to SkipLabs/skiplang-bootstrap, and open a PR bumping the submodule
-# pointer here. Manual only: whether to bump is a judgement call (the prelude
-# needs a language feature the current bootstrap lacks), so a human triggers it;
-# the automation just removes the toil and guarantees the verification runs.
+# pointer here. Runs nightly at 04:00 UTC and on manual dispatch, and stops
+# early whenever no bootstrap inputs (or promoted IR) have changed since the
+# pinned bootstrap.
 #
 # Pipeline:
 #   preflight -> (promote-skc || promote-aux) -> build-stage0
@@ -13,9 +13,12 @@ name: bump-bootstrap
 # The bump is only ever published if the rebuilt compiler passes, on a clean
 # stage0 built from the promoted IR, the self-hosting fixpoint check, the
 # skfmt build, and the full compiler test suite (see bin/bump_bootstrap.sh).
-# Merging the resulting PR -- the step that actually changes what everyone
-# builds from -- stays a human decision.
+# Auto-merge is enabled on the resulting PR so it lands once required CI checks
+# pass.
 on:
+  schedule:
+    # Every night at 04:00 UTC.
+    - cron: '0 4 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -47,19 +50,63 @@ jobs:
     # repo/org secret (a repo secret is not gated by the environment).
     environment: bootstrap-publish
     runs-on: ubuntu-24.04
+    outputs:
+      should_run: ${{ steps.changes.outputs.changed == 'true' && steps.existing_pr.outputs.exists != 'true' }}
     steps:
+      - name: Require repository admin for manual dispatch
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
+        run: |
+          actor="${GITHUB_TRIGGERING_ACTOR:-$GITHUB_ACTOR}"
+          perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$actor/permission" --jq '.permission')
+          if [[ "$perm" != "admin" ]]; then
+            echo "ERROR: manual bump-bootstrap dispatch requires admin permission on $GITHUB_REPOSITORY (@$actor has '$perm')" >&2
+            exit 1
+          fi
+          echo "OK: @$actor has admin permission on $GITHUB_REPOSITORY"
       - uses: actions/checkout@v5
         with:
+          # Full history on the main repo (~6s) so check-changed can diff
+          # against the source commit recorded in the pinned bootstrap submodule.
           submodules: false
-          fetch-depth: 1
+          fetch-depth: 0
+      - name: Initialise bootstrap submodule (shallow)
+        shell: bash
+        run: |
+          git -c protocol.version=2 submodule update --init --depth 1 \
+            skiplang/compiler/bootstrap
+      - name: Check whether bootstrap inputs changed
+        id: changes
+        shell: bash
+        run: ./bin/bump_bootstrap.sh --phase check-changed >> "$GITHUB_OUTPUT"
       - name: Check the token can push before building
+        if: steps.changes.outputs.changed == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
         run: ./bin/check_bootstrap_token.sh
+      - name: Check for an existing open bump PR
+        id: existing_pr
+        if: steps.changes.outputs.changed == 'true' && !inputs.dry_run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
+        run: |
+          commit=$(git rev-parse --short HEAD)
+          branch="bump-bootstrap-$commit"
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" --json url --jq '.[0].url // empty')
+          if [[ -n "$pr" ]]; then
+            echo "==> Open bootstrap bump PR already exists for $commit: $pr; skipping" >&2
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
   promote-skc:
     needs: preflight
+    if: ${{ needs.preflight.outputs.should_run == 'true' }}
     runs-on: ubuntu-24.04
     # Reuse the toolchain and prebuilt stage0 in skiplabs/skiplang:latest when
     # its version matches the pinned bootstrap commit (falls back to building
@@ -98,6 +145,7 @@ jobs:
 
   promote-aux:
     needs: preflight
+    if: ${{ needs.preflight.outputs.should_run == 'true' }}
     runs-on: ubuntu-24.04
     container: skiplabs/skiplang:latest
     steps:
@@ -129,6 +177,8 @@ jobs:
   build-stage0:
     needs: [promote-skc, promote-aux]
     runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -152,7 +202,19 @@ jobs:
         with:
           name: bootstrap-ir-aux
           path: skiplang/compiler/bootstrap
+      - name: Check whether promoted bootstrap IR changed
+        id: diff
+        shell: bash
+        run: |
+          if [[ -z "$(git -C skiplang/compiler/bootstrap status --porcelain)" ]]; then
+            echo "==> Promoted bootstrap IR is identical to pinned bootstrap; skipping verification and publish" >&2
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git -C skiplang/compiler/bootstrap status --short >&2
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Install the skiplang build toolchain
+        if: steps.diff.outputs.changed == 'true'
         shell: bash
         run: |
           # The GitHub runner image ships clang with its own update-alternatives
@@ -168,9 +230,11 @@ jobs:
           done
           sudo ./bin/apt-install.sh skiplang-build-deps
       - name: Build new stage0 cleanly from promoted bootstrap IR
+        if: steps.diff.outputs.changed == 'true'
         shell: bash
         run: ./bin/bump_bootstrap.sh --phase stage0
       - name: Package new stage0 toolchain for parallel verification
+        if: steps.diff.outputs.changed == 'true'
         shell: bash
         run: |
           if [[ ! -f skiplang/compiler/build/skc_out64.ll ]]; then
@@ -188,6 +252,7 @@ jobs:
             skiplang/prelude/build/libbacktrace.a \
             "${promoted[@]}"
       - name: Upload new stage0 toolchain
+        if: steps.diff.outputs.changed == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: stage0-toolchain
@@ -198,6 +263,7 @@ jobs:
 
   verify-fixpoint:
     needs: build-stage0
+    if: ${{ needs.build-stage0.outputs.changed == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -240,6 +306,7 @@ jobs:
 
   verify-tests:
     needs: build-stage0
+    if: ${{ needs.build-stage0.outputs.changed == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -275,6 +342,7 @@ jobs:
 
   verify-skfmt:
     needs: build-stage0
+    if: ${{ needs.build-stage0.outputs.changed == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -315,7 +383,7 @@ jobs:
 
   publish:
     needs: [build-stage0, verify-fixpoint, verify-tests, verify-skfmt]
-    if: ${{ success() && !inputs.dry_run }}
+    if: ${{ success() && !inputs.dry_run && needs.build-stage0.outputs.changed == 'true' }}
     environment: bootstrap-publish
     runs-on: ubuntu-24.04
     steps:
@@ -357,6 +425,11 @@ jobs:
           # this does not depend on how checkout wires submodule credentials.
           url="https://x-access-token:${TOKEN}@github.com/SkipLabs/skiplang-bootstrap.git"
           cd skiplang/compiler/bootstrap
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "==> Promoted bootstrap IR matches pinned bootstrap; nothing to publish" >&2
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           # Reparent the promoted IR onto the CURRENT remote main tip so the push
@@ -370,11 +443,19 @@ jobs:
           git fetch --depth 1 "$url" main
           git reset --soft FETCH_HEAD
           git add -A
-          git commit -m "Update to $commit"
-          git push "$url" HEAD:main
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          if git diff --cached --quiet; then
+            echo "==> Remote skiplang-bootstrap main already matches promoted IR ($(git rev-parse --short HEAD)); reusing it" >&2
+          else
+            git commit -m "Update to $commit"
+            git push "$url" HEAD:main
+          fi
+          {
+            echo "changed=true"
+            echo "sha=$(git rev-parse HEAD)"
+            echo "short=$(git rev-parse --short HEAD)"
+          } >> "$GITHUB_OUTPUT"
       - name: Open the submodule-bump PR
+        if: steps.push.outputs.changed == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.BOOTSTRAP_BUMP_TOKEN }}
@@ -383,6 +464,8 @@ jobs:
             `skiplang/compiler/bootstrap` submodule to
             `SkipLabs/skiplang-bootstrap@${{ steps.push.outputs.short }}`.
 
+            Triggered by ${{ github.event_name == 'schedule' && 'the nightly schedule' || format('@{0} (manual dispatch)', github.triggering_actor) }}.
+
             Produced by the `bump-bootstrap` workflow, which published the new IR
             only after it passed, on a clean rebuild from that IR:
 
@@ -390,7 +473,7 @@ jobs:
             - a clean **skfmt** build, and
             - the **full compiler test suite**.
 
-            Merging is the human gate: CI re-runs all checks against this pointer before it lands.
+            Auto-merge is enabled on this PR: CI re-runs all required checks against this pointer before it lands.
         run: |
           commit=$(git rev-parse --short HEAD)
           branch="bump-bootstrap-$commit"
@@ -398,12 +481,18 @@ jobs:
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           # The submodule's HEAD advanced when its IR was committed above; record
           # the moved pointer.
-          git switch -c "$branch"
           git add skiplang/compiler/bootstrap
+          if git diff --cached --quiet; then
+            echo "==> Submodule pointer already up to date; skipping PR creation" >&2
+            exit 0
+          fi
+          git switch -c "$branch"
           git commit -m "Update bootstrap compiler to $commit"
           git push origin "$branch"
-          gh pr create \
+          pr_url=$(gh pr create \
             --base main \
             --head "$branch" \
             --title "Update bootstrap compiler to $commit" \
-            --body "$PR_BODY"
+            --body "$PR_BODY")
+          echo "$pr_url"
+          gh pr merge "$pr_url" --auto --merge
