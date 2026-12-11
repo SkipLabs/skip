@@ -1193,6 +1193,160 @@ static void test_anonymous_compaction(void) {
   assert(SKIP_palloc_compact_if_needed(0.5) == 0);
 }
 
+static void assert_active_matches_buckets(const sk_partial_lists_t* partial,
+                                          slot_t slot) {
+  sk_seg_t* expected = NULL;
+  for (int b = SK_PARTIAL_BUCKETS - 1; b >= 0; b--) {
+    if (partial->buckets[slot][b] != NULL) {
+      expected = partial->buckets[slot][b];
+      break;
+    }
+  }
+  assert(partial->active[slot] == expected);
+}
+
+static void test_partial_active_and_bucket_thresholds(void) {
+  sk_create_mapping(NULL, 64 * 1024 * 1024);
+
+  // Exercise both the smallest small-segment capacity (`cap == 3` at 16 KiB)
+  // and a medium slot (`cap == 511` at 128 B) across every single alloc/free
+  // transition to verify `active[slot]`, `in_partial`, `lo_thresh`, and
+  // `hi_thresh` stay exact at every bucket boundary.
+  const size_t sizes[2] = {16384, 128};
+  for (size_t si = 0; si < 2; si++) {
+    size_t sz = sizes[si];
+    slot_t slot = sk_slot_of_size(sz);
+    size_t chunk_sz = sk_size_of_slot(slot);
+    size_t cap = (SK_SEG_SIZE - SK_SEG_HDR_SIZE) / chunk_sz;
+    void** ptrs = (void**)malloc(2 * cap * sizeof(void*));
+    assert(ptrs != NULL);
+
+    assert(ginfo->pool.partial.active[slot] == NULL);
+    for (size_t i = 0; i < 2 * cap; i++) {
+      ptrs[i] = sk_palloc(sz);
+      sk_seg_t* seg = (sk_seg_t*)((uintptr_t)ptrs[i] & ~SK_SEG_MASK);
+      assert_active_matches_buckets(&ginfo->pool.partial, slot);
+      if (seg->live_count < seg->cap) {
+        unsigned b = sk_seg_bucket(seg->live_count, seg->cap);
+        assert(seg->in_partial == b + 1);
+        assert(seg->live_count >= seg->lo_thresh);
+        assert(seg->live_count < seg->hi_thresh);
+      } else {
+        assert(seg->in_partial == 0);
+        assert(seg->lo_thresh == seg->cap);
+        assert(seg->hi_thresh == seg->cap);
+      }
+    }
+    assert(ginfo->pool.partial.active[slot] == NULL);
+
+    // Free segment 0 completely while leaving segment 1 half-full, then free
+    // segment 1 completely; check `active[slot]` on every step.
+    for (size_t i = 0; i < cap; i++) {
+      sk_pfree_size(ptrs[i], sz);
+      assert_active_matches_buckets(&ginfo->pool.partial, slot);
+      if (i + 1 < cap) {
+        sk_seg_t* seg = (sk_seg_t*)((uintptr_t)ptrs[i] & ~SK_SEG_MASK);
+        unsigned b = sk_seg_bucket(seg->live_count, seg->cap);
+        assert(seg->in_partial == b + 1);
+        assert(seg->live_count >= seg->lo_thresh);
+        assert(seg->live_count < seg->hi_thresh);
+      }
+    }
+    assert(ginfo->pool.partial.active[slot] == NULL);
+    for (size_t i = cap; i < 2 * cap; i++) {
+      sk_pfree_size(ptrs[i], sz);
+      assert_active_matches_buckets(&ginfo->pool.partial, slot);
+    }
+    assert(ginfo->pool.partial.active[slot] == NULL);
+    free(ptrs);
+  }
+  assert(SKIP_get_persistent_live_bytes() == 0);
+}
+
+// Verify lazy forwarding table (`src_rc == 1` bypass vs `src_rc > 1` DAG
+// sharing), single-probe dedup on mixed unique/shared leaves, and inline stack
+// overflow (> 256 pending work items) keep refcounts exact with zero leaks.
+static void test_compaction_mixed_unique_and_shared_dag(void) {
+  sk_create_mapping(NULL, 64 * 1024 * 1024);
+
+  // Build a wide root array of 400 slots (> 256 inline stack capacity) holding:
+  // - 390 unique `src_rc == 1` pair nodes (each pointing to a unique leaf)
+  // - a shared DAG pair (`src_rc == 3`) referenced from slots 390..392, whose
+  //   children include a shared `noscan` leaf (`src_rc == 2`)
+  // - duplicate `noscan` leaves with the same payload at `src_rc == 1` and
+  //   `src_rc == 2` across slots 393..399
+  const size_t N = 400;
+  void** root = alloc_persistent_ptr_array(N);
+
+  noscan_leaf_t* shared_leaf =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+  pair_obj_t* shared_pair = alloc_persistent_pair(shared_leaf, shared_leaf, 99);
+  sk_incr_ref_count(shared_leaf);  // 2 refs from shared_pair
+
+  for (size_t i = 0; i < 390; i++) {
+    noscan_leaf_t* lf =
+        alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, (int64_t)i, 1);
+    root[i] = alloc_persistent_pair(lf, NULL, (int64_t)i);
+  }
+  root[390] = shared_pair;
+  root[391] = shared_pair;
+  root[392] = shared_pair;
+  sk_incr_ref_count(shared_pair);
+  sk_incr_ref_count(shared_pair);  // src_rc == 3
+
+  // Identical payload to `shared_leaf` (777, 888):
+  //   - slot 393: unique copy (src_rc == 1)
+  //   - slots 394..396: shared copy (src_rc == 3)
+  //   - slots 397..399: another unique copy each (src_rc == 1)
+  root[393] = alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+  noscan_leaf_t* dup_shared =
+      alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+  root[394] = dup_shared;
+  root[395] = dup_shared;
+  root[396] = dup_shared;
+  sk_incr_ref_count(dup_shared);
+  sk_incr_ref_count(dup_shared);  // src_rc == 3
+  root[397] = alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+  root[398] = alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+  root[399] = alloc_persistent_noscan_leaf(noscan_leaf_vtable_A, 777, 888);
+
+  ginfo->contexts = (char*)root;
+  assert(SKIP_palloc_compact_if_needed_sync(1.0, 0) == 1);
+
+  void** nr = (void**)ginfo->contexts;
+  assert(nr != root);
+
+  // Unique pairs stay distinct with refcount == 1 and intact payloads.
+  for (size_t i = 0; i < 390; i++) {
+    pair_obj_t* p = (pair_obj_t*)nr[i];
+    assert(p->val == (int64_t)i);
+    assert(sk_get_ref_count(p) == 1);
+    noscan_leaf_t* lf = (noscan_leaf_t*)p->a;
+    assert(lf->x == (int64_t)i && lf->y == 1);
+    assert(sk_get_ref_count(lf) == 1);
+  }
+
+  // Shared DAG pair stays shared across slots 390..392 with refcount == 3.
+  pair_obj_t* np = (pair_obj_t*)nr[390];
+  assert(nr[391] == np && nr[392] == np);
+  assert(np->val == 99);
+  assert(sk_get_ref_count(np) == 3);
+  assert(np->a == np->b);
+
+  // All 9 incoming edges to (777, 888) — 2 inside `np` + 7 in slots 393..399 —
+  // must converge on the exact same deduplicated leaf with refcount == 9.
+  noscan_leaf_t* canon = (noscan_leaf_t*)np->a;
+  assert(canon->x == 777 && canon->y == 888);
+  for (size_t i = 393; i < 400; i++) {
+    assert(nr[i] == canon);
+  }
+  assert(sk_get_ref_count(canon) == 9);
+
+  sk_free_root(ginfo->contexts);
+  ginfo->contexts = NULL;
+  assert(SKIP_get_persistent_live_bytes() == 0);
+}
+
 int main(void) {
   test_estimate_and_blake3();
   test_persistent_compaction();
@@ -1203,6 +1357,8 @@ int main(void) {
   test_str_pool_isolation_from_noscan_blobs();
   test_reopen_unreclaimable_pinned_objects_baseline();
   test_partial_fill_buckets_drain_sparse_segments();
+  test_partial_active_and_bucket_thresholds();
+  test_compaction_mixed_unique_and_shared_dag();
   test_compaction_dedup_throughput();
   printf("persistent compact and canonical blake3: OK\n");
   return 0;
