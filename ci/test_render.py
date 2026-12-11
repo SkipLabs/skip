@@ -987,10 +987,94 @@ def test_buildkite_pre_submodule_cmd() -> None:
         os.environ.update(env_backup)
 
 
+def test_package_mode_env_and_overrides() -> None:
+    """Package mode templates forward env and allow per-package overrides."""
+    synthetic = {
+        "PIPELINE": {
+            "default_image": "acme/runner:1",
+            "all_checks": {"key": "gate", "size": "med"},
+        },
+        "SIZES": {
+            "med": {"circleci": "medium.gen2", "buildkite_rc_env": "BK_MED"},
+            "xl": {"circleci": "xlarge.gen2", "buildkite_rc_env": "BK_XL"},
+        },
+        "JOBS": {},
+        "PACKAGE_MODES": {
+            "build": {
+                "job": "pkg-build",
+                "image": "acme/runner:1",
+                "size": "med",
+                "env": {"HEAP_LIMIT": "3G"},
+                "timeout_minutes": 10,
+                "circleci_step_name": "Build << parameters.dir >>",
+                "circleci_command": "build '<< parameters.dir >>'",
+                "buildkite_command": "build {dir_q}",
+            },
+            "tests": {
+                "job": "pkg-tests",
+                "image": "acme/runner:1",
+                "size": "med",
+                "env": {"HEAP_LIMIT": "3G", "STATIC_VAR": "on"},
+                "timeout_minutes": 10,
+                "circleci_step_name": "Test << parameters.dir >>",
+                "circleci_command": "test '<< parameters.dir >>'",
+                "buildkite_command": "test {dir_q}",
+                "overrides": {
+                    "pkgs/heavy": {
+                        "size": "xl",
+                        "env": {"HEAP_LIMIT": "12G"},
+                    }
+                },
+            },
+        },
+    }
+    sel = render.parse_selection(
+        "CANDIDATE=false\n"
+        "PKG pkgs/light light tests\n"
+        "PKG pkgs/heavy heavy tests\n"
+        "PKG pkgs/lib lib build\n"
+    )
+    cc_yaml = render.render_circleci(synthetic, sel, REPO_ROOT)
+    if yaml is not None:
+        doc = _parse_yaml(cc_yaml, "pkg env circleci")
+        assert doc["jobs"]["pkg-build"]["environment"] == {"HEAP_LIMIT": "3G"}
+        assert "env_heap_limit" not in doc["jobs"]["pkg-build"]["parameters"]
+        assert doc["jobs"]["pkg-tests"]["environment"] == {
+            "HEAP_LIMIT": "<< parameters.env_heap_limit >>",
+            "STATIC_VAR": "on",
+        }
+        assert doc["jobs"]["pkg-tests"]["parameters"]["env_heap_limit"] == {
+            "type": "string",
+            "default": "3G",
+        }
+        wf = {
+            next(iter(item.values()))["name"]: next(iter(item.values()))
+            for item in doc["workflows"]["ci"]["jobs"]
+            if isinstance(item, dict) and "gate" not in item
+        }
+        assert "env_heap_limit" not in wf["light"]
+        assert wf["heavy"]["env_heap_limit"] == "12G"
+        assert wf["heavy"]["resource_class"] == "xlarge.gen2"
+
+    bk_light = render._bk_pkg_step(
+        "pkgs/light", "light", "tests", synthetic, False, ""
+    )
+    bk_heavy = render._bk_pkg_step(
+        "pkgs/heavy", "heavy", "tests", synthetic, False, ""
+    )
+    bk_lib = render._bk_pkg_step(
+        "pkgs/lib", "lib", "build", synthetic, False, ""
+    )
+    assert bk_light["env"] == {"HEAP_LIMIT": "3G", "STATIC_VAR": "on"}
+    assert bk_heavy["env"] == {"HEAP_LIMIT": "12G", "STATIC_VAR": "on"}
+    assert bk_lib["env"] == {"HEAP_LIMIT": "3G"}
+
+
 def main() -> int:
     tests = [
         test_render_is_repo_agnostic,
         test_render_synthetic_non_skip_spec,
+        test_package_mode_env_and_overrides,
         test_buildkite_main_push_guards_and_ordering,
         test_circleci_shards_and_candidate_params_compose,
         test_circleci_pkg_override_preserves_candidate_toolchain,
