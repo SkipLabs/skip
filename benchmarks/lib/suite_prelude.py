@@ -1,0 +1,283 @@
+"""Suite: prelude — Skip stdlib, compiler intrinsic, skbigint, and skjson benchmarks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List
+
+from .bench_harness import (
+    BENCH_ROOT,
+    MetricResult,
+    RunConfig,
+    Toolchain,
+    build_skip_bench_binary,
+    parse_json_metrics,
+    run_timed_subprocess,
+)
+from .catalog import BenchmarkDef, register
+
+
+def _make_prelude_bench(
+    case: str,
+    desc: str,
+    prs: List[int],
+    metrics: List[str],
+    paths: List[str],
+    *,
+    capture_rss: bool = False,
+) -> None:
+    def prepare(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
+        return build_skip_bench_binary(
+            cfg,
+            tc,
+            BENCH_ROOT / "prelude" / "bench_prelude.sk",
+            "bench_prelude",
+            tag=tag,
+        )
+
+    def run_once(
+        bin_path: Path, cfg: RunConfig, tc: Toolchain
+    ) -> Dict[str, MetricResult]:
+        cmd = [str(bin_path), case]
+        if cfg.quick:
+            cmd.append("--quick")
+        res = run_timed_subprocess(cmd, capture_gc_stats=False)
+        out = parse_json_metrics(res["stdout"])
+        if capture_rss and res["peak_rss_mb"] is not None:
+            out["peak_rss_mb"] = MetricResult.single(
+                res["peak_rss_mb"], "MB", better="lower", regression_pct=5.0
+            )
+        return out
+
+    register(
+        BenchmarkDef(
+            id=f"prelude/{case}",
+            suite="prelude",
+            description=desc,
+            source_paths=paths,
+            prs=prs,
+            metrics_desc=metrics + (["peak_rss_mb"] if capture_rss else []),
+            prepare_fn=prepare,
+            run_once_fn=run_once,
+            tags=["skip", "prelude"],
+        )
+    )
+
+
+_make_prelude_bench(
+    "string-bytesize",
+    "100M String.byteSize calls (header load intrinsic)",
+    [1867, 2099],
+    ["time_ms", "ns_per_op"],
+    [
+        "skiplang/prelude/src/core/primitives/String.sk",
+        "skiplang/prelude/preamble/preamble64.ll",
+        "skiplang/compiler/src/intrinsics.sk",
+        "skiplang/compiler/src/reactive/Emit.sk",
+    ],
+)
+_make_prelude_bench(
+    "string-getbyte",
+    "Direct String.getByte loop + UTF-8 `for (c in s)` iteration",
+    [1868, 2099],
+    ["getbyte_ms", "utf8_iter_ms"],
+    [
+        "skiplang/prelude/src/core/primitives/String.sk",
+        "skiplang/prelude/src/native/StringIterator.sk",
+        "skiplang/prelude/preamble/preamble64.ll",
+        "skiplang/compiler/src/intrinsics.sk",
+    ],
+)
+_make_prelude_bench(
+    "string-eq",
+    "20M String == comparisons (equal, unequal-same-len, pointer-identical)",
+    [2099],
+    ["time_ms", "ns_per_iter"],
+    [
+        "skiplang/prelude/runtime/string.c",
+        "skiplang/prelude/preamble/preamble64.ll",
+    ],
+)
+_make_prelude_bench(
+    "sequence-join",
+    "Vector<String>.join & Array<String>.join over 20k UTF-8 strings (llvm.memcpy)",
+    [1715, 1716, 1719],
+    ["vector_join_ms", "array_join_ms"],
+    [
+        "skiplang/prelude/src/core/language/Sequence.sk",
+        "skiplang/prelude/src/core/primitives/String.sk",
+        "skiplang/prelude/runtime/string.c",
+        "skiplang/compiler/src/intrinsics.sk",
+    ],
+)
+_make_prelude_bench(
+    "array-bounds-loop",
+    "Range(0, arr.size()) & signed nonneg-guarded array sum loops (BCE)",
+    [1730, 2060],
+    ["range_loop_ms", "signed_guard_ms"],
+    [
+        "skiplang/compiler/src/bounds.sk",
+        "skiplang/compiler/src/control.sk",
+        "skiplang/compiler/src/peephole.sk",
+        "skiplang/prelude/src/core/primitives/Array.sk",
+    ],
+)
+_make_prelude_bench(
+    "array-fill-uninit",
+    "Array::fillBy, slice, and Vector::mapToArray allocation & throughput",
+    [1707, 1715, 2101],
+    ["time_ms"],
+    [
+        "skiplang/prelude/src/core/primitives/Array.sk",
+        "skiplang/prelude/src/core/language/Sequence.sk",
+        "skiplang/compiler/src/reactive/Emit.sk",
+    ],
+    capture_rss=True,
+)
+_make_prelude_bench(
+    "float-negate",
+    "100M unary `-x` on Float (Float.negate -> LLVM fneg)",
+    [1866],
+    ["time_ms", "ns_per_op"],
+    [
+        "skiplang/prelude/src/core/primitives/Float.sk",
+        "skiplang/compiler/src/intrinsics.sk",
+    ],
+)
+_make_prelude_bench(
+    "int-conversions",
+    "50M narrow integer & Int128/UInt128 conversion peephole loop",
+    [1890],
+    ["time_ms", "ns_per_op"],
+    [
+        "skiplang/compiler/src/peephole.sk",
+        "skiplang/prelude/src/stdlib/int/*",
+    ],
+)
+_make_prelude_bench(
+    "hashable-map-highbits",
+    "UnorderedMap insert/lookup with high-bit keys + Hashable.combine/Option.hash",
+    [1849, 1850],
+    ["map_highbits_ms", "hash_combine_ms"],
+    [
+        "skiplang/prelude/src/stdlib/collections/mutable/Map.sk",
+        "skiplang/prelude/src/stdlib/collections/mutable/UnorderedMap.sk",
+        "skiplang/prelude/src/core/traits/Hashable.sk",
+        "skiplang/prelude/src/core/Option.sk",
+    ],
+)
+_make_prelude_bench(
+    "sorted-noop-set",
+    "1M no-op SortedSet#set & SortedMap#setWith (zero-alloc phys_eq check)",
+    [1766, 1776],
+    ["sorted_set_noop_ms", "sorted_map_noop_ms", "phys_eq_preserved"],
+    [
+        "skiplang/prelude/src/stdlib/collections/persistent/SortedSet.sk",
+        "skiplang/prelude/src/stdlib/collections/persistent/SortedMap.sk",
+    ],
+    capture_rss=True,
+)
+_make_prelude_bench(
+    "radix-tree-vector",
+    "Persistent.RadixTreeVector push_100k, set_50k, clone+tail_set, values() iter",
+    [2090],
+    ["push_ms", "set_ms", "clone_tail_set_ms", "values_iter_ms"],
+    [
+        "skiplang/prelude/src/stdlib/collections/persistent/PersistentRadixTreeVector.sk",
+    ],
+)
+_make_prelude_bench(
+    "iterator-pipeline",
+    "Iterator concat/filter/map/foldl pipeline over 200k elements",
+    [1993, 2040, 2048],
+    ["time_ms"],
+    [
+        "skiplang/prelude/src/core/language/Iterator.sk",
+        "skiplang/compiler/src/specialize.sk",
+        "skiplang/compiler/src/optinfo.sk",
+    ],
+)
+
+
+# skbigint benchmark (PR #1731, #1740)
+def _prep_skbigint(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
+    return build_skip_bench_binary(
+        cfg,
+        tc,
+        BENCH_ROOT / "prelude" / "bench_skbigint.sk",
+        "bench_skbigint",
+        deps={"skbigint": "skiplang/skbigint"},
+        tag=tag,
+    )
+
+
+def _run_skbigint(
+    bin_path: Path, cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    cmd = [str(bin_path)]
+    if cfg.quick:
+        cmd.append("--quick")
+    res = run_timed_subprocess(cmd)
+    out = parse_json_metrics(res["stdout"])
+    if res["peak_rss_mb"] is not None:
+        out["peak_rss_mb"] = MetricResult.single(
+            res["peak_rss_mb"], "MB", better="lower", regression_pct=5.0
+        )
+    return out
+
+
+register(
+    BenchmarkDef(
+        id="prelude/skbigint-arith",
+        suite="prelude",
+        description="skbigint multi-limb mul, Knuth D divMod, decimal roundtrip + peak RSS",
+        source_paths=["skiplang/skbigint/src/*"],
+        prs=[1731, 1740],
+        metrics_desc=[
+            "mul_ms",
+            "divmod_ms",
+            "decimal_roundtrip_ms",
+            "peak_rss_mb",
+        ],
+        prepare_fn=_prep_skbigint,
+        run_once_fn=_run_skbigint,
+        tags=["skip", "skbigint"],
+    )
+)
+
+
+# skjson benchmark (PR #1980)
+def _prep_skjson(cfg: RunConfig, tc: Toolchain, tag: str) -> Path:
+    return build_skip_bench_binary(
+        cfg,
+        tc,
+        BENCH_ROOT / "prelude" / "bench_skjson.sk",
+        "bench_skjson",
+        deps={"skjson": "skiplang/skjson"},
+        tag=tag,
+    )
+
+
+def _run_skjson(
+    bin_path: Path, cfg: RunConfig, tc: Toolchain
+) -> Dict[str, MetricResult]:
+    cmd = [str(bin_path)]
+    if cfg.quick:
+        cmd.append("--quick")
+    res = run_timed_subprocess(cmd)
+    return parse_json_metrics(res["stdout"])
+
+
+register(
+    BenchmarkDef(
+        id="prelude/skjson-parse-encode",
+        suite="prelude",
+        description="skjson CJFields::create + nested JSON decode/prettyPrint",
+        source_paths=["skiplang/skjson/src/*"],
+        prs=[1980],
+        metrics_desc=["cjfields_create_ms", "decode_encode_ms"],
+        prepare_fn=_prep_skjson,
+        run_once_fn=_run_skjson,
+        tags=["skip", "skjson"],
+    )
+)

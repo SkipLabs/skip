@@ -1,0 +1,71 @@
+// Copyright (c) SkipLabs, Inc. and its affiliates. All rights reserved.
+// Licensed under the MIT License.
+//
+// Benchmark for skjson: CJFields::create object construction + JSON
+// decode/prettyPrint throughput.
+// Covers PR #1980.
+
+fun emitMetric(name: String, value: Float, unit: String): void {
+  print_string(
+    `METRIC {"name":"${name}","value":${value},"unit":"${unit}","better":"lower","regression_pct":5.0}`,
+  )
+}
+
+fun elapsedMs(t0: Int, t1: Int): Float {
+  (t1 - t0).toFloat() / 1000000.0
+}
+
+fun main(): void {
+  args = Environ.args().collect(Array);
+  quick = args.size() >= 2 && args[1] == "--quick";
+
+  buildIters = if (quick) 4000 else 20000;
+  decodeIters = if (quick) 200 else 1000;
+
+  keys = Array[
+    "zebra",
+    "alpha",
+    "middle",
+    "beta",
+    "gamma",
+    "delta",
+    "omega",
+    "epsilon",
+    "theta",
+    "kappa",
+    "lambda",
+    "sigma",
+  ];
+  intern = arr -> arr;
+
+  // 1. CJFields::create on unsorted field arrays (tests redundant sort removal
+  // in PR #1980).
+  t0 = Time.time_ns();
+  acc = 0;
+  for (i in Range(0, buildIters)) {
+    fields = keys.map(k -> (k, SKJSON.CJInt(i)));
+    cf = SKJSON.CJFields::create(fields, intern);
+    !acc = acc + cf.cols.size();
+  };
+  t1 = Time.time_ns();
+
+  // Build a realistic nested JSON document to decode & print.
+  docParts = mutable Vector[];
+  for (i in Range(0, 50)) {
+    docParts.push(
+      `{"id":${i},"name":"user_${i}","score":${i}.25,"active":true,"tags":["a","b","c"]}`,
+    );
+  };
+  doc = `{"items":[${docParts.join(",")}]}`;
+
+  t2 = Time.time_ns();
+  for (_ in Range(0, decodeIters)) {
+    parsed = SKJSON.decode(doc, intern);
+    !acc = acc + parsed.prettyPrint().length();
+  };
+  t3 = Time.time_ns();
+
+  emitMetric("cjfields_create_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("decode_encode_ms", elapsedMs(t2, t3), "ms");
+  if (acc == Int::min) print_error("sink")
+}

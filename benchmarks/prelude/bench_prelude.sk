@@ -1,0 +1,421 @@
+// Copyright (c) SkipLabs, Inc. and its affiliates. All rights reserved.
+// Licensed under the MIT License.
+//
+// Fine-grained Skip standard library & compiler-intrinsic microbenchmarks.
+// Covers PRs #1707, #1715, #1716, #1719, #1730, #1766, #1849, #1850, #1866,
+// #1867, #1868, #1890, #1993, #2040, #2048, #2060, #2090, #2099, #2101.
+
+fun emitMetric(
+  name: String,
+  value: Float,
+  unit: String,
+  better: String = "lower",
+  regPct: Float = 5.0,
+): void {
+  print_string(
+    `METRIC {"name":"${name}","value":${value},"unit":"${unit}","better":"${better}","regression_pct":${regPct}}`,
+  )
+}
+
+fun elapsedMs(t0: Int, t1: Int): Float {
+  (t1 - t0).toFloat() / 1000000.0
+}
+
+// 1. string-bytesize: 100M String.byteSize calls (#1867, #2099).
+@no_inline
+fun benchStringByteSize(quick: Bool): Int {
+  strs = Array[
+    "",
+    "hello",
+    "skip_benchmark_medium_length_string",
+    "héllo wörld 🎉 multibyte utf8 payload for byteSize intrinsic",
+  ];
+  n = if (quick) 10000000 else 100000000;
+  t0 = Time.time_ns();
+  acc = 0;
+  for (i in Range(0, n)) {
+    !acc = acc + strs[i.and(3)].bytes().size();
+  };
+  t1 = Time.time_ns();
+  emitMetric("time_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("ns_per_op", (t1 - t0).toFloat() / n.toFloat(), "ns/op");
+  acc
+}
+
+// 2. string-getbyte: direct String.getByte + UTF-8 `for (c in s)` (#1868,
+// #2099).
+@no_inline
+fun benchStringGetByte(quick: Bool): Int {
+  ascii = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_-".repeat(
+    16,
+  );
+  utf8 = "hello héllo wörld 日本語 🎉 skip_bench_utf8_text ".repeat(20);
+  bytes = ascii.bytes();
+  len = bytes.size();
+  reps1 = if (quick) 10000 else 50000;
+  reps2 = if (quick) 4000 else 20000;
+
+  t0 = Time.time_ns();
+  acc = 0;
+  for (_ in Range(0, reps1)) {
+    for (i in Range(0, len)) {
+      !acc = acc + bytes[i].toInt();
+    };
+  };
+  t1 = Time.time_ns();
+
+  t2 = Time.time_ns();
+  cacc = 0;
+  for (_ in Range(0, reps2)) {
+    for (c in utf8) {
+      !cacc = cacc + c.code();
+    };
+  };
+  t3 = Time.time_ns();
+
+  emitMetric("getbyte_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("utf8_iter_ms", elapsedMs(t2, t3), "ms");
+  acc + cacc
+}
+
+// 3. string-eq: String == across equal, unequal-same-len, and same-ptr (#2099).
+@no_inline
+fun benchStringEq(quick: Bool): Int {
+  n = if (quick) 4000000 else 20000000;
+  bases = Array::fillBy(8, k ->
+    `skip_string_eq_benchmark_payload_64_bytes_0123456789abcdef_${k}`
+  );
+  sames = Array::fillBy(8, k ->
+    "skip_string_eq_benchmark_payload_64_bytes_0123456789abcdef_" + k.toString()
+  );
+  diffs = Array::fillBy(8, k ->
+    "skip_string_eq_benchmark_payload_64_bytes_0123456789abcdeX_" + k.toString()
+  );
+
+  t0 = Time.time_ns();
+  acc = 0;
+  for (i in Range(0, n)) {
+    k = i.and(7);
+    if (bases[k] == sames[k]) !acc = acc + 1;
+    if (bases[k] == diffs[k]) !acc = acc + 2;
+    if (bases[k] == bases[k]) !acc = acc + 1;
+  };
+  t1 = Time.time_ns();
+  emitMetric("time_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("ns_per_iter", (t1 - t0).toFloat() / n.toFloat(), "ns/op");
+  acc
+}
+
+// 4. sequence-join: Vector<String>.join & Array<String>.join (#1715, #1716,
+// #1719).
+@no_inline
+fun benchSequenceJoin(quick: Bool): Int {
+  count = if (quick) 4000 else 20000;
+  iters = if (quick) 5 else 25;
+  vec = mutable Vector[];
+  for (i in Range(0, count)) {
+    vec.push(`item_${i}_héllo_payload`);
+  };
+  arr = vec.toArray();
+  fvec = vec.chill();
+
+  t0 = Time.time_ns();
+  acc = 0;
+  for (_ in Range(0, iters)) {
+    !acc = acc + fvec.join(", ").length();
+  };
+  t1 = Time.time_ns();
+
+  t2 = Time.time_ns();
+  for (_ in Range(0, iters)) {
+    !acc = acc + arr.join(", ").length();
+  };
+  t3 = Time.time_ns();
+
+  emitMetric("vector_join_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("array_join_ms", elapsedMs(t2, t3), "ms");
+  acc
+}
+
+// 5. array-bounds-loop: Range(0, arr.size()) & signed nonneg guards (#1730,
+// #2060).
+@no_inline
+fun sumRangeLoop(arr: readonly Array<Int>, seed: Int): Int {
+  s = seed;
+  for (i in Range(0, arr.size())) {
+    !s = s + arr[i];
+  };
+  s
+}
+
+@no_inline
+fun sumSignedGuarded(arr: readonly Array<Int>, n: Int, seed: Int): Int {
+  s = seed;
+  i = 0;
+  while (i < n) {
+    if (i >= 0 && i < arr.size()) {
+      !s = s + arr[i];
+    };
+    !i = i + 1;
+  };
+  s
+}
+
+@no_inline
+fun benchArrayBoundsLoop(quick: Bool): Int {
+  arr = Array::mfillBy(65536, i -> (i * 31).xor(i.ushr(3)));
+  iters = if (quick) 400 else 2000;
+
+  t0 = Time.time_ns();
+  acc = 0;
+  for (r in Range(0, iters)) {
+    arr.set(r.and(65535), r);
+    !acc = sumRangeLoop(arr, acc);
+  };
+  t1 = Time.time_ns();
+
+  t2 = Time.time_ns();
+  for (r in Range(0, iters)) {
+    arr.set(r.and(65535), r + 1);
+    !acc = sumSignedGuarded(arr, arr.size(), acc);
+  };
+  t3 = Time.time_ns();
+
+  emitMetric("range_loop_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("signed_guard_ms", elapsedMs(t2, t3), "ms");
+  acc
+}
+
+// 6. array-fill-uninit: Array::fillBy, mfill, slice, concat, mapToArray
+// (#1707, #1715, #2101).
+@no_inline
+fun benchArrayFillUninit(quick: Bool): Int {
+  n = if (quick) 20000 else 100000;
+  iters = if (quick) 5 else 25;
+  vec = Vector::fillBy(n, i -> i * 3 + 1);
+
+  t0 = Time.time_ns();
+  acc = 0;
+  for (r in Range(0, iters)) {
+    a = Array::fillBy(n, i -> i + r);
+    b = a.slice(100, n - 100);
+    c = vec.mapToArray(x -> x + r);
+    !acc = acc + a[r] + b[r] + c[r];
+  };
+  t1 = Time.time_ns();
+  emitMetric("time_ms", elapsedMs(t0, t1), "ms");
+  acc
+}
+
+// 7. float-negate: tight loop of `-x` (Float.negate -> fneg) (#1866).
+@no_inline
+fun benchFloatNegate(quick: Bool): Int {
+  n = if (quick) 20000000 else 100000000;
+  t0 = Time.time_ns();
+  x = 1.23456789;
+  acc = 0.0;
+  for (i in Range(0, n)) {
+    !x = -x;
+    if (i.and(7) == 0) !x = x + 0.000001;
+    !acc = acc + x;
+  };
+  t1 = Time.time_ns();
+  emitMetric("time_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("ns_per_op", (t1 - t0).toFloat() / n.toFloat(), "ns/op");
+  acc.toInt()
+}
+
+// 8. int-conversions: narrow int & Int128/UInt128 peephole hot loop (#1890).
+@no_inline
+fun benchIntConversions(quick: Bool): Int {
+  n = if (quick) 10000000 else 50000000;
+  t0 = Time.time_ns();
+  acc = 0;
+  for (i in Range(0, n)) {
+    u8 = UInt8::truncate(i);
+    u32 = UInt32::truncate(i * 2654435761);
+    lo = UInt64::fromInt(u32.toInt());
+    hi = UInt64::fromInt(u8.toInt());
+    w = UInt128::fromHalves(lo, hi);
+    !acc =
+      acc +
+      w.lo().toInt() +
+      w.hi().toInt() +
+      UInt8::truncate(u8.toInt()).toInt();
+  };
+  t1 = Time.time_ns();
+  emitMetric("time_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("ns_per_op", (t1 - t0).toFloat() / n.toFloat(), "ns/op");
+  acc
+}
+
+// 9. hashable-map-highbits: Map/UnorderedMap with high-bit Float/Int keys +
+// Hashable.combine / Option.hash / List.hash (#1849, #1850).
+@no_inline
+fun benchHashableMapHighbits(quick: Bool): Int {
+  n = if (quick) 20000 else 100000;
+  m = mutable UnorderedMap[];
+  t0 = Time.time_ns();
+  for (i in Range(0, n)) {
+    k = i.shl(48).xor(i.shl(32)).xor(i);
+    m.set(k, i);
+  };
+  acc = 0;
+  for (i in Range(0, n)) {
+    k = i.shl(48).xor(i.shl(32)).xor(i);
+    !acc = acc + m.maybeGet(k).default(0);
+  };
+  t1 = Time.time_ns();
+
+  // Also hash Option & List heavily via Hashable.combine.
+  t2 = Time.time_ns();
+  hacc = 0;
+  for (i in Range(0, n)) {
+    opt: ?Int = if (i.and(3) == 0) None() else Some(i);
+    !hacc = Hashable.combine(hacc, opt.hash());
+  };
+  t3 = Time.time_ns();
+
+  emitMetric("map_highbits_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("hash_combine_ms", elapsedMs(t2, t3), "ms");
+  acc + hacc
+}
+
+// 10. sorted-noop-set: SortedSet#set & SortedMap#setWith no-op updates (#1766).
+@no_inline
+fun benchSortedNoopSet(quick: Bool): Int {
+  size = if (quick) 2000 else 10000;
+  iters = if (quick) 200000 else 1000000;
+  s = SortedSet::createFromItems(Range(0, size));
+  m = SortedMap::createFromItems(Range(0, size).map(i -> (i, `v_${i}`)));
+  vals = Array::fillBy(size, i -> m.maybeGet(i).fromSome());
+
+  t0 = Time.time_ns();
+  curS = s;
+  for (i in Range(0, iters)) {
+    !curS = curS.set(i % size);
+  };
+  t1 = Time.time_ns();
+
+  t2 = Time.time_ns();
+  curM = m;
+  for (i in Range(0, iters)) {
+    idx = i % size;
+    !curM = curM.setWith(idx, vals[idx], (old, _new) -> old);
+  };
+  t3 = Time.time_ns();
+
+  sameS = if (Runtime.phys_eq(curS, s)) 1 else 0;
+  sameM = if (Runtime.phys_eq(curM, m)) 1 else 0;
+  emitMetric("sorted_set_noop_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("sorted_map_noop_ms", elapsedMs(t2, t3), "ms");
+  emitMetric(
+    "phys_eq_preserved",
+    (sameS + sameM).toFloat(),
+    "count",
+    "higher",
+    0.0,
+  );
+  curS.size() + curM.size()
+}
+
+// 11. radix-tree-vector: Persistent.RadixTreeVector push_100k, set_50k_on_100k,
+// clone_and_tail_set_100k, values_iterate_100k (reproduces PR #2090!).
+@no_inline
+fun benchRadixTreeVector(quick: Bool): Int {
+  n = if (quick) 25000 else 100000;
+  sets = if (quick) 12500 else 50000;
+
+  t0 = Time.time_ns();
+  v = Persistent.RadixTreeVector::mcreate();
+  for (i in Range(0, n)) {
+    v.push(i);
+  };
+  t1 = Time.time_ns();
+
+  t2 = Time.time_ns();
+  for (i in Range(0, sets)) {
+    idx = (i * 7919) % n;
+    v.set(idx, i);
+  };
+  t3 = Time.time_ns();
+
+  base = v.chill();
+  t4 = Time.time_ns();
+  acc = 0;
+  for (i in Range(0, n)) {
+    c = base.clone();
+    c.set(n - 1, i);
+    !acc = acc + c[n - 1];
+  };
+  t5 = Time.time_ns();
+
+  t6 = Time.time_ns();
+  for (x in base.values()) {
+    !acc = acc + x;
+  };
+  t7 = Time.time_ns();
+
+  emitMetric("push_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("set_ms", elapsedMs(t2, t3), "ms");
+  emitMetric("clone_tail_set_ms", elapsedMs(t4, t5), "ms");
+  emitMetric("values_iter_ms", elapsedMs(t6, t7), "ms");
+  acc
+}
+
+// 12. iterator-pipeline: Iterator map/filter/concat/collect (#1993, #2040,
+// #2048).
+@no_inline
+fun benchIteratorPipeline(quick: Bool): Int {
+  n = if (quick) 25000 else 100000;
+  iters = if (quick) 5 else 25;
+  a = Array::fillBy(n, i -> i);
+  b = Array::fillBy(n, i -> i + n);
+
+  t0 = Time.time_ns();
+  acc = 0;
+  for (_ in Range(0, iters)) {
+    s = a
+      .values()
+      .concat(b.values())
+      .filter(x -> x.and(1) == 0)
+      .map(x -> x * 3 + 1)
+      .foldl((sum, x) -> sum + x, 0);
+    !acc = acc + s;
+  };
+  t1 = Time.time_ns();
+  emitMetric("time_ms", elapsedMs(t0, t1), "ms");
+  acc
+}
+
+fun main(): void {
+  args = Environ.args().collect(Array);
+  if (args.size() < 2) {
+    print_error("Usage: bench_prelude <bench_name> [--quick]");
+    skipExit(1)
+  };
+  name = args[1];
+  quick = args.size() >= 3 && args[2] == "--quick";
+
+  sink = name match {
+  | "string-bytesize" -> benchStringByteSize(quick)
+  | "string-getbyte" -> benchStringGetByte(quick)
+  | "string-eq" -> benchStringEq(quick)
+  | "sequence-join" -> benchSequenceJoin(quick)
+  | "array-bounds-loop" -> benchArrayBoundsLoop(quick)
+  | "array-fill-uninit" -> benchArrayFillUninit(quick)
+  | "float-negate" -> benchFloatNegate(quick)
+  | "int-conversions" -> benchIntConversions(quick)
+  | "hashable-map-highbits" -> benchHashableMapHighbits(quick)
+  | "sorted-noop-set" -> benchSortedNoopSet(quick)
+  | "radix-tree-vector" -> benchRadixTreeVector(quick)
+  | "iterator-pipeline" -> benchIteratorPipeline(quick)
+  | _ ->
+    print_error(`Unknown prelude benchmark: ${name}`);
+    skipExit(1)
+  };
+  // Prevent dead-code elimination without printing noise.
+  if (sink == Int::min) {
+    print_error("sink");
+  }
+}

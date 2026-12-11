@@ -1,0 +1,445 @@
+// Copyright (c) SkipLabs, Inc. and its affiliates. All rights reserved.
+// Licensed under the MIT License.
+//
+// Fine-grained reactive SKStore engine benchmarks.
+// Covers PRs #1585, #1703, #1707, #1715, #1764, #1988, #2008, #2021, #2035,
+// #2036, #2045, #2087, #2089, #2093, #2096.
+
+fun emitMetric(
+  name: String,
+  value: Float,
+  unit: String,
+  better: String = "lower",
+  regPct: Float = 5.0,
+): void {
+  print_string(
+    `METRIC {"name":"${name}","value":${value},"unit":"${unit}","better":"${better}","regression_pct":${regPct}}`,
+  )
+}
+
+fun elapsedMs(t0: Int, t1: Int): Float {
+  (t1 - t0).toFloat() / 1000000.0
+}
+
+class BenchEdgesFile(val: Int, edges: Array<Int>) extends SKStore.File
+
+// 1. eager-init-point-reads: PR #1988 synthetic benchmark — EagerDir
+// initialization with mappers performing multiple point reads per row + small
+// incremental update.
+fun benchEagerInitPointReads(quick: Bool): Int {
+  n = if (quick) 10000 else 50000;
+  ctx = SKStore.Context::mcreate{};
+  rows = Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(i * 3 + 1)));
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/bench_src/"),
+    rows,
+  );
+  lookup = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/bench_lookup/"),
+    rows,
+  );
+
+  // 1 mapper, 5 point reads/row
+  t0 = Time.time_ns();
+  m1 = src.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/bench_m1_5r/"),
+    (c, w, k, vals) ~> {
+      sum = vals.first.value;
+      for (off in Range(0, 5)) {
+        idx = (k.value + off * 997) % n;
+        arr = lookup.getArray(c, SKStore.IID(idx));
+        if (!arr.isEmpty()) !sum = sum + arr[0].value;
+      };
+      w.set(k, SKStore.IntFile(sum))
+    },
+  );
+  t1 = Time.time_ns();
+
+  // 3 mappers over the same table, 16 point reads/row
+  t2 = Time.time_ns();
+  for (mi in Range(0, 3)) {
+    _ = src.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      SKStore.DirName::create(`/bench_m3_${mi}/`),
+      (c, w, k, vals) ~> {
+        sum = vals.first.value;
+        for (off in Range(0, 16)) {
+          idx = (k.value + off * 131 + mi * 7) % n;
+          arr = lookup.getArray(c, SKStore.IID(idx));
+          if (!arr.isEmpty()) !sum = sum + arr[0].value;
+        };
+        w.set(k, SKStore.IntFile(sum))
+      },
+    );
+  };
+  t3 = Time.time_ns();
+  ctx.update();
+
+  // Small incremental update (10 keys)
+  t4 = Time.time_ns();
+  edits = Array::fillBy(10, i ->
+    (SKStore.IID(i * 100), SKStore.IntFile(i + 999))
+  );
+  src.writeArray(ctx, edits[0].i0, Array[edits[0].i1]);
+  for (e in edits) {
+    src.writeArray(ctx, e.i0, Array[e.i1]);
+  };
+  ctx.update();
+  t5 = Time.time_ns();
+
+  emitMetric("init_1m_5r_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("init_3m_16r_ms", elapsedMs(t2, t3), "ms");
+  emitMetric("inc_update_ms", elapsedMs(t4, t5), "ms");
+  m1.getArray(ctx, SKStore.IID(0))[0].value
+}
+
+// 2. fixed-source-lookups: PR #1703 workload — compact fixed-dir source
+// lookups & unchanged writes.
+fun benchFixedSourceLookups(quick: Bool): Int {
+  n = if (quick) 20000 else 100000;
+  lookups = if (quick) 100000 else 500000;
+  ctx = SKStore.Context::mcreate{};
+  rows = Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(i * 7)));
+  dir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/bench_fixed/"),
+    rows,
+  );
+  ctx.update();
+
+  t0 = Time.time_ns();
+  acc = 0;
+  for (i in Range(0, lookups)) {
+    k = SKStore.IID((i * 7919) % n);
+    arr = dir.getArray(ctx, k);
+    if (!arr.isEmpty()) !acc = acc + arr[0].value;
+  };
+  t1 = Time.time_ns();
+
+  // Unchanged writes (tests PR #1703 unchanged-write fast path)
+  writeCount = if (quick) 5000 else 25000;
+  t2 = Time.time_ns();
+  for (i in Range(0, writeCount)) {
+    idx = (i * 31) % n;
+    dir.writeArray(ctx, SKStore.IID(idx), Array[SKStore.IntFile(idx * 7)]);
+  };
+  ctx.update();
+  t3 = Time.time_ns();
+
+  emitMetric("lookup_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("unchanged_write_ms", elapsedMs(t2, t3), "ms");
+  acc
+}
+
+// 3. fixpoint-cold-and-inc: FixpointDir cold build + small dirty-wave
+// incremental updates (#2008, #2021).
+fun benchFixpointColdAndInc(quick: Bool): Int {
+  n = if (quick) 5000 else 20000;
+  ctx = SKStore.Context::mcreate{};
+  rootsDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/fp_roots/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(0))],
+  );
+  graphRows = Array::fillBy(n, i -> {
+    edges = if (i + 2 < n) {
+      Array[i + 1, (i * 7 + 3) % n]
+    } else if (i + 1 < n) {
+      Array[i + 1]
+    } else {
+      Array[]
+    };
+    (SKStore.IID(i), BenchEdgesFile(i * 2, edges))
+  });
+  graphDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    BenchEdgesFile::type,
+    SKStore.DirName::create("/fp_graph/"),
+    graphRows,
+  );
+
+  t0 = Time.time_ns();
+  fp = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    rootsDir,
+    SKStore.DirName::create("/fp_out/"),
+    (_rk, vals) ~> vals.values().map(v -> SKStore.IID(v.value)).collect(Array),
+    (c, k) ~> {
+      graphDir.maybeGet(c, k) match {
+      | None() -> SKStore.FixpointStep(Array[], Array[])
+      | Some(node) ->
+        SKStore.FixpointStep(
+          Array[SKStore.IntFile(node.val)],
+          node.edges.map(e -> SKStore.IID(e)),
+        )
+      }
+    },
+  );
+  ctx.update();
+  t1 = Time.time_ns();
+
+  // Incremental updates: mutate 20 nodes across 10 waves.
+  waves = if (quick) 5 else 15;
+  t2 = Time.time_ns();
+  for (w in Range(0, waves)) {
+    idx = (w * 97 + 10) % (n - 2);
+    graphDir.writeArray(
+      ctx,
+      SKStore.IID(idx),
+      Array[BenchEdgesFile(idx * 2 + w + 1, Array[idx + 1, (idx + 5) % n])],
+    );
+    ctx.update();
+  };
+  t3 = Time.time_ns();
+
+  emitMetric("cold_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("inc_waves_ms", elapsedMs(t2, t3), "ms");
+  fp.getArray(ctx, SKStore.IID(0))[0].value
+}
+
+// 4. mhandle-unchanged: MHandle skips downstream propagation when memoized
+// output is unchanged vs LHandle (#1764).
+fun benchMHandleUnchanged(quick: Bool): Int {
+  n = if (quick) 1000 else 5000;
+  rounds = if (quick) 10 else 40;
+  keyRows = Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(i)));
+
+  // Context 1: MHandle gating an expensive downstream dir mapped over static keys.
+  ctxM = SKStore.Context::mcreate{};
+  keysM = ctxM.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/m_keys/"),
+    keyRows,
+  );
+  inM = ctxM.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/m_in/"),
+    keyRows,
+  );
+  mh = SKStore.MHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxM,
+    SKStore.DirName::create("/m_memo/"),
+    (c, _self, k) ~> Array[SKStore.IntFile(inM.getArray(c, k)[0].value / 1000)],
+  );
+  outM = keysM.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxM,
+    SKStore.DirName::create("/m_out/"),
+    (c, w, k, _vals) ~> {
+      base = mh.get(c, k).value;
+      s = base;
+      for (j in Range(0, 512)) !s = s + j.xor(base);
+      w.set(k, SKStore.IntFile(s))
+    },
+  );
+  ctxM.update();
+
+  t0 = Time.time_ns();
+  for (r in Range(0, rounds)) {
+    for (i in Range(0, 200)) {
+      idx = (r * 200 + i) % n;
+      inM.writeArray(
+        ctxM,
+        SKStore.IID(idx),
+        Array[SKStore.IntFile((idx / 1000) * 1000 + ((r + 1) % 999))],
+      );
+    };
+    ctxM.update();
+  };
+  t1 = Time.time_ns();
+
+  // Context 2: Same topology with plain LHandle (propagates every input change).
+  ctxL = SKStore.Context::mcreate{};
+  keysL = ctxL.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/l_keys/"),
+    keyRows,
+  );
+  inL = ctxL.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/l_in/"),
+    keyRows,
+  );
+  lh = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxL,
+    SKStore.DirName::create("/l_lazy/"),
+    (c, _self, k) ~> Array[SKStore.IntFile(inL.getArray(c, k)[0].value / 1000)],
+  );
+  outL = keysL.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctxL,
+    SKStore.DirName::create("/l_out/"),
+    (c, w, k, _vals) ~> {
+      base = lh.get(c, k).value;
+      s = base;
+      for (j in Range(0, 512)) !s = s + j.xor(base);
+      w.set(k, SKStore.IntFile(s))
+    },
+  );
+  ctxL.update();
+
+  t2 = Time.time_ns();
+  for (r in Range(0, rounds)) {
+    for (i in Range(0, 200)) {
+      idx = (r * 200 + i) % n;
+      inL.writeArray(
+        ctxL,
+        SKStore.IID(idx),
+        Array[SKStore.IntFile((idx / 1000) * 1000 + ((r + 1) % 999))],
+      );
+    };
+    ctxL.update();
+  };
+  t3 = Time.time_ns();
+
+  emitMetric("mhandle_update_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("lhandle_update_ms", elapsedMs(t2, t3), "ms");
+  outM.getArray(ctxM, SKStore.IID(0))[0].value +
+    outL.getArray(ctxL, SKStore.IID(0))[0].value
+}
+
+// 5. lazy-update-churn: TLazyDir cold reads + repeated context.update() churn
+// (exercises env-var lookup caching from #2096 & lazy invalidation from #2087).
+fun benchLazyUpdateChurn(quick: Bool): Int {
+  n = if (quick) 2000 else 10000;
+  rounds = if (quick) 20 else 100;
+  ctx = SKStore.Context::mcreate{};
+  rows = Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(i)));
+  inp = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/lz_in/"),
+    rows,
+  );
+  lazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/lz_dir/"),
+    (c, _self, k) ~> {
+      v = inp.getArray(c, k)[0].value;
+      Array[SKStore.IntFile(v * 3 + 7)]
+    },
+  );
+
+  t0 = Time.time_ns();
+  acc = 0;
+  for (i in Range(0, n)) {
+    !acc = acc + lazy.get(ctx, SKStore.IID(i)).value;
+  };
+  t1 = Time.time_ns();
+
+  t2 = Time.time_ns();
+  for (r in Range(0, rounds)) {
+    idx = (r * 73) % n;
+    inp.writeArray(ctx, SKStore.IID(idx), Array[SKStore.IntFile(r * 11)]);
+    ctx.update();
+    !acc = acc + lazy.get(ctx, SKStore.IID(idx)).value;
+  };
+  t3 = Time.time_ns();
+
+  emitMetric("cold_reads_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("update_churn_ms", elapsedMs(t2, t3), "ms");
+  acc
+}
+
+// 6. parallel-map: EHandle.parallelMap across 4 workers vs serial map (#2045,
+// #2089, #2093, #2096).
+fun benchParallelMap(quick: Bool): Int {
+  n = if (quick) 4000 else 16000;
+  ctx = SKStore.Context::mcreate{};
+  rows = Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(i + 1)));
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_src/"),
+    rows,
+  );
+
+  t0 = Time.time_ns();
+  par = src.parallelMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_par/"),
+    (_c, w, k, vals) ~> {
+      x = vals[0].value;
+      acc = x;
+      for (j in Range(0, 4000)) {
+        !acc = acc.xor(acc.shl(7)).xor(j * 31);
+      };
+      w.set(k, SKStore.IntFile(acc))
+    },
+    None(),
+    4,
+  );
+  t1 = Time.time_ns();
+
+  t2 = Time.time_ns();
+  ser = src.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_ser/"),
+    (_c, w, k, vals) ~> {
+      x = vals.first.value;
+      acc = x;
+      for (j in Range(0, 4000)) {
+        !acc = acc.xor(acc.shl(7)).xor(j * 31);
+      };
+      w.set(k, SKStore.IntFile(acc))
+    },
+  );
+  t3 = Time.time_ns();
+
+  emitMetric("parallel_4t_ms", elapsedMs(t0, t1), "ms");
+  emitMetric("serial_ms", elapsedMs(t2, t3), "ms");
+  par.getArray(ctx, SKStore.IID(0))[0].value +
+    ser.getArray(ctx, SKStore.IID(0))[0].value
+}
+
+fun main(): void {
+  args = Environ.args().collect(Array);
+  if (args.size() < 2) {
+    print_error("Usage: bench_skstore <bench_name> [--quick]");
+    skipExit(1)
+  };
+  name = args[1];
+  quick = args.size() >= 3 && args[2] == "--quick";
+
+  sink = name match {
+  | "eager-init-point-reads" -> benchEagerInitPointReads(quick)
+  | "fixed-source-lookups" -> benchFixedSourceLookups(quick)
+  | "fixpoint-cold-and-inc" -> benchFixpointColdAndInc(quick)
+  | "mhandle-unchanged" -> benchMHandleUnchanged(quick)
+  | "lazy-update-churn" -> benchLazyUpdateChurn(quick)
+  | "parallel-map" -> benchParallelMap(quick)
+  | _ ->
+    print_error(`Unknown skstore benchmark: ${name}`);
+    skipExit(1)
+  };
+  if (sink == Int::min) print_error("sink")
+}
