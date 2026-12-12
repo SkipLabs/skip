@@ -134,7 +134,9 @@ int main(int argc, char** argv) {
   if (!result &&
       (own_size != 16 || fd < 0 ||
        pread(fd, &header, sizeof(header), 0) != (ssize_t)sizeof(header) ||
-       header.magic != SK_MAPPING_MAGIC || header.build_id_size != own_size ||
+       header.magic != SK_MAPPING_MAGIC ||
+       header.image_base != sk_read_image_base() ||
+       header.build_id_size != own_size ||
        memcmp(header.build_id, own, own_size) != 0 ||
        header.bottom_addr != BOTTOM_ADDR))
     result = 3;

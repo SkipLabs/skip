@@ -56,13 +56,25 @@ int main(void) {
   if (!result && (fd < 0 || pread(fd, &header, sizeof(header), 0) !=
                                 (ssize_t)sizeof(header)))
     result = 4;
-  if (!result &&
-      (header.magic != SK_MAPPING_MAGIC || header.build_id_size != own_size ||
-       memcmp(header.build_id, own, own_size) != 0))
+  if (!result && (header.magic != SK_MAPPING_MAGIC ||
+                  header.image_base != sk_read_image_base() ||
+                  header.build_id_size != own_size ||
+                  memcmp(header.build_id, own, own_size) != 0))
     result = 5;
 
   // The same executable reopens it.
   if (!result && in_child(load, path, log) != 0) result = 6;
+
+  // A heap created at a different load base (e.g. ASLR / PIC shared library)
+  // is rejected with ERROR_MAPPING_VERSION before it is mapped.
+  if (!result) {
+    file_mapping_header_t shifted = header;
+    shifted.image_base ^= 0x1000ULL;
+    if (pwrite(fd, &shifted, sizeof(shifted), 0) != (ssize_t)sizeof(shifted))
+      result = 11;
+  }
+  if (!result && in_child(load, path, log) != ERROR_MAPPING_VERSION)
+    result = 12;
 
   // A heap written by another executable (a different build-id) is rejected
   // with ERROR_MAPPING_VERSION, before it is mapped.

@@ -384,6 +384,7 @@ void sk_intern_set_gc_oom_pause_hooks(void (*pause_fn)(void),
   sk_intern_gc_oom_resume_hook = resume_fn;
 }
 
+#ifndef SKIP64
 typedef struct {
   void* src;
   void* dst;
@@ -394,6 +395,26 @@ typedef struct {
   size_t cap;
   size_t len;
 } sk_ro_fwd_t;
+#else
+static inline int sk_is_bootstrap_heap(void* ptr) {
+  uintptr_t p = (uintptr_t)ptr;
+  return (sk_bootstrap_heap_start != NULL &&
+          (uintptr_t)sk_bootstrap_heap_start <= p &&
+          p < (uintptr_t)sk_bootstrap_heap_end) ||
+         (sk_bootstrap_blobs_start != NULL &&
+          (uintptr_t)sk_bootstrap_blobs_start <= p &&
+          p < (uintptr_t)sk_bootstrap_blobs_end);
+}
+
+void sk_ro_fwd_free(sk_ro_fwd_t* m) {
+  if (m->entries != NULL) {
+    sk_free_size(m->entries, m->cap * sizeof(sk_ro_fwd_entry_t));
+    m->entries = NULL;
+    m->cap = 0;
+    m->len = 0;
+  }
+}
+#endif
 
 static size_t sk_ro_fwd_hash(void* p) {
   uint64_t x = (uint64_t)(uintptr_t)p;
@@ -500,7 +521,11 @@ typedef struct {
   size_t idx;
 } sk_intern_page_cache_t;
 
+#ifdef SKIP64
+void* sk_intern_shared_with_ro_fwd(void* obj, sk_ro_fwd_t* ro_fwd_ext) {
+#else
 void* SKIP_intern_shared(void* obj) {
+#endif
   if (obj == NULL) {
     return NULL;
   }
@@ -515,7 +540,9 @@ void* SKIP_intern_shared(void* obj) {
   }
 #else
   // On SKIP64, `!sk_is_static(obj)` holds iff `obj` is already in the
-  // persistent heap (disjoint from obstack pages and the Immix GC heap).
+  // active persistent heap (disjoint from obstack pages, the Immix GC heap,
+  // and any read-only bootstrap anonymous heaps retained after a deferred
+  // `sk_open_persistent_heap` switch).
   if (!sk_is_static(obj)) {
     sk_incr_ref_count(obj);
     return obj;
@@ -524,6 +551,9 @@ void* SKIP_intern_shared(void* obj) {
 
   size_t nbr_pages = sk_get_nbr_pages(NULL, NULL);
   if (nbr_pages == 0 &&
+#ifdef SKIP64
+      !sk_is_bootstrap_heap(obj) &&
+#endif
       (sk_intern_gc_owns_hook == NULL || sk_intern_gc_owns_hook(obj) == 0)) {
 #ifdef SKIP32
     sk_incr_ref_count(obj);
@@ -560,6 +590,9 @@ void* SKIP_intern_shared(void* obj) {
     uint64_t range_high = pages[nbr_pages - 1].value;
     range_span = range_high > range_low ? range_high - range_low : 0;
     if ((uint64_t)(uintptr_t)obj - range_low >= range_span &&
+#ifdef SKIP64
+        !sk_is_bootstrap_heap(obj) &&
+#endif
         (sk_intern_gc_owns_hook == NULL || sk_intern_gc_owns_hook(obj) == 0)) {
       sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
 #ifdef SKIP32
@@ -595,7 +628,12 @@ void* SKIP_intern_shared(void* obj) {
   sk_stack3_init(st3, STACK_INIT_CAPACITY);
 #endif
 
-  sk_ro_fwd_t ro_fwd = {NULL, 0, 0};
+  sk_ro_fwd_t ro_fwd_local = {NULL, 0, 0};
+#ifdef SKIP64
+  sk_ro_fwd_t* ro_fwd = ro_fwd_ext != NULL ? ro_fwd_ext : &ro_fwd_local;
+#else
+  sk_ro_fwd_t* ro_fwd = &ro_fwd_local;
+#endif
 
   sk_intern_page_cache_t pcache[4] = {
       {0, 0, (size_t)-1},
@@ -636,8 +674,15 @@ void* SKIP_intern_shared(void* obj) {
     int gc_owned = (obstack_idx >= nbr_pages && sk_intern_gc_owns_hook != NULL)
                        ? sk_intern_gc_owns_hook(toCopy)
                        : 0;
+#ifdef SKIP64
+    int bootstrap_owned = (obstack_idx >= nbr_pages && gc_owned == 0)
+                              ? sk_is_bootstrap_heap(toCopy)
+                              : 0;
+#else
+    int bootstrap_owned = 0;
+#endif
 
-    if (obstack_idx >= nbr_pages && gc_owned == 0) {
+    if (obstack_idx >= nbr_pages && gc_owned == 0 && !bootstrap_owned) {
       if (!sk_is_static(toCopy)) {
         sk_incr_ref_count(toCopy);
       }
@@ -646,10 +691,12 @@ void* SKIP_intern_shared(void* obj) {
     }
 
     // Read-only parent-thread GC objects (shared across concurrent
-    // `parallel_map` workers) must NEVER have their headers or string lengths
-    // mutated in place; track forwarding out-of-line in `ro_fwd`.
-    if (gc_owned == 2) {
-      void* existing = sk_ro_fwd_find(&ro_fwd, toCopy);
+    // `parallel_map` workers) and read-only bootstrap anonymous-heap objects
+    // retained after `sk_open_persistent_heap` must NEVER have their headers
+    // or string lengths mutated in place; track forwarding out-of-line in
+    // `ro_fwd`.
+    if (gc_owned == 2 || bootstrap_owned) {
+      void* existing = sk_ro_fwd_find(ro_fwd, toCopy);
       if (existing != NULL) {
         *delayed.slot = existing;
         sk_incr_ref_count(existing);
@@ -658,7 +705,7 @@ void* SKIP_intern_shared(void* obj) {
       void* interned_ptr = SKIP_is_string(toCopy)
                                ? SKIP_intern_string(toCopy)
                                : SKIP_intern_obj_internal(st, toCopy, 1);
-      sk_ro_fwd_put(&ro_fwd, toCopy, interned_ptr);
+      sk_ro_fwd_put(ro_fwd, toCopy, interned_ptr);
       *delayed.slot = interned_ptr;
       continue;
     }
@@ -729,8 +776,9 @@ void* SKIP_intern_shared(void* obj) {
   if (sk_intern_gc_oom_resume_hook != NULL) sk_intern_gc_oom_resume_hook();
 #endif
 
-  if (ro_fwd.entries != NULL) {
-    sk_free_size(ro_fwd.entries, ro_fwd.cap * sizeof(sk_ro_fwd_entry_t));
+  if (ro_fwd_local.entries != NULL) {
+    sk_free_size(ro_fwd_local.entries,
+                 ro_fwd_local.cap * sizeof(sk_ro_fwd_entry_t));
   }
   if (pages != NULL) {
     sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
@@ -757,6 +805,12 @@ void* SKIP_intern_shared(void* obj) {
 
   return result;
 }
+
+#ifdef SKIP64
+void* SKIP_intern_shared(void* obj) {
+  return sk_intern_shared_with_ro_fwd(obj, NULL);
+}
+#endif
 
 void* SKIP_intern(void* obj) {
   return sk_new_const(obj);

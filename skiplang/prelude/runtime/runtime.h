@@ -366,6 +366,8 @@ void* SKIP_copy_with_pages(void* obj, size_t nbr_pages, sk_cell_t* pages);
 uint32_t SKIP_getArraySize(char*);
 char* SKIP_get_free_slot(uint32_t);
 void* SKIP_intern(void* obj);
+void* SKIP_intern_const(void* obj, void** slot);
+void SKIP_register_const_slot(void** slot);
 void* SKIP_intern_shared(void* obj);
 void SKIP_invalid_utf8(void);
 SkipInt SKIP_isEq(char* obj1, char* obj2);
@@ -432,6 +434,31 @@ uint32_t sk_get_external_pointer_value(char* obj);
 uint32_t sk_get_magic_number(char* obj);
 void sk_call_external_pointer_destructor(char*, uint32_t);
 int sk_is_nofile_mode(void);
+uint32_t SKIP_is_nofile_mode(void);
+void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
+                               int64_t capacity);
+extern sk_list_t* sk_external_pointers;
+#ifdef SKIP64
+extern char* sk_bootstrap_heap_start;
+extern char* sk_bootstrap_heap_end;
+extern char* sk_bootstrap_blobs_start;
+extern char* sk_bootstrap_blobs_end;
+typedef struct {
+  void* src;
+  void* dst;
+} sk_ro_fwd_entry_t;
+typedef struct {
+  sk_ro_fwd_entry_t* entries;
+  size_t cap;
+  size_t len;
+} sk_ro_fwd_t;
+void* sk_intern_shared_with_ro_fwd(void* obj, sk_ro_fwd_t* ro_fwd_ext);
+void sk_ro_fwd_free(sk_ro_fwd_t* m);
+void sk_rebind_consts_for_persistent_heap(int is_create);
+void sk_open_persistent_heap(const char* fileName, int is_create,
+                             size_t icapacity);
+int32_t SKIP_disable_runtime_cli_args(void);
+#endif
 void sk_check_has_lock(void);
 void sk_free_obj(sk_stack_t* st, char* obj);
 void sk_free_external_pointers(void);

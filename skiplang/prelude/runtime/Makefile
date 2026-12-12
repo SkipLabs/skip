@@ -35,7 +35,8 @@ CFILES=\
 NATIVE_FILES=\
 	consts.c \
 	palloc.c \
-	posix.c
+	posix.c \
+	runtime_cli_default.c
 
 CFILES32=$(CFILES) runtime32_specific.c
 BCFILES32=magic.bc $(CFILES32:.c=.bc)
