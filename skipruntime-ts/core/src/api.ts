@@ -626,6 +626,11 @@ export interface Resource<
   ): AbstractEagerCollection;
 }
 
+export interface Store<K extends Json, V extends Json> {
+  load(): Promise<Entry<K, V>[]>;
+  save(data: Entry<K, V>[]): Promise<void>;
+}
+
 /**
  * Constructor type for a `Resource`.
  *
@@ -655,8 +660,8 @@ export type ResourceClass<
  */
 export type InitialData<Inputs extends NamedEagerCollections> = {
   [Name in keyof Inputs]: Inputs[Name] extends EagerCollection<infer K, infer V>
-    ? Entry<K, V>[]
-    : Entry<Json, Json>[];
+    ? Entry<K, V>[] | Store<K, V>
+    : Entry<Json, Json>[] | Store<Json, Json>;
 };
 
 /**
@@ -685,9 +690,9 @@ export class InputDefinition<
   K extends Json,
   V extends Json,
 > extends AbstractInputDefinition {
-  readonly initial: readonly Entry<K, V>[];
+  readonly initial: readonly Entry<K, V>[] | Store<K, V>;
 
-  constructor(initial: readonly Entry<K, V>[] = []) {
+  constructor(initial: readonly Entry<K, V>[] | Store<K, V> = []) {
     super(inputDefinitionBrand);
     this.initial = initial;
   }

@@ -54,6 +54,10 @@ CJSON SkipRuntime_Runtime__getForKey(char* resource, CJObject jsonParams,
 CJSON SkipRuntime_Runtime__update(char* input, CJSON values);
 double SkipRuntime_Runtime__fork(char* input);
 double SkipRuntime_Runtime__merge(CJArray);
+SKMergeState SkipRuntime_Runtime__startMerge(CJArray);
+double SkipRuntime_Runtime__endMerge(SKMergeState);
+double SkipRuntime_Runtime__abortMerge(SKMergeState);
+
 double SkipRuntime_Runtime__abortFork();
 uint32_t SkipRuntime_Runtime__forkExists(char* input);
 CJSON SkipRuntime_Runtime__reload(SKService service);
@@ -716,6 +720,57 @@ Napi::Value MergeOfRuntime(const Napi::CallbackInfo& info) {
   return result;
 }
 
+Napi::Value StartMergeOfRuntime(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() != 1) {
+    throw Napi::TypeError::New(env, "Must have one parameter.");
+  }
+  if (!info[0].IsExternal()) {
+    throw Napi::TypeError::New(env, "The parameter must be a pointer.");
+  }
+  Napi::Value result;
+  NatTryCatch(env, [&result, &info, env](Napi::Env) {
+    SKMergeState skstate = SkipRuntime_Runtime__startMerge(
+        info[0].As<Napi::External<void>>().Data());
+    result = Napi::External<void>::New(env, skstate);
+  });
+  return result;
+}
+
+Napi::Value EndMergeOfRuntime(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() != 1) {
+    throw Napi::TypeError::New(env, "Must have one parameter.");
+  }
+  if (!info[0].IsExternal()) {
+    throw Napi::TypeError::New(env, "The parameter must be a pointer.");
+  }
+  Napi::Value result;
+  NatTryCatch(env, [&result, &info, env](Napi::Env) {
+    double skerror = SkipRuntime_Runtime__endMerge(
+        info[0].As<Napi::External<void>>().Data());
+    result = Napi::Number::New(env, skerror);
+  });
+  return result;
+}
+
+Napi::Value AbortMergeOfRuntime(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() != 1) {
+    throw Napi::TypeError::New(env, "Must have one parameter.");
+  }
+  if (!info[0].IsExternal()) {
+    throw Napi::TypeError::New(env, "The parameter must be a pointer.");
+  }
+  Napi::Value result;
+  NatTryCatch(env, [&result, &info, env](Napi::Env) {
+    double skerror = SkipRuntime_Runtime__abortMerge(
+        info[0].As<Napi::External<void>>().Data());
+    result = Napi::Number::New(env, skerror);
+  });
+  return result;
+}
+
 Napi::Value AbortForkOfRuntime(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   Napi::Value result;
@@ -843,6 +898,12 @@ Napi::Value GetToJSBinding(const Napi::CallbackInfo& info) {
   AddFunction(env, binding, "SkipRuntime_Runtime__update", UpdateOfRuntime);
   AddFunction(env, binding, "SkipRuntime_Runtime__fork", ForkOfRuntime);
   AddFunction(env, binding, "SkipRuntime_Runtime__merge", MergeOfRuntime);
+  AddFunction(env, binding, "SkipRuntime_Runtime__startMerge",
+              StartMergeOfRuntime);
+  AddFunction(env, binding, "SkipRuntime_Runtime__endMerge",
+              EndMergeOfRuntime);
+  AddFunction(env, binding, "SkipRuntime_Runtime__abortMerge",
+              AbortMergeOfRuntime);
   AddFunction(env, binding, "SkipRuntime_Runtime__abortFork",
               AbortForkOfRuntime);
   AddFunction(env, binding, "SkipRuntime_Runtime__forkExists",
