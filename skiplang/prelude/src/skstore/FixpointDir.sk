@@ -315,6 +315,8 @@ class FixpointDir private {
   // `EHandle<K, V>` at `outName`. Must be called once per `outName` (never
   // re-invoked on an existing directory). Keys `K` and join group keys must
   // have injective `toString()` (distinct keys must not share `toString()`).
+  // In a one-shot `Context`, runs a single cold build on the first non-empty
+  // sync and rejects subsequent multi-wave incremental re-syncs.
   static fun create<RK: Key, RV: File, K: Key, V: File>(
     keyType: Key ~> K,
     valType: File ~> V,
@@ -428,7 +430,9 @@ class FixpointDir private {
   // `domain` returns `true` (as an external constant below level 0) instead of
   // `false`. The cold build evaluates keys in regions that allocate about
   // `collectThresholdBytes` each (0 evaluates them all in the caller's
-  // region), reclaiming everything but the evaluation results.
+  // region), reclaiming everything but the evaluation results. In a one-shot
+  // `Context`, runs a single cold build on the first non-empty sync and
+  // rejects subsequent multi-wave incremental re-syncs.
   static fun createBool<K: Key, DV: File>(
     keyType: Key ~> K,
     context: mutable Context,
@@ -552,7 +556,18 @@ class FixpointDir private {
     if (hasJoinPayload) {
       _ = static::mkDir(context, joinOutName);
     };
-    _ = static::mkDir(context, outName.sub("fp-rev"));
+    revName = outName.sub("fp-rev");
+    _ = static::mkDir(context, revName);
+    if (context.isOneShot()) {
+      context.addReleaseUpstream(outName, rootsSinkName);
+      context.addReleaseUpstream(outName, depsSinkName);
+      context.addReleaseUpstream(revName, rootsSinkName);
+      context.addReleaseUpstream(revName, depsSinkName);
+      if (hasJoinPayload) {
+        context.addReleaseUpstream(joinOutName, rootsSinkName);
+        context.addReleaseUpstream(joinOutName, depsSinkName);
+      }
+    };
 
     // Initial cold build from current roots.
     driver.sync(context, None(), None());
@@ -591,6 +606,15 @@ class FixpointDir private {
 
   private fun revName(): DirName {
     this.outName.sub("fp-rev")
+  }
+
+  private fun readRevision(context: readonly Context): Int {
+    context.unsafeMaybeGetEagerDir(this.revName()) match {
+    | Some(dir) ->
+      arr = dir.getArrayRaw(IID(0));
+      if (arr.isEmpty()) 0 else IntFile::type(arr[0]).value
+    | None() -> 0
+    }
   }
 
   private fun writeRevision(context: mutable Context, rev: Int): void {
@@ -864,9 +888,15 @@ class FixpointDir private {
           SortedSet::createFromItems(rawEdges).toArray()
         };
         if (!newE.isEmpty() || !payload.isEmpty()) {
-          work.joinMatches.push(
-            (pair.group, pair.left, pair.right, newE, payload, Array[]),
-          );
+          if (!context.isOneShot()) {
+            work.joinMatches.push(
+              (pair.group, pair.left, pair.right, newE, payload, Array[]),
+            )
+          } else if (this.callbacks.hasJoinPayload && !payload.isEmpty()) {
+            work.joinMatches.push(
+              (pair.group, pair.left, pair.right, Array[], payload, Array[]),
+            )
+          };
           for (t in newE) work.enqueue(t)
         }
       };
@@ -909,9 +939,15 @@ class FixpointDir private {
         pair = pairs[from + j];
         (newE, payload, newR) = evaluated[j];
         if (!newE.isEmpty() || !payload.isEmpty() || !newR.isEmpty()) {
-          work.joinMatches.push(
-            (pair.group, pair.left, pair.right, newE, payload, newR),
-          );
+          if (!context.isOneShot()) {
+            work.joinMatches.push(
+              (pair.group, pair.left, pair.right, newE, payload, newR),
+            )
+          } else if (this.callbacks.hasJoinPayload && !payload.isEmpty()) {
+            work.joinMatches.push(
+              (pair.group, pair.left, pair.right, Array[], payload, Array[]),
+            )
+          };
           for (t in newE) work.enqueue(t)
         }
       };
@@ -969,10 +1005,12 @@ class FixpointDir private {
         k = batch[j];
         kStr = k.toString();
         (values, newEdges, newJoins, newReads) = results[j];
-        work.nodes.set(
-          kStr,
-          (k, FixpointNode(newEdges, newJoins, newReads), values),
-        );
+        storedNode = if (context.isOneShot()) {
+          FixpointNode(Array[], Array[], Array[])
+        } else {
+          FixpointNode(newEdges, newJoins, newReads)
+        };
+        work.nodes.set(kStr, (k, storedNode, values));
         for (t in newEdges) work.enqueue(t);
         for ((group, isLeft) in newJoins) {
           gStr = group.toString();
@@ -1094,6 +1132,25 @@ class FixpointDir private {
       nextJ = jDir.bulkInitFixed(context, joinRows);
       context.setDir(nextJ)
     });
+
+    if (context.isOneShot()) {
+      nextRev = if (
+        !nodePairs.isEmpty() ||
+        !outRows.isEmpty() ||
+        !joinRows.isEmpty() ||
+        prevRevision == 0
+      ) {
+        prevRevision + 1
+      } else {
+        prevRevision
+      };
+      if (nextRev != prevRevision) {
+        this.writeRevision(context, nextRev)
+      };
+      context.dropDir(this.stateName);
+      context.dropDir(this.depsName);
+      return void
+    };
 
     // Build balanced SortedMaps / SortedSets in O(N) after sorting.
     nodePairs.sortBy(p ~> p.i0);
@@ -1235,6 +1292,30 @@ class FixpointDir private {
     changedRootsOpt: ?SortedSet<Key>,
     dirtyDepsOpt: ?SortedSet<Key>,
   ): void {
+    if (context.isOneShot()) {
+      if (
+        this.readRevision(context) > 0 ||
+        context.unsafeMaybeGetEagerDir(this.depsName).isNone()
+      ) {
+        invariant_violation(
+          `FixpointDir incremental re-sync is not supported in one-shot Context (${
+            this.outName
+          })`,
+        )
+      };
+      outDir = context.unsafeGetEagerDir(this.outName);
+      joinDirOpt = if (this.callbacks.hasJoinPayload) {
+        Some(context.unsafeGetEagerDir(this.joinOutName))
+      } else {
+        None()
+      };
+      newRoots = this.readAllRoots(context);
+      if (!newRoots.isEmpty()) {
+        depsTimeStack = context.unsafeGetEagerDir(this.depsName).getTimeStack();
+        this.coldBuild(context, newRoots, outDir, joinDirOpt, depsTimeStack, 0);
+      };
+      return void
+    };
     state = this.loadState(context);
     outDir = context.unsafeGetEagerDir(this.outName);
     joinDirOpt = if (this.callbacks.hasJoinPayload) {
@@ -2175,7 +2256,14 @@ private class BoolFixpointDir private {
     );
 
     _ = static::mkDir(context, outName);
-    _ = static::mkDir(context, outName.sub("fp-rev"));
+    revName = outName.sub("fp-rev");
+    _ = static::mkDir(context, revName);
+    if (context.isOneShot()) {
+      context.addReleaseUpstream(outName, domainSinkName);
+      context.addReleaseUpstream(outName, depsSinkName);
+      context.addReleaseUpstream(revName, domainSinkName);
+      context.addReleaseUpstream(revName, depsSinkName);
+    };
 
     driver.sync(context, None(), None());
     EHandle(keyType, IntFile::type, outName)
@@ -2205,6 +2293,15 @@ private class BoolFixpointDir private {
 
   private fun revName(): DirName {
     this.outName.sub("fp-rev")
+  }
+
+  private fun readRevision(context: readonly Context): Int {
+    context.unsafeMaybeGetEagerDir(this.revName()) match {
+    | Some(dir) ->
+      arr = dir.getArrayRaw(IID(0));
+      if (arr.isEmpty()) 0 else IntFile::type(arr[0]).value
+    | None() -> 0
+    }
   }
 
   private fun writeRevision(context: mutable Context, rev: Int): void {
@@ -2466,11 +2563,34 @@ private class BoolFixpointDir private {
     // `outDir` in one sorted bulk pass, and build persisted `SortedMap`s in O(N).
     tick = TickRange::create(context.getTick());
     outRows = mutable Vector<FixedRow<Key, Array<File>>>[];
+    oneFile: Array<File> = Array[IntFile(1)];
+    if (context.isOneShot()) {
+      for (i in Range(0, n)) {
+        if (levelByIdx[i] >= 0) {
+          k = domainKeys[i];
+          outRows.push(
+            FixedRow(k, oneFile, Path::create(this.outName, k), tick),
+          )
+        }
+      };
+      !outDir = outDir.bulkInitFixed(context, outRows);
+      context.setDir(outDir);
+      nextRev = if (!outRows.isEmpty() || prevRevision == 0) {
+        prevRevision + 1
+      } else {
+        prevRevision
+      };
+      if (nextRev != prevRevision) {
+        this.writeRevision(context, nextRev)
+      };
+      context.dropDir(this.stateName);
+      context.dropDir(this.depsName);
+      return void
+    };
     nodePairs = mutable Vector<(Key, BoolFixpointNode)>[];
     levelPairs = mutable Vector<(Key, Int)>[];
     finalRdepsByIdx = Array::fillBy(n, _ -> mutable Vector<Key>[]);
     extraRdeps = mutable UnorderedMap<String, (Key, mutable Vector<Key>)>[];
-    oneFile: Array<File> = Array[IntFile(1)];
     for (i in Range(0, n)) {
       k = domainKeys[i];
       node = nodeByIdx[i];
@@ -2546,6 +2666,29 @@ private class BoolFixpointDir private {
     changedDomainOpt: ?SortedSet<Key>,
     dirtyDepsOpt: ?SortedSet<Key>,
   ): void {
+    if (context.isOneShot()) {
+      if (
+        this.readRevision(context) > 0 ||
+        context.unsafeMaybeGetEagerDir(this.depsName).isNone()
+      ) {
+        invariant_violation(
+          `BoolFixpointDir incremental re-sync is not supported in one-shot Context (${
+            this.outName
+          })`,
+        )
+      };
+      outDir = context.unsafeGetEagerDir(this.outName);
+      domainDir = context.unsafeGetEagerDir(this.domainName);
+      domainKeys = mutable Vector<Key>[];
+      for ((k, iter) in domainDir.getFileIter(context, None())) {
+        if (iter.next().isSome()) domainKeys.push(k)
+      };
+      if (!domainKeys.isEmpty()) {
+        depsTimeStack = context.unsafeGetEagerDir(this.depsName).getTimeStack();
+        this.coldBuild(context, domainKeys.toArray(), outDir, depsTimeStack, 0);
+      };
+      return void
+    };
     state = this.loadState(context);
     outDir = context.unsafeGetEagerDir(this.outName);
     depsTimeStack = context.unsafeGetEagerDir(this.depsName).getTimeStack();

@@ -140,12 +140,19 @@ untracked fun main(): void {
                     self.assertEqual(
                         subprocess.check_output([binary]), self.EXPECTED
                     )
-                    if flags[0] in ("--codegen-units=4", "--codegen-units=8"):
+                    if mode == ["--no-incremental-backend"] and flags[0] in (
+                        "--codegen-units=4",
+                        "--codegen-units=8",
+                    ):
                         self.assertIn("native/compile_asm_files", result.stderr)
 
     def test_ir_determinism_linkage_and_preamble_inlining(self):
-        first, _ = self.compile("det1", "--one-shot", "--codegen-units=4")
-        second, _ = self.compile("det2", "--one-shot", "--codegen-units=4")
+        first, _ = self.compile(
+            "det1", "--no-incremental-backend", "--codegen-units=4"
+        )
+        second, _ = self.compile(
+            "det2", "--no-incremental-backend", "--codegen-units=4"
+        )
         dir1 = Path(f"{first}.objs")
         dir2 = Path(f"{second}.objs")
         self.assertTrue(dir1.is_dir())
@@ -190,13 +197,15 @@ untracked fun main(): void {
         )
 
     def test_stale_artifacts_cleaned_on_unit_count_change(self):
-        binary, _ = self.compile("shrink", "--one-shot", "--codegen-units=4")
+        binary, _ = self.compile(
+            "shrink", "--no-incremental-backend", "--codegen-units=4"
+        )
         objs = Path(f"{binary}.objs")
         self.assertTrue((objs / "cgu_3.ll").exists())
         self.assertTrue((objs / "cgu_3.o").exists())
 
         # Shrinking to 2 units removes stale shards 2..3.
-        self.compile("shrink", "--one-shot", "--codegen-units=2")
+        self.compile("shrink", "--no-incremental-backend", "--codegen-units=2")
         self.assertTrue((objs / "cgu_0.ll").exists())
         self.assertTrue((objs / "cgu_1.ll").exists())
         self.assertFalse((objs / "cgu_2.ll").exists())
@@ -204,13 +213,16 @@ untracked fun main(): void {
         self.assertFalse((objs / "cgu_3.o").exists())
 
         # Switching back to monolithic removes `.objs/` completely.
-        self.compile("shrink", "--one-shot", "--codegen-units=1")
+        self.compile("shrink", "--no-incremental-backend", "--codegen-units=1")
         self.assertFalse(objs.exists())
         self.assertTrue(Path(f"{binary}.ll").exists())
 
     def test_no_link_emits_precompiled_objects_and_links_cleanly(self):
         binary, result = self.compile(
-            "nolink", "--one-shot", "--no-link", "--codegen-units=4"
+            "nolink",
+            "--no-incremental-backend",
+            "--no-link",
+            "--codegen-units=4",
         )
         lines = result.stdout.splitlines()
         command = lines[
@@ -228,7 +240,10 @@ untracked fun main(): void {
     @unittest.skipUnless(shutil.which("llvm-link"), "llvm-link is required")
     def test_llvm_link_promotion_of_cgu_shards_compiles_and_runs(self):
         binary, result = self.compile(
-            "promo", "--one-shot", "--no-link", "--codegen-units=4"
+            "promo",
+            "--no-incremental-backend",
+            "--no-link",
+            "--codegen-units=4",
         )
         lines = result.stdout.splitlines()
         command = lines[
@@ -278,7 +293,7 @@ untracked fun main(): void {
                 os.environ["SKC_FUNCTION_TEST_COMPILER"],
                 "--release",
                 "-O2",
-                "--one-shot",
+                "--no-incremental-backend",
                 "--emit=cdylib",
                 "--no-link",
                 "--verbose",
@@ -313,7 +328,10 @@ untracked fun main(): void {
             self.assertIn(" -fPIC ", cmd)
 
         ir_out, _ = self.compile(
-            "single.ll", "--one-shot", "--emit=llvm-ir", "--codegen-units=4"
+            "single.ll",
+            "--no-incremental-backend",
+            "--emit=llvm-ir",
+            "--codegen-units=4",
         )
         self.assertTrue(ir_out.is_file())
         self.assertFalse(Path(f"{ir_out}.objs").exists())
@@ -322,7 +340,7 @@ untracked fun main(): void {
     def test_env_var_precedence_last_wins_and_validation(self):
         binary, result = self.compile(
             "env_only",
-            "--one-shot",
+            "--no-incremental-backend",
             extra_env={"SKC_CODEGEN_UNITS": "3"},
         )
         self.assertEqual(subprocess.check_output([binary]), self.EXPECTED)
@@ -333,7 +351,7 @@ untracked fun main(): void {
         # CLI flag overrides env var; last CLI flag wins when repeated.
         binary2, result2 = self.compile(
             "cli_override",
-            "--one-shot",
+            "--no-incremental-backend",
             "--codegen-units=4",
             "--codegen-units",
             "1",
@@ -347,7 +365,7 @@ untracked fun main(): void {
             with self.subTest(bad=bad):
                 _, res = self.compile(
                     f"bad_{bad}",
-                    "--one-shot",
+                    "--no-incremental-backend",
                     f"--codegen-units={bad}",
                     success=False,
                 )
@@ -356,7 +374,7 @@ untracked fun main(): void {
 
         _, bad_workers = self.compile(
             "bad_workers",
-            "--one-shot",
+            "--no-incremental-backend",
             "--codegen-units=2",
             success=False,
             extra_env={"SKC_CODEGEN_WORKERS": "0"},
@@ -374,7 +392,7 @@ untracked fun main(): void {
                 preamble.write_text(snippet)
                 binary, result = self.compile(
                     f"opaque_{label}",
-                    "--one-shot",
+                    "--no-incremental-backend",
                     "--codegen-units=4",
                     extra_env={"SKC_PREAMBLE": str(preamble)},
                 )
@@ -397,7 +415,7 @@ untracked fun main(): void {
 
         binary, _ = self.compile(
             "from_reactive",
-            "--one-shot",
+            "--no-incremental-backend",
             "--debug-info",
             "--codegen-units=4",
         )
@@ -448,7 +466,7 @@ untracked fun main(): void {
         start = time.monotonic()
         binary, result = self.compile(
             "worker_fail",
-            "--one-shot",
+            "--no-incremental-backend",
             "--codegen-units=4",
             success=False,
             extra_env={

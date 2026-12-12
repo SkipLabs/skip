@@ -10,6 +10,7 @@ class ParallelContextFilter(
 class ParallelContextReads(
   reads: SortedSet<Path>,
   filters: List<ParallelContextFilter>,
+  oneShotReadDirs: SortedSet<DirName> = SortedSet[],
 )
 
 // Only immutable directory/global state is shared. A compatibility Context is
@@ -33,6 +34,7 @@ mutable class ParallelReader private {
   private mutable requests: SortedSet<Path> = SortedSet[],
   private mutable contextRequests: SortedSet<Path> = SortedSet[],
   private mutable filters: List<ParallelContextFilter> = List[],
+  private mutable oneShotReadDirs: SortedSet<DirName> = SortedSet[],
 } {
   static fun create(snapshot: ParallelSnapshot): mutable this {
     mutable static{snapshot}
@@ -65,6 +67,9 @@ mutable class ParallelReader private {
     log = context.parallelReadLog();
     this.!contextRequests = this.contextRequests.union(log.reads);
     this.!filters = log.filters.concat(this.filters);
+    if (!log.oneShotReadDirs.isEmpty()) {
+      this.!oneShotReadDirs = this.oneShotReadDirs.union(log.oneShotReadDirs)
+    }
   }
 
   readonly fun getContextRequests(): SortedSet<Path> {
@@ -72,6 +77,9 @@ mutable class ParallelReader private {
   }
   readonly fun getFilters(): List<ParallelContextFilter> {
     this.filters
+  }
+  readonly fun getOneShotReadDirs(): SortedSet<DirName> {
+    this.oneShotReadDirs
   }
 }
 
@@ -117,6 +125,7 @@ class ParallelRowResult(
   contextReads: SortedSet<Path> = SortedSet[],
   filters: List<ParallelContextFilter> = List[],
   reusedOutputs: Int = 0,
+  oneShotReadDirs: SortedSet<DirName> = SortedSet[],
 )
 
 class ParallelOutcome(result: ?ParallelRowResult, exception: ?.Exception)
@@ -158,6 +167,7 @@ class ParallelMapJob(
             reader.getContextRequests(),
             reader.getFilters(),
             reused,
+            reader.getOneShotReadDirs(),
           ),
         ),
         None(),
@@ -400,6 +410,15 @@ class ParallelReplayMapper(
     context.!newDirs = context.newDirs.union(prepared.dirs);
     result = prepared.result;
     context.!reads = context.reads.union(result.contextReads);
+    if (context.isOneShot()) {
+      for (dirName in result.oneShotReadDirs) {
+        context.recordOneShotReadDir(dirName)
+      };
+      for (path in prepared.reads) context.recordOneShotReadDir(path.dirName);
+      for (path in result.contextReads) {
+        context.recordOneShotReadDir(path.dirName)
+      }
+    };
     for (path in result.contextReads) {
       // Preserve lazy-cache reference/retention bookkeeping on the main thread.
       context.unsafeMaybeGetDir(path.dirName) match {

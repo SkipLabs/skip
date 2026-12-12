@@ -155,91 +155,7 @@ untracked fun main(): void {
         self.assertEqual(result.returncode, 0, output[-16000:])
         return result
 
-    def test_oneshot_devirtualizes_final_base_and_iterator_methods(self):
-        ll_path = self.root / "oneshot.ll"
-        self.run_skc(
-            "--release",
-            "--one-shot",
-            "--no-inline",
-            "--emit",
-            "llvm-ir",
-            "--export-function-as",
-            "main=skip_main",
-            str(self.source),
-            "-o",
-            str(ll_path),
-        )
-        ll_text = ll_path.read_text()
-        all_vtables_match = re.search(
-            r"@\.allVTables\s*=\s*.*?\{(.*?)^\}",
-            ll_text,
-            re.DOTALL | re.MULTILINE,
-        )
-        self.assertIsNotNone(
-            all_vtables_match, "Expected @.allVTables struct in vtable IR"
-        )
-        all_vtables = all_vtables_match.group(1)
-
-        # Final base-class methods and devirtualized Iterator combinators must
-        # not occupy vtable slots.
-        for sym in (
-            "DevirtBox__finalTransform",
-            "Iterator__map",
-            "Iterator__collect",
-            "Iterator__values",
-            "Iterator__concat",
-        ):
-            self.assertIsNone(
-                re.search(
-                    rf"@{sym}(?:\.\d+)?\b|@sk\.{sym}(?:\.\d+)?\b", all_vtables
-                ),
-                f"Unexpected vtable entry for {sym}",
-            )
-
-        # Covariant fan-out must not compile per-subtype copies of final methods.
-        defined_final = re.findall(
-            r"^define\b[^\n]*@[^\n]*DevirtBox__finalTransform\b[^\n]*",
-            ll_text,
-            re.MULTILINE,
-        )
-        self.assertEqual(
-            len(defined_final),
-            1,
-            f"Expected single DevirtBox<Animal>::finalTransform, got: {defined_final}",
-        )
-        for sub in ("ValuesIterator", "genCat", "MapIterator", "concat"):
-            self.assertIsNone(
-                re.search(
-                    rf"^define\b[^\n]*@[^\n]*{sub}[^\n]*__map\b",
-                    ll_text,
-                    re.MULTILINE,
-                ),
-                f"Unexpected per-subtype Iterator::map copy for {sub}",
-            )
-
-        # Unoverridden overridable method on a non-covariant call with
-        # heterogeneous subclass tparam arities is devirtualized by peephole.
-        self.assertNotIn("InvariantBase__unoverriddenHint", all_vtables)
-
-        # Overridden overridable method and @cpp_virtual must remain in vtables.
-        self.assertIn("DogBox__kindTag", all_vtables)
-        self.assertIn("DevirtBox__kindTag", all_vtables)
-        self.assertIn("DevirtBox__forcedVirtual", all_vtables)
-
-    def test_reactive_devirtualizes_final_base_and_iterator_methods(self):
-        ll_path = self.root / "reactive.ll"
-        self.run_skc(
-            "--release",
-            "--no-inline",
-            "--emit",
-            "llvm-ir",
-            "--export-function-as",
-            "main=skip_main",
-            str(self.source),
-            "-o",
-            str(ll_path),
-        )
-        ll_text = ll_path.read_text()
+    def _assert_devirtualized_vtables(self, ll_text):
         # Final base-class methods and devirtualized Iterator combinators must
         # not appear as method slots in any of the DevirtBox / Iterator<Animal>
         # concrete subclass vtables (exclude generator class names like
@@ -251,7 +167,7 @@ untracked fun main(): void {
             re.MULTILINE,
         )
         self.assertTrue(
-            vtable_lines, "Expected sk.vtable globals in reactive IR"
+            vtable_lines, "Expected sk.vtable globals in emitted IR"
         )
         target_vtables = "\n".join(
             line
@@ -283,9 +199,7 @@ untracked fun main(): void {
             "Iterator::concat::Generator<Animal, Animal>",
             "Iterator.MapIterator<Animal, String>",
         ):
-            self.assertIn(
-                cls, target_vtables, f"Missing reactive vtable for {cls}"
-            )
+            self.assertIn(cls, target_vtables, f"Missing vtable for {cls}")
         for sym in (
             "DevirtBox::finalTransform",
             "InvariantBase::unoverriddenHint",
@@ -298,7 +212,7 @@ untracked fun main(): void {
                 re.search(
                     rf'ptr @"sk\.{re.escape(sym)}(?:<|")', target_vtables
                 ),
-                f"Unexpected reactive vtable slot for {sym}",
+                f"Unexpected vtable slot for {sym}",
             )
 
         # Only one DevirtBox::finalTransform specialization should be defined
@@ -311,13 +225,44 @@ untracked fun main(): void {
         self.assertEqual(
             len(defined_final),
             1,
-            f"Expected single reactive DevirtBox::finalTransform, got: {defined_final}",
+            f"Expected single DevirtBox::finalTransform, got: {defined_final}",
         )
 
         # Overridden overridable method and @cpp_virtual must remain in vtables.
         self.assertIn("DogBox::kindTag", target_vtables)
         self.assertIn("DevirtBox::kindTag", target_vtables)
         self.assertIn("DevirtBox::forcedVirtual", target_vtables)
+
+    def test_oneshot_devirtualizes_final_base_and_iterator_methods(self):
+        ll_path = self.root / "oneshot.ll"
+        self.run_skc(
+            "--release",
+            "--one-shot",
+            "--no-inline",
+            "--emit",
+            "llvm-ir",
+            "--export-function-as",
+            "main=skip_main",
+            str(self.source),
+            "-o",
+            str(ll_path),
+        )
+        self._assert_devirtualized_vtables(ll_path.read_text())
+
+    def test_reactive_devirtualizes_final_base_and_iterator_methods(self):
+        ll_path = self.root / "reactive.ll"
+        self.run_skc(
+            "--release",
+            "--no-inline",
+            "--emit",
+            "llvm-ir",
+            "--export-function-as",
+            "main=skip_main",
+            str(self.source),
+            "-o",
+            str(ll_path),
+        )
+        self._assert_devirtualized_vtables(ll_path.read_text())
 
     def test_runtime_behavior_across_backends(self):
         for name, extra in (
@@ -463,47 +408,34 @@ untracked fun main(): void {
                     str(ll_path),
                 )
                 ll_text = ll_path.read_text()
-                if name == "oneshot":
-                    m = re.search(
-                        r"@\.allVTables\s*=\s*.*?\{(.*?)^\}",
-                        ll_text,
-                        re.DOTALL | re.MULTILINE,
-                    )
-                    self.assertIsNotNone(m, "Missing @.allVTables")
-                    vtable_text = m.group(1)
-                    self.assertNotIn("FromFinal__f", vtable_text)
-                    self.assertNotIn("MidLvl__lvl", vtable_text)
-                    self.assertIn("FromVirt__f", vtable_text)
-                    self.assertIn("FV2__f", vtable_text)
-                else:
-                    vtable_lines = re.findall(
-                        r'^@"?sk\.vtable\.[^\n]+',
-                        ll_text,
-                        re.MULTILINE,
-                    )
-                    self.assertTrue(
-                        vtable_lines,
-                        "Expected sk.vtable globals in reactive IR",
-                    )
-                    target_vtables = "\n".join(
-                        line
-                        for line in vtable_lines
-                        if any(
-                            cls in line.split("=", 1)[0]
-                            for cls in (
-                                "FV1",
-                                "FV2",
-                                "FF1",
-                                "FF2",
-                                "MidLeaf1",
-                                "MidLeaf2",
-                            )
+                vtable_lines = re.findall(
+                    r'^@"?sk\.vtable\.[^\n]+',
+                    ll_text,
+                    re.MULTILINE,
+                )
+                self.assertTrue(
+                    vtable_lines,
+                    "Expected sk.vtable globals in emitted IR",
+                )
+                target_vtables = "\n".join(
+                    line
+                    for line in vtable_lines
+                    if any(
+                        cls in line.split("=", 1)[0]
+                        for cls in (
+                            "FV1",
+                            "FV2",
+                            "FF1",
+                            "FF2",
+                            "MidLeaf1",
+                            "MidLeaf2",
                         )
                     )
-                    self.assertNotIn("FromFinal::f", target_vtables)
-                    self.assertNotIn("MidLvl::lvl", target_vtables)
-                    self.assertIn("FromVirt::f", target_vtables)
-                    self.assertIn("FV2::f", target_vtables)
+                )
+                self.assertNotIn("FromFinal::f", target_vtables)
+                self.assertNotIn("MidLvl::lvl", target_vtables)
+                self.assertIn("FromVirt::f", target_vtables)
+                self.assertIn("FV2::f", target_vtables)
 
     def test_reactive_incremental_inhabitation_transitions(self):
         # Exercise RNodeInhabitedQuery / RNodeInhabited / RNodeFinalBaseCall

@@ -1758,13 +1758,25 @@ private fun findOobObstackAccesses(
       if (
         trimmed.contains(" = ") &&
         (trimmed.contains("@SKIP_Obstack_alloc(") ||
-          trimmed.contains("@SKIP_Obstack_calloc("))
+          trimmed.contains("@SKIP_Obstack_calloc(") ||
+          trimmed.contains("@SKIP_gc_alloc_noscan_inl(") ||
+          trimmed.contains("@SKIP_gc_alloc_scan_inl(") ||
+          trimmed.contains("@SKIP_gc_alloc_noscan(") ||
+          trimmed.contains("@SKIP_gc_alloc_scan("))
       ) {
         lhs = trimmed.splitFirst(" = ").i0.trim();
         afterCall = if (trimmed.contains("@SKIP_Obstack_calloc(")) {
           trimmed.splitFirst("@SKIP_Obstack_calloc(").i1
-        } else {
+        } else if (trimmed.contains("@SKIP_Obstack_alloc(")) {
           trimmed.splitFirst("@SKIP_Obstack_alloc(").i1
+        } else if (trimmed.contains("@SKIP_gc_alloc_noscan_inl(")) {
+          trimmed.splitFirst("@SKIP_gc_alloc_noscan_inl(").i1
+        } else if (trimmed.contains("@SKIP_gc_alloc_scan_inl(")) {
+          trimmed.splitFirst("@SKIP_gc_alloc_scan_inl(").i1
+        } else if (trimmed.contains("@SKIP_gc_alloc_noscan(")) {
+          trimmed.splitFirst("@SKIP_gc_alloc_noscan(").i1
+        } else {
+          trimmed.splitFirst("@SKIP_gc_alloc_scan(").i1
         };
         argStr = afterCall.splitFirst(")").i0.trim();
         argParts = argStr.split(" ");
@@ -1930,34 +1942,40 @@ private fun wasm32ObjectAllocSizes(): void {
     );
     llText = FileSystem.readTextFile(llPath);
 
-    // 1. Exact wasm32 allocation sizes (vtable = 4B + 8B-padded fields).
+    // 1. Exact wasm32 allocation sizes under reactive --one-shot (--gc):
+    //    vtable (4B) + packed fields (CellI32 = 8B, TripleI32 = 16B).
     fnCellI32 = extractLLVMFunction(llText, "@sk.makeCellI32").fromSome(
       "missing @sk.makeCellI32",
     );
-    T.expectTrue(fnCellI32.contains("@SKIP_Obstack_alloc(i32 12)"), fnCellI32);
+    T.expectTrue(
+      fnCellI32.contains("@SKIP_gc_alloc_noscan_inl(i32 8)"),
+      fnCellI32,
+    );
 
     fnTriple = extractLLVMFunction(llText, "@sk.makeTripleI32").fromSome(
       "missing @sk.makeTripleI32",
     );
-    T.expectTrue(fnTriple.contains("@SKIP_Obstack_alloc(i32 20)"), fnTriple);
+    T.expectTrue(
+      fnTriple.contains("@SKIP_gc_alloc_noscan_inl(i32 16)"),
+      fnTriple,
+    );
 
-    // Coalesced 12B objects round to 16B each (32B total, second at offset 16).
+    // Under --gc, each CellI32 is allocated individually at exact 8B size.
     fnTwo = extractLLVMFunction(llText, "@sk.makeTwoCellI32").fromSome(
       "missing @sk.makeTwoCellI32",
     );
-    T.expectTrue(fnTwo.contains("@SKIP_Obstack_alloc(i32 32)"), fnTwo);
-    T.expectTrue(fnTwo.contains("getelementptr inbounds i8, ptr %"), fnTwo);
-    T.expectTrue(
-      fnTwo.contains(", i64 16,") || fnTwo.contains(", i64 16\n"),
+    T.expectEq(
+      fnTwo.split("@SKIP_gc_alloc_noscan_inl(i32 8)").size() - 1,
+      2,
       fnTwo,
     );
 
-    // `with` shallowClone uses the same 20B size (not 16B).
+    // `with` shallowClone uses vtable-driven sizing (`i32 0`) under --gc.
     fnClone = extractLLVMFunction(llText, "@sk.cloneTripleI32").fromSome(
       "missing @sk.cloneTripleI32",
     );
     T.expectTrue(
-      fnClone.contains("@SKIP_Obstack_shallowClone(i32 20,"),
+      fnClone.contains("@SKIP_Obstack_shallowClone(i32 0,"),
       fnClone,
     );
 
@@ -1966,22 +1984,22 @@ private fun wasm32ObjectAllocSizes(): void {
     T.expectEq(
       oob.size(),
       0,
-      "Out-of-bounds obstack accesses:\n" + oob.slice(0, 10).join("\n"),
+      "Out-of-bounds object accesses:\n" + oob.slice(0, 10).join("\n"),
     );
 
-    // 3. With allocsize(0) on SKIP_Obstack_alloc, LLVM -O2 DSE must preserve
-    // the vtable store (previously deleted as UB from the OOB i64 zero store).
+    // 3. With allocsize(0) on the allocator, LLVM -O2 DSE must preserve the
+    // vtable store (not delete it as UB from an OOB field/padding store).
     patchedText = llText
       .split("\n")
       .map(line ->
         if (
           line.startsWith("declare ") &&
-          line.contains("@SKIP_Obstack_alloc(i32)") &&
+          line.contains("@SKIP_gc_alloc_noscan_slow(i32)") &&
           !line.contains("allocsize(")
         ) {
           line.replace(
-            "@SKIP_Obstack_alloc(i32)",
-            "@SKIP_Obstack_alloc(i32) allocsize(0)",
+            "@SKIP_gc_alloc_noscan_slow(i32)",
+            "@SKIP_gc_alloc_noscan_slow(i32) allocsize(0)",
           )
         } else {
           line
@@ -1993,12 +2011,15 @@ private fun wasm32ObjectAllocSizes(): void {
       Array["opt", "-O2", "-S", patchedPath],
     ).fromSuccess();
     T.expectTrue(optRes.success(), "opt -O2 failed: " + optRes.stderr);
-    for (sym in Array["@sk.makeCellI32", "@sk.makeTripleI32"]) {
+    for ((sym, vtable) in Array[
+      ("@sk.makeCellI32", "@sk.vtable.CellI32"),
+      ("@sk.makeTripleI32", "@sk.vtable.TripleI32"),
+    ]) {
       optFn = extractLLVMFunction(optRes.stdout, sym).fromSome(
         `missing ${sym} after opt -O2`,
       );
       T.expectTrue(
-        optFn.contains("@.allVTables"),
+        optFn.contains(vtable),
         `LLVM -O2 deleted vtable store in ${sym}:\n${optFn}`,
       )
     }
