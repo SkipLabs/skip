@@ -221,6 +221,12 @@ clang -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   -o "$runtime_test_dir/mapping-identity"
 "$runtime_test_dir/mapping-identity"
 
+clang -std=gnu2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -fsanitize=undefined -fsanitize-trap=all -pthread \
+  "$runtime_test_sources/deferred_persistent_heap.c" \
+  -o "$runtime_test_dir/deferred-persistent-heap"
+"$runtime_test_dir/deferred-persistent-heap"
+
 clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   -Wl,--gc-sections -pthread "$runtime_test_sources/persistent_blobs_and_dedup.c" \
   -o "$runtime_test_dir/blobs-dedup"

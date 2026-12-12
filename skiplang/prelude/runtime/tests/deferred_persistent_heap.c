@@ -1,0 +1,491 @@
+// Standalone regression test for deferred persistent heap opening
+// (`sk_open_persistent_heap`, `SKIP_intern_const`, `SKIP_register_const_slot`,
+// bootstrap graph + `.blobs` deep copying in `SKIP_intern_shared`, and
+// interoperability with the hybrid generational GC).
+#define _DEFAULT_SOURCE
+#define SKIP64 1
+#include <assert.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "../consts.c"
+#include "../copy.c"
+#include "../gc_heap.c"
+#include "../intern.c"
+#include "../memory.c"
+#include "../obstack.c"
+#include "../palloc.c"
+#include "../runtime.c"
+#include "../runtime_cli_default.c"
+#include "../stack.c"
+
+// Minimal stubs required by the included runtime translation units.
+void SKIP_invalid_utf8(void) {
+  abort();
+}
+void SKIP_throw_cruntime(int32_t code) {
+  _exit(code);
+}
+void* SKIP_getExn(void) {
+  return NULL;
+}
+void sk_call_external_pointer_destructor(char* p, uint32_t v) {
+  (void)p;
+  (void)v;
+}
+char* sk_get_external_pointer(void) {
+  return NULL;
+}
+void sk_free_root(Contexts c) {
+  (void)c;
+}
+void sk_string_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void)) {
+  (void)push_fn;
+  (void)pop_fn;
+}
+
+// Two-pointer SCAN class (lives in `ginfo` graph mapping).
+typedef struct {
+  void* left;
+  void* right;
+} test_pair_t;
+
+static struct {
+  SKIP_gc_type_t hdr;
+  SkipInt refMask[1];
+} pair_gc_type_storage = {
+    .hdr =
+        {
+            .m_refsHintMask = 1,
+            .m_kind = 0,
+            .m_unused_tilesPerMask = 0,
+            .m_hasName = 0,
+            .m_uninternedMetadataByteSize = sizeof(void*),
+            .m_unused_internedMetadataByteSize = 2 * sizeof(void*),
+            .m_userByteSize = sizeof(test_pair_t),
+            .m_typeIdentity = 1,
+        },
+    .refMask = {0x3},
+};
+
+static void* pair_vtable_slots[2] = {NULL, &pair_gc_type_storage.hdr};
+
+// Pure scalar NOSCAN class (lives in companion `.blobs` mapping).
+typedef struct {
+  int64_t a;
+  int64_t b;
+} test_noscan_t;
+
+static SKIP_gc_type_t noscan_gc_type_storage = {
+    .m_refsHintMask = 0,
+    .m_kind = 0,
+    .m_unused_tilesPerMask = 0,
+    .m_hasName = 0,
+    .m_uninternedMetadataByteSize = sizeof(void*),
+    .m_unused_internedMetadataByteSize = 2 * sizeof(void*),
+    .m_userByteSize = sizeof(test_noscan_t),
+    .m_typeIdentity = 2,
+};
+
+static void* noscan_vtable_slots[2] = {NULL, &noscan_gc_type_storage};
+
+static test_pair_t* make_obstack_pair(void* left, void* right) {
+  size_t total = sizeof(void*) + sizeof(test_pair_t);
+  char* mem = SKIP_Obstack_alloc(total);
+  *(void**)mem = &pair_vtable_slots[0];
+  test_pair_t* p = (test_pair_t*)(mem + sizeof(void*));
+  p->left = left;
+  p->right = right;
+  return p;
+}
+
+static test_noscan_t* make_obstack_noscan(int64_t a, int64_t b) {
+  size_t total = sizeof(void*) + sizeof(test_noscan_t);
+  char* mem = SKIP_Obstack_alloc(total);
+  *(void**)mem = &noscan_vtable_slots[0];
+  test_noscan_t* p = (test_noscan_t*)(mem + sizeof(void*));
+  p->a = a;
+  p->b = b;
+  return p;
+}
+
+static test_pair_t* make_gc_pair(void* left, void* right) {
+  size_t total = sizeof(void*) + sizeof(test_pair_t);
+  char* mem = (char*)SKIP_gc_alloc_scan(total);
+  *(void**)mem = &pair_vtable_slots[0];
+  test_pair_t* p = (test_pair_t*)(mem + sizeof(void*));
+  p->left = left;
+  p->right = right;
+  return p;
+}
+
+uint32_t SKIP_is_string(char* obj) {
+  if (obj == NULL) return 0;
+  void* vtable = *((void**)obj - 1);
+  return vtable != &pair_vtable_slots[0] && vtable != &noscan_vtable_slots[0];
+}
+
+uint32_t SKIP_String_byteSize(char* obj) {
+  return get_sk_string(obj)->size;
+}
+
+SkipInt SKIP_isEq(char* obj1, char* obj2) {
+  if (obj1 == obj2) return 0;
+  if (obj1 == NULL || obj2 == NULL) return 1;
+  uint32_t is_str1 = SKIP_is_string(obj1);
+  uint32_t is_str2 = SKIP_is_string(obj2);
+  if (is_str1 != is_str2) return 1;
+  if (!is_str1) {
+    void* vt1 = *((void**)obj1 - 1);
+    void* vt2 = *((void**)obj2 - 1);
+    if (vt1 != vt2) return 1;
+    if (vt1 == &noscan_vtable_slots[0]) {
+      test_noscan_t* n1 = (test_noscan_t*)obj1;
+      test_noscan_t* n2 = (test_noscan_t*)obj2;
+      return (n1->a == n2->a && n1->b == n2->b) ? 0 : 1;
+    }
+    test_pair_t* p1 = (test_pair_t*)obj1;
+    test_pair_t* p2 = (test_pair_t*)obj2;
+    return SKIP_isEq((char*)p1->left, (char*)p2->left) == 0 &&
+                   SKIP_isEq((char*)p1->right, (char*)p2->right) == 0
+               ? 0
+               : 1;
+  }
+  uint32_t s1 = SKIP_String_byteSize(obj1);
+  uint32_t s2 = SKIP_String_byteSize(obj2);
+  if (s1 != s2) return 1;
+  return memcmp(obj1, obj2, s1) == 0 ? 0 : 1;
+}
+
+static char* make_obstack_string(const char* s) {
+  uint32_t len = (uint32_t)strlen(s);
+  size_t total = sk_string_header_size + len + 1;
+  char* mem = SKIP_Obstack_alloc(total);
+  char* data = mem + sk_string_header_size;
+  sk_string_t* hdr = get_sk_string(data);
+  hdr->size = len;
+  hdr->hash = 2;  // Tag as string (matches sk_string_alloc).
+  memcpy(data, s, len + 1);
+  return data;
+}
+
+static int in_current_persistent_heap(void* ptr) {
+  return !sk_is_static(ptr);
+}
+
+static int run_in_child(void (*fn)(const char*), const char* path) {
+  pid_t pid = fork();
+  if (pid == 0) {
+    fn(path);
+    _exit(0);
+  }
+  int status = 0;
+  if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) {
+    return -1;
+  }
+  return WEXITSTATUS(status);
+}
+
+static void child_create_and_persist(const char* path) {
+  volatile uintptr_t stack_anchor = 0;
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+
+  void* slot1 = NULL;
+  void* slot2 = NULL;
+  void* slot3 = NULL;
+  void* slot4 = NULL;
+  void* slot5 = NULL;
+  slot1 = SKIP_intern_const(make_obstack_string("const-alpha"), &slot1);
+  // Test reordered legacy SKIP_register_const_slot (two SKIP_intern calls
+  // before their two stores/registrations, as happens in multi-slot consts).
+  slot2 = SKIP_intern(make_obstack_string("const-beta-longer-string"));
+  slot3 = SKIP_intern(make_obstack_string("const-gamma"));
+  SKIP_register_const_slot(&slot2);
+  SKIP_register_const_slot(&slot3);
+  // Cross-constant sharing: slot4 references slot1 twice (graph -> blobs).
+  slot4 = SKIP_intern_const(make_obstack_pair(slot1, slot1), &slot4);
+  // Pure noscan constant living in companion `.blobs` mapping.
+  slot5 = SKIP_intern_const(make_obstack_noscan(17, 42), &slot5);
+  sk_persist_consts();
+  SKIP_destroy_Obstack(saved);
+
+  // Enable hybrid GC after startup const init (matching SKIP_initializeSkip).
+  SKIP_gc_enable();
+  g_gc_heap.stack_high = (uintptr_t)&stack_anchor;
+
+  assert(sk_is_nofile_mode());
+  void* old_slot1 = slot1;
+  void* old_slot2 = slot2;
+  void* old_slot3 = slot3;
+  void* old_slot4 = slot4;
+  void* old_slot5 = slot5;
+  // Simulate pre-open references into both anonymous graph and blobs heaps.
+  void* cli_str_ref = old_slot1;
+  void* cli_noscan_ref = old_slot5;
+  void* cli_pair_ref = old_slot4;
+
+  sk_open_persistent_heap(path, 1, 2 * 1024 * 1024);
+  assert(!sk_is_nofile_mode());
+  // Unused VA tails of both 4 MiB anonymous bootstrap heaps must be munmap'd.
+  assert(sk_bootstrap_va_len > 0 && sk_bootstrap_va_len < 4 * 1024 * 1024);
+  assert(sk_bootstrap_blobs_va_len > 0 &&
+         sk_bootstrap_blobs_va_len < 4 * 1024 * 1024);
+
+  // All const global slots must now point into the persistent mapping, and
+  // cross-constant sharing between slot4 and slot1 must be preserved.
+  assert(slot1 != old_slot1);
+  assert(slot2 != old_slot2);
+  assert(slot3 != old_slot3);
+  assert(slot4 != old_slot4);
+  assert(slot5 != old_slot5);
+  assert(in_current_persistent_heap(slot1));
+  assert(in_current_persistent_heap(slot2));
+  assert(in_current_persistent_heap(slot3));
+  assert(in_current_persistent_heap(slot4));
+  assert(in_current_persistent_heap(slot5));
+  assert(sk_is_blob_ptr(slot1));
+  assert(sk_is_blob_ptr(slot5));
+  assert(!sk_is_blob_ptr(slot4));
+  assert(strcmp((char*)slot1, "const-alpha") == 0);
+  assert(strcmp((char*)slot2, "const-beta-longer-string") == 0);
+  assert(strcmp((char*)slot3, "const-gamma") == 0);
+  test_pair_t* shared_const = (test_pair_t*)slot4;
+  assert(shared_const->left == slot1);
+  assert(shared_const->right == slot1);
+  assert(sk_get_ref_count(slot1) == 3);
+  test_noscan_t* noscan_const = (test_noscan_t*)slot5;
+  assert(noscan_const->a == 17 && noscan_const->b == 42);
+
+  // Verify direct interning of a read-only bootstrap `.blobs` noscan object
+  // works even when nbr_pages == 0 and GC is active (regression check for
+  // SKIP_intern_shared early-return guards).
+  sk_global_lock();
+  test_noscan_t* copied_noscan =
+      (test_noscan_t*)SKIP_intern_shared(cli_noscan_ref);
+  sk_global_unlock();
+  assert(copied_noscan != cli_noscan_ref);
+  assert(in_current_persistent_heap(copied_noscan));
+  assert(sk_is_blob_ptr(copied_noscan));
+  assert(copied_noscan->a == 17 && copied_noscan->b == 42);
+
+  // Build a GC-heap pair referencing the read-only bootstrap pair and string,
+  // run minor + major GC (bootstrap pointers must stay valid and ignored by
+  // GC), then intern the GC graph into the persistent file.
+  volatile test_pair_t* gc_pair = make_gc_pair(cli_pair_ref, cli_pair_ref);
+  volatile test_pair_t* gc_wrap = make_gc_pair((void*)gc_pair, cli_str_ref);
+  SKIP_gc_collect_minor();
+  SKIP_gc_collect();
+  assert(strcmp((char*)cli_str_ref, "const-alpha") == 0);
+
+  sk_global_lock();
+  test_pair_t* persisted_wrap =
+      (test_pair_t*)SKIP_intern_shared((void*)gc_wrap);
+  sk_global_unlock();
+  assert(in_current_persistent_heap(persisted_wrap));
+  // Deduplicated string in `.blobs` resolves directly to `slot1`.
+  assert(persisted_wrap->right == slot1);
+  test_pair_t* persisted_pair = (test_pair_t*)persisted_wrap->left;
+  assert(in_current_persistent_heap(persisted_pair));
+  // DAG sharing of the read-only bootstrap `cli_pair_ref` preserved via ro_fwd
+  // without mutating PROT_READ bootstrap pages.
+  assert(persisted_pair->left != cli_pair_ref);
+  assert(persisted_pair->left == persisted_pair->right);
+  assert(in_current_persistent_heap(persisted_pair->left));
+  assert(sk_get_ref_count(persisted_pair->left) == 2);
+  test_pair_t* inner = (test_pair_t*)persisted_pair->left;
+  assert(inner->left == slot1 && inner->right == slot1);
+
+  // Stash it in ginfo->contexts so the reload child verifies cross-process
+  // persistence without the anonymous bootstrap heaps existing.
+  sk_contexts_set((Contexts)persisted_wrap);
+}
+
+static void child_reload_and_verify(const char* path) {
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+
+  void* slot1 = NULL;
+  void* slot2 = NULL;
+  void* slot3 = NULL;
+  void* slot4 = NULL;
+  void* slot5 = NULL;
+  slot1 = SKIP_intern_const(make_obstack_string("const-alpha"), &slot1);
+  slot2 = SKIP_intern(make_obstack_string("const-beta-longer-string"));
+  slot3 = SKIP_intern(make_obstack_string("const-gamma"));
+  SKIP_register_const_slot(&slot2);
+  SKIP_register_const_slot(&slot3);
+  slot4 = SKIP_intern_const(make_obstack_pair(slot1, slot1), &slot4);
+  slot5 = SKIP_intern_const(make_obstack_noscan(17, 42), &slot5);
+  sk_persist_consts();
+  SKIP_destroy_Obstack(saved);
+
+  void* old_slot1 = slot1;
+  void* old_slot2 = slot2;
+  void* old_slot3 = slot3;
+  void* old_slot4 = slot4;
+  void* old_slot5 = slot5;
+
+  sk_open_persistent_heap(path, 0, 0);
+  assert(!sk_is_nofile_mode());
+  assert(slot1 != old_slot1);
+  assert(slot2 != old_slot2);
+  assert(slot3 != old_slot3);
+  assert(slot4 != old_slot4);
+  assert(slot5 != old_slot5);
+  assert(in_current_persistent_heap(slot1));
+  assert(in_current_persistent_heap(slot2));
+  assert(in_current_persistent_heap(slot3));
+  assert(in_current_persistent_heap(slot4));
+  assert(in_current_persistent_heap(slot5));
+  assert(strcmp((char*)slot1, "const-alpha") == 0);
+  assert(strcmp((char*)slot2, "const-beta-longer-string") == 0);
+  assert(strcmp((char*)slot3, "const-gamma") == 0);
+  test_pair_t* shared_const = (test_pair_t*)slot4;
+  assert(shared_const->left == slot1);
+  assert(shared_const->right == slot1);
+  test_noscan_t* noscan_const = (test_noscan_t*)slot5;
+  assert(noscan_const->a == 17 && noscan_const->b == 42);
+
+  test_pair_t* loaded_wrap = (test_pair_t*)SKIP_contexts_get();
+  assert(loaded_wrap != NULL);
+  assert(in_current_persistent_heap(loaded_wrap));
+  assert(loaded_wrap->right == slot1);
+  test_pair_t* loaded_pair = (test_pair_t*)loaded_wrap->left;
+  assert(in_current_persistent_heap(loaded_pair));
+  assert(loaded_pair->left == loaded_pair->right);
+  test_pair_t* inner = (test_pair_t*)loaded_pair->left;
+  assert(inner->left == slot1 && inner->right == slot1);
+}
+
+static void child_changing_const_fails(const char* path) {
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+
+  void* slot1 = NULL;
+  void* slot2 = NULL;
+  void* slot3 = NULL;
+  void* slot4 = NULL;
+  void* slot5 = NULL;
+  slot1 = SKIP_intern_const(make_obstack_string("const-alpha"), &slot1);
+  // Diverge on slot #2 (after matching slot #1) to verify two-pass validation.
+  slot2 = SKIP_intern(make_obstack_string("const-DIFFERENT"));
+  slot3 = SKIP_intern(make_obstack_string("const-gamma"));
+  SKIP_register_const_slot(&slot2);
+  SKIP_register_const_slot(&slot3);
+  slot4 = SKIP_intern_const(make_obstack_pair(slot1, slot1), &slot4);
+  slot5 = SKIP_intern_const(make_obstack_noscan(17, 42), &slot5);
+  sk_persist_consts();
+  SKIP_destroy_Obstack(saved);
+
+  // Must exit cleanly with ERROR_CHANGING_CONST.
+  sk_open_persistent_heap(path, 0, 0);
+}
+
+static void child_const_count_mismatch_fails(const char* path) {
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+
+  void* slot1 = NULL;
+  void* slot2 = NULL;
+  slot1 = SKIP_intern_const(make_obstack_string("const-alpha"), &slot1);
+  slot2 = SKIP_intern(make_obstack_string("const-beta-longer-string"));
+  SKIP_register_const_slot(&slot2);
+  sk_persist_consts();
+  SKIP_destroy_Obstack(saved);
+
+  // File has 5 constants, process has 2 -> must fail with ERROR_MAPPING_MEMORY.
+  sk_open_persistent_heap(path, 0, 0);
+}
+
+static void child_zero_consts_mismatch_fails(const char* path) {
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  // File has 5 constants, process has 0 -> must fail with ERROR_MAPPING_MEMORY.
+  sk_open_persistent_heap(path, 0, 0);
+}
+
+static void child_double_open_fails(const char* path) {
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  sk_saved_obstack_t* saved = SKIP_new_Obstack();
+
+  void* slot1 = NULL;
+  void* slot2 = NULL;
+  void* slot3 = NULL;
+  void* slot4 = NULL;
+  void* slot5 = NULL;
+  slot1 = SKIP_intern_const(make_obstack_string("const-alpha"), &slot1);
+  slot2 = SKIP_intern(make_obstack_string("const-beta-longer-string"));
+  slot3 = SKIP_intern(make_obstack_string("const-gamma"));
+  SKIP_register_const_slot(&slot2);
+  SKIP_register_const_slot(&slot3);
+  slot4 = SKIP_intern_const(make_obstack_pair(slot1, slot1), &slot4);
+  slot5 = SKIP_intern_const(make_obstack_noscan(17, 42), &slot5);
+  sk_persist_consts();
+  SKIP_destroy_Obstack(saved);
+
+  sk_open_persistent_heap(path, 0, 0);
+  // Second call must fail with ERROR_MAPPING_FAILED.
+  sk_open_persistent_heap(path, 0, 0);
+}
+
+static void child_open_after_context_fails(const char* path) {
+  sk_create_mapping(NULL, 4 * 1024 * 1024);
+  ginfo->contexts = (void*)0x1234;
+  // Must fail with ERROR_MAPPING_FAILED.
+  sk_open_persistent_heap(path, 0, 0);
+}
+
+static void cleanup_paths(const char* path) {
+  char blobs[512];
+  snprintf(blobs, sizeof(blobs), "%s.blobs", path);
+  unlink(path);
+  unlink(blobs);
+}
+
+int main(void) {
+  char path[] = "/tmp/test-deferred-persistent-heap-XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0) return 1;
+  close(fd);
+  cleanup_paths(path);
+
+  if (run_in_child(child_create_and_persist, path) != 0) {
+    cleanup_paths(path);
+    return 2;
+  }
+  if (run_in_child(child_reload_and_verify, path) != 0) {
+    cleanup_paths(path);
+    return 3;
+  }
+  if (run_in_child(child_changing_const_fails, path) != ERROR_CHANGING_CONST) {
+    cleanup_paths(path);
+    return 4;
+  }
+  if (run_in_child(child_const_count_mismatch_fails, path) !=
+      ERROR_MAPPING_MEMORY) {
+    cleanup_paths(path);
+    return 5;
+  }
+  if (run_in_child(child_zero_consts_mismatch_fails, path) !=
+      ERROR_MAPPING_MEMORY) {
+    cleanup_paths(path);
+    return 6;
+  }
+  if (run_in_child(child_double_open_fails, path) != ERROR_MAPPING_FAILED) {
+    cleanup_paths(path);
+    return 7;
+  }
+  if (run_in_child(child_open_after_context_fails, path) !=
+      ERROR_MAPPING_FAILED) {
+    cleanup_paths(path);
+    return 8;
+  }
+
+  cleanup_paths(path);
+  printf("Deferred persistent heap checks: OK\n");
+  return 0;
+}

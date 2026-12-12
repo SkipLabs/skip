@@ -127,6 +127,27 @@ char* sk_new_const(char* cst) {
   return SKIP_intern_shared(cst);
 }
 
+void* SKIP_intern_const(void* obj, void** slot) {
+  (void)slot;
+  return sk_new_const((char*)obj);
+}
+
+void SKIP_register_const_slot(void** slot) {
+  (void)slot;
+}
+
+uint32_t SKIP_is_nofile_mode(void) {
+  return 1;
+}
+
+void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
+                               int64_t capacity) {
+  (void)path_obj;
+  (void)is_create;
+  (void)capacity;
+  SKIP_throw_cruntime(ERROR_NOT_IMPLEMENTED);
+}
+
 void SKIP_throw_EndOfFile();
 
 int64_t SKIP_posix_isatty(int64_t /* fd */) {
