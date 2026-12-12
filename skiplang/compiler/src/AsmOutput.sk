@@ -3381,6 +3381,16 @@ private fun llvmWriteStore(
           memByteAlignment %
           pos,
       )
+    };
+    if (
+      (storeValue is Intern _) &&
+      (t.kind is GCPointerScalarKind _) &&
+      (optinfo.getInstr(store.addr) is ConstantGlobalSingleton _) &&
+      optinfo.f.name.endsWith(LowerConst.kInitializeConstSuffix)
+    ) {
+      asm.print(
+        "  call void @SKIP_register_const_slot(ptr %%%s), %D\n" % addr % pos,
+      )
     }
   } else {
     // Load the bits.

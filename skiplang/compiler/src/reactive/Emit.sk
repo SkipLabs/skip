@@ -4313,9 +4313,13 @@ mutable class FunEmitter(
         text.push(`  %e${i} = extractvalue ${rawReturnType(types)} %r, ${i}`);
         "%e" + i
       };
-      // Constants outlive the obstack of their initialization.
+      // Constants outlive the obstack of their initialization. Record the
+      // global slot address so a deferred `Runtime.openPersistentHeap` call can
+      // rebind it to the persistent mapping without re-running initializers.
       if (L.scalarOf(this.f.returnType[i]) is IR.SGCPointer _) {
-        text.push(`  %i${i} = call ptr @SKIP_intern(ptr ${value})`);
+        text.push(
+          `  %i${i} = call ptr @SKIP_intern_const(ptr ${value}, ptr ${g})`,
+        );
         !value = "%i" + i
       };
       al = if (t == "i128") 16 else 8;
