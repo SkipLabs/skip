@@ -181,6 +181,18 @@ mutable class Meta(
   }
 }
 
+// Runtime type catalog entry attached to each concrete class chunk,
+// assembled into @SKIP_type_catalog_{entries,count} in the support unit.
+class TypeCatalogEntry(
+  vtableSym: String,
+  singletonSym: String,
+  singletonHeaderBytes: Int,
+  classHash: Int,
+  layoutHash: Int,
+  flags: Int,
+  vtableSlots: Int,
+)
+
 // Emission result of one function or class.
 class Chunk(
   body: Array<Piece>,
@@ -209,6 +221,19 @@ class Chunk(
   // Explicitly exported symbol (`@export`, `@wasm_export`, `--export-function-as`):
   // passed via `-export=` to `wasm-ld` (unlike internal const-init or disasm roots).
   wasmExport: Bool = false,
+  // Runtime type catalog metadata for concrete class chunks (None for functions).
+  typeCatalog: ?TypeCatalogEntry = None(),
+  // First-appearance ordered chunk refs used by transitive_code_hash so
+  // reordering calls/closures changes the hash (unlike sorted `refs`).
+  orderedRefs: Array<String> = Array[],
+  // Virtual method vtable slot keys called by this function chunk, scoped by
+  // static receiver generic class (`"<recvBase>::<slotKey>"`), in order.
+  virtualCallSlots: Array<String> = Array[],
+  // Concrete virtual method implementations (slotKey, fnSymbol) on class chunks.
+  virtualImpls: Array<(String, String)> = Array[],
+  // Generic ancestor names of class chunks with virtualImpls (scopes virtual
+  // dispatch hash edges to subclasses of the static receiver type).
+  classAncestors: Array<String> = Array[],
 )
 
 class ChunkFile(value: Chunk) extends SKStore.File
@@ -252,6 +277,16 @@ fun fnv(s: String): Int {
   h = -3750763034362895579;
   for (b in s.utf8()) {
     !h = h.xor(b.toInt().and(0xff)) * 1099511628211
+  };
+  h
+}
+
+// Second independent 64-bit FNV-1a hash (distinct offset basis & byte salt)
+// paired with `fnv` for 128-bit persistent keys (e.g. named constants).
+fun fnv2(s: String): Int {
+  h = 7491823019471235813;
+  for (b in s.utf8()) {
+    !h = h.xor(b.toInt().and(0xff).xor(0x5a)) * 1099511628211
   };
   h
 }

@@ -608,8 +608,13 @@ mutable class FunEmitter(
   types: mutable UnorderedMap<Int, String> = mutable UnorderedMap[],
   irTypes: mutable UnorderedMap<Int, IR.Ty> = mutable UnorderedMap[],
   notes: mutable Vector<String> = mutable Vector[],
-  // Symbols of other chunks referred to (Chunk.refs).
+  // Symbols of other chunks referred to (Chunk.refs), plus first-appearance
+  // order (`refOrder`) and deduplicated virtual call slots (`virtualCallSlots`)
+  // for order-sensitive / virtual-dispatch-aware transitive_code_hash.
   refs: mutable UnorderedSet<String> = mutable UnorderedSet[],
+  refOrder: mutable Vector<String> = mutable Vector[],
+  virtualCallSlots: mutable Vector<String> = mutable Vector[],
+  virtualCallSlotSet: mutable UnorderedSet<String> = mutable UnorderedSet[],
   layoutCache: mutable UnorderedMap<
     String,
     L.ClassLayout,
@@ -701,11 +706,11 @@ mutable class FunEmitter(
   }
 
   readonly fun objHeaderSize(): Int {
-    this.ptrSize
+    staticObjectHeaderSize(this.ptrSize)
   }
 
   readonly fun arrayHeaderSize(): Int {
-    2 * this.ptrSize
+    staticArrayHeaderSize(this.ptrSize)
   }
 
   readonly fun arrayLenOffset(): Int {
@@ -938,9 +943,16 @@ mutable class FunEmitter(
     }
   }
 
+  mutable fun addRef(symbol: String): void {
+    if (!this.refs.contains(symbol)) {
+      this.refs.insert(symbol);
+      this.refOrder.push(symbol)
+    }
+  }
+
   mutable fun vtable(cls: IR.ClassId): String {
     symbol = "sk.vtable." + cls.value;
-    this.refs.insert(symbol);
+    this.addRef(symbol);
     this.decls.set(
       symbol,
       `${T.sym(symbol)} = external hidden constant {ptr, ptr, ptr, i64}`,
@@ -953,15 +965,15 @@ mutable class FunEmitter(
   // objects alone (sk_is_static). Skip has no pointer-identity comparison on
   // objects, so even a `mutable` stateless object (e.g. `mutable Nil()`,
   // `mutable EmptyIterator()`, zero-capture mutable closures) is safely shared.
+  // Defined once in computeClassChunk so its canonical address is also
+  // registered in @SKIP_type_catalog_entries for cross-binary state.db reload.
   mutable fun staticObject(l: L.ClassLayout): String {
     symbol = "sk.image." + l.cls.value;
-    vtable = this.vtable(l.cls);
+    _ = this.vtable(l.cls);
     hdr = this.objHeaderSize();
-    this.globals.set(
+    this.decls.set(
       symbol,
-      `${T.sym(symbol)} = linkonce_odr hidden constant {ptr, [${
-        l.byteSize
-      } x i8]} {ptr ${vtable}, [${l.byteSize} x i8] zeroinitializer}, align 8`,
+      `${T.sym(symbol)} = external hidden constant {ptr, [${l.byteSize} x i8]}`,
     );
     `getelementptr inbounds (i8, ptr ${T.sym(symbol)}, i64 ${hdr})`
   }
@@ -970,16 +982,12 @@ mutable class FunEmitter(
   // image per array class can be shared by every empty literal.
   mutable fun staticEmptyArray(l: L.ClassLayout): String {
     symbol = "sk.image." + l.cls.value;
-    vtable = this.vtable(l.cls);
+    _ = this.vtable(l.cls);
     hdr = this.arrayHeaderSize();
-    body = if (this.isWasm) {
-      `{i32, ptr} {i32 0, ptr ${vtable}}`
-    } else {
-      `{i32, i32, ptr} {i32 0, i32 0, ptr ${vtable}}`
-    };
-    this.globals.set(
+    bodyTy = staticEmptyArrayBodyType(this.ptrSize);
+    this.decls.set(
       symbol,
-      `${T.sym(symbol)} = linkonce_odr hidden constant ${body}, align 8`,
+      `${T.sym(symbol)} = external hidden constant ${bodyTy}`,
     );
     `getelementptr inbounds (i8, ptr ${T.sym(symbol)}, i64 ${hdr})`
   }
@@ -2568,7 +2576,7 @@ mutable class FunEmitter(
     | IR.Direct(id) ->
       sig = this.signature(id);
       this.useDecl(sig);
-      this.refs.insert(sig.symbol);
+      this.addRef(sig.symbol);
       invariant(
         sig.params.size() == args.size(),
         `Call of ${id} with ${args.size()} arguments, expected ${sig.params.size()}`,
@@ -2605,6 +2613,11 @@ mutable class FunEmitter(
         slotKey = vtableSlotKey(selector, resultTypes);
         this.vtableSlots.maybeGet(this.context, SKStore.SID(slotKey)) match {
         | Some(slot) ->
+          recvBase = this.irTy(args[0]).cls.typ.generic.nameStr();
+          scopedSlot = recvBase + "::" + slotKey;
+          if (this.virtualCallSlotSet.maybeInsert(scopedSlot)) {
+            this.virtualCallSlots.push(scopedSlot)
+          };
           fp = this.fresh();
           this.line(
             `${fp} = getelementptr inbounds i8, ptr ${vtable}, i64 ${this.vtableMethodsOffset() +
@@ -3445,7 +3458,7 @@ mutable class FunEmitter(
         this.types.set(r.id, llvmType(ty));
         this.irTypes.set(r.id, ty)
       | None() ->
-        this.refs.insert("sk.constinit." + name);
+        this.addRef("sk.constinit." + name);
         // Fast path: once SKIP_initializeSkip has run (always true after
         // startup), the single shared flag `sk.consts.initialized` is true and
         // we skip calling `sk.constinit.<name>()` (mirrors src/const.sk).
@@ -4313,9 +4326,17 @@ mutable class FunEmitter(
         text.push(`  %e${i} = extractvalue ${rawReturnType(types)} %r, ${i}`);
         "%e" + i
       };
-      // Constants outlive the obstack of their initialization.
+      // Constants outlive the obstack of their initialization. Key each
+      // persistent constant by a stable 128-bit hash of its name + slot so
+      // upgraded or concurrent binaries never collide on positional pconsts
+      // indices.
       if (L.scalarOf(this.f.returnType[i]) is IR.SGCPointer _) {
-        text.push(`  %i${i} = call ptr @SKIP_intern(ptr ${value})`);
+        constKey = name + "#" + i.toString();
+        constHashLo = T.fnv(constKey);
+        constHashHi = T.fnv2(constKey);
+        text.push(
+          `  %i${i} = call ptr @SKIP_intern_named_const(ptr ${value}, i64 ${constHashLo}, i64 ${constHashHi})`,
+        );
         !value = "%i" + i
       };
       al = if (t == "i128") 16 else 8;
@@ -4355,6 +4376,10 @@ mutable class FunEmitter(
       this.sig.external || isConstRoot,
       unitOf(this.f.pos),
       this.sig.wasmExport,
+      None(),
+      this.refOrder.toArray(),
+      this.virtualCallSlots.toArray(),
+      Array[],
     )
   }
 }
@@ -4592,6 +4617,37 @@ fun computeVTableSlots(
 /* Class emission. */
 /*****************************************************************************/
 
+private fun staticObjectHeaderSize(ptrSize: Int): Int {
+  ptrSize
+}
+
+private fun staticArrayHeaderSize(ptrSize: Int): Int {
+  2 * ptrSize
+}
+
+private fun staticEmptyArrayBodyType(ptrSize: Int): String {
+  if (ptrSize == 4) "{i32, ptr}" else "{i32, i32, ptr}"
+}
+
+private fun staticEmptyArrayBodyInit(ptrSize: Int, vtableSym: String): String {
+  if (ptrSize == 4) {
+    `{i32, ptr} {i32 0, ptr ${T.sym(vtableSym)}}`
+  } else {
+    `{i32, i32, ptr} {i32 0, i32 0, ptr ${T.sym(vtableSym)}}`
+  }
+}
+
+private const kKeyInvariantSelectors: Array<String> = Array[
+  "compare",
+  "hash",
+  "==",
+  "!=",
+  "<",
+  "<=",
+  ">",
+  ">=",
+];
+
 // Operation: the runtime data of one concrete class: GC type, ancestors
 // and vtable (header + direct method slots).
 fun computeClassChunk(
@@ -4653,10 +4709,22 @@ fun computeClassChunk(
   | Some(d) -> d.entries
   | None() -> Array[]
   };
+  isKeyClass = l.ancestors.contains("SKStore.Key");
+  isHashOrOrderClass =
+    isKeyClass ||
+    l.ancestors.contains("Hashable") ||
+    l.ancestors.contains("Orderable");
+  isReducerClass = l.ancestors.contains("SKStore.IReducer");
+  isCustomMapperClass =
+    l.ancestors.contains("SKStore.Mapper") &&
+    l.typeIdentity != "SKStore.LambdaMapper";
   callSym = "null";
   maxSlot = -1;
   slotted = mutable Vector<(Int, String)>[];
   refs = mutable UnorderedSet<String>[];
+  refOrder = mutable Vector<String>[];
+  codeRefSet = mutable UnorderedSet<String>[];
+  virtualImpls = mutable Vector<(String, String)>[];
   thunkBodies = mutable Vector<T.Piece>[];
   for (e in entries) {
     sig = sigs.get(
@@ -4672,6 +4740,24 @@ fun computeClassChunk(
       ),
     );
     refs.insert(sig.symbol);
+    includeInCodeHash = if (isReducerClass || isCustomMapperClass) {
+      // Check reducer/mapper BEFORE Hashable/Orderable so an IReducer that
+      // also implements Hashable/Orderable still hashes init/update/add/remove.
+      e.selector != "inspect" &&
+        e.selector != "toString" &&
+        e.selector != ".getClass"
+    } else if (isHashOrOrderClass) {
+      // Only ordering/equality/hashing methods determine persisted key or
+      // collection storage invariants; display helpers (toString/inspect/
+      // .getClass) must not cause unrelated edits to invalidate persisted keys.
+      kKeyInvariantSelectors.contains(e.selector)
+    } else {
+      true
+    };
+    if (includeInCodeHash && !codeRefSet.contains(sig.symbol)) {
+      codeRefSet.insert(sig.symbol);
+      refOrder.push(sig.symbol)
+    };
     wantReturns = e.expectedReturns match {
     | Some(ss) -> ss.map(scalarType)
     | None() -> sig.returns
@@ -4710,7 +4796,8 @@ fun computeClassChunk(
       slotKey = vtableSlotKey(e.selector, wantReturns);
       slot = vtableSlots.get(context, SKStore.SID(slotKey)).value;
       if (slot > maxSlot) !maxSlot = slot;
-      slotted.push((slot, fnSym))
+      slotted.push((slot, fnSym));
+      virtualImpls.push((slotKey, sig.symbol))
     }
   };
   slotCount = maxSlot + 1;
@@ -4760,6 +4847,115 @@ fun computeClassChunk(
   };
   globals.push((vtableSym, vtableDef));
 
+  // Canonical static singleton / empty-array image for stateless objects and
+  // arrays (defined once here, declared external in function units and in the
+  // support unit's type catalog).
+  hasSingleton = isArray || l.slots.isEmpty();
+  singletonSym = if (hasSingleton) "sk.image." + cls else "";
+  singletonHdr = if (isArray) {
+    staticArrayHeaderSize(l.ptrSize)
+  } else {
+    staticObjectHeaderSize(l.ptrSize)
+  };
+  if (isArray) {
+    body = staticEmptyArrayBodyInit(l.ptrSize, vtableSym);
+    globals.push(
+      (
+        singletonSym,
+        `${T.sym(singletonSym)} = hidden constant ${body}, align 8`,
+      ),
+    )
+  } else if (l.slots.isEmpty()) {
+    globals.push(
+      (
+        singletonSym,
+        `${T.sym(singletonSym)} = hidden constant {ptr, [${
+          l.byteSize
+        } x i8]} {ptr ${T.sym(vtableSym)}, [${
+          l.byteSize
+        } x i8] zeroinitializer}, align 8`,
+      ),
+    )
+  };
+
+  // Runtime type catalog flags (must match SK_TYPE_FLAG_* in runtime.h).
+  isClosure = callSym != "null";
+  isStorageInvariant =
+    !isClosure &&
+    !isCustomMapperClass &&
+    (isHashOrOrderClass || isReducerClass);
+  isReplaceable = !isClosure && isCustomMapperClass;
+
+  // For concrete Hashable/Orderable classes (e.g. Map/UnorderedMap/SortedMap/
+  // Set keys outside SKStore.Key), monomorphized direct or inherited
+  // hash/compare/equality methods may be invoked directly rather than through
+  // virtual dispatch, so wire any specialized signatures resolved in
+  // `l.keyInvariantMethodIds` into `refOrder` (without pulling dead methods
+  // into LLVM `refs`).
+  if (!isClosure && isHashOrOrderClass && !isCustomMapperClass) {
+    for (fid in l.keyInvariantMethodIds) {
+      sigs.maybeGet(context, SKStore.SID(fid)).each(sf -> {
+        sym = sf.value.symbol;
+        if (!codeRefSet.contains(sym)) {
+          codeRefSet.insert(sym);
+          refOrder.push(sym)
+        }
+      })
+    }
+  };
+  flags = 0;
+  if (isArray) !flags = flags.or(1);
+  if (isClosure) !flags = flags.or(2);
+  if (hasSingleton) !flags = flags.or(4);
+  if (l.typeIdentity == "SKStore.ExternalPointer") !flags = flags.or(8);
+  if (
+    l.typeIdentity == "SKStore.Mutex" ||
+    l.typeIdentity == "SKStore.Condition"
+  ) {
+    !flags = flags.or(16)
+  };
+  if (l.hasRefs()) !flags = flags.or(32);
+  if (isStorageInvariant) !flags = flags.or(64);
+  if (isReplaceable) !flags = flags.or(128);
+
+  // Structural layout hash: changes whenever field offsets, scalar types,
+  // nominal field types, reference mask, nominal identity, or inheritance
+  // hierarchy change.
+  // For closures (`callSym != "null"`), exclude the closure's own generated
+  // class name (`...::ClosureN`) so renumbering closures when adding/removing
+  // an unrelated lambda preserves layoutHash. Also normalize closure names
+  // inside generic specializations (e.g. `Array<Foo::Closure1>`).
+  layoutAncestors = if (isClosure) {
+    l.ancestors.filter(a -> a != cls && a != l.typeIdentity)
+  } else {
+    l.ancestors
+  };
+  layoutParts = mutable Vector<String>[
+    l.kind.toString(),
+    l.byteSize.toString(),
+    l.ptrSize.toString(),
+    if (isClosure) "<closure>" else normalizeClosureTypeName(l.typeIdentity),
+    l.refMask.map(m -> m.toString()).join(","),
+    layoutAncestors.map(normalizeClosureTypeName).join(","),
+  ];
+  for (s in l.slots) {
+    slotTy = normalizeClosureTypeName(s.ty.cls.value);
+    layoutParts.push(`${s.path}@${s.offset}:${s.scalar}:${slotTy}`)
+  };
+  if (isArray && l.slots.isEmpty()) {
+    layoutParts.push(`elem:${normalizeClosureTypeName(l.cls.value)}`)
+  };
+  layoutHash = T.fnv(layoutParts.collect(Array).join("|"));
+  catalogEntry = T.TypeCatalogEntry(
+    vtableSym,
+    singletonSym,
+    singletonHdr,
+    T.fnv(cls),
+    layoutHash,
+    flags,
+    slotCount,
+  );
+
   // Kept when its vtable is used: the vtable refers to the other tables
   // and directly to the method implementations.
   writer.set(
@@ -4777,9 +4973,56 @@ fun computeClassChunk(
         refs.collect(Array).sorted(),
         false,
         if (!l.sourceUnit.isEmpty()) l.sourceUnit else classUnit(cls),
+        false,
+        Some(catalogEntry),
+        refOrder.toArray(),
+        Array[],
+        virtualImpls.toArray(),
+        if (virtualImpls.isEmpty()) Array[] else l.ancestors,
       ),
     ),
   )
+}
+
+// Replaces unstable `::Closure<digits>` suffixes in a slot's nominal type name
+// while keeping all non-closure nominal class names verbatim (e.g. `A` vs `B`,
+// `String`, `Array<Item>`).
+private fun normalizeClosureTypeName(s: String): String {
+  if (!s.contains("::Closure")) return s;
+  n = String.byteSize(s).toInt();
+  byte = (k: Int) -> String.getByte(s, k).toInt();
+  out = mutable Vector<String>[];
+  start = 0;
+  i = 0;
+  while (i + 9 <= n) {
+    if (
+      byte(i) == 0x3a &&
+      byte(i + 1) == 0x3a &&
+      byte(i + 2) == 0x43 &&
+      byte(i + 3) == 0x6c &&
+      byte(i + 4) == 0x6f &&
+      byte(i + 5) == 0x73 &&
+      byte(i + 6) == 0x75 &&
+      byte(i + 7) == 0x72 &&
+      byte(i + 8) == 0x65
+    ) {
+      j = i + 9;
+      while (j < n && byte(j) >= 0x30 && byte(j) <= 0x39) !j = j + 1;
+      if (j > i + 9) {
+        out.push(String.unsafeSlice(s, start, i + 9));
+        out.push("#");
+        !i = j;
+        !start = j
+      } else {
+        !i = i + 9
+      }
+    } else {
+      !i = i + 1
+    }
+  };
+  if (start == 0) return s;
+  if (start < n) out.push(String.unsafeSlice(s, start, n));
+  out.collect(Array).join("")
 }
 
 /*****************************************************************************/

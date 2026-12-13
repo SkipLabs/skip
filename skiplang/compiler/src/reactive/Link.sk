@@ -237,11 +237,18 @@ private base class LinkKeepKey extends SKStore.Key {
 }
 
 // Payload stored in `link/kept-closure` for each kept chunk (keyed by its
-// primary defined symbol).
+// primary defined symbol). Stores only order-independent reachability sets so
+// permuting calls or duplicating virtual calls inside a body never invalidates
+// `kept-closure` or rebuilds `codeSccGraph`.
 private class KeptChunkFile(
   unit: String,
   defines: Array<String>,
   constInits: Array<String>,
+  typeCatalog: ?T.TypeCatalogEntry = None(),
+  codeRefs: Array<String> = Array[],
+  virtualCallSlots: Array<String> = Array[],
+  virtualImpls: Array<(String, String)> = Array[],
+  classAncestors: Array<String> = Array[],
 ) extends SKStore.File {
   static fun castFile(f: SKStore.File): KeptChunkFile {
     f match {
@@ -249,6 +256,622 @@ private class KeptChunkFile(
     | _ -> invariant_violation("Expected KeptChunkFile")
     }
   }
+}
+
+// Per-symbol ordered outgoing references isolated from `ChunkLinks`/
+// `kept-closure` so call-order edits only dirty the affected lazy SCC hash.
+private class CodeEdgesFile(orderedRefs: Array<String>) extends SKStore.File
+
+private class TypeCatalogEntryFile(
+  value: T.TypeCatalogEntry,
+) extends SKStore.File
+
+// Catalog flag mask selecting classes that need a transitive_code_hash:
+// SK_TYPE_FLAG_CLOSURE (1 << 1) | SK_TYPE_FLAG_STORAGE_INVARIANT (1 << 6)
+// | SK_TYPE_FLAG_REPLACEABLE (1 << 7).
+private const kFlagCodeHashed: Int = 194;
+
+private const kVSlotNodePrefix: String = "sk.vslot.";
+
+// Static SCC plan derived purely from structural link reachability (never from
+// function body text), keyed canonically by `"scc:<min-member>"` and
+// `"root:<vtable-sym>"`.
+private base class CodeSccGraphFile extends SKStore.File {
+  children =
+  | CodeSccPlan(
+    members: Array<String>,
+    // Per-member outgoing edges: (targetSym, isInternal ? 1 : 0, extSccKey, targetMemberIdx).
+    edges: Array<Array<(String, Int, String, Int)>>,
+  )
+  | CodeSccRoot(sccKey: String, memberIdx: Int)
+
+  static fun castFile(f: SKStore.File): CodeSccGraphFile {
+    f match {
+    | x @ CodeSccGraphFile _ -> x
+    | _ -> invariant_violation("Expected CodeSccGraphFile")
+    }
+  }
+}
+
+private class CodeSccResult(nodeHashes: Array<Int>) extends SKStore.File
+
+private fun fnvFeedString(h0: Int, s: String): Int {
+  h = h0;
+  for (b in s.utf8()) {
+    !h = h.xor(b.toInt().and(0xff)) * 1099511628211
+  };
+  h
+}
+
+private fun fnvFeedInt(h0: Int, v: Int): Int {
+  h = h0;
+  for (shift in Range(0, 8)) {
+    !h = h.xor(v.ushr(shift * 8).and(0xff)) * 1099511628211
+  };
+  h
+}
+
+private fun nonZeroHash(h: Int): Int {
+  if (h == 0) 1 else h
+}
+
+// Alpha-normalizes `::Closure<digits>` inside a single LLVM global symbol name
+// using `closureMap` (first-appearance ordinals #0, #1, ...). Strips leading
+// `sk.vtable.` / `sk.image.` when building the map key so vtable, singleton,
+// and call references to the same closure share one ordinal.
+private fun alphaNormalizeSymbol(
+  sym: String,
+  closureMap: mutable UnorderedMap<String, Int>,
+): String {
+  if (!sym.contains("::Closure")) return sym;
+  n = String.byteSize(sym).toInt();
+  byte = (k: Int) -> String.getByte(sym, k).toInt();
+  out = mutable Vector<String>[];
+  start = 0;
+  i = 0;
+  // "::Closure" = 9 ASCII bytes: 3a 3a 43 6c 6f 73 75 72 65
+  while (i + 9 <= n) {
+    if (
+      byte(i) == 0x3a &&
+      byte(i + 1) == 0x3a &&
+      byte(i + 2) == 0x43 &&
+      byte(i + 3) == 0x6c &&
+      byte(i + 4) == 0x6f &&
+      byte(i + 5) == 0x73 &&
+      byte(i + 6) == 0x75 &&
+      byte(i + 7) == 0x72 &&
+      byte(i + 8) == 0x65
+    ) {
+      j = i + 9;
+      while (j < n && byte(j) >= 0x30 && byte(j) <= 0x39) !j = j + 1;
+      if (j > i + 9) {
+        rawTok = String.unsafeSlice(sym, 0, j);
+        normKey = if (rawTok.startsWith("sk.vtable.")) {
+          rawTok.stripPrefix("sk.vtable.")
+        } else if (rawTok.startsWith("sk.image.")) {
+          rawTok.stripPrefix("sk.image.")
+        } else {
+          rawTok
+        };
+        ord = closureMap.maybeGet(normKey) match {
+        | Some(v) -> v
+        | None() ->
+          v = closureMap.size();
+          closureMap.set(normKey, v);
+          v
+        };
+        out.push(String.unsafeSlice(sym, start, i + 9));
+        out.push("#" + ord.toString());
+        !i = j;
+        !start = j
+      } else {
+        !i = i + 9
+      }
+    } else {
+      !i = i + 1
+    }
+  };
+  if (start == 0) return sym;
+  if (start < n) out.push(String.unsafeSlice(sym, start, n));
+  out.collect(Array).join("")
+}
+
+// Alpha-normalizes `::Closure<digits>` ONLY inside LLVM global symbol
+// references (`@"..."`), leaving string literals (`c"..."`) and all other text
+// verbatim.
+private fun alphaNormalizeClosureRefs(
+  s: String,
+  closureMap: mutable UnorderedMap<String, Int>,
+): String {
+  if (!s.contains("::Closure")) return s;
+  n = String.byteSize(s).toInt();
+  byte = (k: Int) -> String.getByte(s, k).toInt();
+  out = mutable Vector<String>[];
+  start = 0;
+  i = 0;
+  while (i < n) {
+    if (i + 1 < n && byte(i) == 0x40 && byte(i + 1) == 0x22) {
+      // Found `@"`: scan to closing `"` of the LLVM global symbol name.
+      symStart = i + 2;
+      j = symStart;
+      while (j < n && byte(j) != 0x22) !j = j + 1;
+      if (j < n) {
+        sym = String.unsafeSlice(s, symStart, j);
+        if (sym.contains("::Closure")) {
+          norm = alphaNormalizeSymbol(sym, closureMap);
+          if (norm != sym) {
+            if (symStart > start) {
+              out.push(String.unsafeSlice(s, start, symStart))
+            };
+            out.push(norm);
+            !start = j
+          }
+        };
+        !i = j + 1
+      } else {
+        !i = n
+      }
+    } else if (byte(i) == 0x22) {
+      // Skip any non-`@` quoted LLVM token/literal (`"..."`, `c"..."`,
+      // `%"..."`, `!"..."`) to its closing `"` so a string containing `@` or
+      // ending in `c` never desynchronizes quote parity.
+      j = i + 1;
+      while (j < n && byte(j) != 0x22) !j = j + 1;
+      !i = if (j < n) j + 1 else n
+    } else {
+      !i = i + 1
+    }
+  };
+  if (start == 0) return s;
+  if (start < n) out.push(String.unsafeSlice(s, start, n));
+  out.collect(Array).join("")
+}
+
+private fun computeChunkBodyHash(c: T.Chunk): Int {
+  c.typeCatalog match {
+  | Some(tc) -> tc.layoutHash
+  | None() ->
+    closureMap = mutable UnorderedMap<String, Int>[];
+    h = -3750763034362895579;
+    for (p in c.body) {
+      p match {
+      | T.PText(raw) ->
+        trimmed = if (raw.endsWith(", !dbg ")) {
+          raw.stripSuffix(", !dbg ")
+        } else {
+          raw
+        };
+        !h = fnvFeedString(h, alphaNormalizeClosureRefs(trimmed, closureMap));
+        !h = fnvFeedInt(h, 0x1f)
+      | T.PLocal _ -> void
+      | T.PShared _ -> void
+      }
+    };
+    sortedGlobals = c.globals.sortedBy(g ~> g.i0);
+    for ((sym, def) in sortedGlobals) {
+      !h = fnvFeedString(h, alphaNormalizeSymbol(sym, closureMap));
+      !h = fnvFeedInt(h, 0x1e);
+      !h = fnvFeedString(h, alphaNormalizeClosureRefs(def, closureMap));
+      !h = fnvFeedInt(h, 0x1d)
+    };
+    nonZeroHash(h)
+  }
+}
+
+// Builds the static Tarjan SCC DAG over symbols reachable from code-hashed
+// type catalog roots (closures and SKStore storage-invariant classes),
+// including virtual dispatch slot nodes (`sk.vslot.<recvBase>::<slotKey>`)
+// connected to all kept concrete implementations whose ancestor set contains
+// `<recvBase>`. Runs only when structural link reachability changes — never on
+// pure function body edits.
+//
+// Soundness vs. precision trade-off: `recvBase` is scoped by the receiver's
+// uninstantiated generic class/trait name (`generic.nameStr()`, matching
+// `ClassLayout.ancestors`) rather than per concrete type-argument instantiation
+// (e.g. `Iterator` rather than `Iterator<Int>`). This keeps `buildCodeSccGraph`
+// sound and incrementally cheap, at the cost of a conservative over-approximation
+// when a code-hashed root invokes a virtual method through a widely implemented
+// base class/trait such as `SKStore.Key` or `Iterator` (adding an unrelated
+// subclass of that base can change the `vslot` node's hash).
+@gc
+private fun buildCodeSccGraph(
+  context: mutable SKStore.Context,
+  writer: mutable SKStore.TWriter<SKStore.SID, CodeSccGraphFile>,
+  keptClosure: SKStore.EHandle<LinkKeepKey, KeptChunkFile>,
+): void {
+  chunkBySym = mutable UnorderedMap<String, KeptChunkFile>[];
+  vslotImplSets = mutable UnorderedMap<String, mutable UnorderedSet<String>>[];
+  roots = mutable Vector<String>[];
+
+  for ((_, files) in keptClosure.items(context)) {
+    for (f in files) {
+      for (sym in f.defines) chunkBySym.set(sym, f);
+      for ((slotKey, implSym) in f.virtualImpls) {
+        for (anc in f.classAncestors) {
+          scopedKey = anc + "::" + slotKey;
+          vslotImplSets.maybeGet(scopedKey) match {
+          | Some(set) -> set.insert(implSym)
+          | None() ->
+            set = mutable UnorderedSet<String>[];
+            set.insert(implSym);
+            vslotImplSets.set(scopedKey, set)
+          }
+        }
+      };
+      f.typeCatalog match {
+      | Some(e) if (e.flags.and(kFlagCodeHashed) != 0) ->
+        roots.push(e.vtableSym)
+      | _ -> void
+      }
+    }
+  };
+  if (roots.isEmpty()) return void;
+  sortedRoots = roots.collect(Array).sorted();
+
+  vslotEdges = mutable UnorderedMap<String, Array<String>>[];
+  for (slotKey => implSet in vslotImplSets) {
+    vslotEdges.set(kVSlotNodePrefix + slotKey, implSet.collect(Array).sorted())
+  };
+
+  symToId = mutable UnorderedMap<String, Int>[];
+  idToSym = mutable Vector<String>[];
+  adj = mutable Vector<Array<Int>>[];
+
+  internNode = (sym: String) -> {
+    symToId.maybeGet(sym) match {
+    | Some(id) -> id
+    | None() ->
+      valid = chunkBySym.containsKey(sym) || vslotEdges.containsKey(sym);
+      if (!valid) return -1;
+      id = idToSym.size();
+      symToId.set(sym, id);
+      idToSym.push(sym);
+      adj.push(Array[]);
+      id
+    }
+  };
+
+  bfs = mutable Vector<Int>[];
+  for (r in sortedRoots) {
+    id = internNode(r);
+    if (id >= 0) bfs.push(id)
+  };
+  bfsHead = 0;
+  while (bfsHead < bfs.size()) {
+    u = bfs[bfsHead];
+    !bfsHead = bfsHead + 1;
+    sym = idToSym[u];
+    edges = mutable Vector<Int>[];
+    if (sym.startsWith(kVSlotNodePrefix)) {
+      for (implSym in vslotEdges.maybeGet(sym).default(Array[])) {
+        existed = symToId.containsKey(implSym);
+        v = internNode(implSym);
+        if (v >= 0) {
+          edges.push(v);
+          if (!existed) bfs.push(v)
+        }
+      }
+    } else {
+      chunkBySym.maybeGet(sym).each(f -> {
+        for (refSym in f.codeRefs) {
+          existed = symToId.containsKey(refSym);
+          v = internNode(refSym);
+          if (v >= 0) {
+            edges.push(v);
+            if (!existed) bfs.push(v)
+          }
+        };
+        for (slotKey in f.virtualCallSlots) {
+          vsym = kVSlotNodePrefix + slotKey;
+          existed = symToId.containsKey(vsym);
+          v = internNode(vsym);
+          if (v >= 0) {
+            edges.push(v);
+            if (!existed) bfs.push(v)
+          }
+        }
+      })
+    };
+    adj.set(u, edges.toArray())
+  };
+
+  n = idToSym.size();
+  index = Array::mfill(n, -1);
+  lowlink = Array::mfill(n, 0);
+  onStack = Array::mfill(n, false);
+  tarjanStack = mutable Vector<Int>[];
+  sccOf = Array::mfill(n, -1);
+  sccNodes = mutable Vector<Array<Int>>[];
+  nextIndex = 0;
+
+  dfsNode = mutable Vector<Int>[];
+  dfsEdge = mutable Vector<Int>[];
+
+  for (start in Range(0, n)) {
+    if (index[start] != -1) continue;
+    index.set(start, nextIndex);
+    lowlink.set(start, nextIndex);
+    !nextIndex = nextIndex + 1;
+    tarjanStack.push(start);
+    onStack.set(start, true);
+    dfsNode.push(start);
+    dfsEdge.push(0);
+
+    while (!dfsNode.isEmpty()) {
+      top = dfsNode.size() - 1;
+      u = dfsNode[top];
+      ei = dfsEdge[top];
+      neighbors = adj[u];
+      if (ei < neighbors.size()) {
+        dfsEdge.set(top, ei + 1);
+        w = neighbors[ei];
+        if (index[w] == -1) {
+          index.set(w, nextIndex);
+          lowlink.set(w, nextIndex);
+          !nextIndex = nextIndex + 1;
+          tarjanStack.push(w);
+          onStack.set(w, true);
+          dfsNode.push(w);
+          dfsEdge.push(0)
+        } else if (onStack[w] && index[w] < lowlink[u]) {
+          lowlink.set(u, index[w])
+        }
+      } else {
+        _ = dfsNode.pop();
+        _ = dfsEdge.pop();
+        if (!dfsNode.isEmpty()) {
+          parent = dfsNode[dfsNode.size() - 1];
+          if (lowlink[u] < lowlink[parent]) lowlink.set(parent, lowlink[u])
+        };
+        if (lowlink[u] == index[u]) {
+          sccId = sccNodes.size();
+          comp = mutable Vector<Int>[];
+          loop {
+            w = tarjanStack.pop();
+            onStack.set(w, false);
+            sccOf.set(w, sccId);
+            comp.push(w);
+            if (w == u) break void
+          };
+          sccNodes.push(comp.toArray())
+        }
+      }
+    }
+  };
+
+  // Assign each SCC a canonical structural key `"scc:" + minMemberSym` and
+  // deterministic member indices so unrelated edits never cascade renumbering.
+  idToSymFrozen = idToSym.toArray();
+  sccKeys = Array::mfill(sccNodes.size(), "");
+  sccSortedMembers = Array::mfill(sccNodes.size(), Array<Int>[]);
+  nodeMemberIdx = Array::mfill(n, 0);
+  for (sccId in Range(0, sccNodes.size())) {
+    sortedIds = sccNodes[sccId].sortedBy(w ~> idToSymFrozen[w]);
+    sccSortedMembers.set(sccId, sortedIds);
+    sccKeys.set(sccId, "scc:" + idToSymFrozen[sortedIds[0]]);
+    for ((mi, w) in sortedIds.items()) {
+      nodeMemberIdx.set(w, mi)
+    }
+  };
+
+  for (sccId in Range(0, sccNodes.size())) {
+    sortedIds = sccSortedMembers[sccId];
+    memberSyms = sortedIds.map(w -> idToSym[w]);
+    memberEdges = sortedIds.map(w ->
+      adj[w].map(nb -> {
+        nbScc = sccOf[nb];
+        if (nbScc == sccId) {
+          (idToSym[nb], 1, "", nodeMemberIdx[nb])
+        } else {
+          (idToSym[nb], 0, sccKeys[nbScc], nodeMemberIdx[nb])
+        }
+      })
+    );
+    writer.set(
+      SKStore.SID(sccKeys[sccId]),
+      CodeSccPlan(memberSyms, memberEdges),
+    )
+  };
+
+  for (r in sortedRoots) {
+    symToId.maybeGet(r) match {
+    | Some(id) ->
+      writer.set(
+        SKStore.SID("root:" + r),
+        CodeSccRoot(sccKeys[sccOf[id]], nodeMemberIdx[id]),
+      )
+    | None() -> void
+    }
+  }
+}
+
+// Evaluates per-node transitive_code_hashes for a single SCC lazily on demand.
+// Distinguishes distinct nodes inside the same recursive SCC via ordered-edge
+// Weisfeiler-Leman refinement (with unordered-multiset hashing for `sk.vslot.`
+// nodes so `::ClosureN` renumbering cannot alter lexicographic vslot order,
+// plus a post-WL invariant digest so distance >= 3 edge swaps in multi-node
+// SCCs are never missed by early partition convergence).
+private fun evalCodeSccHashes(
+  context: mutable SKStore.Context,
+  self: SKStore.LHandle<SKStore.SID, CodeSccResult>,
+  key: SKStore.SID,
+  codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
+  codeBodyHashBySym: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  codeEdgesBySym: SKStore.EHandle<SKStore.SID, CodeEdgesFile>,
+): CodeSccResult {
+  plan = codeSccGraph.get(context, key) match {
+  | p @ CodeSccPlan _ -> p
+  | _ -> invariant_violation(`Expected CodeSccPlan for ${key}`)
+  };
+  m = plan.members.size();
+  isVSlot = Array::fillBy(m, i -> plan.members[i].startsWith(kVSlotNodePrefix));
+  bodyHashes = Array::fillBy(m, i -> {
+    sym = plan.members[i];
+    if (isVSlot[i]) {
+      nonZeroHash(T.fnv("vslot:" + sym))
+    } else {
+      codeBodyHashBySym
+        .maybeGet(context, SKStore.SID(sym))
+        .map(f -> f.value)
+        .default(0)
+    }
+  });
+  // Resolve outgoing edges per member in exact call order from `codeEdgesBySym`
+  // (followed by sorted vslot edges), keeping `CodeSccPlan` order-independent.
+  orderedEdges = Array::fillBy(m, i -> {
+    rawEdges = plan.edges[i];
+    if (isVSlot[i] || rawEdges.isEmpty()) {
+      rawEdges.map(e -> (e.i1, e.i2, e.i3))
+    } else {
+      edgeBySym = mutable UnorderedMap<String, (Int, String, Int)>[];
+      vslotList = mutable Vector<(Int, String, Int)>[];
+      for ((targetSym, isInt, extKey, targetIdx) in rawEdges) {
+        if (targetSym.startsWith(kVSlotNodePrefix)) {
+          vslotList.push((isInt, extKey, targetIdx))
+        } else {
+          edgeBySym.set(targetSym, (isInt, extKey, targetIdx))
+        }
+      };
+      out = mutable Vector<(Int, String, Int)>[];
+      seen = mutable UnorderedSet<String>[];
+      codeEdgesBySym.maybeGet(context, SKStore.SID(plan.members[i])).each(ef -> {
+        for (refSym in ef.orderedRefs) {
+          if (seen.maybeInsert(refSym)) {
+            edgeBySym.maybeGet(refSym).each(e -> out.push(e))
+          }
+        }
+      });
+      for ((targetSym, isInt, extKey, targetIdx) in rawEdges) {
+        if (
+          !targetSym.startsWith(kVSlotNodePrefix) &&
+          seen.maybeInsert(targetSym)
+        ) {
+          out.push((isInt, extKey, targetIdx))
+        }
+      };
+      for (ve in vslotList) out.push(ve);
+      out.toArray()
+    }
+  });
+
+  extCache = mutable UnorderedMap<String, Array<Int>>[];
+  resolveExt = (extSccKey: String, extIdx: Int) -> {
+    arr = extCache.maybeGet(extSccKey) match {
+    | Some(a) -> a
+    | None() ->
+      a = self.get(context, SKStore.SID(extSccKey)).nodeHashes;
+      extCache.set(extSccKey, a);
+      a
+    };
+    arr[extIdx]
+  };
+
+  feedEdges = (
+    h0: Int,
+    edges: Array<(Int, String, Int)>,
+    unordered: Bool,
+    internalVal: Int -> Int,
+  ) -> {
+    h = fnvFeedInt(h0, edges.size());
+    if (unordered) {
+      vals = edges
+        .map(e -> {
+          (isInternal, extSccKey, targetIdx) = e;
+          if (isInternal != 0) {
+            (1, internalVal(targetIdx))
+          } else {
+            (0, resolveExt(extSccKey, targetIdx))
+          }
+        })
+        .sorted();
+      for ((isInt, v) in vals) {
+        !h = fnvFeedInt(h, isInt);
+        !h = fnvFeedInt(h, v)
+      }
+    } else {
+      for ((isInternal, extSccKey, targetIdx) in edges) {
+        if (isInternal != 0) {
+          !h = fnvFeedInt(h, 1);
+          !h = fnvFeedInt(h, internalVal(targetIdx))
+        } else {
+          !h = fnvFeedInt(h, 0);
+          !h = fnvFeedInt(h, resolveExt(extSccKey, targetIdx))
+        }
+      }
+    };
+    h
+  };
+
+  if (m == 1) {
+    h = -3750763034362895579;
+    !h = fnvFeedInt(h, bodyHashes[0]);
+    !h = feedEdges(h, orderedEdges[0], isVSlot[0], _ -> 0);
+    return CodeSccResult(Array[nonZeroHash(h)])
+  };
+
+  // Multi-node recursive SCC: compute an order-invariant SCC summary first,
+  // then distinguish individual nodes with ordered-edge Weisfeiler-Leman
+  // refinement until the color partition stabilizes (at most `m` rounds).
+  sortedSelf = bodyHashes.sorted();
+  extSet = mutable UnorderedSet<Int>[];
+  for (mi in Range(0, m)) {
+    for ((isInternal, extSccKey, targetIdx) in orderedEdges[mi]) {
+      if (isInternal == 0) {
+        extSet.insert(resolveExt(extSccKey, targetIdx))
+      }
+    }
+  };
+  sortedExt = extSet.collect(Array).sorted();
+  sccSummary = -3750763034362895579;
+  !sccSummary = fnvFeedInt(sccSummary, sortedSelf.size());
+  for (sh in sortedSelf) !sccSummary = fnvFeedInt(sccSummary, sh);
+  !sccSummary = fnvFeedInt(sccSummary, sortedExt.size());
+  for (eh in sortedExt) !sccSummary = fnvFeedInt(sccSummary, eh);
+
+  cur = Array::mfill(m, 0);
+  initClasses = mutable UnorderedSet<Int>[];
+  for (mi in Range(0, m)) {
+    h = -3750763034362895579;
+    !h = fnvFeedInt(h, bodyHashes[mi]);
+    !h = fnvFeedInt(h, sccSummary);
+    !h = feedEdges(h, orderedEdges[mi], isVSlot[mi], idx -> bodyHashes[idx]);
+    nh = nonZeroHash(h);
+    cur.set(mi, nh);
+    initClasses.insert(nh)
+  };
+  prevClassCount = initClasses.size();
+  for (_round in Range(0, m)) {
+    next = Array::mfill(m, 0);
+    nextClasses = mutable UnorderedSet<Int>[];
+    for (mi in Range(0, m)) {
+      h = -3750763034362895579;
+      !h = fnvFeedInt(h, cur[mi]);
+      !h = feedEdges(h, orderedEdges[mi], isVSlot[mi], idx -> cur[idx]);
+      nh = nonZeroHash(h);
+      next.set(mi, nh);
+      nextClasses.insert(nh)
+    };
+    !cur = next;
+    newClassCount = nextClasses.size();
+    if (newClassCount <= prevClassCount) break void;
+    !prevClassCount = newClassCount
+  };
+
+  // Fold an order-invariant digest of the stabilized WL colors back into every
+  // member so edge rewirings at distance >= 3 within a multi-node SCC still
+  // propagate to all members even when the color partition converges early.
+  sortedPost = cur.chill().sorted();
+  postSummary = -3750763034362895579;
+  !postSummary = fnvFeedInt(postSummary, sortedPost.size());
+  for (ph in sortedPost) !postSummary = fnvFeedInt(postSummary, ph);
+  finalHashes = Array::mfill(m, 0);
+  for (mi in Range(0, m)) {
+    h = -3750763034362895579;
+    !h = fnvFeedInt(h, cur[mi]);
+    !h = fnvFeedInt(h, postSummary);
+    finalHashes.set(mi, nonZeroHash(h))
+  };
+  CodeSccResult(finalHashes.chill())
 }
 
 // One kept unit's symbol set + constant initializers, materialized per unit.
@@ -264,8 +887,9 @@ private class UnitKeptItem(
   }
 }
 
-// What the elimination of unused chunks reads from one chunk: names only,
-// unchanged by an edit inside a body.
+// What the elimination of unused chunks reads from one chunk: order-independent
+// names only, unchanged by an edit inside a body (including permuting calls or
+// duplicating virtual call sites).
 class ChunkLinks(
   defines: Array<String>,
   refs: Array<String>,
@@ -273,6 +897,11 @@ class ChunkLinks(
   constInits: Array<String>,
   unit: String,
   wasmExport: Bool = false,
+  typeCatalog: ?T.TypeCatalogEntry = None(),
+  codeRefs: Array<String> = Array[],
+  virtualCallSlots: Array<String> = Array[],
+  virtualImpls: Array<(String, String)> = Array[],
+  classAncestors: Array<String> = Array[],
 ) extends SKStore.File
 
 // The key of a chunk: a class or a function, never both. The two chunk
@@ -577,6 +1206,9 @@ private fun collectUnitChunks(
   link: LinkConfigFile,
   byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
   keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  keptTypeCatalog: SKStore.EHandle<SKStore.SID, TypeCatalogEntryFile>,
+  codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
+  sccCodeHashes: SKStore.LHandle<SKStore.SID, CodeSccResult>,
 ): (Array<T.Chunk>, Array<String>) {
   keptSymbols = mutable UnorderedSet<String>[];
   for (item in items) {
@@ -607,21 +1239,115 @@ private fun collectUnitChunks(
       initBody.push("  call void @SKIP_gc_enable()\n")
     };
     initBody.push("  ret void\n}\n\n");
-    initChunk = T.Chunk(
-      Array[T.PText(initBody.collect(Array).join(""))],
-      Array[
-        (
-          "sk.consts.initialized",
-          `@"sk.consts.initialized" = hidden global i1 false`,
-        ),
-      ],
-      constInits.collect(Array).map(name ->
+
+    initGlobals = mutable Vector<(String, String)>[
+      (
+        "sk.consts.initialized",
+        `@"sk.consts.initialized" = hidden global i1 false`,
+      ),
+    ];
+    initDecls = mutable Vector<(String, String)>[];
+    for (name in constInits) {
+      initDecls.push(
         (
           "sk.constinit." + name,
           `declare hidden void ${T.sym("sk.constinit." + name)}()`,
+        ),
+      )
+    };
+    initDefines = mutable Vector<String>[
+      "SKIP_initializeSkip",
+      "sk.consts.initialized",
+    ];
+    if (!link.isWasm) {
+      catEntries = mutable Vector<T.TypeCatalogEntry>[];
+      for ((_, files) in keptTypeCatalog.items(context)) {
+        for (f in files) catEntries.push(f.value)
+      };
+      n = catEntries.size();
+      if (n > 0) {
+        entryTexts = mutable Vector<String>[];
+        for (e in catEntries) {
+          initDecls.push(
+            (
+              e.vtableSym,
+              `${T.sym(
+                e.vtableSym,
+              )} = external hidden constant {ptr, ptr, ptr, i64}`,
+            ),
+          );
+          singletonVal = if (e.singletonSym.isEmpty()) {
+            "ptr null"
+          } else {
+            initDecls.push(
+              (
+                e.singletonSym,
+                `${T.sym(e.singletonSym)} = external hidden constant i8`,
+              ),
+            );
+            `ptr getelementptr (i8, ptr ${T.sym(e.singletonSym)}, i64 ${
+              e.singletonHeaderBytes
+            })`
+          };
+          tcodeHash = if (e.flags.and(kFlagCodeHashed) != 0) {
+            codeSccGraph.maybeGet(
+              context,
+              SKStore.SID("root:" + e.vtableSym),
+            ) match {
+            | Some(CodeSccRoot(sccKey, memberIdx)) ->
+              sccCodeHashes.get(context, SKStore.SID(sccKey)).nodeHashes[
+                memberIdx,
+              ]
+            | _ -> 0
+            }
+          } else {
+            0
+          };
+          entryTexts.push(
+            `{i64, i64, i64, ptr, ptr, i32, i32} {i64 ${e.classHash}, i64 ${
+              e.layoutHash
+            }, i64 ${tcodeHash}, ptr ${T.sym(
+              e.vtableSym,
+            )}, ${singletonVal}, i32 ${e.flags}, i32 ${e.vtableSlots}}`,
+          )
+        };
+        initGlobals.push(
+          (
+            "sk.type_catalog.entries",
+            `@"sk.type_catalog.entries" = hidden constant [${n} x {i64, i64, i64, ptr, ptr, i32, i32}] [\n  ${entryTexts
+              .collect(Array)
+              .join(",\n  ")}\n], align 8`,
+          ),
+        );
+        initGlobals.push(
+          (
+            "SKIP_type_catalog_entries",
+            `@SKIP_type_catalog_entries = hidden constant ptr @"sk.type_catalog.entries", align 8`,
+          ),
+        );
+        initDefines.push("sk.type_catalog.entries")
+      } else {
+        initGlobals.push(
+          (
+            "SKIP_type_catalog_entries",
+            `@SKIP_type_catalog_entries = hidden constant ptr null, align 8`,
+          ),
         )
-      ),
-      Array["SKIP_initializeSkip", "sk.consts.initialized"],
+      };
+      initGlobals.push(
+        (
+          "SKIP_type_catalog_count",
+          `@SKIP_type_catalog_count = hidden constant i64 ${n}, align 8`,
+        ),
+      );
+      initDefines.push("SKIP_type_catalog_entries");
+      initDefines.push("SKIP_type_catalog_count")
+    };
+    initChunk = T.Chunk(
+      Array[T.PText(initBody.collect(Array).join(""))],
+      initGlobals.toArray(),
+      initDecls.toArray(),
+      initDefines.toArray(),
       Array[],
       Array[],
       Array[],
@@ -670,6 +1396,9 @@ fun assembleUnitText(
   link: LinkConfigFile,
   byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
   keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  keptTypeCatalog: SKStore.EHandle<SKStore.SID, TypeCatalogEntryFile>,
+  codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
+  sccCodeHashes: SKStore.LHandle<SKStore.SID, CodeSccResult>,
 ): (String, Array<String>) {
   (chunks, notes) = collectUnitChunks(
     context,
@@ -678,6 +1407,9 @@ fun assembleUnitText(
     link,
     byUnit,
     keptConstInits,
+    keptTypeCatalog,
+    codeSccGraph,
+    sccCodeHashes,
   );
   text = assembleUnitFromChunks(key.value, chunks, link);
   (text, notes)
@@ -695,6 +1427,9 @@ fun computeUnitText(
   config: SKStore.EHandle<SKStore.IID, LinkConfigFile>,
   byUnit: SKStore.EHandle<SKStore.SID, UnitChunkFile>,
   keptConstInits: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  keptTypeCatalog: SKStore.EHandle<SKStore.SID, TypeCatalogEntryFile>,
+  codeSccGraph: SKStore.EHandle<SKStore.SID, CodeSccGraphFile>,
+  sccCodeHashes: SKStore.LHandle<SKStore.SID, CodeSccResult>,
 ): void {
   link = config.get(context, SKStore.IID(0));
   if (!link.enabled || link.compileObjects) return void;
@@ -705,6 +1440,9 @@ fun computeUnitText(
     link,
     byUnit,
     keptConstInits,
+    keptTypeCatalog,
+    codeSccGraph,
+    sccCodeHashes,
   );
   writer.set(key, UnitTextFile(text, notes))
 }
@@ -759,7 +1497,19 @@ fun linksOf(
     c = T.ChunkFile::type(values.first).value;
     writer.set(
       chunkKey(key),
-      ChunkLinks(c.defines, c.refs, c.root, c.constInits, c.unit, c.wasmExport),
+      ChunkLinks(
+        c.defines,
+        c.refs,
+        c.root,
+        c.constInits,
+        c.unit,
+        c.wasmExport,
+        c.typeCatalog,
+        c.orderedRefs.sorted(),
+        c.virtualCallSlots.sorted(),
+        c.virtualImpls,
+        c.classAncestors,
+      ),
     )
   }
 }
@@ -881,7 +1631,18 @@ fun graph(
             }
           };
           vals = if (!c.defines.isEmpty() && c.defines[0] == sym) {
-            Array[KeptChunkFile(c.unit, c.defines, c.constInits)]
+            Array[
+              KeptChunkFile(
+                c.unit,
+                c.defines,
+                c.constInits,
+                c.typeCatalog,
+                c.codeRefs,
+                c.virtualCallSlots,
+                c.virtualImpls,
+                c.classAncestors,
+              ),
+            ]
           } else {
             // Secondary defined symbol: forward to the primary symbol so the
             // chunk's payload is emitted once.
@@ -921,6 +1682,105 @@ fun graph(
       }
     },
   );
+  // Runtime type catalog entries of kept concrete class chunks (sorted by
+  // vtable symbol; only read by the support unit `""`).
+  keptTypeCatalog = keptClosure.map(
+    SKStore.SID::keyType,
+    TypeCatalogEntryFile::type,
+    context,
+    ReactiveModel.dirName("link", "typeCatalog"),
+    (_context, writer, _key, values) ~> {
+      values.first.typeCatalog match {
+      | Some(e) -> writer.set(SKStore.SID(e.vtableSym), TypeCatalogEntryFile(e))
+      | None() -> void
+      }
+    },
+  );
+  // Per-symbol body hash for incremental SCC transitive_code_hash (separate
+  // from `links`/`keptClosure` so body edits never re-trigger reachability or
+  // Tarjan SCC decomposition).
+  bodyHashOf: SKStore.TMapFun<
+    SKStore.Key,
+    SKStore.File,
+    SKStore.SID,
+    SKStore.IntFile,
+  > = (_context, writer, _key, values) ~> {
+    c = T.ChunkFile::type(values.first).value;
+    if (!c.defines.isEmpty()) {
+      bh = SKStore.IntFile(computeChunkBodyHash(c));
+      for (sym in c.defines) writer.set(SKStore.SID(sym), bh)
+    }
+  };
+  codeBodyHashBySym = SKStore.EHandle::multiMap(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    Array[
+      (untyped(classChunks.dirName), (bodyHashOf, None())),
+      (untyped(functionChunks.dirName), (bodyHashOf, None())),
+    ],
+    ReactiveModel.dirName("link", "codeBodyHashBySym"),
+  );
+  // Per-symbol ordered outgoing references (separate from `links`/
+  // `keptClosure` so permuting calls in a body never triggers an O(N) rebuild
+  // of `codeSccGraph`).
+  codeEdgesOf: SKStore.TMapFun<
+    SKStore.Key,
+    SKStore.File,
+    SKStore.SID,
+    CodeEdgesFile,
+  > = (_context, writer, _key, values) ~> {
+    c = T.ChunkFile::type(values.first).value;
+    if (!c.defines.isEmpty()) {
+      ef = CodeEdgesFile(c.orderedRefs);
+      for (sym in c.defines) writer.set(SKStore.SID(sym), ef)
+    }
+  };
+  codeEdgesBySym = SKStore.EHandle::multiMap(
+    SKStore.SID::keyType,
+    CodeEdgesFile::type,
+    context,
+    Array[
+      (untyped(classChunks.dirName), (codeEdgesOf, None())),
+      (untyped(functionChunks.dirName), (codeEdgesOf, None())),
+    ],
+    ReactiveModel.dirName("link", "codeEdgesBySym"),
+  );
+  // Static SCC plan gated by keptClosure's revision handle (zero BFS/Tarjan
+  // work on pure function body edits).
+  keptClosureRev = SKStore.FixpointDir::revisionHandle(
+    ReactiveModel.dirName("link", "kept-closure"),
+  );
+  codeSccGraph = keptClosureRev.map(
+    SKStore.SID::keyType,
+    CodeSccGraphFile::castFile,
+    context,
+    ReactiveModel.dirName("link", "codeSccGraph"),
+    (context, writer, _key, _values) ~>
+      buildCodeSccGraph(context, writer, keptClosure)
+    ,
+  );
+  // Lazy per-SCC transitive_code_hash cache: body edits invalidate only the
+  // O(|dirty|) SCCs on the reverse call path to affected closures/storage
+  // invariants, and never invalidate unit `""` for unrelated functions.
+  sccCodeHashes = SKStore.LHandle::create(
+    SKStore.SID::keyType,
+    CodeSccResult::type,
+    context,
+    ReactiveModel.dirName("link", "sccCodeHashes"),
+    (context, self, key) ~>
+      Array[
+        evalCodeSccHashes(
+          context,
+          self,
+          key,
+          codeSccGraph,
+          codeBodyHashBySym,
+          codeEdgesBySym,
+        ),
+      ]
+    ,
+  );
   byUnit = SKStore.EHandle::multiMap(
     SKStore.SID::keyType,
     UnitChunkFile::type,
@@ -951,6 +1811,9 @@ fun graph(
         config,
         byUnit,
         keptConstInits,
+        keptTypeCatalog,
+        codeSccGraph,
+        sccCodeHashes,
       )
     ,
   );
@@ -991,6 +1854,9 @@ fun graph(
         link,
         byUnit,
         keptConstInits,
+        keptTypeCatalog,
+        codeSccGraph,
+        sccCodeHashes,
       );
       Array[
         ObjectJobFile(
