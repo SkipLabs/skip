@@ -1261,6 +1261,7 @@ mutable class Context private {
     SortedSet<DirName>,
   > = SortedMap[],
   private mutable mounts: SortedMap<DirName, MountInfo> = SortedMap[],
+  private mutable lazyMounts: SortedMap<DirName, LazyMountInfo> = SortedMap[],
   private mutable mutationSeq: Int = 0,
   private mutable dataVersion: Int = 0,
   private mutable lineage: Int = 0,
@@ -1721,7 +1722,9 @@ mutable class Context private {
       );
       this.!dirtyReaders = this.dirtyReaders.remove(dirName);
       this.!deps = this.deps.removeDir(dirName);
-      this.!mutationSeq = this.mutationSeq + 1;
+      wasLazyMount = this.lazyMounts.containsKey(dirName);
+      this.!lazyMounts = this.lazyMounts.remove(dirName);
+      this.markDataMutated();
       if (this.oneShot) {
         this.!dirs = this.dirs.remove(dirName);
         this.!newDirs = this.newDirs.remove(dirName);
@@ -1731,6 +1734,12 @@ mutable class Context private {
         this.!dirs = this.dirs.remove(dirName);
         this.recordDeletedDir(dirName);
         this.updateDirtyReaders(Path::dirTag(dirName))
+      };
+      if (wasLazyMount) {
+        baseDirName = dirName.sub("lazy-mount-base");
+        if (this.unsafeMaybeGetDir(baseDirName).isSome()) {
+          this.removeDir(baseDirName)
+        }
       }
     | _ -> void
     }
@@ -2013,6 +2022,7 @@ mutable class Context private {
       changedFeedsTick => this.changedFeedsTick,
       deletedDirs => this.deletedDirs,
       mounts => this.mounts,
+      lazyMounts => this.lazyMounts,
       mutationSeq => this.mutationSeq,
       dataVersion => this.dataVersion,
       lineage => this.lineage,
@@ -2089,6 +2099,7 @@ mutable class Context private {
     this.!changedFeedsTick = ctx.changedFeedsTick;
     this.!deletedDirs = ctx.deletedDirs;
     this.!mounts = ctx.mounts;
+    this.!lazyMounts = ctx.lazyMounts;
     this.!mutationSeq = if (bumpMutationSeq) {
       max(this.mutationSeq, ctx.mutationSeq) + 1
     } else {
@@ -2947,11 +2958,12 @@ mutable class Context private {
     if (this.oneShot) {
       this.!oneShotReleasedDirs = this.oneShotReleasedDirs.remove(dirName)
     };
-    newDir = if (this.feedsByTarget.isEmpty()) {
-      dir
-    } else {
-      dir match {
-      | eager @ EagerDir _ ->
+    newDir = dir match {
+    | lazy @ TLazyDir _ -> lazy.withDataRev(genSym(0))
+    | eager @ EagerDir _ ->
+      if (this.feedsByTarget.isEmpty()) {
+        dir
+      } else {
         this.feedsByTarget.maybeGet(dirName) match {
         | Some(attached) if (!attached.isEmpty()) ->
           replaced = this.unsafeMaybeGetEagerDir(dirName) match {
@@ -2974,7 +2986,6 @@ mutable class Context private {
           }
         | _ -> dir
         }
-      | _ -> dir
       }
     };
     this.!dirs = this.dirs.set(this.tick, dirName, newDir);
@@ -3202,6 +3213,64 @@ mutable class Context private {
   mutable fun removeMount(mountName: DirName): void {
     this.requireWritable();
     this.!mounts = this.mounts.remove(mountName);
+    this.!mutationSeq = this.mutationSeq + 1;
+  }
+
+  readonly fun maybeGetLazyMount(mountName: DirName): ?LazyMountInfo {
+    this.lazyMounts.maybeGet(mountName)
+  }
+
+  readonly fun getLazyMount(mountName: DirName): LazyMountInfo {
+    this.lazyMounts.maybeGet(mountName) match {
+    | None() -> invariant_violation(`LazyMountDir ${mountName} does not exist`)
+    | Some(info) -> info
+    }
+  }
+
+  mutable fun setLazyMount(info: LazyMountInfo): void {
+    this.requireWritable();
+    this.!lazyMounts = this.lazyMounts.set(info.mountName, info);
+    this.!mutationSeq = this.mutationSeq + 1;
+  }
+
+  mutable fun setLazyMountSyncedTick(
+    mountName: DirName,
+    syncedTick: Tick,
+    sourceLineageOpt: ?Int = None(),
+    sourceDataVersionOpt: ?Int = None(),
+    syncedDirtyOpt: ?Bool = None(),
+    sourceDataRevOpt: ?Int = None(),
+  ): void {
+    this.requireWritable();
+    this.lazyMounts.maybeGet(mountName).each(info -> {
+      nextLineage = sourceLineageOpt.default(info.sourceLineage);
+      nextDataVer = sourceDataVersionOpt.default(info.sourceDataVersion);
+      nextDirty = syncedDirtyOpt.default(info.syncedDirty);
+      nextDataRev = sourceDataRevOpt.default(info.sourceDataRev);
+      if (
+        info.syncedTick != syncedTick ||
+        info.sourceLineage != nextLineage ||
+        info.sourceDataVersion != nextDataVer ||
+        info.syncedDirty != nextDirty ||
+        info.sourceDataRev != nextDataRev
+      ) {
+        this.!lazyMounts = this.lazyMounts.set(
+          mountName,
+          info with {
+            sourceLineage => nextLineage,
+            syncedTick,
+            sourceDataVersion => nextDataVer,
+            syncedDirty => nextDirty,
+            sourceDataRev => nextDataRev,
+          },
+        );
+      }
+    });
+  }
+
+  mutable fun removeLazyMount(mountName: DirName): void {
+    this.requireWritable();
+    this.!lazyMounts = this.lazyMounts.remove(mountName);
     this.!mutationSeq = this.mutationSeq + 1;
   }
 
@@ -3677,6 +3746,8 @@ mutable class Context private {
       this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(dirName);
       this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
       this.!mounts = this.mounts.remove(dirName);
+      wasLazyMount = this.lazyMounts.containsKey(dirName);
+      this.!lazyMounts = this.lazyMounts.remove(dirName);
       this.markDataMutated();
       if (this.oneShot) {
         this.!dirs = this.dirs.remove(dirName);
@@ -3686,6 +3757,12 @@ mutable class Context private {
       } else {
         this.!dirs = this.dirs.remove(dirName);
         this.recordDeletedDir(dirName)
+      };
+      if (wasLazyMount) {
+        baseDirName = dirName.sub("lazy-mount-base");
+        if (this.unsafeMaybeGetDir(baseDirName).isSome()) {
+          this.removeDir(baseDirName)
+        }
       }
     };
   }

@@ -217,6 +217,51 @@ class ContextDir<K: Key>(handle: EHandle<K, ContextFile>) {
     }
   }
 
+  // Zero-copy mount of a `TLazyDir` (`LHandle`) exposed by child `key` into
+  // `parentCtx` as a `LazyMountHandle` with an optional local compute fallback.
+  fun mountLazy<LK: Key, LV: File>(
+    parentCtx: mutable Context,
+    key: K,
+    sourceLazy: LHandle<LK, LV>,
+    mountName: DirName,
+    localCompute: ?LazyCompute<LK, LV> = None(),
+    collect: Bool = true,
+  ): LazyMountHandle<LK, LV> {
+    childSnap = this.unsafeMaybeGet(parentCtx, key) match {
+    | None() -> invariant_violation(`Child context '${key}' does not exist`)
+    | Some(c) -> c
+    };
+    invariant(
+      childSnap.unsafeMaybeGetLazyDir(sourceLazy.dirName).isSome(),
+      `ContextDir ${this.dirName()}: child key '${key}' does not expose LazyDir ${
+        sourceLazy.dirName
+      }`,
+    );
+    LazyMountHandle::mount(
+      parentCtx,
+      mountName,
+      childSnap,
+      sourceLazy.dirName,
+      sourceLazy.keyType,
+      sourceLazy.type,
+      localCompute,
+      collect,
+    )
+  }
+
+  // Synchronize a previously mounted child lazy directory against the child's
+  // latest snapshot in `this` (detaching if the child key was removed).
+  fun syncMountLazy<LK: Key, LV: File>(
+    parentCtx: mutable Context,
+    key: K,
+    mount: LazyMountHandle<LK, LV>,
+  ): Bool {
+    this.unsafeMaybeGet(parentCtx, key) match {
+    | None() -> mount.detach(parentCtx)
+    | Some(childSnap) -> mount.sync(parentCtx, childSnap)
+    }
+  }
+
   // Reactive parent aggregation over a `FeedDir` exposed by each child context.
   // Invoked for child keys whose snapshot in `this` changed (`O(|changedChildren|)`;
   // note that any mutation to a child context — even outside `feedName` — produces
