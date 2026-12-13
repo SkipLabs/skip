@@ -130,14 +130,18 @@ class ParallelRowResult(
 
 class ParallelOutcome(result: ?ParallelRowResult, exception: ?.Exception)
 
-class ParallelMapJob(
+base class ParallelMapJob {
+  fun evaluate(index: Int): ParallelOutcome;
+}
+
+class RowParallelMapJob(
   snapshot: ParallelSnapshot,
   parent: EagerDir,
   keys: Array<Key>,
   lambda: RawParallelMapFun,
   inputs: ?Array<Array<File>> = None(),
   previous: ?EagerDir = None(),
-) {
+) extends ParallelMapJob {
   fun evaluate(index: Int): ParallelOutcome {
     try {
       reader = ParallelReader::create(this.snapshot);
@@ -290,7 +294,7 @@ class ParallelMapper(
         }
       })
     );
-    job = ParallelMapJob(
+    job = RowParallelMapJob(
       context.parallelSnapshot(),
       parent,
       selected,
