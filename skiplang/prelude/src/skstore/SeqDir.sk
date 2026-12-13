@@ -1,0 +1,831 @@
+/*****************************************************************************/
+/* SeqDir<V> & MonoidSeqDir<V, M>: order-independent incremental sequences.
+ *
+ * Backed by a persistent weight- and monoid-augmented AVL tree (`MonoidTree`)
+ * keyed by fractional `OrderKey`s, paired with a mirror `EHandle<IID, V>` for
+ * identity-based reads and `mapById`.
+ *
+ * Complexity & invalidation invariants:
+ * - `insertAt`, `removeById`, `moveById`, `updateById`, `getById`, `rankOf`,
+ *   `getAt`, `prefixBeforeIndex`, `rangeAggregateIndex`, `lowerBound`: O(log N)
+ * - `slice(start, end)`: O(log N + k)
+ * - `getById(ctx, id)` and `mapById(...)` are completely immune to `moveById`,
+ *   `insertAt`, and `removeById` of other elements.
+ * - `moveById(ctx, id, newIndex)` performs ZERO `byId` writes and wakes only
+ *   positional/rank observers overlapping `[min(old, new), max(old, new)]`.
+ * - `updateById(ctx, id, v)` wakes only readers of `id` and slices covering
+ *   `rank(id)`; if `measure(v)` is unchanged, ZERO monoid/prefix observers wake.
+ * - `MonoidSeqDir<V, M>` additionally provides O(log N) prefix sums, range
+ *   aggregates, and monotonic `lowerBound` search over sequence position
+ *   (e.g. folding projections and variable-height virtualized lists).
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+private const kMaxSeqIndex: Int = Int::max;
+private const kOrderKeyRenumberDepth: Int = 16;
+
+private class SeqIntervalDepKey(lo: Int, hi: Int) extends Key
+
+private class SeqStateFile<+V: File, M: frozen>(
+  tree: MonoidTree<OrderKey, (IID, V), M>,
+  idToOrder: SortedMap<IID, OrderKey>,
+  nextId: Int,
+) extends File {
+  static fun type(obj: File): this {
+    obj match {
+    | x @ SeqStateFile<V, M> _ -> x
+    | _ -> invariant_violation("Expected SeqStateFile")
+    }
+  }
+}
+
+private class SeqDepsFile(
+  posDeps: IntervalTree<Int, Path>,
+  rankDeps: IntervalTree<Int, Path>,
+  prefixDeps: IntervalTree<Int, Path>,
+  staleCount: Int = 0,
+  updatesSincePrune: Int = 0,
+) extends File
+
+class MonoidSeqDir<V: File, M: Equality> private {
+  fileType: File ~> V,
+  dirName: DirName,
+  byId: EHandle<IID, V>,
+  stateDirName: DirName,
+  depsDirName: DirName,
+  posDepDir: DirName,
+  rankDepDir: DirName,
+  rankMissingDir: DirName,
+  prefixDepDir: DirName,
+  totalPath: Path,
+  monoid: Monoid<M>,
+  measure: V ~> M,
+} {
+  static fun create(
+    context: mutable Context,
+    fileType: File ~> V,
+    dirName: DirName,
+    monoid: Monoid<M>,
+    measure: V ~> M,
+    initial: Array<V> = Array[],
+  ): MonoidSeqDir<V, M> {
+    stateDirName = dirName.sub("seq-state");
+    depsDirName = dirName.sub("seq-deps");
+    posDepDir = dirName.sub("seq-pos");
+    rankDepDir = dirName.sub("seq-rank");
+    rankMissingDir = dirName.sub("seq-rank-missing");
+    prefixDepDir = dirName.sub("seq-prefix");
+    totalPath = Path::create(dirName.sub("seq-total"), UnitID::singleton);
+    creator = context.currentArrow();
+
+    byIdEntries = mutable Vector<(IID, V)>[];
+    tree = MonoidTree<OrderKey, (IID, V), M>::empty();
+    idToOrder = SortedMap<IID, OrderKey>[];
+    prevKey: ?OrderKey = None();
+    nextId = 0;
+    for (v in initial) {
+      id = IID(nextId);
+      !nextId = nextId + 1;
+      ok = OrderKey::between(prevKey, None());
+      !prevKey = Some(ok);
+      (!tree, _) = tree.set(monoid, ok, (id, v), measure(v));
+      !idToOrder = idToOrder.set(id, ok);
+      byIdEntries.push((id, v))
+    };
+
+    byId = context.mkdir(
+      IID::keyType,
+      fileType,
+      dirName,
+      byIdEntries.toArray(),
+    );
+
+    stateDir = TEagerDir::create{
+      timeStack => TimeStack::createInput(context.timeStamp()),
+      created => context.getTick(),
+      input => false,
+      dirName => stateDirName,
+      creator,
+    };
+    context.setDir(stateDir);
+
+    depsDir = TEagerDir::create{
+      timeStack => TimeStack::createInput(context.timeStamp()),
+      created => context.getTick(),
+      input => false,
+      dirName => depsDirName,
+      creator,
+    };
+    context.setDir(depsDir);
+
+    seq = MonoidSeqDir{
+      fileType,
+      dirName,
+      byId,
+      stateDirName,
+      depsDirName,
+      posDepDir,
+      rankDepDir,
+      rankMissingDir,
+      prefixDepDir,
+      totalPath,
+      monoid,
+      measure,
+    };
+    seq.writeState(context, SeqStateFile(tree, idToOrder, nextId));
+    seq.writeDeps(
+      context,
+      SeqDepsFile(
+        IntervalTree::empty(),
+        IntervalTree::empty(),
+        IntervalTree::empty(),
+        0,
+      ),
+    );
+    seq
+  }
+
+  fun getDirName(): DirName {
+    this.dirName
+  }
+
+  // Returns the underlying identity-keyed `EHandle<IID, V>` for read-only
+  // consumption (`get`, `maybeGet`, `map`, `FeedHandle`).
+  // Invariant: callers MUST NOT call `writeArray` on this handle directly
+  // (doing so desynchronizes `byId` from the sequence AVL tree); mutate only
+  // through `insertAt`/`updateById`/`removeById`/`moveById`.
+  fun toByIdHandle(): EHandle<IID, V> {
+    this.byId
+  }
+
+  // O(N) transparent renumbering of internal `OrderKey`s to dense integers
+  // `0..n-1` when repeated insertions at the same cursor exceed
+  // `kOrderKeyRenumberDepth` (P2).
+  private fun renumberTree(
+    tree: MonoidTree<OrderKey, (IID, V), M>,
+  ): (MonoidTree<OrderKey, (IID, V), M>, SortedMap<IID, OrderKey>) {
+    items = mutable Vector<(OrderKey, (IID, V), M)>[];
+    idToOrder = SortedMap<IID, OrderKey>[];
+    idx = 0;
+    for ((_, pair, m) in tree.items()) {
+      ok = OrderKey::fromInt(idx);
+      !idx = idx + 1;
+      items.push((ok, pair, m));
+      !idToOrder = idToOrder.set(pair.i0, ok)
+    };
+    (MonoidTree::fromSortedArray(this.monoid, items.toArray()), idToOrder)
+  }
+
+  private fun checkWritable(context: readonly Context): void {
+    if (context.currentArrow().isSome()) {
+      throw InputDirCannotBeWrittenDuringUpdate(this.dirName)
+    }
+  }
+
+  private fun readState(context: readonly Context): SeqStateFile<V, M> {
+    dir = context.unsafeGetEagerDir(this.stateDirName);
+    arr = dir.getArrayRaw(UnitID::singleton);
+    if (arr.isEmpty()) {
+      SeqStateFile(MonoidTree::empty(), SortedMap[], 0)
+    } else {
+      SeqStateFile<V, M>::type(arr[0])
+    }
+  }
+
+  private fun writeState(
+    context: mutable Context,
+    st: SeqStateFile<V, M>,
+  ): void {
+    dir = context.unsafeGetEagerDir(this.stateDirName);
+    src = Path::unit(this.stateDirName);
+    !dir = dir.writeEntry(context, src, src, UnitID::singleton, Array[st]);
+    context.setDir(dir)
+  }
+
+  private fun readDeps(context: readonly Context): SeqDepsFile {
+    dir = context.unsafeGetEagerDir(this.depsDirName);
+    arr = dir.getArrayRaw(UnitID::singleton);
+    if (arr.isEmpty()) {
+      SeqDepsFile(
+        IntervalTree::empty(),
+        IntervalTree::empty(),
+        IntervalTree::empty(),
+        0,
+      )
+    } else {
+      SeqDepsFile::type(arr[0])
+    }
+  }
+
+  private fun writeDeps(context: mutable Context, deps: SeqDepsFile): void {
+    dir = context.unsafeGetEagerDir(this.depsDirName);
+    src = Path::unit(this.depsDirName);
+    !dir = dir.writeEntry(context, src, src, UnitID::singleton, Array[deps]);
+    context.setDir(dir)
+  }
+
+  private fun registerPosDep(context: mutable Context, lo: Int, hi: Int): void {
+    if (context.currentArrow().isNone() || lo > hi) return void;
+    invariant(
+      !context.isParallelReadOnly(),
+      "SeqDir tracked positional reads are not supported inside parallelMap workers",
+    );
+    depPath = Path::create(this.posDepDir, SeqIntervalDepKey(lo, hi));
+    context.addRead(depPath);
+    d = this.readDeps(context);
+    newPos = d.posDeps.insert(lo, hi, depPath);
+    if (native_eq(newPos, d.posDeps) != 0) {
+      this.writeDeps(context, d with {posDeps => newPos})
+    }
+  }
+
+  private fun registerRankDep(context: mutable Context, idx: Int): void {
+    if (context.currentArrow().isNone()) return void;
+    invariant(
+      !context.isParallelReadOnly(),
+      "SeqDir tracked rank reads are not supported inside parallelMap workers",
+    );
+    depPath = Path::create(this.rankDepDir, SeqIntervalDepKey(idx, idx));
+    context.addRead(depPath);
+    d = this.readDeps(context);
+    newRank = d.rankDeps.insert(idx, idx, depPath);
+    if (native_eq(newRank, d.rankDeps) != 0) {
+      this.writeDeps(context, d with {rankDeps => newRank})
+    }
+  }
+
+  private fun registerPrefixDep(
+    context: mutable Context,
+    lo: Int,
+    hi: Int,
+  ): void {
+    if (context.currentArrow().isNone() || lo > hi) return void;
+    invariant(
+      !context.isParallelReadOnly(),
+      "SeqDir tracked prefix reads are not supported inside parallelMap workers",
+    );
+    depPath = Path::create(this.prefixDepDir, SeqIntervalDepKey(lo, hi));
+    context.addRead(depPath);
+    d = this.readDeps(context);
+    newPref = d.prefixDeps.insert(lo, hi, depPath);
+    if (native_eq(newPref, d.prefixDeps) != 0) {
+      this.writeDeps(context, d with {prefixDeps => newPref})
+    }
+  }
+
+  private static fun pruneTree(
+    context: readonly Context,
+    tree: IntervalTree<Int, Path>,
+  ): IntervalTree<Int, Path> {
+    out = IntervalTree<Int, Path>::empty();
+    for (entry in tree.items()) {
+      if (context.hasDeps(entry.value)) {
+        !out = out.insert(entry.lo, entry.hi, entry.value)
+      }
+    };
+    out
+  }
+
+  private fun notifyRanges(
+    context: mutable Context,
+    posRange: ?(Int, Int),
+    rankRange: ?(Int, Int),
+    prefixRange: ?(Int, Int),
+    totalChanged: Bool,
+    extraPath: ?Path = None(),
+    prefixSkipContaining: Bool = false,
+  ): void {
+    if (totalChanged) {
+      context.updateDirtyReaders(this.totalPath)
+    };
+    extraPath.each(p -> context.updateDirtyReaders(p));
+
+    d = this.readDeps(context);
+    hasWork =
+      (posRange.isSome() && !d.posDeps.isEmpty()) ||
+      (rankRange.isSome() && !d.rankDeps.isEmpty()) ||
+      (prefixRange.isSome() && !d.prefixDeps.isEmpty());
+    if (!hasWork) return void;
+
+    context.flushDeps();
+    notified = mutable Ref(SortedSet<Path>[]);
+    hits = mutable Vector<Path>[];
+    entryHits = mutable Vector<IntervalEntry<Int, Path>>[];
+    staleCount = mutable Ref(d.staleCount);
+
+    firePath = (depPath: Path) -> {
+      if (notified.get().contains(depPath)) return void;
+      notified.set(notified.get().set(depPath));
+      if (!context.hasDeps(depPath)) {
+        staleCount.set(staleCount.get() + 1)
+      } else {
+        context.updateDirtyReaders(depPath)
+      }
+    };
+
+    fire = (tree: IntervalTree<Int, Path>, lo: Int, hi: Int) -> {
+      if (tree.isEmpty() || lo > hi) return void;
+      hits.clear();
+      tree.queryRange(lo, hi, hits);
+      for (depPath in hits) firePath(depPath)
+    };
+
+    posRange.each(r -> fire(d.posDeps, r.i0, r.i1));
+    rankRange.each(r -> fire(d.rankDeps, r.i0, r.i1));
+    prefixRange.each(r -> {
+      (lo, hi) = r;
+      if (prefixSkipContaining) {
+        // When a move preserves the monoid aggregate over `[lo, hi]`, any
+        // prefix/range reader `[a, b]` containing the entire `[lo, hi]`
+        // (`a <= lo && hi <= b`) has an invariant aggregate and is skipped (P5).
+        if (!d.prefixDeps.isEmpty() && lo <= hi) {
+          entryHits.clear();
+          d.prefixDeps.queryRangeEntries(lo, hi, entryHits);
+          for (entry in entryHits) {
+            if (entry.lo <= lo && hi <= entry.hi) continue;
+            firePath(entry.value)
+          }
+        }
+      } else {
+        fire(d.prefixDeps, lo, hi)
+      }
+    });
+
+    nextUpdates = d.updatesSincePrune + 1;
+    if (
+      staleCount.get() >= kIntervalDepPurgeLimit ||
+      nextUpdates >= kIntervalDepPeriodicPrune
+    ) {
+      this.writeDeps(
+        context,
+        SeqDepsFile(
+          static::pruneTree(context, d.posDeps),
+          static::pruneTree(context, d.rankDeps),
+          static::pruneTree(context, d.prefixDeps),
+          0,
+          0,
+        ),
+      )
+    } else {
+      this.writeDeps(
+        context,
+        d with {
+          staleCount => staleCount.get(),
+          updatesSincePrune => nextUpdates,
+        },
+      )
+    }
+  }
+
+  // --- Mutations (O(log N); enforces checkWritable) ---
+
+  // Inserts `value` at 0-based `index` (0 <= index <= size) and returns its
+  // stable `IID`.
+  fun insertAt(context: mutable Context, index: Int, value: V): IID {
+    this.checkWritable(context);
+    st = this.readState(context);
+    n = st.tree.size();
+    invariant(index >= 0 && index <= n, "SeqDir.insertAt: index out of bounds");
+
+    prevOk = if (index > 0) st.tree.getAt(index - 1).map(t -> t.i0) else None();
+    nextOk = if (index < n) st.tree.getAt(index).map(t -> t.i0) else None();
+    ok = OrderKey::between(prevOk, nextOk);
+
+    id = IID(st.nextId);
+    oldTotal = st.tree.total(this.monoid);
+    (newTree, _) = st.tree.set(
+      this.monoid,
+      ok,
+      (id, value),
+      this.measure(value),
+    );
+    newIdToOrder = st.idToOrder.set(id, ok);
+    if (ok.depth() > kOrderKeyRenumberDepth) {
+      (!newTree, !newIdToOrder) = this.renumberTree(newTree)
+    };
+
+    this.writeState(
+      context,
+      SeqStateFile(newTree, newIdToOrder, st.nextId + 1),
+    );
+    this.byId.writeArray(context, id, Array[value]);
+
+    missingPath = Path::create(this.rankMissingDir, id);
+    this.notifyRanges(
+      context,
+      Some((index, kMaxSeqIndex)),
+      Some((index, kMaxSeqIndex)),
+      Some((index, kMaxSeqIndex)),
+      newTree.total(this.monoid) != oldTotal,
+      Some(missingPath),
+    );
+    id
+  }
+
+  fun pushBack(context: mutable Context, value: V): IID {
+    n = this.readState(context).tree.size();
+    this.insertAt(context, n, value)
+  }
+
+  // Removes the element with stable `id`. Returns true if found and removed.
+  fun removeById(context: mutable Context, id: IID): Bool {
+    this.checkWritable(context);
+    st = this.readState(context);
+    ok = st.idToOrder.maybeGet(id) match {
+    | None() -> return false
+    | Some(k) -> k
+    };
+    oldIdx = st.tree.rankOf(ok).fromSome();
+    oldTotal = st.tree.total(this.monoid);
+    (newTree, _) = st.tree.remove(this.monoid, ok);
+    newIdToOrder = st.idToOrder.remove(id);
+
+    this.writeState(context, SeqStateFile(newTree, newIdToOrder, st.nextId));
+    this.byId.writeArray(context, id, Array[]);
+
+    this.notifyRanges(
+      context,
+      Some((oldIdx, kMaxSeqIndex)),
+      Some((oldIdx, kMaxSeqIndex)),
+      Some((oldIdx, kMaxSeqIndex)),
+      newTree.total(this.monoid) != oldTotal,
+    );
+    true
+  }
+
+  // Removes the element at 0-based `index` and returns its `IID` if in bounds.
+  fun removeAt(context: mutable Context, index: Int): ?IID {
+    this.checkWritable(context);
+    st = this.readState(context);
+    st.tree.getAt(index) match {
+    | None() -> None()
+    | Some((_, (id, _), _)) ->
+      _ = this.removeById(context, id);
+      Some(id)
+    }
+  }
+
+  // Moves `id` to 0-based `newIndex` (0 <= newIndex < size).
+  // Triggers ZERO `byId` / `getById` / `mapById` invalidations!
+  fun moveById(context: mutable Context, id: IID, newIndex: Int): Bool {
+    this.checkWritable(context);
+    st = this.readState(context);
+    n = st.tree.size();
+    ok = st.idToOrder.maybeGet(id) match {
+    | None() -> return false
+    | Some(k) -> k
+    };
+    invariant(
+      newIndex >= 0 && newIndex < n,
+      "SeqDir.moveById: newIndex out of bounds",
+    );
+    oldIdx = st.tree.rankOf(ok).fromSome();
+    if (oldIdx == newIndex) return true;
+
+    ((_, val), m) = st.tree.maybeGet(ok).fromSome();
+    oldTotal = st.tree.total(this.monoid);
+    lo = min(oldIdx, newIndex);
+    hi = max(oldIdx, newIndex);
+    oldSpan = st.tree.rangeAggregateIndex(this.monoid, lo, hi + 1);
+
+    (withoutTree, _) = st.tree.remove(this.monoid, ok);
+    prevOk = if (newIndex > 0) {
+      withoutTree.getAt(newIndex - 1).map(t -> t.i0)
+    } else {
+      None()
+    };
+    nextOk = if (newIndex < withoutTree.size()) {
+      withoutTree.getAt(newIndex).map(t -> t.i0)
+    } else {
+      None()
+    };
+    newOk = OrderKey::between(prevOk, nextOk);
+    (newTree, _) = withoutTree.set(this.monoid, newOk, (id, val), m);
+    newIdToOrder = st.idToOrder.set(id, newOk);
+    if (newOk.depth() > kOrderKeyRenumberDepth) {
+      (!newTree, !newIdToOrder) = this.renumberTree(newTree)
+    };
+    this.writeState(context, SeqStateFile(newTree, newIdToOrder, st.nextId));
+
+    // If the monoid aggregate over `[lo, hi]` is invariant (e.g. commutative
+    // sums), prefix/range readers strictly containing `[lo, hi]` are skipped
+    // (P5); otherwise widen prefix invalidation to `[lo, +inf)`.
+    newSpan = newTree.rangeAggregateIndex(this.monoid, lo, hi + 1);
+    spanInvariant = newSpan == oldSpan;
+    prefixHi = if (spanInvariant) hi else kMaxSeqIndex;
+    this.notifyRanges(
+      context,
+      Some((lo, hi)),
+      Some((lo, hi)),
+      Some((lo, prefixHi)),
+      newTree.total(this.monoid) != oldTotal,
+      None(),
+      spanInvariant,
+    );
+    true
+  }
+
+  // Updates the value of `id` in place without changing its position.
+  // Never wakes `rankOf` or unaffected siblings; if `measure(value)` is
+  // unchanged, never wakes prefix/total observers.
+  fun updateById(context: mutable Context, id: IID, value: V): Bool {
+    this.checkWritable(context);
+    st = this.readState(context);
+    ok = st.idToOrder.maybeGet(id) match {
+    | None() -> return false
+    | Some(k) -> k
+    };
+    ((_, oldVal), oldM) = st.tree.maybeGet(ok).fromSome();
+    if (native_eq(oldVal, value) == 0) return true;
+
+    idx = st.tree.rankOf(ok).fromSome();
+    oldTotal = st.tree.total(this.monoid);
+    newM = this.measure(value);
+    (newTree, _) = st.tree.set(this.monoid, ok, (id, value), newM);
+
+    this.writeState(context, SeqStateFile(newTree, st.idToOrder, st.nextId));
+    this.byId.writeArray(context, id, Array[value]);
+
+    prefixRange = if (newM != oldM) Some((idx, idx)) else None();
+    this.notifyRanges(
+      context,
+      Some((idx, idx)),
+      None(),
+      prefixRange,
+      newTree.total(this.monoid) != oldTotal,
+    );
+    true
+  }
+
+  // --- Tracked reads ---
+
+  // O(log N) identity read: immune to moveById / insertAt / removeById of siblings.
+  fun getById(context: mutable Context, id: IID): ?V {
+    this.byId.maybeGet(context, id)
+  }
+
+  // O(log N) 0-based rank lookup. Only wakes when elements at <= rank shift.
+  fun rankOf(context: mutable Context, id: IID): ?Int {
+    st = this.readState(context);
+    st.idToOrder.maybeGet(id) match {
+    | None() ->
+      if (context.currentArrow().isSome()) {
+        context.addRead(Path::create(this.rankMissingDir, id))
+      };
+      None()
+    | Some(ok) ->
+      r = st.tree.rankOf(ok).fromSome();
+      this.registerRankDep(context, r);
+      Some(r)
+    }
+  }
+
+  // O(log N) positional lookup.
+  fun getAt(context: mutable Context, index: Int): ?(IID, V) {
+    if (index < 0) return None();
+    this.registerPosDep(context, index, index);
+    this.readState(context).tree.getAt(index).map(t -> t.i1)
+  }
+
+  // O(log N + k) positional slice for half-open index range `[start, end)`.
+  fun slice(context: mutable Context, start: Int, end: Int): Array<(IID, V)> {
+    clampedStart = max(0, start);
+    if (clampedStart >= end) return Array[];
+    this.registerPosDep(context, clampedStart, end - 1);
+    out = mutable Vector<(OrderKey, (IID, V))>[];
+    this.readState(context).tree.sliceRange(clampedStart, end, out);
+    out.mapToArray(p -> p.i1)
+  }
+
+  // O(1) tracked size (via byId SizeTag).
+  fun size(context: mutable Context): Int {
+    this.byId.size(context)
+  }
+
+  // O(1) tracked emptiness (via byId IsEmptyTag).
+  fun isEmpty(context: mutable Context): Bool {
+    this.byId.isEmpty(context)
+  }
+
+  // Eager map by stable `IID`: immune to `moveById`!
+  fun mapById<K2: Key, V2: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: (mutable Context, mutable TWriter<K2, V2>, IID, V) ~> void,
+  ): EHandle<K2, V2> {
+    this.byId.map(typeKey, type, context, dirName, (ctx, writer, id, vals) ~>
+      f(ctx, writer, id, vals.first)
+    )
+  }
+
+  // --- Monoid prefix queries over sequence order (O(1) / O(log N)) ---
+
+  fun total(context: mutable Context): M {
+    if (context.currentArrow().isSome()) {
+      context.addRead(this.totalPath)
+    };
+    this.readState(context).tree.total(this.monoid)
+  }
+
+  fun prefixBeforeIndex(context: mutable Context, index: Int): M {
+    if (index <= 0) return this.monoid.empty;
+    this.registerPrefixDep(context, 0, index - 1);
+    this.readState(context).tree.prefixBeforeIndex(this.monoid, index)
+  }
+
+  fun prefixBeforeId(context: mutable Context, id: IID): ?M {
+    this.rankOf(context, id).map(idx -> this.prefixBeforeIndex(context, idx))
+  }
+
+  fun rangeAggregateIndex(context: mutable Context, lo: Int, hi: Int): M {
+    clampedLo = max(0, lo);
+    if (clampedLo >= hi) return this.monoid.empty;
+    this.registerPrefixDep(context, clampedLo, hi - 1);
+    this.readState(context).tree.rangeAggregateIndex(this.monoid, clampedLo, hi)
+  }
+
+  // O(log N) monotonic lower-bound search returning `(index, id, value, inclusivePrefix)`.
+  // Registers prefix dependency on `[0, idx]`, positional dependency on
+  // `[idx, idx]` (so `moveById` with `idx == hi` and commutative `newSpan == oldSpan`
+  // still wakes `lowerBound`, P2-1), and `byId[id]` value dependency (so
+  // `updateById` with unchanged measure wakes readers, P1).
+  fun lowerBound(context: mutable Context, pred: M ~> Bool): ?(Int, IID, V, M) {
+    this.readState(context).tree.lowerBoundWithIndex(this.monoid, pred) match {
+    | Some((idx, _, (id, val), acc)) ->
+      this.registerPrefixDep(context, 0, idx);
+      this.registerPosDep(context, idx, idx);
+      if (context.currentArrow().isSome()) {
+        context.addRead(Path::create(this.byId.dirName, id))
+      };
+      Some((idx, id, val, acc))
+    | None() ->
+      this.registerPrefixDep(context, 0, kMaxSeqIndex);
+      None()
+    }
+  }
+
+  // Internal/test helper returning the maximum OrderKey digit depth in the tree.
+  fun unsafeMaxOrderKeyDepth(context: readonly Context): Int {
+    maxD = 0;
+    for ((ok, _, _) in this.readState(context).tree.items()) {
+      d = ok.depth();
+      if (d > maxD) !maxD = d
+    };
+    maxD
+  }
+
+  // --- Untracked reads ---
+
+  fun unsafeSize(context: readonly Context): Int {
+    this.readState(context).tree.size()
+  }
+
+  fun unsafeGetById(context: readonly Context, id: IID): ?V {
+    this.byId.unsafeMaybeGet(context, id)
+  }
+
+  fun unsafeRankOf(context: readonly Context, id: IID): ?Int {
+    st = this.readState(context);
+    st.idToOrder.maybeGet(id).flatMap(ok -> st.tree.rankOf(ok))
+  }
+
+  fun unsafeGetAt(context: readonly Context, index: Int): ?(IID, V) {
+    this.readState(context).tree.getAt(index).map(t -> t.i1)
+  }
+
+  fun unsafeSlice(
+    context: readonly Context,
+    start: Int,
+    end: Int,
+  ): Array<(IID, V)> {
+    out = mutable Vector<(OrderKey, (IID, V))>[];
+    this.readState(context).tree.sliceRange(start, end, out);
+    out.mapToArray(p -> p.i1)
+  }
+
+  fun unsafeToArray(context: readonly Context): Array<(IID, V)> {
+    st = this.readState(context);
+    this.unsafeSlice(context, 0, st.tree.size())
+  }
+}
+
+// Convenience wrapper for sequences without custom monoid summaries.
+class SeqDir<V: File>(inner: MonoidSeqDir<V, UnitMonoid>) {
+  static fun create(
+    context: mutable Context,
+    fileType: File ~> V,
+    dirName: DirName,
+    initial: Array<V> = Array[],
+  ): SeqDir<V> {
+    SeqDir(
+      MonoidSeqDir::create(
+        context,
+        fileType,
+        dirName,
+        Monoid::unit(),
+        _ ~> UnitMonoid(),
+        initial,
+      ),
+    )
+  }
+
+  fun getDirName(): DirName {
+    this.inner.getDirName()
+  }
+
+  fun toByIdHandle(): EHandle<IID, V> {
+    this.inner.toByIdHandle()
+  }
+
+  fun insertAt(context: mutable Context, index: Int, value: V): IID {
+    this.inner.insertAt(context, index, value)
+  }
+
+  fun pushBack(context: mutable Context, value: V): IID {
+    this.inner.pushBack(context, value)
+  }
+
+  fun removeById(context: mutable Context, id: IID): Bool {
+    this.inner.removeById(context, id)
+  }
+
+  fun removeAt(context: mutable Context, index: Int): ?IID {
+    this.inner.removeAt(context, index)
+  }
+
+  fun moveById(context: mutable Context, id: IID, newIndex: Int): Bool {
+    this.inner.moveById(context, id, newIndex)
+  }
+
+  fun updateById(context: mutable Context, id: IID, value: V): Bool {
+    this.inner.updateById(context, id, value)
+  }
+
+  fun getById(context: mutable Context, id: IID): ?V {
+    this.inner.getById(context, id)
+  }
+
+  fun rankOf(context: mutable Context, id: IID): ?Int {
+    this.inner.rankOf(context, id)
+  }
+
+  fun getAt(context: mutable Context, index: Int): ?(IID, V) {
+    this.inner.getAt(context, index)
+  }
+
+  fun slice(context: mutable Context, start: Int, end: Int): Array<(IID, V)> {
+    this.inner.slice(context, start, end)
+  }
+
+  fun size(context: mutable Context): Int {
+    this.inner.size(context)
+  }
+
+  fun isEmpty(context: mutable Context): Bool {
+    this.inner.isEmpty(context)
+  }
+
+  fun mapById<K2: Key, V2: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: (mutable Context, mutable TWriter<K2, V2>, IID, V) ~> void,
+  ): EHandle<K2, V2> {
+    this.inner.mapById(typeKey, type, context, dirName, f)
+  }
+
+  fun unsafeSize(context: readonly Context): Int {
+    this.inner.unsafeSize(context)
+  }
+
+  fun unsafeGetById(context: readonly Context, id: IID): ?V {
+    this.inner.unsafeGetById(context, id)
+  }
+
+  fun unsafeRankOf(context: readonly Context, id: IID): ?Int {
+    this.inner.unsafeRankOf(context, id)
+  }
+
+  fun unsafeGetAt(context: readonly Context, index: Int): ?(IID, V) {
+    this.inner.unsafeGetAt(context, index)
+  }
+
+  fun unsafeSlice(
+    context: readonly Context,
+    start: Int,
+    end: Int,
+  ): Array<(IID, V)> {
+    this.inner.unsafeSlice(context, start, end)
+  }
+
+  fun unsafeToArray(context: readonly Context): Array<(IID, V)> {
+    this.inner.unsafeToArray(context)
+  }
+}
+
+module end;

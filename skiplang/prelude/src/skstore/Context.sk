@@ -1723,6 +1723,10 @@ mutable class Context private {
     this.deps.readers(path)
   }
 
+  readonly fun hasDeps(path: Path): Bool {
+    this.depsWithPending().readers(path).next().isSome()
+  }
+
   // Adds the reads of a row like updateNewDeps, e.g. while an EagerDir is
   // initialized, but lazily. Adding each edge to `deps` as it is read
   // would copy a path of its persistent indexes per edge; instead the reads
