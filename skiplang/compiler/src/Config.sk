@@ -133,6 +133,12 @@ class Config{
   cwd: WorkingDirectory,
   batch_mode: Bool = false,
   allowModulePrivateAccess: Bool = false,
+  buildPlan: ?String = None(),
+  buildModules: Array<String> = Array[],
+  buildProfiles: Array<String> = Array[],
+  buildRoot: ?String = None(),
+  manifestPath: ?String = None(),
+  compileCommandsPath: ?String = None(),
 } {
   static fun make(
     results: Cli.ParseResults,
@@ -213,9 +219,40 @@ class Config{
     );
     dependencies = dependency_resolver.resolve(dep_roots);
 
+    buildPlan = results.maybeGetString("plan");
+    buildModules = results.getArray("module");
+    buildProfiles = results.getArray("profiles");
+    buildRoot = results.maybeGetString("root");
+    manifestPath = results.maybeGetString("manifest");
+    compileCommandsPath = results.maybeGetString("compile-commands");
+    if (buildPlan.isSome() && !buildModules.isEmpty()) {
+      print_error("Cannot combine --plan with --module.\n");
+      skipExit(2)
+    };
+    hasStdBuildModule = try {
+      planHasStd = buildPlan match {
+      | Some(p) -> BuildPlan.parseFile(p).modules.any(m -> m.name == "std")
+      | None() -> false
+      };
+      planHasStd ||
+        buildModules.any(p -> BuildDescriptor.parseFile(p).name == "std")
+    } catch {
+    | err @ BuildPlan.Error _ ->
+      print_error(`${err.getMessage()}\n`);
+      skipExit(2)
+    | err @ BuildDescriptor.Error _ ->
+      print_error(`${err.getMessage()}\n`);
+      skipExit(2)
+    | exn -> throw exn
+    };
+
     // Automatically add stdlib as a dependency, unless explicitly removed or
-    // replaced.
-    if (results.getBool("std") && !dependencies.containsKey("std")) {
+    // replaced (or supplied declaratively as a --module named "std").
+    if (
+      results.getBool("std") &&
+      !dependencies.containsKey("std") &&
+      !hasStdBuildModule
+    ) {
       (std_path, std_metadata) = dependency_resolver.resolve_single("std");
       new_dependencies = mutable Map["std" => (std_path, std_metadata)];
       new_dependencies.extend(dependencies);
@@ -380,6 +417,12 @@ class Config{
       allowModulePrivateAccess => results.getBool(
         "allow-module-private-access",
       ),
+      buildPlan,
+      buildModules,
+      buildProfiles,
+      buildRoot,
+      manifestPath,
+      compileCommandsPath,
     }
   }
 

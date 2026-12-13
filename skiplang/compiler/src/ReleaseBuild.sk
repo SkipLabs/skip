@@ -5,7 +5,7 @@ module ReleaseBuild;
 
 base class State {
   children =
-  | Start(Config.Config, Bool)
+  | Start(Config.Config, Bool, Array<BuildRunner.ModuleSkipInputs>)
   | Frontend(Config.Config, SKStore.Context)
   | Archive(Config.Config, SKStore.Context)
   | Outer(Config.Config, SKStore.Context)
@@ -81,12 +81,16 @@ fun advance(context: mutable SKStore.Context): Bool {
 
 fun step(state: State): ?State {
   state match {
-  | Start(config, debugStore) ->
+  | Start(config, debugStore, declarativeModules) ->
     ensureCompatibleLLVMVersion();
     if (!Array["sklib", "llvm-ir", "link", "cdylib"].contains(config.emit)) {
       invariant_violation("Unsupported value for `--emit`: " + config.emit)
     };
-    if (config.input_files.isEmpty() && config.dependencies.isEmpty()) {
+    if (
+      config.input_files.isEmpty() &&
+      config.dependencies.isEmpty() &&
+      declarativeModules.isEmpty()
+    ) {
       print_error("fatal error: no input files\n");
       skipExit(4)
     };
@@ -108,16 +112,28 @@ fun step(state: State): ?State {
     );
     FileCache.scaffoldPackageEnvDirs(context);
     _ = SkipMain.type_program(context, config.allowModulePrivateAccess);
+    makePath = (base: String, path: String) ~> {
+      full = Path.join(base, path);
+      if (config.canonize_paths) config.cwd.makeRelative(full) else full
+    };
     runCompilerPhase("release/read_files", () -> {
       FileCache.writeFiles(
         context,
         config.input_files,
         config.dependencies,
         config.lib_name,
-        (base, path) ~> {
-          full = Path.join(base, path);
-          if (config.canonize_paths) config.cwd.makeRelative(full) else full
-        },
+        makePath,
+      );
+      protectedMods = mutable UnorderedSet<String>[];
+      for (depName => _ in config.dependencies) {
+        _ = protectedMods.maybeInsert(depName)
+      };
+      config.lib_name.each(ln -> _ = protectedMods.maybeInsert(ln));
+      FileCache.writeDeclarativeModules(
+        context,
+        declarativeModules,
+        makePath,
+        protectedMods,
       )
     });
     Some(Frontend(config.backendConfig(), context.clone()))
@@ -316,8 +332,14 @@ fun step(state: State): ?State {
 
 fun run(config: Config.Config, debugStore: Bool): void {
   try {
-    initial: State = Start(config, debugStore);
-    SKStore.withRegionPipeline(initial, step)
+    declCtx = SKStore.Context::mcreate{};
+    (effectiveConfig, planOpt) = runCompilerPhase("release/declbuild", () ->
+      BuildDriver.prepareCompile(declCtx, config)
+    );
+    declarativeModules = planOpt.map(p -> p.skipModules).default(Array[]);
+    initial: State = Start(effectiveConfig, debugStore, declarativeModules);
+    SKStore.withRegionPipeline(initial, step);
+    BuildDriver.writeManifests(effectiveConfig, planOpt)
   } catch {
   | exn ->
     print_error(exn.getMessage());

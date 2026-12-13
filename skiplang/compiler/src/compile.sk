@@ -1725,6 +1725,10 @@ fun getOrInitializeBackend(
         if (AsmOutput.incrementalEmission(config)) {
           _ = AsmOutput.emissionPreambleDir.getArray(context, SKStore.IID(0));
           if (AsmOutput.collectionEmission(context, config)) {
+            _ = AsmOutput.externalObjectHashes.getArray(
+              context,
+              SKStore.IID(0),
+            );
             link_incremental_objects(
               emission.objectFiles(context),
               config,
@@ -1844,7 +1848,8 @@ fun compile(
     | _ -> invariant_violation("Unexpected discovery storage policy")
     }
   };
-  if (fileNames.isEmpty() && config.dependencies.isEmpty()) {
+  hasDeclBuild = config.buildPlan.isSome() || !config.buildModules.isEmpty();
+  if (fileNames.isEmpty() && config.dependencies.isEmpty() && !hasDeclBuild) {
     print_error("fatal error: no input files\n");
     skipExit(4); // Exit code used by g++ for no input files
   };
@@ -1854,18 +1859,27 @@ fun compile(
     ensureCompatibleLLVMVersion()
   };
 
+  (effectiveConfig, planOpt) = runCompilerPhase("frontend/declbuild", () ->
+    BuildDriver.prepareCompile(context, config)
+  );
+  declarativeModules = planOpt.map(p -> p.skipModules).default(Array[]);
+
   (backendDir, tickDir) = getOrInitializeBackend(
     context,
-    config.trackedClosureBodies,
-    config.allowModulePrivateAccess,
+    effectiveConfig.trackedClosureBodies,
+    effectiveConfig.allowModulePrivateAccess,
   );
   backendDir.writeArray(
     context,
     SKStore.IID(0),
-    Array[ConfigFile(config.backendConfig())],
+    Array[ConfigFile(effectiveConfig.backendConfig())],
   );
-  AsmOutput.refreshEmissionPreamble(context, config);
-  AsmOutput.refreshArtifactInputs(context, config);
+  AsmOutput.refreshEmissionPreamble(context, effectiveConfig);
+  AsmOutput.refreshArtifactInputs(
+    context,
+    effectiveConfig,
+    planOpt.map(p -> p.objectHashes).default(Array[]),
+  );
   tickDir.writeArray(
     context,
     SKStore.IID(0),
@@ -1874,8 +1888,8 @@ fun compile(
 
   make_input_source_path = (pkg_base_dir, src_path) ~> {
     res = Path.join(pkg_base_dir, src_path);
-    if (config.canonize_paths) {
-      !res = config.cwd.makeRelative(res);
+    if (effectiveConfig.canonize_paths) {
+      !res = effectiveConfig.cwd.makeRelative(res);
     };
     res
   };
@@ -1884,26 +1898,42 @@ fun compile(
     FileCache.writeFiles(
       context,
       fileNames,
-      config.dependencies,
-      config.lib_name,
+      effectiveConfig.dependencies,
+      effectiveConfig.lib_name,
       make_input_source_path,
+    );
+    protectedMods = mutable UnorderedSet<String>[];
+    for (depName => _ in effectiveConfig.dependencies) {
+      _ = protectedMods.maybeInsert(depName)
+    };
+    effectiveConfig.lib_name.each(ln -> _ = protectedMods.maybeInsert(ln));
+    FileCache.writeDeclarativeModules(
+      context,
+      declarativeModules,
+      make_input_source_path,
+      protectedMods,
     )
   });
 
   if (
-    !config.stopAfterSpecialization &&
-    config.output != "-" &&
-    (!FileSystem.exists(config.output) || emissionOutputsMissing(config))
+    !effectiveConfig.stopAfterSpecialization &&
+    effectiveConfig.output != "-" &&
+    (!FileSystem.exists(effectiveConfig.output) ||
+      emissionOutputsMissing(effectiveConfig))
   ) {
     // Output files are external side effects. Replay the final backend map
     // when the output disappears, preserving cached specialization work.
     key: SKStore.Key = SKStore.IID(0);
     reader: SKStore.TArrowKey<SKStore.Key> = SKStore.TArrowKey::create{
-      parentName => if (config.emit == "sklib") backendDir.dirName else {
+      parentName => if (effectiveConfig.emit == "sklib") {
+        backendDir.dirName
+      } else {
         SKStore.DirName::create("/backendGraph/")
       },
       childName => SKStore.DirName::create(
-        if (config.emit == "sklib") "/backendPhase1/" else "/backendEmit/",
+        if (effectiveConfig.emit == "sklib") "/backendPhase1/" else {
+          "/backendEmit/"
+        },
       ),
       key,
     };
@@ -1915,7 +1945,8 @@ fun compile(
 
   // Also check invocations that bypass or reuse the backend entry point,
   // including --check. Failures abort before the transaction is persisted.
-  throwIfFrontendErrors(context)
+  throwIfFrontendErrors(context);
+  BuildDriver.writeManifests(effectiveConfig, planOpt)
 }
 
 fun compilerAfterOptimizer(dir: SKStore.DirName): Bool {
