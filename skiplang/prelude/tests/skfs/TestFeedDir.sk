@@ -222,8 +222,9 @@ fun testFeedDirRebindRemoveReplaceAndClose(): void {
     invariant_violation("Expected FeedDelta on new target B")
   };
 
-  // 2. Replacing a derived target at the same DirName (via parent mapper)
-  //    re-attaches feeds automatically & triggers FeedReset.
+  // 2. Swapping a derived target's mapper in place (same parent) preserves
+  //    attached feeds with FeedDelta; replacing its parent triggers FeedReset
+  //    and re-attaches feeds automatically.
   derivedName = SKStore.DirName::create("/feed_derived/");
   control = context.mkdir(
     SKStore.IID::keyType,
@@ -238,7 +239,8 @@ fun testFeedDirRebindRemoveReplaceAndClose(): void {
     SKStore.DirName::create("/feed_owner/"),
     (ctx, _writer, _k, vs) ~> {
       offset = vs.first.value;
-      _ = dirB.map(
+      src = if (offset >= 100) dirA else dirB;
+      _ = src.map(
         SKStore.IID::keyType,
         SKStore.IntFile::type,
         ctx,
@@ -261,8 +263,24 @@ fun testFeedDirRebindRemoveReplaceAndClose(): void {
     feed.maybeGet(context, SKStore.IID(2)),
   );
 
-  tReplace = context.getTick();
+  // In-place mapper swap (same parent dirB): feed observes exact FeedDelta.
+  tInPlace = context.getTick();
   control.writeArray(context, SKStore.IID(0), Array[SKStore.IntFile(10)]);
+  context.update();
+  feed.changesAfter(context, tInPlace) match {
+  | SKStore.FeedDelta(keys, _) ->
+    T.expectEq(Array[SKStore.IID(2), SKStore.IID(3)], keys.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected FeedDelta on in-place mapper swap")
+  };
+  T.expectEq(
+    Some(SKStore.IntFile(210)),
+    feed.maybeGet(context, SKStore.IID(2)),
+  );
+
+  // Full directory replacement (parent changed dirB -> dirA): triggers FeedReset.
+  tReplace = context.getTick();
+  control.writeArray(context, SKStore.IID(0), Array[SKStore.IntFile(100)]);
   context.update();
   feed.changesAfter(context, tReplace) match {
   | SKStore.FeedReset _ -> void
@@ -270,9 +288,13 @@ fun testFeedDirRebindRemoveReplaceAndClose(): void {
     invariant_violation("Expected FeedReset when target dir is replaced")
   };
   T.expectEq(
-    Some(SKStore.IntFile(210)),
-    feed.maybeGet(context, SKStore.IID(2)),
+    Some(SKStore.IntFile(1099)),
+    feed.maybeGet(context, SKStore.IID(99)),
   );
+
+  // Switch back to dirB (offset 10) and confirm transferred feed tracks writes.
+  control.writeArray(context, SKStore.IID(0), Array[SKStore.IntFile(10)]);
+  context.update();
 
   tPostReplace = context.getTick();
   dirB.writeArray(context, SKStore.IID(8), Array[SKStore.IntFile(800)]);
