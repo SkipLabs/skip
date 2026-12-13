@@ -140,6 +140,7 @@ class TomlManifest{
   bin: Array<TomlBinary>,
   lib: TomlLibrary,
   profiles: Map<String, TomlProfile> = Map[],
+  build: DeclBuildSpec = DeclBuildSpec::empty(),
 } {
   static fun read(path: String): TomlManifest {
     basePath = Path.dirname(path);
@@ -187,6 +188,7 @@ class TomlManifest{
       t.map((_, v) -> TomlProfile::fromTOML(v.expectTable()))
     | None() -> Map[]
     };
+    build = DeclBuildSpec::fromTOML(toml, path);
 
     TomlManifest{
       name,
@@ -199,6 +201,7 @@ class TomlManifest{
       lib,
       bin,
       profiles,
+      build,
     }
   }
 }
@@ -209,6 +212,7 @@ class Manifest(
   targets: Array<Target>,
   lib_types: Array<LibraryType>,
   profiles: Map<String, TomlProfile> = Map[],
+  build: DeclBuildSpec = DeclBuildSpec::empty(),
 ) {
   static fun read(path: String): Manifest {
     static::fromTomlManifest(TomlManifest::read(path), path)
@@ -245,6 +249,7 @@ class Manifest(
       targets,
       manifest.lib.type,
       manifest.profiles,
+      manifest.build,
     )
   }
 
@@ -371,7 +376,10 @@ private fun manifest_targets(
   };
 
   build_script_path = "build.sk";
-  if (FileSystem.exists(Path.join(package_root, build_script_path))) {
+  if (
+    !manifest.build.present &&
+    FileSystem.exists(Path.join(package_root, build_script_path))
+  ) {
     res.push(
       Target(
         CustomBuildTarget(),

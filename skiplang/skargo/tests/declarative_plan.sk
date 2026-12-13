@@ -1,0 +1,369 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module SkargoDeclarativePlanTests;
+
+@allow_tracked_call
+untracked private fun write_file(path: String, text: String): void {
+  T.expectTrue(
+    System.subprocess(Array["mkdir", "-p", Path.dirname(path)])
+      .fromSuccess()
+      .success(),
+  );
+  FileSystem.writeTextFile(path, text)
+}
+
+@test
+fun test_declarative_plan_single_state_db_no_sklib(): void {
+  // Verify the `skc` on PATH supports `--plan` (set when testing against a
+  // newly built stage1/release skc from this branch).
+  help = System.popen{
+    args => Array["skc", "--help"],
+    env => Map["SKARGO_BIN" => "skc"],
+  }.fromSuccess();
+  T.expectTrue(help.success(), `skc --help failed:\n${help.stderr}`);
+  if (!help.stdout.contains("--plan")) {
+    require_decl =
+      Environ.varOpt("CI")
+        .map(v -> !v.isEmpty() && v != "0" && v != "false")
+        .default(false) ||
+      Environ.varOpt("SKARGO_REQUIRE_DECL")
+        .map(v -> v == "1" || v == "true")
+        .default(false);
+    T.expectFalse(
+      require_decl,
+      "skc on PATH does not support --plan under CI / SKARGO_REQUIRE_DECL",
+    );
+    return void
+  };
+
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_${Time.time_ns()}`;
+  dep_dir = Path.join(tmp, "dep");
+  app_dir = Path.join(tmp, "app");
+
+  write_file(
+    Path.join(dep_dir, "Skargo.toml"),
+    `[package]
+name = "decldep"
+version = "0.1.0"
+
+[build]
+[[build.c]]
+name = "dep_hdrs"
+target = "native"
+export-include = ["inc"]
+`,
+  );
+  write_file(Path.join(dep_dir, "inc/val.h"), "#define DEP_VAL 40\n");
+  write_file(
+    Path.join(dep_dir, "src/lib.sk"),
+    "module DeclDep;\nfun tag(): String { \"ok=\" }\nmodule end;\n",
+  );
+
+  write_file(
+    Path.join(app_dir, "Skargo.toml"),
+    `[package]
+name = "declapp"
+version = "0.1.0"
+
+[dependencies]
+decldep = { path = "../dep" }
+
+[[bin]]
+name = "declapp"
+main = "main"
+
+[build]
+[[build.c]]
+name = "app_c"
+target = "native"
+sources = ["csrc/**/*.c"]
+flags = ["recommended-c", "pic"]
+
+[[build.resource]]
+target = "native"
+files = ["res/greeting.bin"]
+`,
+  );
+  write_file(
+    Path.join(app_dir, "csrc/bridge.c"),
+    "#include <stdint.h>\n" +
+      "#include \"val.h\"\n" +
+      "extern const unsigned char res_greeting_bin[];\n" +
+      "extern const uint32_t res_greeting_bin_len;\n" +
+      "int64_t app_val(void) { return (int64_t)(DEP_VAL + 2); }\n" +
+      "int64_t app_len(void) { return (int64_t)res_greeting_bin_len; }\n" +
+      "int64_t app_byte(int64_t i) { return (int64_t)res_greeting_bin[i]; }\n",
+  );
+  write_file(Path.join(app_dir, "res/greeting.bin"), "HI");
+  write_file(
+    Path.join(app_dir, "src/main.sk"),
+    "@cpp_extern(\"app_val\")\n@no_alloc\nnative fun appVal(): Int;\n" +
+      "@cpp_extern(\"app_len\")\n@no_alloc\nnative fun appLen(): Int;\n" +
+      "@cpp_extern(\"app_byte\")\n@no_alloc\nnative fun appByte(i: Int): Int;\n" +
+      "fun resStr(): String { String::fromChars(Array::fillBy(appLen(), i -> Char::fromCode(appByte(i)))) }\n" +
+      "fun main(): void { print_string(`${DeclDep.tag()}${appVal()}:${resStr()}`) }\n",
+  );
+
+  run_build = () -> {
+    p = System.popen{
+      args => Array[skargo, "build"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(app_dir),
+    }.fromSuccess();
+    T.expectTrue(p.success(), `skargo build failed:\n${p.stdout}\n${p.stderr}`)
+  };
+  run_app = (expected: String) -> {
+    p = System.popen{
+      args => Array[Path.join(app_dir, "target/host/dev/declapp")],
+      env => Map["SKARGO_BIN" => "declapp"],
+    }.fromSuccess();
+    T.expectTrue(p.success(), p.stderr);
+    T.expectEq(p.stdout.trim(), expected)
+  };
+
+  // 1. Cold build: zero intermediate .sklib files, single state-*.db!
+  run_build();
+  run_app("ok=42:HI");
+  sklibs = FileSystem.readFilesRecursive(Path.join(app_dir, "target"), f ->
+    f.endsWith(".sklib")
+  );
+  T.expectEq(sklibs.size(), 0);
+  dbs = FileSystem.readFilesRecursive(Path.join(app_dir, "target"), f ->
+    f.endsWith(".db")
+  );
+  T.expectEq(dbs.size(), 1);
+  compile_cmds = FileSystem.readFilesRecursive(
+    Path.join(app_dir, "target/host/dev"),
+    f ->
+      Path.basename(f).startsWith("compile_commands-") && f.endsWith(".json")
+    ,
+  );
+  T.expectTrue(!compile_cmds.isEmpty());
+
+  // 2. Edit exported C header in dep -> incremental rebuild updates binary!
+  write_file(Path.join(dep_dir, "inc/val.h"), "#define DEP_VAL 98\n");
+  run_build();
+  run_app("ok=100:HI");
+
+  // 3. Edit binary resource in app -> incremental rebuild updates binary!
+  write_file(Path.join(app_dir, "res/greeting.bin"), "BYE");
+  run_build();
+  run_app("ok=100:BYE");
+
+  // 4. Edit Skip source in dep -> incremental rebuild updates binary!
+  write_file(
+    Path.join(dep_dir, "src/lib.sk"),
+    "module DeclDep;\nfun tag(): String { \"new=\" }\nmodule end;\n",
+  );
+  run_build();
+  run_app("new=100:BYE");
+
+  // 5. Declarative `skargo check` succeeds.
+  chk = System.popen{
+    args => Array[skargo, "check"],
+    env => Map["SKARGO_BIN" => "skargo"],
+    cwd => Some(app_dir),
+  }.fromSuccess();
+  T.expectTrue(
+    chk.success(),
+    `skargo check failed:\n${chk.stdout}\n${chk.stderr}`,
+  );
+
+  // 6. Declarative `skargo build --out-dir <fresh_dir>` creates export dir
+  //    and writes the binary there.
+  out_dir = Path.join(tmp, "exported/bin");
+  exp_b = System.popen{
+    args => Array[skargo, "build", "--out-dir", out_dir],
+    env => Map["SKARGO_BIN" => "skargo"],
+    cwd => Some(app_dir),
+  }.fromSuccess();
+  T.expectTrue(
+    exp_b.success(),
+    `skargo build --out-dir failed:\n${exp_b.stdout}\n${exp_b.stderr}`,
+  );
+  exp_run = System.popen{
+    args => Array[Path.join(out_dir, "declapp")],
+    env => Map["SKARGO_BIN" => "declapp"],
+  }.fromSuccess();
+  T.expectTrue(exp_run.success(), exp_run.stderr);
+  T.expectEq(exp_run.stdout.trim(), "new=100:BYE");
+
+  // 7. Declarative `skargo build --one-shot` succeeds without needing state.db.
+  one_shot_target = Path.join(tmp, "target-oneshot");
+  os_b = System.popen{
+    args => Array[
+      skargo,
+      "build",
+      "--one-shot",
+      "--target-dir",
+      one_shot_target,
+    ],
+    env => Map["SKARGO_BIN" => "skargo"],
+    cwd => Some(app_dir),
+  }.fromSuccess();
+  T.expectTrue(
+    os_b.success(),
+    `skargo build --one-shot failed:\n${os_b.stdout}\n${os_b.stderr}`,
+  );
+  os_run = System.popen{
+    args => Array[Path.join(one_shot_target, "host/dev/declapp")],
+    env => Map["SKARGO_BIN" => "declapp"],
+  }.fromSuccess();
+  T.expectTrue(os_run.success(), os_run.stderr);
+  T.expectEq(os_run.stdout.trim(), "new=100:BYE");
+
+  _ = System.subprocess(Array["rm", "-rf", tmp])
+}
+
+@test
+fun test_hybrid_decl_build_fingerprint_invalidation(): void {
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_hybrid_decl_${Time.time_ns()}`;
+  legacy_dir = Path.join(tmp, "legacy");
+  app_dir = Path.join(tmp, "app");
+
+  // A dependency with a legacy `build.sk` forces the hybrid `.sklib` path.
+  write_file(
+    Path.join(legacy_dir, "Skargo.toml"),
+    `[package]
+name = "legacylib"
+version = "0.1.0"
+`,
+  );
+  write_file(Path.join(legacy_dir, "build.sk"), "fun main(): void { void }\n");
+  write_file(
+    Path.join(legacy_dir, "src/lib.sk"),
+    "module LegacyLib;\nfun sep(): String { \":\" }\nmodule end;\n",
+  );
+
+  // Root package uses declarative `[build]` (C unit + target extra-sources).
+  write_file(
+    Path.join(app_dir, "Skargo.toml"),
+    `[package]
+name = "hybridapp"
+version = "0.1.0"
+
+[dependencies]
+legacylib = { path = "../legacy" }
+
+[[bin]]
+name = "hybridapp"
+main = "main"
+
+[build]
+[build.target.native]
+extra-sources = ["extra/tag.sk"]
+
+[[build.c]]
+name = "hybrid_c"
+target = "native"
+sources = ["csrc/val.c"]
+flags = ["recommended-c"]
+
+[[build.resource]]
+target = "native"
+files = ["res/msg.txt"]
+`,
+  );
+  write_file(
+    Path.join(app_dir, "extra/tag.sk"),
+    "module ExtraTag;\nfun tag(): String { \"v1\" }\nmodule end;\n",
+  );
+  write_file(Path.join(app_dir, "csrc/val.h"), "#define HYBRID_VAL 10\n");
+  write_file(
+    Path.join(app_dir, "csrc/val.c"),
+    "#include <stdint.h>\n#include \"val.h\"\nextern const char res_msg_txt[];\nextern const int32_t res_msg_txt_len;\nint64_t hybrid_c_val(void) { return HYBRID_VAL + res_msg_txt_len + (int64_t)(unsigned char)res_msg_txt[0]; }\n",
+  );
+  write_file(Path.join(app_dir, "res/msg.txt"), "AB");
+  write_file(
+    Path.join(app_dir, "src/main.sk"),
+    "@cpp_extern(\"hybrid_c_val\")\n@no_alloc\nnative fun hybridCVal(): Int;\n" +
+      "fun main(): void { print_string(`${ExtraTag.tag()}${LegacyLib.sep()}${hybridCVal()}`) }\n",
+  );
+
+  run_build = () -> {
+    p = System.popen{
+      args => Array[skargo, "build"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(app_dir),
+    }.fromSuccess();
+    T.expectTrue(p.success(), `hybrid build failed:\n${p.stdout}\n${p.stderr}`)
+  };
+  run_app = (expected: String) -> {
+    p = System.popen{
+      args => Array[Path.join(app_dir, "target/host/dev/hybridapp")],
+      env => Map["SKARGO_BIN" => "hybridapp"],
+    }.fromSuccess();
+    T.expectTrue(p.success(), p.stderr);
+    T.expectEq(p.stdout.trim(), expected)
+  };
+
+  // 1. Cold hybrid build: 10 + 2 + 'A'(65) = 77.
+  run_build();
+  run_app("v1:77");
+
+  // 2. Edit sibling C header preserving exact mtime & size (`touch -r`, no
+  //    sleep 1!) -> content digest must still trigger rebuild!
+  hdr_path = Path.join(app_dir, "csrc/val.h");
+  hdr_ref = Path.join(tmp, "hdr_mtime_ref");
+  T.expectTrue(
+    System.subprocess(Array["cp", "-p", "--", hdr_path, hdr_ref])
+      .fromSuccess()
+      .success(),
+  );
+  write_file(hdr_path, "#define HYBRID_VAL 20\n");
+  T.expectTrue(
+    System.subprocess(Array["touch", "-r", hdr_ref, "--", hdr_path])
+      .fromSuccess()
+      .success(),
+  );
+  run_build();
+  run_app("v1:87");
+
+  // 3. Edit binary resource preserving exact mtime & size -> must rebuild!
+  res_path = Path.join(app_dir, "res/msg.txt");
+  res_ref = Path.join(tmp, "res_mtime_ref");
+  T.expectTrue(
+    System.subprocess(Array["cp", "-p", "--", res_path, res_ref])
+      .fromSuccess()
+      .success(),
+  );
+  write_file(res_path, "BB");
+  T.expectTrue(
+    System.subprocess(Array["touch", "-r", res_ref, "--", res_path])
+      .fromSuccess()
+      .success(),
+  );
+  run_build();
+  run_app("v1:88");
+
+  // 4. Edit extra-sources in `[build]` package -> must rebuild!
+  write_file(
+    Path.join(app_dir, "extra/tag.sk"),
+    "module ExtraTag;\nfun tag(): String { \"v2\" }\nmodule end;\n",
+  );
+  run_build();
+  run_app("v2:88");
+
+  // 5. Edit legacy `build.sk` dependency source -> must rebuild!
+  write_file(
+    Path.join(legacy_dir, "src/lib.sk"),
+    "module LegacyLib;\nfun sep(): String { \"-\" }\nmodule end;\n",
+  );
+  run_build();
+  run_app("v2-88");
+
+  _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+}
+
+module end;
