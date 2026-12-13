@@ -1,0 +1,216 @@
+/*****************************************************************************/
+/* SetDir<K>: reactive sparse membership set backed by EHandle<K, VoidFile>.
+ *
+ * Each member `k` lives at its own key `Path(dirName, k)` so `contains(ctx, k)`
+ * registers a single-key dependency: toggling one member among 100k members
+ * wakes only observers of that single key in O(1), never unrelated members.
+ *
+ * Derived sets created via `SetDir::project` use an algebraic presence reducer
+ * so overlapping sources emitting the same member `k` collapse to a single
+ * `VoidFile()` entry and wake readers of `k` only on 0 <-> >=1 transitions.
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+private const kVoidArray: Array<VoidFile> = Array[VoidFile()];
+private const kEmptyVoidArray: Array<VoidFile> = Array[];
+
+class SetDir<K: Key>(handle: EHandle<K, VoidFile>) {
+  static fun create(
+    context: mutable Context,
+    keyType: Key ~> K,
+    dirName: DirName,
+    initial: Array<K> = Array[],
+  ): SetDir<K> {
+    seen = SortedSet[];
+    entries = mutable Vector<(K, VoidFile)>[];
+    for (k in initial) {
+      if (!seen.contains(k)) {
+        !seen = seen.set(k);
+        entries.push((k, VoidFile()))
+      }
+    };
+    handle = context.mkdir(keyType, VoidFile::type, dirName, entries.toArray());
+    SetDir(handle)
+  }
+
+  static fun fromHandle(handle: EHandle<K, VoidFile>): SetDir<K> {
+    SetDir(handle)
+  }
+
+  // Projects a source EHandle (e.g. `UnitID -> ArrayFile<K>`) into a reactive
+  // sparse `SetDir<K>`. Overlapping sources are reference-counted so readers
+  // of `k` wake ONLY on 0 <-> >=1 membership transitions (never on 2 <-> 1).
+  static fun project<K1: Key, F: File>(
+    context: mutable Context,
+    keyType: Key ~> K,
+    source: EHandle<K1, F>,
+    targetName: DirName,
+    extract: (K1, F) ~> Array<K>,
+  ): SetDir<K> {
+    counts = source.mapReduce(
+      keyType,
+      VoidFile::type,
+      context,
+      targetName.sub("set-counts"),
+      (_ctx, writer, k1, values) ~> {
+        seen = SortedSet<K>[];
+        for (v in values) {
+          for (k in extract(k1, v)) {
+            if (!seen.contains(k)) {
+              !seen = seen.set(k);
+              writer.set(k, VoidFile())
+            }
+          }
+        }
+      },
+      countReducer(),
+    );
+    handle = counts.map(
+      keyType,
+      VoidFile::type,
+      context,
+      targetName,
+      (_ctx, writer, k, values) ~> {
+        if (values.first.value > 0) {
+          writer.set(k, VoidFile())
+        }
+      },
+    );
+    SetDir(handle)
+  }
+
+  fun getDirName(): DirName {
+    this.handle.dirName
+  }
+
+  fun toEHandle(): EHandle<K, VoidFile> {
+    this.handle
+  }
+
+  // Tracked O(1) single-key membership read.
+  fun contains(context: mutable Context, key: K): Bool {
+    this.handle.containsKey(context, key)
+  }
+
+  // Untracked membership read (does not register a dependency).
+  fun unsafeContains(context: readonly Context, key: K): Bool {
+    !this.handle.unsafeGetArray(context, key).isEmpty()
+  }
+
+  // Tracked cardinality read (depends on SizeTag).
+  fun size(context: mutable Context): Int {
+    this.handle.size(context)
+  }
+
+  // Tracked emptiness read (depends on IsEmptyTag).
+  fun isEmpty(context: mutable Context): Bool {
+    this.handle.isEmpty(context)
+  }
+
+  // Tracked full iteration (depends on FilesTag).
+  fun items(context: mutable Context): mutable Iterator<K> {
+    for (kv in this.handle.items(context)) {
+      if (kv.i1.next().isSome()) yield kv.i0
+    }
+  }
+
+  // Untracked iteration over current members in key order.
+  fun unsafeItems(context: readonly Context): mutable Iterator<K> {
+    dir = context.unsafeGetEagerDir(this.handle.dirName);
+    keyType = this.handle.keyType;
+    for (kv in dir.unsafeGetFileIter(None())) {
+      if (kv.i1.next().isSome()) yield keyType(kv.i0)
+    }
+  }
+
+  // Maps each member independently via the underlying EHandle.
+  fun map<K2: Key, V2: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: (mutable Context, mutable TWriter<K2, V2>, K) ~> void,
+  ): EHandle<K2, V2> {
+    this.handle.map(typeKey, type, context, dirName, (ctx, writer, k, _vals) ~>
+      f(ctx, writer, k)
+    )
+  }
+
+  // --- Mutations (input SetDir only; enforces checkWritable via EagerDir) ---
+
+  fun add(context: mutable Context, key: K): void {
+    this.handle.writeArray(context, key, kVoidArray)
+  }
+
+  fun remove(context: mutable Context, key: K): void {
+    this.handle.writeArray(context, key, kEmptyVoidArray)
+  }
+
+  fun setPresent(context: mutable Context, key: K, present: Bool): void {
+    if (present) this.add(context, key) else this.remove(context, key)
+  }
+
+  fun toggle(context: mutable Context, key: K): Bool {
+    wasPresent = this.unsafeContains(context, key);
+    this.setPresent(context, key, !wasPresent);
+    !wasPresent
+  }
+
+  // Diff-only batch mutation: removes `removed \ added` and inserts newly
+  // entering elements of `added`, avoiding superfluous invalidations on any
+  // key appearing in both sequences.
+  fun replace(
+    context: mutable Context,
+    added: readonly Sequence<K>,
+    removed: readonly Sequence<K>,
+  ): void {
+    addedSet = SortedSet[];
+    for (k in added) {
+      !addedSet = addedSet.set(k)
+    };
+    for (k in removed) {
+      if (!addedSet.contains(k)) {
+        this.remove(context, k)
+      }
+    };
+    for (k in addedSet) {
+      if (!this.unsafeContains(context, k)) {
+        this.add(context, k)
+      }
+    }
+  }
+
+  // Replaces membership with `keys`, touching only entering/leaving elements so
+  // unchanged members never wake downstream observers. Note: scans current
+  // membership in O(|current| + |keys|); prefer `add`/`remove`/`replace` when
+  // incremental deltas are already known.
+  fun setAll(context: mutable Context, keys: readonly Sequence<K>): void {
+    next = SortedSet[];
+    for (k in keys) {
+      !next = next.set(k)
+    };
+    toRemove = mutable Vector<K>[];
+    for (k in this.unsafeItems(context)) {
+      if (!next.contains(k)) toRemove.push(k)
+    };
+    for (k in toRemove) {
+      this.remove(context, k)
+    };
+    for (k in next) {
+      if (!this.unsafeContains(context, k)) {
+        this.add(context, k)
+      }
+    }
+  }
+
+  fun clear(context: mutable Context): void {
+    toRemove = this.unsafeItems(context).collect(Array);
+    for (k in toRemove) {
+      this.remove(context, k)
+    }
+  }
+}
+
+module end;
