@@ -1,0 +1,721 @@
+/*****************************************************************************/
+/* Wasm32 relocatable object (`.o`) parser. */
+/*****************************************************************************/
+
+module Filin;
+
+// Standard Wasm section IDs
+const kSEC_CUSTOM: Int = 0;
+const kSEC_TYPE: Int = 1;
+const kSEC_IMPORT: Int = 2;
+const kSEC_FUNCTION: Int = 3;
+const kSEC_TABLE: Int = 4;
+const kSEC_MEMORY: Int = 5;
+const kSEC_GLOBAL: Int = 6;
+const kSEC_EXPORT: Int = 7;
+const kSEC_START: Int = 8;
+const kSEC_ELEM: Int = 9;
+const kSEC_CODE: Int = 10;
+const kSEC_DATA: Int = 11;
+const kSEC_DATACOUNT: Int = 12;
+const kSEC_TAG: Int = 13;
+
+// Wasm import/export external kinds
+const kEXT_FUNC: Int = 0;
+const kEXT_TABLE: Int = 1;
+const kEXT_MEMORY: Int = 2;
+const kEXT_GLOBAL: Int = 3;
+const kEXT_TAG: Int = 4;
+
+// Wasm linking section subsections
+const kWASM_SEGMENT_INFO: Int = 5;
+const kWASM_INIT_FUNCS: Int = 6;
+const kWASM_COMDAT_INFO: Int = 7;
+const kWASM_SYMBOL_TABLE: Int = 8;
+
+// Wasm symbol kinds
+const kSYMTAB_FUNCTION: Int = 0;
+const kSYMTAB_DATA: Int = 1;
+const kSYMTAB_GLOBAL: Int = 2;
+const kSYMTAB_SECTION: Int = 3;
+const kSYMTAB_EVENT: Int = 4;
+const kSYMTAB_TABLE: Int = 5;
+
+// Wasm symbol flags
+const kSYM_BINDING_WEAK: Int = 0x01;
+const kSYM_BINDING_LOCAL: Int = 0x02;
+const kSYM_VISIBILITY_HIDDEN: Int = 0x04;
+const kSYM_UNDEFINED: Int = 0x10;
+const kSYM_EXPORTED: Int = 0x20;
+const kSYM_EXPLICIT_NAME: Int = 0x40;
+const kSYM_NO_STRIP: Int = 0x80;
+const kWASM_SEG_FLAG_TLS: Int = 0x02;
+
+// Wasm relocation types
+const kR_WASM_FUNCTION_INDEX_LEB: Int = 0;
+const kR_WASM_TABLE_INDEX_SLEB: Int = 1;
+const kR_WASM_TABLE_INDEX_I32: Int = 2;
+const kR_WASM_MEMORY_ADDR_LEB: Int = 3;
+const kR_WASM_MEMORY_ADDR_SLEB: Int = 4;
+const kR_WASM_MEMORY_ADDR_I32: Int = 5;
+const kR_WASM_TYPE_INDEX_LEB: Int = 6;
+const kR_WASM_GLOBAL_INDEX_LEB: Int = 7;
+const kR_WASM_FUNCTION_OFFSET_I32: Int = 8;
+const kR_WASM_SECTION_OFFSET_I32: Int = 9;
+const kR_WASM_EVENT_INDEX_LEB: Int = 10;
+const kR_WASM_MEMORY_ADDR_REL_SLEB: Int = 11;
+const kR_WASM_TABLE_INDEX_REL_SLEB: Int = 12;
+const kR_WASM_GLOBAL_INDEX_I32: Int = 13;
+const kR_WASM_MEMORY_ADDR_LEB64: Int = 14;
+const kR_WASM_MEMORY_ADDR_SLEB64: Int = 15;
+const kR_WASM_MEMORY_ADDR_I64: Int = 16;
+const kR_WASM_MEMORY_ADDR_REL_SLEB64: Int = 17;
+const kR_WASM_TABLE_NUMBER_LEB: Int = 20;
+const kR_WASM_MEMORY_ADDR_TLS_SLEB: Int = 21;
+const kR_WASM_FUNCTION_OFFSET_I64: Int = 22;
+const kR_WASM_MEMORY_ADDR_LOCREL_I32: Int = 23;
+const kR_WASM_MEMORY_ADDR_TLS_SLEB64: Int = 25;
+
+fun relocHasAddend(rtype: Int): Bool {
+  rtype == kR_WASM_MEMORY_ADDR_LEB ||
+    rtype == kR_WASM_MEMORY_ADDR_SLEB ||
+    rtype == kR_WASM_MEMORY_ADDR_I32 ||
+    rtype == kR_WASM_FUNCTION_OFFSET_I32 ||
+    rtype == kR_WASM_SECTION_OFFSET_I32 ||
+    rtype == kR_WASM_MEMORY_ADDR_REL_SLEB ||
+    rtype == kR_WASM_MEMORY_ADDR_LEB64 ||
+    rtype == kR_WASM_MEMORY_ADDR_SLEB64 ||
+    rtype == kR_WASM_MEMORY_ADDR_I64 ||
+    rtype == kR_WASM_MEMORY_ADDR_REL_SLEB64 ||
+    rtype == kR_WASM_MEMORY_ADDR_TLS_SLEB ||
+    rtype == kR_WASM_FUNCTION_OFFSET_I64 ||
+    rtype == kR_WASM_MEMORY_ADDR_LOCREL_I32 ||
+    rtype == kR_WASM_MEMORY_ADDR_TLS_SLEB64
+}
+
+fun isSupportedWasmReloc(rtype: Int): Bool {
+  (rtype >= kR_WASM_FUNCTION_INDEX_LEB && rtype <= kR_WASM_GLOBAL_INDEX_I32) ||
+    rtype == kR_WASM_TABLE_NUMBER_LEB
+}
+
+class WasmFuncType(
+  params: Array<Int>,
+  results: Array<Int>,
+) uses Orderable, Hashable, Show {
+  fun toString(): String {
+    `(${this.params.join(",")})->(${this.results.join(",")})`
+  }
+}
+
+class WasmImport(
+  moduleName: String,
+  fieldName: String,
+  kind: Int,
+  typeIndex: Int, // for kEXT_FUNC
+  valType: Int, // for kEXT_GLOBAL
+  isMutable: Bool, // for kEXT_GLOBAL
+)
+
+class WasmGlobalDef(valType: Int, isMutable: Bool, initExpr: Array<UInt8>)
+
+class WasmTagDef(attribute: Int, typeIndex: Int)
+
+class WasmInitFunc(priority: Int, symIndex: Int)
+
+class WasmCodeBody(
+  // Offset of this body's payload inside the object's Code section payload.
+  payloadOffsetInSection: Int,
+  // Body payload bytes (locals + instructions + end), NOT including body size ULEB.
+  bodyBytes: Array<UInt8>,
+)
+
+class WasmDataSeg(
+  name: String,
+  p2align: Int,
+  flags: Int,
+  isPassive: Bool,
+  // Offset of `bytes[0]` inside the object's Data section payload.
+  dataOffsetInSection: Int,
+  bytes: Array<UInt8>,
+)
+
+class WasmSym(
+  kind: Int,
+  flags: Int,
+  name: String,
+  // For function/global/table/event: element index in the object's index space.
+  elemIndex: Int,
+  // For defined data symbol: segment index, offset within segment, byte size.
+  segIndex: Int,
+  segOffset: Int,
+  segSize: Int,
+) {
+  fun isUndefined(): Bool {
+    this.flags.and(kSYM_UNDEFINED) != 0
+  }
+
+  fun isLocal(): Bool {
+    this.flags.and(kSYM_BINDING_LOCAL) != 0
+  }
+
+  fun isWeak(): Bool {
+    this.flags.and(kSYM_BINDING_WEAK) != 0
+  }
+
+  fun isExported(): Bool {
+    this.flags.and(kSYM_EXPORTED) != 0
+  }
+
+  fun isHidden(): Bool {
+    this.flags.and(kSYM_VISIBILITY_HIDDEN) != 0
+  }
+
+  fun isNoStrip(): Bool {
+    this.flags.and(kSYM_NO_STRIP) != 0
+  }
+}
+
+class WasmReloc(relocType: Int, offset: Int, symIndex: Int, addend: Int)
+
+class WasmObject(
+  id: String,
+  types: Array<WasmFuncType>,
+  imports: Array<WasmImport>,
+  importedFuncCount: Int,
+  importedGlobalCount: Int,
+  importedTagCount: Int,
+  funcTypeIndices: Array<Int>,
+  tags: Array<WasmTagDef>,
+  globals: Array<WasmGlobalDef>,
+  codeBodies: Array<WasmCodeBody>,
+  dataSegments: Array<WasmDataSeg>,
+  symbols: Array<WasmSym>,
+  initFuncs: Array<WasmInitFunc>,
+  codeRelocs: Array<WasmReloc>,
+  dataRelocs: Array<WasmReloc>,
+  hasDataCount: Bool,
+  hasGlobalRelocs: Bool = false,
+)
+
+private fun skipLimits(r: mutable BinReader): void {
+  flags = r.readU8();
+  _ = r.readUleb(); // initial
+  if (flags.and(0x01) != 0) _ = r.readUleb(); // max
+}
+
+// Read a Wasm init_expr up to and including the terminating 0x0B (`end`) opcode.
+private fun readInitExpr(r: mutable BinReader): Array<UInt8> {
+  start = r.pos;
+  loop {
+    op = r.readU8();
+    op match {
+    | 0x0B -> break r.bytes.slice(start, r.pos)
+    | 0x41 ->
+      _ = r.readSleb() // i32.const
+    | 0x42 ->
+      _ = r.readSleb() // i64.const
+    | 0x43 ->
+      r.skip(4) // f32.const
+    | 0x44 ->
+      r.skip(8) // f64.const
+    | 0x23 ->
+      _ = r.readUleb() // global.get
+    | 0xD0 ->
+      _ = r.readU8() // ref.null
+    | 0xD2 ->
+      _ = r.readUleb() // ref.func
+    | _ ->
+      linkError(
+        `unsupported init_expr opcode ${formatHexByte(op)} at ${r.pos - 1}`,
+      )
+    }
+  }
+}
+
+// Return true if `initExpr` references a global/function index (`global.get`
+// 0x23 or `ref.func` 0xD2) or an unknown opcode that cannot be copied verbatim.
+fun initExprNeedsRemap(initExpr: Array<UInt8>): Bool {
+  r = BinReader::create(initExpr);
+  while (!r.eof()) {
+    op = r.readU8();
+    op match {
+    | 0x0B -> return false
+    | 0x41 -> _ = r.readSleb()
+    | 0x42 -> _ = r.readSleb()
+    | 0x43 -> r.skip(4)
+    | 0x44 -> r.skip(8)
+    | 0xD0 -> _ = r.readU8()
+    | 0x23
+    | 0xD2 ->
+      return true
+    | _ -> return true
+    }
+  };
+  true
+}
+
+fun parseWasmObject(id: String, bytes: Array<UInt8>): WasmObject {
+  r = BinReader::create(bytes);
+  if (bytes.size() < 8) {
+    linkError(`object '${id}' too small (${bytes.size()} bytes)`)
+  };
+  magic = r.readU32LE();
+  version = r.readU32LE();
+  if (magic != 0x6D736100 || version != 1) {
+    linkError(`object '${id}' is not a valid Wasm v1 binary`)
+  };
+
+  types = mutable Vector<WasmFuncType>[];
+  imports = mutable Vector<WasmImport>[];
+  importedFuncCount = 0;
+  importedGlobalCount = 0;
+  importedTagCount = 0;
+  funcTypeIndices = mutable Vector<Int>[];
+  tags = mutable Vector<WasmTagDef>[];
+  globals = mutable Vector<WasmGlobalDef>[];
+  codeBodies = mutable Vector<WasmCodeBody>[];
+  rawDataSegs = mutable Vector<(Bool, Int, Array<UInt8>)>[];
+  segInfos = mutable Vector<(String, Int, Int)>[];
+  symbols = mutable Vector<WasmSym>[];
+  initFuncs = mutable Vector<WasmInitFunc>[];
+  codeRelocs = mutable Vector<WasmReloc>[];
+  dataRelocs = mutable Vector<WasmReloc>[];
+  pendingRelocSections = mutable Vector<(Int, Array<WasmReloc>)>[];
+  debugCustomSecIndices = mutable UnorderedSet<Int>[];
+  hasDataCount = false;
+  hasGlobalRelocs = false;
+
+  // Track section indices for deferred matching of reloc.* target section index.
+  globalSecIdx = -1;
+  codeSecIdx = -1;
+  dataSecIdx = -1;
+  curSecIdx = 0;
+
+  while (!r.eof()) {
+    secId = r.readU8();
+    secSize = r.readUleb();
+    secStart = r.pos;
+    if (secSize < 0 || secSize > bytes.size() - secStart) {
+      linkError(
+        `object '${id}' truncated section ${secId} (size ${secSize} at offset ${secStart})`,
+      )
+    };
+    secEnd = secStart + secSize;
+    sr = BinReader::create(bytes, secStart, secEnd);
+
+    secId match {
+    | 1 -> // TYPE
+      count = sr.readUleb();
+      if (count < 0 || count > sr.remaining()) {
+        linkError(`object '${id}' invalid TYPE count ${count}`)
+      };
+      for (_ in Range(0, count)) {
+        form = sr.readU8();
+        if (form != 0x60) {
+          linkError(`unsupported type form ${formatHexByte(form)}`)
+        };
+        nParams = sr.readUleb();
+        if (nParams < 0 || nParams > sr.remaining()) {
+          linkError(`object '${id}' invalid TYPE param count ${nParams}`)
+        };
+        params = Array::fillBy(nParams, _ -> sr.readU8());
+        nResults = sr.readUleb();
+        if (nResults < 0 || nResults > sr.remaining()) {
+          linkError(`object '${id}' invalid TYPE result count ${nResults}`)
+        };
+        results = Array::fillBy(nResults, _ -> sr.readU8());
+        types.push(WasmFuncType(params, results))
+      }
+    | 2 -> // IMPORT
+      count = sr.readUleb();
+      if (count < 0 || count > sr.remaining()) {
+        linkError(`object '${id}' invalid IMPORT count ${count}`)
+      };
+      for (_ in Range(0, count)) {
+        modName = sr.readString();
+        fieldName = sr.readString();
+        kind = sr.readU8();
+        kind match {
+        | 0 -> // FUNC
+          tyIdx = sr.readUleb();
+          imports.push(WasmImport(modName, fieldName, kind, tyIdx, 0, false));
+          !importedFuncCount = importedFuncCount + 1
+        | 1 -> // TABLE
+          _ = sr.readU8(); // elemtype
+          skipLimits(sr);
+          imports.push(WasmImport(modName, fieldName, kind, 0, 0, false))
+        | 2 -> // MEMORY
+          skipLimits(sr);
+          imports.push(WasmImport(modName, fieldName, kind, 0, 0, false))
+        | 3 -> // GLOBAL
+          valType = sr.readU8();
+          mutFlag = sr.readU8();
+          imports.push(
+            WasmImport(modName, fieldName, kind, 0, valType, mutFlag != 0),
+          );
+          !importedGlobalCount = importedGlobalCount + 1
+        | 4 -> // TAG
+          _ = sr.readU8();
+          tyIdx = sr.readUleb();
+          imports.push(WasmImport(modName, fieldName, kind, tyIdx, 0, false));
+          !importedTagCount = importedTagCount + 1
+        | _ -> linkError(`unknown import kind ${kind}`)
+        }
+      }
+    | 3 -> // FUNCTION
+      count = sr.readUleb();
+      if (count < 0 || count > sr.remaining()) {
+        linkError(`object '${id}' invalid FUNCTION count ${count}`)
+      };
+      for (_ in Range(0, count)) funcTypeIndices.push(sr.readUleb())
+    | 13 -> // TAG (Wasm Exception Handling)
+      count = sr.readUleb();
+      if (count < 0 || count > sr.remaining()) {
+        linkError(`object '${id}' invalid TAG count ${count}`)
+      };
+      for (_ in Range(0, count)) {
+        attr = sr.readU8();
+        tyIdx = sr.readUleb();
+        tags.push(WasmTagDef(attr, tyIdx))
+      }
+    | 12 -> // DATACOUNT
+      !hasDataCount = true
+    | 6 -> // GLOBAL
+      !globalSecIdx = curSecIdx;
+      count = sr.readUleb();
+      if (count < 0 || count > sr.remaining()) {
+        linkError(`object '${id}' invalid GLOBAL count ${count}`)
+      };
+      for (_ in Range(0, count)) {
+        valType = sr.readU8();
+        mutFlag = sr.readU8();
+        initExpr = readInitExpr(sr);
+        globals.push(WasmGlobalDef(valType, mutFlag != 0, initExpr))
+      }
+    | 10 -> // CODE
+      !codeSecIdx = curSecIdx;
+      count = sr.readUleb();
+      if (count < 0 || count > sr.remaining()) {
+        linkError(`object '${id}' invalid CODE count ${count}`)
+      };
+      for (_ in Range(0, count)) {
+        bodyLen = sr.readUleb();
+        if (bodyLen < 0 || bodyLen > sr.remaining()) {
+          linkError(`object '${id}' truncated code body ${codeBodies.size()}`)
+        };
+        payloadOff = sr.pos - secStart;
+        bodyBytes = sr.readBytes(bodyLen);
+        if (
+          bodyBytes.isEmpty() ||
+          bodyBytes[bodyBytes.size() - 1].toInt() != 0x0B
+        ) {
+          linkError(
+            `object '${id}' code body ${codeBodies.size()} missing 0x0B end terminator`,
+          )
+        };
+        codeBodies.push(WasmCodeBody(payloadOff, bodyBytes))
+      }
+    | 11 -> // DATA
+      !dataSecIdx = curSecIdx;
+      count = sr.readUleb();
+      if (count < 0 || count > sr.remaining()) {
+        linkError(`object '${id}' invalid DATA count ${count}`)
+      };
+      for (_ in Range(0, count)) {
+        mode = sr.readUleb();
+        isPassive = (mode == 1);
+        if (mode == 0) {
+          _ = readInitExpr(sr) // active, memory 0
+        } else if (mode == 2) {
+          _ = sr.readUleb(); // memidx
+          _ = readInitExpr(sr)
+        };
+        segLen = sr.readUleb();
+        if (segLen < 0 || segLen > sr.remaining()) {
+          linkError(
+            `object '${id}' truncated data segment ${rawDataSegs.size()}`,
+          )
+        };
+        dataOff = sr.pos - secStart;
+        segBytes = sr.readBytes(segLen);
+        rawDataSegs.push((isPassive, dataOff, segBytes))
+      }
+    | 0 -> // CUSTOM
+      customName = sr.readString();
+      if (customName.startsWith(".debug_")) {
+        debugCustomSecIndices.insert(curSecIdx)
+      } else if (customName == "linking") {
+        linkVersion = sr.readUleb();
+        if (linkVersion != 2) {
+          linkError(`unsupported linking section version ${linkVersion}`)
+        };
+        while (!sr.eof()) {
+          subId = sr.readU8();
+          subLen = sr.readUleb();
+          if (subLen < 0 || subLen > secEnd - sr.pos) {
+            linkError(`object '${id}' truncated linking subsection ${subId}`)
+          };
+          subEnd = sr.pos + subLen;
+          subr = BinReader::create(bytes, sr.pos, subEnd);
+          if (subId == kWASM_SEGMENT_INFO) {
+            cnt = subr.readUleb();
+            if (cnt < 0 || cnt > subr.remaining()) {
+              linkError(`object '${id}' invalid segment info count ${cnt}`)
+            };
+            for (_ in Range(0, cnt)) {
+              sName = subr.readString();
+              p2align = subr.readUleb();
+              if (p2align < 0 || p2align > 30) {
+                linkError(
+                  `object '${id}' segment '${sName}' has invalid p2align ${p2align}`,
+                )
+              };
+              sFlags = subr.readUleb();
+              if (sFlags.and(kWASM_SEG_FLAG_TLS) != 0) {
+                throw FallbackRequestedError(
+                  `object '${id}' has unsupported TLS data segment '${sName}'`,
+                )
+              };
+              segInfos.push((sName, p2align, sFlags))
+            }
+          } else if (subId == kWASM_INIT_FUNCS) {
+            cnt = subr.readUleb();
+            if (cnt < 0 || cnt > subr.remaining()) {
+              linkError(`object '${id}' invalid init funcs count ${cnt}`)
+            };
+            for (_ in Range(0, cnt)) {
+              prio = subr.readUleb();
+              sIdx = subr.readUleb();
+              initFuncs.push(WasmInitFunc(prio, sIdx))
+            }
+          } else if (subId == kWASM_SYMBOL_TABLE) {
+            cnt = subr.readUleb();
+            if (cnt < 0 || cnt > subr.remaining()) {
+              linkError(`object '${id}' invalid symbol table count ${cnt}`)
+            };
+            for (_ in Range(0, cnt)) {
+              symKind = subr.readU8();
+              symFlags = subr.readUleb();
+              isUndef = symFlags.and(kSYM_UNDEFINED) != 0;
+              hasExplicitName = symFlags.and(kSYM_EXPLICIT_NAME) != 0;
+              if (
+                symKind == kSYMTAB_FUNCTION ||
+                symKind == kSYMTAB_GLOBAL ||
+                symKind == kSYMTAB_EVENT ||
+                symKind == kSYMTAB_TABLE
+              ) {
+                elemIdx = subr.readUleb();
+                symName = if (!isUndef || hasExplicitName) {
+                  subr.readString()
+                } else {
+                  // Undefined import without explicit name: find matching import fieldName.
+                  impKind = symKind match {
+                  | 0 -> kEXT_FUNC
+                  | 2 -> kEXT_GLOBAL
+                  | 4 -> kEXT_TAG
+                  | _ -> kEXT_TABLE
+                  };
+                  seen = 0;
+                  found = "";
+                  for (imp in imports) {
+                    if (imp.kind == impKind) {
+                      if (seen == elemIdx) {
+                        !found = imp.fieldName;
+                        break void
+                      };
+                      !seen = seen + 1
+                    }
+                  };
+                  found
+                };
+                symbols.push(
+                  WasmSym(symKind, symFlags, symName, elemIdx, -1, 0, 0),
+                )
+              } else if (symKind == kSYMTAB_DATA) {
+                symName = subr.readString();
+                if (!isUndef) {
+                  segIdx = subr.readUleb();
+                  segOff = subr.readUleb();
+                  segSz = subr.readUleb();
+                  symbols.push(
+                    WasmSym(
+                      symKind,
+                      symFlags,
+                      symName,
+                      -1,
+                      segIdx,
+                      segOff,
+                      segSz,
+                    ),
+                  )
+                } else {
+                  symbols.push(
+                    WasmSym(symKind, symFlags, symName, -1, -1, 0, 0),
+                  )
+                }
+              } else if (symKind == kSYMTAB_SECTION) {
+                secIdxRef = subr.readUleb();
+                symbols.push(
+                  WasmSym(symKind, symFlags, "", secIdxRef, -1, 0, 0),
+                )
+              } else {
+                linkError(`unsupported symbol kind ${symKind}`)
+              }
+            }
+          };
+          sr.!pos = subEnd
+        }
+      } else if (customName.startsWith("reloc..debug_")) {
+        // Debug custom sections are stripped; ignore their DWARF relocations so
+        // `-g` objects stay on the incremental Wasm fast path (P2-2).
+        void
+      } else if (customName.startsWith("reloc.")) {
+        targetSec = sr.readUleb();
+        relCount = sr.readUleb();
+        if (relCount < 0 || relCount > sr.remaining()) {
+          linkError(
+            `object '${id}' invalid relocation count ${relCount} in '${customName}'`,
+          )
+        };
+        rels = Array::fillBy(relCount, _ -> {
+          rtype = sr.readU8();
+          roff = sr.readUleb();
+          rsym = sr.readUleb();
+          radd = if (relocHasAddend(rtype)) sr.readSleb() else 0;
+          if (!isSupportedWasmReloc(rtype)) {
+            if (rtype == 14 || rtype == 15 || rtype == 16) {
+              linkError(
+                `object '${id}' has unsupported 64-bit Wasm relocation type ${rtype} in '${customName}'`,
+              )
+            };
+            throw FallbackRequestedError(
+              `object '${id}' has unsupported Wasm relocation type ${rtype} in '${customName}'`,
+            )
+          };
+          WasmReloc(rtype, roff, rsym, radd)
+        });
+        pendingRelocSections.push((targetSec, rels))
+      }
+    | _ -> void
+    };
+
+    r.!pos = secEnd;
+    !curSecIdx = curSecIdx + 1
+  };
+
+  if (funcTypeIndices.size() != codeBodies.size()) {
+    linkError(
+      `object '${id}' function section count (${funcTypeIndices.size()}) does not match code section count (${codeBodies.size()})`,
+    )
+  };
+
+  // Defer reloc.* dispatch until after all sections have been parsed so
+  // reloc.CODE / reloc.DATA / reloc.GLOBAL appearing before their target
+  // section are never dropped.
+  for ((targetSec, rels) in pendingRelocSections) {
+    if (targetSec == codeSecIdx) {
+      for (rel in rels) codeRelocs.push(rel)
+    } else if (targetSec == dataSecIdx) {
+      for (rel in rels) dataRelocs.push(rel)
+    } else if (targetSec == globalSecIdx && !rels.isEmpty()) {
+      !hasGlobalRelocs = true
+    } else if (debugCustomSecIndices.contains(targetSec)) {
+      void
+    } else if (!rels.isEmpty()) {
+      throw FallbackRequestedError(
+        `object '${id}' has relocations targeting unsupported section index ${targetSec}`,
+      )
+    }
+  };
+
+  // Validate type, symbol, and initFunc indices against parsed tables.
+  numTypes = types.size();
+  for (imp in imports) {
+    if (
+      (imp.kind == kEXT_FUNC || imp.kind == kEXT_TAG) &&
+      (imp.typeIndex < 0 || imp.typeIndex >= numTypes)
+    ) {
+      linkError(
+        `object '${id}' import '${imp.moduleName}.${
+          imp.fieldName
+        }' has out-of-bounds type index ${imp.typeIndex}`,
+      )
+    }
+  };
+  for (ti in funcTypeIndices) {
+    if (ti < 0 || ti >= numTypes) {
+      linkError(`object '${id}' function has out-of-bounds type index ${ti}`)
+    }
+  };
+  for (tdef in tags) {
+    if (tdef.typeIndex < 0 || tdef.typeIndex >= numTypes) {
+      linkError(
+        `object '${id}' tag has out-of-bounds type index ${tdef.typeIndex}`,
+      )
+    }
+  };
+  numSyms = symbols.size();
+  for (initF in initFuncs) {
+    if (initF.symIndex < 0 || initF.symIndex >= numSyms) {
+      linkError(
+        `object '${id}' initFunc has out-of-bounds symbol index ${
+          initF.symIndex
+        }`,
+      )
+    }
+  };
+  validateReloc = (rel: WasmReloc) -> {
+    if (rel.relocType == kR_WASM_TYPE_INDEX_LEB) {
+      if (rel.symIndex < 0 || rel.symIndex >= numTypes) {
+        linkError(
+          `object '${id}' reloc type index ${
+            rel.symIndex
+          } out of bounds (types=${numTypes})`,
+        )
+      }
+    } else {
+      if (rel.symIndex < 0 || rel.symIndex >= numSyms) {
+        linkError(
+          `object '${id}' reloc symbol index ${
+            rel.symIndex
+          } out of bounds (symbols=${numSyms})`,
+        )
+      }
+    }
+  };
+  for (rel in codeRelocs) validateReloc(rel);
+  for (rel in dataRelocs) validateReloc(rel);
+
+  // Combine raw data segments with segment_info metadata.
+  dataSegments = Array::fillBy(rawDataSegs.size(), i -> {
+    (isPassive, dataOff, segBytes) = rawDataSegs[i];
+    (sName, p2align, sFlags) = if (i < segInfos.size()) {
+      segInfos[i]
+    } else {
+      (`.data.${i}`, 0, 0)
+    };
+    WasmDataSeg(sName, p2align, sFlags, isPassive, dataOff, segBytes)
+  });
+
+  WasmObject(
+    id,
+    types.toArray(),
+    imports.toArray(),
+    importedFuncCount,
+    importedGlobalCount,
+    importedTagCount,
+    funcTypeIndices.toArray(),
+    tags.toArray(),
+    globals.toArray(),
+    codeBodies.toArray(),
+    dataSegments,
+    symbols.toArray(),
+    initFuncs.toArray(),
+    codeRelocs.toArray(),
+    dataRelocs.toArray(),
+    hasDataCount,
+    hasGlobalRelocs,
+  )
+}
+
+module end;

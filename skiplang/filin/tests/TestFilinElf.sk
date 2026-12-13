@@ -1,0 +1,2573 @@
+/*****************************************************************************/
+/* End-to-end native Linux ELF64 (aarch64 + x86_64) tests for filin. */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module FilinTest;
+
+private fun hostCrt1Path(): String {
+  runCmd(Array["clang", "-print-file-name=crt1.o"]).trim()
+}
+
+@test
+fun testElf64NativeExecutableIncrementalSlackAndArchive(): void {
+  tmpDir = `/tmp/opencode/filin-elf-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // 1. math.c: mutable .data, .bss, function pointer table, and dead function (--gc-sections!)
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "extern int dead_external_sym(void);\n" +
+      "int factor = 3;\n" +
+      "int bss_acc;\n" +
+      "int compute(int x) { bss_acc += x; return x * factor + bss_acc; }\n" +
+      "int dead_fn(void) { return dead_external_sym(); }\n",
+  );
+
+  // 2. msg.c (packed in static archive libmsg.a with a dead member!)
+  FileSystem.writeTextFile(
+    `${tmpDir}/msg.c`,
+    "const char banner[] = \"FILIN-ELF64-OK\\n\";\n" +
+      "const char* get_banner(void) { return banner; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/msg_dead.c`,
+    "extern int never_exists(void);\n" +
+      "int unused_archive_fn(void) { return never_exists(); }\n",
+  );
+
+  // 3. start.c: freestanding Linux `_start` using raw `write(1, ...)` & `exit(code)` syscalls!
+  FileSystem.writeTextFile(
+    `${tmpDir}/start.c`,
+    "extern int compute(int x);\n" +
+      "extern const char* get_banner(void);\n" +
+      "typedef int (*fn_t)(int);\n" +
+      "fn_t dispatch_ptr = compute;\n" +
+      "#if defined(__aarch64__)\n" +
+      "static inline long sys_write(int fd, const char* buf, long len) {\n" +
+      "  register long x0 __asm__(\"x0\") = fd;\n" +
+      "  register long x1 __asm__(\"x1\") = (long)buf;\n" +
+      "  register long x2 __asm__(\"x2\") = len;\n" +
+      "  register long x8 __asm__(\"x8\") = 64;\n" +
+      "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x1), \"r\"(x2), \"r\"(x8) : \"memory\");\n" +
+      "  return x0;\n" +
+      "}\n" +
+      "static inline void sys_exit(int code) {\n" +
+      "  register long x0 __asm__(\"x0\") = code;\n" +
+      "  register long x8 __asm__(\"x8\") = 93;\n" +
+      "  __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n" +
+      "  __builtin_unreachable();\n" +
+      "}\n" +
+      "#elif defined(__x86_64__)\n" +
+      "static inline long sys_write(int fd, const char* buf, long len) {\n" +
+      "  long ret;\n" +
+      "  __asm__ volatile(\"syscall\" : \"=a\"(ret) : \"a\"(1L), \"D\"((long)fd), \"S\"(buf), \"d\"(len) : \"rcx\", \"r11\", \"memory\");\n" +
+      "  return ret;\n" +
+      "}\n" +
+      "static inline void sys_exit(int code) {\n" +
+      "  __asm__ volatile(\"syscall\" :: \"a\"(60L), \"D\"((long)code) : \"rcx\", \"r11\");\n" +
+      "  __builtin_unreachable();\n" +
+      "}\n" +
+      "#else\n" +
+      "#error unsupported host architecture\n" +
+      "#endif\n" +
+      "void _start(void) {\n" +
+      "  const char* s = get_banner();\n" +
+      "  sys_write(1, s, 15);\n" +
+      "  int r = dispatch_ptr(10);\n" +
+      "  sys_exit(r);\n" +
+      "}\n",
+  );
+
+  for (name in Array["math", "msg", "msg_dead", "start"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        "-ffreestanding",
+        "-fno-pie",
+        "-fno-PIC",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+  _ = runCmd(
+    Array[
+      "llvm-ar",
+      "rcs",
+      `${tmpDir}/libmsg.a`,
+      `${tmpDir}/msg.o`,
+      `${tmpDir}/msg_dead.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(context, "math.o", Filin.readFileBytes(`${tmpDir}/math.o`));
+  linker.putObject(
+    context,
+    "start.o",
+    Filin.readFileBytes(`${tmpDir}/start.o`),
+  );
+  linker.putArchiveFile(context, `${tmpDir}/libmsg.a`, false);
+
+  elf1 = linker.link(context);
+  Filin.writeFileBytes(`${tmpDir}/prog1`, elf1);
+  _ = runCmd(Array["chmod", "+x", `${tmpDir}/prog1`]);
+
+  // Execute the REAL Linux aarch64 ELF64 binary natively on this host!
+  // compute(10) = 10 * 3 + 10 = 40!
+  p1 = System.subprocess(Array[`${tmpDir}/prog1`]).fromSuccess();
+  T.expectEq("FILIN-ELF64-OK\n", p1.stdout);
+  T.expectEq(40, p1.exitcode());
+
+  // Incremental edit: change ONLY math.c (`compute(x)` adds +5 -> 45),
+  // leaving `start.o` and `libmsg.a` completely untouched!
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "extern int dead_external_sym(void);\n" +
+      "int factor = 3;\n" +
+      "int bss_acc;\n" +
+      "int compute(int x) { bss_acc += x; return x * factor + bss_acc + 5; }\n" +
+      "int dead_fn(void) { return dead_external_sym(); }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-ffreestanding",
+      "-fno-pie",
+      "-fno-PIC",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-c",
+      `${tmpDir}/math.c`,
+      "-o",
+      `${tmpDir}/math.o`,
+    ],
+  );
+
+  tEdit = context.getTick();
+  linker.putObject(context, "math.o", Filin.readFileBytes(`${tmpDir}/math.o`));
+  elf2 = linker.link(context);
+
+  // Verify O(|edit|) incrementality WITH SLACK:
+  // ONLY "math.o" was re-parsed AND ONLY "math.o" was re-relocated!
+  // (`start.o` and `msg.o` addresses never shifted because `math.o` stayed within its slot!)
+  linker.parsedFeed.changesAfter(context, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset on parsed")
+  };
+  linker.relocatedFeed.changesAfter(context, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("Unexpected FeedReset on relocated")
+  };
+
+  Filin.writeFileBytes(`${tmpDir}/prog2`, elf2);
+  _ = runCmd(Array["chmod", "+x", `${tmpDir}/prog2`]);
+  p2 = System.subprocess(Array[`${tmpDir}/prog2`]).fromSuccess();
+  T.expectEq("FILIN-ELF64-OK\n", p2.stdout);
+  T.expectEq(45, p2.exitcode());
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64X86_64CrossLink(): void {
+  tmpDir = `/tmp/opencode/filin-x64-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/helper.c`,
+    "int gval = 99;\nint add_g(int x) { return x + gval; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/entry.c`,
+    "extern int add_g(int x);\nvoid _start(void) { volatile int r = add_g(1); (void)r; }\n",
+  );
+
+  for (name in Array["helper", "entry"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=x86_64-unknown-linux-gnu",
+        "-O2",
+        "-ffreestanding",
+        "-fno-pie",
+        "-fno-PIC",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(
+    context,
+    "helper.o",
+    Filin.readFileBytes(`${tmpDir}/helper.o`),
+  );
+  linker.putObject(
+    context,
+    "entry.o",
+    Filin.readFileBytes(`${tmpDir}/entry.o`),
+  );
+  elf = linker.link(context);
+
+  // Verify ELF64 magic, ET_EXEC (2), EM_X86_64 (62), and valid entry vaddr >= 0x400000!
+  r = Filin.BinReader::create(elf);
+  T.expectEq(0x464C457F, r.readU32LE());
+  r.skip(12);
+  T.expectEq(2, r.readU16LE()); // ET_EXEC
+  T.expectEq(Filin.kEM_X86_64, r.readU16LE());
+  _ = r.readU32LE();
+  entryVaddr = r.readU64LE();
+  T.expectTrue(entryVaddr >= 0x400000);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64DynamicLibcPrintfMallocAndIncrementalRelink(): void {
+  tmpDir = `/tmp/opencode/filin-dyn-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Standard C program using glibc (`printf`, `snprintf`, `malloc`, `free`, `strlen`, `atoi`)!
+  FileSystem.writeTextFile(
+    `${tmpDir}/fmt.c`,
+    "#include <stdio.h>\n" +
+      "#include <stdlib.h>\n" +
+      "#include <string.h>\n" +
+      "char* make_greeting(const char* name, int n) {\n" +
+      "  char* buf = (char*)malloc(128);\n" +
+      "  snprintf(buf, 128, \"v1:%s:%d\", name, n * 2);\n" +
+      "  return buf;\n" +
+      "}\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/app.c`,
+    "#include <stdio.h>\n" +
+      "#include <stdlib.h>\n" +
+      "#include <string.h>\n" +
+      "extern char* make_greeting(const char* name, int n);\n" +
+      "int main(int argc, char** argv) {\n" +
+      "  const char* who = argc > 1 ? argv[1] : \"world\";\n" +
+      "  int n = argc > 2 ? atoi(argv[2]) : 7;\n" +
+      "  char* s = make_greeting(who, n);\n" +
+      "  printf(\"%s(len=%zu)\\n\", s, strlen(s));\n" +
+      "  free(s);\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+
+  for (name in Array["fmt", "app"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        "-fno-pie",
+        "-fno-PIC",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(context, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  linker.putObject(context, "app.o", Filin.readFileBytes(`${tmpDir}/app.o`));
+  linker.putObject(context, "fmt.o", Filin.readFileBytes(`${tmpDir}/fmt.o`));
+
+  dynCfg = Filin.ElfLinkConfig{
+    entry => "_start",
+    neededLibs => Array["libc.so.6"],
+    gcSections => true,
+  };
+  elf1 = linker.link(context, dynCfg);
+  Filin.writeFileBytes(`${tmpDir}/dyn1`, elf1);
+  _ = runCmd(Array["chmod", "+x", `${tmpDir}/dyn1`]);
+
+  // Execute real dynamic glibc binary natively on this Linux ARM64 host!
+  out1 = runCmd(Array[`${tmpDir}/dyn1`, "filin", "21"]);
+  T.expectEq("v1:filin:42(len=11)", out1);
+
+  // Incremental edit: modify ONLY fmt.c (v2 + n * 3) -> ONLY fmt.o re-parsed & re-relocated!
+  FileSystem.writeTextFile(
+    `${tmpDir}/fmt.c`,
+    "#include <stdio.h>\n" +
+      "#include <stdlib.h>\n" +
+      "#include <string.h>\n" +
+      "char* make_greeting(const char* name, int n) {\n" +
+      "  char* buf = (char*)malloc(128);\n" +
+      "  snprintf(buf, 128, \"v2:%s:%d\", name, n * 3);\n" +
+      "  return buf;\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fno-pie",
+      "-fno-PIC",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-c",
+      `${tmpDir}/fmt.c`,
+      "-o",
+      `${tmpDir}/fmt.o`,
+    ],
+  );
+
+  tEdit = context.getTick();
+  linker.putObject(context, "fmt.o", Filin.readFileBytes(`${tmpDir}/fmt.o`));
+  elf2 = linker.link(context, dynCfg);
+
+  linker.parsedFeed.changesAfter(context, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("fmt.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset on parsed")
+  };
+  linker.relocatedFeed.changesAfter(context, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("fmt.o")], ks.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("Unexpected FeedReset on relocated")
+  };
+
+  Filin.writeFileBytes(`${tmpDir}/dyn2`, elf2);
+  _ = runCmd(Array["chmod", "+x", `${tmpDir}/dyn2`]);
+  out2 = runCmd(Array[`${tmpDir}/dyn2`, "filin", "21"]);
+  T.expectEq("v2:filin:63(len=11)", out2);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64TlsCppExceptionsComdatAndBuildId(): void {
+  tmpDir = `/tmp/opencode/filin-cpp-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Real C++ program exercising:
+  // - Thread-Local Storage (`thread_local` -> `.tdata` + `.tbss` + `PT_TLS` + `TLSLE`/`TLSIE`)
+  // - C++ exceptions (`throw`/`catch` -> `.eh_frame`, `.gcc_except_table`, `PT_GNU_EH_FRAME`, dynamic ABS64 RTTI)
+  // - COMDAT inline template deduplication across two TUs (`SHT_GROUP`)
+  // - GNU build-id (`PT_NOTE` `NT_GNU_BUILD_ID` via `dl_iterate_phdr`)
+  FileSystem.writeTextFile(
+    `${tmpDir}/shared.hpp`,
+    "struct MyErr { int code; };\n" +
+      "template<typename T> inline T dup_add(T a, T b) { return a + b; }\n" +
+      "int helper_throw_or_tls(int x);\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/helper.cpp`,
+    "#include \"shared.hpp\"\n" +
+      "thread_local int tl_init = 10;\n" +
+      "thread_local int tl_zero = 0;\n" +
+      "int helper_throw_or_tls(int x) {\n" +
+      "  tl_zero += x;\n" +
+      "  if (x < 0) throw MyErr{dup_add(tl_init, -x)};\n" +
+      "  return dup_add(tl_init, tl_zero);\n" +
+      "}\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.cpp`,
+    "#include <cstdio>\n" +
+      "#include <link.h>\n" +
+      "#include \"shared.hpp\"\n" +
+      "static int has_build_id = 0;\n" +
+      "static int cb(struct dl_phdr_info* info, size_t, void*) {\n" +
+      "  if (info->dlpi_name[0] != '\\0') return 0;\n" +
+      "  for (int i = 0; i < info->dlpi_phnum; i++) {\n" +
+      "    if (info->dlpi_phdr[i].p_type == PT_NOTE) has_build_id = 1;\n" +
+      "  }\n" +
+      "  return 0;\n" +
+      "}\n" +
+      "int main() {\n" +
+      "  dl_iterate_phdr(cb, nullptr);\n" +
+      "  int a = helper_throw_or_tls(5);\n" +
+      "  int b = helper_throw_or_tls(7);\n" +
+      "  int caught = -1;\n" +
+      "  try { helper_throw_or_tls(-3); } catch (const MyErr& e) { caught = e.code; }\n" +
+      "  printf(\"a=%d,b=%d,caught=%d,comdat=%d,bid=%d\\n\", a, b, caught, dup_add(2, 3), has_build_id);\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+
+  for (name in Array["helper", "main"]) {
+    _ = runCmd(
+      Array[
+        "clang++",
+        "-O2",
+        "-fno-pie",
+        "-fno-PIC",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-c",
+        `${tmpDir}/${name}.cpp`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+
+  libgcc = runCmd(Array["clang", "-print-libgcc-file-name"]);
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(context, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  linker.putObject(context, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(
+    context,
+    "helper.o",
+    Filin.readFileBytes(`${tmpDir}/helper.o`),
+  );
+  linker.putArchiveFile(context, libgcc, false);
+
+  elfBytes = linker.link(
+    context,
+    Filin.ElfLinkConfig{
+      entry => "_start",
+      neededLibs => Array["libstdc++.so.6", "libgcc_s.so.1", "libc.so.6"],
+      gcSections => true,
+    },
+  );
+  Filin.writeFileBytes(`${tmpDir}/cpp_app`, elfBytes);
+  _ = runCmd(Array["chmod", "+x", `${tmpDir}/cpp_app`]);
+
+  out = runCmd(Array[`${tmpDir}/cpp_app`]);
+  T.expectEq("a=15,b=22,caught=13,comdat=5,bid=1", out);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64LibSearchDashLSharedSonameLinkerScriptAndRunpath(): void {
+  // 1. Unit-test GNU ld script parsing (`GROUP`, `INPUT`, `AS_NEEDED`, block comments).
+  script =
+    "/* GNU ld script */\n" +
+    "OUTPUT_FORMAT(elf64-littleaarch64)\n" +
+    "GROUP ( /lib/aarch64-linux-gnu/libc.so.6 /usr/lib/aarch64-linux-gnu/libc_nonshared.a AS_NEEDED ( /lib/ld-linux-aarch64.so.1 ) )\n";
+  T.expectEq(
+    Array[
+      "/lib/aarch64-linux-gnu/libc.so.6",
+      "/usr/lib/aarch64-linux-gnu/libc_nonshared.a",
+      "/lib/ld-linux-aarch64.so.1",
+    ],
+    Filin.parseLinkerScriptEntries(script),
+  );
+
+  // 2. End-to-end `-L` resolution of a custom `.a` + custom `.so` (with `DT_SONAME`)
+  //    + `DT_RUNPATH` + system `-lc` linker script!
+  tmpDir = `/tmp/opencode/filin-libsearch-${Time.time_ns()}`;
+  libDir = `${tmpDir}/libs`;
+  _ = runCmd(Array["mkdir", "-p", libDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/static_add.c`,
+    "int static_add(int a, int b) { return a + b; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/dyn_mul.c`,
+    "int dyn_mul(int a, int b) { return a * b; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "extern int static_add(int, int);\n" +
+      "extern int dyn_mul(int, int);\n" +
+      "int main() {\n" +
+      "  printf(\"res=%d\\n\", dyn_mul(static_add(3, 4), 6));\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fno-pie",
+      "-fno-PIC",
+      "-c",
+      `${tmpDir}/static_add.c`,
+      "-o",
+      `${tmpDir}/static_add.o`,
+    ],
+  );
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${libDir}/libmymath.a`, `${tmpDir}/static_add.o`],
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-shared",
+      "-fPIC",
+      "-O2",
+      "-Wl,-soname,libmydyn.so.1",
+      `${tmpDir}/dyn_mul.c`,
+      "-o",
+      `${libDir}/libmydyn.so.1`,
+    ],
+  );
+  _ = runCmd(Array["ln", "-sf", "libmydyn.so.1", `${libDir}/libmydyn.so`]);
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fno-pie",
+      "-fno-PIC",
+      "-c",
+      `${tmpDir}/main.c`,
+      "-o",
+      `${tmpDir}/main.o`,
+    ],
+  );
+
+  // Resolve via `resolveElfLibrary` (`-L<libDir>`, `-lmydyn`, `-lmymath`, `-lc`)!
+  searchDirs = Array[libDir].concat(Filin.defaultElfSearchDirs());
+  resolved = mutable Vector<Filin.ResolvedInput>[];
+  visited = mutable UnorderedSet<String>[];
+  Filin.resolveElfLibrary("mydyn", searchDirs, false, false, visited, resolved);
+  Filin.resolveElfLibrary(
+    "mymath",
+    searchDirs,
+    false,
+    false,
+    visited,
+    resolved,
+  );
+  Filin.resolveElfLibrary("c", searchDirs, false, false, visited, resolved);
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(context, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  linker.putObject(context, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  needed = mutable Vector<String>[];
+  for (item in resolved) {
+    item match {
+    | Filin.ResolvedObject(p) ->
+      linker.putObject(context, p, Filin.readFileBytes(p))
+    | Filin.ResolvedArchive(p, w) -> linker.putArchiveFile(context, p, w)
+    | Filin.ResolvedShared(sn) -> needed.push(sn)
+    }
+  };
+  T.expectTrue(needed.contains("libmydyn.so.1"));
+  T.expectTrue(needed.contains("libc.so.6"));
+
+  elfBytes = linker.link(
+    context,
+    Filin.ElfLinkConfig{
+      entry => "_start",
+      neededLibs => needed.toArray(),
+      runpath => Some(libDir),
+      gcSections => true,
+    },
+  );
+  Filin.writeFileBytes(`${tmpDir}/app`, elfBytes);
+  _ = runCmd(Array["chmod", "+x", `${tmpDir}/app`]);
+
+  // Execute WITHOUT LD_LIBRARY_PATH — proves `DT_RUNPATH` + `DT_SONAME` work end-to-end!
+  out = runCmd(Array[`${tmpDir}/app`]);
+  T.expectEq("res=42", out);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64IncrementalLinkToFileAndSymbolMovePropagation(): void {
+  tmpDir = `/tmp/opencode/filin-inc-file-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Compile `lib.c` WITHOUT `-ffunction-sections` so `first_fn` and `second_fn` share
+  // one `.text` section -> growing `first_fn` shifts `second_fn`'s address!
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib.c`,
+    "int first_fn(int x) { return x + 1; }\n" +
+      "int second_fn(int x) { return x * 10; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/app.c`,
+    "#include <stdio.h>\n" +
+      "extern int first_fn(int);\n" +
+      "extern int second_fn(int);\n" +
+      "int main() { printf(\"%d,%d\\n\", first_fn(5), second_fn(5)); return 0; }\n",
+  );
+
+  compile = (src: String, obj: String) -> {
+    _ = runCmd(
+      Array["clang", "-O2", "-fno-pie", "-fno-PIC", "-c", src, "-o", obj],
+    )
+  };
+  compile(`${tmpDir}/lib.c`, `${tmpDir}/lib.o`);
+  compile(`${tmpDir}/app.c`, `${tmpDir}/app.o`);
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(context, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  linker.putObject(context, "app.o", Filin.readFileBytes(`${tmpDir}/app.o`));
+  linker.putObject(context, "lib.o", Filin.readFileBytes(`${tmpDir}/lib.o`));
+
+  cfg = Filin.ElfLinkConfig{
+    entry => "_start",
+    neededLibs => Array["libc.so.6"],
+    slotSlack => 256,
+    gcSections => true,
+  };
+  binPath = `${tmpDir}/prog`;
+
+  // Cold link to disk
+  linker.linkToFile(context, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+  _ = runCmd(Array["chmod", "+x", binPath]);
+  T.expectEq("6,50", runCmd(Array[binPath]));
+
+  // Edit 1: same size & symbol offsets -> O(1) incremental pwrite of ONLY `lib.o`!
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib.c`,
+    "int first_fn(int x) { return x + 2; }\n" +
+      "int second_fn(int x) { return x * 20; }\n",
+  );
+  compile(`${tmpDir}/lib.c`, `${tmpDir}/lib.o`);
+  t1 = context.getTick();
+  linker.putObject(context, "lib.o", Filin.readFileBytes(`${tmpDir}/lib.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  linker.parsedFeed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("lib.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  linker.relocatedFeed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("lib.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  T.expectEq("7,100", runCmd(Array[binPath]));
+
+  // Edit 2: grow `first_fn` so `second_fn` shifts offset (still within 256 B slotSlack!)
+  // -> SKStore `symAddrs["second_fn"]` propagates ONLY to caller `app.o` (NOT `crt1.o`)!
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib.c`,
+    "int first_fn(int x) {\n" +
+      "  volatile int y = x * 3 + 7;\n" +
+      "  y += (y ^ 0x55) & 7;\n" +
+      "  return y;\n" +
+      "}\n" +
+      "int second_fn(int x) { return x * 30; }\n",
+  );
+  compile(`${tmpDir}/lib.c`, `${tmpDir}/lib.o`);
+  t2 = context.getTick();
+  linker.putObject(context, "lib.o", Filin.readFileBytes(`${tmpDir}/lib.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  linker.relocatedFeed.changesAfter(context, t2) match {
+  | SKStore.FeedDelta(ks, _) ->
+    arr = ks.collect(Array).map(k -> k.value).sorted();
+    T.expectEq(Array["app.o", "lib.o"], arr)
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  T.expectEq("25,150", runCmd(Array[binPath]));
+
+  // Edit 3: overflow `slotSlack = 256` -> automatic full re-layout fallback!
+  bigBody = mutable Vector<String>["int first_fn(int x) { volatile int a = x;"];
+  for (i in Range(0, 64)) bigBody.push(` a = a * 3 + ${i};`);
+  bigBody.push(" return a & 255; }\nint second_fn(int x) { return x * 40; }\n");
+  FileSystem.writeTextFile(`${tmpDir}/lib.c`, bigBody.toArray().join(""));
+  compile(`${tmpDir}/lib.c`, `${tmpDir}/lib.o`);
+  linker.putObject(context, "lib.o", Filin.readFileBytes(`${tmpDir}/lib.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+  out3 = runCmd(Array[binPath]);
+  T.expectTrue(out3.endsWith(",200"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64PieExecutableAndCppExceptionsIncremental(): void {
+  tmpDir = `/tmp/opencode/filin-pie-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/worker.cpp`,
+    "#include <stdexcept>\n" +
+      "thread_local int tl_val = 10;\n" +
+      "typedef int (*op_t)(int);\n" +
+      "static int scale(int x) { return x * 2; }\n" +
+      "op_t g_op = scale;\n" +
+      "int compute(int x) {\n" +
+      "  if (x < 0) throw std::runtime_error(\"neg\");\n" +
+      "  tl_val += x;\n" +
+      "  return g_op(tl_val);\n" +
+      "}\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.cpp`,
+    "#include <cstdio>\n" +
+      "#include <stdexcept>\n" +
+      "#include <vector>\n" +
+      "int compute(int x);\n" +
+      "int main() {\n" +
+      "  std::vector<int> v = {1, 2, 3};\n" +
+      "  int a = compute(v[2]);\n" +
+      "  int caught = 0;\n" +
+      "  try { compute(-1); } catch (const std::runtime_error&) { caught = 1; }\n" +
+      "  printf(\"PIE:%d:%d\\n\", a, caught);\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+
+  compileCpp = (src: String, obj: String) -> {
+    _ = runCmd(
+      Array[
+        "clang++",
+        "-O2",
+        "-fPIE",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-c",
+        src,
+        "-o",
+        obj,
+      ],
+    )
+  };
+  compileCpp(`${tmpDir}/main.cpp`, `${tmpDir}/main.o`);
+  compileCpp(`${tmpDir}/worker.cpp`, `${tmpDir}/worker.o`);
+
+  scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+  libgcc = runCmd(Array["clang", "-print-libgcc-file-name"]).trim();
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(ctx, "Scrt1.o", Filin.readFileBytes(scrt1));
+  linker.putObject(ctx, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(ctx, "worker.o", Filin.readFileBytes(`${tmpDir}/worker.o`));
+  linker.putArchiveFile(ctx, libgcc, false);
+
+  cfg = Filin.ElfLinkConfig{
+    entry => "_start",
+    pie => true,
+    neededLibs => Array["libstdc++.so.6", "libgcc_s.so.1", "libc.so.6"],
+    slotSlack => 256,
+    gcSections => true,
+  };
+  binPath = `${tmpDir}/pie_app`;
+  linker.linkToFile(ctx, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+
+  // Verify ET_DYN (3) in ELF header!
+  binBytes = Filin.readFileBytes(binPath);
+  r = Filin.BinReader::create(binBytes);
+  T.expectEq(0x464C457F, r.readU32LE());
+  r.skip(12);
+  T.expectEq(3, r.readU16LE()); // ET_DYN
+
+  _ = runCmd(Array["chmod", "+x", binPath]);
+  T.expectEq("PIE:26:1", runCmd(Array[binPath]));
+
+  // Incremental edit in worker.cpp (only .text changes -> stays incremental!)
+  FileSystem.writeTextFile(
+    `${tmpDir}/worker.cpp`,
+    "#include <stdexcept>\n" +
+      "thread_local int tl_val = 10;\n" +
+      "typedef int (*op_t)(int);\n" +
+      "static int scale(int x) { return x * 3; }\n" +
+      "op_t g_op = scale;\n" +
+      "int compute(int x) {\n" +
+      "  if (x < 0) throw std::runtime_error(\"neg\");\n" +
+      "  tl_val += x;\n" +
+      "  return g_op(tl_val);\n" +
+      "}\n",
+  );
+  compileCpp(`${tmpDir}/worker.cpp`, `${tmpDir}/worker.o`);
+  linker.putObject(ctx, "worker.o", Filin.readFileBytes(`${tmpDir}/worker.o`));
+  linker.linkToFile(ctx, binPath, cfg);
+  T.expectEq("PIE:39:1", runCmd(Array[binPath]));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64SharedLibrarySonameExportsAndThinArchiveCommon(): void {
+  tmpDir = `/tmp/opencode/filin-shared-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // 1. Build a shared library `libfilinshared.so.1` with filin (`-shared`,
+  //    `-soname`, exported symbols in `.dynsym`/`.hash`, internal function
+  //    pointer via `R_*_RELATIVE`, and `SHN_COMMON` symbol via `-fcommon`).
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib_a.c`,
+    "int common_acc;\n" +
+      "static int mul2(int x) { return x * 2; }\n" +
+      "int (*lib_fn_ptr)(int) = mul2;\n" +
+      "int lib_compute(int x) { common_acc += x; return lib_fn_ptr(common_acc); }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib_b.c`,
+    "int common_acc;\n" + "int lib_read_acc(void) { return common_acc; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fPIC",
+      "-fcommon",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-c",
+      `${tmpDir}/lib_a.c`,
+      "-o",
+      `${tmpDir}/lib_a.o`,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fPIC",
+      "-fcommon",
+      "-ffunction-sections",
+      "-fdata-sections",
+      "-c",
+      `${tmpDir}/lib_b.c`,
+      "-o",
+      `${tmpDir}/lib_b.o`,
+    ],
+  );
+  // Pack lib_b.o into a THIN archive (`!<thin>\n`)!
+  _ = runCmd(
+    Array["llvm-ar", "rcsT", `${tmpDir}/libthin.a`, `${tmpDir}/lib_b.o`],
+  );
+
+  soCtx = SKStore.Context::mcreate{};
+  soLinker = Filin.ElfLinker::create(soCtx);
+  soLinker.putObject(
+    soCtx,
+    "lib_a.o",
+    Filin.readFileBytes(`${tmpDir}/lib_a.o`),
+  );
+  soLinker.putArchiveFile(soCtx, `${tmpDir}/libthin.a`, true);
+
+  soPath = `${tmpDir}/libfilinshared.so.1`;
+  soLinker.linkToFile(
+    soCtx,
+    soPath,
+    Filin.ElfLinkConfig{
+      shared => true,
+      soname => Some("libfilinshared.so.1"),
+      neededLibs => Array["libc.so.6"],
+      gcSections => true,
+    },
+  );
+  _ = runCmd(
+    Array["ln", "-sf", "libfilinshared.so.1", `${tmpDir}/libfilinshared.so`],
+  );
+
+  // Verify DT_SONAME via our own probe helper!
+  T.expectEq(
+    Some("libfilinshared.so.1"),
+    Filin.readElfSoname(Filin.readFileBytes(soPath)),
+  );
+
+  // 2. Link a PIE client executable against our filin-produced `.so` and run it!
+  FileSystem.writeTextFile(
+    `${tmpDir}/client.c`,
+    "#include <stdio.h>\n" +
+      "extern int lib_compute(int);\n" +
+      "extern int lib_read_acc(void);\n" +
+      "int main(void) {\n" +
+      "  int r1 = lib_compute(7);\n" +
+      "  int r2 = lib_compute(3);\n" +
+      "  printf(\"SO:%d:%d:%d\\n\", r1, r2, lib_read_acc());\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fPIE",
+      "-c",
+      `${tmpDir}/client.c`,
+      "-o",
+      `${tmpDir}/client.o`,
+    ],
+  );
+  scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+  cliCtx = SKStore.Context::mcreate{};
+  cliLinker = Filin.ElfLinker::create(cliCtx);
+  cliLinker.putObject(cliCtx, "Scrt1.o", Filin.readFileBytes(scrt1));
+  cliLinker.putObject(
+    cliCtx,
+    "client.o",
+    Filin.readFileBytes(`${tmpDir}/client.o`),
+  );
+  cliPath = `${tmpDir}/client`;
+  cliLinker.linkToFile(
+    cliCtx,
+    cliPath,
+    Filin.ElfLinkConfig{
+      entry => "_start",
+      pie => true,
+      neededLibs => Array["libfilinshared.so.1", "libc.so.6"],
+      runpath => Some(tmpDir),
+      gcSections => true,
+    },
+  );
+  _ = runCmd(Array["chmod", "+x", cliPath]);
+  T.expectEq("SO:14:20:10", runCmd(Array[cliPath]));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64DebugDwarfAddr2lineSymtabFiniArrayAndStartStop(): void {
+  tmpDir = `/tmp/opencode/filin-dwarf-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/dbg.c`,
+    "#include <stdio.h>\n" +
+      "__attribute__((section(\"my_plugins\"), used)) static const int p1 = 11;\n" +
+      "__attribute__((section(\"my_plugins\"), used)) static const int p2 = 31;\n" +
+      "extern const int __start_my_plugins[];\n" +
+      "extern const int __stop_my_plugins[];\n" +
+      "__attribute__((noinline)) int my_target_fn(int x) {\n" +
+      "  return x + 1;\n" +
+      "}\n" +
+      "__attribute__((destructor)) static void on_fini(void) {\n" +
+      "  printf(\"FINI_OK\\n\");\n" +
+      "}\n" +
+      "int main(void) {\n" +
+      "  int sum = 0;\n" +
+      "  for (const int* p = __start_my_plugins; p < __stop_my_plugins; p++) sum += *p;\n" +
+      "  printf(\"SUM=%d FN=%d\\n\", sum, my_target_fn(41));\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-g",
+      "-O0",
+      "-fPIE",
+      "-c",
+      `${tmpDir}/dbg.c`,
+      "-o",
+      `${tmpDir}/dbg.o`,
+    ],
+  );
+
+  scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(ctx, "Scrt1.o", Filin.readFileBytes(scrt1));
+  linker.putObject(ctx, "dbg.o", Filin.readFileBytes(`${tmpDir}/dbg.o`));
+
+  binPath = `${tmpDir}/dbg_app`;
+  linker.linkToFile(
+    ctx,
+    binPath,
+    Filin.ElfLinkConfig{
+      entry => "_start",
+      pie => true,
+      neededLibs => Array["libc.so.6"],
+      gcSections => false,
+    },
+  );
+  _ = runCmd(Array["chmod", "+x", binPath]);
+
+  // 1. Verify runtime execution: __start_/__stop_ custom section + .fini_array destructor!
+  out = runCmd(Array[binPath]);
+  T.expectEq("SUM=42 FN=42\nFINI_OK", out);
+
+  // 2. Verify `.symtab` contains `my_target_fn` via `nm`!
+  nmOut = runCmd(Array["nm", binPath]);
+  fnAddr = "";
+  for (line in nmOut.split("\n")) {
+    if (line.endsWith(" my_target_fn")) {
+      !fnAddr = "0x" + line.split(" ").maybeFirst().default("")
+    }
+  };
+  T.expectTrue(!fnAddr.isEmpty());
+
+  // 3. Verify DWARF `.debug_info`/`.debug_line` via `addr2line -e <bin> -f <addr>`!
+  a2l = runCmd(Array["addr2line", "-e", binPath, "-f", fnAddr]);
+  T.expectTrue(a2l.contains("my_target_fn"));
+  T.expectTrue(a2l.contains("dbg.c:6"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+private fun expectElfLinkError(f: () -> void, expectedSubstr: String): void {
+  threw = false;
+  msg = "";
+  try {
+    f()
+  } catch {
+  | Filin.LinkError(m) ->
+    !threw = true;
+    !msg = m
+  | exn -> throw exn
+  };
+  T.expectTrue(threw);
+  T.expectTrue(msg.contains(expectedSubstr))
+}
+
+@test
+fun testElf64Aarch64CrossLinkPieTlsAndRelocations(): void {
+  tmpDir = `/tmp/opencode/filin-aarch64-cross-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/mod.c`,
+    "__thread int tls_counter = 11;\n" +
+      "int global_k = 7;\n" +
+      "int leaf_fn(int x) { return x + tls_counter + global_k; }\n" +
+      "int (*fn_slot)(int) = leaf_fn;\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/start.c`,
+    "extern int (*fn_slot)(int);\n" +
+      "extern int leaf_fn(int);\n" +
+      "void _start(void) { volatile int r = fn_slot(3) + leaf_fn(4); (void)r; }\n",
+  );
+  for (nm in Array["mod", "start"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=aarch64-unknown-linux-gnu",
+        "-O2",
+        "-fPIE",
+        "-ffreestanding",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(ctx, "mod.o", Filin.readFileBytes(`${tmpDir}/mod.o`));
+  linker.putObject(ctx, "start.o", Filin.readFileBytes(`${tmpDir}/start.o`));
+  outPath = `${tmpDir}/aarch64_pie`;
+  linker.linkToFile(
+    ctx,
+    outPath,
+    Filin.ElfLinkConfig{entry => "_start", pie => true, gcSections => true},
+  );
+
+  ro = runCmd(
+    Array[
+      "llvm-readobj-20",
+      "--file-headers",
+      "--program-headers",
+      "--dyn-relocations",
+      outPath,
+    ],
+  );
+  T.expectTrue(ro.contains("Format: elf64-littleaarch64"));
+  T.expectTrue(ro.contains("Type: SharedObject (0x3)"));
+  T.expectTrue(ro.contains("Machine: EM_AARCH64"));
+  T.expectTrue(ro.contains("PT_TLS"));
+  T.expectTrue(ro.contains("R_AARCH64_RELATIVE"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64IncrementalSlackOverflowArchiveEditSharedExportShiftAndErrors(): void {
+  tmpDir = `/tmp/opencode/filin-elf-edge-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // 1. Slack overflow fallback + archive member update invalidation + weak override!
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib_a.c`,
+    "__attribute__((weak)) int weak_val(void) { return 1; }\n" +
+      "int archive_fn(int x) { return x + 10; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/strong.c`,
+    "int weak_val(void) { return 50; }\n" +
+      "__attribute__((noinline)) int work(int x) { return x * 2; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "extern int weak_val(void);\n" +
+      "extern int archive_fn(int);\n" +
+      "extern int work(int);\n" +
+      "int main(void) { printf(\"%d\\n\", weak_val() + archive_fn(3) + work(4)); return 0; }\n",
+  );
+  for (nm in Array["lib_a", "strong", "main"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        "-fPIE",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  _ = runCmd(Array["llvm-ar", "rcs", `${tmpDir}/liba.a`, `${tmpDir}/lib_a.o`]);
+  scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(ctx, "Scrt1.o", Filin.readFileBytes(scrt1));
+  linker.putObject(ctx, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(ctx, "strong.o", Filin.readFileBytes(`${tmpDir}/strong.o`));
+  linker.putArchiveFile(ctx, `${tmpDir}/liba.a`, false);
+
+  binPath = `${tmpDir}/edge_app`;
+  cfg = Filin.ElfLinkConfig{
+    entry => "_start",
+    pie => true,
+    slotSlack => 64,
+    neededLibs => Array["libc.so.6"],
+    gcSections => true,
+  };
+  linker.linkToFile(ctx, binPath, cfg);
+  _ = runCmd(Array["chmod", "+x", binPath]);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+  // 50 + (3+10) + (4*2) = 71
+  T.expectEq("71", runCmd(Array[binPath]));
+
+  // Grow `strong.o` well past `slotSlack => 64`: must fall back cleanly to full relayout!
+  FileSystem.writeTextFile(
+    `${tmpDir}/strong.c`,
+    "int weak_val(void) { return 50; }\n" +
+      "__attribute__((noinline)) int work(int x) {\n" +
+      "  volatile int a = x;\n" +
+      "  a += 1; a *= 3; a ^= 7; a += 11; a *= 5; a -= 9;\n" +
+      "  a += 13; a ^= 17; a += 19; a -= 23; a += 29; a ^= 31;\n" +
+      "  a += 37; a -= 41; a += 43; a ^= 47; a += 53; a -= 59;\n" +
+      "  (void)a;\n" +
+      "  return x * 10;\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fPIE",
+      "-c",
+      `${tmpDir}/strong.c`,
+      "-o",
+      `${tmpDir}/strong.o`,
+    ],
+  );
+  linker.putObject(ctx, "strong.o", Filin.readFileBytes(`${tmpDir}/strong.o`));
+  linker.linkToFile(ctx, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+  // 50 + 13 + 40 = 103
+  T.expectEq("103", runCmd(Array[binPath]));
+
+  // Update the archive member `.a` within its `slotSlack` bucket: pure SKStore
+  // propagates ONLY the archive member through `relocated`, patches it
+  // in-place (`lastLinkWasIncremental == true`), and updates the binary output!
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib_a.c`,
+    "__attribute__((weak)) int weak_val(void) { return 1; }\n" +
+      "int archive_fn(int x) { return x + 200; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fPIE",
+      "-c",
+      `${tmpDir}/lib_a.c`,
+      "-o",
+      `${tmpDir}/lib_a.o`,
+    ],
+  );
+  _ = runCmd(Array["llvm-ar", "rcs", `${tmpDir}/liba.a`, `${tmpDir}/lib_a.o`]);
+  linker.putArchiveFile(ctx, `${tmpDir}/liba.a`, false);
+  linker.linkToFile(ctx, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(ctx));
+  // 50 + 203 + 40 = 293
+  T.expectEq("293", runCmd(Array[binPath]));
+
+  // 2. Shared library incremental edit: same export offsets -> incremental=true,
+  //    shifted export offset -> forces relayout (incremental=false) so `.dynsym` updates!
+  FileSystem.writeTextFile(
+    `${tmpDir}/sh.c`,
+    "int fn_first(int x) { return x + 1; }\n" +
+      "int fn_second(int x) { return x * 2; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fPIC",
+      "-c",
+      `${tmpDir}/sh.c`,
+      "-o",
+      `${tmpDir}/sh.o`,
+    ],
+  );
+  shCtx = SKStore.Context::mcreate{};
+  shLinker = Filin.ElfLinker::create(shCtx);
+  shLinker.putObject(shCtx, "sh.o", Filin.readFileBytes(`${tmpDir}/sh.o`));
+  soPath = `${tmpDir}/libsh_inc.so`;
+  shCfg = Filin.ElfLinkConfig{
+    shared => true,
+    soname => Some("libsh_inc.so"),
+    slotSlack => 256,
+    neededLibs => Array["libc.so.6"],
+    gcSections => true,
+  };
+  shLinker.linkToFile(shCtx, soPath, shCfg);
+  T.expectFalse(shLinker.lastLinkWasIncremental(shCtx));
+
+  // Same size/offset edit in `-shared`: SKStore cuts off `imageMetaDir`,
+  // while disk flush uses atomic temp+rename (never mutating a mapped `.so` in-place, #1).
+  FileSystem.writeTextFile(
+    `${tmpDir}/sh.c`,
+    "int fn_first(int x) { return x + 2; }\n" +
+      "int fn_second(int x) { return x * 3; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fPIC",
+      "-c",
+      `${tmpDir}/sh.c`,
+      "-o",
+      `${tmpDir}/sh.o`,
+    ],
+  );
+  tShSame = shCtx.getTick();
+  shLinker.putObject(shCtx, "sh.o", Filin.readFileBytes(`${tmpDir}/sh.o`));
+  shLinker.linkToFile(shCtx, soPath, shCfg);
+  T.expectFalse(shLinker.lastLinkWasIncremental(shCtx));
+  shLinker.imageMetaFeed.changesAfter(shCtx, tShSame) match {
+  | SKStore.FeedDelta(mks, _) -> T.expectTrue(mks.isEmpty())
+  | SKStore.FeedReset _ ->
+    invariant_violation("Unexpected FeedReset on imageMeta")
+  };
+
+  // Grow `fn_first` so `fn_second` shifts offset inside `.text` -> must update `.dynsym`!
+  FileSystem.writeTextFile(
+    `${tmpDir}/sh.c`,
+    "int fn_first(int x) {\n" +
+      "  volatile int y = x * 7 + 3;\n" +
+      "  y ^= (y + 13);\n" +
+      "  return y + x;\n" +
+      "}\n" +
+      "int fn_second(int x) { return x * 5; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fPIC",
+      "-c",
+      `${tmpDir}/sh.c`,
+      "-o",
+      `${tmpDir}/sh.o`,
+    ],
+  );
+  tShShift = shCtx.getTick();
+  shLinker.putObject(shCtx, "sh.o", Filin.readFileBytes(`${tmpDir}/sh.o`));
+  shLinker.linkToFile(shCtx, soPath, shCfg);
+  T.expectFalse(shLinker.lastLinkWasIncremental(shCtx));
+  shLinker.imageMetaFeed.changesAfter(shCtx, tShShift) match {
+  | SKStore.FeedDelta(mks, _) -> T.expectFalse(mks.isEmpty())
+  | SKStore.FeedReset _ -> void
+  };
+
+  // 3. Error & safety guards: duplicate strong symbol, missing entry, arch mismatch, bad magic.
+  FileSystem.writeTextFile(
+    `${tmpDir}/dup1.c`,
+    "int dup_sym(void) { return 1; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/dup2.c`,
+    "int dup_sym(void) { return 2; }\n",
+  );
+  _ = runCmd(
+    Array["clang", "-O2", "-c", `${tmpDir}/dup1.c`, "-o", `${tmpDir}/dup1.o`],
+  );
+  _ = runCmd(
+    Array["clang", "-O2", "-c", `${tmpDir}/dup2.c`, "-o", `${tmpDir}/dup2.o`],
+  );
+  expectElfLinkError(
+    () -> {
+      ec = SKStore.Context::mcreate{};
+      el = Filin.ElfLinker::create(ec);
+      el.putObject(ec, "dup1.o", Filin.readFileBytes(`${tmpDir}/dup1.o`));
+      el.putObject(ec, "dup2.o", Filin.readFileBytes(`${tmpDir}/dup2.o`));
+      _ = el.link(ec, Filin.ElfLinkConfig{entry => "dup_sym"})
+    },
+    "duplicate strong ELF symbol",
+  );
+  expectElfLinkError(
+    () -> {
+      ec = SKStore.Context::mcreate{};
+      el = Filin.ElfLinker::create(ec);
+      el.putObject(ec, "dup1.o", Filin.readFileBytes(`${tmpDir}/dup1.o`));
+      _ = el.link(ec, Filin.ElfLinkConfig{entry => "nonexistent_entry"})
+    },
+    "entry symbol",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/arch_x64.c`,
+    "int other_arch_sym(void) { return 3; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=aarch64-unknown-linux-gnu",
+      "-O2",
+      "-c",
+      `${tmpDir}/dup1.c`,
+      "-o",
+      `${tmpDir}/dup1_arm.o`,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=x86_64-unknown-linux-gnu",
+      "-O2",
+      "-c",
+      `${tmpDir}/arch_x64.c`,
+      "-o",
+      `${tmpDir}/dup2_x64.o`,
+    ],
+  );
+  expectElfLinkError(
+    () -> {
+      ec = SKStore.Context::mcreate{};
+      el = Filin.ElfLinker::create(ec);
+      el.putObject(ec, "arm.o", Filin.readFileBytes(`${tmpDir}/dup1_arm.o`));
+      el.putObject(ec, "x64.o", Filin.readFileBytes(`${tmpDir}/dup2_x64.o`));
+      _ = el.link(ec, Filin.ElfLinkConfig{entry => "dup_sym"})
+    },
+    "incompatible ELF",
+  );
+  expectElfLinkError(
+    () -> {
+      _ = Filin.parseElfObject(
+        "bad.o",
+        Array[UInt8::truncate(1), UInt8::truncate(2)],
+      )
+    },
+    "too small",
+  );
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+private fun expectElfFallbackRequested(
+  f: () -> void,
+  expectedSubstr: String,
+): void {
+  threw = false;
+  msg = "";
+  try {
+    f()
+  } catch {
+  | Filin.FallbackRequestedError(m) ->
+    !threw = true;
+    !msg = m
+  | exn -> throw exn
+  };
+  T.expectTrue(threw);
+  T.expectTrue(msg.contains(expectedSubstr))
+}
+
+@test
+fun testElf64WeakLocalOverriddenByStrongWinnerAndStartStopContiguity(): void {
+  tmpDir = `/tmp/opencode/filin-weak-startstop-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // 1. Weak symbol defined and called within the SAME TU must resolve to the
+  //    strong winner in another TU (#2), and custom C-identifier sections across
+  //    multiple TUs must be contiguous with ZERO slotSlack/foreign interleaving
+  //    and kept live by `--gc-sections` via `__start_X`/`__stop_X` (#8, #16).
+  FileSystem.writeTextFile(
+    `${tmpDir}/tu_a.c`,
+    "__attribute__((weak, noinline)) int hook_fn(void) { return 11; }\n" +
+      "int call_hook_from_a(void) { return hook_fn(); }\n" +
+      "void* hook_addr_from_a(void) { return (void*)hook_fn; }\n" +
+      "const int decoy_ro_a = 9999;\n" +
+      "int decoy_rw_a = 8888;\n" +
+      "__attribute__((section(\"my_reg\"))) const int reg_a = 13;\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/tu_b.c`,
+    "__attribute__((noinline)) int hook_fn(void) { return 77; }\n" +
+      "void* hook_addr_from_b(void) { return (void*)hook_fn; }\n" +
+      "const int decoy_ro_b = 7777;\n" +
+      "int decoy_rw_b = 6666;\n" +
+      "__attribute__((section(\"my_reg\"))) const int reg_b = 29;\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "extern int call_hook_from_a(void);\n" +
+      "extern void* hook_addr_from_a(void);\n" +
+      "extern void* hook_addr_from_b(void);\n" +
+      "extern const int __start_my_reg[];\n" +
+      "extern const int __stop_my_reg[];\n" +
+      "extern const int decoy_ro_a, decoy_ro_b;\n" +
+      "extern int decoy_rw_a, decoy_rw_b;\n" +
+      "int main(void) {\n" +
+      "  int cnt = 0, sum = 0;\n" +
+      "  for (const int* p = __start_my_reg; p < __stop_my_reg; p++) {\n" +
+      "    cnt++;\n" +
+      "    sum += *p;\n" +
+      "  }\n" +
+      "  int same_addr = (hook_addr_from_a() == hook_addr_from_b()) ? 1 : 0;\n" +
+      "  int keep_decoys = (decoy_ro_a + decoy_ro_b + decoy_rw_a + decoy_rw_b) > 0 ? 1 : 0;\n" +
+      "  printf(\"hook=%d,same=%d,cnt=%d,sum=%d,dec=%d\\n\", call_hook_from_a(), same_addr, cnt, sum, keep_decoys);\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  for (nm in Array["tu_a", "tu_b", "main"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        "-fPIE",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(ctx, "Scrt1.o", Filin.readFileBytes(scrt1));
+  linker.putObject(ctx, "tu_a.o", Filin.readFileBytes(`${tmpDir}/tu_a.o`));
+  linker.putObject(ctx, "tu_b.o", Filin.readFileBytes(`${tmpDir}/tu_b.o`));
+  linker.putObject(ctx, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+
+  binPath = `${tmpDir}/weak_reg_app`;
+  linker.linkToFile(
+    ctx,
+    binPath,
+    Filin.ElfLinkConfig{
+      entry => "_start",
+      pie => true,
+      slotSlack => 256,
+      neededLibs => Array["libc.so.6"],
+      gcSections => true,
+      inputOrder => Array["Scrt1.o", "main.o", "tu_a.o", "tu_b.o"],
+    },
+  );
+  _ = runCmd(Array["chmod", "+x", binPath]);
+  T.expectEq("hook=77,same=1,cnt=2,sum=42,dec=1", runCmd(Array[binPath]));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64StaticWeakUndefGotPhdrsBuildIdAndExternalOverwrite(): void {
+  tmpDir = `/tmp/opencode/filin-weak-got-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Freestanding static link with `-fPIC` accessing a weak undefined symbol via GOT (#7),
+  // verifying zero-initialized GOT slot (NOT dereferencing vaddr 0x0!), PT_GNU_STACK +
+  // PT_GNU_RELRO (#18), deterministic SHA-256 build-id (#37), and external overwrite
+  // invalidation + clearDiskSync (#1).
+  FileSystem.writeTextFile(
+    `${tmpDir}/static_weak_got.c`,
+    "__attribute__((weak)) extern void missing_weak_hook(void);\n" +
+      "#if defined(__aarch64__)\n" +
+      "static inline void sys_exit(int code) {\n" +
+      "  register long x0 __asm__(\"x0\") = code;\n" +
+      "  register long x8 __asm__(\"x8\") = 93;\n" +
+      "  __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n" +
+      "  __builtin_unreachable();\n" +
+      "}\n" +
+      "#elif defined(__x86_64__)\n" +
+      "static inline void sys_exit(int code) {\n" +
+      "  __asm__ volatile(\"syscall\" :: \"a\"(60L), \"D\"((long)code) : \"rcx\", \"r11\");\n" +
+      "  __builtin_unreachable();\n" +
+      "}\n" +
+      "#endif\n" +
+      "void _start(void) {\n" +
+      "  void (*volatile fp)(void) = missing_weak_hook;\n" +
+      "  sys_exit(fp == (void*)0 ? 42 : 99);\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-ffreestanding",
+      "-fPIC",
+      "-c",
+      `${tmpDir}/static_weak_got.c`,
+      "-o",
+      `${tmpDir}/static_weak_got.o`,
+    ],
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(
+    ctx,
+    "static_weak_got.o",
+    Filin.readFileBytes(`${tmpDir}/static_weak_got.o`),
+  );
+
+  cfg = Filin.ElfLinkConfig{entry => "_start", gcSections => true};
+  binPath = `${tmpDir}/static_weak_bin`;
+  linker.linkToFile(ctx, binPath, cfg);
+  _ = runCmd(Array["chmod", "+x", binPath]);
+
+  p = System.subprocess(Array[binPath]).fromSuccess();
+  T.expectEq(42, p.exitcode());
+
+  // Verify PT_GNU_STACK (RW, non-exec) and PT_GNU_RELRO are emitted (#18).
+  phdrs = runCmd(Array["llvm-readobj-20", "--program-headers", binPath]);
+  T.expectTrue(phdrs.contains("PT_GNU_STACK"));
+  T.expectTrue(phdrs.contains("PT_GNU_RELRO"));
+
+  // Verify deterministic SHA-256 build-id between link() and linkToFile() (#37).
+  memBytes = linker.link(ctx, cfg);
+  diskBytes = Filin.readFileBytes(binPath);
+  T.expectEq(memBytes, diskBytes);
+
+  // Overwrite `binPath` externally -> fingerprint MUST invalidate in-place patching (#1)!
+  FileSystem.writeTextFile(binPath, "EXTERNAL_OVERWRITE_BY_FALLBACK");
+  linker.linkToFile(ctx, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+  _ = runCmd(Array["chmod", "+x", binPath]);
+  p2 = System.subprocess(Array[binPath]).fromSuccess();
+  T.expectEq(42, p2.exitcode());
+
+  // clearDiskSync must also force a full rewrite on next linkToFile (#1).
+  linker.clearDiskSync(ctx);
+  linker.linkToFile(ctx, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64DynamicSizingSharedInterpositionAndPhdrs(): void {
+  tmpDir = `/tmp/opencode/filin-dyn-sizing-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // `-shared` library with ALL optional `.dynamic` entries simultaneously:
+  // DT_NEEDED, DT_SONAME, DT_RUNPATH, DT_INIT_ARRAY/SZ, DT_FINI_ARRAY/SZ,
+  // DT_PLTGOT/JMPREL/PLTRELSZ/PLTREL, DT_FLAGS, DT_FLAGS_1, DT_NULL (#17),
+  // plus default-visibility interposable data & function (#14) and PT_GNU_STACK/RELRO (#18).
+  FileSystem.writeTextFile(
+    `${tmpDir}/interpose.c`,
+    "int shared_data = 5;\n" +
+      "__attribute__((noinline)) int interposable_fn(int x) { return x + shared_data; }\n" +
+      "int caller_fn(int x) { return interposable_fn(x) * 2; }\n" +
+      "__attribute__((constructor)) static void c_init(void) { shared_data += 1; }\n" +
+      "__attribute__((destructor)) static void c_fini(void) { shared_data -= 1; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-fPIC",
+      "-fsemantic-interposition",
+      "-c",
+      `${tmpDir}/interpose.c`,
+      "-o",
+      `${tmpDir}/interpose.o`,
+    ],
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(
+    ctx,
+    "interpose.o",
+    Filin.readFileBytes(`${tmpDir}/interpose.o`),
+  );
+
+  soPath = `${tmpDir}/libinterpose.so.1`;
+  linker.linkToFile(
+    ctx,
+    soPath,
+    Filin.ElfLinkConfig{
+      shared => true,
+      soname => Some("libinterpose.so.1"),
+      runpath => Some(tmpDir),
+      neededLibs => Array["libc.so.6", "libm.so.6"],
+      gcSections => true,
+    },
+  );
+
+  ro = runCmd(
+    Array[
+      "llvm-readobj-20",
+      "--program-headers",
+      "--dynamic-table",
+      "--dyn-relocations",
+      soPath,
+    ],
+  );
+  T.expectTrue(ro.contains("PT_GNU_STACK"));
+  T.expectTrue(ro.contains("PT_GNU_RELRO"));
+  T.expectTrue(ro.contains("SONAME"));
+  T.expectTrue(ro.contains("RUNPATH"));
+  T.expectTrue(ro.contains("INIT_ARRAY"));
+  T.expectTrue(ro.contains("FINI_ARRAY"));
+  T.expectTrue(ro.contains("GLOB_DAT"));
+  T.expectTrue(ro.contains("JUMP_SLOT"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64ThinArchiveDashLDupMembersLazyRulesAndLdScriptQuotes(): void {
+  tmpDir = `/tmp/opencode/filin-archive-fixes-${Time.time_ns()}`;
+  _ = runCmd(
+    Array["mkdir", "-p", `${tmpDir}/d1`, `${tmpDir}/d2`, `${tmpDir}/libs`],
+  );
+
+  // 1. GNU ld script tokenizer preserves quoted paths with spaces and tracks AS_NEEDED (#29).
+  quotedScript = "GROUP ( \"/path with spaces/libfoo.so.1\" AS_NEEDED ( \"/path with spaces/libopt.so.2\" ) )\n";
+  dirs = Filin.parseLinkerScriptDirectives(quotedScript);
+  T.expectEq(2, dirs.size());
+  T.expectEq("/path with spaces/libfoo.so.1", dirs[0].path);
+  T.expectFalse(dirs[0].asNeeded);
+  T.expectEq("/path with spaces/libopt.so.2", dirs[1].path);
+  T.expectTrue(dirs[1].asNeeded);
+
+  // 2. Duplicate archive member names (`d1/util.o` and `d2/util.o` both stored as `util.o`) (#19),
+  //    thin archive resolved via `-l` (`!<thin>\n`) (#19), weak undef does NOT extract archive (#25),
+  //    and SHN_COMMON beats an earlier weak definition (#25).
+  FileSystem.writeTextFile(
+    `${tmpDir}/d1/util.c`,
+    "int fn_one(void) { return 10; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/d2/util.c`,
+    "int fn_two(void) { return 32; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/thin_member.c`,
+    "int thin_fn(void) { return 5; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/weak_only.c`,
+    "int should_not_be_extracted(void) { return 999; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/weak_var.c`,
+    "__attribute__((weak)) int cw_sym = 1;\n",
+  );
+  FileSystem.writeTextFile(`${tmpDir}/common_var.c`, "int cw_sym;\n");
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "extern int fn_one(void);\n" +
+      "extern int fn_two(void);\n" +
+      "extern int thin_fn(void);\n" +
+      "extern int cw_sym;\n" +
+      "__attribute__((weak)) extern int should_not_be_extracted(void);\n" +
+      "int main(void) {\n" +
+      "  int w = should_not_be_extracted ? should_not_be_extracted() : 0;\n" +
+      "  printf(\"sum=%d,w=%d,cw=%d\\n\", fn_one() + fn_two() + thin_fn(), w, cw_sym);\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  for (pair in Array[
+    (`${tmpDir}/d1/util.c`, `${tmpDir}/d1/util.o`, "-fPIE"),
+    (`${tmpDir}/d2/util.c`, `${tmpDir}/d2/util.o`, "-fPIE"),
+    (`${tmpDir}/thin_member.c`, `${tmpDir}/thin_member.o`, "-fPIE"),
+    (`${tmpDir}/weak_only.c`, `${tmpDir}/weak_only.o`, "-fPIE"),
+    (`${tmpDir}/weak_var.c`, `${tmpDir}/weak_var.o`, "-fPIE"),
+    (`${tmpDir}/common_var.c`, `${tmpDir}/common_var.o`, "-fcommon"),
+    (`${tmpDir}/main.c`, `${tmpDir}/main.o`, "-fPIE"),
+  ]) {
+    _ = runCmd(
+      Array["clang", "-O2", pair.i2, "-fPIE", "-c", pair.i0, "-o", pair.i1],
+    )
+  };
+  _ = runCmd(
+    Array[
+      "llvm-ar",
+      "rcs",
+      `${tmpDir}/libs/libdup.a`,
+      `${tmpDir}/d1/util.o`,
+      `${tmpDir}/d2/util.o`,
+      `${tmpDir}/weak_only.o`,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "llvm-ar",
+      "rcsT",
+      `${tmpDir}/libs/libthinl.a`,
+      `${tmpDir}/thin_member.o`,
+    ],
+  );
+
+  // Resolve thin archive via `-lthinl` in ElfLibSearch (#19)!
+  resolved = mutable Vector<Filin.ResolvedInput>[];
+  visited = mutable UnorderedSet<String>[];
+  Filin.resolveElfLibrary(
+    "thinl",
+    Array[`${tmpDir}/libs`],
+    false,
+    false,
+    visited,
+    resolved,
+  );
+  T.expectEq(1, resolved.size());
+  resolved[0] match {
+  | Filin.ResolvedArchive(p, _) -> T.expectTrue(p.endsWith("libthinl.a"))
+  | _ -> invariant_violation("expected ResolvedArchive for thin archive via -l")
+  };
+
+  scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(ctx, "Scrt1.o", Filin.readFileBytes(scrt1));
+  linker.putObject(ctx, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(
+    ctx,
+    "weak_var.o",
+    Filin.readFileBytes(`${tmpDir}/weak_var.o`),
+  );
+  linker.putObject(
+    ctx,
+    "common_var.o",
+    Filin.readFileBytes(`${tmpDir}/common_var.o`),
+  );
+  linker.putArchiveFile(ctx, `${tmpDir}/libs/libdup.a`, false);
+  linker.putArchiveFile(ctx, `${tmpDir}/libs/libthinl.a`, false);
+
+  binPath = `${tmpDir}/ar_app`;
+  linker.linkToFile(
+    ctx,
+    binPath,
+    Filin.ElfLinkConfig{
+      entry => "_start",
+      pie => true,
+      neededLibs => Array["libc.so.6"],
+      gcSections => true,
+      inputOrder => Array["Scrt1.o", "main.o", "weak_var.o", "common_var.o"],
+    },
+  );
+  _ = runCmd(Array["chmod", "+x", binPath]);
+  // fn_one(10)+fn_two(32)+thin_fn(5)=47; weak_only NOT extracted -> w=0; SHN_COMMON beats earlier weak=1 -> cw=0!
+  T.expectEq("sum=47,w=0,cw=0", runCmd(Array[binPath]));
+
+  // Missing external member in a thin archive MUST raise LinkError (#19)!
+  _ = runCmd(Array["rm", "-f", `${tmpDir}/thin_member.o`]);
+  expectElfLinkError(
+    () -> {
+      _ = Filin.readThinArchiveMembers(`${tmpDir}/libs/libthinl.a`)
+    },
+    "missing member",
+  );
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64ShnXindexBoundsRelocOverflowPieAndIfunc(): void {
+  writeStrTable = (w: mutable Filin.BinWriter, names: Array<String>) -> {
+    start = w.size();
+    for (nm in names) {
+      for (b in nm.utf8()) w.writeU8(b.toInt());
+      w.writeU8(0)
+    };
+    (start, w.size() - start)
+  };
+
+  // 1. Synthetic ELF64 object using e_shnum==0 (shdr[0].sh_size),
+  //    e_shstrndx==SHN_XINDEX (shdr[0].sh_link), and SHT_SYMTAB_SHNDX (#15).
+  buildXindexObj = () -> {
+    // Sections: [0]=NULL, [1]=.text (4 bytes), [2]=.shstrtab, [3]=.strtab, [4]=.symtab, [5]=.symtab_shndx
+    w = mutable Filin.BinWriter();
+    // ELF64 header (64 bytes)
+    w.writeU8(0x7F);
+    w.writeU8(0x45);
+    w.writeU8(0x4C);
+    w.writeU8(0x46);
+    w.writeU8(2); // ELF64
+    w.writeU8(1); // LE
+    w.writeU8(1);
+    w.writeU8(0);
+    for (_ in Range(0, 8)) w.writeU8(0);
+    w.writeU16LE(1); // ET_REL
+    w.writeU16LE(Filin.kEM_X86_64);
+    w.writeU32LE(1);
+    w.writeU64LE(0); // e_entry
+    w.writeU64LE(0); // e_phoff
+    shoffPos = w.size();
+    w.writeU64LE(0); // e_shoff (patched below)
+    w.writeU32LE(0);
+    w.writeU16LE(64); // e_ehsize
+    w.writeU16LE(0);
+    w.writeU16LE(0);
+    w.writeU16LE(64); // e_shentsize
+    w.writeU16LE(0); // e_shnum == 0 -> shdr[0].sh_size!
+    w.writeU16LE(0xFFFF); // e_shstrndx == SHN_XINDEX -> shdr[0].sh_link!
+
+    textOff = w.size();
+    w.writeU8(0xC3); // ret
+    w.writeU8(0x90);
+    w.writeU8(0x90);
+    w.writeU8(0x90);
+    (shstrOff, shstrLen) = writeStrTable(
+      w,
+      Array["", ".text", ".shstrtab", ".strtab", ".symtab", ".symtab_shndx"],
+    );
+    (strtabOff, strtabLen) = writeStrTable(w, Array["", "my_xindex_fn"]);
+    while (w.size() % 8 != 0) w.writeU8(0);
+    symtabOff = w.size();
+    // [0] STN_UNDEF
+    for (_ in Range(0, 24)) w.writeU8(0);
+    // [1] my_xindex_fn with st_shndx = SHN_XINDEX (0xFFFF)
+    w.writeU32LE(1); // st_name
+    w.writeU8(Filin.kSTB_GLOBAL.shl(4).or(Filin.kSTT_FUNC));
+    w.writeU8(0);
+    w.writeU16LE(Filin.kSHN_XINDEX);
+    w.writeU64LE(0);
+    w.writeU64LE(4);
+    shndxOff = w.size();
+    w.writeU32LE(0); // sym[0] -> 0
+    w.writeU32LE(1); // sym[1] -> section 1 (.text)
+    while (w.size() % 8 != 0) w.writeU8(0);
+    shoff = w.size();
+
+    writeShdr = (
+      nm: Int,
+      ty: Int,
+      fl: Int,
+      off: Int,
+      sz: Int,
+      lk: Int,
+      info: Int,
+      al: Int,
+      es: Int,
+    ) -> {
+      w.writeU32LE(nm);
+      w.writeU32LE(ty);
+      w.writeU64LE(fl);
+      w.writeU64LE(0);
+      w.writeU64LE(off);
+      w.writeU64LE(sz);
+      w.writeU32LE(lk);
+      w.writeU32LE(info);
+      w.writeU64LE(al);
+      w.writeU64LE(es)
+    };
+    writeShdr(0, 0, 0, 0, 6, 2, 0, 0, 0); // [0] NULL: sh_size=6 (e_shnum), sh_link=2 (e_shstrndx)
+    writeShdr(1, 1, 6, textOff, 4, 0, 0, 16, 0); // [1] .text
+    writeShdr(7, 3, 0, shstrOff, shstrLen, 0, 0, 1, 0); // [2] .shstrtab
+    writeShdr(17, 3, 0, strtabOff, strtabLen, 0, 0, 1, 0); // [3] .strtab
+    writeShdr(25, 2, 0, symtabOff, 48, 3, 1, 8, 24); // [4] .symtab
+    writeShdr(33, Filin.kSHT_SYMTAB_SHNDX, 0, shndxOff, 8, 4, 0, 4, 4); // [5] .symtab_shndx
+
+    arr = Array::mcreateFromItems(w.toArray());
+    Filin.patchU64LE(arr, shoffPos, shoff);
+    arr.chill()
+  };
+  xobj = Filin.parseElfObject("xindex.o", buildXindexObj());
+  T.expectEq(6, xobj.sections.size());
+  T.expectEq(".text", xobj.sections[1].name);
+  T.expectEq(2, xobj.symbols.size());
+  T.expectEq("my_xindex_fn", xobj.symbols[1].name);
+  T.expectEq(1, xobj.symbols[1].shndx);
+
+  // 2. Parser bounds checks raise LinkError instead of OOB panics (#15).
+  badShoff = Array::mcreateFromItems(buildXindexObj());
+  Filin.patchU64LE(badShoff, 40, 999999);
+  expectElfLinkError(
+    () -> {
+      _ = Filin.parseElfObject("oob.o", badShoff.chill())
+    },
+    "out of bounds",
+  );
+  badEntsize = Array::mcreateFromItems(buildXindexObj());
+  badEntsize![58] = UInt8::truncate(32);
+  expectElfLinkError(
+    () -> {
+      _ = Filin.parseElfObject("badent.o", badEntsize.chill())
+    },
+    "e_shentsize",
+  );
+
+  // 3. Relocation overflow (R_X86_64_32 against SHN_ABS = 0x2_0000_0000) &
+  //    PIE 32-bit absolute relocation rejection (#11), plus STT_GNU_IFUNC fallback (#5).
+  buildRelocTestObj = (absVal: Int, symType: Int) -> {
+    w = mutable Filin.BinWriter();
+    w.writeU8(0x7F);
+    w.writeU8(0x45);
+    w.writeU8(0x4C);
+    w.writeU8(0x46);
+    w.writeU8(2);
+    w.writeU8(1);
+    w.writeU8(1);
+    w.writeU8(0);
+    for (_ in Range(0, 8)) w.writeU8(0);
+    w.writeU16LE(1);
+    w.writeU16LE(Filin.kEM_X86_64);
+    w.writeU32LE(1);
+    w.writeU64LE(0);
+    w.writeU64LE(0);
+    shoffPos = w.size();
+    w.writeU64LE(0);
+    w.writeU32LE(0);
+    w.writeU16LE(64);
+    w.writeU16LE(0);
+    w.writeU16LE(0);
+    w.writeU16LE(64);
+    w.writeU16LE(6);
+    w.writeU16LE(3);
+
+    textOff = w.size();
+    for (_ in Range(0, 8)) w.writeU8(0x90);
+    while (w.size() % 8 != 0) w.writeU8(0);
+    relaOff = w.size();
+    w.writeU64LE(0); // r_offset
+    w.writeU64LE((2).shl(32).or(Filin.kR_X86_64_32)); // sym 2, R_X86_64_32
+    w.writeU64LE(0); // r_addend
+    (shstrOff, shstrLen) = writeStrTable(
+      w,
+      Array["", ".text", ".rela.text", ".shstrtab", ".strtab", ".symtab"],
+    );
+    (strtabOff, strtabLen) = writeStrTable(
+      w,
+      Array["", "_start", "target_sym"],
+    );
+    while (w.size() % 8 != 0) w.writeU8(0);
+    symtabOff = w.size();
+    for (_ in Range(0, 24)) w.writeU8(0); // [0] UNDEF
+    // [1] _start -> .text
+    w.writeU32LE(1);
+    w.writeU8(Filin.kSTB_GLOBAL.shl(4).or(Filin.kSTT_FUNC));
+    w.writeU8(0);
+    w.writeU16LE(1);
+    w.writeU64LE(0);
+    w.writeU64LE(8);
+    // [2] target_sym -> SHN_ABS (or .text if IFUNC)
+    w.writeU32LE(8);
+    w.writeU8(Filin.kSTB_GLOBAL.shl(4).or(symType));
+    w.writeU8(0);
+    w.writeU16LE(if (symType == Filin.kSTT_GNU_IFUNC) 1 else Filin.kSHN_ABS);
+    w.writeU64LE(if (symType == Filin.kSTT_GNU_IFUNC) 0 else absVal);
+    w.writeU64LE(0);
+    while (w.size() % 8 != 0) w.writeU8(0);
+    shoff = w.size();
+
+    writeShdr = (
+      nm: Int,
+      ty: Int,
+      fl: Int,
+      off: Int,
+      sz: Int,
+      lk: Int,
+      info: Int,
+      al: Int,
+      es: Int,
+    ) -> {
+      w.writeU32LE(nm);
+      w.writeU32LE(ty);
+      w.writeU64LE(fl);
+      w.writeU64LE(0);
+      w.writeU64LE(off);
+      w.writeU64LE(sz);
+      w.writeU32LE(lk);
+      w.writeU32LE(info);
+      w.writeU64LE(al);
+      w.writeU64LE(es)
+    };
+    writeShdr(0, 0, 0, 0, 0, 0, 0, 0, 0);
+    writeShdr(1, 1, 6, textOff, 8, 0, 0, 16, 0); // [1] .text
+    writeShdr(7, 4, 0, relaOff, 24, 5, 1, 8, 24); // [2] .rela.text
+    writeShdr(18, 3, 0, shstrOff, shstrLen, 0, 0, 1, 0); // [3] .shstrtab
+    writeShdr(28, 3, 0, strtabOff, strtabLen, 0, 0, 1, 0); // [4] .strtab
+    writeShdr(36, 2, 0, symtabOff, 72, 4, 1, 8, 24); // [5] .symtab
+
+    arr = Array::mcreateFromItems(w.toArray());
+    Filin.patchU64LE(arr, shoffPos, shoff);
+    arr.chill()
+  };
+
+  // Overflow on R_X86_64_32 (> 0xFFFFFFFF) -> LinkError (#11)
+  expectElfLinkError(
+    () -> {
+      c = SKStore.Context::mcreate{};
+      l = Filin.ElfLinker::create(c);
+      l.putObject(
+        c,
+        "ovf.o",
+        buildRelocTestObj(0x200000000, Filin.kSTT_NOTYPE),
+      );
+      _ = l.link(c, Filin.ElfLinkConfig{entry => "_start"})
+    },
+    "overflow",
+  );
+
+  // R_X86_64_32 in PIE -> LinkError (#11)
+  expectElfLinkError(
+    () -> {
+      c = SKStore.Context::mcreate{};
+      l = Filin.ElfLinker::create(c);
+      l.putObject(c, "pie32.o", buildRelocTestObj(0x1000, Filin.kSTT_NOTYPE));
+      _ = l.link(c, Filin.ElfLinkConfig{entry => "_start", pie => true})
+    },
+    "not allowed in PIE/-shared",
+  );
+
+  // STT_GNU_IFUNC -> FallbackRequestedError (#5)
+  expectElfFallbackRequested(
+    () -> {
+      c = SKStore.Context::mcreate{};
+      l = Filin.ElfLinker::create(c);
+      l.putObject(c, "ifunc.o", buildRelocTestObj(0, Filin.kSTT_GNU_IFUNC));
+      _ = l.link(c, Filin.ElfLinkConfig{entry => "_start"})
+    },
+    "STT_GNU_IFUNC",
+  );
+}
+
+@debug
+@no_inline
+private fun extractBuildIdLine(binPath: String): String {
+  notes = runCmd(Array["llvm-readobj-20", "--notes", binPath]);
+  for (line in notes.split("\n")) {
+    trimmed = line.trim();
+    if (trimmed.startsWith("Build ID:")) return trimmed
+  };
+  ""
+}
+
+@test
+fun testElf64P2IncrementalDebugTailBuildIdAndStaticRename(): void {
+  tmpDir = `/tmp/opencode/filin-p2-dbg-tail-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Compile with `-g -O2`: edit 2 adds comment lines and renames a `static`
+  // function WITHOUT changing any machine code bytes -> `relocatedFeed` is
+  // empty, yet `parsedFeed` MUST trigger tail (.debug_*/.symtab) + build-id rewrite!
+  FileSystem.writeTextFile(
+    `${tmpDir}/dbg_inc.c`,
+    "#include <stdio.h>\n" +
+      "__attribute__((noinline, used)) static int helper_v1(int x) { return x + 1; }\n" +
+      "int main(int argc, char** argv) { (void)argv; printf(\"%d\\n\", helper_v1(argc + 40)); return 0; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-g",
+      "-O2",
+      "-fPIE",
+      "-c",
+      `${tmpDir}/dbg_inc.c`,
+      "-o",
+      `${tmpDir}/dbg_inc.o`,
+    ],
+  );
+  scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(ctx, "Scrt1.o", Filin.readFileBytes(scrt1));
+  linker.putObject(
+    ctx,
+    "dbg_inc.o",
+    Filin.readFileBytes(`${tmpDir}/dbg_inc.o`),
+  );
+
+  cfg = Filin.ElfLinkConfig{
+    entry => "_start",
+    pie => true,
+    slotSlack => 256,
+    neededLibs => Array["libc.so.6"],
+    gcSections => true,
+  };
+  binPath = `${tmpDir}/dbg_inc_app`;
+  linker.linkToFile(ctx, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+  T.expectEq("42", runCmd(Array[binPath]));
+
+  nm1 = runCmd(Array["nm", binPath]);
+  T.expectEq(true, nm1.contains("helper_v1"), `nm1: ${nm1}`);
+  bid1 = extractBuildIdLine(binPath);
+  T.expectEq(true, bid1.startsWith("Build ID:"), `bid1: ${bid1}`);
+
+  // Edit 2: add 3 comment lines + rename static `helper_v1` -> `helper_v2` (identical code!)
+  FileSystem.writeTextFile(
+    `${tmpDir}/dbg_inc.c`,
+    "#include <stdio.h>\n" +
+      "/* comment line 1 */\n" +
+      "/* comment line 2 */\n" +
+      "/* comment line 3 */\n" +
+      "__attribute__((noinline, used)) static int helper_v2(int x) { return x + 1; }\n" +
+      "int main(int argc, char** argv) { (void)argv; printf(\"%d\\n\", helper_v2(argc + 40)); return 0; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-g",
+      "-O2",
+      "-fPIE",
+      "-c",
+      `${tmpDir}/dbg_inc.c`,
+      "-o",
+      `${tmpDir}/dbg_inc.o`,
+    ],
+  );
+
+  linker.putObject(
+    ctx,
+    "dbg_inc.o",
+    Filin.readFileBytes(`${tmpDir}/dbg_inc.o`),
+  );
+  linker.linkToFile(ctx, binPath, cfg);
+  T.expectEq(
+    true,
+    linker.lastLinkWasIncremental(ctx),
+    "lastLinkWasIncremental",
+  );
+  T.expectEq("42", runCmd(Array[binPath]));
+
+  // Verify `.symtab`, `.debug_line`, and build-id all updated on disk!
+  nm2 = runCmd(Array["nm", binPath]);
+  T.expectEq(true, nm2.contains("helper_v2"), "nm2 helper_v2");
+  T.expectEq(false, nm2.contains("helper_v1"), "nm2 no helper_v1");
+
+  helperAddr = "";
+  for (line in nm2.split("\n")) {
+    if (line.endsWith(" helper_v2")) {
+      !helperAddr = "0x" + line.split(" ").maybeFirst().default("")
+    }
+  };
+  T.expectEq(true, !helperAddr.isEmpty(), "helperAddr");
+  a2l = runCmd(Array["addr2line", "-e", binPath, "-f", helperAddr]);
+  T.expectEq(true, a2l.contains("helper_v2"), `a2l helper_v2: ${a2l}`);
+  T.expectEq(true, a2l.contains("dbg_inc.c:5"), `a2l line 5: ${a2l}`);
+
+  bid2 = extractBuildIdLine(binPath);
+  T.expectEq(true, bid2.startsWith("Build ID:"), `bid2: ${bid2}`);
+  T.expectEq(true, bid1 != bid2, `bid1==bid2: ${bid1}`);
+
+  // Build-id on incremental disk file must match full in-memory link()!
+  fullPath = `${tmpDir}/dbg_inc_full`;
+  Filin.writeFileBytes(fullPath, linker.link(ctx, cfg));
+  T.expectEq(extractBuildIdLine(fullPath), bid2);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64P2InitArrayAlign16NoNullHoleAndInitNopGaps(): void {
+  tmpDir = `/tmp/opencode/filin-p2-init-arr-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // 1. Two TUs placing function pointers into `.init_array` with `aligned(16)`:
+  //    neither `slotSlack` zero padding nor 8-byte NULL alignment holes may be inserted!
+  FileSystem.writeTextFile(
+    `${tmpDir}/ctor_a.c`,
+    "extern int ctor_acc;\n" +
+      "static void run_ctor_a(void) { ctor_acc += 10; }\n" +
+      "__attribute__((section(\".init_array\"), used, aligned(16))) static void (*fn_a)(void) = run_ctor_a;\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/ctor_b.c`,
+    "extern int ctor_acc;\n" +
+      "static void run_ctor_b(void) { ctor_acc += 32; }\n" +
+      "__attribute__((section(\".init_array\"), used, aligned(16))) static void (*fn_b)(void) = run_ctor_b;\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "int ctor_acc = 0;\n" +
+      "int main(void) { printf(\"ctor=%d\\n\", ctor_acc); return 0; }\n",
+  );
+  for (nm in Array["ctor_a", "ctor_b", "main"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        "-fPIE",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(ctx, "Scrt1.o", Filin.readFileBytes(scrt1));
+  linker.putObject(ctx, "ctor_a.o", Filin.readFileBytes(`${tmpDir}/ctor_a.o`));
+  linker.putObject(ctx, "ctor_b.o", Filin.readFileBytes(`${tmpDir}/ctor_b.o`));
+  linker.putObject(ctx, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+
+  binPath = `${tmpDir}/init_arr_app`;
+  linker.linkToFile(
+    ctx,
+    binPath,
+    Filin.ElfLinkConfig{
+      entry => "_start",
+      pie => true,
+      slotSlack => 256,
+      neededLibs => Array["libc.so.6"],
+      gcSections => true,
+      inputOrder => Array["Scrt1.o", "ctor_a.o", "ctor_b.o", "main.o"],
+    },
+  );
+  _ = runCmd(Array["chmod", "+x", binPath]);
+  T.expectEq("ctor=42", runCmd(Array[binPath]));
+
+  // 2. Inter-fragment alignment gap in `.init` (x86_64) MUST be filled with 0x90 NOPs (never 0x00)!
+  FileSystem.writeTextFile(
+    `${tmpDir}/init1.s`,
+    ".section .init,\"ax\",@progbits\n.p2align 1\n.byte 0x55, 0x5D\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/init2.s`,
+    ".section .init,\"ax\",@progbits\n.p2align 4\n.byte 0xC3\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/entry.s`,
+    ".text\n.globl _start\n_start:\n  ret\n",
+  );
+  for (nm in Array["init1", "init2", "entry"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=x86_64-unknown-linux-gnu",
+        "-c",
+        `${tmpDir}/${nm}.s`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  xCtx = SKStore.Context::mcreate{};
+  xLinker = Filin.ElfLinker::create(xCtx);
+  xLinker.putObject(xCtx, "init1.o", Filin.readFileBytes(`${tmpDir}/init1.o`));
+  xLinker.putObject(xCtx, "init2.o", Filin.readFileBytes(`${tmpDir}/init2.o`));
+  xLinker.putObject(xCtx, "entry.o", Filin.readFileBytes(`${tmpDir}/entry.o`));
+  xBinPath = `${tmpDir}/x64_init_nop`;
+  xBytes = xLinker.link(
+    xCtx,
+    Filin.ElfLinkConfig{
+      entry => "_start",
+      pie => true,
+      neededLibs => Array["libc.so.6"],
+      gcSections => true,
+      inputOrder => Array["init1.o", "init2.o", "entry.o"],
+    },
+  );
+  Filin.writeFileBytes(xBinPath, xBytes);
+
+  // Locate DT_INIT address from dynamic table and verify [0x55, 0x5D, 14*0x90, 0xC3]!
+  dynOut = runCmd(Array["llvm-readobj-20", "--dynamic-table", xBinPath]);
+  initHex = "";
+  for (line in dynOut.split("\n")) {
+    if (line.contains(" INIT ") && line.contains("0x")) {
+      parts = line.split("0x");
+      if (parts.size() >= 3) {
+        !initHex = parts[2].trim().split(" ").maybeFirst().default("")
+      }
+    }
+  };
+  T.expectTrue(!initHex.isEmpty());
+  initOff = 0;
+  for (ch in initHex.chars()) {
+    d = if (ch >= '0' && ch <= '9') {
+      ch.code() - '0'.code()
+    } else if (ch >= 'a' && ch <= 'f') {
+      10 + ch.code() - 'a'.code()
+    } else if (ch >= 'A' && ch <= 'F') {
+      10 + ch.code() - 'A'.code()
+    } else {
+      break void
+    };
+    !initOff = initOff * 16 + d
+  };
+  T.expectTrue(initOff > 0 && initOff + 17 <= xBytes.size());
+  T.expectEq(0x55, xBytes[initOff].toInt());
+  T.expectEq(0x5D, xBytes[initOff + 1].toInt());
+  for (gi in Range(2, 16)) {
+    T.expectEq(0x90, xBytes[initOff + gi].toInt())
+  };
+  T.expectEq(0xC3, xBytes[initOff + 16].toInt());
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64P2PieStartStopMixedRoPromotedRwAndMixedNobitsError(): void {
+  tmpDir = `/tmp/opencode/filin-p2-startstop-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // TU1 has a pointer (ABS64 -> `secPromotedRw` in PIE); TU2 is pure RO (no reloc).
+  // Both MUST be unified into ONE contiguous RW range `[__start_mixed_reg, __stop_mixed_reg)`!
+  FileSystem.writeTextFile(
+    `${tmpDir}/reg_ptr.c`,
+    "typedef int (*cb_t)(void);\n" +
+      "struct reg_entry { long id; cb_t fn; };\n" +
+      "static int cb_seven(void) { return 7; }\n" +
+      "__attribute__((section(\"mixed_reg\"), used)) static const struct reg_entry e1 = { 10, cb_seven };\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/reg_ro.c`,
+    "typedef int (*cb_t)(void);\n" +
+      "struct reg_entry { long id; cb_t fn; };\n" +
+      "__attribute__((section(\"mixed_reg\"), used)) static const struct reg_entry e2 = { 32, (cb_t)0 };\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "typedef int (*cb_t)(void);\n" +
+      "struct reg_entry { long id; cb_t fn; };\n" +
+      "extern const struct reg_entry __start_mixed_reg[];\n" +
+      "extern const struct reg_entry __stop_mixed_reg[];\n" +
+      "int main(void) {\n" +
+      "  int cnt = 0, sum = 0, call_res = 0;\n" +
+      "  for (const struct reg_entry* p = __start_mixed_reg; p < __stop_mixed_reg; p++) {\n" +
+      "    cnt++;\n" +
+      "    sum += (int)p->id;\n" +
+      "    if (p->fn) call_res += p->fn();\n" +
+      "  }\n" +
+      "  printf(\"cnt=%d,sum=%d,call=%d\\n\", cnt, sum, call_res);\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  for (nm in Array["reg_ptr", "reg_ro", "main"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        "-fPIE",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  scrt1 = runCmd(Array["clang", "-print-file-name=Scrt1.o"]).trim();
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(ctx, "Scrt1.o", Filin.readFileBytes(scrt1));
+  linker.putObject(ctx, "reg_ro.o", Filin.readFileBytes(`${tmpDir}/reg_ro.o`));
+  linker.putObject(
+    ctx,
+    "reg_ptr.o",
+    Filin.readFileBytes(`${tmpDir}/reg_ptr.o`),
+  );
+  linker.putObject(ctx, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+
+  binPath = `${tmpDir}/mixed_reg_pie`;
+  linker.linkToFile(
+    ctx,
+    binPath,
+    Filin.ElfLinkConfig{
+      entry => "_start",
+      pie => true,
+      slotSlack => 256,
+      neededLibs => Array["libc.so.6"],
+      gcSections => true,
+      inputOrder => Array["Scrt1.o", "reg_ro.o", "reg_ptr.o", "main.o"],
+    },
+  );
+  _ = runCmd(Array["chmod", "+x", binPath]);
+  T.expectEq("cnt=2,sum=42,call=7", runCmd(Array[binPath]));
+
+  // Mixed PROGBITS + NOBITS C-identifier section MUST raise LinkError!
+  FileSystem.writeTextFile(
+    `${tmpDir}/mix_prog.s`,
+    ".section mix_sec,\"aw\",@progbits\n.long 1\n.text\n.globl _start\n_start:\n  ret\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/mix_nobits.s`,
+    ".section mix_sec,\"aw\",@nobits\n.zero 8\n",
+  );
+  for (nm in Array["mix_prog", "mix_nobits"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=x86_64-unknown-linux-gnu",
+        "-c",
+        `${tmpDir}/${nm}.s`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  expectElfLinkError(
+    () -> {
+      mc = SKStore.Context::mcreate{};
+      ml = Filin.ElfLinker::create(mc);
+      ml.putObject(
+        mc,
+        "mix_prog.o",
+        Filin.readFileBytes(`${tmpDir}/mix_prog.o`),
+      );
+      ml.putObject(
+        mc,
+        "mix_nobits.o",
+        Filin.readFileBytes(`${tmpDir}/mix_nobits.o`),
+      );
+      _ = ml.link(
+        mc,
+        Filin.ElfLinkConfig{entry => "_start", gcSections => false},
+      )
+    },
+    "mixes PROGBITS and NOBITS",
+  );
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testElf64P2MergedCommonStSizeInSharedAndSysrootNonEscape(): void {
+  tmpDir = `/tmp/opencode/filin-p2-com-sysroot-${Time.time_ns()}`;
+  sysrootDir = `${tmpDir}/sysroot`;
+  _ = runCmd(Array["mkdir", "-p", sysrootDir]);
+
+  // 1. Merged COMMON symbol (4 B + 1024 B) in `-shared` MUST emit st_size = 1024
+  //    in BOTH `.dynsym` AND `.symtab` regardless of object order!
+  FileSystem.writeTextFile(`${tmpDir}/com_small.c`, "int merged_buf;\n");
+  FileSystem.writeTextFile(
+    `${tmpDir}/com_big.c`,
+    "char merged_buf[1024];\nint touch_buf(void) { return merged_buf[1023]; }\n",
+  );
+  for (nm in Array["com_small", "com_big"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "-O2",
+        "-fPIC",
+        "-fcommon",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(ctx);
+  linker.putObject(
+    ctx,
+    "com_small.o",
+    Filin.readFileBytes(`${tmpDir}/com_small.o`),
+  );
+  linker.putObject(
+    ctx,
+    "com_big.o",
+    Filin.readFileBytes(`${tmpDir}/com_big.o`),
+  );
+  soPath = `${tmpDir}/libmergedcom.so`;
+  linker.linkToFile(
+    ctx,
+    soPath,
+    Filin.ElfLinkConfig{
+      shared => true,
+      soname => Some("libmergedcom.so"),
+      neededLibs => Array["libc.so.6"],
+      gcSections => true,
+      inputOrder => Array["com_small.o", "com_big.o"],
+    },
+  );
+
+  dynSyms = runCmd(Array["nm", "-D", "-S", "--defined-only", soPath]);
+  symtabSyms = runCmd(Array["nm", "-S", "--defined-only", soPath]);
+  foundDyn1024 = false;
+  for (line in dynSyms.split("\n")) {
+    if (line.endsWith(" merged_buf") && line.contains("0000000000000400")) {
+      !foundDyn1024 = true
+    }
+  };
+  foundSym1024 = false;
+  for (line in symtabSyms.split("\n")) {
+    if (line.endsWith(" merged_buf") && line.contains("0000000000000400")) {
+      !foundSym1024 = true
+    }
+  };
+  T.expectTrue(foundDyn1024);
+  T.expectTrue(foundSym1024);
+
+  // 2. `--sysroot` non-escape: a GNU ld script referencing an existing host
+  //    absolute path NOT present under `--sysroot` MUST NOT fall back to host!
+  hostObjPath = `${tmpDir}/com_small.o`;
+  scriptReqPath = `${tmpDir}/req.so`;
+  FileSystem.writeTextFile(scriptReqPath, `GROUP ( ${hostObjPath} )\n`);
+  expectElfLinkError(
+    () -> {
+      res = mutable Vector<Filin.ResolvedInput>[];
+      vis = mutable UnorderedSet<String>[];
+      Filin.resolveElfInputPath(
+        scriptReqPath,
+        false,
+        Array[],
+        vis,
+        res,
+        None(),
+        Some(sysrootDir),
+      )
+    },
+    "cannot find",
+  );
+
+  // Inside `AS_NEEDED(...)` with `--sysroot`, missing sysroot file must also NOT escape to host!
+  scriptOptPath = `${tmpDir}/opt.so`;
+  FileSystem.writeTextFile(
+    scriptOptPath,
+    `GROUP ( AS_NEEDED ( ${hostObjPath} ) )\n`,
+  );
+  resOpt = mutable Vector<Filin.ResolvedInput>[];
+  visOpt = mutable UnorderedSet<String>[];
+  Filin.resolveElfInputPath(
+    scriptOptPath,
+    false,
+    Array[],
+    visOpt,
+    resOpt,
+    None(),
+    Some(sysrootDir),
+  );
+  T.expectTrue(resOpt.isEmpty());
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+module end;

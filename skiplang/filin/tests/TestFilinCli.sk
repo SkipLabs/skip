@@ -1,0 +1,647 @@
+/*****************************************************************************/
+/* CLI tests for filin: @response files, fallback detection, stat caching. */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module FilinTest;
+
+@debug
+@no_inline
+private fun hasNodeExecutable(): Bool {
+  System.subprocess(
+    Array["sh", "-c", "command -v node >/dev/null 2>&1"],
+  ) match {
+  | Success(p) -> p.success()
+  | Failure(_) -> false
+  }
+}
+
+@test
+fun testCliResponseFileParsingAndExpansion(): void {
+  tmpDir = `/tmp/filin-rsp-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/inner.rsp`,
+    "-L/usr/lib \"path with spaces/a.o\" 'single quoted.o' escaped\\ name.o foo\\\nbar.o\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/outer.rsp`,
+    `-o my_app @${tmpDir}/inner.rsp --gc-sections -lc\n`,
+  );
+
+  expanded = Filin.expandResponseArgs(Array[`@${tmpDir}/outer.rsp`, "tail.o"]);
+  T.expectEq(
+    Array[
+      "-o",
+      "my_app",
+      "-L/usr/lib",
+      "path with spaces/a.o",
+      "single quoted.o",
+      "escaped name.o",
+      "foobar.o",
+      "--gc-sections",
+      "-lc",
+      "tail.o",
+    ],
+    expanded,
+  );
+
+  // Cyclic response files must fail cleanly via LinkError (never leak @a.rsp).
+  FileSystem.writeTextFile(`${tmpDir}/a.rsp`, `@${tmpDir}/b.rsp\n`);
+  FileSystem.writeTextFile(`${tmpDir}/b.rsp`, `@${tmpDir}/a.rsp\n`);
+  cycleFailed = false;
+  try {
+    _ = Filin.expandResponseArgs(Array[`@${tmpDir}/a.rsp`])
+  } catch {
+  | Filin.LinkError(_) -> !cycleFailed = true
+  | exn -> throw exn
+  };
+  T.expectTrue(cycleFailed);
+
+  // Unclosed quotes fail cleanly via LinkError.
+  unclosedFailed = false;
+  try {
+    _ = Filin.parseResponseFileContent("\"unclosed token")
+  } catch {
+  | Filin.LinkError(_) -> !unclosedFailed = true
+  | exn -> throw exn
+  };
+  T.expectTrue(unclosedFailed);
+
+  // Hex & suffixed linker integer parsing.
+  T.expectEq(65536, Filin.parseLinkerInt("65536", "--stack-size"));
+  T.expectEq(1048576, Filin.parseLinkerInt("0x100000", "--stack-size"));
+  T.expectEq(65536, Filin.parseLinkerInt("64K", "--stack-size"));
+  T.expectEq(2097152, Filin.parseLinkerInt("2M", "--stack-size"));
+  badInt = false;
+  try {
+    _ = Filin.parseLinkerInt("0xZZ", "--stack-size")
+  } catch {
+  | Filin.LinkError(_) -> !badInt = true
+  | exn -> throw exn
+  };
+  T.expectTrue(badInt);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testCliFallbackDetectionAndArgStripping(): void {
+  T.expectTrue(Filin.checkFallbackFlag(Array["-bundle", "a.o"]).isSome());
+  T.expectTrue(Filin.checkFallbackFlag(Array["-r", "a.o"]).isSome());
+  T.expectTrue(Filin.checkFallbackFlag(Array["-flto", "a.o"]).isSome());
+  T.expectTrue(Filin.checkFallbackFlag(Array["--icf=all", "a.o"]).isSome());
+  T.expectTrue(
+    Filin.checkFallbackFlag(Array["--version-script=foo.map", "a.o"]).isSome(),
+  );
+  T.expectTrue(Filin.checkFallbackFlag(Array["-Tscript.ld", "a.o"]).isSome());
+  T.expectTrue(
+    Filin.checkFallbackFlag(Array["--init", "my_init", "a.o"]).isSome(),
+  );
+  T.expectTrue(
+    Filin.checkFallbackFlag(Array["--import-memory", "a.o"]).isSome(),
+  );
+  T.expectTrue(
+    Filin.checkFallbackFlag(Array["-order_file", "ord", "a.o"]).isSome(),
+  );
+  T.expectTrue(Filin.checkFallbackFlag(Array["-static", "a.o"]).isSome());
+  // Runtime-injected `--init <db> --filin-state-active` is NOT an ELF `--init` fallback!
+  T.expectTrue(
+    Filin.checkFallbackFlag(
+      Array["--init", "/tmp/a.db", "--filin-state-active", "a.o"],
+    ).isNone(),
+  );
+  // -pie, -shared, and -dylib are handled natively by filin!
+  T.expectTrue(Filin.checkFallbackFlag(Array["-pie", "a.o"]).isNone());
+  T.expectTrue(Filin.checkFallbackFlag(Array["-shared", "a.o"]).isNone());
+  T.expectTrue(Filin.checkFallbackFlag(Array["-dylib", "a.o"]).isNone());
+  T.expectTrue(
+    Filin.checkFallbackFlag(
+      Array["-o", "app", "-L/usr/lib", "-lc", "--gc-sections", "a.o"],
+    ).isNone(),
+  );
+
+  T.expectTrue(
+    Filin.isLlvmBitcode(
+      Array[
+        UInt8::truncate(0x42),
+        UInt8::truncate(0x43),
+        UInt8::truncate(0xC0),
+        UInt8::truncate(0xDE),
+      ],
+    ),
+  );
+  T.expectFalse(
+    Filin.isLlvmBitcode(
+      Array[
+        UInt8::truncate(0x7F),
+        UInt8::truncate(0x45),
+        UInt8::truncate(0x4C),
+        UInt8::truncate(0x46),
+      ],
+    ),
+  );
+
+  // ELF `--init my_init` must be preserved while runtime `--data <db> --filin-state-active`
+  // and `--slot-slack 512` are stripped!
+  cleaned = Filin.stripFilinOnlyArgs(
+    Array[
+      "--data",
+      "/tmp/a.db",
+      "--filin-state-active",
+      "--slot-slack",
+      "512",
+      "--state-db=/tmp/b.db",
+      "--no-cache",
+      "--filin-verbose",
+      "--init",
+      "my_init",
+      "-o=app",
+      "--",
+      "--no-cache",
+      "a.o",
+    ],
+  );
+  T.expectEq(
+    Array["--init", "my_init", "-o", "app", "--", "--no-cache", "a.o"],
+    cleaned,
+  );
+
+  // Integer overflow rejection in parseLinkerInt.
+  ovfFailed = false;
+  try {
+    _ = Filin.parseLinkerInt("0xFFFFFFFFFFFFFFFF", "--stack-size")
+  } catch {
+  | Filin.LinkError(_) -> !ovfFailed = true
+  | exn -> throw exn
+  };
+  T.expectTrue(ovfFailed);
+
+  // Self executable realpath resolves even when argv[0] has no '/'.
+  T.expectTrue(Filin.resolveSelfExecutableRealPath("filin").isSome());
+}
+
+@test
+fun testCliMetaStoreRacySafeStatAndOpenOrCreate(): void {
+  tmpDir = `/tmp/filin-meta-test-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  f1 = `${tmpDir}/a.o`;
+  FileSystem.writeTextFile(f1, "hello");
+
+  ctx = SKStore.Context::mcreate{};
+  l1 = Filin.ElfLinker::openOrCreate(ctx);
+  l2 = Filin.ElfLinker::openOrCreate(ctx);
+  T.expectEq(l1.inputs.dirName, l2.inputs.dirName);
+
+  meta = Filin.CliMetaStore::openOrCreate(ctx);
+  meta.recordFile(ctx, f1, false, false, Array[], "elf:");
+  ctx.update();
+
+  // Within the 1-second racy window, isStatFresh conservatively returns None().
+  nowSec = Time.time_ms() / 1000;
+  T.expectTrue(
+    meta.isStatFresh(ctx, f1, false, false, nowSec, "elf:").isNone(),
+  );
+  // Once prevRunSec is > 1 second newer than file mtime, stat cache hits!
+  T.expectTrue(
+    meta.isStatFresh(ctx, f1, false, false, nowSec + 5, "elf:").isSome(),
+  );
+  // Different target format prefix does NOT collide!
+  T.expectTrue(
+    meta.isStatFresh(ctx, f1, false, false, nowSec + 5, "wasm:").isNone(),
+  );
+  // Kind mismatch invalidates cache.
+  T.expectTrue(
+    meta.isStatFresh(ctx, f1, true, false, nowSec + 5, "elf:").isNone(),
+  );
+
+  // Thin archives are never short-circuited by isStatFresh.
+  fThin = `${tmpDir}/thin.a`;
+  FileSystem.writeTextFile(fThin, "!<thin>\n");
+  meta.recordFile(ctx, fThin, true, false, Array[], "elf:", None(), true);
+  ctx.update();
+  T.expectTrue(
+    meta.isStatFresh(ctx, fThin, true, false, nowSec + 5, "elf:").isNone(),
+  );
+
+  // File size change invalidates cache even when prevRunSec is far ahead.
+  FileSystem.writeTextFile(f1, "hello world!");
+  T.expectTrue(
+    meta.isStatFresh(ctx, f1, false, false, nowSec + 5, "elf:").isNone(),
+  );
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@debug
+@no_inline
+private fun runCmdCapture(cmd: Array<String>): (String, String) {
+  // Unset `SKARGO_BIN` (set to `"test"` by `skargo test` for `__merged`) so
+  // invoking the sibling `filin` hardlink dispatches to `Filin.main`.
+  fullCmd = Array["env", "-u", "SKARGO_BIN"].concat(cmd);
+  p = System.subprocess(fullCmd).fromSuccess();
+  if (!p.success()) {
+    invariant_violation(
+      `command failed: ${cmd.join(" ")}\nstdout:\n${p.stdout}\nstderr:\n${
+        p.stderr
+      }`,
+    )
+  };
+  (p.stdout.trim(), p.stderr)
+}
+
+private fun filinBinaryPath(): String {
+  argv = Environ.args().collect(Array);
+  selfDir = if (argv.isEmpty()) "." else Path.dirname(argv[0]);
+  Path.join(selfDir, "filin")
+}
+
+@test
+fun testCliEndToEndPersistentCacheStaleCleanupAndFallback(): void {
+  tmpDir = `/tmp/filin-cli-e2e-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  filinBin = filinBinaryPath();
+  T.expectTrue(FileSystem.exists(filinBin));
+
+  // 1. Real `clang++ -O2 -fuse-ld=<filin>` (default PIE + C++ exceptions + TLS)
+  //    with persistent `<out>.filin.db` across two separate CLI processes!
+  FileSystem.writeTextFile(
+    `${tmpDir}/calc.cpp`,
+    "int calc_val(int x) { return x * 3 + 1; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/extra.cpp`,
+    "int extra_val(int x) { return x + 100; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.cpp`,
+    "#include <iostream>\n" +
+      "#include <stdexcept>\n" +
+      "#include <vector>\n" +
+      "extern int calc_val(int);\n" +
+      "thread_local int tls_acc = 5;\n" +
+      "int main() {\n" +
+      "  std::vector<int> v{1, 2, 3};\n" +
+      "  int caught = 0;\n" +
+      "  try { throw std::runtime_error(\"ok\"); } catch (const std::exception&) { caught = 10; }\n" +
+      "  std::cout << (calc_val(4) + tls_acc + caught + (int)v.size()) << std::endl;\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang++",
+      "-O2",
+      "-c",
+      `${tmpDir}/calc.cpp`,
+      "-o",
+      `${tmpDir}/calc.o`,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "clang++",
+      "-O2",
+      "-c",
+      `${tmpDir}/extra.cpp`,
+      "-o",
+      `${tmpDir}/extra.o`,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "clang++",
+      "-O2",
+      "-c",
+      `${tmpDir}/main.cpp`,
+      "-o",
+      `${tmpDir}/main.o`,
+    ],
+  );
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${tmpDir}/libextra.a`, `${tmpDir}/extra.o`],
+  );
+
+  appPath = `${tmpDir}/cpp_app`;
+  (_, err1) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      "FILIN_VERBOSE=1",
+      "clang++",
+      `-fuse-ld=${filinBin}`,
+      "-o",
+      appPath,
+      `${tmpDir}/main.o`,
+      `${tmpDir}/calc.o`,
+      `${tmpDir}/libextra.a`,
+    ],
+  );
+  T.expectTrue(err1.contains("incremental=false"));
+  T.expectTrue(FileSystem.exists(`${appPath}.filin.db`));
+  // 4*3+1 + 5 + 10 + 3 = 31
+  T.expectEq("31", runCmd(Array[appPath]));
+
+  // Edit `calc.cpp` and re-link via a brand-new `clang++ -fuse-ld=filin` process:
+  // must reopen `<out>.filin.db` and hit `incremental=true`!
+  FileSystem.writeTextFile(
+    `${tmpDir}/calc.cpp`,
+    "int calc_val(int x) { return x * 5 + 2; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang++",
+      "-O2",
+      "-c",
+      `${tmpDir}/calc.cpp`,
+      "-o",
+      `${tmpDir}/calc.o`,
+    ],
+  );
+  (_, err2) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      "FILIN_VERBOSE=1",
+      "clang++",
+      `-fuse-ld=${filinBin}`,
+      "-o",
+      appPath,
+      `${tmpDir}/main.o`,
+      `${tmpDir}/calc.o`,
+      `${tmpDir}/libextra.a`,
+    ],
+  );
+  T.expectTrue(err2.contains("incremental=true"));
+  // 4*5+2 + 5 + 10 + 3 = 40
+  T.expectEq("40", runCmd(Array[appPath]));
+
+  // 2. Drop `libextra.a` from the CLI command line to exercise stale archive
+  //    removal in `syncElfInputs` (`removeArchiveMember`).
+  _ = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      "clang++",
+      `-fuse-ld=${filinBin}`,
+      "-o",
+      appPath,
+      `${tmpDir}/main.o`,
+      `${tmpDir}/calc.o`,
+    ],
+  );
+  T.expectEq("40", runCmd(Array[appPath]));
+
+  // 3. Persistent CLI cache on Wasm32 (`incremental=false` -> edit -> `incremental=true`).
+  FileSystem.writeTextFile(
+    `${tmpDir}/wa.c`,
+    "extern int wb(int); int entry(int x) { return wb(x) + 1; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/wb.c`,
+    "int wb(int x) { return x * 2; }\n",
+  );
+  for (nm in Array["wa", "wb"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  wasmPath = `${tmpDir}/cli.wasm`;
+  (_, wErr1) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      "FILIN_VERBOSE=1",
+      filinBin,
+      "--export=entry",
+      "-o",
+      wasmPath,
+      `${tmpDir}/wa.o`,
+      `${tmpDir}/wb.o`,
+    ],
+  );
+  T.expectTrue(wErr1.contains("format=wasm32, incremental=false"));
+  wasmBytes1 = Filin.readFileBytes(wasmPath);
+  T.expectTrue(wasmBytes1.size() > 8);
+  T.expectEq(0x00, wasmBytes1[0].toInt());
+  T.expectEq(0x61, wasmBytes1[1].toInt());
+  T.expectEq(0x73, wasmBytes1[2].toInt());
+  T.expectEq(0x6D, wasmBytes1[3].toInt());
+  if (hasNodeExecutable()) {
+    T.expectEq(
+      "21",
+      runCmd(
+        Array[
+          "node",
+          "-e",
+          `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${wasmPath}')),{});console.log(i.exports.entry(10));`,
+        ],
+      ),
+    )
+  };
+  FileSystem.writeTextFile(
+    `${tmpDir}/wb.c`,
+    "int wb(int x) { return x * 6 + 3; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/wb.c`,
+      "-o",
+      `${tmpDir}/wb.o`,
+    ],
+  );
+  (_, wErr2) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      "FILIN_VERBOSE=1",
+      filinBin,
+      "--export=entry",
+      "-o",
+      wasmPath,
+      `${tmpDir}/wa.o`,
+      `${tmpDir}/wb.o`,
+    ],
+  );
+  T.expectTrue(wErr2.contains("format=wasm32, incremental=true"));
+  if (hasNodeExecutable()) {
+    T.expectEq(
+      "64",
+      runCmd(
+        Array[
+          "node",
+          "-e",
+          `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${wasmPath}')),{});console.log(i.exports.entry(10));`,
+        ],
+      ),
+    )
+  };
+
+  // 3b. Corrupted `<out>.filin.db` recovers automatically via `--init`!
+  FileSystem.writeTextFile(`${appPath}.filin.db`, "corrupted-short-db");
+  (_, recErr) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      "FILIN_VERBOSE=1",
+      "clang++",
+      `-fuse-ld=${filinBin}`,
+      "-o",
+      appPath,
+      `${tmpDir}/main.o`,
+      `${tmpDir}/calc.o`,
+    ],
+  );
+  T.expectTrue(recErr.contains("incremental=false"));
+  T.expectEq("40", runCmd(Array[appPath]));
+
+  // 4. Transparent fallback to `ld.lld` for `-r` (relocatable) and LLVM bitcode (`-flto`).
+  FileSystem.writeTextFile(
+    `${tmpDir}/lto.c`,
+    "#include <stdio.h>\nint main(void) { printf(\"LTO_OK\\n\"); return 0; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-O2",
+      "-flto",
+      "-c",
+      `${tmpDir}/lto.c`,
+      "-o",
+      `${tmpDir}/lto.o`,
+    ],
+  );
+  ltoBin = `${tmpDir}/lto_app`;
+  (_, ltoErr) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_VERBOSE=1",
+      "clang",
+      `-fuse-ld=${filinBin}`,
+      "-flto",
+      "-o",
+      ltoBin,
+      `${tmpDir}/lto.o`,
+    ],
+  );
+  T.expectTrue(ltoErr.contains("delegating to"));
+  T.expectEq("LTO_OK", runCmd(Array[ltoBin]));
+
+  relocOut = `${tmpDir}/combined.o`;
+  (_, relErr) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_VERBOSE=1",
+      filinBin,
+      "-r",
+      "-o",
+      relocOut,
+      `${tmpDir}/calc.o`,
+      `${tmpDir}/extra.o`,
+    ],
+  );
+  T.expectTrue(relErr.contains("delegating to"));
+  T.expectTrue(FileSystem.exists(relocOut));
+
+  // 5. CLI Mach-O `-dylib` + `-install_name` + `-syslibroot` `.tbd` resolution!
+  _ = runCmd(Array["mkdir", "-p", `${tmpDir}/sdk/usr/lib`]);
+  FileSystem.writeTextFile(
+    `${tmpDir}/sdk/usr/lib/libSystem.tbd`,
+    "--- !tapi-tbd\n" +
+      "tbd-version:     4\n" +
+      "targets:         [ arm64-macos ]\n" +
+      "install-name:    '/usr/lib/libSystem.B.dylib'\n" +
+      "exports:\n" +
+      "  - targets:         [ arm64-macos ]\n" +
+      "    symbols:         [ _printf, _puts ]\n" +
+      "...\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/mylib.c`,
+    "extern int printf(const char*, ...);\nint cli_dylib_fn(int x) { printf(\"x\\n\"); return x + 7; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=arm64-apple-macos14",
+      "-O2",
+      "-c",
+      `${tmpDir}/mylib.c`,
+      "-o",
+      `${tmpDir}/mylib.o`,
+    ],
+  );
+  dylibPath = `${tmpDir}/libcli_demo.dylib`;
+  (_, dyErr) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      "FILIN_VERBOSE=1",
+      filinBin,
+      "--no-cache",
+      "-dylib",
+      "-install_name",
+      "@rpath/libcli_demo.dylib",
+      "-syslibroot",
+      `${tmpDir}/sdk`,
+      "-o",
+      dylibPath,
+      `${tmpDir}/mylib.o`,
+      "-lSystem",
+    ],
+  );
+  T.expectTrue(dyErr.contains("format=macho"));
+  T.expectTrue(
+    runCmd(
+      Array["llvm-objdump-20", "--macho", "--dylib-id", dylibPath],
+    ).contains("@rpath/libcli_demo.dylib"),
+  );
+  T.expectTrue(
+    runCmd(
+      Array["llvm-objdump-20", "--macho", "--exports-trie", dylibPath],
+    ).contains("_cli_dylib_fn"),
+  );
+  T.expectTrue(
+    runCmd(
+      Array["llvm-objdump-20", "--macho", "--chained-fixups", dylibPath],
+    ).contains("lib_ordinal = 1 (libSystem)"),
+  );
+
+  // 6. ELF `--export-dynamic` (-E) delegates cleanly to fallback linker.
+  expDynOut = `${tmpDir}/expdyn_app`;
+  (_, edErr) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_VERBOSE=1",
+      "clang++",
+      `-fuse-ld=${filinBin}`,
+      "-Wl,--export-dynamic",
+      "-o",
+      expDynOut,
+      `${tmpDir}/main.o`,
+      `${tmpDir}/calc.o`,
+    ],
+  );
+  T.expectTrue(edErr.contains("delegating to"));
+  T.expectEq("40", runCmd(Array[expDynOut]));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+module end;

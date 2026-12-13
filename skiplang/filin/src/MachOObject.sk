@@ -1,0 +1,1231 @@
+/*****************************************************************************/
+/* Mach-O 64-bit relocatable object (`.o`) parser (arm64 & x86_64 macOS).    */
+/*****************************************************************************/
+
+module Filin;
+
+// Mach-O 64-bit magic & CPU types
+const kMH_MAGIC_64: Int = 0xFEEDFACF;
+const kFAT_MAGIC: Int = 0xCAFEBABE;
+const kFAT_CIGAM: Int = 0xBEBAFECA;
+const kCPU_TYPE_X86_64: Int = 0x01000007;
+const kCPU_TYPE_ARM64: Int = 0x0100000C;
+
+// Mach-O file types & flags
+const kMH_OBJECT: Int = 0x1;
+const kMH_EXECUTE: Int = 0x2;
+const kMH_DYLIB: Int = 0x6;
+const kMH_NOUNDEFS: Int = 0x1;
+const kMH_DYLDLINK: Int = 0x4;
+const kMH_TWOLEVEL: Int = 0x80;
+const kMH_WEAK_DEFINES: Int = 0x8000;
+const kMH_BINDS_TO_WEAK: Int = 0x10000;
+const kMH_PIE: Int = 0x200000;
+const kMH_HAS_TLV_DESCRIPTORS: Int = 0x00800000;
+
+// Mach-O load commands
+const kLC_SYMTAB: Int = 0x2;
+const kLC_DYSYMTAB: Int = 0xB;
+const kLC_LOAD_DYLIB: Int = 0xC;
+const kLC_ID_DYLIB: Int = 0xD;
+const kLC_LOAD_DYLINKER: Int = 0xE;
+const kLC_SEGMENT_64: Int = 0x19;
+const kLC_UUID: Int = 0x1B;
+const kLC_CODE_SIGNATURE: Int = 0x1D;
+const kLC_BUILD_VERSION: Int = 0x32;
+const kLC_MAIN: Int = 0x80000028;
+const kLC_DYLD_EXPORTS_TRIE: Int = 0x80000033;
+const kLC_DYLD_CHAINED_FIXUPS: Int = 0x80000034;
+
+// Section types & attributes
+const kS_REGULAR: Int = 0x0;
+const kS_ZEROFILL: Int = 0x1;
+const kS_CSTRING_LITERALS: Int = 0x2;
+const kS_MOD_INIT_FUNC_POINTERS: Int = 0x9;
+const kS_GB_ZEROFILL: Int = 0xC;
+const kS_THREAD_LOCAL_REGULAR: Int = 0x11;
+const kS_THREAD_LOCAL_ZEROFILL: Int = 0x12;
+const kS_THREAD_LOCAL_VARIABLES: Int = 0x13;
+const kS_THREAD_LOCAL_VARIABLE_POINTERS: Int = 0x14;
+const kS_ATTR_PURE_INSTRUCTIONS: Int = 0x80000000;
+const kS_ATTR_NO_DEAD_STRIP: Int = 0x10000000;
+const kS_ATTR_SOME_INSTRUCTIONS: Int = 0x00000400;
+const kS_ATTR_DEBUG: Int = 0x02000000;
+
+// Export trie symbol flags (`LC_DYLD_EXPORTS_TRIE`)
+const kEXPORT_SYMBOL_FLAGS_KIND_REGULAR: Int = 0x00;
+const kEXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL: Int = 0x01;
+const kEXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE: Int = 0x02;
+const kEXPORT_SYMBOL_FLAGS_WEAK_DEFINITION: Int = 0x04;
+
+// Symbol flags (`nlist_64`)
+const kN_STAB: Int = 0xE0;
+const kN_PEXT: Int = 0x10;
+const kN_TYPE: Int = 0x0E;
+const kN_EXT: Int = 0x01;
+const kN_UNDF: Int = 0x00;
+const kN_ABS: Int = 0x02;
+const kN_SECT: Int = 0x0E;
+const kN_WEAK_REF: Int = 0x0040;
+const kN_WEAK_DEF: Int = 0x0080;
+
+// ARM64 Mach-O relocation types
+const kARM64_RELOC_UNSIGNED: Int = 0;
+const kARM64_RELOC_SUBTRACTOR: Int = 1;
+const kARM64_RELOC_BRANCH26: Int = 2;
+const kARM64_RELOC_PAGE21: Int = 3;
+const kARM64_RELOC_PAGEOFF12: Int = 4;
+const kARM64_RELOC_GOT_LOAD_PAGE21: Int = 5;
+const kARM64_RELOC_GOT_LOAD_PAGEOFF12: Int = 6;
+const kARM64_RELOC_POINTER_TO_GOT: Int = 7;
+const kARM64_RELOC_TLVP_LOAD_PAGE21: Int = 8;
+const kARM64_RELOC_TLVP_LOAD_PAGEOFF12: Int = 9;
+const kARM64_RELOC_ADDEND: Int = 10;
+
+// x86_64 Mach-O relocation types
+const kX86_64_RELOC_UNSIGNED: Int = 0;
+const kX86_64_RELOC_SIGNED: Int = 1;
+const kX86_64_RELOC_BRANCH: Int = 2;
+const kX86_64_RELOC_GOT_LOAD: Int = 3;
+const kX86_64_RELOC_GOT: Int = 4;
+const kX86_64_RELOC_SUBTRACTOR: Int = 5;
+const kX86_64_RELOC_SIGNED_1: Int = 6;
+const kX86_64_RELOC_SIGNED_2: Int = 7;
+const kX86_64_RELOC_SIGNED_4: Int = 8;
+const kX86_64_RELOC_TLV: Int = 9;
+
+private fun formatMachOHexU32(v: Int): String {
+  digits = "0123456789abcdef".chars();
+  u = v.and(0xFFFFFFFF);
+  if (u == 0) return "0x0";
+  rev = mutable Vector<Char>[];
+  while (u != 0) {
+    rev.push(digits[u.and(0xF)]);
+    !u = u.ushr(4)
+  };
+  out = mutable Vector<Char>['0', 'x'];
+  i = rev.size() - 1;
+  while (i >= 0) {
+    out.push(rev[i]);
+    !i = i - 1
+  };
+  String::fromChars(out.toArray())
+}
+
+class MachOSection(
+  index: Int, // 0-based index (Mach-O `n_sect` is 1-based = index + 1)
+  sectname: String,
+  segname: String,
+  addr: Int, // address in `.o`-local address space
+  size: Int,
+  fileOffset: Int, // byte offset in raw `.o` bytes (0 for S_ZEROFILL)
+  align: Int, // byte alignment (1 << alignLog2)
+  relOff: Int, // byte offset of relocation_info array in raw `.o`
+  nReloc: Int, // number of 8-byte relocation_info entries
+  flags: Int,
+) {
+  fun secType(): Int {
+    this.flags.and(0xFF)
+  }
+
+  fun isCompactUnwind(): Bool {
+    this.sectname == "__compact_unwind"
+  }
+
+  fun isDebug(): Bool {
+    this.flags.and(kS_ATTR_DEBUG) != 0 ||
+      this.segname == "__LD" ||
+      this.segname == "__DWARF" ||
+      this.sectname == "__compact_unwind"
+  }
+
+  fun isZeroFill(): Bool {
+    t = this.secType();
+    t == kS_ZEROFILL || t == kS_GB_ZEROFILL || t == kS_THREAD_LOCAL_ZEROFILL
+  }
+
+  fun isNoDeadStrip(): Bool {
+    this.flags.and(kS_ATTR_NO_DEAD_STRIP) != 0
+  }
+
+  fun isThreadLocalRegular(): Bool {
+    this.secType() == kS_THREAD_LOCAL_REGULAR
+  }
+
+  fun isThreadLocalZerofill(): Bool {
+    this.secType() == kS_THREAD_LOCAL_ZEROFILL
+  }
+
+  fun isThreadLocalVars(): Bool {
+    this.secType() == kS_THREAD_LOCAL_VARIABLES
+  }
+
+  fun isThreadLocalTemplate(): Bool {
+    t = this.secType();
+    t == kS_THREAD_LOCAL_REGULAR || t == kS_THREAD_LOCAL_ZEROFILL
+  }
+
+  fun isModInitFunc(): Bool {
+    this.secType() == kS_MOD_INIT_FUNC_POINTERS
+  }
+
+  fun isEhFrame(): Bool {
+    this.sectname == "__eh_frame"
+  }
+
+  fun isGccExceptTab(): Bool {
+    this.sectname == "__gcc_except_tab"
+  }
+
+  fun isExec(): Bool {
+    this.flags.and(kS_ATTR_PURE_INSTRUCTIONS) != 0 ||
+      this.flags.and(kS_ATTR_SOME_INSTRUCTIONS) != 0 ||
+      this.sectname == "__text"
+  }
+
+  fun isWritable(): Bool {
+    this.segname == "__DATA" ||
+      this.segname == "__DATA_CONST" ||
+      this.segname == "__DATA_DIRTY"
+  }
+
+  fun isKnownSegment(): Bool {
+    this.segname == "__TEXT" || this.isWritable()
+  }
+
+  fun isAlloc(): Bool {
+    !this.isDebug() && this.size > 0
+  }
+}
+
+class MachOSym(
+  name: String,
+  nType: Int,
+  nSect: Int, // 1-based section index (0 = NO_SECT)
+  nDesc: Int,
+  nValue: Int, // address in `.o`-local address space
+) {
+  fun isStab(): Bool {
+    this.nType.and(kN_STAB) != 0
+  }
+
+  fun symKind(): Int {
+    this.nType.and(kN_TYPE)
+  }
+
+  fun isExternal(): Bool {
+    this.nType.and(kN_EXT) != 0
+  }
+
+  fun isPrivateExtern(): Bool {
+    this.nType.and(kN_PEXT) != 0
+  }
+
+  fun isUndefined(): Bool {
+    !this.isStab() && this.symKind() == kN_UNDF && this.nValue == 0
+  }
+
+  fun isCommon(): Bool {
+    !this.isStab() && this.symKind() == kN_UNDF && this.nValue > 0
+  }
+
+  fun commonAlign(): Int {
+    1.shl(this.nDesc.ushr(8).and(0xF))
+  }
+
+  fun isAbs(): Bool {
+    !this.isStab() && this.symKind() == kN_ABS
+  }
+
+  fun isSectDef(): Bool {
+    !this.isStab() && this.symKind() == kN_SECT && this.nSect > 0
+  }
+
+  fun isWeakDef(): Bool {
+    this.nDesc.and(kN_WEAK_DEF) != 0
+  }
+
+  fun isWeakRef(): Bool {
+    this.nDesc.and(kN_WEAK_REF) != 0
+  }
+}
+
+class MachOObject(
+  id: String,
+  cpuType: Int,
+  cpuSubType: Int,
+  sections: Array<MachOSection>,
+  symbols: Array<MachOSym>,
+)
+
+fun isMachO64Magic(bytes: readonly Array<UInt8>): Bool {
+  bytes.size() >= 4 &&
+    bytes[0].toInt() == 0xCF &&
+    bytes[1].toInt() == 0xFA &&
+    bytes[2].toInt() == 0xED &&
+    bytes[3].toInt() == 0xFE
+}
+
+private fun readBufU32BEMachO(bytes: readonly Array<UInt8>, offset: Int): Int {
+  bytes[offset]
+    .toInt()
+    .shl(24)
+    .or(bytes[offset + 1].toInt().shl(16))
+    .or(bytes[offset + 2].toInt().shl(8))
+    .or(bytes[offset + 3].toInt())
+}
+
+private fun readFixed16Str(bytes: Array<UInt8>, offset: Int): String {
+  end = offset;
+  limit = min(bytes.size(), offset + 16);
+  while (end < limit && bytes[end].toInt() != 0) !end = end + 1;
+  if (end == offset) return "";
+  String::fromUtf8(bytes.slice(offset, end))
+}
+
+private fun readMachOCStr(
+  bytes: Array<UInt8>,
+  strOff: Int,
+  strEnd: Int,
+  idx: Int,
+): String {
+  pos = strOff + idx;
+  if (idx < 0 || pos >= strEnd) return "";
+  end = pos;
+  while (end < strEnd && bytes[end].toInt() != 0) !end = end + 1;
+  if (end == pos) return "";
+  String::fromUtf8(bytes.slice(pos, end))
+}
+
+// Parse a Mach-O 64-bit relocatable object file (`.o`) with zero data copies
+// and strict bounds validation on headers, load commands, sections, symtab,
+// string table, and relocation tables.
+fun parseMachOObject(id: String, bytes: Array<UInt8>): MachOObject {
+  fileSize = bytes.size();
+  if (fileSize < 32 || !isMachO64Magic(bytes)) {
+    linkError(`object '${id}' is not a 64-bit little-endian Mach-O file`)
+  };
+  cpuType = readBufU32LE(bytes, 4);
+  cpuSubType = readBufU32LE(bytes, 8);
+  fileType = readBufU32LE(bytes, 12);
+  if (fileType != kMH_OBJECT) {
+    linkError(`Mach-O object '${id}' is not relocatable (filetype=${fileType})`)
+  };
+  if (cpuType != kCPU_TYPE_ARM64 && cpuType != kCPU_TYPE_X86_64) {
+    linkError(
+      `unsupported Mach-O CPU type ${formatMachOHexU32(cpuType)} in '${id}'`,
+    )
+  };
+  nCmds = readBufU32LE(bytes, 16);
+  sizeOfCmds = readBufU32LE(bytes, 20);
+  if (sizeOfCmds < 0 || sizeOfCmds > fileSize - 32) {
+    linkError(`load commands out of bounds in Mach-O '${id}'`)
+  };
+  cmdLimit = 32 + sizeOfCmds;
+
+  sections = mutable Vector<MachOSection>[];
+  symbols = Array<MachOSym>[];
+
+  cmdPos = 32;
+  for (_ in Range(0, nCmds)) {
+    if (cmdPos + 8 > cmdLimit) {
+      linkError(`truncated load command in Mach-O '${id}'`)
+    };
+    cmd = readBufU32LE(bytes, cmdPos);
+    cmdSize = readBufU32LE(bytes, cmdPos + 4);
+    if (cmdSize < 8 || cmdSize > cmdLimit - cmdPos) {
+      linkError(`invalid load command size ${cmdSize} in Mach-O '${id}'`)
+    };
+    if (cmd == kLC_SEGMENT_64) {
+      if (cmdSize < 72) {
+        linkError(`truncated LC_SEGMENT_64 command in Mach-O '${id}'`)
+      };
+      nSects = readBufU32LE(bytes, cmdPos + 64);
+      if (nSects < 0 || nSects > (cmdSize - 72) / 80) {
+        linkError(`section table out of bounds in Mach-O '${id}'`)
+      };
+      secPos = cmdPos + 72;
+      for (_ in Range(0, nSects)) {
+        sectname = readFixed16Str(bytes, secPos);
+        segname = readFixed16Str(bytes, secPos + 16);
+        addr = readBufU64LE(bytes, secPos + 32);
+        size = readBufU64LE(bytes, secPos + 40);
+        fOff = readBufU32LE(bytes, secPos + 48);
+        alignLog2 = readBufU32LE(bytes, secPos + 52);
+        relOff = readBufU32LE(bytes, secPos + 56);
+        nReloc = readBufU32LE(bytes, secPos + 60);
+        flags = readBufU32LE(bytes, secPos + 64);
+        if (size < 0) {
+          linkError(
+            `negative section size in '${segname},${sectname}' of Mach-O '${id}'`,
+          )
+        };
+        if (alignLog2 > 28) {
+          linkError(
+            `invalid section alignment 2^${alignLog2} in '${segname},${sectname}' of Mach-O '${id}'`,
+          )
+        };
+        secIdx = sections.size();
+        sec = MachOSection(
+          secIdx,
+          sectname,
+          segname,
+          addr,
+          size,
+          fOff,
+          1.shl(alignLog2),
+          relOff,
+          nReloc,
+          flags,
+        );
+        if (!sec.isZeroFill() && size > 0) {
+          if (fOff < 0 || fOff > fileSize || size > fileSize - fOff) {
+            linkError(
+              `section '${segname},${sectname}' data out of bounds in Mach-O '${id}'`,
+            )
+          }
+        };
+        if (nReloc > 0) {
+          if (
+            relOff < 0 ||
+            relOff > fileSize ||
+            nReloc > (fileSize - relOff) / 8
+          ) {
+            linkError(
+              `relocation table out of bounds for '${segname},${sectname}' in Mach-O '${id}'`,
+            )
+          }
+        };
+        sections.push(sec);
+        !secPos = secPos + 80
+      }
+    } else if (cmd == kLC_SYMTAB) {
+      if (cmdSize < 24) {
+        linkError(`truncated LC_SYMTAB command in Mach-O '${id}'`)
+      };
+      symOff = readBufU32LE(bytes, cmdPos + 8);
+      nSyms = readBufU32LE(bytes, cmdPos + 12);
+      strOff = readBufU32LE(bytes, cmdPos + 16);
+      strSize = readBufU32LE(bytes, cmdPos + 20);
+      if (
+        nSyms > 0 &&
+        (symOff < 0 || symOff > fileSize || nSyms > (fileSize - symOff) / 16)
+      ) {
+        linkError(`symbol table out of bounds in Mach-O '${id}'`)
+      };
+      if (
+        strSize > 0 &&
+        (strOff < 0 || strOff > fileSize || strSize > fileSize - strOff)
+      ) {
+        linkError(`string table out of bounds in Mach-O '${id}'`)
+      };
+      strEnd = strOff + strSize;
+      !symbols = Array::fillBy(nSyms, k -> {
+        p = symOff + k * 16;
+        nStrx = readBufU32LE(bytes, p);
+        if (nStrx > 0 && nStrx >= strSize) {
+          linkError(
+            `symbol string offset ${nStrx} out of bounds in Mach-O '${id}'`,
+          )
+        };
+        nType = bytes[p + 4].toInt();
+        nSect = bytes[p + 5].toInt();
+        nDesc = readBufU16LE(bytes, p + 6);
+        nValue = readBufU64LE(bytes, p + 8);
+        MachOSym(
+          readMachOCStr(bytes, strOff, strEnd, nStrx),
+          nType,
+          nSect,
+          nDesc,
+          nValue,
+        )
+      })
+    };
+    !cmdPos = cmdPos + cmdSize
+  };
+
+  secArr = sections.toArray();
+  nSections = secArr.size();
+  nSymbols = symbols.size();
+
+  // Validate symbol section references.
+  for (sym in symbols) {
+    if (!sym.isStab() && sym.symKind() == kN_SECT) {
+      if (sym.nSect < 1 || sym.nSect > nSections) {
+        linkError(
+          `symbol '${sym.name}' references invalid section ${
+            sym.nSect
+          } in Mach-O '${id}'`,
+        )
+      }
+    }
+  };
+
+  // Validate relocation targets and offsets across all non-debug / compact-unwind sections.
+  for (sec in secArr) {
+    if (sec.nReloc == 0) continue;
+    if (sec.isDebug() && !sec.isCompactUnwind()) continue;
+    for (k in Range(0, sec.nReloc)) {
+      pos = sec.relOff + k * 8;
+      rAddr = readBufU32LE(bytes, pos);
+      rInfo = readBufU32LE(bytes, pos + 4);
+      rSymNum = rInfo.and(0x00FFFFFF);
+      rLength = rInfo.ushr(25).and(3);
+      rExtern = rInfo.ushr(27).and(1);
+      rType = rInfo.ushr(28).and(0xF);
+      // Mach-O 64 does not support scattered relocations (bit 31 of r_address).
+      if (rAddr.and(0x80000000) != 0) {
+        linkError(
+          `unsupported scattered relocation in '${sec.segname},${
+            sec.sectname
+          }' of Mach-O '${id}'`,
+        )
+      };
+      if (cpuType == kCPU_TYPE_ARM64 && rType == kARM64_RELOC_ADDEND) {
+        if (rAddr >= sec.size) {
+          linkError(
+            `relocation offset ${rAddr} out of bounds in '${sec.segname},${
+              sec.sectname
+            }' of Mach-O '${id}'`,
+          )
+        };
+        continue
+      };
+      // Validate `r_length` per Mach-O relocation type (reject 1/2-byte lengths on 32/64-bit relocs).
+      validLen = if (rLength < 2 || rLength > 3) {
+        false
+      } else if (cpuType == kCPU_TYPE_ARM64) {
+        if (
+          rType == kARM64_RELOC_UNSIGNED ||
+          rType == kARM64_RELOC_SUBTRACTOR ||
+          rType == kARM64_RELOC_POINTER_TO_GOT
+        ) {
+          rLength == 2 || rLength == 3
+        } else {
+          rLength == 2
+        }
+      } else {
+        if (
+          rType == kX86_64_RELOC_UNSIGNED ||
+          rType == kX86_64_RELOC_SUBTRACTOR
+        ) {
+          rLength == 2 || rLength == 3
+        } else {
+          rLength == 2
+        }
+      };
+      if (!validLen) {
+        linkError(
+          `invalid relocation length ${rLength} for type ${rType} in '${
+            sec.segname
+          },${sec.sectname}' of Mach-O '${id}'`,
+        )
+      };
+      byteLen = 1.shl(rLength);
+      if (rAddr > sec.size || byteLen > sec.size - rAddr) {
+        linkError(
+          `relocation offset ${rAddr} (len=${byteLen}) out of bounds in '${
+            sec.segname
+          },${sec.sectname}' of Mach-O '${id}'`,
+        )
+      };
+      if (rExtern == 1) {
+        if (rSymNum >= nSymbols) {
+          linkError(
+            `relocation symbol index ${rSymNum} out of bounds in '${
+              sec.segname
+            },${sec.sectname}' of Mach-O '${id}'`,
+          )
+        }
+      } else {
+        // rSymNum == 0 is R_ABS (absolute, no section); 1..nSections are 1-based sections.
+        if (rSymNum > nSections) {
+          linkError(
+            `local relocation section index ${rSymNum} out of bounds in '${
+              sec.segname
+            },${sec.sectname}' of Mach-O '${id}'`,
+          )
+        }
+      }
+    }
+  };
+
+  MachOObject(id, cpuType, cpuSubType, secArr, symbols)
+}
+
+private fun readDylibInstallNameFromSlice(
+  bytes: Array<UInt8>,
+  base: Int,
+  sliceEnd: Int,
+): ?String {
+  if (base < 0 || base + 32 > sliceEnd) return None();
+  if (
+    bytes[base].toInt() != 0xCF ||
+    bytes[base + 1].toInt() != 0xFA ||
+    bytes[base + 2].toInt() != 0xED ||
+    bytes[base + 3].toInt() != 0xFE
+  ) {
+    return None()
+  };
+  nCmds = readBufU32LE(bytes, base + 16);
+  sizeOfCmds = readBufU32LE(bytes, base + 20);
+  if (sizeOfCmds < 0 || sizeOfCmds > sliceEnd - (base + 32)) return None();
+  cmdLimit = base + 32 + sizeOfCmds;
+  cmdPos = base + 32;
+  for (_ in Range(0, nCmds)) {
+    if (cmdPos + 8 > cmdLimit) break void;
+    cmd = readBufU32LE(bytes, cmdPos);
+    cmdSize = readBufU32LE(bytes, cmdPos + 4);
+    if (cmdSize < 8 || cmdSize > cmdLimit - cmdPos) break void;
+    if (cmd == kLC_ID_DYLIB && cmdSize >= 24) {
+      nameOff = readBufU32LE(bytes, cmdPos + 8);
+      if (nameOff >= 24 && nameOff < cmdSize) {
+        start = cmdPos + nameOff;
+        end = start;
+        limit = cmdPos + cmdSize;
+        while (end < limit && bytes[end].toInt() != 0) !end = end + 1;
+        if (end > start) {
+          return Some(String::fromUtf8(bytes.slice(start, end)))
+        }
+      }
+    };
+    !cmdPos = cmdPos + cmdSize
+  };
+  None()
+}
+
+// Read the `LC_ID_DYLIB` install name from a Mach-O 64-bit (or universal fat) `.dylib`.
+fun readMachODylibInstallName(path: String): ?String {
+  if (!FileSystem.exists(path) || FileSystem.isDirectory(path)) return None();
+  bytesOpt = try {
+    Some(readFileBytes(path))
+  } catch {
+  | _ -> None()
+  };
+  bytes = bytesOpt match {
+  | Some(b) -> b
+  | None() -> return None()
+  };
+  if (bytes.size() < 32) return None();
+  if (isMachO64Magic(bytes)) {
+    return readDylibInstallNameFromSlice(bytes, 0, bytes.size())
+  };
+  // Universal / fat Mach-O (`0xCAFEBABE` big-endian)
+  beMagic = readBufU32BEMachO(bytes, 0);
+  if (beMagic == kFAT_MAGIC && bytes.size() >= 8) {
+    nArch = readBufU32BEMachO(bytes, 4);
+    if (nArch > 0 && nArch <= (bytes.size() - 8) / 20) {
+      for (i in Range(0, nArch)) {
+        aOff = 8 + i * 20;
+        sliceOff = readBufU32BEMachO(bytes, aOff + 8);
+        sliceSz = readBufU32BEMachO(bytes, aOff + 12);
+        if (
+          sliceOff >= 0 &&
+          sliceSz >= 32 &&
+          sliceOff <= bytes.size() - sliceSz
+        ) {
+          readDylibInstallNameFromSlice(
+            bytes,
+            sliceOff,
+            sliceOff + sliceSz,
+          ) match {
+          | Some(name) -> return Some(name)
+          | None() -> void
+          }
+        }
+      }
+    }
+  };
+  None()
+}
+
+// Parsed Apple SDK `.tbd` (Text-Based Stub, TBD v3/v4 YAML) metadata.
+class MachOTbdStub(
+  installName: String,
+  symbols: Array<String>,
+  reexports: Array<String>,
+)
+
+private fun stripYamlQuotes(s: String): String {
+  t = s.trim();
+  if (
+    t.length() >= 2 &&
+    ((t.startsWith("'") && t.endsWith("'")) ||
+      (t.startsWith("\"") && t.endsWith("\"")))
+  ) {
+    chars = t.chars();
+    String::fromChars(chars.slice(1, chars.size() - 1).toArray())
+  } else {
+    t
+  }
+}
+
+// Strip trailing `# ...` YAML comment outside single or double quotes.
+private fun stripYamlComment(s: String): String {
+  chars = s.chars();
+  n = chars.size();
+  quote: ?Char = None();
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    quote match {
+    | Some(q) ->
+      if (q == '"' && c == '\\' && i + 1 < n) {
+        !i = i + 2;
+        continue
+      };
+      if (c == q) !quote = None()
+    | None() ->
+      if (c == '\'' || c == '"') {
+        !quote = Some(c)
+      } else if (c == '#') {
+        return String::fromChars(chars.slice(0, i).toArray())
+      }
+    };
+    !i = i + 1
+  };
+  s
+}
+
+private fun countLeadingSpaces(s: String): Int {
+  chars = s.chars();
+  n = chars.size();
+  i = 0;
+  while (i < n && (chars[i] == ' ' || chars[i] == '\t')) !i = i + 1;
+  i
+}
+
+// Check if `s` contains `]` outside quotes (stopping before any `#` comment).
+private fun hasUnquotedCloseBracket(s: String): Bool {
+  chars = s.chars();
+  n = chars.size();
+  quote: ?Char = None();
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    quote match {
+    | Some(q) ->
+      if (q == '"' && c == '\\' && i + 1 < n) {
+        !i = i + 2;
+        continue
+      };
+      if (c == q) !quote = None()
+    | None() ->
+      if (c == '\'' || c == '"') {
+        !quote = Some(c)
+      } else if (c == '#') {
+        return false
+      } else if (c == ']') {
+        return true
+      }
+    };
+    !i = i + 1
+  };
+  false
+}
+
+// Parse items inside a YAML flow sequence `[ ... ]`, stopping strictly at the
+// matching `]` outside quotes (ignoring trailing comments or extra tokens).
+private fun parseYamlInlineListItems(
+  raw: String,
+  out: mutable Vector<String>,
+): void {
+  chars = raw.chars();
+  n = chars.size();
+  cur = mutable Vector<Char>[];
+  quote: ?Char = None();
+  started = false;
+  flush = () -> {
+    tok = stripYamlQuotes(String::fromChars(cur.toArray()));
+    cur.clear();
+    if (!tok.isEmpty()) out.push(tok)
+  };
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    quote match {
+    | Some(q) ->
+      if (q == '"' && c == '\\' && i + 1 < n) {
+        cur.push(chars[i + 1]);
+        !i = i + 2;
+        continue
+      };
+      if (c == q) {
+        !quote = None()
+      } else {
+        cur.push(c)
+      }
+    | None() ->
+      if (!started) {
+        if (c == '[') {
+          !started = true
+        } else if (c == '#') {
+          break void
+        }
+      } else if (c == '\'' || c == '"') {
+        !quote = Some(c)
+      } else if (c == ',') {
+        flush()
+      } else if (c == ']') {
+        flush();
+        return void
+      } else if (c == '#') {
+        break void
+      } else {
+        cur.push(c)
+      }
+    };
+    !i = i + 1
+  };
+  flush()
+}
+
+// Split a YAML mapping line `key: value` at the first unquoted `:` followed by
+// whitespace or end-of-line. Returns `Some((key, rest))` or `None()`.
+private fun splitYamlKeyValue(line: String): ?(String, String) {
+  chars = line.chars();
+  n = chars.size();
+  if (n == 0) return None();
+  quote: ?Char = None();
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    quote match {
+    | Some(q) ->
+      if (q == '"' && c == '\\' && i + 1 < n) {
+        !i = i + 2;
+        continue
+      };
+      if (c == q) !quote = None()
+    | None() ->
+      if (c == '\'' || c == '"') {
+        !quote = Some(c)
+      } else if (
+        c == ':' &&
+        (i + 1 == n || chars[i + 1] == ' ' || chars[i + 1] == '\t')
+      ) {
+        k = stripYamlQuotes(String::fromChars(chars.slice(0, i).toArray()));
+        v = if (i + 1 < n) {
+          String::fromChars(chars.slice(i + 1, n).toArray()).trim()
+        } else {
+          ""
+        };
+        if (k.isEmpty()) return None();
+        return Some((k, v))
+      }
+    };
+    !i = i + 1
+  };
+  None()
+}
+
+private fun tbdTargetMatches(target: String, arch: String): Bool {
+  if (target == arch) return true;
+  if (arch.contains("-")) return false;
+  target.startsWith(`${arch}-`)
+}
+
+private fun tbdTargetsMatch(
+  itemTargets: readonly Vector<String>,
+  docTargets: readonly Vector<String>,
+  targetArch: ?String,
+): Bool {
+  targetArch match {
+  | None() -> true
+  | Some(arch) ->
+    if (!itemTargets.isEmpty()) {
+      for (t in itemTargets) {
+        if (tbdTargetMatches(t, arch)) return true
+      };
+      false
+    } else if (!docTargets.isEmpty()) {
+      for (t in docTargets) {
+        if (tbdTargetMatches(t, arch)) return true
+      };
+      false
+    } else {
+      true
+    }
+  }
+}
+
+private fun isTbdKnownItemKey(k: String): Bool {
+  k == "targets" ||
+    k == "archs" ||
+    k == "symbols" ||
+    k == "weak-symbols" ||
+    k == "weak-def-symbols" ||
+    k == "thread-local-symbols" ||
+    k == "objc-classes" ||
+    k == "objc-eh-types" ||
+    k == "objc-ivars" ||
+    k == "re-exports" ||
+    k == "libraries" ||
+    k == "allowable-clients" ||
+    k == "clients"
+}
+
+// Parse an Apple SDK `.tbd` v3/v4 YAML text stub into its primary
+// `install-name`, exported symbols, and re-exported library install names.
+// Tracks parent YAML sections (`exports:` vs `undefineds:` vs `reexported-libraries:`),
+// filters by `targets:`/`archs:` when `targetArch` is provided, handles inline,
+// multi-line `[...]`, and block `- item` lists, supports `weak-symbols:`,
+// `thread-local-symbols:`, and `objc-classes:`, and filters `$ld$` directives.
+fun parseTbdContent(
+  content: String,
+  targetArch: ?String = None(),
+): MachOTbdStub {
+  installName = "";
+  symbols = mutable Vector<String>[];
+  symSeen = mutable UnorderedSet<String>[];
+  reexports = mutable Vector<String>[];
+  reexpSeen = mutable UnorderedSet<String>[];
+
+  addSymbol = (sym: String) -> {
+    if (sym.isEmpty() || sym.startsWith("$ld$")) return void;
+    if (!symSeen.contains(sym)) {
+      symSeen.insert(sym);
+      symbols.push(sym)
+    }
+  };
+  addReexport = (lib: String) -> {
+    if (lib.isEmpty()) return void;
+    if (!reexpSeen.contains(lib)) {
+      reexpSeen.insert(lib);
+      reexports.push(lib)
+    }
+  };
+
+  // Top-level YAML section: "", "exports", "reexported-libraries", "reexports", "undefineds", "other"
+  topSection = "";
+  docTargets = mutable Vector<String>[];
+
+  // Current item inside `exports:` / `reexported-libraries:` / `reexports:`.
+  inItem = false;
+  itemIndent = -1;
+  itemTargets = mutable Vector<String>[];
+  itemSymbols = mutable Vector<String>[];
+  itemObjcClasses = mutable Vector<String>[];
+  itemObjcEhTypes = mutable Vector<String>[];
+  itemObjcIvars = mutable Vector<String>[];
+  itemReexports = mutable Vector<String>[];
+
+  // Active list capture mode:
+  // 0 = none, 1 = symbols, 2 = reexports, 3 = itemTargets, 4 = objcClasses,
+  // 5 = docTargets, 6 = objcEhTypes, 7 = objcIvars
+  flowMode = 0;
+  flowBuf = mutable Vector<String>[];
+  // Block/pending-flow list mode after a key with empty value (e.g. `symbols:\n  - _foo` or `symbols:\n  [ _foo ]`)
+  pendingKeyMode = 0;
+  pendingKeyIndent = -1;
+
+  routeItems = (mode: Int, items: readonly Vector<String>) -> {
+    if (mode == 1) {
+      for (x in items) itemSymbols.push(x)
+    } else if (mode == 2) {
+      for (x in items) itemReexports.push(x)
+    } else if (mode == 3) {
+      for (x in items) itemTargets.push(x)
+    } else if (mode == 4) {
+      for (x in items) itemObjcClasses.push(x)
+    } else if (mode == 5) {
+      for (x in items) docTargets.push(x)
+    } else if (mode == 6) {
+      for (x in items) itemObjcEhTypes.push(x)
+    } else if (mode == 7) {
+      for (x in items) itemObjcIvars.push(x)
+    }
+  };
+
+  flushFlow = () -> {
+    if (flowMode != 0) {
+      joined = flowBuf.toArray().join(" ");
+      flowBuf.clear();
+      parsed = mutable Vector<String>[];
+      parseYamlInlineListItems(joined, parsed);
+      routeItems(flowMode, parsed);
+      !flowMode = 0
+    }
+  };
+
+  flushItem = () -> {
+    flushFlow();
+    !pendingKeyMode = 0;
+    !pendingKeyIndent = -1;
+    if (inItem) {
+      if (tbdTargetsMatch(itemTargets, docTargets, targetArch)) {
+        if (topSection == "exports") {
+          for (s in itemSymbols) addSymbol(s);
+          for (cls in itemObjcClasses) {
+            if (cls.startsWith("$ld$")) continue;
+            if (cls.startsWith("_OBJC_")) {
+              addSymbol(cls)
+            } else {
+              addSymbol(`_OBJC_CLASS_$_${cls}`);
+              addSymbol(`_OBJC_METACLASS_$_${cls}`)
+            }
+          };
+          for (eh in itemObjcEhTypes) {
+            if (eh.startsWith("$ld$")) continue;
+            if (eh.startsWith("_OBJC_")) {
+              addSymbol(eh)
+            } else {
+              addSymbol(`_OBJC_EHTYPE_$_${eh}`)
+            }
+          };
+          for (ivar in itemObjcIvars) {
+            if (ivar.startsWith("$ld$")) continue;
+            if (ivar.startsWith("_OBJC_")) {
+              addSymbol(ivar)
+            } else {
+              addSymbol(`_OBJC_IVAR_$_${ivar}`)
+            }
+          };
+          for (r in itemReexports) addReexport(r)
+        } else if (
+          topSection == "reexported-libraries" ||
+          topSection == "reexports"
+        ) {
+          for (r in itemReexports) addReexport(r)
+        }
+      };
+      itemTargets.clear();
+      itemSymbols.clear();
+      itemObjcClasses.clear();
+      itemObjcEhTypes.clear();
+      itemObjcIvars.clear();
+      itemReexports.clear();
+      !inItem = false
+    }
+  };
+
+  keyModeForSection = (sec: String, key: String) -> {
+    if (sec == "exports") {
+      if (
+        key == "symbols" ||
+        key == "weak-symbols" ||
+        key == "weak-def-symbols" ||
+        key == "thread-local-symbols"
+      ) {
+        1
+      } else if (key == "re-exports" || key == "libraries") {
+        2
+      } else if (key == "targets" || key == "archs") {
+        3
+      } else if (key == "objc-classes") {
+        4
+      } else if (key == "objc-eh-types") {
+        6
+      } else if (key == "objc-ivars") {
+        7
+      } else {
+        0
+      }
+    } else if (sec == "reexported-libraries" || sec == "reexports") {
+      if (key == "libraries" || key == "re-exports") {
+        2
+      } else if (key == "targets" || key == "archs") {
+        3
+      } else {
+        0
+      }
+    } else {
+      0
+    }
+  };
+
+  startKeyValue = (mode: Int, keyIndent: Int, rest: String) -> {
+    !pendingKeyMode = 0;
+    !pendingKeyIndent = -1;
+    if (mode == 0) return void;
+    if (rest.isEmpty()) {
+      !pendingKeyMode = mode;
+      !pendingKeyIndent = keyIndent
+    } else if (rest.startsWith("[")) {
+      !flowMode = mode;
+      cleaned = stripYamlComment(rest);
+      if (!cleaned.isEmpty()) flowBuf.push(cleaned);
+      if (hasUnquotedCloseBracket(cleaned)) flushFlow()
+    } else {
+      val = stripYamlQuotes(stripYamlComment(rest));
+      if (!val.isEmpty()) {
+        single = mutable Vector<String>[val];
+        routeItems(mode, single)
+      }
+    }
+  };
+
+  lines = content.split("\n");
+  for (rawLine in lines) {
+    trimmed = rawLine.trim();
+    if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+
+    // YAML document boundaries (`---` / `...`)
+    if (trimmed.startsWith("---") || trimmed == "...") {
+      flushItem();
+      !topSection = "";
+      !itemIndent = -1;
+      docTargets.clear();
+      continue
+    };
+
+    // Continue an active multi-line `[ ... ]` flow list
+    if (flowMode != 0) {
+      cleaned = stripYamlComment(trimmed);
+      if (!cleaned.isEmpty()) flowBuf.push(cleaned);
+      if (hasUnquotedCloseBracket(cleaned)) flushFlow();
+      continue
+    };
+
+    indent = countLeadingSpaces(rawLine);
+
+    // Handle a `[ ... ]` flow list starting on the line AFTER `key:`
+    if (pendingKeyMode != 0 && trimmed.startsWith("[")) {
+      mode = pendingKeyMode;
+      !pendingKeyMode = 0;
+      !pendingKeyIndent = -1;
+      !flowMode = mode;
+      cleaned = stripYamlComment(trimmed);
+      if (!cleaned.isEmpty()) flowBuf.push(cleaned);
+      if (hasUnquotedCloseBracket(cleaned)) flushFlow();
+      continue
+    };
+
+    // Handle a top-level (indent == 0) mapping key
+    if (indent == 0 && !trimmed.startsWith("-")) {
+      flushItem();
+      splitYamlKeyValue(trimmed) match {
+      | Some((k, rest)) ->
+        if (k == "install-name") {
+          !topSection = "";
+          if (installName.isEmpty()) {
+            val = stripYamlQuotes(stripYamlComment(rest));
+            if (!val.isEmpty()) !installName = val
+          }
+        } else if (k == "targets" || k == "archs") {
+          !topSection = "";
+          startKeyValue(5, 0, rest)
+        } else if (k == "exports") {
+          !topSection = "exports";
+          !itemIndent = -1
+        } else if (
+          k == "reexported-libraries" ||
+          k == "reexports" ||
+          k == "re-exports"
+        ) {
+          !topSection = "reexported-libraries";
+          !itemIndent = -1;
+          if (!rest.isEmpty()) {
+            !inItem = true;
+            !itemIndent = 0;
+            startKeyValue(2, 0, rest)
+          }
+        } else if (k == "undefineds") {
+          !topSection = "undefineds";
+          !itemIndent = -1
+        } else {
+          !topSection = "other";
+          !itemIndent = -1
+        }
+      | None() -> void
+      };
+      continue
+    };
+
+    // Handle block-list items for top-level `targets:`/`archs:`
+    if (pendingKeyMode == 5 && trimmed.startsWith("-")) {
+      afterDash = if (trimmed.length() > 1) {
+        trimmed.stripPrefix("-").trim()
+      } else {
+        ""
+      };
+      val = stripYamlQuotes(stripYamlComment(afterDash));
+      if (!val.isEmpty()) docTargets.push(val);
+      continue
+    };
+
+    // Ignore everything under `undefineds:` or unrecognized top-level sections!
+    if (
+      topSection != "exports" &&
+      topSection != "reexported-libraries" &&
+      topSection != "reexports"
+    ) {
+      continue
+    };
+
+    // Inside `exports:`, `reexported-libraries:`, or `reexports:`:
+    if (
+      trimmed == "-" ||
+      trimmed.startsWith("- ") ||
+      trimmed.startsWith("-\t")
+    ) {
+      afterDash = if (trimmed.length() > 1) {
+        trimmed.stripPrefix("-").trim()
+      } else {
+        ""
+      };
+      // Decide whether this `- ...` is a block-list value under `pendingKeyMode`
+      // (e.g. `symbols:\n  - _foo`) OR a new mapping sequence item (e.g. `- targets: [...]` / `- symbols: [...]`).
+      isMappingItem = splitYamlKeyValue(afterDash) match {
+      | Some((k, _)) -> isTbdKnownItemKey(k)
+      | None() -> afterDash.isEmpty()
+      };
+      isBlockListElem =
+        pendingKeyMode != 0 &&
+        indent >= pendingKeyIndent &&
+        !isMappingItem &&
+        (itemIndent < 0 ||
+          indent > itemIndent ||
+          pendingKeyIndent == itemIndent);
+
+      if (isBlockListElem) {
+        val = stripYamlQuotes(stripYamlComment(afterDash));
+        if (!val.isEmpty()) {
+          single = mutable Vector<String>[val];
+          routeItems(pendingKeyMode, single)
+        };
+        continue
+      };
+
+      // Starting a new sequence mapping item under `exports:` / `reexported-libraries:`!
+      flushItem();
+      !inItem = true;
+      !itemIndent = indent;
+      if (!afterDash.isEmpty()) {
+        splitYamlKeyValue(afterDash) match {
+        | Some((k, rest)) ->
+          mode = keyModeForSection(topSection, k);
+          startKeyValue(mode, indent + 2, rest)
+        | None() ->
+          // Bare string entry directly under `re-exports:` / `reexported-libraries:`
+          if (
+            topSection == "reexported-libraries" ||
+            topSection == "reexports"
+          ) {
+            val = stripYamlQuotes(stripYamlComment(afterDash));
+            if (!val.isEmpty()) itemReexports.push(val)
+          }
+        }
+      };
+      continue
+    };
+
+    // Mapping key inside an item (e.g. `symbols: [...]`, `weak-symbols: [...]`, `targets: [...]`).
+    splitYamlKeyValue(trimmed) match {
+    | Some((k, rest)) ->
+      if (!inItem) {
+        !inItem = true;
+        !itemIndent = indent
+      };
+      mode = keyModeForSection(topSection, k);
+      startKeyValue(mode, indent, rest)
+    | None() -> void
+    }
+  };
+
+  flushItem();
+
+  MachOTbdStub(installName, symbols.toArray(), reexports.toArray())
+}
+
+module end;

@@ -1,0 +1,436 @@
+/*****************************************************************************/
+/* Wasm32 binary LEB128 / SLEB128 reader, writer, and fixed-width patchers. */
+/*****************************************************************************/
+
+module Filin;
+
+class LinkError(msg: String) extends Exception {
+  fun getMessage(): String {
+    `filin: ${this.msg}`
+  }
+}
+
+fun linkError<T>(msg: String): T {
+  throw LinkError(msg)
+}
+
+mutable class BinReader(
+  bytes: Array<UInt8>,
+  mutable pos: Int = 0,
+  endPos: Int = -1,
+) {
+  static fun create(
+    bytes: Array<UInt8>,
+    start: Int = 0,
+    end: Int = -1,
+  ): mutable BinReader {
+    limit = if (end < 0 || end > bytes.size()) bytes.size() else end;
+    mutable BinReader(bytes, start, limit)
+  }
+
+  readonly fun limit(): Int {
+    if (this.endPos < 0) this.bytes.size() else this.endPos
+  }
+
+  readonly fun remaining(): Int {
+    this.limit() - this.pos
+  }
+
+  readonly fun eof(): Bool {
+    this.pos >= this.limit()
+  }
+
+  mutable fun readU8(): Int {
+    if (this.pos >= this.limit()) {
+      linkError(`unexpected EOF at offset ${this.pos}`)
+    };
+    b = this.bytes[this.pos].toInt();
+    this.!pos = this.pos + 1;
+    b
+  }
+
+  mutable fun readU16LE(): Int {
+    b0 = this.readU8();
+    b1 = this.readU8();
+    b0.or(b1.shl(8))
+  }
+
+  mutable fun readU32LE(): Int {
+    b0 = this.readU8();
+    b1 = this.readU8();
+    b2 = this.readU8();
+    b3 = this.readU8();
+    b0.or(b1.shl(8)).or(b2.shl(16)).or(b3.shl(24))
+  }
+
+  mutable fun readU64LE(): Int {
+    lo = this.readU32LE();
+    hi = this.readU32LE();
+    lo.or(hi.shl(32))
+  }
+
+  mutable fun readUleb(): Int {
+    result = 0;
+    shift = 0;
+    loop {
+      b = this.readU8();
+      if (shift == 63 && b > 1) linkError("ULEB128 overflow");
+      !result = result.or(b.and(0x7F).shl(shift));
+      if (b.and(0x80) == 0) break result;
+      !shift = shift + 7;
+      if (shift > 63) linkError("ULEB128 overflow")
+    }
+  }
+
+  mutable fun readSleb(): Int {
+    result = 0;
+    shift = 0;
+    loop {
+      b = this.readU8();
+      if (shift == 63 && b != 0 && b != 0x7F) linkError("SLEB128 overflow");
+      !result = result.or(b.and(0x7F).shl(shift));
+      !shift = shift + 7;
+      if (b.and(0x80) == 0) {
+        if (shift < 64 && b.and(0x40) != 0) {
+          !result = result.or((-1).shl(shift))
+        };
+        break result
+      };
+      if (shift > 63) linkError("SLEB128 overflow")
+    }
+  }
+
+  mutable fun readBytes(n: Int): Array<UInt8> {
+    if (n < 0 || n > this.limit() - this.pos) {
+      linkError(`cannot read ${n} bytes at offset ${this.pos}`)
+    };
+    start = this.pos;
+    this.!pos = start + n;
+    this.bytes.slice(start, start + n)
+  }
+
+  mutable fun readString(): String {
+    len = this.readUleb();
+    raw = this.readBytes(len);
+    String::fromUtf8(raw)
+  }
+
+  mutable fun skip(n: Int): void {
+    if (n < 0 || n > this.limit() - this.pos) {
+      linkError(`cannot skip ${n} bytes at offset ${this.pos}`)
+    };
+    this.!pos = this.pos + n
+  }
+}
+
+mutable class BinWriter(private buf: mutable Vector<UInt8> = mutable Vector[]) {
+  readonly fun size(): Int {
+    this.buf.size()
+  }
+
+  mutable fun writeU8(v: Int): void {
+    this.buf.push(UInt8::truncate(v))
+  }
+
+  mutable fun writeU16LE(v: Int): void {
+    this.writeU8(v.and(0xFF));
+    this.writeU8(v.ushr(8).and(0xFF));
+  }
+
+  mutable fun writeU32LE(v: Int): void {
+    this.writeU8(v.and(0xFF));
+    this.writeU8(v.ushr(8).and(0xFF));
+    this.writeU8(v.ushr(16).and(0xFF));
+    this.writeU8(v.ushr(24).and(0xFF));
+  }
+
+  mutable fun writeU64LE(v: Int): void {
+    this.writeU32LE(v);
+    this.writeU32LE(v.ushr(32));
+  }
+
+  mutable fun writeUleb(val: Int): void {
+    v = val;
+    loop {
+      byte = v.and(0x7F);
+      !v = v.ushr(7);
+      if (v != 0) {
+        this.writeU8(byte.or(0x80))
+      } else {
+        this.writeU8(byte);
+        break void
+      }
+    }
+  }
+
+  mutable fun writeSleb(val: Int): void {
+    v = val;
+    loop {
+      byte = v.and(0x7F);
+      !v = v.shr(7);
+      done =
+        (v == 0 && byte.and(0x40) == 0) ||
+        (v == -1 && byte.and(0x40) != 0);
+      if (done) {
+        this.writeU8(byte);
+        break void
+      } else {
+        this.writeU8(byte.or(0x80))
+      }
+    }
+  }
+
+  mutable fun writeBytes(data: readonly Array<UInt8>): void {
+    for (b in data) this.buf.push(b)
+  }
+
+  mutable fun writeString(s: String): void {
+    utf8 = s.utf8();
+    this.writeUleb(utf8.size());
+    for (b in utf8) this.buf.push(b)
+  }
+
+  mutable fun writeSection(sectionId: Int, payload: Array<UInt8>): void {
+    this.writeU8(sectionId);
+    this.writeUleb(payload.size());
+    this.writeBytes(payload);
+  }
+
+  readonly fun toArray(): Array<UInt8> {
+    this.buf.toArray()
+  }
+}
+
+fun formatHexByte(b: Int): String {
+  hi = Chars.intToHexDigit(b.ushr(4).and(0xF));
+  lo = Chars.intToHexDigit(b.and(0xF));
+  `0x${hi}${lo}`
+}
+
+// Patch a 5-byte padded unsigned LEB128 value in place (standard Wasm reloc slot).
+fun patchUleb5(buf: mutable Array<UInt8>, offset: Int, value: Int): void {
+  if (offset < 0 || offset + 5 > buf.size()) {
+    linkError(
+      `patchUleb5 out of bounds: offset=${offset}, bufSize=${buf.size()}`,
+    )
+  };
+  if (value < 0 || value > 0xFFFFFFFF) {
+    linkError(`patchUleb5 value out of 32-bit unsigned range: ${value}`)
+  };
+  v = value;
+  for (i in Range(0, 4)) {
+    buf![offset + i] = UInt8::truncate(v.and(0x7F).or(0x80));
+    !v = v.ushr(7);
+  };
+  buf![offset + 4] = UInt8::truncate(v.and(0x7F));
+}
+
+// Patch a 5-byte padded signed LEB128 value in place (standard Wasm reloc slot).
+fun patchSleb5(buf: mutable Array<UInt8>, offset: Int, value: Int): void {
+  if (offset < 0 || offset + 5 > buf.size()) {
+    linkError(
+      `patchSleb5 out of bounds: offset=${offset}, bufSize=${buf.size()}`,
+    )
+  };
+  if (value < -0x80000000 || value > 0xFFFFFFFF) {
+    linkError(`patchSleb5 value out of 32-bit range: ${value}`)
+  };
+  // Sign-extend from 32 bits so values in [0x80000000, 0xFFFFFFFF] encode
+  // valid signed i32 SLEB128 sign bits in the 5th byte.
+  v = value.shl(32).shr(32);
+  for (i in Range(0, 4)) {
+    buf![offset + i] = UInt8::truncate(v.and(0x7F).or(0x80));
+    !v = v.shr(7);
+  };
+  buf![offset + 4] = UInt8::truncate(v.and(0x7F));
+}
+
+// Patch a 4-byte little-endian i32 value in place.
+fun patchU32LE(buf: mutable Array<UInt8>, offset: Int, value: Int): void {
+  if (offset < 0 || offset + 4 > buf.size()) {
+    linkError(
+      `patchU32LE out of bounds: offset=${offset}, bufSize=${buf.size()}`,
+    )
+  };
+  buf![offset + 0] = UInt8::truncate(value.and(0xFF));
+  buf![offset + 1] = UInt8::truncate(value.ushr(8).and(0xFF));
+  buf![offset + 2] = UInt8::truncate(value.ushr(16).and(0xFF));
+  buf![offset + 3] = UInt8::truncate(value.ushr(24).and(0xFF));
+}
+
+// Read a 2-byte little-endian u16 from a byte buffer (zero allocation).
+fun readBufU16LE(buf: readonly Array<UInt8>, offset: Int): Int {
+  buf[offset + 0].toInt().or(buf[offset + 1].toInt().shl(8))
+}
+
+// Read a 4-byte little-endian u32 from a byte buffer (zero allocation).
+fun readBufU32LE(buf: readonly Array<UInt8>, offset: Int): Int {
+  buf[offset + 0]
+    .toInt()
+    .or(buf[offset + 1].toInt().shl(8))
+    .or(buf[offset + 2].toInt().shl(16))
+    .or(buf[offset + 3].toInt().shl(24))
+}
+
+// Read an 8-byte little-endian u64/i64 from a byte buffer (zero allocation).
+fun readBufU64LE(buf: readonly Array<UInt8>, offset: Int): Int {
+  lo = readBufU32LE(buf, offset);
+  hi = readBufU32LE(buf, offset + 4);
+  lo.or(hi.shl(32))
+}
+
+// Patch an 8-byte little-endian i64 value in place.
+fun patchU64LE(buf: mutable Array<UInt8>, offset: Int, value: Int): void {
+  if (offset < 0 || offset + 8 > buf.size()) {
+    linkError(
+      `patchU64LE out of bounds: offset=${offset}, bufSize=${buf.size()}`,
+    )
+  };
+  patchU32LE(buf, offset, value);
+  patchU32LE(buf, offset + 4, value.ushr(32));
+}
+
+fun checkedSeek(file: mutable IO.File, offset: Int, path: String): void {
+  file.seek(IO.SeekFromStart(offset)) match {
+  | Success _ -> void
+  | Failure(err) ->
+    linkError(`failed seeking to offset ${offset} in '${path}': ${err}`)
+  }
+}
+
+fun checkedWriteAll(
+  file: mutable IO.File,
+  bytes: readonly Bytes,
+  path: String,
+): void {
+  file.write_all(bytes) match {
+  | Success _ -> void
+  | Failure(err) -> linkError(`failed writing '${path}': ${err}`)
+  }
+}
+
+fun checkedReadExact(
+  file: mutable IO.File,
+  buf: mutable Array<UInt8>,
+  path: String,
+): void {
+  file.read_exact(buf.mbytes()) match {
+  | Success _ -> void
+  | Failure(err) -> linkError(`failed reading '${path}': ${err}`)
+  }
+}
+
+@debug
+@no_inline
+fun freshStat(path: String): ?FileStat {
+  FileSystem.stat(path)
+}
+
+@debug
+@no_inline
+fun readFileBytes(path: String): Array<UInt8> {
+  file = IO.File::open(path, IO.OpenOptions{read => true});
+  vec = mutable Vector<UInt8>[];
+  file.read_to_end(vec) match {
+  | Success _ -> void
+  | Failure(err) ->
+    file.close();
+    linkError(`failed reading '${path}': ${err}`)
+  };
+  file.close();
+  vec.toArray()
+}
+
+@allow_tracked_call
+@cpp_extern("fsync")
+@no_alloc
+private untracked native fun cFsync(fd: Int32): Int32;
+
+@allow_tracked_call
+@cpp_extern("ftruncate")
+@no_alloc
+private untracked native fun cFtruncate(fd: Int32, len: Int): Int32;
+
+@debug
+@no_inline
+fun rawFsync(fd: Int): Int {
+  cFsync(Int32::truncate(fd)).toInt()
+}
+
+@debug
+@no_inline
+fun rawFtruncate(fd: Int, len: Int): Int {
+  cFtruncate(Int32::truncate(fd), len).toInt()
+}
+
+@debug
+@no_inline
+fun writeFileBytes(path: String, bytes: Array<UInt8>): void {
+  if (FileSystem.isDirectory(path)) {
+    linkError(`cannot write output file '${path}': path is a directory`)
+  };
+  file = IO.File::open(
+    path,
+    IO.OpenOptions{write => true, create => true, truncate => true},
+  );
+  file.write_all(bytes.bytes()) match {
+  | Success _ -> void
+  | Failure(err) ->
+    file.close();
+    linkError(`failed writing '${path}': ${err}`)
+  };
+  file.close()
+}
+
+@debug
+@no_inline
+fun writeFileBytesAtomic(
+  path: String,
+  bytes: Array<UInt8>,
+  mode: Int = 0o644,
+): void {
+  if (FileSystem.isDirectory(path)) {
+    linkError(`cannot write output file '${path}': path is a directory`)
+  };
+  // Non-regular targets (e.g. /dev/null, pipes) must be written directly.
+  isNonRegular = FileSystem.stat(path) match {
+  | Some(st) -> st.kind() != FKRegular()
+  | None() -> false
+  };
+  if (isNonRegular) {
+    writeFileBytes(path, bytes);
+    return void
+  };
+  tmpPath = `${path}.filin.tmp.${Ksuid::create()}`;
+  try {
+    file = IO.File::open(
+      tmpPath,
+      IO.OpenOptions{write => true, create => true, create_new => true, mode},
+    );
+    file.write_all(bytes.bytes()) match {
+    | Success _ -> void
+    | Failure(err) ->
+      file.close();
+      linkError(`failed writing '${tmpPath}': ${err}`)
+    };
+    _ = rawFsync(file.fileno);
+    file.close()
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
+    throw exn
+  };
+  System.subprocess(Array["mv", "-f", "--", tmpPath, path]) match {
+  | Success(proc) if (proc.success()) -> void
+  | Success(proc) ->
+    _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
+    linkError(
+      `failed atomic rename '${tmpPath}' -> '${path}': ${proc.stderr.trim()}`,
+    )
+  | Failure(err) ->
+    _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
+    linkError(`failed atomic rename '${tmpPath}' -> '${path}': ${err}`)
+  }
+}
+
+module end;

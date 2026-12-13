@@ -1,0 +1,706 @@
+/*****************************************************************************/
+/* Filin CLI helpers: @response files, fallback detection, and stat caching. */
+/*****************************************************************************/
+
+module Filin;
+
+const kFilinVersion: String = "0.1.0";
+const kFilinCacheSchemaVersion: String = "filin-cache-v2";
+
+// Thrown when an input or option is outside filin's incremental fast path
+// and should be delegated transparently to lld / wasm-ld / ld.
+class FallbackRequestedError(reason: String) extends Exception {
+  fun getMessage(): String {
+    `filin fallback: ${this.reason}`
+  }
+}
+
+// Detect raw LLVM bitcode (`BC\xc0\xde`) or LLVM bitcode wrapper
+// (`0x0B17C0DE` little-endian: `0xDE 0xC0 0x17 0x0B`).
+fun isLlvmBitcode(bytes: Array<UInt8>): Bool {
+  if (bytes.size() < 4) return false;
+  b0 = bytes[0].toInt();
+  b1 = bytes[1].toInt();
+  b2 = bytes[2].toInt();
+  b3 = bytes[3].toInt();
+  (b0 == 0x42 && b1 == 0x43 && b2 == 0xC0 && b3 == 0xDE) ||
+    (b0 == 0xDE && b1 == 0xC0 && b2 == 0x17 && b3 == 0x0B)
+}
+
+// Detect GNU thin archive magic (`!<thin>\n`).
+fun isThinArchiveBytes(bytes: Array<UInt8>): Bool {
+  bytes.size() >= 8 &&
+    bytes[0].toInt() == 0x21 &&
+    bytes[1].toInt() == 0x3C &&
+    bytes[2].toInt() == 0x74 &&
+    bytes[3].toInt() == 0x68 &&
+    bytes[4].toInt() == 0x69 &&
+    bytes[5].toInt() == 0x6E &&
+    bytes[6].toInt() == 0x3E &&
+    bytes[7].toInt() == 0x0A
+}
+
+// Read up to `maxBytes` from the beginning of a file without loading the
+// entire file into memory.
+@debug
+@no_inline
+fun readFileHeader(path: String, maxBytes: Int = 512): Array<UInt8> {
+  file = IO.File::open(path, IO.OpenOptions{read => true});
+  buf = Array::mfill(maxBytes, UInt8::truncate(0));
+  total = 0;
+  try {
+    eof = false;
+    while (total < maxBytes && !eof) {
+      slice = buf.mbytes().mslice(total, maxBytes);
+      file.read(slice) match {
+      | Success(0) -> !eof = true
+      | Success(n) -> !total = total + n
+      | Failure(_) -> !eof = true
+      }
+    };
+    file.close()
+  } catch {
+  | exn ->
+    file.close();
+    throw exn
+  };
+  buf.slice(0, total).chill()
+}
+
+// Parse a decimal or hexadecimal (`0x`/`0X`) linker integer, optionally
+// suffixed with `K`/`M`/`G` (case-insensitive). Throws `LinkError` on invalid
+// input instead of crashing with an uncaught exception.
+fun parseLinkerInt(raw: String, flagName: String): Int {
+  s = raw.trim();
+  if (s.isEmpty()) {
+    linkError(`empty integer value for ${flagName}`)
+  };
+  mult = 1;
+  body = if (s.endsWith("K")) {
+    !mult = 1024;
+    s.stripSuffix("K")
+  } else if (s.endsWith("k")) {
+    !mult = 1024;
+    s.stripSuffix("k")
+  } else if (s.endsWith("M")) {
+    !mult = 1024 * 1024;
+    s.stripSuffix("M")
+  } else if (s.endsWith("m")) {
+    !mult = 1024 * 1024;
+    s.stripSuffix("m")
+  } else if (s.endsWith("G")) {
+    !mult = 1024 * 1024 * 1024;
+    s.stripSuffix("G")
+  } else if (s.endsWith("g")) {
+    !mult = 1024 * 1024 * 1024;
+    s.stripSuffix("g")
+  } else {
+    s
+  };
+  if (body.isEmpty()) {
+    linkError(`invalid integer '${raw}' for ${flagName}`)
+  };
+  val = if (body.startsWith("0x") || body.startsWith("0X")) {
+    hex = if (body.startsWith("0x")) {
+      body.stripPrefix("0x")
+    } else {
+      body.stripPrefix("0X")
+    };
+    if (hex.isEmpty()) {
+      linkError(`invalid hex integer '${raw}' for ${flagName}`)
+    };
+    acc = 0;
+    for (ch in hex.chars()) {
+      d = if (ch >= '0' && ch <= '9') {
+        ch.code() - '0'.code()
+      } else if (ch >= 'a' && ch <= 'f') {
+        10 + ch.code() - 'a'.code()
+      } else if (ch >= 'A' && ch <= 'F') {
+        10 + ch.code() - 'A'.code()
+      } else {
+        linkError(`invalid hex integer '${raw}' for ${flagName}`)
+      };
+      if (acc > (Int::max - d) / 16) {
+        linkError(`integer overflow '${raw}' for ${flagName}`)
+      };
+      !acc = acc * 16 + d
+    };
+    acc
+  } else {
+    try {
+      body.toInt()
+    } catch {
+    | _ -> linkError(`invalid integer '${raw}' for ${flagName}`)
+    }
+  };
+  if (val < 0) {
+    linkError(`negative integer '${raw}' for ${flagName}`)
+  };
+  if (val > Int::max / mult) {
+    linkError(`integer overflow '${raw}' for ${flagName}`)
+  };
+  val * mult
+}
+
+// Parse a GNU/LLVM response file (`@file.rsp`) into command-line tokens,
+// supporting single quotes, double quotes, backslash escapes, and
+// `\<newline>` line continuations. Rejects unclosed quotes via `linkError`.
+fun parseResponseFileContent(content: String): Array<String> {
+  chars = content.chars();
+  n = chars.size();
+  tokens = mutable Vector<String>[];
+  cur = mutable Vector<Char>[];
+  inToken = false;
+  quote: ?Char = None();
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    quote match {
+    | Some('\'') ->
+      if (c == '\'') {
+        !quote = None()
+      } else {
+        cur.push(c)
+      };
+      !i = i + 1
+    | Some('"') ->
+      if (c == '"') {
+        !quote = None();
+        !i = i + 1
+      } else if (c == '\\' && i + 1 < n) {
+        next = chars[i + 1];
+        if (next == '\n') {
+          !i = i + 2
+        } else if (next == '\r' && i + 2 < n && chars[i + 2] == '\n') {
+          !i = i + 3
+        } else if (next == '"' || next == '\\' || next == '$' || next == '`') {
+          cur.push(next);
+          !i = i + 2
+        } else {
+          cur.push(c);
+          !i = i + 1
+        }
+      } else {
+        cur.push(c);
+        !i = i + 1
+      }
+    | Some(_) ->
+      cur.push(c);
+      !i = i + 1
+    | None() ->
+      if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+        if (inToken) {
+          tokens.push(String::fromChars(cur.toArray()));
+          cur.clear();
+          !inToken = false
+        };
+        !i = i + 1
+      } else if (c == '\'' || c == '"') {
+        !quote = Some(c);
+        !inToken = true;
+        !i = i + 1
+      } else if (c == '\\' && i + 1 < n) {
+        next = chars[i + 1];
+        if (next == '\n') {
+          !i = i + 2
+        } else if (next == '\r' && i + 2 < n && chars[i + 2] == '\n') {
+          !i = i + 3
+        } else {
+          cur.push(next);
+          !inToken = true;
+          !i = i + 2
+        }
+      } else {
+        cur.push(c);
+        !inToken = true;
+        !i = i + 1
+      }
+    }
+  };
+  if (quote.isSome()) {
+    linkError("unclosed quote in response file")
+  };
+  if (inToken) {
+    tokens.push(String::fromChars(cur.toArray()))
+  };
+  tokens.toArray()
+}
+
+// Recursively expand `@file.rsp` arguments with cycle detection on canonical
+// paths (up to depth 16). Throws `LinkError` on cyclic response files.
+fun expandResponseArgs(
+  rawArgs: Array<String>,
+  depth: Int = 0,
+  activeStack: SortedSet<String> = SortedSet[],
+): Array<String> {
+  if (depth >= 16) {
+    linkError("response file nesting depth exceeded")
+  };
+  out = mutable Vector<String>[];
+  for (a in rawArgs) {
+    if (a.startsWith("@") && a.length() > 1) {
+      rspPath = a.stripPrefix("@");
+      if (FileSystem.exists(rspPath) && !FileSystem.isDirectory(rspPath)) {
+        canon = FileSystem.realpath(rspPath).default(rspPath);
+        if (activeStack.contains(canon)) {
+          linkError(`cyclic response file '@${rspPath}'`)
+        };
+        nested = parseResponseFileContent(FileSystem.readTextFile(rspPath));
+        for (na in expandResponseArgs(
+          nested,
+          depth + 1,
+          activeStack.set(canon),
+        )) {
+          out.push(na)
+        }
+      } else {
+        out.push(a)
+      }
+    } else {
+      out.push(a)
+    }
+  };
+  out.toArray()
+}
+
+// Return `Some(reason)` when a CLI flag requires delegating to lld / wasm-ld.
+fun checkFallbackFlag(args: Array<String>): ?String {
+  i = 0;
+  while (i < args.size()) {
+    a = args[i];
+    if (a == "--") {
+      return None()
+    } else if (
+      (a == "--data" || a == "--init") &&
+      i + 2 < args.size() &&
+      args[i + 2] == "--filin-state-active"
+    ) {
+      !i = i + 3;
+      continue
+    } else if (a == "-bundle") {
+      return Some(`Mach-O bundle flag '${a}'`)
+    } else if (a == "-r" || a == "--relocatable") {
+      return Some(`relocatable link flag '${a}'`)
+    } else if (
+      a == "--version-script" ||
+      a.startsWith("--version-script=") ||
+      a == "-T" ||
+      (a.startsWith("-T") && a.length() > 2) ||
+      a == "--script" ||
+      a.startsWith("--script=") ||
+      a == "-dT"
+    ) {
+      return Some(`linker script flag '${a}'`)
+    } else if (
+      a == "-init" ||
+      a == "--init" ||
+      a.startsWith("--init=") ||
+      a == "-fini" ||
+      a == "--fini" ||
+      a.startsWith("--fini=")
+    ) {
+      return Some(`init/fini symbol flag '${a}'`)
+    } else if (
+      a == "-plugin" ||
+      a.startsWith("-plugin-opt") ||
+      a.startsWith("--plugin-opt") ||
+      a.startsWith("--thinlto-") ||
+      a.startsWith("--lto-") ||
+      a == "-lto_library" ||
+      a == "-object_path_lto" ||
+      a == "-cache_path_lto" ||
+      a == "-flto" ||
+      a.startsWith("-flto=")
+    ) {
+      return Some(`LTO flag '${a}'`)
+    } else if (a.startsWith("--icf=")) {
+      return Some(`ICF flag '${a}'`)
+    } else if (
+      a == "--wrap" ||
+      a.startsWith("--wrap=") ||
+      a == "--defsym" ||
+      a.startsWith("--defsym=") ||
+      a == "--dynamic-list" ||
+      a.startsWith("--dynamic-list=") ||
+      a == "--export-dynamic-symbol" ||
+      a.startsWith("--export-dynamic-symbol=") ||
+      a == "--retain-symbols-file" ||
+      a.startsWith("--retain-symbols-file=") ||
+      a == "-order_file" ||
+      a == "-exported_symbols_list" ||
+      a == "-unexported_symbols_list" ||
+      a == "-framework" ||
+      a == "-weak_framework" ||
+      a == "-sectcreate" ||
+      a == "-filelist"
+    ) {
+      return Some(`advanced linker flag '${a}'`)
+    } else if (
+      a == "--import-memory" ||
+      a == "--shared-memory" ||
+      a == "--export-table" ||
+      a == "--import-table" ||
+      a == "--growable-table" ||
+      a == "--import-undefined" ||
+      a == "--experimental-pic" ||
+      a.startsWith("--features=")
+    ) {
+      return Some(`unsupported Wasm flag '${a}'`)
+    } else if (a == "-static") {
+      return Some("full static executable flag '-static'")
+    };
+    !i = i + 1
+  };
+  None()
+}
+
+// Strip filin-only CLI flags before exec'ing the fallback linker.
+// Only strips `--data <p>` / `--init <p>` when immediately followed by
+// `--filin-state-active` so ELF `--init <sym>` is preserved verbatim!
+// Stops stripping after `--`, and normalizes `-o=<path>` to `-o <path>`.
+fun stripFilinOnlyArgs(args: Array<String>): Array<String> {
+  out = mutable Vector<String>[];
+  i = 0;
+  afterDoubleDash = false;
+  while (i < args.size()) {
+    a = args[i];
+    if (afterDoubleDash) {
+      out.push(a);
+      !i = i + 1
+    } else if (a == "--") {
+      !afterDoubleDash = true;
+      out.push(a);
+      !i = i + 1
+    } else if (
+      (a == "--data" || a == "--init") &&
+      i + 2 < args.size() &&
+      args[i + 2] == "--filin-state-active"
+    ) {
+      !i = i + 3
+    } else if (
+      a == "--filin-state-active" ||
+      a == "--no-cache" ||
+      a == "--filin-verbose"
+    ) {
+      !i = i + 1
+    } else if (a == "--state-db" || a == "--slot-slack" || a == "--capacity") {
+      !i = i + 2
+    } else if (
+      a.startsWith("--state-db=") ||
+      a.startsWith("--slot-slack=") ||
+      a.startsWith("--capacity=")
+    ) {
+      !i = i + 1
+    } else if (a.startsWith("-o=")) {
+      out.push("-o");
+      out.push(a.stripPrefix("-o="));
+      !i = i + 1
+    } else {
+      out.push(a);
+      !i = i + 1
+    }
+  };
+  out.toArray()
+}
+
+private fun isExecutableFile(path: String): Bool {
+  FileSystem.stat(path) match {
+  | Some(st) -> st.kind() == FKRegular() && st.permissions().and(0o111) != 0
+  | None() -> false
+  }
+}
+
+private fun findExecutableInPath(
+  names: Array<String>,
+  excludeRealPath: ?String = None(),
+): ?String {
+  pathEnv = Environ.varOpt("PATH").default("/usr/local/bin:/usr/bin:/bin");
+  dirs = pathEnv.split(":").collect(Array);
+  matchesSelf = (cand: String) -> {
+    excludeRealPath match {
+    | Some(selfRp) ->
+      FileSystem.realpath(cand) match {
+      | Some(candRp) -> candRp == selfRp
+      | None() -> false
+      }
+    | None() -> false
+    }
+  };
+  for (name in names) {
+    if (name.contains("/")) {
+      if (isExecutableFile(name) && !matchesSelf(name)) return Some(name)
+    } else {
+      for (dir in dirs) {
+        if (!dir.isEmpty()) {
+          cand = Path.join(dir, name);
+          if (isExecutableFile(cand) && !matchesSelf(cand)) return Some(cand)
+        }
+      }
+    }
+  };
+  None()
+}
+
+base class TargetFormat {
+  children =
+  | FormatElf()
+  | FormatMachO()
+  | FormatWasm()
+
+  fun prefix(): String
+  | FormatElf() -> "elf:"
+  | FormatMachO() -> "macho:"
+  | FormatWasm() -> "wasm:"
+
+  fun lastRunKey(): Int
+  | FormatElf() -> 0
+  | FormatMachO() -> 1
+  | FormatWasm() -> 2
+}
+
+fun selectFallbackLinker(
+  fmt: TargetFormat,
+  selfRealPath: ?String = None(),
+): String {
+  Environ.varOpt("FILIN_FALLBACK_LD") match {
+  | Some(custom) if (!custom.isEmpty()) -> return custom
+  | _ -> void
+  };
+  candidates = fmt match {
+  | FormatWasm() -> Array["wasm-ld", "wasm-ld-20", "wasm-ld-19", "wasm-ld-18"]
+  | FormatMachO() -> Array["ld64.lld", "/usr/bin/ld", "ld"]
+  | FormatElf() -> Array["ld.lld", "ld.lld-20", "ld.lld-19", "ld.lld-18", "ld"]
+  };
+  findExecutableInPath(candidates, selfRealPath).default(candidates[0])
+}
+
+// Resolve the canonical path of the current `filin` binary even when invoked
+// via `PATH` without a `/` (e.g. drop-in symlink named `ld.lld` / `wasm-ld`),
+// working on both Linux (`/proc/self/exe`) and macOS (`_NSGetExecutablePath`
+// via `Environ.current_exe()`).
+fun resolveSelfExecutableRealPath(selfBin: String): ?String {
+  curExe = try {
+    Some(Environ.current_exe())
+  } catch {
+  | _ -> None()
+  };
+  curExe.flatMap(FileSystem.realpath) match {
+  | Some(p) -> Some(p)
+  | None() ->
+    FileSystem.realpath("/proc/self/exe") match {
+    | Some(p) -> Some(p)
+    | None() ->
+      if (selfBin.contains("/")) {
+        FileSystem.realpath(selfBin)
+      } else {
+        findExecutableInPath(Array[selfBin]).flatMap(FileSystem.realpath)
+      }
+    }
+  }
+}
+
+// Replace the current process with the fallback linker (`ld.lld` / `wasm-ld`),
+// guarding against self-exec loops and stripping filin-only flags from the
+// expanded argument list.
+fun execFallbackLinker(
+  fmt: TargetFormat,
+  expandedArgs: Array<String>,
+  reason: String,
+  verbose: Bool,
+  selfBin: String = "filin",
+): never {
+  if (Environ.varOpt("FILIN_NO_FALLBACK") == Some("1")) {
+    print_error(`filin: fallback disabled (reason: ${reason})\n`);
+    skipExit(1)
+  };
+  if (Environ.varOpt("FILIN_IN_FALLBACK") == Some("1")) {
+    print_error(
+      `filin: refusing recursive self-fallback loop (reason: ${reason})\n`,
+    );
+    skipExit(1)
+  };
+  selfRp = resolveSelfExecutableRealPath(selfBin);
+  linkerBin = selectFallbackLinker(fmt, selfRp);
+  if (verbose || Environ.varOpt("FILIN_VERBOSE") == Some("1")) {
+    print_error(`filin: delegating to ${linkerBin} (${reason})\n`)
+  };
+  Environ.set_var("FILIN_IN_FALLBACK", "1");
+  cleanArgs = stripFilinOnlyArgs(expandedArgs);
+  execArgs = Array[linkerBin].concat(cleanArgs);
+  Posix.execvp(execArgs)
+}
+
+/*****************************************************************************/
+/* Persistent CLI file-stat cache (stored in SKStore state.db). */
+/*****************************************************************************/
+
+class CliFileMeta(
+  size: Int,
+  mtime: Int,
+  ctime: Int,
+  isArchive: Bool,
+  wholeArchive: Bool,
+  memberIds: Array<String>,
+  isThinArchive: Bool = false,
+) extends SKStore.File
+
+class CliLastRunFile(lastRunSec: Int) extends SKStore.File
+
+class CliMetaStore(
+  files: SKStore.EHandle<SKStore.SID, CliFileMeta>,
+  lastRun: SKStore.EHandle<SKStore.IID, CliLastRunFile>,
+) extends SKStore.File {
+  static fun openOrCreate(context: mutable SKStore.Context): CliMetaStore {
+    context.getPersistent("FILIN_CLI_META") match {
+    | Some(f) -> CliMetaStore::type(f)
+    | None() ->
+      files = context.mkdir(
+        SKStore.SID::keyType,
+        CliFileMeta::type,
+        SKStore.DirName::create("/filin_cli/file_meta/"),
+        Array[],
+      );
+      lastRun = context.mkdir(
+        SKStore.IID::keyType,
+        CliLastRunFile::type,
+        SKStore.DirName::create("/filin_cli/last_run/"),
+        Array[
+          (SKStore.IID(0), CliLastRunFile(0)),
+          (SKStore.IID(1), CliLastRunFile(0)),
+          (SKStore.IID(2), CliLastRunFile(0)),
+        ],
+      );
+      s = CliMetaStore(files, lastRun);
+      context.setPersistent("FILIN_CLI_META", s);
+      s
+    }
+  }
+
+  private static fun formatKey(
+    formatPrefix: String,
+    path: String,
+  ): SKStore.SID {
+    SKStore.SID(`${formatPrefix}${path}`)
+  }
+
+  fun lastRunSec(context: mutable SKStore.Context, slot: Int = 0): Int {
+    this.lastRun.maybeGet(context, SKStore.IID(slot)) match {
+    | Some(f) -> f.lastRunSec
+    | None() -> 0
+    }
+  }
+
+  fun setLastRunSec(
+    context: mutable SKStore.Context,
+    sec: Int,
+    slot: Int = 0,
+  ): void {
+    this.lastRun.writeArray(
+      context,
+      SKStore.IID(slot),
+      Array[CliLastRunFile(sec)],
+    )
+  }
+
+  fun maybeGetMeta(
+    context: mutable SKStore.Context,
+    path: String,
+    formatPrefix: String = "",
+  ): ?CliFileMeta {
+    this.files.maybeGet(context, static::formatKey(formatPrefix, path))
+  }
+
+  // Capture file stat BEFORE reading bytes to avoid read-then-stat races.
+  static fun statSnapshot(path: String): (Int, Int, Int) {
+    FileSystem.stat(path) match {
+    | Some(st) -> (st.size, st.mtime, st.ctime)
+    | None() -> (-1, -1, -1)
+    }
+  }
+
+  // Racy-safe stat check: an input is guaranteed unchanged without reading
+  // disk bytes iff it is NOT a thin archive (whose external `.o` members can
+  // change without updating the `.a`'s stat), its (size, mtime, ctime, kind,
+  // wholeArchive) match, AND its mtime is strictly older than both
+  // `prevRunSec - 1` and `nowSec - 1` (avoiding 1-second mtime races).
+  fun isStatFresh(
+    context: mutable SKStore.Context,
+    path: String,
+    isArchive: Bool,
+    wholeArchive: Bool,
+    prevRunSec: Int,
+    formatPrefix: String = "",
+  ): ?CliFileMeta {
+    this.files.maybeGet(context, static::formatKey(formatPrefix, path)) match {
+    | None() -> None()
+    | Some(prev) ->
+      if (
+        prev.isThinArchive ||
+        prev.isArchive != isArchive ||
+        prev.wholeArchive != wholeArchive
+      ) {
+        return None()
+      };
+      FileSystem.stat(path) match {
+      | None() -> None()
+      | Some(st) ->
+        if (
+          st.size == prev.size &&
+          st.mtime == prev.mtime &&
+          st.ctime == prev.ctime &&
+          prevRunSec > 0 &&
+          st.mtime < prevRunSec - 1
+        ) {
+          Some(prev)
+        } else {
+          None()
+        }
+      }
+    }
+  }
+
+  fun recordFile(
+    context: mutable SKStore.Context,
+    path: String,
+    isArchive: Bool,
+    wholeArchive: Bool,
+    memberIds: Array<String>,
+    formatPrefix: String = "",
+    preStat: ?(Int, Int, Int) = None(),
+    isThinArchive: Bool = false,
+  ): void {
+    (sz, mt, ct) = preStat match {
+    | Some(triple) -> triple
+    | None() -> static::statSnapshot(path)
+    };
+    this.files.writeArray(
+      context,
+      static::formatKey(formatPrefix, path),
+      Array[
+        CliFileMeta(
+          sz,
+          mt,
+          ct,
+          isArchive,
+          wholeArchive,
+          memberIds,
+          isThinArchive,
+        ),
+      ],
+    )
+  }
+
+  fun removeFile(
+    context: mutable SKStore.Context,
+    path: String,
+    formatPrefix: String = "",
+  ): void {
+    this.files.writeArray(
+      context,
+      static::formatKey(formatPrefix, path),
+      Array[],
+    )
+  }
+}
+
+module end;

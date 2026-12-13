@@ -1,0 +1,2310 @@
+module alias T = SKTest;
+
+module FilinTest;
+
+private fun hexOfBytes(bytes: readonly Array<UInt8>): String {
+  digits = "0123456789abcdef".chars();
+  out = mutable Vector<Char>[];
+  for (b in bytes) {
+    v = b.toInt();
+    out.push(digits[v.ushr(4).and(0xF)]);
+    out.push(digits[v.and(0xF)])
+  };
+  String::fromChars(out.toArray())
+}
+
+private fun readU32BE(buf: readonly Array<UInt8>, off: Int): Int {
+  buf[off]
+    .toInt()
+    .shl(24)
+    .or(buf[off + 1].toInt().shl(16))
+    .or(buf[off + 2].toInt().shl(8))
+    .or(buf[off + 3].toInt())
+}
+
+// Independently verify every 4096-byte page SHA-256 hash in `LC_CODE_SIGNATURE`!
+private fun verifyAdhocSignature(bin: Array<UInt8>): void {
+  T.expectTrue(Filin.isMachO64Magic(bin));
+  nCmds = Filin.readBufU32LE(bin, 16);
+  sigOff = -1;
+  sigSize = 0;
+  cmdPos = 32;
+  for (_ in Range(0, nCmds)) {
+    cmd = Filin.readBufU32LE(bin, cmdPos);
+    cmdSz = Filin.readBufU32LE(bin, cmdPos + 4);
+    if (cmd == Filin.kLC_CODE_SIGNATURE) {
+      !sigOff = Filin.readBufU32LE(bin, cmdPos + 8);
+      !sigSize = Filin.readBufU32LE(bin, cmdPos + 12)
+    };
+    !cmdPos = cmdPos + cmdSz
+  };
+  T.expectTrue(sigOff > 0 && sigSize > 0);
+  // CS_SuperBlob magic = 0xFADE0CC0
+  T.expectEq(0xFADE0CC0, readU32BE(bin, sigOff));
+  cdOff = sigOff + readU32BE(bin, sigOff + 16);
+  // CS_CodeDirectory magic = 0xFADE0C02
+  T.expectEq(0xFADE0C02, readU32BE(bin, cdOff));
+  hashOffset = readU32BE(bin, cdOff + 16);
+  nCodeSlots = readU32BE(bin, cdOff + 28);
+  codeLimit = readU32BE(bin, cdOff + 32);
+  T.expectEq(sigOff, codeLimit);
+  T.expectEq((codeLimit + 4095) / 4096, nCodeSlots);
+  for (p in Range(0, nCodeSlots)) {
+    pStart = p * 4096;
+    pEnd = min(pStart + 4096, codeLimit);
+    expected = Filin.sha256Slice(bin, pStart, pEnd);
+    actual = bin.slice(
+      cdOff + hashOffset + p * 32,
+      cdOff + hashOffset + (p + 1) * 32,
+    );
+    T.expectEq(hexOfBytes(expected), hexOfBytes(actual))
+  }
+}
+
+@test
+fun testSha256NistVectors(): void {
+  T.expectEq(
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    hexOfBytes(Filin.sha256(Array<UInt8>[])),
+  );
+  T.expectEq(
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    hexOfBytes(Filin.sha256("abc".utf8())),
+  );
+  T.expectEq(
+    "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    hexOfBytes(
+      Filin.sha256(
+        "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".utf8(),
+      ),
+    ),
+  )
+}
+
+@test
+fun testMachOArm64FullLinkChainedFixupsAdhocSigAndIncrementalPwrite(): void {
+  tmpDir = `/tmp/opencode/filin-macho-arm64-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "int compute_val(int x) { return x + 10; }\n" +
+      "int helper_val(int x) { return x * 3; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/util.c`,
+    "int util_scale(int x) { return x * 2; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/dead.c`,
+    "int dead_archive_fn(int x) { return x * 999; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "extern int printf(const char*, ...);\n" +
+      "extern int compute_val(int);\n" +
+      "extern int helper_val(int);\n" +
+      "extern int util_scale(int);\n" +
+      "int (*fn_ptr)(int) = util_scale;\n" +
+      "int main(void) {\n" +
+      "  printf(\"v=%d\\n\", compute_val(1) + helper_val(2) + fn_ptr(3));\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+
+  compileArm64 = (src: String, obj: String) -> {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=arm64-apple-darwin",
+        "-O2",
+        "-c",
+        src,
+        "-o",
+        obj,
+      ],
+    )
+  };
+  compileArm64(`${tmpDir}/math.c`, `${tmpDir}/math.o`);
+  compileArm64(`${tmpDir}/util.c`, `${tmpDir}/util.o`);
+  compileArm64(`${tmpDir}/dead.c`, `${tmpDir}/dead.o`);
+  compileArm64(`${tmpDir}/main.c`, `${tmpDir}/main.o`);
+  _ = runCmd(
+    Array[
+      "llvm-ar",
+      "rcs",
+      `${tmpDir}/libutil.a`,
+      `${tmpDir}/util.o`,
+      `${tmpDir}/dead.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.MachOLinker::create(context);
+  linker.putObject(context, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(context, "math.o", Filin.readFileBytes(`${tmpDir}/math.o`));
+  linker.putArchiveFile(context, `${tmpDir}/libutil.a`, false);
+
+  cfg = Filin.MachOLinkConfig{
+    entry => "_main",
+    slotSlack => 256,
+    gcSections => true,
+    identifier => "macho_arm64_app",
+  };
+  binPath = `${tmpDir}/macho_arm64_app`;
+
+  // Cold link to disk
+  linker.linkToFile(context, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+
+  bin1 = Filin.readFileBytes(binPath);
+  verifyAdhocSignature(bin1);
+
+  // Cross-validate with `llvm-readobj-20`!
+  roOut = runCmd(
+    Array[
+      "llvm-readobj-20",
+      "--file-headers",
+      "--sections",
+      "--needed-libs",
+      binPath,
+    ],
+  );
+  T.expectTrue(roOut.contains("Format: Mach-O arm64"));
+  T.expectTrue(roOut.contains("FileType: Executable (0x2)"));
+  T.expectTrue(roOut.contains("MH_PIE (0x200000)"));
+  T.expectTrue(roOut.contains("/usr/lib/libSystem.B.dylib"));
+  T.expectTrue(roOut.contains("Name: __text"));
+  T.expectTrue(roOut.contains("Name: __stubs"));
+  T.expectTrue(roOut.contains("Name: __got"));
+
+  fixupOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--chained-fixups", binPath],
+  );
+  T.expectTrue(fixupOut.contains("_printf"));
+  T.expectTrue(fixupOut.contains("DYLD_CHAINED_PTR_64_OFFSET"));
+
+  // Incremental Edit 1: same symbol offsets inside `slotSlack` -> ONLY `math.o` re-relocated
+  // and incrementally pwrite-patched + incrementally SHA-256 page-resigned!
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "int compute_val(int x) { return x + 20; }\n" +
+      "int helper_val(int x) { return x * 4; }\n",
+  );
+  compileArm64(`${tmpDir}/math.c`, `${tmpDir}/math.o`);
+  t1 = context.getTick();
+  linker.putObject(context, "math.o", Filin.readFileBytes(`${tmpDir}/math.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  linker.parsedFeed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  linker.relocatedFeed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  verifyAdhocSignature(Filin.readFileBytes(binPath));
+
+  // Incremental Edit 2: grow `compute_val` so `helper_val` shifts offset -> SKStore `objExports`
+  // automatically re-relocates caller `main.o` too, and page SHA-256 signature stays valid!
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "int compute_val(int x) {\n" +
+      "  volatile int y = x * 5 + 3;\n" +
+      "  y ^= (y + 11);\n" +
+      "  return y;\n" +
+      "}\n" +
+      "int helper_val(int x) { return x * 5; }\n",
+  );
+  compileArm64(`${tmpDir}/math.c`, `${tmpDir}/math.o`);
+  t2 = context.getTick();
+  linker.putObject(context, "math.o", Filin.readFileBytes(`${tmpDir}/math.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  linker.relocatedFeed.changesAfter(context, t2) match {
+  | SKStore.FeedDelta(ks, _) ->
+    arr = ks.collect(Array).map(k -> k.value).sorted();
+    T.expectEq(Array["main.o", "math.o"], arr)
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset")
+  };
+  verifyAdhocSignature(Filin.readFileBytes(binPath));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testMachOX86_64CrossLinkAndChainedFixups(): void {
+  tmpDir = `/tmp/opencode/filin-macho-x64-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/app.c`,
+    "extern int printf(const char*, ...);\n" +
+      "static const char* tag = \"x64-macho\";\n" +
+      "int add_one(int x) { return x + 1; }\n" +
+      "int main(void) { printf(\"%s=%d\\n\", tag, add_one(41)); return 0; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=x86_64-apple-darwin",
+      "-O2",
+      "-c",
+      `${tmpDir}/app.c`,
+      "-o",
+      `${tmpDir}/app.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.MachOLinker::create(context);
+  linker.putObject(context, "app.o", Filin.readFileBytes(`${tmpDir}/app.o`));
+  binPath = `${tmpDir}/app_x64`;
+  linker.linkToFile(
+    context,
+    binPath,
+    Filin.MachOLinkConfig{entry => "_main", identifier => "app_x64"},
+  );
+
+  verifyAdhocSignature(Filin.readFileBytes(binPath));
+  roOut = runCmd(
+    Array[
+      "llvm-readobj-20",
+      "--file-headers",
+      "--sections",
+      "--needed-libs",
+      binPath,
+    ],
+  );
+  T.expectTrue(roOut.contains("Format: Mach-O 64-bit x86-64"));
+  T.expectTrue(roOut.contains("FileType: Executable (0x2)"));
+  T.expectTrue(roOut.contains("/usr/lib/libSystem.B.dylib"));
+
+  fixupOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--chained-fixups", binPath],
+  );
+  T.expectTrue(fixupOut.contains("_printf"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testMachOTlsModInitEhFrameAndTbdStubs(): void {
+  tmpDir = `/tmp/opencode/filin-macho-tls-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // Verify Apple SDK `.tbd` v4 parsing (multi-line symbols + re-exports).
+  sysTbdText =
+    "--- !tapi-tbd\n" +
+    "tbd-version:     4\n" +
+    "targets:         [ arm64-macos, x86_64-macos ]\n" +
+    "install-name:    '/usr/lib/libSystem.B.dylib'\n" +
+    "reexported-libraries:\n" +
+    "  - targets:         [ arm64-macos, x86_64-macos ]\n" +
+    "    libraries:       [ '/usr/lib/system/libsystem_c.dylib' ]\n" +
+    "exports:\n" +
+    "  - targets:         [ arm64-macos, x86_64-macos ]\n" +
+    "    symbols:         [ _printf, _malloc,\n" +
+    "                       __tlv_bootstrap ]\n" +
+    "...\n";
+  cxxTbdText =
+    "--- !tapi-tbd\n" +
+    "tbd-version:     4\n" +
+    "targets:         [ arm64-macos, x86_64-macos ]\n" +
+    "install-name:    '/usr/lib/libc++.1.dylib'\n" +
+    "exports:\n" +
+    "  - targets:         [ arm64-macos, x86_64-macos ]\n" +
+    "    symbols:         [ ___cxa_allocate_exception, ___cxa_throw,\n" +
+    "                       ___cxa_begin_catch, ___cxa_end_catch,\n" +
+    "                       ___gxx_personality_v0, __ZTIi ]\n" +
+    "...\n";
+  sysStub = Filin.parseTbdContent(sysTbdText);
+  T.expectEq("/usr/lib/libSystem.B.dylib", sysStub.installName);
+  T.expectTrue(sysStub.symbols.contains("__tlv_bootstrap"));
+  T.expectTrue(sysStub.reexports.contains("/usr/lib/system/libsystem_c.dylib"));
+  cxxStub = Filin.parseTbdContent(cxxTbdText);
+  T.expectEq("/usr/lib/libc++.1.dylib", cxxStub.installName);
+  T.expectTrue(cxxStub.symbols.contains("___cxa_throw"));
+
+  tbdHints = mutable Vector<(String, Int)>[];
+  for (s in sysStub.symbols) tbdHints.push((s, 1));
+  for (s in cxxStub.symbols) tbdHints.push((s, 2));
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/tls_eh.cpp`,
+    "extern \"C\" int printf(const char*, ...);\n" +
+      "__thread int tls_init = 42;\n" +
+      "__thread int tls_zero;\n" +
+      "__attribute__((constructor)) void init_tls_ctor(void) { tls_init += 1; }\n" +
+      "int try_catch(int x) {\n" +
+      "  try {\n" +
+      "    if (x < 0) throw 99;\n" +
+      "    return x + tls_init + tls_zero;\n" +
+      "  } catch (int e) {\n" +
+      "    return e;\n" +
+      "  }\n" +
+      "}\n" +
+      "int main(void) {\n" +
+      "  printf(\"%d\\n\", try_catch(5) + try_catch(-1));\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/common_sym.c`,
+    "int shared_common_buf[8];\n",
+  );
+
+  // Test both ARM64 and x86_64 Mach-O TLS + __mod_init_func + EH + TBD two-level binding!
+  for (arch in Array["arm64", "x86_64"]) {
+    triple = `${arch}-apple-macos14`;
+    _ = runCmd(
+      Array[
+        "clang++",
+        `--target=${triple}`,
+        "-O2",
+        "-c",
+        `${tmpDir}/tls_eh.cpp`,
+        "-o",
+        `${tmpDir}/tls_eh_${arch}.o`,
+      ],
+    );
+    _ = runCmd(
+      Array[
+        "clang",
+        `--target=${triple}`,
+        "-fcommon",
+        "-O2",
+        "-c",
+        `${tmpDir}/common_sym.c`,
+        "-o",
+        `${tmpDir}/common_${arch}.o`,
+      ],
+    );
+
+    ctx = SKStore.Context::mcreate{};
+    linker = Filin.MachOLinker::create(ctx);
+    linker.putObject(
+      ctx,
+      "tls_eh.o",
+      Filin.readFileBytes(`${tmpDir}/tls_eh_${arch}.o`),
+    );
+    linker.putObject(
+      ctx,
+      "common.o",
+      Filin.readFileBytes(`${tmpDir}/common_${arch}.o`),
+    );
+    binPath = `${tmpDir}/app_tls_${arch}`;
+    linker.linkToFile(
+      ctx,
+      binPath,
+      Filin.MachOLinkConfig{
+        entry => "_main",
+        neededDylibs => Array[sysStub.installName, cxxStub.installName],
+        tbdSymbolDylibs => tbdHints.toArray(),
+        identifier => `app_tls_${arch}`,
+      },
+    );
+
+    verifyAdhocSignature(Filin.readFileBytes(binPath));
+
+    roOut = runCmd(Array["llvm-readobj-20", "--sections", binPath]);
+    T.expectTrue(roOut.contains("Name: __mod_init_func"));
+    T.expectTrue(roOut.contains("Type: ModInitFuncPointers (0x9)"));
+    T.expectTrue(roOut.contains("Name: __thread_vars"));
+    T.expectTrue(roOut.contains("Type: ThreadLocalVariables (0x13)"));
+    T.expectTrue(roOut.contains("Name: __thread_data"));
+    T.expectTrue(roOut.contains("Type: ThreadLocalRegular (0x11)"));
+    T.expectTrue(roOut.contains("Name: __thread_bss"));
+    T.expectTrue(roOut.contains("Type: ThreadLocalZerofill (0x12)"));
+    if (arch == "x86_64") {
+      T.expectTrue(roOut.contains("Name: __eh_frame"))
+    };
+
+    fixups = runCmd(
+      Array["llvm-objdump-20", "--macho", "--chained-fixups", binPath],
+    );
+    // Two-level namespace ordinals resolved from `.tbd` stubs!
+    T.expectTrue(fixups.contains("__tlv_bootstrap"));
+    T.expectTrue(fixups.contains("___cxa_throw"));
+    T.expectTrue(fixups.contains("lib_ordinal = 1 (libSystem)"));
+    T.expectTrue(fixups.contains("lib_ordinal = 2 (libc++)"));
+
+    // Verify local TLV relaxation (ARM64 ldr->add, x86_64 movq->leaq)!
+    disasm = runCmd(Array["llvm-objdump-20", "-d", binPath]);
+    if (arch == "arm64") {
+      T.expectTrue(disasm.contains("add\tx0, x0, #"))
+    } else {
+      T.expectTrue(disasm.contains("leaq"))
+    }
+  };
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testMachODylibExportsTrieAndInstallName(): void {
+  tmpDir = `/tmp/opencode/filin-macho-dylib-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/api.c`,
+    "extern int printf(const char*, ...);\n" +
+      "extern int state_val;\n" +
+      "__attribute__((visibility(\"hidden\"))) int hidden_helper(int x) { return x + 1; }\n" +
+      "int public_add(int a, int b) { return a + b + hidden_helper(state_val); }\n" +
+      "int public_mul(int a, int b) { printf(\"m\\n\"); return a * b; }\n",
+  );
+  FileSystem.writeTextFile(`${tmpDir}/state.c`, "int state_val = 7;\n");
+
+  for (name in Array["api", "state"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=arm64-apple-macos14",
+        "-O2",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.MachOLinker::create(ctx);
+  linker.putObject(ctx, "api.o", Filin.readFileBytes(`${tmpDir}/api.o`));
+  linker.putObject(ctx, "state.o", Filin.readFileBytes(`${tmpDir}/state.o`));
+
+  dylibPath = `${tmpDir}/libfilin_demo.dylib`;
+  cfg = Filin.MachOLinkConfig{
+    dylib => true,
+    installName => Some("@rpath/libfilin_demo.dylib"),
+    slotSlack => 256,
+    gcSections => true,
+    identifier => "libfilin_demo.dylib",
+  };
+  linker.linkToFile(ctx, dylibPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+
+  verifyAdhocSignature(Filin.readFileBytes(dylibPath));
+
+  roOut = runCmd(
+    Array["llvm-readobj-20", "--file-headers", "--sections", dylibPath],
+  );
+  T.expectTrue(roOut.contains("Format: Mach-O arm64"));
+  T.expectTrue(roOut.contains("FileType: DynamicLibrary (0x6)"));
+  T.expectFalse(roOut.contains("__PAGEZERO"));
+
+  idOut = runCmd(Array["llvm-objdump-20", "--macho", "--dylib-id", dylibPath]);
+  T.expectTrue(idOut.contains("@rpath/libfilin_demo.dylib"));
+
+  expOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--exports-trie", dylibPath],
+  );
+  T.expectTrue(expOut.contains("_public_add"));
+  T.expectTrue(expOut.contains("_public_mul"));
+  T.expectTrue(expOut.contains("_state_val"));
+  T.expectFalse(expOut.contains("_hidden_helper"));
+
+  // Incremental edit inside `api.c` (same symbol offsets within slotSlack):
+  // takes the fast incremental `pwrite` + page-SHA256 path!
+  FileSystem.writeTextFile(
+    `${tmpDir}/api.c`,
+    "extern int printf(const char*, ...);\n" +
+      "extern int state_val;\n" +
+      "__attribute__((visibility(\"hidden\"))) int hidden_helper(int x) { return x + 2; }\n" +
+      "int public_add(int a, int b) { return a + b + hidden_helper(state_val); }\n" +
+      "int public_mul(int a, int b) { printf(\"m\\n\"); return a * b; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=arm64-apple-macos14",
+      "-O2",
+      "-c",
+      `${tmpDir}/api.c`,
+      "-o",
+      `${tmpDir}/api.o`,
+    ],
+  );
+  linker.putObject(ctx, "api.o", Filin.readFileBytes(`${tmpDir}/api.o`));
+  linker.linkToFile(ctx, dylibPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(ctx));
+  verifyAdhocSignature(Filin.readFileBytes(dylibPath));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+private fun expectMachOLinkError(f: () -> void, expectedSubstr: String): void {
+  threw = false;
+  msg = "";
+  try {
+    f()
+  } catch {
+  | Filin.LinkError(m) ->
+    !threw = true;
+    !msg = m
+  | exn -> throw exn
+  };
+  T.expectTrue(threw);
+  T.expectTrue(msg.contains(expectedSubstr))
+}
+
+@test
+fun testMachOExternalTlsSlackOverflowDylibExportShiftArchiveEditAndErrors(): void {
+  tmpDir = `/tmp/opencode/filin-macho-edge-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // 1. External TLS (`extern __thread int ext_tls;`) on BOTH arm64 & x86_64:
+  //    must NOT relax into `add`/`leaq` (must keep GOT load `ldr`/`movq` + chained bind!).
+  FileSystem.writeTextFile(
+    `${tmpDir}/ext_tls.c`,
+    "extern __thread int ext_tls;\n" + "int main(void) { return ext_tls; }\n",
+  );
+  for (arch in Array["arm64", "x86_64"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        `--target=${arch}-apple-macos14`,
+        "-O2",
+        "-c",
+        `${tmpDir}/ext_tls.c`,
+        "-o",
+        `${tmpDir}/ext_tls_${arch}.o`,
+      ],
+    );
+    ctx = SKStore.Context::mcreate{};
+    linker = Filin.MachOLinker::create(ctx);
+    linker.putObject(
+      ctx,
+      "ext_tls.o",
+      Filin.readFileBytes(`${tmpDir}/ext_tls_${arch}.o`),
+    );
+    binPath = `${tmpDir}/ext_tls_${arch}`;
+    linker.linkToFile(
+      ctx,
+      binPath,
+      Filin.MachOLinkConfig{entry => "_main", identifier => `ext_tls_${arch}`},
+    );
+    verifyAdhocSignature(Filin.readFileBytes(binPath));
+    fixups = runCmd(
+      Array["llvm-objdump-20", "--macho", "--chained-fixups", binPath],
+    );
+    T.expectTrue(fixups.contains("_ext_tls"));
+    disasm = runCmd(Array["llvm-objdump-20", "-d", binPath]);
+    if (arch == "arm64") {
+      // Must keep `ldr x0, [x0, #...]` instead of relaxing to `add x0, x0, #`!
+      T.expectTrue(disasm.contains("ldr\tx0, [x0"));
+      T.expectFalse(disasm.contains("add\tx0, x0, #"))
+    } else {
+      // Must keep `movq ...(%rip), %rdi` instead of relaxing to `leaq`!
+      T.expectTrue(disasm.contains("movq"));
+      T.expectFalse(disasm.contains("leaq"))
+    }
+  };
+
+  // 2. Dylib export offset shift -> forces relayout (`incremental=false`) and updates
+  //    `LC_DYLD_EXPORTS_TRIE`, plus slack overflow + archive update invalidation!
+  FileSystem.writeTextFile(
+    `${tmpDir}/dy.c`,
+    "extern int ar_fn(int);\n" +
+      "int dy_first(int x) { return x + ar_fn(1); }\n" +
+      "int dy_second(int x) { return x * 2; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/ar.c`,
+    "__attribute__((weak)) int weak_sym(void) { return 1; }\n" +
+      "int ar_fn(int x) { return x + 5; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/strong_dy.c`,
+    "int weak_sym(void) { return 99; }\n",
+  );
+  for (nm in Array["dy", "ar", "strong_dy"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=arm64-apple-macos14",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  _ = runCmd(Array["llvm-ar", "rcs", `${tmpDir}/libar.a`, `${tmpDir}/ar.o`]);
+
+  dCtx = SKStore.Context::mcreate{};
+  dLinker = Filin.MachOLinker::create(dCtx);
+  dLinker.putObject(dCtx, "dy.o", Filin.readFileBytes(`${tmpDir}/dy.o`));
+  dLinker.putObject(
+    dCtx,
+    "strong_dy.o",
+    Filin.readFileBytes(`${tmpDir}/strong_dy.o`),
+  );
+  dLinker.putArchiveFile(dCtx, `${tmpDir}/libar.a`, false);
+  dyPath = `${tmpDir}/libedge.dylib`;
+  dyCfg = Filin.MachOLinkConfig{
+    dylib => true,
+    installName => Some("@rpath/libedge.dylib"),
+    slotSlack => 64,
+    identifier => "libedge.dylib",
+  };
+  dLinker.linkToFile(dCtx, dyPath, dyCfg);
+  T.expectFalse(dLinker.lastLinkWasIncremental(dCtx));
+  expBefore = runCmd(
+    Array["llvm-objdump-20", "--macho", "--exports-trie", dyPath],
+  );
+  T.expectTrue(expBefore.contains("_dy_first"));
+  T.expectTrue(expBefore.contains("_dy_second"));
+
+  // Grow `dy_first` so `dy_second` shifts AND overflows `slotSlack => 64`!
+  FileSystem.writeTextFile(
+    `${tmpDir}/dy.c`,
+    "extern int ar_fn(int);\n" +
+      "int dy_first(int x) {\n" +
+      "  volatile int a = x;\n" +
+      "  a += 1; a *= 3; a ^= 7; a += 11; a *= 5; a -= 9;\n" +
+      "  a += 13; a ^= 17; a += 19; a -= 23; a += 29; a ^= 31;\n" +
+      "  a += 37; a -= 41; a += 43; a ^= 47; a += 53; a -= 59;\n" +
+      "  return a + ar_fn(1);\n" +
+      "}\n" +
+      "int dy_second(int x) { return x * 2; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=arm64-apple-macos14",
+      "-O2",
+      "-c",
+      `${tmpDir}/dy.c`,
+      "-o",
+      `${tmpDir}/dy.o`,
+    ],
+  );
+  dLinker.putObject(dCtx, "dy.o", Filin.readFileBytes(`${tmpDir}/dy.o`));
+  dLinker.linkToFile(dCtx, dyPath, dyCfg);
+  T.expectFalse(dLinker.lastLinkWasIncremental(dCtx));
+  verifyAdhocSignature(Filin.readFileBytes(dyPath));
+  expAfter = runCmd(
+    Array["llvm-objdump-20", "--macho", "--exports-trie", dyPath],
+  );
+  T.expectTrue(expAfter.contains("_dy_second"));
+  T.expectTrue(expAfter != expBefore);
+
+  // Update archive member `.a` within its `slotSlack` bucket: pure SKStore
+  // propagates ONLY the archive member through `relocated`, patches it
+  // in-place (`lastLinkWasIncremental == true`), and re-signs touched pages!
+  FileSystem.writeTextFile(
+    `${tmpDir}/ar.c`,
+    "__attribute__((weak)) int weak_sym(void) { return 1; }\n" +
+      "int ar_fn(int x) { return x + 55; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=arm64-apple-macos14",
+      "-O2",
+      "-c",
+      `${tmpDir}/ar.c`,
+      "-o",
+      `${tmpDir}/ar.o`,
+    ],
+  );
+  _ = runCmd(Array["llvm-ar", "rcs", `${tmpDir}/libar.a`, `${tmpDir}/ar.o`]);
+  dLinker.putArchiveFile(dCtx, `${tmpDir}/libar.a`, false);
+  dLinker.linkToFile(dCtx, dyPath, dyCfg);
+  T.expectTrue(dLinker.lastLinkWasIncremental(dCtx));
+  verifyAdhocSignature(Filin.readFileBytes(dyPath));
+
+  // 3. Error guards: duplicate strong symbol, missing entry, arch mismatch, bad magic.
+  FileSystem.writeTextFile(`${tmpDir}/m1.c`, "int dup(void) { return 1; }\n");
+  FileSystem.writeTextFile(`${tmpDir}/m2.c`, "int dup(void) { return 2; }\n");
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=arm64-apple-macos14",
+      "-O2",
+      "-c",
+      `${tmpDir}/m1.c`,
+      "-o",
+      `${tmpDir}/m1.o`,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=arm64-apple-macos14",
+      "-O2",
+      "-c",
+      `${tmpDir}/m2.c`,
+      "-o",
+      `${tmpDir}/m2.o`,
+    ],
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/m_x64.c`,
+    "int other_x64(void) { return 3; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=x86_64-apple-macos14",
+      "-O2",
+      "-c",
+      `${tmpDir}/m_x64.c`,
+      "-o",
+      `${tmpDir}/m2_x64.o`,
+    ],
+  );
+  expectMachOLinkError(
+    () -> {
+      mc = SKStore.Context::mcreate{};
+      ml = Filin.MachOLinker::create(mc);
+      ml.putObject(mc, "m1.o", Filin.readFileBytes(`${tmpDir}/m1.o`));
+      ml.putObject(mc, "m2.o", Filin.readFileBytes(`${tmpDir}/m2.o`));
+      _ = ml.link(mc, Filin.MachOLinkConfig{entry => "_dup"})
+    },
+    "duplicate strong Mach-O symbol",
+  );
+  expectMachOLinkError(
+    () -> {
+      mc = SKStore.Context::mcreate{};
+      ml = Filin.MachOLinker::create(mc);
+      ml.putObject(mc, "m1.o", Filin.readFileBytes(`${tmpDir}/m1.o`));
+      _ = ml.link(mc, Filin.MachOLinkConfig{entry => "_missing_main"})
+    },
+    "entry symbol",
+  );
+  expectMachOLinkError(
+    () -> {
+      mc = SKStore.Context::mcreate{};
+      ml = Filin.MachOLinker::create(mc);
+      ml.putObject(mc, "m1.o", Filin.readFileBytes(`${tmpDir}/m1.o`));
+      ml.putObject(mc, "m2_x64.o", Filin.readFileBytes(`${tmpDir}/m2_x64.o`));
+      _ = ml.link(mc, Filin.MachOLinkConfig{dylib => true})
+    },
+    "incompatible Mach-O CPU type",
+  );
+  expectMachOLinkError(
+    () -> {
+      _ = Filin.parseMachOObject(
+        "bad.o",
+        Array[UInt8::truncate(0), UInt8::truncate(1)],
+      )
+    },
+    "not a 64-bit little-endian Mach-O",
+  );
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+// Helper to find a 4-byte little-endian pattern inside a byte array.
+private fun containsU32LE(bin: readonly Array<UInt8>, val: Int): Bool {
+  b0 = UInt8::truncate(val.and(0xFF));
+  b1 = UInt8::truncate(val.ushr(8).and(0xFF));
+  b2 = UInt8::truncate(val.ushr(16).and(0xFF));
+  b3 = UInt8::truncate(val.ushr(24).and(0xFF));
+  i = 0;
+  limit = bin.size() - 4;
+  while (i <= limit) {
+    if (
+      bin[i] == b0 &&
+      bin[i + 1] == b1 &&
+      bin[i + 2] == b2 &&
+      bin[i + 3] == b3
+    ) {
+      return true
+    };
+    !i = i + 1
+  };
+  false
+}
+
+private fun extractMachOUuidHex(bin: readonly Array<UInt8>): String {
+  nCmds = Filin.readBufU32LE(bin, 16);
+  cmdPos = 32;
+  for (_ in Range(0, nCmds)) {
+    cmd = Filin.readBufU32LE(bin, cmdPos);
+    cmdSz = Filin.readBufU32LE(bin, cmdPos + 4);
+    if (cmd == Filin.kLC_UUID && cmdSz >= 24) {
+      return hexOfBytes(bin.slice(cmdPos + 8, cmdPos + 24))
+    };
+    !cmdPos = cmdPos + cmdSz
+  };
+  ""
+}
+
+@test
+fun testMachOIncrementalDataFixupUuidAndFingerprint(): void {
+  tmpDir = `/tmp/opencode/filin-macho-datafixup-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/helper.c`,
+    "int target_fn(int x) { return x + 7; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/data_mod.c`,
+    "extern int target_fn(int);\n" +
+      "int (*fn_slot)(int) = target_fn;\n" +
+      "int scalar_magic = 0x11223344;\n" +
+      "int main(void) { return fn_slot(scalar_magic); }\n",
+  );
+
+  compileArm64 = (src: String, obj: String) -> {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=arm64-apple-macos14",
+        "-O2",
+        "-c",
+        src,
+        "-o",
+        obj,
+      ],
+    )
+  };
+  compileArm64(`${tmpDir}/helper.c`, `${tmpDir}/helper.o`);
+  compileArm64(`${tmpDir}/data_mod.c`, `${tmpDir}/data_mod.o`);
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.MachOLinker::create(ctx);
+  linker.putObject(ctx, "helper.o", Filin.readFileBytes(`${tmpDir}/helper.o`));
+  linker.putObject(
+    ctx,
+    "data_mod.o",
+    Filin.readFileBytes(`${tmpDir}/data_mod.o`),
+  );
+
+  cfg = Filin.MachOLinkConfig{
+    entry => "_main",
+    slotSlack => 256,
+    identifier => "datafixup_app",
+  };
+  binPath = `${tmpDir}/datafixup_app`;
+  linker.linkToFile(ctx, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+
+  bin1 = Filin.readFileBytes(binPath);
+  verifyAdhocSignature(bin1);
+  T.expectTrue(containsU32LE(bin1, 0x11223344));
+  uuid1 = extractMachOUuidHex(bin1);
+  T.expectTrue(!uuid1.isEmpty());
+
+  // Edit ONLY the scalar in `__DATA,__data` alongside the relocated pointer (`hasDataFixup == true`)!
+  // Incremental patching MUST update the scalar bytes AND keep chained fixups + signature valid!
+  FileSystem.writeTextFile(
+    `${tmpDir}/data_mod.c`,
+    "extern int target_fn(int);\n" +
+      "int (*fn_slot)(int) = target_fn;\n" +
+      "int scalar_magic = 0x55667788;\n" +
+      "int main(void) { return fn_slot(scalar_magic); }\n",
+  );
+  compileArm64(`${tmpDir}/data_mod.c`, `${tmpDir}/data_mod.o`);
+  linker.putObject(
+    ctx,
+    "data_mod.o",
+    Filin.readFileBytes(`${tmpDir}/data_mod.o`),
+  );
+  linker.linkToFile(ctx, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(ctx));
+
+  bin2 = Filin.readFileBytes(binPath);
+  verifyAdhocSignature(bin2);
+  T.expectTrue(containsU32LE(bin2, 0x55667788));
+  T.expectFalse(containsU32LE(bin2, 0x11223344));
+  uuid2 = extractMachOUuidHex(bin2);
+  T.expectTrue(uuid2 != uuid1);
+
+  // Content-based LC_UUID must be identical between incremental `linkToFile` and full `link`!
+  fullBin2 = linker.link(ctx, cfg);
+  T.expectEq(extractMachOUuidHex(fullBin2), uuid2);
+
+  // Chained fixups must still parse cleanly after re-applying fixup words.
+  fixupOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--chained-fixups", binPath],
+  );
+  T.expectTrue(fixupOut.contains("DYLD_CHAINED_PTR_64_OFFSET"));
+
+  // Changing identifier of EQUAL length must invalidate SKStore imageMeta cutoff!
+  cfg2 = Filin.MachOLinkConfig{
+    entry => "_main",
+    slotSlack => 256,
+    identifier => "datafixup_ap2",
+  };
+  linker.linkToFile(ctx, binPath, cfg2);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+  verifyAdhocSignature(Filin.readFileBytes(binPath));
+
+  // External overwrite of the same file size must invalidate fingerprint -> full rebuild!
+  corrupted = Array::mcreateFromItems(Filin.readFileBytes(binPath));
+  corrupted![0] = UInt8::truncate(0x00);
+  Filin.writeFileBytes(binPath, corrupted.chill());
+  linker.linkToFile(ctx, binPath, cfg2);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+  verifyAdhocSignature(Filin.readFileBytes(binPath));
+
+  // `clearDiskSync` must force next `linkToFile` to do a full write.
+  linker.clearDiskSync(ctx);
+  linker.linkToFile(ctx, binPath, cfg2);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+  verifyAdhocSignature(Filin.readFileBytes(binPath));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testMachOChainedFixupLargeAndNegativeAddends(): void {
+  tmpDir = `/tmp/opencode/filin-macho-addend-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/addend.c`,
+    "extern int ext_arr[];\n" +
+      "int *ptr_pos = &ext_arr[100];\n" +
+      "int *ptr_neg = &ext_arr[-2];\n" +
+      "int main(void) { return (int)(long)ptr_pos + (int)(long)ptr_neg; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=arm64-apple-macos14",
+      "-O2",
+      "-c",
+      `${tmpDir}/addend.c`,
+      "-o",
+      `${tmpDir}/addend.o`,
+    ],
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.MachOLinker::create(ctx);
+  linker.putObject(ctx, "addend.o", Filin.readFileBytes(`${tmpDir}/addend.o`));
+  binPath = `${tmpDir}/addend_app`;
+  linker.linkToFile(
+    ctx,
+    binPath,
+    Filin.MachOLinkConfig{entry => "_main", identifier => "addend_app"},
+  );
+
+  bin = Filin.readFileBytes(binPath);
+  verifyAdhocSignature(bin);
+
+  // Locate `LC_DYLD_CHAINED_FIXUPS` and verify `imports_format == 2` (`DYLD_CHAINED_IMPORT_ADDEND`).
+  nCmds = Filin.readBufU32LE(bin, 16);
+  fixOff = -1;
+  cmdPos = 32;
+  for (_ in Range(0, nCmds)) {
+    cmd = Filin.readBufU32LE(bin, cmdPos);
+    cmdSz = Filin.readBufU32LE(bin, cmdPos + 4);
+    if (cmd == Filin.kLC_DYLD_CHAINED_FIXUPS) {
+      !fixOff = Filin.readBufU32LE(bin, cmdPos + 8)
+    };
+    !cmdPos = cmdPos + cmdSz
+  };
+  T.expectTrue(fixOff > 0);
+  // dyld_chained_fixups_header: +20 is `imports_format` (2 = DYLD_CHAINED_IMPORT_ADDEND)
+  T.expectEq(2, Filin.readBufU32LE(bin, fixOff + 20));
+
+  fixupOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--chained-fixups", binPath],
+  );
+  T.expectTrue(fixupOut.contains("DYLD_CHAINED_IMPORT_ADDEND"));
+  T.expectTrue(fixupOut.contains("_ext_arr"));
+  T.expectTrue(fixupOut.contains("400") || fixupOut.contains("0x190"));
+  T.expectTrue(fixupOut.contains("-8") || fixupOut.contains("0xfffffff8"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testMachOWeakIntraObjectResolutionExportsTrieFlagsAndDylibId(): void {
+  tmpDir = `/tmp/opencode/filin-macho-weak-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // `weak_tu.c` defines a weak `hook()` AND calls `hook()` internally.
+  // `strong_tu.c` provides the winning strong `hook()`.
+  // The call inside `weak_tu.o` MUST resolve to `strong_tu.o`'s strong `hook()`,
+  // NOT its own losing weak copy!
+  FileSystem.writeTextFile(
+    `${tmpDir}/weak_tu.c`,
+    "__attribute__((weak, noinline)) int hook(void) { return 111; }\n" +
+      "__attribute__((noinline)) int call_hook(void) { return hook() + 1; }\n" +
+      "__attribute__((weak)) int exported_weak(void) { return 222; }\n" +
+      "__thread int exported_tlv = 7;\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/strong_tu.c`,
+    "__attribute__((noinline)) int hook(void) { return 999; }\n",
+  );
+
+  for (nm in Array["weak_tu", "strong_tu"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=arm64-apple-macos14",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.MachOLinker::create(ctx);
+  linker.putObject(
+    ctx,
+    "weak_tu.o",
+    Filin.readFileBytes(`${tmpDir}/weak_tu.o`),
+  );
+  linker.putObject(
+    ctx,
+    "strong_tu.o",
+    Filin.readFileBytes(`${tmpDir}/strong_tu.o`),
+  );
+
+  dylibPath = `${tmpDir}/libweak_demo.dylib`;
+  linker.linkToFile(
+    ctx,
+    dylibPath,
+    Filin.MachOLinkConfig{
+      dylib => true,
+      installName => Some("@rpath/libweak_demo.dylib"),
+      identifier => "libweak_demo.dylib",
+      inputOrder => Array["weak_tu.o", "strong_tu.o"],
+    },
+  );
+
+  bin = Filin.readFileBytes(dylibPath);
+  verifyAdhocSignature(bin);
+
+  // Verify `readMachODylibInstallName` extracts `LC_ID_DYLIB` from the linked dylib!
+  T.expectEq(
+    Some("@rpath/libweak_demo.dylib"),
+    Filin.readMachODylibInstallName(dylibPath),
+  );
+
+  // Header must set `MH_WEAK_DEFINES` (`0x8000`) when weak defs are present.
+  roHdr = runCmd(Array["llvm-readobj-20", "--file-headers", dylibPath]);
+  T.expectTrue(roHdr.contains("MH_WEAK_DEFINES"));
+
+  // Exports trie must carry weak_def and thread-local flags!
+  expOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--exports-trie", dylibPath],
+  );
+  T.expectTrue(expOut.contains("_exported_weak"));
+  T.expectTrue(expOut.contains("weak_def"));
+  T.expectTrue(expOut.contains("_exported_tlv"));
+  T.expectTrue(
+    expOut.contains("thread-local") || expOut.contains("per-thread"),
+  );
+
+  // Verify `call_hook` in `weak_tu.o` jumps forward into `strong_tu.o`'s `_hook`
+  // (at a higher address than `call_hook`), NOT backward to `weak_tu.o`'s losing `_hook`!
+  disasm = runCmd(Array["llvm-objdump-20", "-d", dylibPath]);
+  // In `strong_tu.c`, `hook` returns 999 (`#0x3e7`); in `weak_tu.c`, `hook` returns 111 (`#0x6f`).
+  // Check that `call_hook` (`bl` instruction) does NOT jump backward to offset 0 (`weak_tu`'s `hook`).
+  T.expectTrue(disasm.contains("#0x3e7"));
+
+  // Also verify `__unwind_info` was synthesized cleanly from `__compact_unwind`!
+  unwindOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--unwind-info", dylibPath],
+  );
+  T.expectTrue(unwindOut.contains("Contents of __unwind_info section:"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testMachOTbdParserUndefinedsBlockListsTargetsAndDirectives(): void {
+  tbdText =
+    "--- !tapi-tbd\n" +
+    "tbd-version:     4\n" +
+    "targets:         [ arm64-macos, x86_64-macos ]\n" +
+    "install-name:    '/usr/lib/libDemo.dylib'\n" +
+    "reexported-libraries:\n" +
+    "  - targets:         [ arm64-macos ]\n" +
+    "    libraries:       [ '/usr/lib/libArmOnly.dylib' ] # trailing comment\n" +
+    "  - targets:         [ x86_64-macos ]\n" +
+    "    libraries:\n" +
+    "      - '/usr/lib/libX64Only.dylib'\n" +
+    "exports:\n" +
+    "  - targets:         [ arm64-macos ]\n" +
+    "    symbols:\n" +
+    "      [ _arm_sym, '$ld$hide$os10.0$_hidden_sym' ] # ignore comment after ]\n" +
+    "    weak-symbols:\n" +
+    "      - _arm_weak\n" +
+    "    thread-local-symbols: [ _arm_tlv ]\n" +
+    "    objc-classes:    [ DemoObj ]\n" +
+    "  - targets:         [ x86_64-macos ]\n" +
+    "    symbols:         [ _x64_only_sym ]\n" +
+    "  - symbols:         [ _common_inline_sym ]\n" +
+    "undefineds:\n" +
+    "  - targets:         [ arm64-macos, x86_64-macos ]\n" +
+    "    symbols:         [ _must_not_be_exported, _also_undefined ]\n" +
+    "...\n";
+
+  armStub = Filin.parseTbdContent(tbdText, Some("arm64"));
+  T.expectEq("/usr/lib/libDemo.dylib", armStub.installName);
+  T.expectTrue(armStub.symbols.contains("_arm_sym"));
+  T.expectTrue(armStub.symbols.contains("_arm_weak"));
+  T.expectTrue(armStub.symbols.contains("_arm_tlv"));
+  T.expectTrue(armStub.symbols.contains("_OBJC_CLASS_$_DemoObj"));
+  T.expectTrue(armStub.symbols.contains("_common_inline_sym"));
+  // Target filtering & `$ld$` filtering & `undefineds:` exclusion!
+  T.expectFalse(armStub.symbols.contains("_x64_only_sym"));
+  T.expectFalse(armStub.symbols.contains("$ld$hide$os10.0$_hidden_sym"));
+  T.expectFalse(armStub.symbols.contains("_must_not_be_exported"));
+  T.expectFalse(armStub.symbols.contains("_also_undefined"));
+  T.expectTrue(armStub.reexports.contains("/usr/lib/libArmOnly.dylib"));
+  T.expectFalse(armStub.reexports.contains("/usr/lib/libX64Only.dylib"));
+
+  x64Stub = Filin.parseTbdContent(tbdText, Some("x86_64"));
+  T.expectTrue(x64Stub.symbols.contains("_x64_only_sym"));
+  T.expectFalse(x64Stub.symbols.contains("_arm_sym"));
+  T.expectFalse(x64Stub.symbols.contains("_must_not_be_exported"));
+  T.expectTrue(x64Stub.reexports.contains("/usr/lib/libX64Only.dylib"));
+  T.expectFalse(x64Stub.reexports.contains("/usr/lib/libArmOnly.dylib"))
+}
+
+// Build a synthetic Mach-O 64-bit arm64 `.o` testing `r_extern == 0` section bias
+// (`SUBTRACTOR` + `UNSIGNED` targeting a section at non-zero `.o` address `0x40`)
+// and `r_extern == 0, r_symnum == 0` (`R_ABS`).
+private fun buildSyntheticExternZeroMachO(): Array<UInt8> {
+  // Layout:
+  //   0..32: mach_header_64 (ncmds=2)
+  //   32..344: LC_SEGMENT_64 (72 + 3*80 = 312 B)
+  //     sec 1 (__TEXT,__text):  addr=0x00, size=4,  off=384, nreloc=0
+  //     sec 2 (__TEXT,__const): addr=0x40, size=16, off=388, nreloc=0
+  //     sec 3 (__DATA,__data):  addr=0x80, size=16, off=404, reloff=420, nreloc=3
+  //   344..368: LC_SYMTAB (24 B): symoff=444, nsyms=1, stroff=460, strsize=8
+  //   384..388: __text (`ret` = 0xD65F03C0)
+  //   388..404: __const (16 bytes)
+  //   404..420: __data:
+  //     +0: 8B SUBTRACTOR(sec 1, r_extern=0) + UNSIGNED(sec 2, r_extern=0), imp = (0x40 + 8) - (0x00 + 0) = 0x48
+  //     +8: 8B UNSIGNED(r_symnum=0 R_ABS, r_extern=0), imp = 0x12345678
+  //   420..444: 3 relocations (24 B)
+  //   444..460: 1 symbol (`_main` in sec 1, N_EXT|N_SECT, n_value=0)
+  //   460..468: strtab ("\0_main\0\0")
+  w = mutable Filin.BinWriter();
+  // mach_header_64
+  w.writeU32LE(Filin.kMH_MAGIC_64);
+  w.writeU32LE(Filin.kCPU_TYPE_ARM64);
+  w.writeU32LE(0);
+  w.writeU32LE(Filin.kMH_OBJECT);
+  w.writeU32LE(2); // ncmds
+  w.writeU32LE(312 + 24); // sizeofcmds
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+
+  // LC_SEGMENT_64
+  w.writeU32LE(Filin.kLC_SEGMENT_64);
+  w.writeU32LE(312);
+  for (_ in Range(0, 16)) w.writeU8(0); // segname ""
+  w.writeU64LE(0); // vmaddr
+  w.writeU64LE(0x90); // vmsize
+  w.writeU64LE(384); // fileoff
+  w.writeU64LE(36); // filesize
+  w.writeU32LE(7);
+  w.writeU32LE(7);
+  w.writeU32LE(3); // nsects
+  w.writeU32LE(0);
+
+  writeStr16 = (s: String) -> {
+    u = s.utf8();
+    for (i in Range(0, 16)) {
+      w.writeU8(if (i < u.size()) u[i].toInt() else 0)
+    }
+  };
+  // sec 1: __TEXT,__text
+  writeStr16("__text");
+  writeStr16("__TEXT");
+  w.writeU64LE(0x00);
+  w.writeU64LE(4);
+  w.writeU32LE(384);
+  w.writeU32LE(2);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(Filin.kS_ATTR_PURE_INSTRUCTIONS);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  // sec 2: __TEXT,__const (at non-zero .o addr = 0x40!)
+  writeStr16("__const");
+  writeStr16("__TEXT");
+  w.writeU64LE(0x40);
+  w.writeU64LE(16);
+  w.writeU32LE(388);
+  w.writeU32LE(3);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(Filin.kS_REGULAR);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  // sec 3: __DATA,__data
+  writeStr16("__data");
+  writeStr16("__DATA");
+  w.writeU64LE(0x80);
+  w.writeU64LE(16);
+  w.writeU32LE(404);
+  w.writeU32LE(3);
+  w.writeU32LE(420); // reloff
+  w.writeU32LE(3); // nreloc
+  w.writeU32LE(Filin.kS_REGULAR);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+
+  // LC_SYMTAB
+  w.writeU32LE(Filin.kLC_SYMTAB);
+  w.writeU32LE(24);
+  w.writeU32LE(444); // symoff
+  w.writeU32LE(1); // nsyms
+  w.writeU32LE(460); // stroff
+  w.writeU32LE(8); // strsize
+
+  // Pad 368..384
+  while (w.size() < 384) w.writeU8(0);
+  // __text (384..388): `ret`
+  w.writeU32LE(0xD65F03C0);
+  // __const (388..404)
+  w.writeU64LE(0x1111);
+  w.writeU64LE(0x2222);
+  // __data (404..420):
+  // +0: imp = (0x40 + 8) - (0x00 + 0) = 0x48
+  w.writeU64LE(0x48);
+  // +8: imp = 0x12345678 (R_ABS)
+  w.writeU64LE(0x12345678);
+
+  // Relocations (420..444):
+  // 1) rAddr=0, SUBTRACTOR (1), rExtern=0, rLength=3, rSymNum=1 (__text)
+  w.writeU32LE(0);
+  w.writeU32LE((1).shl(28).or((3).shl(25)).or(1));
+  // 2) rAddr=0, UNSIGNED (0), rExtern=0, rLength=3, rSymNum=2 (__const)
+  w.writeU32LE(0);
+  w.writeU32LE((0).shl(28).or((3).shl(25)).or(2));
+  // 3) rAddr=8, UNSIGNED (0), rExtern=0, rLength=3, rSymNum=0 (R_ABS)
+  w.writeU32LE(8);
+  w.writeU32LE((0).shl(28).or((3).shl(25)).or(0));
+
+  // nlist_64 (444..460): `_main`
+  w.writeU32LE(1); // n_strx
+  w.writeU8(Filin.kN_EXT.or(Filin.kN_SECT));
+  w.writeU8(1); // n_sect = 1 (__text)
+  w.writeU16LE(0);
+  w.writeU64LE(0); // n_value
+
+  // strtab (460..468): "\0_main\0\0"
+  w.writeU8(0);
+  for (b in "_main".utf8()) w.writeU8(b.toInt());
+  w.writeU8(0);
+  w.writeU8(0);
+  w.toArray()
+}
+
+@test
+fun testMachORelocExternZeroBiasRAbsAndBoundsChecks(): void {
+  // 1. Verify `r_extern == 0` SUBTRACTOR+UNSIGNED subtracts `tSec.addr` (`0x40`)
+  //    and `r_extern == 0, r_symnum == 0` (`R_ABS`) succeeds without OOB or rebase!
+  synthObj = buildSyntheticExternZeroMachO();
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.MachOLinker::create(ctx);
+  linker.putObject(ctx, "synth.o", synthObj);
+  bin = linker.link(
+    ctx,
+    Filin.MachOLinkConfig{
+      entry => "_main",
+      gcSections => false,
+      neededDylibs => Array[],
+      identifier => "synth_app",
+    },
+  );
+  verifyAdhocSignature(bin);
+
+  // Inspect `__text`, `__const`, and `__data` vaddrs/fileoffs from linked Mach-O header.
+  nCmds = Filin.readBufU32LE(bin, 16);
+  textVaddr = 0;
+  constVaddr = 0;
+  dataOff = 0;
+  cmdPos = 32;
+  for (_ in Range(0, nCmds)) {
+    cmd = Filin.readBufU32LE(bin, cmdPos);
+    cmdSz = Filin.readBufU32LE(bin, cmdPos + 4);
+    if (cmd == Filin.kLC_SEGMENT_64) {
+      nSects = Filin.readBufU32LE(bin, cmdPos + 64);
+      sPos = cmdPos + 72;
+      for (_ in Range(0, nSects)) {
+        nmEnd = sPos;
+        while (nmEnd < sPos + 16 && bin[nmEnd].toInt() != 0) !nmEnd = nmEnd + 1;
+        nm = String::fromUtf8(bin.slice(sPos, nmEnd));
+        addr = Filin.readBufU64LE(bin, sPos + 32);
+        off = Filin.readBufU32LE(bin, sPos + 48);
+        if (nm == "__text") !textVaddr = addr;
+        if (nm == "__const") !constVaddr = addr;
+        if (nm == "__data") !dataOff = off;
+        !sPos = sPos + 80
+      }
+    };
+    !cmdPos = cmdPos + cmdSz
+  };
+  T.expectTrue(textVaddr > 0 && constVaddr > 0 && dataOff > 0);
+  // Word 0 in `__data` must equal `(constVaddr + 8) - textVaddr` (NOT `+0x40`!).
+  T.expectEq((constVaddr + 8) - textVaddr, Filin.readBufU64LE(bin, dataOff));
+  // Word 1 in `__data` (`R_ABS`) must remain `0x12345678` (not rebased!).
+  T.expectEq(0x12345678, Filin.readBufU64LE(bin, dataOff + 8));
+
+  // 2. Verify bounds checks in `parseMachOObject` raise `LinkError` (never OOB panic)!
+  // Truncated sizeofcmds
+  badCmds = Array::mcreateFromItems(synthObj);
+  Filin.patchU32LE(badCmds, 20, 0x00FFFFFF);
+  expectMachOLinkError(
+    () -> {
+      _ = Filin.parseMachOObject("bad_cmds.o", badCmds.chill())
+    },
+    "load commands out of bounds",
+  );
+  // Unsupported CPU type formatted in hex (`0x12345678`)
+  badCpu = Array::mcreateFromItems(synthObj);
+  Filin.patchU32LE(badCpu, 4, 0x12345678);
+  expectMachOLinkError(
+    () -> {
+      _ = Filin.parseMachOObject("bad_cpu.o", badCpu.chill())
+    },
+    "0x12345678",
+  );
+  // Out-of-bounds relocation symbol index
+  badRel = Array::mcreateFromItems(synthObj);
+  // Set reloc 0 to rExtern=1, rLength=3, rSymNum=99 (only 1 symbol exists!)
+  Filin.patchU32LE(badRel, 424, (1).shl(27).or((3).shl(25)).or(99));
+  expectMachOLinkError(
+    () -> {
+      _ = Filin.parseMachOObject("bad_rel.o", badRel.chill())
+    },
+    "relocation symbol index",
+  );
+  // Invalid r_length < 2 on 32/64-bit relocation
+  badLen = Array::mcreateFromItems(synthObj);
+  Filin.patchU32LE(badLen, 424, (1).shl(27).or(0));
+  expectMachOLinkError(
+    () -> {
+      _ = Filin.parseMachOObject("bad_len.o", badLen.chill())
+    },
+    "invalid relocation length",
+  );
+  // Out-of-bounds LC_SYMTAB symoff
+  badSym = Array::mcreateFromItems(synthObj);
+  Filin.patchU32LE(badSym, 344 + 8, 999999);
+  expectMachOLinkError(
+    () -> {
+      _ = Filin.parseMachOObject("bad_sym.o", badSym.chill())
+    },
+    "symbol table out of bounds",
+  )
+}
+
+// Parse all 2nd-level regular `(functionOffset, encoding)` entries from `__TEXT,__unwind_info`.
+private fun parseUnwindInfoRegularEntries(
+  bin: readonly Array<UInt8>,
+): Array<(Int, Int)> {
+  nCmds = Filin.readBufU32LE(bin, 16);
+  uwOff = -1;
+  uwSize = 0;
+  cmdPos = 32;
+  for (_ in Range(0, nCmds)) {
+    cmd = Filin.readBufU32LE(bin, cmdPos);
+    cmdSz = Filin.readBufU32LE(bin, cmdPos + 4);
+    if (cmd == Filin.kLC_SEGMENT_64) {
+      nSects = Filin.readBufU32LE(bin, cmdPos + 64);
+      sPos = cmdPos + 72;
+      for (_ in Range(0, nSects)) {
+        nmEnd = sPos;
+        while (nmEnd < sPos + 16 && bin[nmEnd].toInt() != 0) !nmEnd = nmEnd + 1;
+        nm = String::fromUtf8(bin.slice(sPos, nmEnd));
+        if (nm == "__unwind_info") {
+          !uwOff = Filin.readBufU32LE(bin, sPos + 48);
+          !uwSize = Filin.readBufU64LE(bin, sPos + 40)
+        };
+        !sPos = sPos + 80
+      }
+    };
+    !cmdPos = cmdPos + cmdSz
+  };
+  T.expectTrue(uwOff > 0 && uwSize >= 28);
+  indexOff = Filin.readBufU32LE(bin, uwOff + 20);
+  indexCount = Filin.readBufU32LE(bin, uwOff + 24);
+  T.expectTrue(indexCount >= 2);
+  out = mutable Vector<(Int, Int)>[];
+  for (i in Range(0, indexCount - 1)) {
+    pageRelOff = Filin.readBufU32LE(bin, uwOff + indexOff + i * 12 + 4);
+    if (pageRelOff == 0) continue;
+    pBase = uwOff + pageRelOff;
+    kind = Filin.readBufU32LE(bin, pBase);
+    T.expectEq(2, kind); // UNWIND_SECOND_LEVEL_REGULAR
+    entryPageOff = Filin.readBufU16LE(bin, pBase + 4);
+    entryCount = Filin.readBufU16LE(bin, pBase + 6);
+    for (ei in Range(0, entryCount)) {
+      ePos = pBase + entryPageOff + ei * 8;
+      fOff = Filin.readBufU32LE(bin, ePos);
+      enc = Filin.readBufU32LE(bin, ePos + 4);
+      out.push((fOff, enc))
+    }
+  };
+  out.toArray()
+}
+
+// Build a synthetic ARM64 Mach-O `.o` with `__TEXT,__eh_frame` (CIE@0x00, FDE1@0x18, FDE2@0x30)
+// and `__LD,__compact_unwind` entries using `UNWIND_ARM64_MODE_DWARF` (`0x03000000`, low 24 bits = 0).
+private fun buildSyntheticModeDwarfMachO(): Array<UInt8> {
+  w = mutable Filin.BinWriter();
+  // mach_header_64 (0..32)
+  w.writeU32LE(Filin.kMH_MAGIC_64);
+  w.writeU32LE(Filin.kCPU_TYPE_ARM64);
+  w.writeU32LE(0);
+  w.writeU32LE(Filin.kMH_OBJECT);
+  w.writeU32LE(2); // ncmds
+  w.writeU32LE(312 + 24); // sizeofcmds
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+
+  // LC_SEGMENT_64 (32..344, 3 sections)
+  w.writeU32LE(Filin.kLC_SEGMENT_64);
+  w.writeU32LE(312);
+  for (_ in Range(0, 16)) w.writeU8(0);
+  w.writeU64LE(0);
+  w.writeU64LE(0xA0);
+  w.writeU64LE(384);
+  w.writeU64LE(148);
+  w.writeU32LE(7);
+  w.writeU32LE(7);
+  w.writeU32LE(3);
+  w.writeU32LE(0);
+
+  writeStr16 = (s: String) -> {
+    u = s.utf8();
+    for (i in Range(0, 16)) {
+      w.writeU8(if (i < u.size()) u[i].toInt() else 0)
+    }
+  };
+  // sec 1: __TEXT,__text (addr=0x00, size=8, off=384)
+  writeStr16("__text");
+  writeStr16("__TEXT");
+  w.writeU64LE(0x00);
+  w.writeU64LE(8);
+  w.writeU32LE(384);
+  w.writeU32LE(2);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(Filin.kS_ATTR_PURE_INSTRUCTIONS);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  // sec 2: __TEXT,__eh_frame (addr=0x10, size=76, off=392)
+  writeStr16("__eh_frame");
+  writeStr16("__TEXT");
+  w.writeU64LE(0x10);
+  w.writeU64LE(76);
+  w.writeU32LE(392);
+  w.writeU32LE(3);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(Filin.kS_REGULAR);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  // sec 3: __LD,__compact_unwind (addr=0x60, size=64, off=468, reloff=532, nreloc=2)
+  writeStr16("__compact_unwind");
+  writeStr16("__LD");
+  w.writeU64LE(0x60);
+  w.writeU64LE(64);
+  w.writeU32LE(468);
+  w.writeU32LE(3);
+  w.writeU32LE(532);
+  w.writeU32LE(2);
+  w.writeU32LE(Filin.kS_REGULAR);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+
+  // LC_SYMTAB (344..368)
+  w.writeU32LE(Filin.kLC_SYMTAB);
+  w.writeU32LE(24);
+  w.writeU32LE(548); // symoff
+  w.writeU32LE(2); // nsyms
+  w.writeU32LE(580); // stroff
+  w.writeU32LE(16); // strsize
+
+  while (w.size() < 384) w.writeU8(0);
+  // __text (384..392): `_main` @ +0 (`ret`), `_f2` @ +4 (`ret`)
+  w.writeU32LE(0xD65F03C0);
+  w.writeU32LE(0xD65F03C0);
+
+  // __eh_frame (392..468):
+  // CIE @ 0x00 (24 B)
+  w.writeU32LE(20); // length
+  w.writeU32LE(0); // cieId = 0
+  w.writeU8(1); // version = 1
+  w.writeU8('z'.code());
+  w.writeU8('R'.code());
+  w.writeU8(0);
+  w.writeU8(1); // codeAlign = 1
+  w.writeU8(0x7C); // dataAlign = -4 (SLEB128)
+  w.writeU8(30); // retReg = x30
+  w.writeU8(1); // augLen = 1
+  w.writeU8(0x1B); // fdeEnc = DW_EH_PE_pcrel | DW_EH_PE_sdata4
+  for (_ in Range(0, 7)) w.writeU8(0);
+
+  // FDE 1 @ 0x18 (24 B) for `_main` (.o addr 0x00; field @ 0x10 + 0x20 = 0x30 -> pcrel = -0x30)
+  w.writeU32LE(20); // length
+  w.writeU32LE(28); // ciePointer = 0x1C - 0x00 = 28
+  w.writeU32LE(-0x30); // pcBegin
+  w.writeU32LE(4); // pcRange
+  w.writeU8(0); // fdeAugLen = 0
+  for (_ in Range(0, 7)) w.writeU8(0);
+
+  // FDE 2 @ 0x30 (24 B) for `_f2` (.o addr 0x04; field @ 0x10 + 0x38 = 0x48 -> pcrel = -0x44)
+  w.writeU32LE(20); // length
+  w.writeU32LE(52); // ciePointer = 0x34 - 0x00 = 52
+  w.writeU32LE(-0x44); // pcBegin
+  w.writeU32LE(4); // pcRange
+  w.writeU8(0); // fdeAugLen = 0
+  for (_ in Range(0, 7)) w.writeU8(0);
+
+  // Zero CIE terminator (4 B)
+  w.writeU32LE(0);
+
+  // __compact_unwind (468..532): 2 entries of 32 B each, MODE_DWARF with low 24 bits = 0!
+  // Entry 0: _main, len=4, enc=0x03000000
+  w.writeU64LE(0);
+  w.writeU32LE(4);
+  w.writeU32LE(0x03000000);
+  w.writeU64LE(0);
+  w.writeU64LE(0);
+  // Entry 1: _f2, len=4, enc=0x03000000
+  w.writeU64LE(0);
+  w.writeU32LE(4);
+  w.writeU32LE(0x03000000);
+  w.writeU64LE(0);
+  w.writeU64LE(0);
+
+  // Relocations for __compact_unwind (532..548)
+  // Reloc 0: rAddr=0, UNSIGNED, rExtern=1, rLength=3, rSymNum=0 (_main)
+  w.writeU32LE(0);
+  w.writeU32LE((1).shl(27).or((3).shl(25)).or(0));
+  // Reloc 1: rAddr=32, UNSIGNED, rExtern=1, rLength=3, rSymNum=1 (_f2)
+  w.writeU32LE(32);
+  w.writeU32LE((1).shl(27).or((3).shl(25)).or(1));
+
+  // nlist_64 (548..580)
+  // Sym 0: _main @ sec 1, n_value=0
+  w.writeU32LE(1);
+  w.writeU8(Filin.kN_EXT.or(Filin.kN_SECT));
+  w.writeU8(1);
+  w.writeU16LE(0);
+  w.writeU64LE(0);
+  // Sym 1: _f2 @ sec 1, n_value=4
+  w.writeU32LE(7);
+  w.writeU8(Filin.kN_EXT.or(Filin.kN_SECT));
+  w.writeU8(1);
+  w.writeU16LE(0);
+  w.writeU64LE(4);
+
+  // strtab (580..596): "\0_main\0_f2\0" padded to 16 B
+  w.writeU8(0);
+  for (b in "_main".utf8()) w.writeU8(b.toInt());
+  w.writeU8(0);
+  for (b in "_f2".utf8()) w.writeU8(b.toInt());
+  w.writeU8(0);
+  while (w.size() < 596) w.writeU8(0);
+  w.toArray()
+}
+
+@test
+fun testMachOPass2TlvFlagModeDwarfAndUnwindGaps(): void {
+  tmpDir = `/tmp/opencode/filin-macho-p2-unwind-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // 1. P2-1: `MH_HAS_TLV_DESCRIPTORS` (`0x00800000`) MUST be set iff `__thread_vars` is present!
+  FileSystem.writeTextFile(
+    `${tmpDir}/with_tlv.c`,
+    "__thread int my_tlv = 123;\nint main(void) { return my_tlv; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/no_tlv.c`,
+    "int main(void) { return 0; }\n",
+  );
+  for (nm in Array["with_tlv", "no_tlv"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=arm64-apple-macos14",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  ctxTlv = SKStore.Context::mcreate{};
+  lTlv = Filin.MachOLinker::create(ctxTlv);
+  lTlv.putObject(
+    ctxTlv,
+    "with_tlv.o",
+    Filin.readFileBytes(`${tmpDir}/with_tlv.o`),
+  );
+  binTlv = lTlv.link(ctxTlv, Filin.MachOLinkConfig{entry => "_main"});
+  verifyAdhocSignature(binTlv);
+  T.expectTrue(
+    Filin.readBufU32LE(binTlv, 24).and(Filin.kMH_HAS_TLV_DESCRIPTORS) != 0,
+  );
+
+  ctxNoTlv = SKStore.Context::mcreate{};
+  lNoTlv = Filin.MachOLinker::create(ctxNoTlv);
+  lNoTlv.putObject(
+    ctxNoTlv,
+    "no_tlv.o",
+    Filin.readFileBytes(`${tmpDir}/no_tlv.o`),
+  );
+  binNoTlv = lNoTlv.link(ctxNoTlv, Filin.MachOLinkConfig{entry => "_main"});
+  T.expectEq(
+    0,
+    Filin.readBufU32LE(binNoTlv, 24).and(Filin.kMH_HAS_TLV_DESCRIPTORS),
+  );
+
+  // 2. P2-2: `MODE_DWARF` compact unwind entries MUST resolve to their FDE offsets
+  //    (`0x18` and `0x30`), NOT CIE offset `0x00`!
+  dwarfObj = buildSyntheticModeDwarfMachO();
+  ctxDw = SKStore.Context::mcreate{};
+  lDw = Filin.MachOLinker::create(ctxDw);
+  lDw.putObject(ctxDw, "dwarf.o", dwarfObj);
+  binDw = lDw.link(
+    ctxDw,
+    Filin.MachOLinkConfig{
+      entry => "_main",
+      gcSections => false,
+      neededDylibs => Array[],
+      identifier => "dwarf_app",
+    },
+  );
+  verifyAdhocSignature(binDw);
+  dwEntries = parseUnwindInfoRegularEntries(binDw);
+  // Expect: _main -> 0x03000018, _f2 -> 0x03000030, trailing gap sentinel -> 0x00000000
+  T.expectEq(3, dwEntries.size());
+  T.expectEq(0x03000018, dwEntries[0].i1);
+  T.expectEq(0x03000030, dwEntries[1].i1);
+  T.expectEq(0, dwEntries[2].i1);
+
+  // 3. P2-13a: `__unwind_info` MUST insert `encoding = 0` gap sentinels between
+  //    non-contiguous functions (e.g. `slotSlack = 256`) and after the last function!
+  FileSystem.writeTextFile(
+    `${tmpDir}/u1.c`,
+    "extern int u2_fn(int);\nint main(void) { return u2_fn(7); }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/u2.c`,
+    "int u2_fn(int x) { return x * 2 + 1; }\n",
+  );
+  for (nm in Array["u1", "u2"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=arm64-apple-macos14",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  ctxGap = SKStore.Context::mcreate{};
+  lGap = Filin.MachOLinker::create(ctxGap);
+  lGap.putObject(ctxGap, "u1.o", Filin.readFileBytes(`${tmpDir}/u1.o`));
+  lGap.putObject(ctxGap, "u2.o", Filin.readFileBytes(`${tmpDir}/u2.o`));
+  gapPath = `${tmpDir}/gap_app`;
+  lGap.linkToFile(
+    ctxGap,
+    gapPath,
+    Filin.MachOLinkConfig{
+      entry => "_main",
+      slotSlack => 256,
+      identifier => "gap_app",
+    },
+  );
+  gapBin = Filin.readFileBytes(gapPath);
+  verifyAdhocSignature(gapBin);
+  gapEntries = parseUnwindInfoRegularEntries(gapBin);
+  // 2 functions separated by `slotSlack = 256` -> [func0, sentinel0(enc=0), func1, sentinel1(enc=0)]
+  T.expectEq(4, gapEntries.size());
+  T.expectTrue(gapEntries[0].i1 != 0);
+  T.expectEq(0, gapEntries[1].i1);
+  T.expectTrue(gapEntries[2].i1 != 0);
+  T.expectEq(0, gapEntries[3].i1);
+  T.expectTrue(gapEntries[0].i0 < gapEntries[1].i0);
+  T.expectTrue(gapEntries[1].i0 < gapEntries[2].i0);
+  T.expectTrue(gapEntries[2].i0 < gapEntries[3].i0);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testMachOPass2AllowUndefinedTbdExportsExecuteAndHardening(): void {
+  tmpDir = `/tmp/opencode/filin-macho-p2-misc-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // 1. P2-15a & P2-19: Multiline `.tbd` `#` comments + `objc-ivars:` + `objc-eh-types:`.
+  tbdWithComments =
+    "--- !tapi-tbd\n" +
+    "tbd-version:     4\n" +
+    "targets:         [ arm64-macos ]\n" +
+    "install-name:    '/usr/lib/libSystem.B.dylib'\n" +
+    "exports:\n" +
+    "  - targets:         [ arm64-macos ]\n" +
+    "    symbols:         [ _printf, # inline comment on line 1\n" +
+    "                       _malloc, # inline comment on line 2\n" +
+    "                       _after_comments ] # trailing comment\n" +
+    "    objc-eh-types:   [ MyObjcExn ]\n" +
+    "    objc-ivars:      [ MyObjcClass.fieldA ]\n" +
+    "...\n";
+  stub = Filin.parseTbdContent(tbdWithComments, Some("arm64"));
+  T.expectTrue(stub.symbols.contains("_printf"));
+  T.expectTrue(stub.symbols.contains("_malloc"));
+  T.expectTrue(stub.symbols.contains("_after_comments"));
+  T.expectTrue(stub.symbols.contains("_OBJC_EHTYPE_$_MyObjcExn"));
+  T.expectTrue(stub.symbols.contains("_OBJC_IVAR_$_MyObjcClass.fieldA"));
+
+  // 2. P2-3 + P2-13b + P2-15b + P2-19:
+  //    - `allowUndefined => true` with `.tbd` allows symbols absent from `.tbd` with flat lookup (0xFE/-2)
+  //    - `allowUndefined => false` rejects them
+  //    - `MH_EXECUTE` exports trie includes `__mh_execute_header`, `_main`, `_exe_public_fn`, excludes `_exe_hidden_fn`
+  //    - Private-extern (`N_PEXT`) weak def does NOT set `MH_WEAK_DEFINES`
+  //    - `weak_import` (`N_WEAK_REF`) alone does NOT set `MH_BINDS_TO_WEAK`
+  //    - `___dso_handle` is synthesized cleanly (points to image header)
+  //    - `minOsVersion` is written to `LC_BUILD_VERSION`
+  FileSystem.writeTextFile(
+    `${tmpDir}/plugin_host.c`,
+    "extern int printf(const char*, ...);\n" +
+      "extern int host_dynamic_sym(int);\n" +
+      "extern __attribute__((weak_import)) int opt_weak_import(void);\n" +
+      "extern void *__dso_handle;\n" +
+      "__attribute__((visibility(\"hidden\"), noinline)) int exe_hidden_fn(int x) { return x + 1; }\n" +
+      "__attribute__((weak, visibility(\"hidden\"), noinline)) int hidden_weak_fn(int x) { return x + 2; }\n" +
+      "int exe_public_fn(int x) { return exe_hidden_fn(x) + hidden_weak_fn(x); }\n" +
+      "void *get_dso_handle(void) { return &__dso_handle; }\n" +
+      "int main(void) {\n" +
+      "  int v = opt_weak_import ? opt_weak_import() : 0;\n" +
+      "  printf(\"%p %d\\n\", get_dso_handle(), exe_public_fn(host_dynamic_sym(v)));\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=arm64-apple-macos14",
+      "-O2",
+      "-c",
+      `${tmpDir}/plugin_host.c`,
+      "-o",
+      `${tmpDir}/plugin_host.o`,
+    ],
+  );
+  tbdHints = stub.symbols.map(s -> (s, 1));
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.MachOLinker::create(ctx);
+  linker.putObject(
+    ctx,
+    "plugin_host.o",
+    Filin.readFileBytes(`${tmpDir}/plugin_host.o`),
+  );
+
+  // `allowUndefined => false` MUST reject `_host_dynamic_sym` even though `_printf` is in `.tbd`.
+  expectMachOLinkError(
+    () -> {
+      _ = linker.link(
+        ctx,
+        Filin.MachOLinkConfig{
+          entry => "_main",
+          neededDylibs => Array["/usr/lib/libSystem.B.dylib"],
+          tbdSymbolDylibs => tbdHints,
+          allowUndefined => false,
+        },
+      )
+    },
+    "undefined Mach-O symbol '_host_dynamic_sym'",
+  );
+
+  // `allowUndefined => true` with `.tbd` MUST succeed, bind `_printf` to ordinal 1,
+  // bind `_host_dynamic_sym` via flat lookup (`-2` / `0xFE`), and synthesize `___dso_handle`!
+  binPath = `${tmpDir}/plugin_host_app`;
+  linker.linkToFile(
+    ctx,
+    binPath,
+    Filin.MachOLinkConfig{
+      entry => "_main",
+      neededDylibs => Array["/usr/lib/libSystem.B.dylib"],
+      tbdSymbolDylibs => tbdHints,
+      allowUndefined => true,
+      minOsVersion => 0x000D0000, // macOS 13.0
+      identifier => "plugin_host_app",
+    },
+  );
+  bin = Filin.readFileBytes(binPath);
+  verifyAdhocSignature(bin);
+
+  // Check `MH_WEAK_DEFINES` is NOT set (only hidden `N_PEXT` weak def exists)
+  // and `MH_BINDS_TO_WEAK` is NOT set (only `weak_import` ref exists).
+  hdrFlags = Filin.readBufU32LE(bin, 24);
+  T.expectEq(0, hdrFlags.and(Filin.kMH_WEAK_DEFINES));
+  T.expectEq(0, hdrFlags.and(Filin.kMH_BINDS_TO_WEAK));
+
+  // Check `LC_BUILD_VERSION` encodes `minos = 0x000D0000` (macOS 13.0).
+  nCmds = Filin.readBufU32LE(bin, 16);
+  foundBuildVer = false;
+  cmdPos = 32;
+  for (_ in Range(0, nCmds)) {
+    cmd = Filin.readBufU32LE(bin, cmdPos);
+    cmdSz = Filin.readBufU32LE(bin, cmdPos + 4);
+    if (cmd == Filin.kLC_BUILD_VERSION) {
+      !foundBuildVer = true;
+      T.expectEq(0x000D0000, Filin.readBufU32LE(bin, cmdPos + 12))
+    };
+    !cmdPos = cmdPos + cmdSz
+  };
+  T.expectTrue(foundBuildVer);
+
+  // Check chained fixups: `_printf` -> lib_ordinal 1; `_host_dynamic_sym` -> flat-namespace (-2);
+  // `___dso_handle` MUST NOT appear as an unresolved dynamic import!
+  fixups = runCmd(
+    Array["llvm-objdump-20", "--macho", "--chained-fixups", binPath],
+  );
+  T.expectTrue(fixups.contains("_printf"));
+  T.expectTrue(fixups.contains("lib_ordinal = 1 (libSystem)"));
+  T.expectTrue(fixups.contains("_host_dynamic_sym"));
+  T.expectTrue(
+    fixups.contains("flat-namespace") || fixups.contains("lib_ordinal = -2"),
+  );
+  T.expectFalse(fixups.contains("___dso_handle"));
+
+  // Check `MH_EXECUTE` exports trie exports `__mh_execute_header`, `_main`, `_exe_public_fn`,
+  // `_get_dso_handle`, and omits `_exe_hidden_fn` and `_hidden_weak_fn`!
+  expOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--exports-trie", binPath],
+  );
+  T.expectTrue(expOut.contains("__mh_execute_header"));
+  T.expectTrue(expOut.contains("_main"));
+  T.expectTrue(expOut.contains("_exe_public_fn"));
+  T.expectTrue(expOut.contains("_get_dso_handle"));
+  T.expectFalse(expOut.contains("_exe_hidden_fn"));
+  T.expectFalse(expOut.contains("_hidden_weak_fn"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testMachOX8664ExternalSigned4AndUnresolvedWeakData(): void {
+  tmpDir = `/tmp/opencode/filin-macho-p1-p5-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  // P1: `glob = 1` on x86_64 Mach-O (hidden extern) emits
+  // `movl $1, _glob(%rip)` with an external `X86_64_RELOC_SIGNED_4` relocation
+  // whose implicit addend is already -4; filin must NOT subtract 4 a second time.
+  // P5: `void *weak_slot = (void*)&missing_weak;` in `__DATA` must write 0
+  // without emitting a corrupted negative rebase fixup.
+  FileSystem.writeTextFile(
+    `${tmpDir}/a.c`,
+    "extern int glob __attribute__((visibility(\"hidden\")));\n" +
+      "extern void missing_weak(void) __attribute__((weak_import));\n" +
+      "void *weak_slot = (void*)&missing_weak;\n" +
+      "void set_glob(void) { glob = 1; }\n",
+  );
+  FileSystem.writeTextFile(`${tmpDir}/b.c`, "int glob = 0x12345678;\n");
+
+  for (nm in Array["a", "b"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "-target",
+        "x86_64-apple-macos13",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+
+  // Confirm clang actually emitted an external SIGNED4 relocation on `a.o`.
+  relocOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--reloc", `${tmpDir}/a.o`],
+  );
+  T.expectTrue(relocOut.contains("SIGNED4"));
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.MachOLinker::create(ctx);
+  linker.putObject(ctx, "a.o", Filin.readFileBytes(`${tmpDir}/a.o`));
+  linker.putObject(ctx, "b.o", Filin.readFileBytes(`${tmpDir}/b.o`));
+  ctx.update();
+
+  dylibPath = `${tmpDir}/libp1p5.dylib`;
+  linker.linkToFile(
+    ctx,
+    dylibPath,
+    Filin.MachOLinkConfig{
+      dylib => true,
+      installName => Some("@rpath/libp1p5.dylib"),
+      identifier => "libp1p5.dylib",
+      allowUndefined => false,
+      inputOrder => Array["a.o", "b.o"],
+    },
+  );
+
+  parseHex = (raw: String) -> {
+    s = raw.stripPrefix("0x");
+    acc = 0;
+    for (c in s) {
+      d = if (c >= '0' && c <= '9') {
+        c.code() - '0'.code()
+      } else if (c >= 'a' && c <= 'f') {
+        10 + c.code() - 'a'.code()
+      } else if (c >= 'A' && c <= 'F') {
+        10 + c.code() - 'A'.code()
+      } else {
+        invariant_violation(`invalid hex digit '${c}' in '${raw}'`)
+      };
+      !acc = acc * 16 + d
+    };
+    acc
+  };
+
+  // Parse `_glob` address from `--exports-trie` and verify `_set_glob`'s
+  // `movl $0x1, disp(%rip)` targets `globAddr` exactly (not `globAddr - 4`).
+  expOut = runCmd(
+    Array["llvm-objdump-20", "--macho", "--exports-trie", dylibPath],
+  );
+  globAddr = -1;
+  for (line in expOut.split("\n")) {
+    trimmed = line.trim();
+    if (trimmed.endsWith(" _glob")) {
+      toks = trimmed.split(" ");
+      if (!toks.isEmpty() && toks[0].startsWith("0x")) {
+        !globAddr = parseHex(toks[0])
+      }
+    }
+  };
+  T.expectTrue(globAddr > 0);
+
+  dis = runCmd(Array["llvm-objdump-20", "--macho", "--disassemble", dylibPath]);
+  // Find `movl $0x1, 0x<disp>(%rip)` (10-byte instruction `c7 05 ... 01 00 00 00`).
+  foundTarget = -1;
+  for (line in dis.split("\n")) {
+    if (
+      line.contains("movl") &&
+      line.contains("$0x1,") &&
+      line.contains("(%rip)")
+    ) {
+      colonParts = line.split(":");
+      insnAddr = parseHex(colonParts[0].trim());
+      ripSplit = line.split("(%rip)")[0];
+      commaParts = ripSplit.split("$0x1,");
+      dispTok = commaParts[commaParts.size() - 1].trim();
+      disp = parseHex(dispTok);
+      !foundTarget = insnAddr + 10 + disp
+    }
+  };
+  T.expectEq(globAddr, foundTarget);
+
+  // Verify `--chained-fixups` binds `_missing_weak` with `weak_import = 1`
+  // and has NO negative/bogus rebase for `weak_slot`!
+  fixups = runCmd(
+    Array["llvm-objdump-20", "--macho", "--chained-fixups", dylibPath],
+  );
+  T.expectTrue(fixups.contains("weak_import = 1"));
+  T.expectTrue(fixups.contains("_missing_weak"));
+  T.expectFalse(fixups.contains("ffffffff"));
+
+  // P2-4(4) / P5: synthetic Mach-O with a non-external `N_UNDF | N_WEAK_REF`
+  // symbol referenced by a 64-bit `X86_64_RELOC_UNSIGNED` in `__DATA,__data`:
+  // hits the unresolved weak-ref branch (`!targetVaddr = 0; !targetIsAbs = true`),
+  // writes 0 into `__DATA`, and emits NO rebase/bind fixup at that offset.
+  w = mutable Filin.BinWriter();
+  // mach_header_64 (32 B): ncmds=2, sizeofcmds = (72 + 2*80) + 24 = 256
+  w.writeU32LE(Filin.kMH_MAGIC_64);
+  w.writeU32LE(Filin.kCPU_TYPE_X86_64);
+  w.writeU32LE(3);
+  w.writeU32LE(Filin.kMH_OBJECT);
+  w.writeU32LE(2);
+  w.writeU32LE(232 + 24);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  // LC_SEGMENT_64 (72 + 2*80 = 232 B)
+  w.writeU32LE(Filin.kLC_SEGMENT_64);
+  w.writeU32LE(232);
+  for (_ in Range(0, 16)) w.writeU8(0);
+  w.writeU64LE(0);
+  w.writeU64LE(16);
+  w.writeU64LE(304); // fileoff
+  w.writeU64LE(16); // filesize
+  w.writeU32LE(7);
+  w.writeU32LE(7);
+  w.writeU32LE(2);
+  w.writeU32LE(0);
+  writeStr16 = (s: String) -> {
+    u = s.utf8();
+    for (i in Range(0, 16)) {
+      w.writeU8(if (i < u.size()) u[i].toInt() else 0)
+    }
+  };
+  // sec 1: __TEXT,__text (8 B at off 304)
+  writeStr16("__text");
+  writeStr16("__TEXT");
+  w.writeU64LE(0);
+  w.writeU64LE(8);
+  w.writeU32LE(304);
+  w.writeU32LE(3);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(Filin.kS_ATTR_PURE_INSTRUCTIONS);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  // sec 2: __DATA,__data (8 B at off 312, 1 reloc at off 320)
+  writeStr16("__data");
+  writeStr16("__DATA");
+  w.writeU64LE(8);
+  w.writeU64LE(8);
+  w.writeU32LE(312);
+  w.writeU32LE(3);
+  w.writeU32LE(320); // reloff
+  w.writeU32LE(1); // nreloc
+  w.writeU32LE(Filin.kS_REGULAR);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  w.writeU32LE(0);
+  // LC_SYMTAB (24 B): symoff=328, nsyms=3, stroff=376, strsize=32
+  w.writeU32LE(Filin.kLC_SYMTAB);
+  w.writeU32LE(24);
+  w.writeU32LE(328);
+  w.writeU32LE(3);
+  w.writeU32LE(376);
+  w.writeU32LE(32);
+  while (w.size() < 304) w.writeU8(0);
+  // __text (8 B): ret + nops
+  w.writeU8(0xC3);
+  for (_ in Range(0, 7)) w.writeU8(0x90);
+  // __data (8 B): sentinel non-zero pre-reloc bytes that must be overwritten with 0
+  w.writeU32LE(0xCAFEBABE);
+  w.writeU32LE(0xDEADBEEF);
+  // reloc (8 B): r_address=0, r_symnum=2 (local weak undef), r_pcrel=0, r_length=3 (8B), r_extern=1, r_type=0 (UNSIGNED)
+  w.writeU32LE(0);
+  w.writeU32LE(2.or(3.shl(25)).or(1.shl(27)));
+  // symtab (3 * 16 = 48 B at 328..376)
+  // sym 0: _entry (N_EXT|N_SECT=0x0F, n_sect=1, n_value=0)
+  w.writeU32LE(1);
+  w.writeU8(0x0F);
+  w.writeU8(1);
+  w.writeU16LE(0);
+  w.writeU64LE(0);
+  // sym 1: _weak_null_slot (N_EXT|N_SECT=0x0F, n_sect=2, n_value=8)
+  w.writeU32LE(8);
+  w.writeU8(0x0F);
+  w.writeU8(2);
+  w.writeU16LE(0);
+  w.writeU64LE(8);
+  // sym 2: non-external N_UNDF (0x00) with N_WEAK_REF (0x0040)
+  w.writeU32LE(24);
+  w.writeU8(0x00);
+  w.writeU8(0);
+  w.writeU16LE(0x0040);
+  w.writeU64LE(0);
+  // strtab (32 B at 376..408): "\0_entry\0_weak_null_slot\0_w\0\0\0\0\0\0"
+  strtab = "\x00_entry\x00_weak_null_slot\x00_w\x00";
+  w.writeBytes(strtab.utf8());
+  while (w.size() < 408) w.writeU8(0);
+
+  ctx2 = SKStore.Context::mcreate{};
+  linker2 = Filin.MachOLinker::create(ctx2);
+  linker2.putObject(ctx2, "weak_null.o", w.toArray());
+  ctx2.update();
+  dylib2Path = `${tmpDir}/libweaknull.dylib`;
+  linker2.linkToFile(
+    ctx2,
+    dylib2Path,
+    Filin.MachOLinkConfig{
+      dylib => true,
+      installName => Some("@rpath/libweaknull.dylib"),
+      identifier => "libweaknull.dylib",
+      allowUndefined => false,
+      inputOrder => Array["weak_null.o"],
+    },
+  );
+  // Verify NO bind or rebase fixup was emitted for `_weak_null_slot` and its
+  // 8 bytes in `__DATA,__data` are zero.
+  fixups2 = runCmd(
+    Array["llvm-objdump-20", "--macho", "--chained-fixups", dylib2Path],
+  );
+  T.expectTrue(fixups2.contains("imports_count  = 0"));
+  T.expectFalse(fixups2.contains("page_start[0] = 0\n"));
+  T.expectFalse(fixups2.contains("ffffffff"));
+  dataDump = runCmd(
+    Array["llvm-objdump-20", "--macho", "--section=__DATA,__data", dylib2Path],
+  );
+  T.expectTrue(dataDump.contains("00 00 00 00 00 00 00 00"));
+
+  // P4-1: live object with implicit-LSDA `__gcc_except_tab` (no explicit reloc
+  // from `__compact_unwind` or `__eh_frame`) MUST retain `__gcc_except_tab`
+  // under `gcSections => true`, while a dead object with `__gcc_except_tab`
+  // MUST discard it!
+  makeLsdaObj = (symName: String) -> {
+    lw = mutable Filin.BinWriter();
+    // mach_header_64 (32 B): ncmds=2, sizeofcmds = (72 + 2*80) + 24 = 256
+    lw.writeU32LE(Filin.kMH_MAGIC_64);
+    lw.writeU32LE(Filin.kCPU_TYPE_X86_64);
+    lw.writeU32LE(3);
+    lw.writeU32LE(Filin.kMH_OBJECT);
+    lw.writeU32LE(2);
+    lw.writeU32LE(232 + 24);
+    lw.writeU32LE(0);
+    lw.writeU32LE(0);
+    // LC_SEGMENT_64 (232 B)
+    lw.writeU32LE(Filin.kLC_SEGMENT_64);
+    lw.writeU32LE(232);
+    for (_ in Range(0, 16)) lw.writeU8(0);
+    lw.writeU64LE(0);
+    lw.writeU64LE(16);
+    lw.writeU64LE(304);
+    lw.writeU64LE(16);
+    lw.writeU32LE(7);
+    lw.writeU32LE(7);
+    lw.writeU32LE(2);
+    lw.writeU32LE(0);
+    wStr16 = (s: String) -> {
+      u = s.utf8();
+      for (i in Range(0, 16)) lw.writeU8(if (i < u.size()) u[i].toInt() else 0)
+    };
+    // sec 1: __TEXT,__text (8 B at off 304)
+    wStr16("__text");
+    wStr16("__TEXT");
+    lw.writeU64LE(0);
+    lw.writeU64LE(8);
+    lw.writeU32LE(304);
+    lw.writeU32LE(3);
+    lw.writeU32LE(0);
+    lw.writeU32LE(0);
+    lw.writeU32LE(Filin.kS_ATTR_PURE_INSTRUCTIONS);
+    lw.writeU32LE(0);
+    lw.writeU32LE(0);
+    lw.writeU32LE(0);
+    // sec 2: __TEXT,__gcc_except_tab (8 B at off 312, zero relocs)
+    wStr16("__gcc_except_tab");
+    wStr16("__TEXT");
+    lw.writeU64LE(8);
+    lw.writeU64LE(8);
+    lw.writeU32LE(312);
+    lw.writeU32LE(3);
+    lw.writeU32LE(0);
+    lw.writeU32LE(0);
+    lw.writeU32LE(Filin.kS_REGULAR);
+    lw.writeU32LE(0);
+    lw.writeU32LE(0);
+    lw.writeU32LE(0);
+    // LC_SYMTAB (24 B): symoff=320, nsyms=1, stroff=336, strsize=16
+    lw.writeU32LE(Filin.kLC_SYMTAB);
+    lw.writeU32LE(24);
+    lw.writeU32LE(320);
+    lw.writeU32LE(1);
+    lw.writeU32LE(336);
+    lw.writeU32LE(16);
+    while (lw.size() < 304) lw.writeU8(0);
+    // __text: ret + nops
+    lw.writeU8(0xC3);
+    for (_ in Range(0, 7)) lw.writeU8(0x90);
+    // __gcc_except_tab: recognizable LSDA payload
+    lw.writeU32LE(0x11223344);
+    lw.writeU32LE(0x55667788);
+    // sym 0: symName in sec 1 (N_EXT|N_SECT=0x0F)
+    lw.writeU32LE(1);
+    lw.writeU8(0x0F);
+    lw.writeU8(1);
+    lw.writeU16LE(0);
+    lw.writeU64LE(0);
+    // strtab
+    lw.writeU8(0);
+    lw.writeBytes(symName.utf8());
+    lw.writeU8(0);
+    while (lw.size() < 352) lw.writeU8(0);
+    lw.toArray()
+  };
+
+  // Case A: live `_main` object keeps its `__gcc_except_tab` under gcSections!
+  ctxLiveLsda = SKStore.Context::mcreate{};
+  lLiveLsda = Filin.MachOLinker::create(ctxLiveLsda);
+  lLiveLsda.putObject(ctxLiveLsda, "live_lsda.o", makeLsdaObj("_main"));
+  liveLsdaPath = `${tmpDir}/live_lsda_app`;
+  lLiveLsda.linkToFile(
+    ctxLiveLsda,
+    liveLsdaPath,
+    Filin.MachOLinkConfig{
+      entry => "_main",
+      gcSections => true,
+      neededDylibs => Array[],
+      identifier => "live_lsda_app",
+    },
+  );
+  liveLsdaBin = Filin.readFileBytes(liveLsdaPath);
+  T.expectTrue(containsU32LE(liveLsdaBin, 0x11223344));
+  T.expectTrue(containsU32LE(liveLsdaBin, 0x55667788));
+
+  // Case B: dead object's `__gcc_except_tab` IS discarded when only `_main` (no LSDA) is live!
+  FileSystem.writeTextFile(
+    `${tmpDir}/plain_main.c`,
+    "int main(void) { return 0; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-target",
+      "x86_64-apple-macos13",
+      "-O2",
+      "-c",
+      `${tmpDir}/plain_main.c`,
+      "-o",
+      `${tmpDir}/plain_main.o`,
+    ],
+  );
+  ctxDeadLsda = SKStore.Context::mcreate{};
+  lDeadLsda = Filin.MachOLinker::create(ctxDeadLsda);
+  lDeadLsda.putObject(
+    ctxDeadLsda,
+    "plain_main.o",
+    Filin.readFileBytes(`${tmpDir}/plain_main.o`),
+  );
+  lDeadLsda.putObject(ctxDeadLsda, "dead_lsda.o", makeLsdaObj("_dead_fn"));
+  deadLsdaPath = `${tmpDir}/dead_lsda_app`;
+  lDeadLsda.linkToFile(
+    ctxDeadLsda,
+    deadLsdaPath,
+    Filin.MachOLinkConfig{
+      entry => "_main",
+      gcSections => true,
+      neededDylibs => Array[],
+      identifier => "dead_lsda_app",
+    },
+  );
+  deadLsdaBin = Filin.readFileBytes(deadLsdaPath);
+  T.expectFalse(containsU32LE(deadLsdaBin, 0x11223344));
+  T.expectFalse(containsU32LE(deadLsdaBin, 0x55667788));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+module end;

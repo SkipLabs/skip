@@ -1,0 +1,2514 @@
+/*****************************************************************************/
+/* Unit & end-to-end tests for filin (Wasm32 incremental linker on SKStore). */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module FilinTest;
+
+@debug
+@no_inline
+private fun runCmd(cmd: Array<String>): String {
+  p = System.subprocess(cmd).fromSuccess();
+  if (!p.success()) {
+    invariant_violation(`command failed: ${cmd.join(" ")}\n${p.stderr}`)
+  };
+  p.stdout.trim()
+}
+
+@debug
+@no_inline
+private fun makeTempDir(prefix: String): String {
+  runCmd(Array["mktemp", "-d", `/tmp/${prefix}-XXXXXX`])
+}
+
+@debug
+@no_inline
+private fun hasNode(): Bool {
+  System.subprocess(Array["node", "--version"]) match {
+  | Success(p) -> p.success()
+  | Failure _ -> false
+  }
+}
+
+private class LinkedWasmSummary(
+  imports: Array<(String, String, Int)>,
+  exports: Array<(String, Int, Int)>,
+  numDefinedFuncs: Int,
+  numTables: Int,
+  numTags: Int,
+  numGlobals: Int,
+  hasStartSection: Bool,
+  codeBodies: Array<Array<UInt8>>,
+  dataSegments: Array<Array<UInt8>>,
+  hasNameSection: Bool,
+) {
+  fun hasExport(name: String): Bool {
+    this.exports.any(e -> e.i0 == name)
+  }
+
+  fun exportCount(name: String): Int {
+    c = 0;
+    for (e in this.exports) {
+      if (e.i0 == name) !c = c + 1
+    };
+    c
+  }
+
+  fun hasImport(modName: String, fieldName: String): Bool {
+    this.imports.any(imp -> imp.i0 == modName && imp.i1 == fieldName)
+  }
+}
+
+private fun skipWasmInitExpr(r: mutable Filin.BinReader): void {
+  loop {
+    op = r.readU8();
+    op match {
+    | 0x0B -> break void
+    | 0x41 -> _ = r.readSleb()
+    | 0x42 -> _ = r.readSleb()
+    | 0x43 -> r.skip(4)
+    | 0x44 -> r.skip(8)
+    | 0x23 -> _ = r.readUleb()
+    | 0xD0 -> _ = r.readU8()
+    | 0xD2 -> _ = r.readUleb()
+    | _ -> invariant_violation(`unexpected init_expr opcode ${op}`)
+    }
+  }
+}
+
+private fun inspectLinkedWasm(bytes: Array<UInt8>): LinkedWasmSummary {
+  r = Filin.BinReader::create(bytes);
+  T.expectTrue(bytes.size() >= 8);
+  T.expectEq(0x6D736100, r.readU32LE());
+  T.expectEq(1, r.readU32LE());
+
+  imports = mutable Vector<(String, String, Int)>[];
+  exports = mutable Vector<(String, Int, Int)>[];
+  numDefinedFuncs = 0;
+  numTables = 0;
+  numTags = 0;
+  numGlobals = 0;
+  hasStartSection = false;
+  codeBodies = mutable Vector<Array<UInt8>>[];
+  dataSegments = mutable Vector<Array<UInt8>>[];
+  hasNameSection = false;
+
+  while (!r.eof()) {
+    secId = r.readU8();
+    secSize = r.readUleb();
+    secStart = r.pos;
+    secEnd = secStart + secSize;
+    T.expectTrue(secEnd <= bytes.size());
+    sr = Filin.BinReader::create(bytes, secStart, secEnd);
+    secId match {
+    | 2 -> // IMPORT
+      cnt = sr.readUleb();
+      for (_ in Range(0, cnt)) {
+        mName = sr.readString();
+        fName = sr.readString();
+        kind = sr.readU8();
+        kind match {
+        | 0 -> _ = sr.readUleb()
+        | 1 ->
+          _ = sr.readU8();
+          fl = sr.readU8();
+          _ = sr.readUleb();
+          if (fl.and(1) != 0) _ = sr.readUleb()
+        | 2 ->
+          fl = sr.readU8();
+          _ = sr.readUleb();
+          if (fl.and(1) != 0) _ = sr.readUleb()
+        | 3 ->
+          _ = sr.readU8();
+          _ = sr.readU8()
+        | 4 ->
+          _ = sr.readU8();
+          _ = sr.readUleb()
+        | _ -> invariant_violation(`unknown import kind ${kind}`)
+        };
+        imports.push((mName, fName, kind))
+      }
+    | 3 -> !numDefinedFuncs = sr.readUleb()
+    | 4 -> !numTables = sr.readUleb()
+    | 6 -> !numGlobals = sr.readUleb()
+    | 7 -> // EXPORT
+      cnt = sr.readUleb();
+      for (_ in Range(0, cnt)) {
+        nm = sr.readString();
+        kind = sr.readU8();
+        idx = sr.readUleb();
+        exports.push((nm, kind, idx))
+      }
+    | 8 -> !hasStartSection = true
+    | 10 -> // CODE
+      cnt = sr.readUleb();
+      for (_ in Range(0, cnt)) {
+        len = sr.readUleb();
+        body = sr.readBytes(len);
+        T.expectTrue(!body.isEmpty() && body[body.size() - 1].toInt() == 0x0B);
+        codeBodies.push(body)
+      }
+    | 11 -> // DATA
+      cnt = sr.readUleb();
+      for (_ in Range(0, cnt)) {
+        mode = sr.readUleb();
+        if (mode == 0) {
+          skipWasmInitExpr(sr)
+        } else if (mode == 2) {
+          _ = sr.readUleb();
+          skipWasmInitExpr(sr)
+        };
+        len = sr.readUleb();
+        dataSegments.push(sr.readBytes(len))
+      }
+    | 13 -> !numTags = sr.readUleb()
+    | 0 ->
+      cname = sr.readString();
+      if (cname == "name") !hasNameSection = true
+    | _ -> void
+    };
+    r.!pos = secEnd
+  };
+
+  T.expectEq(numDefinedFuncs, codeBodies.size());
+  LinkedWasmSummary(
+    imports.toArray(),
+    exports.toArray(),
+    numDefinedFuncs,
+    numTables,
+    numTags,
+    numGlobals,
+    hasStartSection,
+    codeBodies.toArray(),
+    dataSegments.toArray(),
+    hasNameSection,
+  )
+}
+
+private fun expectWasmLinkError(f: () -> void, expectedSubstr: String): void {
+  threw = false;
+  msg = "";
+  try {
+    f()
+  } catch {
+  | Filin.LinkError(m) ->
+    !threw = true;
+    !msg = m
+  | exn -> throw exn
+  };
+  T.expectTrue(threw);
+  T.expectTrue(msg.contains(expectedSubstr))
+}
+
+private fun expectWasmFallbackError(
+  f: () -> void,
+  expectedSubstr: String,
+): void {
+  threw = false;
+  msg = "";
+  try {
+    f()
+  } catch {
+  | Filin.FallbackRequestedError(m) ->
+    !threw = true;
+    !msg = m
+  | exn -> throw exn
+  };
+  T.expectTrue(threw);
+  T.expectTrue(msg.contains(expectedSubstr))
+}
+
+@test
+fun testLeb128AndPatchers(): void {
+  w = mutable Filin.BinWriter();
+  w.writeUleb(0);
+  w.writeUleb(127);
+  w.writeUleb(128);
+  w.writeUleb(65536);
+  w.writeSleb(-1);
+  w.writeSleb(-12345);
+  w.writeSleb(12345);
+  w.writeU32LE(0x12345678);
+
+  r = Filin.BinReader::create(w.toArray());
+  T.expectEq(0, r.readUleb());
+  T.expectEq(127, r.readUleb());
+  T.expectEq(128, r.readUleb());
+  T.expectEq(65536, r.readUleb());
+  T.expectEq(-1, r.readSleb());
+  T.expectEq(-12345, r.readSleb());
+  T.expectEq(12345, r.readSleb());
+  T.expectEq(0x12345678, r.readU32LE());
+
+  // 5-byte padded ULEB / SLEB patchers
+  buf = Array::mfill(5, UInt8::truncate(0));
+  Filin.patchUleb5(buf, 0, 70000);
+  T.expectEq(70000, Filin.BinReader::create(buf.chill()).readUleb());
+
+  Filin.patchSleb5(buf, 0, -4242);
+  T.expectEq(-4242, Filin.BinReader::create(buf.chill()).readSleb());
+
+  // Sign-extension of 32-bit unsigned values >= 0x80000000 in patchSleb5:
+  // 0x80000000 as i32 is -2147483648; its 5th SLEB128 byte MUST be 0x78 (NOT 0x08).
+  Filin.patchSleb5(buf, 0, 0x80000000);
+  T.expectEq(0x78, buf[4].toInt());
+  T.expectEq(-2147483648, Filin.BinReader::create(buf.chill()).readSleb());
+
+  Filin.patchSleb5(buf, 0, 0xFFFFFFFF);
+  T.expectEq(0x7F, buf[4].toInt());
+  T.expectEq(-1, Filin.BinReader::create(buf.chill()).readSleb());
+
+  Filin.patchSleb5(buf, 0, 0x7FFFFFFF);
+  T.expectEq(0x07, buf[4].toInt());
+  T.expectEq(0x7FFFFFFF, Filin.BinReader::create(buf.chill()).readSleb());
+
+  // Bounds validation in patchUleb5 and patchSleb5
+  expectWasmLinkError(
+    () -> Filin.patchUleb5(buf, 0, -1),
+    "32-bit unsigned range",
+  );
+  expectWasmLinkError(
+    () -> Filin.patchUleb5(buf, 0, 0x100000000),
+    "32-bit unsigned range",
+  );
+  expectWasmLinkError(() -> Filin.patchUleb5(buf, 1, 42), "out of bounds");
+  expectWasmLinkError(() -> Filin.patchSleb5(buf, 1, -1), "out of bounds");
+}
+
+@test
+fun testIncrementalWasmLinkArchiveAndNodeExecution(): void {
+  tmpDir = makeTempDir("filin-wasm-inc-exec");
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "extern int host_bonus(int x);\n" +
+      "int multiplier = 3;\n" +
+      "int compute_scale(int x) { return x * multiplier + host_bonus(x); }\n" +
+      "int square(int x) { return x * x; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/dispatch.c`,
+    "extern int compute_scale(int x);\n" +
+      "extern int square(int x);\n" +
+      "typedef int (*op_fn)(int);\n" +
+      "op_fn ops[2] = { compute_scale, square };\n" +
+      "const char msg[] = \"hello-filin\";\n" +
+      "const char* msg_ptr = msg;\n" +
+      "int run_op(int which, int x) { return ops[which](x); }\n" +
+      "int msg_first_char(void) { return (int)msg_ptr[0]; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "extern int run_op(int which, int x);\n" +
+      "extern int msg_first_char(void);\n" +
+      "extern int multiplier;\n" +
+      "int entry(int x) {\n" +
+      "  int a = run_op(0, x);\n" +
+      "  int b = run_op(1, x);\n" +
+      "  multiplier = 4;\n" +
+      "  int c = run_op(0, x);\n" +
+      "  return a + b + c + msg_first_char();\n" +
+      "}\n",
+  );
+
+  for (name in Array["math", "dispatch", "main"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+  // Pack dispatch.o into a static archive libdispatch.a to test ARParser support!
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${tmpDir}/libdispatch.a`, `${tmpDir}/dispatch.o`],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(context);
+  linker.putObject(context, "math.o", Filin.readFileBytes(`${tmpDir}/math.o`));
+  linker.putArchiveFile(context, `${tmpDir}/libdispatch.a`);
+  linker.putObject(context, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+
+  cfg = Filin.LinkConfig{exportAll => true, allowUndefined => true};
+  wasm1 = linker.link(context, cfg);
+  sum1 = inspectLinkedWasm(wasm1);
+  T.expectTrue(sum1.hasExport("entry"));
+  T.expectTrue(sum1.hasImport("env", "host_bonus"));
+  T.expectEq(1, sum1.numTables);
+  Filin.writeFileBytes(`${tmpDir}/out1.wasm`, wasm1);
+
+  if (hasNode()) {
+    out1 = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('${tmpDir}/out1.wasm'));const i=new WebAssembly.Instance(m,{env:{host_bonus:(x)=>x+10}});console.log(i.exports.entry(5));`,
+      ],
+    );
+    T.expectEq("194", out1)
+  };
+
+  // Incremental edit: modify ONLY math.c (square returns x*x + 1000), keep
+  // main.o and libdispatch.a completely untouched!
+  FileSystem.writeTextFile(
+    `${tmpDir}/math.c`,
+    "extern int host_bonus(int x);\n" +
+      "int multiplier = 3;\n" +
+      "int compute_scale(int x) { return x * multiplier + host_bonus(x); }\n" +
+      "int square(int x) { return x * x + 1000; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/math.c`,
+      "-o",
+      `${tmpDir}/math.o`,
+    ],
+  );
+
+  tEdit = context.getTick();
+  linker.putObject(context, "math.o", Filin.readFileBytes(`${tmpDir}/math.o`));
+  wasm2 = linker.link(context, cfg);
+  sum2 = inspectLinkedWasm(wasm2);
+  T.expectTrue(sum2.hasExport("entry"));
+  T.expectTrue(wasm1 != wasm2);
+
+  // Verify O(|delta|) incrementality via FeedDir:
+  // ONLY "math.o" was re-parsed AND ONLY "math.o" was re-relocated!
+  linker.parsedFeed.changesAfter(context, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected FeedReset on parsed")
+  };
+  linker.relocatedFeed.changesAfter(context, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(Array[SKStore.SID("math.o")], ks.collect(Array))
+  | SKStore.FeedReset _ ->
+    invariant_violation("Unexpected FeedReset on relocated")
+  };
+
+  Filin.writeFileBytes(`${tmpDir}/out2.wasm`, wasm2);
+  if (hasNode()) {
+    out2 = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('${tmpDir}/out2.wasm'));const i=new WebAssembly.Instance(m,{env:{host_bonus:(x)=>x+10}});console.log(i.exports.entry(5));`,
+      ],
+    );
+    // 194 + 1000 = 1194!
+    T.expectEq("1194", out2)
+  };
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testGcSectionsLazyArchiveCtorsAndSyntheticGlobals(): void {
+  tmpDir = makeTempDir("filin-wasm-gc");
+
+  // Live .o with a constructor (`__wasm_call_ctors`) + a dead function referencing
+  // a nonexistent external symbol (must be stripped by --gc-sections!).
+  FileSystem.writeTextFile(
+    `${tmpDir}/app.c`,
+    "extern int used_lib(int x);\n" +
+      "extern int dead_external_never_called(void);\n" +
+      "volatile int ctor_ran = 0;\n" +
+      "__attribute__((constructor)) void init_me(void) { ctor_ran = used_lib(7) + 7; }\n" +
+      "int dead_helper(void) { return dead_external_never_called(); }\n" +
+      "int run(int x) { return used_lib(x) + ctor_ran; }\n",
+  );
+  // Archive member 1 (needed)
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib_used.c`,
+    "int used_lib(int x) { return x * 10; }\n",
+  );
+  // Archive member 2 (unreferenced — defines dead symbol calling nonexistent fn!)
+  FileSystem.writeTextFile(
+    `${tmpDir}/lib_dead.c`,
+    "extern int impossible_sym(void);\n" +
+      "int unused_lib(void) { return impossible_sym(); }\n",
+  );
+
+  for (name in Array["app", "lib_used", "lib_dead"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+  _ = runCmd(
+    Array[
+      "llvm-ar",
+      "rcs",
+      `${tmpDir}/libmylib.a`,
+      `${tmpDir}/lib_used.o`,
+      `${tmpDir}/lib_dead.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(context);
+  linker.putObject(context, "app.o", Filin.readFileBytes(`${tmpDir}/app.o`));
+  linker.putArchiveFile(context, `${tmpDir}/libmylib.a`, false);
+
+  // Note `allowUndefined => false`! Succeeds ONLY because:
+  // 1) `lib_dead.o` is NOT extracted from the archive, and
+  // 2) `dead_helper` is stripped by `--gc-sections`!
+  wasm = linker.link(
+    context,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["run", "__wasm_call_ctors", "__heap_base", "__data_end"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  sum = inspectLinkedWasm(wasm);
+  T.expectTrue(sum.imports.isEmpty());
+  T.expectTrue(sum.hasExport("run"));
+  T.expectTrue(sum.hasExport("__wasm_call_ctors"));
+  T.expectTrue(sum.hasExport("__heap_base"));
+  T.expectTrue(sum.hasExport("__data_end"));
+  T.expectFalse(sum.hasExport("dead_helper"));
+  T.expectFalse(sum.hasStartSection);
+
+  Filin.writeFileBytes(`${tmpDir}/out.wasm`, wasm);
+  if (hasNode()) {
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('${tmpDir}/out.wasm'));const i=new WebAssembly.Instance(m,{});i.exports.__wasm_call_ctors();const hb=i.exports.__heap_base.value;const de=i.exports.__data_end.value;console.log(i.exports.run(5)+','+(hb>=de&&hb>=65536));`,
+      ],
+    );
+    // used_lib(5) = 50 + ctor_ran (77) = 127, and __heap_base >= __data_end >= 65536!
+    T.expectEq("127,true", out)
+  };
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testWasmExceptionHandlingTagSection(): void {
+  tmpDir = makeTempDir("filin-wasm-eh");
+
+  // Compile a Wasm32 IR file using standard Wasm EH (`tag` section 13 + throw/try_table)
+  FileSystem.writeTextFile(
+    `${tmpDir}/eh.ll`,
+    "target triple = \"wasm32-unknown-unknown\"\n" +
+      "declare void @llvm.wasm.throw(i32, ptr) noreturn\n" +
+      "declare ptr @llvm.wasm.get.exception(token)\n" +
+      "declare i32 @llvm.wasm.get.ehselector(token)\n" +
+      "declare i32 @__gxx_wasm_personality_v0(...)\n" +
+      "define void @do_throw(ptr %p) noinline {\n" +
+      "  call void @llvm.wasm.throw(i32 0, ptr %p)\n" +
+      "  unreachable\n" +
+      "}\n" +
+      "define i32 @eh_roundtrip(i32 %v) personality ptr @__gxx_wasm_personality_v0 {\n" +
+      "entry:\n" +
+      "  %p = inttoptr i32 %v to ptr\n" +
+      "  invoke void @do_throw(ptr %p) to label %unreachable unwind label %catch\n" +
+      "unreachable:\n" +
+      "  unreachable\n" +
+      "catch:\n" +
+      "  %cs = catchswitch within none [label %catchpad] unwind to caller\n" +
+      "catchpad:\n" +
+      "  %cp = catchpad within %cs [ptr null]\n" +
+      "  %exn = call ptr @llvm.wasm.get.exception(token %cp)\n" +
+      "  %sel = call i32 @llvm.wasm.get.ehselector(token %cp)\n" +
+      "  %res = ptrtoint ptr %exn to i32\n" +
+      "  catchret from %cp to label %done\n" +
+      "done:\n" +
+      "  ret i32 %res\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array[
+      "llc",
+      "-mtriple=wasm32-unknown-unknown",
+      "-wasm-enable-eh",
+      "-wasm-use-legacy-eh=false",
+      "-exception-model=wasm",
+      "-mattr=+exception-handling",
+      "-O2",
+      "-filetype=obj",
+      `${tmpDir}/eh.ll`,
+      "-o",
+      `${tmpDir}/eh.o`,
+    ],
+  );
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(context);
+  linker.putObject(context, "eh.o", Filin.readFileBytes(`${tmpDir}/eh.o`));
+  wasm = linker.link(
+    context,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["eh_roundtrip"],
+      allowUndefined => true,
+      gcSections => true,
+    },
+  );
+  sum = inspectLinkedWasm(wasm);
+  T.expectTrue(sum.hasExport("eh_roundtrip"));
+  // `llc` defines `__cpp_exception` as a weak TAG (section 13) in `eh.o`.
+  T.expectEq(1, sum.numTags);
+
+  Filin.writeFileBytes(`${tmpDir}/eh.wasm`, wasm);
+  if (hasNode()) {
+    // Instantiate with a real WebAssembly.Tag({ parameters: ['i32'] }) for __cpp_exception!
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('${tmpDir}/eh.wasm'));const tag=new WebAssembly.Tag({parameters:['i32']});const i=new WebAssembly.Instance(m,{env:{__cpp_exception:tag}});console.log(i.exports.eh_roundtrip(12345));`,
+      ],
+    );
+    T.expectEq("12345", out)
+  };
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testWasmMultiModuleImportsNameSectionAndIncrementalPwrite(): void {
+  tmpDir = makeTempDir("filin-wasm-pwrite");
+
+  // 1. Multi-module WASI-style import (`import_module` + `import_name`) with
+  //    `allowUndefined => false`, plus a trap function to verify the custom
+  //    "name" section shows real C function names in Node.js stack traces!
+  FileSystem.writeTextFile(
+    `${tmpDir}/wasi_host.c`,
+    "__attribute__((import_module(\"wasi_snapshot_preview1\"), import_name(\"fd_write\")))\n" +
+      "extern int host_fd_write(int fd, int iovs, int len, int nwritten);\n" +
+      "extern int compute_step(int x);\n" +
+      "int call_wasi(int x) {\n" +
+      "  return host_fd_write(1, x, 2, 3) + compute_step(x);\n" +
+      "}\n" +
+      "__attribute__((noinline)) int filin_stack_probe_fn(int x) {\n" +
+      "  if (x == 0) __builtin_trap();\n" +
+      "  return compute_step(x);\n" +
+      "}\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/step.c`,
+    "__attribute__((noinline)) int helper_mul(int v) { return v * 3; }\n" +
+      "int compute_step(int x) { return helper_mul(x) + 1; }\n",
+  );
+
+  for (name in Array["wasi_host", "step"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${name}.c`,
+        "-o",
+        `${tmpDir}/${name}.o`,
+      ],
+    )
+  };
+
+  wasmPath = `${tmpDir}/app.wasm`;
+  cfg = Filin.LinkConfig{
+    exportAll => false,
+    exports => Array["call_wasi", "filin_stack_probe_fn"],
+    allowUndefined => false,
+    gcSections => true,
+    emitNames => true,
+    slotSlack => 64,
+  };
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(context);
+  linker.putObject(
+    context,
+    "wasi_host.o",
+    Filin.readFileBytes(`${tmpDir}/wasi_host.o`),
+  );
+  linker.putObject(context, "step.o", Filin.readFileBytes(`${tmpDir}/step.o`));
+
+  // First link: full link with nop-padded function slots.
+  linker.linkToFile(context, wasmPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+  s1 = inspectLinkedWasm(Filin.readFileBytes(wasmPath));
+  T.expectTrue(s1.hasImport("wasi_snapshot_preview1", "fd_write"));
+  T.expectTrue(s1.hasNameSection);
+
+  runWasm = () -> {
+    runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('${wasmPath}'));let seen=[];const i=new WebAssembly.Instance(m,{wasi_snapshot_preview1:{fd_write:(a,b,c,d)=>{seen=[a,b,c,d];return 100;}}});const r=i.exports.call_wasi(10);let stack='';try{i.exports.filin_stack_probe_fn(0);}catch(e){stack=String(e.stack||'');}console.log(r+'|'+seen.join(',')+'|'+stack.includes('filin_stack_probe_fn'));`,
+      ],
+    )
+  };
+  if (hasNode()) {
+    // 100 + (10*3 + 1) = 131, args (1,10,2,3), stack trace names filin_stack_probe_fn!
+    T.expectEq("131|1,10,2,3|true", runWasm())
+  };
+
+  // Second link with no changes: instant no-op incremental path.
+  linker.linkToFile(context, wasmPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+
+  // Edit `step.c` body within `slotSlack => 64` (keeps same symbols/types):
+  // must take the incremental in-place `pwrite` fast path!
+  FileSystem.writeTextFile(
+    `${tmpDir}/step.c`,
+    "__attribute__((noinline)) int helper_mul(int v) { return v * 5; }\n" +
+      "int compute_step(int x) { return helper_mul(x) + helper_mul(2) + 7; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/step.c`,
+      "-o",
+      `${tmpDir}/step.o`,
+    ],
+  );
+  linker.putObject(context, "step.o", Filin.readFileBytes(`${tmpDir}/step.o`));
+  linker.linkToFile(context, wasmPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  _ = inspectLinkedWasm(Filin.readFileBytes(wasmPath));
+  if (hasNode()) {
+    // 100 + (10*5 + 2*5 + 7) = 167!
+    T.expectEq("167|1,10,2,3|true", runWasm())
+  };
+
+  // External corruption (same size!) MUST invalidate diskSync and force a full rewrite.
+  origBytes = Filin.readFileBytes(wasmPath);
+  corrupted = Array::mcreateFromItems(origBytes);
+  corrupted![origBytes.size() - 1] = UInt8::truncate(
+    origBytes[origBytes.size() - 1].toInt().xor(0xFF),
+  );
+  Filin.writeFileBytes(wasmPath, corrupted.chill());
+  linker.linkToFile(context, wasmPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+  T.expectEq(origBytes, Filin.readFileBytes(wasmPath));
+
+  // Explicit clearDiskSync MUST force a full rewrite on next linkToFile.
+  linker.clearDiskSync(context);
+  linker.linkToFile(context, wasmPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+  T.expectEq(origBytes, Filin.readFileBytes(wasmPath));
+
+  // Now grow `compute_step` well past `slotSlack => 64` to verify clean
+  // automatic fallback to full relayout.
+  FileSystem.writeTextFile(
+    `${tmpDir}/step.c`,
+    "__attribute__((noinline)) int helper_mul(int v) { return v * 5; }\n" +
+      "int compute_step(int x) {\n" +
+      "  int acc = 0;\n" +
+      "  acc += helper_mul(x + 1); acc += helper_mul(x + 2);\n" +
+      "  acc += helper_mul(x + 3); acc += helper_mul(x + 4);\n" +
+      "  acc += helper_mul(x + 5); acc += helper_mul(x + 6);\n" +
+      "  acc += helper_mul(x + 7); acc += helper_mul(x + 8);\n" +
+      "  acc += helper_mul(x + 9); acc += helper_mul(x + 10);\n" +
+      "  acc += helper_mul(x + 11); acc += helper_mul(x + 12);\n" +
+      "  return acc;\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/step.c`,
+      "-o",
+      `${tmpDir}/step.o`,
+    ],
+  );
+  linker.putObject(context, "step.o", Filin.readFileBytes(`${tmpDir}/step.o`));
+  linker.linkToFile(context, wasmPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+  _ = inspectLinkedWasm(Filin.readFileBytes(wasmPath));
+  if (hasNode()) {
+    // sum_{k=1..12} 5*(10+k) = 5*(120 + 78) = 990; 100 + 990 = 1090!
+    T.expectEq("1090|1,10,2,3|true", runWasm())
+  };
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testWasmIncrementalDataPatchArchiveEditStructuralFallbackAndErrors(): void {
+  tmpDir = makeTempDir("filin-wasm-edge");
+
+  // 1. In-place `.data` segment patch (`incremental=true`) + weak/strong + archive update!
+  FileSystem.writeTextFile(
+    `${tmpDir}/data_mod.c`,
+    "int magic_const = 100;\n" +
+      "__attribute__((weak)) int weak_fn(void) { return 1; }\n" +
+      "int read_magic(void) { return magic_const; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/arch_mod.c`,
+    "int arch_add(int x) { return x + 7; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/app.c`,
+    "extern int read_magic(void);\n" +
+      "extern int arch_add(int);\n" +
+      "int weak_fn(void) { return 20; }\n" +
+      "int run(int x) { return read_magic() + arch_add(x) + weak_fn(); }\n",
+  );
+  for (nm in Array["data_mod", "arch_mod", "app"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${tmpDir}/libarch.a`, `${tmpDir}/arch_mod.o`],
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(
+    ctx,
+    "data_mod.o",
+    Filin.readFileBytes(`${tmpDir}/data_mod.o`),
+  );
+  linker.putObject(ctx, "app.o", Filin.readFileBytes(`${tmpDir}/app.o`));
+  linker.putArchiveFile(ctx, `${tmpDir}/libarch.a`, false);
+
+  wasmPath = `${tmpDir}/edge.wasm`;
+  cfg = Filin.LinkConfig{
+    exportAll => false,
+    exports => Array["run"],
+    allowUndefined => false,
+    gcSections => true,
+    slotSlack => 64,
+  };
+  runVal = () -> {
+    runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${wasmPath}')),{});console.log(i.exports.run(3));`,
+      ],
+    )
+  };
+
+  linker.linkToFile(ctx, wasmPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+  _ = inspectLinkedWasm(Filin.readFileBytes(wasmPath));
+  if (hasNode()) {
+    // 100 + (3+7) + 20 = 130
+    T.expectEq("130", runVal())
+  };
+
+  // Modify ONLY the initialized `.data` constant (same size/symbols): must take
+  // the incremental in-place `pwrite` fast path (`lastLinkWasIncremental == true`)!
+  FileSystem.writeTextFile(
+    `${tmpDir}/data_mod.c`,
+    "int magic_const = 250;\n" +
+      "__attribute__((weak)) int weak_fn(void) { return 1; }\n" +
+      "int read_magic(void) { return magic_const; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/data_mod.c`,
+      "-o",
+      `${tmpDir}/data_mod.o`,
+    ],
+  );
+  linker.putObject(
+    ctx,
+    "data_mod.o",
+    Filin.readFileBytes(`${tmpDir}/data_mod.o`),
+  );
+  linker.linkToFile(ctx, wasmPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(ctx));
+  _ = inspectLinkedWasm(Filin.readFileBytes(wasmPath));
+  if (hasNode()) {
+    // 250 + 10 + 20 = 280
+    T.expectEq("280", runVal())
+  };
+
+  // Modify archive member `.a` within its `slotSlack` bucket: pure SKStore
+  // propagates ONLY the archive member through `relocated` and patches it
+  // in-place (`lastLinkWasIncremental == true`) while producing the new value!
+  FileSystem.writeTextFile(
+    `${tmpDir}/arch_mod.c`,
+    "int arch_add(int x) { return x + 70; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/arch_mod.c`,
+      "-o",
+      `${tmpDir}/arch_mod.o`,
+    ],
+  );
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${tmpDir}/libarch.a`, `${tmpDir}/arch_mod.o`],
+  );
+  linker.putArchiveFile(ctx, `${tmpDir}/libarch.a`, false);
+  linker.linkToFile(ctx, wasmPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(ctx));
+  _ = inspectLinkedWasm(Filin.readFileBytes(wasmPath));
+  if (hasNode()) {
+    // 250 + 73 + 20 = 343
+    T.expectEq("343", runVal())
+  };
+
+  // Structural change (new symbol added in `data_mod.c`): must fall back to full link!
+  FileSystem.writeTextFile(
+    `${tmpDir}/data_mod.c`,
+    "int magic_const = 300;\n" +
+      "__attribute__((noinline)) int brand_new_helper(void) { return 5; }\n" +
+      "__attribute__((weak)) int weak_fn(void) { return 1; }\n" +
+      "int read_magic(void) { return magic_const + brand_new_helper(); }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/data_mod.c`,
+      "-o",
+      `${tmpDir}/data_mod.o`,
+    ],
+  );
+  linker.putObject(
+    ctx,
+    "data_mod.o",
+    Filin.readFileBytes(`${tmpDir}/data_mod.o`),
+  );
+  linker.linkToFile(ctx, wasmPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(ctx));
+  _ = inspectLinkedWasm(Filin.readFileBytes(wasmPath));
+  if (hasNode()) {
+    // 305 + 73 + 20 = 398
+    T.expectEq("398", runVal())
+  };
+
+  // 2. Error guards: duplicate strong symbol, undefined symbol with allowUndefined=false, bad magic.
+  FileSystem.writeTextFile(`${tmpDir}/d1.c`, "int dup(void) { return 1; }\n");
+  FileSystem.writeTextFile(`${tmpDir}/d2.c`, "int dup(void) { return 2; }\n");
+  FileSystem.writeTextFile(
+    `${tmpDir}/undef.c`,
+    "extern int missing_host_fn(void); int call_m(void) { return missing_host_fn(); }\n",
+  );
+  for (nm in Array["d1", "d2", "undef"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  expectWasmLinkError(
+    () -> {
+      wc = SKStore.Context::mcreate{};
+      wl = Filin.WasmLinker::create(wc);
+      wl.putObject(wc, "d1.o", Filin.readFileBytes(`${tmpDir}/d1.o`));
+      wl.putObject(wc, "d2.o", Filin.readFileBytes(`${tmpDir}/d2.o`));
+      _ = wl.link(wc, Filin.LinkConfig{exports => Array["dup"]})
+    },
+    "duplicate strong symbol",
+  );
+  expectWasmLinkError(
+    () -> {
+      wc = SKStore.Context::mcreate{};
+      wl = Filin.WasmLinker::create(wc);
+      wl.putObject(wc, "undef.o", Filin.readFileBytes(`${tmpDir}/undef.o`));
+      _ = wl.link(
+        wc,
+        Filin.LinkConfig{exports => Array["call_m"], allowUndefined => false},
+      )
+    },
+    "undefined function symbol",
+  );
+  expectWasmLinkError(
+    () -> {
+      _ = Filin.parseWasmObject(
+        "bad.o",
+        Array[UInt8::truncate(0), UInt8::truncate(1)],
+      )
+    },
+    "too small",
+  );
+  expectWasmLinkError(
+    () -> {
+      _ = Filin.parseWasmObject(
+        "badmagic.o",
+        Array::fill(8, UInt8::truncate(0xFF)),
+      )
+    },
+    "not a valid Wasm",
+  );
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testWeakSelfCallDedupAndWeakEhTagDedup(): void {
+  tmpDir = makeTempDir("filin-wasm-weak");
+
+  // 1. Weak function in weak_tu.c called from WITHIN weak_tu.c, overridden by
+  //    strong definition in strong_tu.c: self-call MUST resolve to strong_tu.c!
+  FileSystem.writeTextFile(
+    `${tmpDir}/weak_tu.c`,
+    "__attribute__((weak, noinline)) int hook(void) { return 1; }\n" +
+      "int call_hook(void) { return hook(); }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/strong_tu.c`,
+    "__attribute__((noinline)) int hook(void) { return 42; }\n",
+  );
+  for (nm in Array["weak_tu", "strong_tu"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(
+    ctx,
+    "weak_tu.o",
+    Filin.readFileBytes(`${tmpDir}/weak_tu.o`),
+  );
+  linker.putObject(
+    ctx,
+    "strong_tu.o",
+    Filin.readFileBytes(`${tmpDir}/strong_tu.o`),
+  );
+  wasm = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["call_hook"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  sum = inspectLinkedWasm(wasm);
+  // Losing weak copy in weak_tu.o must be stripped, leaving ONLY call_hook + strong hook!
+  T.expectEq(2, sum.numDefinedFuncs);
+  Filin.writeFileBytes(`${tmpDir}/weak.wasm`, wasm);
+  if (hasNode()) {
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${tmpDir}/weak.wasm')),{});console.log(i.exports.call_hook());`,
+      ],
+    );
+    T.expectEq("42", out)
+  };
+
+  // 2. Weak EH tag dedup across two synthetic TUs + dead EH tag GC.
+  makeTagObj = (
+    fnName: String,
+    tagName: String,
+    tagFlags: Int,
+    useTag: Bool,
+  ) -> {
+    w = mutable Filin.BinWriter();
+    w.writeU32LE(0x6D736100);
+    w.writeU32LE(1);
+
+    // sec 0: TYPE (type 0: ()->(), type 1: (i32)->())
+    ts = mutable Filin.BinWriter();
+    ts.writeUleb(2);
+    ts.writeU8(0x60);
+    ts.writeUleb(0);
+    ts.writeUleb(0);
+    ts.writeU8(0x60);
+    ts.writeUleb(1);
+    ts.writeU8(0x7F);
+    ts.writeUleb(0);
+    w.writeSection(Filin.kSEC_TYPE, ts.toArray());
+
+    // sec 1: FUNCTION (1 func of type 0)
+    fs = mutable Filin.BinWriter();
+    fs.writeUleb(1);
+    fs.writeUleb(0);
+    w.writeSection(Filin.kSEC_FUNCTION, fs.toArray());
+
+    // sec 2: TAG (1 tag of type 1)
+    tags = mutable Filin.BinWriter();
+    tags.writeUleb(1);
+    tags.writeU8(0);
+    tags.writeUleb(1);
+    w.writeSection(Filin.kSEC_TAG, tags.toArray());
+
+    // sec 3: CODE
+    cs = mutable Filin.BinWriter();
+    cs.writeUleb(1);
+    body = mutable Filin.BinWriter();
+    body.writeUleb(0); // 0 locals
+    relOffInBody = 0;
+    if (useTag) {
+      body.writeU8(0x41);
+      body.writeSleb(7);
+      body.writeU8(0x08); // throw
+      !relOffInBody = body.size();
+      // 5-byte padded ULEB placeholder for tag index
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x00)
+    };
+    body.writeU8(0x0B);
+    bodyArr = body.toArray();
+    cs.writeUleb(bodyArr.size());
+    bodyPayloadOff = cs.size();
+    cs.writeBytes(bodyArr);
+    w.writeSection(Filin.kSEC_CODE, cs.toArray());
+
+    // sec 4: CUSTOM linking
+    ls = mutable Filin.BinWriter();
+    ls.writeString("linking");
+    ls.writeUleb(2);
+    symSub = mutable Filin.BinWriter();
+    symSub.writeUleb(2);
+    // sym 0: function
+    symSub.writeU8(Filin.kSYMTAB_FUNCTION);
+    symSub.writeUleb(0);
+    symSub.writeUleb(0);
+    symSub.writeString(fnName);
+    // sym 1: tag
+    symSub.writeU8(Filin.kSYMTAB_EVENT);
+    symSub.writeUleb(tagFlags);
+    symSub.writeUleb(0);
+    symSub.writeString(tagName);
+    symBytes = symSub.toArray();
+    ls.writeU8(Filin.kWASM_SYMBOL_TABLE);
+    ls.writeUleb(symBytes.size());
+    ls.writeBytes(symBytes);
+    w.writeSection(Filin.kSEC_CUSTOM, ls.toArray());
+
+    // sec 5: CUSTOM reloc.CODE
+    if (useTag) {
+      rs = mutable Filin.BinWriter();
+      rs.writeString("reloc.CODE");
+      rs.writeUleb(3); // CODE is section index 3
+      rs.writeUleb(1);
+      rs.writeU8(Filin.kR_WASM_EVENT_INDEX_LEB);
+      rs.writeUleb(bodyPayloadOff + relOffInBody);
+      rs.writeUleb(1); // sym 1 = tag
+      w.writeSection(Filin.kSEC_CUSTOM, rs.toArray())
+    };
+    w.toArray()
+  };
+
+  tu1 = makeTagObj("throw_a", "__cpp_exception", Filin.kSYM_BINDING_WEAK, true);
+  tu2 = makeTagObj("throw_b", "__cpp_exception", Filin.kSYM_BINDING_WEAK, true);
+  ctx2 = SKStore.Context::mcreate{};
+  l2 = Filin.WasmLinker::create(ctx2);
+  l2.putObject(ctx2, "tu1.o", tu1);
+  l2.putObject(ctx2, "tu2.o", tu2);
+  ehWasm = l2.link(
+    ctx2,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["throw_a", "throw_b"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  ehSum = inspectLinkedWasm(ehWasm);
+  // Deduplicated to a single output tag shared by both TUs!
+  T.expectEq(1, ehSum.numTags);
+  // Verify both bodies patched tag index 0 at the `throw` operand (bytes 4..9).
+  for (body in ehSum.codeBodies) {
+    T.expectEq(0, Filin.BinReader::create(body, 4, 9).readUleb())
+  };
+
+  // Dead EH tag must be collected under --gc-sections!
+  deadTagObj = makeTagObj("alive_fn", "unused_tag", 0, false);
+  ctx3 = SKStore.Context::mcreate{};
+  l3 = Filin.WasmLinker::create(ctx3);
+  l3.putObject(ctx3, "dead_tag.o", deadTagObj);
+  gcWasm = l3.link(
+    ctx3,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["alive_fn"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  T.expectEq(0, inspectLinkedWasm(gcWasm).numTags);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testCallCtorsZeroCtorsAndEntryValidation(): void {
+  tmpDir = makeTempDir("filin-wasm-ctors0");
+
+  // Object calls __wasm_call_ctors with ZERO constructors and without exporting it.
+  FileSystem.writeTextFile(
+    `${tmpDir}/crt.c`,
+    "extern void __wasm_call_ctors(void);\n" +
+      "int data_var = 99;\n" +
+      "int _start_fn(void) { __wasm_call_ctors(); return data_var; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/crt.c`,
+      "-o",
+      `${tmpDir}/crt.o`,
+    ],
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(ctx, "crt.o", Filin.readFileBytes(`${tmpDir}/crt.o`));
+
+  // Must NOT emit kSEC_START for --entry, must synthesize empty __wasm_call_ctors!
+  wasm = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      entry => Some("_start_fn"),
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  sum = inspectLinkedWasm(wasm);
+  T.expectFalse(sum.hasStartSection);
+  T.expectTrue(sum.hasExport("_start_fn"));
+  T.expectTrue(sum.imports.isEmpty());
+  // 2 defined functions: _start_fn + synthetic empty __wasm_call_ctors
+  T.expectEq(2, sum.numDefinedFuncs);
+  // Synthetic __wasm_call_ctors body is [0x00, 0x0B] (0 locals, end)
+  ctorsBody = sum.codeBodies[1];
+  T.expectEq(2, ctorsBody.size());
+  T.expectEq(0x00, ctorsBody[0].toInt());
+  T.expectEq(0x0B, ctorsBody[1].toInt());
+
+  Filin.writeFileBytes(`${tmpDir}/ctors0.wasm`, wasm);
+  if (hasNode()) {
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${tmpDir}/ctors0.wasm')),{});console.log(i.exports._start_fn());`,
+      ],
+    );
+    T.expectEq("99", out)
+  };
+
+  // --entry pointing to a DATA symbol or nonexistent symbol must throw LinkError.
+  expectWasmLinkError(
+    () -> {
+      c = ctx.mclone();
+      _ = linker.link(
+        c,
+        Filin.LinkConfig{entry => Some("data_var"), allowUndefined => false},
+      )
+    },
+    "is not a function",
+  );
+  expectWasmLinkError(
+    () -> {
+      c = ctx.mclone();
+      _ = linker.link(
+        c,
+        Filin.LinkConfig{
+          entry => Some("no_such_entry"),
+          allowUndefined => false,
+        },
+      )
+    },
+    "not found",
+  );
+
+  // minPages > 65536 must throw LinkError.
+  expectWasmLinkError(
+    () -> {
+      c = ctx.mclone();
+      _ = linker.link(
+        c,
+        Filin.LinkConfig{
+          entry => Some("_start_fn"),
+          initialMemoryPages => 65537,
+        },
+      )
+    },
+    "65536",
+  );
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testDataRelSlebDeferredRelocTableNumberAnd64BitRejection(): void {
+  // Build a synthetic Wasm object testing:
+  // 1) reloc.CODE appearing BEFORE section CODE (deferred dispatch!)
+  // 2) R_WASM_MEMORY_ADDR_REL_SLEB (11) and R_WASM_TABLE_INDEX_REL_SLEB (12) in reloc.DATA
+  // 3) R_WASM_TABLE_NUMBER_LEB with 0 table functions still emits kSEC_TABLE
+  buildSyntheticObj = (
+    dataRelType: Int,
+    relocBeforeCode: Bool,
+    withTableNumberOnly: Bool,
+    withGlobalGetInit: Bool,
+  ) -> {
+    w = mutable Filin.BinWriter();
+    w.writeU32LE(0x6D736100);
+    w.writeU32LE(1);
+
+    // sec 0: TYPE (type 0: () -> i32)
+    ts = mutable Filin.BinWriter();
+    ts.writeUleb(1);
+    ts.writeU8(0x60);
+    ts.writeUleb(0);
+    ts.writeUleb(1);
+    ts.writeU8(0x7F);
+    w.writeSection(Filin.kSEC_TYPE, ts.toArray());
+
+    // sec 1: FUNCTION (1 func of type 0)
+    fs = mutable Filin.BinWriter();
+    fs.writeUleb(1);
+    fs.writeUleb(0);
+    w.writeSection(Filin.kSEC_FUNCTION, fs.toArray());
+
+    nextSecIdx = 2;
+    if (withGlobalGetInit) {
+      gs = mutable Filin.BinWriter();
+      gs.writeUleb(1);
+      gs.writeU8(0x7F);
+      gs.writeU8(0);
+      gs.writeU8(0x23); // global.get 0
+      gs.writeUleb(0);
+      gs.writeU8(0x0B);
+      w.writeSection(Filin.kSEC_GLOBAL, gs.toArray());
+      !nextSecIdx = nextSecIdx + 1
+    };
+
+    // Build CODE payload first so we know offsets
+    cs = mutable Filin.BinWriter();
+    cs.writeUleb(1);
+    body = mutable Filin.BinWriter();
+    body.writeUleb(0); // 0 locals
+    relInBody = 0;
+    if (withTableNumberOnly) {
+      body.writeU8(0x41);
+      body.writeSleb(0);
+      body.writeU8(0x11); // call_indirect
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x00); // type 0
+      !relInBody = body.size();
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x00) // table 0
+    } else {
+      body.writeU8(0x41);
+      !relInBody = body.size();
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x80);
+      body.writeU8(0x00)
+    };
+    body.writeU8(0x0B);
+    bodyArr = body.toArray();
+    cs.writeUleb(bodyArr.size());
+    bodyOff = cs.size();
+    cs.writeBytes(bodyArr);
+    codePayload = cs.toArray();
+
+    codeSecIdx = if (relocBeforeCode) nextSecIdx + 1 else nextSecIdx;
+    dataSecIdx = codeSecIdx + 1;
+
+    emitRelocCode = () -> {
+      rs = mutable Filin.BinWriter();
+      rs.writeString("reloc.CODE");
+      rs.writeUleb(codeSecIdx);
+      rs.writeUleb(1);
+      if (withTableNumberOnly) {
+        rs.writeU8(Filin.kR_WASM_TABLE_NUMBER_LEB);
+        rs.writeUleb(bodyOff + relInBody);
+        rs.writeUleb(2) // sym 2 = table symbol
+      } else {
+        rs.writeU8(Filin.kR_WASM_MEMORY_ADDR_SLEB);
+        rs.writeUleb(bodyOff + relInBody);
+        rs.writeUleb(1); // sym 1 = data symbol
+        rs.writeSleb(0)
+      };
+      w.writeSection(Filin.kSEC_CUSTOM, rs.toArray())
+    };
+
+    if (relocBeforeCode) {
+      emitRelocCode()
+    };
+
+    // CODE section
+    w.writeSection(Filin.kSEC_CODE, codePayload);
+
+    // DATA section (10 bytes: two 5-byte SLEB slots)
+    ds = mutable Filin.BinWriter();
+    ds.writeUleb(1);
+    ds.writeUleb(0); // active mem 0
+    ds.writeU8(0x41);
+    ds.writeSleb(0);
+    ds.writeU8(0x0B);
+    ds.writeUleb(10);
+    dataOff = ds.size();
+    for (_ in Range(0, 10)) ds.writeU8(0);
+    w.writeSection(Filin.kSEC_DATA, ds.toArray());
+
+    // CUSTOM linking
+    ls = mutable Filin.BinWriter();
+    ls.writeString("linking");
+    ls.writeUleb(2);
+    // SEGMENT_INFO
+    segSub = mutable Filin.BinWriter();
+    segSub.writeUleb(1);
+    segSub.writeString(".data");
+    segSub.writeUleb(2);
+    segSub.writeUleb(0);
+    segBytes = segSub.toArray();
+    ls.writeU8(Filin.kWASM_SEGMENT_INFO);
+    ls.writeUleb(segBytes.size());
+    ls.writeBytes(segBytes);
+    // SYMBOL_TABLE
+    symSub = mutable Filin.BinWriter();
+    symSub.writeUleb(3);
+    // sym 0: function "f"
+    symSub.writeU8(Filin.kSYMTAB_FUNCTION);
+    symSub.writeUleb(0);
+    symSub.writeUleb(0);
+    symSub.writeString("f");
+    // sym 1: data "d" at seg 0 offset 0
+    symSub.writeU8(Filin.kSYMTAB_DATA);
+    symSub.writeUleb(0);
+    symSub.writeString("d");
+    symSub.writeUleb(0);
+    symSub.writeUleb(0);
+    symSub.writeUleb(10);
+    // sym 2: table "__indirect_function_table"
+    symSub.writeU8(Filin.kSYMTAB_TABLE);
+    symSub.writeUleb(Filin.kSYM_UNDEFINED);
+    symSub.writeUleb(0);
+    w.writeSection(
+      Filin.kSEC_CUSTOM,
+      (() -> {
+        sb = symSub.toArray();
+        ls.writeU8(Filin.kWASM_SYMBOL_TABLE);
+        ls.writeUleb(sb.size());
+        ls.writeBytes(sb);
+        ls.toArray()
+      })(),
+    );
+
+    if (!relocBeforeCode) {
+      emitRelocCode()
+    };
+
+    // CUSTOM reloc.DATA (if dataRelType >= 0)
+    if (dataRelType >= 0) {
+      rd = mutable Filin.BinWriter();
+      rd.writeString("reloc.DATA");
+      rd.writeUleb(dataSecIdx);
+      if (dataRelType == Filin.kR_WASM_MEMORY_ADDR_REL_SLEB) {
+        // Test BOTH REL_SLEB (11) with negative addend AND TABLE_INDEX_REL_SLEB (12)
+        rd.writeUleb(2);
+        rd.writeU8(Filin.kR_WASM_MEMORY_ADDR_REL_SLEB);
+        rd.writeUleb(dataOff + 0);
+        rd.writeUleb(1); // sym 1 = data "d"
+        rd.writeSleb(-100000); // forces negative value -> SLEB5 must sign-extend!
+        rd.writeU8(Filin.kR_WASM_TABLE_INDEX_REL_SLEB);
+        rd.writeUleb(dataOff + 5);
+        rd.writeUleb(0) // sym 0 = func "f" -> table slot 1
+      } else {
+        rd.writeUleb(1);
+        rd.writeU8(dataRelType);
+        rd.writeUleb(dataOff + 0);
+        rd.writeUleb(1);
+        if (Filin.relocHasAddend(dataRelType)) rd.writeSleb(0)
+      };
+      w.writeSection(Filin.kSEC_CUSTOM, rd.toArray())
+    };
+    w.toArray()
+  };
+
+  // 1. reloc.CODE BEFORE CODE + REL_SLEB (11 & 12) in reloc.DATA
+  objBytes = buildSyntheticObj(
+    Filin.kR_WASM_MEMORY_ADDR_REL_SLEB,
+    true,
+    false,
+    false,
+  );
+  parsed = Filin.parseWasmObject("synth.o", objBytes);
+  T.expectEq(1, parsed.codeRelocs.size());
+  T.expectEq(2, parsed.dataRelocs.size());
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(ctx, "synth.o", objBytes);
+  wasm = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["f"],
+      allowUndefined => false,
+      gcSections => true,
+      stackSize => 65536,
+    },
+  );
+  sum = inspectLinkedWasm(wasm);
+  // Data seg at addr 65536; slot 0 had REL_SLEB addend -100000 -> -34464!
+  T.expectEq(1, sum.dataSegments.size());
+  seg = sum.dataSegments[0];
+  T.expectEq(65536 - 100000, Filin.BinReader::create(seg, 0, 5).readSleb());
+  // Slot 5 had TABLE_INDEX_REL_SLEB for func "f" -> table slot 1!
+  T.expectEq(1, Filin.BinReader::create(seg, 5, 10).readSleb());
+  // Code body had deferred reloc.CODE patching addr 65536 at offset 2..7!
+  T.expectEq(
+    65536,
+    Filin.BinReader::create(sum.codeBodies[0], 2, 7).readSleb(),
+  );
+
+  // 2. R_WASM_TABLE_NUMBER_LEB with 0 tableFuncs still emits kSEC_TABLE!
+  tblObj = buildSyntheticObj(-1, false, true, false);
+  ctxTbl = SKStore.Context::mcreate{};
+  lTbl = Filin.WasmLinker::create(ctxTbl);
+  lTbl.putObject(ctxTbl, "tbl.o", tblObj);
+  tblWasm = lTbl.link(
+    ctxTbl,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["f"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  T.expectEq(1, inspectLinkedWasm(tblWasm).numTables);
+
+  // 3. 64-bit reloc types 14 / 15 must be rejected via LinkError!
+  for (r64 in Array[
+    Filin.kR_WASM_MEMORY_ADDR_LEB64,
+    Filin.kR_WASM_MEMORY_ADDR_SLEB64,
+  ]) {
+    obj64 = buildSyntheticObj(r64, false, false, false);
+    expectWasmLinkError(
+      () -> {
+        c64 = SKStore.Context::mcreate{};
+        l64 = Filin.WasmLinker::create(c64);
+        l64.putObject(c64, "r64.o", obj64);
+        _ = l64.link(
+          c64,
+          Filin.LinkConfig{
+            exportAll => false,
+            exports => Array["f"],
+            allowUndefined => false,
+          },
+        )
+      },
+      "64-bit",
+    )
+  };
+
+  // 4. Global init_expr using global.get (0x23) must throw FallbackRequestedError!
+  globObj = buildSyntheticObj(-1, false, false, true);
+  expectWasmFallbackError(
+    () -> {
+      cg = SKStore.Context::mcreate{};
+      lg = Filin.WasmLinker::create(cg);
+      lg.putObject(cg, "glob.o", globObj);
+      _ = lg.link(cg, Filin.LinkConfig{exports => Array["f"]})
+    },
+    "init_expr",
+  );
+}
+
+@test
+fun testMultiModuleImportDisambiguationAndImportedInitFunc(): void {
+  tmpDir = makeTempDir("filin-wasm-multimod");
+
+  // Two objects importing ("modA", "init") and ("modB", "init") with the SAME
+  // field name "init" — must emit TWO distinct imports and never collide!
+  FileSystem.writeTextFile(
+    `${tmpDir}/a.c`,
+    "__attribute__((import_module(\"modA\"), import_name(\"init\")))\n" +
+      "extern int modA_init(void);\n" +
+      "int call_a(void) { return modA_init(); }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/b.c`,
+    "__attribute__((import_module(\"modB\"), import_name(\"init\")))\n" +
+      "extern int modB_init(void);\n" +
+      "int call_b(void) { return modB_init(); }\n",
+  );
+  // Also test a function named "memory" does not duplicate the "memory" export.
+  FileSystem.writeTextFile(
+    `${tmpDir}/memfn.c`,
+    "int memory(void) { return 7; }\n",
+  );
+  for (nm in Array["a", "b", "memfn"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(ctx, "a.o", Filin.readFileBytes(`${tmpDir}/a.o`));
+  linker.putObject(ctx, "b.o", Filin.readFileBytes(`${tmpDir}/b.o`));
+  linker.putObject(ctx, "memfn.o", Filin.readFileBytes(`${tmpDir}/memfn.o`));
+  wasm = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => true,
+      allowUndefined => false,
+      gcSections => false,
+      inputOrder => Array["a.o", "b.o", "memfn.o"],
+    },
+  );
+  sum = inspectLinkedWasm(wasm);
+  T.expectEq(2, sum.imports.size());
+  T.expectTrue(sum.hasImport("modA", "init"));
+  T.expectTrue(sum.hasImport("modB", "init"));
+  T.expectEq(1, sum.exportCount("memory"));
+
+  Filin.writeFileBytes(`${tmpDir}/multimod.wasm`, wasm);
+  if (hasNode()) {
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${tmpDir}/multimod.wasm')),{modA:{init:()=>10},modB:{init:()=>25}});console.log(i.exports.call_a()+','+i.exports.call_b());`,
+      ],
+    );
+    T.expectEq("10,25", out)
+  };
+
+  // Synthetic object whose initFuncs points to an IMPORTED function ("host", "ctor"):
+  // must resolve cleanly via resolveFuncIdxOpt without crashing on globalDef!
+  w = mutable Filin.BinWriter();
+  w.writeU32LE(0x6D736100);
+  w.writeU32LE(1);
+  // TYPE: type 0 = ()->()
+  ts = mutable Filin.BinWriter();
+  ts.writeUleb(1);
+  ts.writeU8(0x60);
+  ts.writeUleb(0);
+  ts.writeUleb(0);
+  w.writeSection(Filin.kSEC_TYPE, ts.toArray());
+  // IMPORT: ("host", "ctor") func type 0
+  isec = mutable Filin.BinWriter();
+  isec.writeUleb(1);
+  isec.writeString("host");
+  isec.writeString("ctor");
+  isec.writeU8(Filin.kEXT_FUNC);
+  isec.writeUleb(0);
+  w.writeSection(Filin.kSEC_IMPORT, isec.toArray());
+  // CUSTOM linking with INIT_FUNCS referencing sym 0 (the import!)
+  ls = mutable Filin.BinWriter();
+  ls.writeString("linking");
+  ls.writeUleb(2);
+  initSub = mutable Filin.BinWriter();
+  initSub.writeUleb(1);
+  initSub.writeUleb(100); // priority
+  initSub.writeUleb(0); // sym 0
+  ib = initSub.toArray();
+  ls.writeU8(Filin.kWASM_INIT_FUNCS);
+  ls.writeUleb(ib.size());
+  ls.writeBytes(ib);
+  symSub = mutable Filin.BinWriter();
+  symSub.writeUleb(1);
+  symSub.writeU8(Filin.kSYMTAB_FUNCTION);
+  symSub.writeUleb(Filin.kSYM_UNDEFINED);
+  symSub.writeUleb(0);
+  sb = symSub.toArray();
+  ls.writeU8(Filin.kWASM_SYMBOL_TABLE);
+  ls.writeUleb(sb.size());
+  ls.writeBytes(sb);
+  w.writeSection(Filin.kSEC_CUSTOM, ls.toArray());
+
+  ctx2 = SKStore.Context::mcreate{};
+  l2 = Filin.WasmLinker::create(ctx2);
+  l2.putObject(ctx2, "imp_ctor.o", w.toArray());
+  impCtorWasm = l2.link(
+    ctx2,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["__wasm_call_ctors"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  impSum = inspectLinkedWasm(impCtorWasm);
+  T.expectTrue(impSum.hasImport("host", "ctor"));
+  T.expectTrue(impSum.hasExport("__wasm_call_ctors"));
+  T.expectEq(1, impSum.numDefinedFuncs);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testArchiveMemberNameCollisionsWeakRefsAndCliOrder(): void {
+  tmpDir = makeTempDir("filin-wasm-ar-dup");
+  _ = runCmd(Array["mkdir", "-p", `${tmpDir}/dir1`, `${tmpDir}/dir2`]);
+
+  // 1. Two same-named members `util.o` inside the SAME archive `libdup.a`!
+  FileSystem.writeTextFile(
+    `${tmpDir}/dir1/util.c`,
+    "int fn_dir1(void) { return 11; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/dir2/util.c`,
+    "int fn_dir2(void) { return 22; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "extern int fn_dir1(void);\n" +
+      "extern int fn_dir2(void);\n" +
+      "extern __attribute__((weak)) int opt_archive_fn(void);\n" +
+      "int run(void) {\n" +
+      "  int v = fn_dir1() + fn_dir2();\n" +
+      "  if (opt_archive_fn) v += opt_archive_fn();\n" +
+      "  return v;\n" +
+      "}\n",
+  );
+  // Archive that defines opt_archive_fn — MUST NOT be extracted for weak ref!
+  FileSystem.writeTextFile(
+    `${tmpDir}/opt_arch.c`,
+    "extern int never_defined_sym(void);\n" +
+      "int opt_archive_fn(void) { return never_defined_sym(); }\n",
+  );
+  // Two archives defining the same strong symbol `pick_me` to test CLI inputOrder!
+  FileSystem.writeTextFile(
+    `${tmpDir}/ov1.c`,
+    "int pick_me(void) { return 100; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/ov2.c`,
+    "int pick_me(void) { return 200; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/use_pick.c`,
+    "extern int pick_me(void);\n" +
+      "int call_pick(void) { return pick_me(); }\n",
+  );
+
+  for (src in Array[
+    (`${tmpDir}/dir1/util.c`, `${tmpDir}/dir1/util.o`),
+    (`${tmpDir}/dir2/util.c`, `${tmpDir}/dir2/util.o`),
+    (`${tmpDir}/main.c`, `${tmpDir}/main.o`),
+    (`${tmpDir}/opt_arch.c`, `${tmpDir}/opt_arch.o`),
+    (`${tmpDir}/ov1.c`, `${tmpDir}/ov1.o`),
+    (`${tmpDir}/ov2.c`, `${tmpDir}/ov2.o`),
+    (`${tmpDir}/use_pick.c`, `${tmpDir}/use_pick.o`),
+  ]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        src.i0,
+        "-o",
+        src.i1,
+      ],
+    )
+  };
+
+  // Pack both `util.o` files into a single archive using `q` (quick append)
+  // so both same-named members exist in `libdup.a`!
+  _ = runCmd(
+    Array[
+      "llvm-ar",
+      "qc",
+      `${tmpDir}/libdup.a`,
+      `${tmpDir}/dir1/util.o`,
+      `${tmpDir}/dir2/util.o`,
+    ],
+  );
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${tmpDir}/libopt.a`, `${tmpDir}/opt_arch.o`],
+  );
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${tmpDir}/lib_z_first.a`, `${tmpDir}/ov1.o`],
+  );
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${tmpDir}/lib_a_second.a`, `${tmpDir}/ov2.o`],
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(ctx, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  dupMembers = linker.putArchiveFileTracked(ctx, `${tmpDir}/libdup.a`, false);
+  T.expectEq(2, dupMembers.size());
+  T.expectTrue(dupMembers[0] != dupMembers[1]);
+  linker.putArchiveFile(ctx, `${tmpDir}/libopt.a`, false);
+
+  // Links cleanly with allowUndefined => false:
+  // - BOTH util.o members resolved (no collision!)
+  // - libopt.a was NOT extracted for weak undefined `opt_archive_fn`!
+  wasm = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["run"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  sum = inspectLinkedWasm(wasm);
+  T.expectTrue(sum.hasExport("run"));
+  T.expectTrue(sum.imports.isEmpty());
+
+  Filin.writeFileBytes(`${tmpDir}/dup.wasm`, wasm);
+  if (hasNode()) {
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${tmpDir}/dup.wasm')),{});console.log(i.exports.run());`,
+      ],
+    );
+    // 11 + 22 = 33 (opt_archive_fn is NULL = 0!)
+    T.expectEq("33", out)
+  };
+
+  // CLI inputOrder: lib_z_first.a comes BEFORE lib_a_second.a even though
+  // alphabetically "lib_a_second.a" < "lib_z_first.a"!
+  ctx2 = SKStore.Context::mcreate{};
+  l2 = Filin.WasmLinker::create(ctx2);
+  l2.putObject(ctx2, "use_pick.o", Filin.readFileBytes(`${tmpDir}/use_pick.o`));
+  l2.putArchiveFile(ctx2, `${tmpDir}/lib_z_first.a`, false);
+  l2.putArchiveFile(ctx2, `${tmpDir}/lib_a_second.a`, false);
+  pickWasm = l2.link(
+    ctx2,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["call_pick"],
+      allowUndefined => false,
+      gcSections => true,
+      inputOrder => Array[
+        "use_pick.o",
+        `${tmpDir}/lib_z_first.a`,
+        `${tmpDir}/lib_a_second.a`,
+      ],
+    },
+  );
+  _ = inspectLinkedWasm(pickWasm);
+  Filin.writeFileBytes(`${tmpDir}/pick.wasm`, pickWasm);
+  if (hasNode()) {
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${tmpDir}/pick.wasm')),{});console.log(i.exports.call_pick());`,
+      ],
+    );
+    T.expectEq("100", out)
+  };
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testCallIndirectTypeIndexLebEmitsTable(): void {
+  tmpDir = makeTempDir("filin-wasm-call-ind");
+
+  // 1. Real default clang Wasm32 object (WITHOUT -mreference-types):
+  //    `call_indirect` encodes table 0 literally and emits ONLY
+  //    R_WASM_TYPE_INDEX_LEB (type 6), with NO R_WASM_TABLE_NUMBER_LEB and
+  //    NO statically addressed functions. Must still emit kSEC_TABLE!
+  FileSystem.writeTextFile(
+    `${tmpDir}/ind.c`,
+    "typedef int (*fn_t)(int);\n" +
+      "int invoke_indirect(fn_t f, int x) { return f(x); }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/ind.c`,
+      "-o",
+      `${tmpDir}/ind.o`,
+    ],
+  );
+  indBytes = Filin.readFileBytes(`${tmpDir}/ind.o`);
+  parsedInd = Filin.parseWasmObject("ind.o", indBytes);
+  T.expectTrue(
+    parsedInd.codeRelocs.any(rel ->
+      rel.relocType == Filin.kR_WASM_TYPE_INDEX_LEB
+    ),
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(ctx, "ind.o", indBytes);
+  wasm = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["invoke_indirect"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  sum = inspectLinkedWasm(wasm);
+  T.expectEq(1, sum.numTables);
+  T.expectTrue(sum.hasExport("invoke_indirect"));
+
+  Filin.writeFileBytes(`${tmpDir}/ind.wasm`, wasm);
+  if (hasNode()) {
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('${tmpDir}/ind.wasm'));const i=new WebAssembly.Instance(m,{});console.log(typeof i.exports.invoke_indirect);`,
+      ],
+    );
+    T.expectEq("function", out)
+  };
+
+  // 2. Synthetic object with strictly R_WASM_TYPE_INDEX_LEB (no table symbol,
+  //    no R_WASM_TABLE_NUMBER_LEB, no addressed functions).
+  w = mutable Filin.BinWriter();
+  w.writeU32LE(0x6D736100);
+  w.writeU32LE(1);
+  // sec 0: TYPE (type 0: () -> i32)
+  ts = mutable Filin.BinWriter();
+  ts.writeUleb(1);
+  ts.writeU8(0x60);
+  ts.writeUleb(0);
+  ts.writeUleb(1);
+  ts.writeU8(0x7F);
+  w.writeSection(Filin.kSEC_TYPE, ts.toArray());
+  // sec 1: FUNCTION (1 func of type 0)
+  fs = mutable Filin.BinWriter();
+  fs.writeUleb(1);
+  fs.writeUleb(0);
+  w.writeSection(Filin.kSEC_FUNCTION, fs.toArray());
+  // sec 2: CODE (`i32.const 0; call_indirect (type 0) 0x00; end`)
+  cs = mutable Filin.BinWriter();
+  cs.writeUleb(1);
+  body = mutable Filin.BinWriter();
+  body.writeUleb(0); // 0 locals
+  body.writeU8(0x41);
+  body.writeSleb(0);
+  body.writeU8(0x11); // call_indirect
+  typeRelOff = body.size();
+  body.writeU8(0x80);
+  body.writeU8(0x80);
+  body.writeU8(0x80);
+  body.writeU8(0x80);
+  body.writeU8(0x00); // type 0 (5-byte ULEB)
+  body.writeU8(0x00); // literal table 0 (no R_WASM_TABLE_NUMBER_LEB!)
+  body.writeU8(0x0B);
+  bodyArr = body.toArray();
+  cs.writeUleb(bodyArr.size());
+  bodyOff = cs.size();
+  cs.writeBytes(bodyArr);
+  w.writeSection(Filin.kSEC_CODE, cs.toArray());
+  // sec 3: CUSTOM linking
+  ls = mutable Filin.BinWriter();
+  ls.writeString("linking");
+  ls.writeUleb(2);
+  symSub = mutable Filin.BinWriter();
+  symSub.writeUleb(1);
+  symSub.writeU8(Filin.kSYMTAB_FUNCTION);
+  symSub.writeUleb(0);
+  symSub.writeUleb(0);
+  symSub.writeString("call_ind");
+  sb = symSub.toArray();
+  ls.writeU8(Filin.kWASM_SYMBOL_TABLE);
+  ls.writeUleb(sb.size());
+  ls.writeBytes(sb);
+  w.writeSection(Filin.kSEC_CUSTOM, ls.toArray());
+  // sec 4: CUSTOM reloc.CODE (only R_WASM_TYPE_INDEX_LEB)
+  rs = mutable Filin.BinWriter();
+  rs.writeString("reloc.CODE");
+  rs.writeUleb(2);
+  rs.writeUleb(1);
+  rs.writeU8(Filin.kR_WASM_TYPE_INDEX_LEB);
+  rs.writeUleb(bodyOff + typeRelOff);
+  rs.writeUleb(0); // type index 0
+  w.writeSection(Filin.kSEC_CUSTOM, rs.toArray());
+
+  ctx2 = SKStore.Context::mcreate{};
+  l2 = Filin.WasmLinker::create(ctx2);
+  l2.putObject(ctx2, "synth_ind.o", w.toArray());
+  synthWasm = l2.link(
+    ctx2,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["call_ind"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  T.expectEq(1, inspectLinkedWasm(synthWasm).numTables);
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testWeakAndStrongEnvImportCoherence(): void {
+  tmpDir = makeTempDir("filin-wasm-weak-imp");
+
+  // TU1 (listed FIRST!) declares `shared_host` as weak undefined, checks its
+  // address (`if (shared_host)`) AND calls it directly AND returns its address.
+  FileSystem.writeTextFile(
+    `${tmpDir}/weak_ref.c`,
+    "extern __attribute__((weak)) int shared_host(int x);\n" +
+      "int weak_call(int x) { return shared_host ? shared_host(x) : -1; }\n" +
+      "int weak_ptr(void) { return (int)(__UINTPTR_TYPE__)shared_host; }\n",
+  );
+  // TU2 (listed SECOND!) declares `shared_host` strongly and uses both direct
+  // call and address-of.
+  FileSystem.writeTextFile(
+    `${tmpDir}/strong_ref.c`,
+    "extern int shared_host(int x);\n" +
+      "int strong_call(int x) { return shared_host(x); }\n" +
+      "int strong_ptr(void) { return (int)(__UINTPTR_TYPE__)shared_host; }\n",
+  );
+  for (nm in Array["weak_ref", "strong_ref"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  weakBytes = Filin.readFileBytes(`${tmpDir}/weak_ref.o`);
+  strongBytes = Filin.readFileBytes(`${tmpDir}/strong_ref.o`);
+
+  // Link weak_ref.o BEFORE strong_ref.o under allowUndefined => true:
+  // - Single `env.shared_host` import must be emitted.
+  // - NO dead trap stub must be synthesized (only the 4 defined C functions).
+  // - Both TUs must resolve `&shared_host` to the SAME non-zero table slot!
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(ctx, "weak_ref.o", weakBytes);
+  linker.putObject(ctx, "strong_ref.o", strongBytes);
+  wasm = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["weak_call", "weak_ptr", "strong_call", "strong_ptr"],
+      allowUndefined => true,
+      gcSections => true,
+      inputOrder => Array["weak_ref.o", "strong_ref.o"],
+    },
+  );
+  sum = inspectLinkedWasm(wasm);
+  T.expectEq(1, sum.imports.size());
+  T.expectTrue(sum.hasImport("env", "shared_host"));
+  // Exactly 4 defined functions (weak_call, weak_ptr, strong_call, strong_ptr):
+  // zero trap stub!
+  T.expectEq(4, sum.numDefinedFuncs);
+  T.expectEq(1, sum.numTables);
+  // Both `weak_ptr` and `strong_ptr` must patch the exact same non-zero table
+  // slot for `env.shared_host`.
+  findBodyByExport = (s: LinkedWasmSummary, name: String) -> {
+    nImpFuncs = s.imports.filter(imp -> imp.i2 == Filin.kEXT_FUNC).size();
+    found: ?Array<UInt8> = None();
+    for ((nm, kind, idx) in s.exports) {
+      if (nm == name && kind == Filin.kEXT_FUNC) {
+        !found = Some(s.codeBodies[idx - nImpFuncs])
+      }
+    };
+    found.fromSome()
+  };
+  weakPtrBody = findBodyByExport(sum, "weak_ptr");
+  strongPtrBody = findBodyByExport(sum, "strong_ptr");
+  T.expectEq(weakPtrBody, strongPtrBody);
+
+  Filin.writeFileBytes(`${tmpDir}/coherent.wasm`, wasm);
+  if (hasNode()) {
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${tmpDir}/coherent.wasm')),{env:{shared_host:(x)=>x+100}});const wp=i.exports.weak_ptr();const sp=i.exports.strong_ptr();console.log(i.exports.weak_call(5)+','+i.exports.strong_call(5)+','+(wp===sp&&wp>0));`,
+      ],
+    );
+    T.expectEq("105,105,true", out)
+  };
+
+  // Sanity check: linking weak_ref.o ALONE (no strong importer) emits 0 imports,
+  // synthesizes 1 trap stub for the direct call, and resolves `&shared_host` to 0.
+  ctxAlone = SKStore.Context::mcreate{};
+  lAlone = Filin.WasmLinker::create(ctxAlone);
+  lAlone.putObject(ctxAlone, "weak_ref.o", weakBytes);
+  aloneWasm = lAlone.link(
+    ctxAlone,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["weak_call", "weak_ptr"],
+      allowUndefined => true,
+      gcSections => true,
+    },
+  );
+  aloneSum = inspectLinkedWasm(aloneWasm);
+  T.expectTrue(aloneSum.imports.isEmpty());
+  T.expectEq(3, aloneSum.numDefinedFuncs);
+
+  Filin.writeFileBytes(`${tmpDir}/alone.wasm`, aloneWasm);
+  if (hasNode()) {
+    out = runCmd(
+      Array[
+        "node",
+        "-e",
+        `const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('${tmpDir}/alone.wasm')),{});console.log(i.exports.weak_call(5)+','+i.exports.weak_ptr());`,
+      ],
+    );
+    T.expectEq("-1,0", out)
+  };
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testMalformedWasmBoundsChecksAndHardening(): void {
+  // 1. Overflowing secSize (Int::max ULEB so secStart + secSize would wrap)
+  {
+    w = mutable Filin.BinWriter();
+    w.writeU32LE(0x6D736100);
+    w.writeU32LE(1);
+    w.writeU8(Filin.kSEC_TYPE);
+    w.writeUleb(Int::max);
+    expectWasmLinkError(
+      () -> {
+        _ = Filin.parseWasmObject("overflow_sec.o", w.toArray())
+      },
+      "truncated section",
+    )
+  };
+
+  // 2. TYPE section with nParams > sr.remaining() (must reject before Array::fillBy)
+  {
+    w = mutable Filin.BinWriter();
+    w.writeU32LE(0x6D736100);
+    w.writeU32LE(1);
+    ts = mutable Filin.BinWriter();
+    ts.writeUleb(1); // 1 type
+    ts.writeU8(0x60);
+    ts.writeUleb(1000000); // huge nParams with 0 bytes remaining
+    w.writeSection(Filin.kSEC_TYPE, ts.toArray());
+    expectWasmLinkError(
+      () -> {
+        _ = Filin.parseWasmObject("huge_params.o", w.toArray())
+      },
+      "invalid TYPE param count",
+    )
+  };
+
+  // 3. reloc.CODE section with relCount > sr.remaining() (must reject before Array::fillBy)
+  {
+    w = mutable Filin.BinWriter();
+    w.writeU32LE(0x6D736100);
+    w.writeU32LE(1);
+    rs = mutable Filin.BinWriter();
+    rs.writeString("reloc.CODE");
+    rs.writeUleb(0);
+    rs.writeUleb(1000000); // huge relCount with 0 bytes remaining
+    w.writeSection(Filin.kSEC_CUSTOM, rs.toArray());
+    expectWasmLinkError(
+      () -> {
+        _ = Filin.parseWasmObject("huge_relocs.o", w.toArray())
+      },
+      "invalid relocation count",
+    )
+  };
+
+  // 4. funcTypeIndices.size() != codeBodies.size()
+  {
+    w = mutable Filin.BinWriter();
+    w.writeU32LE(0x6D736100);
+    w.writeU32LE(1);
+    ts = mutable Filin.BinWriter();
+    ts.writeUleb(1);
+    ts.writeU8(0x60);
+    ts.writeUleb(0);
+    ts.writeUleb(0);
+    w.writeSection(Filin.kSEC_TYPE, ts.toArray());
+    fs = mutable Filin.BinWriter();
+    fs.writeUleb(1);
+    fs.writeUleb(0);
+    w.writeSection(Filin.kSEC_FUNCTION, fs.toArray());
+    // Missing CODE section -> funcTypeIndices.size() == 1 != codeBodies.size() == 0
+    expectWasmLinkError(
+      () -> {
+        _ = Filin.parseWasmObject("mismatch_code.o", w.toArray())
+      },
+      "does not match code section count",
+    )
+  };
+
+  // 5. Invalid p2align > 30 in SEGMENT_INFO
+  {
+    w = mutable Filin.BinWriter();
+    w.writeU32LE(0x6D736100);
+    w.writeU32LE(1);
+    ls = mutable Filin.BinWriter();
+    ls.writeString("linking");
+    ls.writeUleb(2);
+    segSub = mutable Filin.BinWriter();
+    segSub.writeUleb(1);
+    segSub.writeString(".data");
+    segSub.writeUleb(31); // invalid p2align > 30
+    segSub.writeUleb(0);
+    sb = segSub.toArray();
+    ls.writeU8(Filin.kWASM_SEGMENT_INFO);
+    ls.writeUleb(sb.size());
+    ls.writeBytes(sb);
+    w.writeSection(Filin.kSEC_CUSTOM, ls.toArray());
+    expectWasmLinkError(
+      () -> {
+        _ = Filin.parseWasmObject("bad_align.o", w.toArray())
+      },
+      "invalid p2align",
+    )
+  };
+
+  // 6. Code relocation offset outside any function body (bi < 0) throws LinkError
+  {
+    w = mutable Filin.BinWriter();
+    w.writeU32LE(0x6D736100);
+    w.writeU32LE(1);
+    ts = mutable Filin.BinWriter();
+    ts.writeUleb(1);
+    ts.writeU8(0x60);
+    ts.writeUleb(0);
+    ts.writeUleb(0);
+    w.writeSection(Filin.kSEC_TYPE, ts.toArray());
+    fs = mutable Filin.BinWriter();
+    fs.writeUleb(1);
+    fs.writeUleb(0);
+    w.writeSection(Filin.kSEC_FUNCTION, fs.toArray());
+    cs = mutable Filin.BinWriter();
+    cs.writeUleb(1);
+    cs.writeUleb(2);
+    cs.writeU8(0x00);
+    cs.writeU8(0x0B);
+    w.writeSection(Filin.kSEC_CODE, cs.toArray());
+    ls = mutable Filin.BinWriter();
+    ls.writeString("linking");
+    ls.writeUleb(2);
+    symSub = mutable Filin.BinWriter();
+    symSub.writeUleb(1);
+    symSub.writeU8(Filin.kSYMTAB_FUNCTION);
+    symSub.writeUleb(0);
+    symSub.writeUleb(0);
+    symSub.writeString("f");
+    sb = symSub.toArray();
+    ls.writeU8(Filin.kWASM_SYMBOL_TABLE);
+    ls.writeUleb(sb.size());
+    ls.writeBytes(sb);
+    w.writeSection(Filin.kSEC_CUSTOM, ls.toArray());
+    rs = mutable Filin.BinWriter();
+    rs.writeString("reloc.CODE");
+    rs.writeUleb(2); // CODE sec index
+    rs.writeUleb(1);
+    rs.writeU8(Filin.kR_WASM_FUNCTION_INDEX_LEB);
+    rs.writeUleb(999); // outside body [2, 4)
+    rs.writeUleb(0);
+    w.writeSection(Filin.kSEC_CUSTOM, rs.toArray());
+
+    expectWasmLinkError(
+      () -> {
+        ctx = SKStore.Context::mcreate{};
+        l = Filin.WasmLinker::create(ctx);
+        l.putObject(ctx, "oob_rel.o", w.toArray());
+        _ = l.link(ctx, Filin.LinkConfig{exports => Array["f"]})
+      },
+      "outside any function body",
+    )
+  };
+
+  // 7. Archive member name containing `(` respects CLI inputOrder
+  tmpDir = makeTempDir("filin-wasm-paren-ar");
+  FileSystem.writeTextFile(
+    `${tmpDir}/p1.c`,
+    "volatile int pick_tag = 0x11223344;\n" +
+      "int pick_p(void) { return pick_tag; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/p2.c`,
+    "volatile int pick_tag = 0x55667788;\n" +
+      "int pick_p(void) { return pick_tag; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/use_p.c`,
+    "extern int pick_p(void); int run_p(void) { return pick_p(); }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/p1.c`,
+      "-o",
+      `${tmpDir}/foo(1).o`,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/p2.c`,
+      "-o",
+      `${tmpDir}/foo(2).o`,
+    ],
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-O2",
+      "-c",
+      `${tmpDir}/use_p.c`,
+      "-o",
+      `${tmpDir}/use_p.o`,
+    ],
+  );
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${tmpDir}/lib_z_paren.a`, `${tmpDir}/foo(1).o`],
+  );
+  _ = runCmd(
+    Array["llvm-ar", "rcs", `${tmpDir}/lib_a_paren.a`, `${tmpDir}/foo(2).o`],
+  );
+  ctxP = SKStore.Context::mcreate{};
+  lP = Filin.WasmLinker::create(ctxP);
+  lP.putObject(ctxP, "use_p.o", Filin.readFileBytes(`${tmpDir}/use_p.o`));
+  lP.putArchiveFile(ctxP, `${tmpDir}/lib_z_paren.a`, false);
+  lP.putArchiveFile(ctxP, `${tmpDir}/lib_a_paren.a`, false);
+  pWasm = lP.link(
+    ctxP,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["run_p"],
+      allowUndefined => false,
+      gcSections => true,
+      inputOrder => Array[
+        "use_p.o",
+        `${tmpDir}/lib_z_paren.a`,
+        `${tmpDir}/lib_a_paren.a`,
+      ],
+    },
+  );
+  pSum = inspectLinkedWasm(pWasm);
+  T.expectTrue(pSum.hasExport("run_p"));
+  // Verify lib_z_paren.a (`0x11223344` LE) won over lib_a_paren.a (`0x55667788` LE)!
+  T.expectTrue(
+    pSum.dataSegments.any(seg ->
+      seg.size() >= 4 && Filin.readBufU32LE(seg, 0) == 0x11223344
+    ),
+  );
+  T.expectFalse(
+    pSum.dataSegments.any(seg ->
+      seg.size() >= 4 && Filin.readBufU32LE(seg, 0) == 0x55667788
+    ),
+  );
+
+  // 8. Deterministic weak vs weak tie-breaking by objectSortKey regardless of
+  //    archive extraction order (LIFO stack extracts lib_w2 before lib_w1!).
+  FileSystem.writeTextFile(
+    `${tmpDir}/w1.c`,
+    "__attribute__((weak)) volatile int w_tie = 0x11112222;\n" +
+      "int from_w1(void) { return w_tie; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/w2.c`,
+    "__attribute__((weak)) volatile int w_tie = 0x33334444;\n" +
+      "int from_w2(void) { return w_tie; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/w_main.c`,
+    "extern int from_w1(void);\n" +
+      "extern int from_w2(void);\n" +
+      "int run_w(void) { return from_w1() + from_w2(); }\n",
+  );
+  for (nm in Array["w1", "w2", "w_main"]) {
+    _ = runCmd(
+      Array[
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O2",
+        "-c",
+        `${tmpDir}/${nm}.c`,
+        "-o",
+        `${tmpDir}/${nm}.o`,
+      ],
+    )
+  };
+  _ = runCmd(Array["llvm-ar", "rcs", `${tmpDir}/lib_w1.a`, `${tmpDir}/w1.o`]);
+  _ = runCmd(Array["llvm-ar", "rcs", `${tmpDir}/lib_w2.a`, `${tmpDir}/w2.o`]);
+  ctxW = SKStore.Context::mcreate{};
+  lW = Filin.WasmLinker::create(ctxW);
+  lW.putObject(ctxW, "w_main.o", Filin.readFileBytes(`${tmpDir}/w_main.o`));
+  lW.putArchiveFile(ctxW, `${tmpDir}/lib_w1.a`, false);
+  lW.putArchiveFile(ctxW, `${tmpDir}/lib_w2.a`, false);
+  wWasm = lW.link(
+    ctxW,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["run_w"],
+      allowUndefined => false,
+      gcSections => true,
+      inputOrder => Array[
+        "w_main.o",
+        `${tmpDir}/lib_w1.a`,
+        `${tmpDir}/lib_w2.a`,
+      ],
+    },
+  );
+  wSum = inspectLinkedWasm(wWasm);
+  T.expectTrue(
+    wSum.dataSegments.any(seg ->
+      seg.size() >= 4 && Filin.readBufU32LE(seg, 0) == 0x11112222
+    ),
+  );
+  T.expectFalse(
+    wSum.dataSegments.any(seg ->
+      seg.size() >= 4 && Filin.readBufU32LE(seg, 0) == 0x33334444
+    ),
+  );
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+@test
+fun testWasmDebugRelocsAndSleb10thByteOverflow(): void {
+  // P2-4(2): 10th byte of SLEB128 must be 0x00 or 0x7F; e.g. 0x02 overflows.
+  expectWasmLinkError(
+    () -> {
+      bad = Array[
+        UInt8::truncate(0x80),
+        UInt8::truncate(0x80),
+        UInt8::truncate(0x80),
+        UInt8::truncate(0x80),
+        UInt8::truncate(0x80),
+        UInt8::truncate(0x80),
+        UInt8::truncate(0x80),
+        UInt8::truncate(0x80),
+        UInt8::truncate(0x80),
+        UInt8::truncate(0x02),
+      ];
+      r = Filin.BinReader::create(bad);
+      _ = r.readSleb()
+    },
+    "SLEB128 overflow",
+  );
+
+  // P2-2: Wasm32 object compiled with `-g` emits `.debug_*` + `reloc..debug_*`
+  // sections; filin must strip/ignore them without falling back to `wasm-ld`.
+  tmpDir = makeTempDir("filin-wasm-dbg");
+  FileSystem.writeTextFile(
+    `${tmpDir}/dbg.c`,
+    "int add_dbg(int a, int b) { return a + b; }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "--target=wasm32-unknown-unknown",
+      "-g",
+      "-O2",
+      "-c",
+      `${tmpDir}/dbg.c`,
+      "-o",
+      `${tmpDir}/dbg.o`,
+    ],
+  );
+  ctx = SKStore.Context::mcreate{};
+  linker = Filin.WasmLinker::create(ctx);
+  linker.putObject(ctx, "dbg.o", Filin.readFileBytes(`${tmpDir}/dbg.o`));
+  wasmBytes = linker.link(
+    ctx,
+    Filin.LinkConfig{
+      exportAll => false,
+      exports => Array["add_dbg"],
+      allowUndefined => false,
+      gcSections => true,
+    },
+  );
+  summary = inspectLinkedWasm(wasmBytes);
+  T.expectTrue(summary.exports.any(e -> e.i0 == "add_dbg"));
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
+module end;
