@@ -1,0 +1,5790 @@
+/*****************************************************************************/
+/* SKStore-powered 100% reactive incremental ELF64 Linux linker              */
+/* (aarch64 & x86_64 — static & dynamic, incremental by default).            */
+/*****************************************************************************/
+
+module Filin;
+
+class ElfObjectFile(
+  obj: ElfObject,
+  rawBytes: Array<UInt8>, // zero-copy pointer-shared with interned `inputs` bytes
+) extends SKStore.File
+
+class ElfDefinedSymFile(
+  objId: String,
+  symIndex: Int,
+  isWeak: Bool,
+  isCommon: Bool = false,
+  mergedSize: Int = -1,
+) extends SKStore.File
+
+class ElfLinkConfig{
+  entry: String = "_start",
+  baseAddr: Int = 0x400000,
+  pageAlign: Int = 0x10000, // 64 KiB PT_LOAD alignment (4K/16K/64K Linux safe)
+  // Dev-mode per-section slot bucket size (bytes). Quantizing section sizes
+  // into `slotSlack` buckets lets SKStore cut off global layout recomputation
+  // whenever an edited section stays inside its bucket!
+  slotSlack: Int = 256,
+  gcSections: Bool = true,
+  // Position-independent executable (`-pie`, ET_DYN + PT_INTERP + DF_1_PIE).
+  pie: Bool = false,
+  // Shared library (`-shared`, ET_DYN without PT_INTERP, exports defined globals).
+  shared: Bool = false,
+  // Optional `DT_SONAME` for `-shared` libraries.
+  soname: ?String = None(),
+  // Shared libraries (`DT_NEEDED`, e.g. `Array["libc.so.6"]`). When non-empty,
+  // `filin` emits a dynamic ELF64 executable (`PT_PHDR`, `PT_INTERP`,
+  // `PT_DYNAMIC`, `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.plt`, `.got`)
+  // with `DF_BIND_NOW` + `R_*_GLOB_DAT`/`R_*_JUMP_SLOT`.
+  neededLibs: Array<String> = Array[],
+  interpreter: ?String = None(),
+  // Optional colon-separated runtime library search path (`DT_RUNPATH`).
+  runpath: ?String = None(),
+  // Optional CLI input order (object IDs and archive paths) used to order
+  // objects and lazy archive resolution before alphabetical fallback.
+  inputOrder: Array<String> = Array[],
+} extends SKStore.File
+
+private fun elfSysVHash(name: String): Int {
+  h = 0;
+  for (b in name.utf8()) {
+    !h = h.shl(4) + b.toInt().and(0xFF);
+    g = h.and(0xF0000000);
+    if (g != 0) !h = h.xor(g.ushr(24));
+    !h = h.and(0x0FFFFFFF)
+  };
+  h
+}
+
+// Export flag bits in `ElfObjExportsFile.flags`
+const kExpDefined: Int = 1;
+const kExpDyn: Int = 2;
+const kExpTls: Int = 4;
+const kExpWeakUndef: Int = 8;
+const kExpPreemptible: Int = 16;
+const kExpDynHasPlt: Int = 32;
+
+// External reference flag bits in `ElfObjSummaryFile.extRefEdges`
+const kRefUsesGot: Int = 1;
+const kRefUsesGotTp: Int = 2;
+const kRefAbs64NonExec: Int = 4;
+const kRefCallPlt: Int = 8;
+const kRefEhFrame: Int = 16;
+const kRefTlsLe: Int = 32;
+
+// Per-object exported symbol table in SKStore (`objExports` EHandle, 1 key per
+// defining `.o` + 1 `"__dyn__"` key for dynamic/synthetic/weak-undef symbols).
+// Flat parallel arrays -> zero boxed tuples, O(objects) SKStore dependency edges!
+class ElfObjExportsFile(
+  names: Array<String>,
+  vaddrs: Array<Int>,
+  gotAddrs: Array<Int>,
+  tpOffs: Array<Int>,
+  gotTpAddrs: Array<Int>,
+  pltVaddrs: Array<Int>,
+  tlsOffs: Array<Int>,
+  flags: Array<Int>,
+) extends SKStore.File
+
+// Layout-relevant summary of an ELF64 section (quantized `slotSize`, no raw bytes).
+class ElfSecSummary(
+  index: Int,
+  name: String,
+  shType: Int,
+  flags: Int,
+  align: Int,
+  slotSize: Int,
+  exactSize: Int,
+  isAlloc: Bool,
+  isExec: Bool,
+  isWritable: Bool,
+  isNoBits: Bool,
+  isTls: Bool,
+  ehFdeCount: Int,
+)
+
+// Layout-relevant summary of a parsed ELF64 `.o` (no raw bytes, no internal
+// symbol offsets for normal globals). Identical summaries trigger SKStore
+// write-equality cutoff so `layoutDir` is skipped on intra-slot edits!
+class ElfObjSummaryFile(
+  id: String,
+  machine: Int,
+  comdats: Array<(String, Array<Int>)>,
+  sections: Array<ElfSecSummary>,
+  // Non-local defined symbols:
+  // (symIndex, name, shndx, bind, symType, visibility, isWeakOrCommon, isCommon, symSize, symValueIfCommonOrAbs)
+  extDefs: Array<(Int, String, Int, Int, Int, Int, Bool, Bool, Int, Int)>,
+  // Undefined non-local symbols: (name, isWeak)
+  undefs: Array<(String, Bool)>,
+  // Sorted unique section-to-section local edges: (srcSecIdx, targetSecIdx, isEhFrameNonExec)
+  localSecEdges: Array<(Int, Int, Bool)>,
+  // Sorted unique non-local symbol reference edges:
+  // (srcSecIdx, symName, isWeak, refFlags)
+  extRefEdges: Array<(Int, String, Bool, Int)>,
+  // Local (STB_LOCAL) GOT / GOTTPREL symbol references: (rSym, shndx, value)
+  localGotSyms: Array<(Int, Int, Int)>,
+  localGotTpSyms: Array<(Int, Int, Int)>,
+  // Dynamic ABS64 relocs in non-exec sections (for `.rela.dyn` R_*_64 / R_*_RELATIVE):
+  // (secIdx, rOffset, isLocal, targetShndx, symName, symValueIfLocal, rAddend)
+  dynAbs64Relas: Array<(Int, Int, Bool, Int, String, Int, Int)>,
+  // Live-check IFUNC references: (secIdx, symName)
+  ifuncRefs: Array<(Int, String)>,
+  // Sections containing local TLS-LE relocations (rejected in `-shared`)
+  localTlsLeSecs: Array<Int>,
+) extends SKStore.File
+
+// Per-object layout descriptor derived purely from `layoutDir`.
+class ElfSecLayoutFile(
+  machine: Int,
+  isDynamic: Bool,
+  isDynImage: Bool,
+  isShared: Bool,
+  tlsTpBase: Int,
+  liveSecMask: Array<Bool>,
+  discardedSecMask: Array<Bool>,
+  secVaddrs: Array<Int>,
+  secSlotSizes: Array<Int>,
+  secTlsOffs: Array<Int>,
+  secPromotedRw: Array<Bool>,
+  secFileOffs: Array<Int>,
+  // Exact defining object IDs (plus `"__dyn__"`) this object imports from.
+  depObjIds: Array<String>,
+  // Local GOT / GOTTPREL slots for local symbols inside this object:
+  localGotKeys: Array<Int>,
+  localGotAddrs: Array<Int>,
+  localGotTpKeys: Array<Int>,
+  localGotTpAddrs: Array<Int>,
+  // Winning non-local symbols defined by this object:
+  // (name, gotAddr, gotTpAddr, commonVaddrIfCommon, pltVaddrIfPreempt, isPreemptible)
+  winnerSyms: Array<(String, Int, Int, Int, Int, Bool)>,
+) extends SKStore.File
+
+class ElfRelocatedObjectFile(
+  // Patched (secIdx, fileOff, vaddr, slotSize, isNoBits, isEhFrame, rawBytes)
+  sections: Array<(Int, Int, Int, Int, Bool, Bool, Array<UInt8>)>,
+  // 32-byte SHA-256 over live relocated section contents (for deterministic build-id)
+  contentDigest: Array<UInt8>,
+) extends SKStore.File
+
+class ElfEhFrameFile(
+  // Extracted (vaddr, rawBytes) for live `.eh_frame` sections of this object.
+  ehSecs: Array<(Int, Array<UInt8>)>,
+) extends SKStore.File
+
+class ElfEhFrameHdrFile(
+  bytes: Array<UInt8>,
+  actualSize: Int,
+) extends SKStore.File
+
+class ElfLayoutPlanFile(
+  objectIds: Array<String>,
+  machine: Int,
+  isDynImage: Bool,
+  isDynamic: Bool,
+  hasInterp: Bool,
+  baseAddr: Int,
+  numPhdrs: Int,
+  buildIdVaddr: Int,
+  buildIdSize: Int,
+  interpVaddr: Int,
+  interpBytes: Array<UInt8>,
+  hashVaddr: Int,
+  hashBuckets: Int,
+  numDynSyms: Int,
+  dynsymVaddr: Int,
+  dynsymSize: Int,
+  dynstrVaddr: Int,
+  dynstrBytes: Array<UInt8>,
+  neededNameOffs: Array<Int>,
+  sonameOff: ?Int,
+  runpathNameOff: ?Int,
+  dynSymNames: Array<String>,
+  dynSymIsWeak: Array<Bool>,
+  dynSymNameOffs: Array<Int>,
+  // Exported `-shared` dynamic symbols: (name, objId, bind, symType, visibility, shndx, size, nameOff)
+  exportedDynSyms: Array<(String, String, Int, Int, Int, Int, Int, Int)>,
+  relaDynVaddr: Int,
+  relaDynSize: Int,
+  relaPltVaddr: Int,
+  relaPltSize: Int,
+  pltVaddr: Int,
+  pltGotVaddr: Int,
+  hasJumpSlots: Bool,
+  initVaddr: Int,
+  initEnd: Int,
+  finiVaddr: Int,
+  finiEnd: Int,
+  rodataStart: Int,
+  rodataSize: Int,
+  hasEhFrame: Bool,
+  firstEhFrameVaddr: Int,
+  ehFrameSize: Int,
+  ehHdrVaddr: Int,
+  ehHdrMaxSize: Int,
+  rxEnd: Int,
+  rxFileSize: Int,
+  rwStart: Int,
+  rwFileOffset: Int,
+  rwFileSize: Int,
+  rwFileszEnd: Int,
+  rwMemSize: Int,
+  totalFileSize: Int,
+  hasRelro: Bool,
+  relroSize: Int,
+  dynamicVaddr: Int,
+  dynamicSize: Int,
+  dynGotVaddr: Int,
+  allGotStart: Int,
+  allGotSize: Int,
+  preinitArrayStart: Int,
+  preinitArrayEnd: Int,
+  initArrayStart: Int,
+  initArrayEnd: Int,
+  finiArrayStart: Int,
+  finiArrayEnd: Int,
+  hasTls: Bool,
+  hasStaticTls: Bool,
+  tlsVaddr: Int,
+  tlsFilesz: Int,
+  tlsMemsz: Int,
+  tlsAlign: Int,
+  gotAddrStart: Int,
+  gotSlotCount: Int,
+  entryObjId: ?String,
+  // Local GOT / GOTTPREL values already fixed by layout: (slot, val, needsRelative)
+  localGotEntries: Array<(Int, Int, Bool)>,
+  // Global GOT entries resolved via `objExports`: (slot, defObjId, symName, needsRelative)
+  globalGotSpecs: Array<(Int, String, String, Bool)>,
+  // Global GOTTPREL entries resolved via `objExports` (static/exec): (slot, defObjId, symName)
+  globalGotTpSpecs: Array<(Int, String, String)>,
+  // `R_*_GLOB_DAT` entries: (gotSlotVaddr, dynSymIdx)
+  globDatRelas: Array<(Int, Int)>,
+  // `R_*_TPOFF64` / `R_AARCH64_TLS_TPREL64` entries: (gotTpSlotVaddr, dynSymIdxOrZero, addend)
+  tpOff64Relas: Array<(Int, Int, Int)>,
+  // Non-preemptible defined TLS IE in `-shared`: (gotTpSlotVaddr, defObjId, symName)
+  globalTpOff64Specs: Array<(Int, String, String)>,
+  // `R_*_JUMP_SLOT` + PLT stub specs: (pltStubVaddr, pltGotSlotVaddr, dynSymIdx)
+  jumpSlotSpecs: Array<(Int, Int, Int)>,
+  // Dynamic ABS64 relas for external/preemptible dynamic symbols: (placeVaddr, dynSymIdx, addend)
+  dynDataRelas: Array<(Int, Int, Int)>,
+  // Local ET_DYN RELATIVE relas already resolved: (placeVaddr, addend)
+  localRelRelas: Array<(Int, Int)>,
+  // Global ET_DYN RELATIVE relas resolved via `objExports`: (placeVaddr, defObjId, symName, addend)
+  globalRelRelaSpecs: Array<(Int, String, String, Int)>,
+  // Synthetic + dynamic + weak-undef GOT table for `"__dyn__"`
+  dynExports: ElfObjExportsFile,
+  // Global winners for tail `.symtab`/`.debug_*`: (symName, objId, symIndex, isWeak, isCommon, mergedSize)
+  globalWinners: Array<(String, String, Int, Bool, Bool, Int)>,
+  // Per-object layouts
+  secLayouts: Array<(String, ElfSecLayoutFile)>,
+) extends SKStore.File
+
+class ElfImageMetaFile(
+  objectIds: Array<String>,
+  machine: Int,
+  baseAddr: Int,
+  rxEnd: Int,
+  rxFileSize: Int,
+  rwStart: Int,
+  rwFileOffset: Int,
+  rwFileSize: Int,
+  rwFileszEnd: Int,
+  rwMemSize: Int,
+  totalFileSize: Int,
+  entryAddr: Int,
+  buildIdVaddr: Int,
+  rodataStart: Int,
+  rodataSize: Int,
+  hasEhFrame: Bool,
+  firstEhFrameVaddr: Int,
+  ehFrameSize: Int,
+  ehHdrVaddr: Int,
+  ehHdrMaxSize: Int,
+  allGotStart: Int,
+  allGotSize: Int,
+  initArrayStart: Int,
+  initArrayEnd: Int,
+  finiArrayStart: Int,
+  finiArrayEnd: Int,
+  hasTls: Bool,
+  tlsVaddr: Int,
+  tlsFilesz: Int,
+  tlsMemsz: Int,
+  tlsAlign: Int,
+  isDynamic: Bool,
+  dynamicVaddr: Int,
+  dynamicSize: Int,
+  dynsymVaddr: Int,
+  dynsymSize: Int,
+  dynstrVaddr: Int,
+  dynstrSize: Int,
+  templateBytes: Array<UInt8>,
+  templateDigest: Array<UInt8>,
+  initVaddr: Int = 0,
+  initEnd: Int = 0,
+  finiVaddr: Int = 0,
+  finiEnd: Int = 0,
+) extends SKStore.File
+
+// Tracks canonical path, stat metadata, content fingerprint, and SKStore tick
+// already flushed to `outPath` on disk so external overwrites invalidate in-place patching.
+class ElfDiskSyncFile(
+  canonPath: String,
+  fileSize: Int,
+  mtime: Int,
+  ctime: Int,
+  fingerprint: Array<UInt8>,
+  lastDiskTick: SKStore.Tick,
+  wasIncremental: Bool,
+) extends SKStore.File
+
+private fun checkSignedRange(val: Int, bits: Int, what: String): void {
+  minV = (-1).shl(bits - 1);
+  maxV = (1).shl(bits - 1) - 1;
+  if (val < minV || val > maxV) {
+    linkError(
+      `ELF relocation overflow for ${what}: value ${val} out of signed ${bits}-bit range`,
+    )
+  }
+}
+
+private fun checkUnsignedRange(val: Int, bits: Int, what: String): void {
+  maxV = (1).shl(bits) - 1;
+  if (val < 0 || val > maxV) {
+    linkError(
+      `ELF relocation overflow for ${what}: value ${val} out of unsigned ${bits}-bit range`,
+    )
+  }
+}
+
+private fun checkRelocAlign(val: Int, align: Int, what: String): void {
+  if (val.and(align - 1) != 0) {
+    linkError(
+      `ELF relocation alignment error for ${what}: value ${val} is not ${align}-byte aligned`,
+    )
+  }
+}
+
+private fun applyElfReloc(
+  machine: Int,
+  buf: mutable Array<UInt8>,
+  off: Int,
+  relocType: Int,
+  s: Int,
+  a: Int,
+  pc: Int,
+  isDynImage: Bool,
+  secWritableOrPromoted: Bool,
+): void {
+  if (relocType == 0) return void;
+  if (machine == kEM_AARCH64) {
+    is64 = relocType == 257 || relocType == 260;
+    need = if (is64) 8 else 4;
+    if (off < 0 || off + need > buf.size()) {
+      linkError(
+        `AArch64 relocation (type=${relocType}) offset ${off} out of section bounds (${buf.size()})`,
+      )
+    };
+    relocType match {
+    | 257 -> // R_AARCH64_ABS64
+      if (isDynImage && !secWritableOrPromoted) {
+        linkError(
+          `non-writable text relocation R_AARCH64_ABS64 not allowed in PIE/-shared`,
+        )
+      };
+      patchU64LE(buf, off, s + a)
+    | 258 -> // R_AARCH64_ABS32
+      if (isDynImage) {
+        linkError(
+          `32-bit absolute relocation R_AARCH64_ABS32 not allowed in PIE/-shared`,
+        )
+      };
+      val = s + a;
+      if (val < -0x80000000 || val > 0xFFFFFFFF) {
+        linkError(`ELF relocation overflow for R_AARCH64_ABS32: value ${val}`)
+      };
+      patchU32LE(buf, off, val)
+    | 260 ->
+      patchU64LE(buf, off, s + a - pc) // R_AARCH64_PREL64
+    | 261 -> // R_AARCH64_PREL32
+      disp = s + a - pc;
+      if (disp < -0x80000000 || disp > 0xFFFFFFFF) {
+        linkError(`ELF relocation overflow for R_AARCH64_PREL32: value ${disp}`)
+      };
+      patchU32LE(buf, off, disp)
+    | 274 -> // R_AARCH64_ADR_PREL_LO21
+      disp = s + a - pc;
+      checkSignedRange(disp, 21, "R_AARCH64_ADR_PREL_LO21");
+      insn = readBufU32LE(buf, off);
+      immlo = disp.and(0x3).shl(29);
+      immhi = disp.shr(2).and(0x7FFFF).shl(5);
+      patched = insn.and(0x9F00001F).or(immlo).or(immhi);
+      patchU32LE(buf, off, patched)
+    | 275
+    | 311
+    | 541 -> // R_AARCH64_ADR_PREL_PG_HI21 / ADR_GOT_PAGE / TLSIE_ADR_GOTTPREL_PAGE21
+      pageDelta = ((s + a).and(-4096) - pc.and(-4096)).shr(12);
+      checkSignedRange(pageDelta, 21, "R_AARCH64_ADR_PREL_PG_HI21");
+      insn = readBufU32LE(buf, off);
+      immlo = pageDelta.and(0x3).shl(29);
+      immhi = pageDelta.shr(2).and(0x7FFFF).shl(5);
+      patched = insn.and(0x9F00001F).or(immlo).or(immhi);
+      patchU32LE(buf, off, patched)
+    | 277 -> // R_AARCH64_ADD_ABS_LO12_NC
+      imm12 = (s + a).and(0xFFF).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 278 -> // R_AARCH64_LDST8_ABS_LO12_NC
+      imm12 = (s + a).and(0xFFF).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 284 -> // R_AARCH64_LDST16_ABS_LO12_NC
+      checkRelocAlign(s + a, 2, "R_AARCH64_LDST16_ABS_LO12_NC");
+      imm12 = (s + a).and(0xFFF).ushr(1).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 285 -> // R_AARCH64_LDST32_ABS_LO12_NC
+      checkRelocAlign(s + a, 4, "R_AARCH64_LDST32_ABS_LO12_NC");
+      imm12 = (s + a).and(0xFFF).ushr(2).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 286
+    | 312
+    | 542 -> // R_AARCH64_LDST64_ABS_LO12_NC / LD64_GOT_LO12_NC / TLSIE_LD64_GOTTPREL_LO12_NC
+      checkRelocAlign(s + a, 8, "R_AARCH64_LDST64_ABS_LO12_NC");
+      imm12 = (s + a).and(0xFFF).ushr(3).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 299 -> // R_AARCH64_LDST128_ABS_LO12_NC
+      checkRelocAlign(s + a, 16, "R_AARCH64_LDST128_ABS_LO12_NC");
+      imm12 = (s + a).and(0xFFF).ushr(4).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 282
+    | 283 -> // R_AARCH64_JUMP26 / R_AARCH64_CALL26
+      disp = s + a - pc;
+      checkRelocAlign(disp, 4, "R_AARCH64_CALL26/JUMP26");
+      dispWords = disp.shr(2);
+      if (dispWords < -(1.shl(25)) || dispWords >= (1.shl(25))) {
+        throw FallbackRequestedError(
+          `R_AARCH64_CALL26/JUMP26 target out of +-128 MiB range (disp=${disp}); needs range-extension thunk`,
+        )
+      };
+      imm26 = dispWords.and(0x03FFFFFF);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFC000000).or(imm26))
+    | 549 -> // R_AARCH64_TLSLE_ADD_TPREL_HI12 (`s` already holds tpoff)
+      checkUnsignedRange(s + a, 24, "R_AARCH64_TLSLE_ADD_TPREL_HI12");
+      imm12 = (s + a).ushr(12).and(0xFFF).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | 551 -> // R_AARCH64_TLSLE_ADD_TPREL_LO12_NC
+      imm12 = (s + a).and(0xFFF).shl(10);
+      insn = readBufU32LE(buf, off);
+      patchU32LE(buf, off, insn.and(0xFFC003FF).or(imm12))
+    | other ->
+      throw FallbackRequestedError(
+        `unsupported AArch64 relocation type ${other}`,
+      )
+    }
+  } else if (machine == kEM_X86_64) {
+    need = relocType match {
+    | 1 -> 8
+    | 2
+    | 4
+    | 9
+    | 10
+    | 11
+    | 22
+    | 23
+    | 41
+    | 42 ->
+      4
+    | other ->
+      throw FallbackRequestedError(
+        `unsupported x86_64 relocation type ${other}`,
+      )
+    };
+    if (off < 0 || off + need > buf.size()) {
+      linkError(
+        `x86_64 relocation (type=${relocType}) offset ${off} out of section bounds (${buf.size()})`,
+      )
+    };
+    relocType match {
+    | 1 -> // R_X86_64_64
+      if (isDynImage && !secWritableOrPromoted) {
+        linkError(
+          `non-writable text relocation R_X86_64_64 not allowed in PIE/-shared`,
+        )
+      };
+      patchU64LE(buf, off, s + a)
+    | 2
+    | 4
+    | 9
+    | 22
+    | 41
+    | 42 -> // PC32 / PLT32 / GOTPCREL* / GOTTPOFF
+      disp = s + a - pc;
+      checkSignedRange(disp, 32, `x86_64 PC-rel reloc (type=${relocType})`);
+      patchU32LE(buf, off, disp)
+    | 10 -> // R_X86_64_32
+      if (isDynImage) {
+        linkError(
+          `32-bit absolute relocation R_X86_64_32 not allowed in PIE/-shared`,
+        )
+      };
+      checkUnsignedRange(s + a, 32, "R_X86_64_32");
+      patchU32LE(buf, off, s + a)
+    | 11 -> // R_X86_64_32S
+      if (isDynImage) {
+        linkError(
+          `32-bit absolute relocation R_X86_64_32S not allowed in PIE/-shared`,
+        )
+      };
+      checkSignedRange(s + a, 32, "R_X86_64_32S");
+      patchU32LE(buf, off, s + a)
+    | 23 -> // R_X86_64_TPOFF32
+      checkSignedRange(s + a, 32, "R_X86_64_TPOFF32");
+      patchU32LE(buf, off, s + a)
+    | other ->
+      throw FallbackRequestedError(
+        `unsupported x86_64 relocation type ${other}`,
+      )
+    }
+  } else {
+    linkError(`unsupported ELF machine ${machine}`)
+  }
+}
+
+private fun relocUsesGot(machine: Int, rtype: Int): Bool {
+  if (machine == kEM_AARCH64) {
+    rtype == kR_AARCH64_ADR_GOT_PAGE || rtype == kR_AARCH64_LD64_GOT_LO12_NC
+  } else if (machine == kEM_X86_64) {
+    rtype == kR_X86_64_GOTPCREL ||
+      rtype == kR_X86_64_GOTPCRELX ||
+      rtype == kR_X86_64_REX_GOTPCRELX
+  } else {
+    false
+  }
+}
+
+private fun relocUsesGotTpRel(machine: Int, rtype: Int): Bool {
+  (machine == kEM_AARCH64 &&
+    (rtype == kR_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 ||
+      rtype == kR_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC)) ||
+    (machine == kEM_X86_64 && rtype == kR_X86_64_GOTTPOFF)
+}
+
+private fun relocIsCallPlt(machine: Int, rtype: Int): Bool {
+  (machine == kEM_AARCH64 &&
+    (rtype == kR_AARCH64_CALL26 || rtype == kR_AARCH64_JUMP26)) ||
+    (machine == kEM_X86_64 && rtype == kR_X86_64_PLT32)
+}
+
+// Build a 16-byte direct-GOT PLT stub (used with DF_BIND_NOW / R_*_JUMP_SLOT).
+private fun buildPltStub(
+  machine: Int,
+  pltVaddr: Int,
+  gotVaddr: Int,
+): Array<UInt8> {
+  w = mutable BinWriter();
+  if (machine == kEM_AARCH64) {
+    pageDelta = (gotVaddr.and(-4096) - pltVaddr.and(-4096)).shr(12);
+    checkSignedRange(pageDelta, 21, "AArch64 PLT stub ADRP");
+    checkRelocAlign(gotVaddr, 8, "AArch64 PLT stub GOT slot");
+    immlo = pageDelta.and(0x3).shl(29);
+    immhi = pageDelta.shr(2).and(0x7FFFF).shl(5);
+    w.writeU32LE(0x90000010.or(immlo).or(immhi));
+    lo12Scaled = gotVaddr.and(0xFFF).ushr(3).shl(10);
+    w.writeU32LE(0xF9400211.or(lo12Scaled));
+    lo12 = gotVaddr.and(0xFFF).shl(10);
+    w.writeU32LE(0x91000210.or(lo12));
+    w.writeU32LE(0xD61F0220)
+  } else if (machine == kEM_X86_64) {
+    disp = gotVaddr - (pltVaddr + 6);
+    checkSignedRange(disp, 32, "x86_64 PLT stub disp32");
+    w.writeU8(0xFF);
+    w.writeU8(0x25);
+    w.writeU32LE(disp);
+    for (_ in Range(0, 10)) w.writeU8(0x90)
+  } else {
+    linkError(`unsupported machine ${machine} for PLT stub`)
+  };
+  w.toArray()
+}
+
+private fun defaultInterpreter(machine: Int): String {
+  if (machine == kEM_AARCH64) {
+    "/lib/ld-linux-aarch64.so.1"
+  } else if (machine == kEM_X86_64) {
+    "/lib64/ld-linux-x86-64.so.2"
+  } else {
+    linkError(`no default ELF interpreter for machine ${machine}`)
+  }
+}
+
+private fun isCIdentifier(name: String): Bool {
+  if (name.isEmpty()) return false;
+  chars = name.chars();
+  c0 = chars[0];
+  ok0 = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_';
+  if (!ok0) return false;
+  for (i in Range(1, chars.size())) {
+    c = chars[i];
+    ok =
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_';
+    if (!ok) return false
+  };
+  true
+}
+
+private fun isSyntheticElfSym(name: String): Bool {
+  name == "__ehdr_start" ||
+    name == "__dso_handle" ||
+    name == "__data_start" ||
+    name == "data_start" ||
+    name == "__bss_start" ||
+    name == "_end" ||
+    name == "__init_array_start" ||
+    name == "__init_array_end" ||
+    name == "__fini_array_start" ||
+    name == "__fini_array_end" ||
+    name == "__preinit_array_start" ||
+    name == "__preinit_array_end" ||
+    (name.startsWith("__start_") &&
+      isCIdentifier(name.stripPrefix("__start_"))) ||
+    (name.startsWith("__stop_") && isCIdentifier(name.stripPrefix("__stop_")))
+}
+
+private fun relocIsAbs64(machine: Int, rtype: Int): Bool {
+  (machine == kEM_AARCH64 && rtype == kR_AARCH64_ABS64) ||
+    (machine == kEM_X86_64 && rtype == kR_X86_64_64)
+}
+
+private fun relocIsTlsLe(machine: Int, rtype: Int): Bool {
+  (machine == kEM_AARCH64 &&
+    (rtype == kR_AARCH64_TLSLE_ADD_TPREL_HI12 ||
+      rtype == kR_AARCH64_TLSLE_ADD_TPREL_LO12_NC)) ||
+    (machine == kEM_X86_64 && rtype == kR_X86_64_TPOFF32)
+}
+
+private fun readBufS16LE(buf: readonly Array<UInt8>, offset: Int): Int {
+  u = readBufU16LE(buf, offset);
+  if (u.and(0x8000) != 0) u.or(-0x10000) else u
+}
+
+private fun readBufS32LE(buf: readonly Array<UInt8>, offset: Int): Int {
+  u = readBufU32LE(buf, offset);
+  if (u.and(0x80000000) != 0) u.or(-0x100000000) else u
+}
+
+private fun readUlebAt(
+  buf: readonly Array<UInt8>,
+  start: Int,
+  limit: Int,
+): (Int, Int) {
+  res = 0;
+  shift = 0;
+  p = start;
+  while (p < limit && shift <= 63) {
+    b = buf[p].toInt();
+    !p = p + 1;
+    !res = res.or(b.and(0x7F).shl(shift));
+    if (b.and(0x80) == 0) return (res, p);
+    !shift = shift + 7
+  };
+  (res, p)
+}
+
+private fun readSlebAt(
+  buf: readonly Array<UInt8>,
+  start: Int,
+  limit: Int,
+): (Int, Int) {
+  res = 0;
+  shift = 0;
+  p = start;
+  while (p < limit && shift <= 63) {
+    b = buf[p].toInt();
+    !p = p + 1;
+    !res = res.or(b.and(0x7F).shl(shift));
+    !shift = shift + 7;
+    if (b.and(0x80) == 0) {
+      if (shift < 64 && b.and(0x40) != 0) {
+        !res = res.or((-1).shl(shift))
+      };
+      return (res, p)
+    }
+  };
+  (res, p)
+}
+
+private fun decodeEhPointer(
+  buf: readonly Array<UInt8>,
+  pos: Int,
+  limit: Int,
+  fieldVaddr: Int,
+  ehVaddr: Int,
+  enc: Int,
+): ?(Int, Int) {
+  if (enc == 0xFF) return None(); // DW_EH_PE_omit
+  fmt = enc.and(0x0F);
+  (rawVal, nextPos) = fmt match {
+  | 0x00 // absptr (8 bytes on ELF64)
+  | 0x04 // udata8
+  | 0x0C -> // sdata8
+    if (pos + 8 > limit) return None();
+    (readBufU64LE(buf, pos), pos + 8)
+  | 0x01 -> readUlebAt(buf, pos, limit)
+  | 0x02 -> // udata2
+    if (pos + 2 > limit) return None();
+    (readBufU16LE(buf, pos), pos + 2)
+  | 0x03 -> // udata4
+    if (pos + 4 > limit) return None();
+    (readBufU32LE(buf, pos), pos + 4)
+  | 0x09 -> readSlebAt(buf, pos, limit)
+  | 0x0A -> // sdata2
+    if (pos + 2 > limit) return None();
+    (readBufS16LE(buf, pos), pos + 2)
+  | 0x0B -> // sdata4
+    if (pos + 4 > limit) return None();
+    (readBufS32LE(buf, pos), pos + 4)
+  | _ -> return None()
+  };
+  if (rawVal == 0) return Some((0, nextPos));
+  app = enc.and(0x70);
+  addr = app match {
+  | 0x00 ->
+    rawVal // DW_EH_PE_absptr
+  | 0x10 ->
+    fieldVaddr +
+      rawVal // DW_EH_PE_pcrel
+  | 0x30 ->
+    ehVaddr +
+      rawVal // DW_EH_PE_datarel
+  | _ -> return None()
+  };
+  Some((addr, nextPos))
+}
+
+private fun parseCieFdeEncoding(
+  ehBytes: readonly Array<UInt8>,
+  recStart: Int,
+  recEnd: Int,
+  ehVaddr: Int,
+): Int {
+  // Default encoding if no 'R' augmentation is present is DW_EH_PE_absptr (0x00).
+  p = recStart + 4;
+  if (p >= recEnd) return 0x1B;
+  version = ehBytes[p].toInt();
+  !p = p + 1;
+  augStart = p;
+  while (p < recEnd && ehBytes[p].toInt() != 0) !p = p + 1;
+  if (p >= recEnd) return 0x1B;
+  augStr = String::fromUtf8(ehBytes.slice(augStart, p));
+  !p = p + 1; // skip NUL
+  if (augStr.contains("eh")) {
+    !p = p + 8;
+    if (p > recEnd) return 0x1B
+  };
+  (_, p2) = readUlebAt(ehBytes, p, recEnd); // code_alignment_factor
+  (_, p3) = readSlebAt(ehBytes, p2, recEnd); // data_alignment_factor
+  !p = if (version == 1) {
+    p3 + 1
+  } else {
+    readUlebAt(ehBytes, p3, recEnd).i1
+  };
+  if (p >= recEnd || !augStr.startsWith("z")) return 0x00;
+  (augLen, pAug) = readUlebAt(ehBytes, p, recEnd);
+  augEnd = min(recEnd, pAug + augLen);
+  !p = pAug;
+  fdeEnc = 0x00;
+  augChars = augStr.chars();
+  for (ci in Range(1, augChars.size())) {
+    if (p >= augEnd) break void;
+    ch = augChars[ci];
+    if (ch == 'L') {
+      !p = p + 1
+    } else if (ch == 'P') {
+      pEnc = ehBytes[p].toInt();
+      !p = p + 1;
+      decodeEhPointer(ehBytes, p, augEnd, ehVaddr + p, ehVaddr, pEnc) match {
+      | Some((_, np)) -> !p = np
+      | None() -> break void
+      }
+    } else if (ch == 'R') {
+      !fdeEnc = ehBytes[p].toInt();
+      !p = p + 1
+    }
+  };
+  fdeEnc
+}
+
+private fun collectEhFrameFdes(
+  ehBytes: Array<UInt8>,
+  ehVaddr: Int,
+  outFdes: mutable Vector<(Int, Int)>,
+): void {
+  cieFdeEnc = mutable UnorderedMap<Int, Int>[];
+  pos = 0;
+  while (pos + 4 <= ehBytes.size()) {
+    recLen = readBufU32LE(ehBytes, pos);
+    if (recLen == 0) {
+      !pos = pos + 4;
+      continue
+    };
+    if (recLen == 0xFFFFFFFF) {
+      // 64-bit extended length record
+      if (pos + 12 > ehBytes.size()) break void;
+      extLen = readBufU64LE(ehBytes, pos + 4);
+      if (extLen <= 0 || extLen > ehBytes.size() - (pos + 12)) break void;
+      !pos = pos + 12 + extLen;
+      continue
+    };
+    recStart = pos + 4;
+    if (recLen > ehBytes.size() - recStart) break void;
+    recEnd = recStart + recLen;
+    if (recLen >= 8) {
+      cieId = readBufU32LE(ehBytes, recStart);
+      if (cieId == 0) {
+        fdeEnc = parseCieFdeEncoding(ehBytes, recStart, recEnd, ehVaddr);
+        cieFdeEnc.set(pos, fdeEnc)
+      } else {
+        cieOff = recStart - cieId;
+        fdeEnc = cieFdeEnc.maybeGet(cieOff).default(0x1B);
+        fdeVaddr = ehVaddr + pos;
+        pcFieldOff = recStart + 4;
+        decodeEhPointer(
+          ehBytes,
+          pcFieldOff,
+          recEnd,
+          ehVaddr + pcFieldOff,
+          ehVaddr,
+          fdeEnc,
+        ).each(pair -> {
+          initPc = pair.i0;
+          if (initPc != 0) outFdes.push((initPc, fdeVaddr))
+        })
+      }
+    };
+    !pos = recEnd
+  }
+}
+
+private fun lookupLocalGot(
+  keys: Array<Int>,
+  addrs: Array<Int>,
+  symIdx: Int,
+): ?Int {
+  for ((i, k) in keys.items()) {
+    if (k == symIdx) return Some(addrs[i])
+  };
+  None()
+}
+
+// Build a flat lookup index over a set of `ElfObjExportsFile` dependencies.
+private fun loadDepExports(
+  ctx: mutable SKStore.Context,
+  depObjIds: Array<String>,
+  objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
+): (Array<ElfObjExportsFile>, mutable UnorderedMap<String, Int>) {
+  expFiles = mutable Vector<ElfObjExportsFile>[];
+  // Pack `(fileIdx << 32) | entryIdx` into a single Int (zero tuple boxing!).
+  symIndex = mutable UnorderedMap<String, Int>[];
+  for (depId in depObjIds) {
+    objExports.maybeGet(ctx, SKStore.SID(depId)).each(ef -> {
+      fi = expFiles.size();
+      expFiles.push(ef);
+      fiShift = fi.shl(32);
+      for ((ei, nm) in ef.names.items()) {
+        symIndex.set(nm, fiShift.or(ei))
+      }
+    })
+  };
+  (expFiles.toArray(), symIndex)
+}
+
+// 100% reactive per-object relocator invoked inside SKStore `relocated` multiMap!
+// Reads `secLayouts[objId]` and ONLY the `objExports[depObjId]` of the defining
+// objects that `objId` actually imports from -> O(|deps|) SKStore edges!
+private fun relocateElfObjectReactive(
+  ctx: mutable SKStore.Context,
+  rawBytes: Array<UInt8>,
+  obj: ElfObject,
+  layout: ElfSecLayoutFile,
+  objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
+): ElfRelocatedObjectFile {
+  (expFiles, symIndex) = loadDepExports(ctx, layout.depObjIds, objExports);
+
+  nSyms = obj.symbols.size();
+  // Per-object packed cache: -2 = unqueried, -1 = missing, >= 0 = `(fi << 32) | ei`
+  extPacked = Array::mfill(nSyms, -2);
+
+  getExtPacked = (symIdx: Int, name: String) -> {
+    p = extPacked[symIdx];
+    if (p == -2) {
+      !p = symIndex.maybeGet(name).default(-1);
+      extPacked![symIdx] = p
+    };
+    p
+  };
+
+  machine = layout.machine;
+  digestW = mutable BinWriter();
+  outSecs = mutable Vector<(Int, Int, Int, Int, Bool, Bool, Array<UInt8>)>[];
+  for ((si, sec) in obj.sections.items()) {
+    if (!layout.liveSecMask[si]) continue;
+    secVaddr = layout.secVaddrs[si];
+    secFileOff = layout.secFileOffs[si];
+    isEh = sec.name == ".eh_frame" && !sec.isNoBits();
+    secWritableOrPromoted = sec.isWritable() || layout.secPromotedRw[si];
+    raw = if (sec.isNoBits() || sec.size == 0) {
+      Array<UInt8>[]
+    } else {
+      buf = Array::mcreateFromItems(
+        rawBytes.slice(sec.fileOffset, sec.fileOffset + sec.size),
+      );
+      rBase = sec.relaOffset;
+      nRel = sec.relaCount();
+      secNonExec = !sec.isExec();
+      for (k in Range(0, nRel)) {
+        pos = rBase + k * 24;
+        rOffset = readBufU64LE(rawBytes, pos);
+        rInfo = readBufU64LE(rawBytes, pos + 8);
+        rAddend = readBufU64LE(rawBytes, pos + 16);
+        rSym = rInfo.ushr(32);
+        rType = rInfo.and(0xFFFFFFFF);
+        if (rType == 0) continue; // R_*_NONE
+        if (layout.isShared && relocIsTlsLe(machine, rType)) {
+          linkError(
+            `TLS Local-Exec relocation (type=${rType}) not allowed in -shared library ('${
+              obj.id
+            }')`,
+          )
+        };
+        if (rSym == 0) {
+          applyElfReloc(
+            machine,
+            buf,
+            rOffset,
+            rType,
+            0,
+            if (isEh) 0 else rAddend,
+            secVaddr + rOffset,
+            layout.isDynImage,
+            true,
+          );
+          continue
+        };
+        sym = obj.symbols[rSym];
+        if (sym.isIfunc()) {
+          throw FallbackRequestedError(
+            `STT_GNU_IFUNC symbol '${sym.name}' in '${
+              obj.id
+            }' requires IRELATIVE support`,
+          )
+        };
+
+        // Only STB_LOCAL symbols resolve directly against this TU's sections;
+        // ALL non-local symbols ALWAYS resolve through winning `objExports` (#2)!
+        if (sym.isLocal()) {
+          isLocalDef =
+            !sym.isUndefined() &&
+            !sym.isCommon() &&
+            (sym.shndx == kSHN_ABS || !layout.discardedSecMask[sym.shndx]);
+          if (isLocalDef) {
+            (symAddr, effAddend) = if (relocIsTlsLe(machine, rType)) {
+              if (sym.shndx == kSHN_ABS) {
+                linkError(
+                  `TLS Local-Exec relocation against SHN_ABS symbol in '${
+                    obj.id
+                  }'`,
+                )
+              };
+              (
+                layout.tlsTpBase + layout.secTlsOffs[sym.shndx] + sym.value,
+                rAddend,
+              )
+            } else if (relocUsesGotTpRel(machine, rType)) {
+              a = lookupLocalGot(
+                layout.localGotTpKeys,
+                layout.localGotTpAddrs,
+                rSym,
+              ) match {
+              | Some(v) -> v
+              | None() ->
+                linkError(`missing local GOTTPREL slot in '${obj.id}'`)
+              };
+              (a, rAddend)
+            } else if (relocUsesGot(machine, rType)) {
+              a = lookupLocalGot(
+                layout.localGotKeys,
+                layout.localGotAddrs,
+                rSym,
+              ) match {
+              | Some(v) -> v
+              | None() -> linkError(`missing local GOT slot in '${obj.id}'`)
+              };
+              (a, rAddend)
+            } else if (sym.shndx == kSHN_ABS) {
+              (sym.value, rAddend)
+            } else if (layout.liveSecMask[sym.shndx]) {
+              (layout.secVaddrs[sym.shndx] + sym.value, rAddend)
+            } else if (isEh) {
+              (0, 0)
+            } else {
+              linkError(
+                `live reloc references GC'd section ${sym.shndx} in '${
+                  obj.id
+                }'`,
+              )
+            };
+            applyElfReloc(
+              machine,
+              buf,
+              rOffset,
+              rType,
+              symAddr,
+              effAddend,
+              secVaddr + rOffset,
+              layout.isDynImage,
+              secWritableOrPromoted || sym.shndx == kSHN_ABS,
+            )
+          } else if (isEh) {
+            applyElfReloc(
+              machine,
+              buf,
+              rOffset,
+              rType,
+              0,
+              0,
+              secVaddr + rOffset,
+              layout.isDynImage,
+              secWritableOrPromoted,
+            )
+          } else {
+            linkError(
+              `live reloc references discarded/undefined local section ${
+                sym.shndx
+              } in '${obj.id}'`,
+            )
+          }
+        } else {
+          pk = getExtPacked(rSym, sym.name);
+          if (pk >= 0) {
+            ef = expFiles[pk.ushr(32)];
+            ei = pk.and(0xFFFFFFFF);
+            fl = ef.flags[ei];
+            if (fl.and(kExpWeakUndef) != 0) {
+              // Static weak undefined: GOT/GOTTP relocs resolve to the allocated
+              // zero-initialized GOT slot address; direct relocs get S = 0 (#7)!
+              symAddr = if (relocUsesGot(machine, rType)) {
+                ef.gotAddrs[ei]
+              } else if (relocUsesGotTpRel(machine, rType)) {
+                ef.gotTpAddrs[ei]
+              } else {
+                0
+              };
+              applyElfReloc(
+                machine,
+                buf,
+                rOffset,
+                rType,
+                symAddr,
+                rAddend,
+                secVaddr + rOffset,
+                layout.isDynImage,
+                secWritableOrPromoted,
+              )
+            } else if (fl.and(kExpDyn) != 0) {
+              if (
+                layout.isDynamic &&
+                secNonExec &&
+                relocIsAbs64(machine, rType)
+              ) {
+                continue
+              };
+              symAddr = if (relocUsesGot(machine, rType)) {
+                ef.gotAddrs[ei]
+              } else if (relocUsesGotTpRel(machine, rType)) {
+                ef.gotTpAddrs[ei]
+              } else if (relocIsCallPlt(machine, rType)) {
+                if (
+                  sym.symType == kSTT_OBJECT ||
+                  sym.symType == kSTT_TLS ||
+                  fl.and(kExpDynHasPlt) == 0
+                ) {
+                  throw FallbackRequestedError(
+                    `cannot route dynamic data/TLS/non-PLT symbol '${
+                      sym.name
+                    }' through PLT`,
+                  )
+                };
+                ef.pltVaddrs[ei]
+              } else if (
+                isEh &&
+                !layout.isDynImage &&
+                sym.symType != kSTT_OBJECT &&
+                sym.symType != kSTT_TLS &&
+                fl.and(kExpDynHasPlt) != 0
+              ) {
+                ef.pltVaddrs[ei]
+              } else {
+                // Reject direct non-GOT/non-ABS64 relocs to dynamic symbols (#6)
+                throw FallbackRequestedError(
+                  `direct non-GOT relocation (type=${rType}) to dynamic symbol '${
+                    sym.name
+                  }' in '${obj.id}' requires COPY relocation or -fPIC/-fPIE`,
+                )
+              };
+              applyElfReloc(
+                machine,
+                buf,
+                rOffset,
+                rType,
+                symAddr,
+                rAddend,
+                secVaddr + rOffset,
+                layout.isDynImage,
+                secWritableOrPromoted,
+              )
+            } else {
+              // Defined winning global or synthetic symbol
+              if (
+                layout.isShared &&
+                secNonExec &&
+                relocIsAbs64(machine, rType) &&
+                fl.and(kExpPreemptible) != 0
+              ) {
+                continue
+              };
+              (symAddr, effAddend) = if (relocIsTlsLe(machine, rType)) {
+                (ef.tpOffs[ei], rAddend)
+              } else if (relocUsesGotTpRel(machine, rType)) {
+                (ef.gotTpAddrs[ei], rAddend)
+              } else if (relocUsesGot(machine, rType)) {
+                (ef.gotAddrs[ei], rAddend)
+              } else if (
+                layout.isShared &&
+                fl.and(kExpPreemptible) != 0 &&
+                relocIsCallPlt(machine, rType)
+              ) {
+                if (ef.pltVaddrs[ei] == 0) {
+                  linkError(
+                    `missing PLT entry for preemptible symbol '${
+                      sym.name
+                    }' in '${obj.id}'`,
+                  )
+                };
+                // Route preemptible calls in `-shared` through PLT/JUMP_SLOT (#14)
+                (ef.pltVaddrs[ei], rAddend)
+              } else if (
+                layout.isShared &&
+                fl.and(kExpPreemptible) != 0 &&
+                !isEh &&
+                ((machine == kEM_X86_64 && rType == kR_X86_64_PC32) ||
+                  (machine == kEM_AARCH64 &&
+                    (rType == kR_AARCH64_ADR_PREL_PG_HI21 ||
+                      rType == kR_AARCH64_ADR_PREL_LO21)))
+              ) {
+                linkError(
+                  `direct PC-relative relocation (type=${rType}) against preemptible symbol '${
+                    sym.name
+                  }' in -shared ('${obj.id}'); recompile with -fPIC`,
+                )
+              } else if (fl.and(kExpDefined) != 0) {
+                (ef.vaddrs[ei], rAddend)
+              } else if (isEh) {
+                (0, 0)
+              } else {
+                linkError(
+                  `live reloc references GC'd symbol '${sym.name}' from '${
+                    obj.id
+                  }'`,
+                )
+              };
+              applyElfReloc(
+                machine,
+                buf,
+                rOffset,
+                rType,
+                symAddr,
+                effAddend,
+                secVaddr + rOffset,
+                layout.isDynImage,
+                secWritableOrPromoted,
+              )
+            }
+          } else if (sym.isWeak()) {
+            if (
+              relocUsesGot(machine, rType) ||
+              relocUsesGotTpRel(machine, rType)
+            ) {
+              linkError(
+                `missing GOT slot for weak undefined symbol '${sym.name}' in '${
+                  obj.id
+                }'`,
+              )
+            };
+            applyElfReloc(
+              machine,
+              buf,
+              rOffset,
+              rType,
+              0,
+              rAddend,
+              secVaddr + rOffset,
+              layout.isDynImage,
+              secWritableOrPromoted,
+            )
+          } else {
+            linkError(
+              `undefined ELF symbol '${sym.name}' (symIdx=${rSym}, shndx=${
+                sym.shndx
+              }, obj='${obj.id}')`,
+            )
+          }
+        }
+      };
+      buf.chill()
+    };
+    digestW.writeU64LE(secFileOff);
+    digestW.writeU64LE(secVaddr);
+    digestW.writeU64LE(raw.size());
+    digestW.writeBytes(raw);
+    outSecs.push(
+      (
+        si,
+        secFileOff,
+        secVaddr,
+        layout.secSlotSizes[si],
+        sec.isNoBits(),
+        isEh,
+        raw,
+      ),
+    )
+  };
+  ElfRelocatedObjectFile(outSecs.toArray(), sha256(digestW.toArray()))
+}
+
+private fun buildNoteBuildIdFromDigest(digest: Array<UInt8>): Array<UInt8> {
+  bidW = mutable BinWriter();
+  bidW.writeU32LE(4); // namesz: "GNU\0"
+  bidW.writeU32LE(32); // descsz: 32-byte SHA-256
+  bidW.writeU32LE(3); // NT_GNU_BUILD_ID
+  bidW.writeU8(0x47);
+  bidW.writeU8(0x4E);
+  bidW.writeU8(0x55);
+  bidW.writeU8(0);
+  bidW.writeBytes(digest);
+  bidW.toArray()
+}
+
+private fun buildEhFrameHdrFromDir(
+  context: mutable SKStore.Context,
+  ehFrameDir: SKStore.EHandle<SKStore.SID, ElfEhFrameFile>,
+  objectIds: Array<String>,
+  baseAddr: Int,
+  rxEnd: Int,
+  firstEhFrameVaddr: Int,
+  ehHdrVaddr: Int,
+): ElfEhFrameHdrFile {
+  allFdes = mutable Vector<(Int, Int)>[];
+  for (id in objectIds) {
+    ehFrameDir.maybeGet(context, SKStore.SID(id)).each(ef -> {
+      for ((vaddr, rawBytes) in ef.ehSecs) {
+        if (!rawBytes.isEmpty()) {
+          collectEhFrameFdes(rawBytes, vaddr, allFdes)
+        }
+      }
+    })
+  };
+  liveFdes = allFdes
+    .toArray()
+    .filter(p -> p.i0 >= baseAddr && p.i0 < rxEnd)
+    .sortedBy(p ~> p.i0);
+  ehw = mutable BinWriter();
+  ehw.writeU8(1);
+  ehw.writeU8(0x1B);
+  ehw.writeU8(0x03);
+  ehw.writeU8(0x3B);
+  ehw.writeU32LE(firstEhFrameVaddr - (ehHdrVaddr + 4));
+  ehw.writeU32LE(liveFdes.size());
+  for ((initPc, fdeVaddr) in liveFdes) {
+    ehw.writeU32LE(initPc - ehHdrVaddr);
+    ehw.writeU32LE(fdeVaddr - ehHdrVaddr)
+  };
+  arr = ehw.toArray();
+  ElfEhFrameHdrFile(arr, arr.size())
+}
+
+private fun isElf64Magic(arr: readonly Array<UInt8>): Bool {
+  arr.size() >= 64 &&
+    arr[0].toInt() == 0x7F &&
+    arr[1].toInt() == 0x45 &&
+    arr[2].toInt() == 0x4C &&
+    arr[3].toInt() == 0x46 &&
+    arr[4].toInt() == 2
+}
+
+private fun isContiguousRwSecName(name: String): Bool {
+  name == ".tm_clone_table" ||
+    name == ".init_array" ||
+    name.startsWith(".init_array.") ||
+    name == ".fini_array" ||
+    name.startsWith(".fini_array.") ||
+    name == ".preinit_array" ||
+    name.startsWith(".preinit_array.") ||
+    name == ".ctors" ||
+    name.startsWith(".ctors.") ||
+    name == ".dtors" ||
+    name.startsWith(".dtors.") ||
+    name == ".jcr"
+}
+
+private fun initFiniPriority(secName: String, prefix: String): Int {
+  if (secName == prefix) return 65536;
+  dotPrefix = `${prefix}.`;
+  if (secName.startsWith(dotPrefix)) {
+    secName.stripPrefix(dotPrefix).toIntOption().default(65536)
+  } else {
+    65536
+  }
+}
+
+private fun elfQuantizedSlot(sec: ElfSection, slotSlack: Int): Int {
+  if (
+    slotSlack <= 0 ||
+    sec.name == ".eh_frame" ||
+    sec.name == ".init" ||
+    sec.name == ".fini" ||
+    isCIdentifier(sec.name) ||
+    sec.isNoBits() ||
+    sec.isTls() ||
+    sec.shType == kSHT_INIT_ARRAY ||
+    sec.shType == kSHT_FINI_ARRAY ||
+    sec.shType == kSHT_PREINIT_ARRAY ||
+    isContiguousRwSecName(sec.name)
+  ) {
+    sec.size
+  } else {
+    alignUp(max(sec.size, 1), max(16, slotSlack))
+  }
+}
+
+private fun summarizeElfObject(
+  ef: ElfObjectFile,
+  slotSlack: Int,
+  isDynamic: Bool,
+): ElfObjSummaryFile {
+  obj = ef.obj;
+  rb = ef.rawBytes;
+  machine = obj.machine;
+
+  comdats = obj.comdats.map(g -> (g.signature, g.memberSecIndices));
+
+  secSummaries = obj.sections.map(sec -> {
+    fdeCnt = 0;
+    if (
+      sec.name == ".eh_frame" &&
+      sec.isAlloc() &&
+      !sec.isNoBits() &&
+      sec.size > 0
+    ) {
+      pos = 0;
+      fBase = sec.fileOffset;
+      while (pos + 4 <= sec.size) {
+        recLen = readBufU32LE(rb, fBase + pos);
+        if (recLen == 0) {
+          !pos = pos + 4;
+          continue
+        };
+        if (pos + 4 + recLen > sec.size) break void;
+        if (recLen >= 8 && readBufU32LE(rb, fBase + pos + 4) != 0) {
+          !fdeCnt = fdeCnt + 1
+        };
+        !pos = pos + 4 + recLen
+      }
+    };
+    isAllocSec = sec.isAlloc();
+    needsExactSize =
+      isAllocSec &&
+      (sec.name == ".eh_frame" ||
+        sec.name == ".init" ||
+        sec.name == ".fini" ||
+        isCIdentifier(sec.name) ||
+        sec.isNoBits() ||
+        sec.isTls() ||
+        sec.shType == kSHT_INIT_ARRAY ||
+        sec.shType == kSHT_FINI_ARRAY ||
+        sec.shType == kSHT_PREINIT_ARRAY ||
+        isContiguousRwSecName(sec.name));
+    summarySlotSize = if (isAllocSec) elfQuantizedSlot(sec, slotSlack) else 0;
+    summaryExactSize = if (!isAllocSec) {
+      0
+    } else if (needsExactSize) {
+      sec.size
+    } else if (sec.size > 0) {
+      1
+    } else {
+      0
+    };
+    ElfSecSummary(
+      sec.index,
+      sec.name,
+      sec.shType,
+      sec.flags,
+      if (isAllocSec) sec.align else 0,
+      summarySlotSize,
+      summaryExactSize,
+      isAllocSec,
+      sec.isExec(),
+      sec.isWritable(),
+      sec.isNoBits(),
+      sec.isTls(),
+      fdeCnt,
+    )
+  });
+
+  extDefs = mutable Vector<
+    (Int, String, Int, Int, Int, Int, Bool, Bool, Int, Int),
+  >[];
+  undefs = mutable Vector<(String, Bool)>[];
+  for ((si, sym) in obj.symbols.items()) {
+    if (sym.name.isEmpty()) continue;
+    if (!sym.isUndefined() && !sym.isLocal()) {
+      valForSummary = if (sym.isCommon() || sym.shndx == kSHN_ABS) {
+        sym.value
+      } else {
+        0
+      };
+      extDefs.push(
+        (
+          si,
+          sym.name,
+          sym.shndx,
+          sym.bind,
+          sym.symType,
+          sym.visibility,
+          sym.isWeak() || sym.isCommon(),
+          sym.isCommon(),
+          sym.size,
+          valForSummary,
+        ),
+      )
+    } else if (sym.isUndefined()) {
+      undefs.push((sym.name, sym.isWeak()))
+    }
+  };
+
+  localEdgeSet = mutable UnorderedSet<(Int, Int, Bool)>[];
+  extRefFlags = mutable UnorderedMap<(Int, String, Bool), Int>[];
+  localGotMap = mutable UnorderedMap<Int, (Int, Int)>[];
+  localGotTpMap = mutable UnorderedMap<Int, (Int, Int)>[];
+  dynAbs64Relas = mutable Vector<(Int, Int, Bool, Int, String, Int, Int)>[];
+  ifuncRefSet = mutable UnorderedSet<(Int, String)>[];
+  localTlsLeSecSet = mutable UnorderedSet<Int>[];
+
+  for (sec in obj.sections) {
+    if (!sec.isAlloc()) continue;
+    nRel = sec.relaCount();
+    if (nRel == 0) continue;
+    rBase = sec.relaOffset;
+    secNonExec = !sec.isExec();
+    isEh = sec.name == ".eh_frame" && !sec.isNoBits();
+    for (k in Range(0, nRel)) {
+      pos = rBase + k * 24;
+      rInfo = readBufU64LE(rb, pos + 8);
+      rType = rInfo.and(0xFFFFFFFF);
+      if (rType == 0) continue; // R_*_NONE
+      rSym = rInfo.ushr(32);
+      if (rSym == 0) {
+        if (relocIsTlsLe(machine, rType)) localTlsLeSecSet.insert(sec.index);
+        continue
+      };
+      sym = obj.symbols[rSym];
+      if (sym.isIfunc()) {
+        ifuncRefSet.insert((sec.index, sym.name))
+      };
+      usesGot = relocUsesGot(machine, rType);
+      usesGotTp = relocUsesGotTpRel(machine, rType);
+      isAbs64 = secNonExec && relocIsAbs64(machine, rType);
+      isCallPlt = relocIsCallPlt(machine, rType);
+      isTlsLe = relocIsTlsLe(machine, rType);
+
+      if (sym.isLocal()) {
+        if (isTlsLe) localTlsLeSecSet.insert(sec.index);
+        if (
+          !sym.isUndefined() &&
+          sym.shndx > 0 &&
+          sym.shndx < obj.sections.size()
+        ) {
+          tsec = obj.sections[sym.shndx];
+          localEdgeSet.insert((sec.index, sym.shndx, isEh && !tsec.isExec()))
+        };
+        if (usesGot && !localGotMap.containsKey(rSym)) {
+          localGotMap.set(rSym, (sym.shndx, sym.value))
+        };
+        if (usesGotTp && !localGotTpMap.containsKey(rSym)) {
+          localGotTpMap.set(rSym, (sym.shndx, sym.value))
+        };
+        if (
+          isDynamic &&
+          isAbs64 &&
+          !sym.isUndefined() &&
+          sym.shndx != kSHN_ABS
+        ) {
+          rOffset = readBufU64LE(rb, pos);
+          rAddend = readBufU64LE(rb, pos + 16);
+          dynAbs64Relas.push(
+            (sec.index, rOffset, true, sym.shndx, "", sym.value, rAddend),
+          )
+        }
+      } else {
+        // Non-local symbol: NEVER add to `localEdgeSet` (resolve strictly via winning `globalDef`, #2).
+        if (!sym.name.isEmpty()) {
+          rf = (if (usesGot) kRefUsesGot else 0)
+            .or(if (usesGotTp) kRefUsesGotTp else 0)
+            .or(if (isAbs64) kRefAbs64NonExec else 0)
+            .or(if (isCallPlt) kRefCallPlt else 0)
+            .or(if (isEh) kRefEhFrame else 0)
+            .or(if (isTlsLe) kRefTlsLe else 0);
+          rk = (sec.index, sym.name, sym.isWeak());
+          prevRf = extRefFlags.maybeGet(rk).default(0);
+          extRefFlags.set(rk, prevRf.or(rf));
+          if (isDynamic && isAbs64) {
+            rOffset = readBufU64LE(rb, pos);
+            rAddend = readBufU64LE(rb, pos + 16);
+            dynAbs64Relas.push(
+              (sec.index, rOffset, false, sym.shndx, sym.name, 0, rAddend),
+            )
+          }
+        }
+      }
+    }
+  };
+
+  extRefEdges = mutable Vector<(Int, String, Bool, Int)>[];
+  for (rk => rf in extRefFlags) {
+    extRefEdges.push((rk.i0, rk.i1, rk.i2, rf))
+  };
+  localGotSyms = mutable Vector<(Int, Int, Int)>[];
+  for (rSym => pair in localGotMap) {
+    localGotSyms.push((rSym, pair.i0, pair.i1))
+  };
+  localGotTpSyms = mutable Vector<(Int, Int, Int)>[];
+  for (rSym => pair in localGotTpMap) {
+    localGotTpSyms.push((rSym, pair.i0, pair.i1))
+  };
+
+  ElfObjSummaryFile(
+    obj.id,
+    machine,
+    comdats,
+    secSummaries,
+    extDefs.toArray(),
+    undefs.toArray(),
+    localEdgeSet.collect(Array).sorted(),
+    extRefEdges.toArray().sorted(),
+    localGotSyms.toArray().sorted(),
+    localGotTpSyms.toArray().sorted(),
+    dynAbs64Relas.toArray(),
+    ifuncRefSet.collect(Array).sorted(),
+    localTlsLeSecSet.collect(Array).sorted(),
+  )
+}
+
+private fun computeElfObjExportsPure(
+  obj: ElfObject,
+  layout: ElfSecLayoutFile,
+): ElfObjExportsFile {
+  winnerMap = mutable UnorderedMap<String, (Int, Int, Int, Int, Bool)>[];
+  for ((nm, ga, gta, cv, pv, isPreempt) in layout.winnerSyms) {
+    winnerMap.set(nm, (ga, gta, cv, pv, isPreempt))
+  };
+
+  expNames = mutable Vector<String>[];
+  expVaddrs = mutable Vector<Int>[];
+  expGotAddrs = mutable Vector<Int>[];
+  expTpOffs = mutable Vector<Int>[];
+  expGotTpAddrs = mutable Vector<Int>[];
+  expPltVaddrs = mutable Vector<Int>[];
+  expTlsOffs = mutable Vector<Int>[];
+  expFlags = mutable Vector<Int>[];
+
+  for (sym in obj.symbols) {
+    if (
+      !sym.isUndefined() &&
+      !sym.isLocal() &&
+      !sym.name.isEmpty() &&
+      (sym.shndx == kSHN_ABS ||
+        sym.isCommon() ||
+        (sym.shndx < layout.discardedSecMask.size() &&
+          !layout.discardedSecMask[sym.shndx]))
+    ) {
+      winnerMap.maybeGet(sym.name).each(info -> {
+        (gotAddr, gotTpAddr, commonVaddr, pltVaddr, isPreempt) = info;
+        preemptBit = if (isPreempt) kExpPreemptible else 0;
+        if (sym.shndx == kSHN_ABS) {
+          expNames.push(sym.name);
+          expVaddrs.push(sym.value);
+          expGotAddrs.push(gotAddr);
+          expTpOffs.push(0);
+          expGotTpAddrs.push(gotTpAddr);
+          expPltVaddrs.push(pltVaddr);
+          expTlsOffs.push(0);
+          expFlags.push(kExpDefined)
+        } else if (sym.isCommon()) {
+          expNames.push(sym.name);
+          expVaddrs.push(commonVaddr);
+          expGotAddrs.push(gotAddr);
+          expTpOffs.push(0);
+          expGotTpAddrs.push(gotTpAddr);
+          expPltVaddrs.push(pltVaddr);
+          expTlsOffs.push(0);
+          expFlags.push(kExpDefined.or(preemptBit))
+        } else if (
+          sym.shndx < layout.liveSecMask.size() &&
+          layout.liveSecMask[sym.shndx]
+        ) {
+          defSec = obj.sections[sym.shndx];
+          isTls = defSec.isTls();
+          vaddr = layout.secVaddrs[sym.shndx] + sym.value;
+          tlsOff = if (isTls) {
+            layout.secTlsOffs[sym.shndx] + sym.value
+          } else {
+            0
+          };
+          tpOff = if (isTls) {
+            layout.tlsTpBase + tlsOff
+          } else {
+            0
+          };
+          fl = kExpDefined.or(if (isTls) kExpTls else 0).or(preemptBit);
+          expNames.push(sym.name);
+          expVaddrs.push(vaddr);
+          expGotAddrs.push(gotAddr);
+          expTpOffs.push(tpOff);
+          expGotTpAddrs.push(gotTpAddr);
+          expPltVaddrs.push(pltVaddr);
+          expTlsOffs.push(tlsOff);
+          expFlags.push(fl)
+        } else {
+          expNames.push(sym.name);
+          expVaddrs.push(0);
+          expGotAddrs.push(gotAddr);
+          expTpOffs.push(0);
+          expGotTpAddrs.push(gotTpAddr);
+          expPltVaddrs.push(pltVaddr);
+          expTlsOffs.push(0);
+          expFlags.push(0)
+        }
+      })
+    }
+  };
+
+  ElfObjExportsFile(
+    expNames.toArray(),
+    expVaddrs.toArray(),
+    expGotAddrs.toArray(),
+    expTpOffs.toArray(),
+    expGotTpAddrs.toArray(),
+    expPltVaddrs.toArray(),
+    expTlsOffs.toArray(),
+    expFlags.toArray(),
+  )
+}
+
+private fun parseArchiveMemberKey(id: String): (String, Int) {
+  // Expected format: `${archivePath}#${idx}(${memberName})`
+  openParen = id.splitLast("(");
+  if (openParen.i0.isEmpty()) return (id, 0);
+  prefix = openParen.i0;
+  hashSplit = prefix.splitLast("#");
+  if (!hashSplit.i0.isEmpty()) {
+    hashSplit.i1.toIntOption() match {
+    | Some(ord) -> return (hashSplit.i0, ord)
+    | None() -> void
+    }
+  };
+  (prefix, 0)
+}
+
+private fun objectCliRank(
+  id: String,
+  orderRank: readonly UnorderedMap<String, Int>,
+): (Int, Int, Int, String) {
+  orderRank.maybeGet(id) match {
+  | Some(r) -> (0, r, 0, id)
+  | None() ->
+    (archPath, ord) = parseArchiveMemberKey(id);
+    orderRank.maybeGet(archPath) match {
+    | Some(r) -> (0, r, ord, id)
+    | None() -> (1, 0, ord, id)
+    }
+  }
+}
+
+// Pure global ELF64 layout computation invoked inside SKStore `layoutDir`.
+// Depends ONLY on `objSummaries`, `archiveSummaries`, `archiveSymIndex`, and
+// `config` — never on raw code/data bytes!
+private fun computeElfLayoutPure(
+  context: mutable SKStore.Context,
+  config: ElfLinkConfig,
+  objSummaries: SKStore.EHandle<SKStore.SID, ElfObjSummaryFile>,
+  archiveSummaries: SKStore.EHandle<SKStore.SID, ElfObjSummaryFile>,
+  archiveSymIndex: SKStore.EHandle<SKStore.SID, ElfDefinedSymFile>,
+): ElfLayoutPlanFile {
+  isDynImage = config.pie || config.shared;
+  if (
+    config.pageAlign < 4096 ||
+    config.pageAlign.and(config.pageAlign - 1) != 0
+  ) {
+    linkError(
+      `invalid ELF pageAlign ${config.pageAlign} (must be power of 2 >= 4096)`,
+    )
+  };
+  if (
+    config.slotSlack < 0 ||
+    (config.slotSlack > 0 && config.slotSlack.and(config.slotSlack - 1) != 0)
+  ) {
+    linkError(
+      `invalid ELF slotSlack ${config.slotSlack} (must be 0 or power of 2)`,
+    )
+  };
+  if (
+    !isDynImage &&
+    (config.baseAddr <= 0 || config.baseAddr % config.pageAlign != 0)
+  ) {
+    linkError(
+      `invalid ELF baseAddr ${
+        config.baseAddr
+      } (must be positive multiple of pageAlign ${config.pageAlign})`,
+    )
+  };
+
+  orderRank = mutable UnorderedMap<String, Int>[];
+  for ((idx, entry) in config.inputOrder.items()) {
+    if (!orderRank.containsKey(entry)) orderRank.set(entry, idx)
+  };
+
+  activeIds = mutable Vector<String>[];
+  activeSet = mutable UnorderedSet<String>[];
+  objById = mutable UnorderedMap<String, ElfObjSummaryFile>[];
+  globalDef = mutable UnorderedMap<
+    String,
+    (String, Int, Int, Int, Int, Int, Bool, Bool, Int, Int),
+  >[];
+  seenComdats = mutable UnorderedSet<String>[];
+  discardedSecs = mutable UnorderedSet<(String, Int)>[];
+
+  addObjSyms = (obj: ElfObjSummaryFile) -> {
+    for ((sig, members) in obj.comdats) {
+      if (seenComdats.contains(sig)) {
+        for (secIdx in members) discardedSecs.insert((obj.id, secIdx))
+      } else {
+        seenComdats.insert(sig)
+      }
+    };
+    for (def in obj.extDefs) {
+      (si, nm, shndx, bind, symType, vis, isWeakOrCom, isCom, sz, val0) = def;
+      if (
+        !isCom &&
+        shndx != kSHN_ABS &&
+        discardedSecs.contains((obj.id, shndx))
+      ) {
+        continue
+      };
+      d = (obj.id, si, shndx, bind, symType, vis, isWeakOrCom, isCom, sz, val0);
+      curIsStrong = !isWeakOrCom;
+      curIsCom = isCom && bind != kSTB_WEAK;
+      globalDef.maybeGet(nm) match {
+      | None() -> globalDef.set(nm, d)
+      | Some(prev) ->
+        prevIsStrong = !prev.i6;
+        prevIsCom = prev.i7 && prev.i3 != kSTB_WEAK;
+        if (curIsStrong) {
+          if (prevIsStrong && prev.i0 != obj.id) {
+            linkError(
+              `duplicate strong ELF symbol '${nm}' in '${prev.i0}' and '${
+                obj.id
+              }'`,
+            )
+          };
+          globalDef.set(nm, d)
+        } else if (curIsCom) {
+          if (prevIsStrong) {
+            void
+          } else if (prevIsCom) {
+            // Merge COMMON: keep max size and max alignment (#25)
+            maxSz = max(sz, prev.i8);
+            maxAlign = max(val0, prev.i9);
+            winner = if (sz > prev.i8 || (sz == prev.i8 && val0 > prev.i9)) {
+              (
+                obj.id,
+                si,
+                shndx,
+                bind,
+                symType,
+                vis,
+                isWeakOrCom,
+                isCom,
+                maxSz,
+                maxAlign,
+              )
+            } else {
+              (
+                prev.i0,
+                prev.i1,
+                prev.i2,
+                prev.i3,
+                prev.i4,
+                prev.i5,
+                prev.i6,
+                prev.i7,
+                maxSz,
+                maxAlign,
+              )
+            };
+            globalDef.set(nm, winner)
+          } else {
+            // SHN_COMMON beats an earlier non-common weak definition (#25)
+            globalDef.set(nm, d)
+          }
+        }
+      }
+    }
+  };
+
+  // Load direct input objects in CLI order (fallback alphabetical).
+  directEntries = mutable Vector<(String, ElfObjSummaryFile)>[];
+  for ((key, valsIter) in objSummaries.items(context)) {
+    vals = valsIter.collect(Array);
+    if (!vals.isEmpty()) {
+      directEntries.push((key.value, vals[0]))
+    }
+  };
+  orderRankFrozen = orderRank.chill();
+  sortedDirect = directEntries.toArray().sortedBy(p ~>
+    objectCliRank(p.i0, orderRankFrozen)
+  );
+  for ((oid, s) in sortedDirect) {
+    activeIds.push(oid);
+    activeSet.insert(oid);
+    objById.set(oid, s);
+    addObjSyms(s)
+  };
+  if (activeIds.isEmpty()) linkError("no ELF input objects");
+
+  // Lazy archive extraction:
+  // - Do NOT extract archive members for weak undefined references (#25)
+  // - Read ALL candidates via `getArray` and choose by (strong > common > weak, CLI rank, member ordinal) (#25)
+  pendingUndefs = mutable Vector<String>[];
+  if (!config.shared) pendingUndefs.push(config.entry);
+  for (id in activeIds) {
+    for ((nm, isWeak) in objById[id].undefs) {
+      if (!isWeak) pendingUndefs.push(nm)
+    }
+  };
+  checkedUndefs = mutable UnorderedSet<String>[];
+  while (!pendingUndefs.isEmpty()) {
+    symName = pendingUndefs.pop();
+    if (checkedUndefs.contains(symName) || globalDef.containsKey(symName)) {
+      continue
+    };
+    checkedUndefs.insert(symName);
+    cands = archiveSymIndex.getArray(context, SKStore.SID(symName));
+    if (!cands.isEmpty()) {
+      bestOpt: ?ElfDefinedSymFile = None();
+      bestKey = (999, 999, 999, 999, "");
+      for (c in cands) {
+        strengthRank = if (!c.isWeak && !c.isCommon) {
+          0
+        } else if (c.isCommon && !c.isWeak) {
+          1
+        } else {
+          2
+        };
+        (cg, ci, mord, cid) = objectCliRank(c.objId, orderRank);
+        ck = (strengthRank, cg, ci, mord, cid);
+        if (bestOpt.isNone() || ck < bestKey) {
+          !bestOpt = Some(c);
+          !bestKey = ck
+        }
+      };
+      bestOpt.each(def -> {
+        if (!activeSet.contains(def.objId)) {
+          archiveSummaries.maybeGet(context, SKStore.SID(def.objId)).each(s -> {
+            activeIds.push(def.objId);
+            activeSet.insert(def.objId);
+            objById.set(def.objId, s);
+            addObjSyms(s);
+            for ((nm, isWeak) in s.undefs) {
+              if (!isWeak) pendingUndefs.push(nm)
+            }
+          })
+        }
+      })
+    }
+  };
+
+  objectIds = activeIds.toArray().sortedBy(id ~>
+    objectCliRank(id, orderRankFrozen)
+  );
+  objects = objectIds.map(id -> objById[id]);
+  machine = objects[0].machine;
+  for (obj in objects) {
+    if (obj.machine != machine) {
+      linkError(`incompatible ELF machine in '${obj.id}'`)
+    }
+  };
+
+  // Index alloc non-discarded sections by name (for __start_X / __stop_X GC liveness, #16).
+  secsByName = mutable UnorderedMap<String, mutable Vector<(String, Int)>>[];
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (
+        sec.isAlloc &&
+        !sec.name.isEmpty() &&
+        !discardedSecs.contains((obj.id, sec.index))
+      ) {
+        secsByName
+          .getOrAdd(sec.name, () -> mutable Vector[])
+          .push((obj.id, sec.index))
+      }
+    }
+  };
+
+  liveSecs = mutable UnorderedSet<(String, Int)>[];
+  if (!config.gcSections) {
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (sec.isAlloc && !discardedSecs.contains((obj.id, sec.index))) {
+          liveSecs.insert((obj.id, sec.index))
+        }
+      }
+    }
+  } else {
+    localAdj = mutable UnorderedMap<(String, Int), mutable Vector<Int>>[];
+    ehNonExecAdj = mutable UnorderedMap<(String, Int), mutable Vector<Int>>[];
+    extAdj = mutable UnorderedMap<(String, Int), mutable Vector<String>>[];
+    for (obj in objects) {
+      for ((src, dst, isEhNonExec) in obj.localSecEdges) {
+        if (isEhNonExec) {
+          ehNonExecAdj.getOrAdd((obj.id, src), () -> mutable Vector[]).push(dst)
+        } else {
+          localAdj.getOrAdd((obj.id, src), () -> mutable Vector[]).push(dst)
+        }
+      };
+      for ((src, nm, _, _) in obj.extRefEdges) {
+        extAdj.getOrAdd((obj.id, src), () -> mutable Vector[]).push(nm)
+      }
+    };
+
+    q = mutable Vector<(String, Int)>[];
+    markSec = (oid: String, sidx: Int) -> {
+      secs = objById[oid].sections;
+      if (
+        sidx > 0 &&
+        sidx < secs.size() &&
+        !discardedSecs.contains((oid, sidx))
+      ) {
+        if (secs[sidx].isAlloc && !liveSecs.contains((oid, sidx))) {
+          liveSecs.insert((oid, sidx));
+          q.push((oid, sidx))
+        }
+      }
+    };
+    if (config.shared) {
+      for (_ => def in globalDef) {
+        isHiddenOrInternal = def.i5 == kSTV_HIDDEN || def.i5 == kSTV_INTERNAL;
+        if (!isHiddenOrInternal && !def.i7 && def.i2 != kSHN_ABS) {
+          markSec(def.i0, def.i2)
+        }
+      }
+    } else {
+      globalDef.maybeGet(config.entry) match {
+      | None() -> linkError(`entry symbol '${config.entry}' not found`)
+      | Some(def) -> markSec(def.i0, def.i2)
+      }
+    };
+    // GC root sections: SHF_GNU_RETAIN, init/fini/preinit arrays, .init, .fini, .ctors, .dtors, SHT_NOTE (#16).
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        hasRetain = sec.flags.and(kSHF_GNU_RETAIN) != 0;
+        if ((!hasRetain && sec.exactSize <= 0) || !sec.isAlloc) continue;
+        isRoot =
+          hasRetain ||
+          sec.shType == kSHT_INIT_ARRAY ||
+          sec.shType == kSHT_FINI_ARRAY ||
+          sec.shType == kSHT_PREINIT_ARRAY ||
+          sec.shType == kSHT_NOTE ||
+          sec.name == ".init" ||
+          sec.name == ".fini" ||
+          sec.name == ".preinit_array" ||
+          sec.name.startsWith(".preinit_array.") ||
+          sec.name == ".init_array" ||
+          sec.name.startsWith(".init_array.") ||
+          sec.name == ".fini_array" ||
+          sec.name.startsWith(".fini_array.") ||
+          sec.name == ".ctors" ||
+          sec.name.startsWith(".ctors.") ||
+          sec.name == ".dtors" ||
+          sec.name.startsWith(".dtors.");
+        if (isRoot) {
+          markSec(obj.id, sec.index)
+        }
+      }
+    };
+    drainQueue = () -> {
+      while (!q.isEmpty()) {
+        (oid, sidx) = q.pop();
+        localAdj.maybeGet((oid, sidx)).each(dsts -> {
+          for (d in dsts) markSec(oid, d)
+        });
+        extAdj.maybeGet((oid, sidx)).each(nms -> {
+          for (nm in nms) {
+            globalDef.maybeGet(nm).each(def -> {
+              if (!def.i7 && def.i2 != kSHN_ABS) markSec(def.i0, def.i2)
+            });
+            // Mark custom C-identifier section X live when __start_X / __stop_X is referenced (#16).
+            if (nm.startsWith("__start_")) {
+              cn = nm.stripPrefix("__start_");
+              if (isCIdentifier(cn)) {
+                secsByName.maybeGet(cn).each(pairs -> {
+                  for ((coid, csidx) in pairs) markSec(coid, csidx)
+                })
+              }
+            } else if (nm.startsWith("__stop_")) {
+              cn = nm.stripPrefix("__stop_");
+              if (isCIdentifier(cn)) {
+                secsByName.maybeGet(cn).each(pairs -> {
+                  for ((coid, csidx) in pairs) markSec(coid, csidx)
+                })
+              }
+            }
+          }
+        })
+      }
+    };
+    drainQueue();
+
+    // Fixpoint `.eh_frame` liveness: objects pulled in by `.eh_frame` also keep their own `.eh_frame` (#26).
+    processedEhObjs = mutable UnorderedSet<String>[];
+    loop {
+      addedEh = false;
+      liveObjs = mutable UnorderedSet<String>[];
+      for ((oid, _) in liveSecs) liveObjs.insert(oid);
+      for (obj in objects) {
+        if (!liveObjs.contains(obj.id) || processedEhObjs.contains(obj.id)) {
+          continue
+        };
+        processedEhObjs.insert(obj.id);
+        for (sec in obj.sections) {
+          if (
+            sec.name == ".eh_frame" &&
+            sec.isAlloc &&
+            !sec.isNoBits &&
+            sec.exactSize > 0 &&
+            !discardedSecs.contains((obj.id, sec.index)) &&
+            !liveSecs.contains((obj.id, sec.index))
+          ) {
+            liveSecs.insert((obj.id, sec.index));
+            !addedEh = true;
+            ehNonExecAdj.maybeGet((obj.id, sec.index)).each(dsts -> {
+              for (d in dsts) markSec(obj.id, d)
+            });
+            extAdj.maybeGet((obj.id, sec.index)).each(nms -> {
+              for (nm in nms) {
+                globalDef.maybeGet(nm).each(def -> {
+                  if (!def.i7 && def.i2 != kSHN_ABS) markSec(def.i0, def.i2)
+                })
+              }
+            })
+          }
+        }
+      };
+      if (!addedEh) break void;
+      drainQueue()
+    }
+  };
+
+  // Detect live STT_GNU_IFUNC references / exports (#5) and TLS-LE in `-shared` (#13).
+  for (obj in objects) {
+    for ((sidx, nm) in obj.ifuncRefs) {
+      if (liveSecs.contains((obj.id, sidx))) {
+        throw FallbackRequestedError(
+          `STT_GNU_IFUNC symbol '${nm}' referenced in '${
+            obj.id
+          }' requires IRELATIVE support`,
+        )
+      }
+    };
+    if (config.shared) {
+      for (sidx in obj.localTlsLeSecs) {
+        if (liveSecs.contains((obj.id, sidx))) {
+          linkError(
+            `TLS Local-Exec relocation is not allowed in -shared library ('${
+              obj.id
+            }')`,
+          )
+        }
+      }
+    };
+    for ((sidx, nm, _, rf) in obj.extRefEdges) {
+      if (!liveSecs.contains((obj.id, sidx))) continue;
+      if (config.shared && rf.and(kRefTlsLe) != 0) {
+        linkError(
+          `TLS Local-Exec relocation against '${nm}' is not allowed in -shared library ('${
+            obj.id
+          }')`,
+        )
+      };
+      globalDef.maybeGet(nm).each(def -> {
+        if (def.i4 == kSTT_GNU_IFUNC) {
+          throw FallbackRequestedError(
+            `STT_GNU_IFUNC symbol '${nm}' (defined in '${
+              def.i0
+            }') requires IRELATIVE support`,
+          )
+        }
+      })
+    }
+  };
+  if (config.shared) {
+    for (nm => def in globalDef) {
+      isHiddenOrInternal = def.i5 == kSTV_HIDDEN || def.i5 == kSTV_INTERNAL;
+      if (
+        !isHiddenOrInternal &&
+        def.i4 == kSTT_GNU_IFUNC &&
+        (def.i2 == kSHN_ABS || def.i7 || liveSecs.contains((def.i0, def.i2)))
+      ) {
+        throw FallbackRequestedError(
+          `exported STT_GNU_IFUNC symbol '${nm}' in '${
+            def.i0
+          }' requires IRELATIVE support`,
+        )
+      }
+    }
+  };
+
+  entryObjId: ?String = globalDef.maybeGet(config.entry) match {
+  | Some(def) ->
+    if (def.i4 == kSTT_GNU_IFUNC) {
+      throw FallbackRequestedError(
+        `entry symbol '${config.entry}' is STT_GNU_IFUNC`,
+      )
+    };
+    Some(def.i0)
+  | None() ->
+    if (config.shared) None() else {
+      linkError(`entry symbol '${config.entry}' not found`)
+    }
+  };
+
+  baseAddr = if (isDynImage) 0 else config.baseAddr;
+  isDynamic = !config.neededLibs.isEmpty() || isDynImage;
+  hasInterp = isDynamic && !config.shared;
+
+  // Collect external dynamic symbols (updating weak flag when a strong ref is seen, #27).
+  dynSymNames = mutable Vector<String>[];
+  dynSymIsWeak = mutable Vector<Bool>[];
+  dynSymNeedsGot = mutable Vector<Bool>[];
+  dynSymNeedsGotTp = mutable Vector<Bool>[];
+  dynSymNeedsPlt = mutable Vector<Bool>[];
+  dynSymIdxByName = mutable UnorderedMap<String, Int>[];
+  if (isDynamic) {
+    for (obj in objects) {
+      for ((srcSec, nm, isWeak, rf) in obj.extRefEdges) {
+        if (!liveSecs.contains((obj.id, srcSec))) continue;
+        if (!globalDef.containsKey(nm) && !isSyntheticElfSym(nm)) {
+          usesGot = rf.and(kRefUsesGot) != 0;
+          usesGotTp = rf.and(kRefUsesGotTp) != 0;
+          isCall = rf.and(kRefCallPlt) != 0;
+          isEhDirect =
+            !isDynImage &&
+            rf.and(kRefEhFrame) != 0 &&
+            !usesGot &&
+            rf.and(kRefAbs64NonExec) == 0;
+          needsPlt = isCall || isEhDirect;
+          dynSymIdxByName.maybeGet(nm) match {
+          | None() ->
+            idx = dynSymNames.size() + 1;
+            dynSymNames.push(nm);
+            dynSymIsWeak.push(isWeak);
+            dynSymNeedsGot.push(usesGot);
+            dynSymNeedsGotTp.push(usesGotTp);
+            dynSymNeedsPlt.push(needsPlt);
+            dynSymIdxByName.set(nm, idx)
+          | Some(idx) ->
+            idx0 = idx - 1;
+            dynSymIsWeak.set(idx0, dynSymIsWeak[idx0] && isWeak);
+            if (usesGot) dynSymNeedsGot.set(idx0, true);
+            if (usesGotTp) dynSymNeedsGotTp.set(idx0, true);
+            if (needsPlt) dynSymNeedsPlt.set(idx0, true)
+          }
+        }
+      }
+    }
+  };
+
+  // Collect `-shared` exported dynamic symbols (filtering STV_HIDDEN and STV_INTERNAL, #38.4)
+  // and identify preemptible default-visibility symbols (#14).
+  exportedDynSyms = mutable Vector<
+    (String, String, Int, Int, Int, Int, Int, Int),
+  >[];
+  exportedDynSymRaw = mutable Vector<
+    (String, String, Int, Int, Int, Int, Int),
+  >[];
+  expDynIdxByName = mutable UnorderedMap<String, Int>[];
+  preemptibleSet = mutable UnorderedSet<String>[];
+  if (config.shared) {
+    for (obj in objects) {
+      for (def in obj.extDefs) {
+        (symIdx, nm, shndx, bind, symType, vis, _, isCom, sz, _) = def;
+        if (
+          vis == kSTV_HIDDEN ||
+          vis == kSTV_INTERNAL ||
+          dynSymIdxByName.containsKey(nm)
+        ) {
+          continue
+        };
+        winnerOpt = globalDef.maybeGet(nm);
+        isWinner = winnerOpt match {
+        | Some(d) -> d.i0 == obj.id && d.i1 == symIdx
+        | None() -> false
+        };
+        if (
+          isWinner &&
+          (shndx == kSHN_ABS || isCom || liveSecs.contains((obj.id, shndx)))
+        ) {
+          effSz = winnerOpt match {
+          | Some(d) if (d.i7) -> d.i8
+          | _ -> sz
+          };
+          expDynIdx = dynSymNames.size() + 1 + exportedDynSymRaw.size();
+          exportedDynSymRaw.push(
+            (nm, obj.id, bind, symType, vis, shndx, effSz),
+          );
+          expDynIdxByName.set(nm, expDynIdx);
+          if (vis == kSTV_DEFAULT && shndx != kSHN_ABS) {
+            preemptibleSet.insert(nm)
+          }
+        }
+      }
+    }
+  };
+
+  // Pre-scan GOT, GOTTP, PLT/JUMP_SLOT, and ABS64 relocation counts BEFORE layout
+  // so `.rela.dyn`, `.rela.plt`, `.plt`, and RELRO `.got` are sized exactly!
+  dynDataRelaCount = 0;
+  relDataRelaCount = 0;
+  secPromotedRw = mutable UnorderedSet<(String, Int)>[];
+  preemptPltNames = mutable Vector<String>[];
+  preemptPltSet = mutable UnorderedSet<String>[];
+
+  gotSlotCount = 0;
+  gotSlotByKey = mutable UnorderedMap<(String, Int), Int>[];
+  gotSlotByGlobal = mutable UnorderedMap<String, Int>[];
+  gotTpSlotByKey = mutable UnorderedMap<(String, Int), Int>[];
+  gotTpSlotByGlobal = mutable UnorderedMap<String, Int>[];
+  dynGotSlotByDynIdx = mutable UnorderedMap<Int, Int>[];
+  dynGotTpSlotByDynIdx = mutable UnorderedMap<Int, Int>[];
+  weakUndefGotSet = mutable UnorderedSet<String>[];
+  localGotKeysByObj = mutable UnorderedMap<String, mutable Vector<Int>>[];
+  localGotTpKeysByObj = mutable UnorderedMap<String, mutable Vector<Int>>[];
+  depObjsByObj = mutable UnorderedMap<String, mutable UnorderedSet<String>>[];
+
+  // Allocate external dynamic symbol GOT & GOTTP slots first (inside `.got`).
+  for (i in Range(0, dynSymNames.size())) {
+    dynIdx = i + 1;
+    if (dynSymNeedsGot[i]) {
+      slot = gotSlotCount;
+      !gotSlotCount = gotSlotCount + 1;
+      dynGotSlotByDynIdx.set(dynIdx, slot)
+    };
+    if (dynSymNeedsGotTp[i]) {
+      slot = gotSlotCount;
+      !gotSlotCount = gotSlotCount + 1;
+      dynGotTpSlotByDynIdx.set(dynIdx, slot)
+    }
+  };
+
+  for (obj in objects) {
+    deps = depObjsByObj.getOrAdd(obj.id, () -> mutable UnorderedSet[]);
+    for ((srcSec, nm, isWeak, rf) in obj.extRefEdges) {
+      if (!liveSecs.contains((obj.id, srcSec))) continue;
+      usesGot = rf.and(kRefUsesGot) != 0;
+      usesGotTp = rf.and(kRefUsesGotTp) != 0;
+      isCall = rf.and(kRefCallPlt) != 0;
+      globalDef.maybeGet(nm) match {
+      | Some(def) ->
+        deps.insert(def.i0);
+        if (config.shared && isCall && preemptibleSet.contains(nm)) {
+          if (!preemptPltSet.contains(nm)) {
+            preemptPltSet.insert(nm);
+            preemptPltNames.push(nm)
+          }
+        }
+      | None() ->
+        if (dynSymIdxByName.containsKey(nm) || isSyntheticElfSym(nm)) {
+          deps.insert("__dyn__")
+        } else if (isWeak && (usesGot || usesGotTp)) {
+          // Static weak undefined GOT/GOTTP slot lives in `"__dyn__"` (#7).
+          deps.insert("__dyn__");
+          weakUndefGotSet.insert(nm)
+        }
+      };
+      if (usesGot && !dynSymIdxByName.containsKey(nm)) {
+        if (!gotSlotByGlobal.containsKey(nm)) {
+          slot = gotSlotCount;
+          !gotSlotCount = gotSlotCount + 1;
+          gotSlotByGlobal.set(nm, slot)
+        }
+      };
+      if (usesGotTp && !dynSymIdxByName.containsKey(nm)) {
+        if (!gotTpSlotByGlobal.containsKey(nm)) {
+          slot = gotSlotCount;
+          !gotSlotCount = gotSlotCount + 1;
+          gotTpSlotByGlobal.set(nm, slot)
+        }
+      }
+    };
+    for ((rSym, shndx, _) in obj.localGotSyms) {
+      if (shndx == kSHN_ABS || liveSecs.contains((obj.id, shndx))) {
+        if (!gotSlotByKey.containsKey((obj.id, rSym))) {
+          slot = gotSlotCount;
+          !gotSlotCount = gotSlotCount + 1;
+          gotSlotByKey.set((obj.id, rSym), slot);
+          localGotKeysByObj.getOrAdd(obj.id, () -> mutable Vector[]).push(rSym)
+        }
+      }
+    };
+    for ((rSym, shndx, _) in obj.localGotTpSyms) {
+      if (liveSecs.contains((obj.id, shndx))) {
+        if (!obj.sections[shndx].isTls) {
+          linkError(
+            `TLS GOTTPREL relocation references non-TLS section ${shndx} in '${
+              obj.id
+            }'`,
+          )
+        };
+        if (!gotTpSlotByKey.containsKey((obj.id, rSym))) {
+          slot = gotSlotCount;
+          !gotSlotCount = gotSlotCount + 1;
+          gotTpSlotByKey.set((obj.id, rSym), slot);
+          localGotTpKeysByObj
+            .getOrAdd(obj.id, () -> mutable Vector[])
+            .push(rSym)
+        }
+      }
+    };
+    if (isDynamic) {
+      promoteToRw = (oid: String, s: ElfSecSummary) -> {
+        if (!s.isWritable) {
+          if (s.isExec || s.name == ".eh_frame") {
+            throw FallbackRequestedError(
+              `dynamic R_*_64 relocation in non-promotable section '${
+                s.name
+              }' of '${oid}'`,
+            )
+          };
+          secPromotedRw.insert((oid, s.index))
+        }
+      };
+      for ((secIdx, _, isLocal, targetShndx, nm, _, _) in obj.dynAbs64Relas) {
+        if (!liveSecs.contains((obj.id, secIdx))) continue;
+        sec = obj.sections[secIdx];
+        if (isLocal) {
+          if (isDynImage && targetShndx != kSHN_ABS) {
+            !relDataRelaCount = relDataRelaCount + 1;
+            promoteToRw(obj.id, sec)
+          }
+        } else if (dynSymIdxByName.containsKey(nm)) {
+          !dynDataRelaCount = dynDataRelaCount + 1;
+          promoteToRw(obj.id, sec)
+        } else if (config.shared && preemptibleSet.contains(nm)) {
+          !dynDataRelaCount = dynDataRelaCount + 1;
+          promoteToRw(obj.id, sec)
+        } else if (isDynImage) {
+          globalDef.maybeGet(nm) match {
+          | Some(def) if (def.i2 != kSHN_ABS) ->
+            !relDataRelaCount = relDataRelaCount + 1;
+            promoteToRw(obj.id, sec)
+          | None() if (isSyntheticElfSym(nm)) ->
+            !relDataRelaCount = relDataRelaCount + 1;
+            promoteToRw(obj.id, sec)
+          | _ -> void
+          }
+        }
+      }
+    }
+  };
+
+  // Unify C-identifier custom sections across RX/RW so `[__start_X, __stop_X)`
+  // is ALWAYS one contiguous range (never split across RX and RW by `secPromotedRw`,
+  // and never silently overwritten across PROGBITS/NOBITS or exec/non-exec, P2-6).
+  {
+    cidProgBits = mutable UnorderedSet<String>[];
+    cidNoBits = mutable UnorderedSet<String>[];
+    cidRwOrPromoted = mutable UnorderedSet<String>[];
+    cidExec = mutable UnorderedSet<String>[];
+    cidNonExec = mutable UnorderedSet<String>[];
+    cidEntries = mutable UnorderedMap<
+      String,
+      mutable Vector<(String, ElfSecSummary)>,
+    >[];
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          !sec.isTls &&
+          isCIdentifier(sec.name)
+        ) {
+          cname = sec.name;
+          if (sec.isNoBits) cidNoBits.insert(cname) else {
+            cidProgBits.insert(cname)
+          };
+          if (sec.isWritable || secPromotedRw.contains((obj.id, sec.index))) {
+            cidRwOrPromoted.insert(cname)
+          };
+          if (sec.isExec) cidExec.insert(cname) else {
+            cidNonExec.insert(cname)
+          };
+          cidEntries.getOrAdd(cname, () -> mutable Vector[]).push((obj.id, sec))
+        }
+      }
+    };
+    for (cname => entries in cidEntries) {
+      if (cidProgBits.contains(cname) && cidNoBits.contains(cname)) {
+        linkError(
+          `C-identifier section '${cname}' mixes PROGBITS and NOBITS across input objects`,
+        )
+      };
+      if (cidExec.contains(cname) && cidNonExec.contains(cname)) {
+        linkError(
+          `C-identifier section '${cname}' mixes executable and non-executable sections`,
+        )
+      };
+      if (cidRwOrPromoted.contains(cname)) {
+        if (cidExec.contains(cname)) {
+          linkError(
+            `C-identifier section '${cname}' mixes executable and writable/relocated sections`,
+          )
+        };
+        for ((oid, sec) in entries) {
+          if (!sec.isWritable && !sec.isNoBits) {
+            secPromotedRw.insert((oid, sec.index))
+          }
+        }
+      }
+    }
+  };
+
+  // Count exact `.rela.dyn` and `.rela.plt` entries:
+  globDatCount = dynGotSlotByDynIdx.size();
+  relGotCount = 0;
+  tpOff64Count = dynGotTpSlotByDynIdx.size();
+  if (isDynImage) {
+    seenLocalGot = mutable UnorderedSet<(String, Int)>[];
+    seenLocalGotTp = mutable UnorderedSet<(String, Int)>[];
+    for (obj in objects) {
+      for ((rSym, shndx, _) in obj.localGotSyms) {
+        if (
+          shndx != kSHN_ABS &&
+          gotSlotByKey.containsKey((obj.id, rSym)) &&
+          seenLocalGot.maybeInsert((obj.id, rSym))
+        ) {
+          !relGotCount = relGotCount + 1
+        }
+      };
+      if (config.shared) {
+        for ((rSym, _, _) in obj.localGotTpSyms) {
+          if (
+            gotTpSlotByKey.containsKey((obj.id, rSym)) &&
+            seenLocalGotTp.maybeInsert((obj.id, rSym))
+          ) {
+            !tpOff64Count = tpOff64Count + 1
+          }
+        }
+      }
+    };
+    for ((nm, _) in gotSlotByGlobal.items()) {
+      globalDef.maybeGet(nm) match {
+      | Some(def) ->
+        if (config.shared && preemptibleSet.contains(nm)) {
+          !globDatCount = globDatCount + 1
+        } else if (def.i2 != kSHN_ABS) {
+          !relGotCount = relGotCount + 1
+        }
+      | None() -> if (isSyntheticElfSym(nm)) !relGotCount = relGotCount + 1
+      }
+    };
+    if (config.shared) {
+      for ((nm, _) in gotTpSlotByGlobal.items()) {
+        if (globalDef.containsKey(nm)) {
+          !tpOff64Count = tpOff64Count + 1
+        }
+      }
+    }
+  };
+  hasStaticTls = config.shared && tpOff64Count > 0;
+
+  // PLT / JUMP_SLOT list: external dynamic functions + preemptible `-shared` called functions.
+  pltDynIdxList = mutable Vector<Int>[];
+  dynPltIdxByDynIdx = mutable UnorderedMap<Int, Int>[];
+  for (i in Range(0, dynSymNames.size())) {
+    if (dynSymNeedsPlt[i]) {
+      dynIdx = i + 1;
+      dynPltIdxByDynIdx.set(dynIdx, pltDynIdxList.size());
+      pltDynIdxList.push(dynIdx)
+    }
+  };
+  preemptPltIdxByName = mutable UnorderedMap<String, Int>[];
+  for (nm in preemptPltNames) {
+    expDynIdx = expDynIdxByName[nm];
+    preemptPltIdxByName.set(nm, pltDynIdxList.size());
+    pltDynIdxList.push(expDynIdx)
+  };
+  jumpSlotCount = pltDynIdxList.size();
+  hasJumpSlots = isDynamic && jumpSlotCount > 0;
+
+  // Pre-scan `.eh_frame`, TLS, `.init`, `.fini`, init/fini/preinit arrays for exact Phdr & `.dynamic` sizing.
+  ehFrameFdeCapacity = 0;
+  hasEhFrame = false;
+  hasTls = false;
+  tlsAlign = 16;
+  hasInitSec = false;
+  hasFiniSec = false;
+  hasPreinitArraySec = false;
+  hasInitArraySec = false;
+  hasFiniArraySec = false;
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (!liveSecs.contains((obj.id, sec.index))) continue;
+      if (sec.name == ".eh_frame" && !sec.isNoBits && sec.exactSize > 0) {
+        !hasEhFrame = true;
+        !ehFrameFdeCapacity = ehFrameFdeCapacity + sec.ehFdeCount
+      };
+      if (sec.isTls) {
+        !hasTls = true;
+        !tlsAlign = max(tlsAlign, sec.align)
+      };
+      if (sec.name == ".init" && sec.isExec && sec.exactSize > 0) {
+        !hasInitSec = true
+      };
+      if (sec.name == ".fini" && sec.isExec && sec.exactSize > 0) {
+        !hasFiniSec = true
+      };
+      if (
+        (sec.shType == kSHT_PREINIT_ARRAY ||
+          sec.name == ".preinit_array" ||
+          sec.name.startsWith(".preinit_array.")) &&
+        sec.exactSize > 0
+      ) {
+        !hasPreinitArraySec = true
+      };
+      if (
+        (sec.shType == kSHT_INIT_ARRAY ||
+          sec.name == ".init_array" ||
+          sec.name.startsWith(".init_array.")) &&
+        sec.exactSize > 0
+      ) {
+        !hasInitArraySec = true
+      };
+      if (
+        (sec.shType == kSHT_FINI_ARRAY ||
+          sec.name == ".fini_array" ||
+          sec.name.startsWith(".fini_array.")) &&
+        sec.exactSize > 0
+      ) {
+        !hasFiniArraySec = true
+      }
+    }
+  };
+
+  hasRelro =
+    isDynamic ||
+    gotSlotCount > 0 ||
+    hasPreinitArraySec ||
+    hasInitArraySec ||
+    hasFiniArraySec;
+
+  interpBytes = if (hasInterp) {
+    interpStr = config.interpreter.default(defaultInterpreter(machine));
+    w = mutable BinWriter();
+    for (b in interpStr.utf8()) w.writeU8(b.toInt());
+    w.writeU8(0);
+    w.toArray()
+  } else {
+    Array<UInt8>[]
+  };
+
+  dynstrW = mutable BinWriter();
+  dynstrW.writeU8(0);
+  neededNameOffs = mutable Vector<Int>[];
+  seenNeeded = mutable UnorderedSet<String>[];
+  runpathNameOff: ?Int = None();
+  sonameOff: ?Int = None();
+  dynSymNameOffs = mutable Vector<Int>[];
+  if (isDynamic) {
+    for (lib in config.neededLibs) {
+      if (!seenNeeded.contains(lib)) {
+        seenNeeded.insert(lib);
+        neededNameOffs.push(dynstrW.size());
+        for (b in lib.utf8()) dynstrW.writeU8(b.toInt());
+        dynstrW.writeU8(0)
+      }
+    };
+    config.soname.each(sn -> {
+      if (!sn.isEmpty()) {
+        !sonameOff = Some(dynstrW.size());
+        for (b in sn.utf8()) dynstrW.writeU8(b.toInt());
+        dynstrW.writeU8(0)
+      }
+    });
+    config.runpath.each(rp -> {
+      if (!rp.isEmpty()) {
+        !runpathNameOff = Some(dynstrW.size());
+        for (b in rp.utf8()) dynstrW.writeU8(b.toInt());
+        dynstrW.writeU8(0)
+      }
+    });
+    for (nm in dynSymNames) {
+      dynSymNameOffs.push(dynstrW.size());
+      for (b in nm.utf8()) dynstrW.writeU8(b.toInt());
+      dynstrW.writeU8(0)
+    };
+    for ((nm, oid, bind, symType, vis, shndx, sz) in exportedDynSymRaw) {
+      nOff = dynstrW.size();
+      for (b in nm.utf8()) dynstrW.writeU8(b.toInt());
+      dynstrW.writeU8(0);
+      exportedDynSyms.push((nm, oid, bind, symType, vis, shndx, sz, nOff))
+    }
+  };
+  dynstrBytes = dynstrW.toArray();
+
+  numPhdrs =
+    (if (isDynamic) (if (hasInterp) 5 else 4) else 2) +
+    1 + // PT_NOTE
+    1 + // PT_GNU_STACK (always emitted, #18)
+    (if (hasTls) 1 else 0) +
+    (if (hasEhFrame) 1 else 0) +
+    (if (hasRelro) 1 else 0); // PT_GNU_RELRO (#18)
+  headerReserve = 64 + numPhdrs * 56;
+  rxCursor = baseAddr + alignUp(headerReserve, 16);
+
+  buildIdVaddr = rxCursor;
+  buildIdSize = 48; // 12-byte note header + "GNU\0" + 32-byte SHA-256 (#37)
+  !rxCursor = alignUp(rxCursor + buildIdSize, 8);
+
+  interpVaddr = rxCursor;
+  if (hasInterp) !rxCursor = alignUp(rxCursor + interpBytes.size(), 8);
+
+  hashVaddr = rxCursor;
+  numDynSyms = dynSymNames.size() + exportedDynSyms.size() + 1;
+  hashBuckets = if (exportedDynSyms.isEmpty()) 1 else max(1, numDynSyms);
+  hashSize = if (isDynamic) (2 + hashBuckets + numDynSyms) * 4 else 0;
+  if (isDynamic) !rxCursor = alignUp(rxCursor + hashSize, 8);
+
+  dynsymVaddr = rxCursor;
+  dynsymSize = if (isDynamic) numDynSyms * 24 else 0;
+  if (isDynamic) !rxCursor = alignUp(rxCursor + dynsymSize, 8);
+
+  dynstrVaddr = rxCursor;
+  if (isDynamic) !rxCursor = alignUp(rxCursor + dynstrBytes.size(), 8);
+
+  relaDynVaddr = rxCursor;
+  relaDynMaxEntries =
+    globDatCount +
+    tpOff64Count +
+    dynDataRelaCount +
+    relDataRelaCount +
+    relGotCount;
+  relaDynSize = if (isDynamic) relaDynMaxEntries * 24 else 0;
+  if (isDynamic) !rxCursor = alignUp(rxCursor + relaDynSize, 16);
+
+  relaPltVaddr = rxCursor;
+  relaPltSize = if (hasJumpSlots) jumpSlotCount * 24 else 0;
+  if (hasJumpSlots) !rxCursor = alignUp(rxCursor + relaPltSize, 16);
+
+  pltVaddr = rxCursor;
+  pltSize = if (hasJumpSlots) jumpSlotCount * 16 else 0;
+  if (hasJumpSlots) !rxCursor = alignUp(rxCursor + pltSize, 16);
+
+  secVaddrMap = mutable UnorderedMap<(String, Int), Int>[];
+  secSlotMap = mutable UnorderedMap<(String, Int), Int>[];
+  secTlsOffMap = mutable UnorderedMap<(String, Int), Int>[];
+  customSecBounds = mutable UnorderedMap<String, (Int, Int)>[];
+
+  // Helper to place C-identifier sections grouped contiguously by name with ZERO slotSlack (#8).
+  placeCIdGroupRx = (wantExec: Bool) -> {
+    groupOrder = mutable Vector<String>[];
+    groupMap = mutable UnorderedMap<
+      String,
+      mutable Vector<(String, ElfSecSummary)>,
+    >[];
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          !sec.isWritable &&
+          !secPromotedRw.contains((obj.id, sec.index)) &&
+          !sec.isTls &&
+          sec.isExec == wantExec &&
+          sec.name != ".eh_frame" &&
+          isCIdentifier(sec.name)
+        ) {
+          if (!groupMap.containsKey(sec.name)) {
+            groupOrder.push(sec.name);
+            groupMap.set(sec.name, mutable Vector[])
+          };
+          groupMap[sec.name].push((obj.id, sec))
+        }
+      }
+    };
+    for (cname in groupOrder) {
+      items = groupMap[cname];
+      maxAl = 1;
+      for ((_, s) in items) !maxAl = max(maxAl, s.align);
+      !rxCursor = alignUp(rxCursor, maxAl);
+      grpStart = rxCursor;
+      for ((oid, sec) in items) {
+        !rxCursor = alignUp(rxCursor, max(1, sec.align));
+        secVaddrMap.set((oid, sec.index), rxCursor);
+        secSlotMap.set((oid, sec.index), sec.exactSize);
+        !rxCursor = rxCursor + sec.exactSize
+      };
+      customSecBounds.set(cname, (grpStart, rxCursor))
+    }
+  };
+
+  isArraySec = (sec: ElfSecSummary) ->
+    sec.shType == kSHT_INIT_ARRAY ||
+      sec.shType == kSHT_FINI_ARRAY ||
+      sec.shType == kSHT_PREINIT_ARRAY ||
+      sec.name == ".init_array" ||
+      sec.name.startsWith(".init_array.") ||
+      sec.name == ".fini_array" ||
+      sec.name.startsWith(".fini_array.") ||
+      sec.name == ".preinit_array" ||
+      sec.name.startsWith(".preinit_array.");
+
+  // RX exec: 1. `.init` (CLI order, no padding/slack, NOP-filled alignment gaps, P2-5/P2-19)
+  initVaddr = 0;
+  initEnd = 0;
+  if (hasInitSec) !rxCursor = alignUp(rxCursor, 16);
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (
+        liveSecs.contains((obj.id, sec.index)) &&
+        !sec.isWritable &&
+        !secPromotedRw.contains((obj.id, sec.index)) &&
+        !sec.isTls &&
+        sec.isExec &&
+        sec.name == ".init"
+      ) {
+        !rxCursor = alignUp(rxCursor, max(1, sec.align));
+        if (initVaddr == 0 && sec.exactSize > 0) !initVaddr = rxCursor;
+        secVaddrMap.set((obj.id, sec.index), rxCursor);
+        secSlotMap.set((obj.id, sec.index), sec.exactSize);
+        !rxCursor = rxCursor + sec.exactSize;
+        if (initVaddr != 0 && sec.exactSize > 0) !initEnd = rxCursor
+      }
+    }
+  };
+
+  // RX exec: 2. `.fini` (CLI order, no padding/slack, NOP-filled alignment gaps, P2-5/P2-19)
+  finiVaddr = 0;
+  finiEnd = 0;
+  if (hasFiniSec) !rxCursor = alignUp(rxCursor, 16);
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (
+        liveSecs.contains((obj.id, sec.index)) &&
+        !sec.isWritable &&
+        !secPromotedRw.contains((obj.id, sec.index)) &&
+        !sec.isTls &&
+        sec.isExec &&
+        sec.name == ".fini"
+      ) {
+        !rxCursor = alignUp(rxCursor, max(1, sec.align));
+        if (finiVaddr == 0 && sec.exactSize > 0) !finiVaddr = rxCursor;
+        secVaddrMap.set((obj.id, sec.index), rxCursor);
+        secSlotMap.set((obj.id, sec.index), sec.exactSize);
+        !rxCursor = rxCursor + sec.exactSize;
+        if (finiVaddr != 0 && sec.exactSize > 0) !finiEnd = rxCursor
+      }
+    }
+  };
+
+  // RX exec: 3. Ordinary exec sections
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (
+        liveSecs.contains((obj.id, sec.index)) &&
+        !sec.isWritable &&
+        !secPromotedRw.contains((obj.id, sec.index)) &&
+        !sec.isTls &&
+        sec.isExec &&
+        sec.name != ".init" &&
+        sec.name != ".fini" &&
+        !isCIdentifier(sec.name)
+      ) {
+        !rxCursor = alignUp(rxCursor, max(16, sec.align));
+        secVaddrMap.set((obj.id, sec.index), rxCursor);
+        secSlotMap.set((obj.id, sec.index), sec.slotSize);
+        !rxCursor = rxCursor + sec.slotSize
+      }
+    }
+  };
+  // RX exec: 4. Custom C-identifier exec sections grouped contiguously
+  placeCIdGroupRx(true);
+
+  // RX rodata: ordinary non-`.eh_frame`, non-C-identifier rodata + C-id rodata
+  !rxCursor = alignUp(rxCursor, 16);
+  rodataStart = rxCursor;
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (
+        liveSecs.contains((obj.id, sec.index)) &&
+        !sec.isWritable &&
+        !secPromotedRw.contains((obj.id, sec.index)) &&
+        !sec.isTls &&
+        !sec.isExec &&
+        !isArraySec(sec) &&
+        !(sec.name == ".eh_frame" && !sec.isNoBits) &&
+        !isCIdentifier(sec.name)
+      ) {
+        !rxCursor = alignUp(rxCursor, max(16, sec.align));
+        secVaddrMap.set((obj.id, sec.index), rxCursor);
+        secSlotMap.set((obj.id, sec.index), sec.slotSize);
+        !rxCursor = rxCursor + sec.slotSize
+      }
+    }
+  };
+  placeCIdGroupRx(false);
+  rodataSize = rxCursor - rodataStart;
+
+  // Dedicated contiguous `.eh_frame` pass without zero-padding gaps + single 4-byte terminator (#26, P2-19)
+  firstEhFrameVaddr = 0;
+  ehFrameSize = 0;
+  if (hasEhFrame) {
+    !rxCursor = alignUp(rxCursor, 8);
+    !firstEhFrameVaddr = rxCursor
+  };
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (
+        liveSecs.contains((obj.id, sec.index)) &&
+        !sec.isWritable &&
+        !secPromotedRw.contains((obj.id, sec.index)) &&
+        !sec.isTls &&
+        !sec.isExec &&
+        !sec.isNoBits &&
+        sec.name == ".eh_frame"
+      ) {
+        secVaddrMap.set((obj.id, sec.index), rxCursor);
+        secSlotMap.set((obj.id, sec.index), sec.exactSize);
+        !rxCursor = rxCursor + sec.exactSize
+      }
+    }
+  };
+  if (hasEhFrame) {
+    // Single 4-byte zero terminator at end of `.eh_frame`
+    !rxCursor = rxCursor + 4;
+    !ehFrameSize = rxCursor - firstEhFrameVaddr
+  };
+
+  ehHdrVaddr = alignUp(rxCursor, 8);
+  ehHdrMaxSize = if (hasEhFrame) 12 + ehFrameFdeCapacity * 8 else 0;
+  if (hasEhFrame) !rxCursor = alignUp(ehHdrVaddr + ehHdrMaxSize, 16);
+  rxEnd = rxCursor;
+
+  // RW segment: RELRO prefix first (`.dynamic`, `.got`, `.preinit_array`, `.init_array`, `.fini_array`)
+  // ending on a page boundary for `PT_GNU_RELRO` (#18)!
+  rwStart = alignUp(rxEnd, config.pageAlign);
+  rwCursor = rwStart;
+
+  // Exact `.dynamic` entry count (#17)
+  dynamicVaddr = rwCursor;
+  numDynamicEntries = if (isDynamic) {
+    n = neededNameOffs.size(); // DT_NEEDED
+    if (sonameOff.isSome()) !n = n + 1; // DT_SONAME
+    if (runpathNameOff.isSome()) !n = n + 1; // DT_RUNPATH
+    !n = n + 8; // DT_HASH, DT_STRTAB, DT_SYMTAB, DT_RELA, DT_RELASZ, DT_RELAENT, DT_STRSZ, DT_SYMENT
+    if (hasJumpSlots) !n = n + 4; // DT_PLTGOT, DT_PLTRELSZ, DT_PLTREL, DT_JMPREL
+    if (initVaddr != 0) !n = n + 1; // DT_INIT
+    if (finiVaddr != 0) !n = n + 1; // DT_FINI
+    if (hasPreinitArraySec) !n = n + 2; // DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ
+    if (hasInitArraySec) !n = n + 2; // DT_INIT_ARRAY, DT_INIT_ARRAYSZ
+    if (hasFiniArraySec) !n = n + 2; // DT_FINI_ARRAY, DT_FINI_ARRAYSZ
+    !n = n + 2; // DT_FLAGS, DT_FLAGS_1
+    !n = n + 1; // DT_NULL
+    n
+  } else {
+    0
+  };
+  dynamicSize = numDynamicEntries * 16;
+  if (isDynamic) !rwCursor = alignUp(rwCursor + dynamicSize, 16);
+
+  // `.got` + `.got.plt` inside RELRO prefix (#18)
+  gotAddrStart = alignUp(rwCursor, 8);
+  dynGotVaddr = gotAddrStart;
+  !rwCursor = gotAddrStart + gotSlotCount * 8;
+  pltGotVaddr = alignUp(rwCursor, 8);
+  !rwCursor = pltGotVaddr + jumpSlotCount * 8;
+  allGotStart = gotAddrStart;
+  allGotSize = rwCursor - gotAddrStart;
+  !rwCursor = alignUp(rwCursor, 8);
+
+  // Helper to place priority-sorted array sections (`.preinit_array`, `.init_array`, `.fini_array`, #16, P2-5)
+  placePriorityArray = (targetShType: Int, prefix: String) -> {
+    items = mutable Vector<(Int, Int, Int, String, ElfSecSummary)>[];
+    for ((objIdx, obj) in objects.items()) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          !sec.isNoBits &&
+          !sec.isTls &&
+          (sec.shType == targetShType ||
+            sec.name == prefix ||
+            sec.name.startsWith(`${prefix}.`))
+        ) {
+          prio = initFiniPriority(sec.name, prefix);
+          items.push((prio, objIdx, sec.index, obj.id, sec))
+        }
+      }
+    };
+    sortedItems = items.toArray().sortedBy(t ~> (t.i0, t.i1, t.i2));
+    maxAl = 8;
+    for ((_, _, _, _, sec) in sortedItems) {
+      !maxAl = max(maxAl, sec.align)
+    };
+    !rwCursor = alignUp(rwCursor, maxAl);
+    arrStart = rwCursor;
+    for ((_, _, _, oid, sec) in sortedItems) {
+      !rwCursor = alignUp(rwCursor, 8);
+      secVaddrMap.set((oid, sec.index), rwCursor);
+      secSlotMap.set((oid, sec.index), sec.exactSize);
+      !rwCursor = rwCursor + sec.exactSize
+    };
+    (arrStart, rwCursor)
+  };
+
+  (preinitArrayStart, preinitArrayEnd) = placePriorityArray(
+    kSHT_PREINIT_ARRAY,
+    ".preinit_array",
+  );
+  (initArrayStart, initArrayEnd) = placePriorityArray(
+    kSHT_INIT_ARRAY,
+    ".init_array",
+  );
+  (finiArrayStart, finiArrayEnd) = placePriorityArray(
+    kSHT_FINI_ARRAY,
+    ".fini_array",
+  );
+
+  // Page-align end of RELRO prefix so `ld.so` mprotects `.dynamic` + `.got` + arrays cleanly (#18).
+  relroSize = if (hasRelro) {
+    relroEnd = alignUp(rwCursor, config.pageAlign);
+    !rwCursor = relroEnd;
+    relroEnd - rwStart
+  } else {
+    0
+  };
+
+  // Writable RW data starts after RELRO page boundary:
+  dsoHandleVaddr = rwCursor;
+  !rwCursor = rwCursor + 16;
+
+  tlsVaddr = alignUp(rwCursor, tlsAlign);
+  tlsOffsetCursor = 0;
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (
+        liveSecs.contains((obj.id, sec.index)) &&
+        sec.isTls &&
+        !sec.isNoBits
+      ) {
+        !tlsOffsetCursor = alignUp(tlsOffsetCursor, max(1, sec.align));
+        secVaddrMap.set((obj.id, sec.index), tlsVaddr + tlsOffsetCursor);
+        secSlotMap.set((obj.id, sec.index), sec.exactSize);
+        secTlsOffMap.set((obj.id, sec.index), tlsOffsetCursor);
+        !tlsOffsetCursor = tlsOffsetCursor + sec.exactSize
+      }
+    }
+  };
+  tlsFilesz = tlsOffsetCursor;
+  !rwCursor = alignUp(tlsVaddr + tlsFilesz, 16);
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (liveSecs.contains((obj.id, sec.index)) && sec.isTls && sec.isNoBits) {
+        !tlsOffsetCursor = alignUp(tlsOffsetCursor, max(1, sec.align));
+        secVaddrMap.set((obj.id, sec.index), tlsVaddr + tlsOffsetCursor);
+        secSlotMap.set((obj.id, sec.index), sec.exactSize);
+        secTlsOffMap.set((obj.id, sec.index), tlsOffsetCursor);
+        !tlsOffsetCursor = tlsOffsetCursor + sec.exactSize
+      }
+    }
+  };
+  tlsMemsz = tlsOffsetCursor;
+
+  // Remaining contiguous RW sections (`.ctors`, `.dtors`, `.jcr`, `.tm_clone_table`)
+  for (cname in Array[".ctors", ".dtors", ".jcr", ".tm_clone_table"]) {
+    !rwCursor = alignUp(rwCursor, 8);
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          (sec.isWritable || secPromotedRw.contains((obj.id, sec.index))) &&
+          !sec.isNoBits &&
+          !sec.isTls &&
+          !isArraySec(sec) &&
+          (sec.name == cname || sec.name.startsWith(`${cname}.`))
+        ) {
+          !rwCursor = alignUp(rwCursor, max(1, sec.align));
+          secVaddrMap.set((obj.id, sec.index), rwCursor);
+          secSlotMap.set((obj.id, sec.index), sec.exactSize);
+          !rwCursor = rwCursor + sec.exactSize
+        }
+      }
+    }
+  };
+
+  // Ordinary writable RW data sections (with `slotSlack`)
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (
+        liveSecs.contains((obj.id, sec.index)) &&
+        !sec.isExec &&
+        (sec.isWritable || secPromotedRw.contains((obj.id, sec.index))) &&
+        !sec.isNoBits &&
+        !sec.isTls &&
+        !isArraySec(sec) &&
+        !isContiguousRwSecName(sec.name) &&
+        !isCIdentifier(sec.name)
+      ) {
+        !rwCursor = alignUp(rwCursor, max(16, sec.align));
+        secVaddrMap.set((obj.id, sec.index), rwCursor);
+        secSlotMap.set((obj.id, sec.index), sec.slotSize);
+        !rwCursor = rwCursor + sec.slotSize
+      }
+    }
+  };
+
+  // Custom C-identifier writable RW data sections grouped contiguously with ZERO slotSlack (#8)
+  {
+    groupOrder = mutable Vector<String>[];
+    groupMap = mutable UnorderedMap<
+      String,
+      mutable Vector<(String, ElfSecSummary)>,
+    >[];
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          !sec.isExec &&
+          (sec.isWritable || secPromotedRw.contains((obj.id, sec.index))) &&
+          !sec.isNoBits &&
+          !sec.isTls &&
+          !isArraySec(sec) &&
+          isCIdentifier(sec.name)
+        ) {
+          if (!groupMap.containsKey(sec.name)) {
+            groupOrder.push(sec.name);
+            groupMap.set(sec.name, mutable Vector[])
+          };
+          groupMap[sec.name].push((obj.id, sec))
+        }
+      }
+    };
+    for (cname in groupOrder) {
+      items = groupMap[cname];
+      maxAl = 1;
+      for ((_, s) in items) !maxAl = max(maxAl, s.align);
+      !rwCursor = alignUp(rwCursor, maxAl);
+      grpStart = rwCursor;
+      for ((oid, sec) in items) {
+        !rwCursor = alignUp(rwCursor, max(1, sec.align));
+        secVaddrMap.set((oid, sec.index), rwCursor);
+        secSlotMap.set((oid, sec.index), sec.exactSize);
+        !rwCursor = rwCursor + sec.exactSize
+      };
+      customSecBounds.set(cname, (grpStart, rwCursor))
+    }
+  };
+  rwFileszEnd = rwCursor;
+
+  // BSS: ordinary `.bss` + grouped C-identifier `.bss` + merged `COMMON`
+  bssCursor = rwFileszEnd;
+  for (obj in objects) {
+    for (sec in obj.sections) {
+      if (
+        liveSecs.contains((obj.id, sec.index)) &&
+        sec.isWritable &&
+        sec.isNoBits &&
+        !sec.isTls &&
+        !isCIdentifier(sec.name)
+      ) {
+        !bssCursor = alignUp(bssCursor, max(16, sec.align));
+        secVaddrMap.set((obj.id, sec.index), bssCursor);
+        secSlotMap.set((obj.id, sec.index), sec.exactSize);
+        !bssCursor = bssCursor + sec.exactSize
+      }
+    }
+  };
+  {
+    groupOrder = mutable Vector<String>[];
+    groupMap = mutable UnorderedMap<
+      String,
+      mutable Vector<(String, ElfSecSummary)>,
+    >[];
+    for (obj in objects) {
+      for (sec in obj.sections) {
+        if (
+          liveSecs.contains((obj.id, sec.index)) &&
+          sec.isWritable &&
+          sec.isNoBits &&
+          !sec.isTls &&
+          isCIdentifier(sec.name)
+        ) {
+          if (!groupMap.containsKey(sec.name)) {
+            groupOrder.push(sec.name);
+            groupMap.set(sec.name, mutable Vector[])
+          };
+          groupMap[sec.name].push((obj.id, sec))
+        }
+      }
+    };
+    for (cname in groupOrder) {
+      items = groupMap[cname];
+      maxAl = 1;
+      for ((_, s) in items) !maxAl = max(maxAl, s.align);
+      !bssCursor = alignUp(bssCursor, maxAl);
+      grpStart = bssCursor;
+      for ((oid, sec) in items) {
+        !bssCursor = alignUp(bssCursor, max(1, sec.align));
+        secVaddrMap.set((oid, sec.index), bssCursor);
+        secSlotMap.set((oid, sec.index), sec.exactSize);
+        !bssCursor = bssCursor + sec.exactSize
+      };
+      customSecBounds.set(cname, (grpStart, bssCursor))
+    }
+  };
+  commonVaddrByName = mutable UnorderedMap<String, Int>[];
+  for (obj in objects) {
+    for (def in obj.extDefs) {
+      (_, nm, _, _, _, _, _, isCom, _, _) = def;
+      if (!isCom) continue;
+      globalDef.maybeGet(nm).each(d -> {
+        if (d.i0 == obj.id && d.i7 && !commonVaddrByName.containsKey(nm)) {
+          mergedSz = d.i8;
+          mergedAlign = d.i9;
+          !bssCursor = alignUp(bssCursor, max(1, mergedAlign));
+          commonVaddrByName.set(nm, bssCursor);
+          !bssCursor = bssCursor + max(1, mergedSz)
+        }
+      })
+    }
+  };
+  rwMemszEnd = bssCursor;
+
+  tlsTpBase = if (machine == kEM_AARCH64) {
+    alignUp(16, tlsAlign)
+  } else {
+    -alignUp(tlsMemsz, tlsAlign)
+  };
+
+  rxFileSize = rxEnd - baseAddr;
+  rwFileOffset = alignUp(rxFileSize, config.pageAlign);
+  rwFileSize = rwFileszEnd - rwStart;
+  rwMemSize = rwMemszEnd - rwStart;
+  totalFileSize = rwFileOffset + rwFileSize;
+
+  // Build synthetic + external dynamic + static weak-undef GOT `"__dyn__"` exports table.
+  syntheticsVec = mutable Vector<(String, Int)>[
+    ("__ehdr_start", baseAddr),
+    ("__dso_handle", dsoHandleVaddr),
+    ("__data_start", rwStart),
+    ("data_start", rwStart),
+    ("__bss_start", rwFileszEnd),
+    ("_end", rwMemszEnd),
+    ("__init_array_start", initArrayStart),
+    ("__init_array_end", initArrayEnd),
+    ("__fini_array_start", finiArrayStart),
+    ("__fini_array_end", finiArrayEnd),
+    ("__preinit_array_start", preinitArrayStart),
+    ("__preinit_array_end", preinitArrayEnd),
+  ];
+  for ((secName, bounds) in customSecBounds.items()) {
+    syntheticsVec.push((`__start_${secName}`, bounds.i0));
+    syntheticsVec.push((`__stop_${secName}`, bounds.i1))
+  };
+  synthVaddrMap = mutable UnorderedMap<String, Int>[];
+  dynNames = mutable Vector<String>[];
+  dynVaddrs = mutable Vector<Int>[];
+  dynGotAddrs = mutable Vector<Int>[];
+  dynTpOffs = mutable Vector<Int>[];
+  dynGotTpAddrs = mutable Vector<Int>[];
+  dynPltVaddrs = mutable Vector<Int>[];
+  dynTlsOffs = mutable Vector<Int>[];
+  dynFlags = mutable Vector<Int>[];
+  for ((nm, vaddr) in syntheticsVec) {
+    if (!globalDef.containsKey(nm)) {
+      gotAddr = gotSlotByGlobal
+        .maybeGet(nm)
+        .map(s -> gotAddrStart + s * 8)
+        .default(0);
+      dynNames.push(nm);
+      dynVaddrs.push(vaddr);
+      dynGotAddrs.push(gotAddr);
+      dynTpOffs.push(0);
+      dynGotTpAddrs.push(0);
+      dynPltVaddrs.push(0);
+      dynTlsOffs.push(0);
+      dynFlags.push(kExpDefined);
+      synthVaddrMap.set(nm, vaddr)
+    }
+  };
+  for ((i, nm) in dynSymNames.items()) {
+    dynIdx = i + 1;
+    gotAddr = dynGotSlotByDynIdx
+      .maybeGet(dynIdx)
+      .map(s -> gotAddrStart + s * 8)
+      .default(0);
+    gotTpAddr = dynGotTpSlotByDynIdx
+      .maybeGet(dynIdx)
+      .map(s -> gotAddrStart + s * 8)
+      .default(0);
+    (pVaddr, hasPltBit) = dynPltIdxByDynIdx.maybeGet(dynIdx) match {
+    | Some(pi) -> (pltVaddr + pi * 16, kExpDynHasPlt)
+    | None() -> (0, 0)
+    };
+    dynNames.push(nm);
+    dynVaddrs.push(pVaddr);
+    dynGotAddrs.push(gotAddr);
+    dynTpOffs.push(0);
+    dynGotTpAddrs.push(gotTpAddr);
+    dynPltVaddrs.push(pVaddr);
+    dynTlsOffs.push(0);
+    dynFlags.push(kExpDefined.or(kExpDyn).or(hasPltBit))
+  };
+  // Static weak undefined symbols with allocated zero-initialized GOT / GOTTP slots (#7)
+  for (nm in weakUndefGotSet) {
+    if (
+      !globalDef.containsKey(nm) &&
+      !dynSymIdxByName.containsKey(nm) &&
+      !synthVaddrMap.containsKey(nm)
+    ) {
+      gotAddr = gotSlotByGlobal
+        .maybeGet(nm)
+        .map(s -> gotAddrStart + s * 8)
+        .default(0);
+      gotTpAddr = gotTpSlotByGlobal
+        .maybeGet(nm)
+        .map(s -> gotAddrStart + s * 8)
+        .default(0);
+      dynNames.push(nm);
+      dynVaddrs.push(0);
+      dynGotAddrs.push(gotAddr);
+      dynTpOffs.push(0);
+      dynGotTpAddrs.push(gotTpAddr);
+      dynPltVaddrs.push(0);
+      dynTlsOffs.push(0);
+      dynFlags.push(kExpWeakUndef)
+    }
+  };
+  dynExports = ElfObjExportsFile(
+    dynNames.toArray(),
+    dynVaddrs.toArray(),
+    dynGotAddrs.toArray(),
+    dynTpOffs.toArray(),
+    dynGotTpAddrs.toArray(),
+    dynPltVaddrs.toArray(),
+    dynTlsOffs.toArray(),
+    dynFlags.toArray(),
+  );
+
+  // Build GOT entries, GLOB_DAT, TPOFF64, JUMP_SLOT, and RELATIVE/ABS64 relocations.
+  localGotEntries = mutable Vector<(Int, Int, Bool)>[];
+  globDatRelas = mutable Vector<(Int, Int)>[];
+  tpOff64Relas = mutable Vector<(Int, Int, Int)>[];
+  globalTpOff64Specs = mutable Vector<(Int, String, String)>[];
+  jumpSlotSpecs = mutable Vector<(Int, Int, Int)>[];
+
+  for (dynIdx => slot in dynGotSlotByDynIdx) {
+    globDatRelas.push((gotAddrStart + slot * 8, dynIdx))
+  };
+  for (dynIdx => slot in dynGotTpSlotByDynIdx) {
+    tpOff64Relas.push((gotAddrStart + slot * 8, dynIdx, 0))
+  };
+  for ((pi, dynIdx) in pltDynIdxList.items()) {
+    jumpSlotSpecs.push((pltVaddr + pi * 16, pltGotVaddr + pi * 8, dynIdx))
+  };
+
+  for (obj in objects) {
+    for ((rSym, shndx, val0) in obj.localGotSyms) {
+      gotSlotByKey.maybeGet((obj.id, rSym)).each(slot -> {
+        v = if (shndx == kSHN_ABS) val0 else {
+          secVaddrMap[(obj.id, shndx)] + val0
+        };
+        localGotEntries.push((slot, v, isDynImage && shndx != kSHN_ABS))
+      })
+    };
+    for ((rSym, shndx, val0) in obj.localGotTpSyms) {
+      gotTpSlotByKey.maybeGet((obj.id, rSym)).each(slot -> {
+        tlsOff = secTlsOffMap[(obj.id, shndx)] + val0;
+        if (config.shared) {
+          // In `-shared`, TLS IE MUST use dynamic TPOFF64/TLS_TPREL64, NEVER static TP offset (#13)
+          tpOff64Relas.push((gotAddrStart + slot * 8, 0, tlsOff))
+        } else {
+          tp = tlsTpBase + tlsOff;
+          localGotEntries.push((slot, tp, false))
+        }
+      })
+    }
+  };
+
+  globalGotSpecs = mutable Vector<(Int, String, String, Bool)>[];
+  for ((nm, slot) in gotSlotByGlobal.items()) {
+    globalDef.maybeGet(nm) match {
+    | Some(def) ->
+      if (config.shared && preemptibleSet.contains(nm)) {
+        // Preemptible default-visibility symbol in `-shared` uses GLOB_DAT (#14)
+        globDatRelas.push((gotAddrStart + slot * 8, expDynIdxByName[nm]))
+      } else {
+        // Do NOT emit R_*_RELATIVE for global SHN_ABS symbols (#28)!
+        needsRel = isDynImage && def.i2 != kSHN_ABS;
+        globalGotSpecs.push((slot, def.i0, nm, needsRel))
+      }
+    | None() ->
+      if (synthVaddrMap.containsKey(nm)) {
+        globalGotSpecs.push((slot, "__dyn__", nm, isDynImage))
+      }
+    }
+  };
+
+  globalGotTpSpecs = mutable Vector<(Int, String, String)>[];
+  for ((nm, slot) in gotTpSlotByGlobal.items()) {
+    globalDef.maybeGet(nm).each(def -> {
+      if (config.shared) {
+        if (preemptibleSet.contains(nm)) {
+          tpOff64Relas.push((gotAddrStart + slot * 8, expDynIdxByName[nm], 0))
+        } else {
+          globalTpOff64Specs.push((gotAddrStart + slot * 8, def.i0, nm))
+        }
+      } else {
+        globalGotTpSpecs.push((slot, def.i0, nm))
+      }
+    })
+  };
+
+  dynDataRelas = mutable Vector<(Int, Int, Int)>[];
+  localRelRelas = mutable Vector<(Int, Int)>[];
+  globalRelRelaSpecs = mutable Vector<(Int, String, String, Int)>[];
+  if (isDynamic) {
+    for (obj in objects) {
+      for ((
+        secIdx,
+        rOffset,
+        isLocal,
+        targetShndx,
+        nm,
+        localVal,
+        rAddend,
+      ) in obj.dynAbs64Relas) {
+        if (!liveSecs.contains((obj.id, secIdx))) continue;
+        secVaddr = secVaddrMap[(obj.id, secIdx)];
+        placeVaddr = secVaddr + rOffset;
+        if (isLocal) {
+          if (isDynImage && targetShndx != kSHN_ABS) {
+            secVaddrMap.maybeGet((obj.id, targetShndx)).each(base ->
+              localRelRelas.push((placeVaddr, base + localVal + rAddend))
+            )
+          }
+        } else {
+          dynSymIdxByName.maybeGet(nm) match {
+          | Some(dynIdx) -> dynDataRelas.push((placeVaddr, dynIdx, rAddend))
+          | None() ->
+            if (config.shared && preemptibleSet.contains(nm)) {
+              dynDataRelas.push((placeVaddr, expDynIdxByName[nm], rAddend))
+            } else if (isDynImage) {
+              globalDef.maybeGet(nm) match {
+              | Some(def) ->
+                if (def.i2 != kSHN_ABS) {
+                  globalRelRelaSpecs.push((placeVaddr, def.i0, nm, rAddend))
+                }
+              | None() ->
+                synthVaddrMap.maybeGet(nm).each(sv ->
+                  localRelRelas.push((placeVaddr, sv + rAddend))
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+
+  globalWinners = mutable Vector<(String, String, Int, Bool, Bool, Int)>[];
+  for (nm => def in globalDef) {
+    globalWinners.push(
+      (nm, def.i0, def.i1, def.i6, def.i7, if (def.i7) def.i8 else -1),
+    )
+  };
+
+  secLayouts = mutable Vector<(String, ElfSecLayoutFile)>[];
+  for (obj in objects) {
+    nSec = obj.sections.size();
+    liveMask = Array::fillBy(nSec, si -> liveSecs.contains((obj.id, si)));
+    discMask = Array::fillBy(nSec, si -> discardedSecs.contains((obj.id, si)));
+    vaddrs = Array::fillBy(nSec, si ->
+      secVaddrMap.maybeGet((obj.id, si)).default(0)
+    );
+    slotSzs = Array::fillBy(nSec, si ->
+      secSlotMap.maybeGet((obj.id, si)).default(0)
+    );
+    tlsOffs = Array::fillBy(nSec, si ->
+      secTlsOffMap.maybeGet((obj.id, si)).default(0)
+    );
+    promRw = Array::fillBy(nSec, si -> secPromotedRw.contains((obj.id, si)));
+    fileOffs = Array::fillBy(nSec, si -> {
+      if (!liveMask[si]) return 0;
+      sec = obj.sections[si];
+      if (sec.isNoBits) return 0;
+      v = vaddrs[si];
+      if (v >= rwStart) {
+        rwFileOffset + (v - rwStart)
+      } else {
+        v - baseAddr
+      }
+    });
+    depList = depObjsByObj
+      .maybeGet(obj.id)
+      .map(s -> s.collect(Array).sorted())
+      .default(Array[]);
+    lgKeys = localGotKeysByObj
+      .maybeGet(obj.id)
+      .map(v -> v.toArray())
+      .default(Array[]);
+    lgAddrs = lgKeys.map(k -> gotAddrStart + gotSlotByKey[(obj.id, k)] * 8);
+    ltKeys = localGotTpKeysByObj
+      .maybeGet(obj.id)
+      .map(v -> v.toArray())
+      .default(Array[]);
+    ltAddrs = ltKeys.map(k -> gotAddrStart + gotTpSlotByKey[(obj.id, k)] * 8);
+
+    winners = mutable Vector<(String, Int, Int, Int, Int, Bool)>[];
+    for (def in obj.extDefs) {
+      (_, nm, _, _, _, _, _, isCom, _, _) = def;
+      isWinner = globalDef.maybeGet(nm) match {
+      | Some(d) -> d.i0 == obj.id
+      | None() -> false
+      };
+      if (isWinner) {
+        ga = gotSlotByGlobal
+          .maybeGet(nm)
+          .map(s -> gotAddrStart + s * 8)
+          .default(0);
+        gta = gotTpSlotByGlobal
+          .maybeGet(nm)
+          .map(s -> gotAddrStart + s * 8)
+          .default(0);
+        cv = if (isCom) commonVaddrByName.maybeGet(nm).default(0) else 0;
+        pv = preemptPltIdxByName
+          .maybeGet(nm)
+          .map(pi -> pltVaddr + pi * 16)
+          .default(0);
+        isPreempt = preemptibleSet.contains(nm);
+        winners.push((nm, ga, gta, cv, pv, isPreempt))
+      }
+    };
+    secLayouts.push(
+      (
+        obj.id,
+        ElfSecLayoutFile(
+          machine,
+          isDynamic,
+          isDynImage,
+          config.shared,
+          tlsTpBase,
+          liveMask,
+          discMask,
+          vaddrs,
+          slotSzs,
+          tlsOffs,
+          promRw,
+          fileOffs,
+          depList,
+          lgKeys,
+          lgAddrs,
+          ltKeys,
+          ltAddrs,
+          winners.toArray(),
+        ),
+      ),
+    )
+  };
+
+  ElfLayoutPlanFile(
+    objectIds,
+    machine,
+    isDynImage,
+    isDynamic,
+    hasInterp,
+    baseAddr,
+    numPhdrs,
+    buildIdVaddr,
+    buildIdSize,
+    interpVaddr,
+    interpBytes,
+    hashVaddr,
+    hashBuckets,
+    numDynSyms,
+    dynsymVaddr,
+    dynsymSize,
+    dynstrVaddr,
+    dynstrBytes,
+    neededNameOffs.toArray(),
+    sonameOff,
+    runpathNameOff,
+    dynSymNames.toArray(),
+    dynSymIsWeak.toArray(),
+    dynSymNameOffs.toArray(),
+    exportedDynSyms.toArray(),
+    relaDynVaddr,
+    relaDynSize,
+    relaPltVaddr,
+    relaPltSize,
+    pltVaddr,
+    pltGotVaddr,
+    hasJumpSlots,
+    initVaddr,
+    initEnd,
+    finiVaddr,
+    finiEnd,
+    rodataStart,
+    rodataSize,
+    hasEhFrame,
+    firstEhFrameVaddr,
+    ehFrameSize,
+    ehHdrVaddr,
+    ehHdrMaxSize,
+    rxEnd,
+    rxFileSize,
+    rwStart,
+    rwFileOffset,
+    rwFileSize,
+    rwFileszEnd,
+    rwMemSize,
+    totalFileSize,
+    hasRelro,
+    relroSize,
+    dynamicVaddr,
+    dynamicSize,
+    dynGotVaddr,
+    allGotStart,
+    allGotSize,
+    preinitArrayStart,
+    preinitArrayEnd,
+    initArrayStart,
+    initArrayEnd,
+    finiArrayStart,
+    finiArrayEnd,
+    hasTls,
+    hasStaticTls,
+    tlsVaddr,
+    tlsFilesz,
+    tlsMemsz,
+    tlsAlign,
+    gotAddrStart,
+    gotSlotCount,
+    entryObjId,
+    localGotEntries.toArray(),
+    globalGotSpecs.toArray(),
+    globalGotTpSpecs.toArray(),
+    globDatRelas.toArray(),
+    tpOff64Relas.toArray(),
+    globalTpOff64Specs.toArray(),
+    jumpSlotSpecs.toArray(),
+    dynDataRelas.toArray(),
+    localRelRelas.toArray(),
+    globalRelRelaSpecs.toArray(),
+    dynExports,
+    globalWinners.toArray(),
+    secLayouts.toArray(),
+  )
+}
+
+private fun lookupElfExportVaddr(ef: ElfObjExportsFile, name: String): ?Int {
+  for ((i, nm) in ef.names.items()) {
+    if (nm == name && ef.flags[i].and(kExpDefined) != 0) {
+      return Some(ef.vaddrs[i])
+    }
+  };
+  None()
+}
+
+private fun lookupElfExportTpOff(ef: ElfObjExportsFile, name: String): Int {
+  for ((i, nm) in ef.names.items()) {
+    if (nm == name) return ef.tpOffs[i]
+  };
+  0
+}
+
+private fun lookupElfExportTlsOff(ef: ElfObjExportsFile, name: String): Int {
+  for ((i, nm) in ef.names.items()) {
+    if (nm == name) return ef.tlsOffs[i]
+  };
+  0
+}
+
+private fun fillElfNopRange(
+  img: mutable Array<UInt8>,
+  machine: Int,
+  startOff: Int,
+  endOff: Int,
+): void {
+  if (endOff <= startOff) return void;
+  if (machine == kEM_X86_64) {
+    for (i in Range(startOff, endOff)) {
+      img![i] = UInt8::truncate(0x90)
+    }
+  } else if (machine == kEM_AARCH64) {
+    // AArch64 NOP: 0xD503201F little-endian = [0x1F, 0x20, 0x03, 0xD5]
+    pos = startOff;
+    while (pos + 4 <= endOff) {
+      img![pos] = UInt8::truncate(0x1F);
+      img![pos + 1] = UInt8::truncate(0x20);
+      img![pos + 2] = UInt8::truncate(0x03);
+      img![pos + 3] = UInt8::truncate(0xD5);
+      !pos = pos + 4
+    }
+  }
+}
+
+// Pure ELF64 header, Phdrs, `.interp`, `.hash`, `.dynsym`, `.dynstr`,
+// `.rela.dyn`, `.rela.plt`, `.plt`, `.dynamic`, and `.got` builder driven purely by SKStore!
+private fun buildElfImageMetaPure(
+  context: mutable SKStore.Context,
+  config: ElfLinkConfig,
+  layout: ElfLayoutPlanFile,
+  objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
+  ehHdrSizeDir: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+): ElfImageMetaFile {
+  baseAddr = layout.baseAddr;
+
+  entryAddr = layout.entryObjId match {
+  | None() ->
+    if (config.shared) 0 else {
+      linkError(`entry symbol '${config.entry}' not found`)
+    }
+  | Some(eid) ->
+    ef = objExports.get(context, SKStore.SID(eid));
+    lookupElfExportVaddr(ef, config.entry) match {
+    | Some(v) -> v
+    | None() ->
+      if (config.shared) 0 else {
+        linkError(`entry symbol '${config.entry}' not found`)
+      }
+    }
+  };
+
+  ehHdrActualSize = if (layout.hasEhFrame) {
+    ehHdrSizeDir
+      .maybeGet(context, SKStore.SID("eh_hdr"))
+      .map(f -> f.value)
+      .default(0)
+  } else {
+    0
+  };
+
+  gotBytes = Array::mfill(layout.gotSlotCount * 8, UInt8::truncate(0));
+  relRelas = mutable Vector<(Int, Int)>[];
+  gotRelRecorded = Array::mfill(layout.gotSlotCount, false);
+
+  for ((slot, val0, needsRel) in layout.localGotEntries) {
+    patchU64LE(gotBytes, slot * 8, val0);
+    if (needsRel && !gotRelRecorded[slot]) {
+      gotRelRecorded![slot] = true;
+      relRelas.push((layout.gotAddrStart + slot * 8, val0))
+    }
+  };
+  for ((slot, defObjId, nm, needsRel) in layout.globalGotSpecs) {
+    vOpt = objExports.maybeGet(context, SKStore.SID(defObjId)).flatMap(ef ->
+      lookupElfExportVaddr(ef, nm)
+    );
+    v = vOpt.default(0);
+    patchU64LE(gotBytes, slot * 8, v);
+    if (needsRel && vOpt.isSome() && !gotRelRecorded[slot]) {
+      gotRelRecorded![slot] = true;
+      relRelas.push((layout.gotAddrStart + slot * 8, v))
+    }
+  };
+  for ((slot, defObjId, nm) in layout.globalGotTpSpecs) {
+    tp = objExports
+      .maybeGet(context, SKStore.SID(defObjId))
+      .map(ef -> lookupElfExportTpOff(ef, nm))
+      .default(0);
+    patchU64LE(gotBytes, slot * 8, tp)
+  };
+  for (p in layout.localRelRelas) relRelas.push(p);
+  for ((placeVaddr, defObjId, nm, addend) in layout.globalRelRelaSpecs) {
+    objExports
+      .maybeGet(context, SKStore.SID(defObjId))
+      .flatMap(ef -> lookupElfExportVaddr(ef, nm))
+      .each(tv -> relRelas.push((placeVaddr, tv + addend)))
+  };
+
+  img = Array::mfill(layout.totalFileSize, UInt8::truncate(0));
+  blitAt = (off: Int, data: readonly Array<UInt8>) -> {
+    for ((i, b) in data.items()) img![off + i] = b
+  };
+
+  hdr = mutable BinWriter();
+  hdr.writeU8(0x7F);
+  hdr.writeU8(0x45);
+  hdr.writeU8(0x4C);
+  hdr.writeU8(0x46);
+  hdr.writeU8(2);
+  hdr.writeU8(1);
+  hdr.writeU8(1);
+  hdr.writeU8(0);
+  for (_ in Range(0, 8)) hdr.writeU8(0);
+  hdr.writeU16LE(if (layout.isDynImage) 3 else 2);
+  hdr.writeU16LE(layout.machine);
+  hdr.writeU32LE(1);
+  hdr.writeU64LE(entryAddr);
+  hdr.writeU64LE(64);
+  hdr.writeU64LE(0);
+  hdr.writeU32LE(0);
+  hdr.writeU16LE(64);
+  hdr.writeU16LE(56);
+  hdr.writeU16LE(layout.numPhdrs);
+  hdr.writeU16LE(0);
+  hdr.writeU16LE(0);
+  hdr.writeU16LE(0);
+
+  phdrCount = 0;
+  writePhdr = (
+    pType: Int,
+    pFlags: Int,
+    pOffset: Int,
+    pVaddr: Int,
+    pFilesz: Int,
+    pMemsz: Int,
+    pAlign: Int,
+  ) -> {
+    !phdrCount = phdrCount + 1;
+    hdr.writeU32LE(pType);
+    hdr.writeU32LE(pFlags);
+    hdr.writeU64LE(pOffset);
+    hdr.writeU64LE(pVaddr);
+    hdr.writeU64LE(pVaddr);
+    hdr.writeU64LE(pFilesz);
+    hdr.writeU64LE(pMemsz);
+    hdr.writeU64LE(pAlign)
+  };
+
+  if (layout.isDynamic) {
+    writePhdr(
+      6, // PT_PHDR
+      4,
+      64,
+      baseAddr + 64,
+      layout.numPhdrs * 56,
+      layout.numPhdrs * 56,
+      8,
+    );
+    if (layout.hasInterp) {
+      writePhdr(
+        3, // PT_INTERP
+        4,
+        layout.interpVaddr - baseAddr,
+        layout.interpVaddr,
+        layout.interpBytes.size(),
+        layout.interpBytes.size(),
+        1,
+      )
+    }
+  };
+  writePhdr(
+    1, // PT_LOAD (RX)
+    5,
+    0,
+    baseAddr,
+    layout.rxFileSize,
+    layout.rxFileSize,
+    config.pageAlign,
+  );
+  writePhdr(
+    1, // PT_LOAD (RW)
+    6,
+    layout.rwFileOffset,
+    layout.rwStart,
+    layout.rwFileSize,
+    layout.rwMemSize,
+    config.pageAlign,
+  );
+  if (layout.isDynamic) {
+    writePhdr(
+      2, // PT_DYNAMIC
+      6,
+      layout.rwFileOffset + (layout.dynamicVaddr - layout.rwStart),
+      layout.dynamicVaddr,
+      layout.dynamicSize,
+      layout.dynamicSize,
+      8,
+    )
+  };
+  writePhdr(
+    4, // PT_NOTE
+    4,
+    layout.buildIdVaddr - baseAddr,
+    layout.buildIdVaddr,
+    layout.buildIdSize,
+    layout.buildIdSize,
+    4,
+  );
+  if (layout.hasTls) {
+    writePhdr(
+      7, // PT_TLS
+      4,
+      layout.rwFileOffset + (layout.tlsVaddr - layout.rwStart),
+      layout.tlsVaddr,
+      layout.tlsFilesz,
+      layout.tlsMemsz,
+      layout.tlsAlign,
+    )
+  };
+  if (layout.hasEhFrame) {
+    writePhdr(
+      0x6474E550, // PT_GNU_EH_FRAME
+      4,
+      layout.ehHdrVaddr - baseAddr,
+      layout.ehHdrVaddr,
+      ehHdrActualSize,
+      ehHdrActualSize,
+      4,
+    )
+  };
+  // Always emit non-executable PT_GNU_STACK (PF_R | PF_W, filesz=0, memsz=0) (#18).
+  writePhdr(
+    0x6474E551, // PT_GNU_STACK
+    6, // PF_R | PF_W
+    0,
+    0,
+    0,
+    0,
+    16,
+  );
+  // Emit PT_GNU_RELRO covering `.dynamic` + `.got` + init/fini arrays (#18).
+  if (layout.hasRelro) {
+    writePhdr(
+      0x6474E552, // PT_GNU_RELRO
+      4, // PF_R
+      layout.rwFileOffset,
+      layout.rwStart,
+      layout.relroSize,
+      layout.relroSize,
+      1,
+    )
+  };
+  if (phdrCount != layout.numPhdrs) {
+    linkError(
+      `internal ELF phdr count mismatch: emitted ${phdrCount}, expected ${
+        layout.numPhdrs
+      }`,
+    )
+  };
+  blitAt(0, hdr.toArray());
+
+  if (layout.isDynamic) {
+    if (layout.hasInterp) {
+      blitAt(layout.interpVaddr - baseAddr, layout.interpBytes)
+    };
+
+    buckets = Array::mfill(layout.hashBuckets, 0);
+    chains = Array::mfill(layout.numDynSyms, 0);
+    for ((ei, item) in layout.exportedDynSyms.items()) {
+      symIdx = layout.dynSymNames.size() + 1 + ei;
+      b = elfSysVHash(item.i0) % layout.hashBuckets;
+      chains![symIdx] = buckets[b];
+      buckets![b] = symIdx
+    };
+    hw = mutable BinWriter();
+    hw.writeU32LE(layout.hashBuckets);
+    hw.writeU32LE(layout.numDynSyms);
+    for (b in buckets) hw.writeU32LE(b);
+    for (c in chains) hw.writeU32LE(c);
+    blitAt(layout.hashVaddr - baseAddr, hw.toArray());
+
+    sw = mutable BinWriter();
+    for (_ in Range(0, 24)) sw.writeU8(0);
+    for ((i, nameOff) in layout.dynSymNameOffs.items()) {
+      bind = if (layout.dynSymIsWeak[i]) kSTB_WEAK else kSTB_GLOBAL;
+      sw.writeU32LE(nameOff);
+      sw.writeU8(bind.shl(4));
+      sw.writeU8(0);
+      sw.writeU16LE(0);
+      sw.writeU64LE(0);
+      sw.writeU64LE(0)
+    };
+    for ((
+      nm,
+      oid,
+      bind,
+      symType,
+      vis,
+      shndx,
+      sz,
+      nameOff,
+    ) in layout.exportedDynSyms) {
+      expOpt = objExports.maybeGet(context, SKStore.SID(oid));
+      // For STT_TLS symbols, `st_value` MUST be PT_TLS-relative offset (not vaddr, #13)!
+      stVal = if (symType == kSTT_TLS) {
+        expOpt.map(ef -> lookupElfExportTlsOff(ef, nm)).default(0)
+      } else {
+        expOpt.flatMap(ef -> lookupElfExportVaddr(ef, nm)).default(0)
+      };
+      outShndx = if (shndx == kSHN_ABS) kSHN_ABS else 1;
+      sw.writeU32LE(nameOff);
+      sw.writeU8(bind.shl(4).or(symType.and(0xF)));
+      sw.writeU8(vis);
+      sw.writeU16LE(outShndx);
+      sw.writeU64LE(stVal);
+      sw.writeU64LE(sz)
+    };
+    blitAt(layout.dynsymVaddr - baseAddr, sw.toArray());
+
+    blitAt(layout.dynstrVaddr - baseAddr, layout.dynstrBytes);
+
+    globDatType = if (layout.machine == kEM_AARCH64) kR_AARCH64_GLOB_DAT else {
+      kR_X86_64_GLOB_DAT
+    };
+    jumpSlotType = if (layout.machine == kEM_AARCH64) {
+      kR_AARCH64_JUMP_SLOT
+    } else {
+      kR_X86_64_JUMP_SLOT
+    };
+    relativeType = if (layout.machine == kEM_AARCH64) kR_AARCH64_RELATIVE else {
+      kR_X86_64_RELATIVE
+    };
+    tpOff64Type = if (layout.machine == kEM_AARCH64) {
+      kR_AARCH64_TLS_TPREL64
+    } else {
+      kR_X86_64_TPOFF64
+    };
+    abs64Type = if (layout.machine == kEM_AARCH64) kR_AARCH64_ABS64 else {
+      kR_X86_64_64
+    };
+
+    rw = mutable BinWriter();
+    for ((gotSlotVaddr, symIdx) in layout.globDatRelas) {
+      rw.writeU64LE(gotSlotVaddr);
+      rw.writeU64LE(symIdx.shl(32).or(globDatType));
+      rw.writeU64LE(0)
+    };
+    for ((gotTpSlotVaddr, symIdx, addend) in layout.tpOff64Relas) {
+      rw.writeU64LE(gotTpSlotVaddr);
+      rw.writeU64LE(symIdx.shl(32).or(tpOff64Type));
+      rw.writeU64LE(addend)
+    };
+    for ((gotTpSlotVaddr, defObjId, nm) in layout.globalTpOff64Specs) {
+      tlsOff = objExports
+        .maybeGet(context, SKStore.SID(defObjId))
+        .map(ef -> lookupElfExportTlsOff(ef, nm))
+        .default(0);
+      rw.writeU64LE(gotTpSlotVaddr);
+      rw.writeU64LE(tpOff64Type);
+      rw.writeU64LE(tlsOff)
+    };
+    for ((placeVaddr, symIdx, addend) in layout.dynDataRelas) {
+      rw.writeU64LE(placeVaddr);
+      rw.writeU64LE(symIdx.shl(32).or(abs64Type));
+      rw.writeU64LE(addend)
+    };
+    for ((placeVaddr, addend) in relRelas) {
+      rw.writeU64LE(placeVaddr);
+      rw.writeU64LE(relativeType);
+      rw.writeU64LE(addend)
+    };
+    relaDynBytes = rw.toArray();
+    if (relaDynBytes.size() > layout.relaDynSize) {
+      linkError(
+        `.rela.dyn overflow: wrote ${relaDynBytes.size()} bytes into ${
+          layout.relaDynSize
+        }-byte region`,
+      )
+    };
+    blitAt(layout.relaDynVaddr - baseAddr, relaDynBytes);
+
+    if (layout.hasJumpSlots) {
+      rpw = mutable BinWriter();
+      for ((pltStubVaddr, pltGotSlotVaddr, symIdx) in layout.jumpSlotSpecs) {
+        rpw.writeU64LE(pltGotSlotVaddr);
+        rpw.writeU64LE(symIdx.shl(32).or(jumpSlotType));
+        rpw.writeU64LE(0);
+        stub = buildPltStub(layout.machine, pltStubVaddr, pltGotSlotVaddr);
+        blitAt(pltStubVaddr - baseAddr, stub)
+      };
+      relaPltBytes = rpw.toArray();
+      if (relaPltBytes.size() > layout.relaPltSize) {
+        linkError(
+          `.rela.plt overflow: wrote ${relaPltBytes.size()} bytes into ${
+            layout.relaPltSize
+          }-byte region`,
+        )
+      };
+      blitAt(layout.relaPltVaddr - baseAddr, relaPltBytes)
+    };
+
+    dw = mutable BinWriter();
+    writeDyn = (tag: Int, val: Int) -> {
+      dw.writeU64LE(tag);
+      dw.writeU64LE(val)
+    };
+    for (nOff in layout.neededNameOffs) writeDyn(1, nOff); // DT_NEEDED
+    layout.sonameOff.each(snOff -> writeDyn(14, snOff)); // DT_SONAME
+    layout.runpathNameOff.each(rpOff -> writeDyn(29, rpOff)); // DT_RUNPATH
+    writeDyn(4, layout.hashVaddr); // DT_HASH
+    writeDyn(5, layout.dynstrVaddr); // DT_STRTAB
+    writeDyn(6, layout.dynsymVaddr); // DT_SYMTAB
+    writeDyn(7, layout.relaDynVaddr); // DT_RELA
+    writeDyn(8, relaDynBytes.size()); // DT_RELASZ
+    writeDyn(9, 24); // DT_RELAENT
+    writeDyn(10, layout.dynstrBytes.size()); // DT_STRSZ
+    writeDyn(11, 24); // DT_SYMENT
+    if (layout.hasJumpSlots) {
+      writeDyn(3, layout.pltGotVaddr); // DT_PLTGOT
+      writeDyn(2, layout.relaPltSize); // DT_PLTRELSZ
+      writeDyn(20, 7); // DT_PLTREL = DT_RELA
+      writeDyn(23, layout.relaPltVaddr) // DT_JMPREL
+    };
+    if (layout.initVaddr != 0) writeDyn(12, layout.initVaddr); // DT_INIT
+    if (layout.finiVaddr != 0) writeDyn(13, layout.finiVaddr); // DT_FINI
+    if (layout.preinitArrayEnd > layout.preinitArrayStart) {
+      writeDyn(32, layout.preinitArrayStart); // DT_PREINIT_ARRAY
+      writeDyn(33, layout.preinitArrayEnd - layout.preinitArrayStart) // DT_PREINIT_ARRAYSZ
+    };
+    if (layout.initArrayEnd > layout.initArrayStart) {
+      writeDyn(25, layout.initArrayStart); // DT_INIT_ARRAY
+      writeDyn(27, layout.initArrayEnd - layout.initArrayStart) // DT_INIT_ARRAYSZ
+    };
+    if (layout.finiArrayEnd > layout.finiArrayStart) {
+      writeDyn(26, layout.finiArrayStart); // DT_FINI_ARRAY
+      writeDyn(28, layout.finiArrayEnd - layout.finiArrayStart) // DT_FINI_ARRAYSZ
+    };
+    // DT_FLAGS: DF_BIND_NOW (0x8) | DF_STATIC_TLS (0x10 if -shared uses TLS IE, #13)
+    dtFlags = 8.or(if (layout.hasStaticTls) 0x10 else 0);
+    writeDyn(30, dtFlags);
+    flags1 = 1.or(if (config.pie && !config.shared) 0x08000000 else 0); // DF_1_NOW | DF_1_PIE
+    writeDyn(0x6FFFFFFB, flags1);
+    writeDyn(0, 0); // DT_NULL
+    dynBytes = dw.toArray();
+    if (dynBytes.size() > layout.dynamicSize) {
+      linkError(
+        `.dynamic overflow: wrote ${dynBytes.size()} bytes into ${
+          layout.dynamicSize
+        }-byte region`,
+      )
+    };
+    blitAt(
+      layout.rwFileOffset + (layout.dynamicVaddr - layout.rwStart),
+      dynBytes,
+    )
+  };
+
+  blitAt(
+    layout.rwFileOffset + (layout.gotAddrStart - layout.rwStart),
+    gotBytes,
+  );
+  if (layout.initVaddr != 0 && layout.initEnd > layout.initVaddr) {
+    fillElfNopRange(
+      img,
+      layout.machine,
+      layout.initVaddr - baseAddr,
+      layout.initEnd - baseAddr,
+    )
+  };
+  if (layout.finiVaddr != 0 && layout.finiEnd > layout.finiVaddr) {
+    fillElfNopRange(
+      img,
+      layout.machine,
+      layout.finiVaddr - baseAddr,
+      layout.finiEnd - baseAddr,
+    )
+  };
+  imgFrozen = img.chill();
+  templateDigest = sha256(imgFrozen);
+
+  ElfImageMetaFile(
+    layout.objectIds,
+    layout.machine,
+    baseAddr,
+    layout.rxEnd,
+    layout.rxFileSize,
+    layout.rwStart,
+    layout.rwFileOffset,
+    layout.rwFileSize,
+    layout.rwFileszEnd,
+    layout.rwMemSize,
+    layout.totalFileSize,
+    entryAddr,
+    layout.buildIdVaddr,
+    layout.rodataStart,
+    layout.rodataSize,
+    layout.hasEhFrame,
+    layout.firstEhFrameVaddr,
+    layout.ehFrameSize,
+    layout.ehHdrVaddr,
+    layout.ehHdrMaxSize,
+    layout.allGotStart,
+    layout.allGotSize,
+    layout.initArrayStart,
+    layout.initArrayEnd,
+    layout.finiArrayStart,
+    layout.finiArrayEnd,
+    layout.hasTls,
+    layout.tlsVaddr,
+    layout.tlsFilesz,
+    layout.tlsMemsz,
+    layout.tlsAlign,
+    layout.isDynamic,
+    layout.dynamicVaddr,
+    layout.dynamicSize,
+    layout.dynsymVaddr,
+    layout.dynsymSize,
+    layout.dynstrVaddr,
+    layout.dynstrBytes.size(),
+    imgFrozen,
+    templateDigest,
+    layout.initVaddr,
+    layout.initEnd,
+    layout.finiVaddr,
+    layout.finiEnd,
+  )
+}
+
+class ElfLinker(
+  inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  configDir: SKStore.EHandle<SKStore.SID, ElfLinkConfig>,
+  parsed: SKStore.EHandle<SKStore.SID, ElfObjectFile>,
+  parsedFeed: SKStore.FeedHandle<SKStore.SID, ElfObjectFile>,
+  archiveParsed: SKStore.EHandle<SKStore.SID, ElfObjectFile>,
+  archiveParsedFeed: SKStore.FeedHandle<SKStore.SID, ElfObjectFile>,
+  archiveSymIndex: SKStore.EHandle<SKStore.SID, ElfDefinedSymFile>,
+  layoutDir: SKStore.EHandle<SKStore.SID, ElfLayoutPlanFile>,
+  secLayouts: SKStore.EHandle<SKStore.SID, ElfSecLayoutFile>,
+  objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
+  relocated: SKStore.EHandle<SKStore.SID, ElfRelocatedObjectFile>,
+  relocatedFeed: SKStore.FeedHandle<SKStore.SID, ElfRelocatedObjectFile>,
+  ehFrameHdrDir: SKStore.EHandle<SKStore.SID, ElfEhFrameHdrFile>,
+  ehFrameHdrFeed: SKStore.FeedHandle<SKStore.SID, ElfEhFrameHdrFile>,
+  imageMetaDir: SKStore.EHandle<SKStore.SID, ElfImageMetaFile>,
+  imageMetaFeed: SKStore.FeedHandle<SKStore.SID, ElfImageMetaFile>,
+  diskSync: SKStore.EHandle<SKStore.SID, ElfDiskSyncFile>,
+) extends SKStore.File {
+  static fun openOrCreate(context: mutable SKStore.Context): ElfLinker {
+    context.getPersistent("FILIN_ELF_LINKER") match {
+    | Some(f) -> ElfLinker::type(f)
+    | None() ->
+      l = static::create(context);
+      context.setPersistent("FILIN_ELF_LINKER", l);
+      l
+    }
+  }
+
+  static fun create(context: mutable SKStore.Context): ElfLinker {
+    inputs = context.mkdir(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/filin_elf/inputs/"),
+      Array[],
+    );
+    archiveInputs = context.mkdir(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/filin_elf/archive_inputs/"),
+      Array[],
+    );
+    configDir = context.mkdir(
+      SKStore.SID::keyType,
+      ElfLinkConfig::type,
+      SKStore.DirName::create("/filin_elf/config/"),
+      Array[],
+    );
+    parsed = inputs.map(
+      SKStore.SID::keyType,
+      ElfObjectFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/parsed/"),
+      (_ctx, writer, key, values) ~> {
+        raw = values.first.bytes;
+        obj = parseElfObject(key.value, raw);
+        writer.set(key, ElfObjectFile(obj, raw))
+      },
+    );
+    parsedFeed = SKStore.FeedHandle::create(
+      context,
+      SKStore.DirName::create("/filin_elf/feeds/parsed/"),
+      parsed,
+      10,
+    );
+    archiveParsed = archiveInputs.map(
+      SKStore.SID::keyType,
+      ElfObjectFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/archive_parsed/"),
+      (_ctx, writer, key, values) ~> {
+        raw = values.first.bytes;
+        obj = parseElfObject(key.value, raw);
+        writer.set(key, ElfObjectFile(obj, raw))
+      },
+    );
+    archiveParsedFeed = SKStore.FeedHandle::create(
+      context,
+      SKStore.DirName::create("/filin_elf/feeds/archive_parsed/"),
+      archiveParsed,
+      10,
+    );
+    archiveSymIndex = archiveParsed.map(
+      SKStore.SID::keyType,
+      ElfDefinedSymFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/archive_sym_index/"),
+      (_ctx, writer, key, values) ~> {
+        obj = values.first.obj;
+        for ((si, sym) in obj.symbols.items()) {
+          if (!sym.isUndefined() && !sym.isLocal() && !sym.name.isEmpty()) {
+            writer.set(
+              SKStore.SID(sym.name),
+              ElfDefinedSymFile(key.value, si, sym.isWeak(), sym.isCommon()),
+            )
+          }
+        }
+      },
+    );
+    objSummaries = parsed.map(
+      SKStore.SID::keyType,
+      ElfObjSummaryFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/obj_summaries/"),
+      (ctx, writer, key, values) ~> {
+        cfgOpt = configDir.maybeGet(ctx, SKStore.SID("config"));
+        slack = cfgOpt.map(c -> c.slotSlack).default(256);
+        isDyn = cfgOpt
+          .map(c -> !c.neededLibs.isEmpty() || c.pie || c.shared)
+          .default(false);
+        writer.set(key, summarizeElfObject(values.first, slack, isDyn))
+      },
+    );
+    archiveSummaries = archiveParsed.map(
+      SKStore.SID::keyType,
+      ElfObjSummaryFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/archive_summaries/"),
+      (ctx, writer, key, values) ~> {
+        cfgOpt = configDir.maybeGet(ctx, SKStore.SID("config"));
+        slack = cfgOpt.map(c -> c.slotSlack).default(256);
+        isDyn = cfgOpt
+          .map(c -> !c.neededLibs.isEmpty() || c.pie || c.shared)
+          .default(false);
+        writer.set(key, summarizeElfObject(values.first, slack, isDyn))
+      },
+    );
+    layoutDir = configDir.map(
+      SKStore.SID::keyType,
+      ElfLayoutPlanFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/layout/"),
+      (ctx, writer, _key, values) ~> {
+        plan = computeElfLayoutPure(
+          ctx,
+          values.first,
+          objSummaries,
+          archiveSummaries,
+          archiveSymIndex,
+        );
+        writer.set(SKStore.SID("layout"), plan)
+      },
+    );
+    secLayouts = layoutDir.map(
+      SKStore.SID::keyType,
+      ElfSecLayoutFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/sec_layouts/"),
+      (_ctx, writer, _key, values) ~> {
+        for ((oid, sl) in values.first.secLayouts) {
+          writer.set(SKStore.SID(oid), sl)
+        }
+      },
+    );
+    asFileHandle = (dn: SKStore.DirName) ->
+      SKStore.EHandle(SKStore.SID::keyType, (f: SKStore.File) ~> f, dn);
+    objExports = SKStore.EHandle::multiMap(
+      SKStore.SID::keyType,
+      ElfObjExportsFile::type,
+      context,
+      Array[
+        (
+          asFileHandle(parsed.dirName),
+          (
+            (ctx, writer, key, values) ~> {
+              ef = ElfObjectFile::type(values.first);
+              secLayouts.maybeGet(ctx, key).each(sl ->
+                writer.set(key, computeElfObjExportsPure(ef.obj, sl))
+              )
+            },
+            None(),
+          ),
+        ),
+        (
+          asFileHandle(archiveParsed.dirName),
+          (
+            (ctx, writer, key, values) ~> {
+              ef = ElfObjectFile::type(values.first);
+              secLayouts.maybeGet(ctx, key).each(sl ->
+                writer.set(key, computeElfObjExportsPure(ef.obj, sl))
+              )
+            },
+            None(),
+          ),
+        ),
+        (
+          asFileHandle(layoutDir.dirName),
+          (
+            (_ctx, writer, _key, values) ~> {
+              plan = ElfLayoutPlanFile::type(values.first);
+              writer.set(SKStore.SID("__dyn__"), plan.dynExports)
+            },
+            None(),
+          ),
+        ),
+      ],
+      SKStore.DirName::create("/filin_elf/obj_exports/"),
+    );
+    relocated = SKStore.EHandle::multiMap(
+      SKStore.SID::keyType,
+      ElfRelocatedObjectFile::type,
+      context,
+      Array[
+        (
+          parsed,
+          (
+            (ctx, writer, key, values) ~> {
+              secLayouts.maybeGet(ctx, key).each(layout -> {
+                ef = values.first;
+                writer.set(
+                  key,
+                  relocateElfObjectReactive(
+                    ctx,
+                    ef.rawBytes,
+                    ef.obj,
+                    layout,
+                    objExports,
+                  ),
+                )
+              })
+            },
+            None(),
+          ),
+        ),
+        (
+          archiveParsed,
+          (
+            (ctx, writer, key, values) ~> {
+              secLayouts.maybeGet(ctx, key).each(layout -> {
+                ef = values.first;
+                writer.set(
+                  key,
+                  relocateElfObjectReactive(
+                    ctx,
+                    ef.rawBytes,
+                    ef.obj,
+                    layout,
+                    objExports,
+                  ),
+                )
+              })
+            },
+            None(),
+          ),
+        ),
+      ],
+      SKStore.DirName::create("/filin_elf/relocated/"),
+    );
+    relocatedFeed = SKStore.FeedHandle::create(
+      context,
+      SKStore.DirName::create("/filin_elf/feeds/relocated/"),
+      relocated,
+      10,
+    );
+    ehFrameDir = relocated.map(
+      SKStore.SID::keyType,
+      ElfEhFrameFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/eh_frames/"),
+      (_ctx, writer, key, values) ~> {
+        ehSecs = mutable Vector<(Int, Array<UInt8>)>[];
+        for (sec in values.first.sections) {
+          (_, _, vaddr, _, isNoBits, isEhFrame, rawBytes) = sec;
+          if (isEhFrame && !isNoBits && !rawBytes.isEmpty()) {
+            ehSecs.push((vaddr, rawBytes))
+          }
+        };
+        writer.set(key, ElfEhFrameFile(ehSecs.toArray()))
+      },
+    );
+    ehFrameHdrDir = layoutDir.map(
+      SKStore.SID::keyType,
+      ElfEhFrameHdrFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/eh_frame_hdr/"),
+      (ctx, writer, _key, values) ~> {
+        plan = values.first;
+        if (plan.hasEhFrame) {
+          hdr = buildEhFrameHdrFromDir(
+            ctx,
+            ehFrameDir,
+            plan.objectIds,
+            plan.baseAddr,
+            plan.rxEnd,
+            plan.firstEhFrameVaddr,
+            plan.ehHdrVaddr,
+          );
+          writer.set(SKStore.SID("eh_hdr"), hdr)
+        } else {
+          writer.set(SKStore.SID("eh_hdr"), ElfEhFrameHdrFile(Array[], 0))
+        }
+      },
+    );
+    ehFrameHdrFeed = SKStore.FeedHandle::create(
+      context,
+      SKStore.DirName::create("/filin_elf/feeds/eh_frame_hdr/"),
+      ehFrameHdrDir,
+      10,
+    );
+    ehHdrSizeDir = ehFrameHdrDir.map(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/eh_hdr_size/"),
+      (_ctx, writer, key, values) ~> {
+        writer.set(key, SKStore.IntFile(values.first.actualSize))
+      },
+    );
+    imageMetaDir = layoutDir.map(
+      SKStore.SID::keyType,
+      ElfImageMetaFile::type,
+      context,
+      SKStore.DirName::create("/filin_elf/image_meta/"),
+      (ctx, writer, _key, values) ~> {
+        cfg = configDir.get(ctx, SKStore.SID("config"));
+        meta = buildElfImageMetaPure(
+          ctx,
+          cfg,
+          values.first,
+          objExports,
+          ehHdrSizeDir,
+        );
+        writer.set(SKStore.SID("meta"), meta)
+      },
+    );
+    imageMetaFeed = SKStore.FeedHandle::create(
+      context,
+      SKStore.DirName::create("/filin_elf/feeds/image_meta/"),
+      imageMetaDir,
+      10,
+    );
+    diskSync = context.mkdir(
+      SKStore.SID::keyType,
+      ElfDiskSyncFile::type,
+      SKStore.DirName::create("/filin_elf/disk_sync/"),
+      Array[],
+    );
+    context.update();
+    ElfLinker(
+      inputs,
+      archiveInputs,
+      configDir,
+      parsed,
+      parsedFeed,
+      archiveParsed,
+      archiveParsedFeed,
+      archiveSymIndex,
+      layoutDir,
+      secLayouts,
+      objExports,
+      relocated,
+      relocatedFeed,
+      ehFrameHdrDir,
+      ehFrameHdrFeed,
+      imageMetaDir,
+      imageMetaFeed,
+      diskSync,
+    )
+  }
+
+  fun putObject(
+    context: mutable SKStore.Context,
+    id: String,
+    bytes: Array<UInt8>,
+  ): void {
+    this.inputs.writeArray(
+      context,
+      SKStore.SID(id),
+      Array[ObjectBytesFile(bytes)],
+    )
+  }
+
+  fun removeObject(context: mutable SKStore.Context, id: String): void {
+    this.inputs.writeArray(context, SKStore.SID(id), Array[])
+  }
+
+  fun removeArchiveMember(
+    context: mutable SKStore.Context,
+    memberId: String,
+    wholeArchive: Bool,
+  ): void {
+    if (wholeArchive) {
+      this.inputs.writeArray(context, SKStore.SID(memberId), Array[])
+    } else {
+      this.archiveInputs.writeArray(context, SKStore.SID(memberId), Array[])
+    }
+  }
+
+  fun putArchiveFileTracked(
+    context: mutable SKStore.Context,
+    archivePath: String,
+    wholeArchive: Bool = false,
+  ): Array<String> {
+    readThinArchiveMembers(archivePath) match {
+    | Some(thinMembers) ->
+      for (pair in thinMembers) {
+        (memberRel, arr) = pair;
+        if (isLlvmBitcode(arr)) {
+          throw FallbackRequestedError(
+            `LLVM bitcode member '${memberRel}' in thin archive '${archivePath}'`,
+          )
+        }
+      };
+      members = mutable Vector<String>[];
+      for ((idx, pair) in thinMembers.items()) {
+        (memberRel, arr) = pair;
+        if (isElf64Magic(arr)) {
+          memberId = `${archivePath}#${idx}(${memberRel})`;
+          members.push(memberId);
+          if (wholeArchive) {
+            this.putObject(context, memberId, arr)
+          } else {
+            this.archiveInputs.writeArray(
+              context,
+              SKStore.SID(memberId),
+              Array[ObjectBytesFile(arr)],
+            )
+          }
+        }
+      };
+      return members.toArray()
+    | None() -> void
+    };
+
+    rawMembers = readRegularArchiveMembers(archivePath);
+    for (pair in rawMembers) {
+      (memberName, arr) = pair;
+      if (isLlvmBitcode(arr)) {
+        throw FallbackRequestedError(
+          `LLVM bitcode member '${memberName}' in '${archivePath}'`,
+        )
+      }
+    };
+    members = mutable Vector<String>[];
+    for ((idx, pair) in rawMembers.items()) {
+      (memberName, arr) = pair;
+      if (isElf64Magic(arr)) {
+        memberId = `${archivePath}#${idx}(${memberName})`;
+        members.push(memberId);
+        if (wholeArchive) {
+          this.putObject(context, memberId, arr)
+        } else {
+          this.archiveInputs.writeArray(
+            context,
+            SKStore.SID(memberId),
+            Array[ObjectBytesFile(arr)],
+          )
+        }
+      }
+    };
+    members.toArray()
+  }
+
+  fun putArchiveFile(
+    context: mutable SKStore.Context,
+    archivePath: String,
+    wholeArchive: Bool = false,
+  ): void {
+    _ = this.putArchiveFileTracked(context, archivePath, wholeArchive)
+  }
+
+  fun clearDiskSync(ctx: mutable SKStore.Context): void {
+    this.diskSync.writeArray(ctx, SKStore.SID("disk"), Array[])
+  }
+
+  fun lastLinkWasIncremental(context: mutable SKStore.Context): Bool {
+    this.diskSync.maybeGet(context, SKStore.SID("disk"))
+      .map(c -> c.wasIncremental)
+      .default(false)
+  }
+
+  // Deterministic SHA-256 GNU build-id over template + all relocated section digests + tail digest (#37, P2-4).
+  private fun computeNoteBuildId(
+    context: mutable SKStore.Context,
+    meta: ElfImageMetaFile,
+    tailDigest: Array<UInt8>,
+  ): Array<UInt8> {
+    w = mutable BinWriter();
+    w.writeBytes(meta.templateDigest);
+    for (id in meta.objectIds) {
+      ro = this.relocated.get(context, SKStore.SID(id));
+      w.writeBytes(ro.contentDigest)
+    };
+    if (meta.hasEhFrame) {
+      ehHdr = this.ehFrameHdrDir.get(context, SKStore.SID("eh_hdr"));
+      w.writeBytes(sha256(ehHdr.bytes))
+    };
+    w.writeBytes(tailDigest);
+    buildNoteBuildIdFromDigest(sha256(w.toArray()))
+  }
+
+  private fun buildTailForImage(
+    context: mutable SKStore.Context,
+    layout: ElfLayoutPlanFile,
+    meta: ElfImageMetaFile,
+  ): (Array<UInt8>, Int, Int, Int) {
+    objects = mutable Vector<ElfObject>[];
+    rawById = mutable UnorderedMap<String, Array<UInt8>>[];
+    liveSecs = mutable UnorderedSet<(String, Int)>[];
+    discardedSecs = mutable UnorderedSet<(String, Int)>[];
+    secVaddrMap = mutable UnorderedMap<(String, Int), Int>[];
+    secTlsOffMap = mutable UnorderedMap<(String, Int), Int>[];
+    globalVaddrByName = mutable UnorderedMap<String, Int>[];
+    globalTlsOffByName = mutable UnorderedMap<String, Int>[];
+    for (id in meta.objectIds) {
+      efOpt = this.parsed.maybeGet(context, SKStore.SID(id)) match {
+      | Some(v) -> Some(v)
+      | None() -> this.archiveParsed.maybeGet(context, SKStore.SID(id))
+      };
+      efOpt.each(ef -> {
+        objects.push(ef.obj);
+        rawById.set(id, ef.rawBytes)
+      });
+      this.secLayouts.maybeGet(context, SKStore.SID(id)).each(sl -> {
+        for ((si, live) in sl.liveSecMask.items()) {
+          if (live) {
+            liveSecs.insert((id, si));
+            secVaddrMap.set((id, si), sl.secVaddrs[si]);
+            secTlsOffMap.set((id, si), sl.secTlsOffs[si])
+          }
+        };
+        for ((si, disc) in sl.discardedSecMask.items()) {
+          if (disc) discardedSecs.insert((id, si))
+        }
+      })
+    };
+    // Populate globalVaddrByName / globalTlsOffByName strictly from
+    // `layout.globalWinners` in a single O(N) pass so a later weak/losing
+    // object cannot overwrite a strong winner's address in `.symtab` or
+    // `.debug_*` relocations (P3, P2-3).
+    globalDef = mutable UnorderedMap<String, ElfDefinedSymFile>[];
+    for ((nm, oid, si, isW, isCom, mergedSz) in layout.globalWinners) {
+      globalDef.set(nm, ElfDefinedSymFile(oid, si, isW, isCom, mergedSz))
+    };
+    for (id in meta.objectIds) {
+      this.objExports.maybeGet(context, SKStore.SID(id)).each(exp -> {
+        for ((i, nm) in exp.names.items()) {
+          if (exp.flags[i].and(kExpDefined) != 0) {
+            globalDef.maybeGet(nm) match {
+            | Some(def) if (def.objId == id) ->
+              globalVaddrByName.set(nm, exp.vaddrs[i]);
+              if (exp.flags[i].and(kExpTls) != 0) {
+                globalTlsOffByName.set(nm, exp.tlsOffs[i])
+              }
+            | _ -> void
+            }
+          }
+        }
+      })
+    };
+    this.objExports.maybeGet(context, SKStore.SID("__dyn__")).each(exp -> {
+      for ((i, nm) in exp.names.items()) {
+        if (
+          exp.flags[i].and(kExpDefined) != 0 &&
+          !globalVaddrByName.containsKey(nm)
+        ) {
+          globalVaddrByName.set(nm, exp.vaddrs[i])
+        }
+      }
+    });
+
+    buildElfTailData(
+      meta.totalFileSize,
+      meta.machine,
+      objects.toArray(),
+      rawById,
+      liveSecs,
+      discardedSecs,
+      secVaddrMap,
+      secTlsOffMap,
+      globalDef,
+      globalVaddrByName,
+      globalTlsOffByName,
+      meta,
+    )
+  }
+
+  private fun assembleFullImage(
+    context: mutable SKStore.Context,
+    layout: ElfLayoutPlanFile,
+    meta: ElfImageMetaFile,
+  ): Array<UInt8> {
+    img = Array::mcreateFromItems(meta.templateBytes);
+    blitAt = (off: Int, data: readonly Array<UInt8>) -> {
+      for ((i, b) in data.items()) img![off + i] = b
+    };
+
+    for (id in meta.objectIds) {
+      ro = this.relocated.get(context, SKStore.SID(id));
+      for (sec in ro.sections) {
+        (_, fileOff, _, _, isNoBits, _, rawBytes) = sec;
+        if (isNoBits || rawBytes.isEmpty()) continue;
+        blitAt(fileOff, rawBytes)
+      }
+    };
+    if (meta.hasEhFrame) {
+      ehHdr = this.ehFrameHdrDir.get(context, SKStore.SID("eh_hdr"));
+      if (ehHdr.actualSize > meta.ehHdrMaxSize) {
+        linkError(
+          `.eh_frame_hdr overflow (${ehHdr.actualSize} > ${meta.ehHdrMaxSize})`,
+        )
+      };
+      blitAt(meta.ehHdrVaddr - meta.baseAddr, ehHdr.bytes)
+    };
+    (tailBytes, shoff, shnumField, shstrndxField) = this.buildTailForImage(
+      context,
+      layout,
+      meta,
+    );
+    bid = this.computeNoteBuildId(context, meta, sha256(tailBytes));
+    blitAt(meta.buildIdVaddr - meta.baseAddr, bid);
+    patchElfShdrHeader(img, shoff, shnumField, shstrndxField);
+
+    out = Array::mfill(img.size() + tailBytes.size(), UInt8::truncate(0));
+    for ((i, b) in img.items()) out![i] = b;
+    off = img.size();
+    for ((i, b) in tailBytes.items()) out![off + i] = b;
+    out.chill()
+  }
+
+  // Link into an in-memory ELF64 executable / shared library directly from the SKStore DAG.
+  fun link(
+    context: mutable SKStore.Context,
+    config: ElfLinkConfig = ElfLinkConfig{},
+  ): Array<UInt8> {
+    this.configDir.writeArray(context, SKStore.SID("config"), Array[config]);
+    SKStore.withRegion(context, (_, ctx) ~> ctx.update());
+    layout = this.layoutDir.get(context, SKStore.SID("layout"));
+    meta = this.imageMetaDir.get(context, SKStore.SID("meta"));
+    this.assembleFullImage(context, layout, meta)
+  }
+
+  // Pure SKStore-driven disk sink: when SKStore cuts off `imageMetaDir` (and
+  // not `-shared`, and file stat + fingerprint match, and `.eh_frame_hdr` fits),
+  // patch ONLY dirty sections from `relocatedFeed` + updated tail/build-id with
+  // checked I/O; otherwise write a full image atomically via temp sibling + rename!
+  fun linkToFile(
+    context: mutable SKStore.Context,
+    outPath: String,
+    config: ElfLinkConfig = ElfLinkConfig{},
+  ): void {
+    this.configDir.writeArray(context, SKStore.SID("config"), Array[config]);
+    SKStore.withRegion(context, (_, ctx) ~> ctx.update());
+
+    layout = this.layoutDir.get(context, SKStore.SID("layout"));
+    meta = this.imageMetaDir.get(context, SKStore.SID("meta"));
+    canonOut = canonicalizeOutPath(outPath);
+    prevSync = this.diskSync.maybeGet(context, SKStore.SID("disk"));
+
+    // Never mutate `-shared` `.so` files in-place via pwrite (#1)!
+    canPatchInPlace = if (config.shared) {
+      false
+    } else {
+      prevSync match {
+      | Some(st) if (st.canonPath == canonOut && FileSystem.exists(outPath)) ->
+        statMatches = FileSystem.stat(outPath) match {
+        | Some(fs) ->
+          fs.kind() == FKRegular() &&
+            fs.size == st.fileSize &&
+            fs.mtime == st.mtime &&
+            fs.ctime == st.ctime
+        | None() -> false
+        };
+        if (!statMatches) {
+          false
+        } else {
+          fpMatches = computeDiskFileFingerprint(outPath) match {
+          | Some(fp) -> fp == st.fingerprint
+          | None() -> false
+          };
+          if (!fpMatches) {
+            false
+          } else {
+            this.imageMetaFeed.changesAfter(context, st.lastDiskTick) match {
+            | SKStore.FeedDelta(mks, _) -> mks.isEmpty()
+            | SKStore.FeedReset _ -> false
+            }
+          }
+        }
+      | _ -> false
+      }
+    };
+
+    if (canPatchInPlace) {
+      st = prevSync.fromSome();
+      this.relocatedFeed.changesAfter(context, st.lastDiskTick) match {
+      | SKStore.FeedDelta(rks, _) ->
+        relocChanged = rks.collect(Array);
+        ehChanged = this.ehFrameHdrFeed.changesAfter(
+          context,
+          st.lastDiskTick,
+        ) match {
+        | SKStore.FeedDelta(eks, _) -> !eks.isEmpty()
+        | SKStore.FeedReset _ -> true
+        };
+        activeObjSet = mutable UnorderedSet<String>[];
+        for (oid in meta.objectIds) activeObjSet.insert(oid);
+        parsedChanged = this.parsedFeed.changesAfter(
+          context,
+          st.lastDiskTick,
+        ) match {
+        | SKStore.FeedDelta(pks, _) ->
+          hit = false;
+          for (k in pks) {
+            if (activeObjSet.contains(k.value)) !hit = true
+          };
+          hit
+        | SKStore.FeedReset _ -> true
+        };
+        archiveParsedChanged = this.archiveParsedFeed.changesAfter(
+          context,
+          st.lastDiskTick,
+        ) match {
+        | SKStore.FeedDelta(aks, _) ->
+          hit = false;
+          for (k in aks) {
+            if (activeObjSet.contains(k.value)) !hit = true
+          };
+          hit
+        | SKStore.FeedReset _ -> true
+        };
+        ehFits = if (ehChanged && meta.hasEhFrame) {
+          ehHdr = this.ehFrameHdrDir.get(context, SKStore.SID("eh_hdr"));
+          ehHdr.actualSize <= meta.ehHdrMaxSize
+        } else {
+          true
+        };
+        if (ehFits) {
+          anyChanged =
+            !relocChanged.isEmpty() ||
+            ehChanged ||
+            parsedChanged ||
+            archiveParsedChanged;
+          if (!anyChanged) {
+            recordDiskSyncState(
+              context,
+              this.diskSync,
+              outPath,
+              canonOut,
+              true,
+            );
+            context.update();
+            return void
+          };
+          (
+            tailBytes,
+            shoff,
+            shnumField,
+            shstrndxField,
+          ) = this.buildTailForImage(context, layout, meta);
+          bid = this.computeNoteBuildId(context, meta, sha256(tailBytes));
+          openFileOpt: ?mutable IO.File = None();
+          try {
+            !openFileOpt = Some(
+              IO.File::open(
+                outPath,
+                IO.OpenOptions{read => true, write => true},
+              ),
+            )
+          } catch {
+          | _ -> !openFileOpt = None()
+          };
+          openFileOpt match {
+          | None() ->
+            void // e.g. ETXTBSY on running executable -> fall back to atomic full rewrite
+          | Some(file) ->
+            try {
+              for (key in relocChanged) {
+                this.relocated.maybeGet(context, key).each(ro -> {
+                  for (sec in ro.sections) {
+                    (
+                      _,
+                      fileOff,
+                      secVaddr,
+                      slotSize,
+                      isNoBits,
+                      _,
+                      rawBytes,
+                    ) = sec;
+                    if (isNoBits) continue;
+                    if (!rawBytes.isEmpty()) {
+                      checkedSeek(file, fileOff, outPath);
+                      elfCheckedWriteAll(file, rawBytes, outPath)
+                    };
+                    rem = slotSize - rawBytes.size();
+                    if (rem > 0) {
+                      inInitOrFini =
+                        (meta.initVaddr != 0 &&
+                          secVaddr >= meta.initVaddr &&
+                          secVaddr < meta.initEnd) ||
+                        (meta.finiVaddr != 0 &&
+                          secVaddr >= meta.finiVaddr &&
+                          secVaddr < meta.finiEnd);
+                      pad = if (inInitOrFini) {
+                        m = Array::mfill(rem, UInt8::truncate(0));
+                        fillElfNopRange(m, meta.machine, 0, rem);
+                        m.chill()
+                      } else {
+                        Array::fill(rem, UInt8::truncate(0))
+                      };
+                      checkedSeek(file, fileOff + rawBytes.size(), outPath);
+                      elfCheckedWriteAll(file, pad, outPath)
+                    }
+                  }
+                })
+              };
+              if (ehChanged && meta.hasEhFrame) {
+                ehHdr = this.ehFrameHdrDir.get(context, SKStore.SID("eh_hdr"));
+                checkedSeek(file, meta.ehHdrVaddr - meta.baseAddr, outPath);
+                elfCheckedWriteAll(file, ehHdr.bytes, outPath);
+                ehRem = meta.ehHdrMaxSize - ehHdr.bytes.size();
+                if (ehRem > 0) {
+                  zeros = Array::fill(ehRem, UInt8::truncate(0));
+                  elfCheckedWriteAll(file, zeros, outPath)
+                }
+              };
+              checkedSeek(file, meta.buildIdVaddr - meta.baseAddr, outPath);
+              elfCheckedWriteAll(file, bid, outPath);
+              checkedSeek(file, meta.totalFileSize, outPath);
+              elfCheckedWriteAll(file, tailBytes, outPath);
+              newEnd = meta.totalFileSize + tailBytes.size();
+              if (newEnd < st.fileSize) {
+                if (rawFtruncate(file.fileno, newEnd) != 0) {
+                  padZeros = Array::fill(
+                    st.fileSize - newEnd,
+                    UInt8::truncate(0),
+                  );
+                  elfCheckedWriteAll(file, padZeros, outPath)
+                }
+              };
+              shoffBuf = Array::mfill(8, UInt8::truncate(0));
+              patchU64LE(shoffBuf, 0, shoff);
+              checkedSeek(file, 40, outPath);
+              elfCheckedWriteAll(file, shoffBuf, outPath);
+              shMetaBuf = Array::mfill(6, UInt8::truncate(0));
+              shMetaBuf![0] = UInt8::truncate(64);
+              shMetaBuf![1] = UInt8::truncate(0);
+              shMetaBuf![2] = UInt8::truncate(shnumField.and(0xFF));
+              shMetaBuf![3] = UInt8::truncate(shnumField.ushr(8).and(0xFF));
+              shMetaBuf![4] = UInt8::truncate(shstrndxField.and(0xFF));
+              shMetaBuf![5] = UInt8::truncate(shstrndxField.ushr(8).and(0xFF));
+              checkedSeek(file, 58, outPath);
+              elfCheckedWriteAll(file, shMetaBuf, outPath);
+              file.close()
+            } catch {
+            | exn ->
+              file.close();
+              throw exn
+            };
+            recordDiskSyncState(
+              context,
+              this.diskSync,
+              outPath,
+              canonOut,
+              true,
+            );
+            context.update();
+            return void
+          }
+        }
+      | SKStore.FeedReset _ -> void
+      }
+    };
+
+    bytes = this.assembleFullImage(context, layout, meta);
+    elfWriteFileBytesAtomic(outPath, bytes);
+    recordDiskSyncState(context, this.diskSync, outPath, canonOut, false);
+    context.update()
+  }
+}
+
+@debug
+@no_inline
+private fun canonicalizeOutPath(outPath: String): String {
+  FileSystem.realpath(outPath) match {
+  | Some(p) -> p
+  | None() ->
+    dir = Path.dirname(outPath);
+    base = Path.basename(outPath);
+    canonDir = FileSystem.realpath(dir).default(Path.normalize(dir));
+    Path.join(canonDir, base)
+  }
+}
+
+private fun elfCheckedWriteAll(
+  file: mutable IO.File,
+  data: readonly Array<UInt8>,
+  path: String,
+): void {
+  checkedWriteAll(file, data.bytes(), path)
+}
+
+private fun elfCheckedReadExact(
+  file: mutable IO.File,
+  n: Int,
+  path: String,
+): Array<UInt8> {
+  buf = Array::mfill(n, UInt8::truncate(0));
+  done = 0;
+  while (done < n) {
+    file.read(buf.mbytes().mslice(done)) match {
+    | Success(0) ->
+      linkError(`unexpected EOF reading '${path}' (${done}/${n} bytes)`)
+    | Success(k) -> !done = done + k
+    | Failure(err) -> linkError(`failed reading '${path}': ${err}`)
+    }
+  };
+  buf.chill()
+}
+
+@debug
+@no_inline
+private fun computeDiskFileFingerprint(path: String): ?Array<UInt8> {
+  st = FileSystem.stat(path) match {
+  | Some(s) if (s.kind() == FKRegular()) -> s
+  | _ -> return None()
+  };
+  fileOpt: ?mutable IO.File = None();
+  try {
+    file = IO.File::open(path, IO.OpenOptions{read => true});
+    !fileOpt = Some(file);
+    w = mutable BinWriter();
+    w.writeU64LE(st.size);
+    if (st.size <= 8192) {
+      if (st.size > 0) w.writeBytes(elfCheckedReadExact(file, st.size, path))
+    } else {
+      w.writeBytes(elfCheckedReadExact(file, 4096, path));
+      checkedSeek(file, st.size - 4096, path);
+      w.writeBytes(elfCheckedReadExact(file, 4096, path))
+    };
+    file.close();
+    !fileOpt = None();
+    Some(sha256(w.toArray()))
+  } catch {
+  | _ ->
+    fileOpt.each(f -> f.close());
+    None()
+  }
+}
+
+@debug
+@no_inline
+private fun elfWriteFileBytesAtomic(
+  outPath: String,
+  bytes: Array<UInt8>,
+): void {
+  if (FileSystem.isDirectory(outPath)) {
+    linkError(`cannot write output file '${outPath}': path is a directory`)
+  };
+  // For non-regular targets like `/dev/null`, write directly.
+  isNonRegular = FileSystem.stat(outPath) match {
+  | Some(st) -> st.kind() != FKRegular()
+  | None() -> false
+  };
+  if (isNonRegular) {
+    writeFileBytes(outPath, bytes);
+    return void
+  };
+  mode = FileSystem.stat(outPath) match {
+  | Some(st) -> st.permissions()
+  | None() -> 0o777
+  };
+  tmpPath = `${outPath}.filin.tmp.${Ksuid::create()}`;
+  file = IO.File::open(
+    tmpPath,
+    IO.OpenOptions{write => true, create => true, create_new => true, mode},
+  );
+  try {
+    elfCheckedWriteAll(file, bytes, tmpPath);
+    _ = rawFsync(file.fileno);
+    file.close()
+  } catch {
+  | exn ->
+    file.close();
+    _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
+    throw exn
+  };
+  System.subprocess(Array["mv", "-f", "--", tmpPath, outPath]) match {
+  | Success(cp) if (cp.success()) -> void
+  | Success(cp) ->
+    _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
+    linkError(
+      `atomic rename '${tmpPath}' -> '${outPath}' failed (exit=${cp.exitcode()}): ${
+        cp.stderr
+      }`,
+    )
+  | Failure(err) ->
+    _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
+    linkError(`atomic rename '${tmpPath}' -> '${outPath}' failed: ${err}`)
+  }
+}
+
+@debug
+@no_inline
+private fun recordDiskSyncState(
+  context: mutable SKStore.Context,
+  diskSync: SKStore.EHandle<SKStore.SID, ElfDiskSyncFile>,
+  outPath: String,
+  canonOut: String,
+  wasIncremental: Bool,
+): void {
+  (sz, mt, ct) = freshStat(outPath) match {
+  | Some(s) -> (s.size, s.mtime, s.ctime)
+  | None() -> (-1, -1, -1)
+  };
+  fp = computeDiskFileFingerprint(outPath).default(Array[]);
+  diskSync.writeArray(
+    context,
+    SKStore.SID("disk"),
+    Array[
+      ElfDiskSyncFile(
+        canonOut,
+        sz,
+        mt,
+        ct,
+        fp,
+        context.getTick(),
+        wasIncremental,
+      ),
+    ],
+  )
+}
+
+private fun patchElfShdrHeader(
+  img: mutable Array<UInt8>,
+  shoff: Int,
+  shnumField: Int,
+  shstrndxField: Int,
+): void {
+  patchU64LE(img, 40, shoff);
+  img![58] = UInt8::truncate(64);
+  img![59] = UInt8::truncate(0);
+  img![60] = UInt8::truncate(shnumField.and(0xFF));
+  img![61] = UInt8::truncate(shnumField.ushr(8).and(0xFF));
+  img![62] = UInt8::truncate(shstrndxField.and(0xFF));
+  img![63] = UInt8::truncate(shstrndxField.ushr(8).and(0xFF))
+}
+
+private fun buildElfTailData(
+  tailBase: Int,
+  machine: Int,
+  objects: Array<ElfObject>,
+  rawById: readonly UnorderedMap<String, Array<UInt8>>,
+  liveSecs: readonly UnorderedSet<(String, Int)>,
+  discardedSecs: readonly UnorderedSet<(String, Int)>,
+  secVaddrMap: readonly UnorderedMap<(String, Int), Int>,
+  secTlsOffMap: readonly UnorderedMap<(String, Int), Int>,
+  globalDef: readonly UnorderedMap<String, ElfDefinedSymFile>,
+  globalVaddrByName: readonly UnorderedMap<String, Int>,
+  globalTlsOffByName: readonly UnorderedMap<String, Int>,
+  meta: ElfImageMetaFile,
+): (Array<UInt8>, Int, Int, Int) {
+  baseAddr = meta.baseAddr;
+  rxFileSize = meta.rxFileSize;
+  rwStart = meta.rwStart;
+  rwFileOffset = meta.rwFileOffset;
+  rwFileSize = meta.rwFileSize;
+  rwFileszEnd = meta.rwFileszEnd;
+  rwMemSize = meta.rwMemSize;
+
+  liveObjs = mutable UnorderedSet<String>[];
+  for ((oid, _) in liveSecs) liveObjs.insert(oid);
+
+  // 1. Collect and assign per-object offsets for all uncompressed `.debug_*` sections
+  //    from live objects (skip `SHF_COMPRESSED` cleanly, #30).
+  debugOrder = mutable Vector<String>[];
+  debugSizes = mutable UnorderedMap<String, Int>[];
+  debugParts = mutable UnorderedMap<
+    String,
+    mutable Vector<(ElfObject, ElfSection, Int)>,
+  >[];
+  debugSecOff = mutable UnorderedMap<(String, Int), Int>[];
+
+  for (obj in objects) {
+    if (!liveObjs.contains(obj.id)) continue;
+    for (sec in obj.sections) {
+      if (
+        sec.name.startsWith(".debug_") &&
+        sec.size > 0 &&
+        sec.fileOffset > 0 &&
+        !sec.isCompressed() &&
+        !discardedSecs.contains((obj.id, sec.index))
+      ) {
+        if (!debugSizes.containsKey(sec.name)) {
+          debugOrder.push(sec.name);
+          debugSizes.set(sec.name, 0);
+          debugParts.set(sec.name, mutable Vector[])
+        };
+        curOff = debugSizes[sec.name];
+        debugSecOff.set((obj.id, sec.index), curOff);
+        debugParts[sec.name].push((obj, sec, curOff));
+        debugSizes.set(sec.name, curOff + sec.size)
+      }
+    }
+  };
+
+  // Relocate each merged `.debug_*` section with fragment bounds, DTPOFF*, and tombstones (#30).
+  mergedDebug = mutable Vector<(String, Array<UInt8>)>[];
+  for (dname in debugOrder) {
+    totSz = debugSizes[dname];
+    buf = Array::mfill(totSz, UInt8::truncate(0));
+    tombstone = if (dname == ".debug_loc" || dname == ".debug_ranges") {
+      -2
+    } else {
+      -1
+    };
+    for ((obj, sec, partOff) in debugParts[dname]) {
+      rb = rawById[obj.id];
+      fBase = sec.fileOffset;
+      for (i in Range(0, sec.size)) buf![partOff + i] = rb[fBase + i];
+      nRel = sec.relaCount();
+      if (nRel == 0) continue;
+      rBase = sec.relaOffset;
+      for (k in Range(0, nRel)) {
+        pos = rBase + k * 24;
+        rOffset = readBufU64LE(rb, pos);
+        rInfo = readBufU64LE(rb, pos + 8);
+        rAddend = readBufU64LE(rb, pos + 16);
+        rType = rInfo.and(0xFFFFFFFF);
+        if (rType == 0) continue; // R_*_NONE
+        rSym = rInfo.ushr(32);
+        if (rSym < 0 || rSym >= obj.symbols.size()) continue;
+        sym = obj.symbols[rSym];
+
+        isDtpoff =
+          (machine == kEM_X86_64 &&
+            (rType == kR_X86_64_DTPOFF32 || rType == kR_X86_64_DTPOFF64)) ||
+          (machine == kEM_AARCH64 &&
+            (rType == kR_AARCH64_TLS_DTPREL64 ||
+              rType == kR_AARCH64_TLS_DTPREL32));
+
+        (isDead, symVal) = if (isDtpoff) {
+          if (!sym.isLocal() && !sym.name.isEmpty()) {
+            globalTlsOffByName.maybeGet(sym.name) match {
+            | Some(to) -> (false, to)
+            | None() -> (true, 0)
+            }
+          } else {
+            secTlsOffMap.maybeGet((obj.id, sym.shndx)) match {
+            | Some(to) -> (false, to + sym.value)
+            | None() -> (true, 0)
+            }
+          }
+        } else if (!sym.isLocal() && !sym.name.isEmpty()) {
+          globalVaddrByName.maybeGet(sym.name) match {
+          | Some(va) -> (false, va)
+          | None() -> (true, 0)
+          }
+        } else if (sym.isUndefined()) {
+          (true, 0)
+        } else if (sym.shndx == kSHN_ABS) {
+          (false, sym.value)
+        } else if (sym.isCommon()) {
+          globalVaddrByName.maybeGet(sym.name) match {
+          | Some(va) -> (false, va)
+          | None() -> (true, 0)
+          }
+        } else {
+          debugSecOff.maybeGet((obj.id, sym.shndx)) match {
+          | Some(doff) -> (false, doff + sym.value)
+          | None() ->
+            secVaddrMap.maybeGet((obj.id, sym.shndx)) match {
+            | Some(va) -> (false, va + sym.value)
+            | None() -> (true, 0)
+            }
+          }
+        };
+
+        patchPos = partOff + rOffset;
+        if (
+          (machine == kEM_X86_64 &&
+            (rType == kR_X86_64_64 || rType == kR_X86_64_DTPOFF64)) ||
+          (machine == kEM_AARCH64 &&
+            (rType == kR_AARCH64_ABS64 || rType == kR_AARCH64_TLS_DTPREL64))
+        ) {
+          if (
+            rOffset >= 0 &&
+            rOffset + 8 <= sec.size &&
+            patchPos + 8 <= totSz
+          ) {
+            val = if (isDead && !isDtpoff) tombstone else symVal + rAddend;
+            patchU64LE(buf, patchPos, val)
+          }
+        } else if (
+          (machine == kEM_X86_64 &&
+            (rType == kR_X86_64_32 ||
+              rType == kR_X86_64_32S ||
+              rType == kR_X86_64_DTPOFF32)) ||
+          (machine == kEM_AARCH64 &&
+            (rType == kR_AARCH64_ABS32 || rType == kR_AARCH64_TLS_DTPREL32))
+        ) {
+          if (
+            rOffset >= 0 &&
+            rOffset + 4 <= sec.size &&
+            patchPos + 4 <= totSz
+          ) {
+            val = if (isDead && !isDtpoff) tombstone else symVal + rAddend;
+            patchU32LE(buf, patchPos, val)
+          }
+        } else if (
+          (machine == kEM_X86_64 && rType == kR_X86_64_PC32) ||
+          (machine == kEM_AARCH64 && rType == kR_AARCH64_PREL32)
+        ) {
+          if (
+            rOffset >= 0 &&
+            rOffset + 4 <= sec.size &&
+            patchPos + 4 <= totSz
+          ) {
+            val = if (isDead) tombstone else symVal + rAddend - patchPos;
+            patchU32LE(buf, patchPos, val)
+          }
+        }
+      }
+    };
+    mergedDebug.push((dname, buf.chill()))
+  };
+
+  // 2. Build section headers list ahead of `.symtab` so TLS/output section indices are exact (#38.4).
+  tail = mutable BinWriter();
+  curFileOff = () -> tailBase + tail.size();
+  padTail = (align: Int) -> {
+    rem = curFileOff() % align;
+    if (rem != 0) {
+      for (_ in Range(0, align - rem)) tail.writeU8(0)
+    }
+  };
+
+  shstrW = mutable BinWriter();
+  shstrW.writeU8(0);
+  addShStr = (s: String) -> {
+    off = shstrW.size();
+    for (b in s.utf8()) shstrW.writeU8(b.toInt());
+    shstrW.writeU8(0);
+    off
+  };
+
+  // Shdr tuple: (nameOff, type, flags, addr, off, size, link, info, align, entsize)
+  shdrs = mutable Vector<(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)>[];
+  shdrs.push((0, 0, 0, 0, 0, 0, 0, 0, 0, 0)); // [0] SHT_NULL
+  shdrs.push((addShStr(".text"), 1, 6, baseAddr, 0, rxFileSize, 0, 0, 16, 0)); // [1]
+  shdrs.push(
+    (addShStr(".data"), 1, 3, rwStart, rwFileOffset, rwFileSize, 0, 0, 16, 0),
+  ); // [2]
+  bssSize = max(0, rwMemSize - rwFileSize);
+  shdrs.push(
+    (
+      addShStr(".bss"),
+      8,
+      3,
+      rwFileszEnd,
+      rwFileOffset + rwFileSize,
+      bssSize,
+      0,
+      0,
+      16,
+      0,
+    ),
+  ); // [3]
+
+  if (meta.rodataSize > 0) {
+    shdrs.push(
+      (
+        addShStr(".rodata"),
+        1,
+        kSHF_ALLOC,
+        meta.rodataStart,
+        meta.rodataStart - baseAddr,
+        meta.rodataSize,
+        0,
+        0,
+        16,
+        0,
+      ),
+    )
+  };
+  if (meta.hasEhFrame && meta.ehFrameSize > 0) {
+    shdrs.push(
+      (
+        addShStr(".eh_frame"),
+        1,
+        kSHF_ALLOC,
+        meta.firstEhFrameVaddr,
+        meta.firstEhFrameVaddr - baseAddr,
+        meta.ehFrameSize,
+        0,
+        0,
+        8,
+        0,
+      ),
+    )
+  };
+  if (meta.allGotSize > 0) {
+    shdrs.push(
+      (
+        addShStr(".got"),
+        1,
+        kSHF_ALLOC.or(kSHF_WRITE),
+        meta.allGotStart,
+        rwFileOffset + (meta.allGotStart - rwStart),
+        meta.allGotSize,
+        0,
+        0,
+        8,
+        8,
+      ),
+    )
+  };
+  if (meta.initArrayEnd > meta.initArrayStart) {
+    shdrs.push(
+      (
+        addShStr(".init_array"),
+        kSHT_INIT_ARRAY,
+        kSHF_ALLOC.or(kSHF_WRITE),
+        meta.initArrayStart,
+        rwFileOffset + (meta.initArrayStart - rwStart),
+        meta.initArrayEnd - meta.initArrayStart,
+        0,
+        0,
+        8,
+        8,
+      ),
+    )
+  };
+  if (meta.finiArrayEnd > meta.finiArrayStart) {
+    shdrs.push(
+      (
+        addShStr(".fini_array"),
+        kSHT_FINI_ARRAY,
+        kSHF_ALLOC.or(kSHF_WRITE),
+        meta.finiArrayStart,
+        rwFileOffset + (meta.finiArrayStart - rwStart),
+        meta.finiArrayEnd - meta.finiArrayStart,
+        0,
+        0,
+        8,
+        8,
+      ),
+    )
+  };
+  tdataShndx = 2;
+  tbssShndx = 3;
+  if (meta.hasTls) {
+    if (meta.tlsFilesz > 0) {
+      !tdataShndx = shdrs.size();
+      shdrs.push(
+        (
+          addShStr(".tdata"),
+          1,
+          kSHF_ALLOC.or(kSHF_WRITE).or(kSHF_TLS),
+          meta.tlsVaddr,
+          rwFileOffset + (meta.tlsVaddr - rwStart),
+          meta.tlsFilesz,
+          0,
+          0,
+          meta.tlsAlign,
+          0,
+        ),
+      )
+    };
+    if (meta.tlsMemsz > meta.tlsFilesz) {
+      !tbssShndx = shdrs.size();
+      shdrs.push(
+        (
+          addShStr(".tbss"),
+          kSHT_NOBITS,
+          kSHF_ALLOC.or(kSHF_WRITE).or(kSHF_TLS),
+          meta.tlsVaddr + meta.tlsFilesz,
+          rwFileOffset + (meta.tlsVaddr - rwStart) + meta.tlsFilesz,
+          meta.tlsMemsz - meta.tlsFilesz,
+          0,
+          0,
+          meta.tlsAlign,
+          0,
+        ),
+      )
+    }
+  };
+
+  if (meta.buildIdVaddr >= baseAddr) {
+    shdrs.push(
+      (
+        addShStr(".note.gnu.build-id"),
+        kSHT_NOTE,
+        kSHF_ALLOC,
+        meta.buildIdVaddr,
+        meta.buildIdVaddr - baseAddr,
+        48,
+        0,
+        0,
+        4,
+        0,
+      ),
+    )
+  };
+
+  if (meta.isDynamic) {
+    dynstrIdx = shdrs.size() + 2;
+    shdrs.push(
+      (
+        addShStr(".dynamic"),
+        6,
+        3,
+        meta.dynamicVaddr,
+        rwFileOffset + (meta.dynamicVaddr - rwStart),
+        meta.dynamicSize,
+        dynstrIdx,
+        0,
+        8,
+        16,
+      ),
+    );
+    shdrs.push(
+      (
+        addShStr(".dynsym"),
+        11,
+        2,
+        meta.dynsymVaddr,
+        meta.dynsymVaddr - baseAddr,
+        meta.dynsymSize,
+        dynstrIdx,
+        1,
+        8,
+        24,
+      ),
+    );
+    shdrs.push(
+      (
+        addShStr(".dynstr"),
+        3,
+        2,
+        meta.dynstrVaddr,
+        meta.dynstrVaddr - baseAddr,
+        meta.dynstrSize,
+        0,
+        0,
+        1,
+        0,
+      ),
+    )
+  };
+
+  // 3. Build `.symtab` + `.strtab` (writing PT_TLS-relative offset for STT_TLS, #13).
+  strW = mutable BinWriter();
+  strW.writeU8(0);
+  addStr = (s: String) -> {
+    off = strW.size();
+    for (b in s.utf8()) strW.writeU8(b.toInt());
+    strW.writeU8(0);
+    off
+  };
+  sectionIndexFor = (vaddr: Int, isNoBits: Bool, isTls: Bool) -> {
+    if (isTls) {
+      if (isNoBits) tbssShndx else tdataShndx
+    } else if (isNoBits) {
+      3
+    } else if (vaddr >= rwStart) {
+      2
+    } else {
+      1
+    }
+  };
+
+  symW = mutable BinWriter();
+  for (_ in Range(0, 24)) symW.writeU8(0); // STN_UNDEF
+  localCount = 1;
+  for (obj in objects) {
+    if (!liveObjs.contains(obj.id)) continue;
+    for (sym in obj.symbols) {
+      if (
+        sym.isLocal() &&
+        !sym.isUndefined() &&
+        !sym.name.isEmpty() &&
+        (sym.symType == kSTT_OBJECT ||
+          sym.symType == kSTT_FUNC ||
+          sym.symType == kSTT_TLS)
+      ) {
+        secVaddrMap.maybeGet((obj.id, sym.shndx)).each(va -> {
+          sec = obj.sections[sym.shndx];
+          isTls = sym.symType == kSTT_TLS || sec.isTls();
+          stVal = if (isTls) {
+            secTlsOffMap.maybeGet((obj.id, sym.shndx)).default(0) + sym.value
+          } else {
+            va + sym.value
+          };
+          symW.writeU32LE(addStr(sym.name));
+          symW.writeU8(sym.bind.shl(4).or(sym.symType.and(0xF)));
+          symW.writeU8(sym.visibility);
+          symW.writeU16LE(
+            sectionIndexFor(va + sym.value, sec.isNoBits(), isTls),
+          );
+          symW.writeU64LE(stVal);
+          symW.writeU64LE(sym.size);
+          !localCount = localCount + 1
+        })
+      }
+    }
+  };
+  for (obj in objects) {
+    for ((si, sym) in obj.symbols.items()) {
+      if (!sym.isLocal() && !sym.isUndefined() && !sym.name.isEmpty()) {
+        winnerOpt = globalDef.maybeGet(sym.name);
+        isWinner = winnerOpt match {
+        | Some(d) -> d.objId == obj.id && d.symIndex == si
+        | None() -> false
+        };
+        if (!isWinner) continue;
+        outSymSize = winnerOpt match {
+        | Some(d) if (d.isCommon && d.mergedSize >= 0) -> d.mergedSize
+        | _ -> sym.size
+        };
+        globalVaddrByName.maybeGet(sym.name).each(v -> {
+          isTls =
+            sym.symType == kSTT_TLS ||
+            (!sym.isCommon() &&
+              sym.shndx != kSHN_ABS &&
+              sym.shndx < obj.sections.size() &&
+              obj.sections[sym.shndx].isTls());
+          stVal = if (isTls) {
+            globalTlsOffByName.maybeGet(sym.name).default(v - meta.tlsVaddr)
+          } else {
+            v
+          };
+          shndx = if (sym.shndx == kSHN_ABS) {
+            kSHN_ABS
+          } else if (sym.isCommon()) {
+            3
+          } else if (sym.shndx < obj.sections.size()) {
+            sectionIndexFor(v, obj.sections[sym.shndx].isNoBits(), isTls)
+          } else {
+            1
+          };
+          symW.writeU32LE(addStr(sym.name));
+          symW.writeU8(sym.bind.shl(4).or(sym.symType.and(0xF)));
+          symW.writeU8(sym.visibility);
+          symW.writeU16LE(shndx);
+          symW.writeU64LE(stVal);
+          symW.writeU64LE(outSymSize)
+        })
+      }
+    }
+  };
+  symtabBytes = symW.toArray();
+  strtabBytes = strW.toArray();
+
+  // 4. Append `.debug_*`, `.symtab`, `.strtab`, `.shstrtab`, and `Shdr[]`.
+  for ((dname, dbytes) in mergedDebug) {
+    padTail(1);
+    doff = curFileOff();
+    tail.writeBytes(dbytes);
+    shdrs.push((addShStr(dname), 1, 0, 0, doff, dbytes.size(), 0, 0, 1, 0))
+  };
+
+  padTail(8);
+  symtabOff = curFileOff();
+  tail.writeBytes(symtabBytes);
+  strtabOff = curFileOff();
+  tail.writeBytes(strtabBytes);
+  symtabIdx = shdrs.size();
+  strtabIdx = symtabIdx + 1;
+  shstrtabIdx = symtabIdx + 2;
+  shdrs.push(
+    (
+      addShStr(".symtab"),
+      2,
+      0,
+      0,
+      symtabOff,
+      symtabBytes.size(),
+      strtabIdx,
+      localCount,
+      8,
+      24,
+    ),
+  );
+  shdrs.push(
+    (addShStr(".strtab"), 3, 0, 0, strtabOff, strtabBytes.size(), 0, 0, 1, 0),
+  );
+  shstrNameOff = addShStr(".shstrtab");
+  shstrBytes = shstrW.toArray();
+  shstrOff = curFileOff();
+  tail.writeBytes(shstrBytes);
+  shdrs.push((shstrNameOff, 3, 0, 0, shstrOff, shstrBytes.size(), 0, 0, 1, 0));
+
+  // ELF64 extended numbering when e_shnum or e_shstrndx >= SHN_LORESERVE (0xFF00) (#38.4).
+  totalShdrs = shdrs.size();
+  shnumField = if (totalShdrs >= kSHN_LORESERVE) 0 else totalShdrs;
+  shstrndxField = if (shstrtabIdx >= kSHN_LORESERVE) {
+    kSHN_XINDEX
+  } else {
+    shstrtabIdx
+  };
+  if (totalShdrs >= kSHN_LORESERVE || shstrtabIdx >= kSHN_LORESERVE) {
+    sh0Size = if (totalShdrs >= kSHN_LORESERVE) totalShdrs else 0;
+    sh0Link = if (shstrtabIdx >= kSHN_LORESERVE) shstrtabIdx else 0;
+    shdrs.set(0, (0, 0, 0, 0, 0, sh0Size, sh0Link, 0, 0, 0))
+  };
+
+  padTail(8);
+  shoff = curFileOff();
+  for (s in shdrs) {
+    tail.writeU32LE(s.i0);
+    tail.writeU32LE(s.i1);
+    tail.writeU64LE(s.i2);
+    tail.writeU64LE(s.i3);
+    tail.writeU64LE(s.i4);
+    tail.writeU64LE(s.i5);
+    tail.writeU32LE(s.i6);
+    tail.writeU32LE(s.i7);
+    tail.writeU64LE(s.i8);
+    tail.writeU64LE(s.i9)
+  };
+
+  (tail.toArray(), shoff, shnumField, shstrndxField)
+}
+
+module end;
