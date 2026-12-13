@@ -1,0 +1,211 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Content hashing (XXH3 / hash128), atomic manifest (`external.info`), and
+// `compile_commands.json` emission for the declarative build engine.
+
+module BuildManifest;
+
+class ArtifactEntry(path: String, hash: String) uses Equality
+
+class ModuleManifest(
+  name: String,
+  hash: String,
+  deps: Array<String>,
+  artifacts: Array<ArtifactEntry>,
+  headers: Array<String>,
+  resources: Array<String>,
+) uses Equality
+
+class ToolchainInfo(
+  skcVersion: String,
+  cc: String,
+  ccVersion: String,
+  target: String,
+  hash: String,
+) uses Equality
+
+class CompileCommand(
+  directory: String,
+  file: String,
+  output: String,
+  arguments: Array<String>,
+) uses Equality
+
+class Manifest(
+  toolchain: ToolchainInfo,
+  modules: Array<ModuleManifest>,
+  warnings: Array<String>,
+) uses Equality {
+  fun toJson(): String {
+    sb = mutable Vector<String>[];
+    sb.push("{\n");
+    sb.push("  \"toolchain\": {\n");
+    sb.push(`    "skc": ${jsonString(this.toolchain.skcVersion)},\n`);
+    sb.push(`    "cc": ${jsonString(this.toolchain.cc)},\n`);
+    sb.push(`    "cc_version": ${jsonString(this.toolchain.ccVersion)},\n`);
+    sb.push(`    "target": ${jsonString(this.toolchain.target)},\n`);
+    sb.push(`    "hash": ${jsonString(this.toolchain.hash)}\n`);
+    sb.push("  },\n");
+    sb.push("  \"modules\": {\n");
+    sortedMods = this.modules.sortedBy(m ~> m.name);
+    sortedMods.eachWithIndex((idx, m) -> {
+      sb.push(`    ${jsonString(m.name)}: {\n`);
+      sb.push(`      "hash": ${jsonString(m.hash)},\n`);
+      sb.push(`      "deps": ${jsonStringArray(m.deps)},\n`);
+      sb.push("      \"artifacts\": [");
+      m.artifacts.eachWithIndex((aIdx, art) -> {
+        if (aIdx > 0) sb.push(", ");
+        sb.push(
+          `{"path": ${jsonString(art.path)}, "hash": ${jsonString(art.hash)}}`,
+        )
+      });
+      sb.push("],\n");
+      sb.push(`      "headers": ${jsonStringArray(m.headers)},\n`);
+      sb.push(`      "resources": ${jsonStringArray(m.resources)}\n`);
+      suffix = if (idx + 1 < sortedMods.size()) ",\n" else "\n";
+      sb.push(`    }${suffix}`)
+    });
+    sb.push("  },\n");
+    sb.push(`  "warnings": ${jsonStringArray(this.warnings)}\n`);
+    sb.push("}\n");
+    sb.join("")
+  }
+}
+
+fun compileCommandsToJson(commands: Array<CompileCommand>): String {
+  sb = mutable Vector<String>[];
+  sb.push("[\n");
+  commands.eachWithIndex((idx, cmd) -> {
+    sb.push("  {\n");
+    sb.push(`    "directory": ${jsonString(cmd.directory)},\n`);
+    sb.push(`    "file": ${jsonString(cmd.file)},\n`);
+    sb.push(`    "output": ${jsonString(cmd.output)},\n`);
+    sb.push(`    "arguments": ${jsonStringArray(cmd.arguments)}\n`);
+    suffix = if (idx + 1 < commands.size()) ",\n" else "\n";
+    sb.push(`  }${suffix}`)
+  });
+  sb.push("]\n");
+  sb.join("")
+}
+
+fun hashString(data: String): String {
+  "xxh3:" + XXH3.hash128String(data).toStringHex()
+}
+
+fun hashTaggedList(tag: String, items: Array<String>): String {
+  acc = XXH3.hash128String(tag);
+  for (item in items) {
+    !acc = XXH3.combine128(acc, XXH3.hash128String(item))
+  };
+  "xxh3:" + acc.toStringHex()
+}
+
+fun hashBytes(bytes: readonly Vector<UInt8>): String {
+  "xxh3:" + hash128(bytes.toArray()).toStringHex()
+}
+
+fun shortHash(data: String): String {
+  XXH3.hash128String(data).toStringHex().take(8)
+}
+
+fun hashFileOnDisk(path: String): String {
+  if (!FileSystem.exists(path) || FileSystem.isDirectory(path)) {
+    return "missing"
+  };
+  f = IO.File::open(path, IO.OpenOptions{read => true});
+  buf = mutable Vector<UInt8>[];
+  res = f.read_to_end(buf);
+  f.close();
+  _ = res.fromSuccess();
+  hashBytes(buf)
+}
+
+fun readBytesOnDisk(path: String): Array<UInt8> {
+  f = IO.File::open(path, IO.OpenOptions{read => true});
+  buf = mutable Vector<UInt8>[];
+  res = f.read_to_end(buf);
+  f.close();
+  _ = res.fromSuccess();
+  buf.toArray()
+}
+
+fun ensureDir(dir: String): void {
+  if (dir.isEmpty() || dir == "." || FileSystem.exists(dir)) return void;
+  p = System.subprocess(Array["mkdir", "-p", "--", dir]).fromSuccess();
+  if (!p.success()) {
+    invariant_violation(`Failed to create directory '${dir}': ${p.stderr}`)
+  }
+}
+
+// Writes `content` to a sibling temp file then atomically renames it into place
+// so an interrupted build never leaves a half-written manifest.
+fun writeAtomic(path: String, content: String): void {
+  ensureDir(Path.dirname(path));
+  tmpPath = `${path}.tmp.${Time.time_ns()}.${Ksuid::create()}`;
+  try {
+    FileSystem.writeTextFile(tmpPath, content);
+    p = System.subprocess(Array["mv", "-f", "--", tmpPath, path]).fromSuccess();
+    if (!p.success()) {
+      invariant_violation(
+        `Failed to atomically move '${tmpPath}' to '${path}': ${p.stderr}`,
+      )
+    }
+  } catch {
+  | exn ->
+    if (FileSystem.exists(tmpPath)) {
+      _ = System.subprocess(Array["rm", "-f", "--", tmpPath])
+    };
+    throw exn
+  }
+}
+
+fun jsonString(s: String): String {
+  out = mutable Vector<Char>['"'];
+  for (c in s.chars()) {
+    code = c.code();
+    c match {
+    | '"' ->
+      out.push('\\');
+      out.push('"')
+    | '\\' ->
+      out.push('\\');
+      out.push('\\')
+    | '\n' ->
+      out.push('\\');
+      out.push('n')
+    | '\r' ->
+      out.push('\\');
+      out.push('r')
+    | '\t' ->
+      out.push('\\');
+      out.push('t')
+    | _ if (code < 0x20 || code == 0x7F) ->
+      out.push('\\');
+      out.push('u');
+      out.push('0');
+      out.push('0');
+      out.push(hexDigitLower(code.shr(4).and(15)));
+      out.push(hexDigitLower(code.and(15)))
+    | _ -> out.push(c)
+    }
+  };
+  out.push('"');
+  String::fromChars(out.toArray())
+}
+
+private fun hexDigitLower(nibble: Int): Char {
+  if (nibble < 10) Char::fromCode('0'.code() + nibble) else {
+    Char::fromCode('a'.code() + nibble - 10)
+  }
+}
+
+private fun jsonStringArray(items: Array<String>): String {
+  "[" + items.map(jsonString).join(", ") + "]"
+}
+
+module end;

@@ -1,0 +1,87 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Direct LLVM IR emission for embedded binary resources and deterministic
+// wasm32 version symbols — avoids generating multi-megabyte hex C arrays.
+
+module BuildResources;
+
+// Converts a module-relative resource path into its C/Skip symbol name
+// (for example, `assets/data/sample.bin` -> `assets_data_sample_bin`).
+fun symbolName(relPath: String): String {
+  norm = Path.normalize(relPath);
+  chars = norm.chars().map(c ->
+    if (
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_'
+    ) {
+      c
+    } else {
+      '_'
+    }
+  );
+  name = String::fromChars(chars.toArray());
+  if (!name.isEmpty() && name.chars()[0] >= '0' && name.chars()[0] <= '9') {
+    "_" + name
+  } else {
+    name
+  }
+}
+
+// Emits an LLVM IR module defining:
+//   @<sym> = constant [N x i8] c"...", align 1
+//   @<sym>_len = constant i32 N, align 4
+fun emitResourceLlvmIr(
+  sym: String,
+  bytes: Array<UInt8>,
+  targetTriple: String,
+): String {
+  n = bytes.size();
+  buf = mutable Vector<Char>[];
+  for (b in bytes) {
+    v = b.toInt();
+    // Printable ASCII except '"' (34) and '\' (92) can be emitted verbatim;
+    // everything else uses LLVM's `\XX` hex escape.
+    if (v >= 32 && v <= 126 && v != 34 && v != 92) {
+      buf.push(Char::fromCode(v))
+    } else {
+      buf.push('\\');
+      buf.push(hexUpper(v.shr(4)));
+      buf.push(hexUpper(v.and(15)))
+    }
+  };
+  escaped = String::fromChars(buf.toArray());
+  `target triple = "${targetTriple}"\n\n` +
+    `@${sym} = constant [${n} x i8] c"${escaped}", align 1\n` +
+    `@${sym}_len = constant i32 ${n}, align 4\n`
+}
+
+// Emits a deterministic wasm32 version symbol (e.g. `SKIP_get_version`) derived
+// from the content hash of the module/runtime rather than wall-clock time.
+fun emitVersionSymbolLlvmIr(
+  sym: String,
+  contentHash: String,
+  targetTriple: String,
+): String {
+  // Derive a non-zero positive 31-bit version integer from the XXH3 digest.
+  raw = XXH3.hash128String(contentHash).lo().toInt().and(0x7FFFFFFF);
+  version = if (raw == 0) 1 else raw;
+  `target triple = "${targetTriple}"\n\n` +
+    `define i32 @${sym}() nounwind readnone {\n` +
+    `  ret i32 ${version}\n` +
+    `}\n`
+}
+
+private fun hexUpper(nibble: Int): Char {
+  if (nibble < 10) Char::fromCode('0'.code() + nibble) else {
+    Char::fromCode('A'.code() + nibble - 10)
+  }
+}
+
+module end;

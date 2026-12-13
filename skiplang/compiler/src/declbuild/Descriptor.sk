@@ -1,0 +1,468 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Declarative build.toml descriptor model and parser for skc.
+// Intentionally independent of any package manager (e.g. skargo).
+
+module BuildDescriptor;
+
+class Error(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+base class TargetPredicate uses Equality, Show {
+  children =
+  | TargetAll()
+  | TargetNative()
+  | TargetWasm32()
+  | TargetLinux()
+  | TargetMacOS()
+  | TargetExact(triple: String)
+
+  static fun parse(spec: String): TargetPredicate {
+    spec match {
+    | "all" -> TargetAll()
+    | "native" -> TargetNative()
+    | "wasm32" -> TargetWasm32()
+    | "linux" -> TargetLinux()
+    | "macos" | "darwin" -> TargetMacOS()
+    | other ->
+      parts = other.split("-");
+      if (parts.size() < 2 || parts.any(p -> p.isEmpty())) {
+        throw Error(
+          `Unknown target predicate '${other}'; expected all, native, wasm32, linux, macos, darwin, or a target triple`,
+        )
+      };
+      TargetExact(other)
+    }
+  }
+
+  fun matches(triple: String): Bool
+  | TargetAll() -> true
+  | TargetNative() -> !triple.startsWith("wasm")
+  | TargetWasm32() -> triple.startsWith("wasm32")
+  | TargetLinux() -> triple.contains("linux")
+  | TargetMacOS() -> triple.contains("apple") || triple.contains("darwin")
+  | TargetExact(expected) -> triple == expected
+
+  fun toString(): String
+  | TargetAll() -> "all"
+  | TargetNative() -> "native"
+  | TargetWasm32() -> "wasm32"
+  | TargetLinux() -> "linux"
+  | TargetMacOS() -> "macos"
+  | TargetExact(t) -> t
+}
+
+class TargetOverride(
+  predicate: TargetPredicate,
+  extraSources: Array<String> = Array[],
+  preambles: Array<String> = Array[],
+  linkGroups: Array<String> = Array[],
+  wasmVersionSymbol: ?String = None(),
+) uses Equality
+
+class CUnitDescriptor(
+  name: String,
+  target: TargetPredicate = TargetAll(),
+  cpp: Bool = false,
+  sources: Array<String> = Array[],
+  exclude: Array<String> = Array[],
+  include: Array<String> = Array[],
+  exportInclude: Array<String> = Array[],
+  generatedInclude: Array<String> = Array[],
+  defines: Array<String> = Array[],
+  flags: Array<String> = Array[],
+  sdks: Array<String> = Array[],
+  pkgConfig: Array<String> = Array[],
+) uses Equality
+
+class ResourceDescriptor(
+  target: TargetPredicate = TargetAll(),
+  files: Array<String> = Array[],
+) uses Equality
+
+class EnvDescriptor(
+  gitCommitHash: Bool = false,
+  vars: Map<String, String> = Map[],
+) uses Equality
+
+class ModuleDescriptor(
+  name: String,
+  baseDir: String,
+  descriptorPath: String,
+  deps: Array<String> = Array[],
+  sources: Array<String> = Array[],
+  targets: Array<TargetOverride> = Array[],
+  cUnits: Array<CUnitDescriptor> = Array[],
+  resources: Array<ResourceDescriptor> = Array[],
+  env: EnvDescriptor = EnvDescriptor(),
+) uses Equality {
+  fun resolvePath(rel: String): String {
+    if (Path.isAbsolute(rel)) Path.normalize(rel) else {
+      Path.normalize(Path.join(this.baseDir, rel))
+    }
+  }
+
+  fun activeTargets(targetTriple: String): Array<TargetOverride> {
+    this.targets.filter(t -> t.predicate.matches(targetTriple))
+  }
+
+  fun activeCUnits(targetTriple: String): Array<CUnitDescriptor> {
+    this.cUnits.filter(u -> u.target.matches(targetTriple))
+  }
+
+  fun activeResources(targetTriple: String): Array<ResourceDescriptor> {
+    this.resources.filter(r -> r.target.matches(targetTriple))
+  }
+}
+
+private fun expectNoUnknownKeys(
+  table: TOML.Table,
+  allowed: Array<String>,
+  context: String,
+): void {
+  for (key => _ in table.rawMap()) {
+    if (!allowed.contains(key)) {
+      throw Error(`${context}: unknown field '${key}'`)
+    }
+  }
+}
+
+private fun getStringArray(
+  table: TOML.Table,
+  key: String,
+  context: String,
+): Array<String> {
+  table.maybeGet(key) match {
+  | None() -> Array[]
+  | Some(TOML.Array(items)) ->
+    items.map(item ->
+      item match {
+      | TOML.String(s) -> s
+      | _ -> throw Error(`${context}.${key}: expected array of strings`)
+      }
+    )
+  | Some(_) -> throw Error(`${context}.${key}: expected array of strings`)
+  }
+}
+
+private fun getOptionalString(
+  table: TOML.Table,
+  key: String,
+  context: String,
+): ?String {
+  table.maybeGet(key) match {
+  | None() -> None()
+  | Some(TOML.String(s)) -> Some(s)
+  | Some(_) -> throw Error(`${context}.${key}: expected string`)
+  }
+}
+
+private fun getOptionalBool(
+  table: TOML.Table,
+  key: String,
+  context: String,
+  default: Bool = false,
+): Bool {
+  table.maybeGet(key) match {
+  | None() -> default
+  | Some(TOML.Bool(b)) -> b
+  | Some(_) -> throw Error(`${context}.${key}: expected boolean`)
+  }
+}
+
+fun validateIdentifier(name: String, ctx: String): void {
+  if (name.isEmpty()) {
+    throw Error(`${ctx}: missing required non-empty 'name'`)
+  };
+  if (name.contains("..")) {
+    throw Error(`${ctx}: invalid name '${name}' (must not contain '..')`)
+  };
+  chars = name.chars();
+  first = chars[0];
+  if (
+    !((first >= 'a' && first <= 'z') ||
+      (first >= 'A' && first <= 'Z') ||
+      (first >= '0' && first <= '9'))
+  ) {
+    throw Error(
+      `${ctx}: invalid name '${name}' (must match [A-Za-z0-9][A-Za-z0-9_.-]*)`,
+    )
+  };
+  for (c in chars) {
+    ok =
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_' ||
+      c == '.' ||
+      c == '-';
+    if (!ok) {
+      throw Error(
+        `${ctx}: invalid name '${name}' (must match [A-Za-z0-9][A-Za-z0-9_.-]*)`,
+      )
+    }
+  }
+}
+
+fun validateCSymbol(sym: String, ctx: String): void {
+  if (sym.isEmpty()) {
+    throw Error(`${ctx}: symbol name must be non-empty`)
+  };
+  chars = sym.chars();
+  first = chars[0];
+  if (
+    !((first >= 'a' && first <= 'z') ||
+      (first >= 'A' && first <= 'Z') ||
+      first == '_')
+  ) {
+    throw Error(
+      `${ctx}: invalid symbol '${sym}' (must match [A-Za-z_][A-Za-z0-9_]*)`,
+    )
+  };
+  for (c in chars) {
+    ok =
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_';
+    if (!ok) {
+      throw Error(
+        `${ctx}: invalid symbol '${sym}' (must match [A-Za-z_][A-Za-z0-9_]*)`,
+      )
+    }
+  }
+}
+
+private fun parseTargetOverride(
+  targetName: String,
+  table: TOML.Table,
+  descriptorPath: String,
+): TargetOverride {
+  ctx = `${descriptorPath}: [module.target.${targetName}]`;
+  expectNoUnknownKeys(
+    table,
+    Array["extra-sources", "preambles", "link-groups", "wasm-version-symbol"],
+    ctx,
+  );
+  linkGroups = getStringArray(table, "link-groups", ctx);
+  for (g in linkGroups) {
+    if (g.startsWith("-")) {
+      throw Error(
+        `${ctx}.link-groups: raw flag '${g}' is not allowed; reference a named link group instead`,
+      )
+    }
+  };
+  wasmVer = getOptionalString(table, "wasm-version-symbol", ctx);
+  wasmVer.each(sym -> validateCSymbol(sym, `${ctx}.wasm-version-symbol`));
+  TargetOverride(
+    TargetPredicate::parse(targetName),
+    getStringArray(table, "extra-sources", ctx),
+    getStringArray(table, "preambles", ctx),
+    linkGroups,
+    wasmVer,
+  )
+}
+
+private fun parseCUnit(
+  table: TOML.Table,
+  index: Int,
+  descriptorPath: String,
+): CUnitDescriptor {
+  ctx = `${descriptorPath}: [[c]][${index}]`;
+  expectNoUnknownKeys(
+    table,
+    Array[
+      "name",
+      "target",
+      "cpp",
+      "sources",
+      "exclude",
+      "include",
+      "export-include",
+      "generated-include",
+      "defines",
+      "flags",
+      "sdks",
+      "pkg-config",
+    ],
+    ctx,
+  );
+  name = getOptionalString(table, "name", ctx) match {
+  | Some(n) ->
+    validateIdentifier(n, ctx);
+    n
+  | None() -> throw Error(`${ctx}: missing required non-empty 'name'`)
+  };
+  target = getOptionalString(table, "target", ctx)
+    .map(TargetPredicate::parse)
+    .default(TargetAll());
+  flags = getStringArray(table, "flags", ctx);
+  for (flag in flags) {
+    if (flag.startsWith("-")) {
+      throw Error(
+        `${ctx}.flags: raw compiler flag '${flag}' is not allowed in build.toml; reference a named flag group from profiles.toml`,
+      )
+    }
+  };
+  CUnitDescriptor(
+    name,
+    target,
+    getOptionalBool(table, "cpp", ctx),
+    getStringArray(table, "sources", ctx),
+    getStringArray(table, "exclude", ctx),
+    getStringArray(table, "include", ctx),
+    getStringArray(table, "export-include", ctx),
+    getStringArray(table, "generated-include", ctx),
+    getStringArray(table, "defines", ctx),
+    flags,
+    getStringArray(table, "sdks", ctx),
+    getStringArray(table, "pkg-config", ctx),
+  )
+}
+
+private fun parseResource(
+  table: TOML.Table,
+  index: Int,
+  descriptorPath: String,
+): ResourceDescriptor {
+  ctx = `${descriptorPath}: [[resource]][${index}]`;
+  expectNoUnknownKeys(table, Array["target", "files"], ctx);
+  target = getOptionalString(table, "target", ctx)
+    .map(TargetPredicate::parse)
+    .default(TargetAll());
+  ResourceDescriptor(target, getStringArray(table, "files", ctx))
+}
+
+private fun parseEnv(table: TOML.Table, descriptorPath: String): EnvDescriptor {
+  ctx = `${descriptorPath}: [env]`;
+  expectNoUnknownKeys(table, Array["git-commit-hash", "vars"], ctx);
+  gitCommitHash = getOptionalBool(table, "git-commit-hash", ctx);
+  vars = mutable Map<String, String>[];
+  table.maybeGet("vars") match {
+  | None() -> void
+  | Some(t @ TOML.Table _) ->
+    for (k => v in t.rawMap()) {
+      v match {
+      | TOML.String(s) -> vars.set(k, s)
+      | _ -> throw Error(`${ctx}.vars.${k}: expected string`)
+      }
+    }
+  | Some(_) -> throw Error(`${ctx}.vars: expected table`)
+  };
+  EnvDescriptor(gitCommitHash, vars.chill())
+}
+
+fun parse(source: String, descriptorPath: String): ModuleDescriptor {
+  root = try {
+    TOML.decode(source)
+  } catch {
+  | err @ TOML.TOMLError _ ->
+    throw Error(`${descriptorPath}: ${err.getMessage()}`)
+  | exn -> throw exn
+  };
+  expectNoUnknownKeys(
+    root,
+    Array["module", "c", "resource", "env"],
+    descriptorPath,
+  );
+  modTable = root.maybeGet("module") match {
+  | Some(t @ TOML.Table _) -> t
+  | _ -> throw Error(`${descriptorPath}: missing required [module] table`)
+  };
+  modCtx = `${descriptorPath}: [module]`;
+  expectNoUnknownKeys(
+    modTable,
+    Array["name", "deps", "sources", "target"],
+    modCtx,
+  );
+  name = getOptionalString(modTable, "name", modCtx) match {
+  | Some(n) ->
+    validateIdentifier(n, modCtx);
+    n
+  | None() -> throw Error(`${modCtx}: missing required non-empty 'name'`)
+  };
+  deps = getStringArray(modTable, "deps", modCtx);
+  sources = getStringArray(modTable, "sources", modCtx);
+
+  targets = mutable Vector<TargetOverride>[];
+  modTable.maybeGet("target") match {
+  | None() -> void
+  | Some(t @ TOML.Table _) ->
+    for (targetName => value in t.rawMap()) {
+      value match {
+      | sub @ TOML.Table _ ->
+        targets.push(parseTargetOverride(targetName, sub, descriptorPath))
+      | _ ->
+        throw Error(
+          `${descriptorPath}: [module.target.${targetName}] must be a table`,
+        )
+      }
+    }
+  | Some(_) -> throw Error(`${modCtx}.target: expected table`)
+  };
+
+  cUnits = mutable Vector<CUnitDescriptor>[];
+  root.maybeGet("c") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) ->
+      item match {
+      | t @ TOML.Table _ -> cUnits.push(parseCUnit(t, idx, descriptorPath))
+      | _ -> throw Error(`${descriptorPath}: [[c]][${idx}] must be a table`)
+      }
+    )
+  | Some(_) -> throw Error(`${descriptorPath}: 'c' must be an array of tables`)
+  };
+
+  resources = mutable Vector<ResourceDescriptor>[];
+  root.maybeGet("resource") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) ->
+      item match {
+      | t @ TOML.Table _ ->
+        resources.push(parseResource(t, idx, descriptorPath))
+      | _ ->
+        throw Error(`${descriptorPath}: [[resource]][${idx}] must be a table`)
+      }
+    )
+  | Some(_) ->
+    throw Error(`${descriptorPath}: 'resource' must be an array of tables`)
+  };
+
+  env = root.maybeGet("env") match {
+  | None() -> EnvDescriptor()
+  | Some(t @ TOML.Table _) -> parseEnv(t, descriptorPath)
+  | Some(_) -> throw Error(`${descriptorPath}: [env] must be a table`)
+  };
+
+  baseDir = Path.dirname(Path.normalize(descriptorPath));
+  ModuleDescriptor(
+    name,
+    baseDir,
+    Path.normalize(descriptorPath),
+    deps,
+    sources,
+    targets.toArray(),
+    cUnits.toArray(),
+    resources.toArray(),
+    env,
+  )
+}
+
+fun parseFile(descriptorPath: String): ModuleDescriptor {
+  if (!FileSystem.exists(descriptorPath)) {
+    throw Error(`Descriptor file not found: '${descriptorPath}'`)
+  };
+  parse(FileSystem.readTextFile(descriptorPath), descriptorPath)
+}
+
+module end;
