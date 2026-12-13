@@ -1166,6 +1166,8 @@ base class MemoryStrategy uses Equality, Show {
   | MSPersistent{lazyByteBudget} -> lazyByteBudget
 }
 
+const kMaxLineageAncestors: Int = 512;
+
 mutable class Context private {
   private mutable parallelReadOnly: Bool = false,
   private mutable parallelFilters: List<ParallelContextFilter> = List[],
@@ -1258,6 +1260,12 @@ mutable class Context private {
     Tick,
     SortedSet<DirName>,
   > = SortedMap[],
+  private mutable mounts: SortedMap<DirName, MountInfo> = SortedMap[],
+  private mutable mutationSeq: Int = 0,
+  private mutable dataVersion: Int = 0,
+  private mutable lineage: Int = 0,
+  private mutable lineageNeedsFork: Bool = false,
+  private mutable lineageAncestors: Array<(Int, Tick)> = Array[],
 } {
   static fun create{
     canReuse: CanReuse = CRIfMatch(),
@@ -1280,6 +1288,8 @@ mutable class Context private {
       oneShot,
       lazyCapacity => memoryStrategy.defaultLazyCapacity(),
       lazyByteBudget => memoryStrategy.defaultLazyByteBudget(),
+      dataVersion => genSym(0),
+      lineage => genSym(0),
     }
   }
 
@@ -1302,6 +1312,8 @@ mutable class Context private {
       oneShot,
       lazyCapacity => memoryStrategy.defaultLazyCapacity(),
       lazyByteBudget => memoryStrategy.defaultLazyByteBudget(),
+      dataVersion => genSym(0),
+      lineage => genSym(0),
     }
   }
 
@@ -1599,6 +1611,7 @@ mutable class Context private {
     this.!memoryStrategy = strategy;
     this.!lazyCapacity = strategy.defaultLazyCapacity();
     this.!lazyByteBudget = strategy.defaultLazyByteBudget();
+    this.!mutationSeq = this.mutationSeq + 1;
     if (this.lazyByteBudget.isNone()) {
       this.!lazyCachedBytes = 0;
       if (!wasNone) {
@@ -1617,6 +1630,7 @@ mutable class Context private {
     this.requireWritable();
     wasNone = this.lazyByteBudget.isNone();
     this.!lazyByteBudget = bytes;
+    this.!mutationSeq = this.mutationSeq + 1;
     if (bytes.isNone()) {
       this.!lazyCachedBytes = 0;
       if (!wasNone) {
@@ -1707,6 +1721,7 @@ mutable class Context private {
       );
       this.!dirtyReaders = this.dirtyReaders.remove(dirName);
       this.!deps = this.deps.removeDir(dirName);
+      this.!mutationSeq = this.mutationSeq + 1;
       if (this.oneShot) {
         this.!dirs = this.dirs.remove(dirName);
         this.!newDirs = this.newDirs.remove(dirName);
@@ -1842,7 +1857,9 @@ mutable class Context private {
   }
 
   mutable fun setWithSharedSubDirs(dirName: DirName): void {
-    this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.set(dirName)
+    this.requireWritable();
+    this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.set(dirName);
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun incrRefCount(dirName: DirName): void {
@@ -1995,10 +2012,19 @@ mutable class Context private {
       changedFeeds => this.changedFeeds,
       changedFeedsTick => this.changedFeedsTick,
       deletedDirs => this.deletedDirs,
+      mounts => this.mounts,
+      mutationSeq => this.mutationSeq,
+      dataVersion => this.dataVersion,
+      lineage => this.lineage,
+      lineageNeedsFork => true,
+      lineageAncestors => this.lineageAncestors,
     }
   }
 
-  mutable fun replaceFromSaved(ctx: readonly Context): void {
+  mutable fun replaceFromSaved(
+    ctx: readonly Context,
+    bumpMutationSeq: Bool = true,
+  ): void {
     this.requireWritable();
     this.!parallelReadOnly = ctx.parallelReadOnly;
     this.!parallelFilters = ctx.parallelFilters;
@@ -2062,6 +2088,39 @@ mutable class Context private {
     this.!changedFeeds = ctx.changedFeeds;
     this.!changedFeedsTick = ctx.changedFeedsTick;
     this.!deletedDirs = ctx.deletedDirs;
+    this.!mounts = ctx.mounts;
+    this.!mutationSeq = if (bumpMutationSeq) {
+      max(this.mutationSeq, ctx.mutationSeq) + 1
+    } else {
+      ctx.mutationSeq
+    };
+    if (bumpMutationSeq) {
+      // A rollback/replacement breaks linear history immediately even before
+      // the next update() so equal-tick mount syncs cannot misidentify the
+      // rolled-back context as unchanged, while preserving `(ctx.lineage,
+      // ctx.tick)` as an ancestor so consumers already synced to `ctx` stay on
+      // the O(|delta|) FeedDelta path on subsequent forward advances.
+      this.!lineage = genSym(0);
+      this.!lineageNeedsFork = false;
+      this.!lineageAncestors = static::appendLineageAncestor(
+        ctx.lineageAncestors,
+        ctx.lineage,
+        ctx.tick,
+      );
+      this.!dataVersion = genSym(0);
+    } else {
+      sameLineage = this.lineage == ctx.lineage;
+      this.!lineage = ctx.lineage;
+      // Preserve this.lineageNeedsFork across region save/restore only when
+      // the lineage itself did not change; if the region forked via update()
+      // or a data write, restore ctx.lineageNeedsFork so the restored shared
+      // lineage still forks before mutating.
+      if (!sameLineage) {
+        this.!lineageNeedsFork = ctx.lineageNeedsFork
+      };
+      this.!lineageAncestors = ctx.lineageAncestors;
+      this.!dataVersion = ctx.dataVersion;
+    };
   }
 
   readonly fun getReads(): SortedSet<Path> {
@@ -2613,6 +2672,7 @@ mutable class Context private {
             this.updateLazyGets()
           }
         };
+        this.forkLineageIfNeeded();
         this.!tick = this.tick.next();
         this.!fromContext = None();
         this.!updatePaused = false;
@@ -2918,6 +2978,7 @@ mutable class Context private {
       }
     };
     this.!dirs = this.dirs.set(this.tick, dirName, newDir);
+    this.markDataMutated();
     if (!this.deletedDirs.isEmpty()) {
       this.unrecordDeletedDir(dirName)
     };
@@ -2927,6 +2988,7 @@ mutable class Context private {
     this.requireWritable();
     cur = this.feedsByTarget.maybeGet(targetName).default(SortedSet[]);
     this.!feedsByTarget = this.feedsByTarget.set(targetName, cur.set(feedName));
+    this.markDataMutated();
   }
 
   mutable fun detachFeedTarget(feedName: DirName, targetName: DirName): void {
@@ -2937,7 +2999,8 @@ mutable class Context private {
         this.feedsByTarget.remove(targetName)
       } else {
         this.feedsByTarget.set(targetName, next)
-      }
+      };
+      this.markDataMutated();
     })
   }
 
@@ -3010,6 +3073,138 @@ mutable class Context private {
     this.dirtyFeedResets.contains(feedName)
   }
 
+  readonly fun maybeGetMount(mountName: DirName): ?MountInfo {
+    this.mounts.maybeGet(mountName)
+  }
+
+  readonly fun getMount(mountName: DirName): MountInfo {
+    this.mounts.maybeGet(mountName) match {
+    | None() -> invariant_violation(`MountDir ${mountName} does not exist`)
+    | Some(info) -> info
+    }
+  }
+
+  readonly fun getMutationSeq(): Int {
+    this.mutationSeq
+  }
+
+  readonly fun getDataVersion(): Int {
+    this.dataVersion
+  }
+
+  readonly fun hasPendingUpdates(): Bool {
+    !this.toUpdate.isEmpty() ||
+      !this.dirty.isEmpty() ||
+      !this.dirtyReaders.isEmpty() ||
+      !this.dirtyFeeds.isEmpty() ||
+      !this.dirtyFeedResets.isEmpty() ||
+      !this.postponables.isEmpty() ||
+      !this.fpostponables.isEmpty()
+  }
+
+  readonly fun getLineage(): Int {
+    this.lineage
+  }
+
+  private static fun appendLineageAncestor(
+    ancestors: Array<(Int, Tick)>,
+    oldLineage: Int,
+    forkTick: Tick,
+  ): Array<(Int, Tick)> {
+    if (ancestors.size() >= kMaxLineageAncestors) {
+      ancestors.slice(1).concat(Array[(oldLineage, forkTick)])
+    } else {
+      ancestors.concat(Array[(oldLineage, forkTick)])
+    }
+  }
+
+  private mutable fun forkLineageIfNeeded(): void {
+    if (!this.lineageNeedsFork) return void;
+    this.!lineageAncestors = static::appendLineageAncestor(
+      this.lineageAncestors,
+      this.lineage,
+      this.tick,
+    );
+    this.!lineage = genSym(0);
+    this.!lineageNeedsFork = false;
+  }
+
+  // Record a directory/feed data mutation: advances `mutationSeq`, assigns a
+  // globally unique `dataVersion` token (so sibling clones never collide even
+  // before `update()`), and forks a cloned lineage immediately.
+  private mutable fun markDataMutated(): void {
+    this.!mutationSeq = this.mutationSeq + 1;
+    this.!dataVersion = genSym(0);
+    this.forkLineageIfNeeded();
+  }
+
+  // Returns `true` iff `(ancLineage, ancTick)` lies on the linear history of
+  // `this` (i.e. `this` either shares `ancLineage` at `tick >= ancTick`, or
+  // forked linearly from `ancLineage` at a `forkTick >= ancTick` without an
+  // intervening divergent branch or rollback).
+  readonly fun isLinearDescendantOf(ancLineage: Int, ancTick: Tick): Bool {
+    if (this.lineage == ancLineage) {
+      return this.tick >= ancTick
+    };
+    for ((lin, forkTick) in this.lineageAncestors) {
+      if (lin == ancLineage && forkTick >= ancTick) {
+        return true
+      }
+    };
+    false
+  }
+
+  mutable fun setMount(info: MountInfo): void {
+    this.requireWritable();
+    this.!mounts = this.mounts.set(info.mountName, info);
+    this.!mutationSeq = this.mutationSeq + 1;
+  }
+
+  // Advance only the mount watermark (`sourceLineage`, `syncedTick`) after a
+  // no-op `MountHandle.sync` without incrementing `mutationSeq`, preserving
+  // `ContextDir` / `runNamedContext` no-op cutoffs. Note: because `mutationSeq`
+  // is intentionally not bumped, a `ContextDir` child or `runNamedContext`
+  // callback that only performs a no-op sync will not persist the advanced
+  // watermark until a real mutation commits (which is safe: if the producer's
+  // feed journal later wraps past the older watermark, `sync` falls back to
+  // exact key-level `applyDiff`).
+  mutable fun setMountSyncedTick(
+    mountName: DirName,
+    syncedTick: Tick,
+    sourceLineageOpt: ?Int = None(),
+    sourceDataVersionOpt: ?Int = None(),
+    syncedDirtyOpt: ?Bool = None(),
+  ): void {
+    this.requireWritable();
+    this.mounts.maybeGet(mountName).each(info -> {
+      nextLineage = sourceLineageOpt.default(info.sourceLineage);
+      nextDataVer = sourceDataVersionOpt.default(info.sourceDataVersion);
+      nextDirty = syncedDirtyOpt.default(info.syncedDirty);
+      if (
+        info.syncedTick != syncedTick ||
+        info.sourceLineage != nextLineage ||
+        info.sourceDataVersion != nextDataVer ||
+        info.syncedDirty != nextDirty
+      ) {
+        this.!mounts = this.mounts.set(
+          mountName,
+          info with {
+            sourceLineage => nextLineage,
+            syncedTick,
+            sourceDataVersion => nextDataVer,
+            syncedDirty => nextDirty,
+          },
+        );
+      }
+    });
+  }
+
+  mutable fun removeMount(mountName: DirName): void {
+    this.requireWritable();
+    this.!mounts = this.mounts.remove(mountName);
+    this.!mutationSeq = this.mutationSeq + 1;
+  }
+
   readonly fun maybeGetFeedDir(feedName: DirName): ?FeedDir {
     this.feeds.maybeGet(feedName)
   }
@@ -3062,6 +3257,7 @@ mutable class Context private {
   mutable fun setFeedDir(feed: FeedDir): void {
     this.requireWritable();
     this.!feeds = this.feeds.set(feed.dirName, feed);
+    this.markDataMutated();
     (this.!feedNextPurge, this.!feedPurgeQueue) = static::updateFeedPurgeIndex(
       this.feedNextPurge,
       this.feedPurgeQueue,
@@ -3082,6 +3278,7 @@ mutable class Context private {
   mutable fun removeFeedDir(feedName: DirName): void {
     this.requireWritable();
     this.!feeds = this.feeds.remove(feedName);
+    this.markDataMutated();
     (this.!feedNextPurge, this.!feedPurgeQueue) = static::updateFeedPurgeIndex(
       this.feedNextPurge,
       this.feedPurgeQueue,
@@ -3479,6 +3676,8 @@ mutable class Context private {
       this.!deps = this.deps.removeDir(dirName);
       this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(dirName);
       this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
+      this.!mounts = this.mounts.remove(dirName);
+      this.markDataMutated();
       if (this.oneShot) {
         this.!dirs = this.dirs.remove(dirName);
         this.!newDirs = this.newDirs.remove(dirName);
@@ -3556,18 +3755,22 @@ mutable class Context private {
   mutable fun setGlobal(name: String, file: File): void {
     this.requireWritable();
     this.!globals = this.globals.set(name, file);
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun removeGlobal(name: String): void {
     this.requireWritable();
     this.!globals = this.globals.remove(name);
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun filterGlobals(
     context: readonly Context,
     filter: (String, File) ~> ?File,
   ): void {
-    this.!globals = context.globals.map(filter).filterNone()
+    this.requireWritable();
+    this.!globals = context.globals.map(filter).filterNone();
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   readonly fun getGlobal(name: String): ?File {
@@ -3577,18 +3780,22 @@ mutable class Context private {
   mutable fun setPersistent(name: String, file: File): void {
     this.requireWritable();
     this.!persistents = this.persistents.set(name, file);
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun removePersistent(name: String): void {
     this.requireWritable();
     this.!persistents = this.persistents.remove(name);
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun filterPersistents(
     context: readonly Context,
     filter: (String, File) ~> ?File,
   ): void {
-    this.!persistents = context.persistents.map(filter).filterNone()
+    this.requireWritable();
+    this.!persistents = context.persistents.map(filter).filterNone();
+    this.!mutationSeq = this.mutationSeq + 1;
   }
 
   readonly fun getPersistent(name: String): ?File {
@@ -3906,6 +4113,9 @@ class Contexts(
   main: Context,
   forks: SortedMap<String, Fork> = SortedMap[],
   snapshots: SortedMap<String, ContextSnapshot> = SortedMap[],
+  named: SortedMap<String, Context> = SortedMap[],
+  namedVersions: SortedMap<String, Int> = SortedMap[],
+  nextNamedVersion: Int = 0,
 ) {
   //
   fun get(optName: ?String): Context {
@@ -3920,6 +4130,32 @@ class Contexts(
     for (_ => fork in this.forks) !acc = min(acc, fork.from);
     for (_ => snap in this.snapshots) !acc = min(acc, snap.tick);
     acc
+  }
+
+  fun withNamed(name: String, ctx: Context): Contexts {
+    nextVer = this.nextNamedVersion + 1;
+    this with {
+      named => this.named.set(name, ctx),
+      namedVersions => this.namedVersions.set(name, nextVer),
+      nextNamedVersion => nextVer,
+    }
+  }
+
+  fun withoutNamed(name: String): Contexts {
+    this with {
+      named => this.named.remove(name),
+      namedVersions => this.namedVersions.remove(name),
+    }
+  }
+
+  fun maybeGetNamed(name: String): ?Context {
+    this.named.maybeGet(name)
+  }
+
+  fun maybeGetNamedWithVersion(name: String): ?(Context, Int) {
+    this.named.maybeGet(name).map(c ->
+      (c, this.namedVersions.maybeGet(name).default(0))
+    )
   }
 
   fun withSnapshot(
@@ -4289,6 +4525,236 @@ untracked fun getMinActiveTick(): Tick {
   gUnsafeFree(contexts);
   gGlobalUnlock();
   minTick
+}
+
+const kDefaultRunNamedContextMaxRetries: Int = 64;
+
+class NamedContextContentionError(
+  name: String,
+  attempts: Int,
+) extends Exception {
+  fun toString(): String {
+    `runNamedContext('${this.name}') exceeded ${
+      this.attempts
+    } optimistic CAS retries`
+  }
+}
+
+// Untracked because these read/mutate global `Contexts.named` state outside
+// tracked dependencies (preventing CSE from merging consecutive lookups).
+@allow_tracked_call
+untracked fun registerNamedContext(
+  name: String,
+  ctx: Context,
+  isSync: Bool = false,
+): void {
+  invariant(
+    gHasContext(),
+    "registerNamedContext requires initialized global Contexts (call gContextInit first)",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    new_contexts = c.withNamed(name, ctx);
+    gContextsReplaceNoLock(new_contexts, sync);
+    gGlobalUnlock();
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+    throw exn
+  };
+  contexts.each(gUnsafeFree);
+}
+
+@allow_tracked_call
+untracked fun removeNamedContext(name: String, isSync: Bool = false): void {
+  if (!gHasContext()) return void;
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.named.containsKey(name)) {
+      new_contexts = c.withoutNamed(name);
+      gContextsReplaceNoLock(new_contexts, sync);
+    };
+    gGlobalUnlock();
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+    throw exn
+  };
+  contexts.each(gUnsafeFree);
+}
+
+// Pinned read-only view of all named contexts backed by the `Contexts` root
+// already held alive by `runNamedContextWithView`. Any `Context` borrowed via
+// `maybeGet`/`get` stays pinned in shared persistent memory until AFTER the
+// enclosing transaction commits (`gContextsReplaceNoLock`), making zero-copy
+// `MountHandle::mount` / `sync` / `rebindSource` from one or more named
+// producers completely UAF-free with no extra locks.
+//
+// Callers must NOT let borrowed `Context` snapshots or persistent `File`
+// values read from them escape the enclosing callback.
+class NamedContextsView(private contexts: Contexts) {
+  fun maybeGet(name: String): ?Context {
+    this.contexts.maybeGetNamed(name)
+  }
+
+  fun get(name: String): Context {
+    this.contexts.maybeGetNamed(name) match {
+    | None() -> invariant_violation(`Named context '${name}' does not exist`)
+    | Some(c) -> c
+    }
+  }
+}
+
+// Note on `gHasContext()` before `gGlobalLock()` below: `gContextInit` is a
+// monotonic one-time process initialization (`ginfo->contexts` transitions
+// `NULL -> non-NULL` once and is never reset back to `NULL`), and
+// `SKIP_has_context` itself acquires the non-recursive `sk_global_lock`.
+// Checking `gHasContext()` before locking is therefore both deadlock-free and
+// free of `non-NULL -> NULL` TOCTOU races.
+
+// Safely inspect a named context snapshot while pinning the backing `Contexts`
+// root in shared persistent memory for the entire duration of `f` (mirroring
+// `withContext`). Callers must NOT let the borrowed `Context` (or any
+// `MountHandle` view borrowing from it that outlives `f`, nor borrowed
+// persistent `File`s returned in `T`) escape `f` — to sync a named consumer
+// from named producers, use `runNamedContextWithView` instead.
+@allow_tracked_call
+untracked fun withNamedContext<T>(name: String, f: (?Context) -> T): T {
+  if (!gHasContext()) return f(None());
+  contexts = gUnsafeContextsGet();
+  try {
+    res = f(contexts.maybeGetNamed(name));
+    gUnsafeFree(contexts);
+    res
+  } catch {
+  | exn ->
+    gUnsafeFree(contexts);
+    throw exn
+  }
+}
+
+// Run a mutation pass on an isolated named context outside the global lock
+// with a pinned `NamedContextsView` of all sibling named contexts (backed by
+// the same pinned `contexts0` root, kept alive until AFTER
+// `gContextsReplaceNoLock` commits). This makes zero-copy cross-context
+// `MountHandle::mount` / `sync` / `rebindSource` between named contexts safe
+// against concurrent commits.
+//
+// `f` runs optimistically with CAS on monotonic `namedVersions[name]`, so `f`
+// must be idempotent / free of irreversible external side effects on retry.
+// As with `withContext`/`withNamedContext`, `T` must not return references to
+// persistent-heap objects borrowed from `contexts0` without copying/extracting
+// plain values.
+//
+// If `f` does not mutate the context (`mutationSeq` unchanged), returns
+// immediately without acquiring the global lock or replacing `Contexts`.
+// On sustained contention beyond `maxRetries` attempts, throws
+// `NamedContextContentionError`.
+@allow_tracked_call
+untracked fun runNamedContextWithView<T>(
+  name: String,
+  f: (mutable Context, NamedContextsView) -> T,
+  isSync: Bool = false,
+  maxRetries: Int = kDefaultRunNamedContextMaxRetries,
+): T {
+  invariant(
+    gHasContext(),
+    "runNamedContextWithView requires initialized global Contexts (call gContextInit first)",
+  );
+  invariant(
+    maxRetries >= 1,
+    "runNamedContextWithView requires maxRetries >= 1",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  attempts = 0;
+  loop {
+    !attempts = attempts + 1;
+    // Pin `contexts0` across `mclone()`, `f(mctx, view)`, `mctx.clone()`, AND
+    // the eventual `gContextsReplaceNoLock` so persistent subtrees borrowed by
+    // `mctx` / `committed` (including any zero-copy `MountHandle` synced from
+    // `view`) cannot be freed concurrently before being re-interned.
+    contexts0 = gUnsafeContextsGet();
+    (res, committedOpt, baseVer) = try {
+      (base, ver) = contexts0.maybeGetNamedWithVersion(name) match {
+      | None() -> invariant_violation(`Named context '${name}' does not exist`)
+      | Some(pair) -> pair
+      };
+      baseSeq = base.getMutationSeq();
+      mctx = base.mclone();
+      r = f(mctx, NamedContextsView(contexts0));
+      committed = if (mctx.getMutationSeq() == baseSeq) {
+        None()
+      } else {
+        Some(mctx.clone())
+      };
+      (r, committed, ver)
+    } catch {
+    | exn ->
+      gUnsafeFree(contexts0);
+      throw exn
+    };
+    committedOpt match {
+    | None() ->
+      gUnsafeFree(contexts0);
+      return res
+    | Some(committed) ->
+      gGlobalLock();
+      contexts1: ?Contexts = None();
+      (committedOk, stillExists) = try {
+        c1 = gContextsGetNoLock();
+        !contexts1 = Some(c1);
+        curVerOpt = c1.namedVersions.maybeGet(name);
+        if (curVerOpt == Some(baseVer)) {
+          new_contexts = c1.withNamed(name, committed);
+          gContextsReplaceNoLock(new_contexts, sync);
+          (true, true)
+        } else {
+          (false, curVerOpt.isSome())
+        }
+      } catch {
+      | exn ->
+        gGlobalUnlock();
+        contexts1.each(gUnsafeFree);
+        gUnsafeFree(contexts0);
+        throw exn
+      };
+      gGlobalUnlock();
+      contexts1.each(gUnsafeFree);
+      gUnsafeFree(contexts0);
+      if (committedOk) {
+        return res
+      };
+      if (!stillExists) {
+        invariant_violation(`Named context '${name}' was removed during update`)
+      };
+      if (attempts >= maxRetries) {
+        throw NamedContextContentionError(name, attempts)
+      }
+    }
+  }
+}
+
+// Run a mutation pass on an isolated named context outside the global lock
+// (convenience wrapper over `runNamedContextWithView` when sibling named
+// contexts are not needed).
+@allow_tracked_call
+untracked fun runNamedContext<T>(
+  name: String,
+  f: mutable Context -> T,
+  isSync: Bool = false,
+  maxRetries: Int = kDefaultRunNamedContextMaxRetries,
+): T {
+  runNamedContextWithView(name, (ctx, _view) -> f(ctx), isSync, maxRetries)
 }
 
 @debug
@@ -4714,7 +5180,7 @@ fun withRegion<T>(
   context.requireWritable();
   if (isLocalGCEnabled()) {
     (icontext, copiedResult) = gcWithRegion(context.clone(), f);
-    context.replaceFromSaved(icontext);
+    context.replaceFromSaved(icontext, false);
     return copiedResult
   };
   // Snapshot the parent-obstack state before creating the child region so an
@@ -4728,14 +5194,14 @@ fun withRegion<T>(
     fresult = f(saved, context);
     copied = destroyObstackWithValue(saved, (context.clone(), fresult));
     (icontext, copiedResult) = copied;
-    context.replaceFromSaved(icontext);
+    context.replaceFromSaved(icontext, false);
     copiedResult
   } catch {
   | exn ->
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      context.replaceFromSaved(pre);
+      context.replaceFromSaved(pre, false);
       replaceExn(cexn);
       throw cexn
     | None() -> throw exn
@@ -4852,7 +5318,7 @@ fun withCollectedRegion<T: frozen, R: frozen>(
       );
       done match {
       | Some(finalResult) ->
-        context.replaceFromSaved(nextCtx);
+        context.replaceFromSaved(nextCtx, false);
         return finalResult
       | None() ->
         !ctxSnap = nextCtx;
@@ -4877,7 +5343,7 @@ fun withCollectedRegion<T: frozen, R: frozen>(
       // Keep only the final context and result (dropping scratch state T)
       // before copying into the parent obstack.
       copied = destroyObstackWithValue(saved, (icontext, finalResult));
-      context.replaceFromSaved(copied.i0);
+      context.replaceFromSaved(copied.i0, false);
       return copied.i1
     | Success((icontext, next, None())) ->
       start = if (profile) Time.time_ns() else 0;
@@ -4989,7 +5455,7 @@ fun destroyObstackWithValueCheckContext<T>(
     (contextOpt.map(ctx -> ctx.clone()), value),
   );
   icontextOpt.each(icontext ->
-    contextOpt.fromSome().replaceFromSaved(icontext)
+    contextOpt.fromSome().replaceFromSaved(icontext, false)
   );
   value
 }
