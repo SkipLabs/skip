@@ -1942,6 +1942,96 @@ base class EagerDir protected {
     context.setDir(parent);
   }
 
+  // Updates the active key ranges for an existing parent -> child edge and
+  // updates `parent.slices` incrementally in O(log S) (with periodic amortized
+  // compaction at `PURGE_LIMIT`) so out-of-range parent writes immediately stop
+  // waking `childName` (used by `DynamicSlice`).
+  static fun updateChildRanges(
+    context: mutable Context,
+    parentName: DirName,
+    childName: DirName,
+    rangeOpt: ?Array<KeyRange<Key>>,
+  ): void {
+    child = context.unsafeGetEagerDir(childName);
+    oldRanges = mutable Vector<KeyRange<Key>>[];
+    child.parents.maybeGet(parentName) match {
+    | None() -> return void
+    | Some(oldParentArr) ->
+      for (p in oldParentArr) {
+        p.ranges.each(rs -> for (r in rs) oldRanges.push(r))
+      };
+      newParents = FixedSingle::createFromIterator(
+        child.parents.items().map(kv ->
+          if (kv.i0 == parentName) {
+            (kv.i0, kv.i1.map(p -> p with {ranges => rangeOpt}))
+          } else {
+            kv
+          }
+        ),
+      );
+      !child = child with {parents => newParents};
+      context.setDir(child)
+    };
+    parent = context.unsafeGetEagerDir(parentName);
+    newChildDirs = rangeOpt match {
+    | None() -> parent.childDirs.set(childName)
+    | Some _ -> parent.childDirs.remove(childName)
+    };
+    nextPurgeCount = parent.purgeCount + 1;
+    (newSlices, finalPurgeCount) = if (
+      !parent.slices.hasCompactedMaps() &&
+      nextPurgeCount < PURGE_LIMIT
+    ) {
+      s = parent.slices;
+      for (r in oldRanges) {
+        !s = s.removeInRange(r.start, r.end, childName)
+      };
+      rangeOpt.each(rs ->
+        for (r in rs) {
+          !s = s.addNoCompact(r.start, r.end, childName)
+        }
+      );
+      (s, nextPurgeCount)
+    } else {
+      // Amortized rebuild when compacted maps exist or purgeCount reaches
+      // PURGE_LIMIT. Uses `RangeMapList::createFromItems` (uncompacted) so
+      // subsequent slides stay on the O(log S) incremental fast path (P2-2).
+      slicedChildren = SortedSet[childName];
+      for (slice in parent.slices) {
+        for (c in slice.i1) {
+          !slicedChildren = slicedChildren.set(c)
+        }
+      };
+      items = mutable Vector<((Key, Key), DirName)>[];
+      for (c in slicedChildren) {
+        context.unsafeMaybeGetEagerDir(c) match {
+        | None() -> continue
+        | Some(cDir) ->
+          for (pEntry in cDir.parents.items()) {
+            if (pEntry.i0 != parentName) continue;
+            for (p in pEntry.i1) {
+              p.ranges match {
+              | None() -> continue
+              | Some(ranges) ->
+                for (r in ranges) {
+                  items.push(((r.start, r.end), cDir.dirName))
+                }
+              }
+            }
+          }
+        }
+      };
+      (RangeMapList::createFromItems(items.toArray()), 0)
+    };
+    context.setDir(
+      parent with {
+        childDirs => newChildDirs,
+        slices => newSlices,
+        purgeCount => finalPurgeCount,
+      },
+    )
+  }
+
   // The values of `key`, as getIterRaw(key).collect(Array). Point reads are
   // on the hot path of mappers: the common cases, no modification of the key
   // or a single modified source (masking or replacing its fixed row), use no

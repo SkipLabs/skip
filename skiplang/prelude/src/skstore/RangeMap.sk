@@ -296,6 +296,27 @@ base class .RangeMap<+K: Orderable, +V: Orderable> {
       static::node(k1, k2, v, l, r)
     }
   }
+  fun removeInRange<K2: Orderable, V2: Orderable>[K: K2, V: V2](
+    lo: K2,
+    hi: K2,
+    target: V2,
+  ): RangeMap<K2, V2>
+  | Nil() -> Nil()
+  | Node{key1, key2, vset, left, right} ->
+    newLeft = if (lo <= key1) left.removeInRange(lo, hi, target) else left;
+    newRight = if (hi >= key2) right.removeInRange(lo, hi, target) else right;
+    overlaps = !(hi < key1 || lo > key2);
+    newVset = if (overlaps) {
+      kept = mutable Vector<V2>[];
+      removed = false;
+      for (x in vset.values()) {
+        if (x == target) !removed = true else kept.push(x)
+      };
+      if (removed) Rope::createFromItems(kept) else vset
+    } else {
+      vset
+    };
+    static::node(key1, key2, newVset, newLeft, newRight)
 }
 
 class CompactRangeMap<+K: Orderable, +V: Orderable>(
@@ -372,6 +393,30 @@ class .RangeMapList<+K: Orderable, +V: Orderable> private (
       );
     };
     nthis
+  }
+
+  fun addNoCompact<K2: Orderable, V2: Orderable>[K: K2, V: V2](
+    key1: K2,
+    key2: K2,
+    value: V2,
+  ): RangeMapList<K2, V2> {
+    RangeMapList(this.rmap.addSet(key1, key2, Rope[value]), this.rmaps)
+  }
+
+  fun hasCompactedMaps(): Bool {
+    !this.rmaps.isEmpty()
+  }
+
+  fun removeInRange<K2: Orderable, V2: Orderable>[K: K2, V: V2](
+    lo: K2,
+    hi: K2,
+    target: V2,
+  ): RangeMapList<K2, V2> {
+    invariant(
+      this.rmaps.isEmpty(),
+      "RangeMapList::removeInRange requires uncompacted RangeMapList",
+    );
+    RangeMapList(this.rmap.removeInRange(lo, hi, target), this.rmaps)
   }
 
   fun values(): mutable Iterator<((K, K), Array<V>)> {
