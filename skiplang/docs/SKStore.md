@@ -197,6 +197,16 @@ For cyclic/recursive graph reachability and monotone boolean fixpoints where nai
 - **No spurious invalidation**: keep `revision` unchanged when the active node/output/join set did not change, and keep structural keys deterministic (no discovery-order counters).
 - **Differential & perf verification**: every change to `FixpointDir.sk` must keep incremental outputs identical to a fresh cold build on equal inputs (`testFixpointIntensiveIncrementalMatchesCold`, `testBoolFixpointIntensiveIncrementalMatchesCold`) and preserve `O(|dirty|)` evaluation counts (`testFixpointMultiNodeDirtyWavePerformance`).
 
+### Higher-Level Incremental Primitives
+
+Built on top of `EHandle`, `RangeMap`, and persistent AVL trees for sparse sets, moving windows, prefix scans, order-independent sequences, and 2D spatial indexing:
+
+- **`SetDir<K>` (`SetDir.sk`)**: sparse membership set backed by `EHandle<K, VoidFile>`. `contains(ctx, k)` registers a single-key dependency (`O(1)` isolation); `SetDir::project` reference-counts overlapping sources so downstream readers wake only on `0 <-> >=1` transitions. `replace(ctx, added, removed)` filters overlaps; `setAll` scans `O(|current| + |keys|)`.
+- **`DynamicSlice<K, V>` (`DynamicSlice.sk`, `source.dynamicSlice(ctx, window, targetName)`)**: reactive moving window driven by `EHandle<UnitID, SliceWindowFile<K>>`. Sliding `[oldLo, oldHi] -> [newLo, newHi]` writes only leaving/entering fringe keys (`O(log N + |delta|)`) and updates `source.slices` incrementally in `O(log S)` so out-of-window source writes do not wake the slice.
+- **`MonoidTree<K, V, M>` & `PrefixScanDir<K, V, M>` (`MonoidTree.sk`, `PrefixScanDir.sk`)**: persistent weight- and monoid-augmented AVL tree (`O(log N)` `prefixBefore`, `prefixThrough`, `rangeAggregate`, and monotonic `lowerBound`). `PrefixScanDir` short-circuits unchanged measures (`newM == oldM`), tracks query intervals in an `IntervalTree` (with stale-entry pruning), and forbids tracked range reads inside `parallelMap` workers.
+- **`SeqDir<V>` & `MonoidSeqDir<V, M>` (`SeqDir.sk`)**: order-independent sequences keyed by signed+fractional `OrderKey`s (O(1) appends/prepends with transparent renumbering on deep cursor bursts) paired with an identity mirror `byId: EHandle<IID, V>`. `getById` / `mapById` are immune to `moveById` / sibling inserts; `MonoidSeqDir` adds `O(log N)` positional prefix sums and `lowerBound` (registering both prefix and `byId` value dependencies). Tracked positional/rank/prefix reads are not supported inside `parallelMap` workers.
+- **`SpatialDir<K, V>` (`SpatialDir.sk`)**: 2D half-open `Rect` tile-grid index (`atPoint` is `O(1)` single-tile tracked; `inRect` reads only intersecting tiles and deduplicates multi-valued keys by `(key, entryIdx)`). Non-finite `Rect`s are treated as empty and oversized rects/queries fall back to a dedicated bucket / populated-tile scan instead of dense tile fan-out.
+
 ---
 
 ## 5. Subdirectories Inside Mappers
