@@ -68,6 +68,12 @@ static char* shallow_intern_with(char* obj, size_t memsize, size_t leftsize,
   mem += sizeof(uintptr_t);
   memcpy(mem, obj - leftsize, memsize);
   mem = mem + leftsize;
+#ifdef SKIP64
+  if (sk_vtable_arena_active()) {
+    void*** vt_slot = &(container_of(mem, sk_class_inst_t, data)->vtable);
+    *vt_slot = sk_vtable_to_arena(*vt_slot);
+  }
+#endif
 #ifdef SKIP32
   sk_persistent_write(mem, memsize);
 #endif
@@ -288,6 +294,11 @@ static char* SKIP_intern_obj_internal(sk_stack_t* st, char* obj,
   size_t leftsize = uninterned_metadata_byte_size(ty);
   int is_noscan = (ty != epointer_ty) && ((ty->m_refsHintMask & 1) == 0);
   char* result = shallow_intern_with(obj, memsize, leftsize, is_noscan);
+#ifdef SKIP64
+  if (ty == epointer_ty && !sk_is_nofile_mode()) {
+    sk_track_external_pointer_interned();
+  }
+#endif
 
   if (ty != epointer_ty && (ty->m_refsHintMask & 1) != 0) {
     size_t step = (size_t)ty->m_userByteSize;
@@ -527,8 +538,20 @@ void* SKIP_intern_shared(void* obj) {
       (sk_intern_gc_owns_hook == NULL || sk_intern_gc_owns_hook(obj) == 0)) {
 #ifdef SKIP32
     sk_incr_ref_count(obj);
-#endif
     return obj;
+#else
+    if (!sk_is_nofile_mode()) {
+      if (SKIP_is_string(obj)) {
+        return SKIP_intern_string(obj);
+      }
+      if (sk_vtable_arena_active()) {
+        // Fall through to intern static .rodata singleton / empty array via
+        // ro_fwd so state.db holds zero binary .rodata pointers.
+        goto do_intern_loop;
+      }
+    }
+    return obj;
+#endif
   }
 
 #ifdef SKIP32
@@ -561,17 +584,37 @@ void* SKIP_intern_shared(void* obj) {
     range_span = range_high > range_low ? range_high - range_low : 0;
     if ((uint64_t)(uintptr_t)obj - range_low >= range_span &&
         (sk_intern_gc_owns_hook == NULL || sk_intern_gc_owns_hook(obj) == 0)) {
-      sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
 #ifdef SKIP32
+      sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
       sk32_intern_active = 0;
       sk32_intern_pages = NULL;
       sk32_intern_nbr_pages = 0;
       if (sk_intern_gc_oom_resume_hook != NULL) sk_intern_gc_oom_resume_hook();
       sk_incr_ref_count(obj);
-#endif
       return obj;
+#else
+      if (!sk_is_nofile_mode()) {
+        if (SKIP_is_string(obj)) {
+          sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
+          return SKIP_intern_string(obj);
+        }
+        if (sk_vtable_arena_active()) {
+          goto have_pages;
+        }
+      }
+      sk_free_size(pages, sizeof(sk_cell_t) * nbr_pages);
+      return obj;
+#endif
     }
   }
+#ifdef SKIP64
+  goto have_pages;
+do_intern_loop:
+  pages = NULL;
+  range_low = 0;
+  range_span = 0;
+have_pages:;
+#endif
 
 #ifdef SKIP64
   sk_intern_tls_t local_holder;
@@ -641,6 +684,42 @@ void* SKIP_intern_shared(void* obj) {
       if (!sk_is_static(toCopy)) {
         sk_incr_ref_count(toCopy);
       }
+#ifdef SKIP64
+      else if (!sk_is_nofile_mode()) {
+        if (SKIP_is_string(toCopy)) {
+          // Never leave a pointer to a binary .rodata string literal inside
+          // state.db: intern it into binfo->str_tab.
+          *delayed.slot = SKIP_intern_string(toCopy);
+        } else if (sk_vtable_arena_active()) {
+          // Never leave a pointer to a binary .rodata singleton / empty array
+          // inside state.db. Reuse the registry's canonical .blobs instance
+          // for registered singletons so stateless values (None, Nil, Array[],
+          // stateless closures) are allocated at most once per state.db.
+          void* canon = NULL;
+          uint32_t sidx = 0;
+          if (sk_singleton_lookup(toCopy, &canon, &sidx)) {
+            if (canon != NULL) {
+              *delayed.slot = canon;
+              sk_incr_ref_count(canon);
+            } else {
+              void* interned_ptr = SKIP_intern_obj_internal(st, toCopy, 1);
+              sk_singleton_store(sidx, interned_ptr);
+              *delayed.slot = interned_ptr;
+            }
+          } else {
+            void* existing = sk_ro_fwd_find(&ro_fwd, toCopy);
+            if (existing != NULL) {
+              *delayed.slot = existing;
+              sk_incr_ref_count(existing);
+            } else {
+              void* interned_ptr = SKIP_intern_obj_internal(st, toCopy, 1);
+              sk_ro_fwd_put(&ro_fwd, toCopy, interned_ptr);
+              *delayed.slot = interned_ptr;
+            }
+          }
+        }
+      }
+#endif
 
       continue;
     }
@@ -760,6 +839,11 @@ void* SKIP_intern_shared(void* obj) {
 
 void* SKIP_intern(void* obj) {
   return sk_new_const(obj);
+}
+
+void* SKIP_intern_named_const(void* obj, uint64_t name_hash_lo,
+                              uint64_t name_hash_hi) {
+  return sk_new_named_const((char*)obj, name_hash_lo, name_hash_hi);
 }
 
 sk_list_t* sk_external_pointers = NULL;

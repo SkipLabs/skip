@@ -227,6 +227,22 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
 "$runtime_test_dir/blobs-dedup"
 
 clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+  -Wl,--gc-sections -fsanitize=undefined -fsanitize-trap=all -pthread \
+  "$runtime_test_sources/persistent_type_catalog.c" \
+  -o "$runtime_test_dir/persistent-type-catalog"
+"$runtime_test_dir/persistent-type-catalog"
+
+clang -std=c2x -O2 -g -Wall -Wextra -Werror -fvisibility=hidden \
+  -ffunction-sections -fdata-sections -shared -fPIC -DBUILD_SHARED_LIB \
+  -Wl,--gc-sections -Wl,--build-id -pthread \
+  "$runtime_test_sources/persistent_so_concurrent_aslr.c" \
+  -o "$runtime_test_dir/libpersistent_so_aslr.so"
+clang -std=c2x -O2 -g -Wall -Wextra -Werror -pthread \
+  "$runtime_test_sources/persistent_so_concurrent_aslr.c" -ldl \
+  -o "$runtime_test_dir/persistent-so-aslr"
+"$runtime_test_dir/persistent-so-aslr" "$runtime_test_dir/libpersistent_so_aslr.so"
+
+clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   -Wl,--gc-sections -pthread "$runtime_test_sources/persistent_segments_reclaim.c" \
   -o "$runtime_test_dir/segments-reclaim"
 "$runtime_test_dir/segments-reclaim"

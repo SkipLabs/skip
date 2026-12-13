@@ -7,6 +7,10 @@
 
 #include "../palloc.c"
 
+void sk_free_root(Contexts root) {
+  (void)root;
+}
+
 int main(void) {
   char path[] = "/tmp/test-palloc-mutex-XXXXXX";
   int initial = mkstemp(path);

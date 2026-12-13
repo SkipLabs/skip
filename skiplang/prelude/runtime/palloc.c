@@ -27,6 +27,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <dlfcn.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -51,12 +52,16 @@
 // macOS refuses fixed mappings below 0x7000000000 with EPERM.
 #define BOTTOM_ADDR ((void*)0x0000010000000000)
 #define BLOBS_BOTTOM_ADDR ((void*)0x0000020000000000)
+#define VTABLE_ARENA_ADDR ((void*)0x0000030000000000)
 #else
 #define BOTTOM_ADDR ((void*)0x0000001000000000)
 #define BLOBS_BOTTOM_ADDR ((void*)0x0000010000000000)
+#define VTABLE_ARENA_ADDR ((void*)0x0000020000000000)
 #endif
+#define VTABLE_ARENA_SIZE ((size_t)256 * 1024 * 1024)
 #define BLOBS_INITIAL_CAPACITY (1024L * 1024L * 4L)
 #define FTABLE_SIZE 512
+_Static_assert(sizeof(void*) == 8, "palloc.c requires 64-bit pointers");
 _Static_assert(SK_ALLOC_SLOT_COUNT <= FTABLE_SIZE,
                "persistent free table too small");
 
@@ -211,12 +216,18 @@ int sk_is_locked = 0;
 // global lock (available on all platforms so helpers never bypass or deadlock).
 static __thread int sk_thread_has_lock = 0;
 
+int sk_thread_holds_global_lock(void) {
+  return sk_thread_has_lock;
+}
+
 void sk_check_has_lock() {
   if ((ginfo->fileName != NULL) && !sk_thread_has_lock) {
     fprintf(stderr, "INTERNAL ERROR: unsafe operation\n");
     SKIP_throw_cruntime(ERROR_INTERNAL_LOCK);
   }
 }
+
+static void sk_sync_vtable_arena_locked(void);
 
 #ifdef __APPLE__
 // macOS has no robust process-shared mutexes: a process dying while holding
@@ -226,14 +237,53 @@ void sk_check_has_lock() {
 // lease (see sk_load_mapping). An flock belongs to the open file description,
 // shared by all threads, so a process-local mutex serializes threads first.
 static int sk_global_lock_fd = -1;
+static pid_t sk_global_lock_pid = -1;
+static char* sk_global_lock_path = NULL;
 static pthread_mutex_t sk_global_thread_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t sk_global_lock_atfork_once = PTHREAD_ONCE_INIT;
 
 static int sk_flock(int fd, int operation);
+
+static void sk_global_lock_atfork_child(void) {
+  pthread_mutex_init(&sk_global_thread_lock, NULL);
+  if (sk_global_lock_fd >= 0) {
+    close(sk_global_lock_fd);
+    sk_global_lock_fd = -1;
+  }
+  sk_is_locked = 0;
+  sk_thread_has_lock = 0;
+  sk_global_lock_pid = 0;
+}
+
+static void sk_global_lock_register_atfork(void) {
+  (void)pthread_atfork(NULL, NULL, sk_global_lock_atfork_child);
+}
+
+static void sk_global_lock_reopen_if_forked(void) {
+  pid_t cur_pid = getpid();
+  if (sk_global_lock_fd >= 0 && sk_global_lock_pid == cur_pid) {
+    return;
+  }
+  if (sk_global_lock_path == NULL) {
+    return;
+  }
+  if (sk_global_lock_fd >= 0) {
+    close(sk_global_lock_fd);
+    sk_global_lock_fd = -1;
+  }
+  sk_global_lock_fd =
+      open(sk_global_lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (sk_global_lock_fd >= 0) {
+    sk_global_lock_pid = cur_pid;
+  }
+}
 
 // The mutex in the mapping is unused on macOS.
 void sk_global_lock_init() {}
 
 static void sk_global_lock_open(const char* fileName) {
+  pthread_once(&sk_global_lock_atfork_once, sk_global_lock_register_atfork);
+  pid_t cur_pid = getpid();
   size_t length = strlen(fileName);
   char* lockName = malloc(length + sizeof(".lock"));
   if (lockName == NULL) {
@@ -242,36 +292,103 @@ static void sk_global_lock_open(const char* fileName) {
   }
   memcpy(lockName, fileName, length);
   memcpy(lockName + length, ".lock", sizeof(".lock"));
-  sk_global_lock_fd = open(lockName, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  if (sk_global_lock_fd == -1) {
-    perror("ERROR: could not open persistent lock file");
+  if (sk_global_lock_pid == cur_pid && sk_thread_has_lock) {
+    if (sk_global_lock_fd >= 0 && sk_global_lock_path != NULL &&
+        strcmp(sk_global_lock_path, lockName) == 0) {
+      free(lockName);
+      return;
+    }
+    fprintf(stderr,
+            "Internal error: switching persistent lock file while locked\n");
+    free(lockName);
     exit(ERROR_LOCKING);
   }
-  free(lockName);
+  pthread_mutex_lock(&sk_global_thread_lock);
+  if (sk_global_lock_fd >= 0 && sk_global_lock_pid == cur_pid &&
+      sk_global_lock_path != NULL &&
+      strcmp(sk_global_lock_path, lockName) == 0) {
+    pthread_mutex_unlock(&sk_global_thread_lock);
+    free(lockName);
+    return;
+  }
+  if (sk_global_lock_pid != cur_pid) {
+    sk_is_locked = 0;
+    sk_thread_has_lock = 0;
+  } else if (sk_is_locked) {
+    pthread_mutex_unlock(&sk_global_thread_lock);
+    fprintf(stderr,
+            "Internal error: switching persistent lock file while locked\n");
+    free(lockName);
+    exit(ERROR_LOCKING);
+  }
+  if (sk_global_lock_fd >= 0) {
+    close(sk_global_lock_fd);
+    sk_global_lock_fd = -1;
+  }
+  sk_global_lock_fd = open(lockName, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (sk_global_lock_fd == -1) {
+    pthread_mutex_unlock(&sk_global_thread_lock);
+    perror("ERROR: could not open persistent lock file");
+    free(lockName);
+    exit(ERROR_LOCKING);
+  }
+  sk_global_lock_pid = cur_pid;
+  free(sk_global_lock_path);
+  sk_global_lock_path = lockName;
+  pthread_mutex_unlock(&sk_global_thread_lock);
 }
 
 void sk_global_lock() {
-  if (ginfo->fileName == NULL) {
+  if (ginfo == NULL || ginfo->fileName == NULL) {
     return;
   }
 
-  if (pthread_mutex_lock(&sk_global_thread_lock) != 0 ||
-      sk_flock(sk_global_lock_fd, LOCK_EX) != 0) {
+  if (pthread_mutex_lock(&sk_global_thread_lock) != 0) {
+    perror("Internal error: locking failed");
+    exit(ERROR_LOCKING);
+  }
+  sk_global_lock_reopen_if_forked();
+  if (sk_global_lock_fd < 0 || sk_flock(sk_global_lock_fd, LOCK_EX) != 0) {
+    pthread_mutex_unlock(&sk_global_thread_lock);
     perror("Internal error: locking failed");
     exit(ERROR_LOCKING);
   }
   sk_is_locked = 1;
   sk_thread_has_lock = 1;
+  sk_sync_vtable_arena_locked();
+}
+
+int sk_global_trylock(void) {
+  if (ginfo == NULL || ginfo->fileName == NULL) {
+    return 1;
+  }
+  if (sk_global_lock_fd < 0 && sk_global_lock_path == NULL) {
+    return 0;
+  }
+  if (pthread_mutex_trylock(&sk_global_thread_lock) != 0) {
+    return 0;
+  }
+  sk_global_lock_reopen_if_forked();
+  if (sk_global_lock_fd < 0 ||
+      sk_flock(sk_global_lock_fd, LOCK_EX | LOCK_NB) != 0) {
+    pthread_mutex_unlock(&sk_global_thread_lock);
+    return 0;
+  }
+  sk_is_locked = 1;
+  sk_thread_has_lock = 1;
+  sk_sync_vtable_arena_locked();
+  return 1;
 }
 
 void sk_global_unlock() {
-  if (ginfo->fileName == NULL) {
+  if (ginfo == NULL || ginfo->fileName == NULL) {
     return;
   }
 
   sk_is_locked = 0;
   sk_thread_has_lock = 0;
-  if (sk_flock(sk_global_lock_fd, LOCK_UN) != 0 ||
+  if (sk_global_lock_fd < 0 || sk_global_lock_pid != getpid() ||
+      sk_flock(sk_global_lock_fd, LOCK_UN) != 0 ||
       pthread_mutex_unlock(&sk_global_thread_lock) != 0) {
     perror("Internal error: global unlocking failed");
     exit(ERROR_LOCKING);
@@ -291,7 +408,7 @@ void sk_global_lock_init() {
 }
 
 void sk_global_lock() {
-  if (ginfo->fileName == NULL) {
+  if (ginfo == NULL || ginfo->fileName == NULL) {
     return;
   }
 
@@ -300,14 +417,19 @@ void sk_global_lock() {
   if (code == 0) {
     sk_is_locked = 1;
     sk_thread_has_lock = 1;
+    sk_sync_vtable_arena_locked();
     return;
   }
 
 #ifndef __APPLE__
   if (code == EOWNERDEAD) {
-    pthread_mutex_consistent(gmutex);
+    if (pthread_mutex_consistent(gmutex) != 0) {
+      perror("Internal error: mutex recovery failed");
+      exit(ERROR_LOCKING);
+    }
     sk_is_locked = 1;
     sk_thread_has_lock = 1;
+    sk_sync_vtable_arena_locked();
     return;
   }
 #endif
@@ -316,8 +438,34 @@ void sk_global_lock() {
   exit(ERROR_LOCKING);
 }
 
+int sk_global_trylock(void) {
+  if (ginfo == NULL || ginfo->fileName == NULL) {
+    return 1;
+  }
+  int code = pthread_mutex_trylock(gmutex);
+  if (code == 0) {
+    sk_is_locked = 1;
+    sk_thread_has_lock = 1;
+    sk_sync_vtable_arena_locked();
+    return 1;
+  }
+#ifndef __APPLE__
+  if (code == EOWNERDEAD) {
+    if (pthread_mutex_consistent(gmutex) != 0) {
+      (void)pthread_mutex_unlock(gmutex);
+      return 0;
+    }
+    sk_is_locked = 1;
+    sk_thread_has_lock = 1;
+    sk_sync_vtable_arena_locked();
+    return 1;
+  }
+#endif
+  return 0;
+}
+
 void sk_global_unlock() {
-  if (ginfo->fileName == NULL) {
+  if (ginfo == NULL || ginfo->fileName == NULL) {
     return;
   }
 
@@ -746,21 +894,34 @@ typedef struct file_mapping file_mapping_t;
 // derives it from the linked contents, so it is stable when the same inputs
 // are rebuilt (e.g. in a fresh checkout) and changes with any change to code,
 // runtime, layouts, flags or toolchain (#1606).
-#define SK_MAPPING_MAGIC 0x35504d4e504b53ULL  // "SKPNMP5" (little-endian)
-#define SK_BLOBS_MAGIC 0x34424c42504b53ULL    // "SKPBLB4" (little-endian)
+#define SK_MAPPING_MAGIC 0x37504d4e504b53ULL  // "SKPNMP7" (little-endian)
+#define SK_BLOBS_MAGIC 0x35424c42504b53ULL    // "SKPBLB5" (little-endian)
 #define SK_BUILD_ID_MAX 64
+#define SK_JOURNAL_FLAG_VALID (1u << 0)
 
 typedef struct {
   uint64_t magic;
   file_mapping_t* bottom_addr;
   uint64_t db_nonce;
+  uint64_t image_base;
+  uint64_t runtime_abi_hash;
   uint32_t build_id_size;
+  uint32_t reload_in_progress;
   unsigned char build_id[SK_BUILD_ID_MAX];
+  // Rollback journal written before reload_in_progress = 1 so a first_user
+  // reopening after a crash during reload can cleanly undo the partial append.
+  uint32_t journal_type_count;
+  uint32_t journal_vtable_arena_head;
+  uint32_t journal_build_id_size;
+  uint32_t journal_flags;
+  uint64_t journal_image_base;
+  unsigned char journal_build_id[SK_BUILD_ID_MAX];
 } file_mapping_header_t;
 
 typedef struct blob_mapping {
   uint64_t magic;
   uint64_t db_nonce;
+  uint64_t runtime_abi_hash;
   void* bottom_addr;
   size_t capacity;
   binfo_t binfo_data;
@@ -774,6 +935,29 @@ struct file_mapping {
   uint64_t gid;
   size_t capacity;
   void** pconsts;
+  size_t pconsts_len;
+  // Append-only persistent type registry (lives in dedicated 64 KiB extents
+  // in .blobs). Every class registered in this state.db has an immutable
+  // [arena_offset, arena_offset + slot_capacity) slot inside VTABLE_ARENA_ADDR.
+  sk_persisted_type_desc_t* type_entries;
+  uint32_t type_count;
+  uint32_t type_cap;
+  size_t type_entries_bytes;
+  // Immutable append-only 64 KiB extents holding saved SKIP_gc_type_t copies
+  // (never moved or freed so sentinel vtables remain valid across growths and
+  // across concurrent processes).
+  uint8_t* type_gctype_cur;
+  size_t type_gctype_off;
+  size_t type_gctype_cur_cap;
+  size_t type_gctype_total_bytes;
+  uint32_t vtable_arena_head;
+  uint32_t live_external_pointers;
+  // Name-keyed persistent constants table (lives in dedicated 64 KiB extent
+  // in .blobs).
+  sk_const_entry_t* const_tab;
+  size_t const_tab_cap;
+  size_t const_tab_len;
+  size_t const_tab_bytes;
   char persistent_fileName[1];
 };
 _Static_assert(sizeof(blob_mapping_t) <= SK_SEG_SIZE,
@@ -792,6 +976,220 @@ static int sk_flock(int fd, int operation) {
   while ((rv = flock(fd, operation)) != 0 && errno == EINTR) {
   }
   return rv;
+}
+
+// Serializes the LOCK_EX|LOCK_NB first-user probe against the non-atomic
+// flock(LOCK_EX) -> flock(LOCK_SH) downgrade window. On Linux, F_OFD_SETLKW
+// is independent of flock(2); on macOS/BSD (where fcntl F_SETLKW conflicts
+// with flock(2) on the same vnode), we use a dedicated `<file>.txlock`
+// sidecar with flock(2).
+static pthread_mutex_t sk_transition_thread_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#if defined(F_OFD_SETLKW) && !defined(__APPLE__)
+static void sk_data_transition_open(const char* fileName) {
+  (void)fileName;
+}
+
+static void sk_data_transition_lock(int fd) {
+  pthread_mutex_lock(&sk_transition_thread_lock);
+  struct flock fl;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = 0;
+  fl.l_len = 1;
+  int rv;
+  while ((rv = fcntl(fd, F_OFD_SETLKW, &fl)) != 0 && errno == EINTR) {
+  }
+  if (rv != 0) {
+    pthread_mutex_unlock(&sk_transition_thread_lock);
+    perror("ERROR: could not lock persistent lease transition");
+    exit(ERROR_LOCKING);
+  }
+}
+
+static void sk_data_transition_unlock(int fd) {
+  struct flock fl;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_UNLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = 0;
+  fl.l_len = 1;
+  int rv;
+  while ((rv = fcntl(fd, F_OFD_SETLK, &fl)) != 0 && errno == EINTR) {
+  }
+  if (rv != 0) {
+    perror("ERROR: could not unlock persistent lease transition");
+    exit(ERROR_LOCKING);
+  }
+  pthread_mutex_unlock(&sk_transition_thread_lock);
+}
+#else
+static int sk_transition_lock_fd = -1;
+static pid_t sk_transition_lock_pid = -1;
+static char* sk_transition_lock_path = NULL;
+static pthread_once_t sk_transition_lock_atfork_once = PTHREAD_ONCE_INIT;
+
+static void sk_transition_lock_atfork_child(void) {
+  pthread_mutex_init(&sk_transition_thread_lock, NULL);
+  if (sk_transition_lock_fd >= 0) {
+    close(sk_transition_lock_fd);
+    sk_transition_lock_fd = -1;
+  }
+  sk_transition_lock_pid = 0;
+}
+
+static void sk_transition_lock_register_atfork(void) {
+  (void)pthread_atfork(NULL, NULL, sk_transition_lock_atfork_child);
+}
+
+static void sk_data_transition_open(const char* fileName) {
+  if (fileName == NULL) return;
+  pthread_once(&sk_transition_lock_atfork_once,
+               sk_transition_lock_register_atfork);
+  pid_t cur_pid = getpid();
+  size_t length = strlen(fileName);
+  char* lockName = malloc(length + sizeof(".txlock"));
+  if (lockName == NULL) {
+    perror("malloc");
+    exit(ERROR_LOCKING);
+  }
+  memcpy(lockName, fileName, length);
+  memcpy(lockName + length, ".txlock", sizeof(".txlock"));
+  pthread_mutex_lock(&sk_transition_thread_lock);
+  if (sk_transition_lock_fd >= 0 && sk_transition_lock_pid == cur_pid &&
+      sk_transition_lock_path != NULL &&
+      strcmp(sk_transition_lock_path, lockName) == 0) {
+    pthread_mutex_unlock(&sk_transition_thread_lock);
+    free(lockName);
+    return;
+  }
+  if (sk_transition_lock_fd >= 0) {
+    close(sk_transition_lock_fd);
+    sk_transition_lock_fd = -1;
+  }
+  sk_transition_lock_fd = open(lockName, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (sk_transition_lock_fd == -1) {
+    pthread_mutex_unlock(&sk_transition_thread_lock);
+    perror("ERROR: could not open persistent transition lock file");
+    free(lockName);
+    exit(ERROR_LOCKING);
+  }
+  sk_transition_lock_pid = cur_pid;
+  free(sk_transition_lock_path);
+  sk_transition_lock_path = lockName;
+  pthread_mutex_unlock(&sk_transition_thread_lock);
+}
+
+static void sk_data_transition_lock(int fd) {
+  (void)fd;
+  pthread_mutex_lock(&sk_transition_thread_lock);
+  pid_t cur_pid = getpid();
+  if (sk_transition_lock_pid != cur_pid && sk_transition_lock_path != NULL) {
+    if (sk_transition_lock_fd >= 0) {
+      close(sk_transition_lock_fd);
+      sk_transition_lock_fd = -1;
+    }
+    sk_transition_lock_fd =
+        open(sk_transition_lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (sk_transition_lock_fd >= 0) {
+      sk_transition_lock_pid = cur_pid;
+    }
+  }
+  if (sk_transition_lock_fd < 0 ||
+      sk_flock(sk_transition_lock_fd, LOCK_EX) != 0) {
+    pthread_mutex_unlock(&sk_transition_thread_lock);
+    perror("ERROR: could not lock persistent lease transition");
+    exit(ERROR_LOCKING);
+  }
+}
+
+static void sk_data_transition_unlock(int fd) {
+  (void)fd;
+  if (sk_transition_lock_fd < 0 || sk_transition_lock_pid != getpid() ||
+      sk_flock(sk_transition_lock_fd, LOCK_UN) != 0) {
+    perror("ERROR: could not unlock persistent lease transition");
+    exit(ERROR_LOCKING);
+  }
+  pthread_mutex_unlock(&sk_transition_thread_lock);
+}
+#endif
+
+static uint64_t sk_abi_fnv(uint64_t h, uint64_t v) {
+  h ^= v;
+  return h * UINT64_C(1099511628211);
+}
+
+// Deterministic fingerprint of the runtime's persistent heap ABI, platform,
+// fixed mapping addresses, and persisted struct layouts. Verified on every
+// open even when cross-binary hot reload bypasses the exact build-id match.
+static uint64_t sk_runtime_abi_hash(void) {
+  uint64_t h = UINT64_C(14695981039346656037);
+#if defined(__linux__)
+  h = sk_abi_fnv(h, 1);
+#elif defined(__APPLE__)
+  h = sk_abi_fnv(h, 2);
+#else
+  h = sk_abi_fnv(h, 3);
+#endif
+#if defined(__x86_64__)
+  h = sk_abi_fnv(h, 1);
+#elif defined(__aarch64__)
+  h = sk_abi_fnv(h, 2);
+#else
+  h = sk_abi_fnv(h, 3);
+#endif
+#ifdef __BYTE_ORDER__
+  h = sk_abi_fnv(h, (uint64_t)__BYTE_ORDER__);
+#endif
+  h = sk_abi_fnv(h, sizeof(void*));
+  h = sk_abi_fnv(h, sizeof(size_t));
+  h = sk_abi_fnv(h, sizeof(ginfo_t));
+  h = sk_abi_fnv(h, offsetof(ginfo_t, contexts));
+  h = sk_abi_fnv(h, offsetof(ginfo_t, head));
+  h = sk_abi_fnv(h, offsetof(ginfo_t, end));
+  h = sk_abi_fnv(h, sizeof(binfo_t));
+  h = sk_abi_fnv(h, offsetof(binfo_t, head));
+  h = sk_abi_fnv(h, offsetof(binfo_t, str_tab));
+  h = sk_abi_fnv(h, sizeof(sk_pool_t));
+  h = sk_abi_fnv(h, sizeof(sk_seg_t));
+  h = sk_abi_fnv(h, SK_SEG_HDR_SIZE);
+  h = sk_abi_fnv(h, SK_PARTIAL_BUCKETS);
+  h = sk_abi_fnv(h, sizeof(file_mapping_header_t));
+  h = sk_abi_fnv(h, offsetof(file_mapping_header_t, journal_type_count));
+  h = sk_abi_fnv(h, offsetof(file_mapping_header_t, journal_vtable_arena_head));
+  h = sk_abi_fnv(h, offsetof(file_mapping_header_t, journal_flags));
+  h = sk_abi_fnv(h, sizeof(file_mapping_t));
+  h = sk_abi_fnv(h, offsetof(file_mapping_t, type_count));
+  h = sk_abi_fnv(h, offsetof(file_mapping_t, pconsts_len));
+  h = sk_abi_fnv(h, offsetof(file_mapping_t, const_tab));
+  h = sk_abi_fnv(h, sizeof(blob_mapping_t));
+  h = sk_abi_fnv(h, sizeof(sk_persisted_type_desc_t));
+  h = sk_abi_fnv(h, sizeof(sk_const_entry_t));
+  h = sk_abi_fnv(h, sizeof(SKIP_gc_type_t));
+  h = sk_abi_fnv(h, SK_SMALL_SLOT_COUNT);
+  h = sk_abi_fnv(h, SK_SEG_SIZE);
+  h = sk_abi_fnv(h, FTABLE_SIZE);
+  h = sk_abi_fnv(h, (uint64_t)(uintptr_t)BOTTOM_ADDR);
+  h = sk_abi_fnv(h, (uint64_t)(uintptr_t)BLOBS_BOTTOM_ADDR);
+  h = sk_abi_fnv(h, (uint64_t)(uintptr_t)VTABLE_ARENA_ADDR);
+  return h == 0 ? 1 : h;
+}
+
+static uint32_t sk_cached_build_hash = 0;
+
+static uint32_t sk_compute_build_hash(const unsigned char* bid, uint32_t sz) {
+  if (bid == NULL || sz == 0) return 0;
+  uint32_t h = 2166136261u;
+  for (uint32_t i = 0; i < sz; i++) {
+    h ^= (uint32_t)bid[i];
+    h *= 16777619u;
+  }
+  return h == 0 ? 1u : h;
+}
+
+uint32_t sk_current_build_hash(void) {
+  return sk_cached_build_hash;
 }
 
 /*****************************************************************************/
@@ -850,12 +1248,26 @@ static uint32_t sk_read_build_id(unsigned char* out, uint32_t max) {
   }
   return 0;
 }
+static uint64_t sk_read_image_base(void) {
+  return (uint64_t)(uintptr_t)&__ehdr_start;
+}
 #elif defined(__APPLE__)
 // Mach-O has no GNU build-id; ld64 always records an LC_UUID derived from the
-// linked contents, which plays the same role.
+// linked contents, which plays the same role. Use dladdr() on our own function
+// address so dynamic libraries (.dylib) identify themselves rather than the
+// host executable (e.g. node or python).
+static uint64_t sk_read_image_base(void) {
+  Dl_info info;
+  if (dladdr((const void*)&sk_read_image_base, &info) != 0 &&
+      info.dli_fbase != NULL) {
+    return (uint64_t)(uintptr_t)info.dli_fbase;
+  }
+  return (uint64_t)(uintptr_t)_dyld_get_image_header(0);
+}
+
 static uint32_t sk_read_build_id(unsigned char* out, uint32_t max) {
   const struct mach_header_64* mh =
-      (const struct mach_header_64*)_dyld_get_image_header(0);
+      (const struct mach_header_64*)(uintptr_t)sk_read_image_base();
   if (mh == NULL || mh->magic != MH_MAGIC_64) {
     return 0;
   }
@@ -874,6 +1286,10 @@ static uint32_t sk_read_build_id(unsigned char* out, uint32_t max) {
   return 0;
 }
 #else
+static uint64_t sk_read_image_base(void) {
+  return 0;
+}
+
 static uint32_t sk_read_build_id(unsigned char* out, uint32_t max) {
   (void)out;
   (void)max;
@@ -886,6 +1302,8 @@ static uint32_t sk_read_build_id(unsigned char* out, uint32_t max) {
 static void sk_mapping_identity(file_mapping_header_t* header) {
   memset(header, 0, sizeof(*header));
   header->magic = SK_MAPPING_MAGIC;
+  header->image_base = sk_read_image_base();
+  header->runtime_abi_hash = sk_runtime_abi_hash();
   header->build_id_size = sk_read_build_id(header->build_id, SK_BUILD_ID_MAX);
   if (header->build_id_size == 0) {
     fprintf(stderr,
@@ -893,6 +1311,8 @@ static void sk_mapping_identity(file_mapping_header_t* header) {
             "files require (link with -Wl,--build-id)\n");
     exit(ERROR_MAPPING_VERSION);
   }
+  sk_cached_build_hash =
+      sk_compute_build_hash(header->build_id, header->build_id_size);
 }
 
 /*****************************************************************************/
@@ -1022,6 +1442,7 @@ static void sk_create_blob_mapping(const char* fileName, size_t icapacity,
 
   bmap->magic = SK_BLOBS_MAGIC;
   bmap->db_nonce = nonce;
+  bmap->runtime_abi_hash = sk_runtime_abi_hash();
   bmap->bottom_addr = bmap;
   bmap->capacity = icapacity;
 
@@ -1063,7 +1484,9 @@ static void sk_load_blob_mapping(const char* fileName, uint64_t expected_nonce,
   ssize_t bytes = read(bfd, &bmeta, sizeof(bmeta));
   off_t raw_size = lseek(bfd, 0, SEEK_END);
   if (bytes != (ssize_t)sizeof(bmeta) || bmeta.magic != SK_BLOBS_MAGIC ||
-      bmeta.db_nonce != expected_nonce || raw_size <= 1 ||
+      bmeta.db_nonce != expected_nonce ||
+      bmeta.runtime_abi_hash != sk_runtime_abi_hash() ||
+      bmeta.bottom_addr != (void*)BLOBS_BOTTOM_ADDR || raw_size <= 1 ||
       (size_t)(raw_size - 1) < sizeof(bmeta)) {
     fprintf(stderr,
             "Error: mismatched or truncated blobs file %s; delete %s and "
@@ -1098,6 +1521,133 @@ static void sk_load_blob_mapping(const char* fileName, uint64_t expected_nonce,
 /*****************************************************************************/
 /* Creates a new file mapping. */
 /*****************************************************************************/
+
+static void sk_vtable_arena_init_on_create(file_mapping_t* mapping);
+static void sk_vtable_arena_init_nofile(void);
+static void sk_vtable_arena_init_on_load(file_mapping_t* mapping,
+                                         const char* fileName,
+                                         const file_mapping_header_t* identity,
+                                         int same_build_id, int first_user);
+
+static int sk_defer_lock_downgrade = 0;
+static int sk_holding_ex_data_lock = 0;
+static int sk_reload_tx_open = 0;
+
+void sk_defer_shared_lock_downgrade(int enable) {
+  sk_defer_lock_downgrade = enable ? 1 : 0;
+}
+
+int sk_has_exclusive_data_lock(void) {
+  return sk_holding_ex_data_lock;
+}
+
+void sk_unlock_data_to_shared(void) {
+  if (!sk_holding_ex_data_lock || sk_data_fd < 0) return;
+  sk_data_transition_lock(sk_data_fd);
+  if (sk_flock(sk_data_fd, LOCK_SH) != 0) {
+    sk_data_transition_unlock(sk_data_fd);
+    perror("ERROR: could not share persistent mapping lock");
+    exit(ERROR_LOCKING);
+  }
+  sk_holding_ex_data_lock = 0;
+  sk_data_transition_unlock(sk_data_fd);
+}
+
+static int sk_journal_bounds_valid(const file_mapping_t* m) {
+  return m->header.journal_type_count <= m->type_count &&
+         m->header.journal_type_count <= m->type_cap &&
+         m->header.journal_vtable_arena_head <= VTABLE_ARENA_SIZE &&
+         m->header.journal_build_id_size <= SK_BUILD_ID_MAX;
+}
+
+static void sk_apply_journal_rollback(file_mapping_t* m) {
+  __atomic_store_n(&m->type_count, m->header.journal_type_count,
+                   __ATOMIC_RELEASE);
+  m->vtable_arena_head = m->header.journal_vtable_arena_head;
+  m->header.build_id_size = m->header.journal_build_id_size;
+  memcpy(m->header.build_id, m->header.journal_build_id,
+         sizeof(m->header.build_id));
+  m->header.image_base = m->header.journal_image_base;
+  __sync_synchronize();
+  msync(BOTTOM_ADDR, sizeof(file_mapping_t), MS_SYNC);
+  m->header.reload_in_progress = 0;
+  m->header.journal_flags = 0;
+  __sync_synchronize();
+  msync(BOTTOM_ADDR, SK_OS_PAGE_SIZE, MS_SYNC);
+}
+
+void sk_invalidate_reload_journal(void) {
+  if (!sk_reload_tx_open || ginfo == NULL || ginfo->fileName == NULL) return;
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  if ((m->header.journal_flags & SK_JOURNAL_FLAG_VALID) != 0) {
+    m->header.journal_flags &= ~SK_JOURNAL_FLAG_VALID;
+    __sync_synchronize();
+    msync(BOTTOM_ADDR, SK_OS_PAGE_SIZE, MS_SYNC);
+  }
+}
+
+void sk_finish_persistent_init(void) {
+  sk_defer_lock_downgrade = 0;
+  if (sk_reload_tx_open && ginfo != NULL && ginfo->fileName != NULL) {
+    file_mapping_t* m =
+        (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+    __sync_synchronize();
+    if (binfo != NULL && blobs_base != NULL && binfo->head > blobs_base) {
+      size_t blobs_used = (size_t)(binfo->head - blobs_base);
+      msync(blobs_base, blobs_used, MS_SYNC);
+    }
+    if (ginfo->head > (char*)BOTTOM_ADDR) {
+      size_t data_used = (size_t)(ginfo->head - (char*)BOTTOM_ADDR);
+      msync(BOTTOM_ADDR, data_used, MS_SYNC);
+    }
+    m->header.reload_in_progress = 0;
+    m->header.journal_flags = 0;
+    __sync_synchronize();
+    msync(BOTTOM_ADDR, SK_OS_PAGE_SIZE, MS_SYNC);
+    sk_reload_tx_open = 0;
+  }
+  if (sk_holding_ex_data_lock) {
+    sk_unlock_data_to_shared();
+  }
+}
+
+void sk_abort_persistent_init(void) {
+  sk_defer_lock_downgrade = 0;
+  if (sk_reload_tx_open && ginfo != NULL && ginfo->fileName != NULL) {
+    file_mapping_t* m =
+        (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+    if ((m->header.journal_flags & SK_JOURNAL_FLAG_VALID) != 0 &&
+        sk_journal_bounds_valid(m)) {
+      sk_apply_journal_rollback(m);
+    } else {
+      // Constant table or initial creation was already mutated: keep
+      // reload_in_progress = 1 with journal_flags = 0 so the half-migrated
+      // database is never silently committed.
+      m->header.journal_flags = 0;
+      __sync_synchronize();
+      msync(BOTTOM_ADDR, SK_OS_PAGE_SIZE, MS_SYNC);
+    }
+    sk_reload_tx_open = 0;
+  }
+  if (sk_holding_ex_data_lock) {
+    sk_unlock_data_to_shared();
+  }
+}
+
+void sk_set_pconsts_len(size_t len) {
+  if (ginfo == NULL) return;
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  m->pconsts_len = len;
+}
+
+size_t sk_get_pconsts_len(void) {
+  if (ginfo == NULL) return 0;
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  return m->pconsts_len;
+}
 
 void sk_create_mapping(char* fileName, size_t icapacity) {
   file_mapping_t* mapping;
@@ -1201,15 +1751,44 @@ void sk_create_mapping(char* fileName, size_t icapacity) {
   *gid = 1;
   *capacity = icapacity;  // the upper bound; the mapping grows up to this
   *pconsts = NULL;
+  mapping->pconsts_len = 0;
+  mapping->type_entries = NULL;
+  mapping->type_count = 0;
+  mapping->type_cap = 0;
+  mapping->type_entries_bytes = 0;
+  mapping->type_gctype_cur = NULL;
+  mapping->type_gctype_off = 0;
+  mapping->type_gctype_cur_cap = 0;
+  mapping->type_gctype_total_bytes = 0;
+  mapping->vtable_arena_head = 0;
+  mapping->live_external_pointers = 0;
+  mapping->const_tab = NULL;
+  mapping->const_tab_cap = 0;
+  mapping->const_tab_len = 0;
+  mapping->const_tab_bytes = 0;
 
   if (ginfo->fileName != NULL) {
+    sk_holding_ex_data_lock = 1;
+    mapping->header.reload_in_progress = 1;
+    mapping->header.journal_flags = 0;
+    __sync_synchronize();
+    sk_reload_tx_open = 1;
+    sk_data_transition_open(fileName);
+#ifdef __APPLE__
+    sk_global_lock_open(fileName);
+#endif
     sk_global_lock_init();
-    // Keep fd open with a shared lock until exit. A later process can acquire
-    // an exclusive lock only after all users of this mapping have exited.
-    if (sk_flock(fd, LOCK_SH) != 0) {
-      perror("ERROR: could not share persistent mapping lock");
-      exit(ERROR_LOCKING);
+    sk_vtable_arena_init_on_create(mapping);
+    if (!sk_defer_lock_downgrade) {
+      // Flush initialized metadata, clear reload_in_progress, and keep fd open
+      // with a shared lock until exit. A later process can acquire an
+      // exclusive lock only after all users of this mapping have exited.
+      sk_finish_persistent_init();
     }
+  } else {
+    sk_holding_ex_data_lock = 0;
+    sk_reload_tx_open = 0;
+    sk_vtable_arena_init_nofile();
   }
 }
 
@@ -1228,9 +1807,14 @@ void sk_load_mapping(char* fileName) {
   // A mutex stored in the file can retain an owner from a previous process
   // namespace. The first user in this runtime epoch resets it under an
   // exclusive file lock. Other live users hold a shared lock until exit.
+  // Serialize the EX|NB probe against any concurrent EX->SH downgrade.
+  sk_data_transition_open(fileName);
+  sk_data_transition_lock(fd);
   int first_user = sk_flock(fd, LOCK_EX | LOCK_NB) == 0;
+  int probe_errno = errno;
+  sk_data_transition_unlock(fd);
   if (!first_user) {
-    if (errno != EWOULDBLOCK || sk_flock(fd, LOCK_SH) != 0) {
+    if (probe_errno != EWOULDBLOCK || sk_flock(fd, LOCK_SH) != 0) {
       perror("ERROR: could not lock persistent mapping");
       exit(ERROR_LOCKING);
     }
@@ -1248,15 +1832,26 @@ void sk_load_mapping(char* fileName) {
   file_mapping_header_t identity;
   sk_mapping_identity(&identity);
   if (meta.header.magic != SK_MAPPING_MAGIC ||
-      meta.header.build_id_size != identity.build_id_size ||
-      memcmp(meta.header.build_id, identity.build_id, identity.build_id_size) !=
-          0) {
+      meta.header.runtime_abi_hash != identity.runtime_abi_hash ||
+      meta.header.bottom_addr != (file_mapping_t*)BOTTOM_ADDR) {
     fprintf(stderr,
-            "Error: wrong file format: %s was written by a different "
-            "executable (build-id mismatch); delete it and rerun with "
-            "--init\n",
+            "Error: wrong file format or incompatible runtime ABI for %s; "
+            "delete it and rerun with --init\n",
             fileName);
     exit(ERROR_MAPPING_VERSION);
+  }
+
+  int needs_journal_rollback = 0;
+  if (meta.header.reload_in_progress != 0) {
+    if (!first_user ||
+        (meta.header.journal_flags & SK_JOURNAL_FLAG_VALID) == 0) {
+      fprintf(stderr,
+              "Error: interrupted initialization or reload in %s; delete it "
+              "and rerun with --init\n",
+              fileName);
+      exit(ERROR_MAPPING_VERSION);
+    }
+    needs_journal_rollback = 1;
   }
 
   off_t raw_size = lseek(fd, 0, SEEK_END);
@@ -1265,6 +1860,36 @@ void sk_load_mapping(char* fileName) {
     fprintf(stderr, "Error: persistent mapping file is truncated\n");
     exit(ERROR_MAPPING_MEMORY);
   }
+
+  const unsigned char* eff_bid = needs_journal_rollback
+                                     ? meta.header.journal_build_id
+                                     : meta.header.build_id;
+  uint32_t eff_bid_size = needs_journal_rollback
+                              ? meta.header.journal_build_id_size
+                              : meta.header.build_id_size;
+  uint64_t eff_image_base = needs_journal_rollback
+                                ? meta.header.journal_image_base
+                                : meta.header.image_base;
+  uint32_t eff_type_count =
+      needs_journal_rollback ? meta.header.journal_type_count : meta.type_count;
+
+  int same_build_id =
+      (eff_bid_size == identity.build_id_size &&
+       memcmp(eff_bid, identity.build_id, identity.build_id_size) == 0);
+
+  // Legacy mappings written without a type registry require an exact build-id
+  // AND image_base match (pointers in state.db refer directly into the binary).
+  if (eff_type_count == 0) {
+    if (!same_build_id || eff_image_base != identity.image_base) {
+      fprintf(stderr,
+              "Error: wrong file format: %s was written by a different "
+              "executable (build-id or load address mismatch); delete it and "
+              "rerun with --init\n",
+              fileName);
+      exit(ERROR_MAPPING_VERSION);
+    }
+  }
+
   size_t fsize = (size_t)(raw_size - 1);
   size_t map_size = meta.capacity > fsize ? meta.capacity : fsize;
   int prot = PROT_READ | PROT_WRITE;
@@ -1280,6 +1905,7 @@ void sk_load_mapping(char* fileName) {
     close(sk_data_fd);
   }
   sk_data_fd = fd;
+  sk_holding_ex_data_lock = first_user ? 1 : 0;
 
   gmutex = &mapping->gmutex;
   gmutex_attr = &mapping->gmutex_attr;
@@ -1288,15 +1914,33 @@ void sk_load_mapping(char* fileName) {
   capacity = &mapping->capacity;
   pconsts = &mapping->pconsts;
   sk_load_blob_mapping(fileName, meta.header.db_nonce, first_user);
+#ifdef __APPLE__
+  sk_global_lock_open(fileName);
+#endif
   if (first_user) {
-    sk_global_lock_init();
     if (ginfo->end < (char*)mapping + fsize) {
       ginfo->end = (char*)mapping + fsize;
     }
-    if (sk_flock(fd, LOCK_SH) != 0) {
-      perror("ERROR: could not share persistent mapping lock");
-      exit(ERROR_LOCKING);
+    if (needs_journal_rollback) {
+      if (!sk_journal_bounds_valid(mapping)) {
+        fprintf(stderr,
+                "Error: corrupt reload rollback journal in %s; delete it and "
+                "rerun with --init\n",
+                fileName);
+        exit(ERROR_MAPPING_VERSION);
+      }
+      sk_apply_journal_rollback(mapping);
     }
+  }
+  uint32_t tcount = __atomic_load_n(&mapping->type_count, __ATOMIC_ACQUIRE);
+  if (tcount > 0) {
+    sk_vtable_arena_init_on_load(mapping, fileName, &identity, same_build_id,
+                                 first_user);
+  } else if (first_user) {
+    sk_global_lock_init();
+  }
+  if (first_user && !sk_defer_lock_downgrade) {
+    sk_finish_persistent_init();
   }
 }
 
@@ -1736,7 +2380,7 @@ void SKIP_memory_init(int argc, char** argv) {
   }
 
 #ifdef __APPLE__
-  if (fileName != NULL) {
+  if (fileName != NULL && sk_global_lock_fd < 0) {
     sk_global_lock_open(fileName);
   }
 #endif
@@ -1763,6 +2407,1845 @@ static inline void* sk_palloc_blob_raw(size_t size, size_t* out_slot_size) {
 
 static inline void sk_pfree_blob_raw(void* chunk, size_t size) {
   sk_pool_free(&binfo->pool, blobs_base, sk_blobs_fd, chunk, size, NULL);
+}
+
+/*****************************************************************************/
+/* Vtable arena, append-only type registry, and name-keyed constants table. */
+/*****************************************************************************/
+
+// Weak hidden defaults overridden by the compiler's support unit when linked
+// into a Skip executable or shared library (.so / .dylib). Hidden visibility
+// ensures multiple Skip shared libraries in one process never collide.
+__attribute__((weak, visibility("hidden")))
+const sk_runtime_type_desc_t* const SKIP_type_catalog_entries = NULL;
+__attribute__((weak, visibility("hidden")))
+const uint64_t SKIP_type_catalog_count = 0;
+
+static const sk_runtime_type_desc_t* sk_registered_catalog_entries = NULL;
+static size_t sk_registered_catalog_count = 0;
+static int sk_registered_catalog_set = 0;
+
+static int sk_vtable_arena_enabled = 0;
+static int sk_vtable_arena_mapped = 0;
+static uint32_t sk_local_type_count = 0;
+// 0 = same binary, 1 = cross-binary concurrent, 2 = cross-binary exclusive.
+static int sk_cross_binary_reload_mode = 0;
+
+typedef struct {
+  void** rodata_vt;
+  void** arena_vt;
+} sk_vt_map_entry_t;
+
+static sk_vt_map_entry_t* sk_vt_map = NULL;
+static size_t sk_vt_map_cap = 0;
+static size_t sk_vt_map_len = 0;
+
+// Local map from current binary's .rodata singleton/empty-array address ->
+// 1-based persisted type registry index so SKIP_intern_shared reuses one
+// canonical .blobs copy per singleton class across the lifetime of state.db.
+typedef struct {
+  void* rodata_singleton;
+  uint32_t persisted_idx_plus1;
+} sk_singleton_map_entry_t;
+
+static sk_singleton_map_entry_t* sk_singleton_map = NULL;
+static size_t sk_singleton_map_cap = 0;
+static size_t sk_singleton_map_len = 0;
+
+// Local map from current binary's closure SKIP_gc_type_t* -> (layout_hash,
+// transitive_code_hash) so native_eq treats two closures with identical
+// capture layout and identical transitive code as equal even if their
+// compiler-generated ::ClosureN suffixes shifted across a hot reload.
+typedef struct {
+  const SKIP_gc_type_t* gctype;
+  uint64_t layout_hash;
+  uint64_t transitive_code_hash;
+} sk_closure_gc_entry_t;
+
+static sk_closure_gc_entry_t* sk_closure_gc_map = NULL;
+static size_t sk_closure_gc_map_cap = 0;
+static size_t sk_closure_gc_map_len = 0;
+
+static size_t sk_vt_ptr_hash(const void* p);
+
+static void sk_closure_gc_map_reset(void) {
+  free(sk_closure_gc_map);
+  sk_closure_gc_map = NULL;
+  sk_closure_gc_map_cap = 0;
+  sk_closure_gc_map_len = 0;
+}
+
+static void sk_closure_gc_map_put(const SKIP_gc_type_t* gctype,
+                                  uint64_t layout_hash,
+                                  uint64_t transitive_code_hash) {
+  if (gctype == NULL || transitive_code_hash == 0) return;
+  if (sk_closure_gc_map == NULL ||
+      (sk_closure_gc_map_len + 1) * 10 >= sk_closure_gc_map_cap * 6) {
+    size_t ncap = sk_closure_gc_map_cap == 0 ? 512 : sk_closure_gc_map_cap * 2;
+    sk_closure_gc_entry_t* nt =
+        (sk_closure_gc_entry_t*)calloc(ncap, sizeof(sk_closure_gc_entry_t));
+    if (nt == NULL) {
+      fprintf(stderr, "Error: out of memory allocating closure gc map\n");
+      exit(ERROR_OUT_OF_MEMORY);
+    }
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < sk_closure_gc_map_cap; i++) {
+      if (sk_closure_gc_map[i].gctype != NULL) {
+        size_t idx = sk_vt_ptr_hash(sk_closure_gc_map[i].gctype) & mask;
+        while (nt[idx].gctype != NULL) idx = (idx + 1) & mask;
+        nt[idx] = sk_closure_gc_map[i];
+      }
+    }
+    free(sk_closure_gc_map);
+    sk_closure_gc_map = nt;
+    sk_closure_gc_map_cap = ncap;
+  }
+  size_t mask = sk_closure_gc_map_cap - 1;
+  size_t idx = sk_vt_ptr_hash(gctype) & mask;
+  while (sk_closure_gc_map[idx].gctype != NULL) {
+    if (sk_closure_gc_map[idx].gctype == gctype) return;
+    idx = (idx + 1) & mask;
+  }
+  sk_closure_gc_map[idx].gctype = gctype;
+  sk_closure_gc_map[idx].layout_hash = layout_hash;
+  sk_closure_gc_map[idx].transitive_code_hash = transitive_code_hash;
+  sk_closure_gc_map_len++;
+}
+
+static const sk_closure_gc_entry_t* sk_closure_gc_map_find(
+    const SKIP_gc_type_t* gctype) {
+  if (gctype == NULL || sk_closure_gc_map == NULL ||
+      sk_closure_gc_map_cap == 0) {
+    return NULL;
+  }
+  size_t mask = sk_closure_gc_map_cap - 1;
+  size_t idx = sk_vt_ptr_hash(gctype) & mask;
+  while (sk_closure_gc_map[idx].gctype != NULL) {
+    if (sk_closure_gc_map[idx].gctype == gctype) {
+      return &sk_closure_gc_map[idx];
+    }
+    idx = (idx + 1) & mask;
+  }
+  return NULL;
+}
+
+int sk_palloc_closures_code_equal(const SKIP_gc_type_t* ty1,
+                                  const SKIP_gc_type_t* ty2) {
+  const sk_closure_gc_entry_t* e1 = sk_closure_gc_map_find(ty1);
+  if (e1 == NULL) return 0;
+  const sk_closure_gc_entry_t* e2 = sk_closure_gc_map_find(ty2);
+  if (e2 == NULL) return 0;
+  return e1->layout_hash == e2->layout_hash &&
+         e1->transitive_code_hash == e2->transitive_code_hash;
+}
+
+static void sk_register_closure_gc_entries(
+    const sk_runtime_type_desc_t* entries, size_t count) {
+  sk_closure_gc_map_reset();
+  for (size_t i = 0; i < count; i++) {
+    if ((entries[i].flags & SK_TYPE_FLAG_CLOSURE) == 0) continue;
+    if (entries[i].vtable_addr == NULL || entries[i].transitive_code_hash == 0)
+      continue;
+    const SKIP_gc_type_t* ty =
+        (const SKIP_gc_type_t*)((void**)entries[i].vtable_addr)[1];
+    sk_closure_gc_map_put(ty, entries[i].layout_hash,
+                          entries[i].transitive_code_hash);
+  }
+}
+
+static uint64_t sk_empty_ancestors[1] = {0};
+
+__attribute__((noreturn)) static void sk_stale_closure_trap(void) {
+  fprintf(stderr,
+          "Error: attempted to invoke a stale closure or removed class method "
+          "from a previous binary before hot-reload replacement\n");
+  exit(ERROR_MAPPING_SCHEMA_MISMATCH);
+}
+
+void SKIP_register_type_catalog(const sk_runtime_type_desc_t* entries,
+                                size_t count) {
+  sk_registered_catalog_entries = entries;
+  sk_registered_catalog_count = count;
+  sk_registered_catalog_set = 1;
+}
+
+static void sk_active_type_catalog(const sk_runtime_type_desc_t** out_entries,
+                                   size_t* out_count) {
+  if (sk_registered_catalog_set) {
+    *out_entries = sk_registered_catalog_entries;
+    *out_count = sk_registered_catalog_count;
+  } else {
+    *out_entries = SKIP_type_catalog_entries;
+    *out_count = (size_t)SKIP_type_catalog_count;
+  }
+}
+
+int sk_vtable_arena_active(void) {
+  return sk_vtable_arena_enabled;
+}
+
+int sk_is_vtable_arena_ptr(const void* ptr) {
+  uintptr_t p = (uintptr_t)ptr;
+  uintptr_t base = (uintptr_t)VTABLE_ARENA_ADDR;
+  return sk_vtable_arena_mapped && p >= base && (p - base) < VTABLE_ARENA_SIZE;
+}
+
+int sk_is_cross_binary_reload(void) {
+  return sk_cross_binary_reload_mode;
+}
+
+void sk_track_external_pointer_interned(void) {
+  if (ginfo == NULL || ginfo->fileName == NULL) return;
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  __atomic_add_fetch(&m->live_external_pointers, 1, __ATOMIC_RELAXED);
+}
+
+void sk_track_external_pointer_freed(void) {
+  if (ginfo == NULL || ginfo->fileName == NULL) return;
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  uint32_t cur = __atomic_load_n(&m->live_external_pointers, __ATOMIC_RELAXED);
+  while (cur > 0) {
+    if (__atomic_compare_exchange_n(&m->live_external_pointers, &cur, cur - 1,
+                                    1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      break;
+    }
+  }
+}
+
+static size_t sk_vt_ptr_hash(const void* p) {
+  uint64_t x = (uint64_t)(uintptr_t)p;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  return (size_t)x;
+}
+
+static void sk_vt_map_reset(void) {
+  free(sk_vt_map);
+  sk_vt_map = NULL;
+  sk_vt_map_cap = 0;
+  sk_vt_map_len = 0;
+  free(sk_singleton_map);
+  sk_singleton_map = NULL;
+  sk_singleton_map_cap = 0;
+  sk_singleton_map_len = 0;
+}
+
+static void sk_singleton_map_put(void* rodata_singleton,
+                                 uint32_t persisted_idx) {
+  if (rodata_singleton == NULL) return;
+  if (sk_singleton_map == NULL ||
+      (sk_singleton_map_len + 1) * 10 >= sk_singleton_map_cap * 6) {
+    size_t ncap = sk_singleton_map_cap == 0 ? 512 : sk_singleton_map_cap * 2;
+    sk_singleton_map_entry_t* nt = (sk_singleton_map_entry_t*)calloc(
+        ncap, sizeof(sk_singleton_map_entry_t));
+    if (nt == NULL) {
+      fprintf(stderr, "Error: out of memory allocating singleton map\n");
+      exit(ERROR_OUT_OF_MEMORY);
+    }
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < sk_singleton_map_cap; i++) {
+      if (sk_singleton_map[i].rodata_singleton != NULL) {
+        size_t idx =
+            sk_vt_ptr_hash(sk_singleton_map[i].rodata_singleton) & mask;
+        while (nt[idx].rodata_singleton != NULL) idx = (idx + 1) & mask;
+        nt[idx] = sk_singleton_map[i];
+      }
+    }
+    free(sk_singleton_map);
+    sk_singleton_map = nt;
+    sk_singleton_map_cap = ncap;
+  }
+  size_t mask = sk_singleton_map_cap - 1;
+  size_t idx = sk_vt_ptr_hash(rodata_singleton) & mask;
+  while (sk_singleton_map[idx].rodata_singleton != NULL) {
+    if (sk_singleton_map[idx].rodata_singleton == rodata_singleton) {
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
+  sk_singleton_map[idx].rodata_singleton = rodata_singleton;
+  sk_singleton_map[idx].persisted_idx_plus1 = persisted_idx + 1;
+  sk_singleton_map_len++;
+}
+
+int sk_singleton_lookup(void* rodata_obj, void** out_canon, uint32_t* out_idx) {
+  if (rodata_obj == NULL || sk_singleton_map == NULL ||
+      sk_singleton_map_cap == 0 || ginfo == NULL) {
+    return 0;
+  }
+  size_t mask = sk_singleton_map_cap - 1;
+  size_t idx = sk_vt_ptr_hash(rodata_obj) & mask;
+  while (sk_singleton_map[idx].rodata_singleton != NULL) {
+    if (sk_singleton_map[idx].rodata_singleton == rodata_obj) {
+      uint32_t pidx = sk_singleton_map[idx].persisted_idx_plus1 - 1;
+      file_mapping_t* m =
+          (file_mapping_t*)((char*)ginfo -
+                            offsetof(file_mapping_t, ginfo_data));
+      *out_idx = pidx;
+      *out_canon = m->type_entries[pidx].canonical_singleton;
+      return 1;
+    }
+    idx = (idx + 1) & mask;
+  }
+  return 0;
+}
+
+void sk_singleton_store(uint32_t idx, void* canon) {
+  if (ginfo == NULL || canon == NULL) return;
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  if (idx >= m->type_count) return;
+  if (m->type_entries[idx].canonical_singleton == NULL) {
+    // Pin the canonical singleton in the type registry with +1 refcount so it
+    // survives temporary refcount drops across transactions and reloads.
+    sk_incr_ref_count(canon);
+    m->type_entries[idx].canonical_singleton = canon;
+  }
+}
+
+static void sk_vt_map_put(void** rodata_vt, void** arena_vt) {
+  if (rodata_vt == NULL || arena_vt == NULL) return;
+  if (sk_vt_map == NULL || (sk_vt_map_len + 1) * 10 >= sk_vt_map_cap * 6) {
+    size_t ncap = sk_vt_map_cap == 0 ? 1024 : sk_vt_map_cap * 2;
+    sk_vt_map_entry_t* nt =
+        (sk_vt_map_entry_t*)calloc(ncap, sizeof(sk_vt_map_entry_t));
+    if (nt == NULL) {
+      fprintf(stderr, "Error: out of memory allocating vtable map\n");
+      exit(ERROR_OUT_OF_MEMORY);
+    }
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < sk_vt_map_cap; i++) {
+      if (sk_vt_map[i].rodata_vt != NULL) {
+        size_t idx = sk_vt_ptr_hash(sk_vt_map[i].rodata_vt) & mask;
+        while (nt[idx].rodata_vt != NULL) idx = (idx + 1) & mask;
+        nt[idx] = sk_vt_map[i];
+      }
+    }
+    free(sk_vt_map);
+    sk_vt_map = nt;
+    sk_vt_map_cap = ncap;
+  }
+  size_t mask = sk_vt_map_cap - 1;
+  size_t idx = sk_vt_ptr_hash(rodata_vt) & mask;
+  while (sk_vt_map[idx].rodata_vt != NULL) {
+    if (sk_vt_map[idx].rodata_vt == rodata_vt) {
+      // Keep first mapping when ICF folded two identical vtables.
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
+  sk_vt_map[idx].rodata_vt = rodata_vt;
+  sk_vt_map[idx].arena_vt = arena_vt;
+  sk_vt_map_len++;
+}
+
+void** sk_vtable_to_arena(void** vtable) {
+  if (vtable == NULL || sk_is_vtable_arena_ptr(vtable)) {
+    return vtable;
+  }
+  if (!sk_vtable_arena_enabled) {
+    return vtable;
+  }
+  if (sk_vt_map == NULL || sk_vt_map_cap == 0) {
+    fprintf(stderr,
+            "Error: persistent vtable arena is active without an initialized "
+            "vtable map; refusing to persist raw binary pointer %p\n",
+            (void*)vtable);
+    exit(ERROR_MAPPING_VERSION);
+  }
+  size_t mask = sk_vt_map_cap - 1;
+  size_t idx = sk_vt_ptr_hash(vtable) & mask;
+  while (sk_vt_map[idx].rodata_vt != NULL) {
+    if (sk_vt_map[idx].rodata_vt == vtable) {
+      return sk_vt_map[idx].arena_vt;
+    }
+    idx = (idx + 1) & mask;
+  }
+  fprintf(stderr,
+          "Error: vtable %p is missing from the persistent type catalog; "
+          "refusing to persist raw binary pointer into state.db\n",
+          (void*)vtable);
+  exit(ERROR_MAPPING_VERSION);
+}
+
+static void sk_map_vtable_arena(void) {
+  if (sk_vtable_arena_mapped) return;
+#ifdef MAP_FIXED_NOREPLACE
+  void* p = mmap(
+      VTABLE_ARENA_ADDR, VTABLE_ARENA_SIZE, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
+#else
+  void* p = mmap(VTABLE_ARENA_ADDR, VTABLE_ARENA_SIZE, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+#endif
+  if (p == MAP_FAILED) {
+    perror("ERROR (VTABLE ARENA MAP FAILED)");
+    exit(ERROR_MAPPING_FAILED);
+  }
+  if (p != VTABLE_ARENA_ADDR) {
+    munmap(p, VTABLE_ARENA_SIZE);
+    fprintf(stderr,
+            "ERROR: VTABLE_ARENA_ADDR (%p) collided with an existing process "
+            "mapping\n",
+            VTABLE_ARENA_ADDR);
+    exit(ERROR_MAPPING_FAILED);
+  }
+  sk_vtable_arena_mapped = 1;
+}
+
+static size_t sk_gctype_byte_size(const SKIP_gc_type_t* ty) {
+  size_t mask_words = 0;
+  if ((ty->m_refsHintMask & 1) != 0) {
+    size_t words = (size_t)ty->m_userByteSize / sizeof(void*);
+    mask_words = (words + 63) / 64;
+  }
+  size_t base = sizeof(SKIP_gc_type_t) + mask_words * sizeof(SkipInt);
+  if (ty->m_hasName) {
+    const char* name = (const char*)ty + base;
+    base += strlen(name) + 1;
+  }
+  return base;
+}
+
+static uint32_t sk_vtable_slot_capacity(uint32_t vtable_slots) {
+  size_t vtable_bytes = ((size_t)4 + vtable_slots) * sizeof(void*);
+  // Reserve ~2x headroom (minimum 256 B) so future binary upgrades can add
+  // virtual methods to a class without relocating its arena slot.
+  size_t target = vtable_bytes * 2;
+  uint32_t cap = 256;
+  while ((size_t)cap < target && cap < (1u << 20)) {
+    cap <<= 1;
+  }
+  return cap;
+}
+
+static void* sk_alloc_blob_extent(size_t ext_bytes) {
+  ext_bytes = (ext_bytes + SK_SEG_MASK) & ~SK_SEG_MASK;
+  if (ext_bytes == SK_SEG_SIZE && binfo->pool.free_segs != NULL) {
+    sk_seg_t* seg = binfo->pool.free_segs;
+    binfo->pool.free_segs = seg->next;
+    binfo->pool.free_seg_count--;
+    sk_pool_unpunch_bytes(&binfo->pool, SK_SEG_SIZE);
+    return seg;
+  }
+  return sk_pool_bump_segs(&binfo->head, &binfo->end, sk_grow_blob_mapping,
+                           ext_bytes,
+                           "Error: out of persistent blobs memory.\n");
+}
+
+static void sk_free_blob_extent(void* ptr, size_t ext_bytes) {
+  if (ptr == NULL || ext_bytes == 0 || binfo == NULL) return;
+  char* cur = (char*)ptr;
+  for (size_t off = 0; off < ext_bytes; off += SK_SEG_SIZE) {
+    sk_seg_t* seg = (sk_seg_t*)(cur + off);
+    binfo->pool.punched_bytes +=
+        sk_reclaim_tail_pages(blobs_base, sk_blobs_fd, seg, SK_SEG_SIZE);
+    seg->next = binfo->pool.free_segs;
+    seg->prev = NULL;
+    binfo->pool.free_segs = seg;
+    binfo->pool.free_seg_count++;
+  }
+}
+
+static void sk_validate_persisted_desc(const sk_persisted_type_desc_t* pd,
+                                       const char* fileName) {
+  // Retired slots whose arena slice was reclaimed have slot_capacity == 0.
+  if ((pd->reserved & SK_PERSISTED_FLAG_RETIRED) != 0 &&
+      pd->slot_capacity == 0) {
+    return;
+  }
+  if (pd->slot_capacity < 4 * sizeof(void*) || (pd->arena_offset & 7u) != 0 ||
+      (pd->slot_capacity & 7u) != 0 ||
+      (size_t)pd->arena_offset > VTABLE_ARENA_SIZE ||
+      (size_t)pd->slot_capacity >
+          VTABLE_ARENA_SIZE - (size_t)pd->arena_offset) {
+    fprintf(stderr,
+            "Error: corrupt persisted type descriptor bounds in %s; delete it "
+            "and rerun with --init\n",
+            fileName);
+    exit(ERROR_MAPPING_VERSION);
+  }
+  if (pd->saved_gctype != NULL) {
+    const char* p = (const char*)pd->saved_gctype;
+    if (binfo == NULL || !sk_is_blob_ptr((void*)p) ||
+        pd->gctype_size < sizeof(SKIP_gc_type_t) ||
+        p + pd->gctype_size > binfo->end) {
+      fprintf(stderr,
+              "Error: corrupt saved_gctype pointer in %s; delete it and rerun "
+              "with --init\n",
+              fileName);
+      exit(ERROR_MAPPING_VERSION);
+    }
+  }
+}
+
+static void sk_fill_live_vtable(uint32_t persisted_idx, uint32_t arena_offset,
+                                uint32_t slot_capacity,
+                                const sk_runtime_type_desc_t* rdesc) {
+  if (slot_capacity < 4 * sizeof(void*)) {
+    return;
+  }
+  void** dst = (void**)((char*)VTABLE_ARENA_ADDR + arena_offset);
+  size_t words = slot_capacity / sizeof(void*);
+  if (rdesc == NULL || rdesc->vtable_addr == NULL) {
+    for (size_t i = 0; i < words; i++) {
+      dst[i] = (void*)&sk_stale_closure_trap;
+    }
+    dst[1] = NULL;
+    dst[2] = (void*)sk_empty_ancestors;
+    dst[3] = (void*)(uintptr_t)(rdesc != NULL ? rdesc->class_hash : 0);
+    return;
+  }
+  size_t copy_words = (size_t)4 + rdesc->vtable_slots;
+  if (copy_words > words) copy_words = words;
+  memcpy(dst, rdesc->vtable_addr, copy_words * sizeof(void*));
+  for (size_t i = copy_words; i < words; i++) {
+    dst[i] = (void*)&sk_stale_closure_trap;
+  }
+  sk_vt_map_put((void**)rdesc->vtable_addr, dst);
+  if ((rdesc->flags & SK_TYPE_FLAG_SINGLETON) != 0 &&
+      rdesc->singleton_addr != NULL) {
+    sk_singleton_map_put(rdesc->singleton_addr, persisted_idx);
+  }
+}
+
+static void sk_fill_sentinel_vtable(uint32_t arena_offset,
+                                    uint32_t slot_capacity,
+                                    const sk_persisted_type_desc_t* pdesc,
+                                    const SKIP_gc_type_t* saved_gctype) {
+  if (slot_capacity < 4 * sizeof(void*)) return;
+  void** dst = (void**)((char*)VTABLE_ARENA_ADDR + arena_offset);
+  size_t words = slot_capacity / sizeof(void*);
+  for (size_t i = 0; i < words; i++) {
+    dst[i] = (void*)&sk_stale_closure_trap;
+  }
+  dst[0] = (void*)&sk_stale_closure_trap;
+  dst[1] = (void*)saved_gctype;
+  dst[2] = (void*)sk_empty_ancestors;
+  dst[3] = (void*)(uintptr_t)pdesc->class_hash;
+}
+
+static void sk_type_registry_ensure_cap(file_mapping_t* m, uint32_t needed) {
+  if (needed <= m->type_cap) return;
+  uint32_t ncap = m->type_cap == 0 ? 1024 : m->type_cap * 2;
+  while (ncap < needed) ncap *= 2;
+  size_t nbytes =
+      ((size_t)ncap * sizeof(sk_persisted_type_desc_t) + SK_SEG_MASK) &
+      ~SK_SEG_MASK;
+  sk_persisted_type_desc_t* narr =
+      (sk_persisted_type_desc_t*)sk_alloc_blob_extent(nbytes);
+  memset(narr, 0, nbytes);
+  if (m->type_entries != NULL && m->type_count > 0) {
+    memcpy(narr, m->type_entries,
+           (size_t)m->type_count * sizeof(sk_persisted_type_desc_t));
+  }
+  void* old_arr = m->type_entries;
+  size_t old_bytes = m->type_entries_bytes;
+  m->type_entries = narr;
+  m->type_cap = ncap;
+  m->type_entries_bytes = nbytes;
+  if (old_arr != NULL) {
+    sk_free_blob_extent(old_arr, old_bytes);
+  }
+}
+
+// Appends a copy of `ty` into an immutable 64 KiB .blobs segment (never moved
+// or freed) and returns its permanent persistent address.
+static const SKIP_gc_type_t* sk_type_registry_append_gctype(
+    file_mapping_t* m, const SKIP_gc_type_t* ty, uint32_t* out_size) {
+  if (ty == NULL) {
+    *out_size = 0;
+    return NULL;
+  }
+  size_t sz = sk_gctype_byte_size(ty);
+  size_t off = (m->type_gctype_off + 7) & ~(size_t)7;
+  if (m->type_gctype_cur == NULL || off + sz > m->type_gctype_cur_cap) {
+    size_t seg_cap =
+        sz > SK_SEG_SIZE ? ((sz + SK_SEG_MASK) & ~SK_SEG_MASK) : SK_SEG_SIZE;
+    uint8_t* seg = (uint8_t*)sk_alloc_blob_extent(seg_cap);
+    memset(seg, 0, seg_cap);
+    m->type_gctype_cur = seg;
+    m->type_gctype_cur_cap = seg_cap;
+    m->type_gctype_off = 0;
+    m->type_gctype_total_bytes += seg_cap;
+    off = 0;
+  }
+  uint8_t* dst = m->type_gctype_cur + off;
+  memcpy(dst, ty, sz);
+  m->type_gctype_off = off + sz;
+  *out_size = (uint32_t)sz;
+  return (const SKIP_gc_type_t*)dst;
+}
+
+static uint32_t sk_type_registry_append(file_mapping_t* m,
+                                        const sk_runtime_type_desc_t* rdesc,
+                                        int allow_arena_reuse) {
+  sk_type_registry_ensure_cap(m, m->type_count + 1);
+  uint32_t cap = sk_vtable_slot_capacity(rdesc->vtable_slots);
+  uint32_t arena_off = 0;
+  uint32_t slot_cap = cap;
+  int reused = 0;
+  if (allow_arena_reuse && m->type_entries != NULL) {
+    for (uint32_t i = 0; i < m->type_count; i++) {
+      sk_persisted_type_desc_t* old = &m->type_entries[i];
+      if ((old->reserved & SK_PERSISTED_FLAG_RETIRED) != 0 &&
+          old->slot_capacity >= cap && old->slot_capacity <= cap * 2) {
+        arena_off = old->arena_offset;
+        slot_cap = old->slot_capacity;
+        old->slot_capacity = 0;
+        reused = 1;
+        break;
+      }
+    }
+  }
+  if (!reused) {
+    arena_off = (m->vtable_arena_head + 15u) & ~15u;
+    if ((size_t)arena_off + cap > VTABLE_ARENA_SIZE) {
+      fprintf(stderr, "Error: persistent vtable arena exhausted\n");
+      exit(ERROR_MAPPING_MEMORY);
+    }
+    m->vtable_arena_head = arena_off + cap;
+  }
+
+  const SKIP_gc_type_t* ty =
+      rdesc->vtable_addr != NULL
+          ? (const SKIP_gc_type_t*)((void**)rdesc->vtable_addr)[1]
+          : NULL;
+  uint32_t gc_sz = 0;
+  const SKIP_gc_type_t* saved_ty =
+      sk_type_registry_append_gctype(m, ty, &gc_sz);
+
+  uint32_t idx = m->type_count;
+  sk_persisted_type_desc_t* dst = &m->type_entries[idx];
+  dst->class_hash = rdesc->class_hash;
+  dst->layout_hash = rdesc->layout_hash;
+  dst->transitive_code_hash = rdesc->transitive_code_hash;
+  dst->saved_gctype = saved_ty;
+  dst->canonical_singleton = NULL;
+  dst->arena_offset = arena_off;
+  dst->slot_capacity = slot_cap;
+  dst->flags = rdesc->flags;
+  dst->gctype_size = gc_sz;
+  dst->reserved = 0;
+  dst->writer_build_hash = sk_current_build_hash();
+  __atomic_store_n(&m->type_count, idx + 1, __ATOMIC_RELEASE);
+  return idx;
+}
+
+// Fast lookup table for current binary's catalog entries by class_hash.
+typedef struct {
+  uint64_t key;
+  uint32_t index;  // 1-based (0 = empty)
+} sk_u64_idx_t;
+
+static size_t sk_u64_mix(uint64_t x) {
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  return (size_t)x;
+}
+
+static sk_u64_idx_t* sk_build_class_hash_index(
+    const sk_runtime_type_desc_t* entries, size_t count, size_t* out_mask) {
+  size_t cap = 64;
+  while (cap < count * 2 + 16) cap *= 2;
+  sk_u64_idx_t* tab = (sk_u64_idx_t*)calloc(cap, sizeof(sk_u64_idx_t));
+  if (tab == NULL) {
+    fprintf(stderr, "Error: out of memory building class catalog index\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
+  size_t mask = cap - 1;
+  for (size_t i = 0; i < count; i++) {
+    uint64_t k = entries[i].class_hash;
+    size_t idx = sk_u64_mix(k) & mask;
+    while (tab[idx].index != 0) idx = (idx + 1) & mask;
+    tab[idx].key = k;
+    tab[idx].index = (uint32_t)(i + 1);
+  }
+  *out_mask = mask;
+  return tab;
+}
+
+static int sk_find_by_class_hash(const sk_u64_idx_t* tab, size_t mask,
+                                 const sk_runtime_type_desc_t* entries,
+                                 uint64_t class_hash) {
+  size_t idx = sk_u64_mix(class_hash) & mask;
+  while (tab[idx].index != 0) {
+    uint32_t eidx = tab[idx].index - 1;
+    if (entries[eidx].class_hash == class_hash) {
+      return (int)eidx;
+    }
+    idx = (idx + 1) & mask;
+  }
+  return -1;
+}
+
+static inline int sk_palloc_is_string(const void* obj) {
+  return (((uintptr_t)((void* const*)obj)[-1]) & 2u) != 0;
+}
+
+// O(P + R) hash-bucketed FIFO index for matching shifted ::ClosureN classes by
+// (layout_hash, transitive_code_hash) in catalog order.
+typedef struct {
+  uint64_t layout_hash;
+  uint64_t code_hash;
+  int head;
+  int tail;
+  uint8_t occupied;
+} sk_closure_bucket_t;
+
+typedef struct {
+  sk_closure_bucket_t* buckets;
+  size_t mask;
+  int* next;
+} sk_closure_hash_index_t;
+
+static size_t sk_u64_pair_mix(uint64_t a, uint64_t b) {
+  return sk_u64_mix(a ^ (b * 0x9e3779b97f4a7c15ULL));
+}
+
+static void sk_closure_index_init(sk_closure_hash_index_t* ci,
+                                  const sk_runtime_type_desc_t* rentries,
+                                  size_t rcount, const uint8_t* rmatched) {
+  size_t cap = 64;
+  while (cap < rcount * 2 + 16) cap *= 2;
+  ci->buckets = (sk_closure_bucket_t*)calloc(cap, sizeof(sk_closure_bucket_t));
+  ci->next = (int*)malloc((rcount > 0 ? rcount : 1) * sizeof(int));
+  if (ci->buckets == NULL || ci->next == NULL) {
+    fprintf(stderr, "Error: out of memory building closure match index\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
+  ci->mask = cap - 1;
+  for (size_t i = 0; i < cap; i++) {
+    ci->buckets[i].head = -1;
+    ci->buckets[i].tail = -1;
+    ci->buckets[i].occupied = 0;
+  }
+  for (size_t j = 0; j < rcount; j++) {
+    ci->next[j] = -1;
+    if (rmatched != NULL && rmatched[j]) continue;
+    const sk_runtime_type_desc_t* rd = &rentries[j];
+    if ((rd->flags & SK_TYPE_FLAG_CLOSURE) == 0 ||
+        rd->transitive_code_hash == 0) {
+      continue;
+    }
+    size_t idx =
+        sk_u64_pair_mix(rd->layout_hash, rd->transitive_code_hash) & ci->mask;
+    while (ci->buckets[idx].occupied) {
+      if (ci->buckets[idx].layout_hash == rd->layout_hash &&
+          ci->buckets[idx].code_hash == rd->transitive_code_hash) {
+        break;
+      }
+      idx = (idx + 1) & ci->mask;
+    }
+    if (!ci->buckets[idx].occupied) {
+      ci->buckets[idx].occupied = 1;
+      ci->buckets[idx].layout_hash = rd->layout_hash;
+      ci->buckets[idx].code_hash = rd->transitive_code_hash;
+      ci->buckets[idx].head = (int)j;
+      ci->buckets[idx].tail = (int)j;
+    } else {
+      ci->next[ci->buckets[idx].tail] = (int)j;
+      ci->buckets[idx].tail = (int)j;
+    }
+  }
+}
+
+static void sk_closure_index_free(sk_closure_hash_index_t* ci) {
+  free(ci->buckets);
+  free(ci->next);
+  ci->buckets = NULL;
+  ci->next = NULL;
+  ci->mask = 0;
+}
+
+static int sk_closure_index_match(sk_closure_hash_index_t* ci,
+                                  const sk_runtime_type_desc_t* rentries,
+                                  uint8_t* rmatched, uint64_t layout_hash,
+                                  uint64_t code_hash, uint32_t slot_capacity) {
+  if (ci->buckets == NULL || code_hash == 0) return -1;
+  size_t idx = sk_u64_pair_mix(layout_hash, code_hash) & ci->mask;
+  while (ci->buckets[idx].occupied) {
+    if (ci->buckets[idx].layout_hash == layout_hash &&
+        ci->buckets[idx].code_hash == code_hash) {
+      int prev = -1;
+      int cur = ci->buckets[idx].head;
+      while (cur >= 0) {
+        int nxt = ci->next[cur];
+        const sk_runtime_type_desc_t* rd = &rentries[cur];
+        size_t need_bytes = ((size_t)4 + rd->vtable_slots) * sizeof(void*);
+        if ((rmatched == NULL || !rmatched[cur]) &&
+            need_bytes <= slot_capacity) {
+          if (rmatched != NULL) {
+            // Unlink matched entry from the bucket FIFO queue.
+            if (prev < 0) {
+              ci->buckets[idx].head = nxt;
+            } else {
+              ci->next[prev] = nxt;
+            }
+            if (ci->buckets[idx].tail == cur) {
+              ci->buckets[idx].tail = prev;
+            }
+            rmatched[cur] = 1;
+          }
+          return cur;
+        }
+        prev = cur;
+        cur = nxt;
+      }
+      return -1;
+    }
+    idx = (idx + 1) & ci->mask;
+  }
+  return -1;
+}
+
+enum {
+  SK_BAD_NONE = 0,
+  SK_BAD_LAYOUT = (1u << 0),
+  SK_BAD_CAPACITY = (1u << 1),
+  SK_BAD_CODE = (1u << 2),
+  SK_BAD_REMOVED = (1u << 3),
+  SK_BAD_EXTERNAL_PTR = (1u << 4),
+  SK_BAD_STALE_CLOSURE = (1u << 5),
+  SK_BAD_SCHEMA_MASK =
+      (SK_BAD_LAYOUT | SK_BAD_CAPACITY | SK_BAD_CODE | SK_BAD_REMOVED),
+};
+
+typedef struct {
+  void* obj;
+  const SKIP_gc_type_t* parent_ty;
+  uint8_t via_mapper;
+} sk_bfs_item_t;
+
+static void sk_bfs_push_checked(sk_bfs_item_t** stack, size_t* qlen,
+                                size_t* qcap, void* obj,
+                                const SKIP_gc_type_t* parent_ty,
+                                uint8_t via_mapper) {
+  if (obj == NULL) return;
+  if (*qlen == *qcap) {
+    size_t ncap = (*qcap) * 2;
+    sk_bfs_item_t* ns =
+        (sk_bfs_item_t*)realloc(*stack, ncap * sizeof(sk_bfs_item_t));
+    if (ns == NULL) {
+      fprintf(stderr, "Error: out of memory validating persistent heap\n");
+      exit(ERROR_OUT_OF_MEMORY);
+    }
+    *stack = ns;
+    *qcap = ncap;
+  }
+  (*stack)[*qlen].obj = obj;
+  (*stack)[*qlen].parent_ty = parent_ty;
+  (*stack)[*qlen].via_mapper = via_mapper;
+  (*qlen)++;
+}
+
+static const char* sk_gctype_name(const SKIP_gc_type_t* ty) {
+  if (ty == NULL || !ty->m_hasName) return NULL;
+  size_t mask_words = 0;
+  if ((ty->m_refsHintMask & 1) != 0) {
+    size_t words = (size_t)ty->m_userByteSize / sizeof(void*);
+    mask_words = (words + 63) / 64;
+  }
+  return (const char*)ty + sizeof(SKIP_gc_type_t) +
+         mask_words * sizeof(SkipInt);
+}
+
+static int sk_is_eager_parent_type(const SKIP_gc_type_t* ty) {
+  const char* name = sk_gctype_name(ty);
+  return name != NULL && strcmp(name, "SKStore.Parent") == 0;
+}
+
+static int sk_is_mapper_wrapper_type(const SKIP_gc_type_t* ty) {
+  const char* name = sk_gctype_name(ty);
+  if (name == NULL) return 0;
+  return strcmp(name, "SKStore.LambdaMapper") == 0 ||
+         strncmp(name, "SKStore.LambdaMapper<", 21) == 0 ||
+         strncmp(name, "Some<", 5) == 0;
+}
+
+static int sk_ptr_set_insert(void*** set, size_t* cap, size_t* len, void* ptr) {
+  if (*cap == 0 || (*len + 1) * 10 >= (*cap) * 7) {
+    size_t ncap = *cap == 0 ? 128 : (*cap) * 2;
+    void** nset = (void**)calloc(ncap, sizeof(void*));
+    if (nset == NULL) {
+      fprintf(stderr, "Error: out of memory validating persistent heap\n");
+      exit(ERROR_OUT_OF_MEMORY);
+    }
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < *cap; i++) {
+      if ((*set)[i] != NULL) {
+        size_t idx = sk_vt_ptr_hash((*set)[i]) & mask;
+        while (nset[idx] != NULL) idx = (idx + 1) & mask;
+        nset[idx] = (*set)[i];
+      }
+    }
+    free(*set);
+    *set = nset;
+    *cap = ncap;
+  }
+  size_t mask = *cap - 1;
+  size_t idx = sk_vt_ptr_hash(ptr) & mask;
+  while ((*set)[idx] != NULL) {
+    if ((*set)[idx] == ptr) return 0;
+    idx = (idx + 1) & mask;
+  }
+  (*set)[idx] = ptr;
+  (*len)++;
+  return 1;
+}
+
+// Read-only BFS over live objects reachable from ginfo->contexts, const_tab,
+// and pconsts to check whether any live object belongs to an incompatible
+// persisted slot (bad layout, vtable capacity overflow, changed storage
+// invariant code, removed non-closure class, live ExternalPointer, or
+// unmatched closure/replaceable class reachable outside an EagerDir Parent
+// mapper slot). Runs before mutating state.db so mismatches fail cleanly.
+static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
+                                       const uint8_t* bad_by_slot_idx,
+                                       uint32_t pcount, uint8_t* saw_mapper_ref,
+                                       uint32_t* out_bad_slot_idx,
+                                       const SKIP_gc_type_t** out_parent_ty) {
+  if (out_parent_ty != NULL) *out_parent_ty = NULL;
+  if (ginfo == NULL) return 0;
+
+  uintptr_t g_base = (uintptr_t)ginfo;
+  uintptr_t g_head = (uintptr_t)ginfo->head;
+  size_t g_bits = g_head > g_base ? ((g_head - g_base) >> 3) : 0;
+  size_t g_vbytes = (g_bits + 7) >> 3;
+  uint8_t* g_vis = g_vbytes > 0 ? (uint8_t*)calloc(g_vbytes, 1) : NULL;
+
+  uintptr_t b_base = binfo != NULL ? (uintptr_t)binfo : 0;
+  uintptr_t b_head = binfo != NULL ? (uintptr_t)binfo->head : 0;
+  size_t b_bits = b_head > b_base ? ((b_head - b_base) >> 3) : 0;
+  size_t b_vbytes = (b_bits + 7) >> 3;
+  uint8_t* b_vis = b_vbytes > 0 ? (uint8_t*)calloc(b_vbytes, 1) : NULL;
+
+  void** mvis = NULL;
+  size_t mvis_cap = 0;
+  size_t mvis_len = 0;
+
+  // Map arena_offset -> persisted slot index for O(1) bad-slot check.
+  size_t amap_cap = 64;
+  while (amap_cap < (size_t)pcount * 2 + 16) amap_cap *= 2;
+  sk_u64_idx_t* amap = (sk_u64_idx_t*)calloc(amap_cap, sizeof(sk_u64_idx_t));
+  size_t qcap = 4096;
+  size_t qlen = 0;
+  sk_bfs_item_t* stack = (sk_bfs_item_t*)malloc(qcap * sizeof(sk_bfs_item_t));
+  if ((g_vbytes > 0 && g_vis == NULL) || (b_vbytes > 0 && b_vis == NULL) ||
+      stack == NULL || amap == NULL) {
+    free(g_vis);
+    free(b_vis);
+    free(amap);
+    free(stack);
+    fprintf(stderr, "Error: out of memory validating persistent heap\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
+
+  size_t amap_mask = amap_cap - 1;
+  for (uint32_t i = 0; i < pcount; i++) {
+    int is_rep = (m->type_entries[i].flags & SK_TYPE_FLAG_REPLACEABLE) != 0;
+    if (bad_by_slot_idx[i] == SK_BAD_NONE && !is_rep) continue;
+    if ((m->type_entries[i].reserved & SK_PERSISTED_FLAG_RETIRED) != 0 &&
+        m->type_entries[i].slot_capacity == 0) {
+      continue;
+    }
+    uint64_t vaddr = (uint64_t)((uintptr_t)VTABLE_ARENA_ADDR +
+                                m->type_entries[i].arena_offset);
+    size_t idx = sk_u64_mix(vaddr) & amap_mask;
+    while (amap[idx].index != 0) idx = (idx + 1) & amap_mask;
+    amap[idx].key = vaddr;
+    amap[idx].index = i + 1;
+  }
+
+  // Seed BFS with ginfo->contexts, const_tab entries, and legacy pconsts.
+  sk_bfs_push_checked(&stack, &qlen, &qcap, ginfo->contexts, NULL, 0);
+  if (m->const_tab != NULL) {
+    for (size_t i = 0; i < m->const_tab_cap; i++) {
+      if ((m->const_tab[i].name_hash_lo != 0 ||
+           m->const_tab[i].name_hash_hi != 0) &&
+          m->const_tab[i].value != NULL) {
+        sk_bfs_push_checked(&stack, &qlen, &qcap, m->const_tab[i].value, NULL,
+                            0);
+      }
+    }
+  }
+  if (m->pconsts != NULL && m->pconsts_len > 0) {
+    for (size_t i = 0; i < m->pconsts_len; i++) {
+      if (m->pconsts[i] != NULL) {
+        sk_bfs_push_checked(&stack, &qlen, &qcap, m->pconsts[i], NULL, 0);
+      }
+    }
+  }
+
+  int found_bad = 0;
+  while (qlen > 0) {
+    sk_bfs_item_t item = stack[--qlen];
+    void* obj = item.obj;
+    const SKIP_gc_type_t* parent_ty = item.parent_ty;
+    uint8_t via_mapper = item.via_mapper;
+    if (obj == NULL) continue;
+
+    uintptr_t p = (uintptr_t)obj;
+    int in_g = (p >= g_base && p < g_head);
+    int in_b = (!in_g && b_vis != NULL && p >= b_base && p < b_head);
+    if (!in_g && !in_b) continue;
+
+    if (sk_palloc_is_string(obj)) continue;
+
+    void** vt = container_of((char*)obj, sk_class_inst_t, data)->vtable;
+    if (vt == NULL) continue;
+    const SKIP_gc_type_t* ty = (const SKIP_gc_type_t*)vt[1];
+
+    // Look up whether this vtable belongs to a flagged or replaceable slot.
+    uint32_t bad_slot = 0;
+    uint8_t bad_mask = SK_BAD_NONE;
+    int is_replaceable_slot = 0;
+    uint64_t vaddr = (uint64_t)(uintptr_t)vt;
+    size_t aidx = sk_u64_mix(vaddr) & amap_mask;
+    while (amap[aidx].index != 0) {
+      if (amap[aidx].key == vaddr) {
+        bad_slot = amap[aidx].index - 1;
+        bad_mask = bad_by_slot_idx[bad_slot];
+        is_replaceable_slot =
+            (m->type_entries[bad_slot].flags & SK_TYPE_FLAG_REPLACEABLE) != 0;
+        break;
+      }
+      aidx = (aidx + 1) & amap_mask;
+    }
+
+    uint8_t child_via_mapper = 0;
+    if (via_mapper) {
+      if ((bad_mask & ~SK_BAD_STALE_CLOSURE) != 0) {
+        *out_bad_slot_idx = bad_slot;
+        if (out_parent_ty != NULL) *out_parent_ty = parent_ty;
+        found_bad = 1;
+        break;
+      }
+      if ((bad_mask & SK_BAD_STALE_CLOSURE) != 0) {
+        if (saw_mapper_ref != NULL) saw_mapper_ref[bad_slot] = 1;
+        if (!sk_ptr_set_insert(&mvis, &mvis_cap, &mvis_len, obj)) continue;
+        // Expand captured fields while keeping via_mapper = 1 for nested
+        // closures owned by this EagerDir mapper (e.g. Handle.sk's
+        // dynamicMapFun wrapping the user's mapFun). Any non-closure bad-layout
+        // capture still fails above, and because `obj` is not marked in
+        // g_vis/b_vis, any non-Parent reference to it is still rejected.
+        child_via_mapper = 1;
+      } else if (sk_is_mapper_wrapper_type(ty) || vt[0] != NULL ||
+                 is_replaceable_slot) {
+        if (!sk_ptr_set_insert(&mvis, &mvis_cap, &mvis_len, obj)) continue;
+        child_via_mapper = 1;
+      } else {
+        // Non-mapper child of Parent (e.g., ranges): process as normal node.
+        via_mapper = 0;
+      }
+    }
+
+    if (!via_mapper) {
+      if (in_g) {
+        size_t bit = (p - g_base) >> 3;
+        size_t byte = bit >> 3;
+        uint8_t mask = (uint8_t)(1u << (bit & 7));
+        if (byte >= g_vbytes || (g_vis[byte] & mask)) continue;
+        g_vis[byte] |= mask;
+      } else {
+        size_t bit = (p - b_base) >> 3;
+        size_t byte = bit >> 3;
+        uint8_t mask = (uint8_t)(1u << (bit & 7));
+        if (byte >= b_vbytes || (b_vis[byte] & mask)) continue;
+        b_vis[byte] |= mask;
+      }
+
+      if (bad_mask != SK_BAD_NONE) {
+        *out_bad_slot_idx = bad_slot;
+        if (out_parent_ty != NULL) *out_parent_ty = parent_ty;
+        found_bad = 1;
+        break;
+      }
+      if (sk_is_eager_parent_type(ty)) {
+        child_via_mapper = 1;
+      }
+    }
+
+    if (ty == NULL || (ty->m_refsHintMask & 1) == 0) continue;
+
+    size_t len = skip_object_len(ty, (char*)obj);
+    size_t step = (size_t)ty->m_userByteSize;
+    size_t words = step / sizeof(void*);
+    const SkipInt* ref_mask = ty->m_refMask;
+    char* cur = (char*)obj;
+    char* end = cur + step * len;
+    while (cur < end) {
+      size_t rem = words;
+      size_t mslot = 0;
+      char* c = cur;
+      while (rem > 0) {
+        size_t chunk = rem < 64 ? rem : 64;
+        uint64_t rbits = ref_mask[mslot];
+        if (chunk < 64) rbits &= (UINT64_C(1) << chunk) - 1;
+        while (rbits != 0) {
+          unsigned int bit = (unsigned int)__builtin_ctzll(rbits);
+          rbits &= rbits - 1;
+          void* child = *(void**)(c + (size_t)bit * sizeof(void*));
+          if (child != NULL) {
+            sk_bfs_push_checked(&stack, &qlen, &qcap, child, ty,
+                                child_via_mapper);
+          }
+        }
+        c += chunk * sizeof(void*);
+        rem -= chunk;
+        mslot++;
+      }
+      cur += step;
+    }
+  }
+
+  free(mvis);
+  free(g_vis);
+  free(b_vis);
+  free(amap);
+  free(stack);
+  return found_bad;
+}
+
+static void sk_vtable_arena_init_nofile(void) {
+  sk_vt_map_reset();
+  sk_vtable_arena_enabled = 0;
+  sk_local_type_count = 0;
+  sk_cross_binary_reload_mode = 0;
+  const sk_runtime_type_desc_t* entries = NULL;
+  size_t count = 0;
+  sk_active_type_catalog(&entries, &count);
+  if (entries != NULL && count > 0) {
+    sk_register_closure_gc_entries(entries, count);
+  }
+}
+
+static void sk_vtable_arena_init_on_create(file_mapping_t* mapping) {
+  sk_vt_map_reset();
+  sk_vtable_arena_enabled = 0;
+  sk_local_type_count = 0;
+  sk_cross_binary_reload_mode = 0;
+
+  if (binfo == NULL) return;
+  const sk_runtime_type_desc_t* entries = NULL;
+  size_t count = 0;
+  sk_active_type_catalog(&entries, &count);
+  if (entries == NULL || count == 0) return;
+
+  sk_map_vtable_arena();
+  sk_type_registry_ensure_cap(mapping, (uint32_t)count);
+  for (size_t i = 0; i < count; i++) {
+    uint32_t idx = sk_type_registry_append(mapping, &entries[i], 0);
+    const sk_persisted_type_desc_t* pdesc = &mapping->type_entries[idx];
+    if (entries[i].vtable_addr != NULL) {
+      sk_fill_live_vtable(idx, pdesc->arena_offset, pdesc->slot_capacity,
+                          &entries[i]);
+    }
+  }
+  sk_local_type_count = mapping->type_count;
+  sk_vtable_arena_enabled = 1;
+  sk_register_closure_gc_entries(entries, count);
+}
+
+static void sk_vtable_arena_init_on_load(file_mapping_t* mapping,
+                                         const char* fileName,
+                                         const file_mapping_header_t* identity,
+                                         int same_build_id, int first_user) {
+  sk_vt_map_reset();
+  sk_vtable_arena_enabled = 0;
+  sk_local_type_count = 0;
+  sk_cross_binary_reload_mode = same_build_id ? 0 : (first_user ? 2 : 1);
+
+  const sk_runtime_type_desc_t* rentries = NULL;
+  size_t rcount = 0;
+  sk_active_type_catalog(&rentries, &rcount);
+  if (rentries == NULL || rcount == 0) {
+    fprintf(stderr,
+            "Error: %s uses a persistent type registry, but this executable "
+            "has no type catalog\n",
+            fileName);
+    exit(ERROR_MAPPING_VERSION);
+  }
+
+  sk_map_vtable_arena();
+
+  int need_lock = !first_user;
+  if (need_lock) {
+    sk_global_lock();
+  }
+
+  uint32_t live_ext_ptrs =
+      __atomic_load_n(&mapping->live_external_pointers, __ATOMIC_ACQUIRE);
+
+  uint32_t pcount = __atomic_load_n(&mapping->type_count, __ATOMIC_ACQUIRE);
+  size_t rmask = 0;
+  sk_u64_idx_t* rindex = sk_build_class_hash_index(rentries, rcount, &rmask);
+  uint8_t* rmatched = (uint8_t*)calloc(rcount, 1);
+  int* pmatch = (int*)malloc((size_t)pcount * sizeof(int));
+  uint8_t* pbad_reason = (uint8_t*)calloc(pcount, 1);
+  uint8_t* saw_mapper_ref = (uint8_t*)calloc(pcount, 1);
+  if (rmatched == NULL || pmatch == NULL || pbad_reason == NULL ||
+      saw_mapper_ref == NULL) {
+    if (need_lock) sk_global_unlock();
+    free(rindex);
+    free(rmatched);
+    free(pmatch);
+    free(pbad_reason);
+    free(saw_mapper_ref);
+    fprintf(stderr, "Error: out of memory validating type catalog\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
+
+  uint32_t cur_build_hash = sk_current_build_hash();
+  int ext_ptr_invalid =
+      !same_build_id ||
+      (identity != NULL && mapping->header.image_base != identity->image_base);
+  int any_bad = 0;
+  int has_ext_ptr_type = 0;
+  for (uint32_t i = 0; i < pcount; i++) {
+    pmatch[i] = -1;
+    const sk_persisted_type_desc_t* pd = &mapping->type_entries[i];
+    sk_validate_persisted_desc(pd, fileName);
+    if ((pd->reserved & SK_PERSISTED_FLAG_RETIRED) != 0) {
+      continue;
+    }
+    if ((pd->flags & SK_TYPE_FLAG_EXTERNAL_PTR) != 0) {
+      has_ext_ptr_type = 1;
+      if (ext_ptr_invalid && live_ext_ptrs > 0) {
+        pbad_reason[i] |= SK_BAD_EXTERNAL_PTR;
+        any_bad = 1;
+      }
+    }
+
+    int ri = sk_find_by_class_hash(rindex, rmask, rentries, pd->class_hash);
+    int is_closure = (pd->flags & SK_TYPE_FLAG_CLOSURE) != 0;
+    int is_storage_inv = (pd->flags & SK_TYPE_FLAG_STORAGE_INVARIANT) != 0;
+    int is_replaceable = (pd->flags & SK_TYPE_FLAG_REPLACEABLE) != 0;
+    int same_writer = (cur_build_hash != 0)
+                          ? (pd->writer_build_hash != 0 &&
+                             pd->writer_build_hash == cur_build_hash)
+                          : (pd->writer_build_hash == 0 && same_build_id);
+
+    if (is_closure) {
+      if (ri >= 0) {
+        const sk_runtime_type_desc_t* rd = &rentries[ri];
+        size_t need_bytes = ((size_t)4 + rd->vtable_slots) * sizeof(void*);
+        int code_ok =
+            (pd->transitive_code_hash != 0)
+                ? (pd->transitive_code_hash == rd->transitive_code_hash)
+                : same_writer;
+        if (pd->layout_hash == rd->layout_hash && code_ok &&
+            need_bytes <= pd->slot_capacity) {
+          pmatch[i] = ri;
+          rmatched[ri] = 1;
+        }
+      }
+    } else {
+      // Allow N->1 matching across historical slots of the same class_hash and
+      // validate every incompatible or removed non-closure entry (even when
+      // same_build_id == 1, since another process may have appended a class
+      // missing from this binary while leaving header.build_id unchanged).
+      if (ri < 0) {
+        if (!is_replaceable) {
+          pbad_reason[i] |= SK_BAD_REMOVED;
+          any_bad = 1;
+        }
+      } else {
+        const sk_runtime_type_desc_t* rd = &rentries[ri];
+        size_t need_bytes = ((size_t)4 + rd->vtable_slots) * sizeof(void*);
+        int code_ok =
+            (!is_storage_inv && !is_replaceable) ||
+            ((pd->transitive_code_hash != 0)
+                 ? (pd->transitive_code_hash == rd->transitive_code_hash)
+                 : same_writer);
+        if (pd->layout_hash != rd->layout_hash) {
+          if (!is_replaceable) {
+            pbad_reason[i] |= SK_BAD_LAYOUT;
+            any_bad = 1;
+          }
+        } else if (need_bytes > pd->slot_capacity) {
+          if (!is_replaceable) {
+            pbad_reason[i] |= SK_BAD_CAPACITY;
+            any_bad = 1;
+          }
+        } else if (!code_ok) {
+          // Storage-invariant classes (Key/Hashable/Orderable/IReducer) reject
+          // reload on code change; replaceable non-lambda Mapper classes fall
+          // back to a sentinel vtable so EagerDir swaps them in place on reload
+          // (and BFS below rejects them if referenced outside EagerDir).
+          if (!is_replaceable) {
+            pbad_reason[i] |= SK_BAD_CODE;
+            any_bad = 1;
+          }
+        } else {
+          pmatch[i] = ri;
+          rmatched[ri] = 1;
+        }
+      }
+    }
+  }
+
+  // Fallback when ExternalPointer was tracked without a flagged catalog type
+  // (e.g. synthetic tests calling sk_track_external_pointer_interned directly).
+  if (ext_ptr_invalid && live_ext_ptrs > 0 && !has_ext_ptr_type) {
+    if (need_lock) sk_global_unlock();
+    free(rindex);
+    free(rmatched);
+    free(pmatch);
+    free(pbad_reason);
+    free(saw_mapper_ref);
+    fprintf(stderr,
+            "Error: cannot hot-reload %s across different binaries or load "
+            "addresses while live ExternalPointer values exist in state.db\n",
+            fileName);
+    exit(ERROR_MAPPING_SCHEMA_MISMATCH);
+  }
+
+  // Second pass in O(P + R) for closures whose compiler-generated ::ClosureN
+  // suffix shifted in a previous or current reload: match in catalog order on
+  // (layout_hash, transitive_code_hash). Runs even when same_build_id == 1
+  // because state.db retains historical slots from earlier binaries whose
+  // class_hash differs from the current binary's shifted ::ClosureN suffix.
+  {
+    sk_closure_hash_index_t cindex;
+    sk_closure_index_init(&cindex, rentries, rcount, rmatched);
+    for (uint32_t i = 0; i < pcount; i++) {
+      if (pmatch[i] >= 0) continue;
+      const sk_persisted_type_desc_t* pd = &mapping->type_entries[i];
+      if ((pd->reserved & SK_PERSISTED_FLAG_RETIRED) != 0) continue;
+      if ((pd->flags & SK_TYPE_FLAG_CLOSURE) == 0 ||
+          pd->transitive_code_hash == 0) {
+        continue;
+      }
+      int cand =
+          sk_closure_index_match(&cindex, rentries, rmatched, pd->layout_hash,
+                                 pd->transitive_code_hash, pd->slot_capacity);
+      if (cand >= 0) {
+        pmatch[i] = cand;
+      }
+    }
+    sk_closure_index_free(&cindex);
+
+    // N->1 fallback for historical duplicate closure slots (e.g. after rollback
+    // B1 -> B2 -> B1) whose (layout_hash, transitive_code_hash) matches an
+    // already-matched runtime closure.
+    sk_closure_hash_index_t all_cindex;
+    sk_closure_index_init(&all_cindex, rentries, rcount, NULL);
+    for (uint32_t i = 0; i < pcount; i++) {
+      if (pmatch[i] >= 0) continue;
+      const sk_persisted_type_desc_t* pd = &mapping->type_entries[i];
+      if ((pd->reserved & SK_PERSISTED_FLAG_RETIRED) != 0) continue;
+      if ((pd->flags & SK_TYPE_FLAG_CLOSURE) == 0 ||
+          pd->transitive_code_hash == 0) {
+        continue;
+      }
+      int cand =
+          sk_closure_index_match(&all_cindex, rentries, NULL, pd->layout_hash,
+                                 pd->transitive_code_hash, pd->slot_capacity);
+      if (cand >= 0) {
+        pmatch[i] = cand;
+      }
+    }
+    sk_closure_index_free(&all_cindex);
+  }
+
+  // Flag any unmatched closure or REPLACEABLE slot so the BFS verifies that
+  // live instances exist exclusively inside EagerDir Parent mapper slots (and
+  // rejects stale closures/mappers stored in LazyDir, Files, or captures).
+  for (uint32_t i = 0; i < pcount; i++) {
+    if (pmatch[i] >= 0) continue;
+    const sk_persisted_type_desc_t* pd = &mapping->type_entries[i];
+    if ((pd->reserved & SK_PERSISTED_FLAG_RETIRED) != 0) continue;
+    if ((pd->flags & (SK_TYPE_FLAG_CLOSURE | SK_TYPE_FLAG_REPLACEABLE)) != 0) {
+      pbad_reason[i] |= SK_BAD_STALE_CLOSURE;
+      any_bad = 1;
+    }
+  }
+
+  // Concurrent cross-binary mode (mode 1): reject any binary that would append
+  // new/modified types into state.db while another binary holds LOCK_SH,
+  // because committing objects of those types would expose the running binary
+  // to sentinel vtable traps (exit 46).
+  if (!first_user && !same_build_id) {
+    for (size_t j = 0; j < rcount; j++) {
+      if (!rmatched[j]) {
+        const SKIP_gc_type_t* rty =
+            rentries[j].vtable_addr != NULL
+                ? (const SKIP_gc_type_t*)((void**)rentries[j].vtable_addr)[1]
+                : NULL;
+        const char* rname = sk_gctype_name(rty);
+        uint64_t rhash = rentries[j].class_hash;
+        if (need_lock) sk_global_unlock();
+        free(rindex);
+        free(rmatched);
+        free(pmatch);
+        free(pbad_reason);
+        free(saw_mapper_ref);
+        fprintf(stderr,
+                "Error: cannot concurrently hot-reload %s with a different "
+                "binary introducing new or modified types (0x%" PRIx64
+                " %s) while another process holds LOCK_SH; stop existing "
+                "processes for an exclusive reload\n",
+                fileName, rhash, rname != NULL ? rname : "<unnamed>");
+        exit(ERROR_MAPPING_SCHEMA_MISMATCH);
+      }
+    }
+  }
+
+  // Populate our private VTABLE_ARENA_ADDR before validating live objects (so
+  // no byte of state.db has been mutated yet if validation fails).
+  for (uint32_t i = 0; i < pcount; i++) {
+    const sk_persisted_type_desc_t* pd = &mapping->type_entries[i];
+    if ((pd->reserved & SK_PERSISTED_FLAG_RETIRED) != 0 &&
+        pd->slot_capacity == 0) {
+      continue;
+    }
+    if (pmatch[i] >= 0 && rentries[pmatch[i]].vtable_addr != NULL) {
+      sk_fill_live_vtable(i, pd->arena_offset, pd->slot_capacity,
+                          &rentries[pmatch[i]]);
+    } else {
+      sk_fill_sentinel_vtable(pd->arena_offset, pd->slot_capacity, pd,
+                              pd->saved_gctype);
+    }
+  }
+
+  // v1 schema validation: reject reload before mutating state.db if any live
+  // object in state.db has an incompatible layout, capacity overflow, changed
+  // storage-invariant code, removed class, live ExternalPointer, or stale
+  // closure/replaceable mapper referenced outside EagerDir Parent slots.
+  if (any_bad) {
+    uint32_t bad_idx = 0;
+    const SKIP_gc_type_t* bad_parent_ty = NULL;
+    int reject = 0;
+    if (!first_user && !same_build_id) {
+      // Concurrent cross-binary (mode 1): another binary holds LOCK_SH and may
+      // allocate objects of any non-retired incompatible or stale type at any
+      // moment. Reject without relying on a point-in-time BFS.
+      for (uint32_t i = 0; i < pcount; i++) {
+        if (pbad_reason[i] != SK_BAD_NONE) {
+          bad_idx = i;
+          reject = 1;
+          break;
+        }
+      }
+    } else if (sk_heap_has_live_bad_layout(mapping, pbad_reason, pcount,
+                                           saw_mapper_ref, &bad_idx,
+                                           &bad_parent_ty)) {
+      reject = 1;
+    }
+    if (reject) {
+      uint64_t bad_hash = mapping->type_entries[bad_idx].class_hash;
+      uint8_t reason = pbad_reason[bad_idx];
+      const char* parent_name = sk_gctype_name(bad_parent_ty);
+      if (need_lock) sk_global_unlock();
+      free(rindex);
+      free(rmatched);
+      free(pmatch);
+      free(pbad_reason);
+      free(saw_mapper_ref);
+      if ((reason & SK_BAD_EXTERNAL_PTR) != 0) {
+        fprintf(stderr,
+                "Error: cannot hot-reload %s across different binaries while "
+                "live ExternalPointer values exist in state.db\n",
+                fileName);
+      } else if ((reason & SK_BAD_CAPACITY) != 0) {
+        fprintf(stderr,
+                "Error: cannot hot-reload %s: vtable of live class 0x%" PRIx64
+                " exceeds its reserved arena slot capacity; delete %s and "
+                "rerun with --init\n",
+                fileName, bad_hash, fileName);
+      } else if ((reason & SK_BAD_CODE) != 0) {
+        fprintf(stderr,
+                "Error: cannot hot-reload %s: live objects of "
+                "storage-invariant class 0x%" PRIx64
+                " have changed code (Key/Hashable/Orderable/IReducer); delete "
+                "%s and rerun with --init\n",
+                fileName, bad_hash, fileName);
+      } else if ((reason & SK_BAD_REMOVED) != 0) {
+        fprintf(stderr,
+                "Error: cannot hot-reload %s: live objects exist for removed "
+                "class 0x%" PRIx64 "; delete %s and rerun with --init\n",
+                fileName, bad_hash, fileName);
+      } else if ((reason & SK_BAD_LAYOUT) != 0) {
+        fprintf(stderr,
+                "Error: cannot hot-reload %s: live objects of class "
+                "0x%" PRIx64
+                " have an incompatible layout; delete %s and rerun with "
+                "--init\n",
+                fileName, bad_hash, fileName);
+      } else {
+        fprintf(stderr,
+                "Error: cannot hot-reload %s: live stale closure or "
+                "replaceable mapper 0x%" PRIx64
+                " is referenced outside an EagerDir mapper slot (from %s); "
+                "delete %s and rerun with --init\n",
+                fileName, bad_hash,
+                parent_name != NULL ? parent_name : "<root>", fileName);
+      }
+      exit(ERROR_MAPPING_SCHEMA_MISMATCH);
+    }
+  }
+
+  // Pre-check vtable arena capacity before mutating state.db or opening the
+  // reload transaction so an arena OOM never leaves a partial reload behind.
+  // When allow_reuse will be enabled (first_user && same_build_id), mirror
+  // sk_type_registry_append's reuse of retired arena slices so valid reloads
+  // that fit in recycled slices are not rejected.
+  {
+    int pre_allow_reuse = first_user && same_build_id;
+    uint32_t* sim_retired = NULL;
+    uint32_t sim_retired_count = 0;
+    if (pre_allow_reuse && pcount > 0) {
+      sim_retired = (uint32_t*)calloc(pcount, sizeof(uint32_t));
+      if (sim_retired == NULL) {
+        if (need_lock) sk_global_unlock();
+        free(rindex);
+        free(rmatched);
+        free(pmatch);
+        free(pbad_reason);
+        free(saw_mapper_ref);
+        exit(ERROR_OUT_OF_MEMORY);
+      }
+      for (uint32_t i = 0; i < pcount; i++) {
+        const sk_persisted_type_desc_t* pd = &mapping->type_entries[i];
+        int already_retired = (pd->reserved & SK_PERSISTED_FLAG_RETIRED) != 0;
+        int will_retire =
+            any_bad && (((pbad_reason[i] & SK_BAD_SCHEMA_MASK) != 0) ||
+                        ((pbad_reason[i] & SK_BAD_STALE_CLOSURE) != 0 &&
+                         !saw_mapper_ref[i]));
+        if ((already_retired || will_retire) && pd->slot_capacity > 0) {
+          sim_retired[sim_retired_count++] = pd->slot_capacity;
+        }
+      }
+    }
+    size_t sim_head = (mapping->vtable_arena_head + 15u) & ~15u;
+    for (size_t j = 0; j < rcount; j++) {
+      if (rmatched[j]) continue;
+      uint32_t cap = sk_vtable_slot_capacity(rentries[j].vtable_slots);
+      int reused = 0;
+      if (sim_retired != NULL) {
+        for (uint32_t k = 0; k < sim_retired_count; k++) {
+          if (sim_retired[k] >= cap && sim_retired[k] <= cap * 2) {
+            sim_retired[k] = 0;
+            reused = 1;
+            break;
+          }
+        }
+      }
+      if (!reused) {
+        sim_head = (sim_head + 15u) & ~15u;
+        if (sim_head + cap > VTABLE_ARENA_SIZE) {
+          free(sim_retired);
+          if (need_lock) sk_global_unlock();
+          free(rindex);
+          free(rmatched);
+          free(pmatch);
+          free(pbad_reason);
+          free(saw_mapper_ref);
+          fprintf(stderr, "Error: persistent vtable arena exhausted\n");
+          exit(ERROR_MAPPING_MEMORY);
+        }
+        sim_head += cap;
+      }
+    }
+    free(sim_retired);
+  }
+
+  // Validation and arena capacity pre-check succeeded. Now initialize gmutex
+  // for first_user (kept after read-only validation so a rejected reload never
+  // mutates a single byte of state.db).
+  if (first_user) {
+    sk_global_lock_init();
+  }
+
+  // Enter reload mutation transaction when exclusive owner, writing a rollback
+  // journal first so a crash mid-reload does not brick state.db.
+  int opened_tx = 0;
+  if (first_user && !same_build_id) {
+    mapping->header.journal_type_count = pcount;
+    mapping->header.journal_vtable_arena_head = mapping->vtable_arena_head;
+    mapping->header.journal_build_id_size = mapping->header.build_id_size;
+    mapping->header.journal_image_base = mapping->header.image_base;
+    memcpy(mapping->header.journal_build_id, mapping->header.build_id,
+           sizeof(mapping->header.journal_build_id));
+    mapping->header.journal_flags = SK_JOURNAL_FLAG_VALID;
+    __sync_synchronize();
+    mapping->header.reload_in_progress = 1;
+    __sync_synchronize();
+    opened_tx = 1;
+  }
+
+  // Retire validated historical entries with zero live objects so future
+  // startups do not repeat the full heap BFS.
+  if (first_user && any_bad) {
+    sk_global_lock();
+    for (uint32_t i = 0; i < pcount; i++) {
+      int retire_schema = (pbad_reason[i] & SK_BAD_SCHEMA_MASK) != 0;
+      int retire_dead_closure =
+          ((pbad_reason[i] & SK_BAD_STALE_CLOSURE) != 0 && !saw_mapper_ref[i]);
+      if (retire_schema || retire_dead_closure) {
+        mapping->type_entries[i].reserved |= SK_PERSISTED_FLAG_RETIRED;
+        if (mapping->type_entries[i].canonical_singleton != NULL) {
+          sk_free_root(mapping->type_entries[i].canonical_singleton);
+          mapping->type_entries[i].canonical_singleton = NULL;
+        }
+      }
+    }
+    sk_global_unlock();
+    if (ext_ptr_invalid && live_ext_ptrs > 0 && has_ext_ptr_type) {
+      __atomic_store_n(&mapping->live_external_pointers, 0, __ATOMIC_RELEASE);
+    }
+  }
+
+  // Append any classes present in this binary that are not yet in the
+  // persistent registry (new classes, modified closures, or dead replaced
+  // classes). Only reuse retired arena slices in exclusive mode when not
+  // inside a journaled rollback transaction (so journal rollback stays exact).
+  int allow_reuse = first_user && !opened_tx;
+  for (size_t j = 0; j < rcount; j++) {
+    if (rmatched[j]) continue;
+    uint32_t idx = sk_type_registry_append(mapping, &rentries[j], allow_reuse);
+    const sk_persisted_type_desc_t* pd = &mapping->type_entries[idx];
+    if (rentries[j].vtable_addr != NULL) {
+      sk_fill_live_vtable(idx, pd->arena_offset, pd->slot_capacity,
+                          &rentries[j]);
+    } else {
+      sk_fill_sentinel_vtable(pd->arena_offset, pd->slot_capacity, pd,
+                              pd->saved_gctype);
+    }
+  }
+
+  // Record the new binary's identity after an exclusive reload so subsequent
+  // runs of B2 see same_build_id == 1 and rollbacks B2 -> B1 see
+  // same_build_id == 0 (also refresh image_base after same-build ASLR restart).
+  if (first_user && identity != NULL) {
+    if (!same_build_id) {
+      mapping->header.build_id_size = identity->build_id_size;
+      memcpy(mapping->header.build_id, identity->build_id,
+             sizeof(mapping->header.build_id));
+    }
+    mapping->header.image_base = identity->image_base;
+  }
+
+  if (opened_tx) {
+    // Keep reload_in_progress = 1 and LOCK_EX held across
+    // SKIP_initializeSkip() until sk_persist_consts() /
+    // sk_finish_persistent_init() commits constant updates, including for
+    // library hosts that initialize without sk_init().
+    sk_reload_tx_open = 1;
+  }
+
+  sk_local_type_count = __atomic_load_n(&mapping->type_count, __ATOMIC_ACQUIRE);
+  sk_vtable_arena_enabled = 1;
+  sk_register_closure_gc_entries(rentries, rcount);
+
+  if (need_lock) {
+    sk_global_unlock();
+  }
+
+  free(rindex);
+  free(rmatched);
+  free(pmatch);
+  free(pbad_reason);
+  free(saw_mapper_ref);
+}
+
+static void sk_sync_vtable_arena_locked(void) {
+  if (!sk_vtable_arena_enabled || ginfo == NULL) return;
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  uint32_t cur_count = __atomic_load_n(&m->type_count, __ATOMIC_ACQUIRE);
+  if (__builtin_expect(sk_local_type_count >= cur_count, 1)) return;
+
+  const sk_runtime_type_desc_t* rentries = NULL;
+  size_t rcount = 0;
+  sk_active_type_catalog(&rentries, &rcount);
+
+  size_t rmask = 0;
+  sk_u64_idx_t* rindex =
+      rcount > 0 ? sk_build_class_hash_index(rentries, rcount, &rmask) : NULL;
+  sk_closure_hash_index_t cindex = {NULL, 0, NULL};
+  if (rcount > 0) {
+    sk_closure_index_init(&cindex, rentries, rcount, NULL);
+  }
+
+  uint32_t cur_build_hash = sk_current_build_hash();
+  int same_header_build = (sk_cross_binary_reload_mode == 0);
+  for (uint32_t i = sk_local_type_count; i < cur_count; i++) {
+    const sk_persisted_type_desc_t* pd = &m->type_entries[i];
+    sk_validate_persisted_desc(pd, "state.db");
+    if ((pd->reserved & SK_PERSISTED_FLAG_RETIRED) != 0) {
+      if (pd->slot_capacity > 0) {
+        sk_fill_sentinel_vtable(pd->arena_offset, pd->slot_capacity, pd,
+                                pd->saved_gctype);
+      }
+      continue;
+    }
+    int ri = rindex != NULL ? sk_find_by_class_hash(rindex, rmask, rentries,
+                                                    pd->class_hash)
+                            : -1;
+    int matched = 0;
+    int is_closure = (pd->flags & SK_TYPE_FLAG_CLOSURE) != 0;
+    int is_storage_inv = (pd->flags & SK_TYPE_FLAG_STORAGE_INVARIANT) != 0;
+    int is_replaceable = (pd->flags & SK_TYPE_FLAG_REPLACEABLE) != 0;
+    int same_writer = (cur_build_hash != 0)
+                          ? (pd->writer_build_hash != 0 &&
+                             pd->writer_build_hash == cur_build_hash)
+                          : (pd->writer_build_hash == 0 && same_header_build);
+    if (ri >= 0) {
+      const sk_runtime_type_desc_t* rd = &rentries[ri];
+      size_t need_bytes = ((size_t)4 + rd->vtable_slots) * sizeof(void*);
+      int code_ok =
+          (!is_closure && !is_storage_inv && !is_replaceable) ||
+          ((pd->transitive_code_hash != 0)
+               ? (pd->transitive_code_hash == rd->transitive_code_hash)
+               : same_writer);
+      if (pd->layout_hash == rd->layout_hash &&
+          need_bytes <= pd->slot_capacity && code_ok &&
+          rd->vtable_addr != NULL) {
+        sk_fill_live_vtable(i, pd->arena_offset, pd->slot_capacity, rd);
+        matched = 1;
+      }
+    }
+    if (!matched && is_closure && pd->transitive_code_hash != 0) {
+      int cand =
+          sk_closure_index_match(&cindex, rentries, NULL, pd->layout_hash,
+                                 pd->transitive_code_hash, pd->slot_capacity);
+      if (cand >= 0 && rentries[cand].vtable_addr != NULL) {
+        sk_fill_live_vtable(i, pd->arena_offset, pd->slot_capacity,
+                            &rentries[cand]);
+        matched = 1;
+      }
+    }
+    if (!matched) {
+      sk_fill_sentinel_vtable(pd->arena_offset, pd->slot_capacity, pd,
+                              pd->saved_gctype);
+    }
+  }
+  sk_local_type_count = cur_count;
+  sk_closure_index_free(&cindex);
+  free(rindex);
+}
+
+uint32_t sk_get_persisted_type_count(void) {
+  if (ginfo == NULL) return 0;
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  return __atomic_load_n(&m->type_count, __ATOMIC_ACQUIRE);
+}
+
+const sk_persisted_type_desc_t* sk_get_persisted_type_entries(void) {
+  if (ginfo == NULL) return NULL;
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  return m->type_entries;
+}
+
+const SKIP_gc_type_t* sk_get_persisted_type_gctype(
+    const sk_persisted_type_desc_t* desc) {
+  if (desc == NULL || desc->gctype_size == 0) return NULL;
+  return desc->saved_gctype;
+}
+
+static void sk_const_tab_grow(file_mapping_t* m) {
+  size_t old_cap = m->const_tab_cap;
+  sk_const_entry_t* old_tab = m->const_tab;
+  size_t old_bytes = m->const_tab_bytes;
+  size_t ncap = old_cap == 0 ? 1024 : old_cap * 2;
+  size_t nbytes =
+      (ncap * sizeof(sk_const_entry_t) + SK_SEG_MASK) & ~SK_SEG_MASK;
+  sk_const_entry_t* ntab = (sk_const_entry_t*)sk_alloc_blob_extent(nbytes);
+  memset(ntab, 0, nbytes);
+  size_t mask = ncap - 1;
+  for (size_t i = 0; i < old_cap; i++) {
+    if (old_tab[i].name_hash_lo != 0 || old_tab[i].name_hash_hi != 0) {
+      size_t idx =
+          sk_u64_pair_mix(old_tab[i].name_hash_lo, old_tab[i].name_hash_hi) &
+          mask;
+      while (ntab[idx].name_hash_lo != 0 || ntab[idx].name_hash_hi != 0) {
+        idx = (idx + 1) & mask;
+      }
+      ntab[idx] = old_tab[i];
+    }
+  }
+  m->const_tab = ntab;
+  m->const_tab_cap = ncap;
+  m->const_tab_bytes = nbytes;
+  if (old_tab != NULL) {
+    sk_free_blob_extent(old_tab, old_bytes);
+  }
+}
+
+void* sk_const_tab_lookup_with_writer(uint64_t name_hash_lo,
+                                      uint64_t name_hash_hi, int* out_found,
+                                      uint32_t* out_writer_hash) {
+  if (name_hash_lo == 0 && name_hash_hi == 0) name_hash_lo = 1;
+  *out_found = 0;
+  if (out_writer_hash != NULL) *out_writer_hash = 0;
+  if (ginfo == NULL) return NULL;
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  if (m->const_tab == NULL || m->const_tab_cap == 0) return NULL;
+  size_t mask = m->const_tab_cap - 1;
+  size_t idx = sk_u64_pair_mix(name_hash_lo, name_hash_hi) & mask;
+  while (m->const_tab[idx].name_hash_lo != 0 ||
+         m->const_tab[idx].name_hash_hi != 0) {
+    if (m->const_tab[idx].name_hash_lo == name_hash_lo &&
+        m->const_tab[idx].name_hash_hi == name_hash_hi) {
+      *out_found = 1;
+      if (out_writer_hash != NULL) {
+        *out_writer_hash = m->const_tab[idx].writer_build_hash;
+      }
+      return m->const_tab[idx].value;
+    }
+    idx = (idx + 1) & mask;
+  }
+  return NULL;
+}
+
+void* sk_const_tab_lookup(uint64_t name_hash_lo, uint64_t name_hash_hi,
+                          int* out_found) {
+  return sk_const_tab_lookup_with_writer(name_hash_lo, name_hash_hi, out_found,
+                                         NULL);
+}
+
+void sk_const_tab_put(uint64_t name_hash_lo, uint64_t name_hash_hi,
+                      void* value) {
+  if (name_hash_lo == 0 && name_hash_hi == 0) name_hash_lo = 1;
+  if (ginfo == NULL || binfo == NULL) return;
+  // Once const_tab is mutated during a reload transaction, rewinding the
+  // vtable arena head on rollback could leave const_tab entries pointing at
+  // recycled arena offsets, so invalidate the rollback journal first.
+  sk_invalidate_reload_journal();
+  file_mapping_t* m =
+      (file_mapping_t*)((char*)ginfo - offsetof(file_mapping_t, ginfo_data));
+  if (m->const_tab == NULL ||
+      (m->const_tab_len + 1) * 10 >= m->const_tab_cap * 7) {
+    sk_const_tab_grow(m);
+  }
+  uint32_t cur_build = sk_current_build_hash();
+  size_t mask = m->const_tab_cap - 1;
+  size_t idx = sk_u64_pair_mix(name_hash_lo, name_hash_hi) & mask;
+  while (m->const_tab[idx].name_hash_lo != 0 ||
+         m->const_tab[idx].name_hash_hi != 0) {
+    if (m->const_tab[idx].name_hash_lo == name_hash_lo &&
+        m->const_tab[idx].name_hash_hi == name_hash_hi) {
+      m->const_tab[idx].value = value;
+      m->const_tab[idx].writer_build_hash = cur_build;
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
+  m->const_tab[idx].name_hash_lo = name_hash_lo;
+  m->const_tab[idx].name_hash_hi = name_hash_hi;
+  m->const_tab[idx].value = value;
+  m->const_tab[idx].writer_build_hash = cur_build;
+  m->const_tab[idx].pad = 0;
+  m->const_tab_len++;
 }
 
 void* sk_palloc(size_t size) {
@@ -2913,8 +5396,10 @@ static size_t sk_palloc_occupied_bytes(void) {
     size_t b_span =
         binfo->head > b_seg_base ? (size_t)(binfo->head - b_seg_base) : 0;
     size_t b_str_tab = (binfo->str_tab_bytes + SK_SEG_MASK) & ~SK_SEG_MASK;
+    size_t b_meta =
+        m->type_entries_bytes + m->type_gctype_total_bytes + m->const_tab_bytes;
     size_t b_free = (size_t)binfo->pool.free_seg_count * SK_SEG_SIZE +
-                    (size_t)binfo->pool.large_free_bytes + b_str_tab;
+                    (size_t)binfo->pool.large_free_bytes + b_str_tab + b_meta;
     if (b_span > b_free) {
       occupied += b_span - b_free;
     }

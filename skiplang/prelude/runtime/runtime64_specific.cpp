@@ -255,14 +255,28 @@ void SKIP_memory_init(int pargc, char** pargv);
 void sk_persist_consts();
 
 void sk_init(int pargc, char** pargv) {
-  sk_saved_obstack_t* saved;
+  struct InitGuard {
+    sk_saved_obstack_t* saved = nullptr;
+    bool finished = false;
+    ~InitGuard() {
+      if (!finished) {
+        sk_abort_persistent_init();
+      }
+      if (saved != nullptr) {
+        SKIP_destroy_Obstack(saved);
+      }
+    }
+  };
+
   argc = pargc;
   argv = pargv;
+  InitGuard guard;
+  sk_defer_shared_lock_downgrade(1);
   SKIP_memory_init(pargc, pargv);
-  saved = SKIP_new_Obstack();
+  guard.saved = SKIP_new_Obstack();
   SKIP_initializeSkip();
   sk_persist_consts();
-  SKIP_destroy_Obstack(saved);
+  guard.finished = true;
 }
 
 static void print(FILE* descr, char* str) {

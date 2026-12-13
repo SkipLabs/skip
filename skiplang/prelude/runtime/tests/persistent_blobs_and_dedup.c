@@ -17,6 +17,9 @@ void SKIP_throw_cruntime(int32_t code) {
   fprintf(stderr, "SKIP_throw_cruntime(%" PRId32 ")\n", code);
   exit(code);
 }
+void sk_free_root(Contexts root) {
+  (void)root;
+}
 void* sk_malloc(size_t size) {
   void* p = malloc(size);
   assert(p != NULL);

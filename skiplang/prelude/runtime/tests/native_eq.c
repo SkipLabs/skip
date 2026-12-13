@@ -21,6 +21,13 @@ void* sk_malloc(size_t size) {
   return p;
 }
 
+int sk_palloc_closures_code_equal(const SKIP_gc_type_t* ty1,
+                                  const SKIP_gc_type_t* ty2) {
+  (void)ty1;
+  (void)ty2;
+  return 0;
+}
+
 void sk_free_size(void* p, size_t size) {
   (void)size;
   free_calls++;

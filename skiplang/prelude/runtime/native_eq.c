@@ -153,6 +153,26 @@ static void sk_eq_visited_free(sk_eq_visited_t* v) {
   }
 }
 
+#ifdef SKIP64
+static int sk_gc_types_layout_compatible(const SKIP_gc_type_t* ty1,
+                                         const SKIP_gc_type_t* ty2) {
+  if (ty1->m_kind != ty2->m_kind ||
+      ty1->m_userByteSize != ty2->m_userByteSize ||
+      (ty1->m_refsHintMask & 1) != (ty2->m_refsHintMask & 1)) {
+    return 0;
+  }
+  if ((ty1->m_refsHintMask & 1) != 0) {
+    size_t words = (size_t)ty1->m_userByteSize / sizeof(void*);
+    size_t mask_words = (words + 63) / 64;
+    if (mask_words > 0 && memcmp(ty1->m_refMask, ty2->m_refMask,
+                                 mask_words * sizeof(SkipInt)) != 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+#endif
+
 SkipInt SKIP_native_eq_obj(sk_stack_t* st, char* obj1, char* obj2) {
   if (obj1 == obj2) return 0;
 
@@ -160,7 +180,14 @@ SkipInt SKIP_native_eq_obj(sk_stack_t* st, char* obj1, char* obj2) {
   SKIP_gc_type_t* ty2 = get_gc_type(obj2);
 
   if (ty1 != ty2) {
+#ifdef SKIP64
+    if (!sk_palloc_closures_code_equal(ty1, ty2) ||
+        !sk_gc_types_layout_compatible(ty1, ty2)) {
+      return 1;
+    }
+#else
     return 1;
+#endif
   }
 
   size_t len1 = skip_object_len(ty1, obj1);

@@ -13,6 +13,9 @@
 __attribute__((noreturn)) void SKIP_throw_cruntime(int32_t code) {
   exit(code);
 }
+void sk_free_root(Contexts root) {
+  (void)root;
+}
 
 static char path[] = "/tmp/test-palloc-macos-XXXXXX";
 
