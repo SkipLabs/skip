@@ -1,0 +1,1003 @@
+/*****************************************************************************/
+/* ELF64 relocatable object (`.o`) parser (aarch64 & x86_64 little-endian). */
+/*****************************************************************************/
+
+module Filin;
+
+// ELF machine architectures
+const kEM_X86_64: Int = 62;
+const kEM_AARCH64: Int = 183;
+
+// ELF section types
+const kSHT_NULL: Int = 0;
+const kSHT_PROGBITS: Int = 1;
+const kSHT_SYMTAB: Int = 2;
+const kSHT_STRTAB: Int = 3;
+const kSHT_RELA: Int = 4;
+const kSHT_NOTE: Int = 7;
+const kSHT_NOBITS: Int = 8;
+const kSHT_REL: Int = 9;
+const kSHT_INIT_ARRAY: Int = 14;
+const kSHT_FINI_ARRAY: Int = 15;
+const kSHT_PREINIT_ARRAY: Int = 16;
+const kSHT_GROUP: Int = 17;
+const kSHT_SYMTAB_SHNDX: Int = 18;
+
+// ELF section flags
+const kSHF_WRITE: Int = 0x1;
+const kSHF_ALLOC: Int = 0x2;
+const kSHF_EXECINSTR: Int = 0x4;
+const kSHF_TLS: Int = 0x400;
+const kSHF_COMPRESSED: Int = 0x800;
+const kSHF_GNU_RETAIN: Int = 0x200000;
+
+// ELF symbol bindings, types, visibilities & special section indices
+const kSTB_LOCAL: Int = 0;
+const kSTB_GLOBAL: Int = 1;
+const kSTB_WEAK: Int = 2;
+const kSTT_NOTYPE: Int = 0;
+const kSTT_OBJECT: Int = 1;
+const kSTT_FUNC: Int = 2;
+const kSTT_SECTION: Int = 3;
+const kSTT_TLS: Int = 6;
+const kSTT_GNU_IFUNC: Int = 10;
+const kSTV_DEFAULT: Int = 0;
+const kSTV_INTERNAL: Int = 1;
+const kSTV_HIDDEN: Int = 2;
+const kSTV_PROTECTED: Int = 3;
+const kSHN_UNDEF: Int = 0;
+const kSHN_LORESERVE: Int = 0xFF00;
+const kSHN_ABS: Int = 0xFFF1;
+const kSHN_COMMON: Int = 0xFFF2;
+const kSHN_XINDEX: Int = 0xFFFF;
+
+// x86_64 relocations
+const kR_X86_64_NONE: Int = 0;
+const kR_X86_64_64: Int = 1;
+const kR_X86_64_PC32: Int = 2;
+const kR_X86_64_PLT32: Int = 4;
+const kR_X86_64_GLOB_DAT: Int = 6;
+const kR_X86_64_JUMP_SLOT: Int = 7;
+const kR_X86_64_RELATIVE: Int = 8;
+const kR_X86_64_GOTPCREL: Int = 9;
+const kR_X86_64_32: Int = 10;
+const kR_X86_64_32S: Int = 11;
+const kR_X86_64_DTPOFF64: Int = 17;
+const kR_X86_64_TPOFF64: Int = 18;
+const kR_X86_64_DTPOFF32: Int = 21;
+const kR_X86_64_GOTTPOFF: Int = 22;
+const kR_X86_64_TPOFF32: Int = 23;
+const kR_X86_64_IRELATIVE: Int = 37;
+const kR_X86_64_GOTPCRELX: Int = 41;
+const kR_X86_64_REX_GOTPCRELX: Int = 42;
+
+// aarch64 relocations
+const kR_AARCH64_NONE: Int = 0;
+const kR_AARCH64_ABS64: Int = 257;
+const kR_AARCH64_ABS32: Int = 258;
+const kR_AARCH64_PREL64: Int = 260;
+const kR_AARCH64_PREL32: Int = 261;
+const kR_AARCH64_ADR_PREL_LO21: Int = 274;
+const kR_AARCH64_ADR_PREL_PG_HI21: Int = 275;
+const kR_AARCH64_ADD_ABS_LO12_NC: Int = 277;
+const kR_AARCH64_LDST8_ABS_LO12_NC: Int = 278;
+const kR_AARCH64_JUMP26: Int = 282;
+const kR_AARCH64_CALL26: Int = 283;
+const kR_AARCH64_LDST16_ABS_LO12_NC: Int = 284;
+const kR_AARCH64_LDST32_ABS_LO12_NC: Int = 285;
+const kR_AARCH64_LDST64_ABS_LO12_NC: Int = 286;
+const kR_AARCH64_LDST128_ABS_LO12_NC: Int = 299;
+const kR_AARCH64_ADR_GOT_PAGE: Int = 311;
+const kR_AARCH64_LD64_GOT_LO12_NC: Int = 312;
+const kR_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21: Int = 541;
+const kR_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC: Int = 542;
+const kR_AARCH64_TLSLE_ADD_TPREL_HI12: Int = 549;
+const kR_AARCH64_TLSLE_ADD_TPREL_LO12_NC: Int = 551;
+const kR_AARCH64_GLOB_DAT: Int = 1025;
+const kR_AARCH64_JUMP_SLOT: Int = 1026;
+const kR_AARCH64_RELATIVE: Int = 1027;
+const kR_AARCH64_TLS_DTPREL64: Int = 1029;
+const kR_AARCH64_TLS_TPREL64: Int = 1030;
+const kR_AARCH64_TLS_DTPREL32: Int = 1031;
+const kR_AARCH64_IRELATIVE: Int = 1032;
+
+class ElfSection(
+  index: Int,
+  name: String,
+  shType: Int,
+  flags: Int,
+  align: Int,
+  size: Int,
+  fileOffset: Int, // offset in raw object bytes (0 for SHT_NOBITS / empty)
+  relaOffset: Int, // offset of SHT_RELA table in raw object bytes
+  relaSize: Int, // byte size of SHT_RELA table (24 B/entry)
+) {
+  fun isAlloc(): Bool {
+    this.flags.and(kSHF_ALLOC) != 0
+  }
+
+  fun isExec(): Bool {
+    this.flags.and(kSHF_EXECINSTR) != 0
+  }
+
+  fun isWritable(): Bool {
+    this.flags.and(kSHF_WRITE) != 0
+  }
+
+  fun isTls(): Bool {
+    this.flags.and(kSHF_TLS) != 0
+  }
+
+  fun isNoBits(): Bool {
+    this.shType == kSHT_NOBITS
+  }
+
+  fun isCompressed(): Bool {
+    this.flags.and(kSHF_COMPRESSED) != 0
+  }
+
+  fun relaCount(): Int {
+    this.relaSize / 24
+  }
+}
+
+class ElfSym(
+  name: String,
+  bind: Int,
+  symType: Int,
+  shndx: Int,
+  value: Int,
+  size: Int,
+  visibility: Int = 0,
+) {
+  fun isUndefined(): Bool {
+    this.shndx == kSHN_UNDEF
+  }
+
+  fun isCommon(): Bool {
+    this.shndx == kSHN_COMMON
+  }
+
+  fun isLocal(): Bool {
+    this.bind == kSTB_LOCAL
+  }
+
+  fun isWeak(): Bool {
+    this.bind == kSTB_WEAK
+  }
+
+  fun isHidden(): Bool {
+    this.visibility == kSTV_HIDDEN
+  }
+
+  fun isHiddenOrInternal(): Bool {
+    this.visibility == kSTV_HIDDEN || this.visibility == kSTV_INTERNAL
+  }
+
+  fun isIfunc(): Bool {
+    this.symType == kSTT_GNU_IFUNC
+  }
+
+  fun isTls(): Bool {
+    this.symType == kSTT_TLS
+  }
+}
+
+class ElfComdatGroup(signature: String, memberSecIndices: Array<Int>)
+
+class ElfObject(
+  id: String,
+  machine: Int,
+  sections: Array<ElfSection>,
+  symbols: Array<ElfSym>,
+  comdats: Array<ElfComdatGroup>,
+)
+
+private fun readCStr(
+  bytes: Array<UInt8>,
+  base: Int,
+  endLimit: Int,
+  start: Int,
+): String {
+  if (start < 0 || base < 0 || endLimit > bytes.size()) return "";
+  pos = base + start;
+  if (pos < base || pos >= endLimit) return "";
+  end = pos;
+  while (end < endLimit && bytes[end].toInt() != 0) !end = end + 1;
+  if (end == pos) return "";
+  String::fromUtf8(bytes.slice(pos, end))
+}
+
+private fun validateRange(
+  id: String,
+  what: String,
+  off: Int,
+  sz: Int,
+  total: Int,
+): void {
+  if (off < 0 || sz < 0 || off > total || sz > total - off) {
+    linkError(
+      `ELF object '${id}': ${what} out of bounds (off=${off}, size=${sz}, fileSize=${total})`,
+    )
+  }
+}
+
+// Probe an ELF64 little-endian header prefix and return `Some((e_type, e_machine))`.
+fun readElfHeaderInfo(bytes: Array<UInt8>): ?(Int, Int) {
+  if (bytes.size() < 20) return None();
+  if (
+    bytes[0].toInt() != 0x7F ||
+    bytes[1].toInt() != 0x45 ||
+    bytes[2].toInt() != 0x4C ||
+    bytes[3].toInt() != 0x46 ||
+    bytes[4].toInt() != 2 ||
+    bytes[5].toInt() != 1
+  ) {
+    return None()
+  };
+  Some((readBufU16LE(bytes, 16), readBufU16LE(bytes, 18)))
+}
+
+fun parseElfObject(id: String, bytes: Array<UInt8>): ElfObject {
+  fileSize = bytes.size();
+  if (fileSize < 64) {
+    linkError(`ELF object '${id}' too small (${fileSize} bytes)`)
+  };
+  if (
+    bytes[0].toInt() != 0x7F ||
+    bytes[1].toInt() != 0x45 ||
+    bytes[2].toInt() != 0x4C ||
+    bytes[3].toInt() != 0x46
+  ) {
+    linkError(`object '${id}' is not an ELF file`)
+  };
+  if (bytes[4].toInt() != 2 || bytes[5].toInt() != 1) {
+    linkError(`object '${id}' must be ELF64 little-endian`)
+  };
+
+  eType = readBufU16LE(bytes, 16);
+  if (eType != 1) {
+    linkError(`ELF object '${id}' is not relocatable (e_type=${eType})`)
+  };
+  machine = readBufU16LE(bytes, 18);
+  eShoff = readBufU64LE(bytes, 40);
+  eShentsize = readBufU16LE(bytes, 58);
+  eShnumRaw = readBufU16LE(bytes, 60);
+  eShstrndxRaw = readBufU16LE(bytes, 62);
+
+  if (eShoff == 0 && eShnumRaw == 0) {
+    return ElfObject(id, machine, Array[], Array[], Array[])
+  };
+  if (eShentsize != 64) {
+    linkError(
+      `ELF object '${id}': invalid e_shentsize=${eShentsize} (expected 64)`,
+    )
+  };
+  validateRange(id, "section header 0", eShoff, 64, fileSize);
+  sh0Type = readBufU32LE(bytes, eShoff + 4);
+  if (sh0Type != kSHT_NULL) {
+    linkError(
+      `ELF object '${id}': section header 0 must be SHT_NULL (got sh_type=${sh0Type})`,
+    )
+  };
+
+  // ELF64 extended section numbering: when e_shnum == 0, shdr[0].sh_size holds count.
+  eShnum = if (eShnumRaw == 0) {
+    readBufU64LE(bytes, eShoff + 32)
+  } else {
+    eShnumRaw
+  };
+  if (eShnum < 0 || eShnum > (fileSize - eShoff) / 64) {
+    linkError(
+      `ELF object '${id}': section header table out of bounds (e_shoff=${eShoff}, e_shnum=${eShnum}, fileSize=${fileSize})`,
+    )
+  };
+  if (eShnum >= kSHN_LORESERVE) {
+    throw FallbackRequestedError(
+      `ELF object '${id}' has ${eShnum} sections (>= SHN_LORESERVE)`,
+    )
+  };
+
+  // ELF64 extended shstrndx: when e_shstrndx == SHN_XINDEX (0xFFFF), shdr[0].sh_link holds index.
+  eShstrndx = if (eShstrndxRaw == kSHN_XINDEX) {
+    if (eShnum == 0) {
+      linkError(`ELF object '${id}': SHN_XINDEX shstrndx with 0 sections`)
+    };
+    readBufU32LE(bytes, eShoff + 40)
+  } else {
+    eShstrndxRaw
+  };
+  if (eShnum > 0 && (eShstrndx < 0 || eShstrndx >= eShnum)) {
+    linkError(
+      `ELF object '${id}': e_shstrndx=${eShstrndx} out of bounds (e_shnum=${eShnum})`,
+    )
+  };
+
+  // Read raw section header tuples directly (zero BinReader allocation):
+  // (shNameOff, shType, shFlags, shOffset, shSize, shLink, shInfo, shAlign, shEntsize)
+  rawShdrs = Array::fillBy(eShnum, i -> {
+    base = eShoff + i * 64;
+    shName = readBufU32LE(bytes, base);
+    shType = readBufU32LE(bytes, base + 4);
+    shFlags = readBufU64LE(bytes, base + 8);
+    shOffset = readBufU64LE(bytes, base + 24);
+    shSize = readBufU64LE(bytes, base + 32);
+    shLink = readBufU32LE(bytes, base + 40);
+    shInfo = readBufU32LE(bytes, base + 44);
+    shAlign = readBufU64LE(bytes, base + 48);
+    shEntsize = readBufU64LE(bytes, base + 56);
+    if (i == 0) {
+      if (shType != kSHT_NULL) {
+        linkError(
+          `ELF object '${id}': section header 0 must be SHT_NULL (got sh_type=${shType})`,
+        )
+      };
+      if (shSize < 0) {
+        linkError(
+          `ELF object '${id}': section header 0 has negative sh_size=${shSize}`,
+        )
+      }
+    } else {
+      if (shSize < 0) {
+        linkError(
+          `ELF object '${id}': section ${i} has negative sh_size=${shSize}`,
+        )
+      };
+      if (shType == kSHT_NULL && shSize > 0) {
+        linkError(
+          `ELF object '${id}': SHT_NULL section ${i} has non-zero sh_size=${shSize}`,
+        )
+      };
+      if (shAlign < 0 || (shAlign > 0 && shAlign.and(shAlign - 1) != 0)) {
+        linkError(
+          `ELF object '${id}': section ${i} has non-power-of-two sh_addralign=${shAlign}`,
+        )
+      };
+      if (shType == kSHT_REL) {
+        linkError(
+          `ELF object '${id}': unsupported SHT_REL section ${i} (only SHT_RELA supported)`,
+        )
+      };
+      if (shType != kSHT_NOBITS && shType != kSHT_NULL && shSize > 0) {
+        validateRange(id, `section ${i}`, shOffset, shSize, fileSize)
+      }
+    };
+    (
+      shName,
+      shType,
+      shFlags,
+      shOffset,
+      shSize,
+      shLink,
+      shInfo,
+      shAlign,
+      shEntsize,
+    )
+  });
+
+  shstrOff = if (eShstrndx > 0 && eShstrndx < eShnum) {
+    rawShdrs[eShstrndx].i3
+  } else {
+    0
+  };
+  shstrEnd = if (eShstrndx > 0 && eShstrndx < eShnum) {
+    shstrOff + rawShdrs[eShstrndx].i4
+  } else {
+    0
+  };
+  if (shstrEnd > fileSize || shstrOff < 0 || shstrEnd < shstrOff) {
+    linkError(`ELF object '${id}': .shstrtab out of bounds`)
+  };
+
+  // Map each target section index -> its raw SHT_RELA `(offset, size)` in `bytes` (zero copy!).
+  relaOffByTarget = Array::mfill(eShnum, 0);
+  relaSizeByTarget = Array::mfill(eShnum, 0);
+  for ((shIdx, sh) in rawShdrs.items()) {
+    (_, shType, _, shOffset, shSize, shLink, shInfo, _, shEntsize) = sh;
+    if (shType == kSHT_RELA && shSize > 0) {
+      if (shEntsize != 0 && shEntsize != 24) {
+        linkError(
+          `ELF object '${id}': SHT_RELA section ${shIdx} has invalid sh_entsize=${shEntsize}`,
+        )
+      };
+      if (shSize % 24 != 0) {
+        linkError(
+          `ELF object '${id}': SHT_RELA section ${shIdx} size ${shSize} not multiple of 24`,
+        )
+      };
+      if (shLink >= eShnum || shInfo >= eShnum) {
+        linkError(
+          `ELF object '${id}': SHT_RELA section ${shIdx} has out-of-bounds sh_link=${shLink} or sh_info=${shInfo}`,
+        )
+      };
+      if (shInfo > 0) {
+        targetFlags = rawShdrs[shInfo].i2;
+        targetName = readCStr(bytes, shstrOff, shstrEnd, rawShdrs[shInfo].i0);
+        if (
+          targetFlags.and(kSHF_ALLOC) != 0 ||
+          targetName.startsWith(".debug_")
+        ) {
+          relaOffByTarget![shInfo] = shOffset;
+          relaSizeByTarget![shInfo] = shSize
+        }
+      }
+    }
+  };
+
+  sections = Array::fillBy(eShnum, i -> {
+    (shName, shType, shFlags, shOffset, shSize, _, _, shAlign, _) = rawShdrs[i];
+    sName = readCStr(bytes, shstrOff, shstrEnd, shName);
+    isDebug = sName.startsWith(".debug_");
+    fOff = if (
+      (!isDebug && shFlags.and(kSHF_ALLOC) == 0) ||
+      shType == kSHT_NOBITS ||
+      shType == kSHT_NULL ||
+      shSize == 0
+    ) {
+      0
+    } else {
+      shOffset
+    };
+    ElfSection(
+      i,
+      sName,
+      shType,
+      shFlags,
+      max(1, shAlign),
+      shSize,
+      fOff,
+      relaOffByTarget[i],
+      relaSizeByTarget[i],
+    )
+  });
+
+  // Collect extended symbol section index table (`SHT_SYMTAB_SHNDX`) if present.
+  symtabShndxBySymtab = mutable UnorderedMap<Int, Array<Int>>[];
+  for ((shIdx, sh) in rawShdrs.items()) {
+    (_, shType, _, shOffset, shSize, shLink, _, _, _) = sh;
+    if (shType == kSHT_SYMTAB_SHNDX && shSize > 0) {
+      if (shSize % 4 != 0) {
+        linkError(
+          `ELF object '${id}': SHT_SYMTAB_SHNDX section ${shIdx} size ${shSize} not multiple of 4`,
+        )
+      };
+      if (shLink >= eShnum) {
+        linkError(
+          `ELF object '${id}': SHT_SYMTAB_SHNDX section ${shIdx} has invalid sh_link=${shLink}`,
+        )
+      };
+      nIdx = shSize / 4;
+      tbl = Array::fillBy(nIdx, k -> readBufU32LE(bytes, shOffset + k * 4));
+      symtabShndxBySymtab.set(shLink, tbl)
+    }
+  };
+
+  // Parse symbol table (`SHT_SYMTAB`) directly without allocating BinReader per symbol.
+  symbols = Array<ElfSym>[];
+  for ((symSecIdx, sh) in rawShdrs.items()) {
+    (_, shType, _, shOffset, shSize, shLink, _, _, shEntsize) = sh;
+    if (shType == kSHT_SYMTAB) {
+      if (shLink <= 0 || shLink >= eShnum) {
+        linkError(
+          `ELF object '${id}': SHT_SYMTAB has invalid sh_link=${shLink}`,
+        )
+      };
+      entSz = if (shEntsize > 0) shEntsize else 24;
+      if (entSz != 24) {
+        linkError(
+          `ELF object '${id}': SHT_SYMTAB has invalid sh_entsize=${entSz}`,
+        )
+      };
+      if (shSize % 24 != 0) {
+        linkError(
+          `ELF object '${id}': SHT_SYMTAB size ${shSize} not multiple of 24`,
+        )
+      };
+      strOff = rawShdrs[shLink].i3;
+      strEnd = strOff + rawShdrs[shLink].i4;
+      validateRange(id, "symtab strtab", strOff, rawShdrs[shLink].i4, fileSize);
+      xindexOpt = symtabShndxBySymtab.maybeGet(symSecIdx);
+      count = shSize / 24;
+      !symbols = Array::fillBy(count, k -> {
+        p = shOffset + k * 24;
+        stName = readBufU32LE(bytes, p);
+        stInfo = bytes[p + 4].toInt();
+        stOther = bytes[p + 5].toInt();
+        stShndxRaw = readBufU16LE(bytes, p + 6);
+        stShndx = if (stShndxRaw == kSHN_XINDEX) {
+          resolved = xindexOpt match {
+          | Some(tbl) if (k < tbl.size()) -> tbl[k]
+          | _ ->
+            linkError(
+              `ELF object '${id}': symbol ${k} uses SHN_XINDEX without matching SHT_SYMTAB_SHNDX entry`,
+            )
+          };
+          if (resolved < 0 || resolved >= eShnum) {
+            linkError(
+              `ELF object '${id}': symbol ${k} has out-of-bounds SHN_XINDEX shndx=${resolved} (e_shnum=${eShnum})`,
+            )
+          };
+          resolved
+        } else {
+          if (
+            stShndxRaw != kSHN_UNDEF &&
+            stShndxRaw != kSHN_ABS &&
+            stShndxRaw != kSHN_COMMON &&
+            (stShndxRaw < 0 || stShndxRaw >= eShnum)
+          ) {
+            linkError(
+              `ELF object '${id}': symbol ${k} has out-of-bounds shndx=${stShndxRaw} (e_shnum=${eShnum})`,
+            )
+          };
+          stShndxRaw
+        };
+        stValue = readBufU64LE(bytes, p + 8);
+        stSize = readBufU64LE(bytes, p + 16);
+        ElfSym(
+          readCStr(bytes, strOff, strEnd, stName),
+          stInfo.ushr(4),
+          stInfo.and(0xF),
+          stShndx,
+          stValue,
+          stSize,
+          stOther.and(3),
+        )
+      })
+    }
+  };
+
+  // Validate relocation entries on alloc and `.debug_*` sections against symbol & section bounds.
+  nSyms = symbols.size();
+  for (sec in sections) {
+    nRel = sec.relaCount();
+    if (nRel == 0) continue;
+    if (sec.isCompressed()) {
+      throw FallbackRequestedError(
+        `ELF object '${id}': compressed section '${
+          sec.name
+        }' has ${nRel} relocations`,
+      )
+    };
+    rBase = sec.relaOffset;
+    for (k in Range(0, nRel)) {
+      pos = rBase + k * 24;
+      rOffset = readBufU64LE(bytes, pos);
+      rInfo = readBufU64LE(bytes, pos + 8);
+      rSym = rInfo.ushr(32);
+      rType = rInfo.and(0xFFFFFFFF);
+      if (rSym >= nSyms) {
+        linkError(
+          `ELF object '${id}': relocation ${k} in '${
+            sec.name
+          }' has out-of-bounds sym index ${rSym} (nSyms=${nSyms})`,
+        )
+      };
+      if (rType != 0 && (rOffset < 0 || rOffset > sec.size)) {
+        linkError(
+          `ELF object '${id}': relocation ${k} in '${
+            sec.name
+          }' has out-of-bounds offset ${rOffset} (secSize=${sec.size})`,
+        )
+      }
+    }
+  };
+
+  // Parse COMDAT groups (`SHT_GROUP`).
+  comdats = mutable Vector<ElfComdatGroup>[];
+  for ((shIdx, sh) in rawShdrs.items()) {
+    (_, shType, _, shOffset, shSize, _, shInfo, _, _) = sh;
+    if (shType == kSHT_GROUP && shSize >= 4) {
+      if ((shSize - 4) % 4 != 0) {
+        linkError(
+          `ELF object '${id}': SHT_GROUP section ${shIdx} has invalid size ${shSize}`,
+        )
+      };
+      grpFlags = readBufU32LE(bytes, shOffset);
+      if (grpFlags.and(1) != 0) { // GRP_COMDAT
+        if (shInfo >= nSyms) {
+          linkError(
+            `ELF object '${id}': SHT_GROUP section ${shIdx} has out-of-bounds sh_info=${shInfo}`,
+          )
+        };
+        sigSym = symbols[shInfo];
+        sigName = if (sigSym.symType == kSTT_SECTION || sigSym.name.isEmpty()) {
+          if (sigSym.shndx > 0 && sigSym.shndx < sections.size()) {
+            sections[sigSym.shndx].name
+          } else {
+            ""
+          }
+        } else {
+          sigSym.name
+        };
+        if (!sigName.isEmpty()) {
+          nMembers = (shSize - 4) / 4;
+          members = Array::fillBy(nMembers, m -> {
+            mIdx = readBufU32LE(bytes, shOffset + 4 + m * 4);
+            if (mIdx >= eShnum) {
+              linkError(
+                `ELF object '${id}': SHT_GROUP '${sigName}' member index ${mIdx} out of bounds (e_shnum=${eShnum})`,
+              )
+            };
+            mIdx
+          });
+          comdats.push(ElfComdatGroup(sigName, members))
+        }
+      }
+    }
+  };
+
+  ElfObject(id, machine, sections, symbols, comdats.toArray())
+}
+
+// Read `DT_SONAME` from an ELF64 shared library (`ET_DYN`), if present.
+// Returns `None()` for non-ELF or non-ET_DYN inputs, or if no `DT_SONAME` tag exists.
+fun readElfSoname(bytes: Array<UInt8>): ?String {
+  fileSize = bytes.size();
+  if (fileSize < 64) return None();
+  if (
+    bytes[0].toInt() != 0x7F ||
+    bytes[1].toInt() != 0x45 ||
+    bytes[2].toInt() != 0x4C ||
+    bytes[3].toInt() != 0x46 ||
+    bytes[4].toInt() != 2 ||
+    bytes[5].toInt() != 1
+  ) {
+    return None()
+  };
+  eType = readBufU16LE(bytes, 16);
+  if (eType != 3) return None(); // ET_DYN
+  eShoff = readBufU64LE(bytes, 40);
+  eShentsize = readBufU16LE(bytes, 58);
+  eShnumRaw = readBufU16LE(bytes, 60);
+  eShnum = if (
+    eShnumRaw == 0 &&
+    eShoff >= 64 &&
+    eShentsize == 64 &&
+    fileSize >= 64 &&
+    eShoff <= fileSize - 64
+  ) {
+    readBufU64LE(bytes, eShoff + 32)
+  } else {
+    eShnumRaw
+  };
+  if (
+    eShoff == 0 ||
+    eShnum == 0 ||
+    eShentsize != 64 ||
+    eShoff < 0 ||
+    eShoff > fileSize ||
+    eShnum > (fileSize - eShoff) / 64
+  ) {
+    // Fallback to program headers (PT_DYNAMIC + PT_LOAD) for stripped `.so`
+    // images without section headers.
+    ePhoff = readBufU64LE(bytes, 32);
+    ePhentsize = readBufU16LE(bytes, 54);
+    ePhnum = readBufU16LE(bytes, 56);
+    if (
+      ePhoff == 0 ||
+      ePhnum == 0 ||
+      ePhentsize < 56 ||
+      ePhoff < 0 ||
+      ePhoff > fileSize ||
+      ePhnum > (fileSize - ePhoff) / ePhentsize
+    ) {
+      return None()
+    };
+    loads = mutable Vector<(Int, Int, Int)>[]; // (vaddr, filesz, offset)
+    dynOff = -1;
+    dynSize = 0;
+    for (i in Range(0, ePhnum)) {
+      pb = ePhoff + i * ePhentsize;
+      pType = readBufU32LE(bytes, pb);
+      pOff = readBufU64LE(bytes, pb + 8);
+      pVaddr = readBufU64LE(bytes, pb + 16);
+      pFilesz = readBufU64LE(bytes, pb + 32);
+      if (pType == 1) {
+        loads.push((pVaddr, pFilesz, pOff))
+      } else if (pType == 2) {
+        !dynOff = pOff;
+        !dynSize = pFilesz
+      }
+    };
+    if (
+      dynOff < 0 ||
+      dynSize < 0 ||
+      dynOff > fileSize ||
+      dynSize > fileSize - dynOff
+    ) {
+      return None()
+    };
+    strtabVaddr = -1;
+    strsz = 0;
+    sonameIdx = -1;
+    pos = 0;
+    while (pos + 16 <= dynSize) {
+      tag = readBufU64LE(bytes, dynOff + pos);
+      val = readBufU64LE(bytes, dynOff + pos + 8);
+      if (tag == 0) break void;
+      if (tag == 5) !strtabVaddr = val;
+      if (tag == 10) !strsz = val;
+      if (tag == 14) !sonameIdx = val;
+      !pos = pos + 16
+    };
+    if (strtabVaddr < 0 || sonameIdx < 0) return None();
+    for ((lv, lsz, loff) in loads) {
+      if (strtabVaddr >= lv && strtabVaddr < lv + lsz) {
+        strOff = loff + (strtabVaddr - lv);
+        if (strOff < 0 || strOff >= fileSize) return None();
+        strEnd = if (strsz > 0 && strsz <= fileSize - strOff) {
+          strOff + strsz
+        } else {
+          fileSize
+        };
+        nm = readCStr(bytes, strOff, strEnd, sonameIdx);
+        return if (nm.isEmpty()) None() else Some(nm)
+      }
+    };
+    return None()
+  };
+  for (i in Range(0, eShnum)) {
+    base = eShoff + i * 64;
+    shType = readBufU32LE(bytes, base + 4);
+    if (shType == 6) { // SHT_DYNAMIC
+      dynOff = readBufU64LE(bytes, base + 24);
+      dynSize = readBufU64LE(bytes, base + 32);
+      shLink = readBufU32LE(bytes, base + 40);
+      if (
+        shLink >= eShnum ||
+        dynOff < 0 ||
+        dynSize < 0 ||
+        dynOff > fileSize ||
+        dynSize > fileSize - dynOff
+      ) {
+        return None()
+      };
+      strBase = eShoff + shLink * 64;
+      strOff = readBufU64LE(bytes, strBase + 24);
+      strSize = readBufU64LE(bytes, strBase + 32);
+      if (
+        strOff < 0 ||
+        strSize < 0 ||
+        strOff > fileSize ||
+        strSize > fileSize - strOff
+      ) {
+        return None()
+      };
+      strEnd = strOff + strSize;
+      pos = 0;
+      while (pos + 16 <= dynSize) {
+        tag = readBufU64LE(bytes, dynOff + pos);
+        val = readBufU64LE(bytes, dynOff + pos + 8);
+        if (tag == 0) break void;
+        if (tag == 14) { // DT_SONAME
+          nm = readCStr(bytes, strOff, strEnd, val);
+          if (!nm.isEmpty()) return Some(nm)
+        };
+        !pos = pos + 16
+      }
+    }
+  };
+  None()
+}
+
+// Parse a GNU/LLVM thin archive (`!<thin>\n`), resolving each member path
+// relative to the archive's parent directory. Returns `None()` if `archivePath`
+// is not a thin archive.
+@debug
+@no_inline
+fun readThinArchiveMembers(
+  archivePath: String,
+): ?Array<(String, Array<UInt8>)> {
+  bytes = readFileBytes(archivePath);
+  // Magic: "!<thin>\n" (8 bytes)
+  if (
+    bytes.size() < 8 ||
+    bytes[0].toInt() != 0x21 ||
+    bytes[1].toInt() != 0x3C ||
+    bytes[2].toInt() != 0x74 ||
+    bytes[3].toInt() != 0x68 ||
+    bytes[4].toInt() != 0x69 ||
+    bytes[5].toInt() != 0x6E ||
+    bytes[6].toInt() != 0x3E ||
+    bytes[7].toInt() != 0x0A
+  ) {
+    return None()
+  };
+
+  dir = Path.dirname(archivePath);
+  longNamesBytes = Array<UInt8>[];
+  members = mutable Vector<(String, Array<UInt8>)>[];
+  pos = 8;
+  while (pos + 60 <= bytes.size()) {
+    nameField = String::fromUtf8(bytes.slice(pos, pos + 16));
+    sizeStr = String::fromUtf8(bytes.slice(pos + 48, pos + 58)).trim();
+    memberSize = sizeStr.toIntOption().default(-1);
+    if (memberSize < 0) {
+      linkError(
+        `malformed thin archive '${archivePath}': invalid member size '${sizeStr}'`,
+      )
+    };
+    !pos = pos + 60;
+
+    trimmed = nameField.trim();
+    if (trimmed == "/" || trimmed == "/SYM64/") {
+      // Symbol table payload IS stored inline inside thin archives.
+      if (memberSize > bytes.size() - pos) {
+        linkError(`truncated symbol table in thin archive '${archivePath}'`)
+      };
+      !pos = pos + memberSize;
+      if (pos % 2 == 1) !pos = pos + 1
+    } else if (trimmed == "//") {
+      // Extended filename table IS stored inline inside thin archives (byte-indexed!).
+      if (memberSize > bytes.size() - pos) {
+        linkError(`truncated long-name table in thin archive '${archivePath}'`)
+      };
+      !longNamesBytes = bytes.slice(pos, pos + memberSize);
+      !pos = pos + memberSize;
+      if (pos % 2 == 1) !pos = pos + 1
+    } else {
+      // Thin member: payload lives externally on disk, NOT inline in the `.a`.
+      memberRel = if (trimmed.startsWith("/")) {
+        off = trimmed.stripPrefix("/").toIntOption().default(-1);
+        if (off >= 0 && off < longNamesBytes.size()) {
+          // Terminated by "/\n", "\n", or NUL (byte offset into `//` table).
+          end = off;
+          while (
+            end < longNamesBytes.size() &&
+            longNamesBytes[end].toInt() != 0x0A &&
+            longNamesBytes[end].toInt() != 0
+          ) {
+            !end = end + 1
+          };
+          if (end > off && longNamesBytes[end - 1].toInt() == 0x2F) {
+            !end = end - 1
+          };
+          String::fromUtf8(longNamesBytes.slice(off, end))
+        } else {
+          linkError(
+            `invalid long-name offset '${trimmed}' in thin archive '${archivePath}'`,
+          )
+        }
+      } else if (trimmed.endsWith("/")) {
+        trimmed.stripSuffix("/")
+      } else {
+        trimmed
+      };
+      if (!memberRel.isEmpty()) {
+        fullPath = if (memberRel.startsWith("/")) {
+          memberRel
+        } else {
+          Path.join(dir, memberRel)
+        };
+        FileSystem.stat(fullPath) match {
+        | Some(st) if (st.kind() == FKRegular()) -> void
+        | Some(_) ->
+          linkError(
+            `non-regular member '${memberRel}' (resolved to '${fullPath}') in thin archive '${archivePath}'`,
+          )
+        | None() ->
+          linkError(
+            `missing member '${memberRel}' (resolved to '${fullPath}') in thin archive '${archivePath}'`,
+          )
+        };
+        members.push((memberRel, readFileBytes(fullPath)))
+      }
+    }
+  };
+  Some(members.toArray())
+}
+
+// Parse a regular GNU/BSD archive (`!<arch>\n`) sequentially by member offset,
+// preserving duplicate member names (e.g. `dir1/util.o` and `dir2/util.o` both
+// stored as `util.o`) without name-keyed collisions.
+@debug
+@no_inline
+fun readRegularArchiveMembers(
+  archivePath: String,
+): Array<(String, Array<UInt8>)> {
+  bytes = readFileBytes(archivePath);
+  if (
+    bytes.size() < 8 ||
+    bytes[0].toInt() != 0x21 ||
+    bytes[1].toInt() != 0x3C ||
+    bytes[2].toInt() != 0x61 ||
+    bytes[3].toInt() != 0x72 ||
+    bytes[4].toInt() != 0x63 ||
+    bytes[5].toInt() != 0x68 ||
+    bytes[6].toInt() != 0x3E ||
+    bytes[7].toInt() != 0x0A
+  ) {
+    linkError(`failed to parse archive '${archivePath}': invalid archive magic`)
+  };
+
+  longNamesBytes = Array<UInt8>[];
+  members = mutable Vector<(String, Array<UInt8>)>[];
+  pos = 8;
+  while (pos + 60 <= bytes.size()) {
+    if (bytes[pos + 58].toInt() != 0x60 || bytes[pos + 59].toInt() != 0x0A) {
+      linkError(
+        `failed to parse archive '${archivePath}': invalid member header terminator at offset ${pos}`,
+      )
+    };
+    nameField = String::fromUtf8(bytes.slice(pos, pos + 16));
+    sizeStr = String::fromUtf8(bytes.slice(pos + 48, pos + 58)).trim();
+    memberSize = sizeStr.toIntOption().default(-1);
+    if (memberSize < 0) {
+      linkError(
+        `failed to parse archive '${archivePath}': invalid member size '${sizeStr}'`,
+      )
+    };
+    dataStart = pos + 60;
+    if (memberSize > bytes.size() - dataStart) {
+      linkError(
+        `failed to parse archive '${archivePath}': truncated member at offset ${pos}`,
+      )
+    };
+    dataEnd = dataStart + memberSize;
+    nextPos = dataEnd + (memberSize % 2);
+    trimmed = nameField.trim();
+
+    if (
+      trimmed == "/" ||
+      trimmed == "/SYM64/" ||
+      trimmed == "__.SYMDEF" ||
+      trimmed == "__.SYMDEF SORTED"
+    ) {
+      void
+    } else if (trimmed == "//") {
+      !longNamesBytes = bytes.slice(dataStart, dataEnd)
+    } else if (trimmed.startsWith("#1/")) {
+      nameLen = trimmed.stripPrefix("#1/").toIntOption().default(-1);
+      if (nameLen < 0 || nameLen > memberSize) {
+        linkError(
+          `failed to parse archive '${archivePath}': invalid BSD extended name length '${trimmed}'`,
+        )
+      };
+      nmEnd = dataStart + nameLen;
+      while (nmEnd > dataStart && bytes[nmEnd - 1].toInt() == 0) {
+        !nmEnd = nmEnd - 1
+      };
+      memberName = String::fromUtf8(bytes.slice(dataStart, nmEnd));
+      if (
+        memberName != "__.SYMDEF" &&
+        memberName != "__.SYMDEF SORTED" &&
+        !memberName.isEmpty()
+      ) {
+        members.push((memberName, bytes.slice(dataStart + nameLen, dataEnd)))
+      }
+    } else {
+      memberName = if (trimmed.startsWith("/")) {
+        off = trimmed.stripPrefix("/").toIntOption().default(-1);
+        if (off >= 0 && off < longNamesBytes.size()) {
+          end = off;
+          while (
+            end < longNamesBytes.size() &&
+            longNamesBytes[end].toInt() != 0x0A &&
+            longNamesBytes[end].toInt() != 0
+          ) {
+            !end = end + 1
+          };
+          if (end > off && longNamesBytes[end - 1].toInt() == 0x2F) {
+            !end = end - 1
+          };
+          String::fromUtf8(longNamesBytes.slice(off, end))
+        } else {
+          linkError(
+            `failed to parse archive '${archivePath}': invalid long-name offset '${trimmed}'`,
+          )
+        }
+      } else if (trimmed.endsWith("/")) {
+        trimmed.stripSuffix("/")
+      } else {
+        trimmed
+      };
+      if (!memberName.isEmpty()) {
+        members.push((memberName, bytes.slice(dataStart, dataEnd)))
+      }
+    };
+    !pos = nextPos
+  };
+  members.toArray()
+}
+
+module end;
