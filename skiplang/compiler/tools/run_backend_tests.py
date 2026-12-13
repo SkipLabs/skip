@@ -55,6 +55,7 @@ EXPECTED_SECONDS = {
     "test_final_base_devirt": 88.3,
     "test_sequential_checkpoints": 71.7,
     "test_reactive_mode_parity": 46.4,
+    "test_hot_reload": 30.0,
     "test_reactive_sklib_incremental": 28.0,
     "test_subprocess_capture_pipes": 21.1,
     "test_bootstrap_modules": 0.7,

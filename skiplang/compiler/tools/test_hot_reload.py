@@ -1,0 +1,55 @@
+"""End-to-end cross-binary state.db hot reload regression test wrapper."""
+
+import os
+from pathlib import Path
+import subprocess
+import unittest
+
+
+@unittest.skipUnless(
+    os.environ.get("SKC_COMPILER_BIN") and os.environ.get("SKC_SYSROOT_DIR"),
+    "Set SKC_COMPILER_BIN and SKC_SYSROOT_DIR (via run_backend_tests.py)",
+)
+class HotReloadE2ETests(unittest.TestCase):
+    def test_state_db_hot_reload_e2e(self):
+        tools_dir = Path(__file__).resolve().parent
+        script = (
+            tools_dir.parent
+            / "tests"
+            / "reactive"
+            / "codegen"
+            / "test-hot-reload.sh"
+        )
+        sysroot = Path(os.environ["SKC_SYSROOT_DIR"])
+        std_sklib = sysroot / "libstd.sklib"
+        if not std_sklib.is_file():
+            candidates = sorted(
+                sysroot.glob("libstd-*.sklib"),
+                key=lambda p: (p.stat().st_mtime_ns, p.name),
+                reverse=True,
+            )
+            self.assertTrue(
+                candidates, f"No libstd*.sklib found in {sysroot}"
+            )
+            std_sklib = candidates[0]
+        env = dict(
+            os.environ,
+            SKC=os.environ["SKC_COMPILER_BIN"],
+            STD_SKLIB=str(std_sklib),
+        )
+        result = subprocess.run(
+            ["bash", str(script)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=360,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=(
+                f"test-hot-reload.sh failed (rc={result.returncode}):\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            ),
+        )
+        self.assertIn("state-db hot reload E2E: OK", result.stdout)
