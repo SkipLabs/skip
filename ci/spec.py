@@ -10,7 +10,7 @@ jobs, and named pipelines — lives here as pure Python literals (parsed with
 # Top-level pipeline wiring and defaults.
 PIPELINE = {
     "selector": "bin/ci_select_jobs.sh",
-    "default_image": "skiplabs/skip:latest",
+    "default_image": "skiplabs/ci:latest",
     "image_org_prefix": "skiplabs/",
     "circleci_preamble": "ci/circleci_preamble.yml",
     "buildkite_bootstrap": ".buildkite/pipeline.yml",
@@ -316,7 +316,7 @@ JOBS = {
     # run no job beyond setup and all-checks.
     "fast-checks": {
         "label": ":lint-roller: fast-checks",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "medium",
         "submodules": False,
         "env": {"SKIP_CAPACITY": "3G"},
@@ -328,7 +328,7 @@ JOBS = {
     },
     "check-ts": {
         "label": ":typescript: check-ts",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "large",
         "submodules": True,
         "caches": ["npm"],
@@ -344,7 +344,7 @@ JOBS = {
     },
     "compiler": {
         "label": ":hammer: compiler (stage1 + runtime regressions)",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "xlarge",
         "submodules": True,
         "env": {"SKIP_CAPACITY": "12G"},
@@ -367,7 +367,7 @@ JOBS = {
     # of extending the compiler job on the critical path.
     "compiler-tests": {
         "label": ":test_tube: compiler-tests",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "xlarge",
         "submodules": True,
         "env": {"SKIP_CAPACITY": "12G"},
@@ -393,7 +393,7 @@ JOBS = {
     # skiplang/compiler/tools/run_backend_tests.py.
     "backend-regressions": {
         "label": ":microscope: backend-regressions (%n/%t)",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "xlarge",
         "submodules": True,
         "env": {"SKIP_CAPACITY": "12G"},
@@ -421,7 +421,7 @@ JOBS = {
     },
     "skdb": {
         "label": ":database: skdb",
-        "image": "skiplabs/skdb-base:latest",
+        "image": "skiplabs/ci:latest",
         # xlarge.gen2 (8 vCPU / 16 GB) rather than large.gen2 (4 vCPU / 8 GB):
         # the SQL and diff suites scale with core count.
         "size": "xlarge",
@@ -446,7 +446,7 @@ JOBS = {
     },
     "skdb-wasm": {
         "label": ":globe_with_meridians: skdb-wasm",
-        "image": "skiplabs/skdb-base:latest",
+        "image": "skiplabs/ci:latest",
         # xlarge.gen2 (8 vCPU / 16 GB) so playwright runs 8 workers instead of 4.
         # Keeps sql/Makefile's default SKARGO_JOBS=4 because `make test-wasm`
         # runs wasm32 and native skargo builds concurrently (`make -j4`) alongside
@@ -474,7 +474,7 @@ JOBS = {
     },
     "skipruntime": {
         "label": ":zap: skipruntime",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "large",
         "submodules": True,
         "services": ["postgres", "kafka"],
@@ -503,7 +503,7 @@ JOBS = {
     # never waits for `compiler`.
     "native-addon-unreleased": {
         "label": ":package: native-addon-unreleased",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "large",
         "submodules": True,
         "remote_docker": True,
@@ -527,7 +527,7 @@ JOBS = {
     },
     "skipruntime-bun": {
         "label": ":dumpling: skipruntime-bun",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "large",
         "submodules": True,
         "services": ["postgres", "kafka"],
@@ -550,12 +550,12 @@ JOBS = {
     },
     "check-examples": {
         "label": ":whale: check-examples",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "large",
         "submodules": True,
         "remote_docker": True,
         "buildkite_sidecars": ["dockerd"],
-        "buildkite_image_env": {"CURL_IMAGE": "skiplabs/skip:latest"},
+        "buildkite_image_env": {"CURL_IMAGE": "skiplabs/ci:latest"},
         "timeout_minutes": 30,
         "steps": [
             {
@@ -572,7 +572,7 @@ JOBS = {
 PACKAGE_MODES = {
     "build": {
         "job": "skip-package-build",
-        "image": "skiplabs/skiplang:latest",
+        "image": "skiplabs/ci:latest",
         "size": "medium",
         "submodules": True,
         "env": {"SKIP_CAPACITY": "3G"},
@@ -585,7 +585,7 @@ PACKAGE_MODES = {
     },
     "tests": {
         "job": "skip-package-tests",
-        "image": "skiplabs/skiplang:latest",
+        "image": "skiplabs/ci:latest",
         "size": "medium",
         "submodules": True,
         "env": {"SKIP_CAPACITY": "3G"},
@@ -640,7 +640,7 @@ PACKAGE_MODES = {
 EXTRA_JOBS = {
     "tree-sitter-skip": {
         "label": ":evergreen_tree: tree-sitter-skip",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "medium",
         "submodules": False,
         "timeout_minutes": 20,
@@ -653,7 +653,7 @@ EXTRA_JOBS = {
     },
     "check-ci-images": {
         "label": ":mag: check-ci-images",
-        "image": "skiplabs/skip:latest",
+        "image": "skiplabs/ci:latest",
         "size": "small",
         "submodules": False,
         "timeout_minutes": 10,
@@ -672,7 +672,7 @@ NAMED_PIPELINES = {
             {
                 "key": "check-ci-images",
                 "label": ":mag: Check CI Docker images",
-                "image": "skiplabs/skip:latest",
+                "image": "skiplabs/ci:latest",
                 "size": "small",
                 "timeout_minutes": 10,
                 "retry": True,
@@ -681,7 +681,7 @@ NAMED_PIPELINES = {
             {
                 "key": "docker-publish-check-access",
                 "label": ":key: Check Docker Hub push access",
-                "image": "skiplabs/skip:latest",
+                "image": "skiplabs/ci:latest",
                 "size": "small",
                 "timeout_minutes": 10,
                 "secrets": ["DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"],
@@ -694,7 +694,7 @@ NAMED_PIPELINES = {
                     "check-ci-images",
                     "docker-publish-check-access",
                 ],
-                "image": "skiplabs/skip:latest",
+                "image": "skiplabs/ci:latest",
                 "size": "large",
                 "buildkite_sidecars": ["buildkitd"],
                 "submodules": [
@@ -725,7 +725,7 @@ NAMED_PIPELINES = {
                     "check-ci-images",
                     "docker-publish-check-access",
                 ],
-                "image": "skiplabs/skip:latest",
+                "image": "skiplabs/ci:latest",
                 "size": "arm64",
                 "buildkite_sidecars": ["buildkitd"],
                 "submodules": [
@@ -758,7 +758,7 @@ NAMED_PIPELINES = {
                     "docker-publish-amd64",
                     "docker-publish-arm64",
                 ],
-                "image": "skiplabs/skip:latest",
+                "image": "skiplabs/ci:latest",
                 "size": "small",
                 "timeout_minutes": 15,
                 "concurrency": 1,

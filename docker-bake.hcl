@@ -16,7 +16,7 @@
 group "default" {
   targets = [
     "skiplang", "skiplang-bin-builder", "skip",
-    "skdb-base", "skdb", "skdb-dev-server",
+    "ci-image", "skdb", "skdb-dev-server",
   ]
 }
 
@@ -48,14 +48,14 @@ group "default" {
 # rebuild (#1338).
 group "ci" {
   targets = [
-    "skiplang", "skiplang-bin-builder", "skip", "skdb-base", "skdb-dev-server",
+    "skiplang", "skiplang-bin-builder", "skip", "ci-image", "skdb-dev-server",
   ]
 }
 
 group "local" {
   targets = [
     "skiplang", "skiplang-bin-builder", "skip",
-    "skdb-base", "skdb", "server-core", "skdb-dev-server",
+    "ci-image", "skdb-base", "skdb", "server-core", "skdb-dev-server",
   ]
 }
 
@@ -107,6 +107,15 @@ target "skip" {
   target     = "skip"
   tags       = ["skiplabs/skip:latest"]
   contexts   = { "stage0-objs" = "target:stage0-objs" }
+}
+
+# Unified CI image (`skiplabs/ci:latest`) — all toolchain, runtime, Node,
+# Docker CLI, Python, Java/Gradle, Bun, and Playwright OS dependencies in one
+# image so CI jobs (and mirrors) only track a single `skiplabs/*` image.
+# Named `ci-image` rather than `ci` to avoid colliding with `group "ci"`.
+target "ci-image" {
+  inherits = ["skdb-base"]
+  tags     = ["skiplabs/ci:latest"]
 }
 
 # sql/Dockerfile — base target (tools only, no source).
