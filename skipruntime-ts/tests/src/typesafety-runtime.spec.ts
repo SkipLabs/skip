@@ -1,4 +1,5 @@
 import { expect } from "earl";
+import type { AnySkipService } from "@skipruntime/core/internal.js";
 import {
   EagerCollectionImpl,
   InputDefinition,
@@ -6,7 +7,6 @@ import {
   ToBinding,
   type AbstractEagerCollection,
   type AbstractLazyCollection,
-  type AnySkipService,
   type Context,
   type DepSafe,
   type EagerCollection,

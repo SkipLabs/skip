@@ -1,10 +1,10 @@
 import type { Pointer, Nullable, Json } from "../skiplang-json/index.js";
 import type * as Internal from "./internal.js";
+import type { AnySkipService } from "./internal.js";
 
 import {
   type AllInputDefs,
   type AllSharedCollections,
-  type AnySkipService,
   type CollectionUpdate,
   type ExternalService,
   type LazyCompute,

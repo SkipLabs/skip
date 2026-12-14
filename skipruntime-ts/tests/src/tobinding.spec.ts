@@ -9,13 +9,13 @@ import {
   SubscriptionID,
   ToBinding,
   Watermark,
-  type AnySkipService,
   type ChangeManager,
   type ExternalService,
   type HandlerInfo,
   type JSONLazyCompute,
   type JSONMapper,
 } from "@skipruntime/core";
+import type { AnySkipService } from "@skipruntime/core/internal.js";
 import { SkipServiceBroker } from "@skipruntime/helpers";
 import type { FromBinding, Handle } from "@skipruntime/core/binding.js";
 import type { Json, JsonConverter, Pointer } from "@skipruntime/core/json.js";
