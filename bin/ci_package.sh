@@ -69,7 +69,11 @@ case "$mode" in
       # exercise development builds through the candidate compiler.
       export SKTEST_SKCOPT=--release
     fi
-    junit_file="$junit_dir/$(tr / - <<< "$dir").xml"
+    junit_name=$(tr / - <<< "$dir")
+    if [ "${BUILDKITE_PARALLEL_JOB_COUNT:-1}" -gt 1 ]; then
+      junit_name="${junit_name}-shard${BUILDKITE_PARALLEL_JOB:-0}"
+    fi
+    junit_file="$junit_dir/${junit_name}.xml"
     cd "$dir"
     SKTEST_ONE_SHOT=1 SKTEST_JOBS="$test_jobs" SKTEST_JUNIT="$junit_file" \
       "$root/bin/run-sktest.sh"

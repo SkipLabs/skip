@@ -224,6 +224,10 @@ def test_circleci_render_parity() -> None:
         "type": "string",
         "default": "3G",
     }
+    assert (
+        jobs["skip-package-tests"]["parallelism"] == "<< parameters.shards >>"
+    )
+    assert jobs["skip-package-tests"]["parameters"]["shards"]["default"] == 1
     # Sidecars on skipruntime & skipruntime-bun
     for rt_job in ("skipruntime", "skipruntime-bun"):
         imgs = [d["image"] for d in jobs[rt_job]["docker"]]
@@ -252,12 +256,13 @@ def test_circleci_render_parity() -> None:
         assert "compiler" in by_name[cand_job]["requires"]
     # native-addon-unreleased builds its own toolchain in Docker -> no requires
     assert by_name["native-addon-unreleased"] == {}
-    # skargo uses candidate_compiler + xlarge.gen2 + 12 test_jobs + 12G capacity
+    # skargo uses candidate_compiler + xlarge.gen2 + 2 shards + 8 test_jobs + 12G capacity
     tpl, skargo_cfg = by_name["skargo"]
     assert tpl == "skip-package-tests"
     assert skargo_cfg["candidate_compiler"] is True
     assert skargo_cfg["resource_class"] == "xlarge.gen2"
-    assert skargo_cfg["test_jobs"] == 12
+    assert skargo_cfg["shards"] == 2
+    assert skargo_cfg["test_jobs"] == 8
     assert skargo_cfg["env_skip_capacity"] == "12G"
     assert skargo_cfg["requires"] == ["compiler"]
     # Regular package uses candidate_toolchain and inherits 3G default capacity
@@ -510,6 +515,11 @@ def test_buildkite_render_all_features() -> None:
         assert by_key["cli"]["env"] == {"SKIP_CAPACITY": "3G"}
         assert by_key["skargo"]["env"] == {"SKIP_CAPACITY": "12G"}
         assert by_key["fast-checks"]["env"] == {"SKIP_CAPACITY": "3G"}
+        # skargo package step uses 2 parallel shards with (%n/%t) label
+        assert by_key["skargo"]["parallelism"] == 2
+        assert by_key["skargo"]["label"] == ":package: skargo (%n/%t)"
+        assert "--jobs 8" in by_key["skargo"]["command"]
+        assert "parallelism" not in by_key["semver"]
     finally:
         os.environ.clear()
         os.environ.update(env_backup)
@@ -1087,6 +1097,55 @@ def test_package_mode_env_and_overrides() -> None:
     assert bk_lib["env"] == {"HEAP_LIMIT": "3G"}
 
 
+def test_package_mode_shards_circleci_and_buildkite() -> None:
+    spec = render.load_spec(SPEC_PATH)
+    spec["PACKAGE_MODES"]["tests"]["supports_shards"] = True
+    spec["PACKAGE_MODES"]["tests"]["shards_description"] = "Parallel shards."
+    spec["PACKAGE_MODES"]["tests"]["overrides"]["skiplang/semver"] = {
+        "shards": 3,
+    }
+    sel = render.parse_selection(
+        "\n".join(
+            [
+                "CANDIDATE=false",
+                "PKG skiplang/semver semver tests",
+                "PKG skiplang/cli cli tests",
+            ]
+        )
+    )
+    cc_out = render.render_circleci(spec, sel, REPO_ROOT)
+    if yaml is not None:
+        cc_doc = _parse_yaml(cc_out, "circleci pkg shards")
+        tpl_job = cc_doc["jobs"]["skip-package-tests"]
+        assert tpl_job["parallelism"] == "<< parameters.shards >>"
+        assert tpl_job["parameters"]["shards"] == {
+            "description": "Parallel shards.",
+            "type": "integer",
+            "default": 1,
+        }
+        assert "parallelism" not in cc_doc["jobs"]["skip-package-build"]
+
+        wf = {
+            j["skip-package-tests"]["name"]: j["skip-package-tests"]
+            for j in cc_doc["workflows"]["ci"]["jobs"]
+            if isinstance(j, dict) and "skip-package-tests" in j
+        }
+        assert wf["semver"]["shards"] == 3
+        assert "shards" not in wf["cli"]
+
+    bk_sharded = render._bk_pkg_step(
+        "skiplang/semver", "semver", "tests", spec, False, ""
+    )
+    assert bk_sharded["parallelism"] == 3
+    assert bk_sharded["label"].endswith(" (%n/%t)")
+
+    bk_unsharded = render._bk_pkg_step(
+        "skiplang/cli", "cli", "tests", spec, False, ""
+    )
+    assert "parallelism" not in bk_unsharded
+    assert "(%n/%t)" not in bk_unsharded["label"]
+
+
 def main() -> int:
     tests = [
         test_render_is_repo_agnostic,
@@ -1095,6 +1154,7 @@ def main() -> int:
         test_buildkite_main_push_guards_and_ordering,
         test_circleci_shards_and_candidate_params_compose,
         test_circleci_pkg_override_preserves_candidate_toolchain,
+        test_package_mode_shards_circleci_and_buildkite,
         test_spec_is_pure_literals,
         test_list_images,
         test_circleci_render_parity,

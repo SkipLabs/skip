@@ -122,7 +122,7 @@ check "bin/check-tscert.sh only" \
 # Editing one compiler test job's CircleCI-visible definition in ci/spec.py
 # runs that job, its producer, and fast-checks (since ci/spec.py is a Python file).
 git checkout -q -B case main
-sed -i 's/"shards": 2,/"shards": 4,/' ci/spec.py
+sed -i '0,/"shards": 2,/s//"shards": 4,/' ci/spec.py
 git commit -q -am "edit backend-regressions job"
 got=$(scheduled_jobs)
 if [ "$got" = "backend-regressions compiler fast-checks" ]; then
