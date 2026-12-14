@@ -892,18 +892,21 @@ private fun loadDepExports(
   depObjIds: Array<String>,
   objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
 ): (Array<ElfObjExportsFile>, mutable UnorderedMap<String, Int>) {
-  expFiles = mutable Vector<ElfObjExportsFile>[];
-  // Pack `(fileIdx << 32) | entryIdx` into a single Int (zero tuple boxing!).
-  symIndex = mutable UnorderedMap<String, Int>[];
+  expFiles = Vector::mcreate(depObjIds.size());
+  totalNames = 0;
   for (depId in depObjIds) {
     objExports.maybeGet(ctx, SKStore.SID(depId)).each(ef -> {
-      fi = expFiles.size();
       expFiles.push(ef);
-      fiShift = fi.shl(32);
-      for ((ei, nm) in ef.names.items()) {
-        symIndex.set(nm, fiShift.or(ei))
-      }
+      !totalNames = totalNames + ef.names.size()
     })
+  };
+  // Pack `(fileIdx << 32) | entryIdx` into a single Int (zero tuple boxing!).
+  symIndex = UnorderedMap<String, Int>::mcreate(totalNames);
+  for ((fi, ef) in expFiles.items()) {
+    fiShift = fi.shl(32);
+    for ((ei, nm) in ef.names.items()) {
+      symIndex.set(nm, fiShift.or(ei))
+    }
   };
   (expFiles.toArray(), symIndex)
 }
@@ -1767,18 +1770,35 @@ private fun computeElfLayoutPure(
     )
   };
 
-  orderRank = mutable UnorderedMap<String, Int>[];
+  orderRank = UnorderedMap<String, Int>::mcreate(config.inputOrder.size());
   for ((idx, entry) in config.inputOrder.items()) {
     if (!orderRank.containsKey(entry)) orderRank.set(entry, idx)
   };
 
-  activeIds = mutable Vector<String>[];
-  activeSet = mutable UnorderedSet<String>[];
-  objById = mutable UnorderedMap<String, ElfObjSummaryFile>[];
-  globalDef = mutable UnorderedMap<
+  // Load direct input objects in CLI order (fallback alphabetical).
+  directEntries = mutable Vector<(String, ElfObjSummaryFile)>[];
+  directExtDefCount = 0;
+  for ((key, valsIter) in objSummaries.items(context)) {
+    vals = valsIter.collect(Array);
+    if (!vals.isEmpty()) {
+      s = vals[0];
+      !directExtDefCount = directExtDefCount + s.extDefs.size();
+      directEntries.push((key.value, s))
+    }
+  };
+  orderRankFrozen = orderRank.chill();
+  sortedDirect = directEntries.toArray().sortedBy(p ~>
+    objectCliRank(p.i0, orderRankFrozen)
+  );
+
+  nInputs = max(16, max(config.inputOrder.size(), sortedDirect.size()));
+  activeIds = Vector<String>::mcreate(nInputs);
+  activeSet = UnorderedSet<String>::mcreate(nInputs);
+  objById = UnorderedMap<String, ElfObjSummaryFile>::mcreate(nInputs);
+  globalDef = UnorderedMap<
     String,
     (String, Int, Int, Int, Int, Int, Bool, Bool, Int, Int),
-  >[];
+  >::mcreate(max(64, directExtDefCount));
   seenComdats = mutable UnorderedSet<String>[];
   discardedSecs = mutable UnorderedSet<(String, Int)>[];
 
@@ -1860,18 +1880,6 @@ private fun computeElfLayoutPure(
     }
   };
 
-  // Load direct input objects in CLI order (fallback alphabetical).
-  directEntries = mutable Vector<(String, ElfObjSummaryFile)>[];
-  for ((key, valsIter) in objSummaries.items(context)) {
-    vals = valsIter.collect(Array);
-    if (!vals.isEmpty()) {
-      directEntries.push((key.value, vals[0]))
-    }
-  };
-  orderRankFrozen = orderRank.chill();
-  sortedDirect = directEntries.toArray().sortedBy(p ~>
-    objectCliRank(p.i0, orderRankFrozen)
-  );
   for ((oid, s) in sortedDirect) {
     activeIds.push(oid);
     activeSet.insert(oid);
@@ -4668,13 +4676,15 @@ class ElfLinker(
     layout: ElfLayoutPlanFile,
     meta: ElfImageMetaFile,
   ): (Array<UInt8>, Int, Int, Int) {
-    objects = mutable Vector<ElfObject>[];
-    rawById = mutable UnorderedMap<String, Array<UInt8>>[];
-    liveSecs = mutable UnorderedSet<(String, Int)>[];
+    nObjs = meta.objectIds.size();
+    nWinners = layout.globalWinners.size();
+    objects = Vector<ElfObject>::mcreate(nObjs);
+    rawById = UnorderedMap<String, Array<UInt8>>::mcreate(nObjs);
+    liveSecs = UnorderedSet<(String, Int)>::mcreate(nObjs * 8);
     discardedSecs = mutable UnorderedSet<(String, Int)>[];
-    secVaddrMap = mutable UnorderedMap<(String, Int), Int>[];
-    secTlsOffMap = mutable UnorderedMap<(String, Int), Int>[];
-    globalVaddrByName = mutable UnorderedMap<String, Int>[];
+    secVaddrMap = UnorderedMap<(String, Int), Int>::mcreate(nObjs * 8);
+    secTlsOffMap = UnorderedMap<(String, Int), Int>::mcreate(nObjs * 8);
+    globalVaddrByName = UnorderedMap<String, Int>::mcreate(nWinners);
     globalTlsOffByName = mutable UnorderedMap<String, Int>[];
     for (id in meta.objectIds) {
       efOpt = this.parsed.maybeGet(context, SKStore.SID(id)) match {
@@ -4702,7 +4712,7 @@ class ElfLinker(
     // `layout.globalWinners` in a single O(N) pass so a later weak/losing
     // object cannot overwrite a strong winner's address in `.symtab` or
     // `.debug_*` relocations (P3, P2-3).
-    globalDef = mutable UnorderedMap<String, ElfDefinedSymFile>[];
+    globalDef = UnorderedMap<String, ElfDefinedSymFile>::mcreate(nWinners);
     for ((nm, oid, si, isW, isCom, mergedSz) in layout.globalWinners) {
       globalDef.set(nm, ElfDefinedSymFile(oid, si, isW, isCom, mergedSz))
     };
@@ -4749,14 +4759,22 @@ class ElfLinker(
     )
   }
 
-  private fun assembleFullImage(
+  private fun assembleFullImageParts(
     context: mutable SKStore.Context,
     layout: ElfLayoutPlanFile,
     meta: ElfImageMetaFile,
-  ): Array<UInt8> {
+  ): (mutable Array<UInt8>, Array<UInt8>) {
     img = Array::mcreateFromItems(meta.templateBytes);
     blitAt = (off: Int, data: readonly Array<UInt8>) -> {
-      for ((i, b) in data.items()) img![off + i] = b
+      n = data.size();
+      if (off < 0 || off + n > img.size()) {
+        linkError(
+          `blitAt out of bounds: off=${off}, len=${n}, img=${img.size()}`,
+        )
+      };
+      for (i in Range(0, n)) {
+        Unsafe.array_set(img, off + i, Unsafe.array_get(data, i))
+      }
     };
 
     for (id in meta.objectIds) {
@@ -4784,11 +4802,24 @@ class ElfLinker(
     bid = this.computeNoteBuildId(context, meta, sha256(tailBytes));
     blitAt(meta.buildIdVaddr - meta.baseAddr, bid);
     patchElfShdrHeader(img, shoff, shnumField, shstrndxField);
+    (img, tailBytes)
+  }
 
-    out = Array::mfill(img.size() + tailBytes.size(), UInt8::truncate(0));
-    for ((i, b) in img.items()) out![i] = b;
-    off = img.size();
-    for ((i, b) in tailBytes.items()) out![off + i] = b;
+  private fun assembleFullImage(
+    context: mutable SKStore.Context,
+    layout: ElfLayoutPlanFile,
+    meta: ElfImageMetaFile,
+  ): Array<UInt8> {
+    (img, tailBytes) = this.assembleFullImageParts(context, layout, meta);
+    imgSz = img.size();
+    tailSz = tailBytes.size();
+    out = Array::mfill(imgSz + tailSz, UInt8::truncate(0));
+    for (i in Range(0, imgSz)) {
+      Unsafe.array_set(out, i, Unsafe.array_get(img, i))
+    };
+    for (i in Range(0, tailSz)) {
+      Unsafe.array_set(out, imgSz + i, Unsafe.array_get(tailBytes, i))
+    };
     out.chill()
   }
 
@@ -5036,8 +5067,8 @@ class ElfLinker(
       }
     };
 
-    bytes = this.assembleFullImage(context, layout, meta);
-    elfWriteFileBytesAtomic(outPath, bytes);
+    (img, tailBytes) = this.assembleFullImageParts(context, layout, meta);
+    elfWriteFilePartsAtomic(outPath, img, tailBytes);
     recordDiskSyncState(context, this.diskSync, outPath, canonOut, false);
     context.update()
   }
@@ -5114,9 +5145,10 @@ private fun computeDiskFileFingerprint(path: String): ?Array<UInt8> {
 
 @debug
 @no_inline
-private fun elfWriteFileBytesAtomic(
+private fun elfWriteFilePartsAtomic(
   outPath: String,
-  bytes: Array<UInt8>,
+  head: readonly Array<UInt8>,
+  tail: readonly Array<UInt8>,
 ): void {
   if (FileSystem.isDirectory(outPath)) {
     linkError(`cannot write output file '${outPath}': path is a directory`)
@@ -5127,7 +5159,27 @@ private fun elfWriteFileBytesAtomic(
   | None() -> false
   };
   if (isNonRegular) {
-    writeFileBytes(outPath, bytes);
+    file = IO.File::open(
+      outPath,
+      IO.OpenOptions{write => true, create => true, truncate => true},
+    );
+    closed = false;
+    try {
+      elfCheckedWriteAll(file, head, outPath);
+      if (!tail.isEmpty()) elfCheckedWriteAll(file, tail, outPath);
+      !closed = true;
+      file.close()
+    } catch {
+    | exn ->
+      if (!closed) {
+        try {
+          file.close()
+        } catch {
+        | _ -> void
+        }
+      };
+      throw exn
+    };
     return void
   };
   mode = FileSystem.stat(outPath) match {
@@ -5139,13 +5191,22 @@ private fun elfWriteFileBytesAtomic(
     tmpPath,
     IO.OpenOptions{write => true, create => true, create_new => true, mode},
   );
+  closed = false;
   try {
-    elfCheckedWriteAll(file, bytes, tmpPath);
+    elfCheckedWriteAll(file, head, tmpPath);
+    if (!tail.isEmpty()) elfCheckedWriteAll(file, tail, tmpPath);
     _ = rawFsync(file.fileno);
+    !closed = true;
     file.close()
   } catch {
   | exn ->
-    file.close();
+    if (!closed) {
+      try {
+        file.close()
+      } catch {
+      | _ -> void
+      }
+    };
     _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
     throw exn
   };
