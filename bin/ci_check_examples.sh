@@ -6,7 +6,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-curl_image="${CURL_IMAGE:-cimg/base:2025.01}"
+curl_image="${CURL_IMAGE:-skiplabs/skip:latest}"
 
 check_example() {
   local dir="$1" network="$2" max_time="$3" url="$4" pattern="$5"
