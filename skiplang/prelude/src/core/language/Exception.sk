@@ -15,9 +15,275 @@ fun getExceptionMessage(exn: Exception): String {
   exn.getMessage()
 }
 
+@cpp_export("sk_format_exception_chain")
+fun formatExceptionChain(exn: Exception, includeBacktrace: Int32): String {
+  exn.format(includeBacktrace.toInt() != 0)
+}
+
+@wasm_export("SKIP_formatExceptionChain")
+fun formatExceptionChainWasm(exn: Exception): String {
+  exn.cause() match {
+  | None() -> exn.displayMessage()
+  | Some(_) ->
+    out = mutable Vector[exn.displayMessage()];
+    cur = exn.cause();
+    depth = 1;
+    while (cur is Some _ && depth < 32) {
+      c = cur.fromSome();
+      out.push(`Caused by: ${c.getClassName()}: ${c.displayMessage()}`);
+      !cur = c.cause();
+      !depth = depth + 1;
+    };
+    if (cur is Some _) {
+      out.push("Caused by: ... (cause chain truncated)")
+    };
+    out.join("\n")
+  }
+}
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_capture")
+@no_alloc
+untracked native fun btCaptureRaw(skipFrames: Int32): Int32;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_load_exception")
+@no_alloc
+untracked native fun btLoadExceptionRaw(exn: Exception): Int32;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_get_pc")
+@no_alloc
+untracked native fun btGetPcRaw(idx: Int32): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_is_truncated")
+@no_alloc
+untracked native fun btIsTruncatedRaw(): Int32;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_sym_reset")
+@no_alloc
+untracked native fun btSymResetRaw(): void;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_sym_push_pc")
+@no_alloc
+untracked native fun btSymPushPcRaw(pc: Int): void;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_sym_run")
+@no_alloc
+untracked native fun btSymRunRaw(full: Int32): Int32;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_sym_address")
+@no_alloc
+untracked native fun btSymAddressRaw(idx: Int32): Int;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_sym_symbol")
+@alloc("bounded")
+untracked native fun btSymSymbolRaw(idx: Int32): String;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_sym_file")
+@alloc("bounded")
+untracked native fun btSymFileRaw(idx: Int32): String;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_sym_line")
+@no_alloc
+untracked native fun btSymLineRaw(idx: Int32): Int32;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_sym_inlined")
+@no_alloc
+untracked native fun btSymInlinedRaw(idx: Int32): Int32;
+
+@allow_tracked_call
+@cpp_extern("SKIP_backtrace_wasm_raw")
+@alloc("bounded")
+untracked native fun btWasmRaw(exn: Exception): String;
+
+value class StackFrame(
+  address: Int,
+  symbol: ?String,
+  file: ?String,
+  line: ?Int,
+  inlined: Bool = false,
+) uses Show {
+  fun toString(): String {
+    sym = this.symbol.default("???");
+    (this.file, this.line) match {
+    | (Some(f), Some(l)) if (l > 0) ->
+      `${sym} at ${f}:${l}${if (this.inlined) " [inlined]" else ""}`
+    | (Some(f), _) -> `${sym} (${f})`
+    | _ -> `${sym} [0x${this.address.toStringHex()}]`
+    }
+  }
+}
+
+class Backtrace(
+  private pcs: Array<Int>,
+  private truncated: Bool = false,
+  private rawText: ?String = None(),
+) uses Show {
+  @allow_tracked_call
+  untracked static fun capture(skipFrames: Int = 0): Backtrace {
+    clamped = min(max(0, skipFrames), 0x7FFFFFFF);
+    n = btCaptureRaw(Int32::truncate(clamped)).toInt();
+    if (n <= 0) {
+      return Backtrace(Array[])
+    };
+    pcs = Array::fillBy(n, i -> btGetPcRaw(Int32::truncate(i)));
+    truncated = btIsTruncatedRaw().toInt() != 0;
+    Backtrace(pcs, truncated)
+  }
+
+  fun isEmpty(): Bool {
+    this.pcs.isEmpty() && this.rawText.isNone()
+  }
+
+  @allow_tracked_call
+  untracked fun frames(full: Bool = false): Array<StackFrame> {
+    if (this.pcs.isEmpty()) {
+      return Array[]
+    };
+    btSymResetRaw();
+    for (pc in this.pcs) {
+      btSymPushPcRaw(pc)
+    };
+    n = btSymRunRaw(Int32::truncate(if (full) 1 else 0)).toInt();
+    if (n <= 0) {
+      return Array[]
+    };
+    Array::fillBy(n, i -> {
+      idx = Int32::truncate(i);
+      addr = btSymAddressRaw(idx);
+      symStr = btSymSymbolRaw(idx);
+      fileStr = btSymFileRaw(idx);
+      lineVal = btSymLineRaw(idx).toInt();
+      inlined = btSymInlinedRaw(idx).toInt() != 0;
+      StackFrame(
+        addr,
+        if (symStr.isEmpty()) None() else Some(symStr),
+        if (fileStr.isEmpty()) None() else Some(fileStr),
+        if (lineVal > 0) Some(lineVal) else None(),
+        inlined,
+      )
+    })
+  }
+
+  @allow_tracked_call
+  untracked fun format(full: Bool = false): String {
+    this.rawText match {
+    | Some(raw) -> raw
+    | None() ->
+      fs = this.frames(full);
+      if (fs.isEmpty()) {
+        return ""
+      };
+      lines = mutable Vector[];
+      for (i => f in fs) {
+        lines.push(`  #${i} ${f.toString()}`)
+      };
+      if (this.truncated) {
+        lines.push("  ... (backtrace truncated)")
+      };
+      lines.join("\n")
+    }
+  }
+
+  fun toString(): String {
+    this.format(false)
+  }
+}
+
+@allow_tracked_call
+untracked fun exceptionBacktrace(exn: Exception): ?Backtrace {
+  exn.backtrace() match {
+  | some @ Some _ -> some
+  | None() ->
+    n = btLoadExceptionRaw(exn).toInt();
+    if (n > 0) {
+      pcs = Array::fillBy(n, i -> btGetPcRaw(Int32::truncate(i)));
+      truncated = btIsTruncatedRaw().toInt() != 0;
+      Some(Backtrace(pcs, truncated))
+    } else {
+      raw = btWasmRaw(exn);
+      if (!raw.isEmpty()) {
+        Some(Backtrace(Array[], false, Some(raw)))
+      } else {
+        None()
+      }
+    }
+  }
+}
+
 base class Exception uses HasClassName {
   overridable fun getMessage(): String {
     "Exception " + inspect(this).toString()
+  }
+
+  overridable fun displayMessage(): String {
+    this.getMessage()
+  }
+
+  overridable fun cause(): ?Exception {
+    None()
+  }
+
+  overridable fun backtrace(): ?Backtrace {
+    None()
+  }
+
+  @allow_tracked_call
+  untracked fun format(includeBacktrace: Bool = true): String {
+    out = mutable Vector[];
+    cur: ?Exception = Some(this);
+    depth = 0;
+    while (cur is Some _ && depth < 32) {
+      exn = cur.fromSome();
+      header = `${exn.getClassName()}: ${exn.displayMessage()}`;
+      if (depth == 0) {
+        out.push(header)
+      } else {
+        out.push(`Caused by: ${header}`)
+      };
+      if (includeBacktrace) {
+        exceptionBacktrace(exn).each(bt -> {
+          txt = bt.format(false);
+          if (!txt.isEmpty()) {
+            out.push(txt)
+          }
+        })
+      };
+      !cur = exn.cause();
+      !depth = depth + 1;
+    };
+    if (cur is Some _) {
+      out.push("Caused by: ... (cause chain truncated)")
+    };
+    out.join("\n")
+  }
+}
+
+class WrappedException(
+  msg: String,
+  inner: Exception,
+  trace: ?Backtrace = None(),
+) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+
+  fun cause(): ?Exception {
+    Some(this.inner)
+  }
+
+  fun backtrace(): ?Backtrace {
+    this.trace
   }
 }
 
@@ -95,9 +361,9 @@ fun call0(f: () -> void): void {
 untracked native fun saveExn(exn: Exception): void;
 
 @allow_tracked_call
-@cpp_extern
+@cpp_extern("SKIP_replaceExnWithOld")
 @no_alloc
-untracked native fun replaceExn(exn: Exception): void;
+untracked native fun replaceExn(oldExn: Exception, newExn: Exception): void;
 
 @allow_tracked_call
 @cpp_extern("SKIP_clearExn")
@@ -112,9 +378,20 @@ class ExternalException(
     static(SKStore.ExternalPointer::create(id, deleteExternalException))
   }
 
+  fun displayMessage(): String {
+    getExternalExceptionMessage(this.eptr.value)
+  }
+
   fun getMessage(): String {
-    message = getExternalExceptionMessage(this.eptr.value);
+    message = this.displayMessage();
     `external:${this.eptr.value}\n${message}`
+  }
+
+  fun backtrace(): ?Backtrace {
+    stack = getExternalExceptionStack(this.eptr.value);
+    if (stack.isEmpty()) None() else {
+      Some(Backtrace(Array[], false, Some(stack)))
+    }
   }
 }
 
@@ -124,15 +401,14 @@ class ExternalException(
 native fun getExternalExceptionMessage(actor: UInt32): String;
 
 @debug
+@cpp_extern("SKIP_external_exception_stack")
+@alloc("bounded")
+native fun getExternalExceptionStack(actor: UInt32): String;
+
+@debug
 @cpp_extern("SKIP_delete_external_exception")
 @no_alloc
 native fun deleteExternalException(actor: UInt32): void;
-
-@wasm_export("SKIP_callWithException")
-fun callWithException(f: () -> void, exc: UInt32): void {
-  if (exc.toInt() > 0) saveExn(ExternalException::make(exc));
-  f();
-}
 
 @wasm_export("SKIP_throwExternalException")
 fun throwExternalException(exc: UInt32): never {
@@ -166,7 +442,33 @@ fun vtry<T>(f: () -> T, onError: Exception -> T): T {
 // We use Int32 to be JS friendly
 class CRuntimeError(code: Int32) extends Exception {
   fun getMessage(): String {
-    inspect(this).toString()
+    c = this.code.toInt();
+    desc = c match {
+    | 1 -> "TODO (unimplemented)"
+    | 4 -> "Execution error"
+    | 22 -> "Attempted to mutate a constant"
+    | 23 -> "Invalid external pointer"
+    | 24 -> "Out of memory"
+    | 25 -> "Internal lock error"
+    | 26 -> "Local context is null"
+    | 27 -> "Context not initialized"
+    | 28 -> "Cannot synchronize a context with itself"
+    | 29 -> "Not implemented"
+    | 30 -> "Float value too large"
+    | 31 -> "Invalid string"
+    | 40 -> "Persistent mapping already exists"
+    | 41 -> "Persistent mapping failed"
+    | 42 -> "Persistent mapping out of memory"
+    | 43 -> "Persistent mapping version mismatch"
+    | 44 -> "Persistent locking error"
+    | 45 -> "File I/O error"
+    | 46 -> "Persistent mapping schema mismatch"
+    | 88 -> "Memory check failed"
+    | 102 -> "Context check failed"
+    | 103 -> "Argument parse error"
+    | _ -> return inspect(this).toString()
+    };
+    `CRuntimeError(${c}): ${desc}`
   }
 }
 
