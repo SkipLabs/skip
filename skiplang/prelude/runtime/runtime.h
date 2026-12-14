@@ -73,6 +73,7 @@ void sk_print_ctx_table(void);
 #define ERROR_MAPPING_VERSION 43
 #define ERROR_LOCKING 44
 #define ERROR_FILE_IO 45
+#define ERROR_MAPPING_SCHEMA_MISMATCH 46
 #define ERROR_MEMORY_CHECK 88
 #define ERROR_CONTEXT_CHECK 102
 #define ERROR_ARG_PARSE 103
@@ -232,6 +233,106 @@ typedef struct {
 #define ty_is_array(ty) ((ty)->m_kind == kSkipGcKindArray)
 
 SKIP_gc_type_t* get_gc_type(char* skip_object);
+
+/*****************************************************************************/
+/* Runtime & persisted type catalog (cross-binary state.db hot reload). */
+/*****************************************************************************/
+
+#define SK_TYPE_FLAG_ARRAY (1u << 0)
+#define SK_TYPE_FLAG_CLOSURE (1u << 1)
+#define SK_TYPE_FLAG_SINGLETON (1u << 2)
+#define SK_TYPE_FLAG_EXTERNAL_PTR (1u << 3)
+#define SK_TYPE_FLAG_PINNED (1u << 4)
+#define SK_TYPE_FLAG_HAS_REFS (1u << 5)
+#define SK_TYPE_FLAG_STORAGE_INVARIANT (1u << 6)
+#define SK_TYPE_FLAG_REPLACEABLE (1u << 7)
+
+// Flags stored in sk_persisted_type_desc_t.reserved.
+#define SK_PERSISTED_FLAG_RETIRED (1u << 0)
+
+// Read-only catalog entry emitted by the compiler per reachable concrete class.
+typedef struct {
+  uint64_t class_hash;
+  uint64_t layout_hash;
+  uint64_t transitive_code_hash;
+  void* vtable_addr;
+  void* singleton_addr;
+  uint32_t flags;
+  uint32_t vtable_slots;  // virtual method slots following the 4-word header
+} sk_runtime_type_desc_t;
+
+// Persisted append-only registry entry stored in state.db.blobs alongside
+// copied SKIP_gc_type_t blobs in immutable 64 KiB extents. Each entry owns an
+// immutable byte range [arena_offset, arena_offset + slot_capacity) inside
+// VTABLE_ARENA_ADDR; each process populates its private MAP_PRIVATE
+// VTABLE_ARENA_ADDR with its own binary's vtable (or a sentinel vtable backed
+// by saved_gctype).
+typedef struct {
+  uint64_t class_hash;
+  uint64_t layout_hash;
+  uint64_t transitive_code_hash;
+  const SKIP_gc_type_t* saved_gctype;
+  void* canonical_singleton;
+  uint32_t arena_offset;
+  uint32_t slot_capacity;
+  uint32_t flags;
+  uint32_t gctype_size;
+  uint32_t reserved;
+  uint32_t writer_build_hash;
+} sk_persisted_type_desc_t;
+
+// Name-keyed persistent constant entry (stored in state.db's open-addressed
+// const_tab with a 128-bit key so independent or upgraded binaries never
+// collide on positional pconsts indices or 64-bit hash collisions).
+typedef struct {
+  uint64_t name_hash_lo;
+  uint64_t name_hash_hi;
+  void* value;
+  uint32_t writer_build_hash;
+  uint32_t pad;
+} sk_const_entry_t;
+
+void SKIP_register_type_catalog(const sk_runtime_type_desc_t* entries,
+                                size_t count);
+uint32_t sk_get_persisted_type_count(void);
+// Returns the persisted type registry array. Callers in multi-process contexts
+// must hold sk_global_lock() while dereferencing the returned pointer.
+const sk_persisted_type_desc_t* sk_get_persisted_type_entries(void);
+const SKIP_gc_type_t* sk_get_persisted_type_gctype(
+    const sk_persisted_type_desc_t* desc);
+int sk_vtable_arena_active(void);
+void** sk_vtable_to_arena(void** vtable);
+int sk_is_vtable_arena_ptr(const void* ptr);
+int sk_singleton_lookup(void* rodata_obj, void** out_canon, uint32_t* out_idx);
+void sk_singleton_store(uint32_t idx, void* canon);
+#ifdef SKIP64
+int sk_palloc_closures_code_equal(const SKIP_gc_type_t* ty1,
+                                  const SKIP_gc_type_t* ty2);
+#endif
+void sk_track_external_pointer_interned(void);
+void sk_track_external_pointer_freed(void);
+int sk_is_cross_binary_reload(void);
+uint32_t sk_current_build_hash(void);
+void sk_defer_shared_lock_downgrade(int enable);
+void sk_finish_persistent_init(void);
+void sk_abort_persistent_init(void);
+void sk_invalidate_reload_journal(void);
+int sk_has_exclusive_data_lock(void);
+void sk_unlock_data_to_shared(void);
+int sk_global_trylock(void);
+void sk_set_pconsts_len(size_t len);
+size_t sk_get_pconsts_len(void);
+void* sk_const_tab_lookup(uint64_t name_hash_lo, uint64_t name_hash_hi,
+                          int* out_found);
+void* sk_const_tab_lookup_with_writer(uint64_t name_hash_lo,
+                                      uint64_t name_hash_hi, int* out_found,
+                                      uint32_t* out_writer_hash);
+void sk_const_tab_put(uint64_t name_hash_lo, uint64_t name_hash_hi,
+                      void* value);
+void* SKIP_intern_named_const(void* obj, uint64_t name_hash_lo,
+                              uint64_t name_hash_hi);
+char* sk_new_named_const(char* cst, uint64_t name_hash_lo,
+                         uint64_t name_hash_hi);
 
 /*****************************************************************************/
 /* SKIP Class instance representation: */
@@ -404,6 +505,7 @@ uint32_t SKIP_has_fork_context(Contexts, Fork);
 
 void sk_global_lock(void);
 void sk_global_unlock(void);
+int sk_thread_holds_global_lock(void);
 void sk_incr_ref_count(void*);
 int sk_is_const(void*);
 int sk_is_large_page(sk_obstack_t* page);

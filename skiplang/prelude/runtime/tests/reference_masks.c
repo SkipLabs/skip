@@ -15,6 +15,12 @@
 #include "../string.c"
 
 static void* last_allocation;
+int sk_palloc_closures_code_equal(const SKIP_gc_type_t* ty1,
+                                  const SKIP_gc_type_t* ty2) {
+  (void)ty1;
+  (void)ty2;
+  return 0;
+}
 void* sk_malloc(size_t size) {
   void* p = malloc(size);
   assert(p);
@@ -36,6 +42,24 @@ char* sk_intern_string_palloc(char* obj) {
 }
 void sk_unintern_string(char* obj) {
   (void)obj;
+}
+int sk_vtable_arena_active(void) {
+  return 0;
+}
+void** sk_vtable_to_arena(void** vtable) {
+  return vtable;
+}
+void sk_track_external_pointer_interned(void) {}
+void sk_track_external_pointer_freed(void) {}
+int sk_singleton_lookup(void* rodata_obj, void** out_canon, uint32_t* out_idx) {
+  (void)rodata_obj;
+  (void)out_canon;
+  (void)out_idx;
+  return 0;
+}
+void sk_singleton_store(uint32_t idx, void* canon) {
+  (void)idx;
+  (void)canon;
 }
 char* SKIP_Obstack_alloc(size_t size) {
   return sk_palloc(size);

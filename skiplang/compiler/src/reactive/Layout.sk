@@ -77,6 +77,9 @@ class ClassLayout(
   sourceUnit: String = "",
   // Target pointer size in bytes (4 for wasm32, 8 for 64-bit native).
   ptrSize: Int = 8,
+  // Resolved FunIds of direct/inherited key-invariant methods
+  // (`compare`/`hash`/`==`/...) for concrete Hashable/Orderable classes.
+  keyInvariantMethodIds: Array<String> = Array[],
 ) {
   fun slot(path: String): Slot {
     this.slots.find(s -> s.path == path) match {
@@ -665,6 +668,38 @@ fun layoutOf(
   };
   path = gclass.pos.file.path;
   sourceUnit = if (t.targs.isEmpty() && path != "<builtin>") path else "";
+  isCustomMapper =
+    ancestors.contains("SKStore.Mapper") &&
+    identity != "SKStore.LambdaMapper";
+  isHashOrOrder =
+    ancestors.contains("SKStore.Key") ||
+    ancestors.contains("Hashable") ||
+    ancestors.contains("Orderable");
+  keyInvariantMethodIds = if (
+    kind == LObject() &&
+    !gclass.isLambda &&
+    isHashOrOrder &&
+    !isCustomMapper
+  ) {
+    ids = mutable Vector<String>[];
+    seen = mutable UnorderedSet<String>[];
+    for (sel in Array["compare", "hash", "==", "!=", "<", "<=", ">", ">="]) {
+      ReactiveTypes.findMethod(context, converter, t, sel) match {
+      | Some((host, gmethod)) if (gmethod.tparams.isEmpty()) ->
+        gmethod.function.each(makeFunction -> {
+          fid = IR.FunId(
+            makeFunction(context, host.generic).gname().id,
+            host.targs.map(ta -> ta.toString()),
+          ).toString();
+          if (seen.maybeInsert(fid)) ids.push(fid)
+        })
+      | _ -> void
+      }
+    };
+    ids.toArray()
+  } else {
+    Array[]
+  };
   ClassLayout(
     cls,
     kind,
@@ -675,6 +710,7 @@ fun layoutOf(
     identity,
     sourceUnit,
     ptrSize,
+    keyInvariantMethodIds,
   )
 }
 

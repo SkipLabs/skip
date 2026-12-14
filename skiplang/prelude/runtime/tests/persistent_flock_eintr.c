@@ -9,6 +9,10 @@
 
 #include "../palloc.c"
 
+void sk_free_root(Contexts root) {
+  (void)root;
+}
+
 static volatile sig_atomic_t interrupts = 0;
 
 static void count_interrupt(int sig) {

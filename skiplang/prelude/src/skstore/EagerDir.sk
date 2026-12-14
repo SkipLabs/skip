@@ -1808,6 +1808,178 @@ base class EagerDir protected {
     context.!newDirs = context.newDirs.set(childName);
   }
 
+  // True when an existing derived EagerDir can swap its mapper(s) in place
+  // instead of being removed and recreated: same parent directories, ranges,
+  // reducer, storage, creator, and none of the parents were recreated at the
+  // current tick. Preserving `child.created` and `child.childDirs` lets
+  // downstream directories remain reusable under `CRIfMatch()` and receive
+  // only the O(|delta|) row changes actually produced by the new mapper.
+  protected static fun canReplaceMapperInPlace(
+    context: mutable Context,
+    child: EagerDir,
+    parents: FixedSingle<DirName, Array<Parent>>,
+    reducerOpt: ?IReducer<File>,
+    storage: DirStorage,
+  ): Bool {
+    if (!(context.canReuse is CRIfMatch())) return false;
+    if (child.input || child.storage != storage || storage != DSPersisted()) {
+      return false
+    };
+    if (child.creator != context.currentArrow()) return false;
+    if (reducerOpt != child.reducer.map(r -> r.reducer)) return false;
+    if (parents.size() != child.parents.size() || parents.size() == 0) {
+      return false
+    };
+    tick = context.getTick();
+    for (parentName => parentArr in parents) {
+      child.parents.maybeGet(parentName) match {
+      | None() -> return false
+      | Some(oldArr) ->
+        if (
+          parentArr.size() != oldArr.size() ||
+          parentArr.zip(oldArr).any(pair -> pair.i0.ranges != pair.i1.ranges)
+        ) {
+          return false
+        }
+      };
+      pDir = context.unsafeGetEagerDir(parentName);
+      if (pDir.created >= tick) return false
+    };
+    true
+  }
+
+  private static fun collectDescendants(
+    context: readonly Context,
+    dirName: DirName,
+    rootName: DirName,
+    dynReaders: readonly UnorderedMap<DirName, mutable Vector<DirName>>,
+    visited: mutable UnorderedSet<DirName>,
+    descs: mutable Vector<(TimeStack, DirName)>,
+  ): void {
+    if (!visited.maybeInsert(dirName)) return void;
+    context.unsafeMaybeGetDir(dirName) match {
+    | Some(d @ EagerDir _) ->
+      if (dirName != rootName) {
+        descs.push((d.timeStack, dirName))
+      };
+      for (cName in d.childDirs) {
+        static::collectDescendants(
+          context,
+          cName,
+          rootName,
+          dynReaders,
+          visited,
+          descs,
+        )
+      };
+      for ((_, cNames) in d.slices) {
+        for (cName in cNames) {
+          static::collectDescendants(
+            context,
+            cName,
+            rootName,
+            dynReaders,
+            visited,
+            descs,
+          )
+        }
+      }
+    | _ -> void
+    };
+    // Traverse dynamic readers outside `unsafeMaybeGetEagerDir` so chains
+    // passing through intermediate `LazyDir`s (`root -> lazyDir -> eagerReader`)
+    // continue through `lazyDir` while only `EagerDir`s are added to `descs` (P5-1).
+    dynReaders.maybeGet(dirName).each(rNames -> {
+      for (rName in rNames) {
+        static::collectDescendants(
+          context,
+          rName,
+          rootName,
+          dynReaders,
+          visited,
+          descs,
+        )
+      }
+    })
+  }
+
+  private static fun restampDescendantsIfNeeded(
+    context: mutable Context,
+    rootName: DirName,
+  ): void {
+    dynReaders = context.dynamicReadersByTarget();
+    visited = mutable UnorderedSet<DirName>[];
+    descs = mutable Vector<(TimeStack, DirName)>[];
+    static::collectDescendants(
+      context,
+      rootName,
+      rootName,
+      dynReaders,
+      visited,
+      descs,
+    );
+    if (descs.isEmpty()) return void;
+    // Sorting by existing timeStack preserves the established topological order
+    // across both explicit `childDirs` edges and dynamic `context.deps` reads
+    // (e.g. a diamond join reading a sibling directory via Handle.get or LazyDir).
+    descs.sortBy(x ~> x.i0);
+    for ((_, descName) in descs) {
+      context.unsafeMaybeGetEagerDir(descName).each(descDir -> {
+        descTime = context.timeStamp();
+        context.setDir(
+          descDir with {timeStack => TimeStack::create(context, descTime)},
+        )
+      })
+    }
+  }
+
+  protected static fun replaceMapperInPlace(
+    context: mutable Context,
+    childName: DirName,
+    parents: FixedSingle<DirName, Array<Parent>>,
+  ): void {
+    if (context.debugMode) {
+      print_string(`REPLACING MAPPER IN PLACE: ${childName}`);
+    };
+    context.fromContext match {
+    | Some(from) if (from.unsafeMaybeGetEagerDir(childName).isSome()) ->
+      _ = static::importDir(context, from, childName)
+    | _ -> void
+    };
+    savedCtx = context.mclone();
+    oldDir = context.unsafeGetEagerDir(childName);
+    oldParents = oldDir.parents;
+    time = context.timeStamp();
+    newTimeStack = TimeStack::create(context, time);
+    childDir = oldDir with {parents, timeStack => newTimeStack};
+    try {
+      context.setDir(childDir);
+      context.!newDirs = context.newDirs.set(childName);
+      static::restampDescendantsIfNeeded(context, childName);
+      for (parentName => newArr in parents) {
+        oldArr = oldParents.maybeGet(parentName).fromSome();
+        if (newArr != oldArr) {
+          parent = context.unsafeGetEagerDir(parentName);
+          allKeys = parent.keys();
+          if (!allKeys.isEmpty()) {
+            currentChild = context.unsafeGetEagerDir(childName);
+            parent.update(
+              context,
+              Some(TKeySet::fromSortedSet(allKeys)),
+              None(),
+              newArr,
+              currentChild,
+            )
+          }
+        }
+      }
+    } catch {
+    | exn ->
+      context.replaceFromSaved(savedCtx);
+      throw exn
+    }
+  }
+
   static fun importDir(
     context: mutable Context,
     from: Context,
@@ -3440,6 +3612,21 @@ class TEagerDir extends EagerDir, TDir {
     | Some(child) ->
       if (static::isReusable(context, child, parents, reducerOpt, storage)) {
         static::reuseDir(context, childName);
+        return void
+      };
+      if (
+        !unsafeSkipInit &&
+        !context.newDirs.contains(childName) &&
+        static::canReplaceMapperInPlace(
+          context,
+          child,
+          parents,
+          reducerOpt,
+          storage,
+        ) &&
+        context.getGlobal("PRE_COMPUTED_" + childName).isNone()
+      ) {
+        static::replaceMapperInPlace(context, childName, parents);
         return void
       }
     | None() -> void

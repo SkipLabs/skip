@@ -10,6 +10,10 @@
 
 #include "../palloc.c"
 
+void sk_free_root(Contexts root) {
+  (void)root;
+}
+
 // Runs `action` in a child with stderr redirected to `log`; returns its exit
 // status, or -1 if it did not exit normally.
 static int in_child(void (*action)(char*), char* path, const char* log) {

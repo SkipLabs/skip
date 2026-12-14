@@ -8,6 +8,7 @@ declare void @SKIP_throw(ptr) noreturn cold
 declare void @SKIP_unreachableMethodCall(ptr, ptr) noreturn cold
 declare void @SKIP_unreachableWithExplanation(ptr) noreturn cold
 declare ptr @SKIP_intern(ptr)
+declare ptr @SKIP_intern_named_const(ptr, i64, i64)
 
 ; LLVM intrinsics
 

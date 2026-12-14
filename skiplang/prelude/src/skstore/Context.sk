@@ -702,6 +702,29 @@ value class Deps private (
     }
   }
 
+  // Build target-dir -> reader-dirs adjacency from `idata` for dynamic reads
+  // (`Handle.get`, `maybeGet`, `size`, `items`, etc.), normalizing synthetic
+  // tag/size/files/filters sub-dirs back to their owning `DirName`.
+  fun dynamicReadersByTarget(
+    dirAlias: readonly UnorderedMap<DirName, DirName>,
+  ): mutable UnorderedMap<DirName, mutable Vector<DirName>> {
+    adj = mutable UnorderedMap<DirName, mutable Vector<DirName>>[];
+    for ((readerDir, pathSet) in this.idata.items()) {
+      lastRaw: ?DirName = None();
+      seenTargets = mutable UnorderedSet<DirName>[];
+      for (path in pathSet.values()) {
+        rawDir = path.dirName;
+        if (lastRaw == Some(rawDir)) continue;
+        !lastRaw = Some(rawDir);
+        targetDir = dirAlias.maybeGet(rawDir).default(rawDir);
+        if (targetDir != readerDir && seenTargets.maybeInsert(targetDir)) {
+          adj.getOrAdd(targetDir, () -> mutable Vector[]).push(readerDir)
+        }
+      }
+    };
+    adj
+  }
+
   fun setFilters(path: Path, filters: SortedMap<Int, Array<ReadFilter>>): this {
     !this.filters[path] = filters;
     this
@@ -2138,6 +2161,22 @@ mutable class Context private {
     this.!pendingDeps = List[];
     this.!pendingDepsSize = 0;
     this.!pendingPaths = SortedMap[]
+  }
+
+  mutable fun dynamicReadersByTarget(): mutable UnorderedMap<
+    DirName,
+    mutable Vector<DirName>,
+  > {
+    this.flushDeps();
+    dirAlias = mutable UnorderedMap<DirName, DirName>[];
+    for (dir in this.listDirs()) {
+      dn = dir.getDirName();
+      dirAlias.set(dn.tag(), dn);
+      dirAlias.set(dn.size(), dn);
+      dirAlias.set(dn.files(), dn);
+      dirAlias.set(dn.filters(), dn);
+    };
+    this.deps.dynamicReadersByTarget(dirAlias)
   }
 
   // Flushes the pending reads at the end of an EagerDir initialization.

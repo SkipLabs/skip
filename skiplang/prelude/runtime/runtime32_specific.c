@@ -65,6 +65,66 @@ int sk_is_static(void* ptr) {
   return (char*)ptr < end_of_static;
 }
 
+void SKIP_register_type_catalog(const sk_runtime_type_desc_t* entries,
+                                size_t count) {
+  (void)entries;
+  (void)count;
+}
+
+uint32_t sk_get_persisted_type_count(void) {
+  return 0;
+}
+
+const sk_persisted_type_desc_t* sk_get_persisted_type_entries(void) {
+  return NULL;
+}
+
+const SKIP_gc_type_t* sk_get_persisted_type_gctype(
+    const sk_persisted_type_desc_t* desc) {
+  (void)desc;
+  return NULL;
+}
+
+int sk_vtable_arena_active(void) {
+  return 0;
+}
+
+void** sk_vtable_to_arena(void** vtable) {
+  return vtable;
+}
+
+int sk_is_vtable_arena_ptr(const void* ptr) {
+  (void)ptr;
+  return 0;
+}
+
+void sk_track_external_pointer_interned(void) {}
+
+void sk_track_external_pointer_freed(void) {}
+
+int sk_singleton_lookup(void* rodata_obj, void** out_canon, uint32_t* out_idx) {
+  (void)rodata_obj;
+  (void)out_canon;
+  (void)out_idx;
+  return 0;
+}
+
+void sk_singleton_store(uint32_t idx, void* canon) {
+  (void)idx;
+  (void)canon;
+}
+
+int sk_is_cross_binary_reload(void) {
+  return 0;
+}
+
+char* sk_new_named_const(char* cst, uint64_t name_hash_lo,
+                         uint64_t name_hash_hi) {
+  (void)name_hash_lo;
+  (void)name_hash_hi;
+  return sk_new_const(cst);
+}
+
 void sk_staging() {}
 
 void sk_commit(char* new_root, uint32_t /* sync */) {
