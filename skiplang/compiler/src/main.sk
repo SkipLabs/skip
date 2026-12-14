@@ -179,6 +179,36 @@ fun main(): void {
           "<output> <mainFn> <input.sk> [<input2.sk> ...].",
       ),
     )
+    .arg(
+      Cli.Arg::string("plan").about(
+        "Flat resolved declarative build plan (plan.toml).",
+      ),
+    )
+    .arg(
+      Cli.Arg::string("module")
+        .repeatable()
+        .about("Declarative module descriptor (build.toml)."),
+    )
+    .arg(
+      Cli.Arg::string("profiles")
+        .repeatable()
+        .about("Declarative toolchain/flag profiles (profiles.toml)."),
+    )
+    .arg(
+      Cli.Arg::string("root").about(
+        "Root module name when compiling declarative --module descriptors.",
+      ),
+    )
+    .arg(
+      Cli.Arg::string("manifest").about(
+        "Write atomic machine-readable build manifest (external.info) on success.",
+      ),
+    )
+    .arg(
+      Cli.Arg::string("compile-commands").about(
+        "Write compile_commands.json for C/C++ units on success.",
+      ),
+    )
     .arg(Cli.Arg::string("files").positional().repeatable());
   // When several backend flags appear (e.g. a build driver passes
   // --incremental-backend and the user passes --skcopt=--no-incremental-backend,

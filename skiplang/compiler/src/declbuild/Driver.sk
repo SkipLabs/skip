@@ -1,0 +1,96 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Bridges `Config.Config` to `BuildRunner` for ReactivePipeline, compile.sk
+// (--no-incremental-backend), and ReleaseBuild.sk (--one-shot).
+
+module BuildDriver;
+
+fun prepareCompile(
+  context: mutable SKStore.Context,
+  config: Config.Config,
+): (Config.Config, ?BuildRunner.BuildResult) {
+  hasDeclBuild = config.buildPlan.isSome() || !config.buildModules.isEmpty();
+  if (!hasDeclBuild) return (config, None());
+  if (
+    config.buildPlan.isSome() &&
+    (!config.buildModules.isEmpty() || !config.buildProfiles.isEmpty())
+  ) {
+    throw SkipError.CompileFailureException{
+      message => "Cannot combine --plan with --module or --profiles\n",
+    }
+  };
+  res = try {
+    objDir = `${config.output}.declbuild`;
+    opts = BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
+      release => config.release,
+      optLevel => config.optLevel,
+      debugInfo => config.debugInfo,
+      pic => config.emit == "cdylib" && !config.target.startsWith("wasm"),
+      verbose => config.verbose,
+      skcVersion => `${#env ("SKARGO_PKG_VERSION")}-${#env ("SKC_SRC_HASH")}`,
+    };
+    // One-shot compiler contexts enforce write-after-read guardrails and never
+    // persist state.db; run BuildRunner in an ephemeral incremental Context so
+    // its multi-wave extern/depfile passes work and /declbuild/ scratch is
+    // reclaimed before Skip compilation starts.
+    buildCtx = if (context.isOneShot()) {
+      SKStore.Context::mcreate{}
+    } else {
+      context
+    };
+    config.buildPlan match {
+    | Some(planPath) ->
+      BuildRunner.runPlan(buildCtx, BuildPlan.parseFile(planPath), opts)
+    | None() ->
+      for (pp in config.buildProfiles) {
+        if (!FileSystem.exists(pp)) {
+          throw BuildProfiles.Error(`Profile file not found: '${pp}'`)
+        }
+      };
+      profiles = BuildProfiles.loadWithBuiltins(config.buildProfiles);
+      BuildRunner.runFromPaths(buildCtx, config.buildModules, profiles, opts)
+    }
+  } catch {
+  | err @ BuildPlan.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildDescriptor.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildProfiles.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildGraph.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | err @ BuildRunner.Error _ ->
+    throw SkipError.CompileFailureException{message => `${err.getMessage()}\n`}
+  | exn -> throw exn
+  };
+  effectiveConfig = config with {
+    preambles => config.preambles.concat(res.preambles),
+    static_libraries => config.static_libraries.concat(res.objectFiles),
+    link_args => config.link_args.concat(res.linkArgs),
+  };
+  (effectiveConfig, Some(res))
+}
+
+fun writeManifests(
+  config: Config.Config,
+  planOpt: ?BuildRunner.BuildResult,
+): void {
+  planOpt.each(plan -> {
+    config.manifestPath.each(path ->
+      BuildManifest.writeAtomic(path, plan.manifest.toJson())
+    );
+    config.compileCommandsPath.each(path ->
+      BuildManifest.writeAtomic(
+        path,
+        BuildManifest.compileCommandsToJson(plan.compileCommands),
+      )
+    )
+  })
+}
+
+module end;

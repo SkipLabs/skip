@@ -7,6 +7,9 @@ private const artifactRefreshName: SKStore.DirName = SKStore.DirName::create(
 private const artifactVersionName: SKStore.DirName = SKStore.DirName::create(
   "/llvm-emit/tool-version/",
 );
+private const externalObjectHashesName: SKStore.DirName = SKStore.DirName::create(
+  "/llvm-emit/external-object-hashes/",
+);
 private const artifactRefresh: SKStore.EHandle<
   SKStore.Key,
   SKStore.IntFile,
@@ -18,6 +21,14 @@ private const artifactVersion: SKStore.EHandle<
   SKStore.IID::keyType,
   SKStore.StringFile::type,
   artifactVersionName,
+);
+const externalObjectHashes: SKStore.EHandle<
+  SKStore.IID,
+  SKStore.StringFile,
+> = SKStore.EHandle(
+  SKStore.IID::keyType,
+  SKStore.StringFile::type,
+  externalObjectHashesName,
 );
 private const artifactPathsName: SKStore.DirName = SKStore.DirName::create(
   "/llvm-emit/artifact-paths/",
@@ -74,6 +85,11 @@ fun initializeArtifactInputs(context: mutable SKStore.Context): void {
     SKStore.IID::keyType,
     SKStore.StringFile::type,
     artifactVersionName,
+  );
+  _ = context.mkdir(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    externalObjectHashesName,
   )
 }
 
@@ -83,6 +99,7 @@ fun initializeArtifactInputs(context: mutable SKStore.Context): void {
 fun refreshArtifactInputs(
   context: mutable SKStore.Context,
   config: Config.Config,
+  objectHashes: Array<(String, String)> = Array[],
 ): void {
   if (!config.collectionEmission || !incrementalEmission(config)) return void;
   tool = System.subprocess(Array["clang++", "--version"]).fromSuccess();
@@ -91,6 +108,22 @@ fun refreshArtifactInputs(
     context,
     SKStore.IID(0),
     Array[SKStore.StringFile(tool.stdout)],
+  );
+  // Route external C/resource object hashes to a dedicated link-only input dir
+  // so editing a `.c` file re-runs only the final link step and never
+  // invalidates Skip `.ll`/`.o` module compilation (P2-4).
+  if (context.maybeGetDir(externalObjectHashesName).isNone()) {
+    _ = context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.StringFile::type,
+      externalObjectHashesName,
+    )
+  };
+  objDigest = objectHashes.map(kv -> `${kv.i0}=${kv.i1}`).sorted().join("\n");
+  externalObjectHashes.writeArray(
+    context,
+    SKStore.IID(0),
+    Array[SKStore.StringFile(objDigest)],
   );
   dir = config.output + ".llvm";
   tick = SKStore.IntFile(context.getTick().value);

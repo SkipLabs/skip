@@ -1,0 +1,326 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Module dependency graph, cycle detection, topological ordering, transitive
+// export-include propagation, and self-contained glob matching.
+
+module BuildGraph;
+
+class Error(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+// Glob matcher supporting `*` (non-separator), `**` (any path segments), and `?`.
+fun matchGlob(pattern: String, path: String): Bool {
+  patParts = pattern.split("/").filter(s -> !s.isEmpty() && s != ".");
+  pathParts = path.split("/").filter(s -> !s.isEmpty() && s != ".");
+  matchParts(patParts, 0, pathParts, 0)
+}
+
+private fun matchParts(
+  pat: Vector<String>,
+  pi: Int,
+  path: Vector<String>,
+  si: Int,
+): Bool {
+  if (pi == pat.size()) return si == path.size();
+  if (pat[pi] == "**") {
+    // Match zero or more path segments.
+    if (matchParts(pat, pi + 1, path, si)) return true;
+    if (si < path.size()) return matchParts(pat, pi, path, si + 1);
+    return false
+  };
+  if (si == path.size()) return false;
+  if (!matchSegment(pat[pi].chars(), 0, path[si].chars(), 0)) return false;
+  matchParts(pat, pi + 1, path, si + 1)
+}
+
+private fun matchSegment(
+  pat: Vector<Char>,
+  pi: Int,
+  seg: Vector<Char>,
+  si: Int,
+): Bool {
+  if (pi == pat.size()) return si == seg.size();
+  c = pat[pi];
+  if (c == '*') {
+    if (matchSegment(pat, pi + 1, seg, si)) return true;
+    if (si < seg.size()) return matchSegment(pat, pi, seg, si + 1);
+    return false
+  };
+  if (si == seg.size()) return false;
+  if (c == '?' || c == seg[si]) {
+    return matchSegment(pat, pi + 1, seg, si + 1)
+  };
+  false
+}
+
+fun hasGlobChars(pattern: String): Bool {
+  pattern.contains("*") || pattern.contains("?")
+}
+
+// Expands explicit paths and globs relative to `baseDir` against a sorted list
+// of candidate relative paths (pure helper, directly testable without disk I/O).
+fun expandPatternsFromList(
+  patterns: Array<String>,
+  exclude: Array<String>,
+  candidates: Array<String>,
+): Array<String> {
+  matched = mutable UnorderedSet<String>[];
+  result = mutable Vector<String>[];
+  for (pat in patterns) {
+    normPat = Path.normalize(pat);
+    if (hasGlobChars(normPat)) {
+      for (cand in candidates) {
+        if (matchGlob(normPat, cand) && !isExcluded(cand, exclude)) {
+          if (matched.maybeInsert(cand)) {
+            result.push(cand)
+          }
+        }
+      }
+    } else if (!isExcluded(normPat, exclude)) {
+      if (matched.maybeInsert(normPat)) {
+        result.push(normPat)
+      }
+    }
+  };
+  result.sort();
+  result.toArray()
+}
+
+private fun isExcluded(relPath: String, exclude: Array<String>): Bool {
+  exclude.any(pat -> {
+    norm = Path.normalize(pat);
+    if (hasGlobChars(norm)) matchGlob(norm, relPath) else norm == relPath
+  })
+}
+
+// Expands explicit paths and globs on disk relative to `baseDir`.
+// Resolves each pattern against normalized `baseDir` so `../` globs and
+// relative `baseDir` match cleanly, while skipping `.git/` and `target/`.
+fun expandPatternsOnDisk(
+  baseDir: String,
+  patterns: Array<String>,
+  exclude: Array<String>,
+): Array<String> {
+  if (patterns.isEmpty()) return Array[];
+  normBase = Path.normalize(baseDir);
+  resolvePat = (p: String) ->
+    if (Path.isAbsolute(p)) Path.normalize(p) else {
+      Path.normalize(Path.join(normBase, p))
+    };
+  absPatterns = patterns.map(resolvePat);
+  absExclude = exclude.map(resolvePat);
+  needsWalk = absPatterns.any(hasGlobChars);
+  candidates = if (needsWalk) {
+    walkAbsFiles(normBase, absPatterns)
+  } else {
+    Array[]
+  };
+  expandPatternsFromList(absPatterns, absExclude, candidates)
+}
+
+private fun isIgnoredWalkPath(normFile: String, walkRoot: String): Bool {
+  normRoot = Path.normalize(walkRoot);
+  rel = if (normRoot == ".") {
+    if (Path.isAbsolute(normFile) || normFile.startsWith("../")) {
+      return false
+    };
+    if (normFile.startsWith("./")) normFile.stripPrefix("./") else normFile
+  } else {
+    prefix = if (normRoot.endsWith("/")) normRoot else normRoot + "/";
+    if (!normFile.startsWith(prefix)) return false;
+    normFile.stripPrefix(prefix)
+  };
+  parts = rel.split("/");
+  parts.any(seg -> seg == ".git" || seg == "target")
+}
+
+private fun walkAbsFiles(
+  _normBase: String,
+  absPatterns: Array<String>,
+): Array<String> {
+  // Determine minimal non-glob root directories to walk instead of scanning the
+  // entire package tree (which may contain large target/ or .git/ dirs).
+  roots = mutable UnorderedSet<String>[];
+  for (pat in absPatterns) {
+    if (!hasGlobChars(pat)) continue;
+    root = globStaticPrefix(pat);
+    walkRoot = if (root.isEmpty()) {
+      if (pat.startsWith("/")) "/" else "."
+    } else if (pat.startsWith("/") && !root.startsWith("/")) {
+      "/" + root
+    } else {
+      root
+    };
+    _ = roots.maybeInsert(walkRoot)
+  };
+  files = mutable Vector<String>[];
+  seen = mutable UnorderedSet<String>[];
+  for (absRoot in roots) {
+    if (!FileSystem.exists(absRoot)) continue;
+    for (absFile in FileSystem.readFilesRecursive(absRoot)) {
+      normFile = Path.normalize(absFile);
+      if (isIgnoredWalkPath(normFile, absRoot)) continue;
+      if (seen.maybeInsert(normFile)) {
+        files.push(normFile)
+      }
+    }
+  };
+  files.sort();
+  files.toArray()
+}
+
+// Returns the longest leading path prefix of `pattern` containing no glob chars.
+fun globStaticPrefix(pattern: String): String {
+  parts = Path.normalize(pattern).split("/");
+  kept = mutable Vector<String>[];
+  for (part in parts) {
+    if (hasGlobChars(part)) break void;
+    kept.push(part)
+  };
+  kept.join("/")
+}
+
+class ResolvedModule(
+  descriptor: BuildDescriptor.ModuleDescriptor,
+  // Direct + transitive exported include dirs from dependencies (in topo order).
+  inheritedIncludeDirs: Array<String>,
+  // Map from generated-include dir -> owning module name (for dep edges).
+  generatedIncludeOwners: Map<String, String>,
+)
+
+class ModuleGraph(
+  // Modules in deterministic topological order (dependencies before dependents).
+  ordered: Array<ResolvedModule>,
+  byName: Map<String, ResolvedModule>,
+) {
+  static fun build(
+    descriptors: Array<BuildDescriptor.ModuleDescriptor>,
+    targetTriple: String,
+  ){
+    root: ?String = None(),
+  }: ModuleGraph {
+    byName = mutable Map<String, BuildDescriptor.ModuleDescriptor>[];
+    for (desc in descriptors) {
+      if (byName.containsKey(desc.name)) {
+        throw Error(`Duplicate build module name '${desc.name}'`)
+      };
+      byName.set(desc.name, desc)
+    };
+
+    // Validate all declared dependencies exist.
+    for (desc in descriptors) {
+      for (dep in desc.deps) {
+        if (!byName.containsKey(dep)) {
+          throw Error(
+            `Module '${desc.name}' (${
+              desc.descriptorPath
+            }) depends on unknown module '${dep}'`,
+          )
+        }
+      }
+    };
+
+    // Determine starting set (all modules, or reachable from `root`).
+    starts = root match {
+    | Some(rootName) ->
+      if (!byName.containsKey(rootName)) {
+        throw Error(`Root module '${rootName}' not found`)
+      };
+      Array[rootName]
+    | None() ->
+      names = descriptors.map(d -> d.name).sorted();
+      names
+    };
+
+    // Deterministic DFS topological sort with explicit cycle reporting.
+    // state: 1 = visiting (on stack), 2 = visited.
+    state = mutable UnorderedMap<String, Int>[];
+    stack = mutable Vector<String>[];
+    topoNames = mutable Vector<String>[];
+
+    visit = (_name: String) -> void;
+    !visit = name -> {
+      state.maybeGet(name) match {
+      | Some(2) -> return void
+      | Some(1) ->
+        cycleStart = stack.indexOf(name).default(0);
+        cycle = stack.slice(cycleStart).concat(Array[name]).join(" -> ");
+        throw Error(`Circular module dependency detected: ${cycle}`)
+      | _ -> void
+      };
+      state.set(name, 1);
+      stack.push(name);
+      desc = byName[name];
+      for (dep in desc.deps.sorted()) {
+        visit(dep)
+      };
+      _ = stack.pop();
+      state.set(name, 2);
+      topoNames.push(name)
+    };
+
+    for (start in starts) visit(start);
+
+    // Propagate exported include dirs and generated-include owners along topo order.
+    exportedByMod = mutable Map<String, Array<String>>[];
+    genOwners = mutable Map<String, String>[];
+    for (name in topoNames) {
+      desc = byName[name];
+      for (unit in desc.activeCUnits(targetTriple)) {
+        for (genDir in unit.generatedInclude) {
+          absGen = desc.resolvePath(genDir);
+          genOwners.maybeGet(absGen) match {
+          | Some(other) if (other != name) ->
+            throw Error(
+              `Generated include directory '${absGen}' is claimed by both '${other}' and '${name}'`,
+            )
+          | _ -> genOwners.set(absGen, name)
+          }
+        }
+      }
+    };
+    frozenGenOwners = genOwners.chill();
+
+    resolvedList = mutable Vector<ResolvedModule>[];
+    resolvedMap = mutable Map<String, ResolvedModule>[];
+    for (name in topoNames) {
+      desc = byName[name];
+      inherited = mutable Vector<String>[];
+      seenInh = mutable UnorderedSet<String>[];
+      for (dep in desc.deps) {
+        for (dir in exportedByMod[dep]) {
+          if (seenInh.maybeInsert(dir)) inherited.push(dir)
+        }
+      };
+      // Direct export-include directories precede transitive ones so a module's
+      // own headers take priority over its dependencies' exported headers.
+      ownAndInherited = mutable Vector<String>[];
+      seenExp = mutable UnorderedSet<String>[];
+      for (unit in desc.activeCUnits(targetTriple)) {
+        for (inc in unit.exportInclude) {
+          absInc = desc.resolvePath(inc);
+          if (seenExp.maybeInsert(absInc)) ownAndInherited.push(absInc)
+        }
+      };
+      for (dir in inherited) {
+        if (seenExp.maybeInsert(dir)) ownAndInherited.push(dir)
+      };
+      exportedByMod.set(name, ownAndInherited.toArray());
+      rm = ResolvedModule(desc, inherited.toArray(), frozenGenOwners);
+      resolvedList.push(rm);
+      resolvedMap.set(name, rm)
+    };
+
+    ModuleGraph(resolvedList.toArray(), resolvedMap.chill())
+  }
+}
+
+module end;

@@ -247,6 +247,78 @@ fun writeFiles(
   }
 }
 
+const kDeclarativeModulesKey: String = "FILECACHE_DECLARATIVE_MODULES";
+
+private class DeclarativeModuleListFile(
+  names: Array<String>,
+) extends SKStore.File
+
+// Writes declarative Skip sources and per-module env vars directly into
+// SKStore without any intermediate `.sklib` files, cleaning up any modules
+// removed since the previous `--data` invocation (excluding any names owned by
+// `.sklib` dependencies or `lib_name`).
+fun writeDeclarativeModules(
+  context: mutable SKStore.Context,
+  modules: Array<BuildRunner.ModuleSkipInputs>,
+  make_input_source_path: (String, String) ~> String,
+  protectedNames: readonly UnorderedSet<String> = UnorderedSet[],
+): void {
+  now = Time.time();
+  activeNames = mutable UnorderedSet<String>[];
+  for (mod in modules) {
+    if (protectedNames.contains(mod.moduleName)) {
+      throw SkipError.CompileFailureException{
+        message => `Declarative module '${
+          mod.moduleName
+        }' collides with a .sklib dependency or --sklib-name of the same name\n`,
+      }
+    };
+    _ = activeNames.maybeInsert(mod.moduleName);
+    pkg = InputPackageFiles(
+      "",
+      mod.skipFiles.map(fn ->
+        (fn, recordedMtime(FileSystem.getLastModificationTime(fn), now))
+      ),
+    );
+    updatePackageFiles(
+      context,
+      Some(mod.moduleName),
+      pkg,
+      src ~> FileSystem.readTextFile(src),
+      make_input_source_path,
+    );
+    // Keep per-module env hermetic: only declared module env vars + SKC_VERSION
+    // (never persist arbitrary host process secrets from Environ.vars()).
+    modEnv = mod.envVars.clone();
+    modEnv.set("SKC_VERSION", kSkcVersion);
+    updatePackageEnv(
+      context,
+      Some(mod.moduleName),
+      modEnv.items().collect(Array),
+    )
+  };
+  // Retire any previously active declarative module that disappeared, unless
+  // that package name is now owned by a `.sklib` dependency or `lib_name`.
+  context.getPersistent(kDeclarativeModulesKey).each(prevFile -> {
+    for (oldName in DeclarativeModuleListFile::type(prevFile).names) {
+      if (!activeNames.contains(oldName) && !protectedNames.contains(oldName)) {
+        updatePackageFiles(
+          context,
+          Some(oldName),
+          InputPackageFiles("", Array[]),
+          _ ~> "",
+          make_input_source_path,
+        );
+        updatePackageEnv(context, Some(oldName), Array[])
+      }
+    }
+  });
+  context.setPersistent(
+    kDeclarativeModulesKey,
+    DeclarativeModuleListFile(modules.map(m -> m.moduleName)),
+  )
+}
+
 // FIXME: Ensure package names cannot start with an underscore to avoid clash with `_anonymous`.
 const kAnonymousPackageName: String = "_anonymous";
 
