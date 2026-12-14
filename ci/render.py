@@ -747,9 +747,13 @@ def _bk_sidecars(
         if svc.get("forward_env_to_main"):
             forwarded_env.update(env_map)
         env_map.update(svc.get("buildkite_extra_env", {}))
+        img_env = svc.get("image_env")
+        svc_img = (os.environ.get(img_env, "") if img_env else "") or _bk_image(
+            svc["image"], image_prefix
+        )
         container: dict[str, Any] = {
             "name": svc_name,
-            "image": _bk_image(svc["image"], image_prefix),
+            "image": svc_img,
         }
         if "buildkite_command" in svc:
             container["command"] = list(svc["buildkite_command"])

@@ -309,6 +309,8 @@ def test_buildkite_render_all_features() -> None:
     spec = render.load_spec(SPEC_PATH)
     env_backup = dict(os.environ)
     try:
+        os.environ.pop("BUILDKITE_POSTGRES_IMAGE", None)
+        os.environ.pop("BUILDKITE_KAFKA_IMAGE", None)
         os.environ.update(
             {
                 "CI_IMAGE_PREFIX": "mirror.example/hub",
@@ -421,6 +423,23 @@ def test_buildkite_render_all_features() -> None:
             "mirror.example/hub/cimg/postgres:17.0",
             "mirror.example/hub/apache/kafka:4.1.1",
         ]
+        # Service image_env overrides CI_IMAGE_PREFIX per service
+        os.environ["BUILDKITE_POSTGRES_IMAGE"] = "reg.example/postgres:17"
+        try:
+            ovr_step = render._bk_job_step(
+                "skipruntime",
+                spec["JOBS"]["skipruntime"],
+                spec,
+                False,
+                "mirror.example/hub",
+            )
+            ovr_sidecars = ovr_step["plugins"][0]["kubernetes"]["sidecars"]
+            assert [c["image"] for c in ovr_sidecars] == [
+                "reg.example/postgres:17",
+                "mirror.example/hub/apache/kafka:4.1.1",
+            ]
+        finally:
+            os.environ.pop("BUILDKITE_POSTGRES_IMAGE", None)
         assert by_key["skipruntime"]["env"]["PGPASSWORD"] == "secret"
         # JUnit env wired to repo-relative test-results/
         assert (
