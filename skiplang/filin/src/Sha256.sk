@@ -76,22 +76,37 @@ private fun rotr32(x: Int, n: Int): Int {
   u.ushr(n).or(u.shl(32 - n)).and(0xFFFFFFFF)
 }
 
-// Compute 32-byte SHA-256 digest of `data[start .. end)`.
+// Compute 32-byte SHA-256 digest of `data[start .. end)` in streaming fashion
+// (zero full-buffer padding copy).
 fun sha256Slice(
   data: readonly Array<UInt8>,
   start: Int,
   end: Int,
 ): Array<UInt8> {
+  invariant(
+    start >= 0 && start <= end && end <= data.size(),
+    `sha256Slice: invalid slice [${start}..${end}) for size ${data.size()}`,
+  );
   msgLen = end - start;
   bitLen = msgLen * 8;
-  // Pad: msg + 0x80 + zero bytes + 8-byte big-endian bit length -> multiple of 64 B.
-  padZeroLen = (55 - (msgLen % 64) + 64) % 64;
-  totalLen = msgLen + 1 + padZeroLen + 8;
-  padded = Array::mfill(totalLen, UInt8::truncate(0));
-  for (i in Range(0, msgLen)) padded![i] = data[start + i];
-  padded![msgLen] = UInt8::truncate(0x80);
+  fullBlocks = msgLen / 64;
+  rem = msgLen - fullBlocks * 64;
+
+  // Build only the final 1 or 2 padded blocks (64 or 128 bytes).
+  tailBlocks = if (rem + 9 <= 64) 1 else 2;
+  tailLen = tailBlocks * 64;
+  tail = Array::mfill(tailLen, UInt8::truncate(0));
+  remBase = start + fullBlocks * 64;
+  for (i in Range(0, rem)) {
+    Unsafe.array_set(tail, i, Unsafe.array_get(data, remBase + i))
+  };
+  Unsafe.array_set(tail, rem, UInt8::truncate(0x80));
   for (bi in Range(0, 8)) {
-    padded![totalLen - 1 - bi] = UInt8::truncate(bitLen.ushr(bi * 8).and(0xFF))
+    Unsafe.array_set(
+      tail,
+      tailLen - 1 - bi,
+      UInt8::truncate(bitLen.ushr(bi * 8).and(0xFF)),
+    )
   };
 
   h0 = 0x6A09E667;
@@ -104,24 +119,40 @@ fun sha256Slice(
   h7 = 0x5BE0CD19;
 
   w = Array::mfill(64, 0);
-  nBlocks = totalLen / 64;
+  kArr = kSha256K;
+  nBlocks = fullBlocks + tailBlocks;
   for (blk in Range(0, nBlocks)) {
-    base = blk * 64;
+    (src, base) = if (blk < fullBlocks) {
+      (data, start + blk * 64)
+    } else {
+      (tail, (blk - fullBlocks) * 64)
+    };
     for (i in Range(0, 16)) {
       o = base + i * 4;
-      w![i] = padded[o]
-        .toInt()
-        .shl(24)
-        .or(padded[o + 1].toInt().shl(16))
-        .or(padded[o + 2].toInt().shl(8))
-        .or(padded[o + 3].toInt())
+      Unsafe.array_set(
+        w,
+        i,
+        Unsafe.array_get(src, o)
+          .toInt()
+          .shl(24)
+          .or(Unsafe.array_get(src, o + 1).toInt().shl(16))
+          .or(Unsafe.array_get(src, o + 2).toInt().shl(8))
+          .or(Unsafe.array_get(src, o + 3).toInt()),
+      )
     };
     for (i in Range(16, 64)) {
-      w15 = w[i - 15];
-      w2 = w[i - 2];
+      w15 = Unsafe.array_get(w, i - 15);
+      w2 = Unsafe.array_get(w, i - 2);
       s0 = rotr32(w15, 7).xor(rotr32(w15, 18)).xor(w15.ushr(3));
       s1 = rotr32(w2, 17).xor(rotr32(w2, 19)).xor(w2.ushr(10));
-      w![i] = (w[i - 16] + s0 + w[i - 7] + s1).and(0xFFFFFFFF)
+      Unsafe.array_set(
+        w,
+        i,
+        (Unsafe.array_get(w, i - 16) +
+          s0 +
+          Unsafe.array_get(w, i - 7) +
+          s1).and(0xFFFFFFFF),
+      )
     };
 
     a = h0;
@@ -136,7 +167,11 @@ fun sha256Slice(
     for (i in Range(0, 64)) {
       s1 = rotr32(e, 6).xor(rotr32(e, 11)).xor(rotr32(e, 25));
       ch = e.and(f).xor(e.xor(0xFFFFFFFF).and(g));
-      t1 = (hh + s1 + ch + kSha256K[i] + w[i]).and(0xFFFFFFFF);
+      t1 = (hh +
+        s1 +
+        ch +
+        Unsafe.array_get(kArr, i) +
+        Unsafe.array_get(w, i)).and(0xFFFFFFFF);
       s0 = rotr32(a, 2).xor(rotr32(a, 13)).xor(rotr32(a, 22));
       maj = a.and(b).xor(a.and(c)).xor(b.and(c));
       t2 = (s0 + maj).and(0xFFFFFFFF);
