@@ -408,14 +408,14 @@ def test_buildkite_render_all_features() -> None:
         # Mirror prefix applied to images & sidecars & CURL_IMAGE
         assert (
             by_key["compiler"]["image"]
-            == "curlimages/curl:8.11.1"
+            == "mirror.example/hub/skiplabs/ci:latest"
         )
         assert (
             by_key["skdb"]["image"] == "mirror.example/hub/skiplabs/ci:latest"
         )
         assert (
             by_key["check-examples"]["env"]["CURL_IMAGE"]
-            == "mirror.example/hub/skiplabs/ci:latest"
+            == "curlimages/curl:8.11.1"
         )
         # Sidecars inherit mirror prefix & PG env forwarded to main step
         sidecars = by_key["skipruntime"]["plugins"][0]["kubernetes"]["sidecars"]
@@ -1229,6 +1229,34 @@ def test_package_mode_shards_circleci_and_buildkite() -> None:
     assert "(%n/%t)" not in bk_unsharded["label"]
 
 
+def test_buildkite_warden_checkout() -> None:
+    spec = render.load_spec(SPEC_PATH)
+    old = os.environ.get("BUILDKITE_WARDEN_REPO")
+    os.environ["BUILDKITE_WARDEN_REPO"] = "acme/widget"
+    try:
+        steps = [
+            render._bk_job_step(
+                "fast-checks", spec["JOBS"]["fast-checks"], spec, False, ""
+            ),
+            render._bk_all_checks_step(["fast-checks"], "ok", spec, ""),
+        ]
+        render._bk_apply_warden_checkout(steps, "all-checks")
+        fc, ac = steps
+        assert fc["env"]["BUILDKITE_SKIP_CHECKOUT"] == "true"
+        assert "X_PRIVATE_ACCESS_STAGING" in fc["secrets"]
+        assert "/opt/ci-tools/bin/warden-cli github" in fc["command"]
+        assert "--repository widget" in fc["command"]
+        assert "https://github.com/acme/widget.git" in fc["command"]
+        assert ac["env"]["BUILDKITE_SKIP_CHECKOUT"] == "true"
+        assert "secrets" not in ac
+        assert "warden-cli" not in ac["command"]
+    finally:
+        if old is None:
+            os.environ.pop("BUILDKITE_WARDEN_REPO", None)
+        else:
+            os.environ["BUILDKITE_WARDEN_REPO"] = old
+
+
 def main() -> int:
     tests = [
         test_render_is_repo_agnostic,
@@ -1247,6 +1275,7 @@ def main() -> int:
         test_parse_selection_and_list_images_edge_cases,
         test_docker_publish_arches_run_in_parallel,
         test_buildkite_pre_submodule_cmd,
+        test_buildkite_warden_checkout,
     ]
     for fn in tests:
         fn()
