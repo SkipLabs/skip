@@ -44,6 +44,7 @@ import {
   InputDefinition,
   AbstractEagerCollection,
   AbstractLazyCollection,
+  type GCConfig,
   type SharedCollections,
 } from "./api.js";
 import { eagerCollectionBrand, lazyCollectionBrand } from "./brands.js";
@@ -744,6 +745,16 @@ export interface ServiceInstance {
   closeResourceInstance(resourceInstanceId: string): void;
 
   /**
+   * Returns the size in bytes of Skip's persistent memory.
+   *
+   * This measures the memory used by Skip's internal allocator.
+   * Useful for detecting memory leaks in the runtime.
+   *
+   * @returns The persistent memory size in bytes.
+   */
+  getSkipPersistentSize(): number;
+
+  /**
    * Initiate reactive subscription on a resource instance.
    *
    * @remarks `K` and `V` are caller-asserted and not validated at runtime.
@@ -909,6 +920,10 @@ export class ServiceInstanceImpl implements ServiceInstance {
     if (errorHdl) throw this.#refs.handles.deleteHandle(errorHdl);
   }
 
+  getSkipPersistentSize(): number {
+    return Number(this.#refs.binding.SkipRuntime_getSkipPersistentSize());
+  }
+
   subscribe<K extends Json, V extends Json>(
     resourceInstanceId: string,
     notifier: {
@@ -1055,6 +1070,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
 
   close(): Promise<unknown> {
     this.#refs.setFork(this.forkName);
+    this.#refs.deleteGCConfigProvider(this.forkName);
     const result = this.#refs.runWithGC(() => {
       return this.#refs.binding.SkipRuntime_closeService();
     });
@@ -1079,14 +1095,17 @@ export class ServiceInstanceImpl implements ServiceInstance {
       throw new SkipError("Reload cannot be called in transaction.");
     }
     const definition = this.#definition.derive(eraseService(service));
+    const provider = service.gcConfig ? service.gcConfig.bind(service) : null;
     this.#refs.setFork(this.forkName);
     const uuid = crypto.randomUUID();
     const fork = this.fork(uuid);
+    this.#refs.setGCConfigProvider(uuid, provider);
     let merged = false;
     try {
       const streamsToClose = await fork._reload(definition, changes);
       fork.merge(streamsToClose);
       merged = true;
+      this.#refs.setGCConfigProvider(this.forkName, provider);
       this.closeResourceStreams(streamsToClose);
       this.#definition = definition;
     } catch (ex: unknown) {
@@ -1098,6 +1117,8 @@ export class ServiceInstanceImpl implements ServiceInstance {
         }
       }
       throw ex;
+    } finally {
+      this.#refs.deleteGCConfigProvider(uuid);
     }
   }
 
@@ -1131,6 +1152,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
     if (this.forkName) throw new Error(`Unable to fork ${this.forkName}.`);
     this.#refs.setFork(this.forkName);
     this.#refs.fork(name);
+    this.#refs.forkGCConfigProvider(this.forkName, name);
     return new ServiceInstanceImpl(this.#refs, name, this.#definition);
   }
 
@@ -1138,12 +1160,17 @@ export class ServiceInstanceImpl implements ServiceInstance {
     if (!this.forkName) throw new Error("Unable to merge fork on main.");
     this.#refs.setFork(this.forkName);
     this.#refs.merge(ignore);
+    this.#refs.deleteGCConfigProvider(this.forkName);
   }
 
   private abortFork(): void {
     if (!this.forkName) throw new Error("Unable to abord fork on main.");
     this.#refs.setFork(this.forkName);
-    this.#refs.abortFork();
+    try {
+      this.#refs.abortFork();
+    } finally {
+      this.#refs.deleteGCConfigProvider(this.forkName);
+    }
   }
 
   private closeResourceStreams(streams: string[]): void {
@@ -1256,6 +1283,7 @@ export class ToBinding {
   #initializing: boolean;
   readonly handles: Handles;
   changes: Nullable<Handle<ChangeManager>>;
+  readonly #gcConfigProviders: Map<string, () => GCConfig>;
 
   constructor(
     public binding: FromBinding,
@@ -1268,6 +1296,7 @@ export class ToBinding {
     this.#forkName = null;
     this.changes = null;
     this.#initializing = false;
+    this.#gcConfigProviders = new Map();
   }
 
   register<T>(v: T): Handle<T> {
@@ -1300,6 +1329,55 @@ export class ToBinding {
 
   SkipRuntime_getChangeManager(): number {
     return this.changes ?? 0;
+  }
+
+  setGCConfigProvider(
+    forkName: Nullable<string>,
+    provider: Nullable<() => GCConfig>,
+  ): void {
+    const key = forkName ?? "";
+    if (provider) {
+      this.#gcConfigProviders.set(key, provider);
+    } else {
+      this.#gcConfigProviders.delete(key);
+    }
+  }
+
+  deleteGCConfigProvider(forkName: Nullable<string>): void {
+    this.#gcConfigProviders.delete(forkName ?? "");
+  }
+
+  forkGCConfigProvider(fromFork: Nullable<string>, toFork: string): void {
+    const provider = this.#gcConfigProviders.get(fromFork ?? "");
+    if (provider) {
+      this.#gcConfigProviders.set(toFork, provider);
+    } else {
+      this.#gcConfigProviders.delete(toFork);
+    }
+  }
+
+  SkipRuntime_callGCConfigProvider(): Pointer<Internal.CJSON> {
+    const skjson = this.getJsonConverter();
+    const provider = this.#gcConfigProviders.get(this.#forkName ?? "");
+    if (!provider) {
+      return skjson.exportJSON({});
+    }
+    const config: unknown = provider();
+    if (
+      typeof config !== "object" ||
+      config === null ||
+      Array.isArray(config)
+    ) {
+      throw new TypeError("gcConfig() must return a plain object");
+    }
+    const record = config as Record<string, unknown>;
+    for (const key of ["ttlMillis", "maxGarbageSize"]) {
+      const value = record[key];
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        throw new RangeError(`GCConfig: '${key}' must be a finite number`);
+      }
+    }
+    return skjson.exportJSON(config as JsonObject);
   }
 
   setFork(name: Nullable<string>): void {
@@ -1668,6 +1746,8 @@ export class ToBinding {
     const uuid = crypto.randomUUID();
     this.fork(uuid);
     const definition = new ServiceDefinition(service);
+    const provider = service.gcConfig ? service.gcConfig.bind(service) : null;
+    this.setGCConfigProvider(uuid, provider);
     const skservicehHdl = this.handles.register(definition);
     try {
       this.#initializing = true;
@@ -1678,6 +1758,7 @@ export class ToBinding {
       });
       this.setFork(uuid);
       this.merge();
+      this.setGCConfigProvider(null, provider);
       return new ServiceInstanceImpl(this, null, definition);
     } catch (ex: unknown) {
       this.setFork(uuid);
@@ -1689,6 +1770,7 @@ export class ToBinding {
       this.handles.deleteHandle(skservicehHdl);
       throw ex;
     } finally {
+      this.deleteGCConfigProvider(uuid);
       this.#initializing = false;
     }
   }
