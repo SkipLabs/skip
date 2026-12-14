@@ -154,6 +154,7 @@ CACHES = {
 SERVICES = {
     "postgres": {
         "image": "cimg/postgres:17.0",
+        "image_env": "BUILDKITE_POSTGRES_IMAGE",
         "env": {
             "PGHOST": "localhost",
             "PGDATABASE": "postgres",
@@ -171,6 +172,7 @@ SERVICES = {
     },
     "kafka": {
         "image": "apache/kafka:4.1.1",
+        "image_env": "BUILDKITE_KAFKA_IMAGE",
         "command": (
             'sh -c "((sleep 15 && /opt/kafka/bin/kafka-topics.sh '
             "--bootstrap-server 127.0.0.1:9092 --create --topic "
