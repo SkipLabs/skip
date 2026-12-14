@@ -145,8 +145,8 @@ static void check_kind(int array) {
   check_stack(&stack, object, length, 1);
   free(last_allocation);
   // A child outside the copied pages' range is older data: not pushed.
-  copy =
-      SKIP_copy_obj_internal(&stack, NULL, object, NULL, NULL, 0x1000, 32 * 16);
+  copy = SKIP_copy_obj_internal(&stack, NULL, object, NULL, NULL, 0x1000,
+                                32 * 16, 0);
   assert(!memcmp(copy, object, length * WORDS * sizeof(void*)));
   assert(stack.head == 2);
   assert(stack.values[0].value == (void**)object);
