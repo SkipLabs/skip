@@ -649,7 +649,20 @@ def render_circleci(
 # ---------------------------------------------------------------------------
 
 
-def _bk_image(image: str, prefix: str) -> str:
+def _bk_image(
+    image: str, prefix: str, spec: dict[str, Any] | None = None
+) -> str:
+    img_tag = os.environ.get("CI_IMAGE_TAG", "").strip()
+    org_prefix = (
+        spec.get("PIPELINE", {}).get("image_org_prefix", "") if spec else ""
+    )
+    if (
+        img_tag
+        and org_prefix
+        and image.startswith(org_prefix)
+        and image.endswith(":latest")
+    ):
+        image = f"{image[:-len(':latest')]}:{img_tag}"
     if prefix:
         return f"{prefix.rstrip('/')}/{image}"
     return image
@@ -691,11 +704,14 @@ def _bk_docker_queue(tier: str) -> str:
 
 
 def _bk_build_sidecar_container(
-    sc_name: str, sc: dict[str, Any], image_prefix: str
+    sc_name: str,
+    sc: dict[str, Any],
+    spec: dict[str, Any],
+    image_prefix: str,
 ) -> dict[str, Any]:
     img_env = sc.get("image_env")
     img = (os.environ.get(img_env, "") if img_env else "") or _bk_image(
-        sc["image"], image_prefix
+        sc["image"], image_prefix, spec
     )
     container: dict[str, Any] = {
         "name": sc.get("name", sc_name),
@@ -749,7 +765,7 @@ def _bk_sidecars(
         env_map.update(svc.get("buildkite_extra_env", {}))
         img_env = svc.get("image_env")
         svc_img = (os.environ.get(img_env, "") if img_env else "") or _bk_image(
-            svc["image"], image_prefix
+            svc["image"], image_prefix, spec
         )
         container: dict[str, Any] = {
             "name": svc_name,
@@ -766,7 +782,7 @@ def _bk_sidecars(
     for sc_name in bk_sidecar_names:
         sc = bk_sidecars[sc_name]
         containers.append(
-            _bk_build_sidecar_container(sc_name, sc, image_prefix)
+            _bk_build_sidecar_container(sc_name, sc, spec, image_prefix)
         )
         for k, v in sc.get("env", {}).items():
             forwarded_env[k] = str(v)
@@ -836,7 +852,7 @@ def _bk_named_pipeline_steps(
                 size_cfg.get("buildkite_rc_env"),
                 size_cfg.get("buildkite_queue_env"),
             )
-            step["image"] = _bk_image(raw["image"], image_prefix)
+            step["image"] = _bk_image(raw["image"], image_prefix, spec)
         if raw.get("secrets"):
             step["secrets"] = list(raw["secrets"])
         if plugins:
@@ -873,7 +889,7 @@ def _bk_all_checks_step(
     if depends_on:
         step["depends_on"] = list(depends_on)
     step["agents"] = _bk_k8s_agents(rc_env)
-    step["image"] = _bk_image(default_img, image_prefix)
+    step["image"] = _bk_image(default_img, image_prefix, spec)
     step["command"] = f"echo {shlex.quote(message)}"
     return step
 
@@ -917,7 +933,7 @@ def _bk_job_step(
 
     env_map: dict[str, str] = {k: str(v) for k, v in job.get("env", {}).items()}
     for env_key, img_ref in job.get("buildkite_image_env", {}).items():
-        env_map[env_key] = _bk_image(img_ref, image_prefix)
+        env_map[env_key] = _bk_image(img_ref, image_prefix, spec)
 
     plugins: list[dict[str, Any]] | None = None
     if job.get("services") or job.get("buildkite_sidecars"):
@@ -942,7 +958,7 @@ def _bk_job_step(
             size_cfg.get("buildkite_rc_env"),
             size_cfg.get("buildkite_queue_env"),
         )
-        step["image"] = _bk_image(job["image"], image_prefix)
+        step["image"] = _bk_image(job["image"], image_prefix, spec)
 
     if job.get("secrets"):
         step["secrets"] = list(job["secrets"])
@@ -996,7 +1012,7 @@ def _bk_job_step(
     ]
 
     if job.get("docker_run_in_image"):
-        run_img = _bk_image(job["image"], image_prefix)
+        run_img = _bk_image(job["image"], image_prefix, spec)
         env_flags = " ".join(
             f"-e {shlex.quote(f'{k}={v}')}" for k, v in env_map.items()
         )
@@ -1079,7 +1095,7 @@ def _bk_pkg_step(
     if env_map:
         step["env"] = env_map
     step["agents"] = _bk_k8s_agents(sizes[size].get("buildkite_rc_env"))
-    step["image"] = _bk_image(tpl["image"], image_prefix)
+    step["image"] = _bk_image(tpl["image"], image_prefix, spec)
     step["retry"] = _bk_retry()
 
     if tpl.get("test_results"):
