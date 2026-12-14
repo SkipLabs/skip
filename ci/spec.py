@@ -550,12 +550,12 @@ JOBS = {
     },
     "check-examples": {
         "label": ":whale: check-examples",
-        "image": "cimg/base:2025.01",
+        "image": "skiplabs/skip:latest",
         "size": "large",
         "submodules": True,
         "remote_docker": True,
         "buildkite_sidecars": ["dockerd"],
-        "buildkite_image_env": {"CURL_IMAGE": "cimg/base:2025.01"},
+        "buildkite_image_env": {"CURL_IMAGE": "skiplabs/skip:latest"},
         "timeout_minutes": 30,
         "steps": [
             {

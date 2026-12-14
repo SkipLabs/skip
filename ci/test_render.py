@@ -415,7 +415,7 @@ def test_buildkite_render_all_features() -> None:
         )
         assert (
             by_key["check-examples"]["env"]["CURL_IMAGE"]
-            == "mirror.example/hub/cimg/base:2025.01"
+            == "mirror.example/hub/skiplabs/skip:latest"
         )
         # Sidecars inherit mirror prefix & PG env forwarded to main step
         sidecars = by_key["skipruntime"]["plugins"][0]["kubernetes"]["sidecars"]
