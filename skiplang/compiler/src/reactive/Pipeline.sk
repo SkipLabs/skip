@@ -1,17 +1,16 @@
 /**
  * Wires the phases of the reactive incremental backend and runs them.
  *
- * Selected by default (`--incremental-backend`, disable with
- * `--no-incremental-backend`). Runs in the global SKStore context, as the
- * sequential pipeline: with --init/--data the context is persisted, and the
- * next invocation only recomputes what changed.
+ * Runs in the global SKStore context: with --init/--data the context is
+ * persisted, and the next invocation only recomputes what changed. With
+ * --one-shot, runs in a disposable one-shot Context without state.db.
  *
  * The graph is registered once, when the context does not have it yet
- * (getOrCreateGraph, as getOrInitializeBackend): registering it again would
- * create new mapper closures, which SKStore compares with the stored ones
- * before reusing each directory. Later invocations only build handles from
- * the directory names (Outputs::named) and write the inputs. The last
- * arrow of the graph verifies the functions and links the objects.
+ * (`getOrCreateGraph`): registering it again would create new mapper
+ * closures, which SKStore compares with the stored ones before reusing each
+ * directory. Later invocations only build handles from the directory names
+ * (`Outputs::named`) and write the inputs. The last arrow of the graph
+ * verifies the functions and links the objects.
  */
 
 module ReactivePipeline;
@@ -656,12 +655,12 @@ fun ensureBackend(
 fun checkSupported(config: Config.Config): void {
   if (config.asan) {
     throw SkipError.CompileFailureException{
-      message => "--asan is not supported by the reactive backend; pass --no-incremental-backend.\n",
+      message => "--asan is not supported.\n",
     }
   };
   if (config.sampleRate != 0) {
     throw SkipError.CompileFailureException{
-      message => "--sample-rate is not supported by the reactive backend; pass --no-incremental-backend.\n",
+      message => "--sample-rate is not supported.\n",
     }
   }
 }

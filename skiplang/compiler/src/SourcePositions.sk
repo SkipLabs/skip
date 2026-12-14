@@ -386,14 +386,7 @@ class Table{files: Map<FileCache.InputSource, Map<Symbol, Position>> = Map[]} {
   }
 
   fun format(pos: Pos): String {
-    location = pos.file.toString() + this.resolve(pos).toString();
-    pos match {
-    | InlinedPos{origFun, inlinedAt} ->
-      `${location} fun=${origFun.name}, FID#${
-        origFun.id
-      } (inlined at ${this.format(inlinedAt)})`
-    | _ -> location
-    }
+    pos.file.toString() + this.resolve(pos).toString()
   }
 }
 

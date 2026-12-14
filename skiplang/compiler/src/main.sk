@@ -42,16 +42,11 @@ fun main(): void {
         .default(true)
         .negatable()
         .about(
-          "Enable thread-local hybrid generational GC in the reactive backend (default: true; use --no-gc to fall back to obstack).",
+          "Enable thread-local hybrid generational GC (default: true; use --no-gc to fall back to obstack).",
         ),
     )
-    .arg(
-      Cli.Arg::bool("local-gc").about(
-        "Alias for --gc (requires the reactive incremental backend).",
-      ),
-    )
+    .arg(Cli.Arg::bool("local-gc").about("Alias for --gc."))
     .arg(Cli.Arg::string("sample-rate").default("0"))
-    .arg(Cli.Arg::bool("use-specialized-names"))
     .arg(
       Cli.Arg::bool("version")
         .long("version")
@@ -113,22 +108,6 @@ fun main(): void {
       Cli.Arg::bool("one-shot").about(
         "Compile without a persistent backend, reclaiming completed phases.",
       ),
-    )
-    .arg(
-      Cli.Arg::bool("split-support-module").about(
-        "Emit native vtables in a separate LLVM module.",
-      ),
-    )
-    .arg(
-      Cli.Arg::string("codegen-units").about(
-        "Split native sequential/one-shot LLVM IR into N parallel codegen modules (1..256, default: 1).",
-      ),
-    )
-    .arg(
-      Cli.Arg::bool("incremental-backend")
-        .default(true)
-        .negatable()
-        .about("Use the reactive incremental backend (default: true)."),
     )
     .arg(
       Cli.Arg::bool("link")
@@ -210,44 +189,26 @@ fun main(): void {
       ),
     )
     .arg(Cli.Arg::string("files").positional().repeatable());
-  // When several backend flags appear (e.g. a build driver passes
-  // --incremental-backend and the user passes --skcopt=--no-incremental-backend,
-  // or vice versa), keep the last one.
+  // When several GC flags appear (e.g. a build driver passes --gc and the user
+  // passes --skcopt=--no-gc, or vice versa), keep the last one.
   rawArgv = Environ.args().drop(1).collect(Array);
-  lastBackendArg: ?String = None();
   lastGCArg: ?String = None();
-  lastCodegenUnitsArg: ?String = None();
   argvVec = mutable Vector<String>[];
   trailingVec = mutable Vector<String>[];
   afterDoubleDash = false;
-  argIdx = 0;
-  while (argIdx < rawArgv.size()) {
-    arg = rawArgv[argIdx];
+  for (arg in rawArgv) {
     if (afterDoubleDash) {
       trailingVec.push(arg)
     } else if (arg == "--") {
       !afterDoubleDash = true;
       trailingVec.push(arg)
-    } else if (
-      arg == "--incremental-backend" ||
-      arg == "--no-incremental-backend"
-    ) {
-      !lastBackendArg = Some(arg)
     } else if (arg == "--gc" || arg == "--no-gc") {
       !lastGCArg = Some(arg)
-    } else if (arg == "--codegen-units" && argIdx + 1 < rawArgv.size()) {
-      !lastCodegenUnitsArg = Some("--codegen-units=" + rawArgv[argIdx + 1]);
-      !argIdx = argIdx + 1
-    } else if (arg.startsWith("--codegen-units=")) {
-      !lastCodegenUnitsArg = Some(arg)
     } else {
       argvVec.push(arg)
-    };
-    !argIdx = argIdx + 1
+    }
   };
-  lastBackendArg.each(a -> argvVec.push(a));
   lastGCArg.each(a -> argvVec.push(a));
-  lastCodegenUnitsArg.each(a -> argvVec.push(a));
   trailingVec.each(a -> argvVec.push(a));
   argv = argvVec.toArray();
   results = Cli.parseArgsFrom(cmd, argv);
@@ -285,15 +246,6 @@ fun main(): void {
     print_error("--local-gc cannot be combined with --no-gc\n");
     skipExit(2)
   };
-  if (
-    (results.getBool("local-gc") || lastGCArg == Some("--gc")) &&
-    !results.getBool("incremental-backend")
-  ) {
-    print_error(
-      "--gc / --local-gc requires the reactive backend and cannot be combined with --no-incremental-backend\n",
-    );
-    skipExit(2)
-  };
   cacheMetadata =
     Environ.varOpt("SKC_ARCHIVE_METADATA_CACHE").isSome() &&
     (isInit || isData);
@@ -322,51 +274,13 @@ fun main(): void {
 
   batchManifest = results.maybeGetString("batch");
 
-  if (oneShot && !config.incrementalBackend) {
-    ReleaseBuild.run(config, debugSKStore);
-    return void
-  };
-
   if (isInit && !cacheMetadata) {
     _ = SKStore.gContextInit(SKStore.Context::create{});
   };
   // After the context initialization: --init starts from an empty context,
   // --data reopens the persisted one.
-  if (config.incrementalBackend) {
-    batchManifest match {
-    | Some(manifest) ->
-      ReactivePipeline.runBatch(config, debugSKStore, manifest)
-    | None() ->
-      ReactivePipeline.run(config, debugSKStore){compactState => isData}
-    };
-    return void
-  };
-  if (batchManifest.isNone()) {
-    runCompilerPipeline(config, debugSKStore){compactState => isData}
-  } else {
-    SKStore.runWithGc(
-      SKStore.Context::create{},
-      _context ~> {
-        SKStore.CStop(
-          Some((context, _, _) ~> {
-            // Tracing is an invocation option, even when the saved context has
-            // debugging enabled and all compiler collections remain cached.
-            context.!debugMode = debugSKStore;
-            context.!newDirs = SortedSet[];
-            try {
-              batchManifest match {
-              | Some(manifest) -> compile_batch(config, context, manifest)
-              | None() -> compile(config, context, config.input_files)
-              }
-            } catch {
-            | exn ->
-              print_error(exn.getMessage());
-              skipExit(2)
-            }
-          }),
-        )
-      },
-      Some(SKStore.Synchronizer(SKStore.import, SKStore.export, _ ~> void)),
-    )
+  batchManifest match {
+  | Some(manifest) -> ReactivePipeline.runBatch(config, debugSKStore, manifest)
+  | None() -> ReactivePipeline.run(config, debugSKStore){compactState => isData}
   }
 }
