@@ -4327,15 +4327,16 @@ mutable class FunEmitter(
         "%e" + i
       };
       // Constants outlive the obstack of their initialization. Key each
-      // persistent constant by a stable 128-bit hash of its name + slot so
-      // upgraded or concurrent binaries never collide on positional pconsts
-      // indices.
+      // persistent constant by a stable 128-bit hash of its name + slot (for
+      // cross-binary hot reload) and record the global slot address so a
+      // deferred `Runtime.openPersistentHeap` call can rebind it to the
+      // persistent mapping without re-running initializers.
       if (L.scalarOf(this.f.returnType[i]) is IR.SGCPointer _) {
         constKey = name + "#" + i.toString();
         constHashLo = T.fnv(constKey);
         constHashHi = T.fnv2(constKey);
         text.push(
-          `  %i${i} = call ptr @SKIP_intern_named_const(ptr ${value}, i64 ${constHashLo}, i64 ${constHashHi})`,
+          `  %i${i} = call ptr @SKIP_intern_named_const_slot(ptr ${value}, ptr ${g}, i64 ${constHashLo}, i64 ${constHashHi})`,
         );
         !value = "%i" + i
       };
