@@ -718,6 +718,9 @@ def _bk_build_sidecar_container(
         "image": img,
     }
     args = list(sc.get("args", []))
+    env_items: list[dict[str, Any]] = [
+        dict(e) for e in sc.get("container_env", [])
+    ]
     mounts: list[dict[str, Any]] = [dict(m) for m in sc.get("volumeMounts", [])]
 
     ws_env = sc.get("workspace_volume_env")
@@ -726,6 +729,7 @@ def _bk_build_sidecar_container(
         for wm in sc.get("workspace_mounts", []):
             mount = {"name": ws_vol, **wm}
             mounts.append(mount)
+        env_items.extend(dict(e) for e in sc.get("workspace_env", []))
 
     cfg_env = sc.get("config_volume_env")
     cfg_vol = os.environ.get(cfg_env, "") if cfg_env else ""
@@ -741,6 +745,8 @@ def _bk_build_sidecar_container(
 
     if args:
         container["args"] = args
+    if env_items:
+        container["env"] = env_items
     for field in ("securityContext", "resources", "startupProbe"):
         if field in sc:
             container[field] = sc[field]
