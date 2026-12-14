@@ -309,6 +309,7 @@ def test_buildkite_render_all_features() -> None:
     spec = render.load_spec(SPEC_PATH)
     env_backup = dict(os.environ)
     try:
+        os.environ.pop("CI_IMAGE_TAG", None)
         os.environ.pop("BUILDKITE_POSTGRES_IMAGE", None)
         os.environ.pop("BUILDKITE_KAFKA_IMAGE", None)
         os.environ.update(
@@ -440,6 +441,46 @@ def test_buildkite_render_all_features() -> None:
             ]
         finally:
             os.environ.pop("BUILDKITE_POSTGRES_IMAGE", None)
+        # CI_IMAGE_TAG rewrites org-prefixed :latest images only
+        os.environ["CI_IMAGE_TAG"] = "20261214-abcdef012345"
+        try:
+            tag_step = render._bk_job_step(
+                "skipruntime",
+                spec["JOBS"]["skipruntime"],
+                spec,
+                False,
+                "mirror.example/hub",
+            )
+            assert (
+                tag_step["image"]
+                == "mirror.example/hub/skiplabs/skip:20261214-abcdef012345"
+            )
+            tag_sc = tag_step["plugins"][0]["kubernetes"]["sidecars"]
+            assert [c["image"] for c in tag_sc] == [
+                "mirror.example/hub/cimg/postgres:17.0",
+                "mirror.example/hub/apache/kafka:4.1.1",
+            ]
+            tag_pkg = render._bk_pkg_step(
+                "skiplang/cli",
+                "cli",
+                "build",
+                spec,
+                False,
+                "mirror.example/hub",
+            )
+            assert (
+                tag_pkg["image"]
+                == "mirror.example/hub/skiplabs/skiplang:20261214-abcdef012345"
+            )
+            tag_ac = render._bk_all_checks_step(
+                [], "ok", spec, "mirror.example/hub"
+            )
+            assert (
+                tag_ac["image"]
+                == "mirror.example/hub/skiplabs/skip:20261214-abcdef012345"
+            )
+        finally:
+            os.environ.pop("CI_IMAGE_TAG", None)
         assert by_key["skipruntime"]["env"]["PGPASSWORD"] == "secret"
         # JUnit env wired to repo-relative test-results/
         assert (
