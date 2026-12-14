@@ -222,13 +222,12 @@ interface Exported {
   SKIP_skstore_init: (size: int) => void;
   SKIP_initializeSkip: () => void;
   SKIP_skstore_end_of_init: () => void;
-  SKIP_callWithException: <Ret>(
-    fnc: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-    exc: int,
-  ) => ptr<Internal.T<Ret>>;
   SKIP_throwExternalException?: (exc: int) => void;
   SKIP_clearExn?: () => void;
   SKIP_getExceptionMessage: (
+    skExc: ptr<Internal.Exception>,
+  ) => ptr<Internal.String>;
+  SKIP_formatExceptionChain?: (
     skExc: ptr<Internal.Exception>,
   ) => ptr<Internal.String>;
   SKIP_get_persistent_size: () => int;
@@ -272,7 +271,6 @@ export class Utils {
   private stddebug: string[];
   private readonly mainFn?: string;
   private exception?: Error;
-  private stacks: Map<ptr<Internal.Exception>, string>;
   private wasmCallDepth: number = 0;
 
   exit = (code: int) => {
@@ -282,7 +280,6 @@ export class Utils {
   };
 
   constructor(exports: WebAssembly.Exports, env: Environment, mainFn?: string) {
-    this.stacks = new Map();
     this.states = new Map();
     this.args = [];
     this.current_stdin = 0;
@@ -324,7 +321,6 @@ export class Utils {
   private saveMainEnvironment = () => ({
     args: this.args,
     exception: this.exception,
-    stacks: this.stacks,
     current_stdin: this.current_stdin,
     stdin: this.stdin,
     stdout: this.stdout,
@@ -337,7 +333,6 @@ export class Utils {
   ) => {
     this.args = saved.args;
     this.exception = saved.exception;
-    this.stacks = saved.stacks;
     this.current_stdin = saved.current_stdin;
     this.stdin = saved.stdin;
     this.stdout = saved.stdout;
@@ -360,7 +355,6 @@ export class Utils {
   clearMainEnvironment = (new_args: string[] = [], new_stdin: string = "") => {
     this.args = [this.mainFn ?? "main"].concat(new_args);
     this.exception = undefined;
-    this.stacks = new Map();
     this.current_stdin = 0;
     this.stdin = utf8Encode(new_stdin);
     this.stdout = [];
@@ -641,23 +635,6 @@ export class Utils {
       throw exn;
     }
   };
-  callWithException = <Ret>(
-    fnId: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-    exception: Exception | null,
-  ): ptr<Internal.T<Ret>> => {
-    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
-    try {
-      return this.exports.SKIP_callWithException(
-        fnId,
-        exception ? exception.id : 0,
-      );
-    } catch (exn) {
-      if (savedGCFrame !== undefined) {
-        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
-      }
-      throw exn;
-    }
-  };
   getBytesFromBuffer = (dataPtr: ptr<Internal.T<any>>, length: int) => {
     return new Uint8ClampedArray(this.exports.memory.buffer, dataPtr, length);
   };
@@ -676,98 +653,95 @@ export class Utils {
       throw this.unwrapWasmException(exn);
     }
   };
-  etry = <Ret>(
-    f: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-    exn_handler: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-  ): ptr<Internal.T<Ret>> => {
-    const prevException = this.exception;
-    const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
-    let err: Error | null = null;
-    try {
-      return this.call(f);
-    } catch (exn: any) {
-      if (savedGCFrame !== undefined) {
-        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
-      }
-      if (this.exception && this.exception != exn) exn.cause = this.exception;
-      err = exn as Error;
-      this.exception = err;
-      let exception: Exception | null = null;
-      if (!(err instanceof SkError)) {
-        exception = new Exception(err, this.state);
-      }
-      return this.callWithException(exn_handler, exception);
-    } finally {
-      if (this.exception === err) {
-        this.exception = prevException;
-      }
-    }
-  };
-  ethrow = (skExc: ptr<Internal.Exception>, rethrow: boolean) => {
-    this.env.onException();
-    if (rethrow && this.exception) {
-      throw this.exception;
-    } else {
-      const skMessage =
-        skExc != 0 ? this.exports.SKIP_getExceptionMessage(skExc) : null;
-      let message =
-        skMessage != null && skMessage != 0
-          ? this.importString(skMessage)
-          : "SKStore Internal error";
-      const lines = message.split("\n");
-      if (lines[0]!.startsWith("external:")) {
-        // only "".split("") is the empty array
-        const external = lines.shift()!;
-        message = lines.join("\n");
-        const id = parseInt(external.substring(9));
-        if (this.state.exceptions.has(id)) {
-          throw this.state.exceptions.get(id)!.err;
-        } else if (message.trim() == "") {
-          message = "SKStore Internal error";
-        }
-      }
-      const err = new SkError(message);
-      if (skExc != 0) {
-        const savedStack = this.stacks.get(skExc);
-        if (savedStack) {
-          err.stack = savedStack;
-        } else if (err.stack) {
-          this.stacks.set(skExc, err.stack);
-        }
-      }
-      throw err;
-    }
-  };
-
-  replace_exn(oldex: ptr<Internal.Exception>, newex: ptr<Internal.Exception>) {
-    const stack = this.stacks.get(oldex);
-    if (stack) {
-      this.stacks.delete(oldex);
-      this.stacks.set(newex, stack);
-    }
-  }
   deleteException = (exc: int) => {
     this.state.exceptions.delete(exc);
   };
+
+  private static safeGetProp(obj: unknown, key: string): unknown {
+    if (typeof obj !== "object" || obj === null) {
+      return undefined;
+    }
+    try {
+      return (obj as Record<string, unknown>)[key];
+    } catch {
+      return undefined;
+    }
+  }
+
+  private static safeToString(val: unknown): string {
+    try {
+      return String(val);
+    } catch {
+      return "[unstringifiable value]";
+    }
+  }
+
+  private static safeIsError(val: unknown): boolean {
+    try {
+      return val instanceof Error;
+    } catch {
+      return false;
+    }
+  }
+
+  private static formatSingleJsError(err: unknown): string {
+    const msg = Utils.safeGetProp(err, "message");
+    if (typeof msg === "string") {
+      return msg;
+    }
+    return Utils.safeToString(err);
+  }
+
+  private static formatWasmStack(
+    name: string,
+    message: string,
+    wasmStack: string,
+  ): string | null {
+    const lines = wasmStack.split("\n");
+    const firstFrame = lines.findIndex(
+      (line) =>
+        /^\s+at\s/.test(line) ||
+        /^[^@\s]*@(?:\[(?:native|wasm) code\]|.+:(?:\d+(?::\d+)?|0x[0-9a-f]+))\s*$/i.test(
+          line,
+        ),
+    );
+    if (firstFrame < 0) {
+      return null;
+    }
+    return `${name}: ${message}\n${lines.slice(firstFrame).join("\n")}`;
+  }
 
   getExceptionMessage = (exc: int): string => {
     const entry = this.state.exceptions.get(exc);
     if (!entry) {
       return "Unknown";
     }
-    const err: unknown = entry.err;
-    if (err instanceof Error) {
-      return err.message;
+    const parts: string[] = [Utils.formatSingleJsError(entry.err)];
+    const seen = new Set<unknown>([entry.err]);
+    let cur: unknown = entry.err;
+    let depth = 0;
+    while (typeof cur === "object" && cur !== null && depth < 32) {
+      const cause = Utils.safeGetProp(cur, "cause");
+      if (cause === undefined || cause === null) {
+        break;
+      }
+      if (seen.has(cause)) {
+        parts.push("Caused by: ... (cyclic cause)");
+        break;
+      }
+      seen.add(cause);
+      const causeName = Utils.safeIsError(cause)
+        ? Utils.safeGetProp(cause, "name")
+        : undefined;
+      const name =
+        typeof causeName === "string" && causeName.length > 0
+          ? `${causeName}: `
+          : "";
+      parts.push(`Caused by: ${name}${Utils.formatSingleJsError(cause)}`);
+      cur = cause;
+      depth++;
     }
-    if (
-      typeof err === "object" &&
-      err !== null &&
-      "message" in err &&
-      typeof (err as { message: unknown }).message === "string"
-    ) {
-      return (err as { message: string }).message;
-    }
-    return String(err);
+    return parts.join("\n");
   };
 
   getExceptionStack = (exc: int): string => {
@@ -775,26 +749,39 @@ export class Utils {
     if (!entry) {
       return "";
     }
-    const err: unknown = entry.err;
-    if (
-      typeof err === "object" &&
-      err !== null &&
-      "stack" in err &&
-      typeof (err as { stack: unknown }).stack === "string"
-    ) {
-      return (err as { stack: string }).stack;
+    const parts: string[] = [];
+    const seen = new Set<unknown>();
+    let cur: unknown = entry.err;
+    let depth = 0;
+    while (cur !== undefined && cur !== null && depth < 32) {
+      if (seen.has(cur)) {
+        break;
+      }
+      seen.add(cur);
+      const stack = Utils.safeGetProp(cur, "stack");
+      if (typeof stack === "string" && stack.length > 0) {
+        parts.push(depth === 0 ? stack : `Caused by: ${stack}`);
+      }
+      const next = Utils.safeGetProp(cur, "cause");
+      if (next !== undefined && next !== null) {
+        cur = next;
+        depth++;
+      } else {
+        break;
+      }
     }
-    return "";
+    return parts.join("\n");
   };
 
   getErrorObject = (skExc: ptr<Internal.Exception>): Error => {
     if (skExc == 0) {
       return new Error("SKStore Internal error");
     }
+    this.exports.SKIP_gc_pin?.(skExc);
     let message = this.importString(
       this.exports.SKIP_getExceptionMessage(skExc),
     );
-    let errStack = this.stacks.get(skExc);
+    let errStack: string | undefined;
     const lines = message.split("\n");
     if (lines[0]!.startsWith("external:")) {
       // only "".split("") is the empty array
@@ -805,6 +792,20 @@ export class Utils {
         errStack = this.getExceptionStack(id) || undefined;
       } else if (message.trim() == "") {
         message = "SKStore Internal error";
+      }
+    } else if (this.exports.SKIP_formatExceptionChain) {
+      const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+      try {
+        const formatted = this.exports.SKIP_formatExceptionChain(skExc);
+        if (formatted != 0) {
+          message = this.importString(formatted);
+        }
+      } catch {
+        if (savedGCFrame !== undefined) {
+          this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+        }
+        this.exports.SKIP_clearExn?.();
+        // Fall back to the already-extracted base message.
       }
     }
     const error = new Error(message);
@@ -844,6 +845,7 @@ export class Utils {
         if (skExc == 0) {
           return new SkError("SKStore Internal error");
         }
+        this.exports.SKIP_gc_pin?.(skExc);
         const skMessage = this.exports.SKIP_getExceptionMessage(skExc);
         let message =
           skMessage != 0
@@ -859,10 +861,32 @@ export class Utils {
           } else if (message.trim() == "") {
             message = "SKStore Internal error";
           }
+        } else if (this.exports.SKIP_formatExceptionChain) {
+          const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+          try {
+            const formatted = this.exports.SKIP_formatExceptionChain(skExc);
+            if (formatted != 0) {
+              message = this.importString(formatted);
+            }
+          } catch {
+            if (savedGCFrame !== undefined) {
+              this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+            }
+            // Fall back to the already-extracted base message (finally clears exn).
+          }
         }
         const err = new SkError(message);
-        const savedStack = this.stacks.get(skExc);
-        if (savedStack) err.stack = savedStack;
+        const wasmStack = (exn as { stack?: string }).stack;
+        if (typeof wasmStack === "string" && wasmStack.length > 0) {
+          const formattedStack = Utils.formatWasmStack(
+            err.name,
+            message,
+            wasmStack,
+          );
+          if (formattedStack !== null) {
+            err.stack = formattedStack;
+          }
+        }
         return err;
       } finally {
         this.exports.SKIP_clearExn?.();

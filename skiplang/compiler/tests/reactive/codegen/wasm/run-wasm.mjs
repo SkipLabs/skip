@@ -44,6 +44,9 @@ const env = {
   SKIP_external_exception_message() {
     return 0;
   },
+  SKIP_external_exception_stack() {
+    return 0;
+  },
   SKIP_delete_external_pointer() {},
   SKIP_delete_external_exception() {},
 };
