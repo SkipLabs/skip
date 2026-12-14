@@ -1,0 +1,376 @@
+/*****************************************************************************/
+/* PrefixScanDir<K, V, M>: incremental monoid prefix scan & lower-bound search
+ * derived from an EHandle<K, V>.
+ *
+ * Maintains a persistent weight- and monoid-augmented AVL tree (`MonoidTree`)
+ * updated incrementally in O(|delta| log N) whenever the source EHandle changes.
+ *
+ * Invalidation invariants:
+ * - If a key's measure `M` is unchanged (`newM == oldM`), ZERO observers are
+ *   invalidated (exact equality short-circuit).
+ * - `total(ctx)` is invalidated ONLY when `newTotal != oldTotal`.
+ * - `prefixBefore(ctx, q)` is invalidated ONLY by changes at keys `k < q`.
+ * - `prefixThrough(ctx, q)` is invalidated ONLY by changes at keys `k <= q`.
+ * - `rangeAggregate(ctx, lo, hi)` is invalidated ONLY by changes at `lo <= k < hi`.
+ * - `lowerBound(ctx, pred)` hitting `foundKey` is invalidated ONLY by changes
+ *   at keys `k <= foundKey` (edits strictly after `foundKey` are ignored).
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+private const kIntervalDepPurgeLimit: Int = 64;
+private const kIntervalDepPeriodicPrune: Int = 256;
+
+private class KeyIntervalDepKey(
+  lo: BoundPoint<Key>,
+  hi: BoundPoint<Key>,
+) extends Key
+
+// Stores `UnitMonoid` values instead of `V` so the tree never pins stale `V`
+// objects in memory (`PrefixScanDir` only exposes keys and measures, P11.2).
+private class PrefixTreeFile<K: Key, M: frozen>(
+  tree: MonoidTree<K, UnitMonoid, M>,
+) extends File {
+  static fun type(obj: File): this {
+    obj match {
+    | x @ PrefixTreeFile<K, M> _ -> x
+    | _ -> invariant_violation("Expected PrefixTreeFile")
+    }
+  }
+}
+
+private class PrefixDepsFile(
+  deps: IntervalTree<BoundPoint<Key>, Path>,
+  staleCount: Int = 0,
+  updatesSincePrune: Int = 0,
+) extends File
+
+class PrefixScanDir<K: Key, V: File, M: Equality> private {
+  keyType: Key ~> K,
+  fileType: File ~> V,
+  sourceName: DirName,
+  dirName: DirName,
+  treeDirName: DirName,
+  depsDirName: DirName,
+  totalPath: Path,
+  rangeDirName: DirName,
+  monoid: Monoid<M>,
+  measure: (K, Array<V>) ~> M,
+} {
+  // Creates a `PrefixScanDir` measuring single-valued entries `(k, v) ~> M`.
+  static fun create(
+    context: mutable Context,
+    source: EHandle<K, V>,
+    dirName: DirName,
+    monoid: Monoid<M>,
+    measure: (K, V) ~> M,
+  ): PrefixScanDir<K, V, M> {
+    static::createMulti(context, source, dirName, monoid, (k, vals) ~> {
+      acc = monoid.empty;
+      for (v in vals) {
+        !acc = monoid.combine(acc, measure(k, v))
+      };
+      acc
+    })
+  }
+
+  // Creates a `PrefixScanDir` measuring multi-valued entries `(k, vals) ~> M`.
+  static fun createMulti(
+    context: mutable Context,
+    source: EHandle<K, V>,
+    dirName: DirName,
+    monoid: Monoid<M>,
+    measure: (K, Array<V>) ~> M,
+  ): PrefixScanDir<K, V, M> {
+    treeDirName = dirName.sub("prefix-tree");
+    depsDirName = dirName.sub("prefix-deps");
+    sinkName = dirName.sub("prefix-sink");
+    totalPath = Path::create(dirName.sub("prefix-total"), UnitID::singleton);
+    rangeDirName = dirName.sub("prefix-range");
+    creator = context.currentArrow();
+
+    treeDir = TEagerDir::create{
+      timeStack => TimeStack::createInput(context.timeStamp()),
+      created => context.getTick(),
+      input => false,
+      dirName => treeDirName,
+      creator,
+    };
+    context.setDir(treeDir);
+
+    depsDir = TEagerDir::create{
+      timeStack => TimeStack::createInput(context.timeStamp()),
+      created => context.getTick(),
+      input => false,
+      dirName => depsDirName,
+      creator,
+    };
+    context.setDir(depsDir);
+
+    scan = PrefixScanDir{
+      keyType => source.keyType,
+      fileType => source.type,
+      sourceName => source.dirName,
+      dirName,
+      treeDirName,
+      depsDirName,
+      totalPath,
+      rangeDirName,
+      monoid,
+      measure,
+    };
+
+    // Build initial tree from current source contents.
+    sourceDir = context.unsafeGetEagerDir(source.dirName);
+    tree = MonoidTree<K, UnitMonoid, M>::empty();
+    for (kv in sourceDir.unsafeGetFileIter(None())) {
+      k = source.keyType(kv.i0);
+      vals = kv.i1.map(source.type).collect(Array);
+      if (!vals.isEmpty()) {
+        m = measure(k, vals);
+        (!tree, _) = tree.set(monoid, k, UnitMonoid(), m)
+      }
+    };
+    scan.writeTree(context, tree);
+    scan.writeDeps(context, IntervalTree::empty(), 0, 0);
+
+    // Subscribe to incremental deltas on `source`.
+    EagerDir::applyFor(
+      context,
+      source.dirName,
+      sinkName,
+      NoopMapper(),
+      None(),
+      None(),
+      Some((ctx, dirty) ~> scan.onSourceUpdate(ctx, dirty)),
+      true,
+    );
+
+    scan
+  }
+
+  fun getDirName(): DirName {
+    this.dirName
+  }
+
+  private fun readTree(
+    context: readonly Context,
+  ): MonoidTree<K, UnitMonoid, M> {
+    dir = context.unsafeGetEagerDir(this.treeDirName);
+    arr = dir.getArrayRaw(UnitID::singleton);
+    if (arr.isEmpty()) {
+      MonoidTree::empty()
+    } else {
+      PrefixTreeFile<K, M>::type(arr[0]).tree
+    }
+  }
+
+  private fun writeTree(
+    context: mutable Context,
+    tree: MonoidTree<K, UnitMonoid, M>,
+  ): void {
+    dir = context.unsafeGetEagerDir(this.treeDirName);
+    src = Path::unit(this.treeDirName);
+    !dir = dir.writeEntry(
+      context,
+      src,
+      src,
+      UnitID::singleton,
+      Array[PrefixTreeFile(tree)],
+    );
+    context.setDir(dir)
+  }
+
+  private fun readDeps(
+    context: readonly Context,
+  ): (IntervalTree<BoundPoint<Key>, Path>, Int, Int) {
+    dir = context.unsafeGetEagerDir(this.depsDirName);
+    arr = dir.getArrayRaw(UnitID::singleton);
+    if (arr.isEmpty()) {
+      (IntervalTree::empty(), 0, 0)
+    } else {
+      f = PrefixDepsFile::type(arr[0]);
+      (f.deps, f.staleCount, f.updatesSincePrune)
+    }
+  }
+
+  private fun writeDeps(
+    context: mutable Context,
+    deps: IntervalTree<BoundPoint<Key>, Path>,
+    staleCount: Int,
+    updatesSincePrune: Int,
+  ): void {
+    dir = context.unsafeGetEagerDir(this.depsDirName);
+    src = Path::unit(this.depsDirName);
+    !dir = dir.writeEntry(
+      context,
+      src,
+      src,
+      UnitID::singleton,
+      Array[PrefixDepsFile(deps, staleCount, updatesSincePrune)],
+    );
+    context.setDir(dir)
+  }
+
+  private fun registerRangeDep(
+    context: mutable Context,
+    lo: BoundPoint<Key>,
+    hi: BoundPoint<Key>,
+  ): void {
+    if (context.currentArrow().isNone()) return void;
+    invariant(
+      !context.isParallelReadOnly(),
+      "PrefixScanDir tracked range/prefix reads are not supported inside parallelMap workers",
+    );
+    depPath = Path::create(this.rangeDirName, KeyIntervalDepKey(lo, hi));
+    context.addRead(depPath);
+    (deps, staleCount, updatesSincePrune) = this.readDeps(context);
+    newDeps = deps.insert(lo, hi, depPath);
+    if (native_eq(newDeps, deps) != 0) {
+      this.writeDeps(context, newDeps, staleCount, updatesSincePrune)
+    }
+  }
+
+  private fun onSourceUpdate(
+    context: mutable Context,
+    dirty: SortedSet<Key>,
+  ): void {
+    sourceDir = context.unsafeGetEagerDir(this.sourceName);
+    tree = this.readTree(context);
+    oldTotal = tree.total(this.monoid);
+    changedKeys = mutable Vector<Key>[];
+
+    for (rawKey in dirty) {
+      k = this.keyType(rawKey);
+      rawVals = sourceDir.getArrayRaw(rawKey);
+      if (rawVals.isEmpty()) {
+        (!tree, oldMOpt) = tree.remove(this.monoid, k);
+        if (oldMOpt.isSome()) {
+          changedKeys.push(rawKey)
+        }
+      } else {
+        vals = rawVals.map(this.fileType);
+        newM = this.measure(k, vals);
+        (!tree, oldMOpt) = tree.set(this.monoid, k, UnitMonoid(), newM);
+        // Exact equality short-circuit: if the key's monoid measure did not
+        // change, skip invalidating all prefix/total/lowerBound readers!
+        if (oldMOpt != Some(newM)) {
+          changedKeys.push(rawKey)
+        }
+      }
+    };
+
+    if (changedKeys.isEmpty()) return void;
+
+    this.writeTree(context, tree);
+    newTotal = tree.total(this.monoid);
+    if (newTotal != oldTotal) {
+      context.updateDirtyReaders(this.totalPath)
+    };
+
+    (deps, oldStaleCount, updatesSincePrune) = this.readDeps(context);
+    if (!deps.isEmpty()) {
+      context.flushDeps();
+      notified = SortedSet<Path>[];
+      hits = mutable Vector<Path>[];
+      staleCount = oldStaleCount;
+      for (rawKey in changedKeys) {
+        hits.clear();
+        deps.queryPoint(AtKey(rawKey), hits);
+        for (depPath in hits) {
+          if (notified.contains(depPath)) continue;
+          !notified = notified.set(depPath);
+          if (!context.hasDeps(depPath)) {
+            !staleCount = staleCount + 1
+          } else {
+            context.updateDirtyReaders(depPath)
+          }
+        }
+      };
+      nextUpdates = updatesSincePrune + 1;
+      if (
+        staleCount >= kIntervalDepPurgeLimit ||
+        nextUpdates >= kIntervalDepPeriodicPrune
+      ) {
+        pruned = IntervalTree<BoundPoint<Key>, Path>::empty();
+        for (entry in deps.items()) {
+          if (context.hasDeps(entry.value)) {
+            !pruned = pruned.insert(entry.lo, entry.hi, entry.value)
+          }
+        };
+        this.writeDeps(context, pruned, 0, 0)
+      } else {
+        this.writeDeps(context, deps, staleCount, nextUpdates)
+      }
+    }
+  }
+
+  // --- Tracked O(1) / O(log N) queries ---
+
+  // O(1) total monoid aggregate; invalidated only when root summary changes.
+  fun total(context: mutable Context): M {
+    if (context.currentArrow().isSome()) {
+      context.addRead(this.totalPath)
+    };
+    this.readTree(context).total(this.monoid)
+  }
+
+  // O(log N) aggregate of all entries with key < `key`.
+  fun prefixBefore(context: mutable Context, key: K): M {
+    this.registerRangeDep(context, MinBound(), BeforeKey((key : Key)));
+    this.readTree(context).prefixBefore(this.monoid, key)
+  }
+
+  // O(log N) aggregate of all entries with key <= `key`.
+  fun prefixThrough(context: mutable Context, key: K): M {
+    this.registerRangeDep(context, MinBound(), AtKey((key : Key)));
+    this.readTree(context).prefixThrough(this.monoid, key)
+  }
+
+  // O(log N) aggregate of all entries with `lo <= key < hi`.
+  fun rangeAggregate(context: mutable Context, lo: K, hi: K): M {
+    if (lo >= hi) return this.monoid.empty;
+    this.registerRangeDep(context, AtKey((lo : Key)), BeforeKey((hi : Key)));
+    this.readTree(context).rangeAggregate(this.monoid, lo, hi)
+  }
+
+  // O(log N) monotonic lower-bound search: first `(key, inclusivePrefix)` such
+  // that `pred(inclusivePrefix)` is true. Only depends on keys `<= foundKey`.
+  fun lowerBound(context: mutable Context, pred: M ~> Bool): ?(K, M) {
+    this.readTree(context).lowerBoundWithIndex(this.monoid, pred) match {
+    | Some((_, foundKey, _, acc)) ->
+      this.registerRangeDep(context, MinBound(), AtKey((foundKey : Key)));
+      Some((foundKey, acc))
+    | None() ->
+      this.registerRangeDep(context, MinBound(), MaxBound());
+      None()
+    }
+  }
+
+  // --- Untracked reads (testing / inspection) ---
+
+  fun unsafeTotal(context: readonly Context): M {
+    this.readTree(context).total(this.monoid)
+  }
+
+  fun unsafeSize(context: readonly Context): Int {
+    this.readTree(context).size()
+  }
+
+  fun unsafePrefixBefore(context: readonly Context, key: K): M {
+    this.readTree(context).prefixBefore(this.monoid, key)
+  }
+
+  fun unsafeRangeAggregate(context: readonly Context, lo: K, hi: K): M {
+    this.readTree(context).rangeAggregate(this.monoid, lo, hi)
+  }
+
+  fun unsafeLowerBound(context: readonly Context, pred: M ~> Bool): ?(K, M) {
+    this.readTree(context).lowerBoundWithIndex(this.monoid, pred).map(t ->
+      (t.i1, t.i3)
+    )
+  }
+}
+
+module end;

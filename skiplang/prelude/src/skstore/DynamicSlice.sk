@@ -1,0 +1,383 @@
+/*****************************************************************************/
+/* DynamicSlice: reactive moving window over an ordered EHandle<K, V>.
+ *
+ * Maintains a derived `EHandle<K, V>` containing all entries from `source`
+ * whose key falls inside the current inclusive range published by `window`
+ * (`EHandle<UnitID, SliceWindowFile<K>>`).
+ *
+ * Complexity & invalidation invariants:
+ * - When `window` slides from `[oldLo, oldHi]` to `[newLo, newHi]`, ONLY
+ *   leaving keys (`old \ new`) are removed and ONLY entering keys (`new \ old`)
+ *   are inserted, in O(log N + |delta|). Keys in the overlap are never written,
+ *   so downstream mappers/renderers for unchanged visible rows are untouched.
+ * - `source.slices` (`RangeMap`) is dynamically updated to the current window
+ *   so source mutations outside `[newLo, newHi]` never wake `source-sink`
+ *   (O(log S) no-op).
+ * - State is persisted inside `Context` (`targetName.sub("slice-state")`),
+ *   preserving snapshot / `mclone` isolation and topological `TimeStack` order.
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+class SliceWindowFile<+K: Key>(range: ?KeyRange<K>) extends File {
+  static fun type(obj: File): this {
+    obj match {
+    | x @ SliceWindowFile<K> _ -> x
+    | _ -> invariant_violation("Expected SliceWindowFile")
+    }
+  }
+
+  static fun fileType(): File ~> SliceWindowFile<K> {
+    f ~> SliceWindowFile<K>::type(f)
+  }
+
+  static fun empty(): SliceWindowFile<K> {
+    SliceWindowFile(None())
+  }
+
+  static fun between(start: K, end: K): SliceWindowFile<K> {
+    if (start > end) SliceWindowFile(None()) else {
+      SliceWindowFile(Some(KeyRange::create(start, end)))
+    }
+  }
+}
+
+private class SliceStateFile(range: ?KeyRange<Key>) extends File
+
+class DynamicSlice<K: Key, V: File> private {
+  keyType: Key ~> K,
+  fileType: File ~> V,
+  sourceName: DirName,
+  windowName: DirName,
+  targetName: DirName,
+  stateName: DirName,
+  sourceSinkName: DirName,
+  windowSinkName: DirName,
+} {
+  static fun create(
+    context: mutable Context,
+    keyType: Key ~> K,
+    fileType: File ~> V,
+    source: EHandle<K, V>,
+    window: EHandle<UnitID, SliceWindowFile<K>>,
+    targetName: DirName,
+  ): EHandle<K, V> {
+    stateName = targetName.sub("slice-state");
+    windowSinkName = targetName.sub("window-sink");
+    sourceSinkName = targetName.sub("source-sink");
+
+    creator = context.currentArrow();
+    stateDir = TEagerDir::create{
+      timeStack => TimeStack::createInput(context.timeStamp()),
+      created => context.getTick(),
+      input => false,
+      dirName => stateName,
+      creator,
+    };
+    context.setDir(stateDir);
+
+    slice = DynamicSlice{
+      keyType,
+      fileType,
+      sourceName => source.dirName,
+      windowName => window.dirName,
+      targetName,
+      stateName,
+      sourceSinkName,
+      windowSinkName,
+    };
+
+    initialRange = slice.readWindow(context);
+    initialRanges: Array<KeyRange<Key>> = initialRange match {
+    | None() -> Array[]
+    | Some(r) -> Array[r]
+    };
+
+    // Register sinks BEFORE creating targetDir so targetDir receives a
+    // strictly greater TimeStack than both sinks (ensuring downstream mappers
+    // run once in topological order after both sinks settle).
+    EagerDir::applyFor(
+      context,
+      window.dirName,
+      windowSinkName,
+      NoopMapper(),
+      None(),
+      None(),
+      Some((ctx, _dirty) ~> slice.onWindowUpdate(ctx)),
+      true,
+    );
+    EagerDir::applyFor(
+      context,
+      source.dirName,
+      sourceSinkName,
+      NoopMapper(),
+      None(),
+      Some(initialRanges),
+      Some((ctx, dirty) ~> slice.onSourceUpdate(ctx, dirty)),
+      true,
+    );
+
+    targetDir = TEagerDir::create{
+      timeStack => TimeStack::create(context, context.timeStamp()),
+      created => context.getTick(),
+      input => false,
+      dirName => targetName,
+      creator,
+    };
+    windowSinkTs = context.unsafeGetEagerDir(windowSinkName).timeStack;
+    sourceSinkTs = context.unsafeGetEagerDir(sourceSinkName).timeStack;
+    invariant(
+      windowSinkTs < targetDir.timeStack && sourceSinkTs < targetDir.timeStack,
+      "DynamicSlice: targetDir TimeStack must be strictly after sink TimeStacks",
+    );
+    context.setDir(targetDir);
+
+    // Populate initial window entries and persist initial state.
+    slice.writeState(context, initialRange);
+    initialRange.each(r -> {
+      tDir = context.unsafeGetEagerDir(targetName);
+      sDir = context.unsafeGetEagerDir(source.dirName);
+      !tDir = slice.insertRange(
+        context,
+        sDir,
+        tDir,
+        r.start,
+        true,
+        r.end,
+        true,
+      );
+      context.setDir(tDir)
+    });
+
+    EHandle(keyType, fileType, targetName)
+  }
+
+  private fun readWindow(context: readonly Context): ?KeyRange<Key> {
+    winDir = context.unsafeGetEagerDir(this.windowName);
+    arr = winDir.getArrayRaw(UnitID::singleton);
+    invariant(
+      arr.size() <= 1,
+      "DynamicSlice: window directory must have at most 1 entry",
+    );
+    if (arr.isEmpty()) return None();
+    win = SliceWindowFile<K>::type(arr[0]);
+    win.range match {
+    | None() -> None()
+    | Some(r) ->
+      if (r.start > r.end) None() else {
+        Some(KeyRange::create((r.start : Key), (r.end : Key)))
+      }
+    }
+  }
+
+  private fun readState(context: readonly Context): ?KeyRange<Key> {
+    stDir = context.unsafeGetEagerDir(this.stateName);
+    arr = stDir.getArrayRaw(UnitID::singleton);
+    if (arr.isEmpty()) None() else SliceStateFile::type(arr[0]).range
+  }
+
+  private fun writeState(
+    context: mutable Context,
+    range: ?KeyRange<Key>,
+  ): void {
+    stDir = context.unsafeGetEagerDir(this.stateName);
+    src = Path::unit(this.stateName);
+    !stDir = stDir.writeEntry(
+      context,
+      src,
+      src,
+      UnitID::singleton,
+      Array[SliceStateFile(range)],
+    );
+    context.setDir(stDir)
+  }
+
+  // Removes all keys in `targetDir` satisfying the given inclusive/exclusive
+  // bounds in O(log N + |removed|).
+  private fun removeRange(
+    context: mutable Context,
+    targetDir: EagerDir,
+    lo: Key,
+    loInc: Bool,
+    hi: Key,
+    hiInc: Bool,
+  ): EagerDir {
+    toRemove = mutable Vector<Key>[];
+    for (kv in targetDir.unsafeGetFileIter(Some(lo))) {
+      k = kv.i0;
+      if (!loInc && k == lo) continue;
+      if (if (hiInc) k > hi else k >= hi) break void;
+      if (kv.i1.next().isSome()) toRemove.push(k)
+    };
+    tDir = targetDir;
+    for (k in toRemove) {
+      srcPath = Path::create(this.sourceName, k);
+      !tDir = tDir.writeEntry(context, srcPath, srcPath, k, Array[])
+    };
+    tDir
+  }
+
+  // Copies all keys in `sourceDir` satisfying the given inclusive/exclusive
+  // bounds into `targetDir` in O(log N + |inserted|).
+  private fun insertRange(
+    context: mutable Context,
+    sourceDir: EagerDir,
+    targetDir: EagerDir,
+    lo: Key,
+    loInc: Bool,
+    hi: Key,
+    hiInc: Bool,
+  ): EagerDir {
+    toInsert = mutable Vector<(Key, Array<File>)>[];
+    for (kv in sourceDir.unsafeGetFileIter(Some(lo))) {
+      (k, iter) = kv;
+      if (!loInc && k == lo) continue;
+      if (if (hiInc) k > hi else k >= hi) break void;
+      vals = iter.collect(Array);
+      if (!vals.isEmpty()) toInsert.push((k, vals))
+    };
+    tDir = targetDir;
+    for ((k, vals) in toInsert) {
+      srcPath = Path::create(this.sourceName, k);
+      !tDir = tDir.writeEntry(context, srcPath, srcPath, k, vals)
+    };
+    tDir
+  }
+
+  private fun onWindowUpdate(context: mutable Context): void {
+    oldRange = this.readState(context);
+    newRange = this.readWindow(context);
+    if (oldRange == newRange) return void;
+
+    sourceDir = context.unsafeGetEagerDir(this.sourceName);
+    targetDir = context.unsafeGetEagerDir(this.targetName);
+
+    (oldRange, newRange) match {
+    | (None(), None()) -> void
+    | (None(), Some(n)) ->
+      !targetDir = this.insertRange(
+        context,
+        sourceDir,
+        targetDir,
+        n.start,
+        true,
+        n.end,
+        true,
+      )
+    | (Some(o), None()) ->
+      !targetDir = this.removeRange(
+        context,
+        targetDir,
+        o.start,
+        true,
+        o.end,
+        true,
+      )
+    | (Some(o), Some(n)) ->
+      if (o.end < n.start || n.end < o.start) {
+        // Disjoint windows: evict old, populate new.
+        !targetDir = this.removeRange(
+          context,
+          targetDir,
+          o.start,
+          true,
+          o.end,
+          true,
+        );
+        !targetDir = this.insertRange(
+          context,
+          sourceDir,
+          targetDir,
+          n.start,
+          true,
+          n.end,
+          true,
+        )
+      } else {
+        // Overlapping windows: touch ONLY leaving and entering fringes!
+        if (o.start < n.start) {
+          !targetDir = this.removeRange(
+            context,
+            targetDir,
+            o.start,
+            true,
+            n.start,
+            false,
+          )
+        };
+        if (o.end > n.end) {
+          !targetDir = this.removeRange(
+            context,
+            targetDir,
+            n.end,
+            false,
+            o.end,
+            true,
+          )
+        };
+        if (n.start < o.start) {
+          !targetDir = this.insertRange(
+            context,
+            sourceDir,
+            targetDir,
+            n.start,
+            true,
+            o.start,
+            false,
+          )
+        };
+        if (n.end > o.end) {
+          !targetDir = this.insertRange(
+            context,
+            sourceDir,
+            targetDir,
+            o.end,
+            false,
+            n.end,
+            true,
+          )
+        }
+      }
+    };
+
+    context.setDir(targetDir);
+    this.writeState(context, newRange);
+
+    newRangeArr: Array<KeyRange<Key>> = newRange match {
+    | None() -> Array[]
+    | Some(r) -> Array[r]
+    };
+    EagerDir::updateChildRanges(
+      context,
+      this.sourceName,
+      this.sourceSinkName,
+      Some(newRangeArr),
+    )
+  }
+
+  private fun onSourceUpdate(
+    context: mutable Context,
+    dirty: SortedSet<Key>,
+  ): void {
+    curRange = this.readState(context) match {
+    | None() -> return void
+    | Some(r) -> r
+    };
+    sourceDir = context.unsafeGetEagerDir(this.sourceName);
+    targetDir = context.unsafeGetEagerDir(this.targetName);
+    changed = false;
+    for (k in dirty) {
+      if (k < curRange.start || k > curRange.end) continue;
+      vals = sourceDir.getArrayRaw(k);
+      srcPath = Path::create(this.sourceName, k);
+      !targetDir = targetDir.writeEntry(context, srcPath, srcPath, k, vals);
+      !changed = true
+    };
+    if (changed) {
+      context.setDir(targetDir)
+    }
+  }
+}
+
+module end;

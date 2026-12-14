@@ -1,0 +1,2382 @@
+/*****************************************************************************/
+/* Tests for SKStore incremental primitives:
+ * - SetDir<K>
+ * - DynamicSlice<K, V>
+ * - SeqDir<V> & MonoidSeqDir<V, M> (backed by OrderKey + MonoidTree)
+ * - PrefixScanDir<K, V, M>
+ * - SpatialDir<K, V>
+ *
+ * Covers functional behavior, O(1)/O(log N)/O(|delta|) invalidation isolation,
+ * multi-increment vs cold oracle equivalence, mclone snapshot isolation,
+ * FeedHandle interoperability, and InputDirCannotBeWrittenDuringUpdate guards.
+ */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private class PrimTickedInt(value: Int, tick: Int) extends SKStore.File
+private class PrimTickedStr(value: String, tick: Int) extends SKStore.File
+private class PrimLineFile(text: String, height: Int) extends SKStore.File
+private class PrimIdListFile(ids: Array<SKStore.IID>) extends SKStore.File
+
+// Non-commutative, non-invertible monoid modelling code folding:
+// (visibleCount, braceDelta, minBraceDepth).
+private value class FoldSummary(
+  visible: Int,
+  delta: Int,
+  minDepth: Int,
+) uses Equality {
+  static fun monoid(): SKStore.Monoid<FoldSummary> {
+    SKStore.Monoid{
+      empty => FoldSummary(0, 0, 0),
+      combine => (a, b) ~>
+        FoldSummary(
+          a.visible + b.visible,
+          a.delta + b.delta,
+          min(a.minDepth, a.delta + b.minDepth),
+        ),
+    }
+  }
+}
+
+private class FoldLineFile(
+  text: String,
+  visible: Int,
+  delta: Int,
+  minDepth: Int,
+) extends SKStore.File
+
+// ---------------------------------------------------------------------------
+// 1. SetDir<K>
+// ---------------------------------------------------------------------------
+
+@test
+fun testSetDirIsolationProjectAndGuards(): void {
+  ctx = SKStore.Context::mcreate{};
+  setDir = SKStore.SetDir::create(
+    ctx,
+    SKStore.IID::keyType,
+    SKStore.DirName::create("/prim_set/"),
+    Array[SKStore.IID(1), SKStore.IID(3), SKStore.IID(1)],
+  );
+  T.expectEq(setDir.size(ctx), 2);
+  T.expectFalse(setDir.isEmpty(ctx));
+  T.expectTrue(setDir.contains(ctx, SKStore.IID(1)));
+  T.expectFalse(setDir.contains(ctx, SKStore.IID(2)));
+
+  // 20 per-key observers reading `setDir.contains(c, k)`.
+  probeKeys = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/prim_set_probes/"),
+    Array::fillBy(20, i -> (SKStore.IID(i), SKStore.VoidFile())),
+  );
+  observed = probeKeys.map(
+    SKStore.IID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/prim_set_obs/"),
+    (c, w, k, _vs) ~> {
+      flag = if (setDir.contains(c, k)) 1 else 0;
+      w.set(k, PrimTickedInt(flag, c.getTick().value))
+    },
+  );
+  ctx.update();
+
+  // Toggle ONE key (IID(5)): ONLY observer IID(5) must recompute (O(1))!
+  tBefore = ctx.getTick().value;
+  T.expectTrue(setDir.toggle(ctx, SKStore.IID(5)));
+  ctx.update();
+  recomputed = 0;
+  for (i in Range(0, 20)) {
+    f = observed.unsafeGet(ctx, SKStore.IID(i));
+    if (f.tick >= tBefore) !recomputed = recomputed + 1;
+    expected = if (i == 1 || i == 3 || i == 5) 1 else 0;
+    T.expectEq(f.value, expected)
+  };
+  T.expectEq(recomputed, 1);
+
+  // `setAll` must only touch entering/leaving keys (keep IID(1), drop 3/5, add 7).
+  tSetAll = ctx.getTick().value;
+  setDir.setAll(ctx, Array[SKStore.IID(1), SKStore.IID(7)]);
+  ctx.update();
+  T.expectTrue(observed.unsafeGet(ctx, SKStore.IID(1)).tick < tSetAll);
+  T.expectTrue(observed.unsafeGet(ctx, SKStore.IID(3)).tick >= tSetAll);
+  T.expectTrue(observed.unsafeGet(ctx, SKStore.IID(5)).tick >= tSetAll);
+  T.expectTrue(observed.unsafeGet(ctx, SKStore.IID(7)).tick >= tSetAll);
+  T.expectEq(setDir.size(ctx), 2);
+
+  // `replace` diff-only mutation.
+  setDir.replace(ctx, Array[SKStore.IID(9)], Array[SKStore.IID(1)]);
+  ctx.update();
+  T.expectEq(
+    setDir.unsafeItems(ctx).collect(Array),
+    Array[SKStore.IID(7), SKStore.IID(9)],
+  );
+
+  // Snapshot / mclone isolation.
+  snap = ctx.mclone();
+  setDir.clear(snap);
+  snap.update();
+  T.expectTrue(setDir.isEmpty(snap));
+  T.expectEq(setDir.size(ctx), 2);
+
+  // `SetDir::project` with overlapping sources: removing one of two sources
+  // emitting IID(10) must NOT wake observer of IID(10)!
+  groups = ctx.mkdir(
+    SKStore.IID::keyType,
+    PrimIdListFile::type,
+    SKStore.DirName::create("/prim_set_groups/"),
+    Array[
+      (SKStore.IID(0), PrimIdListFile(Array[SKStore.IID(10), SKStore.IID(11)])),
+      (SKStore.IID(1), PrimIdListFile(Array[SKStore.IID(10)])),
+    ],
+  );
+  projected = SKStore.SetDir::project(
+    ctx,
+    SKStore.IID::keyType,
+    groups,
+    SKStore.DirName::create("/prim_set_proj/"),
+    (_k, f) ~> f.ids,
+  );
+  projObs = probeKeys.map(
+    SKStore.IID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/prim_set_proj_obs/"),
+    (c, w, k, _vs) ~> {
+      w.set(
+        k,
+        PrimTickedInt(
+          if (projected.contains(c, k)) 1 else 0,
+          c.getTick().value,
+        ),
+      )
+    },
+  );
+  ctx.update();
+  T.expectEq(projObs.unsafeGet(ctx, SKStore.IID(10)).value, 1);
+  T.expectEq(projObs.unsafeGet(ctx, SKStore.IID(11)).value, 1);
+
+  tOverlap = ctx.getTick().value;
+  groups.writeArray(ctx, SKStore.IID(1), Array[]);
+  ctx.update();
+  // IID(10) is still emitted by group 0 -> ZERO wakeup on IID(10)!
+  T.expectEq(projObs.unsafeGet(ctx, SKStore.IID(10)).value, 1);
+  T.expectTrue(projObs.unsafeGet(ctx, SKStore.IID(10)).tick < tOverlap);
+
+  // Removing the last source (group 0) transitions IID(10) and IID(11) 1 -> 0!
+  tLastDrop = ctx.getTick().value;
+  groups.writeArray(ctx, SKStore.IID(0), Array[]);
+  ctx.update();
+  T.expectEq(projObs.unsafeGet(ctx, SKStore.IID(10)).value, 0);
+  T.expectTrue(projObs.unsafeGet(ctx, SKStore.IID(10)).tick >= tLastDrop);
+  T.expectEq(projObs.unsafeGet(ctx, SKStore.IID(11)).value, 0);
+  T.expectTrue(projected.isEmpty(ctx));
+
+  // Write-during-update guard.
+  trigger = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/prim_set_guard_in/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  threw = false;
+  try {
+    _ = trigger.map(
+      SKStore.IID::keyType,
+      SKStore.VoidFile::type,
+      ctx,
+      SKStore.DirName::create("/prim_set_guard_out/"),
+      (c, w, k, _vs) ~> {
+        setDir.add(c, SKStore.IID(99));
+        w.set(k, SKStore.VoidFile())
+      },
+    );
+    ctx.update()
+  } catch {
+  | SKStore.InputDirCannotBeWrittenDuringUpdate _ -> !threw = true
+  | exn -> throw exn
+  };
+  T.expectTrue(threw)
+}
+
+// ---------------------------------------------------------------------------
+// 2. DynamicSlice<K, V>
+// ---------------------------------------------------------------------------
+
+@test
+fun testDynamicSliceOverlapPreservationAndColdEquivalence(): void {
+  ctx = SKStore.Context::mcreate{};
+  source = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/dslice_src/"),
+    Array::fillBy(100, i -> (SKStore.IID(i), SKStore.IntFile(i * 10))),
+  );
+  window = ctx.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.SliceWindowFile::type,
+    SKStore.DirName::create("/dslice_win/"),
+    Array[
+      (
+        SKStore.UnitID::singleton,
+        SKStore.SliceWindowFile::between(SKStore.IID(10), SKStore.IID(29)),
+      ),
+    ],
+  );
+  sliced = source.dynamicSlice(
+    ctx,
+    window,
+    SKStore.DirName::create("/dslice_view/"),
+  );
+  downstream = sliced.map(
+    SKStore.IID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/dslice_down/"),
+    (c, w, k, vs) ~> {
+      w.set(k, PrimTickedInt(vs.first.value + 1, c.getTick().value))
+    },
+  );
+  feed = SKStore.FeedHandle::create(
+    ctx,
+    SKStore.DirName::create("/dslice_feed/"),
+    sliced,
+  );
+  ctx.update();
+  T.expectEq(sliced.size(ctx), 20);
+  T.expectEq(downstream.size(ctx), 20);
+
+  // 1. Scroll window by 1 row: [10..29] -> [11..30].
+  // Overlap [11..29] MUST have ZERO downstream recomputations!
+  tScroll = ctx.getTick();
+  window.writeArray(
+    ctx,
+    SKStore.UnitID::singleton,
+    Array[SKStore.SliceWindowFile::between(SKStore.IID(11), SKStore.IID(30))],
+  );
+  ctx.update();
+  T.expectEq(sliced.size(ctx), 20);
+  T.expectTrue(downstream.unsafeMaybeGet(ctx, SKStore.IID(10)).isNone());
+  T.expectEq(downstream.unsafeGet(ctx, SKStore.IID(30)).value, 301);
+  T.expectTrue(
+    downstream.unsafeGet(ctx, SKStore.IID(30)).tick >= tScroll.value,
+  );
+  for (i in Range(11, 30)) {
+    f = downstream.unsafeGet(ctx, SKStore.IID(i));
+    T.expectEq(f.value, i * 10 + 1);
+    T.expectTrue(f.tick < tScroll.value)
+  };
+  feed.changesAfter(ctx, tScroll) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(ks.collect(Array), Array[SKStore.IID(10), SKStore.IID(30)])
+  | SKStore.FeedReset _ -> invariant_violation("Expected FeedDelta on scroll")
+  };
+
+  // 2. Edit source key OUTSIDE window (key 5 and key 80) -> ZERO recomputations!
+  tOut = ctx.getTick().value;
+  source.writeArray(ctx, SKStore.IID(5), Array[SKStore.IntFile(999)]);
+  source.writeArray(ctx, SKStore.IID(80), Array[SKStore.IntFile(888)]);
+  ctx.update();
+  for (i in Range(11, 31)) {
+    T.expectTrue(downstream.unsafeGet(ctx, SKStore.IID(i)).tick < tOut)
+  };
+
+  // 3. Edit source key INSIDE window (key 15) -> ONLY key 15 recomputes!
+  tIn = ctx.getTick().value;
+  source.writeArray(ctx, SKStore.IID(15), Array[SKStore.IntFile(1555)]);
+  ctx.update();
+  for (i in Range(11, 31)) {
+    f = downstream.unsafeGet(ctx, SKStore.IID(i));
+    if (i == 15) {
+      T.expectEq(f.value, 1556);
+      T.expectTrue(f.tick >= tIn)
+    } else {
+      T.expectTrue(f.tick < tIn)
+    }
+  };
+
+  // 4. Simultaneous source + window edit in the same tick.
+  source.writeArray(ctx, SKStore.IID(31), Array[SKStore.IntFile(3131)]);
+  source.writeArray(ctx, SKStore.IID(20), Array[SKStore.IntFile(2020)]);
+  window.writeArray(
+    ctx,
+    SKStore.UnitID::singleton,
+    Array[SKStore.SliceWindowFile::between(SKStore.IID(15), SKStore.IID(35))],
+  );
+  ctx.update();
+  T.expectEq(downstream.unsafeGet(ctx, SKStore.IID(20)).value, 2021);
+  T.expectEq(downstream.unsafeGet(ctx, SKStore.IID(31)).value, 3132);
+
+  // 5. Multi-increment randomized stress vs cold oracle (40 steps).
+  oracle = mutable Map<Int, Int>[];
+  for (i in Range(0, 100)) oracle.set(i, i * 10);
+  oracle.set(5, 999);
+  oracle.set(80, 888);
+  oracle.set(15, 1555);
+  oracle.set(20, 2020);
+  oracle.set(31, 3131);
+  curWin: ?(Int, Int) = Some((15, 35));
+
+  seed = 1234567;
+  nextRand = () -> {
+    !seed = (seed * 1103515245 + 12345).and(0x7fffffff);
+    seed
+  };
+  for (step in Range(0, 40)) {
+    op = nextRand() % 5;
+    if (op == 0) {
+      // Slide / jump window.
+      lo = nextRand() % 110;
+      hi = lo + (nextRand() % 25);
+      !curWin = Some((lo, hi));
+      window.writeArray(
+        ctx,
+        SKStore.UnitID::singleton,
+        Array[
+          SKStore.SliceWindowFile::between(SKStore.IID(lo), SKStore.IID(hi)),
+        ],
+      )
+    } else if (op == 1) {
+      // Empty window.
+      !curWin = None();
+      window.writeArray(
+        ctx,
+        SKStore.UnitID::singleton,
+        Array[SKStore.SliceWindowFile::empty()],
+      )
+    } else if (op == 2) {
+      // Insert / update source key.
+      k = nextRand() % 120;
+      v = step * 100 + k;
+      oracle.set(k, v);
+      source.writeArray(ctx, SKStore.IID(k), Array[SKStore.IntFile(v)])
+    } else if (op == 3) {
+      // Delete source key.
+      k = nextRand() % 120;
+      _ = oracle.maybeRemove(k);
+      source.writeArray(ctx, SKStore.IID(k), Array[])
+    } else {
+      // Simultaneous source + window change.
+      k = nextRand() % 120;
+      v = step * 1000 + k;
+      oracle.set(k, v);
+      source.writeArray(ctx, SKStore.IID(k), Array[SKStore.IntFile(v)]);
+      lo = nextRand() % 100;
+      hi = lo + (nextRand() % 30);
+      !curWin = Some((lo, hi));
+      window.writeArray(
+        ctx,
+        SKStore.UnitID::singleton,
+        Array[
+          SKStore.SliceWindowFile::between(SKStore.IID(lo), SKStore.IID(hi)),
+        ],
+      )
+    };
+    ctx.update();
+
+    // Compare against cold oracle.
+    expected = mutable Vector<(Int, Int)>[];
+    curWin.each(w -> {
+      for (k => v in oracle) {
+        if (k >= w.i0 && k <= w.i1) expected.push((k, v + 1))
+      }
+    });
+    expected.sortBy(p ~> p.i0);
+    actual = mutable Vector<(Int, Int)>[];
+    for ((k, vs) in downstream.items(ctx)) {
+      vs.next().each(v -> actual.push((k.value, v.value)))
+    };
+    T.expectEq(actual.toArray(), expected.toArray())
+  };
+
+  // 6. Snapshot / mclone isolation + window key deletion (empty array).
+  origItems = mutable Vector<(Int, Int)>[];
+  for ((k, vs) in sliced.items(ctx)) {
+    vs.next().each(v -> origItems.push((k.value, v.value)))
+  };
+  origSize = sliced.size(ctx);
+  snap = ctx.mclone();
+  window.writeArray(snap, SKStore.UnitID::singleton, Array[]);
+  snap.update();
+  T.expectEq(sliced.size(snap), 0);
+  // Original context retains its exact window and items!
+  T.expectEq(sliced.size(ctx), origSize);
+  afterItems = mutable Vector<(Int, Int)>[];
+  for ((k, vs) in sliced.items(ctx)) {
+    vs.next().each(v -> afterItems.push((k.value, v.value)))
+  };
+  T.expectEq(afterItems.toArray(), origItems.toArray());
+  // Verify restoring a known window on snap does not disturb ctx.
+  window.writeArray(
+    ctx,
+    SKStore.UnitID::singleton,
+    Array[SKStore.SliceWindowFile::between(SKStore.IID(0), SKStore.IID(9))],
+  );
+  ctx.update();
+  T.expectTrue(sliced.size(ctx) > 0);
+  T.expectEq(sliced.size(snap), 0)
+}
+
+// ---------------------------------------------------------------------------
+// 3. SeqDir<V> & MonoidSeqDir<V, M>
+// ---------------------------------------------------------------------------
+
+@test
+fun testOrderKeyBetweenMonotonicStress(): void {
+  // 100 insertions at head, tail, and middle must remain strictly ordered.
+  keys = mutable Vector<SKStore.OrderKey>[
+    SKStore.OrderKey::between(None(), None()),
+  ];
+  for (_ in Range(0, 60)) {
+    head = SKStore.OrderKey::between(None(), Some(keys[0]));
+    T.expectTrue(head < keys[0]);
+    keys.insert(0, head)
+  };
+  for (_ in Range(0, 60)) {
+    tail = SKStore.OrderKey::between(Some(keys[keys.size() - 1]), None());
+    T.expectTrue(keys[keys.size() - 1] < tail);
+    keys.push(tail)
+  };
+  for (_ in Range(0, 80)) {
+    midIdx = keys.size() / 2;
+    mid = SKStore.OrderKey::between(Some(keys[midIdx - 1]), Some(keys[midIdx]));
+    T.expectTrue(keys[midIdx - 1] < mid);
+    T.expectTrue(mid < keys[midIdx]);
+    keys.insert(midIdx, mid)
+  };
+  for (i in Range(1, keys.size())) {
+    T.expectTrue(keys[i - 1] < keys[i])
+  }
+}
+
+@test
+fun testSeqDirMoveIsolationAndMonoidQueries(): void {
+  ctx = SKStore.Context::mcreate{};
+  initLines = Array::fillBy(30, i ->
+    PrimLineFile(`line_${i}`, 10 + (i % 3) * 5)
+  );
+  seq = SKStore.MonoidSeqDir::create(
+    ctx,
+    PrimLineFile::type,
+    SKStore.DirName::create("/seq_doc/"),
+    SKStore.Monoid::intSum(),
+    f ~> f.height,
+    initLines,
+  );
+
+  // Downstream mapById: must NEVER recompute on moveById!
+  mapped = seq.mapById(
+    SKStore.IID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/seq_mapped/"),
+    (c, w, id, line) ~> {
+      w.set(id, PrimTickedInt(line.height * 2, c.getTick().value))
+    },
+  );
+
+  // Observers for disjoint slices, ranks, prefix sums, and lowerBound.
+  unitIn = ctx.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/seq_unit/"),
+    Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+  );
+  sliceLow = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedStr::type,
+    ctx,
+    SKStore.DirName::create("/seq_obs_low/"),
+    (c, w, k, _vs) ~> {
+      s = seq.slice(c, 0, 5).map(p -> p.i0.value.toString()).join(",");
+      w.set(k, PrimTickedStr(s, c.getTick().value))
+    },
+  );
+  sliceMid = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedStr::type,
+    ctx,
+    SKStore.DirName::create("/seq_obs_mid/"),
+    (c, w, k, _vs) ~> {
+      s = seq.slice(c, 10, 14).map(p -> p.i0.value.toString()).join(",");
+      w.set(k, PrimTickedStr(s, c.getTick().value))
+    },
+  );
+  sliceHigh = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedStr::type,
+    ctx,
+    SKStore.DirName::create("/seq_obs_high/"),
+    (c, w, k, _vs) ~> {
+      s = seq.slice(c, 16, 25).map(p -> p.i0.value.toString()).join(",");
+      w.set(k, PrimTickedStr(s, c.getTick().value))
+    },
+  );
+  rank0Obs = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/seq_obs_r0/"),
+    (c, w, k, _vs) ~> {
+      w.set(
+        k,
+        PrimTickedInt(
+          seq.rankOf(c, SKStore.IID(0)).default(-1),
+          c.getTick().value,
+        ),
+      )
+    },
+  );
+  rank20Obs = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/seq_obs_r20/"),
+    (c, w, k, _vs) ~> {
+      w.set(
+        k,
+        PrimTickedInt(
+          seq.rankOf(c, SKStore.IID(20)).default(-1),
+          c.getTick().value,
+        ),
+      )
+    },
+  );
+  prefix5Obs = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/seq_obs_p5/"),
+    (c, w, k, _vs) ~> {
+      w.set(k, PrimTickedInt(seq.prefixBeforeIndex(c, 5), c.getTick().value))
+    },
+  );
+  totalObs = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/seq_obs_tot/"),
+    (c, w, k, _vs) ~> {
+      w.set(k, PrimTickedInt(seq.total(c), c.getTick().value))
+    },
+  );
+  lbEarlyObs = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/seq_obs_lb/"),
+    (c, w, k, _vs) ~> {
+      idx = seq.lowerBound(c, s ~> s >= 30).map(t -> t.i0).default(-1);
+      w.set(k, PrimTickedInt(idx, c.getTick().value))
+    },
+  );
+  ctx.update();
+
+  // 1. moveById: move IID(5) from index 5 to index 15.
+  tMove = ctx.getTick().value;
+  T.expectTrue(seq.moveById(ctx, SKStore.IID(5), 15));
+  ctx.update();
+
+  // ZERO mapById recomputations!
+  for (i in Range(0, 30)) {
+    T.expectTrue(mapped.unsafeGet(ctx, SKStore.IID(i)).tick < tMove)
+  };
+  // Disjoint slices [0, 5) and [16, 25), ranks 0 and 20, prefix(5), total,
+  // and early lowerBound MUST NOT wake!
+  T.expectTrue(sliceLow.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tMove);
+  T.expectTrue(
+    sliceHigh.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tMove,
+  );
+  T.expectTrue(rank0Obs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tMove);
+  T.expectTrue(
+    rank20Obs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tMove,
+  );
+  T.expectTrue(
+    prefix5Obs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tMove,
+  );
+  T.expectTrue(totalObs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tMove);
+  T.expectTrue(
+    lbEarlyObs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tMove,
+  );
+  // Overlapping slice [10, 14) MUST update!
+  T.expectTrue(
+    sliceMid.unsafeGet(ctx, SKStore.UnitID::singleton).tick >= tMove,
+  );
+  T.expectEq(seq.unsafeRankOf(ctx, SKStore.IID(5)), Some(15));
+
+  // 2. updateById WITHOUT changing height (monoid short-circuit!).
+  tSameHeight = ctx.getTick().value;
+  T.expectTrue(
+    seq.updateById(ctx, SKStore.IID(0), PrimLineFile("edited_0", 10)),
+  );
+  ctx.update();
+  T.expectTrue(
+    sliceLow.unsafeGet(ctx, SKStore.UnitID::singleton).tick >= tSameHeight,
+  );
+  T.expectTrue(mapped.unsafeGet(ctx, SKStore.IID(0)).tick >= tSameHeight);
+  T.expectTrue(mapped.unsafeGet(ctx, SKStore.IID(1)).tick < tSameHeight);
+  // Height unchanged -> rank0, prefix5, total, lbEarly MUST NOT wake!
+  T.expectTrue(
+    rank0Obs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tSameHeight,
+  );
+  T.expectTrue(
+    prefix5Obs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tSameHeight,
+  );
+  T.expectTrue(
+    totalObs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tSameHeight,
+  );
+  T.expectTrue(
+    lbEarlyObs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tSameHeight,
+  );
+
+  // 3. updateById changing height at index 20 -> prefix5 & lbEarly stay asleep,
+  // total wakes!
+  tHeight20 = ctx.getTick().value;
+  T.expectTrue(
+    seq.updateById(ctx, SKStore.IID(20), PrimLineFile("tall_20", 100)),
+  );
+  ctx.update();
+  T.expectTrue(
+    prefix5Obs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tHeight20,
+  );
+  T.expectTrue(
+    lbEarlyObs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tHeight20,
+  );
+  T.expectTrue(
+    totalObs.unsafeGet(ctx, SKStore.UnitID::singleton).tick >= tHeight20,
+  );
+
+  // 4. Write-during-update guard.
+  threw = false;
+  try {
+    _ = unitIn.map(
+      SKStore.UnitID::keyType,
+      SKStore.VoidFile::type,
+      ctx,
+      SKStore.DirName::create("/seq_guard/"),
+      (c, w, k, _vs) ~> {
+        _ = seq.pushBack(c, PrimLineFile("illegal", 1));
+        w.set(k, SKStore.VoidFile())
+      },
+    );
+    ctx.update()
+  } catch {
+  | SKStore.InputDirCannotBeWrittenDuringUpdate _ -> !threw = true
+  | exn -> throw exn
+  };
+  T.expectTrue(threw)
+}
+
+@test
+fun testSeqDirWrapperAndNonCommutativeMove(): void {
+  ctx = SKStore.Context::mcreate{};
+  // Convenience SeqDir<V> wrapper (UnitMonoid).
+  s = SKStore.SeqDir::create(
+    ctx,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/seq_simple/"),
+    Array[SKStore.StringFile("a"), SKStore.StringFile("b")],
+  );
+  T.expectEq(s.size(ctx), 2);
+  idC = s.insertAt(ctx, 1, SKStore.StringFile("c"));
+  T.expectEq(s.unsafeToArray(ctx).map(p -> p.i1.value), Array["a", "c", "b"]);
+  T.expectEq(s.rankOf(ctx, idC), Some(1));
+  T.expectTrue(s.moveById(ctx, idC, 0));
+  T.expectEq(s.unsafeToArray(ctx).map(p -> p.i1.value), Array["c", "a", "b"]);
+  T.expectEq(s.removeAt(ctx, 2), Some(SKStore.IID(1)));
+  T.expectEq(s.size(ctx), 2);
+
+  // Non-commutative string-concat monoid on MonoidSeqDir:
+  // moving elements inside [0, 1] changes the non-commutative prefix at index 3!
+  concatMonoid = SKStore.Monoid{
+    empty => "",
+    combine => (a: String, b: String) ~> a + b,
+  };
+  ncSeq = SKStore.MonoidSeqDir::create(
+    ctx,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/seq_noncomm/"),
+    concatMonoid,
+    f ~> f.value,
+    Array[
+      SKStore.StringFile("A"),
+      SKStore.StringFile("B"),
+      SKStore.StringFile("C"),
+      SKStore.StringFile("D"),
+    ],
+  );
+  unitIn = ctx.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/seq_nc_unit/"),
+    Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+  );
+  pref3 = unitIn.map(
+    SKStore.UnitID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    SKStore.DirName::create("/seq_nc_p3/"),
+    (c, w, k, _vs) ~> {
+      w.set(k, SKStore.StringFile(ncSeq.prefixBeforeIndex(c, 3)))
+    },
+  );
+  ctx.update();
+  T.expectEq(pref3.unsafeGet(ctx, SKStore.UnitID::singleton).value, "ABC");
+
+  // Swap index 0 and index 1 -> [0, 1] changes "AB" to "BA", so prefix(3) MUST
+  // update from "ABC" to "BAC"!
+  T.expectTrue(ncSeq.moveById(ctx, SKStore.IID(0), 1));
+  ctx.update();
+  T.expectEq(pref3.unsafeGet(ctx, SKStore.UnitID::singleton).value, "BAC");
+  T.expectEq(ncSeq.total(ctx), "BACD")
+}
+
+@test
+fun testSeqDirMultiIncrementVsColdOracle(): void {
+  ctx = SKStore.Context::mcreate{};
+  seq = SKStore.MonoidSeqDir::create(
+    ctx,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/seq_oracle/"),
+    SKStore.Monoid::intSum(),
+    f ~> f.value,
+  );
+  // Reference list of (IID, value).
+  refList = mutable Vector<(SKStore.IID, Int)>[];
+  seed = 9876543;
+  nextRand = () -> {
+    !seed = (seed * 1103515245 + 12345).and(0x7fffffff);
+    seed
+  };
+
+  for (step in Range(0, 60)) {
+    n = refList.size();
+    op = if (n == 0) 0 else nextRand() % 4;
+    if (op == 0 || n < 5) {
+      idx = nextRand() % (n + 1);
+      v = 1 + (nextRand() % 20);
+      id = seq.insertAt(ctx, idx, SKStore.IntFile(v));
+      refList.insert(idx, (id, v))
+    } else if (op == 1) {
+      idx = nextRand() % n;
+      id = refList[idx].i0;
+      T.expectTrue(seq.removeById(ctx, id));
+      refList.delete(idx)
+    } else if (op == 2) {
+      oldIdx = nextRand() % n;
+      newIdx = nextRand() % n;
+      item = refList[oldIdx];
+      T.expectTrue(seq.moveById(ctx, item.i0, newIdx));
+      refList.delete(oldIdx);
+      refList.insert(newIdx, item)
+    } else {
+      idx = nextRand() % n;
+      id = refList[idx].i0;
+      v = 1 + (nextRand() % 20);
+      T.expectTrue(seq.updateById(ctx, id, SKStore.IntFile(v)));
+      refList.set(idx, (id, v))
+    };
+    ctx.update();
+
+    // Verify full state against reference list.
+    T.expectEq(seq.size(ctx), refList.size());
+    actual = seq.unsafeToArray(ctx).map(p -> (p.i0, p.i1.value));
+    T.expectEq(actual, refList.toArray());
+
+    running = 0;
+    for (i in Range(0, refList.size())) {
+      (id, v) = refList[i];
+      T.expectEq(seq.unsafeRankOf(ctx, id), Some(i));
+      T.expectEq(seq.unsafeGetById(ctx, id), Some(SKStore.IntFile(v)));
+      T.expectEq(seq.prefixBeforeIndex(ctx, i), running);
+      !running = running + v
+    };
+    T.expectEq(seq.total(ctx), running);
+
+    // Check lowerBound against linear scan.
+    if (running > 0) {
+      target = 1 + (nextRand() % running);
+      expectedIdx = -1;
+      acc = 0;
+      for (i in Range(0, refList.size())) {
+        !acc = acc + refList[i].i1;
+        if (acc >= target) {
+          !expectedIdx = i;
+          break void
+        }
+      };
+      lb = seq.lowerBound(ctx, s ~> s >= target);
+      T.expectEq(lb.map(t -> t.i0), Some(expectedIdx));
+      T.expectEq(lb.map(t -> t.i3), Some(acc))
+    };
+
+    // Check rangeAggregateIndex on a random sub-range.
+    if (refList.size() >= 2) {
+      lo = nextRand() % refList.size();
+      hi = lo + (nextRand() % (refList.size() - lo + 1));
+      expSum = 0;
+      for (i in Range(lo, hi)) !expSum = expSum + refList[i].i1;
+      T.expectEq(seq.rangeAggregateIndex(ctx, lo, hi), expSum)
+    };
+
+    // Spot-check snapshot isolation on step 30.
+    if (step == 30) {
+      snap = ctx.mclone();
+      _ = seq.pushBack(snap, SKStore.IntFile(999));
+      snap.update();
+      T.expectEq(seq.size(snap), refList.size() + 1);
+      T.expectEq(seq.size(ctx), refList.size())
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. PrefixScanDir<K, V, M>
+// ---------------------------------------------------------------------------
+
+@test
+fun testPrefixScanDirNonCommutativeMonoidCutoffAndIsolation(): void {
+  ctx = SKStore.Context::mcreate{};
+  lines = ctx.mkdir(
+    SKStore.IID::keyType,
+    FoldLineFile::type,
+    SKStore.DirName::create("/pscan_lines/"),
+    Array::fillBy(60, i -> {
+      delta = if (i % 5 == 0) 1 else if (i % 5 == 3) -1 else 0;
+      minD = min(0, delta);
+      (SKStore.IID(i), FoldLineFile(`txt_${i}`, 1, delta, minD))
+    }),
+  );
+  scan = SKStore.PrefixScanDir::create(
+    ctx,
+    lines,
+    SKStore.DirName::create("/pscan_fold/"),
+    FoldSummary::monoid(),
+    (_k, f) ~> FoldSummary(f.visible, f.delta, f.minDepth),
+  );
+
+  unitIn = ctx.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/pscan_unit/"),
+    Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+  );
+  prefBefore50 = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/pscan_obs_pb50/"),
+    (c, w, k, _vs) ~> {
+      w.set(
+        k,
+        PrimTickedInt(
+          scan.prefixBefore(c, SKStore.IID(50)).visible,
+          c.getTick().value,
+        ),
+      )
+    },
+  );
+  prefThrough50 = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/pscan_obs_pt50/"),
+    (c, w, k, _vs) ~> {
+      w.set(
+        k,
+        PrimTickedInt(
+          scan.prefixThrough(c, SKStore.IID(50)).visible,
+          c.getTick().value,
+        ),
+      )
+    },
+  );
+  range10To40 = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/pscan_obs_r10_40/"),
+    (c, w, k, _vs) ~> {
+      w.set(
+        k,
+        PrimTickedInt(
+          scan.rangeAggregate(c, SKStore.IID(10), SKStore.IID(40)).visible,
+          c.getTick().value,
+        ),
+      )
+    },
+  );
+  range40To55 = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/pscan_obs_r40_55/"),
+    (c, w, k, _vs) ~> {
+      w.set(
+        k,
+        PrimTickedInt(
+          scan.rangeAggregate(c, SKStore.IID(40), SKStore.IID(55)).visible,
+          c.getTick().value,
+        ),
+      )
+    },
+  );
+  lb20 = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/pscan_obs_lb20/"),
+    (c, w, k, _vs) ~> {
+      found = scan
+        .lowerBound(c, s ~> s.visible >= 20)
+        .map(p -> p.i0.value)
+        .default(-1);
+      w.set(k, PrimTickedInt(found, c.getTick().value))
+    },
+  );
+  totObs = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/pscan_obs_tot/"),
+    (c, w, k, _vs) ~> {
+      w.set(k, PrimTickedInt(scan.total(c).visible, c.getTick().value))
+    },
+  );
+  ctx.update();
+
+  T.expectEq(prefBefore50.unsafeGet(ctx, SKStore.UnitID::singleton).value, 50);
+  T.expectEq(prefThrough50.unsafeGet(ctx, SKStore.UnitID::singleton).value, 51);
+  T.expectEq(range10To40.unsafeGet(ctx, SKStore.UnitID::singleton).value, 30);
+  T.expectEq(range40To55.unsafeGet(ctx, SKStore.UnitID::singleton).value, 15);
+  T.expectEq(lb20.unsafeGet(ctx, SKStore.UnitID::singleton).value, 19);
+  T.expectEq(totObs.unsafeGet(ctx, SKStore.UnitID::singleton).value, 60);
+
+  // 1. Non-structural edit on line 10 (text changes, FoldSummary unchanged):
+  // ZERO observers wake (equality short-circuit)!
+  tNoop = ctx.getTick().value;
+  lines.writeArray(
+    ctx,
+    SKStore.IID(10),
+    Array[FoldLineFile("renamed", 1, 1, 0)],
+  );
+  ctx.update();
+  T.expectTrue(
+    prefBefore50.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tNoop,
+  );
+  T.expectTrue(
+    prefThrough50.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tNoop,
+  );
+  T.expectTrue(
+    range10To40.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tNoop,
+  );
+  T.expectTrue(lb20.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tNoop);
+  T.expectTrue(totObs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tNoop);
+
+  // 2. Fold line 50 (visible: 1 -> 0):
+  // - prefBefore50 (strict < 50), range10To40, lb20 (found 19 < 50): ZERO wakeup!
+  // - prefThrough50, range40To55, totObs: MUST wake and update!
+  tFold50 = ctx.getTick().value;
+  lines.writeArray(
+    ctx,
+    SKStore.IID(50),
+    Array[FoldLineFile("folded", 0, 1, 0)],
+  );
+  ctx.update();
+  T.expectTrue(
+    prefBefore50.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tFold50,
+  );
+  T.expectTrue(
+    range10To40.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tFold50,
+  );
+  T.expectTrue(lb20.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tFold50);
+  T.expectTrue(
+    prefThrough50.unsafeGet(ctx, SKStore.UnitID::singleton).tick >= tFold50,
+  );
+  T.expectEq(prefThrough50.unsafeGet(ctx, SKStore.UnitID::singleton).value, 50);
+  T.expectTrue(
+    range40To55.unsafeGet(ctx, SKStore.UnitID::singleton).tick >= tFold50,
+  );
+  T.expectEq(range40To55.unsafeGet(ctx, SKStore.UnitID::singleton).value, 14);
+  T.expectTrue(
+    totObs.unsafeGet(ctx, SKStore.UnitID::singleton).tick >= tFold50,
+  );
+  T.expectEq(totObs.unsafeGet(ctx, SKStore.UnitID::singleton).value, 59);
+
+  // 3. Verify non-commutative FoldSummary rangeAggregate against direct linear
+  // fold across 30 random mutations (inserts, updates, deletes).
+  m = FoldSummary::monoid();
+  oracle = mutable Map<Int, FoldSummary>[];
+  for (i in Range(0, 60)) {
+    delta = if (i % 5 == 0) 1 else if (i % 5 == 3) -1 else 0;
+    vis = if (i == 50) 0 else 1;
+    oracle.set(i, FoldSummary(vis, delta, min(0, delta)))
+  };
+  seed = 5551234;
+  nextRand = () -> {
+    !seed = (seed * 1103515245 + 12345).and(0x7fffffff);
+    seed
+  };
+  for (_ in Range(0, 30)) {
+    k = nextRand() % 80;
+    if (nextRand() % 4 == 0) {
+      _ = oracle.maybeRemove(k);
+      lines.writeArray(ctx, SKStore.IID(k), Array[])
+    } else {
+      vis = nextRand() % 2;
+      delta = (nextRand() % 5) - 2;
+      minD = min(0, delta - (nextRand() % 2));
+      oracle.set(k, FoldSummary(vis, delta, minD));
+      lines.writeArray(
+        ctx,
+        SKStore.IID(k),
+        Array[FoldLineFile(`k_${k}`, vis, delta, minD)],
+      )
+    };
+    ctx.update();
+
+    lo = nextRand() % 70;
+    hi = lo + (nextRand() % (80 - lo));
+    sortedKeys = oracle.keys().collect(Array).sorted();
+    expTotal = m.empty;
+    expRange = m.empty;
+    for (ok in sortedKeys) {
+      s = oracle[ok];
+      !expTotal = m.combine(expTotal, s);
+      if (ok >= lo && ok < hi) !expRange = m.combine(expRange, s)
+    };
+    T.expectEq(scan.unsafeTotal(ctx), expTotal);
+    T.expectEq(
+      scan.unsafeRangeAggregate(ctx, SKStore.IID(lo), SKStore.IID(hi)),
+      expRange,
+    )
+  };
+
+  // 4. lowerBound None() -> Some() transition and stale IntervalTree dep purge
+  // (> kIntervalDepPurgeLimit = 64 stale range reads).
+  lbHigh = unitIn.map(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pscan_obs_lb_high/"),
+    (c, w, k, _vs) ~> {
+      found = scan
+        .lowerBound(c, s ~> s.visible >= 200)
+        .map(p -> p.i0.value)
+        .default(-1);
+      w.set(k, SKStore.IntFile(found))
+    },
+  );
+  queryKeyIn = ctx.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pscan_qkey/"),
+    Array[(SKStore.UnitID::singleton, SKStore.IntFile(10))],
+  );
+  movingPref = queryKeyIn.map(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pscan_moving_pref/"),
+    (c, w, k, vs) ~> {
+      qk = SKStore.IID(vs.first.value);
+      w.set(k, SKStore.IntFile(scan.prefixBefore(c, qk).visible))
+    },
+  );
+  ctx.update();
+  T.expectEq(lbHigh.unsafeGet(ctx, SKStore.UnitID::singleton).value, -1);
+
+  // Move the query key 70 times and mutate key 0 so stale interval entries
+  // exceed kIntervalDepPurgeLimit and get pruned cleanly.
+  for (step in Range(0, 70)) {
+    queryKeyIn.writeArray(
+      ctx,
+      SKStore.UnitID::singleton,
+      Array[SKStore.IntFile(10 + step)],
+    );
+    lines.writeArray(
+      ctx,
+      SKStore.IID(0),
+      Array[FoldLineFile(`p_${step}`, step % 2, 0, 0)],
+    );
+    ctx.update()
+  };
+  // Active reader `movingPref` must still track key 0 after pruning!
+  beforeVal = movingPref.unsafeGet(ctx, SKStore.UnitID::singleton).value;
+  lines.writeArray(
+    ctx,
+    SKStore.IID(0),
+    Array[FoldLineFile("flip", 1 - (69 % 2), 0, 0)],
+  );
+  ctx.update();
+  afterVal = movingPref.unsafeGet(ctx, SKStore.UnitID::singleton).value;
+  T.expectNe(beforeVal, afterVal);
+
+  // Add a line with visible=250 so lbHigh transitions from None() -> Some(999).
+  lines.writeArray(
+    ctx,
+    SKStore.IID(999),
+    Array[FoldLineFile("big", 250, 0, 0)],
+  );
+  ctx.update();
+  T.expectEq(lbHigh.unsafeGet(ctx, SKStore.UnitID::singleton).value, 999)
+}
+
+// ---------------------------------------------------------------------------
+// 5. SpatialDir<K, V>
+// ---------------------------------------------------------------------------
+
+@test
+fun testSpatialDirTileIsolationAndColdEquivalence(): void {
+  ctx = SKStore.Context::mcreate{};
+  geom = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.SpatialEntry::type,
+    SKStore.DirName::create("/spatial_geom/"),
+    Array[
+      (
+        SKStore.IID(1),
+        SKStore.SpatialEntry(
+          SKStore.Rect(10.0, 10.0, 50.0, 50.0),
+          SKStore.IntFile(1),
+        ),
+      ),
+      (
+        SKStore.IID(2),
+        // Spans 4 tiles around (128, 128).
+        SKStore.SpatialEntry(
+          SKStore.Rect(100.0, 100.0, 60.0, 60.0),
+          SKStore.IntFile(2),
+        ),
+      ),
+      (
+        SKStore.IID(3),
+        SKStore.SpatialEntry(
+          SKStore.Rect(650.0, 390.0, 80.0, 40.0),
+          SKStore.IntFile(3),
+        ),
+      ),
+      (
+        SKStore.IID(4),
+        // Negative coordinates.
+        SKStore.SpatialEntry(
+          SKStore.Rect(-100.0, -50.0, 80.0, 40.0),
+          SKStore.IntFile(4),
+        ),
+      ),
+    ],
+  );
+  spatial = SKStore.SpatialDir::create(
+    ctx,
+    geom,
+    SKStore.DirName::create("/spatial_tiles/"),
+    128.0,
+  );
+
+  unitIn = ctx.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/spatial_unit/"),
+    Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+  );
+  // Probe in tile (0, 0) and probe in distant tile (5, 3).
+  hitTile0 = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedStr::type,
+    ctx,
+    SKStore.DirName::create("/spatial_hit0/"),
+    (c, w, k, _vs) ~> {
+      ids = spatial
+        .atPoint(c, 25.0, 25.0)
+        .map(p -> p.i0.value.toString())
+        .join(",");
+      w.set(k, PrimTickedStr(ids, c.getTick().value))
+    },
+  );
+  hitTileFar = unitIn.map(
+    SKStore.UnitID::keyType,
+    PrimTickedStr::type,
+    ctx,
+    SKStore.DirName::create("/spatial_hitfar/"),
+    (c, w, k, _vs) ~> {
+      ids = spatial
+        .atPoint(c, 680.0, 405.0)
+        .map(p -> p.i0.value.toString())
+        .join(",");
+      w.set(k, PrimTickedStr(ids, c.getTick().value))
+    },
+  );
+  ctx.update();
+
+  T.expectEq(hitTile0.unsafeGet(ctx, SKStore.UnitID::singleton).value, "1");
+  T.expectEq(hitTileFar.unsafeGet(ctx, SKStore.UnitID::singleton).value, "3");
+  // Half-open boundary check: (60.0, 60.0) is outside Rect(10, 10, 50, 50).
+  T.expectEq(spatial.unsafeAtPoint(ctx, 60.0, 60.0).size(), 0);
+  // Negative coordinate hit.
+  T.expectEq(
+    spatial.unsafeAtPoint(ctx, -50.0, -30.0).map(p -> p.i0),
+    Array[SKStore.IID(4)],
+  );
+  // Multi-tile widget IID(2) must be deduplicated in inRect!
+  T.expectEq(
+    spatial.unsafeInRect(ctx, SKStore.Rect(0.0, 0.0, 200.0, 200.0)).map(p ->
+      p.i0
+    ),
+    Array[SKStore.IID(1), SKStore.IID(2)],
+  );
+
+  // 1. Mutate widget in tile (0, 0) -> distant tile (5, 3) observer MUST NOT wake!
+  tTile0 = ctx.getTick().value;
+  geom.writeArray(
+    ctx,
+    SKStore.IID(1),
+    Array[
+      SKStore.SpatialEntry(
+        SKStore.Rect(15.0, 15.0, 40.0, 40.0),
+        SKStore.IntFile(10),
+      ),
+    ],
+  );
+  ctx.update();
+  T.expectTrue(
+    hitTile0.unsafeGet(ctx, SKStore.UnitID::singleton).tick >= tTile0,
+  );
+  T.expectTrue(
+    hitTileFar.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tTile0,
+  );
+
+  // 2. Move widget IID(1) into tile (5, 3) overlapping (680, 405) -> both wake!
+  tCross = ctx.getTick().value;
+  geom.writeArray(
+    ctx,
+    SKStore.IID(1),
+    Array[
+      SKStore.SpatialEntry(
+        SKStore.Rect(670.0, 400.0, 30.0, 20.0),
+        SKStore.IntFile(11),
+      ),
+    ],
+  );
+  ctx.update();
+  T.expectEq(hitTile0.unsafeGet(ctx, SKStore.UnitID::singleton).value, "");
+  T.expectEq(hitTileFar.unsafeGet(ctx, SKStore.UnitID::singleton).value, "1,3");
+  T.expectTrue(
+    hitTileFar.unsafeGet(ctx, SKStore.UnitID::singleton).tick >= tCross,
+  );
+
+  // 3. Multi-increment random geometry stress vs linear scan oracle (30 steps).
+  oracle = mutable Map<Int, SKStore.Rect>[
+    1 => SKStore.Rect(670.0, 400.0, 30.0, 20.0),
+    2 => SKStore.Rect(100.0, 100.0, 60.0, 60.0),
+    3 => SKStore.Rect(650.0, 390.0, 80.0, 40.0),
+    4 => SKStore.Rect(-100.0, -50.0, 80.0, 40.0),
+  ];
+  seed = 7774321;
+  nextRand = () -> {
+    !seed = (seed * 1103515245 + 12345).and(0x7fffffff);
+    seed
+  };
+  for (_ in Range(0, 30)) {
+    k = 1 + (nextRand() % 20);
+    if (nextRand() % 4 == 0) {
+      _ = oracle.maybeRemove(k);
+      geom.writeArray(ctx, SKStore.IID(k), Array[])
+    } else {
+      x = ((nextRand() % 900) - 200).toFloat();
+      y = ((nextRand() % 700) - 150).toFloat();
+      w = (nextRand() % 220).toFloat(); // includes 0-width empty rects
+      h = (nextRand() % 180).toFloat();
+      r = SKStore.Rect(x, y, w, h);
+      oracle.set(k, r);
+      geom.writeArray(
+        ctx,
+        SKStore.IID(k),
+        Array[SKStore.SpatialEntry(r, SKStore.IntFile(k))],
+      )
+    };
+    ctx.update();
+
+    qx = ((nextRand() % 800) - 150).toFloat();
+    qy = ((nextRand() % 600) - 100).toFloat();
+    qRect = SKStore.Rect(qx, qy, 260.0, 200.0);
+
+    expPt = mutable Vector<Int>[];
+    expRect = mutable Vector<Int>[];
+    for (id => r in oracle) {
+      if (r.containsPoint(qx, qy)) expPt.push(id);
+      if (r.intersects(qRect)) expRect.push(id)
+    };
+    expPt.sort();
+    expRect.sort();
+    T.expectEq(
+      spatial.unsafeAtPoint(ctx, qx, qy).map(p -> p.i0.value),
+      expPt.toArray(),
+    );
+    T.expectEq(
+      spatial.unsafeInRect(ctx, qRect).map(p -> p.i0.value),
+      expRect.toArray(),
+    )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Combined multi-dir integration pipeline:
+//    MonoidSeqDir + SetDir (+ SetDir::project) + LHandle + MHandle +
+//    EHandle.map + PrefixScanDir + DynamicSlice + SpatialDir + EagerFilter +
+//    FeedHandle + mclone snapshot in one single reactive DAG!
+// ---------------------------------------------------------------------------
+
+private class ComboRowInfo(
+  id: SKStore.IID,
+  height: Int,
+  selected: Bool,
+  textLen: Int,
+) extends SKStore.File
+
+@test
+fun testCombinedAllDirTypesReactivePipeline(): void {
+  ctx = SKStore.Context::mcreate{};
+
+  // 1. Input sequence (MonoidSeqDir) of 40 lines with variable heights.
+  initLines = Array::fillBy(40, i ->
+    PrimLineFile(`row_${i}`, 20 + (i % 3) * 10)
+  );
+  docSeq = SKStore.MonoidSeqDir::create(
+    ctx,
+    PrimLineFile::type,
+    SKStore.DirName::create("/combo_seq/"),
+    SKStore.Monoid::intSum(),
+    f ~> f.height,
+    initLines,
+  );
+
+  // 2. Sparse selection set (SetDir) + scrollY input.
+  selectedSet = SKStore.SetDir::create(
+    ctx,
+    SKStore.IID::keyType,
+    SKStore.DirName::create("/combo_sel/"),
+    Array[SKStore.IID(2), SKStore.IID(15)],
+  );
+  scrollIn = ctx.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/combo_scroll/"),
+    Array[(SKStore.UnitID::singleton, SKStore.IntFile(0))],
+  );
+
+  // 2b. FixpointDir computing a 2-hop reachability set starting from
+  //     `selectedSet` (id -> id + 1 when id % 2 == 0) so FixpointDir interacts
+  //     directly with SetDir, LHandle, MHandle, PrefixScanDir, DynamicSlice,
+  //     SpatialDir, EagerFilter, and FeedHandle in the same DAG!
+  fpReached = SKStore.FixpointDir::create(
+    SKStore.IID::keyType,
+    SKStore.VoidFile::type,
+    ctx,
+    selectedSet.toEHandle(),
+    SKStore.DirName::create("/combo_fp/"),
+    (id, _vs) ~> Array[id],
+    (_c, id) ~> {
+      edges = if (id.value % 2 == 0) {
+        Array[SKStore.IID(id.value + 1)]
+      } else {
+        Array[]
+      };
+      SKStore.FixpointStep(Array[SKStore.VoidFile()], edges)
+    },
+  );
+  highlightedSet = SKStore.SetDir::fromHandle(fpReached);
+
+  // 3. Lazy parser (LHandle) reading docSeq.getById + highlightedSet.contains,
+  //    followed by memoized MHandle cutting off identical summaries.
+  lazyInfo = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    ComboRowInfo::type,
+    ctx,
+    SKStore.DirName::create("/combo_lazy/"),
+    (c, _self, id) ~> {
+      docSeq.getById(c, id) match {
+      | None() -> Array[]
+      | Some(line) ->
+        Array[
+          ComboRowInfo(
+            id,
+            line.height,
+            highlightedSet.contains(c, id),
+            line.text.length(),
+          ),
+        ]
+      }
+    },
+  );
+  memoHeight = SKStore.MHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/combo_mhandle/"),
+    (c, _self, id) ~> {
+      lazyInfo.maybeGet(c, id) match {
+      | None() -> Array[]
+      | Some(info) ->
+        // Selected rows get +5px extra highlight padding.
+        Array[SKStore.IntFile(info.height + if (info.selected) 5 else 0)]
+      }
+    },
+  );
+
+  // 4. EHandle derived via mapById (reads MHandle) + SetDir::project of tall rows.
+  //    Also attach a separate MHandle-only observer to verify MHandle cut-off
+  //    on text-only edits (which do not change effective height).
+  rowHeights = docSeq.mapById(
+    SKStore.IID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/combo_heights/"),
+    (c, w, id, _line) ~> {
+      h = memoHeight.get(c, id).value;
+      w.set(id, PrimTickedInt(h, c.getTick().value))
+    },
+  );
+  id0Probe = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/combo_id0_probe/"),
+    Array[(SKStore.IID(0), SKStore.VoidFile())],
+  );
+  memoHeightObs = id0Probe.map(
+    SKStore.IID::keyType,
+    PrimTickedInt::type,
+    ctx,
+    SKStore.DirName::create("/combo_mhandle_obs/"),
+    (c, w, id, _vs) ~> {
+      w.set(id, PrimTickedInt(memoHeight.get(c, id).value, c.getTick().value))
+    },
+  );
+  tallSet = SKStore.SetDir::project(
+    ctx,
+    SKStore.IID::keyType,
+    rowHeights,
+    SKStore.DirName::create("/combo_tall/"),
+    (id, f) ~> if (f.value >= 35) Array[id] else Array[],
+  );
+
+  // 5. EagerFilter: top-3 tall rows (capacity = 3).
+  topTall = rowHeights.filter(
+    ctx,
+    SKStore.DirName::create("/combo_top_tall/"),
+    3,
+    (c, id, _f) ~> tallSet.contains(c, id),
+    _ ~> 1,
+    (f, _) ~> f,
+    None(),
+  );
+
+  // 6. PrefixScanDir over rowHeights (by IID order) computing cumulative Y offsets.
+  yScan = SKStore.PrefixScanDir::create(
+    ctx,
+    rowHeights,
+    SKStore.DirName::create("/combo_yscan/"),
+    SKStore.Monoid::intSum(),
+    (_id, f) ~> f.value,
+  );
+
+  // 7. Reactive viewport window derived from scrollY + yScan.lowerBound!
+  viewportHeight = 120;
+  windowDir = scrollIn.map(
+    SKStore.UnitID::keyType,
+    SKStore.SliceWindowFile::type,
+    ctx,
+    SKStore.DirName::create("/combo_win/"),
+    (c, w, k, vs) ~> {
+      scrollY = vs.first.value;
+      firstOpt = yScan.lowerBound(c, totalY ~> totalY > scrollY).map(p -> p.i0);
+      lastOpt = yScan
+        .lowerBound(c, totalY ~> totalY >= scrollY + viewportHeight)
+        .map(p -> p.i0);
+      winFile = firstOpt match {
+      | None() -> SKStore.SliceWindowFile::empty()
+      | Some(firstId) ->
+        endId = lastOpt.default(SKStore.IID(1000000));
+        SKStore.SliceWindowFile::between(firstId, endId)
+      };
+      w.set(k, winFile)
+    },
+  );
+
+  // 8. DynamicSlice over rowHeights driven by the PrefixScanDir-computed window!
+  visibleRows = rowHeights.dynamicSlice(
+    ctx,
+    windowDir,
+    SKStore.DirName::create("/combo_vis/"),
+  );
+
+  // 9. Geometry EHandle -> SpatialDir built on top of DynamicSlice + PrefixScanDir!
+  visibleGeom = visibleRows.map(
+    SKStore.IID::keyType,
+    SKStore.SpatialEntry::type,
+    ctx,
+    SKStore.DirName::create("/combo_geom/"),
+    (c, w, id, vs) ~> {
+      hFile = vs.first;
+      y0 = yScan.prefixBefore(c, id).toFloat();
+      h = hFile.value.toFloat();
+      w.set(id, SKStore.SpatialEntry(SKStore.Rect(0.0, y0, 300.0, h), hFile))
+    },
+  );
+  spatial = SKStore.SpatialDir::create(
+    ctx,
+    visibleGeom,
+    SKStore.DirName::create("/combo_spatial/"),
+    100.0,
+  );
+
+  // 10. FeedHandle observing visibleRows deltas!
+  visFeed = SKStore.FeedHandle::create(
+    ctx,
+    SKStore.DirName::create("/combo_feed/"),
+    visibleRows,
+  );
+
+  ctx.update();
+
+  // Helper: compute exact oracle state directly from docSeq + selectedSet + scrollY.
+  verifyOracle = (c: mutable SKStore.Context, scrollY: Int) -> {
+    rows = mutable Vector<(Int, Int)>[];
+    for ((id, line) in docSeq.unsafeToArray(c)) {
+      // FixpointDir adds `id + 1` whenever an even `id` is in `selectedSet`.
+      highlighted =
+        selectedSet.unsafeContains(c, id) ||
+        (id.value % 2 == 1 &&
+          selectedSet.unsafeContains(c, SKStore.IID(id.value - 1)));
+      rows.push((id.value, line.height + if (highlighted) 5 else 0))
+    };
+    rows.sortBy(p ~> p.i0);
+
+    // Expected prefix sums & window bounds.
+    yOffsets = mutable Map<Int, Int>[];
+    acc = 0;
+    firstIdOpt: ?Int = None();
+    lastIdOpt: ?Int = None();
+    tallIds = mutable Vector<Int>[];
+    for ((id, h) in rows) {
+      yOffsets.set(id, acc);
+      !acc = acc + h;
+      if (firstIdOpt.isNone() && acc > scrollY) !firstIdOpt = Some(id);
+      if (lastIdOpt.isNone() && acc >= scrollY + viewportHeight) {
+        !lastIdOpt = Some(id)
+      };
+      if (h >= 35) tallIds.push(id)
+    };
+    T.expectEq(yScan.unsafeTotal(c), acc);
+
+    // Check EagerFilter top-3 tall rows.
+    expTopTall = if (tallIds.size() <= 3) {
+      tallIds.toArray()
+    } else {
+      Array::fillBy(3, i -> tallIds[i])
+    };
+    actTopTall = mutable Vector<Int>[];
+    for ((k, vs) in topTall.items(c)) {
+      if (vs.next().isSome()) actTopTall.push(k.value)
+    };
+    T.expectEq(actTopTall.toArray(), expTopTall);
+
+    // Check DynamicSlice visible rows.
+    expVis = mutable Vector<(Int, Int)>[];
+    firstIdOpt.each(lo -> {
+      hi = lastIdOpt.default(1000000);
+      for ((id, h) in rows) {
+        if (id >= lo && id <= hi) expVis.push((id, h))
+      }
+    });
+    actVis = mutable Vector<(Int, Int)>[];
+    for ((k, vs) in visibleRows.items(c)) {
+      vs.next().each(f -> actVis.push((k.value, f.value)))
+    };
+    T.expectEq(actVis.toArray(), expVis.toArray());
+
+    // Check SpatialDir.atPoint and inRect on visible rows!
+    queryY = (scrollY + 50).toFloat();
+    expHit = mutable Vector<Int>[];
+    for ((id, h) in expVis) {
+      r = SKStore.Rect(0.0, yOffsets[id].toFloat(), 300.0, h.toFloat());
+      if (r.containsPoint(100.0, queryY)) expHit.push(id)
+    };
+    T.expectEq(
+      spatial.unsafeAtPoint(c, 100.0, queryY).map(p -> p.i0.value),
+      expHit.toArray(),
+    );
+    vpRect = SKStore.Rect(
+      0.0,
+      scrollY.toFloat(),
+      300.0,
+      viewportHeight.toFloat(),
+    );
+    expInRect = mutable Vector<Int>[];
+    for ((id, h) in expVis) {
+      r = SKStore.Rect(0.0, yOffsets[id].toFloat(), 300.0, h.toFloat());
+      if (r.intersects(vpRect)) expInRect.push(id)
+    };
+    T.expectEq(
+      spatial.unsafeInRect(c, vpRect).map(p -> p.i0.value),
+      expInRect.toArray(),
+    )
+  };
+
+  verifyOracle(ctx, 0);
+
+  // Isolation check 1: moveById on docSeq must NOT wake rowHeights (mapById)!
+  tMove = ctx.getTick().value;
+  T.expectTrue(docSeq.moveById(ctx, SKStore.IID(5), 25));
+  ctx.update();
+  for (i in Range(0, 40)) {
+    T.expectTrue(rowHeights.unsafeGet(ctx, SKStore.IID(i)).tick < tMove)
+  };
+  verifyOracle(ctx, 0);
+
+  // Isolation check 2: edit text of IID(0) WITHOUT changing height ->
+  // MHandle cuts off (memoHeightObs does NOT wake) AND PrefixScanDir cuts off
+  // (yScan total/prefixes do not change)!
+  tTextOnly = ctx.getTick().value;
+  T.expectTrue(
+    docSeq.updateById(ctx, SKStore.IID(0), PrimLineFile("edited_same_h", 20)),
+  );
+  ctx.update();
+  T.expectTrue(memoHeightObs.unsafeGet(ctx, SKStore.IID(0)).tick < tTextOnly);
+  verifyOracle(ctx, 0);
+
+  // Isolation check 3: scrollY change must NOT wake rowHeights, and FeedHandle
+  // emits a FeedDelta for the sliding visible window!
+  tScroll = ctx.getTick();
+  scrollIn.writeArray(
+    ctx,
+    SKStore.UnitID::singleton,
+    Array[SKStore.IntFile(150)],
+  );
+  ctx.update();
+  for (i in Range(0, 40)) {
+    T.expectTrue(rowHeights.unsafeGet(ctx, SKStore.IID(i)).tick < tScroll.value)
+  };
+  visFeed.changesAfter(ctx, tScroll) match {
+  | SKStore.FeedDelta(ks, _) -> T.expectFalse(ks.isEmpty())
+  | SKStore.FeedReset _ -> invariant_violation("Expected FeedDelta on scrollY")
+  };
+  verifyOracle(ctx, 150);
+
+  // Multi-increment randomized trajectory across all primitives (30 steps)
+  // with a snapshot mclone check halfway through.
+  curScroll = 150;
+  seed = 3141592;
+  nextRand = () -> {
+    !seed = (seed * 1103515245 + 12345).and(0x7fffffff);
+    seed
+  };
+  for (step in Range(0, 30)) {
+    op = nextRand() % 6;
+    if (op == 0) {
+      // Scroll viewport.
+      !curScroll = nextRand() % 900;
+      scrollIn.writeArray(
+        ctx,
+        SKStore.UnitID::singleton,
+        Array[SKStore.IntFile(curScroll)],
+      )
+    } else if (op == 1) {
+      // Toggle selection on a random existing id.
+      arr = docSeq.unsafeToArray(ctx);
+      if (!arr.isEmpty()) {
+        id = arr[nextRand() % arr.size()].i0;
+        _ = selectedSet.toggle(ctx, id)
+      }
+    } else if (op == 2) {
+      // Insert a new line at random position.
+      idx = nextRand() % (docSeq.unsafeSize(ctx) + 1);
+      h = 15 + (nextRand() % 4) * 10;
+      _ = docSeq.insertAt(ctx, idx, PrimLineFile(`ins_${step}`, h))
+    } else if (op == 3) {
+      // Update height of an existing line.
+      arr = docSeq.unsafeToArray(ctx);
+      if (!arr.isEmpty()) {
+        id = arr[nextRand() % arr.size()].i0;
+        h = 15 + (nextRand() % 4) * 10;
+        _ = docSeq.updateById(ctx, id, PrimLineFile(`upd_${step}`, h))
+      }
+    } else if (op == 4) {
+      // Reorder a line via moveById.
+      n = docSeq.unsafeSize(ctx);
+      if (n >= 2) {
+        arr = docSeq.unsafeToArray(ctx);
+        id = arr[nextRand() % n].i0;
+        _ = docSeq.moveById(ctx, id, nextRand() % n)
+      }
+    } else {
+      // Delete a line (keep >= 5 lines).
+      n = docSeq.unsafeSize(ctx);
+      if (n > 5) {
+        arr = docSeq.unsafeToArray(ctx);
+        id = arr[nextRand() % n].i0;
+        _ = docSeq.removeById(ctx, id)
+      }
+    };
+    ctx.update();
+    verifyOracle(ctx, curScroll);
+
+    if (step == 15) {
+      snap = ctx.mclone();
+      scrollIn.writeArray(
+        snap,
+        SKStore.UnitID::singleton,
+        Array[SKStore.IntFile(0)],
+      );
+      _ = selectedSet.toggle(snap, SKStore.IID(0));
+      snap.update();
+      verifyOracle(snap, 0);
+      // Original context completely unaffected by snap mutations.
+      verifyOracle(ctx, curScroll)
+    }
+  }
+}
+
+@test
+fun testIncrementalPrimitivesPass1Regressions(): void {
+  // P1: MonoidSeqDir::lowerBound must register a value dep so updateById with
+  // unchanged measure wakes observers and delivers the updated value!
+  {
+    ctx = SKStore.Context::mcreate{};
+    seq = SKStore.MonoidSeqDir::create(
+      ctx,
+      PrimLineFile::type,
+      SKStore.DirName::create("/p1_seq/"),
+      SKStore.Monoid::intSum(),
+      f ~> f.height,
+      Array[
+        PrimLineFile("line0", 10),
+        PrimLineFile("line1", 20),
+        PrimLineFile("line2", 30),
+      ],
+    );
+    unitIn = ctx.mkdir(
+      SKStore.UnitID::keyType,
+      SKStore.VoidFile::type,
+      SKStore.DirName::create("/p1_u/"),
+      Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+    );
+    lbObs = unitIn.map(
+      SKStore.UnitID::keyType,
+      SKStore.StringFile::type,
+      ctx,
+      SKStore.DirName::create("/p1_lb/"),
+      (c, w, k, _vs) ~> {
+        txt = seq.lowerBound(c, acc ~> acc >= 25) match {
+        | Some((_, _, v, _)) -> v.text
+        | None() -> "none"
+        };
+        w.set(k, SKStore.StringFile(txt))
+      },
+    );
+    ctx.update();
+    T.expectEq(lbObs.unsafeGet(ctx, SKStore.UnitID::singleton).value, "line1");
+    // Edit text of line1 WITHOUT changing height (measure stays 20)!
+    T.expectTrue(
+      seq.updateById(ctx, SKStore.IID(1), PrimLineFile("line1_edited", 20)),
+    );
+    ctx.update();
+    T.expectEq(
+      lbObs.unsafeGet(ctx, SKStore.UnitID::singleton).value,
+      "line1_edited",
+    )
+  };
+
+  // P2: OrderKey stays 1 Int deep on 10k appends & 10k prepends, and bounded
+  // via transparent renumbering under repeated insertions at the same cursor!
+  {
+    ctx = SKStore.Context::mcreate{};
+    seq = SKStore.SeqDir::create(
+      ctx,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/p2_seq/"),
+    );
+    for (i in Range(0, 10000)) {
+      _ = seq.pushBack(ctx, SKStore.IntFile(i))
+    };
+    T.expectEq(seq.unsafeSize(ctx), 10000);
+    T.expectEq(seq.inner.unsafeMaxOrderKeyDepth(ctx), 1);
+    for (i in Range(0, 10000)) {
+      _ = seq.insertAt(ctx, 0, SKStore.IntFile(-i - 1))
+    };
+    T.expectEq(seq.unsafeSize(ctx), 20000);
+    T.expectEq(seq.inner.unsafeMaxOrderKeyDepth(ctx), 1);
+
+    // Repeated same-cursor insertions (500 times at index 1) trigger clean
+    // renumbering and keep depth bounded (<= 16) with exact ordering!
+    ctx2 = SKStore.Context::mcreate{};
+    seq2 = SKStore.SeqDir::create(
+      ctx2,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/p2_cursor/"),
+      Array[SKStore.IntFile(0), SKStore.IntFile(99999)],
+    );
+    for (i in Range(1, 501)) {
+      _ = seq2.insertAt(ctx2, 1, SKStore.IntFile(i))
+    };
+    T.expectEq(seq2.unsafeSize(ctx2), 502);
+    T.expectTrue(seq2.inner.unsafeMaxOrderKeyDepth(ctx2) <= 16);
+    arr2 = seq2.unsafeToArray(ctx2);
+    T.expectEq(arr2[0].i1.value, 0);
+    T.expectEq(arr2[1].i1.value, 500);
+    T.expectEq(arr2[500].i1.value, 1);
+    T.expectEq(arr2[501].i1.value, 99999)
+  };
+
+  // P3, P4, P11.1, P10: SpatialDir NaN/Inf/oversized safety, multi-valued key
+  // preservation in inRect/unsafeInRect, negative boundaries, non-pow2 tileSize
+  // 1-ULP boundary, and tracked inRect reactivity!
+  {
+    ctx = SKStore.Context::mcreate{};
+    geom = ctx.mkdirMulti(
+      SKStore.IID::keyType,
+      SKStore.SpatialEntry::fileType(),
+      SKStore.DirName::create("/p3_geom/"),
+      Array[
+        // Multi-valued key IID(1) with TWO intersecting rects (P4)!
+        (
+          SKStore.IID(1),
+          Array[
+            SKStore.SpatialEntry(
+              SKStore.Rect(10.0, 10.0, 30.0, 30.0),
+              SKStore.IntFile(101),
+            ),
+            SKStore.SpatialEntry(
+              SKStore.Rect(20.0, 20.0, 30.0, 30.0),
+              SKStore.IntFile(102),
+            ),
+          ],
+        ),
+        // Non-finite Rects (NaN / Inf) must be safely ignored as empty (P3)!
+        (
+          SKStore.IID(2),
+          Array[
+            SKStore.SpatialEntry(
+              SKStore.Rect(Float::nan, 0.0, 10.0, 10.0),
+              SKStore.IntFile(201),
+            ),
+            SKStore.SpatialEntry(
+              SKStore.Rect(0.0, 0.0, Float::inf, 10.0),
+              SKStore.IntFile(202),
+            ),
+          ],
+        ),
+        // Oversized giant Rect must land in oversized bucket without OOM (P3)!
+        (
+          SKStore.IID(3),
+          Array[
+            SKStore.SpatialEntry(
+              SKStore.Rect(0.0, 0.0, 1e9, 1e9),
+              SKStore.IntFile(301),
+            ),
+          ],
+        ),
+        // Negative boundary Rect [-128.0, 0.0) x [-128.0, 0.0).
+        (
+          SKStore.IID(4),
+          Array[
+            SKStore.SpatialEntry(
+              SKStore.Rect(-128.0, -128.0, 128.0, 128.0),
+              SKStore.IntFile(401),
+            ),
+          ],
+        ),
+      ],
+    );
+    spatial = SKStore.SpatialDir::create(
+      ctx,
+      geom,
+      SKStore.DirName::create("/p3_tiles/"),
+      128.0,
+    );
+    unitIn = ctx.mkdir(
+      SKStore.UnitID::keyType,
+      SKStore.VoidFile::type,
+      SKStore.DirName::create("/p3_u/"),
+      Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+    );
+    rectObs = unitIn.map(
+      SKStore.UnitID::keyType,
+      PrimTickedStr::type,
+      ctx,
+      SKStore.DirName::create("/p3_rect_obs/"),
+      (c, w, k, _vs) ~> {
+        vals = spatial
+          .inRect(c, SKStore.Rect(0.0, 0.0, 60.0, 60.0))
+          .map(t -> t.i2.value.toString())
+          .join(",");
+        w.set(k, PrimTickedStr(vals, c.getTick().value))
+      },
+    );
+    ctx.update();
+    // Both multi-valued entries (101, 102) AND oversized entry (301) returned!
+    T.expectEq(
+      rectObs.unsafeGet(ctx, SKStore.UnitID::singleton).value,
+      "101,102,301",
+    );
+    uHits = spatial
+      .unsafeInRect(ctx, SKStore.Rect(0.0, 0.0, 60.0, 60.0))
+      .map(t -> t.i2.value);
+    T.expectEq(uHits, Array[101, 102, 301]);
+    // Giant query rect finishes cleanly without dense tile enumeration!
+    giantHits = spatial
+      .unsafeInRect(ctx, SKStore.Rect(-1e9, -1e9, 2e9, 2e9))
+      .map(t -> t.i2.value);
+    T.expectEq(giantHits, Array[101, 102, 301, 401]);
+    // NaN / Inf point queries return empty without trapping!
+    T.expectEq(spatial.unsafeAtPoint(ctx, Float::nan, 10.0).size(), 0);
+    T.expectEq(spatial.unsafeAtPoint(ctx, Float::inf, 10.0).size(), 0);
+    // Negative tile boundary checks: (-128.0, -128.0) inside IID(4), (0.0, 0.0) outside IID(4).
+    T.expectTrue(
+      spatial.unsafeAtPoint(ctx, -128.0, -128.0).any(t ->
+        t.i0 == SKStore.IID(4)
+      ),
+    );
+    T.expectFalse(
+      spatial.unsafeAtPoint(ctx, 0.0, 0.0).any(t -> t.i0 == SKStore.IID(4)),
+    );
+    // Tracked inRect reactivity: edit far-away tile (does NOT wake rectObs),
+    // then edit inside query rect (DOES wake rectObs)!
+    tFar = ctx.getTick().value;
+    geom.writeArray(
+      ctx,
+      SKStore.IID(50),
+      Array[
+        SKStore.SpatialEntry(
+          SKStore.Rect(5000.0, 5000.0, 10.0, 10.0),
+          SKStore.IntFile(500),
+        ),
+      ],
+    );
+    ctx.update();
+    T.expectTrue(rectObs.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tFar);
+    geom.writeArray(
+      ctx,
+      SKStore.IID(51),
+      Array[
+        SKStore.SpatialEntry(
+          SKStore.Rect(15.0, 15.0, 5.0, 5.0),
+          SKStore.IntFile(510),
+        ),
+      ],
+    );
+    ctx.update();
+    T.expectEq(
+      rectObs.unsafeGet(ctx, SKStore.UnitID::singleton).value,
+      "101,102,301,510",
+    );
+
+    // P11.1 / P2-4(1): non-power-of-2 tileSize (0.7) with endCoord = 3.5 where
+    // `prevFloat(3.5) / 0.7` rounds UP to 5.0 (`floor == 5.0 == 3.5 / 0.7`).
+    g07 = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.SpatialEntry::fileType(),
+      SKStore.DirName::create("/p11_g07/"),
+      Array[
+        (
+          SKStore.IID(1),
+          SKStore.SpatialEntry(
+            SKStore.Rect(0.0, 0.0, 3.5, 3.5),
+            SKStore.IntFile(1),
+          ),
+        ),
+        // Extreme finite coordinates (1e300) routed safely to oversized bucket.
+        (
+          SKStore.IID(2),
+          SKStore.SpatialEntry(
+            SKStore.Rect(1e300, 1e300, 1e290, 1e290),
+            SKStore.IntFile(2),
+          ),
+        ),
+      ],
+    );
+    sp07 = SKStore.SpatialDir::create(
+      ctx,
+      g07,
+      SKStore.DirName::create("/p11_sp07/"),
+      0.7,
+    );
+    ctx.update();
+    justBelow35 = Float::fromBits((3.5).toBits() - 1);
+    T.expectEq(Math.floor(justBelow35 / 0.7), 5.0);
+    T.expectEq(sp07.unsafeAtPoint(ctx, justBelow35, 1.0).size(), 1);
+    T.expectEq(sp07.unsafeAtPoint(ctx, 1e300, 1e300).size(), 1);
+
+    // P4 / P2-4(2): multi-valued key with 2 rects each spanning 4 tiles ->
+    // deduplicated across tiles to exactly 2 hits (not 1, not 8).
+    gMulti4 = ctx.mkdirMulti(
+      SKStore.IID::keyType,
+      SKStore.SpatialEntry::fileType(),
+      SKStore.DirName::create("/p4_multi4/"),
+      Array[
+        (
+          SKStore.IID(99),
+          Array[
+            SKStore.SpatialEntry(
+              SKStore.Rect(100.0, 100.0, 60.0, 60.0),
+              SKStore.IntFile(901),
+            ),
+            SKStore.SpatialEntry(
+              SKStore.Rect(110.0, 110.0, 60.0, 60.0),
+              SKStore.IntFile(902),
+            ),
+          ],
+        ),
+      ],
+    );
+    spMulti4 = SKStore.SpatialDir::create(
+      ctx,
+      gMulti4,
+      SKStore.DirName::create("/p4_sp_multi4/"),
+      128.0,
+    );
+    ctx.update();
+    m4Hits = spMulti4
+      .unsafeInRect(ctx, SKStore.Rect(90.0, 90.0, 100.0, 100.0))
+      .map(t -> t.i2.value);
+    T.expectEq(m4Hits, Array[901, 902])
+  };
+
+  // P5: MonoidSeqDir::moveById commutative short-circuit must NOT wake
+  // prefixBeforeIndex(q) for q > hi or rangeAggregateIndex(a, b) containing [lo, hi]!
+  {
+    ctx = SKStore.Context::mcreate{};
+    seq = SKStore.MonoidSeqDir::create(
+      ctx,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/p5_seq/"),
+      SKStore.Monoid::intSum(),
+      f ~> f.value,
+      Array[
+        SKStore.IntFile(10),
+        SKStore.IntFile(20),
+        SKStore.IntFile(30),
+        SKStore.IntFile(40),
+        SKStore.IntFile(50),
+      ],
+    );
+    unitIn = ctx.mkdir(
+      SKStore.UnitID::keyType,
+      SKStore.VoidFile::type,
+      SKStore.DirName::create("/p5_u/"),
+      Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+    );
+    prefAfter = unitIn.map(
+      SKStore.UnitID::keyType,
+      PrimTickedInt::type,
+      ctx,
+      SKStore.DirName::create("/p5_pref_after/"),
+      (c, w, k, _vs) ~>
+        w.set(k, PrimTickedInt(seq.prefixBeforeIndex(c, 4), c.getTick().value))
+      ,
+    );
+    rangeSpan = unitIn.map(
+      SKStore.UnitID::keyType,
+      PrimTickedInt::type,
+      ctx,
+      SKStore.DirName::create("/p5_range_span/"),
+      (c, w, k, _vs) ~>
+        w.set(
+          k,
+          PrimTickedInt(seq.rangeAggregateIndex(c, 1, 4), c.getTick().value),
+        )
+      ,
+    );
+    prefInside = unitIn.map(
+      SKStore.UnitID::keyType,
+      PrimTickedInt::type,
+      ctx,
+      SKStore.DirName::create("/p5_pref_inside/"),
+      (c, w, k, _vs) ~>
+        w.set(k, PrimTickedInt(seq.prefixBeforeIndex(c, 2), c.getTick().value))
+      ,
+    );
+    ctx.update();
+    T.expectEq(prefAfter.unsafeGet(ctx, SKStore.UnitID::singleton).value, 100);
+    T.expectEq(rangeSpan.unsafeGet(ctx, SKStore.UnitID::singleton).value, 90);
+    T.expectEq(prefInside.unsafeGet(ctx, SKStore.UnitID::singleton).value, 30);
+
+    // Move index 1 (val=20) to index 3 (lo=1, hi=3): span [1..3] sum stays 90!
+    tMove = ctx.getTick().value;
+    T.expectTrue(seq.moveById(ctx, SKStore.IID(1), 3));
+    ctx.update();
+    // prefAfter ([0, 3]) and rangeSpan ([1, 3]) contain [1, 3] -> ZERO wake!
+    T.expectTrue(
+      prefAfter.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tMove,
+    );
+    T.expectTrue(
+      rangeSpan.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tMove,
+    );
+    // prefInside ([0, 1]) partially overlaps [1, 3] -> MUST wake (10+30=40)!
+    T.expectEq(prefInside.unsafeGet(ctx, SKStore.UnitID::singleton).value, 40)
+  };
+
+  // P6: IntervalTree::queryRange on inverted range (qLo > qHi) returns empty!
+  {
+    it: SKStore.IntervalTree<Int, Int> = SKStore.IntervalTree::empty()
+      .insert(0, 10, 1)
+      .insert(4, 6, 2);
+    out = mutable Vector<Int>[];
+    it.queryRange(6, 4, out);
+    T.expectEq(out.size(), 0)
+  };
+
+  // P8: Two concurrent DynamicSlices on the same source + inverted window!
+  {
+    ctx = SKStore.Context::mcreate{};
+    src = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/p8_src/"),
+      Array::fillBy(20, i -> (SKStore.IID(i), SKStore.IntFile(i))),
+    );
+    w1 = ctx.mkdir(
+      SKStore.UnitID::keyType,
+      SKStore.SliceWindowFile::fileType(),
+      SKStore.DirName::create("/p8_w1/"),
+      Array[
+        (
+          SKStore.UnitID::singleton,
+          SKStore.SliceWindowFile::between(SKStore.IID(0), SKStore.IID(4)),
+        ),
+      ],
+    );
+    w2 = ctx.mkdir(
+      SKStore.UnitID::keyType,
+      SKStore.SliceWindowFile::fileType(),
+      SKStore.DirName::create("/p8_w2/"),
+      Array[
+        (
+          SKStore.UnitID::singleton,
+          SKStore.SliceWindowFile::between(SKStore.IID(10), SKStore.IID(14)),
+        ),
+      ],
+    );
+    s1 = src.dynamicSlice(ctx, w1, SKStore.DirName::create("/p8_s1/"));
+    s2 = src.dynamicSlice(ctx, w2, SKStore.DirName::create("/p8_s2/"));
+    ctx.update();
+    T.expectEq(s1.size(ctx), 5);
+    T.expectEq(s2.size(ctx), 5);
+
+    // Slide s1 to [5, 9] and invert w2 to [14, 10] (empty).
+    w1.writeArray(
+      ctx,
+      SKStore.UnitID::singleton,
+      Array[SKStore.SliceWindowFile::between(SKStore.IID(5), SKStore.IID(9))],
+    );
+    w2.writeArray(
+      ctx,
+      SKStore.UnitID::singleton,
+      Array[SKStore.SliceWindowFile::between(SKStore.IID(14), SKStore.IID(10))],
+    );
+    ctx.update();
+    T.expectEq(s1.size(ctx), 5);
+    T.expectEq(s1.unsafeMaybeGet(ctx, SKStore.IID(0)), None());
+    T.expectEq(s1.unsafeGet(ctx, SKStore.IID(5)).value, 5);
+    T.expectEq(s2.size(ctx), 0)
+  };
+
+  // P10 & P11.3: SetDir::project with duplicate keys in same source + SetDir::replace overlap!
+  {
+    ctx = SKStore.Context::mcreate{};
+    raw = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.StringFile::type,
+      SKStore.DirName::create("/p10_set_raw/"),
+      Array[(SKStore.IID(1), SKStore.StringFile("10,10,20"))],
+    );
+    proj = SKStore.SetDir::project(
+      ctx,
+      SKStore.IID::keyType,
+      raw,
+      SKStore.DirName::create("/p10_set_proj/"),
+      (_k, f) ~> f.value.split(",").map(s -> SKStore.IID(s.toInt())).toArray(),
+    );
+    ctx.update();
+    T.expectTrue(proj.unsafeContains(ctx, SKStore.IID(10)));
+    T.expectTrue(proj.unsafeContains(ctx, SKStore.IID(20)));
+    // Remove source 1 -> IID(10) drops cleanly to absent (not stuck at count 1)!
+    raw.writeArray(ctx, SKStore.IID(1), Array[]);
+    ctx.update();
+    T.expectFalse(proj.unsafeContains(ctx, SKStore.IID(10)));
+
+    // SetDir::replace with overlapping key IID(1) must not wake observer of IID(1)!
+    s = SKStore.SetDir::create(
+      ctx,
+      SKStore.IID::keyType,
+      SKStore.DirName::create("/p11_rep_set/"),
+      Array[SKStore.IID(1), SKStore.IID(2)],
+    );
+    u = ctx.mkdir(
+      SKStore.UnitID::keyType,
+      SKStore.VoidFile::type,
+      SKStore.DirName::create("/p11_rep_u/"),
+      Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+    );
+    obs1 = u.map(
+      SKStore.UnitID::keyType,
+      PrimTickedInt::type,
+      ctx,
+      SKStore.DirName::create("/p11_rep_obs1/"),
+      (c, w, k, _vs) ~>
+        w.set(
+          k,
+          PrimTickedInt(
+            if (s.contains(c, SKStore.IID(1))) 1 else 0,
+            c.getTick().value,
+          ),
+        )
+      ,
+    );
+    ctx.update();
+    tRep = ctx.getTick().value;
+    s.replace(
+      ctx,
+      Array[SKStore.IID(1), SKStore.IID(3)],
+      Array[SKStore.IID(1), SKStore.IID(2)],
+    );
+    ctx.update();
+    T.expectTrue(obs1.unsafeGet(ctx, SKStore.UnitID::singleton).tick < tRep);
+    T.expectFalse(s.unsafeContains(ctx, SKStore.IID(2)));
+    T.expectTrue(s.unsafeContains(ctx, SKStore.IID(3)));
+
+    // P2-4(2): SetDir::project with 2 sources + partial edit ("10,10,20" -> "10").
+    raw2 = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.StringFile::type,
+      SKStore.DirName::create("/p24_set_raw2/"),
+      Array[
+        (SKStore.IID(1), SKStore.StringFile("10,10,20")),
+        (SKStore.IID(2), SKStore.StringFile("10")),
+      ],
+    );
+    proj2 = SKStore.SetDir::project(
+      ctx,
+      SKStore.IID::keyType,
+      raw2,
+      SKStore.DirName::create("/p24_set_proj2/"),
+      (_k, f) ~> f.value.split(",").map(x -> SKStore.IID(x.toInt())).toArray(),
+    );
+    ctx.update();
+    T.expectTrue(proj2.unsafeContains(ctx, SKStore.IID(10)));
+    T.expectTrue(proj2.unsafeContains(ctx, SKStore.IID(20)));
+    raw2.writeArray(ctx, SKStore.IID(1), Array[SKStore.StringFile("10")]);
+    ctx.update();
+    T.expectTrue(proj2.unsafeContains(ctx, SKStore.IID(10)));
+    T.expectFalse(proj2.unsafeContains(ctx, SKStore.IID(20)));
+    raw2.writeArray(ctx, SKStore.IID(1), Array[]);
+    ctx.update();
+    T.expectTrue(proj2.unsafeContains(ctx, SKStore.IID(10)));
+    raw2.writeArray(ctx, SKStore.IID(2), Array[]);
+    ctx.update();
+    T.expectFalse(proj2.unsafeContains(ctx, SKStore.IID(10)))
+  };
+
+  // P2-1: MonoidSeqDir::lowerBound hitting `idx == hi` MUST wake when
+  // `moveById` permutes `[lo, hi]` with commutative `newSpan == oldSpan`!
+  {
+    ctx = SKStore.Context::mcreate{};
+    seq = SKStore.MonoidSeqDir::create(
+      ctx,
+      PrimLineFile::type,
+      SKStore.DirName::create("/p21_seq/"),
+      SKStore.Monoid::intSum(),
+      f ~> f.height,
+      Array[PrimLineFile("A", 10), PrimLineFile("B", 5), PrimLineFile("C", 20)],
+    );
+    u = ctx.mkdir(
+      SKStore.UnitID::keyType,
+      SKStore.VoidFile::type,
+      SKStore.DirName::create("/p21_u/"),
+      Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+    );
+    lb25 = u.map(
+      SKStore.UnitID::keyType,
+      SKStore.StringFile::type,
+      ctx,
+      SKStore.DirName::create("/p21_lb25/"),
+      (c, w, k, _vs) ~> {
+        s = seq.lowerBound(c, acc ~> acc >= 25) match {
+        | Some((idx, _id, v, acc)) -> `${idx}:${v.text}:${acc}`
+        | None() -> "none"
+        };
+        w.set(k, SKStore.StringFile(s))
+      },
+    );
+    lb31 = u.map(
+      SKStore.UnitID::keyType,
+      SKStore.StringFile::type,
+      ctx,
+      SKStore.DirName::create("/p21_lb31/"),
+      (c, w, k, _vs) ~> {
+        s = seq.lowerBound(c, acc ~> acc >= 31) match {
+        | Some((idx, _id, v, acc)) -> `${idx}:${v.text}:${acc}`
+        | None() -> "none"
+        };
+        w.set(k, SKStore.StringFile(s))
+      },
+    );
+    ctx.update();
+    T.expectEq(lb25.unsafeGet(ctx, SKStore.UnitID::singleton).value, "2:C:35");
+    T.expectEq(lb31.unsafeGet(ctx, SKStore.UnitID::singleton).value, "2:C:35");
+
+    // Move C (id=2) to index 1 -> [A(10), C(20), B(5)], prefixes [10, 30, 35].
+    T.expectTrue(seq.moveById(ctx, SKStore.IID(2), 1));
+    ctx.update();
+    T.expectEq(lb25.unsafeGet(ctx, SKStore.UnitID::singleton).value, "1:C:30");
+    T.expectEq(lb31.unsafeGet(ctx, SKStore.UnitID::singleton).value, "2:B:35")
+  };
+
+  // P2-4(2): Non-commutative monoid `moveById` must still wake `prefixBeforeIndex`
+  // strictly after `hi`!
+  {
+    ctx = SKStore.Context::mcreate{};
+    concatMonoid = SKStore.Monoid<String>{
+      empty => "",
+      combine => (a, b) ~> a + b,
+    };
+    seq = SKStore.MonoidSeqDir::create(
+      ctx,
+      SKStore.StringFile::type,
+      SKStore.DirName::create("/p24_nc_seq/"),
+      concatMonoid,
+      f ~> f.value,
+      Array[
+        SKStore.StringFile("a"),
+        SKStore.StringFile("b"),
+        SKStore.StringFile("c"),
+        SKStore.StringFile("d"),
+      ],
+    );
+    u = ctx.mkdir(
+      SKStore.UnitID::keyType,
+      SKStore.VoidFile::type,
+      SKStore.DirName::create("/p24_nc_u/"),
+      Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+    );
+    pref4 = u.map(
+      SKStore.UnitID::keyType,
+      SKStore.StringFile::type,
+      ctx,
+      SKStore.DirName::create("/p24_nc_pref4/"),
+      (c, w, k, _vs) ~>
+        w.set(k, SKStore.StringFile(seq.prefixBeforeIndex(c, 4)))
+      ,
+    );
+    ctx.update();
+    T.expectEq(pref4.unsafeGet(ctx, SKStore.UnitID::singleton).value, "abcd");
+    T.expectTrue(seq.moveById(ctx, SKStore.IID(1), 2));
+    ctx.update();
+    T.expectEq(pref4.unsafeGet(ctx, SKStore.UnitID::singleton).value, "acbd")
+  }
+}
+
+module end;

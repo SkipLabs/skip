@@ -1,0 +1,374 @@
+/*****************************************************************************/
+/* SpatialDir<K, V>: incremental 2D bounding-box index via uniform tile grid.
+ *
+ * Pure composition over `EHandle.map` mapping each `(key -> SpatialEntry(rect, v))`
+ * into the `TileKey(tx, ty)` cells covered by `rect`:
+ * - `atPoint(ctx, x, y)` performs a SINGLE `O(1)` SKStore key read on the
+ *   containing tile; edits in unrelated tiles never invalidate hover/hit-test.
+ * - `inRect(ctx, viewport)` reads only the tiles intersecting `viewport`
+ *   (O(visible tiles)), independent of total mounted elements.
+ * - Uses half-open rectangle geometry `[x, x + width) x [y, y + height)` so
+ *   adjacent widgets do not falsely overlap on shared boundaries.
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+private const kMaxSafeTileCoord: Float = 1125899906842624.0; // 2^50
+private const kMaxSpatialTilesPerEntry: Int = 4096;
+private const kMaxSpatialTilesPerQuery: Int = 4096;
+private const kOversizedTileKey: TileKey = TileKey(Int::min, Int::min);
+
+private fun isFiniteFloat(v: Float): Bool {
+  v == v && v != Float::inf && v != -Float::inf
+}
+
+private fun prevFloat(x: Float): Float {
+  if (x == 0.0) return Float::fromBits(Int::min.or(1));
+  bits = x.toBits();
+  if (x > 0.0) Float::fromBits(bits - 1) else Float::fromBits(bits + 1)
+}
+
+value class Rect(
+  x: Float,
+  y: Float,
+  width: Float,
+  height: Float,
+) uses Orderable, Show {
+  fun isEmpty(): Bool {
+    !isFiniteFloat(this.x) ||
+      !isFiniteFloat(this.y) ||
+      !isFiniteFloat(this.width) ||
+      !isFiniteFloat(this.height) ||
+      !isFiniteFloat(this.x + this.width) ||
+      !isFiniteFloat(this.y + this.height) ||
+      this.width <= 0.0 ||
+      this.height <= 0.0
+  }
+
+  fun maxX(): Float {
+    this.x + this.width
+  }
+
+  fun maxY(): Float {
+    this.y + this.height
+  }
+
+  fun containsPoint(px: Float, py: Float): Bool {
+    isFiniteFloat(px) &&
+      isFiniteFloat(py) &&
+      !this.isEmpty() &&
+      px >= this.x &&
+      px < this.maxX() &&
+      py >= this.y &&
+      py < this.maxY()
+  }
+
+  fun intersects(other: Rect): Bool {
+    !this.isEmpty() &&
+      !other.isEmpty() &&
+      this.x < other.maxX() &&
+      other.x < this.maxX() &&
+      this.y < other.maxY() &&
+      other.y < this.maxY()
+  }
+
+  fun toString(): String {
+    `Rect(${this.x}, ${this.y}, ${this.width}, ${this.height})`
+  }
+}
+
+class SpatialEntry<+V: File>(rect: Rect, value: V) extends File {
+  static fun type(obj: File): this {
+    obj match {
+    | x @ SpatialEntry<V> _ -> x
+    | _ -> invariant_violation("Expected SpatialEntry")
+    }
+  }
+
+  static fun fileType(): File ~> SpatialEntry<V> {
+    f ~> SpatialEntry<V>::type(f)
+  }
+}
+
+class TileKey(tx: Int, ty: Int) extends Key {
+  fun toString(): String {
+    `Tile(${this.tx},${this.ty})`
+  }
+}
+
+class SpatialTileItem<K: Key, +V: File>(
+  key: K,
+  entryIdx: Int,
+  rect: Rect,
+  value: V,
+) extends File {
+  static fun type(obj: File): this {
+    obj match {
+    | x @ SpatialTileItem<K, V> _ -> x
+    | _ -> invariant_violation("Expected SpatialTileItem")
+    }
+  }
+}
+
+private fun safeTileIndex(coord: Float, tileSize: Float): ?Int {
+  if (!isFiniteFloat(coord)) return None();
+  q = Math.floor(coord / tileSize);
+  if (!isFiniteFloat(q) || q < -kMaxSafeTileCoord || q > kMaxSafeTileCoord) {
+    return None()
+  };
+  Some(q.toInt())
+}
+
+private fun safeTileMaxIndex(
+  minIdx: Int,
+  endCoord: Float,
+  tileSize: Float,
+): ?Int {
+  if (!isFiniteFloat(endCoord)) return None();
+  q = endCoord / tileSize;
+  fq = Math.floor(q);
+  if (!isFiniteFloat(fq) || fq < -kMaxSafeTileCoord || fq > kMaxSafeTileCoord) {
+    return None()
+  };
+  f = fq.toInt();
+  // Only exclude the right/top boundary tile `f` when `f * tileSize == endCoord`
+  // AND the greatest representable Float strictly below `endCoord` also floors
+  // strictly below `f` (prevents 1-ULP misses on non-power-of-2 tileSize, P11.1).
+  prevQ = Math.floor(prevFloat(endCoord) / tileSize);
+  raw = if (
+    f.toFloat() * tileSize == endCoord &&
+    isFiniteFloat(prevQ) &&
+    prevQ < fq
+  ) {
+    f - 1
+  } else {
+    f
+  };
+  Some(max(minIdx, raw))
+}
+
+private fun safeTileRange(
+  r: Rect,
+  tileSize: Float,
+  maxTiles: Int,
+): ?(Int, Int, Int, Int) {
+  (safeTileIndex(r.x, tileSize), safeTileIndex(r.y, tileSize)) match {
+  | (Some(tx0), Some(ty0)) ->
+    (
+      safeTileMaxIndex(tx0, r.maxX(), tileSize),
+      safeTileMaxIndex(ty0, r.maxY(), tileSize),
+    ) match {
+    | (Some(tx1), Some(ty1)) ->
+      nx = tx1 - tx0 + 1;
+      ny = ty1 - ty0 + 1;
+      if (nx <= 0 || ny <= 0 || nx > maxTiles || ny > maxTiles) {
+        None()
+      } else if (nx * ny > maxTiles) {
+        None()
+      } else {
+        Some((tx0, tx1, ty0, ty1))
+      }
+    | _ -> None()
+    }
+  | _ -> None()
+  }
+}
+
+class SpatialDir<K: Key, V: File> private (
+  tiles: EHandle<TileKey, SpatialTileItem<K, V>>,
+  tileSize: Float,
+) {
+  static fun create(
+    context: mutable Context,
+    source: EHandle<K, SpatialEntry<V>>,
+    dirName: DirName,
+    tileSize: Float = 128.0,
+  ): SpatialDir<K, V> {
+    invariant(
+      isFiniteFloat(tileSize) && tileSize > 0.0,
+      "SpatialDir: tileSize must be finite and > 0",
+    );
+    tiles = source.map(
+      TileKey::keyType,
+      f ~> SpatialTileItem<K, V>::type(f),
+      context,
+      dirName,
+      (_ctx, writer, key, values) ~> {
+        entryIdx = 0;
+        for (entry in values) {
+          curIdx = entryIdx;
+          !entryIdx = entryIdx + 1;
+          r = entry.rect;
+          if (r.isEmpty()) continue;
+          item = SpatialTileItem(key, curIdx, r, entry.value);
+          safeTileRange(r, tileSize, kMaxSpatialTilesPerEntry) match {
+          | Some((tx0, tx1, ty0, ty1)) ->
+            for (ty in Range(ty0, ty1 + 1)) {
+              for (tx in Range(tx0, tx1 + 1)) {
+                writer.append(TileKey(tx, ty), item)
+              }
+            }
+          | None() ->
+            // Oversized rectangle (or coordinate out of safe tile range): store
+            // in the single dedicated bucket to prevent unbounded tile fan-out.
+            writer.append(kOversizedTileKey, item)
+          }
+        }
+      },
+    );
+    SpatialDir(tiles, tileSize)
+  }
+
+  fun getDirName(): DirName {
+    this.tiles.dirName
+  }
+
+  fun getTileSize(): Float {
+    this.tileSize
+  }
+
+  fun toTileHandle(): EHandle<TileKey, SpatialTileItem<K, V>> {
+    this.tiles
+  }
+
+  // O(1) tracked point hit-test: registers a dependency on ONLY the single
+  // tile containing `(x, y)` (plus the oversized-objects bucket). Results are
+  // returned in deterministic `(key, entryIdx)` order.
+  fun atPoint(
+    context: mutable Context,
+    x: Float,
+    y: Float,
+  ): Array<(K, Rect, V)> {
+    if (!isFiniteFloat(x) || !isFiniteFloat(y)) return Array[];
+    matches = mutable Vector<((K, Int), Rect, V)>[];
+    (safeTileIndex(x, this.tileSize), safeTileIndex(y, this.tileSize)) match {
+    | (Some(tx), Some(ty)) ->
+      for (it in this.tiles.getArray(context, TileKey(tx, ty))) {
+        if (it.rect.containsPoint(x, y)) {
+          matches.push(((it.key, it.entryIdx), it.rect, it.value))
+        }
+      }
+    | _ -> void
+    };
+    for (it in this.tiles.getArray(context, kOversizedTileKey)) {
+      if (it.rect.containsPoint(x, y)) {
+        matches.push(((it.key, it.entryIdx), it.rect, it.value))
+      }
+    };
+    matches.sortBy(p ~> p.i0);
+    matches.mapToArray(p -> (p.i0.i0, p.i1, p.i2))
+  }
+
+  // O(visible tiles) tracked rectangle intersection query. Deduplicates items
+  // spanning multiple tiles by `(key, entryIdx)` so multi-valued keys preserve
+  // all intersecting entries, returning hits in deterministic order.
+  fun inRect(context: mutable Context, query: Rect): Array<(K, Rect, V)> {
+    if (query.isEmpty()) return Array[];
+    seen = SortedMap<(K, Int), (Rect, V)>[];
+    safeTileRange(query, this.tileSize, kMaxSpatialTilesPerQuery) match {
+    | Some((tx0, tx1, ty0, ty1)) ->
+      for (ty in Range(ty0, ty1 + 1)) {
+        for (tx in Range(tx0, tx1 + 1)) {
+          for (it in this.tiles.getArray(context, TileKey(tx, ty))) {
+            dedupKey = (it.key, it.entryIdx);
+            if (it.rect.intersects(query) && !seen.containsKey(dedupKey)) {
+              !seen = seen.set(dedupKey, (it.rect, it.value))
+            }
+          }
+        }
+      };
+      for (it in this.tiles.getArray(context, kOversizedTileKey)) {
+        dedupKey = (it.key, it.entryIdx);
+        if (it.rect.intersects(query) && !seen.containsKey(dedupKey)) {
+          !seen = seen.set(dedupKey, (it.rect, it.value))
+        }
+      }
+    | None() ->
+      // Oversized viewport query: scan populated tiles instead of a dense grid.
+      for ((_, iter) in this.tiles.items(context)) {
+        for (it in iter) {
+          dedupKey = (it.key, it.entryIdx);
+          if (it.rect.intersects(query) && !seen.containsKey(dedupKey)) {
+            !seen = seen.set(dedupKey, (it.rect, it.value))
+          }
+        }
+      }
+    };
+    out = mutable Vector<(K, Rect, V)>[];
+    for (k => rv in seen) {
+      out.push((k.i0, rv.i0, rv.i1))
+    };
+    out.toArray()
+  }
+
+  fun unsafeAtPoint(
+    context: readonly Context,
+    x: Float,
+    y: Float,
+  ): Array<(K, Rect, V)> {
+    if (!isFiniteFloat(x) || !isFiniteFloat(y)) return Array[];
+    matches = mutable Vector<((K, Int), Rect, V)>[];
+    (safeTileIndex(x, this.tileSize), safeTileIndex(y, this.tileSize)) match {
+    | (Some(tx), Some(ty)) ->
+      for (it in this.tiles.unsafeGetArray(context, TileKey(tx, ty))) {
+        if (it.rect.containsPoint(x, y)) {
+          matches.push(((it.key, it.entryIdx), it.rect, it.value))
+        }
+      }
+    | _ -> void
+    };
+    for (it in this.tiles.unsafeGetArray(context, kOversizedTileKey)) {
+      if (it.rect.containsPoint(x, y)) {
+        matches.push(((it.key, it.entryIdx), it.rect, it.value))
+      }
+    };
+    matches.sortBy(p ~> p.i0);
+    matches.mapToArray(p -> (p.i0.i0, p.i1, p.i2))
+  }
+
+  fun unsafeInRect(
+    context: readonly Context,
+    query: Rect,
+  ): Array<(K, Rect, V)> {
+    if (query.isEmpty()) return Array[];
+    seen = SortedMap<(K, Int), (Rect, V)>[];
+    safeTileRange(query, this.tileSize, kMaxSpatialTilesPerQuery) match {
+    | Some((tx0, tx1, ty0, ty1)) ->
+      for (ty in Range(ty0, ty1 + 1)) {
+        for (tx in Range(tx0, tx1 + 1)) {
+          for (it in this.tiles.unsafeGetArray(context, TileKey(tx, ty))) {
+            dedupKey = (it.key, it.entryIdx);
+            if (it.rect.intersects(query) && !seen.containsKey(dedupKey)) {
+              !seen = seen.set(dedupKey, (it.rect, it.value))
+            }
+          }
+        }
+      };
+      for (it in this.tiles.unsafeGetArray(context, kOversizedTileKey)) {
+        dedupKey = (it.key, it.entryIdx);
+        if (it.rect.intersects(query) && !seen.containsKey(dedupKey)) {
+          !seen = seen.set(dedupKey, (it.rect, it.value))
+        }
+      }
+    | None() ->
+      dir = context.unsafeGetEagerDir(this.tiles.dirName);
+      for ((_, iter) in dir.unsafeGetFileIter(None())) {
+        for (raw in iter) {
+          it = SpatialTileItem<K, V>::type(raw);
+          dedupKey = (it.key, it.entryIdx);
+          if (it.rect.intersects(query) && !seen.containsKey(dedupKey)) {
+            !seen = seen.set(dedupKey, (it.rect, it.value))
+          }
+        }
+      }
+    };
+    out = mutable Vector<(K, Rect, V)>[];
+    for (k => rv in seen) {
+      out.push((k.i0, rv.i0, rv.i1))
+    };
+    out.toArray()
+  }
+}
+
+module end;

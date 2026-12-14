@@ -1,0 +1,942 @@
+/*****************************************************************************/
+/* Persistent building blocks for incremental ordered collections:
+ * - `Monoid` trait + standard monoids (`UnitMonoid`, `IntSumMonoid`, `FloatSumMonoid`)
+ * - `IntervalTree<K, V>`: persistent AVL interval tree (O(log R + hits)
+ *   point & range intersection queries for dependency tracking)
+ * - `OrderKey`: persistent fractional order keys for O(log N) sequence moves
+ * - `MonoidTree<K, V, M>`: persistent weight- and monoid-augmented AVL tree
+ *   supporting O(log N) updates, prefix aggregates, arbitrary range aggregates,
+ *   rank/index lookups, and monotonic `lowerBound` search.
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+value class UnitMonoid() uses Equality
+
+class Monoid<M: frozen>{empty: M, combine: (M, M) ~> M} {
+  static fun unit(): Monoid<UnitMonoid> {
+    Monoid{empty => UnitMonoid(), combine => (_, _) ~> UnitMonoid()}
+  }
+
+  static fun intSum(): Monoid<Int> {
+    Monoid{empty => 0, combine => (a, b) ~> a + b}
+  }
+
+  // Note: IEEE-754 floating-point addition is not strictly associative, so
+  // `floatSum()` summaries can differ by small rounding ULP depending on AVL
+  // tree shape. Prefer integer/fixed-point monoids when exact bit-identical
+  // equality across tree shapes is required.
+  static fun floatSum(): Monoid<Float> {
+    Monoid{empty => 0.0, combine => (a, b) ~> a + b}
+  }
+}
+
+/*****************************************************************************/
+/* BoundPoint<K>: exact open/closed interval endpoints for dependency ranges.
+ *
+ * Total order: MinBound < Before(k) < At(k) < After(k) < MaxBound, and for
+ * k1 < k2: After(k1) < Before(k2).
+ *
+ * A mutation at key `k` queries point `At(k)`:
+ * - `prefixBefore(q)` registers `[MinBound, Before(q)]` -> hit iff `k < q`
+ * - `prefixThrough(q)` registers `[MinBound, At(q)]`    -> hit iff `k <= q`
+ * - `rangeAggregate(lo, hi)` registers `[At(lo), Before(hi)]` -> hit iff `lo <= k < hi`
+ * - `lowerBound` hitting `f` registers `[MinBound, At(f)]` -> hit iff `k <= f`
+ */
+/*****************************************************************************/
+
+base class BoundPoint<K: Orderable> uses Orderable {
+  children =
+  | MinBound()
+  | BeforeKey(key: K)
+  | AtKey(key: K)
+  | AfterKey(key: K)
+  | MaxBound()
+
+  fun compare(other: BoundPoint<K>): Order {
+    (this, other) match {
+    | (MinBound(), MinBound()) -> EQ()
+    | (MinBound(), _) -> LT()
+    | (_, MinBound()) -> GT()
+    | (MaxBound(), MaxBound()) -> EQ()
+    | (MaxBound(), _) -> GT()
+    | (_, MaxBound()) -> LT()
+    | (BeforeKey(a), BeforeKey(b)) -> a.compare(b)
+    | (BeforeKey(a), AtKey(b)) ->
+      a.compare(b) match {
+      | EQ() -> LT()
+      | o -> o
+      }
+    | (BeforeKey(a), AfterKey(b)) ->
+      a.compare(b) match {
+      | EQ() -> LT()
+      | o -> o
+      }
+    | (AtKey(a), BeforeKey(b)) ->
+      a.compare(b) match {
+      | EQ() -> GT()
+      | o -> o
+      }
+    | (AtKey(a), AtKey(b)) -> a.compare(b)
+    | (AtKey(a), AfterKey(b)) ->
+      a.compare(b) match {
+      | EQ() -> LT()
+      | o -> o
+      }
+    | (AfterKey(a), BeforeKey(b)) ->
+      a.compare(b) match {
+      | EQ() -> GT()
+      | o -> o
+      }
+    | (AfterKey(a), AtKey(b)) ->
+      a.compare(b) match {
+      | EQ() -> GT()
+      | o -> o
+      }
+    | (AfterKey(a), AfterKey(b)) -> a.compare(b)
+    }
+  }
+}
+
+/*****************************************************************************/
+/* IntervalTree<K, V>: persistent AVL interval tree with maxEnd augmentation. */
+/*****************************************************************************/
+
+value class IntervalEntry<K: Orderable, V: Orderable>(
+  lo: K,
+  hi: K,
+  value: V,
+) uses Orderable
+
+base class IntervalTree<K: Orderable, V: Orderable> {
+  children =
+  | ITNil()
+  | ITNode{
+    h: Int,
+    entry: IntervalEntry<K, V>,
+    maxEnd: K,
+    left: IntervalTree<K, V>,
+    right: IntervalTree<K, V>,
+  }
+
+  static fun empty(): IntervalTree<K, V> {
+    ITNil()
+  }
+
+  fun isEmpty(): Bool
+  | ITNil() -> true
+  | ITNode _ -> false
+
+  fun height(): Int
+  | ITNil() -> 0
+  | ITNode{h} -> h
+
+  private static fun maxEndOf(
+    hi: K,
+    l: IntervalTree<K, V>,
+    r: IntervalTree<K, V>,
+  ): K {
+    m = hi;
+    l match {
+    | ITNode{maxEnd} if (maxEnd > m) -> !m = maxEnd
+    | _ -> void
+    };
+    r match {
+    | ITNode{maxEnd} if (maxEnd > m) -> !m = maxEnd
+    | _ -> void
+    };
+    m
+  }
+
+  private static fun node(
+    entry: IntervalEntry<K, V>,
+    l: IntervalTree<K, V>,
+    r: IntervalTree<K, V>,
+  ): IntervalTree<K, V> {
+    ITNode{
+      h => max(l.height(), r.height()) + 1,
+      entry,
+      maxEnd => static::maxEndOf(entry.hi, l, r),
+      left => l,
+      right => r,
+    }
+  }
+
+  private static fun balance(
+    entry: IntervalEntry<K, V>,
+    l: IntervalTree<K, V>,
+    r: IntervalTree<K, V>,
+  ): IntervalTree<K, V> {
+    hl = l.height();
+    hr = r.height();
+    if (hl > hr + 1) {
+      l match {
+      | ITNode{entry => le, left => ll, right => lr} ->
+        if (ll.height() >= lr.height()) {
+          static::node(le, ll, static::node(entry, lr, r))
+        } else {
+          lr match {
+          | ITNode{entry => lre, left => lrl, right => lrr} ->
+            static::node(
+              lre,
+              static::node(le, ll, lrl),
+              static::node(entry, lrr, r),
+            )
+          | ITNil() -> invariant_violation("IntervalTree::balance: empty lr")
+          }
+        }
+      | ITNil() -> invariant_violation("IntervalTree::balance: empty l")
+      }
+    } else if (hr > hl + 1) {
+      r match {
+      | ITNode{entry => re, left => rl, right => rr} ->
+        if (rr.height() >= rl.height()) {
+          static::node(re, static::node(entry, l, rl), rr)
+        } else {
+          rl match {
+          | ITNode{entry => rle, left => rll, right => rlr} ->
+            static::node(
+              rle,
+              static::node(entry, l, rll),
+              static::node(re, rlr, rr),
+            )
+          | ITNil() -> invariant_violation("IntervalTree::balance: empty rl")
+          }
+        }
+      | ITNil() -> invariant_violation("IntervalTree::balance: empty r")
+      }
+    } else {
+      static::node(entry, l, r)
+    }
+  }
+
+  fun insert(lo: K, hi: K, value: V): IntervalTree<K, V> {
+    invariant(lo <= hi);
+    this.insertEntry(IntervalEntry(lo, hi, value))
+  }
+
+  protected fun insertEntry(target: IntervalEntry<K, V>): IntervalTree<K, V>
+  | ITNil() -> static::node(target, ITNil(), ITNil())
+  | ITNode{entry, left, right} ->
+    target.compare(entry) match {
+    | EQ() -> this
+    | LT() -> static::balance(entry, left.insertEntry(target), right)
+    | GT() -> static::balance(entry, left, right.insertEntry(target))
+    }
+
+  protected fun removeMin(): (IntervalEntry<K, V>, IntervalTree<K, V>)
+  | ITNil() -> invariant_violation("IntervalTree::removeMin on empty tree")
+  | ITNode{entry, left, right} ->
+    left match {
+    | ITNil() -> (entry, right)
+    | _ ->
+      (m, newLeft) = left.removeMin();
+      (m, static::balance(entry, newLeft, right))
+    }
+
+  fun remove(lo: K, hi: K, value: V): IntervalTree<K, V> {
+    this.removeEntry(IntervalEntry(lo, hi, value))
+  }
+
+  protected fun removeEntry(target: IntervalEntry<K, V>): IntervalTree<K, V>
+  | ITNil() -> ITNil()
+  | ITNode{entry, left, right} ->
+    target.compare(entry) match {
+    | LT() -> static::balance(entry, left.removeEntry(target), right)
+    | GT() -> static::balance(entry, left, right.removeEntry(target))
+    | EQ() ->
+      (left, right) match {
+      | (ITNil(), r) -> r
+      | (l, ITNil()) -> l
+      | (l, r) ->
+        (succ, newRight) = r.removeMin();
+        static::balance(succ, l, newRight)
+      }
+    }
+
+  // Appends all values whose interval `[lo, hi]` contains point `pt`.
+  fun queryPoint(pt: K, out: mutable Vector<V>): void
+  | ITNil() -> void
+  | ITNode{entry, maxEnd, left, right} ->
+    if (maxEnd < pt) return void;
+    left.queryPoint(pt, out);
+    if (entry.lo <= pt && pt <= entry.hi) {
+      out.push(entry.value)
+    };
+    if (entry.lo <= pt) {
+      right.queryPoint(pt, out)
+    }
+
+  // Appends all values whose interval `[lo, hi]` intersects `[qLo, qHi]`.
+  fun queryRange(qLo: K, qHi: K, out: mutable Vector<V>): void {
+    if (qLo > qHi) return void;
+    this.queryRangeRec(qLo, qHi, out)
+  }
+
+  protected fun queryRangeRec(qLo: K, qHi: K, out: mutable Vector<V>): void
+  | ITNil() -> void
+  | ITNode{entry, maxEnd, left, right} ->
+    if (maxEnd < qLo) return void;
+    left.queryRangeRec(qLo, qHi, out);
+    if (entry.lo <= qHi && qLo <= entry.hi) {
+      out.push(entry.value)
+    };
+    if (entry.lo <= qHi) {
+      right.queryRangeRec(qLo, qHi, out)
+    }
+
+  // Appends all entries whose interval `[lo, hi]` intersects `[qLo, qHi]`.
+  fun queryRangeEntries(
+    qLo: K,
+    qHi: K,
+    out: mutable Vector<IntervalEntry<K, V>>,
+  ): void {
+    if (qLo > qHi) return void;
+    this.queryRangeEntriesRec(qLo, qHi, out)
+  }
+
+  protected fun queryRangeEntriesRec(
+    qLo: K,
+    qHi: K,
+    out: mutable Vector<IntervalEntry<K, V>>,
+  ): void
+  | ITNil() -> void
+  | ITNode{entry, maxEnd, left, right} ->
+    if (maxEnd < qLo) return void;
+    left.queryRangeEntriesRec(qLo, qHi, out);
+    if (entry.lo <= qHi && qLo <= entry.hi) {
+      out.push(entry)
+    };
+    if (entry.lo <= qHi) {
+      right.queryRangeEntriesRec(qLo, qHi, out)
+    }
+
+  fun items(): mutable Iterator<IntervalEntry<K, V>> {
+    stack = mutable Vector<IntervalTree<K, V>>[];
+    cur = this;
+    loop {
+      cur match {
+      | ITNode{left} ->
+        stack.push(cur);
+        !cur = left
+      | ITNil() ->
+        if (stack.isEmpty()) break void;
+        stack.pop() match {
+        | ITNode{entry, right} ->
+          yield entry;
+          !cur = right
+        | ITNil() -> void
+        }
+      }
+    }
+  }
+}
+
+/*****************************************************************************/
+/* OrderKey: persistent fractional order key.
+ *
+ * `digits[0]` is a signed 64-bit integer so sequential appends (`[lo0 + 1]`)
+ * and prepends (`[hi0 - 1]`) stay O(1) (1 Int per key) instead of bisecting
+ * toward a fixed bound. `digits[1..]` are fractional base-2^30 digits in
+ * `[0, kOrderBase)` with no trailing zeros, used only when inserting strictly
+ * between two adjacent keys.
+ */
+/*****************************************************************************/
+
+private const kOrderBase: Int = 1073741824; // 2^30
+
+class OrderKey private (digits: Array<Int>) uses Orderable, Show {
+  static fun fromInt(n: Int): OrderKey {
+    OrderKey(Array[n])
+  }
+
+  fun depth(): Int {
+    this.digits.size()
+  }
+
+  private fun digitAt(i: Int): Int {
+    if (i < this.digits.size()) this.digits[i] else 0
+  }
+
+  fun compare(other: OrderKey): Order {
+    n = max(this.digits.size(), other.digits.size());
+    for (i in Range(0, n)) {
+      this.digitAt(i).compare(other.digitAt(i)) match {
+      | EQ() -> continue
+      | o -> return o
+      }
+    };
+    EQ()
+  }
+
+  fun toString(): String {
+    "OrderKey(" + this.digits.map(d -> d.toString()).join(".") + ")"
+  }
+
+  // Overflow-safe integer midpoint strictly between `a` and `b` when `b - a > 1`.
+  private static fun intMid(a: Int, b: Int): Int {
+    (a / 2) + (b / 2) + ((a % 2 + b % 2) / 2)
+  }
+
+  // Computes a strictly intermediate OrderKey between `loOpt` and `hiOpt`.
+  static fun between(loOpt: ?OrderKey, hiOpt: ?OrderKey): OrderKey {
+    (loOpt, hiOpt) match {
+    | (None(), None()) -> OrderKey(Array[0])
+    | (None(), Some(hi)) ->
+      hi0 = hi.digitAt(0);
+      invariant(hi0 > Int::min, "OrderKey::between: integer underflow");
+      OrderKey(Array[hi0 - 1])
+    | (Some(lo), None()) ->
+      lo0 = lo.digitAt(0);
+      invariant(lo0 < Int::max, "OrderKey::between: integer overflow");
+      OrderKey(Array[lo0 + 1])
+    | (Some(lo), Some(hi)) ->
+      invariant(lo < hi, "OrderKey::between requires lo < hi");
+      a0 = lo.digitAt(0);
+      b0 = hi.digitAt(0);
+      if (a0 != b0) {
+        if (b0 > Int::min && a0 < b0 - 1) {
+          return OrderKey(Array[static::intMid(a0, b0)])
+        };
+        // b0 == a0 + 1: descend below `a0` staying strictly above `lo`.
+        out = mutable Vector<Int>[a0];
+        i = 1;
+        loop {
+          an = lo.digitAt(i);
+          gap = kOrderBase - an;
+          if (gap > 1) {
+            out.push(an + gap / 2);
+            break OrderKey(out.toArray())
+          } else {
+            out.push(an);
+            !i = i + 1
+          }
+        }
+      } else {
+        out = mutable Vector<Int>[a0];
+        i = 1;
+        loop {
+          a = lo.digitAt(i);
+          b = hi.digitAt(i);
+          if (a == b) {
+            out.push(a);
+            !i = i + 1
+          } else if (b - a > 1) {
+            out.push(a + (b - a) / 2);
+            break OrderKey(out.toArray())
+          } else {
+            out.push(a);
+            !i = i + 1;
+            loop {
+              an = lo.digitAt(i);
+              gap = kOrderBase - an;
+              if (gap > 1) {
+                out.push(an + gap / 2);
+                break void
+              } else {
+                out.push(an);
+                !i = i + 1
+              }
+            };
+            break OrderKey(out.toArray())
+          }
+        }
+      }
+    }
+  }
+}
+
+/*****************************************************************************/
+/* MonoidTree<K, V, M>: persistent weight + monoid augmented AVL tree. */
+/*****************************************************************************/
+
+base class MonoidTree<K: Orderable, +V: frozen, M: frozen> {
+  children =
+  | MTNil()
+  | MTNode{
+    h: Int,
+    weight: Int,
+    key: K,
+    value: V,
+    measure: M,
+    summary: M,
+    left: MonoidTree<K, V, M>,
+    right: MonoidTree<K, V, M>,
+  }
+
+  static fun empty(): MonoidTree<K, V, M> {
+    MTNil()
+  }
+
+  fun isEmpty(): Bool
+  | MTNil() -> true
+  | MTNode _ -> false
+
+  fun height(): Int
+  | MTNil() -> 0
+  | MTNode{h} -> h
+
+  fun size(): Int
+  | MTNil() -> 0
+  | MTNode{weight} -> weight
+
+  fun total(monoid: Monoid<M>): M
+  | MTNil() -> monoid.empty
+  | MTNode{summary} -> summary
+
+  private static fun makeNode<V2: frozen>[V: V2](
+    monoid: Monoid<M>,
+    key: K,
+    value: V2,
+    measure: M,
+    l: MonoidTree<K, V2, M>,
+    r: MonoidTree<K, V2, M>,
+  ): MonoidTree<K, V2, M> {
+    summary = monoid.combine(
+      monoid.combine(l.total(monoid), measure),
+      r.total(monoid),
+    );
+    MTNode{
+      h => max(l.height(), r.height()) + 1,
+      weight => l.size() + 1 + r.size(),
+      key,
+      value,
+      measure,
+      summary,
+      left => l,
+      right => r,
+    }
+  }
+
+  private static fun balance<V2: frozen>[V: V2](
+    monoid: Monoid<M>,
+    key: K,
+    value: V2,
+    measure: M,
+    l: MonoidTree<K, V2, M>,
+    r: MonoidTree<K, V2, M>,
+  ): MonoidTree<K, V2, M> {
+    hl = l.height();
+    hr = r.height();
+    if (hl > hr + 1) {
+      l match {
+      | MTNode{
+        key => lk,
+        value => lv,
+        measure => lm,
+        left => ll,
+        right => lr,
+      } ->
+        if (ll.height() >= lr.height()) {
+          static::makeNode(
+            monoid,
+            lk,
+            lv,
+            lm,
+            ll,
+            static::makeNode(monoid, key, value, measure, lr, r),
+          )
+        } else {
+          lr match {
+          | MTNode{
+            key => lrk,
+            value => lrv,
+            measure => lrm,
+            left => lrl,
+            right => lrr,
+          } ->
+            static::makeNode(
+              monoid,
+              lrk,
+              lrv,
+              lrm,
+              static::makeNode(monoid, lk, lv, lm, ll, lrl),
+              static::makeNode(monoid, key, value, measure, lrr, r),
+            )
+          | MTNil() -> invariant_violation("MonoidTree::balance: empty lr")
+          }
+        }
+      | MTNil() -> invariant_violation("MonoidTree::balance: empty l")
+      }
+    } else if (hr > hl + 1) {
+      r match {
+      | MTNode{
+        key => rk,
+        value => rv,
+        measure => rm,
+        left => rl,
+        right => rr,
+      } ->
+        if (rr.height() >= rl.height()) {
+          static::makeNode(
+            monoid,
+            rk,
+            rv,
+            rm,
+            static::makeNode(monoid, key, value, measure, l, rl),
+            rr,
+          )
+        } else {
+          rl match {
+          | MTNode{
+            key => rlk,
+            value => rlv,
+            measure => rlm,
+            left => rll,
+            right => rlr,
+          } ->
+            static::makeNode(
+              monoid,
+              rlk,
+              rlv,
+              rlm,
+              static::makeNode(monoid, key, value, measure, l, rll),
+              static::makeNode(monoid, rk, rv, rm, rlr, rr),
+            )
+          | MTNil() -> invariant_violation("MonoidTree::balance: empty rl")
+          }
+        }
+      | MTNil() -> invariant_violation("MonoidTree::balance: empty r")
+      }
+    } else {
+      static::makeNode(monoid, key, value, measure, l, r)
+    }
+  }
+
+  // Inserts or updates `key` with `(value, measure)`. Returns `(newTree, oldMeasure)`.
+  fun set<V2: frozen>[V: V2](
+    monoid: Monoid<M>,
+    key: K,
+    value: V2,
+    measure: M,
+  ): (MonoidTree<K, V2, M>, ?M)
+  | MTNil() ->
+    (static::makeNode(monoid, key, value, measure, MTNil(), MTNil()), None())
+  | MTNode{key => k, value => v, measure => m, left => l, right => r} ->
+    key.compare(k) match {
+    | LT() ->
+      (nl, oldM) = l.set(monoid, key, value, measure);
+      (static::balance(monoid, k, v, m, nl, r), oldM)
+    | GT() ->
+      (nr, oldM) = r.set(monoid, key, value, measure);
+      (static::balance(monoid, k, v, m, l, nr), oldM)
+    | EQ() -> (static::makeNode(monoid, key, value, measure, l, r), Some(m))
+    }
+
+  protected fun removeMin<V2: frozen>[V: V2](
+    monoid: Monoid<M>,
+  ): (K, V2, M, MonoidTree<K, V2, M>)
+  | MTNil() -> invariant_violation("MonoidTree::removeMin on empty tree")
+  | MTNode{key, value, measure, left, right} ->
+    left match {
+    | MTNil() -> (key, value, measure, right)
+    | _ ->
+      (mk, mv, mm, nl) = left.removeMin(monoid);
+      (mk, mv, mm, static::balance(monoid, key, value, measure, nl, right))
+    }
+
+  // Removes `key` if present. Returns `(newTree, oldMeasure)`.
+  fun remove<V2: frozen>[V: V2](
+    monoid: Monoid<M>,
+    key: K,
+  ): (MonoidTree<K, V2, M>, ?M)
+  | MTNil() -> (MTNil(), None())
+  | MTNode{key => k, value => v, measure => m, left => l, right => r} ->
+    key.compare(k) match {
+    | LT() ->
+      (nl, oldM) = l.remove(monoid, key);
+      if (oldM.isNone()) (this, None()) else {
+        (static::balance(monoid, k, v, m, nl, r), oldM)
+      }
+    | GT() ->
+      (nr, oldM) = r.remove(monoid, key);
+      if (oldM.isNone()) (this, None()) else {
+        (static::balance(monoid, k, v, m, l, nr), oldM)
+      }
+    | EQ() ->
+      merged = (l, r) match {
+      | (MTNil(), rr) -> rr
+      | (ll, MTNil()) -> ll
+      | (ll, rr) ->
+        (sk, sv, sm, newR) = rr.removeMin(monoid);
+        static::balance(monoid, sk, sv, sm, ll, newR)
+      };
+      (merged, Some(m))
+    }
+
+  fun maybeGet(target: K): ?(V, M)
+  | MTNil() -> None()
+  | MTNode{key, value, measure, left, right} ->
+    target.compare(key) match {
+    | LT() -> left.maybeGet(target)
+    | GT() -> right.maybeGet(target)
+    | EQ() -> Some((value, measure))
+    }
+
+  // O(log N) monoid aggregate of all entries strictly before `target` (k < target).
+  fun prefixBefore(monoid: Monoid<M>, target: K): M {
+    this.prefixBeforeAcc(monoid, target, monoid.empty)
+  }
+
+  protected fun prefixBeforeAcc(monoid: Monoid<M>, target: K, acc: M): M
+  | MTNil() -> acc
+  | MTNode{key, measure, left, right} ->
+    target.compare(key) match {
+    | LT()
+    | EQ() ->
+      left.prefixBeforeAcc(monoid, target, acc)
+    | GT() ->
+      right.prefixBeforeAcc(
+        monoid,
+        target,
+        monoid.combine(monoid.combine(acc, left.total(monoid)), measure),
+      )
+    }
+
+  // O(log N) monoid aggregate of all entries up to and including `target` (k <= target).
+  fun prefixThrough(monoid: Monoid<M>, target: K): M {
+    this.prefixThroughAcc(monoid, target, monoid.empty)
+  }
+
+  protected fun prefixThroughAcc(monoid: Monoid<M>, target: K, acc: M): M
+  | MTNil() -> acc
+  | MTNode{key, measure, left, right} ->
+    target.compare(key) match {
+    | LT() -> left.prefixThroughAcc(monoid, target, acc)
+    | EQ() -> monoid.combine(monoid.combine(acc, left.total(monoid)), measure)
+    | GT() ->
+      right.prefixThroughAcc(
+        monoid,
+        target,
+        monoid.combine(monoid.combine(acc, left.total(monoid)), measure),
+      )
+    }
+
+  // O(log N) monoid aggregate of all entries in half-open range `[lo, hi)`.
+  // Works for any associative monoid (does not require an inverse).
+  fun rangeAggregate(monoid: Monoid<M>, lo: K, hi: K): M {
+    if (lo >= hi) return monoid.empty;
+    this.rangeAggregateRec(monoid, lo, hi, None(), None())
+  }
+
+  protected fun rangeAggregateRec(
+    monoid: Monoid<M>,
+    lo: K,
+    hi: K,
+    subMin: ?K,
+    subMax: ?K,
+  ): M
+  | MTNil() -> monoid.empty
+  | MTNode{key, measure, summary, left, right} ->
+    (subMin, subMax) match {
+    | (Some(a), Some(b)) if (a >= lo && b < hi) -> return summary
+    | _ -> void
+    };
+    if (key < lo) {
+      right.rangeAggregateRec(monoid, lo, hi, Some(key), subMax)
+    } else if (key == lo) {
+      monoid.combine(
+        measure,
+        right.rangeAggregateRec(monoid, lo, hi, Some(key), subMax),
+      )
+    } else if (key >= hi) {
+      left.rangeAggregateRec(monoid, lo, hi, subMin, Some(key))
+    } else {
+      monoid.combine(
+        monoid.combine(
+          left.rangeAggregateRec(monoid, lo, hi, subMin, Some(key)),
+          measure,
+        ),
+        right.rangeAggregateRec(monoid, lo, hi, Some(key), subMax),
+      )
+    }
+
+  // O(log N) monotonic lower-bound search: finds the first entry (in key order)
+  // whose inclusive prefix aggregate satisfies `pred`.
+  // Precondition: `pred` must be monotonic over prefix aggregates in key order
+  // (once `pred(prefix)` becomes true, it remains true for all longer prefixes).
+  // Returns `(index, key, value, inclusivePrefix)`.
+  fun lowerBoundWithIndex(monoid: Monoid<M>, pred: M ~> Bool): ?(Int, K, V, M) {
+    if (this.isEmpty()) return None();
+    if (!pred(this.total(monoid))) return None();
+    this.lowerBoundRec(monoid, pred, 0, monoid.empty)
+  }
+
+  protected fun lowerBoundRec(
+    monoid: Monoid<M>,
+    pred: M ~> Bool,
+    baseIdx: Int,
+    acc: M,
+  ): ?(Int, K, V, M)
+  | MTNil() -> None()
+  | MTNode{key, value, measure, left, right} ->
+    withLeft = monoid.combine(acc, left.total(monoid));
+    if (!left.isEmpty() && pred(withLeft)) {
+      left.lowerBoundRec(monoid, pred, baseIdx, acc)
+    } else {
+      withSelf = monoid.combine(withLeft, measure);
+      selfIdx = baseIdx + left.size();
+      if (pred(withSelf)) {
+        Some((selfIdx, key, value, withSelf))
+      } else {
+        right.lowerBoundRec(monoid, pred, selfIdx + 1, withSelf)
+      }
+    }
+
+  // O(log N) lookup by 0-based positional index.
+  fun getAt(index: Int): ?(K, V, M)
+  | MTNil() -> None()
+  | MTNode{key, value, measure, left, right} ->
+    if (index < 0 || index >= this.size()) return None();
+    lSize = left.size();
+    if (index < lSize) {
+      left.getAt(index)
+    } else if (index == lSize) {
+      Some((key, value, measure))
+    } else {
+      right.getAt(index - lSize - 1)
+    }
+
+  // O(log N) 0-based rank of `target`.
+  fun rankOf(target: K): ?Int {
+    this.rankOfAcc(target, 0)
+  }
+
+  protected fun rankOfAcc(target: K, baseIdx: Int): ?Int
+  | MTNil() -> None()
+  | MTNode{key, left, right} ->
+    target.compare(key) match {
+    | LT() -> left.rankOfAcc(target, baseIdx)
+    | EQ() -> Some(baseIdx + left.size())
+    | GT() -> right.rankOfAcc(target, baseIdx + left.size() + 1)
+    }
+
+  // O(log N) prefix aggregate strictly before 0-based index `idx`.
+  fun prefixBeforeIndex(monoid: Monoid<M>, idx: Int): M {
+    if (idx <= 0) return monoid.empty;
+    if (idx >= this.size()) return this.total(monoid);
+    this.prefixBeforeIndexAcc(monoid, idx, monoid.empty)
+  }
+
+  protected fun prefixBeforeIndexAcc(monoid: Monoid<M>, idx: Int, acc: M): M
+  | MTNil() -> acc
+  | MTNode{measure, left, right} ->
+    lSize = left.size();
+    if (idx <= lSize) {
+      left.prefixBeforeIndexAcc(monoid, idx, acc)
+    } else {
+      right.prefixBeforeIndexAcc(
+        monoid,
+        idx - lSize - 1,
+        monoid.combine(monoid.combine(acc, left.total(monoid)), measure),
+      )
+    }
+
+  // O(log N) monoid aggregate of half-open index range `[lo, hi)`.
+  fun rangeAggregateIndex(monoid: Monoid<M>, lo: Int, hi: Int): M {
+    clampedLo = max(0, lo);
+    clampedHi = min(this.size(), hi);
+    if (clampedLo >= clampedHi) return monoid.empty;
+    this.rangeAggregateIndexRec(monoid, clampedLo, clampedHi)
+  }
+
+  protected fun rangeAggregateIndexRec(monoid: Monoid<M>, lo: Int, hi: Int): M
+  | MTNil() -> monoid.empty
+  | MTNode{weight, measure, summary, left, right} ->
+    if (lo <= 0 && hi >= weight) return summary;
+    lSize = left.size();
+    res = if (lo < lSize) {
+      left.rangeAggregateIndexRec(monoid, lo, min(hi, lSize))
+    } else {
+      monoid.empty
+    };
+    if (lo <= lSize && lSize < hi) {
+      !res = monoid.combine(res, measure)
+    };
+    if (hi > lSize + 1) {
+      !res = monoid.combine(
+        res,
+        right.rangeAggregateIndexRec(
+          monoid,
+          max(0, lo - lSize - 1),
+          hi - lSize - 1,
+        ),
+      )
+    };
+    res
+
+  // O(log N + k) slice extraction for half-open index range `[lo, hi)`.
+  fun sliceRange<V2: frozen>[V: V2](
+    lo: Int,
+    hi: Int,
+    out: mutable Vector<(K, V2)>,
+  ): void {
+    clampedLo = max(0, lo);
+    clampedHi = min(this.size(), hi);
+    if (clampedLo >= clampedHi) return void;
+    this.sliceRangeRec(clampedLo, clampedHi, out)
+  }
+
+  protected fun sliceRangeRec<V2: frozen>[V: V2](
+    lo: Int,
+    hi: Int,
+    out: mutable Vector<(K, V2)>,
+  ): void
+  | MTNil() -> void
+  | MTNode{key, value, left, right} ->
+    lSize = left.size();
+    if (lo < lSize) {
+      left.sliceRangeRec(lo, min(hi, lSize), out)
+    };
+    if (lo <= lSize && lSize < hi) {
+      out.push((key, value))
+    };
+    if (hi > lSize + 1) {
+      right.sliceRangeRec(max(0, lo - lSize - 1), hi - lSize - 1, out)
+    }
+
+  // O(N) balanced construction from a pre-sorted array of `(key, value, measure)`.
+  static fun fromSortedArray<V2: frozen>[V: V2](
+    monoid: Monoid<M>,
+    items: readonly Array<(K, V2, M)>,
+  ): MonoidTree<K, V2, M> {
+    static::fromSortedRange(monoid, items, 0, items.size())
+  }
+
+  private static fun fromSortedRange<V2: frozen>[V: V2](
+    monoid: Monoid<M>,
+    items: readonly Array<(K, V2, M)>,
+    lo: Int,
+    hi: Int,
+  ): MonoidTree<K, V2, M> {
+    if (lo >= hi) return MTNil();
+    mid = lo + (hi - lo) / 2;
+    (k, v, m) = items[mid];
+    l = static::fromSortedRange(monoid, items, lo, mid);
+    r = static::fromSortedRange(monoid, items, mid + 1, hi);
+    static::makeNode(monoid, k, v, m, l, r)
+  }
+
+  fun items(): mutable Iterator<(K, V, M)> {
+    stack = mutable Vector<MonoidTree<K, V, M>>[];
+    cur = this;
+    loop {
+      cur match {
+      | MTNode{left} ->
+        stack.push(cur);
+        !cur = left
+      | MTNil() ->
+        if (stack.isEmpty()) break void;
+        stack.pop() match {
+        | MTNode{key, value, measure, right} ->
+          yield (key, value, measure);
+          !cur = right
+        | MTNil() -> void
+        }
+      }
+    }
+  }
+}
+
+module end;

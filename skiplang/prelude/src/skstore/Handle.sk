@@ -763,6 +763,21 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     EHandle(this.keyType, this.type, childName)
   }
 
+  fun dynamicSlice(
+    context: mutable Context,
+    window: EHandle<UnitID, SliceWindowFile<K>>,
+    targetName: DirName,
+  ): EHandle<K, V> {
+    DynamicSlice::create(
+      context,
+      this.keyType,
+      this.type,
+      this,
+      window,
+      targetName,
+    )
+  }
+
   fun size(context: mutable Context): Int {
     context.getEagerDir(this.dirName).size(context)
   }
