@@ -641,6 +641,86 @@ fun testCliEndToEndPersistentCacheStaleCleanupAndFallback(): void {
   T.expectTrue(edErr.contains("delegating to"));
   T.expectEq("40", runCmd(Array[expDynOut]));
 
+  // 7. Non-PIE ELF link (`-no-pie`) handles direct non-GOT relocations to
+  //    known unresolved weak CRT hooks (e.g. `_ITM_deregisterTMCloneTable` via
+  //    R_X86_64_32) without falling back.
+  crtWeakC = `${tmpDir}/crt_weak.c`;
+  FileSystem.writeTextFile(
+    crtWeakC,
+    "#include <stdint.h>\n" +
+      "#include <stdio.h>\n" +
+      "extern void _ITM_deregisterTMCloneTable(void) __attribute__((weak));\n" +
+      "int main(void) {\n" +
+      "  uintptr_t p = (uintptr_t)&_ITM_deregisterTMCloneTable;\n" +
+      "  printf(\"40:%llu\\n\", (unsigned long long)p);\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array["clang", "-fno-pie", "-c", crtWeakC, "-o", `${tmpDir}/crt_weak.o`],
+  );
+  noPieOut = `${tmpDir}/nopie_app`;
+  (_, npErr) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      "FILIN_VERBOSE=1",
+      "clang++",
+      "-no-pie",
+      `-fuse-ld=${filinBin}`,
+      "-o",
+      noPieOut,
+      `${tmpDir}/crt_weak.o`,
+    ],
+  );
+  T.expectTrue(npErr.contains("format=elf64, incremental=false"));
+  T.expectTrue(!npErr.contains("delegating to"));
+  T.expectEq("40:0", runCmd(Array[noPieOut]));
+
+  // 7b. Negative test: a non-PIE direct non-GOT weak reference to a symbol
+  //     defined in a shared library (`.so`) must NOT be silently resolved to 0;
+  //     filin delegates to the fallback linker so the symbol resolves at
+  //     runtime (matching libstdc++ `__gthread_active_p` / `__pthread_key_create`).
+  weakLibC = `${tmpDir}/weakdef.c`;
+  FileSystem.writeTextFile(
+    weakLibC,
+    "int weak_shared_fn(void) { return 77; }\n",
+  );
+  weakLibSo = `${tmpDir}/libweakdef.so`;
+  _ = runCmd(Array["clang", "-shared", "-fPIC", weakLibC, "-o", weakLibSo]);
+  weakRefC = `${tmpDir}/weak_so_ref.c`;
+  FileSystem.writeTextFile(
+    weakRefC,
+    "#include <stdio.h>\n" +
+      "extern int weak_shared_fn(void) __attribute__((weak));\n" +
+      "int main(void) {\n" +
+      "  int (*volatile fn)(void) = &weak_shared_fn;\n" +
+      "  printf(\"%d\\n\", fn ? fn() : -1);\n" +
+      "  return 0;\n" +
+      "}\n",
+  );
+  _ = runCmd(
+    Array["clang", "-fno-pie", "-c", weakRefC, "-o", `${tmpDir}/weak_so_ref.o`],
+  );
+  weakSoOut = `${tmpDir}/weak_so_app`;
+  (_, wsErr) = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_VERBOSE=1",
+      "clang++",
+      "-no-pie",
+      `-fuse-ld=${filinBin}`,
+      "-o",
+      weakSoOut,
+      `${tmpDir}/weak_so_ref.o`,
+      `-L${tmpDir}`,
+      `-Wl,-rpath,${tmpDir}`,
+      "-lweakdef",
+    ],
+  );
+  T.expectTrue(wsErr.contains("delegating to"));
+  T.expectEq("77", runCmd(Array[weakSoOut]));
+
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
 
