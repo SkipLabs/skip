@@ -441,6 +441,33 @@ class Config{
     }
   }
 
+  // Narrow codegen-only projection for the reactive backend's specialization,
+  // optimization, and IR emission stages. Strips link-only and driver-only
+  // fields (dependency archive hashes, static libraries, link args, preambles,
+  // output path, positional input list, search paths, sysroot, and verbosity /
+  // stop-stage flags) so editing a `.sk` file in a `.sklib` archive that
+  // bundles native object code or toggling `--verbose`/`--no-link` never
+  // invalidates emitted functions — only the final link/driver stages observe
+  // the full `backendConfig()` row.
+  fun codegenConfig(): this {
+    this.backendConfig() with {
+      dependencies => Map[],
+      direct_dependencies => Array[],
+      sklib_search_paths => Array[],
+      sysroot => "",
+      static_libraries => Array[],
+      link_args => Array[],
+      preambles => Array[],
+      input_files => Array[],
+      output => "",
+      no_link => false,
+      stopAfterSpecialization => false,
+      codegenUnits => 1,
+      splitSupportModule => false,
+      verbose => false,
+    }
+  }
+
   // Derive a per-unit config for batch compilation: same shared settings
   // (dependencies, target, opt level, …) but different inputs, output, and
   // exported entry point.

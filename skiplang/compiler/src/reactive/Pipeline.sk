@@ -121,7 +121,19 @@ fun graph(
   config: SKStore.EHandle<SKStore.IID, ConfigFile>,
   frontend: ReactiveFrontend.Outputs,
 ): Outputs {
-  roots = ReactiveRoots.graph(context, config, frontend);
+  // Narrow codegen-only config row: link-only changes (such as `.sklib`
+  // dependency hashes for archives with native object code, static libraries,
+  // link args, or output path) cut off here and only reach `kLinkedDirName`.
+  codegenConfig = config.map(
+    SKStore.IID::keyType,
+    ConfigFile::type,
+    context,
+    kCodegenConfigDirName,
+    (_context, writer, key, values) ~>
+      writer.set(key, ConfigFile(values.first.value.codegenConfig()))
+    ,
+  );
+  roots = ReactiveRoots.graph(context, codegenConfig, frontend);
   templates = ReactiveTemplates.graph(context, frontend.converter);
   hierarchy = ReactiveHierarchy.graph(context, frontend.converter);
   (
@@ -140,7 +152,7 @@ fun graph(
   );
   layouts = ReactiveLayout.graph(
     context,
-    config,
+    codegenConfig,
     classes,
     frontend.converter,
     typeSwitchTargets,
@@ -168,13 +180,19 @@ fun graph(
     },
   );
   (effects, cut) = ReactiveEffects.graph(context, selectorTargets, bodies);
-  functions = ReactiveInline.graph(context, config, reachRev, cut, dispatch);
+  functions = ReactiveInline.graph(
+    context,
+    codegenConfig,
+    reachRev,
+    cut,
+    dispatch,
+  );
   pure = ReactiveCSE.pureDir(context, functions);
-  framed = ReactiveEscape.graph(context, config, functions, pure);
+  framed = ReactiveEscape.graph(context, codegenConfig, functions, pure);
   amounts = ReactiveAlloc.graph(context, selectorTargets, framed);
   emit = ReactiveEmit.graph(
     context,
-    config,
+    codegenConfig,
     reachRev,
     framed,
     layouts,
@@ -539,6 +557,11 @@ fun verifyAndLink(
 const kConfigDirName: SKStore.DirName = ReactiveModel.dirName(
   "pipeline",
   "config",
+);
+
+const kCodegenConfigDirName: SKStore.DirName = ReactiveModel.dirName(
+  "pipeline",
+  "codegenConfig",
 );
 
 const kLinkedDirName: SKStore.DirName = ReactiveModel.dirName(
