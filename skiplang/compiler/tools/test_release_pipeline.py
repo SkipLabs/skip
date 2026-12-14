@@ -64,16 +64,39 @@ untracked fun main(): void {
         return binary, result
 
     def test_codegen_matches_sequential_backend(self):
+        # Reactive --one-shot (default with --gc, plus --no-gc obstack mode)
+        # matches sequential output.
+        for flags in (
+            [],
+            ["--no-inline", "--no-ipa"],
+            ["--local-gc"],
+            ["--no-gc"],
+        ):
+            with self.subTest(mode="reactive", flags=flags):
+                binary, result = self.compile(
+                    "reactive-os", "--one-shot", *flags
+                )
+                self.assertEqual(subprocess.check_output([binary]), b"23")
+                self.assertIn("next/frontend", result.stderr)
+                self.assertIn("next/update", result.stderr)
+                self.assertNotIn("release/assemble", result.stderr)
+
+        # Legacy sequential --one-shot (--no-incremental-backend) still works.
         for flags in (
             [],
             ["--split-support-module"],
             ["--no-inline", "--no-ipa"],
         ):
-            with self.subTest(flags=flags):
+            with self.subTest(mode="sequential", flags=flags):
                 control, _ = self.compile(
                     "control", "--no-incremental-backend", *flags
                 )
-                binary, result = self.compile("one-shot", "--one-shot", *flags)
+                binary, result = self.compile(
+                    "one-shot",
+                    "--one-shot",
+                    "--no-incremental-backend",
+                    *flags,
+                )
                 self.assertEqual(subprocess.check_output([control]), b"23")
                 self.assertEqual(subprocess.check_output([binary]), b"23")
                 self.assertIn("release/assemble", result.stderr)
@@ -189,14 +212,15 @@ untracked fun main(): void {
             success=False,
         )
         self.assertIn("cannot be combined", rejected.stderr)
-        _, rejected_gc_oneshot = self.compile(
-            "invalid_gc_oneshot",
+        _, rejected_gc_oneshot_seq = self.compile(
+            "invalid_gc_oneshot_seq",
             "--local-gc",
             "--one-shot",
+            "--no-incremental-backend",
             success=False,
         )
-        self.assertEqual(rejected_gc_oneshot.returncode, 2)
-        self.assertIn("--local-gc", rejected_gc_oneshot.stderr)
+        self.assertEqual(rejected_gc_oneshot_seq.returncode, 2)
+        self.assertIn("--local-gc", rejected_gc_oneshot_seq.stderr)
         _, rejected_gc_seq = self.compile(
             "invalid_gc_seq",
             "--local-gc",
@@ -263,6 +287,55 @@ untracked fun main(): void {
 """)
         binary, _ = self.compile("regions", "--one-shot")
         self.assertEqual(subprocess.check_output([binary]), b"ok")
+
+    def test_nontrivial_package_oneshot_matches_sequential(self):
+        skiplang_dir = Path(__file__).resolve().parents[2]
+        pkg_sources = sorted(
+            str(p)
+            for pkg in ("semver", "toml", "cli")
+            for p in (skiplang_dir / pkg / "src").glob("*.sk")
+        )
+        self.assertGreaterEqual(len(pkg_sources), 10)
+        driver = self.root / "driver.sk"
+        driver.write_text("""
+untracked fun main(): void {
+  doc = TOML.decode("[pkg]\\nname = \\"skip\\"\\nver = \\"1.2.3\\"\\n");
+  pkg = doc.getTable("pkg");
+  v1 = Semver.Version::fromString(pkg.getString("ver"));
+  v2 = Semver.Version::fromString("1.4.0-alpha.1");
+  req = Semver.VersionReq::fromString("^1.2");
+  cmd = Cli.Command(pkg.getString("name"));
+  print_raw(`${cmd.name}:${v1}:${req.matches(v1)}:${req.matches(v2)}:${v1 < v2}`)
+}
+""")
+        compiler = os.environ["SKC_FUNCTION_TEST_COMPILER"]
+        outputs = {}
+        for mode, extra in (
+            ("reactive", ["--one-shot"]),
+            ("sequential", ["--one-shot", "--no-incremental-backend"]),
+        ):
+            binary = self.root / f"pkg-{mode}"
+            result = subprocess.run(
+                [
+                    compiler,
+                    "--release",
+                    "-O2",
+                    "--export-function-as",
+                    "main=skip_main",
+                    *pkg_sources,
+                    str(driver),
+                    "-o",
+                    str(binary),
+                    *extra,
+                ],
+                text=True,
+                capture_output=True,
+                timeout=240,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-16000:])
+            outputs[mode] = subprocess.check_output([binary])
+        self.assertEqual(outputs["reactive"], b"skip:1.2.3:true:false:true")
+        self.assertEqual(outputs["reactive"], outputs["sequential"])
 
 
 if __name__ == "__main__":
