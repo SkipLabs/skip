@@ -6,7 +6,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-curl_image="${CURL_IMAGE:-skiplabs/ci:latest}"
+curl_image="${CURL_IMAGE:-curlimages/curl:8.11.1}"
 
 check_example() {
   local dir="$1" network="$2" max_time="$3" url="$4" pattern="$5"
@@ -18,7 +18,7 @@ check_example() {
     trap 'docker compose down --volumes' EXIT
     docker compose build --progress=plain
     docker compose up --wait
-    (docker run --rm --network "$network" "$curl_image" \
+    (docker run --rm --network "$network" --entrypoint "" "$curl_image" \
       curl --silent --max-time "$max_time" --insecure --location "$url" || true) \
       | grep --quiet "$pattern"
   )

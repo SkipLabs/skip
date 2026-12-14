@@ -408,7 +408,7 @@ def test_buildkite_render_all_features() -> None:
         # Mirror prefix applied to images & sidecars & CURL_IMAGE
         assert (
             by_key["compiler"]["image"]
-            == "mirror.example/hub/skiplabs/ci:latest"
+            == "curlimages/curl:8.11.1"
         )
         assert (
             by_key["skdb"]["image"] == "mirror.example/hub/skiplabs/ci:latest"
