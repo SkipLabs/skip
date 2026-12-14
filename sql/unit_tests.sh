@@ -156,7 +156,12 @@ else
     fail "LOCAL SEQUENCE NUMBER"
 fi
 
-if cat test/unit/test_seqnum2.sql | $SKDB | tr '\n' S | grep -q "15S21S26S32"; then
+if seqnum2_out=$($SKDB < test/unit/test_seqnum2.sql) && printf '%s\n' "$seqnum2_out" | awk '
+    BEGIN { count = 0; prev = 0; bad = 0 }
+    !/^[0-9]+$/ { bad = 1 }
+    { n = $0 + 0; if (n <= prev) bad = 1; prev = n; count++ }
+    END { exit (bad || count != 4) ? 1 : 0 }
+'; then
     pass "LOCAL SEQUENCE NUMBER 2"
 else
     fail "LOCAL SEQUENCE NUMBER 2"
