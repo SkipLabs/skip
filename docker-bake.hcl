@@ -48,7 +48,7 @@ group "default" {
 # rebuild (#1338).
 group "ci" {
   targets = [
-    "skiplang", "skiplang-bin-builder", "skip", "ci-image", "skdb-base", "skdb-dev-server",
+    "skiplang", "skiplang-bin-builder", "skip", "ci-image", "skdb-dev-server",
   ]
 }
 

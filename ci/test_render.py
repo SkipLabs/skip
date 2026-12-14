@@ -162,7 +162,7 @@ def test_spec_is_pure_literals() -> None:
 def test_list_images() -> None:
     spec = render.load_spec(SPEC_PATH)
     images = render.list_images(spec, REPO_ROOT)
-    assert images == ["skdb-base", "skip", "skiplang"], images
+    assert images == ["ci"], images
 
 
 def test_circleci_render_parity() -> None:
@@ -232,7 +232,7 @@ def test_circleci_render_parity() -> None:
     for rt_job in ("skipruntime", "skipruntime-bun"):
         imgs = [d["image"] for d in jobs[rt_job]["docker"]]
         assert imgs == [
-            "skiplabs/skip:latest",
+            "skiplabs/ci:latest",
             "cimg/postgres:17.0",
             "apache/kafka:4.1.1",
         ], imgs
@@ -408,15 +408,14 @@ def test_buildkite_render_all_features() -> None:
         # Mirror prefix applied to images & sidecars & CURL_IMAGE
         assert (
             by_key["compiler"]["image"]
-            == "mirror.example/hub/skiplabs/skip:latest"
+            == "mirror.example/hub/skiplabs/ci:latest"
         )
         assert (
-            by_key["skdb"]["image"]
-            == "mirror.example/hub/skiplabs/skdb-base:latest"
+            by_key["skdb"]["image"] == "mirror.example/hub/skiplabs/ci:latest"
         )
         assert (
             by_key["check-examples"]["env"]["CURL_IMAGE"]
-            == "mirror.example/hub/skiplabs/skip:latest"
+            == "mirror.example/hub/skiplabs/ci:latest"
         )
         # Sidecars inherit mirror prefix & PG env forwarded to main step
         sidecars = by_key["skipruntime"]["plugins"][0]["kubernetes"]["sidecars"]
@@ -453,7 +452,7 @@ def test_buildkite_render_all_features() -> None:
             )
             assert (
                 tag_step["image"]
-                == "mirror.example/hub/skiplabs/skip:20261214-abcdef012345"
+                == "mirror.example/hub/skiplabs/ci:20261214-abcdef012345"
             )
             tag_sc = tag_step["plugins"][0]["kubernetes"]["sidecars"]
             assert [c["image"] for c in tag_sc] == [
@@ -470,14 +469,14 @@ def test_buildkite_render_all_features() -> None:
             )
             assert (
                 tag_pkg["image"]
-                == "mirror.example/hub/skiplabs/skiplang:20261214-abcdef012345"
+                == "mirror.example/hub/skiplabs/ci:20261214-abcdef012345"
             )
             tag_ac = render._bk_all_checks_step(
                 [], "ok", spec, "mirror.example/hub"
             )
             assert (
                 tag_ac["image"]
-                == "mirror.example/hub/skiplabs/skip:20261214-abcdef012345"
+                == "mirror.example/hub/skiplabs/ci:20261214-abcdef012345"
             )
         finally:
             os.environ.pop("CI_IMAGE_TAG", None)
