@@ -82,6 +82,29 @@ fun testSha256NistVectors(): void {
 }
 
 @test
+fun testSha256SliceBoundariesAndBoundsCheck(): void {
+  buf = Array::fillBy(200, i -> UInt8::truncate((i * 31 + 17).and(0xFF)));
+  for (len in Array[0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129]) {
+    start = 7;
+    end = start + len;
+    T.expectEq(
+      hexOfBytes(Filin.sha256(buf.slice(start, end))),
+      hexOfBytes(Filin.sha256Slice(buf, start, end)),
+    )
+  };
+  for (bad in Array[(-1, 4), (10, 5), (0, 201), (201, 201)]) {
+    (s, e) = bad;
+    threw = false;
+    try {
+      _ = Filin.sha256Slice(buf, s, e)
+    } catch {
+    | _ -> !threw = true
+    };
+    T.expectTrue(threw)
+  }
+}
+
+@test
 fun testMachOArm64FullLinkChainedFixupsAdhocSigAndIncrementalPwrite(): void {
   tmpDir = `/tmp/opencode/filin-macho-arm64-${Time.time_ns()}`;
   _ = runCmd(Array["mkdir", "-p", tmpDir]);
