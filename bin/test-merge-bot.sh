@@ -329,6 +329,10 @@ cmd_selftest() {
         "wait" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 1 "$JQ_WAIT_EVAL | .action" <<<"$w_new_fail")"
     check "wait-eval: reports ci-failed once settle window expires" \
         "ci-failed" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_fail")"
+    local w_bk_fail
+    w_bk_fail='{"state":"OPEN","headRefOid":"newsha","mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","autoMergeRequest":{"mergeMethod":"MERGE"},"labels":[],"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE"}]}'
+    check "wait-eval: reports ci-failed on red buildkite/* StatusContext" \
+        "ci-failed" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_bk_fail")"
     check "wait-eval: reports stale on BEHIND with completed rollup after settle" \
         "stale" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_behind")"
     check "wait-eval: reports merged immediately even during settle window" \

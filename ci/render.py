@@ -1226,11 +1226,66 @@ def _resolve_main_diff_base(
     return None
 
 
+def _bk_warden_checkout_lines(repo_slug: str) -> list[str]:
+    repo_name = repo_slug.split("/", 1)[-1]
+    url = f"https://github.com/{repo_slug}"
+    return [
+        "_wtok=$(mktemp /tmp/warden-tok.XXXXXX)",
+        "/opt/ci-tools/bin/warden-cli github \\",
+        '  --private-access-token "$X_PRIVATE_ACCESS_STAGING" \\',
+        "  --url https://warden.globalaegis.net \\",
+        f"  --repository {shlex.quote(repo_name)} --perm contents:read \\",
+        '  --retries 6 --retry-delay-ms 3000 -o "$_wtok"',
+        '[ -s "$_wtok" ] || { echo "Empty Warden token" >&2; exit 1; }',
+        '_whdr="Authorization: Basic $(printf \'x-access-token:%s\' "$(cat "$_wtok")" | base64 -w0)"',
+        'rm -f "$_wtok"',
+        '_sha=$(buildkite-agent meta-data get buildkite:git:commit --default "$BUILDKITE_COMMIT")',
+        f"git init -q && git remote add origin {shlex.quote(url + '.git')}",
+        f'if ! git -c "http.{url}.extraHeader=$_whdr" fetch -q --no-tags --depth=1 origin "$_sha"; then',
+        f'  git -c "http.{url}.extraHeader=$_whdr" fetch -q --no-tags --depth=1 origin "refs/pull/$BUILDKITE_PULL_REQUEST/head"',
+        "fi",
+        "git checkout -qf FETCH_HEAD",
+        "unset _wtok _whdr _sha",
+    ]
+
+
+def _bk_apply_warden_checkout(
+    steps: list[dict[str, Any]], all_checks_key: str
+) -> list[dict[str, Any]]:
+    repo_slug = os.environ.get("BUILDKITE_WARDEN_REPO", "").strip()
+    if not repo_slug:
+        return steps
+    checkout_block = "\n".join(_bk_warden_checkout_lines(repo_slug))
+    secret_name = "X_PRIVATE_ACCESS_STAGING"
+    for step in steps:
+        if not isinstance(step, dict) or "command" not in step:
+            continue
+        step.setdefault("env", {})["BUILDKITE_SKIP_CHECKOUT"] = "true"
+        if step.get("key") == all_checks_key:
+            continue
+        secrets = step.get("secrets")
+        if isinstance(secrets, list):
+            if secret_name not in secrets:
+                secrets.append(secret_name)
+        elif isinstance(secrets, dict):
+            secrets.setdefault(secret_name, secret_name)
+        else:
+            step["secrets"] = {secret_name: secret_name}
+        cmd = step["command"]
+        if cmd.startswith("set -euo pipefail\n"):
+            rest = cmd[len("set -euo pipefail\n") :]
+            step["command"] = f"set -euo pipefail\n{checkout_block}\n{rest}"
+        else:
+            step["command"] = f"set -euo pipefail\n{checkout_block}\n{cmd}"
+    return steps
+
+
 def render_buildkite(
     spec: dict[str, Any], repo_root: Path, base_override: str | None = None
 ) -> str:
     pipeline = spec.get("PIPELINE", {})
     ac = pipeline.get("all_checks", {})
+    all_checks_key = ac.get("key", "all-checks")
     image_prefix = os.environ.get("CI_IMAGE_PREFIX", "")
     runtype = os.environ.get("_PIPELINE_RUNTYPE", "")
     source = os.environ.get("BUILDKITE_SOURCE", "")
@@ -1247,7 +1302,9 @@ def render_buildkite(
 
     if runtype:
         steps = _bk_named_pipeline_steps(runtype, spec, image_prefix)
-        return dump_yaml({"steps": steps})
+        return dump_yaml(
+            {"steps": _bk_apply_warden_checkout(steps, all_checks_key)}
+        )
 
     select_base = base_override or os.environ.get("CI_SELECT_BASE") or None
 
@@ -1300,7 +1357,9 @@ def render_buildkite(
                 image_prefix,
             )
         )
-        return dump_yaml({"steps": steps})
+        return dump_yaml(
+            {"steps": _bk_apply_warden_checkout(steps, all_checks_key)}
+        )
 
     selection = run_selector(spec, repo_root, "buildkite", base=select_base)
     candidate = selection["candidate"]
@@ -1344,7 +1403,9 @@ def render_buildkite(
             image_prefix,
         )
     )
-    return dump_yaml({"steps": steps})
+    return dump_yaml(
+        {"steps": _bk_apply_warden_checkout(steps, all_checks_key)}
+    )
 
 
 # ---------------------------------------------------------------------------

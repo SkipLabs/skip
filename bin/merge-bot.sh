@@ -699,7 +699,7 @@ JQ_WAIT_EVAL="$JQ_DEFS"'
 def wait_failed:
   [ rollup[]?
     | select((.__typename == "StatusContext"
-              and ((.context // "") | startswith("ci/circleci:"))
+              and ((.context // "") | (startswith("ci/circleci:") or startswith("buildkite/")))
               and (.state | IN("FAILURE", "ERROR")))
              or (.__typename == "CheckRun"
                  and ((.conclusion // "") | IN("FAILURE", "ERROR", "TIMED_OUT", "ACTION_REQUIRED", "CANCELLED", "STALE"))))
@@ -1858,7 +1858,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             ((.checksDone // 0)|tostring),
             ((.checksTotal // 0)|tostring),
             (if ((.failed // []) | length) > 0 then
-                ((.failed[0] | sub("^ci/circleci: "; "")) + (if ((.failed | length) > 1) then " +\((.failed | length) - 1)" else "" end))
+                ((.failed[0] | sub("^(ci/circleci: |buildkite/)"; "")) + (if ((.failed | length) > 1) then " +\((.failed | length) - 1)" else "" end))
              else "-" end),
             (if (.hasAuto // false) and (.hasLabel // false) then "auto+lbl"
              elif (.viaLabel // false) or (.hasLabel // false) then "label"

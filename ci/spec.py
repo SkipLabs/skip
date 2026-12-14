@@ -561,7 +561,7 @@ JOBS = {
         "submodules": True,
         "remote_docker": True,
         "buildkite_sidecars": ["dockerd"],
-        "buildkite_image_env": {"CURL_IMAGE": "skiplabs/ci:latest"},
+        "env": {"CURL_IMAGE": "curlimages/curl:8.11.1"},
         "timeout_minutes": 30,
         "steps": [
             {

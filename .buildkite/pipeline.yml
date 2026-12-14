@@ -1,9 +1,9 @@
 # Dynamic Buildkite CI entrypoint for mistralai/skip.
 #
 # Uploaded by the minimal bootstrap in sre-infra with --no-interpolation.
-# Generates the Buildkite steps via .buildkite/generate_pipeline.sh (sharing
-# ci/spec.py and bin/ci_select_jobs.sh with CircleCI) and attaches Warden HTTPS
-# git auth to every generated step.
+# Skips agent checkout (avoiding the dashboard-only git-mirrors PVC and
+# non-shallow submodule clones), checks out via /opt/ci-tools/bin/warden-cli,
+# and uploads the dynamically generated pipeline.
 
 agents:
   queue: ci-swedencentral-canary
@@ -11,7 +11,7 @@ agents:
 env:
   CI_IMAGE_PREFIX: "mistralaibase.azurecr.io/dockerhub"
   CI_IMAGE_TAG: "20261214-804df88ae522"
-  CI_IMAGE_SKIP: "mistralaibase.azurecr.io/dockerhub/skiplabs/ci:20261214-804df88ae522"
+  BUILDKITE_WARDEN_REPO: "mistralai/skip"
   BUILDKITE_QUEUE_K8S: "ci-swedencentral-canary"
   BUILDKITE_QUEUE_ARM64: "ci-swedencentral-canary"
   BUILDKITE_RC_TINY: "x86-0.5x512mi"
@@ -24,6 +24,8 @@ env:
   BUILDKITE_POSTGRES_IMAGE: "mistralaibase.azurecr.io/postgres:17"
   BUILDKITE_DOCKERD_IMAGE: "mistralaibase.azurecr.io/library/docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679"
   BUILDKITE_DOCKERD_CONFIG_VOLUME: "dockerd-config"
+  BUILDKITE_BUILDKITD_IMAGE: "mistralaibase.azurecr.io/moby/buildkit:v0.33.1-rootless@sha256:f8a833b2de9d68e27f0815e4a737abdfaf8a2e4c615650557df11025101557b4"
+  BUILDKITE_BUILDKITD_CONFIG_VOLUME: "buildkitd-config"
   BUILDKITE_SIDECAR_WORKSPACE_VOLUME: "workspace"
 
 steps:
@@ -34,59 +36,8 @@ steps:
       queue: ci-swedencentral-canary
       resource_class: x86-1x2gi
     image: mistralaibase.azurecr.io/dockerhub/skiplabs/ci:20261214-804df88ae522
-    plugins:
-      - kubernetes:
-          checkout:
-            noSubmodules: true
-          podSpecPatch:
-            containers:
-              - name: checkout
-                env: &warden_git_env
-                  - name: GIT_CONFIG_COUNT
-                    value: "3"
-                  - name: GIT_CONFIG_KEY_0
-                    value: credential.helper
-                  - name: GIT_CONFIG_VALUE_0
-                    value: ""
-                  - name: GIT_CONFIG_KEY_1
-                    value: credential.https://github.com.useHttpPath
-                  - name: GIT_CONFIG_VALUE_1
-                    value: "true"
-                  - name: GIT_CONFIG_KEY_2
-                    value: credential.https://github.com.helper
-                  - name: GIT_CONFIG_VALUE_2
-                    value: |-
-                      !f() {
-                        [ "$1" = get ] || exit 0
-                        protocol= host= path=
-                        while IFS='=' read -r key value; do
-                          case "$key" in
-                            protocol) protocol="$value" ;;
-                            host) host="$value" ;;
-                            path) path="$value" ;;
-                          esac
-                        done
-                        [ "$protocol" = https ] && [ "$host" = github.com ] || exit 0
-                        path=${path#/}
-                        path=${path%.git}
-                        case "$path" in
-                          mistralai/skip|mistralai/skiplang-bootstrap)
-                            repo=${path#mistralai/}
-                            ;;
-                          *) exit 0 ;;
-                        esac
-                        private_access=${X_PRIVATE_ACCESS_STAGING:-$(buildkite-agent secret get X_PRIVATE_ACCESS_STAGING)} || exit 1
-                        oidc=$(buildkite-agent oidc request-token --audience https://warden.globalaegis.net) || exit 1
-                        token=$(printf 'header = "Authorization: Bearer %s"\nheader = "X-Private-Access: %s"\n' \
-                          "$oidc" "$private_access" | \
-                          curl -fsS --retry 3 --config - https://warden.globalaegis.net/token \
-                          -H 'Content-Type: application/json' -H 'Accept: text/plain' -H 'User-Agent: curl/8' \
-                          --data "{\"type\":\"github\",\"repository\":\"$repo\",\"perms\":[\"contents:read\"]}") || exit 1
-                        [ -n "$token" ] || exit 1
-                        printf 'username=x-access-token\npassword=%s\n' "$token"
-                      }; f
-              - name: container-0
-                env: *warden_git_env
+    env:
+      BUILDKITE_SKIP_CHECKOUT: "true"
     secrets:
       X_PRIVATE_ACCESS_STAGING: X_PRIVATE_ACCESS_STAGING
     retry:
@@ -95,11 +46,40 @@ steps:
           limit: 2
     command: |
       set -euo pipefail
-      git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
-      if ! git merge-base origin/main HEAD >/dev/null 2>&1 \
-         && [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
-        git fetch --no-tags --unshallow origin
+      trap 'rm -f /tmp/gh-token /tmp/buildkite-pipeline.yml' EXIT
+      /opt/ci-tools/bin/warden-cli github \
+        --private-access-token "$X_PRIVATE_ACCESS_STAGING" \
+        --url https://warden.globalaegis.net \
+        --repository skip --perm contents:read \
+        --retries 6 --retry-delay-ms 3000 \
+        -o /tmp/gh-token
+      [ -s /tmp/gh-token ] || { echo "Empty Warden token" >&2; exit 1; }
+      hdr="Authorization: Basic $(printf 'x-access-token:%s' "$(cat /tmp/gh-token)" | base64 -w0)"
+      rm -f /tmp/gh-token
+
+      git init -q
+      git remote add origin "https://github.com/mistralai/skip.git"
+      _fetch() {
+        git -c "http.https://github.com/mistralai/skip.extraHeader=$hdr" \
+          fetch -q --no-tags --filter=blob:none origin "$@"
+      }
+      if [ "$BUILDKITE_COMMIT" = "HEAD" ]; then
+        if [ -n "${BUILDKITE_TAG:-}" ]; then
+          _fetch "refs/tags/$BUILDKITE_TAG"
+        else
+          _fetch "refs/heads/$BUILDKITE_BRANCH"
+        fi
+      elif _fetch "$BUILDKITE_COMMIT"; then
+        :
+      elif [ "${BUILDKITE_PULL_REQUEST:-false}" != "false" ]; then
+        _fetch "refs/pull/$BUILDKITE_PULL_REQUEST/head"
+      else
+        _fetch "refs/heads/$BUILDKITE_BRANCH"
       fi
+      resolved_commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+      git checkout -qf "$resolved_commit"
+      _fetch "+refs/heads/main:refs/remotes/origin/main"
+      buildkite-agent meta-data set buildkite:git:commit "$resolved_commit"
+
       .buildkite/generate_pipeline.sh > /tmp/buildkite-pipeline.yml
-      python3 .buildkite/inject_warden_auth.py /tmp/buildkite-pipeline.yml
       buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml
