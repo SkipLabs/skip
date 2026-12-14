@@ -1,0 +1,478 @@
+/*****************************************************************************/
+/* MountDir: zero-copy read-only cross-Context mount over a producer FeedDir. */
+/*****************************************************************************/
+
+module SKStore;
+
+class MountInfo(
+  mountName: DirName,
+  sourceFeedName: DirName,
+  sourceLineage: Int,
+  syncedTick: Tick,
+  detached: Bool = false,
+  sourceDataVersion: Int = -1,
+  syncedDirty: Bool = false,
+)
+
+// Typed handle to a read-only mounted `FeedDir` inside a consumer `Context`.
+// Supports both direct reads (`get`, `maybeGet`, `getArray`, `items`, `size`,
+// `isEmpty`, `getArrayFilter`) AND reactive downstream pipelines (`map`,
+// `mapReduce`, `parallelMap`, `filter`) with zero row copying: the mount view
+// shares the producer's frozen `fixedData`/`data`/`reducer` pointers directly
+// and propagates incremental `FeedDelta`/`FeedReset` diffs on `sync(...)`.
+class MountHandle<K: Key, V: File> extends Handle<K, V> {
+  private fun readOnlyView(): EHandle<K, V> {
+    EHandle(this.keyType, this.type, this.dirName)
+  }
+
+  private static fun resolveTarget(
+    sourceCtx: readonly Context,
+    feedName: DirName,
+  ): ?EagerDir {
+    sourceCtx.maybeGetFeedDir(feedName) match {
+    | None() -> None()
+    | Some(feed) ->
+      feed.target.flatMap(targetName ->
+        sourceCtx.unsafeMaybeGetEagerDir(targetName)
+      )
+    }
+  }
+
+  private static fun requireWritableOutsideUpdate(
+    targetCtx: readonly Context,
+    mountName: DirName,
+  ): void {
+    targetCtx.requireWritable();
+    if (targetCtx.currentArrow().isSome()) {
+      throw InputDirCannotBeWrittenDuringUpdate(mountName)
+    }
+  }
+
+  // Exact key-level diff between `oldView` and `newSourceOpt`. Used by
+  // `rebindSource`, `sync` on `FeedReset`, lineage mismatch, tick rewind, and
+  // re-attaching a detached mount. Returns `true` iff any key or `totalSize`
+  // actually changed.
+  private fun applyDiff(
+    targetCtx: mutable Context,
+    info: MountInfo,
+    newFeedName: DirName,
+    sourceCtx: readonly Context,
+  ): Bool {
+    oldView = targetCtx.unsafeGetEagerDir(this.dirName);
+    oldTotalSize = oldView.getTotalSize();
+    newSourceOpt = static::resolveTarget(sourceCtx, newFeedName);
+    newView = oldView.withMountedData(newSourceOpt);
+
+    candidateKeys = oldView
+      .getAllKeysWithValues()
+      .union(newView.getAllKeysWithValues());
+    changedKeys = SortedSet<Key>[];
+    for (k in candidateKeys) {
+      if (!equalFileArrays(oldView.getArrayRaw(k), newView.getArrayRaw(k))) {
+        !changedKeys = changedKeys.set(k)
+      }
+    };
+
+    srcLineage = sourceCtx.getLineage();
+    srcTick = sourceCtx.getTick();
+    srcDataVer = sourceCtx.getDataVersion();
+    srcDirty = sourceCtx.hasPendingUpdates();
+    hasDataChange =
+      !changedKeys.isEmpty() ||
+      oldTotalSize != newView.getTotalSize();
+    metadataChanged =
+      info.detached ||
+      info.sourceFeedName != newFeedName ||
+      info.sourceLineage != srcLineage;
+
+    if (!hasDataChange) {
+      if (metadataChanged) {
+        targetCtx.setDir(newView);
+        targetCtx.setMount(
+          MountInfo(
+            this.dirName,
+            newFeedName,
+            srcLineage,
+            srcTick,
+            false,
+            srcDataVer,
+            srcDirty,
+          ),
+        )
+      } else {
+        targetCtx.setMountSyncedTick(
+          this.dirName,
+          srcTick,
+          Some(srcLineage),
+          Some(srcDataVer),
+          Some(srcDirty),
+        )
+      };
+      return false
+    };
+
+    updated = newView.notifyMountedChanges(
+      targetCtx,
+      changedKeys,
+      false,
+      oldTotalSize,
+    );
+    targetCtx.setDir(updated);
+    targetCtx.setMount(
+      MountInfo(
+        this.dirName,
+        newFeedName,
+        srcLineage,
+        srcTick,
+        false,
+        srcDataVer,
+        srcDirty,
+      ),
+    );
+    true
+  }
+
+  // Mount `sourceFeed` from `sourceCtx` into `targetCtx` at `mountName` with
+  // zero copying.
+  //
+  // Lifetime note: the mounted view borrows frozen persistent buffers from
+  // `sourceCtx`. When `sourceCtx` is obtained from a pinned shared-memory
+  // `Contexts` root (e.g. `withNamedContext` or `runNamedContextWithView`),
+  // `targetCtx` must be committed/interned before the pin ends; use
+  // `runNamedContextWithView` to mount/sync across named contexts safely.
+  static fun mount(
+    targetCtx: mutable Context,
+    mountName: DirName,
+    sourceCtx: readonly Context,
+    sourceFeed: FeedHandle<K, V>,
+  ): MountHandle<K, V> {
+    static::requireWritableOutsideUpdate(targetCtx, mountName);
+    invariant(
+      targetCtx.maybeGetMount(mountName).isNone(),
+      `MountDir ${mountName} already exists`,
+    );
+    invariant(
+      targetCtx.unsafeMaybeGetDir(mountName).isNone(),
+      `Directory ${mountName} already exists`,
+    );
+    sourceOpt = static::resolveTarget(sourceCtx, sourceFeed.dirName);
+    time = targetCtx.timeStamp();
+    mountView = TEagerDir::createMountView{
+      timeStack => TimeStack::createInput(time),
+      created => targetCtx.getTick(),
+      dirName => mountName,
+      sourceOpt,
+    };
+    targetCtx.setDir(mountView);
+    targetCtx.setMount(
+      MountInfo(
+        mountName,
+        sourceFeed.dirName,
+        sourceCtx.getLineage(),
+        sourceCtx.getTick(),
+        false,
+        sourceCtx.getDataVersion(),
+        sourceCtx.hasPendingUpdates(),
+      ),
+    );
+    targetCtx.updateDirtyReaders(Path::dirTag(mountName));
+    MountHandle(sourceFeed.keyType, sourceFeed.type, mountName)
+  }
+
+  // Incrementally synchronize this mount view against a newer immutable
+  // snapshot `sourceCtx` of the producer `Context`.
+  //
+  // - On `FeedDelta(keys, T2)` along the same linear history (`sourceCtx` is a
+  //   linear descendant of `(info.sourceLineage, info.syncedTick)` with
+  //   `srcTick > syncedTick`): swaps the 4 frozen data pointers in O(1) and
+  //   invalidates ONLY `keys` in `targetCtx` (`O(|delta|)`).
+  // - On `FeedReset(T2)`, divergent fork or rollback-and-advance, tick rewind
+  //   (`srcTick < syncedTick`), equal-tick un-updated mutations, missing feed,
+  //   or re-attaching after `detach`: falls back to an exact key-level diff so
+  //   only keys whose values changed are invalidated (and an unchanged/empty
+  //   view returns `false` without bumping `mutationSeq`).
+  //
+  // Note: when syncing across named contexts, borrow `sourceCtx` from the
+  // `NamedContextsView` passed to `runNamedContextWithView` so the borrowed
+  // buffers stay pinned until after `targetCtx` is committed.
+  //
+  // Returns `true` if any data change was applied to `targetCtx`.
+  fun sync(targetCtx: mutable Context, sourceCtx: readonly Context): Bool {
+    static::requireWritableOutsideUpdate(targetCtx, this.dirName);
+    info = targetCtx.getMount(this.dirName);
+    srcTick = sourceCtx.getTick();
+    srcLineage = sourceCtx.getLineage();
+    srcDataVer = sourceCtx.getDataVersion();
+    if (
+      !info.detached &&
+      info.sourceLineage == srcLineage &&
+      srcTick == info.syncedTick &&
+      info.sourceDataVersion == srcDataVer
+    ) {
+      return false
+    };
+    if (
+      info.detached ||
+      info.syncedDirty ||
+      srcTick <= info.syncedTick ||
+      sourceCtx.hasPendingUpdates() ||
+      !sourceCtx.isLinearDescendantOf(info.sourceLineage, info.syncedTick)
+    ) {
+      return this.applyDiff(targetCtx, info, info.sourceFeedName, sourceCtx)
+    };
+
+    feedOpt = sourceCtx.maybeGetFeedDir(info.sourceFeedName);
+    (isReset, deltaKeys) = feedOpt match {
+    | None() -> (true, SortedSet<Key>[])
+    | Some(feed) -> feed.changesAfterRaw(srcTick, info.syncedTick)
+    };
+    if (!isReset && deltaKeys.isEmpty()) {
+      targetCtx.setMountSyncedTick(
+        this.dirName,
+        srcTick,
+        Some(srcLineage),
+        Some(srcDataVer),
+        Some(false),
+      );
+      return false
+    };
+    if (isReset) {
+      return this.applyDiff(targetCtx, info, info.sourceFeedName, sourceCtx)
+    };
+
+    oldView = targetCtx.unsafeGetEagerDir(this.dirName);
+    oldTotalSize = oldView.getTotalSize();
+    sourceOpt = static::resolveTarget(sourceCtx, info.sourceFeedName);
+    newView = oldView.withMountedData(sourceOpt);
+    updated = newView.notifyMountedChanges(
+      targetCtx,
+      deltaKeys,
+      false,
+      oldTotalSize,
+    );
+    targetCtx.setDir(updated);
+    targetCtx.setMount(
+      MountInfo(
+        this.dirName,
+        info.sourceFeedName,
+        srcLineage,
+        srcTick,
+        false,
+        srcDataVer,
+      ),
+    );
+    true
+  }
+
+  // Rebind this mount to a different producer `Context` / `FeedDir` (e.g.
+  // cloning a `host` frontend context and switching its target-specific mount
+  // to `wasm32`, or rebasing a stale target context onto the most recent one).
+  //
+  // Performs an exact key-level diff (`equalFileArrays`) between the previous
+  // and new mounted data so ONLY keys that actually differ between the two
+  // targets are invalidated in `targetCtx` (preserving 98%+ structural sharing).
+  // Returns `true` if any key or `totalSize` changed.
+  fun rebindSource(
+    targetCtx: mutable Context,
+    newSourceCtx: readonly Context,
+    newSourceFeed: FeedHandle<K, V>,
+  ): Bool {
+    static::requireWritableOutsideUpdate(targetCtx, this.dirName);
+    info = targetCtx.getMount(this.dirName);
+    this.applyDiff(targetCtx, info, newSourceFeed.dirName, newSourceCtx)
+  }
+
+  // Detach this mount from its producer while keeping the `readOnly` view
+  // directory (emptied) in `targetCtx`. Downstream reactive dirs (`map`,
+  // `mapReduce`, `filter`, `MHandle`, `FeedDir`) observe the cleared rows on
+  // the next `targetCtx.update()`, and the handle can later be re-synced or
+  // rebound when a producer reappears.
+  // Returns `true` if the mount was non-empty or previously attached.
+  fun detach(targetCtx: mutable Context): Bool {
+    static::requireWritableOutsideUpdate(targetCtx, this.dirName);
+    targetCtx.maybeGetMount(this.dirName) match {
+    | None() -> false
+    | Some(info) ->
+      oldView = targetCtx.unsafeGetEagerDir(this.dirName);
+      oldTotalSize = oldView.getTotalSize();
+      if (info.detached && oldTotalSize == 0) {
+        return false
+      };
+      oldKeys = oldView.getAllKeysWithValues();
+      emptyView = oldView.withMountedData(None());
+      updated = emptyView.notifyMountedChanges(
+        targetCtx,
+        oldKeys,
+        false,
+        oldTotalSize,
+      );
+      targetCtx.setDir(updated);
+      targetCtx.setMount(
+        MountInfo(this.dirName, info.sourceFeedName, 0, Tick(0), true),
+      );
+      true
+    }
+  }
+
+  // Remove this mount and its `readOnly` view directory from `targetCtx`.
+  // Rejects if live downstream reactive `EagerDir`s (`childDirs` or `slices`)
+  // are still attached — remove those directories first or call `detach` to
+  // empty the view while keeping downstream reactive wiring alive.
+  // Returns `true` if the mount existed and was removed, `false` otherwise.
+  fun unmount(targetCtx: mutable Context): Bool {
+    static::requireWritableOutsideUpdate(targetCtx, this.dirName);
+    targetCtx.maybeGetMount(this.dirName) match {
+    | None() -> false
+    | Some(_) ->
+      targetCtx.unsafeMaybeGetEagerDir(this.dirName).each(oldView -> {
+        invariant(
+          !oldView.hasLiveDownstreamDirs(targetCtx),
+          `Cannot unmount ${
+            this.dirName
+          } while downstream reactive directories are still attached (remove downstream dirs first or use detach)`,
+        );
+        oldKeys = oldView.getAllKeysWithValues();
+        oldTotalSize = oldView.getTotalSize();
+        emptyView = oldView.withMountedData(None());
+        // Pass `isReset => true` to invalidate `Path::dirTag` readers (e.g.
+        // `MHandle` / `LazyDir` checking `maybeGetDir`), because
+        // `Context.removeDir` does not emit a `dirTag` invalidation itself.
+        _ = emptyView.notifyMountedChanges(
+          targetCtx,
+          oldKeys,
+          true,
+          oldTotalSize,
+        );
+        targetCtx.removeDir(this.dirName)
+      });
+      if (targetCtx.maybeGetMount(this.dirName).isSome()) {
+        targetCtx.removeMount(this.dirName)
+      };
+      true
+    }
+  }
+
+  fun syncedTick(targetCtx: readonly Context): Tick {
+    targetCtx.getMount(this.dirName).syncedTick
+  }
+
+  fun size(context: mutable Context): Int {
+    this.readOnlyView().size(context)
+  }
+
+  fun isEmpty(context: mutable Context): Bool {
+    this.readOnlyView().isEmpty(context)
+  }
+
+  fun items(
+    context: mutable Context,
+  ): mutable Iterator<(K, mutable Iterator<V>)> {
+    this.readOnlyView().items(context)
+  }
+
+  fun getArrayFilter<R: File>(
+    context: mutable Context,
+    key: K,
+    project: V ~> R,
+  ): Array<R> {
+    this.readOnlyView().getArrayFilter(context, key, project)
+  }
+
+  fun map<K2: Key, V2: File>(
+    typeOutputKey: Key ~> K2,
+    typeOutput: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: TMapFun<K, V, K2, V2>,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+  ): EHandle<K2, V2> {
+    this.readOnlyView().map(
+      typeOutputKey,
+      typeOutput,
+      context,
+      dirName,
+      f,
+      rangeOpt,
+      collect,
+    )
+  }
+
+  fun mapReduce<K2: Key, V2: File, V3: File>(
+    typeOutputKey: Key ~> K2,
+    typeOutput: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: TMapFun<K, V, K2, V2>,
+    reducer: ReducerBase<V2, V3>,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+  ): EHandle<K2, V3> {
+    this.readOnlyView().mapReduce(
+      typeOutputKey,
+      typeOutput,
+      context,
+      dirName,
+      f,
+      reducer,
+      rangeOpt,
+    )
+  }
+
+  fun parallelMap<K2: Key, V2: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    dirName: DirName,
+    f: ParallelMapFun<K, V, K2, V2>,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    workers: Int = 0,
+    select: K ~> Bool = _ ~> true,
+    serial: ?TMapFun<K, V, K2, V2> = None(),
+    prepare: ?((mutable Context, K, Array<V>) ~> Array<V>) = None(),
+    recover: ?((
+      mutable Context,
+      mutable TWriter<K2, V2>,
+      K,
+      Array<V>,
+      .Exception,
+    ) ~> Bool) = None(),
+    retainWorkerArenas: Bool = false,
+  ): EHandle<K2, V2> {
+    this.readOnlyView().parallelMap(
+      typeKey,
+      type,
+      context,
+      dirName,
+      f,
+      rangeOpt,
+      workers,
+      select,
+      serial,
+      prepare,
+      recover,
+      retainWorkerArenas,
+    )
+  }
+
+  fun filter(
+    context: mutable Context,
+    childName: DirName,
+    capacity: Int,
+    filterF: (mutable Context, K, V) ~> Bool,
+    filterMaxSize: V ~> Int,
+    removeFromFilter: (V, Int) ~> V,
+    rangesOpt: ?Array<KeyRange<K>> = None(),
+  ): EHandle<K, V> {
+    this.readOnlyView().filter(
+      context,
+      childName,
+      capacity,
+      filterF,
+      filterMaxSize,
+      removeFromFilter,
+      rangesOpt,
+    )
+  }
+}
+
+module end;

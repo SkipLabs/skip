@@ -1,0 +1,1038 @@
+/*****************************************************************************/
+/* Tests for LazyMountDir / LazyMountHandle and ContextDir.mountLazy. */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private class LazyMountTickedInt(value: Int, tick: Int) extends SKStore.File
+
+private fun makeProducerLazy(
+  producer: mutable SKStore.Context,
+  collect: Bool = false,
+  storage: SKStore.DirStorage = SKStore.DSPersisted(),
+): (
+  SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  SKStore.LHandle<SKStore.IID, SKStore.IntFile>,
+) {
+  src = producer.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/lm_prod_in/"),
+    Array::fillBy(20, i -> (SKStore.IID(i), SKStore.IntFile((i + 1) * 10))),
+  );
+  lazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    producer,
+    SKStore.DirName::create("/lm_prod_lazy/"),
+    (ctx, _self, k) ~> {
+      src.maybeGet(ctx, k) match {
+      | None() -> Array[]
+      | Some(v) -> Array[SKStore.IntFile(v.value * 2)]
+      }
+    },
+    collect,
+    storage,
+  );
+  (src, lazy)
+}
+
+@test
+fun testLazyMountZeroCopyHitsLocalOverlayAndPeekOnly(): void {
+  producer = SKStore.Context::mcreate{};
+  (_, prodLazy) = makeProducerLazy(producer);
+  // Warm keys 0..4 in producer (values: 20, 40, 60, 80, 100).
+  for (i in Range(0, 5)) {
+    T.expectEq(prodLazy.get(producer, SKStore.IID(i)).value, (i + 1) * 20)
+  };
+  producer.update();
+
+  // Consumer with localCompute returning `9000 + localBias + k` on miss.
+  // Distinguishable from producer values so we prove base hits NEVER call localCompute!
+  consumer = SKStore.Context::mcreate{};
+  localBias = consumer.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/lm_local_bias/"),
+    Array[(SKStore.UnitID::singleton, SKStore.IntFile(1))],
+  );
+  mount = SKStore.LazyMountHandle::mountHandle(
+    consumer,
+    SKStore.DirName::create("/lm_mounted/"),
+    producer,
+    prodLazy,
+    Some((ctx, _dir, k) ~> {
+      bias = localBias.get(ctx, SKStore.UnitID::singleton).value;
+      Array[SKStore.IntFile(9000 + bias + k.value)]
+    }),
+  );
+
+  // unsafePeek sees producer hot keys without invoking localCompute, and None on cold keys.
+  T.expectEq(
+    mount.unsafePeek(consumer, SKStore.IID(2)),
+    Some(Array[SKStore.IntFile(60)]),
+  );
+  T.expectEq(mount.unsafePeek(consumer, SKStore.IID(7)), None());
+
+  // Downstream observer reading both hot key IID(2) and cold key IID(7).
+  probes = consumer.mkdir(
+    SKStore.IID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/lm_probes/"),
+    Array[
+      (SKStore.IID(2), SKStore.VoidFile()),
+      (SKStore.IID(7), SKStore.VoidFile()),
+    ],
+  );
+  obs = probes.map(
+    SKStore.IID::keyType,
+    LazyMountTickedInt::type,
+    consumer,
+    SKStore.DirName::create("/lm_obs/"),
+    (ctx, w, k, _vs) ~> {
+      w.set(k, LazyMountTickedInt(mount.get(ctx, k).value, ctx.getTick().value))
+    },
+  );
+  consumer.update();
+
+  // IID(2) came from producer baseSnapshot (60), IID(7) came from localCompute (9008).
+  T.expectEq(obs.unsafeGet(consumer, SKStore.IID(2)).value, 60);
+  T.expectEq(obs.unsafeGet(consumer, SKStore.IID(7)).value, 9008);
+  // After local computation, unsafePeek sees the localOverlay entry too!
+  T.expectEq(
+    mount.unsafePeek(consumer, SKStore.IID(7)),
+    Some(Array[SKStore.IntFile(9008)]),
+  );
+
+  // Mutating localBias in consumer invalidates ONLY local-overlay key IID(7),
+  // NOT base-hit key IID(2)!
+  tLocal = consumer.getTick().value;
+  localBias.writeArray(
+    consumer,
+    SKStore.UnitID::singleton,
+    Array[SKStore.IntFile(50)],
+  );
+  consumer.update();
+  T.expectTrue(obs.unsafeGet(consumer, SKStore.IID(2)).tick < tLocal);
+  T.expectTrue(obs.unsafeGet(consumer, SKStore.IID(7)).tick >= tLocal);
+  T.expectEq(obs.unsafeGet(consumer, SKStore.IID(7)).value, 9057);
+
+  // Peek-only mode (localCompute = None()): miss returns None(), and when
+  // producer later warms key IID(9) and consumer syncs, observer wakes!
+  peekConsumer = SKStore.Context::mcreate{};
+  peekMount = SKStore.LazyMountHandle::mountHandle(
+    peekConsumer,
+    SKStore.DirName::create("/lm_peek/"),
+    producer,
+    prodLazy,
+    None(),
+  );
+  peekProbe = peekConsumer.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/lm_peek_in/"),
+    Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+  );
+  peekObs = peekProbe.map(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    peekConsumer,
+    SKStore.DirName::create("/lm_peek_out/"),
+    (ctx, w, k, _vs) ~> {
+      v = peekMount.maybeGet(ctx, SKStore.IID(9)).map(f -> f.value).default(-1);
+      w.set(k, SKStore.IntFile(v))
+    },
+  );
+  peekConsumer.update();
+  T.expectEq(
+    peekObs.unsafeGet(peekConsumer, SKStore.UnitID::singleton).value,
+    -1,
+  );
+
+  // Warm key 9 in producer (value = 200) -> sync -> peekObs updates!
+  T.expectEq(prodLazy.get(producer, SKStore.IID(9)).value, 200);
+  producer.update();
+  T.expectTrue(peekMount.sync(peekConsumer, producer));
+  peekConsumer.update();
+  T.expectEq(
+    peekObs.unsafeGet(peekConsumer, SKStore.UnitID::singleton).value,
+    200,
+  )
+}
+
+@test
+fun testLazyMountSyncInvalidationLRemovedAndIsolation(): void {
+  producer = SKStore.Context::mcreate{};
+  (prodIn, prodLazy) = makeProducerLazy(producer);
+  for (i in Range(0, 10)) {
+    _ = prodLazy.get(producer, SKStore.IID(i))
+  };
+  producer.update();
+
+  consumer = SKStore.Context::mcreate{};
+  mount = SKStore.LazyMountHandle::mountHandle(
+    consumer,
+    SKStore.DirName::create("/lm_iso/"),
+    producer,
+    prodLazy,
+    Some((_ctx, _dir, k) ~> Array[SKStore.IntFile(-100 - k.value)]),
+  );
+  probes = consumer.mkdir(
+    SKStore.IID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/lm_iso_in/"),
+    Array::fillBy(10, i -> (SKStore.IID(i), SKStore.VoidFile())),
+  );
+  obs = probes.map(
+    SKStore.IID::keyType,
+    LazyMountTickedInt::type,
+    consumer,
+    SKStore.DirName::create("/lm_iso_out/"),
+    (ctx, w, k, _vs) ~> {
+      w.set(k, LazyMountTickedInt(mount.get(ctx, k).value, ctx.getTick().value))
+    },
+  );
+  consumer.update();
+
+  // No-op sync must return false and NOT bump consumer's mutationSeq!
+  seqBefore = consumer.getMutationSeq();
+  T.expectFalse(mount.sync(consumer, producer));
+  T.expectEq(consumer.getMutationSeq(), seqBefore);
+
+  // Modify ONLY key 3 in producer -> producer.update() turns key 3 into LRemoved!
+  prodIn.writeArray(producer, SKStore.IID(3), Array[SKStore.IntFile(500)]);
+  producer.update();
+  // Before sync, even after `consumer.update()`, consumer observer MUST still see the old value (80).
+  consumer.update();
+  T.expectEq(obs.unsafeGet(consumer, SKStore.IID(3)).value, 80);
+
+  tSync1 = consumer.getTick().value;
+  T.expectTrue(mount.sync(consumer, producer));
+  // Do NOT call mount.get before consumer.update() so we verify that sync()
+  // alone propagates invalidation to the downstream observer!
+  consumer.update();
+  // ONLY observer 3 recomputed; keys 0..2 and 4..9 had ZERO wakeups!
+  for (i in Range(0, 10)) {
+    f = obs.unsafeGet(consumer, SKStore.IID(i));
+    if (i == 3) {
+      T.expectEq(f.value, -103);
+      T.expectTrue(f.tick >= tSync1)
+    } else {
+      T.expectEq(f.value, (i + 1) * 20);
+      T.expectTrue(f.tick < tSync1)
+    }
+  };
+
+  // Now producer recomputes key 3 (500 * 2 = 1000) -> consumer sync picks up 1000!
+  T.expectEq(prodLazy.get(producer, SKStore.IID(3)).value, 1000);
+  producer.update();
+  tSync2 = consumer.getTick().value;
+  T.expectTrue(mount.sync(consumer, producer));
+  consumer.update();
+  T.expectEq(obs.unsafeGet(consumer, SKStore.IID(3)).value, 1000);
+  T.expectTrue(obs.unsafeGet(consumer, SKStore.IID(3)).tick >= tSync2);
+  T.expectTrue(obs.unsafeGet(consumer, SKStore.IID(4)).tick < tSync2)
+}
+
+@test
+fun testLazyMountDirtySyncMcloneRollbackRebindAndUnmount(): void {
+  producer = SKStore.Context::mcreate{};
+  (prodIn, prodLazy) = makeProducerLazy(producer);
+  T.expectEq(prodLazy.get(producer, SKStore.IID(1)).value, 40);
+  T.expectEq(prodLazy.get(producer, SKStore.IID(2)).value, 60);
+  producer.update();
+
+  // Save rollback snapshot of producer.
+  savedProd = producer.clone();
+
+  consumer = SKStore.Context::mcreate{};
+  mount = SKStore.LazyMountHandle::mountHandle(
+    consumer,
+    SKStore.DirName::create("/lm_dirty/"),
+    producer,
+    prodLazy,
+    None(),
+  );
+  T.expectEq(
+    mount.maybeGet(consumer, SKStore.IID(1)),
+    Some(SKStore.IntFile(40)),
+  );
+  T.expectEq(
+    mount.maybeGet(consumer, SKStore.IID(2)),
+    Some(SKStore.IntFile(60)),
+  );
+  consumer.update();
+
+  // Mutate producer WITHOUT calling producer.update() -> hasPendingUpdates() == true.
+  prodIn.writeArray(producer, SKStore.IID(1), Array[SKStore.IntFile(777)]);
+  T.expectTrue(producer.hasPendingUpdates());
+  // Sync while producer is dirty (records syncedDirty = true); no observed lazy
+  // key changed yet because producer.update() has not invalidated prodLazy.
+  T.expectFalse(mount.sync(consumer, producer));
+  consumer.update();
+
+  // Roll back producer to savedProd and advance along a DIFFERENT branch at
+  // the EXACT SAME tick (`branchProd.getTick() == producer.getTick()`) after
+  // evaluating key 1 = 333 -> lazy = 666!
+  branchProd = savedProd.mclone();
+  prodIn.writeArray(branchProd, SKStore.IID(1), Array[SKStore.IntFile(333)]);
+  branchProd.update();
+  T.expectEq(prodLazy.get(branchProd, SKStore.IID(1)).value, 666);
+  // Advance producer 1 tick too so both sit at the exact same tick, then
+  // re-sync `mount` on clean `producer` so `syncedTick == branchProd.getTick()`
+  // and `syncedDirty == false` before syncing against `branchProd`!
+  producer.update();
+  T.expectEq(branchProd.getTick(), producer.getTick());
+  T.expectTrue(mount.sync(consumer, producer));
+  consumer.update();
+  T.expectEq(mount.maybeGet(consumer, SKStore.IID(1)), None());
+  T.expectEq(branchProd.getTick(), mount.syncedTick(consumer));
+  T.expectFalse(consumer.getLazyMount(mount.dirName).syncedDirty);
+
+  // Sync against rolled-back branch at the exact same tick MUST detect divergence!
+  T.expectTrue(mount.sync(consumer, branchProd));
+  consumer.update();
+  T.expectEq(
+    mount.maybeGet(consumer, SKStore.IID(1)),
+    Some(SKStore.IntFile(666)),
+  );
+  T.expectEq(
+    mount.maybeGet(consumer, SKStore.IID(2)),
+    Some(SKStore.IntFile(60)),
+  );
+
+  // Rebind to a second producer where key 2 differs (999) and key 1 matches (666).
+  prod2 = SKStore.Context::mcreate{};
+  src2 = prod2.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/lm_prod2_in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(666)),
+      (SKStore.IID(2), SKStore.IntFile(999)),
+    ],
+  );
+  lazy2 = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    prod2,
+    SKStore.DirName::create("/lm_prod2_lazy/"),
+    (ctx, _self, k) ~> src2.getArray(ctx, k),
+    false,
+  );
+  _ = lazy2.get(prod2, SKStore.IID(1));
+  _ = lazy2.get(prod2, SKStore.IID(2));
+  prod2.update();
+
+  T.expectTrue(mount.rebindSource(consumer, prod2, lazy2.dirName));
+  consumer.update();
+  T.expectEq(
+    mount.maybeGet(consumer, SKStore.IID(1)),
+    Some(SKStore.IntFile(666)),
+  );
+  T.expectEq(
+    mount.maybeGet(consumer, SKStore.IID(2)),
+    Some(SKStore.IntFile(999)),
+  );
+
+  // Detach clears base snapshot; re-sync restores it.
+  T.expectTrue(mount.detach(consumer));
+  T.expectFalse(mount.detach(consumer));
+  consumer.update();
+  T.expectEq(mount.maybeGet(consumer, SKStore.IID(1)), None());
+  T.expectTrue(mount.sync(consumer, prod2));
+  consumer.update();
+  T.expectEq(
+    mount.maybeGet(consumer, SKStore.IID(1)),
+    Some(SKStore.IntFile(666)),
+  );
+
+  // Attach an active downstream `map` reader on `mount` before unmounting, and
+  // positively verify `lazy-mount-base` exists prior to `unmount`.
+  unmountProbeIn = consumer.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/lm_unmount_probe_in/"),
+    Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+  );
+  unmountObs = unmountProbeIn.map(
+    SKStore.UnitID::keyType,
+    SKStore.IntFile::type,
+    consumer,
+    SKStore.DirName::create("/lm_unmount_probe_out/"),
+    (ctx, w, k, _vs) ~> {
+      v = ctx.maybeGetDir(mount.dirName) match {
+      | None() -> -1
+      | Some(_) ->
+        mount.maybeGet(ctx, SKStore.IID(1)).map(x -> x.value).default(0)
+      };
+      w.set(k, SKStore.IntFile(v))
+    },
+  );
+  consumer.update();
+  T.expectEq(
+    unmountObs.unsafeGet(consumer, SKStore.UnitID::singleton).value,
+    666,
+  );
+  T.expectTrue(
+    consumer.unsafeMaybeGetDir(mount.dirName.sub("lazy-mount-base")).isSome(),
+  );
+
+  // Unmount invalidates downstream readers and cleans up dir, baseDir, and lazyMounts registry.
+  T.expectTrue(mount.unmount(consumer));
+  T.expectFalse(mount.unmount(consumer));
+  consumer.update();
+  T.expectEq(
+    unmountObs.unsafeGet(consumer, SKStore.UnitID::singleton).value,
+    -1,
+  );
+  T.expectTrue(consumer.maybeGetLazyMount(mount.dirName).isNone());
+  T.expectTrue(consumer.unsafeMaybeGetDir(mount.dirName).isNone());
+  T.expectTrue(
+    consumer.unsafeMaybeGetDir(mount.dirName.sub("lazy-mount-base")).isNone(),
+  )
+}
+
+@test
+fun testLazyMountCollectEvictionAndTransientStorage(): void {
+  // 1. Producer with collect = true: evicting key 0 must invalidate consumer
+  //    base hit on sync(), letting localCompute recompute soundly.
+  producer = SKStore.Context::mcreate{};
+  (_, prodLazy) = makeProducerLazy(producer, true, SKStore.DSPersisted());
+  T.expectEq(prodLazy.get(producer, SKStore.IID(0)).value, 20);
+  T.expectEq(prodLazy.get(producer, SKStore.IID(1)).value, 40);
+  producer.update();
+
+  consumer = SKStore.Context::mcreate{};
+  mount = SKStore.LazyMountHandle::mountHandle(
+    consumer,
+    SKStore.DirName::create("/lm_evict/"),
+    producer,
+    prodLazy,
+    Some((_ctx, _dir, k) ~> Array[SKStore.IntFile(500 + k.value)]),
+  );
+  T.expectEq(mount.get(consumer, SKStore.IID(0)).value, 20);
+  T.expectEq(mount.get(consumer, SKStore.IID(1)).value, 40);
+  consumer.update();
+
+  // Explicitly evict key 0 in producer.
+  evicted = producer
+    .unsafeGetLazyDir(prodLazy.dirName)
+    .typed()
+    .evictKeys(producer, Array[SKStore.IID(0)]);
+  T.expectEq(evicted, 1);
+  producer.update();
+
+  T.expectTrue(mount.sync(consumer, producer));
+  consumer.update();
+  // Key 0 fell back to localCompute (500); key 1 still served from producer (40)!
+  T.expectEq(mount.get(consumer, SKStore.IID(0)).value, 500);
+  T.expectEq(mount.get(consumer, SKStore.IID(1)).value, 40);
+
+  // 2. Producer with DSTransientHashed: mounting while the entry is live then
+  //    running `tProd.update()` (which purges transient values) invalidates
+  //    previously hit base entries on sync().
+  tProd = SKStore.Context::mcreate{};
+  (_, tLazy) = makeProducerLazy(tProd, false, SKStore.DSTransientHashed());
+  T.expectEq(tLazy.get(tProd, SKStore.IID(2)).value, 60);
+
+  tCons = SKStore.Context::mcreate{};
+  tMount = SKStore.LazyMountHandle::mountHandle(
+    tCons,
+    SKStore.DirName::create("/lm_trans/"),
+    tProd,
+    tLazy,
+    None(),
+  );
+  T.expectEq(tMount.maybeGet(tCons, SKStore.IID(2)), Some(SKStore.IntFile(60)));
+  tCons.update();
+
+  // `tProd.update()` purges transient cached values in producer.
+  tProd.update();
+
+  T.expectTrue(tMount.sync(tCons, tProd));
+  tCons.update();
+  T.expectEq(tMount.maybeGet(tCons, SKStore.IID(2)), None())
+}
+
+@test
+fun testLazyMountParallelContextDirWorkersAndMergePureOverlay(): void {
+  // Parent producer with warm tactic/simp-like cache for keys 0..9.
+  parent = SKStore.Context::mcreate{};
+  tacticCache = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    parent,
+    SKStore.DirName::create("/tactic_cache/"),
+    (_ctx, _self, k) ~> Array[SKStore.IntFile(k.value * k.value + 1)],
+    false,
+  );
+  for (i in Range(0, 10)) {
+    T.expectEq(tacticCache.get(parent, SKStore.IID(i)).value, i * i + 1)
+  };
+  parent.update();
+
+  parentSnap = parent.clone();
+  workers = SKStore.ContextDir::create(
+    parent,
+    SKStore.DirName::create("/theorem_workers/"),
+    SKStore.IID::keyType,
+  );
+  mountName = SKStore.DirName::create("/mounted_tactic/");
+  workerOutName = SKStore.DirName::create("/worker_result/");
+
+  // Run 8 isolated worker contexts in parallel (4 threads), each mounting the
+  // parent's frozen `tactic_cache` in zero-copy mode!
+  jobs = Array::fillBy(8, w -> {
+    wid = SKStore.IID(w);
+    fn: mutable SKStore.Context ~> void = childCtx ~> {
+      localIn = childCtx.mkdir(
+        SKStore.UnitID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/local_cfg/"),
+        Array[(SKStore.UnitID::singleton, SKStore.IntFile(w + 1))],
+      );
+      lm = SKStore.LazyMountHandle::mountHandle(
+        childCtx,
+        mountName,
+        parentSnap,
+        tacticCache,
+        Some((c, _dir, k) ~> {
+          if (k.value >= 200) {
+            // Non-pure entry: depends on worker-local input (MUST NOT merge back!).
+            cfg = localIn.get(c, SKStore.UnitID::singleton).value;
+            Array[SKStore.IntFile(k.value + cfg)]
+          } else {
+            // Pure content-addressed entry (zero local deps -> eligible for merge!).
+            Array[SKStore.IntFile(k.value * k.value + 1)]
+          }
+        }),
+        false,
+      );
+      // Read 2 warm keys from baseSnapshot, 2 pure miss keys, and 1 impure miss key.
+      hotA = lm.get(childCtx, SKStore.IID(w)).value;
+      hotB = lm.get(childCtx, SKStore.IID((w + 1) % 10)).value;
+      pureKey1 = SKStore.IID(100 + w * 2);
+      pureKey2 = SKStore.IID(100 + w * 2 + 1);
+      impureKey = SKStore.IID(200 + w);
+      p1 = lm.get(childCtx, pureKey1).value;
+      p2 = lm.get(childCtx, pureKey2).value;
+      imp = lm.get(childCtx, impureKey).value;
+      _ = childCtx.mkdir(
+        SKStore.UnitID::keyType,
+        SKStore.IntFile::type,
+        workerOutName,
+        Array[
+          (
+            SKStore.UnitID::singleton,
+            SKStore.IntFile(hotA + hotB + p1 + p2 + imp),
+          ),
+        ],
+      );
+      childCtx.update()
+    };
+    (wid, fn)
+  });
+
+  workers.updateKeysParallel(parent, jobs, 4);
+  parent.update();
+
+  // Verify every worker's computed sum and merge pure overlay entries back into parent!
+  dummyMount = SKStore.LazyMountHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    mountName,
+  );
+  totalMerged = 0;
+  for (w in Range(0, 8)) {
+    childSnap = workers.get(parent, SKStore.IID(w));
+    outVal = childSnap
+      .unsafeGetEagerDir(workerOutName)
+      .getArrayRaw(SKStore.UnitID::singleton)[0];
+    hotA = w * w + 1;
+    b = (w + 1) % 10;
+    hotB = b * b + 1;
+    pk1 = 100 + w * 2;
+    pk2 = 100 + w * 2 + 1;
+    p1 = pk1 * pk1 + 1;
+    p2 = pk2 * pk2 + 1;
+    imp = (200 + w) + (w + 1);
+    T.expectEq(
+      SKStore.IntFile::type(outVal).value,
+      hotA + hotB + p1 + p2 + imp,
+    );
+    merged = dummyMount.mergePureOverlay(parent, childSnap);
+    // Exactly the 2 pure keys merged per worker (NOT the hot base hits, NOT the impure key!).
+    T.expectEq(merged, 2);
+    !totalMerged = totalMerged + merged
+  };
+  T.expectEq(totalMerged, 16);
+  parent.update();
+
+  // Verify merged pure keys are now zero-copy hits in a fresh peek-only consumer,
+  // while impure keys (200..207) were NOT merged into parent!
+  fresh = SKStore.Context::mcreate{};
+  freshMount = SKStore.LazyMountHandle::mountHandle(
+    fresh,
+    SKStore.DirName::create("/fresh_peek/"),
+    parent,
+    tacticCache,
+    None(),
+  );
+  T.expectEq(
+    freshMount.maybeGet(fresh, SKStore.IID(100)),
+    Some(SKStore.IntFile(10001)),
+  );
+  T.expectEq(
+    freshMount.maybeGet(fresh, SKStore.IID(115)),
+    Some(SKStore.IntFile(115 * 115 + 1)),
+  );
+  T.expectEq(freshMount.maybeGet(fresh, SKStore.IID(200)), None());
+
+  // Also verify ContextDir.mountLazy & ContextDir.syncMountLazy (parent mounting a child's LHandle).
+  childLazy = SKStore.LHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    mountName,
+  );
+  mountedFromChild = workers.mountLazy(
+    parent,
+    SKStore.IID(0),
+    childLazy,
+    SKStore.DirName::create("/parent_mounted_child_lazy/"),
+    None(),
+  );
+  T.expectEq(
+    mountedFromChild.maybeGet(parent, SKStore.IID(100)),
+    Some(SKStore.IntFile(10001)),
+  );
+  parent.update();
+  // Removing child 0 detaches mountedFromChild cleanly!
+  workers.remove(parent, SKStore.IID(0));
+  parent.update();
+  T.expectTrue(workers.syncMountLazy(parent, SKStore.IID(0), mountedFromChild));
+  parent.update();
+  T.expectEq(mountedFromChild.maybeGet(parent, SKStore.IID(100)), None());
+
+  // Also test ContextDir.mountLazy on a child's own native LHandle updated via
+  // `updateKeysParallel` + `syncMountLazy`, verifying parent observer wakeup!
+  ownWorkers = SKStore.ContextDir::create(
+    parent,
+    SKStore.DirName::create("/child_own_lazy_workers/"),
+    SKStore.IID::keyType,
+  );
+  childOwnInName = SKStore.DirName::create("/child_own_in/");
+  childOwnLazyName = SKStore.DirName::create("/child_own_lazy/");
+  childOwnLazyHandle = SKStore.LHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    childOwnLazyName,
+  );
+  initOwnJobs = Array::fillBy(2, idx -> {
+    cid = SKStore.IID(idx);
+    fn: mutable SKStore.Context ~> void = childCtx ~> {
+      cIn = childCtx.mkdir(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        childOwnInName,
+        Array[(SKStore.IID(1), SKStore.IntFile(10 + idx))],
+      );
+      cLazy = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        childCtx,
+        childOwnLazyName,
+        (c, _self, k) ~> Array[SKStore.IntFile(cIn.get(c, k).value * 10)],
+        false,
+      );
+      T.expectEq(cLazy.get(childCtx, SKStore.IID(1)).value, (10 + idx) * 10);
+      childCtx.update()
+    };
+    (cid, fn)
+  });
+  ownWorkers.updateKeysParallel(parent, initOwnJobs, 2);
+  parent.update();
+
+  parentChildMount = ownWorkers.mountLazy(
+    parent,
+    SKStore.IID(0),
+    childOwnLazyHandle,
+    SKStore.DirName::create("/parent_child_own_lazy/"),
+    None(),
+  );
+  parentObsIn = parent.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.VoidFile::type,
+    SKStore.DirName::create("/parent_child_own_obs_in/"),
+    Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+  );
+  parentObs = parentObsIn.map(
+    SKStore.UnitID::keyType,
+    LazyMountTickedInt::type,
+    parent,
+    SKStore.DirName::create("/parent_child_own_obs_out/"),
+    (ctx, w, k, _vs) ~> {
+      v = parentChildMount
+        .maybeGet(ctx, SKStore.IID(1))
+        .map(x -> x.value)
+        .default(-1);
+      w.set(k, LazyMountTickedInt(v, ctx.getTick().value))
+    },
+  );
+  parent.update();
+  T.expectEq(parentObs.unsafeGet(parent, SKStore.UnitID::singleton).value, 100);
+
+  // Update child 0 in parallel via `updateKeysParallel` and sync into parent!
+  updOwnFn: mutable SKStore.Context ~> void = childCtx ~> {
+    SKStore.EHandle(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      childOwnInName,
+    ).writeArray(childCtx, SKStore.IID(1), Array[SKStore.IntFile(25)]);
+    childCtx.update();
+    T.expectEq(childOwnLazyHandle.get(childCtx, SKStore.IID(1)).value, 250);
+    childCtx.update()
+  };
+  updOwnJobs = Array[(SKStore.IID(0), updOwnFn)];
+  ownWorkers.updateKeysParallel(parent, updOwnJobs, 2);
+  parent.update();
+  tBeforeChildSync = parent.getTick().value;
+  T.expectTrue(
+    ownWorkers.syncMountLazy(parent, SKStore.IID(0), parentChildMount),
+  );
+  parent.update();
+  obsAfter = parentObs.unsafeGet(parent, SKStore.UnitID::singleton);
+  T.expectEq(obsAfter.value, 250);
+  T.expectTrue(obsAfter.tick >= tBeforeChildSync)
+}
+
+@test
+fun testLazyMountWriteDuringUpdateGuards(): void {
+  producer = SKStore.Context::mcreate{};
+  (_, prodLazy) = makeProducerLazy(producer);
+  _ = prodLazy.get(producer, SKStore.IID(0));
+  producer.update();
+  prodSnap = producer.clone();
+
+  // Use a fresh consumer per guard check so prior failed updates never bleed
+  // into subsequent assertions (LM-5).
+  checkGuard = (
+    name: String,
+    op: (
+      mutable SKStore.Context,
+      SKStore.LazyMountHandle<SKStore.IID, SKStore.IntFile>,
+    ) ~> void,
+  ) -> {
+    c = SKStore.Context::mcreate{};
+    m = SKStore.LazyMountHandle::mountHandle(
+      c,
+      SKStore.DirName::create(`/lm_guard_${name}/`),
+      prodSnap,
+      prodLazy,
+      None(),
+    );
+    trig = c.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create(`/lm_guard_in_${name}/`),
+      Array[(SKStore.IID(0), SKStore.IntFile(1))],
+    );
+    threw = false;
+    try {
+      _ = trig.map(
+        SKStore.IID::keyType,
+        SKStore.VoidFile::type,
+        c,
+        SKStore.DirName::create(`/lm_guard_out_${name}/`),
+        (ctx, w, k, _vs) ~> {
+          op(ctx, m);
+          w.set(k, SKStore.VoidFile())
+        },
+      );
+      c.update()
+    } catch {
+    | SKStore.InputDirCannotBeWrittenDuringUpdate _ -> !threw = true
+    | exn -> throw exn
+    };
+    T.expectTrue(threw)
+  };
+
+  checkGuard("sync", (ctx, m) ~> _ = m.sync(ctx, prodSnap));
+  checkGuard("detach", (ctx, m) ~> _ = m.detach(ctx));
+  checkGuard("rebind", (ctx, m) ~>
+    _ = m.rebindSource(ctx, prodSnap, prodLazy.dirName)
+  );
+  checkGuard("unmount", (ctx, m) ~> _ = m.unmount(ctx));
+  // Guard on mergePureOverlay called inside a producer mapper:
+  {
+    cons = SKStore.Context::mcreate{};
+    m = SKStore.LazyMountHandle::mountHandle(
+      cons,
+      SKStore.DirName::create("/lm_guard_merge/"),
+      producer,
+      prodLazy,
+      Some((_c, _d, _k) ~> Array[SKStore.IntFile(1)]),
+    );
+    _ = m.get(cons, SKStore.IID(99));
+    cons.update();
+    consSnap = cons.clone();
+    trig = producer.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/lm_guard_merge_in/"),
+      Array[(SKStore.IID(0), SKStore.IntFile(1))],
+    );
+    threwMerge = false;
+    try {
+      _ = trig.map(
+        SKStore.IID::keyType,
+        SKStore.VoidFile::type,
+        producer,
+        SKStore.DirName::create("/lm_guard_merge_out/"),
+        (pctx, w, k, _vs) ~> {
+          _ = m.mergePureOverlay(pctx, consSnap);
+          w.set(k, SKStore.VoidFile())
+        },
+      );
+      producer.update()
+    } catch {
+    | SKStore.InputDirCannotBeWrittenDuringUpdate _ -> !threwMerge = true
+    | exn -> throw exn
+    };
+    T.expectTrue(threwMerge)
+  }
+}
+
+@test
+fun testLazyMountAuditRegressionsLM1ToLM5(): void {
+  // LM-1: producer lazy evaluation (without tick advance) AND mergePureOverlay
+  // followed by sync() on an ALREADY-mounted 2nd consumer must NOT short-circuit!
+  {
+    prod = SKStore.Context::mcreate{};
+    pLazy = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      prod,
+      SKStore.DirName::create("/lm1_lazy/"),
+      (_c, _self, k) ~> Array[SKStore.IntFile(k.value * 10 + 1)],
+      false,
+    );
+    prod.update();
+
+    c1 = SKStore.Context::mcreate{};
+    m1 = SKStore.LazyMountHandle::mountHandle(
+      c1,
+      SKStore.DirName::create("/lm1_m1/"),
+      prod,
+      pLazy,
+      None(),
+    );
+    // Peek key 5 BEFORE producer evaluates it -> cached as empty base hit.
+    T.expectEq(m1.maybeGet(c1, SKStore.IID(5)), None());
+    c1.update();
+
+    // Producer evaluates key 5 WITHOUT calling prod.update()!
+    T.expectEq(pLazy.get(prod, SKStore.IID(5)).value, 51);
+    T.expectTrue(m1.sync(c1, prod));
+    c1.update();
+    T.expectEq(m1.maybeGet(c1, SKStore.IID(5)), Some(SKStore.IntFile(51)));
+
+    // Worker 2 computes pure key 7 and merges back; already-mounted c1 sees it on sync()!
+    T.expectEq(m1.maybeGet(c1, SKStore.IID(7)), None());
+    c1.update();
+    w2 = SKStore.Context::mcreate{};
+    m2 = SKStore.LazyMountHandle::mountHandle(
+      w2,
+      SKStore.DirName::create("/lm1_m2/"),
+      prod,
+      pLazy,
+      Some((_c, _d, k) ~> Array[SKStore.IntFile(k.value * 10 + 1)]),
+    );
+    T.expectEq(m2.get(w2, SKStore.IID(7)).value, 71);
+    w2.update();
+    T.expectEq(m2.mergePureOverlay(prod, w2), 1);
+    T.expectTrue(m1.sync(c1, prod));
+    c1.update();
+    T.expectEq(m1.maybeGet(c1, SKStore.IID(7)), Some(SKStore.IntFile(71)))
+  };
+
+  // LM-2: injectPureEntries must NOT overwrite LRemoved(nonEmptyReads) with a
+  // dependency-free LDefined(_, Array[])!
+  {
+    prod = SKStore.Context::mcreate{};
+    (pIn, pLazy) = makeProducerLazy(prod, true, SKStore.DSPersisted());
+    // Attach an active downstream reader in `prod` so `evictKeys` downgrades
+    // key 0 to `LRemoved(nonEmptyReads)` (reading `pIn[0]`) instead of `None()`.
+    pObsIn = prod.mkdir(
+      SKStore.UnitID::keyType,
+      SKStore.VoidFile::type,
+      SKStore.DirName::create("/lm2_obs_in/"),
+      Array[(SKStore.UnitID::singleton, SKStore.VoidFile())],
+    );
+    pObs = pObsIn.map(
+      SKStore.UnitID::keyType,
+      SKStore.IntFile::type,
+      prod,
+      SKStore.DirName::create("/lm2_obs_out/"),
+      (c, w, k, _vs) ~> w.set(k, pLazy.get(c, SKStore.IID(0))),
+    );
+    prod.update();
+    T.expectEq(pObs.unsafeGet(prod, SKStore.UnitID::singleton).value, 20);
+    // Evict key 0: active reader keeps it as `LRemoved(nonEmptyReads)`!
+    _ = prod
+      .unsafeGetLazyDir(pLazy.dirName)
+      .typed()
+      .evictKeys(prod, Array[SKStore.IID(0)]);
+    prod.update();
+
+    cons = SKStore.Context::mcreate{};
+    m = SKStore.LazyMountHandle::mountHandle(
+      cons,
+      SKStore.DirName::create("/lm2_m/"),
+      prod,
+      pLazy,
+      Some((_c, _d, _k) ~> Array[SKStore.IntFile(999)]),
+    );
+    T.expectEq(m.get(cons, SKStore.IID(0)).value, 999);
+    // Positive control: key 1 is absent (None()) in `pLazy.data`, NOT `LRemoved(nonEmptyReads)`.
+    T.expectEq(m.get(cons, SKStore.IID(1)).value, 999);
+    cons.update();
+    // Must merge ONLY absent key 1 (`== 1`) and refuse to inject over key 0's `LRemoved(nonEmptyReads)`!
+    T.expectEq(m.mergePureOverlay(prod, cons), 1);
+    T.expectEq(pLazy.get(prod, SKStore.IID(1)).value, 999);
+    // Updating pIn[0] still invalidates pObs and recomputes 100 * 2 = 200.
+    pIn.writeArray(prod, SKStore.IID(0), Array[SKStore.IntFile(100)]);
+    prod.update();
+    T.expectEq(pObs.unsafeGet(prod, SKStore.UnitID::singleton).value, 200)
+  };
+
+  // LM-3: Empty base-hit `LDefined(Array[], _)` invalidated when producer
+  // evicts/removes the key so consumer falls back to `localCompute`!
+  {
+    prod = SKStore.Context::mcreate{};
+    flag = prod.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/lm3_in/"),
+      Array[(SKStore.IID(0), SKStore.IntFile(0))],
+    );
+    pLazy = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      prod,
+      SKStore.DirName::create("/lm3_lazy/"),
+      (c, _self, k) ~> {
+        if (flag.get(c, k).value == 0) Array[] else Array[SKStore.IntFile(42)]
+      },
+      false,
+    );
+    // Materialize empty base-hit `LDefined(Array[], ...)` for key 0!
+    T.expectEq(pLazy.getArray(prod, SKStore.IID(0)), Array[]);
+    prod.update();
+
+    cons = SKStore.Context::mcreate{};
+    m = SKStore.LazyMountHandle::mountHandle(
+      cons,
+      SKStore.DirName::create("/lm3_m/"),
+      prod,
+      pLazy,
+      Some((_c, _d, _k) ~> Array[SKStore.IntFile(777)]),
+    );
+    // Serves empty base-hit from producer (does NOT run localCompute!).
+    T.expectEq(m.getArray(cons, SKStore.IID(0)), Array[]);
+    cons.update();
+
+    // Producer invalidates key 0 (becomes LRemoved / absent in pLazy.data).
+    flag.writeArray(prod, SKStore.IID(0), Array[SKStore.IntFile(1)]);
+    prod.update();
+    // sync() MUST invalidate the empty base-hit so consumer falls back to localCompute (777)!
+    T.expectTrue(m.sync(cons, prod));
+    cons.update();
+    T.expectEq(m.getArray(cons, SKStore.IID(0)), Array[SKStore.IntFile(777)])
+  };
+
+  // LM-4: dropDir(mountName) cleans up `lazy-mount-base`, and mergePureOverlay
+  // returns 0 after detach or on mismatched producer lineage!
+  {
+    prod = SKStore.Context::mcreate{};
+    otherProd = SKStore.Context::mcreate{};
+    pLazy = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      prod,
+      SKStore.DirName::create("/lm4_lazy/"),
+      (_c, _self, k) ~> Array[SKStore.IntFile(k.value)],
+      false,
+    );
+    _ = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      otherProd,
+      SKStore.DirName::create("/lm4_lazy/"),
+      (_c, _self, k) ~> Array[SKStore.IntFile(k.value)],
+      false,
+    );
+    prod.update();
+    otherProd.update();
+
+    cons = SKStore.Context::mcreate{};
+    mName = SKStore.DirName::create("/lm4_m/");
+    m = SKStore.LazyMountHandle::mountHandle(
+      cons,
+      mName,
+      prod,
+      pLazy,
+      Some((_c, _d, k) ~> Array[SKStore.IntFile(k.value + 100)]),
+    );
+    _ = m.get(cons, SKStore.IID(5));
+    cons.update();
+
+    // Mismatched producer context lineage -> returns 0 (does not pollute otherProd)!
+    T.expectEq(m.mergePureOverlay(otherProd, cons), 0);
+    // Detached mount -> returns 0!
+    T.expectTrue(m.detach(cons));
+    T.expectEq(m.mergePureOverlay(prod, cons), 0);
+
+    // Consumer mclone() isolation check (LM-5): detach state AND overlay writes stay isolated!
+    consClone = cons.mclone();
+    _ = m.sync(consClone, prod);
+    consClone.update();
+    T.expectFalse(consClone.getLazyMount(mName).detached);
+    // Original `cons` remains detached!
+    T.expectTrue(cons.getLazyMount(mName).detached);
+    // Overlay write in `consClone` (key 9) must not appear in `cons`, and overlay
+    // write in `cons` (key 8) must not appear in `consClone`!
+    T.expectEq(m.get(consClone, SKStore.IID(9)).value, 109);
+    consClone.update();
+    T.expectEq(m.get(cons, SKStore.IID(8)).value, 108);
+    cons.update();
+    T.expectTrue(
+      cons
+        .unsafeGetLazyDir(mName)
+        .typed()
+        .getRawData()
+        .maybeGet(SKStore.IID(9))
+        .isNone(),
+    );
+    T.expectTrue(
+      consClone
+        .unsafeGetLazyDir(mName)
+        .typed()
+        .getRawData()
+        .maybeGet(SKStore.IID(8))
+        .isNone(),
+    );
+
+    // Positively verify `lazy-mount-base` exists BEFORE dropDir, then disappears AFTER!
+    T.expectTrue(cons.unsafeMaybeGetDir(mName.sub("lazy-mount-base")).isSome());
+    cons.dropDir(mName);
+    T.expectTrue(cons.maybeGetLazyMount(mName).isNone());
+    T.expectTrue(cons.unsafeMaybeGetDir(mName.sub("lazy-mount-base")).isNone());
+    _ = SKStore.LazyMountHandle::mountHandle(cons, mName, prod, pLazy, None());
+    T.expectTrue(cons.maybeGetLazyMount(mName).isSome())
+  }
+}
+
+module end;

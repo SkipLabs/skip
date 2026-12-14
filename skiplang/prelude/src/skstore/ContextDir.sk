@@ -1,0 +1,299 @@
+/*****************************************************************************/
+/* ContextDir: first-class reactive directory of isolated child Contexts. */
+/*****************************************************************************/
+
+module SKStore;
+
+// `version` comes FIRST so `native_eq` in `EagerDir.writeEntry` short-circuits
+// in O(1) instead of traversing `context.dirs`!
+class ContextFile(version: Int, context: Context) extends File
+
+private class ContextDirParallelJob(
+  items: Array<(Key, Context, Bool, mutable Context ~> void)>,
+) extends ParallelMapJob {
+  fun evaluate(index: Int): ParallelOutcome {
+    try {
+      (k, childSnap, existed, fn) = this.items[index];
+      prevSeq = childSnap.getMutationSeq();
+      mchild = childSnap.mclone();
+      fn(mchild);
+      if (existed && mchild.getMutationSeq() == prevSeq) {
+        ParallelOutcome(
+          Some(ParallelRowResult(SortedMap[], SortedSet[])),
+          None(),
+        )
+      } else {
+        if (mchild.hasPendingUpdates()) {
+          mchild.update()
+        };
+        committed = mchild.clone();
+        ParallelOutcome(
+          Some(
+            ParallelRowResult(
+              SortedMap[k => Array[ContextFile(genSym(0), committed)]],
+              SortedSet[],
+            ),
+          ),
+          None(),
+        )
+      }
+    } catch {
+    | exn -> ParallelOutcome(None(), Some(exn))
+    }
+  }
+}
+
+// A directory inside a parent `Context` mapping each key `K` to an isolated
+// child `Context` (e.g. one package in `skc`, one tenant in `SKDB`, or one
+// document/window in `skui`).
+//
+// Each child context owns its own `Tick`, `Deps`, `TimeStack`, and thread-local
+// heap, enabling:
+// - native key-level parallelism across child contexts (`updateKeysParallel`),
+// - zero-copy `MountHandle` observation of any child's `FeedDir` (`mountFeed`),
+// - O(|changedChildren|) parent aggregation via `mapFeeds`,
+// - O(1) teardown of an entire child context via `remove(parentCtx, key)`.
+class ContextDir<K: Key>(handle: EHandle<K, ContextFile>) {
+  static fun create(
+    parentCtx: mutable Context,
+    dirName: DirName,
+    keyType: Key ~> K,
+  ): ContextDir<K> {
+    handle = parentCtx.mkdir(keyType, ContextFile::type, dirName, Array[]);
+    ContextDir(handle)
+  }
+
+  fun dirName(): DirName {
+    this.handle.dirName
+  }
+
+  fun set(parentCtx: mutable Context, key: K, childCtx: Context): void {
+    this.handle.writeArray(
+      parentCtx,
+      key,
+      Array[ContextFile(genSym(0), childCtx)],
+    )
+  }
+
+  fun maybeGet(parentCtx: mutable Context, key: K): ?Context {
+    this.handle.maybeGet(parentCtx, key).map(cf -> cf.context)
+  }
+
+  fun get(parentCtx: mutable Context, key: K): Context {
+    this.handle.get(parentCtx, key).context
+  }
+
+  fun unsafeMaybeGet(parentCtx: readonly Context, key: K): ?Context {
+    this.handle.unsafeMaybeGet(parentCtx, key).map(cf -> cf.context)
+  }
+
+  // O(1) teardown of an entire child context (automatically invalidates any
+  // parent `mapFeeds` / readers observing `key`).
+  fun remove(parentCtx: mutable Context, key: K): void {
+    this.handle.writeArray(parentCtx, key, Array[])
+  }
+
+  fun size(parentCtx: mutable Context): Int {
+    this.handle.size(parentCtx)
+  }
+
+  fun updateKey<T>(
+    parentCtx: mutable Context,
+    key: K,
+    f: mutable Context -> T,
+  ): T {
+    parentCtx.requireWritable();
+    existingOpt = this.unsafeMaybeGet(parentCtx, key);
+    childSnap = existingOpt match {
+    | Some(c) -> c
+    | None() -> Context::create{}
+    };
+    prevSeq = childSnap.getMutationSeq();
+    mchild = childSnap.mclone();
+    res = f(mchild);
+    if (existingOpt.isNone() || mchild.getMutationSeq() != prevSeq) {
+      if (mchild.hasPendingUpdates()) {
+        mchild.update()
+      };
+      this.set(parentCtx, key, mchild.clone())
+    };
+    res
+  }
+
+  // Update multiple child contexts in parallel across CPU cores
+  // (`SKIP_skstore_parallel_map` on native, serial on Wasm32). Each child runs
+  // in complete isolation on its own mutable clone and worker arena, then the
+  // resulting frozen snapshots are committed atomically back into `parentCtx`
+  // (if any worker throws, no partial writes are applied to `parentCtx`).
+  // Duplicate keys in `updates` are rejected to prevent silent lost updates.
+  fun updateKeysParallel(
+    parentCtx: mutable Context,
+    updates: Array<(K, mutable Context ~> void)>,
+    workers: Int = 0,
+  ): void {
+    parentCtx.requireWritable();
+    if (updates.isEmpty()) return void;
+    if (updates.size() == 1) {
+      (k, fn) = updates[0];
+      this.updateKey(parentCtx, k, fn);
+      return void
+    };
+    seenKeys = SortedSet<Key>[];
+    items = updates.map(u -> {
+      (k, fn) = u;
+      kk = (k : Key);
+      invariant(
+        !seenKeys.contains(kk),
+        `ContextDir.updateKeysParallel: duplicate key '${kk}' in batch`,
+      );
+      !seenKeys = seenKeys.set(kk);
+      existingOpt = this.unsafeMaybeGet(parentCtx, k);
+      childSnap = existingOpt match {
+      | Some(c) -> c
+      | None() -> Context::create{}
+      };
+      (kk, childSnap, existingOpt.isSome(), fn)
+    });
+    outcomes = parallelMapRun(
+      ContextDirParallelJob(items),
+      items.size(),
+      workers,
+      false,
+    );
+    // Pass 1: check every worker outcome before writing anything to `parentCtx`
+    // so an exception in any worker leaves `parentCtx` completely unmodified.
+    for (outcome in outcomes) {
+      outcome.exception.each(exn -> throw exn)
+    };
+    // Pass 2: commit all mutated child snapshots.
+    for ((i, u) in updates.items()) {
+      outcomes[i].result.each(res -> {
+        res.writes.maybeGet(u.i0).each(files -> {
+          if (!files.isEmpty()) {
+            this.handle.writeArray(
+              parentCtx,
+              u.i0,
+              Array[ContextFile::type(files[0])],
+            )
+          }
+        })
+      })
+    }
+  }
+
+  // Zero-copy mount of a `FeedDir` exposed by child `key` into `parentCtx`.
+  fun mountFeed<FK: Key, FV: File>(
+    parentCtx: mutable Context,
+    key: K,
+    feed: FeedHandle<FK, FV>,
+    mountName: DirName,
+  ): MountHandle<FK, FV> {
+    childSnap = this.unsafeMaybeGet(parentCtx, key) match {
+    | None() -> invariant_violation(`Child context '${key}' does not exist`)
+    | Some(c) -> c
+    };
+    invariant(
+      childSnap.maybeGetFeedDir(feed.dirName).isSome(),
+      `ContextDir ${this.dirName()}: child key '${key}' does not expose FeedDir ${
+        feed.dirName
+      }`,
+    );
+    MountHandle::mount(parentCtx, mountName, childSnap, feed)
+  }
+
+  // Incrementally synchronize a previously mounted child feed against the
+  // child's latest snapshot in `this`. When the child key has been removed,
+  // detaches and empties the mount view (keeping the `readOnly` dir so
+  // downstream `map`/`mapReduce`/`filter` directories clear on `parentCtx.update()`
+  // and the mount handle can resume if the child is later recreated).
+  fun syncMountFeed<FK: Key, FV: File>(
+    parentCtx: mutable Context,
+    key: K,
+    mount: MountHandle<FK, FV>,
+  ): Bool {
+    this.unsafeMaybeGet(parentCtx, key) match {
+    | None() -> mount.detach(parentCtx)
+    | Some(childSnap) -> mount.sync(parentCtx, childSnap)
+    }
+  }
+
+  // Zero-copy mount of a `TLazyDir` (`LHandle`) exposed by child `key` into
+  // `parentCtx` as a `LazyMountHandle` with an optional local compute fallback.
+  fun mountLazy<LK: Key, LV: File>(
+    parentCtx: mutable Context,
+    key: K,
+    sourceLazy: LHandle<LK, LV>,
+    mountName: DirName,
+    localCompute: ?LazyCompute<LK, LV> = None(),
+    collect: Bool = true,
+  ): LazyMountHandle<LK, LV> {
+    childSnap = this.unsafeMaybeGet(parentCtx, key) match {
+    | None() -> invariant_violation(`Child context '${key}' does not exist`)
+    | Some(c) -> c
+    };
+    invariant(
+      childSnap.unsafeMaybeGetLazyDir(sourceLazy.dirName).isSome(),
+      `ContextDir ${this.dirName()}: child key '${key}' does not expose LazyDir ${
+        sourceLazy.dirName
+      }`,
+    );
+    LazyMountHandle::mount(
+      parentCtx,
+      mountName,
+      childSnap,
+      sourceLazy.dirName,
+      sourceLazy.keyType,
+      sourceLazy.type,
+      localCompute,
+      collect,
+    )
+  }
+
+  // Synchronize a previously mounted child lazy directory against the child's
+  // latest snapshot in `this` (detaching if the child key was removed).
+  fun syncMountLazy<LK: Key, LV: File>(
+    parentCtx: mutable Context,
+    key: K,
+    mount: LazyMountHandle<LK, LV>,
+  ): Bool {
+    this.unsafeMaybeGet(parentCtx, key) match {
+    | None() -> mount.detach(parentCtx)
+    | Some(childSnap) -> mount.sync(parentCtx, childSnap)
+    }
+  }
+
+  // Reactive parent aggregation over a `FeedDir` exposed by each child context.
+  // Invoked for child keys whose snapshot in `this` changed (`O(|changedChildren|)`;
+  // note that any mutation to a child context — even outside `feedName` — produces
+  // a new `ContextFile` version and re-invokes `f` for that key, while `EagerDir`
+  // output equality still cuts off downstream propagation when `f`'s output is
+  // unchanged). Removing a child context automatically removes its emitted
+  // entries from `outDirName`.
+  fun mapFeeds<K2: Key, V2: File>(
+    parentCtx: mutable Context,
+    outDirName: DirName,
+    typeOutputKey: Key ~> K2,
+    typeOutput: File ~> V2,
+    feedName: DirName,
+    f: (mutable Context, mutable TWriter<K2, V2>, K, Context, ?FeedDir) ~> void,
+  ): EHandle<K2, V2> {
+    this.handle.map(
+      typeOutputKey,
+      typeOutput,
+      parentCtx,
+      outDirName,
+      (ctx, writer, childKey, values) ~> {
+        childFile = values.next().fromSome();
+        invariant(
+          values.next().isNone(),
+          `ContextDir ${this.dirName()} expected a single ContextFile per key`,
+        );
+        childSnap = childFile.context;
+        feedOpt = childSnap.maybeGetFeedDir(feedName);
+        f(ctx, writer, childKey, childSnap, feedOpt)
+      },
+    )
+  }
+}
+
+module end;
