@@ -351,7 +351,11 @@ fun graph(
   outputs
 }
 
-class StaticLibsFile(stamps: Array<(String, Int)>) extends SKStore.File
+class StaticLibsFile(
+  stamps: Array<(String, Int)>,
+  linkArgs: Array<String> = Array[],
+  objectHashes: Array<(String, String)> = Array[],
+) extends SKStore.File
 
 // Creates the input directories the front end expects.
 fun createFrontendInputs(context: mutable SKStore.Context): void {
@@ -375,22 +379,36 @@ fun createFrontendInputs(context: mutable SKStore.Context): void {
 fun writeSourceInputs(
   context: mutable SKStore.Context,
   config: Config.Config,
+  declarativeModules: Array<BuildRunner.ModuleSkipInputs> = Array[],
 ): void {
+  makePath = (base: String, path: String) ~> {
+    full = Path.join(base, path);
+    if (config.canonize_paths) config.cwd.makeRelative(full) else full
+  };
   FileCache.writeFiles(
     context,
     config.input_files,
     config.dependencies,
     config.lib_name,
-    (base, path) ~> {
-      full = Path.join(base, path);
-      if (config.canonize_paths) config.cwd.makeRelative(full) else full
-    },
+    makePath,
+  );
+  protectedMods = mutable UnorderedSet<String>[];
+  for (depName => _ in config.dependencies) {
+    _ = protectedMods.maybeInsert(depName)
+  };
+  config.lib_name.each(ln -> _ = protectedMods.maybeInsert(ln));
+  FileCache.writeDeclarativeModules(
+    context,
+    declarativeModules,
+    makePath,
+    protectedMods,
   )
 }
 
 fun writeBackendInputs(
   context: mutable SKStore.Context,
   config: Config.Config,
+  objectHashes: Array<(String, String)> = Array[],
 ): void {
   SKStore.EHandle(
     SKStore.IID::keyType,
@@ -408,7 +426,11 @@ fun writeBackendInputs(
     SKStore.IID::keyType,
     StaticLibsFile::type,
     kStaticLibsDirName,
-  ).writeArray(context, SKStore.IID(0), Array[StaticLibsFile(stamps)])
+  ).writeArray(
+    context,
+    SKStore.IID(0),
+    Array[StaticLibsFile(stamps, config.link_args, objectHashes)],
+  )
 }
 
 fun verifyAll(
@@ -654,14 +676,33 @@ fun trace(start: Int, step: String): void {
   }
 }
 
-// Registers the frontend graph and writes the source inputs.
-fun begin(context: mutable SKStore.Context, config: Config.Config): void {
-  checkSupported(config);
+class DeclBuildStateFile(
+  config: Config.Config,
+  planOpt: ?BuildRunner.BuildResult,
+) extends SKStore.File
+
+const kDeclStateKey: String = "REACTIVE_PIPELINE_DECLBUILD";
+
+// Registers the frontend graph, runs any declarative --plan / --module build
+// steps inside the same SKStore Context, and writes the source inputs.
+fun begin(
+  context: mutable SKStore.Context,
+  config: Config.Config,
+): (Config.Config, ?BuildRunner.BuildResult) {
   context.removeGlobal("ERRORS");
-  _ = ensureFrontend(context, config.allowModulePrivateAccess);
+  checkSupported(config);
+  (effectiveConfig, planOpt) = runCompilerPhase("next/declbuild", () ->
+    BuildDriver.prepareCompile(context, config)
+  );
+  checkSupported(effectiveConfig);
+  _ = ensureFrontend(context, effectiveConfig.allowModulePrivateAccess);
+  declarativeModules = planOpt.map(p -> p.skipModules).default(Array[]);
   // As getOrInitializeBackend: package environment directories may be new.
   FileCache.scaffoldPackageEnvDirs(context);
-  runCompilerPhase("next/read_files", () -> writeSourceInputs(context, config))
+  runCompilerPhase("next/read_files", () ->
+    writeSourceInputs(context, effectiveConfig, declarativeModules)
+  );
+  (effectiveConfig, planOpt)
 }
 
 fun hasErrors(context: mutable SKStore.Context): Bool {
@@ -715,12 +756,13 @@ fun frontendDone(
 fun startBackend(
   context: mutable SKStore.Context,
   config: Config.Config,
+  objectHashes: Array<(String, String)> = Array[],
 ): Outputs {
   outputs = ensureBackend(
     context,
     ensureFrontend(context, config.allowModulePrivateAccess),
   );
-  writeBackendInputs(context, config);
+  writeBackendInputs(context, config, objectHashes);
   ReactiveLink.writeInputs(context, outputs.link, config);
   if (outputMissing(config)) {
     // The output is an external side effect: link again when it
@@ -771,24 +813,28 @@ fun compile(
   start = Time.time_ns();
   context.!debugMode = debugStore;
   context.!newDirs = SortedSet[];
-  begin(context, config);
+  (effectiveConfig, planOpt) = begin(context, config);
   trace(start, "frontend-graph");
   rendering(context, () ->
     runCompilerPhase("next/frontend", () ->
       updateWithCollect(context, frontendEligible(context))
     )
   );
-  if (!frontendDone(context, config)) {
+  if (!frontendDone(context, effectiveConfig)) {
     trace(start, "frontend");
+    BuildDriver.writeManifests(effectiveConfig, planOpt);
     return void
   };
-  outputs = startBackend(context, config);
+  declObjectHashes = planOpt.map(p -> p.objectHashes).default(Array[]);
+  outputs = startBackend(context, effectiveConfig, declObjectHashes);
   trace(start, "inputs");
   rendering(context, () ->
     runCompilerPhase("next/update", () -> updateWithCollect(context))
   );
   trace(start, "update");
-  finish(context, outputs, start)
+  finish(context, outputs, start);
+  // Emit atomic manifests only after a fully successful build.
+  BuildDriver.writeManifests(effectiveConfig, planOpt)
 }
 
 // Reclaim scratch pages between arrows by closing a fresh `withRegion` slice
@@ -987,6 +1033,27 @@ private fun dropPreOuterFrontendDirs(context: mutable SKStore.Context): void {
   context.collectOneShotGC()
 }
 
+fun declState(
+  context: readonly SKStore.Context,
+  fallbackConfig: Config.Config,
+): (Config.Config, ?BuildRunner.BuildResult) {
+  context.getGlobal(kDeclStateKey) match {
+  | Some(f) ->
+    st = DeclBuildStateFile::type(f);
+    (st.config, st.planOpt)
+  | None() ->
+    if (
+      fallbackConfig.buildPlan.isSome() ||
+      !fallbackConfig.buildModules.isEmpty()
+    ) {
+      invariant_violation(
+        "Missing declarative build state in ReactivePipeline step",
+      )
+    };
+    (fallbackConfig, None())
+  }
+}
+
 // Runs the pipeline in the global context (or an ephemeral one-shot Context
 // when `config.oneShot` is set): each step is committed (and persisted with
 // --init/--data) before the next, so the heap only holds the live context and
@@ -1012,7 +1079,11 @@ fun run(
     kStepKey,
     Array[
       context ~> {
-        begin(context, config);
+        (effectiveConfig, planOpt) = begin(context, config);
+        context.setGlobal(
+          kDeclStateKey,
+          DeclBuildStateFile(effectiveConfig, planOpt),
+        );
         trace(start, "frontend-graph");
         true
       },
@@ -1023,7 +1094,8 @@ fun run(
           )
         );
         if (done) {
-          needBackend = frontendDone(context, config);
+          (effectiveConfig, _) = declState(context, config);
+          needBackend = frontendDone(context, effectiveConfig);
           context.setGlobal(kBackendKey, SKStore.BoolFile(needBackend));
           if (
             context.isOneShot() &&
@@ -1039,7 +1111,9 @@ fun run(
       },
       context ~> {
         if (needsBackend(context)) {
-          _ = startBackend(context, config);
+          (effectiveConfig, planOpt) = declState(context, config);
+          declObjectHashes = planOpt.map(p -> p.objectHashes).default(Array[]);
+          _ = startBackend(context, effectiveConfig, declObjectHashes);
           trace(start, "inputs")
         };
         true
@@ -1054,6 +1128,8 @@ fun run(
       },
       context ~> {
         if (needsBackend(context)) finish(context, Outputs::named(), start);
+        (effectiveConfig, planOpt) = declState(context, config);
+        BuildDriver.writeManifests(effectiveConfig, planOpt);
         true
       },
     ],
@@ -1063,6 +1139,7 @@ fun run(
     },
     context ~> {
       context.removeGlobal(kBackendKey);
+      context.removeGlobal(kDeclStateKey);
       if (!context.isOneShot()) {
         applyCompactThreshold(context, compactState)
       }

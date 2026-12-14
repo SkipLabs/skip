@@ -126,6 +126,7 @@ module end;
 | Exports | `--export-function <FN>`, `--export-function-as <Skip=CSym>`, `--export-module <MOD>` | Default for `--emit=link`: `main=skip_main`. Qualify with module name. |
 | Opt & debug | `-O`/`--opt-level <N>` (default `3`), `-g`/`--debug-info` (off by default), `--release`, `--debug`, `--asan`, `--[no-]inline`, `--[no-]ipa`, `--[no-]dce`, `--[no-]peephole`, `--[no-]bounds`, `--[no-]verify`, `--[no-]autogc`, `--[no-]gc` (alias `--local-gc`) | `-g`/`--debug-info` enables DWARF debug info independently of `--release` and `-O`. `--gc` (default on in the reactive backend — including `--one-shot` — for both native 64-bit and `wasm32`; `--no-gc` falls back to obstack; `--local-gc` is an explicit alias that errors with `--no-incremental-backend`) enables the thread-local hybrid generational Immix GC. `--disasm-function <FN>`, `--disasm-file <F>`, `--disasm-all` dump IR/GIR. `SKC_STATE_BREAKDOWN=1` dumps per-directory persistent heap breakdown after incremental compiles (ignored under `--one-shot`). `SKC_COMPACT_THRESHOLD` (default `0.0` / off so incremental `--data` builds incur zero compaction pause; opt in with e.g. `0.5` or `1.0`) controls non-blocking (`sync = false`) threshold-based persistent `state.db` compaction at the end of successful incremental `--data` runs via `MSPersistent{compactThreshold}` (always off on `--init`, `--batch`, `--one-shot`, and non-`--data` runs). |
 | Incremental | `--[no-]incremental-backend` (default `true`), `--split-support-module`, `--codegen-units <N>` | Default `true` runs the reactive incremental backend (`src/reactive/`); `--no-incremental-backend` selects the sequential backend (`--split-support-module` and `--codegen-units <N>` apply to sequential `--no-incremental-backend` native builds, not reactive `--one-shot`). `--codegen-units <N>` (1..256, default `1`, also `SKC_CODEGEN_UNITS`) deterministically partitions native functions into `N` balanced `.ll` shards under `<output>.objs/` alongside `vtables.ll` and compiles them to `.o` in parallel (worker cap `8`, overridable via `SKC_CODEGEN_WORKERS`, 1..64); clamped to `1` on `wasm32*` and ignored for `--emit=llvm-ir`. Last flag wins when repeated. |
+| Declarative build | `--plan <plan.toml>`, `--module <build.toml>`, `--profiles <profiles.toml>`, `--root <MOD>`, `--manifest <external.info>`, `--compile-commands <compile_commands.json>` | Runs external steps (`[[extern]]` with `inputs ∪ depfile`), C/C++ header traversal (`-MMD -MF`), binary resources (LLVM IR -> `.o`), Skip compilation, and linking inside one single SKStore `state.db` (zero intermediate `.sklib`). Works with reactive, `--no-incremental-backend`, and `--one-shot` modes. |
 
 ### `skfmt`
 
@@ -224,7 +225,22 @@ Non-empty `value class`es (and tuples) are recursively scalarized into their lea
 
 ---
 
-## 6. `build.sk` & Native C Linking
+## 6. Declarative Builds, `build.sk` & Native C Linking
+
+### Declarative Builds (`[build]` in `Skargo.toml` & `skc --plan`)
+
+Packages can declare target-conditional Skip sources, C/C++ units, binary resources, and external build steps directly in `Skargo.toml` instead of writing a `build.sk`. When a package graph uses `[build]` (or `SKARGO_DECLARATIVE=1`) and has no `build.sk`, `skargo` acts as a stateless planner: it expands globs, `profiles.toml` flag groups/SDKs, `pkg-config`, and transitive `export-include` paths into one flat `plan.toml`, then invokes `skc --plan` once with a single `state-*.db` (no per-module `.sklib` and no incremental state in `skargo`).
+
+- **`[build]` sections in `Skargo.toml`**:
+  - `profiles = ["profiles.toml"]` — optional profile files (workspace `profiles.toml` is auto-loaded if present; built-in groups: `recommended-c`, `no-werror`, `pic`, `skip64`, `skip32-wasm`, `opt-size`, and link group `lld`).
+  - `[build.target.<all|native|wasm32|linux|macos|triple>]`: `extra-sources`, `preambles`, `link-groups`, `wasm-version-symbol`.
+  - `[[build.c]]`: `name`, `target`, `cpp`, `sources`, `exclude`, `include`, `export-include` (propagated transitively to dependents), `defines`, `flags` (named flag groups only; raw `-...` flags are rejected in `build.toml`), `sdks`, `pkg-config`, `depends-on-extern`.
+  - `[[build.resource]]`: `target`, `files` (embedded directly via LLVM IR `constant [N x i8]` + `_len` -> `.o`).
+  - `[[build.extern]]`: `name`, `target`, `cwd`, `command`, `inputs`, `outputs`, `depfile` (standard GNU Make `.d`, e.g. Cargo/Rust, Zig, `glslc`, `cbindgen`), `env-inputs`, `always-run`, `link-libs` (`.so`/`.dylib`/`.a`), `link-args`, `generated-headers`, `generated-sources`.
+  - `[build.env]`: `git-commit-hash = true`, `vars = { ... }`.
+- **Standalone `skc`**: `skc` knows nothing about `skargo`; it accepts `--plan <plan.toml>` directly (or `--module <build.toml> [--profiles <profiles.toml>] --root <MOD>`) and atomically emits `--manifest <external.info>` and `--compile-commands <compile_commands.json>` on success. Both `--plan` and `--module` remain compatible with `-l`/`-L`/`--sysroot` `.sklib` dependencies and positional `.sk` files.
+
+### Legacy `build.sk`
 
 Place `build.sk` at the package root (compiled host/dev with `[build-dependencies]`).
 

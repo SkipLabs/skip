@@ -1,0 +1,892 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Flat, fully-resolved build plan (`plan.toml`) consumed by `skc --plan`.
+//
+// Separation of concerns:
+// - Upstream drivers (e.g. `skargo`, scripts, Makefiles) are 100% stateless:
+//   they resolve packages, globs, profiles/SDKs, and pkg-config into this flat
+//   plan with zero incremental state of their own.
+// - `skc` owns 100% of incrementality in its single SKStore `state.db`:
+//   generic external steps (`[[extern]]` with `inputs ∪ depfile`, e.g. Rust
+//   cdylib/staticlib, Zig, glslc, cbindgen), C/C++ header traversal + `-MMD`,
+//   LLVM IR binary resources, Skip compilation, single link, and manifests.
+
+module BuildPlan;
+
+class Error(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+class ModuleEntry(
+  name: String,
+  baseDir: String,
+  deps: Array<String> = Array[],
+  skipSources: Array<String> = Array[],
+  preambles: Array<String> = Array[],
+  linkArgs: Array<String> = Array[],
+  wasmVersionSymbol: ?String = None(),
+  env: Map<String, String> = Map[],
+) uses Equality
+
+// Generic external build step managed incrementally by `skc`'s SKStore graph.
+// `skc` knows nothing about the invoked tool: incrementality is driven solely
+// by `inputs ∪ depfile` (standard GNU Make `.d`), `envInputs`, `alwaysRun`,
+// and output content-hash cutoffs.
+class ExternStep(
+  name: String,
+  moduleName: String,
+  cwd: String,
+  command: Array<String>,
+  inputs: Array<String> = Array[],
+  outputs: Array<String> = Array[],
+  depfile: ?String = None(),
+  envInputs: Array<String> = Array[],
+  alwaysRun: Bool = false,
+  linkLibs: Array<String> = Array[],
+  linkArgs: Array<String> = Array[],
+  generatedHeaders: Array<String> = Array[],
+  generatedSources: Array<String> = Array[],
+) uses Equality
+
+class CTranslationUnit(
+  moduleName: String,
+  unitName: String,
+  baseDir: String,
+  source: String,
+  compiler: String,
+  flags: Array<String> = Array[],
+  defines: Array<String> = Array[],
+  includeDirs: Array<String> = Array[],
+  ownIncludeDirs: Array<String> = Array[],
+  generatedIncludeOwners: Map<String, String> = Map[],
+  linkArgs: Array<String> = Array[],
+  dependsOnExtern: Array<String> = Array[],
+) uses Equality
+
+class ResourceEntry(
+  moduleName: String,
+  relPath: String,
+  absPath: String,
+  symbol: String,
+) uses Equality
+
+class Plan(
+  modules: Array<ModuleEntry>,
+  externSteps: Array<ExternStep> = Array[],
+  cUnits: Array<CTranslationUnit> = Array[],
+  resources: Array<ResourceEntry> = Array[],
+) uses Equality
+
+// ---------------------------------------------------------------------------
+// TOML parser for `plan.toml`
+// ---------------------------------------------------------------------------
+
+private fun expectAllowed(
+  table: TOML.Table,
+  allowed: Array<String>,
+  ctx: String,
+): void {
+  for (k => _ in table.rawMap()) {
+    if (!allowed.contains(k)) {
+      throw Error(`${ctx}: unknown field '${k}'`)
+    }
+  }
+}
+
+private fun reqString(table: TOML.Table, key: String, ctx: String): String {
+  table.maybeGet(key) match {
+  | Some(TOML.String(s)) if (!s.isEmpty()) -> s
+  | _ -> throw Error(`${ctx}: missing required non-empty string '${key}'`)
+  }
+}
+
+private fun optString(table: TOML.Table, key: String, ctx: String): ?String {
+  table.maybeGet(key) match {
+  | None() -> None()
+  | Some(TOML.String(s)) -> Some(s)
+  | Some(_) -> throw Error(`${ctx}.${key}: expected string`)
+  }
+}
+
+private fun optBool(
+  table: TOML.Table,
+  key: String,
+  ctx: String,
+  default: Bool = false,
+): Bool {
+  table.maybeGet(key) match {
+  | None() -> default
+  | Some(TOML.Bool(b)) -> b
+  | Some(_) -> throw Error(`${ctx}.${key}: expected boolean`)
+  }
+}
+
+private fun strArray(
+  table: TOML.Table,
+  key: String,
+  ctx: String,
+): Array<String> {
+  table.maybeGet(key) match {
+  | None() -> Array[]
+  | Some(TOML.Array(items)) ->
+    items.map(item ->
+      item match {
+      | TOML.String(s) -> s
+      | _ -> throw Error(`${ctx}.${key}: expected array of strings`)
+      }
+    )
+  | Some(_) -> throw Error(`${ctx}.${key}: expected array of strings`)
+  }
+}
+
+private fun strMap(
+  table: TOML.Table,
+  key: String,
+  ctx: String,
+): Map<String, String> {
+  out = mutable Map<String, String>[];
+  table.maybeGet(key) match {
+  | None() -> void
+  | Some(t @ TOML.Table _) ->
+    for (k => v in t.rawMap()) {
+      v match {
+      | TOML.String(s) -> out.set(k, s)
+      | _ -> throw Error(`${ctx}.${key}.${k}: expected string`)
+      }
+    }
+  | Some(_) -> throw Error(`${ctx}.${key}: expected table`)
+  };
+  out.chill()
+}
+
+private fun resolvePath(baseDir: String, p: String): String {
+  if (Path.isAbsolute(p)) Path.normalize(p) else {
+    Path.normalize(Path.join(baseDir, p))
+  }
+}
+
+fun parse(source: String, planPath: String): Plan {
+  root = try {
+    TOML.decode(source)
+  } catch {
+  | err @ TOML.TOMLError _ -> throw Error(`${planPath}: ${err.getMessage()}`)
+  | exn -> throw exn
+  };
+  expectAllowed(root, Array["module", "extern", "c", "resource"], planPath);
+  planDir = Path.dirname(Path.normalize(planPath));
+
+  modules = mutable Vector<ModuleEntry>[];
+  modNames = mutable UnorderedSet<String>[];
+  root.maybeGet("module") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) -> {
+      ctx = `${planPath}: [[module]][${idx}]`;
+      t = item match {
+      | tbl @ TOML.Table _ -> tbl
+      | _ -> throw Error(`${ctx}: expected table`)
+      };
+      expectAllowed(
+        t,
+        Array[
+          "name",
+          "base-dir",
+          "deps",
+          "skip-sources",
+          "preambles",
+          "link-args",
+          "wasm-version-symbol",
+          "env",
+        ],
+        ctx,
+      );
+      name = reqString(t, "name", ctx);
+      try {
+        BuildDescriptor.validateIdentifier(name, ctx)
+      } catch {
+      | err @ BuildDescriptor.Error _ -> throw Error(err.getMessage())
+      | exn -> throw exn
+      };
+      if (!modNames.maybeInsert(name)) {
+        throw Error(`${ctx}: duplicate module '${name}'`)
+      };
+      baseDir = optString(t, "base-dir", ctx)
+        .map(d -> resolvePath(planDir, d))
+        .default(planDir);
+      wasmVer = optString(t, "wasm-version-symbol", ctx);
+      wasmVer.each(sym ->
+        try {
+          BuildDescriptor.validateCSymbol(sym, `${ctx}.wasm-version-symbol`)
+        } catch {
+        | err @ BuildDescriptor.Error _ -> throw Error(err.getMessage())
+        | exn -> throw exn
+        }
+      );
+      modules.push(
+        ModuleEntry(
+          name,
+          baseDir,
+          strArray(t, "deps", ctx),
+          strArray(t, "skip-sources", ctx).map(p -> resolvePath(baseDir, p)),
+          strArray(t, "preambles", ctx).map(p -> resolvePath(baseDir, p)),
+          strArray(t, "link-args", ctx),
+          wasmVer,
+          strMap(t, "env", ctx),
+        ),
+      )
+    })
+  | Some(_) -> throw Error(`${planPath}: 'module' must be an array of tables`)
+  };
+
+  externSteps = mutable Vector<ExternStep>[];
+  externScopedNames = mutable UnorderedSet<String>[];
+  externShortCounts = mutable Map<String, Int>[];
+  derivedGenOwners = mutable Map<String, String>[];
+  root.maybeGet("extern") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) -> {
+      ctx = `${planPath}: [[extern]][${idx}]`;
+      t = item match {
+      | tbl @ TOML.Table _ -> tbl
+      | _ -> throw Error(`${ctx}: expected table`)
+      };
+      expectAllowed(
+        t,
+        Array[
+          "name",
+          "module",
+          "cwd",
+          "command",
+          "inputs",
+          "outputs",
+          "depfile",
+          "env-inputs",
+          "always-run",
+          "link-libs",
+          "link-args",
+          "generated-headers",
+          "generated-sources",
+        ],
+        ctx,
+      );
+      name = reqString(t, "name", ctx);
+      modName = reqString(t, "module", ctx);
+      scopedKey = `${modName}:${name}`;
+      if (!externScopedNames.maybeInsert(scopedKey)) {
+        throw Error(
+          `${ctx}: duplicate extern step '${name}' in module '${modName}'`,
+        )
+      };
+      externShortCounts.set(
+        name,
+        externShortCounts.maybeGet(name).default(0) + 1,
+      );
+      cwd = optString(t, "cwd", ctx)
+        .map(d -> resolvePath(planDir, d))
+        .default(planDir);
+      command = strArray(t, "command", ctx);
+      if (command.isEmpty()) {
+        throw Error(`${ctx}: 'command' must be a non-empty array`)
+      };
+      genHdrs = strArray(t, "generated-headers", ctx).map(p ->
+        resolvePath(cwd, p)
+      );
+      for (gh in genHdrs) {
+        derivedGenOwners.set(Path.dirname(Path.normalize(gh)), modName)
+      };
+      externSteps.push(
+        ExternStep(
+          name,
+          modName,
+          cwd,
+          command,
+          strArray(t, "inputs", ctx).map(p -> resolvePath(cwd, p)),
+          strArray(t, "outputs", ctx).map(p -> resolvePath(cwd, p)),
+          optString(t, "depfile", ctx).map(p -> resolvePath(cwd, p)),
+          strArray(t, "env-inputs", ctx),
+          optBool(t, "always-run", ctx),
+          strArray(t, "link-libs", ctx).map(p -> resolvePath(cwd, p)),
+          strArray(t, "link-args", ctx),
+          genHdrs,
+          strArray(t, "generated-sources", ctx).map(p -> resolvePath(cwd, p)),
+        ),
+      )
+    })
+  | Some(_) -> throw Error(`${planPath}: 'extern' must be an array of tables`)
+  };
+
+  cUnits = mutable Vector<CTranslationUnit>[];
+  seenCUnits = mutable UnorderedSet<String>[];
+  root.maybeGet("c") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) -> {
+      ctx = `${planPath}: [[c]][${idx}]`;
+      t = item match {
+      | tbl @ TOML.Table _ -> tbl
+      | _ -> throw Error(`${ctx}: expected table`)
+      };
+      expectAllowed(
+        t,
+        Array[
+          "module",
+          "name",
+          "base-dir",
+          "source",
+          "compiler",
+          "flags",
+          "defines",
+          "include-dirs",
+          "own-include-dirs",
+          "generated-include-owners",
+          "link-args",
+          "depends-on-extern",
+        ],
+        ctx,
+      );
+      modName = reqString(t, "module", ctx);
+      unitName = reqString(t, "name", ctx);
+      try {
+        BuildDescriptor.validateIdentifier(unitName, ctx)
+      } catch {
+      | err @ BuildDescriptor.Error _ -> throw Error(err.getMessage())
+      | exn -> throw exn
+      };
+      baseDir = optString(t, "base-dir", ctx)
+        .map(d -> resolvePath(planDir, d))
+        .default(planDir);
+      src = resolvePath(baseDir, reqString(t, "source", ctx));
+      cUniqueKey = `${modName}\0${unitName}\0${src}`;
+      if (!seenCUnits.maybeInsert(cUniqueKey)) {
+        throw Error(
+          `${ctx}: duplicate C translation unit '${unitName}' source '${src}' in module '${modName}'`,
+        )
+      };
+      compiler = optString(t, "compiler", ctx).default("clang");
+      incDirs = strArray(t, "include-dirs", ctx).map(d ->
+        resolvePath(baseDir, d)
+      );
+      ownIncDirs = t.maybeGet("own-include-dirs") match {
+      | Some(_) ->
+        strArray(t, "own-include-dirs", ctx).map(d -> resolvePath(baseDir, d))
+      | None() -> incDirs
+      };
+      genOwners = derivedGenOwners.clone();
+      for (dir => owner in strMap(t, "generated-include-owners", ctx)) {
+        genOwners.set(resolvePath(baseDir, dir), owner)
+      };
+      cUnits.push(
+        CTranslationUnit(
+          modName,
+          unitName,
+          baseDir,
+          src,
+          compiler,
+          strArray(t, "flags", ctx),
+          strArray(t, "defines", ctx),
+          incDirs,
+          ownIncDirs,
+          genOwners.chill(),
+          strArray(t, "link-args", ctx),
+          strArray(t, "depends-on-extern", ctx),
+        ),
+      )
+    })
+  | Some(_) -> throw Error(`${planPath}: 'c' must be an array of tables`)
+  };
+
+  resources = mutable Vector<ResourceEntry>[];
+  seenResSyms = mutable UnorderedSet<String>[];
+  root.maybeGet("resource") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) -> {
+      ctx = `${planPath}: [[resource]][${idx}]`;
+      t = item match {
+      | tbl @ TOML.Table _ -> tbl
+      | _ -> throw Error(`${ctx}: expected table`)
+      };
+      expectAllowed(t, Array["module", "rel-path", "abs-path", "symbol"], ctx);
+      modName = reqString(t, "module", ctx);
+      absPath = resolvePath(planDir, reqString(t, "abs-path", ctx));
+      relPath = optString(t, "rel-path", ctx).default(Path.basename(absPath));
+      sym = optString(t, "symbol", ctx).default(
+        BuildResources.symbolName(relPath),
+      );
+      BuildDescriptor.validateCSymbol(sym, `${ctx}.symbol`);
+      if (
+        !seenResSyms.maybeInsert(sym) ||
+        !seenResSyms.maybeInsert(`${sym}_len`)
+      ) {
+        throw Error(
+          `${ctx}: duplicate resource symbol '${sym}' (collides with another resource or '_len' symbol in the plan)`,
+        )
+      };
+      resources.push(ResourceEntry(modName, relPath, absPath, sym))
+    })
+  | Some(_) -> throw Error(`${planPath}: 'resource' must be an array of tables`)
+  };
+
+  // Validate cross-references and acyclicity of the flat plan.
+  modByName = mutable Map<String, ModuleEntry>[];
+  for (m in modules) modByName.set(m.name, m);
+  for (m in modules) {
+    for (dep in m.deps) {
+      if (!modNames.contains(dep)) {
+        throw Error(
+          `${planPath}: module '${m.name}' depends on unknown module '${dep}'`,
+        )
+      }
+    }
+  };
+  // Detect module dependency cycles.
+  visitState = mutable UnorderedMap<String, Int>[];
+  dfsCheck = (_n: String) -> void;
+  !dfsCheck = (n: String) -> {
+    visitState.maybeGet(n) match {
+    | Some(2) -> return void
+    | Some(1) ->
+      throw Error(`${planPath}: circular module dependency involving '${n}'`)
+    | _ -> void
+    };
+    visitState.set(n, 1);
+    for (dep in modByName[n].deps) dfsCheck(dep);
+    visitState.set(n, 2)
+  };
+  for (m in modules) dfsCheck(m.name);
+
+  for (e in externSteps) {
+    if (!modNames.contains(e.moduleName)) {
+      throw Error(
+        `${planPath}: extern step '${e.name}' references unknown module '${
+          e.moduleName
+        }'`,
+      )
+    }
+  };
+  for (c in cUnits) {
+    if (!modNames.contains(c.moduleName)) {
+      throw Error(
+        `${planPath}: C unit '${c.unitName}' references unknown module '${
+          c.moduleName
+        }'`,
+      )
+    };
+    for (extRef in c.dependsOnExtern) {
+      if (extRef.contains(":")) {
+        if (!externScopedNames.contains(extRef)) {
+          throw Error(
+            `${planPath}: C unit '${
+              c.unitName
+            }' depends on unknown extern step '${extRef}'`,
+          )
+        }
+      } else if (!externScopedNames.contains(`${c.moduleName}:${extRef}`)) {
+        cnt = externShortCounts.maybeGet(extRef).default(0);
+        if (cnt == 0) {
+          throw Error(
+            `${planPath}: C unit '${
+              c.unitName
+            }' depends on unknown extern step '${extRef}'`,
+          )
+        } else if (cnt > 1) {
+          throw Error(
+            `${planPath}: C unit '${
+              c.unitName
+            }' has ambiguous short extern reference '${extRef}' (qualify as '<module>:${extRef}')`,
+          )
+        }
+      }
+    }
+  };
+  for (r in resources) {
+    if (!modNames.contains(r.moduleName)) {
+      throw Error(
+        `${planPath}: resource '${r.relPath}' references unknown module '${
+          r.moduleName
+        }'`,
+      )
+    }
+  };
+
+  Plan(
+    modules.toArray(),
+    externSteps.toArray(),
+    cUnits.toArray(),
+    resources.toArray(),
+  )
+}
+
+fun parseFile(planPath: String): Plan {
+  if (!FileSystem.exists(planPath)) {
+    throw Error(`Plan file not found: '${planPath}'`)
+  };
+  parse(FileSystem.readTextFile(planPath), planPath)
+}
+
+// Stateless expansion of `--module build.toml` + `--profiles profiles.toml`
+// into the canonical flat `Plan` (keeps standalone `skc --module` working
+// without duplicating any runner logic).
+fun fromModules(
+  descriptorPaths: Array<String>,
+  profiles: BuildProfiles.Profiles,
+  targetTriple: String,
+){
+  rootModule: ?String = None(),
+  release: Bool = false,
+  optLevel: Int = 0,
+  debugInfo: Bool = false,
+}: Plan {
+  descriptors = descriptorPaths.map(BuildDescriptor.parseFile);
+  graph = BuildGraph.ModuleGraph::build(descriptors, targetTriple){
+    root => rootModule,
+  };
+
+  modules = mutable Vector<ModuleEntry>[];
+  cUnits = mutable Vector<CTranslationUnit>[];
+  resources = mutable Vector<ResourceEntry>[];
+
+  for (rm in graph.ordered) {
+    desc = rm.descriptor;
+    skipPatterns = mutable Vector<String>[];
+    skipPatterns.extend(desc.sources);
+    preambles = mutable Vector<String>[];
+    linkArgs = mutable Vector<String>[];
+    wasmVerSym: ?String = None();
+
+    for (t in desc.activeTargets(targetTriple)) {
+      skipPatterns.extend(t.extraSources);
+      for (pre in t.preambles) preambles.push(desc.resolvePath(pre));
+      linkArgs.extend(profiles.expandLinkGroups(t.linkGroups));
+      t.wasmVersionSymbol.each(s -> !wasmVerSym = Some(s))
+    };
+    skipFiles = BuildGraph.expandPatternsOnDisk(
+      desc.baseDir,
+      skipPatterns.toArray(),
+      Array[],
+    );
+
+    envMap = desc.env.vars.clone();
+    if (desc.env.gitCommitHash) {
+      envMap.set("GIT_COMMIT_HASH", detectGitCommitHash(desc.baseDir))
+    };
+    modules.push(
+      ModuleEntry(
+        desc.name,
+        desc.baseDir,
+        desc.deps,
+        skipFiles,
+        preambles.toArray(),
+        linkArgs.toArray(),
+        wasmVerSym,
+        envMap.chill(),
+      ),
+    );
+
+    for (unit in desc.activeCUnits(targetTriple)) {
+      ownIncludeDirs = unit.include.map(desc.resolvePath);
+      combined = mutable Vector<String>[];
+      seen = mutable UnorderedSet<String>[];
+      for (d in ownIncludeDirs) {
+        if (seen.maybeInsert(d)) combined.push(d)
+      };
+      for (d in rm.inheritedIncludeDirs) {
+        if (seen.maybeInsert(d)) combined.push(d)
+      };
+      expanded = profiles.expandCUnit(unit, targetTriple, combined.toArray()){
+        release,
+        optLevel,
+        debugInfo,
+      };
+      (pkgCflags, pkgLibs) = resolvePkgConfig(unit.pkgConfig, targetTriple);
+      unitFlags = expanded.flags.concat(pkgCflags);
+      unitLinks = expanded.linkArgs.concat(pkgLibs);
+      cFiles = BuildGraph.expandPatternsOnDisk(
+        desc.baseDir,
+        unit.sources,
+        unit.exclude,
+      );
+      for (srcPath in cFiles) {
+        cUnits.push(
+          CTranslationUnit(
+            desc.name,
+            unit.name,
+            desc.baseDir,
+            srcPath,
+            expanded.compiler,
+            unitFlags,
+            expanded.defines,
+            expanded.includeDirs,
+            ownIncludeDirs,
+            rm.generatedIncludeOwners,
+            unitLinks,
+          ),
+        )
+      }
+    };
+
+    normBase = Path.normalize(desc.baseDir);
+    prefix = if (normBase.endsWith("/")) normBase else normBase + "/";
+    seenResSyms = mutable UnorderedSet<String>[];
+    for (r in resources) _ = seenResSyms.maybeInsert(r.symbol);
+    for (resDesc in desc.activeResources(targetTriple)) {
+      for (absRes in BuildGraph.expandPatternsOnDisk(
+        desc.baseDir,
+        resDesc.files,
+        Array[],
+      )) {
+        relRes = if (absRes.startsWith(prefix)) {
+          absRes.stripPrefix(prefix)
+        } else {
+          Path.basename(absRes)
+        };
+        sym = BuildResources.symbolName(relRes);
+        if (!seenResSyms.maybeInsert(sym)) {
+          throw Error(
+            `Module '${
+              desc.name
+            }': resource '${relRes}' produces duplicate symbol '${sym}'`,
+          )
+        };
+        resources.push(ResourceEntry(desc.name, relRes, absRes, sym))
+      }
+    }
+  };
+
+  Plan(modules.toArray(), Array[], cUnits.toArray(), resources.toArray())
+}
+
+// Serializes a `Plan` to canonical `plan.toml` text (for upstream drivers such
+// as `skargo` or debugging).
+fun toToml(plan: Plan): String {
+  sb = mutable Vector<String>[];
+  for (m in plan.modules) {
+    sb.push("[[module]]\n");
+    sb.push(`name = ${tomlString(m.name)}\n`);
+    sb.push(`base-dir = ${tomlString(m.baseDir)}\n`);
+    if (!m.deps.isEmpty()) sb.push(`deps = ${tomlArray(m.deps)}\n`);
+    if (!m.skipSources.isEmpty()) {
+      sb.push(`skip-sources = ${tomlArray(m.skipSources)}\n`)
+    };
+    if (!m.preambles.isEmpty()) {
+      sb.push(`preambles = ${tomlArray(m.preambles)}\n`)
+    };
+    if (!m.linkArgs.isEmpty()) {
+      sb.push(`link-args = ${tomlArray(m.linkArgs)}\n`)
+    };
+    m.wasmVersionSymbol.each(sym ->
+      sb.push(`wasm-version-symbol = ${tomlString(sym)}\n`)
+    );
+    if (!m.env.isEmpty()) {
+      pairs = mutable Vector<String>[];
+      for (k => v in m.env) pairs.push(`${tomlKey(k)} = ${tomlString(v)}`);
+      pairs.sort();
+      sb.push(`env = { ${pairs.join(", ")} }\n`)
+    };
+    sb.push("\n")
+  };
+  for (e in plan.externSteps) {
+    sb.push("[[extern]]\n");
+    sb.push(`name = ${tomlString(e.name)}\n`);
+    sb.push(`module = ${tomlString(e.moduleName)}\n`);
+    sb.push(`cwd = ${tomlString(e.cwd)}\n`);
+    sb.push(`command = ${tomlArray(e.command)}\n`);
+    if (!e.inputs.isEmpty()) sb.push(`inputs = ${tomlArray(e.inputs)}\n`);
+    if (!e.outputs.isEmpty()) sb.push(`outputs = ${tomlArray(e.outputs)}\n`);
+    e.depfile.each(df -> sb.push(`depfile = ${tomlString(df)}\n`));
+    if (!e.envInputs.isEmpty()) {
+      sb.push(`env-inputs = ${tomlArray(e.envInputs)}\n`)
+    };
+    if (e.alwaysRun) sb.push("always-run = true\n");
+    if (!e.linkLibs.isEmpty()) {
+      sb.push(`link-libs = ${tomlArray(e.linkLibs)}\n`)
+    };
+    if (!e.linkArgs.isEmpty()) {
+      sb.push(`link-args = ${tomlArray(e.linkArgs)}\n`)
+    };
+    if (!e.generatedHeaders.isEmpty()) {
+      sb.push(`generated-headers = ${tomlArray(e.generatedHeaders)}\n`)
+    };
+    if (!e.generatedSources.isEmpty()) {
+      sb.push(`generated-sources = ${tomlArray(e.generatedSources)}\n`)
+    };
+    sb.push("\n")
+  };
+  for (c in plan.cUnits) {
+    sb.push("[[c]]\n");
+    sb.push(`module = ${tomlString(c.moduleName)}\n`);
+    sb.push(`name = ${tomlString(c.unitName)}\n`);
+    sb.push(`base-dir = ${tomlString(c.baseDir)}\n`);
+    sb.push(`source = ${tomlString(c.source)}\n`);
+    sb.push(`compiler = ${tomlString(c.compiler)}\n`);
+    if (!c.flags.isEmpty()) sb.push(`flags = ${tomlArray(c.flags)}\n`);
+    if (!c.defines.isEmpty()) sb.push(`defines = ${tomlArray(c.defines)}\n`);
+    if (!c.includeDirs.isEmpty()) {
+      sb.push(`include-dirs = ${tomlArray(c.includeDirs)}\n`)
+    };
+    if (c.ownIncludeDirs != c.includeDirs) {
+      sb.push(`own-include-dirs = ${tomlArray(c.ownIncludeDirs)}\n`)
+    };
+    if (!c.generatedIncludeOwners.isEmpty()) {
+      pairs = mutable Vector<String>[];
+      for (dir => owner in c.generatedIncludeOwners) {
+        pairs.push(`${tomlKey(dir)} = ${tomlString(owner)}`)
+      };
+      pairs.sort();
+      sb.push(`generated-include-owners = { ${pairs.join(", ")} }\n`)
+    };
+    if (!c.linkArgs.isEmpty()) {
+      sb.push(`link-args = ${tomlArray(c.linkArgs)}\n`)
+    };
+    if (!c.dependsOnExtern.isEmpty()) {
+      sb.push(`depends-on-extern = ${tomlArray(c.dependsOnExtern)}\n`)
+    };
+    sb.push("\n")
+  };
+  for (r in plan.resources) {
+    sb.push("[[resource]]\n");
+    sb.push(`module = ${tomlString(r.moduleName)}\n`);
+    sb.push(`rel-path = ${tomlString(r.relPath)}\n`);
+    sb.push(`abs-path = ${tomlString(r.absPath)}\n`);
+    sb.push(`symbol = ${tomlString(r.symbol)}\n\n`)
+  };
+  sb.join("")
+}
+
+// Shell-word tokenizer supporting single quotes, double quotes, and backslash
+// escapes so `pkg-config` outputs with spaces/tabs/newlines parse faithfully.
+fun splitShellWords(s: String): Array<String> {
+  out = mutable Vector<String>[];
+  tok = mutable Vector<Char>[];
+  hasTok = false;
+  inSingle = false;
+  inDouble = false;
+  chars = s.chars();
+  n = chars.size();
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    if (inSingle) {
+      if (c == '\'') {
+        !inSingle = false
+      } else {
+        tok.push(c)
+      };
+      !i = i + 1;
+      continue
+    };
+    if (inDouble) {
+      if (c == '"') {
+        !inDouble = false;
+        !i = i + 1;
+        continue
+      };
+      if (c == '\\' && i + 1 < n) {
+        nxt = chars[i + 1];
+        if (nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`') {
+          tok.push(nxt);
+          !i = i + 2;
+          continue
+        }
+      };
+      tok.push(c);
+      !i = i + 1;
+      continue
+    };
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      if (hasTok) {
+        out.push(String::fromChars(tok.toArray()));
+        tok.clear();
+        !hasTok = false
+      };
+      !i = i + 1;
+      continue
+    };
+    !hasTok = true;
+    if (c == '\'') {
+      !inSingle = true;
+      !i = i + 1
+    } else if (c == '"') {
+      !inDouble = true;
+      !i = i + 1
+    } else if (c == '\\' && i + 1 < n) {
+      tok.push(chars[i + 1]);
+      !i = i + 2
+    } else {
+      tok.push(c);
+      !i = i + 1
+    }
+  };
+  if (hasTok) out.push(String::fromChars(tok.toArray()));
+  out.toArray()
+}
+
+private fun resolvePkgConfig(
+  libs: Array<String>,
+  targetTriple: String,
+): (Array<String>, Array<String>) {
+  if (libs.isEmpty()) return (Array[], Array[]);
+  if (
+    targetTriple.startsWith("wasm") &&
+    Environ.varOpt("PKG_CONFIG_ALLOW_CROSS").isNone()
+  ) {
+    throw Error(
+      `pkg-config (${libs.join(
+        " ",
+      )}) is disabled when cross-compiling to '${targetTriple}' (set PKG_CONFIG_ALLOW_CROSS=1 and PKG_CONFIG_LIBDIR to override)`,
+    )
+  };
+  runPkg = (modeFlag: String) -> {
+    argv = Array["pkg-config", modeFlag, "--"].concat(libs);
+    System.subprocess(argv) match {
+    | Success(p) if (p.success()) -> splitShellWords(p.stdout)
+    | Success(p) ->
+      throw Error(
+        `pkg-config ${modeFlag} failed for ${libs.join(" ")}: ${p.stderr}`,
+      )
+    | Failure(err) ->
+      throw Error(`Failed to spawn pkg-config (${modeFlag}): ${err}`)
+    }
+  };
+  (runPkg("--cflags"), runPkg("--libs"))
+}
+
+private fun detectGitCommitHash(baseDir: String): String {
+  System.subprocess(
+    Array["git", "-C", baseDir, "rev-parse", "--short", "HEAD"],
+  ) match {
+  | Success(proc) if (proc.success()) -> proc.stdout.trim()
+  | _ -> "unknown"
+  }
+}
+
+private fun tomlString(s: String): String {
+  BuildManifest.jsonString(s)
+}
+
+private fun tomlArray(items: Array<String>): String {
+  "[" + items.map(tomlString).join(", ") + "]"
+}
+
+private fun tomlKey(k: String): String {
+  ok =
+    !k.isEmpty() &&
+    k.chars().all(c ->
+      (c >= 'a' && c <= 'z') ||
+        (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') ||
+        c == '_' ||
+        c == '-'
+    );
+  if (ok) k else tomlString(k)
+}
+
+module end;

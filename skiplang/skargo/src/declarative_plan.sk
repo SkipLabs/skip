@@ -1,0 +1,1619 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+// Stateless declarative build planner for `skargo`.
+//
+// `skargo` holds ZERO incremental state in this path (no fingerprints, no
+// per-module `.sklib`, no per-module `state.db`). It parses `[build]` sections
+// from `Skargo.toml` (+ optional `profiles.toml`), resolves globs, profiles,
+// SDKs, pkg-config, and transitive `export-include` dirs, emits ONE flat
+// `plan.toml`, and invokes `skc --plan plan.toml` ONCE with a single
+// `state.db` where `skc` owns 100% of incrementality.
+
+module Skargo;
+
+class DeclTargetOverride(
+  predicate: String,
+  extra_sources: Array<String> = Array[],
+  preambles: Array<String> = Array[],
+  link_groups: Array<String> = Array[],
+  wasm_version_symbol: ?String = None(),
+) uses Equality
+
+class DeclCUnit(
+  name: String,
+  target: String = "all",
+  cpp: Bool = false,
+  sources: Array<String> = Array[],
+  exclude: Array<String> = Array[],
+  include: Array<String> = Array[],
+  export_include: Array<String> = Array[],
+  defines: Array<String> = Array[],
+  flags: Array<String> = Array[],
+  sdks: Array<String> = Array[],
+  pkg_config: Array<String> = Array[],
+  depends_on_extern: Array<String> = Array[],
+) uses Equality
+
+class DeclResource(
+  target: String = "all",
+  files: Array<String> = Array[],
+) uses Equality
+
+class DeclExternStep(
+  name: String,
+  target: String = "all",
+  cwd: String = ".",
+  command: Array<String> = Array[],
+  inputs: Array<String> = Array[],
+  outputs: Array<String> = Array[],
+  depfile: ?String = None(),
+  env_inputs: Array<String> = Array[],
+  always_run: Bool = false,
+  link_libs: Array<String> = Array[],
+  link_args: Array<String> = Array[],
+  generated_headers: Array<String> = Array[],
+  generated_sources: Array<String> = Array[],
+) uses Equality
+
+class DeclEnvSpec(
+  git_commit_hash: Bool = false,
+  vars: Map<String, String> = Map[],
+) uses Equality
+
+class DeclBuildSpec(
+  present: Bool = false,
+  profiles: Array<String> = Array[],
+  targets: Array<DeclTargetOverride> = Array[],
+  c_units: Array<DeclCUnit> = Array[],
+  resources: Array<DeclResource> = Array[],
+  extern_steps: Array<DeclExternStep> = Array[],
+  env: DeclEnvSpec = DeclEnvSpec(),
+) uses Equality {
+  static fun empty(): DeclBuildSpec {
+    DeclBuildSpec()
+  }
+
+  static fun fromTOML(toml: TOML.Table, manifest_path: String): DeclBuildSpec {
+    toml.maybeGetTable("build") match {
+    | None() -> static::empty()
+    | Some(bt) ->
+      ctx = `${manifest_path}: [build]`;
+      decl_expect_keys(
+        bt,
+        Array["profiles", "target", "c", "resource", "extern", "env"],
+        ctx,
+      );
+      profiles = decl_str_array(bt, "profiles", ctx);
+
+      targets = mutable Vector<DeclTargetOverride>[];
+      bt.maybeGetTable("target").each(tt ->
+        for (pred => val in tt.rawMap()) {
+          sub = val.expectTable();
+          tctx = `${ctx}.target.${pred}`;
+          decl_validate_target_pred(pred, tctx);
+          decl_expect_keys(
+            sub,
+            Array[
+              "extra-sources",
+              "preambles",
+              "link-groups",
+              "wasm-version-symbol",
+            ],
+            tctx,
+          );
+          targets.push(
+            DeclTargetOverride(
+              pred,
+              decl_str_array(sub, "extra-sources", tctx),
+              decl_str_array(sub, "preambles", tctx),
+              decl_str_array(sub, "link-groups", tctx),
+              sub.maybeGetString("wasm-version-symbol"),
+            ),
+          )
+        }
+      );
+
+      c_units = mutable Vector<DeclCUnit>[];
+      bt.maybeGetArray("c").each(arr ->
+        arr.eachWithIndex((idx, item) -> {
+          sub = item.expectTable();
+          cctx = `${ctx}.c[${idx}]`;
+          decl_expect_keys(
+            sub,
+            Array[
+              "name",
+              "target",
+              "cpp",
+              "sources",
+              "exclude",
+              "include",
+              "export-include",
+              "defines",
+              "flags",
+              "sdks",
+              "pkg-config",
+              "depends-on-extern",
+            ],
+            cctx,
+          );
+          c_target = sub.maybeGetString("target").default("all");
+          decl_validate_target_pred(c_target, cctx);
+          c_units.push(
+            DeclCUnit(
+              sub.getString("name"),
+              c_target,
+              sub.maybeGetBool("cpp").default(false),
+              decl_str_array(sub, "sources", cctx),
+              decl_str_array(sub, "exclude", cctx),
+              decl_str_array(sub, "include", cctx),
+              decl_str_array(sub, "export-include", cctx),
+              decl_str_array(sub, "defines", cctx),
+              decl_str_array(sub, "flags", cctx),
+              decl_str_array(sub, "sdks", cctx),
+              decl_str_array(sub, "pkg-config", cctx),
+              decl_str_array(sub, "depends-on-extern", cctx),
+            ),
+          )
+        })
+      );
+
+      resources = mutable Vector<DeclResource>[];
+      bt.maybeGetArray("resource").each(arr ->
+        arr.eachWithIndex((idx, item) -> {
+          sub = item.expectTable();
+          rctx = `${ctx}.resource[${idx}]`;
+          decl_expect_keys(sub, Array["target", "files"], rctx);
+          r_target = sub.maybeGetString("target").default("all");
+          decl_validate_target_pred(r_target, rctx);
+          resources.push(
+            DeclResource(r_target, decl_str_array(sub, "files", rctx)),
+          )
+        })
+      );
+
+      extern_steps = mutable Vector<DeclExternStep>[];
+      bt.maybeGetArray("extern").each(arr ->
+        arr.eachWithIndex((idx, item) -> {
+          sub = item.expectTable();
+          ectx = `${ctx}.extern[${idx}]`;
+          decl_expect_keys(
+            sub,
+            Array[
+              "name",
+              "target",
+              "cwd",
+              "command",
+              "inputs",
+              "outputs",
+              "depfile",
+              "env-inputs",
+              "always-run",
+              "link-libs",
+              "link-args",
+              "generated-headers",
+              "generated-sources",
+            ],
+            ectx,
+          );
+          e_target = sub.maybeGetString("target").default("all");
+          decl_validate_target_pred(e_target, ectx);
+          extern_steps.push(
+            DeclExternStep(
+              sub.getString("name"),
+              e_target,
+              sub.maybeGetString("cwd").default("."),
+              decl_str_array(sub, "command", ectx),
+              decl_str_array(sub, "inputs", ectx),
+              decl_str_array(sub, "outputs", ectx),
+              sub.maybeGetString("depfile"),
+              decl_str_array(sub, "env-inputs", ectx),
+              sub.maybeGetBool("always-run").default(false),
+              decl_str_array(sub, "link-libs", ectx),
+              decl_str_array(sub, "link-args", ectx),
+              decl_str_array(sub, "generated-headers", ectx),
+              decl_str_array(sub, "generated-sources", ectx),
+            ),
+          )
+        })
+      );
+
+      env_spec = bt.maybeGetTable("env") match {
+      | None() -> DeclEnvSpec()
+      | Some(et) ->
+        decl_expect_keys(et, Array["git-commit-hash", "vars"], `${ctx}.env`);
+        vars = mutable Map<String, String>[];
+        et.maybeGetTable("vars").each(vt ->
+          for (k => v in vt.rawMap()) vars.set(k, v.expectString())
+        );
+        DeclEnvSpec(
+          et.maybeGetBool("git-commit-hash").default(false),
+          vars.chill(),
+        )
+      };
+
+      DeclBuildSpec(
+        true,
+        profiles,
+        targets.toArray(),
+        c_units.toArray(),
+        resources.toArray(),
+        extern_steps.toArray(),
+        env_spec,
+      )
+    }
+  }
+}
+
+private fun decl_expect_keys(
+  table: TOML.Table,
+  allowed: Array<String>,
+  ctx: String,
+): void {
+  for (k => _ in table.rawMap()) {
+    if (!allowed.contains(k)) {
+      invariant_violation(`${ctx}: unknown field '${k}'`)
+    }
+  }
+}
+
+private fun decl_validate_target_pred(pred: String, ctx: String): void {
+  pred match {
+  | "all" | "native" | "wasm32" | "linux" | "macos" | "darwin" -> void
+  | other ->
+    parts = other.split("-");
+    if (parts.size() < 2 || parts.any(p -> p.isEmpty())) {
+      invariant_violation(
+        `${ctx}: unknown target predicate '${other}'; expected all, native, wasm32, linux, macos, darwin, or a target triple`,
+      )
+    }
+  }
+}
+
+private fun decl_str_array(
+  table: TOML.Table,
+  key: String,
+  _ctx: String,
+): Array<String> {
+  table.maybeGetArray(key) match {
+  | None() -> Array[]
+  | Some(arr) -> arr.map(v -> v.expectString())
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Profiles / SDKs / Target matching / Globs (stateless expansion)
+// ---------------------------------------------------------------------------
+
+private fun target_matches(pred: String, triple: String): Bool {
+  pred match {
+  | "all" -> true
+  | "native" -> !triple.startsWith("wasm")
+  | "wasm32" -> triple.startsWith("wasm32")
+  | "linux" -> triple.contains("linux")
+  | "macos" | "darwin" -> triple.contains("apple") || triple.contains("darwin")
+  | exact -> triple == exact
+  }
+}
+
+private class DeclFlagGroup(flags: Array<String>, defines: Array<String>)
+
+private class DeclSdk(
+  env: ?String,
+  default_path: String,
+  include_sub: ?String,
+  lib_sub: ?String,
+  libs: Array<String>,
+  rpath: Bool,
+)
+
+private class DeclProfiles(
+  flag_groups: Map<String, DeclFlagGroup>,
+  link_groups: Map<String, Array<String>>,
+  sdks: Map<String, DeclSdk>,
+) {
+  static fun builtins(): DeclProfiles {
+    flag_groups = Map[
+      "recommended-c" => DeclFlagGroup(
+        Array[
+          "-Werror",
+          "-Wall",
+          "-Wextra",
+          "-Wno-sign-conversion",
+          "-Wno-sometimes-uninitialized",
+          "-Wno-c2x-extensions",
+          "-Wsign-compare",
+          "-Wextra-semi-stmt",
+          "-fstrict-flex-arrays=3",
+        ],
+        Array[],
+      ),
+      "no-werror" => DeclFlagGroup(Array["-Wno-error"], Array[]),
+      "pic" => DeclFlagGroup(Array["-fPIC"], Array[]),
+      "skip64" => DeclFlagGroup(Array[], Array["SKIP64"]),
+      "skip32-wasm" => DeclFlagGroup(
+        Array["--target=wasm32", "-emit-llvm", "-nostdlibinc"],
+        Array["SKIP32"],
+      ),
+      "opt-size" => DeclFlagGroup(
+        Array["-Os", "-ffunction-sections", "-fdata-sections"],
+        Array[],
+      ),
+    ];
+    link_groups = Map["lld" => Array["-fuse-ld=lld"]];
+    DeclProfiles(flag_groups, link_groups, Map[])
+  }
+
+  fun merge_file(path: String): DeclProfiles {
+    root = TOML.decode(FileSystem.readTextFile(path));
+    fg = this.flag_groups.clone();
+    root.maybeGetTable("flaggroup").each(t ->
+      for (name => val in t.rawMap()) {
+        sub = val.expectTable();
+        fg.set(
+          name,
+          DeclFlagGroup(
+            decl_str_array(sub, "flags", path),
+            decl_str_array(sub, "defines", path),
+          ),
+        )
+      }
+    );
+    lg = this.link_groups.clone();
+    root.maybeGetTable("linkgroup").each(t ->
+      for (name => val in t.rawMap()) {
+        sub = val.expectTable();
+        lg.set(name, decl_str_array(sub, "flags", path))
+      }
+    );
+    sk = this.sdks.clone();
+    profile_dir = Path.dirname(Path.normalize(path));
+    root.maybeGetTable("sdk").each(t ->
+      for (name => val in t.rawMap()) {
+        sub = val.expectTable();
+        raw_def = sub.getString("default");
+        abs_def = decl_resolve(profile_dir, raw_def);
+        sk.set(
+          name,
+          DeclSdk(
+            sub.maybeGetString("env"),
+            abs_def,
+            sub.maybeGetString("include"),
+            sub.maybeGetString("lib"),
+            decl_str_array(sub, "libs", path),
+            sub.maybeGetBool("rpath").default(false),
+          ),
+        )
+      }
+    );
+    DeclProfiles(fg.chill(), lg.chill(), sk.chill())
+  }
+}
+
+private fun decl_has_glob(pat: String): Bool {
+  pat.contains("*") || pat.contains("?")
+}
+
+private fun decl_match_glob(pattern: String, path: String): Bool {
+  pat_parts = pattern.split("/").filter(s -> !s.isEmpty() && s != ".");
+  path_parts = path.split("/").filter(s -> !s.isEmpty() && s != ".");
+  decl_match_parts(pat_parts, 0, path_parts, 0)
+}
+
+private fun decl_match_parts(
+  pat: Vector<String>,
+  pi: Int,
+  path: Vector<String>,
+  si: Int,
+): Bool {
+  if (pi == pat.size()) return si == path.size();
+  if (pat[pi] == "**") {
+    if (decl_match_parts(pat, pi + 1, path, si)) return true;
+    if (si < path.size()) return decl_match_parts(pat, pi, path, si + 1);
+    return false
+  };
+  if (si == path.size()) return false;
+  if (!decl_match_seg(pat[pi].chars(), 0, path[si].chars(), 0)) return false;
+  decl_match_parts(pat, pi + 1, path, si + 1)
+}
+
+private fun decl_match_seg(
+  pat: Vector<Char>,
+  pi: Int,
+  seg: Vector<Char>,
+  si: Int,
+): Bool {
+  if (pi == pat.size()) return si == seg.size();
+  c = pat[pi];
+  if (c == '*') {
+    if (decl_match_seg(pat, pi + 1, seg, si)) return true;
+    if (si < seg.size()) return decl_match_seg(pat, pi, seg, si + 1);
+    return false
+  };
+  if (si == seg.size()) return false;
+  if (c == '?' || c == seg[si]) {
+    return decl_match_seg(pat, pi + 1, seg, si + 1)
+  };
+  false
+}
+
+private fun decl_resolve(base_dir: String, rel: String): String {
+  if (Path.isAbsolute(rel)) Path.normalize(rel) else {
+    Path.normalize(Path.join(base_dir, rel))
+  }
+}
+
+private fun decl_is_ignored_path(norm_file: String, walk_root: String): Bool {
+  norm_root = Path.normalize(walk_root);
+  rel = if (norm_root == ".") {
+    if (Path.isAbsolute(norm_file) || norm_file.startsWith("../")) {
+      return false
+    };
+    if (norm_file.startsWith("./")) norm_file.stripPrefix("./") else norm_file
+  } else {
+    prefix = if (norm_root.endsWith("/")) norm_root else norm_root + "/";
+    if (!norm_file.startsWith(prefix)) return false;
+    norm_file.stripPrefix(prefix)
+  };
+  rel.split("/").any(seg -> seg == ".git" || seg == "target")
+}
+
+// Recursively collects files under `dir`, pruning `.git` and `target`
+// subdirectories before descending so a source file at the package root never
+// traverses build artifacts (P4-2).
+private fun decl_walk_pruned(dir: String, out: mutable Vector<String>): void {
+  if (!FileSystem.exists(dir) || !FileSystem.isDirectory(dir)) return void;
+  stack = mutable Vector<String>[dir];
+  while (!stack.isEmpty()) {
+    cur = stack.pop();
+    for (entry in FileSystem.readDirectory(cur)) {
+      if (entry == ".git" || entry == "target") continue;
+      fp = Path.normalize(Path.join(cur, entry));
+      if (FileSystem.isDirectory(fp)) {
+        stack.push(fp)
+      } else {
+        out.push(fp)
+      }
+    }
+  }
+}
+
+private fun decl_expand_globs(
+  base_dir: String,
+  patterns: Array<String>,
+  exclude: Array<String>,
+): Array<String> {
+  if (patterns.isEmpty()) return Array[];
+  norm_base = Path.normalize(base_dir);
+  abs_patterns = patterns.map(p -> decl_resolve(norm_base, p));
+  abs_exclude = exclude.map(p -> decl_resolve(norm_base, p));
+
+  candidates = mutable Vector<String>[];
+  cand_seen = mutable UnorderedSet<String>[];
+  if (abs_patterns.any(decl_has_glob)) {
+    walk_roots = mutable UnorderedSet<String>[];
+    for (pat in abs_patterns) {
+      if (!decl_has_glob(pat)) continue;
+      parts = pat.split("/");
+      kept = mutable Vector<String>[];
+      for (part in parts) {
+        if (decl_has_glob(part)) break void;
+        kept.push(part)
+      };
+      static_root = kept.join("/");
+      abs_root = if (static_root.isEmpty()) {
+        if (pat.startsWith("/")) "/" else "."
+      } else if (pat.startsWith("/") && !static_root.startsWith("/")) {
+        "/" + static_root
+      } else {
+        static_root
+      };
+      _ = walk_roots.maybeInsert(abs_root)
+    };
+    for (abs_root in walk_roots) {
+      if (!FileSystem.exists(abs_root)) continue;
+      for (abs_f in FileSystem.readFilesRecursive(abs_root)) {
+        nf = Path.normalize(abs_f);
+        if (decl_is_ignored_path(nf, abs_root)) continue;
+        if (cand_seen.maybeInsert(nf)) candidates.push(nf)
+      }
+    };
+    candidates.sort()
+  };
+
+  is_excluded = (cand: String) ->
+    abs_exclude.any(ne ->
+      if (decl_has_glob(ne)) decl_match_glob(ne, cand) else ne == cand
+    );
+
+  out = mutable Vector<String>[];
+  seen = mutable UnorderedSet<String>[];
+  for (ap in abs_patterns) {
+    if (decl_has_glob(ap)) {
+      for (c in candidates) {
+        if (decl_match_glob(ap, c) && !is_excluded(c)) {
+          if (seen.maybeInsert(c)) out.push(c)
+        }
+      }
+    } else if (!is_excluded(ap)) {
+      if (seen.maybeInsert(ap)) out.push(ap)
+    }
+  };
+  out.sort();
+  out.toArray()
+}
+
+private fun decl_split_shell_words(s: String): Array<String> {
+  out = mutable Vector<String>[];
+  tok = mutable Vector<Char>[];
+  has_tok = false;
+  in_single = false;
+  in_double = false;
+  chars = s.chars();
+  n = chars.size();
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    if (in_single) {
+      if (c == '\'') !in_single = false else tok.push(c);
+      !i = i + 1;
+      continue
+    };
+    if (in_double) {
+      if (c == '"') {
+        !in_double = false;
+        !i = i + 1;
+        continue
+      };
+      if (c == '\\' && i + 1 < n) {
+        nxt = chars[i + 1];
+        if (nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`') {
+          tok.push(nxt);
+          !i = i + 2;
+          continue
+        }
+      };
+      tok.push(c);
+      !i = i + 1;
+      continue
+    };
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      if (has_tok) {
+        out.push(String::fromChars(tok.toArray()));
+        tok.clear();
+        !has_tok = false
+      };
+      !i = i + 1;
+      continue
+    };
+    !has_tok = true;
+    if (c == '\'') {
+      !in_single = true;
+      !i = i + 1
+    } else if (c == '"') {
+      !in_double = true;
+      !i = i + 1
+    } else if (c == '\\' && i + 1 < n) {
+      tok.push(chars[i + 1]);
+      !i = i + 2
+    } else {
+      tok.push(c);
+      !i = i + 1
+    }
+  };
+  if (has_tok) out.push(String::fromChars(tok.toArray()));
+  out.toArray()
+}
+
+private fun decl_pkg_config(
+  libs: Array<String>,
+  target_triple: String,
+): (Array<String>, Array<String>) {
+  if (libs.isEmpty()) return (Array[], Array[]);
+  allow_cross = Environ.varOpt("PKG_CONFIG_ALLOW_CROSS")
+    .map(v -> v == "1" || v == "true")
+    .default(false);
+  if (target_triple.startsWith("wasm") && !allow_cross) {
+    invariant_violation(
+      `pkg-config (${libs.join(
+        " ",
+      )}) is disabled when cross-compiling to '${target_triple}' (set PKG_CONFIG_ALLOW_CROSS=1 to override)`,
+    )
+  };
+  run_pkg = (mode: String) -> {
+    System.subprocess(Array["pkg-config", mode, "--"].concat(libs)) match {
+    | Success(p) if (p.success()) -> decl_split_shell_words(p.stdout)
+    | Success(p) ->
+      invariant_violation(
+        `pkg-config ${mode} failed for ${libs.join(" ")}: ${p.stderr}`,
+      )
+    | Failure(err) ->
+      invariant_violation(`Failed to spawn pkg-config (${mode}): ${err}`)
+    }
+  };
+  (run_pkg("--cflags"), run_pkg("--libs"))
+}
+
+private fun decl_sdk_root(sdk: DeclSdk): String {
+  sdk.env match {
+  | Some(var_name) ->
+    Environ.varOpt(var_name) match {
+    | Some(v) if (!v.isEmpty()) -> v
+    | _ -> sdk.default_path
+    }
+  | None() -> sdk.default_path
+  }
+}
+
+private fun decl_symbol_name(rel_path: String): String {
+  chars = Path.normalize(rel_path).chars().map(c ->
+    if (
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_'
+    ) {
+      c
+    } else {
+      '_'
+    }
+  );
+  name = String::fromChars(chars.toArray());
+  if (!name.isEmpty() && name.chars()[0] >= '0' && name.chars()[0] <= '9') {
+    "_" + name
+  } else {
+    name
+  }
+}
+
+private fun decl_hex_lower(nibble: Int): Char {
+  if (nibble < 10) Char::fromCode('0'.code() + nibble) else {
+    Char::fromCode('a'.code() + nibble - 10)
+  }
+}
+
+private fun decl_hex_upper(nibble: Int): Char {
+  if (nibble < 10) Char::fromCode('0'.code() + nibble) else {
+    Char::fromCode('A'.code() + nibble - 10)
+  }
+}
+
+private fun decl_toml_str(s: String): String {
+  out = mutable Vector<Char>['"'];
+  for (c in s.chars()) {
+    code = c.code();
+    c match {
+    | '"' ->
+      out.push('\\');
+      out.push('"')
+    | '\\' ->
+      out.push('\\');
+      out.push('\\')
+    | '\n' ->
+      out.push('\\');
+      out.push('n')
+    | '\r' ->
+      out.push('\\');
+      out.push('r')
+    | '\t' ->
+      out.push('\\');
+      out.push('t')
+    | _ if (code < 0x20 || code == 0x7F) ->
+      out.push('\\');
+      out.push('u');
+      out.push('0');
+      out.push('0');
+      out.push(decl_hex_lower(code.shr(4).and(15)));
+      out.push(decl_hex_lower(code.and(15)))
+    | _ -> out.push(c)
+    }
+  };
+  out.push('"');
+  String::fromChars(out.toArray())
+}
+
+private fun decl_toml_arr(items: Array<String>): String {
+  "[" + items.map(decl_toml_str).join(", ") + "]"
+}
+
+private fun decl_toml_key(k: String): String {
+  ok =
+    !k.isEmpty() &&
+    k.chars().all(c ->
+      (c >= 'a' && c <= 'z') ||
+        (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') ||
+        c == '_' ||
+        c == '-'
+    );
+  if (ok) k else decl_toml_str(k)
+}
+
+private fun decl_write_atomic(path: String, content: String): void {
+  tmp = `${path}.tmp.${Time.time_ns()}.${Ksuid::create()}`;
+  try {
+    FileSystem.writeTextFile(tmp, content);
+    p = System.subprocess(Array["mv", "-f", "--", tmp, path]).fromSuccess();
+    if (!p.success()) {
+      invariant_violation(`Failed to move '${tmp}' to '${path}': ${p.stderr}`)
+    }
+  } catch {
+  | exn ->
+    if (FileSystem.exists(tmp)) {
+      _ = System.subprocess(Array["rm", "-f", "--", tmp])
+    };
+    throw exn
+  }
+}
+
+private fun decl_hash_file(path: String): String {
+  if (!FileSystem.exists(path) || FileSystem.isDirectory(path)) {
+    return "missing"
+  };
+  f = IO.File::open(path, IO.OpenOptions{read => true});
+  buf = mutable Vector<UInt8>[];
+  res = f.read_to_end(buf);
+  f.close();
+  _ = res.fromSuccess();
+  "xxh3:" + hash128(buf.toArray()).toStringHex()
+}
+
+private fun decl_short_hash(s: String): String {
+  XXH3.hash128String(s).toStringHex().take(8)
+}
+
+private fun decl_load_pkg_profiles(
+  pkg: Package,
+  ws_root: String,
+): DeclProfiles {
+  profiles = DeclProfiles::builtins();
+  loaded = mutable UnorderedSet<String>[];
+  ws_profile = decl_resolve(ws_root, "profiles.toml");
+  if (FileSystem.exists(ws_profile) && loaded.maybeInsert(ws_profile)) {
+    !profiles = profiles.merge_file(ws_profile)
+  };
+  pkg_profile = decl_resolve(pkg.root(), "profiles.toml");
+  if (FileSystem.exists(pkg_profile) && loaded.maybeInsert(pkg_profile)) {
+    !profiles = profiles.merge_file(pkg_profile)
+  };
+  for (p in pkg.manifest.build.profiles) {
+    abs_p = decl_resolve(pkg.root(), p);
+    if (loaded.maybeInsert(abs_p)) {
+      !profiles = profiles.merge_file(abs_p)
+    }
+  };
+  profiles
+}
+
+// ---------------------------------------------------------------------------
+// Stateless plan.toml generator for a resolved BuildContext
+// ---------------------------------------------------------------------------
+
+// Generates a flat `plan.toml` for all packages in `ordered_pkgs` (topological
+// order, dependencies first) for a single root target.
+private fun emit_declarative_plan_toml(
+  ordered_pkgs: Array<Package>,
+  root_pkg: Package,
+  ws_root: String,
+  extra_root_skip_srcs: Array<String>,
+  target_triple: String,
+  host_triple: String,
+  profile: String,
+  is_cdylib: Bool,
+  include_dev_deps: Bool,
+): String {
+  is_release = (profile == "release");
+  opt_level = if (is_release) 2 else 0;
+
+  // Propagate `export-include` transitively along package dependencies.
+  exported_inc = mutable Map<String, Array<String>>[];
+  sb = mutable Vector<String>[];
+  extern_blocks = mutable Vector<String>[];
+  c_blocks = mutable Vector<String>[];
+  res_blocks = mutable Vector<String>[];
+  seen_res_syms = mutable UnorderedSet<String>[];
+
+  pkg_set = mutable UnorderedSet<String>[];
+  for (pkg in ordered_pkgs) _ = pkg_set.maybeInsert(pkg.name());
+
+  for (pkg in ordered_pkgs) {
+    spec = pkg.manifest.build;
+    profiles = decl_load_pkg_profiles(pkg, ws_root);
+    root = pkg.root();
+    norm_root = Path.normalize(root);
+    prefix = if (norm_root.endsWith("/")) norm_root else norm_root + "/";
+
+    dep_names = mutable Vector<String>[];
+    dep_seen = mutable UnorderedSet<String>[];
+    for (d in pkg.manifest.dependencies) {
+      if (
+        d.kind is NormalDep _ ||
+        (pkg == root_pkg && include_dev_deps && d.kind is DevelopmentDep _)
+      ) {
+        if (pkg_set.contains(d.name) && dep_seen.maybeInsert(d.name)) {
+          dep_names.push(d.name)
+        }
+      }
+    };
+
+    inherited_inc = mutable Vector<String>[];
+    inc_seen = mutable UnorderedSet<String>[];
+    for (dn in dep_names) {
+      exported_inc.maybeGet(dn).each(dirs ->
+        for (d in dirs) {
+          if (inc_seen.maybeInsert(d)) inherited_inc.push(d)
+        }
+      )
+    };
+    // Direct export-include directories precede transitive ones.
+    own_and_inherited = mutable Vector<String>[];
+    exp_seen = mutable UnorderedSet<String>[];
+    for (cu in spec.c_units) {
+      if (!target_matches(cu.target, target_triple)) continue;
+      for (ei in cu.export_include) {
+        abs_ei = decl_resolve(root, ei);
+        if (exp_seen.maybeInsert(abs_ei)) own_and_inherited.push(abs_ei)
+      }
+    };
+    for (d in inherited_inc) {
+      if (exp_seen.maybeInsert(d)) own_and_inherited.push(d)
+    };
+    exported_inc.set(pkg.name(), own_and_inherited.toArray());
+
+    // Skip sources: standard `src/**/*.sk` + active `[build.target.*]` extra-sources
+    // (+ test sources / merged dispatcher for root package).
+    skip_srcs = mutable Vector<String>[];
+    skip_seen = mutable UnorderedSet<String>[];
+    pkg.manifest.lib_target().each(lt ->
+      for (s in lt.srcs) {
+        abs = decl_resolve(root, s);
+        if (skip_seen.maybeInsert(abs)) skip_srcs.push(abs)
+      }
+    );
+    if (pkg == root_pkg) {
+      for (s in extra_root_skip_srcs) {
+        abs = decl_resolve(root, s);
+        if (skip_seen.maybeInsert(abs)) skip_srcs.push(abs)
+      }
+    };
+
+    preambles = mutable Vector<String>[];
+    mod_link_args = mutable Vector<String>[];
+    wasm_ver_sym: ?String = None();
+    for (to in spec.targets) {
+      if (!target_matches(to.predicate, target_triple)) continue;
+      for (es in decl_expand_globs(root, to.extra_sources, Array[])) {
+        if (skip_seen.maybeInsert(es)) skip_srcs.push(es)
+      };
+      for (pre in to.preambles) preambles.push(decl_resolve(root, pre));
+      for (lg in to.link_groups) {
+        profiles.link_groups.maybeGet(lg) match {
+        | Some(flags) -> mod_link_args.extend(flags)
+        | None() -> invariant_violation(`Unknown link group '${lg}'`)
+        }
+      };
+      to.wasm_version_symbol.each(s -> !wasm_ver_sym = Some(s))
+    };
+
+    // Per-package env vars (SKARGO_MANIFEST_DIR + SKARGO_PKG_NAME/VERSION + [build.env]).
+    env_map = mutable Map<String, String>[
+      "SKARGO_MANIFEST_DIR" => norm_root,
+      "SKARGO_PKG_NAME" => pkg.name(),
+      "SKARGO_PKG_VERSION" => pkg.version().toString(),
+    ];
+    for (k => v in spec.env.vars) env_map.set(k, v);
+    if (spec.env.git_commit_hash) {
+      git_hash = System.subprocess(
+        Array["git", "-C", root, "rev-parse", "--short", "HEAD"],
+      ) match {
+      | Success(p) if (p.success()) -> p.stdout.trim()
+      | _ -> "unknown"
+      };
+      env_map.set("GIT_COMMIT_HASH", git_hash)
+    };
+
+    sb.push("[[module]]\n");
+    sb.push(`name = ${decl_toml_str(pkg.name())}\n`);
+    sb.push(`base-dir = ${decl_toml_str(norm_root)}\n`);
+    if (!dep_names.isEmpty()) {
+      sb.push(`deps = ${decl_toml_arr(dep_names.toArray())}\n`)
+    };
+    if (!skip_srcs.isEmpty()) {
+      sb.push(`skip-sources = ${decl_toml_arr(skip_srcs.toArray())}\n`)
+    };
+    if (!preambles.isEmpty()) {
+      sb.push(`preambles = ${decl_toml_arr(preambles.toArray())}\n`)
+    };
+    if (!mod_link_args.isEmpty()) {
+      sb.push(`link-args = ${decl_toml_arr(mod_link_args.toArray())}\n`)
+    };
+    wasm_ver_sym.each(sym ->
+      sb.push(`wasm-version-symbol = ${decl_toml_str(sym)}\n`)
+    );
+    env_pairs = mutable Vector<String>[];
+    for (k => v in env_map) {
+      env_pairs.push(`${decl_toml_key(k)} = ${decl_toml_str(v)}`)
+    };
+    env_pairs.sort();
+    sb.push(`env = { ${env_pairs.join(", ")} }\n\n`);
+
+    // [[extern]] steps (e.g. Rust DLL/staticlib, Zig, glslc, codegen).
+    for (ext in spec.extern_steps) {
+      if (!target_matches(ext.target, target_triple)) continue;
+      cwd = decl_resolve(root, ext.cwd);
+      inputs = decl_expand_globs(cwd, ext.inputs, Array[]);
+      outputs = ext.outputs.map(p -> decl_resolve(cwd, p));
+      link_libs = ext.link_libs.map(p -> decl_resolve(cwd, p));
+      gen_hdrs = ext.generated_headers.map(p -> decl_resolve(cwd, p));
+      gen_srcs = ext.generated_sources.map(p -> decl_resolve(cwd, p));
+      eb = mutable Vector<String>[];
+      eb.push("[[extern]]\n");
+      eb.push(`name = ${decl_toml_str(ext.name)}\n`);
+      eb.push(`module = ${decl_toml_str(pkg.name())}\n`);
+      eb.push(`cwd = ${decl_toml_str(cwd)}\n`);
+      eb.push(`command = ${decl_toml_arr(ext.command)}\n`);
+      if (!inputs.isEmpty()) eb.push(`inputs = ${decl_toml_arr(inputs)}\n`);
+      if (!outputs.isEmpty()) eb.push(`outputs = ${decl_toml_arr(outputs)}\n`);
+      ext.depfile.each(df ->
+        eb.push(`depfile = ${decl_toml_str(decl_resolve(cwd, df))}\n`)
+      );
+      if (!ext.env_inputs.isEmpty()) {
+        eb.push(`env-inputs = ${decl_toml_arr(ext.env_inputs)}\n`)
+      };
+      if (ext.always_run) eb.push("always-run = true\n");
+      if (!link_libs.isEmpty()) {
+        eb.push(`link-libs = ${decl_toml_arr(link_libs)}\n`)
+      };
+      if (!ext.link_args.isEmpty()) {
+        eb.push(`link-args = ${decl_toml_arr(ext.link_args)}\n`)
+      };
+      if (!gen_hdrs.isEmpty()) {
+        eb.push(`generated-headers = ${decl_toml_arr(gen_hdrs)}\n`)
+      };
+      if (!gen_srcs.isEmpty()) {
+        eb.push(`generated-sources = ${decl_toml_arr(gen_srcs)}\n`)
+      };
+      eb.push("\n");
+      extern_blocks.push(eb.join(""))
+    };
+
+    // [[c]] translation units.
+    for (cu in spec.c_units) {
+      if (!target_matches(cu.target, target_triple)) continue;
+      compiler = if (cu.cpp) "clang++" else "clang";
+      flags = mutable Vector<String>[`-O${opt_level}`];
+      if (target_triple.startsWith("wasm32")) {
+        flags.push("--target=wasm32")
+      } else if (target_triple != host_triple) {
+        flags.push(`--target=${target_triple}`)
+      };
+      if (is_cdylib && !target_triple.startsWith("wasm")) flags.push("-fPIC");
+      defines = mutable Vector<String>[];
+      if (is_release) defines.push("SKIP_RELEASE");
+      for (fg_name in cu.flags) {
+        profiles.flag_groups.maybeGet(fg_name) match {
+        | Some(fg) ->
+          flags.extend(fg.flags);
+          defines.extend(fg.defines)
+        | None() -> invariant_violation(`Unknown flag group '${fg_name}'`)
+        }
+      };
+      defines.extend(cu.defines);
+
+      own_inc = cu.include.map(d -> decl_resolve(root, d));
+      all_inc = mutable Vector<String>[];
+      c_inc_seen = mutable UnorderedSet<String>[];
+      for (d in own_inc) {
+        if (c_inc_seen.maybeInsert(d)) all_inc.push(d)
+      };
+      for (d in inherited_inc) {
+        if (c_inc_seen.maybeInsert(d)) all_inc.push(d)
+      };
+
+      c_link_args = mutable Vector<String>[];
+      for (sdk_name in cu.sdks) {
+        profiles.sdks.maybeGet(sdk_name) match {
+        | Some(sdk) ->
+          sdk_root = decl_sdk_root(sdk);
+          sdk.include_sub.each(sub -> {
+            d = decl_resolve(sdk_root, sub);
+            if (c_inc_seen.maybeInsert(d)) all_inc.push(d)
+          });
+          sdk.lib_sub.each(sub -> {
+            ld = decl_resolve(sdk_root, sub);
+            c_link_args.push(`-L${ld}`);
+            if (sdk.rpath) c_link_args.push(`-Wl,-rpath,${ld}`)
+          });
+          for (lib in sdk.libs) c_link_args.push(`-l${lib}`)
+        | None() -> invariant_violation(`Unknown SDK '${sdk_name}'`)
+        }
+      };
+      (pkg_cflags, pkg_libs) = decl_pkg_config(cu.pkg_config, target_triple);
+      flags.extend(pkg_cflags);
+      c_link_args.extend(pkg_libs);
+
+      c_srcs = decl_expand_globs(root, cu.sources, cu.exclude);
+      all_inc_arr = all_inc.toArray();
+      for (src in c_srcs) {
+        cb = mutable Vector<String>[];
+        cb.push("[[c]]\n");
+        cb.push(`module = ${decl_toml_str(pkg.name())}\n`);
+        cb.push(`name = ${decl_toml_str(cu.name)}\n`);
+        cb.push(`base-dir = ${decl_toml_str(norm_root)}\n`);
+        cb.push(`source = ${decl_toml_str(src)}\n`);
+        cb.push(`compiler = ${decl_toml_str(compiler)}\n`);
+        if (!flags.isEmpty()) {
+          cb.push(`flags = ${decl_toml_arr(flags.toArray())}\n`)
+        };
+        if (!defines.isEmpty()) {
+          cb.push(`defines = ${decl_toml_arr(defines.toArray())}\n`)
+        };
+        if (!all_inc_arr.isEmpty()) {
+          cb.push(`include-dirs = ${decl_toml_arr(all_inc_arr)}\n`)
+        };
+        if (own_inc != all_inc_arr) {
+          cb.push(`own-include-dirs = ${decl_toml_arr(own_inc)}\n`)
+        };
+        if (!c_link_args.isEmpty()) {
+          cb.push(`link-args = ${decl_toml_arr(c_link_args.toArray())}\n`)
+        };
+        if (!cu.depends_on_extern.isEmpty()) {
+          cb.push(
+            `depends-on-extern = ${decl_toml_arr(cu.depends_on_extern)}\n`,
+          )
+        };
+        cb.push("\n");
+        c_blocks.push(cb.join(""))
+      }
+    };
+
+    // [[resource]] files.
+    for (res in spec.resources) {
+      if (!target_matches(res.target, target_triple)) continue;
+      for (abs_res in decl_expand_globs(root, res.files, Array[])) {
+        rel_res = if (abs_res.startsWith(prefix)) {
+          abs_res.stripPrefix(prefix)
+        } else {
+          Path.basename(abs_res)
+        };
+        sym = decl_symbol_name(rel_res);
+        if (!seen_res_syms.maybeInsert(sym)) {
+          invariant_violation(
+            `Package '${pkg.name()}': resource '${rel_res}' produces duplicate symbol '${sym}'`,
+          )
+        };
+        rb = mutable Vector<String>[];
+        rb.push("[[resource]]\n");
+        rb.push(`module = ${decl_toml_str(pkg.name())}\n`);
+        rb.push(`rel-path = ${decl_toml_str(rel_res)}\n`);
+        rb.push(`abs-path = ${decl_toml_str(abs_res)}\n`);
+        rb.push(`symbol = ${decl_toml_str(sym)}\n\n`);
+        res_blocks.push(rb.join(""))
+      }
+    }
+  };
+
+  sb.concat(extern_blocks).concat(c_blocks).concat(res_blocks).join("")
+}
+
+// Computes a deterministic content-hashed fingerprint input for a package using
+// `[build]` when compiled via the legacy/hybrid `.sklib` path (e.g. when
+// another dependency still uses `build.sk`). Tracks manifest, workspace and
+// package profiles, target extra-sources, preambles, C/C++ sources & headers
+// (including sibling headers in source dirs and inherited dependency
+// `export-include` dirs), resources, extern inputs, SDK env vars, pkg-config
+// outputs, profile/PIC flags, and git HEAD (when `git-commit-hash = true`).
+private fun decl_build_fingerprint(
+  pkg: Package,
+  target_triple: String,
+  ws_root: String,
+  inherited_inc: Array<String>,
+  profile: String,
+  pic: Bool,
+  include_always_nonce: Bool = true,
+): (Array<(String, Int)>, ?String) {
+  spec = pkg.manifest.build;
+  if (!spec.present) return (Array[], None());
+  root = pkg.root();
+  profiles = decl_load_pkg_profiles(pkg, ws_root);
+  watched = mutable Vector<String>[];
+  seen = mutable UnorderedSet<String>[];
+  add_path = (p: String) -> {
+    norm = Path.normalize(p);
+    if (seen.maybeInsert(norm)) watched.push(norm)
+  };
+  add_dir_files = (dir: String) -> {
+    if (FileSystem.exists(dir)) {
+      walked = mutable Vector<String>[];
+      decl_walk_pruned(dir, walked);
+      for (nf in walked) add_path(nf)
+    }
+  };
+
+  add_path(pkg.manifest_path);
+  ws_profile = decl_resolve(ws_root, "profiles.toml");
+  if (FileSystem.exists(ws_profile)) add_path(ws_profile);
+  pkg_profile = decl_resolve(root, "profiles.toml");
+  if (FileSystem.exists(pkg_profile)) add_path(pkg_profile);
+  for (p in spec.profiles) add_path(decl_resolve(root, p));
+
+  for (to in spec.targets) {
+    if (!target_matches(to.predicate, target_triple)) continue;
+    for (es in decl_expand_globs(root, to.extra_sources, Array[])) add_path(es);
+    for (pre in to.preambles) add_path(decl_resolve(root, pre))
+  };
+
+  extra_meta = mutable Vector<String>[
+    `profile:${profile}`,
+    `pic:${if (pic) "1" else "0"}`,
+    `target:${target_triple}`,
+  ];
+  for (ext in spec.extern_steps) {
+    if (!target_matches(ext.target, target_triple)) continue;
+    cwd = decl_resolve(root, ext.cwd);
+    for (inp in decl_expand_globs(cwd, ext.inputs, Array[])) add_path(inp);
+    for (ev in ext.env_inputs.sorted()) {
+      extra_meta.push(
+        `ext-env:${ev}=${Environ.varOpt(ev)
+          .map(v -> "set:" + v)
+          .default("unset")}`,
+      )
+    };
+    if (ext.always_run && include_always_nonce) {
+      extra_meta.push(`ext-always:${Time.time_ns()}`)
+    }
+  };
+
+  for (dir in inherited_inc) add_dir_files(dir);
+
+  src_dirs_watched = mutable UnorderedSet<String>[];
+  for (cu in spec.c_units) {
+    if (!target_matches(cu.target, target_triple)) continue;
+    for (src in decl_expand_globs(root, cu.sources, cu.exclude)) {
+      add_path(src);
+      sdir = Path.dirname(src);
+      if (src_dirs_watched.maybeInsert(sdir)) {
+        // Recursively watch headers under the `.c` file's directory, pruning
+        // `.git` and `target` before descending so nested includes like
+        // `#include "internal/cfg.h"` invalidate hybrid `.sklib` builds without
+        // walking build artifacts (P3-3, P4-2).
+        if (FileSystem.exists(sdir) && FileSystem.isDirectory(sdir)) {
+          walked = mutable Vector<String>[];
+          decl_walk_pruned(sdir, walked);
+          for (nf in walked) {
+            if (
+              nf.endsWith(".h") ||
+              nf.endsWith(".hpp") ||
+              nf.endsWith(".hh") ||
+              nf.endsWith(".hxx") ||
+              nf.endsWith(".inc")
+            ) {
+              add_path(nf)
+            }
+          }
+        }
+      }
+    };
+    for (inc in cu.include.concat(cu.export_include)) {
+      add_dir_files(decl_resolve(root, inc))
+    };
+    for (sdk_name in cu.sdks) {
+      profiles.sdks.maybeGet(sdk_name).each(sdk -> {
+        sdk_root = decl_sdk_root(sdk);
+        extra_meta.push(`sdk:${sdk_name}=${sdk_root}`);
+        sdk.include_sub.each(sub -> add_dir_files(decl_resolve(sdk_root, sub)))
+      })
+    };
+    if (!cu.pkg_config.isEmpty()) {
+      (pc_c, pc_l) = decl_pkg_config(cu.pkg_config, target_triple);
+      extra_meta.push(
+        `pkg-config:${cu.pkg_config.join(",")}=${pc_c.join(" ")}|${pc_l.join(
+          " ",
+        )}`,
+      )
+    }
+  };
+  for (res in spec.resources) {
+    if (!target_matches(res.target, target_triple)) continue;
+    for (f in decl_expand_globs(root, res.files, Array[])) add_path(f)
+  };
+  watched.sort();
+
+  // Compute exact content digest across all watched files + metadata so
+  // same-second, same-size edits invalidate the `.sklib` fingerprint reliably.
+  digest_acc = XXH3.hash128String("decl-hybrid-fp");
+  mtimes = mutable Vector<(String, Int)>[];
+  for (p in watched) {
+    mt = if (FileSystem.exists(p)) {
+      FileSystem.getLastModificationTime(p)
+    } else {
+      -1
+    };
+    mtimes.push((p, mt));
+    !digest_acc = XXH3.combine128(
+      digest_acc,
+      XXH3.hash128String(`${p}=${decl_hash_file(p)}`),
+    )
+  };
+  for (m in extra_meta) {
+    !digest_acc = XXH3.combine128(digest_acc, XXH3.hash128String(m))
+  };
+  if (spec.env.git_commit_hash) {
+    git_head = System.subprocess(
+      Array["git", "-C", root, "rev-parse", "HEAD"],
+    ) match {
+    | Success(p) if (p.success()) -> p.stdout.trim()
+    | _ -> "unknown"
+    };
+    !digest_acc = XXH3.combine128(
+      digest_acc,
+      XXH3.hash128String(`git:${git_head}`),
+    )
+  };
+  (mtimes.toArray(), Some("xxh3:" + digest_acc.toStringHex()))
+}
+
+private fun decl_emit_resource_ir(
+  sym: String,
+  abs_path: String,
+  target_triple: String,
+): String {
+  f = IO.File::open(abs_path, IO.OpenOptions{read => true});
+  buf = mutable Vector<UInt8>[];
+  res = f.read_to_end(buf);
+  f.close();
+  _ = res.fromSuccess();
+  bytes = buf.toArray();
+  n = bytes.size();
+  chars = mutable Vector<Char>[];
+  for (b in bytes) {
+    v = b.toInt();
+    if (v >= 32 && v <= 126 && v != 34 && v != 92) {
+      chars.push(Char::fromCode(v))
+    } else {
+      chars.push('\\');
+      chars.push(decl_hex_upper(v.shr(4)));
+      chars.push(decl_hex_upper(v.and(15)))
+    }
+  };
+  escaped = String::fromChars(chars.toArray());
+  `target triple = "${target_triple}"\n\n` +
+    `@${sym} = constant [${n} x i8] c"${escaped}", align 1\n` +
+    `@${sym}_len = constant i32 ${n}, align 4\n`
+}
+
+// Compatibility bridge for hybrid graphs where another dependency (e.g. `std`
+// before libbacktrace migration) still uses `build.sk` and forces the `.sklib`
+// path: evaluates a package's `[build]` section into a `BuildScriptOutput`.
+private fun evaluate_decl_build_for_sklib(
+  pkg: Package,
+  target_triple: String,
+  host_triple: String,
+  ws_root: String,
+  inherited_inc: Array<String>,
+  profile: String,
+  out_dir: String,
+){
+  pic: Bool = false,
+}: BuildScriptOutput {
+  spec = pkg.manifest.build;
+  root = pkg.root();
+  norm_root = Path.normalize(root);
+  prefix = if (norm_root.endsWith("/")) norm_root else norm_root + "/";
+  is_release = (profile == "release");
+  opt_level = if (is_release) 2 else 0;
+  profiles = decl_load_pkg_profiles(pkg, ws_root);
+
+  libraries = mutable Vector<String>[];
+  link_args = mutable Vector<String>[];
+  preambles = mutable Vector<String>[];
+  extra_sources = mutable Vector<String>[];
+  env = mutable Vector<(String, String)>[];
+  rerun = mutable Vector<String>[];
+  wasm_ver_sym: ?String = None();
+
+  for (to in spec.targets) {
+    if (!target_matches(to.predicate, target_triple)) continue;
+    for (es in decl_expand_globs(root, to.extra_sources, Array[])) {
+      extra_sources.push(es);
+      rerun.push(es)
+    };
+    for (pre in to.preambles) {
+      abs_p = decl_resolve(root, pre);
+      preambles.push(abs_p);
+      rerun.push(abs_p)
+    };
+    for (lg in to.link_groups) {
+      profiles.link_groups.maybeGet(lg) match {
+      | Some(flags) -> link_args.extend(flags)
+      | None() -> invariant_violation(`Unknown link group '${lg}'`)
+      }
+    };
+    to.wasm_version_symbol.each(s -> !wasm_ver_sym = Some(s))
+  };
+
+  for (k => v in spec.env.vars) env.push((k, v));
+  if (spec.env.git_commit_hash) {
+    git_hash = System.subprocess(
+      Array["git", "-C", root, "rev-parse", "--short", "HEAD"],
+    ) match {
+    | Success(p) if (p.success()) -> p.stdout.trim()
+    | _ -> "unknown"
+    };
+    env.push(("GIT_COMMIT_HASH", git_hash))
+  };
+
+  // Run active [[build.extern]] steps first (before C units that may depend on them).
+  ext_gen_inc_dirs = mutable Vector<String>[];
+  for (ext in spec.extern_steps) {
+    if (!target_matches(ext.target, target_triple)) continue;
+    cwd = decl_resolve(root, ext.cwd);
+    if (ext.command.isEmpty()) {
+      invariant_violation(
+        `Package '${pkg.name()}': extern step '${ext.name}' has empty command`,
+      )
+    };
+    stderr_buf = mutable Vector<String>[];
+    p = System.popen{
+      args => ext.command,
+      cwd => Some(cwd),
+      stderr => s -> stderr_buf.push(s),
+    } match {
+    | Success(proc) -> proc
+    | Failure(err) ->
+      invariant_violation(
+        `Failed to spawn extern step '${ext.name}': ${err.getMessage()}`,
+      )
+    };
+    if (!p.success()) {
+      invariant_violation(
+        `Extern step '${ext.name}' failed:\n${stderr_buf.join("")}`,
+      )
+    };
+    for (lp in ext.link_libs) {
+      if (lp.startsWith("-")) {
+        link_args.push(lp)
+      } else {
+        libraries.push(decl_resolve(cwd, lp))
+      }
+    };
+    link_args.extend(ext.link_args);
+    for (gh in ext.generated_headers) {
+      gh_dir = Path.dirname(decl_resolve(cwd, gh));
+      if (!ext_gen_inc_dirs.contains(gh_dir)) ext_gen_inc_dirs.push(gh_dir)
+    };
+    for (gs in ext.generated_sources) extra_sources.push(decl_resolve(cwd, gs))
+  };
+
+  needs_out =
+    !spec.c_units.isEmpty() ||
+    !spec.resources.isEmpty() ||
+    wasm_ver_sym.isSome();
+  if (needs_out) {
+    _ = System.subprocess(Array["mkdir", "-p", "--", out_dir]).fromSuccess()
+  };
+
+  for (cu in spec.c_units) {
+    if (!target_matches(cu.target, target_triple)) continue;
+    compiler = if (cu.cpp) "clang++" else "clang";
+    flags = mutable Vector<String>[`-O${opt_level}`];
+    if (target_triple.startsWith("wasm32")) {
+      flags.push("--target=wasm32")
+    } else if (target_triple != host_triple) {
+      flags.push(`--target=${target_triple}`)
+    };
+    if (pic && !target_triple.startsWith("wasm")) flags.push("-fPIC");
+    defines = mutable Vector<String>[];
+    if (is_release) defines.push("SKIP_RELEASE");
+    for (fg_name in cu.flags) {
+      profiles.flag_groups.maybeGet(fg_name) match {
+      | Some(fg) ->
+        flags.extend(fg.flags);
+        defines.extend(fg.defines)
+      | None() -> invariant_violation(`Unknown flag group '${fg_name}'`)
+      }
+    };
+    defines.extend(cu.defines);
+
+    inc_dirs = mutable Vector<String>[];
+    inc_seen = mutable UnorderedSet<String>[];
+    for (d in cu.include) {
+      abs_d = decl_resolve(root, d);
+      if (inc_seen.maybeInsert(abs_d)) inc_dirs.push(abs_d)
+    };
+    for (d in inherited_inc) {
+      if (inc_seen.maybeInsert(d)) inc_dirs.push(d)
+    };
+    for (d in ext_gen_inc_dirs) {
+      if (inc_seen.maybeInsert(d)) inc_dirs.push(d)
+    };
+    for (sdk_name in cu.sdks) {
+      profiles.sdks.maybeGet(sdk_name) match {
+      | Some(sdk) ->
+        sdk_root = decl_sdk_root(sdk);
+        sdk.include_sub.each(sub -> {
+          d = decl_resolve(sdk_root, sub);
+          if (inc_seen.maybeInsert(d)) inc_dirs.push(d)
+        });
+        sdk.lib_sub.each(sub -> {
+          ld = decl_resolve(sdk_root, sub);
+          link_args.push(`-L${ld}`);
+          if (sdk.rpath) link_args.push(`-Wl,-rpath,${ld}`)
+        });
+        for (lib in sdk.libs) link_args.push(`-l${lib}`)
+      | None() -> invariant_violation(`Unknown SDK '${sdk_name}'`)
+      }
+    };
+    (pkg_cflags, pkg_libs) = decl_pkg_config(cu.pkg_config, target_triple);
+    flags.extend(pkg_cflags);
+    link_args.extend(pkg_libs);
+
+    c_srcs = decl_expand_globs(root, cu.sources, cu.exclude);
+    objs = mutable Vector<String>[];
+    for (src in c_srcs) {
+      rerun.push(src);
+      rel_src = if (src.startsWith(prefix)) src.stripPrefix(prefix) else src;
+      obj = Path.join(
+        out_dir,
+        `${cu.name}_${decl_symbol_name(rel_src)}_${decl_short_hash(
+          `${cu.name}\0${src}`,
+        )}.o`,
+      );
+      argv = mutable Vector<String>[compiler];
+      argv.extend(flags);
+      for (d in defines) argv.push(`-D${d}`);
+      for (inc in inc_dirs) argv.push(`-I${inc}`);
+      argv.push("-c");
+      argv.push(src);
+      argv.push("-o");
+      argv.push(obj);
+      p = System.subprocess(argv.toArray()).fromSuccess();
+      if (!p.success()) {
+        invariant_violation(`Failed to compile '${src}':\n${p.stderr}`)
+      };
+      objs.push(obj)
+    };
+    if (!objs.isEmpty()) {
+      archive = Path.join(out_dir, `lib${cu.name}.a`);
+      // Remove any pre-existing archive so deleted/renamed .c files never leave
+      // stale object members behind inside `llvm-ar crs`.
+      if (FileSystem.exists(archive)) {
+        _ = System.subprocess(Array["rm", "-f", "--", archive])
+      };
+      ar_args = mutable Vector<String>["llvm-ar"];
+      if (target_triple.contains("apple")) ar_args.push("--format=gnu");
+      ar_args.push("crs");
+      ar_args.push(archive);
+      ar_args.extend(objs);
+      p = System.subprocess(ar_args.toArray()).fromSuccess();
+      if (!p.success()) {
+        invariant_violation(`llvm-ar failed for '${archive}':\n${p.stderr}`)
+      };
+      libraries.push(archive)
+    }
+  };
+
+  // Compile active [[build.resource]] files via LLVM IR into `.o` objects and
+  // archive them into a `.a` library (`skc` accepts `.a` archives, not raw `.o`
+  // files, in `skc-link-lib`).
+  extra_objs = mutable Vector<String>[];
+  seen_res_syms = mutable UnorderedSet<String>[];
+  for (res in spec.resources) {
+    if (!target_matches(res.target, target_triple)) continue;
+    for (abs_res in decl_expand_globs(root, res.files, Array[])) {
+      rel_res = if (abs_res.startsWith(prefix)) {
+        abs_res.stripPrefix(prefix)
+      } else {
+        Path.basename(abs_res)
+      };
+      sym = decl_symbol_name(rel_res);
+      if (
+        !seen_res_syms.maybeInsert(sym) ||
+        !seen_res_syms.maybeInsert(`${sym}_len`)
+      ) {
+        invariant_violation(
+          `Package '${pkg.name()}': resource '${rel_res}' produces duplicate symbol '${sym}'`,
+        )
+      };
+      base = `res_${sym}_${decl_short_hash(`${pkg.name()}\0${rel_res}`)}`;
+      ll_path = Path.join(out_dir, `${base}.ll`);
+      obj_path = Path.join(out_dir, `${base}.o`);
+      FileSystem.writeTextFile(
+        ll_path,
+        decl_emit_resource_ir(sym, abs_res, target_triple),
+      );
+      clang_args = mutable Vector<String>[
+        "clang",
+        `--target=${target_triple}`,
+        "-Wno-override-module",
+      ];
+      if (pic && !target_triple.startsWith("wasm")) clang_args.push("-fPIC");
+      clang_args.push("-c");
+      clang_args.push(ll_path);
+      clang_args.push("-o");
+      clang_args.push(obj_path);
+      p = System.subprocess(clang_args.toArray()).fromSuccess();
+      if (!p.success()) {
+        invariant_violation(
+          `Failed to compile resource '${abs_res}':\n${p.stderr}`,
+        )
+      };
+      extra_objs.push(obj_path);
+      rerun.push(abs_res)
+    }
+  };
+
+  // Emit deterministic wasm-version-symbol object if requested (excluding
+  // always-run time nonces from the seed so builds stay reproducible, P2-11).
+  wasm_ver_sym.each(sym -> {
+    (_, fp_digest_opt) = decl_build_fingerprint(
+      pkg,
+      target_triple,
+      ws_root,
+      inherited_inc,
+      profile,
+      pic,
+      false,
+    );
+    seed = fp_digest_opt.default(pkg.version().toString());
+    raw = XXH3.hash128String(seed).lo().toInt().and(0x7FFFFFFF);
+    ver = if (raw == 0) 1 else raw;
+    ir =
+      `target triple = "${target_triple}"\n\n` +
+      `define i32 @${sym}() nounwind readnone {\n` +
+      `  ret i32 ${ver}\n` +
+      `}\n`;
+    ll_path = Path.join(out_dir, `ver_${sym}.ll`);
+    obj_path = Path.join(out_dir, `ver_${sym}.o`);
+    FileSystem.writeTextFile(ll_path, ir);
+    p = System.subprocess(
+      Array[
+        "clang",
+        `--target=${target_triple}`,
+        "-Wno-override-module",
+        "-c",
+        ll_path,
+        "-o",
+        obj_path,
+      ],
+    ).fromSuccess();
+    if (!p.success()) {
+      invariant_violation(
+        `Failed to compile wasm-version-symbol '${sym}':\n${p.stderr}`,
+      )
+    };
+    extra_objs.push(obj_path)
+  });
+
+  if (!extra_objs.isEmpty()) {
+    res_archive = Path.join(out_dir, `libdecl_${pkg.name()}_res.a`);
+    if (FileSystem.exists(res_archive)) {
+      _ = System.subprocess(Array["rm", "-f", "--", res_archive])
+    };
+    ar_args = mutable Vector<String>["llvm-ar"];
+    if (target_triple.contains("apple")) ar_args.push("--format=gnu");
+    ar_args.push("crs");
+    ar_args.push(res_archive);
+    ar_args.extend(extra_objs);
+    p = System.subprocess(ar_args.toArray()).fromSuccess();
+    if (!p.success()) {
+      invariant_violation(`llvm-ar failed for '${res_archive}':\n${p.stderr}`)
+    };
+    libraries.push(res_archive)
+  };
+
+  BuildScriptOutput{
+    libraries => libraries.toArray(),
+    link_args => link_args.toArray(),
+    preambles => preambles.toArray(),
+    extra_sources => extra_sources.toArray(),
+    env => env.toArray(),
+    rerun_if_changed => rerun.toArray(),
+  }
+}
+
+module end;
