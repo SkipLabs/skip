@@ -228,6 +228,12 @@ BUILDKITE_SIDECARS = {
         "config_mount_path": "/etc/docker",
         "config_args": ["--config-file=/etc/docker/daemon.json"],
         "workspace_volume_env": "BUILDKITE_SIDECAR_WORKSPACE_VOLUME",
+        "workspace_env": [
+            {
+                "name": "POD_NAME",
+                "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
+            },
+        ],
         "workspace_mounts": [
             {
                 "mountPath": "/tmp",

@@ -521,6 +521,30 @@ def test_buildkite_render_all_features() -> None:
             assert "--config-file=/etc/docker/daemon.json" in dk_sc["args"]
             mount_names = [m["name"] for m in dk_sc["volumeMounts"]]
             assert mount_names == ["workspace", "workspace", "dockerd-cfg"]
+            assert dk_sc["env"] == [
+                {
+                    "name": "POD_NAME",
+                    "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
+                }
+            ]
+        # Without BUILDKITE_SIDECAR_WORKSPACE_VOLUME, no workspace mounts or POD_NAME env
+        saved_ws = os.environ.pop("BUILDKITE_SIDECAR_WORKSPACE_VOLUME", None)
+        try:
+            no_ws_step = render._bk_job_step(
+                "check-examples",
+                spec["JOBS"]["check-examples"],
+                spec,
+                False,
+                "mirror.example/hub",
+            )
+            no_ws_sc = no_ws_step["plugins"][0]["kubernetes"]["sidecars"][0]
+            assert [m["name"] for m in no_ws_sc["volumeMounts"]] == [
+                "dockerd-cfg"
+            ]
+            assert "env" not in no_ws_sc
+        finally:
+            if saved_ws is not None:
+                os.environ["BUILDKITE_SIDECAR_WORKSPACE_VOLUME"] = saved_ws
         # docker-publish runs on K8s/arm64 queues with rootless buildkitd sidecar
         assert by_key["docker-publish-amd64"]["agents"] == {
             "queue": "k8s-q",
