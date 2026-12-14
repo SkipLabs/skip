@@ -70,6 +70,18 @@ fun testCliResponseFileParsingAndExpansion(): void {
   };
   T.expectTrue(unclosedFailed);
 
+  // Response-file argument quoting (including leading `@` such as `@rpath/...`).
+  T.expectEq("\"\"", Filin.quoteResponseArg(""));
+  T.expectEq("-lc", Filin.quoteResponseArg("-lc"));
+  T.expectEq(
+    "\"path with spaces/a.o\"",
+    Filin.quoteResponseArg("path with spaces/a.o"),
+  );
+  T.expectEq(
+    "\"@rpath/libfoo.dylib\"",
+    Filin.quoteResponseArg("@rpath/libfoo.dylib"),
+  );
+
   // Hex & suffixed linker integer parsing.
   T.expectEq(65536, Filin.parseLinkerInt("65536", "--stack-size"));
   T.expectEq(1048576, Filin.parseLinkerInt("0x100000", "--stack-size"));
@@ -720,6 +732,49 @@ fun testCliEndToEndPersistentCacheStaleCleanupAndFallback(): void {
   );
   T.expectTrue(wsErr.contains("delegating to"));
   T.expectEq("77", runCmd(Array[weakSoOut]));
+
+  // 8. Fallback linker strips `--filin-verbose` when `filin` itself receives
+  //    `@fallback.rsp` in its `argv` (via `-Wl,@...`, bypassing clang's driver
+  //    response-file expansion), rewrites a private temporary `@rsp` file, and
+  //    cleans it up before exiting.
+  rspTmpDir = `${tmpDir}/rsp_tmp`;
+  _ = runCmd(Array["mkdir", "-p", rspTmpDir]);
+  rspFallbackPath = `${tmpDir}/fallback.rsp`;
+  FileSystem.writeTextFile(
+    rspFallbackPath,
+    `--export-dynamic\n--filin-verbose\n${tmpDir}/main.o\n${tmpDir}/calc.o\n`,
+  );
+  rspFallbackOut = `${tmpDir}/rsp_fallback_app`;
+  (_, rfErr) = runCmdCapture(
+    Array[
+      "env",
+      `TMPDIR=${rspTmpDir}`,
+      "clang++",
+      `-fuse-ld=${filinBin}`,
+      "-o",
+      rspFallbackOut,
+      `-Wl,@${rspFallbackPath}`,
+    ],
+  );
+  T.expectTrue(rfErr.contains("delegating to"));
+  T.expectEq("40", runCmd(Array[rspFallbackOut]));
+  T.expectEq("", runCmd(Array["ls", "-A", rspTmpDir]));
+
+  // 8b. Empty `TMPDIR=""` falls back cleanly to `/tmp` without failing.
+  rspEmptyTmpOut = `${tmpDir}/rsp_empty_tmp_app`;
+  (_, rfEmptyErr) = runCmdCapture(
+    Array[
+      "env",
+      "TMPDIR=",
+      "clang++",
+      `-fuse-ld=${filinBin}`,
+      "-o",
+      rspEmptyTmpOut,
+      `-Wl,@${rspFallbackPath}`,
+    ],
+  );
+  T.expectTrue(rfEmptyErr.contains("delegating to"));
+  T.expectEq("40", runCmd(Array[rspEmptyTmpOut]));
 
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
