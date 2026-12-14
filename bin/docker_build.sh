@@ -33,6 +33,7 @@
 #   skiplang             Dockerfile --target skiplang
 #   skiplang-bin-builder skiplang/Dockerfile
 #   skip                 Dockerfile (full)
+#   ci-image             sql/Dockerfile --target base (tagged skiplabs/ci)
 #   skdb-base            sql/Dockerfile --target base
 #   skdb                 sql/Dockerfile
 #   server-core          sql/server/core/Dockerfile (local only)
@@ -104,7 +105,7 @@ if ($PUSH || $PUSH_ONLY) && [[ ${#IMAGES[@]} -eq 0 ]]; then
 fi
 
 # Validate image names
-KNOWN_IMAGES=(skiplang skiplang-bin-builder skip skdb-base skdb server-core skdb-dev-server skipruntime)
+KNOWN_IMAGES=(skiplang skiplang-bin-builder skip ci-image skdb-base skdb server-core skdb-dev-server skipruntime)
 for img in ${IMAGES[@]+"${IMAGES[@]}"}; do
     name="${img%%:*}"
     found=false
