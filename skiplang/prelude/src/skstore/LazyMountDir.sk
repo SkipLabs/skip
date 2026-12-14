@@ -1,0 +1,538 @@
+/*****************************************************************************/
+/* LazyMountDir: zero-copy cross-Context mounting of a producer TLazyDir
+ * (Model A — `LazyOverlayMount`: frozen base snapshot + local TLazyDir overlay).
+ *
+ * Allows N parallel consumer Contexts (e.g. `ContextDir.updateKeysParallel`
+ * worker threads) to share a producer's frozen `TLazyDir.data` map with zero
+ * locking and zero value copying:
+ * - Cache hits on `baseSnapshot` return the producer's frozen `Array<File>`
+ *   directly and record a lightweight read on `baseHitTagDir` (no dir writes
+ *   during `get`).
+ * - Cache misses optionally run `localCompute` inside the consumer `Context`,
+ *   storing results in the consumer's local `TLazyDir` with full intra-context
+ *   dependency tracking and `LCycle` detection (or return empty in peek-only
+ *   mode when `localCompute` is `None()`).
+ * - `sync(targetCtx, sourceCtx)` diffs only keys observed by this consumer
+ *   (`O(|observedKeys|)`) against the producer's new snapshot, immediately
+ *   evicting invalidated/changed keys and notifying downstream readers in
+ *   `targetCtx`.
+ * - `mergePureOverlay(producerCtx, consumerCtx)` optionally merges back
+ *   dependency-free (`reads.isEmpty()`) pure entries computed by workers into
+ *   the producer's `TLazyDir`.
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+class LazyMountInfo(
+  mountName: DirName,
+  sourceDirName: DirName,
+  sourceLineage: Int,
+  syncedTick: Tick,
+  detached: Bool = false,
+  sourceDataVersion: Int = -1,
+  syncedDirty: Bool = false,
+  sourceDataRev: Int = -1,
+)
+
+// `sourceRev` comes FIRST so `native_eq` in `EagerDir.writeEntry` short-circuits
+// in O(1) without traversing `data` or `digests` (LM-6).
+private class LazyMountBaseFile(
+  sourceRev: Int,
+  data: SortedMap<Key, LazyResult<File>>,
+  digests: SortedMap<Key, String>,
+) extends File
+
+class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
+  private static fun baseDirNameFor(mountName: DirName): DirName {
+    mountName.sub("lazy-mount-base")
+  }
+
+  private static fun baseHitTagDirFor(mountName: DirName): DirName {
+    mountName.sub("lazy-mount-hit")
+  }
+
+  private static fun requireWritableOutsideUpdate(
+    ctx: readonly Context,
+    dirName: DirName,
+  ): void {
+    ctx.requireWritable();
+    if (ctx.currentArrow().isSome()) {
+      throw InputDirCannotBeWrittenDuringUpdate(dirName)
+    }
+  }
+
+  private static fun resolveProducerSnapshot(
+    sourceCtx: readonly Context,
+    sourceDir: DirName,
+  ): (Int, SortedMap<Key, LazyResult<File>>, SortedMap<Key, String>) {
+    sourceCtx.unsafeMaybeGetLazyDir(sourceDir) match {
+    | None() -> (0, SortedMap[], SortedMap[])
+    | Some(ld) ->
+      td = ld.typed();
+      (td.getDataRev(), td.getRawData(), td.getRawDigests())
+    }
+  }
+
+  private static fun readBase(
+    ctx: readonly Context,
+    baseDirName: DirName,
+  ): LazyMountBaseFile {
+    ctx.unsafeMaybeGetEagerDir(baseDirName) match {
+    | None() -> LazyMountBaseFile(0, SortedMap[], SortedMap[])
+    | Some(dir) ->
+      arr = dir.getArrayRaw(UnitID::singleton);
+      if (arr.isEmpty()) {
+        LazyMountBaseFile(0, SortedMap[], SortedMap[])
+      } else {
+        LazyMountBaseFile::type(arr[0])
+      }
+    }
+  }
+
+  private static fun writeBase(
+    ctx: mutable Context,
+    baseDirName: DirName,
+    baseFile: LazyMountBaseFile,
+  ): void {
+    dir = ctx.unsafeGetEagerDir(baseDirName);
+    src = Path::unit(baseDirName);
+    !dir = dir.writeEntry(ctx, src, src, UnitID::singleton, Array[baseFile]);
+    ctx.setDir(dir)
+  }
+
+  private static fun isBaseHitReads(
+    reads: Array<Path>,
+    baseHitTagDir: DirName,
+  ): Bool {
+    reads.any(p -> p.dirName == baseHitTagDir)
+  }
+
+  // Mount a producer's `TLazyDir` (e.g. `sourceHandle.dirName`) into
+  // `targetCtx` at `mountName` as a zero-copy snapshot with an optional
+  // `localCompute` fallback on cache miss.
+  static fun mount(
+    targetCtx: mutable Context,
+    mountName: DirName,
+    sourceCtx: readonly Context,
+    sourceDir: DirName,
+    keyType: Key ~> K,
+    fileType: File ~> V,
+    localCompute: ?LazyCompute<K, V> = None(),
+    collect: Bool = true,
+  ): LazyMountHandle<K, V> {
+    static::requireWritableOutsideUpdate(targetCtx, mountName);
+    invariant(
+      targetCtx.maybeGetLazyMount(mountName).isNone(),
+      `LazyMountDir ${mountName} already exists`,
+    );
+    invariant(
+      targetCtx.maybeGetMount(mountName).isNone(),
+      `MountDir ${mountName} already exists`,
+    );
+    invariant(
+      targetCtx.unsafeMaybeGetDir(mountName).isNone(),
+      `Directory ${mountName} already exists`,
+    );
+    baseDirName = static::baseDirNameFor(mountName);
+    baseHitTagDir = static::baseHitTagDirFor(mountName);
+    invariant(
+      targetCtx.unsafeMaybeGetDir(baseDirName).isNone(),
+      `Directory ${baseDirName} already exists`,
+    );
+
+    (baseRev, baseData, baseDigests) = static::resolveProducerSnapshot(
+      sourceCtx,
+      sourceDir,
+    );
+    baseDir = TEagerDir::create{
+      timeStack => TimeStack::createInput(targetCtx.timeStamp()),
+      created => targetCtx.getTick(),
+      input => false,
+      dirName => baseDirName,
+      creator => None(),
+    };
+    targetCtx.setDir(baseDir);
+    static::writeBase(
+      targetCtx,
+      baseDirName,
+      LazyMountBaseFile(baseRev, baseData, baseDigests),
+    );
+
+    // The mount directory itself is a native `TLazyDir`:
+    // - hits in `baseSnapshot` return the producer's frozen `Array<File>`
+    //   directly (zero value copy) and tag the read with `baseHitTagDir`;
+    // - misses delegate to `localCompute` inside `targetCtx` (full native
+    //   dependency tracking and `LCycle` detection) or return `Array[]` in
+    //   peek-only mode (note: in peek-only mode, producer cache evictions or
+    //   transient purges are observable as empty results until re-materialized
+    //   in the producer, LM-6).
+    _ = TLazyDir::create(
+      targetCtx,
+      mountName,
+      (ctx, dirName, rawKey) ~> {
+        base = static::readBase(ctx, baseDirName);
+        base.data.maybeGet(rawKey) match {
+        | Some(LDefined(arr, _)) ->
+          ctx.addRead(Path::create(baseHitTagDir, rawKey));
+          Some(arr)
+        | _ ->
+          localCompute match {
+          | Some(lc) ->
+            lc.compute(ctx, dirName, keyType(rawKey)).map(arr ->
+              arr.map(v -> (v : File))
+            )
+          | None() ->
+            ctx.addRead(Path::create(baseHitTagDir, rawKey));
+            Some(Array[])
+          }
+        }
+      },
+      collect,
+      false,
+      DSPersisted(),
+    );
+
+    targetCtx.setLazyMount(
+      LazyMountInfo(
+        mountName,
+        sourceDir,
+        sourceCtx.getLineage(),
+        sourceCtx.getTick(),
+        false,
+        sourceCtx.getDataVersion(),
+        sourceCtx.hasPendingUpdates(),
+        baseRev,
+      ),
+    );
+    LazyMountHandle(keyType, fileType, mountName)
+  }
+
+  // Convenience overload accepting a producer `LHandle<K, V>` and optional
+  // lambda fallback `(mutable Context, DirName, K) ~> Array<V>` (matching
+  // `LHandle::create`).
+  static fun mountHandle(
+    targetCtx: mutable Context,
+    mountName: DirName,
+    sourceCtx: readonly Context,
+    sourceHandle: LHandle<K, V>,
+    localCompute: ?((mutable Context, DirName, K) ~> Array<V>) = None(),
+    collect: Bool = true,
+  ): LazyMountHandle<K, V> {
+    static::mount(
+      targetCtx,
+      mountName,
+      sourceCtx,
+      sourceHandle.dirName,
+      sourceHandle.keyType,
+      sourceHandle.type,
+      localCompute.map(f -> LambdaLazyCompute((c, d, k) ~> Some(f(c, d, k)))),
+      collect,
+    )
+  }
+
+  private fun applySync(
+    targetCtx: mutable Context,
+    info: LazyMountInfo,
+    newSourceDir: DirName,
+    sourceCtx: readonly Context,
+  ): Bool {
+    baseDirName = static::baseDirNameFor(this.dirName);
+    baseHitTagDir = static::baseHitTagDirFor(this.dirName);
+    oldBase = static::readBase(targetCtx, baseDirName);
+    (newRev, newData, newDigests) = static::resolveProducerSnapshot(
+      sourceCtx,
+      newSourceDir,
+    );
+
+    mountDir = targetCtx.unsafeGetLazyDir(this.dirName).typed();
+    dirtyKeys = mutable Vector<Key>[];
+
+    for (k => curRes in mountDir.getRawData()) {
+      newResOpt = newData.maybeGet(k);
+      curRes match {
+      | LDefined(curArr, reads) ->
+        wasFromBase = static::isBaseHitReads(reads, baseHitTagDir);
+        if (wasFromBase) {
+          changed = newResOpt match {
+          | Some(LDefined(newArr, _)) ->
+            if (!equalFileArrays(curArr, newArr)) {
+              true
+            } else {
+              oldBase.digests.maybeGet(k) != newDigests.maybeGet(k)
+            }
+          | _ ->
+            // Key became LRemoved / LAbsent / evicted (collect=true) / purged
+            // (DSTransient). Invalidate any previously defined base hit
+            // (including empty `LDefined(Array[], _)` so `localCompute` runs
+            // on next read, LM-3) while keeping `miss -> miss` a no-op in
+            // peek-only mode.
+            wasDefinedInOldBase = oldBase.data.maybeGet(k) match {
+            | Some(LDefined _) -> true
+            | _ -> false
+            };
+            wasDefinedInOldBase ||
+              !curArr.isEmpty() ||
+              oldBase.digests.maybeGet(k) != newDigests.maybeGet(k)
+          };
+          if (changed) dirtyKeys.push(k)
+        } else {
+          // Locally computed overlay entry: if producer now has a differing
+          // LDefined entry, invalidate so consumer picks up producer's value.
+          newResOpt match {
+          | Some(LDefined(newArr, _)) if (!equalFileArrays(curArr, newArr)) ->
+            dirtyKeys.push(k)
+          | _ -> void
+          }
+        }
+      | LRemoved(reads) ->
+        if (static::isBaseHitReads(reads, baseHitTagDir)) {
+          dirtyKeys.push(k)
+        }
+      | LAbsent() ->
+        newResOpt match {
+        | Some(LDefined _) -> dirtyKeys.push(k)
+        | _ -> void
+        }
+      | LCycle() -> void
+      }
+    };
+
+    srcLineage = sourceCtx.getLineage();
+    srcTick = sourceCtx.getTick();
+    srcDataVer = sourceCtx.getDataVersion();
+    srcDirty = sourceCtx.hasPendingUpdates();
+
+    // O(1) snapshot change check via monotonic `TLazyDir.dataRev` (LM-1, LM-6).
+    snapshotChanged =
+      info.sourceDirName != newSourceDir ||
+      oldBase.sourceRev != newRev;
+    if (snapshotChanged) {
+      static::writeBase(
+        targetCtx,
+        baseDirName,
+        LazyMountBaseFile(newRev, newData, newDigests),
+      )
+    };
+
+    hasObservedChange = !dirtyKeys.isEmpty();
+    if (hasObservedChange) {
+      mountDir.invalidateMountedKeys(targetCtx, dirtyKeys.toArray())
+    };
+
+    metadataChanged =
+      info.detached ||
+      info.sourceDirName != newSourceDir ||
+      info.sourceLineage != srcLineage;
+
+    if (hasObservedChange || snapshotChanged || metadataChanged) {
+      targetCtx.setLazyMount(
+        LazyMountInfo(
+          this.dirName,
+          newSourceDir,
+          srcLineage,
+          srcTick,
+          false,
+          srcDataVer,
+          srcDirty,
+          newRev,
+        ),
+      )
+    } else {
+      targetCtx.setLazyMountSyncedTick(
+        this.dirName,
+        srcTick,
+        Some(srcLineage),
+        Some(srcDataVer),
+        Some(srcDirty),
+        Some(newRev),
+      )
+    };
+
+    hasObservedChange
+  }
+
+  // Synchronize this lazy mount against a newer snapshot `sourceCtx` of the
+  // producer `Context`.
+  //
+  // Checks only keys previously observed in `targetCtx` (`O(|observedKeys|)`),
+  // immediately evicting changed/invalidated entries and waking downstream
+  // readers. Safe across `mclone()` rollbacks, divergent forks, `syncedDirty`
+  // snapshots, producer lazy evaluations, `mergePureOverlay`, `collect = true`
+  // evictions, and `DSTransient` purges.
+  // Returns `true` iff at least one previously observed key was invalidated.
+  fun sync(targetCtx: mutable Context, sourceCtx: readonly Context): Bool {
+    static::requireWritableOutsideUpdate(targetCtx, this.dirName);
+    info = targetCtx.getLazyMount(this.dirName);
+    srcTick = sourceCtx.getTick();
+    srcLineage = sourceCtx.getLineage();
+    srcDataVer = sourceCtx.getDataVersion();
+    curRev = sourceCtx.unsafeMaybeGetLazyDir(info.sourceDirName) match {
+    | None() -> 0
+    | Some(ld) -> ld.typed().getDataRev()
+    };
+    if (
+      !info.detached &&
+      !info.syncedDirty &&
+      !sourceCtx.hasPendingUpdates() &&
+      info.sourceLineage == srcLineage &&
+      srcTick == info.syncedTick &&
+      info.sourceDataVersion == srcDataVer &&
+      info.sourceDataRev == curRev
+    ) {
+      return false
+    };
+    this.applySync(targetCtx, info, info.sourceDirName, sourceCtx)
+  }
+
+  // Rebind this lazy mount to a different producer `Context` / `TLazyDir`,
+  // diffing only keys previously observed in `targetCtx`.
+  fun rebindSource(
+    targetCtx: mutable Context,
+    newSourceCtx: readonly Context,
+    newSourceDir: DirName,
+  ): Bool {
+    static::requireWritableOutsideUpdate(targetCtx, this.dirName);
+    info = targetCtx.getLazyMount(this.dirName);
+    this.applySync(targetCtx, info, newSourceDir, newSourceCtx)
+  }
+
+  // Untracked peek against the local overlay and base snapshot. Never invokes
+  // `localCompute` and never registers a dependency. Safe from readonly/parallel
+  // contexts.
+  fun unsafePeek(context: readonly Context, key: K): ?Array<V> {
+    rawKey = (key : Key);
+    context.unsafeMaybeGetLazyDir(this.dirName) match {
+    | Some(ld) ->
+      ld.typed().getRawData().maybeGet(rawKey) match {
+      | Some(LDefined(arr, _)) -> return Some(arr.map(this.type))
+      | _ -> void
+      }
+    | None() -> void
+    };
+    base = static::readBase(context, static::baseDirNameFor(this.dirName));
+    base.data.maybeGet(rawKey) match {
+    | Some(LDefined(arr, _)) -> Some(arr.map(this.type))
+    | _ -> None()
+    }
+  }
+
+  // Merge dependency-free (`reads.isEmpty()`) pure entries computed in
+  // `consumerCtx`'s local overlay back into `producerCtx`'s `TLazyDir`.
+  // Precondition: `localCompute` must implement the same pure computation as
+  // the producer `TLazyDir` for dependency-free keys. Only entries with zero
+  // local dependencies are merged, existing `LDefined` entries and `LRemoved`
+  // entries with non-empty producer dependencies are never overwritten (LM-2),
+  // and calls on detached/unmounted mounts or mismatched producer lineages
+  // safely return 0 (LM-4).
+  // Returns the number of entries merged.
+  fun mergePureOverlay(
+    producerCtx: mutable Context,
+    consumerCtx: readonly Context,
+  ): Int {
+    info = consumerCtx.maybeGetLazyMount(this.dirName) match {
+    | None() -> return 0
+    | Some(i) if (i.detached) -> return 0
+    | Some(i) -> i
+    };
+    static::requireWritableOutsideUpdate(producerCtx, info.sourceDirName);
+    if (
+      producerCtx.getLineage() != info.sourceLineage &&
+      !producerCtx.isLinearDescendantOf(info.sourceLineage, info.syncedTick)
+    ) {
+      return 0
+    };
+    producerDir = producerCtx.unsafeMaybeGetLazyDir(info.sourceDirName) match {
+    | None() -> return 0
+    | Some(ld) -> ld.typed()
+    };
+    consumerDir = consumerCtx.unsafeMaybeGetLazyDir(this.dirName) match {
+    | None() -> return 0
+    | Some(ld) -> ld.typed()
+    };
+    pureEntries = mutable Vector<(Key, Array<File>)>[];
+    for (k => res in consumerDir.getRawData()) {
+      res match {
+      | LDefined(arr, reads) if (reads.isEmpty()) -> pureEntries.push((k, arr))
+      | _ -> void
+      }
+    };
+    producerDir.injectPureEntries(producerCtx, pureEntries.toArray())
+  }
+
+  // Detach from the producer by clearing the base snapshot and invalidating
+  // all keys that were served from `baseSnapshot`. Local-overlay entries
+  // computed via `localCompute` stay intact. Returns `true` if the mount was
+  // attached or had any invalidated base hits.
+  fun detach(targetCtx: mutable Context): Bool {
+    static::requireWritableOutsideUpdate(targetCtx, this.dirName);
+    targetCtx.maybeGetLazyMount(this.dirName) match {
+    | None() -> false
+    | Some(info) ->
+      baseDirName = static::baseDirNameFor(this.dirName);
+      baseHitTagDir = static::baseHitTagDirFor(this.dirName);
+      oldBase = static::readBase(targetCtx, baseDirName);
+      if (
+        info.detached &&
+        oldBase.data.isEmpty() &&
+        oldBase.digests.isEmpty()
+      ) {
+        return false
+      };
+      static::writeBase(
+        targetCtx,
+        baseDirName,
+        LazyMountBaseFile(0, SortedMap[], SortedMap[]),
+      );
+      mountDir = targetCtx.unsafeGetLazyDir(this.dirName).typed();
+      baseKeys = mutable Vector<Key>[];
+      for (k => res in mountDir.getRawData()) {
+        res match {
+        | LDefined(_, reads)
+        | LRemoved(
+          reads,
+        ) if (static::isBaseHitReads(reads, baseHitTagDir)) ->
+          baseKeys.push(k)
+        | _ -> void
+        }
+      };
+      if (!baseKeys.isEmpty()) {
+        mountDir.invalidateMountedKeys(targetCtx, baseKeys.toArray())
+      };
+      targetCtx.setLazyMount(
+        LazyMountInfo(this.dirName, info.sourceDirName, 0, Tick(0), true),
+      );
+      true
+    }
+  }
+
+  // Remove this lazy mount, its base snapshot directory, and its registry entry
+  // from `targetCtx`, invalidating all observed keys and `Path::dirTag`.
+  fun unmount(targetCtx: mutable Context): Bool {
+    static::requireWritableOutsideUpdate(targetCtx, this.dirName);
+    targetCtx.maybeGetLazyMount(this.dirName) match {
+    | None() -> false
+    | Some(_) ->
+      targetCtx.unsafeMaybeGetLazyDir(this.dirName).each(ld -> {
+        td = ld.typed();
+        allKeys = td.getRawData().keys().collect(Array);
+        td.invalidateMountedKeys(targetCtx, allKeys);
+        targetCtx.dropDir(this.dirName)
+      });
+      baseDirName = static::baseDirNameFor(this.dirName);
+      if (targetCtx.unsafeMaybeGetDir(baseDirName).isSome()) {
+        targetCtx.removeDir(baseDirName)
+      };
+      if (targetCtx.maybeGetLazyMount(this.dirName).isSome()) {
+        targetCtx.removeLazyMount(this.dirName)
+      };
+      true
+    }
+  }
+
+  fun syncedTick(targetCtx: readonly Context): Tick {
+    targetCtx.getLazyMount(this.dirName).syncedTick
+  }
+}
+
+module end;
