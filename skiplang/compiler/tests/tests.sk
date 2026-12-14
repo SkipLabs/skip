@@ -3070,6 +3070,589 @@ private fun backendModeSelection(): void {
   );
 }
 
+fun reactiveInlineCallerGrowthCapTest(): void {
+  pos = FileRange.builtin;
+  makeBody = (
+    id: ReactiveIR.FunId,
+    instrs: Array<ReactiveIR.Instr>,
+    anns: SSet,
+  ) ->
+    ReactiveIR.Function(
+      id,
+      pos,
+      ReactiveIR.KNormal(),
+      Array[],
+      Array[],
+      false,
+      false,
+      anns,
+      Array[
+        ReactiveIR.Block(
+          ReactiveIR.BlockId(0),
+          "entry",
+          instrs,
+          Array::fill(instrs.size(), pos),
+          ReactiveIR.Return(Array[]),
+          pos,
+          Array::fill(instrs.size(), 0),
+          0,
+        ),
+      ],
+    );
+
+  // Non-trivial 40-instruction callee, trivial 1-real-instruction callee,
+  // and 10-instruction `@always_inline` callee.
+  normalId = ReactiveIR.FunId("normalCallee", Array[]);
+  trivialId = ReactiveIR.FunId("trivialCallee", Array[]);
+  alwaysId = ReactiveIR.FunId("alwaysCallee", Array[]);
+  normalCallee = makeBody(
+    normalId,
+    Array::fillBy(40, i ->
+      ReactiveIR.IntNe(
+        ReactiveIR.ValueId(i + 1),
+        ReactiveIR.ValueId(0),
+        ReactiveIR.ValueId(0),
+      )
+    ),
+    SSet[],
+  );
+  trivialCallee = makeBody(
+    trivialId,
+    Array[
+      ReactiveIR.IntNe(
+        ReactiveIR.ValueId(1),
+        ReactiveIR.ValueId(0),
+        ReactiveIR.ValueId(0),
+      ),
+    ],
+    SSet[],
+  );
+  alwaysCallee = makeBody(
+    alwaysId,
+    Array::fillBy(10, i ->
+      ReactiveIR.IntNe(
+        ReactiveIR.ValueId(i + 1),
+        ReactiveIR.ValueId(0),
+        ReactiveIR.ValueId(0),
+      )
+    ),
+    SSet["@always_inline"],
+  );
+  T.expectEq(ReactiveInline.countRealInstrs(trivialCallee), 1);
+  T.expectEq(ReactiveInline.countRealInstrs(normalCallee), 40);
+
+  // Caller with 700 direct calls to `normalCallee` (40 instrs each -> 28,700
+  // instrs uncapped) followed by 1 call to `trivialCallee` and 1 to `alwaysCallee`.
+  callerInstrs = Array::fillBy(700, _ ->
+    (ReactiveIR.Call(
+      Array[],
+      ReactiveIR.Direct(normalId),
+      Array[],
+      true,
+    ) : ReactiveIR.Instr)
+  ).concat(
+    Array[
+      ReactiveIR.Call(Array[], ReactiveIR.Direct(trivialId), Array[], true),
+      ReactiveIR.Call(Array[], ReactiveIR.Direct(alwaysId), Array[], true),
+    ],
+  );
+  caller = makeBody(
+    ReactiveIR.FunId("bigCaller", Array[]),
+    callerInstrs,
+    SSet[],
+  );
+  budget = ReactiveInline.callerInlineBudget(
+    ReactiveInline.countFunctionInstrs(caller),
+  );
+  T.expectTrue(budget <= ReactiveInline.kCallerMaxInlinedInstrs);
+
+  inlined = ReactiveInline.inlineCalls(caller, id ->
+    if (id == normalId) {
+      Some(normalCallee)
+    } else if (id == trivialId) {
+      Some(trivialCallee)
+    } else if (id == alwaysId) {
+      Some(alwaysCallee)
+    } else {
+      None()
+    }
+  );
+  remNormal = 0;
+  remTrivial = 0;
+  remAlways = 0;
+  for (b in inlined.blocks) {
+    for (i in b.instrs) {
+      i match {
+      | ReactiveIR.Call(_, ReactiveIR.Direct(id), _, _) if (id == normalId) ->
+        !remNormal = remNormal + 1
+      | ReactiveIR.Call(_, ReactiveIR.Direct(id), _, _) if (id == trivialId) ->
+        !remTrivial = remTrivial + 1
+      | ReactiveIR.Call(_, ReactiveIR.Direct(id), _, _) if (id == alwaysId) ->
+        !remAlways = remAlways + 1
+      | _ -> void
+      }
+    }
+  };
+  // Normal inlining stopped at the caller growth cap (some calls remain direct),
+  // total size stayed bounded, while trivial leaf and `@always_inline` callees
+  // were still inlined.
+  T.expectTrue(remNormal > 0 && remNormal < 700);
+  T.expectEq(remTrivial, 0);
+  T.expectEq(remAlways, 0);
+  T.expectTrue(
+    ReactiveInline.countFunctionInstrs(inlined) <=
+      budget +
+        ReactiveInline.countFunctionInstrs(trivialCallee) +
+        ReactiveInline.countFunctionInstrs(alwaysCallee) +
+        16,
+  );
+
+  // Growth-relative limits (P1): a large pre-existing function (> 60k instrs)
+  // must still inline normal callees up to its growth cap, trivial wrappers,
+  // and `@always_inline` callees instead of being starved by an absolute cap.
+  hugePad = Array::fillBy(61000, i ->
+    (ReactiveIR.IntNe(
+      ReactiveIR.ValueId(i + 1),
+      ReactiveIR.ValueId(0),
+      ReactiveIR.ValueId(0),
+    ) : ReactiveIR.Instr)
+  );
+  hugeCaller = makeBody(
+    ReactiveIR.FunId("hugeCaller", Array[]),
+    hugePad.concat(
+      Array[
+        ReactiveIR.Call(Array[], ReactiveIR.Direct(normalId), Array[], true),
+        ReactiveIR.Call(Array[], ReactiveIR.Direct(trivialId), Array[], true),
+        ReactiveIR.Call(Array[], ReactiveIR.Direct(alwaysId), Array[], true),
+      ],
+    ),
+    SSet[],
+  );
+  hugeInlined = ReactiveInline.inlineCalls(hugeCaller, id ->
+    if (id == normalId) {
+      Some(normalCallee)
+    } else if (id == trivialId) {
+      Some(trivialCallee)
+    } else if (id == alwaysId) {
+      Some(alwaysCallee)
+    } else {
+      None()
+    }
+  );
+  hugeRem = 0;
+  for (b in hugeInlined.blocks) {
+    for (i in b.instrs) {
+      i match {
+      | ReactiveIR.Call _ -> !hugeRem = hugeRem + 1
+      | _ -> void
+      }
+    }
+  };
+  T.expectEq(hugeRem, 0)
+}
+
+fun reactiveLinkShardingAndSoloPromotionTest(): void {
+  // Pure helper invariants: tiers, root grouping, solo promotion, DWARF source path.
+  T.expectEq(ReactiveLink.chooseShardCount(500000), 1);
+  T.expectEq(ReactiveLink.chooseShardCount(2500000), 4);
+  T.expectEq(ReactiveLink.chooseShardCount(9000000), 8);
+  T.expectEq(ReactiveLink.chooseShardCount(25000000), 16);
+
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.Mod_run::Closure13::call"),
+    "sk.Mod_run",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.Mod_run::Closure13::Closure0::call"),
+    "sk.Mod_run",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.Mod_gen::Coroutine0::next"),
+    "sk.Mod_gen",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.Array_map<Int>::Closure0::call"),
+    "sk.Array_map<Int>",
+  );
+  // Closures inside generic `<...>` arguments and user identifiers (`ClosureInfo`,
+  // `CoroutineState`) must NOT be truncated (P2).
+  T.expectEq(
+    ReactiveLink.rootDeclName(
+      "sk.Array_map<Int, String, sk.TypeChecker_check::Closure0>",
+    ),
+    "sk.Array_map<Int, String, sk.TypeChecker_check::Closure0>",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName(
+      "sk.Array_map<Int, sk.Foo::Closure0>::Closure2::call",
+    ),
+    "sk.Array_map<Int, sk.Foo::Closure0>",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.IR::ClosureInfo::dump"),
+    "sk.IR::ClosureInfo::dump",
+  );
+  T.expectEq(
+    ReactiveLink.rootDeclName("sk.Runtime::CoroutineState::run"),
+    "sk.Runtime::CoroutineState::run",
+  );
+
+  // Nested closure hashes to the exact same shard as its enclosing root decl.
+  rootU = ReactiveLink.assignFunctionUnit("src/Big.sk", "sk.Mod_run", 8, false);
+  closU = ReactiveLink.assignFunctionUnit(
+    "src/Big.sk",
+    ReactiveLink.rootDeclName("sk.Mod_run::Closure4::call"),
+    8,
+    false,
+  );
+  T.expectEq(rootU, closU);
+  T.expectEq(ReactiveLink.sourceFileOfUnit(rootU), "src/Big.sk");
+
+  soloU = ReactiveLink.assignFunctionUnit("src/Big.sk", "sk.Heavy", 16, true);
+  T.expectTrue(soloU.contains(ReactiveLink.kUnitSoloMarker));
+  T.expectEq(ReactiveLink.sourceFileOfUnit(soloU), "src/Big.sk");
+  T.expectFalse(ReactiveLink.unitFileName(soloU).contains("#"));
+  T.expectFalse(ReactiveLink.unitFileName(rootU).contains("#"));
+
+  // Paths containing `#shard:` / `#solo:` in parent dirs stay intact (P3).
+  trickyPath = "dir#shard:a/sub#solo:b/Big.sk";
+  trickyShard = ReactiveLink.assignFunctionUnit(trickyPath, "sk.Foo", 4, false);
+  trickySolo = ReactiveLink.assignFunctionUnit(trickyPath, "sk.Bar", 4, true);
+  T.expectEq(ReactiveLink.sourceFileOfUnit(trickyShard), trickyPath);
+  T.expectEq(ReactiveLink.sourceFileOfUnit(trickySolo), trickyPath);
+  T.expectEq(ReactiveLink.sourceFileOfUnit(trickyPath), trickyPath);
+
+  // ReactiveLink.graph end-to-end test:
+  // - small file stays 1 unit;
+  // - file with 1 giant solo (> 2 MB) + 50 KB helpers keeps helpers in 1 unit (P4);
+  // - large file (>= 2 MB non-solo) splits into 4 shards + solo units (single >= 500 KB
+  //   AND combined root+closure >= 500 KB), preserves cross-shard reachability and
+  //   `declare hidden`, and size-changing edits inside a tier dirty ONLY that shard.
+  ctx = SKStore.Context::mcreate{};
+  classChunks = ctx.mkdir(
+    ReactiveModel.ClassKey::keyType,
+    ReactiveText.ChunkFile::type,
+    SKStore.DirName::create("/test_link_classes/"),
+    Array[],
+  );
+  makeFnChunkEx = (
+    sym: String,
+    unit: String,
+    padBytes: Int,
+    tag: String,
+    isRoot: Bool,
+    refs: Array<String>,
+    decls: Array<(String, String)>,
+  ) -> {
+    pad = String::fromChars(Array::fill(padBytes, 'x'));
+    callLine = if (refs.isEmpty()) "" else `  call void @"${refs[0]}"()\n`;
+    body = `define hidden void @"${sym}"() {\n; ${tag} ${pad}\n${callLine}  ret void\n}\n`;
+    ReactiveText.Chunk(
+      Array[ReactiveText.PText(body)],
+      Array[],
+      decls,
+      Array[sym],
+      Array[],
+      Array[],
+      Array[],
+      Array[],
+      refs,
+      isRoot,
+      unit,
+      false,
+    )
+  };
+  makeFnChunk = (sym: String, unit: String, padBytes: Int, tag: String) ->
+    makeFnChunkEx(sym, unit, padBytes, tag, true, Array[], Array[]);
+
+  makeInstKey = (name: String) ->
+    ReactiveModel.InstanceKey::create(
+      ReactiveModel.Instance::create(
+        ReactiveGIR.FrontEndLazyGFun{frontEndName => name},
+        Array[],
+      ),
+    );
+  initFns = mutable Vector<
+    (ReactiveModel.InstanceKey, ReactiveText.ChunkFile),
+  >[];
+  initFns.push(
+    (
+      makeInstKey("small_fn"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.small_fn", "src/Small.sk", 100, "v1"),
+      ),
+    ),
+  );
+  // P4 regression: 2.05 MB solo function + 50 KB sibling must NOT split the 50 KB into 4 shards!
+  initFns.push(
+    (
+      makeInstKey("giant_solo"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.giant_solo", "src/SoloPlusSmall.sk", 2050000, "v1"),
+      ),
+    ),
+  );
+  initFns.push(
+    (
+      makeInstKey("tiny_sibling"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.tiny_sibling", "src/SoloPlusSmall.sk", 50000, "v1"),
+      ),
+    ),
+  );
+  // Single solo function >= 500 KB.
+  initFns.push(
+    (
+      makeInstKey("heavy_fn"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.heavy_fn", "src/Large.sk", 520000, "v1"),
+      ),
+    ),
+  );
+  // Combined solo promotion: root (300 KB) + nested closure (250 KB) = 550 KB >= 500 KB!
+  initFns.push(
+    (
+      makeInstKey("combo_fn"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.combo_fn", "src/Large.sk", 300000, "v1"),
+      ),
+    ),
+  );
+  initFns.push(
+    (
+      makeInstKey("combo_fn_clos"),
+      ReactiveText.ChunkFile(
+        makeFnChunk(
+          "sk.combo_fn::Closure0::call",
+          "src/Large.sk",
+          250000,
+          "v1",
+        ),
+      ),
+    ),
+  );
+  // Find a non-root callee `crossSym` that hashes to a DIFFERENT shard than `sk.fn_0`!
+  fn0Shard = ReactiveLink.assignFunctionUnit(
+    "src/Large.sk",
+    "sk.fn_0",
+    4,
+    false,
+  );
+  crossSym = "sk.cross_callee_0";
+  for (c in Range(0, 16)) {
+    cand = `sk.cross_callee_${c}`;
+    if (
+      ReactiveLink.assignFunctionUnit("src/Large.sk", cand, 4, false) !=
+      fn0Shard
+    ) {
+      !crossSym = cand;
+      break void
+    }
+  };
+  crossShard = ReactiveLink.assignFunctionUnit(
+    "src/Large.sk",
+    crossSym,
+    4,
+    false,
+  );
+  T.expectNe(fn0Shard, crossShard);
+
+  // `sk.fn_0` calls non-root `crossSym` across shards (tests `keptClosure` + `declare hidden`).
+  initFns.push(
+    (
+      makeInstKey("fn_0"),
+      ReactiveText.ChunkFile(
+        makeFnChunkEx(
+          "sk.fn_0",
+          "src/Large.sk",
+          110000,
+          "v1",
+          true,
+          Array[crossSym],
+          Array[(crossSym, `declare hidden void @"${crossSym}"()`)],
+        ),
+      ),
+    ),
+  );
+  initFns.push(
+    (
+      makeInstKey("cross_callee"),
+      ReactiveText.ChunkFile(
+        makeFnChunkEx(
+          crossSym,
+          "src/Large.sk",
+          1000,
+          "v1",
+          false,
+          Array[],
+          Array[],
+        ),
+      ),
+    ),
+  );
+  for (i in Range(1, 20)) {
+    nm = `fn_${i}`;
+    initFns.push(
+      (
+        makeInstKey(nm),
+        ReactiveText.ChunkFile(
+          makeFnChunk(`sk.${nm}`, "src/Large.sk", 110000, "v1"),
+        ),
+      ),
+    )
+  };
+  initFns.push(
+    (
+      makeInstKey("fn_0_clos"),
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.fn_0::Closure0::call", "src/Large.sk", 1000, "v1"),
+      ),
+    ),
+  );
+
+  fnChunks = ctx.mkdir(
+    ReactiveModel.InstanceKey::keyType,
+    ReactiveText.ChunkFile::type,
+    SKStore.DirName::create("/test_link_fns/"),
+    initFns.toArray(),
+  );
+  linkOut = ReactiveLink.graph(ctx, classChunks, fnChunks);
+  linkOut.config.writeArray(
+    ctx,
+    SKStore.IID(0),
+    Array[
+      ReactiveLink.LinkConfigFile(
+        true,
+        false, // emit texts (no clang invocation needed)
+        false,
+        false,
+        "",
+        "/tmp",
+        "src/Main.sk",
+        "",
+        Array[],
+        false,
+      ),
+    ],
+  );
+  textFeed = SKStore.FeedHandle::create(
+    ctx,
+    SKStore.DirName::create("/test_link_texts_feed/"),
+    linkOut.texts,
+  );
+  ctx.update();
+
+  unitNames = mutable Vector<String>[];
+  for ((k, _) in linkOut.texts.items(ctx)) unitNames.push(k.value);
+  T.expectTrue(unitNames.contains("src/Small.sk"));
+  // P4: `src/SoloPlusSmall.sk` has 1 solo unit + 1 unsharded unit (NO `#shard:` units!).
+  T.expectTrue(
+    unitNames.contains(
+      ReactiveLink.assignFunctionUnit(
+        "src/SoloPlusSmall.sk",
+        "sk.giant_solo",
+        1,
+        true,
+      ),
+    ),
+  );
+  T.expectTrue(unitNames.contains("src/SoloPlusSmall.sk"));
+  T.expectEq(
+    unitNames
+      .filter(u ->
+        u.startsWith("src/SoloPlusSmall.sk" + ReactiveLink.kUnitShardMarker)
+      )
+      .size(),
+    0,
+  );
+
+  // Single and combined solo units in `src/Large.sk`.
+  heavySoloUnit = ReactiveLink.assignFunctionUnit(
+    "src/Large.sk",
+    "sk.heavy_fn",
+    1,
+    true,
+  );
+  comboSoloUnit = ReactiveLink.assignFunctionUnit(
+    "src/Large.sk",
+    "sk.combo_fn",
+    1,
+    true,
+  );
+  T.expectTrue(unitNames.contains(heavySoloUnit));
+  T.expectTrue(unitNames.contains(comboSoloUnit));
+  comboText = linkOut.texts.get(ctx, SKStore.SID(comboSoloUnit)).text;
+  T.expectTrue(comboText.contains("@\"sk.combo_fn\""));
+  T.expectTrue(comboText.contains("@\"sk.combo_fn::Closure0::call\""));
+
+  shardUnits = unitNames.filter(u ->
+    u.startsWith("src/Large.sk" + ReactiveLink.kUnitShardMarker)
+  );
+  T.expectTrue(shardUnits.size() >= 2 && shardUnits.size() <= 4);
+
+  // Cross-shard call: `fn0Shard` declares `crossSym`, and `crossShard` defines it!
+  fn0Text = linkOut.texts.get(ctx, SKStore.SID(fn0Shard)).text;
+  T.expectTrue(fn0Text.contains("@\"sk.fn_0\""));
+  T.expectTrue(fn0Text.contains("@\"sk.fn_0::Closure0::call\""));
+  T.expectTrue(fn0Text.contains(`declare hidden void @"${crossSym}"()`));
+  crossText = linkOut.texts.get(ctx, SKStore.SID(crossShard)).text;
+  T.expectTrue(crossText.contains(`define hidden void @"${crossSym}"()`));
+
+  // Size-changing edit ONLY on `fn_0` (+15 KB, still inside the same 2..8 MB tier):
+  // ONLY `fn0Shard` may be dirtied in `linkOut.texts` (ZERO domino on other
+  // shards, solo units, or other files).
+  tEdit = ctx.getTick();
+  fnChunks.writeArray(
+    ctx,
+    makeInstKey("fn_0"),
+    Array[
+      ReactiveText.ChunkFile(
+        makeFnChunkEx(
+          "sk.fn_0",
+          "src/Large.sk",
+          125000,
+          "v2",
+          true,
+          Array[crossSym],
+          Array[(crossSym, `declare hidden void @"${crossSym}"()`)],
+        ),
+      ),
+    ],
+  );
+  ctx.update();
+  textFeed.changesAfter(ctx, tEdit) match {
+  | SKStore.FeedDelta(ks, _) ->
+    T.expectEq(ks.collect(Array), Array[SKStore.SID(fn0Shard)])
+  | SKStore.FeedReset _ ->
+    invariant_violation("Expected single-shard FeedDelta on fn_0 edit")
+  };
+
+  // Dynamic transition across `eligibleFiles` (< 500 KB -> >= 500 KB):
+  // growing `sk.small_fn` in `src/Small.sk` past 500 KB promotes it to `#solo:`!
+  fnChunks.writeArray(
+    ctx,
+    makeInstKey("small_fn"),
+    Array[
+      ReactiveText.ChunkFile(
+        makeFnChunk("sk.small_fn", "src/Small.sk", 520000, "v2"),
+      ),
+    ],
+  );
+  ctx.update();
+  smallSoloUnit = ReactiveLink.assignFunctionUnit(
+    "src/Small.sk",
+    "sk.small_fn",
+    1,
+    true,
+  );
+  T.expectTrue(
+    linkOut.texts.maybeGet(ctx, SKStore.SID(smallSoloUnit)).isSome(),
+  );
+  T.expectTrue(
+    linkOut.texts.maybeGet(ctx, SKStore.SID("src/Small.sk")).isNone(),
+  )
+}
+
 untracked fun main(): void {
   tests = mutable Map[];
   tests.set(
@@ -3143,6 +3726,14 @@ untracked fun main(): void {
       T.Test{
         name => "skfmt_mixed_parameters",
         func => () ~> formatMixedParametersTest(),
+      },
+      T.Test{
+        name => "reactive_inline_caller_growth_cap",
+        func => () ~> reactiveInlineCallerGrowthCapTest(),
+      },
+      T.Test{
+        name => "reactive_link_sharding_and_solo_promotion",
+        func => () ~> reactiveLinkShardingAndSoloPromotionTest(),
       },
     ],
   );

@@ -1377,7 +1377,7 @@ private fun assembleUnitFromChunks(
     if (unitName == "" || isClassBucket) {
       link.mainFile
     } else {
-      unitName
+      sourceFileOfUnit(unitName)
     },
     chunks,
     "",
@@ -1490,19 +1490,216 @@ fun compileUnit(job: ObjectJobFile): ObjectFile {
   ObjectFile(object, job.revision, stamp, job.notes)
 }
 
+// Deterministic, low-blast-radius splitting of large `.ll` units:
+// - Root declarations (a function grouped with its nested `::Closure<N>` /
+//   `::Coroutine<N>` children via `rootDeclName`) whose combined IR reaches
+//   `kSoloUnitThresholdBytes` (500 KB) are promoted to dedicated solo units so
+//   heavy functions compile in parallel and edits to sibling functions never
+//   recompile them (regardless of total file size; a file with only one heavy
+//   function still emits a single unit).
+// - Remaining non-solo functions in a file stay in a single unit while their
+//   combined IR is below `kShardTier4Bytes` (2 MB), and otherwise split across
+//   power-of-2 hash shard counts (`K = 4` for 2-8 MB, `8` for 8-20 MB, `16` at
+//   >= 20 MB of non-solo IR). Within a tier, edits cut off without shifting
+//   unrelated functions; crossing a tier threshold re-shards that file, and
+//   crossing `kSoloUnitThresholdBytes` promotes/demotes only that root group.
+// - Note: cross-shard LLVM inlining relies on ThinLTO (`useThinLTO`); builds
+//   without ThinLTO (e.g. Apple Mach-O or `-O1`) trade cross-shard LLVM
+//   inlining for faster incremental compilation.
+const kShardTier4Bytes: Int = 2000000;
+const kShardTier8Bytes: Int = 8000000;
+const kShardTier16Bytes: Int = 20000000;
+const kSoloUnitThresholdBytes: Int = 500000;
+// Leading `\n` makes unit markers unambiguous against filesystem paths that
+// contain `#solo:` or `#shard:`.
+const kUnitSoloMarker: String = "\n#solo:";
+const kUnitShardMarker: String = "\n#shard:";
+
+private const kClosureMarkerChars: Array<Char> = Array[
+  ':',
+  ':',
+  'C',
+  'l',
+  'o',
+  's',
+  'u',
+  'r',
+  'e',
+];
+private const kCoroutineMarkerChars: Array<Char> = Array[
+  ':',
+  ':',
+  'C',
+  'o',
+  'r',
+  'o',
+  'u',
+  't',
+  'i',
+  'n',
+  'e',
+];
+
+private fun matchesIndexedMarker(
+  chars: readonly Vector<Char>,
+  start: Int,
+  marker: Array<Char>,
+): Bool {
+  n = marker.size();
+  if (start + n >= chars.size()) return false;
+  for (j in Range(0, n)) {
+    if (chars[start + j] != marker[j]) return false
+  };
+  Chars.isDigit(chars[start + n])
+}
+
+fun chunkBodyBytes(c: T.Chunk): Int {
+  n = 0;
+  for (p in c.body) {
+    p match {
+    | T.PText(s) -> !n = n + String.byteSize(s).toInt()
+    | T.PLocal _ -> !n = n + 4
+    | T.PShared(k) -> !n = n + String.byteSize(k).toInt() + 4
+    }
+  };
+  n
+}
+
+// Strip compiler-generated `::Closure<digits>` / `::Coroutine<digits>` suffixes
+// only at angle-bracket depth 0 so generic type arguments containing closures
+// (e.g. `sk.Array_map<Int, sk.Foo::Closure0>`) and user identifiers like
+// `::ClosureInfo` are never truncated.
+fun rootDeclName(primarySym: String): String {
+  if (
+    !primarySym.contains("::Closure") &&
+    !primarySym.contains("::Coroutine")
+  ) {
+    return primarySym
+  };
+  chars = primarySym.chars();
+  depth = 0;
+  for (i in Range(0, chars.size())) {
+    c = chars[i];
+    if (c == '<') {
+      !depth = depth + 1
+    } else if (c == '>') {
+      if (depth > 0) !depth = depth - 1
+    } else if (
+      depth == 0 &&
+      c == ':' &&
+      (matchesIndexedMarker(chars, i, kClosureMarkerChars) ||
+        matchesIndexedMarker(chars, i, kCoroutineMarkerChars))
+    ) {
+      return String::fromChars(chars.slice(0, i).toArray())
+    }
+  };
+  primarySym
+}
+
+fun chunkRootName(c: T.Chunk, fallbackKey: String): String {
+  primary = if (c.defines.isEmpty()) fallbackKey else c.defines[0];
+  rootDeclName(primary)
+}
+
+fun rootGroupKey(srcUnit: String, rootName: String): String {
+  `${srcUnit}\n${rootName}`
+}
+
+fun chooseShardCount(fileBytes: Int): Int {
+  if (fileBytes < kShardTier4Bytes) {
+    1
+  } else if (fileBytes < kShardTier8Bytes) {
+    4
+  } else if (fileBytes < kShardTier16Bytes) {
+    8
+  } else {
+    16
+  }
+}
+
+fun assignFunctionUnit(
+  srcUnit: String,
+  rootName: String,
+  shardCount: Int,
+  isSolo: Bool,
+): String {
+  if (srcUnit == "" || srcUnit.startsWith(kClassesUnitPrefix)) {
+    return srcUnit
+  };
+  if (isSolo) {
+    return `${srcUnit}${kUnitSoloMarker}${rootName}`
+  };
+  if (shardCount <= 1) {
+    return srcUnit
+  };
+  shard = (T.fnv(rootName).and(0x7fffffff)) % shardCount;
+  `${srcUnit}${kUnitShardMarker}${shard}`
+}
+
+fun sourceFileOfUnit(unitName: String): String {
+  if (unitName.contains(kUnitSoloMarker)) {
+    unitName.splitLast(kUnitSoloMarker).i0
+  } else if (unitName.contains(kUnitShardMarker)) {
+    unitName.splitLast(kUnitShardMarker).i0
+  } else {
+    unitName
+  }
+}
+
+private fun effectiveFunctionUnit(
+  context: mutable SKStore.Context,
+  c: T.Chunk,
+  fallbackKey: String,
+  eligibleFiles: SKStore.EHandle<SKStore.SID, SKStore.VoidFile>,
+  fileShardCount: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
+  rootIsSolo: SKStore.EHandle<SKStore.SID, SKStore.VoidFile>,
+): String {
+  if (c.unit == "" || c.unit.startsWith(kClassesUnitPrefix)) {
+    return c.unit
+  };
+  // Fast path for files whose total IR is below `kSoloUnitThresholdBytes`:
+  // neither solo promotion nor sharding can apply, avoiding per-function
+  // `chunkRootName` / `rootIsSolo` / `fileShardCount` work and SKStore edges.
+  if (eligibleFiles.maybeGet(context, SKStore.SID(c.unit)).isNone()) {
+    return c.unit
+  };
+  rName = chunkRootName(c, fallbackKey);
+  if (
+    rootIsSolo
+      .maybeGet(context, SKStore.SID(rootGroupKey(c.unit, rName)))
+      .isSome()
+  ) {
+    return assignFunctionUnit(c.unit, rName, 1, true)
+  };
+  shardCount = fileShardCount
+    .maybeGet(context, SKStore.SID(c.unit))
+    .map(f -> f.value)
+    .default(1);
+  assignFunctionUnit(c.unit, rName, shardCount, false)
+}
+
 fun linksOf(
   chunkKey: SKStore.Key ~> ChunkKey,
+  eligibleFilesOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
+  fileShardCountOpt: ?SKStore.EHandle<SKStore.SID, SKStore.IntFile> = None(),
+  rootIsSoloOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
 ): SKStore.TMapFun<SKStore.Key, SKStore.File, ChunkKey, ChunkLinks> {
-  (_context, writer, key, values) ~> {
+  (context, writer, key, values) ~> {
     c = T.ChunkFile::type(values.first).value;
+    ck = chunkKey(key);
+    unit = (eligibleFilesOpt, fileShardCountOpt, rootIsSoloOpt) match {
+    | (Some(ef), Some(fsc), Some(ris)) ->
+      effectiveFunctionUnit(context, c, key.toString(), ef, fsc, ris)
+    | _ -> c.unit
+    };
     writer.set(
-      chunkKey(key),
+      ck,
       ChunkLinks(
         c.defines,
         c.refs,
         c.root,
         c.constInits,
-        c.unit,
+        unit,
         c.wasmExport,
         c.typeCatalog,
         c.orderedRefs.sorted(),
@@ -1516,10 +1713,19 @@ fun linksOf(
 
 fun byUnitOf(
   chunkKey: SKStore.Key ~> ChunkKey,
+  eligibleFilesOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
+  fileShardCountOpt: ?SKStore.EHandle<SKStore.SID, SKStore.IntFile> = None(),
+  rootIsSoloOpt: ?SKStore.EHandle<SKStore.SID, SKStore.VoidFile> = None(),
 ): SKStore.TMapFun<SKStore.Key, SKStore.File, SKStore.SID, UnitChunkFile> {
-  (_context, writer, key, values) ~> {
+  (context, writer, key, values) ~> {
     c = T.ChunkFile::type(values.first).value;
-    writer.set(SKStore.SID(c.unit), UnitChunkFile(chunkKey(key), c))
+    ck = chunkKey(key);
+    unit = (eligibleFilesOpt, fileShardCountOpt, rootIsSoloOpt) match {
+    | (Some(ef), Some(fsc), Some(ris)) ->
+      effectiveFunctionUnit(context, c, key.toString(), ef, fsc, ris)
+    | _ -> c.unit
+    };
+    writer.set(SKStore.SID(unit), UnitChunkFile(ck, c))
   }
 }
 
@@ -1536,6 +1742,98 @@ fun graph(
   refresh = names.refresh;
   untyped = (dirName: SKStore.DirName) ->
     SKStore.EHandle((x: SKStore.Key) ~> x, (x: SKStore.File) ~> x, dirName);
+
+  // Coarse per-file total IR bytes (one row per source file) -> sparse gate of
+  // files that can possibly contain a solo root (>= 500 KB) or shard (>= 2 MB).
+  // Files below `kSoloUnitThresholdBytes` cut off here with zero per-root rows.
+  totalFileBytes = functionChunks.mapReduce(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("link", "totalFileBytes"),
+    (_context, writer, _key, values) ~> {
+      c = values.first.value;
+      if (c.unit != "" && !c.unit.startsWith(kClassesUnitPrefix)) {
+        writer.set(SKStore.SID(c.unit), SKStore.IntFile(chunkBodyBytes(c)))
+      }
+    },
+    SKStore.sumReducer(),
+  );
+  eligibleFiles = totalFileBytes.map(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    context,
+    ReactiveModel.dirName("link", "eligibleFiles"),
+    (_context, writer, key, values) ~> {
+      if (values.first.value >= kSoloUnitThresholdBytes) {
+        writer.set(key, SKStore.VoidFile())
+      }
+    },
+  );
+  // Per-root-declaration IR bytes (only for eligible >= 500 KB files) -> sparse
+  // solo unit promotion set.
+  rootGroupBytes = functionChunks.mapReduce(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("link", "rootGroupBytes"),
+    (ctx, writer, key, values) ~> {
+      c = values.first.value;
+      if (
+        c.unit != "" &&
+        !c.unit.startsWith(kClassesUnitPrefix) &&
+        eligibleFiles.maybeGet(ctx, SKStore.SID(c.unit)).isSome()
+      ) {
+        rName = chunkRootName(c, key.toString());
+        writer.set(
+          SKStore.SID(rootGroupKey(c.unit, rName)),
+          SKStore.IntFile(chunkBodyBytes(c)),
+        )
+      }
+    },
+    SKStore.sumReducer(),
+  );
+  rootIsSolo = rootGroupBytes.map(
+    SKStore.SID::keyType,
+    SKStore.VoidFile::type,
+    context,
+    ReactiveModel.dirName("link", "rootIsSolo"),
+    (_context, writer, key, values) ~> {
+      if (values.first.value >= kSoloUnitThresholdBytes) {
+        writer.set(key, SKStore.VoidFile())
+      }
+    },
+  );
+  // Per-file non-solo IR bytes (excludes solo-promoted roots so one giant solo
+  // function never forces tiny sibling functions into multiple shards) -> sparse
+  // shard count (only files with K > 1 emit a row).
+  fileBytes = rootGroupBytes.mapReduce(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("link", "fileBytes"),
+    (_context, writer, key, values) ~> {
+      bytes = values.first.value;
+      if (bytes < kSoloUnitThresholdBytes) {
+        srcUnit = key.value.splitFirst("\n").i0;
+        writer.set(SKStore.SID(srcUnit), SKStore.IntFile(bytes))
+      }
+    },
+    SKStore.sumReducer(),
+  );
+  fileShardCount = fileBytes.map(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("link", "fileShardCount"),
+    (_context, writer, key, values) ~> {
+      k = chooseShardCount(values.first.value);
+      if (k > 1) {
+        writer.set(key, SKStore.IntFile(k))
+      }
+    },
+  );
+
   links = SKStore.EHandle::multiMap(
     ChunkKey::keyType,
     ChunkLinks::type,
@@ -1547,7 +1845,15 @@ fun graph(
       ),
       (
         untyped(functionChunks.dirName),
-        (linksOf(k ~> ChunkKey::forInstance(k)), None()),
+        (
+          linksOf(
+            k ~> ChunkKey::forInstance(k),
+            Some(eligibleFiles),
+            Some(fileShardCount),
+            Some(rootIsSolo),
+          ),
+          None(),
+        ),
       ),
     ],
     ReactiveModel.dirName("link", "links"),
@@ -1792,7 +2098,15 @@ fun graph(
       ),
       (
         untyped(functionChunks.dirName),
-        (byUnitOf(k ~> ChunkKey::forInstance(k)), None()),
+        (
+          byUnitOf(
+            k ~> ChunkKey::forInstance(k),
+            Some(eligibleFiles),
+            Some(fileShardCount),
+            Some(rootIsSolo),
+          ),
+          None(),
+        ),
       ),
     ],
     ReactiveModel.dirName("link", "byUnit"),
@@ -2022,7 +2336,8 @@ fun run(args: Array<String>, verbose: Bool): void {
 // across invocations.
 fun unitFileName(name: String): String {
   stem = if (name == "") "support" else {
-    base = name.split("/").collect(Array);
+    src = sourceFileOfUnit(name);
+    base = src.split("/").collect(Array);
     base[base.size() - 1].replace(".sk", "").replace("<", "").replace(">", "")
   };
   stem + "-" + T.fnv(name).toStringHex()
