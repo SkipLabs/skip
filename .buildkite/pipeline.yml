@@ -1,17 +1,94 @@
-# Dynamic Buildkite CI entrypoint for skip.
+# Dynamic Buildkite CI entrypoint for mistralai/skip.
 #
-# Generates and uploads the pipeline via .buildkite/generate_pipeline.sh, which
-# delegates to ci/render.py (sharing ci/spec.py and bin/ci_select_jobs.sh with
-# CircleCI). Deployment-specific queues, resource classes, and image registry
-# mirrors can be injected via environment variables in the pipeline bootstrap.
+# Uploaded by the minimal bootstrap in sre-infra with --no-interpolation.
+# Generates the Buildkite steps via .buildkite/generate_pipeline.sh (sharing
+# ci/spec.py and bin/ci_select_jobs.sh with CircleCI) and attaches Warden HTTPS
+# git auth to every generated step.
+
+agents:
+  queue: ci-swedencentral-canary
+
+env:
+  CI_IMAGE_PREFIX: "mistralaibase.azurecr.io/dockerhub"
+  CI_IMAGE_TAG: "20261214-804df88ae522"
+  CI_IMAGE_SKIP: "mistralaibase.azurecr.io/dockerhub/skiplabs/ci:20261214-804df88ae522"
+  BUILDKITE_QUEUE_K8S: "ci-swedencentral-canary"
+  BUILDKITE_QUEUE_ARM64: "ci-swedencentral-canary"
+  BUILDKITE_RC_TINY: "x86-0.5x512mi"
+  BUILDKITE_RC_SETUP: "x86-1x2gi"
+  BUILDKITE_RC_SMALL: "x86-2x4gi"
+  BUILDKITE_RC_MEDIUM: "x86-4x8gi"
+  BUILDKITE_RC_LARGE: "cpu-8x32gi"
+  BUILDKITE_RC_XLARGE: "cpu-16x48gi"
+  BUILDKITE_RC_ARM64: "arm-8x16gi"
+  BUILDKITE_POSTGRES_IMAGE: "mistralaibase.azurecr.io/postgres:17"
+  BUILDKITE_DOCKERD_IMAGE: "mistralaibase.azurecr.io/library/docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679"
+  BUILDKITE_DOCKERD_CONFIG_VOLUME: "dockerd-config"
+  BUILDKITE_SIDECAR_WORKSPACE_VOLUME: "workspace"
 
 steps:
-  - label: ":pipeline: Generate CI pipeline"
+  - label: ":pipeline: Generate skip CI pipeline"
     key: setup
     timeout_in_minutes: 10
     agents:
-      queue: "${BUILDKITE_QUEUE_K8S:-default}"
-    image: "${CI_IMAGE_SKIP:-skiplabs/ci:latest}"
+      queue: ci-swedencentral-canary
+      resource_class: x86-1x2gi
+    image: mistralaibase.azurecr.io/dockerhub/skiplabs/ci:20261214-804df88ae522
+    plugins:
+      - kubernetes:
+          checkout:
+            noSubmodules: true
+          podSpecPatch:
+            containers:
+              - name: checkout
+                env: &warden_git_env
+                  - name: GIT_CONFIG_COUNT
+                    value: "3"
+                  - name: GIT_CONFIG_KEY_0
+                    value: credential.helper
+                  - name: GIT_CONFIG_VALUE_0
+                    value: ""
+                  - name: GIT_CONFIG_KEY_1
+                    value: credential.https://github.com.useHttpPath
+                  - name: GIT_CONFIG_VALUE_1
+                    value: "true"
+                  - name: GIT_CONFIG_KEY_2
+                    value: credential.https://github.com.helper
+                  - name: GIT_CONFIG_VALUE_2
+                    value: |-
+                      !f() {
+                        [ "$1" = get ] || exit 0
+                        protocol= host= path=
+                        while IFS='=' read -r key value; do
+                          case "$key" in
+                            protocol) protocol="$value" ;;
+                            host) host="$value" ;;
+                            path) path="$value" ;;
+                          esac
+                        done
+                        [ "$protocol" = https ] && [ "$host" = github.com ] || exit 0
+                        path=${path#/}
+                        path=${path%.git}
+                        case "$path" in
+                          mistralai/skip|mistralai/skiplang-bootstrap)
+                            repo=${path#mistralai/}
+                            ;;
+                          *) exit 0 ;;
+                        esac
+                        private_access=${X_PRIVATE_ACCESS_STAGING:-$(buildkite-agent secret get X_PRIVATE_ACCESS_STAGING)} || exit 1
+                        oidc=$(buildkite-agent oidc request-token --audience https://warden.globalaegis.net) || exit 1
+                        token=$(printf 'header = "Authorization: Bearer %s"\nheader = "X-Private-Access: %s"\n' \
+                          "$oidc" "$private_access" | \
+                          curl -fsS --retry 3 --config - https://warden.globalaegis.net/token \
+                          -H 'Content-Type: application/json' -H 'Accept: text/plain' -H 'User-Agent: curl/8' \
+                          --data "{\"type\":\"github\",\"repository\":\"$repo\",\"perms\":[\"contents:read\"]}") || exit 1
+                        [ -n "$token" ] || exit 1
+                        printf 'username=x-access-token\npassword=%s\n' "$token"
+                      }; f
+              - name: container-0
+                env: *warden_git_env
+    secrets:
+      X_PRIVATE_ACCESS_STAGING: X_PRIVATE_ACCESS_STAGING
     retry:
       automatic:
         - exit_status: -1
@@ -24,4 +101,5 @@ steps:
         git fetch --no-tags --unshallow origin
       fi
       .buildkite/generate_pipeline.sh > /tmp/buildkite-pipeline.yml
+      python3 .buildkite/inject_warden_auth.py /tmp/buildkite-pipeline.yml
       buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml
