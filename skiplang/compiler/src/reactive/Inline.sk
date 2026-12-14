@@ -461,9 +461,147 @@ mutable class Pending(
   }
 }
 
-// `f` with its direct calls of inlinable callees replaced by their bodies.
+// Per-caller IR instruction growth caps so cascading inlining (across initial
+// inlining and post-inline devirtualization rounds) cannot blow up a single
+// function into hundreds of thousands of LLVM IR lines. Downstream clang/ThinLTO
+// still optimizes remaining direct calls.
+//
+// All three tiers bound *growth* relative to the caller's pre-inlining size
+// (`origBase`) so large generated functions (parsers, lexers, big `match`es)
+// still inline normal callees up to `+kCallerMaxInlinedInstrs`, trivial
+// wrappers up to `+kTrivialCalleeHardCap`, and `@always_inline` callees up to
+// `+kAlwaysInlineHardCap`.
+//
+// Because ReactiveIR is pre-SROA (local variable boxes, casts, and jumps swell
+// raw instruction counts even for single-op wrappers like `Int::+`), trivial
+// wrappers (<= `kTrivialCalleeRealInstrs` semantic instructions, e.g.
+// arithmetic/intrinsic wrappers, field getters, and small forwarding wrappers)
+// are identified by `countRealInstrsUpTo`.
+const kCallerMinBudget: Int = 6000;
+const kCallerMaxGrowthFactor: Int = 12;
+const kCallerMaxInlinedInstrs: Int = 20000;
+const kTrivialCalleeRealInstrs: Int = 6;
+const kTrivialCalleeHardCap: Int = 40000;
+const kAlwaysInlineHardCap: Int = 60000;
+
+value class InlineLimits(
+  normalLimit: Int,
+  trivialLimit: Int,
+  alwaysLimit: Int,
+) {
+  static fun forCaller(origBase: Int): InlineLimits {
+    normal = callerInlineBudget(origBase);
+    trivial = max(normal, origBase + kTrivialCalleeHardCap);
+    always = max(trivial, origBase + kAlwaysInlineHardCap);
+    InlineLimits(normal, trivial, always)
+  }
+}
+
+fun countFunctionInstrs(f: IR.Function): Int {
+  n = 0;
+  for (b in f.blocks) !n = n + b.instrs.size() + 1;
+  n
+}
+
+// Semantic instruction count ignoring pre-SROA overhead (stack boxes and their
+// field loads/stores, casts, constants, debug notes, unconditional jumps/returns),
+// exiting early once the count exceeds `stopAfter`.
+fun countRealInstrsUpTo(f: IR.Function, stopAfter: Int): Int {
+  hasStack = false;
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      i match {
+      | IR.NewObject(_, _, _, true) ->
+        !hasStack = true;
+        break void
+      | _ -> void
+      }
+    };
+    if (hasStack) break void
+  };
+  stack = if (hasStack) {
+    s = mutable UnorderedSet<Int>[];
+    for (b in f.blocks) {
+      for (i in b.instrs) {
+        i match {
+        | IR.NewObject(r, _, _, true) -> s.insert(r.id)
+        | _ -> void
+        }
+      }
+    };
+    Some(s)
+  } else {
+    None()
+  };
+  n = 0;
+  for (b in f.blocks) {
+    for (i in b.instrs) {
+      real = i match {
+      | IR.Const _
+      | IR.Cast _
+      | IR.Freeze _
+      | IR.Reinterpret _
+      | IR.DebugValue _ ->
+        false
+      | IR.NewObject(_, _, _, true) -> false
+      | IR.NewObject(_, _, args, false) if (args.isEmpty()) -> false
+      | IR.GetField(
+        _,
+        _,
+        obj,
+        _,
+      ) if (stack.map(s -> s.contains(obj.id)).default(false)) ->
+        false
+      | IR.SetField(
+        obj,
+        _,
+        _,
+      ) if (stack.map(s -> s.contains(obj.id)).default(false)) ->
+        false
+      | _ -> true
+      };
+      if (real) {
+        !n = n + 1;
+        if (n > stopAfter) return n
+      }
+    };
+    b.terminator match {
+    | IR.Return _
+    | IR.Jump _
+    | IR.Unreachable _ ->
+      void
+    | _ ->
+      !n = n + 1;
+      if (n > stopAfter) return n
+    }
+  };
+  n
+}
+
+fun countRealInstrs(f: IR.Function): Int {
+  countRealInstrsUpTo(f, Int::max - 1)
+}
+
+fun callerInlineBudget(baseInstrs: Int): Int {
+  min(
+    baseInstrs + kCallerMaxInlinedInstrs,
+    max(kCallerMinBudget, baseInstrs * kCallerMaxGrowthFactor),
+  )
+}
+
+// `f` with its direct calls of inlinable callees replaced by their bodies,
+// stopping once the caller's IR instruction count would exceed `limits`.
 // `callee(id)` gives the body to inline, or None.
-fun inlineCalls(f: IR.Function, callee: IR.FunId -> ?IR.Function): IR.Function {
+fun inlineCalls(
+  f: IR.Function,
+  callee: IR.FunId -> ?IR.Function,
+  limitsOpt: ?InlineLimits = None(),
+): IR.Function {
+  baseInstrs = countFunctionInstrs(f);
+  limits = limitsOpt.default(InlineLimits::forCaller(baseInstrs));
+  curInstrs = baseInstrs;
+  instrCountCache: ?mutable UnorderedMap<IR.FunId, Int> = None();
+  trivialCache: ?mutable UnorderedMap<IR.FunId, Bool> = None();
   nextValue = maxValue(f);
   nextBlock = maxBlock(f);
   out = mutable Vector<IR.Block>[];
@@ -475,17 +613,59 @@ fun inlineCalls(f: IR.Function, callee: IR.FunId -> ?IR.Function): IR.Function {
       scope = b.scopes[index];
       target = i match {
       | IR.Call(results, IR.Direct(id), args, true) ->
-        callee(id) match {
-        | Some(g) if (g.params.size() == args.size()) ->
-          Some((results, args, g))
-        | _ -> None()
+        // Short-circuit before querying `callee(id)` (avoiding SKStore reads)
+        // once not even a 1-instruction callee could fit under `alwaysLimit`.
+        if (curInstrs + 1 + args.size() + results.size() > limits.alwaysLimit) {
+          None()
+        } else {
+          callee(id) match {
+          | Some(g) if (g.params.size() == args.size()) ->
+            ic = instrCountCache match {
+            | Some(m) -> m
+            | None() ->
+              m = mutable UnorderedMap<IR.FunId, Int>[];
+              !instrCountCache = Some(m);
+              m
+            };
+            gInstrs = ic.getOrAdd(id, () -> countFunctionInstrs(g));
+            added = gInstrs + g.params.size() + results.size();
+            nextInstrs = curInstrs + added;
+            allow = if (nextInstrs <= limits.normalLimit) {
+              true
+            } else if (nextInstrs > limits.alwaysLimit) {
+              false
+            } else if (hasAnnotation(g, "@always_inline")) {
+              true
+            } else if (nextInstrs <= limits.trivialLimit) {
+              tc = trivialCache match {
+              | Some(m) -> m
+              | None() ->
+                m = mutable UnorderedMap<IR.FunId, Bool>[];
+                !trivialCache = Some(m);
+                m
+              };
+              tc.getOrAdd(id, () ->
+                countRealInstrsUpTo(g, kTrivialCalleeRealInstrs) <=
+                  kTrivialCalleeRealInstrs
+              )
+            } else {
+              false
+            };
+            if (allow) {
+              Some((results, args, g, added))
+            } else {
+              None()
+            }
+          | _ -> None()
+          }
         }
       | _ -> None()
       };
       target match {
       | None() -> current.push(i, pos, scope)
-      | Some((results, args, g)) ->
+      | Some((results, args, g, added)) ->
         !changed = true;
+        !curInstrs = curInstrs + added;
         // Parameters become the arguments; results, the returned values.
         params = mutable UnorderedMap<Int, IR.ValueId>[];
         for ((k, p) in g.params.items()) {
@@ -926,6 +1106,7 @@ fun graph(
       if (!enabled.get(context, SKStore.IID(0)).value) {
         writer.set(key, IR.FunctionFile(f))
       } else {
+        origLimits = InlineLimits::forCaller(countFunctionInstrs(f));
         body = inlineBody(context, f, inlined);
         writer.set(
           key,
@@ -933,6 +1114,7 @@ fun graph(
             computeDevirtualized(
               context,
               body,
+              origLimits,
               byId,
               inlined,
               inlinable,
@@ -957,6 +1139,7 @@ const kDevirtualizationRounds: Int = 2;
 fun computeDevirtualized(
   context: mutable SKStore.Context,
   f: IR.Function,
+  limits: InlineLimits,
   byId: SKStore.EHandle<BodyKey, IR.FunctionFile>,
   inlined: SKStore.LHandle<BodyKey, IR.FunctionFile>,
   inlinable: SKStore.EHandle<BodyKey, InlinableFile>,
@@ -1009,21 +1192,25 @@ fun computeDevirtualized(
     (devirtualized, made) = devirtualize(result, isConcrete, target);
     if (made.isEmpty()) break void;
     targets = made.map(id -> id.toString()).collect(Set);
-    !result = inlineCalls(devirtualized, id -> {
-      name = id.toString();
-      calleeKey = BodyKey(name);
-      if (
-        !targets.contains(name) ||
-        name == key.value ||
-        inlinable.maybeGet(context, calleeKey).isNone() ||
-        (own.isSome() &&
-          component.maybeGet(context, calleeKey).map(c -> c.value) == own)
-      ) {
-        None()
-      } else {
-        Some(inlined.get(context, calleeKey).value)
-      }
-    })
+    !result = inlineCalls(
+      devirtualized,
+      id -> {
+        name = id.toString();
+        calleeKey = BodyKey(name);
+        if (
+          !targets.contains(name) ||
+          name == key.value ||
+          inlinable.maybeGet(context, calleeKey).isNone() ||
+          (own.isSome() &&
+            component.maybeGet(context, calleeKey).map(c -> c.value) == own)
+        ) {
+          None()
+        } else {
+          Some(inlined.get(context, calleeKey).value)
+        }
+      },
+      Some(limits),
+    )
   };
   result
 }
