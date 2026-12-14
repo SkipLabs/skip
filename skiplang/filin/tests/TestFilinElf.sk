@@ -2570,4 +2570,96 @@ fun testElf64P2MergedCommonStSizeInSharedAndSysrootNonEscape(): void {
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
 
+@test
+fun testElf64DebugObjectTextOnlyEditCutsOffTailDir(): void {
+  tmpDir = `/tmp/opencode/filin-dbg-tail-cutoff-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/dbg.c`,
+    "int dbg_val(int x) { return x + 11; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/main.c`,
+    "#include <stdio.h>\n" +
+      "extern int dbg_val(int);\n" +
+      "int main(void) { printf(\"%d\\n\", dbg_val(5)); return 0; }\n",
+  );
+
+  // Use `-gdwarf-4` so `.debug_line` does not embed a DWARF-5 MD5 checksum of
+  // `dbg.c` (which would intentionally invalidate `.debug_line` on any source
+  // edit).
+  compileDbg = (src: String, obj: String) -> {
+    _ = runCmd(
+      Array[
+        "clang",
+        "-gdwarf-4",
+        "-O2",
+        "-fno-pie",
+        "-fno-PIC",
+        "-c",
+        src,
+        "-o",
+        obj,
+      ],
+    )
+  };
+  compileDbg(`${tmpDir}/dbg.c`, `${tmpDir}/dbg.o`);
+  compileDbg(`${tmpDir}/main.c`, `${tmpDir}/main.o`);
+
+  context = SKStore.Context::mcreate{};
+  linker = Filin.ElfLinker::create(context);
+  linker.putObject(context, "crt1.o", Filin.readFileBytes(hostCrt1Path()));
+  linker.putObject(context, "main.o", Filin.readFileBytes(`${tmpDir}/main.o`));
+  linker.putObject(context, "dbg.o", Filin.readFileBytes(`${tmpDir}/dbg.o`));
+
+  cfg = Filin.ElfLinkConfig{
+    entry => "_start",
+    neededLibs => Array["libc.so.6"],
+    slotSlack => 256,
+    gcSections => true,
+  };
+  binPath = `${tmpDir}/dbg_app`;
+
+  linker.linkToFile(context, binPath, cfg);
+  T.expectFalse(linker.lastLinkWasIncremental(context));
+  T.expectEq("16", runCmd(Array[binPath]));
+
+  // Edit ONLY the immediate constant in `.text` (same line, same size,
+  // identical `.debug_*` sections) -> compacted `debugRawBytes` is unchanged,
+  // so `tailDir` / `tailMetaFeed` MUST NOT re-execute!
+  FileSystem.writeTextFile(
+    `${tmpDir}/dbg.c`,
+    "int dbg_val(int x) { return x + 22; }\n",
+  );
+  compileDbg(`${tmpDir}/dbg.c`, `${tmpDir}/dbg.o`);
+  t1 = context.getTick();
+  linker.putObject(context, "dbg.o", Filin.readFileBytes(`${tmpDir}/dbg.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  linker.tailMetaFeed.changesAfter(context, t1) match {
+  | SKStore.FeedDelta(ks, _) -> T.expectTrue(ks.collect(Array).isEmpty())
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected tailMeta FeedReset")
+  };
+  T.expectEq("27", runCmd(Array[binPath]));
+
+  // Now modify debug info (extra line/local variable) -> `tailMetaFeed` MUST fire!
+  FileSystem.writeTextFile(
+    `${tmpDir}/dbg.c`,
+    "int dbg_val(int x) {\n  int delta = 33;\n  return x + delta;\n}\n",
+  );
+  compileDbg(`${tmpDir}/dbg.c`, `${tmpDir}/dbg.o`);
+  t2 = context.getTick();
+  linker.putObject(context, "dbg.o", Filin.readFileBytes(`${tmpDir}/dbg.o`));
+  linker.linkToFile(context, binPath, cfg);
+  T.expectTrue(linker.lastLinkWasIncremental(context));
+  linker.tailMetaFeed.changesAfter(context, t2) match {
+  | SKStore.FeedDelta(ks, _) -> T.expectFalse(ks.collect(Array).isEmpty())
+  | SKStore.FeedReset _ -> invariant_violation("Unexpected tailMeta FeedReset")
+  };
+  T.expectEq("38", runCmd(Array[binPath]));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
 module end;
