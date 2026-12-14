@@ -6,7 +6,7 @@
 #
 # Usage:
 #   bin/ci_docker_publish.sh build-arch <arch> <platform> <meta_out_json>
-#   bin/ci_docker_publish.sh merge [--expected-platforms N] <meta_dir>
+#   bin/ci_docker_publish.sh merge [--expected-platforms N] [--version-tag TAG] <meta_dir>
 
 set -euo pipefail
 
@@ -143,16 +143,22 @@ cmd_build_arch() {
 }
 
 cmd_merge() {
-  local expected_platforms=""
+  local expected_platforms="" version_tag="" version_tag_set=false
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --expected-platforms)
-        [ "$#" -ge 2 ] || { echo "usage: $0 merge [--expected-platforms N] <meta_dir>" >&2; exit 2; }
+        [ "$#" -ge 2 ] || { echo "usage: $0 merge [--expected-platforms N] [--version-tag TAG] <meta_dir>" >&2; exit 2; }
         expected_platforms="$2"
         shift 2
         ;;
+      --version-tag)
+        [ "$#" -ge 2 ] || { echo "usage: $0 merge [--expected-platforms N] [--version-tag TAG] <meta_dir>" >&2; exit 2; }
+        version_tag="$2"
+        version_tag_set=true
+        shift 2
+        ;;
       -*)
-        echo "usage: $0 merge [--expected-platforms N] <meta_dir>" >&2
+        echo "usage: $0 merge [--expected-platforms N] [--version-tag TAG] <meta_dir>" >&2
         exit 2
         ;;
       *)
@@ -161,8 +167,21 @@ cmd_merge() {
     esac
   done
   if [ "$#" -ne 1 ]; then
-    echo "usage: $0 merge [--expected-platforms N] <meta_dir>" >&2
+    echo "usage: $0 merge [--expected-platforms N] [--version-tag TAG] <meta_dir>" >&2
     exit 2
+  fi
+  if [ "$version_tag_set" = false ] && git rev-parse --verify HEAD >/dev/null 2>&1; then
+    local commit_date commit_sha
+    commit_date=$(TZ=UTC0 git show -s --format='%cd' --date=format-local:'%Y%m%d' HEAD)
+    commit_sha=$(git rev-parse --short=12 HEAD)
+    version_tag="${commit_date}-${commit_sha}"
+  fi
+  if [ -n "$version_tag" ]; then
+    if [[ ! "$version_tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+      echo "ERROR: invalid version tag: $version_tag" >&2
+      exit 2
+    fi
+    echo "Publishing multi-arch tags: :latest and :$version_tag"
   fi
   local meta_dir="$1"
   local images_json work_dir
@@ -209,8 +228,12 @@ cmd_merge() {
     for d in "${refs[@]}"; do
       args+=("$image@$d")
     done
+    local tag_args=(-t "$image:latest")
+    if [ -n "$version_tag" ]; then
+      tag_args+=(-t "$image:$version_tag")
+    fi
     (
-      docker buildx imagetools create -t "$image:latest" "${args[@]}"
+      docker buildx imagetools create "${tag_args[@]}" "${args[@]}"
     ) >"$work_dir/create-$idx.log" 2>&1 &
     create_pids+=("$!")
     idx=$((idx + 1))
@@ -244,6 +267,13 @@ cmd_merge() {
       if [ "$total" -ne "$expected_manifests" ] || [ "$attested" -ne "$platforms" ]; then
         echo "ERROR: $image: expected $expected_manifests manifests and $platforms attestations" >&2
         exit 1
+      fi
+      if [ -n "$version_tag" ]; then
+        raw_ver=$(docker buildx imagetools inspect "$image:$version_tag" --raw)
+        if [ "$raw_ver" != "$raw" ]; then
+          echo "ERROR: $image:$version_tag manifest differs from $image:latest" >&2
+          exit 1
+        fi
       fi
     ) >"$work_dir/inspect-$idx.log" 2>&1 &
     inspect_pids+=("$!")
