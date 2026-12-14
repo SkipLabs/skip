@@ -272,7 +272,13 @@ void sk_init(int pargc, char** pargv) {
   argv = pargv;
   InitGuard guard;
   sk_defer_shared_lock_downgrade(1);
+#ifdef SKIP_LIBRARY
+  // In shared-library mode, never pass synthetic argv to SKIP_memory_init (and
+  // prevent macOS sk_disable_aslr from trying to re-exec the host process).
+  SKIP_memory_init(0, NULL);
+#else
   SKIP_memory_init(pargc, pargv);
+#endif
   guard.saved = SKIP_new_Obstack();
   SKIP_initializeSkip();
   sk_persist_consts();
