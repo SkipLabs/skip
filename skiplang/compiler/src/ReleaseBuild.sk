@@ -49,19 +49,7 @@ fun snapshot<K: SKStore.Key, V: SKStore.File>(
 }
 
 fun throwErrors(context: mutable SKStore.Context): void {
-  context.getGlobal("ERRORS") match {
-  | Some(file) ->
-    errors = SkipError.ErrorsFile::type(file).value;
-    if (!errors.isEmpty()) {
-      throw SkipError.CompileFailureException{
-        message => SkipError.errorsToString(
-          errors.reversed().map(x -> x.errors).flatten().collect(Vector),
-          source -> FileCache.fileDir.unsafeGetArray(context, source)[0].value,
-        ),
-      }
-    }
-  | None() -> void
-  }
+  SkipError.throwContextErrors(context)
 }
 
 // Batch cheap frontend arrows, checkpointing after a substantial allocation

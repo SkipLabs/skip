@@ -41,144 +41,29 @@ fun refreshEmissionPreamble(
   )
 }
 
-// Map a target triple to its LLVM 20 datalayout string for supported targets.
-// Returns None() for unrecognized targets so LLVM derives its own default
-// datalayout from `target triple` instead of risking a mismatch.
 fun targetDataLayout(target: String): ?String {
-  if (target.startsWith("wasm32")) {
-    Some("e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20")
-  } else if (
-    (target.startsWith("arm64-") || target.startsWith("aarch64-")) &&
-    target.contains("apple")
-  ) {
-    Some(
-      "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32",
-    )
-  } else if (target.startsWith("x86_64-") && target.contains("apple")) {
-    Some(
-      "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
-    )
-  } else if (
-    (target.startsWith("aarch64-") || target.startsWith("arm64-")) &&
-    target.contains("linux")
-  ) {
-    Some(
-      "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
-    )
-  } else if (target.startsWith("x86_64-") && target.contains("linux")) {
-    Some(
-      "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
-    )
-  } else {
-    None()
-  }
+  Preamble.targetDataLayout(target)
 }
 
-// Whether a link flag requests PIE, PIC, or shared-library output, which is
-// incompatible with ELF `localexec` TLS relocations.
-private fun disablesLocalExecTlsFlag(flag: String): Bool {
-  f = flag.trim();
-  if (
-    f == "-pie" ||
-    f == "-static-pie" ||
-    f == "-shared" ||
-    f == "-fPIC" ||
-    f == "-fpic" ||
-    f == "-fPIE" ||
-    f == "-fpie"
-  ) {
-    return true
-  };
-  if (f.startsWith("-Wl,")) {
-    return f.stripPrefix("-Wl,").split(",").any(part ->
-      part == "-pie" ||
-        part == "--pie" ||
-        part == "-shared" ||
-        part == "--shared" ||
-        part == "-Bshareable"
-    )
-  };
-  false
-}
-
-// Whether TLS globals in the emitted preamble can safely use the ELF
-// `localexec` model (direct thread-pointer-relative loads instead of
-// general-dynamic TLS descriptor calls): only for Linux ELF non-PIE
-// executables (never cdylib/shared libraries, PIE/PIC, Wasm, or Mach-O macOS).
 fun isElfLocalExecTls(
   target: String,
   emit: String,
   linkArgs: Array<String> = Array[],
 ): Bool {
-  (emit == "link" || emit == "llvm-ir") &&
-    !target.startsWith("wasm32") &&
-    target.contains("linux") &&
-    !linkArgs.any(disablesLocalExecTlsFlag)
+  Preamble.isElfLocalExecTls(target, emit, linkArgs)
 }
 
 fun useLocalExecTls(config: Config.Config): Bool {
-  allLinkArgs = config.dependencies
-    .values()
-    .collect(Array)
-    .flatMap(dep -> dep.i1.links)
-    .concat(config.link_args);
-  isElfLocalExecTls(config.target, config.emit, allLinkArgs)
+  Preamble.useLocalExecTls(config)
 }
 
-// LLVM module headers must precede definitions. A user preamble can contain a
-// global definition before the standard library's target headers, and
-// preamble64.ll carries a hardcoded Linux x86_64 fallback for bootstrap skc.
-// Keep leading comments in place, emit target-accurate datalayout/triple
-// headers for `target`, and hoist any `source_filename` header above definitions.
 fun rewritePreambleTarget(
   preambleText: String,
   target: String,
 ){
   localExecTls: Bool = false,
 }: String {
-  prefix = mutable Vector[];
-  headers = mutable Vector[];
-  body = mutable Vector[];
-  inPrefix = true;
-  for (line in preambleText.split("\n")) {
-    trimmed = line.trimLeft();
-    if (inPrefix && (trimmed.isEmpty() || trimmed.startsWith(";"))) {
-      prefix.push(line)
-    } else {
-      !inPrefix = false;
-      if (
-        trimmed.startsWith("target datalayout =") ||
-        trimmed.startsWith("target triple =")
-      ) {
-        // Replaced below with target-accurate headers for `target`.
-        void
-      } else if (trimmed.startsWith("source_filename =")) {
-        headers.push(line)
-      } else {
-        body.push(
-          if (localExecTls && trimmed.startsWith("@")) {
-            line.replace(
-              "external thread_local global",
-              "external thread_local(localexec) global",
-            )
-          } else {
-            line
-          },
-        )
-      }
-    }
-  };
-  targetHeaders = mutable Vector[];
-  targetDataLayout(target).each(layout ->
-    targetHeaders.push(`target datalayout = "${layout}"`)
-  );
-  targetHeaders.push(`target triple = "${target}"`);
-  prefix
-    .toArray()
-    .concat(headers.toArray())
-    .concat(targetHeaders.toArray())
-    .concat(body.toArray())
-    .join("\n")
+  Preamble.rewritePreambleTarget(preambleText, target){localExecTls}
 }
 
 private fun nativePreamble(config: Config.Config): String {

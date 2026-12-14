@@ -742,7 +742,7 @@ fun frontendDone(
   context: mutable SKStore.Context,
   config: Config.Config,
 ): Bool {
-  ReleaseBuild.throwErrors(context);
+  SkipError.throwContextErrors(context);
   if (config.check) {
     false
   } else if (config.emit == "sklib") {
@@ -791,7 +791,7 @@ fun finish(
   outputs: Outputs,
   start: Int,
 ): void {
-  ReleaseBuild.throwErrors(context);
+  SkipError.throwContextErrors(context);
   // Counts, structural checks of every function and dumps: debugging
   // only, they read every function.
   if (
@@ -953,7 +953,7 @@ fun drainSlice(
   done = advance(context, eligible, sliceBytes);
   if (hasErrors(context)) {
     if (!done) _ = advance(context, eligible, Int::max);
-    ReleaseBuild.throwErrors(context)
+    SkipError.throwContextErrors(context)
   };
   done
 }
