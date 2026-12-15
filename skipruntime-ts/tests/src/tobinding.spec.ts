@@ -494,4 +494,92 @@ describe("ToBinding", () => {
       );
     });
   });
+
+  describe("gcConfigProvider and getSkipPersistentSize", () => {
+    it("binds this, scopes providers per fork, and cleans up on close", async () => {
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_initService: () => converter.exportJSON([]),
+        SkipRuntime_closeService: () => toBinding.register(Promise.resolve()),
+      });
+
+      const serviceWithThis = {
+        ...makeService(),
+        ttl: 1234,
+        gcConfig() {
+          return { ttlMillis: this.ttl, maxGarbageSize: 50 };
+        },
+      };
+
+      const instance = await toBinding.initService(serviceWithThis);
+      toBinding.setFork(null);
+      expect(
+        converter.importJSON(toBinding.SkipRuntime_callGCConfigProvider()),
+      ).toEqual({ ttlMillis: 1234, maxGarbageSize: 50 });
+
+      // Another fork without a registered provider falls back to empty config
+      // rather than seeing main's provider.
+      toBinding.setFork("other-fork");
+      expect(
+        converter.importJSON(toBinding.SkipRuntime_callGCConfigProvider()),
+      ).toEqual({});
+
+      // Closing main cleans up its provider.
+      toBinding.setFork(null);
+      await instance.close();
+      expect(
+        converter.importJSON(toBinding.SkipRuntime_callGCConfigProvider()),
+      ).toEqual({});
+    });
+
+    it("rejects non-object gcConfig results and non-finite numeric fields", () => {
+      const { toBinding } = makeBinding();
+
+      toBinding.setGCConfigProvider(null, () => null as unknown as never);
+      expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
+        TypeError,
+      );
+
+      toBinding.setGCConfigProvider(null, () => [] as unknown as never);
+      expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
+        TypeError,
+      );
+
+      toBinding.setGCConfigProvider(null, () => ({ ttlMillis: Number.NaN }));
+      expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
+        RangeError,
+      );
+
+      toBinding.setGCConfigProvider(null, () => ({
+        maxGarbageSize: Number.POSITIVE_INFINITY,
+      }));
+      expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
+        RangeError,
+      );
+    });
+
+    it("reads SkipRuntime_getSkipPersistentSize directly without runWithGC", () => {
+      let runWithGCCalls = 0;
+      const converter = makeConverter();
+      const baseBinding = {
+        SkipRuntime_getSkipPersistentSize: () => 4096n,
+      } as unknown as FromBinding;
+      const toBinding = new ToBinding(
+        baseBinding,
+        (fn) => {
+          runWithGCCalls++;
+          return fn();
+        },
+        () => converter,
+        () => new Error("skip exception"),
+      );
+      const instance = new ServiceInstanceImpl(
+        toBinding,
+        null,
+        new ServiceDefinition(makeService()),
+      );
+
+      expect(instance.getSkipPersistentSize()).toEqual(4096);
+      expect(runWithGCCalls).toEqual(0);
+    });
+  });
 });
