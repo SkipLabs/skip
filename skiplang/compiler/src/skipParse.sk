@@ -172,6 +172,11 @@ fun writeFiles(
   lib_name_opt: ?String,
   make_input_source_path: (String, String) ~> String,
 ): void {
+  sklibDeps = SortedSet::createFromIterator(
+    dependencies.keys().filter(d -> lib_name_opt != Some(d)),
+  );
+  SkipBlockParse.updateConfig(context, Some(sklibDeps));
+
   // TODO: If `lib_name_opt` is `Some(_)`, ensure there is a
   // `Skargo.toml` in the cwd.
 
@@ -356,6 +361,7 @@ fun registerPackageEnvDir(
 
 // Startup maps may expand #env before writeFiles updates the package inputs.
 fun scaffoldPackageEnvDirs(context: mutable SKStore.Context): void {
+  SkipBlockParse.updateConfig(context);
   registerPackageEnvDir(context, None());
   for ((pkg, _) in packageDir.items(context)) {
     registerPackageEnvDir(context, pkg.name)
