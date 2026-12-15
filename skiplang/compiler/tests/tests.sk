@@ -681,6 +681,249 @@ private fun incrementalBlockParseParityAndReuse(): void {
   }
 }
 
+fun logMacroMetadata(): void {
+  src1 =
+    "module Logger;\n" +
+    "class Metadata(t: String, f: String, l: Int) {\n" +
+    "  static fun create(t: String, f: String, l: Int): Metadata {\n" +
+    "    Metadata(t, f, l)\n" +
+    "  }\n" +
+    "}\n" +
+    "module end;\n" +
+    "module MyMod;\n" +
+    "fun inMod(f: (String, Logger.Metadata) -> void): void {\n" +
+    "  #log(f, \"hello\")\n" +
+    "}\n" +
+    "module end;\n" +
+    "fun atRoot(f: (String, Logger.Metadata) -> void): void {\n" +
+    "  #log(\n" +
+    "    f,\n" +
+    "    \"world\",\n" +
+    "  )\n" +
+    "}\n";
+  file = FileCache.InputSource(Some("demo_pkg"), "demo/log_test.sk");
+  ctx = SKStore.Context::mcreate{};
+  parseDefs = (text: String) -> {
+    parsed = SkipParse.parseFile(file, text);
+    SkipParse.DefsFile(parsed.defs, parsed.symbols)
+  };
+  fileDir = ctx.mkdir(
+    FileCache.InputSource::keyType,
+    SKStore.StringFile::type,
+    FileCache.fileDirName,
+    Array[(file, SKStore.StringFile(src1))],
+  );
+  astDir = ctx.mkdir(
+    FileCache.InputSource::keyType,
+    SkipParse.DefsFile::type,
+    SkipParse.astDirName,
+    Array[(file, parseDefs(src1))],
+  );
+  SourcePositions.populate(ctx, astDir);
+  (defsDir, _) = SkipExpand.program(ctx, astDir, false);
+  ctx.update();
+
+  // Synthetic none range resolves to 0; missing non-empty anchor throws.
+  T.expectEq(SourcePositions.resolveLine(ctx, FileRange.builtin), 0);
+  threwMissing = false;
+  try {
+    badRange = FileRange{
+      file,
+      range => SourcePositions.Range{
+        start => SourcePositions.Point{
+          symbol => Array["NoSuchAnchor"],
+          line => 0,
+          column => 0,
+        },
+        end => SourcePositions.Point{
+          symbol => Array["NoSuchAnchor"],
+          line => 0,
+          column => 0,
+        },
+      },
+    };
+    _ = SourcePositions.resolveLine(ctx, badRange)
+  } catch {
+  | _ -> !threwMissing = true
+  };
+  T.expectTrue(
+    threwMissing,
+    "resolveLine must throw when a non-empty anchor is missing",
+  );
+
+  extractLogMeta = (funKey: String) -> {
+    df = defsDir.get(ctx, SKStore.SID(funKey));
+    body = df.value match {
+    | GlobalEnv.EFun(fd) ->
+      fd.body match {
+      | Some(bodyFn) -> bodyFn(ctx)
+      | None() -> invariant_violation(`expected body for ${funKey}`)
+      }
+    | _ -> invariant_violation(`expected DFun for ${funKey}`)
+    };
+    body.i1 match {
+    | SkipAst.Call(_, _, Positional(args)) ->
+      args[1].i1.i1 match {
+      | SkipAst.Call(
+        (
+          _,
+          SkipAst.StaticDot(
+            (_, SkipAst.Cstr((_, "Logger.Metadata"), _)),
+            (_, "create"),
+          ),
+        ),
+        _,
+        Positional(margs),
+      ) ->
+        modStr = margs[0].i1.i1 match {
+        | SkipAst.Literal(SkipAst.StringLiteral(s)) -> s
+        | _ -> invariant_violation("expected StringLiteral module name")
+        };
+        fileStr = margs[1].i1.i1 match {
+        | SkipAst.Literal(SkipAst.StringLiteral(s)) -> s
+        | _ -> invariant_violation("expected StringLiteral file path")
+        };
+        lineInt = margs[2].i1.i1 match {
+        | SkipAst.Literal(SkipAst.IntLiteral(n)) -> n
+        | _ -> invariant_violation("expected IntLiteral line number")
+        };
+        (modStr, fileStr, lineInt)
+      | _ ->
+        invariant_violation(
+          "expected qualified Logger.Metadata::create StaticDot call",
+        )
+      }
+    | _ -> invariant_violation("expected expanded #log Call")
+    }
+  };
+
+  (m1, f1, l1) = extractLogMeta("fun:MyMod.inMod");
+  T.expectEq(m1, "MyMod", "#log inside module must record module name");
+  T.expectEq(f1, "demo/log_test.sk", "#log must record clean file path");
+  T.expectEq(l1, 10, "#log inside module must record 1-based line number");
+
+  (m2, f2, l2) = extractLogMeta("fun:atRoot");
+  T.expectEq(m2, "", "#log outside module must record empty module name");
+  T.expectEq(
+    f2,
+    "demo/log_test.sk",
+    "#log at root must record clean file path",
+  );
+  T.expectEq(l2, 14, "multi-line #log at root must record 1-based start line");
+
+  // Incremental edit 1: prepend 3 blank lines above both functions; both
+  // resolved line numbers must invalidate and advance by +3.
+  src2 = "\n\n\n" + src1;
+  fileDir.writeArray(ctx, file, Array[SKStore.StringFile(src2)]);
+  astDir.writeArray(ctx, file, Array[parseDefs(src2)]);
+  ctx.update();
+
+  (_, _, l1Shifted) = extractLogMeta("fun:MyMod.inMod");
+  (_, _, l2Shifted) = extractLogMeta("fun:atRoot");
+  T.expectEq(l1Shifted, 13, "shifted #log inside module must update line");
+  T.expectEq(l2Shifted, 17, "shifted #log at root must update line");
+
+  // Incremental edit 2: append an unrelated function below; existing line
+  // numbers must stay unchanged.
+  src3 = src2 + "fun trailing(): Int { 1 }\n";
+  fileDir.writeArray(ctx, file, Array[SKStore.StringFile(src3)]);
+  astDir.writeArray(ctx, file, Array[parseDefs(src3)]);
+  ctx.update();
+
+  (_, _, l1After) = extractLogMeta("fun:MyMod.inMod");
+  (_, _, l2After) = extractLogMeta("fun:atRoot");
+  T.expectEq(l1After, 13);
+  T.expectEq(l2After, 17)
+}
+
+private fun logMacroEndToEnd(): void {
+  temp = System.subprocess(Array["mktemp", "-d"]).fromSuccess();
+  T.expectTrue(temp.success(), temp.stderr);
+  dir = temp.stdout.trim();
+  source = dir + "/log_e2e.sk";
+  bin = dir + "/log_e2e.bin";
+  data = dir + "/state.db";
+
+  baseSrc =
+    "fun emit(msg: String, meta: Logger.Metadata): void {\n" +
+    "  print_string(`${meta.typename}|${meta.filename}|${meta.lineno}|${msg}`)\n" +
+    "}\n" +
+    "module MyMod;\n" +
+    "class Worker() {\n" +
+    "  fun run(): void {\n" +
+    "    #log(emit, \"in_method\")\n" +
+    "  }\n" +
+    "}\n" +
+    "fun inMod(): void {\n" +
+    "  #log(emit, \"in_mod\")\n" +
+    "}\n" +
+    "module end;\n" +
+    "module ShadowMod;\n" +
+    "class Logger()\n" +
+    "fun inShadow(): void {\n" +
+    "  #log(\n" +
+    "    emit,\n" +
+    "    \"shadow\",\n" +
+    "  )\n" +
+    "}\n" +
+    "module end;\n" +
+    "fun main(): void {\n" +
+    "  MyMod.Worker().run();\n" +
+    "  MyMod.inMod();\n" +
+    "  ShadowMod.inShadow();\n" +
+    "  #log(emit, \"at_root\")\n" +
+    "}\n";
+
+  args = compile_cmd(Array[source], bin);
+  writeSource = (contents: String, timestamp: String) -> {
+    FileSystem.writeTextFile(source, contents);
+    touched = System.subprocess(
+      Array["touch", "-t", timestamp, source],
+    ).fromSuccess();
+    T.expectTrue(touched.success(), touched.stderr)
+  };
+  try {
+    writeSource(baseSrc, "200001010000.01");
+    init = System.subprocess(args.concat(Array["--init", data])).fromSuccess();
+    T.expectTrue(
+      init.success(),
+      "Initial #log compile failed:\n" + init.stderr,
+    );
+    run1 = System.subprocess(Array[bin]).fromSuccess();
+    T.expectTrue(run1.success(), "Initial #log run failed:\n" + run1.stderr);
+    expected1 =
+      `MyMod|${source}|7|in_method\n` +
+      `MyMod|${source}|11|in_mod\n` +
+      `ShadowMod|${source}|17|shadow\n` +
+      `|${source}|27|at_root\n`;
+    T.expectEq(run1.stdout, expected1);
+
+    // Prepend 2 blank lines and recompile incrementally via --data.
+    writeSource("\n\n" + baseSrc, "200001010000.05");
+    inc = System.subprocess(args.concat(Array["--data", data])).fromSuccess();
+    T.expectTrue(
+      inc.success(),
+      "Incremental #log compile failed:\n" + inc.stderr,
+    );
+    run2 = System.subprocess(Array[bin]).fromSuccess();
+    T.expectTrue(
+      run2.success(),
+      "Incremental #log run failed:\n" + run2.stderr,
+    );
+    expected2 =
+      `MyMod|${source}|9|in_method\n` +
+      `MyMod|${source}|13|in_mod\n` +
+      `ShadowMod|${source}|19|shadow\n` +
+      `|${source}|29|at_root\n`;
+    T.expectEq(run2.stdout, expected2);
+  } catch {
+  | exn ->
+    _ = System.subprocess(Array["rm", "-rf", dir]);
+    throw exn
+  };
+  _ = System.subprocess(Array["rm", "-rf", dir]);
+}
+
 // The bounds pass (--bounds, default on) should remove provably redundant
 // array bounds checks (Range loops, unsigned guards, ZeroExtend indices,
 // while-increment loops) while preserving checks when safety is not proven
@@ -4121,6 +4364,8 @@ untracked fun main(): void {
         name => "block_parse_parity_and_reuse",
         func => () ~> incrementalBlockParseParityAndReuse(),
       },
+      T.Test{name => "log_macro_metadata", func => () ~> logMacroMetadata()},
+      T.Test{name => "log_macro_end_to_end", func => () ~> logMacroEndToEnd()},
       T.Test{
         name => "bounds_pass_eliminates_check",
         func => () ~> boundsPassEliminatesCheck(),

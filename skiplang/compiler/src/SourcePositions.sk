@@ -301,6 +301,25 @@ const dir: SKStore.EHandle<
   SKStore.DirName::create("/sourcePositions/"),
 );
 
+fun resolveLine(context: mutable SKStore.Context, pos: FileRange): Int {
+  if (pos.range == Range::absolute(TextRange.none)) return 0;
+  pt = pos.range.start;
+  baseLine = if (pt.symbol.isEmpty()) {
+    0
+  } else {
+    anchors.maybeGet(context, AnchorKey(pos.file, pt.symbol)) match {
+    | Some(p) -> p.value.line()
+    | None() ->
+      invariant_violation(
+        `SourcePositions.resolveLine: missing anchor ${pt.symbol} in ${
+          pos.file
+        }`,
+      )
+    }
+  };
+  baseLine + pt.line + 1
+}
+
 fun populate(
   context: mutable SKStore.Context,
   parsed: SKStore.EHandle<FileCache.InputSource, SkipParse.DefsFile>,

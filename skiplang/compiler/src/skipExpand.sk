@@ -1899,6 +1899,7 @@ fun malias_expr_(
   | A.Var _
   | A.EnvMacro _ ->
     e
+  | A.LogMacro(e1, e2) -> A.LogMacro(k(e1), k(e2))
   | A.MacroVar _ ->
     report_macro_usage(env, pos);
     e
@@ -2412,6 +2413,7 @@ fun ext_class_tparams_expr_(
   | A.MacroVar _
   | A.EnvMacro _ ->
     e
+  | A.LogMacro(e1, e2) -> A.LogMacro(k(e1), k(e2))
   | A.Seq(e1, e2) -> A.Seq(k(e1), k(e2))
   | A.If(e1, e2, e3) -> A.If(k(e1), k(e2), k(e3))
   | A.Cstr(cn, tyl) ->
@@ -3671,6 +3673,37 @@ fun expr_(
       expr(context, env, body),
     )
   | A.EnvMacro(varName) -> A.EnvMacro(varName)
+  | A.LogMacro(fnExpr, msgExpr) ->
+    modName = env.current_module match {
+    | Unqualified() -> ""
+    | Module((_, name)) -> name
+    };
+    line = SourcePositions.resolveLine(context, pos);
+    metadata = (
+      pos,
+      A.Call(
+        (
+          pos,
+          A.StaticDot(
+            (pos, A.Cstr((pos, "Logger.Metadata"), Array[])),
+            (pos, "create"),
+          ),
+        ),
+        Array[],
+        Positional(
+          Array[
+            (0, (pos, A.Literal(A.StringLiteral(modName)))),
+            (1, (pos, A.Literal(A.StringLiteral(pos.file.path)))),
+            (2, (pos, A.Literal(A.IntLiteral(line)))),
+          ],
+        ),
+      ),
+    );
+    A.Call(
+      expr(context, env, fnExpr),
+      Array[],
+      Positional(Array[(0, expr(context, env, msgExpr)), (1, metadata)]),
+    )
   }
 }
 
