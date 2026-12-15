@@ -312,6 +312,9 @@ def test_buildkite_render_all_features() -> None:
         os.environ.pop("CI_IMAGE_TAG", None)
         os.environ.pop("BUILDKITE_POSTGRES_IMAGE", None)
         os.environ.pop("BUILDKITE_KAFKA_IMAGE", None)
+        os.environ.pop("BUILDKITE_BUILDKITD_IMAGE", None)
+        os.environ.pop("BUILDKITE_PRE_SUBMODULE_CMD", None)
+        os.environ.pop("BUILDKITE_WARDEN_REPO", None)
         os.environ.update(
             {
                 "CI_IMAGE_PREFIX": "mirror.example/hub",
