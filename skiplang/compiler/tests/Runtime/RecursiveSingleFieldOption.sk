@@ -1,0 +1,75 @@
+module Runtime_RecursiveSingleFieldOption;
+
+class ChainNode(next: ?ChainNode)
+class MutA(b: ?MutB)
+class MutB(a: ?MutA)
+class NestedNode(next: ??NestedNode)
+class SomeMutA(b: Some<SomeMutB>)
+class SomeMutB(a: ?SomeMutA)
+class MixA(b: MixB)
+class MixB(a: ?MixA)
+value class ValWrap(next: ?ValNode)
+class ValNode(w: ValWrap)
+mutable class OptMutNode(next: ?mutable OptMutNode)
+class GenBox<T>(x: ?GenBox<T>)
+class GenHolder(x: ?GenBox<Int>)
+class ArrNode(items: Array<?ArrNode>)
+class Box<T>(x: T)
+class BoxNode(b: Box<?BoxNode>)
+class MetaNode(c: Concrete<?MetaNode>)
+class NoneNode(x: None<NoneNode>)
+value class VBox<T>(x: T)
+class VNode(b: VBox<?VNode>)
+value class VArrNode(items: Array<?VArrNode>)
+
+@exptest
+fun main(): void {
+  a = ChainNode(None());
+  b = ChainNode(Some(a));
+  ma = MutA(None());
+  mb = MutB(Some(ma));
+  ma2 = MutA(Some(mb));
+  n1 = NestedNode(None());
+  n2 = NestedNode(Some(Some(n1)));
+  smb = SomeMutB(None());
+  sma = SomeMutA(Some(smb));
+  smb2 = SomeMutB(Some(sma));
+  mixb = MixB(None());
+  mixa = MixA(mixb);
+  mixb2 = MixB(Some(mixa));
+  vn1 = ValNode(ValWrap(None()));
+  vn2 = ValNode(ValWrap(Some(vn1)));
+  omn1 = mutable OptMutNode(None());
+  omn2 = mutable OptMutNode(Some(omn1));
+  gb1 = GenBox<Int>(None());
+  gb2 = GenBox<Int>(Some(gb1));
+  gh = GenHolder(Some(gb2));
+  an1 = ArrNode(Array[]);
+  an2 = ArrNode(Array[Some(an1)]);
+  bn1 = BoxNode(Box<?BoxNode>(None()));
+  bn2 = BoxNode(Box<?BoxNode>(Some(bn1)));
+  mn = MetaNode(Some<MetaNode>);
+  nn = NoneNode(None());
+  vbn1 = VNode(VBox<?VNode>(None()));
+  vbn2 = VNode(VBox<?VNode>(Some(vbn1)));
+  van1 = VArrNode(Array[]);
+  van2 = VArrNode(Array[Some(van1)]);
+  ok =
+    b.next.isSome() &&
+    ma2.b.isSome() &&
+    n2.next.fromSome().isSome() &&
+    smb2.a.isSome() &&
+    mixb2.a.isSome() &&
+    vn2.w.next.isSome() &&
+    omn2.next.isSome() &&
+    gh.x.fromSome().x.isSome() &&
+    an2.items[0].isSome() &&
+    bn2.b.x.isSome() &&
+    (mn.c is Concrete<Some<MetaNode>> _) &&
+    nn.x.isNone() &&
+    vbn2.b.x.isSome() &&
+    van2.items[0].isSome();
+  print_raw(if (ok) "Pass\n" else "Fail\n")
+}
+
+module end;
