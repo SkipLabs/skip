@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rebuild the DWARF prototypes and print what gdb and lldb show for each.
-# See ../../../src/reactive/DWARF.md, sections 4, 5 and 9.
+# See ../../../src/backend/DWARF.md, sections 4, 5 and 9.
 #
 # Usage: ./run.sh [OUT_DIR] [gdb|lldb|both]   (default: /tmp/skc-dwarf both)
 # Binaries are named <case>_O<level>, so -O0 and -O2 builds never overwrite

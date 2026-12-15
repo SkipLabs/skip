@@ -72,8 +72,7 @@ _make_prelude_bench(
     [
         "skiplang/prelude/src/core/primitives/String.sk",
         "skiplang/prelude/preamble/preamble64.ll",
-        "skiplang/compiler/src/intrinsics.sk",
-        "skiplang/compiler/src/reactive/Emit.sk",
+        "skiplang/compiler/src/backend/Emit.sk",
     ],
 )
 _make_prelude_bench(
@@ -85,7 +84,7 @@ _make_prelude_bench(
         "skiplang/prelude/src/core/primitives/String.sk",
         "skiplang/prelude/src/native/StringIterator.sk",
         "skiplang/prelude/preamble/preamble64.ll",
-        "skiplang/compiler/src/intrinsics.sk",
+        "skiplang/compiler/src/backend/Emit.sk",
     ],
 )
 _make_prelude_bench(
@@ -107,7 +106,7 @@ _make_prelude_bench(
         "skiplang/prelude/src/core/language/Sequence.sk",
         "skiplang/prelude/src/core/primitives/String.sk",
         "skiplang/prelude/runtime/string.c",
-        "skiplang/compiler/src/intrinsics.sk",
+        "skiplang/compiler/src/backend/Emit.sk",
     ],
 )
 _make_prelude_bench(
@@ -116,9 +115,9 @@ _make_prelude_bench(
     [1730, 2060],
     ["range_loop_ms", "signed_guard_ms"],
     [
-        "skiplang/compiler/src/bounds.sk",
-        "skiplang/compiler/src/control.sk",
-        "skiplang/compiler/src/peephole.sk",
+        "skiplang/compiler/src/backend/CSE.sk",
+        "skiplang/compiler/src/backend/Inline.sk",
+        "skiplang/compiler/src/backend/Emit.sk",
         "skiplang/prelude/src/core/primitives/Array.sk",
     ],
 )
@@ -130,7 +129,7 @@ _make_prelude_bench(
     [
         "skiplang/prelude/src/core/primitives/Array.sk",
         "skiplang/prelude/src/core/language/Sequence.sk",
-        "skiplang/compiler/src/reactive/Emit.sk",
+        "skiplang/compiler/src/backend/Emit.sk",
     ],
     capture_rss=True,
 )
@@ -141,7 +140,7 @@ _make_prelude_bench(
     ["time_ms", "ns_per_op"],
     [
         "skiplang/prelude/src/core/primitives/Float.sk",
-        "skiplang/compiler/src/intrinsics.sk",
+        "skiplang/compiler/src/backend/Emit.sk",
     ],
 )
 _make_prelude_bench(
@@ -150,7 +149,9 @@ _make_prelude_bench(
     [1890],
     ["time_ms", "ns_per_op"],
     [
-        "skiplang/compiler/src/peephole.sk",
+        "skiplang/compiler/src/backend/CSE.sk",
+        "skiplang/compiler/src/backend/Inline.sk",
+        "skiplang/compiler/src/backend/Emit.sk",
         "skiplang/prelude/src/stdlib/int/*",
     ],
 )
@@ -201,8 +202,8 @@ _make_prelude_bench(
     ["time_ms"],
     [
         "skiplang/prelude/src/core/language/Iterator.sk",
-        "skiplang/compiler/src/specialize.sk",
-        "skiplang/compiler/src/optinfo.sk",
+        "skiplang/compiler/src/backend/Specialize.sk",
+        "skiplang/compiler/src/backend/Emit.sk",
     ],
 )
 

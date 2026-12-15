@@ -146,7 +146,7 @@ When inspecting slow jobs, check these layers from cheapest to deepest:
      `npm` / `make -j`, GNU `parallel` in `sql/test_sql.sh`.
    - **Memory safety check:** multiply `per-worker peak RSS × proposed workers`
      and confirm it stays well below container RAM (and `--rss-gib`).
-   - **Compiler invariant (`skiplang/compiler/src/reactive/`):** keep
+   - **Compiler invariant (`skiplang/compiler/src/backend/`):** keep
      `clang++` worker fan-out bounded (never unbounded `0`), and preserve
      `O(|dirty|)` incremental invariants.
 2. **Overlapping independent steps in one job:**

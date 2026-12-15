@@ -1,7 +1,7 @@
 # DWARF debug information for the Skip backend
 
 Design notes for complete DWARF emission in the rewritten `skc` backend.
-Status: **implemented in `src/reactive/Emit.sk` for native targets**
+Status: **implemented in `src/backend/Emit.sk` for native targets**
 (parameters, locals, lexical blocks; see LOWERING.md, section 9, for the
 encodings used). WebAssembly is not done.
 

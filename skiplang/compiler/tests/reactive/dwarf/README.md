@@ -1,7 +1,7 @@
 # DWARF prototypes
 
 Hand-written LLVM IR used to choose the DWARF encodings described in
-[`src/reactive/DWARF.md`](../../../src/reactive/DWARF.md). They are not yet
+[`src/backend/DWARF.md`](../../../src/backend/DWARF.md). They are not yet
 wired into any test runner; they should become the first cases of
 `tools/run_backend_tests.py`.
 

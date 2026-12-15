@@ -1,4 +1,4 @@
-# Debugger tests of the new backend's DWARF (see src/reactive/DWARF.md).
+# Debugger tests of the new backend's DWARF (see src/backend/DWARF.md).
 #
 # Each PROGRAM.sk.in that has a PROGRAM.gdb (resp. PROGRAM.lldb) command file
 # is compiled with `skc` (reactive backend, default) at every level of LEVELS, run under the

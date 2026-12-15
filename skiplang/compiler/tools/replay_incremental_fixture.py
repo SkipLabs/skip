@@ -114,9 +114,29 @@ def main():
         parser.error("The target must be inside the monitored scratch root")
     if Path(args.label).name != args.label or args.label in (".", ".."):
         parser.error("The label must be one directory name")
-    source = args.fixture / "skiplang/compiler/src/skipError.sk"
+    skip_error_rel = None
+    for candidate in (
+        "skiplang/compiler/src/frontend/skipError.sk",
+        "skiplang/compiler/src/skipError.sk",
+    ):
+        probe = subprocess.run(
+            ["git", "cat-file", "-e", f"HEAD:{candidate}"],
+            cwd=args.fixture,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode == 0:
+            skip_error_rel = candidate
+            break
+    if skip_error_rel is None:
+        parser.error(
+            "Fixture HEAD contains neither "
+            "skiplang/compiler/src/frontend/skipError.sk nor "
+            "skiplang/compiler/src/skipError.sk"
+        )
+    source = args.fixture / skip_error_rel
     frozen = subprocess.check_output(
-        ["git", "show", "HEAD:skiplang/compiler/src/skipError.sk"],
+        ["git", "show", f"HEAD:{skip_error_rel}"],
         cwd=args.fixture,
     )
     original_stat = source.stat()
