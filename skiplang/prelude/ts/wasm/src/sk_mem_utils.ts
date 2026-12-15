@@ -4,21 +4,26 @@ import { Options } from "./sk_types.js";
 
 class File {
   contents?: string;
+  utf8?: Uint8Array;
   changes?: string;
   options?: Options;
   cursor: int;
+  byteCursor: int;
   onChange?: (contents: string) => void;
   withChange: boolean;
 
   constructor(options?: Options) {
     this.options = options;
     this.cursor = 0;
+    this.byteCursor = 0;
     this.withChange = false;
   }
 
   open(options: Options) {
     this.options = options;
     this.cursor = 0;
+    this.byteCursor = 0;
+    this.utf8 = undefined;
     this.withChange = false;
     this.changes = "";
   }
@@ -45,6 +50,7 @@ class File {
     } else {
       this.contents = contents;
     }
+    this.utf8 = undefined;
     const old = this.changes;
     this.changes =
       this.changes === undefined ? contents : this.changes.concat(contents);
@@ -63,6 +69,23 @@ class File {
     const end = Math.min(clen, this.cursor + len);
     const res = this.contents?.substring(this.cursor, end);
     this.cursor = end;
+    return res;
+  }
+
+  readBytes(len: int): Uint8Array {
+    if (!this.options?.read) {
+      throw new Error("The file cannot be read");
+    }
+    if (len <= 0 || this.contents === undefined) {
+      return new Uint8Array(0);
+    }
+    this.utf8 ??= new TextEncoder().encode(this.contents);
+    if (this.byteCursor >= this.utf8.length) {
+      return new Uint8Array(0);
+    }
+    const end = Math.min(this.utf8.length, this.byteCursor + len);
+    const res = this.utf8.subarray(this.byteCursor, end);
+    this.byteCursor = end;
     return res;
   }
 
@@ -150,6 +173,12 @@ export class MemFS implements FileSystem {
     const file = this.files[fd];
     if (file === undefined) throw new Error(`Invalid file descriptor ${fd}`);
     return file.read(len) ?? null;
+  }
+
+  readBytes(fd: int, len: int): Uint8Array {
+    const file = this.files[fd];
+    if (file === undefined) throw new Error(`Invalid file descriptor ${fd}`);
+    return file.readBytes(len);
   }
 }
 

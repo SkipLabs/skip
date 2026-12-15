@@ -94,11 +94,33 @@ class LinksImpl implements Links, ToWasm {
       skContents: ptr<Internal.String>,
       len: int,
     ) => {
-      const res = this.fs.read(fd, len);
-      if (res !== null) {
-        utils.exportBytes2(new TextEncoder().encode(res), skContents);
+      if (len <= 0) {
+        return 0;
       }
-      return len;
+      if (fd === 0) {
+        const bytes = utils.readStdInBytes(len);
+        if (bytes.length > 0) {
+          utils.exportBytes2(bytes, skContents);
+        }
+        return bytes.length;
+      }
+      if (this.fs.readBytes) {
+        const bytes = this.fs.readBytes(fd, len);
+        if (bytes.length > 0) {
+          utils.exportBytes2(bytes, skContents);
+        }
+        return bytes.length;
+      }
+      const res = this.fs.read(fd, len);
+      if (res === null) {
+        return 0;
+      }
+      const encoded = new TextEncoder().encode(res);
+      const bytes = encoded.length > len ? encoded.subarray(0, len) : encoded;
+      if (bytes.length > 0) {
+        utils.exportBytes2(bytes, skContents);
+      }
+      return bytes.length;
     };
     this.SKIP_js_open_flags = (
       read: boolean,

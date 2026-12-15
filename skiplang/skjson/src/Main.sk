@@ -61,43 +61,82 @@ fun infer(): (Cli.Command, Cli.ParseResults ~> void) {
   )
 }
 
-fun readLineOpt(): ?String {
-  try {
-    read_line()
-  } catch {
-  | EndOfFile _ -> None()
-  | exn -> throw exn
+private class StdinLineCursor(buf: Array<UInt8>, pos: Int) {
+  static fun empty(): StdinLineCursor {
+    StdinLineCursor(Array[], 0)
+  }
+
+  fun readLine(): (?String, StdinLineCursor) {
+    stdin = IO.stdin();
+    line = mutable Vector<UInt8>[];
+    buf = this.buf;
+    pos = this.pos;
+    nl = UInt8::truncate(10);
+    loop {
+      if (pos < buf.size()) {
+        idx = pos;
+        while (idx < buf.size() && buf[idx] != nl) {
+          !idx = idx + 1
+        };
+        if (idx < buf.size()) {
+          res = if (line.isEmpty()) {
+            String::fromUtf8(buf.slice(pos, idx))
+          } else {
+            line.extend(buf.slice(pos, idx));
+            String::fromUtf8(line.toArray())
+          };
+          nextPos = idx + 1;
+          nextCursor = if (nextPos < buf.size()) {
+            StdinLineCursor(buf, nextPos)
+          } else {
+            StdinLineCursor::empty()
+          };
+          return (Some(res), nextCursor)
+        };
+        line.extend(buf.slice(pos));
+        !buf = Array[];
+        !pos = 0
+      };
+      chunk = Array::mfill(8192, UInt8::truncate(0));
+      stdin.read(chunk.mbytes()) match {
+      | Success(0) ->
+        if (line.isEmpty()) {
+          return (None(), StdinLineCursor::empty())
+        } else {
+          return (
+            Some(String::fromUtf8(line.toArray())),
+            StdinLineCursor::empty(),
+          )
+        }
+      | Success(n) ->
+        !buf = chunk.slice(0, n);
+        !pos = 0
+      | Failure(err) -> throw err
+      }
+    }
   }
 }
 
-class SchemaFile(value: Type) extends SKStore.File
-const schemaGlobalName: String = "SCHEMA_GLOBAL";
-
 fun execInfer(args: Cli.ParseResults): void {
   compact = args.getBool("compact");
-  SKStore.runWithGc(SKStore.Context::create{}, context ~> {
-    schema = context.getGlobal(schemaGlobalName) match {
-    | None() -> Type::any
-    | Some(schemaFile) -> SchemaFile::type(schemaFile).value
-    };
-    readLineOpt() match {
-    | None() ->
-      str = prettyPrintType(compact, schema);
-      print_string(str);
-      SKStore.CStop(None())
-    | Some(str) ->
+  SKStore.withRegionPipeline((Type::any, StdinLineCursor::empty()), state ~> {
+    (schema, cursor) = state;
+    cursor.readLine() match {
+    | (None(), _) ->
+      print_string(prettyPrintType(compact, schema));
+      None()
+    | (Some(str), nextCursor) ->
       iter = str.getIter();
-      (toRemove, !str) = if (iter.next() == Some('R')) {
+      (toRemove, payload) = if (iter.next() == Some('R')) {
         (true, str.substring(iter))
       } else {
         (false, str)
       };
-      ty = decode(str, x -> x).toType();
-      if (toRemove) !schema = schema.remove(ty) else !schema = schema.union(ty);
-      context.setGlobal(schemaGlobalName, SchemaFile(schema));
-      SKStore.CContinue(None())
+      ty = decode(payload, x -> x).toType();
+      nextSchema = if (toRemove) schema.remove(ty) else schema.union(ty);
+      Some((nextSchema, nextCursor))
     }
-  });
+  })
 }
 
 /*****************************************************************************/
@@ -137,18 +176,17 @@ fun check(): (Cli.Command, Cli.ParseResults ~> void) {
 
 fun execCheck(args: Cli.ParseResults): void {
   schema = TypeParser::mcreate(args.getString("schema")).type();
-  loop {
-    readLineOpt() match {
-    | None() -> break void
-    | Some(str) ->
-      SKStore.withRegionVoid(() ~> {
-        checkJSON(schema, decode(str, x -> x)) match {
-        | CROk() -> void
-        | CRError(msg) -> print_error(msg)
-        }
-      })
+  SKStore.withRegionPipeline(StdinLineCursor::empty(), cursor ~> {
+    cursor.readLine() match {
+    | (None(), _) -> None()
+    | (Some(str), nextCursor) ->
+      checkJSON(schema, decode(str, x -> x)) match {
+      | CROk() -> void
+      | CRError(msg) -> print_error(msg)
+      };
+      Some(nextCursor)
     }
-  }
+  })
 }
 
 fun help(): (Cli.Command, Cli.ParseResults ~> void) {
