@@ -13,7 +13,9 @@ else
 fi
 
 # shellcheck disable=SC1091 # Not following sourced file
-source "$SDKMAN/bin/sdkman-init.sh"
+if [ -f "$SDKMAN/bin/sdkman-init.sh" ]; then
+    source "$SDKMAN/bin/sdkman-init.sh"
+fi
 
 cd "$SCRIPT_DIR/../dev" || exit
 

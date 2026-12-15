@@ -31,7 +31,7 @@ tasks.withType<Test> { enabled = false }
 
 task("runMuxTestServer", JavaExec::class) {
   mainClass.set("io.skiplabs.skdb.test.MuxTestServerKt")
-  classpath = sourceSets["test"].runtimeClasspath
+  classpath = sourceSets["main"].runtimeClasspath
 }
 
 task("runMuxTestClient", JavaExec::class) {

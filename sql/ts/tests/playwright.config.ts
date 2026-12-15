@@ -1,5 +1,45 @@
 import { defineConfig, devices } from "@playwright/test";
 
+const serverMode = process.env["SKDB_TEST_SERVERS"];
+const javaWebServer = (() => {
+  if (!serverMode) {
+    return [];
+  }
+  switch (serverMode) {
+    case "all":
+      return [
+        {
+          command:
+            "rm -f ./build/dbs/*.db && exec java -jar ./build/server.jar --config ./build/skdb.conf --mux-port 8090",
+          url: "http://127.0.0.1:8110/health",
+          reuseExistingServer: false,
+        },
+      ];
+    case "server":
+      return [
+        {
+          command:
+            "rm -f ./build/dbs/*.db && exec java -jar ./build/server.jar --config ./build/skdb.conf",
+          url: "http://127.0.0.1:8110/health",
+          reuseExistingServer: false,
+        },
+      ];
+    case "mux":
+      return [
+        {
+          command:
+            "exec java -jar ./build/server.jar --mux-only --mux-port 8090",
+          url: "http://127.0.0.1:8090/health",
+          reuseExistingServer: false,
+        },
+      ];
+    default:
+      throw new Error(
+        `Invalid SKDB_TEST_SERVERS value: "${serverMode}" (expected "all", "server", or "mux")`,
+      );
+  }
+})();
+
 /**
  * See https://playwright.dev/docs/test-configuration.
  */
@@ -48,11 +88,6 @@ export default defineConfig({
       testMatch: /browser.play.ts/,
     },
     {
-      name: "server_chromium",
-      use: { ...devices["Desktop Chrome"] },
-      testMatch: /browser.play.server.ts/,
-    },
-    {
       name: "mux_chromium",
       use: { ...devices["Desktop Chrome"] },
       testMatch: /browser.play.mux.ts/,
@@ -61,11 +96,6 @@ export default defineConfig({
       name: "client_firefox",
       use: { ...devices["Desktop Firefox"] },
       testMatch: /browser.play.ts/,
-    },
-    {
-      name: "server_firefox",
-      use: { ...devices["Desktop Firefox"] },
-      testMatch: /browser.play.server.ts/,
     },
     {
       name: "mux_firefox",
@@ -100,10 +130,13 @@ export default defineConfig({
     // },
   ],
 
-  /* Run your local dev server before starting the tests */
-  webServer: {
-    command: "node ./dist/static-server.js 8100",
-    port: 8100,
-    reuseExistingServer: true,
-  },
+  /* Run local dev/test servers before starting tests and stop them on exit */
+  webServer: [
+    {
+      command: "node ./dist/static-server.js 8100",
+      port: 8100,
+      reuseExistingServer: true,
+    },
+    ...javaWebServer,
+  ],
 });
