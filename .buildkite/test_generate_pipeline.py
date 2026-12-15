@@ -103,10 +103,13 @@ def test_sidecars_and_env_forwarding() -> None:
     )
 
     ex = gp.build_job_step("check-examples", candidate=False, image=img)
+    assert ex["parallelism"] == 4
+    assert ex["label"] == ":whale: check-examples (%n/%t)"
     ex_sc = ex["plugins"][0]["kubernetes"]["sidecars"]
     assert [c["name"] for c in ex_sc] == ["dockerd"]
     assert ex_sc[0]["image"] == gp.DOCKERD_IMAGE
     assert ex_sc[0]["securityContext"] == {"privileged": True}
+    assert ex_sc[0]["resources"]["limits"] == {"cpu": "7", "memory": "24Gi"}
     assert any(e["name"] == "POD_NAME" for e in ex_sc[0]["env"])
     mount_paths = {m["mountPath"] for m in ex_sc[0]["volumeMounts"]}
     assert mount_paths == {"/tmp", "/var/lib/docker", "/etc/docker"}

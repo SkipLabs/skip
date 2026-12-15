@@ -29,7 +29,36 @@ check_example() {
   )
 }
 
-check_example hackernews hackernews_default 5 https://haproxy/api/posts "data:"
-check_example chatroom chatroom_default 5 https://haproxy/api/messages "data:"
-check_example blogger blogger_default 5 https://blogger_haproxy/api/posts "event:"
-check_example cache_invalidation cache_invalidation_default 5 https://invalidation_proxy/api/posts "event:"
+EXAMPLES=(
+  "hackernews|hackernews_default|5|https://haproxy/api/posts|data:"
+  "chatroom|chatroom_default|5|https://haproxy/api/messages|data:"
+  "blogger|blogger_default|5|https://blogger_haproxy/api/posts|event:"
+  "cache_invalidation|cache_invalidation_default|5|https://invalidation_proxy/api/posts|event:"
+)
+
+shard_index="${BUILDKITE_PARALLEL_JOB:-0}"
+shard_total="${BUILDKITE_PARALLEL_JOB_COUNT:-1}"
+case "$shard_index" in
+  '' | *[!0-9]*)
+    echo "ci_check_examples.sh: invalid shard ${shard_index}/${shard_total}" >&2
+    exit 2
+    ;;
+esac
+case "$shard_total" in
+  '' | *[!0-9]*)
+    echo "ci_check_examples.sh: invalid shard ${shard_index}/${shard_total}" >&2
+    exit 2
+    ;;
+esac
+if [ "$shard_total" -lt 1 ] || [ "$shard_index" -ge "$shard_total" ]; then
+  echo "ci_check_examples.sh: invalid shard ${shard_index}/${shard_total}" >&2
+  exit 2
+fi
+
+for idx in "${!EXAMPLES[@]}"; do
+  if [ $((idx % shard_total)) -ne "$shard_index" ]; then
+    continue
+  fi
+  IFS='|' read -r dir network max_time url pattern <<< "${EXAMPLES[$idx]}"
+  check_example "$dir" "$network" "$max_time" "$url" "$pattern"
+done

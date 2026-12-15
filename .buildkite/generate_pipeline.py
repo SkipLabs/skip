@@ -144,7 +144,7 @@ SIDECAR_SETS: dict[str, tuple[list[dict[str, Any]], dict[str, str]]] = {
                 "securityContext": {"privileged": True},
                 "resources": {
                     "requests": {"cpu": "500m", "memory": "1Gi"},
-                    "limits": {"cpu": "4", "memory": "8Gi"},
+                    "limits": {"cpu": "7", "memory": "24Gi"},
                 },
                 "startupProbe": {
                     "exec": {
@@ -297,6 +297,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
         },
         "timeout": 30,
         "commands": [
@@ -323,10 +324,11 @@ JOBS: dict[str, dict[str, Any]] = {
         ],
     },
     "check-examples": {
-        "label": ":whale: check-examples",
+        "label": ":whale: check-examples (%n/%t)",
         "size": "large",
         "submodules": False,
         "sidecars": "dockerd",
+        "shards": 4,
         "env": {"CURL_IMAGE": CURL_IMAGE},
         "timeout": 30,
         "commands": ["bin/ci_check_examples.sh"],
