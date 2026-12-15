@@ -73,7 +73,7 @@ fun dotJoin(a: String, b: String): String {
   if (a == "") b else if (b == "") a else `${a}.${b}`
 }
 
-// Style used to represent Option<t>, for an already canonical t.
+// Style used to represent Option<t>, for a concrete (not necessarily canonical) t.
 // Mirrors Specializer::getOptionStyleHelper2.
 fun optionStyle(
   context: mutable SKStore.Context,
@@ -82,12 +82,20 @@ fun optionStyle(
 ): OptionStyle {
   t.generic match {
   | O.FrontEndLazyGClass("FastOption.FlagOption") -> FlagStyle()
-  | O.FrontEndLazyGClass("FastOption.SentinelOption") ->
+  | g if (
+    g is O.FrontEndLazyGClass("FastOption.SentinelOption") ||
+    isOption(g)
+  ) ->
     optionStyle(context, converter, asApply(t.targs[0])) match {
     | FlagStyle() -> FlagStyle()
     | SentinelStyle(path, ptr) ->
       SentinelStyle(dotJoin("valueIfSome.value", path), ptr - 1)
     }
+  | O.FrontEndLazyGClass("Base")
+  | O.FrontEndLazyGClass("Class")
+  | O.FrontEndLazyGClass("Concrete") ->
+    // Metaclasses are always KBase() or KClass() references, never KValue().
+    SentinelStyle("", 0)
   | _ ->
     gclass = converter.getGClass(context, t.generic, FileRange.builtin);
     if (!gclass.kind.isValueClass()) {
@@ -104,11 +112,7 @@ fun optionStyle(
         fieldType = asApply(
           ReactiveModel.substitute(gclass.tparams, t.targs, field.typ),
         );
-        optionStyle(
-          context,
-          converter,
-          canonical(context, converter, fieldType),
-        ) match {
+        optionStyle(context, converter, fieldType) match {
         | SentinelStyle(path, ptr) if (ptr > bestPtr) ->
           !result = SentinelStyle(dotJoin(field.name, path), ptr);
           !bestPtr = ptr;
