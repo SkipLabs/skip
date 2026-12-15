@@ -4917,9 +4917,11 @@ base class ContextOp {
 }
 
 @cpp_noinline
-fun runWithGcIntern(
+private fun runWithGcStateIntern<T: frozen>(
   initCtx: Context,
-  f: Context ~> (Context, ContextOp),
+  initState: T,
+  hasState: Bool,
+  f: (Context, T) ~> (Context, T, ContextOp),
   synchronizer: ?Synchronizer = None(),
   isync: Bool = false,
   fork: ?String = None(),
@@ -4937,13 +4939,17 @@ fun runWithGcIntern(
   | Some _ -> gUnsafeContextsGet()
   };
   globals = initCtx.globals;
+  state = initState;
+  stateSaved = newObstack();
   loop {
     context = contexts.get(fork);
     startTick = context.getTick();
     stepStart = if (profile) Time.time_ns() else 0;
     pos = newObstack();
-    (newContext, newContextOp) = (try {
-      Success(f(context.withGlobals(globals)))
+    currentGlobals = globals;
+    currentState = state;
+    (newContext, nextState, newContextOp) = (try {
+      Success(f(context.withGlobals(currentGlobals), currentState))
     } catch {
     | exn -> Failure(exn)
     }) match {
@@ -4952,6 +4958,7 @@ fun runWithGcIntern(
       // The handler may exit the process. Release the borrowed persistent
       // snapshot first, or it remains live in the database across restarts.
       cexn = destroyObstackWithValue(pos, exn);
+      !cexn = destroyObstackWithValue(stateSaved, cexn);
       replaceExn(cexn);
       if (synchronizer is None _) {
         gGlobalUnlock();
@@ -4966,9 +4973,9 @@ fun runWithGcIntern(
     syncStart = if (profile) Time.time_ns() else 0;
     newContextOp match {
     | CContinue(underLockF) ->
-      synchronizer match {
+      new = synchronizer match {
       | None() ->
-        new = gContextSyncNoLock(
+        gContextSyncNoLock(
           startTick,
           contexts,
           newContext,
@@ -4976,13 +4983,9 @@ fun runWithGcIntern(
           sync,
           underLockF,
           fork,
-        );
-        new.contexts.get(fork).notifyAll(startTick);
-        new.actions.each(fn -> fn());
-        !contexts = new.contexts;
-        destroyObstack(pos)
+        )
       | Some _ ->
-        new = gContextSync(
+        gContextSync(
           startTick,
           contexts,
           newContext,
@@ -4990,10 +4993,15 @@ fun runWithGcIntern(
           sync,
           underLockF,
           fork,
-        );
-        new.contexts.get(fork).notifyAll(startTick);
-        new.actions.each(fn -> fn());
-        !contexts = new.contexts;
+        )
+      };
+      new.contexts.get(fork).notifyAll(startTick);
+      new.actions.each(fn -> fn());
+      !contexts = new.contexts;
+      if (hasState) {
+        copied = destroyObstackWithValue(pos, nextState);
+        !state = collectObstackWithValueRaw(stateSaved, Box(copied)).unbox()
+      } else {
         destroyObstack(pos)
       }
     | CStop(underLockF) ->
@@ -5001,9 +5009,9 @@ fun runWithGcIntern(
       | MSPersistent{compactThreshold => t} -> t
       | _ -> 0.0
       };
-      synchronizer match {
+      new = synchronizer match {
       | None() ->
-        new = gContextSyncNoLock(
+        res = gContextSyncNoLock(
           startTick,
           contexts,
           newContext,
@@ -5013,23 +5021,9 @@ fun runWithGcIntern(
           fork,
         );
         gGlobalUnlock();
-        new.contexts.get(fork).notifyAll(startTick);
-        new.actions.each(fn -> fn());
-        !contexts = new.contexts;
-        gUnsafeFree(contexts);
-        destroyObstack(pos);
-        if (compactThreshold > 0.0) {
-          if (Context::compactPersistentHeap(compactThreshold){sync => isync}) {
-            !contexts = gUnsafeContextsGet();
-            gUnsafeFree(contexts)
-          }
-        };
-        if (profile) {
-          print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
-        };
-        return contexts
+        res
       | Some _ ->
-        new = gContextSync(
+        gContextSync(
           startTick,
           contexts,
           newContext,
@@ -5037,29 +5031,54 @@ fun runWithGcIntern(
           sync,
           underLockF,
           fork,
-        );
-        new.contexts.get(fork).notifyAll(startTick);
-        new.actions.each(fn -> fn());
-        !contexts = new.contexts;
-        gUnsafeFree(contexts);
-        destroyObstack(pos);
-        if (compactThreshold > 0.0) {
-          if (Context::compactPersistentHeap(compactThreshold){sync => isync}) {
-            !contexts = gUnsafeContextsGet();
-            gUnsafeFree(contexts)
-          }
-        };
-        if (profile) {
-          print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
-        };
-        return contexts
-      }
+        )
+      };
+      new.contexts.get(fork).notifyAll(startTick);
+      new.actions.each(fn -> fn());
+      !contexts = new.contexts;
+      gUnsafeFree(contexts);
+      destroyObstack(pos);
+      destroyObstack(stateSaved);
+      if (compactThreshold > 0.0) {
+        if (Context::compactPersistentHeap(compactThreshold){sync => isync}) {
+          !contexts = gUnsafeContextsGet();
+          gUnsafeFree(contexts)
+        }
+      };
+      if (profile) {
+        print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
+      };
+      return contexts
     };
     if (profile) {
       print_error(`##SPAN## ${syncStart} ${Time.time_ns()} store sync\n`)
     };
     !globals = contexts.get(fork).globals;
   }
+}
+
+@cpp_noinline
+fun runWithGcIntern(
+  initCtx: Context,
+  f: Context ~> (Context, ContextOp),
+  synchronizer: ?Synchronizer = None(),
+  isync: Bool = false,
+  fork: ?String = None(),
+  onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
+): Contexts {
+  runWithGcStateIntern(
+    initCtx,
+    void,
+    false,
+    (ctx, _) ~> {
+      (newCtx, cop) = f(ctx);
+      (newCtx, void, cop)
+    },
+    synchronizer,
+    isync,
+    fork,
+    onError,
+  )
 }
 
 @cpp_noinline
@@ -5108,6 +5127,32 @@ fun runWithGc(
       context = icontext.mclone();
       cop = f(context);
       (context.clone(), cop);
+    },
+    synchronizer,
+    sync,
+    fork,
+    onError,
+  )
+}
+
+@cpp_noinline
+fun runWithGcState<T: frozen>(
+  initCtx: Context,
+  initState: T,
+  f: (mutable Context, T) ~> (T, ContextOp),
+  synchronizer: ?Synchronizer = None(),
+  sync: Bool = false,
+  fork: ?String = None(),
+  onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
+): void {
+  _ = runWithGcStateIntern(
+    initCtx,
+    initState,
+    true,
+    (icontext, state) ~> {
+      context = icontext.mclone();
+      (nextState, cop) = f(context, state);
+      (context.clone(), nextState, cop)
     },
     synchronizer,
     sync,

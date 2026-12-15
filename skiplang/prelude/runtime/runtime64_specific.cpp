@@ -157,26 +157,6 @@ void SKIP_throw(void* exc) {
   throw skip::SkipException(exc);
 }
 
-thread_local std::string lineBuffer;
-
-int32_t SKIP_read_line_fill(void) {
-  std::getline(std::cin, lineBuffer);
-  if (std::cin.fail()) {
-    return -1;
-  }
-  return lineBuffer.size();
-}
-
-int32_t SKIP_read_to_end_fill() {
-  std::istreambuf_iterator<char> begin(std::cin), end;
-  lineBuffer = std::string(begin, end);
-  return lineBuffer.size();
-}
-
-uint32_t SKIP_read_line_get(uint32_t i) {
-  return lineBuffer[i];
-}
-
 thread_local void* exn;
 
 void* SKIP_getExn() {

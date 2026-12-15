@@ -1984,6 +1984,20 @@ fun runSql(
   )
 }
 
+fun runSqlWithState<T: frozen>(
+  options: Options,
+  initState: T,
+  f: (mutable SKStore.Context, T) ~> (T, SKStore.ContextOp),
+): void {
+  SKStore.runWithGcState(
+    SKDB.makeSqlContext(),
+    initState,
+    f,
+    Some(SKStore.Synchronizer(importFromRoot, exportToRoot, printContext)),
+    options.sync,
+  )
+}
+
 fun runLockedSql(options: Options, f: mutable SKStore.Context ~> void): void {
   SKStore.runLocked(SKDB.makeSqlContext(), f, options.sync)
 }

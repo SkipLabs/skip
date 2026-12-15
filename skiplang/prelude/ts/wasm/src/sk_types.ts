@@ -146,6 +146,7 @@ export interface FileSystem {
   appendToFile(filename: string, content: string): void;
   write(fd: int, content: string): int;
   read(fd: int, len: int): string | null;
+  readBytes?(fd: int, len: int): Uint8Array;
   exists(filename: string): boolean;
 }
 
@@ -761,34 +762,14 @@ export class Utils {
   getVersion = () => this.exports.SKIP_get_version();
   getMemoryBuffer = () => this.exports.memory.buffer;
 
-  readStdInLine = () => {
-    const lineBuffer = new Array<int>();
-    const endOfLine = 10;
-    if (this.current_stdin >= this.stdin.length) {
-      this.exports.SKIP_throw_EndOfFile();
+  readStdInBytes = (len: int): Uint8Array => {
+    if (len <= 0 || this.current_stdin >= this.stdin.length) {
+      return new Uint8Array(0);
     }
-    while (this.stdin[this.current_stdin] !== endOfLine) {
-      if (this.current_stdin >= this.stdin.length) {
-        if (lineBuffer.length == 0) {
-          this.exports.SKIP_throw_EndOfFile();
-        } else {
-          return lineBuffer;
-        }
-      }
-      lineBuffer.push(this.stdin[this.current_stdin]!); // checked by preceding if
-      this.current_stdin++;
-    }
-    this.current_stdin++;
-    return lineBuffer;
-  };
-
-  readStdInToEnd = () => {
-    const lineBuffer = new Array<int>();
-    while (this.current_stdin < this.stdin.length) {
-      lineBuffer.push(this.stdin[this.current_stdin]!); // checked by while condition
-      this.current_stdin++;
-    }
-    return lineBuffer;
+    const end = Math.min(this.current_stdin + len, this.stdin.length);
+    const slice = this.stdin.subarray(this.current_stdin, end);
+    this.current_stdin = end;
+    return slice;
   };
 
   unwrapWasmException = (exn: unknown): unknown => {

@@ -10,14 +10,9 @@ import { Stream } from "./sk_types.js";
 import type * as Internal from "../skiplang-std/internal.js";
 
 class LinksImpl implements Links {
-  lineBuffer!: int[];
   lastTime!: int;
 
   constructor(private readonly env?: Environment) {}
-
-  SKIP_read_line_fill!: () => int;
-  SKIP_read_to_end_fill!: () => int;
-  SKIP_read_line_get!: (index: int) => int;
 
   SKIP_print_error!: (strPtr: ptr<Internal.String>) => void;
   SKIP_print_error_raw!: (strPtr: ptr<Internal.String>) => void;
@@ -143,20 +138,6 @@ class LinksImpl implements Links {
       return utils.exportString(env);
     };
 
-    this.SKIP_read_line_fill = () => {
-      this.lineBuffer = utils.readStdInLine();
-      return this.lineBuffer.length;
-    };
-    this.SKIP_read_to_end_fill = () => {
-      this.lineBuffer = utils.readStdInToEnd();
-      return this.lineBuffer.length;
-    };
-    this.SKIP_read_line_get = (i: int) => {
-      const line = this.lineBuffer[i];
-      if (line === undefined)
-        throw new Error(`Invalid read_line buffer index: ${i}`);
-      return line;
-    };
     this.SKIP_FileSystem_appendTextFile = (
       path: ptr<Internal.String>,
       contents: ptr<Internal.String>,
@@ -285,9 +266,6 @@ class Manager implements ToWasmManager {
       path: ptr<Internal.String>,
       contents: ptr<Internal.String>,
     ) => links.SKIP_FileSystem_appendTextFile(path, contents);
-    toWasm.SKIP_read_line_fill = () => links.SKIP_read_line_fill();
-    toWasm.SKIP_read_to_end_fill = () => links.SKIP_read_to_end_fill();
-    toWasm.SKIP_read_line_get = (index: int) => links.SKIP_read_line_get(index);
     toWasm.SKIP_setenv = (
       skName: ptr<Internal.String>,
       skValue: ptr<Internal.String>,
@@ -359,9 +337,6 @@ interface ToWasm {
     path: ptr<Internal.String>,
     contents: ptr<Internal.String>,
   ) => void;
-  SKIP_read_line_fill: () => int;
-  SKIP_read_to_end_fill: () => int;
-  SKIP_read_line_get: (index: int) => int;
   SKIP_setenv: (
     skName: ptr<Internal.String>,
     skvalue: ptr<Internal.String>,
