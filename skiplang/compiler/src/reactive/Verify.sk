@@ -34,8 +34,7 @@ fun usedValues(i: IR.Instr): Array<IR.ValueId> {
   | IR.IntNe(_, a, b) -> Array[a, b]
   | IR.Yield(vs) -> vs
   | IR.DebugValue(_, _, vs, _, _, _) -> vs
-  | IR.GcNote _ -> Array[]
-  | IR.GcCollect(note, _, _, escapes, _) -> Array[note].concat(escapes)
+  | IR.GcCollect(_, _, escapes, _) -> escapes
   | IR.Spill(_, v) -> Array[v]
   | IR.Reload _ -> Array[]
   }
@@ -55,7 +54,6 @@ fun definedValues(i: IR.Instr): Array<IR.ValueId> {
   | IR.Reinterpret(r, _, _)
   | IR.IntNe(r, _, _)
   | IR.LandingPad(r)
-  | IR.GcNote(r)
   | IR.Reload(r, _, _) ->
     Array[r]
   | IR.Call(results, _, _, _) -> results.map(r -> r.i0)
@@ -288,7 +286,7 @@ fun checkWithLookup(f: IR.Function, isKnown: IR.FunId -> Bool): Array<String> {
       | IR.Spill(slot, _)
       | IR.Reload(_, _, slot) ->
         checkSlot(slot, bi, idx)
-      | IR.GcCollect(_, slots, stackObjects, _, _) ->
+      | IR.GcCollect(slots, stackObjects, _, _) ->
         for (slot in slots) checkSlot(slot, bi, idx);
         for (obj in stackObjects) {
           if (!stackObjectIds.contains(obj.id)) {

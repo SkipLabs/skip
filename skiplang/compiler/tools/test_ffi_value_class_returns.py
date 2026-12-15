@@ -703,38 +703,6 @@ class FfiValueClassReturnTests(unittest.TestCase):
         self.assertIn('name: "2"', m2)
         self.assertIn("offset: 128", m2)
 
-    def test_ir_invariants_nogc_and_legacy(self):
-        for name, extra in (
-            ("nogc", ["--no-gc"]),
-            ("legacy", ["--no-incremental-backend"]),
-        ):
-            ll_path = self.root / f"out_{name}.ll"
-            self.run_skc(
-                "--emit=llvm-ir",
-                *extra,
-                "--export-function-as",
-                "main=skip_main",
-                "-O0",
-                "-o",
-                str(ll_path),
-                str(self.source),
-            )
-            self.assert_ir_valid(ll_path)
-            ir = ll_path.read_text()
-            self.assertNotRegex(ir, r"(zeroext|signext)\s*\{")
-            self.assertRegex(
-                ir, r"define\b.*\{\s*i8,\s*ptr,\s*ptr\s*\}\s*@sk_export_step\("
-            )
-            self.assertRegex(
-                ir, r"define\b.*\{\s*i1,\s*i8,\s*i16\s*\}\s*@sk_export_flags\("
-            )
-            self.assertRegex(
-                ir, r"declare\b.*\{\s*i8,\s*ptr,\s*ptr\s*\}\s*@ll_make_step\("
-            )
-            self.assertRegex(
-                ir, r"declare\b.*\{\s*i64,\s*ptr\s*\}\s*@c_make_pair\("
-            )
-
     def _run_runtime_case(self, tag, skc_flags, expect_bounded, env_extra=None):
         archive = self.build_helper_archive()
         binary = self.root / f"bin_{tag}"
@@ -798,38 +766,6 @@ class FfiValueClassReturnTests(unittest.TestCase):
             match, f"Missing GC stats in stderr:\n{res.stderr}"
         )
         self.assertGreaterEqual(int(match.group(1)), 10)
-
-    def test_runtime_gc_cgu4_o2(self):
-        self._run_runtime_case(
-            "gc_cgu4_o2",
-            ["-O2", "--codegen-units=4"],
-            expect_bounded=True,
-            env_extra={"SK_GC_STRESS": "1", "SK_GC_VERIFY_WB": "1"},
-        )
-
-    def test_runtime_nogc_o0(self):
-        self._run_runtime_case(
-            "nogc_o0", ["--no-gc", "-O0"], expect_bounded=False
-        )
-
-    def test_runtime_nogc_o2(self):
-        self._run_runtime_case(
-            "nogc_o2", ["--no-gc", "-O2"], expect_bounded=False
-        )
-
-    def test_runtime_legacy_o0(self):
-        self._run_runtime_case(
-            "legacy_o0",
-            ["--no-incremental-backend", "-O0"],
-            expect_bounded=False,
-        )
-
-    def test_runtime_legacy_o2(self):
-        self._run_runtime_case(
-            "legacy_o2",
-            ["--no-incremental-backend", "-O2"],
-            expect_bounded=False,
-        )
 
     def test_rejects_named_value_class_at_ffi_boundaries(self):
         compiler = os.environ["SKC_FUNCTION_TEST_COMPILER"]

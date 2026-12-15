@@ -37,7 +37,7 @@ def main():
     parser.add_argument("--host-wrapper", type=Path, required=True)
     parser.add_argument("--skargo", type=Path, required=True)
     parser.add_argument(
-        "--mode", choices=["reactive", "sequential"], required=True
+        "--mode", choices=["reactive", "one-shot"], required=True
     )
     parser.add_argument(
         "--case",
@@ -162,7 +162,7 @@ def main():
         )
     flags = {
         "reactive": [],
-        "sequential": ["--skcopt=--no-incremental-backend"],
+        "one-shot": ["--one-shot"],
     }[args.mode]
     flags += ["--skcopt=" + flag for flag in args.skc_option]
     args.command = [

@@ -30,6 +30,53 @@ mutable base class FunInfoCommon{
   gfunction: GFunctionName,
 }
 
+value class ConstID() uses TypeSafeID<String> {
+  const none: ConstID = ConstID(".none.");
+}
+
+class UTF8String{
+  utf8: Array<UInt8>,
+  string: String,
+} uses Hashable, Orderable, Show {
+  static fun make(string: String): UTF8String {
+    utf8 = string.utf8();
+    UTF8String{utf8, string}
+  }
+
+  fun compare(other: UTF8String): Order {
+    this.utf8.compare(other.utf8)
+  }
+
+  fun +(other: UTF8String): UTF8String {
+    utf8 = this.utf8.concat(other.utf8);
+    string = this.string + other.string;
+
+    UTF8String{utf8, string}
+  }
+
+  fun countCharacters(): Int {
+    this.utf8.foldl(
+      (acc, ch) -> {
+        // Continuation bytes look like 10xxxxxx.
+        acc + (if (ch.ushr(6) != 0x2) 1 else 0)
+      },
+      0,
+    )
+  }
+
+  fun toString(): String {
+    this.string
+  }
+
+  fun hash(): Int {
+    this.utf8.hash()
+  }
+
+  fun hashToEmit(): UInt32 {
+    UInt32::truncate(this.string.hash())
+  }
+}
+
 base class ClassKind extends GClassKind {
   children =
   | KBase()

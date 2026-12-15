@@ -50,10 +50,8 @@ EXPECTED_SECONDS = {
     "test_archive_index": 193.0,
     "test_reactive_incremental": 180.9,
     "test_ffi_value_class_returns": 178.4,
-    "test_codegen_units": 160.0,
     "test_release_pipeline": 100.0,
     "test_final_base_devirt": 88.3,
-    "test_sequential_checkpoints": 71.7,
     "test_reactive_mode_parity": 46.4,
     "test_hot_reload": 30.0,
     "test_reactive_sklib_incremental": 28.0,
@@ -63,6 +61,7 @@ EXPECTED_SECONDS = {
     "test_persistent_census": 0.3,
     "test_branch_replay": 0.3,
     "test_incremental_profile": 0.2,
+    "test_promote_cgus": 0.2,
     "test_parallel_clang_accounting": 0.1,
     "test_llvm_artifact_diff": 0.1,
 }

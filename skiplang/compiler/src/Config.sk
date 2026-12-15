@@ -40,17 +40,6 @@ private fun default_lib_name(output: ?String): String {
   }
 }
 
-// Keep discovery captures independent of emission options. Experimental
-// discovery algorithms are explicit inputs and have fresh-cache policy guards.
-value class SpecializationConfig{
-  ptrBitSize: Int,
-  indexedClassVariance: Bool = false,
-  streamClassConflicts: Bool = false,
-  classGroupHints: Bool = false,
-  sequential: Bool = false,
-  phased: Bool = false,
-}
-
 class Config{
   release: Bool,
   verbose: Bool,
@@ -74,51 +63,12 @@ class Config{
   mcpu: ?String = None(),
   optLevel: Int,
   asan: Bool,
-  autogc: Bool,
-  localGC: Bool = false,
   sampleRate: Int,
-  // NOTE: Using fully specialized class names yields more detailed stats
-  // info, but inhibits sharing, which increases compilation time and
-  // binary sizes.
-  useSpecializedNames: Bool,
   check: Bool,
   no_link: Bool,
   stopAfterSpecialization: Bool,
-  // Use the reactive incremental backend (src/reactive/) when true, or the
-  // sequential backend when --no-incremental-backend is passed.
-  incrementalBackend: Bool = true,
   // Run without persistent state.db via one-shot SKStore Context.
   oneShot: Bool = false,
-  // Always false: the legacy incremental specializer mode was replaced by the
-  // reactive backend. Kept as a field so legacy backend code remains intact.
-  incrementalSpecialization: Bool = false,
-  // True when the phased SKStore.runPipeline driver runs this invocation;
-  // set by runCompilerPipeline, not by command-line options.
-  phased: Bool = false,
-  collectionEmission: Bool = false,
-  stableFunctionSymbols: Bool = false,
-  stableFunctionDeclarations: Bool = false,
-  stableVTableSlots: Bool = false,
-  vtableReceiverHints: Bool = false,
-  splitSupportModule: Bool = false,
-  codegenUnits: Int = 1,
-  balancedFunctionModules: Bool = false,
-  collectionFunctions: Bool = false,
-  collectionClasses: Bool = false,
-  collectionClassHeaders: Bool = false,
-  nativeEmissionConcat: Bool = false,
-  emissionTextSpans: Bool = false,
-  trackedClosureBodies: Bool = false,
-  compactSpecializer: Bool = false,
-  partitionClasses: Bool = false,
-  streamClassConflicts: Bool = false,
-  classGroupHints: Bool = false,
-  optimizerCalleeSummaries: Bool = false,
-  sharedCalleeViews: Bool = false,
-  preciseArraySlots: Bool = false,
-  // Set only for local semantic computations wrapped by Verify.withSourcePositions.
-  // Successful checks do not consume coordinates; failures resolve them there.
-  deferVerifierDiagnostics: Bool = false,
   stackAlign: Int,
   stackAlignStr: String,
   ptrByteSize: Int,
@@ -145,14 +95,8 @@ class Config{
     archiveCache: ?mutable Sklib.MetadataCache = None(),
   ): this {
     optConfig = Optimize.Config::make(
-      results.getBool("dce"),
-      results.getBool("peephole"),
-      results.getBool("bounds"),
-      results.getBool("control"),
-      results.getBool("regpromote"),
       results.getBool("inline"),
       results.getBool("ipa"),
-      results.getBool("goto"),
       results.getBool("verify"),
     );
     release = results.getBool("release");
@@ -281,15 +225,17 @@ class Config{
     );
     // profilePath = results.getString("profile-path");
     asan = results.getBool("asan");
-    autogc = results.getBool("autogc");
-    sampleRate = results.getString("sample-rate").toInt();
-    useSpecializedNames = results.getBool("use-specialized-names");
+    sampleRateStr = results.getString("sample-rate");
+    sampleRate = sampleRateStr.toIntOption() match {
+    | Some(n) -> n
+    | None() ->
+      print_error("Invalid --sample-rate: " + sampleRateStr + "\n");
+      skipExit(1)
+    };
     check = results.getBool("check");
     no_link = !results.getBool("link");
     stopAfterSpecialization = results.getBool("stop-after-specialization");
-    incrementalBackend = results.getBool("incremental-backend");
     oneShot = results.getBool("one-shot") && !check;
-    localGC = incrementalBackend && results.getBool("gc");
 
     exportAs = mutable UnorderedMap[];
     for (f in exportedAsFunctions) {
@@ -348,26 +294,6 @@ class Config{
     };
     canonize_paths = results.getBool("canonize-paths");
     cwd = WorkingDirectory::create(canonize_paths);
-    codegenUnitsRaw = results.maybeGetString("codegen-units") match {
-    | Some(v) -> Some(v)
-    | None() ->
-      Environ.varOpt("SKC_CODEGEN_UNITS").flatMap(v -> {
-        trimmed = v.trim();
-        if (trimmed.isEmpty()) None() else Some(trimmed)
-      })
-    };
-    codegenUnits = codegenUnitsRaw match {
-    | None() -> 1
-    | Some(raw) ->
-      raw.toIntOption() match {
-      | Some(n) if (n >= 1 && n <= 256) -> n
-      | _ ->
-        print_error(
-          `Invalid --codegen-units: ${raw} (expected integer in 1..256)\n`,
-        );
-        skipExit(2)
-      }
-    };
     static{
       release,
       verbose,
@@ -391,17 +317,11 @@ class Config{
       mcpu,
       optLevel,
       asan,
-      autogc,
-      localGC,
       sampleRate,
-      useSpecializedNames,
       check,
       no_link,
       stopAfterSpecialization,
-      incrementalBackend,
       oneShot,
-      splitSupportModule => results.getBool("split-support-module"),
-      codegenUnits,
       stackAlign,
       stackAlignStr,
       ptrByteSize,
@@ -432,30 +352,6 @@ class Config{
 
   fun clangCpuArgs(): Array<String> {
     clangCpuArgsForTarget(this.target, this.mcpu)
-  }
-
-  fun specializationConfig(): SpecializationConfig {
-    SpecializationConfig{
-      ptrBitSize => this.ptrBitSize,
-      indexedClassVariance => this.incrementalSpecialization &&
-        Environ.varOpt("SKC_INDEX_VARIANCE").isSome(),
-      streamClassConflicts => this.incrementalSpecialization &&
-        this.partitionClasses &&
-        this.streamClassConflicts,
-      classGroupHints => this.incrementalSpecialization &&
-        this.partitionClasses &&
-        this.classGroupHints,
-      sequential => !this.incrementalSpecialization,
-      phased => this.phased,
-    }
-  }
-
-  fun needsIRSourcePositions(): Bool {
-    this.debug ||
-      this.disasmAll ||
-      this.disasmAnnotated ||
-      !this.disasmFunctions.isEmpty() ||
-      !this.disasmFiles.isEmpty()
   }
 
   // FileCache consumes source text, mtimes and package environments separately.
@@ -505,8 +401,6 @@ class Config{
       output => "",
       no_link => false,
       stopAfterSpecialization => false,
-      codegenUnits => 1,
-      splitSupportModule => false,
       verbose => false,
     }
   }
@@ -591,6 +485,33 @@ fun clangCpuArgsForTarget(target: String, mcpu: ?String): Array<String> {
       Array[`-mcpu=${cpu}`]
     }
   | None() -> Array[]
+  }
+}
+
+module end;
+
+module Optimize;
+
+// Optimizer config. Individual reactive passes can be enabled or disabled
+// from the command line.
+mutable class Config private {
+  mutable inline: Int,
+  mutable ipa: Int,
+  mutable verify: Bool,
+} {
+  private const kOptIPA: Int = 0x40;
+  private const kOptInline: Int = 0x80;
+
+  readonly fun chill(): this {
+    static{inline => this.inline, ipa => this.ipa, verify => this.verify}
+  }
+
+  static fun make(inline: Bool, ipa: Bool, verify: Bool): this {
+    Config{
+      inline => if (inline) static::kOptInline else 0,
+      ipa => if (ipa) static::kOptIPA else 0,
+      verify => verify,
+    }
   }
 }
 

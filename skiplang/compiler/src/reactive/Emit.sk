@@ -388,7 +388,7 @@ private fun isSelfTailCallFrom(
         }
       | IR.Reload(r, _, slot) ->
         gcSlot.maybeGet(slot).each(k -> slotOf.set(r.id, k))
-      | IR.GcCollect(_, _, _, _, false)
+      | IR.GcCollect(_, _, _, false)
       | IR.DebugValue _
       | IR.Const _ ->
         void
@@ -514,10 +514,10 @@ fun computeConstValues(
 }
 
 // Compute the byte stride of one piece in a coalesced allocation batch.
-// Under `--gc`, every heap object must be at least SK_GC_MIN_ALLOC (24) bytes
-// and aligned to an 8-byte GC granule on both 64-bit and wasm32.
-fun coalescedPieceSize(rawBytes: Int, localGC: Bool): Int {
-  if (localGC) max(24, L.roundUp(rawBytes, 8)) else rawBytes
+// Every heap object must be at least SK_GC_MIN_ALLOC (24) bytes and aligned
+// to an 8-byte GC granule on both 64-bit and wasm32.
+fun coalescedPieceSize(rawBytes: Int): Int {
+  max(24, L.roundUp(rawBytes, 8))
 }
 
 // Group 8-byte-aligned coalesced sub-object byte offsets (`> 0`) into 512-byte
@@ -661,7 +661,6 @@ mutable class FunEmitter(
   mutable ptrSize: Int = 8,
   mutable isWasm: Bool = false,
   mutable disasm: Bool = false,
-  mutable localGC: Bool = false,
   mutable hasGCFrame: Bool = false,
   mutable hasSavedGCFrame: Bool = false,
   mutable hasGCRegion: Bool = false,
@@ -1056,18 +1055,15 @@ mutable class FunEmitter(
       }
     };
     addPiece = (id: Int, rawBytes: Int, hasRefs: Bool) -> {
-      // Under `--gc`, every heap object must be at least SK_GC_MIN_ALLOC (24)
-      // bytes and 8-byte granule-aligned (matching preamble{32,64}.ll and
-      // gc_heap.c on both 64-bit and wasm32), and only same-kind (both SCAN or
-      // both NOSCAN) allocations share a bump cursor / 64 KiB block.
-      n = coalescedPieceSize(rawBytes, this.localGC);
+      // Every heap object must be at least SK_GC_MIN_ALLOC (24) bytes and
+      // 8-byte granule-aligned (matching preamble{32,64}.ll and gc_heap.c on
+      // both 64-bit and wasm32), and only same-kind (both SCAN or both NOSCAN)
+      // allocations share a bump cursor / 64 KiB block.
+      n = coalescedPieceSize(rawBytes);
       if (n >= kLimit) {
         flush()
       } else {
-        if (
-          size + n >= kLimit ||
-          (this.localGC && chunk >= 0 && hasRefs != chunkHasRefs)
-        ) {
+        if (size + n >= kLimit || (chunk >= 0 && hasRefs != chunkHasRefs)) {
           flush()
         };
         if (chunk < 0) {
@@ -1087,7 +1083,6 @@ mutable class FunEmitter(
       if (!visited.maybeInsert(b.id.id)) break void;
       for (instr in b.instrs) {
         instr match {
-        | IR.GcNote _
         | IR.GcCollect _
         | IR.With _
         | IR.Yield _ ->
@@ -1166,19 +1161,15 @@ mutable class FunEmitter(
       )
     | None() ->
       total = this.allocChunkSize.maybeGet(valueId).default(bytes);
-      allocFn = if (this.localGC) {
-        if (hasRefs) {
-          "@SKIP_gc_alloc_scan_inl"
-        } else {
-          "@SKIP_gc_alloc_noscan_inl"
-        }
+      allocFn = if (hasRefs) {
+        "@SKIP_gc_alloc_scan_inl"
       } else {
-        "@SKIP_Obstack_alloc"
+        "@SKIP_gc_alloc_noscan_inl"
       };
       this.line(`${mem} = call ptr ${allocFn}(${this.ptrIntTy()} ${total})`);
       if (this.allocChunkSize.containsKey(valueId)) {
         this.allocChunkReg.set(valueId, mem);
-        if (this.localGC && !this.isWasm) {
+        if (!this.isWasm) {
           this.allocChunkOffsets.maybeGet(valueId).each(offs -> {
             singleFn = if (hasRefs) {
               "@SKIP_gc_set_alloc_bit_scan_inl"
@@ -1253,7 +1244,7 @@ mutable class FunEmitter(
       for (instr in b.instrs) {
         instr match {
         | IR.NewObject(r, _, _, true) -> localObjs.insert(r.id)
-        | IR.GcCollect(_, _, stackObjects, _, _) ->
+        | IR.GcCollect(_, stackObjects, _, _) ->
           // ReactiveVerify.usedValues(GcCollect) omits stackObjects; record
           // them so a stack box scanned outside an arm chain is never treated
           // as arm-private.
@@ -1532,7 +1523,7 @@ mutable class FunEmitter(
   // clears all previously tracked young values so an object that may have been
   // promoted to OLD never skips its generational write barrier.
   mutable fun planYoungWrites(): void {
-    if (!this.localGC || this.optLevel == 0 || this.f.blocks.isEmpty()) {
+    if (this.optLevel == 0 || this.f.blocks.isEmpty()) {
       return void
     };
     // Fast early exit: most functions either never allocate on the heap or
@@ -1690,8 +1681,7 @@ mutable class FunEmitter(
         | IR.ZeroExtend _
         | IR.Reinterpret _
         | IR.IntNe _
-        | IR.DebugValue _
-        | IR.GcNote _ ->
+        | IR.DebugValue _ ->
           void
         | IR.Cast(r, _, x)
         | IR.Freeze(r, _, x) ->
@@ -3057,7 +3047,6 @@ mutable class FunEmitter(
         v = a(i + 2);
         this.store(this.ty(args[i + 2]), v, elem, s.offset);
         if (
-          this.localGC &&
           s.scalar is IR.SGCPointer() &&
           !this.youngWrites.contains((this.curBlockId, this.curInstrIdx)) &&
           v != "null" &&
@@ -3106,7 +3095,7 @@ mutable class FunEmitter(
         this.line(
           `call void @llvm.memmove.p0.p0.i64(ptr ${dstPtr}, ptr ${srcPtr}, i64 ${bytes}, i1 false)`,
         );
-        if (this.localGC && l.hasRefs() && !isYoungDst) {
+        if (l.hasRefs() && !isYoungDst) {
           wbHdr = this.freshLabel("blit.wb");
           wbBody = this.freshLabel("blit.wb.body");
           idx = this.fresh();
@@ -3174,32 +3163,28 @@ mutable class FunEmitter(
         mem = this.fresh();
         // Skip redundant zero-fill when element layout has no alignment/tail
         // padding gaps (preserving raw-byte native_eq/SKIP_hash invariants) and:
-        // - `Unsafe.array_make_uninit`: either `!localGC` or `!l.hasRefs()`
-        //   (under `--gc` with GC pointers, an initializer closure may trigger
-        //   GC mid-loop so uninitialized slots must remain null), OR
+        // - `Unsafe.array_make_uninit`: `!l.hasRefs()` (with GC pointers, an
+        //   initializer closure may trigger GC mid-loop so uninitialized slots
+        //   must remain null), OR
         // - `Array::unsafe_make_nozero`: caller fills all slots in a
         //   non-allocating loop with zero GC safepoints.
         skipZero =
           !l.hasGaps() &&
           (id.name match {
-          | "Unsafe.array_make_uninit" -> !this.localGC || !l.hasRefs()
+          | "Unsafe.array_make_uninit" -> !l.hasRefs()
           | "Array::.ConcreteMetaImpl::unsafe_make_nozero" -> true
           | _ -> false
           });
         allocFn = if (skipZero) {
-          if (this.localGC) {
-            if (l.hasRefs()) {
-              "@SKIP_gc_alloc_scan_inl"
-            } else {
-              "@SKIP_gc_alloc_noscan_inl"
-            }
+          if (l.hasRefs()) {
+            "@SKIP_gc_alloc_scan_inl"
           } else {
-            "@SKIP_Obstack_alloc"
+            "@SKIP_gc_alloc_noscan_inl"
           }
-        } else if (this.localGC) {
-          if (l.hasRefs()) "@SKIP_gc_calloc_scan" else "@SKIP_gc_calloc_noscan"
+        } else if (l.hasRefs()) {
+          "@SKIP_gc_calloc_scan"
         } else {
-          "@SKIP_Obstack_calloc"
+          "@SKIP_gc_calloc_noscan"
         };
         if (this.isWasm) {
           total32 = this.fresh();
@@ -3423,7 +3408,6 @@ mutable class FunEmitter(
       v = this.v(value);
       this.store(this.ty(value), v, this.v(obj), s.offset);
       if (
-        this.localGC &&
         s.scalar is IR.SGCPointer() &&
         !this.stackBoxes.containsKey(obj.id) &&
         !this.stackAllocated.contains(obj.id) &&
@@ -3581,37 +3565,24 @@ mutable class FunEmitter(
         );
         this.line("call void @__cxa_end_catch()")
       };
-      if (this.localGC) {
-        if (this.hasGCFrame) {
-          this.line("call void @SKIP_gc_restore_frame(ptr %gcframe)")
-        } else if (this.hasSavedGCFrame) {
-          this.line("call void @SKIP_gc_restore_frame(ptr %gcframe.saved)")
-        };
-        this.line("call void @SKIP_gc_set_exn_root(ptr null)")
-      }
+      if (this.hasGCFrame) {
+        this.line("call void @SKIP_gc_restore_frame(ptr %gcframe)")
+      } else if (this.hasSavedGCFrame) {
+        this.line("call void @SKIP_gc_restore_frame(ptr %gcframe.saved)")
+      };
+      this.line("call void @SKIP_gc_set_exn_root(ptr null)")
     | IR.DebugValue(name, t, values, paths, byRef, scope) ->
       invariant(scope == this.instrScope, "DebugValue scope mismatch");
       this.emitDebugValue(name, t, values, paths, byRef, this.instrPos, scope)
-    | IR.GcNote(r) ->
-      this.line(
-        `${this.define(
-          r,
-          ReactiveShapes.ty(O.gtNonGCPointer),
-        )} = call ptr @SKIP_Obstack_note_inl()`,
-      )
     | IR.Spill(slot, v) ->
       this.line(`store ptr ${this.v(v)}, ptr %gcslot.${slot}`)
     | IR.Reload(r, ty, slot) ->
       this.line(`${this.define(r, ty)} = load ptr, ptr %gcslot.${slot}`)
-    | IR.GcCollect(note, slots, objects, escapes, manual) ->
-      if (this.localGC) {
-        if (manual) {
-          this.line("call void @SKIP_gc_collect()")
-        } else if (!this.hasGCRegion) {
-          this.line("call void @SKIP_gc_collect_minor()")
-        }
-      } else {
-        this.emitCollect(note, slots, objects, escapes, manual)
+    | IR.GcCollect(_, _, _, manual) ->
+      if (manual) {
+        this.line("call void @SKIP_gc_collect()")
+      } else if (!this.hasGCRegion) {
+        this.line("call void @SKIP_gc_collect_minor()")
       }
     | IR.Yield _ -> invariant_violation(`${instr} outside of a coroutine body`)
     }
@@ -3644,74 +3615,6 @@ mutable class FunEmitter(
       }
     };
     mem
-  }
-
-  // A collection (ReactiveGC), with the runtime functions of the existing
-  // backend (src/gc.sk): one root, or a stack buffer of roots. Roots are the
-  // root slots, the GC pointer fields of live stack objects, and the escape
-  // parameters; the moved values are written back to the slots and fields.
-  mutable fun emitCollect(
-    note: IR.ValueId,
-    slots: Array<Int>,
-    objects: Array<IR.ValueId>,
-    escapes: Array<IR.ValueId>,
-    manual: Bool,
-  ): void {
-    // (address holding the root, whether to write the moved value back)
-    roots = mutable Vector<(String, Bool)>[];
-    for (slot in slots) roots.push((`%gcslot.${slot}`, true));
-    for (obj in objects) {
-      ty = this.irTy(obj);
-      l = this.layout(ty.cls);
-      mem = this.ensureStackSlot(obj, ty);
-      for (s in l.slots) {
-        if (s.scalar is IR.SGCPointer _) {
-          roots.push((this.addr(mem, this.objHeaderSize() + s.offset), true))
-        }
-      }
-    };
-    for (e in escapes) {
-      tmp = this.fresh();
-      this.slots.w(`  ${tmp} = alloca ptr, align 8\n`);
-      this.line(`store ptr ${this.v(e)}, ptr ${tmp}`);
-      roots.push((tmp, false))
-    };
-    prefix = if (manual) "@SKIP_Obstack_" else "@SKIP_Obstack_inl_";
-    nv = this.v(note);
-    roots.size() match {
-    | 0 ->
-      if (manual) {
-        // collect0 is not in the runtime: collect with an empty buffer.
-        this.line(`call void @SKIP_Obstack_collect(ptr ${nv}, ptr null, i64 0)`)
-      } else {
-        this.line(`call void @SKIP_Obstack_inl_collect0(ptr ${nv})`)
-      }
-    | 1 if (!manual) ->
-      (addr, back) = roots[0];
-      v = this.fresh();
-      this.line(`${v} = load ptr, ptr ${addr}`);
-      moved = this.fresh();
-      this.line(
-        `${moved} = call ptr @SKIP_Obstack_inl_collect1(ptr ${nv}, ptr ${v})`,
-      );
-      if (back) this.line(`store ptr ${moved}, ptr ${addr}`)
-    | n ->
-      buf = this.fresh();
-      this.slots.w(`  ${buf} = alloca [${n} x ptr], align ${this.ptrSize}\n`);
-      for ((i, root) in roots.items()) {
-        v = this.fresh();
-        this.line(`${v} = load ptr, ptr ${root.i0}`);
-        this.store("ptr", v, buf, i * this.ptrSize)
-      };
-      this.line(`call void ${prefix}collect(ptr ${nv}, ptr ${buf}, i64 ${n})`);
-      for ((i, root) in roots.items()) {
-        if (root.i1) {
-          v = this.fresh();
-          this.load(v, "ptr", buf, i * this.ptrSize);
-          this.line(`store ptr ${v}, ptr ${root.i0}`)
-        }
-      }
-    }
   }
 
   mutable fun emitTerminator(t: IR.Terminator): void {
@@ -3956,9 +3859,7 @@ mutable class FunEmitter(
       } else {
         this.v(e)
       };
-      if (this.localGC) {
-        this.line(`call void @SKIP_gc_set_exn_root(ptr ${ev})`)
-      };
+      this.line(`call void @SKIP_gc_set_exn_root(ptr ${ev})`);
       this.line(`call void @SKIP_throw(ptr ${ev})`);
       this.line("unreachable")
     | IR.Unreachable(
@@ -4006,7 +3907,6 @@ mutable class FunEmitter(
     // Hidden: called from the other object files of the executable.
     linkage = if (this.sig.external) "" else "hidden ";
     isGCRegion =
-      this.localGC &&
       f.kind == IR.KNormal() &&
       !f.blocks.isEmpty() &&
       !f.isIntrinsic() &&
@@ -4061,7 +3961,7 @@ mutable class FunEmitter(
     // Stack slots of the GC roots (ReactiveGC): shadow stack on Wasm32;
     // native 64-bit scans the native stack via `alloc_bits` (zero frame overhead).
     hasLandingPad = f.blocks.any(b -> b.instrs.any(i -> i is IR.LandingPad _));
-    if (this.localGC && this.isWasm && !f.gcSlots.isEmpty()) {
+    if (this.isWasm && !f.gcSlots.isEmpty()) {
       n = f.gcSlots.size();
       frameTy = `{ ptr, i32, i32, [${n} x ptr] }`;
       hdrBytes = this.ptrSize + 8;
@@ -4093,7 +3993,7 @@ mutable class FunEmitter(
       );
       this.!hasGCFrame = true
     } else {
-      if (this.localGC && hasLandingPad) {
+      if (hasLandingPad) {
         this.slots.w("  %gcframe.saved = call ptr @SKIP_gc_get_frame()\n");
         this.!hasSavedGCFrame = true
       };
@@ -4454,23 +4354,15 @@ fun computeFunctionChunk(
   sig = sigs.get(context, SKStore.SID(rawF.id.toString())).value;
   if (sig.kind == SExtern()) return void;
   conf = config.get(context, SKStore.IID(0)).value;
-  f = if (conf.localGC) {
-    if (conf.isWasm()) {
-      ReactiveGC.transformLocalGC(rawF, callee ->
-        amounts
-          .maybeGet(context, SKStore.SID(callee.toString()))
-          .map(a -> a.value == ReactiveAlloc.Nothing())
-          .default(false)
-      )
-    } else {
-      ReactiveGC.transformLocalGCNative(rawF)
-    }
+  f = if (conf.isWasm()) {
+    ReactiveGC.transformLocalGC(rawF, callee ->
+      amounts
+        .maybeGet(context, SKStore.SID(callee.toString()))
+        .map(a -> a.value == ReactiveAlloc.Nothing())
+        .default(false)
+    )
   } else {
-    amount = amounts
-      .maybeGet(context, SKStore.SID(rawF.id.toString()))
-      .map(a -> a.value)
-      .default(ReactiveAlloc.Unbounded());
-    ReactiveGC.transform(rawF, amount, conf.autogc)
+    ReactiveGC.transformLocalGCNative(rawF)
   };
   if (conf.optConfig.verify) {
     problems = ReactiveVerify.checkWithLookup(f, callee ->
@@ -4499,7 +4391,6 @@ fun computeFunctionChunk(
   e.!ptrSize = conf.ptrByteSize;
   e.!isWasm = conf.isWasm();
   e.!disasm = isDisasm(f, conf);
-  e.!localGC = conf.localGC;
   e.!effect = ReactiveEffects.effectOf(context, effects, f.id.toString());
   try {
     e.emitFunction()

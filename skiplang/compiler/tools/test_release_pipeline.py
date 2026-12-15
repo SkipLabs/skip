@@ -63,14 +63,13 @@ untracked fun main(): void {
             self.assertNotEqual(result.returncode, 0)
         return binary, result
 
-    def test_codegen_matches_sequential_backend(self):
-        # Reactive --one-shot (default with --gc, plus --no-gc obstack mode)
-        # matches sequential output.
+    def test_oneshot_codegen_modes(self):
+        # Reactive --one-shot matches cold non-one-shot output.
+        control, _ = self.compile("control")
+        self.assertEqual(subprocess.check_output([control]), b"23")
         for flags in (
             [],
             ["--no-inline", "--no-ipa"],
-            ["--local-gc"],
-            ["--no-gc"],
         ):
             with self.subTest(mode="reactive", flags=flags):
                 binary, result = self.compile(
@@ -79,52 +78,6 @@ untracked fun main(): void {
                 self.assertEqual(subprocess.check_output([binary]), b"23")
                 self.assertIn("next/frontend", result.stderr)
                 self.assertIn("next/update", result.stderr)
-                self.assertNotIn("release/assemble", result.stderr)
-
-        # Legacy sequential --one-shot (--no-incremental-backend) still works.
-        for flags in (
-            [],
-            ["--split-support-module"],
-            ["--no-inline", "--no-ipa"],
-        ):
-            with self.subTest(mode="sequential", flags=flags):
-                control, _ = self.compile(
-                    "control", "--no-incremental-backend", *flags
-                )
-                binary, result = self.compile(
-                    "one-shot",
-                    "--one-shot",
-                    "--no-incremental-backend",
-                    *flags,
-                )
-                self.assertEqual(subprocess.check_output([control]), b"23")
-                self.assertEqual(subprocess.check_output([binary]), b"23")
-                self.assertIn("release/assemble", result.stderr)
-                self.assertIn("release/optimize-2", result.stderr)
-                spans = [
-                    (int(start), int(end), kind, name)
-                    for start, end, kind, name in re.findall(
-                        r"##SPAN## (\d+) (\d+) (\S+) (\S+)", result.stderr
-                    )
-                ]
-                frontend_end = max(
-                    end
-                    for _, end, _, name in spans
-                    if name == "release/frontend"
-                )
-                outer_start = min(
-                    start
-                    for start, _, _, name in spans
-                    if name == "outer/makeOuter"
-                )
-                self.assertTrue(
-                    any(
-                        frontend_end <= start < end <= outer_start
-                        for start, end, kind, name in spans
-                        if kind == "store" and name == "region_collect"
-                    ),
-                    "Frontend must be reclaimed before eager outer conversion",
-                )
 
     def test_errors_then_repair_and_missing_output(self):
         self.source.write_text(self.SOURCE.replace("yield 3", "yield true"))
@@ -138,9 +91,7 @@ untracked fun main(): void {
         self.assertEqual(subprocess.check_output([binary]), b"23")
 
     def test_no_link_emits_usable_plan(self):
-        binary, result = self.compile(
-            "no-link", "--one-shot", "--no-link", "--split-support-module"
-        )
+        binary, result = self.compile("no-link", "--one-shot", "--no-link")
         lines = result.stdout.splitlines()
         command = lines[
             lines.index("---LINK_ARGS_BEGIN---")
@@ -212,31 +163,22 @@ untracked fun main(): void {
             success=False,
         )
         self.assertIn("cannot be combined", rejected.stderr)
-        _, rejected_gc_oneshot_seq = self.compile(
-            "invalid_gc_oneshot_seq",
-            "--local-gc",
-            "--one-shot",
-            "--no-incremental-backend",
-            success=False,
-        )
-        self.assertEqual(rejected_gc_oneshot_seq.returncode, 2)
-        self.assertIn("--local-gc", rejected_gc_oneshot_seq.stderr)
-        _, rejected_gc_seq = self.compile(
-            "invalid_gc_seq",
-            "--local-gc",
-            "--no-incremental-backend",
-            success=False,
-        )
-        self.assertEqual(rejected_gc_seq.returncode, 2)
-        self.assertIn("--local-gc", rejected_gc_seq.stderr)
-        _, rejected_gc_conflict = self.compile(
-            "invalid_gc_conflict",
-            "--local-gc",
-            "--no-gc",
-            success=False,
-        )
-        self.assertEqual(rejected_gc_conflict.returncode, 2)
-        self.assertIn("--no-gc", rejected_gc_conflict.stderr)
+        for idx, removed_flag in enumerate(
+            (
+                "--gc",
+                "--no-gc",
+                "--local-gc",
+                "--no-incremental-backend",
+                "--autogc",
+                "--no-autogc",
+            )
+        ):
+            with self.subTest(removed_flag=removed_flag):
+                _, res = self.compile(
+                    f"removed_flag_{idx}", removed_flag, success=False
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(removed_flag, res.stderr)
         binary, checked = self.compile(
             "checked", "--one-shot", "--check", "--init", str(database)
         )
@@ -288,7 +230,7 @@ untracked fun main(): void {
         binary, _ = self.compile("regions", "--one-shot")
         self.assertEqual(subprocess.check_output([binary]), b"ok")
 
-    def test_nontrivial_package_oneshot_matches_sequential(self):
+    def test_nontrivial_package_oneshot_matches_persistent(self):
         skiplang_dir = Path(__file__).resolve().parents[2]
         pkg_sources = sorted(
             str(p)
@@ -311,8 +253,8 @@ untracked fun main(): void {
         compiler = os.environ["SKC_FUNCTION_TEST_COMPILER"]
         outputs = {}
         for mode, extra in (
-            ("reactive", ["--one-shot"]),
-            ("sequential", ["--one-shot", "--no-incremental-backend"]),
+            ("oneshot", ["--one-shot"]),
+            ("persistent", ["--init", str(self.root / "pkg.db")]),
         ):
             binary = self.root / f"pkg-{mode}"
             result = subprocess.run(
@@ -334,8 +276,8 @@ untracked fun main(): void {
             )
             self.assertEqual(result.returncode, 0, result.stderr[-16000:])
             outputs[mode] = subprocess.check_output([binary])
-        self.assertEqual(outputs["reactive"], b"skip:1.2.3:true:false:true")
-        self.assertEqual(outputs["reactive"], outputs["sequential"])
+        self.assertEqual(outputs["oneshot"], b"skip:1.2.3:true:false:true")
+        self.assertEqual(outputs["oneshot"], outputs["persistent"])
 
 
 if __name__ == "__main__":
