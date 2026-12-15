@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Unit tests for .buildkite/generate_docker_publish.py and bin/ci_acr_login.sh."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import generate_docker_publish as gdp  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _git(cwd: Path, *args: str) -> None:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _commit_file(repo: Path, rel: str, content: str, msg: str) -> None:
+    p = repo / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    _git(repo, "add", rel)
+    _git(repo, "commit", "-q", "-m", msg)
+
+
+def test_entrypoint_yaml() -> None:
+    yml = (REPO_ROOT / ".buildkite/docker-publish.yml").read_text(
+        encoding="utf-8"
+    )
+    doc = yaml.safe_load(yml)
+    assert doc["agents"]["queue"] == gdp.QUEUE
+    assert len(doc["steps"]) == 1
+    setup = doc["steps"][0]
+    assert setup["key"] == "setup"
+    assert setup["env"]["BUILDKITE_SKIP_CHECKOUT"] == "true"
+    assert setup["secrets"] == {gdp.WARDEN_SECRET: gdp.WARDEN_SECRET}
+    assert "No Docker image inputs changed." in setup["command"]
+    assert "generate_docker_publish.py" in setup["command"]
+
+
+def test_path_filtering_and_force_modes() -> None:
+    saved_env = {
+        k: os.environ.pop(k, None)
+        for k in (
+            "SKIP_DOCKER_PUBLISH_FORCE",
+            "BUILDKITE_REBUILT_FROM_BUILD_ID",
+            "BUILDKITE_SOURCE",
+        )
+    }
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git(repo, "init", "-q", "-b", "main")
+            _commit_file(repo, "README.md", "init\n", "init")
+
+            # Root commit has no HEAD~1 -> fail safe to True.
+            assert gdp.should_publish(repo) is True
+
+            # Non-Docker changes must not trigger a publish.
+            for rel in (
+                "README.md",
+                "skiplang/prelude/tests/a.sk",
+                "skiplang/prelude/runtime/tests/a.c",
+                "skiplang/prelude/ts/a.ts",
+                "skiplang/prelude/README.md",
+                "examples/blogger/index.ts",
+            ):
+                _commit_file(repo, rel, f"change {rel}\n", f"touch {rel}")
+                assert (
+                    gdp.should_publish(repo) is False
+                ), f"{rel} should not trigger publish"
+
+            # Force triggers override unchanged diff.
+            assert gdp.should_publish(repo, force=True) is True
+            os.environ["SKIP_DOCKER_PUBLISH_FORCE"] = "1"
+            assert gdp.should_publish(repo) is True
+            del os.environ["SKIP_DOCKER_PUBLISH_FORCE"]
+
+            os.environ["BUILDKITE_REBUILT_FROM_BUILD_ID"] = "prev-build"
+            assert gdp.should_publish(repo) is True
+            del os.environ["BUILDKITE_REBUILT_FROM_BUILD_ID"]
+
+            os.environ["BUILDKITE_SOURCE"] = "ui"
+            assert gdp.should_publish(repo) is True
+            del os.environ["BUILDKITE_SOURCE"]
+
+            # Docker input changes must trigger a publish.
+            for rel in (
+                "Dockerfile",
+                "skiplang/Dockerfile",
+                "sql/Dockerfile",
+                "docker-bake.hcl",
+                ".dockerignore",
+                "bin/apt-install.sh",
+                "bin/ci_docker_publish.sh",
+                "bin/ci_acr_login.sh",
+                "skiplang/compiler/Makefile",
+                "skiplang/prelude/src/core/x.sk",
+                ".buildkite/docker-publish.yml",
+                ".buildkite/generate_docker_publish.py",
+            ):
+                _commit_file(repo, rel, f"change {rel}\n", f"touch {rel}")
+                assert (
+                    gdp.should_publish(repo) is True
+                ), f"{rel} should trigger publish"
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_generated_steps_and_yaml_roundtrip() -> None:
+    doc = gdp.generate_pipeline(REPO_ROOT, force=True)
+    rendered = gdp.dump_yaml(doc)
+    parsed = yaml.safe_load(rendered)
+    steps = {s["key"]: s for s in parsed["steps"]}
+    assert list(steps.keys()) == ["build-amd64", "build-arm64", "merge"]
+
+    for arch, rclass, plat in (
+        ("amd64", "cpu-8x32gi", "linux/amd64"),
+        ("arm64", "arm-8x16gi", "linux/arm64"),
+    ):
+        s = steps[f"build-{arch}"]
+        assert s["agents"]["resource_class"] == rclass
+        assert s["agents"]["queue"] == gdp.QUEUE
+        assert s["env"]["BUILDKITE_SKIP_CHECKOUT"] == "true"
+        assert s["env"]["DOCKER_HOST"] == "tcp://127.0.0.1:2375"
+        assert s["env"]["AZURE_TENANT_ID"] == gdp.AZURE_TENANT_ID
+        assert s["secrets"] == {gdp.WARDEN_SECRET: gdp.WARDEN_SECRET}
+        assert s["artifact_paths"] == [f"{gdp.META_ARTIFACT_DIR}/{arch}.json"]
+
+        sidecars = s["plugins"][0]["kubernetes"]["sidecars"]
+        assert len(sidecars) == 1
+        assert sidecars[0]["name"] == "dockerd"
+        assert sidecars[0]["image"] == gdp.DOCKERD_IMAGE
+        assert sidecars[0]["securityContext"] == {"privileged": True}
+        assert any(e["name"] == "POD_NAME" for e in sidecars[0]["env"])
+
+        cmd = s["command"]
+        assert "DOCKER_CONFIG=$(mktemp -d)" in cmd
+        assert "trap 'rm -rf \"$DOCKER_CONFIG\"' EXIT" in cmd
+        assert "--repository skip --perm contents:read" in cmd
+        assert "--repository skiplang-bootstrap --perm contents:read" in cmd
+        assert (
+            "bin/ci_acr_login.sh --registry mistralaishared.azurecr.io" in cmd
+        )
+        assert (
+            "bin/ci_docker_publish.sh build-arch --target ci-image "
+            "--image mistralaishared.azurecr.io/skip/ci "
+            f"{arch} {plat} {gdp.META_ARTIFACT_DIR}/{arch}.json"
+        ) in cmd
+
+    merge = steps["merge"]
+    assert merge["depends_on"] == ["build-amd64", "build-arm64"]
+    assert merge["agents"]["resource_class"] == "x86-2x4gi"
+    assert "plugins" not in merge
+    mcmd = merge["command"]
+    assert "DOCKER_CONFIG=$(mktemp -d)" in mcmd
+    assert "trap 'rm -rf \"$DOCKER_CONFIG\"' EXIT" in mcmd
+    assert "--flat" not in mcmd
+    assert (
+        f'buildkite-agent artifact download "{gdp.META_ARTIFACT_DIR}/*.json" .'
+        in mcmd
+    )
+    assert (
+        f"bin/ci_docker_publish.sh merge --expected-platforms 2 "
+        f"{gdp.META_ARTIFACT_DIR}" in mcmd
+    )
+
+
+def test_ci_acr_login_script() -> None:
+    script = REPO_ROOT / "bin/ci_acr_login.sh"
+
+    # Placeholder AZURE_CLIENT_ID must fail loudly.
+    bad = subprocess.run(
+        [str(script)],
+        env={
+            "PATH": os.environ["PATH"],
+            "AZURE_CLIENT_ID": gdp.AZURE_CLIENT_ID,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode != 0
+    assert "AZURE_CLIENT_ID" in bad.stderr
+
+    # Full OIDC -> Entra -> ACR exchange -> docker login flow with stubs.
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        log_file = tmp / "calls.log"
+        docker_cfg = tmp / "docker-cfg"
+        docker_cfg.mkdir()
+
+        def _write_stub(name: str, body: str) -> None:
+            p = bin_dir / name
+            p.write_text(body, encoding="utf-8")
+            p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+        _write_stub(
+            "buildkite-agent",
+            f"""#!/bin/bash
+echo "buildkite-agent $*" >> "{log_file}"
+echo "fake-oidc-jwt"
+""",
+        )
+        _write_stub(
+            "curl",
+            f"""#!/bin/bash
+body=$(cat)
+echo "curl $* | $body" >> "{log_file}"
+url="${{@: -1}}"
+case "$url" in
+  *oauth2/v2.0/token)
+    echo '{{"access_token":"fake-aad-token"}}'
+    ;;
+  *oauth2/exchange)
+    echo '{{"refresh_token":"fake-acr-refresh"}}'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+""",
+        )
+        _write_stub(
+            "docker",
+            f"""#!/bin/bash
+pw=$(cat)
+echo "docker $* | pw=$pw" >> "{log_file}"
+""",
+        )
+
+        test_client = "11111111-2222-3333-4444-555555555555"
+        proc = subprocess.run(
+            [str(script), "--registry", "mistralaishared.azurecr.io"],
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "AZURE_CLIENT_ID": test_client,
+                "AZURE_TENANT_ID": gdp.AZURE_TENANT_ID,
+                "DOCKER_CONFIG": str(docker_cfg),
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+        calls = log_file.read_text(encoding="utf-8").splitlines()
+        assert len(calls) == 4
+        assert (
+            "buildkite-agent oidc request-token --audience "
+            "api://AzureADTokenExchange"
+        ) in calls[0]
+        assert (
+            f"https://login.microsoftonline.com/{gdp.AZURE_TENANT_ID}"
+            "/oauth2/v2.0/token"
+        ) in calls[1]
+        assert "client_assertion=fake-oidc-jwt" in calls[1]
+        assert "https://mistralaishared.azurecr.io/oauth2/exchange" in calls[2]
+        assert "access_token=fake-aad-token" in calls[2]
+        acr_zero_guid = "-".join(
+            ["00000000", "0000", "0000", "0000", "000000000000"]
+        )
+        assert (
+            f"docker login mistralaishared.azurecr.io -u {acr_zero_guid} "
+            "--password-stdin | pw=fake-acr-refresh"
+        ) == calls[3]
+
+
+def main() -> int:
+    tests = [
+        test_entrypoint_yaml,
+        test_path_filtering_and_force_modes,
+        test_generated_steps_and_yaml_roundtrip,
+        test_ci_acr_login_script,
+    ]
+    for fn in tests:
+        fn()
+        print(f"ok   {fn.__name__}")
+    print("test_docker_publish.py: all passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
