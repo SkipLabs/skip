@@ -1,7 +1,7 @@
 # Specialization reproducers and measurements
 
 Supporting material for
-[`src/reactive/SPECIALIZATION.md`](../../../src/reactive/SPECIALIZATION.md).
+[`src/backend/SPECIALIZATION.md`](../../../src/backend/SPECIALIZATION.md).
 Not wired into any test runner yet.
 
 The programs use the `.sk.in` extension on purpose: skargo compiles every

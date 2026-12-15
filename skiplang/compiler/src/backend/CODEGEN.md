@@ -1,6 +1,6 @@
 # Code generation in the new backend
 
-Design of `Layout.sk` (classes) and `Emit.sk` (LLVM IR) in `src/reactive`.
+Design of `Layout.sk` (classes) and `Emit.sk` (LLVM IR) in `src/backend`.
 Nothing from the existing backend is reused (`src/Layout.sk`, `src/vtable.sk`,
 `src/lower.sk`, `src/AsmOutput.sk`...). The only external contracts are the
 C runtime (`prelude/runtime`) and its LLVM preamble

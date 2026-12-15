@@ -153,7 +153,7 @@ Reachability → Bodies (specialize generic ReactiveIR) → Emit → Link
 - `Templates` reads the generic `ReactiveIR` instead of the GIR.
 - `Bodies` substitutes type arguments in the generic `ReactiveIR`, instead of
   translating GIR.
-- `O.Converter` and every `O.*` type disappear from `src/reactive`.
+- `O.Converter` and every `O.*` type disappear from `src/backend`.
 
 ## 8. Steps
 

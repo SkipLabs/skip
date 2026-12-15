@@ -545,8 +545,8 @@ fi
 extra_tree_sitter=$extra_spec_tree_sitter
 if ! raw_changed \
      skiplang/tree-sitter-skip \
-     skiplang/compiler/src/SkipParser.sk \
-     skiplang/compiler/src/SkipLexer.sk \
+     skiplang/compiler/src/frontend/SkipParser.sk \
+     skiplang/compiler/src/frontend/SkipLexer.sk \
      .github/workflows/tree-sitter-skip.yml \
      bin/ci_tree_sitter.sh; then
   extra_tree_sitter=true
