@@ -25,6 +25,18 @@ WARDEN_BOOTSTRAP_REPO = "mistralai/skiplang-bootstrap"
 WARDEN_URL = "https://warden.globalaegis.net"
 WARDEN_SECRET = "X_PRIVATE_ACCESS_STAGING"
 
+# Azure Blob cross-build cache (Entra OIDC, no static keys).
+BK_AZURE_TENANT_ID = "4fbc1168-2984-4d17-af19-ac5138c2378e"
+BK_AZURE_CLIENT_ID = "ea37606f-6d41-4f6f-8f41-adf4668aaec0"
+BK_CACHE_CONTAINER_URL = (
+    "https://mistralaibkcacheswe.blob.core.windows.net/skip"
+)
+CACHE_ENV = {
+    "BK_AZURE_TENANT_ID": BK_AZURE_TENANT_ID,
+    "BK_AZURE_CLIENT_ID": BK_AZURE_CLIENT_ID,
+    "BK_CACHE_CONTAINER_URL": BK_CACHE_CONTAINER_URL,
+}
+
 # Logical resource tiers on ci-swedencentral-canary.
 RESOURCE_CLASSES = {
     "small": "x86-2x4gi",
@@ -194,6 +206,7 @@ JOBS: dict[str, dict[str, Any]] = {
         "label": ":typescript: check-ts",
         "size": "large",
         "submodules": False,
+        "caches": ["npm"],
         "timeout": 30,
         "commands": ["bin/ci_check_ts_matrix.sh"],
     },
@@ -202,6 +215,7 @@ JOBS: dict[str, dict[str, Any]] = {
         "size": "xlarge",
         "submodules": "bootstrap",
         "env": {"SKIP_CAPACITY": "12G"},
+        "caches": ["stage0"],
         "timeout": 90,
         "produces_workspace": True,
         "artifact_paths": ["skiplang/compiler/runs/**/*"],
@@ -253,6 +267,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKDB_DIFF_JOBS": "16",
         },
         "candidate_toolchain": True,
+        "caches": ["skdb-bin"],
         "timeout": 30,
         "log_files": ["/tmp/native-test.out"],
         "commands": ["make test-native"],
@@ -268,6 +283,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "PLAYWRIGHT_WORKERS": "12",
         },
         "candidate_toolchain": True,
+        "caches": ["skdb-bin", "npm", "playwright"],
         "timeout": 30,
         "test_results": True,
         "junit_env": {"PLAYWRIGHT_JUNIT_OUTPUT_NAME": "skdb-wasm.xml"},
@@ -285,6 +301,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKARGO_JOBS": "8",
         },
         "candidate_toolchain": True,
+        "caches": ["npm", "native"],
         "timeout": 30,
         "test_results": True,
         "junit_env": {"MOCHA_FILE": "skipruntime.xml"},
@@ -301,10 +318,10 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKARGO_ONE_SHOT": "1",
             "SKARGO_JOBS": "8",
         },
+        "caches": ["npm", "docker-so"],
         "timeout": 30,
         "commands": [
-            "cd skipruntime-ts/tests/native_addon_unreleased",
-            "./run.sh",
+            "(cd skipruntime-ts/tests/native_addon_unreleased && ./run.sh)",
         ],
     },
     "skipruntime-bun": {
@@ -319,6 +336,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKARGO_JOBS": "8",
         },
         "candidate_toolchain": True,
+        "caches": ["npm", "native"],
         "timeout": 30,
         "commands": [
             '[ "$(bun --version 2>/dev/null || true)" = "1.3.14" ] || npm install -g bun@1.3.14',
@@ -623,6 +641,91 @@ def _base_step(
     return step
 
 
+def cache_commands(
+    cache_name: str, job_key: str
+) -> tuple[list[str], list[str]]:
+    """Return (restore_lines, save_lines) for a named Azure Blob cache."""
+    if cache_name == "stage0":
+        return (
+            [
+                '_stage0_key="stage0-v2-$(bin/ci_stage0_cache.sh key)"',
+                'bin/ci_bk_cache.sh restore "$_stage0_key" .',
+                "if [ -d .stage0-runtime ]; then "
+                "rm -rf /tmp/stage0-runtime && "
+                "mv .stage0-runtime /tmp/stage0-runtime; fi",
+                "bin/ci_stage0_cache.sh refresh",
+            ],
+            [
+                "rm -rf .stage0-runtime",
+                "if [ -d /tmp/stage0-runtime ]; then "
+                "cp -a /tmp/stage0-runtime .stage0-runtime; fi",
+                'bin/ci_bk_cache.sh save "$_stage0_key" '
+                "skiplang/compiler/build skiplang/compiler/stage0 "
+                ".stage0-runtime",
+                "rm -rf .stage0-runtime",
+            ],
+        )
+    if cache_name == "skdb-bin":
+        return (
+            [
+                '_skdb_bin_key="skdb-bin-v1-$(bin/ci_skdb_bin_cache.sh key)"',
+                'bin/ci_bk_cache.sh restore "$_skdb_bin_key" .',
+                "bin/ci_skdb_bin_cache.sh touch",
+            ],
+            [
+                'bin/ci_bk_cache.sh save "$_skdb_bin_key" '
+                "sql/target/host/release/skdb",
+            ],
+        )
+    if cache_name == "playwright":
+        return (
+            [
+                'if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then',
+                "  _pw_ver=$(jq -er '.packages[\"node_modules/playwright\"].version' package-lock.json)",
+                '  _pw_key="playwright-v1-$(uname -m)-${_pw_ver}"',
+                '  bin/ci_bk_cache.sh restore "$_pw_key" "$HOME/.cache/ms-playwright"',
+                "fi",
+            ],
+            [
+                'if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then',
+                '  bin/ci_bk_cache.sh save "$_pw_key" -C "$HOME/.cache/ms-playwright" .',
+                "fi",
+            ],
+        )
+    if cache_name in ("native", "docker-so"):
+        return (
+            [
+                f'_native_key="skipruntime-{cache_name}-v1-'
+                f'$(bin/native_artifacts_cache_key.sh {cache_name})"',
+                'bin/ci_bk_cache.sh restore "$_native_key" .',
+            ],
+            [
+                'bin/ci_bk_cache.sh save "$_native_key" build '
+                "skipruntime-ts/wasm/dist/src/libskipruntime.wasm "
+                "skipruntime-ts/addon/build",
+            ],
+        )
+    if cache_name == "npm":
+        prefix = f"npm-v1-{job_key}-"
+        return (
+            [
+                "cp package-lock.json /tmp/npm-cache-key",
+                f'_npm_key="{prefix}'
+                "$(sha256sum </tmp/npm-cache-key | cut -d' ' -f1)\"",
+                f'bin/ci_bk_cache.sh restore "$_npm_key" "$HOME/.npm" '
+                f"--fallback-prefix {shlex.quote(prefix)}",
+                "bin/ci_npm_cache.sh mark || "
+                'echo "WARNING: marking failed; this job\'s save will evict less"',
+            ],
+            [
+                "bin/ci_npm_cache.sh prune 5 || "
+                'echo "WARNING: pruning failed; saving the cache as is"',
+                'bin/ci_bk_cache.sh save "$_npm_key" -C "$HOME/.npm" .',
+            ],
+        )
+    raise ValueError(f"Unknown cache recipe: {cache_name}")
+
+
 def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
     job = JOBS[key]
     deps = list(job.get("depends_on", []))
@@ -640,6 +743,12 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
     if job.get("test_results"):
         artifact_paths.append(f"{JUNIT_DIR}/*.xml")
 
+    caches: list[str] = list(job.get("caches", []))
+    env_map = dict(job.get("env", {}))
+    if caches:
+        for k, v in CACHE_ENV.items():
+            env_map.setdefault(k, v)
+
     cmds: list[str] = []
     cmds.extend(submodule_lines(job.get("submodules")))
     if job.get("consumes_workspace") or use_candidate:
@@ -654,7 +763,14 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         for var, filename in job["junit_env"].items():
             cmds.append(f'export {var}="$PWD/{JUNIT_DIR}/{filename}"')
 
+    save_cmds: list[str] = []
+    for cache_name in caches:
+        restore_lines, save_lines = cache_commands(cache_name, key)
+        cmds.extend(restore_lines)
+        save_cmds.extend(save_lines)
+
     cmds.extend(job["commands"])
+    cmds.extend(save_cmds)
 
     if job.get("produces_workspace"):
         archive_parent = str(Path(WORKSPACE_ARCHIVE).parent)
@@ -671,7 +787,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         job["size"],
         job.get("image", image),
         job["timeout"],
-        env=job.get("env"),
+        env=env_map or None,
         depends_on=deps,
         shards=job.get("shards", 1),
         sidecars=job.get("sidecars"),
