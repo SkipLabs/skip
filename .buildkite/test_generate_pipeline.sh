@@ -81,8 +81,11 @@ check "compiler source" \
   "backend-regressions compiler compiler-tests fast-checks skargo" \
   skiplang/compiler/src/case.sk
 check "tree-sitter grammar change" \
-  "fast-checks tree-sitter-skip" \
+  "fast-checks tree-sitter-skip tree-sitter-skip-rust" \
   skiplang/tree-sitter-skip/grammar.js
+check "ci_tree_sitter.sh change triggers JS and Rust tree-sitter jobs" \
+  "fast-checks tree-sitter-skip tree-sitter-skip-rust" \
+  bin/ci_tree_sitter.sh
 check "www markdown change triggers check-docs only" \
   "check-docs" \
   www/docs/intro.md
