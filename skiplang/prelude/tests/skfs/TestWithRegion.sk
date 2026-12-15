@@ -93,7 +93,7 @@ fun testWithRegionReclaimsAfterCaughtException(): void {
 }
 
 @test
-fun testWithRegionHelpersAndFolds(): void {
+fun testWithRegionHelpers(): void {
   // withRegionVoid normal + throw
   SKStore.withRegionVoid(() ~> {
     _ = Array::fillBy(128, i -> i.toString());
@@ -108,19 +108,21 @@ fun testWithRegionHelpersAndFolds(): void {
   };
   T.expectTrue(voidThrew);
 
-  // withRegionValue
-  val = SKStore.withRegionValue(() ~> "hello-" + 42);
-  T.expectEq(val, "hello-42");
-
   // withRegionLoop
   n = 0;
   loopRes = SKStore.withRegionLoop(() -> {
     !n = n + 1;
     if (n < 4) None() else Some(n * 10)
   });
-  T.expectEq(loopRes, 40);
+  T.expectEq(loopRes, 40)
+}
 
-  // readOnlyWithRegionFold / withRegionFold / withRegionFoldRec
+@test
+fun testDeprecatedRegionHelpers(): void {
+  // Backwards-compatibility checks for deprecated shims in DeprecatedRegions.sk.
+  val = SKStore.withRegionValue(() ~> "hello-" + 42);
+  T.expectEq(val, "hello-42");
+
   ctx = SKStore.Context::mcreate{};
   roSum = SKStore.readOnlyWithRegionFold(
     Some(ctx),
