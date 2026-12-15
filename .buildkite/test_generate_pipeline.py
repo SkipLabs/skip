@@ -40,6 +40,20 @@ def test_warden_checkout() -> None:
     )
     assert "/opt/ci-tools/bin/warden-cli github" in fc["command"]
     assert "git submodule update" not in fc["command"]
+    assert "skiplang-bootstrap" not in fc["command"]
+
+    comp = gp.build_job_step("compiler", candidate=False, image=img)
+    assert (
+        "--repository skiplang-bootstrap --perm contents:read"
+        in comp["command"]
+    )
+    assert (
+        "http.https://github.com/mistralai/skiplang-bootstrap.git.extraHeader"
+        in comp["command"]
+    )
+    assert (
+        "git submodule update --init --recursive --depth=1" in comp["command"]
+    )
 
 
 def test_sidecars_and_env_forwarding() -> None:
