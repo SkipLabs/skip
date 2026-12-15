@@ -4,29 +4,12 @@
 # Skips agent checkout (avoiding the dashboard-only git-mirrors PVC and
 # non-shallow submodule clones), checks out via /opt/ci-tools/bin/warden-cli,
 # and uploads the dynamically generated pipeline.
+#
+# To bump the CI image tag for all jobs, update `image:` on `setup` below —
+# `.buildkite/generate_pipeline.py` reads the pinned image from this file.
 
 agents:
   queue: ci-swedencentral-canary
-
-env:
-  CI_IMAGE_PREFIX: "mistralaibase.azurecr.io/dockerhub"
-  CI_IMAGE_TAG: "20261214-804df88ae522"
-  BUILDKITE_WARDEN_REPO: "mistralai/skip"
-  BUILDKITE_QUEUE_K8S: "ci-swedencentral-canary"
-  BUILDKITE_QUEUE_ARM64: "ci-swedencentral-canary"
-  BUILDKITE_RC_TINY: "x86-0.5x512mi"
-  BUILDKITE_RC_SETUP: "x86-1x2gi"
-  BUILDKITE_RC_SMALL: "x86-2x4gi"
-  BUILDKITE_RC_MEDIUM: "x86-4x8gi"
-  BUILDKITE_RC_LARGE: "cpu-8x32gi"
-  BUILDKITE_RC_XLARGE: "cpu-16x48gi"
-  BUILDKITE_RC_ARM64: "arm-8x16gi"
-  BUILDKITE_POSTGRES_IMAGE: "mistralaibase.azurecr.io/postgres:17"
-  BUILDKITE_DOCKERD_IMAGE: "mistralaibase.azurecr.io/library/docker:29.10.1-dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679"
-  BUILDKITE_DOCKERD_CONFIG_VOLUME: "dockerd-config"
-  BUILDKITE_BUILDKITD_IMAGE: "mistralaibase.azurecr.io/moby/buildkit:v0.33.1-rootless@sha256:f8a833b2de9d68e27f0815e4a737abdfaf8a2e4c615650557df11025101557b4"
-  BUILDKITE_BUILDKITD_CONFIG_VOLUME: "buildkitd-config"
-  BUILDKITE_SIDECAR_WORKSPACE_VOLUME: "workspace"
 
 steps:
   - label: ":pipeline: Generate skip CI pipeline"

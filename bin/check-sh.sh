@@ -43,8 +43,8 @@ run_merge_bot_selftest() {
   bin/merge-bot.sh --selftest
 }
 
-run_ci_test_render() {
-  PYTHONDONTWRITEBYTECODE=1 python3 ci/test_render.py
+run_buildkite_test_generate_py() {
+  PYTHONDONTWRITEBYTECODE=1 python3 .buildkite/test_generate_pipeline.py
 }
 
 run_ci_benchmarks_selftest() {
@@ -70,7 +70,7 @@ CHECK_NAMES=(
   "merge-bot --selftest"
   ".buildkite/test_generate_pipeline.sh"
   "shellcheck"
-  "ci/test_render.py"
+  ".buildkite/test_generate_pipeline.py"
   "benchmarks/test_harness.py"
   "bin/ci_benchmarks.py selftest"
   "benchmarks/run.py list"
@@ -79,7 +79,7 @@ CHECK_FUNCS=(
   run_merge_bot_selftest
   run_buildkite_test_generate
   run_shellcheck
-  run_ci_test_render
+  run_buildkite_test_generate_py
   run_benchmarks_test_harness
   run_ci_benchmarks_selftest
   run_benchmarks_list

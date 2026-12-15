@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""Generate the dynamic Buildkite pipeline for mistralai/skip.
+
+Usage:
+  .buildkite/generate_pipeline.py [--base <ref>]
+  .buildkite/generate_pipeline.py --list-images
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+QUEUE = "ci-swedencentral-canary"
+WARDEN_REPO = "mistralai/skip"
+WARDEN_URL = "https://warden.globalaegis.net"
+WARDEN_SECRET = "X_PRIVATE_ACCESS_STAGING"
+
+# Logical resource tiers on ci-swedencentral-canary.
+RESOURCE_CLASSES = {
+    "tiny": "x86-0.5x512mi",
+    "small": "x86-2x4gi",
+    "medium": "x86-4x8gi",
+    "large": "cpu-8x32gi",
+    "xlarge": "cpu-16x48gi",
+}
+
+POSTGRES_IMAGE = "mistralaibase.azurecr.io/postgres:17"
+KAFKA_IMAGE = "mistralaibase.azurecr.io/dockerhub/apache/kafka:4.1.1"
+DOCKERD_IMAGE = (
+    "mistralaibase.azurecr.io/library/docker:29.10.1-dind"
+    "@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679"
+)
+CURL_IMAGE = "curlimages/curl:8.11.1"
+
+WORKSPACE_ARCHIVE = ".buildkite-artifacts/compiler-workspace.tar.gz"
+WORKSPACE_PATHS = [
+    "skiplang/compiler/stage1/bin",
+    "skiplang/compiler/stage1/lib",
+    "skiplang/compiler/stage1/target/host/release/deps/*.sklib",
+    "skiplang/compiler/stage0/bin",
+    "skiplang/compiler/stage0/lib/*.a",
+    "skiplang/compiler/stage0/lib/*.sklib",
+    "skiplang/prelude/build/libbacktrace.a",
+]
+CANDIDATE_INSTALL_CMD = (
+    "bin/ci_install_candidate_toolchain.sh skiplang/compiler/stage0"
+)
+JUNIT_DIR = "test-results"
+
+RETRY = {
+    "automatic": [
+        {"exit_status": -1, "limit": 2},
+        {"exit_status": 255, "limit": 1},
+    ]
+}
+
+POSTGRES_ENV = {
+    "PGHOST": "localhost",
+    "PGDATABASE": "postgres",
+    "PGPORT": "5432",
+    "PGUSER": "postgres",
+    "PGPASSWORD": "secret",
+}
+
+SIDECAR_SETS: dict[str, tuple[list[dict[str, Any]], dict[str, str]]] = {
+    "postgres-kafka": (
+        [
+            {
+                "name": "postgres",
+                "image": POSTGRES_IMAGE,
+                "env": [
+                    {"name": k, "value": v}
+                    for k, v in {
+                        **POSTGRES_ENV,
+                        "POSTGRES_PASSWORD": "secret",
+                    }.items()
+                ],
+            },
+            {
+                "name": "kafka",
+                "image": KAFKA_IMAGE,
+                "command": [
+                    "sh",
+                    "-c",
+                    (
+                        "((sleep 15 && /opt/kafka/bin/kafka-topics.sh "
+                        "--bootstrap-server 127.0.0.1:9092 --create --topic "
+                        "skip-test-topic)&) && /etc/kafka/docker/run"
+                    ),
+                ],
+                "env": [
+                    {"name": k, "value": v}
+                    for k, v in {
+                        "KAFKA_PROCESS_ROLES": "controller,broker",
+                        "KAFKA_NODE_ID": "0",
+                        "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP": (
+                            "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT"
+                        ),
+                        "KAFKA_LISTENERS": (
+                            "PLAINTEXT://:9092,CONTROLLER://:9093"
+                        ),
+                        "KAFKA_CONTROLLER_QUORUM_VOTERS": "0@localhost:9093",
+                        "KAFKA_CONTROLLER_LISTENER_NAMES": "CONTROLLER",
+                        "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR": "1",
+                        "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
+                        "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR": "1",
+                    }.items()
+                ],
+            },
+        ],
+        POSTGRES_ENV,
+    ),
+    "dockerd": (
+        [
+            {
+                "name": "dockerd",
+                "image": DOCKERD_IMAGE,
+                "args": [
+                    "dockerd",
+                    "--host=unix:///var/run/docker.sock",
+                    "--host=tcp://127.0.0.1:2375",
+                    "--tls=false",
+                    "--config-file=/etc/docker/daemon.json",
+                ],
+                "env": [
+                    {
+                        "name": "POD_NAME",
+                        "valueFrom": {
+                            "fieldRef": {"fieldPath": "metadata.name"}
+                        },
+                    }
+                ],
+                "securityContext": {"privileged": True},
+                "resources": {
+                    "requests": {"cpu": "500m", "memory": "1Gi"},
+                    "limits": {"cpu": "4", "memory": "8Gi"},
+                },
+                "startupProbe": {
+                    "exec": {
+                        "command": [
+                            "docker",
+                            "--host",
+                            "tcp://127.0.0.1:2375",
+                            "info",
+                        ]
+                    },
+                    "periodSeconds": 2,
+                    "failureThreshold": 60,
+                },
+                "volumeMounts": [
+                    {
+                        "name": "workspace",
+                        "mountPath": "/tmp",
+                        "subPathExpr": "$(POD_NAME)/tmp",
+                    },
+                    {
+                        "name": "workspace",
+                        "mountPath": "/var/lib/docker",
+                        "subPathExpr": "$(POD_NAME)/dockerd",
+                    },
+                    {
+                        "name": "dockerd-config",
+                        "mountPath": "/etc/docker",
+                        "readOnly": True,
+                    },
+                ],
+            }
+        ],
+        {"DOCKER_HOST": "tcp://127.0.0.1:2375"},
+    ),
+}
+
+JOBS: dict[str, dict[str, Any]] = {
+    "fast-checks": {
+        "label": ":lint-roller: fast-checks",
+        "size": "medium",
+        "submodules": False,
+        "env": {"SKIP_CAPACITY": "3G"},
+        "timeout": 15,
+        "commands": ["make check-fmt", "make check-sh"],
+    },
+    "check-ts": {
+        "label": ":typescript: check-ts",
+        "size": "large",
+        "submodules": True,
+        "timeout": 30,
+        "commands": ["bin/ci_check_ts_matrix.sh"],
+    },
+    "compiler": {
+        "label": ":hammer: compiler (stage1 + runtime regressions)",
+        "size": "xlarge",
+        "submodules": True,
+        "env": {"SKIP_CAPACITY": "12G"},
+        "timeout": 90,
+        "produces_workspace": True,
+        "artifact_paths": ["skiplang/compiler/runs/**/*"],
+        "commands": ["bin/ci_compiler_build.sh"],
+    },
+    "compiler-tests": {
+        "label": ":test_tube: compiler-tests",
+        "size": "xlarge",
+        "submodules": True,
+        "env": {"SKIP_CAPACITY": "12G"},
+        "depends_on": ["compiler"],
+        "consumes_workspace": True,
+        "timeout": 60,
+        "artifact_paths": ["skiplang/compiler/runs/**/*"],
+        "test_results": True,
+        "commands": [f"bin/ci_compiler_tests.sh --junit-dir {JUNIT_DIR}"],
+    },
+    "backend-regressions": {
+        "label": ":microscope: backend-regressions (%n/%t)",
+        "size": "xlarge",
+        "submodules": True,
+        "env": {"SKIP_CAPACITY": "12G"},
+        "depends_on": ["compiler"],
+        "consumes_workspace": True,
+        "shards": 2,
+        "timeout": 45,
+        "abs_artifacts": [
+            (
+                "/tmp/skc-backend-checks/runs",
+                ".buildkite-artifacts/backend-regressions",
+            )
+        ],
+        "commands": ["bin/ci_backend_regressions.sh"],
+    },
+    "skdb": {
+        "label": ":database: skdb",
+        "size": "xlarge",
+        "submodules": True,
+        "env": {
+            "SKIP_CAPACITY": "6G",
+            "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
+        },
+        "candidate_toolchain": True,
+        "timeout": 30,
+        "commands": ["make test-native"],
+    },
+    "skdb-wasm": {
+        "label": ":globe_with_meridians: skdb-wasm",
+        "size": "xlarge",
+        "submodules": True,
+        "env": {"SKIP_CAPACITY": "6G", "SKARGO_ONE_SHOT": "1"},
+        "candidate_toolchain": True,
+        "timeout": 30,
+        "test_results": True,
+        "junit_env": {"PLAYWRIGHT_JUNIT_OUTPUT_NAME": "skdb-wasm.xml"},
+        "commands": ["make test-wasm"],
+    },
+    "skipruntime": {
+        "label": ":zap: skipruntime",
+        "size": "large",
+        "submodules": True,
+        "sidecars": "postgres-kafka",
+        "env": {
+            "SKIP_CAPACITY": "6G",
+            "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
+            "SKARGO_ONE_SHOT": "1",
+        },
+        "candidate_toolchain": True,
+        "timeout": 30,
+        "test_results": True,
+        "junit_env": {"MOCHA_FILE": "skipruntime.xml"},
+        "commands": ["make test-skipruntime-ts"],
+    },
+    "native-addon-unreleased": {
+        "label": ":package: native-addon-unreleased",
+        "size": "large",
+        "submodules": True,
+        "sidecars": "dockerd",
+        "env": {
+            "SKIP_CAPACITY": "6G",
+            "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
+            "SKARGO_ONE_SHOT": "1",
+        },
+        "timeout": 30,
+        "commands": [
+            "cd skipruntime-ts/tests/native_addon_unreleased",
+            "./run.sh",
+        ],
+    },
+    "skipruntime-bun": {
+        "label": ":dumpling: skipruntime-bun",
+        "size": "large",
+        "submodules": True,
+        "sidecars": "postgres-kafka",
+        "env": {
+            "SKIP_CAPACITY": "6G",
+            "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
+            "SKARGO_ONE_SHOT": "1",
+        },
+        "candidate_toolchain": True,
+        "timeout": 30,
+        "commands": [
+            "npm install -g bun@1.3.14",
+            "make test-skipruntime-ts-bun",
+        ],
+    },
+    "check-examples": {
+        "label": ":whale: check-examples",
+        "size": "large",
+        "submodules": True,
+        "sidecars": "dockerd",
+        "env": {"CURL_IMAGE": CURL_IMAGE},
+        "timeout": 30,
+        "commands": ["bin/ci_check_examples.sh"],
+    },
+    "tree-sitter-skip": {
+        "label": ":evergreen_tree: tree-sitter-skip",
+        "size": "medium",
+        "submodules": False,
+        "timeout": 20,
+        "commands": ["bin/ci_tree_sitter.sh"],
+    },
+    "check-ci-images": {
+        "label": ":mag: check-ci-images",
+        "size": "small",
+        "submodules": False,
+        "timeout": 10,
+        "commands": ["./bin/check_ci_images.sh"],
+    },
+}
+
+PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
+    "skiplang/skargo": {
+        "size": "xlarge",
+        "env": {"SKIP_CAPACITY": "12G"},
+        "shards": 2,
+        "test_jobs": 8,
+        "candidate_compiler": True,
+        "timeout": 30,
+    },
+}
+
+
+def load_ci_image(repo_root: Path = REPO_ROOT) -> str:
+    """Read the pinned skiplabs/ci image from .buildkite/pipeline.yml."""
+    if env_img := os.environ.get("CI_IMAGE", "").strip():
+        return env_img
+    pipeline_yml = repo_root / ".buildkite/pipeline.yml"
+    for line in pipeline_yml.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^\s*(?:-\s+)?image:\s*(\S+)", line)
+        if m:
+            return m.group(1).strip("'\"")
+    raise RuntimeError(f"No `image:` entry found in {pipeline_yml}")
+
+
+def list_skiplabs_images(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Return sorted unique `skiplabs/<name>` images pulled by Buildkite."""
+    pat = re.compile(
+        r"(?<![A-Za-z0-9._-])skiplabs/([a-z0-9._-]+)(?:[:@][^ \t\"'#,}\]]*)?"
+    )
+    images: set[str] = set()
+    for img in (
+        load_ci_image(repo_root),
+        POSTGRES_IMAGE,
+        KAFKA_IMAGE,
+        DOCKERD_IMAGE,
+        CURL_IMAGE,
+    ):
+        for m in pat.finditer(img):
+            images.add(m.group(1))
+    pipeline_yml = repo_root / ".buildkite/pipeline.yml"
+    if pipeline_yml.is_file():
+        for line in pipeline_yml.read_text(encoding="utf-8").splitlines():
+            code = line.split("#", 1)[0]
+            for m in pat.finditer(code):
+                images.add(m.group(1))
+    return sorted(images)
+
+
+def warden_checkout_lines() -> list[str]:
+    repo_name = WARDEN_REPO.split("/", 1)[-1]
+    url = f"https://github.com/{WARDEN_REPO}.git"
+    return [
+        "_wtok=$(mktemp /tmp/warden-tok.XXXXXX)",
+        "/opt/ci-tools/bin/warden-cli github \\",
+        f'  --private-access-token "${WARDEN_SECRET}" \\',
+        f"  --url {WARDEN_URL} \\",
+        f"  --repository {shlex.quote(repo_name)} --perm contents:read \\",
+        '  --retries 6 --retry-delay-ms 3000 -o "$_wtok"',
+        '[ -s "$_wtok" ] || { echo "Empty Warden token" >&2; exit 1; }',
+        '_whdr="Authorization: Basic $(printf \'x-access-token:%s\' "$(cat "$_wtok")" | base64 -w0)"',
+        'rm -f "$_wtok"',
+        '_sha=$(buildkite-agent meta-data get buildkite:git:commit --default "$BUILDKITE_COMMIT")',
+        f"git init -q && git remote add origin {shlex.quote(url)}",
+        f'if ! git -c "http.{url}.extraHeader=$_whdr" fetch -q --no-tags --depth=1 origin "$_sha"; then',
+        f'  git -c "http.{url}.extraHeader=$_whdr" fetch -q --no-tags --depth=1 origin "refs/pull/$BUILDKITE_PULL_REQUEST/head"',
+        "fi",
+        "git checkout -qf FETCH_HEAD",
+        "unset _wtok _whdr _sha",
+    ]
+
+
+def _base_step(
+    key: str,
+    label: str,
+    size: str,
+    image: str,
+    timeout: int,
+    *,
+    env: dict[str, str] | None = None,
+    depends_on: list[str] | None = None,
+    shards: int = 1,
+    sidecars: str | None = None,
+    artifact_paths: list[str] | None = None,
+    commands: list[str],
+) -> dict[str, Any]:
+    step: dict[str, Any] = {"label": label, "key": key}
+    if depends_on:
+        step["depends_on"] = list(depends_on)
+    if shards > 1:
+        step["parallelism"] = shards
+    step["timeout_in_minutes"] = timeout
+
+    env_map = {k: str(v) for k, v in (env or {}).items()}
+    plugins: list[dict[str, Any]] = []
+    if sidecars:
+        containers, forwarded = SIDECAR_SETS[sidecars]
+        plugins = [{"kubernetes": {"sidecars": containers}}]
+        for k, v in forwarded.items():
+            env_map.setdefault(k, v)
+    env_map["BUILDKITE_SKIP_CHECKOUT"] = "true"
+    step["env"] = env_map
+
+    step["agents"] = {
+        "queue": QUEUE,
+        "resource_class": RESOURCE_CLASSES[size],
+    }
+    step["image"] = image
+    step["secrets"] = {WARDEN_SECRET: WARDEN_SECRET}
+    if plugins:
+        step["plugins"] = plugins
+    step["retry"] = RETRY
+    if artifact_paths:
+        step["artifact_paths"] = artifact_paths
+
+    cmd_lines = ["set -euo pipefail", *warden_checkout_lines(), *commands]
+    step["command"] = "\n".join(cmd_lines) + "\n"
+    return step
+
+
+def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
+    job = JOBS[key]
+    deps = list(job.get("depends_on", []))
+    use_candidate = bool(job.get("candidate_toolchain")) and candidate
+    if use_candidate and "compiler" not in deps:
+        deps.append("compiler")
+
+    artifact_paths: list[str] = []
+    if job.get("produces_workspace"):
+        artifact_paths.append(WORKSPACE_ARCHIVE)
+    artifact_paths.extend(job.get("artifact_paths", []))
+    abs_artifacts: list[tuple[str, str]] = list(job.get("abs_artifacts", []))
+    for _, rel_dest in abs_artifacts:
+        artifact_paths.append(f"{rel_dest}/**/*")
+    if job.get("test_results"):
+        artifact_paths.append(f"{JUNIT_DIR}/*.xml")
+
+    cmds: list[str] = []
+    if job.get("submodules"):
+        cmds.append("git submodule update --init --recursive --depth=1")
+    if job.get("consumes_workspace") or use_candidate:
+        cmds.append(
+            f'buildkite-agent artifact download "{WORKSPACE_ARCHIVE}" .'
+        )
+        cmds.append(f"tar -xzf {shlex.quote(WORKSPACE_ARCHIVE)}")
+    if use_candidate:
+        cmds.append(CANDIDATE_INSTALL_CMD)
+    if job.get("junit_env"):
+        cmds.append(f"mkdir -p {shlex.quote(JUNIT_DIR)}")
+        for var, filename in job["junit_env"].items():
+            cmds.append(f'export {var}="$PWD/{JUNIT_DIR}/{filename}"')
+    if abs_artifacts:
+        trap_cmds = [
+            f'if [ -d "{src}" ]; then mkdir -p "{dst}"; cp -a "{src}/." "{dst}/"; fi'
+            for src, dst in abs_artifacts
+        ]
+        cmds.append(f"trap '{'; '.join(trap_cmds)}' EXIT")
+
+    cmds.extend(job["commands"])
+
+    if job.get("produces_workspace"):
+        archive_parent = str(Path(WORKSPACE_ARCHIVE).parent)
+        cmds.append(f"mkdir -p {shlex.quote(archive_parent)}")
+        cmds.append("shopt -s nullglob")
+        tar_paths = " \\\n  ".join(WORKSPACE_PATHS)
+        cmds.append(
+            f"tar -czf {shlex.quote(WORKSPACE_ARCHIVE)} \\\n  {tar_paths}"
+        )
+
+    return _base_step(
+        key,
+        job["label"],
+        job["size"],
+        image,
+        job["timeout"],
+        env=job.get("env"),
+        depends_on=deps,
+        shards=job.get("shards", 1),
+        sidecars=job.get("sidecars"),
+        artifact_paths=artifact_paths or None,
+        commands=cmds,
+    )
+
+
+def build_pkg_step(
+    pkg_dir: str, pkg_name: str, mode: str, candidate: bool, image: str
+) -> dict[str, Any]:
+    if mode not in ("tests", "build"):
+        raise ValueError(f"Unknown package mode: {mode}")
+    override = PKG_TEST_OVERRIDES.get(pkg_dir, {}) if mode == "tests" else {}
+    candidate_compiler = bool(override.get("candidate_compiler"))
+    use_candidate = (not candidate_compiler) and candidate
+    size = override.get("size", "medium")
+    timeout = override.get("timeout", 20)
+    shards = override.get("shards", 1)
+    test_jobs = override.get("test_jobs", 2)
+    env = {"SKIP_CAPACITY": "3G", **override.get("env", {})}
+
+    label = (
+        f":package: {pkg_name}"
+        if mode == "tests"
+        else f":package: {pkg_name} (build)"
+    )
+    if shards > 1:
+        label = f"{label} (%n/%t)"
+
+    deps = ["compiler"] if (candidate_compiler or use_candidate) else []
+    cmds = ["git submodule update --init --recursive --depth=1"]
+    if candidate_compiler or use_candidate:
+        cmds.append(
+            f'buildkite-agent artifact download "{WORKSPACE_ARCHIVE}" .'
+        )
+        cmds.append(f"tar -xzf {shlex.quote(WORKSPACE_ARCHIVE)}")
+    if use_candidate:
+        cmds.append(CANDIDATE_INSTALL_CMD)
+
+    if mode == "tests":
+        cc_flag = " --candidate-compiler" if candidate_compiler else ""
+        cmds.append(
+            f"bin/ci_package.sh test {shlex.quote(pkg_dir)} "
+            f"--jobs {test_jobs}{cc_flag} --junit-dir {shlex.quote(JUNIT_DIR)}"
+        )
+        artifact_paths = [f"{JUNIT_DIR}/*.xml"]
+    else:
+        cmds.append(f"bin/ci_package.sh build {shlex.quote(pkg_dir)}")
+        artifact_paths = None
+
+    return _base_step(
+        pkg_name,
+        label,
+        size,
+        image,
+        timeout,
+        env=env,
+        depends_on=deps,
+        shards=shards,
+        artifact_paths=artifact_paths,
+        commands=cmds,
+    )
+
+
+def build_all_checks_step(
+    depends_on: list[str], message: str, image: str
+) -> dict[str, Any]:
+    step: dict[str, Any] = {
+        "label": ":white_check_mark: all-checks",
+        "key": "all-checks",
+    }
+    if depends_on:
+        step["depends_on"] = list(depends_on)
+    step["agents"] = {
+        "queue": QUEUE,
+        "resource_class": RESOURCE_CLASSES["tiny"],
+    }
+    step["image"] = image
+    step["env"] = {"BUILDKITE_SKIP_CHECKOUT": "true"}
+    step["command"] = f"echo {shlex.quote(message)}"
+    return step
+
+
+def parse_selection(text: str) -> dict[str, Any]:
+    candidate = False
+    jobs: list[str] = []
+    pkgs: list[tuple[str, str, str]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split()
+        kind = parts[0]
+        if kind == "CANDIDATE=true":
+            candidate = True
+        elif kind == "CANDIDATE=false":
+            candidate = False
+        elif kind == "JOB":
+            jobs.append(parts[1])
+        elif kind == "PKG":
+            pkgs.append((parts[1], parts[2], parts[3]))
+        else:
+            raise ValueError(f"Unknown selector line: {raw!r}")
+    return {"candidate": candidate, "jobs": jobs, "pkgs": pkgs}
+
+
+def run_selector(repo_root: Path, base: str | None = None) -> dict[str, Any]:
+    cmd = [str(repo_root / "bin/ci_select_jobs.sh")]
+    if base:
+        cmd.extend(["--base", base])
+    proc = subprocess.run(
+        cmd, cwd=repo_root, check=True, text=True, capture_output=True
+    )
+    return parse_selection(proc.stdout)
+
+
+def dump_yaml(doc: dict[str, Any]) -> str:
+    import yaml
+
+    class _LiteralDumper(yaml.SafeDumper):
+        pass
+
+    def _repr_str(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+        if "\n" in data:
+            return dumper.represent_scalar(
+                "tag:yaml.org,2002:str", data, style="|"
+            )
+        return dumper.represent_scalar("tag:yaml.org,2002:str", data)
+
+    _LiteralDumper.add_representer(str, _repr_str)
+    return yaml.dump(
+        doc,
+        Dumper=_LiteralDumper,
+        sort_keys=False,
+        width=4096,
+        default_flow_style=False,
+    )
+
+
+def generate_pipeline(
+    repo_root: Path = REPO_ROOT, base_override: str | None = None
+) -> dict[str, Any]:
+    image = load_ci_image(repo_root)
+    is_pr = os.environ.get("BUILDKITE_PULL_REQUEST", "") not in ("", "false")
+    branch = os.environ.get("BUILDKITE_BRANCH", "")
+    if not branch:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=repo_root,
+            text=True,
+            capture_output=True,
+        )
+        branch = proc.stdout.strip() if proc.returncode == 0 else ""
+
+    select_base = base_override or os.environ.get("CI_SELECT_BASE") or None
+
+    # On pushes to main, PR CI already validated the merge candidate.
+    if branch == "main" and not is_pr and not select_base:
+        return {
+            "steps": [
+                build_all_checks_step([], "All main checks completed", image)
+            ]
+        }
+
+    sel = run_selector(repo_root, base=select_base)
+    candidate = sel["candidate"]
+    steps: list[dict[str, Any]] = []
+    keys: list[str] = []
+
+    for job_name in sel["jobs"]:
+        if job_name not in JOBS:
+            raise ValueError(f"Unknown job from selector: {job_name}")
+        steps.append(build_job_step(job_name, candidate, image))
+        keys.append(job_name)
+
+    for pkg_dir, pkg_name, mode in sel["pkgs"]:
+        steps.append(build_pkg_step(pkg_dir, pkg_name, mode, candidate, image))
+        keys.append(pkg_name)
+
+    steps.append(build_all_checks_step(keys, "All CI checks passed", image))
+    return {"steps": steps}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--list-images",
+        action="store_true",
+        help="Print sorted skiplabs/* image names pulled by Buildkite CI",
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Explicit git base ref for change-impact job selection",
+    )
+    args = parser.parse_args()
+
+    if args.list_images:
+        for img in list_skiplabs_images(REPO_ROOT):
+            print(img)
+        return 0
+
+    doc = generate_pipeline(REPO_ROOT, base_override=args.base)
+    sys.stdout.write(dump_yaml(doc))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

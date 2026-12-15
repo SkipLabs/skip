@@ -1,24 +1,18 @@
 #!/bin/bash
 #
-# ci_select_jobs.sh — compute which CI jobs are affected by the diff between
-# BASE and HEAD. Shared by both .circleci/generate_config.sh and
-# .buildkite/generate_pipeline.sh so change-impact rules stay in one place.
+# ci_select_jobs.sh — compute which Buildkite CI jobs are affected by the diff
+# between BASE and HEAD. Invoked by .buildkite/generate_pipeline.py.
 #
 # Usage:
-#   bin/ci_select_jobs.sh [--base <ref>] [--ci circleci|buildkite]
+#   bin/ci_select_jobs.sh [--base <ref>]
 #
 # Output format (line-oriented, deterministic):
 #   CANDIDATE=true|false
 #   JOB <name>
 #   PKG <dir> <name> <tests|build>
-#   EXTRA_JOB <name>
 
 set -uo pipefail
 
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
-
-CI_PROVIDER=circleci
 BASE=""
 
 while [ "$#" -gt 0 ]; do
@@ -31,28 +25,12 @@ while [ "$#" -gt 0 ]; do
       BASE="$2"
       shift 2
       ;;
-    --ci)
-      if [ "$#" -lt 2 ]; then
-        echo "error: --ci requires an argument" >&2
-        exit 2
-      fi
-      CI_PROVIDER="$2"
-      shift 2
-      ;;
     *)
-      echo "usage: $0 [--base <ref>] [--ci circleci|buildkite]" >&2
+      echo "usage: $0 [--base <ref>]" >&2
       exit 2
       ;;
   esac
 done
-
-case "$CI_PROVIDER" in
-  circleci | buildkite) ;;
-  *)
-    echo "error: unsupported --ci value: $CI_PROVIDER (expected circleci or buildkite)" >&2
-    exit 2
-    ;;
-esac
 
 # Diff against main by default. Fall back to origin/main for checkouts that
 # have no local main branch (e.g. a new worktree of a single-branch clone);
@@ -452,8 +430,7 @@ if git diff --name-only -z --diff-filter=d "$BASE" HEAD -- . "${NON_BUILD_EXCLUD
   fast_checks=true
 fi
 
-# Schedule every core CI job (used when shared CI plumbing or unknown spec
-# sections change).
+# Schedule every core CI job when shared Buildkite pipeline plumbing changes.
 schedule_all_core() {
   for dir in "${!SK_CHANGED[@]}"; do SK_CHANGED["$dir"]=true; done
   check_ts=true
@@ -463,63 +440,15 @@ schedule_all_core() {
   examples=1
 }
 
-# Shared CI specification changes (ci/spec.py): editing a job or service in
-# ci/spec.py runs just the affected job(s) on BOTH CircleCI and Buildkite
-# (#1601). Editing ci/render.py or CircleCI's ci/circleci_preamble.yml runs the
-# full suite for the affected provider.
-extra_spec_tree_sitter=false
-extra_spec_check_ci_images=false
-extra_spec_docker_publish=false
-
-if ! changed ci/spec.py; then
-  diff_out=$(python3 "$REPO_ROOT/ci/render.py" --diff-jobs "$BASE") || diff_out="*"
-  while IFS= read -r section; do
-    [ -n "$section" ] || continue
-    case "$section" in
-      compiler)
-        SK_CHANGED[skiplang/compiler]=true
-        SK_CHANGED[skiplang/skargo]=true ;;
-      workspace:install)
-        candidate=true
-        SK_CHANGED[skiplang/compiler]=true
-        SK_CHANGED[skiplang/skargo]=true ;;
-      compiler-tests | backend-regressions) COMPILER_JOBS["$section"]=true ;;
-      skargo) SK_CHANGED[skiplang/skargo]=true ;;
-      skdb) SK_CHANGED[sql]=true ;;
-      skdb-wasm) TS_CHANGED[sql]=true ;;
-      check-ts) check_ts=true ;;
-      fast-checks) fast_checks=true ;;
-      skipruntime | skipruntime-bun | native-addon-unreleased)
-        TS_CHANGED[skipruntime-ts]=true ;;
-      check-examples) examples=1 ;;
-      all-checks) ;;
-      skip-package-build | skip-package-tests)
-        for dir in "${!SK_CHANGED[@]}"; do
-          case "$dir" in
-            sql | skipruntime-ts/* | skiplang/compiler) ;;
-            *) SK_CHANGED["$dir"]=true ;;
-          esac
-        done ;;
-      extra:tree-sitter-skip) extra_spec_tree_sitter=true ;;
-      extra:check-ci-images) extra_spec_check_ci_images=true ;;
-      extra:docker-publish) extra_spec_docker_publish=true ;;
-      extra:sync-*) ;;
-      *) schedule_all_core ;;
-    esac
-  done <<< "$diff_out"
-fi
-
-if ! changed ci/render.py; then
-  schedule_all_core
-fi
-if [ "$CI_PROVIDER" = circleci ] && ! changed ci/circleci_preamble.yml; then
+if ! changed .buildkite/pipeline.yml .buildkite/generate_pipeline.sh \
+     .buildkite/generate_pipeline.py; then
   schedule_all_core
 fi
 
 # Resolve the compiler's jobs: a change to the package (or its library) runs all
 # of them, and every job that consumes the compiler job's workspace needs that
 # job: its own two test jobs, skargo's job (candidate_compiler) and, under a
-# candidate toolchain, every image-toolchain job (candidate_params).
+# candidate toolchain, every image-toolchain job.
 if ${SK_CHANGED[skiplang/compiler]:-false}; then
   for job in "${!COMPILER_JOBS[@]}"; do COMPILER_JOBS["$job"]=true; done
 fi
@@ -528,48 +457,25 @@ if ${COMPILER_JOBS[compiler-tests]} || ${COMPILER_JOBS[backend-regressions]} \
   COMPILER_JOBS[compiler]=true
 fi
 
-# Extra jobs migrated from GitHub Actions for Buildkite (CircleCI ignores
-# EXTRA_JOB lines because those run in GHA on SkipLabs).
-extra_tree_sitter=$extra_spec_tree_sitter
+tree_sitter=false
 if ! raw_changed \
      skiplang/tree-sitter-skip \
      skiplang/compiler/src/SkipParser.sk \
      skiplang/compiler/src/SkipLexer.sk \
      .github/workflows/tree-sitter-skip.yml \
      bin/ci_tree_sitter.sh; then
-  extra_tree_sitter=true
+  tree_sitter=true
 fi
 
-extra_check_ci_images=$extra_spec_check_ci_images
+check_ci_images=false
 if ! raw_changed \
-     ci .buildkite docker-bake.hcl bin/check_ci_images.sh \
+     .buildkite/pipeline.yml .buildkite/generate_pipeline.py \
+     docker-bake.hcl bin/check_ci_images.sh \
      .github/workflows/docker-publish.yml; then
-  extra_check_ci_images=true
+  check_ci_images=true
 fi
 
-extra_docker_publish=$extra_spec_docker_publish
-if ! raw_changed \
-     skiplang/prelude \
-     :^skiplang/prelude/tests \
-     :^skiplang/prelude/runtime/tests \
-     :^skiplang/prelude/ts \
-     skiplang/compiler/bootstrap \
-     skiplang/compiler/Makefile \
-     Dockerfile \
-     skiplang/Dockerfile \
-     docker-bake.hcl \
-     .dockerignore \
-     bin/apt-install.sh \
-     bin/ci_docker_publish.sh \
-     bin/llvm-snapshot.gpg.key \
-     requirements-dev.txt \
-     sql/Dockerfile \
-     sql/server/dev/Dockerfile \
-     .github/workflows/docker-publish.yml; then
-  extra_docker_publish=true
-fi
-
-# Emit the neutral job selection manifest.
+# Emit the job selection manifest.
 echo "CANDIDATE=$candidate"
 
 $fast_checks && echo "JOB fast-checks"
@@ -617,8 +523,7 @@ if ${TS_CHANGED[skipruntime-ts]}; then
 fi
 (( examples != 0 )) && echo "JOB check-examples"
 
-$extra_tree_sitter && echo "EXTRA_JOB tree-sitter-skip"
-$extra_check_ci_images && echo "EXTRA_JOB check-ci-images"
-$extra_docker_publish && echo "EXTRA_JOB docker-publish"
+$tree_sitter && echo "JOB tree-sitter-skip"
+$check_ci_images && echo "JOB check-ci-images"
 
 exit 0

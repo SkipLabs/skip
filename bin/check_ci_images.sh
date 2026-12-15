@@ -1,7 +1,7 @@
 #!/bin/bash
 
-# Assert that every skiplabs/ image CI (CircleCI or Buildkite) pulls is
-# published by the "ci" group in docker-bake.hcl.
+# Assert that every skiplabs/ image Buildkite CI pulls is published by the "ci"
+# group in docker-bake.hcl.
 #
 # The relation is a subset, not equality: skiplang-bin-builder is published but
 # never pulled by CI. What must not happen is the other direction -- a CI job
@@ -17,9 +17,9 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 REPO="$SCRIPT_DIR/.."
 
-mapfile -t pulled < <(python3 "$REPO/ci/render.py" --list-images)
+mapfile -t pulled < <(python3 "$REPO/.buildkite/generate_pipeline.py" --list-images)
 if [[ ${#pulled[@]} -eq 0 ]]; then
-    echo "Error: no skiplabs/ images found in CI spec" >&2
+    echo "Error: no skiplabs/ images found in Buildkite pipeline" >&2
     exit 1
 fi
 
