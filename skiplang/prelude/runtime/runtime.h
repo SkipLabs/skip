@@ -479,9 +479,6 @@ void SKIP_invalid_utf8(void);
 SkipInt SKIP_isEq(char* obj1, char* obj2);
 uint32_t SKIP_is_string(char* obj);
 void SKIP_print_char(uint32_t);
-int32_t SKIP_read_line_fill(void);
-int32_t SKIP_read_to_end_fill(void);
-uint32_t SKIP_read_line_get(uint32_t);
 Context SKIP_resolve_context(uint64_t, Context context, Context obj,
                              char* synchronizer, char* lockedF);
 void SKIP_call_after_unlock(char*, Context);
