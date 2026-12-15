@@ -4,7 +4,22 @@ SKARGO_PROFILE?=release
 SKARGO_JOBS?=4
 export SKARGO_JOBS
 
+# Opt-in one-shot compilation (e.g. SKARGO_ONE_SHOT=1 in ephemeral CI builds)
+# to avoid creating throwaway state.db / ThinLTO caches; gated on `skargo
+# build --help` so older toolchains without --one-shot degrade gracefully.
+SKARGO_ONE_SHOT?=
+skargo_one_shot=$(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
+skargo_profile_flag=$(if $(filter release,$(SKARGO_PROFILE)),--release)
+
+GRADLE_FLAGS?=--console plain $(if $(CI),--no-daemon)
+
 SCRIPT_DIR=$(shell dirname $(shell realpath $(firstword $(MAKEFILE_LIST))))
+SKDB_CMD=$(SCRIPT_DIR)/target/host/$(SKARGO_PROFILE)/skdb
+SKDB_SRCS=$(wildcard $(SCRIPT_DIR)/src/*) $(shell find $(SCRIPT_DIR)/../skiplang/prelude/src -name '*.sk') $(wildcard $(SCRIPT_DIR)/../skiplang/skdate/src/*) $(wildcard $(SCRIPT_DIR)/../skiplang/skjson/src/*) $(wildcard $(SCRIPT_DIR)/../skiplang/sqlparser/src/*)
+TEST_BUILD_DIR=$(SCRIPT_DIR)/ts/tests/build
+SKDB_DATABASES=$(TEST_BUILD_DIR)/dbs
+SERVER_JAR=$(TEST_BUILD_DIR)/server.jar
+SKDB_CONF=$(TEST_BUILD_DIR)/skdb.conf
 
 .PHONY: check-src
 check-src: build
@@ -26,6 +41,7 @@ install-npm:
 
 .PHONY: build-ts
 build-ts: install-npm
+	mkdir -p target/wasm-lib
 	../bin/cd_sh .. "npm run build -w skdb -w skdb-tests"
 
 .PHONY: install-playwright
@@ -37,49 +53,50 @@ build: build-ts
 
 .PHONY: clean
 clean:
-	rm -rf ./ts/dist ./ts/playwright-report ./ts/test-results 
+	rm -rf ./ts/dist ./ts/playwright-report ./ts/test-results ./ts/tests/build
 	cd .. && make clean
 
 .PHONY: install-test
 install-test:
 	${MAKE} -j2 build-ts install-playwright
 
-.PHONY: install-service-deps
-install-service-deps:
-	mkdir -p target/wasm-lib
-	cd ts/tests && ${MAKE} ROOT_DIR=${SCRIPT_DIR} -f service_common.mk install-deps
+$(SKDB_CMD): $(SKDB_SRCS)
+	cd $(SCRIPT_DIR) && skargo build $(skargo_one_shot) --jobs $(SKARGO_JOBS) $(skargo_profile_flag) --bin skdb
 
 .PHONY: build-native
-build-native:
-	cd ts/tests && ${MAKE} ROOT_DIR=${SCRIPT_DIR} -f service_common.mk build-skdb
+build-native: $(SKDB_CMD)
+
+.PHONY: $(SKDB_CONF)
+$(SKDB_CONF):
+	@mkdir -p $(SKDB_DATABASES)
+	@printf 'skdb_port=8110\nskdb_databases=%s\nskdb=%s\nskdb_init=%s\n' \
+		"$(SKDB_DATABASES)" "$(SKDB_CMD)" "$(SCRIPT_DIR)/privacy/init.sql" > $@
 
 .PHONY: build-server
-build-server:
-	cd ts/tests && ${MAKE} ROOT_DIR=${SCRIPT_DIR} -f service_server.mk build_server
-
-.PHONY: start-server
-start-server:
-	cd ts/tests && ${MAKE} ROOT_DIR=${SCRIPT_DIR} -f service_server.mk start_server
-
-.PHONY: start-mux
-start-mux:
-	cd ts/tests && ${MAKE} ROOT_DIR=${SCRIPT_DIR} -f service_mux.mk
+build-server: $(SKDB_CONF)
+	@command -v java >/dev/null 2>&1 || { \
+		echo "error: java (JDK 21+) is required on PATH to build/run the SKDB dev server" >&2; \
+		exit 1; \
+	}
+	@gradle_cmd=$$(command -v gradle || echo "./gradlew"); \
+	cd server && \
+		("$$gradle_cmd" $(GRADLE_FLAGS) :dev:jar > $(SKDB_DATABASES)/build_server.log 2>&1 || \
+		{ cat $(SKDB_DATABASES)/build_server.log >&2; exit 1; })
+	cp server/dev/build/libs/dev.jar $(SERVER_JAR)
 
 .PHONY: run-test
-run-test: install-service-deps
+run-test:
 	${MAKE} -j2 build-native build-server
-	${MAKE} -j2 start-server start-mux
-	cd ts/tests && ./run-playwright.sh
+	cd ts/tests && SKDB_TEST_SERVERS=all ./run-playwright.sh
 
 # Overlap the independent build tracks (wasm32 lib + TS + Playwright, native
-# skdb binary, and Kotlin server jar) before starting the backend services in
-# parallel and running Playwright. The wasm32 build uses --target-dir=../target/wasm-lib
-# so it never races with the native build's sql/target/host/release/skdb.
+# skdb binary, and Kotlin dev server jar) before Playwright starts the static
+# and JVM servers via webServer and tears them down on exit. The wasm32 build
+# uses --target-dir=../target/wasm-lib so it never races with the native build.
 .PHONY: test
-test: install-service-deps
+test:
 	${MAKE} -j4 build-ts install-playwright build-native build-server
-	${MAKE} -j2 start-server start-mux
-	cd ts/tests && ./run-playwright.sh
+	cd ts/tests && SKDB_TEST_SERVERS=all ./run-playwright.sh
 
 .PHONY: test-client-node
 test-client-node: install-test
@@ -94,25 +111,21 @@ test-client: install-test
 	cd ts/tests && npx playwright test --reporter=line browser.play.ts node.play.ts
 
 .PHONY: test-server
-test-server: install-service-deps
+test-server:
 	${MAKE} -j4 build-ts install-playwright build-native build-server
-	${MAKE} start-server
-	cd ts/tests && npx playwright test --reporter=line --timeout=60000 node.play.server.ts
+	cd ts/tests && SKDB_TEST_SERVERS=server npx playwright test --reporter=line --timeout=60000 node.play.server.ts
 
 .PHONY: test-mux-node
-test-mux-node: install-service-deps
+test-mux-node:
 	${MAKE} -j3 build-ts install-playwright build-server
-	${MAKE} start-mux
-	cd ts/tests && npx playwright test --reporter=line node.play.mux.ts
+	cd ts/tests && SKDB_TEST_SERVERS=mux npx playwright test --reporter=line node.play.mux.ts
 
 .PHONY: test-mux-browser
-test-mux-browser: install-service-deps
+test-mux-browser:
 	${MAKE} -j3 build-ts install-playwright build-server
-	${MAKE} start-mux
-	cd ts/tests && npx playwright test --reporter=line browser.play.mux.ts
+	cd ts/tests && SKDB_TEST_SERVERS=mux npx playwright test --reporter=line browser.play.mux.ts
 
 .PHONY: test-mux
-test-mux: install-service-deps
+test-mux:
 	${MAKE} -j3 build-ts install-playwright build-server
-	${MAKE} start-mux
-	cd ts/tests && npx playwright test --reporter=line browser.play.mux.ts node.play.mux.ts
+	cd ts/tests && SKDB_TEST_SERVERS=mux npx playwright test --reporter=line browser.play.mux.ts node.play.mux.ts
