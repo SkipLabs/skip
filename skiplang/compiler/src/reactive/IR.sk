@@ -202,17 +202,10 @@ base class Instr uses Show {
     byRef: Bool,
     scope: Int,
   )
-  // Obstack note at function entry: where the function's allocations start
-  // (ReactiveGC).
-  | GcNote(result: ValueId)
-  // Obstack collection back to `note` (ReactiveGC). The live GC roots are in
-  // the stack slots `slots` and in the GC pointer fields of the live stack
-  // objects `stackObjects`: the collector may move them in place. `escapes`
-  // are parameters through which objects of this frame may be reachable;
-  // they are read, not moved. `manual`: an explicit localGC() or an @gc
-  // function, as opposed to the automatic collection (--autogc).
+  // GC collection safepoint (ReactiveGC). `manual`: an explicit `localGC()`
+  // call (full collection), as opposed to an `@gc` function exit point
+  // (minor collection).
   | GcCollect(
-    note: ValueId,
     slots: Array<Int>,
     stackObjects: Array<ValueId>,
     escapes: Array<ValueId>,
@@ -250,9 +243,8 @@ base class Instr uses Show {
   | Yield(vs) -> `yield ${vs.join(", ")}`
   | DebugValue(name, t, vs, _, byRef, _) ->
     `debug ${name}: ${t} = ${if (byRef) "*" else ""}${vs.join(", ")}`
-  | GcNote(r) -> `${r} = gc note`
-  | GcCollect(note, slots, stackObjects, escapes, manual) ->
-    `gc ${if (manual) "collect" else "auto"} ${note} slots [${slots.join(
+  | GcCollect(slots, stackObjects, escapes, manual) ->
+    `gc ${if (manual) "collect" else "auto"} slots [${slots.join(
       ", ",
     )}] stack [${stackObjects.join(", ")}] escapes [${escapes.join(", ")}]`
   | Spill(slot, v) -> `spill ${v} to slot ${slot}`

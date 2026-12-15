@@ -124,9 +124,7 @@ fun instrCost(
   | IR.NewArray(_, _, args, _) -> 3 + args.size()
   | IR.With(_, _, _, fields) -> 5 + fields.size()
   | IR.GetConst _ -> 3
-  | IR.GcNote _
-  | IR.GcCollect _ ->
-    4
+  | IR.GcCollect _ -> 4
   | IR.Yield _ -> 3
   | _ -> 1
   }
@@ -196,9 +194,7 @@ fun returnCount(f: IR.Function): Int {
 fun hasFrameInstr(f: IR.Function): Bool {
   f.blocks.any(b ->
     b.instrs.any(i ->
-      i is (
-        IR.Yield _ | IR.GcNote _ | IR.GcCollect _ | IR.Spill _ | IR.Reload _
-      )
+      i is (IR.Yield _ | IR.GcCollect _ | IR.Spill _ | IR.Reload _)
     ) || b.terminator is IR.YieldBreak _
   )
 }
@@ -397,7 +393,6 @@ class Renaming(
     | IR.DebugValue(name, t, xs, paths, byRef, scope) ->
       IR.DebugValue(name, t, vs(xs), paths, byRef, scope)
     | IR.Yield _
-    | IR.GcNote _
     | IR.GcCollect _
     | IR.Spill _
     | IR.Reload _ ->

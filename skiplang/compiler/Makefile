@@ -13,13 +13,11 @@ skc_split_support = $(if $(wildcard bootstrap/skc_vtables64.ll.gz),$$(stage$(1)/
 # self-build, which peaks near the CI job's memory guard) share a slot with
 # another unit.
 SKARGO_JOBS ?= 4
-# The stage builds are never reused incrementally, so they compile one-shot:
-# without persistent compiler state, freeing each phase once the next one has
-# its input, which keeps the compiler self-build within CI's memory. Only a
-# skargo that knows the option gets it: $(call skargo_one_shot,N) expands, in
-# a recipe, to `--one-shot` when stageN's skargo lists it in its help.
+# The stage builds are never reused incrementally, so they compile one-shot
+# once both skargo and skc support `--one-shot` (disposable SKStore.Context on
+# the reactive GC backend). Older pre-`--one-shot` skc bootstraps omit it.
 SKARGO_ONE_SHOT ?= 1
-skargo_one_shot = $(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(stage$(1)/bin/skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
+skargo_one_shot = $(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(stage$(1)/bin/skargo build --help 2>&1 | grep -q -- --one-shot && stage$(1)/bin/skc --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
 # Parallel native LLVM codegen shards for one-shot stage builds. Only a skc
 # that knows `--codegen-units` gets it, preserving stage0 bootstrap
 # compatibility across bumps. Set `SKC_CODEGEN_UNITS=1` to force monolithic IR.

@@ -69,7 +69,7 @@ entry:
   %l = zext i32 %l32 to i64
   %bytes = mul i64 %l, %es
   %total = add i64 %bytes, 16
-  %mem = call ptr @SKIP_Obstack_alloc(i64 %total)
+  %mem = call ptr @SKIP_gc_alloc_scan(i64 %total)
   %src = getelementptr inbounds i8, ptr %arr, i64 -16
   call void @llvm.memcpy.p0.p0.i64(ptr %mem, ptr %src, i64 %total, i1 false)
   %res = getelementptr inbounds i8, ptr %mem, i64 16
@@ -124,28 +124,18 @@ entry:
   %bytes = mul i64 %l, %es
   %total = add i64 %bytes, 8
   %total32 = trunc i64 %total to i32
-  %mem = call ptr @SKIP_Obstack_alloc(i32 %total32)
+  call void @SKIP_gc_pin_all_push()
+  %mem = call ptr @SKIP_gc_alloc_scan(i32 %total32)
   %src = getelementptr inbounds i8, ptr %arr, i64 -8
   call void @llvm.memcpy.p0.p0.i64(ptr %mem, ptr %src, i64 %total, i1 false)
+  call void @SKIP_gc_pin_all_pop()
   %res = getelementptr inbounds i8, ptr %mem, i64 8
   ret ptr %res
 }
 `;
 
-fun supportCode(isWasm: Bool, localGC: Bool = false): String {
-  base = if (isWasm) kSupport32 else kSupport64;
-  if (localGC) {
-    if (isWasm) {
-      base.replace(
-        "  %mem = call ptr @SKIP_Obstack_alloc(i32 %total32)\n  %src = getelementptr inbounds i8, ptr %arr, i64 -8\n  call void @llvm.memcpy.p0.p0.i64(ptr %mem, ptr %src, i64 %total, i1 false)\n",
-        "  call void @SKIP_gc_pin_all_push()\n  %mem = call ptr @SKIP_gc_alloc_scan(i32 %total32)\n  %src = getelementptr inbounds i8, ptr %arr, i64 -8\n  call void @llvm.memcpy.p0.p0.i64(ptr %mem, ptr %src, i64 %total, i1 false)\n  call void @SKIP_gc_pin_all_pop()\n",
-      )
-    } else {
-      base.replace("@SKIP_Obstack_alloc", "@SKIP_gc_alloc_scan")
-    }
-  } else {
-    base
-  }
+fun supportCode(isWasm: Bool): String {
+  if (isWasm) kSupport32 else kSupport64
 }
 
 // Symbols the preamble declares or defines (`declare ... @name(`,
@@ -957,7 +947,6 @@ class LinkConfigFile(
   mainFile: String,
   objectsDir: String,
   compileArgs: Array<String>,
-  localGC: Bool = false,
 ) extends SKStore.File
 
 class UnitTextFile(text: String, notes: Array<String>) extends SKStore.File
@@ -1089,7 +1078,6 @@ fun linkConfig(config: Config.Config): LinkConfigFile {
       .concat(if (debugInfo) Array["-g"] else Array[])
       .concat(if (config.optLevel > 0) kSectionArgs else Array[])
       .concat(if (useThinLTO(config)) kThinLTOArgs else Array[]),
-    config.localGC,
   )
 }
 
@@ -1235,9 +1223,7 @@ private fun collectUnitChunks(
       initBody.push(`  call void ${T.sym("sk.constinit." + name)}()\n`)
     };
     initBody.push(`  store i1 true, ptr @"sk.consts.initialized"\n`);
-    if (link.localGC) {
-      initBody.push("  call void @SKIP_gc_enable()\n")
-    };
+    initBody.push("  call void @SKIP_gc_enable()\n");
     initBody.push("  ret void\n}\n\n");
 
     initGlobals = mutable Vector<(String, String)>[
@@ -1383,7 +1369,6 @@ private fun assembleUnitFromChunks(
     "",
     !isClassBucket,
     link.isWasm,
-    link.localGC,
   )
 }
 
@@ -2207,7 +2192,6 @@ fun assembleUnit(
   extra: String,
   includeSupport: Bool = true,
   isWasm: Bool = false,
-  localGC: Bool = false,
 ): String {
   globals = mutable Map<String, String>[];
   decls = mutable Map<String, String>[];
@@ -2240,7 +2224,7 @@ fun assembleUnit(
   out.push(preamble);
   out.push("\n");
   if (includeSupport) {
-    out.push(supportCode(isWasm, localGC));
+    out.push(supportCode(isWasm));
     out.push("\n")
   };
   for (g in globals.values()) out.push(g + "\n");
