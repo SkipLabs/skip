@@ -58,8 +58,35 @@ def test_warden_checkout() -> None:
         in comp["command"]
     )
     assert (
-        "git submodule update --init --recursive --depth=1" in comp["command"]
+        "git submodule update --init --depth=1 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
+        in comp["command"]
     )
+    assert "docs_site" not in comp["command"]
+
+    # Jobs that only compile Skip packages initialize libbacktrace without a
+    # Warden call for skiplang-bootstrap.
+    for key in ("compiler-tests", "backend-regressions", "skdb", "skipruntime"):
+        step = gp.build_job_step(key, candidate=False, image=img)
+        assert (
+            "git submodule update --init --depth=1 skiplang/prelude/libbacktrace"
+            in step["command"]
+        ), key
+        assert "skiplang-bootstrap" not in step["command"], key
+
+    # Non-Skip jobs skip submodules altogether.
+    for key in ("check-ts", "check-examples", "tree-sitter-skip"):
+        step = gp.build_job_step(key, candidate=False, image=img)
+        assert "git submodule update" not in step["command"], key
+        assert "skiplang-bootstrap" not in step["command"], key
+
+    pkg = gp.build_pkg_step(
+        "skiplang/semver", "semver", "tests", candidate=False, image=img
+    )
+    assert (
+        "git submodule update --init --depth=1 skiplang/prelude/libbacktrace"
+        in pkg["command"]
+    )
+    assert "skiplang-bootstrap" not in pkg["command"]
 
 
 def test_sidecars_and_env_forwarding() -> None:

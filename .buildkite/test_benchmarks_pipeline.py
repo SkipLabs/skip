@@ -46,7 +46,10 @@ def test_default_pr_diff_ab_pipeline() -> None:
     assert "--depth=1" not in cmd.split("git submodule update", 1)[0]
     assert "--filter=blob:none" not in cmd
     assert "+refs/heads/main:refs/remotes/origin/main" in cmd
-    assert "git submodule update --init --recursive --depth=1" in cmd
+    assert (
+        "git submodule update --init --depth=1 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
+        in cmd
+    )
     assert "python3 bin/ci_benchmarks.py run" in cmd
     assert "buildkite-agent annotate --style info --context benchmarks" in cmd
     assert "trap _bk_on_exit EXIT" in cmd
