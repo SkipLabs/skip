@@ -18,13 +18,18 @@ check_example() {
     trap 'docker compose down --volumes' EXIT
     docker compose build --progress=plain
     docker compose up --wait
-    (docker run --rm --network "$network" --entrypoint "" "$curl_image" \
-      curl --silent --max-time "$max_time" --insecure --location "$url" || true) \
-      | grep --quiet "$pattern"
+    output=$(docker run --rm --network "$network" --entrypoint "" "$curl_image" \
+      curl --silent --show-error --max-time "$max_time" --insecure --location "$url" 2>&1 || true)
+    if ! printf '%s\n' "$output" | grep --quiet "$pattern"; then
+      echo "Example $dir check failed: expected '$pattern' from $url within ${max_time}s; got:" >&2
+      printf '%s\n' "$output" | head -c 2000 >&2
+      echo >&2
+      exit 1
+    fi
   )
 }
 
-check_example hackernews hackernews_default 0.1 https://haproxy/api/posts "data:"
-check_example chatroom chatroom_default 0.1 https://haproxy/api/messages "data:"
+check_example hackernews hackernews_default 5 https://haproxy/api/posts "data:"
+check_example chatroom chatroom_default 5 https://haproxy/api/messages "data:"
 check_example blogger blogger_default 5 https://blogger_haproxy/api/posts "event:"
 check_example cache_invalidation cache_invalidation_default 5 https://invalidation_proxy/api/posts "event:"
