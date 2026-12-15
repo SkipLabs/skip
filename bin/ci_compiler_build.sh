@@ -2,7 +2,6 @@
 #
 # ci_compiler_build.sh — build stage1 compiler while running prelude C/Wasm
 # runtime regressions in parallel, and stage runtime objects for caching.
-# Shared by CircleCI and Buildkite.
 
 set -euo pipefail
 

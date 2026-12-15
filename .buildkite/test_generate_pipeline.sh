@@ -15,10 +15,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 cd "$root"
-git ls-files -z -- ci .buildkite .circleci bin/ci_select_jobs.sh package.json ':(glob)**/Skargo.toml' \
+git ls-files -z -- .buildkite bin/ci_select_jobs.sh package.json ':(glob)**/Skargo.toml' \
   | tar --null -T - -cf - | tar -C "$tmp" -xf -
-mkdir -p "$tmp/ci" "$tmp/.buildkite" "$tmp/bin"
-cp -a "$root/ci/." "$tmp/ci/"
+mkdir -p "$tmp/.buildkite" "$tmp/bin"
 cp -a "$root/.buildkite/." "$tmp/.buildkite/"
 cp -p "$root/bin/ci_select_jobs.sh" "$tmp/bin/ci_select_jobs.sh"
 for skargo_toml in $(git ls-files -- ':(glob)**/Skargo.toml'); do
@@ -35,22 +34,17 @@ git init -q -b main
 git add -A
 git commit -q -m base
 
-# Validate YAML syntax and return sorted step keys (excluding all-checks).
+# Validate YAML syntax and return sorted step keys.
 step_keys() {
   local yaml_out
-  yaml_out=$(BUILDKITE_BRANCH=case _PIPELINE_RUNTYPE="" BUILDKITE_SOURCE=webhook .buildkite/generate_pipeline.sh) || return 1
-  if python3 -c 'import yaml' 2>/dev/null; then
-    python3 -c '
+  yaml_out=$(BUILDKITE_BRANCH=case BUILDKITE_PULL_REQUEST=1 .buildkite/generate_pipeline.sh) || return 1
+  python3 -c '
 import sys, yaml
 doc = yaml.safe_load(sys.stdin)
 assert isinstance(doc, dict) and isinstance(doc.get("steps"), list), "missing steps list"
-keys = [s["key"] for s in doc["steps"] if s.get("key") and s["key"] != "all-checks"]
+keys = [s["key"] for s in doc["steps"] if s.get("key")]
 print(" ".join(sorted(keys)))
 ' <<< "$yaml_out"
-  else
-    awk '/^    key: / && $2 != "all-checks" { print $2 }' <<< "$yaml_out" \
-      | sort | tr '\n' ' ' | sed 's/ $//'
-  fi
 }
 
 failures=0
@@ -91,23 +85,27 @@ check "tree-sitter grammar change" \
 check "docker-bake.hcl change triggers check-ci-images and runtime" \
   "check-ci-images native-addon-unreleased skipruntime skipruntime-bun" \
   docker-bake.hcl
-check "sync script change triggers fast-checks only" \
+check "merge-bot change triggers fast-checks only" \
   "fast-checks" \
-  bin/ci_sync_repos.sh
+  bin/merge-bot.sh
+check "pipeline test edit triggers fast-checks only" \
+  "fast-checks" \
+  .buildkite/test_generate_pipeline.py
 
-# Editing one job in ci/spec.py runs just that job + producer + fast-checks + check-ci-images.
+# Editing .buildkite/generate_pipeline.py runs all core jobs + check-ci-images.
 git checkout -q -B case main
-sed -i 's/"timeout_minutes": 45,/"timeout_minutes": 50,/' ci/spec.py
-git commit -q -am "edit backend-regressions job"
+echo "# touch" >> .buildkite/generate_pipeline.py
+git commit -q -am "edit generate_pipeline.py"
 got=$(step_keys)
-if [ "$got" = "backend-regressions check-ci-images compiler fast-checks" ]; then
-  echo "ok   backend-regressions job definition in ci/spec.py"
-else
-  echo "FAIL backend-regressions job definition in ci/spec.py"
-  echo "       expected: backend-regressions check-ci-images compiler fast-checks"
-  echo "       got:      $got"
-  failures=$((failures + 1))
-fi
+for expected_key in backend-regressions check-ci-images check-examples check-ts \
+  compiler compiler-tests fast-checks native-addon-unreleased skargo skdb \
+  skdb-wasm skipruntime skipruntime-bun; do
+  if [[ " $got " != *" $expected_key "* ]]; then
+    echo "FAIL generate_pipeline.py change missing expected key: $expected_key (got: $got)"
+    failures=$((failures + 1))
+  fi
+done
+echo "ok   generate_pipeline.py edit schedules core jobs and check-ci-images"
 
 # Full candidate-toolchain + examples + tree-sitter YAML validation.
 git checkout -q -B case main
@@ -117,77 +115,26 @@ for p in skiplang/prelude/runtime/x.c examples/blogger/x.txt skiplang/tree-sitte
 done
 git add -A
 git commit -q -m "full candidate + examples + tree-sitter"
-if python3 -c 'import yaml' 2>/dev/null; then
-  BUILDKITE_BRANCH=case _PIPELINE_RUNTYPE="" BUILDKITE_SOURCE=webhook \
-    .buildkite/generate_pipeline.sh | python3 -c 'import sys, yaml; yaml.safe_load(sys.stdin)'
-  echo "ok   full candidate-toolchain + examples + tree-sitter YAML valid"
-fi
+BUILDKITE_BRANCH=case BUILDKITE_PULL_REQUEST=1 \
+  .buildkite/generate_pipeline.sh | python3 -c 'import sys, yaml; yaml.safe_load(sys.stdin)'
+echo "ok   full candidate-toolchain + examples + tree-sitter YAML valid"
 
-# Main push emits all-checks only (sync dropped, docker-publish manual).
+# Main push emits no extra steps (PR CI already validated the merge candidate).
 git checkout -q -B main main
 echo "# touch" >> Dockerfile
 git add Dockerfile
 git commit -q -m "touch Dockerfile on main"
-main_yaml=$(BUILDKITE_BRANCH=main _PIPELINE_RUNTYPE="" BUILDKITE_SOURCE=webhook .buildkite/generate_pipeline.sh)
-if python3 -c 'import yaml' 2>/dev/null; then
-  main_keys=$(python3 -c '
+main_yaml=$(BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=false .buildkite/generate_pipeline.sh)
+main_steps=$(python3 -c '
 import sys, yaml
 doc = yaml.safe_load(sys.stdin)
-by_key = {s["key"]: s for s in doc["steps"]}
-print(" ".join(sorted(k for k in by_key if k != "all-checks")))
+assert doc == {"steps": []}, f"expected empty steps, got: {doc}"
+print("empty")
 ' <<< "$main_yaml")
+if [ "$main_steps" = "empty" ]; then
+  echo "ok   main push emits empty steps"
 else
-  main_keys=$(awk '/^    key: / && $2 != "all-checks" { print $2 }' <<< "$main_yaml" \
-    | sort | tr '\n' ' ' | sed 's/ $//')
-fi
-if [ "$main_keys" = "" ]; then
-  echo "ok   main push emits all-checks only"
-else
-  echo "FAIL main push expected empty non-gate keys, got: $main_keys"
-  failures=$((failures + 1))
-fi
-
-# Main push touching only prelude tests / runtime tests / ts bindings must NOT
-# schedule docker-publish (none of those are baked into any CI image).
-for non_image_path in \
-  skiplang/prelude/tests/skfs/TestGc.sk \
-  skiplang/prelude/runtime/tests/test_gc.c \
-  skiplang/prelude/ts/binding/src/index.ts; do
-  git checkout -q -B main main^
-  mkdir -p "$(dirname "$non_image_path")"
-  echo "// test" >> "$non_image_path"
-  git add "$non_image_path"
-  git commit -q -m "touch $non_image_path on main"
-  non_image_yaml=$(BUILDKITE_BRANCH=main _PIPELINE_RUNTYPE="" BUILDKITE_SOURCE=webhook .buildkite/generate_pipeline.sh)
-  if grep -q 'docker-publish-' <<< "$non_image_yaml"; then
-    echo "FAIL main push touching $non_image_path unexpectedly scheduled docker-publish"
-    failures=$((failures + 1))
-  else
-    echo "ok   main push touching $non_image_path does not schedule docker-publish"
-  fi
-done
-
-# Manual docker-publish mode renders all publish steps without --flat.
-pub_yaml=$(BUILDKITE_BRANCH=main _PIPELINE_RUNTYPE=docker-publish BUILDKITE_SOURCE=ui .buildkite/generate_pipeline.sh)
-if python3 -c 'import yaml' 2>/dev/null; then
-  pub_keys=$(python3 -c '
-import sys, yaml
-doc = yaml.safe_load(sys.stdin)
-by_key = {s["key"]: s for s in doc["steps"]}
-assert "--flat" not in by_key["docker-publish-merge"]["command"]
-print(" ".join(sorted(by_key)))
-' <<< "$pub_yaml")
-else
-  pub_keys=$(awk '/^    key: / { print $2 }' <<< "$pub_yaml" \
-    | sort | tr '\n' ' ' | sed 's/ $//')
-fi
-want_pub="check-ci-images docker-publish-amd64 docker-publish-arm64 docker-publish-check-access docker-publish-merge"
-if [ "$pub_keys" = "$want_pub" ]; then
-  echo "ok   _PIPELINE_RUNTYPE=docker-publish renders publish pipeline"
-else
-  echo "FAIL _PIPELINE_RUNTYPE=docker-publish"
-  echo "       expected: $want_pub"
-  echo "       got:      $pub_keys"
+  echo "FAIL main push expected empty steps"
   failures=$((failures + 1))
 fi
 

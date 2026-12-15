@@ -2,14 +2,12 @@
 #
 # ci_check_ts_matrix.sh — typecheck, lint, verify TScert probes, and typecheck
 # across the supported TypeScript version matrix.
-# Shared by CircleCI and Buildkite.
 #
 # Runs the locked TypeScript 5.7.x pass (typecheck + lint -> TScert) in the
 # repo checkout concurrently with isolated copies of the workspaces for each
 # extra TypeScript matrix version (~5.8.0, ~6.0.0, ~7.0.0). All `npm install`
 # / `npm ci` calls execute sequentially so `~/.npm` is never written
-# concurrently and every matrix tarball's access time is recorded for
-# `npm-cache-save` (`bin/ci_npm_cache.sh prune`).
+# concurrently.
 
 set -euo pipefail
 

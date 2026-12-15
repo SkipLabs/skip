@@ -22,8 +22,8 @@ group "default" {
 
 # The set of images published to Docker Hub, and the single source of truth for
 # what both bin/release_docker_ci_images.sh and .github/workflows/docker-publish.yml
-# publish. bin/check_ci_images.sh asserts that every skiplabs/ image CircleCI
-# pulls appears here.
+# publish. bin/check_ci_images.sh asserts that every skiplabs/ image Buildkite
+# CI pulls appears here.
 #
 # Mostly toolchain images: their final stages contain compiled binaries and apt
 # packages but no repo source, so any commit on main can rebuild them and
@@ -44,7 +44,7 @@ group "default" {
 # skiplabs/skdb itself stays manual.
 #
 # skiplang-bin-builder is published but never pulled by CI, which is why this
-# list cannot be derived from .circleci/ -- and why it went a year without a
+# list cannot be derived from .buildkite/ -- and why it went a year without a
 # rebuild (#1338).
 group "ci" {
   targets = [

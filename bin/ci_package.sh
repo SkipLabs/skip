@@ -1,7 +1,6 @@
 #!/bin/bash
 #
 # ci_package.sh — build or test a single Skargo package directory.
-# Shared by CircleCI and Buildkite.
 #
 # Usage:
 #   bin/ci_package.sh build <dir>

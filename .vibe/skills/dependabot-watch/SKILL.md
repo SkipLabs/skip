@@ -101,8 +101,7 @@ merge commit; merge-bot handles rebasing queued PRs on its own.
   branches, never force-push.
 - Refer to Dependabot alerts as `alert NNN (GHSA-...)` — **never `#NNN`**, that
   auto-links to issues/PRs.
-- Required checks on `main` (strict): `ci/circleci: fast-checks`,
-  `ci/circleci: setup`, `ci/circleci: ci/all-checks`.
+- Required checks on `main` (strict): `buildkite/skip`.
 
 ## Lockfile hygiene (when regenerating locks)
 

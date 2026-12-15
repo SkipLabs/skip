@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # ci_compiler_tests.sh — run the compiler language suite on stage1/bin/skc
-# under incremental_profile.py. Shared by CircleCI and Buildkite.
+# under incremental_profile.py.
 #
 # Usage: bin/ci_compiler_tests.sh [--junit-dir <dir>]
 

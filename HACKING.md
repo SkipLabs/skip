@@ -25,30 +25,19 @@ Run `make fmt` then `make check-fmt` locally before pushing, or install the git 
 
 ### Continuous integration
 
-Both CircleCI + GitHub Actions and Buildkite share the same change-impact selector (`bin/ci_select_jobs.sh`) and step helpers (`bin/ci_*.sh`), keeping provider-specific YAML minimal:
+PR CI runs on Buildkite (`ci-swedencentral-canary`):
 
-- **CircleCI + GitHub Actions**: `.circleci/generate_config.sh` renders the CircleCI workflow from `bin/ci_select_jobs.sh --ci circleci`, and `ci/circleci: ci/all-checks` aggregates all scheduled jobs as the single required check. `.circleci/test_generate_config.sh` (run by `make check-sh`) checks scheduling across example diffs. GitHub Actions complements CircleCI with `actionlint`, `docs` (deploys `skiplabs.io`), `tree-sitter-skip`, `docker-publish`, `bump-bootstrap`, and weekly `codeql`.
-- **Buildkite**: `.buildkite/pipeline.yml` runs `.buildkite/generate_pipeline.sh` (backed by `bin/ci_select_jobs.sh --ci buildkite`), with optional pipeline-bootstrap environment variables for queues (`BUILDKITE_QUEUE_*`), resource classes (`BUILDKITE_RC_*`), and image registry mirrors (`CI_IMAGE_PREFIX`), gating on a single `all-checks` step. `.buildkite/test_generate_pipeline.sh` validates the generated YAML and job selection as part of `make check-sh`. On `main`, Buildkite can also run multi-arch `docker-publish` (`bin/ci_docker_publish.sh`) when image inputs change, and sync with an upstream repository.
-
-#### Two-way mirror synchronization
-
-`bin/ci_sync_repos.sh` (tested offline via `bin/ci_sync_repos.sh --selftest` in `make check-sh`) synchronizes `main` between an upstream `SkipLabs/<repo>` repository and a downstream mirror without force-pushing or creating ping-pong loops:
-
-- **Mirror → upstream** (`--mode to-upstream`): runs post-merge on the mirror's `main`. Fast-forwards upstream `main` using `UPSTREAM_SYNC_TOKEN` (no-op if already equal or if upstream is ahead; fails loudly on divergence so `from-upstream` merges first).
-- **Upstream → mirror** (`--mode from-upstream`): runs on a schedule (`_PIPELINE_RUNTYPE=sync`). Fast-forwards mirror `main` when possible, or merges upstream `main` onto `sync/from-upstream` and opens a PR on the mirror when histories diverged. Always merge sync PRs with a **merge commit** (never squash or rebase) so both histories share the merge commit and converge on the next sync.
-- **Skipping duplicate upstream CI on synced pushes**: do **not** put `[skip ci]` in commit messages (Buildkite also skips builds on `[skip ci]`). Instead:
-  1. Enable **"Only build pull requests"** in CircleCI project settings (and optionally set `MIRROR_SYNC_ACTOR` in CircleCI as a fallback guard in `.circleci/config.yml`).
-  2. Set the GitHub repository variable `MIRROR_SYNC_ACTOR` on `SkipLabs/skip` to the sync account's GitHub username. Push-to-`main` runs of `docker-publish.yml` skip when `github.actor == vars.MIRROR_SYNC_ACTOR` (because Buildkite already published the multi-arch images before syncing), while `actionlint.yml`, `tree-sitter-skip.yml` (which requires Cargo), `docs.yml` (`skiplabs.io`), PR checks, manual dispatches, and tag releases keep running.
-
-The docker publish pipeline (`check-push-access`, `build`, `merge`) is skipped on PRs by design: it needs registry secrets and only makes sense on `main`, so seeing those checks as `skipped` on a PR is expected, not a failure. CodeQL runs on a weekly schedule, not per PR.
+- `.buildkite/pipeline.yml` runs the `setup` step (Warden checkout via `/opt/ci-tools/bin/warden-cli`, then `.buildkite/generate_pipeline.sh` -> `.buildkite/generate_pipeline.py`), backed by the change-impact selector (`bin/ci_select_jobs.sh`) and step helpers (`bin/ci_*.sh`), reporting a single build-level `buildkite/skip` status.
+- `.buildkite/test_generate_pipeline.sh` and `.buildkite/test_generate_pipeline.py` validate the generated YAML and job selection as part of `make check-sh`.
+- All Buildkite jobs run inside the `skiplabs/ci` image pinned on `setup` in `.buildkite/pipeline.yml` (bumping the tag is a one-line edit there).
 
 #### CI time budget
 
-Keep a full CircleCI pipeline (first job start to last job end, for a PR that
+Keep a full Buildkite pipeline (first job start to last job end, for a PR that
 triggers every job) **under 15-20 minutes**. Slow CI delays every merge and
 encourages batching unrelated changes.
 
-- When a PR adds tests or CI steps, check the job durations on its CircleCI
+- When a PR adds tests or CI steps, check the job durations on its Buildkite
   run against a recent run on `main`, and say in the PR description how much
   the critical path moves. The critical path today is `compiler` (the stage1
   build) followed by the jobs that wait for it (`compiler-tests`, `skargo`,
@@ -62,34 +51,25 @@ encourages batching unrelated changes.
   `skiplang/compiler/tools/run_backend_tests.py` does) so regressions in a
   single test are visible in the CI log.
 - `backend-regressions` is split across parallel containers; the count is its
-  `shards` parameter in `ci/spec.py`. See
+  `shards` field in `.buildkite/generate_pipeline.py`. See
   [`skiplang/compiler/tools/README.md`](skiplang/compiler/tools/README.md#sharding-in-ci)
   for how modules are balanced and how to refresh their expected durations.
-- The `skipruntime` and `skipruntime-bun` jobs cache the native build products
-  (`libskipruntime.so`, `libskipruntime.wasm`, the node-gyp addon, and the
-  Docker-built release `.so`) in CircleCI, keyed by
-  `bin/native_artifacts_cache_key.sh` on a content hash of their inputs, so
-  PRs that only change TypeScript do not rebuild them. The jobs set
-  `SKIP_NATIVE_BUILDS_IF_PRESENT=1`, which makes the build scripts skip the
-  build when the artifact is already present; a cache hit is only possible
-  when the inputs are unchanged. Bump the `v1` in the cache keys in
-  `ci/circleci_preamble.yml` (and `ci/spec.py` `CACHES` for `stage0-v2`) to bust the caches.
 - The native-addon release rehearsal is its own `native-addon-unreleased` job,
-  scheduled beside `skipruntime`, so its from-source Docker rebuild (on a
-  cache miss) runs in parallel with the runtime tests instead of after them.
+  scheduled beside `skipruntime`, so its from-source Docker rebuild runs in
+  parallel with the runtime tests instead of after them.
 - Doc-only and `.gitignore`-only changes schedule no jobs at all — not even
   `fast-checks`, whose formatters and shellcheck cover neither — so only
-  `setup` and the no-op `all-checks` run (`.circleci/generate_config.sh`);
+  only `setup` runs (`bin/ci_select_jobs.sh`);
   keep it that way for other paths that cannot affect a build or a check.
 - Likewise, a `bin/` script triggers only the jobs that actually execute it:
   the job-relevant scripts are listed in `BIN_*_SCRIPTS` at the top of
-  `.circleci/generate_config.sh` (e.g. `bin/merge-bot.sh` is covered by
+  `bin/ci_select_jobs.sh` (e.g. `bin/merge-bot.sh` is covered by
   `fast-checks` alone, since `make check-sh` runs its selftest). List a
   script there only when a job's steps, Makefiles or Dockerfiles run it.
 
 ### Publishing CI Docker images
 
-CircleCI jobs run inside the `skiplabs/*:latest` images published from the
+Buildkite jobs run inside the pinned `skiplabs/ci` image mirrored from the
 `ci` group in `docker-bake.hcl`. Those images carry a prebuilt stage0 compiler
 (`skc`, `skargo`, `skfmt`) built from the pinned `skiplang/compiler/bootstrap`
 submodule, plus the apt/npm/pip tooling from `bin/apt-install.sh` and the
@@ -134,7 +114,7 @@ merges to `main`, the `docker-publish-on-label` workflow dispatches
 workflows (their token is read-only), so for those run it manually after
 merging. (The push trigger covers in-repo merges regardless of the label.)
 
-CircleCI never builds the images. The publish builds the compiler inside Docker
+Buildkite PR CI never builds the images. The publish builds the compiler inside Docker
 on GitHub's 16 GiB runners, so a bootstrap or runtime change can pass CI and
 still break the publish (#1589). After merging one, verify the resulting
 publish run succeeds (or trigger it manually via `workflow_dispatch`). A failed
@@ -146,8 +126,7 @@ published only by the manual `docker-publish-skdb` workflow, as a release.
 
 #### Downstream: skjs
 
-[skjs](https://github.com/SkipLabs/skjs) depends on both. Its CI (CircleCI and
-GitHub Actions) runs in `skiplabs/skip:latest`, and it clones this repository's
+[skjs](https://github.com/SkipLabs/skjs) depends on both. Its CI runs in `skiplabs/skip:latest`, and it clones this repository's
 `main` next to it (`../skip`) for `std`, `cli`, `cc` and `sktest`. So skjs
 builds this repository's current `main` sources with the compiler from the last
 published image. A compiler or runtime change can therefore break skjs on

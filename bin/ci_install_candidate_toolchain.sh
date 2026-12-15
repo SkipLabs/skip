@@ -2,7 +2,6 @@
 #
 # ci_install_candidate_toolchain.sh — install a freshly built stage0 toolchain
 # over the image's /usr/bin and /usr/lib, logging before/after checksums.
-# Shared by CircleCI (use-candidate-toolchain) and Buildkite.
 #
 # Usage:
 #   bin/ci_install_candidate_toolchain.sh <stage0_dir>

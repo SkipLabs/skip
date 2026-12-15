@@ -7,9 +7,6 @@
     <a href="https://github.com/skiplabs/skip/blob/main/LICENSE">
       <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license" />
     </a>
-    <a href="https://dl.circleci.com/status-badge/redirect/gh/SkipLabs/skip/tree/main">
-      <img src="https://dl.circleci.com/status-badge/img/gh/SkipLabs/skip/tree/main.svg?style=svg" alt="CI status" />
-    </a>
   </p>
 </div>
 
