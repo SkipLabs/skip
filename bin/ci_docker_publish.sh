@@ -5,36 +5,76 @@
 # attestation verification on both GitHub Actions and Buildkite.
 #
 # Usage:
-#   bin/ci_docker_publish.sh build-arch <arch> <platform> <meta_out_json>
+#   bin/ci_docker_publish.sh build-arch [--target <target> --image <repo>] <arch> <platform> <meta_out_json>
 #   bin/ci_docker_publish.sh merge [--expected-platforms N] [--version-tag TAG] <meta_dir>
 
 set -euo pipefail
 
 cmd_build_arch() {
+  local single_target="" single_image=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --target)
+        [ "$#" -ge 2 ] || { echo "usage: $0 build-arch [--target <target> --image <repo>] <arch> <platform> <meta_out_json>" >&2; exit 2; }
+        single_target="$2"
+        shift 2
+        ;;
+      --image)
+        [ "$#" -ge 2 ] || { echo "usage: $0 build-arch [--target <target> --image <repo>] <arch> <platform> <meta_out_json>" >&2; exit 2; }
+        single_image="$2"
+        shift 2
+        ;;
+      -*)
+        echo "usage: $0 build-arch [--target <target> --image <repo>] <arch> <platform> <meta_out_json>" >&2
+        exit 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
   if [ "$#" -ne 3 ]; then
-    echo "usage: $0 build-arch <arch> <platform> <meta_out_json>" >&2
+    echo "usage: $0 build-arch [--target <target> --image <repo>] <arch> <platform> <meta_out_json>" >&2
+    exit 2
+  fi
+  if { [ -n "$single_target" ] && [ -z "$single_image" ]; } ||
+     { [ -z "$single_target" ] && [ -n "$single_image" ]; }; then
+    echo "ERROR: --target and --image must be provided together" >&2
     exit 2
   fi
   local arch="$1" platform="$2" meta_out="$3"
-  local raw_meta bake_plan expected count
+  local raw_meta bake_plan bake_target expected count
   raw_meta=$(mktemp)
   trap 'echo "=== Disk space after build ($arch) ==="; df -h / || true; rm -f "$raw_meta"' RETURN
 
-  # Each runner pushes by digest, which needs a name with no tag, so replace
-  # each target's `skiplabs/foo:latest` with a bare repository. Derived from
-  # the bake "ci" group rather than listed here, so this script cannot
-  # disagree with docker-bake.hcl about what we publish.
-  bake_plan=$(docker buildx bake -f docker-bake.hcl --print ci)
-  expected=$(jq '.group.ci.targets | length' <<< "$bake_plan")
-  mapfile -t target_repos < <(
-    jq -r '.group.ci.targets[] as $t
-           | .target[$t].tags[0]
-           | sub(":.*$"; "")
-           | "\($t)\t\(.)"' <<< "$bake_plan"
-  )
-  if [ "${#target_repos[@]}" -ne "$expected" ] || [ "$expected" -eq 0 ]; then
-    echo "ERROR: resolved ${#target_repos[@]} target repo(s), expected $expected" >&2
-    exit 1
+  local -a target_repos=()
+  if [ -n "$single_target" ]; then
+    bake_target="$single_target"
+    bake_plan=$(docker buildx bake -f docker-bake.hcl --print "$bake_target")
+    if ! jq -e --arg t "$single_target" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
+      echo "ERROR: target '$single_target' not found in docker-bake.hcl" >&2
+      exit 1
+    fi
+    expected=1
+    target_repos=("${single_target}"$'\t'"${single_image}")
+  else
+    # Each runner pushes by digest, which needs a name with no tag, so replace
+    # each target's `skiplabs/foo:latest` with a bare repository. Derived from
+    # the bake "ci" group rather than listed here, so this script cannot
+    # disagree with docker-bake.hcl about what we publish.
+    bake_target="ci"
+    bake_plan=$(docker buildx bake -f docker-bake.hcl --print "$bake_target")
+    expected=$(jq '.group.ci.targets | length' <<< "$bake_plan")
+    mapfile -t target_repos < <(
+      jq -r '.group.ci.targets[] as $t
+             | .target[$t].tags[0]
+             | sub(":.*$"; "")
+             | "\($t)\tdocker.io/\(.)"' <<< "$bake_plan"
+    )
+    if [ "${#target_repos[@]}" -ne "$expected" ] || [ "$expected" -eq 0 ]; then
+      echo "ERROR: resolved ${#target_repos[@]} target repo(s), expected $expected" >&2
+      exit 1
+    fi
   fi
 
   echo "=== Disk space before build ($arch) ==="
@@ -53,16 +93,16 @@ cmd_build_arch() {
   #   on internal cacheonly helper targets (stage0-objs, skip-base,
   #   skiplang-toolchain, skdb-builder).
   # - Inline cache embeds cache metadata directly into each pushed image
-  #   config (no extra Docker Hub tags) so both GHA and Buildkite reuse
+  #   config (no extra registry tags) so both GHA and Buildkite reuse
   #   unchanged base/tool layers from :latest.
   local entry t repo
   for entry in "${target_repos[@]}"; do
     IFS=$'\t' read -r t repo <<< "$entry"
     bake_args+=(
-      --set "$t.tags=docker.io/$repo"
+      --set "$t.tags=$repo"
       --set "$t.attest=type=provenance,mode=max"
       --set "$t.attest=type=sbom"
-      --set "$t.cache-from=type=registry,ref=docker.io/$repo:latest"
+      --set "$t.cache-from=type=registry,ref=$repo:latest"
       --set "$t.cache-to=type=inline"
     )
   done
@@ -70,15 +110,19 @@ cmd_build_arch() {
   # Seed internal cacheonly helper targets from the published :latest images
   # whose final layers contain their base stages.
   local -A helper_registry_cache=(
-    [stage0-objs]="skiplabs/skiplang-bin-builder"
-    [skip-base]="skiplabs/skip"
-    [skiplang-toolchain]="skiplabs/skiplang"
-    [skdb-builder]="skiplabs/skiplang"
+    [stage0-objs]="docker.io/skiplabs/skiplang-bin-builder"
+    [skip-base]="docker.io/skiplabs/skip"
+    [skiplang-toolchain]="docker.io/skiplabs/skiplang"
+    [skdb-builder]="docker.io/skiplabs/skiplang"
   )
   for t in "${!helper_registry_cache[@]}"; do
     if jq -e --arg t "$t" '.target | has($t)' <<< "$bake_plan" >/dev/null; then
+      local helper_ref="${helper_registry_cache[$t]}:latest"
+      if [ -n "$single_image" ]; then
+        helper_ref="$single_image:latest"
+      fi
       bake_args+=(
-        --set "$t.cache-from=type=registry,ref=docker.io/${helper_registry_cache[$t]}:latest"
+        --set "$t.cache-from=type=registry,ref=$helper_ref"
       )
     fi
   done
@@ -121,7 +165,7 @@ cmd_build_arch() {
     done
   fi
 
-  docker buildx bake "${bake_args[@]}" ci
+  docker buildx bake "${bake_args[@]}" "$bake_target"
 
   mkdir -p "$(dirname "$meta_out")"
   # Two things in the metadata are not pushed images and must not be counted:
