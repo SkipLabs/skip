@@ -14,15 +14,164 @@ fun type_program(
   context: mutable SKStore.Context,
   allowModulePrivateAccess: Bool = false,
 ): SKStore.EHandle<SKStore.SID, SkipTyping.DefFile> {
-  parsed_program = FileCache.fileDir.map(
+  if (context.unsafeMaybeGetEagerDir(SkipBlockParse.configDirName).isNone()) {
+    SkipBlockParse.updateConfig(context)
+  };
+
+  // Strict linear DAG (no diamond, no LazyDir):
+  //   fileDir -> blockMetaDir (startLine order, populated only for split files)
+  //   fileDir -> blockTextDir ((file, blockKey) -> BlockTextFile; whole files
+  //                            are just a single `BkWholeFile()` block)
+  //           -> blockAstDir  (many-to-one: (file, blockKey) -> file, each block
+  //                            parsed independently as its own source)
+  //           -> parsed_program (1-to-1 on file, strictly downstream of both
+  //                              blockMetaDir and blockAstDir)
+  blockMetaDir = FileCache.fileDir.map(
+    FileCache.InputSource::keyType,
+    SkipBlockParse.BlockMetaFile::type,
+    context,
+    SKStore.DirName::create("/blockParseMeta/"),
+    (ctx, writer, key, sources) ~> {
+      text = sources.first.value;
+      cfg = SkipBlockParse.configDir.get(ctx, SKStore.UnitID::singleton);
+      if (!SkipBlockParse.shouldSplitFile(cfg, key, text)) return void;
+      SkipBlockParse.splitTopLevelBlocks(text, cfg.minBytes).each(blocks -> {
+        writer.set(
+          key,
+          SkipBlockParse.BlockMetaFile(
+            blocks.map(b -> SkipBlockParse.BlockMetaEntry(b.key, b.startLine)),
+          ),
+        )
+      })
+    },
+  );
+
+  blockTextDir = FileCache.fileDir.map(
+    SkipBlockParse.BlockSourceKey::keyType,
+    SkipBlockParse.BlockTextFile::type,
+    context,
+    SKStore.DirName::create("/blockParseText/"),
+    (ctx, writer, key, sources) ~> {
+      text = sources.first.value;
+      cfg = SkipBlockParse.configDir.get(ctx, SKStore.UnitID::singleton);
+      blocksOpt = if (SkipBlockParse.shouldSplitFile(cfg, key, text)) {
+        SkipBlockParse.splitTopLevelBlocks(text, cfg.minBytes)
+      } else {
+        None()
+      };
+      blocksOpt match {
+      | None() ->
+        writer.set(
+          SkipBlockParse.BlockSourceKey(key, SkipBlockParse.kWholeFileBlockKey),
+          SkipBlockParse.BlockTextFile(
+            SkipBlockParse.BkWholeFile(),
+            None(),
+            text,
+          ),
+        )
+      | Some(blocks) ->
+        for (b in blocks) {
+          writer.set(
+            SkipBlockParse.BlockSourceKey(key, b.key),
+            SkipBlockParse.BlockTextFile(b.kind, b.moduleNameOpt, b.text),
+          )
+        }
+      }
+    },
+  );
+
+  blockAstDir = blockTextDir.map(
+    FileCache.InputSource::keyType,
+    SkipBlockParse.BlockAstFile::type,
+    context,
+    SKStore.DirName::create("/blockParseAst/"),
+    (_ctx, writer, key, values) ~> {
+      writer.set(
+        key.file,
+        SkipBlockParse.parseBlock(key.file, values.first, key.blockKey),
+      )
+    },
+  );
+
+  parsed_program = blockAstDir.map(
     FileCache.InputSource::keyType,
     SkipParse.DefsWithAccessedEnvVarsFile::type,
     context,
     SKStore.DirName::create("/astAndAccessedEnvVarsCache/"),
-    (context, writer, key, sources) ~> {
-      source = sources.first;
+    (context, writer, key, blockAsts) ~> {
       SkipError.catchErrors(0, context, () -> {
-        writer.set(key, SkipParse.parseFile(key, source.value))
+        first = blockAsts.first;
+        mergedOpt = if (first.blockKey == SkipBlockParse.kWholeFileBlockKey) {
+          if (first.ok) {
+            Some(
+              SkipParse.DefsWithAccessedEnvVarsFile(
+                List::createFromItems(first.defs),
+                first.symbols,
+                first.accessed_env_vars,
+              ),
+            )
+          } else {
+            None()
+          }
+        } else {
+          byKey = mutable Map<String, SkipBlockParse.BlockAstFile>[];
+          allOk = true;
+          for (ba in blockAsts) {
+            if (!ba.ok) {
+              !allOk = false;
+              break void
+            };
+            byKey.set(ba.blockKey, ba)
+          };
+          if (!allOk) {
+            None()
+          } else {
+            meta = blockMetaDir.get(context, key);
+            allDefs = mutable Vector<SkipAst.Definition>[];
+            mergedSyms = mutable Map<SourcePositions.Symbol, Position>[];
+            allEnv = SortedSet<String>[];
+            ok = true;
+            for (entry in meta.entries) {
+              byKey.maybeGet(entry.key) match {
+              | Some(ba) ->
+                for (d in ba.defs) allDefs.push(d);
+                for (sym => pos in ba.symbols) {
+                  if (mergedSyms.containsKey(sym)) {
+                    !ok = false;
+                    break void
+                  };
+                  mergedSyms.set(
+                    sym,
+                    Position.create(pos.line() + entry.startLine, pos.column()),
+                  )
+                };
+                if (!ok) break void;
+                for (ev in ba.accessed_env_vars) !allEnv = allEnv.set(ev)
+              | None() ->
+                !ok = false;
+                break void
+              }
+            };
+            if (ok) {
+              Some(
+                SkipParse.DefsWithAccessedEnvVarsFile(
+                  List::createFromItems(allDefs),
+                  mergedSyms.chill(),
+                  allEnv,
+                ),
+              )
+            } else {
+              None()
+            }
+          }
+        };
+        result = mergedOpt match {
+        | Some(r) -> r
+        | None() ->
+          text = FileCache.fileDir.get(context, key).value;
+          SkipParse.parseFile(key, text)
+        };
+        writer.set(key, result)
       })
     },
   );

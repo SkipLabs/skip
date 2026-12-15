@@ -442,6 +442,245 @@ private fun incrementalFailedSteps(): void {
   T.expectTrue(removed.success(), removed.stderr);
 }
 
+// Verify top-level block pre-splitting produces identical ASTs and resolved
+// source positions to whole-file `SkipParse.parseFile`, keeps unaffected block
+// texts/keys stable across edits, and falls back cleanly on unbalanced input.
+private fun incrementalBlockParseParityAndReuse(): void {
+  prevMin = Environ.varOpt("SKC_BLOCK_PARSE_MIN_BYTES");
+  Environ.set_var("SKC_BLOCK_PARSE_MIN_BYTES", "0");
+  try {
+    src1 =
+      "/* leading block comment\n" +
+      "   spanning lines */\n" +
+      "module DemoBlock;\n" +
+      "\n" +
+      "const kBase: Int = 10;\n" +
+      "\n" +
+      "class Pair(a: Int, b: Int)\n" +
+      "\n" +
+      "@no_inline\n" +
+      "fun first(x: Int): String {\n" +
+      "  // template with nested braces\n" +
+      "  `v=${x + kBase}`\n" +
+      "}\n" +
+      "\n" +
+      "fun second(p: Pair): Int {\n" +
+      "  p.a + p.b\n" +
+      "}\n" +
+      "\n" +
+      "module end;\n";
+    file = FileCache.InputSource(None(), "demo_block.sk");
+    whole = SkipParse.parseFile(file, src1);
+    blocksOpt = SkipBlockParse.splitTopLevelBlocks(
+      src1,
+      SkipBlockParse.minSplitBytes(),
+    );
+    T.expectTrue(blocksOpt.isSome(), "expected src1 to split into blocks");
+    blocks = blocksOpt.fromSome();
+    T.expectTrue(
+      blocks.size() >= 6,
+      `expected >=6 blocks, got ${blocks.size()}`,
+    );
+
+    allDefs = mutable Vector<SkipAst.Definition>[];
+    mergedSyms = mutable Map<SourcePositions.Symbol, Position>[];
+    for (b in blocks) {
+      ba = SkipBlockParse.parseBlock(
+        file,
+        SkipBlockParse.BlockTextFile(b.kind, b.moduleNameOpt, b.text),
+      );
+      T.expectTrue(ba.ok, `block ${b.key} failed to parse`);
+      for (d in ba.defs) allDefs.push(d);
+      for (sym => pos in ba.symbols) {
+        T.expectFalse(
+          mergedSyms.containsKey(sym),
+          `duplicate symbol ${sym.join("/")}`,
+        );
+        mergedSyms.set(
+          sym,
+          Position.create(pos.line() + b.startLine, pos.column()),
+        )
+      }
+    };
+    T.expectEq(allDefs.size(), whole.defs.size(), "definition count parity");
+    for (sym => pos in whole.symbols) {
+      T.expectTrue(
+        mergedSyms.containsKey(sym),
+        `missing symbol ${sym.join("/")}`,
+      );
+      T.expectEq(mergedSyms[sym], pos, `position parity for ${sym.join("/")}`)
+    };
+    mergedSymsFrozen = mergedSyms.chill();
+    defRange = (d: SkipAst.Definition) ->
+      d match {
+      | SkipAst.DModule(fr, _) -> fr
+      | SkipAst.DModuleEnd(fr) -> fr
+      | SkipAst.DConst(c) -> c.name.i0
+      | SkipAst.DClass(c) -> c.range
+      | SkipAst.DFun(f) -> f.name.i0
+      | SkipAst.DType(t) -> t.name.i0
+      | SkipAst.DMalias(m) -> m.pos
+      };
+    wholeDefsArr = whole.defs.collect(Array);
+    for (idx in Range(0, wholeDefsArr.size())) {
+      gotRange = defRange(allDefs[idx]).range.resolve(mergedSymsFrozen);
+      expRange = defRange(wholeDefsArr[idx]).range.resolve(whole.symbols);
+      T.expectEq(
+        gotRange,
+        expRange,
+        `resolved FileRange parity for definition #${idx}`,
+      )
+    };
+
+    // Editing `first` by adding 3 lines must keep `second`'s key & text identical.
+    src2 = src1.replace(
+      "  `v=${x + kBase}`\n",
+      "  y = x + 1;\n  z = y + 2;\n  `v=${z + kBase}`\n",
+    );
+    blocks2 = SkipBlockParse.splitTopLevelBlocks(src2, 0).fromSome();
+    sec1 = blocks.find(b -> b.key == "fun:second#0").fromSome();
+    sec2 = blocks2.find(b -> b.key == "fun:second#0").fromSome();
+    T.expectEq(
+      sec1.text,
+      sec2.text,
+      "unaffected block text must stay identical",
+    );
+    T.expectEq(sec2.startLine, sec1.startLine + 2, "startLine shifted by +2");
+
+    // Unbalanced braces must return None() (sound whole-file fallback).
+    T.expectTrue(
+      SkipBlockParse.splitTopLevelBlocks(
+        "fun a(): void {\n  x = 1;\n",
+        0,
+      ).isNone(),
+      "unbalanced input must fall back",
+    );
+
+    // Trailing code after `module end;` or block comment after `module Foo;`
+    // must fall back to whole-file parsing rather than silently dropping code.
+    T.expectTrue(
+      SkipBlockParse.splitTopLevelBlocks(
+        "module Foo;\nfun a(): void {}\nmodule end; fun lost(): void {}\n",
+        0,
+      ).isNone(),
+      "trailing code after module end; must fall back",
+    );
+    T.expectTrue(
+      SkipBlockParse.splitTopLevelBlocks(
+        "module Foo; /* multi-line\ncomment */\nfun a(): void {}\nmodule end;\n",
+        0,
+      ).isNone(),
+      "block comment after module Foo; must fall back",
+    );
+
+    // Unclosed `module Foo;` at EOF must fall back so SkipParse reports error.
+    T.expectTrue(
+      SkipBlockParse.splitTopLevelBlocks(
+        "module Foo;\nfun a(): void {}\nfun b(): void {}\n",
+        0,
+      ).isNone(),
+      "unclosed module must fall back",
+    );
+
+    // Multi-line continuation (`type T =\n  mutable ...;`) and char literal
+    // `')'` inside `@annot(')')` must not split mid-declaration.
+    multiSrc =
+      "type Alias =\n  mutable Vector<Int>;\n\n" +
+      "@annot(')')\nfun afterAnnot(): Int {\n  42\n}\n";
+    multiBlocks = SkipBlockParse.splitTopLevelBlocks(multiSrc, 0).fromSome();
+    T.expectEq(multiBlocks.size(), 2, "multi-line type + @annot(')') blocks");
+    T.expectEq(multiBlocks[0].key, "type:Alias#0", "multi-line type key");
+    T.expectEq(multiBlocks[1].key, "fun:afterAnnot#0", "@annot(')') fun key");
+
+    // `SKC_NO_BLOCK_PARSE=0` must not disable splitting; `=1` must disable it.
+    prevNo = Environ.varOpt("SKC_NO_BLOCK_PARSE");
+    try {
+      Environ.set_var("SKC_NO_BLOCK_PARSE", "0");
+      T.expectTrue(
+        SkipBlockParse.splitTopLevelBlocks(
+          src1,
+          SkipBlockParse.minSplitBytes(),
+        ).isSome(),
+        "SKC_NO_BLOCK_PARSE=0 must keep block parsing enabled",
+      );
+      Environ.set_var("SKC_NO_BLOCK_PARSE", "1");
+      T.expectTrue(
+        SkipBlockParse.splitTopLevelBlocks(
+          src1,
+          SkipBlockParse.minSplitBytes(),
+        ).isNone(),
+        "SKC_NO_BLOCK_PARSE=1 must disable block parsing",
+      );
+    } catch {
+    | exn ->
+      prevNo match {
+      | Some(v) -> Environ.set_var("SKC_NO_BLOCK_PARSE", v)
+      | None() -> Environ.remove_var("SKC_NO_BLOCK_PARSE")
+      };
+      throw exn
+    };
+    prevNo match {
+    | Some(v) -> Environ.set_var("SKC_NO_BLOCK_PARSE", v)
+    | None() -> Environ.remove_var("SKC_NO_BLOCK_PARSE")
+    };
+
+    // Read-only `.sklib` dependency packages must not be block-split, while
+    // root sources (`None()`) and the current library (`Some("mylib")`) must.
+    depCfg = SkipBlockParse.BlockParseConfigFile(16, SortedSet["std", "cli"]);
+    T.expectFalse(
+      SkipBlockParse.shouldSplitFile(
+        depCfg,
+        FileCache.InputSource(Some("std"), "Context.sk"),
+        src1,
+      ),
+      "sklib dependency package must skip block splitting",
+    );
+    T.expectTrue(
+      SkipBlockParse.shouldSplitFile(
+        depCfg,
+        FileCache.InputSource(None(), "main.sk"),
+        src1,
+      ),
+      "root package file above threshold must be block-split",
+    );
+    T.expectTrue(
+      SkipBlockParse.shouldSplitFile(
+        depCfg,
+        FileCache.InputSource(Some("mylib"), "big.sk"),
+        src1,
+      ),
+      "current library package above threshold must be block-split",
+    );
+
+    // CST-to-AST conversion errors (`SkipError.error` inside `ConvertTree`)
+    // must be caught by `parseBlock` and surfaced as `ok == false` rather than
+    // escaping `blockAstDir` outside `SkipError.catchErrors`.
+    badConvertSrc = "fun bad(): void { #forEachConcreteChild(Foo<Int>, C) { void } }\n";
+    for (kind in Array[SkipBlockParse.BkWholeFile(), SkipBlockParse.BkDecl()]) {
+      badRes = SkipBlockParse.parseBlock(
+        file,
+        SkipBlockParse.BlockTextFile(kind, None(), badConvertSrc),
+        "bad#0",
+      );
+      T.expectFalse(
+        badRes.ok,
+        "ConvertTree SkipErrorException must return ok=false",
+      );
+    };
+  } catch {
+  | exn ->
+    prevMin match {
+    | Some(v) -> Environ.set_var("SKC_BLOCK_PARSE_MIN_BYTES", v)
+    | None() -> Environ.remove_var("SKC_BLOCK_PARSE_MIN_BYTES")
+    };
+    throw exn
+  };
+  prevMin match {
+  | Some(v) -> Environ.set_var("SKC_BLOCK_PARSE_MIN_BYTES", v)
+  | None() -> Environ.remove_var("SKC_BLOCK_PARSE_MIN_BYTES")
+  }
+}
+
 // The bounds pass (--bounds, default on) should remove provably redundant
 // array bounds checks (Range loops, unsigned guards, ZeroExtend indices,
 // while-increment loops) while preserving checks when safety is not proven
@@ -3878,6 +4117,10 @@ untracked fun main(): void {
         func => () ~> incrementalFrontendErrors(),
       },
       T.Test{name => "failed_steps", func => () ~> incrementalFailedSteps()},
+      T.Test{
+        name => "block_parse_parity_and_reuse",
+        func => () ~> incrementalBlockParseParityAndReuse(),
+      },
       T.Test{
         name => "bounds_pass_eliminates_check",
         func => () ~> boundsPassEliminatesCheck(),
