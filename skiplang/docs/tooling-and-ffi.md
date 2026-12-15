@@ -114,7 +114,7 @@ module end;
 
 ## 4. `skc` & `skfmt`
 
-### Key `skc` Flags (`skiplang/compiler/src/Config.sk`)
+### Key `skc` Flags (`skiplang/compiler/src/driver/Config.sk`)
 
 `skc` requires LLVM 20 on `PATH`.
 

@@ -59,7 +59,7 @@ One file per phase, one module per file:
 
 ## Performance invariants (do not regress)
 
-Changes to `src/reactive/` and `SKStore.FixpointDir` must preserve incremental latency, memory bounds, and unit-level reuse:
+Changes to `src/backend/` and `SKStore.FixpointDir` must preserve incremental latency, memory bounds, and unit-level reuse:
 1. **Per-edit work stays `O(|dirty|)`**: never replace incremental lookups with whole-program scans (`O(|V|+|E|)`) or Cartesian join scans on common single- or multi-node edits. Whole-program passes (`inline`, `vtableSlots`) must remain gated behind `FixpointDir::revisionHandle` or lazy per-key handles so unchanged subgraphs are untouched.
 2. **Structural identities only**: every key and symbol must be derived purely from canonical structure/content (never discovery order or global counters), so editing one file never cascades renumbering into untouched `.ll`/`.o` units (`test_multi_function_edit_only_recompiles_touched_unit`).
 3. **Bounded parallelism & peak RSS**: cap subprocess fan-out (e.g. `ReactiveLink.kCompileWorkers = 8`) instead of passing `workers = 0` (`std::thread::hardware_concurrency()` reports 36+ host cores inside CI containers with a 14 GiB RSS guard).

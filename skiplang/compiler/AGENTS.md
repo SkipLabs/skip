@@ -6,14 +6,15 @@
 
 | Stage | Key files |
 | --- | --- |
-| Entry & orchestration | `main.sk`, `Config.sk`, `compile.sk`, `sklib.sk`, `skfmt.sk` |
-| Lex & parse | `SkipLexer.sk`, `SkipParser.sk`, `SkipParseTree.sk`, `skipParse.sk`, `convertTree.sk` |
-| Naming & inheritance | `skipNaming.sk`, `skipInherit.sk`, `skipExpand.sk`, `skipCheckVariance.sk` |
-| Typechecking & patterns | `skipTypes.sk`, `skipTyping.sk`, `skipTypingUtils.sk`, `skipExhaustivePatterns.sk` |
-| OuterIst lowering | `skipMakeOuterIst.sk`, `skipLowerMatches.sk`, `skipLowerOuterIst.sk`, `skipOptimizeLocals.sk`, `skipValidateOuterIst.sk` |
-| Reactive specialization & IR | `reactive/Frontend.sk`, `reactive/Pipeline.sk`, `reactive/Specialize.sk`, `reactive/Convert.sk`, `reactive/IR.sk`, `reactive/Layout.sk`, `reactive/Hierarchy.sk` |
-| Reactive optimization & lowering | `reactive/Inline.sk`, `reactive/CSE.sk`, `reactive/Effects.sk`, `reactive/Escape.sk`, `reactive/Alloc.sk`, `reactive/GC.sk`, `reactive/Coroutines.sk`, `reactive/Verify.sk` |
-| Reactive LLVM emission & link | `reactive/Emit.sk`, `reactive/Link.sk`, `reactive/Text.sk`, `reactive/DWARF.md` |
+| Entry, driver & format | `driver/main.sk`, `driver/Config.sk`, `driver/compile.sk`, `driver/sklib.sk`, `driver/Preamble.sk`, `format/skfmt.sk`, `format/printer.sk` |
+| Declarative build | `declbuild/Driver.sk`, `declbuild/Graph.sk`, `declbuild/Plan.sk`, `declbuild/Runner.sk` |
+| Lex & parse | `frontend/SkipLexer.sk`, `frontend/SkipParser.sk`, `frontend/SkipParseTree.sk`, `frontend/skipParse.sk`, `frontend/convertTree.sk` |
+| Naming & inheritance | `frontend/skipNaming.sk`, `frontend/skipInherit.sk`, `frontend/skipExpand.sk`, `frontend/skipCheckVariance.sk` |
+| Typechecking & patterns | `frontend/skipTypes.sk`, `frontend/skipTyping.sk`, `frontend/skipTypingUtils.sk`, `frontend/skipExhaustivePatterns.sk` |
+| OuterIst lowering | `frontend/skipMakeOuterIst.sk`, `frontend/skipLowerMatches.sk`, `frontend/skipLowerOuterIst.sk`, `frontend/skipOptimizeLocals.sk`, `frontend/skipValidateOuterIst.sk` |
+| Reactive specialization & IR | `backend/Frontend.sk`, `backend/Pipeline.sk`, `backend/Specialize.sk`, `backend/Convert.sk`, `backend/IR.sk`, `backend/Layout.sk`, `backend/Hierarchy.sk` |
+| Reactive optimization & lowering | `backend/Inline.sk`, `backend/CSE.sk`, `backend/Effects.sk`, `backend/Escape.sk`, `backend/Alloc.sk`, `backend/GC.sk`, `backend/Coroutines.sk`, `backend/Verify.sk` |
+| Reactive LLVM emission & link | `backend/Emit.sk`, `backend/Link.sk`, `backend/Text.sk`, `backend/DWARF.md` |
 
 ## Build
 
@@ -42,7 +43,7 @@
 - **`state.db` identity**: per-unit persistent caches check the executable's GNU build-id (macOS: `LC_UUID`) and exit 43 on mismatch; `skargo` discards stale `state.db` and rebuilds with `--init`.
 - **Release vs incremental builds**: both `dev` and `release` profiles in `skargo` use `skc`'s reactive incremental backend with per-unit `state.db`. `--one-shot` (disposable one-shot `SKStore.Context` on the reactive backend, rejects `--init`/`--data`/`--batch`) is available explicitly. The `make` stage builds pass `skargo build --one-shot` (when that stage's skargo and skc support it; `SKARGO_ONE_SHOT=0` disables it) so the compiler self-build avoids writing persistent `state.db` files.
 - **Merged dev-build `SKARGO_BIN`**: when invoking `skc` from a `skargo test` subprocess, prefix with `env SKARGO_BIN=skc` so dev hardlinks don't dispatch back to the test harness (#1451).
-- **Reactive backend performance invariants (`src/reactive/`)**: preserve `O(|dirty|)` incremental work (counted per intermediate phase, not only `.o` output reuse), zero `O(|total_graph|)` work (such as synchronous full `state.db` compaction; `MSPersistent{compactThreshold}` stays `0.0` by default on `--data`, `--init`, and `--batch`, opt-in only via `SKC_COMPACT_THRESHOLD` with `sync = false`), no-op / non-line-shifting comment edits (or without `-g`) doing zero recompilation/relink, structural keys (no global counters), bounded `parallelMap` worker fan-out (`kCompileWorkers = 8`, never `0` for `clang++` subprocesses), compact field packing, GC × `--init`/`--data` persistence safety, and benchmark any perf/memory change A/B on large graphs (`skc`, `skargo`, `skdb`) — see [src/reactive/README.md](src/reactive/README.md#performance-invariants-do-not-regress).
+- **Reactive backend performance invariants (`src/backend/`)**: preserve `O(|dirty|)` incremental work (counted per intermediate phase, not only `.o` output reuse), zero `O(|total_graph|)` work (such as synchronous full `state.db` compaction; `MSPersistent{compactThreshold}` stays `0.0` by default on `--data`, `--init`, and `--batch`, opt-in only via `SKC_COMPACT_THRESHOLD` with `sync = false`), no-op / non-line-shifting comment edits (or without `-g`) doing zero recompilation/relink, structural keys (no global counters), bounded `parallelMap` worker fan-out (`kCompileWorkers = 8`, never `0` for `clang++` subprocesses), compact field packing, GC × `--init`/`--data` persistence safety, and benchmark any perf/memory change A/B on large graphs (`skc`, `skargo`, `skdb`) — see [src/backend/README.md](src/backend/README.md#performance-invariants-do-not-regress).
 - **Docs maintenance**: when changing grammar, type/visibility/pattern/macro semantics, modifiers/annotations, or `skc`/`skfmt` CLI flags, update [skiplang/docs/language.md](../docs/language.md), [skiplang/docs/modifiers-and-annotations.md](../docs/modifiers-and-annotations.md), and/or [skiplang/docs/tooling-and-ffi.md](../docs/tooling-and-ffi.md) in the same PR.
 - **Grammar maintenance**: when changing Skiplang syntax, keywords, literals, operators, annotations, or parser rules, update [skiplang/tree-sitter-skip/](../tree-sitter-skip/) (`grammar.js`, `queries/`, tests) in the same PR and open a matching PR on [SkipLabs/vscode-skip](https://github.com/SkipLabs/vscode-skip) (`syntaxes/skip.tmLanguage.json`).
 - **Downstream & CI**: changes here also trigger `skargo` tests in CI; test [skjs](../../HACKING.md#downstream-skjs) before merging toolchain-breaking changes, and bump `Skargo.toml` `version` in the same PR.

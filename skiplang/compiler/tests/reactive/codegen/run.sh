@@ -263,7 +263,7 @@ run_fixture() {
     if ! diff -u "$here/$name.expected" "$out/$name.out"; then
       echo "FAIL $name: output"; return 1
     fi
-    # One LLVM module per unit (src/reactive/Link.sk). The LLVM verifier drops
+    # One LLVM module per unit (src/backend/Link.sk). The LLVM verifier drops
     # invalid debug info with only a warning: fail on it. Compiled at -O0, as
     # the verification always was: at -O2 and above, LLVM adds base types for
     # DW_OP_convert (DW_ATE_unsigned_N) that it leaves out of .debug_names,
@@ -290,7 +290,7 @@ run_fixture() {
     echo "ok   $name"
   fi
   [ "$mode" != "o0" ] || return 0
-  # Again at -O2, where the inliner runs (src/reactive/Inline.sk): same
+  # Again at -O2, where the inliner runs (src/backend/Inline.sk): same
   # output, every module valid. Not the DWARF (see above).
   if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
       --export-function-as main=skip_main -O2 \
