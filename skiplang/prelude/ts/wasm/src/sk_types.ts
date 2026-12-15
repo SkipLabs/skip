@@ -273,7 +273,7 @@ export class Utils {
   private readonly mainFn?: string;
   private exception?: Error;
   private stacks: Map<ptr<Internal.Exception>, string>;
-  private runWithGcDepth: number = 0;
+  private wasmCallDepth: number = 0;
 
   exit = (code: int) => {
     const message =
@@ -321,6 +321,42 @@ export class Utils {
     this.log(str, kind, newLine);
   };
 
+  private saveMainEnvironment = () => ({
+    args: this.args,
+    exception: this.exception,
+    stacks: this.stacks,
+    current_stdin: this.current_stdin,
+    stdin: this.stdin,
+    stdout: this.stdout,
+    stderr: this.stderr,
+    stddebug: this.stddebug,
+  });
+
+  private restoreMainEnvironment = (
+    saved: ReturnType<Utils["saveMainEnvironment"]>,
+  ) => {
+    this.args = saved.args;
+    this.exception = saved.exception;
+    this.stacks = saved.stacks;
+    this.current_stdin = saved.current_stdin;
+    this.stdin = saved.stdin;
+    this.stdout = saved.stdout;
+    this.stderr = saved.stderr;
+    this.stddebug = saved.stddebug;
+  };
+
+  private clearGcPins = (preservePrimaryError: boolean) => {
+    if (!preservePrimaryError) {
+      this.exports.SKIP_gc_clear_pins?.();
+      return;
+    }
+    try {
+      this.exports.SKIP_gc_clear_pins?.();
+    } catch {
+      // Do not mask the primary exception while unwinding.
+    }
+  };
+
   clearMainEnvironment = (new_args: string[] = [], new_stdin: string = "") => {
     this.args = [this.mainFn ?? "main"].concat(new_args);
     this.exception = undefined;
@@ -332,107 +368,134 @@ export class Utils {
     this.stddebug = [];
   };
 
+  // Runs a Wasm entrypoint and checks for errors. Callers must not return an
+  // unimported Wasm GC pointer: outermost return clears all GC pins.
   runCheckError = <T>(fn: () => T) => {
+    const savedEnv =
+      this.wasmCallDepth > 0 ? this.saveMainEnvironment() : undefined;
     this.clearMainEnvironment();
     const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
-    let res: T;
+    this.wasmCallDepth++;
+    let hasPrimaryError = false;
     try {
-      res = fn();
-    } catch (exn) {
-      if (savedGCFrame !== undefined) {
-        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+      let res: T;
+      try {
+        res = fn();
+      } catch (exn) {
+        hasPrimaryError = true;
+        if (savedGCFrame !== undefined) {
+          this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+        }
+        throw this.unwrapWasmException(exn);
+      } finally {
+        this.wasmCallDepth--;
+        if (this.wasmCallDepth === 0) {
+          this.clearGcPins(hasPrimaryError);
+        }
       }
-      throw this.unwrapWasmException(exn);
+      if (this.stddebug.length > 0) {
+        console.log(this.stddebug.join(""));
+      }
+      if (this.stderr.length > 0) {
+        const error = new Error(this.stderr.join(""));
+        (error as any).cause = this.exception;
+        throw error;
+      }
+      return res;
     } finally {
-      if (this.runWithGcDepth === 0) {
-        this.exports.SKIP_gc_clear_pins?.();
+      if (savedEnv !== undefined) {
+        this.restoreMainEnvironment(savedEnv);
       }
     }
-    if (this.stddebug.length > 0) {
-      console.log(this.stddebug.join(""));
-    }
-    if (this.stderr.length > 0) {
-      const error = new Error(this.stderr.join(""));
-      (error as any).cause = this.exception;
-      throw error;
-    }
-    return res;
   };
 
   main = (new_args: string[], new_stdin: string) => {
+    const savedEnv =
+      this.wasmCallDepth > 0 ? this.saveMainEnvironment() : undefined;
     let exitCode = 0;
     this.clearMainEnvironment(new_args, new_stdin);
     const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
+    this.wasmCallDepth++;
+    let hasPrimaryError = false;
     try {
-      if (!this.mainFn) {
-        this.exports.skip_main();
-      } else {
-        // @ts-expect-error: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'Exported'.
-        const mainFn = this.exports[this.mainFn];
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-call
-        mainFn();
-      }
-    } catch (exn) {
-      if (savedGCFrame !== undefined) {
-        this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
-      }
-      const unwrapped = this.unwrapWasmException(exn);
-      if (unwrapped instanceof SkRuntimeExit) {
-        exitCode = unwrapped.code;
-      } else {
-        if (
-          this.exception &&
-          this.exception != unwrapped &&
-          typeof unwrapped === "object" &&
-          unwrapped !== null
-        )
-          (unwrapped as any).cause = this.exception;
-        throw unwrapped;
-      }
-    } finally {
-      if (this.runWithGcDepth === 0) {
-        this.exports.SKIP_gc_clear_pins?.();
-      }
-    }
-    if (this.stddebug.length > 0) {
-      console.log(this.stddebug.join(""));
-    }
-    if (exitCode != 0 || this.stderr.length > 0) {
-      const message = this.stderr.length > 0 ? this.stderr.join("") : undefined;
-      let tmp = "";
-      const lines: string[] = [];
-      message?.split("\n").forEach((line) => {
-        const matches = [...line.matchAll(/external:([0-9]+)/g)].sort(
-          (v1: string[], v2: string[]) => {
-            const i1 = parseInt(v1[1]!); // matched regexp has a pair of parens
-            const i2 = parseInt(v2[1]!);
-            if (i2 < i1) {
-              return 1;
-            }
-            if (i2 > i1) {
-              return -1;
-            }
-            return 0;
-          },
-        );
-        if (matches.length > 0) {
-          matches.forEach((match) => {
-            line = line.replace(match[0], "");
-          });
-          tmp = line;
+      try {
+        if (!this.mainFn) {
+          this.exports.skip_main();
         } else {
-          lines.push(tmp + line);
-          tmp = "";
+          // @ts-expect-error: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'Exported'.
+          const mainFn = this.exports[this.mainFn];
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-call
+          mainFn();
         }
-      });
-      if (tmp != "") {
-        lines.push(tmp);
+      } catch (exn) {
+        if (savedGCFrame !== undefined) {
+          this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
+        }
+        const unwrapped = this.unwrapWasmException(exn);
+        if (unwrapped instanceof SkRuntimeExit) {
+          exitCode = unwrapped.code;
+        } else {
+          hasPrimaryError = true;
+          if (
+            this.exception &&
+            this.exception != unwrapped &&
+            typeof unwrapped === "object" &&
+            unwrapped !== null
+          )
+            (unwrapped as any).cause = this.exception;
+          throw unwrapped;
+        }
+      } finally {
+        this.wasmCallDepth--;
+        if (this.wasmCallDepth === 0) {
+          this.clearGcPins(hasPrimaryError);
+        }
       }
-      const error = new SkRuntimeExit(exitCode, lines.join("\n").trim());
-      (error as any).cause = this.exception;
-      throw error;
+      if (this.stddebug.length > 0) {
+        console.log(this.stddebug.join(""));
+      }
+      if (exitCode != 0 || this.stderr.length > 0) {
+        const message =
+          this.stderr.length > 0 ? this.stderr.join("") : undefined;
+        let tmp = "";
+        const lines: string[] = [];
+        message?.split("\n").forEach((line) => {
+          const matches = [...line.matchAll(/external:([0-9]+)/g)].sort(
+            (v1: string[], v2: string[]) => {
+              const i1 = parseInt(v1[1]!); // matched regexp has a pair of parens
+              const i2 = parseInt(v2[1]!);
+              if (i2 < i1) {
+                return 1;
+              }
+              if (i2 > i1) {
+                return -1;
+              }
+              return 0;
+            },
+          );
+          if (matches.length > 0) {
+            matches.forEach((match) => {
+              line = line.replace(match[0], "");
+            });
+            tmp = line;
+          } else {
+            lines.push(tmp + line);
+            tmp = "";
+          }
+        });
+        if (tmp != "") {
+          lines.push(tmp);
+        }
+        const error = new SkRuntimeExit(exitCode, lines.join("\n").trim());
+        (error as any).cause = this.exception;
+        throw error;
+      }
+      return this.stdout.join("");
+    } finally {
+      if (savedEnv !== undefined) {
+        this.restoreMainEnvironment(savedEnv);
+      }
     }
-    return this.stdout.join("");
   };
 
   importOptString = (strPtr: ptr<Internal.String>) => {
@@ -824,12 +887,12 @@ export class Utils {
     this.stddebug = [];
     const obsPos = this.exports.SKIP_new_Obstack();
     const savedGCFrame = this.exports.SKIP_gc_get_frame?.();
-    this.runWithGcDepth++;
+    this.wasmCallDepth++;
     try {
       // clone must be done before SKIP_destroy_Obstack
       const res = cloneIfProxy(fn());
-      if (this.runWithGcDepth === 1) {
-        this.exports.SKIP_gc_clear_pins?.();
+      if (this.wasmCallDepth === 1) {
+        this.clearGcPins(false);
       }
       this.exports.SKIP_destroy_Obstack(obsPos);
       return res;
@@ -843,13 +906,13 @@ export class Utils {
         const unwrapped = this.unwrapWasmException(ex);
         throw unwrapped;
       } finally {
-        if (this.runWithGcDepth === 1) {
-          this.exports.SKIP_gc_clear_pins?.();
+        if (this.wasmCallDepth === 1) {
+          this.clearGcPins(true);
         }
         this.exports.SKIP_destroy_Obstack(obsPos);
       }
     } finally {
-      this.runWithGcDepth--;
+      this.wasmCallDepth--;
       if (this.stddebug.length > 0) {
         console.log(this.stddebug.join(""));
       }
