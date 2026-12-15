@@ -950,6 +950,12 @@ fun expr(o: mutable BufferedPrinter.Out, e: SkipAst.Expr): void {
     o.out("#env (");
     o.out(literal_to_string(SkipAst.StringLiteral(varName.i1)));
     o.out(")")
+  | SkipAst.LogMacro(fnExpr, msgExpr) ->
+    o.out("#log (");
+    expr(o, fnExpr);
+    o.out(", ");
+    expr(o, msgExpr);
+    o.out(")")
   }
 }
 
