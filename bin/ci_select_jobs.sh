@@ -102,15 +102,22 @@ BIN_TS_JOB_SCRIPTS=(
   bin/check-ts.sh
   bin/build_runtime.sh
   bin/install_runtime.sh
+  bin/native_artifacts_cache_key.sh
+  bin/ci_npm_cache.sh
 )
 # Wraps `skargo test` for the compiler-tests job and every skip-package-tests
 # job.
 BIN_PACKAGE_TEST_SCRIPTS=(
   bin/run-sktest.sh
 )
+# Cache key helper for the skdb release binary.
+BIN_SKDB_SCRIPTS=(
+  bin/ci_skdb_bin_cache.sh
+)
 # CI step helpers called by Buildkite jobs.
 BIN_COMPILER_SCRIPTS=(
   bin/ci_compiler_build.sh
+  bin/ci_stage0_cache.sh
 )
 BIN_COMPILER_TEST_SCRIPTS=(
   bin/ci_compiler_tests.sh
@@ -378,6 +385,9 @@ if ! changed "${BIN_PACKAGE_TEST_SCRIPTS[@]}"; then
     [ "$dir" = skiplang/compiler ] || SK_CHANGED["$dir"]=true
   done
   COMPILER_JOBS[compiler-tests]=true
+fi
+if ! changed "${BIN_SKDB_SCRIPTS[@]}"; then
+  SK_CHANGED[sql]=true
 fi
 if ! changed "${BIN_COMPILER_SCRIPTS[@]}"; then
   SK_CHANGED[skiplang/compiler]=true

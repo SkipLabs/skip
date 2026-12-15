@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # ci_compiler_build.sh — build stage1 compiler while running prelude C/Wasm
-# runtime regressions in parallel.
+# runtime regressions in parallel, and stage runtime objects for caching.
 
 set -euo pipefail
 
@@ -28,3 +28,6 @@ wait "$runtime_pid" || {
   exit 1
 }
 cp /tmp/runtime-regressions.log runs/
+mkdir -p /tmp/stage0-runtime
+cd ../prelude/runtime
+cp -p ./*.o ./*.a /tmp/stage0-runtime/
