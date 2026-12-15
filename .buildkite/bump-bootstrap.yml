@@ -1,0 +1,85 @@
+# Dynamic Buildkite bootstrap-bump entrypoint for mistralai/skip.
+#
+# Bootstrapped by the main-only `skip-bump-bootstrap` pipeline (sre-infra#17024)
+# with --no-interpolation. Runs `preflight` (step_key: `preflight`, which along
+# with `publish` is the only step granted Warden write scopes in vortex#118819):
+# checks whether bootstrap inputs changed since the pinned bootstrap commit,
+# verifies per-repo Warden write access before building, skips if an open bump
+# PR already exists (unless DRY_RUN=true), and uploads the remaining DAG:
+#
+#   preflight -> (promote-skc || promote-aux) -> build-stage0
+#             -> (verify-fixpoint || verify-tests || verify-skfmt) -> publish
+
+agents:
+  queue: ci-swedencentral-canary
+
+steps:
+  - label: ":mag: preflight"
+    key: preflight
+    timeout_in_minutes: 15
+    agents:
+      queue: ci-swedencentral-canary
+      resource_class: x86-2x4gi
+    image: mistralaibase.azurecr.io/dockerhub/skiplabs/ci:20261214-804df88ae522
+    env:
+      BUILDKITE_SKIP_CHECKOUT: "true"
+    secrets:
+      X_PRIVATE_ACCESS_STAGING: X_PRIVATE_ACCESS_STAGING
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+    command: |
+      set -euo pipefail
+      trap 'rm -f /tmp/gh-token /tmp/boot-token' EXIT
+      /opt/ci-tools/bin/warden-cli github \
+        --private-access-token "$X_PRIVATE_ACCESS_STAGING" \
+        --url https://warden.globalaegis.net \
+        --repository skip --perm contents:read \
+        --retries 6 --retry-delay-ms 3000 \
+        -o /tmp/gh-token
+      [ -s /tmp/gh-token ] || { echo "Empty Warden token" >&2; exit 1; }
+      hdr="Authorization: Basic $(printf 'x-access-token:%s' "$(cat /tmp/gh-token)" | base64 | tr -d '\n')"
+      rm -f /tmp/gh-token
+
+      git init -q
+      git remote add origin "https://github.com/mistralai/skip.git"
+      export GIT_CONFIG_COUNT=1 \
+        GIT_CONFIG_KEY_0="http.https://github.com/mistralai/skip.git.extraHeader" \
+        GIT_CONFIG_VALUE_0="$hdr"
+      # Full commit history (blobless) so check-changed can diff against the
+      # source commit recorded in the pinned bootstrap submodule.
+      _fetch() {
+        git fetch -q --no-tags --filter=blob:none origin "$@"
+      }
+      if [ "$BUILDKITE_COMMIT" = "HEAD" ]; then
+        _fetch "refs/heads/${BUILDKITE_BRANCH:-main}"
+      elif _fetch "$BUILDKITE_COMMIT"; then
+        :
+      else
+        _fetch "refs/heads/${BUILDKITE_BRANCH:-main}"
+      fi
+      resolved_commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+      git checkout -qf "$resolved_commit"
+      unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 hdr
+      buildkite-agent meta-data set buildkite:git:commit "$resolved_commit"
+
+      /opt/ci-tools/bin/warden-cli github \
+        --private-access-token "$X_PRIVATE_ACCESS_STAGING" \
+        --url https://warden.globalaegis.net \
+        --repository skiplang-bootstrap --perm contents:read \
+        --retries 6 --retry-delay-ms 3000 \
+        -o /tmp/boot-token
+      [ -s /tmp/boot-token ] || { echo "Empty Warden token for skiplang-bootstrap" >&2; exit 1; }
+      bhdr="Authorization: Basic $(printf 'x-access-token:%s' "$(cat /tmp/boot-token)" | base64 | tr -d '\n')"
+      rm -f /tmp/boot-token
+      GIT_CONFIG_COUNT=2 \
+        GIT_CONFIG_KEY_0="http.https://github.com/mistralai/skiplang-bootstrap.git.extraHeader" \
+        GIT_CONFIG_VALUE_0="$bhdr" \
+        GIT_CONFIG_KEY_1="http.https://github.com/mistralai/skiplang-bootstrap.extraHeader" \
+        GIT_CONFIG_VALUE_1="$bhdr" \
+        git -c protocol.version=2 submodule update --init --depth 1 \
+          skiplang/compiler/bootstrap
+      unset bhdr
+
+      bin/ci_bump_bootstrap.sh preflight
