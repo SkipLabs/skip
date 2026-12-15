@@ -1,0 +1,66 @@
+# Dynamic Buildkite CI image publish entrypoint for mistralai/skip.
+#
+# Bootstrapped by the main-only `skip-docker-publish` pipeline (sre-infra#17024)
+# with --no-interpolation. Checks out mistralai/skip via Warden, checks whether
+# any `ci-image` Docker inputs changed since the previous commit (or if a build
+# was forced / manually rebuilt), and uploads the multi-arch build + merge DAG
+# targeting `mistralaishared.azurecr.io/skip/ci`.
+
+agents:
+  queue: ci-swedencentral-canary
+
+steps:
+  - label: ":docker: Generate skip-docker-publish pipeline"
+    key: setup
+    timeout_in_minutes: 10
+    agents:
+      queue: ci-swedencentral-canary
+      resource_class: x86-1x2gi
+    image: mistralaibase.azurecr.io/dockerhub/skiplabs/ci:20261214-804df88ae522
+    env:
+      BUILDKITE_SKIP_CHECKOUT: "true"
+    secrets:
+      X_PRIVATE_ACCESS_STAGING: X_PRIVATE_ACCESS_STAGING
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 2
+    command: |
+      set -euo pipefail
+      trap 'rm -f /tmp/gh-token /tmp/buildkite-docker-publish.yml' EXIT
+      /opt/ci-tools/bin/warden-cli github \
+        --private-access-token "$X_PRIVATE_ACCESS_STAGING" \
+        --url https://warden.globalaegis.net \
+        --repository skip --perm contents:read \
+        --retries 6 --retry-delay-ms 3000 \
+        -o /tmp/gh-token
+      [ -s /tmp/gh-token ] || { echo "Empty Warden token" >&2; exit 1; }
+      hdr="Authorization: Basic $(printf 'x-access-token:%s' "$(cat /tmp/gh-token)" | base64 -w0)"
+      rm -f /tmp/gh-token
+
+      git init -q
+      git remote add origin "https://github.com/mistralai/skip.git"
+      export GIT_CONFIG_COUNT=1 \
+        GIT_CONFIG_KEY_0="http.https://github.com/mistralai/skip.git.extraHeader" \
+        GIT_CONFIG_VALUE_0="$hdr"
+      _fetch() {
+        git fetch -q --no-tags --filter=blob:none origin "$@"
+      }
+      if [ "$BUILDKITE_COMMIT" = "HEAD" ]; then
+        _fetch "refs/heads/${BUILDKITE_BRANCH:-main}"
+      elif _fetch "$BUILDKITE_COMMIT"; then
+        :
+      else
+        _fetch "refs/heads/${BUILDKITE_BRANCH:-main}"
+      fi
+      resolved_commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+      git checkout -qf "$resolved_commit"
+      buildkite-agent meta-data set buildkite:git:commit "$resolved_commit"
+
+      python3 .buildkite/generate_docker_publish.py > /tmp/buildkite-docker-publish.yml
+      unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 hdr
+      if grep -qE '^[[:space:]]*- ' /tmp/buildkite-docker-publish.yml; then
+        buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-docker-publish.yml
+      else
+        echo "No Docker image inputs changed."
+      fi
