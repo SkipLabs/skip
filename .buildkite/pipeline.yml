@@ -68,4 +68,8 @@ steps:
 
       .buildkite/generate_pipeline.sh > /tmp/buildkite-pipeline.yml
       unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 hdr
-      buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml
+      if grep -qE '^[[:space:]]*- ' /tmp/buildkite-pipeline.yml; then
+        buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml
+      else
+        echo "No CI steps needed for this change."
+      fi

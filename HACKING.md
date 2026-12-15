@@ -27,7 +27,7 @@ Run `make fmt` then `make check-fmt` locally before pushing, or install the git 
 
 PR CI runs on Buildkite (`ci-swedencentral-canary`):
 
-- `.buildkite/pipeline.yml` runs the `setup` step (Warden checkout via `/opt/ci-tools/bin/warden-cli`, then `.buildkite/generate_pipeline.sh` -> `.buildkite/generate_pipeline.py`), backed by the change-impact selector (`bin/ci_select_jobs.sh`) and step helpers (`bin/ci_*.sh`), gating on a single `all-checks` step.
+- `.buildkite/pipeline.yml` runs the `setup` step (Warden checkout via `/opt/ci-tools/bin/warden-cli`, then `.buildkite/generate_pipeline.sh` -> `.buildkite/generate_pipeline.py`), backed by the change-impact selector (`bin/ci_select_jobs.sh`) and step helpers (`bin/ci_*.sh`), reporting a single build-level `buildkite/skip` status.
 - `.buildkite/test_generate_pipeline.sh` and `.buildkite/test_generate_pipeline.py` validate the generated YAML and job selection as part of `make check-sh`.
 - All Buildkite jobs run inside the `skiplabs/ci` image pinned on `setup` in `.buildkite/pipeline.yml` (bumping the tag is a one-line edit there).
 
@@ -59,7 +59,7 @@ encourages batching unrelated changes.
   parallel with the runtime tests instead of after them.
 - Doc-only and `.gitignore`-only changes schedule no jobs at all — not even
   `fast-checks`, whose formatters and shellcheck cover neither — so only
-  `setup` and the no-op `all-checks` run (`bin/ci_select_jobs.sh`);
+  only `setup` runs (`bin/ci_select_jobs.sh`);
   keep it that way for other paths that cannot affect a build or a check.
 - Likewise, a `bin/` script triggers only the jobs that actually execute it:
   the job-relevant scripts are listed in `BIN_*_SCRIPTS` at the top of

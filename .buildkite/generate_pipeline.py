@@ -26,7 +26,6 @@ WARDEN_SECRET = "X_PRIVATE_ACCESS_STAGING"
 
 # Logical resource tiers on ci-swedencentral-canary.
 RESOURCE_CLASSES = {
-    "tiny": "x86-0.5x512mi",
     "small": "x86-2x4gi",
     "medium": "x86-4x8gi",
     "large": "cpu-8x32gi",
@@ -572,25 +571,6 @@ def build_pkg_step(
     )
 
 
-def build_all_checks_step(
-    depends_on: list[str], message: str, image: str
-) -> dict[str, Any]:
-    step: dict[str, Any] = {
-        "label": ":white_check_mark: all-checks",
-        "key": "all-checks",
-    }
-    if depends_on:
-        step["depends_on"] = list(depends_on)
-    step["agents"] = {
-        "queue": QUEUE,
-        "resource_class": RESOURCE_CLASSES["tiny"],
-    }
-    step["image"] = image
-    step["env"] = {"BUILDKITE_SKIP_CHECKOUT": "true"}
-    step["command"] = f"echo {shlex.quote(message)}"
-    return step
-
-
 def parse_selection(text: str) -> dict[str, Any]:
     candidate = False
     jobs: list[str] = []
@@ -666,28 +646,20 @@ def generate_pipeline(
 
     # On pushes to main, PR CI already validated the merge candidate.
     if branch == "main" and not is_pr and not select_base:
-        return {
-            "steps": [
-                build_all_checks_step([], "All main checks completed", image)
-            ]
-        }
+        return {"steps": []}
 
     sel = run_selector(repo_root, base=select_base)
     candidate = sel["candidate"]
     steps: list[dict[str, Any]] = []
-    keys: list[str] = []
 
     for job_name in sel["jobs"]:
         if job_name not in JOBS:
             raise ValueError(f"Unknown job from selector: {job_name}")
         steps.append(build_job_step(job_name, candidate, image))
-        keys.append(job_name)
 
     for pkg_dir, pkg_name, mode in sel["pkgs"]:
         steps.append(build_pkg_step(pkg_dir, pkg_name, mode, candidate, image))
-        keys.append(pkg_name)
 
-    steps.append(build_all_checks_step(keys, "All CI checks passed", image))
     return {"steps": steps}
 
 

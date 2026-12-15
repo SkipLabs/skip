@@ -81,5 +81,5 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 
 ## CI & deeper docs
 
-- Buildkite gates PRs via `buildkite/skip` (`all-checks`). Doc-only (`*.md`/`*.mdx`) and `.gitignore`-only diffs run no build/test jobs. GitHub Actions `docker-publish` build/merge jobs are skipped on PRs by design.
+- Buildkite gates PRs via the build-level `buildkite/skip` status. Doc-only (`*.md`/`*.mdx`) and `.gitignore`-only diffs run no build/test jobs. GitHub Actions `docker-publish` build/merge jobs are skipped on PRs by design.
 - CI time budget (keep full pipeline < 15–20 min), CI Docker image publishing, downstream `skjs` impact, and merge-bot details: [HACKING.md](HACKING.md).

@@ -29,7 +29,7 @@ def test_load_ci_image_and_list_images() -> None:
         assert gp.list_skiplabs_images(root) == ["ci", "skip"]
 
 
-def test_warden_checkout_and_all_checks() -> None:
+def test_warden_checkout() -> None:
     img = gp.load_ci_image()
     fc = gp.build_job_step("fast-checks", candidate=False, image=img)
     assert fc["env"]["BUILDKITE_SKIP_CHECKOUT"] == "true"
@@ -40,14 +40,6 @@ def test_warden_checkout_and_all_checks() -> None:
     )
     assert "/opt/ci-tools/bin/warden-cli github" in fc["command"]
     assert "git submodule update" not in fc["command"]
-
-    ac = gp.build_all_checks_step(["fast-checks"], "All CI checks passed", img)
-    assert ac["key"] == "all-checks"
-    assert ac["depends_on"] == ["fast-checks"]
-    assert ac["agents"]["resource_class"] == "x86-0.5x512mi"
-    assert ac["env"] == {"BUILDKITE_SKIP_CHECKOUT": "true"}
-    assert "secrets" not in ac
-    assert "warden-cli" not in ac["command"]
 
 
 def test_sidecars_and_env_forwarding() -> None:
@@ -130,22 +122,17 @@ def test_yaml_dump_roundtrip() -> None:
     import yaml
 
     img = gp.load_ci_image()
-    steps = [
-        gp.build_job_step(k, candidate=True, image=img) for k in gp.JOBS
-    ] + [gp.build_all_checks_step(list(gp.JOBS), "All CI checks passed", img)]
+    steps = [gp.build_job_step(k, candidate=True, image=img) for k in gp.JOBS]
     rendered = gp.dump_yaml({"steps": steps})
     parsed = yaml.safe_load(rendered)
-    assert [s["key"] for s in parsed["steps"]] == [
-        *gp.JOBS.keys(),
-        "all-checks",
-    ]
+    assert [s["key"] for s in parsed["steps"]] == list(gp.JOBS.keys())
     assert "command: |" in rendered
 
 
 def main() -> int:
     tests = [
         test_load_ci_image_and_list_images,
-        test_warden_checkout_and_all_checks,
+        test_warden_checkout,
         test_sidecars_and_env_forwarding,
         test_workspace_and_candidate_modes,
         test_package_steps_and_skargo_override,

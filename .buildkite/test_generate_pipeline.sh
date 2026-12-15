@@ -34,7 +34,7 @@ git init -q -b main
 git add -A
 git commit -q -m base
 
-# Validate YAML syntax and return sorted step keys (excluding all-checks).
+# Validate YAML syntax and return sorted step keys.
 step_keys() {
   local yaml_out
   yaml_out=$(BUILDKITE_BRANCH=case BUILDKITE_PULL_REQUEST=1 .buildkite/generate_pipeline.sh) || return 1
@@ -42,7 +42,7 @@ step_keys() {
 import sys, yaml
 doc = yaml.safe_load(sys.stdin)
 assert isinstance(doc, dict) and isinstance(doc.get("steps"), list), "missing steps list"
-keys = [s["key"] for s in doc["steps"] if s.get("key") and s["key"] != "all-checks"]
+keys = [s["key"] for s in doc["steps"] if s.get("key")]
 print(" ".join(sorted(keys)))
 ' <<< "$yaml_out"
 }
@@ -119,23 +119,22 @@ BUILDKITE_BRANCH=case BUILDKITE_PULL_REQUEST=1 \
   .buildkite/generate_pipeline.sh | python3 -c 'import sys, yaml; yaml.safe_load(sys.stdin)'
 echo "ok   full candidate-toolchain + examples + tree-sitter YAML valid"
 
-# Main push emits all-checks only (PR CI already validated the merge candidate).
+# Main push emits no extra steps (PR CI already validated the merge candidate).
 git checkout -q -B main main
 echo "# touch" >> Dockerfile
 git add Dockerfile
 git commit -q -m "touch Dockerfile on main"
 main_yaml=$(BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=false .buildkite/generate_pipeline.sh)
-main_keys=$(python3 -c '
+main_steps=$(python3 -c '
 import sys, yaml
 doc = yaml.safe_load(sys.stdin)
-by_key = {s["key"]: s for s in doc["steps"]}
-assert "all-checks" in by_key, "missing all-checks"
-print(" ".join(sorted(k for k in by_key if k != "all-checks")))
+assert doc == {"steps": []}, f"expected empty steps, got: {doc}"
+print("empty")
 ' <<< "$main_yaml")
-if [ "$main_keys" = "" ]; then
-  echo "ok   main push emits all-checks only"
+if [ "$main_steps" = "empty" ]; then
+  echo "ok   main push emits empty steps"
 else
-  echo "FAIL main push expected empty non-gate keys, got: $main_keys"
+  echo "FAIL main push expected empty steps"
   failures=$((failures + 1))
 fi
 

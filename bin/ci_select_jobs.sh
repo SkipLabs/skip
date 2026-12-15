@@ -431,7 +431,7 @@ fi
 # diff touches a file those targets cover: the fmt-sk/fmt-c/fmt-js/fmt-py
 # formatters' extensions (see the Makefile and .prettierignore) or a shell
 # script (check-sh). NON_BUILD_EXCLUDES (docs, .gitignore) are covered by
-# neither, so e.g. a doc-only change runs no job beyond setup and all-checks.
+# neither, so e.g. a doc-only change runs no job beyond setup.
 # NO_CI_JOB_EXCLUDES is deliberately not applied here: `make check-sh` lints
 # every *.sh, including the excluded bin/ scripts.
 fast_checks=false
