@@ -204,6 +204,7 @@ export interface FromWasm {
     streams: ptr<Internal.CJArray<Internal.CJString>>,
   ): Handle<Error>;
 
+  SkipRuntime_getSkipPersistentSize(): bigint;
   // Reducer
 
   SkipRuntime_createReducer<K1 extends Json, V1 extends Json>(
@@ -242,6 +243,7 @@ interface ToWasm {
   SkipRuntime_getContext(): Nullable<ptr<Internal.Context>>;
   SkipRuntime_getFork(): Nullable<ptr<Internal.String>>;
   SkipRuntime_getChangeManager(): number;
+  SkipRuntime_callGCConfigProvider(): ptr<Internal.CJSON>;
 
   // Mapper
 
@@ -715,6 +717,10 @@ export class WasmFromBinding implements FromBinding {
     );
   }
 
+  SkipRuntime_getSkipPersistentSize(): bigint {
+    return this.fromWasm.SkipRuntime_getSkipPersistentSize();
+  }
+
   SkipRuntime_createReducer<K1 extends Json, V1 extends Json>(
     ref: Handle<HandlerInfo<Reducer<K1, V1>>>,
   ): Pointer<Internal.Reducer> {
@@ -817,6 +823,10 @@ class LinksImpl implements Links {
 
   getChangeManager() {
     return this.tobinding.SkipRuntime_getChangeManager();
+  }
+
+  callGCConfigProvider(): ptr<Internal.CJSON> {
+    return toPtr(this.tobinding.SkipRuntime_callGCConfigProvider());
   }
 
   // Mapper
@@ -1150,6 +1160,9 @@ class Manager implements ToWasmManager {
     toWasm.SkipRuntime_getFork = wrap(links.getFork.bind(links));
     toWasm.SkipRuntime_getChangeManager = wrap(
       links.getChangeManager.bind(links),
+    );
+    toWasm.SkipRuntime_callGCConfigProvider = wrap(
+      links.callGCConfigProvider.bind(links),
     );
 
     // Mapper
