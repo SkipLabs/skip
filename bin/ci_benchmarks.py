@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Driver for `.github/workflows/benchmarks.yml`.
+"""Driver for CI benchmarks (Buildkite `_PIPELINE_RUNTYPE=benchmarks`).
 
 Subcommands:
   run                Execute benchmarks for schedule, pull_request, or workflow_dispatch.
@@ -860,7 +860,13 @@ def cmd_run(_args: argparse.Namespace) -> int:
     event_name = os.environ.get("EVENT_NAME", "workflow_dispatch")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     token = os.environ.get("GH_TOKEN", "")
-    run_url = os.environ.get("RUN_URL", "")
+    run_url = os.environ.get("RUN_URL") or os.environ.get(
+        "BUILDKITE_BUILD_URL", ""
+    )
+    runner_label = (
+        os.environ.get("BENCH_RUNNER_LABEL", "").strip()
+        or "`ubuntu-24.04` (`skiplabs/skip:latest`)"
+    )
     date_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
     out_dir = Path("bench-out")
@@ -907,7 +913,7 @@ def cmd_run(_args: argparse.Namespace) -> int:
         f"{COMMENT_MARKER}\n"
         "## Skip Benchmarks\n\n"
         f"- **Mode**: {mode_desc}\n"
-        "- **Runner**: `ubuntu-24.04` (`skiplabs/skip:latest`)\n"
+        f"- **Runner**: {runner_label}\n"
         f"- **Command**: `{repro_cmd}`\n"
         f"- **Workflow run**: [View logs & JSON artifacts]({run_url})\n\n"
         + table_file.read_text(encoding="utf-8")
@@ -1320,7 +1326,7 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bin/ci_benchmarks.py",
-        description="GitHub Actions driver for on-demand and weekly Skip benchmarks.",
+        description="CI driver for on-demand and scheduled Skip benchmarks.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("run").set_defaults(func=cmd_run)
