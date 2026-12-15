@@ -92,7 +92,8 @@ def test_workspace_and_candidate_modes() -> None:
     assert br["parallelism"] == 2
     assert "buildkite-agent artifact download" in br["command"]
     assert gp.CANDIDATE_INSTALL_CMD not in br["command"]
-    assert 'trap \'if [ -d "/tmp/skc-backend-checks/runs" ]' in br["command"]
+    assert "if [ -d /tmp/skc-backend-checks/runs ]; then" in br["command"]
+    assert "trap _bk_on_exit EXIT" in br["command"]
 
     skdb_plain = gp.build_job_step("skdb", candidate=False, image=img)
     assert "depends_on" not in skdb_plain
@@ -132,6 +133,62 @@ def test_package_steps_and_skargo_override() -> None:
     assert "bin/ci_package.sh build skiplang/cc" in cc["command"]
 
 
+def test_job_scoped_annotations() -> None:
+    import yaml
+
+    img = gp.load_ci_image()
+    for key in gp.JOBS:
+        step = gp.build_job_step(key, candidate=False, image=img)
+        cmd = step["command"]
+        assert "trap _bk_on_exit EXIT" in cmd, key
+        assert (
+            'python3 bin/ci_bk_annotate.py job --exit-code "$_rc"' in cmd
+        ), key
+        assert f"--job-key {key}" in cmd, key
+        assert 'exit "$_rc"' in cmd, key
+        assert "(%n/%t)" not in cmd.split("trap _bk_on_exit EXIT", 1)[0], key
+        if gp.JOBS[key].get("test_results"):
+            assert "--junit-dir test-results" in cmd, key
+        else:
+            assert "--junit-dir" not in cmd, key
+
+    comp = gp.build_job_step("compiler", candidate=False, image=img)
+    assert (
+        "--log-file skiplang/compiler/runs/ci-compiler-build/command.log"
+        in comp["command"]
+    )
+    assert "--log-file /tmp/runtime-regressions.log" in comp["command"]
+    assert (
+        gp.WORKSPACE_ARCHIVE
+        not in comp["command"].split("trap _bk_on_exit EXIT", 1)[0]
+    )
+
+    skdb = gp.build_job_step("skdb", candidate=False, image=img)
+    assert "--log-file /tmp/native-test.out" in skdb["command"]
+
+    pkg_test = gp.build_pkg_step(
+        "skiplang/semver", "semver", "tests", candidate=False, image=img
+    )
+    assert "--junit-dir test-results" in pkg_test["command"]
+    assert "trap _bk_on_exit EXIT" in pkg_test["command"]
+
+    pkg_build = gp.build_pkg_step(
+        "skiplang/cc", "cc", "build", candidate=False, image=img
+    )
+    assert "--junit-dir" not in pkg_build["command"]
+    assert "trap _bk_on_exit EXIT" in pkg_build["command"]
+
+    pipeline_yml = yaml.safe_load(
+        (gp.REPO_ROOT / ".buildkite/pipeline.yml").read_text(encoding="utf-8")
+    )
+    setup_cmd = pipeline_yml["steps"][0]["command"]
+    assert (
+        "python3 bin/ci_bk_annotate.py setup --pipeline /tmp/buildkite-pipeline.yml"
+        in setup_cmd
+    )
+    assert "trap _setup_on_exit EXIT" in setup_cmd
+
+
 def test_yaml_dump_roundtrip() -> None:
     import yaml
 
@@ -150,6 +207,7 @@ def main() -> int:
         test_sidecars_and_env_forwarding,
         test_workspace_and_candidate_modes,
         test_package_steps_and_skargo_override,
+        test_job_scoped_annotations,
         test_yaml_dump_roundtrip,
     ]
     for fn in tests:
