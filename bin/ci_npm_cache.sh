@@ -1,8 +1,8 @@
 #!/bin/bash
 
-# Keep CircleCI's npm download cache bounded with an LRU over the last N saves
-# of each job's cache. Called by the npm-cache-restore and npm-cache-save
-# commands in ci/circleci_preamble.yml, which also define N:
+# Keep CI's npm download cache bounded with an LRU over the last N saves
+# of each job's cache. Called around `bin/ci_bk_cache.sh` restore/save in
+# `.buildkite/generate_pipeline.py`:
 #
 #   ci_npm_cache.sh mark         after restore_cache, before any npm command
 #   ci_npm_cache.sh prune <N>    before save_cache
@@ -56,7 +56,7 @@ report() {
 }
 
 cache_key() {
-  echo "${CIRCLE_JOB:-local}-$(sha256sum </tmp/npm-cache-key | cut -d' ' -f1)"
+  echo "${BUILDKITE_STEP_KEY:-${CIRCLE_JOB:-local}}-$(sha256sum </tmp/npm-cache-key | cut -d' ' -f1)"
 }
 
 mark() {
