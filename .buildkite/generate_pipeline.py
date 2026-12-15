@@ -260,7 +260,11 @@ JOBS: dict[str, dict[str, Any]] = {
         "label": ":globe_with_meridians: skdb-wasm",
         "size": "xlarge",
         "submodules": "libbacktrace",
-        "env": {"SKIP_CAPACITY": "6G", "SKARGO_ONE_SHOT": "1"},
+        "env": {
+            "SKIP_CAPACITY": "6G",
+            "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
+        },
         "candidate_toolchain": True,
         "timeout": 30,
         "test_results": True,
@@ -276,6 +280,7 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
         },
         "candidate_toolchain": True,
         "timeout": 30,
@@ -308,11 +313,12 @@ JOBS: dict[str, dict[str, Any]] = {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
         },
         "candidate_toolchain": True,
         "timeout": 30,
         "commands": [
-            "npm install -g bun@1.3.14",
+            '[ "$(bun --version 2>/dev/null || true)" = "1.3.14" ] || npm install -g bun@1.3.14',
             "make test-skipruntime-ts-bun",
         ],
     },
@@ -376,8 +382,8 @@ PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
     "skiplang/skargo": {
         "size": "xlarge",
         "env": {"SKIP_CAPACITY": "12G"},
-        "shards": 2,
-        "test_jobs": 8,
+        "shards": 3,
+        "test_jobs": 14,
         "candidate_compiler": True,
         "timeout": 30,
     },
@@ -686,7 +692,7 @@ def build_pkg_step(
     size = override.get("size", "medium")
     timeout = override.get("timeout", 20)
     shards = override.get("shards", 1)
-    test_jobs = override.get("test_jobs", 2)
+    test_jobs = override.get("test_jobs", 4)
     env = {"SKIP_CAPACITY": "3G", **override.get("env", {})}
 
     label = (

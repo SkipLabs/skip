@@ -162,11 +162,11 @@ def test_package_steps_and_skargo_override() -> None:
         "skiplang/skargo", "skargo", "tests", candidate=True, image=img
     )
     assert skargo["label"] == ":package: skargo (%n/%t)"
-    assert skargo["parallelism"] == 2
+    assert skargo["parallelism"] == 3
     assert skargo["depends_on"] == ["compiler"]
     assert skargo["agents"]["resource_class"] == "cpu-16x48gi"
     assert skargo["env"]["SKIP_CAPACITY"] == "12G"
-    assert "--jobs 8 --candidate-compiler" in skargo["command"]
+    assert "--jobs 14 --candidate-compiler" in skargo["command"]
     assert gp.CANDIDATE_INSTALL_CMD not in skargo["command"]
 
     semver = gp.build_pkg_step(
@@ -174,7 +174,7 @@ def test_package_steps_and_skargo_override() -> None:
     )
     assert semver["depends_on"] == ["compiler"]
     assert gp.CANDIDATE_INSTALL_CMD in semver["command"]
-    assert "--jobs 2 --junit-dir test-results" in semver["command"]
+    assert "--jobs 4 --junit-dir test-results" in semver["command"]
 
     cc = gp.build_pkg_step(
         "skiplang/cc", "cc", "build", candidate=False, image=img
