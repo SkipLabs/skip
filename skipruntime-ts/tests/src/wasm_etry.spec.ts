@@ -19,7 +19,11 @@ function makeWasmException(tag: unknown, ptr: number): unknown {
   return new Exn(tag, [ptr]);
 }
 
-function makeHarness(opts?: { initThrows?: () => void }) {
+function makeHarness(opts?: {
+  initThrows?: () => void;
+  skipMain?: (utils: Utils) => void;
+  clearPinsThrows?: () => void;
+}) {
   const memory = new WebAssembly.Memory({ initial: 1 });
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -83,6 +87,11 @@ function makeHarness(opts?: { initThrows?: () => void }) {
     },
     SKIP_gc_clear_pins: () => {
       events.push("clearPins");
+      opts?.clearPinsThrows?.();
+    },
+    skip_main: () => {
+      events.push("skipMain");
+      opts?.skipMain?.(utils);
     },
     SKIP_clearExn: () => {
       events.push("clearExn");
@@ -394,5 +403,82 @@ describe("Native Wasm EH boundary (unwrapWasmException / throwExternalException)
       expect(utils.getExceptionMessage(lastId)).toEqual(expectedMsg);
       expect(utils.getExceptionStack(lastId)).toEqual("");
     }
+  });
+
+  it("clears GC pins on normal return from main and runCheckError", () => {
+    const { utils, events } = makeHarness();
+
+    expect(utils.main(["arg1"], "hello")).toEqual("");
+    expect(events).toEqual(["skipMain", "clearPins"]);
+
+    events.length = 0;
+    expect(utils.runCheckError(() => 42)).toEqual(42);
+    expect(events).toEqual(["clearPins"]);
+  });
+
+  it("defers GC pin clearing until outermost call across reentrant main/runCheckError/runWithGc", () => {
+    const { utils, events } = makeHarness({
+      skipMain: (u) => {
+        events.push("outerMain:start");
+        u.runCheckError(() => {
+          events.push("innerRunCheckError:start");
+          u.runWithGc(() => {
+            events.push("innerRunWithGc");
+            return 1;
+          });
+          events.push("innerRunCheckError:end");
+        });
+        events.push("outerMain:end");
+      },
+    });
+
+    utils.main([], "");
+    expect(events).toEqual([
+      "skipMain",
+      "outerMain:start",
+      "innerRunCheckError:start",
+      "innerRunWithGc",
+      "destroyObstack",
+      "innerRunCheckError:end",
+      "outerMain:end",
+      "clearPins",
+    ]);
+  });
+
+  it("preserves outer main buffers and args across nested runCheckError calls", () => {
+    const { utils } = makeHarness({
+      skipMain: (u) => {
+        u.log("before-");
+        u.runCheckError(() => {
+          u.log("inner");
+        });
+        expect(u.args).toEqual(["main", "--flag"]);
+        expect(new TextDecoder().decode(u.readStdInBytes(5))).toEqual("input");
+        u.log("after");
+      },
+    });
+
+    expect(utils.main(["--flag"], "input")).toEqual("before-after");
+  });
+
+  it("preserves primary exception if SKIP_gc_clear_pins throws during unwind", () => {
+    const { utils, cppTag, registerExn } = makeHarness({
+      clearPinsThrows: () => {
+        throw new Error("secondary clearPins failure");
+      },
+    });
+    const excPtr = registerExn(909, "primary failure") as unknown as number;
+
+    let caught: unknown;
+    try {
+      utils.runCheckError(() => {
+        throw makeWasmException(cppTag, excPtr);
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeA(Error);
+    expect((caught as Error).message).toEqual("primary failure");
   });
 });
