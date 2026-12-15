@@ -203,6 +203,10 @@ JOBS: dict[str, dict[str, Any]] = {
         "timeout": 90,
         "produces_workspace": True,
         "artifact_paths": ["skiplang/compiler/runs/**/*"],
+        "log_files": [
+            "skiplang/compiler/runs/ci-compiler-build/command.log",
+            "/tmp/runtime-regressions.log",
+        ],
         "commands": ["bin/ci_compiler_build.sh"],
     },
     "compiler-tests": {
@@ -214,6 +218,7 @@ JOBS: dict[str, dict[str, Any]] = {
         "consumes_workspace": True,
         "timeout": 60,
         "artifact_paths": ["skiplang/compiler/runs/**/*"],
+        "log_files": ["skiplang/compiler/runs/ci-compiler-tests/command.log"],
         "test_results": True,
         "commands": [f"bin/ci_compiler_tests.sh --junit-dir {JUNIT_DIR}"],
     },
@@ -232,6 +237,7 @@ JOBS: dict[str, dict[str, Any]] = {
                 ".buildkite-artifacts/backend-regressions",
             )
         ],
+        "log_files": ["/tmp/skc-backend-checks/runs/regressions-*/command.log"],
         "commands": ["bin/ci_backend_regressions.sh"],
     },
     "skdb": {
@@ -245,6 +251,7 @@ JOBS: dict[str, dict[str, Any]] = {
         },
         "candidate_toolchain": True,
         "timeout": 30,
+        "log_files": ["/tmp/native-test.out"],
         "commands": ["make test-native"],
     },
     "skdb-wasm": {
@@ -427,6 +434,62 @@ def warden_submodule_lines() -> list[str]:
     ]
 
 
+def _annotation_trap_lines(
+    key: str,
+    label: str,
+    *,
+    junit_dir: str | None = None,
+    command_summary: str | None = None,
+    log_files: list[str] | None = None,
+    artifact_hints: list[str] | None = None,
+    abs_artifacts: list[tuple[str, str]] | None = None,
+) -> list[str]:
+    clean_label = label.replace(" (%n/%t)", "").strip()
+    annotate_parts = [
+        "python3",
+        "bin/ci_bk_annotate.py",
+        "job",
+        "--exit-code",
+        '"$_rc"',
+        "--job-key",
+        shlex.quote(key),
+        "--job-label",
+        shlex.quote(clean_label),
+    ]
+    if junit_dir:
+        annotate_parts.extend(["--junit-dir", shlex.quote(junit_dir)])
+    if command_summary:
+        annotate_parts.extend(["--command", shlex.quote(command_summary)])
+    for log_file in log_files or []:
+        annotate_parts.extend(["--log-file", shlex.quote(log_file)])
+    for hint in artifact_hints or []:
+        annotate_parts.extend(["--artifact-hint", shlex.quote(hint)])
+
+    lines = [
+        '_bk_repo_root="$PWD"',
+        "_bk_on_exit() {",
+        "  local _rc=$?",
+        '  cd "$_bk_repo_root" 2>/dev/null || true',
+    ]
+    for src, dst in abs_artifacts or []:
+        lines.append(
+            f"  if [ -d {shlex.quote(src)} ]; then "
+            f"mkdir -p {shlex.quote(dst)}; "
+            f'cp -a "{src}/." "{dst}/" || true; fi'
+        )
+    lines.extend(
+        [
+            "  if [ -f bin/ci_bk_annotate.py ]; then",
+            f"    {' '.join(annotate_parts)} || true",
+            "  fi",
+            '  exit "$_rc"',
+            "}",
+            "trap _bk_on_exit EXIT",
+        ]
+    )
+    return lines
+
+
 def _base_step(
     key: str,
     label: str,
@@ -439,6 +502,10 @@ def _base_step(
     shards: int = 1,
     sidecars: str | None = None,
     artifact_paths: list[str] | None = None,
+    junit_dir: str | None = None,
+    command_summary: str | None = None,
+    log_files: list[str] | None = None,
+    abs_artifacts: list[tuple[str, str]] | None = None,
     commands: list[str],
 ) -> dict[str, Any]:
     step: dict[str, Any] = {"label": label, "key": key}
@@ -470,7 +537,24 @@ def _base_step(
     if artifact_paths:
         step["artifact_paths"] = artifact_paths
 
-    cmd_lines = ["set -euo pipefail", *warden_checkout_lines(), *commands]
+    artifact_hints = [
+        p for p in (artifact_paths or []) if p != WORKSPACE_ARCHIVE
+    ]
+    trap_lines = _annotation_trap_lines(
+        key,
+        label,
+        junit_dir=junit_dir,
+        command_summary=command_summary,
+        log_files=log_files,
+        artifact_hints=artifact_hints or None,
+        abs_artifacts=abs_artifacts,
+    )
+    cmd_lines = [
+        "set -euo pipefail",
+        *warden_checkout_lines(),
+        *trap_lines,
+        *commands,
+    ]
     step["command"] = "\n".join(cmd_lines) + "\n"
     return step
 
@@ -506,12 +590,6 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         cmds.append(f"mkdir -p {shlex.quote(JUNIT_DIR)}")
         for var, filename in job["junit_env"].items():
             cmds.append(f'export {var}="$PWD/{JUNIT_DIR}/{filename}"')
-    if abs_artifacts:
-        trap_cmds = [
-            f'if [ -d "{src}" ]; then mkdir -p "{dst}"; cp -a "{src}/." "{dst}/"; fi'
-            for src, dst in abs_artifacts
-        ]
-        cmds.append(f"trap '{'; '.join(trap_cmds)}' EXIT")
 
     cmds.extend(job["commands"])
 
@@ -535,6 +613,10 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         shards=job.get("shards", 1),
         sidecars=job.get("sidecars"),
         artifact_paths=artifact_paths or None,
+        junit_dir=JUNIT_DIR if job.get("test_results") else None,
+        command_summary=" && ".join(job["commands"]),
+        log_files=job.get("log_files"),
+        abs_artifacts=abs_artifacts or None,
         commands=cmds,
     )
 
@@ -573,14 +655,18 @@ def build_pkg_step(
 
     if mode == "tests":
         cc_flag = " --candidate-compiler" if candidate_compiler else ""
-        cmds.append(
+        pkg_cmd = (
             f"bin/ci_package.sh test {shlex.quote(pkg_dir)} "
             f"--jobs {test_jobs}{cc_flag} --junit-dir {shlex.quote(JUNIT_DIR)}"
         )
+        cmds.append(pkg_cmd)
         artifact_paths = [f"{JUNIT_DIR}/*.xml"]
+        junit_dir: str | None = JUNIT_DIR
     else:
-        cmds.append(f"bin/ci_package.sh build {shlex.quote(pkg_dir)}")
+        pkg_cmd = f"bin/ci_package.sh build {shlex.quote(pkg_dir)}"
+        cmds.append(pkg_cmd)
         artifact_paths = None
+        junit_dir = None
 
     return _base_step(
         pkg_name,
@@ -592,6 +678,8 @@ def build_pkg_step(
         depends_on=deps,
         shards=shards,
         artifact_paths=artifact_paths,
+        junit_dir=junit_dir,
+        command_summary=pkg_cmd,
         commands=cmds,
     )
 

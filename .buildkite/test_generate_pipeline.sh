@@ -15,11 +15,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 cd "$root"
-git ls-files -z -- .buildkite bin/ci_select_jobs.sh package.json ':(glob)**/Skargo.toml' \
+git ls-files -z -- .buildkite bin/ci_select_jobs.sh bin/ci_bk_annotate.py package.json ':(glob)**/Skargo.toml' \
   | tar --null -T - -cf - | tar -C "$tmp" -xf -
 mkdir -p "$tmp/.buildkite" "$tmp/bin"
 cp -a "$root/.buildkite/." "$tmp/.buildkite/"
 cp -p "$root/bin/ci_select_jobs.sh" "$tmp/bin/ci_select_jobs.sh"
+cp -p "$root/bin/ci_bk_annotate.py" "$tmp/bin/ci_bk_annotate.py"
 for skargo_toml in $(git ls-files -- ':(glob)**/Skargo.toml'); do
   dir=$(dirname "$skargo_toml")
   if [ -d "$dir/tests" ]; then
@@ -106,6 +107,21 @@ for expected_key in backend-regressions check-ci-images check-examples check-ts 
   fi
 done
 echo "ok   generate_pipeline.py edit schedules core jobs and check-ci-images"
+
+# Editing bin/ci_bk_annotate.py runs all core jobs.
+git checkout -q -B case main
+echo "# touch" >> bin/ci_bk_annotate.py
+git commit -q -am "edit ci_bk_annotate.py"
+got=$(step_keys)
+for expected_key in backend-regressions check-examples check-ts \
+  compiler compiler-tests fast-checks native-addon-unreleased skargo skdb \
+  skdb-wasm skipruntime skipruntime-bun; do
+  if [[ " $got " != *" $expected_key "* ]]; then
+    echo "FAIL ci_bk_annotate.py change missing expected key: $expected_key (got: $got)"
+    failures=$((failures + 1))
+  fi
+done
+echo "ok   ci_bk_annotate.py edit schedules core jobs"
 
 # Full candidate-toolchain + examples + tree-sitter YAML validation.
 git checkout -q -B case main
