@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# merge-bot.sh — merge-queue bot for this repository (SkipLabs/skip)
+# merge-bot.sh — merge-queue bot for this repository (mistralai/skip)
 #
 # A PR is "ready" when auto-merge is enabled on it AND its CI is green on the
 # current head. PRs with red CI are never considered. Drafts and PRs carrying a
@@ -75,7 +75,7 @@
 #   --repo OWNER/REPO    Target repo (default: parsed from origin; MERGE_BOT_REPO)
 #   --state-dir DIR      Bot state (clone, worktrees, logs, lock)
 #                        (default: $XDG_CACHE_HOME/<repo>-merge-bot, e.g.
-#                        ~/.cache/skip-merge-bot for SkipLabs/skip;
+#                        ~/.cache/skip-merge-bot for mistralai/skip;
 #                        MERGE_BOT_STATE_DIR to override)
 #   --dry-run            Never push/comment/disable auto-merge (MERGE_BOT_DRY_RUN=1)
 #   --poll-seconds N     Poll interval (default 60; MERGE_BOT_POLL_SECONDS)
@@ -183,10 +183,10 @@ DEPENDABOT_REVIEW_MARKER='AI-generated review by Mistral Vibe'
 DEPENDABOT_REVIEW_SIGNATURE='-- AI-generated review by Mistral Vibe; model version not pinned in this session.'
 BASE_BRANCH=main
 PUSH_SETTLE_SECONDS=${MERGE_BOT_PUSH_SETTLE_SECONDS:-15} # grace window for GitHub to recompute mergeability after a push
-# Branch protection on main requires the `ci/circleci: setup` and
-# `ci/circleci: ci/all-checks` contexts (see ci/spec.py and ci/render.py). Note the
-# aggregate all-checks context is a no-op job and may be absent from the
-# rollup, so red-CI detection looks at every `ci/circleci:*` context instead.
+# Branch protection on main requires the Buildkite commit status context
+# (`buildkite/skip` on mistralai/skip, `buildkite/skjs` on mistralai/skjs).
+# Red-CI detection inspects all `buildkite/*` StatusContexts (plus legacy
+# `ci/circleci:*` contexts for backwards compatibility) and any CheckRuns.
 
 EXIT_CONFLICT=10
 EXIT_NOT_READY=11
@@ -267,8 +267,8 @@ resolve_repo() {
         esac
     fi
     # Default state dir is per-repo: ~/.cache/<repo>-merge-bot (e.g.
-    # ~/.cache/skip-merge-bot for SkipLabs/skip, ~/.cache/skjs-merge-bot for
-    # SkipLabs/skjs) unless --state-dir / MERGE_BOT_STATE_DIR said otherwise.
+    # ~/.cache/skip-merge-bot for mistralai/skip, ~/.cache/skjs-merge-bot for
+    # mistralai/skjs) unless --state-dir / MERGE_BOT_STATE_DIR said otherwise.
     if [ -z "$STATE_DIR_EXPLICIT" ] && [ -z "$STATE_DIR" ]; then
         STATE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/$(printf '%s' "${REPO##*/}" | tr '[:upper:]' '[:lower:]')-merge-bot
     fi
@@ -421,13 +421,13 @@ record_history() { # $1=pr $2=outcome $3=detail [$4=duration_s]
 # with `$p` (the array of changed file paths) in scope, returning the expected
 # CI seconds.
 default_path_est_body() {
-    # Calibrated from recent CircleCI wall-clock runs on SkipLabs/skip:
+    # Calibrated from recent CI wall-clock runs on mistralai/skip:
     # docs ~0-65s, bin/fast-checks ~92-109s, sql ~172-271s,
     # skipruntime-ts/examples ~242-384s, prelude ~707-924s,
     # compiler/skargo ~1066-1684s.
     # shellcheck disable=SC2016 # single quotes intentional: jq program, not shell
     printf '%s' 'if ($p | length) == 0 then 600
-   elif ($p | all(test("\\.md$|^www/|^rfc/|^docs/|^\\.github/|^\\.circleci/|^CHANGELOG"))) then 60
+   elif ($p | all(test("\\.md$|^www/|^rfc/|^docs/|^\\.github/|^CHANGELOG"))) then 60
    elif ($p | any(test("^skiplang/(compiler|skargo)/"))) then 1500
    elif ($p | any(test("^skiplang/|^Dockerfile|^docker-bake"))) then 900
    elif ($p | any(test("^skipruntime-ts/|^packages/|^examples/"))) then 360
@@ -4124,7 +4124,7 @@ cmd_retry_red() { # [--include-unautod] [pr]
 }
 
 # ---------------------------------------------------------------------------
-# dependabot watch (repo-agnostic: works for SkipLabs/skip, SkipLabs/skjs, ...)
+# dependabot watch (repo-agnostic: works for mistralai/skip, mistralai/skjs, ...)
 # ---------------------------------------------------------------------------
 
 dependabot_scan_json() { # echoes {new:[...], retry:[...], other:[...]} JSON for $REPO

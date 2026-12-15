@@ -186,7 +186,7 @@ logs, prompts, verdicts) also lives under the state dir, outside the repo.
 ## Integrated Dependabot watch
 
 `bin/merge-bot.sh` also includes the Dependabot security-PR watch (repo-agnostic,
-working identically on `SkipLabs/skip`, `SkipLabs/skjs`, and any repo wrapping
+working identically on `mistralai/skip`, `mistralai/skjs`, and any repo wrapping
 `bin/merge-bot.sh`):
 
 - `bin/merge-bot.sh dependabot [scan|new|retry|review <pr> [file]|auto-merge <pr>|nudge <pr>|run]`
