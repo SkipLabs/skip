@@ -468,6 +468,24 @@ fun getSubsDirs(
         if (!edir.input) {
           _ = SKStore.FeedDir::bindForTarget(context, edir.dirName, 1000)
         };
+        context.unsafeMaybeGetEagerDir(legacyViews).each(lvDir -> {
+          lvFiles = lvDir.getArrayRaw(SKStore.SID::create(dirDescr.name.lower));
+          if (!lvFiles.isEmpty()) {
+            lvFile = LegacyViewFile::type(lvFiles[0]);
+            tableDir
+              .maybeGet(context, SKStore.SID::create(lvFile.legacyView.lower))
+              .each(legacyDescr -> {
+                legacyEdir = context.unsafeGetEagerDir(legacyDescr.dirName);
+                if (!legacyEdir.input) {
+                  _ = SKStore.FeedDir::bindForTarget(
+                    context,
+                    legacyEdir.dirName,
+                    1000,
+                  )
+                }
+              })
+          }
+        });
         alwaysTrue = (_baseName ~> true);
         filter = request.destinationSource match {
         | None() -> (_context, _isReset, _dirName) ~> alwaysTrue
