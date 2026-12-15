@@ -472,7 +472,6 @@ if ! raw_changed \
      skiplang/tree-sitter-skip \
      skiplang/compiler/src/SkipParser.sk \
      skiplang/compiler/src/SkipLexer.sk \
-     .github/workflows/tree-sitter-skip.yml \
      bin/ci_tree_sitter.sh; then
   tree_sitter=true
 fi
@@ -480,8 +479,7 @@ fi
 check_ci_images=false
 if ! raw_changed \
      .buildkite/pipeline.yml .buildkite/generate_pipeline.py \
-     docker-bake.hcl bin/check_ci_images.sh \
-     .github/workflows/docker-publish.yml; then
+     docker-bake.hcl bin/check_ci_images.sh; then
   check_ci_images=true
 fi
 

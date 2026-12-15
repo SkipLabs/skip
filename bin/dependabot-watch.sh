@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Dependabot watch — thin compatibility wrapper delegating to `bin/merge-bot.sh
-# dependabot ...` (plus `triage` and `locks`). Works for SkipLabs/skip,
-# SkipLabs/skjs, and any repo wrapping bin/merge-bot.sh.
+# dependabot ...` (plus `triage` and `locks`). Works for mistralai/skip,
+# mistralai/skjs, and any repo wrapping bin/merge-bot.sh.
 #
 # Usage:
 #   bin/dependabot-watch.sh                  # scan: print NEW / RETRY queues

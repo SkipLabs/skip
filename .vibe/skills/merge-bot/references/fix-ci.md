@@ -42,9 +42,9 @@ follow it.
    - `native-addon-unreleased` → `cd skipruntime-ts/tests/native_addon_unreleased && ./run.sh`
    - `skdb` / `skdb-wasm` → `make test-native` / `make test-wasm`
    - `check-examples` → `docker compose build && docker compose up --wait` in `examples/<name>`
-   If a failing check is a GitHub Actions check (actionlint, docs,
-   check-images), reproduce with the equivalent local command. Do not run the
-   full CI matrix locally; fix the failing jobs only.
+   - `tree-sitter-skip` → `bin/ci_tree_sitter.sh`
+   - `check-ci-images` → `./bin/check_ci_images.sh`
+   Do not run the full CI matrix locally; fix the failing jobs only.
 3. Fix the root cause with the smallest change that keeps the PR's intent.
    The rebase itself may have introduced a semantic clash with `__BASE__` —
    prefer adapting the PR's change to the new `__BASE__` over reverting it.

@@ -333,6 +333,15 @@ cmd_selftest() {
     w_bk_fail='{"state":"OPEN","headRefOid":"newsha","mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","autoMergeRequest":{"mergeMethod":"MERGE"},"labels":[],"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE"}]}'
     check "wait-eval: reports ci-failed on red buildkite/* StatusContext" \
         "ci-failed" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_bk_fail")"
+    local bk_green_fx bk_red_fx
+    bk_green_fx='[{"number":71,"title":"bk green","baseRefName":"main","headRefName":"b71","author":{"login":"x"},"headRepositoryOwner":{"login":"mistralai"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BEHIND","mergeable":"MERGEABLE","headRefOid":"h71","observedCiSeconds":185,"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS","createdAt":"2026-12-15T10:00:00Z"}],"files":[{"path":"bin/merge-bot.sh"}]}]'
+    bk_red_fx='[{"number":72,"title":"bk red","baseRefName":"main","headRefName":"b72","author":{"login":"x"},"headRepositoryOwner":{"login":"mistralai"},"headRepository":{"name":"skjs"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","headRefOid":"h72","statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skjs","state":"FAILURE","createdAt":"2026-12-15T10:00:00Z"}],"files":[{"path":"src/index.ts"}]}]'
+    check "scan+pick: single buildkite/skip StatusContext uses observedCiSeconds and picks rebase" \
+        '{"action":"rebase","pr":71,"est":185}' \
+        "$(jq --arg owner mistralai --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$bk_green_fx" | jq -c "$JQ_PICK")"
+    check "scan-red: detects failing single buildkite/skjs StatusContext" \
+        '["buildkite/skjs"]' \
+        "$(jq --arg owner mistralai --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN_RED" <<<"$bk_red_fx" | jq -c '.[0].failed_checks')"
     check "wait-eval: reports stale on BEHIND with completed rollup after settle" \
         "stale" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_behind")"
     check "wait-eval: reports merged immediately even during settle window" \

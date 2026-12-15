@@ -32,7 +32,8 @@ _DOCKER_SOURCE_PATHS = [
     "bin/ci_docker_publish.sh",
     "bin/llvm-snapshot.gpg.key",
     "requirements-dev.txt",
-    ".github/workflows/docker-publish*.yml",
+    ".buildkite/docker-publish.yml",
+    ".buildkite/generate_docker_publish.py",
 ]
 
 _BENCH_SCRIPT = BENCH_ROOT / "docker" / "bench_docker_ci.sh"
