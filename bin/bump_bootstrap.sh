@@ -353,8 +353,23 @@ require_stage() {
     fi
 }
 
+ensure_python3() {
+    if command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ "$(id -u)" -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
+        echo "==> Installing python3 (required by tools/promote_cgus.py)"
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+    else
+        echo "ERROR: python3 is required by make promote (tools/promote_cgus.py)" >&2
+        exit 1
+    fi
+}
+
 phase_promote_skc() {
     echo "==> Promoting skc bootstrap IR for source commit $commit"
+    ensure_python3
     ensure_old_stage0
     make STAGE_DEPS=0 stage1/bin/skc
     make STAGE_DEPS=0 PROMOTE_BINS=skc promote
@@ -362,6 +377,7 @@ phase_promote_skc() {
 
 phase_promote_aux() {
     echo "==> Promoting skargo and skfmt bootstrap IR for source commit $commit"
+    ensure_python3
     ensure_old_stage0
     make STAGE_DEPS=0 stage1/bin/skfmt stage1/bin/skargo
     make STAGE_DEPS=0 PROMOTE_BINS="skargo skfmt" promote
