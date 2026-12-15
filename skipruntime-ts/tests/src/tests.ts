@@ -2686,11 +2686,51 @@ INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, t
       notifier.checkEmpty();
       expect(await service.getArray(resource, "1")).toEqual([12]);
       expect(await service.getArray(resource, "2")).toEqual([3]);
+      // In-place mapper swap produces O(|delta|) notifications: when the
+      // reloaded mapper computes identical outputs, no notification is emitted.
       await service.reload(
         map1Service,
         new WithChanges({ mappers: new Set(["Map1"]) }),
       );
-      notifier.checkInit([
+      notifier.checkEmpty();
+      expect(await service.getArray(resource, "1")).toEqual([12]);
+      expect(await service.getArray(resource, "2")).toEqual([3]);
+      // When the reloaded mapper produces different outputs, subscribers
+      // receive an incremental update with the changed entries.
+      class Map1V2 implements Mapper<string, number, string, number> {
+        mapEntry(
+          key: string,
+          values: Values<number>,
+        ): Iterable<[string, number]> {
+          return Array([key, values.getUnique() + 3]);
+        }
+      }
+      Object.defineProperty(Map1V2, "name", { value: "Map1" });
+      class Map1V2Resource implements Resource<Input_SN> {
+        instantiate(collections: Input_SN): EagerCollection<string, number> {
+          return collections.input.map(Map1V2);
+        }
+      }
+      const map1ServiceV2 = {
+        inputs: { input: new InputDefinition<string, number>() },
+        resources: { map1: Map1V2Resource },
+        createGraph: (ic: Input_SN) => ic,
+      };
+      await service.reload(
+        map1ServiceV2,
+        new WithChanges({ mappers: new Set(["Map1"]) }),
+      );
+      notifier.checkUpdate([
+        ["1", [13]],
+        ["2", [4]],
+      ]);
+      expect(await service.getArray(resource, "1")).toEqual([13]);
+      expect(await service.getArray(resource, "2")).toEqual([4]);
+      await service.reload(
+        map1Service,
+        new WithChanges({ mappers: new Set(["Map1"]) }),
+      );
+      notifier.checkUpdate([
         ["1", [12]],
         ["2", [3]],
       ]);

@@ -341,12 +341,10 @@ export class Utils {
       if (savedGCFrame !== undefined) {
         this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
       }
-      try {
-        throw this.unwrapWasmException(exn);
-      } finally {
-        if (this.runWithGcDepth === 0) {
-          this.exports.SKIP_gc_clear_pins?.();
-        }
+      throw this.unwrapWasmException(exn);
+    } finally {
+      if (this.runWithGcDepth === 0) {
+        this.exports.SKIP_gc_clear_pins?.();
       }
     }
     if (this.stddebug.length > 0) {
@@ -377,14 +375,7 @@ export class Utils {
       if (savedGCFrame !== undefined) {
         this.exports.SKIP_gc_restore_frame?.(savedGCFrame);
       }
-      let unwrapped: unknown;
-      try {
-        unwrapped = this.unwrapWasmException(exn);
-      } finally {
-        if (this.runWithGcDepth === 0) {
-          this.exports.SKIP_gc_clear_pins?.();
-        }
-      }
+      const unwrapped = this.unwrapWasmException(exn);
       if (unwrapped instanceof SkRuntimeExit) {
         exitCode = unwrapped.code;
       } else {
@@ -396,6 +387,10 @@ export class Utils {
         )
           (unwrapped as any).cause = this.exception;
         throw unwrapped;
+      }
+    } finally {
+      if (this.runWithGcDepth === 0) {
+        this.exports.SKIP_gc_clear_pins?.();
       }
     }
     if (this.stddebug.length > 0) {

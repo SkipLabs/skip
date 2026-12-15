@@ -28,9 +28,7 @@ class HotReloadE2ETests(unittest.TestCase):
                 key=lambda p: (p.stat().st_mtime_ns, p.name),
                 reverse=True,
             )
-            self.assertTrue(
-                candidates, f"No libstd*.sklib found in {sysroot}"
-            )
+            self.assertTrue(candidates, f"No libstd*.sklib found in {sysroot}")
             std_sklib = candidates[0]
         env = dict(
             os.environ,
