@@ -19,10 +19,17 @@ ARG TARGETARCH
 # the network: pin its SHA256 and verify before unpacking, so a compromised
 # mirror cannot feed the image a tampered archive. To update the pin when
 # bumping the Gradle version: ./bin/update_docker_checksums.sh --apply
-# Only install Chromium and Firefox Playwright system deps (matching
-# sql/Makefile and sql/ts/tests/playwright.config.ts), skipping ~159 unused
-# WebKit packages, and overlap the Gradle zip download with apt/bun/playwright.
+# Install Chromium and Firefox Playwright OS deps plus the pinned browser
+# binaries (matching package-lock.json's locked `playwright` version and
+# sql/ts/tests/playwright.config.ts), skipping ~159 unused WebKit packages,
+# and overlap the Gradle zip download with apt/bun/playwright. Baking the
+# browsers into PLAYWRIGHT_BROWSERS_PATH eliminates ~375 MiB per-run downloads
+# from cdn.playwright.dev in `skdb-wasm`; if package-lock.json bumps Playwright
+# ahead of the next image publish, `npx playwright install` falls back to
+# downloading the new revision.
 ARG GRADLE_SHA256=9c0f7faeeb306cb14e4279a3e084ca6b596894089a0638e68a07c945a32c9e14
+ARG PLAYWRIGHT_VERSION=1.56.1
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN --mount=type=cache,id=apt-cache-$TARGETARCH,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-$TARGETARCH,target=/var/lib/apt/lists,sharing=locked \
     --mount=type=cache,target=/root/.npm,sharing=locked \
@@ -36,7 +43,7 @@ RUN --mount=type=cache,id=apt-cache-$TARGETARCH,target=/var/cache/apt,sharing=lo
     apt-get update; \
     apt-get install -q -y --no-install-recommends curl sqlite3 unzip zip temurin-21-jdk; \
     npm install -g bun; \
-    npx playwright install-deps chromium firefox; \
+    npx -y "playwright@${PLAYWRIGHT_VERSION}" install --with-deps chromium firefox; \
     wait "$gradle_pid"; \
     echo "${GRADLE_SHA256}  /tmp/gradle.zip" | sha256sum -c -; \
     unzip -q /tmp/gradle.zip -d /opt; \
