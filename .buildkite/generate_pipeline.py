@@ -39,9 +39,11 @@ DOCKERD_IMAGE = (
     "mistralaibase.azurecr.io/library/docker:29.10.1-dind"
     "@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679"
 )
+RUST_IMAGE = "mistralaibase.azurecr.io/rust:1.99"
 CURL_IMAGE = "curlimages/curl:8.11.1"
 
 WORKSPACE_ARCHIVE = ".buildkite-artifacts/compiler-workspace.tar.gz"
+TREE_SITTER_CRATE_ARCHIVE = ".buildkite-artifacts/tree-sitter-skip-crate.tar.gz"
 WORKSPACE_PATHS = [
     "skiplang/compiler/stage1/bin",
     "skiplang/compiler/stage1/lib",
@@ -328,7 +330,31 @@ JOBS: dict[str, dict[str, Any]] = {
         "size": "medium",
         "submodules": False,
         "timeout": 20,
-        "commands": ["bin/ci_tree_sitter.sh"],
+        "artifact_paths": [TREE_SITTER_CRATE_ARCHIVE],
+        "commands": [
+            "bin/ci_tree_sitter.sh",
+            f"mkdir -p {shlex.quote(str(Path(TREE_SITTER_CRATE_ARCHIVE).parent))}",
+            (
+                f"tar -czf {shlex.quote(TREE_SITTER_CRATE_ARCHIVE)} "
+                "--exclude=skiplang/tree-sitter-skip/node_modules "
+                "--exclude=skiplang/tree-sitter-skip/target "
+                "skiplang/tree-sitter-skip bin/ci_tree_sitter.sh"
+            ),
+        ],
+    },
+    "tree-sitter-skip-rust": {
+        "label": ":crab: tree-sitter-skip (Rust crate)",
+        "size": "medium",
+        "image": RUST_IMAGE,
+        "skip_warden_checkout": True,
+        "depends_on": ["tree-sitter-skip"],
+        "timeout": 20,
+        "commands": [
+            '_ts_work=$(mktemp -d /tmp/tree-sitter-rust.XXXXXX) && cd "$_ts_work"',
+            f'buildkite-agent artifact download "{TREE_SITTER_CRATE_ARCHIVE}" .',
+            f"tar --no-same-owner -xzf {shlex.quote(TREE_SITTER_CRATE_ARCHIVE)}",
+            "bin/ci_tree_sitter.sh --rust-only",
+        ],
     },
     "check-docs": {
         "label": ":books: check-docs",
@@ -381,6 +407,7 @@ def list_skiplabs_images(repo_root: Path = REPO_ROOT) -> list[str]:
         POSTGRES_IMAGE,
         KAFKA_IMAGE,
         DOCKERD_IMAGE,
+        RUST_IMAGE,
         CURL_IMAGE,
     ):
         for m in pat.finditer(img):
@@ -486,7 +513,7 @@ def _annotation_trap_lines(
         )
     lines.extend(
         [
-            "  if [ -f bin/ci_bk_annotate.py ]; then",
+            "  if [ -f bin/ci_bk_annotate.py ] && command -v python3 >/dev/null 2>&1; then",
             f"    {' '.join(annotate_parts)} || true",
             "  fi",
             '  exit "$_rc"',
@@ -513,6 +540,7 @@ def _base_step(
     command_summary: str | None = None,
     log_files: list[str] | None = None,
     abs_artifacts: list[tuple[str, str]] | None = None,
+    skip_warden_checkout: bool = False,
     commands: list[str],
 ) -> dict[str, Any]:
     step: dict[str, Any] = {"label": label, "key": key}
@@ -537,7 +565,8 @@ def _base_step(
         "resource_class": RESOURCE_CLASSES[size],
     }
     step["image"] = image
-    step["secrets"] = {WARDEN_SECRET: WARDEN_SECRET}
+    if not skip_warden_checkout:
+        step["secrets"] = {WARDEN_SECRET: WARDEN_SECRET}
     if plugins:
         step["plugins"] = plugins
     step["retry"] = RETRY
@@ -545,7 +574,9 @@ def _base_step(
         step["artifact_paths"] = artifact_paths
 
     artifact_hints = [
-        p for p in (artifact_paths or []) if p != WORKSPACE_ARCHIVE
+        p
+        for p in (artifact_paths or [])
+        if p not in (WORKSPACE_ARCHIVE, TREE_SITTER_CRATE_ARCHIVE)
     ]
     trap_lines = _annotation_trap_lines(
         key,
@@ -558,7 +589,7 @@ def _base_step(
     )
     cmd_lines = [
         "set -euo pipefail",
-        *warden_checkout_lines(),
+        *([] if skip_warden_checkout else warden_checkout_lines()),
         *trap_lines,
         *commands,
     ]
@@ -613,7 +644,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         key,
         job["label"],
         job["size"],
-        image,
+        job.get("image", image),
         job["timeout"],
         env=job.get("env"),
         depends_on=deps,
@@ -624,6 +655,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         command_summary=" && ".join(job["commands"]),
         log_files=job.get("log_files"),
         abs_artifacts=abs_artifacts or None,
+        skip_warden_checkout=bool(job.get("skip_warden_checkout")),
         commands=cmds,
     )
 

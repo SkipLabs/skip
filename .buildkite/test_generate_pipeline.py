@@ -109,6 +109,25 @@ def test_workspace_and_candidate_modes() -> None:
     assert skdb_cand["depends_on"] == ["compiler"]
     assert gp.CANDIDATE_INSTALL_CMD in skdb_cand["command"]
 
+    ts_js = gp.build_job_step("tree-sitter-skip", candidate=False, image=img)
+    assert ts_js["image"] == img
+    assert gp.TREE_SITTER_CRATE_ARCHIVE in ts_js["artifact_paths"]
+    assert "bin/ci_tree_sitter.sh" in ts_js["command"]
+    assert "tar -czf" in ts_js["command"]
+
+    ts_rust = gp.build_job_step(
+        "tree-sitter-skip-rust", candidate=False, image=img
+    )
+    assert ts_rust["image"] == gp.RUST_IMAGE
+    assert ts_rust["depends_on"] == ["tree-sitter-skip"]
+    assert "secrets" not in ts_rust
+    assert "warden-cli" not in ts_rust["command"]
+    assert (
+        f'buildkite-agent artifact download "{gp.TREE_SITTER_CRATE_ARCHIVE}" .'
+        in ts_rust["command"]
+    )
+    assert "bin/ci_tree_sitter.sh --rust-only" in ts_rust["command"]
+
 
 def test_package_steps_and_skargo_override() -> None:
     img = gp.load_ci_image()

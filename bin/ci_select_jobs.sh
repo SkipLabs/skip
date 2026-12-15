@@ -548,7 +548,10 @@ if ${TS_CHANGED[skipruntime-ts]}; then
 fi
 (( examples != 0 )) && echo "JOB check-examples"
 
-$tree_sitter && echo "JOB tree-sitter-skip"
+if $tree_sitter; then
+  echo "JOB tree-sitter-skip"
+  echo "JOB tree-sitter-skip-rust"
+fi
 $check_docs && echo "JOB check-docs"
 $check_ci_images && echo "JOB check-ci-images"
 
