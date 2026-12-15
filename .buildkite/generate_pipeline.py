@@ -21,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 QUEUE = "ci-swedencentral-canary"
 WARDEN_REPO = "mistralai/skip"
+WARDEN_BOOTSTRAP_REPO = "mistralai/skiplang-bootstrap"
 WARDEN_URL = "https://warden.globalaegis.net"
 WARDEN_SECRET = "X_PRIVATE_ACCESS_STAGING"
 
@@ -402,6 +403,30 @@ def warden_checkout_lines() -> list[str]:
     ]
 
 
+def warden_submodule_lines() -> list[str]:
+    repo_name = WARDEN_BOOTSTRAP_REPO.split("/", 1)[-1]
+    url = f"https://github.com/{WARDEN_BOOTSTRAP_REPO}.git"
+    url_bare = f"https://github.com/{WARDEN_BOOTSTRAP_REPO}"
+    return [
+        "_btok=$(mktemp /tmp/warden-tok.XXXXXX)",
+        "/opt/ci-tools/bin/warden-cli github \\",
+        f'  --private-access-token "${WARDEN_SECRET}" \\',
+        f"  --url {WARDEN_URL} \\",
+        f"  --repository {shlex.quote(repo_name)} --perm contents:read \\",
+        '  --retries 6 --retry-delay-ms 3000 -o "$_btok"',
+        '[ -s "$_btok" ] || { echo "Empty Warden token for skiplang-bootstrap" >&2; exit 1; }',
+        '_bhdr="Authorization: Basic $(printf \'x-access-token:%s\' "$(cat "$_btok")" | base64 -w0)"',
+        'rm -f "$_btok"',
+        "GIT_CONFIG_COUNT=2 \\",
+        f"  GIT_CONFIG_KEY_0=http.{url}.extraHeader \\",
+        '  GIT_CONFIG_VALUE_0="$_bhdr" \\',
+        f"  GIT_CONFIG_KEY_1=http.{url_bare}.extraHeader \\",
+        '  GIT_CONFIG_VALUE_1="$_bhdr" \\',
+        "  git submodule update --init --recursive --depth=1",
+        "unset _btok _bhdr",
+    ]
+
+
 def _base_step(
     key: str,
     label: str,
@@ -469,7 +494,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
 
     cmds: list[str] = []
     if job.get("submodules"):
-        cmds.append("git submodule update --init --recursive --depth=1")
+        cmds.extend(warden_submodule_lines())
     if job.get("consumes_workspace") or use_candidate:
         cmds.append(
             f'buildkite-agent artifact download "{WORKSPACE_ARCHIVE}" .'
@@ -537,7 +562,7 @@ def build_pkg_step(
         label = f"{label} (%n/%t)"
 
     deps = ["compiler"] if (candidate_compiler or use_candidate) else []
-    cmds = ["git submodule update --init --recursive --depth=1"]
+    cmds = warden_submodule_lines()
     if candidate_compiler or use_candidate:
         cmds.append(
             f'buildkite-agent artifact download "{WORKSPACE_ARCHIVE}" .'
