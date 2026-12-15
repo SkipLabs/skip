@@ -1073,13 +1073,24 @@ fun linkConfig(config: Config.Config): LinkConfigFile {
       "-Wno-override-module",
       "-c",
     ].concat(config.clangCpuArgs())
-      .concat(if (config.isWasm()) kWasmCompileEHArgs else Array[])
+      .concat(if (config.isWasm()) kWasmCompileEHArgs else kTrapUnreachableArgs)
       .concat(if (config.emit == "cdylib") Array["-fPIC"] else Array[])
       .concat(if (debugInfo) Array["-g"] else Array[])
       .concat(if (config.optLevel > 0) kSectionArgs else Array[])
       .concat(if (useThinLTO(config)) kThinLTOArgs else Array[]),
   )
 }
+
+// Emit a trap (`ud2` / `brk`) for standalone `unreachable` terminators so
+// functions whose body folds to `entry: unreachable` (e.g. specialized on `_`)
+// have non-zero size and never emit 0-length `.eh_frame` FDEs that collide
+// with the following function's FDE in LLD's `.eh_frame_hdr`.
+const kTrapUnreachableArgs: Array<String> = Array[
+  "-mllvm",
+  "-trap-unreachable",
+  "-mllvm",
+  "-no-trap-after-noreturn",
+];
 
 // Standardized Wasm exception handling (try_table) flags for clang++ -c.
 const kWasmCompileEHArgs: Array<String> = Array[
@@ -2514,7 +2525,13 @@ fun link(
     };
     cacheDir = `${config.output}.objs/thinlto-cache`;
     thinLtoArgs = if (useThinLTO(config)) {
-      kThinLTOArgs.concat(Array[`-Wl,--thinlto-cache-dir=${cacheDir}`])
+      kThinLTOArgs.concat(
+        Array[
+          `-Wl,--thinlto-cache-dir=${cacheDir}`,
+          "-Wl,-mllvm,-trap-unreachable",
+          "-Wl,-mllvm,-no-trap-after-noreturn",
+        ],
+      )
     } else {
       Array<String>[]
     };
