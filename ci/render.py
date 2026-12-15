@@ -1228,7 +1228,7 @@ def _resolve_main_diff_base(
 
 def _bk_warden_checkout_lines(repo_slug: str) -> list[str]:
     repo_name = repo_slug.split("/", 1)[-1]
-    url = f"https://github.com/{repo_slug}"
+    url = f"https://github.com/{repo_slug}.git"
     return [
         "_wtok=$(mktemp /tmp/warden-tok.XXXXXX)",
         "/opt/ci-tools/bin/warden-cli github \\",
@@ -1240,7 +1240,7 @@ def _bk_warden_checkout_lines(repo_slug: str) -> list[str]:
         '_whdr="Authorization: Basic $(printf \'x-access-token:%s\' "$(cat "$_wtok")" | base64 -w0)"',
         'rm -f "$_wtok"',
         '_sha=$(buildkite-agent meta-data get buildkite:git:commit --default "$BUILDKITE_COMMIT")',
-        f"git init -q && git remote add origin {shlex.quote(url + '.git')}",
+        f"git init -q && git remote add origin {shlex.quote(url)}",
         f'if ! git -c "http.{url}.extraHeader=$_whdr" fetch -q --no-tags --depth=1 origin "$_sha"; then',
         f'  git -c "http.{url}.extraHeader=$_whdr" fetch -q --no-tags --depth=1 origin "refs/pull/$BUILDKITE_PULL_REQUEST/head"',
         "fi",

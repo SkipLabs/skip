@@ -1247,6 +1247,10 @@ def test_buildkite_warden_checkout() -> None:
         assert "/opt/ci-tools/bin/warden-cli github" in fc["command"]
         assert "--repository widget" in fc["command"]
         assert "https://github.com/acme/widget.git" in fc["command"]
+        assert (
+            "http.https://github.com/acme/widget.git.extraHeader="
+            in fc["command"]
+        )
         assert ac["env"]["BUILDKITE_SKIP_CHECKOUT"] == "true"
         assert "secrets" not in ac
         assert "warden-cli" not in ac["command"]

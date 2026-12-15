@@ -59,9 +59,11 @@ steps:
 
       git init -q
       git remote add origin "https://github.com/mistralai/skip.git"
+      export GIT_CONFIG_COUNT=1 \
+        GIT_CONFIG_KEY_0="http.https://github.com/mistralai/skip.git.extraHeader" \
+        GIT_CONFIG_VALUE_0="$hdr"
       _fetch() {
-        git -c "http.https://github.com/mistralai/skip.extraHeader=$hdr" \
-          fetch -q --no-tags --filter=blob:none origin "$@"
+        git fetch -q --no-tags --filter=blob:none origin "$@"
       }
       if [ "$BUILDKITE_COMMIT" = "HEAD" ]; then
         if [ -n "${BUILDKITE_TAG:-}" ]; then
@@ -82,4 +84,5 @@ steps:
       buildkite-agent meta-data set buildkite:git:commit "$resolved_commit"
 
       .buildkite/generate_pipeline.sh > /tmp/buildkite-pipeline.yml
+      unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 hdr
       buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml
