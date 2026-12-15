@@ -83,8 +83,12 @@ build/%.ll: bootstrap/%.ll.gz | check-bootstrap
 # `skc_out64.o`, `skc_vtables64.o`, `skargo_*.o`, and `skfmt_*.o` compile in
 # parallel under `make -j` (and `skargo`/`skfmt` overlap `skc_out64.o` instead
 # of waiting for `stage0/lib/libstd.sklib`).
+# `-trap-unreachable` ensures functions whose body folds to `entry: unreachable`
+# (e.g. specialized on `_`) emit a `ud2`/`brk` instead of 0 bytes, avoiding
+# 0-length `.eh_frame` FDEs that collide with the next function in LLD's
+# `.eh_frame_hdr` and trigger `std::terminate()` during unwinding.
 build/%.o: build/%.ll
-	clang++ $(STAGE0_CFLAGS) $(CXXFLAGS) -c -o $@ $<
+	clang++ $(STAGE0_CFLAGS) -mllvm -trap-unreachable -mllvm -no-trap-after-noreturn $(CXXFLAGS) -c -o $@ $<
 
 # The compiler is bootstrapped from the pre-compiled IR shipped in the
 # `bootstrap` submodule. If that submodule is not at the commit recorded in this
