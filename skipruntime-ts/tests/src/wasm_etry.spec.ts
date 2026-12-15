@@ -19,7 +19,7 @@ function makeWasmException(tag: unknown, ptr: number): unknown {
   return new Exn(tag, [ptr]);
 }
 
-function makeHarness(opts?: { initThrows?: () => void }) {
+function makeHarness(opts?: { initThrows?: () => void; onMain?: () => void }) {
   const memory = new WebAssembly.Memory({ initial: 1 });
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -99,6 +99,9 @@ function makeHarness(opts?: { initThrows?: () => void }) {
       opts?.initThrows?.();
     },
     SKIP_skstore_end_of_init: () => {},
+    skip_main: () => {
+      opts?.onMain?.();
+    },
   } as unknown as WebAssembly.Exports;
 
   const env = {
@@ -394,5 +397,38 @@ describe("Native Wasm EH boundary (unwrapWasmException / throwExternalException)
       expect(utils.getExceptionMessage(lastId)).toEqual(expectedMsg);
       expect(utils.getExceptionStack(lastId)).toEqual("");
     }
+  });
+
+  it("clears GC pins on normal return in main and runCheckError when outermost", () => {
+    const { utils, events } = makeHarness({
+      onMain: () => {
+        events.push("mainBody");
+      },
+    });
+
+    utils.main([], "");
+    expect(events).toEqual(["mainBody", "clearPins"]);
+
+    events.length = 0;
+    const result = utils.runCheckError(() => {
+      events.push("checkBody");
+      return 42;
+    });
+    expect(result).toEqual(42);
+    expect(events).toEqual(["checkBody", "clearPins"]);
+
+    events.length = 0;
+    utils.runWithGc(() => {
+      utils.runCheckError(() => {
+        events.push("nestedCheck");
+      });
+      events.push("afterNestedCheck");
+    });
+    expect(events).toEqual([
+      "nestedCheck",
+      "afterNestedCheck",
+      "clearPins",
+      "destroyObstack",
+    ]);
   });
 });
