@@ -146,6 +146,51 @@ class LambdaMapper<K: frozen, F: frozen>(
   }
 }
 
+type MultiMapFun<K, F> = (
+  mutable Context,
+  Array<mutable Writer>,
+  K,
+  mutable Iterator<F>,
+) ~> void;
+
+class MultiOutputMapper<K: frozen, F: frozen>(
+  lambda: MultiMapFun<K, F>,
+  dirCount: Int,
+  collect: Bool = true,
+) extends Mapper<K, F> {
+  fun collectsRows(): Bool {
+    this.collect
+  }
+
+  fun map(
+    _context: mutable Context,
+    _writer: mutable Writer,
+    _key: K,
+    _values: mutable Iterator<F>,
+  ): void {
+    invariant_violation("MultiOutputMapper.map must be invoked via mapToDirs")
+  }
+
+  fun mapToDirs(
+    context: mutable Context,
+    writers: Array<mutable Writer>,
+    key: K,
+    values: mutable Iterator<F>,
+  ): void {
+    this.lambda(context, writers, key, values)
+  }
+
+  fun ==(other: Mapper<K, F>): Bool {
+    other match {
+    | o @ MultiOutputMapper<K, F> _ ->
+      this.dirCount == o.dirCount &&
+        this.collect == o.collect &&
+        native_eq(this.lambda, o.lambda) == 0
+    | _ -> false
+    }
+  }
+}
+
 /*****************************************************************************/
 /* A no op Mapper. */
 /*****************************************************************************/
@@ -876,6 +921,8 @@ base class EagerDir protected {
   protected old: SortedMap<Path, MInfo> = SortedMap[],
   parents: FixedSingle<DirName, Array<Parent>> = FixedSingle::empty(),
   childDirs: SortedSet<DirName> = SortedSet[],
+  coDirs: Array<DirName> = Array[],
+  coDirOwner: ?DirName = None(),
   protected slices: RangeMapList<Key, DirName> = RangeMapList[],
   protected reducer: ?Reducer<Key, File> = None(),
   protected purgeCount: Int = 0,
@@ -1866,6 +1913,7 @@ base class EagerDir protected {
     parents: FixedSingle<DirName, Array<Parent>>,
     reducerOpt: ?IReducer<File>,
     storage: DirStorage = DSPersisted(),
+    coDirs: Array<DirName> = Array[],
   ): Bool {
     context.canReuse match {
     | CRAlways(except) ->
@@ -1877,14 +1925,15 @@ base class EagerDir protected {
         };
         false
       } else {
-        true
+        child.coDirs == coDirs && child.coDirOwner.isNone()
       }
     | CRNever() -> false
     | CRIfMatch() ->
       same =
         fsEquals(parents, child.parents) &&
         (reducerOpt == child.reducer.map(r -> r.reducer)) &&
-        child.storage == storage;
+        child.storage == storage &&
+        child.coDirs == coDirs;
       parentItems = parents.items();
       tick = context.getTick();
       while (same) {
@@ -1940,7 +1989,12 @@ base class EagerDir protected {
     storage: DirStorage,
   ): Bool {
     if (!(context.canReuse is CRIfMatch())) return false;
-    if (child.input || child.storage != storage || storage != DSPersisted()) {
+    if (
+      child.input ||
+      child.storage != storage ||
+      storage != DSPersisted() ||
+      !child.coDirs.isEmpty()
+    ) {
       return false
     };
     if (child.creator != context.currentArrow()) return false;
@@ -2643,7 +2697,102 @@ base class EagerDir protected {
         preparedMaps.all(p -> p.mapper.collectsRows()),
       );
     };
-    if (!parentMaps.any(p -> p.mapper is ParallelMapper _)) {
+    if (!childRef.coDirs.isEmpty()) {
+      invariant(
+        parentMaps.size() == 1,
+        "mapToDirs primary directory must have a single parent mapper",
+      );
+      multiMapper = parentMaps[0].mapper match {
+      | m @ MultiOutputMapper _ -> m
+      | _ ->
+        invariant_violation(
+          "mapToDirs primary directory must use MultiOutputMapper",
+        )
+      };
+      initialDirs = Array[childRef].concat(
+        childRef.coDirs.map(name -> context.unsafeGetEagerDir(name)),
+      );
+      finalDirs = withRegionFold(
+        Some(context),
+        dirty.iterator(),
+        initialDirs,
+        (contextOpt, key, dirs) ~> {
+          ctx = contextOpt.fromSome();
+          arrow = TArrowKey::create{parentName, childName, key};
+          ctx.enter(arrow, timeStack);
+          path = Path::create(parentName, key);
+          oldInfo0 = dirs[0].getOld(path);
+          newDirsCopy = ctx.newDirs;
+          readsCopy = ctx.reads;
+          ctx.!newDirs = SortedSet<DirName>[];
+          ctx.!reads = SortedSet<Path>[];
+
+          writers = Array::fillBy(dirs.size(), _ -> mutable Writer{});
+          try {
+            multiMapper.mapToDirs(
+              ctx,
+              writers,
+              key,
+              parent.getIterForUpdate(ctx, key),
+            );
+          } catch {
+          | exn ->
+            ctx.!newDirs = newDirsCopy;
+            ctx.!reads = readsCopy;
+            ctx.leave(arrow);
+            throw exn
+          };
+
+          newDirs = ctx.newDirs;
+          reads = ctx.getReads();
+          ctx.!newDirs = newDirsCopy;
+          ctx.!reads = readsCopy;
+
+          primary = dirs[0].updateNewDirs(ctx, path, newDirs);
+          ctx.replaceDeps(arrow, oldInfo0.getReads(), reads);
+
+          updatedDirs = Array::fillBy(dirs.size(), i -> {
+            dir = if (i == 0) primary else dirs[i];
+            oldInfo = if (i == 0) oldInfo0 else dir.getOld(path);
+            writes = writers[i].writes;
+            for (k => values in writes) {
+              !dir = dir.writeEntry(ctx, path, path, k, values)
+            };
+            for (k in oldInfo.getKeys()) {
+              if (!writes.containsKey(k)) {
+                !dir = dir.writeEntry(ctx, path, path, k, Array[])
+              }
+            };
+            minfo = if (i == 0) {
+              if (writes.size() == 1 && newDirs.isEmpty() && reads.isEmpty()) {
+                MInfoSingle(writes.minimum().fromSome().i0)
+              } else {
+                MInfo::create(
+                  writes.keys().collect(Array),
+                  newDirs.toArray(),
+                  reads.toArray(),
+                )
+              }
+            } else {
+              if (writes.size() == 1) {
+                MInfoSingle(writes.minimum().fromSome().i0)
+              } else {
+                MInfo::create(writes.keys().collect(Array), Array[], Array[])
+              }
+            };
+            !dir.old[path] = minfo;
+            dir
+          });
+          ctx.leave(arrow);
+          updatedDirs
+        },
+        multiMapper.collectsRows(),
+      );
+      !childRef = finalDirs[0];
+      for (i in Range(1, finalDirs.size())) {
+        context.setDir(finalDirs[i])
+      };
+    } else if (!parentMaps.any(p -> p.mapper is ParallelMapper _)) {
       // Ordinary maps retain their original single iterator and region policy.
       !childRef = runRows(context, dirty.iterator(), parentMaps, childRef);
     } else {
@@ -3976,6 +4125,312 @@ class TEagerDir extends EagerDir, TDir {
         static::addChildToParent(context, parentName, childName, p.ranges);
       }
     };
+  }
+
+  private static fun normalizeRanges(
+    rangeOpt: ?Array<KeyRange<Key>>,
+  ): ?Array<KeyRange<Key>> {
+    rangeOpt.map(ranges -> {
+      if (ranges.size() <= 1) return ranges;
+      sorted = ranges.sorted();
+      merged = mutable Vector<KeyRange<Key>>[];
+      cur = sorted[0];
+      for (i in Range(1, sorted.size())) {
+        r = sorted[i];
+        if (r.start <= cur.end) {
+          if (r.end > cur.end) {
+            !cur = KeyRange::create(cur.start, r.end)
+          }
+        } else {
+          merged.push(cur);
+          !cur = r
+        }
+      };
+      merged.push(cur);
+      merged.toArray()
+    })
+  }
+
+  static fun applyToDirs(
+    context: mutable Context,
+    parentName: DirName,
+    dirNames: Array<DirName>,
+    f: MultiMapFun<Key, File>,
+    rangeOpt: ?Array<KeyRange<Key>> = None(),
+    collect: Bool = true,
+  ): void {
+    invariant(
+      dirNames.size() >= 2,
+      "mapToDirs requires at least 2 output directories",
+    );
+    seenNames = SortedSet<DirName>[];
+    for (name in dirNames) {
+      invariant(
+        name != parentName,
+        `mapToDirs output directory cannot be its own parent: ${name}`,
+      );
+      invariant(
+        !seenNames.contains(name),
+        `Duplicate output directory in mapToDirs: ${name}`,
+      );
+      !seenNames = seenNames.set(name)
+    };
+    primaryName = dirNames[0];
+    coDirNames = dirNames.slice(1, dirNames.size());
+    normalizedRangeOpt = static::normalizeRanges(rangeOpt);
+    mapper = MultiOutputMapper(f, dirNames.size(), collect);
+    parents = FixedSingle::singleton(
+      parentName,
+      Array[Parent(mapper, normalizedRangeOpt, None())],
+    );
+
+    lookupExisting = (name: DirName) -> {
+      asEager = (ctx: readonly Context) ->
+        ctx.unsafeMaybeGetDir(name) match {
+        | Some(d @ EagerDir _) -> Some(d)
+        | _ -> None()
+        };
+      context.fromContext.flatMap(asEager) match {
+      | d @ Some _ -> d
+      | _ -> asEager(context)
+      }
+    };
+
+    groupExcepted = context.canReuse match {
+    | CRAlways(except) if (dirNames.any(n -> except.contains(n))) ->
+      nextExcept = except;
+      for (n in dirNames) !nextExcept = nextExcept.remove(n);
+      context.!canReuse = CRAlways(nextExcept);
+      for (n in dirNames) {
+        if (context.newDirs.contains(n)) {
+          context.!newDirs = context.newDirs.remove(n)
+        }
+      };
+      true
+    | _ -> false
+    };
+
+    if (!groupExcepted) {
+      lookupExisting(primaryName) match {
+      | Some(primary) ->
+        allCoReusable =
+          primary.coDirs == coDirNames &&
+          primary.coDirOwner.isNone() &&
+          static::isReusable(
+            context,
+            primary,
+            parents,
+            None(),
+            DSPersisted(),
+            coDirNames,
+          ) &&
+          coDirNames.all(coName ->
+            lookupExisting(coName) match {
+            | Some(coDir) ->
+              coDir.creator == context.currentArrow() &&
+                coDir.parents.size() == 0 &&
+                !coDir.input &&
+                coDir.storage == DSPersisted() &&
+                coDir.coDirOwner == Some(primaryName)
+            | None() -> false
+            }
+          );
+        if (allCoReusable) {
+          static::reuseDir(context, primaryName);
+          for (coName in coDirNames) {
+            static::reuseDir(context, coName)
+          };
+          return void
+        }
+      | None() -> void
+      }
+    };
+
+    for (name in dirNames) {
+      if (context.newDirs.contains(name)) {
+        error(`Error: directory ${name} already exists`);
+      }
+    };
+
+    context.currentArrow().each(a -> {
+      context.unsafeMaybeGetDir(a.childName) match {
+      | Some(LazyDir _) ->
+        error(
+          `Error: eager directory ${primaryName} cannot be created into ${
+            a.childName
+          } lazy directory.`,
+        )
+      | _ -> void
+      }
+    });
+
+    parentCheck = context.unsafeGetEagerDir(parentName);
+    parentOwnerOpt = parentCheck.coDirOwner;
+    for (name in dirNames) {
+      invariant(
+        !parentCheck.coDirs.contains(name) && parentOwnerOpt != Some(name),
+        `mapToDirs output directory ${name} collides with parent ${parentName}'s mapToDirs group`,
+      );
+      context.unsafeMaybeGetDir(name) match {
+      | Some(existing @ EagerDir _) ->
+        existing.coDirOwner.each(owner -> {
+          invariant(
+            owner != parentName && parentOwnerOpt != Some(owner),
+            `mapToDirs output directory ${name} collides with parent ${parentName}'s mapToDirs group`,
+          )
+        })
+      | _ -> void
+      }
+    };
+
+    for (name in dirNames) {
+      context.unsafeMaybeGetDir(name) match {
+      | Some(EagerDir _) -> context.removeDir(name)
+      | Some(LazyDir _) -> context.dropDir(name)
+      | _ -> void
+      }
+    };
+
+    time = context.timeStamp();
+    timeStack = TimeStack::create(context, time);
+
+    accs = Array::fillBy(dirNames.size(), _ ->
+      mutable Vector<FixedRow<Key, Array<File>>>[]
+    );
+    oldVecs = Array::fillBy(dirNames.size(), _ ->
+      mutable Vector<(Path, MInfo)>[]
+    );
+
+    parent = context.unsafeGetEagerDir(parentName);
+    mapSingleRange = (rOpt: ?KeyRange<Key>) -> {
+      keysIter = (if (parent.isPurgedTransient()) {
+        startOpt = rOpt.map(range -> range.start);
+        parent.keys().iterator().filter(key ->
+          startOpt.map(s -> key >= s).default(true)
+        )
+      } else {
+        parent
+          .unsafeGetFileIterNoReducer(rOpt.map(range -> range.start))
+          .map(row -> row.i0)
+      }).takeWhile(key ~> rOpt.map(range -> key <= range.end).default(true));
+      for (key in keysIter) {
+        arrow = TArrowKey::create{parentName, childName => primaryName, key};
+        context.enter(arrow, timeStack);
+        newDirsCopy = context.newDirs;
+        readsCopy = context.reads;
+        context.!newDirs = SortedSet<DirName>[];
+        context.!reads = SortedSet<Path>[];
+
+        writers = Array::fillBy(dirNames.size(), _ -> mutable Writer{});
+        try {
+          mapper.mapToDirs(
+            context,
+            writers,
+            key,
+            parent.getIterForUpdate(context, key),
+          );
+        } catch {
+        | exn ->
+          context.!newDirs = newDirsCopy;
+          context.!reads = readsCopy;
+          context.leave(arrow);
+          throw exn
+        };
+
+        newDirs = context.newDirs;
+        reads = context.getReads().toArray();
+        context.!newDirs = newDirsCopy;
+        context.!reads = readsCopy;
+        context.deferNewDeps(arrow, reads);
+
+        source = Path::create(parentName, key);
+        tickRange = TickRange::create(context.getTick());
+        for (i in Range(0, dirNames.size())) {
+          writes = writers[i].writes;
+          if (writes.size() == 1) {
+            (k, v) = writes.minimum().fromSome();
+            accs[i].push(FixedRow(k, v, source, tickRange));
+            minfo = if (i == 0) {
+              if (newDirs.isEmpty() && reads.isEmpty()) {
+                MInfoSingle(k)
+              } else {
+                MInfo::create(Array[k], newDirs.toArray(), reads)
+              }
+            } else {
+              MInfoSingle(k)
+            };
+            oldVecs[i].push((source, minfo))
+          } else {
+            for (k => v in writes) {
+              accs[i].push(FixedRow(k, v, source, tickRange))
+            };
+            hasMeta =
+              !writes.isEmpty() ||
+              (i == 0 && (!newDirs.isEmpty() || !reads.isEmpty()));
+            if (hasMeta) {
+              minfo = if (i == 0) {
+                MInfo::create(
+                  writes.keys().collect(Array),
+                  newDirs.toArray(),
+                  reads,
+                )
+              } else {
+                MInfo::create(writes.keys().collect(Array), Array[], Array[])
+              };
+              oldVecs[i].push((source, minfo))
+            }
+          }
+        };
+        context.leave(arrow)
+      }
+    };
+
+    try {
+      normalizedRangeOpt match {
+      | None() -> mapSingleRange(None())
+      | Some(ranges) ->
+        for (range in ranges) {
+          mapSingleRange(Some(range))
+        }
+      }
+    } catch {
+    | exn ->
+      context.flushDeps();
+      throw exn
+    };
+    context.flushDepsAfterInitialization();
+
+    for (i in Range(0, dirNames.size())) {
+      name = dirNames[i];
+      context.!newDirs = context.newDirs.add(name);
+      fixedData = FixedDataMap::create(accs[i]);
+      fixedOld = FixedSourceMap::create(oldVecs[i]);
+      dir = static{
+        timeStack,
+        created => context.getTick(),
+        dirName => name,
+        input => false,
+        parents => if (i == 0) parents else FixedSingle::empty(),
+        fixedData,
+        data => DataMap::empty(),
+        totalSize => accs[i].size(),
+        creator => context.currentArrow(),
+        fixedOld,
+        childDirs => SortedSet[],
+        coDirs => if (i == 0) coDirNames else Array[],
+        coDirOwner => if (i == 0) None() else Some(primaryName),
+        reducer => None(),
+        storage => DSPersisted(),
+      };
+      context.updateDirtyReaders(Path::dirTag(name));
+      context.setDir(dir)
+    };
+    static::addChildToParent(
+      context,
+      parentName,
+      primaryName,
+      normalizedRangeOpt,
+    );
   }
 }
 
