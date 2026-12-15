@@ -8,7 +8,7 @@ DAG:
     -> verify-fixpoint || verify-tests || verify-skfmt
     -> publish (omitted when DRY_RUN=true / --dry-run)
 
-Warden policy (vortex#118819) pins write grants on `skip-bump-bootstrap` to
+Warden policy (vortex#118847) pins write grants on `skip` (`main`) to
 `build_branch: "main"` AND `step_key: ["preflight", "publish"]`; every other
 step requests only `contents:read`.
 
@@ -295,7 +295,7 @@ def build_verify_and_publish_steps(
 
     if not dry_run:
         # Step key MUST stay literally `publish` to match Warden write policy
-        # in vortex#118819 (`step_key: ["preflight", "publish"]`).
+        # in vortex#118847 (`step_key: ["preflight", "publish"]`).
         publish = _step(
             "publish",
             ":rocket: publish",

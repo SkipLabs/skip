@@ -52,7 +52,7 @@ def test_entrypoint_yaml() -> None:
     assert doc["agents"]["queue"] == gbb.QUEUE
     assert len(doc["steps"]) == 1
     step = doc["steps"][0]
-    # Exact key required by Warden write policy (vortex#118819).
+    # Exact key required by Warden write policy (vortex#118847).
     assert step["key"] == "preflight"
     assert step["agents"]["resource_class"] == "x86-2x4gi"
     assert step["env"]["BUILDKITE_SKIP_CHECKOUT"] == "true"
@@ -62,6 +62,18 @@ def test_entrypoint_yaml() -> None:
     assert "bin/ci_bump_bootstrap.sh preflight" in cmd
     assert "apt-install.sh" not in cmd
     assert "x-access-token:@" not in cmd
+
+    # `.buildkite/pipeline.yml` dispatches _PIPELINE_RUNTYPE=bump-bootstrap.
+    main_yml = (REPO_ROOT / ".buildkite/pipeline.yml").read_text(
+        encoding="utf-8"
+    )
+    main_doc = yaml.safe_load(main_yml)
+    setup_cmd = main_doc["steps"][0]["command"]
+    assert '"${_PIPELINE_RUNTYPE:-}" = "bump-bootstrap"' in setup_cmd
+    assert (
+        "pipeline upload --no-interpolation .buildkite/bump-bootstrap.yml"
+        in setup_cmd
+    )
 
 
 def test_dag_and_warden_step_keys() -> None:

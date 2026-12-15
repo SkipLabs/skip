@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # ci_bump_bootstrap.sh — Buildkite orchestration helpers for the
-# `skip-bump-bootstrap` pipeline (preflight, stage0, publish).
+# `_PIPELINE_RUNTYPE=bump-bootstrap` runs on `skip` (preflight, stage0, publish).
 #
 # Uses /opt/ci-tools/bin/warden-cli with X_PRIVATE_ACCESS_STAGING to mint
 # per-repo short-lived GitHub tokens (`skip` and `skiplang-bootstrap`),
@@ -257,7 +257,7 @@ Rebuilds the bootstrap compiler from ${full_sha} and bumps the
 
 Triggered by ${trigger_desc}.
 
-Produced by the \`skip-bump-bootstrap\` Buildkite pipeline, which published
+Produced by the \`skip\` Buildkite pipeline (\`_PIPELINE_RUNTYPE=bump-bootstrap\`), which published
 the new IR only after it passed, on a clean rebuild from that IR:
 
 - a clean self-hosting rebuild and fixpoint check (**stage0** == **stage1** when codegen is unchanged, otherwise **stage1** == **stage2** with **stage3** fallback),
