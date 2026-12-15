@@ -1,10 +1,10 @@
 # Reactive incremental backend
 
-Default backend of `skc` (`--incremental-backend`, default `true`; disable with
-`--no-incremental-backend` to select the sequential pipeline). Design notes:
+Backend of `skc` (used for both persistent `--init`/`--data` builds and
+disposable `--one-shot` builds). Design notes:
 [SPECIALIZATION.md](SPECIALIZATION.md), [LOWERING.md](LOWERING.md),
-[CODEGEN.md](CODEGEN.md), [DWARF.md](DWARF.md). Differences with the
-sequential backend: [DIFFERENCES.md](DIFFERENCES.md).
+[CODEGEN.md](CODEGEN.md), [DWARF.md](DWARF.md). Historical comparison with the
+removed sequential backend: [DIFFERENCES.md](DIFFERENCES.md).
 
 ## Layout
 
@@ -69,7 +69,7 @@ Changes to `src/reactive/` and `SKStore.FixpointDir` must preserve incremental l
 7. **Zero `O(|total_graph|)` work on the incremental hot path**: never trigger synchronous full-graph operations (full `palloc` `state.db` compaction cloning `ginfo->contexts`, whole-directory scans, synchronous `MS_SYNC`) inside default `--data` incremental edits (`kDefaultCompactThreshold = 0.0` in `Pipeline.sk`; `runBatch` also sets `compactThreshold => 0.0`). Callers that explicitly want persistent compaction opt in via `SKC_COMPACT_THRESHOLD` (e.g. `0.5` or `1.0`), which configures `MSPersistent{compactThreshold}` in pipeline `onComplete` (`0.0` on `--init` and non-`--data` runs) so `runWithGc` `CStop` compacts at most once with `sync = false` (never hardcode `MS_SYNC`, never add a second post-`runPipeline` compaction call, and keep `compact_unreclaimable_segs` persisted in `ginfo->pool` / `binfo->pool` headers alongside `binfo->str_partial` string isolation and `O(1)` fill-ratio partial bucketing). Any perf/memory optimization on the reactive backend or persistent heap must include an explicit large-graph A/B benchmark (`skc`, `skargo`, `skdb`, `skipruntime`) measuring cold build, incremental p50/p99 edit latency, peak RSS (`old_live + new_live`), and multi-edit `state.db` growth.
 8. **Intermediate-phase `O(|delta|)` & no-op zero-work**: verify not only that untouched `.o` files are skipped, but also that intermediate phases (`Specialize`, `Bodies`, `Effects`, `Inline`, `Escape`, `Emit`) recompute only `O(|dirty|)` keys on a 1-function edit, and that no-op or non-line-shifting comment-only `--data` runs (or comment edits without `-g`) perform zero `.o` recompilation, zero relink, and zero redundant `gContextSync` commits.
 9. **Multi-edit trajectory stability**: repeated edit / delete / revert trajectories (20–50+ steps) on `state.db` must not cause unbounded growth in `palloc` segments, `DeletedDir`, tombstones, or `lazyGets`, and must remain semantically identical to a cold build.
-10. **`--gc` × persistence cross-process integrity**: binaries compiled with `--gc` using `parallel_map` and persistent `state.db` (`--init` followed by `--data` in a fresh process) must intern every reachable object (including C-runtime-allocated strings on worker threads) with no un-interned GC/obstack pointers persisted in `state.db`.
+10. **GC × persistence cross-process integrity**: binaries compiled with `parallel_map` and persistent `state.db` (`--init` followed by `--data` in a fresh process) must intern every reachable object (including C-runtime-allocated strings on worker threads) with no un-interned GC/obstack pointers persisted in `state.db`.
 
 ## Data flow
 

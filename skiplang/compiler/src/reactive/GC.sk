@@ -60,7 +60,6 @@ fun definitions(i: IR.Instr): Array<(IR.ValueId, IR.Ty)> {
   | IR.LandingPad(r) -> Array[(r, ReactiveShapes.ty(ReactiveGIR.gtException))]
   | IR.IntNe(r, _, _) -> Array[(r, ReactiveShapes.ty(ReactiveGIR.gtBool))]
   | IR.Const _
-  | IR.GcNote _
   | IR.SetField _
   | IR.Yield _
   | IR.DebugValue _
@@ -76,7 +75,6 @@ fun mapInstr(i: IR.Instr, f: IR.ValueId -> IR.ValueId): IR.Instr {
   | IR.Const _
   | IR.GetConst _
   | IR.LandingPad _
-  | IR.GcNote _
   | IR.Reload _ ->
     i
   | IR.Call(rs, callee, args, returns) ->
@@ -96,8 +94,8 @@ fun mapInstr(i: IR.Instr, f: IR.ValueId -> IR.ValueId): IR.Instr {
   | IR.Yield(vs) -> IR.Yield(vs.map(f))
   | IR.DebugValue(name, t, vs, paths, byRef, scope) ->
     IR.DebugValue(name, t, vs.map(f), paths, byRef, scope)
-  | IR.GcCollect(note, slots, objs, escapes, manual) ->
-    IR.GcCollect(f(note), slots, objs.map(f), escapes.map(f), manual)
+  | IR.GcCollect(slots, objs, escapes, manual) ->
+    IR.GcCollect(slots, objs.map(f), escapes.map(f), manual)
   | IR.Spill(slot, v) -> IR.Spill(slot, f(v))
   }
 }
@@ -169,272 +167,6 @@ fun definitionsOf(i: IR.Instr): Array<IR.ValueId> {
   ReactiveVerify.definedValues(i)
 }
 
-// The function with its collection points, or itself when it needs none.
-fun transform(
-  f: IR.Function,
-  amount: ReactiveAlloc.Amount,
-  autogc: Bool,
-): IR.Function {
-  // An intrinsic is expanded at its call sites, its body never runs.
-  if (f.kind != IR.KNormal() || f.blocks.isEmpty() || f.isIntrinsic()) {
-    return f
-  };
-  noGC = ReactiveAlloc.hasAnnotation(f, "@no_gc");
-  hasGC = !noGC && ReactiveAlloc.hasAnnotation(f, "@gc");
-  callsLocalGC = f.blocks.any(b ->
-    b.instrs.any(isLocalGC) ||
-      (b.terminator match {
-      | IR.Invoke(call, _, _) -> isLocalGC(call)
-      | _ -> false
-      })
-  );
-  isExit = (t: IR.Terminator) -> t is (IR.Return _ | IR.Throw _);
-  needNote = callsLocalGC || (hasGC && f.blocks.any(b -> isExit(b.terminator)));
-  shouldGC =
-    (!noGC && autogc && amount == ReactiveAlloc.Unbounded()) ||
-    needNote;
-  if (!shouldGC) return f;
-  exitsCollect = !noGC && (hasGC || autogc);
-
-  // Types, constants, parameters and stack objects.
-  types = mutable UnorderedMap<Int, IR.Ty>[];
-  notRoots = mutable UnorderedSet<Int>[];
-  stackObjects = mutable UnorderedSet<Int>[];
-  nextValue = 0;
-  for (p in f.params) {
-    types.set(p.value.id, p.ty);
-    notRoots.insert(p.value.id);
-    !nextValue = max(nextValue, p.value.id + 1)
-  };
-  for (b in f.blocks) {
-    instrs = b.terminator match {
-    | IR.Invoke(call, _, _) -> b.instrs.concat(Array[call])
-    | _ -> b.instrs
-    };
-    for (i in instrs) {
-      for ((v, ty) in definitions(i)) types.set(v.id, ty);
-      // Every defined value, typed or not (constants), takes an id.
-      for (v in definitionsOf(i)) !nextValue = max(nextValue, v.id + 1);
-      i match {
-      | IR.Const(r, _) -> notRoots.insert(r.id)
-      | IR.NewObject(r, _, args, false) if (args.isEmpty()) ->
-        notRoots.insert(r.id)
-      | IR.NewArray(r, _, _, 0) -> notRoots.insert(r.id)
-      | IR.NewObject(r, _, _, true) ->
-        notRoots.insert(r.id);
-        stackObjects.insert(r.id)
-      | _ -> void
-      }
-    }
-  };
-  // Stack objects reachable from each value: through casts and freezes
-  // (from the inliner), and through the fields of other stack objects
-  // (ReactiveEscape puts objects held by stack objects in the frame). A
-  // value is omitted from GC roots only when every target it can point to
-  // is a stack object (never `kNonLocal` or a heap `NewObject`).
-  locals = ReactiveEscape.Locals::make(f);
-  for ((v, targets) in locals.pointsTo.sets.items()) {
-    if (!targets.isEmpty() && targets.all(t -> stackObjects.contains(t))) {
-      notRoots.insert(v)
-    }
-  };
-  isRoot = (v: Int) ->
-    !notRoots.contains(v) && types.maybeGet(v).map(isGCPointer).default(false);
-  escapes = f.params
-    .filter(p -> isGCPointer(p.ty) && p.ty.mutability != DeepFrozen())
-    .map(p -> p.value);
-
-  // Collection points and the values live there.
-  outs = liveOut(f);
-  safepoints = mutable Vector<Safepoint>[];
-  for (b in f.blocks) {
-    live = outs[b.id.id].clone();
-    b.terminator match {
-    | IR.Invoke(call, _, _) ->
-      for (v in definitionsOf(call)) _ = live.maybeRemove(v.id)
-    | _ -> void
-    };
-    isCollectingInvoke = b.terminator match {
-    | IR.Invoke(call, _, _) -> isLocalGC(call)
-    | _ -> false
-    };
-    if (isCollectingInvoke) {
-      safepoints.push(
-        Safepoint(
-          b.id.id,
-          b.instrs.size(),
-          live.toArray().map(id -> IR.ValueId(id)),
-          true,
-        ),
-      )
-    };
-    for (v in ReactiveVerify.terminatorValues(b.terminator)) live.insert(v.id);
-    if (exitsCollect && isExit(b.terminator)) {
-      safepoints.push(
-        Safepoint(
-          b.id.id,
-          b.instrs.size(),
-          live.toArray().map(id -> IR.ValueId(id)),
-          hasGC,
-        ),
-      )
-    };
-    // Two collections in a row: only merge if the following one is at least
-    // as strong (never let an automatic exit collection absorb a manual
-    // `localGC()`).
-    nextIsManualCollect = exitsCollect && hasGC && isExit(b.terminator);
-    for (index in Range(0, b.instrs.size()).reversed()) {
-      i = b.instrs[index];
-      for (v in definitionsOf(i)) _ = live.maybeRemove(v.id);
-      if (isLocalGC(i)) {
-        if (!nextIsManualCollect) {
-          safepoints.push(
-            Safepoint(
-              b.id.id,
-              index,
-              live.toArray().map(id -> IR.ValueId(id)),
-              true,
-            ),
-          )
-        };
-        !nextIsManualCollect = true
-      } else if (!(i is IR.DebugValue _)) {
-        !nextIsManualCollect = false
-      };
-      if (!(i is IR.DebugValue _)) {
-        for (v in ReactiveVerify.usedValues(i)) live.insert(v.id)
-      }
-    }
-  };
-
-  // Slots of the roots.
-  slotOf = mutable UnorderedMap<Int, Int>[];
-  slotTypes = mutable Vector<IR.Ty>[];
-  for (sp in safepoints) {
-    for (v in sp.live) {
-      if (isRoot(v.id) && !slotOf.containsKey(v.id)) {
-        slotOf.set(v.id, slotTypes.size());
-        slotTypes.push(types[v.id])
-      }
-    }
-  };
-  byPoint = mutable UnorderedMap<(Int, Int), Safepoint>[];
-  for (sp in safepoints) byPoint.set((sp.block, sp.index), sp);
-
-  // Results of an invoke are stored at the start of its normal block.
-  predecessors = mutable UnorderedMap<Int, Int>[];
-  for (b in f.blocks) {
-    for (t in ReactiveVerify.targets(b.terminator)) {
-      predecessors.set(t.id, predecessors.maybeGet(t.id).default(0) + 1)
-    }
-  };
-  spillAtStart = mutable UnorderedMap<Int, mutable Vector<IR.ValueId>>[];
-  for (b in f.blocks) {
-    b.terminator match {
-    | IR.Invoke(call, normal, _) ->
-      for (v in definitionsOf(call)) {
-        if (slotOf.containsKey(v.id)) {
-          invariant(
-            predecessors.maybeGet(normal.id).default(0) == 1,
-            `${f.id}: GC root ${v} defined by an invoke flows to a join`,
-          );
-          spillAtStart.getOrAdd(normal.id, () -> mutable Vector[]).push(v)
-        }
-      }
-    | _ -> void
-    }
-  };
-
-  note = IR.ValueId(nextValue);
-  !nextValue = nextValue + 1;
-  blocks = f.blocks.mapWithIndex((blockIndex, b) -> {
-    instrs = mutable Vector<IR.Instr>[];
-    positions = mutable Vector<FileRange>[];
-    scopes = mutable Vector<Int>[];
-    push = (i: IR.Instr, pos: FileRange, scope: Int) -> {
-      instrs.push(i);
-      positions.push(pos);
-      scopes.push(scope)
-    };
-    if (blockIndex == 0) push(IR.GcNote(note), f.pos, 0);
-    spillAtStart.maybeGet(b.id.id).each(vs ->
-      for (v in vs) push(IR.Spill(slotOf[v.id], v), b.terminatorPos, 0)
-    );
-    // Uses of a root read its slot.
-    reload = (pos: FileRange, scope: Int) ->
-      (v: IR.ValueId) ->
-        slotOf.maybeGet(v.id) match {
-        | None() -> v
-        | Some(slot) ->
-          r = IR.ValueId(nextValue);
-          !nextValue = nextValue + 1;
-          push(IR.Reload(r, types[v.id], slot), pos, scope);
-          r
-        };
-    collect = (sp: Safepoint, pos: FileRange, scope: Int) -> {
-      live = sp.live.filter(v -> slotOf.containsKey(v.id));
-      objs = mutable Vector<IR.ValueId>[];
-      seen = mutable UnorderedSet<Int>[];
-      for (v in sp.live) {
-        for (o in locals.reachable(v)) {
-          if (stackObjects.contains(o) && !seen.contains(o)) {
-            seen.insert(o);
-            objs.push(IR.ValueId(o))
-          }
-        }
-      };
-      push(
-        IR.GcCollect(
-          note,
-          live.map(v -> slotOf[v.id]),
-          objs.toArray(),
-          escapes,
-          sp.manual,
-        ),
-        pos,
-        scope,
-      )
-    };
-    for ((index, i) in b.instrs.items()) {
-      pos = b.positions[index];
-      scope = b.scopes[index];
-      if (isLocalGC(i)) {
-        byPoint.maybeGet((b.id.id, index)).each(sp -> collect(sp, pos, scope));
-        continue
-      };
-      push(mapInstr(i, reload(pos, scope)), pos, scope);
-      for (v in definitionsOf(i)) {
-        slotOf.maybeGet(v.id).each(slot -> push(IR.Spill(slot, v), pos, scope))
-      }
-    };
-    pos = b.terminatorPos;
-    scope = b.terminatorScope;
-    terminator = b.terminator match {
-    | IR.Invoke(call, normal, _) if (isLocalGC(call)) ->
-      byPoint.maybeGet((b.id.id, b.instrs.size())).each(sp ->
-        collect(sp, pos, scope)
-      );
-      IR.Jump(normal)
-    | t ->
-      byPoint.maybeGet((b.id.id, b.instrs.size())).each(sp ->
-        collect(sp, pos, scope)
-      );
-      mapTerminator(t, reload(pos, scope))
-    };
-    IR.Block(
-      b.id,
-      b.name,
-      instrs.toArray(),
-      positions.toArray(),
-      terminator,
-      b.terminatorPos,
-      scopes.toArray(),
-      b.terminatorScope,
-    )
-  });
-  f with {blocks, gcSlots => slotTypes.toArray()}
-}
-
 // True when `i` can allocate or call into allocating code (triggers a GC
 // safepoint on the allocation slow path under `--gc`). Direct calls to
 // functions proven `ReactiveAlloc.Nothing()` (`@no_alloc` and pure leaf
@@ -482,8 +214,7 @@ fun transformLocalGCNative(f: IR.Function): IR.Function {
     | _ -> void
     }
   };
-  note = IR.ValueId(nextValue);
-  blocks = f.blocks.mapWithIndex((blockIndex, b) -> {
+  blocks = f.blocks.map(b -> {
     instrs = mutable Vector<IR.Instr>[];
     positions = mutable Vector<FileRange>[];
     scopes = mutable Vector<Int>[];
@@ -492,12 +223,11 @@ fun transformLocalGCNative(f: IR.Function): IR.Function {
       positions.push(pos);
       scopes.push(scope)
     };
-    if (blockIndex == 0) push(IR.GcNote(note), f.pos, 0);
     for ((index, i) in b.instrs.items()) {
       pos = b.positions[index];
       scope = b.scopes[index];
       if (isLocalGC(i)) {
-        push(IR.GcCollect(note, Array[], Array[], Array[], true), pos, scope)
+        push(IR.GcCollect(Array[], Array[], Array[], true), pos, scope)
       } else {
         push(i, pos, scope)
       }
@@ -505,7 +235,7 @@ fun transformLocalGCNative(f: IR.Function): IR.Function {
     terminator = b.terminator match {
     | IR.Invoke(call, normal, _) if (isLocalGC(call)) ->
       push(
-        IR.GcCollect(note, Array[], Array[], Array[], true),
+        IR.GcCollect(Array[], Array[], Array[], true),
         b.terminatorPos,
         b.terminatorScope,
       );
@@ -513,7 +243,7 @@ fun transformLocalGCNative(f: IR.Function): IR.Function {
     | t ->
       if (hasGC && isExit(t)) {
         push(
-          IR.GcCollect(note, Array[], Array[], Array[], false),
+          IR.GcCollect(Array[], Array[], Array[], false),
           b.terminatorPos,
           b.terminatorScope,
         )
@@ -811,7 +541,6 @@ fun transformLocalGC(
     return f
   };
 
-  note = IR.ValueId(nextValue);
   slotOf = mutable UnorderedMap<Int, Int>[];
   slotTypes = mutable Vector<IR.Ty>[];
   // Greedy interference-graph coloring for `%gcframe` root slots.
@@ -902,7 +631,6 @@ fun transformLocalGC(
       scopes.push(scope)
     };
     if (blockIndex == 0) {
-      if (callsLocalGC || hasGC) push(IR.GcNote(note), f.pos, 0);
       for (p in f.params) {
         slotOf.maybeGet(p.value.id).each(slot ->
           push(IR.Spill(slot, p.value), f.pos, 0)
@@ -916,7 +644,7 @@ fun transformLocalGC(
       pos = b.positions[index];
       scope = b.scopes[index];
       if (isLocalGC(i)) {
-        push(IR.GcCollect(note, Array[], Array[], Array[], true), pos, scope);
+        push(IR.GcCollect(Array[], Array[], Array[], true), pos, scope);
         continue
       };
       push(i, pos, scope);
@@ -940,7 +668,7 @@ fun transformLocalGC(
     terminator = b.terminator match {
     | IR.Invoke(call, normal, _) if (isLocalGC(call)) ->
       push(
-        IR.GcCollect(note, Array[], Array[], Array[], true),
+        IR.GcCollect(Array[], Array[], Array[], true),
         b.terminatorPos,
         b.terminatorScope,
       );
@@ -948,7 +676,7 @@ fun transformLocalGC(
     | t ->
       if (hasGC && isExit(t)) {
         push(
-          IR.GcCollect(note, Array[], Array[], Array[], false),
+          IR.GcCollect(Array[], Array[], Array[], false),
           b.terminatorPos,
           b.terminatorScope,
         )
@@ -967,43 +695,6 @@ fun transformLocalGC(
     )
   });
   f with {blocks, gcSlots => slotTypes.toArray()}
-}
-
-// Operation: the collection points of one function.
-fun computeFunction(
-  context: mutable SKStore.Context,
-  writer: mutable SKStore.TWriter<ReactiveModel.InstanceKey, IR.FunctionFile>,
-  key: ReactiveModel.InstanceKey,
-  values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
-  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
-  amounts: SKStore.EHandle<SKStore.SID, ReactiveAlloc.AmountFile>,
-): void {
-  f = values.first.value;
-  autogc = config.get(context, SKStore.IID(0)).value.autogc;
-  amount = amounts
-    .maybeGet(context, SKStore.SID(f.id.toString()))
-    .map(a -> a.value)
-    .default(ReactiveAlloc.Unbounded());
-  writer.set(key, IR.FunctionFile(transform(f, amount, autogc)))
-}
-
-// Input: configuration, specialized functions and their allocation amounts.
-// Output: the functions with their obstack notes and collections.
-fun graph(
-  context: mutable SKStore.Context,
-  config: SKStore.EHandle<SKStore.IID, ConfigFile>,
-  functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
-  amounts: SKStore.EHandle<SKStore.SID, ReactiveAlloc.AmountFile>,
-): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
-  functions.map(
-    ReactiveModel.InstanceKey::keyType,
-    IR.FunctionFile::type,
-    context,
-    ReactiveModel.dirName("gc", "functions"),
-    (context, writer, key, values) ~>
-      computeFunction(context, writer, key, values, config, amounts)
-    ,
-  )
 }
 
 module end;

@@ -1,23 +1,23 @@
 OLEVEL   ?= -O3
 CXXFLAGS ?= $(OLEVEL)
 SKARGO_PROFILE ?= release
-# Older bootstrap compilers do not recognize the split-module option. The
-# optional vtable image marks bootstraps that support it.
-SKC_ARGS ?= --canonize-paths $(if $(wildcard bootstrap/skc_vtables64.ll.gz),--split-support-module)
+SKC_ARGS ?= --canonize-paths
 SKARGO_ARGS ?= --profile $(SKARGO_PROFILE) $(foreach opt,$(SKC_ARGS),--skcopt $(opt))
+# Older legacy-backend bootstraps use `--split-support-module` when
+# `bootstrap/skc_vtables64.ll.gz` is present; guard on `--help` so stages
+# built without the legacy backend do not receive the removed flag.
+skc_split_support = $(if $(wildcard bootstrap/skc_vtables64.ll.gz),$$(stage$(1)/bin/skc --help 2>&1 | grep -q -- --split-support-module && echo --skcopt --split-support-module))
 # Parallel skargo unit compilation. The pinned stage0 bootstrap skargo
 # supports --jobs, so the stage1 skargo invocations parallelize their units
 # too. skargo never lets a heavy unit (>=100 sources, e.g. the compiler
 # self-build, which peaks near the CI job's memory guard) share a slot with
 # another unit.
 SKARGO_JOBS ?= 4
-# The stage builds are never reused incrementally, so they compile one-shot:
-# without persistent compiler state, freeing each phase once the next one has
-# its input, which keeps the compiler self-build within CI's memory. Only a
-# skargo that knows the option gets it: $(call skargo_one_shot,N) expands, in
-# a recipe, to `--one-shot` when stageN's skargo lists it in its help.
+# The stage builds are never reused incrementally, so they compile one-shot
+# once both skargo and skc support `--one-shot` (disposable SKStore.Context on
+# the reactive GC backend). Older pre-`--one-shot` skc bootstraps omit it.
 SKARGO_ONE_SHOT ?= 1
-skargo_one_shot = $(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(stage$(1)/bin/skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
+skargo_one_shot = $(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(stage$(1)/bin/skargo build --help 2>&1 | grep -q -- --one-shot && stage$(1)/bin/skc --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
 # Parallel native LLVM codegen shards for one-shot stage builds. Only a skc
 # that knows `--codegen-units` gets it, preserving stage0 bootstrap
 # compatibility across bumps. Set `SKC_CODEGEN_UNITS=1` to force monolithic IR.
@@ -150,10 +150,12 @@ endif
 
 bootstrap_vtable = $(patsubst bootstrap/%.gz,build/%,$(wildcard bootstrap/$(1)_vtables64.ll.gz))
 bootstrap_vtable_obj = $(patsubst %.ll,%.o,$(call bootstrap_vtable,$(1)))
+bootstrap_cgu_objs = $(patsubst bootstrap/%.ll.gz,build/%.o,$(sort $(wildcard bootstrap/$(1)_cgu_*.ll.gz)))
+bootstrap_objs = build/$(1)_out64.o $(call bootstrap_cgu_objs,$(1)) $(call bootstrap_vtable_obj,$(1))
 
-STAGE0_OBJS = build/skc_out64.o $(call bootstrap_vtable_obj,skc) \
-	build/skargo_out64.o $(call bootstrap_vtable_obj,skargo) \
-	build/skfmt_out64.o $(call bootstrap_vtable_obj,skfmt)
+STAGE0_OBJS = $(call bootstrap_objs,skc) \
+	$(call bootstrap_objs,skargo) \
+	$(call bootstrap_objs,skfmt)
 
 # Precompile the bootstrap LLVM IR modules into object files without requiring
 # prelude sources, so Docker builds can cache this ~2 min LLVM step across
@@ -161,11 +163,11 @@ STAGE0_OBJS = build/skc_out64.o $(call bootstrap_vtable_obj,skc) \
 .PHONY: stage0-objs
 stage0-objs: $(STAGE0_OBJS)
 
-stage0/bin/skc: build/skc_out64.o $(call bootstrap_vtable_obj,skc) build/libskip_runtime64.a build/libbacktrace.a
+stage0/bin/skc: $(call bootstrap_objs,skc) build/libskip_runtime64.a build/libbacktrace.a
 	mkdir -p $(@D)
 	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 
-stage0/bin/skargo: build/skargo_out64.o $(call bootstrap_vtable_obj,skargo) stage0/lib/libstd.sklib
+stage0/bin/skargo: $(call bootstrap_objs,skargo) stage0/lib/libstd.sklib
 	mkdir -p $(@D)
 	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 ifeq ($(shell uname -s),Darwin)
@@ -174,7 +176,7 @@ ifeq ($(shell uname -s),Darwin)
 	chmod +x $(@D)/nproc
 endif
 
-stage0/bin/skfmt: build/skfmt_out64.o $(call bootstrap_vtable_obj,skfmt) stage0/lib/libstd.sklib
+stage0/bin/skfmt: $(call bootstrap_objs,skfmt) stage0/lib/libstd.sklib
 	mkdir -p $(@D)
 	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 
@@ -187,13 +189,13 @@ stage0/bin/skfmt: build/skfmt_out64.o $(call bootstrap_vtable_obj,skfmt) stage0/
 # `STAGE_DEPS=0` removes the inter-stage and `skc`->`skfmt` serialization so CI
 # can build `skc` and `skfmt`+`skargo` on separate runners in parallel.
 stage1/bin/skc: $(call stage_dep,0)
-	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage1/bin --target-dir stage1/target
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage1/bin --target-dir stage1/target
 stage1/lib/libstd.sklib: $(call stage_dep,0) stage1/bin/skc
-	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --lib --out-dir stage1/lib --target-dir stage1/target --manifest-path ../prelude/Skargo.toml
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --lib --out-dir stage1/lib --target-dir stage1/target --manifest-path ../prelude/Skargo.toml
 stage1/bin/skfmt: $(call stage_dep,0) $(if $(filter 1,$(STAGE_DEPS)),stage1/lib/libstd.sklib)
-	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage1/bin --target-dir stage1/target
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage1/bin --target-dir stage1/target
 stage1/bin/skargo: $(call stage_dep,0)
-	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target-skargo --manifest-path ../skargo/Skargo.toml
+	PATH=$$(realpath stage0/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,0) $(call skc_codegen_units,0) $(call skargo_one_shot,0) --jobs $(SKARGO_JOBS) --bins --out-dir stage1/bin --target-dir stage1/target-skargo --manifest-path ../skargo/Skargo.toml
 
 # Stage 2 and stage 3 build `skc` and `skfmt` as separate targets (serialized
 # in `stageN/target` through `stageN/lib/libstd.sklib` so they never race on
@@ -201,13 +203,13 @@ stage1/bin/skargo: $(call stage_dep,0)
 # four outputs while allowing fixpoint checks (`bin/bump_bootstrap.sh`) to
 # build only `stageN/bin/skc` without paying ~90s of serial `skfmt` build time.
 stage2/bin/skc: $(call stage_dep,1)
-	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage2/bin --target-dir stage2/target
+	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage2/bin --target-dir stage2/target
 stage2/lib/libstd.sklib: $(call stage_dep,1) stage2/bin/skc
-	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --lib --out-dir stage2/lib --target-dir stage2/target --manifest-path ../prelude/Skargo.toml
+	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --lib --out-dir stage2/lib --target-dir stage2/target --manifest-path ../prelude/Skargo.toml
 stage2/bin/skfmt: $(call stage_dep,1) stage2/lib/libstd.sklib
-	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage2/bin --target-dir stage2/target
+	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage2/bin --target-dir stage2/target
 stage2/bin/skargo: $(call stage_dep,1)
-	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bins --out-dir stage2/bin --target-dir stage2/target-skargo --manifest-path ../skargo/Skargo.toml
+	PATH=$$(realpath stage1/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,1) $(call skc_codegen_units,1) $(call skargo_one_shot,1) --jobs $(SKARGO_JOBS) --bins --out-dir stage2/bin --target-dir stage2/target-skargo --manifest-path ../skargo/Skargo.toml
 
 # skargo writes the self-hosted IR to stageN/target/host/$(SKARGO_PROFILE)/deps/skc-*.ll,
 # not to stageN/bin/skc.ll, so the old `-diff stage2/bin/skc.ll stage3/bin/skc.ll` silently
@@ -215,7 +217,7 @@ stage2/bin/skargo: $(call stage_dep,1)
 # before: a byte difference has not been shown to imply a miscompile, and
 # bin/bump_bootstrap.sh performs the same check.
 stage3/bin/skc: $(call stage_dep,2)
-	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage3/bin --target-dir stage3/target
+	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,2) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bin skc --out-dir stage3/bin --target-dir stage3/target
 	-@s2=$$(ls stage2/target/host/$(SKARGO_PROFILE)/deps/skc-*.ll 2>/dev/null | grep -v '\.vtables\.ll'); \
 	 s3=$$(ls stage3/target/host/$(SKARGO_PROFILE)/deps/skc-*.ll 2>/dev/null | grep -v '\.vtables\.ll'); \
 	 d2=$$(ls -d stage2/target/host/$(SKARGO_PROFILE)/deps/skc-*.objs 2>/dev/null); \
@@ -230,11 +232,11 @@ stage3/bin/skc: $(call stage_dep,2)
 	   echo "Fixpoint NOTE: stage2/stage3 skc IR not confirmed identical (IR globs did not match one artifact each side, or they differ); the test suite is the gate" >&2; \
 	 fi
 stage3/lib/libstd.sklib: $(call stage_dep,2) stage3/bin/skc
-	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --lib --out-dir stage3/lib --target-dir stage3/target --manifest-path ../prelude/Skargo.toml
+	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,2) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --lib --out-dir stage3/lib --target-dir stage3/target --manifest-path ../prelude/Skargo.toml
 stage3/bin/skfmt: $(call stage_dep,2) stage3/lib/libstd.sklib
-	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage3/bin --target-dir stage3/target
+	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,2) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bin skfmt --out-dir stage3/bin --target-dir stage3/target
 stage3/bin/skargo: $(call stage_dep,2)
-	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bins --out-dir stage3/bin --target-dir stage3/target-skargo --manifest-path ../skargo/Skargo.toml
+	PATH=$$(realpath stage2/bin):$(PATH) skargo build $(SKARGO_ARGS) $(call skc_split_support,2) $(call skc_codegen_units,2) $(call skargo_one_shot,2) --jobs $(SKARGO_JOBS) --bins --out-dir stage3/bin --target-dir stage3/target-skargo --manifest-path ../skargo/Skargo.toml
 
 # stageD is a "direct" build mode, where skc is built from current compiler
 # and runtime sources using the skc found in PATH, without using skargo or
@@ -273,7 +275,15 @@ PROMOTE_BINS ?= skc skargo skfmt
 
 .PHONY: promote
 promote: $(call stage_dep,$(STAGE))
-	@set -eu; pids=; for name in $(PROMOTE_BINS); do \
+	@set -eu; \
+	base_ncgus=$${BOOTSTRAP_CGUS:-8}; \
+	case "$$base_ncgus" in \
+	  ''|*[!0-9]*) echo "ERROR: BOOTSTRAP_CGUS must be a positive integer (got '$$base_ncgus')" >&2; exit 1 ;; \
+	esac; \
+	if [ "$$base_ncgus" -lt 1 ]; then echo "ERROR: BOOTSTRAP_CGUS must be a positive integer (got '$$base_ncgus')" >&2; exit 1; fi; \
+	pids=; \
+	trap 'if [ -n "$$pids" ]; then kill $$pids 2>/dev/null || true; wait $$pids 2>/dev/null || true; fi; exit 130' INT TERM HUP; \
+	for name in $(PROMOTE_BINS); do \
 	  ( \
 	    set -eu; \
 	    target_dir=target; \
@@ -287,6 +297,7 @@ promote: $(call stage_dep,$(STAGE))
 	    if [ -n "$$main" ]; then \
 	      cp "$$main" "bootstrap/$${name}_out64.ll"; \
 	      gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
+	      rm -f "bootstrap/$${name}_cgu_"*.ll.gz; \
 	      table=$${main%.ll}.vtables.ll; \
 	      if test -f "$$table"; then \
 	        cp "$$table" "bootstrap/$${name}_vtables64.ll"; \
@@ -305,17 +316,18 @@ promote: $(call stage_dep,$(STAGE))
 	        gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
 	        cp "$$objs/vtables.ll" "bootstrap/$${name}_vtables64.ll"; \
 	        gzip --best --force --no-name "bootstrap/$${name}_vtables64.ll"; \
+	        rm -f "bootstrap/$${name}_cgu_"*.ll.gz; \
 	      else \
-	        llvm-link -S "$$objs"/*.ll -o "bootstrap/$${name}_out64.ll"; \
-	        gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
-	        rm -f "bootstrap/$${name}_vtables64.ll.gz"; \
+	        ncgus="$$base_ncgus"; \
+	        if [ "$$name" != skc ] && [ "$$ncgus" -gt 4 ]; then ncgus=4; fi; \
+	        exec python3 tools/promote_cgus.py --out-dir bootstrap --parallel-bins $(words $(PROMOTE_BINS)) "$$objs" "$$name" "$$ncgus"; \
 	      fi; \
 	    fi; \
 	  ) & \
 	  pids="$$pids $$!"; \
 	done; \
 	status=0; for pid in $$pids; do wait "$$pid" || status=1; done; exit "$$status"
-	@echo "Push to bootstrap repository: cd $$(realpath ./bootstrap); git add -A; git commit -m 'Update to $(shell git describe --always)'; git push; cd -"
+	@echo "Push to bootstrap repository: cd $$(realpath ./bootstrap); git add -A -- ':!.promote-*'; git commit -m 'Update to $(shell git describe --always)'; git push; cd -"
 
 .PHONY: install
 install: stage$(STAGE)

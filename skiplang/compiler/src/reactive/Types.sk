@@ -519,3 +519,53 @@ fun methodInstance(
 }
 
 module end;
+
+base class Mutability uses Show, Orderable, Hashable {
+  children =
+  // Can be changed via this reference.
+  | Mutable()
+  // This object and everything reachable from it cannot be changed via
+  // this reference, but maybe can be changed via another reference.
+  | Readonly()
+  // This object and everything reachable from it cannot be changed by
+  // anyone ever.
+  | DeepFrozen()
+
+  fun toString(): String
+  | Mutable _ -> "mutable"
+  | Readonly _ -> "readonly"
+  | DeepFrozen _ -> "frozen"
+
+  protected fun typeOrder(): Int
+  | Mutable _ -> 1
+  | Readonly _ -> 2
+  | DeepFrozen _ -> 3
+
+  fun ==(other: Mutability): Bool {
+    this.typeOrder() == other.typeOrder()
+  }
+
+  fun compare(other: Mutability): Order {
+    compare(this.typeOrder(), other.typeOrder())
+  }
+
+  fun isSubTypeOf(other: Mutability): Bool {
+    this == other || other == Readonly()
+  }
+
+  fun join(other: Mutability): Mutability {
+    if (this == other) {
+      this
+    } else {
+      Readonly()
+    }
+  }
+
+  static fun fromFlag(isMutable: Bool): Mutability {
+    if (isMutable) {
+      Mutable()
+    } else {
+      DeepFrozen()
+    }
+  }
+}

@@ -147,6 +147,22 @@ fun throwFlattenedErrors(errors: Vector<Vector<Error>>): void {
 
 class ErrorsFile(value: List<SkipErrorException>) extends SKStore.File
 
+fun throwContextErrors(context: mutable SKStore.Context): void {
+  context.getGlobal("ERRORS") match {
+  | Some(file) ->
+    errors = ErrorsFile::type(file).value;
+    if (!errors.isEmpty()) {
+      throw CompileFailureException{
+        message => errorsToString(
+          errors.reversed().map(x -> x.errors).flatten().collect(Vector),
+          source -> FileCache.fileDir.unsafeGetArray(context, source)[0].value,
+        ),
+      }
+    }
+  | None() -> void
+  }
+}
+
 // A rendered compilation failure. The command-line handler reports it and
 // exits before synchronization commits the failed update. In batch mode the
 // unit handler records it and continues with the remaining isolated units.

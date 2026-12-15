@@ -57,7 +57,6 @@ CLI_GROUPS = (
         (
             "cli:verify",
             "cli:gc-region-scope",
-            "cli:no-gc",
         ),
     ),
 )

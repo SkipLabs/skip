@@ -54,8 +54,7 @@ skc --sysroot $SYS --debug-skstore --init /tmp/m/state.db -O0 $LIBS \
 grep -a '^FUNCTION_IR: ' /tmp/m/debug.log | sed 's/ id=[0-9]*$//' > fir.txt
 
 # .ll without skc optimizations, merge statistics printed by --debug
-skc --sysroot $SYS --one-shot --debug -O0 --no-inline --no-ipa --no-dce \
-  --no-peephole --no-control --no-regpromote $LIBS \
+skc --sysroot $SYS --one-shot --debug -O0 --no-inline --no-ipa $LIBS \
   --export-function-as Skargo.main=skip_main --emit llvm-ir -o noopt.ll ...
 
 python3 measure/instantiations.py fir.txt

@@ -123,10 +123,10 @@ fun test_incremental_build_inputs_and_cached_link(): void {
 
   // A compiler-policy change must invoke skc even with identical source bytes
   // and timestamps. Repeating that policy should remain a no-op.
-  options = Array["--skcopt=--no-peephole"];
+  options = Array["--skcopt=--no-verify"];
   policy = build(skargo, pure, false, options);
   T.expectTrue(policy.stderr.contains("--data "), policy.stderr);
-  T.expectTrue(policy.stderr.contains("--no-peephole"), policy.stderr);
+  T.expectTrue(policy.stderr.contains("--no-verify"), policy.stderr);
   run_probe(pure, "2");
   samePolicy = build(skargo, pure, false, options);
   T.expectTrue(!samePolicy.stderr.contains("--data "), samePolicy.stderr);
@@ -503,8 +503,8 @@ fun test_release_check_cache_shared_with_incremental_build(): void {
   T.expectTrue(dependencyResult.success(), dependencyResult.stderr);
   T.expectEq(dependencyResult.stdout, "5");
 }
-// `--one-shot` compiles every unit with skc's legacy one-shot backend and no
-// persistent state, does not reuse incremental artifacts, and stays fresh.
+// `--one-shot` compiles every unit without persistent compiler state, does not
+// reuse incremental artifacts, and stays fresh.
 @test
 fun test_one_shot_build_keeps_no_state(): void {
   skargo = Environ.varOpt("SKARGO_UNDER_TEST") match {

@@ -536,8 +536,8 @@ def _add_exec_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--skip-mode",
         default="default",
-        choices=["default", "one-shot", "no-gc"],
-        help="Compilation mode for .sk benchmarks (default: reactive --gc)",
+        choices=["default", "one-shot"],
+        help="Compilation mode for .sk benchmarks (default: incremental reactive)",
     )
     p.add_argument(
         "--skcopt",
