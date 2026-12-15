@@ -1,0 +1,906 @@
+/**
+ * Incremental top-level block pre-splitter and per-block parser for SKStore.
+ *
+ * Splits large `.sk` files into content-stable top-level declaration blocks
+ * keyed by `(file, blockKey)` without storing line offsets in `BlockTextFile`.
+ * Editing a single function in a large file (e.g. 500 KB) re-parses only that
+ * one block in `blockAstDir` and reuses all other blocks from SKStore.
+ *
+ * Any ambiguity (unbalanced delimiters, syntax error, duplicate top-level
+ * source-position symbol, or small files below `minBytes`) falls back cleanly
+ * to whole-file `SkipParse.parseFile` for 100% soundness by construction.
+ */
+module SkipBlockParse;
+
+const kDefaultMinSplitBytes: Int = 32768;
+
+private fun isTruthyEnvValue(v: String): Bool {
+  t = v.trim();
+  t != "" && t != "0" && t != "false" && t != "FALSE"
+}
+
+@allow_tracked_call
+untracked fun minSplitBytes(): Int {
+  Environ.varOpt("SKC_NO_BLOCK_PARSE") match {
+  | Some(v) if (isTruthyEnvValue(v)) -> return Int::max
+  | _ -> void
+  };
+  Environ.varOpt("SKC_BLOCK_PARSE_MIN_BYTES")
+    .flatMap(s -> s.toIntOption())
+    .default(kDefaultMinSplitBytes)
+}
+
+class BlockParseConfigFile(
+  minBytes: Int,
+  sklibDeps: SortedSet<String>,
+) extends SKStore.File
+
+const configDirName: SKStore.DirName = SKStore.DirName::create(
+  "/blockParseConfig/",
+);
+const configDir: SKStore.EHandle<
+  SKStore.UnitID,
+  BlockParseConfigFile,
+> = SKStore.EHandle(
+  SKStore.UnitID::keyType,
+  BlockParseConfigFile::type,
+  configDirName,
+);
+
+fun updateConfig(
+  context: mutable SKStore.Context,
+  sklibDepsOpt: ?SortedSet<String> = None(),
+): void {
+  minBytes = minSplitBytes();
+  if (context.unsafeMaybeGetEagerDir(configDirName).isNone()) {
+    cfg = BlockParseConfigFile(minBytes, sklibDepsOpt.default(SortedSet[]));
+    _ = context.mkdir(
+      SKStore.UnitID::keyType,
+      BlockParseConfigFile::type,
+      configDirName,
+      Array[(SKStore.UnitID::singleton, cfg)],
+      true,
+    )
+  } else {
+    deps = sklibDepsOpt match {
+    | Some(d) -> d
+    | None() ->
+      configDir.unsafeGetArray(context, SKStore.UnitID::singleton) match {
+      | arr if (!arr.isEmpty()) -> arr[0].sklibDeps
+      | _ -> SortedSet[]
+      }
+    };
+    cfg = BlockParseConfigFile(minBytes, deps);
+    configDir.writeArray(context, SKStore.UnitID::singleton, Array[cfg])
+  }
+}
+
+fun shouldSplitFile(
+  cfg: BlockParseConfigFile,
+  key: FileCache.InputSource,
+  text: String,
+): Bool {
+  if (text.length() < cfg.minBytes) return false;
+  key.pkg_opt match {
+  | Some(pkg) if (cfg.sklibDeps.contains(pkg)) -> false
+  | _ -> true
+  }
+}
+
+const kWholeFileBlockKey: String = "$whole";
+
+base class BlockKind uses Hashable, Orderable {
+  children =
+  | BkWholeFile()
+  | BkDecl()
+  | BkModuleStart(modName: String)
+  | BkModuleEnd()
+}
+
+class TopLevelBlock(
+  key: String,
+  startLine: Int,
+  kind: BlockKind,
+  moduleNameOpt: ?String,
+  text: String,
+)
+
+class BlockMetaEntry(key: String, startLine: Int) uses Hashable, Orderable
+
+class BlockMetaFile(entries: Array<BlockMetaEntry>) extends SKStore.File
+
+class BlockSourceKey(
+  file: FileCache.InputSource,
+  blockKey: String,
+) extends SKStore.Key {
+  fun toString(): String {
+    `${this.file.toString()}::${this.blockKey}`
+  }
+}
+
+class BlockTextFile(
+  kind: BlockKind,
+  moduleNameOpt: ?String,
+  text: String,
+) extends SKStore.File
+
+class BlockAstFile(
+  blockKey: String,
+  ok: Bool,
+  defs: Array<SkipAst.Definition>,
+  symbols: Map<SourcePositions.Symbol, Position>,
+  accessed_env_vars: SortedSet<String>,
+) extends SKStore.File
+
+private fun isIdentStart(c: Int): Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+private fun isIdentCont(c: Int): Bool {
+  isIdentStart(c) || (c >= 48 && c <= 57)
+}
+
+private fun isSpace(c: Int): Bool {
+  c == 32 || c == 9 || c == 13 || c == 10
+}
+
+private fun byteAt(bytes: readonly Bytes, i: Int): Int {
+  bytes[i].toInt()
+}
+
+private fun sliceStr(bytes: readonly Bytes, start: Int, end: Int): String {
+  String::fromUtf8(Array::fillBy(end - start, k -> bytes[start + k]))
+}
+
+private fun isDeclStarterWord(w: String): Bool {
+  w match {
+  | "fun" | "async" | "untracked" | "native" | "memoized" | "private"
+  | "protected" | "mutable" | "readonly" | "frozen" | "deferred" | "overridable"
+  | "static" | "const" | "type" | "class" | "base" | "value" | "extension"
+  | "trait" | "module" ->
+    true
+  | _ -> false
+  }
+}
+
+// Extract a stable `(kind, name)` label from the beginning of a top-level
+// declaration slice for content-stable SKStore keys.
+private fun extractBlockLabel(text: String): String {
+  bytes = text.bytes();
+  n = bytes.size();
+  i = 0;
+  // Skip leading whitespace, comments, and `@...` annotations.
+  loop {
+    while (i < n && isSpace(byteAt(bytes, i))) !i = i + 1;
+    if (i + 1 < n && byteAt(bytes, i) == 47 && byteAt(bytes, i + 1) == 47) {
+      !i = i + 2;
+      while (i < n && byteAt(bytes, i) != 10) !i = i + 1;
+      continue
+    };
+    if (i + 1 < n && byteAt(bytes, i) == 47 && byteAt(bytes, i + 1) == 42) {
+      !i = i + 2;
+      while (
+        i + 1 < n &&
+        !(byteAt(bytes, i) == 42 && byteAt(bytes, i + 1) == 47)
+      ) {
+        !i = i + 1
+      };
+      if (i + 1 < n) !i = i + 2;
+      continue
+    };
+    if (i < n && byteAt(bytes, i) == 64) {
+      // Skip `@annot(...)` or `@annot`
+      !i = i + 1;
+      while (i < n && isIdentCont(byteAt(bytes, i))) !i = i + 1;
+      if (i < n && byteAt(bytes, i) == 40) {
+        p = 1;
+        !i = i + 1;
+        while (i < n && p > 0) {
+          c = byteAt(bytes, i);
+          if (c == 40) !p = p + 1 else if (c == 41) !p = p - 1 else if (
+            c == 34
+          ) {
+            !i = i + 1;
+            while (i < n && byteAt(bytes, i) != 34) {
+              if (byteAt(bytes, i) == 92 && i + 1 < n) !i = i + 2 else {
+                !i = i + 1
+              }
+            }
+          } else if (c == 39) {
+            !i = i + 1;
+            while (i < n && byteAt(bytes, i) != 39) {
+              if (byteAt(bytes, i) == 92 && i + 1 < n) !i = i + 2 else {
+                !i = i + 1
+              }
+            }
+          };
+          !i = i + 1
+        }
+      };
+      continue
+    };
+    break void
+  };
+
+  readWord = () -> {
+    while (i < n && isSpace(byteAt(bytes, i))) !i = i + 1;
+    start = i;
+    if (i < n && isIdentStart(byteAt(bytes, i))) {
+      !i = i + 1;
+      while (i < n && isIdentCont(byteAt(bytes, i))) !i = i + 1;
+      sliceStr(bytes, start, i)
+    } else {
+      ""
+    }
+  };
+
+  kind = "";
+  loop {
+    w = readWord();
+    if (w == "") break void;
+    w match {
+    | "fun" | "class" | "trait" | "const" | "type" ->
+      !kind = w;
+      break void
+    | "module" ->
+      w2 = readWord();
+      if (w2 == "alias") {
+        nm = readWord();
+        return if (nm != "") `malias:${nm}` else "malias"
+      } else if (w2 == "end") {
+        return "modend"
+      } else {
+        return if (w2 != "") `mod:${w2}` else "mod"
+      }
+    | _ -> void
+    }
+  };
+  if (kind == "") return "decl";
+  // Skip optional `.` before global name or `mutable` etc.
+  while (i < n && isSpace(byteAt(bytes, i))) !i = i + 1;
+  if (i < n && byteAt(bytes, i) == 46) !i = i + 1;
+  nm = readWord();
+  if (nm == "") kind else `${kind}:${nm}`
+}
+
+// Returns true if `bytes[start..endOfLine]` contains only horizontal spaces/CR
+// and an optional `// ...` line comment. Rejects trailing declarations (e.g.
+// `module end; fun foo(): void {}`) and `/* ...` block comments.
+private fun restOfLineIsEmptyOrLineComment(
+  bytes: readonly Bytes,
+  start: Int,
+): Bool {
+  n = bytes.size();
+  p = start;
+  while (p < n) {
+    ch = byteAt(bytes, p);
+    if (ch == 10) return true;
+    if (ch == 32 || ch == 9 || ch == 13) {
+      !p = p + 1;
+      continue
+    };
+    if (ch == 47 && p + 1 < n && byteAt(bytes, p + 1) == 47) {
+      return true
+    };
+    return false
+  };
+  true
+}
+
+// Returns true if the last non-comment token of `text` cannot end a top-level
+// declaration (e.g. `type T =\n  mutable Map<...>;` or `class C extends\n ...`).
+private fun endsWithContinuation(text: String): Bool {
+  bytes = text.bytes();
+  n = bytes.size();
+  lastWord = "";
+  lastChar = 0;
+  prevChar = 0;
+  i = 0;
+  while (i < n) {
+    c = byteAt(bytes, i);
+    if (isSpace(c)) {
+      !i = i + 1;
+      continue
+    };
+    if (c == 47 && i + 1 < n && byteAt(bytes, i + 1) == 47) {
+      !i = i + 2;
+      while (i < n && byteAt(bytes, i) != 10) !i = i + 1;
+      continue
+    };
+    if (c == 47 && i + 1 < n && byteAt(bytes, i + 1) == 42) {
+      !i = i + 2;
+      while (
+        i + 1 < n &&
+        !(byteAt(bytes, i) == 42 && byteAt(bytes, i + 1) == 47)
+      ) {
+        !i = i + 1
+      };
+      if (i + 1 < n) !i = i + 2;
+      continue
+    };
+    if (c == 34 || c == 39 || c == 96) {
+      quote = c;
+      !i = i + 1;
+      while (i < n && byteAt(bytes, i) != quote) {
+        if (byteAt(bytes, i) == 92 && i + 1 < n) !i = i + 2 else !i = i + 1
+      };
+      if (i < n) !i = i + 1;
+      !lastWord = "";
+      !prevChar = 0;
+      !lastChar = quote;
+      continue
+    };
+    if (isIdentStart(c)) {
+      start = i;
+      !i = i + 1;
+      while (i < n && isIdentCont(byteAt(bytes, i))) !i = i + 1;
+      !lastWord = sliceStr(bytes, start, i);
+      !prevChar = 0;
+      !lastChar = 0;
+      continue
+    };
+    !lastWord = "";
+    !prevChar = lastChar;
+    !lastChar = c;
+    !i = i + 1
+  };
+  if (lastWord != "") {
+    return lastWord match {
+    | "extends" | "uses" | "children" | "if" | "else" | "match" | "where" | "as"
+    | "is" ->
+      true
+    | _ -> false
+    }
+  };
+  // Single-char continuation operators: `=`, `:`, `,`, `(`, `[`, `.`, `|`, `&`, `?`
+  // or two-char arrows `->`, `~>`, `=>`.
+  lastChar match {
+  | 61
+  | 58
+  | 44
+  | 40
+  | 91
+  | 46
+  | 124
+  | 38
+  | 63 ->
+    true
+  | 62 -> prevChar == 45 || prevChar == 126 || prevChar == 61
+  | _ -> false
+  }
+}
+
+// Split a `.sk` file into top-level declaration blocks at line boundaries.
+// Returns `None()` to fall back to whole-file parsing on small files,
+// unbalanced delimiters, or unsupported top-level constructs.
+fun splitTopLevelBlocks(
+  source: String,
+  minBytes: Int = kDefaultMinSplitBytes,
+): ?Array<TopLevelBlock> {
+  bytes = source.bytes();
+  n = bytes.size();
+  if (n < minBytes) return None();
+
+  // Record byte offset of the start of each line (0-indexed) and track
+  // candidate cut points (at depth 0, right after a completed declaration).
+  // A cut point is `(cutByteOffset, cutLine)` where `cutByteOffset` is the
+  // start of a line (col == 0) so every block starts at column 0.
+  rawBlocks = mutable Vector<(Int, Int, Int, BlockKind, ?String)>[];
+  // Stack for template strings: each entry is the `braceDepth` at which `${`
+  // was entered, so when `}` returns to that depth we resume scanning `` `...` ``.
+  tplBraceStack = mutable Vector<Int>[];
+
+  braceDepth = 0;
+  parenDepth = 0;
+  bracketDepth = 0;
+  inTpl = false;
+
+  curBlockStart = 0;
+  curBlockStartLine = 0;
+  curBlockHasCode = false;
+  pendingCutAfterDecl = false;
+
+  line = 0;
+  lineStart = 0;
+  atLineStart = true;
+
+  activeModule: ?String = None();
+  seenModules = mutable UnorderedSet<String>[];
+
+  flushBlock = (endOff: Int, kind: BlockKind, modOpt: ?String) -> {
+    if (endOff > curBlockStart && curBlockHasCode) {
+      rawBlocks.push((curBlockStart, endOff, curBlockStartLine, kind, modOpt))
+    };
+    !curBlockStart = endOff;
+    !curBlockStartLine = line;
+    !curBlockHasCode = false;
+    !pendingCutAfterDecl = false
+  };
+
+  i = 0;
+  while (i < n) {
+    c = byteAt(bytes, i);
+
+    if (inTpl) {
+      if (c == 92 && i + 1 < n) {
+        if (byteAt(bytes, i + 1) == 10) {
+          !line = line + 1;
+          !lineStart = i + 2
+        };
+        !i = i + 2;
+        continue
+      };
+      if (c == 96) {
+        !inTpl = false;
+        !i = i + 1;
+        continue
+      };
+      if (c == 36 && i + 1 < n && byteAt(bytes, i + 1) == 123) {
+        tplBraceStack.push(braceDepth);
+        !braceDepth = braceDepth + 1;
+        !inTpl = false;
+        !i = i + 2;
+        continue
+      };
+      if (c == 10) {
+        !line = line + 1;
+        !lineStart = i + 1
+      };
+      !i = i + 1;
+      continue
+    };
+
+    // Whitespace
+    if (c == 10) {
+      !line = line + 1;
+      !lineStart = i + 1;
+      !atLineStart = true;
+      if (
+        pendingCutAfterDecl &&
+        braceDepth == 0 &&
+        parenDepth == 0 &&
+        bracketDepth == 0
+      ) {
+        flushBlock(i + 1, BkDecl(), activeModule)
+      };
+      !i = i + 1;
+      continue
+    };
+    if (c == 32 || c == 9 || c == 13) {
+      !i = i + 1;
+      continue
+    };
+
+    // Line comment `// ...`
+    if (c == 47 && i + 1 < n && byteAt(bytes, i + 1) == 47) {
+      !i = i + 2;
+      while (i < n && byteAt(bytes, i) != 10) !i = i + 1;
+      continue
+    };
+
+    // Block comment `/* ... */`
+    if (c == 47 && i + 1 < n && byteAt(bytes, i + 1) == 42) {
+      !i = i + 2;
+      closed = false;
+      while (i + 1 < n) {
+        if (byteAt(bytes, i) == 42 && byteAt(bytes, i + 1) == 47) {
+          !i = i + 2;
+          !closed = true;
+          break void
+        };
+        if (byteAt(bytes, i) == 10) {
+          !line = line + 1;
+          !lineStart = i + 1
+        };
+        !i = i + 1
+      };
+      if (!closed) return None();
+      continue
+    };
+
+    // String literal `"..."`
+    if (c == 34) {
+      !curBlockHasCode = true;
+      !atLineStart = false;
+      !i = i + 1;
+      closed = false;
+      while (i < n) {
+        sc = byteAt(bytes, i);
+        if (sc == 92 && i + 1 < n) {
+          if (byteAt(bytes, i + 1) == 10) {
+            !line = line + 1;
+            !lineStart = i + 2
+          };
+          !i = i + 2;
+          continue
+        };
+        if (sc == 34) {
+          !i = i + 1;
+          !closed = true;
+          break void
+        };
+        if (sc == 10) {
+          !line = line + 1;
+          !lineStart = i + 1
+        };
+        !i = i + 1
+      };
+      if (!closed) return None();
+      continue
+    };
+
+    // Char literal `'...'`
+    if (c == 39) {
+      !curBlockHasCode = true;
+      !atLineStart = false;
+      !i = i + 1;
+      closed = false;
+      while (i < n) {
+        sc = byteAt(bytes, i);
+        if (sc == 92 && i + 1 < n) {
+          !i = i + 2;
+          continue
+        };
+        if (sc == 39) {
+          !i = i + 1;
+          !closed = true;
+          break void
+        };
+        if (sc == 10) return None();
+        !i = i + 1
+      };
+      if (!closed) return None();
+      continue
+    };
+
+    // Template string `` `...` ``
+    if (c == 96) {
+      !curBlockHasCode = true;
+      !atLineStart = false;
+      !inTpl = true;
+      !i = i + 1;
+      continue
+    };
+
+    // At depth 0, check if a new top-level declaration is starting on a fresh
+    // line (handles body-less `class Foo(...)` followed by another declaration).
+    if (
+      atLineStart &&
+      braceDepth == 0 &&
+      parenDepth == 0 &&
+      bracketDepth == 0 &&
+      curBlockHasCode
+    ) {
+      isStarter = if (c == 64) {
+        true
+      } else if (isIdentStart(c)) {
+        wEnd = i + 1;
+        while (wEnd < n && isIdentCont(byteAt(bytes, wEnd))) !wEnd = wEnd + 1;
+        word = sliceStr(bytes, i, wEnd);
+        isDeclStarterWord(word)
+      } else {
+        false
+      };
+      if (isStarter) {
+        // Check that `curBlockStart..lineStart` isn't purely annotations/modifiers
+        // for THIS declaration (a body-less class always has a name + `(` or
+        // `extends`/`uses` before the next starter). If the previous block only
+        // had `@...` or modifiers, do NOT cut.
+        prevText = sliceStr(bytes, curBlockStart, lineStart);
+        prevLbl = extractBlockLabel(prevText);
+        if (prevLbl != "decl" && !endsWithContinuation(prevText)) {
+          flushBlock(lineStart, BkDecl(), activeModule)
+        }
+      }
+    };
+
+    // Detect `module <Name>;` and `module end;` at depth 0
+    if (
+      atLineStart &&
+      braceDepth == 0 &&
+      parenDepth == 0 &&
+      bracketDepth == 0 &&
+      isIdentStart(c)
+    ) {
+      wEnd = i + 1;
+      while (wEnd < n && isIdentCont(byteAt(bytes, wEnd))) !wEnd = wEnd + 1;
+      if (sliceStr(bytes, i, wEnd) == "module") {
+        j = wEnd;
+        while (j < n && (byteAt(bytes, j) == 32 || byteAt(bytes, j) == 9)) {
+          !j = j + 1
+        };
+        if (j < n && isIdentStart(byteAt(bytes, j))) {
+          jEnd = j + 1;
+          while (jEnd < n && isIdentCont(byteAt(bytes, jEnd))) {
+            !jEnd = jEnd + 1
+          };
+          w2 = sliceStr(bytes, j, jEnd);
+          k = jEnd;
+          while (k < n && (byteAt(bytes, k) == 32 || byteAt(bytes, k) == 9)) {
+            !k = k + 1
+          };
+          if (w2 == "end" && k < n && byteAt(bytes, k) == 59) {
+            // `module end;`
+            if (
+              activeModule.isNone() ||
+              !restOfLineIsEmptyOrLineComment(bytes, k + 1)
+            ) {
+              return None()
+            };
+            if (curBlockHasCode) {
+              flushBlock(lineStart, BkDecl(), activeModule)
+            };
+            // Advance past `;` to end of line
+            !i = k + 1;
+            while (i < n && byteAt(bytes, i) != 10) !i = i + 1;
+            endOff = if (i < n) i + 1 else i;
+            if (i < n) {
+              !line = line + 1;
+              !lineStart = i + 1;
+              !atLineStart = true;
+              !i = i + 1
+            };
+            !curBlockHasCode = true;
+            flushBlock(endOff, BkModuleEnd(), activeModule);
+            !activeModule = None();
+            continue
+          } else if (w2 != "alias" && k < n && byteAt(bytes, k) == 59) {
+            // `module Foo;`
+            if (
+              activeModule.isSome() ||
+              seenModules.contains(w2) ||
+              !restOfLineIsEmptyOrLineComment(bytes, k + 1)
+            ) {
+              // Nested, duplicate, or trailing-code module line -> whole-file fallback.
+              return None()
+            };
+            seenModules.insert(w2);
+            if (curBlockHasCode) {
+              flushBlock(lineStart, BkDecl(), activeModule)
+            };
+            !i = k + 1;
+            while (i < n && byteAt(bytes, i) != 10) !i = i + 1;
+            endOff = if (i < n) i + 1 else i;
+            if (i < n) {
+              !line = line + 1;
+              !lineStart = i + 1;
+              !atLineStart = true;
+              !i = i + 1
+            };
+            !curBlockHasCode = true;
+            flushBlock(endOff, BkModuleStart(w2), Some(w2));
+            !activeModule = Some(w2);
+            continue
+          }
+        }
+      }
+    };
+
+    !curBlockHasCode = true;
+    !atLineStart = false;
+
+    // Track delimiters
+    if (c == 123) {
+      !braceDepth = braceDepth + 1
+    } else if (c == 125) {
+      if (braceDepth == 0) return None();
+      !braceDepth = braceDepth - 1;
+      if (
+        !tplBraceStack.isEmpty() &&
+        tplBraceStack[tplBraceStack.size() - 1] == braceDepth
+      ) {
+        _ = tplBraceStack.pop();
+        !inTpl = true
+      } else if (braceDepth == 0 && parenDepth == 0 && bracketDepth == 0) {
+        !pendingCutAfterDecl = true
+      }
+    } else if (c == 40) {
+      !parenDepth = parenDepth + 1
+    } else if (c == 41) {
+      if (parenDepth == 0) return None();
+      !parenDepth = parenDepth - 1
+    } else if (c == 91) {
+      !bracketDepth = bracketDepth + 1
+    } else if (c == 93) {
+      if (bracketDepth == 0) return None();
+      !bracketDepth = bracketDepth - 1
+    } else if (
+      c == 59 &&
+      braceDepth == 0 &&
+      parenDepth == 0 &&
+      bracketDepth == 0
+    ) {
+      !pendingCutAfterDecl = true
+    };
+    !i = i + 1
+  };
+
+  if (
+    braceDepth != 0 ||
+    parenDepth != 0 ||
+    bracketDepth != 0 ||
+    inTpl ||
+    !tplBraceStack.isEmpty() ||
+    activeModule.isSome()
+  ) {
+    return None()
+  };
+  if (curBlockHasCode && curBlockStart < n) {
+    rawBlocks.push(
+      (curBlockStart, n, curBlockStartLine, BkDecl(), activeModule),
+    )
+  };
+  if (rawBlocks.size() < 2) return None();
+
+  // Assign stable keys per `(label, occurrenceIndex)`.
+  labelCounts = mutable UnorderedMap<String, Int>[];
+  result = Vector<TopLevelBlock>::mcreate(rawBlocks.size());
+  for ((bStart, bEnd, bLine, bKind, bMod) in rawBlocks) {
+    text = sliceStr(bytes, bStart, bEnd);
+    lbl = bKind match {
+    | BkWholeFile() -> kWholeFileBlockKey
+    | BkModuleStart(m) -> `mod:${m}`
+    | BkModuleEnd() -> "modend"
+    | BkDecl() -> extractBlockLabel(text)
+    };
+    cnt = labelCounts.maybeGet(lbl).default(0);
+    labelCounts.set(lbl, cnt + 1);
+    result.push(TopLevelBlock(`${lbl}#${cnt}`, bLine, bKind, bMod, text))
+  };
+  Some(result.toArray())
+}
+
+// Parse a single top-level block (or whole file when `BkWholeFile()`) into its
+// AST definitions, relative `SourcePositions` symbol map (origin at line 0 of
+// the block), and accessed `#env` variables. Returns `ok => false` on any parse
+// or CST-to-AST conversion error so `parsed_program` falls back cleanly to
+// `SkipParse.parseFile` inside `SkipError.catchErrors`.
+fun parseBlock(
+  file: FileCache.InputSource,
+  bt: BlockTextFile,
+  blockKey: String = "",
+): BlockAstFile {
+  try {
+    parseBlockInner(file, bt, blockKey)
+  } catch {
+  | SkipError.SkipErrorException _ ->
+    BlockAstFile(blockKey, false, Array[], Map[], SortedSet[])
+  | exn -> throw exn
+  }
+}
+
+private fun parseBlockInner(
+  file: FileCache.InputSource,
+  bt: BlockTextFile,
+  blockKey: String,
+): BlockAstFile {
+  bt.kind match {
+  | BkWholeFile() ->
+    (fileResult, accessed) = SkipParser.parseSource(bt.text, true);
+    if (!fileResult.errors.isEmpty()) {
+      return BlockAstFile(blockKey, false, Array[], Map[], SortedSet[])
+    };
+    positions = SourcePositions.Index::create(fileResult.tree);
+    defs = ConvertTree.Converter{file, positions}.convertTree(fileResult.tree);
+    BlockAstFile(blockKey, true, defs, positions.symbols, accessed)
+  | BkModuleStart(_modName) ->
+    (fileResult, accessed) = SkipParser.parseSource(
+      `${bt.text}\nmodule end;\n`,
+      true,
+    );
+    if (!fileResult.errors.isEmpty()) {
+      return BlockAstFile(blockKey, false, Array[], Map[], SortedSet[])
+    };
+    positions = SourcePositions.Index::create(fileResult.tree);
+    defs = ConvertTree.Converter{file, positions}.convertTree(fileResult.tree);
+    // Keep only the leading `DModule` (drop the synthetic `DModuleEnd`).
+    keptDefs = defs.filter(d -> !(d is SkipAst.DModuleEnd _));
+    // Keep only the `start` symbol of `ModuleTree` (drop synthetic `end`).
+    keptSyms = mutable Map<SourcePositions.Symbol, Position>[];
+    for (sym => pos in positions.symbols) {
+      if (!(sym.size() >= 1 && sym[sym.size() - 1] == "end")) {
+        keptSyms.set(sym, pos)
+      }
+    };
+    BlockAstFile(blockKey, true, keptDefs, keptSyms.chill(), accessed)
+  | BkModuleEnd() ->
+    modName = bt.moduleNameOpt match {
+    | Some(m) -> m
+    | None() ->
+      return BlockAstFile(blockKey, false, Array[], Map[], SortedSet[])
+    };
+    (fileResult, accessed) = SkipParser.parseSource(
+      `module ${modName};\n${bt.text}`,
+      true,
+    );
+    if (!fileResult.errors.isEmpty()) {
+      return BlockAstFile(blockKey, false, Array[], Map[], SortedSet[])
+    };
+    positions = SourcePositions.Index::create(fileResult.tree);
+    defs = ConvertTree.Converter{file, positions}.convertTree(fileResult.tree);
+    // Keep only the `end` module symbol, shifted by -1 line (for the synthetic
+    // `module ${modName};\n` header), and re-anchor `DModuleEnd`'s FileRange
+    // directly onto that `end` symbol instead of the synthetic `start` symbol.
+    endSymOpt: ?SourcePositions.Symbol = None();
+    endOriginOpt: ?Position = None();
+    keptSyms = mutable Map<SourcePositions.Symbol, Position>[];
+    for (sym => pos in positions.symbols) {
+      if (sym.size() >= 1 && sym[sym.size() - 1] == "end") {
+        !endSymOpt = Some(sym);
+        !endOriginOpt = Some(pos);
+        keptSyms.set(sym, Position.create(pos.line() - 1, pos.column()))
+      }
+    };
+    (endSym, endOrigin) = (endSymOpt, endOriginOpt) match {
+    | (Some(s), Some(o)) -> (s, o)
+    | _ -> return BlockAstFile(blockKey, false, Array[], Map[], SortedSet[])
+    };
+    reanchorPoint = (pt: SourcePositions.Point) -> {
+      absPos = pt.resolve(positions.symbols);
+      lineDelta = absPos.line() - endOrigin.line();
+      col = absPos.column() - if (lineDelta == 0) endOrigin.column() else 0;
+      SourcePositions.Point{symbol => endSym, line => lineDelta, column => col}
+    };
+    keptDefs = defs
+      .filter(d -> d is SkipAst.DModuleEnd _)
+      .map(d ->
+        d match {
+        | SkipAst.DModuleEnd(fr) ->
+          SkipAst.DModuleEnd(
+            FileRange{
+              file => fr.file,
+              range => SourcePositions.Range{
+                start => reanchorPoint(fr.range.start),
+                end => reanchorPoint(fr.range.end),
+              },
+            },
+          )
+        | other -> other
+        }
+      );
+    BlockAstFile(blockKey, true, keptDefs, keptSyms.chill(), accessed)
+  | BkDecl() ->
+    bt.moduleNameOpt match {
+    | None() ->
+      (fileResult, accessed) = SkipParser.parseSource(bt.text, true);
+      if (!fileResult.errors.isEmpty()) {
+        return BlockAstFile(blockKey, false, Array[], Map[], SortedSet[])
+      };
+      positions = SourcePositions.Index::create(fileResult.tree);
+      defs = ConvertTree.Converter{file, positions}.convertTree(
+        fileResult.tree,
+      );
+      BlockAstFile(blockKey, true, defs, positions.symbols, accessed)
+    | Some(modName) ->
+      (fileResult, accessed) = SkipParser.parseSource(
+        `module ${modName};\n${bt.text}\nmodule end;\n`,
+        true,
+      );
+      if (!fileResult.errors.isEmpty()) {
+        return BlockAstFile(blockKey, false, Array[], Map[], SortedSet[])
+      };
+      positions = SourcePositions.Index::create(fileResult.tree);
+      defs = ConvertTree.Converter{file, positions}.convertTree(
+        fileResult.tree,
+      );
+      keptDefs = defs.filter(d ->
+        !(d is SkipAst.DModule _) && !(d is SkipAst.DModuleEnd _)
+      );
+      // Shift every symbol position by -1 line (for synthetic `module ...;\n`)
+      // and drop the synthetic `ModuleTree` start/end markers.
+      keptSyms = mutable Map<SourcePositions.Symbol, Position>[];
+      for (sym => pos in positions.symbols) {
+        isSyntheticModMarker =
+          sym.size() == 4 &&
+          sym[0] == "Module" &&
+          sym[1] == modName;
+        if (!isSyntheticModMarker) {
+          keptSyms.set(sym, Position.create(pos.line() - 1, pos.column()))
+        }
+      };
+      BlockAstFile(blockKey, true, keptDefs, keptSyms.chill(), accessed)
+    }
+  }
+}
+
+module end;
