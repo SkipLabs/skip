@@ -79,8 +79,14 @@ steps:
       _fetch "+refs/heads/main:refs/remotes/origin/main"
       buildkite-agent meta-data set buildkite:git:commit "$resolved_commit"
 
-      .buildkite/generate_pipeline.sh > /tmp/buildkite-pipeline.yml
       unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 hdr
+      if [ "${_PIPELINE_RUNTYPE:-}" = "benchmarks" ]; then
+        python3 .buildkite/generate_benchmarks.py > /tmp/buildkite-pipeline.yml
+        python3 bin/ci_bk_annotate.py setup --pipeline /tmp/buildkite-pipeline.yml || true
+        buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml
+        exit 0
+      fi
+      .buildkite/generate_pipeline.sh > /tmp/buildkite-pipeline.yml
       python3 bin/ci_bk_annotate.py setup --pipeline /tmp/buildkite-pipeline.yml || true
       if grep -qE '^[[:space:]]*- ' /tmp/buildkite-pipeline.yml; then
         buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml
