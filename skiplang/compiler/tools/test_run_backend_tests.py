@@ -86,6 +86,18 @@ class ShardTests(unittest.TestCase):
             with self.assertRaises(argparse.ArgumentTypeError, msg=bad):
                 runner.parse_shard(bad)
 
+    def test_order_units_lpt_starts_heavy_single_unit_first(self):
+        expected = {"test_multi": 500.0, "test_single": 165.0, "test_fast": 5.0}
+        module_units = {
+            "test_multi": [("test_multi", f"u{i}") for i in range(12)],
+            "test_single": [("test_single", "u0")],
+            "test_fast": [("test_fast", "u0")],
+        }
+        ordered = runner.order_units_lpt(module_units, expected)
+        self.assertEqual(ordered[0], ("test_single", "u0"))
+        self.assertEqual(ordered[1][0], "test_multi")
+        self.assertEqual(ordered[-1], ("test_fast", "u0"))
+
 
 class DiscoveryTests(unittest.TestCase):
     def _discover_temp_module(self, name, source, split_methods=True):
