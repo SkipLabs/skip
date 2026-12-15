@@ -283,6 +283,13 @@ void SKIP_posix_spawn_file_actions_addclose(void* file_actionsp, int64_t fd) {
   }
 }
 
+int64_t SKIP_posix_spawn_file_actions_addchdir(void* file_actionsp,
+                                               char* skpath) {
+  sk_string_check_c_safe(skpath);
+  return (int64_t)posix_spawn_file_actions_addchdir_np(
+      (posix_spawn_file_actions_t*)file_actionsp, skpath);
+}
+
 void SKIP_posix_spawn_file_actions_destroy(void* file_actionsp) {
   int rv = (int)posix_spawn_file_actions_destroy(
       (posix_spawn_file_actions_t*)file_actionsp);

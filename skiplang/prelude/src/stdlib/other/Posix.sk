@@ -387,28 +387,62 @@ mutable class Popen(
     };
     new_env = env.items().map(e -> `${e.i0}=${e.i1}`).collect(Array);
 
-    // NOTE: Since `posix_spawn()` does not provide a way for changing the
-    // working directory of the child process, we rely on GNU env.
-    cwd match {
-    | Some(path) -> !args = Array["env", "-C", path].concat(args)
-    | None() -> void
+    closeChildEnds = () -> {
+      stdin_pipe.each(pipe -> close(pipe.output));
+      stdout_pipe.each(pipe -> close(pipe.input));
+      stderr_pipe.each(pipe -> close(pipe.input))
+    };
+    closeParentEnds = () -> {
+      stdin_pipe.each(pipe -> close(pipe.input));
+      stdout_pipe.each(pipe -> close(pipe.output));
+      stderr_pipe.each(pipe -> close(pipe.output))
     };
 
-    p = spawnp(args, new_env, file_actions);
+    chdirErr = try {
+      cwd match {
+      | Some(path) -> file_actions.chdir(path)
+      | None() -> 0
+      }
+    } catch {
+    | exn ->
+      file_actions.destroy();
+      closeChildEnds();
+      closeParentEnds();
+      throw exn
+    };
+    if (chdirErr != 0) {
+      file_actions.destroy();
+      closeChildEnds();
+      closeParentEnds();
+      return Failure(IO.Error(chdirErr))
+    };
+
+    p = try {
+      spawnp(args, new_env, file_actions)
+    } catch {
+    | exn ->
+      file_actions.destroy();
+      closeChildEnds();
+      closeParentEnds();
+      throw exn
+    };
     file_actions.destroy();
+    closeChildEnds();
 
-    stdin_pipe.each(pipe -> close(pipe.output));
-    stdout_pipe.each(pipe -> close(pipe.input));
-    stderr_pipe.each(pipe -> close(pipe.input));
-
-    p.map(p ->
-      mutable Popen(
-        p,
-        stdin_pipe.map(pipe -> mutable IO.File(pipe.input)),
-        stdout_pipe.map(pipe -> mutable IO.File(pipe.output)),
-        stderr_pipe.map(pipe -> mutable IO.File(pipe.output)),
+    p match {
+    | Success(proc) ->
+      Success(
+        mutable Popen(
+          proc,
+          stdin_pipe.map(pipe -> mutable IO.File(pipe.input)),
+          stdout_pipe.map(pipe -> mutable IO.File(pipe.output)),
+          stderr_pipe.map(pipe -> mutable IO.File(pipe.output)),
+        ),
       )
-    )
+    | Failure(err) ->
+      closeParentEnds();
+      Failure(err)
+    }
   }
 
   mutable fun kill(sig: Signal = SIGKILL()): void {
@@ -490,6 +524,10 @@ mutable native class SpawnFileActions {
   @cpp_extern("SKIP_posix_spawn_file_actions_addclose")
   @no_alloc
   mutable native fun close(fd: Int): void;
+
+  @cpp_extern("SKIP_posix_spawn_file_actions_addchdir")
+  @no_alloc
+  mutable native fun chdir(path: String): Int;
 }
 
 @allow_tracked_call
