@@ -451,7 +451,7 @@ schedule_all_core() {
 }
 
 if ! changed .buildkite/pipeline.yml .buildkite/generate_pipeline.sh \
-     .buildkite/generate_pipeline.py; then
+     .buildkite/generate_pipeline.py bin/ci_bk_annotate.py; then
   schedule_all_core
 fi
 
