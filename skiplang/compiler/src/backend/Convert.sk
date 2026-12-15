@@ -1033,13 +1033,40 @@ private class PromotableSingleFieldFile(
   parents: Array<String>,
 ) extends SKStore.File
 
+private fun isOptionPayload(name: String, numTargs: Int): Bool {
+  ((name == "Option" || name == "Some" || name == "None") && numTargs == 1) ||
+    ((name == "FastOption.SentinelOption" || name == "FastOption.FlagOption") &&
+      numTargs == 2)
+}
+
+// Keep unwrapOptionGType (GType) and unwrapSingleFieldTarget (I.Type) in sync
+// so KValue and KClass hops unwrap the same Option wrappers.
+private fun unwrapOptionGType(typ: GType): ?LazyGClass {
+  cur = typ;
+  loop {
+    cur match {
+    | GTapply(gid, _, targs) ->
+      if (isOptionPayload(gid.nameStr(), targs.size())) {
+        !cur = targs[0]
+      } else {
+        return Some(gid)
+      }
+    | _ -> return None()
+    }
+  }
+}
+
 private fun unwrapSingleFieldTarget(ty: I.Type): ?String {
   cur = ty;
   loop {
     cur.ty match {
-    | I.Tapply(name, _)
-    | I.TsetElt(_, name, _) ->
-      return Some(name.id)
+    | I.Tapply(name, targs)
+    | I.TsetElt(_, name, targs) ->
+      if (isOptionPayload(name.id, targs.size())) {
+        !cur = targs[0]
+      } else {
+        return Some(name.id)
+      }
     | I.Tmutable(inner)
     | I.Treadonly(inner)
     | I.Tnamed(_, inner)
@@ -1426,15 +1453,15 @@ class Converter private (
       (gclass.fields.isEmpty() ||
         (gclass.fields.size() == 1 &&
           !gclass.fields[0].isAssignable &&
-          (gclass.fields[0].typ match {
-          | GTapply(subgid, _, _) ->
+          (unwrapOptionGType(gclass.fields[0].typ) match {
+          | Some(subgid) ->
             this.scalarizesToNoMoreThanOneScalar(
               context,
               subgid,
               gclass.pos,
               gclass.name.id,
             )
-          | _ -> false
+          | None() -> false
           })))
     ) {
       !gclass = gclass with {kind => KValue()};
@@ -2897,6 +2924,10 @@ class Converter private (
   // So for any reference type this is true, since it's just one pointer.
   // For a value class with two Int fields this would be false, for a value
   // class containing a value class containing one Int it's true, etc.
+  // Option wrappers are unwrapped to their payload type so recursive
+  // single-field Option chains are detected (which also means a non-recursive
+  // single-field class wrapping `?Pair` for a multi-field value class `Pair`
+  // is not promoted, while `?Int` still is).
   private fun scalarizesToNoMoreThanOneScalar(
     context: mutable SKStore.Context,
     gid: LazyGClass,
@@ -2918,7 +2949,7 @@ class Converter private (
               "@cpp_export",
               cls.name.pos,
             ).isSome();
-            if (cls.native_.isSome() || isCppExport) {
+            if (cls.native_.isSome() || isCppExport || !cls.tparams.isEmpty()) {
               PromotableSingleFieldFile(None(), Array[])
             } else {
               cls.params match {
@@ -2965,9 +2996,9 @@ class Converter private (
         } else if (gclass.fields.size() > 1) {
           return false
         } else {
-          gclass.fields[0].typ match {
-          | GTapply(subgid, _, _) -> !gid = subgid
-          | _ -> return false
+          unwrapOptionGType(gclass.fields[0].typ) match {
+          | Some(subgid) -> !gid = subgid
+          | None() -> return false
           }
         }
       | KTrait() -> return false
