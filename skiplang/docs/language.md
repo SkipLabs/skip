@@ -412,7 +412,7 @@ Mark a method or top-level function `macro fun` (must have an expression body â€
 | `#forEachFunction (@ann, #fn [, #fnName]) body` | Inside `macro` fun/method | Unrolls `body` for every top-level function annotated `@ann` (`#fn(...)`, optional `String` `#fnName`). |
 | `#forEachConcreteChild (Base, #Child [, #childName]) body` | Inside `macro` fun/method | Unrolls `body` in sorted name order for every non-generic concrete (`class`) subclass of `Base` (`#Child` is a class type macro like `#ThisClass`, optional `String` `#childName`). Unrolls to `void` when `Base` has no non-generic concrete children. |
 | `#env ("VAR")` | Anywhere | Compile-time `String` from build environment variable (compile error if unset). `skc` always provides `SKC_VERSION` matching `skc --version`. |
-| `#log (loggerFn, msg)` | Anywhere | Desugars to `loggerFn(msg, Logger.Metadata::create(..., filename, line))`. |
+| `#log (loggerFn, msg)` | Anywhere | Desugars in `SkipExpand` to `loggerFn(msg, Logger.Metadata::create(moduleName, filename, line))`, where `moduleName` is the enclosing module name (`""` at root), `filename` is the source path, and `line` is the 1-based line number resolved via `SourcePositions.anchors`. |
 
 ```skip
 trait FieldNames {

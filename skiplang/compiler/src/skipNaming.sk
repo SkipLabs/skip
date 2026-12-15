@@ -4638,6 +4638,7 @@ fun expr_(
   | A.MacroVar(n) -> expandExpressionMacro(env, n)
   | A.Seq _ -> invariant_violation("assert false")
   | A.EnvMacro(n) -> expandEnvMacro(context, n)
+  | A.LogMacro _ -> invariant_violation("ICE #log covered in Expand phase")
   | A.If(e1, e2, e3) ->
     N.If(
       expr(context, acc, env, e1),

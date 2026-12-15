@@ -783,8 +783,7 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
         params,
         body,
       )
-    | ParseTree.LogMacroTree{range, params} ->
-      this.convertLogMacro(this.convertRange(range), range.start.line(), params)
+    | ParseTree.LogMacroTree{params} -> this.convertLogMacro(params)
     | ParseTree.EnvMacroTree{range, varName} ->
       this.convertEnvMacro(this.convertRange(range), varName)
     | _ ->
@@ -934,52 +933,11 @@ class Converter{file: FileCache.InputSource, positions: SourcePositions.Index} {
     )
   }
 
-  fun convertLogMacro(
-    range: FileRange,
-    line: Int,
-    params: ParseTree,
-  ): SkipAst.Expr_ {
+  fun convertLogMacro(params: ParseTree): SkipAst.Expr_ {
     args = (params as ParseTree.PositionalArgumentsTree _).arguments.getList();
-    metadata = (
-      range,
-      SkipAst.Call(
-        (
-          range,
-          SkipAst.StaticDot(
-            (
-              range,
-              SkipAst.Dot(
-                (range, SkipAst.Cstr((range, "Logger"), Array[])),
-                (range, "Metadata"),
-              ),
-            ),
-            (range, "create"),
-          ),
-        ),
-        Array[],
-        Positional(
-          Array[
-            (
-              0,
-              (range, SkipAst.Literal(SkipAst.StringLiteral("module(todo)"))),
-            ),
-            (
-              1,
-              (
-                range,
-                // FIXME: Use absolute path.
-                SkipAst.Literal(SkipAst.StringLiteral(range.file.toString())),
-              ),
-            ),
-            (2, (range, SkipAst.Literal(SkipAst.IntLiteral(line)))),
-          ],
-        ),
-      ),
-    );
-    SkipAst.Call(
+    SkipAst.LogMacro(
       this.convertExpression(args[0]),
-      Array[],
-      Positional(Array[(0, this.convertExpression(args[1])), (1, metadata)]),
+      this.convertExpression(args[1]),
     )
   }
 
