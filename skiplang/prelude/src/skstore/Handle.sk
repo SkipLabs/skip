@@ -720,6 +720,132 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     )
   }
 
+  fun mapToDirs(
+    context: mutable Context,
+    dirNames: Array<DirName>,
+    f: (
+      mutable Context,
+      Array<mutable Writer>,
+      K,
+      mutable NonEmptyIterator<V>,
+    ) ~> void,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+  ): Array<EHandle<Key, File>> {
+    inputKeyType = this.keyType;
+    inputType = this.type;
+    raw = (ctx, writers, key, values) ~> {
+      FileIterator::create(values) match {
+      | EmptyFileIterator _ -> void
+      | iter @ NonEmptyIterator _ ->
+        f(ctx, writers, inputKeyType(key), iter.nonEmptyMap(inputType))
+      }
+    };
+    TEagerDir::applyToDirs(
+      context,
+      this.dirName,
+      dirNames,
+      raw,
+      rangeOpt,
+      collect,
+    );
+    dirNames.map(name -> EHandle(x ~> x, x ~> x, name))
+  }
+
+  fun mapToDirs2<K1: Key, V1: File, K2: Key, V2: File>(
+    typeKey1: Key ~> K1,
+    type1: File ~> V1,
+    dirName1: DirName,
+    typeKey2: Key ~> K2,
+    type2: File ~> V2,
+    dirName2: DirName,
+    context: mutable Context,
+    f: (
+      mutable Context,
+      mutable TWriter<K1, V1>,
+      mutable TWriter<K2, V2>,
+      K,
+      mutable NonEmptyIterator<V>,
+    ) ~> void,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+  ): (EHandle<K1, V1>, EHandle<K2, V2>) {
+    inputKeyType = this.keyType;
+    inputType = this.type;
+    raw = (ctx, writers, key, values) ~> {
+      FileIterator::create(values) match {
+      | EmptyFileIterator _ -> void
+      | iter @ NonEmptyIterator _ ->
+        tw1 = TWriter<K1, V1>::mcreate(writers[0].writes);
+        tw2 = TWriter<K2, V2>::mcreate(writers[1].writes);
+        f(ctx, tw1, tw2, inputKeyType(key), iter.nonEmptyMap(inputType));
+        writers[0].!writes = tw1.writes;
+        writers[1].!writes = tw2.writes
+      }
+    };
+    TEagerDir::applyToDirs(
+      context,
+      this.dirName,
+      Array[dirName1, dirName2],
+      raw,
+      rangeOpt,
+      collect,
+    );
+    (EHandle(typeKey1, type1, dirName1), EHandle(typeKey2, type2, dirName2))
+  }
+
+  fun mapToDirs3<K1: Key, V1: File, K2: Key, V2: File, K3: Key, V3: File>(
+    typeKey1: Key ~> K1,
+    type1: File ~> V1,
+    dirName1: DirName,
+    typeKey2: Key ~> K2,
+    type2: File ~> V2,
+    dirName2: DirName,
+    typeKey3: Key ~> K3,
+    type3: File ~> V3,
+    dirName3: DirName,
+    context: mutable Context,
+    f: (
+      mutable Context,
+      mutable TWriter<K1, V1>,
+      mutable TWriter<K2, V2>,
+      mutable TWriter<K3, V3>,
+      K,
+      mutable NonEmptyIterator<V>,
+    ) ~> void,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+  ): (EHandle<K1, V1>, EHandle<K2, V2>, EHandle<K3, V3>) {
+    inputKeyType = this.keyType;
+    inputType = this.type;
+    raw = (ctx, writers, key, values) ~> {
+      FileIterator::create(values) match {
+      | EmptyFileIterator _ -> void
+      | iter @ NonEmptyIterator _ ->
+        tw1 = TWriter<K1, V1>::mcreate(writers[0].writes);
+        tw2 = TWriter<K2, V2>::mcreate(writers[1].writes);
+        tw3 = TWriter<K3, V3>::mcreate(writers[2].writes);
+        f(ctx, tw1, tw2, tw3, inputKeyType(key), iter.nonEmptyMap(inputType));
+        writers[0].!writes = tw1.writes;
+        writers[1].!writes = tw2.writes;
+        writers[2].!writes = tw3.writes
+      }
+    };
+    TEagerDir::applyToDirs(
+      context,
+      this.dirName,
+      Array[dirName1, dirName2, dirName3],
+      raw,
+      rangeOpt,
+      collect,
+    );
+    (
+      EHandle(typeKey1, type1, dirName1),
+      EHandle(typeKey2, type2, dirName2),
+      EHandle(typeKey3, type3, dirName3),
+    )
+  }
+
   fun mapReduce<K2: Key, V2: File, V3: File>(
     typeKey: Key ~> K2,
     type: File ~> V2,

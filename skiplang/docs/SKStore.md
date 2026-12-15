@@ -102,6 +102,7 @@ Key subtleties:
 | Need | Best Primitive | Incremental Cost |
 | --- | --- | --- |
 | Per-key transform, join via point lookup, inverted index | `EHandle.map` / `EHandle::multiMap` | $O(1)$ per dirty key + write-equality cutoff |
+| Single-pass fan-out into 2+ typed output dirs with independent invalidation | `EHandle.mapToDirs` / `mapToDirs2` / `mapToDirs3` | $O(1)$ per dirty key; shared `reads`/`newDirs` on primary + per-output write-equality cutoff |
 | Aggregation across many sources onto one output key (count, sum, min, max, grouping) | `EHandle.mapReduce` / `EHandle::multiMapReduce` | $O(\|\text{old}\| + \|\text{new}\|)$ delta via `EReducer.update` |
 | Interval query over ordered keys (`lo <= k <= hi`) | `EHandle.map(..., rangeOpt => Some(Array[KeyRange::create(lo, hi)]))` | Writes outside range don't schedule the child arrow |
 | Reactive top-K / `LIMIT N` over ordered keys | `EHandle.filter(..., capacity, ...)` | $O(1)$ no-op if changed key > current K-th key; $O(K)$ otherwise (do NOT use without a real capacity limit) |
@@ -109,6 +110,13 @@ Key subtleties:
 | Sparse / on-demand or recursive computation | `LHandle::create` | Computed only on read; auto-evicted after 10 unused ticks |
 | Cheap gatekeeping computation in front of expensive downstream work | `MHandle::create` | Eagerly recomputes live entries on dep change and cuts off downstream if equal |
 | Incremental graph reachability, bipartite joins, or monotone boolean fixpoints | `FixpointDir::create` / `FixpointDir::createWithJoinPayload` / `FixpointDir::createBool` | DRed (Delete-and-Rederive) / level-stratified incremental fixpoint: recomputes only affected subgraph on edits |
+
+### `mapToDirs` / `mapToDirs2` / `mapToDirs3` (Multi-Output Fan-Out)
+
+Use `EHandle.mapToDirs2`, `mapToDirs3`, or the general `mapToDirs` when a single per-key computation naturally produces multiple distinct outputs (for example, splitting parsed metadata and body into separate directories) and downstream consumers should only invalidate when their own output changes:
+
+- **Primary vs. co-dirs**: output index `0` is the **primary** directory; outputs `1..N-1` are **co-dirs** (`parents` empty, `coDirOwner = Some(primaryName)`). The primary owns the single parent arrow and records dynamic `reads` and `newDirs` once per source key, while each output maintains its own `old[path]` key set, write-equality cutoff, and tombstones independently.
+- **Lifecycle & reuse**: `dirNames` must contain at least 2 distinct names none of which collides with `parentName` or its `mapToDirs` group; `rangeOpt` ranges are normalized (sorted and merged when overlapping). Deleting the primary (`removeDir`) cascades to all its co-dirs, and deleting or overwriting a co-dir cascades through its `coDirOwner` so no primary ever holds a dangling co-dir reference. Under `CRIfMatch` and `CRAlways`, the group is reused only when the full `coDirs` list matches in order and no member is excluded by `CRAlways(except)`.
 
 ### `mapReduce` & `EReducer`
 
