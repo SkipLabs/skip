@@ -155,11 +155,14 @@ private fun batchCompileInvalid(
   for ((si, shard) in shards.items()) {
     if (!shard.isEmpty()) {
       manifest = Path.join(outDir, `shard_${si}.manifest`);
+      logPath = Path.join(outDir, `shard_${si}.log`);
+      rcPath = Path.join(outDir, `shard_${si}.rc`);
       FileSystem.writeTextFile(manifest, shard.join("\n"));
       // `--batch` exits 2 when units fail (expected here) and prints their
-      // errors to stderr; we read results from the scratch dir, so discard it.
+      // errors to stderr; capture each shard's output and exit code so any
+      // premature shard crash/abort can be diagnosed immediately.
       cmds.push(
-        `env SKARGO_BIN=skc skc --batch '${manifest}' -O0 --no-inline >/dev/null 2>&1`,
+        `(env SKARGO_BIN=skc skc --batch '${manifest}' -O0 --no-inline >'${logPath}' 2>&1; echo $? >'${rcPath}')`,
       )
     }
   };
@@ -167,10 +170,8 @@ private fun batchCompileInvalid(
   if (!cmds.isEmpty()) {
     // Run the shards concurrently and wait for all of them.
     _ = System.subprocess(Array["sh", "-c", cmds.join(" & ") + " & wait"]);
-    // Diagnose a batch that produced no results at all (e.g. the `skc` on PATH
-    // got dispatched to the wrong entry and exited immediately): the shard
-    // stderr is discarded above, so without this the cause is invisible and
-    // every invalid test just reports a missing batch result (#1451).
+    // Diagnose any shard that failed to produce results for all of its units
+    // by reporting its exit code, first missing unit, and log tail (#1451).
     missing = 0;
     for (b in basenames) {
       (suite, name) = b.stripPrefix("invalid_tests/").splitLast("/");
@@ -189,7 +190,42 @@ private fun batchCompileInvalid(
             "shard_0.manifest",
           )}' -O0 --no-inline\` ` +
           `from the package directory to see the error\n`,
-      )
+      );
+      for ((si, shard) in shards.items()) {
+        if (shard.isEmpty()) continue;
+        shardMissing = 0;
+        firstMissing = "";
+        for (line in shard) {
+          parts = line.split(" ");
+          out = parts[0];
+          if (!FileSystem.exists(out) && !FileSystem.exists(out + ".err")) {
+            if (firstMissing.isEmpty() && parts.size() >= 3) {
+              !firstMissing = parts[2]
+            };
+            !shardMissing = shardMissing + 1
+          }
+        };
+        if (shardMissing > 0) {
+          rcPath = Path.join(outDir, `shard_${si}.rc`);
+          rcStr = if (FileSystem.exists(rcPath)) {
+            FileSystem.readTextFile(rcPath).trim()
+          } else {
+            "<missing>"
+          };
+          logPath = Path.join(outDir, `shard_${si}.log`);
+          print_error(
+            `  shard_${si}: rc=${rcStr}, missing=${shardMissing}/${shard.size()}, first_missing=${firstMissing}\n`,
+          );
+          if (FileSystem.exists(logPath)) {
+            logLines = FileSystem.readTextFile(logPath).split("\n");
+            startIdx = max(0, logLines.size() - 40);
+            print_error(`  --- tail of ${logPath} ---\n`);
+            for (li in Range(startIdx, logLines.size())) {
+              print_error(`  | ${logLines[li]}\n`)
+            }
+          }
+        }
+      }
     }
   }
 }
