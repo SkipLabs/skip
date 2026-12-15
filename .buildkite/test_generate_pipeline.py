@@ -42,6 +42,12 @@ def test_warden_checkout() -> None:
     assert "git submodule update" not in fc["command"]
     assert "skiplang-bootstrap" not in fc["command"]
 
+    docs = gp.build_job_step("check-docs", candidate=False, image=img)
+    assert docs["label"] == ":books: check-docs"
+    assert docs["agents"]["resource_class"] == gp.RESOURCE_CLASSES["medium"]
+    assert "git submodule update" not in docs["command"]
+    assert "bin/ci_check_docs.sh" in docs["command"]
+
     comp = gp.build_job_step("compiler", candidate=False, image=img)
     assert (
         "--repository skiplang-bootstrap --perm contents:read"

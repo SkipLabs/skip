@@ -476,6 +476,23 @@ if ! raw_changed \
   tree_sitter=true
 fi
 
+# Docusaurus + TypeDoc build check: watches all of www/ (including Markdown/MDX
+# pages and blog posts, so NON_BUILD_EXCLUDES is deliberately not applied to
+# www/) plus the TS public API sources/manifests consumed by TypeDoc.
+check_docs=false
+if ! git diff --quiet HEAD "$BASE" -- www ':(glob,exclude)www/**/.gitignore' \
+   || ! raw_changed \
+     ':(glob)skipruntime-ts/**/src/**' \
+     ':(glob)skipruntime-ts/**/package.json' \
+     ':(glob)skipruntime-ts/**/tsconfig*.json' \
+     ':(glob)skiplang/**/ts/**/src/**' \
+     ':(glob)skiplang/**/ts/**/package.json' \
+     ':(glob)skiplang/**/ts/**/tsconfig*.json' \
+     package.json package-lock.json prebuild.mjs \
+     bin/ci_check_docs.sh; then
+  check_docs=true
+fi
+
 check_ci_images=false
 if ! raw_changed \
      .buildkite/pipeline.yml .buildkite/generate_pipeline.py \
@@ -532,6 +549,7 @@ fi
 (( examples != 0 )) && echo "JOB check-examples"
 
 $tree_sitter && echo "JOB tree-sitter-skip"
+$check_docs && echo "JOB check-docs"
 $check_ci_images && echo "JOB check-ci-images"
 
 exit 0

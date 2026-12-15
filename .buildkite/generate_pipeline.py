@@ -330,6 +330,13 @@ JOBS: dict[str, dict[str, Any]] = {
         "timeout": 20,
         "commands": ["bin/ci_tree_sitter.sh"],
     },
+    "check-docs": {
+        "label": ":books: check-docs",
+        "size": "medium",
+        "submodules": False,
+        "timeout": 20,
+        "commands": ["bin/ci_check_docs.sh"],
+    },
     "check-ci-images": {
         "label": ":mag: check-ci-images",
         "size": "small",
