@@ -564,11 +564,8 @@ def report_run(args):
             raw_spans.append(spans[-1])
         if p["kind"] == "skc":
             # The reactive backend is the default even without --init/--data;
-            # only explicit sequential flags select the sequential pipeline.
-            sequential = (
-                "--no-incremental-backend" in p["command"]
-                or "--one-shot" in p["command"]
-            )
+            # only --one-shot selects the disposable one-shot pipeline.
+            sequential = "--one-shot" in p["command"]
             separate_discovery_span = False
             with open_evidence(p["stderr"]) as stream:
                 for line in stream:

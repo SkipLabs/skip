@@ -171,7 +171,7 @@ class RunConfig:
     quick: bool = False
     opt_level: str = "O2"
     toolchain_dir: Optional[Path] = None
-    skip_mode: str = "default"  # "default" | "one-shot" | "no-gc"
+    skip_mode: str = "default"  # "default" | "one-shot"
     extra_skc_opts: List[str] = field(default_factory=list)
     verbose: bool = False
 
@@ -754,8 +754,6 @@ def build_skip_bench_binary(
     ]
     if cfg.skip_mode == "one-shot":
         cmd.append("--one-shot")
-    elif cfg.skip_mode == "no-gc":
-        cmd.append("--skcopt=--no-gc")
     for opt in cfg.extra_skc_opts:
         cmd.append(f"--skcopt={opt}")
 
