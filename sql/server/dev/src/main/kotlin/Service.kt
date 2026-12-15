@@ -29,6 +29,7 @@ import io.skiplabs.skdb.createSkdb
 import io.skiplabs.skdb.decodeProtoMsg
 import io.skiplabs.skdb.encodeProtoMsg
 import io.skiplabs.skdb.openSkdb
+import io.skiplabs.skdb.test.createMuxTestServer
 import io.undertow.Handlers
 import io.undertow.Undertow
 import io.undertow.server.HttpHandler
@@ -444,8 +445,13 @@ fun createHttpServer(
     usersHandler: HttpHandler,
     schemaHandler: HttpHandler
 ): Undertow {
+  val healthHandler = HttpHandler { exchange ->
+    exchange.statusCode = StatusCodes.OK
+    exchange.responseSender.send("ok")
+  }
   var pathHandler =
       PathTemplateHandler()
+          .add("/health", healthHandler)
           .add("/dbs/{database}/connection", connectionHandler)
           .add("/dbs/{database}/users", usersHandler)
           .add("/dbs/{database}/schema", schemaHandler)
@@ -462,18 +468,71 @@ fun main(args: Array<String>) {
     }
   }
 
-  val taskPool = Executors.newSingleThreadScheduledExecutor()
-  val workerPool = Executors.newSingleThreadExecutor()
-  val connHandler = connectionHandler(workerPool, taskPool)
-  val usersHandler = usersHandler()
-  val schemaHandler = schemaHandler()
-  val server = createHttpServer(connHandler, usersHandler, schemaHandler)
-  server.start()
+  val muxOnly = arglist.contains("--mux-only")
+  val muxPortIdx = arglist.indexOf("--mux-port")
+  val muxPort =
+      if (muxPortIdx >= 0) {
+        if (arglist.size <= muxPortIdx + 1) {
+          throw IllegalArgumentException("--mux-port requires a port argument in 1..65535")
+        }
+        val raw = arglist.get(muxPortIdx + 1)
+        val parsed =
+            raw.toIntOrNull()
+                ?: throw IllegalArgumentException(
+                    "Invalid --mux-port value '$raw' (expected integer in 1..65535)")
+        if (parsed !in 1..65535) {
+          throw IllegalArgumentException(
+              "Invalid --mux-port value $parsed (expected integer in 1..65535)")
+        }
+        parsed
+      } else if (muxOnly) {
+        8090
+      } else {
+        null
+      }
 
-  println("SKDB dev server has started")
-  println("------------------------------------------------------")
-  println("The following dev resources are available:")
-  println("GET /dbs/{database}/users")
-  println("PUT /dbs/{database}/schema")
-  println("------------------------------------------------------")
+  var taskPool: ScheduledExecutorService? = null
+  var workerPool: ExecutorService? = null
+  var server: Undertow? = null
+  if (!muxOnly) {
+    taskPool = Executors.newSingleThreadScheduledExecutor()
+    workerPool = Executors.newSingleThreadExecutor()
+    val connHandler = connectionHandler(workerPool, taskPool)
+    val usersHandler = usersHandler()
+    val schemaHandler = schemaHandler()
+    server = createHttpServer(connHandler, usersHandler, schemaHandler)
+  }
+
+  val muxServer = muxPort?.let { createMuxTestServer(it) }
+
+  val stopAll = {
+    runCatching { muxServer?.stop() }
+    runCatching { server?.stop() }
+    runCatching { workerPool?.shutdownNow() }
+    runCatching { taskPool?.shutdownNow() }
+    Unit
+  }
+
+  Runtime.getRuntime().addShutdownHook(Thread { stopAll() })
+
+  try {
+    muxServer?.start()
+    server?.start()
+  } catch (e: Throwable) {
+    stopAll()
+    throw e
+  }
+
+  if (server != null) {
+    println("SKDB dev server has started")
+    println("------------------------------------------------------")
+    println("The following dev resources are available:")
+    println("GET /health")
+    println("GET /dbs/{database}/users")
+    println("PUT /dbs/{database}/schema")
+    println("------------------------------------------------------")
+  }
+  if (muxPort != null) {
+    println("SKDB mux test server has started on port $muxPort")
+  }
 }
