@@ -61,6 +61,7 @@ EXPECTED_SECONDS = {
     "test_persistent_census": 0.3,
     "test_branch_replay": 0.3,
     "test_incremental_profile": 0.2,
+    "test_promote_cgus": 0.2,
     "test_parallel_clang_accounting": 0.1,
     "test_llvm_artifact_diff": 0.1,
 }

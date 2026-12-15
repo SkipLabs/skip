@@ -150,10 +150,12 @@ endif
 
 bootstrap_vtable = $(patsubst bootstrap/%.gz,build/%,$(wildcard bootstrap/$(1)_vtables64.ll.gz))
 bootstrap_vtable_obj = $(patsubst %.ll,%.o,$(call bootstrap_vtable,$(1)))
+bootstrap_cgu_objs = $(patsubst bootstrap/%.ll.gz,build/%.o,$(sort $(wildcard bootstrap/$(1)_cgu_*.ll.gz)))
+bootstrap_objs = build/$(1)_out64.o $(call bootstrap_cgu_objs,$(1)) $(call bootstrap_vtable_obj,$(1))
 
-STAGE0_OBJS = build/skc_out64.o $(call bootstrap_vtable_obj,skc) \
-	build/skargo_out64.o $(call bootstrap_vtable_obj,skargo) \
-	build/skfmt_out64.o $(call bootstrap_vtable_obj,skfmt)
+STAGE0_OBJS = $(call bootstrap_objs,skc) \
+	$(call bootstrap_objs,skargo) \
+	$(call bootstrap_objs,skfmt)
 
 # Precompile the bootstrap LLVM IR modules into object files without requiring
 # prelude sources, so Docker builds can cache this ~2 min LLVM step across
@@ -161,11 +163,11 @@ STAGE0_OBJS = build/skc_out64.o $(call bootstrap_vtable_obj,skc) \
 .PHONY: stage0-objs
 stage0-objs: $(STAGE0_OBJS)
 
-stage0/bin/skc: build/skc_out64.o $(call bootstrap_vtable_obj,skc) build/libskip_runtime64.a build/libbacktrace.a
+stage0/bin/skc: $(call bootstrap_objs,skc) build/libskip_runtime64.a build/libbacktrace.a
 	mkdir -p $(@D)
 	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 
-stage0/bin/skargo: build/skargo_out64.o $(call bootstrap_vtable_obj,skargo) stage0/lib/libstd.sklib
+stage0/bin/skargo: $(call bootstrap_objs,skargo) stage0/lib/libstd.sklib
 	mkdir -p $(@D)
 	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 ifeq ($(shell uname -s),Darwin)
@@ -174,7 +176,7 @@ ifeq ($(shell uname -s),Darwin)
 	chmod +x $(@D)/nproc
 endif
 
-stage0/bin/skfmt: build/skfmt_out64.o $(call bootstrap_vtable_obj,skfmt) stage0/lib/libstd.sklib
+stage0/bin/skfmt: $(call bootstrap_objs,skfmt) stage0/lib/libstd.sklib
 	mkdir -p $(@D)
 	clang++ $(STAGE0_LDFLAGS) -o $@ $^ -lpthread
 
@@ -273,7 +275,15 @@ PROMOTE_BINS ?= skc skargo skfmt
 
 .PHONY: promote
 promote: $(call stage_dep,$(STAGE))
-	@set -eu; pids=; for name in $(PROMOTE_BINS); do \
+	@set -eu; \
+	base_ncgus=$${BOOTSTRAP_CGUS:-8}; \
+	case "$$base_ncgus" in \
+	  ''|*[!0-9]*) echo "ERROR: BOOTSTRAP_CGUS must be a positive integer (got '$$base_ncgus')" >&2; exit 1 ;; \
+	esac; \
+	if [ "$$base_ncgus" -lt 1 ]; then echo "ERROR: BOOTSTRAP_CGUS must be a positive integer (got '$$base_ncgus')" >&2; exit 1; fi; \
+	pids=; \
+	trap 'if [ -n "$$pids" ]; then kill $$pids 2>/dev/null || true; wait $$pids 2>/dev/null || true; fi; exit 130' INT TERM HUP; \
+	for name in $(PROMOTE_BINS); do \
 	  ( \
 	    set -eu; \
 	    target_dir=target; \
@@ -287,6 +297,7 @@ promote: $(call stage_dep,$(STAGE))
 	    if [ -n "$$main" ]; then \
 	      cp "$$main" "bootstrap/$${name}_out64.ll"; \
 	      gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
+	      rm -f "bootstrap/$${name}_cgu_"*.ll.gz; \
 	      table=$${main%.ll}.vtables.ll; \
 	      if test -f "$$table"; then \
 	        cp "$$table" "bootstrap/$${name}_vtables64.ll"; \
@@ -305,17 +316,18 @@ promote: $(call stage_dep,$(STAGE))
 	        gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
 	        cp "$$objs/vtables.ll" "bootstrap/$${name}_vtables64.ll"; \
 	        gzip --best --force --no-name "bootstrap/$${name}_vtables64.ll"; \
+	        rm -f "bootstrap/$${name}_cgu_"*.ll.gz; \
 	      else \
-	        llvm-link -S "$$objs"/*.ll -o "bootstrap/$${name}_out64.ll"; \
-	        gzip --best --force --no-name "bootstrap/$${name}_out64.ll"; \
-	        rm -f "bootstrap/$${name}_vtables64.ll.gz"; \
+	        ncgus="$$base_ncgus"; \
+	        if [ "$$name" != skc ] && [ "$$ncgus" -gt 4 ]; then ncgus=4; fi; \
+	        exec python3 tools/promote_cgus.py --out-dir bootstrap --parallel-bins $(words $(PROMOTE_BINS)) "$$objs" "$$name" "$$ncgus"; \
 	      fi; \
 	    fi; \
 	  ) & \
 	  pids="$$pids $$!"; \
 	done; \
 	status=0; for pid in $$pids; do wait "$$pid" || status=1; done; exit "$$status"
-	@echo "Push to bootstrap repository: cd $$(realpath ./bootstrap); git add -A; git commit -m 'Update to $(shell git describe --always)'; git push; cd -"
+	@echo "Push to bootstrap repository: cd $$(realpath ./bootstrap); git add -A -- ':!.promote-*'; git commit -m 'Update to $(shell git describe --always)'; git push; cd -"
 
 .PHONY: install
 install: stage$(STAGE)
