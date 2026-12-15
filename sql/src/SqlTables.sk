@@ -402,6 +402,30 @@ class SubRequestFile(
   destinationSource: ?Int,
 ) extends SKStore.File
 
+const kSubFeedHistoryCapacity: Int = 1000;
+
+fun bindLegacyViewFeedDir(
+  context: mutable SKStore.Context,
+  tableName: P.Name,
+): void {
+  context.unsafeMaybeGetEagerDir(legacyViews).each(lvDir -> {
+    arr = lvDir.getArrayRaw(SKStore.SID::create(tableName.lower));
+    invariant(arr.size() <= 1);
+    if (!arr.isEmpty()) {
+      lvFile = LegacyViewFile::type(arr[0]);
+      getTableDir(context)
+        .maybeGet(context, SKStore.SID::create(lvFile.legacyView.lower))
+        .each(lvDescr -> {
+          _ = SKStore.FeedDir::bindForTarget(
+            context,
+            lvDescr.dirName,
+            kSubFeedHistoryCapacity,
+          )
+        })
+    }
+  })
+}
+
 fun getSubsDirs(
   context: mutable SKStore.Context,
 ): (
@@ -466,7 +490,13 @@ fun getSubsDirs(
           (edir, dirDescr)
         };
         if (!edir.input) {
-          _ = SKStore.FeedDir::bindForTarget(context, edir.dirName, 1000)
+          _ = SKStore.FeedDir::bindForTarget(
+            context,
+            edir.dirName,
+            kSubFeedHistoryCapacity,
+          )
+        } else {
+          bindLegacyViewFeedDir(context, dirDescr.name)
         };
         alwaysTrue = (_baseName ~> true);
         filter = request.destinationSource match {

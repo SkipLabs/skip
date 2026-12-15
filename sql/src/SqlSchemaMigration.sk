@@ -405,7 +405,9 @@ fun alterTableExtractColumn(
     );
 
     evaluator.stmt(context, queryParams, legacyView, false) match {
-    | Some(op) -> op(context, delta, root)
+    | Some(op) ->
+      op(context, delta, root);
+      bindLegacyViewFeedDir(context, sourceTable.name)
     | None() -> error(createStmt.pos, "")
     }
   })
