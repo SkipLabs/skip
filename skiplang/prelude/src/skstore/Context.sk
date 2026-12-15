@@ -3717,6 +3717,12 @@ mutable class Context private {
     this.unsafeMaybeGetEagerDir(dirName) match {
     | None() -> void
     | Some(dir) ->
+      dir.coDirOwner match {
+      | Some(ownerName) if (this.unsafeMaybeGetEagerDir(ownerName).isSome()) ->
+        this.removeDir(ownerName);
+        return void
+      | _ -> void
+      };
       this.feedsByTarget.maybeGet(dirName).each(attached -> {
         for (feedName in attached) {
           this.maybeGetFeedDir(feedName).each(feed -> {
@@ -3763,6 +3769,11 @@ mutable class Context private {
         if (this.unsafeMaybeGetDir(baseDirName).isSome()) {
           this.removeDir(baseDirName)
         }
+      };
+      for (coName in dir.coDirs) {
+        if (this.unsafeMaybeGetDir(coName).isSome()) {
+          this.removeDir(coName)
+        }
       }
     };
   }
@@ -3770,11 +3781,12 @@ mutable class Context private {
   readonly fun transitiveChildDirs(dirName: DirName): SortedSet<DirName> {
     this.unsafeMaybeGetEagerDir(dirName) match {
     | Some(dir) ->
-      dir.childDirs.reduce(
+      direct = dir.coDirs.reduce((acc, co) -> acc.set(co), dir.childDirs);
+      direct.reduce(
         (accDeps, child) -> {
           accDeps.union(this.transitiveChildDirs(child))
         },
-        dir.childDirs,
+        direct,
       )
     | None() -> SortedSet::create()
     }

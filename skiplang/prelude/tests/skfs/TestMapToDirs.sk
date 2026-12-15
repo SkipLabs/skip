@@ -1,0 +1,627 @@
+/*****************************************************************************/
+/* Tests for EHandle.mapToDirs / mapToDirs2 / mapToDirs3 (multi-output map). */
+/*****************************************************************************/
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private class MapToDirsTickedStr(value: String, tick: Int) extends SKStore.File
+
+private class MapToDirsPair(meta: Int, body: String) extends SKStore.File
+
+@test
+fun testMapToDirs2BasicAndIndependentInvalidation(): void {
+  ctx = SKStore.Context::mcreate{};
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    MapToDirsPair::type,
+    SKStore.DirName::create("/mtd2_src/"),
+    Array[
+      (SKStore.IID(1), MapToDirsPair(10, "alpha")),
+      (SKStore.IID(2), MapToDirsPair(20, "beta")),
+    ],
+  );
+  (metaDir, bodyDir) = src.mapToDirs2(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd2_meta/"),
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/mtd2_body/"),
+    ctx,
+    (_c, wMeta, wBody, k, values) ~> {
+      pair = values.first;
+      wMeta.set(k, SKStore.IntFile(pair.meta));
+      wBody.set(k, SKStore.StringFile(pair.body))
+    },
+  );
+  metaDown = metaDir.map(
+    SKStore.IID::keyType,
+    MapToDirsTickedStr::type,
+    ctx,
+    SKStore.DirName::create("/mtd2_meta_down/"),
+    (c, w, k, vals) ~> {
+      w.set(
+        k,
+        MapToDirsTickedStr(vals.first.value.toString(), c.getTick().value),
+      )
+    },
+  );
+  bodyDown = bodyDir.map(
+    SKStore.IID::keyType,
+    MapToDirsTickedStr::type,
+    ctx,
+    SKStore.DirName::create("/mtd2_body_down/"),
+    (c, w, k, vals) ~> {
+      w.set(k, MapToDirsTickedStr(vals.first.value, c.getTick().value))
+    },
+  );
+  ctx.update();
+
+  T.expectEq(metaDir.get(ctx, SKStore.IID(1)).value, 10);
+  T.expectEq(bodyDir.get(ctx, SKStore.IID(1)).value, "alpha");
+  T.expectEq(metaDir.get(ctx, SKStore.IID(2)).value, 20);
+  T.expectEq(bodyDir.get(ctx, SKStore.IID(2)).value, "beta");
+
+  metaTick1 = metaDown.get(ctx, SKStore.IID(1)).tick;
+  bodyTick1 = bodyDown.get(ctx, SKStore.IID(1)).tick;
+
+  // Change ONLY meta for key 1; body stays "alpha" -> bodyDown must NOT re-run.
+  src.writeArray(ctx, SKStore.IID(1), Array[MapToDirsPair(11, "alpha")]);
+  ctx.update();
+
+  T.expectEq(metaDir.get(ctx, SKStore.IID(1)).value, 11);
+  T.expectEq(bodyDir.get(ctx, SKStore.IID(1)).value, "alpha");
+  T.expectEq(metaDown.get(ctx, SKStore.IID(1)).value, "11");
+  T.expectTrue(
+    metaDown.get(ctx, SKStore.IID(1)).tick > metaTick1,
+    "metaDown must re-run when meta changes",
+  );
+  T.expectEq(
+    bodyDown.get(ctx, SKStore.IID(1)).tick,
+    bodyTick1,
+    "bodyDown must NOT re-run when body is unchanged",
+  );
+
+  metaTick2 = metaDown.get(ctx, SKStore.IID(1)).tick;
+
+  // Change ONLY body for key 1; meta stays 11 -> metaDown must NOT re-run.
+  src.writeArray(ctx, SKStore.IID(1), Array[MapToDirsPair(11, "alpha2")]);
+  ctx.update();
+
+  T.expectEq(bodyDir.get(ctx, SKStore.IID(1)).value, "alpha2");
+  T.expectEq(bodyDown.get(ctx, SKStore.IID(1)).value, "alpha2");
+  T.expectTrue(
+    bodyDown.get(ctx, SKStore.IID(1)).tick > bodyTick1,
+    "bodyDown must re-run when body changes",
+  );
+  T.expectEq(
+    metaDown.get(ctx, SKStore.IID(1)).tick,
+    metaTick2,
+    "metaDown must NOT re-run when meta is unchanged",
+  )
+}
+
+@test
+fun testMapToDirs2TombstonesAndMultiKeyWrites(): void {
+  ctx = SKStore.Context::mcreate{};
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_tomb_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(3))],
+  );
+  (evens, odds) = src.mapToDirs2(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_tomb_evens/"),
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_tomb_odds/"),
+    ctx,
+    (_c, wEven, wOdd, _k, values) ~> {
+      n = values.first.value;
+      for (i in Range(0, n)) {
+        if (i % 2 == 0) {
+          wEven.set(SKStore.IID(i), SKStore.IntFile(i))
+        } else {
+          wOdd.set(SKStore.IID(i), SKStore.IntFile(i))
+        }
+      }
+    },
+  );
+  ctx.update();
+
+  T.expectEq(evens.get(ctx, SKStore.IID(0)).value, 0);
+  T.expectEq(evens.get(ctx, SKStore.IID(2)).value, 2);
+  T.expectEq(odds.get(ctx, SKStore.IID(1)).value, 1);
+
+  // Shrink to 1: key 2 in evens and key 1 in odds must be tombstoned.
+  src.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+  ctx.update();
+
+  T.expectEq(evens.get(ctx, SKStore.IID(0)).value, 0);
+  T.expectTrue(evens.maybeGet(ctx, SKStore.IID(2)).isNone());
+  T.expectTrue(odds.maybeGet(ctx, SKStore.IID(1)).isNone());
+
+  // Re-grow to 4: verify both evens (0, 2) and odds (1, 3) repopulate.
+  src.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(4)]);
+  ctx.update();
+
+  T.expectEq(evens.get(ctx, SKStore.IID(0)).value, 0);
+  T.expectEq(evens.get(ctx, SKStore.IID(2)).value, 2);
+  T.expectEq(odds.get(ctx, SKStore.IID(1)).value, 1);
+  T.expectEq(odds.get(ctx, SKStore.IID(3)).value, 3);
+
+  // Delete source key completely: both evens and odds must be empty.
+  src.writeArray(ctx, SKStore.IID(1), Array[]);
+  ctx.update();
+
+  T.expectTrue(evens.maybeGet(ctx, SKStore.IID(0)).isNone());
+  T.expectTrue(evens.maybeGet(ctx, SKStore.IID(2)).isNone());
+  T.expectTrue(odds.maybeGet(ctx, SKStore.IID(1)).isNone());
+  T.expectTrue(odds.maybeGet(ctx, SKStore.IID(3)).isNone())
+}
+
+@test
+fun testMapToDirs2SharedReadsDependency(): void {
+  ctx = SKStore.Context::mcreate{};
+  cfg = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_cfg/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(2))],
+  );
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_dep_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(5))],
+  );
+  (scaled, labeled) = src.mapToDirs2(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_dep_scaled/"),
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/mtd_dep_labeled/"),
+    ctx,
+    (c, wScaled, wLabeled, k, values) ~> {
+      factor = cfg.get(c, SKStore.IID(0)).value;
+      v = values.first.value * factor;
+      wScaled.set(k, SKStore.IntFile(v));
+      wLabeled.set(k, SKStore.StringFile(`v=${v}`))
+    },
+  );
+  ctx.update();
+
+  T.expectEq(scaled.get(ctx, SKStore.IID(1)).value, 10);
+  T.expectEq(labeled.get(ctx, SKStore.IID(1)).value, "v=10");
+
+  // Updating cfg must re-trigger the single mapper and update BOTH outputs.
+  cfg.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(4)]);
+  ctx.update();
+
+  T.expectEq(scaled.get(ctx, SKStore.IID(1)).value, 20);
+  T.expectEq(labeled.get(ctx, SKStore.IID(1)).value, "v=20")
+}
+
+@test
+fun testMapToDirs3AndGeneralMapToDirs(): void {
+  ctx = SKStore.Context::mcreate{};
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd3_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(7))],
+  );
+  (d1, d2, d3) = src.mapToDirs3(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd3_d1/"),
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd3_d2/"),
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/mtd3_d3/"),
+    ctx,
+    (_c, w1, w2, w3, k, values) ~> {
+      v = values.first.value;
+      w1.set(k, SKStore.IntFile(v + 1));
+      w2.set(k, SKStore.IntFile(v * 2));
+      w3.set(k, SKStore.StringFile(`x${v}`))
+    },
+  );
+  rawDirs = src.mapToDirs(
+    ctx,
+    Array[
+      SKStore.DirName::create("/mtdn_0/"),
+      SKStore.DirName::create("/mtdn_1/"),
+      SKStore.DirName::create("/mtdn_2/"),
+      SKStore.DirName::create("/mtdn_3/"),
+    ],
+    (_c, ws, k, values) ~> {
+      v = values.first.value;
+      for (i in Range(0, 4)) {
+        ws[i].set(k, SKStore.IntFile(v + i))
+      }
+    },
+  );
+  ctx.update();
+
+  T.expectEq(d1.get(ctx, SKStore.IID(1)).value, 8);
+  T.expectEq(d2.get(ctx, SKStore.IID(1)).value, 14);
+  T.expectEq(d3.get(ctx, SKStore.IID(1)).value, "x7");
+  for (i in Range(0, 4)) {
+    T.expectEq(
+      SKStore.IntFile::type(rawDirs[i].get(ctx, SKStore.IID(1))).value,
+      7 + i,
+    )
+  };
+
+  src.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(10)]);
+  ctx.update();
+
+  T.expectEq(d1.get(ctx, SKStore.IID(1)).value, 11);
+  T.expectEq(d2.get(ctx, SKStore.IID(1)).value, 20);
+  T.expectEq(d3.get(ctx, SKStore.IID(1)).value, "x10");
+  for (i in Range(0, 4)) {
+    T.expectEq(
+      SKStore.IntFile::type(rawDirs[i].get(ctx, SKStore.IID(1))).value,
+      10 + i,
+    )
+  }
+}
+
+@test
+fun testMapToDirsLifecycleRemoveDir(): void {
+  ctx = SKStore.Context::mcreate{};
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_life_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(42))],
+  );
+  primaryName = SKStore.DirName::create("/mtd_life_primary/");
+  coName = SKStore.DirName::create("/mtd_life_co/");
+  downName = SKStore.DirName::create("/mtd_life_co_down/");
+  (_, coDir) = src.mapToDirs2(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    primaryName,
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    coName,
+    ctx,
+    (_c, w1, w2, k, values) ~> {
+      w1.set(k, values.first);
+      w2.set(k, SKStore.IntFile(values.first.value + 1))
+    },
+  );
+  _ = coDir.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    downName,
+    (_c, w, k, values) ~> w.set(k, values.first),
+  );
+  ctx.update();
+
+  // transitiveChildDirs of primary must include coName and downName.
+  desc = ctx.transitiveChildDirs(primaryName);
+  T.expectTrue(desc.contains(coName), "transitiveChildDirs must include coDir");
+  T.expectTrue(
+    desc.contains(downName),
+    "transitiveChildDirs must include coDir's children",
+  );
+
+  // Removing primary must cascade to coDir.
+  ctx.removeDir(primaryName);
+  T.expectTrue(ctx.unsafeMaybeGetDir(primaryName).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetDir(coName).isNone())
+}
+
+@test
+fun testMapToDirsReuseCRIfMatchAndCRAlways(): void {
+  ctx = SKStore.Context::mcreate{};
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_reuse_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(5))],
+  );
+  dA = SKStore.DirName::create("/mtd_reuse_a/");
+  dB = SKStore.DirName::create("/mtd_reuse_b/");
+  dC = SKStore.DirName::create("/mtd_reuse_c/");
+  mapper3 = (
+    _c: mutable SKStore.Context,
+    ws: Array<mutable SKStore.Writer>,
+    k: SKStore.IID,
+    values: mutable SKStore.NonEmptyIterator<SKStore.IntFile>,
+  ) ~> {
+    v = values.first.value;
+    ws[0].set(k, SKStore.IntFile(v + 1));
+    ws[1].set(k, SKStore.IntFile(v + 2));
+    ws[2].set(k, SKStore.IntFile(v + 3))
+  };
+  mapper2 = (
+    _c: mutable SKStore.Context,
+    ws: Array<mutable SKStore.Writer>,
+    k: SKStore.IID,
+    values: mutable SKStore.NonEmptyIterator<SKStore.IntFile>,
+  ) ~> {
+    v = values.first.value;
+    ws[0].set(k, SKStore.IntFile(v * 10));
+    ws[1].set(k, SKStore.IntFile(v * 20))
+  };
+
+  // Initial creation under CRIfMatch.
+  _ = src.mapToDirs(ctx, Array[dA, dB, dC], mapper3);
+  ctx.update();
+  created1 = ctx.unsafeGetEagerDir(dA).created;
+
+  // Same group under CRIfMatch -> reused (created tick preserved).
+  ctx.!newDirs = SortedSet[];
+  _ = src.mapToDirs(ctx, Array[dA, dB, dC], mapper3);
+  T.expectEq(ctx.unsafeGetEagerDir(dA).created, created1);
+
+  // Same group under CRAlways(empty) -> reused.
+  ctx.!canReuse = SKStore.CRAlways(SortedSet[]);
+  ctx.!newDirs = SortedSet[];
+  _ = src.mapToDirs(ctx, Array[dA, dB, dC], mapper3);
+  T.expectEq(ctx.unsafeGetEagerDir(dA).created, created1);
+
+  // Co-dir listed in CRAlways(except) -> MUST NOT reuse; rebuilds cleanly.
+  ctx.!canReuse = SKStore.CRAlways(SortedSet[dB]);
+  ctx.!newDirs = SortedSet[];
+  _ = src.mapToDirs(ctx, Array[dA, dB, dC], mapper3);
+  ctx.update();
+  created2 = ctx.unsafeGetEagerDir(dA).created;
+  T.expectTrue(
+    created2 > created1,
+    "co-dir in CRAlways(except) must force rebuild",
+  );
+
+  // Reordered co-dirs [dA, dC, dB] under CRAlways(empty) -> MUST rebuild and
+  // route writer 1 -> dC (v+2) and writer 2 -> dB (v+3).
+  ctx.!canReuse = SKStore.CRAlways(SortedSet[]);
+  ctx.!newDirs = SortedSet[];
+  reordered = src.mapToDirs(ctx, Array[dA, dC, dB], mapper3);
+  ctx.update();
+  T.expectTrue(ctx.unsafeGetEagerDir(dA).created > created2);
+  T.expectEq(
+    SKStore.IntFile::type(reordered[1].get(ctx, SKStore.IID(1))).value,
+    7,
+  );
+  T.expectEq(
+    SKStore.IntFile::type(reordered[2].get(ctx, SKStore.IID(1))).value,
+    8,
+  );
+
+  // Shrunk group [dA, dB] under CRAlways(empty) -> MUST rebuild, drop dC, and
+  // survive subsequent incremental updates without crashing on stale coDirs.
+  ctx.!canReuse = SKStore.CRAlways(SortedSet[]);
+  ctx.!newDirs = SortedSet[];
+  shrunk = src.mapToDirs(ctx, Array[dA, dB], mapper2);
+  ctx.update();
+  T.expectTrue(ctx.unsafeMaybeGetDir(dC).isNone());
+  src.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(6)]);
+  ctx.update();
+  T.expectEq(
+    SKStore.IntFile::type(shrunk[0].get(ctx, SKStore.IID(1))).value,
+    60,
+  );
+  T.expectEq(
+    SKStore.IntFile::type(shrunk[1].get(ctx, SKStore.IID(1))).value,
+    120,
+  )
+}
+
+@test
+fun testMapToDirsCoDirRemovalCollisionAndLazyOverwrite(): void {
+  ctx = SKStore.Context::mcreate{};
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_col_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  p1 = SKStore.DirName::create("/mtd_col_p1/");
+  c1 = SKStore.DirName::create("/mtd_col_c1/");
+  c2 = SKStore.DirName::create("/mtd_col_c2/");
+  _ = src.mapToDirs(ctx, Array[p1, c1, c2], (_c, ws, k, vals) ~> {
+    v = SKStore.IntFile::type(vals.first).value;
+    ws[0].set(k, SKStore.IntFile(v));
+    ws[1].set(k, SKStore.IntFile(v + 1));
+    ws[2].set(k, SKStore.IntFile(v + 2))
+  });
+  ctx.update();
+
+  // Direct removal of co-dir c1 must cascade through primary p1 -> c2 so a
+  // subsequent write to src does not crash on a dangling coDirs entry.
+  ctx.removeDir(c1);
+  T.expectTrue(ctx.unsafeMaybeGetDir(p1).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetDir(c1).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetDir(c2).isNone());
+  src.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(11)]);
+  ctx.update();
+
+  // Overwriting an existing LazyDir at a mapToDirs output name must cleanly
+  // drop the LazyDir instead of leaking it.
+  lazyName = SKStore.DirName::create("/mtd_col_lazy/");
+  _ = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    lazyName,
+    (_c, _self, k) ~> Array[SKStore.IntFile(k.value)],
+  );
+  ctx.update();
+  ctx.!newDirs = SortedSet[];
+  (outA, outB) = src.mapToDirs2(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_col_new_a/"),
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    lazyName,
+    ctx,
+    (_c, wA, wB, k, vals) ~> {
+      wA.set(k, vals.first);
+      wB.set(k, SKStore.IntFile(vals.first.value * 2))
+    },
+  );
+  ctx.update();
+  T.expectEq(outA.get(ctx, SKStore.IID(1)).value, 11);
+  T.expectEq(outB.get(ctx, SKStore.IID(1)).value, 22)
+}
+
+@test
+fun testMapToDirsRejectsParentInDirNames(): void {
+  ctx = SKStore.Context::mcreate{};
+  srcName = SKStore.DirName::create("/mtd_self_src/");
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    srcName,
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  threw = false;
+  try {
+    _ = src.mapToDirs(
+      ctx,
+      Array[srcName, SKStore.DirName::create("/mtd_self_other/")],
+      (_c, ws, k, vals) ~> {
+        ws[0].set(k, vals.first);
+        ws[1].set(k, vals.first)
+      },
+    )
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectTrue(threw, "parentName in dirNames must fail invariant");
+  // Parent directory must remain intact.
+  T.expectEq(src.get(ctx, SKStore.IID(1)).value, 1)
+}
+
+@test
+fun testMapToDirsOverlappingUnsortedRanges(): void {
+  ctx = SKStore.Context::mcreate{};
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_rng_src/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+      (SKStore.IID(3), SKStore.IntFile(30)),
+      (SKStore.IID(4), SKStore.IntFile(40)),
+      (SKStore.IID(5), SKStore.IntFile(50)),
+      (SKStore.IID(6), SKStore.IntFile(60)),
+      (SKStore.IID(7), SKStore.IntFile(70)),
+    ],
+  );
+  // Deliberately unsorted and overlapping ranges: [4..6] and [2..5] -> [2..6].
+  ranges = Array[
+    SKStore.KeyRange::create(SKStore.IID(4), SKStore.IID(6)),
+    SKStore.KeyRange::create(SKStore.IID(2), SKStore.IID(5)),
+  ];
+  (out1, out2) = src.mapToDirs2(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_rng_1/"),
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_rng_2/"),
+    ctx,
+    (_c, w1, w2, k, vals) ~> {
+      v = vals.first.value;
+      w1.set(k, SKStore.IntFile(v + 1));
+      w2.set(k, SKStore.IntFile(v + 2))
+    },
+    Some(ranges),
+  );
+  ctx.update();
+
+  T.expectTrue(out1.maybeGet(ctx, SKStore.IID(1)).isNone());
+  T.expectTrue(out1.maybeGet(ctx, SKStore.IID(7)).isNone());
+  for (i in Range(2, 7)) {
+    // Each key in [2..6] must appear exactly once (no duplicate rows).
+    arr1 = out1.getArray(ctx, SKStore.IID(i));
+    arr2 = out2.getArray(ctx, SKStore.IID(i));
+    T.expectEq(arr1.size(), 1);
+    T.expectEq(arr2.size(), 1);
+    T.expectEq(arr1[0].value, i * 10 + 1);
+    T.expectEq(arr2[0].value, i * 10 + 2)
+  };
+
+  // Incremental update inside merged range propagates; outside does not.
+  src.writeArray(ctx, SKStore.IID(4), Array[SKStore.IntFile(400)]);
+  src.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(100)]);
+  ctx.update();
+  T.expectEq(out1.get(ctx, SKStore.IID(4)).value, 401);
+  T.expectEq(out2.get(ctx, SKStore.IID(4)).value, 402);
+  T.expectTrue(out1.maybeGet(ctx, SKStore.IID(1)).isNone())
+}
+
+@test
+fun testMapToDirsExceptionSafety(): void {
+  ctx = SKStore.Context::mcreate{};
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_exn_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(1))],
+  );
+  // 1. Exception during initial applyToDirs must restore arrow/newDirs/reads.
+  savedNewDirs = ctx.newDirs;
+  threwInit = false;
+  try {
+    _ = src.mapToDirs2(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/mtd_exn_init_a/"),
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/mtd_exn_init_b/"),
+      ctx,
+      (_c, _w1, _w2, _k, _vals) ~> invariant_violation("boom init"),
+    )
+  } catch {
+  | _ -> !threwInit = true
+  };
+  T.expectTrue(threwInit);
+  T.expectTrue(ctx.currentArrow().isNone());
+  T.expectEq(ctx.newDirs, savedNewDirs);
+
+  // 2. Exception during incremental update must restore arrow/newDirs/reads.
+  _ = src.mapToDirs2(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_exn_upd_a/"),
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_exn_upd_b/"),
+    ctx,
+    (_c, w1, w2, k, vals) ~> {
+      v = vals.first.value;
+      if (v < 0) invariant_violation("boom update");
+      w1.set(k, SKStore.IntFile(v));
+      w2.set(k, SKStore.IntFile(v))
+    },
+  );
+  ctx.update();
+  src.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(-1)]);
+  threwUpd = false;
+  try {
+    ctx.update()
+  } catch {
+  | _ -> !threwUpd = true
+  };
+  T.expectTrue(threwUpd);
+  T.expectTrue(ctx.currentArrow().isNone())
+}
+
+module end;
