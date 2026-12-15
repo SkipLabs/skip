@@ -745,6 +745,12 @@ fun testParallelContextPreservesDebugMode(): void {
   invariant(output.get(context, SKStore.IID(0)).value == 1)
 }
 
+@gc
+private fun parallelWorkerBuildString(v: Int): String {
+  _scratch = Array::fillBy(32, j -> `scratch-${v}-${j}`);
+  `worker-${v}-${v * 3}`
+}
+
 @test
 fun testParallelMapWorkerObstackGcHooks(): void {
   context = SKStore.Context::mcreate{};
@@ -764,13 +770,9 @@ fun testParallelMapWorkerObstackGcHooks(): void {
         invariant(parallelObstackGcEnabled() != 0);
       };
       // Exercise both string allocation (sk_string_alloc -> SKIP_Obstack_alloc)
-      // and region hooks (SKIP_new_Obstack / SKIP_destroy_Obstack_with_value)
-      // on worker threads.
+      // and a nested @gc region scope on worker threads.
       v = values[0].value;
-      built = SKStore.withRegionValue(() ~> {
-        _scratch = Array::fillBy(32, j -> `scratch-${v}-${j}`);
-        `worker-${v}-${v * 3}`
-      });
+      built = parallelWorkerBuildString(v);
       writer.set(key, SKStore.StringFile(built));
     },
     None(),

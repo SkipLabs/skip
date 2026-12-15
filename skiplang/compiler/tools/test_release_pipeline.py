@@ -204,6 +204,10 @@ untracked fun main(): void {
 class PipelineError(value: Array<Int>) extends Exception {
   fun toString(): String { this.value.size().toString() }
 }
+@gc
+fun allocValues(n: Int): Array<Int> {
+  Array::fill(10000, n)
+}
 untracked fun main(): void {
   for (_ in Range(0, 3)) {
     try {
@@ -211,7 +215,7 @@ untracked fun main(): void {
         (n, previous) = state;
         if (n > 0) invariant(previous[123] == n - 1);
         if (n == 12) throw PipelineError(previous);
-        values = SKStore.withRegionValue(() ~> Array::fill(10000, n));
+        values = allocValues(n);
         Some((n + 1, values))
       })
     } catch {

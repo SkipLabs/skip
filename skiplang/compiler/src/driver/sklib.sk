@@ -224,17 +224,16 @@ private class EncodedSourceJSON(text: String) extends JSON.Value {
 }
 
 // JSON escaping constructs temporary strings for individual characters. Keep
-// those inside one source's region, rather than retaining every source's
+// those inside one source's `@gc` scope, rather than retaining every source's
 // escaping scratch until the whole archive has been written.
+@gc
 private fun encodeSource(source: (String, Int, String)): String {
-  SKStore.withRegionValue(() ~> {
-    (path, mtime, contents) = source;
-    JSON.Object[
-      "path" => JSON.String(path),
-      "mtime" => JSON.IntNumber(mtime),
-      "contents" => JSON.String(contents),
-    ].toString()
-  })
+  (path, mtime, contents) = source;
+  JSON.Object[
+    "path" => JSON.String(path),
+    "mtime" => JSON.IntNumber(mtime),
+    "contents" => JSON.String(contents),
+  ].toString()
 }
 
 mutable class SourceEncodingCache(
