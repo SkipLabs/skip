@@ -43,10 +43,6 @@ run_merge_bot_selftest() {
   bin/merge-bot.sh --selftest
 }
 
-run_ci_sync_repos_selftest() {
-  bin/ci_sync_repos.sh --selftest
-}
-
 run_ci_test_render() {
   PYTHONDONTWRITEBYTECODE=1 python3 ci/test_render.py
 }
@@ -63,22 +59,16 @@ run_benchmarks_test_harness() {
   PYTHONDONTWRITEBYTECODE=1 python3 benchmarks/test_harness.py
 }
 
-run_circleci_test_generate() {
-  .circleci/test_generate_config.sh
-}
-
 run_buildkite_test_generate() {
   .buildkite/test_generate_pipeline.sh
 }
 
 # Ordered longest-first (LPT) so slower selftests start immediately and overlap
-# with shorter checks on 2-core runners (medium.gen2). All checks are read-only
-# on the repository and isolate temporary files in their own temp directories.
+# with shorter checks. All checks are read-only on the repository and isolate
+# temporary files in their own temp directories.
 CHECK_NAMES=(
-  "ci_sync_repos --selftest"
   "merge-bot --selftest"
   ".buildkite/test_generate_pipeline.sh"
-  ".circleci/test_generate_config.sh"
   "shellcheck"
   "ci/test_render.py"
   "benchmarks/test_harness.py"
@@ -86,10 +76,8 @@ CHECK_NAMES=(
   "benchmarks/run.py list"
 )
 CHECK_FUNCS=(
-  run_ci_sync_repos_selftest
   run_merge_bot_selftest
   run_buildkite_test_generate
-  run_circleci_test_generate
   run_shellcheck
   run_ci_test_render
   run_benchmarks_test_harness

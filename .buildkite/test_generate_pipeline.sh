@@ -15,7 +15,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 cd "$root"
-git ls-files -z -- ci .buildkite .circleci bin/ci_select_jobs.sh package.json ':(glob)**/Skargo.toml' \
+git ls-files -z -- ci .buildkite bin/ci_select_jobs.sh package.json ':(glob)**/Skargo.toml' \
   | tar --null -T - -cf - | tar -C "$tmp" -xf -
 mkdir -p "$tmp/ci" "$tmp/.buildkite" "$tmp/bin"
 cp -a "$root/ci/." "$tmp/ci/"
@@ -91,9 +91,9 @@ check "tree-sitter grammar change" \
 check "docker-bake.hcl change triggers check-ci-images and runtime" \
   "check-ci-images native-addon-unreleased skipruntime skipruntime-bun" \
   docker-bake.hcl
-check "sync script change triggers fast-checks only" \
+check "merge-bot change triggers fast-checks only" \
   "fast-checks" \
-  bin/ci_sync_repos.sh
+  bin/merge-bot.sh
 
 # Editing one job in ci/spec.py runs just that job + producer + fast-checks + check-ci-images.
 git checkout -q -B case main

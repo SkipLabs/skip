@@ -95,7 +95,6 @@ NO_CI_JOB_EXCLUDES=(
   ':(exclude)bin/check_ci_images.sh'
   ':(exclude)bin/check_push_access.sh'
   ':(exclude)bin/ci_docker_publish.sh'
-  ':(exclude)bin/ci_sync_repos.sh'
   ':(glob,exclude)bin/release_docker*.sh'
   ':(exclude)sql/Dockerfile'
   ':(exclude)sql/server/core/Dockerfile'
@@ -125,23 +124,15 @@ BIN_TS_JOB_SCRIPTS=(
   bin/check-ts.sh
   bin/build_runtime.sh
   bin/install_runtime.sh
-  bin/native_artifacts_cache_key.sh
-  # Only the npm-cache mark/prune steps; their failures just warn.
-  bin/ci_npm_cache.sh
 )
 # Wraps `skargo test` for the compiler-tests job and every skip-package-tests
 # job.
 BIN_PACKAGE_TEST_SCRIPTS=(
   bin/run-sktest.sh
 )
-# Runs in the skdb job's cache steps, where a failure fails the step.
-BIN_SKDB_SCRIPTS=(
-  bin/ci_skdb_bin_cache.sh
-)
-# Shared CI step helpers called by both CircleCI and Buildkite jobs.
+# CI step helpers called by Buildkite jobs.
 BIN_COMPILER_SCRIPTS=(
   bin/ci_compiler_build.sh
-  bin/ci_stage0_cache.sh
 )
 BIN_COMPILER_TEST_SCRIPTS=(
   bin/ci_compiler_tests.sh
@@ -410,9 +401,6 @@ if ! changed "${BIN_PACKAGE_TEST_SCRIPTS[@]}"; then
   done
   COMPILER_JOBS[compiler-tests]=true
 fi
-if ! changed "${BIN_SKDB_SCRIPTS[@]}"; then
-  SK_CHANGED[sql]=true
-fi
 if ! changed "${BIN_COMPILER_SCRIPTS[@]}"; then
   SK_CHANGED[skiplang/compiler]=true
   SK_CHANGED[skiplang/skargo]=true
@@ -554,7 +542,7 @@ fi
 
 extra_check_ci_images=$extra_spec_check_ci_images
 if ! raw_changed \
-     ci .circleci .buildkite docker-bake.hcl bin/check_ci_images.sh \
+     ci .buildkite docker-bake.hcl bin/check_ci_images.sh \
      .github/workflows/docker-publish.yml; then
   extra_check_ci_images=true
 fi
