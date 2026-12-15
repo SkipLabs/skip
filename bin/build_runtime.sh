@@ -15,10 +15,8 @@ ARCH="${1:-arm64,amd64}"
 
 for arch in ${ARCH//,/ }; do
     out="build/libskipruntime.so-linux-$arch"
-    # SKIP_NATIVE_BUILDS_IF_PRESENT (set by the CircleCI skipruntime job after
-    # restoring the docker-so cache, keyed on these build inputs by
-    # bin/native_artifacts_cache_key.sh) skips the Docker build when the
-    # artifact is already there; on a cache miss the build runs unchanged.
+    # SKIP_NATIVE_BUILDS_IF_PRESENT skips the Docker build when the artifact is
+    # already present in the workspace.
     if [ -n "${SKIP_NATIVE_BUILDS_IF_PRESENT:-}" ] && [ -f "$out" ]; then
         echo "$out present; skipping Docker build (SKIP_NATIVE_BUILDS_IF_PRESENT)"
         continue

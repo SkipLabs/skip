@@ -123,7 +123,7 @@ action=$(jq -r .action <<<"$dec")
        `__WORKTREE__` = `$STATE/work/pr-N` (default
        `~/.cache/<repo>-merge-bot/work/pr-N` (here `~/.cache/skip-merge-bot/work/pr-N`), `__VERDICT_FILE__` =
        `~/.cache/<repo>-merge-bot/verdicts/ci-pr-N`, `__FAILED_CHECKS__` = the
-       failing contexts with their CircleCI URLs, `__BRANCH__`/`__BASE__`).
+       failing contexts with their Buildkite URLs, `__BRANCH__`/`__BASE__`).
        At most `MERGE_BOT_CI_FIX_ATTEMPTS` (default 2) attempts:
        - verdict `OK` → `bin/merge-bot.sh push N` again, back to `wait`.
        - verdict `NONTRIVIAL: <reason>` (or attempts exhausted) → `abort N`,

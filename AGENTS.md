@@ -24,7 +24,7 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 | `www/` | Docusaurus site (`skiplabs.io`); TypeDoc generated from TS sources |
 | `benchmarks/` | Reproducible fine-grained performance/memory/size benchmarks (not run on CI) — see [benchmarks/README.md](benchmarks/README.md) |
 | `bin/` | CI, release, formatting, bootstrap-bump, and merge-bot scripts — see [bin/README.md](bin/README.md) |
-| `ci/`, `.circleci/`, `.buildkite/` | Shared CI job spec (`ci/spec.py`) and renderer (`ci/render.py`) deriving CircleCI and Buildkite pipelines |
+| `.buildkite/` | Buildkite CI entrypoint (`pipeline.yml`) and dynamic pipeline generator (`generate_pipeline.py`) |
 | `.github/workflows/` | Non-gating workflows (`actionlint`, `docs`, `docker-publish`, `bump-bootstrap`, `codeql`) |
 
 ## Commands (from repo root unless noted)
@@ -73,7 +73,7 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 
 ## PRs and AI disclosure
 
-- **PR body**: include summary + motivation. For sensitive paths (`skiplang/compiler/`, `skiplang/prelude/runtime/`, `skiplang/skargo/`, `.circleci/`), describe the validation you ran and note any CI critical-path impact.
+- **PR body**: include summary + motivation. For sensitive paths (`skiplang/compiler/`, `skiplang/prelude/runtime/`, `skiplang/skargo/`, `.buildkite/`), describe the validation you ran and note any CI critical-path impact.
 - **No push-and-merge onto another author's PR**: do not push semantic or API changes (including automated review rewrites) onto another author's PR and merge before they review; put review changes in a separate follow-up PR or wait for the author's explicit sign-off.
 - **No stale verification claims**: any edit to verified code or type declarations invalidates prior verification; never add, retain, or update "verified" or "refused" claims in docs or PR descriptions without re-running the verifier on the final commit (for `skipruntime-ts/typesafety/README.md`, `scripts/check.ts` and `scripts/check-tscert.ts` drift-check every row in CI).
 - **Semver bump required**: any PR changing a Skip package (`Skargo.toml` under `skiplang/`, `sql/`, or `skipruntime-ts/skiplang/`) must bump its `version` in that `Skargo.toml` in the same PR — minor for API/feature changes, patch for fixes.
@@ -81,5 +81,5 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 
 ## CI & deeper docs
 
-- CircleCI gates PRs via `ci/circleci: ci/all-checks`. Doc-only (`*.md`/`*.mdx`) and `.gitignore`-only diffs run no build/test jobs. GitHub Actions `docker-publish` build/merge jobs are skipped on PRs by design.
+- Buildkite gates PRs via `buildkite/skip` (`all-checks`). Doc-only (`*.md`/`*.mdx`) and `.gitignore`-only diffs run no build/test jobs. GitHub Actions `docker-publish` build/merge jobs are skipped on PRs by design.
 - CI time budget (keep full pipeline < 15–20 min), CI Docker image publishing, downstream `skjs` impact, and merge-bot details: [HACKING.md](HACKING.md).

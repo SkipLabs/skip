@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # ci_check_examples.sh — build, start, health-check, and tear down every
-# Docker Compose example app. Shared by CircleCI and Buildkite.
+# Docker Compose example app.
 
 set -euo pipefail
 

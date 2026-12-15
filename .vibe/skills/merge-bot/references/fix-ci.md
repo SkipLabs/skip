@@ -1,6 +1,6 @@
 # CI-fixer brief — PR #__PR__ (__PR_URL__)
 
-(This is skip's brief: it maps skip's `ci/circleci:` jobs to local commands.
+(This is skip's brief: it maps skip's Buildkite jobs to local commands.
 Repos reusing this bot override it via `MERGE_BOT_REFERENCES_DIR` with their
 own CI mapping; files missing there fall back to this one.)
 
@@ -25,7 +25,7 @@ follow it.
 1. `cd __WORKTREE__` and create/reset a local branch, e.g.
    `git switch -C mergebot-fix-pr-__PR__`.
 2. Reproduce the failures locally with the narrowest relevant suite. Mapping
-   from the `ci/circleci:` job names to local commands:
+   from the Buildkite job names to local commands:
    - `fast-checks` → `make check-fmt` and `make check-sh`
    - `compiler` / `compiler-tests` → `cd skiplang/compiler && make STAGE=1` and
      `SKTEST_PROFILE=release SKTEST_JOBS=8 PATH=$PWD/stage1/bin:$PATH ../../bin/run-sktest.sh`
@@ -65,7 +65,7 @@ follow it.
 - Never commit build artifacts or caches (see the don't list in AGENTS.md).
   Put any temporary compile/test outputs in `/tmp` and ensure `git status` is
   completely clean before writing the `OK` verdict.
-- Do not modify `.github/`, `.circleci/`, branch protection, `bin/merge-bot.sh`,
+- Do not modify `.github/`, `.buildkite/`, branch protection, `bin/merge-bot.sh`,
   or this file.
 - Do not "fix" CI by weakening tests, deleting assertions, or editing CI
   config to skip the failing job — fix the code.

@@ -24,12 +24,11 @@ Convenience wrappers are provided for common workflows:
 - `release_docker_ci_images.sh` — push the published images to Docker Hub by hand
 - `release_docker_skdb.sh` — push skdb image
 - `release_docker_skdb_dev_server.sh` — interactive push of dev server
-- `check_ci_images.sh` — check that every image CircleCI or Buildkite pulls is one we publish
+- `check_ci_images.sh` — check that every image Buildkite CI pulls is one we publish
 - `check_push_access.sh` — check the Docker Hub credentials can push every published image
 - `ci_benchmarks.py` — driver for `.github/workflows/benchmarks.yml` (on-demand PR/dispatch runs, weekly same-VM A/B regression detection, and sticky comment/issue reporting)
-- `ci_docker_publish.sh` — shared multi-arch Docker Hub bake + imagetools merge helper used by both GHA and Buildkite
-- `ci_select_jobs.sh` — shared change-impact job selector used by both `.circleci/generate_config.sh` and `.buildkite/generate_pipeline.sh`
-- `ci_sync_repos.sh` — bidirectional upstream ⇄ mirror sync helper (shared with `skjs`)
+- `ci_docker_publish.sh` — multi-arch Docker Hub bake + imagetools merge helper used by `.github/workflows/docker-publish.yml`
+- `ci_select_jobs.sh` — change-impact job selector used by `.buildkite/generate_pipeline.py`
 
 ## Publish the CI images
 
@@ -42,7 +41,7 @@ and manual-trigger criteria.
 
 That group is the single source of truth: the workflow and
 `release_docker_ci_images.sh` both take their image list from it, and
-`check_ci_images.sh` asserts every image CircleCI pulls is in it. Most of it is
+`check_ci_images.sh` asserts every image Buildkite CI pulls is in it. Most of it is
 toolchain images — their final stages contain compiled binaries and apt packages
 but no repo source, so republishing them is not a release.
 

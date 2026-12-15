@@ -27,12 +27,13 @@ command that exceeded them.
 
 ## Sharding in CI
 
-CircleCI's `backend-regressions` job splits the test modules across
-`parallelism` containers. The count is the `shards` parameter of that job in
-`ci/spec.py` (`backend-regressions` `shards`) (default 2); change it only there. Each container runs
-`run_backend_tests.py --shard "$CIRCLE_NODE_INDEX/$CIRCLE_NODE_TOTAL"` with the
-same `--jobs 8` and 14 GiB RSS guard as a single `xlarge.gen2` container, and
-stores its evidence under `backend-regressions/regressions-<index>/`.
+Buildkite's `backend-regressions` job splits the test modules across
+`parallelism` containers. The count is the `shards` field of that job in
+`.buildkite/generate_pipeline.py` (`backend-regressions` `shards`) (default 2);
+change it only there. Each container runs
+`run_backend_tests.py --shard "$BUILDKITE_PARALLEL_JOB/$BUILDKITE_PARALLEL_JOB_COUNT"`
+with `--jobs 8` and a 14 GiB RSS guard, and stores its evidence under
+`.buildkite-artifacts/backend-regressions/regressions-<index>/`.
 
 `--shard INDEX/TOTAL` assigns modules longest first to the least-loaded shard,
 using the `EXPECTED_SECONDS` table in `run_backend_tests.py`. The split is
