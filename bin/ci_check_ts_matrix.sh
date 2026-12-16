@@ -28,10 +28,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # Snapshot the clean workspace sources once before any `tsc` writes `dist/` or
-# `prebuild.mjs` symlinks in the main checkout.
+# `prebuild.mts` symlinks in the main checkout.
 base="$tmp/base"
 mkdir -p "$base/bin"
-cp -p "$REPO/package.json" "$REPO/prebuild.mjs" "$base/"
+cp -p "$REPO/package.json" "$REPO/prebuild.mts" "$REPO/tsconfig.prebuild.json" "$REPO/eslint.prebuild.config.mjs" "$base/"
 cp -p "$REPO/bin/cd_sh" "$REPO/bin/check-ts.sh" "$base/bin/"
 
 while IFS= read -r dir; do
@@ -44,6 +44,8 @@ done < <(
   {
     jq --raw-output '.workspaces[] | select(startswith("examples/") | not)' "$REPO/package.json"
     echo "skipruntime-ts/typesafety"
+    echo "skiplang/prelude/runtime/tests"
+    echo "sql/server/test"
   } | LC_ALL=C sort
 )
 rm -rf "$base/skipruntime-ts/typesafety/tscert/node_modules"

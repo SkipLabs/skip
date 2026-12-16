@@ -367,11 +367,11 @@ fi
 # Makefiles and the BIN_TS_JOB_SCRIPTS above drive those builds. Without this a
 # change to e.g. the lockfile or skipruntime-ts/Makefile runs no CI at all, even
 # though it can break those builds -- so route it to the TS job set.
-# prebuild.mjs links the Skip runtime TS sources into the workspaces whose
+# prebuild.mts links the Skip runtime TS sources into the workspaces whose
 # typecheck/build scripts run it.
 if ! changed \
      Makefile package.json package-lock.json "${BIN_TS_JOB_SCRIPTS[@]}" \
-     skipruntime-ts/Makefile prebuild.mjs; then
+     skipruntime-ts/Makefile prebuild.mts; then
   check_ts=true
   TS_CHANGED[skipruntime-ts]=true
   TS_CHANGED[sql]=true
@@ -409,9 +409,19 @@ if ! changed "${BIN_EXAMPLES_SCRIPTS[@]}"; then
   examples=1
 fi
 
-# skipruntime-ts/typesafety is excluded from npm workspaces, and
+# skipruntime-ts/typesafety, prebuild configs, and standalone *.mts test scripts
+# (plus their tsconfig/eslint/d.ts files) are excluded from npm workspaces, and
 # bin/check-tscert.sh + bin/ci_check_ts_matrix.sh run inside check-ts only.
-if ! changed skipruntime-ts/typesafety "${BIN_CHECK_TS_SCRIPTS[@]}"; then
+if ! changed \
+     skipruntime-ts/typesafety tsconfig.prebuild.json eslint.prebuild.config.mjs \
+     ':(glob)skiplang/prelude/runtime/tests/*.mts' \
+     skiplang/prelude/runtime/tests/tsconfig.json \
+     skiplang/prelude/runtime/tests/eslint.config.mjs \
+     ':(glob)sql/server/test/*.mts' \
+     ':(glob)sql/server/test/*.d.ts' \
+     sql/server/test/tsconfig.json \
+     sql/server/test/eslint.config.mjs \
+     "${BIN_CHECK_TS_SCRIPTS[@]}"; then
   check_ts=true
 fi
 
@@ -434,7 +444,7 @@ fi
 # every *.sh, including the excluded bin/ scripts.
 fast_checks=false
 if git diff --name-only -z --diff-filter=d "$BASE" HEAD -- . "${NON_BUILD_EXCLUDES[@]}" \
-     | grep -zqE '\.(sk|sh|c|cc|cpp|h|hh|hpp|css|gyp|html|js|json|mjs|ts|tsx|py)$|(^|/)\.vscode/extensions\.json$'; then
+     | grep -zqE '\.(sk|sh|c|cc|cpp|h|hh|hpp|css|gyp|html|js|json|mjs|mts|ts|tsx|py)$|(^|/)\.vscode/extensions\.json$'; then
   fast_checks=true
 fi
 

@@ -1,35 +1,45 @@
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
+interface Exports {
+  memory: WebAssembly.Memory;
+  input_string: (len: number) => number;
+  SKIP_String__toFloat_raw: (ptr: number) => number;
+}
+
+const wasmPath = process.argv[2];
+assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
+
 // Mirrors SKIP_js_parse_float in skiplang/prelude/ts/wasm/src/sk_runtime.ts,
 // and counts calls to tell the s2d path from the fallback.
-let memory;
+const state: { memory?: WebAssembly.Memory } = {};
 let fallbacks = 0;
-const SKIP_js_parse_float = (ptr) => {
+const SKIP_js_parse_float = (ptr: number): number => {
   fallbacks++;
-  const size = new Uint32Array(memory.buffer, ptr - 8, 1)[0];
+  const mem = state.memory!;
+  const size = new Uint32Array(mem.buffer, ptr - 8, 1)[0]!;
   return Number(
-    new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, size)),
+    new TextDecoder().decode(new Uint8Array(mem.buffer, ptr, size)),
   );
 };
 
-const { instance } = await WebAssembly.instantiate(
-  readFileSync(process.argv[2]),
-  { env: { SKIP_js_parse_float } },
-);
-({ memory } = instance.exports);
-const { input_string, SKIP_String__toFloat_raw } = instance.exports;
+const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {
+  env: { SKIP_js_parse_float },
+});
+const exports = instance.exports as unknown as Exports;
+state.memory = exports.memory;
+const { input_string, SKIP_String__toFloat_raw } = exports;
 
-function toFloat(str) {
+function toFloat(str: string): number {
   const bytes = new TextEncoder().encode(str);
   const ptr = input_string(bytes.length);
-  new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+  new Uint8Array(state.memory!.buffer, ptr, bytes.length).set(bytes);
   return SKIP_String__toFloat_raw(ptr);
 }
 
 // Number() is correctly rounded, so String.toFloat must agree with it bit for
 // bit (Object.is also tells 0 from -0).
-function check(str, expectFallback) {
+function check(str: string, expectFallback: boolean): void {
   const before = fallbacks;
   const value = toFloat(str);
   assert.ok(

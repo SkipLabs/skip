@@ -1,7 +1,25 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-const mod = await WebAssembly.compile(readFileSync(process.argv[2]));
+interface WasmEHGlobal {
+  Tag: new (...args: unknown[]) => unknown;
+}
+
+interface Exports {
+  test_etry_normal: () => number;
+  test_etry_throw: () => number;
+  test_get_exn: () => number;
+  test_get_recorded_exn_root: () => number;
+  SKIP_clearExn: () => void;
+  __cpp_exception: unknown;
+}
+
+const WasmEH = WebAssembly as unknown as WasmEHGlobal;
+
+const wasmPath = process.argv[2];
+assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
+
+const mod = await WebAssembly.compile(readFileSync(wasmPath));
 const instance = await WebAssembly.instantiate(mod, {});
 const {
   test_etry_normal,
@@ -9,11 +27,11 @@ const {
   test_get_exn,
   test_get_recorded_exn_root,
   SKIP_clearExn,
-  __cpp_exception,
-} = instance.exports;
+  __cpp_exception: cppException,
+} = instance.exports as unknown as Exports;
 
 assert.ok(
-  __cpp_exception instanceof WebAssembly.Tag,
+  cppException instanceof WasmEH.Tag,
   "__cpp_exception tag must be exported",
 );
 assert.equal(

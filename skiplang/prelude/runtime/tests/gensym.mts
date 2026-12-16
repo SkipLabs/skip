@@ -1,10 +1,15 @@
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
-const { instance } = await WebAssembly.instantiate(
-  readFileSync(process.argv[2]),
-);
-const { test_gensym } = instance.exports;
+interface Exports {
+  test_gensym: (largerThan: bigint) => bigint;
+}
+
+const wasmPath = process.argv[2];
+assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
+
+const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath));
+const { test_gensym } = instance.exports as unknown as Exports;
 
 // Monotonic progression starting from 1 when largerThan = 0.
 assert.equal(test_gensym(0n), 1n);

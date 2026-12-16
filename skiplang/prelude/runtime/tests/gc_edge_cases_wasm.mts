@@ -1,27 +1,54 @@
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
-const wasmBytes = readFileSync(process.argv[2]);
+type SimpleTestName =
+  | "test_w1_quarantine_isolation"
+  | "test_w2_fresh_block_reentrant_oom"
+  | "test_w3_large_alloc_reentrant_oom"
+  | "test_w6_single_major_gc_on_oom"
+  | "test_w7_runWithGc_region_reclaim"
+  | "test_w9_copy_roots_inflight_obj"
+  | "test_w12_copy_forward_size_wrap"
+  | "test_w13_minor_gc_oom_safe_young_set";
+
+interface Exports extends Record<SimpleTestName, () => number> {
+  test_w4_write_barrier_no_reentrant_gc: () => void;
+  test_w4_write_barrier_check: () => number;
+  test_w5_intern_oom_trigger: () => void;
+  test_w5_intern_oom_check: () => number;
+  test_w8_void_exit_oom_trigger: () => void;
+  test_w8_void_exit_oom_check: () => number;
+  test_w10_major_early_oom_trigger: () => void;
+  test_w10_major_early_oom_check: () => number;
+  test_w11_string_alloc_overflow: () => void;
+}
+
+const wasmPath = process.argv[2];
+assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
+
+const wasmBytes = readFileSync(wasmPath);
 const wasmModule = new WebAssembly.Module(wasmBytes);
 
 class SimulatedOomError extends Error {
-  constructor(code) {
+  readonly code: number;
+
+  constructor(code: number) {
     super(`OOM(${code})`);
     this.code = code;
   }
 }
 
-function freshInstance() {
+function freshInstance(): Exports {
   return new WebAssembly.Instance(wasmModule, {
     env: {
-      js_throw_oom(code) {
+      js_throw_oom(code: number): never {
         throw new SimulatedOomError(code);
       },
     },
-  }).exports;
+  }).exports as unknown as Exports;
 }
 
-for (const fn of [
+const simpleTests: readonly SimpleTestName[] = [
   "test_w1_quarantine_isolation",
   "test_w2_fresh_block_reentrant_oom",
   "test_w3_large_alloc_reentrant_oom",
@@ -30,7 +57,9 @@ for (const fn of [
   "test_w9_copy_roots_inflight_obj",
   "test_w12_copy_forward_size_wrap",
   "test_w13_minor_gc_oom_safe_young_set",
-]) {
+];
+
+for (const fn of simpleTests) {
   const exp = freshInstance();
   assert.equal(exp[fn](), 0, `${fn} failed`);
 }
@@ -42,7 +71,7 @@ for (const fn of [
   let threwOom = false;
   try {
     exp.test_w4_write_barrier_no_reentrant_gc();
-  } catch (e) {
+  } catch (e: unknown) {
     if (e instanceof SimulatedOomError) threwOom = true;
     else throw e;
   }
@@ -56,7 +85,7 @@ for (const fn of [
   let threwOom = false;
   try {
     exp.test_w5_intern_oom_trigger();
-  } catch (e) {
+  } catch (e: unknown) {
     if (e instanceof SimulatedOomError) threwOom = true;
     else throw e;
   }
@@ -78,7 +107,7 @@ for (const fn of [
   let threwOom = false;
   try {
     exp.test_w10_major_early_oom_trigger();
-  } catch (e) {
+  } catch (e: unknown) {
     if (e instanceof SimulatedOomError) threwOom = true;
     else throw e;
   }
@@ -92,7 +121,7 @@ for (const fn of [
   let oomCode = -1;
   try {
     exp.test_w11_string_alloc_overflow();
-  } catch (e) {
+  } catch (e: unknown) {
     if (e instanceof SimulatedOomError) oomCode = e.code;
     else throw e;
   }

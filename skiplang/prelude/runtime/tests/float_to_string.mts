@@ -1,23 +1,32 @@
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
-const { instance } = await WebAssembly.instantiate(
-  readFileSync(process.argv[2]),
-);
-const { memory, SKIP_Float_toStringShortest } = instance.exports;
+interface Exports {
+  memory: WebAssembly.Memory;
+  SKIP_Float_toStringShortest: (value: number) => number;
+}
 
-function format(value) {
+const wasmPath = process.argv[2];
+assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
+
+const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath));
+const { memory, SKIP_Float_toStringShortest } =
+  instance.exports as unknown as Exports;
+
+function format(value: number): string {
   const ptr = SKIP_Float_toStringShortest(value);
-  const size = new Uint32Array(memory.buffer, ptr - 8, 1)[0];
+  const size = new Uint32Array(memory.buffer, ptr - 8, 1)[0]!;
   return new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, size));
 }
 
 // The expected output from JS: the same shortest round-trip digits as
 // Number.prototype.toString, laid out in Skip's conventions (fixed notation for
 // 1e-4 <= value < 1e15, ".0" for integers, exponents e+N, e-0N and e-NN).
-function expected(value) {
+function expected(value: number): string {
   if (value === 0) return "0.0";
-  const [mantissa, exp] = value.toExponential().split("e");
+  const parts = value.toExponential().split("e");
+  const mantissa = parts[0]!;
+  const exp = parts[1]!;
   const digits = mantissa.replace(".", "");
   const e = Number(exp);
   if (e >= -4 && e <= 14) {
@@ -26,10 +35,10 @@ function expected(value) {
     return `${int}.${digits.slice(e + 1) || "0"}`;
   }
   const exponent = e < 0 ? (e > -10 ? `e-0${-e}` : `e${e}`) : `e+${e}`;
-  return `${digits[0]}.${digits.slice(1) || "0"}${exponent}`;
+  return `${digits[0]!}.${digits.slice(1) || "0"}${exponent}`;
 }
 
-function check(value) {
+function check(value: number): void {
   const got = format(value);
   assert.equal(got, expected(value), `formatting ${value}`);
   assert.ok(Object.is(Number(got), value), `${got} does not round-trip`);
@@ -67,7 +76,7 @@ for (const value of [
 
 // xorshift64, so failures are reproducible.
 let state = 0x2545f4914f6cdd1dn;
-function next() {
+function next(): bigint {
   state ^= (state << 13n) & 0xffffffffffffffffn;
   state ^= state >> 7n;
   state ^= (state << 17n) & 0xffffffffffffffffn;

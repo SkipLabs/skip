@@ -1,13 +1,22 @@
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
-const { instance } = await WebAssembly.instantiate(
-  readFileSync(process.argv[2]),
-);
-const { memory, input_buffer, parse, result } = instance.exports;
+interface Exports {
+  memory: WebAssembly.Memory;
+  input_buffer: () => number;
+  parse: (len: number) => number;
+  result: () => number;
+}
+
+const wasmPath = process.argv[2];
+assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
+
+const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath));
+const { memory, input_buffer, parse, result } =
+  instance.exports as unknown as Exports;
 const SUCCESS = 0;
 
-function s2d(str) {
+function s2d(str: string): { status: number; value: number } {
   const bytes = new TextEncoder().encode(str);
   assert.ok(bytes.length <= 64, str);
   new Uint8Array(memory.buffer, input_buffer(), bytes.length).set(bytes);
@@ -16,7 +25,7 @@ function s2d(str) {
 
 // Number() is correctly rounded, so s2d must agree with it bit for bit
 // (Object.is also tells 0 from -0).
-function check(str) {
+function check(str: string): void {
   const { status, value } = s2d(str);
   assert.equal(status, SUCCESS, `s2d status for ${str}`);
   assert.ok(
@@ -65,13 +74,13 @@ assert.notEqual(s2d("99999999999999999999").status, SUCCESS);
 
 // xorshift64, so failures are reproducible.
 let state = 0x9e3779b97f4a7c15n;
-function next() {
+function next(): bigint {
   state ^= (state << 13n) & 0xffffffffffffffffn;
   state ^= state >> 7n;
   state ^= (state << 17n) & 0xffffffffffffffffn;
   return state;
 }
-const below = (n) => Number(next() % BigInt(n));
+const below = (n: number): number => Number(next() % BigInt(n));
 
 // Random decimal strings with up to 17 digits and exponents across, and
 // beyond, the double range.
@@ -81,7 +90,7 @@ for (let i = 0; i < 100000; i++) {
   let str = below(2) ? "-" : "";
   for (let d = 0; d < ndigits; d++) {
     if (d === dot && d > 0) str += ".";
-    str += below(10);
+    str += String(below(10));
   }
   if (below(3)) str += `e${below(700) - 350}`;
   check(str);
