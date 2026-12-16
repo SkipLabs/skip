@@ -1056,6 +1056,97 @@ int main(void) {
     unlink(bpath4);
   }
 
+  // 9. Cross-binary reload BFS (`sk_heap_has_live_bad_layout`) must skip
+  //    @tagged_int immediates stored in ref-mask slots even when their bit
+  //    pattern falls inside [BOTTOM_ADDR, ginfo->head) (regression for
+  //    unaligned pointer deref / SIGSEGV when #2103 combines with #2142).
+  {
+    char path9[512];
+    char bpath9[528];
+    snprintf(path9, sizeof(path9), "%s/t9.db", dir);
+    snprintf(bpath9, sizeof(bpath9), "%s.blobs", path9);
+
+    sk_runtime_type_desc_t cat9_b1[2] = {
+        {.class_hash = 0x1111222233334444ULL,
+         .layout_hash = 0x9999000000000001ULL,
+         .transitive_code_hash = 0x9999000000000002ULL,
+         .vtable_addr = g_pair_vtable_b1,
+         .singleton_addr = NULL,
+         .flags = SK_TYPE_FLAG_HAS_REFS,
+         .vtable_slots = 1},
+        {.class_hash = 0x9999888877776666ULL,
+         .layout_hash = 0xAAAA000000000001ULL,
+         .transitive_code_hash = 0xAAAA000000000002ULL,
+         .vtable_addr = g_unit_vtable_b1,
+         .singleton_addr = NULL,
+         .flags = 0,
+         .vtable_slots = 0},
+    };
+    // Binary 2 changes layout_hash of the UNUSED second type, forcing
+    // `sk_heap_has_live_bad_layout` to walk `ginfo->contexts`.
+    sk_runtime_type_desc_t cat9_b2[2] = {
+        {.class_hash = 0x1111222233334444ULL,
+         .layout_hash = 0x9999000000000001ULL,
+         .transitive_code_hash = 0x9999000000000002ULL,
+         .vtable_addr = g_pair_vtable_b2,
+         .singleton_addr = NULL,
+         .flags = SK_TYPE_FLAG_HAS_REFS,
+         .vtable_slots = 1},
+        {.class_hash = 0x9999888877776666ULL,
+         .layout_hash = 0xBBBB000000000001ULL,
+         .transitive_code_hash = 0xBBBB000000000002ULL,
+         .vtable_addr = g_unit_vtable_b2,
+         .singleton_addr = NULL,
+         .flags = 0,
+         .vtable_slots = 0},
+    };
+
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+      SKIP_register_type_catalog(cat9_b1, 2);
+      sk_create_mapping(path9, 64ULL * 1024 * 1024);
+      sk_global_lock();
+      sk_saved_obstack_t* saved = SKIP_new_Obstack();
+      sk_class_inst_t* rp = (sk_class_inst_t*)SKIP_Obstack_alloc(
+          sizeof(void*) + 2 * sizeof(void*));
+      rp->vtable = g_pair_vtable_b1;
+      // Encode a @tagged_int immediate whose bit pattern lies inside
+      // [g_base, g_head) with tag bit 0 set.
+      void* tagged_in_heap = (void*)(((uintptr_t)ginfo + 64) | (uintptr_t)1);
+      ((void**)rp->data)[0] = tagged_in_heap;
+      ((void**)rp->data)[1] = NULL;
+      char* p_root = (char*)SKIP_intern_shared(rp->data);
+      assert(((void**)p_root)[0] == tagged_in_heap);
+      ginfo->contexts = p_root;
+      SKIP_destroy_Obstack(saved);
+      sk_global_unlock();
+      sk_persist_consts();
+      _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    flip_build_id_byte(path9);
+
+    child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+      SKIP_register_type_catalog(cat9_b2, 2);
+      sk_load_mapping(path9);
+      assert(ginfo->contexts != NULL);
+      void* expected_tagged = (void*)(((uintptr_t)ginfo + 64) | (uintptr_t)1);
+      assert(((void**)ginfo->contexts)[0] == expected_tagged);
+      _exit(0);
+    }
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    unlink(path9);
+    unlink(bpath9);
+  }
+
   rmdir(dir);
   printf("persistent_type_catalog: OK\n");
   return 0;
