@@ -114,6 +114,11 @@
 #   MERGE_BOT_NOTIFY         Optional alert when a PR is un-queued for human
 #                            intervention: 1 (macOS Notification / notify-send),
 #                            bell (terminal BEL), or 0 (default: off)
+#   BUILDKITE_API_TOKEN      Optional Buildkite API token (`read_builds` scope;
+#                            also read from MERGE_BOT_BUILDKITE_TOKEN or
+#                            ~/.config/bk.yaml). When set, pending Buildkite
+#                            builds show live per-job counts (`14/34 jobs`);
+#                            otherwise they show `bk #<num> <elapsed>/~<est>`.
 #   -h, --help           Show this help
 #
 # Exit codes: 0 ok/merged, 1 usage error, 10 conflicts or non-trivial skip,
