@@ -32,11 +32,49 @@ void SKIP_print_stack_trace() {
 void SKIP_print_last_exception_stack_trace_and_exit(void*) {
   todo("Not implemented", "SKIP_print_last_exception_stack_trace_and_exit");
 }
-void SKIP_unreachableMethodCall(void* msg, void*) {
-  todo("Unreachable method call", msg);
+static size_t sk_cstrlen(const char* s) {
+  if (s == NULL) return 0;
+  size_t len = 0;
+  while (s[len] != '\0') {
+    len++;
+  }
+  return len;
 }
-void SKIP_unreachableWithExplanation(void* explanation) {
-  todo("Unreachable", explanation);
+
+// Weak fallbacks for stage0 bootstrap binaries and standalone C runtime tests
+// that do not link Exception.sk's strong `@cpp_export` definitions.
+__attribute__((weak, noreturn)) void SKIP_throw_UnreachableMethodCall(
+    char* msg) {
+#ifdef SKIP64
+  fprintf(stderr, "Unreachable method call: %.*s\n",
+          (int)SKIP_String_byteSize(msg), msg);
+#else
+  (void)msg;
+#endif
+  SKIP_throw_cruntime(ERROR_TODO);
+}
+
+__attribute__((weak, noreturn)) void SKIP_throw_UnreachableWithExplanation(
+    char* why) {
+#ifdef SKIP64
+  fprintf(stderr, "Unreachable: %.*s\n", (int)SKIP_String_byteSize(why), why);
+#else
+  (void)why;
+#endif
+  SKIP_throw_cruntime(ERROR_TODO);
+}
+
+__attribute__((noreturn)) void SKIP_unreachableMethodCall(const char* msg,
+                                                          void* obj) {
+  (void)obj;
+  const char* s = msg != NULL ? msg : "";
+  SKIP_throw_UnreachableMethodCall(sk_string_create(s, sk_cstrlen(s)));
+}
+
+__attribute__((noreturn)) void SKIP_unreachableWithExplanation(
+    const char* explanation) {
+  const char* s = explanation != NULL ? explanation : "";
+  SKIP_throw_UnreachableWithExplanation(sk_string_create(s, sk_cstrlen(s)));
 }
 
 void SKIP_Obstack_vectorUnsafeSet(char** arr, char* x) {
