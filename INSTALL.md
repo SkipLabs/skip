@@ -1,5 +1,7 @@
 # Installation instructions
 
+> **Mistral engineers (Docker / Blokhus):** you can skip local dependency setup and use the prebuilt multi-arch CI image `mistralaishared.azurecr.io/skip/ci:latest` directly on your laptop, Linux machine, or Blokhus sandbox — see [HACKING.md](HACKING.md#using-the-internal-ci-image-locally-and-on-blokhus).
+
 ## Skiplang tool chain
 
 ### Dependencies

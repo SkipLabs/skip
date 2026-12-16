@@ -5,8 +5,8 @@
 # non-shallow submodule clones), checks out via /opt/ci-tools/bin/warden-cli,
 # and uploads the dynamically generated pipeline.
 #
-# To bump the CI image tag for all jobs, update `image:` on `setup` below —
-# `.buildkite/generate_pipeline.py` reads the pinned image from this file.
+# All jobs inherit the `image:` configured on `setup` below —
+# `.buildkite/generate_pipeline.py` reads it directly from this file.
 
 agents:
   queue: ci-swedencentral-canary
@@ -18,7 +18,7 @@ steps:
     agents:
       queue: ci-swedencentral-canary
       resource_class: x86-1x2gi
-    image: mistralaibase.azurecr.io/dockerhub/skiplabs/ci:20261214-804df88ae522
+    image: mistralaishared.azurecr.io/skip/ci:latest
     env:
       BUILDKITE_SKIP_CHECKOUT: "true"
     secrets:

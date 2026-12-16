@@ -8,6 +8,7 @@ Contributor guide for CI, Docker image publishing, the merge bot, and local pack
 - [Code formatting](#code-formatting)
 - [Continuous integration](#continuous-integration)
 - [Publishing CI Docker images](#publishing-ci-docker-images)
+- [Using the internal CI image locally and on Blokhus](#using-the-internal-ci-image-locally-and-on-blokhus)
 - [Merge bot](#merge-bot)
 - [Building skip client in Docker against unreleased skip packages](#building-skip-client-in-docker-against-unreleased-skip-packages)
 - [Migrating branches from before the history rewrite](#migrating-branches-from-before-the-history-rewrite)
@@ -29,7 +30,7 @@ PR CI runs on Buildkite (`ci-swedencentral-canary`):
 
 - `.buildkite/pipeline.yml` runs the `setup` step (Warden checkout via `/opt/ci-tools/bin/warden-cli`, then `.buildkite/generate_pipeline.sh` -> `.buildkite/generate_pipeline.py`), backed by the change-impact selector (`bin/ci_select_jobs.sh`) and step helpers (`bin/ci_*.sh`), reporting a single build-level `buildkite/skip` status.
 - `.buildkite/test_generate_pipeline.sh` and `.buildkite/test_generate_pipeline.py` validate the generated YAML and job selection as part of `make check-sh`.
-- All Buildkite jobs run inside the `skiplabs/ci` image pinned on `setup` in `.buildkite/pipeline.yml` (bumping the tag is a one-line edit there).
+- All Buildkite jobs run inside `mistralaishared.azurecr.io/skip/ci:latest` (configured on `setup` in `.buildkite/pipeline.yml`, built multi-arch from `main` by `skip-docker-publish`).
 
 #### CI time budget
 
@@ -69,15 +70,18 @@ encourages batching unrelated changes.
 
 ### Publishing CI Docker images
 
-Buildkite jobs run inside the pinned `skiplabs/ci` image mirrored from the
-`ci` group in `docker-bake.hcl`. Those images carry a prebuilt stage0 compiler
-(`skc`, `skargo`, `skfmt`) built from the pinned `skiplang/compiler/bootstrap`
-submodule, plus the apt/npm/pip tooling from `bin/apt-install.sh` and the
-Dockerfiles. `docker-publish` rebuilds them from `main` on every push that
-changes an image input (see the `push` paths in
-`.github/workflows/docker-publish.yml`), and can also be triggered manually via
-`workflow_dispatch`, so between runs CI uses the images from the last
-successful publish.
+Buildkite jobs run inside `mistralaishared.azurecr.io/skip/ci:latest`, built
+multi-arch (`linux/amd64` + `linux/arm64`) from the `ci-image` target in
+`docker-bake.hcl`. It carries a prebuilt stage0 compiler (`skc`, `skargo`,
+`skfmt`) built from the pinned `skiplang/compiler/bootstrap` submodule, plus the
+apt/npm/pip/Playwright tooling from `bin/apt-install.sh` and the Dockerfiles.
+
+The main-only Buildkite `skip-docker-publish` pipeline
+(`.buildkite/docker-publish.yml` -> `.buildkite/generate_docker_publish.py`)
+rebuilds and publishes `mistralaishared.azurecr.io/skip/ci:latest` and
+`:<YYYYMMDD>-<sha>` automatically on every `main` push that touches a Docker
+input (`DOCKER_INPUT_PATHSPECS`), and can also be triggered manually via the
+Buildkite UI or API (or `SKIP_DOCKER_PUBLISH_FORCE=1`).
 
 The image's stage0 toolchain is built by `make STAGE=0` in the root
 `Dockerfile` from `skiplang/compiler` **and the prelude it builds**, so all of
@@ -126,7 +130,7 @@ published only by the manual `docker-publish-skdb` workflow, as a release.
 
 #### Downstream: skjs
 
-[skjs](https://github.com/SkipLabs/skjs) depends on both. Its CI runs in `skiplabs/skip:latest`, and it clones this repository's
+[skjs](https://github.com/mistralai/skjs) depends on both. Its CI runs in `mistralaishared.azurecr.io/skip/ci:latest`, and it clones this repository's
 `main` next to it (`../skip`) for `std`, `cli`, `cc` and `sktest`. So skjs
 builds this repository's current `main` sources with the compiler from the last
 published image. A compiler or runtime change can therefore break skjs on
@@ -137,6 +141,55 @@ skargo, also test skjs against it: check out skjs next to this branch as
 `../skip` and run `make test`, or run skjs's CI against the branch. After a
 publish that changes the toolchain, check that skjs's next CI run on `main` is
 still green.
+
+### Using the internal CI image locally and on Blokhus
+
+`mistralaishared.azurecr.io/skip/ci:latest` is a multi-arch (`linux/amd64` and
+`linux/arm64`) image containing the full Skiplang stage0 toolchain (`skc`,
+`skargo`, `skfmt`), LLVM 20, Node/Playwright (`PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright`),
+Python/formatters, and SKDB dependencies. Use it instead of installing native
+dependencies locally.
+
+#### Laptop or Linux machine
+
+Requires a Mistral Azure account with `AcrPull` on `mistralaishared` (request
+via `#it` if `az login` fails):
+
+```bash
+az login
+az acr login --name mistralaishared
+docker pull mistralaishared.azurecr.io/skip/ci:latest
+
+# Open an interactive shell mounted on your checkout
+docker run --rm -it -v "$PWD:/work" -w /work mistralaishared.azurecr.io/skip/ci:latest bash
+```
+
+On Apple Silicon macOS (Colima / Docker Desktop), `docker pull` automatically
+fetches the native `linux/arm64` variant. To pin a specific build instead of
+`:latest`, use one of the immutable `:<YYYYMMDD>-<sha>` tags published by
+`skip-docker-publish`.
+
+When developing `skjs` against a sibling `../skip` checkout, pass the image to
+the Docker Make targets:
+
+```bash
+make test-in-docker DOCKER_IMAGE=mistralaishared.azurecr.io/skip/ci:latest
+```
+
+#### Blokhus sandboxes
+
+Blokhus natively supports pulling from `mistralaishared.azurecr.io`, so you can
+pass the image directly when creating a sandbox (see Blokhus docs at
+`https://blokhus-ui.cheetah-koi.ts.net/docs`):
+
+```python
+from blokhus import Sandbox
+
+async with await Sandbox.create(
+    image="mistralaishared.azurecr.io/skip/ci:latest",
+) as sandbox:
+    ...
+```
 
 ### Merge bot
 
