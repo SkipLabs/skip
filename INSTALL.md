@@ -32,11 +32,15 @@ stored in `.sklib` archives.
 ### Building the toolchain
 
 ```sh
-git clone --recursive https://github.com/SkipLabs/skip.git
+git clone --recursive https://github.com/mistralai/skip.git
 cd skip
 cd skiplang/compiler
 make
 ```
+
+> **Private submodule auth:** `skiplang/compiler/bootstrap` points to the private `mistralai/skiplang-bootstrap` repository. Ensure GitHub HTTPS (`gh auth setup-git`) or SSH credentials are configured before cloning.
+>
+> Migrating an existing `SkipLabs/skip` checkout, downstream repo (such as Mistigri), or feature branch? See [docs/migrating-from-skiplabs.md](docs/migrating-from-skiplabs.md).
 
 ### Installing the toolchain
 
