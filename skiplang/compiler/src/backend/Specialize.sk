@@ -1036,88 +1036,118 @@ fun graph(
     ),
   );
   rev = SKStore.FixpointDir::revisionHandle(closureName);
-  // Direct 1-to-1 reactive maps from `closure` so adding/removing one
-  // instance or class only touches that key (O(Δ) instead of rescanning all
-  // reachable entries on every structural edit).
-  instances = closure.map(
-    ReactiveModel.InstanceKey::keyType,
-    ReactiveModel.InstanceFile::type,
-    context,
-    ReactiveModel.dirName("specialize", "instances"),
-    (_context, writer, _key, values) ~>
+  // Single 5-output pure fan-out from `closure` so adding/removing one
+  // instance or class touches only that key in one pass instead of 5 sibling
+  // scans over the entire reachability closure.
+  (
+    instances,
+    classes,
+    finalEntries,
+    concreteById,
+    rawTypeSwitchTargets,
+  ) = mapToDirs(closure, context, out -> {
+    instSlot = out.add(
+      ReactiveModel.InstanceKey::keyType,
+      ReactiveModel.InstanceFile::type,
+      ReactiveModel.dirName("specialize", "instances"),
+    );
+    clsSlot = out.add(
+      ReactiveModel.ClassKey::keyType,
+      ReactiveModel.LiveClassFile::type,
+      ReactiveModel.dirName("specialize", "classes"),
+    );
+    finalSlot = out.add(
+      SKStore.SID::keyType,
+      DispatchEntryFile::type,
+      ReactiveModel.dirName("specialize", "finalEntries"),
+    );
+    concSlot = out.add(
+      SKStore.SID::keyType,
+      SKStore.IntFile::type,
+      ReactiveModel.dirName("specialize", "concreteById"),
+    );
+    tsSlot = out.add(
+      SKStore.SID::keyType,
+      ReactiveModel.TypeSwitchTargetFile::type,
+      ReactiveModel.dirName("specialize", "rawTypeSwitchTargets"),
+    );
+    out.map((_r, w, _key, values) ~>
       values.first match {
-      | RFInst(instance, _, _) ->
-        writer.set(
+      | RFInst(instance, finals, targets) ->
+        w.set(
+          instSlot,
           ReactiveModel.InstanceKey::create(instance),
           ReactiveModel.InstanceFile(instance),
-        )
-      | _ -> void
-      }
-    ,
-  );
-  classes = closure.map(
-    ReactiveModel.ClassKey::keyType,
-    ReactiveModel.LiveClassFile::type,
-    context,
-    ReactiveModel.dirName("specialize", "classes"),
-    (_context, writer, _key, values) ~>
-      values.first match {
-      | RFClass(typ, _, concrete, _) ->
-        writer.set(
+        );
+        for (e in finals) {
+          w.append(finalSlot, SKStore.SID(e.cls), DispatchEntryFile(e))
+        };
+        for (t in targets) {
+          w.append(
+            tsSlot,
+            SKStore.SID(t.generic.nameStr()),
+            ReactiveModel.TypeSwitchTargetFile(
+              t,
+              ReactiveModel.specializedTypeKey(t),
+            ),
+          )
+        }
+      | RFClass(typ, id, concrete, lambdaDisp) ->
+        w.set(
+          clsSlot,
           ReactiveModel.ClassKey::create(typ),
           ReactiveModel.LiveClassFile(typ, concrete),
-        )
-      | _ -> void
-      }
-    ,
-  );
-  // The method tables and the single implementations of virtual calls,
-  // per key: an edit only recomputes the classes and calls whose entries
-  // or join matches changed.
-  finalEntries = closure.map(
-    SKStore.SID::keyType,
-    DispatchEntryFile::type,
-    context,
-    ReactiveModel.dirName("specialize", "finalEntries"),
-    (_context, writer, _key, values) ~>
-      values.first match {
-      | RFInst(_, finals, _) ->
-        for (e in finals) {
-          writer.append(SKStore.SID(e.cls), DispatchEntryFile(e))
-        }
-      | RFClass(_, _, _, lambdaDisp) ->
+        );
         lambdaDisp.each(e ->
-          writer.set(SKStore.SID(e.cls), DispatchEntryFile(e))
-        )
+          w.set(finalSlot, SKStore.SID(e.cls), DispatchEntryFile(e))
+        );
+        if (concrete) {
+          w.set(concSlot, SKStore.SID(id), SKStore.IntFile(1))
+        }
       | RFVirtual _
       | RFInhabitedQuery _
       | RFInhabited _
       | RFFinalBase _ ->
         void
       }
-    ,
-  );
-  joinEntries = joinDispatches.map(
-    SKStore.SID::keyType,
-    JoinDispatchFile::type,
-    context,
-    ReactiveModel.dirName("specialize", "joinEntries"),
+    );
+    (
+      instSlot.handle,
+      clsSlot.handle,
+      finalSlot.handle,
+      concSlot.handle,
+      tsSlot.handle,
+    )
+  });
+  (joinEntries, joinsByCall) = mapToDirs(joinDispatches, context, out -> {
+    jeSlot = out.add(
+      SKStore.SID::keyType,
+      JoinDispatchFile::type,
+      ReactiveModel.dirName("specialize", "joinEntries"),
+    );
+    jcSlot = out.add(
+      SKStore.SID::keyType,
+      JoinDispatchFile::type,
+      ReactiveModel.dirName("specialize", "joinsByCall"),
+    );
     // A join pair can publish several entries, and an instance several
     // entries of one class: `append`, not `set`.
-    (_context, writer, _key, values) ~>
+    out.map((_r, w, _key, values) ~>
       for (jd in values) {
         if (!jd.isFinalBase && jd.target.isSome()) {
-          writer.append(SKStore.SID(jd.cls), jd)
-        }
+          w.append(jeSlot, SKStore.SID(jd.cls), jd)
+        };
+        w.append(jcSlot, SKStore.SID(jd.callKey), jd)
       }
-    ,
-  );
-  dispatch = closure.map(
+    );
+    (jeSlot.handle, jcSlot.handle)
+  });
+  dispatch = closure.mapPure(
     ReactiveModel.ClassKey::keyType,
     ReactiveModel.DispatchFile::type,
     context,
     ReactiveModel.dirName("specialize", "dispatch"),
-    (context, writer, _key, values) ~>
+    (r, writer, _key, values) ~>
       values.first match {
       | RFClass(typ, _, true, _) ->
         id = SKStore.SID(ReactiveModel.classIdentity(typ));
@@ -1137,13 +1167,13 @@ fun graph(
           String,
           ReactiveModel.DispatchEntry,
         >[];
-        for (f in finalEntries.getArray(context, id)) {
+        for (f in r.getArray(finalEntries, id)) {
           bySelector.set(
             entryKey(f.value.selector, f.value.expectedReturns),
             f.value,
           )
         };
-        for (jd in joinEntries.getArray(context, id)) {
+        for (jd in r.getArray(joinEntries, id)) {
           jd.target.each(target -> {
             exp = Some(jd.expectedReturns);
             bySelector.set(
@@ -1164,44 +1194,22 @@ fun graph(
       }
     ,
   );
-  joinsByCall = joinDispatches.map(
-    SKStore.SID::keyType,
-    JoinDispatchFile::type,
-    context,
-    ReactiveModel.dirName("specialize", "joinsByCall"),
-    (_context, writer, _key, values) ~>
-      for (jd in values) writer.append(SKStore.SID(jd.callKey), jd)
-    ,
-  );
-  concreteById = closure.map(
-    SKStore.SID::keyType,
-    SKStore.IntFile::type,
-    context,
-    ReactiveModel.dirName("specialize", "concreteById"),
-    (_context, writer, _key, values) ~>
-      values.first match {
-      | RFClass(_, id, true, _) ->
-        writer.set(SKStore.SID(id), SKStore.IntFile(1))
-      | _ -> void
-      }
-    ,
-  );
   // One row per devirtualized call: a virtual call whose receiver is not
   // itself a live concrete class, and whose subtype dispatches all exist
   // and share a single target. A body only depends on the rows of its own
   // calls, and only changes when one of them does.
-  devirtualized = closure.map(
+  devirtualized = closure.mapPure(
     SKStore.SID::keyType,
     ReactiveModel.DevirtualizedFile::type,
     context,
     ReactiveModel.dirName("specialize", "devirtualized"),
-    (context, writer, _key, values) ~>
+    (r, writer, _key, values) ~>
       values.first match {
       | RFVirtual(callKey, receiverId, _) ->
-        if (concreteById.maybeGet(context, SKStore.SID(receiverId)).isNone()) {
-          targets = joinsByCall
-            .getArray(context, SKStore.SID(callKey))
-            .map(jd -> jd.target);
+        if (r.maybeGet(concreteById, SKStore.SID(receiverId)).isNone()) {
+          targets = r.getArray(joinsByCall, SKStore.SID(callKey)).map(jd ->
+            jd.target
+          );
           if (!targets.isEmpty()) {
             targets[0].each(first -> {
               firstStr = first.toString();
@@ -1219,7 +1227,7 @@ fun graph(
           }
         }
       | RFFinalBase(callKey) ->
-        entries = joinsByCall.getArray(context, SKStore.SID(callKey));
+        entries = r.getArray(joinsByCall, SKStore.SID(callKey));
         if (!entries.isEmpty()) {
           entries[0].target.each(target ->
             writer.set(
@@ -1232,35 +1240,14 @@ fun graph(
       }
     ,
   );
-  rawTypeSwitchTargets = closure.map(
-    SKStore.SID::keyType,
-    ReactiveModel.TypeSwitchTargetFile::type,
-    context,
-    ReactiveModel.dirName("specialize", "rawTypeSwitchTargets"),
-    (_context, writer, _key, values) ~>
-      values.first match {
-      | RFInst(_, _, targets) ->
-        for (t in targets) {
-          writer.append(
-            SKStore.SID(t.generic.nameStr()),
-            ReactiveModel.TypeSwitchTargetFile(
-              t,
-              ReactiveModel.specializedTypeKey(t),
-            ),
-          )
-        }
-      | _ -> void
-      }
-    ,
-  );
   // Deduplicate and sort targets per generic class so editing one of several
   // functions testing the same specialized type does not invalidate layouts.
-  typeSwitchTargets = rawTypeSwitchTargets.map(
+  typeSwitchTargets = rawTypeSwitchTargets.mapPure(
     SKStore.SID::keyType,
     ReactiveModel.TypeSwitchTargetsFile::type,
     context,
     ReactiveModel.dirName("specialize", "typeSwitchTargets"),
-    (_context, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       byKey = SortedMap<String, O.GTapply>[];
       for (tf in values) {
         if (!byKey.containsKey(tf.key)) {
