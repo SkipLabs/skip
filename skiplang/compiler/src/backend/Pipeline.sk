@@ -281,6 +281,10 @@ fun graph(
       d("layout", "by-generic"),
       d("layout", "multi-closure"),
       d("layout", "multi-offsets"),
+      d("layout", "tagged-seeds"),
+      d("layout", "tagged-all"),
+      d("layout", "tagged-by-class"),
+      d("layout", "tagged-by-base"),
     ]) {
       context.releaseAfter(dir, afterBodies)
     };
@@ -315,6 +319,9 @@ fun graph(
     afterEscape = Array[framed.dirName];
     context.releaseAfter(functions.dirName, afterEscape);
     context.releaseAfter(pure.dirName, afterEscape);
+    for (dir in Array[d("escape", "enabled"), d("escape", "taggedClasses")]) {
+      context.releaseAfter(dir, afterEscape)
+    };
     context.releaseAfter(
       selectorTargets.dirName,
       Array[effects.dirName, cut.dirName, amounts.dirName],
@@ -348,12 +355,22 @@ fun graph(
     for (dir in Array[
       emit.classChunks.dirName,
       emit.functionChunks.dirName,
+      d("link", "totalFileBytes"),
+      d("link", "eligibleFiles"),
+      d("link", "rootGroupBytes"),
+      d("link", "rootIsSolo"),
+      d("link", "fileBytes"),
+      d("link", "fileShardCount"),
       d("link", "links"),
       d("link", "bySymbol"),
       d("link", "kept-closure"),
       d("link", "byUnit"),
       d("link", "kept"),
       d("link", "constInits"),
+      d("link", "codeBodyHashBySym"),
+      d("link", "codeEdgesBySym"),
+      d("link", "codeSccGraph"),
+      d("link", "sccCodeHashes"),
     ]) {
       context.releaseAfter(dir, afterLinkCompile)
     }
@@ -1068,6 +1085,9 @@ fun applyCompactThreshold(
 private fun dropPreOuterFrontendDirs(context: mutable SKStore.Context): void {
   for (dirName in Array[
     SkipParse.astDirName,
+    SKStore.DirName::create("/blockParseMeta/"),
+    SKStore.DirName::create("/blockParseText/"),
+    SKStore.DirName::create("/blockParseAst/"),
     SKStore.DirName::create("/astAndAccessedEnvVarsCache/"),
     ChildMap.childDirName,
     ModuleMap.moduleDirName1,
