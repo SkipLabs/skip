@@ -43,13 +43,17 @@ Napi::Value JSONStringify(Napi::Env, Napi::Value);
 bool JSCheckFunction(Napi::Object, const char*);
 
 struct SkipException : std::exception {
-  explicit SkipException(void* exc) : m_skipException(exc) {}
+  explicit SkipException(void* exc);
 
   virtual const char* what() const noexcept override;
 
   const char* name() const noexcept;
 
   void* m_skipException;
+
+ private:
+  std::string m_what;
+  std::string m_name;
 };
 
 }  // namespace skbinding

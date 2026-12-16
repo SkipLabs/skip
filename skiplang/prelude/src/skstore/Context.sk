@@ -4942,13 +4942,14 @@ private fun runWithGcStateIntern<T: frozen>(
       // The handler may exit the process. Release the borrowed persistent
       // snapshot first, or it remains live in the database across restarts.
       cexn = destroyObstackWithValue(pos, exn);
-      !cexn = destroyObstackWithValue(stateSaved, cexn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
+      cexn2 = destroyObstackWithValue(stateSaved, cexn);
+      replaceExn(cexn, cexn2);
       if (synchronizer is None _) {
         gGlobalUnlock();
       };
       gUnsafeFree(contexts);
-      onError(cexn);
+      onError(cexn2);
       return contexts
     };
     if (profile) {
@@ -5324,8 +5325,8 @@ fun withRegion<T>(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
+      replaceExn(exn, cexn);
       context.replaceFromSaved(pre, false);
-      replaceExn(cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -5350,7 +5351,7 @@ fun withRegionVoid<T>(f: () ~> void): void {
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -5394,7 +5395,7 @@ fun withRegionPipeline<T: frozen>(initial: T, step: T ~> ?T): void {
       }
     | Failure(exn) ->
       copied = destroyObstackWithValue(saved, exn);
-      replaceExn(copied);
+      replaceExn(exn, copied);
       throw copied
     }
   }
@@ -5460,7 +5461,7 @@ fun withCollectedRegion<T: frozen, R: frozen>(
       }
     | Failure(exn) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     }
   }
@@ -5493,7 +5494,7 @@ fun withRegionLoop<T>(f: () -> ?T): T {
     } catch {
     | exn ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     };
     destroyObstackWithValue(saved, step) match {
@@ -5527,7 +5528,7 @@ fun withForkedContext<T>(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -5836,7 +5837,7 @@ fun fork(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -5859,7 +5860,7 @@ fun synchronizeFork(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -5882,7 +5883,7 @@ fun mergeFork(
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }
@@ -5901,7 +5902,7 @@ fun removeFork(name: String, isSync: Bool = false): void {
     optSaved match {
     | Some(saved) ->
       cexn = destroyObstackWithValue(saved, exn);
-      replaceExn(cexn);
+      replaceExn(exn, cexn);
       throw cexn
     | None() -> throw exn
     }

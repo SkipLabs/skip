@@ -75,6 +75,13 @@ void* sk_get_exception_message(void* exc) {
 void sk_string_check_c_safe(char*) {}
 }  // extern "C"
 
+namespace skip {
+namespace stacktrace {
+void recordActiveTrace(void*, const RawBacktrace&) {}
+void clearActiveTracesInRange(const void*, const void*) {}
+}  // namespace stacktrace
+}  // namespace skip
+
 // Minimal Skip-layout GC-managed objects:
 // - PairNode: { void* left; void* right; int64_t tag; } (2 scan refs + int64)
 // - PtrArray: Skip array of void* (kSkipGcKindArray, m_userByteSize = 8)

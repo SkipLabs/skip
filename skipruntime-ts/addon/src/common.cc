@@ -12,11 +12,13 @@ namespace skbinding {
 extern "C" {
 char* sk_get_exception_message(SKError skExn);
 void sk_string_check_c_safe(char* str);
+char* SkipRuntime_getExceptionMessage(SKError error);
 char* SkipRuntime_getExceptionStack(SKError error);
 char* SkipRuntime_getExceptionType(SKError error);
 SKObstack SKIP_new_Obstack();
 void SKIP_destroy_Obstack(SKObstack obstack);
 char* sk_string_create(const char* buffer, uint32_t size);
+uint32_t SKIP_String_byteSize(char* str);
 }
 
 // Register a C++ function as a named property on a JS object.
@@ -80,38 +82,150 @@ extern "C" {
   - a non-string message is JSON-stringified.
   Never returns.
 */
+static Napi::Value SafeGetProp(Napi::Env env, Napi::Object obj,
+                               const char* key) {
+#ifdef NAPI_CPP_EXCEPTIONS
+  try {
+    Napi::Value val = obj.Get(key);
+    if (env.IsExceptionPending()) {
+      (void)env.GetAndClearPendingException();
+      return env.Undefined();
+    }
+    return val;
+  } catch (const Napi::Error&) {
+    if (env.IsExceptionPending()) {
+      (void)env.GetAndClearPendingException();
+    }
+    return env.Undefined();
+  }
+#else
+  Napi::Value val = obj.Get(key);
+  if (env.IsExceptionPending()) {
+    (void)env.GetAndClearPendingException();
+    return env.Undefined();
+  }
+  return val;
+#endif
+}
+
+static std::string ExtractCauseChain(Napi::Env env, Napi::Object root,
+                                     std::string& stackOut) {
+  std::ostringstream msg;
+  std::ostringstream stk;
+  if (!stackOut.empty()) {
+    stk << stackOut;
+  }
+
+  std::vector<Napi::ObjectReference> seen;
+  seen.push_back(Napi::Persistent(root));
+  Napi::Value cur = SafeGetProp(env, root, "cause");
+  int depth = 0;
+
+  while (!cur.IsUndefined() && !cur.IsNull() && depth < 32) {
+    Napi::EscapableHandleScope scope(env);
+    Napi::Value nextCur = env.Undefined();
+    if (cur.IsObject()) {
+      Napi::Object obj = cur.As<Napi::Object>();
+      bool cyclic = false;
+      for (const auto& prev : seen) {
+        if (prev.Value().StrictEquals(obj)) {
+          cyclic = true;
+          break;
+        }
+      }
+      if (cyclic) {
+        msg << "\nCaused by: ... (cyclic cause)";
+        break;
+      }
+      seen.push_back(Napi::Persistent(obj));
+
+      Napi::Value nameVal = SafeGetProp(env, obj, "name");
+      Napi::Value msgVal = SafeGetProp(env, obj, "message");
+      Napi::Value stackVal = SafeGetProp(env, obj, "stack");
+
+      msg << "\nCaused by: ";
+      if (nameVal.IsString()) {
+        std::string nameStr = nameVal.As<Napi::String>().Utf8Value();
+        if (!nameStr.empty()) {
+          msg << nameStr << ": ";
+        }
+      }
+      if (msgVal.IsString()) {
+        msg << msgVal.As<Napi::String>().Utf8Value();
+      } else {
+        char* s = SafeStringifyToSK(env, cur);
+        msg.write(s, SKIP_String_byteSize(s));
+      }
+      if (stackVal.IsString()) {
+        std::string s = stackVal.As<Napi::String>().Utf8Value();
+        if (!s.empty()) {
+          if (stk.tellp() > 0) stk << "\n";
+          stk << "Caused by: " << s;
+        }
+      }
+      nextCur = scope.Escape(SafeGetProp(env, obj, "cause"));
+    } else if (cur.IsString()) {
+      msg << "\nCaused by: " << cur.As<Napi::String>().Utf8Value();
+      break;
+    } else {
+      char* s = SafeStringifyToSK(env, cur);
+      msg << "\nCaused by: ";
+      msg.write(s, SKIP_String_byteSize(s));
+      break;
+    }
+    cur = nextCur;
+    depth++;
+  }
+  stackOut = stk.str();
+  return msg.str();
+}
+
 static void HandleJSException(Napi::Env env, Napi::Value exception) {
   if (exception.IsObject()) {
     Napi::Object jsObj = exception.As<Napi::Object>();
-    Napi::Value stackVal = jsObj.Get("stack");
+    Napi::Value stackVal = SafeGetProp(env, jsObj, "stack");
     if (stackVal.IsString()) {
-      Napi::Value nameVal = jsObj.Get("name");
-      Napi::Value messageVal = jsObj.Get("message");
-      char* sktype =
-          nameVal.IsString() ? ToSKString(nameVal) : sk_string_create("", 0);
-      char* skmessage = messageVal.IsString() ? ToSKString(messageVal)
-                                              : sk_string_create("", 0);
-      char* skstack = ToSKString(stackVal);
+      Napi::Value nameVal = SafeGetProp(env, jsObj, "name");
+      Napi::Value messageVal = SafeGetProp(env, jsObj, "message");
+      std::string typeStr = nameVal.IsString()
+                                ? nameVal.As<Napi::String>().Utf8Value()
+                                : std::string();
+      std::string msgStr = messageVal.IsString()
+                               ? messageVal.As<Napi::String>().Utf8Value()
+                               : std::string();
+      std::string stackStr = stackVal.As<Napi::String>().Utf8Value();
+      msgStr += ExtractCauseChain(env, jsObj, stackStr);
+      char* sktype = sk_string_create(typeStr.c_str(), typeStr.size());
+      char* skmessage = sk_string_create(msgStr.c_str(), msgStr.size());
+      char* skstack = sk_string_create(stackStr.c_str(), stackStr.size());
       SkipRuntime_throwExternalException(sktype, skmessage, skstack);
     }
-    Napi::Value messageVal = jsObj.Get("message");
-    char* skempty = sk_string_create("", 0);
-    char* skmessage;
+    Napi::Value messageVal = SafeGetProp(env, jsObj, "message");
+    std::string msgStr;
     if (messageVal.IsString()) {
-      skmessage = ToSKString(messageVal);
+      msgStr = messageVal.As<Napi::String>().Utf8Value();
     } else {
-      skmessage = SafeStringifyToSK(env, exception);
+      char* s = SafeStringifyToSK(env, exception);
+      msgStr.assign(s, SKIP_String_byteSize(s));
     }
-    SkipRuntime_throwExternalException(skempty, skmessage, skempty);
-  } else if (exception.IsString()) {
+    std::string stackStr;
+    msgStr += ExtractCauseChain(env, jsObj, stackStr);
     char* skempty = sk_string_create("", 0);
-    char* skmessage = ToSKString(exception);
+    char* skmessage = sk_string_create(msgStr.c_str(), msgStr.size());
+    char* skstack = sk_string_create(stackStr.c_str(), stackStr.size());
+    SkipRuntime_throwExternalException(skempty, skmessage, skstack);
+  } else if (exception.IsString()) {
+    std::string msgStr = exception.As<Napi::String>().Utf8Value();
+    char* skempty = sk_string_create("", 0);
+    char* skmessage = sk_string_create(msgStr.c_str(), msgStr.size());
     SkipRuntime_throwExternalException(skempty, skmessage, skempty);
   } else {
     // Primitive non-string (number, boolean, null, undefined)
-    char* skempty = sk_string_create("", 0);
     char* skmessage = SafeStringifyToSK(env, exception);
-    SkipRuntime_throwExternalException(skempty, skmessage, skempty);
+    std::string msgStr(skmessage, SKIP_String_byteSize(skmessage));
+    char* skempty = sk_string_create("", 0);
+    char* skmsgCopy = sk_string_create(msgStr.c_str(), msgStr.size());
+    SkipRuntime_throwExternalException(skempty, skmsgCopy, skempty);
   }
 }
 
@@ -372,30 +486,55 @@ Napi::Value GetErrorObject(const Napi::CallbackInfo& info) {
 
   std::ostringstream error;
   char* type = SkipRuntime_getExceptionType(skExn);
-  sk_string_check_c_safe(type);
-  if (strlen(type) > 0) {
-    error << type << ": ";
+  if (type != nullptr) {
+    size_t typeLen = SKIP_String_byteSize(type);
+    if (typeLen > 0) {
+      error.write(type, typeLen);
+      error << ": ";
+    }
   }
-  error << (char*)sk_get_exception_message(skExn);
+  char* msg = SkipRuntime_getExceptionMessage(skExn);
+  if (msg != nullptr) {
+    error.write(msg, SKIP_String_byteSize(msg));
+  }
   Napi::Error napiError = Napi::Error::New(env, error.str());
   char* stack = SkipRuntime_getExceptionStack(skExn);
-  if (stack != nullptr && strlen(stack) > 0) {
-    sk_string_check_c_safe(stack);
-    napiError.Value().Set("stack", Napi::String::New(env, stack));
+  if (stack != nullptr) {
+    size_t stackLen = SKIP_String_byteSize(stack);
+    if (stackLen > 0) {
+      napiError.Value().Set("stack", Napi::String::New(env, stack, stackLen));
+    }
   }
   return napiError.Value();
 }
 
+SkipException::SkipException(void* exc)
+    : m_skipException(exc), m_what("SkipException"), m_name("SkipException") {
+  if (exc == nullptr) {
+    return;
+  }
+  try {
+    char* msg = SkipRuntime_getExceptionMessage(exc);
+    if (msg != nullptr) {
+      m_what.assign(msg, SKIP_String_byteSize(msg));
+    }
+  } catch (...) {
+  }
+  try {
+    char* ty = (char*)SkipRuntime_getExceptionType(exc);
+    if (ty != nullptr) {
+      m_name.assign(ty, SKIP_String_byteSize(ty));
+    }
+  } catch (...) {
+  }
+}
+
 const char* SkipException::what() const noexcept {
-  char* str = (char*)sk_get_exception_message(m_skipException);
-  sk_string_check_c_safe(str);
-  return str;
+  return m_what.c_str();
 }
 
 const char* SkipException::name() const noexcept {
-  char* str = (char*)SkipRuntime_getExceptionType(m_skipException);
-  sk_string_check_c_safe(str);
-  return str;
+  return m_name.c_str();
 }
 
 }  // namespace skbinding
