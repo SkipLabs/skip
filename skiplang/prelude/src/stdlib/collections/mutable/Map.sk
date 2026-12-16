@@ -103,7 +103,7 @@ mutable class .Map<+K: Hashable & Equality, +V>(
   static fun mcreateFromIterator<I: mutable Iterator<(K, V)>>(
     iterator: I,
   ): mutable this {
-    map = static::mcreate(iterator.sizeHint().default(0));
+    map = static::mcreate(max(0, iterator.sizeHint().lower));
     for ((key, value) in iterator) {
       map.set(key, value)
     };
@@ -1299,13 +1299,15 @@ private trait MapIterator<+T, +K: Hashable & Equality, +V>(
   protected slots: readonly Array<MapEntry<K, V>>,
   protected mutable indexMinusGeneration: Int,
 ) {
-  overridable readonly fun sizeHint(): ?Int {
+  overridable readonly fun sizeHint(): SizeHint {
     index = this.indexMinusGeneration + this.table.generation_PRIVATE;
     if (index >= generationSkip) {
       throwContainerChanged()
     };
-    size = max(0, this.sz - index);
-    Some(size)
+    remainingSlots = max(0, this.used - index);
+    lower = max(0, this.sz - index);
+    upper = min(this.sz, remainingSlots);
+    SizeHint(lower, Some(upper))
   }
 
   @always_inline

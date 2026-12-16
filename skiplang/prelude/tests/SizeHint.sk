@@ -1,0 +1,272 @@
+module alias T = SKTest;
+
+module SizeHintTest;
+
+fun emptyGenerator(): mutable Iterator<Int> {
+  if (false) yield 0
+}
+
+fun smallGenerator(): mutable Iterator<Int> {
+  yield 10;
+  yield 20
+}
+
+private mutable class LyingExactIter(
+  private items: Array<Int>,
+  private reported: Int,
+  private mutable idx: Int = 0,
+) extends Iterator<Int> {
+  readonly fun sizeHint(): SizeHint {
+    SizeHint::exact(this.reported)
+  }
+
+  mutable fun next(): ?Int {
+    if (this.idx < this.items.size()) {
+      v = this.items[this.idx];
+      this.!idx = this.idx + 1;
+      Some(v)
+    } else {
+      None()
+    }
+  }
+}
+
+@test
+fun testSizeHintValueClass(): void {
+  T.expectEq(SizeHint::exact(5), SizeHint(5, Some(5)));
+  T.expectEq(SizeHint::exact(5).exactSize(), Some(5));
+  T.expectEq(SizeHint::atLeast(3), SizeHint(3, None()));
+  T.expectEq(SizeHint::atLeast(3).exactSize(), None());
+  T.expectEq(SizeHint::atMost(7), SizeHint(0, Some(7)));
+  T.expectEq(SizeHint::atMost(7).exactSize(), None());
+  T.expectEq(SizeHint::between(2, 6), SizeHint(2, Some(6)));
+  T.expectEq(SizeHint::between(2, 6).exactSize(), None());
+  T.expectEq(SizeHint::between(4, 4).exactSize(), Some(4));
+  T.expectEq(SizeHint::unknown(), SizeHint(0, None()));
+  T.expectEq(SizeHint::unknown().exactSize(), None());
+}
+
+@test
+fun testConcreteIterators(): void {
+  T.expectEq(EmptyIterator<Int>().sizeHint(), SizeHint::exact(0));
+  T.expectEq(Array[1, 2, 3].values().sizeHint(), SizeHint::exact(3));
+  T.expectEq(Vector[1, 2].values().sizeHint(), SizeHint::exact(2));
+  T.expectEq(List[1, 2, 3, 4].values().sizeHint(), SizeHint::exact(4));
+  T.expectEq("abc".bytes().values().sizeHint(), SizeHint::exact(3));
+  T.expectEq("abc".getIter().sizeHint(), SizeHint::unknown());
+  T.expectEq(Range(0, 5).values().sizeHint(), SizeHint::exact(5));
+  T.expectEq(Range(5, 2).values().sizeHint(), SizeHint::exact(0));
+}
+
+@test
+fun testRangeReverseIteratorNegativeClamp(): void {
+  it = Range(5, 2).reversedValues();
+  T.expectEq(it.sizeHint(), SizeHint::exact(0));
+  T.expectEq(it.collect(Vector), Vector[]);
+
+  it2 = Range(2, 5).reversedValues();
+  T.expectEq(it2.sizeHint(), SizeHint::exact(3));
+  T.expectEq(it2.collect(Array), Array[4, 3, 2]);
+}
+
+@test
+fun testMapIteratorWithTombstones(): void {
+  // Without tombstones: exact hint
+  m1 = mutable Map["a" => 1, "b" => 2, "c" => 3];
+  it1 = m1.items();
+  T.expectEq(it1.sizeHint(), SizeHint::exact(3));
+  _ = it1.next();
+  T.expectEq(it1.sizeHint(), SizeHint::exact(2));
+
+  // With tombstones: lower <= remaining <= upper at every step
+  m2 = mutable Map[];
+  for (i in Range(0, 10)) {
+    m2.set(i, i * 10);
+  };
+  for (i in Range(0, 7)) {
+    m2.remove(i);
+  };
+  // 3 live entries, 7 tombstones (used = 10, sz = 3)
+  it2 = m2.items();
+  remaining = 3;
+  loop {
+    h = it2.sizeHint();
+    T.expectTrue(h.lower >= 0);
+    T.expectTrue(h.lower <= remaining);
+    h.upper match {
+    | Some(hi) -> T.expectTrue(remaining <= hi)
+    | None() -> T.fail("MapIterator upper bound should be Some")
+    };
+    it2.next() match {
+    | Some(_) -> !remaining = remaining - 1
+    | None() -> break void
+    }
+  };
+  T.expectEq(remaining, 0);
+  T.expectEq(it2.sizeHint(), SizeHint::exact(0));
+}
+
+@test
+fun testCombinators(): void {
+  // map preserves bounds
+  T.expectEq(
+    Array[1, 2, 3].values().map(x -> x + 1).sizeHint(),
+    SizeHint::exact(3),
+  );
+
+  // drop
+  T.expectEq(Range(0, 5).values().drop(2).sizeHint(), SizeHint::exact(3));
+  T.expectEq(Range(0, 5).values().drop(10).sizeHint(), SizeHint::exact(0));
+  T.expectEq(smallGenerator().drop(1).sizeHint(), SizeHint::unknown());
+
+  // take
+  T.expectEq(Range(0, 10).values().take(4).sizeHint(), SizeHint::exact(4));
+  T.expectEq(Range(0, 3).values().take(10).sizeHint(), SizeHint::exact(3));
+  T.expectEq(Range(0, 10).values().take(0).sizeHint(), SizeHint::exact(0));
+  T.expectEq(smallGenerator().take(5).sizeHint(), SizeHint::atMost(5));
+
+  // zip / zipWith
+  T.expectEq(
+    Range(0, 10).values().zip(Range(0, 4).values()).sizeHint(),
+    SizeHint::exact(4),
+  );
+  // Zipping huge range with unknown-size generator has lower = 0 (no OOM pre-alloc)
+  hugeZipped = Range(0, 10000000).values().zip(emptyGenerator());
+  T.expectEq(hugeZipped.sizeHint(), SizeHint::atMost(10000000));
+  T.expectEq(hugeZipped.collect(Vector), Vector[]);
+
+  T.expectEq(
+    Range(0, 5).values().zipWith(smallGenerator(), (a, b) -> a + b).sizeHint(),
+    SizeHint::atMost(5),
+  );
+
+  // zipSorted: lower = max(l1, l2), upper = u1 + u2
+  zs = Array[1, 3, 5].values().zipSorted(Array[2, 3].values());
+  T.expectEq(zs.sizeHint(), SizeHint::between(3, 5));
+
+  zsUnknown = Array[1, 3].values().zipSorted(smallGenerator());
+  T.expectEq(zsUnknown.sizeHint(), SizeHint::atLeast(2));
+}
+
+@test
+fun testArrayAndVectorCollectFastPaths(): void {
+  // Exact fast path
+  T.expectEq(
+    Array::createFromIterator(Range(0, 5).values()),
+    Array[0, 1, 2, 3, 4],
+  );
+  T.expectEq(
+    Vector::reverseFromIterator(Range(0, 5).values()),
+    Vector[4, 3, 2, 1, 0],
+  );
+
+  // Non-exact fallback
+  T.expectEq(Array::createFromIterator(smallGenerator()), Array[10, 20]);
+  T.expectEq(Vector::reverseFromIterator(smallGenerator()), Vector[20, 10]);
+
+  // Defensive handling if an iterator lies about its exact() sizeHint
+  T.expectEq(
+    Array::createFromIterator(mutable LyingExactIter(Array[1, 2], 5)),
+    Array[1, 2],
+  );
+  T.expectEq(
+    Array::createFromIterator(mutable LyingExactIter(Array[1, 2, 3, 4], 2)),
+    Array[1, 2, 3, 4],
+  );
+  T.expectEq(
+    Vector::reverseFromIterator(mutable LyingExactIter(Array[1, 2], 5)),
+    Vector[2, 1],
+  );
+  T.expectEq(
+    Vector::reverseFromIterator(mutable LyingExactIter(Array[1, 2, 3, 4], 2)),
+    Vector[4, 3, 2, 1],
+  );
+}
+
+private mutable class CustomHintIter(
+  private items: Array<Int>,
+  private hint: SizeHint,
+  private mutable idx: Int = 0,
+) extends Iterator<Int> {
+  readonly fun sizeHint(): SizeHint {
+    this.hint
+  }
+
+  mutable fun next(): ?Int {
+    if (this.idx < this.items.size()) {
+      v = this.items[this.idx];
+      this.!idx = this.idx + 1;
+      Some(v)
+    } else {
+      None()
+    }
+  }
+}
+
+@test
+fun testRangeSizeHintOverflowBounds(): void {
+  // Empty ranges with large signed gaps must not overflow into positive hints.
+  emptyFwd = Range(Int::max, -10).values();
+  T.expectEq(emptyFwd.sizeHint(), SizeHint::exact(0));
+  T.expectEq(emptyFwd.collect(Array), Array[]);
+
+  emptyFwdMin = Range(1, Int::min).values();
+  T.expectEq(emptyFwdMin.sizeHint(), SizeHint::exact(0));
+  T.expectEq(emptyFwdMin.collect(Vector), Vector[]);
+
+  emptyRev = Range(Int::max, -10).reversedValues();
+  T.expectEq(emptyRev.sizeHint(), SizeHint::exact(0));
+  T.expectEq(emptyRev.collect(Array), Array[]);
+
+  emptyRevMin = Range(1, Int::min).reversedValues();
+  T.expectEq(emptyRevMin.sizeHint(), SizeHint::exact(0));
+  T.expectEq(emptyRevMin.collect(Vector), Vector[]);
+
+  // Huge ranges exceeding Int::max must report atLeast(Int::max) (never exact(0)).
+  hugeFwd = Range(Int::min, Int::max).values();
+  T.expectEq(hugeFwd.sizeHint(), SizeHint::atLeast(Int::max));
+  takenFwd = Range(Int::min, Int::max).values().take(5);
+  T.expectEq(takenFwd.sizeHint(), SizeHint::exact(5));
+  T.expectEq(takenFwd.collect(Array).size(), 5);
+
+  hugeZero = Range(Int::min, 0).values();
+  T.expectEq(hugeZero.sizeHint(), SizeHint::atLeast(Int::max));
+  exactMax = Range(Int::min + 1, 0).values();
+  T.expectEq(exactMax.sizeHint(), SizeHint::exact(Int::max));
+
+  hugeRev = Range(Int::min, Int::max).reversedValues();
+  T.expectEq(hugeRev.sizeHint(), SizeHint::atLeast(Int::max));
+  takenRev = Range(Int::min, Int::max).reversedValues().take(5);
+  T.expectEq(takenRev.sizeHint(), SizeHint::exact(5));
+  T.expectEq(takenRev.collect(Array).size(), 5);
+
+  hugeRevZero = Range(Int::min, 0).reversedValues();
+  T.expectEq(hugeRevZero.sizeHint(), SizeHint::atLeast(Int::max));
+  exactRevMax = Range(Int::min + 1, 0).reversedValues();
+  T.expectEq(exactRevMax.sizeHint(), SizeHint::exact(Int::max));
+}
+
+@test
+fun testZipSortedAndNegativeSizeHintGuards(): void {
+  // Adding two large upper bounds saturates lower and falls back to None() upper.
+  halfPlus = (Int::max / 2) + 10;
+  zsSumOverflow = (mutable CustomHintIter(
+    Array[1],
+    SizeHint::exact(halfPlus),
+  )).zipSorted(mutable CustomHintIter(Array[2], SizeHint::exact(halfPlus)));
+  T.expectEq(zsSumOverflow.sizeHint(), SizeHint(halfPlus + 1, None()));
+
+  // Adding head (+1) to Int::max saturates lower and falls back to None() upper.
+  zsMax = (mutable CustomHintIter(
+    Array[1],
+    SizeHint::exact(Int::max),
+  )).zipSorted(mutable CustomHintIter(Array[2], SizeHint::exact(1)));
+  T.expectEq(zsMax.sizeHint(), SizeHint(Int::max, None()));
+
+  // Negative SizeHint returns None() from exactSize() and clamps in Vector.
+  T.expectEq(SizeHint(-1, Some(-1)).exactSize(), None());
+  negIter = mutable CustomHintIter(Array[7, 8], SizeHint(-5, Some(-5)));
+  T.expectEq(Vector::createFromIterator(negIter), Vector[7, 8]);
+}
+
+module end;
