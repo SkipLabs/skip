@@ -646,6 +646,11 @@ void sk_runtime_set_gc_frame_hooks(void (*push_fn)(sk_gc_frame_t*, uint32_t),
 void sk_runtime_gc_push_frame(sk_gc_frame_t* frame, uint32_t count);
 void sk_runtime_gc_pop_frame(sk_gc_frame_t* frame);
 void sk_copy_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
+void sk_copy_set_on_move_hook(void (*hook)(void* old_obj, void* new_obj));
+void sk_gc_set_trace_hooks(
+    void (*on_move)(void* old_obj, void* new_obj),
+    void (*on_free_range)(const void* start, const void* end),
+    void (*on_sweep_dead)(int (*is_live)(const void*)));
 void sk_string_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
 void sk_obstack_set_gc_pin_hooks(void (*push_fn)(void), void (*pop_fn)(void));
 #ifdef SKIP32
@@ -653,6 +658,7 @@ void sk_memory_set_gc_oom_hook(void (*collect_hook)(void));
 void sk_memory_release_persistent_quarantine(void);
 #endif
 void sk_intern_set_gc_owns_hook(int (*hook)(const void*));
+int sk_gc_owns_ptr(const void* ptr);
 void sk_intern_set_gc_oom_pause_hooks(void (*pause_fn)(void),
                                       void (*resume_fn)(void));
 #ifdef SKIP32

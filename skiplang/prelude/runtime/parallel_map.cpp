@@ -437,6 +437,11 @@ void run_helper(ForkGroup* fg, int64_t slot_idx) {
         fg->has_error.store(true, std::memory_order_release);
       }
     }
+    // Clear this worker thread's thread-local active trace ring so no stale
+    // pointers outlive the detached worker heap/arena across pooled runs.
+    skip::stacktrace::clearActiveTracesInRange(
+        reinterpret_cast<const void*>(uintptr_t{0}),
+        reinterpret_cast<const void*>(UINTPTR_MAX));
   }
 }
 
@@ -813,7 +818,10 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
               SKIP_transfer_Obstack(slot.arena, error.m_skipException);
         }
         SKIP_gc_set_exn_root(transferred_exn);
-        throw skip::SkipException(transferred_exn);
+        if (error.m_trace.count > 0) {
+          skip::stacktrace::recordActiveTrace(transferred_exn, error.m_trace);
+        }
+        throw skip::SkipException(transferred_exn, error.m_trace);
       }
     }
   }

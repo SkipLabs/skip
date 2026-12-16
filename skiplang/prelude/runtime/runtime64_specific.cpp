@@ -41,84 +41,77 @@ extern "C" {
 #include "xoroshiro128plus.h"
 }
 
-#ifndef RELEASE
-#include <backtrace.h>
-
-namespace {
-
-struct backtrace_data {
-  bool full_trace;
-  bool before_main;
-  bool before_throw;
-};
-
-static int print_callback(void* data, uintptr_t /* pc */, const char* filename,
-                          int lineno, const char* function) {
-  auto ctx = static_cast<backtrace_data*>(data);
-
-  if (ctx->full_trace || (ctx->before_main && !ctx->before_throw)) {
-    fprintf(stderr, "File %s, line %d\n\t%s()\n",
-            filename == NULL ? "???" : filename, lineno,
-            function == NULL ? "???" : function);
-  }
-
-  if (function != NULL && 0 == strcmp(function, "SKIP_throw")) {
-    ctx->before_throw = false;
-  } else if (function != NULL && 0 == strcmp(function, "skip_main")) {
-    ctx->before_main = false;
-  }
-
-  return 0;
+extern "C" __attribute__((weak)) char* sk_format_exception_chain(void*,
+                                                                 int32_t) {
+  return nullptr;
 }
 
-static void error_callback(void* /* data */, const char* msg, int errnum) {
-  fprintf(stderr, "libbacktrace: %s", msg);
-  if (errnum > 0) fprintf(stderr, ": %s", strerror(errnum));
-  fputc('\n', stderr);
-}
-}  // namespace
-
-#endif  // RELEASE
-
-namespace skip {
-
-#ifndef RELEASE
-
-void printStackTrace() {
-  struct backtrace_state* state =
-      backtrace_create_state(nullptr, 0, error_callback, nullptr);
-  if (state == nullptr) {
-    fprintf(stderr, "libbacktrace: Failed to initialize backtrace\n");
-    return;
-  }
-
-  backtrace_data data{false, true, true};
-  backtrace_full(state, 3, print_callback, error_callback, &data);
-}
-
-#endif
-}  // namespace skip
-
-#ifndef RELEASE
 namespace {
 void terminate() {
-  // TODO: Only print backtrace in debug mode.
+  skip::RawBacktrace trace{};
+  bool have_trace = false;
+  bool trace_already_printed = false;
+  const bool bt_enabled = skip::stacktrace::getBacktraceMode() !=
+                          skip::stacktrace::BacktraceMode::Off;
+
   try {
     std::exception_ptr eptr = std::current_exception();
     if (eptr) {
       std::rethrow_exception(eptr);
     }
   } catch (skip::SkipException& e) {
-    std::cerr << "*** Uncaught exception of type " << e.name() << ": "
-              << e.what() << std::endl;
+    trace = e.m_trace;
+    have_trace = (trace.count > 0);
+    bool printed = false;
+    try {
+      if (bt_enabled && have_trace) {
+        // Re-record e.m_trace into the active ring in case the 8-slot ring
+        // evicted it before terminate(), so sk_format_exception_chain always
+        // finds and prints the captured trace.
+        skip::stacktrace::recordActiveTrace(e.m_skipException, trace);
+      }
+      char* formatted = sk_format_exception_chain(
+          e.m_skipException, (bt_enabled && have_trace) ? 1 : 0);
+      if (formatted != nullptr) {
+        size_t size = SKIP_String_byteSize(formatted);
+        fprintf(stderr, "*** Uncaught exception: ");
+        fwrite(formatted, 1, size, stderr);
+        fputc('\n', stderr);
+        printed = true;
+        if (bt_enabled && have_trace) {
+          trace_already_printed = true;
+        }
+      }
+    } catch (...) {
+      // Fall back to minimal C++ formatting below.
+    }
+    if (!printed) {
+      try {
+        fprintf(stderr, "*** Uncaught exception of type %s: %s\n", e.name(),
+                e.what());
+      } catch (...) {
+        fprintf(stderr, "*** Uncaught Skip exception at %p\n",
+                e.m_skipException);
+      }
+    }
   } catch (std::exception& e) {
-    std::cerr << "*** Uncaught exception: " << e.what() << std::endl;
+    fprintf(stderr, "*** Uncaught exception: %s\n", e.what());
+  } catch (...) {
+    fprintf(stderr, "*** Uncaught unknown exception\n");
   }
-  std::cerr << "*** Stack trace:" << std::endl;
-  skip::printStackTrace();
+
+  if (bt_enabled && !trace_already_printed) {
+    fprintf(stderr, "*** Stack trace:\n");
+    if (have_trace) {
+      skip::stacktrace::printBacktrace(trace);
+    } else {
+      skip::stacktrace::printCurrentStackTrace();
+    }
+  }
+  fflush(stderr);
+  abort();
 }
 }  // namespace
-#endif
 
 extern "C" {
 
@@ -154,7 +147,15 @@ void SKIP_print_char(uint32_t x) {
 
 void SKIP_throw(void* exc) {
   SKIP_gc_set_exn_root(exc);
-  throw skip::SkipException(exc);
+  skip::RawBacktrace trace{};
+  if (!skip::stacktrace::lookupActiveTrace(exc, trace,
+                                           /*includeStatic=*/false)) {
+    if (skip::stacktrace::shouldCaptureOnThrow()) {
+      skip::stacktrace::captureRawBacktrace(trace, 0);
+      skip::stacktrace::recordActiveTrace(exc, trace);
+    }
+  }
+  throw skip::SkipException(exc, trace);
 }
 
 thread_local void* exn;
@@ -169,8 +170,18 @@ void SKIP_saveExn(void* e) {
 }
 
 void SKIP_replaceExn(void* e) {
+  void* prev = exn;
   exn = e;
   SKIP_gc_set_exn_root(e);
+  if (prev != nullptr && prev != e) {
+    skip::stacktrace::rekeyActiveTrace(prev, e);
+  }
+}
+
+void SKIP_replaceExnWithOld(void* old_exc, void* new_exc) {
+  exn = new_exc;
+  SKIP_gc_set_exn_root(new_exc);
+  skip::stacktrace::rekeyActiveTrace(old_exc, new_exc);
 }
 
 void SKIP_clearExn(void) {
@@ -220,6 +231,7 @@ void SKIP_setenv(char* name, char* value) {
     perror("setenv");
     exit(EXIT_FAILURE);
   }
+  skip::stacktrace::invalidateBacktraceModeCache();
 }
 
 void SKIP_unsetenv(char* name) {
@@ -229,6 +241,7 @@ void SKIP_unsetenv(char* name) {
     perror("unsetenv");
     exit(EXIT_FAILURE);
   }
+  skip::stacktrace::invalidateBacktraceModeCache();
 }
 
 void SKIP_memory_init(int pargc, char** pargv);
@@ -250,6 +263,7 @@ void sk_init(int pargc, char** pargv) {
 
   argc = pargc;
   argv = pargv;
+  skip::stacktrace::initHooks();
   InitGuard guard;
   sk_defer_shared_lock_downgrade(1);
 #ifdef SKIP_LIBRARY

@@ -892,7 +892,6 @@ uint32_t SKIP_gc_is_enabled(void) {
 }
 
 static void sk_gc_flush_cursors(void);
-static int sk_gc_owns_ptr(const void* ptr);
 static void* sk_gc_region_push(void);
 static int sk_gc_region_destroy(void* saved);
 static int sk_gc_region_destroy_with_value(void* saved, void* toCopy,
@@ -1377,7 +1376,7 @@ static int sk_gc_heap_owns_ptr(const sk_gc_heap_t* h, const void* ptr) {
          sk_gc_find_large_obj_in(h, ptr) != NULL;
 }
 
-static int sk_gc_owns_ptr(const void* ptr) {
+int sk_gc_owns_ptr(const void* ptr) {
   if (ptr == NULL || sk_is_tagged_int(ptr)) return 0;
   if (sk_gc_enabled && sk_gc_heap_owns_ptr(&g_gc_heap, ptr)) return 1;
   // Return 2 for ancestor-thread GC heap pointers: read-only shared across
@@ -1819,7 +1818,44 @@ static void sk_gc_flush_cursors(void) {
   }
 }
 
+static void (*sk_gc_trace_move_hook)(void* old_obj, void* new_obj) = NULL;
+static void (*sk_gc_trace_free_range_hook)(const void* start,
+                                           const void* end) = NULL;
+static void (*sk_gc_trace_sweep_hook)(int (*is_live)(const void*)) = NULL;
+
+void sk_gc_set_trace_hooks(
+    void (*on_move)(void* old_obj, void* new_obj),
+    void (*on_free_range)(const void* start, const void* end),
+    void (*on_sweep_dead)(int (*is_live)(const void*))) {
+  __atomic_store_n(&sk_gc_trace_move_hook, on_move, __ATOMIC_RELAXED);
+  __atomic_store_n(&sk_gc_trace_free_range_hook, on_free_range,
+                   __ATOMIC_RELAXED);
+  __atomic_store_n(&sk_gc_trace_sweep_hook, on_sweep_dead, __ATOMIC_RELAXED);
+}
+
+static int sk_gc_ptr_is_live(const void* ptr) {
+  if (ptr == NULL || !sk_gc_enabled) return 1;
+  sk_gc_block_t* blk = sk_gc_find_block_in(&g_gc_heap, ptr);
+  if (blk == NULL) {
+    // Non-GC pointer (static/palloc/obstack) or large object (freed large
+    // objects and freed blocks are already cleared via on_free_range).
+    return 1;
+  }
+  size_t off = (uintptr_t)ptr - (uintptr_t)blk;
+  if (off < SK_GC_DATA_START || off >= SK_GC_BLOCK_SIZE) return 0;
+  size_t line = off >> SK_GC_LINE_SHIFT;
+  uint64_t bit = UINT64_C(1) << (line & 63);
+  return ((blk->old_line_bits[line >> 6] | blk->young_line_bits[line >> 6]) &
+          bit) != 0;
+}
+
 static void sk_gc_recycle_or_free_block(sk_gc_block_t* blk) {
+  void (*free_hook)(const void*, const void*) =
+      __atomic_load_n(&sk_gc_trace_free_range_hook, __ATOMIC_RELAXED);
+  if (__builtin_expect(free_hook != NULL, 0)) {
+    free_hook((const char*)blk + SK_GC_DATA_START,
+              (const char*)blk + SK_GC_BLOCK_SIZE);
+  }
   if (g_gc_heap.stress_mode) {
     memset((char*)blk + SK_GC_DATA_START, 0xDE,
            SK_GC_BLOCK_SIZE - SK_GC_DATA_START);
@@ -2052,6 +2088,11 @@ static void sk_gc_unlink_and_free_large(sk_gc_large_t* lg,
   if (lg->next != NULL) lg->next->prev = lg->prev;
   if (remove_from_set) {
     sk_gc_large_set_remove(lg);
+  }
+  void (*free_hook)(const void*, const void*) =
+      __atomic_load_n(&sk_gc_trace_free_range_hook, __ATOMIC_RELAXED);
+  if (__builtin_expect(free_hook != NULL, 0)) {
+    free_hook((const void*)(lg + 1), (const char*)(lg + 1) + lg->payload_size);
   }
   if (g_gc_heap.stress_mode) {
     memset(lg + 1, 0xDE, lg->payload_size);
@@ -2697,6 +2738,11 @@ static inline char* sk_gc_copy_forward_obj(sk_gc_mark_stack_t* scan_q,
   sk_gc_mark_evac_dest(dst_blk, new_mem, new_obj, alloc_sz);
   container_of(obj, sk_class_inst_t, data)->vtable =
       (void*)((uintptr_t)new_obj | 1);
+  void (*move_hook)(void*, void*) =
+      __atomic_load_n(&sk_gc_trace_move_hook, __ATOMIC_RELAXED);
+  if (__builtin_expect(move_hook != NULL, 0)) {
+    move_hook(obj, new_obj);
+  }
   *out_alloc_sz = alloc_sz;
   if (dst_kind == SK_GC_KIND_SCAN) {
     sk_gc_mark_stack_push(scan_q, new_obj);
@@ -3145,6 +3191,11 @@ static void sk_gc_collect_minor_internal(void) {
   }
 
   sk_gc_remset_clear();
+  void (*sweep_hook)(int (*)(const void*)) =
+      __atomic_load_n(&sk_gc_trace_sweep_hook, __ATOMIC_RELAXED);
+  if (__builtin_expect(sweep_hook != NULL, 0)) {
+    sweep_hook(sk_gc_ptr_is_live);
+  }
   sk_gc_in_collect = 1;
   g_gc_heap.young_bytes = 0;
   g_gc_heap.old_bytes_since_major += promoted_bytes;
@@ -3953,6 +4004,12 @@ static void sk_gc_collect_major_internal(void) {
   // while keeping enough cached blocks to serve the next nursery without
   // syscall/page-fault churn.
   sk_gc_trim_empty_blocks();
+
+  void (*sweep_hook)(int (*)(const void*)) =
+      __atomic_load_n(&sk_gc_trace_sweep_hook, __ATOMIC_RELAXED);
+  if (__builtin_expect(sweep_hook != NULL, 0)) {
+    sweep_hook(sk_gc_ptr_is_live);
+  }
 
   sk_gc_remset_clear();
 #ifdef SKIP32

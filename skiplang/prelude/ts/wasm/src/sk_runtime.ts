@@ -21,20 +21,12 @@ class LinksImpl implements Links {
   SKIP_print_raw!: (strPtr: ptr<Internal.String>) => void;
   SKIP_print_char!: (code: int) => void;
   SKIP_print_string!: (strPtr: ptr<Internal.String>) => void;
-  SKIP_etry!: <Ret>(
-    f: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-    exn_handler: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-  ) => ptr<Internal.T<Ret>>;
-  js_throw!: (excPtr: ptr<Internal.Exception>, rethrow: int) => void;
-  js_replace_exn!: (
-    oldex: ptr<Internal.Exception>,
-    newex: ptr<Internal.Exception>,
-  ) => void;
   SKIP_throw_cruntime!: (code: int) => void;
   SKIP_JS_timeStamp!: () => float;
 
   SKIP_delete_external_exception!: (exc: int) => void;
   SKIP_external_exception_message!: (exc: int) => ptr<Internal.String>;
+  SKIP_external_exception_stack!: (exc: int) => ptr<Internal.String>;
   SKIP_FileSystem_appendTextFile!: (
     path: ptr<Internal.String>,
     contents: ptr<Internal.String>,
@@ -72,7 +64,6 @@ class LinksImpl implements Links {
   }
 
   complete = (utils: Utils, _exports: object) => {
-    this.SKIP_etry = utils.etry;
     this.SKIP_print_error = (msg: ptr<Internal.String>) => {
       utils.sklog(msg, Stream.ERR, true);
     };
@@ -91,12 +82,6 @@ class LinksImpl implements Links {
     this.SKIP_print_string = (msg: ptr<Internal.String>) => {
       utils.sklog(msg, Stream.OUT, true);
     };
-    this.js_throw = (exc: ptr<Internal.Exception>, rethrow: int) =>
-      utils.ethrow(exc, rethrow != 0);
-    this.js_replace_exn = (
-      oldex: ptr<Internal.Exception>,
-      newex: ptr<Internal.Exception>,
-    ) => utils.replace_exn(oldex, newex);
     this.SKIP_throw_cruntime = utils.exit;
     this.SKIP_print_char = (c: int) => {
       const str = String.fromCharCode(c);
@@ -105,6 +90,9 @@ class LinksImpl implements Links {
     this.SKIP_delete_external_exception = utils.deleteException;
     this.SKIP_external_exception_message = (exc: int) => {
       return utils.exportString(utils.getExceptionMessage(exc));
+    };
+    this.SKIP_external_exception_stack = (exc: int) => {
+      return utils.exportString(utils.getExceptionStack(exc));
     };
 
     this.SKIP_js_time_ms_lo = () => {
@@ -208,12 +196,6 @@ class Manager implements ToWasmManager {
     ) => {
       throw new Error("Not managed exception");
     };
-    toWasm.js_throw = (excPtr: ptr<Internal.Exception>, rethrow: int) =>
-      links.js_throw(excPtr, rethrow);
-    toWasm.js_replace_exn = (
-      oldex: ptr<Internal.Exception>,
-      newex: ptr<Internal.Exception>,
-    ) => links.js_replace_exn(oldex, newex);
     toWasm.SKIP_throw_cruntime = (code: int) => links.SKIP_throw_cruntime(code);
     toWasm.cos = Math.cos;
     toWasm.sin = Math.sin;
@@ -245,14 +227,12 @@ class Manager implements ToWasmManager {
       links.SKIP_print_char(strPtr);
     toWasm.SKIP_print_string = (strPtr: ptr<Internal.String>) =>
       links.SKIP_print_string(strPtr);
-    toWasm.SKIP_etry = <Ret>(
-      f: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-      exn_handler: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-    ): ptr<Internal.T<Ret>> => links.SKIP_etry(f, exn_handler);
     toWasm.SKIP_delete_external_exception = (actor: int) =>
       links.SKIP_delete_external_exception(actor);
     toWasm.SKIP_external_exception_message = (actor: int) =>
       links.SKIP_external_exception_message(actor);
+    toWasm.SKIP_external_exception_stack = (actor: int) =>
+      links.SKIP_external_exception_stack(actor);
     toWasm.SKIP_js_time_ms_lo = () => links.SKIP_js_time_ms_lo();
     toWasm.SKIP_js_time_ms_hi = () => links.SKIP_js_time_ms_hi();
     toWasm.SKIP_js_get_entropy = () => links.SKIP_js_get_entropy();
@@ -291,11 +271,6 @@ interface ToWasm {
     infi: ptr<Internal.T<unknown>>,
     dest: ptr<Internal.T<unknown>>,
   ) => void;
-  js_throw: (excPtr: ptr<Internal.Exception>, rethrow: int) => void;
-  js_replace_exn: (
-    oldex: ptr<Internal.Exception>,
-    newex: ptr<Internal.Exception>,
-  ) => void;
   SKIP_throw_cruntime: (code: int) => void;
   SKIP_JS_timeStamp: () => float;
   cos: (v: float) => float;
@@ -319,12 +294,9 @@ interface ToWasm {
   SKIP_print_raw: (strPtr: ptr<Internal.String>) => void;
   SKIP_print_char: (strPtr: ptr<Internal.String>) => void;
   SKIP_print_string: (strPtr: ptr<Internal.String>) => void;
-  SKIP_etry: <Ret>(
-    f: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-    exn_handler: ptr<Internal.Function<Internal.Void, Internal.T<Ret>>>,
-  ) => ptr<Internal.T<Ret>>;
   SKIP_delete_external_exception: (exc: int) => void;
   SKIP_external_exception_message: (exc: int) => ptr<Internal.String>;
+  SKIP_external_exception_stack: (exc: int) => ptr<Internal.String>;
   SKIP_js_time_ms_lo: () => int;
   SKIP_js_time_ms_hi: () => int;
   SKIP_js_get_entropy: () => int;
