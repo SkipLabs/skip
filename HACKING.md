@@ -93,8 +93,7 @@ image's toolchain then fails compiling `prelude/build.sk` until a republish
 (#1373, #1749). That is why the push-triggered publish exists: it shrinks
 that window from up to a week to minutes.
 
-Run `docker-publish` manually on `main` (Actions → docker-publish → Run
-workflow) after merging a change that **both**:
+Trigger `skip-docker-publish` manually on `main` (Buildkite UI → `skip-docker-publish` → New Build, with `SKIP_DOCKER_PUBLISH_FORCE=1` if no Docker input changed) whenever a change **both**:
 
 1. **changes what goes into an image**: anything under `skiplang/prelude/`,
    a bootstrap bump (`skiplang/compiler/bootstrap/`), `skiplang/compiler/Makefile`,
@@ -108,25 +107,17 @@ workflow) after merging a change that **both**:
    `skipruntime` and `skipruntime-bun`. `compiler` and `skargo` use the
    compiler built from the PR itself, so they never need a republish.
 
-A change that meets only the first condition is covered by the push trigger. A
-PR's own CI always runs against the already-published images, so it cannot
-validate an image change; the publish after merge is the first real test.
+A change that meets only the first condition is already covered by the `main`
+push trigger on `skip-docker-publish`. A PR's own CI always runs against the
+already-published image, so it cannot validate an image change; the publish
+after merge is the first real test.
 
-Instead of running the publish by hand, label the PR `docker-publish`: when it
-merges to `main`, the `docker-publish-on-label` workflow dispatches
-`docker-publish` on `main` automatically. PRs from forks cannot dispatch
-workflows (their token is read-only), so for those run it manually after
-merging. (The push trigger covers in-repo merges regardless of the label.)
-
-Buildkite PR CI never builds the images. The publish builds the compiler inside Docker
-on GitHub's 16 GiB runners, so a bootstrap or runtime change can pass CI and
-still break the publish (#1589). After merging one, verify the resulting
-publish run succeeds (or trigger it manually via `workflow_dispatch`). A failed
-publish pushes nothing, so `:latest` keeps the last good images.
-
-`bin/release_docker_ci_images.sh` publishes the same images by hand if the
-workflow is unavailable. `skiplabs/skdb` is not in the `ci` group and is
-published only by the manual `docker-publish-skdb` workflow, as a release.
+Buildkite PR CI never builds the images. The publish builds the compiler inside
+rootless BuildKit on `amd64` (`cpu-8x32gi`) and `arm64` (`arm-8x16gi`), so a
+bootstrap or runtime change can pass PR CI and still break the image publish
+(#1589). After merging one, verify the resulting `skip-docker-publish` run
+succeeds (or trigger it manually with `SKIP_DOCKER_PUBLISH_FORCE=1`). A failed
+publish pushes nothing, so `:latest` keeps the last good multi-arch image.
 
 #### Downstream: skjs
 
@@ -141,6 +132,14 @@ skargo, also test skjs against it: check out skjs next to this branch as
 `../skip` and run `make test`, or run skjs's CI against the branch. After a
 publish that changes the toolchain, check that skjs's next CI run on `main` is
 still green.
+
+#### Downstream: Mistigri
+
+[Mistigri](https://github.com/mistralai/mistigri) builds its Skip runtime and
+compiler directly from a Skip checkout (`MISTIGRI_SKIP_ROOT` / `build/deps/skip`).
+See [docs/migrating-from-skiplabs.md](docs/migrating-from-skiplabs.md) for the
+complete guide to moving Mistigri and its `mistigri/runtime` branch from
+`SkipLabs/skip` onto `mistralai/skip`.
 
 ### Using the internal CI image locally and on Blokhus
 

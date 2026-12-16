@@ -36,7 +36,7 @@ To use Skip in your own project (no checkout of this repository needed), install
 npm install @skiplabs/skip
 ```
 
-> **Note:** Do not run `npm install @skiplabs/skip` inside a checkout of `SkipLabs/skip` — local workspaces shadow the published packages and the install tries to build the native runtime from source, which fails. To build or develop Skip from source, see [INSTALL.md](./INSTALL.md) and [HACKING.md](./HACKING.md).
+> **Note:** Do not run `npm install @skiplabs/skip` inside a checkout of `mistralai/skip` — local workspaces shadow the published packages and the install tries to build the native runtime from source, which fails. To build or develop Skip from source, see [INSTALL.md](./INSTALL.md) and [HACKING.md](./HACKING.md).
 
 Two versions of the runtime are available, a Wasm `@skipruntime/wasm` and a native `@skipruntime/native`.
 The Wasm runtime is installed by default. It works with both `node` and `bun`, but is limited to Wasm's 32-bit memory address space.
@@ -57,7 +57,7 @@ Smaller reactive service examples are also available in [`skipruntime-ts/example
 
 ## Skiplang toolchain
 
-The Skip Framework's native runtime is implemented in Skiplang. The compiler, runtime, and surrounding tools (`skargo`, `sktest`, …) live under [`skiplang/`](./skiplang). See [INSTALL.md](./INSTALL.md) for instructions on building the toolchain from source.
+The Skip Framework's native runtime is implemented in Skiplang. The compiler, runtime, and surrounding tools (`skargo`, `sktest`, …) live under [`skiplang/`](./skiplang). See [INSTALL.md](./INSTALL.md) for instructions on building the toolchain from source, and [docs/migrating-from-skiplabs.md](./docs/migrating-from-skiplabs.md) if you are migrating an existing checkout, branch, or downstream project (such as Mistigri) from `SkipLabs/skip`.
 
 ## SKDB
 
