@@ -1,0 +1,2209 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+/*****************************************************************************/
+/* Declarative reactive graph topology: GraphBuilder, LambdaGraphBuilder,
+ * GraphContext, and GraphScope.
+ *
+ * Separates graph topology declaration from pure value computation
+ * (ReadContext / PureMapper) and durability/transaction management (Store).
+ *
+ * Reconciliation guarantees:
+ *   1. O(1) builder == savedBuilder cut-off when the GraphBuilder is unchanged.
+ *   2. Existing input directories (input, inputMulti, setInput, seq, monoidSeq)
+ *      preserve their persisted rows across reconciliations.
+ *   3. Unchanged derived directories (EagerDir / LazyDir with equal Mapper or
+ *      LazyCompute) are reused at zero cost.
+ *   4. Derived directories whose mapper changed are updated via SKStore's
+ *      normal applyManyFor path (picking up replaceMapperInPlace automatically
+ *      when available).
+ *   5. Directories, feeds, and nested child scopes omitted from a new build are
+ *      torn down cleanly in reverse topological order (highest TimeStack first).
+ *   6. Exceptions thrown inside build(g) roll back the Context atomically.
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+private const kGraphScopeGlobalPrefix: String = "__skstore_graph_scope__";
+
+private fun graphScopeGlobalKey(scopeName: DirName): String {
+  kGraphScopeGlobalPrefix + scopeName.toString()
+}
+
+/*****************************************************************************/
+/* Persisted scope metadata stored in Context.globals.
+ * Pure data only (`Array<DirName>` — zero closures, zero `Handles`, zero
+ * `GraphBuilder` instances) so cross-binary `state.db` hot-reload (#2142)
+ * never encounters stale closures or evolved `Handles` layouts outside
+ * `EagerDir` mapper slots. */
+/*****************************************************************************/
+
+class GraphScopeRecord(
+  ownedDirs: Array<DirName>,
+  ownedFeeds: Array<DirName> = Array[],
+  childScopes: Array<DirName> = Array[],
+  ownedDynGraphs: Array<DirName> = Array[],
+  ownedMounts: Array<DirName> = Array[],
+  ownedLazyMounts: Array<DirName> = Array[],
+) extends File uses Equality
+
+// Drops `dirs` in reverse dependency order (children before parents using
+// actual `EagerDir.parents` / `childDirs` edges, breaking ties by descending
+// TimeStack then reverse declaration order).
+private fun dropDirsReverseTopo(
+  context: mutable Context,
+  dirs: Array<DirName>,
+): void {
+  if (dirs.isEmpty()) return void;
+  liveSet = SortedSet<DirName>[];
+  declOrder = mutable Map<DirName, Int>[];
+  timeByDir = mutable Map<DirName, TimeStack>[];
+  idx = 0;
+  for (dirName in dirs) {
+    if (!liveSet.contains(dirName)) {
+      context.unsafeMaybeGetDir(dirName).each(d -> {
+        !liveSet = liveSet.set(dirName);
+        declOrder.set(dirName, idx);
+        timeByDir.set(dirName, d.getTimeStack())
+      })
+    };
+    !idx = idx + 1
+  };
+  if (liveSet.isEmpty()) return void;
+
+  // Build parent -> children edges within `liveSet`; a directory can be dropped
+  // once all of its live children in `liveSet` have been dropped (`outDeg == 0`).
+  parentsOf = mutable Map<DirName, SortedSet<DirName>>[];
+  childrenOf = mutable Map<DirName, SortedSet<DirName>>[];
+  for (d in liveSet) {
+    parentsOf.set(d, SortedSet[]);
+    childrenOf.set(d, SortedSet[])
+  };
+  for (d in liveSet) {
+    context.unsafeMaybeGetDir(d) match {
+    | Some(ed @ EagerDir _) ->
+      for (p => _ in ed.parents) {
+        if (p != d && liveSet.contains(p)) {
+          parentsOf.set(d, parentsOf[d].set(p));
+          childrenOf.set(p, childrenOf[p].set(d))
+        }
+      };
+      for (c in ed.childDirs) {
+        if (c != d && liveSet.contains(c)) {
+          parentsOf.set(c, parentsOf[c].set(d));
+          childrenOf.set(d, childrenOf[d].set(c))
+        }
+      }
+    | _ -> void
+    }
+  };
+
+  outDeg = mutable Map<DirName, Int>[];
+  for (d in liveSet) {
+    outDeg.set(d, childrenOf[d].size())
+  };
+
+  dropped = SortedSet<DirName>[];
+  remaining = liveSet.size();
+  while (remaining > 0) {
+    best: ?(TimeStack, Int, DirName) = None();
+    for (d in liveSet) {
+      if (!dropped.contains(d) && outDeg[d] == 0) {
+        cand = (timeByDir[d], declOrder[d], d);
+        best match {
+        | None() -> !best = Some(cand)
+        | Some(cur) ->
+          if (cand.i0 > cur.i0 || (cand.i0 == cur.i0 && cand.i1 > cur.i1)) {
+            !best = Some(cand)
+          }
+        }
+      }
+    };
+    chosen = best match {
+    | Some((_, _, d)) -> d
+    | None() ->
+      // Fallback for any unexpected cycle: highest TimeStack, latest declared.
+      fb: ?(TimeStack, Int, DirName) = None();
+      for (d in liveSet) {
+        if (!dropped.contains(d)) {
+          cand = (timeByDir[d], declOrder[d], d);
+          fb match {
+          | None() -> !fb = Some(cand)
+          | Some(cur) ->
+            if (cand.i0 > cur.i0 || (cand.i0 == cur.i0 && cand.i1 > cur.i1)) {
+              !fb = Some(cand)
+            }
+          }
+        }
+      };
+      fb.fromSome().i2
+    };
+    !dropped = dropped.set(chosen);
+    !remaining = remaining - 1;
+    for (p in parentsOf[chosen]) {
+      outDeg.set(p, max(0, outDeg[p] - 1))
+    };
+    if (context.unsafeMaybeGetDir(chosen).isSome()) {
+      context.dropDir(chosen)
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Pure LazyCompute adapters for GraphContext.lazy / GraphContext.memo. */
+/*****************************************************************************/
+
+private class PureLazyCompute<K: Key, V: File>(
+  f: (mutable ReadContext, LHandle<K, V>, K) ~> Array<V>,
+  keyType: Key ~> K,
+  fileType: File ~> V,
+) extends LazyCompute<Key, File> {
+  fun compute(
+    context: mutable Context,
+    dirName: DirName,
+    key: Key,
+  ): ?Array<File> {
+    Some(
+      this.f(
+        ReadContext::create(context),
+        LHandle(this.keyType, this.fileType, dirName),
+        this.keyType(key),
+      ),
+    )
+  }
+
+  fun ==(other: LazyCompute<Key, File>): Bool {
+    other match {
+    | o @ PureLazyCompute<K, V> _ ->
+      native_eq(this.f, o.f) == 0 &&
+        native_eq(this.keyType, o.keyType) == 0 &&
+        native_eq(this.fileType, o.fileType) == 0
+    | _ -> false
+    }
+  }
+}
+
+private class PureMemoCompute<K: Key, V: File>(
+  f: (mutable ReadContext, MHandle<K, V>, K) ~> Array<V>,
+  keyType: Key ~> K,
+  fileType: File ~> V,
+) extends LazyCompute<Key, File> {
+  fun compute(
+    context: mutable Context,
+    dirName: DirName,
+    key: Key,
+  ): ?Array<File> {
+    Some(
+      this.f(
+        ReadContext::create(context),
+        MHandle(this.keyType, this.fileType, dirName),
+        this.keyType(key),
+      ),
+    )
+  }
+
+  fun ==(other: LazyCompute<Key, File>): Bool {
+    other match {
+    | o @ PureMemoCompute<K, V> _ ->
+      native_eq(this.f, o.f) == 0 &&
+        native_eq(this.keyType, o.keyType) == 0 &&
+        native_eq(this.fileType, o.fileType) == 0
+    | _ -> false
+    }
+  }
+}
+
+/*****************************************************************************/
+/* GraphBuilder & LambdaGraphBuilder. */
+/*****************************************************************************/
+
+open base class GraphBuilder<Handles: frozen> uses Equality {
+  fun build(g: mutable GraphContext): Handles;
+
+  // Builds or reconciles this graph at `scopeName` (default root `/`).
+  // When `!force` and the saved builder at `scopeName` equals `this`, skips
+  // `build` in O(1) and returns the saved `Handles`.
+  fun reconcile(
+    context: mutable Context,
+  ){
+    scopeName: DirName = DirName::create("/"),
+    settle: Bool = true,
+    force: Bool = false,
+  }: Handles {
+    GraphScope::reconcile(context, scopeName, this){settle, force}
+  }
+
+  static fun reconcileFun<H: frozen>(
+    context: mutable Context,
+    build: mutable GraphContext ~> H,
+  ){
+    scopeName: DirName = DirName::create("/"),
+    settle: Bool = true,
+    force: Bool = false,
+  }: H {
+    LambdaGraphBuilder(build).reconcile(context){scopeName, settle, force}
+  }
+}
+
+class LambdaGraphBuilder<Handles: frozen>(
+  f: mutable GraphContext ~> Handles,
+) extends GraphBuilder<Handles> {
+  fun build(g: mutable GraphContext): Handles {
+    this.f(g)
+  }
+
+  fun ==(other: GraphBuilder<Handles>): Bool {
+    other match {
+    | o @ LambdaGraphBuilder<Handles> _ -> native_eq(this.f, o.f) == 0
+    | _ -> false
+    }
+  }
+}
+
+/*****************************************************************************/
+/* GraphScope: scoped reconciliation and reverse-topological teardown. */
+/*****************************************************************************/
+
+private class ScopeLiveSets(
+  scopes: SortedSet<DirName>,
+  allClaimed: SortedSet<DirName>,
+  dynGraphs: SortedSet<DirName>,
+  feeds: SortedSet<DirName>,
+  mounts: SortedSet<DirName>,
+  lazyMounts: SortedSet<DirName>,
+)
+
+class GraphScope private () {
+  // Recursively collects all live scope names and per-category claimed
+  // directories reachable from `scopeName` (including dynamic sub-scopes).
+  private static fun collectScopeLiveSets(
+    context: readonly Context,
+    scopeName: DirName,
+    acc: ScopeLiveSets,
+  ): ScopeLiveSets {
+    if (acc.scopes.contains(scopeName)) return acc;
+    scopes = acc.scopes.set(scopeName);
+    context.getGlobal(graphScopeGlobalKey(scopeName)) match {
+    | Some(scope @ GraphScopeRecord _) ->
+      allClaimed = acc.allClaimed;
+      dynGraphs = acc.dynGraphs;
+      feeds = acc.feeds;
+      mounts = acc.mounts;
+      lazyMounts = acc.lazyMounts;
+      for (d in scope.ownedDirs) !allClaimed = allClaimed.set(d);
+      for (f in scope.ownedFeeds) {
+        !allClaimed = allClaimed.set(f);
+        !feeds = feeds.set(f)
+      };
+      for (m in scope.ownedMounts) {
+        !allClaimed = allClaimed.set(m);
+        !mounts = mounts.set(m)
+      };
+      for (lm in scope.ownedLazyMounts) {
+        !allClaimed = allClaimed.set(lm);
+        !lazyMounts = lazyMounts.set(lm)
+      };
+      for (dg in scope.ownedDynGraphs) {
+        !allClaimed = allClaimed.set(dg);
+        !dynGraphs = dynGraphs.set(dg)
+      };
+      res = ScopeLiveSets(
+        scopes,
+        allClaimed,
+        dynGraphs,
+        feeds,
+        mounts,
+        lazyMounts,
+      );
+      for (dg in scope.ownedDynGraphs) {
+        for (subScope in collectDynamicGraphRootScopes(context, dg)) {
+          !res = static::collectScopeLiveSets(context, subScope, res)
+        }
+      };
+      for (child in scope.childScopes) {
+        !res = static::collectScopeLiveSets(context, child, res)
+      };
+      res
+    | _ -> acc with {scopes}
+    }
+  }
+
+  // Collects all obsolete resources owned by `scopeName` and its descendants
+  // (short-circuiting any live scope in `keep.scopes` and filtering each
+  // resource category against its respective live set) into the caller's
+  // teardown buffers, and removes obsolete scope globals.
+  private static fun collectScopeForTeardown(
+    context: mutable Context,
+    scopeName: DirName,
+    keep: ScopeLiveSets,
+    dynLookupCtx: readonly Context,
+    feedsOut: mutable Vector<DirName>,
+    dirsOut: mutable Vector<DirName>,
+    mountsOut: mutable Vector<DirName>,
+    lazyMountsOut: mutable Vector<DirName>,
+    visitedScopes: mutable Set<DirName>,
+  ): void {
+    if (keep.scopes.contains(scopeName) || visitedScopes.contains(scopeName)) {
+      return void
+    };
+    visitedScopes.insert(scopeName);
+    key = graphScopeGlobalKey(scopeName);
+    context.getGlobal(key) match {
+    | Some(scope @ GraphScopeRecord _) ->
+      i = scope.childScopes.size() - 1;
+      while (i >= 0) {
+        static::collectScopeForTeardown(
+          context,
+          scope.childScopes[i],
+          keep,
+          dynLookupCtx,
+          feedsOut,
+          dirsOut,
+          mountsOut,
+          lazyMountsOut,
+          visitedScopes,
+        );
+        !i = i - 1
+      };
+      j = scope.ownedDynGraphs.size() - 1;
+      while (j >= 0) {
+        dg = scope.ownedDynGraphs[j];
+        if (!keep.dynGraphs.contains(dg)) {
+          for (subScope in collectDynamicGraphRootScopes(dynLookupCtx, dg)) {
+            static::collectScopeForTeardown(
+              context,
+              subScope,
+              keep,
+              dynLookupCtx,
+              feedsOut,
+              dirsOut,
+              mountsOut,
+              lazyMountsOut,
+              visitedScopes,
+            )
+          }
+        };
+        !j = j - 1
+      };
+      for (f in scope.ownedFeeds) {
+        if (!keep.feeds.contains(f)) feedsOut.push(f)
+      };
+      for (d in scope.ownedDirs) {
+        if (!keep.allClaimed.contains(d)) dirsOut.push(d)
+      };
+      for (m in scope.ownedMounts) {
+        if (!keep.mounts.contains(m)) mountsOut.push(m)
+      };
+      for (lm in scope.ownedLazyMounts) {
+        if (!keep.lazyMounts.contains(lm)) lazyMountsOut.push(lm)
+      };
+      context.removeGlobal(key)
+    | _ -> void
+    }
+  }
+
+  // Reconciles `scopeName` and returns `(handles, changed)` where `changed` is
+  // `false` when every input/derived dir/mount was reused in place and no
+  // topology mutation or pending update occurred (zero tick bump, zero commit).
+  static fun reconcileWithChanged<Handles: frozen>(
+    context: mutable Context,
+    scopeName: DirName,
+    builder: GraphBuilder<Handles>,
+  ){
+    settle: Bool = true,
+    force: Bool = false,
+    activeScopes: SortedSet<DirName> = SortedSet[],
+  }: (Handles, Bool) {
+    context.requireWritable();
+    invariant(
+      !activeScopes.contains(scopeName),
+      `Cyclic nestedScope detected for ${scopeName}`,
+    );
+    nextActiveScopes = activeScopes.set(scopeName);
+    key = graphScopeGlobalKey(scopeName);
+    prevScopeOpt: ?GraphScopeRecord = context.getGlobal(key) match {
+    | Some(rec @ GraphScopeRecord _) -> Some(rec)
+    | _ -> None()
+    };
+
+    savedCtx = context.mclone();
+    savedNewDirs = context.newDirs;
+    // Isolate `context.newDirs` per reconciliation pass so re-declaring an
+    // existing derived dir with a changed mapper can replace it cleanly
+    // instead of tripping `applyManyFor`'s duplicate-in-same-pass guard.
+    context.!newDirs = SortedSet[];
+
+    try {
+      g = GraphContext::mcreate(
+        context,
+        scopeName,
+        nextActiveScopes,
+        Some(savedCtx),
+      );
+      handles = builder.build(g);
+
+      record = g.snapshotRecord();
+      newDirSet = g.snapshotDirSet();
+      newFeedSet = g.snapshotFeedSet();
+      newChildScopeSet = g.snapshotChildScopeSet();
+      newDynGraphSet = g.snapshotDynGraphSet();
+      newMountSet = g.snapshotMountSet();
+      newLazyMountSet = g.snapshotLazyMountSet();
+      keep = ScopeLiveSets(
+        SortedSet[scopeName],
+        newDirSet
+          .union(newMountSet)
+          .union(newLazyMountSet)
+          .union(newFeedSet)
+          .union(newDynGraphSet),
+        newDynGraphSet,
+        newFeedSet,
+        newMountSet,
+        newLazyMountSet,
+      );
+      for (dg in newDynGraphSet) {
+        for (subScope in collectDynamicGraphRootScopes(context, dg)) {
+          !keep = static::collectScopeLiveSets(context, subScope, keep)
+        }
+      };
+      for (childScope in newChildScopeSet) {
+        !keep = static::collectScopeLiveSets(context, childScope, keep)
+      };
+      allClaimed = keep.allClaimed;
+
+      hadTeardown = false;
+      removedDirSet = SortedSet<DirName>[];
+      prevScopeOpt.each(prev -> {
+        teardownFeeds = mutable Vector<DirName>[];
+        teardownDirs = mutable Vector<DirName>[];
+        teardownMounts = mutable Vector<DirName>[];
+        teardownLazyMounts = mutable Vector<DirName>[];
+        visitedScopes = mutable Set<DirName>[];
+
+        // Collect all omitted nested child scopes' resources filtered against
+        // `keep` (preserving promoted/moved sub-scopes and resources).
+        for (oldChild in prev.childScopes) {
+          if (!keep.scopes.contains(oldChild)) {
+            static::collectScopeForTeardown(
+              context,
+              oldChild,
+              keep,
+              savedCtx,
+              teardownFeeds,
+              teardownDirs,
+              teardownMounts,
+              teardownLazyMounts,
+              visitedScopes,
+            );
+            !hadTeardown = true
+          }
+        };
+        // Expand omitted dynamic graph roots into the same global teardown
+        // buffers so consumer dirs drop before their dynamic sub-graph dirs.
+        for (oldDyn in prev.ownedDynGraphs) {
+          if (!keep.dynGraphs.contains(oldDyn)) {
+            for (subScope in collectDynamicGraphRootScopes(savedCtx, oldDyn)) {
+              static::collectScopeForTeardown(
+                context,
+                subScope,
+                keep,
+                savedCtx,
+                teardownFeeds,
+                teardownDirs,
+                teardownMounts,
+                teardownLazyMounts,
+                visitedScopes,
+              )
+            };
+            !hadTeardown = true
+          }
+        };
+        for (oldFeed in prev.ownedFeeds) {
+          if (!keep.feeds.contains(oldFeed)) {
+            teardownFeeds.push(oldFeed);
+            !hadTeardown = true
+          }
+        };
+        for (oldDir in prev.ownedDirs) {
+          if (!keep.allClaimed.contains(oldDir)) {
+            teardownDirs.push(oldDir);
+            !hadTeardown = true
+          }
+        };
+        for (oldMount in prev.ownedMounts) {
+          if (!keep.mounts.contains(oldMount)) {
+            teardownMounts.push(oldMount);
+            !hadTeardown = true
+          }
+        };
+        for (oldLazyMount in prev.ownedLazyMounts) {
+          if (!keep.lazyMounts.contains(oldLazyMount)) {
+            teardownLazyMounts.push(oldLazyMount);
+            !hadTeardown = true
+          }
+        };
+
+        // 1. Unbind omitted feeds.
+        for (f in teardownFeeds) {
+          FeedDir::unbind(context, f)
+        };
+        // 2. Drop all obsolete directories (across parent, omitted child
+        // scopes, and omitted dynamic sub-graphs together) in global reverse
+        // dependency order.
+        for (d in teardownDirs) !removedDirSet = removedDirSet.set(d);
+        dropDirsReverseTopo(context, teardownDirs.toArray());
+        // 3. Unmount omitted mounts and lazy mounts (after downstream dirs).
+        for (m in teardownMounts) {
+          if (context.maybeGetMount(m).isSome()) {
+            if (!keep.allClaimed.contains(m)) {
+              _ = MountHandle(k ~> k, f ~> f, m).unmount(context);
+              !removedDirSet = removedDirSet.set(m)
+            } else {
+              context.removeMount(m)
+            }
+          }
+        };
+        for (lm in teardownLazyMounts) {
+          if (context.maybeGetLazyMount(lm).isSome()) {
+            if (!keep.allClaimed.contains(lm)) {
+              _ = LazyMountHandle(k ~> k, f ~> f, lm).unmount(context);
+              !removedDirSet = removedDirSet.set(lm)
+            } else {
+              context.removeLazyMount(lm)
+            }
+          }
+        }
+      });
+
+      buildNewDirs = context.newDirs;
+      filteredSaved = savedNewDirs.filter(d -> !removedDirSet.contains(d));
+      context.!newDirs = if (context.currentArrow().isSome()) {
+        filteredSaved
+          .union(buildNewDirs)
+          .union(newDirSet)
+          .union(newMountSet)
+          .union(newLazyMountSet)
+          .union(newFeedSet)
+          .union(newDynGraphSet)
+      } else {
+        filteredSaved
+      };
+
+      scopeChanged = prevScopeOpt != Some(record);
+      if (scopeChanged) {
+        context.setGlobal(key, record)
+      };
+
+      topologyMutated = !context.hasSameTopologyAs(
+        savedCtx,
+        allClaimed.union(buildNewDirs),
+      );
+      changed =
+        scopeChanged ||
+        hadTeardown ||
+        topologyMutated ||
+        g.hasMountChanges() ||
+        context.hasPendingUpdates() ||
+        force;
+      if (settle && context.currentArrow().isNone() && changed) {
+        context.update()
+      };
+      (handles, changed)
+    } catch {
+    | exn ->
+      context.replaceFromSaved(savedCtx);
+      throw exn
+    }
+  }
+
+  static fun reconcile<Handles: frozen>(
+    context: mutable Context,
+    scopeName: DirName,
+    builder: GraphBuilder<Handles>,
+  ){
+    settle: Bool = true,
+    force: Bool = false,
+  }: Handles {
+    static::reconcileWithChanged(context, scopeName, builder){settle, force}.i0
+  }
+
+  // Runs a scoped graph build returning `changed: Bool` (used by `ContextGraph`
+  // stages that pass transient upstream `Context` snapshots into `build`).
+  static fun reconcileTransient(
+    context: mutable Context,
+    scopeName: DirName,
+    build: mutable GraphContext ~> void,
+  ){
+    settle: Bool = true,
+  }: Bool {
+    static::reconcileWithChanged(context, scopeName, LambdaGraphBuilder(build)){
+      settle,
+    }.i1
+  }
+
+  static fun teardown(context: mutable Context, scopeName: DirName): void {
+    context.requireWritable();
+    teardownFeeds = mutable Vector<DirName>[];
+    teardownDirs = mutable Vector<DirName>[];
+    teardownMounts = mutable Vector<DirName>[];
+    teardownLazyMounts = mutable Vector<DirName>[];
+    emptyKeep = ScopeLiveSets(
+      SortedSet[],
+      SortedSet[],
+      SortedSet[],
+      SortedSet[],
+      SortedSet[],
+      SortedSet[],
+    );
+    static::collectScopeForTeardown(
+      context,
+      scopeName,
+      emptyKeep,
+      context,
+      teardownFeeds,
+      teardownDirs,
+      teardownMounts,
+      teardownLazyMounts,
+      mutable Set[],
+    );
+    for (f in teardownFeeds) FeedDir::unbind(context, f);
+    dropDirsReverseTopo(context, teardownDirs.toArray());
+    for (m in teardownMounts) {
+      if (context.maybeGetMount(m).isSome()) {
+        _ = MountHandle(k ~> k, f ~> f, m).unmount(context)
+      }
+    };
+    for (lm in teardownLazyMounts) {
+      if (context.maybeGetLazyMount(lm).isSome()) {
+        _ = LazyMountHandle(k ~> k, f ~> f, lm).unmount(context)
+      }
+    }
+  }
+
+  // Probes whether `builder` matches an existing persisted `context` with zero
+  // topology/mapper changes (hot-reload safe: zero closures persisted in
+  // `state.db`, runs `build(g)` on a throwaway `mclone()` and returns
+  // `Some(handles)` iff every directory/mount was reused cleanly).
+  static fun tryReuseUnchanged<Handles: frozen>(
+    context: readonly Context,
+    scopeName: DirName,
+    builder: GraphBuilder<Handles>,
+  ): ?Handles {
+    if (!static::hasScope(context, scopeName)) return None();
+    probe = context.mclone();
+    (handles, changed) = static::reconcileWithChanged(
+      probe,
+      scopeName,
+      builder,
+    ){settle => false};
+    if (!changed) Some(handles) else None()
+  }
+
+  static fun hasScope(context: readonly Context, scopeName: DirName): Bool {
+    context.getGlobal(graphScopeGlobalKey(scopeName)) is Some(
+      GraphScopeRecord _,
+    )
+  }
+
+  static fun ownedDirs(
+    context: readonly Context,
+    scopeName: DirName,
+  ): Array<DirName> {
+    context.getGlobal(graphScopeGlobalKey(scopeName)) match {
+    | Some(scope @ GraphScopeRecord _) -> scope.ownedDirs
+    | _ -> Array[]
+    }
+  }
+
+  static fun ownedFeeds(
+    context: readonly Context,
+    scopeName: DirName,
+  ): Array<DirName> {
+    context.getGlobal(graphScopeGlobalKey(scopeName)) match {
+    | Some(scope @ GraphScopeRecord _) -> scope.ownedFeeds
+    | _ -> Array[]
+    }
+  }
+
+  static fun childScopes(
+    context: readonly Context,
+    scopeName: DirName,
+  ): Array<DirName> {
+    context.getGlobal(graphScopeGlobalKey(scopeName)) match {
+    | Some(scope @ GraphScopeRecord _) -> scope.childScopes
+    | _ -> Array[]
+    }
+  }
+}
+
+/*****************************************************************************/
+/* Typed multi-output fan-out helpers for `GraphContext.mapToDirs`. */
+/*****************************************************************************/
+
+class OutputSlot<K: Key, V: File> private (
+  index: Int,
+  handle: EHandle<K, V>,
+) uses Equality {
+  static fun create(index: Int, handle: EHandle<K, V>): this {
+    static(index, handle)
+  }
+}
+
+mutable class MapToDirsWriter private (private writers: Array<mutable Writer>) {
+  static fun mcreate(writers: Array<mutable Writer>): mutable this {
+    mutable static(writers)
+  }
+
+  mutable fun set<K: Key, V: File>(
+    slot: OutputSlot<K, V>,
+    key: K,
+    value: V,
+  ): void {
+    this.writers[slot.index].set(key, value)
+  }
+
+  mutable fun setArray<K: Key, V: File>(
+    slot: OutputSlot<K, V>,
+    key: K,
+    values: Array<V>,
+  ): void {
+    this.writers[slot.index].setArray(key, values)
+  }
+
+  mutable fun append<K: Key, V: File>(
+    slot: OutputSlot<K, V>,
+    key: K,
+    value: V,
+  ): void {
+    this.writers[slot.index].append(key, value)
+  }
+
+  mutable fun remove<K: Key, V: File>(slot: OutputSlot<K, V>, key: K): void {
+    this.writers[slot.index].remove(key)
+  }
+}
+
+mutable class MapToDirsBuilder<K: Key, V: File> private {
+  private dirNames: mutable Vector<DirName>,
+  private mutable mapperFn: ?((
+    mutable ReadContext,
+    mutable MapToDirsWriter,
+    K,
+    mutable NonEmptyIterator<V>,
+  ) ~> void),
+} {
+  static fun mcreate(): mutable this {
+    mutable static{dirNames => mutable Vector[], mapperFn => None()}
+  }
+
+  mutable fun add<K2: Key, V2: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    dirName: DirName,
+  ): OutputSlot<K2, V2> {
+    idx = this.dirNames.size();
+    this.dirNames.push(dirName);
+    OutputSlot::create(idx, EHandle(typeKey, type, dirName))
+  }
+
+  mutable fun map(
+    f: (
+      mutable ReadContext,
+      mutable MapToDirsWriter,
+      K,
+      mutable NonEmptyIterator<V>,
+    ) ~> void,
+  ): void {
+    invariant(
+      this.mapperFn.isNone(),
+      "MapToDirsBuilder.map can only be called once",
+    );
+    this.!mapperFn = Some(f)
+  }
+
+  readonly fun getDirNames(): Array<DirName> {
+    this.dirNames.toArray()
+  }
+
+  readonly fun getMapperFn(): (
+    mutable ReadContext,
+    mutable MapToDirsWriter,
+    K,
+    mutable NonEmptyIterator<V>,
+  ) ~> void {
+    this.mapperFn.fromSome("MapToDirsBuilder requires a call to `.map(...)`")
+  }
+}
+
+/*****************************************************************************/
+/* GraphContext: declarative topology builder API. */
+/*****************************************************************************/
+
+mutable class GraphContext private (
+  private ctx: mutable Context,
+  private scope: DirName,
+  private mutable declaredPrimary: SortedSet<DirName>,
+  private mutable ownedDirs: mutable Vector<DirName>,
+  private mutable ownedDirSet: SortedSet<DirName>,
+  private mutable ownedFeeds: mutable Vector<DirName>,
+  private mutable ownedFeedSet: SortedSet<DirName>,
+  private mutable childScopes: mutable Vector<DirName>,
+  private mutable childScopeSet: SortedSet<DirName>,
+  private mutable ownedDynGraphs: mutable Vector<DirName>,
+  private mutable ownedDynGraphSet: SortedSet<DirName>,
+  private mutable ownedMounts: mutable Vector<DirName>,
+  private mutable ownedMountSet: SortedSet<DirName>,
+  private mutable ownedLazyMounts: mutable Vector<DirName>,
+  private mutable ownedLazyMountSet: SortedSet<DirName>,
+  private activeScopes: SortedSet<DirName>,
+  private savedCtx: readonly Context,
+  private mutable recreatedDirs: SortedSet<DirName> = SortedSet[],
+  private mutable mountChanged: Bool = false,
+) {
+  static fun mcreate(
+    ctx: mutable Context,
+    scope: DirName,
+    activeScopes: SortedSet<DirName> = SortedSet[],
+    savedCtx: ?readonly Context = None(),
+  ): mutable this {
+    mutable static(
+      ctx,
+      scope,
+      SortedSet[],
+      mutable Vector[],
+      SortedSet[],
+      mutable Vector[],
+      SortedSet[],
+      mutable Vector[],
+      SortedSet[],
+      mutable Vector[],
+      SortedSet[],
+      mutable Vector[],
+      SortedSet[],
+      mutable Vector[],
+      SortedSet[],
+      activeScopes,
+      savedCtx.default(ctx),
+      SortedSet[],
+      false,
+    )
+  }
+
+  readonly fun hasMountChanges(): Bool {
+    this.mountChanged
+  }
+
+  readonly fun scopeName(): DirName {
+    this.scope
+  }
+
+  // Convenience path helper relative to this scope (`scopeName.sub(segment)`).
+  readonly fun dir(segment: String): DirName {
+    this.scope.sub(segment)
+  }
+
+  readonly fun profile(): Profile {
+    this.ctx.getProfile()
+  }
+
+  readonly fun snapshotRecord(): GraphScopeRecord {
+    GraphScopeRecord(
+      this.ownedDirs.toArray(),
+      this.ownedFeeds.toArray(),
+      this.childScopes.toArray(),
+      this.ownedDynGraphs.toArray(),
+      this.ownedMounts.toArray(),
+      this.ownedLazyMounts.toArray(),
+    )
+  }
+
+  readonly fun snapshotDirSet(): SortedSet<DirName> {
+    this.ownedDirSet
+  }
+
+  readonly fun snapshotFeedSet(): SortedSet<DirName> {
+    this.ownedFeedSet
+  }
+
+  readonly fun snapshotChildScopeSet(): SortedSet<DirName> {
+    this.childScopeSet
+  }
+
+  readonly fun snapshotDynGraphSet(): SortedSet<DirName> {
+    this.ownedDynGraphSet
+  }
+
+  readonly fun snapshotMountSet(): SortedSet<DirName> {
+    this.ownedMountSet
+  }
+
+  readonly fun snapshotLazyMountSet(): SortedSet<DirName> {
+    this.ownedLazyMountSet
+  }
+
+  private mutable fun claimPrimary(dirName: DirName): void {
+    if (this.declaredPrimary.contains(dirName)) {
+      throw DirAlreadyExists(dirName)
+    };
+    this.!declaredPrimary = this.declaredPrimary.set(dirName)
+  }
+
+  private mutable fun recordDir(dirName: DirName): void {
+    if (!this.ownedDirSet.contains(dirName)) {
+      this.!ownedDirSet = this.ownedDirSet.set(dirName);
+      this.ownedDirs.push(dirName)
+    }
+  }
+
+  private mutable fun recordDirs(dirs: Array<DirName>): void {
+    for (d in dirs) {
+      this.recordDir(d)
+    }
+  }
+
+  private mutable fun recordFeed(feedName: DirName): void {
+    if (this.ownedFeedSet.contains(feedName)) {
+      throw DirAlreadyExists(feedName)
+    };
+    this.!ownedFeedSet = this.ownedFeedSet.set(feedName);
+    this.ownedFeeds.push(feedName)
+  }
+
+  private mutable fun recordChildScope(childScope: DirName): void {
+    if (this.childScopeSet.contains(childScope)) {
+      throw DirAlreadyExists(childScope)
+    };
+    this.!childScopeSet = this.childScopeSet.set(childScope);
+    this.childScopes.push(childScope)
+  }
+
+  private mutable fun recordMount(mountName: DirName): void {
+    if (!this.ownedMountSet.contains(mountName)) {
+      this.!ownedMountSet = this.ownedMountSet.set(mountName);
+      this.ownedMounts.push(mountName)
+    }
+  }
+
+  private mutable fun recordLazyMount(mountName: DirName): void {
+    if (!this.ownedLazyMountSet.contains(mountName)) {
+      this.!ownedLazyMountSet = this.ownedLazyMountSet.set(mountName);
+      this.ownedLazyMounts.push(mountName)
+    }
+  }
+
+  private mutable fun recordDynGraph(rootDirName: DirName): void {
+    if (!this.ownedDynGraphSet.contains(rootDirName)) {
+      this.!ownedDynGraphSet = this.ownedDynGraphSet.set(rootDirName);
+      this.ownedDynGraphs.push(rootDirName)
+    }
+  }
+
+  private mutable fun unmountIfMounted(dirName: DirName): void {
+    if (this.ctx.maybeGetMount(dirName).isSome()) {
+      _ = MountHandle(k ~> k, f ~> f, dirName).unmount(this.ctx);
+      this.!mountChanged = true
+    } else if (this.ctx.maybeGetLazyMount(dirName).isSome()) {
+      _ = LazyMountHandle(k ~> k, f ~> f, dirName).unmount(this.ctx);
+      this.!mountChanged = true
+    }
+  }
+
+  private mutable fun dropIfLazy(dirName: DirName): void {
+    this.unmountIfMounted(dirName);
+    this.ctx.unsafeMaybeGetDir(dirName) match {
+    | Some(LazyDir _) -> this.ctx.dropDir(dirName)
+    | Some(d @ EagerDir _) if (d.input) -> this.ctx.dropDir(dirName)
+    | _ -> void
+    }
+  }
+
+  private mutable fun dropIfEager(dirName: DirName): void {
+    this.unmountIfMounted(dirName);
+    this.ctx.unsafeMaybeGetDir(dirName) match {
+    | Some(EagerDir _) -> this.ctx.dropDir(dirName)
+    | _ -> void
+    }
+  }
+
+  private mutable fun dropExistingDirs(dirs: Array<DirName>): void {
+    for (d in dirs) {
+      this.!recreatedDirs = this.recreatedDirs.set(d)
+    };
+    dropDirsReverseTopo(this.ctx, dirs)
+  }
+
+  // ---- Input directories (preserve persisted rows across reconciliations) ----
+
+  mutable fun input<K: Key, V: File>(
+    keyType: Key ~> K,
+    fileType: File ~> V,
+    dirName: DirName,
+    initial: Array<(K, V)> = Array[],
+    optOnCreate: ?Postponable = None(),
+    optOnDelete: ?Postponable = None(),
+  ): EHandle<K, V> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.unmountIfMounted(dirName);
+    this.ctx.unsafeMaybeGetDir(dirName) match {
+    | Some(d @ EagerDir _) if (d.input) ->
+      this.ctx.!newDirs = this.ctx.newDirs.add(dirName);
+      EHandle(keyType, fileType, dirName)
+    | Some(_) ->
+      this.ctx.dropDir(dirName);
+      this.ctx.mkdir(
+        keyType,
+        fileType,
+        dirName,
+        initial,
+        false,
+        optOnCreate,
+        optOnDelete,
+      )
+    | None() ->
+      this.ctx.mkdir(
+        keyType,
+        fileType,
+        dirName,
+        initial,
+        false,
+        optOnCreate,
+        optOnDelete,
+      )
+    }
+  }
+
+  mutable fun inputMulti<K: Key, V: File>(
+    keyType: Key ~> K,
+    fileType: File ~> V,
+    dirName: DirName,
+    initial: Array<(K, Array<V>)> = Array[],
+    optOnCreate: ?Postponable = None(),
+    optOnDelete: ?Postponable = None(),
+  ): EHandle<K, V> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.unmountIfMounted(dirName);
+    this.ctx.unsafeMaybeGetDir(dirName) match {
+    | Some(d @ EagerDir _) if (d.input) ->
+      this.ctx.!newDirs = this.ctx.newDirs.add(dirName);
+      EHandle(keyType, fileType, dirName)
+    | Some(_) ->
+      this.ctx.dropDir(dirName);
+      this.ctx.mkdirMulti(
+        keyType,
+        fileType,
+        dirName,
+        initial,
+        false,
+        optOnCreate,
+        optOnDelete,
+      )
+    | None() ->
+      this.ctx.mkdirMulti(
+        keyType,
+        fileType,
+        dirName,
+        initial,
+        false,
+        optOnCreate,
+        optOnDelete,
+      )
+    }
+  }
+
+  mutable fun setInput<K: Key>(
+    keyType: Key ~> K,
+    dirName: DirName,
+    initial: Array<K> = Array[],
+  ): SetDir<K> {
+    seen = SortedSet[];
+    entries = mutable Vector<(K, VoidFile)>[];
+    for (k in initial) {
+      if (!seen.contains(k)) {
+        !seen = seen.set(k);
+        entries.push((k, VoidFile()))
+      }
+    };
+    handle = this.input(keyType, VoidFile::type, dirName, entries.toArray());
+    SetDir::fromHandle(handle)
+  }
+
+  mutable fun seq<V: File>(
+    fileType: File ~> V,
+    dirName: DirName,
+    initial: Array<V> = Array[],
+  ): SeqDir<V> {
+    this.claimPrimary(dirName);
+    dirs = Array[dirName, dirName.sub("seq-state"), dirName.sub("seq-deps")];
+    this.recordDirs(dirs);
+    SeqDir::attachExisting(this.ctx, fileType, dirName) match {
+    | Some(existing) ->
+      for (d in dirs) this.ctx.!newDirs = this.ctx.newDirs.add(d);
+      existing
+    | None() ->
+      this.dropExistingDirs(dirs);
+      SeqDir::create(this.ctx, fileType, dirName, initial)
+    }
+  }
+
+  mutable fun monoidSeq<V: File, M: Equality>(
+    fileType: File ~> V,
+    dirName: DirName,
+    monoid: Monoid<M>,
+    measure: V ~> M,
+    initial: Array<V> = Array[],
+  ): MonoidSeqDir<V, M> {
+    this.claimPrimary(dirName);
+    dirs = Array[dirName, dirName.sub("seq-state"), dirName.sub("seq-deps")];
+    this.recordDirs(dirs);
+    MonoidSeqDir::attachExisting(
+      this.ctx,
+      fileType,
+      dirName,
+      monoid,
+      measure,
+    ) match {
+    | Some(existing) ->
+      for (d in dirs) this.ctx.!newDirs = this.ctx.newDirs.add(d);
+      existing
+    | None() ->
+      this.dropExistingDirs(dirs);
+      MonoidSeqDir::create(
+        this.ctx,
+        fileType,
+        dirName,
+        monoid,
+        measure,
+        initial,
+      )
+    }
+  }
+
+  // ---- Pure derived directories (ReadContext + PureMapper by default) ----
+
+  mutable fun map<K: Key, V: File, K2: Key, V2: File>(
+    source: EHandle<K, V>,
+    keyType: Key ~> K2,
+    fileType: File ~> V2,
+    dirName: DirName,
+    f: PureMapFun<K, V, K2, V2>,
+  ){
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+    storage: ?DirStorage = None(),
+  }: EHandle<K2, V2> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.dropIfLazy(dirName);
+    source.mapPure(keyType, fileType, this.ctx, dirName, f){
+      rangeOpt,
+      collect,
+      storage,
+    }
+  }
+
+  mutable fun mapWith<K: Key, V: File, K2: Key, V2: File>(
+    source: EHandle<K, V>,
+    keyType: Key ~> K2,
+    fileType: File ~> V2,
+    dirName: DirName,
+    mapper: PureMapper<K, V, K2, V2>,
+  ){
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    storage: ?DirStorage = None(),
+  }: EHandle<K2, V2> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.dropIfLazy(dirName);
+    source.mapPureWith(keyType, fileType, this.ctx, dirName, mapper){
+      rangeOpt,
+      storage,
+    }
+  }
+
+  mutable fun mapReduce<K: Key, V: File, K2: Key, V2: File, V3: File>(
+    source: EHandle<K, V>,
+    keyType: Key ~> K2,
+    fileType: File ~> V2,
+    dirName: DirName,
+    f: PureMapFun<K, V, K2, V2>,
+    reducer: ReducerBase<V2, V3>,
+  ){
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+  }: EHandle<K2, V3> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.dropIfLazy(dirName);
+    source.mapPureReduce(keyType, fileType, this.ctx, dirName, f, reducer){
+      rangeOpt,
+      collect,
+    }
+  }
+
+  mutable fun mapReduceWith<K: Key, V: File, K2: Key, V2: File, V3: File>(
+    source: EHandle<K, V>,
+    keyType: Key ~> K2,
+    fileType: File ~> V2,
+    dirName: DirName,
+    mapper: PureMapper<K, V, K2, V2>,
+    reducer: ReducerBase<V2, V3>,
+  ){
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+  }: EHandle<K2, V3> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.dropIfLazy(dirName);
+    source.mapPureReduceWith(
+      keyType,
+      fileType,
+      this.ctx,
+      dirName,
+      mapper,
+      reducer,
+    ){rangeOpt}
+  }
+
+  mutable fun multiMap<K: Key, V: File, K2: Key, V2: File>(
+    keyType: Key ~> K2,
+    fileType: File ~> V2,
+    parents: Array<
+      (EHandle<K, V>, (PureMapFun<K, V, K2, V2>, ?Array<KeyRange<K>>)),
+    >,
+    dirName: DirName,
+  ): EHandle<K2, V2> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.dropIfLazy(dirName);
+    EHandle::multiMapPure(keyType, fileType, this.ctx, parents, dirName)
+  }
+
+  mutable fun multiMapReduce<K: Key, V: File, K2: Key, V2: File, V3: File>(
+    keyType: Key ~> K2,
+    fileType: File ~> V2,
+    parents: Array<
+      (EHandle<K, V>, (PureMapFun<K, V, K2, V2>, ?Array<KeyRange<K>>)),
+    >,
+    dirName: DirName,
+    reducer: ReducerBase<V2, V3>,
+  ): EHandle<K2, V3> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.dropIfLazy(dirName);
+    EHandle::multiMapPureReduce(
+      keyType,
+      fileType,
+      this.ctx,
+      parents,
+      dirName,
+      reducer,
+    )
+  }
+
+  // ---- Lazy & Memo directories (ReadContext + structural equality reuse) ----
+
+  mutable fun lazy<K: Key, V: File>(
+    keyType: Key ~> K,
+    fileType: File ~> V,
+    dirName: DirName,
+    f: (mutable ReadContext, LHandle<K, V>, K) ~> Array<V>,
+  ){
+    collect: Bool = true,
+    storage: DirStorage = DSPersisted(),
+  }: LHandle<K, V> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.dropIfEager(dirName);
+    dir = TLazyDir::createFor(
+      this.ctx,
+      dirName,
+      PureLazyCompute(f, keyType, fileType),
+      collect,
+      false,
+      storage,
+    );
+    LHandle(keyType, fileType, dir.getDirName())
+  }
+
+  mutable fun memo<K: Key, V: File>(
+    keyType: Key ~> K,
+    fileType: File ~> V,
+    dirName: DirName,
+    f: (mutable ReadContext, MHandle<K, V>, K) ~> Array<V>,
+  ){
+    collect: Bool = true,
+    storage: DirStorage = DSPersisted(),
+  }: MHandle<K, V> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.dropIfEager(dirName);
+    dir = TLazyDir::createFor(
+      this.ctx,
+      dirName,
+      PureMemoCompute(f, keyType, fileType),
+      collect,
+      true,
+      storage,
+    );
+    MHandle(keyType, fileType, dir.getDirName())
+  }
+
+  // Checks whether all `dirs` already exist on `this.ctx` and their derived
+  // mappers/reducers match a lightweight empty-context probe of `buildProbe`.
+  private mutable fun canReusePrimitive(
+    dirs: Array<DirName>,
+    stubInputs: Array<DirName>,
+    buildProbe: mutable Context -> void,
+  ): Bool {
+    if (!dirs.all(d -> this.ctx.unsafeMaybeGetDir(d).isSome())) {
+      return false
+    };
+    for (inName in stubInputs) {
+      if (this.recreatedDirs.contains(inName)) return false;
+      (
+        this.savedCtx.unsafeMaybeGetEagerDir(inName),
+        this.ctx.unsafeMaybeGetEagerDir(inName),
+      ) match {
+      | (Some(prevIn), Some(curIn)) ->
+        if (prevIn.created != curIn.created) return false
+      | (None(), Some _) -> return false
+      | _ -> void
+      }
+    };
+    probe = Context::mcreate{};
+    for (inName in stubInputs) {
+      if (probe.unsafeMaybeGetDir(inName).isNone()) {
+        _ = probe.mkdir(k ~> k, f ~> f, inName, Array[])
+      }
+    };
+    buildProbe(probe);
+    for (d in dirs) {
+      (this.ctx.unsafeMaybeGetDir(d), probe.unsafeMaybeGetDir(d)) match {
+      | (Some(cur @ EagerDir _), Some(exp @ EagerDir _)) ->
+        if (!cur.sameShapeAs(exp)) {
+          return false
+        };
+        for (pName => _ in cur.parents) {
+          this.ctx.unsafeMaybeGetEagerDir(pName) match {
+          | Some(pDir) ->
+            if (pDir.created > cur.created || !pDir.childDirs.contains(d)) {
+              return false
+            }
+          | None() -> return false
+          }
+        }
+      | (Some(cur @ TLazyDir _), Some(exp @ TLazyDir _)) ->
+        if (!cur.sameTopologyAs(exp)) return false
+      | _ -> return false
+      }
+    };
+    for (d in dirs) {
+      this.ctx.!newDirs = this.ctx.newDirs.add(d)
+    };
+    true
+  }
+
+  // ---- Higher-level incremental primitives ----
+
+  mutable fun filter<K: Key, V: File>(
+    source: EHandle<K, V>,
+    dirName: DirName,
+    capacity: Int,
+    predicate: (mutable ReadContext, K, V) ~> Bool,
+    fileSize: V ~> Int,
+    removeFromFile: (V, Int) ~> V,
+    rangesOpt: ?Array<KeyRange<K>> = None(),
+  ): EHandle<K, V> {
+    this.claimPrimary(dirName);
+    this.unmountIfMounted(dirName);
+    dirs = Array[dirName.sub("filter-sink"), dirName.sub("full"), dirName];
+    this.recordDirs(dirs);
+    wrappedPred = (ctx: mutable Context, k: K, v: V) ~>
+      predicate(ReadContext::create(ctx), k, v);
+    if (
+      this.canReusePrimitive(dirs, Array[source.dirName], probe -> {
+        _ = source.filter(
+          probe,
+          dirName,
+          capacity,
+          wrappedPred,
+          fileSize,
+          removeFromFile,
+          rangesOpt,
+        )
+      })
+    ) {
+      return EHandle(source.keyType, source.type, dirName)
+    };
+    this.dropExistingDirs(dirs);
+    source.filter(
+      this.ctx,
+      dirName,
+      capacity,
+      wrappedPred,
+      fileSize,
+      removeFromFile,
+      rangesOpt,
+    )
+  }
+
+  mutable fun setProject<K1: Key, F: File, K: Key>(
+    source: EHandle<K1, F>,
+    keyType: Key ~> K,
+    dirName: DirName,
+    extract: (K1, F) ~> Array<K>,
+  ): SetDir<K> {
+    this.claimPrimary(dirName);
+    countsName = dirName.sub("set-counts");
+    this.dropIfLazy(countsName);
+    this.dropIfLazy(dirName);
+    this.recordDirs(Array[countsName, dirName]);
+    SetDir::project(this.ctx, keyType, source, dirName, extract)
+  }
+
+  mutable fun dynamicSlice<K: Key, V: File>(
+    source: EHandle<K, V>,
+    window: EHandle<UnitID, SliceWindowFile<K>>,
+    dirName: DirName,
+  ): EHandle<K, V> {
+    this.claimPrimary(dirName);
+    this.unmountIfMounted(dirName);
+    dirs = Array[
+      dirName.sub("slice-state"),
+      dirName.sub("window-sink"),
+      dirName.sub("source-sink"),
+      dirName,
+    ];
+    this.recordDirs(dirs);
+    if (
+      this.canReusePrimitive(
+        dirs,
+        Array[source.dirName, window.dirName],
+        probe -> {
+          _ = DynamicSlice::create(
+            probe,
+            source.keyType,
+            source.type,
+            source,
+            window,
+            dirName,
+          )
+        },
+      )
+    ) {
+      return EHandle(source.keyType, source.type, dirName)
+    };
+    this.dropExistingDirs(dirs);
+    DynamicSlice::create(
+      this.ctx,
+      source.keyType,
+      source.type,
+      source,
+      window,
+      dirName,
+    )
+  }
+
+  mutable fun prefixScan<K: Key, V: File, M: Equality>(
+    source: EHandle<K, V>,
+    dirName: DirName,
+    monoid: Monoid<M>,
+    measure: (K, V) ~> M,
+  ): PrefixScanDir<K, V, M> {
+    this.claimPrimary(dirName);
+    this.unmountIfMounted(dirName);
+    dirs = Array[
+      dirName.sub("prefix-tree"),
+      dirName.sub("prefix-deps"),
+      dirName.sub("prefix-sink"),
+    ];
+    this.recordDirs(dirs);
+    reused: ?PrefixScanDir<K, V, M> = None();
+    if (
+      this.canReusePrimitive(dirs, Array[source.dirName], probe -> {
+        !reused = Some(
+          PrefixScanDir::create(probe, source, dirName, monoid, measure),
+        )
+      })
+    ) {
+      return reused.fromSome()
+    };
+    this.dropExistingDirs(dirs);
+    PrefixScanDir::create(this.ctx, source, dirName, monoid, measure)
+  }
+
+  mutable fun prefixScanMulti<K: Key, V: File, M: Equality>(
+    source: EHandle<K, V>,
+    dirName: DirName,
+    monoid: Monoid<M>,
+    measure: (K, Array<V>) ~> M,
+  ): PrefixScanDir<K, V, M> {
+    this.claimPrimary(dirName);
+    this.unmountIfMounted(dirName);
+    dirs = Array[
+      dirName.sub("prefix-tree"),
+      dirName.sub("prefix-deps"),
+      dirName.sub("prefix-sink"),
+    ];
+    this.recordDirs(dirs);
+    reused: ?PrefixScanDir<K, V, M> = None();
+    if (
+      this.canReusePrimitive(dirs, Array[source.dirName], probe -> {
+        !reused = Some(
+          PrefixScanDir::createMulti(probe, source, dirName, monoid, measure),
+        )
+      })
+    ) {
+      return reused.fromSome()
+    };
+    this.dropExistingDirs(dirs);
+    PrefixScanDir::createMulti(this.ctx, source, dirName, monoid, measure)
+  }
+
+  mutable fun spatial<K: Key, V: File>(
+    source: EHandle<K, SpatialEntry<V>>,
+    dirName: DirName,
+    tileSize: Float = 128.0,
+  ): SpatialDir<K, V> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.dropIfLazy(dirName);
+    SpatialDir::create(this.ctx, source, dirName, tileSize)
+  }
+
+  mutable fun fixpoint<RK: Key, RV: File, K: Key, V: File>(
+    keyType: Key ~> K,
+    valType: File ~> V,
+    roots: EHandle<RK, RV>,
+    outName: DirName,
+    extractRoots: (RK, mutable NonEmptyIterator<RV>) ~> Array<K>,
+    step: (mutable ReadContext, K) ~> FixpointStep<K, V>,
+    join: ?((mutable ReadContext, Key, K, K) ~> Array<K>) = None(),
+    collectThresholdBytes: Int = 256 * 1024 * 1024,
+    trackJoinReads: Bool = true,
+    joinBatch: ?((mutable ReadContext, Array<(Key, K, K)>) ~> Array<
+      (Int, Array<K>),
+    >) = None(),
+  ): EHandle<K, V> {
+    this.claimPrimary(outName);
+    this.unmountIfMounted(outName);
+    dirs = Array[
+      outName.sub("fp-state"),
+      outName.sub("fp-deps"),
+      outName.sub("fp-roots-sink"),
+      outName.sub("fp-deps-sink"),
+      outName.sub("fp-rev"),
+      outName,
+    ];
+    this.recordDirs(dirs);
+    wrappedStep = (ctx: mutable Context, k: K) ~>
+      step(ReadContext::create(ctx), k);
+    wrappedJoin = join.map(j ~>
+      (ctx: mutable Context, g: Key, l: K, r: K) ~>
+        j(ReadContext::create(ctx), g, l, r)
+    );
+    wrappedJoinBatch = joinBatch.map(jb ~>
+      (ctx: mutable Context, batch: Array<(Key, K, K)>) ~>
+        jb(ReadContext::create(ctx), batch)
+    );
+    if (
+      this.canReusePrimitive(dirs, Array[roots.dirName], probe -> {
+        _ = FixpointDir::create(
+          keyType,
+          valType,
+          probe,
+          roots,
+          outName,
+          extractRoots,
+          wrappedStep,
+          wrappedJoin,
+          collectThresholdBytes,
+          trackJoinReads,
+          wrappedJoinBatch,
+        )
+      })
+    ) {
+      return EHandle(keyType, valType, outName)
+    };
+    this.dropExistingDirs(dirs);
+    FixpointDir::create(
+      keyType,
+      valType,
+      this.ctx,
+      roots,
+      outName,
+      extractRoots,
+      wrappedStep,
+      wrappedJoin,
+      collectThresholdBytes,
+      trackJoinReads,
+      wrappedJoinBatch,
+    )
+  }
+
+  mutable fun fixpointWithJoinPayload<
+    RK: Key,
+    RV: File,
+    K: Key,
+    V: File,
+    J: File,
+  >(
+    keyType: Key ~> K,
+    valType: File ~> V,
+    joinValType: File ~> J,
+    roots: EHandle<RK, RV>,
+    outName: DirName,
+    extractRoots: (RK, mutable NonEmptyIterator<RV>) ~> Array<K>,
+    step: (mutable ReadContext, K) ~> FixpointStep<K, V>,
+    join: (mutable ReadContext, Key, K, K) ~> FixpointJoinResult<K, J>,
+    collectThresholdBytes: Int = 256 * 1024 * 1024,
+    trackJoinReads: Bool = true,
+    joinBatch: ?((mutable ReadContext, Array<(Key, K, K)>) ~> Array<
+      (Int, FixpointJoinResult<K, J>),
+    >) = None(),
+  ): (EHandle<K, V>, EHandle<FixpointJoinKey, J>) {
+    this.claimPrimary(outName);
+    this.unmountIfMounted(outName);
+    dirs = Array[
+      outName.sub("fp-state"),
+      outName.sub("fp-deps"),
+      outName.sub("fp-roots-sink"),
+      outName.sub("fp-deps-sink"),
+      outName.sub("fp-rev"),
+      outName.sub("fp-joins"),
+      outName,
+    ];
+    this.recordDirs(dirs);
+    wrappedStep = (ctx: mutable Context, k: K) ~>
+      step(ReadContext::create(ctx), k);
+    wrappedJoin = (ctx: mutable Context, g: Key, l: K, r: K) ~>
+      join(ReadContext::create(ctx), g, l, r);
+    wrappedJoinBatch = joinBatch.map(jb ~>
+      (ctx: mutable Context, batch: Array<(Key, K, K)>) ~>
+        jb(ReadContext::create(ctx), batch)
+    );
+    if (
+      this.canReusePrimitive(dirs, Array[roots.dirName], probe -> {
+        _ = FixpointDir::createWithJoinPayload(
+          keyType,
+          valType,
+          joinValType,
+          probe,
+          roots,
+          outName,
+          extractRoots,
+          wrappedStep,
+          wrappedJoin,
+          collectThresholdBytes,
+          trackJoinReads,
+          wrappedJoinBatch,
+        )
+      })
+    ) {
+      return (
+        EHandle(keyType, valType, outName),
+        EHandle(FixpointJoinKey::keyType, joinValType, outName.sub("fp-joins")),
+      )
+    };
+    this.dropExistingDirs(dirs);
+    FixpointDir::createWithJoinPayload(
+      keyType,
+      valType,
+      joinValType,
+      this.ctx,
+      roots,
+      outName,
+      extractRoots,
+      wrappedStep,
+      wrappedJoin,
+      collectThresholdBytes,
+      trackJoinReads,
+      wrappedJoinBatch,
+    )
+  }
+
+  mutable fun fixpointBool<K: Key, DV: File>(
+    keyType: Key ~> K,
+    domain: EHandle<K, DV>,
+    outName: DirName,
+    eval: (mutable ReadContext, K, K -> Bool) ~> Bool,
+    defaultMissing: Bool = false,
+    collectThresholdBytes: Int = 256 * 1024 * 1024,
+  ): EHandle<K, IntFile> {
+    this.claimPrimary(outName);
+    this.unmountIfMounted(outName);
+    dirs = Array[
+      outName.sub("fp-state"),
+      outName.sub("fp-deps"),
+      outName.sub("fp-domain-sink"),
+      outName.sub("fp-deps-sink"),
+      outName.sub("fp-rev"),
+      outName,
+    ];
+    this.recordDirs(dirs);
+    wrappedEval = (ctx: mutable Context, k: K, isTrue: K -> Bool) ~>
+      eval(ReadContext::create(ctx), k, isTrue);
+    if (
+      this.canReusePrimitive(dirs, Array[domain.dirName], probe -> {
+        _ = FixpointDir::createBool(
+          keyType,
+          probe,
+          domain,
+          outName,
+          wrappedEval,
+          defaultMissing,
+          collectThresholdBytes,
+        )
+      })
+    ) {
+      return EHandle(keyType, IntFile::type, outName)
+    };
+    this.dropExistingDirs(dirs);
+    FixpointDir::createBool(
+      keyType,
+      this.ctx,
+      domain,
+      outName,
+      wrappedEval,
+      defaultMissing,
+      collectThresholdBytes,
+    )
+  }
+
+  mutable fun feed<K: Key, V: File>(
+    target: EHandle<K, V>,
+    feedName: ?DirName = None(),
+    minRetainedTicks: Int = 1,
+    maxJournalKeys: Int = 100000,
+  ): FeedHandle<K, V> {
+    effectiveName = feedName.default(
+      FeedDir::feedNameForTarget(target.dirName),
+    );
+    this.claimPrimary(effectiveName);
+    this.recordFeed(effectiveName);
+    this.unmountIfMounted(effectiveName);
+    this.ctx.maybeGetFeedDir(effectiveName) match {
+    | Some(existing) ->
+      if (
+        existing.minRetainedTicks != minRetainedTicks ||
+        existing.maxJournalKeys != maxJournalKeys
+      ) {
+        FeedDir::unbind(this.ctx, effectiveName);
+        FeedHandle::create(
+          this.ctx,
+          effectiveName,
+          target,
+          minRetainedTicks,
+          maxJournalKeys,
+        )
+      } else {
+        handle = FeedHandle(target.keyType, target.type, effectiveName);
+        if (existing.target != Some(target.dirName)) {
+          handle.rebind(this.ctx, target)
+        };
+        handle
+      }
+    | None() ->
+      FeedHandle::create(
+        this.ctx,
+        effectiveName,
+        target,
+        minRetainedTicks,
+        maxJournalKeys,
+      )
+    }
+  }
+
+  // ---- Nested scoped sub-graph composition ----
+
+  mutable fun nestedScope<Handles: frozen>(
+    childScopeName: DirName,
+    builder: GraphBuilder<Handles>,
+  ){
+    force: Bool = false,
+  }: Handles {
+    invariant(
+      !this.activeScopes.contains(childScopeName),
+      `Cyclic nestedScope detected for ${childScopeName}`,
+    );
+    this.recordChildScope(childScopeName);
+    (handles, childChanged) = GraphScope::reconcileWithChanged(
+      this.ctx,
+      childScopeName,
+      builder,
+    ){settle => false, force, activeScopes => this.activeScopes};
+    if (childChanged) this.!mountChanged = true;
+    handles
+  }
+
+  // ---- Reactive dynamic sub-graphs (Jalon 4) ----
+
+  // Accessor for the reactive `ContextDir<K>` backing a `ChildContext()`
+  // `mapGraph` rooted at `dirName`.
+  static fun childContexts<K: Key>(
+    dirName: DirName,
+    keyType: Key ~> K,
+  ): ContextDir<K> {
+    ContextDir(EHandle(keyType, ContextFile::type, dirName.sub("__contexts")))
+  }
+
+  // Convenience accessor for the `ContextDir<UnitID>` backing a
+  // `ChildContext()` `buildGraph` rooted at `dirName`.
+  static fun singleChildContext(dirName: DirName): ContextDir<UnitID> {
+    static::childContexts(dirName, UnitID::keyType)
+  }
+
+  // Reactive parent aggregation over a `FeedDir` exposed by each child context
+  // of a `ChildContext()` `buildGraph` / `mapGraph`, tracked in this scope.
+  mutable fun mapChildFeeds<K: Key, K2: Key, V2: File>(
+    contexts: ContextDir<K>,
+    outDirName: DirName,
+    keyType: Key ~> K2,
+    fileType: File ~> V2,
+    feedName: DirName,
+    f: (
+      mutable ReadContext,
+      mutable TWriter<K2, V2>,
+      K,
+      Context,
+      ?FeedDir,
+    ) ~> void,
+  ): EHandle<K2, V2> {
+    this.claimPrimary(outDirName);
+    this.recordDir(outDirName);
+    this.dropIfLazy(outDirName);
+    contexts.mapFeeds(
+      this.ctx,
+      outDirName,
+      keyType,
+      fileType,
+      feedName,
+      (ctx, writer, childKey, childSnap, feedOpt) ~>
+        f(ReadContext::create(ctx), writer, childKey, childSnap, feedOpt)
+      ,
+    )
+  }
+
+  private mutable fun attachDynamicGraph<K: Key, Spec: File, Ref: File>(
+    refType: File ~> Ref,
+    dirName: DirName,
+    keys: EHandle<K, Spec>,
+    build: (mutable GraphContext, K, Spec) ~> Ref,
+    isolation: GraphIsolation,
+    singleScope: Bool,
+  ): EHandle<K, Ref> {
+    isolation match {
+    | InlineScope() ->
+      this.recordDir(dirName);
+      this.recordDynGraph(dirName);
+      this.dropIfLazy(dirName);
+      mapper = InlineDynamicGraphMapper(
+        dirName,
+        keys.keyType,
+        keys.type,
+        build,
+        singleScope,
+      );
+      TEagerDir::applyManyFor(
+        this.ctx,
+        FixedSingle::singleton(
+          keys.dirName,
+          Array[Parent(mapper, None(), None())],
+        ),
+        dirName,
+        None(),
+        false,
+        DSPersisted(),
+      );
+      EHandle(keys.keyType, refType, dirName)
+    | ChildContext{profile} ->
+      entriesDir = dirName.sub("__child_entries");
+      contextsDir = dirName.sub("__contexts");
+      this.recordDirs(Array[entriesDir, contextsDir, dirName]);
+      this.recordDynGraph(dirName);
+      this.dropIfLazy(entriesDir);
+      this.dropIfLazy(contextsDir);
+      this.dropIfLazy(dirName);
+      mapper = ChildContextGraphMapper(
+        dirName,
+        entriesDir,
+        keys.keyType,
+        keys.type,
+        build,
+        profile,
+        singleScope,
+      );
+      TEagerDir::applyManyFor(
+        this.ctx,
+        FixedSingle::singleton(
+          keys.dirName,
+          Array[Parent(mapper, None(), None())],
+        ),
+        entriesDir,
+        None(),
+        false,
+        DSPersisted(),
+      );
+      entriesHandle = EHandle(
+        keys.keyType,
+        ChildGraphEntryFile::type,
+        entriesDir,
+      );
+      _ = entriesHandle.mapPure(
+        keys.keyType,
+        ContextFile::type,
+        this.ctx,
+        contextsDir,
+        (_r, w, k, vs) ~> {
+          entry = vs.assertUnique();
+          w.set(k, ContextFile(entry.version, entry.context))
+        },
+      ){storage => Some(DSPersisted())};
+      entriesHandle.mapPure(
+        keys.keyType,
+        refType,
+        this.ctx,
+        dirName,
+        (_r, w, k, vs) ~> w.set(k, refType(vs.assertUnique().ref)),
+      ){storage => Some(DSPersisted())}
+    }
+  }
+
+  // Single dynamic sub-graph conditioned on N reactive values read via `spec(r)`.
+  // Exact equality cut-off on `Spec` ensures zero topology work across value
+  // edits that leave `spec(r)` unchanged.
+  mutable fun buildGraph<Spec: Key, Ref: File>(
+    refType: File ~> Ref,
+    dirName: DirName,
+    spec: mutable ReadContext ~> ?Spec,
+    build: (mutable GraphContext, Spec) ~> Ref,
+    isolation: GraphIsolation = InlineScope(),
+  ): EHandle<UnitID, Ref> {
+    this.claimPrimary(dirName);
+    seedDir = dirName.sub("__seed");
+    specDir = dirName.sub("__spec");
+    seed = this.input(
+      UnitID::keyType,
+      VoidFile::type,
+      seedDir,
+      Array[(UnitID::singleton, VoidFile())],
+    );
+    specHandle: EHandle<UnitID, DynGraphSpecFile<Spec>> = this.map(
+      seed,
+      UnitID::keyType,
+      DynGraphSpecFile::fileType(),
+      specDir,
+      (r, w, k, _vs) ~> {
+        spec(r) match {
+        | Some(s) -> w.set(k, DynGraphSpecFile(s))
+        | None() -> void
+        }
+      },
+    ){storage => Some(DSPersisted())};
+    this.attachDynamicGraph(
+      refType,
+      dirName,
+      specHandle,
+      (subG, _u, sf) ~> build(subG, sf.spec),
+      isolation,
+      true,
+    )
+  }
+
+  // ---- Multi-output fan-out, parallelMap, and cross-context mounts ----
+
+  // Single typed multi-output fan-out (2..N outputs via `OutputSlot<K, V>`),
+  // pure `ReadContext` by default, zero numeric suffixes.
+  mutable fun mapToDirs<K: Key, V: File, Out>(
+    parent: EHandle<K, V>,
+    declare: mutable MapToDirsBuilder<K, V> -> Out,
+  ){
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+  }: Out {
+    builder = MapToDirsBuilder::mcreate();
+    out = declare(builder);
+    dirNames = builder.getDirNames();
+    invariant(
+      dirNames.size() >= 2,
+      "GraphContext.mapToDirs requires at least 2 output slots",
+    );
+    f = builder.getMapperFn();
+    for (d in dirNames) {
+      this.claimPrimary(d);
+      this.recordDir(d);
+      this.dropIfLazy(d)
+    };
+    _ = parent.mapToDirs(
+      this.ctx,
+      dirNames,
+      (ctx, writers, key, values) ~>
+        f(
+          ReadContext::create(ctx),
+          MapToDirsWriter::mcreate(writers),
+          key,
+          values,
+        ),
+      rangeOpt,
+      collect,
+    );
+    out
+  }
+
+  // Parallel batch map backed by the lazy global bounded thread pool (serial
+  // on Wasm32).
+  mutable fun parallelMap<K: Key, V: File, K2: Key, V2: File>(
+    parent: EHandle<K, V>,
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    dirName: DirName,
+    f: ParallelMapFun<K, V, K2, V2>,
+  ){
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    workers: Int = 0,
+    select: K ~> Bool = _ ~> true,
+    serial: ?TMapFun<K, V, K2, V2> = None(),
+    prepare: ?((mutable Context, K, Array<V>) ~> Array<V>) = None(),
+    recover: ?((
+      mutable Context,
+      mutable TWriter<K2, V2>,
+      K,
+      Array<V>,
+      .Exception,
+    ) ~> Bool) = None(),
+    retainWorkerArenas: Bool = false,
+  }: EHandle<K2, V2> {
+    this.claimPrimary(dirName);
+    this.recordDir(dirName);
+    this.dropIfLazy(dirName);
+    parent.parallelMap(
+      typeKey,
+      type,
+      this.ctx,
+      dirName,
+      f,
+      rangeOpt,
+      workers,
+      select,
+      serial,
+      prepare,
+      recover,
+      retainWorkerArenas,
+    )
+  }
+
+  // Zero-copy mount of an upstream `Context`'s `FeedHandle`, returned as a
+  // read-only `EHandle<K, V>` usable directly with `g.map`, `g.mapToDirs`,
+  // `g.parallelMap`, `ReadContext`, etc. On reconciliation, reuses an existing
+  // mount incrementally via `sync` (same feed) or `rebindSource` (different
+  // feed).
+  mutable fun mountFeed<K: Key, V: File>(
+    mountName: DirName,
+    sourceCtx: readonly Context,
+    sourceFeed: FeedHandle<K, V>,
+  ): EHandle<K, V> {
+    this.claimPrimary(mountName);
+    this.recordMount(mountName);
+    this.ctx.maybeGetMount(mountName) match {
+    | Some(info) ->
+      mh = MountHandle(sourceFeed.keyType, sourceFeed.type, mountName);
+      didChange = if (info.sourceFeedName == sourceFeed.dirName) {
+        mh.sync(this.ctx, sourceCtx)
+      } else {
+        mh.rebindSource(this.ctx, sourceCtx, sourceFeed)
+      };
+      if (didChange) this.!mountChanged = true
+    | None() ->
+      if (this.ctx.maybeGetLazyMount(mountName).isSome()) {
+        _ = LazyMountHandle(k ~> k, f ~> f, mountName).unmount(this.ctx)
+      } else if (this.ctx.unsafeMaybeGetDir(mountName).isSome()) {
+        this.ctx.dropDir(mountName)
+      };
+      _ = MountHandle::mount(this.ctx, mountName, sourceCtx, sourceFeed);
+      this.!mountChanged = true
+    };
+    EHandle(sourceFeed.keyType, sourceFeed.type, mountName)
+  }
+
+  // Zero-copy mount of an upstream `Context`'s `TLazyDir` (`LHandle`), with an
+  // optional `localCompute` overlay on cache miss. Reuses an existing lazy
+  // mount incrementally via `sync` or `rebindSource`.
+  mutable fun mountLazy<K: Key, V: File>(
+    mountName: DirName,
+    sourceCtx: readonly Context,
+    sourceDir: DirName,
+    keyType: Key ~> K,
+    fileType: File ~> V,
+  ){
+    localCompute: ?LazyCompute<K, V> = None(),
+    collect: Bool = true,
+  }: LazyMountHandle<K, V> {
+    this.claimPrimary(mountName);
+    this.recordLazyMount(mountName);
+    this.ctx.maybeGetLazyMount(mountName) match {
+    | Some(info) ->
+      lmh = LazyMountHandle(keyType, fileType, mountName);
+      if (!lmh.matchesConfig(this.ctx, localCompute, collect)) {
+        _ = lmh.unmount(this.ctx);
+        this.!mountChanged = true;
+        LazyMountHandle::mount(
+          this.ctx,
+          mountName,
+          sourceCtx,
+          sourceDir,
+          keyType,
+          fileType,
+          localCompute,
+          collect,
+        )
+      } else {
+        didChange = if (info.sourceDirName == sourceDir) {
+          lmh.sync(this.ctx, sourceCtx)
+        } else {
+          lmh.rebindSource(this.ctx, sourceCtx, sourceDir)
+        };
+        if (didChange) this.!mountChanged = true;
+        lmh
+      }
+    | None() ->
+      if (this.ctx.maybeGetMount(mountName).isSome()) {
+        _ = MountHandle(k ~> k, f ~> f, mountName).unmount(this.ctx)
+      } else if (this.ctx.unsafeMaybeGetDir(mountName).isSome()) {
+        this.ctx.dropDir(mountName)
+      };
+      this.!mountChanged = true;
+      LazyMountHandle::mount(
+        this.ctx,
+        mountName,
+        sourceCtx,
+        sourceDir,
+        keyType,
+        fileType,
+        localCompute,
+        collect,
+      )
+    }
+  }
+
+  // Reactive collection of sub-graphs driven by `keys: EHandle<K, Spec>`.
+  // Retention is 100% reactive (no hidden cache) and teardown is observable via
+  // `FeedHandle` on the returned nomenclature handle.
+  mutable fun mapGraph<K: Key, Spec: File, Ref: File>(
+    refType: File ~> Ref,
+    dirName: DirName,
+    keys: EHandle<K, Spec>,
+    build: (mutable GraphContext, K, Spec) ~> Ref,
+    isolation: GraphIsolation = InlineScope(),
+  ): EHandle<K, Ref> {
+    this.claimPrimary(dirName);
+    this.attachDynamicGraph(refType, dirName, keys, build, isolation, false)
+  }
+}
+
+module end;

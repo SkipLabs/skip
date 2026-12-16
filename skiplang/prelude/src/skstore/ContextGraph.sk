@@ -1,0 +1,1257 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+/*****************************************************************************/
+/* ContextGraph: heterogeneous parallel reactive DAG of isolated Contexts
+ * sharing a single persistent `state.db` (via `Contexts.named`).
+ *
+ * Designed for multi-phase / multi-target pipelines (e.g., `skc` overlapping
+ * `declbuild/c` + `declbuild/res` with Skip `parse -> frontend -> backend` and
+ * sharing 96-98% of `frontend/<target>` across `host` and `wasm32` inside one
+ * `target/state.db`):
+ *
+ * - Each stage owns an isolated `SKStore.Context` (own `Profile`, `TimeStack`,
+ *   `Deps`, and thread-local GC heap) declared via `StageBuilder` + `GraphContext`.
+ * - Directed edges are zero-copy `MountHandle`s (`StageFeedMount`) and
+ *   `LazyMountHandle`s (`StageLazyMount`).
+ * - Independent stages in each topological wave execute concurrently on the
+ *   global bounded thread pool (`parallelMapRun`), safely supporting nested
+ *   `EHandle.parallelMap` / `ContextDir.updateKeysParallel` inside stages
+ *   (serial deterministic fallback on Wasm32).
+ * - Unchanged stages short-circuit in O(1) without calling `ctx.update()` or
+ *   bumping ticks.
+ * - `ClonePolicy` enables O(1) `mclone()` + `MountHandle.rebindSource` across
+ *   peer stages (`host` -> `wasm32`) plus automatic anti-divergence rebase
+ *   after `rebaseAfterCommonEdits` shared-mount edits.
+ * - All dirty stages commit atomically in one `registerNamedContexts`
+ *   transaction (or roll back completely if any stage throws).
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+private const kDefaultContextGraphSlotPrefix: String = "cg:";
+private const kStageScopeName: DirName = DirName::create("/__stage__/");
+private const kStageDepsGlobalKey: String = "__skstore_cg_stage_deps__";
+private const kStageRebaseCounterKey: String = "__skstore_cg_rebase_counter__";
+private const kStageLineageGenKey: String = "__skstore_cg_lineage_gen__";
+private const kStageDepGensKey: String = "__skstore_cg_dep_gens__";
+private const kStageCommitIdKey: String = "__skstore_cg_commit_id__";
+private const kManifestSlotSuffix: String = "__manifest__";
+private const kManifestGlobalKey: String = "__skstore_cg_manifest__";
+
+/*****************************************************************************/
+/* Stage declarations, mount dependencies, clone/rebase policy, and stats. */
+/*****************************************************************************/
+
+base class StageMountDep uses Equality {
+  children =
+  | StageFeedMount{
+    upstreamStage: String,
+    sourceFeed: DirName,
+    mountName: DirName,
+    // Count syncs on this mount toward `ClonePolicy.rebaseAfterCommonEdits`.
+    trackRebase: Bool = false,
+  }
+  | StageLazyMount{
+    upstreamStage: String,
+    sourceDir: DirName,
+    mountName: DirName,
+    trackRebase: Bool = false,
+  }
+
+  fun upstream(): String
+  | StageFeedMount{upstreamStage} -> upstreamStage
+  | StageLazyMount{upstreamStage} -> upstreamStage
+
+  fun localMountName(): DirName
+  | StageFeedMount{mountName} -> mountName
+  | StageLazyMount{mountName} -> mountName
+
+  fun tracksRebase(): Bool
+  | StageFeedMount{trackRebase} -> trackRebase
+  | StageLazyMount{trackRebase} -> trackRebase
+}
+
+class ClonePolicy{
+  sourceStage: String,
+  // Re-clone `sourceStage` and rebind mounts once this many shared-mount syncs
+  // (`trackRebase => true`) have accumulated since the last clone/rebase.
+  // Set `<= 0` to disable automatic periodic rebase (still clones initially).
+  rebaseAfterCommonEdits: Int = 64,
+} uses Equality
+
+open base class StageBuilder uses Equality {
+  fun build(
+    g: mutable GraphContext,
+    upstreams: readonly Map<String, Context>,
+  ): void;
+}
+
+class LambdaStageBuilder(
+  f: (mutable GraphContext, readonly Map<String, Context>) ~> void,
+) extends StageBuilder {
+  fun build(
+    g: mutable GraphContext,
+    upstreams: readonly Map<String, Context>,
+  ): void {
+    this.f(g, upstreams)
+  }
+
+  fun ==(other: StageBuilder): Bool {
+    other match {
+    | o @ LambdaStageBuilder _ -> native_eq(this.f, o.f) == 0
+    | _ -> false
+    }
+  }
+}
+
+class StageSpec{
+  id: String,
+  builder: ?StageBuilder = None(),
+  deps: Array<StageMountDep> = Array[],
+  profile: Profile = Balanced(),
+  clonePolicy: ?ClonePolicy = None(),
+}
+
+class StageRunStats{
+  stageId: String,
+  executed: Bool,
+  cloned: Bool,
+  rebased: Bool,
+  tick: Tick,
+} uses Equality, Show {
+  fun toString(): String {
+    `StageRunStats(${this.stageId}, executed=${this.executed}, cloned=${
+      this.cloned
+    }, rebased=${this.rebased}, tick=${this.tick})`
+  }
+}
+
+class ContextGraphRunResult(stats: Map<String, StageRunStats>) {
+  fun stage(id: String): StageRunStats {
+    this.stats[id]
+  }
+
+  fun maybeStage(id: String): ?StageRunStats {
+    this.stats.maybeGet(id)
+  }
+
+  fun executedStages(): Array<String> {
+    out = mutable Vector<String>[];
+    for (id => s in this.stats) {
+      if (s.executed) out.push(id)
+    };
+    out.toArray()
+  }
+}
+
+/*****************************************************************************/
+/* Internal persisted metadata (pure data only — zero closures in state.db)
+ * & parallel wave job. */
+/*****************************************************************************/
+
+private class StageDepsFile(
+  deps: Array<StageMountDep>,
+) extends File uses Equality
+
+private class StageDepGensFile(
+  gens: SortedMap<DirName, Int>,
+) extends File uses Equality
+
+private class ContextGraphManifestFile(
+  ownedStages: Array<String>,
+  nextSeq: Int = 1,
+) extends File uses Equality
+
+private class StageOutcomeFile(
+  context: Context,
+  stats: StageRunStats,
+) extends File
+
+private fun readRebaseCounter(ctx: readonly Context): Int {
+  ctx.getGlobal(kStageRebaseCounterKey) match {
+  | Some(IntFile(n)) -> n
+  | _ -> 0
+  }
+}
+
+private fun readLineageGen(ctx: readonly Context): Int {
+  ctx.getGlobal(kStageLineageGenKey) match {
+  | Some(IntFile(n)) -> n
+  | _ -> 0
+  }
+}
+
+private fun readCommitId(ctx: readonly Context): Int {
+  ctx.getGlobal(kStageCommitIdKey) match {
+  | Some(IntFile(n)) -> n
+  | _ -> 0
+  }
+}
+
+private fun readDepGens(ctx: readonly Context): SortedMap<DirName, Int> {
+  ctx.getGlobal(kStageDepGensKey) match {
+  | Some(StageDepGensFile(m)) -> m
+  | _ -> SortedMap[]
+  }
+}
+
+private fun buildDepGens(
+  deps: Array<StageMountDep>,
+  upstreams: readonly Map<String, Context>,
+): SortedMap<DirName, Int> {
+  out = SortedMap<DirName, Int>[];
+  for (dep in deps) {
+    !out = out.set(
+      dep.localMountName(),
+      readLineageGen(upstreams[dep.upstream()]),
+    )
+  };
+  out
+}
+
+private fun unmountRemovedDeps(
+  ctx: mutable Context,
+  prevDepsOpt: ?Array<StageMountDep>,
+  curDeps: Array<StageMountDep>,
+): Bool {
+  prevDepsOpt match {
+  | None() -> false
+  | Some(prevDeps) ->
+    curMounts = SortedSet<DirName>[];
+    for (d in curDeps) !curMounts = curMounts.set(d.localMountName());
+    removed = false;
+    for (oldDep in prevDeps) {
+      m = oldDep.localMountName();
+      if (!curMounts.contains(m)) {
+        oldDep match {
+        | StageFeedMount _ ->
+          if (ctx.maybeGetMount(m).isSome()) {
+            _ = MountHandle(k ~> k, f ~> f, m).unmount(ctx);
+            !removed = true
+          }
+        | StageLazyMount _ ->
+          if (ctx.maybeGetLazyMount(m).isSome()) {
+            _ = LazyMountHandle(k ~> k, f ~> f, m).unmount(ctx);
+            !removed = true
+          }
+        }
+      }
+    };
+    removed
+  }
+}
+
+private fun depNeedsRebind(
+  dep: StageMountDep,
+  prevDepsOpt: ?Array<StageMountDep>,
+  prevDepGens: SortedMap<DirName, Int>,
+  upstreams: readonly Map<String, Context>,
+): Bool {
+  m = dep.localMountName();
+  curUpGen = readLineageGen(upstreams[dep.upstream()]);
+  prevDepGens.maybeGet(m) match {
+  | Some(prevGen) if (prevGen != curUpGen) -> return true
+  | None() -> return true
+  | _ -> void
+  };
+  prevDepsOpt match {
+  | None() -> true
+  | Some(prevDeps) ->
+    foundPrev: ?StageMountDep = None();
+    for (pd in prevDeps) {
+      if (pd.localMountName() == m) {
+        !foundPrev = Some(pd);
+        break void
+      }
+    };
+    foundPrev match {
+    | None() -> true
+    | Some(prev) -> prev != dep
+    }
+  }
+}
+
+private fun syncOrRebindDep(
+  ctx: mutable Context,
+  dep: StageMountDep,
+  upstreams: readonly Map<String, Context>,
+  forceRebind: Bool,
+): Bool {
+  srcCtx = upstreams[dep.upstream()];
+  dep match {
+  | StageFeedMount{sourceFeed, mountName} ->
+    if (ctx.maybeGetLazyMount(mountName).isSome()) {
+      _ = LazyMountHandle(k ~> k, f ~> f, mountName).unmount(ctx)
+    };
+    mh = MountHandle(k ~> k, f ~> f, mountName);
+    ctx.maybeGetMount(mountName) match {
+    | Some(info) ->
+      if (forceRebind || info.sourceFeedName != sourceFeed) {
+        _ = mh.rebindSource(
+          ctx,
+          srcCtx,
+          FeedHandle(k ~> k, f ~> f, sourceFeed),
+        );
+        // Always report changed after rebindSource so updated mount metadata
+        // and observed upstream lineage generation are committed.
+        true
+      } else {
+        mh.sync(ctx, srcCtx)
+      }
+    | None() ->
+      _ = MountHandle::mount(
+        ctx,
+        mountName,
+        srcCtx,
+        FeedHandle(k ~> k, f ~> f, sourceFeed),
+      );
+      true
+    }
+  | StageLazyMount{sourceDir, mountName} ->
+    if (ctx.maybeGetMount(mountName).isSome()) {
+      _ = MountHandle(k ~> k, f ~> f, mountName).unmount(ctx)
+    };
+    lmh = LazyMountHandle(k ~> k, f ~> f, mountName);
+    ctx.maybeGetLazyMount(mountName) match {
+    | Some(info) ->
+      if (forceRebind || info.sourceDirName != sourceDir) {
+        _ = lmh.rebindSource(ctx, srcCtx, sourceDir);
+        true
+      } else {
+        lmh.sync(ctx, srcCtx)
+      }
+    | None() ->
+      _ = LazyMountHandle::mount(
+        ctx,
+        mountName,
+        srcCtx,
+        sourceDir,
+        k ~> k,
+        f ~> f,
+      );
+      true
+    }
+  }
+}
+
+private fun preReconcileExistingMount(
+  ctx: mutable Context,
+  dep: StageMountDep,
+  upstreams: readonly Map<String, Context>,
+  forceRebind: Bool,
+): Bool {
+  dep match {
+  | StageFeedMount{mountName} ->
+    if (ctx.maybeGetLazyMount(mountName).isSome()) {
+      _ = LazyMountHandle(k ~> k, f ~> f, mountName).unmount(ctx);
+      true
+    } else if (ctx.maybeGetMount(mountName).isSome()) {
+      syncOrRebindDep(ctx, dep, upstreams, forceRebind)
+    } else {
+      false
+    }
+  | StageLazyMount{mountName} ->
+    if (ctx.maybeGetMount(mountName).isSome()) {
+      _ = MountHandle(k ~> k, f ~> f, mountName).unmount(ctx);
+      true
+    } else if (ctx.maybeGetLazyMount(mountName).isSome()) {
+      syncOrRebindDep(ctx, dep, upstreams, forceRebind)
+    } else {
+      false
+    }
+  }
+}
+
+private class StageWaveTask(
+  spec: StageSpec,
+  existingOpt: ?Context,
+  upstreams: Map<String, Context>,
+  inputWriterOpt: ?(mutable TxContext ~> void),
+  memoryStrategy: MemoryStrategy,
+  doCloneOrRebase: Bool,
+  reconciledInSession: Bool,
+  commitId: Int,
+  freshLineageGen: Int,
+)
+
+private fun executeStageTask(task: StageWaveTask): (Context, StageRunStats) {
+  spec = task.spec;
+  upstreams = task.upstreams;
+
+  // Path 1: Initial O(1) mclone + rebindSource, or anti-divergence rebase.
+  if (task.doCloneOrRebase) {
+    cp = spec.clonePolicy.fromSome("Expected ClonePolicy for clone/rebase");
+    peerSnap = upstreams[cp.sourceStage];
+    ctx = peerSnap.mclone();
+    if (ctx.getProfile() != spec.profile) {
+      ctx.setProfile(spec.profile)
+    };
+    prevDepsOpt = ctx.getGlobal(kStageDepsGlobalKey) match {
+    | Some(StageDepsFile(d)) -> Some(d)
+    | _ -> None()
+    };
+    _ = unmountRemovedDeps(ctx, prevDepsOpt, spec.deps);
+    for (dep in spec.deps) {
+      _ = syncOrRebindDep(ctx, dep, upstreams, true)
+    };
+    ctx.setGlobal(kStageDepsGlobalKey, StageDepsFile(spec.deps));
+    ctx.setGlobal(kStageRebaseCounterKey, IntFile(0));
+    ctx.setGlobal(kStageLineageGenKey, IntFile(task.freshLineageGen));
+    ctx.setGlobal(kStageCommitIdKey, IntFile(task.commitId));
+    ctx.setGlobal(
+      kStageDepGensKey,
+      StageDepGensFile(buildDepGens(spec.deps, upstreams)),
+    );
+    ctx.update();
+    committed = ctx.clone();
+    isRebase = task.existingOpt.isSome();
+    return (
+      committed,
+      StageRunStats{
+        stageId => spec.id,
+        executed => true,
+        cloned => !isRebase,
+        rebased => isRebase,
+        tick => committed.getTick(),
+      },
+    )
+  };
+
+  task.existingOpt match {
+  // Path 2: Fresh stage build.
+  | None() ->
+    builder = spec.builder.fromSome("Expected StageBuilder for fresh stage");
+    ctx = Context::mcreate{
+      memoryStrategy => task.memoryStrategy,
+      profile => spec.profile,
+    };
+    _ = GraphScope::reconcileTransient(ctx, kStageScopeName, g ~>
+      builder.build(g, upstreams)
+    ){settle => false};
+    for (dep in spec.deps) {
+      _ = syncOrRebindDep(ctx, dep, upstreams, false)
+    };
+    task.inputWriterOpt.each(fn -> fn(TxContext::create(ctx)));
+    ctx.setGlobal(kStageDepsGlobalKey, StageDepsFile(spec.deps));
+    ctx.setGlobal(kStageRebaseCounterKey, IntFile(0));
+    ctx.setGlobal(kStageLineageGenKey, IntFile(task.freshLineageGen));
+    ctx.setGlobal(kStageCommitIdKey, IntFile(task.commitId));
+    ctx.setGlobal(
+      kStageDepGensKey,
+      StageDepGensFile(buildDepGens(spec.deps, upstreams)),
+    );
+    ctx.update();
+    committed = ctx.clone();
+    (
+      committed,
+      StageRunStats{
+        stageId => spec.id,
+        executed => true,
+        cloned => false,
+        rebased => false,
+        tick => committed.getTick(),
+      },
+    )
+
+  // Path 3: Existing stage (O(1) cut-off, incremental sync, or hot-reload).
+  | Some(existingSnap) ->
+    prevDepsOpt = existingSnap.getGlobal(kStageDepsGlobalKey) match {
+    | Some(StageDepsFile(d)) -> Some(d)
+    | _ -> None()
+    };
+    prevDepGens = readDepGens(existingSnap);
+    curDepGens = buildDepGens(spec.deps, upstreams);
+    depsChanged = prevDepsOpt != Some(spec.deps);
+    depGensChanged = curDepGens != prevDepGens;
+    ctx = existingSnap.mclone();
+    dirty = false;
+    commonEdits = readRebaseCounter(existingSnap);
+    prevCommonEdits = commonEdits;
+
+    if (ctx.getProfile() != spec.profile) {
+      ctx.setProfile(spec.profile);
+      !dirty = true
+    };
+
+    if (unmountRemovedDeps(ctx, prevDepsOpt, spec.deps)) {
+      !dirty = true
+    };
+
+    if (!task.reconciledInSession || depsChanged) {
+      // First run in this process (including cross-binary hot-reload) or
+      // changed deps: run `build(g)` once. Unchanged dirs hit `reuseDir` in
+      // O(1) with `reconcileChanged == false`; changed mappers/mounts update
+      // in place via `replaceMapperInPlace` / `rebindSource`.
+      // Note: cloned stages (`ClonePolicy`) re-clone on cold load via Path 1;
+      // on in-session dep edits they sync/rebind mounts directly.
+      if (spec.clonePolicy.isSome()) {
+        for (dep in spec.deps) {
+          forceRebind = depNeedsRebind(
+            dep,
+            prevDepsOpt,
+            prevDepGens,
+            upstreams,
+          );
+          if (syncOrRebindDep(ctx, dep, upstreams, forceRebind)) {
+            !dirty = true;
+            if (dep.tracksRebase()) {
+              !commonEdits = commonEdits + 1
+            }
+          }
+        }
+      } else {
+        // Rebind existing mounts and unmount kind-switched mounts BEFORE
+        // reconcileTransient so build(g) sees valid up-to-date mounts.
+        for (dep in spec.deps) {
+          forceRebind = depNeedsRebind(
+            dep,
+            prevDepsOpt,
+            prevDepGens,
+            upstreams,
+          );
+          if (preReconcileExistingMount(ctx, dep, upstreams, forceRebind)) {
+            !dirty = true
+          }
+        };
+        builder = spec.builder.fromSome(
+          "Expected StageBuilder for non-cloned stage",
+        );
+        reconcileChanged = GraphScope::reconcileTransient(
+          ctx,
+          kStageScopeName,
+          g ~> builder.build(g, upstreams),
+        ){settle => false};
+        if (reconcileChanged) {
+          !dirty = true
+        };
+        // Ensure every declared dep is mounted and synced even if `builder`
+        // did not explicitly call mount/sync for it.
+        for (dep in spec.deps) {
+          if (syncOrRebindDep(ctx, dep, upstreams, false)) {
+            !dirty = true
+          }
+        }
+      };
+      if (depsChanged) {
+        ctx.setGlobal(kStageDepsGlobalKey, StageDepsFile(spec.deps));
+        !dirty = true
+      }
+    } else {
+      // Same process & unchanged builder/deps: O(1) skip of `build(g)`.
+      for (dep in spec.deps) {
+        forceRebind = depNeedsRebind(dep, prevDepsOpt, prevDepGens, upstreams);
+        if (syncOrRebindDep(ctx, dep, upstreams, forceRebind)) {
+          !dirty = true;
+          if (dep.tracksRebase()) {
+            !commonEdits = commonEdits + 1
+          }
+        }
+      }
+    };
+
+    if (depGensChanged) {
+      ctx.setGlobal(kStageDepGensKey, StageDepGensFile(curDepGens));
+      !dirty = true
+    };
+
+    task.inputWriterOpt.each(fn -> {
+      preInputSeq = ctx.getMutationSeq();
+      fn(TxContext::create(ctx));
+      if (ctx.getMutationSeq() != preInputSeq) {
+        !dirty = true
+      }
+    });
+
+    if (!dirty && !ctx.hasPendingUpdates()) {
+      return (
+        existingSnap,
+        StageRunStats{
+          stageId => spec.id,
+          executed => false,
+          cloned => false,
+          rebased => false,
+          tick => existingSnap.getTick(),
+        },
+      )
+    };
+
+    if (commonEdits != prevCommonEdits) {
+      ctx.setGlobal(kStageRebaseCounterKey, IntFile(commonEdits))
+    };
+    ctx.setGlobal(kStageCommitIdKey, IntFile(task.commitId));
+    ctx.update();
+    committed = ctx.clone();
+    (
+      committed,
+      StageRunStats{
+        stageId => spec.id,
+        executed => true,
+        cloned => false,
+        rebased => false,
+        tick => committed.getTick(),
+      },
+    )
+  }
+}
+
+private class ContextGraphWaveJob(
+  tasks: Array<StageWaveTask>,
+) extends ParallelMapJob {
+  fun evaluate(index: Int): ParallelOutcome {
+    try {
+      task = this.tasks[index];
+      (committed, stats) = executeStageTask(task);
+      ParallelOutcome(
+        Some(
+          ParallelRowResult(
+            SortedMap[
+              SID(task.spec.id) => Array[StageOutcomeFile(committed, stats)],
+            ],
+            SortedSet[],
+          ),
+        ),
+        None(),
+      )
+    } catch {
+    | exn -> ParallelOutcome(None(), Some(exn))
+    }
+  }
+}
+
+/*****************************************************************************/
+/* ContextGraph: public multi-stage parallel DAG manager. */
+/*****************************************************************************/
+
+mutable class ContextGraph private {
+  private durability: Durability,
+  private sync: Bool,
+  private slotPrefix: String,
+  private stages: mutable Map<String, StageSpec>,
+  private stageOrder: mutable Vector<String>,
+  private localStages: mutable Map<String, Context>,
+  private mutable localNextSeq: Int,
+  private reconciledInSession: mutable Map<
+    String,
+    (?StageBuilder, Array<StageMountDep>, Int, Tick),
+  >,
+  private mutable forcedRebases: SortedSet<String>,
+} {
+  static fun create{
+    durability: Durability = InMemory(),
+    sync: Bool = false,
+    slotPrefix: String = kDefaultContextGraphSlotPrefix,
+  }: mutable this {
+    if (durability.isPersistent()) {
+      Store::ensurePersistentHeap(durability);
+      if (!gHasContext()) {
+        gContextInit(Context::create{})
+      }
+    };
+    mutable static{
+      durability,
+      sync,
+      slotPrefix,
+      stages => mutable Map[],
+      stageOrder => mutable Vector[],
+      localStages => mutable Map[],
+      localNextSeq => 1,
+      reconciledInSession => mutable Map[],
+      forcedRebases => SortedSet[],
+    }
+  }
+
+  readonly fun getDurability(): Durability {
+    this.durability
+  }
+
+  readonly fun getSlotPrefix(): String {
+    this.slotPrefix
+  }
+
+  private readonly fun slotName(stageId: String): String {
+    this.slotPrefix + stageId
+  }
+
+  private readonly fun manifestSlotName(): String {
+    this.slotPrefix + kManifestSlotSuffix
+  }
+
+  private readonly fun loadPersistedManifest(): Array<String> {
+    if (!this.durability.isPersistent()) return Array[];
+    withNamedContext(this.manifestSlotName(), optCtx ->
+      optCtx match {
+      | Some(ctx) ->
+        ctx.getGlobal(kManifestGlobalKey) match {
+        | Some(ContextGraphManifestFile(ids, _)) -> ids
+        | _ -> Array[]
+        }
+      | None() -> Array[]
+      }
+    )
+  }
+
+  readonly fun hasStage(id: String): Bool {
+    this.stages.containsKey(id)
+  }
+
+  readonly fun stageIds(): Array<String> {
+    this.stageOrder.toArray()
+  }
+
+  private mutable fun registerStage(spec: StageSpec): void {
+    id = spec.id;
+    invariant(!id.isEmpty(), "ContextGraph stage id must not be empty");
+    invariant(
+      id != kManifestSlotSuffix,
+      `ContextGraph stage id '${id}' is reserved`,
+    );
+    invariant(
+      !this.stages.containsKey(id),
+      `ContextGraph stage '${id}' is already registered`,
+    );
+    invariant(
+      spec.clonePolicy.isSome() != spec.builder.isSome(),
+      `ContextGraph stage '${id}' must specify either a builder or a ClonePolicy, not both`,
+    );
+    seenMounts = SortedSet<DirName>[];
+    for (dep in spec.deps) {
+      invariant(
+        dep.upstream() != id,
+        `ContextGraph stage '${id}' cannot mount itself`,
+      );
+      m = dep.localMountName();
+      invariant(
+        !seenMounts.contains(m),
+        `ContextGraph stage '${id}' declares duplicate mount '${m}'`,
+      );
+      !seenMounts = seenMounts.set(m)
+    };
+    spec.clonePolicy.each(cp -> {
+      invariant(
+        cp.sourceStage != id,
+        `ContextGraph stage '${id}' cannot clone from itself`,
+      )
+    });
+    this.stages.set(id, spec);
+    this.stageOrder.push(id)
+  }
+
+  mutable fun addStage{
+    id: String,
+    builder: StageBuilder,
+    deps: Array<StageMountDep> = Array[],
+    profile: Profile = Balanced(),
+  }: void {
+    this.registerStage(
+      StageSpec{
+        id,
+        builder => Some(builder),
+        deps,
+        profile,
+        clonePolicy => None(),
+      },
+    )
+  }
+
+  mutable fun addStageFun{
+    id: String,
+    build: (mutable GraphContext, readonly Map<String, Context>) ~> void,
+    deps: Array<StageMountDep> = Array[],
+    profile: Profile = Balanced(),
+  }: void {
+    this.addStage{id, builder => LambdaStageBuilder(build), deps, profile}
+  }
+
+  // Registers a peer stage initialized by O(1) `mclone()` from
+  // `clonePolicy.sourceStage` plus mount rebinding (cloned stages inherit their
+  // topology from `sourceStage` and do not run a separate `StageBuilder`).
+  mutable fun addClonedStage{
+    id: String,
+    clonePolicy: ClonePolicy,
+    deps: Array<StageMountDep> = Array[],
+    profile: Profile = Balanced(),
+  }: void {
+    this.registerStage(
+      StageSpec{
+        id,
+        builder => None(),
+        deps,
+        profile,
+        clonePolicy => Some(clonePolicy),
+      },
+    )
+  }
+
+  // Schedules an explicit anti-divergence rebase for `stageId` on its next
+  // `run(...)` (requires `stageId` to have a `ClonePolicy`).
+  mutable fun forceRebase(stageId: String): void {
+    spec = this.stages.maybeGet(stageId).fromSome(
+      `Unknown ContextGraph stage '${stageId}'`,
+    );
+    invariant(
+      spec.clonePolicy.isSome(),
+      `ContextGraph.forceRebase('${stageId}') requires a ClonePolicy`,
+    );
+    this.!forcedRebases = this.forcedRebases.set(stageId)
+  }
+
+  private readonly fun loadCommitted(stageId: String): ?Context {
+    if (this.durability.isPersistent()) {
+      withNamedContext(this.slotName(stageId), opt -> opt)
+    } else {
+      this.localStages.maybeGet(stageId)
+    }
+  }
+
+  // Lock-free read against the latest committed snapshot of `stageId`.
+  readonly fun read<T>(stageId: String, f: readonly Context -> T): T {
+    invariant(
+      this.stages.containsKey(stageId),
+      `Unknown ContextGraph stage '${stageId}'`,
+    );
+    if (this.durability.isPersistent()) {
+      withNamedContext(this.slotName(stageId), optCtx ->
+        optCtx match {
+        | Some(ctx) -> f(ctx)
+        | None() ->
+          invariant_violation(
+            `ContextGraph stage '${stageId}' has not been run yet`,
+          )
+        }
+      )
+    } else {
+      this.localStages.maybeGet(stageId) match {
+      | Some(ctx) -> f(ctx)
+      | None() ->
+        invariant_violation(
+          `ContextGraph stage '${stageId}' has not been run yet`,
+        )
+      }
+    }
+  }
+
+  private readonly fun snapshotMatchesSession(
+    stageId: String,
+    curSnap: Context,
+  ): Bool {
+    this.reconciledInSession.maybeGet(stageId) match {
+    | Some((_, _, prevCommitId, prevTick)) ->
+      prevCommitId > 0 &&
+        readCommitId(curSnap) == prevCommitId &&
+        curSnap.getTick() == prevTick
+    | None() -> false
+    }
+  }
+
+  // Returns true iff `stageId` should initialize via `ClonePolicy` or execute
+  // an anti-divergence rebase on this run.
+  private readonly fun shouldCloneOrRebase(
+    spec: StageSpec,
+    existingOpt: ?Context,
+  ): Bool {
+    spec.clonePolicy match {
+    | None() -> false
+    | Some(cp) ->
+      existingOpt match {
+      | None() -> true
+      | Some(existing) ->
+        if (this.forcedRebases.contains(spec.id)) {
+          true
+        } else if (!this.snapshotMatchesSession(spec.id, existing)) {
+          // Cold load / hot-reload / external slot update: re-clone from
+          // freshly reconciled `sourceStage` so cloned closures & topology stay
+          // current.
+          true
+        } else if (cp.rebaseAfterCommonEdits > 0) {
+          readRebaseCounter(existing) >= cp.rebaseAfterCommonEdits
+        } else {
+          false
+        }
+      }
+    }
+  }
+
+  // Executes the minimal transitive ancestor DAG of `targets` (or all stages
+  // when `targets` is `None()`), running ready stages concurrently on the
+  // global thread pool and committing all updated stages atomically.
+  mutable fun run{
+    targets: ?Array<String> = None(),
+    inputs: readonly Map<String, mutable TxContext ~> void> = Map[],
+    workers: Int = 0,
+  }: ContextGraphRunResult {
+    invariant(
+      workers >= 0,
+      `ContextGraph.run workers must be >= 0 (got ${workers})`,
+    );
+    requested = targets.default(this.stageOrder.toArray());
+    for (t in requested) {
+      invariant(
+        this.stages.containsKey(t),
+        `Unknown ContextGraph target stage '${t}'`,
+      )
+    };
+    for (inId => _ in inputs) {
+      invariant(
+        this.stages.containsKey(inId),
+        `Unknown ContextGraph input stage '${inId}'`,
+      );
+      invariant(
+        this.stages[inId].clonePolicy.isNone(),
+        `ContextGraph stage '${inId}' uses ClonePolicy and cannot accept local inputs`,
+      )
+    };
+
+    // 1. Pin a single global `Contexts` root for the entire run so every stage
+    //    snapshot and manifest is read consistently and stays pinned across
+    //    `parallelMapRun` until after the CAS commit in Step 4.
+    pinnedContexts: ?Contexts = if (
+      this.durability.isPersistent() &&
+      gHasContext()
+    ) {
+      Some(gUnsafeContextsGet())
+    } else {
+      None()
+    };
+    try {
+      res = this.runWithPinnedContexts(
+        pinnedContexts,
+        requested,
+        inputs,
+        workers,
+      );
+      pinnedContexts.each(c -> gUnsafeFree(c));
+      res
+    } catch {
+    | exn ->
+      pinnedContexts.each(c -> gUnsafeFree(c));
+      throw exn
+    }
+  }
+
+  private mutable fun runWithPinnedContexts(
+    pinnedContexts: ?Contexts,
+    requested: Array<String>,
+    inputs: readonly Map<String, mutable TxContext ~> void>,
+    workers: Int,
+  ): ContextGraphRunResult {
+    committedSnaps = mutable Map<String, Context>[];
+    for (id in this.stageOrder) {
+      snapOpt = if (this.durability.isPersistent()) {
+        pinnedContexts.flatMap(c -> c.maybeGetNamed(this.slotName(id)))
+      } else {
+        this.localStages.maybeGet(id)
+      };
+      snapOpt.each(ctx -> committedSnaps.set(id, ctx))
+    };
+
+    activeSet = SortedSet<String>[];
+    cloneRebaseSet = SortedSet<String>[];
+    stack = mutable Vector<String>[];
+    for (t in requested) {
+      if (!activeSet.contains(t)) {
+        !activeSet = activeSet.set(t);
+        stack.push(t)
+      }
+    };
+    // Any stage with explicit `inputs` is also included so caller-provided
+    // writes are never silently dropped when `targets` is specified.
+    for (inId => _ in inputs) {
+      if (!activeSet.contains(inId)) {
+        !activeSet = activeSet.set(inId);
+        stack.push(inId)
+      }
+    };
+
+    while (!stack.isEmpty()) {
+      id = stack.pop();
+      spec = this.stages[id];
+      needsCloneOrRebase = this.shouldCloneOrRebase(
+        spec,
+        committedSnaps.maybeGet(id),
+      );
+      if (needsCloneOrRebase) {
+        !cloneRebaseSet = cloneRebaseSet.set(id);
+        cp = spec.clonePolicy.fromSome();
+        invariant(
+          this.stages.containsKey(cp.sourceStage),
+          `ContextGraph stage '${id}' references unknown ClonePolicy.sourceStage '${
+            cp.sourceStage
+          }'`,
+        );
+        if (!activeSet.contains(cp.sourceStage)) {
+          !activeSet = activeSet.set(cp.sourceStage);
+          stack.push(cp.sourceStage)
+        }
+      };
+      for (dep in spec.deps) {
+        up = dep.upstream();
+        invariant(
+          this.stages.containsKey(up),
+          `ContextGraph stage '${id}' references unknown upstream stage '${up}'`,
+        );
+        if (!activeSet.contains(up)) {
+          !activeSet = activeSet.set(up);
+          stack.push(up)
+        }
+      }
+    };
+
+    // 2. Build active DAG edges (deduplicated) and in-degrees for Kahn's waves.
+    inDegree = mutable Map<String, Int>[];
+    dependents = mutable Map<String, mutable Vector<String>>[];
+    activeOrdered = mutable Vector<String>[];
+    for (id in this.stageOrder) {
+      if (activeSet.contains(id)) {
+        activeOrdered.push(id);
+        inDegree.set(id, 0);
+        dependents.set(id, mutable Vector[])
+      }
+    };
+
+    for (id in activeOrdered) {
+      spec = this.stages[id];
+      upSet = SortedSet<String>[];
+      for (dep in spec.deps) {
+        !upSet = upSet.set(dep.upstream())
+      };
+      if (cloneRebaseSet.contains(id)) {
+        !upSet = upSet.set(spec.clonePolicy.fromSome().sourceStage)
+      };
+      inDegree.set(id, upSet.size());
+      for (up in upSet) {
+        dependents[up].push(id)
+      }
+    };
+
+    // 3. Execute ready topological waves concurrently on the global thread pool.
+    workingSnaps = mutable Map<String, Context>[];
+    for (id => ctx in committedSnaps) {
+      workingSnaps.set(id, ctx)
+    };
+    statsOut = mutable Map<String, StageRunStats>[];
+    dirtyCommits = mutable Vector<(String, Context)>[];
+    processed = 0;
+
+    ready = mutable Vector<String>[];
+    for (id in activeOrdered) {
+      if (inDegree[id] == 0) ready.push(id)
+    };
+
+    (prevManifest, baseSeq) = if (this.durability.isPersistent()) {
+      pinnedContexts
+        .flatMap(c -> c.maybeGetNamed(this.manifestSlotName()))
+        .flatMap(ctx ->
+          ctx.getGlobal(kManifestGlobalKey) match {
+          | Some(ContextGraphManifestFile(ids, seq)) -> Some((ids, max(1, seq)))
+          | _ -> None()
+          }
+        )
+        .default((Array[], 1))
+    } else {
+      (Array[], this.localNextSeq)
+    };
+    nextSeq = baseSeq;
+
+    memStrategy = this.durability.defaultMemoryStrategy();
+    while (!ready.isEmpty()) {
+      wave = ready.toArray();
+      ready.clear();
+
+      tasks = wave.map(id -> {
+        spec = this.stages[id];
+        upMap = mutable Map<String, Context>[];
+        for (dep in spec.deps) {
+          up = dep.upstream();
+          upMap.set(up, workingSnaps[up])
+        };
+        if (cloneRebaseSet.contains(id)) {
+          src = spec.clonePolicy.fromSome().sourceStage;
+          upMap.set(src, workingSnaps[src])
+        };
+        existingOpt = committedSnaps.maybeGet(id);
+        isReconciled =
+          !cloneRebaseSet.contains(id) &&
+          (existingOpt, this.reconciledInSession.maybeGet(id)) match {
+          | (Some(curSnap), Some((prevB, prevD, prevCommitId, prevTick))) ->
+            prevB == spec.builder &&
+              prevD == spec.deps &&
+              prevCommitId > 0 &&
+              readCommitId(curSnap) == prevCommitId &&
+              curSnap.getTick() == prevTick
+          | _ -> false
+          };
+        commitId = nextSeq;
+        !nextSeq = nextSeq + 1;
+        freshLineageGen = if (
+          cloneRebaseSet.contains(id) ||
+          existingOpt.isNone()
+        ) {
+          g = nextSeq;
+          !nextSeq = nextSeq + 1;
+          g
+        } else {
+          0
+        };
+        StageWaveTask(
+          spec,
+          existingOpt,
+          upMap.chill(),
+          inputs.maybeGet(id),
+          memStrategy,
+          cloneRebaseSet.contains(id),
+          isReconciled,
+          commitId,
+          freshLineageGen,
+        )
+      });
+
+      waveResults: Array<(String, Context, StageRunStats)> = if (
+        tasks.size() == 1 ||
+        workers == 1
+      ) {
+        tasks.map(t -> {
+          (ctx, st) = executeStageTask(t);
+          (t.spec.id, ctx, st)
+        })
+      } else {
+        outcomes = parallelMapRun(
+          ContextGraphWaveJob(tasks),
+          tasks.size(),
+          workers,
+          false,
+        );
+        // Pass 1: rethrow any stage exception BEFORE publishing any results.
+        for (o in outcomes) {
+          o.exception.each(exn -> throw exn)
+        };
+        // Pass 2: extract committed stage snapshots & stats.
+        Array::fillBy(tasks.size(), i -> {
+          id = tasks[i].spec.id;
+          res = outcomes[i].result.fromSome();
+          of = StageOutcomeFile::type(res.writes[SID(id)][0]);
+          (id, of.context, of.stats)
+        })
+      };
+
+      for ((id, ctx, st) in waveResults) {
+        workingSnaps.set(id, ctx);
+        statsOut.set(id, st);
+        if (st.executed) {
+          dirtyCommits.push((id, ctx))
+        };
+        !processed = processed + 1;
+        for (child in dependents[id]) {
+          deg = inDegree[child] - 1;
+          inDegree.set(child, deg);
+          if (deg == 0) ready.push(child)
+        }
+      }
+    };
+
+    invariant(
+      processed == activeOrdered.size(),
+      "ContextGraph contains a cycle among stage dependencies",
+    );
+
+    // 4. Atomic CAS commit of all updated stages + manifest update + automatic
+    //    cleanup of any stages removed from the ContextGraph topology since
+    //    the previous run (single transaction in state.db).
+    if (this.durability.isPersistent()) {
+      curStageIds = this.stageOrder.toArray();
+      removedSlots = mutable Vector<String>[];
+      for (oldId in prevManifest) {
+        if (!this.stages.containsKey(oldId)) {
+          removedSlots.push(this.slotName(oldId))
+        }
+      };
+      manifestChanged = prevManifest != curStageIds || !dirtyCommits.isEmpty();
+      if (
+        !dirtyCommits.isEmpty() ||
+        !removedSlots.isEmpty() ||
+        manifestChanged
+      ) {
+        namedEntries = mutable Vector<(String, Context)>[];
+        for ((id, ctx) in dirtyCommits) {
+          namedEntries.push((this.slotName(id), ctx))
+        };
+        if (manifestChanged) {
+          mctx = Context::mcreate{memoryStrategy => MSPersistent{}};
+          mctx.setGlobal(
+            kManifestGlobalKey,
+            ContextGraphManifestFile(
+              curStageIds,
+              if (dirtyCommits.isEmpty()) baseSeq else nextSeq,
+            ),
+          );
+          namedEntries.push((this.manifestSlotName(), mctx.clone()))
+        };
+        checkedSlots = mutable Vector<String>[this.manifestSlotName()];
+        for (id in this.stageOrder) checkedSlots.push(this.slotName(id));
+        for (slot in removedSlots) checkedSlots.push(slot);
+        committed = registerNamedContextsChecked(
+          pinnedContexts,
+          checkedSlots.toArray(),
+          namedEntries.toArray(),
+          this.sync,
+          removedSlots.toArray(),
+        );
+        invariant(committed, "ContextGraph concurrent commit conflict detected")
+      }
+    } else if (!dirtyCommits.isEmpty()) {
+      for ((id, ctx) in dirtyCommits) {
+        this.localStages.set(id, ctx)
+      };
+      this.!localNextSeq = nextSeq
+    };
+
+    // Record reconciled stages (tied to their committed `(commitId, tick)`
+    // value identity, stable across persistent interning) in memory for O(1)
+    // subsequent runs in this process, and clear forced-rebase markers.
+    for (id => st in statsOut) {
+      spec = this.stages[id];
+      snap = workingSnaps[id];
+      this.reconciledInSession.set(
+        id,
+        (spec.builder, spec.deps, readCommitId(snap), snap.getTick()),
+      );
+      if (st.rebased || st.cloned) {
+        this.!forcedRebases = this.forcedRebases.remove(id)
+      }
+    };
+
+    ContextGraphRunResult(statsOut.chill())
+  }
+
+  // Removes all stage snapshots (and manifest) owned by this `ContextGraph`.
+  mutable fun close(): void {
+    if (this.durability.isPersistent()) {
+      toRemove = mutable Vector<String>[this.manifestSlotName()];
+      seen = SortedSet<String>[];
+      for (id in this.stageOrder) {
+        if (!seen.contains(id)) {
+          !seen = seen.set(id);
+          toRemove.push(this.slotName(id))
+        }
+      };
+      for (id in this.loadPersistedManifest()) {
+        if (!seen.contains(id)) {
+          !seen = seen.set(id);
+          toRemove.push(this.slotName(id))
+        }
+      };
+      registerNamedContexts(Array[], this.sync, toRemove.toArray())
+    } else {
+      this.localStages.clear()
+    };
+    this.reconciledInSession.clear();
+    this.!forcedRebases = SortedSet[]
+  }
+}
+
+module end;

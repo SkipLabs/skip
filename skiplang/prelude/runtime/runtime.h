@@ -557,6 +557,7 @@ uint32_t sk_get_magic_number(char* obj);
 void sk_call_external_pointer_destructor(char*, uint32_t);
 int sk_is_nofile_mode(void);
 uint32_t SKIP_is_nofile_mode(void);
+char* SKIP_persistent_heap_path(void);
 void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
                                int64_t capacity);
 int32_t SKIP_disable_runtime_cli_args(void);

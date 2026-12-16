@@ -104,6 +104,18 @@ class TLazyDir{
   fun withDataRev(dataRev: Int): this {
     this with {dataRev}
   }
+
+  fun sameTopologyAs(other: TLazyDir): Bool {
+    this.dirName == other.dirName &&
+      this.collect == other.collect &&
+      this.storage == other.storage &&
+      this.compareOnUpdate == other.compareOnUpdate &&
+      this.compute == other.compute
+  }
+
+  fun matchesCompute(collect: Bool, compute: LazyCompute<Key, File>): Bool {
+    this.collect == collect && this.compute == compute
+  }
   fun totalEntryBytes(): Int {
     this.cachedTotalBytes
   }

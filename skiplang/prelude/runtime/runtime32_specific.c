@@ -279,6 +279,10 @@ uint32_t SKIP_is_nofile_mode(void) {
   return 1;
 }
 
+char* SKIP_persistent_heap_path(void) {
+  return sk_string_create("", 0);
+}
+
 void SKIP_open_persistent_heap(char* path_obj, uint32_t is_create,
                                int64_t capacity) {
   (void)path_obj;

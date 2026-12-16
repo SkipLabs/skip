@@ -43,6 +43,63 @@ private class LazyMountBaseFile(
   digests: SortedMap<Key, String>,
 ) extends File
 
+private fun readLazyMountBase(
+  ctx: readonly Context,
+  baseDirName: DirName,
+): LazyMountBaseFile {
+  ctx.unsafeMaybeGetEagerDir(baseDirName) match {
+  | None() -> LazyMountBaseFile(0, SortedMap[], SortedMap[])
+  | Some(dir) ->
+    arr = dir.getArrayRaw(UnitID::singleton);
+    if (arr.isEmpty()) {
+      LazyMountBaseFile(0, SortedMap[], SortedMap[])
+    } else {
+      LazyMountBaseFile::type(arr[0])
+    }
+  }
+}
+
+private class LazyMountCompute<K: Key, V: File>(
+  baseDirName: DirName,
+  baseHitTagDir: DirName,
+  keyType: Key ~> K,
+  localCompute: ?LazyCompute<K, V>,
+) extends LazyCompute<Key, File> {
+  fun compute(
+    ctx: mutable Context,
+    dirName: DirName,
+    rawKey: Key,
+  ): ?Array<File> {
+    base = readLazyMountBase(ctx, this.baseDirName);
+    base.data.maybeGet(rawKey) match {
+    | Some(LDefined(arr, _)) ->
+      ctx.addRead(Path::create(this.baseHitTagDir, rawKey));
+      Some(arr)
+    | _ ->
+      this.localCompute match {
+      | Some(lc) ->
+        lc.compute(ctx, dirName, this.keyType(rawKey)).map(arr ->
+          arr.map(v -> (v : File))
+        )
+      | None() ->
+        ctx.addRead(Path::create(this.baseHitTagDir, rawKey));
+        Some(Array[])
+      }
+    }
+  }
+
+  fun ==(other: LazyCompute<Key, File>): Bool {
+    other match {
+    | o @ LazyMountCompute<K, V> _ ->
+      this.baseDirName == o.baseDirName &&
+        this.baseHitTagDir == o.baseHitTagDir &&
+        native_eq(this.keyType, o.keyType) == 0 &&
+        this.localCompute == o.localCompute
+    | _ -> false
+    }
+  }
+}
+
 class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
   private static fun baseDirNameFor(mountName: DirName): DirName {
     mountName.sub("lazy-mount-base")
@@ -167,27 +224,10 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
     //   peek-only mode (note: in peek-only mode, producer cache evictions or
     //   transient purges are observable as empty results until re-materialized
     //   in the producer, LM-6).
-    _ = TLazyDir::create(
+    _ = TLazyDir::createFor(
       targetCtx,
       mountName,
-      (ctx, dirName, rawKey) ~> {
-        base = static::readBase(ctx, baseDirName);
-        base.data.maybeGet(rawKey) match {
-        | Some(LDefined(arr, _)) ->
-          ctx.addRead(Path::create(baseHitTagDir, rawKey));
-          Some(arr)
-        | _ ->
-          localCompute match {
-          | Some(lc) ->
-            lc.compute(ctx, dirName, keyType(rawKey)).map(arr ->
-              arr.map(v -> (v : File))
-            )
-          | None() ->
-            ctx.addRead(Path::create(baseHitTagDir, rawKey));
-            Some(Array[])
-          }
-        }
-      },
+      LazyMountCompute(baseDirName, baseHitTagDir, keyType, localCompute),
       collect,
       false,
       DSPersisted(),
@@ -229,6 +269,24 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
       localCompute.map(f -> LambdaLazyCompute((c, d, k) ~> Some(f(c, d, k)))),
       collect,
     )
+  }
+
+  fun matchesConfig(
+    targetCtx: readonly Context,
+    localCompute: ?LazyCompute<K, V>,
+    collect: Bool,
+  ): Bool {
+    desired = LazyMountCompute(
+      static::baseDirNameFor(this.dirName),
+      static::baseHitTagDirFor(this.dirName),
+      this.keyType,
+      localCompute,
+    );
+    targetCtx.unsafeMaybeGetDir(this.dirName) match {
+    | Some(existingDir @ TLazyDir _) ->
+      existingDir.matchesCompute(collect, desired)
+    | _ -> false
+    }
   }
 
   private fun applySync(

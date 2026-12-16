@@ -1,0 +1,912 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private class GBAppHandlesV1{
+  a: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  b: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  c: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  d: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  e: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  lazyH: SKStore.LHandle<SKStore.IID, SKStore.IntFile>,
+  memoH: SKStore.MHandle<SKStore.IID, SKStore.IntFile>,
+  feedH: SKStore.FeedHandle<SKStore.IID, SKStore.IntFile>,
+}
+
+private class GBAppHandlesV2{
+  a: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  c2: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+}
+
+private class GBScaleBuilder(
+  factor: Int,
+  includeExtra: Bool = true,
+) extends SKStore.GraphBuilder<GBAppHandlesV1> {
+  fun build(g: mutable SKStore.GraphContext): GBAppHandlesV1 {
+    a = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("gb_a"),
+      Array[(SKStore.IID(1), SKStore.IntFile(10))],
+    );
+    b = g.mapWith(
+      a,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("gb_b"),
+      ScalePureMapper(this.factor),
+    );
+    c = g.map(
+      b,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("gb_c"),
+      (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value + 1)),
+    );
+    d = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("gb_d"),
+      Array[(SKStore.IID(1), SKStore.IntFile(100))],
+    );
+    e = g.map(
+      d,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("gb_e"),
+      (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value * 10)),
+    );
+    lazyH = g.lazy(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("gb_lazy"),
+      (r, _self, k) ~> {
+        v = r.maybeGet(d, k).map(x -> x.value).default(0);
+        Array[SKStore.IntFile(v + 5)]
+      },
+    );
+    memoH = g.memo(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("gb_memo"),
+      (r, _self, k) ~> {
+        v = r.maybeGet(d, k).map(x -> x.value).default(0);
+        Array[SKStore.IntFile(v + 7)]
+      },
+    );
+    if (this.includeExtra) {
+      _ = g.map(
+        a,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        g.dir("gb_extra"),
+        (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value)),
+      );
+    };
+    feedH = g.feed(c, Some(g.dir("gb_feed_c")));
+    GBAppHandlesV1{a, b, c, d, e, lazyH, memoH, feedH}
+  }
+}
+
+private class GBSchemaV2Builder() extends SKStore.GraphBuilder<GBAppHandlesV2> {
+  fun build(g: mutable SKStore.GraphContext): GBAppHandlesV2 {
+    a = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("gb_a"),
+      Array[(SKStore.IID(1), SKStore.IntFile(999))],
+    );
+    c2 = g.map(
+      a,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("gb_c2"),
+      (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value + 42)),
+    );
+    GBAppHandlesV2{a, c2}
+  }
+}
+
+private class GBEmptyBuilder() extends SKStore.GraphBuilder<void> {
+  fun build(_g: mutable SKStore.GraphContext): void {
+    void
+  }
+}
+
+private class GBTabHandles{
+  localInput: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  joined: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+}
+
+private class GBTabBuilder(
+  shared: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  bonus: Int,
+) extends SKStore.GraphBuilder<GBTabHandles> {
+  fun build(g: mutable SKStore.GraphContext): GBTabHandles {
+    localInput = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("local"),
+      Array[(SKStore.IID(1), SKStore.IntFile(1))],
+    );
+    sh = this.shared;
+    bonus = this.bonus;
+    joined = g.map(
+      localInput,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("joined"),
+      (r, w, k, vs) ~> {
+        s = r.maybeGet(sh, k).map(x -> x.value).default(0);
+        w.set(k, SKStore.IntFile(vs.assertUnique().value + s + bonus))
+      },
+    );
+    GBTabHandles{localInput, joined}
+  }
+}
+
+private class GBRootTabsHandles{
+  shared: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  tab1: GBTabHandles,
+  tab2: ?GBTabHandles,
+}
+
+private class GBRootTabsBuilder(
+  withTab2: Bool,
+) extends SKStore.GraphBuilder<GBRootTabsHandles> {
+  fun build(g: mutable SKStore.GraphContext): GBRootTabsHandles {
+    shared = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("shared"),
+      Array[(SKStore.IID(1), SKStore.IntFile(50))],
+    );
+    tab1 = g.nestedScope(g.dir("tab1"), GBTabBuilder(shared, 10));
+    tab2 = if (this.withTab2) {
+      Some(g.nestedScope(g.dir("tab2"), GBTabBuilder(shared, 20)))
+    } else {
+      None()
+    };
+    GBRootTabsHandles{shared, tab1, tab2}
+  }
+}
+
+private class GBPrimitivesHandles{
+  rawSet: SKStore.SetDir<SKStore.IID>,
+  items: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  projSet: SKStore.SetDir<SKStore.IID>,
+  win: SKStore.EHandle<SKStore.UnitID, SKStore.SliceWindowFile<SKStore.IID>>,
+  sliced: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  scan: SKStore.PrefixScanDir<SKStore.IID, SKStore.IntFile, Int>,
+  seq: SKStore.SeqDir<SKStore.StringFile>,
+  mseq: SKStore.MonoidSeqDir<SKStore.IntFile, Int>,
+  boxes: SKStore.EHandle<SKStore.IID, SKStore.SpatialEntry<SKStore.StringFile>>,
+  spatial: SKStore.SpatialDir<SKStore.IID, SKStore.StringFile>,
+  filtered: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  fpDomain: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  fpOut: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  summary: SKStore.EHandle<SKStore.IID, SKStore.StringFile>,
+}
+
+private class GBPrimitivesBuilder(
+  version: Int,
+) extends SKStore.GraphBuilder<GBPrimitivesHandles> {
+  fun build(g: mutable SKStore.GraphContext): GBPrimitivesHandles {
+    rawSet = g.setInput(
+      SKStore.IID::keyType,
+      g.dir("p_set"),
+      Array[SKStore.IID(1), SKStore.IID(2)],
+    );
+    items = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("p_items"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(10)),
+        (SKStore.IID(2), SKStore.IntFile(20)),
+        (SKStore.IID(3), SKStore.IntFile(30)),
+      ],
+    );
+    projSet = g.setProject(
+      items,
+      SKStore.IID::keyType,
+      g.dir("p_proj"),
+      (k, v) ~> if (v.value >= 20) Array[k] else Array[],
+    );
+    win = g.input(
+      SKStore.UnitID::keyType,
+      SKStore.SliceWindowFile::fileType(),
+      g.dir("p_win"),
+      Array[
+        (
+          SKStore.UnitID::singleton,
+          SKStore.SliceWindowFile::between(SKStore.IID(1), SKStore.IID(2)),
+        ),
+      ],
+    );
+    sliced = g.dynamicSlice(items, win, g.dir("p_slice"));
+    sumMonoid = SKStore.Monoid::intSum();
+    scan = g.prefixScan(items, g.dir("p_scan"), sumMonoid, (_k, v) ~> v.value);
+    seq = g.seq(
+      SKStore.StringFile::type,
+      g.dir("p_seq"),
+      Array[SKStore.StringFile("alpha"), SKStore.StringFile("beta")],
+    );
+    mseq = g.monoidSeq(
+      SKStore.IntFile::type,
+      g.dir("p_mseq"),
+      sumMonoid,
+      v ~> v.value,
+      Array[SKStore.IntFile(4), SKStore.IntFile(6)],
+    );
+    boxes = g.input(
+      SKStore.IID::keyType,
+      SKStore.SpatialEntry::fileType(),
+      g.dir("p_boxes"),
+      Array[
+        (
+          SKStore.IID(1),
+          SKStore.SpatialEntry(
+            SKStore.Rect(0.0, 0.0, 10.0, 10.0),
+            SKStore.StringFile("btn"),
+          ),
+        ),
+      ],
+    );
+    spatial = g.spatial(boxes, g.dir("p_spatial"), 32.0);
+    filtered = g.filter(
+      items,
+      g.dir("p_filter"),
+      2,
+      (_r, _k, v) ~> v.value >= 15,
+      _ ~> 1,
+      (v, _) ~> v,
+    );
+    fpDomain = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("p_fp_dom"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(1)),
+        (SKStore.IID(2), SKStore.IntFile(0)),
+      ],
+    );
+    fpOut = g.fixpointBool(
+      SKStore.IID::keyType,
+      fpDomain,
+      g.dir("p_fp"),
+      (r, k, isTrue) ~> {
+        v = r.maybeGet(fpDomain, k).map(x -> x.value).default(0);
+        if (v > 0) true else if (k.value > 1) {
+          isTrue(SKStore.IID(k.value - 1))
+        } else {
+          false
+        }
+      },
+    );
+    ver = this.version;
+    summary = g.map(
+      items,
+      SKStore.IID::keyType,
+      SKStore.StringFile::type,
+      g.dir("p_summary"),
+      (r, w, k, _vs) ~> {
+        inRaw = r.contains(rawSet, k);
+        inProj = r.contains(projSet, k);
+        inSlice = r.containsKey(sliced, k);
+        prefBefore = r.prefixBefore(scan, k);
+        prefTot = r.prefixTotal(scan);
+        seqLen = r.seqSize(seq);
+        firstSeq = r.seqGetAt(seq, 0).map(p -> p.i1.value).default("");
+        mTot = r.monoidSeqTotal(mseq);
+        hits = r.atPoint(spatial, 5.0, 5.0).size();
+        fpLive = r.containsKey(fpOut, k);
+        w.set(
+          k,
+          SKStore.StringFile(
+            `v${ver}:raw=${inRaw}:proj=${inProj}:sl=${inSlice}:pb=${prefBefore}:pt=${prefTot}:sq=${seqLen}/${firstSeq}:mt=${mTot}:sp=${hits}:fp=${fpLive}`,
+          ),
+        )
+      },
+    );
+    GBPrimitivesHandles{
+      rawSet,
+      items,
+      projSet,
+      win,
+      sliced,
+      scan,
+      seq,
+      mseq,
+      boxes,
+      spatial,
+      filtered,
+      fpDomain,
+      fpOut,
+      summary,
+    }
+  }
+}
+
+@test
+fun testGraphBuilderBasicAndEqualityCutoff(): void {
+  // Structural equality on custom GraphBuilder and LambdaGraphBuilder.
+  T.expectTrue(GBScaleBuilder(2) == GBScaleBuilder(2));
+  T.expectFalse(GBScaleBuilder(2) == GBScaleBuilder(3));
+  T.expectFalse(GBScaleBuilder(2, true) == GBScaleBuilder(2, false));
+
+  fn: mutable SKStore.GraphContext ~> SKStore.EHandle<
+    SKStore.IID,
+    SKStore.IntFile,
+  > = g ~> {
+    g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("lam_in"),
+      Array[(SKStore.IID(1), SKStore.IntFile(7))],
+    )
+  };
+  T.expectTrue(
+    SKStore.LambdaGraphBuilder(fn) == SKStore.LambdaGraphBuilder(fn),
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  // Verify O(1) builder == savedBuilder cut-off: build() runs once, then skipped.
+  b1 = GBScaleBuilder(2, true);
+  h1 = b1.reconcile(ctx);
+  T.expectEq(h1.c.get(ctx, SKStore.IID(1)).value, 21);
+  T.expectEq(h1.e.get(ctx, SKStore.IID(1)).value, 1000);
+  T.expectEq(h1.lazyH.get(ctx, SKStore.IID(1)).value, 105);
+  T.expectEq(h1.memoH.get(ctx, SKStore.IID(1)).value, 107);
+  T.expectTrue(ctx.unsafeGetEagerDir(h1.b.dirName).isPure());
+  T.expectTrue(ctx.unsafeGetEagerDir(h1.c.dirName).isPure());
+
+  // Mutate input, commit, then re-reconcile with an equal builder.
+  h1.a.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(20)]);
+  ctx.update();
+  T.expectEq(h1.c.get(ctx, SKStore.IID(1)).value, 41);
+
+  tickBefore = ctx.getTick();
+  bCreated = ctx.unsafeGetEagerDir(h1.b.dirName).created;
+  eCreated = ctx.unsafeGetEagerDir(h1.e.dirName).created;
+
+  // Equal builder hits O(1) cut-off: does not advance tick or rebuild anything.
+  h1Again = GBScaleBuilder(2, true).reconcile(ctx);
+  T.expectEq(ctx.getTick(), tickBefore);
+  T.expectEq(ctx.unsafeGetEagerDir(h1Again.b.dirName).created, bCreated);
+  T.expectEq(h1Again.c.get(ctx, SKStore.IID(1)).value, 41);
+
+  // force => true runs build(g), preserves persisted inputs, and reuses equal dirs.
+  h1Forced = GBScaleBuilder(2, true).reconcile(ctx){force => true};
+  T.expectEq(ctx.unsafeGetEagerDir(h1Forced.b.dirName).created, bCreated);
+  T.expectEq(ctx.unsafeGetEagerDir(h1Forced.e.dirName).created, eCreated);
+  T.expectEq(h1Forced.a.get(ctx, SKStore.IID(1)).value, 20);
+  T.expectEq(h1Forced.c.get(ctx, SKStore.IID(1)).value, 41);
+}
+
+@test
+fun testGraphBuilderReconciliationPreservesInputsAndReusesUnchanged(): void {
+  ctx = SKStore.Context::mcreate{};
+  h1 = GBScaleBuilder(2, true).reconcile(ctx);
+
+  // Populate persisted edits on both inputs and prime lazy/memo caches.
+  h1.a.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(15)]);
+  h1.a.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(30)]);
+  h1.d.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(200)]);
+  ctx.update();
+
+  T.expectEq(h1.b.get(ctx, SKStore.IID(1)).value, 30);
+  T.expectEq(h1.c.get(ctx, SKStore.IID(2)).value, 61);
+  T.expectEq(h1.e.get(ctx, SKStore.IID(1)).value, 2000);
+  T.expectEq(h1.lazyH.get(ctx, SKStore.IID(1)).value, 205);
+  T.expectEq(h1.memoH.get(ctx, SKStore.IID(1)).value, 207);
+  T.expectTrue(
+    ctx.unsafeMaybeGetEagerDir(SKStore.DirName::create("/gb_extra/")).isSome(),
+  );
+
+  eCreated = ctx.unsafeGetEagerDir(h1.e.dirName).created;
+  lazyTime = ctx.unsafeGetLazyDir(h1.lazyH.dirName).getTime();
+  memoTime = ctx.unsafeGetLazyDir(h1.memoH.dirName).getTime();
+
+  // Reconcile with changed factor (2 -> 3) and removed gb_extra.
+  h2 = GBScaleBuilder(3, false).reconcile(ctx);
+
+  // Inputs preserved all user writes (not reset to initial=10 / 100).
+  T.expectEq(h2.a.get(ctx, SKStore.IID(1)).value, 15);
+  T.expectEq(h2.a.get(ctx, SKStore.IID(2)).value, 30);
+  T.expectEq(h2.d.get(ctx, SKStore.IID(1)).value, 200);
+
+  // Changed branch recomputed with factor=3 and propagated through C.
+  T.expectEq(h2.b.get(ctx, SKStore.IID(1)).value, 45);
+  T.expectEq(h2.c.get(ctx, SKStore.IID(1)).value, 46);
+  T.expectEq(h2.c.get(ctx, SKStore.IID(2)).value, 91);
+
+  // Unchanged branch E, lazyH, and memoH were reused at zero cost.
+  T.expectEq(ctx.unsafeGetEagerDir(h2.e.dirName).created, eCreated);
+  T.expectEq(ctx.unsafeGetLazyDir(h2.lazyH.dirName).getTime(), lazyTime);
+  T.expectEq(ctx.unsafeGetLazyDir(h2.memoH.dirName).getTime(), memoTime);
+  T.expectEq(h2.e.get(ctx, SKStore.IID(1)).value, 2000);
+  T.expectEq(h2.lazyH.get(ctx, SKStore.IID(1)).value, 205);
+  T.expectEq(h2.memoH.get(ctx, SKStore.IID(1)).value, 207);
+
+  // Omitted directory gb_extra was torn down cleanly.
+  T.expectTrue(
+    ctx.unsafeMaybeGetEagerDir(SKStore.DirName::create("/gb_extra/")).isNone(),
+  );
+
+  // Subsequent incremental writes still flow end-to-end.
+  h2.a.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(4)]);
+  ctx.update();
+  T.expectEq(h2.b.get(ctx, SKStore.IID(1)).value, 12);
+  T.expectEq(h2.c.get(ctx, SKStore.IID(1)).value, 13);
+}
+
+@test
+fun testGraphBuilderReverseTopoTeardownAndSchemaEvolution(): void {
+  ctx = SKStore.Context::mcreate{};
+  root = SKStore.DirName::create("/");
+
+  h1 = GBScaleBuilder(2, true).reconcile(ctx);
+  h1.a.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(55)]);
+  ctx.update();
+  T.expectTrue(ctx.maybeGetFeedDir(h1.feedH.dirName).isSome());
+
+  // Evolve to a completely different Handles type (GBAppHandlesV1 -> GBAppHandlesV2).
+  // Must still read the previous GraphScopeRecord, keep input /gb_a/ rows,
+  // tear down /gb_b/, /gb_c/, /gb_d/, /gb_e/, /gb_extra/, /gb_lazy/, /gb_memo/,
+  // and unbind /gb_feed_c/.
+  h2 = GBSchemaV2Builder().reconcile(ctx);
+  T.expectEq(h2.a.get(ctx, SKStore.IID(1)).value, 55);
+  T.expectEq(h2.c2.get(ctx, SKStore.IID(1)).value, 97);
+
+  for (removed in Array[
+    "/gb_b/",
+    "/gb_c/",
+    "/gb_d/",
+    "/gb_e/",
+    "/gb_extra/",
+    "/gb_lazy/",
+    "/gb_memo/",
+  ]) {
+    T.expectTrue(
+      ctx.unsafeMaybeGetDir(SKStore.DirName::create(removed)).isNone(),
+    )
+  };
+  T.expectTrue(ctx.maybeGetFeedDir(h1.feedH.dirName).isNone());
+
+  // Input /gb_a/ must have only /gb_c2/ as childDir (no dangling /gb_b/ or /gb_extra/).
+  aChildren = ctx.unsafeGetEagerDir(h2.a.dirName).childDirs;
+  T.expectEq(aChildren.size(), 1);
+  T.expectTrue(aChildren.contains(h2.c2.dirName));
+
+  // Subsequent incremental edit on /gb_a/ updates /gb_c2/ cleanly.
+  h2.a.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(8)]);
+  ctx.update();
+  T.expectEq(h2.c2.get(ctx, SKStore.IID(1)).value, 50);
+
+  // Reconcile to empty graph: tears down both /gb_c2/ (child) and /gb_a/ (parent).
+  GBEmptyBuilder().reconcile(ctx);
+  T.expectTrue(ctx.unsafeMaybeGetDir(h2.a.dirName).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetDir(h2.c2.dirName).isNone());
+  T.expectEq(SKStore.GraphScope::ownedDirs(ctx, root).size(), 0);
+}
+
+@test
+fun testGraphBuilderKindSwitchesRollbackAndDuplicates(): void {
+  ctx = SKStore.Context::mcreate{};
+
+  // 1. Initial graph: /k_in/ (input) -> /k_x/ (derived eager)
+  (kIn, kX) = SKStore.GraphBuilder::reconcileFun(ctx, g ~> {
+    src = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("k_in"),
+      Array[(SKStore.IID(1), SKStore.IntFile(11))],
+    );
+    x = g.map(
+      src,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("k_x"),
+      (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value * 2)),
+    );
+    (src, x)
+  });
+  T.expectEq(kX.get(ctx, SKStore.IID(1)).value, 22);
+
+  // 2. Duplicate DirName inside the same build(g) throws DirAlreadyExists
+  //    AND rolls back atomically.
+  dupThrew = false;
+  try {
+    _ = SKStore.GraphBuilder::reconcileFun(ctx, g ~> {
+      _ = g.input(SKStore.IID::keyType, SKStore.IntFile::type, g.dir("k_in"));
+      _ = g.input(SKStore.IID::keyType, SKStore.IntFile::type, g.dir("k_in"));
+      void
+    })
+  } catch {
+  | SKStore.DirAlreadyExists(_) -> !dupThrew = true
+  | exn -> throw exn
+  };
+  T.expectTrue(dupThrew);
+  T.expectEq(kIn.get(ctx, SKStore.IID(1)).value, 11);
+  T.expectEq(kX.get(ctx, SKStore.IID(1)).value, 22);
+
+  // 3. Exception thrown midway through build(g) rolls back new/modified dirs.
+  midThrew = false;
+  try {
+    _ = SKStore.GraphBuilder::reconcileFun(ctx, g ~> {
+      src = g.input(SKStore.IID::keyType, SKStore.IntFile::type, g.dir("k_in"));
+      _ = g.map(
+        src,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        g.dir("k_x"),
+        (_r, w, k, vs) ~>
+          w.set(k, SKStore.IntFile(vs.assertUnique().value * 9))
+        ,
+      );
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        g.dir("k_temp"),
+        Array[(SKStore.IID(1), SKStore.IntFile(1))],
+      );
+      throw RuntimeError("boom during build")
+    })
+  } catch {
+  | RuntimeError(_) -> !midThrew = true
+  | exn -> throw exn
+  };
+  T.expectTrue(midThrew);
+  T.expectEq(kX.get(ctx, SKStore.IID(1)).value, 22);
+  T.expectTrue(
+    ctx.unsafeMaybeGetDir(SKStore.DirName::create("/k_temp/")).isNone(),
+  );
+
+  // 4. Kind switch: /k_x/ derived EagerDir -> LazyDir.
+  kXLazy = SKStore.GraphBuilder::reconcileFun(ctx, g ~> {
+    src = g.input(SKStore.IID::keyType, SKStore.IntFile::type, g.dir("k_in"));
+    g.lazy(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("k_x"),
+      (r, _self, k) ~> Array[SKStore.IntFile(r.get(src, k).value + 100)],
+    )
+  });
+  T.expectTrue(ctx.unsafeMaybeGetLazyDir(kXLazy.dirName).isSome());
+  T.expectEq(kXLazy.get(ctx, SKStore.IID(1)).value, 111);
+
+  // 5. Kind switch: /k_x/ LazyDir -> input EagerDir.
+  kXInput = SKStore.GraphBuilder::reconcileFun(ctx, g ~> {
+    _ = g.input(SKStore.IID::keyType, SKStore.IntFile::type, g.dir("k_in"));
+    g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("k_x"),
+      Array[(SKStore.IID(1), SKStore.IntFile(777))],
+    )
+  });
+  T.expectTrue(ctx.unsafeGetEagerDir(kXInput.dirName).input);
+  T.expectEq(kXInput.get(ctx, SKStore.IID(1)).value, 777);
+
+  // 6. Kind switch: /k_x/ input EagerDir -> derived EagerDir.
+  kXDerived = SKStore.GraphBuilder::reconcileFun(ctx, g ~> {
+    src = g.input(SKStore.IID::keyType, SKStore.IntFile::type, g.dir("k_in"));
+    g.map(
+      src,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("k_x"),
+      (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value * 3)),
+    )
+  });
+  T.expectFalse(ctx.unsafeGetEagerDir(kXDerived.dirName).input);
+  T.expectEq(kXDerived.get(ctx, SKStore.IID(1)).value, 33);
+}
+
+@test
+fun testGraphBuilderIncrementalPrimitivesAndReadContext(): void {
+  ctx = SKStore.Context::mcreate{};
+  h1 = GBPrimitivesBuilder(1).reconcile(ctx);
+
+  T.expectEq(
+    h1.summary.get(ctx, SKStore.IID(1)).value,
+    "v1:raw=true:proj=false:sl=true:pb=0:pt=60:sq=2/alpha:mt=10:sp=1:fp=true",
+  );
+  T.expectEq(
+    h1.summary.get(ctx, SKStore.IID(2)).value,
+    "v1:raw=true:proj=true:sl=true:pb=10:pt=60:sq=2/alpha:mt=10:sp=1:fp=true",
+  );
+  T.expectEq(
+    h1.summary.get(ctx, SKStore.IID(3)).value,
+    "v1:raw=false:proj=true:sl=false:pb=30:pt=60:sq=2/alpha:mt=10:sp=1:fp=false",
+  );
+  // Filter kept keys 2 and 3 (value >= 15, capacity 2).
+  T.expectFalse(h1.filtered.containsKey(ctx, SKStore.IID(1)));
+  T.expectTrue(h1.filtered.containsKey(ctx, SKStore.IID(2)));
+  T.expectTrue(h1.filtered.containsKey(ctx, SKStore.IID(3)));
+
+  // Mutate input primitives (SetDir, SeqDir, MonoidSeqDir) and verify tracked
+  // reactive propagation through ReadContext.
+  h1.rawSet.add(ctx, SKStore.IID(3));
+  _ = h1.seq.pushBack(ctx, SKStore.StringFile("gamma"));
+  _ = h1.mseq.pushBack(ctx, SKStore.IntFile(5));
+  ctx.update();
+
+  T.expectEq(
+    h1.summary.get(ctx, SKStore.IID(3)).value,
+    "v1:raw=true:proj=true:sl=false:pb=30:pt=60:sq=3/alpha:mt=15:sp=1:fp=false",
+  );
+
+  // Reconcile v2 (changes summary version 1 -> 2): SetDir, SeqDir, and
+  // MonoidSeqDir MUST preserve all user-mutated elements!
+  h2 = GBPrimitivesBuilder(2).reconcile(ctx);
+  T.expectTrue(h2.rawSet.contains(ctx, SKStore.IID(3)));
+  T.expectEq(h2.seq.size(ctx), 3);
+  T.expectEq(h2.mseq.total(ctx), 15);
+  T.expectEq(
+    h2.summary.get(ctx, SKStore.IID(3)).value,
+    "v2:raw=true:proj=true:sl=false:pb=30:pt=60:sq=3/alpha:mt=15:sp=1:fp=false",
+  );
+
+  // Reconcile to empty graph: every primary AND internal subdir of all
+  // primitives must be completely removed.
+  ownedBefore = SKStore.GraphScope::ownedDirs(
+    ctx,
+    SKStore.DirName::create("/"),
+  );
+  T.expectTrue(ownedBefore.size() >= 25);
+  GBEmptyBuilder().reconcile(ctx);
+  for (d in ownedBefore) {
+    T.expectTrue(ctx.unsafeMaybeGetDir(d).isNone())
+  };
+}
+
+@test
+fun testGraphBuilderNestedScopesAndTeardown(): void {
+  ctx = SKStore.Context::mcreate{};
+  root = SKStore.DirName::create("/");
+  tab1Scope = SKStore.DirName::create("/tab1/");
+  tab2Scope = SKStore.DirName::create("/tab2/");
+
+  h1 = GBRootTabsBuilder(true).reconcile(ctx);
+  T.expectEq(h1.tab1.joined.get(ctx, SKStore.IID(1)).value, 61);
+  T.expectEq(h1.tab2.fromSome().joined.get(ctx, SKStore.IID(1)).value, 71);
+  T.expectTrue(SKStore.GraphScope::hasScope(ctx, tab1Scope));
+  T.expectTrue(SKStore.GraphScope::hasScope(ctx, tab2Scope));
+  T.expectEq(SKStore.GraphScope::childScopes(ctx, root).size(), 2);
+
+  // Mutate shared input and tab1 local input.
+  h1.shared.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(80)]);
+  h1.tab1.localInput.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(5)]);
+  ctx.update();
+  T.expectEq(h1.tab1.joined.get(ctx, SKStore.IID(1)).value, 95);
+  T.expectEq(h1.tab2.fromSome().joined.get(ctx, SKStore.IID(1)).value, 101);
+
+  // Drop tab2 via root reconciliation: tab2 scope & dirs are recursively torn
+  // down, while shared input & tab1 stay alive with their persisted state.
+  h2 = GBRootTabsBuilder(false).reconcile(ctx);
+  T.expectFalse(SKStore.GraphScope::hasScope(ctx, tab2Scope));
+  T.expectTrue(
+    ctx.unsafeMaybeGetDir(SKStore.DirName::create("/tab2/local/")).isNone(),
+  );
+  T.expectTrue(
+    ctx.unsafeMaybeGetDir(SKStore.DirName::create("/tab2/joined/")).isNone(),
+  );
+  T.expectTrue(SKStore.GraphScope::hasScope(ctx, tab1Scope));
+  T.expectEq(h2.tab1.joined.get(ctx, SKStore.IID(1)).value, 95);
+
+  // Shared edits continue propagating to tab1 with zero stale tab2 edges.
+  h2.shared.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(100)]);
+  ctx.update();
+  T.expectEq(h2.tab1.joined.get(ctx, SKStore.IID(1)).value, 115);
+
+  // Full root teardown recursively tears down tab1 and root.
+  SKStore.GraphScope::teardown(ctx, root);
+  T.expectFalse(SKStore.GraphScope::hasScope(ctx, root));
+  T.expectFalse(SKStore.GraphScope::hasScope(ctx, tab1Scope));
+  T.expectTrue(ctx.unsafeMaybeGetDir(h2.shared.dirName).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetDir(h2.tab1.localInput.dirName).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetDir(h2.tab1.joined.dirName).isNone());
+}
+
+@test
+fun testGraphBuilderWithMemoryFirstProfile(): void {
+  ctx = SKStore.Context::mcreate{profile => SKStore.MemoryFirst()};
+  (src, doubled, total) = SKStore.GraphBuilder::reconcileFun(ctx, g ~> {
+    T.expectEq(g.profile(), SKStore.MemoryFirst());
+    s = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("mf_src"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(3)),
+        (SKStore.IID(2), SKStore.IntFile(4)),
+      ],
+    );
+    d = g.map(
+      s,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("mf_dbl"),
+      (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value * 2)),
+    );
+    tot = g.mapReduce(
+      d,
+      SKStore.UnitID::keyType,
+      SKStore.IntFile::type,
+      g.dir("mf_tot"),
+      (_r, w, _k, vs) ~> w.set(SKStore.UnitID::singleton, vs.assertUnique()),
+      SKStore.sumReducer(),
+    );
+    (s, d, tot)
+  });
+
+  // Single-parent non-reduced pure map defaults to DSTransient under MemoryFirst,
+  // while reduced mapReduce defaults to DSPersisted.
+  T.expectEq(
+    ctx.unsafeGetEagerDir(doubled.dirName).storage,
+    SKStore.DSTransient(),
+  );
+  T.expectEq(
+    ctx.unsafeGetEagerDir(total.dirName).storage,
+    SKStore.DSPersisted(),
+  );
+  T.expectEq(total.get(ctx, SKStore.UnitID::singleton).value, 14);
+  T.expectEq(doubled.get(ctx, SKStore.IID(1)).value, 6);
+
+  src.writeArray(ctx, SKStore.IID(2), Array[SKStore.IntFile(10)]);
+  ctx.update();
+  T.expectEq(total.get(ctx, SKStore.UnitID::singleton).value, 26);
+  T.expectEq(doubled.get(ctx, SKStore.IID(2)).value, 20);
+}
+
+@test
+fun testGraphBuilderSubScopePromotionAndCategorySwitchTeardown(): void {
+  ctx = SKStore.Context::mcreate{};
+  root = SKStore.DirName::create("/promo_root/");
+  wrapperScope = SKStore.DirName::create("/promo_wrap/");
+  innerScope = SKStore.DirName::create("/promo_inner/");
+  innerDir = SKStore.DirName::create("/promo_inner_dir/");
+  wrapOnlyDir = SKStore.DirName::create("/promo_wrap_only/");
+  repurposedDir = SKStore.DirName::create("/promo_repurposed/");
+
+  // 1) Initial build: `root` -> `wrapperScope` -> `innerScope`, plus a feed
+  //    bound at `repurposedDir`.
+  (innerHdl1, _) = SKStore.GraphScope::reconcile(
+    ctx,
+    root,
+    SKStore.LambdaGraphBuilder(g ~> {
+      src = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        g.dir("src"),
+        Array[(SKStore.IID(1), SKStore.IntFile(5))],
+      );
+      _ = g.feed(src, Some(repurposedDir));
+      h = g.nestedScope(
+        wrapperScope,
+        SKStore.LambdaGraphBuilder(wg ~> {
+          _ = wg.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            wrapOnlyDir,
+            Array[(SKStore.IID(1), SKStore.IntFile(99))],
+          );
+          wg.nestedScope(
+            innerScope,
+            SKStore.LambdaGraphBuilder(ig ~>
+              ig.input(
+                SKStore.IID::keyType,
+                SKStore.IntFile::type,
+                innerDir,
+                Array[(SKStore.IID(1), SKStore.IntFile(42))],
+              )
+            ),
+          )
+        }),
+      );
+      (h, src)
+    }),
+  );
+  T.expectTrue(SKStore.GraphScope::hasScope(ctx, wrapperScope));
+  T.expectTrue(SKStore.GraphScope::hasScope(ctx, innerScope));
+  T.expectTrue(ctx.maybeGetFeedDir(repurposedDir).isSome());
+  T.expectEq(innerHdl1.get(ctx, SKStore.IID(1)).value, 42);
+
+  // 2) Promote `innerScope` directly under `root` while omitting `wrapperScope`,
+  //    and repurpose `repurposedDir` from a feed into a regular input dir.
+  innerHdl2 = SKStore.GraphScope::reconcile(
+    ctx,
+    root,
+    SKStore.LambdaGraphBuilder(g ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        repurposedDir,
+        Array[(SKStore.IID(2), SKStore.IntFile(77))],
+      );
+      g.nestedScope(
+        innerScope,
+        SKStore.LambdaGraphBuilder(ig ~>
+          ig.input(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            innerDir,
+            Array[(SKStore.IID(1), SKStore.IntFile(42))],
+          )
+        ),
+      )
+    }),
+  );
+  // `wrapperScope` and `wrapOnlyDir` are torn down, while promoted `innerScope`
+  // keeps both its scope record and its persisted rows.
+  T.expectFalse(SKStore.GraphScope::hasScope(ctx, wrapperScope));
+  T.expectTrue(ctx.unsafeMaybeGetDir(wrapOnlyDir).isNone());
+  T.expectTrue(SKStore.GraphScope::hasScope(ctx, innerScope));
+  T.expectEq(innerHdl2.get(ctx, SKStore.IID(1)).value, 42);
+  // Old feed binding at `repurposedDir` was unbound even though `repurposedDir`
+  // is now claimed as an input directory.
+  T.expectTrue(ctx.maybeGetFeedDir(repurposedDir).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetDir(repurposedDir).isSome());
+
+  // 3) Chained composite `filter` -> `filter` rebuilds downstream when upstream
+  //    predicate changes.
+  fScope = SKStore.DirName::create("/chain_filter_scope/");
+  f1Dir = SKStore.DirName::create("/cf_f1/");
+  f2Dir = SKStore.DirName::create("/cf_f2/");
+  buildChain = (min1: Int) ->
+    SKStore.LambdaGraphBuilder(g ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        g.dir("in"),
+        Array[
+          (SKStore.IID(1), SKStore.IntFile(10)),
+          (SKStore.IID(2), SKStore.IntFile(20)),
+          (SKStore.IID(3), SKStore.IntFile(30)),
+        ],
+      );
+      f1 = g.filter(
+        inp,
+        f1Dir,
+        10,
+        (_r, _k, v) ~> v.value >= min1,
+        _v ~> 1,
+        (v, _) ~> v,
+      );
+      g.filter(
+        f1,
+        f2Dir,
+        10,
+        (_r, _k, v) ~> v.value <= 25,
+        _v ~> 1,
+        (v, _) ~> v,
+      )
+    });
+  out1 = SKStore.GraphScope::reconcile(ctx, fScope, buildChain(10));
+  T.expectEq(out1.size(ctx), 2);
+  // No-op reconcile at the same tick reuses both filters in place (`changed == false`).
+  (_, noopChanged) = SKStore.GraphScope::reconcileWithChanged(
+    ctx,
+    fScope,
+    buildChain(10),
+  ){settle => false};
+  T.expectFalse(noopChanged);
+  T.expectTrue(
+    SKStore.GraphScope::tryReuseUnchanged(ctx, fScope, buildChain(10)).isSome(),
+  );
+  // Changing the upstream filter predicate rebuilds downstream cleanly.
+  out2 = SKStore.GraphScope::reconcile(ctx, fScope, buildChain(20));
+  T.expectEq(out2.size(ctx), 1);
+  T.expectEq(out2.get(ctx, SKStore.IID(2)).value, 20);
+}
+
+module end;

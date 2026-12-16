@@ -167,6 +167,13 @@ fun buildPipeline(context: mutable SKStore.Context): (
 }
 ```
 
+### Pure Value-Only Mappers (`PureMapper` & `ReadContext`), `GraphBuilder`, `buildGraph`/`mapGraph`, and `ContextGraph`
+
+- **`PureMapper` & `ReadContext`** (`PureMapper.sk`, `Handle.sk`): `EHandle.mapPure*` / `multiMapPure*` restrict mappers to tracked reads via `ReadContext` and enable the `EagerDir` `pure` fast path (skipping per-row `subDirs` bookkeeping, `O(1)` teardown, and `Profile`-aware `defaultDerivedStorage`).
+- **`GraphBuilder` / `GraphContext` / `GraphScope`** (`GraphBuilder.sk`): declarative graph topology and scoped reconciliation (`O(1)` builder-equality cut-off, input preservation, `Mapper`/`LazyCompute` reuse, reverse-topological teardown, atomic rollback). Includes pure-by-default combinators: `input*`, `setInput`, `seq`, `monoidSeq`, `map*`, `multiMap*`, typed **`g.mapToDirs`** (2..N outputs via `OutputSlot<K, V>` with zero numeric suffixes), **`g.parallelMap`**, **`g.mountFeed`**, **`g.mountLazy`**, `lazy`, `memo`, `filter`, `setProject`, `dynamicSlice`, `prefixScan*`, `spatial`, `fixpoint*`, `feed`, `nestedScope`, plus reactive dynamic sub-graphs **`g.buildGraph`** and **`g.mapGraph`** (`DynamicGraph.sk`, `InlineScope()` or `ChildContext{profile}`).
+- **`Store<Handles>` & `Durability`** (`Store.sk`): separates durability (`Ephemeral()`, `InMemory()`, `Persistent(path, create, capacity)` wired to `Runtime.openPersistentHeap`), atomic transactions (`TxContext`), lock-free `read`, event loops (`run`/`runLoop`), and hot-reload (`reconcile`); legacy `SKStore.runWithGc` delegates to `Store::runRawLoop`.
+- **`ContextGraph`** (`ContextGraph.sk`): heterogeneous parallel reactive DAG of isolated `Context` stages sharing one persistent `state.db` via `Contexts.named` (or isolated in-memory). Stages declare zero-copy `StageFeedMount` / `StageLazyMount` edges and optional `ClonePolicy{sourceStage, rebaseAfterCommonEdits}` (`O(1)` `mclone()` + `rebindSource` + automatic/forced anti-divergence rebase). Ready topological waves execute concurrently on the global bounded thread pool (`parallelMapRun`, supporting nested `parallelMap` inside stages), unchanged stages skip in `O(1)`, and all dirty stages commit atomically in one `registerNamedContexts` transaction (full rollback on any stage exception).
+
 ### Field-Level Cutoff with `getArrayFilter` & Multiplicity Normalization
 
 ```skip
