@@ -94,6 +94,21 @@ void SKIP_contexts_init(Contexts obj) {
   sk_global_unlock();
 }
 
+uint32_t SKIP_contexts_ensure_init(Contexts obj, uint32_t sync) {
+  sk_global_lock();
+  Contexts existing = SKIP_contexts_get_unsafe();
+  uint32_t initialized = 0;
+  if (existing == NULL) {
+    Contexts contexts = SKIP_intern_shared(obj);
+    sk_commit(contexts, sync);
+    initialized = 1;
+  } else {
+    sk_free_root(existing);
+  }
+  sk_global_unlock();
+  return initialized;
+}
+
 void SKIP_contexts_replace_unsafe(Contexts new_contexts, uint32_t sync) {
   Contexts contexts = SKIP_contexts_get_unsafe();
   sk_commit(SKIP_intern_shared(new_contexts), sync);

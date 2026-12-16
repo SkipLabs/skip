@@ -1,0 +1,383 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+/*****************************************************************************/
+/* Read-only tracked context and pure value-only mappers.
+ *
+ * A PureMapper receives a mutable ReadContext instead of mutable Context,
+ * statically forbidding topology mutations (mkdir, map, removeDir, setGlobal)
+ * while allowing all tracked reactive reads. EagerDir uses Mapper.isPure()
+ * to skip subDirs / sharedSubDirsRefCount / reuseDir bookkeeping on the hot
+ * path and to tear down directories in O(1) without scanning rows for subdirs.
+ */
+/*****************************************************************************/
+
+module SKStore;
+
+// Module-private token allowing SKStore primitives inside module SKStore to
+// delegate tracked reads from a ReadContext without exposing mutable Context.
+private value class ReadContextToken()
+
+mutable class ReadContext private (private ctx: mutable Context) {
+  static fun create(ctx: mutable Context): mutable this {
+    mutable static(ctx)
+  }
+
+  mutable fun internalContext(_token: ReadContextToken): mutable Context {
+    this.ctx
+  }
+
+  mutable fun getArray<K: Key, V: File>(
+    handle: Handle<K, V>,
+    key: K,
+  ): Array<V> {
+    handle.getArray(this.ctx, key)
+  }
+
+  mutable fun getIter<K: Key, V: File>(
+    handle: Handle<K, V>,
+    key: K,
+  ): mutable Iterator<V> {
+    handle.getIter(this.ctx, key)
+  }
+
+  mutable fun get<K: Key, V: File>(handle: Handle<K, V>, key: K): V {
+    handle.get(this.ctx, key)
+  }
+
+  mutable fun maybeGet<K: Key, V: File>(handle: Handle<K, V>, key: K): ?V {
+    handle.maybeGet(this.ctx, key)
+  }
+
+  mutable fun getArrayFilter<K: Key, V: File, R: File>(
+    handle: EHandle<K, V>,
+    key: K,
+    project: V ~> R,
+  ): Array<R> {
+    handle.getArrayFilter(this.ctx, key, project)
+  }
+
+  mutable fun containsKey<K: Key, V: File>(
+    handle: EHandle<K, V>,
+    key: K,
+  ): Bool {
+    handle.containsKey(this.ctx, key)
+  }
+
+  mutable fun size<K: Key, V: File>(handle: EHandle<K, V>): Int {
+    handle.size(this.ctx)
+  }
+
+  mutable fun isEmpty<K: Key, V: File>(handle: EHandle<K, V>): Bool {
+    handle.isEmpty(this.ctx)
+  }
+
+  // Tracked reads on incremental primitives (SetDir, PrefixScanDir, SeqDir,
+  // MonoidSeqDir, SpatialDir).
+
+  mutable fun contains<K: Key>(set: SetDir<K>, key: K): Bool {
+    set.contains(this.ctx, key)
+  }
+
+  mutable fun setSize<K: Key>(set: SetDir<K>): Int {
+    set.size(this.ctx)
+  }
+
+  mutable fun setIsEmpty<K: Key>(set: SetDir<K>): Bool {
+    set.isEmpty(this.ctx)
+  }
+
+  mutable fun prefixTotal<K: Key, V: File, M: Equality>(
+    scan: PrefixScanDir<K, V, M>,
+  ): M {
+    scan.total(this.ctx)
+  }
+
+  mutable fun prefixBefore<K: Key, V: File, M: Equality>(
+    scan: PrefixScanDir<K, V, M>,
+    key: K,
+  ): M {
+    scan.prefixBefore(this.ctx, key)
+  }
+
+  mutable fun prefixThrough<K: Key, V: File, M: Equality>(
+    scan: PrefixScanDir<K, V, M>,
+    key: K,
+  ): M {
+    scan.prefixThrough(this.ctx, key)
+  }
+
+  mutable fun prefixRange<K: Key, V: File, M: Equality>(
+    scan: PrefixScanDir<K, V, M>,
+    lo: K,
+    hi: K,
+  ): M {
+    scan.rangeAggregate(this.ctx, lo, hi)
+  }
+
+  mutable fun prefixLowerBound<K: Key, V: File, M: Equality>(
+    scan: PrefixScanDir<K, V, M>,
+    pred: M ~> Bool,
+  ): ?(K, M) {
+    scan.lowerBound(this.ctx, pred)
+  }
+
+  mutable fun seqGetById<V: File>(seq: SeqDir<V>, id: IID): ?V {
+    seq.getById(this.ctx, id)
+  }
+
+  mutable fun seqRankOf<V: File>(seq: SeqDir<V>, id: IID): ?Int {
+    seq.rankOf(this.ctx, id)
+  }
+
+  mutable fun seqGetAt<V: File>(seq: SeqDir<V>, index: Int): ?(IID, V) {
+    seq.getAt(this.ctx, index)
+  }
+
+  mutable fun seqSlice<V: File>(
+    seq: SeqDir<V>,
+    start: Int,
+    end: Int,
+  ): Array<(IID, V)> {
+    seq.slice(this.ctx, start, end)
+  }
+
+  mutable fun seqSize<V: File>(seq: SeqDir<V>): Int {
+    seq.size(this.ctx)
+  }
+
+  mutable fun seqIsEmpty<V: File>(seq: SeqDir<V>): Bool {
+    seq.isEmpty(this.ctx)
+  }
+
+  mutable fun monoidSeqGetById<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    id: IID,
+  ): ?V {
+    seq.getById(this.ctx, id)
+  }
+
+  mutable fun monoidSeqRankOf<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    id: IID,
+  ): ?Int {
+    seq.rankOf(this.ctx, id)
+  }
+
+  mutable fun monoidSeqGetAt<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    index: Int,
+  ): ?(IID, V) {
+    seq.getAt(this.ctx, index)
+  }
+
+  mutable fun monoidSeqSlice<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    start: Int,
+    end: Int,
+  ): Array<(IID, V)> {
+    seq.slice(this.ctx, start, end)
+  }
+
+  mutable fun monoidSeqSize<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+  ): Int {
+    seq.size(this.ctx)
+  }
+
+  mutable fun monoidSeqIsEmpty<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+  ): Bool {
+    seq.isEmpty(this.ctx)
+  }
+
+  mutable fun monoidSeqTotal<V: File, M: Equality>(seq: MonoidSeqDir<V, M>): M {
+    seq.total(this.ctx)
+  }
+
+  mutable fun monoidSeqPrefixBeforeIndex<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    index: Int,
+  ): M {
+    seq.prefixBeforeIndex(this.ctx, index)
+  }
+
+  mutable fun monoidSeqPrefixBeforeId<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    id: IID,
+  ): ?M {
+    seq.prefixBeforeId(this.ctx, id)
+  }
+
+  mutable fun monoidSeqRangeAggregate<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    lo: Int,
+    hi: Int,
+  ): M {
+    seq.rangeAggregateIndex(this.ctx, lo, hi)
+  }
+
+  mutable fun monoidSeqLowerBound<V: File, M: Equality>(
+    seq: MonoidSeqDir<V, M>,
+    pred: M ~> Bool,
+  ): ?(Int, IID, V, M) {
+    seq.lowerBound(this.ctx, pred)
+  }
+
+  mutable fun atPoint<K: Key, V: File>(
+    spatial: SpatialDir<K, V>,
+    px: Float,
+    py: Float,
+  ): Array<(K, Rect, V)> {
+    spatial.atPoint(this.ctx, px, py)
+  }
+
+  mutable fun inRect<K: Key, V: File>(
+    spatial: SpatialDir<K, V>,
+    query: Rect,
+  ): Array<(K, Rect, V)> {
+    spatial.inRect(this.ctx, query)
+  }
+}
+
+type PureMapFun<K, V, K2, V2> = (
+  mutable ReadContext,
+  mutable TWriter<K2, V2>,
+  K,
+  mutable NonEmptyIterator<V>,
+) ~> void;
+
+open base class PureMapper<K: Key, V: File, K2: Key, V2: File> uses Equality {
+  fun map(
+    r: mutable ReadContext,
+    w: mutable TWriter<K2, V2>,
+    k: K,
+    vs: mutable NonEmptyIterator<V>,
+  ): void;
+
+  overridable fun collectsRows(): Bool {
+    true
+  }
+}
+
+class LambdaPureMapper<K: Key, V: File, K2: Key, V2: File>(
+  lambda: PureMapFun<K, V, K2, V2>,
+  collect: Bool = true,
+) extends PureMapper<K, V, K2, V2> {
+  fun collectsRows(): Bool {
+    this.collect
+  }
+
+  fun map(
+    r: mutable ReadContext,
+    w: mutable TWriter<K2, V2>,
+    k: K,
+    vs: mutable NonEmptyIterator<V>,
+  ): void {
+    this.lambda(r, w, k, vs)
+  }
+
+  fun ==(other: PureMapper<K, V, K2, V2>): Bool {
+    other match {
+    | o @ LambdaPureMapper<K, V, K2, V2> _ ->
+      this.collect == o.collect && native_eq(this.lambda, o.lambda) == 0
+    | _ -> false
+    }
+  }
+}
+
+private class PureLambdaMapper<K: Key, V: File, K2: Key, V2: File>(
+  lambda: PureMapFun<K, V, K2, V2>,
+  inputKeyType: Key ~> K,
+  inputType: File ~> V,
+  collect: Bool = true,
+) extends Mapper<Key, File> {
+  fun collectsRows(): Bool {
+    this.collect
+  }
+
+  fun isPure(): Bool {
+    true
+  }
+
+  fun map(
+    context: mutable Context,
+    writer: mutable Writer,
+    key: Key,
+    values: mutable Iterator<File>,
+  ): void {
+    FileIterator::create(values) match {
+    | EmptyFileIterator _ -> void
+    | iter @ NonEmptyIterator _ ->
+      twriter = TWriter<K2, V2>::mcreate(writer.writes);
+      this.lambda(
+        ReadContext::create(context),
+        twriter,
+        this.inputKeyType(key),
+        iter.nonEmptyMap(this.inputType),
+      );
+      writer.!writes = twriter.writes
+    }
+  }
+
+  fun ==(other: Mapper<Key, File>): Bool {
+    other match {
+    | o @ PureLambdaMapper<K, V, K2, V2> _ ->
+      this.collect == o.collect &&
+        native_eq(this.lambda, o.lambda) == 0 &&
+        native_eq(this.inputKeyType, o.inputKeyType) == 0 &&
+        native_eq(this.inputType, o.inputType) == 0
+    | _ -> false
+    }
+  }
+}
+
+private class PureMapperAdapter<K: Key, V: File, K2: Key, V2: File>(
+  mapper: PureMapper<K, V, K2, V2>,
+  inputKeyType: Key ~> K,
+  inputType: File ~> V,
+) extends Mapper<Key, File> {
+  fun collectsRows(): Bool {
+    this.mapper.collectsRows()
+  }
+
+  fun isPure(): Bool {
+    true
+  }
+
+  fun map(
+    context: mutable Context,
+    writer: mutable Writer,
+    key: Key,
+    values: mutable Iterator<File>,
+  ): void {
+    FileIterator::create(values) match {
+    | EmptyFileIterator _ -> void
+    | iter @ NonEmptyIterator _ ->
+      twriter = TWriter<K2, V2>::mcreate(writer.writes);
+      this.mapper.map(
+        ReadContext::create(context),
+        twriter,
+        this.inputKeyType(key),
+        iter.nonEmptyMap(this.inputType),
+      );
+      writer.!writes = twriter.writes
+    }
+  }
+
+  fun ==(other: Mapper<Key, File>): Bool {
+    other match {
+    | o @ PureMapperAdapter<K, V, K2, V2> _ ->
+      this.mapper == o.mapper &&
+        native_eq(this.inputKeyType, o.inputKeyType) == 0 &&
+        native_eq(this.inputType, o.inputType) == 0
+    | _ -> false
+    }
+  }
+}
+
+module end;

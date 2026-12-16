@@ -2447,6 +2447,13 @@ uint32_t SKIP_is_nofile_mode(void) {
   return (uint32_t)sk_is_nofile_mode();
 }
 
+char* SKIP_persistent_heap_path(void) {
+  if (ginfo == NULL || ginfo->fileName == NULL) {
+    return sk_string_create("", 0);
+  }
+  return sk_string_create(ginfo->fileName, (uint32_t)strlen(ginfo->fileName));
+}
+
 /*****************************************************************************/
 /* Memory initialization. */
 /*****************************************************************************/

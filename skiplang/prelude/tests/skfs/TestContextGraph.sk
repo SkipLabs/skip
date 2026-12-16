@@ -1,0 +1,1384 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+private class CgTestError(msg: String) extends Exception {
+  fun getMessage(): String {
+    this.msg
+  }
+}
+
+private class CgFanOutHandles(
+  src: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  evens: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  odds: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  par: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+)
+
+private class CgFanOutBuilder(
+  includeOdds: Bool,
+  scale: Int,
+) extends SKStore.GraphBuilder<CgFanOutHandles> {
+  fun build(g: mutable SKStore.GraphContext): CgFanOutHandles {
+    src = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("src"),
+      Array[
+        (SKStore.IID(1), SKStore.IntFile(2)),
+        (SKStore.IID(2), SKStore.IntFile(3)),
+        (SKStore.IID(3), SKStore.IntFile(4)),
+      ],
+    );
+    (evens, odds) = if (this.includeOdds) {
+      g.mapToDirs(src, out -> {
+        ev = out.add(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          g.dir("evens"),
+        );
+        od = out.add(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          g.dir("odds"),
+        );
+        s = this.scale;
+        out.map((_r, w, k, vs) ~> {
+          v = vs.first.value;
+          if (v % 2 == 0) {
+            w.set(ev, k, SKStore.IntFile(v * s))
+          } else {
+            w.set(od, k, SKStore.IntFile(v * s))
+          }
+        });
+        (ev.handle, od.handle)
+      })
+    } else {
+      ev = g.map(
+        src,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        g.dir("evens"),
+        (_r, w, k, vs) ~> {
+          v = vs.first.value;
+          if (v % 2 == 0) w.set(k, SKStore.IntFile(v * this.scale))
+        },
+      );
+      (
+        ev,
+        SKStore.EHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          g.dir("odds"),
+        ),
+      )
+    };
+    par = g.parallelMap(
+      src,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      g.dir("par"),
+      (_, w, k, vs) ~> w.set(k, SKStore.IntFile(vs[0].value + 100)),
+    ){workers => 2};
+    CgFanOutHandles(src, evens, odds, par)
+  }
+}
+
+@test
+fun testGraphContextTypedMapToDirsParallelMapAndMounts(): void {
+  store = SKStore.Store::open{builder => CgFanOutBuilder(true, 10)};
+  T.expectEq(
+    store.read((ctx, h) -> h.evens.unsafeGet(ctx, SKStore.IID(1)).value),
+    20,
+  );
+  T.expectEq(
+    store.read((ctx, h) -> h.odds.unsafeGet(ctx, SKStore.IID(2)).value),
+    30,
+  );
+  T.expectEq(
+    store.read((ctx, h) -> h.par.unsafeGet(ctx, SKStore.IID(3)).value),
+    104,
+  );
+
+  // Editing an odd value must NOT invalidate `evens` (independent cutoff).
+  evensTickBefore = store.getTick();
+  store.transaction((tx, h) ~>
+    tx.set(h.src, SKStore.IID(2), SKStore.IntFile(9))
+  );
+  T.expectEq(
+    store.read((ctx, h) -> h.odds.unsafeGet(ctx, SKStore.IID(2)).value),
+    90,
+  );
+  T.expectEq(
+    store.read((ctx, h) ->
+      ctx
+        .unsafeGetEagerDir(h.evens.dirName)
+        .unsafeGetAllDataIterAfter(evensTickBefore, SKStore.IID(1))
+        .collect(Array)
+        .size()
+    ),
+    0,
+  );
+
+  // Reconciling with `includeOdds => false` tears down `odds` co-dir cleanly.
+  _ = store.reconcile(CgFanOutBuilder(false, 10));
+  T.expectTrue(
+    store.read((ctx, h) -> ctx.unsafeMaybeGetDir(h.odds.dirName).isNone()),
+  );
+  T.expectEq(
+    store.read((ctx, h) -> h.evens.unsafeGet(ctx, SKStore.IID(3)).value),
+    40,
+  );
+
+  // Also verify g.mountFeed and g.mountLazy lifecycle & unmount on reconcile.
+  prod = SKStore.Context::mcreate{};
+  pIn = prod.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/cg_p_in/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(7))],
+  );
+  pFeed = SKStore.FeedHandle::create(
+    prod,
+    SKStore.DirName::create("/cg_p_feed/"),
+    pIn,
+    8,
+  );
+  pLazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    prod,
+    SKStore.DirName::create("/cg_p_lazy/"),
+    (ctx, _self, k) ~> Array[SKStore.IntFile(pIn.get(ctx, k).value * 3)],
+  );
+  prod.update();
+  _ = pLazy.get(prod, SKStore.IID(1));
+  prodSnap = prod.clone();
+
+  cons = SKStore.Context::mcreate{};
+  mFeedName = SKStore.DirName::create("/cg_c_mfeed/");
+  mLazyName = SKStore.DirName::create("/cg_c_mlazy/");
+  _ = SKStore.GraphScope::reconcileTransient(
+    cons,
+    SKStore.DirName::create("/cg_c_scope/"),
+    g ~> {
+      mf = g.mountFeed(mFeedName, prodSnap, pFeed);
+      ml = g.mountLazy(
+        mLazyName,
+        prodSnap,
+        pLazy.dirName,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+      );
+      _ = g.map(
+        mf,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/cg_c_sum/"),
+        (r, w, k, vs) ~> {
+          lv = r.get(ml, k).value;
+          w.set(k, SKStore.IntFile(vs.first.value + lv))
+        },
+      )
+    },
+  );
+  sumHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/cg_c_sum/"),
+  );
+  T.expectEq(sumHdl.unsafeGet(cons, SKStore.IID(1)).value, 28);
+
+  // Omitting mounts during reconcile unmounts them cleanly.
+  _ = SKStore.GraphScope::reconcileTransient(
+    cons,
+    SKStore.DirName::create("/cg_c_scope/"),
+    _g ~> void,
+  );
+  T.expectTrue(cons.maybeGetMount(mFeedName).isNone());
+  T.expectTrue(cons.maybeGetLazyMount(mLazyName).isNone());
+  T.expectTrue(cons.unsafeMaybeGetDir(mFeedName).isNone());
+  T.expectTrue(cons.unsafeMaybeGetDir(mLazyName).isNone())
+}
+
+@test
+fun testContextGraphDiamondParallelWavesAndNestedParallelMap(): void {
+  // Realistic `skc`-shaped diamond DAG:
+  //   extern -> (declbuild_c  ||  parse -> backend) -> link
+  // Both `declbuild_c` and `backend` internally run `g.parallelMap` (testing
+  // nested parallelism on the global thread pool).
+  extInDir = SKStore.DirName::create("/ext/in/");
+  extFeedDir = SKStore.DirName::create("/ext/feed/");
+  cInDir = SKStore.DirName::create("/c/in/");
+  cObjDir = SKStore.DirName::create("/c/obj/");
+  cFeedDir = SKStore.DirName::create("/c/feed/");
+  pInDir = SKStore.DirName::create("/p/in/");
+  pAstDir = SKStore.DirName::create("/p/ast/");
+  pFeedDir = SKStore.DirName::create("/p/feed/");
+  bObjDir = SKStore.DirName::create("/b/obj/");
+  bFeedDir = SKStore.DirName::create("/b/feed/");
+  linkOutDir = SKStore.DirName::create("/link/out/");
+
+  mExtInC = SKStore.DirName::create("/c/m_ext/");
+  mExtInP = SKStore.DirName::create("/p/m_ext/");
+  mParseInB = SKStore.DirName::create("/b/m_parse/");
+  mCInLink = SKStore.DirName::create("/link/m_c/");
+  mBInLink = SKStore.DirName::create("/link/m_b/");
+
+  graph = SKStore.ContextGraph::create{};
+
+  graph.addStageFun{
+    id => "extern",
+    build => (g, _ups) ~> {
+      extIn = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        extInDir,
+        Array[(SKStore.IID(0), SKStore.IntFile(1))],
+      );
+      _ = g.feed(extIn, Some(extFeedDir))
+    },
+  };
+
+  graph.addStageFun{
+    id => "declbuild_c",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "extern",
+        sourceFeed => extFeedDir,
+        mountName => mExtInC,
+      },
+    ],
+    build => (g, ups) ~> {
+      extMount = g.mountFeed(
+        mExtInC,
+        ups["extern"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          extFeedDir,
+        ),
+      );
+      cIn = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        cInDir,
+        Array::fillBy(12, i -> (SKStore.IID(i), SKStore.IntFile(i + 1))),
+      );
+      cObj = g.parallelMap(
+        cIn,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        cObjDir,
+        (reader, w, k, vs) ~> {
+          base = reader.getArray(extMount, SKStore.IID(0))[0].value;
+          w.set(k, SKStore.IntFile(vs[0].value * 10 + base))
+        },
+      ){workers => 3};
+      _ = g.feed(cObj, Some(cFeedDir))
+    },
+  };
+
+  graph.addStageFun{
+    id => "parse",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "extern",
+        sourceFeed => extFeedDir,
+        mountName => mExtInP,
+      },
+    ],
+    build => (g, ups) ~> {
+      extMount = g.mountFeed(
+        mExtInP,
+        ups["extern"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          extFeedDir,
+        ),
+      );
+      pIn = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        pInDir,
+        Array::fillBy(12, i -> (SKStore.IID(i), SKStore.IntFile(i + 100))),
+      );
+      ast = g.map(
+        pIn,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        pAstDir,
+        (r, w, k, vs) ~> {
+          base = r.get(extMount, SKStore.IID(0)).value;
+          w.set(k, SKStore.IntFile(vs.first.value + base))
+        },
+      );
+      _ = g.feed(ast, Some(pFeedDir))
+    },
+  };
+
+  graph.addStageFun{
+    id => "backend",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "parse",
+        sourceFeed => pFeedDir,
+        mountName => mParseInB,
+      },
+    ],
+    build => (g, ups) ~> {
+      pMount = g.mountFeed(
+        mParseInB,
+        ups["parse"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          pFeedDir,
+        ),
+      );
+      bObj = g.parallelMap(
+        pMount,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        bObjDir,
+        (_, w, k, vs) ~> w.set(k, SKStore.IntFile(vs[0].value * 2)),
+      ){workers => 3};
+      _ = g.feed(bObj, Some(bFeedDir))
+    },
+  };
+
+  graph.addStageFun{
+    id => "link",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "declbuild_c",
+        sourceFeed => cFeedDir,
+        mountName => mCInLink,
+      },
+      SKStore.StageFeedMount{
+        upstreamStage => "backend",
+        sourceFeed => bFeedDir,
+        mountName => mBInLink,
+      },
+    ],
+    build => (g, ups) ~> {
+      cMount = g.mountFeed(
+        mCInLink,
+        ups["declbuild_c"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          cFeedDir,
+        ),
+      );
+      bMount = g.mountFeed(
+        mBInLink,
+        ups["backend"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          bFeedDir,
+        ),
+      );
+      _ = g.map(
+        cMount,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        linkOutDir,
+        (r, w, k, vs) ~> {
+          bv = r.get(bMount, k).value;
+          w.set(k, SKStore.IntFile(vs.first.value + bv))
+        },
+      )
+    },
+  };
+
+  // Initial full run: all 5 stages execute; `declbuild_c` and `parse` share a
+  // parallel wave, and nested `parallelMap` runs safely on the global pool.
+  r1 = graph.run{workers => 4};
+  for (id in Array["extern", "declbuild_c", "parse", "backend", "link"]) {
+    T.expectTrue(r1.stage(id).executed)
+  };
+  linkHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    linkOutDir,
+  );
+  // i = 0: c = 1*10 + 1 = 11; b = (100 + 1)*2 = 202; link = 213
+  T.expectEq(
+    graph.read("link", ctx -> linkHdl.unsafeGet(ctx, SKStore.IID(0)).value),
+    213,
+  );
+  // i = 5: c = 6*10 + 1 = 61; b = (105 + 1)*2 = 212; link = 273
+  T.expectEq(
+    graph.read("link", ctx -> linkHdl.unsafeGet(ctx, SKStore.IID(5)).value),
+    273,
+  );
+
+  // No-op run => O(1) cut-off across ALL 5 stages, zero tick bumps!
+  r2 = graph.run{workers => 4};
+  for (id in Array["extern", "declbuild_c", "parse", "backend", "link"]) {
+    T.expectFalse(r2.stage(id).executed);
+    T.expectEq(r2.stage(id).tick, r1.stage(id).tick)
+  };
+
+  // Edit ONLY a C input: `extern`, `parse`, and `backend` skip in O(1); only
+  // `declbuild_c` and `link` execute!
+  cInHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, cInDir);
+  r3 = graph.run{
+    inputs => Map[
+      "declbuild_c" => tx ~>
+        tx.set(cInHdl, SKStore.IID(0), SKStore.IntFile(50)),
+    ],
+    workers => 4,
+  };
+  T.expectFalse(r3.stage("extern").executed);
+  T.expectFalse(r3.stage("parse").executed);
+  T.expectFalse(r3.stage("backend").executed);
+  T.expectTrue(r3.stage("declbuild_c").executed);
+  T.expectTrue(r3.stage("link").executed);
+  // i = 0: c = 50*10 + 1 = 501; b = 202; link = 703
+  T.expectEq(
+    graph.read("link", ctx -> linkHdl.unsafeGet(ctx, SKStore.IID(0)).value),
+    703,
+  )
+}
+
+@test
+fun testContextGraphLazyMountCrossStage(): void {
+  srcInDir = SKStore.DirName::create("/cg_lm/in/");
+  srcLazyDir = SKStore.DirName::create("/cg_lm/lazy/");
+  dstMountDir = SKStore.DirName::create("/cg_lm/mount/");
+  dstKeysDir = SKStore.DirName::create("/cg_lm/keys/");
+  dstOutDir = SKStore.DirName::create("/cg_lm/out/");
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "producer",
+    build => (g, _ups) ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        srcInDir,
+        Array[
+          (SKStore.IID(1), SKStore.IntFile(10)),
+          (SKStore.IID(2), SKStore.IntFile(20)),
+        ],
+      );
+      lz = g.lazy(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        srcLazyDir,
+        (r, _self, k) ~> Array[SKStore.IntFile(r.get(inp, k).value * 4)],
+      );
+      // Warm key 1 in the producer so downstream gets a zero-copy base hit.
+      _ = g.map(
+        inp,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/cg_lm/warm/"),
+        (r, w, k, _vs) ~> w.set(k, r.get(lz, k)),
+      )
+    },
+  };
+  graph.addStageFun{
+    id => "consumer",
+    deps => Array[
+      SKStore.StageLazyMount{
+        upstreamStage => "producer",
+        sourceDir => srcLazyDir,
+        mountName => dstMountDir,
+      },
+    ],
+    build => (g, ups) ~> {
+      lm = g.mountLazy(
+        dstMountDir,
+        ups["producer"],
+        srcLazyDir,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+      );
+      keys = g.input(
+        SKStore.IID::keyType,
+        SKStore.VoidFile::type,
+        dstKeysDir,
+        Array[(SKStore.IID(1), SKStore.VoidFile())],
+      );
+      _ = g.map(
+        keys,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        dstOutDir,
+        (r, w, k, _vs) ~> w.set(k, SKStore.IntFile(r.get(lm, k).value + 1)),
+      )
+    },
+  };
+
+  _ = graph.run{};
+  outHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    dstOutDir,
+  );
+  T.expectEq(
+    graph.read("consumer", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+    41,
+  );
+
+  // Mutating producer key 1 invalidates the lazy mount in consumer.
+  inHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    srcInDir,
+  );
+  r2 = graph.run{
+    inputs => Map[
+      "producer" => tx ~> tx.set(inHdl, SKStore.IID(1), SKStore.IntFile(25)),
+    ],
+  };
+  T.expectTrue(r2.stage("producer").executed);
+  T.expectTrue(r2.stage("consumer").executed);
+  T.expectEq(
+    graph.read("consumer", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+    101,
+  )
+}
+
+@test
+fun testContextGraphMultiTargetCloneAndAntiDivergenceRebase(): void {
+  // Multi-target `skc` layout:
+  //   parse/common (~98% shared) + parse/target/{host,wasm32} (~2% target-only)
+  //   -> frontend/host
+  //   -> frontend/wasm32 (ClonePolicy from frontend/host, rebaseAfterCommonEdits=2)
+  commonInDir = SKStore.DirName::create("/mt/common/in/");
+  commonFeedDir = SKStore.DirName::create("/mt/common/feed/");
+  hostInDir = SKStore.DirName::create("/mt/host/in/");
+  hostFeedDir = SKStore.DirName::create("/mt/host/feed/");
+  wasmInDir = SKStore.DirName::create("/mt/wasm/in/");
+  wasmFeedDir = SKStore.DirName::create("/mt/wasm/feed/");
+
+  mCommon = SKStore.DirName::create("/fe/m_common/");
+  mTarget = SKStore.DirName::create("/fe/m_target/");
+  feCommonTyped = SKStore.DirName::create("/fe/common_typed/");
+  feTargetTyped = SKStore.DirName::create("/fe/target_typed/");
+
+  graph = SKStore.ContextGraph::create{};
+
+  graph.addStageFun{
+    id => "parse/common",
+    build => (g, _ups) ~> {
+      d = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        commonInDir,
+        Array[
+          (SKStore.IID(1), SKStore.IntFile(10)),
+          (SKStore.IID(2), SKStore.IntFile(20)),
+        ],
+      );
+      _ = g.feed(d, Some(commonFeedDir))
+    },
+  };
+  graph.addStageFun{
+    id => "parse/target/host",
+    build => (g, _ups) ~> {
+      d = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        hostInDir,
+        Array[(SKStore.IID(0), SKStore.IntFile(64))],
+      );
+      _ = g.feed(d, Some(hostFeedDir))
+    },
+  };
+  graph.addStageFun{
+    id => "parse/target/wasm32",
+    build => (g, _ups) ~> {
+      d = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        wasmInDir,
+        Array[(SKStore.IID(0), SKStore.IntFile(32))],
+      );
+      _ = g.feed(d, Some(wasmFeedDir))
+    },
+  };
+
+  graph.addStageFun{
+    id => "frontend/host",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "parse/common",
+        sourceFeed => commonFeedDir,
+        mountName => mCommon,
+      },
+      SKStore.StageFeedMount{
+        upstreamStage => "parse/target/host",
+        sourceFeed => hostFeedDir,
+        mountName => mTarget,
+      },
+    ],
+    build => (g, ups) ~> {
+      mc = g.mountFeed(
+        mCommon,
+        ups["parse/common"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          commonFeedDir,
+        ),
+      );
+      mt = g.mountFeed(
+        mTarget,
+        ups["parse/target/host"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          hostFeedDir,
+        ),
+      );
+      _ = g.map(
+        mc,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        feCommonTyped,
+        (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+      );
+      _ = g.map(
+        mt,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        feTargetTyped,
+        (r, w, k, vs) ~> {
+          c1 = r.get(mc, SKStore.IID(1)).value;
+          w.set(k, SKStore.IntFile(vs.first.value + c1))
+        },
+      )
+    },
+  };
+
+  graph.addClonedStage{
+    id => "frontend/wasm32",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "parse/common",
+        sourceFeed => commonFeedDir,
+        mountName => mCommon,
+        trackRebase => true,
+      },
+      SKStore.StageFeedMount{
+        upstreamStage => "parse/target/wasm32",
+        sourceFeed => wasmFeedDir,
+        mountName => mTarget,
+      },
+    ],
+    clonePolicy => SKStore.ClonePolicy{
+      sourceStage => "frontend/host",
+      rebaseAfterCommonEdits => 2,
+    },
+  };
+
+  // 1. Requesting ONLY `frontend/wasm32` automatically runs `frontend/host`
+  //    first, clones it in O(1), and rebinds `mTarget` to `wasm32`!
+  r1 = graph.run{targets => Some(Array["frontend/wasm32"])};
+  T.expectTrue(r1.stage("frontend/host").executed);
+  T.expectTrue(r1.stage("frontend/wasm32").cloned);
+  T.expectFalse(r1.stage("frontend/wasm32").rebased);
+
+  commonOut = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    feCommonTyped,
+  );
+  targetOut = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    feTargetTyped,
+  );
+  // Host target output = 64 + 10 = 74; Wasm32 target output = 32 + 10 = 42.
+  T.expectEq(
+    graph.read("frontend/host", ctx ->
+      targetOut.unsafeGet(ctx, SKStore.IID(0)).value
+    ),
+    74,
+  );
+  T.expectEq(
+    graph.read("frontend/wasm32", ctx ->
+      targetOut.unsafeGet(ctx, SKStore.IID(0)).value
+    ),
+    42,
+  );
+  // Common typed dir was shared directly from clone without recreating!
+  hostCreated = graph.read("frontend/host", ctx ->
+    ctx.unsafeGetEagerDir(feCommonTyped).created
+  );
+  wasmCreated = graph.read("frontend/wasm32", ctx ->
+    ctx.unsafeGetEagerDir(feCommonTyped).created
+  );
+  T.expectEq(hostCreated, wasmCreated);
+
+  // 2. Two shared edits accumulate `commonEdits` to 2 (running both targets in
+  //    parallel without rebasing yet).
+  commonInHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    commonInDir,
+  );
+  r2 = graph.run{
+    inputs => Map[
+      "parse/common" => tx ~>
+        tx.set(commonInHdl, SKStore.IID(1), SKStore.IntFile(11)),
+    ],
+  };
+  T.expectFalse(r2.stage("frontend/wasm32").rebased);
+  r3 = graph.run{
+    inputs => Map[
+      "parse/common" => tx ~>
+        tx.set(commonInHdl, SKStore.IID(1), SKStore.IntFile(12)),
+    ],
+  };
+  T.expectFalse(r3.stage("frontend/wasm32").rebased);
+
+  // 3. Threshold (2) reached => next run automatically performs anti-divergence
+  //    rebase from `frontend/host` and restores exact target outputs!
+  r4 = graph.run{
+    inputs => Map[
+      "parse/common" => tx ~>
+        tx.set(commonInHdl, SKStore.IID(1), SKStore.IntFile(15)),
+    ],
+  };
+  T.expectTrue(r4.stage("frontend/wasm32").rebased);
+  T.expectEq(
+    graph.read("frontend/host", ctx ->
+      targetOut.unsafeGet(ctx, SKStore.IID(0)).value
+    ),
+    79,
+  );
+  T.expectEq(
+    graph.read("frontend/wasm32", ctx ->
+      targetOut.unsafeGet(ctx, SKStore.IID(0)).value
+    ),
+    47,
+  );
+  T.expectEq(
+    graph.read("frontend/wasm32", ctx ->
+      commonOut.unsafeGet(ctx, SKStore.IID(1)).value
+    ),
+    30,
+  );
+
+  // 4. Explicit `forceRebase` triggers a rebase on demand.
+  graph.forceRebase("frontend/wasm32");
+  r5 = graph.run{targets => Some(Array["frontend/wasm32"])};
+  T.expectTrue(r5.stage("frontend/wasm32").rebased);
+  T.expectEq(
+    graph.read("frontend/wasm32", ctx ->
+      targetOut.unsafeGet(ctx, SKStore.IID(0)).value
+    ),
+    47,
+  )
+}
+
+@test
+fun testContextGraphAtomicRollbackPartialTargetsAndCycleRejection(): void {
+  aInDir = SKStore.DirName::create("/rb/a/in/");
+  aFeedDir = SKStore.DirName::create("/rb/a/feed/");
+  bMountDir = SKStore.DirName::create("/rb/b/m_a/");
+  bOutDir = SKStore.DirName::create("/rb/b/out/");
+  cInDir = SKStore.DirName::create("/rb/c/in/");
+
+  graph = SKStore.ContextGraph::create{};
+  graph.addStageFun{
+    id => "a",
+    build => (g, _ups) ~> {
+      inp = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        aInDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(10))],
+      );
+      _ = g.feed(inp, Some(aFeedDir))
+    },
+  };
+  graph.addStageFun{
+    id => "b",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "a",
+        sourceFeed => aFeedDir,
+        mountName => bMountDir,
+      },
+    ],
+    build => (g, ups) ~> {
+      ma = g.mountFeed(
+        bMountDir,
+        ups["a"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          aFeedDir,
+        ),
+      );
+      _ = g.map(
+        ma,
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        bOutDir,
+        (_r, w, k, vs) ~> {
+          v = vs.first.value;
+          if (v < 0) throw CgTestError("negative rejected");
+          w.set(k, SKStore.IntFile(v * 2))
+        },
+      )
+    },
+  };
+  graph.addStageFun{
+    id => "c_unrelated",
+    build => (g, _ups) ~> {
+      _ = g.input(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        cInDir,
+        Array[(SKStore.IID(1), SKStore.IntFile(99))],
+      )
+    },
+  };
+
+  // Partial target run executes ONLY `a` and `b`, never `c_unrelated`.
+  r1 = graph.run{targets => Some(Array["b"])};
+  T.expectTrue(r1.maybeStage("a").isSome());
+  T.expectTrue(r1.maybeStage("b").isSome());
+  T.expectTrue(r1.maybeStage("c_unrelated").isNone());
+
+  // Wave-2 failure in `b` rolls back wave-1 mutation in `a` atomically!
+  aInHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, aInDir);
+  bOutHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    bOutDir,
+  );
+  threw = false;
+  try {
+    _ = graph.run{
+      targets => Some(Array["b"]),
+      inputs => Map[
+        "a" => tx ~> tx.set(aInHdl, SKStore.IID(1), SKStore.IntFile(-5)),
+      ],
+    }
+  } catch {
+  | CgTestError(msg) ->
+    T.expectEq(msg, "negative rejected");
+    !threw = true
+  | exn -> throw exn
+  };
+  T.expectTrue(threw);
+  T.expectEq(
+    graph.read("a", ctx -> aInHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+    10,
+  );
+  T.expectEq(
+    graph.read("b", ctx -> bOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+    20,
+  );
+
+  // Cycle detection: x -> y -> x must throw cleanly.
+  cyclic = SKStore.ContextGraph::create{};
+  cyclic.addStageFun{
+    id => "x",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "y",
+        sourceFeed => SKStore.DirName::create("/cy/y/feed/"),
+        mountName => SKStore.DirName::create("/cy/x/m/"),
+      },
+    ],
+    build => (_g, _ups) ~> void,
+  };
+  cyclic.addStageFun{
+    id => "y",
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "x",
+        sourceFeed => SKStore.DirName::create("/cy/x/feed/"),
+        mountName => SKStore.DirName::create("/cy/y/m/"),
+      },
+    ],
+    build => (_g, _ups) ~> void,
+  };
+  cycleThrew = false;
+  try {
+    _ = cyclic.run{}
+  } catch {
+  | _ -> !cycleThrew = true
+  };
+  T.expectTrue(cycleThrew)
+}
+
+private class CgPersistScaleStage(
+  factor: Int,
+  mountDir: SKStore.DirName,
+  srcFeedDir: SKStore.DirName,
+  outDir: SKStore.DirName,
+) extends SKStore.StageBuilder {
+  fun build(
+    g: mutable SKStore.GraphContext,
+    ups: readonly Map<String, SKStore.Context>,
+  ): void {
+    m = g.mountFeed(
+      this.mountDir,
+      ups["src"],
+      SKStore.FeedHandle(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        this.srcFeedDir,
+      ),
+    );
+    f = this.factor;
+    _ = g.map(
+      m,
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      this.outDir,
+      (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * f)),
+    )
+  }
+}
+
+private class CgPersistSrcStage(
+  inDir: SKStore.DirName,
+  feedDir: SKStore.DirName,
+) extends SKStore.StageBuilder {
+  fun build(
+    g: mutable SKStore.GraphContext,
+    _ups: readonly Map<String, SKStore.Context>,
+  ): void {
+    d = g.input(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      this.inDir,
+      Array[(SKStore.IID(1), SKStore.IntFile(6))],
+    );
+    _ = g.feed(d, Some(this.feedDir))
+  }
+}
+
+@test
+fun testContextGraphPersistentNamedReopenHotReloadAndClose(): void {
+  prefix = "test_cg_persist:";
+  inDir = SKStore.DirName::create("/cgp/in/");
+  feedDir = SKStore.DirName::create("/cgp/feed/");
+  mountDir = SKStore.DirName::create("/cgp/m/");
+  outDir = SKStore.DirName::create("/cgp/out/");
+  outHdl = SKStore.EHandle(SKStore.IID::keyType, SKStore.IntFile::type, outDir);
+
+  SKStore.removeNamedContext(prefix + "src");
+  SKStore.removeNamedContext(prefix + "dst");
+  SKStore.removeNamedContext(prefix + "legacy");
+  SKStore.removeNamedContext(prefix + "__manifest__");
+
+  try {
+    // 1. Open & run persistent ContextGraph #1 (with an extra `legacy` stage).
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStage{id => "src", builder => CgPersistSrcStage(inDir, feedDir)};
+    g1.addStage{
+      id => "dst",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "src",
+          sourceFeed => feedDir,
+          mountName => mountDir,
+        },
+      ],
+      builder => CgPersistScaleStage(3, mountDir, feedDir, outDir),
+    };
+    g1.addStageFun{
+      id => "legacy",
+      build => (g, _ups) ~> {
+        _ = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          SKStore.DirName::create("/cgp/legacy/"),
+          Array[(SKStore.IID(1), SKStore.IntFile(99))],
+        )
+      },
+    };
+    r1 = g1.run{};
+    T.expectTrue(r1.stage("src").executed);
+    T.expectTrue(r1.stage("dst").executed);
+    T.expectTrue(r1.stage("legacy").executed);
+    T.expectTrue(SKStore.withNamedContext(prefix + "legacy", o -> o.isSome()));
+    T.expectEq(
+      g1.read("dst", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      18,
+    );
+
+    // 2. Reopen persistent ContextGraph #2 with equal builders => O(1) cut-off!
+    g2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2.addStage{id => "src", builder => CgPersistSrcStage(inDir, feedDir)};
+    g2.addStage{
+      id => "dst",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "src",
+          sourceFeed => feedDir,
+          mountName => mountDir,
+        },
+      ],
+      builder => CgPersistScaleStage(3, mountDir, feedDir, outDir),
+    };
+    g2.addStageFun{
+      id => "legacy",
+      build => (g, _ups) ~> {
+        _ = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          SKStore.DirName::create("/cgp/legacy/"),
+          Array[(SKStore.IID(1), SKStore.IntFile(99))],
+        )
+      },
+    };
+    r2 = g2.run{};
+    T.expectFalse(r2.stage("src").executed);
+    T.expectFalse(r2.stage("dst").executed);
+    T.expectFalse(r2.stage("legacy").executed);
+    T.expectEq(
+      g2.read("dst", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      18,
+    );
+
+    // 3. Reopen #3 with changed `dst` builder (factor 7) AND `legacy` stage
+    //    removed from the topology => hot-reloads `dst`, skips `src`, and
+    //    automatically drops `legacy` from Contexts.named via the manifest!
+    g3 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g3.addStage{id => "src", builder => CgPersistSrcStage(inDir, feedDir)};
+    g3.addStage{
+      id => "dst",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "src",
+          sourceFeed => feedDir,
+          mountName => mountDir,
+        },
+      ],
+      builder => CgPersistScaleStage(7, mountDir, feedDir, outDir),
+    };
+    r3 = g3.run{};
+    T.expectFalse(r3.stage("src").executed);
+    T.expectTrue(r3.stage("dst").executed);
+    T.expectTrue(SKStore.withNamedContext(prefix + "legacy", o -> o.isNone()));
+    T.expectEq(
+      g3.read("dst", ctx -> outHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      42,
+    );
+
+    // 4. close() removes all owned named slots and the manifest.
+    g3.close();
+    T.expectTrue(SKStore.withNamedContext(prefix + "src", o -> o.isNone()));
+    T.expectTrue(SKStore.withNamedContext(prefix + "dst", o -> o.isNone()));
+    T.expectTrue(
+      SKStore.withNamedContext(prefix + "__manifest__", o -> o.isNone()),
+    )
+  } catch {
+  | exn ->
+    SKStore.removeNamedContext(prefix + "src");
+    SKStore.removeNamedContext(prefix + "dst");
+    SKStore.removeNamedContext(prefix + "legacy");
+    SKStore.removeNamedContext(prefix + "__manifest__");
+    throw exn
+  }
+}
+
+@test
+fun testContextGraphPersistentSessionIdentityAndMonotonicLineage(): void {
+  prefix = "test_cg_persist_session:";
+  SKStore.removeNamedContext(prefix + "common");
+  SKStore.removeNamedContext(prefix + "host");
+  SKStore.removeNamedContext(prefix + "wasm");
+  SKStore.removeNamedContext(prefix + "down");
+  SKStore.removeNamedContext(prefix + "__manifest__");
+
+  commonIn = SKStore.DirName::create("/cgps/common_in/");
+  commonFeed = SKStore.DirName::create("/cgps/common_feed/");
+  hostMount = SKStore.DirName::create("/cgps/m_common/");
+  hostOut = SKStore.DirName::create("/cgps/out/");
+  hostFeed = SKStore.DirName::create("/cgps/host_feed/");
+  downMount = SKStore.DirName::create("/cgps/down_m/");
+  downOut = SKStore.DirName::create("/cgps/down_out/");
+
+  commonInHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    commonIn,
+  );
+  hostOutHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    hostOut,
+  );
+  downOutHdl = SKStore.EHandle(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    downOut,
+  );
+
+  try {
+    // 1) Persistent ClonePolicy respects `rebaseAfterCommonEdits` across
+    //    interned persistent snapshots (does NOT re-clone on every run!).
+    g1 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g1.addStageFun{
+      id => "common",
+      build => (g, _ups) ~> {
+        d = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          commonIn,
+          Array[(SKStore.IID(1), SKStore.IntFile(10))],
+        );
+        _ = g.feed(d, Some(commonFeed))
+      },
+    };
+    g1.addStageFun{
+      id => "host",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "common",
+          sourceFeed => commonFeed,
+          mountName => hostMount,
+        },
+      ],
+      build => (g, ups) ~> {
+        mc = g.mountFeed(
+          hostMount,
+          ups["common"],
+          SKStore.FeedHandle(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            commonFeed,
+          ),
+        );
+        o = g.map(
+          mc,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          hostOut,
+          (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 2)),
+        );
+        _ = g.feed(o, Some(hostFeed))
+      },
+    };
+    g1.addClonedStage{
+      id => "wasm",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "common",
+          sourceFeed => commonFeed,
+          mountName => hostMount,
+          trackRebase => true,
+        },
+      ],
+      clonePolicy => SKStore.ClonePolicy{
+        sourceStage => "host",
+        rebaseAfterCommonEdits => 2,
+      },
+    };
+    g1.addStageFun{
+      id => "down",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "host",
+          sourceFeed => hostFeed,
+          mountName => downMount,
+        },
+      ],
+      build => (g, ups) ~> {
+        mh = g.mountFeed(
+          downMount,
+          ups["host"],
+          SKStore.FeedHandle(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            hostFeed,
+          ),
+        );
+        _ = g.map(
+          mh,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          downOut,
+          (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 1)),
+        )
+      },
+    };
+
+    r1 = g1.run{};
+    T.expectTrue(r1.stage("wasm").cloned);
+    T.expectFalse(r1.stage("wasm").rebased);
+    T.expectEq(
+      g1.read("wasm", ctx -> hostOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      20,
+    );
+    T.expectEq(
+      g1.read("down", ctx -> downOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      21,
+    );
+
+    // No-op run in same session hits O(1) cut-off (zero executions, zero re-clones).
+    rNoop = g1.run{};
+    T.expectFalse(rNoop.stage("common").executed);
+    T.expectFalse(rNoop.stage("host").executed);
+    T.expectFalse(rNoop.stage("wasm").executed);
+    T.expectFalse(rNoop.stage("wasm").rebased);
+    T.expectFalse(rNoop.stage("down").executed);
+
+    // Two edits accumulate `commonEdits` to 2 without prematurely rebasing.
+    r2 = g1.run{
+      inputs => Map[
+        "common" => tx ~>
+          tx.set(commonInHdl, SKStore.IID(1), SKStore.IntFile(11)),
+      ],
+    };
+    T.expectFalse(r2.stage("wasm").rebased);
+    T.expectEq(
+      g1.read("wasm", ctx -> hostOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      22,
+    );
+    r3 = g1.run{
+      inputs => Map[
+        "common" => tx ~>
+          tx.set(commonInHdl, SKStore.IID(1), SKStore.IntFile(12)),
+      ],
+    };
+    T.expectFalse(r3.stage("wasm").rebased);
+    // Third edit reaches threshold (2) => rebases.
+    r4 = g1.run{
+      inputs => Map[
+        "common" => tx ~>
+          tx.set(commonInHdl, SKStore.IID(1), SKStore.IntFile(15)),
+      ],
+    };
+    T.expectTrue(r4.stage("wasm").rebased);
+    T.expectEq(
+      g1.read("wasm", ctx -> hostOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      30,
+    );
+
+    // 2) Evict `host` from persistent named slots and rebuild it fresh:
+    //    its new lineage generation is strictly monotonic (never resets to 1),
+    //    so `down` detects the lineage change and rebinds cleanly even though
+    //    `host` starts back at tick 1.
+    SKStore.removeNamedContext(prefix + "host");
+    g2 = SKStore.ContextGraph::create{
+      durability => SKStore.Persistent(),
+      slotPrefix => prefix,
+    };
+    g2.addStageFun{
+      id => "common",
+      build => (g, _ups) ~> {
+        d = g.input(
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          commonIn,
+          Array[(SKStore.IID(1), SKStore.IntFile(10))],
+        );
+        _ = g.feed(d, Some(commonFeed))
+      },
+    };
+    g2.addStageFun{
+      id => "host",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "common",
+          sourceFeed => commonFeed,
+          mountName => hostMount,
+        },
+      ],
+      build => (g, ups) ~> {
+        mc = g.mountFeed(
+          hostMount,
+          ups["common"],
+          SKStore.FeedHandle(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            commonFeed,
+          ),
+        );
+        o = g.map(
+          mc,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          hostOut,
+          (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value * 10)),
+        );
+        _ = g.feed(o, Some(hostFeed))
+      },
+    };
+    g2.addStageFun{
+      id => "down",
+      deps => Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "host",
+          sourceFeed => hostFeed,
+          mountName => downMount,
+        },
+      ],
+      build => (g, ups) ~> {
+        mh = g.mountFeed(
+          downMount,
+          ups["host"],
+          SKStore.FeedHandle(
+            SKStore.IID::keyType,
+            SKStore.IntFile::type,
+            hostFeed,
+          ),
+        );
+        _ = g.map(
+          mh,
+          SKStore.IID::keyType,
+          SKStore.IntFile::type,
+          downOut,
+          (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 1)),
+        )
+      },
+    };
+    _ = g2.run{};
+    T.expectEq(
+      g2.read("host", ctx -> hostOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      150,
+    );
+    T.expectEq(
+      g2.read("down", ctx -> downOutHdl.unsafeGet(ctx, SKStore.IID(1)).value),
+      151,
+    );
+    g2.close()
+  } catch {
+  | exn ->
+    SKStore.removeNamedContext(prefix + "common");
+    SKStore.removeNamedContext(prefix + "host");
+    SKStore.removeNamedContext(prefix + "wasm");
+    SKStore.removeNamedContext(prefix + "down");
+    SKStore.removeNamedContext(prefix + "__manifest__");
+    throw exn
+  }
+}
+
+module end;

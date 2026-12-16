@@ -1460,6 +1460,77 @@ base class MemoryStrategy uses Equality, Show {
 
 const kMaxLineageAncestors: Int = 512;
 
+base class Profile uses Equality, Show {
+  children =
+  | MemoryFirst()
+  | Balanced()
+  | SpeedFirst()
+  | Custom{
+    compactThreshold: Float = 0.5,
+    lazyCapacity: Int = 10,
+    lazyByteBudget: ?Int = None(),
+    defaultDerivedStorage: DirStorage = DSPersisted(),
+  }
+
+  fun toString(): String
+  | MemoryFirst() -> "MemoryFirst"
+  | Balanced() -> "Balanced"
+  | SpeedFirst() -> "SpeedFirst"
+  | Custom{
+    compactThreshold,
+    lazyCapacity,
+    lazyByteBudget,
+    defaultDerivedStorage,
+  } ->
+    `Custom(compactThreshold=${compactThreshold}, lazyCapacity=${lazyCapacity}, lazyByteBudget=${lazyByteBudget}, defaultDerivedStorage=${defaultDerivedStorage})`
+
+  fun getCompactThreshold(): Float
+  | MemoryFirst() -> 0.7
+  | Balanced() -> 0.5
+  | SpeedFirst() -> 0.3
+  | Custom{compactThreshold} ->
+    invariant(
+      !compactThreshold.isNaN(),
+      "Profile compactThreshold must not be NaN",
+    );
+    compactThreshold
+
+  fun getLazyCapacity(): Int
+  | MemoryFirst() -> 4
+  | Balanced() -> 10
+  | SpeedFirst() -> 32
+  | Custom{lazyCapacity} -> lazyCapacity
+
+  fun getLazyByteBudget(): ?Int
+  | MemoryFirst() -> Some(16 * 1024 * 1024)
+  | Balanced() -> None()
+  | SpeedFirst() -> None()
+  | Custom{lazyByteBudget} -> lazyByteBudget
+
+  fun getDefaultDerivedStorage(): DirStorage
+  | MemoryFirst() -> DSTransient()
+  | Balanced() -> DSPersisted()
+  | SpeedFirst() -> DSPersisted()
+  | Custom{defaultDerivedStorage} -> defaultDerivedStorage
+
+  fun applyToStrategy(strategy: MemoryStrategy): MemoryStrategy {
+    strategy match {
+    | MSEphemeral() -> MSEphemeral()
+    | MSInMemory _ ->
+      MSInMemory{
+        lazyCapacity => this.getLazyCapacity(),
+        lazyByteBudget => this.getLazyByteBudget(),
+      }
+    | MSPersistent _ ->
+      MSPersistent{
+        lazyCapacity => this.getLazyCapacity(),
+        lazyByteBudget => this.getLazyByteBudget(),
+        compactThreshold => this.getCompactThreshold(),
+      }
+    }
+  }
+}
+
 mutable class Context private {
   private mutable parallelReadOnly: Bool = false,
   private mutable parallelFilters: List<ParallelContextFilter> = List[],
@@ -1470,6 +1541,7 @@ mutable class Context private {
   private mutable time: Time = Time(0),
   /* Invariant: tick is only updated at the end of updateWithStatus */
   private mutable tick: Tick = Tick(1),
+  private mutable profile: Profile = Balanced(),
   private mutable memoryStrategy: MemoryStrategy = MSPersistent{},
   private oneShot: Bool = false,
   private mutable oneShotReadDirs: SortedSet<DirId> = SortedSet[],
@@ -1508,6 +1580,7 @@ mutable class Context private {
   mutable debugMode: Bool = debugMode,
   mutable checkReducers: Bool = false,
   mutable newDirs: SortedSet<DirName> = SortedSet[],
+  private mutable pureMapperDepth: Int = 0,
   mutable globals: SortedMap<String, File> = SortedMap[],
   private mutable persistents: SortedMap<String, File> = SortedMap[],
   private mutable dirty: SortedMap<DirName, KeySet> = SortedMap[],
@@ -1560,6 +1633,17 @@ mutable class Context private {
   private mutable lineageNeedsFork: Bool = false,
   private mutable lineageAncestors: Array<(Int, Tick)> = Array[],
 } {
+  private static fun resolveMemoryStrategy(
+    memoryStrategy: MemoryStrategy,
+    profile: Profile,
+  ): MemoryStrategy {
+    if (profile == Balanced() && memoryStrategy != MSPersistent{}) {
+      memoryStrategy
+    } else {
+      profile.applyToStrategy(memoryStrategy)
+    }
+  }
+
   static fun create{
     canReuse: CanReuse = CRIfMatch(),
     dependencyMode: Int = defaultDependencyMode(),
@@ -1571,16 +1655,19 @@ mutable class Context private {
     checkReducers: Bool = Environ.varOpt("SKSTORE_CHECK_REDUCERS").isSome(),
     memoryStrategy: MemoryStrategy = MSPersistent{},
     oneShot: Bool = false,
+    profile: Profile = Balanced(),
   }: this {
+    effectiveStrategy = static::resolveMemoryStrategy(memoryStrategy, profile);
     static{
       canReuse,
       dependencyMode,
       deps => Deps::empty(compactReaders, canonicalReadPaths, blockReaders),
       checkReducers,
-      memoryStrategy,
+      profile,
+      memoryStrategy => effectiveStrategy,
       oneShot,
-      lazyCapacity => memoryStrategy.defaultLazyCapacity(),
-      lazyByteBudget => memoryStrategy.defaultLazyByteBudget(),
+      lazyCapacity => effectiveStrategy.defaultLazyCapacity(),
+      lazyByteBudget => effectiveStrategy.defaultLazyByteBudget(),
       dataVersion => genSym(0),
       lineage => genSym(0),
     }
@@ -1596,15 +1683,18 @@ mutable class Context private {
     checkReducers: Bool = Environ.varOpt("SKSTORE_CHECK_REDUCERS").isSome(),
     memoryStrategy: MemoryStrategy = MSPersistent{},
     oneShot: Bool = false,
+    profile: Profile = Balanced(),
   }: mutable this {
+    effectiveStrategy = static::resolveMemoryStrategy(memoryStrategy, profile);
     mutable static{
       dependencyMode,
       deps => Deps::empty(compactReaders, canonicalReadPaths, blockReaders),
       checkReducers,
-      memoryStrategy,
+      profile,
+      memoryStrategy => effectiveStrategy,
       oneShot,
-      lazyCapacity => memoryStrategy.defaultLazyCapacity(),
-      lazyByteBudget => memoryStrategy.defaultLazyByteBudget(),
+      lazyCapacity => effectiveStrategy.defaultLazyCapacity(),
+      lazyByteBudget => effectiveStrategy.defaultLazyByteBudget(),
       dataVersion => genSym(0),
       lineage => genSym(0),
     }
@@ -1900,6 +1990,59 @@ mutable class Context private {
         this.!oneShotLastGcBytes = obstackAllocatedBytes()
       }
     }
+  }
+
+  readonly fun getProfile(): Profile {
+    this.profile
+  }
+
+  readonly fun hasSameTopologyAs(
+    other: readonly Context,
+    dirNames: SortedSet<DirName>,
+  ): Bool {
+    if (
+      native_eq(this.feeds, other.feeds) != 0 ||
+      native_eq(this.mounts, other.mounts) != 0 ||
+      native_eq(this.lazyMounts, other.lazyMounts) != 0
+    ) {
+      return false
+    };
+    for (dirName in dirNames) {
+      (
+        this.unsafeMaybeGetDir(dirName),
+        other.unsafeMaybeGetDir(dirName),
+      ) match {
+      | (Some(d1 @ EagerDir _), Some(d2 @ EagerDir _)) ->
+        if (!d1.sameTopologyAs(d2)) {
+          return false
+        }
+      | (Some(d1 @ TLazyDir _), Some(d2 @ TLazyDir _)) ->
+        if (!d1.sameTopologyAs(d2)) {
+          return false
+        }
+      | (Some(d1), Some(d2)) -> if (native_eq(d1, d2) != 0) return false
+      | (None(), None()) -> void
+      | _ -> return false
+      }
+    };
+    true
+  }
+
+  readonly fun defaultDerivedStorage(): DirStorage {
+    this.memoryStrategy match {
+    | MSEphemeral() -> DSTransient()
+    | _ -> this.profile.getDefaultDerivedStorage()
+    }
+  }
+
+  readonly fun getLazyCapacity(): Int {
+    this.lazyCapacity
+  }
+
+  mutable fun setProfile(profile: Profile): void {
+    this.requireWritable();
+    this.!profile = profile;
+    this.setMemoryStrategy(profile.applyToStrategy(this.memoryStrategy));
   }
 
   readonly fun getMemoryStrategy(): MemoryStrategy {
@@ -2276,6 +2419,7 @@ mutable class Context private {
       dependencyMode => this.dependencyMode,
       time => this.time,
       tick => this.tick,
+      profile => this.profile,
       memoryStrategy => this.memoryStrategy,
       oneShot => this.oneShot,
       oneShotReadDirs => this.oneShotReadDirs,
@@ -2353,6 +2497,7 @@ mutable class Context private {
     this.!reads = ctx.reads;
     this.!time = ctx.time;
     this.!tick = ctx.tick;
+    this.!profile = ctx.profile;
     this.!memoryStrategy = ctx.memoryStrategy;
     invariant(this.oneShot == ctx.oneShot);
     this.!oneShotReadDirs = ctx.oneShotReadDirs;
@@ -3300,6 +3445,18 @@ mutable class Context private {
     EHandle(convKey, convValue, dirName)
   }
 
+  mutable fun enterPureMapper(): void {
+    this.!pureMapperDepth = this.pureMapperDepth + 1
+  }
+
+  mutable fun leavePureMapper(): void {
+    this.!pureMapperDepth = max(0, this.pureMapperDepth - 1)
+  }
+
+  readonly fun isInPureMapper(): Bool {
+    this.pureMapperDepth > 0
+  }
+
   mutable fun setDir(dir: Dir): void {
     this.requireWritable();
     dirName = dir.getDirName();
@@ -3315,6 +3472,22 @@ mutable class Context private {
         )
       )
     | None() -> void
+    };
+    if (this.pureMapperDepth > 0) {
+      // Allow LazyDir self-memoization and in-place interval-dep updates on
+      // existing EagerDirs (e.g. PrefixScanDir/SeqDir `*-deps` directories),
+      // while forbidding creating new directories or replacing topology.
+      allowed = (this.unsafeMaybeGetDir(dirName), dir) match {
+      | (Some(oldLazy @ TLazyDir _), newLazy @ TLazyDir _) ->
+        oldLazy.sameTopologyAs(newLazy)
+      | (Some(oldEager @ EagerDir _), newEager @ EagerDir _) ->
+        oldEager.created == newEager.created && oldEager.sameShapeAs(newEager)
+      | _ -> false
+      };
+      invariant(
+        allowed,
+        `Pure mapper must not mutate directory topology (${dirName})`,
+      )
     };
     if (this.oneShot) {
       this.!oneShotReleasedDirs = this.oneShotReleasedDirs.remove(dirName.id)
@@ -4126,6 +4299,10 @@ mutable class Context private {
   }
 
   mutable fun removeDir(dirName: DirName): void {
+    invariant(
+      this.pureMapperDepth == 0,
+      `Pure mapper must not remove directory (${dirName})`,
+    );
     if (this.debugMode) {
       print_debug(`REMOVED: ${dirName}`);
     };
@@ -4164,7 +4341,11 @@ mutable class Context private {
 
       this.flushDeps();
       this.!deps = this.deps.removeDir(dirName);
-      this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(dirName);
+      if (!dir.isPure()) {
+        this.!dirsWithSharedSubDirs = this.dirsWithSharedSubDirs.remove(
+          dirName,
+        );
+      };
       this.!sharedSubDirsRefCount = this.sharedSubDirsRefCount.remove(dirName);
       this.!mounts = this.mounts.remove(dirName);
       this.!dirs = this.dirs.removeMeta(dirName.id);
@@ -4261,12 +4442,20 @@ mutable class Context private {
 
   mutable fun setGlobal(name: String, file: File): void {
     this.requireWritable();
+    invariant(
+      this.pureMapperDepth == 0,
+      `Pure mapper must not mutate global '${name}'`,
+    );
     this.!globals = this.globals.set(name, file);
     this.!mutationSeq = this.mutationSeq + 1;
   }
 
   mutable fun removeGlobal(name: String): void {
     this.requireWritable();
+    invariant(
+      this.pureMapperDepth == 0,
+      `Pure mapper must not remove global '${name}'`,
+    );
     this.!globals = this.globals.remove(name);
     this.!mutationSeq = this.mutationSeq + 1;
   }
@@ -4276,6 +4465,7 @@ mutable class Context private {
     filter: (String, File) ~> ?File,
   ): void {
     this.requireWritable();
+    invariant(this.pureMapperDepth == 0, "Pure mapper must not mutate globals");
     this.!globals = context.globals.map(filter).filterNone();
     this.!mutationSeq = this.mutationSeq + 1;
   }
@@ -4862,6 +5052,11 @@ private native fun gGlobalHasLock(): UInt32;
 private native fun gContextsInit(Contexts): void;
 
 @debug
+@cpp_extern("SKIP_contexts_ensure_init")
+@may_alloc
+private native fun gContextsEnsureInit(Contexts, sync: UInt32): UInt32;
+
+@debug
 @cpp_extern("SKIP_contexts_get")
 @no_alloc
 native fun gUnsafeContextsGet(): Contexts;
@@ -4988,6 +5183,84 @@ fun gContextInit(context: Context, fork: ?String = None()): void {
   gContextsInit(Contexts(context))
 }
 
+@allow_tracked_call
+untracked fun gContextEnsureInit(context: Context, isSync: Bool = false): Bool {
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gContextsEnsureInit(Contexts(context), sync) != UInt32::truncate(0)
+}
+
+@allow_tracked_call
+untracked fun ensureNamedContext(
+  name: String,
+  context: Context,
+  isSync: Bool = false,
+): Bool {
+  invariant(
+    gHasContext(),
+    "ensureNamedContext requires initialized global Contexts",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.maybeGetNamed(name).isSome()) {
+      gUnsafeFree(c);
+      gGlobalUnlock();
+      false
+    } else {
+      new_contexts = c.withNamed(name, context);
+      gContextsReplaceNoLock(new_contexts, sync);
+      gGlobalUnlock();
+      gUnsafeFree(c);
+      true
+    }
+  } catch {
+  | exn ->
+    contexts.each(c -> gUnsafeFree(c));
+    gGlobalUnlock();
+    throw exn
+  }
+}
+
+@allow_tracked_call
+untracked fun ensureForkFromMain(name: String, isSync: Bool = false): Bool {
+  invariant(
+    gHasContext(),
+    "ensureForkFromMain requires initialized global Contexts",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    if (c.has(Some(name))) {
+      gUnsafeFree(c);
+      gGlobalUnlock();
+      false
+    } else {
+      mainCtx = c.get(None());
+      tick = mainCtx.getTick();
+      new_contexts = c;
+      !new_contexts.forks = c.forks.set(
+        name,
+        Fork(mainCtx.mclone().clone(), tick, tick, None()),
+      );
+      gContextsReplaceNoLock(new_contexts, sync);
+      gGlobalUnlock();
+      gUnsafeFree(c);
+      true
+    }
+  } catch {
+  | exn ->
+    contexts.each(c -> gUnsafeFree(c));
+    gGlobalUnlock();
+    throw exn
+  }
+}
+
 // Borrow an immutable snapshot of `from` (default: main) by registering it in
 // `Contexts.snapshots`. While registered, `sk_context_sync_commit` preserves
 // the snapshot in shared memory with zero copying and `minActiveTick()` stays
@@ -5098,6 +5371,107 @@ untracked fun registerNamedContext(
     gGlobalUnlock();
     contexts.each(gUnsafeFree);
   }
+}
+
+// Atomically registers/replaces and/or removes multiple named contexts iff
+// every slot in `checkedSlots` still matches `expectedContexts` (preventing
+// lost updates from concurrent commits). Returns `true` on commit, `false` on
+// CAS conflict.
+@allow_tracked_call
+untracked fun registerNamedContextsChecked(
+  expectedContexts: ?Contexts,
+  checkedSlots: readonly Sequence<String>,
+  entries: readonly Sequence<(String, Context)>,
+  isSync: Bool = false,
+  removals: readonly Sequence<String> = Array[],
+): Bool {
+  items = entries.collect(Array);
+  toRemove = removals.collect(Array);
+  if (items.isEmpty() && toRemove.isEmpty()) return true;
+  slots = checkedSlots.collect(Array);
+  invariant(
+    gHasContext(),
+    "registerNamedContextsChecked requires initialized global Contexts (call gContextInit first)",
+  );
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    conflict = expectedContexts match {
+    | Some(exp) ->
+      slots.any(slot ->
+        (c.maybeGetNamed(slot), exp.maybeGetNamed(slot)) match {
+        | (None(), None()) -> false
+        | (Some(curCtx), Some(expCtx)) -> !Runtime.phys_eq(curCtx, expCtx)
+        | _ -> true
+        }
+      )
+    | None() -> false
+    };
+    if (conflict) {
+      gUnsafeFree(c);
+      gGlobalUnlock();
+      false
+    } else {
+      new_contexts = c;
+      for (name in toRemove) {
+        !new_contexts = new_contexts.withoutNamed(name)
+      };
+      for ((name, ctx) in items) {
+        !new_contexts = new_contexts.withNamed(name, ctx)
+      };
+      gContextsReplaceNoLock(new_contexts, sync);
+      gGlobalUnlock();
+      gUnsafeFree(c);
+      true
+    }
+  } catch {
+  | exn ->
+    contexts.each(c -> gUnsafeFree(c));
+    gGlobalUnlock();
+    throw exn
+  }
+}
+
+// Atomically registers/replaces and/or removes multiple named contexts in a
+// single `gGlobalLock()` / `gContextsReplaceNoLock` transaction (one commit/sync).
+@allow_tracked_call
+untracked fun registerNamedContexts(
+  entries: readonly Sequence<(String, Context)>,
+  isSync: Bool = false,
+  removals: readonly Sequence<String> = Array[],
+): void {
+  items = entries.collect(Array);
+  toRemove = removals.collect(Array);
+  if (items.isEmpty() && toRemove.isEmpty()) return void;
+  sync = UInt32::truncate(if (isSync) 1 else 0);
+  gGlobalLock();
+  contexts: ?Contexts = None();
+  try {
+    invariant(
+      gHasContext(),
+      "registerNamedContexts requires initialized global Contexts (call gContextInit first)",
+    );
+    c = gContextsGetNoLock();
+    !contexts = Some(c);
+    new_contexts = c;
+    for (name in toRemove) {
+      !new_contexts = new_contexts.withoutNamed(name)
+    };
+    for ((name, ctx) in items) {
+      !new_contexts = new_contexts.withNamed(name, ctx)
+    };
+    gContextsReplaceNoLock(new_contexts, sync);
+    gGlobalUnlock();
+  } catch {
+  | exn ->
+    gGlobalUnlock();
+    contexts.each(gUnsafeFree);
+    throw exn
+  };
+  contexts.each(gUnsafeFree);
 }
 
 @allow_tracked_call
@@ -5536,18 +5910,7 @@ fun runWithGc(
   fork: ?String = None(),
   onError: .Exception ~> void = exn ~> print_error(exn.getMessage()),
 ): void {
-  _ = runWithGcIntern(
-    initCtx,
-    icontext ~> {
-      context = icontext.mclone();
-      cop = f(context);
-      (context.clone(), cop);
-    },
-    synchronizer,
-    sync,
-    fork,
-    onError,
-  )
+  Store::runRawLoop(initCtx, f, synchronizer, sync, fork, onError)
 }
 
 @cpp_noinline
@@ -5967,6 +6330,7 @@ fun runWithResult<T>(
   synchronizer: ?Synchronizer = None(),
   isync: Bool = false,
   fork: ?String = None(),
+  beforeNotify: ?(T -> void) = None(),
 ): Result<T, .Exception> {
   sync = UInt32::truncate(if (isync) 1 else 0);
   contexts = synchronizer match {
@@ -6015,6 +6379,7 @@ fun runWithResult<T>(
         fork,
       )
     };
+    beforeNotify.each(fn -> fn(res));
     new.contexts.get(fork).notifyAll(startTick);
     new.actions.each(fn -> fn());
     gUnsafeFree(new.contexts);

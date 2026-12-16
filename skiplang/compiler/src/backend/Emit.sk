@@ -5639,9 +5639,7 @@ fun computeClassChunk(
     l.ancestors.contains("Hashable") ||
     l.ancestors.contains("Orderable");
   isReducerClass = l.ancestors.contains("SKStore.IReducer");
-  isCustomMapperClass =
-    l.ancestors.contains("SKStore.Mapper") &&
-    l.typeIdentity != "SKStore.LambdaMapper";
+  isCustomMapperClass = L.isCustomCodeRoot(l.ancestors, l.typeIdentity);
   callSym = "null";
   maxSlot = -1;
   slotted = mutable Vector<(Int, String)>[];
@@ -5676,7 +5674,11 @@ fun computeClassChunk(
       // .getClass) must not cause unrelated edits to invalidate persisted keys.
       kKeyInvariantSelectors.contains(e.selector)
     } else {
-      true
+      // Plain data / meta classes are not code-hashed roots; calls on them are
+      // already tracked via direct `codeRefs` or `virtualCallSlots` -> `vslot`
+      // -> `virtualImpls`. Only slot-0 closure `call` entries (invoked without
+      // a `vslot`) belong in a non-root class vtable's `codeRefs`.
+      e.expectedReturns.isNone()
     };
     if (includeInCodeHash && !codeRefSet.contains(sig.symbol)) {
       codeRefSet.insert(sig.symbol);
