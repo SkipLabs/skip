@@ -86,18 +86,6 @@ check "tree-sitter grammar change" \
 check "ci_tree_sitter.sh change triggers JS and Rust tree-sitter jobs" \
   "fast-checks tree-sitter-skip tree-sitter-skip-rust" \
   bin/ci_tree_sitter.sh
-check "www markdown change triggers check-docs only" \
-  "check-docs" \
-  www/docs/intro.md
-check "www config change triggers check-docs and fast-checks" \
-  "check-docs fast-checks" \
-  www/docusaurus.config.ts
-check "ci_check_docs.sh change triggers check-docs and fast-checks" \
-  "check-docs fast-checks" \
-  bin/ci_check_docs.sh
-check "skipruntime TS public API change triggers check-docs" \
-  "check-docs check-ts fast-checks native-addon-unreleased skipruntime skipruntime-bun" \
-  skipruntime-ts/core/src/api.ts
 check "docker-bake.hcl change triggers check-ci-images and runtime" \
   "check-ci-images native-addon-unreleased skipruntime skipruntime-bun" \
   docker-bake.hcl

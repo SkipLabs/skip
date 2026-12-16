@@ -21,7 +21,6 @@ Monorepo for the **Skip** reactive framework (`skipruntime-ts/`), the **Skiplang
 | `skipruntime-ts/` | `@skipruntime/*`, `@skip-adapter/*`, `@skiplabs/skip` workspaces + `skiplang/{core,ffi}/` |
 | `sql/` | SKDB native/Wasm engine (`src/`), TS client (`ts/`), Java server (`server/`), SQL tests |
 | `examples/` | End-to-end Docker apps (`hackernews`, `chatroom`, `blogger`, `cache_invalidation`) |
-| `www/` | Docusaurus site (`skiplabs.io`); TypeDoc generated from TS sources |
 | `benchmarks/` | Reproducible fine-grained performance/memory/size benchmarks (not run on CI) — see [benchmarks/README.md](benchmarks/README.md) |
 | `bin/` | CI, release, formatting, bootstrap-bump, and merge-bot scripts — see [bin/README.md](bin/README.md) |
 | `.buildkite/` | Buildkite CI entrypoint (`pipeline.yml`) and dynamic pipeline generator (`generate_pipeline.py`) |

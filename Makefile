@@ -157,34 +157,6 @@ check-fmt:
 	${MAKE} $(FMT_PARALLEL) fmt
 	if ! git diff --quiet --exit-code; then echo "make fmt changed some files:"; git status --porcelain; exit 1; fi
 
-# regenerate api docs served by docs-run from ts sources
-.PHONY: docs
-docs:	
-#	delegate to pick up build-time config for libskipruntime
-	${MAKE} -C skipruntime-ts docs
-
-# run the docs site locally at http://localhost:3000
-.PHONY: docs-run
-docs-run: # depends on docs, but can't be tracked reliably
-	cd www && npm run start
-
-# generate the docs site as static files
-.PHONY: docs-build
-docs-build: docs
-	cd www && rm -rf build && npm run build
-
-# run the static docs site locally
-.PHONY: docs-serve
-docs-serve: # depends on docs-build, but can't be tracked reliably
-	cd www && npm run serve
-
-# update the static docs site repo
-.PHONY: docs-publish
-docs-publish: docs-build
-	cd www && rsync --archive --exclude=.git --exclude=README.md --delete build/ docs_site/
-	@echo "Test locally: make docs-serve"
-	@echo "Push to live site: cd www/docs_site/; git add -A; git commit -m 'update to $(shell git describe --always)'; git push; cd -"
-
 # install the repo pre-commit hook locally
 .git/hooks/pre-commit: bin/git_hooks/check_format.sh
 	ln -s $(PWD)/bin/git_hooks/check_format.sh .git/hooks/pre-commit
