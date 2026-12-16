@@ -65,3 +65,33 @@ fun sext(n: Int, numBits: Int): Int {
   invariant(shift.ult(64), "Illegal bit width");
   n.shl(shift).shr(shift)
 }
+
+// Typed multi-output pure fan-out (2..N outputs via SKStore.OutputSlot) with
+// zero numeric suffixes, matching GraphContext.mapToDirs.
+fun mapToDirs<K: SKStore.Key, V: SKStore.File, Out>(
+  parent: SKStore.EHandle<K, V>,
+  context: mutable SKStore.Context,
+  declare: mutable SKStore.MapToDirsBuilder<K, V> -> Out,
+){
+  rangeOpt: ?Array<SKStore.KeyRange<K>> = None(),
+  collect: Bool = true,
+}: Out {
+  builder = SKStore.MapToDirsBuilder::mcreate();
+  out = declare(builder);
+  dirNames = builder.getDirNames();
+  f = builder.getMapperFn();
+  _ = parent.mapToDirs(
+    context,
+    dirNames,
+    (ctx, writers, key, values) ~>
+      f(
+        SKStore.ReadContext::create(ctx),
+        SKStore.MapToDirsWriter::mcreate(writers),
+        key,
+        values,
+      ),
+    rangeOpt,
+    collect,
+  );
+  out
+}
