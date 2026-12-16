@@ -55,6 +55,10 @@ run_buildkite_test_bump_bootstrap() {
   PYTHONDONTWRITEBYTECODE=1 python3 .buildkite/test_bump_bootstrap.py
 }
 
+run_buildkite_test_docker_publish() {
+  PYTHONDONTWRITEBYTECODE=1 python3 .buildkite/test_docker_publish.py
+}
+
 run_ci_benchmarks_selftest() {
   PYTHONDONTWRITEBYTECODE=1 python3 bin/ci_benchmarks.py selftest
 }
@@ -86,6 +90,7 @@ CHECK_NAMES=(
   ".buildkite/test_benchmarks_pipeline.py"
   "bin/ci_bk_annotate.py --selftest"
   ".buildkite/test_bump_bootstrap.py"
+  ".buildkite/test_docker_publish.py"
   "benchmarks/test_harness.py"
   "bin/ci_benchmarks.py selftest"
   "benchmarks/run.py list"
@@ -98,6 +103,7 @@ CHECK_FUNCS=(
   run_buildkite_test_benchmarks_py
   run_ci_bk_annotate_selftest
   run_buildkite_test_bump_bootstrap
+  run_buildkite_test_docker_publish
   run_benchmarks_test_harness
   run_ci_benchmarks_selftest
   run_benchmarks_list
