@@ -88,7 +88,12 @@ export function registerControlServiceRoutes(
 
   // WRITES
   app.patch("/v1/inputs", (req, res) => {
-    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    if (
+      !req.body ||
+      typeof req.body !== "object" ||
+      Array.isArray(req.body) ||
+      !Object.values(req.body as Record<string, unknown>).every(Array.isArray)
+    ) {
       res.status(400).json(`Bad request body ${JSON.stringify(req.body)}`);
       return;
     }

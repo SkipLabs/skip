@@ -147,7 +147,7 @@ export class ServiceDefinition {
   }
 
   hasInput(name: string): boolean {
-    return name in this.service.inputs;
+    return Object.prototype.hasOwnProperty.call(this.service.inputs, name);
   }
 
   resources(): string[] {
@@ -1031,7 +1031,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
       await fork.updateAll_(collections);
       fork.merge([]);
     } catch (ex: unknown) {
-      fork.abortFork();
+      try {
+        fork.abortFork();
+      } catch (_: unknown) {
+        // Preserve the original updateAll error if fork cleanup also fails.
+      }
       if (ex instanceof Error) {
         const matches =
           /^(?:InvariantViolation: )?Invariant violation: Directory not found: \/([^/]+)\/$/.exec(
@@ -1371,13 +1375,23 @@ export class ToBinding {
       throw new TypeError("gcConfig() must return a plain object");
     }
     const record = config as Record<string, unknown>;
-    for (const key of ["ttlMillis", "maxGarbageSize"]) {
-      const value = record[key];
-      if (typeof value === "number" && !Number.isFinite(value)) {
-        throw new RangeError(`GCConfig: '${key}' must be a finite number`);
+    const sanitized: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record)) {
+      if (value === undefined) continue;
+      if (
+        (key === "ttlMillis" || key === "maxGarbageSize") &&
+        typeof value === "number" &&
+        (!Number.isFinite(value) ||
+          value < -9223372036854775808 ||
+          value >= 9223372036854775808)
+      ) {
+        throw new RangeError(
+          `GCConfig: '${key}' must be a finite number in Int64 range`,
+        );
       }
+      sanitized[key] = value;
     }
-    return skjson.exportJSON(config as JsonObject);
+    return skjson.exportJSON(sanitized as JsonObject);
   }
 
   setFork(name: Nullable<string>): void {

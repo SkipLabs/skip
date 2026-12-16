@@ -555,6 +555,41 @@ describe("ToBinding", () => {
       expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
         RangeError,
       );
+
+      // Finite numbers outside signed Int64 range have zero fractional bits and
+      // would otherwise be routed to SKIP_SKJSON_createCJInt (Wasm trap / UB).
+      toBinding.setGCConfigProvider(null, () => ({ ttlMillis: 1e20 }));
+      expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
+        RangeError,
+      );
+
+      toBinding.setGCConfigProvider(null, () => ({
+        maxGarbageSize: 2 ** 63,
+      }));
+      expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
+        RangeError,
+      );
+
+      toBinding.setGCConfigProvider(null, () => ({
+        ttlMillis: -1e20,
+      }));
+      expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
+        RangeError,
+      );
+    });
+
+    it("omits explicit undefined optional fields instead of exporting CJNull", () => {
+      const { toBinding, converter } = makeBinding();
+
+      toBinding.setGCConfigProvider(null, () => ({
+        enabled: false,
+        ttlMillis: undefined,
+        maxGarbageSize: null,
+        logsEnabled: undefined,
+      }));
+      expect(
+        converter.importJSON(toBinding.SkipRuntime_callGCConfigProvider()),
+      ).toEqual({ enabled: false, maxGarbageSize: null });
     });
 
     it("reads SkipRuntime_getSkipPersistentSize directly without runWithGC", () => {
@@ -580,6 +615,37 @@ describe("ToBinding", () => {
 
       expect(instance.getSkipPersistentSize()).toEqual(4096);
       expect(runWithGCCalls).toEqual(0);
+    });
+  });
+
+  describe("hasInput and updateAll error handling", () => {
+    it("does not treat Object.prototype keys as valid inputs", () => {
+      const def = new ServiceDefinition(makeService());
+      expect(def.hasInput("input")).toEqual(true);
+      expect(def.hasInput("toString")).toEqual(false);
+      expect(def.hasInput("constructor")).toEqual(false);
+      expect(def.hasInput("valueOf")).toEqual(false);
+    });
+
+    it("preserves the original updateAll error when abortFork throws", async () => {
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_Runtime__fork: () => 0 as unknown as Handle<any>,
+        SkipRuntime_Runtime__updateAll: () => {
+          throw new Error("original updateAll failure");
+        },
+        SkipRuntime_Runtime__abortFork: () => {
+          throw new Error("abortFork cleanup failure");
+        },
+        SkipRuntime_initService: () => converter.exportJSON([]),
+      });
+      const instance = new ServiceInstanceImpl(
+        toBinding,
+        null,
+        new ServiceDefinition(makeService()),
+      );
+      await expect(instance.updateAll({ input: [] })).toBeRejectedWith(
+        "original updateAll failure",
+      );
     });
   });
 });
