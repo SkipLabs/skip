@@ -232,6 +232,11 @@ recent log); `bin/merge-bot.sh watch [seconds]` shows it as a live full-screen
 TUI (q to quit). While `run`/`process` is going, the bot auto-updates itself:
 when a newer `bin/merge-bot.sh` lands on `origin/main`, it re-execs the new
 version mid-loop (set `MERGE_BOT_NO_SELF_UPDATE=1` to disable).
+Because Buildkite reports a single `buildkite/skip` status on GitHub,
+`watch`/`board`/`wait` exclude Wiz/GitGuardian security scanners from CI
+check counts and show `bk #<num> <elapsed>/~<est>` by default; set
+`BUILDKITE_API_TOKEN` (a read-only `read_builds` token, or configure
+`~/.config/bk.yaml`) to display live per-job counts (`14/34 jobs`).
 `bin/merge-bot.sh --selftest` unit-tests the
 readiness/CI-estimate logic and runs as part of `make check-sh`.
 

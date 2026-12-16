@@ -141,11 +141,11 @@ cmd_selftest() {
     check "est: last pipeline wall (600s)" \
         "600" "$(jq "$JQ_EST" <<<"$(jq '.[1]' <<<"$fx")")"
     check "est: doc-only heuristic" \
-        "60" "$(jq "$JQ_EST" <<<"$(jq '.[10]' <<<"$fx")")"
+        "30" "$(jq "$JQ_EST" <<<"$(jq '.[10]' <<<"$fx")")"
     check "est: compiler heuristic" \
-        "1500" "$(jq "$JQ_EST" <<<"$(jq '.[11]' <<<"$fx")")"
+        "660" "$(jq "$JQ_EST" <<<"$(jq '.[11]' <<<"$fx")")"
     check "est: skargo / sql / skipruntime-ts / bin heuristics" \
-        "1500/240/360/120" "$(
+        "660/180/210/60" "$(
             printf '%s/%s/%s/%s' \
                 "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"skiplang/skargo/src/main.sk"}]}')" \
                 "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"sql/Makefile"}]}')" \
@@ -157,7 +157,7 @@ cmd_selftest() {
     check "est: ignores SKIPPED CheckRun fired later on label (e.g. docker-publish dispatch)" \
         "112" "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-11T11:11:05Z"},{"__typename":"StatusContext","context":"ci/circleci: ci/all-checks","state":"SUCCESS","startedAt":"2026-12-11T11:12:57Z"},{"__typename":"CheckRun","name":"dispatch","conclusion":"SKIPPED","startedAt":"2026-12-11T11:35:10Z","completedAt":"2026-12-11T11:35:09Z"}],"files":[{"path":"bin/merge-bot.sh"}]}')"
     check "est: ignores partial pipeline_wall while CI is pending (falls back to observedCiSeconds then path_est)" \
-        "840/1500" "$(
+        "840/660" "$(
             printf '%s/%s' \
                 "$(jq "$JQ_EST" <<<'{"observedCiSeconds":840,"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-11T11:00:00Z"},{"__typename":"StatusContext","context":"ci/circleci: compiler","state":"PENDING","startedAt":"2026-12-11T11:00:10Z"}],"files":[{"path":"skiplang/compiler/src/foo.sk"}]}')" \
                 "$(jq "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"ci/circleci: setup","state":"SUCCESS","startedAt":"2026-12-11T11:00:00Z"},{"__typename":"StatusContext","context":"ci/circleci: compiler","state":"PENDING","startedAt":"2026-12-11T11:00:10Z"}],"files":[{"path":"skiplang/compiler/src/foo.sk"}]}')"
@@ -168,9 +168,9 @@ cmd_selftest() {
     obs_td=$(mktemp -d)
     obs_saved_state=$STATE_DIR
     STATE_DIR=$obs_td
-    record_ci_duration 42 15
+    record_ci_duration 42 10
     record_ci_duration 43 245
-    check "observed-ci: records >=30s durations and attaches observedCiSeconds" \
+    check "observed-ci: records >=15s durations and attaches observedCiSeconds" \
         "null/245" "$(printf '[{"number":42},{"number":43}]' | attach_observed_ci | jq -r '(.[0].observedCiSeconds|tostring) + "/" + (.[1].observedCiSeconds|tostring)')"
     STATE_DIR=$obs_saved_state
     rm -rf "$obs_td"
@@ -212,7 +212,7 @@ cmd_selftest() {
        statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: setup", state: "SUCCESS"}], files: []}
     ]' <<<"$fx")
     check "scan defers stacked PRs (non-main base #20 and open parent #21) but keeps #22 whose parent #999 merged" \
-        "[1,6,2,22,8,7]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx_stacked" | jq -c '[.[].number]')"
+        "[1,6,22,2,8,7]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_SCAN" <<<"$fx_stacked" | jq -c '[.[].number]')"
 
     # merge-queue label: PRs without autoMergeRequest but with merge-queue label are considered
     local fx_qlabel qscan
@@ -254,10 +254,10 @@ cmd_selftest() {
        "files": [{"path": "README.md"}]}
     ]' <<<"$fx_qlabel")
     qmulti_scan=$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN" <<<"$fx_qmulti")
-    check "queue label: pick prefers longest expected CI among up-to-date green PRs (#43 1500s over #40 600s and #44 60s)" \
+    check "queue label: pick prefers longest expected CI among up-to-date green PRs (#43 660s over #40 300s and #44 30s)" \
         '{"action":"wait","pr":43,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$qmulti_scan")"
     check "queue label: pick flags viaLabel on behind PR (#41)" \
-        '{"action":"rebase","pr":41,"est":600,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$(jq 'map(select(.number != 40))' <<<"$qscan")")"
+        '{"action":"rebase","pr":41,"est":300,"viaLabel":true}' "$(jq -c "$JQ_PICK" <<<"$(jq 'map(select(.number != 40))' <<<"$qscan")")"
     check "queue label: board shows clean #40, behind #41, and stacked #42" \
         "40:wait-merge,41:rebase,42:stacked" "$(jq --arg base main --arg qlabel merge-queue "$JQ_DASH" <<<"$fx_qlabel" | jq -r '[.[] | "\(.number):\(.bucket)"] | sort | join(",")')"
 
@@ -306,7 +306,7 @@ cmd_selftest() {
        statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "PENDING"}],
        files: [{path: "README.md"}]}
     ]' <<<"$fx_inflight")
-    check "inflight: sorts multiple racing PRs by longest expected CI first (#34 1500s, #30 600s, #35 60s)" \
+    check "inflight: sorts multiple racing PRs by longest expected CI first (#34 660s, #30 300s, #35 30s)" \
         "[34,30,35]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '["do-not-merge"]' "$JQ_INFLIGHT" <<<"$fx_racing" | jq -c '[.[].number]')"
 
     # wait evaluation: post-push lag guards against stale DIRTY / stale CI failure
@@ -355,8 +355,23 @@ cmd_selftest() {
     local bk_plus_sec='{"state":"OPEN","headRefOid":"sec2","mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"files":[{"path":"README.md"}],"statusCheckRollup":[{"__typename":"CheckRun","name":"GitGuardian Security Checks","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-16T10:00:00Z","completedAt":"2026-12-16T10:00:05Z"},{"__typename":"CheckRun","name":"Wiz SAST Scanner","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-16T10:00:00Z","completedAt":"2026-12-16T10:00:15Z"},{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS","startedAt":"2026-12-16T10:15:00Z"}]}'
     check "ci_state: buildkite/skip + Wiz/GitGuardian is green" \
         "green" "$(jq -r "$JQ_CLASSIFY | .ciState" <<<"$bk_plus_sec")"
-    check "est: Wiz/GitGuardian timestamps excluded from pipeline_wall (uses path_est 60)" \
-        "60" "$(jq -r "$JQ_EST" <<<"$bk_plus_sec")"
+    check "est: Wiz/GitGuardian timestamps excluded from pipeline_wall (uses path_est 30)" \
+        "30" "$(jq -r "$JQ_EST" <<<"$bk_plus_sec")"
+    # Buildkite StatusContext.description carries exact finished duration (hours/minutes/seconds).
+    check "est: parses Buildkite StatusContext description (26s / 635s / 3723s / pending->path_est)" \
+        "26/635/3723/660" "$(
+            printf '%s/%s/%s/%s' \
+                "$(jq -r "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS","description":"Build #77 passed (26 seconds)"}],"files":[{"path":"README.md"}]}')" \
+                "$(jq -r "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS","description":"Build #70 passed (10 minutes, 35 seconds)"}],"files":[{"path":"skiplang/compiler/src/a.sk"}]}')" \
+                "$(jq -r "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"FAILURE","description":"Build #1 failed (1 hour, 2 minutes, 3 seconds)"}],"files":[{"path":"bin/merge-bot.sh"}]}')" \
+                "$(jq -r "$JQ_EST" <<<'{"statusCheckRollup":[{"__typename":"StatusContext","context":"buildkite/skip","state":"PENDING","description":"Build #79 started"}],"files":[{"path":"skiplang/compiler/src/a.sk"}]}')"
+        )"
+    check "est: leaf skiplang/* package heuristic (150s) vs pipeline generator (660s)" \
+        "150/660" "$(
+            printf '%s/%s' \
+                "$(jq -r "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":"skiplang/filin/src/Main.sk"}]}')" \
+                "$(jq -r "$JQ_EST" <<<'{"statusCheckRollup":[],"files":[{"path":".buildkite/generate_pipeline.py"}]}')"
+        )"
     check "wait-eval: reports stale on BEHIND with completed rollup after settle" \
         "stale" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_behind")"
     check "wait-eval: reports merged immediately even during settle window" \
@@ -388,7 +403,7 @@ cmd_selftest() {
         "[99]" "$(jq --arg owner SkipLabs --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN_RED_NOAUTO" <<<"$(jq '. + [{number: 99, title: "red no-auto", headRefName: "x", headRepositoryOwner: {login: "SkipLabs"}, labels: [], isDraft: false, autoMergeRequest: null, mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE", statusCheckRollup: [{__typename: "StatusContext", context: "ci/circleci: build", state: "FAILURE"}], files: []}]' <<<"$fx")" | jq -c '[.[].number]')"
 
     check "board: buckets (rebase first by est, then wait-merge, ci-running, ignored-red)" \
-        "6,13,2,9,8,7,1,11,10,12,3|rebase,rebase,rebase,rebase,rebase,rebase,wait-merge,ci-running,ci-running,ci-running,ignored-red" \
+        "6,9,13,2,8,7,1,11,10,12,3|rebase,rebase,rebase,rebase,rebase,rebase,wait-merge,ci-running,ci-running,ci-running,ignored-red" \
         "$(jq --arg base main --arg qlabel merge-queue "$JQ_DASH" <<<"$fx" | jq -r '[.[] | {n: .number, b: .bucket}] | ([.[].n] | join(",")) + "|" + ([.[].b] | join(","))')"
     check "board: stacked PRs land in dedicated stacked bucket with parent reason" \
         "20:stacked:base=#2,21:stacked:stacked-on=#2,22:rebase:" \
@@ -660,6 +675,37 @@ EOF
     local td_one_racer_out
     td_one_racer_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"wait-inflight","pr":2066,"count":1,"next":{"action":"idle"}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"only racer"}],"dash":[],"work":[],"log":[]}' 5 </dev/null)
     check "tui_draw: hides RACING section when only 1 PR is in-flight" "0" "$(grep -c 'RACING (up-to-date' <<<"$td_one_racer_out")"
+    # Buildkite single-line status + Wiz/GitGuardian security CheckRuns:
+    # 1) Security CheckRuns are excluded from CI checks (no misleading "3/4 checks").
+    local bk_run_fx='[{"number":79,"title":"bk running","baseRefName":"main","headRefName":"b79","author":{"login":"x"},"headRepositoryOwner":{"login":"mistralai"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","headRefOid":"h79","observedCiSeconds":660,"statusCheckRollup":[{"__typename":"CheckRun","name":"Wiz SAST Scanner","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"CheckRun","name":"Wiz Data Scanner","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"CheckRun","name":"GitGuardian Security Checks","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"StatusContext","context":"buildkite/skip","state":"PENDING","description":"Build #79 started","createdAt":"2026-12-16T10:00:00Z","targetUrl":"https://buildkite.com/mistralai/skip/builds/79"}],"files":[{"path":"skiplang/compiler/src/a.sk"}]}]'
+    local bk_dash_j
+    bk_dash_j=$(jq -c --arg base main --arg qlabel merge-queue "$JQ_DASH | .[0]" <<<"$bk_run_fx")
+    check "JQ_DASH: excludes Wiz/GitGuardian from CI check counts and identifies buildkite #79" \
+        "buildkite/0/1/79/3/3/660" \
+        "$(jq -r '[.checksKind, (.checksDone|tostring), (.checksTotal|tostring), (.bkBuild|tostring), (.secDone|tostring), (.secTotal|tostring), (.est|tostring)] | join("/")' <<<"$bk_dash_j")"
+    local td_bk_out
+    td_bk_out=$(COLUMNS=120 LINES=24 tui_draw "$(jq -nc --argjson row "$bk_dash_j" '{now:"2026-12-16T10:03:20Z",repo:"mistralai/skip",alive:"RUNNING (pid 1)",decision:{action:"idle"},dash:[$row],work:[],log:[]}')" 5 </dev/null)
+    check "tui_draw: single-line Buildkite shows bk #79 elapsed/~est instead of 3/4 checks" \
+        "1/0" "$(grep -c 'bk #79 3m20s/~11m' <<<"$td_bk_out")/$(grep -c '3/4 checks' <<<"$td_bk_out")"
+
+    # 2) With Buildkite API .bkJobs attached, shows real per-job progress ("14/34 jobs").
+    local bk_jobs_j
+    bk_jobs_j=$(jq -c --arg base main --arg qlabel merge-queue '.[0] += {bkJobs:{build:79,done:14,running:3,total:34}} | '"$JQ_DASH"' | .[0]' <<<"$bk_run_fx")
+    check "JQ_DASH: uses .bkJobs for checksKind=jobs and real 14/34 counts" \
+        "jobs/14/34/3" \
+        "$(jq -r '[.checksKind, (.checksDone|tostring), (.checksTotal|tostring), (.bkRunning|tostring)] | join("/")' <<<"$bk_jobs_j")"
+    local td_bkj_out
+    td_bkj_out=$(COLUMNS=120 LINES=24 tui_draw "$(jq -nc --argjson row "$bk_jobs_j" '{now:"2026-12-16T10:03:20Z",repo:"mistralai/skip",alive:"RUNNING (pid 1)",decision:{action:"idle"},dash:[$row],work:[],log:[]}')" 5 </dev/null)
+    check "tui_draw: renders Buildkite per-job progress as 14/34 jobs" \
+        "1" "$(grep -c '14/34 jobs' <<<"$td_bkj_out")"
+
+    # 3) Before Buildkite posts (only Wiz/GitGuardian completed), shows CI queued ~est.
+    local bk_q_fx='[{"number":80,"title":"bk queued","baseRefName":"main","headRefName":"b80","author":{"login":"x"},"headRepositoryOwner":{"login":"mistralai"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","headRefOid":"h80","observedCiSeconds":30,"statusCheckRollup":[{"__typename":"CheckRun","name":"Wiz SAST Scanner","status":"COMPLETED","conclusion":"SUCCESS"}],"files":[{"path":"README.md"}]}]'
+    local bk_q_j td_bkq_out
+    bk_q_j=$(jq -c --arg base main --arg qlabel merge-queue "$JQ_DASH | .[0]" <<<"$bk_q_fx")
+    td_bkq_out=$(COLUMNS=120 LINES=24 tui_draw "$(jq -nc --argjson row "$bk_q_j" '{now:"2026-12-16T10:00:05Z",repo:"mistralai/skip",alive:"RUNNING (pid 1)",decision:{action:"idle"},dash:[$row],work:[],log:[]}')" 5 </dev/null)
+    check "tui_draw: Wiz-only pending PR shows CI queued ~30s instead of 1/1 checks" \
+        "queued/1/0" "$(jq -r .checksKind <<<"$bk_q_j")/$(grep -c 'CI queued ~30s' <<<"$td_bkq_out")/$(grep -c '1/1 checks' <<<"$td_bkq_out")"
     check "tui_draw: renders prominent DAEMON RUNNING banner and header badge" "1/1" \
         "$(grep -c '● DAEMON RUNNING (pid 1)' <<<"$td_inf_out")/$(grep -c '\[RUNNING\]' <<<"$td_inf_out")"
     local td_stale td_stale_out td_err_out

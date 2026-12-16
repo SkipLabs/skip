@@ -114,6 +114,11 @@
 #   MERGE_BOT_NOTIFY         Optional alert when a PR is un-queued for human
 #                            intervention: 1 (macOS Notification / notify-send),
 #                            bell (terminal BEL), or 0 (default: off)
+#   BUILDKITE_API_TOKEN      Optional Buildkite API token (`read_builds` scope;
+#                            also read from MERGE_BOT_BUILDKITE_TOKEN or
+#                            ~/.config/bk.yaml). When set, pending Buildkite
+#                            builds show live per-job counts (`14/34 jobs`);
+#                            otherwise they show `bk #<num> <elapsed>/~<est>`.
 #   -h, --help           Show this help
 #
 # Exit codes: 0 ok/merged, 1 usage error, 10 conflicts or non-trivial skip,
@@ -421,18 +426,19 @@ record_history() { # $1=pr $2=outcome $3=detail [$4=duration_s]
 # with `$p` (the array of changed file paths) in scope, returning the expected
 # CI seconds.
 default_path_est_body() {
-    # Calibrated from recent CI wall-clock runs on mistralai/skip:
-    # docs ~0-65s, bin/fast-checks ~92-109s, sql ~172-271s,
-    # skipruntime-ts/examples ~242-384s, prelude ~707-924s,
-    # compiler/skargo ~1066-1684s.
+    # Calibrated from live Buildkite wall-clock runs on mistralai/skip
+    # (with Azure Blob caches + ACR CI image + parallel shards):
+    # docs ~22-26s, bin/fast-checks ~49-64s, leaf skiplang/* ~90-180s,
+    # sql ~150-180s, skipruntime-ts/examples ~160-210s,
+    # compiler/prelude/skargo/pipeline ~575-770s (~10-13m).
     # shellcheck disable=SC2016 # single quotes intentional: jq program, not shell
-    printf '%s' 'if ($p | length) == 0 then 600
-   elif ($p | all(test("\\.md$|^www/|^rfc/|^docs/|^\\.github/|^CHANGELOG"))) then 60
-   elif ($p | any(test("^skiplang/(compiler|skargo)/"))) then 1500
-   elif ($p | any(test("^skiplang/|^Dockerfile|^docker-bake"))) then 900
-   elif ($p | any(test("^skipruntime-ts/|^packages/|^examples/"))) then 360
-   elif ($p | any(test("^sql/"))) then 240
-   else 120 end'
+    printf '%s' 'if ($p | length) == 0 then 300
+   elif ($p | all(test("\\.md$|\\.mdx$|^docs/|^\\.github/|^\\.gitignore$|^CHANGELOG|^LICENSE"))) then 30
+   elif ($p | any(test("^skiplang/(compiler|prelude|skargo)/|^Dockerfile|^docker-bake|^\\.buildkite/generate_pipeline\\.|^bin/ci_select_jobs\\.sh$"))) then 660
+   elif ($p | any(test("^skipruntime-ts/|^examples/"))) then 210
+   elif ($p | any(test("^sql/"))) then 180
+   elif ($p | any(test("^skiplang/"))) then 150
+   else 60 end'
 }
 
 build_jq_defs() { # $1 = path_est body; sets JQ_DEFS
@@ -465,22 +471,82 @@ def ci_state:
   else "green" end;
 def needs_rebase:
   (.mergeStateStatus | IN("BEHIND", "DIRTY", "UNKNOWN")) or (.mergeable == "CONFLICTING");
+def is_security_check:
+  .__typename == "CheckRun"
+  and ((.name // "") | (startswith("Wiz ") or startswith("GitGuardian")));
+def ci_rollup:
+  [ rollup[]? | select(is_security_check | not) ];
+def sec_rollup:
+  [ rollup[]? | select(is_security_check) ];
+def ci_pending_checks:
+  [ ci_rollup[]? | select(
+      (.__typename == "StatusContext" and ((.state // "") | IN("PENDING", "EXPECTED", "REQUESTED")))
+      or (.__typename == "CheckRun"
+          and ((.status // "") | IN("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED")))
+    ) ];
+def sec_pending_checks:
+  [ sec_rollup[]? | select(
+      (.status // "") | IN("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED")
+    ) ];
+def bk_ctx:
+  [ rollup[]?
+    | select(.__typename == "StatusContext" and ((.context // "") | startswith("buildkite/")))
+  ] | first // null;
+def bk_build_num:
+  (.bkJobs.build // null) // (
+    bk_ctx as $b |
+    if $b == null then null
+    else
+      ((($b.targetUrl // "") | capture("/builds/(?<n>[0-9]+)")? | .n | tonumber) //
+       (($b.description // "") | capture("Build #(?<n>[0-9]+)")? | .n | tonumber) // null)
+    end
+  );
+def bk_started_at:
+  (bk_ctx as $b | if $b == null then null else ($b.createdAt // $b.startedAt // null) end);
+def ci_checks_done:
+  if (.bkJobs.total // 0) > 0 then (.bkJobs.done // 0)
+  else ((ci_rollup | length) - (ci_pending_checks | length)) end;
+def ci_checks_total:
+  if (.bkJobs.total // 0) > 0 then (.bkJobs.total // 0)
+  else (ci_rollup | length) end;
+def ci_checks_kind:
+  if (.bkJobs.total // 0) > 0 then "jobs"
+  elif (ci_rollup | length) == 0 then "queued"
+  elif ((ci_rollup | length) == 1 and bk_ctx != null) then "buildkite"
+  else "checks" end;
 def wall_rollup:
   # Exclude SKIPPED/NEUTRAL CheckRuns and org-wide security scanners (Wiz,
   # GitGuardian) so non-CI CheckRuns completing before or after the Buildkite
   # StatusContext do not skew pipeline_wall.
   [ rollup[]? | select(
-      (.__typename != "CheckRun")
-      or (((.conclusion // "") | IN("SKIPPED", "NEUTRAL") | not)
-          and ((.name // "") | (startswith("Wiz ") or startswith("GitGuardian")) | not))
+      (is_security_check | not)
+      and ((.__typename != "CheckRun") or ((.conclusion // "") | IN("SKIPPED", "NEUTRAL") | not))
     ) ];
+def bk_desc_seconds:
+  # Buildkite posts a single StatusContext whose description carries the exact
+  # finished build duration, e.g. "Build #75 passed (9 minutes, 37 seconds)"
+  # or "Build #77 passed (26 seconds)".
+  [ rollup[]?
+    | select(.__typename == "StatusContext"
+             and ((.context // "") | startswith("buildkite/"))
+             and (.description != null))
+    | .description
+    | capture("\\((?<dur>[^)]+)\\)")?
+    | .dur
+    | (([scan("([0-9]+)\\s+hours?") | .[0] | tonumber] | add // 0) * 3600)
+      + (([scan("([0-9]+)\\s+minutes?") | .[0] | tonumber] | add // 0) * 60)
+      + ([scan("([0-9]+)\\s+seconds?") | .[0] | tonumber] | add // 0)
+    | select(. > 0)
+  ] | first // null;
 def pipeline_wall:
-  (wall_rollup as $r |
-   [$r[] | (.startedAt // .createdAt // empty)] as $s |
-   [$r[] | (.completedAt // .createdAt // .startedAt // empty)] as $e |
-   if (($s | length) > 0 and ($e | length) > 0)
-   then (($e | max | fromdateiso8601) - ($s | min | fromdateiso8601))
-   else null end);
+  bk_desc_seconds // (
+    wall_rollup as $r |
+    [$r[] | (.startedAt // .createdAt // empty)] as $s |
+    [$r[] | (.completedAt // .createdAt // .startedAt // empty)] as $e |
+    if (($s | length) > 0 and ($e | length) > 0)
+    then (($e | max | fromdateiso8601) - ($s | min | fromdateiso8601))
+    else null end
+  );
 def path_est:
   ([.files[]?.path // empty] as $p |
    '"$1"');
@@ -489,8 +555,8 @@ def ci_est:
   # partial timestamps would under-estimate a running pipeline. Fall back to
   # any previously observed completed CI duration for this PR, then path_est.
   (if ci_state != "pending" then pipeline_wall else null end) as $w |
-  if ($w // 0) > 0 then (if $w < 60 then 60 else $w end)
-  elif (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 60 then 60 else .observedCiSeconds end)
+  if ($w // 0) > 0 then (if $w < 15 then 15 else $w end)
+  elif (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 15 then 15 else .observedCiSeconds end)
   else path_est end;
 def has_queue_label($ql):
   ($ql != "") and (([.labels[]?.name // ""] | index($ql)) != null);
@@ -658,8 +724,14 @@ JQ_INFLIGHT="$JQ_DEFS"'
   | {
       number, title, branch: .headRefName, headRefOid, mergeStateStatus,
       expectedCiSeconds: ci_est,
-      checksDone: ((rollup | length) - (pending_checks | length)),
-      checksTotal: (rollup | length)
+      checksDone: ci_checks_done,
+      checksTotal: ci_checks_total,
+      checksKind: ci_checks_kind,
+      bkBuild: bk_build_num,
+      bkRunning: (.bkJobs.running // 0),
+      bkStartedAt: bk_started_at,
+      secDone: ((sec_rollup | length) - (sec_pending_checks | length)),
+      secTotal: (sec_rollup | length)
     }
 ] | sort_by(-(.expectedCiSeconds // 0), .number)'
 
@@ -741,7 +813,15 @@ has_ci_context as $has_ci |
   mss: $mss,
   mergeable: $mbl,
   pending: $pend,
-  checks_done: ($rlen - $pend),
+  checks_done: ci_checks_done,
+  checks_total: ci_checks_total,
+  checks_kind: ci_checks_kind,
+  bk_build: bk_build_num,
+  bk_running: (.bkJobs.running // 0),
+  bk_started_at: bk_started_at,
+  sec_done: ((sec_rollup | length) - (sec_pending_checks | length)),
+  sec_total: (sec_rollup | length),
+  est: ci_est,
   head_matches: $head_ok,
   rollup_len: $rlen
 }'
@@ -767,8 +847,14 @@ JQ_DASH="$JQ_DEFS"'
       mss: .mergeStateStatus,
       ci: $cs,
       failed: failed_checks,
-      checksDone: ((rollup | length) - (pending_checks | length)),
-      checksTotal: (rollup | length),
+      checksDone: ci_checks_done,
+      checksTotal: ci_checks_total,
+      checksKind: ci_checks_kind,
+      bkBuild: bk_build_num,
+      bkRunning: (.bkJobs.running // 0),
+      bkStartedAt: bk_started_at,
+      secDone: ((sec_rollup | length) - (sec_pending_checks | length)),
+      secTotal: (sec_rollup | length),
       est: ci_est,
       hasAuto: (.autoMergeRequest != null),
       hasLabel: has_queue_label($qlabel),
@@ -842,7 +928,7 @@ read_ci_observed() { # echoes JSON object {"<pr>": <seconds>, ...} from $STATE_D
 record_ci_duration() { # $1 = pr, $2 = elapsed seconds
     local n=$1 sec=$2 f="$STATE_DIR/ci-observed.json" cur tmp
     [[ "$n" =~ ^[0-9]+$ && "$sec" =~ ^[0-9]+$ ]] || return 0
-    [ "$sec" -ge 30 ] || return 0
+    [ "$sec" -ge 15 ] || return 0
     mkdir -p "$STATE_DIR"
     cur=$(read_ci_observed)
     tmp="$f.tmp.$$"
@@ -866,6 +952,142 @@ attach_observed_ci() { # stdin = PR array JSON; attaches .observedCiSeconds from
     fi
 }
 
+# Merge StatusContext.description (which `gh pr list/view --json statusCheckRollup`
+# omits) via a single lightweight GitHub GraphQL query so Buildkite's exact
+# finished duration ("Build #N passed (9 minutes, 37 seconds)") and build
+# number/state are available without needing a Buildkite API token.
+attach_buildkite_statuses() { # stdin = PR array JSON (or single PR JSON with $1="single" $2=pr_num)
+    local mode=${1:-list} pr_num=${2:-} input owner name gql raw
+    input=$(cat)
+    [ -n "${REPO:-}" ] || { printf '%s' "$input"; return 0; }
+    owner=${REPO%%/*}
+    name=${REPO#*/}
+    if [ "$mode" = "single" ] && [[ "$pr_num" =~ ^[0-9]+$ ]]; then
+        # shellcheck disable=SC2016 # GraphQL variables, not shell
+        gql='query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){pullRequest(number:$num){commits(last:1){nodes{commit{statusCheckRollup{contexts(first:40){nodes{__typename ... on StatusContext{context state description createdAt targetUrl}}}}}}}}}}'
+        raw=$(gh_retry api graphql -f query="$gql" -f owner="$owner" -f name="$name" -F num="$pr_num" 2>/dev/null || true)
+        if [ -n "$raw" ] && jq -e '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes' <<<"$raw" >/dev/null 2>&1; then
+            local ctxs
+            ctxs=$(jq -c '[.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[] | select(.__typename == "StatusContext")] | map({key: .context, value: .}) | from_entries' <<<"$raw" 2>/dev/null || echo '{}')
+            printf '%s' "$input" | jq --argjson cm "$ctxs" '
+                .statusCheckRollup = [(.statusCheckRollup // [])[] |
+                    if .__typename == "StatusContext" and ($cm[.context] != null) then
+                        . + {description: ($cm[.context].description // .description),
+                             createdAt: ($cm[.context].createdAt // .createdAt),
+                             targetUrl: ($cm[.context].targetUrl // .targetUrl)}
+                    else . end]'
+            return 0
+        fi
+        printf '%s' "$input"
+        return 0
+    fi
+    # shellcheck disable=SC2016 # GraphQL variables, not shell
+    gql='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100){nodes{number commits(last:1){nodes{commit{statusCheckRollup{contexts(first:40){nodes{__typename ... on StatusContext{context state description createdAt targetUrl}}}}}}}}}}}'
+    raw=$(gh_retry api graphql -f query="$gql" -f owner="$owner" -f name="$name" 2>/dev/null || true)
+    if [ -n "$raw" ] && jq -e '.data.repository.pullRequests.nodes' <<<"$raw" >/dev/null 2>&1; then
+        local by_pr
+        by_pr=$(jq -c '
+            [.data.repository.pullRequests.nodes[] | {
+                key: (.number | tostring),
+                value: ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]? | select(.__typename == "StatusContext")] | map({key: .context, value: .}) | from_entries)
+            }] | from_entries' <<<"$raw" 2>/dev/null || echo '{}')
+        printf '%s' "$input" | jq --argjson bp "$by_pr" '[.[] |
+            ($bp[(.number | tostring)] // {}) as $cm |
+            .statusCheckRollup = [(.statusCheckRollup // [])[] |
+                if .__typename == "StatusContext" and ($cm[.context] != null) then
+                    . + {description: ($cm[.context].description // .description),
+                         createdAt: ($cm[.context].createdAt // .createdAt),
+                         targetUrl: ($cm[.context].targetUrl // .targetUrl)}
+                else . end]]'
+        return 0
+    fi
+    printf '%s' "$input"
+}
+
+
+# Optional Buildkite API token lookup for live per-job counts (read_builds scope).
+# Checks MERGE_BOT_BUILDKITE_TOKEN, BUILDKITE_API_TOKEN, then ~/.config/bk.yaml.
+read_buildkite_token() {
+    if [ -n "${MERGE_BOT_BUILDKITE_TOKEN:-}" ]; then
+        printf '%s' "$MERGE_BOT_BUILDKITE_TOKEN"
+        return 0
+    fi
+    if [ -n "${BUILDKITE_API_TOKEN:-}" ]; then
+        printf '%s' "$BUILDKITE_API_TOKEN"
+        return 0
+    fi
+    local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/bk.yaml" tok=""
+    if [ -f "$cfg" ]; then
+        tok=$(awk '/^[[:space:]]*(api_token|token):[[:space:]]*/ { sub(/^[[:space:]]*(api_token|token):[[:space:]]*/, ""); gsub(/^["'\'']|["'\'']$/, ""); print; exit }' "$cfg" 2>/dev/null || true)
+        [ -n "$tok" ] && printf '%s' "$tok"
+    fi
+}
+
+# Fetch live script-job counts for pending Buildkite builds when a token is
+# configured. Gracefully no-ops if no token is present or on any HTTP error.
+enrich_buildkite_jobs() { # stdin = PR array JSON (or single PR JSON with $1="single")
+    local mode=${1:-list} input tok
+    input=$(cat)
+    tok=$(read_buildkite_token)
+    if [ -z "$tok" ] || ! command -v curl >/dev/null 2>&1; then
+        printf '%s' "$input"
+        return 0
+    fi
+    local targets
+    if [ "$mode" = "single" ]; then
+        targets=$(jq -r '[.statusCheckRollup[]? | select(.__typename == "StatusContext" and ((.context // "") | startswith("buildkite/")) and ((.state // "") | IN("PENDING","EXPECTED","REQUESTED")) and (.targetUrl != null)) | .targetUrl] | first // empty' <<<"$input" 2>/dev/null || true)
+        if [[ "$targets" =~ ^https://buildkite\.com/([^/]+)/([^/]+)/builds/([0-9]+) ]]; then
+            local org="${BASH_REMATCH[1]}" pipe="${BASH_REMATCH[2]}" bnum="${BASH_REMATCH[3]}" resp jobs_j
+            resp=$(curl -fsS --max-time 3 -H "Authorization: Bearer $tok" \
+                "https://api.buildkite.com/v2/organizations/$org/pipelines/$pipe/builds/$bnum" 2>/dev/null || true)
+            if [ -n "$resp" ] && jq -e '.jobs | type == "array"' <<<"$resp" >/dev/null 2>&1; then
+                jobs_j=$(jq -c --argjson bnum "$bnum" '
+                    [.jobs[] | select(.type == "script")] as $js |
+                    {
+                      build: $bnum,
+                      total: ($js | length),
+                      done: ([$js[] | select((.state // "") | IN("passed","failed","canceled","skipped","timed_out","broken"))] | length),
+                      running: ([$js[] | select((.state // "") | IN("running","assigned","accepted"))] | length)
+                    }' <<<"$resp" 2>/dev/null || true)
+                if [ -n "$jobs_j" ]; then
+                    printf '%s' "$input" | jq --argjson bj "$jobs_j" '. + {bkJobs: $bj}'
+                    return 0
+                fi
+            fi
+        fi
+        printf '%s' "$input"
+        return 0
+    fi
+    local job_map='{}' count=0 num url
+    while IFS=$'\t' read -r num url; do
+        if [ -z "$num" ] || [ -z "$url" ]; then continue; fi
+        [ "$count" -lt 6 ] || break
+        if [[ "$url" =~ ^https://buildkite\.com/([^/]+)/([^/]+)/builds/([0-9]+) ]]; then
+            local org="${BASH_REMATCH[1]}" pipe="${BASH_REMATCH[2]}" bnum="${BASH_REMATCH[3]}" resp jobs_j
+            resp=$(curl -fsS --max-time 3 -H "Authorization: Bearer $tok" \
+                "https://api.buildkite.com/v2/organizations/$org/pipelines/$pipe/builds/$bnum" 2>/dev/null || true)
+            if [ -n "$resp" ] && jq -e '.jobs | type == "array"' <<<"$resp" >/dev/null 2>&1; then
+                jobs_j=$(jq -c --argjson bnum "$bnum" '
+                    [.jobs[] | select(.type == "script")] as $js |
+                    {
+                      build: $bnum,
+                      total: ($js | length),
+                      done: ([$js[] | select((.state // "") | IN("passed","failed","canceled","skipped","timed_out","broken"))] | length),
+                      running: ([$js[] | select((.state // "") | IN("running","assigned","accepted"))] | length)
+                    }' <<<"$resp" 2>/dev/null || true)
+                if [ -n "$jobs_j" ]; then
+                    job_map=$(jq -c --arg k "$num" --argjson v "$jobs_j" '.[$k] = $v' <<<"$job_map")
+                fi
+            fi
+            count=$((count + 1))
+        fi
+    done < <(jq -r '.[] | select((.statusCheckRollup // []) | any(.__typename == "StatusContext" and ((.context // "") | startswith("buildkite/")) and ((.state // "") | IN("PENDING","EXPECTED","REQUESTED")))) | [(.number|tostring), ([.statusCheckRollup[] | select(.__typename == "StatusContext" and ((.context // "") | startswith("buildkite/")) and (.targetUrl != null)) | .targetUrl][0] // "")] | @tsv' <<<"$input" 2>/dev/null || true)
+    if [ "$job_map" = '{}' ]; then
+        printf '%s' "$input"
+    else
+        printf '%s' "$input" | jq --argjson jm "$job_map" '[.[] | if $jm[(.number|tostring)] != null then . + {bkJobs: $jm[(.number|tostring)]} else . end]'
+    fi
+}
 scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes the selected PR array
     local jqprog=$1 owner skip_json prs
     owner=${REPO%%/*}
@@ -879,7 +1101,7 @@ scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes 
     if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
         return 1
     fi
-    prs=$(printf '%s' "$prs" | attach_observed_ci)
+    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs | attach_observed_ci)
     printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$jqprog"
 }
 
@@ -1022,7 +1244,7 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
         return 1
     fi
-    prs=$(printf '%s' "$prs" | attach_observed_ci)
+    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | enrich_buildkite_jobs | attach_observed_ci)
     inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
     scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     local act_pr=""
@@ -1110,6 +1332,12 @@ cmd_board() {
             "  #\(.number)  \(.bucket)\t" +
             (if .bucket == "ignored-red" then "failed: \(.failed | join(","))"
              elif .bucket == "stacked" then (.stackedReason // "stacked")
+             elif .bucket == "ci-running" then
+               (if (.checksKind // "") == "jobs" then "\(.checksDone)/\(.checksTotal) jobs (est=\(.est)s)"
+                elif (.checksKind // "") == "buildkite" then "bk" + (if .bkBuild != null then " #\(.bkBuild)" else "" end) + " (est=\(.est)s)"
+                elif (.checksKind // "") == "queued" then "CI queued (est=\(.est)s)"
+                elif (.checksTotal // 0) > 0 then "\(.checksDone)/\(.checksTotal) checks (est=\(.est)s)"
+                else "est-CI=\(.est)s" end)
              else "est-CI=\(.est)s" end) +
             "\t\(.mss)\t\(.title)"' <<<"$d"
     fi
@@ -1148,6 +1376,68 @@ tui_fmt_dur() { # $1=seconds -> human-readable duration (45s, 2m, 1m44s, 1h05m)
         local h=$((s / 3600)) m=$(((s % 3600) / 60))
         printf '%dh%02dm' "$h" "$m"
     fi
+}
+
+tui_iso_elapsed() { # $1=start ISO8601 UTC [$2=now ISO8601 UTC] -> non-negative elapsed seconds or empty
+    local start_iso=${1:-} now_iso=${2:-} el
+    [ -n "$start_iso" ] && [ "$start_iso" != "null" ] && [ "$start_iso" != "-" ] || return 0
+    if [ -n "$now_iso" ] && [ "$now_iso" != "null" ]; then
+        el=$(jq -rn --arg s "$start_iso" --arg n "$now_iso" '(($n | fromdateiso8601) - ($s | fromdateiso8601)) | floor' 2>/dev/null || true)
+    else
+        el=$(jq -rn --arg s "$start_iso" '(now - ($s | fromdateiso8601)) | floor' 2>/dev/null || true)
+    fi
+    if [[ "$el" =~ ^-?[0-9]+$ ]]; then
+        [ "$el" -lt 0 ] && el=0
+        printf '%s' "$el"
+    fi
+}
+
+# Format CI progress cleanly for both single-line Buildkite statuses and
+# multi-check CI pipelines:
+#   $1=kind (jobs|buildkite|queued|checks) $2=done $3=total $4=bk_build
+#   $5=bk_running $6=bk_started_at $7=est_s $8=now_iso [$9=verbose (0|1)]
+tui_fmt_ci_progress() {
+    local kind=${1:-checks} cdone=${2:-0} ctot=${3:-0} bkb=${4:-} bkrun=${5:-0} bkstart=${6:-} est=${7:-0} now_iso=${8:-} verbose=${9:-0}
+    [ "$bkb" = "null" ] || [ "$bkb" = "-" ] && bkb=""
+    [ "$bkstart" = "null" ] || [ "$bkstart" = "-" ] && bkstart=""
+    case "$kind" in
+        jobs)
+            if [ "$verbose" = "1" ] && [ "${bkrun:-0}" -gt 0 ]; then
+                printf '%s/%s jobs (%s running)' "$cdone" "$ctot" "$bkrun"
+            else
+                printf '%s/%s jobs' "$cdone" "$ctot"
+            fi
+            ;;
+        buildkite)
+            local el="" prefix="bk"
+            [ -n "$bkb" ] && prefix="bk #$bkb"
+            [ "$verbose" = "1" ] && { prefix="buildkite"; [ -n "$bkb" ] && prefix="buildkite #$bkb"; }
+            el=$(tui_iso_elapsed "$bkstart" "$now_iso")
+            if [ -n "$el" ] && [ "${est:-0}" -gt 0 ]; then
+                printf '%s %s/~%s' "$prefix" "$(tui_fmt_dur "$el")" "$(tui_fmt_dur "$est")"
+            elif [ -n "$el" ]; then
+                printf '%s %s' "$prefix" "$(tui_fmt_dur "$el")"
+            elif [ "${est:-0}" -gt 0 ]; then
+                printf '%s ~%s' "$prefix" "$(tui_fmt_dur "$est")"
+            else
+                printf '%s running' "$prefix"
+            fi
+            ;;
+        queued)
+            if [ "${est:-0}" -gt 0 ]; then
+                printf 'CI queued ~%s' "$(tui_fmt_dur "$est")"
+            else
+                printf 'CI queued'
+            fi
+            ;;
+        *)
+            if [ "${ctot:-0}" -gt 0 ]; then
+                printf '%s/%s checks' "$cdone" "$ctot"
+            elif [ "${est:-0}" -gt 0 ]; then
+                printf 'est=%s' "$(tui_fmt_dur "$est")"
+            fi
+            ;;
+    esac
 }
 
 tui_fit() { # $1=string $2=width -> string truncated/padded to exactly width chars
@@ -1459,7 +1749,8 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
     local act pr est bucket num mss title line plain col wname head branch dirty
     # daemon status banner + current action line (what the running bot is doing right now)
     local cur_act cur_el alive_str paused_str bot_badge="STOPPED" daemon_line
-    local t_merged t_failed dep_open_cnt today_str=""
+    local t_merged t_failed dep_open_cnt today_str="" now_iso
+    now_iso=$(jq -r '.now // ""' <<<"$d")
     cur_act=$(jq -r '.current_action // ""' <<<"$d")
     cur_el=$(jq -r '.current_action_elapsed_s // ""' <<<"$d")
     alive_str=$(jq -r '.alive // ""' <<<"$d")
@@ -1690,7 +1981,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         if [ -z "$dj" ]; then
             tui_push_wrapped "" "  PR #$UI_SEL_PR is no longer in the queue" "$cw" "  "
         else
-            local d_title d_author d_branch d_head d_bkt d_mss d_ci d_est d_cdone d_ctot d_via d_sreason
+            local d_title d_author d_branch d_head d_bkt d_mss d_ci d_est d_cdone d_ctot d_ckind d_bkb d_bkrun d_bkst d_sdone d_stot d_via d_sreason d_cistr
             d_title=$(jq -r '.title // ""' <<<"$dj")
             d_author=$(jq -r '.author // "?"' <<<"$dj")
             d_branch=$(jq -r '.branch // "?"' <<<"$dj")
@@ -1701,12 +1992,23 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             d_est=$(jq -r '.est // 0' <<<"$dj")
             d_cdone=$(jq -r '.checksDone // 0' <<<"$dj")
             d_ctot=$(jq -r '.checksTotal // 0' <<<"$dj")
+            d_ckind=$(jq -r '.checksKind // "checks"' <<<"$dj")
+            d_bkb=$(jq -r '.bkBuild // ""' <<<"$dj")
+            d_bkrun=$(jq -r '.bkRunning // 0' <<<"$dj")
+            d_bkst=$(jq -r '.bkStartedAt // ""' <<<"$dj")
+            d_sdone=$(jq -r '.secDone // 0' <<<"$dj")
+            d_stot=$(jq -r '.secTotal // 0' <<<"$dj")
             d_sreason=$(jq -r '.stackedReason // ""' <<<"$dj")
             d_via=$(jq -r 'if (.hasAuto // false) and (.hasLabel // false) then "auto+label" elif (.viaLabel // false) or (.hasLabel // false) then "label" else "auto" end' <<<"$dj")
+            d_cistr=$(tui_fmt_ci_progress "$d_ckind" "$d_cdone" "$d_ctot" "$d_bkb" "$d_bkrun" "$d_bkst" "$d_est" "$now_iso" 1)
+            [ "${d_stot:-0}" -gt 0 ] && d_cistr="${d_cistr}; ${d_sdone}/${d_stot} security"
             tui_push_wrapped "${C_BOLD}" "  #$UI_SEL_PR  $d_title" "$cw" "    "
             tui_push_wrapped "" "  Author: @$d_author   Branch: $d_branch   Head: $d_head" "$cw" "    "
             tui_push_wrapped "" "  Bucket: $d_bkt   Queue: $d_via   Merge: $d_mss" "$cw" "    "
-            tui_push_wrapped "" "  CI: $d_ci (${d_cdone}/${d_ctot} checks)   Est: $(tui_fmt_dur "$d_est")" "$cw" "    "
+            tui_push_wrapped "" "  CI: $d_ci ($d_cistr)   Est: $(tui_fmt_dur "$d_est")" "$cw" "    "
+            if [ "$d_ckind" = "buildkite" ] && [ "$d_ci" = "pending" ] && [ -z "$(read_buildkite_token)" ]; then
+                tui_push_wrapped "${C_DIM}" "  Tip: set BUILDKITE_API_TOKEN (read_builds) for live per-job counts" "$cw" "    "
+            fi
             if [ -n "$d_sreason" ]; then
                 tui_push_wrapped "${C_CYAN}" "  Stacked: $d_sreason" "$cw" "    "
             fi
@@ -1827,18 +2129,16 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
         fi
     else
         local -a racing_rows=()
-        while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), ((.checksDone // 0)|tostring), ((.checksTotal // 0)|tostring), .title] | @tsv' <<<"$d")
+        while IFS= read -r line; do racing_rows+=("$line"); done < <(jq -r '(.racing // [])[] | [(.number|tostring), (.mergeStateStatus // ""), ((.checksDone // 0)|tostring), ((.checksTotal // 0)|tostring), (.checksKind // "checks"), ((.bkBuild // "-")|tostring), ((.bkRunning // 0)|tostring), (.bkStartedAt // "-"), ((.expectedCiSeconds // 0)|tostring), .title] | @tsv' <<<"$d")
         if [ "${#racing_rows[@]}" -gt 1 ]; then
             frame+=("$(tui_hline '├' ' RACING (up-to-date + auto-merge + CI running) ' '┤' "$W")")
-            local w_rpr=4 w_rmss=7 w_rchk=0 rnum rmss rdone rtot rchk rtitle rline rindent
+            local w_rpr=4 w_rmss=7 w_rchk=0 rnum rmss rdone rtot rkind rbkb rbkrun rbkst rest rchk rtitle rline rindent
             for line in "${racing_rows[@]}"; do
-                IFS=$'\t' read -r rnum rmss rdone rtot rtitle <<<"$line"
+                IFS=$'\t' read -r rnum rmss rdone rtot rkind rbkb rbkrun rbkst rest rtitle <<<"$line"
                 [ $((${#rnum} + 1)) -gt "$w_rpr" ] && w_rpr=$((${#rnum} + 1))
                 [ "${#rmss}" -gt "$w_rmss" ] && w_rmss=${#rmss}
-                if [ "${rtot:-0}" -gt 0 ]; then
-                    rchk="${rdone}/${rtot} checks"
-                    [ "${#rchk}" -gt "$w_rchk" ] && w_rchk=${#rchk}
-                fi
+                rchk=$(tui_fmt_ci_progress "$rkind" "$rdone" "$rtot" "$rbkb" "$rbkrun" "$rbkst" "$rest" "$now_iso" 0)
+                [ "${#rchk}" -gt "$w_rchk" ] && w_rchk=${#rchk}
             done
             if [ "$w_rchk" -gt 0 ]; then
                 printf -v rindent '%*s' "$((2 + w_rpr + 2 + w_rchk + 2 + w_rmss + 2))" ""
@@ -1846,10 +2146,9 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 printf -v rindent '%*s' "$((2 + w_rpr + 2 + w_rmss + 2))" ""
             fi
             for line in "${racing_rows[@]}"; do
-                IFS=$'\t' read -r rnum rmss rdone rtot rtitle <<<"$line"
+                IFS=$'\t' read -r rnum rmss rdone rtot rkind rbkb rbkrun rbkst rest rtitle <<<"$line"
                 if [ "$w_rchk" -gt 0 ]; then
-                    rchk=""
-                    [ "${rtot:-0}" -gt 0 ] && rchk="${rdone}/${rtot} checks"
+                    rchk=$(tui_fmt_ci_progress "$rkind" "$rdone" "$rtot" "$rbkb" "$rbkrun" "$rbkst" "$rest" "$now_iso" 0)
                     printf -v rline '  %-*s  %-*s  %-*s  %s' "$w_rpr" "#$rnum" "$w_rchk" "$rchk" "$w_rmss" "$rmss" "$rtitle"
                 else
                     printf -v rline '  %-*s  %-*s  %s' "$w_rpr" "#$rnum" "$w_rmss" "$rmss" "$rtitle"
@@ -1858,7 +2157,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             done
         fi
         local -a rows=()
-        local sreason cdone ctot failed_s via_s idx=0
+        local sreason cdone ctot ckind bkb bkrun bkst failed_s via_s idx=0
         while IFS= read -r line; do rows+=("$line"); done < <(jq -r --arg act_pr "$act_pr" '(.dash // [])[] | select(($act_pr == "") or ((.number | tostring) != $act_pr)) | [
             .bucket,
             (.number|tostring),
@@ -1867,6 +2166,10 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             (.stackedReason // "-"),
             ((.checksDone // 0)|tostring),
             ((.checksTotal // 0)|tostring),
+            (.checksKind // "checks"),
+            ((.bkBuild // "-")|tostring),
+            ((.bkRunning // 0)|tostring),
+            (.bkStartedAt // "-"),
             (if ((.failed // []) | length) > 0 then
                 ((.failed[0] | sub("^(ci/circleci: |buildkite/)"; "")) + (if ((.failed | length) > 1) then " +\((.failed | length) - 1)" else "" end))
              else "-" end),
@@ -1904,7 +2207,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
             [ "$cw" -lt 88 ] && show_via=0
             [ "$cw" -lt 74 ] && show_mss=0
             for line in ${rows[@]+"${rows[@]}"}; do
-                IFS=$'\t' read -r bucket num est mss sreason cdone ctot failed_s via_s title <<<"$line"
+                IFS=$'\t' read -r bucket num est mss sreason cdone ctot ckind bkb bkrun bkst failed_s via_s title <<<"$line"
                 [ $((${#num} + 1)) -gt "$w_pr" ] && w_pr=$((${#num} + 1))
                 [ "${#bucket}" -gt "$w_bkt" ] && w_bkt=${#bucket}
                 [ "${#via_s}" -gt "$w_via" ] && w_via=${#via_s}
@@ -1917,8 +2220,9 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 elif [ "$bucket" = "stacked" ]; then
                     det=$sreason
                     [ "$det" = "-" ] && det="stacked"
-                elif [ "$bucket" = "ci-running" ] && [ "${ctot:-0}" -gt 0 ]; then
-                    det="${cdone}/${ctot} checks"
+                elif [ "$bucket" = "ci-running" ]; then
+                    det=$(tui_fmt_ci_progress "$ckind" "$cdone" "$ctot" "$bkb" "$bkrun" "$bkst" "$est" "$now_iso" 0)
+                    [ -n "$det" ] || det="est=$(tui_fmt_dur "$est")"
                 else
                     det="est=$(tui_fmt_dur "$est")"
                 fi
@@ -1945,7 +2249,7 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 frame+=("│ ${C_DIM}$(tui_fit "$hdr" "$cw")${C_RESET} │")
             fi
             for line in ${rows[@]+"${rows[@]}"}; do
-                IFS=$'\t' read -r bucket num est mss sreason cdone ctot failed_s via_s title <<<"$line"
+                IFS=$'\t' read -r bucket num est mss sreason cdone ctot ckind bkb bkrun bkst failed_s via_s title <<<"$line"
                 local col="$C_RESET" prefix="  "
                 case "$bucket" in
                     rebase) col="$C_YELLOW" ;;
@@ -1968,8 +2272,9 @@ tui_draw() { # $1=board_data json $2=refresh seconds; renders one full-screen fr
                 elif [ "$bucket" = "stacked" ]; then
                     det=$sreason
                     [ "$det" = "-" ] && det="stacked"
-                elif [ "$bucket" = "ci-running" ] && [ "${ctot:-0}" -gt 0 ]; then
-                    det="${cdone}/${ctot} checks"
+                elif [ "$bucket" = "ci-running" ]; then
+                    det=$(tui_fmt_ci_progress "$ckind" "$cdone" "$ctot" "$bkb" "$bkrun" "$bkst" "$est" "$now_iso" 0)
+                    [ -n "$det" ] || det="est=$(tui_fmt_dur "$est")"
                 else
                     det="est=$(tui_fmt_dur "$est")"
                 fi
@@ -3227,12 +3532,13 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         settle_deadline=$((start_s + PUSH_SETTLE_SECONDS))
     fi
     while :; do
-        local j ev act failed mss mergeable pending checks_done rlen head_matches push_lag
-        if ! j=$(ghw pr view "$n" --json state,mergeStateStatus,mergeable,autoMergeRequest,statusCheckRollup,headRefOid,labels 2>>"$LOG_FILE"); then
+        local j ev act failed mss mergeable pending checks_done checks_total checks_kind bk_build bk_running bk_started_at est_s rlen head_matches push_lag
+        if ! j=$(ghw pr view "$n" --json state,mergeStateStatus,mergeable,autoMergeRequest,statusCheckRollup,headRefOid,labels,files 2>>"$LOG_FILE"); then
             log "PR $n: gh pr view failed (transient network error?); retrying in 15s"
             sleep 15
             continue
         fi
+        j=$(printf '%s' "$j" | attach_buildkite_statuses single "$n" | enrich_buildkite_jobs single)
         push_lag=0
         if [ "$settle_deadline" -gt 0 ] && [ "$SECONDS" -lt "$settle_deadline" ]; then
             push_lag=1
@@ -3243,6 +3549,12 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         mergeable=$(jq -r .mergeable <<<"$ev")
         pending=$(jq -r .pending <<<"$ev")
         checks_done=$(jq -r '.checks_done // 0' <<<"$ev")
+        checks_total=$(jq -r '.checks_total // 0' <<<"$ev")
+        checks_kind=$(jq -r '.checks_kind // "checks"' <<<"$ev")
+        bk_build=$(jq -r '.bk_build // ""' <<<"$ev")
+        bk_running=$(jq -r '.bk_running // 0' <<<"$ev")
+        bk_started_at=$(jq -r '.bk_started_at // ""' <<<"$ev")
+        est_s=$(jq -r '.est // 0' <<<"$ev")
         rlen=$(jq -r '.rollup_len // 0' <<<"$ev")
         failed=$(jq -r .failed <<<"$ev")
         head_matches=$(jq -r .head_matches <<<"$ev")
@@ -3332,17 +3644,18 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
         local state chk_str checked_at wait_sig
         state=$(jq -r .state <<<"$j")
         if [ "${rlen:-0}" -gt 0 ]; then
-            chk_str="${checks_done}/${rlen} checks"
+            chk_str=$(tui_fmt_ci_progress "$checks_kind" "$checks_done" "$checks_total" "$bk_build" "$bk_running" "$bk_started_at" "$est_s" "" 1)
+            [ -n "$chk_str" ] || chk_str="waiting for CI"
         else
             chk_str="waiting for checks"
         fi
         checked_at=$(date +%H:%M:%S)
-        if [ "${pending:-0}" -gt 0 ] || [ "${rlen:-0}" -eq 0 ]; then
+        if [ "${pending:-0}" -gt 0 ] || [ "${rlen:-0}" -eq 0 ] || [ "$checks_kind" = "queued" ]; then
             set_bot_action --keep-ts "waiting for CI on PR #$n ($chk_str · checked $checked_at)"
         else
             set_bot_action --keep-ts "waiting for merge on PR #$n ($chk_str · checked $checked_at)"
         fi
-        wait_sig="$state|$mss|$checks_done/$rlen"
+        wait_sig="$state|$mss|$checks_kind:$checks_done/$checks_total:$bk_build"
         if [ "$wait_sig" != "$last_wait_sig" ] || [ $((SECONDS - last_wait_log_s)) -ge 300 ]; then
             log "PR $n: waiting for merge (state=$state mss=$mss $chk_str, $(tui_fmt_dur $((deadline - SECONDS))) left)"
             last_wait_sig=$wait_sig
