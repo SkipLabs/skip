@@ -8,7 +8,9 @@ interface Exports {
 const wasmPath = process.argv[2];
 assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
 
-const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath));
+const { instance } = await WebAssembly.instantiate(
+  new Uint8Array(readFileSync(wasmPath)),
+);
 const { test_gensym } = instance.exports as unknown as Exports;
 
 // Monotonic progression starting from 1 when largerThan = 0.

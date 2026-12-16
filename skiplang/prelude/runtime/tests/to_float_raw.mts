@@ -23,9 +23,12 @@ const SKIP_js_parse_float = (ptr: number): number => {
   );
 };
 
-const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {
-  env: { SKIP_js_parse_float },
-});
+const { instance } = await WebAssembly.instantiate(
+  new Uint8Array(readFileSync(wasmPath)),
+  {
+    env: { SKIP_js_parse_float },
+  },
+);
 const exports = instance.exports as unknown as Exports;
 state.memory = exports.memory;
 const { input_string, SKIP_String__toFloat_raw } = exports;
