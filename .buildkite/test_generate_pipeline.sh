@@ -95,6 +95,15 @@ check "merge-bot change triggers fast-checks only" \
 check "pipeline test edit triggers fast-checks only" \
   "fast-checks" \
   .buildkite/test_generate_pipeline.py
+check "tsconfig.prebuild.json only" \
+  "check-ts fast-checks" \
+  tsconfig.prebuild.json
+check "runtime test .mts script" \
+  "check-ts compiler fast-checks" \
+  skiplang/prelude/runtime/tests/case.mts
+check "sql server test .mts script" \
+  "check-ts fast-checks skdb skdb-wasm" \
+  sql/server/test/case.mts
 
 # Editing .buildkite/generate_pipeline.py runs all core jobs + check-ci-images.
 git checkout -q -B case main
