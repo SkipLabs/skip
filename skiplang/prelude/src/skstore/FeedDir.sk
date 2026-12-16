@@ -488,7 +488,10 @@ class FeedDir{
   }
 
   static fun feedNameForTarget(targetDirName: DirName): DirName {
-    DirName::create(`/skstore_feeds${targetDirName}`)
+    targetDirName.canonicalPath() match {
+    | Some(path) -> DirName::create(`/skstore_feeds${path}`)
+    | None() -> DirName::derived(targetDirName, "skstore_feed")
+    }
   }
 
   static fun bindForTarget(
