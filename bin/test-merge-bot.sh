@@ -342,6 +342,21 @@ cmd_selftest() {
     check "scan-red: detects failing single buildkite/skjs StatusContext" \
         '["buildkite/skjs"]' \
         "$(jq --arg owner mistralai --arg base main --arg qlabel merge-queue --argjson skip '[]' "$JQ_SCAN_RED" <<<"$bk_red_fx" | jq -c '.[0].failed_checks')"
+    # Org-wide security CheckRuns (Wiz, GitGuardian) completing before Buildkite
+    # posts `buildkite/*` must NOT make ci_state green or trigger ready-to-merge.
+    local sec_only='{"state":"OPEN","headRefOid":"sec1","mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"labels":[{"name":"merge-queue"}],"statusCheckRollup":[{"__typename":"CheckRun","name":"GitGuardian Security Checks","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-16T10:00:00Z","completedAt":"2026-12-16T10:00:05Z"},{"__typename":"CheckRun","name":"Wiz SAST Scanner","status":"COMPLETED","conclusion":"NEUTRAL","startedAt":"2026-12-16T10:00:00Z","completedAt":"2026-12-16T10:00:10Z"}]}'
+    check "ci_state: Wiz+GitGuardian without buildkite/* stays pending" \
+        "pending" "$(jq -r "$JQ_CLASSIFY | .ciState" <<<"$sec_only")"
+    check "wait-eval: Wiz+GitGuardian without buildkite/* waits (no premature ready-to-merge)" \
+        "wait" "$(jq -r --arg head "sec1" --argjson head_seen 1 --argjson push_lag 0 --arg qlabel "merge-queue" "$JQ_WAIT_EVAL | .action" <<<"$sec_only")"
+
+    # Once buildkite/skip succeeds alongside Wiz+GitGuardian, ci_state is green
+    # and pipeline_wall ignores Wiz/GitGuardian timestamps (falling back to observed/path_est).
+    local bk_plus_sec='{"state":"OPEN","headRefOid":"sec2","mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"files":[{"path":"README.md"}],"statusCheckRollup":[{"__typename":"CheckRun","name":"GitGuardian Security Checks","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-16T10:00:00Z","completedAt":"2026-12-16T10:00:05Z"},{"__typename":"CheckRun","name":"Wiz SAST Scanner","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-16T10:00:00Z","completedAt":"2026-12-16T10:00:15Z"},{"__typename":"StatusContext","context":"buildkite/skip","state":"SUCCESS","startedAt":"2026-12-16T10:15:00Z"}]}'
+    check "ci_state: buildkite/skip + Wiz/GitGuardian is green" \
+        "green" "$(jq -r "$JQ_CLASSIFY | .ciState" <<<"$bk_plus_sec")"
+    check "est: Wiz/GitGuardian timestamps excluded from pipeline_wall (uses path_est 60)" \
+        "60" "$(jq -r "$JQ_EST" <<<"$bk_plus_sec")"
     check "wait-eval: reports stale on BEHIND with completed rollup after settle" \
         "stale" "$(jq -r --arg head newsha --arg qlabel merge-queue --argjson head_seen 1 --argjson push_lag 0 "$JQ_WAIT_EVAL | .action" <<<"$w_new_behind")"
     check "wait-eval: reports merged immediately even during settle window" \
