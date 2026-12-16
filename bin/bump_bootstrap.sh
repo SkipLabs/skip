@@ -242,7 +242,6 @@ BOOTSTRAP_INPUT_PATHSPECS=(
     skiplang/compiler/tools/compiler_inputs.sh
     skiplang/compiler/tools/promote_cgus.py
     skiplang/skargo/Skargo.toml
-    skiplang/skargo/build.sk
     skiplang/skargo/src
     skiplang/prelude/Skargo.toml
     skiplang/prelude/build.sk

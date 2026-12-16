@@ -285,7 +285,17 @@ fun test_rerun_if_changed_build_script_ignores_git_head(): void {
       "initial",
     ],
   );
-  _ = build(skargo, root, Array["--lib"]);
+  first_build = build(skargo, root, Array["--lib"]);
+  T.expectTrue(
+    first_build.contains(
+      "package 'watched' uses deprecated 'build.sk'; migrate to declarative '[build]' in Skargo.toml",
+    ),
+    first_build,
+  );
+  T.expectTrue(
+    !first_build.contains("package 'std' uses deprecated 'build.sk'"),
+    first_build,
+  );
 
   write_file(root + "/README.md", "unrelated doc change\n");
   _ = command(Array["git", "-C", root, "add", "-A"]);
@@ -312,6 +322,22 @@ fun test_rerun_if_changed_build_script_ignores_git_head(): void {
   T.expectTrue(
     after_commit.contains("Fresh: watched v0.1.0 [lib]"),
     after_commit,
+  );
+
+  // Quiet mode (-q) suppresses the build.sk deprecation warning via Console.warn.
+  write_file(
+    root + "/src/lib.sk",
+    "module Watched; fun value(): Int { 2 } module end;\n",
+  );
+  quiet_proc = System.popen{
+    args => Array[skargo, "build", "-q", "--one-shot", "--lib"],
+    env => Map["SKARGO_BIN" => "skargo"],
+    cwd => Some(root),
+  }.fromSuccess();
+  T.expectTrue(quiet_proc.success(), quiet_proc.stderr);
+  T.expectTrue(
+    !quiet_proc.stderr.contains("deprecated 'build.sk'"),
+    quiet_proc.stderr,
   )
 }
 

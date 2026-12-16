@@ -238,7 +238,9 @@ Packages can declare target-conditional Skip sources, C/C++ units, binary resour
   - `[build.env]`: `git-commit-hash = true`, `vars = { ... }`.
 - **Standalone `skc`**: `skc` knows nothing about `skargo`; it accepts `--plan <plan.toml>` directly (or `--module <build.toml> [--profiles <profiles.toml>] --root <MOD>`) and atomically emits `--manifest <external.info>` and `--compile-commands <compile_commands.json>` on success. Both `--plan` and `--module` remain compatible with `-l`/`-L`/`--sysroot` `.sklib` dependencies and positional `.sk` files.
 
-### Legacy `build.sk`
+### Legacy `build.sk` (Deprecated)
+
+> **Deprecated**: `build.sk` is deprecated in favor of declarative `[build]` in `Skargo.toml` and emits a deprecation warning when executed. New packages should use `[build]` (`[[build.c]]`, `[[build.llvm]]`, `[[build.resource]]`, `[[build.extern]]`, `[build.target.*]`, `[build.env]`). The `build.sk` runner remains temporarily for packages not yet migrated (`prelude`, `compiler`).
 
 Place `build.sk` at the package root (compiled host/dev with `[build-dependencies]`).
 
@@ -247,7 +249,7 @@ Place `build.sk` at the package root (compiled host/dev with `[build-dependencie
   - `skargo:skc-link-lib=<LIB_OR_PATH>` — link static library / `.a` / `.bc`.
   - `skargo:skc-link-arg=<ARG>` — pass linker flag (`-L...`, `-l...`).
   - `skargo:skc-preamble=<PATH>` — pass LLVM preamble to `skc`.
-  - `skargo:skc-extra-source=<PATH>` — add target-specific `.sk` source (e.g. `sktest/build.sk` selects `host.sk` vs `wasm32.sk`).
+  - `skargo:skc-extra-source=<PATH>` — add target-specific `.sk` source.
   - `skargo:skc-env=<KEY>=<VALUE>` — expose compile-time value readable via `#env ("KEY")`.
   - `skargo:rerun-if-changed=<PATH>` — override default build-script invalidation tracking.
 - **Helper crates**:
