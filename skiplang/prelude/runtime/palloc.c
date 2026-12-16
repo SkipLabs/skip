@@ -2042,6 +2042,7 @@ static int sk_is_blob_ptr(void* ptr) {
 }
 
 int sk_is_static(void* ptr) {
+  if (sk_is_tagged_int(ptr)) return 1;
   uintptr_t p = (uintptr_t)ptr;
   int in_graph =
       (ginfo != NULL && (uintptr_t)ginfo <= p && p < (uintptr_t)ginfo->end);
@@ -4865,6 +4866,7 @@ static void sk_pstats_walk_internal(void* root, const char* label,
     sk_pstats_item_t item = stack.data[--stack.len];
     char* obj = (char*)item.obj;
     uintptr_t depth = item.depth;
+    if (sk_is_tagged_int(obj)) continue;
     uintptr_t u = (uintptr_t)obj;
     if (u < 64 || u >= (uintptr_t)-64) continue;
 
@@ -5509,7 +5511,7 @@ static void* sk_compact_clone_graph(void* root) {
             void** sslots = (void**)src;
             void** dslots = (void**)dst;
             for (size_t e = 0; e < len; e++) {
-              if (sslots[e] != NULL) {
+              if (sslots[e] != NULL && !sk_is_tagged_int(sslots[e])) {
                 sk_compact_stack_push(&st, inline_st, sslots + e, dslots + e);
               }
             }
@@ -5528,7 +5530,7 @@ static void* sk_compact_clone_graph(void* root) {
                 size_t w = (size_t)__builtin_ctzll(m);
                 m &= m - 1;
                 void** sptr = (void**)(se + w * sizeof(void*));
-                if (*sptr != NULL) {
+                if (*sptr != NULL && !sk_is_tagged_int(*sptr)) {
                   void** dslot = (void**)(de + w * sizeof(void*));
                   sk_compact_stack_push(&st, inline_st, sptr, dslot);
                 }
@@ -5549,7 +5551,7 @@ static void* sk_compact_clone_graph(void* root) {
                 size_t w = base_w + bit;
                 if (w >= words) break;
                 void** sptr = (void**)(se + w * sizeof(void*));
-                if (*sptr != NULL) {
+                if (*sptr != NULL && !sk_is_tagged_int(*sptr)) {
                   void** dslot = (void**)(de + w * sizeof(void*));
                   sk_compact_stack_push(&st, inline_st, sptr, dslot);
                 }

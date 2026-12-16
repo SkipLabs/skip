@@ -381,7 +381,99 @@ fun check_const_private_abstract(con: N.Const_def): void {
   }
 }
 
-fun check_class_rules(cla: N.Class_def): void {
+fun is_int_type(ty: N.Type_): Bool {
+  ty.i1 match {
+  | N.Tnamed(_, inner)
+  | N.Tdefault(inner) ->
+    is_int_type(inner)
+  | N.Tapply(_, (_, "Int"), tyl) -> tyl.isEmpty()
+  | _ -> false
+  }
+}
+
+private fun check_tagged_int_component(
+  context: mutable SKStore.Context,
+  childDir: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  cla: N.Class_def,
+): void {
+  // Walk shared ancestor base classes to find the transitive connected
+  // component of @tagged_int classes (matching backend/Layout.sk).
+  visitedTagged = mutable UnorderedSet[cla.name.i1];
+  visitedBases = mutable UnorderedSet<String>[];
+  classQueue = mutable Vector<String>[];
+  baseQueue = mutable Vector<String>[];
+  anySingleBaseExceeds = false;
+  enqueueParentName = (parentName: String) -> {
+    if (visitedBases.maybeInsert(parentName)) {
+      baseQueue.push(parentName)
+    }
+  };
+  enqueueResolvedParents = (def: A.Class_def) -> {
+    for (ext in def.extends_) {
+      ext.parent.i0 match {
+      | A.Tclass((_, parentName)) -> enqueueParentName(parentName)
+      | _ -> void
+      }
+    }
+  };
+  // Seed from the already-resolved named parents of `cla` first, and resolve
+  // subsequent classes through `SkipInherit.maybeGetClass` so flattened,
+  // module-qualified inheritance chains are walked uniformly.
+  for (parentName in cla.extends_.keys()) {
+    enqueueParentName(parentName.i1)
+  };
+  while (!classQueue.isEmpty() || !baseQueue.isEmpty()) {
+    while (!classQueue.isEmpty()) {
+      cName = classQueue.pop();
+      SkipInherit.maybeGetClass(context, cName).each(enqueueResolvedParents)
+    };
+    while (!baseQueue.isEmpty()) {
+      bName = baseQueue.pop();
+      SkipInherit.maybeGetClass(context, bName) match {
+      | Some(bDef) if (bDef.kind is A.KBase()) ->
+        enqueueResolvedParents(bDef);
+        // ChildMap.getChildren returns the full transitive closure of
+        // descendants (including across intermediate base classes), matching
+        // `b.concrete_children` checked on each base class.
+        transitiveTaggedCount = 0;
+        for (childName in ChildMap.getChildren(context, childDir, bName)) {
+          SkipInherit.maybeGetClass(context, childName) match {
+          | Some(
+            childDef,
+          ) if (
+            childDef.kind is A.KClass() &&
+            childDef.value.isNone() &&
+            childDef.annotations.contains("@tagged_int")
+          ) ->
+            !transitiveTaggedCount = transitiveTaggedCount + 1;
+            if (visitedTagged.maybeInsert(childName)) {
+              classQueue.push(childName)
+            }
+          | _ -> void
+          }
+        };
+        if (transitiveTaggedCount > 4) !anySingleBaseExceeds = true
+      | _ -> void
+      }
+    }
+  };
+  if (visitedTagged.size() > 4 && !anySingleBaseExceeds) {
+    sorted = visitedTagged.toArray().sorted();
+    if (cla.name.i1 == sorted[0]) {
+      SkipError.error(
+        cla.name.i0,
+        `Shared base-class hierarchy has ${sorted.size()} @tagged_int ` +
+          `subclasses (${sorted.join(", ")}); at most 4 are supported`,
+      )
+    }
+  }
+}
+
+fun check_class_rules(
+  context: mutable SKStore.Context,
+  childDir: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  cla: N.Class_def,
+): void {
   cla.open_ match {
   | Some(pos) if (!(cla.kind is A.KBase())) ->
     SkipError.error(
@@ -404,6 +496,83 @@ fun check_class_rules(cla: N.Class_def): void {
       cla.name.i0,
       "@cpp_export classes must be final and may not extend any base classes",
     )
+  };
+  if (annotationsContain(cla.annotations, "@tagged_int", cla.name.i0)) {
+    if (!(cla.kind is A.KClass()) || cla.value.isSome()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int can only be applied to a final non-value class",
+      )
+    };
+    if (cla.mutable_.isSome()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int cannot be applied to a mutable class",
+      )
+    };
+    if (cla.native_.isSome()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int cannot be applied to a native class",
+      )
+    };
+    if (
+      annotationsContainParam(
+        cla.annotations,
+        "@cpp_export",
+        cla.name.i0,
+      ).isSome()
+    ) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int cannot be combined with @cpp_export",
+      )
+    };
+    if (!cla.tparams.isEmpty()) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int classes cannot have type parameters",
+      )
+    };
+    isSingleInt = cla.params match {
+    | N.HasParams(cp) if (cp.params.size() == 1) ->
+      p = cp.params.values().next().fromSome();
+      p.mutable_.isNone() && is_int_type(p.type)
+    | _ -> false
+    };
+    if (!isSingleInt) {
+      SkipError.error(
+        cla.name.i0,
+        "@tagged_int requires a single immutable Int field",
+      )
+    };
+    if (cla.kind is A.KClass() && cla.value.isNone()) {
+      check_tagged_int_component(context, childDir, cla)
+    }
+  };
+  if (cla.kind is A.KBase()) {
+    taggedChildren = mutable Vector<String>[];
+    for (childName in cla.concrete_children) {
+      SkipInherit.maybeGetClass(context, childName) match {
+      | Some(
+        childDef,
+      ) if (
+        childDef.kind is A.KClass() &&
+        childDef.value.isNone() &&
+        childDef.annotations.contains("@tagged_int")
+      ) ->
+        taggedChildren.push(childName)
+      | _ -> void
+      }
+    };
+    if (taggedChildren.size() > 4) {
+      sorted = taggedChildren.toArray().sorted();
+      SkipError.error(
+        cla.name.i0,
+        `Base class '${cla.name.i1}' has ${sorted.size()} @tagged_int ` +
+          `subclasses (${sorted.join(", ")}); at most 4 are supported`,
+      )
+    }
   };
   if (cla.value.isSome()) {
     cla.params match {
@@ -1996,7 +2165,7 @@ fun class_def(
     is_self_parameterized,
   };
   /* Checks that all the methods have valid implementations */
-  check_class_rules(cd1);
+  check_class_rules(context, childDir, cd1);
   /* check compatibility of ancestors, post-mutability propagation */
   !cd1 = SkipCheckVariance.class_def(context, cd1);
   cd1

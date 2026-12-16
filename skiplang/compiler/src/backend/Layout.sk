@@ -54,6 +54,35 @@ class Slot(path: String, ty: IR.Ty, scalar: IR.Scalar, offset: Int) {
   }
 }
 
+// Tagged immediate representation for an immutable final single-Int class
+// annotated with @tagged_int (64-bit targets only; ptrSize == 8).
+// - Single @tagged_int class in its hierarchy component:
+//     shift = 1, subtag = 0, tagBits = 1, tagMask = 1  ->  (n << 1) | 1 (signed 63-bit)
+// - 2..4 @tagged_int classes in a shared base-class component (sorted by name):
+//     shift = 3, subtag = 0..3, tagBits = (subtag << 1) | 1, tagMask = 7  ->  (n << 3) | tagBits (signed 61-bit)
+class TaggedIntInfo(
+  shift: Int,
+  subtag: Int,
+  tagBits: Int,
+  tagMask: Int,
+  fieldPath: String,
+) uses Equality, Show {
+  fun toString(): String {
+    `tagged_int(shift=${this.shift}, subtag=${this.subtag}, tag=${
+      this.tagBits
+    }, field=${this.fieldPath})`
+  }
+}
+
+// One live @tagged_int concrete subclass reachable through an abstract base
+// class, used by ReactiveEmit to guard TypeSwitch, virtual calls, GetField,
+// and With.
+class TaggedIntSubclass(
+  cls: IR.ClassId,
+  genericName: String,
+  info: TaggedIntInfo,
+) uses Equality
+
 class ClassLayout(
   cls: IR.ClassId,
   kind: LayoutKind,
@@ -80,6 +109,11 @@ class ClassLayout(
   // Resolved FunIds of direct/inherited key-invariant methods
   // (`compare`/`hash`/`==`/...) for concrete Hashable/Orderable classes.
   keyInvariantMethodIds: Array<String> = Array[],
+  // Non-None when this concrete class uses @tagged_int representation (64-bit).
+  taggedInt: ?TaggedIntInfo = None(),
+  // Live @tagged_int concrete subclasses for an abstract base class (sorted by
+  // subtag). Empty for non-abstract classes or bases without tagged children.
+  taggedSubclasses: Array<TaggedIntSubclass> = Array[],
 ) {
   fun slot(path: String): Slot {
     this.slots.find(s -> s.path == path) match {
@@ -118,6 +152,25 @@ class ClassFieldsFile(
 // Assigned byte offsets for a class belonging to a multi-parent field
 // component (field path -> byte offset).
 class MultiOffsetsFile(offsets: Array<(String, Int)>) extends SKStore.File
+
+// Per-class seed for a live concrete @tagged_int class.
+class TaggedSeedFile(
+  cls: IR.ClassId,
+  typ: O.GTapply,
+  classId: String,
+  genericName: String,
+  fieldPath: String,
+  // Generic names of all ancestor base classes (excluding the class itself).
+  baseGenerics: Array<String>,
+  pos: FileRange,
+) extends SKStore.File
+
+class TaggedIntInfoFile(info: TaggedIntInfo) extends SKStore.File
+
+class TaggedBaseCandidateFile(
+  typ: O.GTapply,
+  sub: TaggedIntSubclass,
+) extends SKStore.File
 
 /*****************************************************************************/
 /* Scalars. */
@@ -573,6 +626,61 @@ fun computeMultiOffsets(
 }
 
 /*****************************************************************************/
+/* Tagged immediate integer assignment. */
+/*****************************************************************************/
+
+// Assigns deterministic (shift, subtag) encodings to all live @tagged_int
+// classes. Classes sharing any ancestor base class (transitively) form one
+// connected component, sorted alphabetically by class name:
+// - 1 class in component: shift=1, subtag=0, tagBits=1, tagMask=1 (63-bit).
+// - 2..4 classes in component: shift=3, subtag=0..3, tagBits=(subtag<<1)|1,
+//   tagMask=7 (61-bit).
+fun computeTaggedComponents(
+  rawSeeds: Array<TaggedSeedFile>,
+): Array<(TaggedSeedFile, TaggedIntInfo)> {
+  seeds = rawSeeds.sortedBy(s ~> s.genericName);
+  uf = mutable UnorderedMap<String, String>[];
+  for (s in seeds) uf.set(s.genericName, s.genericName);
+  baseOwner = mutable UnorderedMap<String, String>[];
+  for (s in seeds) {
+    for (b in s.baseGenerics) {
+      baseOwner.maybeGet(b) match {
+      | Some(other) -> ufUnion(uf, s.genericName, other)
+      | None() -> baseOwner.set(b, s.genericName)
+      }
+    }
+  };
+  comps = mutable UnorderedMap<String, mutable Vector<TaggedSeedFile>>[];
+  for (s in seeds) {
+    root = ufFind(uf, s.genericName);
+    comps.getOrAdd(root, () -> mutable Vector[]).push(s)
+  };
+  out = mutable Vector<(TaggedSeedFile, TaggedIntInfo)>[];
+  for ((_, compVec) in comps.items()) {
+    // `seeds` is already sorted by genericName, so `compVec` preserves that
+    // deterministic order.
+    comp = compVec.toArray();
+    if (comp.size() > 4) {
+      names = comp.map(s -> s.genericName).join(", ");
+      SkipError.error(
+        comp[0].pos,
+        `Shared base-class hierarchy has ${comp.size()} @tagged_int ` +
+          `subclasses (${names}); at most 4 are supported`,
+      )
+    };
+    isMulti = comp.size() > 1;
+    shift = if (isMulti) 3 else 1;
+    tagMask = if (isMulti) 7 else 1;
+    for (i => s in comp) {
+      subtag = if (isMulti) i else 0;
+      tagBits = subtag.shl(1).or(1);
+      out.push((s, TaggedIntInfo(shift, subtag, tagBits, tagMask, s.fieldPath)))
+    }
+  };
+  out.toArray()
+}
+
+/*****************************************************************************/
 /* Phase. */
 /*****************************************************************************/
 
@@ -587,6 +695,8 @@ fun layoutOf(
     SKStore.SID,
     ReactiveModel.TypeSwitchTargetsFile,
   > = None(),
+  taggedInt: ?TaggedIntInfo = None(),
+  taggedSubclasses: Array<TaggedIntSubclass> = Array[],
 ): ClassLayout {
   gclass = converter.getGClass(context, t.generic, FileRange.builtin);
   name = gclass.name.id;
@@ -711,6 +821,8 @@ fun layoutOf(
     sourceUnit,
     ptrSize,
     keyInvariantMethodIds,
+    taggedInt,
+    taggedSubclasses,
   )
 }
 
@@ -727,15 +839,32 @@ fun computeLayout(
     SKStore.SID,
     ReactiveModel.TypeSwitchTargetsFile,
   >,
+  taggedByClass: SKStore.EHandle<SKStore.SID, TaggedIntInfoFile>,
+  liveTaggedPerBase: SKStore.EHandle<SKStore.SID, TaggedBaseCandidateFile>,
 ): void {
   live = values.first;
   ptrSize = ptrSizeHandle.maybeGet(context, SKStore.IID(0)) match {
   | Some(f) -> f.value
   | None() -> return void
   };
-  offsets = multiOffsets
-    .maybeGet(context, SKStore.SID(ReactiveModel.classIdentity(live.typ)))
-    .map(f -> f.offsets);
+  classId = ReactiveModel.classIdentity(live.typ);
+  offsets = multiOffsets.maybeGet(context, SKStore.SID(classId)).map(f ->
+    f.offsets
+  );
+  taggedInt = if (ptrSize == 8 && live.concrete) {
+    taggedByClass.maybeGet(context, SKStore.SID(classId)).map(f -> f.info)
+  } else {
+    None()
+  };
+  taggedSubclasses = if (ptrSize == 8 && !live.concrete) {
+    liveTaggedPerBase
+      .getArray(context, SKStore.SID(live.typ.generic.nameStr()))
+      .filter(c -> ReactiveTypes.isSubtype(context, converter, c.typ, live.typ))
+      .map(c -> c.sub)
+      .sortedBy(s ~> s.info.subtag)
+  } else {
+    Array[]
+  };
   writer.set(
     key,
     LayoutFile(
@@ -747,6 +876,8 @@ fun computeLayout(
         offsets,
         ptrSize,
         Some(typeSwitchTargets),
+        taggedInt,
+        taggedSubclasses,
       ),
     ),
   )
@@ -893,6 +1024,117 @@ fun graph(
       )
     ,
   );
+  // Derive tagged-int components from all *declared* @tagged_int classes
+  // (not only live classes) so each class's (shift, subtag) encoding and
+  // 63-vs-61 bit inline range stay invariant under dead-code elimination.
+  declaredTaggedSeeds = converter.program.declarations.map(
+    SKStore.SID::keyType,
+    TaggedSeedFile::type,
+    context,
+    ReactiveModel.dirName("layout", "tagged-seeds"),
+    (context, writer, _key, values) ~> {
+      values.first match {
+      | OuterIst.ClassDefFile(
+        cls,
+      ) if (
+        cls.annotations.contains("@tagged_int") &&
+        cls.tparams.isEmpty() &&
+        cls.kind is OuterIst.KClass() &&
+        cls.value.isNone() &&
+        cls.mutable_.isNone() &&
+        cls.native_.isNone()
+      ) ->
+        typ = O.GTapply(
+          O.FrontEndLazyGClass(cls.name.id),
+          DeepFrozen(),
+          Array[],
+        );
+        gclass = converter.getGClass(context, typ.generic, FileRange.builtin);
+        if (
+          gclass.kind.isBaseClass() ||
+          gclass.kind.isValueClass() ||
+          gclass.isMutable
+        ) {
+          return void
+        };
+        leaves = fieldLeaves(context, converter, typ);
+        invariant(
+          leaves.size() == 1 && leaves[0].scalar == IR.SInt(64),
+          `@tagged_int class ${
+            gclass.name.id
+          } must lower to a single Int64 field`,
+        );
+        baseSet = mutable UnorderedSet<String>[];
+        for (anc in ReactiveTypes.extendsClosure(context, converter, typ)) {
+          if (
+            anc.generic.name() != typ.generic.name() &&
+            converter
+              .getGClass(context, anc.generic, FileRange.builtin)
+              .kind.isBaseClass()
+          ) {
+            _ = baseSet.maybeInsert(anc.generic.nameStr())
+          }
+        };
+        classId = ReactiveModel.classIdentity(typ);
+        writer.set(
+          SKStore.SID(classId),
+          TaggedSeedFile(
+            IR.ClassId::fromType(typ),
+            typ,
+            classId,
+            gclass.name.id,
+            leaves[0].path,
+            baseSet.toArray().sorted(),
+            gclass.pos,
+          ),
+        )
+      | _ -> void
+      }
+    },
+  );
+  taggedAll = declaredTaggedSeeds.map(
+    SKStore.IID::keyType,
+    TaggedSeedFile::type,
+    context,
+    ReactiveModel.dirName("layout", "tagged-all"),
+    (_context, writer, _key, values) ~>
+      writer.set(SKStore.IID(0), values.first)
+    ,
+  );
+  // Compute components once over declared @tagged_int classes; `computeLayout`
+  // gates application of `taggedByClass` on 64-bit targets (`ptrSize == 8`).
+  taggedByClass = taggedAll.map(
+    SKStore.SID::keyType,
+    TaggedIntInfoFile::type,
+    context,
+    ReactiveModel.dirName("layout", "tagged-by-class"),
+    (_context, writer, _key, values) ~> {
+      for ((seed, info) in computeTaggedComponents(
+        values.values().collect(Array),
+      )) {
+        writer.set(SKStore.SID(seed.classId), TaggedIntInfoFile(info))
+      }
+    },
+  );
+  // Project only *live* @tagged_int subclasses per ancestor base, each
+  // carrying its stable declared TaggedIntInfo from `taggedByClass`.
+  liveTaggedPerBase = fields.map(
+    SKStore.SID::keyType,
+    TaggedBaseCandidateFile::type,
+    context,
+    ReactiveModel.dirName("layout", "tagged-by-base"),
+    (context, writer, _key, values) ~> {
+      cf = values.first;
+      taggedByClass.maybeGet(context, SKStore.SID(cf.cls)).each(infoFile ->
+        declaredTaggedSeeds.maybeGet(context, SKStore.SID(cf.cls)).each(seed -> {
+          sub = TaggedIntSubclass(seed.cls, seed.genericName, infoFile.info);
+          for (b in seed.baseGenerics) {
+            writer.set(SKStore.SID(b), TaggedBaseCandidateFile(seed.typ, sub))
+          }
+        })
+      )
+    },
+  );
   classes.map(
     ReactiveModel.ClassKey::keyType,
     LayoutFile::type,
@@ -908,6 +1150,8 @@ fun graph(
         multiOffsets,
         ptrSizeHandle,
         typeSwitchTargets,
+        taggedByClass,
+        liveTaggedPerBase,
       )
     ,
   )
