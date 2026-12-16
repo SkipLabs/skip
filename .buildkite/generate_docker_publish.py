@@ -36,10 +36,13 @@ BAKE_TARGET = "ci-image"
 AZURE_TENANT_ID = "4fbc1168-2984-4d17-af19-ac5138c2378e"
 AZURE_CLIENT_ID = "be2c25be-5474-40bd-8bd1-38c9388ab8f1"
 
-# Multi-arch (amd64 + arm64) dockerd sidecar image mirrored in mistralaibase.
-DOCKERD_IMAGE = (
-    "mistralaibase.azurecr.io/library/docker:29.10.1-dind"
-    "@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679"
+# Multi-arch (amd64 + arm64) rootless buildkitd sidecar mirrored in mistralaibase.
+# `buildx bake --set *.output=type=image,push-by-digest=true` is unsupported by
+# the legacy `docker` driver and requires a BuildKit (`remote` or
+# `docker-container`) builder.
+BUILDKITD_IMAGE = (
+    "mistralaibase.azurecr.io/moby/buildkit:v0.33.1-rootless"
+    "@sha256:f8a833b2de9d68e27f0815e4a737abdfaf8a2e4c615650557df11025101557b4"
 )
 
 META_ARTIFACT_DIR = ".buildkite-artifacts/docker-meta"
@@ -49,11 +52,15 @@ ARCH_MATRIX: list[dict[str, str]] = [
         "arch": "amd64",
         "platform": "linux/amd64",
         "resource_class": "cpu-8x32gi",
+        "buildkitd_cpu_limit": "7",
+        "buildkitd_memory_limit": "24Gi",
     },
     {
         "arch": "arm64",
         "platform": "linux/arm64",
         "resource_class": "arm-8x16gi",
+        "buildkitd_cpu_limit": "7",
+        "buildkitd_memory_limit": "12Gi",
     },
 ]
 
@@ -104,37 +111,39 @@ def load_ci_image(repo_root: Path = REPO_ROOT) -> str:
     raise RuntimeError(f"No `image:` entry found in {pipeline_yml}")
 
 
-def dockerd_sidecar() -> list[dict[str, Any]]:
-    """Return the privileged multi-arch dockerd sidecar container spec."""
+def buildkitd_sidecar(
+    cpu_limit: str, memory_limit: str
+) -> list[dict[str, Any]]:
+    """Return the rootless multi-arch buildkitd sidecar container spec."""
     return [
         {
-            "name": "dockerd",
-            "image": DOCKERD_IMAGE,
+            "name": "buildkitd",
+            "image": BUILDKITD_IMAGE,
             "args": [
-                "dockerd",
-                "--host=unix:///var/run/docker.sock",
-                "--host=tcp://127.0.0.1:2375",
-                "--tls=false",
-                "--config-file=/etc/docker/daemon.json",
+                "--addr",
+                "tcp://0.0.0.0:1234",
+                "--oci-worker-no-process-sandbox",
+                "--config",
+                "/etc/buildkit/buildkitd.toml",
             ],
-            "env": [
-                {
-                    "name": "POD_NAME",
-                    "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
-                }
-            ],
-            "securityContext": {"privileged": True},
+            "securityContext": {
+                "runAsUser": 1000,
+                "runAsGroup": 1000,
+                "seccompProfile": {"type": "Unconfined"},
+                "appArmorProfile": {"type": "Unconfined"},
+            },
             "resources": {
                 "requests": {"cpu": "500m", "memory": "1Gi"},
-                "limits": {"cpu": "4", "memory": "8Gi"},
+                "limits": {"cpu": cpu_limit, "memory": memory_limit},
             },
             "startupProbe": {
                 "exec": {
                     "command": [
-                        "docker",
-                        "--host",
-                        "tcp://127.0.0.1:2375",
-                        "info",
+                        "buildctl",
+                        "--addr",
+                        "tcp://localhost:1234",
+                        "debug",
+                        "workers",
                     ]
                 },
                 "periodSeconds": 2,
@@ -142,18 +151,8 @@ def dockerd_sidecar() -> list[dict[str, Any]]:
             },
             "volumeMounts": [
                 {
-                    "name": "workspace",
-                    "mountPath": "/tmp",
-                    "subPathExpr": "$(POD_NAME)/tmp",
-                },
-                {
-                    "name": "workspace",
-                    "mountPath": "/var/lib/docker",
-                    "subPathExpr": "$(POD_NAME)/dockerd",
-                },
-                {
-                    "name": "dockerd-config",
-                    "mountPath": "/etc/docker",
+                    "name": "buildkitd-config",
+                    "mountPath": "/etc/buildkit",
                     "readOnly": True,
                 },
             ],
@@ -201,7 +200,7 @@ def warden_submodule_lines() -> list[str]:
         '  GIT_CONFIG_VALUE_0="$_bhdr" \\',
         f"  GIT_CONFIG_KEY_1=http.{url_bare}.extraHeader \\",
         '  GIT_CONFIG_VALUE_1="$_bhdr" \\',
-        "  git submodule update --init --recursive --depth=1",
+        "  git submodule update --init --depth=1 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace",
         "unset _btok _bhdr",
     ]
 
@@ -291,6 +290,7 @@ def build_arch_step(spec: dict[str, str], image: str) -> dict[str, Any]:
         *warden_checkout_lines(),
         *warden_submodule_lines(),
         f"bin/ci_acr_login.sh --registry {shlex.quote(ACR_REGISTRY)}",
+        'docker buildx create --name ci-buildkit --driver remote "$BUILDKIT_HOST" --use',
         (
             "bin/ci_docker_publish.sh build-arch "
             f"--target {shlex.quote(BAKE_TARGET)} "
@@ -306,7 +306,7 @@ def build_arch_step(spec: dict[str, str], image: str) -> dict[str, Any]:
         "timeout_in_minutes": 60,
         "env": {
             "BUILDKITE_SKIP_CHECKOUT": "true",
-            "DOCKER_HOST": "tcp://127.0.0.1:2375",
+            "BUILDKIT_HOST": "tcp://localhost:1234",
             **_azure_env(),
         },
         "agents": {
@@ -315,7 +315,16 @@ def build_arch_step(spec: dict[str, str], image: str) -> dict[str, Any]:
         },
         "image": image,
         "secrets": {WARDEN_SECRET: WARDEN_SECRET},
-        "plugins": [{"kubernetes": {"sidecars": dockerd_sidecar()}}],
+        "plugins": [
+            {
+                "kubernetes": {
+                    "sidecars": buildkitd_sidecar(
+                        spec["buildkitd_cpu_limit"],
+                        spec["buildkitd_memory_limit"],
+                    )
+                }
+            }
+        ],
         "retry": RETRY,
         "artifact_paths": [meta_out],
         "command": "\n".join(cmd_lines) + "\n",
