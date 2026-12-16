@@ -1,14 +1,10 @@
-<div align="center">
-  <img src="https://raw.githubusercontent.com/SkipLabs/skip/refs/heads/main/www/static/img/logo.svg" width="160" alt="skip" />
-  <p align="center">
-    <a href="https://skiplabs.io/docs">Docs</a> | <a href="https://discord.gg/4dMEBA46mE">Chat</a>
-  </p>
-  <p align="center">
-    <a href="https://github.com/skiplabs/skip/blob/main/LICENSE">
-      <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license" />
-    </a>
-  </p>
-</div>
+# Skip
+
+<p>
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license" />
+  </a>
+</p>
 
 This repository contains the Skip Framework for building reactive backend services, the Skiplang toolchain that powers its native runtime, and SKDB, a reactive SQL database built on Skip.
 
@@ -65,12 +61,7 @@ SKDB is a reactive SQL database, part of the Skip ecosystem. The TypeScript clie
 
 ## Contributing
 
-We welcome contributions and pull requests and are happy to help you get started!
-The issue tracker is kept up-to-date with our roadmap and is a good place to begin if you're looking for ideas of ways to contribute.
-
-You can also join our [Discord](https://discord.gg/bsnXyw2F9P) to ask any questions or get involved.
-
-See [AGENTS.md](./AGENTS.md) for build/test commands and the commit and PR policy.
+See [AGENTS.md](./AGENTS.md) for build/test commands and the commit and PR policy, [INSTALL.md](./INSTALL.md) for building from source, and [HACKING.md](./HACKING.md) for CI and internal workflow details.
 
 ## License
 
