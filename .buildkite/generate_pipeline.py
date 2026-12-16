@@ -144,7 +144,7 @@ SIDECAR_SETS: dict[str, tuple[list[dict[str, Any]], dict[str, str]]] = {
                 "securityContext": {"privileged": True},
                 "resources": {
                     "requests": {"cpu": "500m", "memory": "1Gi"},
-                    "limits": {"cpu": "4", "memory": "8Gi"},
+                    "limits": {"cpu": "7", "memory": "24Gi"},
                 },
                 "startupProbe": {
                     "exec": {
@@ -193,14 +193,14 @@ JOBS: dict[str, dict[str, Any]] = {
     "check-ts": {
         "label": ":typescript: check-ts",
         "size": "large",
-        "submodules": True,
+        "submodules": False,
         "timeout": 30,
         "commands": ["bin/ci_check_ts_matrix.sh"],
     },
     "compiler": {
         "label": ":hammer: compiler (stage1 + runtime regressions)",
         "size": "xlarge",
-        "submodules": True,
+        "submodules": "bootstrap",
         "env": {"SKIP_CAPACITY": "12G"},
         "timeout": 90,
         "produces_workspace": True,
@@ -214,7 +214,7 @@ JOBS: dict[str, dict[str, Any]] = {
     "compiler-tests": {
         "label": ":test_tube: compiler-tests",
         "size": "xlarge",
-        "submodules": True,
+        "submodules": "libbacktrace",
         "env": {"SKIP_CAPACITY": "12G"},
         "depends_on": ["compiler"],
         "consumes_workspace": True,
@@ -227,7 +227,7 @@ JOBS: dict[str, dict[str, Any]] = {
     "backend-regressions": {
         "label": ":microscope: backend-regressions (%n/%t)",
         "size": "xlarge",
-        "submodules": True,
+        "submodules": "libbacktrace",
         "env": {"SKIP_CAPACITY": "12G"},
         "depends_on": ["compiler"],
         "consumes_workspace": True,
@@ -245,11 +245,12 @@ JOBS: dict[str, dict[str, Any]] = {
     "skdb": {
         "label": ":database: skdb",
         "size": "xlarge",
-        "submodules": True,
+        "submodules": "libbacktrace",
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKARGO_ONE_SHOT": "1",
             "SKARGO_JOBS": "8",
+            "SKDB_DIFF_JOBS": "16",
         },
         "candidate_toolchain": True,
         "timeout": 30,
@@ -259,8 +260,13 @@ JOBS: dict[str, dict[str, Any]] = {
     "skdb-wasm": {
         "label": ":globe_with_meridians: skdb-wasm",
         "size": "xlarge",
-        "submodules": True,
-        "env": {"SKIP_CAPACITY": "6G", "SKARGO_ONE_SHOT": "1"},
+        "submodules": "libbacktrace",
+        "env": {
+            "SKIP_CAPACITY": "6G",
+            "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
+            "PLAYWRIGHT_WORKERS": "12",
+        },
         "candidate_toolchain": True,
         "timeout": 30,
         "test_results": True,
@@ -270,12 +276,13 @@ JOBS: dict[str, dict[str, Any]] = {
     "skipruntime": {
         "label": ":zap: skipruntime",
         "size": "large",
-        "submodules": True,
+        "submodules": "libbacktrace",
         "sidecars": "postgres-kafka",
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
         },
         "candidate_toolchain": True,
         "timeout": 30,
@@ -286,12 +293,13 @@ JOBS: dict[str, dict[str, Any]] = {
     "native-addon-unreleased": {
         "label": ":package: native-addon-unreleased",
         "size": "large",
-        "submodules": True,
+        "submodules": "bootstrap",
         "sidecars": "dockerd",
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
         },
         "timeout": 30,
         "commands": [
@@ -302,25 +310,27 @@ JOBS: dict[str, dict[str, Any]] = {
     "skipruntime-bun": {
         "label": ":dumpling: skipruntime-bun",
         "size": "large",
-        "submodules": True,
+        "submodules": "libbacktrace",
         "sidecars": "postgres-kafka",
         "env": {
             "SKIP_CAPACITY": "6G",
             "SKIP_NATIVE_BUILDS_IF_PRESENT": "1",
             "SKARGO_ONE_SHOT": "1",
+            "SKARGO_JOBS": "8",
         },
         "candidate_toolchain": True,
         "timeout": 30,
         "commands": [
-            "npm install -g bun@1.3.14",
+            '[ "$(bun --version 2>/dev/null || true)" = "1.3.14" ] || npm install -g bun@1.3.14',
             "make test-skipruntime-ts-bun",
         ],
     },
     "check-examples": {
-        "label": ":whale: check-examples",
+        "label": ":whale: check-examples (%n/%t)",
         "size": "large",
-        "submodules": True,
+        "submodules": False,
         "sidecars": "dockerd",
+        "shards": 4,
         "env": {"CURL_IMAGE": CURL_IMAGE},
         "timeout": 30,
         "commands": ["bin/ci_check_examples.sh"],
@@ -376,8 +386,8 @@ PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
     "skiplang/skargo": {
         "size": "xlarge",
         "env": {"SKIP_CAPACITY": "12G"},
-        "shards": 2,
-        "test_jobs": 8,
+        "shards": 3,
+        "test_jobs": 14,
         "candidate_compiler": True,
         "timeout": 30,
     },
@@ -444,6 +454,12 @@ def warden_checkout_lines() -> list[str]:
     ]
 
 
+def libbacktrace_submodule_lines() -> list[str]:
+    return [
+        "git submodule update --init --depth=1 skiplang/prelude/libbacktrace",
+    ]
+
+
 def warden_submodule_lines() -> list[str]:
     repo_name = WARDEN_BOOTSTRAP_REPO.split("/", 1)[-1]
     url = f"https://github.com/{WARDEN_BOOTSTRAP_REPO}.git"
@@ -463,9 +479,19 @@ def warden_submodule_lines() -> list[str]:
         '  GIT_CONFIG_VALUE_0="$_bhdr" \\',
         f"  GIT_CONFIG_KEY_1=http.{url_bare}.extraHeader \\",
         '  GIT_CONFIG_VALUE_1="$_bhdr" \\',
-        "  git submodule update --init --recursive --depth=1",
+        "  git submodule update --init --depth=1 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace",
         "unset _btok _bhdr",
     ]
+
+
+def submodule_lines(mode: str | bool | None) -> list[str]:
+    if not mode:
+        return []
+    if mode == "libbacktrace":
+        return libbacktrace_submodule_lines()
+    if mode in ("bootstrap", True):
+        return warden_submodule_lines()
+    raise ValueError(f"Unknown submodule mode: {mode!r}")
 
 
 def _annotation_trap_lines(
@@ -615,8 +641,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
         artifact_paths.append(f"{JUNIT_DIR}/*.xml")
 
     cmds: list[str] = []
-    if job.get("submodules"):
-        cmds.extend(warden_submodule_lines())
+    cmds.extend(submodule_lines(job.get("submodules")))
     if job.get("consumes_workspace") or use_candidate:
         cmds.append(
             f'buildkite-agent artifact download "{WORKSPACE_ARCHIVE}" .'
@@ -671,7 +696,7 @@ def build_pkg_step(
     size = override.get("size", "medium")
     timeout = override.get("timeout", 20)
     shards = override.get("shards", 1)
-    test_jobs = override.get("test_jobs", 2)
+    test_jobs = override.get("test_jobs", 4)
     env = {"SKIP_CAPACITY": "3G", **override.get("env", {})}
 
     label = (
@@ -683,7 +708,7 @@ def build_pkg_step(
         label = f"{label} (%n/%t)"
 
     deps = ["compiler"] if (candidate_compiler or use_candidate) else []
-    cmds = warden_submodule_lines()
+    cmds = libbacktrace_submodule_lines()
     if candidate_compiler or use_candidate:
         cmds.append(
             f'buildkite-agent artifact download "{WORKSPACE_ARCHIVE}" .'

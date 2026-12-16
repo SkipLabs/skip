@@ -25,6 +25,9 @@ for arch in ${ARCH//,/ }; do
     if [ -n "${SKARGO_ONE_SHOT:-}" ]; then
         bake_args+=(--set "skipruntime.args.SKARGO_ONE_SHOT=$SKARGO_ONE_SHOT")
     fi
+    if [ -n "${SKARGO_JOBS:-}" ]; then
+        bake_args+=(--set "skipruntime.args.SKARGO_JOBS=$SKARGO_JOBS")
+    fi
     "$SCRIPT_DIR"/docker_build.sh --arch "$arch" skipruntime -- "${bake_args[@]}"
     mv "build/linux_$arch/libskipruntime.so" "$out"
     rmdir "build/linux_$arch"

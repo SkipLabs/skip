@@ -58,8 +58,35 @@ def test_warden_checkout() -> None:
         in comp["command"]
     )
     assert (
-        "git submodule update --init --recursive --depth=1" in comp["command"]
+        "git submodule update --init --depth=1 skiplang/compiler/bootstrap skiplang/prelude/libbacktrace"
+        in comp["command"]
     )
+    assert "docs_site" not in comp["command"]
+
+    # Jobs that only compile Skip packages initialize libbacktrace without a
+    # Warden call for skiplang-bootstrap.
+    for key in ("compiler-tests", "backend-regressions", "skdb", "skipruntime"):
+        step = gp.build_job_step(key, candidate=False, image=img)
+        assert (
+            "git submodule update --init --depth=1 skiplang/prelude/libbacktrace"
+            in step["command"]
+        ), key
+        assert "skiplang-bootstrap" not in step["command"], key
+
+    # Non-Skip jobs skip submodules altogether.
+    for key in ("check-ts", "check-examples", "tree-sitter-skip"):
+        step = gp.build_job_step(key, candidate=False, image=img)
+        assert "git submodule update" not in step["command"], key
+        assert "skiplang-bootstrap" not in step["command"], key
+
+    pkg = gp.build_pkg_step(
+        "skiplang/semver", "semver", "tests", candidate=False, image=img
+    )
+    assert (
+        "git submodule update --init --depth=1 skiplang/prelude/libbacktrace"
+        in pkg["command"]
+    )
+    assert "skiplang-bootstrap" not in pkg["command"]
 
 
 def test_sidecars_and_env_forwarding() -> None:
@@ -76,10 +103,13 @@ def test_sidecars_and_env_forwarding() -> None:
     )
 
     ex = gp.build_job_step("check-examples", candidate=False, image=img)
+    assert ex["parallelism"] == 4
+    assert ex["label"] == ":whale: check-examples (%n/%t)"
     ex_sc = ex["plugins"][0]["kubernetes"]["sidecars"]
     assert [c["name"] for c in ex_sc] == ["dockerd"]
     assert ex_sc[0]["image"] == gp.DOCKERD_IMAGE
     assert ex_sc[0]["securityContext"] == {"privileged": True}
+    assert ex_sc[0]["resources"]["limits"] == {"cpu": "7", "memory": "24Gi"}
     assert any(e["name"] == "POD_NAME" for e in ex_sc[0]["env"])
     mount_paths = {m["mountPath"] for m in ex_sc[0]["volumeMounts"]}
     assert mount_paths == {"/tmp", "/var/lib/docker", "/etc/docker"}
@@ -135,11 +165,11 @@ def test_package_steps_and_skargo_override() -> None:
         "skiplang/skargo", "skargo", "tests", candidate=True, image=img
     )
     assert skargo["label"] == ":package: skargo (%n/%t)"
-    assert skargo["parallelism"] == 2
+    assert skargo["parallelism"] == 3
     assert skargo["depends_on"] == ["compiler"]
     assert skargo["agents"]["resource_class"] == "cpu-16x48gi"
     assert skargo["env"]["SKIP_CAPACITY"] == "12G"
-    assert "--jobs 8 --candidate-compiler" in skargo["command"]
+    assert "--jobs 14 --candidate-compiler" in skargo["command"]
     assert gp.CANDIDATE_INSTALL_CMD not in skargo["command"]
 
     semver = gp.build_pkg_step(
@@ -147,7 +177,7 @@ def test_package_steps_and_skargo_override() -> None:
     )
     assert semver["depends_on"] == ["compiler"]
     assert gp.CANDIDATE_INSTALL_CMD in semver["command"]
-    assert "--jobs 2 --junit-dir test-results" in semver["command"]
+    assert "--jobs 4 --junit-dir test-results" in semver["command"]
 
     cc = gp.build_pkg_step(
         "skiplang/cc", "cc", "build", candidate=False, image=img
