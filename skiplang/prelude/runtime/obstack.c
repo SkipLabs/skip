@@ -248,6 +248,7 @@ void* SKIP_Obstack_calloc(size_t size) {
 }
 
 char* SKIP_Obstack_shallowClone(size_t /* size */, char* obj) {
+  if (obj == NULL || sk_is_tagged_int(obj)) return obj;
   SKIP_gc_type_t* ty = get_gc_type(obj);
 
   size_t memsize = ty->m_userByteSize;
@@ -408,6 +409,7 @@ static void sk_mark_region(void* root, sk_cell_t* pages, size_t count,
   sk_stack_push(&stack, &root, NULL);
   while (stack.head != 0) {
     char* obj = *sk_stack_pop(&stack).value;
+    if (obj == NULL || sk_is_tagged_int(obj)) continue;
     size_t index = sk_get_obstack_idx(obj, pages, count);
     if (index >= count) continue;
     sk_obstack_t* source = pages[index].key;
@@ -438,7 +440,9 @@ static void sk_mark_region(void* root, sk_cell_t* pages, size_t count,
         for (size_t bit = 0; bit < mask_bits && remaining != 0; bit++) {
           if ((ty->m_refMask[slot] >> bit) & 1) {
             void** child = (void**)cursor;
-            if (*child != NULL) sk_stack_push(&stack, child, NULL);
+            if (*child != NULL && !sk_is_tagged_int(*child)) {
+              sk_stack_push(&stack, child, NULL);
+            }
           }
           cursor += sizeof(void*);
           remaining -= sizeof(void*);
@@ -465,7 +469,7 @@ static uint64_t sk_region_bits(sk_region_page_t* stats, size_t word) {
 
 static void* sk_region_forward(void* value, sk_cell_t* pages, size_t count,
                                sk_region_page_t* stats) {
-  if (value == NULL) return NULL;
+  if (value == NULL || sk_is_tagged_int(value)) return value;
   size_t index = sk_get_obstack_idx(value, pages, count);
   if (index >= count || stats[index].relocated == NULL) return value;
   size_t bit = ((uintptr_t)value - (uintptr_t)pages[index].key) / sizeof(void*);
@@ -478,7 +482,7 @@ static void* sk_region_forward(void* value, sk_cell_t* pages, size_t count,
 
 static void sk_region_rewrite(char* obj, sk_cell_t* pages, size_t count,
                               sk_region_page_t* stats) {
-  if (SKIP_is_string(obj)) return;
+  if (obj == NULL || sk_is_tagged_int(obj) || SKIP_is_string(obj)) return;
   SKIP_gc_type_t* ty = get_gc_type(obj);
   if ((ty->m_refsHintMask & 1) == 0) return;
   char* limit = obj + ty->m_userByteSize * skip_object_len(ty, obj);

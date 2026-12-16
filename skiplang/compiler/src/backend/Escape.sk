@@ -245,19 +245,27 @@ fun demoteEscapingStackBoxes(f: IR.Function): IR.Function {
 }
 
 // `f` with its non-escaping obstack objects allocated in its frame.
-fun stackAllocate(f: IR.Function, wasmLocalGC: Bool = false): IR.Function {
+fun stackAllocate(
+  f: IR.Function,
+  wasmLocalGC: Bool = false,
+  isTaggedInt: IR.ClassId -> Bool = _ -> false,
+): IR.Function {
   if (f.kind != IR.KNormal() || f.blocks.isEmpty()) return f;
-  // Candidates: obstack objects. Stack objects already in the frame are
-  // local objects too: they may hold candidates.
+  // Candidates: obstack objects (excluding @tagged_int classes, whose overflow
+  // path allocates on the obstack and must never be marked onStack = true).
+  // Stack objects already in the frame are local objects too: they may hold
+  // candidates.
   candidates = mutable UnorderedSet<Int>[];
   inLoop = mutable UnorderedSet<Int>[];
   loops = ReactiveAlloc.loopBlocks(f).collect(Set);
   for (b in f.blocks) {
     for (i in b.instrs) {
       i match {
-      | IR.NewObject(r, _ty, args, false) if (!args.isEmpty()) ->
-        candidates.insert(r.id);
-        if (loops.contains(b.id.id)) inLoop.insert(r.id)
+      | IR.NewObject(r, ty, args, false) if (!args.isEmpty()) ->
+        if (!isTaggedInt(ty.cls)) {
+          candidates.insert(r.id);
+          if (loops.contains(b.id.id)) inLoop.insert(r.id)
+        }
       | _ -> void
       }
     }
@@ -338,8 +346,8 @@ fun stackAllocate(f: IR.Function, wasmLocalGC: Bool = false): IR.Function {
   }
 }
 
-// Input: the configuration, the inlined functions, and the set of pure
-// functions from ReactiveCSE.
+// Input: the configuration, the inlined functions, the set of pure
+// functions from ReactiveCSE, and the class layouts (to exclude @tagged_int).
 // Output: the functions after CSE + stack allocation (fused to avoid
 // persisting an extra full copy of every function's IR between 1-to-1 passes).
 fun graph(
@@ -347,6 +355,7 @@ fun graph(
   config: SKStore.EHandle<SKStore.IID, ConfigFile>,
   functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
   pure: SKStore.EHandle<SKStore.SID, ReactiveCSE.PureFile>,
+  layouts: SKStore.EHandle<ReactiveModel.ClassKey, ReactiveLayout.LayoutFile>,
 ): SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile> {
   enabled = config.map(
     SKStore.IID::keyType,
@@ -356,6 +365,17 @@ fun graph(
     (_context, writer, key, values) ~> {
       c = values.first.value;
       writer.set(key, EscapeConfig(c.optLevel > 0, c.isWasm()))
+    },
+  );
+  taggedClasses = layouts.map(
+    ReactiveModel.ClassKey::keyType,
+    SKStore.IntFile::type,
+    context,
+    ReactiveModel.dirName("escape", "taggedClasses"),
+    (_context, writer, key, values) ~> {
+      if (values.first.value.taggedInt.isSome()) {
+        writer.set(key, SKStore.IntFile(1))
+      }
     },
   );
   functions.map(
@@ -370,7 +390,11 @@ fun graph(
         reused = ReactiveCSE.eliminate(f, id ->
           pure.maybeGet(context, SKStore.SID(id.toString())).isSome()
         );
-        stackAllocate(reused, cfg.wasmLocalGC)
+        stackAllocate(reused, cfg.wasmLocalGC, cls ->
+          taggedClasses
+            .maybeGet(context, ReactiveModel.ClassKey::create(cls.typ))
+            .isSome()
+        )
       } else {
         f
       };

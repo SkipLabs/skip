@@ -125,6 +125,7 @@ Every benchmark carries its PR numbers (`./benchmarks/run.py list --pr <N>`).
 | #2099 | `SKIP64` obstack warm page pool, inline alloc & string fast paths | `runtime-obstack/page-churn`, `runtime-obstack/alloc-small-*`, `prelude/string-*` | `us_per_cycle`, `ns_per_op`, `time_ms` |
 | #2101 | Reactive codegen optimizations (uninit arrays, alloc coalescing, `--mcpu`) | `prelude/array-fill-uninit`, `compiler/skc-vtable-and-ir-metrics` | `time_ms`, `peak_rss_mb`, `ir_mb` |
 | #2094, #2121 | `docker-publish` build, caching, slim CI images & `skdb-builder` efficiency | `docker/ci-context-size`, `docker/ci-image-sizes`, `docker/ci-rebuild-scenarios` | `context_mib`, `total_content_mb`, `total_unpacked_mb`, `*_wall_s` |
+| #2103 | `@tagged_int` 1-word tagged immediate classes (63-bit single & 61-bit 4-variant) | `prelude/tagged-int` | `{boxed,tagged}_{single,multi}_{alloc,match,vcall}_ms`, `{boxed,tagged}_multi_{mixed,random}_match_ms`, `{boxed,tagged}_multi_map_ms`, `{boxed,tagged}_{native_eq,region_copy,gc_pause}_ms`, `{boxed,tagged}_{peak_rss,gc_peak_live}_mb`, `{boxed,tagged}_gc_evac_objs` |
 
 ## Adding a new benchmark
 

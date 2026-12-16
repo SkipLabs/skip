@@ -57,7 +57,7 @@ void free_intern(char* obj, size_t memsize, size_t leftsize) {
 }
 
 void sk_free_obj(sk_stack_t* st, char* obj) {
-  if (obj == NULL) {
+  if (obj == NULL || sk_is_tagged_int(obj)) {
     return;
   }
 
@@ -115,6 +115,8 @@ void sk_free_obj(sk_stack_t* st, char* obj) {
             void* ptr = *((void**)(ohead + (size_t)bit * sizeof(void*)));
 #ifndef SKIP64
             if (ptr != NULL && !sk_is_static(ptr))
+#else
+            if (ptr != NULL && !sk_is_tagged_int(ptr))
 #endif
             {
               sk_free_sk_stack_push(st, ptr, ptr);
@@ -140,6 +142,8 @@ void sk_free_obj(sk_stack_t* st, char* obj) {
             void* ptr = *((void**)(co + (size_t)bit * sizeof(void*)));
 #ifndef SKIP64
             if (ptr != NULL && !sk_is_static(ptr))
+#else
+            if (ptr != NULL && !sk_is_tagged_int(ptr))
 #endif
             {
               sk_free_sk_stack_push(st, ptr, ptr);
@@ -240,7 +244,7 @@ static void sk_free_stack_trim(sk_free_stack_t* st) {
 }
 
 static void sk_free_obj_raw(sk_free_stack_t* st, char* obj) {
-  if (obj == NULL) return;
+  if (obj == NULL || sk_is_tagged_int(obj)) return;
   if (SKIP_is_string(obj)) {
     sk_unintern_string(obj);
     size_t memsize = get_sk_string(obj)->size + 1;
@@ -283,7 +287,7 @@ static void sk_free_obj_raw(sk_free_stack_t* st, char* obj) {
             unsigned int bit = (unsigned int)__builtin_ctzll(mask);
             mask &= mask - 1;
             void* ptr = *((void**)(ohead + (size_t)bit * sizeof(void*)));
-            if (ptr != NULL && !sk_is_static(ptr)) {
+            if (ptr != NULL && !sk_is_tagged_int(ptr) && !sk_is_static(ptr)) {
               sk_free_stack_push(st, ptr);
             }
           }
@@ -305,7 +309,7 @@ static void sk_free_obj_raw(sk_free_stack_t* st, char* obj) {
             unsigned int bit = (unsigned int)__builtin_ctzll(mask);
             mask &= mask - 1;
             void* ptr = *((void**)(co + (size_t)bit * sizeof(void*)));
-            if (ptr != NULL && !sk_is_static(ptr)) {
+            if (ptr != NULL && !sk_is_tagged_int(ptr) && !sk_is_static(ptr)) {
               sk_free_stack_push(st, ptr);
             }
           }
@@ -322,13 +326,12 @@ static void sk_free_obj_raw(sk_free_stack_t* st, char* obj) {
 #endif
 
 void sk_free_root(char* obj) {
-  if (obj == NULL || sk_is_static(obj)) {
+  if (obj == NULL || sk_is_tagged_int(obj) || sk_is_static(obj)) {
 #ifdef CTX_TABLE
     sk_clean_ctx_table();
 #endif
     return;
   }
-
 #ifdef SKIP64
   uintptr_t root_count = sk_decr_ref_count(obj);
   if (root_count > 0) {

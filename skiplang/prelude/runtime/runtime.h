@@ -51,6 +51,24 @@ void sk_print_ctx_table(void);
   ((type*)((char*)ptr_is_a_type_member_array(ptr, type, member) - \
            offsetof(type, member)))
 
+/* Sentinel pointer window [-SK_SENTINEL_BOUND, SK_SENTINEL_BOUND - 1],
+ * matching `ReactiveTypes.kMinSentinelPtr` (-64) in backend/Types.sk. */
+#define SK_SENTINEL_BOUND 64
+
+/* Tagged immediate integer objects (@tagged_int) carry bit 0 = 1 in their
+ * pointer word on 64-bit native targets. Heap/static object pointers are
+ * aligned (>= 8 bytes) and FastOption.SentinelOption sentinels are even
+ * (0, -2, -4, ... >= -64), so bit 0 unambiguously identifies a tagged
+ * immediate. Tagging is disabled on 32-bit targets (Wasm32). */
+static inline int sk_is_tagged_int(const void* ptr) {
+#ifdef SKIP64
+  return (((uintptr_t)ptr) & (uintptr_t)1) != 0;
+#else
+  (void)ptr;
+  return 0;
+#endif
+}
+
 /*****************************************************************************/
 /* The error code thrown by the runtime. */
 /*****************************************************************************/
