@@ -755,6 +755,25 @@ int main() {
     main_rf.roots[2] = nullptr;
   }
 
+  // 11. SKIP_gc_worker_release notifies sk_gc_trace_free_range_hook for freed
+  //     detached worker blocks so nested caller_runs_slot0 exceptions cannot
+  //     leave stale entries in the caller thread's active-backtrace ring.
+  {
+    static std::atomic<int> g_trace_free_hits{0};
+    auto on_free_range = [](const void* start, const void* end) {
+      if (start != nullptr && end > start) {
+        g_trace_free_hits.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+    g_trace_free_hits.store(0, std::memory_order_relaxed);
+    sk_gc_set_trace_hooks(nullptr, on_free_range, nullptr);
+    TestJob jrel{JobKind::Depth2Outer, main_rf.roots[0]};
+    main_rf.roots[1] = SKIP_skstore_parallel_map(&jrel, 4, 4, false);
+    sk_gc_set_trace_hooks(nullptr, nullptr, nullptr);
+    assert(g_trace_free_hits.load(std::memory_order_relaxed) > 0);
+    main_rf.roots[1] = nullptr;
+  }
+
   printf("parallel thread pool checks: OK\n");
   return 0;
 }

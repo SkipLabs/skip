@@ -5245,10 +5245,23 @@ void* SKIP_gc_worker_transfer(void* detached, void* root) {
 void SKIP_gc_worker_release(void* detached) {
   if (detached == NULL) return;
   sk_gc_detached_heap_t* det = (sk_gc_detached_heap_t*)detached;
+  void (*free_hook)(const void*, const void*) =
+      __atomic_load_n(&sk_gc_trace_free_range_hook, __ATOMIC_RELAXED);
+  if (__builtin_expect(free_hook != NULL, 0)) {
+    for (sk_gc_block_t* blk = det->all_blocks; blk != NULL;
+         blk = blk->all_next) {
+      free_hook((const char*)blk + SK_GC_DATA_START,
+                (const char*)blk + SK_GC_BLOCK_SIZE);
+    }
+  }
   sk_gc_free_block_chain_os(det->all_blocks, 1);
   sk_gc_free_block_chain_os(det->empty_blocks, 0);
   for (sk_gc_large_t* lg = det->large_list; lg != NULL;) {
     sk_gc_large_t* next = lg->next;
+    if (__builtin_expect(free_hook != NULL, 0)) {
+      free_hook((const void*)(lg + 1),
+                (const char*)(lg + 1) + lg->payload_size);
+    }
     sk_gc_sys_free(lg, sizeof(sk_gc_large_t) + lg->payload_size);
     lg = next;
   }
