@@ -1868,6 +1868,15 @@ mutable class Context private {
             !visited = visited.set(parentName);
             queue.push(parentName)
           }
+        };
+        dir.coDirOwner match {
+        | Some(ownerName) ->
+          if (this.queuedChildCounts.containsKey(ownerName)) return true;
+          if (!visited.contains(ownerName)) {
+            !visited = visited.set(ownerName);
+            queue.push(ownerName)
+          }
+        | None() -> void
         }
       | _ -> void
       };
@@ -1911,6 +1920,20 @@ mutable class Context private {
             !visited = visited.set(parentName);
             queue.push(parentName)
           }
+        };
+        dir.coDirOwner match {
+        | Some(ownerName) ->
+          if (
+            ranDirs.contains(ownerName) ||
+            this.oneShotReleasedDirs.contains(ownerName.id)
+          ) {
+            return true
+          };
+          if (!visited.contains(ownerName)) {
+            !visited = visited.set(ownerName);
+            queue.push(ownerName)
+          }
+        | None() -> void
         }
       | _ -> void
       };

@@ -685,4 +685,89 @@ fun testHotReloadRestampIncludesCoDirs(): void {
   T.expectTrue(coBTs < afterBTs, "ts(coB) < ts(afterB)");
 }
 
+@test
+fun testMapToDirsCoDirOneShotReleaseAfter(): void {
+  ctx = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    oneShot => true,
+  };
+  root = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_os_root/"),
+  );
+  target = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_os_target/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(100))],
+  );
+  fastBranch = root.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/mtd_os_fast/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 1)),
+  );
+  slowMid = root.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/mtd_os_mid/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.first.value + 2)),
+  );
+  (_primary, coDir) = slowMid.mapToDirs2(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_os_primary/"),
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/mtd_os_codir/"),
+    ctx,
+    (_c, w1, w2, k, vs) ~> {
+      v = vs.first.value;
+      w1.set(k, SKStore.IntFile(v));
+      w2.set(k, SKStore.IntFile(v * 10))
+    },
+  );
+  consumer = SKStore.EHandle::multiMap(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    Array[
+      (
+        fastBranch,
+        (
+          (c, w, k, vs) ~> {
+            base = target.get(c, SKStore.IID(1)).value;
+            w.set(k, SKStore.IntFile(base + vs.first.value))
+          },
+          None(),
+        ),
+      ),
+      (
+        coDir,
+        (
+          (c, w, k, vs) ~> {
+            base = target.get(c, SKStore.IID(1)).value;
+            w.set(
+              SKStore.IID(k.value + 100),
+              SKStore.IntFile(base + vs.first.value),
+            )
+          },
+          None(),
+        ),
+      ),
+    ],
+    SKStore.DirName::create("/mtd_os_consumer/"),
+  );
+  ctx.releaseAfter(target.dirName, Array[consumer.dirName]);
+  root.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(5)]);
+  ctx.update();
+
+  T.expectEq(consumer.unsafeGet(ctx, SKStore.IID(1)).value, 106);
+  T.expectEq(consumer.unsafeGet(ctx, SKStore.IID(101)).value, 170);
+  T.expectTrue(ctx.unsafeMaybeGetEagerDir(target.dirName).isNone())
+}
+
 module end;
