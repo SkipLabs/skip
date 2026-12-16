@@ -10,6 +10,15 @@
 namespace skbinding {
 
 extern "C" {
+typedef struct sk_gc_frame {
+  struct sk_gc_frame* prev;
+  uint32_t count;
+  uint32_t reserved;
+  void* roots[];
+} sk_gc_frame_t;
+
+void SKIP_gc_push_frame(sk_gc_frame_t* frame, uint32_t count);
+void SKIP_gc_pop_frame(sk_gc_frame_t* frame);
 char* sk_get_exception_message(SKError skExn);
 void sk_string_check_c_safe(char* str);
 char* SkipRuntime_getExceptionMessage(SKError error);
@@ -20,6 +29,34 @@ void SKIP_destroy_Obstack(SKObstack obstack);
 char* sk_string_create(const char* buffer, uint32_t size);
 uint32_t SKIP_String_byteSize(char* str);
 }
+
+// Stack-allocated shadow GC frame rooting up to N Skip heap pointers across
+// C++/Skip allocations (e.g. sequential sk_string_create or Skip FFI calls).
+// RAII ensures the frame is popped even when SkipRuntime_throwExternalException
+// or a Skip helper unwinds via C++ exception.
+template <uint32_t N>
+struct GcRootFrame {
+  struct {
+    sk_gc_frame_t hdr;
+    void* roots[N];
+  } storage;
+
+  GcRootFrame() {
+    for (uint32_t i = 0; i < N; i++) {
+      storage.roots[i] = nullptr;
+    }
+    SKIP_gc_push_frame(&storage.hdr, N);
+  }
+  ~GcRootFrame() {
+    SKIP_gc_pop_frame(&storage.hdr);
+  }
+  GcRootFrame(const GcRootFrame&) = delete;
+  GcRootFrame& operator=(const GcRootFrame&) = delete;
+
+  void*& operator[](uint32_t i) {
+    return storage.roots[i];
+  }
+};
 
 // Register a C++ function as a named property on a JS object.
 void AddFunction(Napi::Env env, Napi::Object handler, const char* name,
@@ -195,10 +232,13 @@ static void HandleJSException(Napi::Env env, Napi::Value exception) {
                                : std::string();
       std::string stackStr = stackVal.As<Napi::String>().Utf8Value();
       msgStr += ExtractCauseChain(env, jsObj, stackStr);
-      char* sktype = sk_string_create(typeStr.c_str(), typeStr.size());
-      char* skmessage = sk_string_create(msgStr.c_str(), msgStr.size());
-      char* skstack = sk_string_create(stackStr.c_str(), stackStr.size());
-      SkipRuntime_throwExternalException(sktype, skmessage, skstack);
+      GcRootFrame<3> roots;
+      roots[0] = sk_string_create(typeStr.c_str(), typeStr.size());
+      roots[1] = sk_string_create(msgStr.c_str(), msgStr.size());
+      roots[2] = sk_string_create(stackStr.c_str(), stackStr.size());
+      SkipRuntime_throwExternalException(static_cast<char*>(roots[0]),
+                                         static_cast<char*>(roots[1]),
+                                         static_cast<char*>(roots[2]));
     }
     Napi::Value messageVal = SafeGetProp(env, jsObj, "message");
     std::string msgStr;
@@ -210,22 +250,31 @@ static void HandleJSException(Napi::Env env, Napi::Value exception) {
     }
     std::string stackStr;
     msgStr += ExtractCauseChain(env, jsObj, stackStr);
-    char* skempty = sk_string_create("", 0);
-    char* skmessage = sk_string_create(msgStr.c_str(), msgStr.size());
-    char* skstack = sk_string_create(stackStr.c_str(), stackStr.size());
-    SkipRuntime_throwExternalException(skempty, skmessage, skstack);
+    GcRootFrame<3> roots;
+    roots[0] = sk_string_create("", 0);
+    roots[1] = sk_string_create(msgStr.c_str(), msgStr.size());
+    roots[2] = sk_string_create(stackStr.c_str(), stackStr.size());
+    SkipRuntime_throwExternalException(static_cast<char*>(roots[0]),
+                                       static_cast<char*>(roots[1]),
+                                       static_cast<char*>(roots[2]));
   } else if (exception.IsString()) {
     std::string msgStr = exception.As<Napi::String>().Utf8Value();
-    char* skempty = sk_string_create("", 0);
-    char* skmessage = sk_string_create(msgStr.c_str(), msgStr.size());
-    SkipRuntime_throwExternalException(skempty, skmessage, skempty);
+    GcRootFrame<2> roots;
+    roots[0] = sk_string_create("", 0);
+    roots[1] = sk_string_create(msgStr.c_str(), msgStr.size());
+    SkipRuntime_throwExternalException(static_cast<char*>(roots[0]),
+                                       static_cast<char*>(roots[1]),
+                                       static_cast<char*>(roots[0]));
   } else {
     // Primitive non-string (number, boolean, null, undefined)
     char* skmessage = SafeStringifyToSK(env, exception);
     std::string msgStr(skmessage, SKIP_String_byteSize(skmessage));
-    char* skempty = sk_string_create("", 0);
-    char* skmsgCopy = sk_string_create(msgStr.c_str(), msgStr.size());
-    SkipRuntime_throwExternalException(skempty, skmsgCopy, skempty);
+    GcRootFrame<2> roots;
+    roots[0] = sk_string_create("", 0);
+    roots[1] = sk_string_create(msgStr.c_str(), msgStr.size());
+    SkipRuntime_throwExternalException(static_cast<char*>(roots[0]),
+                                       static_cast<char*>(roots[1]),
+                                       static_cast<char*>(roots[0]));
   }
 }
 
@@ -482,28 +531,39 @@ Napi::Value GetErrorObject(const Napi::CallbackInfo& info) {
   if (!info[0].IsExternal()) {
     throw Napi::TypeError::New(env, "The parameter must be a pointer.");
   }
-  SKError skExn = info[0].As<Napi::External<void>>().Data();
+  GcRootFrame<1> roots;
+  roots[0] = info[0].As<Napi::External<void>>().Data();
 
   std::ostringstream error;
-  char* type = SkipRuntime_getExceptionType(skExn);
-  if (type != nullptr) {
-    size_t typeLen = SKIP_String_byteSize(type);
-    if (typeLen > 0) {
-      error.write(type, typeLen);
-      error << ": ";
+  std::string stackStr;
+  try {
+    char* type = SkipRuntime_getExceptionType(roots[0]);
+    if (type != nullptr) {
+      size_t typeLen = SKIP_String_byteSize(type);
+      if (typeLen > 0) {
+        error.write(type, typeLen);
+        error << ": ";
+      }
     }
-  }
-  char* msg = SkipRuntime_getExceptionMessage(skExn);
-  if (msg != nullptr) {
-    error.write(msg, SKIP_String_byteSize(msg));
+    char* msg = SkipRuntime_getExceptionMessage(roots[0]);
+    if (msg != nullptr) {
+      error.write(msg, SKIP_String_byteSize(msg));
+    }
+    char* stack = SkipRuntime_getExceptionStack(roots[0]);
+    if (stack != nullptr) {
+      size_t stackLen = SKIP_String_byteSize(stack);
+      if (stackLen > 0) {
+        stackStr.assign(stack, stackLen);
+      }
+    }
+  } catch (...) {
+    if (error.str().empty()) {
+      error << "SkipException";
+    }
   }
   Napi::Error napiError = Napi::Error::New(env, error.str());
-  char* stack = SkipRuntime_getExceptionStack(skExn);
-  if (stack != nullptr) {
-    size_t stackLen = SKIP_String_byteSize(stack);
-    if (stackLen > 0) {
-      napiError.Value().Set("stack", Napi::String::New(env, stack, stackLen));
-    }
+  if (!stackStr.empty()) {
+    napiError.Value().Set("stack", Napi::String::New(env, stackStr));
   }
   return napiError.Value();
 }
