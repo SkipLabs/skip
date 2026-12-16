@@ -406,7 +406,7 @@ PKG_TEST_OVERRIDES: dict[str, dict[str, Any]] = {
 
 
 def load_ci_image(repo_root: Path = REPO_ROOT) -> str:
-    """Read the pinned skiplabs/ci image from .buildkite/pipeline.yml."""
+    """Read the pinned CI image from .buildkite/pipeline.yml."""
     if env_img := os.environ.get("CI_IMAGE", "").strip():
         return env_img
     pipeline_yml = repo_root / ".buildkite/pipeline.yml"
@@ -1046,7 +1046,7 @@ def main() -> int:
     parser.add_argument(
         "--list-images",
         action="store_true",
-        help="Print sorted skiplabs/* image names pulled by Buildkite CI",
+        help="Print sorted internal Skip image names pulled by Buildkite CI",
     )
     parser.add_argument(
         "--base",

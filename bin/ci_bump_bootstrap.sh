@@ -7,7 +7,7 @@
 # per-repo short-lived GitHub tokens (`skip` and `skiplang-bootstrap`),
 # authenticating git strictly via `http.<url>.extraHeader` (never tokens in
 # URLs) and calling the GitHub REST API with pure `curl` + `jq` (no `gh` CLI
-# required inside `skiplabs/ci`).
+# required inside the CI image).
 #
 # Usage:
 #   bin/ci_bump_bootstrap.sh preflight

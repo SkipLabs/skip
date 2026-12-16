@@ -311,7 +311,7 @@ phase_check_changed() {
     echo "changed=true"
 }
 
-# Reuse a prebuilt old stage0 (e.g. /usr inside skiplabs/skiplang:latest) when
+# Reuse a prebuilt old stage0 (e.g. /usr inside the CI image) when
 # its `skc --version` matches the pinned bootstrap submodule commit, avoiding
 # a ~2m stage0 rebuild in Phase 1. Falls back to `make stage0` on any mismatch.
 seed_prebuilt_stage0() {
