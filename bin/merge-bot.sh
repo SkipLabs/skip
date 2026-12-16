@@ -965,7 +965,7 @@ attach_buildkite_statuses() { # stdin = PR array JSON (or single PR JSON with $1
     if [ "$mode" = "single" ] && [[ "$pr_num" =~ ^[0-9]+$ ]]; then
         # shellcheck disable=SC2016 # GraphQL variables, not shell
         gql='query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){pullRequest(number:$num){commits(last:1){nodes{commit{statusCheckRollup{contexts(first:40){nodes{__typename ... on StatusContext{context state description createdAt targetUrl}}}}}}}}}}'
-        raw=$(gh_retry gh api graphql -f query="$gql" -f owner="$owner" -f name="$name" -F num="$pr_num" 2>/dev/null || true)
+        raw=$(gh_retry api graphql -f query="$gql" -f owner="$owner" -f name="$name" -F num="$pr_num" 2>/dev/null || true)
         if [ -n "$raw" ] && jq -e '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes' <<<"$raw" >/dev/null 2>&1; then
             local ctxs
             ctxs=$(jq -c '[.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[] | select(.__typename == "StatusContext")] | map({key: .context, value: .}) | from_entries' <<<"$raw" 2>/dev/null || echo '{}')
@@ -983,7 +983,7 @@ attach_buildkite_statuses() { # stdin = PR array JSON (or single PR JSON with $1
     fi
     # shellcheck disable=SC2016 # GraphQL variables, not shell
     gql='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100){nodes{number commits(last:1){nodes{commit{statusCheckRollup{contexts(first:40){nodes{__typename ... on StatusContext{context state description createdAt targetUrl}}}}}}}}}}}'
-    raw=$(gh_retry gh api graphql -f query="$gql" -f owner="$owner" -f name="$name" 2>/dev/null || true)
+    raw=$(gh_retry api graphql -f query="$gql" -f owner="$owner" -f name="$name" 2>/dev/null || true)
     if [ -n "$raw" ] && jq -e '.data.repository.pullRequests.nodes' <<<"$raw" >/dev/null 2>&1; then
         local by_pr
         by_pr=$(jq -c '
