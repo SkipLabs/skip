@@ -148,17 +148,18 @@ def test_generated_steps_and_yaml_roundtrip() -> None:
         assert s["agents"]["resource_class"] == rclass
         assert s["agents"]["queue"] == gdp.QUEUE
         assert s["env"]["BUILDKITE_SKIP_CHECKOUT"] == "true"
-        assert s["env"]["DOCKER_HOST"] == "tcp://127.0.0.1:2375"
+        assert s["env"]["BUILDKIT_HOST"] == "tcp://localhost:1234"
+        assert "DOCKER_HOST" not in s["env"]
         assert s["env"]["AZURE_TENANT_ID"] == gdp.AZURE_TENANT_ID
         assert s["secrets"] == {gdp.WARDEN_SECRET: gdp.WARDEN_SECRET}
         assert s["artifact_paths"] == [f"{gdp.META_ARTIFACT_DIR}/{arch}.json"]
 
         sidecars = s["plugins"][0]["kubernetes"]["sidecars"]
         assert len(sidecars) == 1
-        assert sidecars[0]["name"] == "dockerd"
-        assert sidecars[0]["image"] == gdp.DOCKERD_IMAGE
-        assert sidecars[0]["securityContext"] == {"privileged": True}
-        assert any(e["name"] == "POD_NAME" for e in sidecars[0]["env"])
+        assert sidecars[0]["name"] == "buildkitd"
+        assert sidecars[0]["image"] == gdp.BUILDKITD_IMAGE
+        assert sidecars[0]["securityContext"]["runAsUser"] == 1000
+        assert "privileged" not in sidecars[0]["securityContext"]
 
         cmd = s["command"]
         assert "DOCKER_CONFIG=$(mktemp -d)" in cmd
@@ -167,6 +168,10 @@ def test_generated_steps_and_yaml_roundtrip() -> None:
         assert "--repository skiplang-bootstrap --perm contents:read" in cmd
         assert (
             "bin/ci_acr_login.sh --registry mistralaishared.azurecr.io" in cmd
+        )
+        assert (
+            'docker buildx create --name ci-buildkit --driver remote "$BUILDKIT_HOST" --use'
+            in cmd
         )
         assert (
             "bin/ci_docker_publish.sh build-arch --target ci-image "
