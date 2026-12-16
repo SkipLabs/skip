@@ -675,6 +675,37 @@ EOF
     local td_one_racer_out
     td_one_racer_out=$(COLUMNS=120 LINES=24 tui_draw '{"now":"2026-12-10T00:00:00Z","repo":"SkipLabs/skip","alive":"RUNNING (pid 1)","decision":{"action":"wait-inflight","pr":2066,"count":1,"next":{"action":"idle"}},"racing":[{"number":2066,"mergeStateStatus":"BLOCKED","checksDone":14,"checksTotal":22,"title":"only racer"}],"dash":[],"work":[],"log":[]}' 5 </dev/null)
     check "tui_draw: hides RACING section when only 1 PR is in-flight" "0" "$(grep -c 'RACING (up-to-date' <<<"$td_one_racer_out")"
+    # Buildkite single-line status + Wiz/GitGuardian security CheckRuns:
+    # 1) Security CheckRuns are excluded from CI checks (no misleading "3/4 checks").
+    local bk_run_fx='[{"number":79,"title":"bk running","baseRefName":"main","headRefName":"b79","author":{"login":"x"},"headRepositoryOwner":{"login":"mistralai"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","headRefOid":"h79","statusCheckRollup":[{"__typename":"CheckRun","name":"Wiz SAST Scanner","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"CheckRun","name":"Wiz Data Scanner","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"CheckRun","name":"GitGuardian Security Checks","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"StatusContext","context":"buildkite/skip","state":"PENDING","description":"Build #79 started","createdAt":"2026-12-16T10:00:00Z","targetUrl":"https://buildkite.com/mistralai/skip/builds/79"}],"files":[{"path":"skiplang/compiler/src/a.sk"}]}]'
+    local bk_dash_j
+    bk_dash_j=$(jq -c --arg base main --arg qlabel merge-queue "$JQ_DASH | .[0]" <<<"$bk_run_fx")
+    check "JQ_DASH: excludes Wiz/GitGuardian from CI check counts and identifies buildkite #79" \
+        "buildkite/0/1/79/3/3/660" \
+        "$(jq -r '[.checksKind, (.checksDone|tostring), (.checksTotal|tostring), (.bkBuild|tostring), (.secDone|tostring), (.secTotal|tostring), (.est|tostring)] | join("/")' <<<"$bk_dash_j")"
+    local td_bk_out
+    td_bk_out=$(COLUMNS=120 LINES=24 tui_draw "$(jq -nc --argjson row "$bk_dash_j" '{now:"2026-12-16T10:03:20Z",repo:"mistralai/skip",alive:"RUNNING (pid 1)",decision:{action:"idle"},dash:[$row],work:[],log:[]}')" 5 </dev/null)
+    check "tui_draw: single-line Buildkite shows bk #79 elapsed/~est instead of 3/4 checks" \
+        "1/0" "$(grep -c 'bk #79 3m20s/~11m' <<<"$td_bk_out")/$(grep -c '3/4 checks' <<<"$td_bk_out")"
+
+    # 2) With Buildkite API .bkJobs attached, shows real per-job progress ("14/34 jobs").
+    local bk_jobs_j
+    bk_jobs_j=$(jq -c --arg base main --arg qlabel merge-queue '.[0] += {bkJobs:{build:79,done:14,running:3,total:34}} | '"$JQ_DASH"' | .[0]' <<<"$bk_run_fx")
+    check "JQ_DASH: uses .bkJobs for checksKind=jobs and real 14/34 counts" \
+        "jobs/14/34/3" \
+        "$(jq -r '[.checksKind, (.checksDone|tostring), (.checksTotal|tostring), (.bkRunning|tostring)] | join("/")' <<<"$bk_jobs_j")"
+    local td_bkj_out
+    td_bkj_out=$(COLUMNS=120 LINES=24 tui_draw "$(jq -nc --argjson row "$bk_jobs_j" '{now:"2026-12-16T10:03:20Z",repo:"mistralai/skip",alive:"RUNNING (pid 1)",decision:{action:"idle"},dash:[$row],work:[],log:[]}')" 5 </dev/null)
+    check "tui_draw: renders Buildkite per-job progress as 14/34 jobs" \
+        "1" "$(grep -c '14/34 jobs' <<<"$td_bkj_out")"
+
+    # 3) Before Buildkite posts (only Wiz/GitGuardian completed), shows CI queued ~est.
+    local bk_q_fx='[{"number":80,"title":"bk queued","baseRefName":"main","headRefName":"b80","author":{"login":"x"},"headRepositoryOwner":{"login":"mistralai"},"headRepository":{"name":"skip"},"labels":[],"isDraft":false,"autoMergeRequest":{"mergeMethod":"MERGE"},"maintainerCanModify":true,"mergeStateStatus":"BLOCKED","mergeable":"MERGEABLE","headRefOid":"h80","statusCheckRollup":[{"__typename":"CheckRun","name":"Wiz SAST Scanner","status":"COMPLETED","conclusion":"SUCCESS"}],"files":[{"path":"README.md"}]}]'
+    local bk_q_j td_bkq_out
+    bk_q_j=$(jq -c --arg base main --arg qlabel merge-queue "$JQ_DASH | .[0]" <<<"$bk_q_fx")
+    td_bkq_out=$(COLUMNS=120 LINES=24 tui_draw "$(jq -nc --argjson row "$bk_q_j" '{now:"2026-12-16T10:00:05Z",repo:"mistralai/skip",alive:"RUNNING (pid 1)",decision:{action:"idle"},dash:[$row],work:[],log:[]}')" 5 </dev/null)
+    check "tui_draw: Wiz-only pending PR shows CI queued ~30s instead of 1/1 checks" \
+        "queued/1/0" "$(jq -r .checksKind <<<"$bk_q_j")/$(grep -c 'CI queued ~30s' <<<"$td_bkq_out")/$(grep -c '1/1 checks' <<<"$td_bkq_out")"
     check "tui_draw: renders prominent DAEMON RUNNING banner and header badge" "1/1" \
         "$(grep -c '● DAEMON RUNNING (pid 1)' <<<"$td_inf_out")/$(grep -c '\[RUNNING\]' <<<"$td_inf_out")"
     local td_stale td_stale_out td_err_out
