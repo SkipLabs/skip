@@ -2504,6 +2504,12 @@ static size_t sk_trim_anon_tail(void* base, char* head, size_t total_size) {
   return kept;
 }
 
+#ifdef SKIP64
+__attribute__((weak)) int sk_parallel_pool_is_started(void) {
+  return 0;
+}
+#endif
+
 void sk_open_persistent_heap(const char* fileName, int is_create,
                              size_t icapacity) {
   if (fileName == NULL || fileName[0] == '\0') {
@@ -2514,6 +2520,14 @@ void sk_open_persistent_heap(const char* fileName, int is_create,
     fprintf(stderr, "Error: persistent heap is already open\n");
     exit(ERROR_MAPPING_FAILED);
   }
+#ifdef SKIP64
+  if (sk_parallel_pool_is_started()) {
+    fprintf(stderr,
+            "Error: cannot open persistent heap after starting parallel "
+            "worker threads\n");
+    exit(ERROR_MAPPING_FAILED);
+  }
+#endif
   if (ginfo->contexts != NULL) {
     fprintf(
         stderr,
