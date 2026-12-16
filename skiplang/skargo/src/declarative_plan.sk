@@ -1317,6 +1317,18 @@ private fun decl_build_fingerprint(
     if (!target_matches(res.target, target_triple)) continue;
     for (f in decl_expand_globs(root, res.files, Array[])) add_path(f)
   };
+  for (lu in spec.llvm_units) {
+    if (!target_matches(lu.target, target_triple)) continue;
+    for (src in decl_expand_globs(root, lu.sources, lu.exclude)) add_path(src);
+    for (ibc in lu.inline_bc) add_path(decl_resolve(root, ibc));
+    extra_meta.push(
+      `llvm:${lu.name}:${lu.opt_flags.join(",")}:${lu.cpu.default("")}:${if (
+        lu.inline_runtime_bc
+      ) "1" else {
+        "0"
+      }}:${lu.inline_skip_helpers.join(",")}`,
+    )
+  };
   watched.sort();
 
   // Compute exact content digest across all watched files + metadata so
@@ -1588,6 +1600,99 @@ private fun evaluate_decl_build_for_sklib(
       p = System.subprocess(ar_args.toArray()).fromSuccess();
       if (!p.success()) {
         invariant_violation(`llvm-ar failed for '${archive}':\n${p.stderr}`)
+      };
+      libraries.push(archive)
+    }
+  };
+
+  // Compile active [[build.llvm]] units into `.o` objects and archive each
+  // unit into `lib<name>.a` (matching Runner.sk for hybrid `.sklib` builds).
+  for (lu in spec.llvm_units) {
+    if (!target_matches(lu.target, target_triple)) continue;
+    _ = System.subprocess(Array["mkdir", "-p", out_dir]);
+    llvm_srcs = decl_expand_globs(root, lu.sources, lu.exclude);
+    inline_bcs = lu.inline_bc.map(ip -> decl_resolve(root, ip));
+    for (ibc in inline_bcs) rerun.push(ibc);
+    objs = mutable Vector<String>[];
+    for (src in llvm_srcs) {
+      rerun.push(src);
+      rel_src = if (src.startsWith(prefix)) src.stripPrefix(prefix) else src;
+      obj = Path.join(
+        out_dir,
+        `llvm_${lu.name}_${decl_symbol_name(rel_src)}_${decl_short_hash(
+          `${lu.name}\0${src}`,
+        )}.o`,
+      );
+      compile_input = if (inline_bcs.isEmpty()) {
+        src
+      } else {
+        linked_bc = `${obj}.linked.bc`;
+        link_argv = mutable Vector<String>[
+          "llvm-link",
+          "--only-needed",
+          "--suppress-warnings",
+          "-o",
+          linked_bc,
+          src,
+        ];
+        link_argv.extend(inline_bcs);
+        lp = System.subprocess(link_argv.toArray()).fromSuccess();
+        if (!lp.success()) {
+          invariant_violation(`Failed to llvm-link '${src}':\n${lp.stderr}`)
+        };
+        linked_bc
+      };
+      is_wasm = target_triple.startsWith("wasm");
+      clang_args = mutable Vector<String>[
+        "clang",
+        `--target=${target_triple}`,
+        "-Wno-override-module",
+        "-c",
+      ];
+      clang_args.extend(lu.opt_flags);
+      lu.cpu match {
+      | Some(cpu) if (!cpu.isEmpty() && cpu != "generic") ->
+        if (target_triple.startsWith("x86_64")) {
+          clang_args.push(`-march=${cpu}`)
+        } else {
+          clang_args.push(`-mcpu=${cpu}`)
+        }
+      | _ -> void
+      };
+      if (!is_wasm) {
+        clang_args.push("-mllvm");
+        clang_args.push("-trap-unreachable");
+        clang_args.push("-mllvm");
+        clang_args.push("-no-trap-after-noreturn")
+      };
+      if (pic && !is_wasm) clang_args.push("-fPIC");
+      clang_args.push(compile_input);
+      clang_args.push("-o");
+      clang_args.push(obj);
+      cp = System.subprocess(clang_args.toArray()).fromSuccess();
+      if (compile_input != src && FileSystem.exists(compile_input)) {
+        _ = System.subprocess(Array["rm", "-f", "--", compile_input])
+      };
+      if (!cp.success()) {
+        invariant_violation(
+          `Failed to compile LLVM unit '${src}':\n${cp.stderr}`,
+        )
+      };
+      objs.push(obj)
+    };
+    if (!objs.isEmpty()) {
+      archive = Path.join(out_dir, `lib${lu.name}.a`);
+      if (FileSystem.exists(archive)) {
+        _ = System.subprocess(Array["rm", "-f", "--", archive])
+      };
+      ar_args = mutable Vector<String>["llvm-ar"];
+      if (target_triple.contains("apple")) ar_args.push("--format=gnu");
+      ar_args.push("crs");
+      ar_args.push(archive);
+      ar_args.extend(objs);
+      ap = System.subprocess(ar_args.toArray()).fromSuccess();
+      if (!ap.success()) {
+        invariant_violation(`llvm-ar failed for '${archive}':\n${ap.stderr}`)
       };
       libraries.push(archive)
     }

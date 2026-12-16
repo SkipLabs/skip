@@ -366,4 +366,96 @@ files = ["res/msg.txt"]
   _ = System.subprocess(Array["rm", "-rf", "--", tmp])
 }
 
+@test
+fun test_hybrid_decl_llvm_unit_build_and_invalidation(): void {
+  skargo = Environ.current_exe();
+  tmp_base = Environ.varOpt("TMPDIR").default("/tmp");
+  tmp = `${tmp_base}/skargo_decl_llvm_sklib_${Time.time_ns()}`;
+  legacy_dir = Path.join(tmp, "legacy");
+  app_dir = Path.join(tmp, "app");
+
+  write_file(
+    Path.join(legacy_dir, "Skargo.toml"),
+    `[package]
+name = "legacylib"
+version = "0.1.0"
+`,
+  );
+  write_file(Path.join(legacy_dir, "build.sk"), "fun main(): void { void }\n");
+  write_file(
+    Path.join(legacy_dir, "src/lib.sk"),
+    "module LegacyLib;\nfun tag(): String { \"leg\" }\nmodule end;\n",
+  );
+
+  write_file(
+    Path.join(app_dir, "Skargo.toml"),
+    `[package]
+name = "llvmhybrid"
+version = "0.1.0"
+
+[dependencies]
+legacylib = { path = "../legacy" }
+
+[[bin]]
+name = "llvmhybrid"
+main = "main"
+
+[build]
+
+[[build.llvm]]
+name = "irhelper"
+sources = ["ir/*.ll"]
+opt-flags = ["-O2"]
+`,
+  );
+  ir_path = Path.join(app_dir, "ir/helper.ll");
+  write_file(ir_path, "define i64 @decl_llvm_magic() {\n  ret i64 41\n}\n");
+  write_file(
+    Path.join(app_dir, "src/main.sk"),
+    "@cpp_extern(\"decl_llvm_magic\")\n@no_alloc\nnative fun declLlvmMagic(): Int;\n" +
+      "fun main(): void { print_string(`${LegacyLib.tag()}:${declLlvmMagic()}`) }\n",
+  );
+
+  run_build = () -> {
+    p = System.popen{
+      args => Array[skargo, "build"],
+      env => Map["SKARGO_BIN" => "skargo"],
+      cwd => Some(app_dir),
+    }.fromSuccess();
+    T.expectTrue(
+      p.success(),
+      `hybrid llvm build failed:\n${p.stdout}\n${p.stderr}`,
+    )
+  };
+  run_app = (expected: String) -> {
+    p = System.popen{
+      args => Array[Path.join(app_dir, "target/host/dev/llvmhybrid")],
+      env => Map["SKARGO_BIN" => "llvmhybrid"],
+    }.fromSuccess();
+    T.expectTrue(p.success(), p.stderr);
+    T.expectEq(p.stdout.trim(), expected)
+  };
+
+  run_build();
+  run_app("leg:41");
+
+  // Edit .ll file preserving exact mtime & size -> content digest must rebuild!
+  ref_file = Path.join(tmp, "ir_mtime_ref");
+  T.expectTrue(
+    System.subprocess(Array["cp", "-p", "--", ir_path, ref_file])
+      .fromSuccess()
+      .success(),
+  );
+  write_file(ir_path, "define i64 @decl_llvm_magic() {\n  ret i64 42\n}\n");
+  T.expectTrue(
+    System.subprocess(Array["touch", "-r", ref_file, "--", ir_path])
+      .fromSuccess()
+      .success(),
+  );
+  run_build();
+  run_app("leg:42");
+
+  _ = System.subprocess(Array["rm", "-rf", "--", tmp])
+}
+
 module end;
