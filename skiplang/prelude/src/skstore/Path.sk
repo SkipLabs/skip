@@ -46,13 +46,24 @@ fun splitStringPath(path: String): (DirName, SID) {
   (dirName, baseName)
 }
 
-class Path private (dirName: DirName, baseName: Key) uses Orderable {
+// Stores a shared 1-word DirName reference (rather than an inline 16-byte
+// DirId) so Path stays 2 words on Wasm32 and 64-bit; identity and ordering
+// still operate solely on DirId.
+class Path private (private dirNameRef: DirName, baseName: Key) uses Orderable {
   static fun create(dirName: DirName, baseName: Key): this {
     static(dirName, baseName)
   }
 
+  static fun createId(dirId: DirId, baseName: Key): this {
+    static(DirName::fromId(dirId), baseName)
+  }
+
   static fun dirTag(baseDirName: DirName): this {
     static(baseDirName.tag(), DirTag())
+  }
+
+  static fun dirTagId(baseDirId: DirId): this {
+    static(DirName::fromId(baseDirId.tag()), DirTag())
   }
 
   static fun sizeTag(baseDirName: DirName): this {
@@ -79,17 +90,238 @@ class Path private (dirName: DirName, baseName: Key) uses Orderable {
     static(dirName, UnitID::singleton);
   }
 
+  fun dirId(): DirId {
+    this.dirNameRef.id
+  }
+
+  fun dirName(): DirName {
+    this.dirNameRef
+  }
+
+  fun compare(other: Path): Order {
+    this.dirNameRef.id.compare(other.dirNameRef.id) match {
+    | EQ() -> this.baseName.compare(other.baseName)
+    | order -> order
+    }
+  }
+
+  fun resolveDirName(context: readonly Context): DirName {
+    context.resolveDirName(this.dirNameRef.id)
+  }
+
   fun toString(): String {
-    this.dirName.toString() + this.baseName
+    id = this.dirNameRef.id;
+    sep = if (id.role() == DirId::kRoleData) "/" else "";
+    `${id}${sep}${this.baseName}`
+  }
+}
+
+// 128-bit deterministic directory identifier backed by XXH3 (125 bits of hash
+// entropy + low 3 bits of `lo` encoding terminal dependency sub-roles: Data,
+// Tag, Size, Files, Filters). Fits in two 64-bit registers unboxed so role
+// transitions, `.base()` normalization, hashing, and comparison perform zero
+// heap allocation while preserving 125-bit collision resistance.
+value class DirId(hi: UInt64, lo: UInt64) uses Orderable, Hashable, Show {
+  const kRoleMask: UInt64 = UInt64::truncate(7);
+  const kRoleData: UInt64 = UInt64::truncate(0);
+  const kRoleTag: UInt64 = UInt64::truncate(1);
+  const kRoleSize: UInt64 = UInt64::truncate(2);
+  const kRoleFiles: UInt64 = UInt64::truncate(3);
+  const kRoleFilters: UInt64 = UInt64::truncate(4);
+
+  // Distinct domain-separation seeds so named root, sub(), derived(),
+  // derivedKey(), fresh(), and Context.freshDirId() live in disjoint domains.
+  private const kSeedRoot: UInt64 = UInt64::truncate(0x6c62272e07bb0142);
+  private const kSeedSub: UInt64 = UInt64::truncate(0x517cc1b727220a95);
+  private const kSeedDerived: UInt64 = UInt64::truncate(0x2545f4914f6cdd1d);
+  private const kSeedDerivedKey: UInt64 = UInt64::truncate(0x369dea0f31a53f85);
+  private const kSeedFresh: UInt64 = UInt64::truncate(0x165667b19e3779f9);
+  private const kSeedFreshCtx: UInt64 = UInt64::truncate(0x9e3779b97f4a7c15);
+  private const kRoot: DirId = DirId::fromUInt128(
+    XXH3.hash128String("/", DirId::kSeedRoot),
+  );
+
+  static fun fromUInt128(h: UInt128): DirId {
+    DirId(h.hi(), h.lo().and(DirId::kRoleMask.not()))
+  }
+
+  fun toUInt128(): UInt128 {
+    UInt128::fromHalves(this.lo, this.hi)
+  }
+
+  // Fold normalized `/` segments from `kRoot` via `sub()` so
+  // `DirName::create("/a/").sub("b")`, `DirName::create("/a/b/")`, and
+  // `DirName::fromId(DirName::create("/a/").id).sub("b")` all yield the exact
+  // same `DirId`.
+  static fun named(canonicalPath: String): DirId {
+    id = DirId::kRoot;
+    for (seg in canonicalPath.split("/")) {
+      if (!seg.isEmpty()) {
+        !id = id.sub(seg)
+      }
+    };
+    id
+  }
+
+  static fun derived(parent: DirId, opTag: String, salt: Int = 0): DirId {
+    tagHash = XXH3.hash128String(opTag, DirId::kSeedDerived);
+    mixed = XXH3.combine128(parent.toUInt128(), tagHash);
+    withSalt = XXH3.combine128(
+      mixed,
+      UInt128::fromHalves(UInt64::truncate(salt), DirId::kSeedDerived),
+    );
+    DirId::fromUInt128(withSalt)
+  }
+
+  static fun derivedKey(parent: DirId, opTag: String, key: String): DirId {
+    tagHash = XXH3.hash128String(opTag, DirId::kSeedDerivedKey);
+    keyHash = XXH3.hash128String(key, DirId::kSeedDerivedKey);
+    DirId::fromUInt128(
+      XXH3.combine128(XXH3.combine128(parent.toUInt128(), tagHash), keyHash),
+    )
+  }
+
+  static fun freshWithSeq(seq: Int): DirId {
+    tagHash = XXH3.hash128String("fresh", DirId::kSeedFresh);
+    DirId::fromUInt128(
+      XXH3.combine128(
+        tagHash,
+        UInt128::fromHalves(UInt64::truncate(seq), DirId::kSeedFresh),
+      ),
+    )
+  }
+
+  // Distinct domain from `freshWithSeq` so Context-persisted IDs never collide
+  // with process-local `DirId::fresh()` calls even after a Wasm32 reload where
+  // `genSym` resets before the first `Context.freshDirId()` call.
+  static fun freshCtxWithSeq(seq: Int): DirId {
+    tagHash = XXH3.hash128String("freshCtx", DirId::kSeedFreshCtx);
+    DirId::fromUInt128(
+      XXH3.combine128(
+        tagHash,
+        UInt128::fromHalves(UInt64::truncate(seq), DirId::kSeedFreshCtx),
+      ),
+    )
+  }
+
+  // Allocates a fresh DirId via genSym(0). Persistent across restarts on
+  // SKIP64; process-local on Wasm32 (prefer Context.freshDirId() for
+  // persistent Wasm32 contexts).
+  static fun fresh(): DirId {
+    DirId::freshWithSeq(genSym(0))
+  }
+
+  private fun withRole(role: UInt64): DirId {
+    DirId(this.hi, this.lo.and(DirId::kRoleMask.not()).or(role))
+  }
+
+  fun base(): DirId {
+    this.withRole(DirId::kRoleData)
+  }
+
+  fun role(): UInt64 {
+    this.lo.and(DirId::kRoleMask)
+  }
+
+  fun tag(): DirId {
+    invariant(
+      this.role() == DirId::kRoleData,
+      "DirId.tag() requires a data DirId",
+    );
+    this.withRole(DirId::kRoleTag)
+  }
+
+  fun size(): DirId {
+    invariant(
+      this.role() == DirId::kRoleData,
+      "DirId.size() requires a data DirId",
+    );
+    this.withRole(DirId::kRoleSize)
+  }
+
+  fun files(): DirId {
+    invariant(
+      this.role() == DirId::kRoleData,
+      "DirId.files() requires a data DirId",
+    );
+    this.withRole(DirId::kRoleFiles)
+  }
+
+  fun filters(): DirId {
+    invariant(
+      this.role() == DirId::kRoleData,
+      "DirId.filters() requires a data DirId",
+    );
+    this.withRole(DirId::kRoleFilters)
+  }
+
+  fun sub(segment: String): DirId {
+    segHash = XXH3.hash128String(segment, DirId::kSeedSub);
+    DirId::fromUInt128(XXH3.combine128(this.toUInt128(), segHash))
+  }
+
+  fun roleSuffix(): String {
+    this.role().toInt() match {
+    | 1 -> "tag/"
+    | 2 -> "size/"
+    | 3 -> "files/"
+    | 4 -> "filters/"
+    | _ -> ""
+    }
+  }
+
+  fun compare(other: DirId): Order {
+    if (this.hi == other.hi && this.lo == other.lo) {
+      EQ()
+    } else if (
+      this.hi.toInt() < other.hi.toInt() ||
+      (this.hi == other.hi && this.lo.toInt() < other.lo.toInt())
+    ) {
+      LT()
+    } else {
+      GT()
+    }
+  }
+
+  fun hash(): Int {
+    Hashable.combine(this.hi.toInt(), this.lo.toInt())
+  }
+
+  private static fun hex16(u: UInt64): String {
+    s = u.toStringHex();
+    if (s.length() >= 16) s else "0".repeat(16 - s.length()) + s
+  }
+
+  fun toString(): String {
+    suffix = this.roleSuffix();
+    `#${DirId::hex16(this.hi)}${DirId::hex16(this.lo)}${if (suffix.isEmpty()) {
+      ""
+    } else {
+      `/${suffix}`
+    }}`
+  }
+}
+
+class DirMeta(
+  label: ?String = None(),
+  description: ?String = None(),
+) uses Show, Equality {
+  fun toString(): String {
+    (this.label, this.description) match {
+    | (Some(l), Some(d)) -> `${l} (${d})`
+    | (Some(l), None()) -> l
+    | (None(), Some(d)) -> d
+    | (None(), None()) -> ""
+    }
   }
 }
 
 class DirName private (
-  private dirName: String,
-  private hashTag: Int,
+  id: DirId,
+  private canonicalPathOpt: ?String,
 ) extends Key uses Hashable, Show {
   private static fun create_no_validate(dirName: String): this {
-    static(dirName, hash(dirName))
+    static(DirId::named(dirName), Some(dirName))
   }
 
   static fun create(dirName: String): DirName {
@@ -98,29 +330,58 @@ class DirName private (
     static::create_no_validate(dirName)
   }
 
+  static fun fromId(id: DirId): DirName {
+    DirName(id, None())
+  }
+
+  static fun derived(parent: DirName, opTag: String, salt: Int = 0): DirName {
+    DirName(DirId::derived(parent.id, opTag, salt), None())
+  }
+
+  static fun derivedKey(parent: DirName, opTag: String, key: String): DirName {
+    DirName(DirId::derivedKey(parent.id, opTag, key), None())
+  }
+
+  static fun fresh(): DirName {
+    DirName(DirId::fresh(), None())
+  }
+
+  fun canonicalPath(): ?String {
+    if (this.id.role() == DirId::kRoleData) this.canonicalPathOpt else None()
+  }
+
   private fun sub_no_validate(str: String): this {
-    static::create_no_validate(this.dirName + str + "/")
+    nextId = this.id.sub(str);
+    nextCanon = if (this.id.role() == DirId::kRoleData) {
+      this.canonicalPathOpt.map(base -> base + str + "/")
+    } else {
+      None()
+    };
+    static(nextId, nextCanon)
   }
 
   fun sub(str: String): this {
     validator = mutable SKStoreImpl.NameValidator(str, str.chars(), 0);
     validator.mustBeKey();
+    if (!validator.reachedEnd()) {
+      validator.error("Unexpected characters in subdirectory name")
+    };
     this.sub_no_validate(str.lowercase())
   }
 
   fun compare(base: Key): Order {
     base match {
-    | dir @ DirName _ ->
-      this.hashTag.compare(dir.hashTag) match {
-      | EQ() -> this.dirName.compare(dir.dirName)
-      | x -> x
-      }
+    | dir @ DirName _ -> this.id.compare(dir.id)
     | _ -> invariant_violation("Expected a DirName")
     }
   }
 
   fun hash(): Int {
-    this.hashTag
+    this.id.hash()
+  }
+
+  fun base(): this {
+    static(this.id.base(), this.canonicalPathOpt)
   }
 
   fun next(): this {
@@ -128,19 +389,19 @@ class DirName private (
   }
 
   fun tag(): this {
-    this.sub_no_validate("tag")
+    static(this.id.tag(), this.canonicalPathOpt)
   }
 
   fun size(): this {
-    this.sub_no_validate("size")
+    static(this.id.size(), this.canonicalPathOpt)
   }
 
   fun files(): this {
-    this.sub_no_validate("files")
+    static(this.id.files(), this.canonicalPathOpt)
   }
 
   fun filters(): this {
-    this.sub_no_validate("filters")
+    static(this.id.filters(), this.canonicalPathOpt)
   }
 
   fun aggr(): this {
@@ -163,7 +424,12 @@ class DirName private (
   }
 
   fun toString(): String {
-    this.dirName
+    this.canonicalPathOpt match {
+    | Some(base) ->
+      suffix = this.id.roleSuffix();
+      if (suffix.isEmpty()) base else base + suffix
+    | None() -> this.id.toString()
+    }
   }
 }
 

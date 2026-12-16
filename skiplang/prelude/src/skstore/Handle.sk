@@ -436,6 +436,42 @@ base class Handle<K: Key, +V: File>(
 /*****************************************************************************/
 
 class LHandle<K: Key, +V: File> extends Handle<K, V> {
+  // Creates a nameless lazy directory. When `opKey` is `None()`, allocates a
+  // fresh unique DirId via `context.freshDirId()` (do not omit `opKey` inside
+  // a reactive mapper if directory reuse across re-executions is expected).
+  // When `opKey` is `Some(key)`, derives a deterministic DirId in the global
+  // `/lazy/` namespace — callers must choose globally unique keys.
+  static fun createUnnamed(
+    keyType: Key ~> K,
+    type: File ~> V,
+    context: mutable Context,
+    f: (mutable Context, LHandle<K, V>, K) ~> Array<V>,
+    collect: Bool = true,
+    storage: DirStorage = DSPersisted(),
+    opKey: ?String = None(),
+    label: ?String = None(),
+    description: ?String = None(),
+  ): LHandle<K, V> {
+    dirName = opKey match {
+    | Some(key) ->
+      DirName::fromId(DirId::derivedKey(DirId::named("/lazy/"), "lazy", key))
+    | None() -> DirName::fromId(context.freshDirId())
+    };
+    handle = static::create(
+      keyType,
+      type,
+      context,
+      dirName,
+      f,
+      collect,
+      storage,
+    );
+    if (label.isSome() || description.isSome()) {
+      context.setDirMeta(dirName, label, description)
+    };
+    handle
+  }
+
   static fun create(
     keyType: Key ~> K,
     type: File ~> V,
@@ -846,6 +882,42 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     )
   }
 
+  // Creates a nameless mapped directory derived from `this`. Pass an explicit
+  // `opKey` (scoped by `this.dirName`) when called inside a reactive mapper
+  // so re-executions reuse the same directory; omit `opKey` for a fresh unique
+  // DirId at top-level pipeline construction time.
+  fun mapUnnamed<K2: Key, V2: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    f: TMapFun<K, V, K2, V2>,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    collect: Bool = true,
+    storage: DirStorage = DSPersisted(),
+    opKey: ?String = None(),
+    label: ?String = None(),
+    description: ?String = None(),
+  ): EHandle<K2, V2> {
+    dirName = opKey match {
+    | Some(key) -> DirName::derivedKey(this.dirName, "map", key)
+    | None() -> DirName::fromId(context.freshDirId())
+    };
+    handle = this.map(
+      typeKey,
+      type,
+      context,
+      dirName,
+      f,
+      rangeOpt,
+      collect,
+      storage,
+    );
+    if (label.isSome() || description.isSome()) {
+      context.setDirMeta(dirName, label, description)
+    };
+    handle
+  }
+
   fun mapReduce<K2: Key, V2: File, V3: File>(
     typeKey: Key ~> K2,
     type: File ~> V2,
@@ -863,6 +935,38 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
       dirName,
       reducer,
     )
+  }
+
+  // Pass a stable `opKey` when called inside a reactive mapper so the child
+  // directory identity stays deterministic across re-executions.
+  fun mapReduceUnnamed<K2: Key, V2: File, V3: File>(
+    typeKey: Key ~> K2,
+    type: File ~> V2,
+    context: mutable Context,
+    f: TMapFun<K, V, K2, V2>,
+    reducer: ReducerBase<V2, V3>,
+    rangeOpt: ?Array<KeyRange<K>> = None(),
+    opKey: ?String = None(),
+    label: ?String = None(),
+    description: ?String = None(),
+  ): EHandle<K2, V3> {
+    dirName = opKey match {
+    | Some(key) -> DirName::derivedKey(this.dirName, "mapReduce", key)
+    | None() -> DirName::fromId(context.freshDirId())
+    };
+    handle = this.mapReduce(
+      typeKey,
+      type,
+      context,
+      dirName,
+      f,
+      reducer,
+      rangeOpt,
+    );
+    if (label.isSome() || description.isSome()) {
+      context.setDirMeta(dirName, label, description)
+    };
+    handle
   }
 
   fun filter(
@@ -887,6 +991,38 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
       rangesOpt,
     );
     EHandle(this.keyType, this.type, childName)
+  }
+
+  // Pass a stable `opKey` when called inside a reactive mapper so the child
+  // directory identity stays deterministic across re-executions.
+  fun filterUnnamed(
+    context: mutable Context,
+    capacity: Int,
+    f: (mutable Context, K, V) ~> Bool,
+    fileSize: V ~> Int,
+    removeFromFile: (V, Int) ~> V,
+    rangesOpt: ?Array<KeyRange<K>> = None(),
+    opKey: ?String = None(),
+    label: ?String = None(),
+    description: ?String = None(),
+  ): EHandle<K, V> {
+    childName = opKey match {
+    | Some(key) -> DirName::derivedKey(this.dirName, "filter", key)
+    | None() -> DirName::fromId(context.freshDirId())
+    };
+    handle = this.filter(
+      context,
+      childName,
+      capacity,
+      f,
+      fileSize,
+      removeFromFile,
+      rangesOpt,
+    );
+    if (label.isSome() || description.isSome()) {
+      context.setDirMeta(childName, label, description)
+    };
+    handle
   }
 
   fun dynamicSlice(
