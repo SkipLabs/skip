@@ -200,4 +200,47 @@ fun testSkipBacktraceEnvOverride(): void {
   }
 }
 
+@cpp_extern("SKIP_unreachableWithExplanation")
+@may_alloc
+private native fun testUnreachableWithExplanation(why: String): void;
+
+@cpp_extern("SKIP_unreachableMethodCall")
+@may_alloc
+private native fun testUnreachableMethodCall(
+  method: String,
+  obj: String,
+): void;
+
+@test
+fun testUnreachableWithExplanationThrowsTypedException(): void {
+  caught: ?Exception = None();
+  try {
+    testUnreachableWithExplanation("impossible branch")
+  } catch {
+  | exn -> !caught = Some(exn)
+  };
+  caught match {
+  | Some(exn @ UnreachableWithExplanation(why)) ->
+    T.expectEq(why, "impossible branch");
+    T.expectEq(exn.getMessage(), "Unreachable: impossible branch")
+  | _ -> T.fail("Expected UnreachableWithExplanation")
+  }
+}
+
+@test
+fun testUnreachableMethodCallThrowsTypedException(): void {
+  caught: ?Exception = None();
+  try {
+    testUnreachableMethodCall("Foo::bar", "")
+  } catch {
+  | exn -> !caught = Some(exn)
+  };
+  caught match {
+  | Some(exn @ UnreachableMethodCall(method)) ->
+    T.expectEq(method, "Foo::bar");
+    T.expectEq(exn.getMessage(), "Unreachable method call: Foo::bar")
+  | _ -> T.fail("Expected UnreachableMethodCall")
+  }
+}
+
 module end;

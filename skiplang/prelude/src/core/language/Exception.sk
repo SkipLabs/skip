@@ -472,7 +472,29 @@ class CRuntimeError(code: Int32) extends Exception {
   }
 }
 
+class UnreachableMethodCall(method: String) extends Exception {
+  fun getMessage(): String {
+    `Unreachable method call: ${this.method}`
+  }
+}
+
+class UnreachableWithExplanation(why: String) extends Exception {
+  fun getMessage(): String {
+    `Unreachable: ${this.why}`
+  }
+}
+
 @cpp_export("SKIP_throw_cruntime")
 fun throwCRuntime(code: Int32): never {
   throw CRuntimeError(code);
+}
+
+@cpp_export("SKIP_throw_UnreachableMethodCall")
+fun throwUnreachableMethodCall(method: String): never {
+  throw UnreachableMethodCall(method);
+}
+
+@cpp_export("SKIP_throw_UnreachableWithExplanation")
+fun throwUnreachableWithExplanation(why: String): never {
+  throw UnreachableWithExplanation(why);
 }
