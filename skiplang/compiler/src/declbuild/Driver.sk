@@ -31,6 +31,7 @@ fun prepareCompile(
       debugInfo => config.debugInfo,
       pic => config.emit == "cdylib" && !config.target.startsWith("wasm"),
       verbose => config.verbose,
+      sysroot => if (config.sysroot.isEmpty()) None() else Some(config.sysroot),
       skcVersion => `${#env ("SKARGO_PKG_VERSION")}-${#env ("SKC_SRC_HASH")}`,
     };
     // One-shot compiler contexts enforce write-after-read guardrails and never

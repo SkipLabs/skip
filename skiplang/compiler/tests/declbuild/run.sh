@@ -247,4 +247,77 @@ echo "8) --one-shot also works with --plan..."
 "$SKC" --one-shot --sysroot "$SYSROOT" --plan "$TMP/plan.toml" -O0 --no-inline -o "$TMP/out/papp_oneshot"
 test "$("$TMP/out/papp_oneshot")" = "so=88"
 
-echo "ALL 8 DECLBUILD E2E CHECKS PASSED"
+echo "9) End-to-end --plan with [[llvm]] + inline-skip-helpers..."
+mkdir -p "$TMP/lapp/src" "$TMP/lapp/ir"
+cat > "$TMP/lapp/src/Helper.sk" << 'EOF'
+@cpp_export("skip_helper_mul")
+fun skipHelperMul(x: Int): Int {
+  x * 3
+}
+EOF
+
+cat > "$TMP/lapp/src/Main.sk" << 'EOF'
+@cpp_extern("llvm_compute")
+@no_alloc
+native fun llvmCompute(x: Int): Int;
+
+fun main(): void {
+  print_string(`llvm=${llvmCompute(7)}`)
+}
+EOF
+
+cat > "$TMP/lapp/ir/compute.ll" << 'EOF'
+declare i64 @skip_helper_mul(i64)
+
+define i64 @llvm_compute(i64 %x) {
+entry:
+  %m = call i64 @skip_helper_mul(i64 %x)
+  %r = add i64 %m, 1
+  ret i64 %r
+}
+EOF
+
+cat > "$TMP/llvm_plan.toml" << EOF
+[[module]]
+name = "lapp"
+base-dir = "$TMP/lapp"
+skip-sources = ["$TMP/lapp/src/Helper.sk", "$TMP/lapp/src/Main.sk"]
+
+[[llvm]]
+module = "lapp"
+name = "ir_direct"
+base-dir = "$TMP/lapp"
+sources = ["ir/*.ll"]
+inline-skip-helpers = ["Helper.sk"]
+opt-flags = ["-O2"]
+cpu = "generic"
+EOF
+
+"$SKC" --init "$TMP/out/llvm.db" --sysroot "$SYSROOT" --plan "$TMP/llvm_plan.toml" -O0 --no-inline -o "$TMP/out/lapp"
+test "$("$TMP/out/lapp")" = "llvm=22"
+
+# Edit Skip helper -> helper IR hash changes -> [[llvm]] recompiles and binary updates.
+cat > "$TMP/lapp/src/Helper.sk" << 'EOF'
+@cpp_export("skip_helper_mul")
+fun skipHelperMul(x: Int): Int {
+  x * 4
+}
+EOF
+"$SKC" --data "$TMP/out/llvm.db" --sysroot "$SYSROOT" --plan "$TMP/llvm_plan.toml" -O0 --no-inline -o "$TMP/out/lapp"
+test "$("$TMP/out/lapp")" = "llvm=29"
+
+# Edit external .ll -> deferred [[llvm]] invalidates and relinks.
+cat > "$TMP/lapp/ir/compute.ll" << 'EOF'
+declare i64 @skip_helper_mul(i64)
+
+define i64 @llvm_compute(i64 %x) {
+entry:
+  %m = call i64 @skip_helper_mul(i64 %x)
+  %r = add i64 %m, 2
+  ret i64 %r
+}
+EOF
+"$SKC" --data "$TMP/out/llvm.db" --sysroot "$SYSROOT" --plan "$TMP/llvm_plan.toml" -O0 --no-inline -o "$TMP/out/lapp"
+test "$("$TMP/out/lapp")" = "llvm=30"
+
+echo "ALL 9 DECLBUILD E2E CHECKS PASSED"
