@@ -98,6 +98,7 @@ static uintptr_t* sk_get_ref_count_addr(void* obj) {
 }
 
 void sk_incr_ref_count(void* obj) {
+  if (obj == NULL || sk_is_tagged_int(obj)) return;
 #ifdef SKIP32
   sk_persistent_write(obj, 0);
 #endif
@@ -106,6 +107,7 @@ void sk_incr_ref_count(void* obj) {
 }
 
 uintptr_t sk_decr_ref_count(void* obj) {
+  if (obj == NULL || sk_is_tagged_int(obj)) return 1;
 #ifdef SKIP32
   sk_persistent_write(obj, 0);
 #endif
@@ -115,6 +117,7 @@ uintptr_t sk_decr_ref_count(void* obj) {
 }
 
 uintptr_t sk_get_ref_count(void* obj) {
+  if (obj == NULL || sk_is_tagged_int(obj)) return 1;
   uintptr_t* count = sk_get_ref_count_addr(obj);
   return *count;
 }
@@ -320,7 +323,7 @@ static char* SKIP_intern_obj_internal(sk_stack_t* st, char* obj,
             unsigned int bit = (unsigned int)__builtin_ctzll(mask);
             mask &= mask - 1;
             void** ptr = (void**)(ohead + (size_t)bit * sizeof(void*));
-            if (*ptr != NULL) {
+            if (*ptr != NULL && !sk_is_tagged_int(*ptr)) {
               void** slot = (void**)(rhead + (size_t)bit * sizeof(void*));
               if (use_work_stack) {
                 sk_intern_work_push(st, ptr, slot);
@@ -349,7 +352,7 @@ static char* SKIP_intern_obj_internal(sk_stack_t* st, char* obj,
             unsigned int bit = (unsigned int)__builtin_ctzll(mask);
             mask &= mask - 1;
             void** ptr = (void**)(co + (size_t)bit * sizeof(void*));
-            if (*ptr != NULL) {
+            if (*ptr != NULL && !sk_is_tagged_int(*ptr)) {
               void** slot = (void**)(cr + (size_t)bit * sizeof(void*));
               if (use_work_stack) {
                 sk_intern_work_push(st, ptr, slot);
@@ -537,8 +540,8 @@ void* sk_intern_shared_with_ro_fwd(void* obj, sk_ro_fwd_t* ro_fwd_ext) {
 #else
 void* SKIP_intern_shared(void* obj) {
 #endif
-  if (obj == NULL) {
-    return NULL;
+  if (obj == NULL || sk_is_tagged_int(obj)) {
+    return obj;
   }
 
 #ifdef SKIP32
@@ -692,6 +695,9 @@ have_pages:;
   while (st->head > 0) {
     sk_value_t delayed = sk_intern_work_pop(st);
     void* toCopy = *delayed.value;
+    if (toCopy == NULL || sk_is_tagged_int(toCopy)) {
+      continue;
+    }
 
     size_t obstack_idx = (size_t)-1;
     uint64_t addr = (uint64_t)(uintptr_t)toCopy;
@@ -713,7 +719,6 @@ have_pages:;
         }
       }
     }
-
     int gc_owned = (obstack_idx >= nbr_pages && sk_intern_gc_owns_hook != NULL)
                        ? sk_intern_gc_owns_hook(toCopy)
                        : 0;

@@ -90,8 +90,9 @@ static inline uint64_t sk_hash_chunk(sk_stack_t* st, uint64_t h, char* ohead,
 }
 
 static uint64_t sk_hash_obj(sk_stack_t* st, char* obj) {
-  if ((uintptr_t)obj < 64) {
-    return (uint64_t)(uintptr_t)obj;
+  uintptr_t u = (uintptr_t)obj;
+  if (sk_is_tagged_int(obj) || u < 64 || u >= (uintptr_t)-64) {
+    return (uint64_t)u;
   }
 
   // Check if we are dealing with a string
@@ -160,8 +161,9 @@ static uint64_t sk_hash_obj(sk_stack_t* st, char* obj) {
 
 uint64_t SKIP_hash(void* obj) {
   char* root = (char*)obj;
-  if ((uintptr_t)root < 64) {
-    return sk_hash_u64(SK_HASH_SEED, (uint64_t)(uintptr_t)root);
+  uintptr_t ru = (uintptr_t)root;
+  if (sk_is_tagged_int(root) || ru < 64 || ru >= (uintptr_t)-64) {
+    return sk_hash_u64(SK_HASH_SEED, (uint64_t)ru);
   }
   if (SKIP_is_string(root)) {
     return sk_hash_u64(SK_HASH_SEED, sk_hash_string(root));
@@ -251,9 +253,10 @@ static inline void sk_hash128_chunk(sk_stack_t* st, sk_hash128_t* h,
 }
 
 static sk_hash128_t sk_hash_obj_128(sk_stack_t* st, char* obj) {
-  if ((uintptr_t)obj < 64) {
+  uintptr_t u = (uintptr_t)obj;
+  if (sk_is_tagged_int(obj) || u < 64 || u >= (uintptr_t)-64) {
     sk_hash128_t h = {SK_HASH_SEED, SK_HASH_SEED ^ sk_rapid_secret[2]};
-    sk_hash128_mix_u64(&h, (uint64_t)(uintptr_t)obj);
+    sk_hash128_mix_u64(&h, (uint64_t)u);
     return h;
   }
 
@@ -320,7 +323,9 @@ SkipUInt128 SKIP_hash128(void* obj) {
   sk_hash128_t h = {SK_HASH_SEED, SK_HASH_SEED ^ sk_rapid_secret[2]};
   char* root = (char*)obj;
 
-  if ((uintptr_t)root < 64 || SKIP_is_string(root)) {
+  uintptr_t ru = (uintptr_t)root;
+  if (sk_is_tagged_int(root) || ru < 64 || ru >= (uintptr_t)-64 ||
+      SKIP_is_string(root)) {
     sk_hash128_t obj_hash = sk_hash_obj_128(NULL, root);
     sk_hash128_mix_u64(&h, obj_hash.lo);
     sk_hash128_mix_u64(&h, obj_hash.hi);

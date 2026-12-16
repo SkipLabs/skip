@@ -73,6 +73,12 @@ fun dotJoin(a: String, b: String): String {
   if (a == "") b else if (b == "") a else `${a}.${b}`
 }
 
+// Must match `SK_SENTINEL_BOUND` (64) in skiplang/prelude/runtime/runtime.h:
+// runtime hash/native_eq/blake3 treat raw pointer values in [-64, 63] as
+// sentinels. Stepping by -2 gives depths 1..33 (0, -2, ..., -64); deeper
+// Options fall back to FlagStyle so sentinels never escape [-64, 63].
+const kMinSentinelPtr: Int = -64;
+
 // Style used to represent Option<t>, for a concrete (not necessarily canonical) t.
 // Mirrors Specializer::getOptionStyleHelper2.
 fun optionStyle(
@@ -89,7 +95,14 @@ fun optionStyle(
     optionStyle(context, converter, asApply(t.targs[0])) match {
     | FlagStyle() -> FlagStyle()
     | SentinelStyle(path, ptr) ->
-      SentinelStyle(dotJoin("valueIfSome.value", path), ptr - 1)
+      nextPtr = ptr - 2;
+      if (nextPtr < kMinSentinelPtr) {
+        FlagStyle()
+      } else {
+        // Step by -2 (0, -2, -4, ...) so sentinels stay even and never collide
+        // with bit-0 tagged immediates (e.g. tagged -1 = 0xFFFFFFFFFFFFFFFF).
+        SentinelStyle(dotJoin("valueIfSome.value", path), nextPtr)
+      }
     }
   | O.FrontEndLazyGClass("Base")
   | O.FrontEndLazyGClass("Class")
