@@ -114,6 +114,7 @@ mutable class BuildRunner(
   // `-l <pkg>=<sklib>`. Filled by compile(): in check mode a root in this set
   // must still emit its .sklib, so it compiles fully instead of `--check`.
   mutable sklib_needed: mutable Map<Unit, Bool> = mutable Map[],
+  warned_build_scripts: mutable Set<String> = mutable Set[],
 ) {
   static fun create(bctx: BuildContext): mutable BuildRunner {
     host_layout = Layout::create(bctx, "host", "dev");
@@ -1078,6 +1079,16 @@ mutable class BuildRunner(
   }
 
   private mutable fun run_build_script(unit: Unit): BuildScriptOutput {
+    pkg_name = unit.pkg.name();
+    if (
+      pkg_name != "std" &&
+      pkg_name != "skc" &&
+      this.warned_build_scripts.maybeInsert(pkg_name)
+    ) {
+      this.bctx.gctx.console.warn(
+        `package '${pkg_name}' uses deprecated 'build.sk'; migrate to declarative '[build]' in Skargo.toml`,
+      )
+    };
     cmd = this.build_script_cmd(unit);
     p = this.run_cmd(cmd);
 
