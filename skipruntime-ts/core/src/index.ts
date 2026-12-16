@@ -1107,7 +1107,7 @@ export class ServiceInstanceImpl implements ServiceInstance {
     let merged = false;
     try {
       const streamsToClose = await fork._reload(definition, changes);
-      fork.merge(streamsToClose);
+      fork.merge(streamsToClose, false);
       merged = true;
       this.#refs.setGCConfigProvider(this.forkName, provider);
       this.closeResourceStreams(streamsToClose);
@@ -1160,10 +1160,10 @@ export class ServiceInstanceImpl implements ServiceInstance {
     return new ServiceInstanceImpl(this.#refs, name, this.#definition);
   }
 
-  private merge(ignore: string[]): void {
+  private merge(ignore: string[], allowSync = true): void {
     if (!this.forkName) throw new Error("Unable to merge fork on main.");
     this.#refs.setFork(this.forkName);
-    this.#refs.merge(ignore);
+    this.#refs.merge(ignore, allowSync);
     this.#refs.deleteGCConfigProvider(this.forkName);
   }
 
@@ -1771,7 +1771,7 @@ export class ToBinding {
         return this.binding.SkipRuntime_initService(skservice);
       });
       this.setFork(uuid);
-      this.merge();
+      this.merge([], false);
       this.setGCConfigProvider(null, provider);
       return new ServiceInstanceImpl(this, null, definition);
     } catch (ex: unknown) {
@@ -1810,9 +1810,12 @@ export class ToBinding {
     if (errorHdl) throw this.handles.deleteHandle(errorHdl);
   }
 
-  merge(ignore: string[] = []): void {
+  merge(ignore: string[] = [], allowSync = true): void {
     const errorHdl = this.runWithGC(() =>
-      this.binding.SkipRuntime_Runtime__merge(this.json().exportJSON(ignore)),
+      this.binding.SkipRuntime_Runtime__merge(
+        this.json().exportJSON(ignore),
+        allowSync,
+      ),
     );
     if (errorHdl) throw this.handles.deleteHandle(errorHdl);
   }

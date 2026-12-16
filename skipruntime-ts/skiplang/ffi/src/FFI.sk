@@ -789,13 +789,21 @@ fun forkOfRuntime(name: String): Float {
 }
 
 @export("SkipRuntime_Runtime__merge")
-fun mergeForkForOfRuntime(streamsToIgnore: SKJSON.CJArray): Float {
+fun mergeForkForOfRuntime(
+  streamsToIgnore: SKJSON.CJArray,
+  allowSync: Int32,
+): Float {
   streamsToIgnore match {
   | SKJSON.CJArray(values) ->
     ignore = values.iterator().map(SKJSON.asString).collect(Set);
+    sync = if (allowSync != 0) {
+      Some(SKStore.DefaultForkSynchronizer())
+    } else {
+      None()
+    };
     try {
       getFork().each(f ->
-        SKStore.mergeForkNoGc(f, SKStore.ForkSettings::keepall(ignore))
+        SKStore.mergeForkNoGc(f, SKStore.ForkSettings::keepall(ignore), sync)
       );
       0.0
     } catch {

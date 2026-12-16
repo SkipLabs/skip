@@ -2871,4 +2871,481 @@ INSERT INTO skip_test (id, x, flag) VALUES (1, 1, true), (2, 2, false), (3, 3, t
       );
     }
   });
+
+  it("testConcurrentWritesDisjointWithInFlightExternal", async () => {
+    const gate = {
+      tag: null as string | null,
+      started: null as (() => void) | null,
+      release: null as (() => void) | null,
+    };
+
+    const armGate = (tag: string): Promise<void> => {
+      gate.tag = tag;
+      gate.release = null;
+      return new Promise<void>((resolve) => {
+        gate.started = resolve;
+      });
+    };
+
+    class GatedCountingExternal implements ExternalService {
+      public subscribeCount = 0;
+      public unsubscribeCount = 0;
+      public paramsSeen: string[] = [];
+      public unsubscribedTags: string[] = [];
+      private readonly instanceTags = new Map<string, string>();
+
+      async subscribe(
+        instance: string,
+        _resource: string,
+        params: { tag: string },
+        callbacks: {
+          update: (
+            updates: Entry<Json, Json>[],
+            isInit: boolean,
+          ) => Promise<void>;
+          error: (error: unknown) => void;
+        },
+      ): Promise<void> {
+        this.subscribeCount++;
+        this.paramsSeen.push(params.tag);
+        this.instanceTags.set(instance, params.tag);
+        if (params.tag === gate.tag) {
+          gate.tag = null;
+          const notify = gate.started;
+          gate.started = null;
+          const wait = new Promise<void>((resolve) => {
+            gate.release = resolve;
+          });
+          notify?.();
+          await wait;
+        }
+        await callbacks.update([[0, [Number(params.tag) * 10]]], true);
+      }
+
+      unsubscribe(instance: string) {
+        this.unsubscribeCount++;
+        const tag = this.instanceTags.get(instance);
+        if (tag !== undefined) {
+          this.unsubscribedTags.push(tag);
+        }
+      }
+
+      shutdown() {
+        return Promise.resolve();
+      }
+    }
+
+    type ConcurrentCols = {
+      local: EagerCollection<string, number>;
+      extTrigger: EagerCollection<number, string>;
+    };
+
+    class LocalResource implements Resource<ConcurrentCols> {
+      instantiate(cs: ConcurrentCols): EagerCollection<string, number> {
+        return cs.local;
+      }
+    }
+
+    class ExtResource implements Resource<ConcurrentCols> {
+      instantiate(
+        cs: ConcurrentCols,
+        context: Context,
+      ): EagerCollection<number, number> {
+        const tag = cs.extTrigger.getUnique(0);
+        return context.useExternalResource<number, number>({
+          service: "slow",
+          identifier: "item",
+          params: { tag },
+        });
+      }
+    }
+
+    const slowExt = new GatedCountingExternal();
+    const service = await initService({
+      inputs: {
+        local: new InputDefinition<string, number>([["init", [1]]]),
+        extTrigger: new InputDefinition<number, string>([[0, ["1"]]]),
+      },
+      resources: {
+        local: LocalResource,
+        ext: ExtResource,
+      },
+      externalServices: { slow: slowExt },
+      createGraph: (ic: ConcurrentCols) => ic,
+    });
+
+    let pExt: Promise<void> | undefined;
+    try {
+      await service.instantiateResource("r_local", "local", {});
+      await service.instantiateResource("r_ext", "ext", {});
+      expect(await service.getAll("ext", {})).toEqual([[0, [10]]]);
+      expect(slowExt.subscribeCount).toEqual(1);
+      expect(slowExt.unsubscribeCount).toEqual(0);
+
+      // Hold extTrigger's fork deterministically in subscribe(tag="2") while
+      // disjoint local updates commit and advance main's tick.
+      const reachedGate = armGate("2");
+      pExt = service.update("extTrigger", [[0, ["2"]]]);
+      await Promise.race([
+        reachedGate,
+        pExt.then(
+          () => {
+            throw new Error("pExt completed before reaching gate");
+          },
+          (err: unknown) => {
+            throw err;
+          },
+        ),
+      ]);
+
+      await Promise.all([
+        service.update("local", [
+          ["a", [10]],
+          ["b", [20]],
+        ]),
+        service.update("local", [["c", [30]]]),
+        service.updateAll({ local: [["d", [40]]] }),
+      ]);
+
+      gate.release?.();
+      await pExt;
+
+      const localEntries = await service.getAll("local", {});
+      expect(localEntries).toEqual([
+        ["a", [10]],
+        ["b", [20]],
+        ["c", [30]],
+        ["d", [40]],
+        ["init", [1]],
+      ]);
+      expect(await service.getAll("ext", {})).toEqual([[0, [20]]]);
+
+      // External chain must NOT be re-triggered by disjoint local writes or fork sync,
+      // and the superseded tag="1" subscription must be unsubscribed exactly once.
+      expect(slowExt.subscribeCount).toEqual(2);
+      expect(slowExt.unsubscribeCount).toEqual(1);
+      expect(slowExt.unsubscribedTags).toEqual(["1"]);
+      expect(slowExt.paramsSeen).toEqual(["1", "2"]);
+
+      // Further disjoint concurrent local writes must not touch the external service at all
+      await Promise.all([
+        service.update("local", [["e", [50]]]),
+        service.update("local", [["f", [60]]]),
+      ]);
+      expect(slowExt.subscribeCount).toEqual(2);
+      expect(slowExt.unsubscribeCount).toEqual(1);
+    } finally {
+      gate.release?.();
+      await pExt?.catch(() => {});
+      await service.close();
+    }
+  });
+
+  it("testConcurrentWritesSameKeyConflict", async () => {
+    const gate = {
+      tag: null as string | null,
+      started: null as (() => void) | null,
+      release: null as (() => void) | null,
+    };
+
+    const armGate = (tag: string): Promise<void> => {
+      gate.tag = tag;
+      gate.release = null;
+      return new Promise<void>((resolve) => {
+        gate.started = resolve;
+      });
+    };
+
+    class GatedExternal implements ExternalService {
+      public subscribeCount = 0;
+      public unsubscribeCount = 0;
+      public unsubscribedTags: string[] = [];
+      private readonly instanceTags = new Map<string, string>();
+
+      async subscribe(
+        instance: string,
+        _resource: string,
+        params: { tag: string },
+        callbacks: {
+          update: (
+            updates: Entry<Json, Json>[],
+            isInit: boolean,
+          ) => Promise<void>;
+          error: (error: unknown) => void;
+        },
+      ): Promise<void> {
+        this.subscribeCount++;
+        this.instanceTags.set(instance, params.tag);
+        if (params.tag === gate.tag) {
+          gate.tag = null;
+          const notify = gate.started;
+          gate.started = null;
+          const wait = new Promise<void>((resolve) => {
+            gate.release = resolve;
+          });
+          notify?.();
+          await wait;
+        }
+        await callbacks.update([[0, [Number(params.tag)]]], true);
+      }
+
+      unsubscribe(instance: string) {
+        this.unsubscribeCount++;
+        const tag = this.instanceTags.get(instance);
+        if (tag !== undefined) {
+          this.unsubscribedTags.push(tag);
+        }
+      }
+
+      shutdown() {
+        return Promise.resolve();
+      }
+    }
+
+    type ConflictCols = {
+      local: EagerCollection<string, number>;
+      extTrigger: EagerCollection<number, string>;
+    };
+
+    class LocalResource implements Resource<ConflictCols> {
+      instantiate(cs: ConflictCols): EagerCollection<string, number> {
+        return cs.local;
+      }
+    }
+
+    class ExtResource implements Resource<ConflictCols> {
+      instantiate(
+        cs: ConflictCols,
+        context: Context,
+      ): EagerCollection<number, number> {
+        const tag = cs.extTrigger.getUnique(0);
+        return context.useExternalResource<number, number>({
+          service: "slow",
+          identifier: "item",
+          params: { tag },
+        });
+      }
+    }
+
+    const gatedExt = new GatedExternal();
+    const service = await initService({
+      inputs: {
+        local: new InputDefinition<string, number>([["shared", [0]]]),
+        extTrigger: new InputDefinition<number, string>([[0, ["1"]]]),
+      },
+      resources: {
+        local: LocalResource,
+        ext: ExtResource,
+      },
+      externalServices: { slow: gatedExt },
+      createGraph: (ic: ConflictCols) => ic,
+    });
+
+    let p1: Promise<void> | undefined;
+    try {
+      await service.instantiateResource("r_local", "local", {});
+      await service.instantiateResource("r_ext", "ext", {});
+      expect(await service.getAll("ext", {})).toEqual([[0, [1]]]);
+
+      // Fork 1 updates both extTrigger (parked on gate) and local["shared"] = [100].
+      // While Fork 1 is parked, Fork 2 commits local["shared"] = [200].
+      // Fork 1's merge must fail with ForkConflict, unsubscribe its aborted
+      // tag="2" external subscription, and leave both local and ext intact.
+      const reachedGate = armGate("2");
+      p1 = service.updateAll({
+        extTrigger: [[0, ["2"]]],
+        local: [["shared", [100]]],
+      });
+      await Promise.race([
+        reachedGate,
+        p1.then(
+          () => {
+            throw new Error("p1 completed before reaching gate");
+          },
+          (err: unknown) => {
+            throw err;
+          },
+        ),
+      ]);
+      await service.update("local", [["shared", [200]]]);
+      gate.release?.();
+
+      let rejected = false;
+      try {
+        await p1;
+      } catch (e: unknown) {
+        rejected = true;
+        expect(e).toBeA(Error);
+        expect((e as Error).message).toMatchRegex(/Fork conflict/);
+      }
+      expect(rejected).toEqual(true);
+
+      // Aborted Fork 1's external subscription (tag="2") must be unsubscribed.
+      expect(gatedExt.subscribeCount).toEqual(2);
+      expect(gatedExt.unsubscribeCount).toEqual(1);
+      expect(gatedExt.unsubscribedTags).toEqual(["2"]);
+      expect(await service.getAll("local", {})).toEqual([["shared", [200]]]);
+      expect(await service.getAll("ext", {})).toEqual([[0, [1]]]);
+
+      // Service remains healthy for subsequent writes
+      await service.update("local", [["after", [300]]]);
+      expect(await service.getAll("local", {})).toEqual([
+        ["after", [300]],
+        ["shared", [200]],
+      ]);
+    } finally {
+      gate.release?.();
+      await p1?.catch(() => {});
+      await service.close();
+    }
+  });
+
+  it("testConcurrentReloadRejectsWithConcurrentFork", async () => {
+    const gate = {
+      tag: null as string | null,
+      started: null as (() => void) | null,
+      release: null as (() => void) | null,
+    };
+
+    const armGate = (tag: string): Promise<void> => {
+      gate.tag = tag;
+      gate.release = null;
+      return new Promise<void>((resolve) => {
+        gate.started = resolve;
+      });
+    };
+
+    class GatedReloadExternal implements ExternalService {
+      async subscribe(
+        _instance: string,
+        _resource: string,
+        params: { tag: string },
+        callbacks: {
+          update: (
+            updates: Entry<Json, Json>[],
+            isInit: boolean,
+          ) => Promise<void>;
+          error: (error: unknown) => void;
+        },
+      ): Promise<void> {
+        if (params.tag === gate.tag) {
+          gate.tag = null;
+          const notify = gate.started;
+          gate.started = null;
+          const wait = new Promise<void>((resolve) => {
+            gate.release = resolve;
+          });
+          notify?.();
+          await wait;
+        }
+        await callbacks.update([[0, [Number(params.tag)]]], true);
+      }
+
+      unsubscribe(_instance: string) {}
+
+      shutdown() {
+        return Promise.resolve();
+      }
+    }
+
+    type ReloadCols = {
+      local: EagerCollection<string, number>;
+    };
+
+    class LocalResource implements Resource<ReloadCols> {
+      instantiate(cs: ReloadCols): EagerCollection<string, number> {
+        return cs.local;
+      }
+    }
+
+    class ReloadExtResource implements Resource<ReloadCols> {
+      constructor(private readonly tag: string) {}
+
+      instantiate(
+        _cs: ReloadCols,
+        context: Context,
+      ): EagerCollection<number, number> {
+        return context.useExternalResource<number, number>({
+          service: "slow",
+          identifier: "item",
+          params: { tag: this.tag },
+        });
+      }
+    }
+
+    class V1ExtResource extends ReloadExtResource {
+      constructor() {
+        super("1");
+      }
+    }
+
+    class V2ExtResource extends ReloadExtResource {
+      constructor() {
+        super("2");
+      }
+    }
+
+    const ext = new GatedReloadExternal();
+    const makeService = (
+      extRes: typeof V1ExtResource | typeof V2ExtResource,
+    ) => ({
+      inputs: {
+        local: new InputDefinition<string, number>([["k", [1]]]),
+      },
+      resources: {
+        local: LocalResource,
+        ext: extRes,
+      },
+      externalServices: { slow: ext },
+      createGraph: (ic: ReloadCols) => ic,
+    });
+
+    const service = await initService(makeService(V1ExtResource));
+    let reloadP: Promise<void> | undefined;
+    try {
+      await service.instantiateResource("r_ext", "ext", {});
+      expect(await service.getAll("ext", {})).toEqual([[0, [1]]]);
+
+      // Park reload() while subscribing to tag="2", advance main with a
+      // concurrent local write, then release reload: it must fail with
+      // ConcurrentFork rather than silently discarding the reloaded graph.
+      const reachedGate = armGate("2");
+      reloadP = service.reload(
+        makeService(V2ExtResource),
+        new WithChanges({
+          resources: new Map([["ext", LoadStatus.Changed]]),
+        }),
+      );
+      await Promise.race([
+        reachedGate,
+        reloadP.then(
+          () => {
+            throw new Error("reloadP completed before reaching gate");
+          },
+          (err: unknown) => {
+            throw err;
+          },
+        ),
+      ]);
+      await service.update("local", [["k", [42]]]);
+      gate.release?.();
+
+      let rejected = false;
+      try {
+        await reloadP;
+      } catch (e: unknown) {
+        rejected = true;
+        expect(e).toBeA(Error);
+        expect((e as Error).message).toMatchRegex(
+          /ConcurrentFork|concurrent forks/i,
+        );
+      }
+      expect(rejected).toEqual(true);
+      expect(await service.getAll("local", {})).toEqual([["k", [42]]]);
+    } finally {
+      gate.release?.();
+      await reloadP?.catch(() => {});
+      await service.close();
+    }
+  });
 }

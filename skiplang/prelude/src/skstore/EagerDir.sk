@@ -3853,6 +3853,11 @@ base class EagerDir protected {
     this.fixedOld.items().each(e -> e.i1.getNewDirs().each(context.removeDir))
   }
 
+  fun ownsSubDir(dirName: DirName): Bool {
+    this.old.any((_, v) -> v.getNewDirs().contains(dirName)) ||
+      this.fixedOld.items().any(e -> e.i1.getNewDirs().contains(dirName))
+  }
+
   // Checkpointed coordinators must retain the previous invocation's owned
   // directories and reads until their replacement has completed.
   fun mapperInfo(source: Path): MInfo {
