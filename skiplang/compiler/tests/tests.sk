@@ -622,6 +622,48 @@ private fun incrementalBlockParseParityAndReuse(): void {
     T.expectEq(multiBlocks[0].key, "type:Alias#0", "multi-line type key");
     T.expectEq(multiBlocks[1].key, "fun:afterAnnot#0", "@annot(')') fun key");
 
+    // Multi-line block comment followed by a declaration on its closing line
+    // must not split inside the comment.
+    commentSrc =
+      "class Bare(x: Int)\n" +
+      "/* line 1\n" +
+      "   line 2 */ fun afterComment(): Int {\n" +
+      "  1\n" +
+      "}\n" +
+      "fun tail(): Int {\n" +
+      "  2\n" +
+      "}\n";
+    commentBlocks = SkipBlockParse.splitTopLevelBlocks(
+      commentSrc,
+      0,
+    ).fromSome();
+    for (cb in commentBlocks) {
+      res = SkipBlockParse.parseBlock(
+        file,
+        SkipBlockParse.BlockTextFile(cb.kind, cb.moduleNameOpt, cb.text),
+        cb.key,
+      );
+      T.expectTrue(res.ok, `comment block ${cb.key} must parse cleanly`);
+    };
+
+    // Named-parameter classes (`class Foo {\n  x: Int,\n} extends Bar { ... }`)
+    // must not split after the closing `}` of the parameter list.
+    namedClsSrc =
+      "base class Bar {\n  fun f(): Int;\n}\n" +
+      "class Named1 {\n  x: Int,\n} extends Bar {\n  fun f(): Int {\n    this.x\n  }\n}\n" +
+      "class Named2 {\n  x: Int,\n}\nextends Bar {\n  fun f(): Int {\n    this.x\n  }\n}\n" +
+      "class Named3 {\n  x: Int,\n} extends Bar\n{\n  fun f(): Int {\n    this.x\n  }\n}\n";
+    namedBlocks = SkipBlockParse.splitTopLevelBlocks(namedClsSrc, 0).fromSome();
+    T.expectEq(namedBlocks.size(), 4, "named-parameter classes stay intact");
+    for (nb in namedBlocks) {
+      res = SkipBlockParse.parseBlock(
+        file,
+        SkipBlockParse.BlockTextFile(nb.kind, nb.moduleNameOpt, nb.text),
+        nb.key,
+      );
+      T.expectTrue(res.ok, `named class block ${nb.key} must parse cleanly`);
+    };
+
     // `SKC_NO_BLOCK_PARSE=0` must not disable splitting; `=1` must disable it.
     prevNo = Environ.varOpt("SKC_NO_BLOCK_PARSE");
     try {
