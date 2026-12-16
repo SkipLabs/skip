@@ -85,6 +85,10 @@ steps:
         python3 bin/ci_bk_annotate.py setup --pipeline /tmp/buildkite-pipeline.yml || true
         buildkite-agent pipeline upload --no-interpolation /tmp/buildkite-pipeline.yml
         exit 0
+      elif [ "${_PIPELINE_RUNTYPE:-}" = "bump-bootstrap" ]; then
+        python3 bin/ci_bk_annotate.py setup --pipeline .buildkite/bump-bootstrap.yml || true
+        buildkite-agent pipeline upload --no-interpolation .buildkite/bump-bootstrap.yml
+        exit 0
       fi
       .buildkite/generate_pipeline.sh > /tmp/buildkite-pipeline.yml
       python3 bin/ci_bk_annotate.py setup --pipeline /tmp/buildkite-pipeline.yml || true
