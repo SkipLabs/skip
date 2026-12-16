@@ -288,6 +288,11 @@ class LazyMountHandle<K: Key, V: File> extends Handle<K, V> {
       | LRemoved(reads) ->
         if (static::isBaseHitReads(reads, baseHitTagDir)) {
           dirtyKeys.push(k)
+        } else {
+          newResOpt match {
+          | Some(LDefined _) -> dirtyKeys.push(k)
+          | _ -> void
+          }
         }
       | LAbsent() ->
         newResOpt match {
