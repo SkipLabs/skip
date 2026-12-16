@@ -2179,6 +2179,14 @@ fun graph(
         ),
       ]
     }),
+    None(),
+    false,
+    Some((key, values) ~> {
+      // Solo-promoted units hold >= 500 KB of LLVM IR in a single root group;
+      // dispatch them alongside the largest multi-chunk units first (LPT).
+      base = if (key.value.contains(kUnitSoloMarker)) 100000 else 0;
+      base + values.size()
+    }),
   );
   Outputs(config, refresh, rootSymbols, exportSymbols, texts, objects)
 }
