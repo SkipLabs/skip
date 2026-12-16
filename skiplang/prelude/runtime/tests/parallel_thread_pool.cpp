@@ -11,6 +11,7 @@
 #include <assert.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -164,6 +165,7 @@ enum class JobKind {
   ForkInWorker,
   ForkInNestedOuter,
   ForkInNestedInner,
+  AdjacentHeavy,
 };
 
 struct StragglerSync {
@@ -172,6 +174,12 @@ struct StragglerSync {
   int64_t fast_done = 0;
   bool slow_finished = false;
   int64_t target = 20;
+};
+
+struct AdjacentBarrier {
+  std::mutex mu;
+  std::condition_variable cv;
+  int arrived = 0;
 };
 
 struct TestJob {
@@ -183,6 +191,7 @@ struct TestJob {
   int64_t workers = 4;
   int depth_remaining = 0;
   StragglerSync* straggler = nullptr;
+  AdjacentBarrier* barrier = nullptr;
 };
 
 }  // namespace
@@ -269,7 +278,8 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
         // Trigger GC inside depth-2 worker while reading BOTH depth-0 and
         // depth-1 ancestor strings (both must report owns_ptr == 2).
         for (int g = 0; g < 32; g++) {
-          (void)make_gc_string("depth2-scratch-payload-abcdefghijklmnopqrstuvwxyz");
+          (void)make_gc_string(
+              "depth2-scratch-payload-abcdefghijklmnopqrstuvwxyz");
         }
         if (idx % 4 == 0) {
           SKIP_gc_collect();
@@ -328,9 +338,9 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
         StragglerSync* sync = job->straggler;
         if (idx == 0) {
           std::unique_lock<std::mutex> lk(sync->mu);
-          bool reached = sync->cv.wait_for(
-              lk, std::chrono::seconds(5),
-              [&] { return sync->fast_done >= sync->target; });
+          bool reached = sync->cv.wait_for(lk, std::chrono::seconds(5), [&] {
+            return sync->fast_done >= sync->target;
+          });
           if (!reached) abort();
           sync->slow_finished = true;
         } else {
@@ -341,6 +351,24 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
               sync->cv.notify_all();
             }
           }
+        }
+        void* pair = alloc_pair_from(nullptr, nullptr, idx);
+        array_set_wb(rf.roots[0], k, pair);
+        break;
+      }
+
+      case JobKind::AdjacentHeavy: {
+        // Every call must be a 1-item chunk (chunk_size == 1), and adjacent
+        // heavy items 0 & 1 must land on distinct workers concurrently.
+        if (n != 1) abort();
+        if (idx == 0 || idx == 1) {
+          AdjacentBarrier* b = job->barrier;
+          std::unique_lock<std::mutex> lk(b->mu);
+          b->arrived++;
+          b->cv.notify_all();
+          bool ok = b->cv.wait_for(lk, std::chrono::seconds(5),
+                                   [&] { return b->arrived >= 2; });
+          if (!ok) abort();
         }
         void* pair = alloc_pair_from(nullptr, nullptr, idx);
         array_set_wb(rf.roots[0], k, pair);
@@ -386,7 +414,8 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
           if (pid > 0) {
             int status = 0;
             if (waitpid(pid, &status, 0) != pid) abort();
-            if (!WIFEXITED(status) || WEXITSTATUS(status) != ERROR_CONTEXT_CHECK) {
+            if (!WIFEXITED(status) ||
+                WEXITSTATUS(status) != ERROR_CONTEXT_CHECK) {
               abort();
             }
           }
@@ -415,7 +444,8 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
           if (pid > 0) {
             int status = 0;
             if (waitpid(pid, &status, 0) != pid) abort();
-            if (!WIFEXITED(status) || WEXITSTATUS(status) != ERROR_CONTEXT_CHECK) {
+            if (!WIFEXITED(status) ||
+                WEXITSTATUS(status) != ERROR_CONTEXT_CHECK) {
               abort();
             }
           }
@@ -463,7 +493,8 @@ int main() {
     assert(sk_parallel_pool_is_started() == 0);
   }
 
-  // 2. Depth-1 parallel_map with 4 workers -> starts pool, up to 4 distinct IDs.
+  // 2. Depth-1 parallel_map with 4 workers -> starts pool, up to 4 distinct
+  // IDs.
   {
     const char* env_w = getenv("SKSTORE_WORKERS");
     int64_t expected_ids = 4;
@@ -498,8 +529,8 @@ int main() {
     SKIP_gc_collect();
     void* res = main_rf.roots[1];
     for (int64_t o = 0; o < 8; o++) {
-      auto* outer = reinterpret_cast<PairNode*>(
-          sk_parallel_map_result_get(res, o));
+      auto* outer =
+          reinterpret_cast<PairNode*>(sk_parallel_map_result_get(res, o));
       char exp_parent[64];
       snprintf(exp_parent, sizeof(exp_parent), "parent-%" PRId64, o);
       assert(string_eq(outer->left, exp_parent));
@@ -586,7 +617,8 @@ int main() {
     main_rf.roots[1] = nullptr;
   }
 
-  // 7. Depth overflow guard (> SK_GC_MAX_ANCESTOR_HEAPS -> ERROR_CONTEXT_CHECK).
+  // 7. Depth overflow guard (> SK_GC_MAX_ANCESTOR_HEAPS ->
+  // ERROR_CONTEXT_CHECK).
   {
     TestJob jd{JobKind::DepthOverflow, main_rf.roots[0]};
     jd.depth_remaining = SK_GC_MAX_ANCESTOR_HEAPS + 1;
@@ -662,12 +694,37 @@ int main() {
     for (int64_t o = 0; o < 4; o++) {
       void* inner = sk_parallel_map_result_get(main_rf.roots[1], o);
       for (int64_t i = 0; i < 4; i++) {
-        auto* p = reinterpret_cast<PairNode*>(
-            sk_parallel_map_result_get(inner, i));
+        auto* p =
+            reinterpret_cast<PairNode*>(sk_parallel_map_result_get(inner, i));
         assert(p->tag == i);
       }
     }
     main_rf.roots[1] = nullptr;
+  }
+
+  // 10. 1-item dynamic chunking on large batches (count = 128, workers = 4):
+  //     adjacent heavy items 0 and 1 rendezvous on distinct workers instead
+  //     of being glued into a multi-item static chunk.
+  {
+    const char* env_w = getenv("SKSTORE_WORKERS");
+    bool multi_worker = true;
+    if (env_w != nullptr) {
+      long v = strtol(env_w, nullptr, 10);
+      if (v == 1) multi_worker = false;
+    }
+    if (multi_worker) {
+      AdjacentBarrier barrier;
+      TestJob ja{JobKind::AdjacentHeavy, main_rf.roots[0]};
+      ja.barrier = &barrier;
+      main_rf.roots[1] = SKIP_skstore_parallel_map(&ja, 128, 4, false);
+      if (barrier.arrived != 2) abort();
+      for (int64_t i = 0; i < 128; i++) {
+        auto* p = reinterpret_cast<PairNode*>(
+            sk_parallel_map_result_get(main_rf.roots[1], i));
+        if (p->tag != i) abort();
+      }
+      main_rf.roots[1] = nullptr;
+    }
   }
 #endif
 
