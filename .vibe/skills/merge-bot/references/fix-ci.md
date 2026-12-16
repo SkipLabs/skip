@@ -59,8 +59,7 @@ follow it.
 3. Fix the root cause with the smallest change that keeps the PR's intent.
    The rebase itself may have introduced a semantic clash with `__BASE__` —
    prefer adapting the PR's change to the new `__BASE__` over reverting it.
-4. Commit the fix (keep authorship conventions; add the
-   `Co-Authored-By: Mistral Vibe <vibe@mistral.ai>` trailer per AGENTS.md).
+4. Commit the fix.
 5. Write the verdict file `__VERDICT_FILE__` whose FIRST LINE is exactly one
    of:
    - `OK` — CI failures fixed, fix committed on top of the pushed head,
