@@ -940,11 +940,65 @@ def dump_yaml(doc: dict[str, Any]) -> str:
     )
 
 
+def is_weekly_benchmarks_due(
+    repo_root: Path = REPO_ROOT,
+    environ: dict[str, str] | os._Environ[str] | None = None,
+) -> bool:
+    """Return True if the weekly `main`-push benchmark baseline has not run this ISO week."""
+    env = os.environ if environ is None else environ
+    override = env.get("SKIP_BENCHMARKS_DUE", "").strip()
+    if override == "1":
+        return True
+    if override == "0":
+        return False
+    # Only probe Azure Blob cache on live Buildkite runs.
+    if not env.get("BUILDKITE"):
+        return False
+    import datetime
+
+    week = datetime.datetime.now(datetime.timezone.utc).strftime("%G-W%V")
+    probe_env = {**os.environ, **CACHE_ENV}
+    proc = subprocess.run(
+        [
+            str(repo_root / "bin/ci_bk_cache.sh"),
+            "exists",
+            f"benchmarks-week-{week}",
+        ],
+        cwd=repo_root,
+        env=probe_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # Run only when confirmed absent (HTTP 404 => rc=1); skip on hit or transient error.
+    return proc.returncode == 1
+
+
+def pr_has_run_benchmarks_label(
+    environ: dict[str, str] | os._Environ[str] | None = None,
+) -> bool:
+    """Return True if the PR opted into A/B benchmarks via the `run-benchmarks` label."""
+    env = os.environ if environ is None else environ
+    override = env.get("SKIP_PR_RUN_BENCHMARKS", "").strip()
+    if override == "1":
+        return True
+    if override == "0":
+        return False
+    raw = env.get("BUILDKITE_PULL_REQUEST_LABELS", "")
+    labels = [
+        tok.strip().lower()
+        for part in raw.splitlines()
+        for tok in part.split(",")
+        if tok.strip()
+    ]
+    return "run-benchmarks" in labels
+
+
 def generate_pipeline(
     repo_root: Path = REPO_ROOT, base_override: str | None = None
 ) -> dict[str, Any]:
     image = load_ci_image(repo_root)
     is_pr = os.environ.get("BUILDKITE_PULL_REQUEST", "") not in ("", "false")
+    tag = os.environ.get("BUILDKITE_TAG", "").strip()
     branch = os.environ.get("BUILDKITE_BRANCH", "")
     if not branch:
         proc = subprocess.run(
@@ -958,7 +1012,13 @@ def generate_pipeline(
     select_base = base_override or os.environ.get("CI_SELECT_BASE") or None
 
     # On pushes to main, PR CI already validated the merge candidate.
-    if branch == "main" and not is_pr and not select_base:
+    # Run the non-blocking weekly benchmark baseline once per ISO week, gated
+    # by an Azure Blob cache marker so no external schedule is required.
+    if branch == "main" and not is_pr and not tag and not select_base:
+        if is_weekly_benchmarks_due(repo_root):
+            import generate_benchmarks as gb
+
+            return {"steps": [gb.build_weekly_benchmarks_step(image)]}
         return {"steps": []}
 
     sel = run_selector(repo_root, base=select_base)
@@ -972,6 +1032,11 @@ def generate_pipeline(
 
     for pkg_dir, pkg_name, mode in sel["pkgs"]:
         steps.append(build_pkg_step(pkg_dir, pkg_name, mode, candidate, image))
+
+    if is_pr and pr_has_run_benchmarks_label():
+        import generate_benchmarks as gb
+
+        steps.append(gb.build_pr_benchmarks_step(image, os.environ))
 
     return {"steps": steps}
 

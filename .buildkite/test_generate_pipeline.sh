@@ -138,12 +138,12 @@ BUILDKITE_BRANCH=case BUILDKITE_PULL_REQUEST=1 \
   .buildkite/generate_pipeline.sh | python3 -c 'import sys, yaml; yaml.safe_load(sys.stdin)'
 echo "ok   full candidate-toolchain + examples + tree-sitter YAML valid"
 
-# Main push emits no extra steps (PR CI already validated the merge candidate).
+# Main push emits no extra steps when weekly benchmarks are not due.
 git checkout -q -B main main
 echo "# touch" >> Dockerfile
 git add Dockerfile
 git commit -q -m "touch Dockerfile on main"
-main_yaml=$(BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=false .buildkite/generate_pipeline.sh)
+main_yaml=$(BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=false SKIP_BENCHMARKS_DUE=0 .buildkite/generate_pipeline.sh)
 main_steps=$(python3 -c '
 import sys, yaml
 doc = yaml.safe_load(sys.stdin)
@@ -151,11 +151,38 @@ assert doc == {"steps": []}, f"expected empty steps, got: {doc}"
 print("empty")
 ' <<< "$main_yaml")
 if [ "$main_steps" = "empty" ]; then
-  echo "ok   main push emits empty steps"
+  echo "ok   main push emits empty steps when weekly benchmarks not due"
 else
   echo "FAIL main push expected empty steps"
   failures=$((failures + 1))
 fi
+
+# Main push emits soft_fail weekly benchmarks step when due.
+main_due_yaml=$(BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=false SKIP_BENCHMARKS_DUE=1 .buildkite/generate_pipeline.sh)
+python3 -c '
+import sys, yaml
+doc = yaml.safe_load(sys.stdin)
+assert [s["key"] for s in doc["steps"]] == ["benchmarks-weekly"], doc
+assert doc["steps"][0]["soft_fail"] is True
+' <<< "$main_due_yaml"
+echo "ok   main push emits soft_fail benchmarks-weekly when due"
+
+# PR with run-benchmarks label adds soft_fail benchmarks step.
+git checkout -q -B case main
+echo "change" >> skiplang/semver/tests/case.sk
+git add -A
+git commit -q -m "semver change with run-benchmarks label"
+pr_bench_yaml=$(BUILDKITE_BRANCH=case BUILDKITE_PULL_REQUEST=42 \
+  BUILDKITE_PULL_REQUEST_LABELS="run-benchmarks" \
+  .buildkite/generate_pipeline.sh)
+python3 -c '
+import sys, yaml
+doc = yaml.safe_load(sys.stdin)
+by_key = {s["key"]: s for s in doc["steps"]}
+assert set(by_key) == {"fast-checks", "semver", "benchmarks"}, by_key
+assert by_key["benchmarks"]["soft_fail"] is True
+' <<< "$pr_bench_yaml"
+echo "ok   PR with run-benchmarks label appends soft_fail benchmarks step"
 
 if [ "$failures" -ne 0 ]; then
   echo "test_generate_pipeline.sh: $failures failure(s)" >&2
