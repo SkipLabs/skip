@@ -185,8 +185,11 @@ case "${{TEST_MODE:-pat_ok}}:$url" in
   pat_ro:*/repos/mistralai/skiplang-bootstrap)
     echo '{{"permissions":{{"push":true}}}}'
     ;;
+  pat_ro:*/info/refs?service=git-receive-pack)
+    printf '403'
+    ;;
   app_ok:*/repos/mistralai/*)
-    echo '{{"full_name":"mistralai/skip"}}'
+    echo '{{"full_name":"mistralai/skip","permissions":{{"push":false,"pull":true}}}}'
     ;;
   app_ok:*/info/refs?service=git-receive-pack)
     printf '200'
