@@ -3620,7 +3620,7 @@ static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
     void* obj = item.obj;
     const SKIP_gc_type_t* parent_ty = item.parent_ty;
     uint8_t via_mapper = item.via_mapper;
-    if (obj == NULL) continue;
+    if (obj == NULL || sk_is_tagged_int(obj)) continue;
 
     uintptr_t p = (uintptr_t)obj;
     int in_g = (p >= g_base && p < g_head);
@@ -3723,7 +3723,7 @@ static int sk_heap_has_live_bad_layout(const file_mapping_t* m,
           unsigned int bit = (unsigned int)__builtin_ctzll(rbits);
           rbits &= rbits - 1;
           void* child = *(void**)(c + (size_t)bit * sizeof(void*));
-          if (child != NULL) {
+          if (child != NULL && !sk_is_tagged_int(child)) {
             sk_bfs_push_checked(&stack, &qlen, &qcap, child, ty,
                                 child_via_mapper);
           }
