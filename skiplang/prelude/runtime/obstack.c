@@ -93,9 +93,9 @@ void sk_obstack_set_on_free_page_hook(void (*hook)(const void*, const void*)) {
   __atomic_store_n(&sk_obstack_on_free_page_hook, hook, __ATOMIC_RELAXED);
 }
 
-void sk_obstack_set_trace_doom_hooks(
-    void (*mark_doomed_fn)(const void*, const void*),
-    void (*sweep_doomed_fn)(void)) {
+void sk_obstack_set_trace_doom_hooks(void (*mark_doomed_fn)(const void*,
+                                                            const void*),
+                                     void (*sweep_doomed_fn)(void)) {
   __atomic_store_n(&sk_obstack_mark_doomed_hook, mark_doomed_fn,
                    __ATOMIC_RELAXED);
   __atomic_store_n(&sk_obstack_sweep_doomed_hook, sweep_doomed_fn,
@@ -417,11 +417,10 @@ void* SKIP_destroy_Obstack_with_value(sk_saved_obstack_t* saved, void* toCopy) {
   void (*sweep_doomed_hook)(void) =
       __atomic_load_n(&sk_obstack_sweep_doomed_hook, __ATOMIC_RELAXED);
   const char* rewind_end =
-      (saved_page == NULL)
-          ? NULL
-          : ((old_page == saved_page)
-                 ? old_head
-                 : (const char*)saved_page + saved_page->size);
+      (saved_page == NULL) ? NULL
+                           : ((old_page == saved_page)
+                                  ? old_head
+                                  : (const char*)saved_page + saved_page->size);
   int used_doom = 0;
   if (__builtin_expect(mark_doomed_hook != NULL && sweep_doomed_hook != NULL &&
                            saved_page != NULL && saved_head < rewind_end,

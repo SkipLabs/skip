@@ -55,7 +55,9 @@ class PromoteCgusTests(unittest.TestCase):
         buckets = promote_cgus.plan_buckets(files, 8)
         self.assertEqual(buckets, [["b.ll"], ["a.ll"]])
 
-    def test_plan_buckets_zero_byte_files_never_leave_empty_buckets(self) -> None:
+    def test_plan_buckets_zero_byte_files_never_leave_empty_buckets(
+        self,
+    ) -> None:
         self.assertEqual(
             promote_cgus.plan_buckets([("a.ll", 0), ("b.ll", 0)], 2),
             [["a.ll"], ["b.ll"]],
@@ -93,7 +95,9 @@ class PromoteCgusTests(unittest.TestCase):
                 [("a.ll", 6), ("b.ll", 4)],
             )
 
-    def test_atomic_promotion_no_gzip_gzip_and_failure_preserves_existing(self) -> None:
+    def test_atomic_promotion_no_gzip_gzip_and_failure_preserves_existing(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory(prefix="skip-promote-atomic-") as tmp:
             root = Path(tmp)
             objs = root / "objs[1]"
@@ -105,24 +109,34 @@ class PromoteCgusTests(unittest.TestCase):
             out_dir = root / "bootstrap"
             out_dir.mkdir()
             # Pre-existing stale shards & unrelated binary artifacts.
-            (out_dir / "skc_out64.ll.gz").write_bytes(gzip.compress(b"; old0\n"))
-            (out_dir / "skc_vtables64.ll.gz").write_bytes(gzip.compress(b"; oldvt\n"))
-            (out_dir / "skc_cgu_1.ll.gz").write_bytes(gzip.compress(b"; old1\n"))
-            (out_dir / "skc_cgu_7.ll.gz").write_bytes(gzip.compress(b"; stale7\n"))
-            (out_dir / "skargo_out64.ll.gz").write_bytes(gzip.compress(b"; keep\n"))
+            (out_dir / "skc_out64.ll.gz").write_bytes(
+                gzip.compress(b"; old0\n")
+            )
+            (out_dir / "skc_vtables64.ll.gz").write_bytes(
+                gzip.compress(b"; oldvt\n")
+            )
+            (out_dir / "skc_cgu_1.ll.gz").write_bytes(
+                gzip.compress(b"; old1\n")
+            )
+            (out_dir / "skc_cgu_7.ll.gz").write_bytes(
+                gzip.compress(b"; stale7\n")
+            )
+            (out_dir / "skargo_out64.ll.gz").write_bytes(
+                gzip.compress(b"; keep\n")
+            )
 
             fake_link = _write_executable(
                 root / "fake-llvm-link",
-                "#!/bin/sh\ncat \"$@\"\n",
+                '#!/bin/sh\ncat "$@"\n',
             )
             fake_opt = _write_executable(
                 root / "fake-opt",
                 "#!/bin/sh\n"
                 "out=\n"
                 "while [ $# -gt 0 ]; do\n"
-                "  if [ \"$1\" = -o ]; then out=\"$2\"; shift 2; else shift; fi\n"
+                '  if [ "$1" = -o ]; then out="$2"; shift 2; else shift; fi\n'
                 "done\n"
-                "cat > \"$out\"\n",
+                'cat > "$out"\n',
             )
             failing_opt = _write_executable(
                 root / "fail-opt",
@@ -192,7 +206,9 @@ class PromoteCgusTests(unittest.TestCase):
 
             plain_dir = root / "plain"
             plain_dir.mkdir()
-            (plain_dir / "skc_out64.ll.gz").write_bytes(gzip.compress(b"; keep gz\n"))
+            (plain_dir / "skc_out64.ll.gz").write_bytes(
+                gzip.compress(b"; keep gz\n")
+            )
             (plain_dir / ".promote-skc-stale").mkdir()
             with mock.patch.dict(
                 os.environ,
@@ -227,7 +243,7 @@ class PromoteCgusTests(unittest.TestCase):
 
             fake_link = _write_executable(
                 root / "fake-llvm-link",
-                "#!/bin/sh\ncat \"$@\"\n",
+                '#!/bin/sh\ncat "$@"\n',
             )
             # CGU 0 sleeps 30s; CGU 1 fails immediately -> sibling must be killed fast.
             mixed_opt = _write_executable(
@@ -235,9 +251,9 @@ class PromoteCgusTests(unittest.TestCase):
                 "#!/bin/sh\n"
                 "out=\n"
                 "while [ $# -gt 0 ]; do\n"
-                "  if [ \"$1\" = -o ]; then out=\"$2\"; shift 2; else shift; fi\n"
+                '  if [ "$1" = -o ]; then out="$2"; shift 2; else shift; fi\n'
                 "done\n"
-                "case \"$out\" in\n"
+                'case "$out" in\n'
                 "  *_cgu_1.ll) exit 1 ;;\n"
                 "  *) exec sleep 30 ;;\n"
                 "esac\n",
@@ -259,7 +275,9 @@ class PromoteCgusTests(unittest.TestCase):
             )
             self.assertEqual(list(out_dir.glob(".promote-*")), [])
 
-    def test_failing_opt_terminates_blocking_llvm_link_immediately(self) -> None:
+    def test_failing_opt_terminates_blocking_llvm_link_immediately(
+        self,
+    ) -> None:
         import time
 
         with tempfile.TemporaryDirectory(prefix="skip-promote-optfail-") as tmp:
@@ -321,11 +339,11 @@ class PromoteCgusTests(unittest.TestCase):
 
                     fake_link = _write_executable(
                         root / "fake-llvm-link",
-                        "#!/bin/sh\ncat \"$@\"\n",
+                        '#!/bin/sh\ncat "$@"\n',
                     )
                     slow_opt = _write_executable(
                         root / "slow-opt",
-                        f"#!/bin/sh\ntouch \"{marker}\"\nexec sleep 30\n",
+                        f'#!/bin/sh\ntouch "{marker}"\nexec sleep 30\n',
                     )
                     env = os.environ.copy()
                     env["SKIP_LLVM_LINK"] = str(fake_link)

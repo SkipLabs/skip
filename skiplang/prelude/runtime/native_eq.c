@@ -177,12 +177,11 @@ SkipInt SKIP_native_eq_obj(sk_stack_t* st, char* obj1, char* obj2) {
   if (obj1 == obj2) return 0;
   uintptr_t u1 = (uintptr_t)obj1;
   uintptr_t u2 = (uintptr_t)obj2;
-  if (__builtin_expect(sk_is_tagged_int(obj1) || sk_is_tagged_int(obj2) ||
-                           (uintptr_t)(u1 + SK_SENTINEL_BOUND) <
-                               (2 * SK_SENTINEL_BOUND) ||
-                           (uintptr_t)(u2 + SK_SENTINEL_BOUND) <
-                               (2 * SK_SENTINEL_BOUND),
-                       0)) {
+  if (__builtin_expect(
+          sk_is_tagged_int(obj1) || sk_is_tagged_int(obj2) ||
+              (uintptr_t)(u1 + SK_SENTINEL_BOUND) < (2 * SK_SENTINEL_BOUND) ||
+              (uintptr_t)(u2 + SK_SENTINEL_BOUND) < (2 * SK_SENTINEL_BOUND),
+          0)) {
     return 1;
   }
 
@@ -320,12 +319,11 @@ SkipInt SKIP_native_eq_helper(sk_stack_t* st, char* obj1, char* obj2) {
 
   uintptr_t u1 = (uintptr_t)obj1;
   uintptr_t u2 = (uintptr_t)obj2;
-  if (__builtin_expect(sk_is_tagged_int(obj1) || sk_is_tagged_int(obj2) ||
-                           (uintptr_t)(u1 + SK_SENTINEL_BOUND) <
-                               (2 * SK_SENTINEL_BOUND) ||
-                           (uintptr_t)(u2 + SK_SENTINEL_BOUND) <
-                               (2 * SK_SENTINEL_BOUND),
-                       0)) {
+  if (__builtin_expect(
+          sk_is_tagged_int(obj1) || sk_is_tagged_int(obj2) ||
+              (uintptr_t)(u1 + SK_SENTINEL_BOUND) < (2 * SK_SENTINEL_BOUND) ||
+              (uintptr_t)(u2 + SK_SENTINEL_BOUND) < (2 * SK_SENTINEL_BOUND),
+          0)) {
     return 1;
   }
 

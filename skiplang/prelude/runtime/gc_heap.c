@@ -778,7 +778,8 @@ static void sk_gc_init_heap_internal(int is_worker) {
       if (pthread_getattr_np(pthread_self(), &attr) == 0) {
         void* saddr = NULL;
         size_t ssize = 0;
-        if (pthread_attr_getstack(&attr, &saddr, &ssize) == 0 && saddr != NULL) {
+        if (pthread_attr_getstack(&attr, &saddr, &ssize) == 0 &&
+            saddr != NULL) {
           g_gc_cached_stack_high = (uintptr_t)saddr + ssize;
         }
         pthread_attr_destroy(&attr);
@@ -1823,10 +1824,10 @@ static void (*sk_gc_trace_free_range_hook)(const void* start,
                                            const void* end) = NULL;
 static void (*sk_gc_trace_sweep_hook)(int (*is_live)(const void*)) = NULL;
 
-void sk_gc_set_trace_hooks(
-    void (*on_move)(void* old_obj, void* new_obj),
-    void (*on_free_range)(const void* start, const void* end),
-    void (*on_sweep_dead)(int (*is_live)(const void*))) {
+void sk_gc_set_trace_hooks(void (*on_move)(void* old_obj, void* new_obj),
+                           void (*on_free_range)(const void* start,
+                                                 const void* end),
+                           void (*on_sweep_dead)(int (*is_live)(const void*))) {
   __atomic_store_n(&sk_gc_trace_move_hook, on_move, __ATOMIC_RELAXED);
   __atomic_store_n(&sk_gc_trace_free_range_hook, on_free_range,
                    __ATOMIC_RELAXED);
@@ -5323,10 +5324,10 @@ void SKIP_gc_worker_restore(void* saved) {
   if (sk_gc_enabled) {
     sk_obstack_set_gc_hook(SKIP_gc_alloc_scan);
     sk_obstack_set_gc_mem_hooks(sk_gc_allocated_bytes, SKIP_gc_collect);
-    sk_obstack_set_gc_region_hooks(
-        sk_gc_region_push, sk_gc_region_destroy,
-        sk_gc_region_destroy_with_value, sk_gc_region_collect_with_value,
-        sk_gc_region_is_token);
+    sk_obstack_set_gc_region_hooks(sk_gc_region_push, sk_gc_region_destroy,
+                                   sk_gc_region_destroy_with_value,
+                                   sk_gc_region_collect_with_value,
+                                   sk_gc_region_is_token);
     sk_obstack_set_gc_pin_hooks(SKIP_gc_pin_all_push, SKIP_gc_pin_all_pop);
   }
   free(s);

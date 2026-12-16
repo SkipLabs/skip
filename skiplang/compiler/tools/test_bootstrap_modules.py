@@ -506,7 +506,9 @@ class BootstrapModuleTests(unittest.TestCase):
             "STAGE=1",
         )
         self.assertNotEqual(bad.returncode, 0)
-        self.assertEqual(bad.stderr.count("BOOTSTRAP_CGUS must be a positive"), 1)
+        self.assertEqual(
+            bad.stderr.count("BOOTSTRAP_CGUS must be a positive"), 1
+        )
 
     def test_monolithic_promotion_removes_stale_cgu_shards(self):
         (self.bootstrap / "skc_cgu_1.ll.gz").write_bytes(

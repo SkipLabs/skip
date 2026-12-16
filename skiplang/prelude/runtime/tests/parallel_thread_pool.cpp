@@ -11,6 +11,7 @@
 #include <assert.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -269,7 +270,8 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
         // Trigger GC inside depth-2 worker while reading BOTH depth-0 and
         // depth-1 ancestor strings (both must report owns_ptr == 2).
         for (int g = 0; g < 32; g++) {
-          (void)make_gc_string("depth2-scratch-payload-abcdefghijklmnopqrstuvwxyz");
+          (void)make_gc_string(
+              "depth2-scratch-payload-abcdefghijklmnopqrstuvwxyz");
         }
         if (idx % 4 == 0) {
           SKIP_gc_collect();
@@ -328,9 +330,9 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
         StragglerSync* sync = job->straggler;
         if (idx == 0) {
           std::unique_lock<std::mutex> lk(sync->mu);
-          bool reached = sync->cv.wait_for(
-              lk, std::chrono::seconds(5),
-              [&] { return sync->fast_done >= sync->target; });
+          bool reached = sync->cv.wait_for(lk, std::chrono::seconds(5), [&] {
+            return sync->fast_done >= sync->target;
+          });
           if (!reached) abort();
           sync->slow_finished = true;
         } else {
@@ -386,7 +388,8 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
           if (pid > 0) {
             int status = 0;
             if (waitpid(pid, &status, 0) != pid) abort();
-            if (!WIFEXITED(status) || WEXITSTATUS(status) != ERROR_CONTEXT_CHECK) {
+            if (!WIFEXITED(status) ||
+                WEXITSTATUS(status) != ERROR_CONTEXT_CHECK) {
               abort();
             }
           }
@@ -415,7 +418,8 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
           if (pid > 0) {
             int status = 0;
             if (waitpid(pid, &status, 0) != pid) abort();
-            if (!WIFEXITED(status) || WEXITSTATUS(status) != ERROR_CONTEXT_CHECK) {
+            if (!WIFEXITED(status) ||
+                WEXITSTATUS(status) != ERROR_CONTEXT_CHECK) {
               abort();
             }
           }
@@ -463,7 +467,8 @@ int main() {
     assert(sk_parallel_pool_is_started() == 0);
   }
 
-  // 2. Depth-1 parallel_map with 4 workers -> starts pool, up to 4 distinct IDs.
+  // 2. Depth-1 parallel_map with 4 workers -> starts pool, up to 4 distinct
+  // IDs.
   {
     const char* env_w = getenv("SKSTORE_WORKERS");
     int64_t expected_ids = 4;
@@ -498,8 +503,8 @@ int main() {
     SKIP_gc_collect();
     void* res = main_rf.roots[1];
     for (int64_t o = 0; o < 8; o++) {
-      auto* outer = reinterpret_cast<PairNode*>(
-          sk_parallel_map_result_get(res, o));
+      auto* outer =
+          reinterpret_cast<PairNode*>(sk_parallel_map_result_get(res, o));
       char exp_parent[64];
       snprintf(exp_parent, sizeof(exp_parent), "parent-%" PRId64, o);
       assert(string_eq(outer->left, exp_parent));
@@ -586,7 +591,8 @@ int main() {
     main_rf.roots[1] = nullptr;
   }
 
-  // 7. Depth overflow guard (> SK_GC_MAX_ANCESTOR_HEAPS -> ERROR_CONTEXT_CHECK).
+  // 7. Depth overflow guard (> SK_GC_MAX_ANCESTOR_HEAPS ->
+  // ERROR_CONTEXT_CHECK).
   {
     TestJob jd{JobKind::DepthOverflow, main_rf.roots[0]};
     jd.depth_remaining = SK_GC_MAX_ANCESTOR_HEAPS + 1;
@@ -662,8 +668,8 @@ int main() {
     for (int64_t o = 0; o < 4; o++) {
       void* inner = sk_parallel_map_result_get(main_rf.roots[1], o);
       for (int64_t i = 0; i < 4; i++) {
-        auto* p = reinterpret_cast<PairNode*>(
-            sk_parallel_map_result_get(inner, i));
+        auto* p =
+            reinterpret_cast<PairNode*>(sk_parallel_map_result_get(inner, i));
         assert(p->tag == i);
       }
     }
