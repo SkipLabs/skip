@@ -149,6 +149,8 @@ cmd_stage0() {
     exit 1
   fi
   local promoted=(skiplang/compiler/build/skc_out64.ll)
+  shopt -s nullglob
+  promoted+=(skiplang/compiler/build/skc_cgu_*.ll)
   if [ -f skiplang/compiler/build/skc_vtables64.ll ]; then
     promoted+=(skiplang/compiler/build/skc_vtables64.ll)
   fi
