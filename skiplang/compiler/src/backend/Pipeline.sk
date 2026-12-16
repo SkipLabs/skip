@@ -559,6 +559,54 @@ fun emitAndLink(
   } else {
     Array<String>[]
   };
+  // Compile any deferred `[[llvm]]` units that requested `inline-skip-helpers`
+  // now that the reactive backend has emitted per-shard Skip LLVM IR files.
+  context.getGlobal(kDeclStateKey) match {
+  | Some(f) ->
+    DeclBuildStateFile::type(f).planOpt.each(res -> {
+      if (!res.deferredLlvmUnits.isEmpty()) {
+        res.options.each(opts -> {
+          selectors = mutable Vector<String>[];
+          for (du in res.deferredLlvmUnits) {
+            for (sel in du.inlineSkipHelpers) selectors.push(sel)
+          };
+          shardTexts = mutable Vector<(String, String)>[];
+          for ((key, files) in outputs.link.objects.items(context)) {
+            if (
+              selectors.any(sel ->
+                BuildRunner.matchesSkipHelperSelector(key.value, sel)
+              )
+            ) {
+              for (of in files) {
+                llPath = of.path.stripSuffix(".o") + ".ll";
+                if (FileSystem.exists(llPath)) {
+                  shardTexts.push((key.value, FileSystem.readTextFile(llPath)))
+                }
+              }
+            }
+          };
+          deferredObjs = runCompilerPhase("next/declbuild_llvm_deferred", () ->
+            try {
+              BuildRunner.runDeferredLlvmUnits(
+                SKStore.Context::mcreate{},
+                res.deferredLlvmUnits,
+                shardTexts.toArray(),
+                opts,
+              )
+            } catch {
+            | err @ BuildRunner.Error _ ->
+              throw SkipError.CompileFailureException{
+                message => `${err.getMessage()}\n`,
+              }
+            | exn -> throw exn
+            }
+          );
+          for (obj in deferredObjs) objects.push(obj)
+        })
+      }
+    })
+  | None() -> void
+  };
   runCompilerPhase("next/link", () ->
     ReactiveLink.link(config, objects.toArray(), exports)
   )
@@ -831,11 +879,16 @@ fun compile(
     return void
   };
   declObjectHashes = planOpt.map(p -> p.objectHashes).default(Array[]);
+  context.setGlobal(
+    kDeclStateKey,
+    DeclBuildStateFile(effectiveConfig, planOpt),
+  );
   outputs = startBackend(context, effectiveConfig, declObjectHashes);
   trace(start, "inputs");
   rendering(context, () ->
     runCompilerPhase("next/update", () -> updateWithCollect(context))
   );
+  context.removeGlobal(kDeclStateKey);
   trace(start, "update");
   finish(context, outputs, start);
   // Emit atomic manifests only after a fully successful build.

@@ -70,6 +70,19 @@ class CTranslationUnit(
   dependsOnExtern: Array<String> = Array[],
 ) uses Equality
 
+class LlvmTranslationUnit(
+  moduleName: String,
+  unitName: String,
+  baseDir: String,
+  source: String,
+  inlineBc: Array<String> = Array[],
+  inlineRuntimeBc: Bool = false,
+  inlineSkipHelpers: Array<String> = Array[],
+  optFlags: Array<String> = Array[],
+  cpu: ?String = None(),
+  dependsOnExtern: Array<String> = Array[],
+) uses Equality
+
 class ResourceEntry(
   moduleName: String,
   relPath: String,
@@ -82,6 +95,7 @@ class Plan(
   externSteps: Array<ExternStep> = Array[],
   cUnits: Array<CTranslationUnit> = Array[],
   resources: Array<ResourceEntry> = Array[],
+  llvmUnits: Array<LlvmTranslationUnit> = Array[],
 ) uses Equality
 
 // ---------------------------------------------------------------------------
@@ -179,7 +193,11 @@ fun parse(source: String, planPath: String): Plan {
   | err @ TOML.TOMLError _ -> throw Error(`${planPath}: ${err.getMessage()}`)
   | exn -> throw exn
   };
-  expectAllowed(root, Array["module", "extern", "c", "resource"], planPath);
+  expectAllowed(
+    root,
+    Array["module", "extern", "c", "llvm", "resource"],
+    planPath,
+  );
   planDir = Path.dirname(Path.normalize(planPath));
 
   modules = mutable Vector<ModuleEntry>[];
@@ -403,6 +421,106 @@ fun parse(source: String, planPath: String): Plan {
   | Some(_) -> throw Error(`${planPath}: 'c' must be an array of tables`)
   };
 
+  llvmUnits = mutable Vector<LlvmTranslationUnit>[];
+  seenLlvmUnits = mutable UnorderedSet<String>[];
+  root.maybeGet("llvm") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) -> {
+      ctx = `${planPath}: [[llvm]][${idx}]`;
+      t = item match {
+      | tbl @ TOML.Table _ -> tbl
+      | _ -> throw Error(`${ctx}: expected table`)
+      };
+      expectAllowed(
+        t,
+        Array[
+          "module",
+          "name",
+          "base-dir",
+          "source",
+          "sources",
+          "exclude",
+          "inline-bc",
+          "inline-runtime-bc",
+          "inline-skip-helpers",
+          "opt-flags",
+          "cpu",
+          "depends-on-extern",
+        ],
+        ctx,
+      );
+      modName = reqString(t, "module", ctx);
+      unitName = reqString(t, "name", ctx);
+      try {
+        BuildDescriptor.validateIdentifier(unitName, ctx)
+      } catch {
+      | err @ BuildDescriptor.Error _ -> throw Error(err.getMessage())
+      | exn -> throw exn
+      };
+      baseDir = optString(t, "base-dir", ctx)
+        .map(d -> resolvePath(planDir, d))
+        .default(planDir);
+      srcOpt = optString(t, "source", ctx);
+      srcs = strArray(t, "sources", ctx);
+      excludes = strArray(t, "exclude", ctx);
+      if (srcOpt.isSome() && !srcs.isEmpty()) {
+        throw Error(`${ctx}: specify either 'source' or 'sources', not both`)
+      };
+      resolvedSources = srcOpt match {
+      | Some(s) -> Array[resolvePath(baseDir, s)]
+      | None() ->
+        if (srcs.isEmpty()) {
+          throw Error(`${ctx}: missing required 'source' or 'sources'`)
+        };
+        hasGlob = srcs.any(p ->
+          p.contains("*") || p.contains("?") || p.contains("[")
+        );
+        if (hasGlob || !excludes.isEmpty()) {
+          BuildGraph.expandPatternsOnDisk(baseDir, srcs, excludes)
+        } else {
+          srcs.map(s -> resolvePath(baseDir, s))
+        }
+      };
+      inlineBc = strArray(t, "inline-bc", ctx).map(p ->
+        resolvePath(baseDir, p)
+      );
+      inlineRuntimeBc = optBool(t, "inline-runtime-bc", ctx);
+      inlineSkipHelpers = strArray(t, "inline-skip-helpers", ctx);
+      optFlags = strArray(t, "opt-flags", ctx);
+      cpu = optString(t, "cpu", ctx);
+      depExtern = strArray(t, "depends-on-extern", ctx);
+      for (src in resolvedSources) {
+        if (!src.endsWith(".ll") && !src.endsWith(".bc")) {
+          throw Error(
+            `${ctx}: LLVM unit source '${src}' must have '.ll' or '.bc' extension`,
+          )
+        };
+        llvmUniqueKey = `${modName}\0${unitName}\0${src}`;
+        if (!seenLlvmUnits.maybeInsert(llvmUniqueKey)) {
+          throw Error(
+            `${ctx}: duplicate LLVM translation unit '${unitName}' source '${src}' in module '${modName}'`,
+          )
+        };
+        llvmUnits.push(
+          LlvmTranslationUnit(
+            modName,
+            unitName,
+            baseDir,
+            src,
+            inlineBc,
+            inlineRuntimeBc,
+            inlineSkipHelpers,
+            optFlags,
+            cpu,
+            depExtern,
+          ),
+        )
+      }
+    })
+  | Some(_) -> throw Error(`${planPath}: 'llvm' must be an array of tables`)
+  };
+
   resources = mutable Vector<ResourceEntry>[];
   seenResSyms = mutable UnorderedSet<String>[];
   root.maybeGet("resource") match {
@@ -507,6 +625,41 @@ fun parse(source: String, planPath: String): Plan {
       }
     }
   };
+  for (l in llvmUnits) {
+    if (!modNames.contains(l.moduleName)) {
+      throw Error(
+        `${planPath}: LLVM unit '${l.unitName}' references unknown module '${
+          l.moduleName
+        }'`,
+      )
+    };
+    for (extRef in l.dependsOnExtern) {
+      if (extRef.contains(":")) {
+        if (!externScopedNames.contains(extRef)) {
+          throw Error(
+            `${planPath}: LLVM unit '${
+              l.unitName
+            }' depends on unknown extern step '${extRef}'`,
+          )
+        }
+      } else if (!externScopedNames.contains(`${l.moduleName}:${extRef}`)) {
+        cnt = externShortCounts.maybeGet(extRef).default(0);
+        if (cnt == 0) {
+          throw Error(
+            `${planPath}: LLVM unit '${
+              l.unitName
+            }' depends on unknown extern step '${extRef}'`,
+          )
+        } else if (cnt > 1) {
+          throw Error(
+            `${planPath}: LLVM unit '${
+              l.unitName
+            }' has ambiguous short extern reference '${extRef}' (qualify as '<module>:${extRef}')`,
+          )
+        }
+      }
+    }
+  };
   for (r in resources) {
     if (!modNames.contains(r.moduleName)) {
       throw Error(
@@ -522,6 +675,7 @@ fun parse(source: String, planPath: String): Plan {
     externSteps.toArray(),
     cUnits.toArray(),
     resources.toArray(),
+    llvmUnits.toArray(),
   )
 }
 
@@ -552,6 +706,7 @@ fun fromModules(
 
   modules = mutable Vector<ModuleEntry>[];
   cUnits = mutable Vector<CTranslationUnit>[];
+  llvmUnits = mutable Vector<LlvmTranslationUnit>[];
   resources = mutable Vector<ResourceEntry>[];
 
   for (rm in graph.ordered) {
@@ -633,6 +788,38 @@ fun fromModules(
       }
     };
 
+    for (unit in desc.activeLlvmUnits(targetTriple)) {
+      llvmFiles = BuildGraph.expandPatternsOnDisk(
+        desc.baseDir,
+        unit.sources,
+        unit.exclude,
+      );
+      inlineBc = unit.inlineBc.map(desc.resolvePath);
+      for (srcPath in llvmFiles) {
+        if (!srcPath.endsWith(".ll") && !srcPath.endsWith(".bc")) {
+          throw Error(
+            `Module '${desc.name}': LLVM unit '${
+              unit.name
+            }' source '${srcPath}' must have '.ll' or '.bc' extension`,
+          )
+        };
+        llvmUnits.push(
+          LlvmTranslationUnit(
+            desc.name,
+            unit.name,
+            desc.baseDir,
+            srcPath,
+            inlineBc,
+            unit.inlineRuntimeBc,
+            unit.inlineSkipHelpers,
+            unit.optFlags,
+            unit.cpu,
+            unit.dependsOnExtern,
+          ),
+        )
+      }
+    };
+
     normBase = Path.normalize(desc.baseDir);
     prefix = if (normBase.endsWith("/")) normBase else normBase + "/";
     seenResSyms = mutable UnorderedSet<String>[];
@@ -661,7 +848,13 @@ fun fromModules(
     }
   };
 
-  Plan(modules.toArray(), Array[], cUnits.toArray(), resources.toArray())
+  Plan(
+    modules.toArray(),
+    Array[],
+    cUnits.toArray(),
+    resources.toArray(),
+    llvmUnits.toArray(),
+  )
 }
 
 // Serializes a `Plan` to canonical `plan.toml` text (for upstream drivers such
@@ -748,6 +941,28 @@ fun toToml(plan: Plan): String {
     };
     if (!c.dependsOnExtern.isEmpty()) {
       sb.push(`depends-on-extern = ${tomlArray(c.dependsOnExtern)}\n`)
+    };
+    sb.push("\n")
+  };
+  for (l in plan.llvmUnits) {
+    sb.push("[[llvm]]\n");
+    sb.push(`module = ${tomlString(l.moduleName)}\n`);
+    sb.push(`name = ${tomlString(l.unitName)}\n`);
+    sb.push(`base-dir = ${tomlString(l.baseDir)}\n`);
+    sb.push(`source = ${tomlString(l.source)}\n`);
+    if (!l.inlineBc.isEmpty()) {
+      sb.push(`inline-bc = ${tomlArray(l.inlineBc)}\n`)
+    };
+    if (l.inlineRuntimeBc) sb.push("inline-runtime-bc = true\n");
+    if (!l.inlineSkipHelpers.isEmpty()) {
+      sb.push(`inline-skip-helpers = ${tomlArray(l.inlineSkipHelpers)}\n`)
+    };
+    if (!l.optFlags.isEmpty()) {
+      sb.push(`opt-flags = ${tomlArray(l.optFlags)}\n`)
+    };
+    l.cpu.each(c -> sb.push(`cpu = ${tomlString(c)}\n`));
+    if (!l.dependsOnExtern.isEmpty()) {
+      sb.push(`depends-on-extern = ${tomlArray(l.dependsOnExtern)}\n`)
     };
     sb.push("\n")
   };
