@@ -421,18 +421,19 @@ record_history() { # $1=pr $2=outcome $3=detail [$4=duration_s]
 # with `$p` (the array of changed file paths) in scope, returning the expected
 # CI seconds.
 default_path_est_body() {
-    # Calibrated from recent CI wall-clock runs on mistralai/skip:
-    # docs ~0-65s, bin/fast-checks ~92-109s, sql ~172-271s,
-    # skipruntime-ts/examples ~242-384s, prelude ~707-924s,
-    # compiler/skargo ~1066-1684s.
+    # Calibrated from live Buildkite wall-clock runs on mistralai/skip
+    # (with Azure Blob caches + ACR CI image + parallel shards):
+    # docs ~22-26s, bin/fast-checks ~49-64s, leaf skiplang/* ~90-180s,
+    # sql ~150-180s, skipruntime-ts/examples ~160-210s,
+    # compiler/prelude/skargo/pipeline ~575-770s (~10-13m).
     # shellcheck disable=SC2016 # single quotes intentional: jq program, not shell
-    printf '%s' 'if ($p | length) == 0 then 600
-   elif ($p | all(test("\\.md$|^www/|^rfc/|^docs/|^\\.github/|^CHANGELOG"))) then 60
-   elif ($p | any(test("^skiplang/(compiler|skargo)/"))) then 1500
-   elif ($p | any(test("^skiplang/|^Dockerfile|^docker-bake"))) then 900
-   elif ($p | any(test("^skipruntime-ts/|^packages/|^examples/"))) then 360
-   elif ($p | any(test("^sql/"))) then 240
-   else 120 end'
+    printf '%s' 'if ($p | length) == 0 then 300
+   elif ($p | all(test("\\.md$|\\.mdx$|^docs/|^\\.github/|^\\.gitignore$|^CHANGELOG|^LICENSE"))) then 30
+   elif ($p | any(test("^skiplang/(compiler|prelude|skargo)/|^Dockerfile|^docker-bake|^\\.buildkite/generate_pipeline\\.|^bin/ci_select_jobs\\.sh$"))) then 660
+   elif ($p | any(test("^skipruntime-ts/|^examples/"))) then 210
+   elif ($p | any(test("^sql/"))) then 180
+   elif ($p | any(test("^skiplang/"))) then 150
+   else 60 end'
 }
 
 build_jq_defs() { # $1 = path_est body; sets JQ_DEFS
@@ -474,13 +475,31 @@ def wall_rollup:
       or (((.conclusion // "") | IN("SKIPPED", "NEUTRAL") | not)
           and ((.name // "") | (startswith("Wiz ") or startswith("GitGuardian")) | not))
     ) ];
+def bk_desc_seconds:
+  # Buildkite posts a single StatusContext whose description carries the exact
+  # finished build duration, e.g. "Build #75 passed (9 minutes, 37 seconds)"
+  # or "Build #77 passed (26 seconds)".
+  [ rollup[]?
+    | select(.__typename == "StatusContext"
+             and ((.context // "") | startswith("buildkite/"))
+             and (.description != null))
+    | .description
+    | capture("\\((?<dur>[^)]+)\\)")?
+    | .dur
+    | (([scan("([0-9]+)\\s+hours?") | .[0] | tonumber] | add // 0) * 3600)
+      + (([scan("([0-9]+)\\s+minutes?") | .[0] | tonumber] | add // 0) * 60)
+      + ([scan("([0-9]+)\\s+seconds?") | .[0] | tonumber] | add // 0)
+    | select(. > 0)
+  ] | first // null;
 def pipeline_wall:
-  (wall_rollup as $r |
-   [$r[] | (.startedAt // .createdAt // empty)] as $s |
-   [$r[] | (.completedAt // .createdAt // .startedAt // empty)] as $e |
-   if (($s | length) > 0 and ($e | length) > 0)
-   then (($e | max | fromdateiso8601) - ($s | min | fromdateiso8601))
-   else null end);
+  bk_desc_seconds // (
+    wall_rollup as $r |
+    [$r[] | (.startedAt // .createdAt // empty)] as $s |
+    [$r[] | (.completedAt // .createdAt // .startedAt // empty)] as $e |
+    if (($s | length) > 0 and ($e | length) > 0)
+    then (($e | max | fromdateiso8601) - ($s | min | fromdateiso8601))
+    else null end
+  );
 def path_est:
   ([.files[]?.path // empty] as $p |
    '"$1"');
@@ -489,8 +508,8 @@ def ci_est:
   # partial timestamps would under-estimate a running pipeline. Fall back to
   # any previously observed completed CI duration for this PR, then path_est.
   (if ci_state != "pending" then pipeline_wall else null end) as $w |
-  if ($w // 0) > 0 then (if $w < 60 then 60 else $w end)
-  elif (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 60 then 60 else .observedCiSeconds end)
+  if ($w // 0) > 0 then (if $w < 15 then 15 else $w end)
+  elif (.observedCiSeconds // 0) > 0 then (if .observedCiSeconds < 15 then 15 else .observedCiSeconds end)
   else path_est end;
 def has_queue_label($ql):
   ($ql != "") and (([.labels[]?.name // ""] | index($ql)) != null);
@@ -842,7 +861,7 @@ read_ci_observed() { # echoes JSON object {"<pr>": <seconds>, ...} from $STATE_D
 record_ci_duration() { # $1 = pr, $2 = elapsed seconds
     local n=$1 sec=$2 f="$STATE_DIR/ci-observed.json" cur tmp
     [[ "$n" =~ ^[0-9]+$ && "$sec" =~ ^[0-9]+$ ]] || return 0
-    [ "$sec" -ge 30 ] || return 0
+    [ "$sec" -ge 15 ] || return 0
     mkdir -p "$STATE_DIR"
     cur=$(read_ci_observed)
     tmp="$f.tmp.$$"
@@ -866,6 +885,56 @@ attach_observed_ci() { # stdin = PR array JSON; attaches .observedCiSeconds from
     fi
 }
 
+# Merge StatusContext.description (which `gh pr list/view --json statusCheckRollup`
+# omits) via a single lightweight GitHub GraphQL query so Buildkite's exact
+# finished duration ("Build #N passed (9 minutes, 37 seconds)") and build
+# number/state are available without needing a Buildkite API token.
+attach_buildkite_statuses() { # stdin = PR array JSON (or single PR JSON with $1="single" $2=pr_num)
+    local mode=${1:-list} pr_num=${2:-} input owner name gql raw
+    input=$(cat)
+    [ -n "${REPO:-}" ] || { printf '%s' "$input"; return 0; }
+    owner=${REPO%%/*}
+    name=${REPO#*/}
+    if [ "$mode" = "single" ] && [[ "$pr_num" =~ ^[0-9]+$ ]]; then
+        gql='query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){pullRequest(number:$num){commits(last:1){nodes{commit{statusCheckRollup{contexts(first:40){nodes{__typename ... on StatusContext{context state description createdAt targetUrl}}}}}}}}}}'
+        raw=$(gh_retry gh api graphql -f query="$gql" -f owner="$owner" -f name="$name" -F num="$pr_num" 2>/dev/null || true)
+        if [ -n "$raw" ] && jq -e '.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes' <<<"$raw" >/dev/null 2>&1; then
+            local ctxs
+            ctxs=$(jq -c '[.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[] | select(.__typename == "StatusContext")] | map({key: .context, value: .}) | from_entries' <<<"$raw" 2>/dev/null || echo '{}')
+            printf '%s' "$input" | jq --argjson cm "$ctxs" '
+                .statusCheckRollup = [(.statusCheckRollup // [])[] |
+                    if .__typename == "StatusContext" and ($cm[.context] != null) then
+                        . + {description: ($cm[.context].description // .description),
+                             createdAt: ($cm[.context].createdAt // .createdAt),
+                             targetUrl: ($cm[.context].targetUrl // .targetUrl)}
+                    else . end]'
+            return 0
+        fi
+        printf '%s' "$input"
+        return 0
+    fi
+    gql='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100){nodes{number commits(last:1){nodes{commit{statusCheckRollup{contexts(first:40){nodes{__typename ... on StatusContext{context state description createdAt targetUrl}}}}}}}}}}}'
+    raw=$(gh_retry gh api graphql -f query="$gql" -f owner="$owner" -f name="$name" 2>/dev/null || true)
+    if [ -n "$raw" ] && jq -e '.data.repository.pullRequests.nodes' <<<"$raw" >/dev/null 2>&1; then
+        local by_pr
+        by_pr=$(jq -c '
+            [.data.repository.pullRequests.nodes[] | {
+                key: (.number | tostring),
+                value: ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]? | select(.__typename == "StatusContext")] | map({key: .context, value: .}) | from_entries)
+            }] | from_entries' <<<"$raw" 2>/dev/null || echo '{}')
+        printf '%s' "$input" | jq --argjson bp "$by_pr" '[.[] |
+            ($bp[(.number | tostring)] // {}) as $cm |
+            .statusCheckRollup = [(.statusCheckRollup // [])[] |
+                if .__typename == "StatusContext" and ($cm[.context] != null) then
+                    . + {description: ($cm[.context].description // .description),
+                         createdAt: ($cm[.context].createdAt // .createdAt),
+                         targetUrl: ($cm[.context].targetUrl // .targetUrl)}
+                else . end]]'
+        return 0
+    fi
+    printf '%s' "$input"
+}
+
 scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes the selected PR array
     local jqprog=$1 owner skip_json prs
     owner=${REPO%%/*}
@@ -879,7 +948,7 @@ scan_json() { # $1 = jq selection program (JQ_SCAN / JQ_SCAN_RED / ...); echoes 
     if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
         return 1
     fi
-    prs=$(printf '%s' "$prs" | attach_observed_ci)
+    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | attach_observed_ci)
     printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$jqprog"
 }
 
@@ -1022,7 +1091,7 @@ board_data() { # echoes one JSON blob: now/repo/alive/state_dir/decision/dash/wo
     if [ -z "$prs" ] || ! jq -e 'type == "array"' <<<"$prs" >/dev/null 2>&1; then
         return 1
     fi
-    prs=$(printf '%s' "$prs" | attach_observed_ci)
+    prs=$(printf '%s' "$prs" | attach_buildkite_statuses | attach_observed_ci)
     inflight=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_INFLIGHT" 2>/dev/null || echo '[]')
     scan=$(printf '%s' "$prs" | jq --arg owner "$owner" --arg base "$BASE_BRANCH" --arg qlabel "$QUEUE_LABEL" --argjson skip "$skip_json" "$JQ_SCAN" 2>/dev/null || echo '[]')
     local act_pr=""
@@ -3228,11 +3297,12 @@ cmd_wait() { # $1=pr [$2=timeout-seconds (default CI_TIMEOUT)] [$3=expected head
     fi
     while :; do
         local j ev act failed mss mergeable pending checks_done rlen head_matches push_lag
-        if ! j=$(ghw pr view "$n" --json state,mergeStateStatus,mergeable,autoMergeRequest,statusCheckRollup,headRefOid,labels 2>>"$LOG_FILE"); then
+        if ! j=$(ghw pr view "$n" --json state,mergeStateStatus,mergeable,autoMergeRequest,statusCheckRollup,headRefOid,labels,files 2>>"$LOG_FILE"); then
             log "PR $n: gh pr view failed (transient network error?); retrying in 15s"
             sleep 15
             continue
         fi
+        j=$(printf '%s' "$j" | attach_buildkite_statuses single "$n")
         push_lag=0
         if [ "$settle_deadline" -gt 0 ] && [ "$SECONDS" -lt "$settle_deadline" ]; then
             push_lag=1
