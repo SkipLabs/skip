@@ -658,13 +658,20 @@ void sk_intern_set_gc_oom_pause_hooks(void (*pause_fn)(void),
 #ifdef SKIP32
 void sk_intern_abort_cleanup(void);
 #endif
+#define SK_GC_MAX_ANCESTOR_HEAPS 8
 const void* sk_gc_get_current_heap(void);
 void sk_gc_set_parent_heap(const void* parent);
+void sk_gc_set_ancestor_heaps(const void* const* heaps, int count);
+int sk_gc_get_ancestor_heaps(const void** out, int max_count);
 #ifdef SKIP64
 void SKIP_gc_worker_enable(void);
 void* SKIP_gc_worker_detach(void);
 void* SKIP_gc_worker_transfer(void* detached, void* root);
 void SKIP_gc_worker_release(void* detached);
+void* SKIP_gc_worker_save(void);
+const void* SKIP_gc_worker_saved_heap(const void* saved);
+void SKIP_gc_worker_restore(void* saved);
+int sk_parallel_pool_is_started(void);
 #endif
 
 #ifdef SKIP32
