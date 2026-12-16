@@ -232,6 +232,21 @@ class Profiles(
       linkArgs.toArray(),
     )
   }
+
+  fun expandFlagGroups(
+    unitName: String,
+    groupNames: Array<String>,
+  ): Array<String> {
+    flags = mutable Vector<String>[];
+    for (groupName in groupNames) {
+      this.flagGroups.maybeGet(groupName) match {
+      | Some(group) -> flags.extend(group.flags)
+      | None() ->
+        throw Error(`C unit '${unitName}': unknown flag group '${groupName}'`)
+      }
+    };
+    flags.toArray()
+  }
 }
 
 private fun expectAllowed(

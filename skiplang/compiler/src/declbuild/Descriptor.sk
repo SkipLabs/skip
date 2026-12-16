@@ -81,6 +81,12 @@ class CUnitDescriptor(
   flags: Array<String> = Array[],
   sdks: Array<String> = Array[],
   pkgConfig: Array<String> = Array[],
+  releaseDefines: Array<String> = Array[],
+  picDefines: Array<String> = Array[],
+  nonPicDefines: Array<String> = Array[],
+  nonPicFlags: Array<String> = Array[],
+  preLto: Bool = false,
+  emitBitcode: ?String = None(),
 ) uses Equality
 
 class LlvmUnitDescriptor(
@@ -103,6 +109,7 @@ class ResourceDescriptor(
 
 class EnvDescriptor(
   gitCommitHash: Bool = false,
+  srcHash: Bool = false,
   vars: Map<String, String> = Map[],
 ) uses Equality
 
@@ -307,9 +314,15 @@ private fun parseCUnit(
       "export-include",
       "generated-include",
       "defines",
+      "release-defines",
+      "pic-defines",
+      "non-pic-defines",
       "flags",
+      "non-pic-flags",
       "sdks",
       "pkg-config",
+      "pre-lto",
+      "emit-bitcode",
     ],
     ctx,
   );
@@ -330,6 +343,34 @@ private fun parseCUnit(
       )
     }
   };
+  nonPicFlags = getStringArray(table, "non-pic-flags", ctx);
+  for (flag in nonPicFlags) {
+    if (flag.startsWith("-")) {
+      throw Error(
+        `${ctx}.non-pic-flags: raw compiler flag '${flag}' is not allowed in build.toml; reference a named flag group from profiles.toml`,
+      )
+    }
+  };
+  preLto = getOptionalBool(table, "pre-lto", ctx);
+  emitBitcode = getOptionalString(table, "emit-bitcode", ctx).map(s ->
+    s.trim()
+  );
+  emitBitcode.each(bc -> {
+    if (bc.isEmpty() || bc.endsWith("/") || Path.normalize(bc) == ".") {
+      throw Error(`${ctx}.emit-bitcode: must be a non-empty relative file path`)
+    };
+    if (Path.isAbsolute(bc) || bc.startsWith("/")) {
+      throw Error(
+        `${ctx}.emit-bitcode: '${bc}' must be a relative path (not absolute)`,
+      )
+    };
+    if (bc.split("/").any(seg -> seg == "..")) {
+      throw Error(`${ctx}.emit-bitcode: '${bc}' must not contain '..'`)
+    };
+    if (!preLto) {
+      throw Error(`${ctx}.emit-bitcode: requires 'pre-lto = true'`)
+    }
+  });
   CUnitDescriptor(
     name,
     target,
@@ -343,6 +384,12 @@ private fun parseCUnit(
     flags,
     getStringArray(table, "sdks", ctx),
     getStringArray(table, "pkg-config", ctx),
+    getStringArray(table, "release-defines", ctx),
+    getStringArray(table, "pic-defines", ctx),
+    getStringArray(table, "non-pic-defines", ctx),
+    nonPicFlags,
+    preLto,
+    emitBitcode,
   )
 }
 
@@ -361,8 +408,9 @@ private fun parseResource(
 
 private fun parseEnv(table: TOML.Table, descriptorPath: String): EnvDescriptor {
   ctx = `${descriptorPath}: [env]`;
-  expectNoUnknownKeys(table, Array["git-commit-hash", "vars"], ctx);
+  expectNoUnknownKeys(table, Array["git-commit-hash", "src-hash", "vars"], ctx);
   gitCommitHash = getOptionalBool(table, "git-commit-hash", ctx);
+  srcHash = getOptionalBool(table, "src-hash", ctx);
   vars = mutable Map<String, String>[];
   table.maybeGet("vars") match {
   | None() -> void
@@ -375,7 +423,7 @@ private fun parseEnv(table: TOML.Table, descriptorPath: String): EnvDescriptor {
     }
   | Some(_) -> throw Error(`${ctx}.vars: expected table`)
   };
-  EnvDescriptor(gitCommitHash, vars.chill())
+  EnvDescriptor(gitCommitHash, srcHash, vars.chill())
 }
 
 private fun parseLlvmUnit(
