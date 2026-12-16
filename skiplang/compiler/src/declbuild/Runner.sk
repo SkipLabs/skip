@@ -1666,6 +1666,22 @@ private fun executeLlvmCompileJob(
 // Rewrites Skip-emitted LLVM IR definitions to `available_externally` so
 // `llvm-link --only-needed` can inline helper bodies into external `[[llvm]]`
 // modules without creating duplicate symbol definitions at the final link.
+private fun globalNeedsAvailableExternally(rhs: String): Bool {
+  !(rhs.startsWith("external ") ||
+    rhs.startsWith("extern_weak ") ||
+    rhs.startsWith("internal ") ||
+    rhs.startsWith("private ") ||
+    rhs.startsWith("available_externally ") ||
+    rhs.startsWith("linkonce_odr ") ||
+    rhs.startsWith("linkonce ") ||
+    rhs.startsWith("weak_odr ") ||
+    rhs.startsWith("weak ") ||
+    rhs.startsWith("common ") ||
+    rhs.startsWith("appending ") ||
+    rhs.startsWith("alias ") ||
+    rhs.startsWith("ifunc "))
+}
+
 fun makeAvailableExternallyIr(irText: String): String {
   lines = irText.split("\n");
   out = mutable Vector<String>[];
@@ -1683,10 +1699,20 @@ fun makeAvailableExternallyIr(irText: String): String {
       ) {
         out.push(line)
       } else {
-        out.push(`define available_externally ${rest}`)
+        cleanRest = if (rest.startsWith("external ")) {
+          rest.stripPrefix("external ")
+        } else {
+          rest
+        };
+        out.push(`define available_externally ${cleanRest}`)
       }
-    } else if (line.startsWith("@") && line.contains(" = hidden ")) {
-      out.push(line.replace(" = hidden ", " = available_externally hidden "))
+    } else if (line.startsWith("@") && line.contains(" = ")) {
+      (lhs, rhs) = line.splitFirst(" = ");
+      if (globalNeedsAvailableExternally(rhs)) {
+        out.push(`${lhs} = available_externally ${rhs}`)
+      } else {
+        out.push(line)
+      }
     } else {
       out.push(line)
     }
@@ -1728,7 +1754,22 @@ fun runDeferredLlvmUnits(
   // Populate `/declbuild/config/` when running in a fresh ephemeral Context
   // (e.g. from `ReactivePipeline.emitAndLink` during deferred helper inlining).
   if (h.config.unsafeMaybeGet(context, SKStore.IID(0)).isNone()) {
-    cc = "clang";
+    cc = Environ.varOpt("CLANG") match {
+    | Some(c) if (!c.isEmpty()) -> c
+    | _ ->
+      Environ.varOpt("CC") match {
+      | Some(
+        c,
+      ) if (
+        !c.isEmpty() &&
+        (Path.basename(c) == "clang" ||
+          Path.basename(c).startsWith("clang-")) &&
+        !Path.basename(c).contains("++")
+      ) ->
+        c
+      | _ -> "clang"
+      }
+    };
     ccVer = detectCompilerVersion(cc);
     tcHash = BuildManifest.hashTaggedList(
       "toolchain",
@@ -2451,6 +2492,10 @@ fun runPlan(
     if (!u.inlineSkipHelpers.isEmpty()) {
       _ = syncFile(context, h, u.source, false, now);
       for (ip in u.inlineBc) _ = syncFile(context, h, ip, false, now);
+      if (u.inlineRuntimeBc) {
+        rtPath = resolveRuntimeBcPath(options, u);
+        _ = syncFile(context, h, rtPath, false, now)
+      };
       deferredLlvmUnits.push(u);
       continue
     };
@@ -2816,8 +2861,8 @@ fun runPlan(
   // Append per-C-unit linkArgs (e.g. SDKs / pkg-config) deterministically.
   for (u in plan.cUnits) allLinkArgs.extend(u.linkArgs);
 
-  // Track deferred [[llvm]] source & inline-bc hashes in objectHashes so an
-  // edit to a deferred .ll/.bc invalidates StaticLibsFile and triggers relink.
+  // Track deferred [[llvm]] source, inline-bc, runtime-bc, and compile config
+  // hashes in objectHashes so any edit invalidates StaticLibsFile and relinks.
   for (u in deferredLlvmUnits) {
     normSrc = Path.normalize(u.source);
     srcHash = h.files
@@ -2825,6 +2870,27 @@ fun runPlan(
       .map(b -> b.contentHash)
       .default("missing");
     allObjectHashes.push((`deferred-llvm:${normSrc}`, srcHash));
+    cfgHash = BuildManifest.hashTaggedList(
+      "deferred-llvm-cfg",
+      Array[
+        options.targetTriple,
+        if (options.pic) "pic" else "nopic",
+        if (options.debugInfo) "dbg" else "nodbg",
+        u.cpu.default(""),
+        if (u.inlineRuntimeBc) "rt" else "nort",
+        u.optFlags.join("\0"),
+        u.inlineSkipHelpers.join("\0"),
+      ],
+    );
+    allObjectHashes.push((`deferred-llvm-cfg:${normSrc}`, cfgHash));
+    if (u.inlineRuntimeBc) {
+      normRt = Path.normalize(resolveRuntimeBcPath(options, u));
+      rtHash = h.files
+        .unsafeMaybeGet(context, SKStore.SID(normRt))
+        .map(b -> b.contentHash)
+        .default("missing");
+      allObjectHashes.push((`deferred-llvm-rt:${normRt}`, rtHash))
+    };
     for (ip in u.inlineBc) {
       normIp = Path.normalize(ip);
       ipHash = h.files
