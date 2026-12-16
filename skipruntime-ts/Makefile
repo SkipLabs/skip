@@ -102,10 +102,6 @@ build:
 	$(MAKE) --no-print-directory $(PARALLEL_J2) $(INSTALL_TARGET) libskipruntime-wasm
 	SKIP_NATIVE_BUILDS_IF_PRESENT=1 ../bin/cd_sh .. "npm run build $(NPM_WORKSPACES) --if-present"
 
-.PHONY: docs
-docs: build
-	../bin/cd_sh ../www "rm -rf docs/api && npm install && npx docusaurus generate-typedoc"
-
 bunrun-%: build
 	bun run examples/$*.ts
 
