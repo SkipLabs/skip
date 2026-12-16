@@ -405,6 +405,7 @@ phase_stage0() {
 
 phase_build() {
     echo "==> Rebuilding bootstrap for source commit $commit"
+    ensure_python3
     make clean
     if seed_prebuilt_stage0; then
         make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
@@ -421,6 +422,7 @@ phase_build() {
 }
 
 phase_fixpoint() {
+    ensure_python3
     if [[ ! -x stage1/bin/skc || ! -x stage1/bin/skargo ]]; then
         require_stage stage0
         make STAGE_DEPS=0 stage1/bin/skc stage1/bin/skargo
