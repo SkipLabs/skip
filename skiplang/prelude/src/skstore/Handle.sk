@@ -669,6 +669,11 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
     ) ~> Bool) = None(),
     // Keep whole worker heaps in the enclosing region until it is collected.
     retainWorkerArenas: Bool = false,
+    // Optional pure LPT scheduling weight (higher = heavier, dispatched first).
+    // Keys are globally sorted by weight before splitting into 256-key batches;
+    // prepare/recover/replay/exception ordering is deterministic (ascending
+    // key) within each 256-key batch, while batches themselves run in LPT order.
+    weight: ?((K, Array<V>) ~> Int) = None(),
   ): EHandle<K2, V2> {
     invariant(
       workers >= 0 && workers <= 64,
@@ -729,6 +734,9 @@ class EHandle<K: Key, V: File> extends Handle<K, V> {
         }
       ),
       retainWorkerArenas,
+      weight.map(w ->
+        (key, values) ~> w(inputKeyType(key), values.map(inputType))
+      ),
     );
     EHandle(typeKey, type, dirName)
   }

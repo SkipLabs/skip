@@ -717,13 +717,12 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
     }
   }
 
-  // Dynamic chunk size: 1 for small/heavy batches (e.g. clang++, stages);
-  // small chunks (up to 4) for larger batches to balance stealing vs overhead.
-  int64_t chunk_size = 1;
-  if (count > workers * 4) {
-    chunk_size =
-        std::min<int64_t>(4, std::max<int64_t>(1, count / (workers * 8)));
-  }
+  // Dynamic chunk size: always 1 so two heavy items are never glued into the
+  // same static chunk on one worker thread. Since `count <= kMaxBatchCount`
+  // (256), `fetch_add(1)` incurs at most 256 atomic increments total and
+  // immediately dispatches the top `workers` items (e.g. heaviest-first LPT)
+  // across distinct threads.
+  const int64_t chunk_size = 1;
 
   ForkGroup fg;
   fg.job = job;
@@ -864,6 +863,8 @@ extern "C" void* SKIP_skstore_parallel_map(void* job, int64_t count,
       if (slot.gc_heap != nullptr) {
         transferred =
             SKIP_gc_worker_transfer(slot.gc_heap, slot.merged_results);
+        SKIP_gc_worker_release(slot.gc_heap);
+        slot.gc_heap = nullptr;
       }
     } else if (slot.arena != nullptr) {
       if (retain_arenas) {

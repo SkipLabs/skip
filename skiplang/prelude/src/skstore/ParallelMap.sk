@@ -107,6 +107,8 @@ type ParallelRecoverFun = (
   Array<File>,
   .Exception,
 ) ~> Bool;
+// Optional pure scheduling hint (higher = heavier, dispatched first via LPT).
+type ParallelWeightFun = (Key, Array<File>) ~> Int;
 
 class ParallelPreparation(
   inputs: Array<File>,
@@ -233,6 +235,7 @@ class ParallelMapper(
   prepareRow: ?ParallelPrepareFun = None(),
   recoverRow: ?ParallelRecoverFun = None(),
   retainWorkerArenas: Bool = false,
+  weightRow: ?ParallelWeightFun = None(),
 ) extends Mapper<Key, File> {
   fun map(
     _context: mutable Context,
@@ -247,6 +250,19 @@ class ParallelMapper(
     keys.any(this.select)
   }
 
+  fun rowWeight(parent: EagerDir, key: Key): Int {
+    this.weightRow match {
+    | None() -> 0
+    | Some(weightFn) ->
+      if (parent.isPurgedTransient()) {
+        0
+      } else {
+        values = parent.getArrayRaw(key);
+        if (values.isEmpty()) Int::min else weightFn(key, values)
+      }
+    }
+  }
+
   fun serialMapper(): Mapper<Key, File> {
     LambdaMapper(
       this.serial.fromSome("Nonparallel keys require a serial mapper"),
@@ -259,11 +275,44 @@ class ParallelMapper(
     keys: Array<Key>,
     childName: DirName,
     timeStack: TimeStack,
+    preOrdered: Bool = false,
   ): Mapper<Key, File> {
-    selected = keys.filter(this.select);
-    if (selected.isEmpty()) return this.serialMapper();
-    preparations = this.prepareRow.map(prepare ->
-      selected.map(key -> {
+    rawSelected = keys.filter(this.select);
+    if (rawSelected.isEmpty()) return this.serialMapper();
+    useWeights = this.weightRow.isSome() && !parent.isPurgedTransient();
+    selected = if (useWeights && !preOrdered && rawSelected.size() > 1) {
+      weighted = mutable Vector<(Int, Int, Key)>[];
+      for (i in Range(0, rawSelected.size())) {
+        k = rawSelected[i];
+        weighted.push((this.rowWeight(parent, k), i, k))
+      };
+      weighted.sortBy(
+        x ~> x,
+        (a, b) ~>
+          b.i0.compare(a.i0) match {
+          | EQ() -> a.i1.compare(b.i1)
+          | c -> c
+          }
+        ,
+      );
+      weighted.values().map(x -> x.i2).collect(Array)
+    } else {
+      rawSelected
+    };
+    replayOrder = if (useWeights && selected.size() > 1) {
+      order = mutable Vector<Int>[];
+      for (i in Range(0, selected.size())) order.push(i);
+      order.sortBy(i ~> selected[i]);
+      order.toArray()
+    } else {
+      Array::fillBy(selected.size(), i -> i)
+    };
+    preparations = this.prepareRow.map(prepare -> {
+      rows = Array::mfillBy(selected.size(), _ ->
+        ParallelPreparation(Array[], SortedSet[], SortedSet[])
+      );
+      for (i in replayOrder) {
+        key = selected[i];
         arrow = TArrowKey::create{parentName => parent.dirName, childName, key};
         context.enter(arrow, timeStack);
         savedReads = context.reads;
@@ -276,15 +325,14 @@ class ParallelMapper(
             key,
             parent.getArrayOrRecomputeRaw(context, key),
           );
-          result = ParallelPreparation(
+          rows![i] = ParallelPreparation(
             inputs,
             context.getReads(),
             context.newDirs,
           );
           context.!reads = savedReads;
           context.!newDirs = savedDirs;
-          context.leave(arrow);
-          result
+          context.leave(arrow)
         } catch {
         | ex ->
           context.!reads = savedReads;
@@ -292,8 +340,9 @@ class ParallelMapper(
           context.leave(arrow);
           throw ex
         }
-      })
-    );
+      };
+      Array::fillBy(selected.size(), i -> rows[i])
+    });
     job = RowParallelMapJob(
       context.parallelSnapshot(),
       parent,
@@ -311,7 +360,7 @@ class ParallelMapper(
     results = SortedMap[];
     retries = 0;
     reused = 0;
-    for (i in Range(0, selected.size())) {
+    for (i in replayOrder) {
       key = selected[i];
       preparedReads = preparations
         .map(rows -> rows[i].reads)
@@ -385,7 +434,8 @@ class ParallelMapper(
         native_eq(this.serial, o.serial) == 0 &&
         native_eq(this.prepareRow, o.prepareRow) == 0 &&
         native_eq(this.recoverRow, o.recoverRow) == 0 &&
-        this.retainWorkerArenas == o.retainWorkerArenas
+        this.retainWorkerArenas == o.retainWorkerArenas &&
+        native_eq(this.weightRow, o.weightRow) == 0
     | _ -> false
     }
   }

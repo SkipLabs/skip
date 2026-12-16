@@ -1719,7 +1719,8 @@ base class EagerDir protected {
         )
       });
       // Select before batching, so a sparse work set still fills worker jobs.
-      // Do not build another collection or index of the parent.
+      // Do not build another collection or index of the parent unless LPT
+      // weights were requested.
       selected = (if (parent.isPurgedTransient()) {
         startOpt = rangeOpt.map(range -> range.start);
         parent.keys().iterator().filter(key ->
@@ -1732,10 +1733,35 @@ base class EagerDir protected {
       })
         .takeWhile(key ~> rangeOpt.map(range -> key <= range.end).default(true))
         .filter(parallel.select);
+      useWeightSort =
+        parallel.weightRow.isSome() &&
+        !parent.isPurgedTransient();
+      orderedSelected: mutable Iterator<Key> = if (!useWeightSort) {
+        selected
+      } else {
+        weighted = mutable Vector<(Int, Int, Key)>[];
+        idx = 0;
+        for (key in selected) {
+          weighted.push((parallel.rowWeight(parent, key), idx, key));
+          !idx = idx + 1
+        };
+        if (weighted.size() > 1) {
+          weighted.sortBy(
+            x ~> x,
+            (a, b) ~>
+              b.i0.compare(a.i0) match {
+              | EQ() -> a.i1.compare(b.i1)
+              | c -> c
+              }
+            ,
+          )
+        };
+        weighted.values().map(x -> x.i2)
+      };
       loop {
         batch = mutable Vector<Key>[];
         for (_ in Range(0, 256)) {
-          selected.next() match {
+          orderedSelected.next() match {
           | None() -> break void
           | Some(key) -> batch.push(key)
           }
@@ -1749,10 +1775,18 @@ base class EagerDir protected {
             batchKeys,
             childName,
             timeStack,
+            useWeightSort,
           );
+          replayKeys = if (useWeightSort && batchKeys.size() > 1) {
+            sorted = Vector::mcreateFromItems(batchKeys);
+            sorted.sort();
+            sorted.toArray()
+          } else {
+            batchKeys
+          };
           rows = mutable Vector[];
           infos = mutable Vector[];
-          for (key in batchKeys) {
+          for (key in replayKeys) {
             static::mapRow(
               context,
               rows,
@@ -2237,6 +2271,7 @@ base class EagerDir protected {
     prepareRow: ?ParallelPrepareFun = None(),
     recoverRow: ?ParallelRecoverFun = None(),
     retainWorkerArenas: Bool = false,
+    weightRow: ?ParallelWeightFun = None(),
   ): void {
     invariant(
       workers >= 0 && workers <= 64,
@@ -2254,6 +2289,7 @@ base class EagerDir protected {
         prepareRow,
         recoverRow,
         retainWorkerArenas,
+        weightRow,
       ),
       None(),
       rangeOpt,
@@ -2799,7 +2835,51 @@ base class EagerDir protected {
       // Ordinary maps retain their original single-iterator serial loop.
       !childRef = runRows(context, dirty.iterator(), parentMaps, childRef);
     } else {
-      it = dirty.iterator();
+      weightedParallelCount = 0;
+      for (p in parentMaps) {
+        p.mapper match {
+        | parallel @ ParallelMapper _ if (parallel.weightRow.isSome()) ->
+          !weightedParallelCount = weightedParallelCount + 1
+        | _ -> void
+        }
+      };
+      doWeightSort =
+        weightedParallelCount > 0 &&
+        !parent.isPurgedTransient() &&
+        dirty.size() > 1;
+      singleWeightedParallel = doWeightSort && weightedParallelCount == 1;
+      it: mutable Iterator<Key> = if (!doWeightSort) {
+        dirty.iterator()
+      } else {
+        weighted = mutable Vector<(Int, Int, Key)>[];
+        idx = 0;
+        for (key in dirty) {
+          bestWeight = Int::min;
+          for (p in parentMaps) {
+            p.mapper match {
+            | parallel @ ParallelMapper _ if (
+              parallel.weightRow.isSome() &&
+              parallel.select(key)
+            ) ->
+              w = parallel.rowWeight(parent, key);
+              if (w > bestWeight) !bestWeight = w
+            | _ -> void
+            }
+          };
+          weighted.push((bestWeight, idx, key));
+          !idx = idx + 1
+        };
+        weighted.sortBy(
+          x ~> x,
+          (a, b) ~>
+            b.i0.compare(a.i0) match {
+            | EQ() -> a.i1.compare(b.i1)
+            | c -> c
+            }
+          ,
+        );
+        weighted.values().map(x -> x.i2)
+      };
       loop {
         batch = mutable Vector<Key>[];
         for (_ in Range(0, 256)) {
@@ -2810,11 +2890,18 @@ base class EagerDir protected {
         };
         if (batch.isEmpty()) break void;
         batchKeys = batch.toArray();
+        replayKeys = if (doWeightSort && batchKeys.size() > 1) {
+          sorted = Vector::mcreateFromItems(batchKeys);
+          sorted.sort();
+          sorted.toArray()
+        } else {
+          batchKeys
+        };
         childCopy = childRef;
         if (
           !parentMaps.any(p ->
             p.mapper match {
-            | parallel @ ParallelMapper _ -> parallel.hasWork(batchKeys)
+            | parallel @ ParallelMapper _ -> parallel.hasWork(replayKeys)
             | _ -> false
             }
           )
@@ -2828,7 +2915,7 @@ base class EagerDir protected {
           );
           !childRef = runRows(
             context,
-            batchKeys.iterator(),
+            replayKeys.iterator(),
             serialMaps,
             childCopy,
           );
@@ -2838,19 +2925,28 @@ base class EagerDir protected {
           preparedMaps = parentMaps.map(p -> {
             p.mapper match {
             | parallel @ ParallelMapper _ ->
+              // When there is a single weighted ParallelMapper, `batchKeys` is
+              // already in its exact LPT order (avoid re-evaluating rowWeight
+              // and re-sorting). Otherwise pass ascending `replayKeys` so
+              // unweighted mappers preserve ascending replay order and multi-
+              // weighted mappers break ties deterministically by ascending key.
+              usePreOrdered =
+                singleWeightedParallel &&
+                parallel.weightRow.isSome();
               p with {
                 mapper => parallel.prepare(
                   context,
                   parent,
-                  batchKeys,
+                  if (usePreOrdered) batchKeys else replayKeys,
                   childName,
                   timeStack,
+                  usePreOrdered,
                 ),
               }
             | _ -> p
             }
           });
-          runRows(context, batchKeys.iterator(), preparedMaps, childCopy)
+          runRows(context, replayKeys.iterator(), preparedMaps, childCopy)
         };
         retain = parentMaps.any(p ->
           p.mapper match {

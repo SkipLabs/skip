@@ -166,6 +166,7 @@ enum class JobKind {
   ForkInNestedOuter,
   ForkInNestedInner,
   IndirectYoungRef,
+  AdjacentHeavy,
 };
 
 static bool g_collect_in_results_create = false;
@@ -178,6 +179,12 @@ struct StragglerSync {
   int64_t target = 20;
 };
 
+struct AdjacentBarrier {
+  std::mutex mu;
+  std::condition_variable cv;
+  int arrived = 0;
+};
+
 struct TestJob {
   JobKind kind;
   void* grandparent_str = nullptr;
@@ -187,6 +194,7 @@ struct TestJob {
   int64_t workers = 4;
   int depth_remaining = 0;
   StragglerSync* straggler = nullptr;
+  AdjacentBarrier* barrier = nullptr;
 };
 
 }  // namespace
@@ -352,6 +360,24 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
               sync->cv.notify_all();
             }
           }
+        }
+        void* pair = alloc_pair_from(nullptr, nullptr, idx);
+        array_set_wb(rf.roots[0], k, pair);
+        break;
+      }
+
+      case JobKind::AdjacentHeavy: {
+        // Every call must be a 1-item chunk (chunk_size == 1), and adjacent
+        // heavy items 0 & 1 must land on distinct workers concurrently.
+        if (n != 1) abort();
+        if (idx == 0 || idx == 1) {
+          AdjacentBarrier* b = job->barrier;
+          std::unique_lock<std::mutex> lk(b->mu);
+          b->arrived++;
+          b->cv.notify_all();
+          bool ok = b->cv.wait_for(lk, std::chrono::seconds(5),
+                                   [&] { return b->arrived >= 2; });
+          if (!ok) abort();
         }
         void* pair = alloc_pair_from(nullptr, nullptr, idx);
         array_set_wb(rf.roots[0], k, pair);
@@ -695,6 +721,31 @@ int main() {
       }
     }
     main_rf.roots[1] = nullptr;
+  }
+
+  // 10. 1-item dynamic chunking on large batches (count = 128, workers = 4):
+  //     adjacent heavy items 0 and 1 rendezvous on distinct workers instead
+  //     of being glued into a multi-item static chunk.
+  {
+    const char* env_w = getenv("SKSTORE_WORKERS");
+    bool multi_worker = true;
+    if (env_w != nullptr) {
+      long v = strtol(env_w, nullptr, 10);
+      if (v == 1) multi_worker = false;
+    }
+    if (multi_worker) {
+      AdjacentBarrier barrier;
+      TestJob ja{JobKind::AdjacentHeavy, main_rf.roots[0]};
+      ja.barrier = &barrier;
+      main_rf.roots[1] = SKIP_skstore_parallel_map(&ja, 128, 4, false);
+      if (barrier.arrived != 2) abort();
+      for (int64_t i = 0; i < 128; i++) {
+        auto* p = reinterpret_cast<PairNode*>(
+            sk_parallel_map_result_get(main_rf.roots[1], i));
+        if (p->tag != i) abort();
+      }
+      main_rf.roots[1] = nullptr;
+    }
   }
 #endif
 

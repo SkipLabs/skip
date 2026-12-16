@@ -61,6 +61,7 @@ class FileBlobFile(
   contentHash: String,
   text: ?String,
   textUnreadable: Bool = false,
+  byteSize: Int = 0,
 ) extends SKStore.File
 
 class DepfilePathsFile(paths: Array<String>) extends SKStore.File
@@ -114,6 +115,7 @@ class CCompileJobFile(
   warnings: Array<String>,
   verbose: Bool,
   refreshRev: Int,
+  sourceBytes: Int = 0,
 ) extends SKStore.File
 
 class CompiledObjFile(
@@ -150,6 +152,7 @@ class ResourceJobFile(
   targetTriple: String,
   pic: Bool,
   refreshRev: Int,
+  sourceBytes: Int = 0,
 ) extends SKStore.File
 
 class CompiledResourceFile(
@@ -183,6 +186,7 @@ class LlvmCompileJobFile(
   debugInfo: Bool,
   verbose: Bool,
   refreshRev: Int,
+  sourceBytes: Int = 0,
 ) extends SKStore.File
 
 class CompiledLlvmObjFile(
@@ -661,7 +665,7 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     n.directIncludes.dirName,
     (ctx, _self, key) ~> {
       files.maybeGet(ctx, key) match {
-      | Some(FileBlobFile(_, Some(text), _)) ->
+      | Some(FileBlobFile(_, Some(text), _, _)) ->
         Array[ScanResultFile(BuildHeaderScan.scanSource(text))]
       | _ -> Array[]
       }
@@ -943,9 +947,9 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
       refreshRev = refresh.maybeGet(ctx, key).map(f -> f.value).default(0);
 
       normSrc = Path.normalize(unit.source);
-      srcHash = files.maybeGet(ctx, SKStore.SID(normSrc)) match {
-      | Some(b) -> b.contentHash
-      | None() -> "missing"
+      (srcHash, srcBytes) = files.maybeGet(ctx, SKStore.SID(normSrc)) match {
+      | Some(b) -> (b.contentHash, b.byteSize)
+      | None() -> ("missing", 0)
       };
 
       hashItems = mutable Vector<String>[
@@ -1017,6 +1021,7 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
           hdrFile.warnings,
           cfg.verbose,
           refreshRev,
+          srcBytes,
         ),
       )
     },
@@ -1033,6 +1038,12 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     },
     None(),
     kCompileWorkers,
+    _ ~> true,
+    None(),
+    None(),
+    None(),
+    false,
+    Some((_, values) ~> values[0].sourceBytes),
   );
 
   // Phase C: Binary resources + deterministic wasm version symbols
@@ -1047,15 +1058,15 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
       refreshRev = refresh.maybeGet(ctx, key).map(f -> f.value).default(0);
       resObjDir = Path.join(cfg.objDir, "resources");
 
-      (sym, seedHash, stableId) = spec.kind match {
+      (sym, seedHash, stableId, resBytes) = spec.kind match {
       | ResBinaryFile(absPath, relPath, s) ->
         normAbs = Path.normalize(absPath);
-        h = files.maybeGet(ctx, SKStore.SID(normAbs)) match {
-        | Some(b) -> b.contentHash
-        | None() -> "missing"
+        (h, sz) = files.maybeGet(ctx, SKStore.SID(normAbs)) match {
+        | Some(b) -> (b.contentHash, b.byteSize)
+        | None() -> ("missing", 0)
         };
-        (s, h, `${spec.moduleName}\0res\0${relPath}`)
-      | ResWasmVersion(s, seed) -> (s, seed, `${spec.moduleName}\0ver\0${s}`)
+        (s, h, `${spec.moduleName}\0res\0${relPath}`, sz)
+      | ResWasmVersion(s, seed) -> (s, seed, `${spec.moduleName}\0ver\0${s}`, 0)
       };
       inputHash = BuildManifest.hashTaggedList(
         "resource",
@@ -1085,6 +1096,7 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
           cfg.targetTriple,
           cfg.pic,
           refreshRev,
+          resBytes,
         ),
       )
     },
@@ -1101,6 +1113,12 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     },
     None(),
     kCompileWorkers,
+    _ ~> true,
+    None(),
+    None(),
+    None(),
+    false,
+    Some((_, values) ~> values[0].sourceBytes),
   );
 
   // Phase C.5: External LLVM IR units (.ll / .bc)
@@ -1115,9 +1133,9 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
       cfg = config.get(ctx, SKStore.IID(0));
       refreshRev = refresh.maybeGet(ctx, key).map(f -> f.value).default(0);
       normSrc = Path.normalize(unit.source);
-      srcHash = files.maybeGet(ctx, SKStore.SID(normSrc)) match {
-      | Some(b) -> b.contentHash
-      | None() -> "missing"
+      (srcHash, totalBytes) = files.maybeGet(ctx, SKStore.SID(normSrc)) match {
+      | Some(b) -> (b.contentHash, b.byteSize)
+      | None() -> ("missing", 0)
       };
       allInlinePaths = mutable Vector<String>[];
       seenInline = mutable UnorderedSet<String>[];
@@ -1141,7 +1159,9 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
       for (fl in unit.optFlags) hashParts.push(`opt:${fl}`);
       for (ip in allInlinePaths) {
         ih = files.maybeGet(ctx, SKStore.SID(ip)) match {
-        | Some(b) -> b.contentHash
+        | Some(b) ->
+          !totalBytes = totalBytes + b.byteSize;
+          b.contentHash
         | None() -> "missing"
         };
         hashParts.push(`inline:${ip}:${ih}`)
@@ -1176,6 +1196,7 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
           cfg.debugInfo,
           cfg.verbose,
           refreshRev,
+          totalBytes,
         ),
       )
     },
@@ -1192,6 +1213,12 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     },
     None(),
     kCompileWorkers,
+    _ ~> true,
+    None(),
+    None(),
+    None(),
+    false,
+    Some((_, values) ~> values[0].sourceBytes),
   );
 
   cObjectsFeed = if (context.maybeGetFeedDir(n.cObjectsFeed.dirName).isSome()) {
@@ -3135,7 +3162,7 @@ private fun syncFile(
       h.files.writeArray(
         context,
         key,
-        Array[FileBlobFile(digest, textOpt, textUnreadable)],
+        Array[FileBlobFile(digest, textOpt, textUnreadable, st.size)],
       );
       true
     }
