@@ -1657,6 +1657,149 @@ define i64 @llvm_entry(i64 %x) {
   _ = System.subprocess(Array["rm", "-rf", tmpRoot])
 }
 
+fun testRunnerPreLtoCUnitAndNoStamps(): void {
+  tmpBase = Environ.varOpt("TMPDIR").default("/tmp");
+  tmpRoot = `${tmpBase}/skc_declbuild_prelto_${Time.time_ns()}`;
+  objDir = Path.join(tmpRoot, "objs");
+  BuildManifest.ensureDir(tmpRoot);
+
+  aC = Path.join(tmpRoot, "a.c");
+  bC = Path.join(tmpRoot, "b.c");
+  FileSystem.writeTextFile(
+    aC,
+    `int helper_val(void) { return 40 + EXTRA_VAL; }\n`,
+  );
+  FileSystem.writeTextFile(
+    bC,
+    `extern int helper_val(void);
+int combined_val(void) { return helper_val() + 2; }
+`,
+  );
+
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  plan = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("rt", tmpRoot)],
+    Array[],
+    Array[
+      BuildPlan.CTranslationUnit(
+        "rt",
+        "rt_c",
+        tmpRoot,
+        aC,
+        "clang",
+        Array["-O2"],
+        Array[],
+        Array[tmpRoot],
+        Array[tmpRoot],
+        Map[],
+        Array[],
+        Array[],
+        Array["EXTRA_VAL=1"],
+        Array["EXTRA_VAL=0"],
+        Array[],
+        true,
+        Some("libtest_rt.bc"),
+      ),
+      BuildPlan.CTranslationUnit(
+        "rt",
+        "rt_c",
+        tmpRoot,
+        bC,
+        "clang",
+        Array["-O2"],
+        Array[],
+        Array[tmpRoot],
+        Array[tmpRoot],
+        Map[],
+        Array[],
+        Array[],
+        Array["EXTRA_VAL=1"],
+        Array["EXTRA_VAL=0"],
+        Array[],
+        true,
+        Some("libtest_rt.bc"),
+      ),
+    ],
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  opts = BuildRunner.BuildOptions(target, objDir){optLevel => 2, pic => false};
+  r1 = BuildRunner.runPlan(ctx, plan, opts);
+  // Two C files merged into ONE pre-LTO native object + libtest_rt.bc emitted.
+  T.expectEq(r1.objectFiles.size(), 1);
+  T.expectTrue(r1.objectFiles[0].endsWith("_lto.o"));
+  T.expectTrue(FileSystem.exists(r1.objectFiles[0]));
+  bcPath = Path.join(objDir, "libtest_rt.bc");
+  T.expectTrue(FileSystem.exists(bcPath));
+
+  // Verify ZERO .stamp files were written anywhere under tmpRoot.
+  stamps = FileSystem.readFilesRecursive(tmpRoot, fn -> fn.endsWith(".stamp"));
+  T.expectEq(stamps.size(), 0);
+
+  // Verify merged bitcode contains both helper_val and combined_val.
+  disRes = System.subprocess(
+    Array["llvm-link", "-S", bcPath, "-o", "-"],
+  ).fromSuccess();
+  T.expectTrue(disRes.success());
+  T.expectTrue(disRes.stdout.contains("helper_val"));
+  T.expectTrue(disRes.stdout.contains("combined_val"));
+
+  // Incremental no-op rebuild skips all C compiles and keeps exact objects & bitcode.
+  r2 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r2.recompiledCUnits, 0);
+  T.expectEq(r2.skippedCUnits, 2);
+  T.expectEq(r2.objectFiles, r1.objectFiles);
+
+  // Cross-process --one-shot reuse via declbuild-seals.json (fresh Context).
+  freshCtx = SKStore.Context::mcreate{};
+  rOneShot = BuildRunner.runPlan(freshCtx, plan, opts);
+  T.expectEq(rOneShot.objectFiles, r1.objectFiles);
+  T.expectEq(rOneShot.recompiledCUnits, 0);
+  T.expectEq(rOneShot.skippedCUnits, 2);
+
+  // Deleting libtest_rt.bc and _lto.o must regenerate both on rebuild.
+  _ = System.subprocess(Array["rm", "-f", "--", bcPath, r1.objectFiles[0]]);
+  T.expectFalse(FileSystem.exists(bcPath));
+  T.expectFalse(FileSystem.exists(r1.objectFiles[0]));
+  r3 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r3.objectFiles, r1.objectFiles);
+  T.expectTrue(FileSystem.exists(bcPath));
+  T.expectTrue(FileSystem.exists(r3.objectFiles[0]));
+
+  // Editing a.c invalidates only a.c and updates the merged bitcode/object.
+  oldObjHash = BuildManifest.hashFileOnDisk(r3.objectFiles[0]);
+  oldBcHash = BuildManifest.hashFileOnDisk(bcPath);
+  FileSystem.writeTextFile(
+    aC,
+    `int helper_val(void) { return 100 + EXTRA_VAL; }\n`,
+  );
+  r4 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r4.recompiledCUnits, 1);
+  T.expectEq(r4.skippedCUnits, 1);
+  T.expectTrue(BuildManifest.hashFileOnDisk(r4.objectFiles[0]) != oldObjHash);
+  T.expectTrue(BuildManifest.hashFileOnDisk(bcPath) != oldBcHash);
+
+  // Disabling pre-lto removes orphan emitted bitcode and falls back to 2 .o files.
+  noLtoPlan = BuildPlan.Plan(
+    plan.modules,
+    Array[],
+    plan.cUnits.map(u -> u with {preLto => false, emitBitcode => None()}),
+  );
+  r5 = BuildRunner.runPlan(ctx, noLtoPlan, opts);
+  T.expectEq(r5.objectFiles.size(), 2);
+  T.expectFalse(FileSystem.exists(bcPath));
+
+  // Still zero .stamp files anywhere under tmpRoot.
+  stampsEnd = FileSystem.readFilesRecursive(tmpRoot, fn ->
+    fn.endsWith(".stamp")
+  );
+  T.expectEq(stampsEnd.size(), 0);
+
+  _ = System.subprocess(Array["rm", "-rf", tmpRoot])
+}
+
 fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
   tests.set(
     "build",
@@ -1713,6 +1856,10 @@ fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
       T.Test{
         name => "runner_incremental_llvm_unit_with_inline_bc",
         func => () ~> testRunnerIncrementalLlvmUnitWithInlineBc(),
+      },
+      T.Test{
+        name => "runner_pre_lto_c_unit_and_no_stamps",
+        func => () ~> testRunnerPreLtoCUnitAndNoStamps(),
       },
     ],
   )

@@ -33,7 +33,7 @@ private fun dirName(sub: String): SKStore.DirName {
   SKStore.DirName::create(`/declbuild/${sub}/`)
 }
 
-private const kGraphRegisteredKey: String = "DECLBUILD_PLAN_GRAPH_REGISTERED_V4";
+private const kGraphRegisteredKey: String = "DECLBUILD_PLAN_GRAPH_REGISTERED_V6";
 
 // ---------------------------------------------------------------------------
 // SKStore File types
@@ -49,6 +49,7 @@ class BuildConfigFile(
   cc: String,
   ccVersion: String,
   toolchainHash: String,
+  optLevel: Int = 0,
 ) extends SKStore.File
 
 class FileStatFile(
@@ -76,7 +77,8 @@ class ExternSpecFile(
 class ExternJobFile(
   step: BuildPlan.ExternStep,
   inputHash: String,
-  stampPath: String,
+  sealPath: String,
+  sealKey: String,
   verbose: Bool,
   refreshRev: Int,
   alwaysRun: Bool,
@@ -108,7 +110,10 @@ class CCompileJobFile(
   baseDir: String,
   srcPath: String,
   inputHash: String,
+  sealPath: String,
+  sealKey: String,
   objPath: String,
+  staleSiblingPath: String,
   depPath: String,
   argv: Array<String>,
   headers: Array<String>,
@@ -129,6 +134,7 @@ class CompiledObjFile(
   warnings: Array<String>,
   compileCommand: BuildManifest.CompileCommand,
   refreshRev: Int,
+  skipped: Bool = false,
 ) extends SKStore.File
 
 base class ResourceKind uses Equality {
@@ -146,6 +152,8 @@ class ResourceJobFile(
   moduleName: String,
   kind: ResourceKind,
   inputHash: String,
+  sealPath: String,
+  sealKey: String,
   llPath: String,
   objPath: String,
   compiler: String,
@@ -162,6 +170,7 @@ class CompiledResourceFile(
   objPath: String,
   objHash: String,
   refreshRev: Int,
+  skipped: Bool = false,
 ) extends SKStore.File
 
 class LlvmUnitSpecFile(
@@ -176,6 +185,8 @@ class LlvmCompileJobFile(
   srcPath: String,
   inlineBcPaths: Array<String>,
   inputHash: String,
+  sealPath: String,
+  sealKey: String,
   objPath: String,
   tmpDir: String,
   compiler: String,
@@ -196,6 +207,7 @@ class CompiledLlvmObjFile(
   objPath: String,
   objHash: String,
   refreshRev: Int,
+  skipped: Bool = false,
 ) extends SKStore.File
 
 // ---------------------------------------------------------------------------
@@ -215,7 +227,8 @@ class BuildOptions(
   sysroot: ?String = None(),
   runtimeSearchDirs: Array<String> = Array[],
   runtimeSearchStrict: Bool = false,
-  skcVersion: String = #env ("SKARGO_PKG_VERSION"),
+  skcVersion: String = `${#env ("SKARGO_PKG_VERSION")}-${#env ("SKC_SRC_HASH")}`,
+  mcpu: ?String = None(),
 }
 
 class ModuleSkipInputs(
@@ -495,18 +508,14 @@ private fun ensureExternWaveHandles(
         }
       };
       inputHash = BuildManifest.hashTaggedList("extern", hashItems.toArray());
-      stampDir = Path.join(cfg.objDir, "extern");
-      stampBase = `${BuildResources.symbolName(
-        step.name,
-      )}_${BuildManifest.shortHash(`${step.moduleName}\0${step.name}`)}`;
-      stampPath = Path.normalize(Path.join(stampDir, `${stampBase}.stamp`));
 
       writer.set(
         key,
         ExternJobFile(
           step,
           inputHash,
-          stampPath,
+          sealManifestPath(cfg.objDir),
+          externSealKey(key.value),
           cfg.verbose,
           refreshRev,
           step.alwaysRun,
@@ -971,6 +980,19 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
         | None() -> hashItems.push(`hdr-missing:${normH}`)
         }
       };
+      usePreLto = shouldUsePreLto(
+        unit.preLto,
+        cfg.optLevel,
+        cfg.targetTriple,
+        unit.compiler,
+      );
+      if (usePreLto) hashItems.push(`pre-lto:${cfg.optLevel}`);
+      if (cfg.pic) {
+        for (d in unit.picDefines) hashItems.push(`pic-def:${d}`)
+      } else {
+        for (d in unit.nonPicDefines) hashItems.push(`non-pic-def:${d}`);
+        for (fl in unit.nonPicFlags) hashItems.push(`non-pic-flag:${fl}`)
+      };
       inputHash = BuildManifest.hashTaggedList("c-unit", hashItems.toArray());
 
       // Stable object path keyed by unit identity + shortHash(module\0unit\0source):
@@ -983,8 +1005,13 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
           `${unit.moduleName}\0${unit.unitName}\0${normSrc}`,
         )}`,
       );
+      objExt = if (usePreLto) ".bc" else ".o";
+      staleSiblingExt = if (usePreLto) ".o" else ".bc";
       objPath = Path.normalize(
-        Path.resolve(Path.join(cObjDir, `${objBase}.o`)),
+        Path.resolve(Path.join(cObjDir, `${objBase}${objExt}`)),
+      );
+      staleSiblingPath = Path.normalize(
+        Path.resolve(Path.join(cObjDir, `${objBase}${staleSiblingExt}`)),
       );
       depPath = Path.normalize(
         Path.resolve(Path.join(cObjDir, `${objBase}.d`)),
@@ -993,8 +1020,23 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
 
       argv = mutable Vector<String>[unit.compiler];
       argv.extend(unit.flags);
-      if (cfg.pic && !unit.flags.contains("-fPIC")) argv.push("-fPIC");
       for (def in unit.defines) argv.push(`-D${def}`);
+      if (cfg.pic) {
+        if (!unit.flags.contains("-fPIC")) argv.push("-fPIC");
+        for (def in unit.picDefines) argv.push(`-D${def}`)
+      } else {
+        argv.extend(unit.nonPicFlags);
+        for (def in unit.nonPicDefines) argv.push(`-D${def}`)
+      };
+      if (usePreLto) {
+        if (!cfg.targetTriple.isEmpty() && !hasTargetArg(argv)) {
+          argv.push(`--target=${cfg.targetTriple}`)
+        };
+        if (!hasOptArg(argv)) {
+          argv.push(`-O${cfg.optLevel}`)
+        };
+        argv.push("-emit-llvm")
+      };
       for (incDir in unit.includeDirs) {
         argv.push(`-I${Path.normalize(Path.resolve(incDir))}`)
       };
@@ -1014,7 +1056,10 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
           unit.baseDir,
           normSrc,
           inputHash,
+          sealManifestPath(cfg.objDir),
+          cSealKey(key.value),
           objPath,
+          staleSiblingPath,
           depPath,
           argv.toArray(),
           hdrFile.headers,
@@ -1090,6 +1135,8 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
           spec.moduleName,
           spec.kind,
           inputHash,
+          sealManifestPath(cfg.objDir),
+          resSealKey(key.value),
           llPath,
           objPath,
           cfg.cc,
@@ -1186,6 +1233,8 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
           normSrc,
           allInlinePaths.toArray(),
           inputHash,
+          sealManifestPath(cfg.objDir),
+          llvmSealKey(key.value),
           objPath,
           llvmTmpDir,
           cfg.cc,
@@ -1276,6 +1325,388 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
 }
 
 // ---------------------------------------------------------------------------
+// Single-file atomic seal manifest (`<objDir>/declbuild-seals.json`)
+// Replaces per-object `.stamp` files without introducing SKStore feedback
+// cycles, while retaining cross-process incremental reuse in `--one-shot` mode.
+// ---------------------------------------------------------------------------
+
+private fun sealManifestPath(objDir: String): String {
+  Path.normalize(Path.join(objDir, "declbuild-seals.json"))
+}
+
+private fun externSealKey(rawKey: String): String {
+  `extern:${rawKey}`
+}
+
+private fun cSealKey(rawKey: String): String {
+  `c:${rawKey}`
+}
+
+private fun resSealKey(rawKey: String): String {
+  `res:${rawKey}`
+}
+
+private fun llvmSealKey(rawKey: String): String {
+  `llvm:${rawKey}`
+}
+
+private fun makePreLtoSealKey(modName: String, unitName: String): String {
+  `prelto:${modName}:${unitName}:${BuildManifest.shortHash(
+    `${modName}\0${unitName}`,
+  )}`
+}
+
+private fun makeSealValue(inputHash: String, outputDigest: String): String {
+  `${inputHash}|${outputDigest}`
+}
+
+private fun sealInputHashPrefix(sealVal: String): String {
+  if (sealVal.contains("|")) sealVal.splitFirst("|").i0 else sealVal
+}
+
+private fun externOutputsDigest(step: BuildPlan.ExternStep): String {
+  paths = mutable Vector<String>[];
+  seen = mutable UnorderedSet<String>[];
+  for (op in step.outputs) {
+    np = Path.normalize(op);
+    if (seen.maybeInsert(np)) paths.push(np)
+  };
+  for (lp in step.linkLibs) {
+    np = Path.normalize(lp);
+    if (seen.maybeInsert(np)) paths.push(np)
+  };
+  paths.sort();
+  BuildManifest.hashTaggedList(
+    "ext-out",
+    paths.map(p -> `${p}:${BuildManifest.hashFileOnDisk(p)}`).toArray(),
+  )
+}
+
+private fun parseSealManifestFile(
+  path: String,
+): (mutable Map<String, String>, mutable Map<String, mutable UnorderedSet<String>>) {
+  seals = mutable Map<String, String>[];
+  emittedBcByTarget = mutable Map<String, mutable UnorderedSet<String>>[];
+  if (!FileSystem.exists(path) || FileSystem.isDirectory(path)) {
+    return (seals, emittedBcByTarget)
+  };
+  try {
+    JSON.decode(FileSystem.readTextFile(path)) match {
+    | JSON.Object(root) ->
+      validVersion = root.maybeGet("version") match {
+      | Some(JSON.IntNumber(1)) -> true
+      | _ -> false
+      };
+      if (validVersion) {
+        root.maybeGet("seals") match {
+        | Some(JSON.Object(sm)) ->
+          for (k => v in sm) {
+            v match {
+            | JSON.String(sv) -> seals.set(k, sv)
+            | _ -> void
+            }
+          }
+        | _ -> void
+        };
+        root.maybeGet("emitted_bc_by_target") match {
+        | Some(JSON.Object(bm)) ->
+          for (target => arrVal in bm) {
+            arrVal match {
+            | JSON.Array(arr) ->
+              set = emittedBcByTarget.getOrAdd(target, () ->
+                mutable UnorderedSet<String>[]
+              );
+              for (item in arr) {
+                item match {
+                | JSON.String(p) -> _ = set.maybeInsert(p)
+                | _ -> void
+                }
+              }
+            | _ -> void
+            }
+          }
+        | _ -> void
+        }
+      }
+    | _ -> void
+    }
+  } catch {
+  | _ -> void
+  };
+  (seals, emittedBcByTarget)
+}
+
+private mutable class SealStore(
+  path: String,
+  targetTriple: String,
+  seals: mutable Map<String, String>,
+  emittedBc: mutable UnorderedSet<String>,
+  addedSeals: mutable Map<String, String>,
+  removedSeals: mutable UnorderedSet<String>,
+  addedBc: mutable UnorderedSet<String>,
+  removedBc: mutable UnorderedSet<String>,
+  mutable dirty: Bool = false,
+) {
+  mutable fun setSeal(key: String, valStr: String): void {
+    if (this.seals.maybeGet(key) != Some(valStr)) {
+      this.seals.set(key, valStr);
+      this.addedSeals.set(key, valStr);
+      _ = this.removedSeals.maybeRemove(key);
+      this.!dirty = true
+    }
+  }
+
+  mutable fun clearSeal(key: String): void {
+    if (this.seals.maybeRemove(key)) {
+      _ = this.addedSeals.maybeRemove(key);
+      _ = this.removedSeals.maybeInsert(key);
+      this.!dirty = true
+    }
+  }
+
+  mutable fun addEmittedBc(bcPath: String): void {
+    if (this.emittedBc.maybeInsert(bcPath)) {
+      _ = this.addedBc.maybeInsert(bcPath);
+      _ = this.removedBc.maybeRemove(bcPath);
+      this.!dirty = true
+    }
+  }
+
+  mutable fun removeEmittedBc(bcPath: String): void {
+    if (this.emittedBc.maybeRemove(bcPath)) {
+      _ = this.addedBc.maybeRemove(bcPath);
+      _ = this.removedBc.maybeInsert(bcPath);
+      this.!dirty = true
+    }
+  }
+
+  // Read-modify-write merge so nested/concurrent runners sharing `objDir`
+  // preserve each other's unrelated seal entries and per-target bitcode sets.
+  // Formatted one `"key": "value"` per line so `readSealFromDisk` can match a
+  // single key in O(bytes) without re-decoding the entire JSON AST per job.
+  mutable fun save(): void {
+    if (!this.dirty && FileSystem.exists(this.path)) return void;
+    (diskSeals, diskBcByTarget) = parseSealManifestFile(this.path);
+    for (rk in this.removedSeals) _ = diskSeals.maybeRemove(rk);
+    for (ak => av in this.addedSeals) diskSeals.set(ak, av);
+    targetBc = diskBcByTarget.getOrAdd(this.targetTriple, () ->
+      mutable UnorderedSet<String>[]
+    );
+    for (rb in this.removedBc) _ = targetBc.maybeRemove(rb);
+    for (ab in this.addedBc) _ = targetBc.maybeInsert(ab);
+    if (targetBc.isEmpty()) {
+      _ = diskBcByTarget.maybeRemove(this.targetTriple)
+    };
+
+    sealsSorted = mutable Vector<(String, String)>[];
+    for (k => v in diskSeals) sealsSorted.push((k, v));
+    sealsSorted.sortBy(x ~> x.i0);
+
+    targetsSorted = mutable Vector<String>[];
+    for (t => _ in diskBcByTarget) targetsSorted.push(t);
+    targetsSorted.sort();
+
+    sb = mutable Vector<String>["{\n  \"version\": 1,\n  \"seals\": {\n"];
+    sealsSorted.eachWithIndex((idx, kv) -> {
+      comma = if (idx + 1 < sealsSorted.size()) "," else "";
+      sb.push(
+        `    ${JSON.String(kv.i0).encode()}: ${JSON.String(kv.i1).encode()}${comma}\n`,
+      )
+    });
+    sb.push("  },\n  \"emitted_bc_by_target\": {\n");
+    targetsSorted.eachWithIndex((tIdx, t) -> {
+      bcList = diskBcByTarget[t].toArray().sorted();
+      bcArr = JSON.Array(
+        Vector::createFromItems(bcList.map(p -> JSON.String(p))),
+      );
+      comma = if (tIdx + 1 < targetsSorted.size()) "," else "";
+      sb.push(`    ${JSON.String(t).encode()}: ${bcArr.encode()}${comma}\n`)
+    });
+    sb.push("  }\n}\n");
+    rendered = sb.join("");
+
+    if (
+      !FileSystem.exists(this.path) ||
+      FileSystem.isDirectory(this.path) ||
+      FileSystem.readTextFile(this.path) != rendered
+    ) {
+      BuildManifest.writeAtomic(this.path, rendered)
+    };
+
+    // Sync local view with merged disk state and clear deltas.
+    this.seals.clear();
+    for (k => v in diskSeals) this.seals.set(k, v);
+    this.emittedBc.clear();
+    diskBcByTarget.maybeGet(this.targetTriple).each(s ->
+      for (p in s) _ = this.emittedBc.maybeInsert(p)
+    );
+    this.addedSeals.clear();
+    this.removedSeals.clear();
+    this.addedBc.clear();
+    this.removedBc.clear();
+    this.!dirty = false
+  }
+}
+
+private fun loadSealStore(
+  objDir: String,
+  targetTriple: String,
+): mutable SealStore {
+  path = sealManifestPath(objDir);
+  (seals, emittedBcByTarget) = parseSealManifestFile(path);
+  emittedBc = mutable UnorderedSet<String>[];
+  emittedBcByTarget.maybeGet(targetTriple).each(s ->
+    for (p in s) _ = emittedBc.maybeInsert(p)
+  );
+  mutable SealStore(
+    path,
+    targetTriple,
+    seals,
+    emittedBc,
+    mutable Map[],
+    mutable UnorderedSet[],
+    mutable UnorderedSet[],
+    mutable UnorderedSet[],
+    false,
+  )
+}
+
+private fun readSealFromDiskInner(sealPath: String, sealKey: String): ?String {
+  text = FileSystem.readTextFile(sealPath);
+  if (!text.contains("\"version\": 1")) {
+    (seals, _) = parseSealManifestFile(sealPath);
+    return seals.maybeGet(sealKey)
+  };
+  prefix = `    ${JSON.String(sealKey).encode()}: `;
+  for (line in text.split("\n")) {
+    if (line.startsWith(prefix)) {
+      rawVal = line.stripPrefix(prefix).trim();
+      valJson = if (rawVal.endsWith(",")) {
+        rawVal.stripSuffix(",")
+      } else {
+        rawVal
+      };
+      return JSON.decode(valJson) match {
+      | JSON.String(sv) -> Some(sv)
+      | _ -> None()
+      }
+    }
+  };
+  None()
+}
+
+private fun readSealFromDisk(sealPath: String, sealKey: String): ?String {
+  if (!FileSystem.exists(sealPath) || FileSystem.isDirectory(sealPath)) {
+    return None()
+  };
+  try {
+    readSealFromDiskInner(sealPath, sealKey)
+  } catch {
+  | _ -> None()
+  }
+}
+
+private fun isClangCompiler(compiler: String): Bool {
+  base = Path.basename(compiler);
+  if (base.startsWith("clang")) return true;
+  detectCompilerVersion(compiler).lowercase().contains("clang")
+}
+
+private fun shouldUsePreLto(
+  preLto: Bool,
+  optLevel: Int,
+  targetTriple: String,
+  compiler: String,
+): Bool {
+  preLto &&
+    optLevel > 0 &&
+    !targetTriple.startsWith("wasm") &&
+    isClangCompiler(compiler)
+}
+
+private fun hasTargetArg(argv: readonly Vector<String>): Bool {
+  argv.any(fl ->
+    fl.startsWith("--target=") || fl == "--target" || fl == "-target"
+  )
+}
+
+private fun hasOptArg(argv: readonly Vector<String>): Bool {
+  argv.any(fl ->
+    fl == "-O" ||
+      fl == "-O0" ||
+      fl == "-O1" ||
+      fl == "-O2" ||
+      fl == "-O3" ||
+      fl == "-Os" ||
+      fl == "-Oz" ||
+      fl == "-Og" ||
+      fl == "-Ofast"
+  )
+}
+
+private fun extractPreLtoPlatformFlags(flags: Array<String>): Array<String> {
+  out = mutable Vector<String>[];
+  i = 0;
+  while (i < flags.size()) {
+    fl = flags[i];
+    if (
+      fl.startsWith("--sysroot=") ||
+      fl.startsWith("-mmacosx-version-min=") ||
+      fl.startsWith("-march=") ||
+      fl.startsWith("-mcpu=") ||
+      fl.startsWith("-mtune=") ||
+      fl == "-m32" ||
+      fl == "-m64" ||
+      fl.startsWith("-mabi=") ||
+      fl.startsWith("-mfloat-abi=") ||
+      fl.startsWith("-mfpu=")
+    ) {
+      out.push(fl)
+    } else if (
+      (fl == "-isysroot" || fl == "--sysroot" || fl == "-arch") &&
+      i + 1 < flags.size()
+    ) {
+      out.push(fl);
+      out.push(flags[i + 1]);
+      !i = i + 1
+    };
+    !i = i + 1
+  };
+  out.toArray()
+}
+
+private fun atomicCopyFile(srcPath: String, destPath: String): void {
+  BuildManifest.ensureDir(Path.dirname(destPath));
+  if (
+    FileSystem.exists(destPath) &&
+    !FileSystem.isDirectory(destPath) &&
+    BuildManifest.hashFileOnDisk(destPath) == BuildManifest.hashFileOnDisk(srcPath)
+  ) {
+    return void
+  };
+  tmpPath = `${destPath}.tmp.${Time.time_ns()}.${SKStore.genSym(0)}`;
+  pCp = System.subprocess(Array["cp", "-f", "--", srcPath, tmpPath]) match {
+  | Success(p) -> p
+  | Failure(err) ->
+    throw Error(`Failed to stage '${destPath}': ${err.getMessage()}`)
+  };
+  if (!pCp.success()) {
+    _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
+    throw Error(`Failed to stage '${destPath}':\n${pCp.stderr}`)
+  };
+  pMv = System.subprocess(Array["mv", "-f", "--", tmpPath, destPath]) match {
+  | Success(p) -> p
+  | Failure(err) ->
+    _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
+    throw Error(`Failed to atomically publish '${destPath}': ${err.getMessage()}`)
+  };
+  if (!pMv.success()) {
+    _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
+    throw Error(`Failed to atomically publish '${destPath}':\n${pMv.stderr}`)
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Worker functions (run inside SKStore.parallelMap threads)
 // ---------------------------------------------------------------------------
 
@@ -1291,8 +1722,8 @@ private fun executeExternJob(job: ExternJobFile): ExternOutputFile {
   canSkip =
     !job.alwaysRun &&
     allExternOutputsExist(step) &&
-    FileSystem.exists(job.stampPath) &&
-    FileSystem.readTextFile(job.stampPath) == job.inputHash;
+    readSealFromDisk(job.sealPath, job.sealKey) ==
+      Some(makeSealValue(job.inputHash, externOutputsDigest(step)));
   if (!canSkip) {
     if (job.verbose) {
       print_error(
@@ -1340,7 +1771,6 @@ private fun executeExternJob(job: ExternJobFile): ExternOutputFile {
         )
       }
     };
-    FileSystem.writeTextFile(job.stampPath, job.inputHash)
   };
 
   depPaths = step.depfile match {
@@ -1376,31 +1806,38 @@ private fun parseCDepfile(depPath: String, baseDir: String): Array<String> {
 }
 
 private fun executeCCompileJob(job: CCompileJobFile): CompiledObjFile {
-  stampPath = `${job.objPath}.stamp`;
-  if (
-    FileSystem.exists(job.objPath) &&
-    FileSystem.exists(stampPath) &&
-    FileSystem.readTextFile(stampPath) == job.inputHash
-  ) {
-    deps = parseCDepfile(job.depPath, job.baseDir);
+  if (FileSystem.exists(job.objPath) && FileSystem.exists(job.depPath)) {
     objHash = BuildManifest.hashFileOnDisk(job.objPath);
-    return CompiledObjFile(
-      job.moduleName,
-      job.srcPath,
-      job.inputHash,
-      job.objPath,
-      objHash,
-      deps,
-      job.headers,
-      job.warnings,
-      BuildManifest.CompileCommand(
-        job.baseDir,
+    if (
+      readSealFromDisk(job.sealPath, job.sealKey) ==
+      Some(makeSealValue(job.inputHash, objHash))
+    ) {
+      deps = parseCDepfile(job.depPath, job.baseDir);
+      return CompiledObjFile(
+        job.moduleName,
         job.srcPath,
+        job.inputHash,
         job.objPath,
-        job.argv,
-      ),
-      job.refreshRev,
-    )
+        objHash,
+        deps,
+        job.headers,
+        job.warnings,
+        BuildManifest.CompileCommand(
+          job.baseDir,
+          job.srcPath,
+          job.objPath,
+          job.argv,
+        ),
+        job.refreshRev,
+        true,
+      )
+    }
+  };
+  if (
+    job.staleSiblingPath != job.objPath &&
+    FileSystem.exists(job.staleSiblingPath)
+  ) {
+    _ = System.subprocess(Array["rm", "-f", "--", job.staleSiblingPath])
   };
   if (job.verbose) {
     print_error(`[declbuild] (${job.baseDir}) ${job.argv.join(" ")}`)
@@ -1426,7 +1863,6 @@ private fun executeCCompileJob(job: CCompileJobFile): CompiledObjFile {
       }):\n${stderrBuf.join("")}`,
     )
   };
-  FileSystem.writeTextFile(stampPath, job.inputHash);
   deps = parseCDepfile(job.depPath, job.baseDir);
   objHash = BuildManifest.hashFileOnDisk(job.objPath);
   CompiledObjFile(
@@ -1449,25 +1885,26 @@ private fun executeCCompileJob(job: CCompileJobFile): CompiledObjFile {
 }
 
 private fun executeResourceJob(job: ResourceJobFile): CompiledResourceFile {
-  stampPath = `${job.objPath}.stamp`;
   relOpt = job.kind match {
   | ResBinaryFile(_, rel, _) -> Some(rel)
   | ResWasmVersion _ -> None()
   };
-  if (
-    FileSystem.exists(job.objPath) &&
-    FileSystem.exists(stampPath) &&
-    FileSystem.readTextFile(stampPath) == job.inputHash
-  ) {
+  if (FileSystem.exists(job.objPath)) {
     objHash = BuildManifest.hashFileOnDisk(job.objPath);
-    return CompiledResourceFile(
-      job.moduleName,
-      relOpt,
-      job.inputHash,
-      job.objPath,
-      objHash,
-      job.refreshRev,
-    )
+    if (
+      readSealFromDisk(job.sealPath, job.sealKey) ==
+      Some(makeSealValue(job.inputHash, objHash))
+    ) {
+      return CompiledResourceFile(
+        job.moduleName,
+        relOpt,
+        job.inputHash,
+        job.objPath,
+        objHash,
+        job.refreshRev,
+        true,
+      )
+    }
   };
   irText = job.kind match {
   | ResBinaryFile(absPath, _, sym) ->
@@ -1506,7 +1943,6 @@ private fun executeResourceJob(job: ResourceJobFile): CompiledResourceFile {
       }`,
     )
   };
-  FileSystem.writeTextFile(stampPath, job.inputHash);
   objHash = BuildManifest.hashFileOnDisk(job.objPath);
   CompiledResourceFile(
     job.moduleName,
@@ -1715,28 +2151,29 @@ private fun llvmCpuArgs(targetTriple: String, cpuOpt: ?String): Array<String> {
 private fun executeLlvmCompileJob(
   job: LlvmCompileJobFile,
 ): CompiledLlvmObjFile {
-  stampPath = `${job.objPath}.stamp`;
-  if (
-    FileSystem.exists(job.objPath) &&
-    FileSystem.exists(stampPath) &&
-    FileSystem.readTextFile(stampPath) == job.inputHash
-  ) {
-    objHash = BuildManifest.hashFileOnDisk(job.objPath);
-    return CompiledLlvmObjFile(
-      job.moduleName,
-      job.srcPath,
-      job.inputHash,
-      job.objPath,
-      objHash,
-      job.refreshRev,
-    )
-  };
   if (!FileSystem.exists(job.srcPath)) {
     throw Error(
       `LLVM unit '${job.unitName}' (${
         job.moduleName
       }): source file not found: '${job.srcPath}'`,
     )
+  };
+  if (FileSystem.exists(job.objPath)) {
+    objHash = BuildManifest.hashFileOnDisk(job.objPath);
+    if (
+      readSealFromDisk(job.sealPath, job.sealKey) ==
+      Some(makeSealValue(job.inputHash, objHash))
+    ) {
+      return CompiledLlvmObjFile(
+        job.moduleName,
+        job.srcPath,
+        job.inputHash,
+        job.objPath,
+        objHash,
+        job.refreshRev,
+        true,
+      )
+    }
   };
   compileInput = if (job.inlineBcPaths.isEmpty()) {
     job.srcPath
@@ -1826,7 +2263,6 @@ private fun executeLlvmCompileJob(
   if (compileInput != job.srcPath && FileSystem.exists(compileInput)) {
     _ = System.subprocess(Array["rm", "-f", "--", compileInput])
   };
-  FileSystem.writeTextFile(stampPath, job.inputHash);
   objHash = BuildManifest.hashFileOnDisk(job.objPath);
   CompiledLlvmObjFile(
     job.moduleName,
@@ -2960,6 +3396,7 @@ fun runDeferredLlvmUnits(
           cc,
           ccVer,
           tcHash,
+          options.optLevel,
         ),
       ],
     )
@@ -3056,6 +3493,26 @@ fun runDeferredLlvmUnits(
     }
   };
 
+  sealStore = loadSealStore(absObjDir, options.targetTriple);
+  updateDeclBuild(context, dirName ~>
+    dirName.toString().startsWith("/declbuild/llvm/jobs/")
+  );
+  for (u in units) {
+    lKey = SKStore.SID(`llvm:${u.moduleName}:${u.unitName}:${u.source}`);
+    sKey = llvmSealKey(lKey.value);
+    h.llvmJobs.unsafeMaybeGet(context, lKey).each(job -> {
+      sealStore.seals.maybeGet(sKey).each(sv ->
+        if (
+          sealInputHashPrefix(sv) != job.inputHash ||
+          !FileSystem.exists(job.objPath)
+        ) {
+          sealStore.clearSeal(sKey)
+        }
+      )
+    })
+  };
+  sealStore.save();
+
   updateDeclBuild(context, dirName ~>
     dirName.toString().startsWith("/declbuild/llvm/")
   );
@@ -3064,7 +3521,14 @@ fun runDeferredLlvmUnits(
   for (u in units) {
     lKey = SKStore.SID(`llvm:${u.moduleName}:${u.unitName}:${u.source}`);
     h.llvmObjects.unsafeMaybeGet(context, lKey) match {
-    | Some(o) -> outObjs.push(o.objPath)
+    | Some(o) ->
+      if (FileSystem.exists(o.objPath)) {
+        sealStore.setSeal(
+          llvmSealKey(lKey.value),
+          makeSealValue(o.inputHash, o.objHash),
+        )
+      };
+      outObjs.push(o.objPath)
     | None() ->
       throw Error(
         `Deferred LLVM unit '${u.unitName}' (${
@@ -3073,6 +3537,7 @@ fun runDeferredLlvmUnits(
       )
     }
   };
+  sealStore.save();
   outObjs.toArray()
 }
 
@@ -3293,11 +3758,20 @@ fun runPlan(
   plan: BuildPlan.Plan,
   options: BuildOptions,
 ): BuildResult {
+  for (u in plan.cUnits) {
+    BuildPlan.validateEmitBitcode(
+      u.emitBitcode,
+      u.preLto,
+      `C unit '${u.unitName}' (${u.moduleName})`,
+    )
+  };
+  BuildPlan.validateUniqueEmitBitcodes(plan.cUnits);
   now = Time.time();
   h = ensureGraph(context);
 
   absObjDir = Path.normalize(Path.resolve(options.objDir));
   BuildManifest.ensureDir(Path.join(absObjDir, "extern"));
+  sealStore = loadSealStore(absObjDir, options.targetTriple);
   BuildManifest.ensureDir(Path.join(absObjDir, "c"));
   BuildManifest.ensureDir(Path.join(absObjDir, "resources"));
   BuildManifest.ensureDir(Path.join(absObjDir, "llvm"));
@@ -3341,6 +3815,7 @@ fun runPlan(
         resCompiler,
         ccVersion,
         toolchainHash,
+        options.optLevel,
       ),
     ],
   );
@@ -3402,6 +3877,32 @@ fun runPlan(
 
     waveStartTick = context.getTick();
     waveStartSec = Time.time();
+    // Unseal dirty or always-run extern jobs BEFORE executing so a failed run
+    // that mutates outputs cannot later match a stale seal.
+    updateDeclBuild(context, dirName ~> {
+      s = dirName.toString();
+      s.startsWith(wh.prefix) && !s.startsWith(wh.outputsPrefix)
+    });
+    for (step in wave) {
+      k = SKStore.SID(`ext:${step.moduleName}:${step.name}`);
+      sKey = externSealKey(k.value);
+      wh.jobs.unsafeMaybeGet(context, k).each(job -> {
+        if (job.alwaysRun) {
+          sealStore.clearSeal(sKey)
+        } else {
+          sealStore.seals.maybeGet(sKey).each(sv ->
+            if (
+              sealInputHashPrefix(sv) != job.inputHash ||
+              !allExternOutputsExist(job.step)
+            ) {
+              sealStore.clearSeal(sKey)
+            }
+          )
+        }
+      })
+    };
+    sealStore.save();
+
     updateDeclBuild(context, dirName ~>
       dirName.toString().startsWith(wh.prefix)
     );
@@ -3418,12 +3919,21 @@ fun runPlan(
     };
     !ranExt = ranExt + waveRan;
 
-    // Persist fresh extern depfiles (`.d`) and re-seal this wave's stamp BEFORE
+    // Persist fresh extern depfiles (`.d`) and update seal manifest BEFORE
     // syncing wave outputs into `h.files` for downstream waves (P3-1).
     extDepChangedKeys = mutable UnorderedSet<String>[];
     for (step in wave) {
       k = SKStore.SID(`ext:${step.moduleName}:${step.name}`);
+      sKey = externSealKey(k.value);
       wh.outputs.unsafeMaybeGet(context, k).each(o -> {
+        if (!step.alwaysRun && allExternOutputsExist(step)) {
+          sealStore.setSeal(
+            sKey,
+            makeSealValue(o.inputHash, externOutputsDigest(step)),
+          )
+        } else {
+          sealStore.clearSeal(sKey)
+        };
         prev = h.externDepfiles.unsafeMaybeGet(context, k);
         depChanged = prev match {
         | Some(p) -> p.paths != o.depfilePaths
@@ -3442,6 +3952,7 @@ fun runPlan(
         }
       })
     };
+    sealStore.save();
     if (!extDepChangedKeys.isEmpty()) {
       updateDeclBuild(context, dirName ~> {
         s = dirName.toString();
@@ -3449,10 +3960,11 @@ fun runPlan(
       });
       for (ekStr in extDepChangedKeys) {
         k = SKStore.SID(ekStr);
+        sKey = externSealKey(k.value);
         wh.jobs.unsafeMaybeGet(context, k).each(job -> {
-          // Only seal the stamp if no newly discovered external dep was edited
-          // during execution (outputs produced by earlier waves in the same
-          // second are safe, P2-13.5).
+          // Only seal if no newly discovered external dep was edited during
+          // execution (outputs produced by earlier waves in the same second
+          // are safe, P2-13.5).
           safeToSeal = h.externDepfiles
             .unsafeMaybeGet(context, k)
             .map(df ->
@@ -3466,10 +3978,16 @@ fun runPlan(
             )
             .default(true);
           if (!job.alwaysRun && safeToSeal && allExternOutputsExist(job.step)) {
-            FileSystem.writeTextFile(job.stampPath, job.inputHash)
+            sealStore.setSeal(
+              sKey,
+              makeSealValue(job.inputHash, externOutputsDigest(job.step)),
+            )
+          } else {
+            sealStore.clearSeal(sKey)
           }
         })
       };
+      sealStore.save();
       updateDeclBuild(context, dirName ~>
         dirName.toString().startsWith(wh.prefix)
       )
@@ -3573,31 +4091,74 @@ fun runPlan(
     if (!syncedAny) break void
   };
 
-  // Phase B.2: run parallelMap ONLY for dirty C units!
+  // Phase B.2: unseal dirty C jobs before running parallelMap so failed
+  // compiles never leave a stale seal matching a modified output.
   cCompileTick = context.getTick();
   cCompileStartSec = Time.time();
+  updateDeclBuild(context, dirName ~> {
+    s = dirName.toString();
+    s.startsWith("/declbuild/directIncludes/") ||
+      s.startsWith("/declbuild/c/headers/") ||
+      s.startsWith("/declbuild/c/jobs/")
+  });
+  for ((k, jobs) in h.cJobs.items(context)) {
+    sKey = cSealKey(k.value);
+    for (job in jobs) {
+      sealStore.seals.maybeGet(sKey).each(sv ->
+        if (
+          sealInputHashPrefix(sv) != job.inputHash ||
+          !FileSystem.exists(job.objPath) ||
+          !FileSystem.exists(job.depPath)
+        ) {
+          sealStore.clearSeal(sKey)
+        }
+      )
+    }
+  };
+  sealStore.save();
+
   updateDeclBuild(context, dirName ~> {
     s = dirName.toString();
     s.startsWith("/declbuild/directIncludes/") || s.startsWith("/declbuild/c/")
   });
   totalC = h.cObjects.size(context);
   recompiledC = h.cObjectsFeed.changesAfter(context, cCompileTick) match {
-  | SKStore.FeedReset _ -> totalC
+  | SKStore.FeedReset _ ->
+    cnt = 0;
+    for ((_, objs) in h.cObjects.items(context)) {
+      for (o in objs) if (!o.skipped) !cnt = cnt + 1
+    };
+    cnt
   | SKStore.FeedDelta(ks, _) ->
     ks
-      .filter(k -> h.cObjects.unsafeMaybeGet(context, k).isSome())
+      .filter(k ->
+        h.cObjects
+          .unsafeMaybeGet(context, k)
+          .map(o -> !o.skipped)
+          .default(false)
+      )
       .collect(Array)
       .size()
   };
   skippedC = max(0, totalC - recompiledC);
 
   // Persist fresh `-MMD -MF` depfiles into /declbuild/c/depfiles/ WITHOUT
-  // re-triggering c/objects (no double compile on cold builds!), rewriting
-  // `.stamp` selectively only for jobs whose depfile changed and whose newly
-  // discovered headers were not concurrently edited during clang execution.
+  // re-triggering c/objects (no double compile on cold builds!), updating the
+  // seal manifest selectively only for jobs whose newly discovered headers
+  // were not concurrently edited during clang execution.
   cDepChangedKeys = mutable UnorderedSet<String>[];
   for ((k, objs) in h.cObjects.items(context)) {
+    sKey = cSealKey(k.value);
     for (o in objs) {
+      jobDepExists = h.cJobs
+        .unsafeMaybeGet(context, k)
+        .map(j -> FileSystem.exists(j.depPath))
+        .default(false);
+      if (FileSystem.exists(o.objPath) && jobDepExists) {
+        sealStore.setSeal(sKey, makeSealValue(o.inputHash, o.objHash))
+      } else {
+        sealStore.clearSeal(sKey)
+      };
       prev = h.cDepfiles.unsafeMaybeGet(context, k);
       changed = prev match {
       | Some(p) -> p.paths != o.depfilePaths
@@ -3627,6 +4188,7 @@ fun runPlan(
       }
     }
   };
+  sealStore.save();
   if (!cDepChangedKeys.isEmpty()) {
     updateDeclBuild(context, dirName ~> {
       s = dirName.toString();
@@ -3636,6 +4198,7 @@ fun runPlan(
     });
     for (ckStr in cDepChangedKeys) {
       k = SKStore.SID(ckStr);
+      sKey = cSealKey(k.value);
       h.cJobs.unsafeMaybeGet(context, k).each(job -> {
         safeToSeal = h.cDepfiles
           .unsafeMaybeGet(context, k)
@@ -3647,17 +4210,288 @@ fun runPlan(
             )
           )
           .default(true);
-        if (safeToSeal && FileSystem.exists(job.objPath)) {
-          FileSystem.writeTextFile(`${job.objPath}.stamp`, job.inputHash)
+        if (
+          safeToSeal &&
+          FileSystem.exists(job.objPath) &&
+          FileSystem.exists(job.depPath)
+        ) {
+          sealStore.setSeal(
+            sKey,
+            makeSealValue(
+              job.inputHash,
+              BuildManifest.hashFileOnDisk(job.objPath),
+            ),
+          )
+        } else {
+          sealStore.clearSeal(sKey)
         }
       })
     };
+    sealStore.save();
     updateDeclBuild(context, dirName ~> {
       s = dirName.toString();
       s.startsWith("/declbuild/directIncludes/") ||
         s.startsWith("/declbuild/c/")
     })
   };
+
+  // -------------------------------------------------------------------------
+  // Phase B.4: Pre-LTO merge for C units with `pre-lto = true` (release native).
+  // Produces a single optimized native `.o` (plus optional `emit-bitcode` `.bc`)
+  // before Phase B.5 so `[[llvm]]` units with `inline-runtime-bc = true` see it.
+  // -------------------------------------------------------------------------
+  preLtoUnitKeys = mutable UnorderedSet<String>[];
+  preLtoMergedByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
+  preLtoGroups = mutable Map<
+    String,
+    (
+      String,
+      String,
+      String,
+      ?String,
+      Array<String>,
+      mutable Vector<CompiledObjFile>,
+    ),
+  >[];
+  for (u in plan.cUnits) {
+    if (
+      !shouldUsePreLto(
+        u.preLto,
+        options.optLevel,
+        options.targetTriple,
+        u.compiler,
+      )
+    ) {
+      continue
+    };
+    gKey = `${u.moduleName}\0${u.unitName}`;
+    cKey = SKStore.SID(
+      `${u.moduleName}:${u.unitName}:${Path.normalize(u.source)}`,
+    );
+    _ = preLtoUnitKeys.maybeInsert(cKey.value);
+    obj = h.cObjects.unsafeMaybeGet(context, cKey) match {
+    | Some(o) -> o
+    | None() ->
+      throw Error(
+        `Pre-LTO C unit '${u.unitName}' (${u.moduleName}) produced no bitcode object for '${u.source}'`,
+      )
+    };
+    effFlags = if (options.pic) u.flags else u.flags.concat(u.nonPicFlags);
+    platFlags = extractPreLtoPlatformFlags(effFlags);
+    grp = preLtoGroups.getOrAdd(gKey, () ->
+      (
+        u.moduleName,
+        u.unitName,
+        u.compiler,
+        u.emitBitcode,
+        platFlags,
+        mutable Vector[],
+      )
+    );
+    if (grp.i2 != u.compiler) {
+      throw Error(
+        `Pre-LTO group '${u.unitName}' (${u.moduleName}) has inconsistent compilers: '${grp.i2}' vs '${u.compiler}'`,
+      )
+    };
+    if (grp.i3 != u.emitBitcode) {
+      throw Error(
+        `Pre-LTO group '${u.unitName}' (${u.moduleName}) has inconsistent emit-bitcode settings`,
+      )
+    };
+    if (grp.i4 != platFlags) {
+      throw Error(
+        `Pre-LTO group '${u.unitName}' (${u.moduleName}) has inconsistent platform flags`,
+      )
+    };
+    grp.i5.push(obj)
+  };
+
+  activeEmittedBc = mutable UnorderedSet<String>[];
+  for (_ => grp in preLtoGroups) {
+    (modName, unitName, compiler, emitBcOpt, platFlags, bcObjs) = grp;
+    if (bcObjs.isEmpty()) continue;
+    sortedObjs = bcObjs.toArray().sortedBy(x ~> x.srcPath);
+    cObjDir = Path.join(absObjDir, "c");
+    BuildManifest.ensureDir(cObjDir);
+    ltoBase = `${BuildResources.symbolName(
+      `${modName}_${unitName}`,
+    )}_${BuildManifest.shortHash(`${modName}\0${unitName}`)}_lto`;
+    linkedBc = Path.normalize(Path.join(cObjDir, `${ltoBase}.linked.bc`));
+    optBc = Path.normalize(Path.join(cObjDir, `${ltoBase}.opt.bc`));
+    ltoObj = Path.normalize(Path.join(cObjDir, `${ltoBase}.o`));
+    optFlag = `-O${options.optLevel}`;
+    destBcOpt = emitBcOpt.map(bcName ->
+      Path.normalize(Path.join(absObjDir, bcName))
+    );
+    destBcOpt.each(p ->
+      if (!activeEmittedBc.maybeInsert(p)) {
+        throw Error(
+          `Duplicate pre-LTO emit-bitcode output path '${p}' for '${unitName}' (${modName})`,
+        )
+      }
+    );
+
+    llvmLink = resolveLlvmTool(compiler, "llvm-link");
+    optTool = resolveLlvmTool(compiler, "opt");
+
+    hasExplicitCpu = platFlags.any(fl ->
+      fl.startsWith("-march=") || fl.startsWith("-mcpu=")
+    );
+    ccArgs = mutable Vector<String>[compiler];
+    if (!options.targetTriple.isEmpty()) {
+      ccArgs.push(`--target=${options.targetTriple}`)
+    };
+    ccArgs.push("-Wno-override-module");
+    ccArgs.push(optFlag);
+    ccArgs.extend(platFlags);
+    if (!hasExplicitCpu) {
+      ccArgs.extend(llvmCpuArgs(options.targetTriple, options.mcpu))
+    };
+    if (options.debugInfo) ccArgs.push("-g");
+    ccArgs.push("-mllvm");
+    ccArgs.push("-trap-unreachable");
+    ccArgs.push("-mllvm");
+    ccArgs.push("-no-trap-after-noreturn");
+    if (options.pic) ccArgs.push("-fPIC");
+    ccArgs.push("-c");
+    ccArgs.push(optBc);
+    ccArgs.push("-o");
+    ccArgs.push(ltoObj);
+
+    preLtoSealKey = makePreLtoSealKey(modName, unitName);
+    ltoHashParts = mutable Vector<String>[
+      `llvm-link:${llvmLink}`,
+      `opt:${optTool}`,
+      `opt-flag:${optFlag}`,
+      `cc-argv:${ccArgs.join("\0")}`,
+      `emit-bc:${destBcOpt.default("")}`,
+    ];
+    for (o in sortedObjs) {
+      ltoHashParts.push(`bc:${o.srcPath}:${o.objHash}`)
+    };
+    ltoInputHash = BuildManifest.hashTaggedList(
+      "pre-lto-group",
+      ltoHashParts.toArray(),
+    );
+
+    destBcExists = destBcOpt match {
+    | Some(p) -> FileSystem.exists(p) && !FileSystem.isDirectory(p)
+    | None() -> true
+    };
+    curLtoOutDigest = () -> {
+      outParts = mutable Vector<String>[
+        `obj:${BuildManifest.hashFileOnDisk(ltoObj)}`,
+      ];
+      destBcOpt.each(p ->
+        outParts.push(`bc:${BuildManifest.hashFileOnDisk(p)}`)
+      );
+      BuildManifest.hashTaggedList("pre-lto-out", outParts.toArray())
+    };
+    canSkipPreLto =
+      FileSystem.exists(ltoObj) &&
+      destBcExists &&
+      sealStore.seals.maybeGet(preLtoSealKey) ==
+        Some(makeSealValue(ltoInputHash, curLtoOutDigest()));
+
+    if (!canSkipPreLto) {
+      sealStore.clearSeal(preLtoSealKey);
+      sealStore.save();
+
+      linkArgs = mutable Vector<String>[llvmLink, "-o", linkedBc];
+      for (o in sortedObjs) linkArgs.push(o.objPath);
+      pLink = System.subprocess(linkArgs.toArray()) match {
+      | Success(p) -> p
+      | Failure(err) ->
+        throw Error(
+          `Pre-LTO llvm-link failed for '${unitName}' (${modName}): ${err.getMessage()}`,
+        )
+      };
+      if (!pLink.success()) {
+        throw Error(
+          `Pre-LTO llvm-link failed for '${unitName}' (${modName}):\n${pLink.stderr}`,
+        )
+      };
+
+      pOpt = System.subprocess(Array[optTool, optFlag, linkedBc, "-o", optBc]) match {
+      | Success(p) -> p
+      | Failure(err) ->
+        throw Error(
+          `Pre-LTO opt failed for '${unitName}' (${modName}): ${err.getMessage()}`,
+        )
+      };
+      if (!pOpt.success()) {
+        throw Error(
+          `Pre-LTO opt failed for '${unitName}' (${modName}):\n${pOpt.stderr}`,
+        )
+      };
+
+      pCc = System.subprocess(ccArgs.toArray()) match {
+      | Success(p) -> p
+      | Failure(err) ->
+        throw Error(
+          `Pre-LTO clang -c failed for '${unitName}' (${modName}): ${err.getMessage()}`,
+        )
+      };
+      if (!pCc.success()) {
+        throw Error(
+          `Pre-LTO clang -c failed for '${unitName}' (${modName}):\n${pCc.stderr}`,
+        )
+      };
+
+      // Persist emittedBc tracking before publishing destBc so a subsequent
+      // group failure can never leave an untracked orphan bitcode file.
+      destBcOpt.each(destBc -> {
+        sealStore.addEmittedBc(destBc);
+        sealStore.save();
+        atomicCopyFile(optBc, destBc)
+      });
+
+      sealStore.setSeal(
+        preLtoSealKey,
+        makeSealValue(ltoInputHash, curLtoOutDigest()),
+      );
+      sealStore.save()
+    } else {
+      destBcOpt.each(destBc -> sealStore.addEmittedBc(destBc))
+    };
+
+    allHdrs = mutable Vector<String>[];
+    allWarns = mutable Vector<String>[];
+    for (o in sortedObjs) {
+      allHdrs.extend(o.headers);
+      allWarns.extend(o.warnings)
+    };
+    ltoHash = BuildManifest.hashFileOnDisk(ltoObj);
+    mergedObj = CompiledObjFile(
+      modName,
+      `${unitName}_lto`,
+      ltoHash,
+      ltoObj,
+      ltoHash,
+      Array[],
+      allHdrs.toArray(),
+      allWarns.toArray(),
+      sortedObjs[0].compileCommand,
+      0,
+    );
+    preLtoMergedByMod.getOrAdd(modName, () -> mutable Vector[]).push(mergedObj)
+  };
+
+  // Remove any previously emitted bitcode files for this target that are no
+  // longer active (e.g. pre-lto disabled, optLevel == 0, wasm, renamed/removed).
+  staleBcs = mutable Vector<String>[];
+  for (oldBc in sealStore.emittedBc) {
+    if (!activeEmittedBc.contains(oldBc)) {
+      if (FileSystem.exists(oldBc) && !FileSystem.isDirectory(oldBc)) {
+        _ = System.subprocess(Array["rm", "-f", "--", oldBc])
+      };
+      if (!FileSystem.exists(oldBc)) {
+        staleBcs.push(oldBc)
+      }
+    }
+  };
+  for (sb in staleBcs) sealStore.removeEmittedBc(sb);
+  sealStore.save();
 
   // -------------------------------------------------------------------------
   // Phase B.5: External LLVM IR units (`[[llvm]]`) without Skip helper inlining
@@ -3708,17 +4542,54 @@ fun runPlan(
 
   llvmCompileTick = context.getTick();
   updateDeclBuild(context, dirName ~>
+    dirName.toString().startsWith("/declbuild/llvm/jobs/")
+  );
+  for ((k, jobs) in h.llvmJobs.items(context)) {
+    sKey = llvmSealKey(k.value);
+    for (job in jobs) {
+      sealStore.seals.maybeGet(sKey).each(sv ->
+        if (
+          sealInputHashPrefix(sv) != job.inputHash ||
+          !FileSystem.exists(job.objPath)
+        ) {
+          sealStore.clearSeal(sKey)
+        }
+      )
+    }
+  };
+  sealStore.save();
+
+  updateDeclBuild(context, dirName ~>
     dirName.toString().startsWith("/declbuild/llvm/")
   );
+  for ((k, objs) in h.llvmObjects.items(context)) {
+    sKey = llvmSealKey(k.value);
+    for (o in objs) {
+      if (FileSystem.exists(o.objPath)) {
+        sealStore.setSeal(sKey, makeSealValue(o.inputHash, o.objHash))
+      }
+    }
+  };
+  sealStore.save();
   totalLlvm = h.llvmObjects.size(context);
   recompiledLlvm = h.llvmObjectsFeed.changesAfter(
     context,
     llvmCompileTick,
   ) match {
-  | SKStore.FeedReset _ -> totalLlvm
+  | SKStore.FeedReset _ ->
+    cnt = 0;
+    for ((_, objs) in h.llvmObjects.items(context)) {
+      for (o in objs) if (!o.skipped) !cnt = cnt + 1
+    };
+    cnt
   | SKStore.FeedDelta(ks, _) ->
     ks
-      .filter(k -> h.llvmObjects.unsafeMaybeGet(context, k).isSome())
+      .filter(k ->
+        h.llvmObjects
+          .unsafeMaybeGet(context, k)
+          .map(o -> !o.skipped)
+          .default(false)
+      )
       .collect(Array)
       .size()
   };
@@ -3735,10 +4606,14 @@ fun runPlan(
   // Phase C: Binary resources + content-hashed wasm version symbols
   // -------------------------------------------------------------------------
   cObjsByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
-  for ((_, objs) in h.cObjects.items(context)) {
+  for ((k, objs) in h.cObjects.items(context)) {
+    if (preLtoUnitKeys.contains(k.value)) continue;
     for (o in objs) {
       cObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
     }
+  };
+  for (modName => merged in preLtoMergedByMod) {
+    cObjsByMod.getOrAdd(modName, () -> mutable Vector[]).extend(merged)
   };
   extOutsByMod = mutable Map<String, mutable Vector<ExternOutputFile>>[];
   for ((_, outs) in h.externOutputs.items(context)) {
@@ -3865,14 +4740,51 @@ fun runPlan(
 
   resCompileTick = context.getTick();
   updateDeclBuild(context, dirName ~>
+    dirName.toString().startsWith("/declbuild/res/jobs/")
+  );
+  for ((k, jobs) in h.resJobs.items(context)) {
+    sKey = resSealKey(k.value);
+    for (job in jobs) {
+      sealStore.seals.maybeGet(sKey).each(sv ->
+        if (
+          sealInputHashPrefix(sv) != job.inputHash ||
+          !FileSystem.exists(job.objPath)
+        ) {
+          sealStore.clearSeal(sKey)
+        }
+      )
+    }
+  };
+  sealStore.save();
+
+  updateDeclBuild(context, dirName ~>
     dirName.toString().startsWith("/declbuild/")
   );
+  for ((k, objs) in h.resObjects.items(context)) {
+    sKey = resSealKey(k.value);
+    for (o in objs) {
+      if (FileSystem.exists(o.objPath)) {
+        sealStore.setSeal(sKey, makeSealValue(o.inputHash, o.objHash))
+      }
+    }
+  };
+  sealStore.save();
   totalRes = h.resObjects.size(context);
   recompiledRes = h.resObjectsFeed.changesAfter(context, resCompileTick) match {
-  | SKStore.FeedReset _ -> totalRes
+  | SKStore.FeedReset _ ->
+    cnt = 0;
+    for ((_, objs) in h.resObjects.items(context)) {
+      for (o in objs) if (!o.skipped) !cnt = cnt + 1
+    };
+    cnt
   | SKStore.FeedDelta(ks, _) ->
     ks
-      .filter(k -> h.resObjects.unsafeMaybeGet(context, k).isSome())
+      .filter(k ->
+        h.resObjects
+          .unsafeMaybeGet(context, k)
+          .map(o -> !o.skipped)
+          .default(false)
+      )
       .collect(Array)
       .size()
   };

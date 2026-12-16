@@ -200,11 +200,24 @@ fun writeFiles(
       },
       make_input_source_path,
     );
-    updatePackageEnv(
-      context,
-      lib_name_opt,
-      Environ.vars().collect(Array).concat(Array[("SKC_VERSION", kSkcVersion)]),
-    );
+    envEntries = mutable Vector<(String, String)>[];
+    hasSrcHash = false;
+    hasGitHash = false;
+    for ((k, v) in Environ.vars()) {
+      if (k == "SKC_SRC_HASH") {
+        if (v.isEmpty()) continue;
+        !hasSrcHash = true
+      };
+      if (k == "GIT_COMMIT_HASH") {
+        if (v.isEmpty()) continue;
+        !hasGitHash = true
+      };
+      envEntries.push((k, v))
+    };
+    if (!hasSrcHash) envEntries.push(("SKC_SRC_HASH", "unknown"));
+    if (!hasGitHash) envEntries.push(("GIT_COMMIT_HASH", "unknown"));
+    envEntries.push(("SKC_VERSION", kSkcVersion));
+    updatePackageEnv(context, lib_name_opt, envEntries.toArray());
   };
 
   // For each (transitive) dependency, invalidate files that were
