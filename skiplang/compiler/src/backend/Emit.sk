@@ -5577,6 +5577,54 @@ private const kKeyInvariantSelectors: Array<String> = Array[
   ">=",
 ];
 
+// Structural layout hash: changes whenever field offsets, scalar types,
+// nominal field types, reference mask, nominal identity, inheritance
+// hierarchy, or @tagged_int encoding change.
+// For closures (`callSym != "null"`), exclude the closure's own generated
+// class name (`...::ClosureN`) so renumbering closures when adding/removing
+// an unrelated lambda preserves layoutHash. Also normalize closure names
+// inside generic specializations (e.g. `Array<Foo::Closure1>`).
+fun computeLayoutHash(l: L.ClassLayout, isClosure: Bool): Int {
+  cls = l.cls.value;
+  isArray = l.kind == L.LArray();
+  layoutAncestors = if (isClosure) {
+    l.ancestors.filter(a -> a != cls && a != l.typeIdentity)
+  } else {
+    l.ancestors
+  };
+  layoutParts = mutable Vector<String>[
+    l.kind.toString(),
+    l.byteSize.toString(),
+    l.ptrSize.toString(),
+    if (isClosure) "<closure>" else normalizeClosureTypeName(l.typeIdentity),
+    l.refMask.map(m -> m.toString()).join(","),
+    layoutAncestors.map(normalizeClosureTypeName).join(","),
+  ];
+  for (s in l.slots) {
+    slotTy = normalizeClosureTypeName(s.ty.cls.value);
+    layoutParts.push(`${s.path}@${s.offset}:${s.scalar}:${slotTy}`)
+  };
+  if (isArray && l.slots.isEmpty()) {
+    layoutParts.push(`elem:${normalizeClosureTypeName(l.cls.value)}`)
+  };
+  l.taggedInt.each(ti ->
+    layoutParts.push(
+      `tagged:${ti.shift}:${ti.subtag}:${ti.tagBits}:${ti.tagMask}:${
+        ti.fieldPath
+      }`,
+    )
+  );
+  for (sub in l.taggedSubclasses) {
+    ti = sub.info;
+    layoutParts.push(
+      `taggedSub:${normalizeClosureTypeName(sub.cls.value)}:${ti.shift}:${
+        ti.subtag
+      }:${ti.tagBits}:${ti.tagMask}:${ti.fieldPath}`,
+    )
+  };
+  T.fnv(layoutParts.collect(Array).join("|"))
+}
+
 // Operation: the runtime data of one concrete class: GC type, ancestors
 // and vtable (header + direct method slots).
 fun computeClassChunk(
@@ -5849,34 +5897,7 @@ fun computeClassChunk(
   if (isStorageInvariant) !flags = flags.or(64);
   if (isReplaceable) !flags = flags.or(128);
 
-  // Structural layout hash: changes whenever field offsets, scalar types,
-  // nominal field types, reference mask, nominal identity, or inheritance
-  // hierarchy change.
-  // For closures (`callSym != "null"`), exclude the closure's own generated
-  // class name (`...::ClosureN`) so renumbering closures when adding/removing
-  // an unrelated lambda preserves layoutHash. Also normalize closure names
-  // inside generic specializations (e.g. `Array<Foo::Closure1>`).
-  layoutAncestors = if (isClosure) {
-    l.ancestors.filter(a -> a != cls && a != l.typeIdentity)
-  } else {
-    l.ancestors
-  };
-  layoutParts = mutable Vector<String>[
-    l.kind.toString(),
-    l.byteSize.toString(),
-    l.ptrSize.toString(),
-    if (isClosure) "<closure>" else normalizeClosureTypeName(l.typeIdentity),
-    l.refMask.map(m -> m.toString()).join(","),
-    layoutAncestors.map(normalizeClosureTypeName).join(","),
-  ];
-  for (s in l.slots) {
-    slotTy = normalizeClosureTypeName(s.ty.cls.value);
-    layoutParts.push(`${s.path}@${s.offset}:${s.scalar}:${slotTy}`)
-  };
-  if (isArray && l.slots.isEmpty()) {
-    layoutParts.push(`elem:${normalizeClosureTypeName(l.cls.value)}`)
-  };
-  layoutHash = T.fnv(layoutParts.collect(Array).join("|"));
+  layoutHash = computeLayoutHash(l, isClosure);
   catalogEntry = T.TypeCatalogEntry(
     vtableSym,
     singletonSym,
