@@ -1,7 +1,7 @@
 ---
 name: dependabot-watch
 description: >-
-  Run the recurring Dependabot watch on SkipLabs/skip: triage open security
+  Run the recurring Dependabot watch on mistralai/skip: triage open security
   bump PRs from app/dependabot, do a full-range breaking-change review, post a
   signed review comment on each new PR, and set auto-merge (rebase only) when
   the bump is trivial and green. Load when the user asks to run the Dependabot
@@ -11,10 +11,9 @@ description: >-
 
 # dependabot-watch
 
-Recurring watch over Dependabot PRs on **SkipLabs/skip**. Dependabot here is
-scoped to **security updates only**: `.github/dependabot.yml` on `main` is
-`version: 2` + `updates: []` (version-update flood intentionally off); security
-PRs come from the repo settings toggle (`dependabot_security_updates: enabled`).
+Recurring watch over Dependabot PRs on **mistralai/skip**. Dependabot here is
+scoped to **security updates only** (governed by Mistral org-level SecOps
+defaults; `.github/dependabot.yml` has been removed).
 
 ## How it runs
 
@@ -27,7 +26,7 @@ fires the watch. After each run, report briefly what was found and done.
 The Dependabot watch is integrated into **`bin/merge-bot.sh dependabot`** (and
 runs automatically inside `bin/merge-bot.sh run` every
 `MERGE_BOT_DEPENDABOT_INTERVAL` seconds, default 1800s, across both
-`SkipLabs/skip` and `SkipLabs/skjs`). `bin/dependabot-watch.sh` remains as a
+`mistralai/skip` and `mistralai/skjs`). `bin/dependabot-watch.sh` remains as a
 thin compatibility wrapper delegating to `bin/merge-bot.sh dependabot`:
 
 ```bash
@@ -61,7 +60,7 @@ List them with `scripts/scan.py --new-only` (open PRs authored by
 `AI-generated review by Mistral Vibe`). For each:
 
 1. **Triage** (read-only helper:
-   `python3 ~/.vibe/skills/dependabot-review/scripts/triage.py SkipLabs/skip [PRs...] --json`):
+   `python3 ~/.vibe/skills/dependabot-review/scripts/triage.py mistralai/skip [PRs...] --json`):
    deps + from->to + semver class, changed files, lockfile delta
    (added/removed/changed packages, new install scripts, unexpected changes),
    which Dependabot alert/GHSA it closes, CI check results.
@@ -125,7 +124,7 @@ scripts/check_lockfile.py --fix --expect-name skip package-lock.json
 ## Tooling gotchas
 
 - SSH push hangs: push/fetch via
-  `https://x-access-token:$(gh auth token)@github.com/SkipLabs/skip.git`
+  `https://x-access-token:$(gh auth token)@github.com/mistralai/skip.git`
   (PR heads: `+refs/pull/N/head:refs/remotes/pr/N`).
 - Shell backticks mangle `gh ... --body "..."`: post comments/PR bodies via
   `python3 json.dumps` + `gh api --input -`.

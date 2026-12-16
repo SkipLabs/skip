@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan open Dependabot PRs on SkipLabs/skip and classify them for the watch.
+"""Scan open Dependabot PRs on mistralai/skip and classify them for the watch.
 
 Queues:
   NEW   = open, authored by app/dependabot, no review comment yet
@@ -14,7 +14,7 @@ import json
 import subprocess
 import sys
 
-REPO = "SkipLabs/skip"
+REPO = "mistralai/skip"
 MARKER = "AI-generated review by Mistral Vibe"
 
 
