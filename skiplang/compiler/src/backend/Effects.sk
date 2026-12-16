@@ -186,7 +186,7 @@ fun summarize(f: IR.Function): Summary {
 
 // Operation: the summary of one function, keyed by FunId.
 fun computeSummary(
-  _context: mutable SKStore.Context,
+  _r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<SKStore.SID, SummaryFile>,
   _key: ReactiveModel.InstanceKey,
   values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
@@ -357,14 +357,11 @@ fun bodyThrows(
 }
 
 fun effectOf(
-  context: mutable SKStore.Context,
+  r: mutable SKStore.ReadContext,
   effects: SKStore.EHandle<SKStore.SID, EffectFile>,
   key: String,
 ): Effect {
-  effects
-    .maybeGet(context, SKStore.SID(key))
-    .map(f -> f.value)
-    .default(kDefault)
+  r.maybeGet(effects, SKStore.SID(key)).map(f -> f.value).default(kDefault)
 }
 
 /*****************************************************************************/
@@ -475,7 +472,7 @@ fun apply(
 
 // Operation: one body, with the effects of its callees applied.
 fun computeApplied(
-  context: mutable SKStore.Context,
+  r: mutable SKStore.ReadContext,
   writer: mutable SKStore.TWriter<ReactiveModel.InstanceKey, IR.FunctionFile>,
   key: ReactiveModel.InstanceKey,
   values: mutable SKStore.NonEmptyIterator<IR.FunctionFile>,
@@ -484,7 +481,7 @@ fun computeApplied(
   f = values.first.value;
   writer.set(
     key,
-    IR.FunctionFile(apply(f, t -> effectOf(context, effects, targetKey(t)))),
+    IR.FunctionFile(apply(f, t -> effectOf(r, effects, targetKey(t)))),
   )
 }
 
@@ -501,7 +498,7 @@ fun graph(
   SKStore.EHandle<SKStore.SID, EffectFile>,
   SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
 ) {
-  summaries = functions.map(
+  summaries = functions.mapPure(
     SKStore.SID::keyType,
     SummaryFile::type,
     context,
@@ -510,21 +507,21 @@ fun graph(
   );
   // Constant presence directories cut body-summary dependencies: callers only
   // depend on whether a callee exists, not on its summary contents.
-  funExists = summaries.map(
+  funExists = summaries.mapPure(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("effects", "funExists"),
-    (_context, writer, key, _values) ~> writer.set(key, SKStore.IntFile(0)),
+    (_r, writer, key, _values) ~> writer.set(key, SKStore.IntFile(0)),
   );
-  selExists = selectorTargets.map(
+  selExists = selectorTargets.mapPure(
     SKStore.SID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("effects", "selExists"),
-    (_context, writer, key, _values) ~> writer.set(key, SKStore.IntFile(1)),
+    (_r, writer, key, _values) ~> writer.set(key, SKStore.IntFile(1)),
   );
-  domain = SKStore.EHandle::multiMap(
+  domain = SKStore.EHandle::multiMapPure(
     EffectKey::castKey,
     SKStore.IntFile::type,
     context,
@@ -532,7 +529,7 @@ fun graph(
       (
         funExists,
         (
-          (_context, writer, key, _values) ~> {
+          (_r, writer, key, _values) ~> {
             writer.set(EKFunReturns(key.value), SKStore.IntFile(0));
             writer.set(EKFunThrows(key.value), SKStore.IntFile(0))
           },
@@ -542,7 +539,7 @@ fun graph(
       (
         selExists,
         (
-          (_context, writer, key, _values) ~> {
+          (_r, writer, key, _values) ~> {
             writer.set(EKSelReturns(key.value), SKStore.IntFile(1));
             writer.set(EKSelThrows(key.value), SKStore.IntFile(1))
           },
@@ -600,7 +597,7 @@ fun graph(
     },
     true,
   );
-  effects = SKStore.EHandle::multiMap(
+  effects = SKStore.EHandle::multiMapPure(
     SKStore.SID::keyType,
     EffectFile::type,
     context,
@@ -608,10 +605,10 @@ fun graph(
       (
         funExists,
         (
-          (ctx, writer, key, _values) ~> {
-            r = effectsBool.maybeGet(ctx, EKFunReturns(key.value)).isSome();
-            t = effectsBool.maybeGet(ctx, EKFunThrows(key.value)).isSome();
-            if (!r || !t) writer.set(key, EffectFile(Effect(r, t)))
+          (r, writer, key, _values) ~> {
+            ret = r.maybeGet(effectsBool, EKFunReturns(key.value)).isSome();
+            thr = r.maybeGet(effectsBool, EKFunThrows(key.value)).isSome();
+            if (!ret || !thr) writer.set(key, EffectFile(Effect(ret, thr)))
           },
           None(),
         ),
@@ -619,13 +616,13 @@ fun graph(
       (
         selExists,
         (
-          (ctx, writer, key, _values) ~> {
-            r = effectsBool.maybeGet(ctx, EKSelReturns(key.value)).isSome();
-            t = effectsBool.maybeGet(ctx, EKSelThrows(key.value)).isSome();
-            if (!r || !t) {
+          (r, writer, key, _values) ~> {
+            ret = r.maybeGet(effectsBool, EKSelReturns(key.value)).isSome();
+            thr = r.maybeGet(effectsBool, EKSelThrows(key.value)).isSome();
+            if (!ret || !thr) {
               writer.set(
                 SKStore.SID(virtualKey(key.value)),
-                EffectFile(Effect(r, t)),
+                EffectFile(Effect(ret, thr)),
               )
             }
           },
@@ -635,14 +632,12 @@ fun graph(
     ],
     ReactiveModel.dirName("effects", "byFunction"),
   );
-  applied = functions.map(
+  applied = functions.mapPure(
     ReactiveModel.InstanceKey::keyType,
     IR.FunctionFile::type,
     context,
     ReactiveModel.dirName("effects", "functions"),
-    (context, writer, key, values) ~>
-      computeApplied(context, writer, key, values, effects)
-    ,
+    (r, writer, key, values) ~> computeApplied(r, writer, key, values, effects),
   );
   (effects, applied)
 }
