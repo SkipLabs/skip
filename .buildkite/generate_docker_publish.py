@@ -7,7 +7,7 @@ Docker image input changed since the previous commit, or when forced via
 `SKIP_DOCKER_PUBLISH_FORCE=1` or a manual Buildkite rebuild.
 
 Usage:
-  .buildkite/generate_docker_publish.py [--base <ref>] [--force]
+  .buildkite/generate_docker_publish.py [--base <ref>] [--force] [--retag-latest <tag-or-digest>]
 """
 
 from __future__ import annotations
@@ -391,11 +391,70 @@ def dump_yaml(doc: dict[str, Any]) -> str:
     )
 
 
+_RETAG_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_RETAG_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+
+
+def _validate_retag_source(source: str) -> str:
+    src = source.strip()
+    if _RETAG_DIGEST_RE.fullmatch(src):
+        return src
+    if src != "latest" and _RETAG_TAG_RE.fullmatch(src):
+        return src
+    raise ValueError(
+        f"RETAG_LATEST_SOURCE must be a non-'latest' tag or sha256 digest (got {source!r})"
+    )
+
+
+def build_retag_latest_step(image: str, source: str) -> dict[str, Any]:
+    validated = _validate_retag_source(source)
+    cmd_lines = [
+        "set -euo pipefail",
+        "DOCKER_CONFIG=$(mktemp -d)",
+        "export DOCKER_CONFIG",
+        "trap 'rm -rf \"$DOCKER_CONFIG\"' EXIT",
+        *warden_checkout_lines(),
+        f"bin/ci_acr_login.sh --registry {shlex.quote(ACR_REGISTRY)}",
+        (
+            "bin/ci_docker_publish.sh retag-latest "
+            f"--expected-platforms {len(ARCH_MATRIX)} "
+            f"{shlex.quote(CI_IMAGE_REPO)} "
+            f"{shlex.quote(validated)}"
+        ),
+    ]
+    return {
+        "label": f":rewind: Retag ci-image :latest -> {validated}",
+        "key": "retag-latest",
+        "timeout_in_minutes": 10,
+        "env": {
+            "BUILDKITE_SKIP_CHECKOUT": "true",
+            **_azure_env(),
+        },
+        "agents": {
+            "queue": QUEUE,
+            "resource_class": "x86-2x4gi",
+        },
+        "image": image,
+        "secrets": {WARDEN_SECRET: WARDEN_SECRET},
+        "retry": RETRY,
+        "command": "\n".join(cmd_lines) + "\n",
+    }
+
+
 def generate_pipeline(
     repo_root: Path = REPO_ROOT,
     base: str | None = None,
     force: bool = False,
+    retag_latest: str | None = None,
 ) -> dict[str, Any]:
+    retag_src = (
+        retag_latest
+        if retag_latest is not None
+        else os.environ.get("RETAG_LATEST_SOURCE", "").strip()
+    )
+    if retag_src:
+        image = load_ci_image(repo_root)
+        return {"steps": [build_retag_latest_step(image, retag_src)]}
     if not should_publish(repo_root, base=base, force=force):
         return {"steps": []}
     image = load_ci_image(repo_root)
@@ -416,9 +475,19 @@ def main() -> int:
         action="store_true",
         help="Emit build and merge steps even if no Docker inputs changed",
     )
+    parser.add_argument(
+        "--retag-latest",
+        default=None,
+        help="Retag :latest to an existing tag or sha256 digest without rebuilding",
+    )
     args = parser.parse_args()
 
-    doc = generate_pipeline(REPO_ROOT, base=args.base, force=args.force)
+    doc = generate_pipeline(
+        REPO_ROOT,
+        base=args.base,
+        force=args.force,
+        retag_latest=args.retag_latest,
+    )
     sys.stdout.write(dump_yaml(doc))
     return 0
 

@@ -7,6 +7,7 @@
 # Usage:
 #   bin/ci_docker_publish.sh build-arch [--target <target> --image <repo>] <arch> <platform> <meta_out_json>
 #   bin/ci_docker_publish.sh merge [--expected-platforms N] [--version-tag TAG] <meta_dir>
+#   bin/ci_docker_publish.sh retag-latest [--expected-platforms N] <image_repo> <source_tag_or_digest>
 
 set -euo pipefail
 
@@ -336,11 +337,72 @@ cmd_merge() {
   fi
 }
 
+cmd_retag_latest() {
+  local expected_platforms=2
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --expected-platforms)
+        [ "$#" -ge 2 ] || { echo "usage: $0 retag-latest [--expected-platforms N] <image_repo> <source_tag_or_digest>" >&2; exit 2; }
+        expected_platforms="$2"
+        shift 2
+        ;;
+      -*)
+        echo "usage: $0 retag-latest [--expected-platforms N] <image_repo> <source_tag_or_digest>" >&2
+        exit 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  if [ "$#" -ne 2 ]; then
+    echo "usage: $0 retag-latest [--expected-platforms N] <image_repo> <source_tag_or_digest>" >&2
+    exit 2
+  fi
+  local image="$1" source="$2" src_ref=""
+  if [[ "$source" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    src_ref="${image}@${source}"
+  elif [[ "$source" != "latest" && "$source" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+    src_ref="${image}:${source}"
+  else
+    echo "ERROR: invalid source tag or sha256 digest (and cannot be 'latest'): '$source'" >&2
+    exit 2
+  fi
+  if ! [[ "$expected_platforms" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: --expected-platforms must be a positive integer (got '$expected_platforms')" >&2
+    exit 2
+  fi
+
+  local expected_manifests=$((expected_platforms * 2))
+  local raw total attested raw_latest
+  raw=$(docker buildx imagetools inspect "$src_ref" --raw)
+  total=$(jq '.manifests | length' <<< "$raw")
+  attested=$(jq '[.manifests[]
+                  | select(.annotations["vnd.docker.reference.type"]
+                           == "attestation-manifest")] | length' <<< "$raw")
+  echo "Source $src_ref: $total manifest(s), $attested attestation(s)"
+  if [ "$total" -ne "$expected_manifests" ] || [ "$attested" -ne "$expected_platforms" ]; then
+    echo "ERROR: $src_ref: expected $expected_manifests manifests and $expected_platforms attestations" >&2
+    exit 1
+  fi
+
+  echo "Retagging ${image}:latest -> ${src_ref}"
+  docker buildx imagetools create -t "${image}:latest" "$src_ref"
+
+  raw_latest=$(docker buildx imagetools inspect "${image}:latest" --raw)
+  if [ "$raw_latest" != "$raw" ]; then
+    echo "ERROR: ${image}:latest manifest differs from ${src_ref} after retag" >&2
+    exit 1
+  fi
+  echo "Verified ${image}:latest matches ${src_ref}"
+}
+
 case "${1:-}" in
   build-arch) shift; cmd_build_arch "$@" ;;
   merge) shift; cmd_merge "$@" ;;
+  retag-latest) shift; cmd_retag_latest "$@" ;;
   *)
-    echo "usage: $0 {build-arch <arch> <platform> <meta_out_json>|merge <meta_dir>}" >&2
+    echo "usage: $0 {build-arch <arch> <platform> <meta_out_json>|merge <meta_dir>|retag-latest <image_repo> <source_tag_or_digest>}" >&2
     exit 2
     ;;
 esac
