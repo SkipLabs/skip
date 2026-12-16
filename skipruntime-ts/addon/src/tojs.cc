@@ -54,7 +54,7 @@ CJSON SkipRuntime_Runtime__getForKey(char* resource, CJObject jsonParams,
 CJSON SkipRuntime_Runtime__update(char* input, CJSON values);
 CJSON SkipRuntime_Runtime__updateAll(CJSON collections);
 double SkipRuntime_Runtime__fork(char* input);
-double SkipRuntime_Runtime__merge(CJArray);
+double SkipRuntime_Runtime__merge(CJArray, int32_t);
 double SkipRuntime_Runtime__abortFork();
 uint32_t SkipRuntime_Runtime__forkExists(char* input);
 CJSON SkipRuntime_Runtime__reload(SKService service);
@@ -717,16 +717,20 @@ Napi::Value ForkOfRuntime(const Napi::CallbackInfo& info) {
 
 Napi::Value MergeOfRuntime(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  if (info.Length() != 1) {
-    throw Napi::TypeError::New(env, "Must have one parameter.");
+  if (info.Length() != 2) {
+    throw Napi::TypeError::New(env, "Must have two parameters.");
   }
   if (!info[0].IsExternal()) {
-    throw Napi::TypeError::New(env, "The parameter must be a pointer.");
+    throw Napi::TypeError::New(env, "The first parameter must be a pointer.");
+  }
+  if (!info[1].IsBoolean()) {
+    throw Napi::TypeError::New(env, "The second parameter must be a boolean.");
   }
   Napi::Value result;
   NatTryCatch(env, [&result, &info, env](Napi::Env) {
-    double skerror =
-        SkipRuntime_Runtime__merge(info[0].As<Napi::External<void>>().Data());
+    int32_t allowSync = info[1].As<Napi::Boolean>().Value() ? 1 : 0;
+    double skerror = SkipRuntime_Runtime__merge(
+        info[0].As<Napi::External<void>>().Data(), allowSync);
     result = Napi::Number::New(env, skerror);
   });
   return result;

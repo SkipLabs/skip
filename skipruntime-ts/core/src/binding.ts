@@ -214,6 +214,7 @@ export interface FromBinding {
   SkipRuntime_Runtime__fork(name: string): Handle<Error>;
   SkipRuntime_Runtime__merge(
     ignore: Pointer<Internal.CJArray<Internal.CJString>>,
+    allowSync: boolean,
   ): Handle<Error>;
   SkipRuntime_Runtime__abortFork(): Handle<Error>;
   SkipRuntime_Runtime__forkExists(name: string): boolean;
