@@ -555,6 +555,41 @@ describe("ToBinding", () => {
       expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
         RangeError,
       );
+
+      // Finite numbers outside signed Int64 range have zero fractional bits and
+      // would otherwise be routed to SKIP_SKJSON_createCJInt (Wasm trap / UB).
+      toBinding.setGCConfigProvider(null, () => ({ ttlMillis: 1e20 }));
+      expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
+        RangeError,
+      );
+
+      toBinding.setGCConfigProvider(null, () => ({
+        maxGarbageSize: 2 ** 63,
+      }));
+      expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
+        RangeError,
+      );
+
+      toBinding.setGCConfigProvider(null, () => ({
+        ttlMillis: -1e20,
+      }));
+      expect(() => toBinding.SkipRuntime_callGCConfigProvider()).toThrow(
+        RangeError,
+      );
+    });
+
+    it("omits explicit undefined optional fields instead of exporting CJNull", () => {
+      const { toBinding, converter } = makeBinding();
+
+      toBinding.setGCConfigProvider(null, () => ({
+        enabled: false,
+        ttlMillis: undefined,
+        maxGarbageSize: null,
+        logsEnabled: undefined,
+      }));
+      expect(
+        converter.importJSON(toBinding.SkipRuntime_callGCConfigProvider()),
+      ).toEqual({ enabled: false, maxGarbageSize: null });
     });
 
     it("reads SkipRuntime_getSkipPersistentSize directly without runWithGC", () => {
