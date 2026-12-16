@@ -1078,6 +1078,9 @@ mutable class BuildRunner(
   }
 
   private mutable fun run_build_script(unit: Unit): BuildScriptOutput {
+    print_error(
+      `warning: package '${unit.pkg.name()}' uses deprecated 'build.sk'; migrate to declarative '[build]' in Skargo.toml\n`,
+    );
     cmd = this.build_script_cmd(unit);
     p = this.run_cmd(cmd);
 
