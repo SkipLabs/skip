@@ -262,11 +262,14 @@ private fun detectHostElfMachine(): ?Int {
 private fun applySysroot(path: String, sysroot: ?String): String {
   sysroot match {
   | Some(root) if (!root.isEmpty() && root != "/" && path.startsWith("/")) ->
-    cleanRoot = if (root.endsWith("/")) root.stripSuffix("/") else root;
-    if (path == cleanRoot || path.startsWith(`${cleanRoot}/`)) {
-      path
+    cleanRoot = Path.normalize(root);
+    normPath = Path.normalize(path);
+    if (cleanRoot == "/") {
+      normPath
+    } else if (normPath == cleanRoot || normPath.startsWith(`${cleanRoot}/`)) {
+      normPath
     } else {
-      `${cleanRoot}${path}`
+      `${cleanRoot}${normPath}`
     }
   | _ -> path
   }

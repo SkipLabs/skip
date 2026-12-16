@@ -779,4 +779,63 @@ fun testCliEndToEndPersistentCacheStaleCleanupAndFallback(): void {
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
 
+@test
+fun testCliThreadsTwoTokenAndAsNeededScript(): void {
+  tmpDir = `/tmp/filin-cli-threads-asneeded-${Time.time_ns()}`;
+  _ = runCmd(Array["mkdir", "-p", tmpDir]);
+  filinBin = filinBinaryPath();
+
+  FileSystem.writeTextFile(
+    `${tmpDir}/dep.c`,
+    "int asneed_val(void) { return 77; }\n",
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/use.c`,
+    "extern int asneed_val(void);\nint call_asneed(void) { return asneed_val(); }\n",
+  );
+  _ = runCmd(
+    Array[
+      "clang",
+      "-shared",
+      "-fPIC",
+      "-Wl,-soname,libasneed_dep.so.1",
+      "-o",
+      `${tmpDir}/libasneed_dep.so.1`,
+      `${tmpDir}/dep.c`,
+    ],
+  );
+  _ = runCmd(
+    Array["clang", "-fPIC", "-c", "-o", `${tmpDir}/use.o`, `${tmpDir}/use.c`],
+  );
+  FileSystem.writeTextFile(
+    `${tmpDir}/libasneed_wrap.so`,
+    `GROUP ( AS_NEEDED ( ${tmpDir}/libasneed_dep.so.1 ) )\n`,
+  );
+
+  // Direct filin invocation exercises:
+  // 1. `--threads 4` two-token form (must not treat `4` as an input file).
+  // 2. GNU ld script `AS_NEEDED(...)` forwarding into DT_NEEDED.
+  outSo = `${tmpDir}/libuse.so`;
+  _ = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      filinBin,
+      "--no-cache",
+      "--threads",
+      "4",
+      "-shared",
+      "-o",
+      outSo,
+      `${tmpDir}/use.o`,
+      `-L${tmpDir}`,
+      "-lasneed_wrap",
+    ],
+  );
+  dynOut = runCmd(Array["llvm-readelf-20", "-d", outSo]);
+  T.expectTrue(dynOut.contains("libasneed_dep.so.1"));
+
+  _ = runCmd(Array["rm", "-rf", tmpDir]);
+}
+
 module end;
