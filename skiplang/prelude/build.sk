@@ -111,6 +111,26 @@ fun main(): void {
     if (use_localexec_tls) {
       !native_c_cfg = native_c_cfg.flag("-ftls-model=local-exec")
     };
+    rt_bc_path = Path.join(out_dir, "libskip_runtime64.bc");
+    if (is_release) {
+      // Pre-LTO the C runtime into a single optimized native object inside
+      // libskip_runtime.a (compatible with filin and macOS without linker LTO)
+      // and keep libskip_runtime64.bc alongside it for declarative [[llvm]]
+      // units using `inline-runtime-bc = true`.
+      !native_c_cfg = native_c_cfg.pre_lto(true).emit_bitcode(rt_bc_path)
+    } else if (FileSystem.exists(rt_bc_path)) {
+      System.subprocess(Array["rm", "-f", "--", rt_bc_path]) match {
+      | Success(p) if (p.success()) -> void
+      | Success(p) ->
+        print_error(`Failed to remove stale '${rt_bc_path}': ${p.stderr}`);
+        skipExit(2)
+      | Failure(err) ->
+        print_error(
+          `Failed to remove stale '${rt_bc_path}': ${err.getMessage()}`,
+        );
+        skipExit(2)
+      }
+    };
     native_c_cfg.compile("skip_runtime");
 
     native_cpp_srcs = Array[

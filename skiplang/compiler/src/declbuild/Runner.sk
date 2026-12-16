@@ -209,6 +209,8 @@ class BuildOptions(
   pic: Bool = false,
   verbose: Bool = false,
   sysroot: ?String = None(),
+  runtimeSearchDirs: Array<String> = Array[],
+  runtimeSearchStrict: Bool = false,
   skcVersion: String = #env ("SKARGO_PKG_VERSION"),
 }
 
@@ -1511,23 +1513,168 @@ private fun resolveRuntimeBcPath(
   } else {
     "libskip_runtime64.bc"
   };
-  options.sysroot match {
-  | Some(sr) ->
-    candidates = Array[
-      Path.join(sr, bcName),
-      Path.join(Path.join(sr, "lib"), bcName),
-    ];
-    for (cand in candidates) {
-      norm = Path.normalize(cand);
-      if (FileSystem.exists(norm)) return norm
+  for (dir in options.runtimeSearchDirs) {
+    norm = Path.normalize(Path.join(dir, bcName));
+    if (FileSystem.exists(norm)) return norm
+  };
+  if (!options.runtimeSearchStrict) {
+    options.sysroot match {
+    | Some(sr) ->
+      candidates = Array[
+        Path.join(sr, bcName),
+        Path.join(Path.join(sr, "lib"), bcName),
+      ];
+      for (cand in candidates) {
+        norm = Path.normalize(cand);
+        if (FileSystem.exists(norm)) return norm
+      }
+    | None() -> void
     }
-  | None() -> void
   };
   throw Error(
     `LLVM unit '${unit.unitName}' (${
       unit.moduleName
-    }) set inline-runtime-bc = true, but '${bcName}' was not found (checked SKC_RUNTIME_BC and sysroot)`,
+    }) set inline-runtime-bc = true, but '${bcName}' was not found (checked SKC_RUNTIME_BC, library dirs, and sysroot)`,
   )
+}
+
+private fun resolveLlvmTool(compiler: String, tool: String): String {
+  base = Path.basename(compiler);
+  isLlvmFamily = base.startsWith("clang") || base.startsWith("llvm-");
+  verSuffix = if (isLlvmFamily && base.contains("-")) {
+    (_, suf) = base.splitLast("-");
+    if (!suf.isEmpty() && suf.chars().all(c -> c >= '0' && c <= '9')) {
+      `-${suf}`
+    } else {
+      ""
+    }
+  } else {
+    ""
+  };
+  if (compiler.contains("/")) {
+    dir = Path.dirname(compiler);
+    if (!verSuffix.isEmpty()) {
+      vCand = Path.join(dir, `${tool}${verSuffix}`);
+      if (FileSystem.exists(vCand)) return vCand
+    };
+    cand = Path.join(dir, tool);
+    if (FileSystem.exists(cand)) return cand
+  };
+  if (!verSuffix.isEmpty()) {
+    vTool = `${tool}${verSuffix}`;
+    for (pdir in Environ.varOpt("PATH").default("").split(":")) {
+      if (!pdir.isEmpty() && FileSystem.exists(Path.join(pdir, vTool))) {
+        return vTool
+      }
+    }
+  };
+  tool
+}
+
+// Materializes an `available_externally` `.ll` view of a runtime `.bc`/`.ll`
+// module under `helpersDir`, keyed on an immutable snapshot's content hash,
+// compiler version, and llvm-link version so `llvm-link --only-needed` can
+// inline runtime helpers into `[[llvm]]` units without TOCTOU races or
+// duplicate symbol definitions against `libskip_runtime.a`.
+private fun prepareRuntimeInlineIr(
+  context: mutable SKStore.Context,
+  h: Handles,
+  rtPath: String,
+  helpersDir: String,
+  skcVersion: String,
+  now: Int,
+): String {
+  normRt = Path.normalize(rtPath);
+  if (!FileSystem.exists(normRt)) {
+    throw Error(`Runtime bitcode file not found: '${normRt}'`)
+  };
+  BuildManifest.ensureDir(helpersDir);
+  compiler = h.config.unsafeMaybeGet(context, SKStore.IID(0)) match {
+  | Some(cfg) -> cfg.cc
+  | None() ->
+    Environ.varOpt("CC") match {
+    | Some(raw) ->
+      trimmed = raw.trim();
+      if (
+        !trimmed.isEmpty() &&
+        !trimmed.contains(" ") &&
+        !trimmed.contains("\t") &&
+        Path.basename(trimmed).startsWith("clang")
+      ) {
+        trimmed
+      } else {
+        "clang"
+      }
+    | None() -> "clang"
+    }
+  };
+  llvmLink = resolveLlvmTool(compiler, "llvm-link");
+  llvmLinkVer = detectCompilerVersion(llvmLink);
+  snapPath = Path.join(
+    helpersDir,
+    `.rt_snap_${Time.time_ns()}_${SKStore.genSym(0)}`,
+  );
+  cpRes = System.subprocess(Array["cp", "--", normRt, snapPath]);
+  cpRes match {
+  | Success(p) if (p.success()) -> void
+  | Success(p) ->
+    _ = System.subprocess(Array["rm", "-f", "--", snapPath]);
+    throw Error(`Failed to snapshot runtime bitcode '${normRt}':\n${p.stderr}`)
+  | Failure(err) ->
+    _ = System.subprocess(Array["rm", "-f", "--", snapPath]);
+    throw Error(
+      `Failed to snapshot runtime bitcode '${normRt}': ${err.getMessage()}`,
+    )
+  };
+  tmpPathOpt: ?String = None();
+  aePath = try {
+    snapHash = BuildManifest.hashFileOnDisk(snapPath);
+    cacheKey = BuildManifest.shortHash(
+      `${snapHash}\n${skcVersion}\n${llvmLinkVer}\nae-v4`,
+    );
+    outPath = Path.normalize(
+      Path.join(helpersDir, `runtime_ae_${cacheKey}.ll`),
+    );
+    if (!FileSystem.exists(outPath)) {
+      rawIr = if (normRt.endsWith(".bc")) {
+        System.subprocess(Array[llvmLink, "-S", "-o", "-", snapPath]) match {
+        | Success(p) if (p.success()) -> p.stdout
+        | Success(p) ->
+          throw Error(
+            `Failed to disassemble runtime bitcode '${normRt}':\n${p.stderr}`,
+          )
+        | Failure(err) ->
+          throw Error(
+            `Failed to spawn ${llvmLink} for '${normRt}': ${err.getMessage()}`,
+          )
+        }
+      } else {
+        FileSystem.readTextFile(snapPath)
+      };
+      rewritten = makeAvailableExternallyIr(rawIr);
+      tmpPath = `${outPath}.tmp.${Time.time_ns()}.${SKStore.genSym(0)}`;
+      !tmpPathOpt = Some(tmpPath);
+      FileSystem.writeTextFile(tmpPath, rewritten);
+      mvRes = System.subprocess(Array["mv", "-f", "--", tmpPath, outPath]);
+      mvRes match {
+      | Success(p) if (p.success()) -> !tmpPathOpt = None()
+      | _ ->
+        _ = System.subprocess(Array["rm", "-f", "--", tmpPath]);
+        !tmpPathOpt = None();
+        throw Error(`Failed to atomically publish '${outPath}'`)
+      }
+    };
+    outPath
+  } catch {
+  | ex ->
+    tmpPathOpt.each(tp -> _ = System.subprocess(Array["rm", "-f", "--", tp]));
+    _ = System.subprocess(Array["rm", "-f", "--", snapPath]);
+    throw ex
+  };
+  _ = System.subprocess(Array["rm", "-f", "--", snapPath]);
+  _ = syncFile(context, h, normRt, false, now);
+  _ = syncFile(context, h, aePath, false, now);
+  aePath
 }
 
 private fun llvmCpuArgs(targetTriple: String, cpuOpt: ?String): Array<String> {
@@ -1569,8 +1716,9 @@ private fun executeLlvmCompileJob(
   } else {
     BuildManifest.ensureDir(job.tmpDir);
     linkedBc = Path.join(job.tmpDir, `${Path.basename(job.objPath)}.linked.bc`);
+    llvmLink = resolveLlvmTool(job.compiler, "llvm-link");
     linkArgs = mutable Vector<String>[
-      "llvm-link",
+      llvmLink,
       "--only-needed",
       "--suppress-warnings",
       "-o",
@@ -1663,58 +1811,1054 @@ private fun executeLlvmCompileJob(
   )
 }
 
-// Rewrites Skip-emitted LLVM IR definitions to `available_externally` so
-// `llvm-link --only-needed` can inline helper bodies into external `[[llvm]]`
-// modules without creating duplicate symbol definitions at the final link.
-private fun globalNeedsAvailableExternally(rhs: String): Bool {
-  !(rhs.startsWith("external ") ||
-    rhs.startsWith("extern_weak ") ||
-    rhs.startsWith("internal ") ||
-    rhs.startsWith("private ") ||
-    rhs.startsWith("available_externally ") ||
-    rhs.startsWith("linkonce_odr ") ||
-    rhs.startsWith("linkonce ") ||
-    rhs.startsWith("weak_odr ") ||
-    rhs.startsWith("weak ") ||
-    rhs.startsWith("common ") ||
-    rhs.startsWith("appending ") ||
-    rhs.startsWith("alias ") ||
-    rhs.startsWith("ifunc "))
+private fun isLlvmIdentChar(ch: Char): Bool {
+  (ch >= 'a' && ch <= 'z') ||
+    (ch >= 'A' && ch <= 'Z') ||
+    (ch >= '0' && ch <= '9') ||
+    ch == '_' ||
+    ch == '$' ||
+    ch == '.' ||
+    ch == '-'
 }
 
-fun makeAvailableExternallyIr(irText: String): String {
-  lines = irText.split("\n");
+// Extracts all `@sym` / `@"sym"` references from LLVM IR text, skipping
+// comments (`; ...`) and string literals (`"..."`). In LLVM IR, quotes inside
+// strings and quoted identifiers are hex-escaped (`\22`), never `\"`.
+private fun extractAtSymbols(text: String): Array<String> {
+  chars = text.chars().toArray();
+  n = chars.size();
   out = mutable Vector<String>[];
-  for (line in lines) {
-    if (line.startsWith("define ")) {
-      rest = line.stripPrefix("define ");
-      if (
-        rest.startsWith("available_externally ") ||
-        rest.startsWith("internal ") ||
-        rest.startsWith("private ") ||
-        rest.startsWith("linkonce_odr ") ||
-        rest.startsWith("linkonce ") ||
-        rest.startsWith("weak_odr ") ||
-        rest.startsWith("weak ")
-      ) {
-        out.push(line)
-      } else {
-        cleanRest = if (rest.startsWith("external ")) {
-          rest.stripPrefix("external ")
-        } else {
-          rest
-        };
-        out.push(`define available_externally ${cleanRest}`)
+  i = 0;
+  while (i < n) {
+    ch = chars[i];
+    if (ch == ';') {
+      while (i < n && chars[i] != '\n') !i = i + 1
+    } else if (ch == '"') {
+      !i = i + 1;
+      while (i < n) {
+        c = chars[i];
+        !i = i + 1;
+        if (c == '"') break void
       }
-    } else if (line.startsWith("@") && line.contains(" = ")) {
-      (lhs, rhs) = line.splitFirst(" = ");
-      if (globalNeedsAvailableExternally(rhs)) {
-        out.push(`${lhs} = available_externally ${rhs}`)
+    } else if (ch == '@' && i + 1 < n) {
+      if (chars[i + 1] == '"') {
+        start = i;
+        !i = i + 2;
+        while (i < n) {
+          c = chars[i];
+          !i = i + 1;
+          if (c == '"') break void
+        };
+        out.push(String::fromChars(chars.slice(start, i)))
+      } else if (isLlvmIdentChar(chars[i + 1])) {
+        start = i;
+        !i = i + 1;
+        while (i < n && isLlvmIdentChar(chars[i])) !i = i + 1;
+        out.push(String::fromChars(chars.slice(start, i)))
       } else {
-        out.push(line)
+        !i = i + 1
       }
     } else {
-      out.push(line)
+      !i = i + 1
+    }
+  };
+  out.toArray()
+}
+
+// Strips `, comdat(...)` / `, comdat` / ` comdat(...)` / ` comdat` clauses
+// from an LLVM IR global or function definition header (LLVM forbids `comdat`
+// on `available_externally` definitions).
+private fun stripComdatClause(line: String): String {
+  chars = line.chars().toArray();
+  n = chars.size();
+  out = mutable Vector<Char>[];
+  i = 0;
+  inStr = false;
+  while (i < n) {
+    ch = chars[i];
+    if (inStr) {
+      out.push(ch);
+      if (ch == '"') !inStr = false;
+      !i = i + 1;
+      continue
+    };
+    if (ch == '"') {
+      !inStr = true;
+      out.push(ch);
+      !i = i + 1;
+      continue
+    };
+    if (ch == ';') {
+      while (i < n) {
+        out.push(chars[i]);
+        !i = i + 1
+      };
+      break void
+    };
+    // Check for `, comdat` or ` comdat` followed by valid boundary.
+    matchedLen = 0;
+    if (
+      ch == ',' &&
+      i + 8 <= n &&
+      String::fromChars(chars.slice(i, i + 8)) == ", comdat"
+    ) {
+      !matchedLen = 8
+    } else if (
+      ch == ' ' &&
+      i + 7 <= n &&
+      String::fromChars(chars.slice(i, i + 7)) == " comdat"
+    ) {
+      !matchedLen = 7
+    };
+    if (matchedLen > 0) {
+      after = i + matchedLen;
+      validBoundary =
+        after == n ||
+        chars[after] == ' ' ||
+        chars[after] == '\t' ||
+        chars[after] == '\r' ||
+        chars[after] == ';' ||
+        chars[after] == ',' ||
+        chars[after] == '(' ||
+        chars[after] == '{';
+      if (validBoundary) {
+        !i = after;
+        // Skip optional whitespace before `(` in `comdat ($x)`.
+        ws = i;
+        while (ws < n && (chars[ws] == ' ' || chars[ws] == '\t')) !ws = ws + 1;
+        if (ws < n && chars[ws] == '(') {
+          !i = ws;
+          depth = 0;
+          inParenStr = false;
+          while (i < n) {
+            c = chars[i];
+            if (inParenStr) {
+              if (c == '"') !inParenStr = false;
+              !i = i + 1;
+              continue
+            };
+            if (c == '"') {
+              !inParenStr = true
+            } else if (c == '(') {
+              !depth = depth + 1
+            } else if (c == ')') {
+              !depth = depth - 1;
+              !i = i + 1;
+              if (depth == 0) break void;
+              continue
+            };
+            !i = i + 1
+          }
+        };
+        continue
+      }
+    };
+    out.push(ch);
+    !i = i + 1
+  };
+  String::fromChars(out.toArray())
+}
+
+private fun isLlvmLinkageToken(tok: String): Bool {
+  tok match {
+  | "private" | "internal" | "available_externally" | "linkonce" | "weak"
+  | "common" | "appending" | "extern_weak" | "linkonce_odr" | "weak_odr"
+  | "external" ->
+    true
+  | _ -> false
+  }
+}
+
+private fun isLlvmGlobalPrefixModifier(tok: String): Bool {
+  isLlvmLinkageToken(tok) ||
+    tok match {
+    | "default" | "hidden" | "protected" | "dllimport" | "dllexport"
+    | "dso_local" | "dso_preemptable" | "unnamed_addr" | "local_unnamed_addr"
+    | "thread_local" | "externally_initialized" ->
+      true
+    | _ -> tok.startsWith("thread_local(") || tok.startsWith("addrspace(")
+    }
+}
+
+private fun isLlvmDeclarePrefixModifier(tok: String): Bool {
+  tok match {
+  | "default" | "hidden" | "protected" | "dllimport" | "dllexport" | "dso_local"
+  | "dso_preemptable" ->
+    true
+  | _ -> false
+  }
+}
+
+// Parses leading prefix modifiers on an LLVM global RHS (`@x = <rhs>`),
+// returning `(linkage, keptMods, isUnnamedAddr, kind, afterKind)` where `kind`
+// is `"global"`, `"constant"`, `"alias"`, `"ifunc"`, or `""`. `keptMods`
+// preserves non-linkage declaration modifiers (`hidden`, `protected`,
+// `dso_local`, `thread_local(...)`, `unnamed_addr`, `addrspace(N)`, etc.).
+private fun parseGlobalRhsKind(
+  rhs: String,
+): (String, String, Bool, String, String) {
+  linkage = "";
+  kept = mutable Vector<String>[];
+  isUnnamedAddr = false;
+  rest = rhs.trim();
+  loop {
+    if (rest.isEmpty()) {
+      return (linkage, kept.join(" "), isUnnamedAddr, "", "")
+    };
+    (tok, tail) = if (rest.contains(" ")) {
+      rest.splitFirst(" ")
+    } else {
+      (rest, "")
+    };
+    if (
+      tok == "global" ||
+      tok == "constant" ||
+      tok == "alias" ||
+      tok == "ifunc"
+    ) {
+      return (linkage, kept.join(" "), isUnnamedAddr, tok, tail.trim())
+    };
+    if (isLlvmGlobalPrefixModifier(tok)) {
+      if (isLlvmLinkageToken(tok)) {
+        if (linkage.isEmpty()) !linkage = tok
+      } else if (tok != "externally_initialized") {
+        // Only global `unnamed_addr` guarantees cross-module address
+        // insignificance (`local_unnamed_addr` is only module-local).
+        if (tok == "unnamed_addr") {
+          !isUnnamedAddr = true
+        };
+        kept.push(tok)
+      };
+      !rest = tail.trim()
+    } else {
+      return (linkage, kept.join(" "), isUnnamedAddr, "", rest)
+    }
+  }
+}
+
+// Splits `text` at top-level commas (outside quotes and paired delimiters).
+private fun splitTopLevelCommas(text: String): Array<String> {
+  chars = text.chars().toArray();
+  n = chars.size();
+  out = mutable Vector<String>[];
+  depth = 0;
+  inStr = false;
+  start = 0;
+  i = 0;
+  while (i < n) {
+    ch = chars[i];
+    if (inStr) {
+      if (ch == '"') !inStr = false;
+      !i = i + 1;
+      continue
+    };
+    if (ch == '"') {
+      !inStr = true
+    } else if (ch == '(' || ch == '[' || ch == '{' || ch == '<') {
+      !depth = depth + 1
+    } else if (ch == ')' || ch == ']' || ch == '}' || ch == '>') {
+      !depth = max(0, depth - 1)
+    } else if (ch == ',' && depth == 0) {
+      out.push(String::fromChars(chars.slice(start, i)).trim());
+      !start = i + 1
+    };
+    !i = i + 1
+  };
+  tail = String::fromChars(chars.slice(start, n)).trim();
+  if (!tail.isEmpty() || !out.isEmpty()) out.push(tail);
+  out.toArray()
+}
+
+// Splits the aliasee type from the aliasee value at the first top-level comma
+// (outside parentheses/brackets/braces/angle brackets).
+private fun splitFirstTopLevelComma(text: String): (String, String) {
+  chars = text.chars().toArray();
+  n = chars.size();
+  depth = 0;
+  inStr = false;
+  i = 0;
+  while (i < n) {
+    ch = chars[i];
+    if (inStr) {
+      if (ch == '"') !inStr = false;
+      !i = i + 1;
+      continue
+    };
+    if (ch == '"') {
+      !inStr = true
+    } else if (ch == '(' || ch == '[' || ch == '{' || ch == '<') {
+      !depth = depth + 1
+    } else if (ch == ')' || ch == ']' || ch == '}' || ch == '>') {
+      !depth = max(0, depth - 1)
+    } else if (ch == ',' && depth == 0) {
+      return (
+        String::fromChars(chars.slice(0, i)).trim(),
+        String::fromChars(chars.slice(i + 1, n)).trim(),
+      )
+    };
+    !i = i + 1
+  };
+  (text.trim(), "")
+}
+
+// Extracts the leading LLVM type from the text immediately following `global`
+// or `constant` (handling aggregate types like `[4 x ptr]`, `{ i64, ptr }`,
+// `<4 x i32>`, quoted named types `%"struct.A B"`, parameterized `target(...)`,
+// `ptr addrspace(N)`, and scalar types like `ptr` / `i64`).
+private fun extractLlvmGlobalType(afterKind: String): String {
+  s = afterKind.trim();
+  if (s.isEmpty()) return "i8";
+  chars = s.chars().toArray();
+  n = chars.size();
+  first = chars[0];
+  if (first == '[' || first == '{' || first == '<') {
+    depth = 0;
+    inStr = false;
+    i = 0;
+    while (i < n) {
+      ch = chars[i];
+      if (inStr) {
+        if (ch == '"') !inStr = false;
+        !i = i + 1;
+        continue
+      };
+      if (ch == '"') {
+        !inStr = true
+      } else if (ch == '[' || ch == '{' || ch == '<') {
+        !depth = depth + 1
+      } else if (ch == ']' || ch == '}' || ch == '>') {
+        !depth = depth - 1;
+        if (depth == 0) {
+          return String::fromChars(chars.slice(0, i + 1))
+        }
+      };
+      !i = i + 1
+    };
+    return s
+  };
+  if (first == '%' && n >= 2 && chars[1] == '"') {
+    i = 2;
+    while (i < n) {
+      c = chars[i];
+      !i = i + 1;
+      if (c == '"') return String::fromChars(chars.slice(0, i))
+    };
+    return s
+  };
+  if (s.startsWith("target(")) {
+    depth = 0;
+    inStr = false;
+    i = 6;
+    while (i < n) {
+      ch = chars[i];
+      if (inStr) {
+        if (ch == '"') !inStr = false;
+        !i = i + 1;
+        continue
+      };
+      if (ch == '"') {
+        !inStr = true
+      } else if (ch == '(') {
+        !depth = depth + 1
+      } else if (ch == ')') {
+        !depth = depth - 1;
+        if (depth == 0) {
+          return String::fromChars(chars.slice(0, i + 1))
+        }
+      };
+      !i = i + 1
+    };
+    return s
+  };
+  (tyPart, _) = splitFirstTopLevelComma(s);
+  if (!tyPart.contains(" ")) return tyPart;
+  (tok0, rest0) = tyPart.splitFirst(" ");
+  restTrim = rest0.trim();
+  if (tok0 == "ptr" && restTrim.startsWith("addrspace(")) {
+    if (restTrim.contains(")")) {
+      (asTok, _) = restTrim.splitFirst(")");
+      return `ptr ${asTok})`
+    }
+  };
+  tok0
+}
+
+// If `ty` is an LLVM function type `<retTy> (<params>)`, returns
+// `Some((retTy, "(<params>)"))`; returns `None()` for data types including
+// `ptr addrspace(N)` or `target("...")` that merely contain parentheses.
+private fun splitFunctionType(ty: String): ?(String, String) {
+  t = ty.trim();
+  if (!t.endsWith(")")) return None();
+  chars = t.chars().toArray();
+  n = chars.size();
+  // Find the matching `(` for the final `)` while respecting quotes.
+  depth = 0;
+  inStr = false;
+  i = n - 1;
+  openIdx = -1;
+  while (i >= 0) {
+    ch = chars[i];
+    if (inStr) {
+      if (ch == '"') !inStr = false;
+      !i = i - 1;
+      continue
+    };
+    if (ch == '"') {
+      !inStr = true
+    } else if (ch == ')') {
+      !depth = depth + 1
+    } else if (ch == '(') {
+      !depth = depth - 1;
+      if (depth == 0) {
+        !openIdx = i;
+        break void
+      }
+    };
+    !i = i - 1
+  };
+  if (openIdx <= 0) return None();
+  prefix = String::fromChars(chars.slice(0, openIdx)).trim();
+  if (prefix.endsWith("addrspace") || prefix.endsWith("target")) {
+    return None()
+  };
+  retTy = prefix;
+  if (retTy.isEmpty()) return None();
+  params = String::fromChars(chars.slice(openIdx, n));
+  Some((retTy, params))
+}
+
+// Extracts an `addrspace(N)` qualifier from the leading pointer type of an
+// LLVM alias's aliasee operand (e.g. `ptr addrspace(1) @g_as` -> `Some("addrspace(1)")`).
+private fun extractAliaseeAddrspace(aliaseeVal: String): ?String {
+  s = aliaseeVal.trim();
+  if (!s.contains(" ")) return None();
+  (tok0, rest0) = s.splitFirst(" ");
+  restTrim = rest0.trim();
+  if (
+    tok0 == "ptr" &&
+    restTrim.startsWith("addrspace(") &&
+    restTrim.contains(")")
+  ) {
+    (asTok, _) = restTrim.splitFirst(")");
+    Some(`${asTok})`)
+  } else {
+    None()
+  }
+}
+
+private fun demoteAliasOrIfunc(
+  name: String,
+  keptMods: String,
+  afterKind: String,
+): String {
+  (aliaseeTy, aliaseeVal) = splitFirstTopLevelComma(afterKind);
+  splitFunctionType(aliaseeTy) match {
+  | Some((retTy, params)) ->
+    fnMods = keptMods
+      .split(" ")
+      .filter(tok -> !tok.isEmpty() && isLlvmDeclarePrefixModifier(tok))
+      .join(" ");
+    fnModsPrefix = if (fnMods.isEmpty()) "" else `${fnMods} `;
+    `declare ${fnModsPrefix}${retTy} ${name}${params}`
+  | None() ->
+    mods = mutable Vector<String>[];
+    hasAddrspace = false;
+    for (tok in keptMods.split(" ")) {
+      if (!tok.isEmpty()) {
+        if (tok.startsWith("addrspace(")) !hasAddrspace = true;
+        mods.push(tok)
+      }
+    };
+    if (!hasAddrspace) {
+      extractAliaseeAddrspace(aliaseeVal).each(asTok -> mods.push(asTok))
+    };
+    modsStr = mods.join(" ");
+    modsPrefix = if (modsStr.isEmpty()) "" else `${modsStr} `;
+    `${name} = external ${modsPrefix}global ${aliaseeTy}`
+  }
+}
+
+// Demotes a `define ... @fn(...) ... {` header to `declare ... @fn(...)`.
+private fun demoteDefineHeaderToDeclare(headerLine: String): String {
+  rest = headerLine.stripPrefix("define ");
+  // Strip any linkage keyword (external is implied on `declare`).
+  for (lk in Array[
+    "available_externally ",
+    "linkonce_odr ",
+    "linkonce ",
+    "weak_odr ",
+    "weak ",
+    "internal ",
+    "private ",
+    "external ",
+  ]) {
+    if (rest.startsWith(lk)) {
+      !rest = rest.stripPrefix(lk);
+      break void
+    }
+  };
+  chars = rest.chars().toArray();
+  n = chars.size();
+  // Find `@fnName(` then scan to its matching `)`.
+  i = 0;
+  inStr = false;
+  atIdx = -1;
+  while (i < n) {
+    ch = chars[i];
+    if (inStr) {
+      if (ch == '"') !inStr = false;
+      !i = i + 1;
+      continue
+    };
+    if (ch == '"') {
+      !inStr = true;
+      !i = i + 1
+    } else if (ch == '@') {
+      !atIdx = i;
+      break void
+    } else {
+      !i = i + 1
+    }
+  };
+  if (atIdx < 0) return `declare ${rest}`;
+  // Skip `@fnName` (quoted or unquoted) to reach `(`.
+  !i = atIdx + 1;
+  if (i < n && chars[i] == '"') {
+    !i = i + 1;
+    while (i < n) {
+      c = chars[i];
+      !i = i + 1;
+      if (c == '"') break void
+    }
+  } else {
+    while (i < n && isLlvmIdentChar(chars[i])) !i = i + 1
+  };
+  while (i < n && chars[i] != '(') !i = i + 1;
+  if (i >= n) return `declare ${rest}`;
+  depth = 0;
+  closeIdx = n - 1;
+  while (i < n) {
+    ch = chars[i];
+    if (ch == '"') {
+      !i = i + 1;
+      while (i < n) {
+        c = chars[i];
+        !i = i + 1;
+        if (c == '"') break void
+      };
+      continue
+    };
+    if (ch == '(') {
+      !depth = depth + 1
+    } else if (ch == ')') {
+      !depth = depth - 1;
+      if (depth == 0) {
+        !closeIdx = i;
+        break void
+      }
+    };
+    !i = i + 1
+  };
+  `declare ${String::fromChars(chars.slice(0, closeIdx + 1))}`
+}
+
+private fun extractDefineFnNameAndLinkage(
+  headerLine: String,
+): (String, String) {
+  rest = headerLine.stripPrefix("define ");
+  linkage = "";
+  for (lk in Array[
+    "available_externally",
+    "internal",
+    "private",
+    "linkonce_odr",
+    "linkonce",
+    "weak_odr",
+    "weak",
+    "external",
+  ]) {
+    if (rest.startsWith(`${lk} `)) {
+      !linkage = lk;
+      break void
+    }
+  };
+  syms = extractAtSymbols(headerLine);
+  fnName = if (syms.isEmpty()) "" else syms[0];
+  (fnName, linkage)
+}
+
+private base class IrBlock {
+  children =
+  | IrRawLine(line: String)
+  | IrGlobal(
+    name: String,
+    rhs: String,
+    linkage: String,
+    keptMods: String,
+    isUnnamedAddr: Bool,
+    kind: String,
+    afterKind: String,
+    refs: Array<String>,
+  )
+  | IrFunc(
+    name: String,
+    linkage: String,
+    header: String,
+    bodyLines: Array<String>,
+    refs: Array<String>,
+  )
+}
+
+// Collects metadata node IDs referenced by `, !callees !<id>` attachments.
+private fun collectCalleesMdIds(line: String, out: mutable Set<String>): void {
+  if (!line.contains("!callees !")) return void;
+  chars = line.chars().toArray();
+  n = chars.size();
+  pat = "!callees !";
+  pLen = 10;
+  i = 0;
+  inStr = false;
+  while (i < n) {
+    ch = chars[i];
+    if (inStr) {
+      if (ch == '"') !inStr = false;
+      !i = i + 1;
+      continue
+    };
+    if (ch == '"') {
+      !inStr = true;
+      !i = i + 1;
+      continue
+    };
+    if (ch == ';') break void;
+    if (i + pLen <= n && String::fromChars(chars.slice(i, i + pLen)) == pat) {
+      j = i + pLen;
+      start = j;
+      while (j < n && chars[j] >= '0' && chars[j] <= '9') !j = j + 1;
+      if (j > start) {
+        _ = out.maybeInsert(String::fromChars(chars.slice(start, j)))
+      };
+      !i = j;
+      continue
+    };
+    !i = i + 1
+  }
+}
+
+// Strips `, !callees !<id>` attachments whose metadata node references any
+// tainted function, using a tokenized scanner (respecting strings, comments,
+// and decimal digit boundaries so `!1` never corrupts `!12`). Dropping the
+// entire attachment is semantically required because shrinking `!callees`
+// would make LLVM assume remaining callees are exhaustive (UB on calls to
+// omitted runtime functions).
+private fun stripTaintedCalleesAttachments(
+  line: String,
+  taintedIds: readonly Set<String>,
+): String {
+  if (taintedIds.isEmpty() || !line.contains("!callees !")) return line;
+  chars = line.chars().toArray();
+  n = chars.size();
+  out = mutable Vector<Char>[];
+  pat = ", !callees !";
+  pLen = 12;
+  i = 0;
+  inStr = false;
+  while (i < n) {
+    ch = chars[i];
+    if (inStr) {
+      out.push(ch);
+      if (ch == '"') !inStr = false;
+      !i = i + 1;
+      continue
+    };
+    if (ch == '"') {
+      !inStr = true;
+      out.push(ch);
+      !i = i + 1;
+      continue
+    };
+    if (ch == ';') {
+      while (i < n) {
+        out.push(chars[i]);
+        !i = i + 1
+      };
+      break void
+    };
+    if (
+      ch == ',' &&
+      i + pLen <= n &&
+      String::fromChars(chars.slice(i, i + pLen)) == pat
+    ) {
+      j = i + pLen;
+      start = j;
+      while (j < n && chars[j] >= '0' && chars[j] <= '9') !j = j + 1;
+      if (j > start) {
+        mdId = String::fromChars(chars.slice(start, j));
+        if (taintedIds.contains(mdId)) {
+          !i = j;
+          continue
+        }
+      }
+    };
+    out.push(ch);
+    !i = i + 1
+  };
+  String::fromChars(out.toArray())
+}
+
+// Replaces references to omitted `@sym` symbols inside non-`!callees` LLVM
+// metadata lines (`!... = ...`) with `null` so the verifier never sees
+// undefined value references in metadata.
+private fun sanitizeMetadataLine(
+  line: String,
+  tainted: readonly Set<String>,
+): String {
+  if (!line.startsWith("!") || !line.contains("@")) return line;
+  chars = line.chars().toArray();
+  n = chars.size();
+  out = mutable Vector<Char>[];
+  i = 0;
+  while (i < n) {
+    ch = chars[i];
+    if (ch == ';') {
+      while (i < n) {
+        out.push(chars[i]);
+        !i = i + 1
+      };
+      break void
+    } else if (ch == '"') {
+      out.push(ch);
+      !i = i + 1;
+      while (i < n) {
+        c = chars[i];
+        out.push(c);
+        !i = i + 1;
+        if (c == '"') break void
+      }
+    } else if (ch == '@' && i + 1 < n) {
+      start = i;
+      if (chars[i + 1] == '"') {
+        !i = i + 2;
+        while (i < n) {
+          c = chars[i];
+          !i = i + 1;
+          if (c == '"') break void
+        }
+      } else if (isLlvmIdentChar(chars[i + 1])) {
+        !i = i + 1;
+        while (i < n && isLlvmIdentChar(chars[i])) !i = i + 1
+      } else {
+        out.push(ch);
+        !i = i + 1;
+        continue
+      };
+      sym = String::fromChars(chars.slice(start, i));
+      if (tainted.contains(sym)) {
+        out.push('n');
+        out.push('u');
+        out.push('l');
+        out.push('l')
+      } else {
+        for (c in sym.chars()) out.push(c)
+      }
+    } else {
+      out.push(ch);
+      !i = i + 1
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+// Rewrites LLVM IR definitions to `available_externally` so
+// `llvm-link --only-needed` can inline helper bodies into external `[[llvm]]`
+// modules without creating duplicate symbol definitions or duplicating mutable
+// internal runtime state at the final link:
+// - Drops `appending` / compiler-used globals (`@llvm.global_ctors`, etc.) and
+//   marks them omitted for metadata sanitization.
+// - Drops mutable `internal`/`private` globals, address-significant local
+//   constants (without `unnamed_addr`/`local_unnamed_addr`), and local aliases
+//   targeting non-internal symbols; transitively taints dependent internal and
+//   `linkonce*` definitions, and demotes tainted external definitions to
+//   declarations preserving TLS/addrspace/visibility modifiers.
+// - Demotes non-internal `alias`/`ifunc` definitions to external declarations
+//   preserving modifiers and distinguishing data types containing `(`.
+// - Strips `comdat` clauses and filters tainted entries from `!callees`
+//   metadata without emitting invalid `ptr null` callees.
+fun makeAvailableExternallyIr(irText: String): String {
+  lines = irText.split("\n");
+  n = lines.size();
+  blocks = mutable Vector<IrBlock>[];
+  tainted = mutable Set<String>[];
+  internalDefs = mutable Set<String>[];
+  calleesMdIds = mutable Set<String>[];
+
+  i = 0;
+  while (i < n) {
+    line = lines[i];
+    if (line.startsWith("define ")) {
+      (fnName, linkage) = extractDefineFnNameAndLinkage(line);
+      body = mutable Vector<String>[];
+      !i = i + 1;
+      while (i < n) {
+        bline = lines[i];
+        collectCalleesMdIds(bline, calleesMdIds);
+        body.push(bline);
+        !i = i + 1;
+        if (bline == "}") break void
+      };
+      bodyArr = body.toArray();
+      refs = mutable Vector<String>[];
+      for (sym in extractAtSymbols(line)) {
+        if (sym != fnName) refs.push(sym)
+      };
+      for (bline in bodyArr) {
+        for (sym in extractAtSymbols(bline)) {
+          if (sym != fnName) refs.push(sym)
+        }
+      };
+      if (
+        (linkage == "internal" ||
+          linkage == "private" ||
+          linkage == "linkonce" ||
+          linkage == "linkonce_odr") &&
+        !fnName.isEmpty()
+      ) {
+        _ = internalDefs.maybeInsert(fnName)
+      };
+      blocks.push(IrFunc(fnName, linkage, line, bodyArr, refs.toArray()))
+    } else if (line.startsWith("@") && line.contains(" = ")) {
+      (lhs, rhs) = line.splitFirst(" = ");
+      name = lhs.trim();
+      (linkage, keptMods, isUnnamedAddr, kind, afterKind) = parseGlobalRhsKind(
+        rhs,
+      );
+      refs = extractAtSymbols(rhs);
+      isDroppedSpecial =
+        linkage == "appending" ||
+        name == "@llvm.global_ctors" ||
+        name == "@llvm.global_dtors" ||
+        name == "@llvm.used" ||
+        name == "@llvm.compiler.used";
+      if (isDroppedSpecial) {
+        _ = tainted.maybeInsert(name)
+      } else if (
+        linkage == "internal" ||
+        linkage == "private" ||
+        linkage == "linkonce" ||
+        linkage == "linkonce_odr"
+      ) {
+        _ = internalDefs.maybeInsert(name);
+        if (
+          (linkage == "internal" || linkage == "private") &&
+          (kind == "global" || (kind == "constant" && !isUnnamedAddr))
+        ) {
+          _ = tainted.maybeInsert(name)
+        }
+      };
+      blocks.push(
+        IrGlobal(
+          name,
+          rhs,
+          linkage,
+          keptMods,
+          isUnnamedAddr,
+          kind,
+          afterKind,
+          refs,
+        ),
+      );
+      !i = i + 1
+    } else {
+      blocks.push(IrRawLine(line));
+      !i = i + 1
+    }
+  };
+
+  // Taint internal/private/linkonce* alias or ifunc whose target is not a kept
+  // local/linkonce definition (aliases to `available_externally` or `declare`
+  // fail the LLVM verifier with "Alias must point to a definition").
+  for (blk in blocks) {
+    blk match {
+    | IrGlobal(
+      name,
+      _,
+      linkage,
+      _,
+      _,
+      kind,
+      _,
+      refs,
+    ) if (
+      (linkage == "internal" ||
+        linkage == "private" ||
+        linkage == "linkonce" ||
+        linkage == "linkonce_odr") &&
+      (kind == "alias" || kind == "ifunc") &&
+      !tainted.contains(name)
+    ) ->
+      if (refs.isEmpty() || refs.any(r -> !internalDefs.contains(r))) {
+        _ = tainted.maybeInsert(name)
+      }
+    | _ -> void
+    }
+  };
+
+  // Fixed-point taint propagation across `internal`/`private` and
+  // `linkonce`/`linkonce_odr` definitions: any such definition referencing an
+  // omitted symbol is omitted too (demoting `linkonce*` to `external`/`declare`
+  // would risk undefined symbols if `libskip_runtime.a` discarded it).
+  // Strong external definitions referencing omitted symbols are demoted to
+  // `declare`/`external` (resolvable from `libskip_runtime.a`) and do not taint
+  // their fast-path callers.
+  changed = true;
+  while (changed) {
+    !changed = false;
+    for (blk in blocks) {
+      blk match {
+      | IrGlobal(name, _, linkage, _, _, _, _, refs) ->
+        isOmitOnTaint =
+          linkage == "internal" ||
+          linkage == "private" ||
+          linkage == "linkonce" ||
+          linkage == "linkonce_odr";
+        if (isOmitOnTaint && !tainted.contains(name)) {
+          for (r in refs) {
+            if (tainted.contains(r)) {
+              _ = tainted.maybeInsert(name);
+              !changed = true;
+              break void
+            }
+          }
+        }
+      | IrFunc(name, linkage, _, _, refs) ->
+        isOmitOnTaint =
+          linkage == "internal" ||
+          linkage == "private" ||
+          linkage == "linkonce" ||
+          linkage == "linkonce_odr";
+        if (isOmitOnTaint && !name.isEmpty() && !tainted.contains(name)) {
+          for (r in refs) {
+            if (tainted.contains(r)) {
+              _ = tainted.maybeInsert(name);
+              !changed = true;
+              break void
+            }
+          }
+        }
+      | IrRawLine _ -> void
+      }
+    }
+  };
+
+  // Identify `!callees` metadata nodes referencing any tainted function so
+  // their `, !callees !N` attachments are dropped entirely (shrinking `!callees`
+  // would miscompile indirect calls to omitted runtime targets, while dropping
+  // the MDNode itself would break any other metadata referencing `!N`).
+  taintedCalleesMdIds = mutable Set<String>[];
+  if (!calleesMdIds.isEmpty()) {
+    for (blk in blocks) {
+      blk match {
+      | IrRawLine(line) if (line.startsWith("!") && line.contains(" = ")) ->
+        (mdLhs, _) = line.splitFirst(" = ");
+        mdId = mdLhs.trim().stripPrefix("!");
+        if (
+          calleesMdIds.contains(mdId) &&
+          extractAtSymbols(line).any(s -> tainted.contains(s))
+        ) {
+          _ = taintedCalleesMdIds.maybeInsert(mdId)
+        }
+      | _ -> void
+      }
+    }
+  };
+
+  out = mutable Vector<String>[];
+  for (blk in blocks) {
+    blk match {
+    | IrRawLine(line) -> out.push(sanitizeMetadataLine(line, tainted))
+    | IrGlobal(name, rhs, linkage, keptMods, _, kind, afterKind, refs) ->
+      modsPrefix = if (keptMods.isEmpty()) "" else `${keptMods} `;
+      if (
+        linkage == "appending" ||
+        name == "@llvm.global_ctors" ||
+        name == "@llvm.global_dtors" ||
+        name == "@llvm.used" ||
+        name == "@llvm.compiler.used"
+      ) {
+        // Never duplicate runtime constructors/destructors or llvm.used lists.
+        void
+      } else if (
+        linkage == "internal" ||
+        linkage == "private" ||
+        linkage == "linkonce" ||
+        linkage == "linkonce_odr"
+      ) {
+        if (!tainted.contains(name)) {
+          out.push(`${name} = ${stripComdatClause(rhs)}`)
+        }
+      } else if (kind == "alias" || kind == "ifunc") {
+        out.push(demoteAliasOrIfunc(name, keptMods, afterKind))
+      } else if (
+        linkage == "available_externally" ||
+        linkage == "external" ||
+        linkage == "extern_weak" ||
+        linkage == "weak_odr" ||
+        linkage == "weak" ||
+        linkage == "common"
+      ) {
+        hasTaintedRef = refs.any(r -> tainted.contains(r));
+        if (hasTaintedRef && (kind == "global" || kind == "constant")) {
+          // Demote to an external declaration without initializer while
+          // preserving TLS, addrspace, visibility, and DSO modifiers.
+          tyTok = extractLlvmGlobalType(afterKind);
+          out.push(`${name} = external ${modsPrefix}${kind} ${tyTok}`)
+        } else {
+          out.push(`${name} = ${stripComdatClause(rhs)}`)
+        }
+      } else {
+        cleanRhs = stripComdatClause(rhs);
+        hasTaintedRef = refs.any(r -> tainted.contains(r));
+        if (hasTaintedRef && (kind == "global" || kind == "constant")) {
+          tyTok = extractLlvmGlobalType(afterKind);
+          out.push(`${name} = external ${modsPrefix}${kind} ${tyTok}`)
+        } else {
+          out.push(`${name} = available_externally ${cleanRhs}`)
+        }
+      }
+    | IrFunc(name, linkage, header, bodyLines, refs) ->
+      isOmitOnTaint =
+        linkage == "internal" ||
+        linkage == "private" ||
+        linkage == "linkonce" ||
+        linkage == "linkonce_odr";
+      if (isOmitOnTaint) {
+        if (!tainted.contains(name)) {
+          out.push(stripComdatClause(header));
+          for (bl in bodyLines) {
+            out.push(stripTaintedCalleesAttachments(bl, taintedCalleesMdIds))
+          }
+        }
+      } else if (refs.any(r -> tainted.contains(r))) {
+        out.push(demoteDefineHeaderToDeclare(header))
+      } else {
+        cleanHeader = stripComdatClause(header);
+        if (
+          linkage == "available_externally" ||
+          linkage == "weak_odr" ||
+          linkage == "weak"
+        ) {
+          out.push(cleanHeader)
+        } else {
+          rest = cleanHeader.stripPrefix("define ");
+          if (linkage == "external" && rest.startsWith("external ")) {
+            !rest = rest.stripPrefix("external ")
+          };
+          out.push(`define available_externally ${rest}`)
+        };
+        for (bl in bodyLines) {
+          out.push(stripTaintedCalleesAttachments(bl, taintedCalleesMdIds))
+        }
+      }
     }
   };
   out.join("\n")
@@ -1803,8 +2947,15 @@ fun runDeferredLlvmUnits(
     extras = mutable Vector<String>[];
     if (u.inlineRuntimeBc) {
       rtPath = resolveRuntimeBcPath(options, u);
-      extras.push(rtPath);
-      _ = syncFile(context, h, rtPath, false, now)
+      aePath = prepareRuntimeInlineIr(
+        context,
+        h,
+        rtPath,
+        helpersDir,
+        options.skcVersion,
+        now,
+      );
+      extras.push(aePath)
     };
     if (!u.inlineSkipHelpers.isEmpty()) {
       selKey = u.inlineSkipHelpers.join("\0");
@@ -2505,8 +3656,16 @@ fun runPlan(
     for (ip in u.inlineBc) _ = syncFile(context, h, ip, false, now);
     extras = if (u.inlineRuntimeBc) {
       rtPath = resolveRuntimeBcPath(options, u);
-      _ = syncFile(context, h, rtPath, false, now);
-      Array[rtPath]
+      helpersDir = Path.join(Path.join(absObjDir, "llvm"), "helpers");
+      aePath = prepareRuntimeInlineIr(
+        context,
+        h,
+        rtPath,
+        helpersDir,
+        options.skcVersion,
+        now,
+      );
+      Array[aePath]
     } else {
       Array<String>[]
     };
