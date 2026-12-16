@@ -1208,6 +1208,213 @@ fun testExternMultiWaveOrderingAndRemovedStepNeverRuns(): void {
   _ = System.subprocess(Array["rm", "-rf", tmpRoot])
 }
 
+fun testLlvmUnitDescriptorPlanAndHelpers(): void {
+  descSrc = `[module]
+name = "irmod"
+sources = ["src/**/*.sk"]
+
+[[llvm]]
+name = "lean_ir"
+target = "native"
+sources = ["ir/*.ll"]
+inline-bc = ["extra/helpers.bc"]
+inline-runtime-bc = true
+inline-skip-helpers = ["Wrappers.sk"]
+opt-flags = ["-O2"]
+cpu = "generic"
+depends-on-extern = ["gen_ir"]
+`;
+  desc = BuildDescriptor.parse(descSrc, "/tmp/irmod/build.toml");
+  T.expectEq(desc.llvmUnits.size(), 1);
+  lu = desc.llvmUnits[0];
+  T.expectEq(lu.name, "lean_ir");
+  T.expectEq(lu.sources, Array["ir/*.ll"]);
+  T.expectEq(lu.inlineBc, Array["extra/helpers.bc"]);
+  T.expectTrue(lu.inlineRuntimeBc);
+  T.expectEq(lu.inlineSkipHelpers, Array["Wrappers.sk"]);
+  T.expectEq(lu.optFlags, Array["-O2"]);
+  T.expectEq(lu.cpu, Some("generic"));
+  T.expectEq(lu.dependsOnExtern, Array["gen_ir"]);
+  T.expectEq(desc.activeLlvmUnits("x86_64-pc-linux-gnu").size(), 1);
+  T.expectEq(desc.activeLlvmUnits("wasm32-unknown-unknown").size(), 0);
+
+  planSrc = `[[module]]
+name = "irmod"
+base-dir = "/tmp/irmod"
+
+[[llvm]]
+module = "irmod"
+name = "lean_ir"
+base-dir = "/tmp/irmod"
+sources = ["ir/a.ll", "ir/b.bc"]
+inline-bc = ["extra/helpers.bc"]
+inline-runtime-bc = true
+inline-skip-helpers = ["Wrappers.sk"]
+opt-flags = ["-O2"]
+cpu = "generic"
+`;
+  plan = BuildPlan.parse(planSrc, "/tmp/irmod/plan.toml");
+  T.expectEq(plan.llvmUnits.size(), 2);
+  T.expectEq(plan.llvmUnits[0].source, "/tmp/irmod/ir/a.ll");
+  T.expectEq(plan.llvmUnits[1].source, "/tmp/irmod/ir/b.bc");
+  roundTripped = BuildPlan.parse(
+    BuildPlan.toToml(plan),
+    "/tmp/irmod/plan.toml",
+  );
+  T.expectEq(roundTripped, plan);
+
+  // Reject non-.ll/.bc extensions.
+  badExt = false;
+  try {
+    _ = BuildPlan.parse(
+      `[[module]]
+name = "irmod"
+base-dir = "/tmp/irmod"
+
+[[llvm]]
+module = "irmod"
+name = "bad"
+source = "/tmp/irmod/foo.c"
+`,
+      "/tmp/irmod/plan.toml",
+    )
+  } catch {
+  | BuildPlan.Error _ -> !badExt = true
+  | _ -> void
+  };
+  T.expectTrue(badExt);
+
+  // Verify available_externally rewriting and shard selector matching.
+  sampleIr = `define hidden i64 @sk_helper(i64 %x) {
+  ret i64 %x
+}
+define internal void @priv() {
+  ret void
+}
+@g = hidden constant i64 42
+`;
+  rewritten = BuildRunner.makeAvailableExternallyIr(sampleIr);
+  T.expectTrue(
+    rewritten.contains("define available_externally hidden i64 @sk_helper"),
+  );
+  T.expectTrue(rewritten.contains("define internal void @priv()"));
+  T.expectTrue(
+    rewritten.contains("@g = available_externally hidden constant i64 42"),
+  );
+  T.expectTrue(
+    BuildRunner.matchesSkipHelperSelector(
+      "/work/app/src/Wrappers.sk\n#shard:0",
+      "Wrappers.sk",
+    ),
+  );
+  T.expectTrue(
+    BuildRunner.matchesSkipHelperSelector(
+      "/work/app/src/Wrappers.sk",
+      "src/Wrappers.sk",
+    ),
+  );
+  T.expectFalse(
+    BuildRunner.matchesSkipHelperSelector(
+      "/work/app/src/Other.sk",
+      "Wrappers.sk",
+    ),
+  )
+}
+
+fun testRunnerIncrementalLlvmUnitWithInlineBc(): void {
+  tmpBase = Environ.varOpt("TMPDIR").default("/tmp");
+  tmpRoot = `${tmpBase}/skc_declbuild_llvm_${Time.time_ns()}`;
+  objDir = Path.join(tmpRoot, "objs");
+  BuildManifest.ensureDir(tmpRoot);
+
+  helperLl = Path.join(tmpRoot, "helper.ll");
+  unitLl = Path.join(tmpRoot, "unit.ll");
+  FileSystem.writeTextFile(
+    helperLl,
+    `define available_externally i64 @helper_add(i64 %a, i64 %b) {
+  %r = add i64 %a, %b
+  ret i64 %r
+}
+`,
+  );
+  FileSystem.writeTextFile(
+    unitLl,
+    `declare i64 @helper_add(i64, i64)
+define i64 @llvm_entry(i64 %x) {
+  %r = call i64 @helper_add(i64 %x, i64 10)
+  ret i64 %r
+}
+`,
+  );
+
+  target = System.subprocess(Array["llvm-config", "--host-target"])
+    .fromSuccess()
+    .stdout.trim();
+  plan = BuildPlan.Plan(
+    Array[BuildPlan.ModuleEntry("app", tmpRoot)],
+    Array[],
+    Array[],
+    Array[],
+    Array[
+      BuildPlan.LlvmTranslationUnit(
+        "app",
+        "ir_unit",
+        tmpRoot,
+        unitLl,
+        Array[helperLl],
+        false,
+        Array[],
+        Array["-O2"],
+        Some("generic"),
+      ),
+    ],
+  );
+  ctx = SKStore.Context::mcreate{};
+  opts = BuildRunner.BuildOptions(target, objDir);
+
+  // Cold build compiles the LLVM unit.
+  r1 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r1.recompiledLlvmUnits, 1);
+  T.expectEq(r1.skippedLlvmUnits, 0);
+  T.expectEq(r1.objectFiles.size(), 1);
+  T.expectTrue(FileSystem.exists(r1.objectFiles[0]));
+
+  // No-op rerun is a pure cache hit.
+  r2 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r2.recompiledLlvmUnits, 0);
+  T.expectEq(r2.skippedLlvmUnits, 1);
+
+  // Editing inline-bc invalidates and recompiles the LLVM unit.
+  FileSystem.writeTextFile(
+    helperLl,
+    `define available_externally i64 @helper_add(i64 %a, i64 %b) {
+  %r = add i64 %a, %b
+  %r2 = add i64 %r, 1
+  ret i64 %r2
+}
+`,
+  );
+  r3 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r3.recompiledLlvmUnits, 1);
+  T.expectEq(r3.skippedLlvmUnits, 0);
+
+  // Editing the .ll source invalidates and recompiles the LLVM unit.
+  FileSystem.writeTextFile(
+    unitLl,
+    `declare i64 @helper_add(i64, i64)
+define i64 @llvm_entry(i64 %x) {
+  %r = call i64 @helper_add(i64 %x, i64 20)
+  ret i64 %r
+}
+`,
+  );
+  r4 = BuildRunner.runPlan(ctx, plan, opts);
+  T.expectEq(r4.recompiledLlvmUnits, 1);
+  T.expectEq(r4.skippedLlvmUnits, 0);
+
+  _ = System.subprocess(Array["rm", "-rf", tmpRoot])
+}
+
 fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
   tests.set(
     "build",
@@ -1256,6 +1463,14 @@ fun register(tests: mutable Map<String, mutable Vector<T.Test>>): void {
       T.Test{
         name => "extern_multi_wave_ordering_and_removed_step_never_runs",
         func => () ~> testExternMultiWaveOrderingAndRemovedStepNeverRuns(),
+      },
+      T.Test{
+        name => "llvm_unit_descriptor_plan_and_helpers",
+        func => () ~> testLlvmUnitDescriptorPlanAndHelpers(),
+      },
+      T.Test{
+        name => "runner_incremental_llvm_unit_with_inline_bc",
+        func => () ~> testRunnerIncrementalLlvmUnitWithInlineBc(),
       },
     ],
   )

@@ -39,6 +39,19 @@ class DeclCUnit(
   depends_on_extern: Array<String> = Array[],
 ) uses Equality
 
+class DeclLlvmUnit(
+  name: String,
+  target: String = "all",
+  sources: Array<String> = Array[],
+  exclude: Array<String> = Array[],
+  inline_bc: Array<String> = Array[],
+  inline_runtime_bc: Bool = false,
+  inline_skip_helpers: Array<String> = Array[],
+  opt_flags: Array<String> = Array[],
+  cpu: ?String = None(),
+  depends_on_extern: Array<String> = Array[],
+) uses Equality
+
 class DeclResource(
   target: String = "all",
   files: Array<String> = Array[],
@@ -73,6 +86,7 @@ class DeclBuildSpec(
   resources: Array<DeclResource> = Array[],
   extern_steps: Array<DeclExternStep> = Array[],
   env: DeclEnvSpec = DeclEnvSpec(),
+  llvm_units: Array<DeclLlvmUnit> = Array[],
 ) uses Equality {
   static fun empty(): DeclBuildSpec {
     DeclBuildSpec()
@@ -85,7 +99,7 @@ class DeclBuildSpec(
       ctx = `${manifest_path}: [build]`;
       decl_expect_keys(
         bt,
-        Array["profiles", "target", "c", "resource", "extern", "env"],
+        Array["profiles", "target", "c", "llvm", "resource", "extern", "env"],
         ctx,
       );
       profiles = decl_str_array(bt, "profiles", ctx);
@@ -222,6 +236,46 @@ class DeclBuildSpec(
         })
       );
 
+      llvm_units = mutable Vector<DeclLlvmUnit>[];
+      bt.maybeGetArray("llvm").each(arr ->
+        arr.eachWithIndex((idx, item) -> {
+          sub = item.expectTable();
+          lctx = `${ctx}.llvm[${idx}]`;
+          decl_expect_keys(
+            sub,
+            Array[
+              "name",
+              "target",
+              "sources",
+              "exclude",
+              "inline-bc",
+              "inline-runtime-bc",
+              "inline-skip-helpers",
+              "opt-flags",
+              "cpu",
+              "depends-on-extern",
+            ],
+            lctx,
+          );
+          target = sub.maybeGetString("target").default("all");
+          decl_validate_target_pred(target, lctx);
+          llvm_units.push(
+            DeclLlvmUnit(
+              sub.getString("name"),
+              target,
+              decl_str_array(sub, "sources", lctx),
+              decl_str_array(sub, "exclude", lctx),
+              decl_str_array(sub, "inline-bc", lctx),
+              sub.maybeGetBool("inline-runtime-bc").default(false),
+              decl_str_array(sub, "inline-skip-helpers", lctx),
+              decl_str_array(sub, "opt-flags", lctx),
+              sub.maybeGetString("cpu"),
+              decl_str_array(sub, "depends-on-extern", lctx),
+            ),
+          )
+        })
+      );
+
       env_spec = bt.maybeGetTable("env") match {
       | None() -> DeclEnvSpec()
       | Some(et) ->
@@ -244,6 +298,7 @@ class DeclBuildSpec(
         resources.toArray(),
         extern_steps.toArray(),
         env_spec,
+        llvm_units.toArray(),
       )
     }
   }
@@ -814,6 +869,7 @@ private fun emit_declarative_plan_toml(
   sb = mutable Vector<String>[];
   extern_blocks = mutable Vector<String>[];
   c_blocks = mutable Vector<String>[];
+  llvm_blocks = mutable Vector<String>[];
   res_blocks = mutable Vector<String>[];
   seen_res_syms = mutable UnorderedSet<String>[];
 
@@ -1071,6 +1127,41 @@ private fun emit_declarative_plan_toml(
       }
     };
 
+    // [[llvm]] external LLVM IR units.
+    for (lu in spec.llvm_units) {
+      if (!target_matches(lu.target, target_triple)) continue;
+      llvm_srcs = decl_expand_globs(root, lu.sources, lu.exclude);
+      inline_bc = lu.inline_bc.map(p -> decl_resolve(root, p));
+      for (src in llvm_srcs) {
+        lb = mutable Vector<String>[];
+        lb.push("[[llvm]]\n");
+        lb.push(`module = ${decl_toml_str(pkg.name())}\n`);
+        lb.push(`name = ${decl_toml_str(lu.name)}\n`);
+        lb.push(`base-dir = ${decl_toml_str(norm_root)}\n`);
+        lb.push(`source = ${decl_toml_str(src)}\n`);
+        if (!inline_bc.isEmpty()) {
+          lb.push(`inline-bc = ${decl_toml_arr(inline_bc)}\n`)
+        };
+        if (lu.inline_runtime_bc) lb.push("inline-runtime-bc = true\n");
+        if (!lu.inline_skip_helpers.isEmpty()) {
+          lb.push(
+            `inline-skip-helpers = ${decl_toml_arr(lu.inline_skip_helpers)}\n`,
+          )
+        };
+        if (!lu.opt_flags.isEmpty()) {
+          lb.push(`opt-flags = ${decl_toml_arr(lu.opt_flags)}\n`)
+        };
+        lu.cpu.each(c -> lb.push(`cpu = ${decl_toml_str(c)}\n`));
+        if (!lu.depends_on_extern.isEmpty()) {
+          lb.push(
+            `depends-on-extern = ${decl_toml_arr(lu.depends_on_extern)}\n`,
+          )
+        };
+        lb.push("\n");
+        llvm_blocks.push(lb.join(""))
+      }
+    };
+
     // [[resource]] files.
     for (res in spec.resources) {
       if (!target_matches(res.target, target_triple)) continue;
@@ -1097,7 +1188,12 @@ private fun emit_declarative_plan_toml(
     }
   };
 
-  sb.concat(extern_blocks).concat(c_blocks).concat(res_blocks).join("")
+  sb
+    .concat(extern_blocks)
+    .concat(c_blocks)
+    .concat(llvm_blocks)
+    .concat(res_blocks)
+    .join("")
 }
 
 // Computes a deterministic content-hashed fingerprint input for a package using

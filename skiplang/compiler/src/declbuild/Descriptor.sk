@@ -83,6 +83,19 @@ class CUnitDescriptor(
   pkgConfig: Array<String> = Array[],
 ) uses Equality
 
+class LlvmUnitDescriptor(
+  name: String,
+  target: TargetPredicate = TargetAll(),
+  sources: Array<String> = Array[],
+  exclude: Array<String> = Array[],
+  inlineBc: Array<String> = Array[],
+  inlineRuntimeBc: Bool = false,
+  inlineSkipHelpers: Array<String> = Array[],
+  optFlags: Array<String> = Array[],
+  cpu: ?String = None(),
+  dependsOnExtern: Array<String> = Array[],
+) uses Equality
+
 class ResourceDescriptor(
   target: TargetPredicate = TargetAll(),
   files: Array<String> = Array[],
@@ -101,6 +114,7 @@ class ModuleDescriptor(
   sources: Array<String> = Array[],
   targets: Array<TargetOverride> = Array[],
   cUnits: Array<CUnitDescriptor> = Array[],
+  llvmUnits: Array<LlvmUnitDescriptor> = Array[],
   resources: Array<ResourceDescriptor> = Array[],
   env: EnvDescriptor = EnvDescriptor(),
 ) uses Equality {
@@ -116,6 +130,10 @@ class ModuleDescriptor(
 
   fun activeCUnits(targetTriple: String): Array<CUnitDescriptor> {
     this.cUnits.filter(u -> u.target.matches(targetTriple))
+  }
+
+  fun activeLlvmUnits(targetTriple: String): Array<LlvmUnitDescriptor> {
+    this.llvmUnits.filter(u -> u.target.matches(targetTriple))
   }
 
   fun activeResources(targetTriple: String): Array<ResourceDescriptor> {
@@ -360,6 +378,52 @@ private fun parseEnv(table: TOML.Table, descriptorPath: String): EnvDescriptor {
   EnvDescriptor(gitCommitHash, vars.chill())
 }
 
+private fun parseLlvmUnit(
+  table: TOML.Table,
+  index: Int,
+  path: String,
+): LlvmUnitDescriptor {
+  ctx = `${path}: [[llvm]][${index}]`;
+  expectNoUnknownKeys(
+    table,
+    Array[
+      "name",
+      "target",
+      "sources",
+      "exclude",
+      "inline-bc",
+      "inline-runtime-bc",
+      "inline-skip-helpers",
+      "opt-flags",
+      "cpu",
+      "depends-on-extern",
+    ],
+    ctx,
+  );
+  name = getOptionalString(table, "name", ctx) match {
+  | Some(n) ->
+    validateIdentifier(n, ctx);
+    n
+  | None() -> throw Error(`${ctx}: missing required non-empty 'name'`)
+  };
+  target = getOptionalString(table, "target", ctx) match {
+  | None() -> TargetAll()
+  | Some(t) -> TargetPredicate::parse(t)
+  };
+  LlvmUnitDescriptor(
+    name,
+    target,
+    getStringArray(table, "sources", ctx),
+    getStringArray(table, "exclude", ctx),
+    getStringArray(table, "inline-bc", ctx),
+    getOptionalBool(table, "inline-runtime-bc", ctx),
+    getStringArray(table, "inline-skip-helpers", ctx),
+    getStringArray(table, "opt-flags", ctx),
+    getOptionalString(table, "cpu", ctx),
+    getStringArray(table, "depends-on-extern", ctx),
+  )
+}
+
 fun parse(source: String, descriptorPath: String): ModuleDescriptor {
   root = try {
     TOML.decode(source)
@@ -370,7 +434,7 @@ fun parse(source: String, descriptorPath: String): ModuleDescriptor {
   };
   expectNoUnknownKeys(
     root,
-    Array["module", "c", "resource", "env"],
+    Array["module", "c", "llvm", "resource", "env"],
     descriptorPath,
   );
   modTable = root.maybeGet("module") match {
@@ -422,6 +486,21 @@ fun parse(source: String, descriptorPath: String): ModuleDescriptor {
   | Some(_) -> throw Error(`${descriptorPath}: 'c' must be an array of tables`)
   };
 
+  llvmUnits = mutable Vector<LlvmUnitDescriptor>[];
+  root.maybeGet("llvm") match {
+  | None() -> void
+  | Some(TOML.Array(items)) ->
+    items.eachWithIndex((idx, item) ->
+      item match {
+      | t @ TOML.Table _ ->
+        llvmUnits.push(parseLlvmUnit(t, idx, descriptorPath))
+      | _ -> throw Error(`${descriptorPath}: [[llvm]][${idx}] must be a table`)
+      }
+    )
+  | Some(_) ->
+    throw Error(`${descriptorPath}: 'llvm' must be an array of tables`)
+  };
+
   resources = mutable Vector<ResourceDescriptor>[];
   root.maybeGet("resource") match {
   | None() -> void
@@ -453,6 +532,7 @@ fun parse(source: String, descriptorPath: String): ModuleDescriptor {
     sources,
     targets.toArray(),
     cUnits.toArray(),
+    llvmUnits.toArray(),
     resources.toArray(),
     env,
   )

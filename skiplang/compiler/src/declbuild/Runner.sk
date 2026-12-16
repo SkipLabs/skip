@@ -33,7 +33,7 @@ private fun dirName(sub: String): SKStore.DirName {
   SKStore.DirName::create(`/declbuild/${sub}/`)
 }
 
-private const kGraphRegisteredKey: String = "DECLBUILD_PLAN_GRAPH_REGISTERED_V3";
+private const kGraphRegisteredKey: String = "DECLBUILD_PLAN_GRAPH_REGISTERED_V4";
 
 // ---------------------------------------------------------------------------
 // SKStore File types
@@ -43,6 +43,7 @@ class BuildConfigFile(
   targetTriple: String,
   objDir: String,
   pic: Bool,
+  debugInfo: Bool,
   verbose: Bool,
   skcVersion: String,
   cc: String,
@@ -160,6 +161,39 @@ class CompiledResourceFile(
   refreshRev: Int,
 ) extends SKStore.File
 
+class LlvmUnitSpecFile(
+  unit: BuildPlan.LlvmTranslationUnit,
+  extraInlineBc: Array<String> = Array[],
+) extends SKStore.File
+
+class LlvmCompileJobFile(
+  moduleName: String,
+  unitName: String,
+  baseDir: String,
+  srcPath: String,
+  inlineBcPaths: Array<String>,
+  inputHash: String,
+  objPath: String,
+  tmpDir: String,
+  compiler: String,
+  targetTriple: String,
+  optFlags: Array<String>,
+  cpu: ?String,
+  pic: Bool,
+  debugInfo: Bool,
+  verbose: Bool,
+  refreshRev: Int,
+) extends SKStore.File
+
+class CompiledLlvmObjFile(
+  moduleName: String,
+  srcPath: String,
+  inputHash: String,
+  objPath: String,
+  objHash: String,
+  refreshRev: Int,
+) extends SKStore.File
+
 // ---------------------------------------------------------------------------
 // Public options & execution result
 // ---------------------------------------------------------------------------
@@ -174,6 +208,7 @@ class BuildOptions(
   debugInfo: Bool = false,
   pic: Bool = false,
   verbose: Bool = false,
+  sysroot: ?String = None(),
   skcVersion: String = #env ("SKARGO_PKG_VERSION"),
 }
 
@@ -198,6 +233,10 @@ class BuildResult(
   skippedCUnits: Int,
   recompiledResources: Int,
   skippedResources: Int,
+  recompiledLlvmUnits: Int = 0,
+  skippedLlvmUnits: Int = 0,
+  deferredLlvmUnits: Array<BuildPlan.LlvmTranslationUnit> = Array[],
+  options: ?BuildOptions = None(),
 )
 
 private class ExternWaveHandles(
@@ -255,6 +294,10 @@ private class Handles(
   resJobs: SKStore.EHandle<SKStore.SID, ResourceJobFile>,
   resObjects: SKStore.EHandle<SKStore.SID, CompiledResourceFile>,
   resObjectsFeed: SKStore.FeedHandle<SKStore.SID, CompiledResourceFile>,
+  llvmSpecs: SKStore.EHandle<SKStore.SID, LlvmUnitSpecFile>,
+  llvmJobs: SKStore.EHandle<SKStore.SID, LlvmCompileJobFile>,
+  llvmObjects: SKStore.EHandle<SKStore.SID, CompiledLlvmObjFile>,
+  llvmObjectsFeed: SKStore.FeedHandle<SKStore.SID, CompiledLlvmObjFile>,
 ) {
   static fun named(): Handles {
     Handles(
@@ -342,6 +385,26 @@ private class Handles(
         SKStore.SID::keyType,
         CompiledResourceFile::type,
         dirName("res/objects_feed"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        LlvmUnitSpecFile::type,
+        dirName("llvm/specs"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        LlvmCompileJobFile::type,
+        dirName("llvm/jobs"),
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        CompiledLlvmObjFile::type,
+        dirName("llvm/objects"),
+      ),
+      SKStore.FeedHandle(
+        SKStore.SID::keyType,
+        CompiledLlvmObjFile::type,
+        dirName("llvm/objects_feed"),
       ),
     )
   }
@@ -480,13 +543,14 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     context.maybeGetDir(n.config.dirName).isSome() &&
     context.maybeGetDir(n.externOutputs.dirName).isSome() &&
     context.maybeGetFeedDir(n.cObjectsFeed.dirName).isSome() &&
-    context.maybeGetFeedDir(n.resObjectsFeed.dirName).isSome()
+    context.maybeGetFeedDir(n.resObjectsFeed.dirName).isSome() &&
+    context.maybeGetFeedDir(n.llvmObjectsFeed.dirName).isSome()
   ) {
     return n
   };
 
-  // Cleanly tear down any legacy V1/V2 /declbuild/ directories before
-  // registering the V3 reactive graph so upgrading an older state.db never hits
+  // Cleanly tear down any legacy V1/V2/V3 /declbuild/ directories before
+  // registering the V4 reactive graph so upgrading an older state.db never hits
   // duplicate mkdir errors (P2-12, P3-1).
   wIdx = 0;
   while (
@@ -500,6 +564,9 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     !wIdx = wIdx + 1
   };
   for (oldDir in Array[
+    n.llvmObjects.dirName,
+    n.llvmJobs.dirName,
+    n.llvmSpecs.dirName,
     n.resObjects.dirName,
     n.resJobs.dirName,
     n.resSpecs.dirName,
@@ -575,6 +642,12 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     SKStore.SID::keyType,
     ResourceSpecFile::type,
     n.resSpecs.dirName,
+    Array[],
+  );
+  llvmSpecs = context.mkdir(
+    SKStore.SID::keyType,
+    LlvmUnitSpecFile::type,
+    n.llvmSpecs.dirName,
     Array[],
   );
 
@@ -1028,6 +1101,97 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     kCompileWorkers,
   );
 
+  // Phase C.5: External LLVM IR units (.ll / .bc)
+  llvmJobs = llvmSpecs.map(
+    SKStore.SID::keyType,
+    LlvmCompileJobFile::type,
+    context,
+    n.llvmJobs.dirName,
+    (ctx, writer, key, values) ~> {
+      spec = values.first;
+      unit = spec.unit;
+      cfg = config.get(ctx, SKStore.IID(0));
+      refreshRev = refresh.maybeGet(ctx, key).map(f -> f.value).default(0);
+      normSrc = Path.normalize(unit.source);
+      srcHash = files.maybeGet(ctx, SKStore.SID(normSrc)) match {
+      | Some(b) -> b.contentHash
+      | None() -> "missing"
+      };
+      allInlinePaths = mutable Vector<String>[];
+      seenInline = mutable UnorderedSet<String>[];
+      for (p in unit.inlineBc) {
+        np = Path.normalize(p);
+        if (seenInline.maybeInsert(np)) allInlinePaths.push(np)
+      };
+      for (p in spec.extraInlineBc) {
+        np = Path.normalize(p);
+        if (seenInline.maybeInsert(np)) allInlinePaths.push(np)
+      };
+      hashParts = mutable Vector<String>[
+        cfg.toolchainHash,
+        cfg.cc,
+        cfg.targetTriple,
+        if (cfg.pic) "pic" else "nopic",
+        if (cfg.debugInfo) "dbg" else "nodbg",
+        unit.cpu.default(""),
+        `src:${srcHash}`,
+      ];
+      for (fl in unit.optFlags) hashParts.push(`opt:${fl}`);
+      for (ip in allInlinePaths) {
+        ih = files.maybeGet(ctx, SKStore.SID(ip)) match {
+        | Some(b) -> b.contentHash
+        | None() -> "missing"
+        };
+        hashParts.push(`inline:${ip}:${ih}`)
+      };
+      inputHash = BuildManifest.hashTaggedList("llvm", hashParts.toArray());
+      llvmObjDir = Path.join(cfg.objDir, "llvm");
+      llvmTmpDir = Path.join(llvmObjDir, "tmp");
+      base = BuildResources.symbolName(
+        `${unit.moduleName}_${unit.unitName}_${Path.basename(
+          normSrc,
+        )}_${BuildManifest.shortHash(
+          `${unit.moduleName}\0${unit.unitName}\0${normSrc}`,
+        )}`,
+      );
+      objPath = Path.normalize(Path.join(llvmObjDir, `${base}.o`));
+      writer.set(
+        key,
+        LlvmCompileJobFile(
+          unit.moduleName,
+          unit.unitName,
+          unit.baseDir,
+          normSrc,
+          allInlinePaths.toArray(),
+          inputHash,
+          objPath,
+          llvmTmpDir,
+          cfg.cc,
+          cfg.targetTriple,
+          unit.optFlags,
+          unit.cpu,
+          cfg.pic,
+          cfg.debugInfo,
+          cfg.verbose,
+          refreshRev,
+        ),
+      )
+    },
+  );
+
+  llvmObjects = llvmJobs.parallelMap(
+    SKStore.SID::keyType,
+    CompiledLlvmObjFile::type,
+    context,
+    n.llvmObjects.dirName,
+    (_reader, writer, key, values) ~> {
+      if (values.isEmpty()) return void;
+      writer.set(key, executeLlvmCompileJob(values[0]))
+    },
+    None(),
+    kCompileWorkers,
+  );
+
   cObjectsFeed = if (context.maybeGetFeedDir(n.cObjectsFeed.dirName).isSome()) {
     n.cObjectsFeed.rebind(context, cObjects);
     n.cObjectsFeed
@@ -1041,6 +1205,19 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     n.resObjectsFeed
   } else {
     SKStore.FeedHandle::create(context, n.resObjectsFeed.dirName, resObjects, 8)
+  };
+  llvmObjectsFeed = if (
+    context.maybeGetFeedDir(n.llvmObjectsFeed.dirName).isSome()
+  ) {
+    n.llvmObjectsFeed.rebind(context, llvmObjects);
+    n.llvmObjectsFeed
+  } else {
+    SKStore.FeedHandle::create(
+      context,
+      n.llvmObjectsFeed.dirName,
+      llvmObjects,
+      8,
+    )
   };
 
   context.setPersistent(kGraphRegisteredKey, SKStore.BoolFile(true));
@@ -1062,6 +1239,10 @@ private fun ensureGraph(context: mutable SKStore.Context): Handles {
     resJobs,
     resObjects,
     resObjectsFeed,
+    llvmSpecs,
+    llvmJobs,
+    llvmObjects,
+    llvmObjectsFeed,
   )
 }
 
@@ -1308,6 +1489,374 @@ private fun executeResourceJob(job: ResourceJobFile): CompiledResourceFile {
   )
 }
 
+private fun resolveRuntimeBcPath(
+  options: BuildOptions,
+  unit: BuildPlan.LlvmTranslationUnit,
+): String {
+  Environ.varOpt("SKC_RUNTIME_BC") match {
+  | Some(p) if (!p.isEmpty()) ->
+    norm = Path.normalize(p);
+    if (!FileSystem.exists(norm)) {
+      throw Error(
+        `LLVM unit '${unit.unitName}' (${
+          unit.moduleName
+        }): SKC_RUNTIME_BC points to missing file '${norm}'`,
+      )
+    };
+    return norm
+  | _ -> void
+  };
+  bcName = if (options.targetTriple.startsWith("wasm")) {
+    "libskip_runtime32.bc"
+  } else {
+    "libskip_runtime64.bc"
+  };
+  options.sysroot match {
+  | Some(sr) ->
+    candidates = Array[
+      Path.join(sr, bcName),
+      Path.join(Path.join(sr, "lib"), bcName),
+    ];
+    for (cand in candidates) {
+      norm = Path.normalize(cand);
+      if (FileSystem.exists(norm)) return norm
+    }
+  | None() -> void
+  };
+  throw Error(
+    `LLVM unit '${unit.unitName}' (${
+      unit.moduleName
+    }) set inline-runtime-bc = true, but '${bcName}' was not found (checked SKC_RUNTIME_BC and sysroot)`,
+  )
+}
+
+private fun llvmCpuArgs(targetTriple: String, cpuOpt: ?String): Array<String> {
+  cpuOpt match {
+  | None() -> Array[]
+  | Some(cpu) if (cpu.isEmpty() || cpu == "generic") -> Array[]
+  | Some(cpu) -> Config.clangCpuArgsForTarget(targetTriple, Some(cpu))
+  }
+}
+
+private fun executeLlvmCompileJob(
+  job: LlvmCompileJobFile,
+): CompiledLlvmObjFile {
+  stampPath = `${job.objPath}.stamp`;
+  if (
+    FileSystem.exists(job.objPath) &&
+    FileSystem.exists(stampPath) &&
+    FileSystem.readTextFile(stampPath) == job.inputHash
+  ) {
+    objHash = BuildManifest.hashFileOnDisk(job.objPath);
+    return CompiledLlvmObjFile(
+      job.moduleName,
+      job.srcPath,
+      job.inputHash,
+      job.objPath,
+      objHash,
+      job.refreshRev,
+    )
+  };
+  if (!FileSystem.exists(job.srcPath)) {
+    throw Error(
+      `LLVM unit '${job.unitName}' (${
+        job.moduleName
+      }): source file not found: '${job.srcPath}'`,
+    )
+  };
+  compileInput = if (job.inlineBcPaths.isEmpty()) {
+    job.srcPath
+  } else {
+    BuildManifest.ensureDir(job.tmpDir);
+    linkedBc = Path.join(job.tmpDir, `${Path.basename(job.objPath)}.linked.bc`);
+    linkArgs = mutable Vector<String>[
+      "llvm-link",
+      "--only-needed",
+      "--suppress-warnings",
+      "-o",
+      linkedBc,
+      job.srcPath,
+    ];
+    for (ip in job.inlineBcPaths) {
+      if (!FileSystem.exists(ip)) {
+        throw Error(
+          `LLVM unit '${job.unitName}' (${
+            job.moduleName
+          }): inline bitcode file not found: '${ip}'`,
+        )
+      };
+      linkArgs.push(ip)
+    };
+    if (job.verbose) {
+      print_error(`[declbuild] ${linkArgs.join(" ")}`)
+    };
+    lp = System.subprocess(linkArgs.toArray()) match {
+    | Success(proc) -> proc
+    | Failure(err) ->
+      throw Error(
+        `Failed to spawn llvm-link for '${job.srcPath}' (${
+          job.moduleName
+        }): ${err.getMessage()}`,
+      )
+    };
+    if (!lp.success()) {
+      throw Error(
+        `Failed to llvm-link '${job.srcPath}' (${job.moduleName}):\n${
+          lp.stderr
+        }`,
+      )
+    };
+    linkedBc
+  };
+
+  isWasm = job.targetTriple.startsWith("wasm");
+  clangArgs = mutable Vector<String>[
+    job.compiler,
+    `--target=${job.targetTriple}`,
+    "-Wno-override-module",
+    "-c",
+  ];
+  for (fl in job.optFlags) clangArgs.push(fl);
+  for (ca in llvmCpuArgs(job.targetTriple, job.cpu)) clangArgs.push(ca);
+  if (!isWasm) {
+    clangArgs.push("-mllvm");
+    clangArgs.push("-trap-unreachable");
+    clangArgs.push("-mllvm");
+    clangArgs.push("-no-trap-after-noreturn")
+  };
+  if (job.pic && !isWasm) clangArgs.push("-fPIC");
+  if (job.debugInfo) clangArgs.push("-g");
+  clangArgs.push(compileInput);
+  clangArgs.push("-o");
+  clangArgs.push(job.objPath);
+  if (job.verbose) {
+    print_error(`[declbuild] ${clangArgs.join(" ")}`)
+  };
+  p = System.subprocess(clangArgs.toArray()) match {
+  | Success(proc) -> proc
+  | Failure(err) ->
+    throw Error(
+      `Failed to spawn compiler '${job.compiler}' for LLVM unit '${
+        job.srcPath
+      }' (${job.moduleName}): ${err.getMessage()}`,
+    )
+  };
+  if (!p.success()) {
+    throw Error(
+      `Failed to compile LLVM unit '${job.srcPath}' (${job.moduleName}):\n${
+        p.stderr
+      }`,
+    )
+  };
+  if (compileInput != job.srcPath && FileSystem.exists(compileInput)) {
+    _ = System.subprocess(Array["rm", "-f", "--", compileInput])
+  };
+  FileSystem.writeTextFile(stampPath, job.inputHash);
+  objHash = BuildManifest.hashFileOnDisk(job.objPath);
+  CompiledLlvmObjFile(
+    job.moduleName,
+    job.srcPath,
+    job.inputHash,
+    job.objPath,
+    objHash,
+    job.refreshRev,
+  )
+}
+
+// Rewrites Skip-emitted LLVM IR definitions to `available_externally` so
+// `llvm-link --only-needed` can inline helper bodies into external `[[llvm]]`
+// modules without creating duplicate symbol definitions at the final link.
+fun makeAvailableExternallyIr(irText: String): String {
+  lines = irText.split("\n");
+  out = mutable Vector<String>[];
+  for (line in lines) {
+    if (line.startsWith("define ")) {
+      rest = line.stripPrefix("define ");
+      if (
+        rest.startsWith("available_externally ") ||
+        rest.startsWith("internal ") ||
+        rest.startsWith("private ") ||
+        rest.startsWith("linkonce_odr ") ||
+        rest.startsWith("linkonce ") ||
+        rest.startsWith("weak_odr ") ||
+        rest.startsWith("weak ")
+      ) {
+        out.push(line)
+      } else {
+        out.push(`define available_externally ${rest}`)
+      }
+    } else if (line.startsWith("@") && line.contains(" = hidden ")) {
+      out.push(line.replace(" = hidden ", " = available_externally hidden "))
+    } else {
+      out.push(line)
+    }
+  };
+  out.join("\n")
+}
+
+// Matches a Skip shard key from `ReactiveLink` (e.g. `/abs/path/foo.sk` or
+// `/abs/path/foo.sk\n#shard:0`) against an `inline-skip-helpers` selector
+// (exact path, relative suffix, or basename).
+fun matchesSkipHelperSelector(shardKey: String, selector: String): Bool {
+  // Strip any `\n#solo:...` / `\n#shard:...` suffix added by ReactiveLink.
+  baseKey = shardKey.split("\n")[0];
+  normSel = Path.normalize(selector);
+  if (baseKey == normSel || baseKey == selector) return true;
+  if (baseKey.endsWith("/" + selector) || baseKey.endsWith("/" + normSel)) {
+    return true
+  };
+  Path.basename(baseKey) == selector
+}
+
+// Compiles deferred `[[llvm]]` units that requested `inline-skip-helpers` once
+// the reactive Skip backend has emitted its per-shard LLVM IR texts.
+fun runDeferredLlvmUnits(
+  context: mutable SKStore.Context,
+  units: Array<BuildPlan.LlvmTranslationUnit>,
+  skipShardTexts: Array<(String, String)>,
+  options: BuildOptions,
+): Array<String> {
+  if (units.isEmpty()) return Array[];
+  absObjDir = Path.normalize(Path.resolve(options.objDir));
+  llvmDir = Path.join(absObjDir, "llvm");
+  helpersDir = Path.join(llvmDir, "helpers");
+  BuildManifest.ensureDir(helpersDir);
+
+  h = ensureGraph(context);
+  now = Time.time_ms() / 1000;
+
+  // Populate `/declbuild/config/` when running in a fresh ephemeral Context
+  // (e.g. from `ReactivePipeline.emitAndLink` during deferred helper inlining).
+  if (h.config.unsafeMaybeGet(context, SKStore.IID(0)).isNone()) {
+    cc = "clang";
+    ccVer = detectCompilerVersion(cc);
+    tcHash = BuildManifest.hashTaggedList(
+      "toolchain",
+      Array[options.skcVersion, options.targetTriple, `${cc}=${ccVer}`],
+    );
+    h.config.writeArray(
+      context,
+      SKStore.IID(0),
+      Array[
+        BuildConfigFile(
+          options.targetTriple,
+          absObjDir,
+          options.pic,
+          options.debugInfo,
+          options.verbose,
+          options.skcVersion,
+          cc,
+          ccVer,
+          tcHash,
+        ),
+      ],
+    )
+  };
+
+  // Materialize each distinct `inline-skip-helpers` set to a content-hashed
+  // `.ll` file with `available_externally` definitions. Unchanged helper sets
+  // keep the exact same file and content hash so `.stamp` hits skip rebuilds.
+  helperCache = mutable Map<String, Array<String>>[];
+  extraByUnit = mutable Vector<Array<String>>[];
+  for (u in units) {
+    extras = mutable Vector<String>[];
+    if (u.inlineRuntimeBc) {
+      rtPath = resolveRuntimeBcPath(options, u);
+      extras.push(rtPath);
+      _ = syncFile(context, h, rtPath, false, now)
+    };
+    if (!u.inlineSkipHelpers.isEmpty()) {
+      selKey = u.inlineSkipHelpers.join("\0");
+      helperPaths = helperCache.maybeGet(selKey) match {
+      | Some(ps) -> ps
+      | None() ->
+        matched = mutable Vector<(String, String)>[];
+        for ((shardKey, text) in skipShardTexts) {
+          if (
+            u.inlineSkipHelpers.any(sel ->
+              matchesSkipHelperSelector(shardKey, sel)
+            )
+          ) {
+            matched.push((shardKey, text))
+          }
+        };
+        if (matched.isEmpty()) {
+          throw Error(
+            `LLVM unit '${u.unitName}' (${
+              u.moduleName
+            }): inline-skip-helpers matched no emitted Skip shard (${u.inlineSkipHelpers.join(
+              ", ",
+            )})`,
+          )
+        };
+        matched.sortBy(p ~> p.i0);
+        written = mutable Vector<String>[];
+        for ((shardKey, text) in matched) {
+          aeText = makeAvailableExternallyIr(text);
+          fileName = `helper_${BuildManifest.shortHash(shardKey)}.ll`;
+          helperPath = Path.normalize(Path.join(helpersDir, fileName));
+          if (
+            !FileSystem.exists(helperPath) ||
+            FileSystem.readTextFile(helperPath) != aeText
+          ) {
+            FileSystem.writeTextFile(helperPath, aeText)
+          };
+          _ = syncFile(context, h, helperPath, false, now);
+          written.push(helperPath)
+        };
+        ps = written.toArray();
+        helperCache.set(selKey, ps);
+        ps
+      };
+      for (hp in helperPaths) extras.push(hp)
+    };
+    extraByUnit.push(extras.toArray())
+  };
+
+  // Merge deferred specs into `/declbuild/llvm/specs/` alongside any immediate
+  // specs already present, then drain `/declbuild/llvm/`.
+  specs = mutable Vector<(SKStore.SID, LlvmUnitSpecFile)>[];
+  deferredKeys = mutable UnorderedSet<String>[];
+  for ((k, vals) in h.llvmSpecs.items(context)) {
+    for (v in vals) specs.push((k, v))
+  };
+  units.eachWithIndex((idx, u) -> {
+    lKey = SKStore.SID(`llvm:${u.moduleName}:${u.unitName}:${u.source}`);
+    _ = deferredKeys.maybeInsert(lKey.value);
+    _ = syncFile(context, h, u.source, false, now);
+    for (ip in u.inlineBc) _ = syncFile(context, h, ip, false, now);
+    specs.push((lKey, LlvmUnitSpecFile(u, extraByUnit[idx])))
+  });
+  syncSpecsDir(context, h.llvmSpecs, specs.toArray());
+
+  for ((k, objs) in h.llvmObjects.items(context)) {
+    if (deferredKeys.contains(k.value)) {
+      for (o in objs) {
+        if (!FileSystem.exists(o.objPath)) bumpRefresh(context, h.refresh, k)
+      }
+    }
+  };
+
+  updateDeclBuild(context, dirName ~>
+    dirName.toString().startsWith("/declbuild/llvm/")
+  );
+
+  outObjs = mutable Vector<String>[];
+  for (u in units) {
+    lKey = SKStore.SID(`llvm:${u.moduleName}:${u.unitName}:${u.source}`);
+    h.llvmObjects.unsafeMaybeGet(context, lKey) match {
+    | Some(o) -> outObjs.push(o.objPath)
+    | None() ->
+      throw Error(
+        `Deferred LLVM unit '${u.unitName}' (${
+          u.moduleName
+        }) produced no object for '${u.source}'`,
+      )
+    }
+  };
+  outObjs.toArray()
+}
+
 // ---------------------------------------------------------------------------
 // Input synchronization helpers (kRacyMtime-guarded stat cache -> SKStore)
 // ---------------------------------------------------------------------------
@@ -1532,6 +2081,7 @@ fun runPlan(
   BuildManifest.ensureDir(Path.join(absObjDir, "extern"));
   BuildManifest.ensureDir(Path.join(absObjDir, "c"));
   BuildManifest.ensureDir(Path.join(absObjDir, "resources"));
+  BuildManifest.ensureDir(Path.join(absObjDir, "llvm"));
 
   // 1. Write config input (SKStore cuts off when unchanged).
   // Fingerprint every distinct C/C++ compiler used by the plan (full `--version`
@@ -1566,6 +2116,7 @@ fun runPlan(
         options.targetTriple,
         absObjDir,
         options.pic,
+        options.debugInfo,
         options.verbose,
         options.skcVersion,
         resCompiler,
@@ -1890,6 +2441,66 @@ fun runPlan(
   };
 
   // -------------------------------------------------------------------------
+  // Phase B.5: External LLVM IR units (`[[llvm]]`) without Skip helper inlining
+  // (units with `inline-skip-helpers` are deferred until Skip IR is emitted).
+  // -------------------------------------------------------------------------
+  deferredLlvmUnits = mutable Vector<BuildPlan.LlvmTranslationUnit>[];
+  llvmEntries = mutable Vector<(SKStore.SID, LlvmUnitSpecFile)>[];
+  activeLlvmKeys = mutable UnorderedSet<String>[];
+  for (u in plan.llvmUnits) {
+    if (!u.inlineSkipHelpers.isEmpty()) {
+      _ = syncFile(context, h, u.source, false, now);
+      for (ip in u.inlineBc) _ = syncFile(context, h, ip, false, now);
+      deferredLlvmUnits.push(u);
+      continue
+    };
+    lKey = SKStore.SID(`llvm:${u.moduleName}:${u.unitName}:${u.source}`);
+    _ = activeLlvmKeys.maybeInsert(lKey.value);
+    _ = syncFile(context, h, u.source, false, now);
+    for (ip in u.inlineBc) _ = syncFile(context, h, ip, false, now);
+    extras = if (u.inlineRuntimeBc) {
+      rtPath = resolveRuntimeBcPath(options, u);
+      _ = syncFile(context, h, rtPath, false, now);
+      Array[rtPath]
+    } else {
+      Array<String>[]
+    };
+    llvmEntries.push((lKey, LlvmUnitSpecFile(u, extras)))
+  };
+  syncSpecsDir(context, h.llvmSpecs, llvmEntries.toArray());
+
+  for ((k, objs) in h.llvmObjects.items(context)) {
+    for (o in objs) {
+      if (!FileSystem.exists(o.objPath)) bumpRefresh(context, h.refresh, k)
+    }
+  };
+
+  llvmCompileTick = context.getTick();
+  updateDeclBuild(context, dirName ~>
+    dirName.toString().startsWith("/declbuild/llvm/")
+  );
+  totalLlvm = h.llvmObjects.size(context);
+  recompiledLlvm = h.llvmObjectsFeed.changesAfter(
+    context,
+    llvmCompileTick,
+  ) match {
+  | SKStore.FeedReset _ -> totalLlvm
+  | SKStore.FeedDelta(ks, _) ->
+    ks
+      .filter(k -> h.llvmObjects.unsafeMaybeGet(context, k).isSome())
+      .collect(Array)
+      .size()
+  };
+  skippedLlvm = max(0, totalLlvm - recompiledLlvm);
+
+  llvmObjsByMod = mutable Map<String, mutable Vector<CompiledLlvmObjFile>>[];
+  for ((_, objs) in h.llvmObjects.items(context)) {
+    for (o in objs) {
+      llvmObjsByMod.getOrAdd(o.moduleName, () -> mutable Vector[]).push(o)
+    }
+  };
+
+  // -------------------------------------------------------------------------
   // Phase C: Binary resources + content-hashed wasm version symbols
   // -------------------------------------------------------------------------
   cObjsByMod = mutable Map<String, mutable Vector<CompiledObjFile>>[];
@@ -1962,6 +2573,13 @@ fun runPlan(
         seedParts.push(`c:${relativeToBase(o.srcPath, m.baseDir)}:${o.objHash}`)
       }
     );
+    llvmObjsByMod.maybeGet(m.name).each(objs ->
+      for (o in objs.sortedBy(x ~> x.srcPath)) {
+        seedParts.push(
+          `llvm:${relativeToBase(o.srcPath, m.baseDir)}:${o.objHash}`,
+        )
+      }
+    );
     extOutsByMod.maybeGet(m.name).each(outs ->
       for (o in outs.sortedBy(x ~> x.name)) {
         for ((lp, lh) in o.linkLibs) {
@@ -2000,10 +2618,11 @@ fun runPlan(
   };
   syncSpecsDir(context, h.resSpecs, resEntries.toArray());
 
-  // Clean up dead refresh entries for removed extern/C/resource specs.
+  // Clean up dead refresh entries for removed extern/C/LLVM/resource specs.
   allActiveKeys = mutable UnorderedSet<String>[];
   for (k in activeExtKeys) _ = allActiveKeys.maybeInsert(k);
   for (k in activeCKeys) _ = allActiveKeys.maybeInsert(k);
+  for (k in activeLlvmKeys) _ = allActiveKeys.maybeInsert(k);
   for (k in activeResKeys) _ = allActiveKeys.maybeInsert(k);
   pruneStaleKeys(context, h.refresh, allActiveKeys);
 
@@ -2153,6 +2772,16 @@ fun runPlan(
       }
     );
 
+    // LLVM objects belonging to this module (sorted deterministically by srcPath).
+    llvmObjsByMod.maybeGet(m.name).each(objs ->
+      for (o in objs.sortedBy(x ~> x.srcPath)) {
+        allObjects.push(o.objPath);
+        allObjectHashes.push((o.objPath, o.objHash));
+        modArtifacts.push(BuildManifest.ArtifactEntry(o.objPath, o.objHash));
+        modHashInputs.push(`llvm:${o.srcPath}:${o.objHash}`)
+      }
+    );
+
     // Resource objects belonging to this module (sorted deterministically).
     modResources = mutable Vector<String>[];
     resObjsByMod.maybeGet(m.name).each(objs ->
@@ -2187,6 +2816,25 @@ fun runPlan(
   // Append per-C-unit linkArgs (e.g. SDKs / pkg-config) deterministically.
   for (u in plan.cUnits) allLinkArgs.extend(u.linkArgs);
 
+  // Track deferred [[llvm]] source & inline-bc hashes in objectHashes so an
+  // edit to a deferred .ll/.bc invalidates StaticLibsFile and triggers relink.
+  for (u in deferredLlvmUnits) {
+    normSrc = Path.normalize(u.source);
+    srcHash = h.files
+      .unsafeMaybeGet(context, SKStore.SID(normSrc))
+      .map(b -> b.contentHash)
+      .default("missing");
+    allObjectHashes.push((`deferred-llvm:${normSrc}`, srcHash));
+    for (ip in u.inlineBc) {
+      normIp = Path.normalize(ip);
+      ipHash = h.files
+        .unsafeMaybeGet(context, SKStore.SID(normIp))
+        .map(b -> b.contentHash)
+        .default("missing");
+      allObjectHashes.push((`deferred-llvm-inline:${normIp}`, ipHash))
+    }
+  };
+
   toolchainInfo = BuildManifest.ToolchainInfo(
     options.skcVersion,
     resCompiler,
@@ -2214,6 +2862,10 @@ fun runPlan(
     skippedC,
     recompiledRes,
     skippedRes,
+    recompiledLlvm,
+    skippedLlvm,
+    deferredLlvmUnits.toArray(),
+    Some(options),
   )
 }
 
