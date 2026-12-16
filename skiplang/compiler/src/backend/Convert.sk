@@ -1474,6 +1474,11 @@ class Converter private (
       "@cpp_export",
       gclass.pos,
     ).isSome();
+    isTaggedInt = annotationsContainParam(
+      orig.annotations,
+      "@tagged_int",
+      gclass.pos,
+    ).isSome();
 
     // Convert some KClass to KValue when it's legal and free. So a class
     // with no base classes containing only a single unassignable pointer
@@ -1485,6 +1490,7 @@ class Converter private (
       gclass.extends_.isEmpty() &&
       !gclass.isNative &&
       !isCppExport &&
+      !isTaggedInt &&
       (gclass.fields.isEmpty() ||
         (gclass.fields.size() == 1 &&
           !gclass.fields[0].isAssignable &&
@@ -2984,7 +2990,17 @@ class Converter private (
               "@cpp_export",
               cls.name.pos,
             ).isSome();
-            if (cls.native_.isSome() || isCppExport || !cls.tparams.isEmpty()) {
+            isTaggedInt = annotationsContainParam(
+              cls.annotations,
+              "@tagged_int",
+              cls.name.pos,
+            ).isSome();
+            if (
+              cls.native_.isSome() ||
+              isCppExport ||
+              isTaggedInt ||
+              !cls.tparams.isEmpty()
+            ) {
               PromotableSingleFieldFile(None(), Array[])
             } else {
               cls.params match {

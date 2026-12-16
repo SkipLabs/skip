@@ -317,7 +317,27 @@ fun testSingle(): void {
     invariant(st.get() == n, "standalone get mismatch");
     st2 = st with {x => n + 1};
     invariant(st2.get() == n + 1, "standalone with mismatch");
+    opt1: ?StandaloneTag = Some(st);
+    opt1 match {
+    | Some(v) -> invariant(v.get() == n, "standalone opt1 mismatch")
+    | None() -> invariant_violation("unexpected None for standalone opt1")
+    };
+    opt2: ??StandaloneTag = Some(Some(st));
+    opt2 match {
+    | Some(Some(v)) -> invariant(v.get() == n, "standalone opt2 mismatch")
+    | _ -> invariant_violation("unexpected value for standalone opt2")
+    };
   };
+  stNone1: ?StandaloneTag = None();
+  invariant(stNone1.isNone(), "standalone opt1 None");
+  stNone2: ??StandaloneTag = Some(None());
+  invariant(
+    stNone2 match {
+    | Some(None()) -> true
+    | _ -> false
+    },
+    "standalone opt2 Some(None)",
+  );
 
   // Option / nested Option / triple-nested Option (verifying -1 vs even sentinels)
   invariant(checkSingleOpt1(None()) == "None", "opt1 none");
