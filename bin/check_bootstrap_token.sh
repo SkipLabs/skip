@@ -8,9 +8,11 @@
 # Uses pure `curl` + `jq` (no `gh` CLI required) so it runs inside `skiplabs/ci`.
 # For PATs/OAuth tokens, `GET /repos/<repo>` reports `.permissions.push`.
 # For GitHub App installation tokens (such as short-lived tokens minted by
-# Warden), `GET /repos/<repo>` omits `.permissions`, so this falls back to
-# `GET /installation/repositories?per_page=100` to inspect the repository's
-# `.permissions.push` field.
+# Warden), `GET /repos/<repo>` omits `.permissions` and
+# `/installation/repositories` does not reliably report fine-grained
+# `contents:write`, so we probe the authoritative Git smart-HTTP receive-pack
+# endpoint (`<git_url>/<repo>.git/info/refs?service=git-receive-pack`), which
+# returns HTTP 200 iff the token has `Contents: write` and HTTP 403 otherwise.
 #
 # Usage: GH_TOKEN=<token> check_bootstrap_token.sh [owner/repo ...]
 
@@ -20,6 +22,8 @@ set -euo pipefail
 
 api_url="${GITHUB_API_URL:-https://api.github.com}"
 api_url="${api_url%/}"
+git_url="${GITHUB_GIT_URL:-https://github.com}"
+git_url="${git_url%/}"
 
 if [[ $# -gt 0 ]]; then
     repos=("$@")
@@ -29,14 +33,32 @@ fi
 
 gh_get() {
     local path="$1"
-    curl -sf \
-        -H "Accept: application/vnd.github+json" \
-        -H "Authorization: Bearer ${GH_TOKEN}" \
-        -H "X-GitHub-Api-Version: 2022-11-28" \
-        "${api_url}/${path}"
+    printf 'header = "Authorization: Bearer %s"\n' "${GH_TOKEN}" | \
+        curl -sf \
+            --config - \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${api_url}/${path}"
 }
 
-inst_repos_json=""
+check_git_receive_pack() {
+    local repo="$1"
+    local auth_b64 code
+    auth_b64=$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')
+    code=$(
+        printf 'header = "Authorization: Basic %s"\n' "${auth_b64}" | \
+            curl -s -o /dev/null -w '%{http_code}' \
+                --config - \
+                "${git_url}/${repo}.git/info/refs?service=git-receive-pack" \
+            || echo "000"
+    )
+    case "$code" in
+        200) echo "true" ;;
+        403) echo "false" ;;
+        *) echo "unreachable" ;;
+    esac
+}
+
 check_repo_push() {
     local repo="$1"
     local resp push
@@ -48,18 +70,7 @@ check_repo_push() {
                   then (.permissions.push // false | tostring)
                   else "missing" end' <<< "$resp" 2>/dev/null || echo "unreachable")
     if [[ "$push" == "missing" ]]; then
-        # GitHub App installation tokens omit `.permissions` on /repos/<repo>;
-        # fall back to /installation/repositories.
-        if [[ -z "$inst_repos_json" ]]; then
-            inst_repos_json=$(gh_get "installation/repositories?per_page=100" 2>/dev/null || echo "")
-        fi
-        if [[ -n "$inst_repos_json" ]]; then
-            push=$(jq -r --arg r "$repo" \
-                '(.repositories // [] | map(select(.full_name == $r)) | .[0].permissions.push // false) | tostring' \
-                <<< "$inst_repos_json" 2>/dev/null || echo "unreachable")
-        else
-            push="false"
-        fi
+        push=$(check_git_receive_pack "$repo")
     fi
     echo "$push"
 }

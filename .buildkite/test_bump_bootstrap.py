@@ -188,14 +188,14 @@ case "${{TEST_MODE:-pat_ok}}:$url" in
   app_ok:*/repos/mistralai/*)
     echo '{{"full_name":"mistralai/skip"}}'
     ;;
-  app_ok:*/installation/repositories*)
-    echo '{{"repositories":[{{"full_name":"mistralai/skip","permissions":{{"push":true}}}},{{"full_name":"mistralai/skiplang-bootstrap","permissions":{{"push":true}}}}]}}'
+  app_ok:*/info/refs?service=git-receive-pack)
+    printf '200'
     ;;
   app_ro:*/repos/mistralai/*)
     echo '{{"full_name":"mistralai/skip"}}'
     ;;
-  app_ro:*/installation/repositories*)
-    echo '{{"repositories":[{{"full_name":"mistralai/skip","permissions":{{"push":false}}}}]}}'
+  app_ro:*/info/refs?service=git-receive-pack)
+    printf '403'
     ;;
   *)
     exit 22
@@ -208,6 +208,7 @@ esac
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "GH_TOKEN": "test-tok",
             "GITHUB_API_URL": "https://api.test.local",
+            "GITHUB_GIT_URL": "https://git.test.local",
         }
 
         # Default repos must be mistralai/* (not SkipLabs/*) and pass on PAT.
@@ -235,8 +236,8 @@ esac
         assert ro.returncode != 0
         assert "NO push access" in ro.stderr
 
-        # GitHub App installation token (Warden) falls back to
-        # /installation/repositories and passes when push=true.
+        # GitHub App installation token (Warden) falls back to git-receive-pack
+        # smart-HTTP probe and passes on HTTP 200.
         app_ok = subprocess.run(
             [str(script), "mistralai/skip"],
             env={**base_env, "TEST_MODE": "app_ok"},
@@ -245,7 +246,7 @@ esac
         )
         assert app_ok.returncode == 0, app_ok.stderr
 
-        # GitHub App installation token fails when push=false.
+        # GitHub App installation token fails on HTTP 403.
         app_ro = subprocess.run(
             [str(script), "mistralai/skip"],
             env={**base_env, "TEST_MODE": "app_ro"},
