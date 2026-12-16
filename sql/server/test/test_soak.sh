@@ -92,10 +92,10 @@ echo "Starting clients..."
 client1_out=/tmp/client1.out
 client2_out=/tmp/client2.out
 
-/usr/bin/env node "$SCRIPT_DIR/soak_client.mjs" 1 "$skdb_port" > "$client1_out" 2>&1 &
+/usr/bin/env node --experimental-strip-types --disable-warning=ExperimentalWarning "$SCRIPT_DIR/soak_client.mts" 1 "$skdb_port" > "$client1_out" 2>&1 &
 client1=$!
 
-/usr/bin/env node "$SCRIPT_DIR/soak_client.mjs" 2 "$skdb_port" > "$client2_out" 2>&1 &
+/usr/bin/env node --experimental-strip-types --disable-warning=ExperimentalWarning "$SCRIPT_DIR/soak_client.mts" 2 "$skdb_port" > "$client2_out" 2>&1 &
 client2=$!
 
 # shellcheck disable=SC2317 # monitor is referenced in trap below

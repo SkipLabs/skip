@@ -118,6 +118,15 @@ check "skipruntime-ts typesafety probes only" \
 check "bin/check-tscert.sh only" \
   "check-ts fast-checks" \
   bin/check-tscert.sh
+check "tsconfig.prebuild.json only" \
+  "check-ts fast-checks" \
+  tsconfig.prebuild.json
+check "runtime test .mts script" \
+  "check-ts compiler fast-checks" \
+  skiplang/prelude/runtime/tests/case.mts
+check "sql server test .mts script" \
+  "check-ts fast-checks skdb skdb-wasm" \
+  sql/server/test/case.mts
 
 # Editing one compiler test job's CircleCI-visible definition in ci/spec.py
 # runs that job, its producer, and fast-checks (since ci/spec.py is a Python file).

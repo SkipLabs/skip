@@ -1,7 +1,7 @@
 // Unit/differential test harness for the wasm32 128-bit compiler-rt helpers
 // (__multi3, __ashlti3, __lshrti3, __ashrti3, __udivti3, __umodti3, __divti3,
 // __modti3) in runtime32_specific.c. Compiled for wasm32 and driven by
-// int128_helpers.mjs against JS BigInt reference arithmetic.
+// int128_helpers.mts against JS BigInt reference arithmetic.
 #define SKIP32 1
 #include "../runtime.h"
 

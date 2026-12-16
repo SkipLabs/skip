@@ -1,5 +1,5 @@
 // Build the Wasm runtime's SKIP_String__toFloat_raw (string.c with Ryu's s2d)
-// so that to_float_raw.mjs can check it end to end, with the JS host providing
+// so that to_float_raw.mts can check it end to end, with the JS host providing
 // SKIP_js_parse_float. Stubs stand in for the runtime pieces string.c needs.
 #define SKIP32 1
 #include "../ryu/s2d.c"

@@ -1,0 +1,16 @@
+import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+
+interface Exports {
+  run_hash_tests: () => number;
+}
+
+const wasmPath = process.argv[2];
+assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
+
+const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath));
+const { run_hash_tests } = instance.exports as unknown as Exports;
+
+const rc = run_hash_tests();
+assert.equal(rc, 0, `run_hash_tests failed with code ${rc}`);
+console.log("SKIP_hash Wasm checks: OK");

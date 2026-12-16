@@ -1,9 +1,26 @@
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
-const { instance } = await WebAssembly.instantiate(
-  readFileSync(process.argv[2]),
-);
+type BinOp128 = (alo: bigint, ahi: bigint, blo: bigint, bhi: bigint) => void;
+type ShiftOp128 = (alo: bigint, ahi: bigint, shift: number) => void;
+
+interface Exports {
+  memory: WebAssembly.Memory;
+  result_buf: () => number;
+  test_mul: BinOp128;
+  test_ashl: ShiftOp128;
+  test_lshr: ShiftOp128;
+  test_ashr: ShiftOp128;
+  test_udiv: BinOp128;
+  test_umod: BinOp128;
+  test_div: BinOp128;
+  test_mod: BinOp128;
+}
+
+const wasmPath = process.argv[2];
+assert.ok(wasmPath, "Expected path to wasm binary as argv[2]");
+
+const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath));
 const {
   memory,
   result_buf,
@@ -15,33 +32,33 @@ const {
   test_umod,
   test_div,
   test_mod,
-} = instance.exports;
+} = instance.exports as unknown as Exports;
 
 const MASK64 = (1n << 64n) - 1n;
 const MASK128 = (1n << 128n) - 1n;
 const SIGN128 = 1n << 127n;
 
-function toSigned128(u) {
+function toSigned128(u: bigint): bigint {
   const m = u & MASK128;
   return m >= SIGN128 ? m - (1n << 128n) : m;
 }
 
-function toUnsigned128(s) {
+function toUnsigned128(s: bigint): bigint {
   return BigInt.asUintN(128, s);
 }
 
-function split(u) {
+function split(u: bigint): [bigint, bigint] {
   const m = u & MASK128;
   return [m & MASK64, (m >> 64n) & MASK64];
 }
 
-function readResult() {
+function readResult(): bigint {
   const ptr = result_buf();
   const view = new BigUint64Array(memory.buffer, ptr, 2);
-  return view[0] | (view[1] << 64n);
+  return view[0]! | (view[1]! << 64n);
 }
 
-const edgeValues = [
+const edgeValues: readonly bigint[] = [
   0n,
   1n,
   2n,
@@ -67,18 +84,18 @@ const edgeValues = [
 
 // Deterministic PRNG for broader coverage.
 let rng = 0x9e3779b97f4a7c15n;
-function nextU64() {
+function nextU64(): bigint {
   rng = (rng + 0x9e3779b97f4a7c15n) & MASK64;
   let z = rng;
   z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & MASK64;
   z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & MASK64;
   return (z ^ (z >> 31n)) & MASK64;
 }
-function nextU128() {
+function nextU128(): bigint {
   return nextU64() | (nextU64() << 64n);
 }
 
-const values = [...edgeValues];
+const values: bigint[] = [...edgeValues];
 for (let i = 0; i < 20; i++) {
   values.push(nextU128());
 }
@@ -135,12 +152,13 @@ for (const a of values) {
 }
 
 // 3. Direct zero-divisor calls trap consistently (both narrow and wide dividends).
-for (const [fn, name] of [
+const divOps: readonly [BinOp128, string][] = [
   [test_udiv, "udiv"],
   [test_umod, "umod"],
   [test_div, "div"],
   [test_mod, "mod"],
-]) {
+];
+for (const [fn, name] of divOps) {
   for (const a of [0n, 1n, (1n << 64n) + 7n, MASK128]) {
     const [alo, ahi] = split(a);
     assert.throws(

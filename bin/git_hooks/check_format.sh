@@ -35,7 +35,7 @@ check-file () {
         fmt="skfmt --assume-filename=$file"
     elif [[ "$file" =~ .*\.(c|cc|cpp|h|hh|hpp)$ ]]; then # keep in sync with fmt-c in Makefile
         fmt="clang-format --assume-filename=$file"
-    elif [[ "$file" =~ .*\.(css|html|js|json|mjs|ts|tsx)$ ]]; then # keep in sync with .prettierignore
+    elif [[ "$file" =~ .*\.(css|html|js|json|mjs|mts|ts|tsx)$ ]]; then # keep in sync with .prettierignore
         fmt="npx -y prettier@$PRETTIER_VERSION --stdin-filepath $file --log-level $PRETTIER_LOG_LEVEL"
     elif [[ "$file" == *.py ]]; then # keep in sync with fmt-py in Makefile
         fmt="black - --quiet --line-length 80 --stdin-filename $file"

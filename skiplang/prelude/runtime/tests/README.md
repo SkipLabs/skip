@@ -16,7 +16,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -c \
 wasm-ld --no-entry --initial-memory=16777216 \
   --export=check_size_classes --export=check_overflow \
   /tmp/size-classes.o -o /tmp/size-classes.wasm
-node skiplang/prelude/runtime/tests/alloc_size_classes.mjs /tmp/size-classes.wasm
+node --experimental-strip-types skiplang/prelude/runtime/tests/alloc_size_classes.mts /tmp/size-classes.wasm
 ```
 
 The standalone Wasm check compiles the real `memory.c` allocator. Its 16 MiB
@@ -187,7 +187,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -o /tmp/string-to-float.o
 wasm-ld --no-entry --export=input_buffer --export=parse --export=result \
   /tmp/string-to-float.o -o /tmp/string-to-float.wasm
-node skiplang/prelude/runtime/tests/string_to_float.mjs /tmp/string-to-float.wasm
+node --experimental-strip-types skiplang/prelude/runtime/tests/string_to_float.mts /tmp/string-to-float.wasm
 ```
 
 # Wasm String.toFloat
@@ -210,7 +210,7 @@ wasm-ld --no-entry --export-memory \
   --allow-undefined-file=/tmp/to-float-raw.imports \
   --export=input_string --export=SKIP_String__toFloat_raw \
   /tmp/to-float-raw.o -o /tmp/to-float-raw.wasm
-node skiplang/prelude/runtime/tests/to_float_raw.mjs /tmp/to-float-raw.wasm
+node --experimental-strip-types skiplang/prelude/runtime/tests/to_float_raw.mts /tmp/to-float-raw.wasm
 ```
 
 # Persistent heap on macOS
@@ -265,7 +265,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -o /tmp/float-to-string.o
 wasm-ld --no-entry --export-memory --export=SKIP_Float_toStringShortest \
   /tmp/float-to-string.o -o /tmp/float-to-string.wasm
-node skiplang/prelude/runtime/tests/float_to_string.mjs /tmp/float-to-string.wasm
+node --experimental-strip-types skiplang/prelude/runtime/tests/float_to_string.mts /tmp/float-to-string.wasm
 ```
 
 # Runtime SKIP_hash (native and Wasm)
@@ -288,7 +288,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -o /tmp/hash-test.o
 wasm-ld --no-entry --export-memory --export=run_hash_tests \
   /tmp/hash-test.o -o /tmp/hash-test.wasm
-node skiplang/prelude/runtime/tests/hash.mjs /tmp/hash-test.wasm
+node --experimental-strip-types skiplang/prelude/runtime/tests/hash.mts /tmp/hash-test.wasm
 ```
 
 # Runtime SKIP_genSym (native and Wasm)
@@ -315,7 +315,7 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -o /tmp/gensym.o
 wasm-ld --no-entry --gc-sections --export=test_gensym \
   /tmp/gensym.o /tmp/runtime32-specific.o -o /tmp/gensym.wasm
-node skiplang/prelude/runtime/tests/gensym.mjs /tmp/gensym.wasm
+node --experimental-strip-types skiplang/prelude/runtime/tests/gensym.mts /tmp/gensym.wasm
 ```
 
 # Wasm32 FFI `sret` ABI check
@@ -346,16 +346,16 @@ clang --target=wasm32 -DSKIP32 -O2 -nostdlib -nostdlibinc \
   -o /tmp/string-hash.o
 wasm-ld --no-entry --export-memory --gc-sections --export=run_string_hash_tests \
   /tmp/string-hash.o -o /tmp/string-hash.wasm
-node skiplang/prelude/runtime/tests/string_hash.mjs /tmp/string-hash.wasm
+node --experimental-strip-types skiplang/prelude/runtime/tests/string_hash.mts /tmp/string-hash.wasm
 ```
 
 # Wasm standardized exception handling (`wasm_eh` and `wasm_etry_gc`)
 
-`wasm_eh.ll` / `wasm_eh.mjs` verifies LLVM's standardized Wasm EH (`try_table`)
+`wasm_eh.ll` / `wasm_eh.mts` verifies LLVM's standardized Wasm EH (`try_table`)
 codegen for direct throw/catch, uncaught `WebAssembly.Exception` propagation
 with the exported `__cpp_exception` tag, and nested try/catch with rethrow.
 
-`wasm_etry_gc.c` / `wasm_etry_gc.mjs` links `preamble32.ll` and
+`wasm_etry_gc.c` / `wasm_etry_gc.mts` links `preamble32.ll` and
 `runtime32_specific.c` directly to verify that `@SKIP_etry` roots its
 `onError` closure in a 1-slot `sk_gc_frame_t` across `invoke`, pops the shadow
 frame on normal return, unwinds nested frames via `SKIP_gc_restore_frame` on
@@ -371,7 +371,7 @@ wasm-ld --no-entry --gc-sections \
   --export=wasm_eh_throw --export=wasm_eh_try_catch \
   --export=wasm_eh_nested_rethrow --export-if-defined=__cpp_exception \
   /tmp/wasm-eh.o -o /tmp/wasm-eh.wasm
-node skiplang/prelude/runtime/tests/wasm_eh.mjs /tmp/wasm-eh.wasm
+node --experimental-strip-types skiplang/prelude/runtime/tests/wasm_eh.mts /tmp/wasm-eh.wasm
 ```
 
 # Persistent compaction, immutable `noscan` dedup, and canonical BLAKE3
