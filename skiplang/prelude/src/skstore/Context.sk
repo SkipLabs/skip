@@ -5023,13 +5023,9 @@ untracked fun withContextSnapshot<T>(
 ): T {
   snap = acquireContextSnapshot(name, from);
   try {
-    res = f(snap);
-    releaseContextSnapshot(name);
-    res
-  } catch {
-  | exn ->
-    releaseContextSnapshot(name);
-    throw exn
+    f(snap)
+  } finally {
+    releaseContextSnapshot(name)
   }
 }
 
@@ -5076,14 +5072,10 @@ untracked fun registerNamedContext(
     !contexts = Some(c);
     new_contexts = c.withNamed(name, ctx);
     gContextsReplaceNoLock(new_contexts, sync);
-    gGlobalUnlock();
-  } catch {
-  | exn ->
+  } finally {
     gGlobalUnlock();
     contexts.each(gUnsafeFree);
-    throw exn
-  };
-  contexts.each(gUnsafeFree);
+  }
 }
 
 @allow_tracked_call
@@ -5099,14 +5091,10 @@ untracked fun removeNamedContext(name: String, isSync: Bool = false): void {
       new_contexts = c.withoutNamed(name);
       gContextsReplaceNoLock(new_contexts, sync);
     };
-    gGlobalUnlock();
-  } catch {
-  | exn ->
+  } finally {
     gGlobalUnlock();
     contexts.each(gUnsafeFree);
-    throw exn
-  };
-  contexts.each(gUnsafeFree);
+  }
 }
 
 // Pinned read-only view of all named contexts backed by the `Contexts` root
@@ -5149,13 +5137,9 @@ untracked fun withNamedContext<T>(name: String, f: (?Context) -> T): T {
   if (!gHasContext()) return f(None());
   contexts = gUnsafeContextsGet();
   try {
-    res = f(contexts.maybeGetNamed(name));
-    gUnsafeFree(contexts);
-    res
-  } catch {
-  | exn ->
-    gUnsafeFree(contexts);
-    throw exn
+    f(contexts.maybeGetNamed(name))
+  } finally {
+    gUnsafeFree(contexts)
   }
 }
 
@@ -5200,7 +5184,7 @@ untracked fun runNamedContextWithView<T>(
     // `mctx` / `committed` (including any zero-copy `MountHandle` synced from
     // `view`) cannot be freed concurrently before being re-interned.
     contexts0 = gUnsafeContextsGet();
-    (res, committedOpt, baseVer) = try {
+    (res, committedOk, stillExists) = try {
       (base, ver) = contexts0.maybeGetNamedWithVersion(name) match {
       | None() -> invariant_violation(`Named context '${name}' does not exist`)
       | Some(pair) -> pair
@@ -5208,54 +5192,40 @@ untracked fun runNamedContextWithView<T>(
       baseSeq = base.getMutationSeq();
       mctx = base.mclone();
       r = f(mctx, NamedContextsView(contexts0));
-      committed = if (mctx.getMutationSeq() == baseSeq) {
-        None()
+      if (mctx.getMutationSeq() == baseSeq) {
+        (r, true, true)
       } else {
-        Some(mctx.clone())
-      };
-      (r, committed, ver)
-    } catch {
-    | exn ->
-      gUnsafeFree(contexts0);
-      throw exn
-    };
-    committedOpt match {
-    | None() ->
-      gUnsafeFree(contexts0);
-      return res
-    | Some(committed) ->
-      gGlobalLock();
-      contexts1: ?Contexts = None();
-      (committedOk, stillExists) = try {
-        c1 = gContextsGetNoLock();
-        !contexts1 = Some(c1);
-        curVerOpt = c1.namedVersions.maybeGet(name);
-        if (curVerOpt == Some(baseVer)) {
-          new_contexts = c1.withNamed(name, committed);
-          gContextsReplaceNoLock(new_contexts, sync);
-          (true, true)
-        } else {
-          (false, curVerOpt.isSome())
-        }
-      } catch {
-      | exn ->
-        gGlobalUnlock();
-        contexts1.each(gUnsafeFree);
-        gUnsafeFree(contexts0);
-        throw exn
-      };
-      gGlobalUnlock();
-      contexts1.each(gUnsafeFree);
-      gUnsafeFree(contexts0);
-      if (committedOk) {
-        return res
-      };
-      if (!stillExists) {
-        invariant_violation(`Named context '${name}' was removed during update`)
-      };
-      if (attempts >= maxRetries) {
-        throw NamedContextContentionError(name, attempts)
+        committed = mctx.clone();
+        gGlobalLock();
+        contexts1: ?Contexts = None();
+        (ok, exists) = try {
+          c1 = gContextsGetNoLock();
+          !contexts1 = Some(c1);
+          curVerOpt = c1.namedVersions.maybeGet(name);
+          if (curVerOpt == Some(ver)) {
+            new_contexts = c1.withNamed(name, committed);
+            gContextsReplaceNoLock(new_contexts, sync);
+            (true, true)
+          } else {
+            (false, curVerOpt.isSome())
+          }
+        } finally {
+          gGlobalUnlock();
+          contexts1.each(gUnsafeFree);
+        };
+        (r, ok, exists)
       }
+    } finally {
+      gUnsafeFree(contexts0);
+    };
+    if (committedOk) {
+      return res
+    };
+    if (!stillExists) {
+      invariant_violation(`Named context '${name}' was removed during update`)
+    };
+    if (attempts >= maxRetries) {
+      throw NamedContextContentionError(name, attempts)
     }
   }
 }
@@ -5326,14 +5296,9 @@ fun gHasContext(fork: ?String = None()): Bool {
 fun withContext<T>(f: Context -> T, fork: ?String = None()): T {
   contexts = gUnsafeContextsGet();
   try {
-    context = contexts.get(fork);
-    result = f(context);
-    gUnsafeFree(contexts);
-    result
-  } catch {
-  | exn ->
-    gUnsafeFree(contexts);
-    throw exn
+    f(contexts.get(fork))
+  } finally {
+    gUnsafeFree(contexts)
   }
 }
 
@@ -5691,15 +5656,12 @@ private fun gcWithRegion<T>(
 ): (Context, T) {
   ctx = pre.mclone();
   obs = newObstack();
-  try {
-    res = f(obs, ctx);
-    destroyObstack(obs);
-    (ctx.clone(), res)
-  } catch {
-  | exn ->
-    destroyObstack(obs);
-    throw exn
-  }
+  res = try {
+    f(obs, ctx)
+  } finally {
+    destroyObstack(obs)
+  };
+  (ctx.clone(), res)
 }
 
 @no_inline

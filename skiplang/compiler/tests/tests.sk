@@ -377,13 +377,10 @@ private fun incrementalFrontendErrors(): void {
       System.subprocess(Array["test", "-f", output]).fromSuccess().success(),
       "Recovery compile did not create output",
     );
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-  T.expectTrue(removed.success(), removed.stderr);
+  } finally {
+    removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    T.expectTrue(removed.success(), removed.stderr)
+  }
 }
 
 // compile_cmd with SKC_STEP_SLICE_BYTES=1: every drain step of the reactive
@@ -469,13 +466,10 @@ private fun incrementalFailedSteps(): void {
     recovered = run(args.concat(Array["--data", data]));
     T.expectTrue(recovered.success(), "Recovery compile: " + recovered.stderr);
     T.expectEq(run(Array[output]).stdout, "3\n");
-  } catch {
-  | exn ->
-    _ = run(Array["rm", "-r", dir]);
-    throw exn
-  };
-  removed = run(Array["rm", "-r", dir]);
-  T.expectTrue(removed.success(), removed.stderr);
+  } finally {
+    removed = run(Array["rm", "-r", dir]);
+    T.expectTrue(removed.success(), removed.stderr)
+  }
 }
 
 // Verify top-level block pre-splitting produces identical ASTs and resolved
@@ -647,17 +641,11 @@ private fun incrementalBlockParseParityAndReuse(): void {
         ).isNone(),
         "SKC_NO_BLOCK_PARSE=1 must disable block parsing",
       );
-    } catch {
-    | exn ->
+    } finally {
       prevNo match {
       | Some(v) -> Environ.set_var("SKC_NO_BLOCK_PARSE", v)
       | None() -> Environ.remove_var("SKC_NO_BLOCK_PARSE")
-      };
-      throw exn
-    };
-    prevNo match {
-    | Some(v) -> Environ.set_var("SKC_NO_BLOCK_PARSE", v)
-    | None() -> Environ.remove_var("SKC_NO_BLOCK_PARSE")
+      }
     };
 
     // Read-only `.sklib` dependency packages must not be block-split, while
@@ -703,17 +691,11 @@ private fun incrementalBlockParseParityAndReuse(): void {
         "ConvertTree SkipErrorException must return ok=false",
       );
     };
-  } catch {
-  | exn ->
+  } finally {
     prevMin match {
     | Some(v) -> Environ.set_var("SKC_BLOCK_PARSE_MIN_BYTES", v)
     | None() -> Environ.remove_var("SKC_BLOCK_PARSE_MIN_BYTES")
-    };
-    throw exn
-  };
-  prevMin match {
-  | Some(v) -> Environ.set_var("SKC_BLOCK_PARSE_MIN_BYTES", v)
-  | None() -> Environ.remove_var("SKC_BLOCK_PARSE_MIN_BYTES")
+    }
   }
 }
 
@@ -952,12 +934,9 @@ private fun logMacroEndToEnd(): void {
       `ShadowMod|${source}|19|shadow\n` +
       `|${source}|29|at_root\n`;
     T.expectEq(run2.stdout, expected2);
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-rf", dir]);
-    throw exn
-  };
-  _ = System.subprocess(Array["rm", "-rf", dir]);
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", dir])
+  }
 }
 
 // End-to-end validation of `--local-gc` at both -O0 and -O2 under
@@ -1100,13 +1079,10 @@ private fun localGCReclaimsCyclesAndExceptions(): void {
       T.expectTrue(ran.success(), `run ${opt}: ${ran.stderr}`);
       T.expectEq(ran.stdout, expected, `output ${opt}`);
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]);
-    throw exn
-  };
-  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-  T.expectTrue(removed.success(), removed.stderr);
+  } finally {
+    removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    T.expectTrue(removed.success(), removed.stderr)
+  }
 }
 
 // Verify --allow-module-private-access bypasses module-level private
@@ -1194,13 +1170,10 @@ private fun allowModulePrivateAccess(): void {
       ),
       mismatch.stderr,
     );
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-  T.expectTrue(removed.success(), removed.stderr);
+  } finally {
+    removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    T.expectTrue(removed.success(), removed.stderr)
+  }
 }
 
 private fun llvmTypeBytes(llvmType: String, ptrBytes: Int): Int {
@@ -1513,13 +1486,10 @@ private fun wasm32ObjectAllocSizes(): void {
         `LLVM -O2 deleted vtable store in ${sym}:\n${optFn}`,
       )
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-  T.expectTrue(removed.success(), removed.stderr);
+  } finally {
+    removed = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
+    T.expectTrue(removed.success(), removed.stderr)
+  }
 }
 
 // mtimes have a one-second granularity: a source edited again within the
@@ -1666,14 +1636,11 @@ private fun incrementalRacyMtime(): void {
     resApp2 = System.subprocess(Array[appOut]).fromSuccess();
     T.expectTrue(resApp2.success(), resApp2.stderr);
     T.expectEq(resApp2.stdout, "lib-third")
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  )
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 // native_eq must distinguish nominal classes even when release omits names.
@@ -1725,14 +1692,11 @@ private fun nativeTypeIdentity(): void {
         T.expectEq(run.stdout, "pass");
       };
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 // Architecture-independent IR check for `tests/Native/NarrowIntIndirectCalls.sk`
@@ -1797,14 +1761,11 @@ private fun narrowIntIndirectCalls(): void {
       "Fixture no longer passes narrow ints indirectly",
     );
     T.expectEq(missing.collect(Array).join("\n"), "");
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 // IR check for `tests/Native/FloatNegate.sk` (whose runtime behavior is
@@ -1850,14 +1811,11 @@ private fun floatNegateIntrinsic(): void {
         "",
       );
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 // IR check for `tests/Native/StringByteSizeIntrinsic.sk` (whose runtime
@@ -1899,14 +1857,11 @@ private fun stringByteSizeIntrinsic(): void {
         "",
       );
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 // IR check for `tests/Native/StringGetByte.sk` (whose runtime behavior is
@@ -1948,14 +1903,11 @@ private fun stringGetByteIntrinsic(): void {
         "",
       );
     }
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 private fun wasmExportArgsTest(): void {
@@ -2448,14 +2400,11 @@ private fun backendModeSelection(): void {
     run2 = System.subprocess(Array[output]).fromSuccess();
     T.expectTrue(run2.success(), run2.stderr);
     T.expectEq(run2.stdout, "42");
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 fun reactiveInlineCallerGrowthCapTest(): void {
@@ -3195,14 +3144,11 @@ private fun deferredPersistentHeap(): void {
         "LOAD:true:alpha,beta,gamma:alpha!,beta!,gamma!:alpha!,beta!,gamma!:11,21,31",
       );
     };
-  } catch {
-  | exn ->
-    _ = System.subprocess(Array["rm", "-r", dir]).fromSuccess();
-    throw exn
-  };
-  T.expectTrue(
-    System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
-  );
+  } finally {
+    T.expectTrue(
+      System.subprocess(Array["rm", "-r", dir]).fromSuccess().success(),
+    )
+  }
 }
 
 untracked fun main(): void {
