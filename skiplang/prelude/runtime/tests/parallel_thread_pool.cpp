@@ -165,7 +165,10 @@ enum class JobKind {
   ForkInWorker,
   ForkInNestedOuter,
   ForkInNestedInner,
+  IndirectYoungRef,
 };
+
+static bool g_collect_in_results_create = false;
 
 struct StragglerSync {
   std::mutex mu;
@@ -191,6 +194,12 @@ struct TestJob {
 extern "C" {
 
 void* sk_parallel_map_results_create(int64_t count) {
+  if (g_collect_in_results_create) {
+    // Allocate a few objects then trigger a minor GC, simulating an allocation
+    // of the results array hitting the nursery threshold while detached worker
+    // heaps still hold raw pointers into the caller's nursery.
+    SKIP_gc_collect_minor();
+  }
   return alloc_ptr_array(count);
 }
 
@@ -411,6 +420,18 @@ void* sk_parallel_map_evaluate(void* job_ptr, int64_t start, int64_t end) {
         break;
       }
 
+      case JobKind::IndirectYoungRef: {
+        // Read an indirectly reachable young caller object (not directly pinned
+        // on the caller stack) and store a pointer to it inside a worker
+        // object.
+        auto* outer = reinterpret_cast<PairNode*>(job->grandparent_str);
+        for (int64_t i = start; i < end; i++) {
+          void* leaf = outer->left;
+          void* p = alloc_pair_from(&leaf, nullptr, i);
+          array_set_wb(rf.roots[0], i - start, p);
+        }
+        return rf.roots[0];
+      }
       case JobKind::ForkInNestedInner: {
         if (job->outer_idx == 0 && idx == 0) {
           pid_t pid = fork();
@@ -676,6 +697,63 @@ int main() {
     main_rf.roots[1] = nullptr;
   }
 #endif
+
+  // 10. Caller nursery pinning during sk_parallel_map_results_create +
+  //     worker transfer: if allocating the results array triggers a minor GC
+  //     while detached worker heaps hold raw pointers to an indirectly
+  //     reachable young caller object, pin_all must keep that object in place
+  //     (no UAF / stale pre-move pointer).
+  {
+    // Allocate outer container and promote it out of the nursery so its block
+    // is separate from the fresh young leaf we allocate next.
+    main_rf.roots[1] = alloc_pair_from(nullptr, nullptr, 1);
+    SKIP_gc_collect();
+
+    // Allocate a fresh young leaf in a new nursery block and link it ONLY
+    // indirectly through outer->left (no direct root-frame or C-stack slot
+    // retains the leaf pointer across SKIP_skstore_parallel_map).
+    {
+      auto alloc_indirect_leaf = [](void* outer_ptr) __attribute__((noinline)) {
+        void* str = make_gc_string("young-indirect-leaf");
+        void* leaf = alloc_pair_from(&str, nullptr, 0x123456);
+        auto* outer = reinterpret_cast<PairNode*>(outer_ptr);
+        outer->left = leaf;
+        SKIP_gc_write_barrier(outer, leaf);
+      };
+      alloc_indirect_leaf(main_rf.roots[1]);
+    }
+    // Overwrite stack slots below current SP so conservative stack scan cannot
+    // accidentally pin the young leaf's block.
+    {
+      auto scrub_stack = []() __attribute__((noinline)) {
+        volatile char buf[4096];
+        for (size_t i = 0; i < sizeof(buf); i++) buf[i] = 0;
+      };
+      scrub_stack();
+    }
+
+    TestJob jy{JobKind::IndirectYoungRef, main_rf.roots[1]};
+    g_collect_in_results_create = true;
+    main_rf.roots[2] = SKIP_skstore_parallel_map(&jy, 8, 4, false);
+    g_collect_in_results_create = false;
+
+    auto* outer = reinterpret_cast<PairNode*>(main_rf.roots[1]);
+    auto* expected_leaf = reinterpret_cast<PairNode*>(outer->left);
+    assert(expected_leaf != nullptr);
+    assert(expected_leaf->tag == 0x123456);
+    assert(string_eq(expected_leaf->left, "young-indirect-leaf"));
+
+    for (int64_t i = 0; i < 8; i++) {
+      auto* item = reinterpret_cast<PairNode*>(
+          sk_parallel_map_result_get(main_rf.roots[2], i));
+      assert(item != nullptr);
+      assert(item->tag == i);
+      // Must point to the exact live leaf, NOT a stale evacuated address!
+      assert(item->left == expected_leaf);
+    }
+    main_rf.roots[1] = nullptr;
+    main_rf.roots[2] = nullptr;
+  }
 
   printf("parallel thread pool checks: OK\n");
   return 0;
