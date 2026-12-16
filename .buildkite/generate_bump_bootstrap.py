@@ -87,7 +87,7 @@ def warden_checkout_lines() -> list[str]:
         '_sha=$(buildkite-agent meta-data get buildkite:git:commit --default "$BUILDKITE_COMMIT")',
         f"git init -q && git remote add origin {shlex.quote(url)}",
         f'git -c "http.{url}.extraHeader=$_whdr" fetch -q --no-tags --filter=blob:none origin "$_sha"',
-        "git checkout -qf FETCH_HEAD",
+        f'git -c "http.{url}.extraHeader=$_whdr" checkout -qf FETCH_HEAD',
         "unset _wtok _whdr _sha",
     ]
 

@@ -120,12 +120,17 @@ def test_dag_and_warden_step_keys() -> None:
         assert steps["promote-skc"]["env"]["STAGE0_PREBUILT_PREFIX"] == "/usr"
         assert steps["promote-aux"]["env"]["STAGE0_PREBUILT_PREFIX"] == "/usr"
 
-        # No apt-install.sh, no write scopes in read-only steps, no URL tokens.
+        # No apt-install.sh, no write scopes in read-only steps, no URL tokens,
+        # and blobless checkout carries the Warden extraHeader for promisor fetches.
         for k, s in steps.items():
             cmd = s["command"]
             assert "apt-install.sh" not in cmd
             assert "https://x-access-token:" not in cmd
             assert "extraHeader" in cmd
+            assert (
+                'git -c "http.https://github.com/mistralai/skip.git.extraHeader=$_whdr" '
+                "checkout -qf FETCH_HEAD" in cmd
+            )
             if k != "publish":
                 assert "contents:write" not in cmd
                 assert "pull_requests:write" not in cmd
