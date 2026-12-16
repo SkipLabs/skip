@@ -6,6 +6,7 @@
 # Usage:
 #   bin/ci_bk_cache.sh restore <key> <dest_dir> [--fallback-prefix <prefix>]
 #   bin/ci_bk_cache.sh save <key> [-C <base_dir>] <path>...
+#   bin/ci_bk_cache.sh exists <key>   # exit 0=exists, 1=absent (404), 3=unavailable
 #   bin/ci_bk_cache.sh --selftest
 #
 # Environment variables:
@@ -412,6 +413,51 @@ cmd_save() {
   return 0
 }
 
+# Check whether <key>.tar.gz already exists in the Azure Blob container.
+# Exit codes:
+#   0  blob exists (HTTP 200)
+#   1  blob confirmed absent (HTTP 404)
+#   3  cache disabled, invalid key, or transient error (unknown)
+cmd_exists() {
+  if [ $# -ne 1 ]; then
+    echo "usage: $0 exists <key>" >&2
+    exit 2
+  fi
+  local key="$1"
+
+  if ! validate_key "$key"; then
+    log "WARNING: invalid cache key '${key}'"
+    return 3
+  fi
+
+  check_config "exists" "$key" || return 3
+
+  local token
+  token=$(get_access_token) || return 3
+
+  local container_url="${BK_CACHE_CONTAINER_URL%/}"
+  local api_version="${BK_CACHE_API_VERSION:-$DEFAULT_API_VERSION}"
+  local blob_url="${container_url}/${key}.tar.gz"
+  local head_code
+
+  head_code=$(curl -sS --connect-timeout 10 --max-time 30 \
+    -I \
+    -H "Authorization: Bearer ${token}" \
+    -H "x-ms-version: ${api_version}" \
+    -o /dev/null \
+    -w '%{http_code}' \
+    "$blob_url" 2>/dev/null) || head_code="000"
+
+  case "$head_code" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *)
+      log "WARNING: HEAD ${key} failed (HTTP ${head_code})"
+      return 3
+      ;;
+  esac
+}
+
 cmd_selftest() {
   local self
   self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
@@ -661,6 +707,22 @@ PY
   [ ! -s "$log_file" ] || { echo "FAIL abs path made network calls" >&2; return 1; }
   echo "ok   save refuses absolute paths without -C"
 
+  # 12. exists returns 0 on 200, 1 on 404, 3 on disabled/invalid/HTTP 500.
+  local rc=0
+  env "${auth_env[@]}" "$self" exists key-v1-abc 2>/dev/null || rc=$?
+  [ "$rc" -eq 0 ] || { echo "FAIL exists hit: rc=$rc" >&2; return 1; }
+  rc=0
+  env "${auth_env[@]}" "$self" exists does-not-exist-v1 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ] || { echo "FAIL exists miss: rc=$rc" >&2; return 1; }
+  rc=0
+  env "${auth_env[@]}" TEST_FAIL_HTTP=500 "$self" exists key-v1-abc 2>/dev/null || rc=$?
+  [ "$rc" -eq 3 ] || { echo "FAIL exists HTTP 500: rc=$rc" >&2; return 1; }
+  rc=0
+  env "${run_env[@]}" BK_AZURE_CLIENT_ID="" BK_CACHE_CONTAINER_URL="https://example.invalid/c" \
+    "$self" exists key-v1-abc 2>/dev/null || rc=$?
+  [ "$rc" -eq 3 ] || { echo "FAIL exists disabled: rc=$rc" >&2; return 1; }
+  echo "ok   exists returns 0/1/3 for hit/miss/unavailable"
+
   echo "ci_bk_cache.sh --selftest: all passed"
 }
 
@@ -673,11 +735,15 @@ case "${1:-}" in
     shift
     cmd_save "$@"
     ;;
+  exists)
+    shift
+    cmd_exists "$@"
+    ;;
   --selftest)
     cmd_selftest
     ;;
   *)
-    echo "usage: $0 {restore <key> <dest_dir> [--fallback-prefix <prefix>] | save <key> [-C <dir>] <path>... | --selftest}" >&2
+    echo "usage: $0 {restore <key> <dest_dir> [--fallback-prefix <prefix>] | save <key> [-C <dir>] <path>... | exists <key> | --selftest}" >&2
     exit 2
     ;;
 esac
