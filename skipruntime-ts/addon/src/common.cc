@@ -483,19 +483,22 @@ char* CallJSNullableStringFunction(Napi::Env /*env*/, Napi::Object binding,
   With NAPI_CPP_EXCEPTIONS enabled, Napi::Error propagates automatically
   and does not need to be handled here.
 */
-static Napi::Error BuildJsErrorFromSkipException(Napi::Env env, SKError skExn) {
+static Napi::Error BuildJsErrorFromSkipException(Napi::Env env, SKError skExn,
+                                                 bool includeType) {
   GcRootFrame<1> roots;
   roots[0] = skExn;
 
   std::ostringstream error;
   std::string stackStr;
   try {
-    char* type = SkipRuntime_getExceptionType(roots[0]);
-    if (type != nullptr) {
-      size_t typeLen = SKIP_String_byteSize(type);
-      if (typeLen > 0) {
-        error.write(type, typeLen);
-        error << ": ";
+    if (includeType) {
+      char* type = SkipRuntime_getExceptionType(roots[0]);
+      if (type != nullptr) {
+        size_t typeLen = SKIP_String_byteSize(type);
+        if (typeLen > 0) {
+          error.write(type, typeLen);
+          error << ": ";
+        }
       }
     }
     char* msg = SkipRuntime_getExceptionMessage(roots[0]);
@@ -525,7 +528,7 @@ void NatTryCatch(Napi::Env env, std::function<void(Napi::Env)> run) {
   try {
     run(env);
   } catch (const skip::SkipException& e) {
-    BuildJsErrorFromSkipException(env, e.m_skipException)
+    BuildJsErrorFromSkipException(env, e.m_skipException, /*includeType=*/false)
         .ThrowAsJavaScriptException();
   } catch (const Napi::Error&) {
     throw;
@@ -568,7 +571,8 @@ Napi::Value GetErrorObject(const Napi::CallbackInfo& info) {
     throw Napi::TypeError::New(env, "The parameter must be a pointer.");
   }
   SKError skExn = info[0].As<Napi::External<void>>().Data();
-  return BuildJsErrorFromSkipException(env, skExn).Value();
+  return BuildJsErrorFromSkipException(env, skExn, /*includeType=*/true)
+      .Value();
 }
 
 }  // namespace skbinding
