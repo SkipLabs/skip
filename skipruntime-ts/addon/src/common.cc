@@ -1,6 +1,7 @@
 
 #include "common.h"
 
+#include <cstddef>
 #include <functional>  // obsolete since <napi.h> include it
 #include <iostream>
 #include <sstream>
@@ -36,19 +37,23 @@ uint32_t SKIP_String_byteSize(char* str);
 // or a Skip helper unwinds via C++ exception.
 template <uint32_t N>
 struct GcRootFrame {
-  struct {
-    sk_gc_frame_t hdr;
+  struct Storage {
+    sk_gc_frame_t* prev;
+    uint32_t count;
+    uint32_t reserved;
     void* roots[N];
   } storage;
 
   GcRootFrame() {
+    static_assert(offsetof(Storage, roots) == offsetof(sk_gc_frame_t, roots),
+                  "GcRootFrame layout must match sk_gc_frame_t");
     for (uint32_t i = 0; i < N; i++) {
       storage.roots[i] = nullptr;
     }
-    SKIP_gc_push_frame(&storage.hdr, N);
+    SKIP_gc_push_frame(reinterpret_cast<sk_gc_frame_t*>(&storage), N);
   }
   ~GcRootFrame() {
-    SKIP_gc_pop_frame(&storage.hdr);
+    SKIP_gc_pop_frame(reinterpret_cast<sk_gc_frame_t*>(&storage));
   }
   GcRootFrame(const GcRootFrame&) = delete;
   GcRootFrame& operator=(const GcRootFrame&) = delete;
@@ -478,19 +483,50 @@ char* CallJSNullableStringFunction(Napi::Env /*env*/, Napi::Object binding,
   With NAPI_CPP_EXCEPTIONS enabled, Napi::Error propagates automatically
   and does not need to be handled here.
 */
+static Napi::Error BuildJsErrorFromSkipException(Napi::Env env, SKError skExn) {
+  GcRootFrame<1> roots;
+  roots[0] = skExn;
+
+  std::ostringstream error;
+  std::string stackStr;
+  try {
+    char* type = SkipRuntime_getExceptionType(roots[0]);
+    if (type != nullptr) {
+      size_t typeLen = SKIP_String_byteSize(type);
+      if (typeLen > 0) {
+        error.write(type, typeLen);
+        error << ": ";
+      }
+    }
+    char* msg = SkipRuntime_getExceptionMessage(roots[0]);
+    if (msg != nullptr) {
+      error.write(msg, SKIP_String_byteSize(msg));
+    }
+    char* stack = SkipRuntime_getExceptionStack(roots[0]);
+    if (stack != nullptr) {
+      size_t stackLen = SKIP_String_byteSize(stack);
+      if (stackLen > 0) {
+        stackStr.assign(stack, stackLen);
+      }
+    }
+  } catch (...) {
+    if (error.str().empty()) {
+      error << "SkipException";
+    }
+  }
+  Napi::Error napiError = Napi::Error::New(env, error.str());
+  if (!stackStr.empty()) {
+    napiError.Value().Set("stack", Napi::String::New(env, stackStr));
+  }
+  return napiError;
+}
+
 void NatTryCatch(Napi::Env env, std::function<void(Napi::Env)> run) {
   try {
     run(env);
-  } catch (skbinding::SkipException& e) {
-    std::ostringstream error;
-    error << e.name() << ": " << e.what();
-    Napi::Error napiError = Napi::Error::New(env, error.str());
-    char* stack = SkipRuntime_getExceptionStack(e.m_skipException);
-    if (stack != nullptr && strlen(stack) > 0) {
-      sk_string_check_c_safe(stack);
-      napiError.Value().Set("stack", Napi::String::New(env, stack));
-    }
-    napiError.ThrowAsJavaScriptException();
+  } catch (const skip::SkipException& e) {
+    BuildJsErrorFromSkipException(env, e.m_skipException)
+        .ThrowAsJavaScriptException();
   } catch (const Napi::Error&) {
     throw;
   } catch (std::exception& e) {
@@ -531,70 +567,8 @@ Napi::Value GetErrorObject(const Napi::CallbackInfo& info) {
   if (!info[0].IsExternal()) {
     throw Napi::TypeError::New(env, "The parameter must be a pointer.");
   }
-  GcRootFrame<1> roots;
-  roots[0] = info[0].As<Napi::External<void>>().Data();
-
-  std::ostringstream error;
-  std::string stackStr;
-  try {
-    char* type = SkipRuntime_getExceptionType(roots[0]);
-    if (type != nullptr) {
-      size_t typeLen = SKIP_String_byteSize(type);
-      if (typeLen > 0) {
-        error.write(type, typeLen);
-        error << ": ";
-      }
-    }
-    char* msg = SkipRuntime_getExceptionMessage(roots[0]);
-    if (msg != nullptr) {
-      error.write(msg, SKIP_String_byteSize(msg));
-    }
-    char* stack = SkipRuntime_getExceptionStack(roots[0]);
-    if (stack != nullptr) {
-      size_t stackLen = SKIP_String_byteSize(stack);
-      if (stackLen > 0) {
-        stackStr.assign(stack, stackLen);
-      }
-    }
-  } catch (...) {
-    if (error.str().empty()) {
-      error << "SkipException";
-    }
-  }
-  Napi::Error napiError = Napi::Error::New(env, error.str());
-  if (!stackStr.empty()) {
-    napiError.Value().Set("stack", Napi::String::New(env, stackStr));
-  }
-  return napiError.Value();
-}
-
-SkipException::SkipException(void* exc)
-    : m_skipException(exc), m_what("SkipException"), m_name("SkipException") {
-  if (exc == nullptr) {
-    return;
-  }
-  try {
-    char* msg = SkipRuntime_getExceptionMessage(exc);
-    if (msg != nullptr) {
-      m_what.assign(msg, SKIP_String_byteSize(msg));
-    }
-  } catch (...) {
-  }
-  try {
-    char* ty = (char*)SkipRuntime_getExceptionType(exc);
-    if (ty != nullptr) {
-      m_name.assign(ty, SKIP_String_byteSize(ty));
-    }
-  } catch (...) {
-  }
-}
-
-const char* SkipException::what() const noexcept {
-  return m_what.c_str();
-}
-
-const char* SkipException::name() const noexcept {
-  return m_name.c_str();
+  SKError skExn = info[0].As<Napi::External<void>>().Data();
+  return BuildJsErrorFromSkipException(env, skExn).Value();
 }
 
 }  // namespace skbinding
