@@ -123,12 +123,12 @@ fun graph(
   // Narrow codegen-only config row: link-only changes (such as `.sklib`
   // dependency hashes for archives with native object code, static libraries,
   // link args, or output path) cut off here and only reach `kLinkedDirName`.
-  codegenConfig = config.map(
+  codegenConfig = config.mapPure(
     SKStore.IID::keyType,
     ConfigFile::type,
     context,
     kCodegenConfigDirName,
-    (_context, writer, key, values) ~>
+    (_r, writer, key, values) ~>
       writer.set(key, ConfigFile(values.first.value.codegenConfig()))
     ,
   );
@@ -162,12 +162,12 @@ fun graph(
     frontend.converter,
     devirtualized,
   );
-  selectorTargets = dispatch.map(
+  selectorTargets = dispatch.mapPure(
     SKStore.SID::keyType,
     SKStore.StringFile::type,
     context,
     ReactiveModel.dirName("specialize", "selectorTargets"),
-    (_context, writer, _key, values) ~> {
+    (_r, writer, _key, values) ~> {
       for (e in values.first.entries) {
         writer.set(
           SKStore.SID(e.selector),
@@ -1112,6 +1112,18 @@ fun declState(
   }
 }
 
+fun contextProfile(): SKStore.Profile {
+  Environ.varOpt("SKC_PROFILE") match {
+  | Some(raw) ->
+    raw.trim().lowercase() match {
+    | "memory-first" | "memory" -> SKStore.MemoryFirst()
+    | "speed-first" | "speed" -> SKStore.SpeedFirst()
+    | _ -> SKStore.Balanced()
+    }
+  | None() -> SKStore.Balanced()
+  }
+}
+
 // Runs the pipeline in the global context (or an ephemeral one-shot Context
 // when `config.oneShot` is set): each step is committed (and persisted with
 // --init/--data) before the next, so the heap only holds the live context and
@@ -1128,9 +1140,10 @@ fun run(
     SKStore.Context::create{
       memoryStrategy => SKStore.MSEphemeral(),
       oneShot => true,
+      profile => contextProfile(),
     }
   } else {
-    SKStore.Context::create{}
+    SKStore.Context::create{profile => contextProfile()}
   };
   SKStore.runPipeline(
     initCtx,

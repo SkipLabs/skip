@@ -247,12 +247,12 @@ fun pureDir(
   context: mutable SKStore.Context,
   functions: SKStore.EHandle<ReactiveModel.InstanceKey, IR.FunctionFile>,
 ): SKStore.EHandle<SKStore.SID, PureFile> {
-  functions.map(
+  functions.mapPure(
     SKStore.SID::keyType,
     PureFile::type,
     context,
     ReactiveModel.dirName("cse", "pure"),
-    (_context, writer, _key, values) ~> {
+    (_r, writer, _key, values) ~> {
       f = values.first.value;
       if (isPure(f)) writer.set(SKStore.SID(f.id.toString()), PureFile())
     },

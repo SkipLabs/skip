@@ -299,12 +299,12 @@ fun populateCache(
       })
     },
   );
-  _ = moduleDir.map(
+  _ = moduleDir.mapPure(
     MemberKey::keyType,
     SKStore.BoolFile::type,
     context,
     members.dirName,
-    (_context, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       names = values.first.value.collect(UnorderedSet);
       writer.set(MemberKey(key.value, ""), SKStore.BoolFile(false));
       for (tag in names) {

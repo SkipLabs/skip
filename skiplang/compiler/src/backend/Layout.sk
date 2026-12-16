@@ -912,12 +912,12 @@ fun graph(
     ReactiveModel.TypeSwitchTargetsFile,
   >,
 ): SKStore.EHandle<ReactiveModel.ClassKey, LayoutFile> {
-  ptrSizeHandle = config.map(
+  ptrSizeHandle = config.mapPure(
     SKStore.IID::keyType,
     SKStore.IntFile::type,
     context,
     ReactiveModel.dirName("layout", "ptrSize"),
-    (_context, writer, key, values) ~>
+    (_r, writer, key, values) ~>
       writer.set(key, SKStore.IntFile(values.first.value.ptrByteSize))
     ,
   );
@@ -930,57 +930,53 @@ fun graph(
       computeClassFields(context, writer, key, values, converter)
     ,
   );
-  // Reverse parent -> stateful children index, and seeds of classes that
-  // inherit fields from >= 2 stateful parents.
-  childClasses = fields.map(
-    SKStore.SID::keyType,
-    SKStore.StringFile::type,
-    context,
-    ReactiveModel.dirName("layout", "children"),
-    (_context, writer, _key, values) ~> {
+  // Reverse parent -> stateful children index and generic-name grouping in one
+  // pure fan-out pass over `fields`.
+  (childClasses, byGeneric) = mapToDirs(fields, context, out -> {
+    childrenSlot = out.add(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      ReactiveModel.dirName("layout", "children"),
+    );
+    byGenericSlot = out.add(
+      SKStore.SID::keyType,
+      ClassFieldsFile::type,
+      ReactiveModel.dirName("layout", "by-generic"),
+    );
+    out.map((_r, w, _key, values) ~> {
       cf = values.first;
       seen = mutable UnorderedSet<String>[];
       for (p in cf.parents) {
         if (seen.maybeInsert(p)) {
-          writer.set(SKStore.SID(p), SKStore.StringFile(cf.cls))
+          w.set(childrenSlot, SKStore.SID(p), SKStore.StringFile(cf.cls))
         }
+      };
+      if (!cf.typ.targs.isEmpty()) {
+        w.set(byGenericSlot, SKStore.SID(cf.typ.generic.nameStr()), cf)
       }
-    },
-  );
-  multiSeeds = fields.map(
+    });
+    (childrenSlot.handle, byGenericSlot.handle)
+  });
+  // Seeds of classes that inherit fields from >= 2 stateful parents.
+  multiSeeds = fields.mapPure(
     SKStore.SID::keyType,
     SKStore.StringFile::type,
     context,
     ReactiveModel.dirName("layout", "multi-seeds"),
-    (context, writer, key, values) ~> {
+    (r, writer, key, values) ~> {
       cf = values.first;
       seen = mutable UnorderedSet<String>[];
       statefulParents = 0;
       for (p in cf.parents) {
         if (
           seen.maybeInsert(p) &&
-          !fields.getArray(context, SKStore.SID(p)).isEmpty()
+          !r.getArray(fields, SKStore.SID(p)).isEmpty()
         ) {
           !statefulParents = statefulParents + 1
         }
       };
       if (statefulParents >= 2) {
         writer.set(key, SKStore.StringFile(cf.cls))
-      }
-    },
-  );
-  // Specializations grouped by generic class name so variance-compatible
-  // specializations (e.g. `B<Dog> <: B<Animal>`) stay in the same multi-parent
-  // layout component and agree on field offsets.
-  byGeneric = fields.map(
-    SKStore.SID::keyType,
-    ClassFieldsFile::type,
-    context,
-    ReactiveModel.dirName("layout", "by-generic"),
-    (_context, writer, _key, values) ~> {
-      cf = values.first;
-      if (!cf.typ.targs.isEmpty()) {
-        writer.set(SKStore.SID(cf.typ.generic.nameStr()), cf)
       }
     },
   );
@@ -1109,23 +1105,21 @@ fun graph(
       }
     },
   );
-  taggedAll = declaredTaggedSeeds.map(
+  taggedAll = declaredTaggedSeeds.mapPure(
     SKStore.IID::keyType,
     TaggedSeedFile::type,
     context,
     ReactiveModel.dirName("layout", "tagged-all"),
-    (_context, writer, _key, values) ~>
-      writer.set(SKStore.IID(0), values.first)
-    ,
+    (_r, writer, _key, values) ~> writer.set(SKStore.IID(0), values.first),
   );
   // Compute components once over declared @tagged_int classes; `computeLayout`
   // gates application of `taggedByClass` on 64-bit targets (`ptrSize == 8`).
-  taggedByClass = taggedAll.map(
+  taggedByClass = taggedAll.mapPure(
     SKStore.SID::keyType,
     TaggedIntInfoFile::type,
     context,
     ReactiveModel.dirName("layout", "tagged-by-class"),
-    (_context, writer, _key, values) ~> {
+    (_r, writer, _key, values) ~> {
       for ((seed, info) in computeTaggedComponents(
         values.values().collect(Array),
       )) {
@@ -1135,15 +1129,15 @@ fun graph(
   );
   // Project only *live* @tagged_int subclasses per ancestor base, each
   // carrying its stable declared TaggedIntInfo from `taggedByClass`.
-  liveTaggedPerBase = fields.map(
+  liveTaggedPerBase = fields.mapPure(
     SKStore.SID::keyType,
     TaggedBaseCandidateFile::type,
     context,
     ReactiveModel.dirName("layout", "tagged-by-base"),
-    (context, writer, _key, values) ~> {
+    (r, writer, _key, values) ~> {
       cf = values.first;
-      taggedByClass.maybeGet(context, SKStore.SID(cf.cls)).each(infoFile ->
-        declaredTaggedSeeds.maybeGet(context, SKStore.SID(cf.cls)).each(seed -> {
+      r.maybeGet(taggedByClass, SKStore.SID(cf.cls)).each(infoFile ->
+        r.maybeGet(declaredTaggedSeeds, SKStore.SID(cf.cls)).each(seed -> {
           sub = TaggedIntSubclass(seed.cls, seed.genericName, infoFile.info);
           for (b in seed.baseGenerics) {
             writer.set(SKStore.SID(b), TaggedBaseCandidateFile(seed.typ, sub))

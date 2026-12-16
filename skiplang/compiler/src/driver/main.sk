@@ -202,7 +202,9 @@ fun main(): void {
   config = runCompilerPhase("frontend/config_and_archives", () -> {
     if (cacheMetadata) {
       if (isInit || !SKStore.gHasContext()) {
-        _ = SKStore.gContextInit(SKStore.Context::create{})
+        _ = SKStore.gContextInit(
+          SKStore.Context::create{profile => ReactivePipeline.contextProfile()},
+        )
       };
       SKStore.runWithResult(context ~>
         Sklib.withMetadataCache(context, cache ~>
@@ -221,7 +223,9 @@ fun main(): void {
   batchManifest = results.maybeGetString("batch");
 
   if (isInit && !cacheMetadata) {
-    _ = SKStore.gContextInit(SKStore.Context::create{});
+    _ = SKStore.gContextInit(
+      SKStore.Context::create{profile => ReactivePipeline.contextProfile()},
+    );
   };
   // After the context initialization: --init starts from an empty context,
   // --data reopens the persisted one.
