@@ -302,12 +302,85 @@ echo "docker $* | pw=$pw" >> "{log_file}"
         ) == calls[3]
 
 
+def test_retag_latest_mode_and_script() -> None:
+    # Generator emits only the fast retag-latest step when retag_latest is set.
+    doc = gdp.generate_pipeline(REPO_ROOT, retag_latest="20261216-fb94a27c94df")
+    parsed = yaml.safe_load(gdp.dump_yaml(doc))
+    assert [s["key"] for s in parsed["steps"]] == ["retag-latest"]
+    step = parsed["steps"][0]
+    assert step["agents"]["resource_class"] == "x86-2x4gi"
+    assert "plugins" not in step
+    assert (
+        "bin/ci_docker_publish.sh retag-latest --expected-platforms 2 "
+        "mistralaishared.azurecr.io/skip/ci 20261216-fb94a27c94df"
+        in step["command"]
+    )
+
+    # Rejects literal 'latest' and invalid refs.
+    for bad in ("latest", "bad ref", "../escape", "sha256:short"):
+        try:
+            gdp.generate_pipeline(REPO_ROOT, retag_latest=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {bad!r}")
+
+    # End-to-end test of bin/ci_docker_publish.sh retag-latest with stubbed docker.
+    script = REPO_ROOT / "bin/ci_docker_publish.sh"
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        log_file = tmp / "docker.log"
+        stub = bin_dir / "docker"
+        manifest_json = (
+            '{"manifests":['
+            '{"platform":{"architecture":"amd64"}},'
+            '{"platform":{"architecture":"arm64"}},'
+            '{"annotations":{"vnd.docker.reference.type":"attestation-manifest"}},'
+            '{"annotations":{"vnd.docker.reference.type":"attestation-manifest"}}'
+            "]}"
+        )
+        stub.write_text(
+            f"""#!/bin/bash
+echo "docker $*" >> "{log_file}"
+if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "inspect" ]; then
+  echo '{manifest_json}'
+fi
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+
+        proc = subprocess.run(
+            [
+                str(script),
+                "retag-latest",
+                "--expected-platforms",
+                "2",
+                "mistralaishared.azurecr.io/skip/ci",
+                "20261216-fb94a27c94df",
+            ],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        calls = log_file.read_text(encoding="utf-8").splitlines()
+        assert calls == [
+            "docker buildx imagetools inspect mistralaishared.azurecr.io/skip/ci:20261216-fb94a27c94df --raw",
+            "docker buildx imagetools create -t mistralaishared.azurecr.io/skip/ci:latest mistralaishared.azurecr.io/skip/ci:20261216-fb94a27c94df",
+            "docker buildx imagetools inspect mistralaishared.azurecr.io/skip/ci:latest --raw",
+        ], calls
+
+
 def main() -> int:
     tests = [
         test_entrypoint_yaml,
         test_path_filtering_and_force_modes,
         test_generated_steps_and_yaml_roundtrip,
         test_ci_acr_login_script,
+        test_retag_latest_mode_and_script,
     ]
     for fn in tests:
         fn()
