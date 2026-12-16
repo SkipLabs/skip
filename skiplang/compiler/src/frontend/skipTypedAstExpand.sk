@@ -41,8 +41,18 @@ fun type(
   subst: IMap<N.Type_>,
   ty_: N.Type_,
 ): N.Type_ {
+  type_visited(context, env, subst, ty_, SSet[])
+}
+
+private fun type_visited(
+  context: mutable SKStore.Context,
+  env: Env,
+  subst: IMap<N.Type_>,
+  ty_: N.Type_,
+  visited: SSet,
+): N.Type_ {
   (pos, ty) = ty_;
-  (pos, type__(context, env, subst, pos, ty))
+  (pos, type__(context, env, subst, pos, ty, visited))
 }
 
 fun type__(
@@ -51,8 +61,9 @@ fun type__(
   subst: IMap<N.Type_>,
   pos: FileRange,
   ty_: N.Type__,
+  visited: SSet = SSet[],
 ): N.Type__ {
-  inner = ty -> type(context, env, subst, ty);
+  inner = ty -> type_visited(context, env, subst, ty, visited);
   ty_ match {
   | N.Tanything()
   | N.Tnever _ ->
@@ -86,33 +97,49 @@ fun type__(
       variance,
       mods,
       Array[],
-      type__params(context, env, subst, params),
+      type__params(context, env, subst, params, visited),
       inner(ty),
     )
   // Mismatched variance tparams are replaced with their upper bound post typing
   // The "upper bound" is usually whatever the type argument the parent has
   // that was found to be unsafe
   | N.Tparam(_, _, id, _) if (id.startsWith(TU.mismatched_prefix)) ->
-    type(context, env, subst, env.mismatched_variance_bounds[id]).i1
+    if (visited.contains(id)) {
+      N.Tanything()
+    } else {
+      type_visited(
+        context,
+        env,
+        subst,
+        env.mismatched_variance_bounds[id],
+        visited.set(id),
+      ).i1
+    }
   // Uknown type arg existentials are replaced with their upper bound post
   // typing. The upper bound must be a concrete/physical type and not a ktrait
   // If no bound is found, we give Tanything
   | N.Tparam(_, _, id, _) if (id.startsWith(TU.unknown_prefix)) ->
-    if (!env.tparam_constraints.hasTparam(id)) {
-      SkipError.error(pos, "ICE unbound existential");
-    };
-    uppers = env.tparam_constraints.findUppers(id).filter(x ->
-      TU.has_concrete_type_for_matching(
-        context,
-        env.tparam_constraints,
-        subst,
-        x,
-      ).isNone()
-    );
-    if (uppers.isEmpty()) {
+    if (visited.contains(id)) {
       N.Tanything()
     } else {
-      type(context, env, subst, uppers[0]).i1
+      if (!env.tparam_constraints.hasTparam(id)) {
+        SkipError.error(pos, "ICE unbound existential");
+      };
+      next_visited = visited.set(id);
+      uppers = env.tparam_constraints.findUppers(id).filter(x ->
+        TU.has_concrete_type_for_matching(
+          context,
+          env.tparam_constraints,
+          subst,
+          x,
+          next_visited,
+        ).isNone()
+      );
+      if (uppers.isEmpty()) {
+        N.Tanything()
+      } else {
+        type_visited(context, env, subst, uppers[0], next_visited).i1
+      }
     }
   | x @ N.Tparam _ -> x
   // Empty Tset is valid if it has a Tparam that it came from
@@ -127,7 +154,7 @@ fun type__(
     elt = inter[0];
     !tparams = filter_expanded_tparams(tparams);
     check_elt(env, pos, tparams, elt, ty_);
-    newElts = type__inter(context, env, subst, inter);
+    newElts = type__inter(context, env, subst, inter, visited);
     invariant(!newElts.isEmpty(), "ICE empty tset in nonempty case");
     ielt = newElts[0];
     if (tparams.isEmpty()) N.Tapply(mode, ielt.name, ielt.targs) else {
@@ -150,6 +177,7 @@ fun type__inter(
   env: Env,
   subst: IMap<N.Type_>,
   inter: Array<N.InterElt>,
+  visited: SSet = SSet[],
 ): Array<N.InterElt> {
   parents = mutable Set[];
   add_all = pars -> for (n in pars.keys()) parents.insert(n.i1);
@@ -164,7 +192,9 @@ fun type__inter(
         cd = SkipNaming.getClassTypeInfo(context, cname);
         add_all(cd.extends_);
         add_all(cd.use);
-        !elt.targs = tyl.map(ty -> type(context, env, subst, ty));
+        !elt.targs = tyl.map(ty ->
+          type_visited(context, env, subst, ty, visited)
+        );
         Some(elt)
       }
     })
@@ -177,8 +207,9 @@ fun type__params(
   env: Env,
   subst: IMap<N.Type_>,
   x: Parameters<N.Type_>,
+  visited: SSet = SSet[],
 ): Parameters<N.Type_> {
-  x.map(ty -> type(context, env, subst, ty))
+  x.map(ty -> type_visited(context, env, subst, ty, visited))
 }
 
 fun filter_expanded_tparams(tparams: SMap<String>): SMap<String> {

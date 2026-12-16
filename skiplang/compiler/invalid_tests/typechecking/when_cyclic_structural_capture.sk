@@ -1,0 +1,13 @@
+// Regression test: structural cyclic bounds [T: Wrap<U>, U: Wrap<T>] must fail
+// with a normal type error in pure lambda capture / is_mutable (no stack overflow)
+class Wrap<+X>(x: X)
+
+class C<T, U>() {
+  fun badCapture[T: Wrap<U>, U: Wrap<T>](x: T): () ~> T {
+    () ~> x
+  }
+}
+
+fun main(): void {
+  void
+}

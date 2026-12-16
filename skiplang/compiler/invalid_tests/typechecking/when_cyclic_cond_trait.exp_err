@@ -1,0 +1,24 @@
+File "invalid_tests/typechecking/when_cyclic_cond_trait.sk", line 12, characters 5-18:
+Constraint not satisfied
+10 | class C<T>() {
+11 |   fun badCyclicCondTrait[T: CondBox<T>](x: T): T {
+12 |     takesCondTrait(x)
+   |     ^^^^^^^^^^^^^^
+13 |   }
+
+File "invalid_tests/typechecking/when_cyclic_cond_trait.sk", line 11, characters 44-44:
+The type: T
+ 9 |
+10 | class C<T>() {
+11 |   fun badCyclicCondTrait[T: CondBox<T>](x: T): T {
+   |                                            ^
+12 |     takesCondTrait(x)
+
+File "invalid_tests/typechecking/when_cyclic_cond_trait.sk", line 6, characters 23-31:
+Is not a subtype of: CondTrait
+4 | class CondBox<+X>(x: X) uses CondTrait[X: CondTrait]
+5 |
+6 | fun takesCondTrait<X: CondTrait>(x: X): X {
+  |                       ^^^^^^^^^
+7 |   x
+

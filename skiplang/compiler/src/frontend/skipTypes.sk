@@ -518,9 +518,12 @@ fun verify_freezable_tparam(
   subst: IMap<N.Type_>,
   bounds: TU.TparamConstraints,
   id: String,
+  visited: SSet = SSet[],
 ): void {
+  if (visited.contains(id)) return void;
+  next_visited = visited.set(id);
   for (ty in bounds.findUppers(id)) {
-    verify_freezable_type_(caller_pos, subst, bounds, ty)
+    verify_freezable_type_(caller_pos, subst, bounds, ty, next_visited)
   }
 }
 
@@ -529,10 +532,11 @@ fun verify_freezable_type_(
   subst: IMap<N.Type_>,
   bounds: TU.TparamConstraints,
   ty: N.Type_,
+  visited: SSet = SSet[],
 ): void {
   unfold_type(subst, ty).i1 match {
   | N.Tparam(_, _, id, _) ->
-    verify_freezable_tparam(caller_pos, subst, bounds, id)
+    verify_freezable_tparam(caller_pos, subst, bounds, id, visited)
   | N.Tlambda(_, _, modifiers, _)
   | N.Tfun(_, modifiers, _, _, _) ->
     freeze_modifiers(caller_pos, ty.i0, modifiers.purity)
@@ -888,9 +892,12 @@ fun verify_readonly_tparam(
   subst: IMap<N.Type_>,
   bounds: TU.TparamConstraints,
   id: String,
+  visited: SSet = SSet[],
 ): void {
+  if (visited.contains(id)) return void;
+  next_visited = visited.set(id);
   for (ty in bounds.findUppers(id)) {
-    verify_readonly_type_(caller_pos, subst, bounds, ty)
+    verify_readonly_type_(caller_pos, subst, bounds, ty, next_visited)
   }
 }
 
@@ -899,10 +906,11 @@ fun verify_readonly_type_(
   subst: IMap<N.Type_>,
   bounds: TU.TparamConstraints,
   ty: N.Type_,
+  visited: SSet = SSet[],
 ): void {
   unfold_type(subst, ty).i1 match {
   | N.Tparam(_, _, id, _) ->
-    verify_readonly_tparam(caller_pos, subst, bounds, id)
+    verify_readonly_tparam(caller_pos, subst, bounds, id, visited)
   | N.Tlambda(_, _, modifiers, _)
   | N.Tfun(_, modifiers, _, _, _) ->
     to_readonly_modifiers(caller_pos, ty.i0, modifiers.purity)
@@ -1049,6 +1057,7 @@ fun promote_tapply(
   tparams: SMap<String>,
   class_name: N.Name,
   targs: Array<N.Type_>,
+  visited: SSet = SSet[],
 ): N.Type_ {
   cd = SkipNaming.getClassTypeInfo(context, class_name);
   if (has_looped_promotion(env, class_name)) {
@@ -1065,6 +1074,7 @@ fun promote_tapply(
       tparams,
       cd,
       targs,
+      visited,
     )
   }
 }
@@ -1080,6 +1090,7 @@ fun force_promote_tapply(
   tparams: SMap<String>,
   cd: SkipNaming.ClassTypeInfo,
   targs: Array<N.Type_>,
+  visited: SSet = SSet[],
 ): N.Type_ {
   inter = make_promoted(
     context,
@@ -1091,6 +1102,7 @@ fun force_promote_tapply(
     pos,
     cd,
     targs,
+    visited,
   );
   (pos, N.Tset(var, mode, tparams, inter))
 }
@@ -1143,6 +1155,7 @@ fun make_promoted(
   pos: FileRange,
   cd: SkipNaming.ClassTypeInfo,
   targs: Array<N.Type_>,
+  visited: SSet = SSet[],
 ): Array<N.InterElt> {
   tparams = cd.tparams.map(N.tparam_ident);
   subst_tparams = N.make_subst(pos, tparams, targs);
@@ -1190,7 +1203,14 @@ fun make_promoted(
     result;
   } else {
     acc = Acc{subst, constraints => SkipTypingUtils.Constraints::empty};
-    (after_acc, uniqued) = uniq_join(context, next_id, env, acc, result);
+    (after_acc, uniqued) = uniq_join(
+      context,
+      next_id,
+      env,
+      acc,
+      result,
+      visited,
+    );
     if (!after_acc.constraints.isEmpty()) {
       SkipError.error(pos, "ICE Constraints added during promotion")
     };
@@ -1237,6 +1257,280 @@ fun join(
   ty1: N.Type_,
   ty2: N.Type_,
 ): (Acc, N.Type_) {
+  join_visited(context, next_id, env, acc, ty1, ty2, SSet[])
+}
+
+private fun join_mode_key(mode: N.Modality): String {
+  mode match {
+  | N.Mchilled() -> "C"
+  | N.Mmutable _ -> "M"
+  | N.Mreadonly _ -> "R"
+  }
+}
+
+private fun join_variance_key(v: A.Variance): String {
+  v match {
+  | A.Vplus() -> "+"
+  | A.Vminus() -> "-"
+  | A.Vnone() -> "="
+  }
+}
+
+// Structural key for a type used to index active (tparam, other) expansion
+// obligations in `join_`, so revisiting the same Tparam against a different
+// comparison target (non-cyclic or F-bounded finite chains) is not rejected.
+// Returns None() when depth, node budget, or character budget is exceeded so
+// callers never mistake a truncated key for an exact cycle match.
+private fun join_type_key(subst: IMap<N.Type_>, ty: N.Type_): ?String {
+  budget = mutable Ref(256);
+  char_budget = mutable Ref(4096);
+  truncated = mutable Ref(false);
+  memo = mutable UnorderedMap<Int, String>[];
+  res = join_type_key_(subst, ty, 0, budget, char_budget, truncated, memo);
+  if (truncated.value) None() else Some(res)
+}
+
+private fun join_type_key_(
+  subst: IMap<N.Type_>,
+  ty: N.Type_,
+  depth: Int,
+  budget: mutable Ref<Int>,
+  char_budget: mutable Ref<Int>,
+  truncated: mutable Ref<Bool>,
+  memo: mutable UnorderedMap<Int, String>,
+): String {
+  if (
+    truncated.value ||
+    depth >= 64 ||
+    budget.value <= 0 ||
+    char_budget.value <= 0
+  ) {
+    truncated.!value = true;
+    return ""
+  };
+  budget.!value = budget.value - 1;
+  next = depth + 1;
+  res = ty.i1 match {
+  | N.Tanything() -> "_"
+  | N.Tfrozen(v) -> `FR${join_variance_key(v)}`
+  | N.TnonNullable(v) -> `NN${join_variance_key(v)}`
+  | N.Tnever(v) -> `NV${join_variance_key(v)}`
+  | N.Tnamed(_, inner) ->
+    return join_type_key_(
+      subst,
+      inner,
+      depth,
+      budget,
+      char_budget,
+      truncated,
+      memo,
+    )
+  | N.Tdefault(inner) ->
+    `D:${join_type_key_(
+      subst,
+      inner,
+      next,
+      budget,
+      char_budget,
+      truncated,
+      memo,
+    )}`
+  | N.Tawaitable(v, inner) ->
+    `W${join_variance_key(v)}:${join_type_key_(
+      subst,
+      inner,
+      next,
+      budget,
+      char_budget,
+      truncated,
+      memo,
+    )}`
+  | N.Tlambda(v, id, _, inner) ->
+    `L${join_variance_key(v)}:${id}:${join_type_key_(
+      subst,
+      inner,
+      next,
+      budget,
+      char_budget,
+      truncated,
+      memo,
+    )}`
+  | N.Tparam(frozen_, v, id, _) ->
+    `${if (frozen_.isSome()) "PF" else "P"}${join_variance_key(v)}:${id}`
+  | N.Tvar(id) ->
+    memo.maybeGet(id) match {
+    | Some(cached) ->
+      char_budget.!value = char_budget.value - cached.length();
+      if (char_budget.value <= 0) {
+        truncated.!value = true;
+        return ""
+      };
+      return cached
+    | None() ->
+      subst.maybeGet(id) match {
+      | Some(resolved) ->
+        memo.set(id, `?${id}`);
+        v = join_type_key_(
+          subst,
+          resolved,
+          next,
+          budget,
+          char_budget,
+          truncated,
+          memo,
+        );
+        if (truncated.value) {
+          _ = memo.maybeRemove(id);
+          return ""
+        };
+        memo.set(id, v);
+        return v
+      | None() -> `?${id}`
+      }
+    }
+  | N.Tapply(mode, name, targs) ->
+    `A:${join_mode_key(mode)}:${name.i1}<${targs
+      .map(t ->
+        join_type_key_(subst, t, next, budget, char_budget, truncated, memo)
+      )
+      .join(",")}>`
+  | N.Tpromoted(v, mode, _, _, name, targs) ->
+    `R${join_variance_key(v)}:${join_mode_key(mode)}:${name.i1}<${targs
+      .map(t ->
+        join_type_key_(subst, t, next, budget, char_budget, truncated, memo)
+      )
+      .join(",")}>`
+  | N.Tset(v, mode, _, elts) ->
+    `S${join_variance_key(v)}:${join_mode_key(mode)}:{${elts
+      .map(e ->
+        `${e.name.i1}<${e.targs
+          .map(t ->
+            join_type_key_(subst, t, next, budget, char_budget, truncated, memo)
+          )
+          .join(",")}>`
+      )
+      .join("&")}}`
+  | N.Tfun(v, mods, _, params, ret) ->
+    p = if (mods.isPure()) "P" else "M";
+    tr = if (mods.isUntracked()) "U" else "T";
+    pstr = params match {
+    | Positional(l) ->
+      `(${l
+        .map(t ->
+          join_type_key_(subst, t, next, budget, char_budget, truncated, memo)
+        )
+        .join(",")})`
+    | Named(m) ->
+      `{${m
+        .items()
+        .collect(Array)
+        .sortedBy(kv ~> kv.i0.i1)
+        .map(kv ->
+          `${kv.i0.i1}:${join_type_key_(
+            subst,
+            kv.i1,
+            next,
+            budget,
+            char_budget,
+            truncated,
+            memo,
+          )}`
+        )
+        .join(",")}}`
+    | Mixed(l, m, namedFirst) ->
+      pos = l
+        .map(t ->
+          join_type_key_(subst, t, next, budget, char_budget, truncated, memo)
+        )
+        .join(",");
+      nam = m
+        .items()
+        .collect(Array)
+        .sortedBy(kv ~> kv.i0.i1)
+        .map(kv ->
+          `${kv.i0.i1}:${join_type_key_(
+            subst,
+            kv.i1,
+            next,
+            budget,
+            char_budget,
+            truncated,
+            memo,
+          )}`
+        )
+        .join(",");
+      `M${if (namedFirst) "1" else "0"}(${pos}|${nam})`
+    };
+    `F${join_variance_key(v)}:${p}${tr}:${pstr}->${join_type_key_(
+      subst,
+      ret,
+      next,
+      budget,
+      char_budget,
+      truncated,
+      memo,
+    )}`
+  };
+  if (truncated.value) return "";
+  char_budget.!value = char_budget.value - res.length();
+  if (char_budget.value <= 0) {
+    truncated.!value = true;
+    return ""
+  };
+  res
+}
+
+private fun join_visit_key(
+  subst: IMap<N.Type_>,
+  is_frozen: Bool,
+  pid: String,
+  other: N.Type_,
+): ?String {
+  join_type_key(subst, other).map(k ->
+    `${if (is_frozen) "F" else "U"}:${pid}\0${k}`
+  )
+}
+
+private fun join_visit_pid_limit_reached(visited: SSet, pid: String): Bool {
+  prefixF = `F:${pid}\0`;
+  prefixU = `U:${pid}\0`;
+  count = 0;
+  for (k in visited) {
+    if (k.startsWith(prefixF) || k.startsWith(prefixU)) {
+      !count = count + 1;
+      if (count >= 16) return true;
+    }
+  };
+  false
+}
+
+private fun join_visit_enter(
+  visited: SSet,
+  subst: IMap<N.Type_>,
+  is_frozen: Bool,
+  pid: String,
+  other: N.Type_,
+): ?SSet {
+  if (visited.size() >= 256 || join_visit_pid_limit_reached(visited, pid)) {
+    return None()
+  };
+  join_visit_key(subst, is_frozen, pid, other) match {
+  | Some(key) -> if (visited.contains(key)) None() else Some(visited.set(key))
+  | None() ->
+    sentinel = `${if (is_frozen) "F" else "U"}:${pid}\0#${visited.size()}`;
+    Some(visited.set(sentinel))
+  }
+}
+
+private fun join_visited(
+  context: mutable SKStore.Context,
+  next_id: () -> Int,
+  env: Env,
+  acc: Acc,
+  ty1: N.Type_,
+  ty2: N.Type_,
+  visited: SSet,
+): (Acc, N.Type_) {
   // BufferedPrinter.pp(SkipNamedAstPp.type, ty1);
   // BufferedPrinter.pp(SkipNamedAstPp.type, ty2);
   // print_error_ln("");
@@ -1246,13 +1540,13 @@ fun join(
    */
   (N.unfold_tnamed(ty1), ty1, N.unfold_tnamed(ty2), ty2) match {
   | ((_, N.Tdefault(ty11)), _, _, _) ->
-    join(context, next_id, env, acc, ty11, ty2)
+    join_visited(context, next_id, env, acc, ty11, ty2, visited)
   | (_, _, (_, N.Tdefault(ty21)), _) ->
-    join(context, next_id, env, acc, ty1, ty21)
+    join_visited(context, next_id, env, acc, ty1, ty21, visited)
   | (tvar @ (_, N.Tvar(_)), _, _, (_, N.Tnamed _)) ->
-    join_into_new_tvar(context, next_id, env, acc, tvar, ty2)
+    join_into_new_tvar(context, next_id, env, acc, tvar, ty2, visited)
   | (_, (_, N.Tnamed _), tvar @ (_, N.Tvar(_)), _) ->
-    join_into_new_tvar(context, next_id, env, acc, tvar, ty1)
+    join_into_new_tvar(context, next_id, env, acc, tvar, ty1, visited)
   | (_, (_, N.Tnamed _), _, (_, N.Tanything())) -> (acc, ty1)
   | (_, (_, N.Tanything()), _, (_, N.Tnamed _)) -> (acc, ty2)
   | (
@@ -1278,7 +1572,7 @@ fun join(
     if (can_never_satisfy_constraint(context, acc.subst, ty1)) {
       (acc, ty1)
     } else {
-      join_(context, next_id, env, acc, non_named_ty1, non_named_ty2)
+      join_(context, next_id, env, acc, non_named_ty1, non_named_ty2, visited)
     }
   | (
     non_named_ty1 @ (_, N.Tnever(A.Vplus())),
@@ -1289,10 +1583,10 @@ fun join(
     if (can_never_satisfy_constraint(context, acc.subst, ty2)) {
       (acc, ty2)
     } else {
-      join_(context, next_id, env, acc, non_named_ty1, non_named_ty2)
+      join_(context, next_id, env, acc, non_named_ty1, non_named_ty2, visited)
     }
   | (non_named_ty1, _, non_named_ty2, _) ->
-    join_(context, next_id, env, acc, non_named_ty1, non_named_ty2)
+    join_(context, next_id, env, acc, non_named_ty1, non_named_ty2, visited)
   }
 }
 
@@ -1322,6 +1616,7 @@ fun join_(
   acc: Acc,
   ty1: N.Type_,
   ty2: N.Type_,
+  visited: SSet,
 ): (Acc, N.Type_) {
   (ty1, ty2) match {
   | ((_, N.Tanything()), ty) -> (acc, ty)
@@ -1329,10 +1624,10 @@ fun join_(
 
   /* Tvar */
   | ((pos, N.Tvar(var1)), (_, N.Tvar(var2))) ->
-    join_tvar(context, next_id, env, pos, acc, var1, var2)
+    join_tvar(context, next_id, env, pos, acc, var1, var2, visited)
   | (tvar @ (_, N.Tvar(_)), other_ty)
   | (other_ty, tvar @ (_, N.Tvar(_))) ->
-    join_into_new_tvar(context, next_id, env, acc, tvar, other_ty)
+    join_into_new_tvar(context, next_id, env, acc, tvar, other_ty, visited)
 
   /* Bottom type: never */
   | ((pos, N.Tnever(var1)), (_, N.Tnever(var2))) ->
@@ -1361,11 +1656,11 @@ fun join_(
     exn = Join(ty1, ty2);
     mods = join_tfun_modifiers(exn, var1, mods1, var2, mods2);
     variance = join_variance(var1, var2);
-    (!acc, ty) = join(context, next_id, env, acc, ty11, ty21);
+    (!acc, ty) = join_visited(context, next_id, env, acc, ty11, ty21, visited);
     (acc, (pos, N.Tlambda(variance, id, mods, ty)))
   | ((pos, N.Tlambda(var, id, mods, ty11)), ty21)
   | (ty21, (pos, N.Tlambda(var, id, mods, ty11))) ->
-    (!acc, ty) = join(context, next_id, env, acc, ty11, ty21);
+    (!acc, ty) = join_visited(context, next_id, env, acc, ty11, ty21, visited);
     (acc, (pos, N.Tlambda(var, id, mods, ty)))
 
   /* Constraints */
@@ -1415,12 +1710,21 @@ fun join_(
       acc,
       params1,
       params2,
+      visited,
     );
     ret_env = env with {
       in_type_arg => !env.allow_method_return_never,
       allow_method_return_never => false,
     };
-    (!acc, rty) = join(context, next_id, ret_env, acc, rty1, rty2);
+    (!acc, rty) = join_visited(
+      context,
+      next_id,
+      ret_env,
+      acc,
+      rty1,
+      rty2,
+      visited,
+    );
     exn = Join(ty1, ty2);
     mods = join_tfun_modifiers(exn, variance1, mods1, variance2, mods2);
     variance = join_variance(variance1, variance2);
@@ -1465,33 +1769,86 @@ fun join_(
     exn = Join(ty1, ty2);
     try {
       tyl1 = env.tparam_constraints.findUppers(pid1);
+      if (tyl1.isEmpty()) throw exn;
       freeze_upper = should_freeze_upper(
         env.tparam_constraints,
         acc.subst,
         frozen1,
         pid1,
       );
-      join_try_list(context, next_id, exn, env, acc, tp2, freeze_upper, tyl1)
+      next_visited = join_visit_enter(
+        visited,
+        acc.subst,
+        freeze_upper.isSome(),
+        pid1,
+        tp2,
+      ) match {
+      | Some(v) -> v
+      | None() -> throw exn
+      };
+      join_try_list(
+        context,
+        next_id,
+        exn,
+        env,
+        acc,
+        tp2,
+        freeze_upper,
+        tyl1,
+        next_visited,
+      )
     } catch {
     | Join _ ->
       tyl2 = env.tparam_constraints.findUppers(pid2);
+      if (tyl2.isEmpty()) throw exn;
       freeze_upper = should_freeze_upper(
         env.tparam_constraints,
         acc.subst,
         frozen2,
         pid2,
       );
-      join_try_list(context, next_id, exn, env, acc, tp1, freeze_upper, tyl2)
+      next_visited = join_visit_enter(
+        visited,
+        acc.subst,
+        freeze_upper.isSome(),
+        pid2,
+        tp1,
+      ) match {
+      | Some(v) -> v
+      | None() -> throw exn
+      };
+      join_try_list(
+        context,
+        next_id,
+        exn,
+        env,
+        acc,
+        tp1,
+        freeze_upper,
+        tyl2,
+        next_visited,
+      )
     | e -> throw e
     }
   | ((_, N.Tparam(frozen_, A.Vplus(), pid, _)), ty) ->
     tyl = env.tparam_constraints.findUppers(pid);
+    if (tyl.isEmpty()) throw Join(ty1, ty2);
     freeze_upper = should_freeze_upper(
       env.tparam_constraints,
       acc.subst,
       frozen_,
       pid,
     );
+    next_visited = join_visit_enter(
+      visited,
+      acc.subst,
+      freeze_upper.isSome(),
+      pid,
+      ty,
+    ) match {
+    | Some(v) -> v
+    | None() -> throw Join(ty1, ty2)
+    };
     join_try_list(
       context,
       next_id,
@@ -1501,15 +1858,27 @@ fun join_(
       ty,
       freeze_upper,
       tyl,
+      next_visited,
     )
   | (ty, (_, N.Tparam(frozen_, A.Vplus(), pid, _))) ->
     tyl = env.tparam_constraints.findUppers(pid);
+    if (tyl.isEmpty()) throw Join(ty1, ty2);
     freeze_upper = should_freeze_upper(
       env.tparam_constraints,
       acc.subst,
       frozen_,
       pid,
     );
+    next_visited = join_visit_enter(
+      visited,
+      acc.subst,
+      freeze_upper.isSome(),
+      pid,
+      ty,
+    ) match {
+    | Some(v) -> v
+    | None() -> throw Join(ty1, ty2)
+    };
     join_try_list(
       context,
       next_id,
@@ -1519,6 +1888,7 @@ fun join_(
       ty,
       freeze_upper,
       tyl,
+      next_visited,
     )
   /* Awaitable */
   | ((fr, N.Tawaitable(v1, inner1)), (_, N.Tawaitable(v2, inner2))) ->
@@ -1527,7 +1897,15 @@ fun join_(
       in_type_arg => true,
       allow_method_return_never => false,
     };
-    (!acc, inner) = join(context, next_id, arg_env, acc, inner1, inner2);
+    (!acc, inner) = join_visited(
+      context,
+      next_id,
+      arg_env,
+      acc,
+      inner1,
+      inner2,
+      visited,
+    );
     (acc, (fr, N.Tawaitable(var, inner)))
   /* Object types */
   | ((_, N.Tset(_, _, _, elts)), _)
@@ -1539,26 +1917,42 @@ fun join_(
     | None() -> throw Join(ty1, ty2)
     | Some _ -> void
     };
-    join(
+    join_visited(
       context,
       next_id,
       env,
       acc,
-      promote_tpromoted(context, next_id, env, acc.subst, assert_tpromoted(tp)),
+      promote_tpromoted(
+        context,
+        next_id,
+        env,
+        acc.subst,
+        assert_tpromoted(tp),
+        visited,
+      ),
       ty2,
+      visited,
     )
   | ((_, N.Tset(v1, m1, _, _)), tp @ (_, N.Tpromoted(v2, m2, _, _, _, _))) ->
     maybe_join_modality(v1, m1, v2, m2) match {
     | None() -> throw Join(ty1, ty2)
     | Some _ -> void
     };
-    join(
+    join_visited(
       context,
       next_id,
       env,
       acc,
       ty1,
-      promote_tpromoted(context, next_id, env, acc.subst, assert_tpromoted(tp)),
+      promote_tpromoted(
+        context,
+        next_id,
+        env,
+        acc.subst,
+        assert_tpromoted(tp),
+        visited,
+      ),
+      visited,
     )
 
   | (
@@ -1594,11 +1988,19 @@ fun join_(
       in_type_arg => true,
       allow_method_return_never => false,
     };
-    (!acc, tyl) = join_list_(context, next_id, arg_env, acc, tyl1, tyl2);
+    (!acc, tyl) = join_list_(
+      context,
+      next_id,
+      arg_env,
+      acc,
+      tyl1,
+      tyl2,
+      visited,
+    );
     tparams = join_set_tparams(var1, tparams1, var2, tparams2);
     (acc, (pos, N.Tpromoted(var, mode, SSet[], tparams, n1, tyl)))
   | (t1 @ (_, N.Tpromoted _), t2 @ (_, N.Tpromoted _)) ->
-    join_tpromoted(context, next_id, env, acc, Join(ty1, ty2), t1, t2)
+    join_tpromoted(context, next_id, env, acc, Join(ty1, ty2), t1, t2, visited)
 
   | (
     (pos, ts1 @ N.Tset(var1, mode1, tparams1, elts1)),
@@ -1637,6 +2039,7 @@ fun join_(
       elts1,
       var2,
       elts2,
+      visited,
     );
     tparams = join_set_tparams(var1, tparams1, var2, tparams2);
     all_ktype_1 = all_ktype(elts1);
@@ -1681,6 +2084,7 @@ fun join_try_list(
   ty: N.Type_,
   freeze_upper: ?FileRange,
   tyl2: Array<N.Type_>,
+  visited: SSet,
 ): (Acc, N.Type_) {
   result: ?(SkipTypes.Acc, SkipNamedAst.Type_) = None();
   for (ty2 in tyl2) {
@@ -1704,7 +2108,9 @@ fun join_try_list(
         freeze_upper,
         ty2,
       );
-      !result = Some(join(context, next_id, env, acc, ty, ty2_fixed))
+      !result = Some(
+        join_visited(context, next_id, env, acc, ty, ty2_fixed, visited),
+      )
     } catch {
     | Join _ -> void
     | _ -> throw exn
@@ -1820,6 +2226,7 @@ fun promote_tpromoted(
   env: Env,
   subst: IMap<N.Type_>,
   p: (FileRange, N.Tpromoted),
+  visited: SSet = SSet[],
 ): N.Type_ {
   (pos, p_) = p;
   !env = env with {promoted => p_.promoted_set};
@@ -1836,6 +2243,7 @@ fun promote_tpromoted(
     p_.tparam_set,
     cd,
     p_.targs,
+    visited,
   )
 }
 
@@ -1851,6 +2259,7 @@ fun join_tpromoted(
   exn: Exception,
   t1: (FileRange, N.Type__),
   t2: (FileRange, N.Type__),
+  visited: SSet,
 ): (Acc, N.Type_) {
   tp1 = assert_tpromoted(t1);
   (pos1, tp1_) = tp1;
@@ -1876,7 +2285,14 @@ fun join_tpromoted(
     );
     mkind = SkipNaming.getClassTypeInfo(context, mn).kind;
     pkind = SkipNaming.getClassTypeInfo(context, plus_tp.i1.name).kind;
-    pty_promoted = promote_tpromoted(context, next_id, env, acc.subst, plus_tp);
+    pty_promoted = promote_tpromoted(
+      context,
+      next_id,
+      env,
+      acc.subst,
+      plus_tp,
+      visited,
+    );
     (_, _, _, ptparams, interl) = assert_tset(pty_promoted);
     (facc, tyl) = join_tpromoted_tyl(
       context,
@@ -1888,6 +2304,7 @@ fun join_tpromoted(
       mn,
       mtyl,
       interl,
+      visited,
     );
     tparams = join_set_tparams(A.Vplus(), ptparams, mvar, mtparams);
     new_ty = (pos, N.Tpromoted(A.Vnone(), mode, SSet[], tparams, mn, tyl));
@@ -1910,9 +2327,9 @@ fun join_tpromoted(
   (var1, var2) match {
   | (A.Vminus(), A.Vminus())
   | (A.Vplus(), A.Vplus()) ->
-    ty1 = promote_tpromoted(context, next_id, env, acc.subst, tp1);
-    ty2 = promote_tpromoted(context, next_id, env, acc.subst, tp2);
-    join(context, next_id, env, acc, ty1, ty2)
+    ty1 = promote_tpromoted(context, next_id, env, acc.subst, tp1, visited);
+    ty2 = promote_tpromoted(context, next_id, env, acc.subst, tp2, visited);
+    join_visited(context, next_id, env, acc, ty1, ty2, visited)
   | (A.Vplus(), A.Vnone())
   | (A.Vplus(), A.Vminus()) ->
     !tp1 = maybe_update_tpromoted_variance(context, env, mode, acc, tp1);
@@ -1941,17 +2358,27 @@ fun join_tpromoted_tyl(
   n1: N.Name,
   tyl1: Array<N.Type_>,
   elts: Array<N.InterElt>,
+  visited: SSet,
 ): (Acc, Array<N.Type_>) {
   for (elt in elts) {
     if (n1.i1 == elt.name.i1) {
-      valid = validConditions(context, next_id, env, acc, elt);
+      valid = validConditions(context, next_id, env, acc, elt, visited);
       if (!valid) throw exn;
 
       arg_env = env with {
         in_type_arg => true,
         allow_method_return_never => false,
       };
-      return join_list(context, next_id, arg_env, pos, acc, tyl1, elt.targs)
+      return join_list(
+        context,
+        next_id,
+        arg_env,
+        pos,
+        acc,
+        tyl1,
+        elt.targs,
+        visited,
+      )
     }
   };
 
@@ -1968,28 +2395,38 @@ fun join_set(
   tyl1: Array<N.InterElt>,
   var2: N.Variance,
   tyl2: Array<N.InterElt>,
+  visited: SSet,
 ): (N.Variance, (Acc, Array<N.InterElt>)) {
   (var1, var2) match {
   | (A.Vplus(), A.Vplus()) ->
-    (A.Vplus(), join_set_plus_plus(context, next_id, env, acc, tyl1, tyl2))
+    (
+      A.Vplus(),
+      join_set_plus_plus(context, next_id, env, acc, tyl1, tyl2, visited),
+    )
   | (A.Vminus(), A.Vminus()) ->
-    (A.Vminus(), join_set_minus_minus(context, next_id, env, acc, tyl1, tyl2))
+    (
+      A.Vminus(),
+      join_set_minus_minus(context, next_id, env, acc, tyl1, tyl2, visited),
+    )
   | (A.Vplus(), A.Vminus()) ->
     (
       A.Vnone(),
-      join_set_minus_plus(context, next_id, exn, env, acc, tyl2, tyl1),
+      join_set_minus_plus(context, next_id, exn, env, acc, tyl2, tyl1, visited),
     )
   | (A.Vminus(), A.Vplus()) ->
     (
       A.Vnone(),
-      join_set_minus_plus(context, next_id, exn, env, acc, tyl1, tyl2),
+      join_set_minus_plus(context, next_id, exn, env, acc, tyl1, tyl2, visited),
     )
   | (A.Vnone(), A.Vplus())
   | (A.Vplus(), A.Vnone())
   | (A.Vnone(), A.Vminus())
   | (A.Vminus(), A.Vnone())
   | (A.Vnone(), A.Vnone()) ->
-    (A.Vnone(), join_set_inv(context, next_id, exn, env, acc, tyl1, tyl2))
+    (
+      A.Vnone(),
+      join_set_inv(context, next_id, exn, env, acc, tyl1, tyl2, visited),
+    )
   }
 }
 
@@ -2000,6 +2437,7 @@ fun join_set_plus_plus(
   acc: Acc,
   tyl1: Array<N.InterElt>,
   tyl2: Array<N.InterElt>,
+  visited: SSet,
 ): (Acc, Array<N.InterElt>) {
   iter1 = tyl1.values();
   iter2 = tyl2.values();
@@ -2015,8 +2453,8 @@ fun join_set_plus_plus(
       compare_set_elt(elt1, elt2) match {
       | EQ() ->
         allValid =
-          validConditions(context, next_id, env, acc, elt1) &&
-          validConditions(context, next_id, env, acc, elt2);
+          validConditions(context, next_id, env, acc, elt1, visited) &&
+          validConditions(context, next_id, env, acc, elt2, visited);
         if (allValid) {
           conditions = satisfyConditions(elt1.conditions, elt2.conditions);
           join_set_elt_opt(
@@ -2027,6 +2465,7 @@ fun join_set_plus_plus(
             elt1,
             elt2,
             conditions,
+            visited,
           ) match {
           | None() -> void
           | Some((nacc, set_elt)) ->
@@ -2059,21 +2498,40 @@ fun uniqElt(
   elt1: N.InterElt,
   elt2: N.InterElt,
   keepMultiple: Bool,
+  visited: SSet,
 ): (Acc, ?N.InterElt) {
   (elt1.conditions, elt2.conditions) match {
   | (N.ECConditions(conds1), N.ECConditions(conds2)) if (keepMultiple) ->
     conds = N.ECConditions(conds1.concat(conds2));
-    (!acc, elt) = join_set_elt(context, next_id, env, acc, elt1, elt2, conds);
+    (!acc, elt) = join_set_elt(
+      context,
+      next_id,
+      env,
+      acc,
+      elt1,
+      elt2,
+      conds,
+      visited,
+    );
     (acc, Some(elt))
   | _ ->
-    elt1Valid = validConditions(context, next_id, env, acc, elt1);
-    elt2Valid = validConditions(context, next_id, env, acc, elt2);
+    elt1Valid = validConditions(context, next_id, env, acc, elt1, visited);
+    elt2Valid = validConditions(context, next_id, env, acc, elt2, visited);
     // Add elt if either conditions satisified, but take targs only from the
     // valid elts
     (elt1Valid, elt2Valid) match {
     | (true, true) ->
       conds = satisfyConditions(elt1.conditions, elt2.conditions);
-      (!acc, elt) = join_set_elt(context, next_id, env, acc, elt1, elt2, conds);
+      (!acc, elt) = join_set_elt(
+        context,
+        next_id,
+        env,
+        acc,
+        elt1,
+        elt2,
+        conds,
+        visited,
+      );
       (acc, Some(elt))
     | (true, false) ->
       !elt1.conditions = satisfyCondition(elt1.conditions);
@@ -2091,6 +2549,7 @@ fun uniq_join(
   env: Env,
   acc: Acc,
   a: Array<N.InterElt>,
+  visited: SSet,
 ): (Acc, Array<N.InterElt>) {
   result = mutable Vector[];
   iter = a.values();
@@ -2105,7 +2564,16 @@ fun uniq_join(
       break (acc, result.toArray())
     | (Some(elt1), Some(elt2)) ->
       if (elt1.name.i1 == elt2.name.i1) {
-        (!acc, eltOpt) = uniqElt(context, next_id, env, acc, elt1, elt2, true);
+        (!acc, eltOpt) = uniqElt(
+          context,
+          next_id,
+          env,
+          acc,
+          elt1,
+          elt2,
+          true,
+          visited,
+        );
         eltOpt match {
         | None() ->
           !cur1 = cur2;
@@ -2131,6 +2599,7 @@ fun join_set_minus_minus(
   acc: Acc,
   tyl1: Array<N.InterElt>,
   tyl2: Array<N.InterElt>,
+  visited: SSet,
 ): (Acc, Array<N.InterElt>) {
   result = mutable Vector[];
   iter1 = tyl1.values();
@@ -2148,7 +2617,9 @@ fun join_set_minus_minus(
       | Some _ -> Array[elt].values().concat(iter1)
       };
       rem
-        .filter(elt -> validConditions(context, next_id, env, acc, elt))
+        .filter(elt ->
+          validConditions(context, next_id, env, acc, elt, visited)
+        )
         .map(elt -> elt with {conditions => satisfyCondition(elt.conditions)})
         .each(result.push);
       break (acc, result.toArray())
@@ -2164,20 +2635,21 @@ fun join_set_minus_minus(
           elt1,
           elt2,
           false,
+          visited,
         );
         maybeJoined.each(result.push);
         !cur1 = iter1.next();
         !cur2 = iter2.next()
       | LT() ->
         // add only if satsified conditions
-        if (validConditions(context, next_id, env, acc, elt1)) {
+        if (validConditions(context, next_id, env, acc, elt1, visited)) {
           !elt1.conditions = satisfyCondition(elt1.conditions);
           result.push(elt1)
         };
         !cur1 = iter1.next()
       | GT() ->
         // add only if satsified conditions
-        if (validConditions(context, next_id, env, acc, elt2)) {
+        if (validConditions(context, next_id, env, acc, elt2, visited)) {
           !elt2.conditions = satisfyCondition(elt2.conditions);
           result.push(elt2)
         };
@@ -2195,6 +2667,7 @@ fun join_set_minus_plus(
   acc: Acc,
   mtyl: Array<N.InterElt>,
   ptyl: Array<N.InterElt>,
+  visited: SSet,
 ): (Acc, Array<N.InterElt>) {
   mIter = mtyl.values();
   pIter = ptyl.values();
@@ -2212,8 +2685,15 @@ fun join_set_minus_plus(
     | (Some(minus), Some(plus)) ->
       compare_set_elt(minus, plus) match {
       | EQ() ->
-        minusValid = validConditions(context, next_id, env, acc, minus);
-        plusValid = validConditions(context, next_id, env, acc, plus);
+        minusValid = validConditions(
+          context,
+          next_id,
+          env,
+          acc,
+          minus,
+          visited,
+        );
+        plusValid = validConditions(context, next_id, env, acc, plus, visited);
         // If the minus isn't satisfied, its safe to drop
         // If the minus is satisfied, and the plus isn't,
         //   and the minus isn't conditional, throw
@@ -2230,6 +2710,7 @@ fun join_set_minus_plus(
             minus,
             plus,
             conds,
+            visited,
           );
           result.push(joined)
         | _ -> void
@@ -2254,6 +2735,7 @@ fun join_set_inv(
   acc: Acc,
   tyl1: Array<N.InterElt>,
   tyl2: Array<N.InterElt>,
+  visited: SSet,
 ): (Acc, Array<N.InterElt>) {
   iter1 = tyl1.values();
   iter2 = tyl2.values();
@@ -2277,8 +2759,8 @@ fun join_set_inv(
       | EQ() ->
         // Both conditions need to be valid to keep
         allValid =
-          validConditions(context, next_id, env, acc, elt1) &&
-          validConditions(context, next_id, env, acc, elt2);
+          validConditions(context, next_id, env, acc, elt1, visited) &&
+          validConditions(context, next_id, env, acc, elt2, visited);
         if (allValid) {
           conds = satisfyConditions(elt1.conditions, elt2.conditions);
           (!acc, joined) = join_set_elt(
@@ -2289,6 +2771,7 @@ fun join_set_inv(
             elt1,
             elt2,
             conds,
+            visited,
           );
           result.push(joined)
         };
@@ -2312,9 +2795,12 @@ fun join_set_elt_opt(
   elt1: N.InterElt,
   etl2: N.InterElt,
   conditions: N.InterEltConditions,
+  visited: SSet,
 ): ?(Acc, N.InterElt) {
   try {
-    Some(join_set_elt(context, next_id, env, acc, elt1, etl2, conditions))
+    Some(
+      join_set_elt(context, next_id, env, acc, elt1, etl2, conditions, visited),
+    )
   } catch {
   | FrozenPreservation _
   | MutPreservation _
@@ -2332,6 +2818,7 @@ fun join_set_elt(
   elt1: N.InterElt,
   elt2: N.InterElt,
   conditions: N.InterEltConditions,
+  visited: SSet,
 ): (Acc, N.InterElt) {
   pos = elt1.name.i0;
   assert(compare(elt1.name.i1, elt2.name.i1) is EQ());
@@ -2344,6 +2831,7 @@ fun join_set_elt(
     acc,
     elt1.targs,
     elt2.targs,
+    visited,
   );
   (acc, elt1 with {targs, conditions})
 }
@@ -2385,6 +2873,7 @@ fun validConditions(
   env: Env,
   acc: Acc,
   elt: N.InterElt,
+  visited: SSet,
 ): Bool {
   elt.conditions match {
   | N.ECNoConditions()
@@ -2392,7 +2881,7 @@ fun validConditions(
     true
   | N.ECConditions(conditions) ->
     conditions.any(inner ->
-      validConditionsList(context, next_id, env, acc, inner)
+      validConditionsList(context, next_id, env, acc, inner, visited)
     )
   }
 }
@@ -2407,6 +2896,7 @@ fun validConditionsList(
   env: Env,
   acc: Acc,
   conditions: Array<N.Whenclause>,
+  visited: SSet,
 ): Bool {
   if (conditions.isEmpty()) return true;
 
@@ -2414,7 +2904,7 @@ fun validConditionsList(
     false
   } else {
     conditions.all(cond ->
-      filter_condition(context, next_id, env, acc, cond) match {
+      filter_condition(context, next_id, env, acc, cond, visited) match {
       | Some(nacc) ->
         !acc = nacc;
         true
@@ -2432,6 +2922,7 @@ fun filter_condition(
   env: Env,
   acc: Acc,
   condition: (N.Type_, Array<N.Type_>),
+  visited: SSet,
 ): ?Acc {
   !env.solving_constraints = true;
   (lhs, rhss) = condition;
@@ -2439,7 +2930,10 @@ fun filter_condition(
   try {
     for (rhs in rhss) {
       !rhs = promote(context, env, A.Vminus(), acc.subst, rhs);
-      (!acc, _) = join(context, next_id, env, acc, lhs, rhs);
+      // Propagate `visited` (keyed by `(pid, target)` obligation): unrelated
+      // outer obligations do not block inner trait checks, while cyclic
+      // conditional trait checks `(T, Show) -> (T, Show)` terminate cleanly.
+      (!acc, _) = join_visited(context, next_id, env, acc, lhs, rhs, visited);
     };
 
     if (acc.constraints.isEmpty()) Some(acc) else None()
@@ -2525,11 +3019,12 @@ fun join_into_new_tvar(
   acc: Acc,
   tvar1: N.Type_,
   other_ty: N.Type_,
+  visited: SSet,
 ): (Acc, N.Type_) {
   tvar_id = next_id();
   !acc.subst = acc.subst.set(tvar_id, other_ty);
   tvar2 = (other_ty.i0, N.Tvar(tvar_id));
-  join(context, next_id, env, acc, tvar1, tvar2)
+  join_visited(context, next_id, env, acc, tvar1, tvar2, visited)
 }
 
 fun join_tvar(
@@ -2540,6 +3035,7 @@ fun join_tvar(
   acc: Acc,
   init_tvar1: Int,
   init_tvar2: Int,
+  visited: SSet,
 ): (Acc, N.Type_) {
   /* Tie together the chains of type variables instead of individual ones
    * Example
@@ -2594,7 +3090,7 @@ fun join_tvar(
     };
     !acc = fwd_tvar(acc, n1, tvar);
     !acc = fwd_tvar(acc, n2, tvar);
-    (!acc, ty) = join(context, next_id, env, acc, ty1, ty2);
+    (!acc, ty) = join_visited(context, next_id, env, acc, ty1, ty2, visited);
     /* did the new_tvar already get bound? */
     acc.subst.maybeGet(tvar_id) match {
     | None() -> (acc with {subst => acc.subst.set(tvar_id, ty)}, ty)
@@ -2658,6 +3154,7 @@ fun join_array(
   acc: Acc,
   a1: Array<N.Type_>,
   a2: Array<N.Type_>,
+  visited: SSet,
 ): (Acc, Array<N.Type_>) {
   arity1 = a1.size();
   arity2 = a2.size();
@@ -2665,7 +3162,7 @@ fun join_array(
     throw TypeArityMismatch(pos, arity1, arity2)
   };
   joineda = a1.zipWith(a2, (x1, x2) -> {
-    (!acc, x) = join(context, next_id, env, acc, x1, x2);
+    (!acc, x) = join_visited(context, next_id, env, acc, x1, x2, visited);
     x
   });
   (acc, joineda)
@@ -2679,13 +3176,14 @@ fun join_list(
   acc: Acc,
   l1: Array<N.Type_>,
   l2: Array<N.Type_>,
+  visited: SSet,
 ): (Acc, Array<N.Type_>) {
   arity1 = l1.size();
   arity2 = l2.size();
   if (arity1 != arity2) {
     throw TypeArityMismatch(pos, arity1, arity2)
   };
-  join_list_(context, next_id, env, acc, l1, l2)
+  join_list_(context, next_id, env, acc, l1, l2, visited)
 }
 
 fun join_list_(
@@ -2695,9 +3193,10 @@ fun join_list_(
   acc: Acc,
   l1: Array<N.Type_>,
   l2: Array<N.Type_>,
+  visited: SSet,
 ): (Acc, Array<N.Type_>) {
   l = l1.zipWith(l2, (x1, x2) -> {
-    (!acc, x) = join(context, next_id, env, acc, x1, x2);
+    (!acc, x) = join_visited(context, next_id, env, acc, x1, x2, visited);
     x
   });
   (acc, l)
@@ -2711,6 +3210,7 @@ fun join_funs(
   acc: Acc,
   p1: (Parameters<N.Type_>, N.Type_),
   p2: (Parameters<N.Type_>, N.Type_),
+  visited: SSet,
 ): (Acc, Parameters<N.Type_>, N.Type_) {
   (fty_params1, fty_return1) = p1;
   (fty_params2, fty_return2) = p2;
@@ -2729,14 +3229,16 @@ fun join_funs(
     acc,
     fty_params1,
     fty_params2,
+    visited,
   );
-  (!acc, fty_return) = join(
+  (!acc, fty_return) = join_visited(
     context,
     next_id,
     env,
     acc,
     fty_return1,
     fty_return2,
+    visited,
   );
   (acc, fty_params, fty_return)
 }
@@ -2763,27 +3265,62 @@ fun join_params(
   acc: Acc,
   fty_params1: Parameters<N.Type_>,
   fty_params2: Parameters<N.Type_>,
+  visited: SSet,
 ): (Acc, Parameters<N.Type_>) {
   (fty_params1, fty_params2) match {
   | (Positional(tyl1), Positional(tyl2)) ->
-    (!acc, tyl) = join_array(context, next_id, env, pos, acc, tyl1, tyl2);
+    (!acc, tyl) = join_array(
+      context,
+      next_id,
+      env,
+      pos,
+      acc,
+      tyl1,
+      tyl2,
+      visited,
+    );
     (acc, Positional(tyl))
   | (Named(m1), Named(m2)) ->
     // Join by name so that declaration order does not matter. The caller
     // (join_) has already checked that both maps have the same key set.
     (!acc, m) = m1.mapAcc(
       (acc0, name, ty1) -> {
-        (acc1, ty) = join(context, next_id, env, acc0, ty1, m2[name]);
+        (acc1, ty) = join_visited(
+          context,
+          next_id,
+          env,
+          acc0,
+          ty1,
+          m2[name],
+          visited,
+        );
         (acc1, ty)
       },
       acc,
     );
     (acc, Named(m))
   | (Mixed(tyl1, m1, nf), Mixed(tyl2, m2, _)) ->
-    (!acc, joinedPos) = join_array(context, next_id, env, pos, acc, tyl1, tyl2);
+    (!acc, joinedPos) = join_array(
+      context,
+      next_id,
+      env,
+      pos,
+      acc,
+      tyl1,
+      tyl2,
+      visited,
+    );
     (!acc, m) = m1.mapAcc(
       (acc0, name, ty1) -> {
-        (acc1, ty) = join(context, next_id, env, acc0, ty1, m2[name]);
+        (acc1, ty) = join_visited(
+          context,
+          next_id,
+          env,
+          acc0,
+          ty1,
+          m2[name],
+          visited,
+        );
         (acc1, ty)
       },
       acc,
@@ -2799,6 +3336,10 @@ fun join_params(
 
 // TODO Kill me
 fun is_not_nullable(env: Env, ty_: N.Type_): Bool {
+  is_not_nullable_(env, ty_, SSet[])
+}
+
+private fun is_not_nullable_(env: Env, ty_: N.Type_, visited: SSet): Bool {
   (_, ty) = ty_;
   ty match {
   | N.Tdefault _
@@ -2816,14 +3357,21 @@ fun is_not_nullable(env: Env, ty_: N.Type_): Bool {
   | N.Tapply _ ->
     true
   | N.Tparam(_, _, id, _) ->
-    tyl = env.tparam_constraints.findUppers(id).filter(ty ->
-      ty match {
-      | (_, N.Tfrozen _) -> false
-      | _ -> true
-      }
-    );
-    !tyl.isEmpty() && tyl.all(ty -> is_not_nullable(env, ty))
-  | N.Tnamed(_, inner) -> is_not_nullable(env, inner)
+    if (visited.contains(id)) {
+      false
+    } else {
+      next_visited = visited.set(id);
+      env.tparam_constraints
+        .findUppers(id)
+        .filter(ty ->
+          ty match {
+          | (_, N.Tfrozen _) -> false
+          | _ -> true
+          }
+        )
+        .any(ty -> is_not_nullable_(env, ty, next_visited))
+    }
+  | N.Tnamed(_, inner) -> is_not_nullable_(env, inner, visited)
   }
 }
 
@@ -3020,17 +3568,18 @@ private fun is_frozen_map(
   tconstraints: TU.TparamConstraints,
   subst: IMap<N.Type_>,
   ty: N.Type_,
+  visited: SSet = SSet[],
 ): ?IMap<(FileRange, N.Tvar)> {
   ty.i1 match {
   | tvar @ N.Tvar(id) ->
     subst.maybeGet(id) match {
     | None() -> Some(SortedMap[id => (ty.i0, tvar)])
-    | Some(inner) -> is_frozen_map(tconstraints, subst, inner)
+    | Some(inner) -> is_frozen_map(tconstraints, subst, inner, visited)
     }
   | N.Tdefault(inner)
   | N.Tlambda(_, _, _, inner)
   | N.Tnamed(_, inner) ->
-    is_frozen_map(tconstraints, subst, inner)
+    is_frozen_map(tconstraints, subst, inner, visited)
 
   // Normal cases
   | N.Tfrozen _ -> Some(SortedMap[])
@@ -3049,7 +3598,7 @@ private fun is_frozen_map(
     tyl.foldl(
       (fm, x) ->
         fm.flatMap(m1 ->
-          is_frozen_map(tconstraints, subst, x).map(m2 -> m1.merge(m2))
+          is_frozen_map(tconstraints, subst, x, visited).map(m2 -> m1.merge(m2))
         ),
       some,
     )
@@ -3063,7 +3612,9 @@ private fun is_frozen_map(
           elt.targs.foldl(
             (fm2, x) ->
               fm2.flatMap(m2 ->
-                is_frozen_map(tconstraints, subst, x).map(m1 -> m1.merge(m2))
+                is_frozen_map(tconstraints, subst, x, visited).map(m1 ->
+                  m1.merge(m2)
+                )
               ),
             fmopt,
           )
@@ -3087,7 +3638,8 @@ private fun is_frozen_map(
 
   | N.Tparam(Some _, _, _, _) -> Some(SortedMap[])
 
-  | N.Tparam(_, _, id, _) -> is_frozen_map_tparam(tconstraints, subst, id)
+  | N.Tparam(_, _, id, _) ->
+    is_frozen_map_tparam(tconstraints, subst, id, visited)
 
   | N.Tfun(_, mods, _, _, _) ->
     if (mods.isFrozen()) Some(SortedMap[]) else None()
@@ -3098,11 +3650,14 @@ private fun is_frozen_map_tparam(
   tconstraints: TU.TparamConstraints,
   subst: IMap<N.Type_>,
   id: String,
+  visited: SSet = SSet[],
 ): ?IMap<(FileRange, N.Tvar)> {
+  if (visited.contains(id)) return None();
+  next_visited = visited.set(id);
   frozen_bounds = tconstraints
     .findUppers(id)
     .map(ty -> {
-      res = is_frozen_map(tconstraints, subst, ty);
+      res = is_frozen_map(tconstraints, subst, ty, next_visited);
       res.each(m -> invariant(m.isEmpty(), "ICE tvar in a tparam?"));
       res
     })

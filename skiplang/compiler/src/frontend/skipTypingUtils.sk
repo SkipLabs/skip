@@ -662,6 +662,7 @@ class RelationalConstraint(
     rty: N.Type_,
     env: Env,
     acc: Acc,
+    visited: SSet = SSet[],
   ): Bool {
     Types.unfold_type(acc.subst, lty_co).i1 match {
     // Tsets are already promoted
@@ -689,14 +690,22 @@ class RelationalConstraint(
         }
       }
     | N.Tparam(_, _, id, _) ->
-      acc.tparam_constraints
-        .findUppers(id)
-        .foldl(
-          (b, t) -> b && this.currentlySolvable(context, t, rty, env, acc),
-          true,
-        )
+      if (visited.contains(id)) {
+        true
+      } else {
+        next_visited = visited.set(id);
+        acc.tparam_constraints
+          .findUppers(id)
+          .foldl(
+            (b, t) ->
+              b &&
+                this.currentlySolvable(context, t, rty, env, acc, next_visited),
+            true,
+          )
+      }
 
-    | N.Tdefault(ty) -> this.currentlySolvable(context, ty, rty, env, acc)
+    | N.Tdefault(ty) ->
+      this.currentlySolvable(context, ty, rty, env, acc, visited)
     | _ -> true
     }
   }
@@ -706,6 +715,7 @@ class RelationalConstraint(
     rty: N.Type_,
     env: Env,
     acc: Acc,
+    visited: SSet = SSet[],
   ): SSet {
     Types.unfold_type(acc.subst, rty).i1 match {
     | N.Tpromoted(_, _, _, _, n, _)
@@ -725,11 +735,20 @@ class RelationalConstraint(
         .filter(elt -> elt.kind is Ast.KTrait())
         .map(elt -> elt.name.i1) |> SSet::createFromIterator
     | N.Tparam(_, _, id, _) ->
-      acc.tparam_constraints
-        .findUppers(id)
-        .foldl((s, t) -> s.union(this.rtyKTraits(context, t, env, acc)), SSet[])
+      if (visited.contains(id)) {
+        SSet[]
+      } else {
+        next_visited = visited.set(id);
+        acc.tparam_constraints
+          .findUppers(id)
+          .foldl(
+            (s, t) ->
+              s.union(this.rtyKTraits(context, t, env, acc, next_visited)),
+            SSet[],
+          )
+      }
 
-    | N.Tdefault(ty) -> this.rtyKTraits(context, ty, env, acc)
+    | N.Tdefault(ty) -> this.rtyKTraits(context, ty, env, acc, visited)
     | _ -> SSet[]
     }
   }
@@ -1357,6 +1376,15 @@ fun type_contra_tparam_subst(
 /*****************************************************************************/
 
 fun is_mutable(acc: Acc, x: N.Type_, for_async: Bool): N.EffectiveMode {
+  is_mutable_(acc, x, for_async, SSet[])
+}
+
+private fun is_mutable_(
+  acc: Acc,
+  x: N.Type_,
+  for_async: Bool,
+  visited: SSet,
+): N.EffectiveMode {
   (pos, _) = x;
   Types.unfold_type(acc.subst, x).i1 match {
   | N.Tnamed _
@@ -1372,8 +1400,9 @@ fun is_mutable(acc: Acc, x: N.Type_, for_async: Bool): N.EffectiveMode {
 
   | N.Tpromoted(_, N.Mchilled(), _, _, _, tyl)
   | N.Tapply(N.Mchilled(), _, tyl) ->
-    is_mutable_object(acc, tyl, for_async)
-  | N.Tset(_, N.Mchilled(), _, elts) -> is_mutable_elts(acc, elts, for_async)
+    is_mutable_object(acc, tyl, for_async, visited)
+  | N.Tset(_, N.Mchilled(), _, elts) ->
+    is_mutable_elts(acc, elts, for_async, visited)
 
   | N.Tanything() ->
     N.unfold_tnamed(x).i1 match {
@@ -1396,27 +1425,32 @@ fun is_mutable(acc: Acc, x: N.Type_, for_async: Bool): N.EffectiveMode {
   | N.Tparam(Some _, _, _, _) -> N.Efrozen()
   | N.Tparam(_, _, id, _) ->
     mutable_default: N.EffectiveMode = N.Mmutable(pos);
-    acc.tparam_constraints
-      .findUppers(id)
-      .foldl(
-        (res, ty) ->
-          res match {
-          | N.Efrozen() -> res
-          | N.Echilled _ -> is_mutable(acc, ty, for_async)
-          | mut @ N.MnotFrozen _ ->
-            is_mutable(acc, ty, for_async) match {
-            | N.Echilled _ -> mut
-            | next_res -> next_res
-            }
-          },
-        mutable_default,
-      )
+    if (visited.contains(id)) {
+      mutable_default
+    } else {
+      next_visited = visited.set(id);
+      acc.tparam_constraints
+        .findUppers(id)
+        .foldl(
+          (res, ty) ->
+            res match {
+            | N.Efrozen() -> res
+            | N.Echilled _ -> is_mutable_(acc, ty, for_async, next_visited)
+            | mut @ N.MnotFrozen _ ->
+              is_mutable_(acc, ty, for_async, next_visited) match {
+              | N.Echilled _ -> mut
+              | next_res -> next_res
+              }
+            },
+          mutable_default,
+        )
+    }
   | N.Tawaitable(_, inner) ->
-    if (for_async) is_mutable(acc, inner, true) else N.Mmutable(pos)
+    if (for_async) is_mutable_(acc, inner, true, visited) else N.Mmutable(pos)
   | N.Tlambda(_, _, mods, _)
   | N.Tfun(_, mods, _, _, _) ->
     if (mods.isFrozen()) N.Efrozen() else N.Mmutable(pos)
-  | N.Tdefault(inner) -> is_mutable(acc, inner, for_async)
+  | N.Tdefault(inner) -> is_mutable_(acc, inner, for_async, visited)
   }
 }
 
@@ -1433,6 +1467,7 @@ private fun is_mutable_object(
   acc: Acc,
   tyl: Array<N.Type_>,
   for_async: Bool,
+  visited: SSet,
 ): N.EffectiveMode {
   if (tyl.isEmpty()) return N.Efrozen();
 
@@ -1444,13 +1479,13 @@ private fun is_mutable_object(
       | N.Echilled _ -> cur_mode
       | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
       | N.Efrozen() ->
-        is_mutable(acc, ty, for_async) match {
+        is_mutable_(acc, ty, for_async, visited) match {
         | next_mode @ N.Echilled _ -> next_mode
         | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
         | N.Efrozen() -> N.Efrozen()
         }
       },
-    chilled_object_init(is_mutable(acc, hd, for_async)),
+    chilled_object_init(is_mutable_(acc, hd, for_async, visited)),
   )
 }
 
@@ -1458,6 +1493,7 @@ private fun is_mutable_elts(
   acc: Acc,
   elts: Array<N.InterElt>,
   for_async: Bool,
+  visited: SSet,
 ): N.EffectiveMode {
   invariant(!elts.isEmpty(), "ICE Empty Tset");
   iterElts = elts.values();
@@ -1468,17 +1504,21 @@ private fun is_mutable_elts(
       | N.Echilled _ -> cur_mode
       | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
       | N.Efrozen() ->
-        is_mutable_object(acc, elt.targs, for_async) match {
+        is_mutable_object(acc, elt.targs, for_async, visited) match {
         | next_mode @ N.Echilled _ -> next_mode
         | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
         | N.Efrozen() -> N.Efrozen()
         }
       },
-    chilled_object_init(is_mutable_object(acc, hd.targs, for_async)),
+    chilled_object_init(is_mutable_object(acc, hd.targs, for_async, visited)),
   )
 }
 
 private fun is_readonly(acc: Acc, x: N.Type_): N.EffectiveMode {
+  is_readonly_(acc, x, SSet[])
+}
+
+private fun is_readonly_(acc: Acc, x: N.Type_, visited: SSet): N.EffectiveMode {
   (pos, _) = x;
   Types.unfold_type(acc.subst, x).i1 match {
   | N.Tnamed _
@@ -1505,8 +1545,8 @@ private fun is_readonly(acc: Acc, x: N.Type_): N.EffectiveMode {
 
   | N.Tpromoted(_, N.Mchilled(), _, _, _, tyl)
   | N.Tapply(N.Mchilled(), _, tyl) ->
-    is_readonly_object(acc, tyl)
-  | N.Tset(_, N.Mchilled(), _, elts) -> is_readonly_elts(acc, elts)
+    is_readonly_object(acc, tyl, visited)
+  | N.Tset(_, N.Mchilled(), _, elts) -> is_readonly_elts(acc, elts, visited)
 
   | N.TnonNullable _ -> N.Mreadonly(pos)
   | N.Tnever _ -> N.Efrozen()
@@ -1514,30 +1554,39 @@ private fun is_readonly(acc: Acc, x: N.Type_): N.EffectiveMode {
   | N.Tparam(Some _, _, _, _) -> N.Efrozen()
   | N.Tparam(_, _, id, _) ->
     readonly_default: N.EffectiveMode = N.Mreadonly(pos);
-    acc.tparam_constraints
-      .findUppers(id)
-      .foldl(
-        (res, ty) ->
-          res match {
-          | N.Efrozen() -> res
-          | N.Echilled _ -> is_readonly(acc, ty)
-          | mut @ N.MnotFrozen _ ->
-            is_readonly(acc, ty) match {
-            | N.Echilled _ -> mut
-            | next_res -> next_res
-            }
-          },
-        readonly_default,
-      )
+    if (visited.contains(id)) {
+      readonly_default
+    } else {
+      next_visited = visited.set(id);
+      acc.tparam_constraints
+        .findUppers(id)
+        .foldl(
+          (res, ty) ->
+            res match {
+            | N.Efrozen() -> res
+            | N.Echilled _ -> is_readonly_(acc, ty, next_visited)
+            | mut @ N.MnotFrozen _ ->
+              is_readonly_(acc, ty, next_visited) match {
+              | N.Echilled _ -> mut
+              | next_res -> next_res
+              }
+            },
+          readonly_default,
+        )
+    }
   | N.Tawaitable _ -> N.Mmutable(pos)
   | N.Tlambda(_, _, mods, _)
   | N.Tfun(_, mods, _, _, _) ->
     if (mods.isFrozen()) N.Efrozen() else N.Mmutable(pos)
-  | N.Tdefault(inner) -> is_readonly(acc, inner)
+  | N.Tdefault(inner) -> is_readonly_(acc, inner, visited)
   }
 }
 
-private fun is_readonly_object(acc: Acc, tyl: Array<N.Type_>): N.EffectiveMode {
+private fun is_readonly_object(
+  acc: Acc,
+  tyl: Array<N.Type_>,
+  visited: SSet,
+): N.EffectiveMode {
   if (tyl.isEmpty()) return N.Efrozen();
 
   iterTyl = tyl.values();
@@ -1548,19 +1597,20 @@ private fun is_readonly_object(acc: Acc, tyl: Array<N.Type_>): N.EffectiveMode {
       | N.Echilled _ -> cur_mode
       | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
       | N.Efrozen() ->
-        is_readonly(acc, ty) match {
+        is_readonly_(acc, ty, visited) match {
         | next_mode @ N.Echilled _ -> next_mode
         | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
         | N.Efrozen() -> N.Efrozen()
         }
       },
-    chilled_object_init(is_readonly(acc, hd)),
+    chilled_object_init(is_readonly_(acc, hd, visited)),
   )
 }
 
 private fun is_readonly_elts(
   acc: Acc,
   elts: Array<N.InterElt>,
+  visited: SSet,
 ): N.EffectiveMode {
   invariant(!elts.isEmpty(), "ICE Empty Tset");
   iterElts = elts.values();
@@ -1571,18 +1621,22 @@ private fun is_readonly_elts(
       | N.Echilled _ -> cur_mode
       | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
       | N.Efrozen() ->
-        is_readonly_object(acc, elt.targs) match {
+        is_readonly_object(acc, elt.targs, visited) match {
         | next_mode @ N.Echilled _ -> next_mode
         | mut @ N.MnotFrozen _ -> N.Echilled(mut, mut.fr)
         | N.Efrozen() -> N.Efrozen()
         }
       },
-    chilled_object_init(is_readonly_object(acc, hd.targs)),
+    chilled_object_init(is_readonly_object(acc, hd.targs, visited)),
   )
 }
 
 // used for finding the mode of the type during patterns
 private fun pat_object_mode(acc: Acc, x: N.Type_): N.Modality {
+  pat_object_mode_(acc, x, SSet[])
+}
+
+private fun pat_object_mode_(acc: Acc, x: N.Type_, visited: SSet): N.Modality {
   (pos, _) = x;
   Types.unfold_type(acc.subst, x).i1 match {
   | N.Tnamed _
@@ -1601,7 +1655,7 @@ private fun pat_object_mode(acc: Acc, x: N.Type_): N.Modality {
   | N.Tfun(_, mods, _, _, _) ->
     if (mods.isFrozen()) N.Mchilled() else N.Mmutable(pos)
 
-  | N.Tdefault(inner) -> pat_object_mode(acc, inner)
+  | N.Tdefault(inner) -> pat_object_mode_(acc, inner, visited)
 
   | N.Tpromoted(_, mode, _, _, _, _)
   | N.Tapply(mode, _, _)
@@ -1610,19 +1664,24 @@ private fun pat_object_mode(acc: Acc, x: N.Type_): N.Modality {
 
   | N.Tparam(Some _, _, _, _) -> N.Mchilled()
   | N.Tparam(_, _, id, _) ->
-    first_object = acc.tparam_constraints
-      .findUppers(id)
-      .values()
-      .filter(ty -> has_pat_object_mode(acc, ty))
-      .next();
-    first_object match {
-    | None() -> N.Mmutable(pos)
-    | Some(next) -> pat_object_mode(acc, next)
+    if (visited.contains(id)) {
+      N.Mmutable(pos)
+    } else {
+      next_visited = visited.set(id);
+      first_object = acc.tparam_constraints
+        .findUppers(id)
+        .values()
+        .filter(ty -> has_pat_object_mode(acc, ty, next_visited))
+        .next();
+      first_object match {
+      | None() -> N.Mmutable(pos)
+      | Some(next) -> pat_object_mode_(acc, next, next_visited)
+      }
     }
   }
 }
 
-private fun has_pat_object_mode(acc: Acc, x: N.Type_): Bool {
+private fun has_pat_object_mode(acc: Acc, x: N.Type_, visited: SSet): Bool {
   Types.unfold_type(acc.subst, x).i1 match {
   | N.Tnamed _
   | N.Tvar _ ->
@@ -1637,7 +1696,7 @@ private fun has_pat_object_mode(acc: Acc, x: N.Type_): Bool {
   | N.Tfun _ ->
     false
 
-  | N.Tdefault(inner) -> has_pat_object_mode(acc, inner)
+  | N.Tdefault(inner) -> has_pat_object_mode(acc, inner, visited)
 
   | N.Tpromoted _
   | N.Tapply _
@@ -1645,10 +1704,12 @@ private fun has_pat_object_mode(acc: Acc, x: N.Type_): Bool {
     true
 
   | N.Tparam(Some _, _, _, _) -> true
-  | N.Tparam(_, _, id, _) ->
+  | N.Tparam(_, _, id, _) if (!visited.contains(id)) ->
+    next_visited = visited.set(id);
     acc.tparam_constraints.findUppers(id).values().any(ty ->
-      has_pat_object_mode(acc, ty)
+      has_pat_object_mode(acc, ty, next_visited)
     )
+  | N.Tparam _ -> false
   }
 }
 
@@ -3537,9 +3598,32 @@ fun rebindPatternExistentials(
   oldTparams: TparamConstraints,
   caseTy: N.Type_,
 ): (Acc, N.Type_) {
-  ty = Types.fill_vars(acc.subst, caseTy);
   rebound = mutable Map<String, N.Type_parameter>[];
-  newTy = N.type_map(
+  newTy = rebindPatternExistentialsType(
+    next_id,
+    acc,
+    oldTparams,
+    rebound,
+    caseTy,
+  );
+  !acc.tparam_constraints = acc.tparam_constraints.bindTparamConstraints(
+    context,
+    env,
+    acc,
+    rebound.values().collect(Array),
+  );
+  (acc, newTy)
+}
+
+private fun rebindPatternExistentialsType(
+  next_id: () -> Int,
+  acc: Acc,
+  oldTparams: TparamConstraints,
+  rebound: mutable Map<String, N.Type_parameter>,
+  caseTy: N.Type_,
+): N.Type_ {
+  ty = Types.fill_vars(acc.subst, caseTy);
+  N.type_map(
     t ->
       t match {
       | (
@@ -3553,17 +3637,15 @@ fun rebindPatternExistentials(
           newTparam = (var, newId, newName, Array[]);
           rebound![id] = newTparam;
           uppers = acc.tparam_constraints.findUppers(id);
-          reboundUppers = uppers.map(upper -> {
-            (!acc, upper2) = rebindPatternExistentials(
-              context,
+          reboundUppers = uppers.map(upper ->
+            rebindPatternExistentialsType(
               next_id,
-              env,
               acc,
               oldTparams,
+              rebound,
               upper,
-            );
-            upper2
-          });
+            )
+          );
           !newTparam.i3 = reboundUppers;
           rebound![id] = newTparam;
           (fr, N.Tparam(frozen_, var, newId, newName))
@@ -3574,14 +3656,7 @@ fun rebindPatternExistentials(
       | _ -> t
       },
     ty,
-  );
-  !acc.tparam_constraints = acc.tparam_constraints.bindTparamConstraints(
-    context,
-    env,
-    acc,
-    rebound.values().collect(Array),
-  );
-  (acc, newTy)
+  )
 }
 
 fun reconstrain_child(
@@ -3639,7 +3714,12 @@ fun reconstrain_child(
   }
 }
 
-fun build_parents(env: Env, acc: Acc, obj_ty: N.Type_): SSet {
+fun build_parents(
+  env: Env,
+  acc: Acc,
+  obj_ty: N.Type_,
+  visited: SSet = SSet[],
+): SSet {
   Types.unfold_type(acc.subst, obj_ty) match {
   | (_, N.Tpromoted(_, _, _, _, (_, n), _))
   | (_, N.Tapply(_, (_, n), _)) ->
@@ -3647,9 +3727,14 @@ fun build_parents(env: Env, acc: Acc, obj_ty: N.Type_): SSet {
   | (_, N.Tset(_, _, _, elts)) ->
     elts.foldl(((s, p) -> s.set(p.name.i1)), SSet[])
   | (_, N.Tparam(_, _, i, _)) ->
+    if (visited.contains(i)) return SSet[];
+    next_visited = visited.set(i);
     acc.tparam_constraints
       .findUppers(i)
-      .foldl((s, ty) -> s.union(build_parents(env, acc, ty)), SSet[])
+      .foldl(
+        (s, ty) -> s.union(build_parents(env, acc, ty, next_visited)),
+        SSet[],
+      )
   | _ -> SSet[]
   }
 }
@@ -4514,6 +4599,17 @@ fun build_match_class_set(
   acc: Acc,
   ty: N.Type_,
 ): SSet {
+  build_match_class_set_(context, next_id, env, acc, ty, SSet[])
+}
+
+private fun build_match_class_set_(
+  context: mutable SKStore.Context,
+  next_id: () -> Int,
+  env: Env,
+  acc: Acc,
+  ty: N.Type_,
+  visited: SSet,
+): SSet {
   tapply_children = cd -> {
     cd.kind match {
     | Ast.KTrait() -> SSet[]
@@ -4523,7 +4619,7 @@ fun build_match_class_set(
     }
   };
   unfolded_ty = Types.unfold_type(acc.subst, ty);
-  possibly_children = may_have_children(acc, unfolded_ty);
+  possibly_children = may_have_children(acc, unfolded_ty, visited);
   if (!possibly_children) {
     return SSet[]
   };
@@ -4543,7 +4639,7 @@ fun build_match_class_set(
 
   sk_children = unfolded_ty match {
   | (_, N.Tdefault(ty1)) ->
-    build_match_class_set(context, next_id, env, acc, ty1)
+    build_match_class_set_(context, next_id, env, acc, ty1, visited)
   | (_, N.Tapply(_, n, tyl))
   | (_, N.Tpromoted(_, _, _, _, n, tyl)) ->
     handle_tapply(n, tyl)
@@ -4566,11 +4662,18 @@ fun build_match_class_set(
     );
     combine_children(elts_children)
   | (_, N.Tparam(_, _, i, _)) ->
-    upper_bound_children = acc.tparam_constraints
-      .findUppers(i)
-      .filter(cur1 -> may_have_children(acc, cur1))
-      .map(x -> build_match_class_set(context, next_id, env, acc, x));
-    combine_children(upper_bound_children)
+    if (visited.contains(i)) {
+      SSet[]
+    } else {
+      next_visited = visited.set(i);
+      upper_bound_children = acc.tparam_constraints
+        .findUppers(i)
+        .filter(cur1 -> may_have_children(acc, cur1, next_visited))
+        .map(x ->
+          build_match_class_set_(context, next_id, env, acc, x, next_visited)
+        );
+      combine_children(upper_bound_children)
+    }
   | _ ->
     debug_type(acc, unfolded_ty);
     invariant_violation("Expected object for class set build_match_class_set")
@@ -4581,20 +4684,25 @@ fun build_match_class_set(
   )
 }
 
-fun may_have_children(acc: Acc, x: N.Type_): Bool {
+fun may_have_children(acc: Acc, x: N.Type_, visited: SSet = SSet[]): Bool {
   x.i1 match {
   | N.Tlambda(_, _, _, ty)
   | N.Tdefault(ty)
   | N.Tnamed(_, ty) ->
-    may_have_children(acc, ty)
+    may_have_children(acc, ty, visited)
   | N.Tapply _
   | N.Tpromoted _
   | N.Tset _ ->
     true
   | N.Tparam(_, _, i, _) ->
-    acc.tparam_constraints.findUppers(i).any(cur1 ->
-      may_have_children(acc, cur1)
-    )
+    if (visited.contains(i)) {
+      false
+    } else {
+      next_visited = visited.set(i);
+      acc.tparam_constraints.findUppers(i).any(cur1 ->
+        may_have_children(acc, cur1, next_visited)
+      )
+    }
   | N.Tvar _ -> invariant_violation("ICE bad unfold may_have_children")
   | N.Tfrozen _
   | N.TnonNullable _
@@ -4654,10 +4762,13 @@ fun has_concrete_type_for_matching_tparam(
   tc: TparamConstraints,
   subst: IMap<N.Type_>,
   id: String,
+  visited: SSet = SSet[],
 ): ?Bool {
+  if (visited.contains(id)) return Some(false);
+  next_visited = visited.set(id);
   res: ?Bool = Some(false);
   _ = tc.findUppers(id).any(ty -> {
-    has_concrete_type_for_matching(context, tc, subst, ty) match {
+    has_concrete_type_for_matching(context, tc, subst, ty, next_visited) match {
     | None() ->
       !res = None();
       true
@@ -4676,6 +4787,7 @@ fun has_concrete_type_for_matching(
   tc: TparamConstraints,
   subst: IMap<N.Type_>,
   ty: N.Type_,
+  visited: SSet = SSet[],
 ): ?Bool {
   Types.unfold_type(subst, ty).i1 match {
   | N.Tfrozen _
@@ -4702,10 +4814,10 @@ fun has_concrete_type_for_matching(
     }
 
   | N.Tparam(_, _, id, _) ->
-    has_concrete_type_for_matching_tparam(context, tc, subst, id)
+    has_concrete_type_for_matching_tparam(context, tc, subst, id, visited)
 
   | N.Tdefault(inner) ->
-    has_concrete_type_for_matching(context, tc, subst, inner)
+    has_concrete_type_for_matching(context, tc, subst, inner, visited)
 
   | N.Tvar _
   | N.Tnamed _ ->

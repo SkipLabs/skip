@@ -1626,7 +1626,11 @@ fun inner_type_for_class(
   }
 }
 
-fun inner_type_for_class_opt(acc: TUtils.Acc, ty: N.Type_): ?N.Type_ {
+fun inner_type_for_class_opt(
+  acc: TUtils.Acc,
+  ty: N.Type_,
+  visited: SSet = SSet[],
+): ?N.Type_ {
   ty.i1 match {
   | N.Tset _
   | N.Tpromoted _
@@ -1634,8 +1638,12 @@ fun inner_type_for_class_opt(acc: TUtils.Acc, ty: N.Type_): ?N.Type_ {
     Some(inner_type_for_class_add_outer_frozen(acc, ty))
 
   | N.Tparam(_, _, id, _) ->
+    if (visited.contains(id)) return None();
+    next_visited = visited.set(id);
     uppers = acc.tparam_constraints.findUppers(id);
-    if (uppers.any(ty -> inner_type_for_class_opt(acc, ty).isSome())) {
+    if (
+      uppers.any(ty -> inner_type_for_class_opt(acc, ty, next_visited).isSome())
+    ) {
       Some(ty)
     } else {
       None()
@@ -1650,10 +1658,14 @@ fun inner_type_for_class_opt(acc: TUtils.Acc, ty: N.Type_): ?N.Type_ {
     None()
 
   | N.Tvar(id) ->
-    acc.subst.maybeGet(id).flatMap(t -> inner_type_for_class_opt(acc, t))
+    acc.subst.maybeGet(id).flatMap(t ->
+      inner_type_for_class_opt(acc, t, visited)
+    )
   | N.Tnamed(n, inner) ->
-    inner_type_for_class_opt(acc, inner).map(t -> (ty.i0, N.Tnamed(n, t)))
-  | N.Tdefault(inner) -> inner_type_for_class_opt(acc, inner)
+    inner_type_for_class_opt(acc, inner, visited).map(t ->
+      (ty.i0, N.Tnamed(n, t))
+    )
+  | N.Tdefault(inner) -> inner_type_for_class_opt(acc, inner, visited)
   }
 }
 
@@ -2299,7 +2311,11 @@ fun tobject_kind(acc: TUtils.Acc, ty: N.Type_): String {
   maybe_tobject_kind(acc, ty).fromSome()
 }
 
-fun maybe_tobject_kind(acc: TUtils.Acc, ty: N.Type_): ?String {
+fun maybe_tobject_kind(
+  acc: TUtils.Acc,
+  ty: N.Type_,
+  visited: SSet = SSet[],
+): ?String {
   N.unfold_tnamed(Types.unfold_type(acc.subst, ty)) match {
   | (_, N.Tset(_, _, _, elts)) if (!elts.isEmpty()) ->
     (_, s) = elts[0].name;
@@ -2308,6 +2324,8 @@ fun maybe_tobject_kind(acc: TUtils.Acc, ty: N.Type_): ?String {
   | (_, N.Tpromoted(_, _, _, _, (_, s), _)) if (TAstUtils.is_class_object(s)) ->
     Some(s)
   | (_, N.Tparam(_, _, id, _)) ->
+    if (visited.contains(id)) return None();
+    next_visited = visited.set(id);
     acc.tparam_constraints
       .findUppers(id)
       .foldl(
@@ -2315,7 +2333,7 @@ fun maybe_tobject_kind(acc: TUtils.Acc, ty: N.Type_): ?String {
           cur match {
           | Some("Concrete") -> cur
           | _ ->
-            (cur, maybe_tobject_kind(acc, ty)) match {
+            (cur, maybe_tobject_kind(acc, ty, next_visited)) match {
             | (_, res @ Some("Concrete")) -> res
             | (c @ Some("Class"), _)
             | (_, c @ Some("Class")) ->
@@ -2859,17 +2877,21 @@ fun callee_has_mixed_params(
   context: mutable SKStore.Context,
   acc: TUtils.Acc,
   ty: N.Type_,
+  visited: SSet = SSet[],
 ): Bool {
   Types.unfold_type(acc.subst, ty) match {
   | (_, N.Tfun(_, _, _, Mixed _, _)) -> true
-  | (_, N.Tdefault(t)) -> callee_has_mixed_params(context, acc, t)
+  | (_, N.Tdefault(t)) -> callee_has_mixed_params(context, acc, t, visited)
   | (_, N.Tparam(_, _, param_id, _)) ->
+    if (visited.contains(param_id)) return false;
+    next_visited = visited.set(param_id);
     acc.tparam_constraints.findUppers(param_id).any(t ->
-      callee_has_mixed_params(context, acc, t)
+      callee_has_mixed_params(context, acc, t, next_visited)
     )
   // Unwrap Tlambda for indirect calls (a mixed lambda stored in a variable).
-  | (_, N.Tlambda(_, _, _, t)) -> callee_has_mixed_params(context, acc, t)
-  | (_, N.Tnamed(_, t)) -> callee_has_mixed_params(context, acc, t)
+  | (_, N.Tlambda(_, _, _, t)) ->
+    callee_has_mixed_params(context, acc, t, visited)
+  | (_, N.Tnamed(_, t)) -> callee_has_mixed_params(context, acc, t, visited)
   // Class-object types (Concrete<C>, Class<C>, Base<C>): mixed iff the target
   // class's constructor takes mixed parameters. A class-object type is a
   // Tset whose first element is named Concrete/Class/Base and whose type
@@ -5574,6 +5596,7 @@ mutable class ExprDot(
     context: mutable SKStore.Context,
     acc: TUtils.Acc,
     obj_ty: TAst.Type_,
+    visited: SSet = SSet[],
   ): DotResult {
     is_static = this.sk_static;
     Types.unfold_type(acc.subst, obj_ty) match {
@@ -5601,10 +5624,12 @@ mutable class ExprDot(
         DotNone()
       }
     | (_, N.Tparam(_, _, tparam_id, tparam_name)) if (is_static) ->
+      if (visited.contains(tparam_id)) return DotNone();
+      next_visited = visited.set(tparam_id);
       upper_tyl = acc.tparam_constraints.findUppers(tparam_id);
       result: DotResult = DotNone();
       _ = upper_tyl.any(ty -> {
-        !result = this.entry(context, acc, ty);
+        !result = this.entry(context, acc, ty, next_visited);
         result is DotFound _
       });
       result.updateTparam(context, this.env, tparam_id, tparam_name.i1)
@@ -5633,6 +5658,7 @@ mutable class ExprDot(
     tparam: ?N.Type_,
     acc: TUtils.Acc,
     obj_ty: TAst.Type_,
+    visited: SSet = SSet[],
   ): DotResult {
     Types.unfold_type(acc.subst, obj_ty) match {
     | (_, N.Tapply(mode, n, tyl))
@@ -5655,6 +5681,8 @@ mutable class ExprDot(
       });
       result
     | tp @ (_, N.Tparam(frozen_, _, tparam_id, tparam_name)) ->
+      if (visited.contains(tparam_id)) return DotNone();
+      next_visited = visited.set(tparam_id);
       !tparam = Some(tp);
       freeze_upper = Types.should_freeze_upper(
         acc.tparam_constraints,
@@ -5670,7 +5698,14 @@ mutable class ExprDot(
           freeze_upper,
           upper_ty,
         );
-        !result = this.find(context, tobject, tparam, acc, fixed_ty);
+        !result = this.find(
+          context,
+          tobject,
+          tparam,
+          acc,
+          fixed_ty,
+          next_visited,
+        );
         result is DotFound _
       });
       result.updateTparam(context, this.env, tparam_id, tparam_name.i1)
@@ -5804,6 +5839,7 @@ fun field_kind_map_for_error(
   acc: TUtils.Acc,
   sk_static: Bool,
   obj_ty: N.Type_,
+  visited: SSet = SSet[],
 ): SMap<(String, N.FieldKind)> {
   Types.unfold_type(acc.subst, obj_ty) match {
   | (_, N.Tapply(_, name, tya))
@@ -5812,7 +5848,7 @@ fun field_kind_map_for_error(
     TAstUtils.is_class_object(name.i1)
   ) ->
     invariant(tya.size() == 1, "ICE class object with wrong arity?");
-    field_kind_map_for_error(context, env, acc, false, tya[0])
+    field_kind_map_for_error(context, env, acc, false, tya[0], visited)
   | (_, N.Tset(_, _, _, elts)) if (sk_static) ->
     classobj_elts = elts.filter(elt -> TAstUtils.is_class_object(elt.name.i1));
     classobj_elts.foldl(
@@ -5820,7 +5856,14 @@ fun field_kind_map_for_error(
         tya = elt.targs;
         invariant(tya.size() == 1, "ICE class object without targs");
 
-        res = field_kind_map_for_error(context, env, acc, false, tya[0]);
+        res = field_kind_map_for_error(
+          context,
+          env,
+          acc,
+          false,
+          tya[0],
+          visited,
+        );
         res.mergeWith(s, combine_fields_for_error)
       },
       SortedMap[],
@@ -5836,11 +5879,20 @@ fun field_kind_map_for_error(
     };
     s
   | (_, N.Tparam(_, _, i, _)) ->
+    if (visited.contains(i)) return SortedMap[];
+    next_visited = visited.set(i);
     acc.tparam_constraints
       .findUppers(i)
       .foldl(
         (s, ty) -> {
-          res = field_kind_map_for_error(context, env, acc, sk_static, ty);
+          res = field_kind_map_for_error(
+            context,
+            env,
+            acc,
+            sk_static,
+            ty,
+            next_visited,
+          );
           res.mergeWith(s, combine_fields_for_error)
         },
         SortedMap[],

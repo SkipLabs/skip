@@ -1,0 +1,14 @@
+// Regression test: pure cyclic bounds [T: U, U: T] must NOT prove frozen
+fun requireFrozen<X: frozen>(x: X): X {
+  x
+}
+
+class C<T, U>() {
+  fun f[T: U, U: T](x: T): T {
+    requireFrozen(x)
+  }
+}
+
+fun main(): void {
+  void
+}
