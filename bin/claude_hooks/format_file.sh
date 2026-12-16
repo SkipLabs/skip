@@ -17,7 +17,7 @@ case "$file_path" in
         if command -v skfmt &>/dev/null; then
             skfmt -i "$file_path"
         else
-            DOCKER_IMAGE="${DOCKER_IMAGE:-skiplabs/skip:latest}"
+            DOCKER_IMAGE="${DOCKER_IMAGE:-mistralaishared.azurecr.io/skip/ci:latest}"
             REL_PATH="${file_path#"$CLAUDE_PROJECT_DIR"/}"
             docker run --rm \
                 -v "$CLAUDE_PROJECT_DIR:/work/skip" \
