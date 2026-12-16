@@ -124,9 +124,14 @@ private mutable class RangeIterator(
   private mutable current: Int,
   private mutable end: Int,
 ) extends Iterator<Int> {
-  readonly fun sizeHint(): ?Int {
-    size = max(this.end - this.current, 0);
-    Some(size)
+  readonly fun sizeHint(): SizeHint {
+    if (this.current >= this.end) {
+      SizeHint::exact(0)
+    } else if (this.end >= 0 && this.current < this.end - Int::max) {
+      SizeHint::atLeast(Int::max)
+    } else {
+      SizeHint::exact(this.end - this.current)
+    }
   }
 
   mutable fun next(): ?Int {
@@ -156,8 +161,14 @@ private mutable class RangeReverseIterator(
   private mutable start: Int,
   private mutable current: Int,
 ) extends Iterator<Int> {
-  readonly fun sizeHint(): ?Int {
-    Some(this.current - this.start)
+  readonly fun sizeHint(): SizeHint {
+    if (this.start >= this.current) {
+      SizeHint::exact(0)
+    } else if (this.current >= 0 && this.start < this.current - Int::max) {
+      SizeHint::atLeast(Int::max)
+    } else {
+      SizeHint::exact(this.current - this.start)
+    }
   }
 
   mutable fun next(): ?Int {

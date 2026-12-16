@@ -110,7 +110,8 @@ value class Point(x: Int, y: Int) uses Orderable, Hashable, Show {
 ### `Iterator<+T>` & `Sequence<+T>`
 
 - **`mutable base class Iterator<+T>`**:
-  - Core: `next(): ?T`, `sizeHint(): ?Int`, `collect(Concrete<C>)`, `toArray(): Array<T>`.
+  - Core: `next(): ?T`, `sizeHint(): SizeHint`, `collect(Concrete<C>)`, `toArray(): Array<T>`.
+  - `value class SizeHint(lower: Int, upper: ?Int)`: lower and optional upper bounds on remaining items (`SizeHint::exact(n)`, `atLeast(n)`, `atMost(n)`, `between(lower, upper)`, `unknown()`, and `exactSize(): ?Int`).
   - Lazy combinators: `map`, `flatMap`, `flatten`, `concat`, `filter`, `filterNone`, `filterMap`, `unique`, `zip`, `zipLongest`, `zipWith`, `zipSorted`, `zipSortedBy`, `drop`, `dropWhile`, `take`, `takeWhile`, `enumerated()`.
   - Consumers: `each`, `eachWithIndex`, `find`, `findMap`, `all`, `any`, `reduce(f, init)`, `min{default}`.
 - **`mutable base class Sequence<+T> uses IntoIterator<T>`**:
