@@ -451,19 +451,28 @@ def pending_checks:
       or (.__typename == "CheckRun"
           and ((.status // "") | IN("QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED")))
     ) | (if .__typename == "StatusContext" then .context else .name end) ];
+def has_ci_context:
+  # Org-wide security CheckRuns (Wiz, GitGuardian) complete within seconds of a
+  # push before Buildkite posts its `buildkite/*` StatusContext. Require at
+  # least one CI StatusContext (`buildkite/*` or legacy `ci/circleci:*`) before
+  # declaring CI complete/green.
+  any(rollup[]?;
+      .__typename == "StatusContext"
+      and ((.context // "") | (startswith("buildkite/") or startswith("ci/circleci:"))));
 def ci_state:
   if (failed_checks | length) > 0 then "red"
-  elif (pending_checks | length) > 0 or (rollup | length) == 0 then "pending"
+  elif (pending_checks | length) > 0 or (has_ci_context | not) then "pending"
   else "green" end;
 def needs_rebase:
   (.mergeStateStatus | IN("BEHIND", "DIRTY", "UNKNOWN")) or (.mergeable == "CONFLICTING");
 def wall_rollup:
-  # Exclude SKIPPED/NEUTRAL CheckRuns (e.g. docker-publish-on-label `dispatch`
-  # fired minutes/hours later when adding the `merge-queue` label) so they do
-  # not inflate pipeline_wall with label-delay wall time.
+  # Exclude SKIPPED/NEUTRAL CheckRuns and org-wide security scanners (Wiz,
+  # GitGuardian) so non-CI CheckRuns completing before or after the Buildkite
+  # StatusContext do not skew pipeline_wall.
   [ rollup[]? | select(
       (.__typename != "CheckRun")
-      or ((.conclusion // "") | IN("SKIPPED", "NEUTRAL") | not)
+      or (((.conclusion // "") | IN("SKIPPED", "NEUTRAL") | not)
+          and ((.name // "") | (startswith("Wiz ") or startswith("GitGuardian")) | not))
     ) ];
 def pipeline_wall:
   (wall_rollup as $r |
@@ -709,6 +718,7 @@ def wait_failed:
 (.mergeable // "") as $mbl |
 (pending_checks | length) as $pend |
 (rollup | length) as $rlen |
+has_ci_context as $has_ci |
 (wait_failed | join(", ")) as $fail |
 ($head == "" or .headRefOid == $head) as $head_ok |
 # Stale snapshot: we pushed $head, GitHub has not reported it yet
@@ -722,8 +732,8 @@ def wait_failed:
  elif $old_snap then "wait"
  elif (($fail | length) > 0 and ($push_lag == 0)) then "ci-failed"
  elif (($mbl == "CONFLICTING" or $mss == "DIRTY") and ($push_lag == 0)) then "stale"
- elif ($pend == 0 and $mss == "BEHIND" and $rlen > 0 and $head_ok and ($push_lag == 0)) then "stale"
- elif ($pend == 0 and ($mss | IN("CLEAN", "HAS_HOOKS")) and $rlen > 0 and $head_ok and ($push_lag == 0) and has_queue_label($qlabel)) then "ready-to-merge"
+ elif ($pend == 0 and $mss == "BEHIND" and $has_ci and $head_ok and ($push_lag == 0)) then "stale"
+ elif ($pend == 0 and ($mss | IN("CLEAN", "HAS_HOOKS")) and $has_ci and $head_ok and ($push_lag == 0) and has_queue_label($qlabel)) then "ready-to-merge"
  else "wait" end) as $act |
 {
   action: $act,
