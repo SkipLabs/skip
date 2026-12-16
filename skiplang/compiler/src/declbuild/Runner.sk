@@ -209,6 +209,7 @@ class BuildOptions(
   pic: Bool = false,
   verbose: Bool = false,
   sysroot: ?String = None(),
+  runtimeSearchDirs: Array<String> = Array[],
   skcVersion: String = #env ("SKARGO_PKG_VERSION"),
 }
 
@@ -1511,6 +1512,10 @@ private fun resolveRuntimeBcPath(
   } else {
     "libskip_runtime64.bc"
   };
+  for (dir in options.runtimeSearchDirs) {
+    norm = Path.normalize(Path.join(dir, bcName));
+    if (FileSystem.exists(norm)) return norm
+  };
   options.sysroot match {
   | Some(sr) ->
     candidates = Array[
@@ -1526,8 +1531,51 @@ private fun resolveRuntimeBcPath(
   throw Error(
     `LLVM unit '${unit.unitName}' (${
       unit.moduleName
-    }) set inline-runtime-bc = true, but '${bcName}' was not found (checked SKC_RUNTIME_BC and sysroot)`,
+    }) set inline-runtime-bc = true, but '${bcName}' was not found (checked SKC_RUNTIME_BC, library dirs, and sysroot)`,
   )
+}
+
+// Materializes an `available_externally` `.ll` view of a runtime `.bc`/`.ll`
+// module under `helpersDir`, keyed on the source file's content hash so
+// `llvm-link --only-needed` can inline runtime helpers into `[[llvm]]` units
+// without causing duplicate symbol definitions against `libskip_runtime.a`.
+private fun prepareRuntimeInlineIr(
+  context: mutable SKStore.Context,
+  h: Handles,
+  rtPath: String,
+  helpersDir: String,
+  now: Int,
+): String {
+  normRt = Path.normalize(rtPath);
+  _ = syncFile(context, h, normRt, false, now);
+  rtHash = h.files
+    .unsafeMaybeGet(context, SKStore.SID(normRt))
+    .map(b -> b.contentHash)
+    .default("missing");
+  BuildManifest.ensureDir(helpersDir);
+  aePath = Path.normalize(
+    Path.join(helpersDir, `runtime_ae_${BuildManifest.shortHash(rtHash)}.ll`),
+  );
+  if (!FileSystem.exists(aePath)) {
+    rawIr = if (normRt.endsWith(".bc")) {
+      System.subprocess(Array["llvm-link", "-S", "-o", "-", normRt]) match {
+      | Success(p) if (p.success()) -> p.stdout
+      | Success(p) ->
+        throw Error(
+          `Failed to disassemble runtime bitcode '${normRt}':\n${p.stderr}`,
+        )
+      | Failure(err) ->
+        throw Error(
+          `Failed to spawn llvm-link for '${normRt}': ${err.getMessage()}`,
+        )
+      }
+    } else {
+      FileSystem.readTextFile(normRt)
+    };
+    FileSystem.writeTextFile(aePath, makeAvailableExternallyIr(rawIr))
+  };
+  _ = syncFile(context, h, aePath, false, now);
+  aePath
 }
 
 private fun llvmCpuArgs(targetTriple: String, cpuOpt: ?String): Array<String> {
@@ -1685,8 +1733,27 @@ fun makeAvailableExternallyIr(irText: String): String {
       } else {
         out.push(`define available_externally ${rest}`)
       }
-    } else if (line.startsWith("@") && line.contains(" = hidden ")) {
-      out.push(line.replace(" = hidden ", " = available_externally hidden "))
+    } else if (line.startsWith("@") && line.contains(" = ")) {
+      (lhs, rhs) = line.splitFirst(" = ");
+      if (
+        rhs.startsWith("available_externally ") ||
+        rhs.startsWith("external ") ||
+        rhs.startsWith("extern_weak ") ||
+        rhs.startsWith("internal ") ||
+        rhs.startsWith("private ") ||
+        rhs.startsWith("linkonce_odr ") ||
+        rhs.startsWith("linkonce ") ||
+        rhs.startsWith("weak_odr ") ||
+        rhs.startsWith("weak ") ||
+        rhs.startsWith("common ") ||
+        rhs.startsWith("appending ") ||
+        rhs.startsWith("alias ") ||
+        rhs.startsWith("ifunc ")
+      ) {
+        out.push(line)
+      } else {
+        out.push(`${lhs} = available_externally ${rhs}`)
+      }
     } else {
       out.push(line)
     }
@@ -1762,8 +1829,8 @@ fun runDeferredLlvmUnits(
     extras = mutable Vector<String>[];
     if (u.inlineRuntimeBc) {
       rtPath = resolveRuntimeBcPath(options, u);
-      extras.push(rtPath);
-      _ = syncFile(context, h, rtPath, false, now)
+      aePath = prepareRuntimeInlineIr(context, h, rtPath, helpersDir, now);
+      extras.push(aePath)
     };
     if (!u.inlineSkipHelpers.isEmpty()) {
       selKey = u.inlineSkipHelpers.join("\0");
@@ -2460,8 +2527,9 @@ fun runPlan(
     for (ip in u.inlineBc) _ = syncFile(context, h, ip, false, now);
     extras = if (u.inlineRuntimeBc) {
       rtPath = resolveRuntimeBcPath(options, u);
-      _ = syncFile(context, h, rtPath, false, now);
-      Array[rtPath]
+      helpersDir = Path.join(Path.join(absObjDir, "llvm"), "helpers");
+      aePath = prepareRuntimeInlineIr(context, h, rtPath, helpersDir, now);
+      Array[aePath]
     } else {
       Array<String>[]
     };

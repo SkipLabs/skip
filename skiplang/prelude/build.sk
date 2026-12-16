@@ -111,6 +111,15 @@ fun main(): void {
     if (use_localexec_tls) {
       !native_c_cfg = native_c_cfg.flag("-ftls-model=local-exec")
     };
+    if (is_release) {
+      // Pre-LTO the C runtime into a single optimized native object inside
+      // libskip_runtime.a (compatible with filin and macOS without linker LTO)
+      // and keep libskip_runtime64.bc alongside it for declarative [[llvm]]
+      // units using `inline-runtime-bc = true`.
+      !native_c_cfg = native_c_cfg
+        .pre_lto(true)
+        .emit_bitcode(Path.join(out_dir, "libskip_runtime64.bc"))
+    };
     native_c_cfg.compile("skip_runtime");
 
     native_cpp_srcs = Array[

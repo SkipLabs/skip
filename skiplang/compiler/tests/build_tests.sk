@@ -1292,6 +1292,7 @@ define internal void @priv() {
   ret void
 }
 @g = hidden constant i64 42
+@__ehdr_start = extern_weak hidden constant i64, align 8
 `;
   rewritten = BuildRunner.makeAvailableExternallyIr(sampleIr);
   T.expectTrue(
@@ -1300,6 +1301,11 @@ define internal void @priv() {
   T.expectTrue(rewritten.contains("define internal void @priv()"));
   T.expectTrue(
     rewritten.contains("@g = available_externally hidden constant i64 42"),
+  );
+  T.expectTrue(
+    rewritten.contains(
+      "@__ehdr_start = extern_weak hidden constant i64, align 8",
+    ),
   );
   T.expectTrue(
     BuildRunner.matchesSkipHelperSelector(

@@ -7,6 +7,7 @@ ifdef PROFILE
 PRFDEF=$(shell echo $(PROFILE) | tr  '[:lower:]' '[:upper:]')
 ifeq ($(PRFDEF),RELEASE)
 OLEVEL = -O3
+PRELTO ?= 1
 # Propagated to runtime C/C++ builds for release-mode diagnostics / exception handling.
 CFLAGS += -DSKIP_RELEASE
 else
@@ -101,11 +102,14 @@ RUNTIME_SRCS=$(filter-out runtime/magic.c,$(wildcard runtime/*.c)) $(wildcard ru
 # then copied to OUT_DIR. Real prerequisites so an unchanged runtime is not
 # re-archived (and OUT_DIR copies not re-copied) on every invocation.
 runtime/libskip_runtime64.a: $(RUNTIME_SRCS)
-	CFLAGS="$(CFLAGS)" $(WITH_RUNTIME_LOCK) $(MAKE) -C runtime/ libskip_runtime64.a
+	CFLAGS="$(CFLAGS)" PRELTO="$(PRELTO)" $(WITH_RUNTIME_LOCK) $(MAKE) -C runtime/ libskip_runtime64.a
 
 $(OUT_DIR)/libskip_runtime64.a: runtime/libskip_runtime64.a
 	@[ -d $(OUT_DIR) ] || mkdir -p $(OUT_DIR)
 	cp $< $@
+	if [ -f runtime/libskip_runtime64.bc ]; then \
+	  cmp -s runtime/libskip_runtime64.bc $(OUT_DIR)/libskip_runtime64.bc || cp runtime/libskip_runtime64.bc $(OUT_DIR)/libskip_runtime64.bc; \
+	fi
 
 # Real file with real prerequisites (like runtime/libskip_runtime64.a
 # above), not .PHONY: a phony prerequisite of the .o rule forced llc/llvm-ar

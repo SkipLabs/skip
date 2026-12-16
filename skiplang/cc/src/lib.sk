@@ -32,6 +32,8 @@ class Build(
   static_flag_: ?Bool = None(),
   skargo_metadata_: Bool = true,
   skargo_warnings_: Bool = true,
+  pre_lto_: Bool = false,
+  emit_bitcode_: ?String = None(),
   // warnings: ?Bool = None(),
   // extra_warnings: ?Bool = None(),
 ) {
@@ -113,6 +115,14 @@ class Build(
 
   fun pic(pic: Bool): this {
     this with {pic_ => Some(pic)}
+  }
+
+  fun pre_lto(value: Bool = true): this {
+    this with {pre_lto_ => value}
+  }
+
+  fun emit_bitcode(path: String): this {
+    this with {emit_bitcode_ => Some(path)}
   }
 
   fun compile(output: String): void {
@@ -201,15 +211,58 @@ class Build(
 
   private fun try_compile(output: String): Result<void, Error> {
     dst = this.get_out_dir()?;
-    objects = objects_from_files(this.files_, dst)?;
-    this.compile_objects(objects)?;
     lib_name = if (output.startsWith("lib") && output.endsWith(".a")) {
       output
     } else {
       `lib${output}.a`
     };
     out_file = Path.join(dst, lib_name);
-    this.assemble(out_file, objects)?;
+    if (this.pre_lto_) {
+      lib_stem = lib_name.stripSuffix(".a");
+      bc_objs = bitcode_objects_from_files(this.files_, dst)?;
+      this.compile_bitcode_objects(bc_objs)?;
+      linked_bc = this.emit_bitcode_.default(Path.join(dst, `${lib_stem}.bc`));
+      opt_bc = Path.join(dst, `${lib_stem}.opt.bc`);
+      lto_obj = Path.join(dst, `${lib_stem}_lto.o`);
+      link_cmd = mutable ProcessBuilder("llvm-link");
+      link_cmd.args(bc_objs.map(o -> o.dst));
+      link_cmd.args(Array["-o", linked_bc]);
+      this.run_cmd(link_cmd)?;
+      opt_level = this.get_opt_level()?;
+      opt_cmd = mutable ProcessBuilder("opt");
+      opt_cmd.arg(`-O${opt_level}`);
+      opt_cmd.args(Array[linked_bc, "-o", opt_bc]);
+      this.run_cmd(opt_cmd)?;
+      target = this.get_target()?;
+      is_wasm = target.startsWith("wasm");
+      cc_name = this.compiler_.default(if (this.cpp_) "clang++" else "clang");
+      cg = mutable ProcessBuilder(cc_name);
+      cg.arg(`-O${opt_level}`);
+      cg.arg(`--target=${target}`);
+      cg.arg("-Wno-override-module");
+      if (this.get_debug()?) cg.arg("-g3");
+      this.pic_.each(pic -> if (pic) cg.arg("-fPIC"));
+      for (fl in this.flags_) {
+        if (fl.startsWith("-ftls-model=")) cg.arg(fl)
+      };
+      if (!is_wasm) {
+        cg.args(
+          Array[
+            "-mllvm",
+            "-trap-unreachable",
+            "-mllvm",
+            "-no-trap-after-noreturn",
+          ],
+        )
+      };
+      cg.args(Array["-c", opt_bc, "-o", lto_obj]);
+      this.run_cmd(cg)?;
+      this.assemble(out_file, Array[Object(opt_bc, lto_obj)])?
+    } else {
+      objects = objects_from_files(this.files_, dst)?;
+      this.compile_objects(objects)?;
+      this.assemble(out_file, objects)?
+    };
 
     if (this.skargo_metadata_) {
       print_string(`skargo:skc-link-lib=${out_file}`)
@@ -218,22 +271,34 @@ class Build(
     Success(void)
   }
 
+  private fun run_cmd(cmd: mutable ProcessBuilder): Result<void, Error> {
+    print_error(cmd.get_argv().join(" "));
+    p = cmd.run(print_raw, print_error_raw);
+    if (!p.success()) {
+      skipExit(2)
+    };
+    Success(void)
+  }
+
   private fun assemble(dst: String, objs: Array<Object>): Result<void, Error> {
-    // FIXME:
-    // FileSystem.remove_file(dst)
+    if (FileSystem.exists(dst)) {
+      _ = System.subprocess(Array["rm", "-f", "--", dst])
+    };
 
     cmd = this.get_ar()?;
     cmd.arg("crs");
     cmd.arg(dst);
     cmd.args(objs.map(o -> o.dst));
-    // TODO: Only print logs if required.
-    print_error(cmd.get_argv().join(" "));
-    // TODO: Properly handle error.
-    p = cmd.run(print_raw, print_error_raw);
-    if (!p.success()) {
-      skipExit(2)
-    };
+    this.run_cmd(cmd)
+  }
 
+  fun compile_bitcode_objects(objects: Array<Object>): Result<void, Error> {
+    for (obj in objects) {
+      cmd = this.get_compiler()?;
+      cmd.args(Array["-emit-llvm", "-c", obj.src]);
+      cmd.args(Array["-o", obj.dst]);
+      this.run_cmd(cmd)?
+    };
     Success(void)
   }
 
@@ -278,6 +343,21 @@ private fun objects_from_files(
     hash = dirname.hash().toStringHex();
     res.push(
       Object(file, Path.join(dst, `${hash}-${basename.splitLast(".").i0}.o`)),
+    )
+  };
+  Success(res.collect(Array))
+}
+
+private fun bitcode_objects_from_files(
+  files: Array<String>,
+  dst: String,
+): Result<Array<Object>, Error> {
+  res = mutable Vector[];
+  for (file in files) {
+    (dirname, basename) = Path.split(file);
+    hash = dirname.hash().toStringHex();
+    res.push(
+      Object(file, Path.join(dst, `${hash}-${basename.splitLast(".").i0}.bc`)),
     )
   };
   Success(res.collect(Array))

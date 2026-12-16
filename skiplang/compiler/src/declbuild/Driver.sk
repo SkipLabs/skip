@@ -25,6 +25,13 @@ fun prepareCompile(
   };
   res = try {
     objDir = `${config.output}.declbuild`;
+    rtSearchDirs = mutable Vector<String>[];
+    for (lib in config.static_libraries) {
+      rtSearchDirs.push(Path.dirname(Path.normalize(lib)))
+    };
+    for (sp in config.sklib_search_paths) {
+      rtSearchDirs.push(Path.normalize(sp))
+    };
     opts = BuildRunner.BuildOptions(config.target, objDir, config.buildRoot){
       release => config.release,
       optLevel => config.optLevel,
@@ -32,6 +39,7 @@ fun prepareCompile(
       pic => config.emit == "cdylib" && !config.target.startsWith("wasm"),
       verbose => config.verbose,
       sysroot => if (config.sysroot.isEmpty()) None() else Some(config.sysroot),
+      runtimeSearchDirs => rtSearchDirs.toArray(),
       skcVersion => `${#env ("SKARGO_PKG_VERSION")}-${#env ("SKC_SRC_HASH")}`,
     };
     // One-shot compiler contexts enforce write-after-read guardrails and never
