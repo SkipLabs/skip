@@ -130,6 +130,33 @@ clang -std=c2x -O0 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections 
 "$runtime_test_dir/tagged-int-native"
 
 if [ "$(uname -s)" = Darwin ]; then
+  pool_gc_sections="-Wl,-dead_strip"
+else
+  pool_gc_sections="-Wl,--gc-sections"
+fi
+for pool_opt in -O0 -O2; do
+  pool_c_objs=()
+  for pool_c_src in copy.c gc_heap.c obstack.c runtime.c stack.c string.c; do
+    clang -std=gnu2x "$pool_opt" -g -DSKIP64 -Wall -Wextra -Werror \
+      -ffunction-sections -fdata-sections \
+      -fsanitize=undefined -fsanitize-trap=all -pthread \
+      -I"$runtime_test_sources/.." -c "$runtime_test_sources/../$pool_c_src" \
+      -o "$runtime_test_dir/pool_${pool_opt#-}_${pool_c_src%.c}.o"
+    pool_c_objs+=("$runtime_test_dir/pool_${pool_opt#-}_${pool_c_src%.c}.o")
+  done
+  clang++ -std=c++17 "$pool_opt" -g -DSKIP64 -Wall -Wextra -Werror \
+    -ffunction-sections -fdata-sections "$pool_gc_sections" \
+    -fsanitize=undefined -fsanitize-trap=all -pthread \
+    -I"$runtime_test_sources/.." \
+    "$runtime_test_sources/../parallel_map.cpp" \
+    "$runtime_test_sources/parallel_thread_pool.cpp" \
+    "${pool_c_objs[@]}" \
+    -o "$runtime_test_dir/parallel-thread-pool-${pool_opt#-}"
+  "$runtime_test_dir/parallel-thread-pool-${pool_opt#-}"
+  SKSTORE_WORKERS=2 "$runtime_test_dir/parallel-thread-pool-${pool_opt#-}"
+done
+
+if [ "$(uname -s)" = Darwin ]; then
   lbt_cfg_dir="$runtime_test_sources/../libbacktrace_config/darwin"
   lbt_fmt_src="$runtime_test_sources/../../libbacktrace/macho.c"
 else
