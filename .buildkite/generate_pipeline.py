@@ -425,9 +425,13 @@ def load_ci_image(repo_root: Path = REPO_ROOT) -> str:
 
 
 def list_skiplabs_images(repo_root: Path = REPO_ROOT) -> list[str]:
-    """Return sorted unique `skiplabs/<name>` images pulled by Buildkite."""
+    """Return sorted unique Skip CI images pulled by Buildkite.
+
+    Recognizes both internal ACR (`mistralaishared.azurecr.io/skip/<name>`)
+    and legacy Docker Hub (`skiplabs/<name>`) image references.
+    """
     pat = re.compile(
-        r"(?<![A-Za-z0-9._-])skiplabs/([a-z0-9._-]+)(?:[:@][^ \t\"'#,}\]]*)?"
+        r"(?<![A-Za-z0-9._-])(?:mistralaishared\.azurecr\.io/skip|skiplabs)/([a-z0-9._-]+)(?:[:@][^ \t\"'#,}\]]*)?"
     )
     images: set[str] = set()
     for img in (

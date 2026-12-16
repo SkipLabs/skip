@@ -13,7 +13,7 @@ import generate_pipeline as gp  # noqa: E402
 
 def test_load_ci_image_and_list_images() -> None:
     img = gp.load_ci_image()
-    assert img.startswith("mistralaibase.azurecr.io/dockerhub/skiplabs/ci:")
+    assert img == "mistralaishared.azurecr.io/skip/ci:latest"
     assert gp.list_skiplabs_images() == ["ci"]
 
     with tempfile.TemporaryDirectory() as td:
@@ -21,7 +21,8 @@ def test_load_ci_image_and_list_images() -> None:
         (root / ".buildkite").mkdir()
         (root / ".buildkite/pipeline.yml").write_text(
             "steps:\n"
-            "  - image: mistralaibase.azurecr.io/dockerhub/skiplabs/ci:tag1\n"
+            "  - image: mistralaishared.azurecr.io/skip/ci:latest\n"
+            "  # mistralaishared.azurecr.io/skip/comment-ignored:latest\n"
             "  # skiplabs/comment-ignored:latest\n"
             "  - image: skiplabs/skip:latest\n",
             encoding="utf-8",
