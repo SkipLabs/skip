@@ -33,10 +33,16 @@ class DeclCUnit(
   include: Array<String> = Array[],
   export_include: Array<String> = Array[],
   defines: Array<String> = Array[],
+  release_defines: Array<String> = Array[],
+  pic_defines: Array<String> = Array[],
+  non_pic_defines: Array<String> = Array[],
   flags: Array<String> = Array[],
+  non_pic_flags: Array<String> = Array[],
   sdks: Array<String> = Array[],
   pkg_config: Array<String> = Array[],
   depends_on_extern: Array<String> = Array[],
+  pre_lto: Bool = false,
+  emit_bitcode: ?String = None(),
 ) uses Equality
 
 class DeclLlvmUnit(
@@ -75,6 +81,7 @@ class DeclExternStep(
 
 class DeclEnvSpec(
   git_commit_hash: Bool = false,
+  src_hash: Bool = false,
   vars: Map<String, String> = Map[],
 ) uses Equality
 
@@ -148,15 +155,53 @@ class DeclBuildSpec(
               "include",
               "export-include",
               "defines",
+              "release-defines",
+              "pic-defines",
+              "non-pic-defines",
               "flags",
+              "non-pic-flags",
               "sdks",
               "pkg-config",
               "depends-on-extern",
+              "pre-lto",
+              "emit-bitcode",
             ],
             cctx,
           );
           c_target = sub.maybeGetString("target").default("all");
           decl_validate_target_pred(c_target, cctx);
+          c_non_pic_flags = decl_str_array(sub, "non-pic-flags", cctx);
+          for (fl in c_non_pic_flags) {
+            if (fl.startsWith("-")) {
+              invariant_violation(
+                `${cctx}.non-pic-flags: raw compiler flag '${fl}' is not allowed; reference a named flag group`,
+              )
+            }
+          };
+          c_pre_lto = sub.maybeGetBool("pre-lto").default(false);
+          c_emit_bc = sub.maybeGetString("emit-bitcode").map(s -> s.trim());
+          c_emit_bc.each(bc -> {
+            if (bc.isEmpty() || bc.endsWith("/") || Path.normalize(bc) == ".") {
+              invariant_violation(
+                `${cctx}.emit-bitcode: must be a non-empty relative file path`,
+              )
+            };
+            if (Path.isAbsolute(bc) || bc.startsWith("/")) {
+              invariant_violation(
+                `${cctx}.emit-bitcode: '${bc}' must be a relative path`,
+              )
+            };
+            if (bc.split("/").any(seg -> seg == "..")) {
+              invariant_violation(
+                `${cctx}.emit-bitcode: '${bc}' must not contain '..'`,
+              )
+            };
+            if (!c_pre_lto) {
+              invariant_violation(
+                `${cctx}.emit-bitcode: requires 'pre-lto = true'`,
+              )
+            }
+          });
           c_units.push(
             DeclCUnit(
               sub.getString("name"),
@@ -167,10 +212,16 @@ class DeclBuildSpec(
               decl_str_array(sub, "include", cctx),
               decl_str_array(sub, "export-include", cctx),
               decl_str_array(sub, "defines", cctx),
+              decl_str_array(sub, "release-defines", cctx),
+              decl_str_array(sub, "pic-defines", cctx),
+              decl_str_array(sub, "non-pic-defines", cctx),
               decl_str_array(sub, "flags", cctx),
+              c_non_pic_flags,
               decl_str_array(sub, "sdks", cctx),
               decl_str_array(sub, "pkg-config", cctx),
               decl_str_array(sub, "depends-on-extern", cctx),
+              c_pre_lto,
+              c_emit_bc,
             ),
           )
         })
@@ -279,13 +330,18 @@ class DeclBuildSpec(
       env_spec = bt.maybeGetTable("env") match {
       | None() -> DeclEnvSpec()
       | Some(et) ->
-        decl_expect_keys(et, Array["git-commit-hash", "vars"], `${ctx}.env`);
+        decl_expect_keys(
+          et,
+          Array["git-commit-hash", "src-hash", "vars"],
+          `${ctx}.env`,
+        );
         vars = mutable Map<String, String>[];
         et.maybeGetTable("vars").each(vt ->
           for (k => v in vt.rawMap()) vars.set(k, v.expectString())
         );
         DeclEnvSpec(
           et.maybeGetBool("git-commit-hash").default(false),
+          et.maybeGetBool("src-hash").default(false),
           vars.chill(),
         )
       };
@@ -872,6 +928,7 @@ private fun emit_declarative_plan_toml(
   llvm_blocks = mutable Vector<String>[];
   res_blocks = mutable Vector<String>[];
   seen_res_syms = mutable UnorderedSet<String>[];
+  seen_emit_bc = mutable Map<String, String>[];
 
   pkg_set = mutable UnorderedSet<String>[];
   for (pkg in ordered_pkgs) _ = pkg_set.maybeInsert(pkg.name());
@@ -971,6 +1028,29 @@ private fun emit_declarative_plan_toml(
       };
       env_map.set("GIT_COMMIT_HASH", git_hash)
     };
+    if (spec.env.src_hash) {
+      abs_root = Path.normalize(Path.resolve(root));
+      hash_inputs = mutable Vector<(String, String)>[];
+      add_src_hash_input = (abs_path: String) -> {
+        norm_abs = Path.normalize(Path.resolve(abs_path));
+        rel = Path.relativeTo{path => norm_abs, base => abs_root};
+        hash_inputs.push((rel, norm_abs))
+      };
+      manifest_path = Path.join(abs_root, "Skargo.toml");
+      if (FileSystem.exists(manifest_path)) {
+        add_src_hash_input(manifest_path)
+      };
+      for (sf in skip_srcs) add_src_hash_input(sf);
+      hash_inputs.sortBy(x ~> x.i0);
+      src_digest = XXH3.hash128String("skc-src-hash");
+      for ((rel, abs_p) in hash_inputs) {
+        !src_digest = XXH3.combine128(
+          src_digest,
+          XXH3.hash128String(`${rel}=${decl_hash_file(abs_p)}`),
+        )
+      };
+      env_map.set("SKC_SRC_HASH", src_digest.toStringHex().take(8))
+    };
 
     sb.push("[[module]]\n");
     sb.push(`name = ${decl_toml_str(pkg.name())}\n`);
@@ -1059,6 +1139,14 @@ private fun emit_declarative_plan_toml(
         }
       };
       defines.extend(cu.defines);
+      if (is_release) defines.extend(cu.release_defines);
+      non_pic_flags = mutable Vector<String>[];
+      for (fg_name in cu.non_pic_flags) {
+        profiles.flag_groups.maybeGet(fg_name) match {
+        | Some(fg) -> non_pic_flags.extend(fg.flags)
+        | None() -> invariant_violation(`Unknown flag group '${fg_name}'`)
+        }
+      };
 
       own_inc = cu.include.map(d -> decl_resolve(root, d));
       all_inc = mutable Vector<String>[];
@@ -1092,6 +1180,17 @@ private fun emit_declarative_plan_toml(
       flags.extend(pkg_cflags);
       c_link_args.extend(pkg_libs);
 
+      cu.emit_bitcode.each(bc -> {
+        norm_bc = Path.normalize(bc);
+        g_key = `${pkg.name()}:${cu.name}`;
+        seen_emit_bc.maybeGet(norm_bc) match {
+        | Some(prev) ->
+          invariant_violation(
+            `Duplicate emit-bitcode '${bc}' claimed by multiple C units ('${prev}' and '${g_key}')`,
+          )
+        | None() -> seen_emit_bc.set(norm_bc, g_key)
+        }
+      });
       c_srcs = decl_expand_globs(root, cu.sources, cu.exclude);
       all_inc_arr = all_inc.toArray();
       for (src in c_srcs) {
@@ -1108,6 +1207,17 @@ private fun emit_declarative_plan_toml(
         if (!defines.isEmpty()) {
           cb.push(`defines = ${decl_toml_arr(defines.toArray())}\n`)
         };
+        if (!cu.pic_defines.isEmpty()) {
+          cb.push(`pic-defines = ${decl_toml_arr(cu.pic_defines)}\n`)
+        };
+        if (!cu.non_pic_defines.isEmpty()) {
+          cb.push(`non-pic-defines = ${decl_toml_arr(cu.non_pic_defines)}\n`)
+        };
+        if (!non_pic_flags.isEmpty()) {
+          cb.push(
+            `non-pic-flags = ${decl_toml_arr(non_pic_flags.toArray())}\n`,
+          )
+        };
         if (!all_inc_arr.isEmpty()) {
           cb.push(`include-dirs = ${decl_toml_arr(all_inc_arr)}\n`)
         };
@@ -1122,6 +1232,10 @@ private fun emit_declarative_plan_toml(
             `depends-on-extern = ${decl_toml_arr(cu.depends_on_extern)}\n`,
           )
         };
+        if (cu.pre_lto) cb.push("pre-lto = true\n");
+        cu.emit_bitcode.each(bc ->
+          cb.push(`emit-bitcode = ${decl_toml_str(bc)}\n`)
+        );
         cb.push("\n");
         c_blocks.push(cb.join(""))
       }
