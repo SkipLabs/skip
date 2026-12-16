@@ -24,8 +24,18 @@ follow it.
 
 1. `cd __WORKTREE__` and create/reset a local branch, e.g.
    `git switch -C mergebot-fix-pr-__PR__`.
-2. Reproduce the failures locally with the narrowest relevant suite. Mapping
-   from the Buildkite job names to local commands:
+2. Identify which Buildkite job(s) failed, then reproduce locally with the
+   narrowest relevant suite.
+   - Buildkite posts a single build-level status (`buildkite/skip: <build URL>`
+     in `__FAILED_CHECKS__`). Inspect that build (via Buildkite MCP
+     `get_build_failure_summary` / `list_jobs` / `tail_logs` on
+     `org_slug: mistralai, pipeline_slug: skip`, or `gh pr checks __PR__`) to
+     see which step(s) failed and read their failure logs before running local
+     commands.
+   - If your host lacks local LLVM 20 or Linux test deps, run the command
+     inside `mistralaishared.azurecr.io/skip/ci:latest`
+     (`docker run --rm -v "__WORKTREE__:/work" -w /work mistralaishared.azurecr.io/skip/ci:latest ...`).
+   - Mapping from Buildkite job names to local commands:
    - `fast-checks` → `make check-fmt` and `make check-sh`
    - `compiler` / `compiler-tests` → `cd skiplang/compiler && make STAGE=1` and
      `SKTEST_PROFILE=release SKTEST_JOBS=8 PATH=$PWD/stage1/bin:$PATH ../../bin/run-sktest.sh`
@@ -34,8 +44,8 @@ follow it.
      `cd skiplang/compiler && python3 tools/run_backend_tests.py --compiler stage1/bin/skc --sysroot stage1/target/host/release/deps --legacy-compiler stage0/bin/skc --scratch /tmp/skc-backend-checks`
    - `skargo` → `cd skiplang/compiler && make STAGE=1`, then
      `cd ../skargo && PATH="$PWD/../compiler/stage1/bin:$PATH" SKTEST_SKCOPT=--release SKTEST_JOBS=4 ../../bin/run-sktest.sh`
-   - `prelude` / `skbigint` / `skdate` / `skjson` / `cli` / `toml` / `semver` /
-     `sktest` / `arparser` → `cd skiplang/<pkg> && SKTEST_JOBS=8 ../../bin/run-sktest.sh`
+   - `prelude` / `filin` / `skbigint` / `skdate` / `skjson` / `cli` / `toml` /
+     `semver` / `sktest` / `arparser` → `cd skiplang/<pkg> && SKTEST_JOBS=8 ../../bin/run-sktest.sh`
    - `cc` / `pkg-config` / `sqlparser` → `cd skiplang/<pkg> && skargo build --all-targets`
    - `check-ts` → `make check-ts` (and `make check-tscert`)
    - `skipruntime` / `skipruntime-bun` → `make test-skipruntime-ts` / `make test-skipruntime-ts-bun`
@@ -43,6 +53,7 @@ follow it.
    - `skdb` / `skdb-wasm` → `make test-native` / `make test-wasm`
    - `check-examples` → `docker compose build && docker compose up --wait` in `examples/<name>`
    - `tree-sitter-skip` → `bin/ci_tree_sitter.sh`
+   - `tree-sitter-skip-rust` → `bin/ci_tree_sitter.sh --rust-only`
    - `check-ci-images` → `./bin/check_ci_images.sh`
    Do not run the full CI matrix locally; fix the failing jobs only.
 3. Fix the root cause with the smallest change that keeps the PR's intent.
