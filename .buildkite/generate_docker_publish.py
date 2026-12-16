@@ -34,8 +34,7 @@ CI_IMAGE_REPO = f"{ACR_REGISTRY}/skip/ci"
 BAKE_TARGET = "ci-image"
 
 AZURE_TENANT_ID = "4fbc1168-2984-4d17-af19-ac5138c2378e"
-# TODO: set after sre-infra skip-docker-publish CI identity apply
-AZURE_CLIENT_ID = "TODO-set-after-sre-infra-apply"
+AZURE_CLIENT_ID = "be2c25be-5474-40bd-8bd1-38c9388ab8f1"
 
 # Multi-arch (amd64 + arm64) dockerd sidecar image mirrored in mistralaibase.
 DOCKERD_IMAGE = (
@@ -272,7 +271,6 @@ def _azure_env() -> dict[str, str]:
             "AZURE_TENANT_ID", AZURE_TENANT_ID
         ).strip()
         or AZURE_TENANT_ID,
-        # TODO: set after sre-infra skip-docker-publish CI identity apply
         "AZURE_CLIENT_ID": os.environ.get(
             "AZURE_CLIENT_ID", AZURE_CLIENT_ID
         ).strip()

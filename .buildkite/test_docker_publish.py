@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -194,12 +195,17 @@ def test_generated_steps_and_yaml_roundtrip() -> None:
 def test_ci_acr_login_script() -> None:
     script = REPO_ROOT / "bin/ci_acr_login.sh"
 
-    # Placeholder AZURE_CLIENT_ID must fail loudly.
+    # Default AZURE_CLIENT_ID must be a real Entra UUID, and invalid values
+    # must fail loudly.
+    assert re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        gdp.AZURE_CLIENT_ID,
+    )
     bad = subprocess.run(
         [str(script)],
         env={
             "PATH": os.environ["PATH"],
-            "AZURE_CLIENT_ID": gdp.AZURE_CLIENT_ID,
+            "AZURE_CLIENT_ID": "not-a-uuid",
         },
         capture_output=True,
         text=True,
