@@ -1,0 +1,194 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+@test
+fun testProfileDefaultsAndPresets(): void {
+  // Default Context uses Balanced() and matches legacy MSPersistent defaults.
+  balanced = SKStore.Context::mcreate{};
+  T.expectEq(balanced.getProfile(), SKStore.Balanced());
+  T.expectEq(balanced.getLazyCapacity(), 10);
+  T.expectEq(balanced.getLazyByteBudget(), None());
+  T.expectEq(balanced.defaultDerivedStorage(), SKStore.DSPersisted());
+  T.expectEq(
+    balanced.getMemoryStrategy(),
+    SKStore.MSPersistent{
+      lazyCapacity => 10,
+      lazyByteBudget => None(),
+      compactThreshold => 0.5,
+    },
+  );
+
+  // MemoryFirst(): tight lazy cache, aggressive compaction, transient derived dirs.
+  memFirst = SKStore.Context::mcreate{profile => SKStore.MemoryFirst()};
+  T.expectEq(memFirst.getProfile(), SKStore.MemoryFirst());
+  T.expectEq(memFirst.getLazyCapacity(), 4);
+  T.expectEq(memFirst.getLazyByteBudget(), Some(16 * 1024 * 1024));
+  T.expectEq(memFirst.defaultDerivedStorage(), SKStore.DSTransient());
+  T.expectEq(
+    memFirst.getMemoryStrategy(),
+    SKStore.MSPersistent{
+      lazyCapacity => 4,
+      lazyByteBudget => Some(16 * 1024 * 1024),
+      compactThreshold => 0.7,
+    },
+  );
+
+  // SpeedFirst(): generous lazy retention, relaxed compaction, persisted derived dirs.
+  speedFirst = SKStore.Context::mcreate{profile => SKStore.SpeedFirst()};
+  T.expectEq(speedFirst.getProfile(), SKStore.SpeedFirst());
+  T.expectEq(speedFirst.getLazyCapacity(), 32);
+  T.expectEq(speedFirst.getLazyByteBudget(), None());
+  T.expectEq(speedFirst.defaultDerivedStorage(), SKStore.DSPersisted());
+  T.expectEq(
+    speedFirst.getMemoryStrategy(),
+    SKStore.MSPersistent{
+      lazyCapacity => 32,
+      lazyByteBudget => None(),
+      compactThreshold => 0.3,
+    },
+  );
+
+  // Custom{...}: all knobs respected independently.
+  customProfile = SKStore.Custom{
+    compactThreshold => 0.0,
+    lazyCapacity => 7,
+    lazyByteBudget => Some(4096),
+    defaultDerivedStorage => SKStore.DSTransientHashed(),
+  };
+  custom = SKStore.Context::mcreate{profile => customProfile};
+  T.expectEq(custom.getProfile(), customProfile);
+  T.expectEq(custom.getLazyCapacity(), 7);
+  T.expectEq(custom.getLazyByteBudget(), Some(4096));
+  T.expectEq(custom.defaultDerivedStorage(), SKStore.DSTransientHashed());
+  T.expectEq(
+    custom.getMemoryStrategy(),
+    SKStore.MSPersistent{
+      lazyCapacity => 7,
+      lazyByteBudget => Some(4096),
+      compactThreshold => 0.0,
+    },
+  );
+}
+
+@test
+fun testProfileWithLegacyMemoryStrategy(): void {
+  // Explicit legacy memoryStrategy is preserved when profile is left at default.
+  legacy = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSInMemory{
+      lazyCapacity => 100,
+      lazyByteBudget => Some(32768),
+    },
+  };
+  T.expectEq(legacy.getProfile(), SKStore.Balanced());
+  T.expectEq(legacy.getLazyCapacity(), 100);
+  T.expectEq(legacy.getLazyByteBudget(), Some(32768));
+
+  // Explicit profile composes orthogonally with MSInMemory and MSEphemeral.
+  inMemTight = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSInMemory{},
+    profile => SKStore.MemoryFirst(),
+  };
+  T.expectEq(
+    inMemTight.getMemoryStrategy(),
+    SKStore.MSInMemory{
+      lazyCapacity => 4,
+      lazyByteBudget => Some(16 * 1024 * 1024),
+    },
+  );
+  T.expectEq(inMemTight.defaultDerivedStorage(), SKStore.DSTransient());
+
+  ephemeral = SKStore.Context::mcreate{
+    memoryStrategy => SKStore.MSEphemeral(),
+    profile => SKStore.MemoryFirst(),
+  };
+  T.expectEq(ephemeral.getMemoryStrategy(), SKStore.MSEphemeral());
+  T.expectEq(ephemeral.getLazyCapacity(), 1);
+  T.expectEq(ephemeral.getLazyByteBudget(), Some(0));
+}
+
+@test
+fun testProfileDynamicSwitchAndClone(): void {
+  ctx = SKStore.Context::mcreate{};
+  ldir = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    SKStore.DirName::create("/profile_lazy/"),
+    (_c, _self, k) ~> Array[SKStore.StringFile(`val_${k}_` + "x".repeat(4096))],
+  );
+  _ = ldir.get(ctx, SKStore.IID(1));
+  ctx.update();
+  T.expectEq(ctx.getLazyCachedBytes(), 0);
+
+  // Switching to MemoryFirst() enables byte tracking and resyncs existing entries.
+  ctx.setProfile(SKStore.MemoryFirst());
+  T.expectEq(ctx.getProfile(), SKStore.MemoryFirst());
+  T.expectEq(ctx.getLazyCapacity(), 4);
+  T.expectTrue(
+    ctx.getLazyCachedBytes() > 0,
+    "setProfile(MemoryFirst()) should resync lazy cached bytes",
+  );
+
+  // Clone and replaceFromSaved preserve profile.
+  saved = ctx.clone();
+  T.expectEq(saved.getProfile(), SKStore.MemoryFirst());
+
+  ctx.setProfile(SKStore.SpeedFirst());
+  T.expectEq(ctx.getProfile(), SKStore.SpeedFirst());
+  T.expectEq(ctx.getLazyCapacity(), 32);
+  T.expectEq(ctx.getLazyByteBudget(), None());
+  T.expectEq(ctx.getLazyCachedBytes(), 0);
+
+  ctx.replaceFromSaved(saved);
+  T.expectEq(ctx.getProfile(), SKStore.MemoryFirst());
+  T.expectEq(ctx.getLazyCapacity(), 4);
+  T.expectEq(ctx.getLazyByteBudget(), Some(16 * 1024 * 1024));
+}
+
+@test
+fun testProfileEnforcesLazyEviction(): void {
+  // Custom tight byte budget evicts oldest lazy entries automatically.
+  ctx = SKStore.Context::mcreate{
+    profile => SKStore.Custom{
+      lazyCapacity => 50,
+      lazyByteBudget => Some(32768),
+    },
+  };
+  payload = "a".repeat(16384);
+  ldir = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    SKStore.DirName::create("/profile_evict/"),
+    (_c, _self, k) ~> Array[SKStore.StringFile(k.toString() + payload)],
+  );
+  for (i in Range(0, 5)) {
+    _ = ldir.get(ctx, SKStore.IID(i));
+    ctx.update();
+  };
+  T.expectTrue(
+    ctx.getLazyCachedBytes() <= 32768,
+    `lazyCachedBytes=${ctx.getLazyCachedBytes()} exceeded profile budget`,
+  );
+  rawDir = ctx
+    .unsafeGetLazyDir(SKStore.DirName::create("/profile_evict/"))
+    .typed();
+  T.expectTrue(
+    rawDir.getArrayRaw(SKStore.IID(0)).isEmpty(),
+    "oldest lazy key should be evicted under profile budget",
+  );
+  T.expectFalse(
+    rawDir.getArrayRaw(SKStore.IID(4)).isEmpty(),
+    "most recent lazy key should stay cached",
+  );
+}
+
+module end;

@@ -1,0 +1,842 @@
+/**
+ * Copyright (c) SkipLabs, Inc.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+module alias T = SKTest;
+
+module SKStoreTest;
+
+class PureUserFile(name: String, score: Int) extends SKStore.File
+
+class ScalePureMapper(
+  factor: Int,
+) extends
+  SKStore.PureMapper<
+    SKStore.IID,
+    SKStore.IntFile,
+    SKStore.IID,
+    SKStore.IntFile,
+  >,
+{
+  fun map(
+    _r: mutable SKStore.ReadContext,
+    w: mutable SKStore.TWriter<SKStore.IID, SKStore.IntFile>,
+    k: SKStore.IID,
+    vs: mutable SKStore.NonEmptyIterator<SKStore.IntFile>,
+  ): void {
+    w.set(k, SKStore.IntFile(vs.assertUnique().value * this.factor))
+  }
+}
+
+class OffsetSumPureMapper(
+  bonus: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+) extends
+  SKStore.PureMapper<
+    SKStore.IID,
+    SKStore.IntFile,
+    SKStore.SID,
+    SKStore.IntFile,
+  >,
+{
+  fun map(
+    r: mutable SKStore.ReadContext,
+    w: mutable SKStore.TWriter<SKStore.SID, SKStore.IntFile>,
+    k: SKStore.IID,
+    vs: mutable SKStore.NonEmptyIterator<SKStore.IntFile>,
+  ): void {
+    extra = r.maybeGet(this.bonus, k).map(f -> f.value).default(0);
+    w.set(
+      SKStore.SID::create("total"),
+      SKStore.IntFile(vs.assertUnique().value + extra),
+    )
+  }
+}
+
+@test
+fun testPureMapperBasicAndReadContextOps(): void {
+  ctx = SKStore.Context::mcreate{};
+  users = ctx.mkdir(
+    SKStore.IID::keyType,
+    PureUserFile::type,
+    SKStore.DirName::create("/pm_users/"),
+    Array[
+      (SKStore.IID(1), PureUserFile("alice", 10)),
+      (SKStore.IID(2), PureUserFile("bob", 20)),
+    ],
+  );
+  tags = ctx.mkdirMulti(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/pm_tags/"),
+    Array[
+      (SKStore.IID(1), Array[SKStore.StringFile("a"), SKStore.StringFile("b")]),
+    ],
+  );
+  flags = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_flags/"),
+  );
+  lazyDouble = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_lazy/"),
+    (c, _self, k) ~> {
+      score = users.maybeGet(c, k).map(u -> u.score).default(0);
+      Array[SKStore.IntFile(score * 2)]
+    },
+  );
+  memoOver15 = SKStore.MHandle::create(
+    SKStore.IID::keyType,
+    SKStore.BoolFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_memo/"),
+    (c, _self, k) ~> {
+      score = users.maybeGet(c, k).map(u -> u.score).default(0);
+      Array[SKStore.BoolFile(score > 15)]
+    },
+  );
+
+  // Legacy map stays non-pure; input dir stays non-pure.
+  legacyOut = users.map(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_legacy/"),
+    (_c, w, k, vs) ~> w.set(k, SKStore.StringFile(vs.assertUnique().name)),
+  );
+  T.expectFalse(ctx.unsafeGetEagerDir(users.dirName).isPure());
+  T.expectFalse(ctx.unsafeGetEagerDir(legacyOut.dirName).isPure());
+
+  // Pure mapper exercises get, maybeGet, getArray, getIter, getArrayFilter,
+  // containsKey, size, isEmpty across EHandle, LHandle, and MHandle.
+  summary = users.mapPure(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_summary/"),
+    (r, w, k, _vs) ~> {
+      names = r.getArrayFilter(users, k, u ~> SKStore.StringFile(u.name));
+      name = names[0].value;
+      tagArr = r.getArray(tags, k);
+      tagIterCount = r.getIter(tags, k).collect(Array).size();
+      invariant(tagArr.size() == tagIterCount);
+      hasFlag = r.containsKey(flags, k);
+      flagVal = r.maybeGet(flags, k).map(f -> f.value).default(-1);
+      doubled = r.get(lazyDouble, k).value;
+      over = r.get(memoOver15, k).value;
+      flagCount = r.size(flags);
+      flagsEmpty = r.isEmpty(flags);
+      w.set(
+        k,
+        SKStore.StringFile(
+          `${name}:tags=${tagArr.size()}:has=${hasFlag}:flag=${flagVal}:2x=${doubled}:over=${over}:sz=${flagCount}:empty=${flagsEmpty}`,
+        ),
+      )
+    },
+  );
+  ctx.update();
+
+  T.expectTrue(ctx.unsafeGetEagerDir(summary.dirName).isPure());
+  T.expectEq(
+    summary.get(ctx, SKStore.IID(1)).value,
+    "alice:tags=2:has=false:flag=-1:2x=20:over=false:sz=0:empty=true",
+  );
+  T.expectEq(
+    summary.get(ctx, SKStore.IID(2)).value,
+    "bob:tags=0:has=false:flag=-1:2x=40:over=true:sz=0:empty=true",
+  );
+
+  // Absence -> presence tracked through maybeGet, containsKey, size, isEmpty.
+  flags.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(7)]);
+  ctx.update();
+  T.expectEq(
+    summary.get(ctx, SKStore.IID(1)).value,
+    "alice:tags=2:has=true:flag=7:2x=20:over=false:sz=1:empty=false",
+  );
+  T.expectEq(
+    summary.get(ctx, SKStore.IID(2)).value,
+    "bob:tags=0:has=false:flag=-1:2x=40:over=true:sz=1:empty=false",
+  );
+
+  // Updating score propagates through LHandle and MHandle reads in ReadContext.
+  users.writeArray(ctx, SKStore.IID(1), Array[PureUserFile("alice", 25)]);
+  ctx.update();
+  T.expectEq(
+    summary.get(ctx, SKStore.IID(1)).value,
+    "alice:tags=2:has=true:flag=7:2x=50:over=true:sz=1:empty=false",
+  );
+
+  // Direct ReadContext::create also works standalone for tracked reads.
+  rc = SKStore.ReadContext::create(ctx);
+  T.expectEq(rc.get(users, SKStore.IID(2)).name, "bob");
+  T.expectEq(rc.maybeGet(flags, SKStore.IID(99)), None());
+  T.expectTrue(rc.containsKey(flags, SKStore.IID(1)));
+  T.expectEq(rc.size(flags), 1);
+  T.expectFalse(rc.isEmpty(flags));
+}
+
+@test
+fun testPureMapperIncrementalDeltaWork(): void {
+  ctx = SKStore.Context::mcreate{};
+  n = 100;
+  initData = Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(i * 10)));
+  src = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_delta_src/"),
+    initData,
+  );
+  weights = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_delta_w/"),
+    Array::fillBy(n, i -> (SKStore.IID(i), SKStore.IntFile(1))),
+  );
+  // Pure side-lookup via LHandle read from the pure mapper.
+  probe = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_delta_probe/"),
+    (c, _self, k) ~> Array[weights.get(c, k)],
+    false,
+  );
+  derived = src.mapPure(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_delta_out/"),
+    (r, w, k, vs) ~> {
+      mult = r.get(probe, k).value;
+      w.set(k, SKStore.IntFile(vs.assertUnique().value * mult))
+    },
+  );
+  feed = SKStore.FeedHandle::create(
+    ctx,
+    SKStore.DirName::create("/pm_delta_feed/"),
+    derived,
+  );
+  ctx.update();
+
+  T.expectEq(derived.size(ctx), n);
+
+  // Edit 1 source key: only that 1 key changes in FeedDelta (O(|delta|))
+  // and only 1 row in `derived` advances its tick past `t0`.
+  t0 = ctx.getTick();
+  src.writeArray(ctx, SKStore.IID(42), Array[SKStore.IntFile(999)]);
+  ctx.update();
+  feed.changesAfter(ctx, t0) match {
+  | SKStore.FeedDelta(changed, _) ->
+    T.expectEq(changed.size(), 1);
+    T.expectTrue(changed.contains(SKStore.IID(42)))
+  | SKStore.FeedReset _ -> T.fail("unexpected FeedReset")
+  };
+  T.expectEq(
+    ctx.unsafeGetEagerDir(derived.dirName).data.getChangesAfter(t0).size(),
+    1,
+  );
+  T.expectEq(derived.get(ctx, SKStore.IID(42)).value, 999);
+
+  // Value-equal rewrite causes zero downstream feed delta.
+  t1 = ctx.getTick();
+  src.writeArray(ctx, SKStore.IID(42), Array[SKStore.IntFile(999)]);
+  ctx.update();
+  feed.changesAfter(ctx, t1) match {
+  | SKStore.FeedDelta(changed, _) -> T.expectEq(changed.size(), 0)
+  | SKStore.FeedReset _ -> T.fail("unexpected FeedReset")
+  };
+
+  // Edit 1 side-lookup key: only that 1 key re-evaluates and changes in FeedDelta.
+  t2 = ctx.getTick();
+  weights.writeArray(ctx, SKStore.IID(7), Array[SKStore.IntFile(5)]);
+  ctx.update();
+  feed.changesAfter(ctx, t2) match {
+  | SKStore.FeedDelta(changed, _) ->
+    T.expectEq(changed.size(), 1);
+    T.expectTrue(changed.contains(SKStore.IID(7)))
+  | SKStore.FeedReset _ -> T.fail("unexpected FeedReset")
+  };
+  T.expectEq(
+    ctx.unsafeGetEagerDir(derived.dirName).data.getChangesAfter(t2).size(),
+    1,
+  );
+  T.expectEq(derived.get(ctx, SKStore.IID(7)).value, 350);
+
+  // Impure LHandle mutating globals from inside a pure mapper must be rejected.
+  impureCtx = SKStore.Context::mcreate{};
+  impureSrc = impureCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_impure_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  impureLazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    impureCtx,
+    SKStore.DirName::create("/pm_impure_lazy/"),
+    (c, _self, _k) ~> {
+      c.setGlobal("pm_forbidden", SKStore.IntFile(1));
+      Array[SKStore.IntFile(1)]
+    },
+    false,
+  );
+  impureThrew = false;
+  try {
+    _ = impureSrc.mapPure(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      impureCtx,
+      SKStore.DirName::create("/pm_impure_out/"),
+      (r, w, k, _vs) ~> w.set(k, r.get(impureLazy, k)),
+    );
+    impureCtx.update()
+  } catch {
+  | _ -> !impureThrew = true
+  };
+  T.expectTrue(impureThrew);
+
+  // Impure LHandle replacing an existing LazyDir's compute topology in place
+  // from inside a pure mapper must also be rejected.
+  topoCtx = SKStore.Context::mcreate{};
+  topoSrc = topoCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_topo_src/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(10))],
+  );
+  victimDir = SKStore.DirName::create("/pm_topo_victim/");
+  _ = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    topoCtx,
+    victimDir,
+    (_c, _self, _k) ~> Array[SKStore.IntFile(1)],
+    false,
+  );
+  hijackLazy = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    topoCtx,
+    SKStore.DirName::create("/pm_topo_hijack/"),
+    (c, _self, _k) ~> {
+      _ = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        c,
+        victimDir,
+        (_c2, _s2, _k2) ~> Array[SKStore.IntFile(99)],
+        true,
+      );
+      Array[SKStore.IntFile(2)]
+    },
+    false,
+  );
+  topoThrew = false;
+  try {
+    _ = topoSrc.mapPure(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      topoCtx,
+      SKStore.DirName::create("/pm_topo_out/"),
+      (r, w, k, _vs) ~> w.set(k, r.get(hijackLazy, k)),
+    );
+    topoCtx.update()
+  } catch {
+  | _ -> !topoThrew = true
+  };
+  T.expectTrue(topoThrew)
+}
+
+@test
+fun testPureMapperClassEqualityAndReuse(): void {
+  // Structural equality on custom PureMapper subclasses and LambdaPureMapper.
+  T.expectTrue(ScalePureMapper(2) == ScalePureMapper(2));
+  T.expectFalse(ScalePureMapper(2) == ScalePureMapper(3));
+
+  f: SKStore.PureMapFun<
+    SKStore.IID,
+    SKStore.IntFile,
+    SKStore.IID,
+    SKStore.IntFile,
+  > = (_r, w, k, vs) ~> w.set(k, vs.assertUnique());
+  T.expectTrue(SKStore.LambdaPureMapper(f) == SKStore.LambdaPureMapper(f));
+  T.expectFalse(
+    SKStore.LambdaPureMapper(f, true) == SKStore.LambdaPureMapper(f, false),
+  );
+
+  ctx = SKStore.Context::mcreate{};
+  cfg = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_reuse_cfg/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(2))],
+  );
+  noise = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_reuse_noise/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(1))],
+  );
+  data = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_reuse_data/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  childName = SKStore.DirName::create("/pm_reuse_child/");
+  _coord = cfg.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_reuse_coord/"),
+    (c, w, k, vs) ~> {
+      _ = noise.get(c, k);
+      factor = vs.assertUnique().value;
+      _ = data.mapPureWith(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        c,
+        childName,
+        ScalePureMapper(factor),
+      );
+      w.set(k, SKStore.IntFile(factor))
+    },
+  );
+  ctx.update();
+
+  created1 = ctx.unsafeGetEagerDir(childName).created;
+  T.expectTrue(ctx.unsafeGetEagerDir(childName).isPure());
+  T.expectEq(
+    SKStore.IntFile::type(
+      ctx.unsafeGetEagerDir(childName).getArrayRaw(SKStore.IID(1))[0],
+    ),
+    SKStore.IntFile(20),
+  );
+
+  // Trigger coordinator re-run with identical ScalePureMapper(2): must reuse!
+  noise.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(2)]);
+  ctx.update();
+  T.expectEq(ctx.unsafeGetEagerDir(childName).created, created1);
+
+  // Change factor to 3: ScalePureMapper(3) != ScalePureMapper(2) => swapped in
+  // place (preserving `created` and `pure`) and rows recomputed with factor 3.
+  cfg.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(3)]);
+  ctx.update();
+  T.expectEq(ctx.unsafeGetEagerDir(childName).created, created1);
+  T.expectTrue(ctx.unsafeGetEagerDir(childName).isPure());
+  T.expectEq(
+    SKStore.IntFile::type(
+      ctx.unsafeGetEagerDir(childName).getArrayRaw(SKStore.IID(1))[0],
+    ),
+    SKStore.IntFile(30),
+  );
+  T.expectEq(
+    SKStore.IntFile::type(
+      ctx.unsafeGetEagerDir(childName).getArrayRaw(SKStore.IID(2))[0],
+    ),
+    SKStore.IntFile(60),
+  );
+}
+
+@test
+fun testPureMapperMultiParentReduceAndRanges(): void {
+  ctx = SKStore.Context::mcreate{};
+  a = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_mp_a/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+      (SKStore.IID(5), SKStore.IntFile(50)),
+    ],
+  );
+  b = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_mp_b/"),
+    Array[
+      (SKStore.IID(2), SKStore.IntFile(200)),
+      (SKStore.IID(3), SKStore.IntFile(300)),
+    ],
+  );
+  bonus = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_mp_bonus/"),
+    Array[(SKStore.IID(1), SKStore.IntFile(5))],
+  );
+
+  // multiMapPure with KeyRange on parent a ([1..3]).
+  combined = SKStore.EHandle::multiMapPure(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    Array[
+      (
+        a,
+        (
+          (_r, w, k, vs) ~> w.set(k, vs.assertUnique()),
+          Some(Array[SKStore.KeyRange::create(SKStore.IID(1), SKStore.IID(3))]),
+        ),
+      ),
+      (b, ((_r, w, k, vs) ~> w.set(k, vs.assertUnique()), None())),
+    ],
+    SKStore.DirName::create("/pm_mp_combined/"),
+  );
+
+  // multiMapPureReduce summing both parents.
+  totalBoth = SKStore.EHandle::multiMapPureReduce(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    Array[
+      (
+        a,
+        (
+          (_r, w, _k, vs) ~>
+            w.set(SKStore.SID::create("sum"), vs.assertUnique()),
+          None(),
+        ),
+      ),
+      (
+        b,
+        (
+          (_r, w, _k, vs) ~>
+            w.set(SKStore.SID::create("sum"), vs.assertUnique()),
+          None(),
+        ),
+      ),
+    ],
+    SKStore.DirName::create("/pm_mp_total_both/"),
+    SKStore.sumReducer(),
+  );
+
+  // mapPureReduceWith using custom PureMapper subclass + side lookup.
+  totalWithBonus = a.mapPureReduceWith(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_mp_total_bonus/"),
+    OffsetSumPureMapper(bonus),
+    SKStore.sumReducer(),
+  );
+  ctx.update();
+
+  T.expectTrue(ctx.unsafeGetEagerDir(combined.dirName).isPure());
+  T.expectTrue(ctx.unsafeGetEagerDir(totalBoth.dirName).isPure());
+  T.expectTrue(ctx.unsafeGetEagerDir(totalWithBonus.dirName).isPure());
+
+  T.expectEq(
+    combined.getArray(ctx, SKStore.IID(1)),
+    Array[SKStore.IntFile(10)],
+  );
+  T.expectEq(
+    combined.getArray(ctx, SKStore.IID(2)).map(f -> f.value).sorted(),
+    Array[20, 200],
+  );
+  T.expectEq(combined.getArray(ctx, SKStore.IID(5)), Array[]);
+  T.expectEq(totalBoth.get(ctx, SKStore.SID::create("sum")).value, 580);
+  T.expectEq(totalWithBonus.get(ctx, SKStore.SID::create("total")).value, 85);
+
+  // Handle Equality works in PureMapper subclasses holding EHandle fields.
+  T.expectTrue(OffsetSumPureMapper(bonus) == OffsetSumPureMapper(bonus));
+  T.expectFalse(OffsetSumPureMapper(bonus) == OffsetSumPureMapper(a));
+
+  // Incremental updates and deletions across parents & side bonus.
+  a.writeArray(ctx, SKStore.IID(2), Array[]);
+  bonus.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(15)]);
+  ctx.update();
+  T.expectEq(
+    combined.getArray(ctx, SKStore.IID(2)),
+    Array[SKStore.IntFile(200)],
+  );
+  T.expectEq(totalBoth.get(ctx, SKStore.SID::create("sum")).value, 560);
+  T.expectEq(totalWithBonus.get(ctx, SKStore.SID::create("total")).value, 75);
+}
+
+@test
+fun testPureMapperWithMemoryFirstProfile(): void {
+  ctx = SKStore.Context::mcreate{profile => SKStore.MemoryFirst()};
+  input = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_mf_in/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(10)),
+      (SKStore.IID(2), SKStore.IntFile(20)),
+    ],
+  );
+  // Default storage under MemoryFirst() is DSTransient().
+  mid = input.mapPure(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_mf_mid/"),
+    (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value * 3)),
+  );
+  // Explicit DSPersisted() override keeps terminal output materialized.
+  out = mid.mapPure(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_mf_out/"),
+    (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value + 1)),
+  ){storage => Some(SKStore.DSPersisted())};
+  // mapPureReduce must automatically stay DSPersisted() under MemoryFirst().
+  sum = input.mapPureReduce(
+    SKStore.SID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_mf_sum/"),
+    (_r, w, _k, vs) ~> w.set(SKStore.SID::create("s"), vs.assertUnique()),
+    SKStore.sumReducer(),
+  );
+  ctx.update();
+
+  T.expectTrue(ctx.unsafeGetEagerDir(mid.dirName).isPure());
+  T.expectEq(ctx.unsafeGetEagerDir(mid.dirName).storage, SKStore.DSTransient());
+  T.expectEq(ctx.unsafeGetEagerDir(out.dirName).storage, SKStore.DSPersisted());
+  T.expectEq(ctx.unsafeGetEagerDir(sum.dirName).storage, SKStore.DSPersisted());
+
+  // Transient mid purged after commit; persisted out & sum keep their rows.
+  T.expectEq(
+    ctx.unsafeGetEagerDir(mid.dirName).getArrayRaw(SKStore.IID(1)).size(),
+    0,
+  );
+  T.expectEq(out.get(ctx, SKStore.IID(1)).value, 31);
+  T.expectEq(out.get(ctx, SKStore.IID(2)).value, 61);
+  T.expectEq(sum.get(ctx, SKStore.SID::create("s")).value, 30);
+
+  // On-demand read of purged pure transient dir recomputes cleanly.
+  T.expectEq(ctx.getTransientRecomputes(), 0);
+  T.expectEq(
+    SKStore.ReadContext::create(ctx).get(mid, SKStore.IID(1)).value,
+    30,
+  );
+  T.expectEq(ctx.getTransientRecomputes(), 1);
+
+  // Incremental edit propagates through pure transient dir to persisted out.
+  input.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(100)]);
+  ctx.update();
+  T.expectEq(out.get(ctx, SKStore.IID(1)).value, 301);
+  T.expectEq(sum.get(ctx, SKStore.SID::create("s")).value, 120);
+
+  // Custom DSTransientHashed default preserves early-cutoff on mapPure.
+  hashedCtx = SKStore.Context::mcreate{
+    profile => SKStore.Custom{
+      defaultDerivedStorage => SKStore.DSTransientHashed(),
+    },
+  };
+  hIn = hashedCtx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_th_in/"),
+    Array[(SKStore.IID(0), SKStore.IntFile(5))],
+  );
+  hMid = hIn.mapPure(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    hashedCtx,
+    SKStore.DirName::create("/pm_th_mid/"),
+    (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value % 10)),
+  );
+  hOut = hMid.map(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    hashedCtx,
+    SKStore.DirName::create("/pm_th_out/"),
+    (c, w, k, vs) ~>
+      w.set(
+        k,
+        SKStore.IntFile(c.getTick().value * 100 + vs.assertUnique().value),
+      )
+    ,
+  );
+  hashedCtx.update();
+  T.expectEq(
+    hashedCtx.unsafeGetEagerDir(hMid.dirName).storage,
+    SKStore.DSTransientHashed(),
+  );
+  v1 = hOut.get(hashedCtx, SKStore.IID(0)).value;
+  // 15 % 10 == 5: early cutoff skips downstream hOut recomputation!
+  hIn.writeArray(hashedCtx, SKStore.IID(0), Array[SKStore.IntFile(15)]);
+  hashedCtx.update();
+  T.expectEq(hOut.get(hashedCtx, SKStore.IID(0)).value, v1);
+  // 16 % 10 == 6: downstream hOut recomputes.
+  hIn.writeArray(hashedCtx, SKStore.IID(0), Array[SKStore.IntFile(16)]);
+  hashedCtx.update();
+  T.expectTrue(hOut.get(hashedCtx, SKStore.IID(0)).value != v1);
+  T.expectEq(hOut.get(hashedCtx, SKStore.IID(0)).value % 100, 6);
+}
+
+@test
+fun testPureDirNestedInImpureMapperAndDrop(): void {
+  ctx = SKStore.Context::mcreate{};
+  selector = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    SKStore.DirName::create("/pm_nest_sel/"),
+    Array[(SKStore.IID(1), SKStore.StringFile("v1"))],
+  );
+  items = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_nest_items/"),
+    Array[
+      (SKStore.IID(1), SKStore.IntFile(5)),
+      (SKStore.IID(2), SKStore.IntFile(8)),
+    ],
+  );
+  // Outer impure mapper creates a pure subdirectory; inner pure mapRow must
+  // leave outer's context.newDirs intact so teardown still cleans it up.
+  _outer = selector.map(
+    SKStore.IID::keyType,
+    SKStore.StringFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_nest_outer/"),
+    (c, w, k, vs) ~> {
+      tag = vs.assertUnique().value;
+      subName = SKStore.DirName::create(`/pm_nest_sub/${tag}/`);
+      _ = items.mapPure(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        c,
+        subName,
+        (_r, pw, pk, pvs) ~>
+          pw.set(pk, SKStore.IntFile(pvs.assertUnique().value * 2))
+        ,
+      );
+      w.set(k, SKStore.StringFile(tag))
+    },
+  );
+  ctx.update();
+
+  v1Name = SKStore.DirName::create("/pm_nest_sub/v1/");
+  v2Name = SKStore.DirName::create("/pm_nest_sub/v2/");
+  T.expectTrue(ctx.unsafeMaybeGetEagerDir(v1Name).isSome());
+  T.expectTrue(ctx.unsafeGetEagerDir(v1Name).isPure());
+  T.expectEq(
+    SKStore.IntFile::type(
+      ctx.unsafeGetEagerDir(v1Name).getArrayRaw(SKStore.IID(2))[0],
+    ),
+    SKStore.IntFile(16),
+  );
+
+  // Switch selector to "v2": v1 pure subdir must be removed, v2 created.
+  selector.writeArray(ctx, SKStore.IID(1), Array[SKStore.StringFile("v2")]);
+  ctx.update();
+  T.expectTrue(ctx.unsafeMaybeGetEagerDir(v1Name).isNone());
+  T.expectTrue(ctx.unsafeMaybeGetEagerDir(v2Name).isSome());
+  T.expectTrue(ctx.unsafeGetEagerDir(v2Name).isPure());
+
+  // Direct dropDir on a pure directory tears it down cleanly.
+  standalone = items.mapPure(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_standalone/"),
+    (_r, w, k, vs) ~> w.set(k, vs.assertUnique()),
+  );
+  ctx.update();
+  ctx.dropDir(standalone.dirName);
+  ctx.update();
+  T.expectTrue(ctx.unsafeMaybeGetEagerDir(standalone.dirName).isNone());
+}
+
+@test
+fun testPurePipelineMultiEditMatchesCold(): void {
+  buildPipeline = (
+    c: mutable SKStore.Context,
+    rows: Array<(SKStore.IID, SKStore.IntFile)>,
+  ) -> {
+    inp = c.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      SKStore.DirName::create("/pm_cold_in/"),
+      rows,
+    );
+    doubled = inp.mapPure(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      c,
+      SKStore.DirName::create("/pm_cold_doubled/"),
+      (_r, w, k, vs) ~> w.set(k, SKStore.IntFile(vs.assertUnique().value * 2)),
+    );
+    bucketed = doubled.mapPureReduce(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      c,
+      SKStore.DirName::create("/pm_cold_buckets/"),
+      (_r, w, k, vs) ~> w.set(SKStore.IID(k.value % 4), vs.assertUnique()),
+      SKStore.sumReducer(),
+    );
+    c.update();
+    (inp, doubled, bucketed)
+  };
+
+  state = mutable Map<Int, Int>[];
+  for (i in Range(0, 20)) state.set(i, i + 1);
+  initRows = state
+    .items()
+    .map(kv -> (SKStore.IID(kv.i0), SKStore.IntFile(kv.i1)))
+    .collect(Array);
+
+  incCtx = SKStore.Context::mcreate{};
+  (incIn, incDoubled, incBuckets) = buildPipeline(incCtx, initRows);
+
+  checkMatchesCold = () -> {
+    coldRows = state
+      .items()
+      .map(kv -> (SKStore.IID(kv.i0), SKStore.IntFile(kv.i1)))
+      .collect(Array);
+    coldCtx = SKStore.Context::mcreate{};
+    (_, coldDoubled, coldBuckets) = buildPipeline(coldCtx, coldRows);
+    for (i in Range(0, 25)) {
+      k = SKStore.IID(i);
+      T.expectEq(
+        incDoubled.getArray(incCtx, k),
+        coldDoubled.getArray(coldCtx, k),
+      );
+    };
+    for (b in Range(0, 4)) {
+      bk = SKStore.IID(b);
+      T.expectEq(
+        incBuckets.getArray(incCtx, bk),
+        coldBuckets.getArray(coldCtx, bk),
+      );
+    }
+  };
+
+  // Step 1: update + insert + delete
+  state.set(3, 100);
+  state.set(22, 77);
+  state.remove(5);
+  incIn.writeArray(incCtx, SKStore.IID(3), Array[SKStore.IntFile(100)]);
+  incIn.writeArray(incCtx, SKStore.IID(22), Array[SKStore.IntFile(77)]);
+  incIn.writeArray(incCtx, SKStore.IID(5), Array[]);
+  incCtx.update();
+  checkMatchesCold();
+
+  // Step 2: no-op + revert delete + delete entire bucket (keys 1,5,9,13,17)
+  state.set(5, 6);
+  for (k in Array[1, 9, 13, 17]) {
+    state.remove(k);
+    incIn.writeArray(incCtx, SKStore.IID(k), Array[]);
+  };
+  incIn.writeArray(incCtx, SKStore.IID(3), Array[SKStore.IntFile(100)]);
+  incIn.writeArray(incCtx, SKStore.IID(5), Array[SKStore.IntFile(6)]);
+  incCtx.update();
+  checkMatchesCold();
+}
+
+module end;

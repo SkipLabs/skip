@@ -28,10 +28,12 @@ private const kOrderKeyRenumberDepth: Int = 16;
 
 private class SeqIntervalDepKey(lo: Int, hi: Int) extends Key
 
-private class SeqStateFile<+V: File, M: frozen>(
+private class SeqStateFile<V: File, M: frozen>(
   tree: MonoidTree<OrderKey, (IID, V), M>,
   idToOrder: SortedMap<IID, OrderKey>,
   nextId: Int,
+  monoid: ?Monoid<M> = None(),
+  measure: ?(V ~> M) = None(),
 ) extends File {
   static fun type(obj: File): this {
     obj match {
@@ -134,7 +136,10 @@ class MonoidSeqDir<V: File, M: Equality> private {
       monoid,
       measure,
     };
-    seq.writeState(context, SeqStateFile(tree, idToOrder, nextId));
+    seq.writeState(
+      context,
+      SeqStateFile(tree, idToOrder, nextId, Some(monoid), Some(measure)),
+    );
     seq.writeDeps(
       context,
       SeqDepsFile(
@@ -145,6 +150,81 @@ class MonoidSeqDir<V: File, M: Equality> private {
       ),
     );
     seq
+  }
+
+  // Reattaches to an already-persisted MonoidSeqDir (preserving its existing
+  // elements and AVL tree state across graph reconciliations; rebuilds AVL
+  // monoid aggregates if `monoid` or `measure` changed across a hot-reload).
+  static fun attachExisting(
+    context: mutable Context,
+    fileType: File ~> V,
+    dirName: DirName,
+    monoid: Monoid<M>,
+    measure: V ~> M,
+  ): ?MonoidSeqDir<V, M> {
+    stateDirName = dirName.sub("seq-state");
+    depsDirName = dirName.sub("seq-deps");
+    (
+      context.unsafeMaybeGetDir(dirName),
+      context.unsafeMaybeGetDir(stateDirName),
+      context.unsafeMaybeGetDir(depsDirName),
+    ) match {
+    | (
+      Some(byIdDir @ EagerDir _),
+      Some(stateDir @ EagerDir _),
+      Some(depsDir @ EagerDir _),
+    ) if (byIdDir.input && !stateDir.input && !depsDir.input) ->
+      seq = MonoidSeqDir{
+        fileType,
+        dirName,
+        byId => EHandle(IID::keyType, fileType, dirName),
+        stateDirName,
+        depsDirName,
+        posDepDir => dirName.sub("seq-pos"),
+        rankDepDir => dirName.sub("seq-rank"),
+        rankMissingDir => dirName.sub("seq-rank-missing"),
+        prefixDepDir => dirName.sub("seq-prefix"),
+        totalPath => Path::create(dirName.sub("seq-total"), UnitID::singleton),
+        monoid,
+        measure,
+      };
+      arr = stateDir.getArrayRaw(UnitID::singleton);
+      st = if (arr.isEmpty()) {
+        SeqStateFile<V, M>(MonoidTree::empty(), SortedMap[], 0)
+      } else {
+        arr[0] match {
+        | existing @ SeqStateFile<V, M> _ -> existing
+        | _ -> return None()
+        }
+      };
+      sameMonoid = st.monoid match {
+      | Some(m) -> native_eq(m, monoid) == 0
+      | None() -> false
+      };
+      sameMeasure = st.measure match {
+      | Some(f) -> native_eq(f, measure) == 0
+      | None() -> false
+      };
+      if (!sameMonoid || !sameMeasure) {
+        rebuilt = MonoidTree<OrderKey, (IID, V), M>::empty();
+        for ((ok, pair, _) in st.tree.items()) {
+          (!rebuilt, _) = rebuilt.set(monoid, ok, pair, measure(pair.i1))
+        };
+        seq.writeState(
+          context,
+          SeqStateFile(
+            rebuilt,
+            st.idToOrder,
+            st.nextId,
+            Some(monoid),
+            Some(measure),
+          ),
+        );
+        seq.notifyRanges(context, None(), None(), Some((0, kMaxSeqIndex)), true)
+      };
+      Some(seq)
+    | _ -> None()
+    }
   }
 
   fun getDirName(): DirName {
@@ -198,9 +278,16 @@ class MonoidSeqDir<V: File, M: Equality> private {
     context: mutable Context,
     st: SeqStateFile<V, M>,
   ): void {
+    stamped = SeqStateFile(
+      st.tree,
+      st.idToOrder,
+      st.nextId,
+      Some(this.monoid),
+      Some(this.measure),
+    );
     dir = context.unsafeGetEagerDir(this.stateDirName);
     src = Path::unit(this.stateDirName);
-    !dir = dir.writeEntry(context, src, src, UnitID::singleton, Array[st]);
+    !dir = dir.writeEntry(context, src, src, UnitID::singleton, Array[stamped]);
     context.setDir(dir)
   }
 
@@ -731,6 +818,20 @@ class SeqDir<V: File>(inner: MonoidSeqDir<V, UnitMonoid>) {
         initial,
       ),
     )
+  }
+
+  static fun attachExisting(
+    context: mutable Context,
+    fileType: File ~> V,
+    dirName: DirName,
+  ): ?SeqDir<V> {
+    MonoidSeqDir::attachExisting(
+      context,
+      fileType,
+      dirName,
+      Monoid::unit(),
+      _ ~> UnitMonoid(),
+    ).map(inner -> SeqDir(inner))
   }
 
   fun getDirName(): DirName {
