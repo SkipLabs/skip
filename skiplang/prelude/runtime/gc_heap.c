@@ -770,22 +770,26 @@ static void sk_gc_init_heap_internal(int is_worker) {
   g_gc_heap.stress_mode = 0;
   g_gc_heap.verify_wb = 0;
 #ifdef SKIP64
-  g_gc_heap.stack_high = 0;
-#ifdef __linux__
   {
-    pthread_attr_t attr;
-    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
-      void* saddr = NULL;
-      size_t ssize = 0;
-      if (pthread_attr_getstack(&attr, &saddr, &ssize) == 0 && saddr != NULL) {
-        g_gc_heap.stack_high = (uintptr_t)saddr + ssize;
+    static __thread uintptr_t g_gc_cached_stack_high = 0;
+    if (g_gc_cached_stack_high == 0) {
+#ifdef __linux__
+      pthread_attr_t attr;
+      if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        void* saddr = NULL;
+        size_t ssize = 0;
+        if (pthread_attr_getstack(&attr, &saddr, &ssize) == 0 && saddr != NULL) {
+          g_gc_cached_stack_high = (uintptr_t)saddr + ssize;
+        }
+        pthread_attr_destroy(&attr);
       }
-      pthread_attr_destroy(&attr);
-    }
-  }
 #elif defined(__APPLE__)
-  g_gc_heap.stack_high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+      g_gc_cached_stack_high =
+          (uintptr_t)pthread_get_stackaddr_np(pthread_self());
 #endif
+    }
+    g_gc_heap.stack_high = g_gc_cached_stack_high;
+  }
   if (!is_worker) {
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu > 1) {
@@ -1328,14 +1332,43 @@ static void sk_gc_remset_clear(void) {
 /* Space-aware generational write barrier. */
 /*****************************************************************************/
 
-static __thread const sk_gc_heap_t* g_gc_parent_heap = NULL;
+static __thread const sk_gc_heap_t*
+    g_gc_ancestor_heaps[SK_GC_MAX_ANCESTOR_HEAPS];
+static __thread int g_gc_ancestor_depth = 0;
 
 const void* sk_gc_get_current_heap(void) {
   return sk_gc_enabled ? (const void*)&g_gc_heap : NULL;
 }
 
 void sk_gc_set_parent_heap(const void* parent) {
-  g_gc_parent_heap = (const sk_gc_heap_t*)parent;
+  if (parent == NULL) {
+    g_gc_ancestor_depth = 0;
+  } else {
+    g_gc_ancestor_heaps[0] = (const sk_gc_heap_t*)parent;
+    g_gc_ancestor_depth = 1;
+  }
+}
+
+void sk_gc_set_ancestor_heaps(const void* const* heaps, int count) {
+  if (heaps == NULL || count <= 0) {
+    g_gc_ancestor_depth = 0;
+    return;
+  }
+  if (count > SK_GC_MAX_ANCESTOR_HEAPS) {
+    SKIP_throw_cruntime(ERROR_CONTEXT_CHECK);
+  }
+  for (int i = 0; i < count; i++) {
+    g_gc_ancestor_heaps[i] = (const sk_gc_heap_t*)heaps[i];
+  }
+  g_gc_ancestor_depth = count;
+}
+
+int sk_gc_get_ancestor_heaps(const void** out, int max_count) {
+  int n = g_gc_ancestor_depth < max_count ? g_gc_ancestor_depth : max_count;
+  for (int i = 0; i < n; i++) {
+    out[i] = (const void*)g_gc_ancestor_heaps[i];
+  }
+  return n;
 }
 
 static int sk_gc_heap_owns_ptr(const sk_gc_heap_t* h, const void* ptr) {
@@ -1347,11 +1380,13 @@ static int sk_gc_heap_owns_ptr(const sk_gc_heap_t* h, const void* ptr) {
 static int sk_gc_owns_ptr(const void* ptr) {
   if (ptr == NULL || sk_is_tagged_int(ptr)) return 0;
   if (sk_gc_enabled && sk_gc_heap_owns_ptr(&g_gc_heap, ptr)) return 1;
-  // Return 2 for parent-thread GC heap pointers: read-only shared across
+  // Return 2 for ancestor-thread GC heap pointers: read-only shared across
   // concurrent `parallel_map` workers so `SKIP_intern_shared` must NOT mutate
   // their headers in place.
-  if (g_gc_parent_heap != NULL && sk_gc_heap_owns_ptr(g_gc_parent_heap, ptr)) {
-    return 2;
+  for (int i = g_gc_ancestor_depth - 1; i >= 0; i--) {
+    if (sk_gc_heap_owns_ptr(g_gc_ancestor_heaps[i], ptr)) {
+      return 2;
+    }
   }
   return 0;
 }
@@ -5166,5 +5201,77 @@ void SKIP_gc_worker_release(void* detached) {
     sk_gc_sys_free(det->large_set, det->large_set_cap * sizeof(sk_gc_large_t*));
   }
   free(det);
+}
+
+typedef struct {
+  sk_gc_heap_t heap;
+  sk_gc_frame_t* stack_top;
+  void* exn_root;
+  uintptr_t young_scan_blk;
+  int enabled;
+  int in_collect;
+} sk_gc_saved_heap_t;
+
+void* SKIP_gc_worker_save(void) {
+  if (sk_gc_in_collect != 0) {
+    fprintf(stderr, "Error: cannot save GC heap during active collection\n");
+    abort();
+  }
+  sk_gc_flush_cursors();
+  sk_gc_saved_heap_t* saved =
+      (sk_gc_saved_heap_t*)malloc(sizeof(sk_gc_saved_heap_t));
+  if (saved == NULL) {
+    fprintf(stderr, "Error: out of memory saving caller GC heap\n");
+    exit(ERROR_OUT_OF_MEMORY);
+  }
+  saved->heap = g_gc_heap;
+  saved->stack_top = sk_gc_stack_top;
+  saved->exn_root = sk_gc_exn_root;
+  saved->young_scan_blk = sk_gc_young_scan_blk;
+  saved->enabled = sk_gc_enabled;
+  saved->in_collect = sk_gc_in_collect;
+
+  memset(&g_gc_heap, 0, sizeof(g_gc_heap));
+  sk_gc_stack_top = NULL;
+  sk_gc_exn_root = NULL;
+  sk_gc_young_scan_blk = 0;
+  sk_gc_enabled = 0;
+  sk_gc_in_collect = 0;
+  sk_gc_scan_ptr = NULL;
+  sk_gc_scan_end = NULL;
+  sk_gc_noscan_ptr = NULL;
+  sk_gc_noscan_end = NULL;
+  return saved;
+}
+
+const void* SKIP_gc_worker_saved_heap(const void* saved) {
+  if (saved == NULL) return NULL;
+  const sk_gc_saved_heap_t* s = (const sk_gc_saved_heap_t*)saved;
+  return s->enabled ? (const void*)&s->heap : NULL;
+}
+
+void SKIP_gc_worker_restore(void* saved) {
+  if (saved == NULL) return;
+  sk_gc_saved_heap_t* s = (sk_gc_saved_heap_t*)saved;
+  g_gc_heap = s->heap;
+  sk_gc_stack_top = s->stack_top;
+  sk_gc_exn_root = s->exn_root;
+  sk_gc_young_scan_blk = s->young_scan_blk;
+  sk_gc_enabled = s->enabled;
+  sk_gc_in_collect = s->in_collect;
+  sk_gc_scan_ptr = NULL;
+  sk_gc_scan_end = NULL;
+  sk_gc_noscan_ptr = NULL;
+  sk_gc_noscan_end = NULL;
+  if (sk_gc_enabled) {
+    sk_obstack_set_gc_hook(SKIP_gc_alloc_scan);
+    sk_obstack_set_gc_mem_hooks(sk_gc_allocated_bytes, SKIP_gc_collect);
+    sk_obstack_set_gc_region_hooks(
+        sk_gc_region_push, sk_gc_region_destroy,
+        sk_gc_region_destroy_with_value, sk_gc_region_collect_with_value,
+        sk_gc_region_is_token);
+    sk_obstack_set_gc_pin_hooks(SKIP_gc_pin_all_push, SKIP_gc_pin_all_pop);
+  }
+  free(s);
 }
 #endif
