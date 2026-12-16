@@ -450,6 +450,15 @@ class CloseExternalService(
   dirName: SKStore.DirName,
   definition: ExternalServiceDef,
 ) extends SKStore.FPostponable {
+  fun dedupKey(): ?String {
+    dn = this.dirName.toString();
+    Some(
+      `CloseExternalService|${this.supplier.length()}:${
+        this.supplier
+      }|${this.instance.length()}:${this.instance}|${dn.length()}:${dn}`,
+    )
+  }
+
   protected fun perform(_context: readonly SKStore.Context): void {
     this.service.unsubscribe(this.supplier, this.instance);
   }

@@ -194,6 +194,7 @@ export interface FromWasm {
   SkipRuntime_Runtime__fork(name: ptr<Internal.String>): Handle<Error>;
   SkipRuntime_Runtime__merge(
     ignore: ptr<Internal.CJArray<Internal.CJString>>,
+    allowSync: boolean,
   ): Handle<Error>;
   SkipRuntime_Runtime__abortFork(): Handle<Error>;
   SkipRuntime_Runtime__forkExists(name: ptr<Internal.String>): number;
@@ -695,8 +696,9 @@ export class WasmFromBinding implements FromBinding {
 
   SkipRuntime_Runtime__merge(
     ignore: ptr<Internal.CJArray<Internal.CJString>>,
+    allowSync: boolean,
   ): Handle<Error> {
-    return this.fromWasm.SkipRuntime_Runtime__merge(toPtr(ignore));
+    return this.fromWasm.SkipRuntime_Runtime__merge(toPtr(ignore), allowSync);
   }
 
   SkipRuntime_Runtime__abortFork(): Handle<Error> {
