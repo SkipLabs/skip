@@ -244,6 +244,100 @@ def test_job_scoped_annotations() -> None:
     assert "trap _setup_on_exit EXIT" in setup_cmd
 
 
+def test_azure_blob_caches() -> None:
+    img = gp.load_ci_image()
+
+    # Uncached jobs do not receive Azure cache env vars or restore/save calls.
+    fc = gp.build_job_step("fast-checks", candidate=False, image=img)
+    assert "BK_CACHE_CONTAINER_URL" not in fc["env"]
+    assert "ci_bk_cache.sh" not in fc["command"]
+
+    # #7: stage0 cache on compiler.
+    comp = gp.build_job_step("compiler", candidate=False, image=img)
+    assert comp["env"]["BK_CACHE_CONTAINER_URL"] == gp.BK_CACHE_CONTAINER_URL
+    assert comp["env"]["BK_AZURE_TENANT_ID"] == gp.BK_AZURE_TENANT_ID
+    assert gp.BK_AZURE_CLIENT_ID
+    assert comp["env"]["BK_AZURE_CLIENT_ID"] == gp.BK_AZURE_CLIENT_ID
+    cmd = comp["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
+    assert "stage0-v2-$(bin/ci_stage0_cache.sh key)" in cmd
+    assert 'bin/ci_bk_cache.sh restore "$_stage0_key" .' in cmd
+    assert "bin/ci_stage0_cache.sh refresh" in cmd
+    assert (
+        'bin/ci_bk_cache.sh save "$_stage0_key" skiplang/compiler/build '
+        "skiplang/compiler/stage0 .stage0-runtime" in cmd
+    )
+    assert cmd.index("ci_stage0_cache.sh refresh") < cmd.index(
+        "bin/ci_compiler_build.sh"
+    )
+    assert cmd.index("bin/ci_compiler_build.sh") < cmd.index(
+        'bin/ci_bk_cache.sh save "$_stage0_key"'
+    )
+
+    # #8: skdb binary cache on skdb (computed after candidate toolchain install).
+    skdb = gp.build_job_step("skdb", candidate=True, image=img)
+    cmd = skdb["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
+    assert "skdb-bin-v1-$(bin/ci_skdb_bin_cache.sh key)" in cmd
+    assert cmd.index(gp.CANDIDATE_INSTALL_CMD) < cmd.index(
+        "bin/ci_skdb_bin_cache.sh key"
+    )
+    assert cmd.index("bin/ci_skdb_bin_cache.sh touch") < cmd.index(
+        "make test-native"
+    )
+    assert cmd.index("make test-native") < cmd.index(
+        'bin/ci_bk_cache.sh save "$_skdb_bin_key" sql/target/host/release/skdb'
+    )
+
+    # #8 + #9 + #11: skdb-wasm combines skdb-bin, npm (with fallback), playwright.
+    wasm = gp.build_job_step("skdb-wasm", candidate=False, image=img)
+    cmd = wasm["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
+    assert "skdb-bin-v1-$(bin/ci_skdb_bin_cache.sh key)" in cmd
+    assert 'if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then' in cmd
+    assert cmd.count('if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then') == 2
+    assert "playwright-v1-$(uname -m)-${_pw_ver}" in cmd
+    assert (
+        'bin/ci_bk_cache.sh restore "$_pw_key" "$HOME/.cache/ms-playwright"'
+        in cmd
+    )
+    assert (
+        'bin/ci_bk_cache.sh save "$_pw_key" -C "$HOME/.cache/ms-playwright" .'
+        in cmd
+    )
+    assert "--fallback-prefix npm-v1-skdb-wasm-" in cmd
+    assert "bin/ci_npm_cache.sh mark" in cmd
+    assert "bin/ci_npm_cache.sh prune 5" in cmd
+
+    # #10 + #11: skipruntime, skipruntime-bun (native) and native-addon-unreleased (docker-so).
+    for job_name in ("skipruntime", "skipruntime-bun"):
+        st = gp.build_job_step(job_name, candidate=True, image=img)
+        c = st["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
+        assert st["env"]["SKIP_NATIVE_BUILDS_IF_PRESENT"] == "1"
+        assert (
+            "skipruntime-native-v1-$(bin/native_artifacts_cache_key.sh native)"
+            in c
+        )
+        assert c.index(gp.CANDIDATE_INSTALL_CMD) < c.index(
+            "native_artifacts_cache_key.sh native"
+        )
+        assert f"--fallback-prefix npm-v1-{job_name}-" in c
+
+    nau = gp.build_job_step(
+        "native-addon-unreleased", candidate=False, image=img
+    )
+    c = nau["command"].split("trap _bk_on_exit EXIT\n", 1)[1]
+    assert nau["env"]["SKIP_NATIVE_BUILDS_IF_PRESENT"] == "1"
+    assert (
+        "skipruntime-docker-so-v1-$(bin/native_artifacts_cache_key.sh docker-so)"
+        in c
+    )
+    assert "--fallback-prefix npm-v1-native-addon-unreleased-" in c
+    assert "(cd skipruntime-ts/tests/native_addon_unreleased && ./run.sh)" in c
+
+    # #11: check-ts has npm cache with fallback prefix.
+    cts = gp.build_job_step("check-ts", candidate=False, image=img)
+    assert "--fallback-prefix npm-v1-check-ts-" in cts["command"]
+    assert "cp package-lock.json /tmp/npm-cache-key" in cts["command"]
+
+
 def test_yaml_dump_roundtrip() -> None:
     import yaml
 
@@ -263,6 +357,7 @@ def main() -> int:
         test_workspace_and_candidate_modes,
         test_package_steps_and_skargo_override,
         test_job_scoped_annotations,
+        test_azure_blob_caches,
         test_yaml_dump_roundtrip,
     ]
     for fn in tests:
