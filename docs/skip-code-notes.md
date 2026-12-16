@@ -1,8 +1,8 @@
 # Skip Code Notes (Living Style & Lessons Log)
 
 The **canonical** living collection of **style preferences and newly learned
-lessons** for writing good **Skip** code across the SkipLabs repos — other repos
-(e.g. SkipLabs/skjs) link here instead of keeping their own copy.
+lessons** for writing good **Skip** code across Skip repositories — other repos
+(e.g. `mistralai/skjs`) link here instead of keeping their own copy.
 
 For stable language, standard library, tooling/FFI, and SKStore references, see
 [`skiplang/docs/`](../skiplang/docs/):
@@ -29,11 +29,11 @@ For stable language, standard library, tooling/FFI, and SKStore references, see
   preference, add or update it directly in the appropriate `skiplang/docs/*.md`
   file instead of duplicating it here.
 - This file is for lessons about writing Skip code (`.sk` sources) in any
-  SkipLabs repo. Do not record SKJS-typechecker specifics here — those belong to
+  Skip repository. Do not record SKJS-typechecker specifics here — those belong to
   the SKJS project, not to Skip-the-language lessons.
 - **Bugs are not lessons.** This log is about how to _write_ Skip code, not
   about things that go wrong. Report bugs as GitHub issues
-  (https://github.com/SkipLabs/skip/issues) — do not log them here.
+  (https://github.com/mistralai/skip/issues) — do not log them here.
 
 Entry shape: `### <short title>`, then the rule in one or two sentences, and a
 before/after snippet when it helps.
