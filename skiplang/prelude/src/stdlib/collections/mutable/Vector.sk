@@ -78,20 +78,14 @@ mutable class .Vector<+T> private (
   static fun mcreateFromIterator<I: mutable Iterator<T>>(
     items: I,
   ): mutable this {
-    // estimate of capacity, if accurate will avoid resizing.
-    sizeHint = items.sizeHint().default(0);
-
-    invariant(
-      sizeHint >= 0,
-      "Vector::mcreateFromIterator: Expected items sizeHint() to be nonnegative.",
-    );
+    // Lower bound on remaining items, avoiding over-allocation on upper bounds.
+    sizeHint = max(0, items.sizeHint().lower);
     result = Vector::mcreate(sizeHint);
     items.each(result.push);
     result
   }
 
   // Create a Vector filled with the items of an iterator in reverse order.
-  // Throws if the iterator does not yield exactly its reported number of items.
   static fun reverseFromIterator<I: mutable Iterator<T>>(items: I): this {
     unsafe_chill_trust_me(Vector::mreverseFromIterator(items))
   }
@@ -99,9 +93,9 @@ mutable class .Vector<+T> private (
   static fun mreverseFromIterator<I: mutable Iterator<T>>(
     items: I,
   ): mutable this {
-    hint = items.sizeHint().default(0);
-    if (hint > 0) {
-      // Optimistically try fast path using hint
+    items.sizeHint().exactSize() match {
+    | Some(hint) if (hint > 0) ->
+      // Single-allocation fast path when the iterator reports an exact size.
       inner = unsafeMake(hint);
       index = hint;
       overflow = mutable Vector[];
@@ -138,12 +132,12 @@ mutable class .Vector<+T> private (
         // Copy inner (already in reversed order)
         unsafeMoveSlice(inner, 0, hint, result, overflowSize);
         mutable Vector(result, totalSize)
-      };
-    } else {
+      }
+    | _ ->
       result = static::mcreateFromIterator(items);
       result.reverse();
-      result;
-    };
+      result
+    }
   }
 
   // Create a vector of the given size with all indices set to the given value.
@@ -1573,13 +1567,13 @@ private trait VectorIterator<T, V>(
   protected sz: Int,
   protected mutable indexMinusGeneration: Int,
 ) {
-  overridable readonly fun sizeHint(): ?Int {
+  overridable readonly fun sizeHint(): SizeHint {
     index = this.indexMinusGeneration + this.vector.generation_PRIVATE;
     if (index >= generationSkip) {
       throwContainerChanged()
     };
     sz = max(0, this.sz - index);
-    Some(sz)
+    SizeHint::exact(sz)
   }
 
   @always_inline

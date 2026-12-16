@@ -58,13 +58,42 @@ mutable native class .Array<+T>
   }
 
   static fun createFromIterator<I: mutable Iterator<T>>(items: I): this {
-    items.collect(Vector).toArray();
+    unsafe_chill_trust_me(static::mcreateFromIterator(items))
   }
 
   static fun mcreateFromIterator<I: mutable Iterator<T>>(
     items: I,
   ): mutable this {
-    static::mcreateFromItems(Vector::mcreateFromIterator(items));
+    items.sizeHint().exactSize() match {
+    | Some(n) if (n >= 0) ->
+      result = static::unsafe_make(n);
+      idx = 0;
+      loop {
+        items.next() match {
+        | None() ->
+          break if (idx == n) {
+            result
+          } else {
+            trimmed = static::unsafe_make(idx);
+            for (i in Range(0, idx)) {
+              trimmed.unsafe_set(i, result.unsafe_get(i))
+            };
+            trimmed
+          }
+        | Some(x) ->
+          if (idx < n) {
+            result.unsafe_set(idx, x);
+            !idx = idx + 1;
+          } else {
+            vec = Vector::mcreateFromItems(result);
+            vec.push(x);
+            items.each(vec.push);
+            break static::mcreateFromItems(vec)
+          }
+        }
+      }
+    | _ -> static::mcreateFromItems(Vector::mcreateFromIterator(items))
+    }
   }
 
   static fun fill(count: Int, filler: T): Array<T> {
@@ -809,8 +838,8 @@ private trait ArrayIterator<+T, +V>(
   protected mutable i: Int,
   protected sz: Int,
 ) {
-  readonly fun sizeHint(): ?Int {
-    Some(this.sz - this.i)
+  readonly fun sizeHint(): SizeHint {
+    SizeHint::exact(this.sz - this.i)
   }
 
   @always_inline
