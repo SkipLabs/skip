@@ -147,7 +147,7 @@ export class ServiceDefinition {
   }
 
   hasInput(name: string): boolean {
-    return name in this.service.inputs;
+    return Object.prototype.hasOwnProperty.call(this.service.inputs, name);
   }
 
   resources(): string[] {
@@ -1031,7 +1031,11 @@ export class ServiceInstanceImpl implements ServiceInstance {
       await fork.updateAll_(collections);
       fork.merge([]);
     } catch (ex: unknown) {
-      fork.abortFork();
+      try {
+        fork.abortFork();
+      } catch (_: unknown) {
+        // Preserve the original updateAll error if fork cleanup also fails.
+      }
       if (ex instanceof Error) {
         const matches =
           /^(?:InvariantViolation: )?Invariant violation: Directory not found: \/([^/]+)\/$/.exec(

@@ -617,4 +617,35 @@ describe("ToBinding", () => {
       expect(runWithGCCalls).toEqual(0);
     });
   });
+
+  describe("hasInput and updateAll error handling", () => {
+    it("does not treat Object.prototype keys as valid inputs", () => {
+      const def = new ServiceDefinition(makeService());
+      expect(def.hasInput("input")).toEqual(true);
+      expect(def.hasInput("toString")).toEqual(false);
+      expect(def.hasInput("constructor")).toEqual(false);
+      expect(def.hasInput("valueOf")).toEqual(false);
+    });
+
+    it("preserves the original updateAll error when abortFork throws", async () => {
+      const { toBinding, converter } = makeBinding({
+        SkipRuntime_Runtime__fork: () => 0 as unknown as Handle<any>,
+        SkipRuntime_Runtime__updateAll: () => {
+          throw new Error("original updateAll failure");
+        },
+        SkipRuntime_Runtime__abortFork: () => {
+          throw new Error("abortFork cleanup failure");
+        },
+        SkipRuntime_initService: () => converter.exportJSON([]),
+      });
+      const instance = new ServiceInstanceImpl(
+        toBinding,
+        null,
+        new ServiceDefinition(makeService()),
+      );
+      await expect(instance.updateAll({ input: [] })).toBeRejectedWith(
+        "original updateAll failure",
+      );
+    });
+  });
 });
